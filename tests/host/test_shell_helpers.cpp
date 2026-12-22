@@ -95,6 +95,15 @@ void TestPathAndParseHelpers()
     Check(ParseU64Str("12345", &uval) && uval == 12345ULL, "ParseU64Str-dec");
     Check(ParseU64Str("0x1a2B", &uval) && uval == 0x1A2BULL, "ParseU64Str-hex");
     Check(!ParseU64Str("", &uval) && !ParseU64Str("12x", &uval), "ParseU64Str-invalid");
+    // The 64-bit limit: one past it is refused, not wrapped into a small
+    // number that the callers' range checks would accept.
+    Check(ParseU64Str("18446744073709551615", &uval) && uval == ~0ULL, "ParseU64Str-max-dec");
+    Check(ParseU64Str("0xFFFFFFFFFFFFFFFF", &uval) && uval == ~0ULL, "ParseU64Str-max-hex");
+    Check(!ParseU64Str("18446744073709551616", &uval), "ParseU64Str-2^64-dec");
+    Check(!ParseU64Str("18446744073709551696", &uval), "ParseU64Str-2^64+80-dec");
+    Check(!ParseU64Str("0x10000000000000000", &uval), "ParseU64Str-2^64-hex");
+    Check(!ParseU64Str("0x10000000000000010", &uval), "ParseU64Str-2^64+16-hex");
+    Check(ParseInt("18446744073709551617") == 0, "ParseInt-overlong");
 
     i64 ival = 0;
     Check(ParseI64("-42", &ival) && ival == -42 && ParseInt("99") == 99, "ParseI64-signed");

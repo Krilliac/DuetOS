@@ -801,8 +801,8 @@ void CmdMemDump(u32 argc, char** argv)
         ConsoleWriteln("MEMDUMP: BAD ADDRESS");
         return;
     }
-    u64 len = 64;
-    if (argc >= 3 && !ParseU64Str(argv[2], &len))
+    u32 len = 64;
+    if (argc >= 3 && !ParseU32Str(argv[2], &len))
     {
         ConsoleWriteln("MEMDUMP: BAD LENGTH");
         return;
@@ -812,7 +812,7 @@ void CmdMemDump(u32 argc, char** argv)
         ConsoleWriteln("MEMDUMP: ZERO LENGTH");
         return;
     }
-    duetos::core::DumpHexRegionSafe("memdump", addr, static_cast<u32>(len), 0);
+    duetos::core::DumpHexRegionSafe("memdump", addr, len, 0);
     ConsoleWriteln("MEMDUMP: WROTE TO COM1");
 }
 
@@ -830,13 +830,13 @@ void CmdInstr(u32 argc, char** argv)
         ConsoleWriteln("INSTR: BAD ADDRESS");
         return;
     }
-    u64 len = 16;
-    if (argc >= 3 && !ParseU64Str(argv[2], &len))
+    u32 len = 16;
+    if (argc >= 3 && !ParseU32Str(argv[2], &len))
     {
         ConsoleWriteln("INSTR: BAD LENGTH");
         return;
     }
-    duetos::core::DumpInstructionBytes("instr", addr, static_cast<u32>(len));
+    duetos::core::DumpInstructionBytes("instr", addr, len);
     ConsoleWriteln("INSTR: WROTE TO COM1");
 }
 
@@ -1737,13 +1737,13 @@ void CmdBp(u32 argc, char** argv)
             ConsoleWriteln("BP CLEAR: NEED <ID>");
             return;
         }
-        u64 id_val = 0;
-        if (!ParseU64Str(argv[2], &id_val))
+        u32 id_val = 0;
+        if (!ParseU32Str(argv[2], &id_val))
         {
             ConsoleWriteln("BP CLEAR: BAD ID");
             return;
         }
-        const duetos::debug::BpError err = duetos::debug::BpRemove({static_cast<u32>(id_val)}, /*requester_pid=*/0);
+        const duetos::debug::BpError err = duetos::debug::BpRemove({id_val}, /*requester_pid=*/0);
         ConsoleWrite("BP CLEAR: ");
         ConsoleWriteln(BpErrName(err));
         return;
@@ -2052,14 +2052,14 @@ void CmdBp(u32 argc, char** argv)
             ConsoleWriteln("BP REGS: NEED <ID>");
             return;
         }
-        u64 id_val = 0;
-        if (!ParseU64Str(argv[2], &id_val))
+        u32 id_val = 0;
+        if (!ParseU32Str(argv[2], &id_val))
         {
             ConsoleWriteln("BP REGS: BAD ID");
             return;
         }
         duetos::arch::TrapFrame f;
-        if (!duetos::debug::BpReadRegs({static_cast<u32>(id_val)}, &f))
+        if (!duetos::debug::BpReadRegs({id_val}, &f))
         {
             ConsoleWriteln("BP REGS: NO TASK STOPPED ON THAT ID");
             return;
@@ -2078,9 +2078,9 @@ void CmdBp(u32 argc, char** argv)
             ConsoleWriteln("BP MEM: NEED <ID> <HEX-ADDR> [LEN]");
             return;
         }
-        u64 id_val = 0;
+        u32 id_val = 0;
         u64 addr = 0;
-        if (!ParseU64Str(argv[2], &id_val) || !ParseU64Str(argv[3], &addr))
+        if (!ParseU32Str(argv[2], &id_val) || !ParseU64Str(argv[3], &addr))
         {
             ConsoleWriteln("BP MEM: BAD ARGS");
             return;
@@ -2097,7 +2097,7 @@ void CmdBp(u32 argc, char** argv)
         if (len > 256)
             len = 256;
         u8 buf[256];
-        const u64 got = duetos::debug::BpReadMem({static_cast<u32>(id_val)}, addr, buf, len);
+        const u64 got = duetos::debug::BpReadMem({id_val}, addr, buf, len);
         if (got == 0)
         {
             ConsoleWriteln("BP MEM: UNREADABLE (UNMAPPED OR NO STOPPED TASK)");
@@ -2141,13 +2141,13 @@ void CmdBp(u32 argc, char** argv)
             ConsoleWriteln("BP RESUME: NEED <ID>");
             return;
         }
-        u64 id_val = 0;
-        if (!ParseU64Str(argv[2], &id_val))
+        u32 id_val = 0;
+        if (!ParseU32Str(argv[2], &id_val))
         {
             ConsoleWriteln("BP RESUME: BAD ID");
             return;
         }
-        const duetos::debug::BpError err = duetos::debug::BpResume({static_cast<u32>(id_val)});
+        const duetos::debug::BpError err = duetos::debug::BpResume({id_val});
         ConsoleWrite("BP RESUME: ");
         ConsoleWriteln(BpErrName(err));
         return;
@@ -2160,13 +2160,13 @@ void CmdBp(u32 argc, char** argv)
             ConsoleWriteln("BP STEP: NEED <ID>");
             return;
         }
-        u64 id_val = 0;
-        if (!ParseU64Str(argv[2], &id_val))
+        u32 id_val = 0;
+        if (!ParseU32Str(argv[2], &id_val))
         {
             ConsoleWriteln("BP STEP: BAD ID");
             return;
         }
-        const duetos::debug::BpError err = duetos::debug::BpStep({static_cast<u32>(id_val)});
+        const duetos::debug::BpError err = duetos::debug::BpStep({id_val});
         ConsoleWrite("BP STEP: ");
         ConsoleWriteln(BpErrName(err));
         return;

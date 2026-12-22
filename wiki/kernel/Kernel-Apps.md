@@ -154,10 +154,13 @@ tasks. That means:
   History is in memory (32 entries) and is not saved.
 - **calculator** — fixed-point decimals (×10⁶, no FPU) landed (F-010):
   `.` and `1/4=0.25` work, CE distinct from C (F-012), display clipped
-  (F-051). Bitwise/sqrt/factorial operate on the truncated integer part
+  (F-051). Bitwise/factorial operate on the truncated integer part
   (only meaningful on integers). A bitwise or shift result outside the
   fixed-point range (about +/-9.2e12), a `<<` that drops bits, and an
-  `M+` / `M-` past the i64 range show `ERR` (memory keeps its value).
+  `M+` / `M-` whose sum leaves the i64 range show `ERR`. So does a typed
+  entry past the fixed-point range once an operator, `=`, `%`, a unary key
+  (`!`, `~`, sqrt, sqr, abs, 1/x, sign) or `MS` / `M+` / `M-` reads it
+  (memory keeps its value).
   Scientific functions beyond the 4×5 grid remain keyboard-only.
 - **devicemgr** — Collapsible class tree (F-027) and NAME/STATUS/DRIVER columns
   (F-026) are both landed. DRIVER is class-inferred until a real driver-binding

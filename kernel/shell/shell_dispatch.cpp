@@ -666,7 +666,8 @@ void CmdRepeat(u32 argc, char** argv)
             ConsoleWriteln("REPEAT: BAD COUNT");
             return;
         }
-        n = n * 10 + static_cast<u32>(argv[1][i] - '0');
+        if (n <= 100) // past the cap below already: further digits cannot wrap it
+            n = n * 10 + static_cast<u32>(argv[1][i] - '0');
     }
     // Cap at 100 to keep the output bounded until we have
     // proper stdout throttling.

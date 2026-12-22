@@ -297,12 +297,20 @@ void CmdCpuid(u32 argc, char** argv)
                 leaf = 0;
                 continue;
             }
+            u32 digit = 16; // not a hex digit: skipped
             if (ch >= '0' && ch <= '9')
-                leaf = leaf * 16 + (ch - '0');
+                digit = static_cast<u32>(ch - '0');
             else if (ch >= 'a' && ch <= 'f')
-                leaf = leaf * 16 + (ch - 'a' + 10);
+                digit = static_cast<u32>(ch - 'a' + 10);
             else if (ch >= 'A' && ch <= 'F')
-                leaf = leaf * 16 + (ch - 'A' + 10);
+                digit = static_cast<u32>(ch - 'A' + 10);
+            u64 wide = leaf;
+            if (digit < 16 && !AccumulateDigit(&wide, 16, digit, 0xFFFFFFFFull))
+            {
+                ConsoleWriteln("CPUID: BAD LEAF");
+                return;
+            }
+            leaf = static_cast<u32>(wide);
         }
         CpuidRaw(leaf, 0, a, b, c, d);
         ConsoleWrite("LEAF=");
@@ -483,17 +491,20 @@ void CmdMsr(u32 argc, char** argv)
         const char ch = argv[1][i];
         if (ch == 'x' || ch == 'X')
             continue;
+        u32 digit = 16;
         if (ch >= '0' && ch <= '9')
-            idx = idx * 16 + (ch - '0');
+            digit = static_cast<u32>(ch - '0');
         else if (ch >= 'a' && ch <= 'f')
-            idx = idx * 16 + (ch - 'a' + 10);
+            digit = static_cast<u32>(ch - 'a' + 10);
         else if (ch >= 'A' && ch <= 'F')
-            idx = idx * 16 + (ch - 'A' + 10);
-        else
+            digit = static_cast<u32>(ch - 'A' + 10);
+        u64 wide = idx;
+        if (digit >= 16 || !AccumulateDigit(&wide, 16, digit, 0xFFFFFFFFull))
         {
             ConsoleWriteln("MSR: BAD HEX");
             return;
         }
+        idx = static_cast<u32>(wide);
     }
     // rdmsr on a reserved / model-specific index raises #GP. Gate
     // reads to the architectural indices the kernel already uses
@@ -587,7 +598,8 @@ bool ParseBareHex64(const char* s, u64* out)
             nib = static_cast<u8>(ch - 'A' + 10);
         else
             return false;
-        v = (v << 4) | nib;
+        if (!AccumulateDigit(&v, 16, nib, ~0ull))
+            return false;
         any = true;
     }
     if (!any)
@@ -682,7 +694,7 @@ void CmdIo(u32 argc, char** argv)
         return;
     }
     u64 val = 0;
-    if (!ParseBareHex64(argv[3], &val))
+    if (!ParseBareHex64(argv[3], &val) || val > (outb ? 0xFFull : 0xFFFFull))
     {
         ConsoleWriteln("IO: BAD VALUE (hex)");
         return;
@@ -1080,7 +1092,13 @@ void CmdHeap(u32 argc, char** argv)
                     ConsoleWriteln("HEAP LEAKS WATCH: BAD NUMBER");
                     return;
                 }
-                secs = secs * 10 + static_cast<u32>(argv[3][i] - '0');
+                u64 wide = secs;
+                if (!AccumulateDigit(&wide, 10, static_cast<u64>(argv[3][i] - '0'), 0xFFFFFFFFull))
+                {
+                    ConsoleWriteln("HEAP LEAKS WATCH: BAD NUMBER");
+                    return;
+                }
+                secs = static_cast<u32>(wide);
             }
             CmdHeapLeaksWatch(secs);
             return;

@@ -253,7 +253,13 @@ void CmdSleep(u32 argc, char** argv)
             ConsoleWriteln("SLEEP: BAD NUMBER");
             return;
         }
-        secs = secs * 10 + static_cast<u32>(argv[1][i] - '0');
+        u64 wide = secs;
+        if (!AccumulateDigit(&wide, 10, static_cast<u64>(argv[1][i] - '0'), 0xFFFFFFFFull))
+        {
+            ConsoleWriteln("SLEEP: BAD NUMBER");
+            return;
+        }
+        secs = static_cast<u32>(wide);
     }
     // 100 Hz scheduler tick → 100 ticks per second. Sleep via
     // the scheduler's block-on-tick primitive so the CPU
@@ -371,7 +377,8 @@ void CmdRand(u32 argc, char** argv)
                 ConsoleWriteln("RAND: BAD COUNT");
                 return;
             }
-            bytes = bytes * 10 + u32(argv[2][i] - '0');
+            if (bytes <= 512) // past the cap below already
+                bytes = bytes * 10 + u32(argv[2][i] - '0');
         }
         if (bytes > 512)
             bytes = 512;
@@ -393,7 +400,8 @@ void CmdRand(u32 argc, char** argv)
                 ConsoleWriteln("RAND: BAD COUNT");
                 return;
             }
-            n = n * 10 + static_cast<u32>(argv[1][i] - '0');
+            if (n <= 100) // past the cap below already
+                n = n * 10 + static_cast<u32>(argv[1][i] - '0');
         }
     }
     if (n > 100)
@@ -421,7 +429,8 @@ void CmdUuid(u32 argc, char** argv)
                 ConsoleWriteln("UUID: BAD COUNT");
                 return;
             }
-            n = n * 10 + u32(argv[1][i] - '0');
+            if (n <= 20) // past the cap below already
+                n = n * 10 + u32(argv[1][i] - '0');
         }
     }
     if (n > 20)
@@ -635,16 +644,17 @@ void CmdExpr(u32 argc, char** argv)
         return;
     }
     i64 r = 0;
+    bool overflow = false;
     switch (op[0])
     {
     case '+':
-        r = a + b;
+        overflow = __builtin_add_overflow(a, b, &r);
         break;
     case '-':
-        r = a - b;
+        overflow = __builtin_sub_overflow(a, b, &r);
         break;
     case '*':
-        r = a * b;
+        overflow = __builtin_mul_overflow(a, b, &r);
         break;
     case '/':
         if (b == 0)
@@ -681,6 +691,12 @@ void CmdExpr(u32 argc, char** argv)
     default:
         ShellSetExit(2);
         ConsoleWriteln("EXPR: BAD OPERATOR");
+        return;
+    }
+    if (overflow)
+    {
+        ShellSetExit(2);
+        ConsoleWriteln("EXPR: OVERFLOW");
         return;
     }
     WriteI64Dec(r);
@@ -978,12 +994,18 @@ void CmdSeq(u32 argc, char** argv)
             ConsoleWriteln("SEQ: BAD NUMBER");
             return;
         }
-        n = n * 10 + static_cast<u32>(argv[1][i] - '0');
+        u64 wide = n;
+        if (!AccumulateDigit(&wide, 10, static_cast<u64>(argv[1][i] - '0'), 0xFFFFFFFFull))
+        {
+            ConsoleWriteln("SEQ: BAD NUMBER");
+            return;
+        }
+        n = static_cast<u32>(wide);
     }
     // Uncapped; check the Ctrl+C flag every iteration. The interrupt
     // latch is cleared on consume, so a second command after ^C
     // runs normally.
-    for (u32 i = 1; i <= n; ++i)
+    for (u64 i = 1; i <= n; ++i) // u64: n may be the largest u32
     {
         if (ShellInterruptRequested())
         {

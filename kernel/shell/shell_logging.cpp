@@ -337,13 +337,13 @@ void CmdKdbg(u32 argc, char** argv)
             ConsoleWriteln("KDBG MASK: USE 0x<HEX>");
             return;
         }
-        u64 v = 0;
-        if (!ParseU64Str(argv[2], &v))
+        u32 v = 0;
+        if (!ParseU32Str(argv[2], &v))
         {
             ConsoleWriteln("KDBG MASK: BAD HEX");
             return;
         }
-        duetos::core::DbgSet(static_cast<u32>(v));
+        duetos::core::DbgSet(v);
         ConsoleWriteln("KDBG: MASK SET");
         return;
     }

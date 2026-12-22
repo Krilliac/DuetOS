@@ -1257,12 +1257,11 @@ void CmdPeTriage(u32 argc, char** argv)
         bool ok = false;
         for (const char* s = argv[1]; *s != '\0'; ++s)
         {
-            if (*s < '0' || *s > '9')
+            if (*s < '0' || *s > '9' || !AccumulateDigit(&pid, 10, static_cast<u64>(*s - '0'), ~0ull))
             {
                 ok = false;
                 break;
             }
-            pid = pid * 10 + static_cast<u64>(*s - '0');
             ok = true;
         }
         if (!ok)

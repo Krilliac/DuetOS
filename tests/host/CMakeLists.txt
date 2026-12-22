@@ -9465,12 +9465,25 @@ host_kernel_function(lg_apps_screenshot apps/screenshot.cpp "bool ShotFileMatche
 # LG-apps-screenshot-calc (E-B40, E-B41): Calculator bitwise/shift re-scale and M+/M- overflow trip ERR;
 # IntSqrt is exact up to 2^63-1. Functions cut verbatim from kernel/apps/calculator.cpp.
 add_host_test(lg_apps_calc)
+host_kernel_function(lg_apps_calc apps/calculator.cpp "bool MulDivTrunc" lg_calc_mul_div)
 host_kernel_function(lg_apps_calc apps/calculator.cpp "bool FixedMul" lg_calc_fixed_mul)
 host_kernel_function(lg_apps_calc apps/calculator.cpp "bool FixedDiv" lg_calc_fixed_div)
 host_kernel_function(lg_apps_calc apps/calculator.cpp "void ApplyPending" lg_calc_apply_pending)
 host_kernel_function(lg_apps_calc apps/calculator.cpp "void HandleMemAdd" lg_calc_mem_add)
 host_kernel_function(lg_apps_calc apps/calculator.cpp "void HandleMemSub" lg_calc_mem_sub)
 host_kernel_function(lg_apps_calc apps/calculator.cpp "i64 IntSqrt" lg_calc_int_sqrt)
+
+# Calculator sums typed key by key: which keys must show which display. The core (parser, arithmetic, formatter,
+# handlers) and the key dispatch are cut verbatim from kernel/apps/calculator.cpp.
+add_host_test(calculator_keys)
+fuvm_extract_span(
+    calculator_keys
+    apps/calculator.cpp
+    "constexpr u32 kDisplayCap = 16;"
+    "// Accessible id of the display line"
+    calc_keys_core
+)
+host_kernel_function(calculator_keys apps/calculator.cpp "void DispatchKeyCore" calc_keys_dispatch)
 # LG-apps-screenshot-calc (E-B43): Settings digit keys go to the active sub-panel first, Tab cycles panels.
 # SettingsFeedChar cut verbatim from kernel/apps/settings.cpp, the Keyboard panel key handler from settings_keyboard.cpp.
 add_host_test(lg_apps_settings_keys)
@@ -12275,6 +12288,77 @@ fuvm_extract_span(
     "[ui] ^S calendar save FAILED\\n\");"
     calendar_persist_ctrl_s
 )
+
+# Calendar date selection at the first and last month (grid click, Shift+arrow), cut from calendar.cpp.
+add_host_test(calendar_dates)
+fuvm_extract_span(
+    calendar_dates
+    apps/calendar.cpp
+    "constexpr u32 kCellW = 36;"
+    "\"NOVEMBER\", \"DECEMBER\",\n};"
+    cal_dates_layout
+)
+fuvm_extract_span(calendar_dates apps/calendar.cpp "struct State\n" "false, 0, 0, 0};" cal_dates_state)
+host_kernel_function(calendar_dates apps/calendar.cpp "u32 DayOfWeek" cal_dates_day_of_week)
+host_kernel_function(calendar_dates apps/calendar.cpp "u32 DaysInMonth" cal_dates_days_in_month)
+host_kernel_function(calendar_dates apps/calendar.cpp "void Step" cal_dates_step)
+host_kernel_function_optional(calendar_dates apps/calendar.cpp "bool CellDate" cal_dates_cell)
+host_kernel_function(calendar_dates apps/calendar.cpp "bool CalendarOnClick" cal_dates_click)
+host_kernel_function(calendar_dates apps/calendar.cpp "void StepSelectionByDays" cal_dates_step_days)
+
+# Shell commands with their own number parsing: nothing wraps (cut from kernel/shell/).
+add_host_test(shell_numbers)
+host_kernel_function(shell_numbers shell/shell_extra.cpp "void CmdExit" shnum_cmd_exit)
+host_kernel_function(shell_numbers shell/shell_process.cpp "void CmdKill" shnum_cmd_kill)
+host_kernel_function(shell_numbers shell/shell_security.cpp "void CmdSecEvents" shnum_cmd_sec_events)
+host_kernel_function(shell_numbers shell/shell_utilities.cpp "void CmdSeq" shnum_cmd_seq)
+host_kernel_function(shell_numbers shell/shell_filesystem.cpp "u32 ParseLineCount" shnum_line_count)
+host_kernel_function(shell_numbers shell/shell_hardware.cpp "bool ParseBareHex64" shnum_parse_bare_hex)
+host_kernel_function(shell_numbers shell/shell_leakcheck.cpp "bool ParseDecU64" shnum_parse_dec_u64)
+host_kernel_function(shell_numbers shell/shell_process.cpp "bool ParseTid" shnum_parse_tid)
+host_kernel_function(shell_numbers shell/shell_loadtest.cpp "bool ParseU32" shnum_parse_u32)
+host_kernel_function(shell_numbers shell/shell_wget.cpp "bool ParseU64Dec" shnum_parse_u64_dec)
+host_kernel_function(shell_numbers shell/shell_utilities.cpp "void CmdExpr" shnum_cmd_expr)
+host_kernel_function(shell_numbers shell/shell_pathutil.cpp "bool ParseI64" shnum_parse_i64)
+host_kernel_function(shell_numbers shell/shell_format.cpp "void WriteI64Dec" shnum_write_i64)
+
+# Admin commands that keep a typed number in a u32 or smaller: refused, never
+# zeroed or wrapped. The parsers are the real shell_pathutil.cpp.
+add_host_test(shell_admin_numbers)
+target_sources(test_shell_admin_numbers PRIVATE
+    "${CMAKE_SOURCE_DIR}/../../kernel/shell/shell_pathutil.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/shell/shell_state.cpp"
+)
+target_compile_definitions(test_shell_admin_numbers PRIVATE DUETOS_HOST_TEST=1)
+if(NOT MSVC)
+    target_compile_options(test_shell_admin_numbers PRIVATE -Wno-conversion -Wno-sign-conversion)
+endif()
+host_kernel_function(shell_admin_numbers shell/shell_debug.cpp "const char* BpErrName" shadm_bp_err_name)
+host_kernel_function(shell_admin_numbers shell/shell_debug.cpp "const char* BpKindName" shadm_bp_kind_name)
+host_kernel_function(shell_admin_numbers shell/shell_debug.cpp "void CmdBp" shadm_cmd_bp)
+host_kernel_function(shell_admin_numbers shell/shell_network.cpp "void CmdCrTrace" shadm_cmd_crtrace)
+host_kernel_function(shell_admin_numbers shell/shell_network.cpp "void CmdFirewall" shadm_cmd_firewall)
+host_kernel_function(shell_admin_numbers shell/shell_network.cpp "void CmdFwTrace" shadm_cmd_fwtrace)
+host_kernel_function(shell_admin_numbers shell/shell_security.cpp "void CmdGuardExcept" shadm_cmd_guard_except)
+host_kernel_function(shell_admin_numbers shell/shell_security.cpp "void CmdIdleLock" shadm_cmd_idlelock)
+host_kernel_function(shell_admin_numbers shell/shell_debug.cpp "void CmdInstr" shadm_cmd_instr)
+host_kernel_function(shell_admin_numbers shell/shell_hardware.cpp "void CmdIo" shadm_cmd_io)
+host_kernel_function(shell_admin_numbers shell/shell_logging.cpp "void CmdKdbg" shadm_cmd_kdbg)
+host_kernel_function(shell_admin_numbers shell/shell_debug.cpp "void CmdMemDump" shadm_cmd_memdump)
+host_kernel_function(shell_admin_numbers shell/shell_hardware.cpp "bool DangerConfirmed" shadm_danger_confirmed)
+host_kernel_function(shell_admin_numbers shell/shell_hardware.cpp "bool ParseBareHex64" shadm_parse_bare_hex)
+host_kernel_function(shell_admin_numbers shell/shell_network.cpp "bool ParseFwAction" shadm_parse_fw_action)
+host_kernel_function(shell_admin_numbers shell/shell_network.cpp "bool ParseFwDirection" shadm_parse_fw_direction)
+host_kernel_function(shell_admin_numbers shell/shell_network.cpp "bool ParseFwPortRange" shadm_parse_fw_port_range)
+host_kernel_function(shell_admin_numbers shell/shell_network.cpp "bool ParseFwPrefix" shadm_parse_fw_prefix)
+host_kernel_function(shell_admin_numbers shell/shell_network.cpp "bool ParseFwProto" shadm_parse_fw_proto)
+host_kernel_function(shell_admin_numbers shell/shell_network.cpp "bool ParseIpv4" shadm_parse_ipv4)
+host_kernel_function(shell_admin_numbers shell/shell_dbg.cpp "duetos::debug::BpKind ParseKind" shadm_parse_kind)
+host_kernel_function(shell_admin_numbers shell/shell_dbg.cpp "bool ParsePidArg" shadm_parse_pid_arg)
+host_kernel_function(shell_admin_numbers shell/shell_debug.cpp "u32 TakeSuspendFlag" shadm_take_suspend_flag)
+host_kernel_function(shell_admin_numbers shell/shell_dbg.cpp "void DoBp" shadm_do_bp)
+host_kernel_function(shell_admin_numbers shell/shell_dbg.cpp "void DoRegs" shadm_do_regs)
+host_kernel_function(shell_admin_numbers shell/shell_dbg.cpp "void DoWatch" shadm_do_watch)
 
 # LG-05: the hung-task detector keeps running while the heartbeat is stuck in
 # block I/O.
