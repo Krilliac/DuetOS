@@ -888,7 +888,7 @@ i64 OpenDirSnapshotFd(core::Process*, const char*, const char*, u64)
 {
     return 12;
 }
-i64 OpenOnFat32Volume(core::Process*, u8, const char*, const char*, u64)
+i64 OpenOnFat32Volume(core::Process*, u8, u64, const char*, const char*, u64)
 {
     return -1;
 }
