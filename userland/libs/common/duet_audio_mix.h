@@ -523,8 +523,8 @@ extern "C"
                 const int num = (int)(st->phase >> shift);
                 for (unsigned int c = 0u; c < ch; ++c)
                 {
-                    const int s0 = st->have_prev ? (int)st->prev[c]
-                                                 : (int)duet_audio_read_sample_s16(src, src_idx * ch + c, fmt);
+                    const int s0 =
+                        st->have_prev ? (int)st->prev[c] : (int)duet_audio_read_sample_s16(src, src_idx * ch + c, fmt);
                     const int s1 = (int)duet_audio_read_sample_s16(src, next_idx * ch + c, fmt);
                     ch_s[c] = s0 + ((s1 - s0) * num) / denom;
                 }

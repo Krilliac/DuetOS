@@ -38,8 +38,8 @@ static unsigned convert_pieces(const short* src, unsigned frames, const DuetAudi
         for (;;)
         {
             unsigned eaten = 0u;
-            const unsigned made = duet_audio_stream_mix(&st, src + (off + used) * 2u, n - used, &eaten, mp,
-                                                        out + got * 2u, room, 0);
+            const unsigned made =
+                duet_audio_stream_mix(&st, src + (off + used) * 2u, n - used, &eaten, mp, out + got * 2u, room, 0);
             got += made;
             used += eaten;
             if (used >= n && made < room)
