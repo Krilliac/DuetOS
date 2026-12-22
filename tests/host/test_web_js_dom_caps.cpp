@@ -59,6 +59,7 @@ namespace
 {
 using namespace duetos;
 using namespace duetos::web;
+using duetos::core::Result;
 
 int g_failures = 0;
 alignas(16) u8 g_dom[256 * 1024];
@@ -109,6 +110,65 @@ const Case kCases[] = {
      "console.log(lg);",
      "r0r1r2\n"},
 };
+
+void Expect(bool ok, const char* label, const char* got = "")
+{
+    if (!ok)
+    {
+        std::fprintf(stderr, "FAIL: %s got '%s'\n", label, got);
+        ++g_failures;
+    }
+}
+
+Result<void> RunText(JsDomContext* ctx, const char* script)
+{
+    return JsDomContextRunScript(ctx, script, static_cast<u32>(duetos::core::StrLen(script)));
+}
+
+JsDomContext* OpenPage(Arena& dom, const char* html, Node*& doc)
+{
+    doc = ParseHtml(html, static_cast<u32>(duetos::core::StrLen(html)), dom);
+    g_console[0] = '\0';
+    JsDomContext* ctx = JsDomContextCreate(doc, dom, g_console, sizeof(g_console));
+    if (ctx == nullptr)
+        std::abort();
+    return ctx;
+}
+
+// A page that fills its script memory gets OutOfMemory from the binding that
+// could not copy a string, never a String value without a string behind it.
+void TestStringOutOfMemory()
+{
+    static char html[61 * 1024];
+    u32 n = 0;
+    for (const char* p = "<div id='box' x='"; *p; ++p)
+        html[n++] = *p;
+    for (u32 i = 0; i < 60000; ++i)
+        html[n++] = '7';
+    for (const char* p = "'></div>"; *p; ++p)
+        html[n++] = *p;
+    html[n] = '\0';
+    const char* const scripts[] = {
+        "var el=document.getElementById('box'); var a=[];"
+        "for(var i=0;i<10;i++){ var v=el.getAttribute('x'); a.push(v); parseInt(v); }",
+        "var el=document.getElementById('box'); var a=[];"
+        "for(var i=0;i<10;i++){ var v=el.getAttribute('x'); a.push(v); parseFloat(v); }",
+        "var el=document.getElementById('box'); var a=[];"
+        "for(var i=0;i<10;i++){ var v=el.dataset.x; a.push(v||el.getAttribute('x')); }",
+    };
+    for (const char* script : scripts)
+    {
+        Arena dom(g_dom, sizeof(g_dom));
+        Node* doc = nullptr;
+        JsDomContext* ctx = OpenPage(dom, html, doc);
+        Expect(static_cast<bool>(RunText(ctx, "console.log(document.getElementById('box').getAttribute('x').length);")),
+               "60 KB attribute is readable once");
+        Expect(duetos::core::StrEqual(g_console, "60000\n"), "attribute length", g_console);
+        const Result<void> r = RunText(ctx, script);
+        Expect(!r && r.error() == duetos::core::ErrorCode::OutOfMemory, "full script memory is reported", script);
+        JsDomContextDestroy(ctx);
+    }
+}
 } // namespace
 
 int main()
@@ -128,6 +188,7 @@ int main()
             ++g_failures;
         }
     }
+    TestStringOutOfMemory();
     if (g_failures != 0)
     {
         std::fprintf(stderr, "[test_web_js_dom_caps] FAILED (%d)\n", g_failures);
