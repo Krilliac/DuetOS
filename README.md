@@ -83,7 +83,7 @@ Toolchain: Clang 18+, CMake 3.25+ (NASM is reserved, not required today). ISO bu
 | Working today | Skeleton / not yet |
 |---|---|
 | Freestanding PEs (no CRT, direct `int 0x80`) | IPv6 bind, overlapped `WSARecv`/`WSASend` edge cases (STUB, see Win32-Surface-Status ws2_32) |
-| Console PEs with CRT: threads, mutexes, events, atomics, `printf`, file I/O. Client-area GDI paint (`FillRect`/`Rectangle`/`TextOut`/`Line`/`Ellipse`/`Polygon`/`BitBlt`, `GetPixel` readback) | GDI advanced surface: 8x8 bitmap font only, no anti-aliasing, or outline fonts |
+| Console PEs with CRT: threads, mutexes, events, atomics, `printf`, file I/O. Client-area GDI paint (`FillRect`/`Rectangle`/`TextOut`/`Line`/`Ellipse`/`Polygon`/`BitBlt`; `GetPixel` readback on 32-bit only) | GDI advanced surface: 8x8 bitmap font only, no anti-aliasing, or outline fonts |
 | Registry queries against a real Win32-shaped hive | Scrollbar state calls on PE32, DDE (STUB) |
 | Windowing: `CreateWindowExA` / `ShowWindow` / `MessageBoxA` land in the compositor; per-window message queues with a real `GetMessage` / `PeekMessage` pump and keyboard VK codes in `WM_KEYDOWN` / `WM_KEYUP` | Geometry / compute and D3D9 shaders, fences, cross-DLL DXGI / D3D11/12 swap-chain marriage |
 | Winsock: synchronous BSD-socket subset (`socket`/`connect`/`send`/`recv`) plus event and IOCP tiers over the kernel TCP stack | `IModalWindow::Show` returns `S_FALSE` (no file-picker UI) |
