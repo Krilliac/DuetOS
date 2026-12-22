@@ -17,6 +17,9 @@
  * by splice(2) callers); the blocking variant now parks on dst, the Try
  * variant returns kPipeErrWouldBlock.
  *
+ * Named pipes: what is in the ring, and every call in progress, belongs to one
+ * client session; a disconnect ends both.
+ *
  * Every blocking step runs on a worker thread with a deadline: a regression
  * reports a FAIL, cancels the stranded waiters and still exits.
  */
@@ -793,6 +796,43 @@ void TestParkedWriteEndsWithTheSession()
     }
 }
 
+// No client has come yet, and more than one writer waits: one byte, and more
+// than the ring holds.
+void TestDisconnectWithoutAClient()
+{
+    PipePoolHostReset();
+    const u32 slot = NewPipe();
+    PipeListen(slot, /*server_is_writer=*/true);
+    const std::vector<u8> big(kPipeBufBytes + 1, 0x66);
+    for (u32 round = 0; round < 50; ++round)
+    {
+        FillPipe(slot);
+        i64 put[2] = {-999, -999};
+        std::atomic<u32> done{0};
+        std::vector<std::thread> writers;
+        for (u32 i = 0; i < 2; ++i)
+            writers.emplace_back(
+                [&, i]()
+                {
+                    put[i] = PipeWriteKernel(slot, big.data(), i == 0 ? 1 : big.size());
+                    done.fetch_add(1, std::memory_order_acq_rel);
+                });
+        EXPECT_TRUE(WaitForWaiters(slot, false, 2));
+        PipeDisconnect(slot);
+        PipeDisconnect(slot);
+        EXPECT_TRUE(WaitForDone(done, 2));
+        for (std::thread& writer : writers)
+            writer.join();
+        PipePoolHostClearCancel();
+        EXPECT_EQ(put[0], kPipeErrBrokenPipe);
+        EXPECT_EQ(put[1], kPipeErrBrokenPipe);
+        EXPECT_EQ(PipeBytesReady(slot), 0u);
+    }
+    PipeReleaseWrite(slot);
+    PipeUnlisten(slot);
+    EXPECT_EQ(PipePoolHostLiveCount(), 0u);
+}
+
 // The other direction: a server read that is parked while the server
 // disconnects sees end of file and leaves the next client's bytes alone.
 void TestParkedReadEndsWithTheSession()
@@ -1025,6 +1065,7 @@ int main()
     TestFlushWaitsForTheReader();
     TestDisconnectRacesWithReader();
     TestParkedWriteEndsWithTheSession();
+    TestDisconnectWithoutAClient();
     TestParkedReadEndsWithTheSession();
     TestFlushKnowsWhichBytesWereRead();
     TestSessionEndsInTheUserCopy();

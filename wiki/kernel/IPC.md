@@ -256,7 +256,8 @@ same kernel object.
   read keeps its bytes, and two user readers under toggled copy faults get
   every byte exactly once),
   `tests/host/test_pipe_wake_nonblock.cpp` (cascade, Try semantics, full-dst
-  splice, the splice/tee wake hand-off). The O_NONBLOCK call sites are
+  splice, the splice/tee wake hand-off, calls that are parked across a disconnect,
+  every call with a slot number, a live and an ended client token). The O_NONBLOCK call sites are
   compiled verbatim against a fake pool whose readiness probe lets a
   competitor drain or fill the ring before the transfer (the B26 window), and
   each must return -EAGAIN or move bytes without a blocking call:
@@ -287,10 +288,19 @@ same kernel object.
   session: a client that is still open sees end of file or a broken pipe, and can
   neither wait for ever nor touch the next session. Its handles count in
   `stale_refs`, which only keep the slot.
+- **A call belongs to the session in which it started.** The server's end is a
+  plain slot number without a token, so every pool call remembers the pipe's
+  count of disconnects when it pins the slot (`PipePin::drops`, checked by
+  `CutOff`). A write, splice or tee that is parked on the server's end while the
+  server disconnects (a child can hold that end as a std handle) gets a broken
+  pipe, a parked read gets end of file, and neither touches what the next client
+  reads or writes. A call that starts after the disconnect belongs to the next
+  session, also when it is the next piece of one long `WriteFile`.
 - **`FlushFileBuffers` on the write end waits** until the other side has read what
   was in the pipe at the call (`PipeFlush`, `SYS_WIN32_EXT_OP` op 18), so that
   write, flush, disconnect does not lose the reply. It fails with
-  `ERROR_BROKEN_PIPE` when the reader leaves some of it, and a kill ends the wait.
+  `ERROR_BROKEN_PIPE` when the reader leaves some of it, when a disconnect throws
+  some of it away and for a client whose session has ended; a kill ends the wait.
 - `WaitNamedPipe` asks for the state of the name (op 17) and does not connect, so
   it cannot look like a client that came and went. While the server is busy the
   DLL asks again every 10 ms until the timeout (`ERROR_SEM_TIMEOUT`).

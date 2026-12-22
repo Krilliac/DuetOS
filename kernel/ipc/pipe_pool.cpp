@@ -272,9 +272,10 @@ struct Pipe
     u64 read_sequence;
     u64 write_sequence;
     u64 flush_sequence;
-    u64 taken; // bytes read out of the ring since PipeAlloc
-    u64 drops; // disconnects, each of which emptied the ring
-    u8* buf;   // KMalloc'd kPipeBufBytes
+    u64 taken;      // bytes read out of the ring since PipeAlloc
+    u64 drops;      // disconnects, each of which emptied the ring
+    u64 drop_taken; // `taken` at the last of them
+    u8* buf;        // KMalloc'd kPipeBufBytes
     WaitQueue read_wq;
     WaitQueue write_wq;
     WaitQueue flush_wq;
@@ -386,9 +387,10 @@ struct PipePin
 {
     u32 idx;
     u32 session;
+    u64 drops; // the pipe's `drops` when the call started; see CutOff
     Pipe* pipe;
 
-    explicit PipePin(u32 value) : idx(0), session(0), pipe(nullptr)
+    explicit PipePin(u32 value) : idx(0), session(0), drops(0), pipe(nullptr)
     {
         if (!DecodeIndex(value, &idx, &session))
             return;
@@ -397,6 +399,7 @@ struct PipePin
         if (p.in_use && !p.closing && p.pins != ~0U)
         {
             ++p.pins;
+            drops = p.drops;
             pipe = &p;
         }
     }
@@ -419,6 +422,15 @@ struct PipePin
 
     explicit operator bool() const { return pipe != nullptr; }
 };
+
+// The server has disconnected since this call started, or the call came with the
+// token of an ended session. What it still had to move belonged to that session,
+// so it must end. The server's own end is a plain slot number, which has no
+// session of its own to compare: only `drops` tells there. Caller holds g_pipe_lock.
+bool CutOff(const Pipe& p, const PipePin& pin)
+{
+    return p.drops != pin.drops || SessionEnded(p, pin.session);
+}
 
 bool PipeWaitCancellable(WaitQueue* wq, const u64* sequence, u64 observed_sequence)
 {
@@ -511,6 +523,7 @@ i32 PipeAlloc(const PipeOwner& owner)
     p.flush_sequence = 1;
     p.taken = 0;
     p.drops = 0;
+    p.drop_taken = 0;
     WaitQueueInit(&p.read_wq);
     WaitQueueInit(&p.write_wq);
     WaitQueueInit(&p.flush_wq);
@@ -722,8 +735,10 @@ void PipeDisconnect(u32 idx)
     p.stale_refs += client_refs;
     client_refs = 0;
     p.connected = false;
-    // A read in progress has its bytes already; PipeReadFinish sees `drops`.
+    // Every call in progress sees `drops` and ends (CutOff). A user read that
+    // is copying out has its bytes already; PipeReadFinish leaves the ring alone.
     ++p.drops;
+    p.drop_taken = p.taken;
     p.read_busy = false;
     p.head = 0;
     p.tail = 0;
@@ -784,11 +799,10 @@ enum class PipeReadMode : u8
 // (triage B26).
 //
 // PipeReadTake copies up to `len` bytes from the ring head of the pinned pipe
-// `p` into `dst`. Consume takes them off the ring under g_pipe_lock
+// into `dst`. Consume takes them off the ring under g_pipe_lock
 // (a kernel destination; the copy cannot fault). Reserve only copies them:
 // the bytes stay in the ring, `read_busy` is set, and the caller
-// must call PipeReadFinish exactly once after its user copy, with the `drops`
-// it got here. Consuming before
+// must call PipeReadFinish exactly once after its user copy. Consuming before
 // the copy-out lost the bytes whenever the copy faulted (triage S14); Linux
 // likewise commits a pipe read only after copy_page_to_iter succeeds.
 //
@@ -801,13 +815,13 @@ enum class PipeReadMode : u8
 // Peek copies from `skip` bytes past the head and changes
 // nothing; like every reader it waits behind a reservation, which may be about
 // to consume those bytes.
-i64 PipeReadTake(Pipe& p, u32 session, u8* dst, u64 len, bool nonblocking, PipeReadMode mode, u64* drops = nullptr,
-                 u64 skip = 0)
+i64 PipeReadTake(const PipePin& pin, u8* dst, u64 len, bool nonblocking, PipeReadMode mode, u64 skip = 0)
 {
+    Pipe& p = *pin.pipe;
     while (true)
     {
         auto flags = LockAcquire(g_pipe_lock);
-        if (!p.in_use || SessionEnded(p, session))
+        if (!p.in_use || CutOff(p, pin))
         {
             LockRelease(g_pipe_lock, flags);
             return 0;
@@ -852,7 +866,6 @@ i64 PipeReadTake(Pipe& p, u32 session, u8* dst, u64 len, bool nonblocking, PipeR
             // No signal: the ring is unchanged and every other reader would
             // only find read_busy set. PipeReadFinish passes the wake on.
             p.read_busy = true;
-            *drops = p.drops;
             LockRelease(g_pipe_lock, flags);
             return static_cast<i64>(to_read);
         }
@@ -871,10 +884,11 @@ i64 PipeReadTake(Pipe& p, u32 session, u8* dst, u64 len, bool nonblocking, PipeR
 // parked on read_busy after the last writer's wake-all would otherwise
 // sleep forever on an empty, writerless pipe.
 // After a disconnect the bytes and the reservation are gone already.
-void PipeReadFinish(Pipe& p, u64 n, bool commit, u64 drops)
+void PipeReadFinish(const PipePin& pin, u64 n, bool commit)
 {
+    Pipe& p = *pin.pipe;
     auto flags = LockAcquire(g_pipe_lock);
-    if (p.drops != drops)
+    if (p.drops != pin.drops)
     {
         LockRelease(g_pipe_lock, flags);
         return;
@@ -898,23 +912,17 @@ i64 PipeReadKernelImpl(u32 idx, u8* dst, u64 len, bool nonblocking)
     PipePin pin(idx);
     if (!pin)
         return 0;
-    return PipeReadTake(*pin.pipe, pin.session, dst, len, nonblocking, PipeReadMode::Consume);
+    return PipeReadTake(pin, dst, len, nonblocking, PipeReadMode::Consume);
 }
 
-i64 PipeWriteKernelImpl(u32 idx, const u8* src, u64 len, bool nonblocking)
+// Shared body of the kernel and the user writes.
+i64 PipeWritePut(const PipePin& pin, const u8* src, u64 len, bool nonblocking)
 {
-    u32 slot = 0;
-    u32 session = 0;
-    if (!DecodeIndex(idx, &slot, &session) || len == 0 || src == nullptr)
-        return 0;
-    PipePin pin(idx);
-    if (!pin)
-        return kEpipe;
+    Pipe& p = *pin.pipe;
     while (true)
     {
         auto flags = LockAcquire(g_pipe_lock);
-        Pipe& p = *pin.pipe;
-        if (!p.in_use || SessionEnded(p, session) || ReadersGone(p))
+        if (!p.in_use || CutOff(p, pin) || ReadersGone(p))
         {
             LockRelease(g_pipe_lock, flags);
             return kEpipe;
@@ -947,11 +955,24 @@ i64 PipeWriteKernelImpl(u32 idx, const u8* src, u64 len, bool nonblocking)
     }
 }
 
+i64 PipeWriteKernelImpl(u32 idx, const u8* src, u64 len, bool nonblocking)
+{
+    u32 slot = 0;
+    u32 session = 0;
+    if (!DecodeIndex(idx, &slot, &session) || len == 0 || src == nullptr)
+        return 0;
+    PipePin pin(idx);
+    if (!pin)
+        return kEpipe;
+    return PipeWritePut(pin, src, len, nonblocking);
+}
+
 // User-pointer variants stage at most 256 bytes on the kernel stack so the
 // user copy happens with g_pipe_lock dropped (a fault may sleep). A read
 // reserves the staged bytes and commits them only after the copy-out
 // succeeds, so an EFAULT leaves them in the ring for the next read (S14).
-// The pin keeps the slot alive across the unlocked copy.
+// The pin keeps the slot alive across the unlocked copy, and a write takes it
+// before the copy, so that it belongs to the session in which it was called.
 i64 PipeReadUserImpl(u32 idx, u64 user_dst, u64 len, bool nonblocking)
 {
     if (len == 0)
@@ -959,14 +980,13 @@ i64 PipeReadUserImpl(u32 idx, u64 user_dst, u64 len, bool nonblocking)
     PipePin pin(idx);
     if (!pin)
         return 0;
-    u64 drops = 0;
     u8 stage[256];
     const u64 to_read = (len < sizeof(stage)) ? len : sizeof(stage);
-    const i64 got = PipeReadTake(*pin.pipe, pin.session, stage, to_read, nonblocking, PipeReadMode::Reserve, &drops);
+    const i64 got = PipeReadTake(pin, stage, to_read, nonblocking, PipeReadMode::Reserve);
     if (got <= 0)
         return got;
     const bool copied = CopyPipeToUser(user_dst, stage, static_cast<u64>(got));
-    PipeReadFinish(*pin.pipe, static_cast<u64>(got), copied, drops);
+    PipeReadFinish(pin, static_cast<u64>(got), copied);
     return copied ? got : kEFAULT;
 }
 
@@ -976,11 +996,14 @@ i64 PipeWriteUserImpl(u32 idx, u64 user_src, u64 len, bool nonblocking)
     u32 session = 0;
     if (!DecodeIndex(idx, &slot, &session) || len == 0)
         return 0;
+    PipePin pin(idx);
     u8 stage[256];
     const u64 to_stage = (len < sizeof(stage)) ? len : sizeof(stage);
     if (!CopyPipeFromUser(stage, user_src, to_stage))
         return kEFAULT;
-    return PipeWriteKernelImpl(idx, stage, to_stage, nonblocking);
+    if (!pin)
+        return kEpipe;
+    return PipeWritePut(pin, stage, to_stage, nonblocking);
 }
 
 } // namespace
@@ -1030,14 +1053,14 @@ i64 PipeReadKernelTimeout(u32 idx, u8* dst, u64 len, u64 ticks)
         PipeLockGuard guard(g_pipe_lock);
         observed_sequence = WaitSequenceSnapshotLocked(&p.read_sequence);
     }
-    const i64 rc = PipeReadTake(p, pin.session, dst, len, /*nonblocking=*/true, PipeReadMode::Consume);
+    const i64 rc = PipeReadTake(pin, dst, len, /*nonblocking=*/true, PipeReadMode::Consume);
     if (rc != kEAGAIN)
         return rc;
     if (WaitQueueBlockIfSequenceUnchangedTimeoutCancellable(&p.read_wq, &p.read_sequence, observed_sequence, ticks) ==
         WaitQueueBlockResult::Cancelled)
         return kEINTR;
     // Look again after a timeout too: a wake may have come at the same moment.
-    return PipeReadTake(p, pin.session, dst, len, /*nonblocking=*/true, PipeReadMode::Consume);
+    return PipeReadTake(pin, dst, len, /*nonblocking=*/true, PipeReadMode::Consume);
 }
 
 i64 PipeTryPeekKernel(u32 idx, u64 skip, u8* dst, u64 len)
@@ -1047,7 +1070,7 @@ i64 PipeTryPeekKernel(u32 idx, u64 skip, u8* dst, u64 len)
     PipePin pin(idx);
     if (!pin)
         return 0;
-    return PipeReadTake(*pin.pipe, pin.session, dst, len, /*nonblocking=*/true, PipeReadMode::Peek, nullptr, skip);
+    return PipeReadTake(pin, dst, len, /*nonblocking=*/true, PipeReadMode::Peek, skip);
 }
 
 i64 PipeWriteKernel(u32 idx, const u8* src, u64 len)
@@ -1070,10 +1093,21 @@ i64 PipeFlush(u32 idx)
     // What is in the ring now has to go; later writes are not waited for.
     const u64 target = p.taken + p.count;
     const u64 drops = p.drops;
-    i64 result = 0;
-    while (p.taken < target)
+    // The disconnect threw away what a client had written and not flushed.
+    i64 result = SessionEnded(p, pin.session) ? kEpipe : 0;
+    while (result == 0)
     {
-        if (p.drops != drops || SessionEnded(p, pin.session) || ReadersGone(p))
+        if (p.drops != drops)
+        {
+            // `taken` may have moved on with the bytes of the next session.
+            // After more than one disconnect nothing says any more what the
+            // first one threw away: report a loss.
+            result = p.drops == drops + 1 && p.drop_taken >= target ? 0 : kEpipe;
+            break;
+        }
+        if (p.taken >= target)
+            break;
+        if (ReadersGone(p))
         {
             result = kEpipe;
             break;
@@ -1219,14 +1253,14 @@ i64 PipeMoveImpl(u32 dst_idx, u32 src_idx, u64 len, bool consume, bool nonblocki
         auto flags = LockAcquire(g_pipe_lock);
         Pipe& dst = *dst_pin.pipe;
         Pipe& src = *src_pin.pipe;
-        if (!src.in_use || !dst.in_use || SessionEnded(dst, dst_pin.session) || ReadersGone(dst))
+        if (!src.in_use || !dst.in_use || CutOff(dst, dst_pin) || ReadersGone(dst))
         {
             const bool src_live = src.in_use;
             PipePassBatonLocked(baton, nullptr);
             LockRelease(g_pipe_lock, flags);
             return src_live ? kEpipe : 0;
         }
-        const bool src_ended = SessionEnded(src, src_pin.session);
+        const bool src_ended = CutOff(src, src_pin);
         if (src.count == 0 || src_ended)
         {
             if (src_ended || WritersGone(src))
@@ -1370,6 +1404,7 @@ void PipePoolHostReset()
             p.flush_sequence = 0;
             p.taken = 0;
             p.drops = 0;
+            p.drop_taken = 0;
             p.buf = nullptr;
         }
     }
