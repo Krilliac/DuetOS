@@ -397,6 +397,8 @@ void ResetTcbStorage(Tcb& t)
     t.nodelay = false;
     t.sws_override = false;
     t.max_snd_wnd = 0;
+    t.ack_reply_round_start = 0;
+    t.ack_replies = 0;
     t.peer_fin_seen = false;
     t.peer_fin_seq = 0;
     t.tx_closed = false;

@@ -109,6 +109,17 @@ ACK is answered with `<SEQ=SEG.ACK><CTL=RST>` and the half-open TCB is left
 as it was (RFC 9293 3.10.7.3 and 3.10.7.4). An old duplicate or a blind
 SYN+ACK therefore cannot open the connection.
 
+### Which segments may change a connection
+
+`DeliverSegment` checks the sequence number first (`SegmentSeqAcceptable`),
+then the ACK (`SegmentAckAcceptable`). In a synchronized state the ACK must lie
+in `[snd_una - max window, snd_nxt]` (RFC 5961 section 5): an older ACK in that
+range is normal for reordered data. Only a segment that passes both moves the
+peer MAC, `ts_recent` or the keep-alive state, or delivers data or a FIN. One
+without an ACK flag is dropped in silence. One with an unacceptable ACK is
+answered with our current state, at most ten times in five seconds per
+connection, so two ends that disagree cannot answer each other for ever.
+
 ### Close, the deferred FIN, and leaving the FIN states
 
 - **The FIN is queued behind unsent data** (RFC 9293 3.10.4). `Close()`

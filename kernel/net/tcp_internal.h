@@ -261,6 +261,9 @@ struct Tcb
     bool nodelay;
     bool sws_override; // SWS override timeout fired: release one held segment (DrainSendBuffer)
     u32 max_snd_wnd;   // Max(SND.WND) seen; RFC 9293 3.8.6.2.1 Fs test (DrainSendBuffer)
+    // Replies to unacceptable ACKs are counted per round (AnswerUnacceptableAck).
+    u64 ack_reply_round_start;
+    u32 ack_replies;
     bool peer_fin_seen;
     u32 peer_fin_seq;
     bool tx_closed;
