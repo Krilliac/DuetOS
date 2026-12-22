@@ -34,6 +34,8 @@ void FuzzResetRegistry()
     for (Disk& d : g_disks)
         d = Disk{};
     g_disk_count = 0;
+    for (MbrDiskViews& d : g_mbr_disks)
+        d = MbrDiskViews{};
 }
 } // namespace
 } // namespace duetos::fs::gpt

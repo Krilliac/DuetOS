@@ -34,6 +34,7 @@
 #include "acpi/acpi.h"
 #include "arch/x86_64/serial.h"
 #include "diag/fix_journal.h"
+#include "drivers/storage/block.h"
 #include "fs/page_cache_identity.h"
 #include "fs/dir_snapshot.h"
 #include "fs/duetfs.h"
@@ -1931,8 +1932,8 @@ i64 OpenCanonicalPath(core::Process* p, const char* canon, u64 flags, bool follo
                     return kEROFS;
                 // The create half of O_CREAT: an existing name opens.
                 u8 sbuf[144];
-                if ((flags & kO_CREAT) != 0 && StatFat32Path(static_cast<u8>(mapped.handle),
-                                                             mapped.expected_mount_incarnation, leaf, sbuf) != 0)
+                if ((flags & kO_CREAT) != 0 &&
+                    StatFat32Path(static_cast<u8>(mapped.handle), mapped.expected_mount_incarnation, leaf, sbuf) != 0)
                     return kEROFS;
             }
             return OpenOnFat32Volume(p, static_cast<u8>(mapped.handle), mapped.expected_mount_incarnation, leaf, canon,

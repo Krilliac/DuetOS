@@ -169,13 +169,19 @@ inline bool BlockDeviceSupportsDiscard(u32)
     return false;
 }
 
+inline bool BlockDeviceIsPartition(u32)
+{
+    return false;
+}
+
 inline u32 PartitionBlockDeviceCreate(const char*, u32, u64, u64)
 {
     return 0;
 }
 
 inline u32 PartitionBlockDeviceCreateForGeneration(const char* name, u32 parent_handle, u32 expected_parent_generation,
-                                                   u64 first_lba, u64 last_lba, u32* out_child_generation = nullptr)
+                                                   u64 first_lba, u64 last_lba, u32* out_child_generation = nullptr,
+                                                   bool /*read_only*/ = false)
 {
     if (expected_parent_generation == 0u || BlockDeviceGeneration(parent_handle) != expected_parent_generation)
         return kBlockHandleInvalid;

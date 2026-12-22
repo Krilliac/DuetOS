@@ -695,7 +695,9 @@ u64 Fat32VolumeMountIncarnation(const Volume*)
 {
     return 1u;
 }
-Fat32PinnedVolumeGuard::Fat32PinnedVolumeGuard(const Volume*, u32, u32, u64) : m_slot(0), m_owns(false), m_valid(true) {}
+Fat32PinnedVolumeGuard::Fat32PinnedVolumeGuard(const Volume*, u32, u32, u64) : m_slot(0), m_owns(false), m_valid(true)
+{
+}
 Fat32PinnedVolumeGuard::~Fat32PinnedVolumeGuard() {}
 Fat32CreateStatus Fat32CreateEmptyAtPath(const Volume*, const char*, DirEntry*)
 {

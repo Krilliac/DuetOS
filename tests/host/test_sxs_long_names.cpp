@@ -101,7 +101,9 @@ i64 Fat32ReadFile(const Volume*, const DirEntry* e, void* out, u64 max)
     std::memcpy(out, g_files[e->first_cluster].export_name.c_str(), max);
     return static_cast<i64>(max);
 }
-Fat32PinnedVolumeGuard::Fat32PinnedVolumeGuard(const Volume*, u32, u32, u64) : m_slot(0), m_owns(false), m_valid(true) {}
+Fat32PinnedVolumeGuard::Fat32PinnedVolumeGuard(const Volume*, u32, u32, u64) : m_slot(0), m_owns(false), m_valid(true)
+{
+}
 Fat32PinnedVolumeGuard::~Fat32PinnedVolumeGuard() {}
 bool Fat32ListDirByClusterChecked(const Volume*, u32, DirEntry*, u32, u32*)
 {

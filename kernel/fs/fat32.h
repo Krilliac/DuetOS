@@ -585,7 +585,7 @@ enum class Fat32CreateStatus : u8
     NoSpace,   // the directory needs a cluster and none is free
     OverQuota, // the caller's disk quota allows no further file
     ReadOnly,
-    Refused,   // system-reserved path without a SystemFileWriteScope
+    Refused, // system-reserved path without a SystemFileWriteScope
     Io,
 };
 
