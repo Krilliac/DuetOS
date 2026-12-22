@@ -872,6 +872,8 @@ MapResult ScanLeafForLogical(const u8* buf, u32 buf_len, u16 entries, u32 logica
 // most 5 levels deep in practice; 16 is a generous bound that defends
 // against a corrupt tree spinning the descend loop.
 constexpr u32 kMaxExtentDepth = 16;
+// Directory blocks a lookup, a listing or an insert reads: 16 MiB at 4 KiB.
+constexpr u32 kMaxDirBlocks = 4096;
 
 // Translate a file-logical block index to its physical FS block by
 // descending the inode's extent tree (depth 0 inline, or depth>0 via
@@ -1568,7 +1570,6 @@ static i32 FindInHtreeDir(const Volume& v, const InodeInfo& dir, const char* nam
     // ext4 dir records never straddle a block boundary, and interior
     // dx_node blocks carry a fake inode=0 placeholder that is skipped.
     const u32 bs = v.block_size;
-    constexpr u32 kMaxDirBlocks = 4096; // 4096 * up-to-4 KiB = 16 MiB dir
     u64 off = 0;
     for (u32 blk = 0; blk < kMaxDirBlocks && off < dir.size_bytes; ++blk)
     {
@@ -1603,7 +1604,6 @@ static i32 FindInHtreeDir(const Volume& v, const InodeInfo& dir, const char* nam
     // rec_len covers the index data, and each dx_node block is one fake
     // inode=0 record spanning the block, so both parse as skipped records.
     const u32 bs = v.block_size;
-    constexpr u32 kMaxDirBlocks = 4096; // matches Ext4FindInDir's bound
     u32 produced = 0;
     u64 off = 0;
     u32 blk = 0;
@@ -2455,6 +2455,12 @@ void PutDirentRaw(u8* dst, u32 ino, u16 rec_len, const char* name, u32 name_len,
     if (is_dir && parent_ino.links_count == 0xFFFFu)
         return Err{ErrorCode::Overflow};
 
+    // The lookups read kMaxDirBlocks blocks of a directory. One that claims more
+    // is damaged (or beyond this driver): the insert below would walk every
+    // block of the claimed size and add the name where no lookup sees it.
+    if (parent_ino.size_bytes / bs > kMaxDirBlocks)
+        return Err{ErrorCode::Overflow};
+
     // Duplicate name check.
     Ext4DirEntry existing{};
     auto dup = Ext4FindInDir(v, parent_ino, name, &existing);
@@ -2533,7 +2539,7 @@ void PutDirentRaw(u8* dst, u32 ino, u16 rec_len, const char* name, u32 name_len,
     u64 appended_dir_blk = 0u;
     u64 modified_dir_phys = 0u;
 
-    for (u64 b = 0u; b < parent_blocks && b <= 0xFFFFFFFFull && !inserted; ++b)
+    for (u64 b = 0u; b < parent_blocks && !inserted; ++b)
     {
         u64 phys = 0u;
         const MapResult map = MapLogicalBlockExtent(v, parent_ino, static_cast<u32>(b), sector_size, phys);
@@ -2600,7 +2606,7 @@ void PutDirentRaw(u8* dst, u32 ino, u16 rec_len, const char* name, u32 name_len,
 
     if (!inserted)
     {
-        if (parent_blocks > 0xFFFFFFFFull)
+        if (parent_blocks >= kMaxDirBlocks)
         {
             if (is_dir)
                 (void)FreeBlock(v, sector_size, child_dir_blk);
