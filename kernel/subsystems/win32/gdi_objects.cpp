@@ -2395,41 +2395,12 @@ u8 ResolveWindowDcRop2(u64 hdc)
     return Rop2ModeValid(s->rop2) ? s->rop2 : kRop2CopyPen;
 }
 
-// Clip a caller-supplied rect [x, x+w) x [y, y+h) to a client surface
-// [0, client_w) x [0, client_h) using 64-bit arithmetic so arbitrary i32
-// coordinates cannot wrap. Returns false if the clipped intersection is empty.
-bool ClipRectToClient(i32 x, i32 y, i32 w, i32 h, u32 client_w, u32 client_h, i32* out_x, i32* out_y, u32* out_w,
-                      u32* out_h)
-{
-    if (w <= 0 || h <= 0 || client_w == 0 || client_h == 0)
-        return false;
-    i64 x0 = x;
-    i64 y0 = y;
-    i64 x1 = static_cast<i64>(x) + static_cast<i64>(w);
-    i64 y1 = static_cast<i64>(y) + static_cast<i64>(h);
-    if (x0 < 0)
-        x0 = 0;
-    if (y0 < 0)
-        y0 = 0;
-    if (x1 > static_cast<i64>(client_w))
-        x1 = static_cast<i64>(client_w);
-    if (y1 > static_cast<i64>(client_h))
-        y1 = static_cast<i64>(client_h);
-    if (x1 <= x0 || y1 <= y0)
-        return false;
-    *out_x = static_cast<i32>(x0);
-    *out_y = static_cast<i32>(y0);
-    *out_w = static_cast<u32>(x1 - x0);
-    *out_h = static_cast<u32>(y1 - y0);
-    return true;
-}
-
 // Apply a binary raster op (R2_*) for window-DC PatBlt (is_ellipse == false)
 // or window-DC Ellipse (is_ellipse == true). Destination-independent ops map
-// the colour directly onto the compositor display-list primitives;
-// destination-dependent ops sample the current client pixels from the
-// framebuffer into a bounded staging buffer, apply the exact same bitmap ROP2
-// rasterizer used by memory DCs, and commit via WindowClientBitBlt.
+// the colour directly onto the compositor display-list primitives. The others
+// are recorded with their raster op, so the replay combines them with the
+// window's own content, in order. The destination is never sampled from the
+// screen: what is visible there can belong to another process.
 bool PaintWindowDcWithRop2(u64 hdc, u64 pid, i32 x, i32 y, i32 w, i32 h, u32 fill_rgb, u32 outline_rgb, bool is_ellipse)
 {
     using namespace duetos::drivers::video;
@@ -2469,105 +2440,38 @@ bool PaintWindowDcWithRop2(u64 hdc, u64 pid, i32 x, i32 y, i32 w, i32 h, u32 fil
         return ok;
     }
 
-    u32 cx = 0;
-    u32 cy = 0;
-    u32 cw = 0;
-    u32 ch = 0;
-    i32 rx0 = 0;
-    i32 ry0 = 0;
-    u32 rw = 0;
-    u32 rh = 0;
-    {
-        CompositorLock();
-        const u32 h_comp = HwndToCompositorHandleForCaller(hdc, pid);
-        if (h_comp == kWindowInvalid)
-        {
-            CompositorUnlock();
-            return false;
-        }
-        if (!WindowGetClientRect(h_comp, &cx, &cy, &cw, &ch))
-        {
-            CompositorUnlock();
-            return false;
-        }
-        if (!ClipRectToClient(x, y, w, h, cw, ch, &rx0, &ry0, &rw, &rh))
-        {
-            CompositorUnlock();
-            return true;
-        }
-        CompositorUnlock();
-    }
+    WinGdiFillDesc fill{};
+    fill.shape = is_ellipse ? kWinGdiShapeEllipse : kWinGdiShapeRect;
+    fill.rop2 = rop2;
+    fill.x = x;
+    fill.y = y;
+    fill.w = w;
+    fill.h = h;
+    fill.brush.rgb = fill_rgb;
 
-    const u64 staging_bytes = SurfaceByteSize(rw, rh);
-    if (staging_bytes == 0)
-        return false;
-    auto* staging = static_cast<u32*>(duetos::mm::KMalloc(staging_bytes));
-    if (staging == nullptr)
-        return false;
-
-    const u32 alloc_w = rw;
-    const u32 alloc_h = rh;
     bool ok = false;
     CompositorLock();
     const u32 h_comp = HwndToCompositorHandleForCaller(hdc, pid);
-    if (h_comp != kWindowInvalid && WindowGetClientRect(h_comp, &cx, &cy, &cw, &ch))
+    if (h_comp != kWindowInvalid)
     {
-        i32 cur_x = 0;
-        i32 cur_y = 0;
-        u32 cur_w = 0;
-        u32 cur_h = 0;
-        if (!ClipRectToClient(x, y, w, h, cw, ch, &cur_x, &cur_y, &cur_w, &cur_h))
+        ok = WindowClientFillShape(h_comp, fill);
+        if (ok && is_ellipse)
         {
-            ok = true;
+            WinGdiStrokeDesc ring{};
+            ring.shape = kWinGdiStrokeEllipse;
+            ring.rop2 = rop2;
+            ring.x = x;
+            ring.y = y;
+            ring.w = w;
+            ring.h = h;
+            ring.pen.rgb = outline_rgb;
+            ring.pen.width = 1;
+            ok = WindowClientStroke(h_comp, ring);
         }
-        else
-        {
-            if (cur_w > alloc_w)
-                cur_w = alloc_w;
-            if (cur_h > alloc_h)
-                cur_h = alloc_h;
-            const bool fb_ok = FramebufferAvailable();
-            const FramebufferInfo fb = fb_ok ? FramebufferGet() : FramebufferInfo{};
-            for (u32 dy = 0; dy < cur_h; ++dy)
-            {
-                const u32 sy = cy + static_cast<u32>(cur_y) + dy;
-                u32* dst_row = staging + static_cast<u64>(dy) * cur_w;
-                for (u32 dx = 0; dx < cur_w; ++dx)
-                {
-                    const u32 sx = cx + static_cast<u32>(cur_x) + dx;
-                    if (fb_ok && sx < fb.width && sy < fb.height)
-                        dst_row[dx] = FramebufferReadPixel(sx, sy) & 0x00FFFFFFu;
-                    else
-                        dst_row[dx] = 0x00FFFFFFu;
-                }
-            }
-
-            Bitmap tmp{};
-            tmp.alive = true;
-            tmp.owner_pid = pid;
-            tmp.width = cur_w;
-            tmp.height = cur_h;
-            tmp.pitch = cur_w * 4u;
-            tmp.pixels = staging;
-
-            if (is_ellipse)
-            {
-                PaintFilledEllipseOnBitmapRop(&tmp, x - cur_x, y - cur_y, w, h, fill_rgb, rop2);
-                PaintEllipseOutlineOnBitmapRop(&tmp, x - cur_x, y - cur_y, w, h, outline_rgb, rop2);
-            }
-            else
-            {
-                GdiPaintRectOnBitmapRop(&tmp, 0, 0, static_cast<i32>(cur_w), static_cast<i32>(cur_h), fill_rgb, rop2);
-            }
-
-            WindowClientBitBlt(h_comp, cur_x, cur_y, staging, cur_w, cur_h);
-            const Theme& theme = ThemeCurrent();
-            DesktopCompose(theme.desktop_bg, nullptr);
-            ok = true;
-        }
+        const Theme& theme = ThemeCurrent();
+        DesktopCompose(theme.desktop_bg, nullptr);
     }
     CompositorUnlock();
-    duetos::mm::KFree(staging);
     return ok;
 }
 

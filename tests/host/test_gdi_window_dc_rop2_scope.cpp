@@ -283,8 +283,8 @@ void TestEllipseOutlineAndArguments()
     EXPECT_EQ(PixelOf(1, 5, 5), kColourB);
     EXPECT_TRUE(Paint(kHwndA, kPidA, win32::kRop2MergePen, -2147483647 - 1, -2147483647 - 1, 2147483647, 2147483647,
                       0xFFFFFF, 0, false));
-    EXPECT_TRUE(Paint(kHwndA, kPidA, win32::kRop2MergePen, 2147483647, 2147483647, 2147483647, 2147483647, 0xFFFFFF, 0,
-                      false));
+    EXPECT_TRUE(
+        Paint(kHwndA, kPidA, win32::kRop2MergePen, 2147483647, 2147483647, 2147483647, 2147483647, 0xFFFFFF, 0, false));
     EXPECT_EQ(PixelOf(0, 5, 5), kColourA);
 }
 } // namespace

@@ -2463,11 +2463,9 @@ Only glyph foreground pixels are drawn, preserving the window contents between s
   destination-independent codes (`R2_BLACK`, `R2_NOTCOPYPEN`,
   `R2_COPYPEN`, `R2_WHITE`) fill flat instead of
   read-modify-writing, and `R2_NOP` short-circuits to no store at
-  all. GAP: window DCs still honour only `R2_BLACK` / `R2_WHITE`,
-  applied as a colour transform rather than a read-modify-write
-  against the framebuffer — the compositor display list carries a
-  colour but no raster-op channel (`// GAP:` markers on the
-  window-DC `PatBlt` and `Ellipse` arms of `gdi_objects.cpp`).
+  all. On a window DC, `PatBlt` and `Ellipse` record the raster op in
+  the display list, which combines it with the window's own content
+  (`PaintWindowDcWithRop2`; `tests/host/test_gdi_window_dc_rop2_scope.cpp`).
 - Region API (rect-list): `CreateRectRgn`, `CreateRectRgnIndirect`,
   `CombineRgn`, `SetRectRgn`, `GetRgnBox`, `PtInRegion`,
   `RectInRegion`, `OffsetRgn`, `EqualRgn` — REAL. `CombineRgn` runs

@@ -19323,3 +19323,11 @@ Rejected:
 - First-fit fallback (what the curated preload did): the address is the same in every process.
 - A scan over all of user space from a random start: a 64-bit DLL could land terabytes away, and 32-bit relocations in a low image would truncate.
 - Negative relocation deltas to use the space below the preferred base: `DllLoad` takes an unsigned delta and nothing needs that space.
+
+### Raster ops on a window DC live in the display list (2026-12-21, s-draw-scope)
+
+- `PatBlt` and `Ellipse` with an op that keeps the destination are recorded with that op; the replay combines them with the window's own content, in order. GDI code never reads the framebuffer.
+
+Rejected:
+- Sampling the screen under the window: what is visible there can belong to another process or to the sign-in screen, and a covered or moved window would keep those pixels.
+- Replaying the window into a staging buffer and recording the result as a blit: up to 4 MiB per call against a 256 KiB payload pool, so larger areas were silently dropped.
