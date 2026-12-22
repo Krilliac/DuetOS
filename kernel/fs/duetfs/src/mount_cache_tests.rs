@@ -52,6 +52,10 @@ pub(crate) struct Medium {
     /// `(start, bytes)` of a caller buffer someone else keeps storing to: each
     /// block write first changes one byte of every page of it.
     pub(crate) racing_store: Cell<Option<(*mut u8, usize)>>,
+    /// The next single-block read of this block arrives with one bit wrong.
+    flip_once: Cell<Option<u32>>,
+    /// Runs once, inside the next multi-block read.
+    in_read_many: Cell<Option<fn(&Medium)>>,
 }
 
 impl Medium {
@@ -64,6 +68,8 @@ impl Medium {
             log: RefCell::new(None),
             budget: Cell::new(None),
             racing_store: Cell::new(None),
+            flip_once: Cell::new(None),
+            in_read_many: Cell::new(None),
         }
     }
 
@@ -107,12 +113,19 @@ unsafe extern "C" fn read_cb(cookie: *mut c_void, lba: u32, dst: *mut u8) -> i32
         return -1;
     };
     unsafe { core::ptr::copy_nonoverlapping(src.as_ptr(), dst, BLOCK_SIZE) };
+    if m.flip_once.get() == Some(lba) {
+        m.flip_once.set(None);
+        unsafe { *dst.add(9) ^= 0x10 };
+    }
     0
 }
 
 unsafe extern "C" fn read_many_cb(cookie: *mut c_void, lba: u32, count: u32, dst: *mut u8) -> i32 {
     let m = unsafe { &*(cookie as *const Medium) };
     m.reads.set(m.reads.get() + 1);
+    if let Some(hook) = m.in_read_many.take() {
+        hook(m);
+    }
     let blocks = m.blocks.borrow();
     let Some(src) = blocks.get(lba as usize..(lba + count) as usize) else {
         return -1;
@@ -455,6 +468,72 @@ fn a_failed_transaction_drops_the_state_at_every_failure_point() {
         }
         assert!(points > 6, "{what}: only {points} failure points");
     }
+}
+
+#[test]
+fn a_block_damaged_once_on_its_way_in_does_not_stay_damaged() {
+    let _hold = MetaLockGuard::acquire().expect("lock");
+    let m = Medium::formatted(128);
+    let d = m.desc(0x1_0000_0011);
+    let (_, dir) = create(&d, "/dir", NODE_KIND_DIR);
+    assert_ne!(dir, 0);
+    assert_eq!(create(&d, "/dir/f", NODE_KIND_FILE).0, STATUS_OK);
+    let mut damaged = 0;
+    let mut refused = 0;
+    for lba in 0..128 {
+        // The first call of a mount reads every block a lookup needs.
+        assert_eq!(duetfs_forget_mounts(), STATUS_OK);
+        m.flip_once.set(Some(lba));
+        let first = stat(&d, "/dir/f").0;
+        if m.flip_once.take().is_some() {
+            assert_eq!(first, STATUS_OK, "block {lba} was not read");
+            continue;
+        }
+        damaged += 1;
+        refused += u32::from(first != STATUS_OK);
+        // The medium is fine, so the next lookup and the next change work.
+        assert_eq!(stat(&d, "/dir/f").0, STATUS_OK, "lookup after block {lba}");
+        assert_eq!(
+            create(&d, &std::format!("/dir/n{lba}"), NODE_KIND_FILE).0,
+            STATUS_OK,
+            "create after block {lba}"
+        );
+    }
+    std::println!("duetfs: {damaged} blocks damaged once, {refused} lookups refused");
+    // Superblock, bitmap, CRC table, node table and two directory blocks.
+    assert!(damaged >= 6 && refused >= 5, "{damaged} damaged, {refused} refused");
+    view(&m.blocks.borrow());
+}
+
+#[test]
+fn a_call_inside_another_leaves_no_state() {
+    let _hold = MetaLockGuard::acquire().expect("lock");
+    const ID: u64 = 0x1_0000_0012;
+    let m = Medium::formatted(128);
+    let d = m.desc(ID);
+    let (_, id) = create(&d, "/data", NODE_KIND_FILE);
+    let data = pattern(3 * BLOCK_SIZE, 5);
+    assert_eq!(write(&d, id, 0, &data), STATUS_OK);
+    assert_eq!(stat(&d, "/data").0, STATUS_OK);
+
+    // The read runs on kept state; while its data is on the way, the same task
+    // creates a file. The state the read started from is now out of date.
+    m.in_read_many.set(Some(|m| {
+        assert_eq!(create(&m.desc(ID), "/inner", NODE_KIND_FILE).0, STATUS_OK);
+    }));
+    let mut got = alloc::vec![0u8; data.len()];
+    let mut n = 0usize;
+    let st = unsafe { duetfs_read_file(&d, id, 0, got.as_mut_ptr().cast(), got.len(), &mut n) };
+    assert_eq!((st, n), (STATUS_OK, data.len()));
+    assert_eq!(got, data);
+    assert!(m.in_read_many.take().is_none(), "the read did not reach the device");
+
+    let opens = FS_OPENS.with(|n| n.get());
+    assert_eq!(stat(&d, "/inner").0, STATUS_OK);
+    assert_eq!(FS_OPENS.with(|n| n.get()) - opens, 1, "the next call mounts from the device");
+    assert_eq!(create(&d, "/after", NODE_KIND_FILE).0, STATUS_OK);
+    let names: Vec<String> = view(&m.blocks.borrow()).into_iter().map(|(n, _)| n).collect();
+    assert_eq!(names, ["after", "data", "inner"]);
 }
 
 #[test]
