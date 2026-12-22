@@ -272,7 +272,7 @@ named export is real. Page-level limits:
 | `userenv` | 27 | `userland/libs/userenv/` |
 | `uxtheme` | 41 | `userland/libs/uxtheme/` |
 | `vcruntime140_1` | 0 | `userland/libs/vcruntime140_1/` |
-| `vcruntime140_32` | 26 | `userland/libs/vcruntime140_32/` |
+| `vcruntime140_32` | 27 | `userland/libs/vcruntime140_32/` |
 | `vcruntime140` | 44 | `userland/libs/vcruntime140/` |
 | `version_32` | 10 | `userland/libs/version_32/` |
 | `version` | 16 | `userland/libs/version/` |
