@@ -6,13 +6,15 @@
 > channel loop run in process context on a worker thread
 >
 > **Maturity:** active — encrypted PSK-authenticated shell + desktop
-> over TCP; single channel per session, no public-key auth (see v0 limits)
+> over TCP; one channel at a time per session, no public-key auth (see
+> v0 limits)
 
 DRSH is DuetOS's native equivalent of SSH: a single authenticated,
 encrypted carrier that multiplexes an interactive terminal channel and
 a remote-desktop (framebuffer + input) channel. It is **not**
-bit-compatible with SSH-2 — the kernel does not (yet) have the big-int
-crypto that public-key auth needs.
+bit-compatible with SSH-2 and has no public-key login. The crypto exists
+(`kernel/crypto`: RSA, P-256, X25519, Ed25519); what is missing is a DRSH
+auth method and key storage.
 
 | Property | Value |
 |---|---|
@@ -21,7 +23,7 @@ crypto that public-key auth needs.
 | Frame integrity | HMAC-SHA256, 16-byte tag |
 | Password KDF | PBKDF2-HMAC-SHA256, 100000 iters (SPAKE2+ verifier) |
 | Auth | RFC 9383 SPAKE2+ over P-256 (v3, `0x0003`); legacy v2 (`0x0002`) disabled by default |
-| Channels per session | 1 (shell **or** desktop), v0 |
+| Channels per session | One open at a time (shell or desktop); more in sequence after a close |
 | Concurrent sessions | Up to 8 independent authenticated sessions, each with its own worker and key state. |
 
 Source: [`kernel/net/drsh/`](../../kernel/net/drsh/). Shell command:
@@ -104,6 +106,9 @@ kernel objects created through `/mnt/c` and `C:/` are different path domains.
 
 The default plan is two non-destructive agents (`recon` and `operator`),
 launched concurrently so the campaign exercises independent DRSH connections.
+Only one shell channel may be open on the whole server, so if the two
+agents' shells overlap, the second is refused (CHANNEL_DENIED) and the
+campaign reports a failure.
 The built-in `control` profile writes one marker under `/tmp`, reads it back, and
 checks a capability-denied operation; select it only with the explicit guest
 control acknowledgement:
@@ -184,15 +189,16 @@ the guest reachable beyond loopback remains a separate operator decision.
 ## Threat model
 
 DRSH defends against an attacker on the wire — passive eavesdropping
-and active tampering — but **trusts the local host**. The pre-shared
-key lives in kernel state (`g_global.password`) and is rotated by the
-admin. A compromised admin shell trivially defeats this; that's
+and active tampering — but **trusts the local host**. The kernel stores
+a SPAKE2+ verifier (random salt, w0, L), not the password; the plaintext
+is kept only while legacy v2 is enabled. The admin rotates it. A compromised admin shell trivially defeats this; that's
 outside the model and consistent with the way SSH treats `/etc/shadow`.
 
 Specifically, DRSH provides:
 
-- **Confidentiality** of every byte after `AUTH_OK` (AES-CTR keystream
-  derived from PMK + both-side nonces).
+- **Confidentiality** of every byte after `AUTH_OK` (AES-CTR keys derived
+  from a fresh SPAKE2+ `K_shared`; a password leaked later does not decrypt
+  old captures).
 - **Per-frame integrity** (HMAC-SHA256-128 over the cleartext header
   and the ciphertext; encrypt-then-MAC; constant-time tag compare).
 - **Replay, reflection and drop protection** (protocol version 2): each
@@ -203,9 +209,9 @@ Specifically, DRSH provides:
   session is torn down. Cross-session replays fail because the session
   keys themselves are derived from fresh nonces. A version-1 client is
   refused at HELLO.
-- **No password exfil**: the password never crosses the wire, only an
-  HMAC-SHA256 response under a PBKDF2-derived PMK salted with the
-  server's per-session nonce.
+- **No password exfil**: the password never crosses the wire and a
+  recorded handshake gives no offline guess. With legacy v2 enabled the
+  older PBKDF2 / HMAC properties apply, without forward secrecy.
 - **Brute-force lockout**: keyed **per peer IPv4 address**
   (`kernel/net/drsh/drsh_lockout.{h,cpp}`): after `kDrshLockoutThreshold`
   (5) consecutive handshakes from one address that complete AUTH with a
@@ -225,12 +231,10 @@ Specifically, DRSH provides:
 
 DRSH does **not** provide:
 
-- **Public-key auth**. No RSA / DH / curve25519 in the kernel yet.
-- **Forward secrecy** between successive sessions sharing a password.
-  Compromising the password retroactively decrypts captured traffic
-  because PMK is a deterministic function of `(password, nonce_s)`. A
-  follow-up ECDHE handshake variant will land once an in-tree
-  big-int + curve subsystem exists.
+- **Public-key auth**. There is no DRSH auth method or key storage for it.
+- **Forward secrecy on legacy v2**. There the PMK is a deterministic
+  function of `(password, nonce_s)`, so a compromised password decrypts
+  captured v2 traffic.
 
 ## Threading & Locking Model
 
@@ -239,13 +243,13 @@ DRSH does **not** provide:
   observed between accept probes. Each accepted connection reserves one of
   eight session slots and gets its own worker task and TCB.
 - Each session's **channel loop** runs synchronously on its own worker: it
-  drives the handshake, then services exactly one channel (shell or desktop)
-  before tearing down. A bounded receive timeout lets stop request workers
+  drives the handshake, then services one channel at a time (shell or
+  desktop), accepting another `CHANNEL_OPEN` after a close. A bounded receive timeout lets stop request workers
   without closing a socket from a foreign task.
 - All socket I/O blocks in process context; nothing in DRSH runs from an
   IRQ handler. Session keys and counters live in per-connection slots;
   aggregate status and lockout state are protected by the DRSH state lock.
-  The pre-shared password in `g_global.password` cannot rotate while the
+  The password verifier cannot rotate while the
   listener or any session worker is active.
 
 ## Wire protocol
@@ -343,16 +347,19 @@ S -> C : CHANNEL_OPEN_ACK { channel_id(1) }
 ... ChannelData frames flow until either side sends ChannelClose.
 ```
 
-Only one channel is open per session in v0 (the server runs the
-channel's service loop synchronously). Open a fresh session for the
-other kind.
+A session has one open channel at a time and can open others in
+sequence after a close (the server runs each channel's service loop
+synchronously). Only one shell channel may be open on the whole server: a
+second shell open is answered with CHANNEL_DENIED reason 1, and that
+session stays usable. Desktop channels have no such limit.
 
 #### Shell channel (`channel_id = 1`)
 
 Inbound `CHANNEL_DATA` is treated as one UTF-8 command line per frame
 (trailing CRLF stripped). The server runs the line through the kernel
 shell's `Dispatch()` and tees the resulting console writes back as
-one `CHANNEL_DATA` frame, then sends a `"drsh$ "` prompt. The line
+one `CHANNEL_DATA` frame, then sends a `"drsh$ "` prompt. Output past
+about 4 KB per command is dropped with no marker. The line
 `exit` / `quit` triggers a graceful `CHANNEL_CLOSE`.
 
 #### Desktop channel (`channel_id = 2`)
@@ -361,11 +368,14 @@ Inbound `CHANNEL_DATA` carries input events; outbound `CHANNEL_DATA`
 carries framebuffer tile updates. The payload's first byte is a
 sub-type:
 
-The desktop `CHANNEL_OPEN` payload is either the legacy one-byte desktop kind
-or `kind(1) width_be(2) height_be(2)`. Non-zero dimensions request a
-nearest-neighbour downscaled stream, clamped to the native framebuffer; the
-legacy form requests native dimensions. Every refresh begins with a new
-`FrameStart`, so a client can validate each frame independently.
+The desktop `CHANNEL_OPEN` payload is the legacy one-byte desktop kind,
+`kind(1) width_be(2) height_be(2)`, or that plus `flags(1)` (0x01 =
+accept partial frames). Non-zero dimensions request a nearest-neighbour
+downscaled stream, clamped to the native framebuffer; the one-byte form
+requests native dimensions. A `FrameStart` with flag 0x01 carries only
+the changed 64x64 blocks; the first frame, a frame after a resize and
+periodic refreshes are complete. The source framebuffer may be 24-bit or
+any 32-bit layout; the wire is always BGRA8888.
 
 | Sub-type | Direction | Payload (after sub-type byte) |
 |---|---|---|
@@ -374,7 +384,7 @@ legacy form requests native dimensions. Every refresh begins with a new
 | 2 `FrameEnd` | S → C | (empty) |
 | 3 `InputKey` | C → S | `code_le(2) modifiers press(1)` |
 | 4 `InputMouse` | C → S | `dx_be(i16) dy_be(i16) buttons` |
-| 5 `ResizeAck` | C → S | reserved; ignored in v0 |
+| 5 `ResizeAck` | C → S | `width_be(2) height_be(2)`; changes the stream size (0, 0 = native) |
 
 Input events the channel injects (`InputKey`, `InputMouse`) are tagged
 `InputSource::Remote` (`MakeRemoteKeyEvent` / `MakeRemoteMousePacket` in
@@ -411,10 +421,10 @@ Known limits (GAP): text fields and selections inside the other desktop apps
 are not tracked per line. The pointer is shared: the client can move it, so a
 local user who clicks without looking clicks where the client left it.
 
-Tile geometry is 32 × 30 pixels max per frame (chosen so
+Tile geometry is 32 × 30 pixels max per tile (chosen so
 `32 * 30 * 4 + 9` ≤ `kDrshMaxPayload`); tail rows / columns of the
-framebuffer come back as smaller tiles. The server sends a full
-frame, then drains one `Recv` of input before sending the next
+framebuffer come back as smaller tiles. The server sends a frame,
+then drains one `Recv` of input before sending the next
 frame — input is responsive, redraws are batched.
 
 ## v0 limits
@@ -426,28 +436,25 @@ future slice that lifts it.
   independent authenticated sessions. Lifted by adding dynamic session
   allocation and a scheduler-backed worker pool when a larger fleet is
   needed.
-- **Pre-shared key only.** No public-key auth. Lifted by adding
-  ECDHE on top of an in-tree curve25519 implementation.
-- **Single channel per session.** The service runs the channel
+- **Pre-shared password only.** No public-key auth. Lifted by adding a
+  DRSH public-key auth method and key storage on top of `kernel/crypto`.
+- **One open channel per session.** The service runs the channel
   loop synchronously. Lifted by adding per-channel kernel tasks
   with channel-multiplexing.
-- **No damage tracking on desktop channel.** Every redraw sends
-  the full framebuffer. Lifted by reading the framebuffer driver's
-  `g_damage` union and only emitting tiles that intersect it.
-- **32-bit BGRA framebuffer only.** Other depths refuse the
-  channel cleanly. Lifted when the framebuffer driver gains
-  configurable-depth support.
+- **One shell channel per server.** Lifted by giving each session its own
+  shell and console capture state.
 
 ## Self-test
 
 `DrshSelfTest()` runs at boot, derives session keys from a known
 PMK + nonces, encrypt-then-MACs a 13-byte message through an
 in-memory transport, verifies the decrypt + MAC-check returns the original
-plaintext, and covers the brute-force lockout state machine. Emits one
+plaintext, covers the brute-force lockout state machine and runs a
+SPAKE2+ handshake. Emits one
 explicit `PASS` line so CI can grep for it:
 
 ```
-[net/drsh-selftest] PASS (frame round-trip + integrity + lockout)
+[net/drsh-selftest] PASS (frame round-trip + integrity + lockout + spake2p)
 ```
 
 ## Reading the source
