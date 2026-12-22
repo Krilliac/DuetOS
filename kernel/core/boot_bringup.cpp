@@ -233,6 +233,7 @@
 #include "fs/page_cache_identity.h"
 #include "fs/quota.h"
 #include "fs/quota_bridge.h"
+#include "fs/quota_policy.h"
 #include "fs/updater.h"
 #include "fs/pkg_manager.h"
 #include "fs/pkg_vfs_store.h"
@@ -3272,6 +3273,10 @@ void BootBringupDevices(bool force_net_smoke)
         }
         __atomic_store_n(&g_boot_disk_mounts_published, true, __ATOMIC_RELEASE);
     }
+
+    // Disk quotas saved on the system volume apply to what is mounted now and
+    // to later mounts.
+    duetos::fs::quota::QuotaPolicyLoad();
 
     // Now that FAT32 volumes are probed and mounted, load any guard
     // exceptions persisted to GUARD.DAT on the DuetOS-owned volume.

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "util/types.h"
+#include "fs/quota_hooks.h"
 #include "fs/exfat.h"
 #include "fs/fat32.h"
 #include "fs/path_limits.h"

@@ -7,6 +7,7 @@
 #include "fs/ext4.h"
 #include "fs/fat32.h"
 #include "fs/ntfs.h"
+#include "fs/quota_policy.h"
 #include "fs/tmpfs.h"
 #include "fs/vfs.h"
 #include "log/klog.h"
@@ -244,6 +245,8 @@ MountId MountPinnedImpl(const char* mount_point, FsType fs_type, u32 block_handl
     if (assigned != kInvalidMountId)
     {
         KLOG_INFO_S("fs/mount", "registered", "mount_point", mount_point);
+        // Outside the table lock: the policy takes a sleeping mutex.
+        quota::QuotaPolicyOnMount(mount_point, fs_type, block_handle);
     }
     return assigned;
 }
@@ -436,6 +439,7 @@ bool VfsUmount(MountId id)
     if (removed)
     {
         KLOG_INFO_S("fs/mount", "unregistered", "mount_point", mp_copy);
+        quota::QuotaPolicyOnUmount(mp_copy);
     }
     return removed;
 }

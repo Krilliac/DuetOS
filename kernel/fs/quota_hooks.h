@@ -43,6 +43,9 @@ struct QuotaHookTarget
 
 struct QuotaHookTable
 {
+    /// True when a quota is enforced on `target`, so a caller can skip the
+    /// size lookup a charge needs when it is not.
+    bool (*active)(const QuotaHookTarget& target);
     /// Charge `inodes` plus the blocks a file gains going from `old_bytes`
     /// to `new_bytes`. False refuses the operation and charges nothing.
     /// `*out_uid` (optional) receives the uid charged.
@@ -53,6 +56,12 @@ struct QuotaHookTable
 };
 
 inline const QuotaHookTable* g_quota_hooks = nullptr;
+
+inline bool QuotaHookActive(const QuotaHookTarget& target)
+{
+    const QuotaHookTable* table = g_quota_hooks;
+    return table != nullptr && table->active(target);
+}
 
 inline bool QuotaHookCharge(const QuotaHookTarget& target, u32 inodes, u64 old_bytes, u64 new_bytes,
                             u32* out_uid = nullptr)
@@ -121,6 +130,42 @@ class QuotaHookReservation
     u32 m_uid = kQuotaCallerUid;
     bool m_ok;
     bool m_kept = false;
+};
+
+/// The size side of one write or truncate through a file handle. The current
+/// size is read (through `current_size`) only when a quota is enforced;
+/// otherwise every size is 0 and the charge and refund do nothing.
+///
+/// GAP: the old size is read outside the write's own lock, so two handles
+/// extending one file at once can both be charged for it - revisit if the
+/// Win32 routes take the VfsQuota mutation lock.
+///
+/// Ownership: values only. Thread affinity: the calling task.
+class QuotaHookResize
+{
+  public:
+    template <typename SizeFn>
+    QuotaHookResize(bool applies, const QuotaHookTarget& target, SizeFn&& current_size)
+        : m_target(target), m_active(applies && QuotaHookActive(target)), m_old(m_active ? current_size() : 0u)
+    {
+    }
+
+    const QuotaHookTarget& Target() const { return m_target; }
+    u64 Old() const { return m_old; }
+    u64 GrownTo(u64 new_end) const { return (m_active && new_end > m_old) ? new_end : m_old; }
+    /// Refund what a successful truncate to `new_size` freed.
+    void ShrunkTo(u64 new_size) const
+    {
+        if (m_active && new_size < m_old)
+        {
+            QuotaHookRelease(m_target, kQuotaCallerUid, 0u, m_old, new_size);
+        }
+    }
+
+  private:
+    QuotaHookTarget m_target;
+    bool m_active;
+    u64 m_old;
 };
 
 } // namespace duetos::fs::quota

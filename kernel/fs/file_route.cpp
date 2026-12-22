@@ -1477,6 +1477,18 @@ static u64 WriteForProcessImpl(::duetos::core::Process* proc, u64 handle, const 
     if (h.kind == Process::FsBackingKind::Ramfs)
         return u64(-1); // ramfs is .rodata
 
+    const ::duetos::fs::quota::QuotaHookResize quota_file(
+        h.kind == Process::FsBackingKind::Fat32 || h.kind == Process::FsBackingKind::RamVol,
+        {h.kind == Process::FsBackingKind::Fat32 ? ::duetos::fs::quota::QuotaHookBackend::Fat32
+                                                 : ::duetos::fs::quota::QuotaHookBackend::RamVol,
+         h.kind == Process::FsBackingKind::Fat32 ? h.fat32_volume_idx : 0u, nullptr},
+        [&h] { return HandleSize(h); });
+    const u64 quota_end = (len > u64(-1) - h.cursor) ? u64(-1) : h.cursor + len;
+    ::duetos::fs::quota::QuotaHookReservation growth(quota_file.Target(), 0u, quota_file.Old(),
+                                                     quota_file.GrownTo(quota_end));
+    if (!growth.Ok())
+        return u64(-1); // over the disk quota
+
     if (h.kind == Process::FsBackingKind::RamVol)
     {
         if (IsKernelPrivateRamVolPath(h.ramvol_path))
@@ -1489,6 +1501,7 @@ static u64 WriteForProcessImpl(::duetos::core::Process* proc, u64 handle, const 
         const duetos::i64 wrote = duetos::fs::RamVolWrite(h.ramvol_path, h.cursor, src, len, &ram_node);
         if (wrote < 0)
             return u64(-1);
+        growth.KeepUpTo(h.cursor + static_cast<u64>(wrote));
         // Keep Linux file mmaps of the same file coherent (page cache): by
         // the node the write reached, never by re-resolving the path.
         PageCacheNoteBackingWrite(BackingIdentityOf(Process::kLinuxFdBackingRamVol, 0, ram_node, 0), h.ramvol_path,
@@ -1626,6 +1639,7 @@ static u64 WriteForProcessImpl(::duetos::core::Process* proc, u64 handle, const 
                                              h.cursor);
             return u64(-1);
         }
+        growth.KeepUpTo(h.cursor + u64(wrote));
         if (h.cursor > size_before)
             PageCacheNoteBackingTruncate(BackingIdentityFat32(h.fat32_volume_idx, h.fat32_entry), h.fat32_path,
                                          h.cursor);
@@ -1697,6 +1711,7 @@ static u64 WriteForProcessImpl(::duetos::core::Process* proc, u64 handle, const 
     }
     if (wrote < 0)
         return u64(-1);
+    growth.KeepUpTo(write_at + u64(wrote));
     if (branch == LegacyWriteBranch::InPlace)
     {
         PageCacheNoteBackingWrite(BackingIdentityFat32(h.fat32_volume_idx, h.fat32_entry), h.fat32_path, write_at, src,
@@ -1785,9 +1800,19 @@ u64 TruncateForProcess(::duetos::core::Process* proc, u64 handle, i64 new_size)
         const u64 target_size = (new_size < 0) ? h.cursor : static_cast<u64>(new_size);
         // Shrinks free frames, grows zero-fill against the quota; a sealed
         // file refuses. Noted by the node the truncate reached, as writes are.
+        const ::duetos::fs::quota::QuotaHookResize quota_file(
+            h.kind == Process::FsBackingKind::Fat32 || h.kind == Process::FsBackingKind::RamVol,
+            {h.kind == Process::FsBackingKind::Fat32 ? ::duetos::fs::quota::QuotaHookBackend::Fat32
+                                                     : ::duetos::fs::quota::QuotaHookBackend::RamVol,
+             h.kind == Process::FsBackingKind::Fat32 ? h.fat32_volume_idx : 0u, nullptr},
+            [&h] { return HandleSize(h); });
+        ::duetos::fs::quota::QuotaHookReservation growth(quota_file.Target(), 0u, quota_file.Old(),
+                                                         quota_file.GrownTo(target_size));
         duetos::u64 ram_node = 0;
-        if (!duetos::fs::RamVolTruncate(h.ramvol_path, target_size, &ram_node))
+        if (!growth.Ok() || !duetos::fs::RamVolTruncate(h.ramvol_path, target_size, &ram_node))
             return u64(-1);
+        growth.Keep();
+        quota_file.ShrunkTo(target_size);
         PageCacheNoteBackingTruncate(BackingIdentityOf(Process::kLinuxFdBackingRamVol, 0, ram_node, 0), h.ramvol_path,
                                      target_size);
         PublishHandleModify(h);
@@ -1831,6 +1856,16 @@ u64 TruncateForProcess(::duetos::core::Process* proc, u64 handle, i64 new_size)
             return u64(-1);
         trunc_pin.expected_incarnation = live_inc;
     }
+    const ::duetos::fs::quota::QuotaHookResize quota_file(
+        h.kind == Process::FsBackingKind::Fat32 || h.kind == Process::FsBackingKind::RamVol,
+        {h.kind == Process::FsBackingKind::Fat32 ? ::duetos::fs::quota::QuotaHookBackend::Fat32
+                                                 : ::duetos::fs::quota::QuotaHookBackend::RamVol,
+         h.kind == Process::FsBackingKind::Fat32 ? h.fat32_volume_idx : 0u, nullptr},
+        [&h] { return HandleSize(h); });
+    ::duetos::fs::quota::QuotaHookReservation growth(quota_file.Target(), 0u, quota_file.Old(),
+                                                     quota_file.GrownTo(target_size));
+    if (!growth.Ok())
+        return u64(-1); // over the disk quota
     BackingFileIdentity before{};
     fat32::DirEntry refreshed{};
     {
@@ -1846,6 +1881,8 @@ u64 TruncateForProcess(::duetos::core::Process* proc, u64 handle, i64 new_size)
             !fat32::Fat32EntryAtSlot(vol, h.fat32_entry.slot_pos, h.fat32_entry.slot_gen, &refreshed))
             return u64(-1);
     }
+    growth.Keep();
+    quota_file.ShrunkTo(target_size);
     PageCacheNoteBackingTruncate(before, h.fat32_path, target_size);
 
     // This handle follows the file to its (possibly new) slot generation.
@@ -2038,13 +2075,16 @@ u64 CreateForProcess(::duetos::core::Process* proc, const char* path, const void
             return u64(-1);
         if (init_len > 0 && init_bytes != nullptr)
         {
+            ::duetos::fs::quota::QuotaHookReservation blocks(
+                {::duetos::fs::quota::QuotaHookBackend::RamVol, 0u, nullptr}, 0u, 0u, init_len);
             duetos::u64 ram_node = 0;
-            const i64 wrote = duetos::fs::RamVolWrite(rv_abs, 0, init_bytes, init_len, &ram_node);
+            const i64 wrote = blocks.Ok() ? duetos::fs::RamVolWrite(rv_abs, 0, init_bytes, init_len, &ram_node) : -1;
             if (wrote < 0 || static_cast<u64>(wrote) != init_len || ram_node != created_node)
             {
                 rollback_create();
                 return u64(-1);
             }
+            blocks.Keep();
             PageCacheNoteBackingWrite(BackingIdentityOf(Process::kLinuxFdBackingRamVol, 0, ram_node, 0), rv_abs, 0,
                                       init_bytes, init_len);
         }
@@ -2136,7 +2176,11 @@ u64 CreateForProcess(::duetos::core::Process* proc, const char* path, const void
         Fat32RoutePinGuard pin_guard(vol, create_pin);
         if (!pin_guard.Valid())
             return u64(-1);
-        const i64 created = fat32::Fat32CreateAtPath(vol, disk_rest, init_bytes, init_len);
+        ::duetos::fs::quota::QuotaHookReservation blocks(
+            {::duetos::fs::quota::QuotaHookBackend::Fat32, disk_idx, nullptr}, 0u, 0u, init_len);
+        const i64 created = blocks.Ok() ? fat32::Fat32CreateAtPath(vol, disk_rest, init_bytes, init_len) : -1;
+        if (created >= 0)
+            blocks.Keep();
         if (created < 0)
         {
             SerialWrite("[fs/route] create: Fat32CreateAtPath failed path=\"");

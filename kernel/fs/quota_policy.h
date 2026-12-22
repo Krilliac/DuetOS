@@ -37,6 +37,7 @@ namespace duetos::fs::quota
 
 inline constexpr u32 kQuotaPolicyMaxMounts = kMaxMounts;
 inline constexpr u32 kQuotaPolicyMaxUsers = 8u;
+inline constexpr u64 kQuotaPolicyMaxUid = 0xFFFFFFFFull; ///< exclusive; the last value means "the caller"
 inline constexpr u64 kQuotaPolicyGraceTicks = 7ull * 24ull * 3600ull * 100ull; ///< 7 days at 100 Hz
 /// Big enough for `QuotaPolicySerialize` with every slot full.
 inline constexpr u32 kQuotaPolicyTextCap = 16384u;

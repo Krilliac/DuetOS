@@ -23,6 +23,7 @@
 #include "fs/fat32_geometry.h"
 #include "fs/fat32_internal.h"
 #include "fs/fat32_write_internal.h"
+#include "fs/quota_hooks.h"
 #include "mm/kheap.h"
 #include "util/compiler.h"
 
@@ -31,6 +32,15 @@ namespace duetos::fs::fat32
 
 using namespace internal;
 using namespace internal_write;
+
+namespace
+{
+// Disk quota: the policy resolves the volume pointer to its registry index.
+quota::QuotaHookTarget QuotaTarget(const Volume* v)
+{
+    return {quota::QuotaHookBackend::Fat32, 0u, v};
+}
+} // namespace
 
 namespace
 {
@@ -642,6 +652,8 @@ bool DeleteInDir(const Volume* v, u32 dir_cluster, const char* name, bool moving
     (void)Fat32SlotGenerationBump(*v, slot_pos);
     if (!keep_chain && fc.first_cluster >= 2)
         Fat32ReleaseChain(*v, fc.first_cluster);
+    if (!moving)
+        quota::QuotaHookRelease(QuotaTarget(v), quota::kQuotaCallerUid, 1u, fc.size, 0u);
 
     if (dir_cluster == v->root_cluster)
     {
@@ -834,10 +846,16 @@ i64 Fat32CreateInRoot(const Volume* v, const char* name, const void* buf, u64 le
         return -1;
     if (Fat32ReservedPathRefused(*v, name))
         return -1;
+    quota::QuotaHookReservation inode(QuotaTarget(v), 1u, 0u, 0u);
+    if (!inode.Ok())
+        return -1;
     internal::Fat32InvalidatePathCache(v);
     const i64 rc = CreateInDir(v, v->root_cluster, name, buf, len);
     if (rc >= 0)
+    {
+        inode.Keep();
         internal::Fat32InvalidatePathCache(v);
+    }
     return rc;
 }
 
@@ -855,9 +873,15 @@ i64 Fat32CreateAtPath(const Volume* v, const char* path, const void* buf, u64 le
     char basename[128];
     if (!ResolveParentDir(*v, path, &parent_cluster, basename, sizeof(basename)))
         return -1;
+    quota::QuotaHookReservation inode(QuotaTarget(v), 1u, 0u, 0u);
+    if (!inode.Ok())
+        return -1;
     const i64 rc = CreateInDir(v, parent_cluster, basename, buf, len);
     if (rc >= 0)
+    {
+        inode.Keep();
         internal::Fat32InvalidatePathCache(v);
+    }
     return rc;
 }
 
@@ -915,6 +939,9 @@ bool Fat32MkdirAtPath(const Volume* v, const char* path)
     char basename[128];
     if (!ResolveParentDir(*v, path, &parent_cluster, basename, sizeof(basename)))
         return false;
+    quota::QuotaHookReservation inode(QuotaTarget(v), 1u, 0u, 0u);
+    if (!inode.Ok())
+        return false;
 
     const u32 new_cluster = AllocateFreeCluster(*v);
     if (new_cluster == 0)
@@ -942,6 +969,7 @@ bool Fat32MkdirAtPath(const Volume* v, const char* path)
         Volume* vm = const_cast<Volume*>(v);
         WalkRootIntoSnapshot(*vm, vm->root_cluster);
     }
+    inode.Keep();
     internal::Fat32InvalidatePathCache(v);
     (void)Fat32Barrier(*v); // trailing: a failure WARNs and blocks the clean unmount
     return true;
@@ -1372,6 +1400,7 @@ bool Fat32RenameAtPathImpl(const Volume* v, const char* src_path, const char* ds
         Fat32TrackMoved(*v, src_entry.slot_pos, src_entry.slot_gen, dst_probe.slot_pos, new_dst_gen);
         if (!keep_dst_chain && dst_probe.first_cluster >= 2)
             Fat32ReleaseChain(*v, dst_probe.first_cluster);
+        quota::QuotaHookRelease(QuotaTarget(v), quota::kQuotaCallerUid, 1u, dst_probe.size_bytes, 0u);
 
         if (dst_parent == v->root_cluster || src_parent == v->root_cluster)
         {

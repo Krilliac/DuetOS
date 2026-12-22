@@ -157,6 +157,11 @@ inline constexpr ShellCommandInfo kCommandSet[] = {
      "mount -t smb2 [-o ro|rw] //[DOMAIN;]USER@A.B.C.D/SHARE MOUNTPOINT\n"
      "      PASSWORD          (MASKED, NOT IN HISTORY)\n"
      "mount -u MOUNTPOINT   DETACH"},
+    {"quota", ShellHelpGroup::Storage, "quota [on|off MOUNT | set MOUNT UID ..]", "DISK QUOTAS PER USER (ADMIN TO CHANGE)",
+     "quota                 REPORT LIMITS AND USAGE (BLOCKS ARE 4 KIB)\n"
+     "quota on MOUNT        ENABLE ON A FAT32 OR RAMVOL MOUNT\n"
+     "quota off MOUNT       DISABLE\n"
+     "quota set MOUNT UID SOFT-KIB HARD-KIB [SOFT-FILES HARD-FILES]   (0 = NO LIMIT)"},
     {"lsmod", ShellHelpGroup::Introspect, "lsmod", "LIST ACTIVE KERNEL SUBSYSTEMS", nullptr},
     {"lsblk", ShellHelpGroup::Storage, "lsblk", "LIST REGISTERED BLOCK DEVICES", nullptr},
     {"lsgpt", ShellHelpGroup::Storage, "lsgpt", "LIST PARTITIONS FROM GPT-PROBED DISKS", nullptr},

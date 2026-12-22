@@ -242,6 +242,12 @@ u32 HookVolume(const QuotaHookTarget& target, u32* out_block_size)
     return enforced ? vid : kQuotaInvalidVolumeId;
 }
 
+bool HookActive(const QuotaHookTarget& target)
+{
+    u32 bs = 0u;
+    return HookVolume(target, &bs) != kQuotaInvalidVolumeId;
+}
+
 bool HookCharge(const QuotaHookTarget& target, u32 inodes, u64 old_bytes, u64 new_bytes, u32* out_uid)
 {
     const u32 uid = QuotaPolicyCallerUid();
@@ -292,7 +298,7 @@ void HookRelease(const QuotaHookTarget& target, u32 uid, u32 inodes, u64 old_byt
     (void)QuotaRelease(vid, uid, blocks, files);
 }
 
-constexpr QuotaHookTable kHookTable = {&HookCharge, &HookRelease};
+constexpr QuotaHookTable kHookTable = {&HookActive, &HookCharge, &HookRelease};
 
 // ----- text format ---------------------------------------------------------
 
