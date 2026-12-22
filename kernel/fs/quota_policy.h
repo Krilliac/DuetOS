@@ -29,7 +29,8 @@
  * GAP: in-kernel desktop apps write FAT32 directly and are not charged
  * blocks - revisit when they go through the VFS write path.
  *
- * Context: task context only (a sleeping mutex guards the table).
+ * Context: boot and task context, never IRQ (a spinlock guards the table;
+ * the /QUOTA.DAT calls sleep on their own mutex and need the scheduler).
  */
 
 namespace duetos::fs::quota

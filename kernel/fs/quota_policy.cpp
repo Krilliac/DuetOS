@@ -4,7 +4,7 @@
 #include "fs/quota_hooks.h"
 
 #ifndef DUETOS_HOST_TEST
-#include "sched/sched.h"
+#include "sync/spinlock.h"
 #endif
 
 namespace duetos::fs::quota
@@ -30,20 +30,18 @@ struct Slot
 constinit Slot g_slots[kQuotaPolicyMaxMounts] = {};
 
 #ifndef DUETOS_HOST_TEST
-constinit sched::Mutex g_policy_lock{};
-struct PolicyGuard
-{
-    PolicyGuard() { sched::MutexLock(&g_policy_lock); }
-    ~PolicyGuard() { sched::MutexUnlock(&g_policy_lock); }
-    PolicyGuard(const PolicyGuard&) = delete;
-    PolicyGuard& operator=(const PolicyGuard&) = delete;
-};
+// A spinlock, not a sleeping mutex: the first mounts (/run, /tmp) happen
+// before the scheduler has a task to put to sleep. Nothing under it sleeps.
+constinit sync::SpinLock g_policy_lock{};
+using PolicyGuard = sync::SpinLockGuard;
+#define QUOTA_POLICY_GUARD(name) PolicyGuard name(g_policy_lock)
 #else
 // Host tests drive the policy from one thread.
 struct PolicyGuard
 {
     PolicyGuard() {}
 };
+#define QUOTA_POLICY_GUARD(name) PolicyGuard name
 #endif
 
 u32 TextLen(const char* s)
@@ -468,7 +466,7 @@ QuotaPolicyStatus QuotaPolicyEnable(const char* mount_point)
         return QuotaPolicyStatus::BadArg;
     }
     QuotaPolicyInit();
-    PolicyGuard guard;
+    QUOTA_POLICY_GUARD(guard);
     Slot* s = FindOrAddSlot(mount_point);
     if (s == nullptr)
     {
@@ -487,7 +485,7 @@ QuotaPolicyStatus QuotaPolicyEnable(const char* mount_point)
 
 QuotaPolicyStatus QuotaPolicyDisable(const char* mount_point)
 {
-    PolicyGuard guard;
+    QUOTA_POLICY_GUARD(guard);
     Slot* s = (mount_point != nullptr) ? FindSlot(mount_point) : nullptr;
     if (s == nullptr || !s->view.configured)
     {
@@ -509,7 +507,7 @@ QuotaPolicyStatus QuotaPolicySetLimit(const char* mount_point, u32 uid, u64 soft
     {
         return QuotaPolicyStatus::BadArg;
     }
-    PolicyGuard guard;
+    QUOTA_POLICY_GUARD(guard);
     Slot* s = (mount_point != nullptr) ? FindSlot(mount_point) : nullptr;
     if (s == nullptr || !s->view.configured)
     {
@@ -550,7 +548,7 @@ void QuotaPolicyOnMount(const char* mount_point, FsType fs_type, u32 block_handl
     {
         return;
     }
-    PolicyGuard guard;
+    QUOTA_POLICY_GUARD(guard);
     Slot* s = FindOrAddSlot(mount_point);
     if (s == nullptr)
     {
@@ -564,7 +562,7 @@ void QuotaPolicyOnMount(const char* mount_point, FsType fs_type, u32 block_handl
 
 void QuotaPolicyOnUmount(const char* mount_point)
 {
-    PolicyGuard guard;
+    QUOTA_POLICY_GUARD(guard);
     Slot* s = (mount_point != nullptr) ? FindSlot(mount_point) : nullptr;
     if (s == nullptr)
     {
@@ -581,7 +579,7 @@ bool QuotaPolicyGet(u32 index, QuotaPolicyMount* out)
     {
         return false;
     }
-    PolicyGuard guard;
+    QUOTA_POLICY_GUARD(guard);
     for (Slot& s : g_slots)
     {
         if (s.view.mount_point[0] == '\0' || !s.view.configured)
@@ -605,7 +603,7 @@ u32 QuotaPolicySerialize(char* out, u32 cap)
     {
         return 0;
     }
-    PolicyGuard guard;
+    QUOTA_POLICY_GUARD(guard);
     TextOut w{out, cap, 0, false};
     w.Str("DQ1\n");
     for (Slot& s : g_slots)
@@ -638,7 +636,7 @@ u32 QuotaPolicySerialize(char* out, u32 cap)
 bool QuotaPolicyParse(const char* text, u32 len)
 {
     QuotaPolicyInit();
-    PolicyGuard guard;
+    QUOTA_POLICY_GUARD(guard);
     if (!WalkText(text, len, false))
     {
         return false;
@@ -660,7 +658,7 @@ bool QuotaPolicyParse(const char* text, u32 len)
 
 void QuotaPolicyResetAll()
 {
-    PolicyGuard guard;
+    QUOTA_POLICY_GUARD(guard);
     for (Slot& s : g_slots)
     {
         Detach(s);
