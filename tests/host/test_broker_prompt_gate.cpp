@@ -3,6 +3,9 @@
 // 1. While the login gate is up every key belongs to the gate. A program that
 //    asks for a right on a locked screen gets no prompt, and a prompt that is
 //    open when the gate comes up ends without using what was typed.
+// 2. The one prompt slot cannot be held for ever. A requester that is killed
+//    withdraws its request, an unanswered request ends by itself, the prompt
+//    closes with its request, and a second caller is told the slot is busy.
 //
 // Real kernel code under test: the whole prompt / deferred-slot / request part
 // of kernel/security/broker.cpp, taken verbatim by fuvm_extract_span(). The
@@ -32,11 +35,14 @@
 #include "time/timekeeper.h"
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstring>
 #include <deque>
 #include <functional>
 #include <mutex>
 #include <string>
+#include <thread>
 
 using duetos::u16;
 using duetos::u32;
@@ -490,6 +496,243 @@ void TestGateRaisedBeforeVerify()
     }
 }
 
+// ---- 2. a request always ends --------------------------------------------
+
+// A one-way signal between the test's threads. Bounded, so a missing step
+// fails the case instead of hanging it.
+class Signal
+{
+  public:
+    void Set()
+    {
+        std::lock_guard<std::mutex> guard(m_mutex);
+        m_set = true;
+        m_cv.notify_all();
+    }
+    bool Wait()
+    {
+        std::unique_lock<std::mutex> guard(m_mutex);
+        return m_cv.wait_for(guard, std::chrono::seconds(5), [this] { return m_set; });
+    }
+
+  private:
+    std::mutex m_mutex;
+    std::condition_variable m_cv;
+    bool m_set = false;
+};
+
+bool ReaderTurnOrSleep(bool* slept)
+{
+    try
+    {
+        return ReaderTurn();
+    }
+    catch (const SleepsForever&)
+    {
+        g_tid = kGuestTid;
+        *slept = true;
+        return false;
+    }
+}
+
+// The task that asked is killed while it waits: the slot is free again and
+// the next request gets its prompt.
+void TestKilledRequesterFreesTheSlot()
+{
+    Reset();
+    g_on_wait = [] { return WaitQueueBlockResult::Cancelled; };
+    bool slept = false;
+    EXPECT_TRUE(RequestAsGuest(&slept) == BrokerOutcome::Cancelled);
+    EXPECT_FALSE(slept);
+    EXPECT_TRUE(!duetos::security::g_deferred.busy);
+
+    g_now_ns.fetch_add(60'000'000'000);
+    UserAnswersWith("secret\n");
+    EXPECT_TRUE(RequestAsGuest() == BrokerOutcome::Granted);
+}
+
+// Nobody answers: the wait has an end, minutes away at most.
+void TestUnansweredRequestEnds()
+{
+    Reset();
+    g_on_wait = [] { return WaitQueueBlockResult::TimedOut; };
+    bool slept = false;
+    EXPECT_TRUE(RequestAsGuest(&slept) == BrokerOutcome::Cancelled);
+    EXPECT_FALSE(slept);
+    EXPECT_TRUE(g_last_wait_ticks > 0 && g_last_wait_ticks <= 5 * 60 * 100);
+    EXPECT_TRUE(!duetos::security::g_deferred.busy);
+
+    // An answer that arrived just before the timeout counts.
+    Reset();
+    g_on_wait = []
+    {
+        Type("secret\n");
+        (void)ReaderTurn();
+        return WaitQueueBlockResult::TimedOut;
+    };
+    EXPECT_TRUE(RequestAsGuest() == BrokerOutcome::Granted);
+}
+
+// A second caller learns that another request is waiting, and is not
+// throttled for a prompt it never raised.
+void TestSecondCallerIsToldBusy()
+{
+    Reset();
+    std::string second;
+    std::string third;
+    g_on_wait = [&second, &third]
+    {
+        second = duetos::security::BrokerOutcomeName(RequestAsGuest());
+        third = duetos::security::BrokerOutcomeName(RequestAsGuest());
+        Type("secret\n");
+        (void)ReaderTurn();
+        return WaitQueueBlockResult::Woken;
+    };
+    EXPECT_TRUE(RequestAsGuest() == BrokerOutcome::Granted);
+    EXPECT_EQ(second, std::string("Busy"));
+    EXPECT_EQ(third, std::string("Busy"));
+}
+
+// The prompt is on the screen, nothing typed, and its request goes away: the
+// prompt closes without a key.
+void TestPromptClosesWithItsRequest()
+{
+    for (const bool tty : {false, true})
+    {
+        Reset();
+        g_tty = tty;
+        Signal posted;
+        Signal killed;
+        g_on_wait = [&posted, &killed]
+        {
+            posted.Set();
+            (void)killed.Wait();
+            return WaitQueueBlockResult::Cancelled;
+        };
+        std::thread asker([] { (void)RequestAsGuest(); });
+        EXPECT_TRUE(posted.Wait());
+        g_on_no_key = [&asker, &killed]
+        {
+            killed.Set();
+            asker.join();
+        };
+        bool slept = false;
+        EXPECT_TRUE(ReaderTurnOrSleep(&slept));
+        EXPECT_FALSE(slept);
+        if (asker.joinable())
+        {
+            killed.Set();
+            asker.join();
+        }
+        EXPECT_EQ(g_verify_calls, 0);
+    }
+}
+
+// The request goes away while the password is being typed. The rest of the
+// password must not land in whatever window has the focus: the prompt keeps
+// the keyboard until Enter, and the text answers nothing, not even a request
+// that was posted in the meantime. That one gets its own prompt afterwards.
+void TestWithdrawnWhileTyping()
+{
+    Reset();
+    Signal posted;
+    Signal killed;
+    g_on_wait = [&posted, &killed]
+    {
+        posted.Set();
+        (void)killed.Wait();
+        return WaitQueueBlockResult::Cancelled;
+    };
+    std::thread asker([] { (void)RequestAsGuest(); });
+    EXPECT_TRUE(posted.Wait());
+
+    Signal second_posted;
+    Signal second_answered;
+    BrokerOutcome second_outcome = BrokerOutcome::NotInteractive;
+    std::thread second;
+    Type("se");
+    g_on_no_key = [&]
+    {
+        killed.Set();
+        asker.join();
+        g_now_ns.fetch_add(1'000'000'000);
+        g_on_wait = [&second_posted, &second_answered]
+        {
+            second_posted.Set();
+            (void)second_answered.Wait();
+            return WaitQueueBlockResult::Woken;
+        };
+        second = std::thread(
+            [&second_outcome]
+            {
+                duetos::security::BrokerRequest req{};
+                req.proc = &g_proc;
+                req.cap = duetos::core::kCapFsRead;
+                req.reason = "FsRead";
+                try
+                {
+                    second_outcome = duetos::security::BrokerRequestElevation(req);
+                }
+                catch (const SleepsForever&)
+                {
+                }
+            });
+        EXPECT_TRUE(second_posted.Wait());
+        Type("secret\n");
+    };
+    bool slept = false;
+    EXPECT_TRUE(ReaderTurnOrSleep(&slept));
+    EXPECT_FALSE(slept);
+    EXPECT_EQ(LocalKeysLeft(), std::size_t{0});
+    EXPECT_EQ(g_verify_calls, 0);
+    EXPECT_TRUE(duetos::security::g_deferred.busy && !duetos::security::g_deferred.completed);
+
+    // The reader is woken for the second request without a key press.
+    g_on_no_key = [] { Type("secret\n"); };
+    slept = false;
+    EXPECT_TRUE(ReaderTurnOrSleep(&slept));
+    second_answered.Set();
+    if (asker.joinable())
+        asker.join();
+    if (second.joinable())
+        second.join();
+    EXPECT_TRUE(second_outcome == BrokerOutcome::Granted);
+    EXPECT_EQ(g_leases, 1);
+}
+
+// Typing stopped and the user walked away: the orphaned prompt does not keep
+// the keyboard from the next request for ever.
+void TestAbandonedEntryCloses()
+{
+    Reset();
+    Signal posted;
+    Signal killed;
+    g_on_wait = [&posted, &killed]
+    {
+        posted.Set();
+        (void)killed.Wait();
+        return WaitQueueBlockResult::TimedOut;
+    };
+    std::thread asker([] { (void)RequestAsGuest(); });
+    EXPECT_TRUE(posted.Wait());
+    Type("se");
+    g_on_no_key = [&asker, &killed]
+    {
+        g_now_ns.fetch_add(60'000'000'000);
+        killed.Set();
+        asker.join();
+    };
+    bool slept = false;
+    EXPECT_TRUE(ReaderTurnOrSleep(&slept));
+    EXPECT_FALSE(slept);
+    if (asker.joinable())
+    {
+        killed.Set();
+        asker.join();
+    }
+    EXPECT_EQ(g_verify_calls, 0);
+}
+
 } // namespace
 
 int main()
@@ -499,5 +742,11 @@ int main()
     TestPumpLeavesKeysToTheGate();
     TestGateRaisedDuringThePrompt();
     TestGateRaisedBeforeVerify();
+    TestKilledRequesterFreesTheSlot();
+    TestUnansweredRequestEnds();
+    TestSecondCallerIsToldBusy();
+    TestPromptClosesWithItsRequest();
+    TestWithdrawnWhileTyping();
+    TestAbandonedEntryCloses();
     return ::duetos_host_test::finish_main("broker_prompt_gate");
 }
