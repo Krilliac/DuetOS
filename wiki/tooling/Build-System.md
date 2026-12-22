@@ -213,10 +213,10 @@ and runs `build-smokes.sh --out-dir DIR --app NAME` for a program whose source
 or included headers (from the compiler's depfile) changed. Any edit of
 `build-smokes.sh`, one row included, configures again and compiles every
 program again. The programs are linked with a time stamp of zero and written
-only if they differ, so an edit without effect does not reach the kernel. A row without a source, or an embedded
-program without a row, stops the configure step with its name. A step that a
-program needs before it compiles belongs in `build_app` in the script, for that
-program only: the steps run side by side.
+only if they differ, so an edit without effect does not reach the kernel. A row
+without a source, or an embedded program without a row, stops the configure
+step with its name. A step that a program needs before it compiles belongs in
+`build_app` in the script, for that program only: the steps run side by side.
 
 The Rust/C boundary check (`tools/test/check-rust-ffi.py`) runs when CMake
 configures and again in the Cargo step, right before Cargo. A file that appears
