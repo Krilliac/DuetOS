@@ -153,7 +153,7 @@ WgStatus Pump(u64 now)
     return last;
 }
 
-void Setup(bool b_under_load)
+void Setup(bool b_under_load, bool seeded_at_create = true)
 {
     Reset();
     g_q_count = 0;
@@ -166,8 +166,10 @@ void Setup(bool b_under_load)
         priv_a[i] = static_cast<u8>(0x31u + i);
         priv_b[i] = static_cast<u8>(0x91u + i);
     }
+    g_seeded = seeded_at_create;
     EXPECT_EQ(CreateInterface(priv_a, kPortA), 0);
     EXPECT_EQ(CreateInterface(priv_b, kPortB), 1);
+    g_seeded = true;
     u8 pub_a[kWgKeyBytes];
     u8 pub_b[kWgKeyBytes];
     EXPECT_TRUE(GetInterfacePublicKey(kA, pub_a));
@@ -697,6 +699,30 @@ void TestUnseededPoolSendsNoHandshake()
     g_seeded = false;
     EXPECT_TRUE(CreateInitiation(kA, 0, 9000, init, eph) == WgStatus::Ok);
     g_seeded = true;
+
+    // Nor does an interface under load answer with a cookie: its nonce and its
+    // secret would come from the same clock readings.
+    Setup(true);
+    EXPECT_TRUE(SendInner(kA, pkt, n, 1000, kSink) == WgStatus::NoSession);
+    EXPECT_EQ(g_q_count, 1u);
+    g_seeded = false;
+    EXPECT_TRUE(Pump(1000) != WgStatus::Ok);
+    EXPECT_EQ(g_q_count, 0u);
+    EXPECT_EQ(StatsRead().cookie_replies_tx, 0u);
+    EXPECT_FALSE(RotateCookieSecret(kB, 1000));
+    g_seeded = true;
+
+    // An interface made before the pool was seeded has no cookie secret. It
+    // draws one with its first timer tick after that, and only then answers.
+    Setup(true, /*seeded_at_create=*/false);
+    EXPECT_TRUE(SendInner(kA, pkt, n, 1000, kSink) == WgStatus::NoSession);
+    EXPECT_TRUE(Pump(1000) != WgStatus::Ok);
+    EXPECT_EQ(StatsRead().cookie_replies_tx, 0u);
+    ServiceTimers(1100, kSink);
+    g_q_count = 0;
+    EXPECT_TRUE(StartHandshake(kA, 0, 1000 + kRekeyTimeoutTicks, kSink) == WgStatus::Ok);
+    EXPECT_TRUE(Pump(1000 + kRekeyTimeoutTicks) == WgStatus::Ok);
+    EXPECT_EQ(StatsRead().cookie_replies_tx, 1u);
 }
 
 int main()
