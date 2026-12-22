@@ -181,6 +181,16 @@ void PublishRealtimeStepToVdso()
     mm::VvarSetRealtimeNow(RealtimeNs());
 }
 
+// The one place that sets the wall clock. Absolute CLOCK_REALTIME timers it had
+// reached expire first; the others follow the step (Linux clock_was_set).
+void SetRealtimeOffsetNs(i64 offset_ns)
+{
+    LinuxTimerfdClockWillBeSet();
+    g_realtime_offset_ns = offset_ns;
+    PublishRealtimeStepToVdso();
+    LinuxTimerClockWasSet();
+}
+
 // CAP_SYS_TIME analog. v0 has no dedicated kCapTimeSet — kCapDebug
 // is the closest admin-flavored cap (trusted profiles already hold
 // it; sandboxed profiles do not). Untrusted callers see -EPERM,
@@ -651,10 +661,7 @@ i64 DoClockSettime(u64 clk_id, u64 user_ts)
     const u64 want_ns = static_cast<u64>(ts.tv_sec) * 1'000'000'000ull + static_cast<u64>(ts.tv_nsec);
     const u64 canon = CanonicalRealtimeUnixNs();
     const u64 base = (canon != 0) ? canon : NowNs();
-    g_realtime_offset_ns = static_cast<i64>(want_ns) - static_cast<i64>(base);
-    PublishRealtimeStepToVdso();
-    // Linux clock_was_set(): absolute CLOCK_REALTIME timers follow the step.
-    LinuxTimerClockWasSet();
+    SetRealtimeOffsetNs(static_cast<i64>(want_ns) - static_cast<i64>(base));
     return 0;
 }
 
@@ -680,9 +687,7 @@ i64 DoSettimeofday(u64 user_tv, u64 user_tz)
     const u64 want_ns = static_cast<u64>(tv.tv_sec) * 1'000'000'000ull + static_cast<u64>(tv.tv_usec) * 1000ull;
     const u64 canon = CanonicalRealtimeUnixNs();
     const u64 base = (canon != 0) ? canon : NowNs();
-    g_realtime_offset_ns = static_cast<i64>(want_ns) - static_cast<i64>(base);
-    PublishRealtimeStepToVdso();
-    LinuxTimerClockWasSet();
+    SetRealtimeOffsetNs(static_cast<i64>(want_ns) - static_cast<i64>(base));
     return 0;
 }
 
@@ -782,6 +787,7 @@ i64 DoClockAdjtime(u64 clk_id, u64 user_buf)
             return kEINVAL;
     }
 
+    i64 step_ns = 0;
     // ADJ_SETOFFSET: time field carries an addend to apply to the
     // wall-clock offset. ADJ_NANO selects ns; default is us.
     if (modes & kAdjSetoffset)
@@ -791,8 +797,7 @@ i64 DoClockAdjtime(u64 clk_id, u64 user_buf)
         const i64 frac_ns = (modes & kAdjNano) ? frac : frac * 1000;
         if (frac_ns < 0 || frac_ns >= 1'000'000'000)
             return kEINVAL;
-        const i64 add_ns = sec * 1'000'000'000ll + frac_ns;
-        g_realtime_offset_ns += add_ns;
+        step_ns += sec * 1'000'000'000ll + frac_ns;
     }
 
     // ADJ_OFFSET: a one-shot phase nudge. Real Linux feeds it into
@@ -801,16 +806,11 @@ i64 DoClockAdjtime(u64 clk_id, u64 user_buf)
     if (modes & kAdjOffset)
     {
         const i64 raw = tx.offset;
-        const i64 add_ns = (modes & kAdjNano) ? raw : raw * 1000;
-        g_realtime_offset_ns += add_ns;
+        step_ns += (modes & kAdjNano) ? raw : raw * 1000;
     }
 
-    // Both wall-clock steps above are clock_was_set events in Linux.
     if (modes & (kAdjSetoffset | kAdjOffset))
-    {
-        PublishRealtimeStepToVdso();
-        LinuxTimerClockWasSet();
-    }
+        SetRealtimeOffsetNs(g_realtime_offset_ns + step_ns);
 
     // Bookkeeping fields — accept-and-store so a follow-up read sees
     // the same value back. Frequency / PLL fields are accept-and-

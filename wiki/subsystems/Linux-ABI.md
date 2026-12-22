@@ -464,7 +464,10 @@ kernel honours `PT_INTERP` and maps the interpreter (see
   `clock_gettime` reports (`LinuxClockAxisNowNs`; the vDSO page and `time::MonotonicNs()` drift apart), read
   before `g_async_lock` is taken (without a TSC it comes from the RTC, which takes milliseconds); a count of
   clock changes shows whether the reading is still good. When the tick of an absolute timer comes, the clock is
-  read again (`TimerfdAskClock`), so it never expires before its clock has reached the time. A relative timer
+  read again (`TimerfdAskClock`), so it never expires before its clock has reached the time. Before the wall
+  clock is set, the timers it has reached expire (`LinuxTimerfdClockWillBeSet`); ticks could not tell, they drift.
+  GAP: ticks stand still in S3, so a pending `CLOCK_BOOTTIME` or absolute `CLOCK_REALTIME` timerfd is late by the
+  time asleep; a clock that runs faster than the ticks makes an absolute one late by the drift. A relative timer
   counts ticks, the running one included, and can be up to a tick short, like `nanosleep`.
   `TFD_TIMER_CANCEL_ON_SET` is `-EINVAL`. Expiry has the resolution of the 10 ms scheduler tick. Host test: `linux_timerfd_clock`.
   An expiring timerfd wakes nobody: `epoll_wait`, `poll` and `select` shorten their 100 ms step to the nearest

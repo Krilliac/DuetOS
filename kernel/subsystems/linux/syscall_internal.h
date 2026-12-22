@@ -904,6 +904,8 @@ void LinuxTimerOnThreadExit(::duetos::core::Process* p, u64 tid);
 void LinuxTimerClockWasSet();
 // Its timerfd half (syscall_async_io.cpp), called by LinuxTimerClockWasSet.
 void LinuxTimerfdClockWasSet();
+// Call before the step, while the old time can still be read, with no lock held.
+void LinuxTimerfdClockWillBeSet();
 
 // SysV SHM exit-time drain (sysv_ipc.cpp) — called from ProcessRelease.
 // Drops the refcount DoShmat took for every attachment the process still

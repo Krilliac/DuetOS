@@ -19239,9 +19239,12 @@ Rejected:
 
 An absolute time from a program is compared with `LinuxClockAxisNowNs`, the reading `clock_gettime` and the vDSO give.
 An absolute timerfd sleeps to a tick and then reads that clock again before it expires.
+The wall clock has one writer (`SetRealtimeOffsetNs`): it lets the timers the old time has reached expire, then steps.
 
 Rejected:
 - `time::MonotonicNs()` for `CLOCK_MONOTONIC` and `CLOCK_BOOTTIME`: its rate is calibrated apart from the vDSO
   page's, and boots of one machine were up to 1657 ppm apart, seconds per hour of uptime.
+- Telling after a clock step by ticks which timers the old time had reached: after an hour of 1000 ppm drift that is
+  wrong by 3.6 s, so a timer expires early or loses an expiry.
 - One tick more on every absolute timer: it hides the running tick, but not the drift, and makes every timer later.
 - Reading the clock again under `g_async_lock`: without a TSC that is the RTC, milliseconds with interrupts off.

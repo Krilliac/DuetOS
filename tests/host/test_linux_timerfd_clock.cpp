@@ -362,10 +362,24 @@ void TestWholeSecondClock()
     EXPECT_TRUE(g_realtime_ns < target + 110'000'000);
 }
 
+// What every clock-setting syscall goes through (syscall_time.cpp).
+i64 g_realtime_offset_ns = 0;
+i64 g_published_offset_ns = 0;
+void PublishRealtimeStepToVdso()
+{
+    g_realtime_ns += static_cast<u64>(g_realtime_offset_ns - g_published_offset_ns);
+    g_published_offset_ns = g_realtime_offset_ns;
+}
+using li::LinuxTimerfdClockWillBeSet;
+void LinuxTimerClockWasSet()
+{
+    ClockWasSet();
+}
+#include "ltfd_set_realtime_offset.inc"
+
 void StepWallClock(i64 by_ns)
 {
-    g_realtime_ns += static_cast<u64>(by_ns);
-    ClockWasSet();
+    SetRealtimeOffsetNs(g_realtime_offset_ns + by_ns);
 }
 
 // Ticks and clock drift apart, nobody looks at the timer, and the clock is set
@@ -425,6 +439,27 @@ void TestClockSetBackAroundTheTime()
     EXPECT_EQ(count, 1u);
     EXPECT_EQ(DueTick(after), 0u);
 }
+
+// While the timers are settled for a step, another CPU sets the clock back and
+// arms one again. The reading from before says nothing about the new time.
+void TestArmedAgainWhileTheClockIsRead()
+{
+    Reset();
+    static i32 fd;
+    fd = Create(kRealtime);
+    EXPECT_EQ(ArmAt(fd, Now(kRealtime) + 60 * static_cast<u64>(kSec)), 0);
+    g_after_clock_read = []
+    {
+        g_realtime_ns -= 50 * static_cast<u64>(kSec);
+        EXPECT_EQ(ArmAt(fd, Now(kRealtime) + 10 * static_cast<u64>(kSec)), 0);
+    };
+    li::LinuxTimerfdClockWillBeSet();
+    EXPECT_TRUE(g_after_clock_read == nullptr);
+    u64 count = 0;
+    EXPECT_EQ(Read(fd, &count), li::kEAGAIN);
+    EXPECT_EQ(DueTick(fd), 2000u);
+    EXPECT_EQ(g_clock_reads_under_lock, 0u);
+}
 } // namespace
 
 int main()
@@ -444,5 +479,6 @@ int main()
     TestWholeSecondClock();
     TestClockSetBackAfterDrift();
     TestClockSetBackAroundTheTime();
+    TestArmedAgainWhileTheClockIsRead();
     return duetos_host_test::finish_main("linux_timerfd_clock");
 }
