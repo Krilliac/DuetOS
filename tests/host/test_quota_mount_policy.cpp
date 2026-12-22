@@ -44,7 +44,9 @@ namespace
 u32 g_uid = 1000u;
 u64 g_now = 100u;         // scheduler ticks, restart at each boot
 u64 g_wall = 1800000000u; // wall-clock seconds, keeps going across boots
-void (*g_after_table_unlock)() = nullptr; // another task running right there, once
+
+// What another task does right after the mount table lock is dropped, once.
+void (*g_after_table_unlock)() = nullptr;
 } // namespace
 
 // ----- kernel services the sliced mount code and the policy need -------------
@@ -70,6 +72,10 @@ u32 QuotaPolicyFat32Index(const void*)
 bool QuotaPolicySystemWrite(const void*)
 {
     return false;
+}
+u64 QuotaPolicyOrphanBlocks(u32, u32)
+{
+    return 0u;
 }
 } // namespace duetos::fs::quota
 

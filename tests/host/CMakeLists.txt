@@ -11608,6 +11608,7 @@ host_kernel_function(ramvol_vfs_quota_lg subsystems/linux/syscall_file.cpp "i64 
 # unlinked-while-open quota cases are the kernel's own.
 host_kernel_function(fat32_concurrency_wave14 fs/quota_policy_kernel.cpp "u32 QuotaPolicyFat32Index" cq_fat32_index)
 host_kernel_function(fat32_concurrency_wave14 fs/quota_policy_kernel.cpp "bool QuotaPolicySystemWrite" cq_system_write)
+host_kernel_function(fat32_concurrency_wave14 fs/quota_policy_kernel.cpp "u64 QuotaPolicyOrphanBlocks" cq_orphan_blocks)
 
 # truncate(2) on FAT32 under the real quota policy.
 target_sources(test_ramvol_vfs_quota_lg PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/fs/quota_policy.cpp")

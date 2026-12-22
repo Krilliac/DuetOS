@@ -291,6 +291,7 @@ u64 QuotaPolicyWallSeconds()
 }
 #include "cq_fat32_index.inc"
 #include "cq_system_write.inc"
+#include "cq_orphan_blocks.inc"
 } // namespace duetos::fs::quota
 
 // =========================================================================
@@ -1105,7 +1106,7 @@ void TestQuotaKernelCallers()
     q::QuotaBridgeResetAll();
     q::QuotaResetAll();
     EXPECT_EQ(q::QuotaPolicyEnable("/disk/0"), q::QuotaPolicyStatus::Ok);
-    q::QuotaPolicyOnMount("/disk/0", duetos::fs::FsType::Fat32, idx0);
+    q::QuotaPolicyOnMount("/disk/0", duetos::fs::FsType::Fat32, idx0, 1u);
     // uid 0: two blocks, files to spare for now.
     EXPECT_EQ(q::QuotaPolicySetLimit("/disk/0", 0u, 0u, 8192u, 0u, 10u), q::QuotaPolicyStatus::Ok);
 
@@ -1184,7 +1185,7 @@ struct QuotaVolume
         q::QuotaBridgeResetAll();
         q::QuotaResetAll();
         EXPECT_EQ(q::QuotaPolicyEnable("/disk/0"), q::QuotaPolicyStatus::Ok);
-        q::QuotaPolicyOnMount("/disk/0", duetos::fs::FsType::Fat32, idx);
+        q::QuotaPolicyOnMount("/disk/0", duetos::fs::FsType::Fat32, idx, 1u);
         EXPECT_EQ(q::QuotaPolicySetLimit("/disk/0", 0u, 0u, hard_bytes, 0u, 100u), q::QuotaPolicyStatus::Ok);
         g_quota_caller = &program;
     }
@@ -1337,9 +1338,9 @@ void TestQuotaSavedUsageLeavesOutOrphans()
     const std::string saved(text, len);
     EXPECT_STREQ(saved.c_str(), "DQ1\nv /disk/0\nu 0 0 256 0 100 1 1 0 0\n");
 
-    q::QuotaPolicyOnUmount("/disk/0");
+    q::QuotaPolicyOnUmount("/disk/0", 1u);
     EXPECT_EQ(w.Used(false), 1u);
-    q::QuotaPolicyOnMount("/disk/0", duetos::fs::FsType::Fat32, w.idx);
+    q::QuotaPolicyOnMount("/disk/0", duetos::fs::FsType::Fat32, w.idx, 2u);
     EXPECT_EQ(w.Used(false), 3u);
     w.CloseAllAndReap();
     EXPECT_EQ(w.Used(false), 1u);

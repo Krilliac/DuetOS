@@ -16,6 +16,7 @@
 
 #include "fs/fat32.h"
 #include "fs/fat32_internal.h"
+#include "fs/quota_bridge.h"
 #include "fs/system_reserved.h"
 #include "log/klog.h"
 #include "proc/credentials.h"
@@ -32,10 +33,15 @@ namespace
 
 constexpr const char* kQuotaFile = "QUOTA.DAT";
 constexpr const char* kQuotaStaging = "QUOTA.DAT.tmp";
-constexpr u64 kFlushTicks = 500u; // 5 s at 100 Hz
+constexpr u64 kFlushTicks = 500u;           // 5 s at 100 Hz
+constexpr u64 kFlushRetryMaxTicks = 30000u; // 5 min, the longest pause while writes fail
 
-// Both guarded by g_file_lock: the text being written, and the text on disk.
+// g_file_lock guards everything below but g_task_started. g_next is the text
+// being written, g_saved the text on disk.
 constinit sched::Mutex g_file_lock{};
+constinit sched::Condvar g_save_done{}; // wakes an idle flush task
+constinit bool g_unsaved = false;       // the last save failed
+constinit bool g_write_failing = false; // and was reported: one WARN per streak
 constinit char g_next[kQuotaPolicyTextCap] = {};
 constinit char g_saved[kQuotaPolicyTextCap] = {};
 constinit u32 g_saved_len = 0;
@@ -70,7 +76,11 @@ bool WriteLocked(u32 len)
     if (fat32::Fat32CreateAtPath(vol, kQuotaStaging, g_next, len) != static_cast<i64>(len) ||
         !fat32::Fat32RenameAtPathOverwrite(vol, kQuotaStaging, kQuotaFile))
     {
-        KLOG_WARN("fs/quota", "could not write QUOTA.DAT");
+        if (!g_write_failing)
+        {
+            KLOG_WARN("fs/quota", "could not write QUOTA.DAT (will keep trying)");
+        }
+        g_write_failing = true;
         return false;
     }
     for (u32 i = 0; i < len; ++i)
@@ -78,6 +88,7 @@ bool WriteLocked(u32 len)
         g_saved[i] = g_next[i];
     }
     g_saved_len = len;
+    g_write_failing = false;
     return true;
 }
 
@@ -90,16 +101,39 @@ bool Save(bool only_if_changed)
     {
         ok = WriteLocked(len);
     }
+    g_unsaved = !ok;
+    (void)sched::CondvarBroadcast(&g_save_done);
     sched::MutexUnlock(&g_file_lock);
     return ok;
 }
 
+// No quota is configured and the disk says so too. g_file_lock held; every
+// change of the settings is followed by a save, which signals g_save_done.
+bool NothingToKeep()
+{
+    return !QuotaPolicyAnyConfigured() && (g_saved_len == 0u || !g_unsaved);
+}
+
 void FlushTask(void*)
 {
+    u64 pause = kFlushTicks;
     for (;;)
     {
-        sched::SchedSleepTicks(kFlushTicks);
-        (void)QuotaPolicyFlush();
+        sched::MutexLock(&g_file_lock);
+        while (NothingToKeep())
+        {
+            sched::CondvarWait(&g_save_done, &g_file_lock);
+        }
+        sched::MutexUnlock(&g_file_lock);
+        sched::SchedSleepTicks(pause);
+        if (QuotaPolicyFlush())
+        {
+            pause = kFlushTicks;
+        }
+        else
+        {
+            pause = (pause < kFlushRetryMaxTicks / 2u) ? pause * 2u : kFlushRetryMaxTicks;
+        }
     }
 }
 
@@ -156,6 +190,11 @@ bool QuotaPolicySystemWrite(const void* volume)
     return fat32::internal::Fat32SystemWriteActive(*static_cast<const fat32::Volume*>(volume));
 }
 
+u64 QuotaPolicyOrphanBlocks(u32 index, u32 uid)
+{
+    return fat32::Fat32OrphanBlocks(fat32::Fat32Volume(index), uid, kQuotaDefaultBlockSize);
+}
+
 bool QuotaPolicySave()
 {
     StartFlushTask();
@@ -164,11 +203,16 @@ bool QuotaPolicySave()
 
 bool QuotaPolicyFlush()
 {
-    QuotaPolicyMount first{};
     // Nothing configured and nothing saved: leave the disk alone.
-    if (!QuotaPolicyGet(0u, &first) && g_saved_len == 0u)
+    if (!QuotaPolicyAnyConfigured())
     {
-        return true;
+        sched::MutexLock(&g_file_lock);
+        const bool nothing_saved = g_saved_len == 0u;
+        sched::MutexUnlock(&g_file_lock);
+        if (nothing_saved)
+        {
+            return true;
+        }
     }
     return Save(true);
 }

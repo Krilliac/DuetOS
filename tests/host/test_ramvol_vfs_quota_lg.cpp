@@ -866,6 +866,10 @@ bool QuotaPolicySystemWrite(const void*)
 {
     return g_system_write_active;
 }
+u64 QuotaPolicyOrphanBlocks(u32, u32)
+{
+    return 0u;
+}
 } // namespace duetos::fs::quota
 
 namespace duetos::subsystems::linux
@@ -1985,7 +1989,7 @@ void TestTruncateDuringSystemWrite()
     ResetQuotaWorld();
     g_test_uid = 1000u;
     EXPECT_EQ(q::QuotaPolicyEnable("/disk/0"), q::QuotaPolicyStatus::Ok);
-    q::QuotaPolicyOnMount("/disk/0", fs::FsType::Fat32, 0u);
+    q::QuotaPolicyOnMount("/disk/0", fs::FsType::Fat32, 0u, 1u);
     EXPECT_EQ(q::QuotaPolicySetLimit("/disk/0", 1000u, 0u, 8192u, 0u, 0u), q::QuotaPolicyStatus::Ok);
     const auto used = []() -> u64
     {

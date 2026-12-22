@@ -25,6 +25,7 @@
 #include "fs/fat32_internal.h"
 #include "fs/fat32_write_bounds.h"
 #include "fs/fat32_write_internal.h"
+#include "fs/quota_hooks.h"
 #include "util/compiler.h"
 
 #ifndef DUETOS_HOST_TEST
@@ -1425,6 +1426,7 @@ struct TrackOrphan
     u64 gen;
     u32 first_cluster;
     u32 size;
+    u32 quota_uid; // refunded for the blocks when the chain goes
     u8 attributes;
     bool used;
 };
@@ -1479,6 +1481,14 @@ bool LiveIncarnationReferenced(const TrackTable& t, u64 pos, u64 gen)
     return false;
 }
 
+// The orphan's space is given up. By index, not by pointer: the task that reaps
+// may be inside a system-file write, which has nothing to do with the owner.
+void RefundOrphan(const Volume& v, const TrackOrphan& o)
+{
+    quota::QuotaHookRelease({quota::QuotaHookBackend::Fat32, VolumeSlotIndex(&v), nullptr}, o.quota_uid, 0u, o.size,
+                            0u);
+}
+
 void DropForwardsTo(TrackTable& t, u64 pos, u64 gen)
 {
     for (TrackForward& f : t.fwd)
@@ -1508,6 +1518,7 @@ bool Fat32TrackDeleteKeepsChain(const Volume& v, u64 slot_pos, u64 slot_gen, u32
         o.gen = slot_gen;
         o.first_cluster = first_cluster;
         o.size = size;
+        o.quota_uid = quota::QuotaHookOwner({quota::QuotaHookBackend::Fat32, 0u, &v});
         o.attributes = attributes;
         TrackRecount(t);
         return true;
@@ -1569,6 +1580,7 @@ void Fat32TrackReapLocked(const Volume& v)
         // to the free pool now (its slot generation was retired at unlink).
         if (o.first_cluster >= 2 && !v.read_only)
             Fat32ReleaseChain(v, o.first_cluster);
+        RefundOrphan(v, o);
         DropForwardsTo(t, o.pos, o.gen);
         o = TrackOrphan{};
     }
@@ -1593,7 +1605,12 @@ void Fat32TrackResetVolume(const Volume& v, bool unmount)
     for (TrackForward& f : t.fwd)
         f = TrackForward{};
     for (TrackOrphan& o : t.orphan)
+    {
+        // Still open: the chain is lost to fsck, and nobody owns it any more.
+        if (o.used)
+            RefundOrphan(v, o);
         o = TrackOrphan{};
+    }
     TrackRecount(t);
 }
 
@@ -2743,6 +2760,20 @@ void Fat32ReapUnreferenced(const Volume* v)
         return;
     Fat32VolumeGuard guard(v);
     Fat32TrackReapLocked(*v);
+}
+
+u64 Fat32OrphanBlocks(const Volume* v, u32 uid, u32 block_bytes)
+{
+    if (v == nullptr || block_bytes == 0 || __atomic_load_n(&TrackFor(*v).live, __ATOMIC_RELAXED) == 0)
+        return 0;
+    Fat32VolumeGuard guard(v);
+    u64 blocks = 0;
+    for (const TrackOrphan& o : TrackFor(*v).orphan)
+    {
+        if (o.used && o.quota_uid == uid)
+            blocks += (u64(o.size) + block_bytes - 1u) / block_bytes;
+    }
+    return blocks;
 }
 
 bool Fat32IdentityMatchesWithForwards(const Volume* v, u64 slot_pos, u64 slot_gen, Fat32IdentityInUseFn pred)

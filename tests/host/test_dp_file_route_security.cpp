@@ -701,6 +701,10 @@ bool QuotaPolicySystemWrite(const void*)
 {
     return false;
 }
+u64 QuotaPolicyOrphanBlocks(u32, u32)
+{
+    return 0u;
+}
 } // namespace duetos::fs::quota
 
 // ---------------------------------------------------------------------------
@@ -1096,7 +1100,7 @@ void TestRoutesApplyQuota()
     for (const Volume& v : volumes)
     {
         EXPECT_EQ(q::QuotaPolicyEnable(v.mount_point), q::QuotaPolicyStatus::Ok);
-        q::QuotaPolicyOnMount(v.mount_point, v.type, 0u);
+        q::QuotaPolicyOnMount(v.mount_point, v.type, 0u, 1u);
         // Four blocks.
         EXPECT_EQ(q::QuotaPolicySetLimit(v.mount_point, 1000u, 0u, 16384u, 0u, 0u), q::QuotaPolicyStatus::Ok);
     }

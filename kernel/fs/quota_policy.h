@@ -71,7 +71,7 @@ struct QuotaPolicyUser
     u64 block_hard;
     u64 inode_soft;
     u64 inode_hard;
-    u64 blocks_used; ///< as of the last serialize / detach
+    u64 blocks_used; ///< as of the last report / serialize / detach
     u64 inodes_used;
     u64 block_grace_until; ///< wall-clock second the soft-limit grace ends, 0 = not running
     u64 inode_grace_until;
@@ -103,15 +103,22 @@ QuotaPolicyStatus QuotaPolicyDisable(const char* mount_point);
 QuotaPolicyStatus QuotaPolicySetLimit(const char* mount_point, u32 uid, u64 soft_bytes, u64 hard_bytes, u64 inode_soft,
                                       u64 inode_hard);
 
-/// The mount registry reports every mount and unmount here.
-void QuotaPolicyOnMount(const char* mount_point, FsType fs_type, u32 block_handle);
-void QuotaPolicyOnUmount(const char* mount_point);
+/// The mount registry reports every mount and unmount here, after its table
+/// lock is dropped and so possibly out of order: `mount_seq`
+/// (MountEntry::mount_seq) names the mount. A newer mount replaces an older one
+/// on the same mount point, and a report about a replaced mount does nothing.
+void QuotaPolicyOnMount(const char* mount_point, FsType fs_type, u32 block_handle, u32 mount_seq);
+void QuotaPolicyOnUmount(const char* mount_point, u32 mount_seq);
+
+/// True when at least one mount point has a quota configured.
+bool QuotaPolicyAnyConfigured();
 
 /// Copy the `index`-th configured mount, usage refreshed. False past the end.
 bool QuotaPolicyGet(u32 index, QuotaPolicyMount* out);
 
 /// Write the settings and usage as text. Returns the length, 0 if `cap` is
-/// too small.
+/// too small. Files that are unlinked but still open count while they are open
+/// and are left out here: they do not outlive the boot.
 u32 QuotaPolicySerialize(char* out, u32 cap);
 
 /// Replace the settings with `text` and attach to what is mounted. A
@@ -138,5 +145,8 @@ u64 QuotaPolicyNow();
 u64 QuotaPolicyWallSeconds(); ///< seconds that keep counting across boots
 u32 QuotaPolicyFat32Index(const void* volume);
 bool QuotaPolicySystemWrite(const void* volume);
+/// Blocks (of kQuotaDefaultBlockSize) held by `uid`'s unlinked but still open
+/// files on FAT32 volume `index`. May sleep; called without the policy lock.
+u64 QuotaPolicyOrphanBlocks(u32 index, u32 uid);
 
 } // namespace duetos::fs::quota

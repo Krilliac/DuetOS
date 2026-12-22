@@ -652,8 +652,9 @@ bool DeleteInDir(const Volume* v, u32 dir_cluster, const char* name, bool moving
     (void)Fat32SlotGenerationBump(*v, slot_pos);
     if (!keep_chain && fc.first_cluster >= 2)
         Fat32ReleaseChain(*v, fc.first_cluster);
+    // An orphan's blocks are refunded when its chain is freed.
     if (!moving)
-        quota::QuotaHookRelease(QuotaTarget(v), quota::kQuotaCallerUid, 1u, fc.size, 0u);
+        quota::QuotaHookRelease(QuotaTarget(v), quota::kQuotaCallerUid, 1u, keep_chain ? 0u : fc.size, 0u);
 
     if (dir_cluster == v->root_cluster)
     {
@@ -1400,7 +1401,8 @@ bool Fat32RenameAtPathImpl(const Volume* v, const char* src_path, const char* ds
         Fat32TrackMoved(*v, src_entry.slot_pos, src_entry.slot_gen, dst_probe.slot_pos, new_dst_gen);
         if (!keep_dst_chain && dst_probe.first_cluster >= 2)
             Fat32ReleaseChain(*v, dst_probe.first_cluster);
-        quota::QuotaHookRelease(QuotaTarget(v), quota::kQuotaCallerUid, 1u, dst_probe.size_bytes, 0u);
+        quota::QuotaHookRelease(QuotaTarget(v), quota::kQuotaCallerUid, 1u, keep_dst_chain ? 0u : dst_probe.size_bytes,
+                                0u);
 
         if (dst_parent == v->root_cluster || src_parent == v->root_cluster)
         {

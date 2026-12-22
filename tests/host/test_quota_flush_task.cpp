@@ -174,6 +174,10 @@ i64 Fat32ReadFile(const Volume*, const DirEntry*, void*, u64)
 {
     return -1;
 }
+u64 Fat32OrphanBlocks(const Volume*, u32, u32)
+{
+    return 0u;
+}
 namespace internal
 {
 bool Fat32SystemWriteActive(const Volume&)
@@ -218,7 +222,7 @@ bool RunTask(u64 seconds)
 void TestBackOffAndOneWarning()
 {
     EXPECT_EQ(QuotaPolicyEnable("/disk/0"), QuotaPolicyStatus::Ok);
-    QuotaPolicyOnMount("/disk/0", dfs::FsType::Fat32, 0u);
+    QuotaPolicyOnMount("/disk/0", dfs::FsType::Fat32, 0u, 1u);
     EXPECT_EQ(QuotaPolicySetLimit("/disk/0", 0u, 0u, 1u << 20, 0u, 0u), QuotaPolicyStatus::Ok);
     EXPECT_TRUE(QuotaPolicySave());
     EXPECT_TRUE(g_task != nullptr);

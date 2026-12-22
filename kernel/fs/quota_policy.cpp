@@ -26,6 +26,29 @@ struct Slot
     bool mounted;
     FsType fs_type;
     u32 handle;
+    u32 mount_seq; // the registry's id of the mount this describes
+};
+
+// Blocks of files that are unlinked but still open, per limited user of one
+// FAT32 volume. An attached quota counts them (they take space); the usage kept
+// across a detach or a reboot does not, because nothing would refund it then.
+struct OpenOrphans
+{
+    u32 count = 0;
+    u32 uid[kQuotaPolicyMaxUsers] = {};
+    u64 blocks[kQuotaPolicyMaxUsers] = {};
+
+    u64 Of(u32 who) const
+    {
+        for (u32 i = 0; i < count; ++i)
+        {
+            if (uid[i] == who)
+            {
+                return blocks[i];
+            }
+        }
+        return 0;
+    }
 };
 
 constinit Slot g_slots[kQuotaPolicyMaxMounts] = {};
@@ -129,6 +152,55 @@ void DropIfIdle(Slot& s)
     }
 }
 
+// Policy lock held: the users `CountOrphans` then asks the volume about.
+void NoteUsers(const Slot& s, OpenOrphans* out)
+{
+    out->count = s.view.user_count;
+    for (u32 i = 0; i < out->count; ++i)
+    {
+        out->uid[i] = s.view.users[i].uid;
+    }
+}
+
+// Policy lock not held: this may wait for the volume lock.
+void CountOrphans(u32 fat32_index, OpenOrphans* out)
+{
+    for (u32 i = 0; i < out->count; ++i)
+    {
+        out->blocks[i] = QuotaPolicyOrphanBlocks(fat32_index, out->uid[i]);
+    }
+}
+
+Slot* LookupSlot(const char* mp)
+{
+    QUOTA_POLICY_GUARD(guard);
+    return (mp != nullptr) ? FindSlot(mp) : nullptr;
+}
+
+// Policy lock not held. Slots are static, so `s` stays valid; the caller checks
+// again what it describes once it holds the lock.
+OpenOrphans OrphansOn(const Slot* s)
+{
+    OpenOrphans open{};
+    u32 index = 0;
+    if (s != nullptr)
+    {
+        QUOTA_POLICY_GUARD(guard);
+        if (s->mounted && s->fs_type == FsType::Fat32)
+        {
+            NoteUsers(*s, &open);
+            index = s->handle;
+        }
+    }
+    CountOrphans(index, &open);
+    return open;
+}
+
+u64 LessOrphans(u64 blocks, u64 orphans)
+{
+    return (blocks > orphans) ? blocks - orphans : 0ull;
+}
+
 bool Supported(FsType t)
 {
     return t == FsType::RamVol || t == FsType::Fat32;
@@ -210,7 +282,7 @@ bool ApplyLimit(const Slot& s, const QuotaPolicyUser& u)
            QuotaStatus::Ok;
 }
 
-QuotaPolicyStatus Attach(Slot& s, u64 wall)
+QuotaPolicyStatus Attach(Slot& s, u64 wall, const OpenOrphans& open)
 {
     if (!s.view.configured || !s.mounted || s.view.attached)
     {
@@ -235,7 +307,8 @@ QuotaPolicyStatus Attach(Slot& s, u64 wall)
             const QuotaPolicyUser& u = s.view.users[i];
             // Charged before the limits go on, so a user already over still
             // gets their usage back.
-            if (QuotaCharge(vid, u.uid, u.blocks_used, u.inodes_used, QuotaPolicyNow()) != QuotaStatus::Ok)
+            const u64 blocks = u.blocks_used + open.Of(u.uid);
+            if (QuotaCharge(vid, u.uid, blocks, u.inodes_used, QuotaPolicyNow()) != QuotaStatus::Ok)
             {
                 (void)QuotaRemoveVolume(vid);
                 return QuotaPolicyStatus::Full;
@@ -262,13 +335,18 @@ QuotaPolicyStatus Attach(Slot& s, u64 wall)
     return QuotaPolicyStatus::Ok;
 }
 
-void Detach(Slot& s, u64 wall)
+void Detach(Slot& s, u64 wall, const OpenOrphans& open)
 {
     if (!s.view.attached)
     {
         return;
     }
     SyncUsage(s, wall);
+    for (u32 i = 0; i < s.view.user_count; ++i)
+    {
+        QuotaPolicyUser& u = s.view.users[i];
+        u.blocks_used = LessOrphans(u.blocks_used, open.Of(u.uid));
+    }
     (void)QuotaBridgeUnregisterVolume(s.view.volume_id);
     (void)QuotaRemoveVolume(s.view.volume_id);
     s.view.attached = false;
@@ -276,12 +354,18 @@ void Detach(Slot& s, u64 wall)
 
 // ----- hooks ---------------------------------------------------------------
 
+// Kernel system-file writes (including the quota file itself) are never charged
+// or refused. Only a caller holding the volume lock may ask, and only it passes
+// `volume` (fs/quota_hooks.h).
+bool InSystemWrite(const QuotaHookTarget& target)
+{
+    return target.volume != nullptr && QuotaPolicySystemWrite(target.volume);
+}
+
 // The enforced quota volume behind `target`, or kQuotaInvalidVolumeId.
 u32 HookVolume(const QuotaHookTarget& target, u32* out_block_size)
 {
-    // Kernel system-file writes (including the quota file itself) are never
-    // charged or refused.
-    if (QuotaBridgeMountCount() == 0u || (target.volume != nullptr && QuotaPolicySystemWrite(target.volume)))
+    if (QuotaBridgeMountCount() == 0u || InSystemWrite(target))
     {
         return kQuotaInvalidVolumeId;
     }
@@ -300,14 +384,14 @@ bool HookActive(const QuotaHookTarget& target)
 
 bool HookCharge(const QuotaHookTarget& target, u32 inodes, u64 old_bytes, u64 new_bytes, u32* out_uid)
 {
-    const u32 uid = QuotaPolicyCallerUid();
+    const u32 uid = InSystemWrite(target) ? kQuotaNoUid : QuotaPolicyCallerUid();
     if (out_uid != nullptr)
     {
         *out_uid = uid;
     }
     if (uid == kQuotaNoUid)
     {
-        return true; // a kernel task is never charged or refused
+        return true; // a kernel task or system write is never charged or refused
     }
     u32 bs = 0u;
     const u32 vid = HookVolume(target, &bs);
@@ -535,8 +619,10 @@ QuotaPolicyStatus QuotaPolicyEnable(const char* mount_point)
         return QuotaPolicyStatus::BadArg;
     }
     QuotaPolicyInit();
-    // Read before the guard: the RTC is slow and the guard is a spinlock.
+    // Before the guard: the RTC is slow, the volume lock sleeps, and the guard
+    // is a spinlock.
     const u64 wall = QuotaPolicyWallSeconds();
+    const OpenOrphans open = OrphansOn(LookupSlot(mount_point));
     QUOTA_POLICY_GUARD(guard);
     Slot* s = FindOrAddSlot(mount_point);
     if (s == nullptr)
@@ -545,7 +631,7 @@ QuotaPolicyStatus QuotaPolicyEnable(const char* mount_point)
     }
     const bool was_configured = s->view.configured;
     s->view.configured = true;
-    const QuotaPolicyStatus st = Attach(*s, wall);
+    const QuotaPolicyStatus st = Attach(*s, wall, open);
     if (st != QuotaPolicyStatus::Ok && !was_configured)
     {
         s->view.configured = false;
@@ -563,7 +649,7 @@ QuotaPolicyStatus QuotaPolicyDisable(const char* mount_point)
     {
         return QuotaPolicyStatus::NotEnabled;
     }
-    Detach(*s, wall);
+    Detach(*s, wall, OpenOrphans{}); // the usage is forgotten
     s->view.configured = false;
     s->view.user_count = 0;
     DropIfIdle(*s);
@@ -614,13 +700,37 @@ QuotaPolicyStatus QuotaPolicySetLimit(const char* mount_point, u32 uid, u64 soft
     return QuotaPolicyStatus::Ok;
 }
 
-void QuotaPolicyOnMount(const char* mount_point, FsType fs_type, u32 block_handle)
+void QuotaPolicyOnMount(const char* mount_point, FsType fs_type, u32 block_handle, u32 mount_seq)
 {
     if (!ValidPolicyMount(mount_point))
     {
         return;
     }
     const u64 wall = QuotaPolicyWallSeconds();
+    OpenOrphans open{};
+    bool replaces = false;
+    u32 replaced_seq = 0;
+    {
+        QUOTA_POLICY_GUARD(guard);
+        if (const Slot* s = FindSlot(mount_point))
+        {
+            replaces = s->mounted && s->mount_seq != mount_seq;
+            replaced_seq = s->mount_seq;
+            NoteUsers(*s, &open);
+        }
+    }
+    if (replaces)
+    {
+        if (static_cast<i32>(mount_seq - replaced_seq) < 0)
+        {
+            return; // overtaken by a newer mount
+        }
+        QuotaPolicyOnUmount(mount_point, replaced_seq);
+    }
+    if (fs_type == FsType::Fat32)
+    {
+        CountOrphans(block_handle, &open);
+    }
     QUOTA_POLICY_GUARD(guard);
     Slot* s = FindOrAddSlot(mount_point);
     if (s == nullptr)
@@ -630,28 +740,43 @@ void QuotaPolicyOnMount(const char* mount_point, FsType fs_type, u32 block_handl
     s->mounted = true;
     s->fs_type = fs_type;
     s->handle = block_handle;
-    (void)Attach(*s, wall);
+    s->mount_seq = mount_seq;
+    (void)Attach(*s, wall, open);
 }
 
-void QuotaPolicyOnUmount(const char* mount_point)
+void QuotaPolicyOnUmount(const char* mount_point, u32 mount_seq)
 {
     const u64 wall = QuotaPolicyWallSeconds();
+    const OpenOrphans open = OrphansOn(LookupSlot(mount_point));
     QUOTA_POLICY_GUARD(guard);
     Slot* s = (mount_point != nullptr) ? FindSlot(mount_point) : nullptr;
-    if (s == nullptr)
+    if (s == nullptr || !s->mounted || s->mount_seq != mount_seq)
     {
-        return;
+        return; // replaced already, or not reported yet (the mount rechecks)
     }
-    Detach(*s, wall);
+    Detach(*s, wall, open);
     s->mounted = false;
     DropIfIdle(*s);
 }
 
+bool QuotaPolicyAnyConfigured()
+{
+    QUOTA_POLICY_GUARD(guard);
+    for (const Slot& s : g_slots)
+    {
+        if (s.view.configured)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool QuotaPolicyGet(u32 index, QuotaPolicyMount* out)
 {
-    if (out == nullptr)
+    if (out == nullptr || !QuotaPolicyAnyConfigured())
     {
-        return false;
+        return false; // before the slow clock read
     }
     const u64 wall = QuotaPolicyWallSeconds();
     QUOTA_POLICY_GUARD(guard);
@@ -678,13 +803,21 @@ u32 QuotaPolicySerialize(char* out, u32 cap)
     {
         return 0;
     }
-    const u64 wall = QuotaPolicyWallSeconds();
-    QUOTA_POLICY_GUARD(guard);
     TextOut w{out, cap, 0, false};
     w.Str("DQ1\n");
+    if (!QuotaPolicyAnyConfigured())
+    {
+        return w.overflow ? 0u : w.len; // before the slow clock read
+    }
+    const u64 wall = QuotaPolicyWallSeconds();
     for (Slot& s : g_slots)
     {
-        if (s.view.mount_point[0] == '\0' || !s.view.configured)
+        // One mount at a time: counting the orphans may sleep, so it happens
+        // between two holds of the lock. A file closed in between makes this
+        // text a little low until the next flush.
+        const OpenOrphans open = OrphansOn(&s);
+        QUOTA_POLICY_GUARD(guard);
+        if (!s.view.configured)
         {
             continue;
         }
@@ -701,7 +834,7 @@ u32 QuotaPolicySerialize(char* out, u32 cap)
             w.Num(u.block_hard);
             w.Num(u.inode_soft);
             w.Num(u.inode_hard);
-            w.Num(u.blocks_used);
+            w.Num(s.view.attached ? LessOrphans(u.blocks_used, open.Of(u.uid)) : u.blocks_used);
             w.Num(u.inodes_used);
             w.Num(u.block_grace_until);
             w.Num(u.inode_grace_until);
@@ -722,7 +855,7 @@ bool QuotaPolicyParse(const char* text, u32 len)
     }
     for (Slot& s : g_slots)
     {
-        Detach(s, wall);
+        Detach(s, wall, OpenOrphans{}); // replaced by the text
         s.view.configured = false;
         s.view.user_count = 0;
         DropIfIdle(s);
@@ -730,7 +863,7 @@ bool QuotaPolicyParse(const char* text, u32 len)
     (void)WalkText(text, len, true);
     for (Slot& s : g_slots)
     {
-        (void)Attach(s, wall);
+        (void)Attach(s, wall, OpenOrphans{}); // boot: no program has run yet
     }
     return true;
 }
@@ -740,7 +873,7 @@ void QuotaPolicyResetAll()
     QUOTA_POLICY_GUARD(guard);
     for (Slot& s : g_slots)
     {
-        Detach(s, 0u); // the slot is wiped, so no saved time is needed
+        Detach(s, 0u, OpenOrphans{}); // the slot is wiped, so no saved time is needed
         s = Slot{};
     }
 }

@@ -15,8 +15,10 @@
  *     create / mkdir entry points);
  *   - blocks: by whoever grows the file (the Linux paths through
  *     VfsQuotaWriteGuard, the Win32 routes through QuotaHookCharge);
- *   - both are refunded where the name is removed, to the recorded owner
- *     (RamVol keeps the creator) and otherwise to the deleting process;
+ *   - inodes are refunded where the name is removed and blocks where the
+ *     space is freed (a file unlinked while open keeps its blocks until the
+ *     last handle closes), to the recorded owner (RamVol keeps the creator)
+ *     and otherwise to the deleting process;
  *   - a kernel task (no Process) is never charged, refused or refunded as a
  *     deleter, so desktop apps and the log writer neither use up nor wear
  *     down a user's limit.
@@ -44,8 +46,12 @@ enum class QuotaHookBackend : u8
 struct QuotaHookTarget
 {
     QuotaHookBackend backend;
-    u32 handle;         ///< mount-registry handle; ignored when `volume` is set
-    const void* volume; ///< a `fat32::Volume*` from a mutator that has no index, else nullptr
+    u32 handle; ///< mount-registry handle; ignored when `volume` is set
+    /// A `fat32::Volume*`, only from a mutator that holds that volume's lock:
+    /// it makes the call subject to the volume's "system-file write in
+    /// progress" mark, which is another task's when the lock is not held.
+    /// Everybody else passes nullptr and the index in `handle`.
+    const void* volume;
 };
 
 struct QuotaHookTable
@@ -55,7 +61,8 @@ struct QuotaHookTable
     bool (*active)(const QuotaHookTarget& target);
     /// Charge `inodes` plus the blocks a file gains going from `old_bytes`
     /// to `new_bytes`. False refuses the operation and charges nothing.
-    /// `*out_uid` (optional) receives the uid charged.
+    /// `*out_uid` (optional) receives the uid charged, `kQuotaNoUid` when the
+    /// caller is outside quotas.
     bool (*charge)(const QuotaHookTarget& target, u32 inodes, u64 old_bytes, u64 new_bytes, u32* out_uid);
     /// Refund `inodes` plus the blocks freed going from `old_bytes` down to
     /// `new_bytes`, never below zero.
@@ -88,6 +95,18 @@ inline void QuotaHookRelease(const QuotaHookTarget& target, u32 uid, u32 inodes,
     {
         table->release(target, uid, inodes, old_bytes, new_bytes);
     }
+}
+
+/// Who a refund goes to when the caller deletes a file whose blocks are freed
+/// later, by whichever task that is.
+inline u32 QuotaHookOwner(const QuotaHookTarget& target)
+{
+    u32 uid = kQuotaNoUid;
+    if (const QuotaHookTable* table = g_quota_hooks)
+    {
+        (void)table->charge(target, 0u, 0u, 0u, &uid);
+    }
+    return uid;
 }
 
 /// A charge that refunds itself unless `Keep()` is called: one per create or

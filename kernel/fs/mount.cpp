@@ -205,6 +205,7 @@ MountId MountPinnedImpl(const char* mount_point, FsType fs_type, u32 block_handl
     }
 
     MountId assigned = kInvalidMountId;
+    u32 seq = 0;
     {
         const sync::IrqFlags flags = sync::SpinLockAcquire(g_mount_table_lock);
         // Reject duplicate mount points under the registry lock.
@@ -227,7 +228,8 @@ MountId MountPinnedImpl(const char* mount_point, FsType fs_type, u32 block_handl
                     StrCopyCapped(g_mounts[i].mount_point, sizeof(g_mounts[i].mount_point), mount_point);
                     g_mounts[i].fs_type = fs_type;
                     g_mounts[i].block_handle = block_handle;
-                    g_mounts[i].mount_seq = g_mount_seq++;
+                    seq = g_mount_seq++;
+                    g_mounts[i].mount_seq = seq;
                     if (g_mount_seq == 0u)
                         g_mount_seq = 1u;
                     g_mounts[i].read_only = resolved_read_only;
@@ -246,7 +248,15 @@ MountId MountPinnedImpl(const char* mount_point, FsType fs_type, u32 block_handl
     {
         KLOG_INFO_S("fs/mount", "registered", "mount_point", mount_point);
         // Outside the table lock: the policy reads the RTC, which is slow.
-        quota::QuotaPolicyOnMount(mount_point, fs_type, block_handle);
+        quota::QuotaPolicyOnMount(mount_point, fs_type, block_handle, seq);
+        // An unmount since then may have been reported first, when the policy
+        // did not know this mount yet: report it again.
+        const sync::IrqFlags flags = sync::SpinLockAcquire(g_mount_table_lock);
+        const bool still_mounted =
+            __atomic_load_n(&g_mounts[assigned].in_use, __ATOMIC_ACQUIRE) && g_mounts[assigned].mount_seq == seq;
+        sync::SpinLockRelease(g_mount_table_lock, flags);
+        if (!still_mounted)
+            quota::QuotaPolicyOnUmount(mount_point, seq);
     }
     return assigned;
 }
@@ -423,12 +433,14 @@ bool VfsUmount(MountId id)
         return false;
     }
     char mp_copy[sizeof(MountEntry::mount_point)] = {};
+    u32 seq = 0;
     bool removed = false;
     {
         const sync::IrqFlags flags = sync::SpinLockAcquire(g_mount_table_lock);
         if (__atomic_load_n(&g_mounts[id].in_use, __ATOMIC_ACQUIRE))
         {
             StrCopyCapped(mp_copy, sizeof(mp_copy), g_mounts[id].mount_point);
+            seq = g_mounts[id].mount_seq;
             __atomic_store_n(&g_mounts[id].in_use, false, __ATOMIC_RELEASE);
             g_mounts[id] = MountEntry{};
             --g_mount_count;
@@ -439,7 +451,7 @@ bool VfsUmount(MountId id)
     if (removed)
     {
         KLOG_INFO_S("fs/mount", "unregistered", "mount_point", mp_copy);
-        quota::QuotaPolicyOnUmount(mp_copy);
+        quota::QuotaPolicyOnUmount(mp_copy, seq);
     }
     return removed;
 }
