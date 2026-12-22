@@ -132,6 +132,19 @@ void TestExpressionValues()
     }
 }
 
+// Every line in `lines` must be classified as `kind`.
+template <std::size_t N> void ExpectRoutes(const char* const (&lines)[N], OmniboxIntentKind kind, const char* wanted)
+{
+    for (const char* s : lines)
+    {
+        if (OmniboxClassifyInput(s) != kind)
+        {
+            std::fprintf(stderr, "FAIL: \"%s\" must %s\n", s, wanted);
+            ++::duetos_host_test::failure_count();
+        }
+    }
+}
+
 // BA-4 / T8: only a whole expression or conversion with an operator leaves the search path.
 void TestOmniboxRouting()
 {
@@ -140,37 +153,31 @@ void TestOmniboxRouting()
         "10-20",      "555-1234",    "x86",        "0x80070005",      "rtx 4090",  "c-130 plane",
         "256 KiB",    "ask reddit",  "-5",         "shell commands",  "1920x1080", "1/2/2026",
         "what is 5g", "@ask reddit", "0xc000007b", "+1-800-555-1234",
-        // A temperature needs a unit and nothing after it: these name places and things.
-        "100 f in california", "72 f in chicago", "20 c in france", "50 f to cancel", "100 c to f major",
-        "100 c to fahrenheit scale", "5 c in f sharp",
-        // Two years, the earlier one first, are a range to look up, spaced or not.
-        "2020 - 2024", "1990 - 2024", "1999 -2001",
     };
-    for (const char* s : kSearches)
-    {
-        if (OmniboxClassifyInput(s) != OmniboxIntentKind::WebSearch)
-        {
-            std::fprintf(stderr, "FAIL: \"%s\" must be a web search\n", s);
-            ++::duetos_host_test::failure_count();
-        }
-    }
+    ExpectRoutes(kSearches, OmniboxIntentKind::WebSearch, "be a web search");
+    // A temperature needs a unit and nothing after it: these name places and things.
+    static constexpr const char* kNotTemperatures[] = {
+        "100 f in california", "72 f in chicago",           "20 c in france", "50 f to cancel",
+        "100 c to f major",    "100 c to fahrenheit scale", "5 c in f sharp",
+    };
+    ExpectRoutes(kNotTemperatures, OmniboxIntentKind::WebSearch, "be a web search");
+    // Two years, the earlier one first, are a range to look up, spaced or not.
+    static constexpr const char* kYearRanges[] = {"2020 - 2024", "1990 - 2024", "1999 -2001"};
+    ExpectRoutes(kYearRanges, OmniboxIntentKind::WebSearch, "be a web search");
+
     static constexpr const char* kAssistant[] = {
         "12*34",       "(16+8)*4",         "12 - 5",     "1 << 8",  "0xFF + 1",    "100 / 4",
         "0xFF in dec", "256 KiB in bytes", "100 C to F", "= 100/4", "? summarize", "ask duetos shortcuts",
         "ask 12*34",   "@ask list links",
-        // The whole line is a temperature conversion.
-        "72 f in c", "100 C to F?", "100 c to fahrenheit", "-40 f to celsius ",
-        // The later year first is a sum (an age), and so are other four-digit numbers.
-        "2024 - 1990", "2020 - 20", "5000 - 6000", "2020 + 2024",
     };
-    for (const char* s : kAssistant)
-    {
-        if (OmniboxClassifyInput(s) != OmniboxIntentKind::Assistant)
-        {
-            std::fprintf(stderr, "FAIL: \"%s\" must reach the assistant\n", s);
-            ++::duetos_host_test::failure_count();
-        }
-    }
+    ExpectRoutes(kAssistant, OmniboxIntentKind::Assistant, "reach the assistant");
+    // The whole line is a temperature conversion.
+    static constexpr const char* kTemperatures[] = {"72 f in c", "100 C to F?", "100 c to fahrenheit",
+                                                    "-40 f to celsius "};
+    ExpectRoutes(kTemperatures, OmniboxIntentKind::Assistant, "reach the assistant");
+    // The later year first is a sum (an age), and so are other four-digit numbers.
+    static constexpr const char* kSums[] = {"2024 - 1990", "2020 - 20", "5000 - 6000", "2020 + 2024"};
+    ExpectRoutes(kSums, OmniboxIntentKind::Assistant, "reach the assistant");
 }
 
 // BA-4: a line that only starts like a temperature gets no made-up conversion.

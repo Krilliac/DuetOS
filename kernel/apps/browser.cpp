@@ -376,6 +376,11 @@ constinit duetos::apps::LineEdit g_url_edit{};
 // An address entered while another page was loading: BrowserTick goes there
 // once that load has let go of the fetch token. Empty when nothing waits.
 constinit char g_queued_nav[kUrlCap] = {};
+// Ctrl+T or the tab strip's '+' while a page was loading: that load is being
+// stopped and BrowserTick opens the tab once the fetch token is free
+// (OpenPendingNewTabLocked). The address bar is the new tab's from the
+// request on. CompositorLock-protected.
+constinit bool g_new_tab_pending = false;
 // The address text starts this far into the pill (after the lock / globe).
 constexpr u32 kPillTextInset = 28U;
 DockSurface g_assistant;
@@ -6962,7 +6967,22 @@ void StartFetch(const char* url)
     g_state.fetch_in_flight = true;
     if (!sched::SchedCreate(FetchWorker, g_state.fetch_url, "browser-fetch").created)
     {
+        // No worker will run. The tab is on `url` already and the old page's
+        // source is gone, so the old page must not stay painted (or keep
+        // running scripts) under the new address: this is a failed load of
+        // `url`, which the error page names and Reload retries. The worker
+        // would have cleared history_replay; nothing else will.
         g_state.fetch_in_flight = false;
+        g_state.history_replay = false;
+        g_state.last_fetch_failed = true;
+        g_state.render_ready = false;
+        g_state.render_dl = nullptr;
+        g_state.page_ctx = nullptr;
+        g_state.page_doc = nullptr;
+        g_state.link_count = 0;
+        g_state.focus_link = kNoLink;
+        duetos::web::JsDomContextDestroyForTab(ActiveTabHandleId());
+        SaveActiveTabRuntime(ActiveTabHandleId());
         StatusSet("Fetch failed: could not start worker");
     }
 }
@@ -7404,8 +7424,25 @@ void QueueNavigation(const char* target)
     StatusSet("Stopping the page that was loading...");
 }
 
+// Give the address bar back an edit that a navigation or a new tab ended on
+// its way: the text, caret and selection the user had there, and the keyboard.
+void ResumeUrlEdit(const char* typed, const duetos::apps::LineEdit& was)
+{
+    SetMode(Mode::UrlEdit);
+    StrCopyCap(g_state.url, kUrlCap, typed);
+    duetos::apps::LineEdit& bar = UrlBar();
+    bar.caret = was.caret;
+    bar.anchor = was.anchor;
+    bar.first = was.first;
+    bar.Clamp();
+    UrlBarCommit();
+}
+
 // Caller holds CompositorLock and no navigation owns the fetch token. Starts
-// the address QueueNavigation left, if any; true when it did.
+// the address QueueNavigation left, if any; true when it did. Enter left the
+// bar, so a bar that has the keyboard now was focused again since and what is
+// in it is the user's next address: the tab goes to the queued one, the bar
+// keeps its text and the keyboard (the landing leaves typed text alone too).
 bool StartQueuedNavigationLocked()
 {
     if (g_queued_nav[0] == '\0')
@@ -7413,7 +7450,34 @@ bool StartQueuedNavigationLocked()
     char target[kUrlCap];
     StrCopyCap(target, kUrlCap, g_queued_nav);
     g_queued_nav[0] = '\0';
+    const bool editing = g_state.mode == Mode::UrlEdit;
+    char typed[kUrlCap];
+    StrCopyCap(typed, kUrlCap, g_state.url);
+    const duetos::apps::LineEdit edit = UrlBar();
     NavigateTo(target);
+    if (editing)
+        ResumeUrlEdit(typed, edit);
+    return true;
+}
+
+// Caller holds CompositorLock and no navigation owns the fetch token. Opens
+// the tab BrowserNewTab was asked for during a load; true when it did. The
+// bar has been that tab's since the request: text being typed there moves
+// into the new tab with its caret, and an address already entered there (it
+// is queued now) or a question put to the Assistant leaves the bar unfocused.
+bool OpenPendingNewTabLocked()
+{
+    if (!g_new_tab_pending)
+        return false;
+    const Mode mode = g_state.mode;
+    char typed[kUrlCap];
+    StrCopyCap(typed, kUrlCap, g_state.url);
+    const duetos::apps::LineEdit edit = UrlBar();
+    BrowserNewTab(); // clears g_new_tab_pending; the new tab's bar is empty and focused
+    if (mode == Mode::UrlEdit)
+        ResumeUrlEdit(typed, edit);
+    else if (mode == Mode::AssistantEdit || g_queued_nav[0] != '\0')
+        SetMode(mode);
     return true;
 }
 
@@ -7469,16 +7533,23 @@ void SubmitUrlBar()
     }
     SetMode(Mode::View);
     if (g_state.fetch_in_flight)
+    {
         QueueNavigation(target);
-    else
-        NavigateTo(target);
+        return;
+    }
+    // A tab asked for during a load that has ended since, before BrowserTick
+    // could open it: this address was typed for that tab.
+    (void)OpenPendingNewTabLocked();
+    NavigateTo(target);
 }
 
 // Esc in the address bar: leave it, which puts the tab's address back
 // (SetMode). A page that is still loading is stopped too (same as the
-// toolbar's X), and an address waiting for that load is forgotten.
+// toolbar's X), and an address waiting for that load is forgotten. So is a
+// new tab that was waiting for it: until it opens, this bar is all of it.
 void CancelUrlBar()
 {
+    g_new_tab_pending = false;
     SetMode(Mode::View);
     if (g_state.fetch_in_flight)
         g_state.stop_requested = true;
@@ -8280,7 +8351,32 @@ void BrowserNavForward()
 void BrowserNewTab()
 {
     if (g_state.fetch_in_flight)
+    {
+        // One navigation owns the page state at a time, so no tab can open
+        // under a running load. Like Enter in the address bar, stop that load
+        // and let BrowserTick open the tab when its worker has let go
+        // (OpenPendingNewTabLocked). The bar is the new tab's at once, so
+        // nothing typed meanwhile is lost or run as a page shortcut. An
+        // address that was waiting in this tab is dropped, as Stop drops it.
+        if (g_tabs.count >= kMaxTabs)
+        {
+            StatusSet("tab limit reached (16)");
+            return;
+        }
+        const bool typing_for_it = g_new_tab_pending && g_state.mode == Mode::UrlEdit;
+        g_new_tab_pending = true;
+        g_state.stop_requested = true;
+        g_queued_nav[0] = '\0';
+        if (!typing_for_it)
+        {
+            g_state.url[0] = '\0';
+            g_state.url_len = 0;
+            EnterUrlEdit();
+        }
+        StatusSet("Stopping the page that was loading to open a new tab...");
         return;
+    }
+    g_new_tab_pending = false;
     if (g_logout_teardown_pending)
         CompleteDeferredLogoutTeardownLocked();
     if (g_tabs.count > 0 && g_tabs.active < g_tabs.count)
@@ -8305,6 +8401,9 @@ void BrowserNewTab()
 
 void BrowserCloseTab()
 {
+    // GAP: closing or switching tabs (here, BrowserCycleTab, a tab click) is
+    // refused without a message while a page loads - revisit when each tab
+    // has its own fetch worker.
     if (g_state.fetch_in_flight || g_tabs.count == 0)
         return;
     if (g_logout_teardown_pending)
@@ -10456,7 +10555,10 @@ bool BrowserTick(duetos::u64 now_ms)
         return true;
     }
     // An address entered while the previous page was loading: go there now.
-    if (StartQueuedNavigationLocked())
+    // A tab asked for meanwhile opens first; an address entered since then
+    // was typed in its bar and loads in it.
+    const bool opened_tab = OpenPendingNewTabLocked();
+    if (StartQueuedNavigationLocked() || opened_tab)
         return true;
     // Images the browser-img worker published since the last tick: repaint.
     bool repaint = g_img_arrived;
@@ -10561,8 +10663,10 @@ void CompleteDeferredLogoutTeardownLocked()
     g_pages.Clear();
     ScrubBytes(g_state.url, sizeof(g_state.url));
     g_state.url_len = 0;
-    // The address that was waiting and the bar's caret are the previous user's too.
+    // The address that was waiting, a tab that was, and the bar's caret are
+    // the previous user's too.
     ScrubBytes(g_queued_nav, sizeof(g_queued_nav));
+    g_new_tab_pending = false;
     g_url_edit = duetos::apps::LineEdit{};
     ScrubBytes(g_state.status, sizeof(g_state.status));
     g_state.status_code = 0;
@@ -10615,8 +10719,10 @@ void BrowserResetForLogout()
     g_state.history_idx = 0;
     ScrubBytes(g_state.url, sizeof(g_state.url));
     g_state.url_len = 0;
-    // The address that was waiting and the bar's caret are the previous user's too.
+    // The address that was waiting, a tab that was, and the bar's caret are
+    // the previous user's too.
     ScrubBytes(g_queued_nav, sizeof(g_queued_nav));
+    g_new_tab_pending = false;
     g_url_edit = duetos::apps::LineEdit{};
     ScrubBytes(g_state.status, sizeof(g_state.status));
     g_state.status_code = 0;

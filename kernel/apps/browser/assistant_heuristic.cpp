@@ -915,8 +915,27 @@ bool TryFormatUnitConversion(const char* query, char* out, u32 cap)
             {
                 ++pos;
             }
-            const char tgt = LowerCh(p[pos]);
-            if ((fromC && tgt == 'f') || (!fromC && tgt == 'c'))
+            // The target is one whole word, the other scale, and the line
+            // ends there: "100 f in california" is a search, not 37.8 C.
+            char target[12] = {};
+            u32 targetLen = 0u;
+            while (IsAlpha(p[pos]))
+            {
+                if (targetLen + 1u < sizeof(target))
+                {
+                    target[targetLen] = LowerCh(p[pos]);
+                }
+                ++targetLen;
+                ++pos;
+            }
+            while (p[pos] == ' ' || p[pos] == '?')
+            {
+                ++pos;
+            }
+            const bool wholeLine = p[pos] == '\0' && targetLen < sizeof(target);
+            const bool toF = StrEq(target, "f") || StrEq(target, "fahrenheit");
+            const bool toC = StrEq(target, "c") || StrEq(target, "celsius");
+            if (wholeLine && ((fromC && toF) || (!fromC && toC)))
             {
                 // The input in thousandths of a degree; every step is checked.
                 if (tooBig || whole > static_cast<u64>(kMaxI64 - 999) / 1000ULL)
@@ -2980,6 +2999,48 @@ void AppendPublicUrl(char* out, u32 cap, u32* pos, const char* url)
     }
 }
 
+// "2020 - 2024", spaced any way: two years, the earlier one first, are a range
+// to look up. The later one first ("2024 - 1990", an age) is a sum.
+bool IsYearRange(const char* q)
+{
+    u32 years[2] = {};
+    u32 i = 0u;
+    for (u32 n = 0u; n < 2u; ++n)
+    {
+        while (q[i] == ' ')
+        {
+            ++i;
+        }
+        u32 digits = 0u;
+        while (IsDigit(q[i]))
+        {
+            if (++digits > 4u)
+            {
+                return false;
+            }
+            years[n] = years[n] * 10u + static_cast<u32>(q[i] - '0');
+            ++i;
+        }
+        if (digits != 4u)
+        {
+            return false;
+        }
+        while (q[i] == ' ')
+        {
+            ++i;
+        }
+        if (n == 0u && q[i++] != '-')
+        {
+            return false;
+        }
+    }
+    while (q[i] == '?' || q[i] == ' ')
+    {
+        ++i;
+    }
+    return q[i] == '\0' && years[0] >= 1000u && years[0] < years[1] && years[1] < 3000u;
+}
+
 // The omnibox hands a line to the Assistant unasked only when the whole line is
 // a sum or a conversion. Dates, ranges, ratios ("24/7"), phone numbers, model
 // names and bare literals (error codes) stay web searches.
@@ -2998,6 +3059,10 @@ bool IsOmniboxCalculation(const char* q)
         (TryFormatBaseConversion(q, probe, sizeof(probe)) || TryFormatUnitConversion(q, probe, sizeof(probe))))
     {
         return true;
+    }
+    if (IsYearRange(q))
+    {
+        return false;
     }
     // Digits joined only by - / . : (or a leading +) read as a number, not a sum.
     bool compact = true;

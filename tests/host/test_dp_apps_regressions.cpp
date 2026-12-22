@@ -526,6 +526,12 @@ int g_kick_img_calls = 0;
 int g_follow_href_calls = 0;
 int g_restore_tab_calls = 0;
 int g_reload_calls = 0;
+// What waited for the fetch token (review R2-5): calls, and what they report.
+int g_pending_tab_calls = 0;
+int g_queued_start_calls = 0;
+int g_queued_starts_before_tab = -1;
+bool g_pending_tab_result = false;
+bool g_queued_start_result = false;
 
 void ResetBrowserHarness()
 {
@@ -552,6 +558,11 @@ void ResetBrowserHarness()
     g_follow_href_calls = 0;
     g_restore_tab_calls = 0;
     g_reload_calls = 0;
+    g_pending_tab_calls = 0;
+    g_queued_start_calls = 0;
+    g_queued_starts_before_tab = -1;
+    g_pending_tab_result = false;
+    g_queued_start_result = false;
     duetos::drivers::video::g_dialog_dismiss_calls = 0;
     duetos::web::g_timer_return = 1;
     duetos::web::g_set_logout_in_timer = false;
@@ -571,9 +582,17 @@ void CompleteDeferredLogoutTeardownLocked()
     g_state.page_doc = nullptr;
 }
 
+bool OpenPendingNewTabLocked()
+{
+    ++g_pending_tab_calls;
+    g_queued_starts_before_tab = g_queued_start_calls;
+    return g_pending_tab_result;
+}
+
 bool StartQueuedNavigationLocked()
 {
-    return false; // nothing waits for the fetch token in these cases
+    ++g_queued_start_calls;
+    return g_queued_start_result;
 }
 
 void Reload()
@@ -786,6 +805,56 @@ void TestBrowserDeferredLogoutBehavior()
     EXPECT_EQ(g_restore_tab_calls, 0);
 }
 
+// R2-5: the real BrowserTick is what starts an address or a tab that waited
+// for the fetch token. Never while a navigation owns it; the tab first.
+void TestBrowserTickStartsWhatWaitedForTheFetchToken()
+{
+    using namespace duetos::apps::browser;
+
+    ResetBrowserHarness();
+    g_state.fetch_in_flight = true;
+    g_pending_tab_result = true;
+    g_queued_start_result = true;
+    EXPECT_FALSE(BrowserTick(100));
+    EXPECT_EQ(g_pending_tab_calls, 0);
+    EXPECT_EQ(g_queued_start_calls, 0);
+
+    g_state.fetch_in_flight = false;
+    EXPECT_TRUE(BrowserTick(100));
+    EXPECT_EQ(g_pending_tab_calls, 1);
+    EXPECT_EQ(g_queued_start_calls, 1);
+    EXPECT_EQ(g_queued_starts_before_tab, 0);
+    EXPECT_EQ(g_relayout_calls, 0); // the old page's timers did not run this tick
+
+    // Either one alone is a change to repaint.
+    ResetBrowserHarness();
+    g_queued_start_result = true;
+    EXPECT_TRUE(BrowserTick(100));
+    EXPECT_EQ(g_queued_start_calls, 1);
+    EXPECT_EQ(g_relayout_calls, 0);
+    ResetBrowserHarness();
+    g_pending_tab_result = true;
+    EXPECT_TRUE(BrowserTick(100));
+    EXPECT_EQ(g_pending_tab_calls, 1);
+    EXPECT_EQ(g_relayout_calls, 0);
+
+    // Nothing waited: both were asked once and the tick went on to the page.
+    ResetBrowserHarness();
+    EXPECT_TRUE(BrowserTick(100));
+    EXPECT_EQ(g_pending_tab_calls, 1);
+    EXPECT_EQ(g_queued_start_calls, 1);
+    EXPECT_TRUE(g_relayout_calls > 0);
+
+    // A logout teardown that was waiting for the token too comes first.
+    ResetBrowserHarness();
+    g_logout_teardown_pending = true;
+    g_queued_start_result = true;
+    EXPECT_TRUE(BrowserTick(100));
+    EXPECT_EQ(g_teardown_calls, 1);
+    EXPECT_EQ(g_queued_start_calls, 0);
+    EXPECT_EQ(g_pending_tab_calls, 0);
+}
+
 void TestFatWriteAtomicBehavior()
 {
     using duetos::apps::user_scope::CheckExistingDocOwner;
@@ -983,6 +1052,7 @@ int main()
 {
     TestCancelPendingDownloadBehavior();
     TestBrowserDeferredLogoutBehavior();
+    TestBrowserTickStartsWhatWaitedForTheFetchToken();
     TestFatWriteAtomicBehavior();
     TestNotesReplaceAllBehavior();
     TestFilesTrashSelectedPendingIdentityBehavior();

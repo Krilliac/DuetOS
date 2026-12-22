@@ -211,7 +211,11 @@ live `DrawFn` / mouse routing in
   `@page ...`, `ask <calculation or page command>`, `= ...`, or the whole line
   is a calculation or unit/base conversion (`OmniboxShouldRouteToAssistant`).
   Dates, ranges, ratios, phone numbers, model names, bare literals and plain
-  command words are searches.
+  command words are searches. A temperature is a conversion only when the line
+  ends at the target unit (`100 f in c`, `100 c to fahrenheit`); `100 f in
+  california` is a search. Two years with the earlier one first (`2020 - 2024`,
+  spaced any way) are a range and a search; the later one first (`2024 - 1990`)
+  is a sum. `= ...` computes either.
 - **`StartPage`** (`start_page.*`) — the new-tab command-center (wordmark,
   Ask/URL prompt, dual-accent shortcut tiles). Home is `duet://welcome`; Docs
   is the in-tree wiki on GitHub (`kBrowserDocsUrl`).
@@ -249,7 +253,20 @@ privileged-origin checks read the tab's address, never the edit buffer.
   takes the landed address either way, and Esc shows it.
 - Enter while another page loads stops that load and keeps the new address in
   `g_queued_nav`; `BrowserTick` starts it once the fetch token is free (one
-  navigation at a time stays the rule). Stop or Esc forgets it.
+  navigation at a time stays the rule). Stop or Esc forgets it. If the bar has
+  the keyboard again by then, the tab goes to the queued address and the bar
+  keeps its text, caret, selection and focus (`ResumeUrlEdit`).
+- Ctrl+T or `+` while a page loads stops that load and sets
+  `g_new_tab_pending`: the bar is cleared, focused and the new tab's from that
+  moment, and `BrowserTick` opens the tab with whatever was typed when the
+  fetch token is free (`OpenPendingNewTabLocked`). Enter before the tab could
+  open queues the address for the new tab. Esc in that bar takes the request
+  back. An address that was waiting in the old tab is dropped, as Stop drops
+  it; the old tab keeps the address it was loading and loads it again when it
+  is selected.
+- A navigation whose worker cannot be started is a failed load of the new
+  address: the old page is dropped, the error page names the new address and
+  Reload retries it.
 - Reload (R, F5, Ctrl+R, the button) after a failed or stopped load retries the
   tab's address: such a load never reached the history.
 - Every copy the browser makes is stored with `WindowClipboardSetTextUntrusted`
@@ -261,7 +278,7 @@ privileged-origin checks read the tab's address, never the edit buffer.
 | Backspace / Delete | remove the selection, else the character before / after the caret |
 | Ctrl+A / Ctrl+C / Ctrl+X / Ctrl+V | select all / copy / cut / paste (the desktop clipboard) |
 | Enter | navigate, search, or ask the Assistant; while another page loads, stop it and go to the new address next |
-| Esc | leave the bar, which shows the tab's address again; stops a page that is still loading and forgets an address waiting for it |
+| Esc | leave the bar, which shows the tab's address again; stops a page that is still loading and forgets an address, or a new tab, waiting for it |
 
 A click on the bar, Ctrl+L, Tab / U, Ctrl+T and the `+` button focus it with the
 whole address selected, so typing replaces the address. A second click places
@@ -312,8 +329,11 @@ drag selection, word jumps or undo; there is no framebuffer clip rectangle, so
 the privileged-origin dialog (fixed 520 px) can still extend past a narrower
 window, and so can the start page's wordmark below about 100 px of content
 width; typed text is not kept when the bar loses focus; an address entered
-during a load starts only when that load's network call returns (there is no
-abort of a fetch in progress). ASCII glyph fallbacks (no `✦`/`◁`/`▤` glyphs yet); a
+during a load, and a tab asked for during one, start only when that load's
+network call returns (there is no abort of a fetch in progress); closing a
+tab, switching tabs, History, Bookmarks, Mark, Save and link clicks are
+refused without a message while a page loads (one fetch worker owns the page
+state; `// GAP:` on `BrowserCloseTab`). ASCII glyph fallbacks (no `✦`/`◁`/`▤` glyphs yet); a
 docked surface overlays the content instead of reflowing it, and the
 drag/snap gesture + ghost preview aren't wired (the `DockSurface` model
 supports both); no real multi-tab engine. The assistant dock now has a

@@ -18982,6 +18982,9 @@ Rejected:
 - The tab's address is its `PageStore` record, written when a navigation starts and when a response lands; `g_state.url` is the user's text only while the bar has the keyboard. Leaving the bar in any way (`SetMode`) copies the tab's address back, so Esc, a click elsewhere and a toolbar button all end with the bar naming the page on screen. Everything that needs "the page's address" (tab title, error page, bookmarks, copy, saved tab state, privileged-origin checks) reads the record (review rework, same day).
 - A navigation that starts ends an edit. A redirect that lands during an edit replaces untouched text (selected again) and leaves typed text alone.
 - Enter during a load stops it and queues the new address; `BrowserTick` starts it when the fetch token is free. Reload after a failed load retries the tab's address.
+- A queued address that starts while the bar has the keyboard again goes to the tab; the bar keeps its text, caret and focus (second review, same day).
+- Ctrl+T / `+` during a load stops it and opens the tab when the token is free. The bar is the new tab's from the request on, so text typed meanwhile moves into it. Esc in that bar takes the request back.
+- A temperature in the omnibox is a conversion only when the line ends at the target unit, and two years in ascending order are a range (a search), not a subtraction.
 - Every copy the browser makes is marked not Local (OD-25, `WindowClipboardSetTextUntrusted`): a link, a redirect or a remote session can choose that text.
 - A page is painted on its own canvas: white, or the `<html>` / `<body>` background. `light-dark(a, b)` resolves to `a`; the browser renders the light scheme only.
 
@@ -18994,3 +18997,7 @@ Rejected:
 - Keeping typed text in the bar after it loses focus, as desktop browsers do: every reader of `g_state.url` (lock icon, bookmarks, tab state, privileged-origin predicate) would then see text that is no page. Reverting on blur keeps one meaning for the buffer; the cost is that half-typed text is lost on a click elsewhere.
 - Refusing Enter during a load, or starting a second fetch worker beside the first: the first drops the user's input without a word, the second breaks the one-owner rule for the page state (`fetch_in_flight`).
 - Reusing `AppendPublicUrl` for log lines: it drops the query but keeps the path, and reset codes and tokens live in paths too.
+- Holding a queued address back, or forgetting it, once the user types again: the Enter was a decision and a desktop browser loads that page while the next address is typed.
+- Opening a tab under a running load, or refusing Ctrl+T until it ends: the first needs a fetch worker per tab (the worker owns `g_state`'s page fields), the second dropped the tab and ran the text typed after it as page shortcuts.
+- Moving an address that was waiting in the old tab into that tab's record when Ctrl+T arrives: a page that has already landed can still hold the token (favicon fetch), and the record would then name an address over a different page.
+- Treating every `a - b` with `a < b` as a range: `5 - 12` is a sum people type. Only two four-digit years (1000 to 2999) are read as a range.
