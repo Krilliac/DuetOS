@@ -45,6 +45,7 @@
 #include "apps/browser/tab_strip.h"
 #include "apps/browser/text_fit.h"
 #include "apps/browser/tokens.h"
+#include "apps/browser/url_origin.h"
 #include "apps/text_edit_core.h"
 #include "apps/user_scope.h"
 #include "crypto/asn1.h"
@@ -372,8 +373,9 @@ Omnibox g_omni;
 // Address bar editing: caret, selection and scroll over g_state.url
 // (apps/text_edit_core.h). CompositorLock-protected, like g_state.
 constinit duetos::apps::LineEdit g_url_edit{};
-// What the bar showed when it took focus; Esc puts it back.
-constinit char g_url_before_edit[kUrlCap] = {};
+// An address entered while another page was loading: BrowserTick goes there
+// once that load has let go of the fetch token. Empty when nothing waits.
+constinit char g_queued_nav[kUrlCap] = {};
 // The address text starts this far into the pill (after the lock / globe).
 constexpr u32 kPillTextInset = 28U;
 DockSurface g_assistant;
@@ -592,12 +594,18 @@ void SaveActiveTabRuntime(u32 tab_id)
     TabRuntime* tr = FindOrAllocTabRuntime(tab_id);
     if (tr == nullptr)
         return;
+    // While the bar is being edited g_state.url is the user's text, not the
+    // tab's address: the tab keeps its own (the fetch worker saves mid-edit).
+    const PageSource* page = (g_state.mode == Mode::UrlEdit) ? g_pages.Find(tab_id) : nullptr;
+    const char* address = (g_state.mode != Mode::UrlEdit) ? g_state.url : ((page != nullptr) ? page->url : "");
+    u32 address_len = 0u;
+    for (; address_len + 1u < kUrlCap && address[address_len] != '\0'; ++address_len)
+        tr->url[address_len] = address[address_len];
+    for (u32 i = address_len; i < kUrlCap; ++i)
+        tr->url[i] = '\0';
+    tr->url_len = address_len;
     for (u32 i = 0u; i < kUrlCap; ++i)
-    {
-        tr->url[i] = g_state.url[i];
         tr->page_url[i] = g_images.page_url[i];
-    }
-    tr->url_len = g_state.url_len;
     for (u32 i = 0u; i < kStatusCap; ++i)
         tr->status[i] = g_state.status[i];
     tr->status_code = g_state.status_code;
@@ -978,9 +986,11 @@ void StatusSet(const char* msg)
     StrCopyCap(g_state.status, kStatusCap, msg);
 }
 
-// The address bar's edit state, attached to g_state.url. Navigation, a tab
-// switch and logout rewrite that buffer directly, so the length is re-read and
-// the caret / selection pulled back inside the text on every use.
+// The address bar's edit state, attached to g_state.url. That buffer is the
+// user's text only while the bar has the keyboard (Mode::UrlEdit); otherwise
+// it mirrors the tab's address (ActiveTabAddress, restored by SetMode).
+// Navigation, a tab switch and logout rewrite it directly, so the length is
+// re-read and the caret / selection pulled back inside the text on every use.
 duetos::apps::LineEdit& UrlBar()
 {
     u32 len = 0;
@@ -998,6 +1008,43 @@ duetos::apps::LineEdit& UrlBar()
 void UrlBarCommit()
 {
     g_state.url_len = g_url_edit.len;
+}
+
+// The address of the page the active tab shows or is loading: its PageStore
+// record, which StartFetch and the fetch worker write and the address bar's
+// edit buffer never does. Empty on a blank tab. Borrowed until the next
+// g_pages write; caller holds CompositorLock.
+const char* ActiveTabAddress()
+{
+    const PageSource* page = g_pages.Find(ActiveTabHandleId());
+    return (page != nullptr) ? page->url : "";
+}
+
+// Every change of what the keyboard is attached to goes through here. Leaving
+// the address bar in any way puts the tab's own address back, so outside an
+// edit the bar (g_state.url) names the page on screen and nothing else.
+void SetMode(Mode next)
+{
+    if (g_state.mode == Mode::UrlEdit && next != Mode::UrlEdit)
+    {
+        StrCopyCap(g_state.url, kUrlCap, ActiveTabAddress());
+        g_state.url_len = StrLen(g_state.url);
+    }
+    g_state.mode = next;
+}
+
+// Stop, Esc: forget an address that was waiting for the load in flight to
+// end. The bar had been showing it, so it goes back to the tab's address.
+void ForgetQueuedNavigation()
+{
+    if (g_queued_nav[0] == '\0')
+        return;
+    g_queued_nav[0] = '\0';
+    if (g_state.mode != Mode::UrlEdit)
+    {
+        StrCopyCap(g_state.url, kUrlCap, ActiveTabAddress());
+        g_state.url_len = StrLen(g_state.url);
+    }
 }
 
 // ---------------------------------------------------------------
@@ -2070,7 +2117,7 @@ bool SaveDownloadAs(const u8* data, u32 len, const char* filename, const char* s
         StatusSet("download: write failed");
         return false;
     }
-    g_downloads.Record(saved_leaf, (source_url != nullptr) ? source_url : g_state.url, len, true);
+    g_downloads.Record(saved_leaf, (source_url != nullptr) ? source_url : ActiveTabAddress(), len, true);
     StatusSet("Downloaded: ");
     StrAppend(g_state.status, kStatusCap, saved_leaf);
     return true;
@@ -4419,7 +4466,10 @@ void RenderPage(const char* html, u32 len, const char* page_url, u32 viewport_w,
 
     char html_title[kTabTitleCap];
     ExtractHtmlTitle(doc, html_title, sizeof(html_title));
-    if (g_state.url[0] != '\0' && StrEqI(g_state.url, page_url))
+    // Only the page the tab is on names the tab (the address bar may hold
+    // other text by now; self-tests render documents no tab is on).
+    const char* tab_address = ActiveTabAddress();
+    if (tab_address[0] != '\0' && StrEqI(tab_address, page_url))
     {
         SyncActiveTabFromState(html_title[0] != '\0' ? html_title : nullptr);
     }
@@ -4684,10 +4734,25 @@ void DoFetch(const char* url_arg)
 
     const char* effective_url = (final_url[0] != '\0') ? final_url : url;
     g_pages.SetUrl(active_tab_id, effective_url);
-    if (redirected && final_url[0] != '\0')
+    if (final_url[0] != '\0')
     {
-        StrCopyCap(g_state.url, kUrlCap, effective_url);
-        g_state.url_len = StrLen(g_state.url);
+        // The bar shows the address that answered (a redirect target, or the
+        // same address in the form the server was asked for), all of it
+        // selected again when it has the keyboard, unless the user has typed
+        // something else there since: that text is theirs. The tab takes the
+        // landed address either way.
+        const bool editing = g_state.mode == Mode::UrlEdit;
+        if (!editing || StrEqI(g_state.url, url))
+        {
+            StrCopyCap(g_state.url, kUrlCap, effective_url);
+            g_state.url_len = StrLen(g_state.url);
+            if (editing)
+            {
+                duetos::apps::LineEdit& bar = UrlBar();
+                bar.first = 0;
+                bar.SelectAll();
+            }
+        }
         SyncActiveTabFromState(nullptr);
     }
 
@@ -4751,8 +4816,12 @@ void DoFetch(const char* url_arg)
     // held, so there is no unlocked gap between the checks and this publish.)
     bool rendered_ok = false;
     {
+        // Log lines name the site only (UrlOriginForLog): a path, query or
+        // fragment can carry a session token or a reset code.
+        char log_origin[kUrlCap];
+        UrlOriginForLog(effective_url, log_origin, sizeof(log_origin));
         if (!g_pages.SetSource(active_tab_id, raw, got, truncated ? fetch_cap / 1024u : 0u))
-            KLOG_WARN_S("apps/browser", "no memory to keep the page source", "url", effective_url);
+            KLOG_WARN_S("apps/browser", "no memory to keep the page source", "site", log_origin);
 
         // Viewport width for layout: the window content width minus the
         // scrollbar gutter; clamped to the canvas width. DrawBody re-lays
@@ -4774,7 +4843,7 @@ void DoFetch(const char* url_arg)
             g_state.last_fetch_failed = true;
             StatusSet("Page too complex or large to render");
             SaveActiveTabRuntime(active_tab_id);
-            KLOG_WARN_S("apps/browser", "RenderPage produced no display list", "url", effective_url);
+            KLOG_WARN_S("apps/browser", "RenderPage produced no display list", "site", log_origin);
         }
     }
     duetos::drivers::video::CompositorUnlock();
@@ -4947,7 +5016,7 @@ void DrawBody(u32 cx, u32 cy, u32 cw, u32 ch, u32 fg, u32 bg)
             const u32 lx = cx + 8;
             u32 ly = cy + top_reserved + 8;
             DrawTextFit(lx, ly, "Loading...", text_right, text_bottom, fg, bg);
-            ly = DrawTextWrapped(lx, ly + 18, g_state.url, text_right, text_bottom, 4u, kLineH, fg, bg);
+            ly = DrawTextWrapped(lx, ly + 18, ActiveTabAddress(), text_right, text_bottom, 4u, kLineH, fg, bg);
             DrawTextWrapped(lx, ly + 4, g_state.status, text_right, text_bottom, 3u, kLineH, fg, bg);
         }
         else if (g_state.last_fetch_failed)
@@ -4959,7 +5028,7 @@ void DrawBody(u32 cx, u32 cy, u32 cw, u32 ch, u32 fg, u32 bg)
             const u32 ex = cx + 8;
             u32 ey = cy + top_reserved + 8;
             DrawTextFit(ex, ey, "Couldn't load this page", text_right, text_bottom, fg, bg);
-            ey = DrawTextWrapped(ex, ey + 18, g_state.url, text_right, text_bottom, 4u, kLineH, fg, bg);
+            ey = DrawTextWrapped(ex, ey + 18, ActiveTabAddress(), text_right, text_bottom, 4u, kLineH, fg, bg);
             ey = DrawTextWrapped(ex, ey + 4, g_state.status, text_right, text_bottom, 3u, kLineH, fg, bg);
             DrawTextWrapped(ex, ey + 10, "Press R to retry, or edit the address bar to try another site.", text_right,
                             text_bottom, 3u, kLineH, fg, bg);
@@ -5197,7 +5266,10 @@ bool UrlOnArmedOriginLexical(const char* url)
 // The CURRENT live page's privileged-origin status (full predicate).
 bool CurrentUrlIsPrivilegedOrigin()
 {
-    return PageIsPrivilegedOrigin(g_state.url, g_state.page_redirected, g_state.page_has_spki, g_state.page_leaf_spki);
+    // The tab's own address: text typed into the address bar must never make
+    // the page under it count as the privileged origin.
+    return PageIsPrivilegedOrigin(ActiveTabAddress(), g_state.page_redirected, g_state.page_has_spki,
+                                  g_state.page_leaf_spki);
 }
 
 // Chrome predicate: should the chrome render its crimson armed state?
@@ -5251,8 +5323,8 @@ void PrivBindingTeardownCurrent() {}
 void PrivArm()
 {
     duetos::u16 policyCaps = 0;
-    const duetos::i32 match = PageMatchPrivilegedOrigin(g_state.url, g_state.page_redirected, g_state.page_has_spki,
-                                                        g_state.page_leaf_spki, &policyCaps);
+    const duetos::i32 match = PageMatchPrivilegedOrigin(ActiveTabAddress(), g_state.page_redirected,
+                                                        g_state.page_has_spki, g_state.page_leaf_spki, &policyCaps);
     duetos::security::privilege::CapSet scope = duetos::security::privilege::DefaultArmScope();
     scope.bits = static_cast<duetos::u16>(scope.bits & ((match >= 0) ? policyCaps : 0u));
     ++g_priv_epoch;
@@ -5713,7 +5785,9 @@ void DrawToolbar(u32 cx, u32 cy, u32 cw)
         // Reload is live when there is a page to reload; while a navigation
         // is in flight it is the stop X (ClickReload stops the fetch).
         const bool canReload = g_state.fetch_in_flight || g_state.history_idx != 0;
-        const bool enabled = (i == 0) ? canBack : ((i == 1) ? canFwd : canReload);
+        // A load that failed is not in the history; Reload retries it.
+        const bool canRetry = g_state.last_fetch_failed && ActiveTabAddress()[0] != '\0';
+        const bool enabled = (i == 0) ? canBack : ((i == 1) ? canFwd : (canReload || canRetry));
         const bool hov = enabled && g_hover_omni.kind == OmniHitKind::Nav && g_hover_omni.navIndex == i;
         if (hov)
             duetos::drivers::video::FramebufferFillRoundRect(r.x, pillY, r.w, pillH, tokens::kRadBtn, pal.panel);
@@ -5766,7 +5840,8 @@ void DrawToolbar(u32 cx, u32 cy, u32 cw)
 
     // Left-hand security/origin indicator inside the omnibox pill.
     const bool hasUrl = (g_state.url[0] != '\0');
-    const bool isHttps = hasUrl && ParseUrl(g_state.url).scheme_https;
+    // No lock beside text that is still being typed: it is not a page yet.
+    const bool isHttps = hasUrl && !urlFocused && ParseUrl(g_state.url).scheme_https;
     const i32 iconX = static_cast<i32>(pill.x + 14U);
     if (armed)
         DrawGlyphShieldAlert(iconX, midY, 0x00FFFFFFU, pillBg);
@@ -5967,8 +6042,8 @@ bool PrivConfirmDescribe(char* origin, u32 originCap, char* words, u32 wordsCap)
 void PrivConfirmOpen()
 {
     duetos::u16 policyBindings = 0;
-    const duetos::i32 match = PageMatchPrivilegedOrigin(g_state.url, g_state.page_redirected, g_state.page_has_spki,
-                                                        g_state.page_leaf_spki, &policyBindings);
+    const duetos::i32 match = PageMatchPrivilegedOrigin(ActiveTabAddress(), g_state.page_redirected,
+                                                        g_state.page_has_spki, g_state.page_leaf_spki, &policyBindings);
     if (match < 0)
         return;
     g_priv_confirm_idx = match;
@@ -6340,7 +6415,7 @@ bool HandleAssistantClick(const Rect& body, u32 cx, u32 cy)
     case AssistantHitKind::Close:
         g_assistant.Dismiss();
         if (g_state.mode == Mode::AssistantEdit)
-            g_state.mode = Mode::View;
+            SetMode(Mode::View);
         MaybeReflowForDockChange();
         break;
     case AssistantHitKind::ToggleDock:
@@ -6352,14 +6427,14 @@ bool HandleAssistantClick(const Rect& body, u32 cx, u32 cy)
         break;
     case AssistantHitKind::Chip:
     {
-        g_state.mode = Mode::AssistantEdit;
+        SetMode(Mode::AssistantEdit);
         AssistantLinkItem links[kAssistantMaxPageLinks];
         const AssistantPageContext ctx = BuildAssistantPageContext(links, kAssistantMaxPageLinks);
         SubmitAssistantAction(AssistantChipQuery(hit.chipIndex, ctx));
         break;
     }
     case AssistantHitKind::SendBtn:
-        g_state.mode = Mode::AssistantEdit;
+        SetMode(Mode::AssistantEdit);
         SubmitAssistantAction(nullptr);
         break;
     case AssistantHitKind::Scrollbar:
@@ -6377,14 +6452,14 @@ bool HandleAssistantClick(const Rect& body, u32 cx, u32 cy)
             g_assist_session.autoScrollBottom =
                 (next + g_assist_session.cachedVisibleLines >= g_assist_session.cachedTotalLines);
         }
-        g_state.mode = Mode::AssistantEdit;
+        SetMode(Mode::AssistantEdit);
         break;
     }
     case AssistantHitKind::InputBox:
     case AssistantHitKind::Transcript:
     case AssistantHitKind::Body:
     default:
-        g_state.mode = Mode::AssistantEdit;
+        SetMode(Mode::AssistantEdit);
         break;
     }
     return true;
@@ -6430,7 +6505,7 @@ bool HandleLibraryClick(const Rect& body, u32 cx, u32 cy)
                 StrCopyCap(tmp, kUrlCap, g_state.bookmarks[hit.rowIndex]);
                 StrCopyCap(g_state.url, kUrlCap, tmp);
                 g_state.url_len = StrLen(g_state.url);
-                g_state.mode = Mode::View;
+                SetMode(Mode::View);
                 if (g_library.mode == DockMode::Floating)
                     g_library.Dismiss();
                 StartFetch(tmp);
@@ -6445,7 +6520,7 @@ bool HandleLibraryClick(const Rect& body, u32 cx, u32 cy)
                 StrCopyCap(tmp, kUrlCap, g_state.history[histIdx]);
                 StrCopyCap(g_state.url, kUrlCap, tmp);
                 g_state.url_len = StrLen(g_state.url);
-                g_state.mode = Mode::View;
+                SetMode(Mode::View);
                 if (g_library.mode == DockMode::Floating)
                     g_library.Dismiss();
                 StartFetch(tmp);
@@ -6622,14 +6697,17 @@ void SyncActiveTabFromState(const char* title_override)
 {
     if (g_tabs.count == 0 || g_tabs.active >= g_tabs.count)
         return;
+    // The tab's own address, not the bar: the user may be typing there.
+    char address[kUrlCap];
+    StrCopyCap(address, sizeof(address), ActiveTabAddress());
     char title[kTabTitleCap];
     if (title_override != nullptr && title_override[0] != '\0')
         StrCopyCap(title, sizeof(title), title_override);
-    else if (g_state.url[0] != '\0')
-        DeriveTabTitleFromUrl(g_state.url, title, sizeof(title));
+    else if (address[0] != '\0')
+        DeriveTabTitleFromUrl(address, title, sizeof(title));
     else
         StrCopyCap(title, sizeof(title), "DuetOS - Home");
-    g_tabs.SetTabMeta(g_tabs.active, g_state.url, title, AccentForUrl(g_state.url));
+    g_tabs.SetTabMeta(g_tabs.active, address, title, AccentForUrl(address));
     g_tabs.tabs[g_tabs.active].scrollY = g_state.scroll_y;
     g_tabs.tabs[g_tabs.active].live = true;
 }
@@ -6669,10 +6747,11 @@ void RenderWelcomePage()
         "'JavaScript executed at render time';</script>"
         "</body></html>";
 
+    g_pages.SetUrl(ActiveTabHandleId(), "duet://welcome");
+    SetMode(Mode::View);
     StrCopyCap(g_state.url, sizeof(g_state.url), "duet://welcome");
     g_state.url_len = StrLen(g_state.url);
     g_state.last_fetch_failed = false;
-    g_state.mode = Mode::View;
     StatusSet("Welcome to DuetOS  -  rendered by the in-kernel web engine");
 
     duetos::u32 cx = 0, cy = 0, cw = 0, ch = 0;
@@ -6683,7 +6762,6 @@ void RenderWelcomePage()
         vw = (cw > sbw) ? cw - sbw : cw;
     }
 
-    g_pages.SetUrl(ActiveTabHandleId(), "duet://welcome");
     (void)g_pages.SetSource(ActiveTabHandleId(), kDemoHtml, StrLen(kDemoHtml), 0u);
     RenderPage(kDemoHtml, StrLen(kDemoHtml), "duet://welcome", vw, ImagePrewarm::Queue);
     SyncActiveTabFromState("Welcome to DuetOS");
@@ -6701,7 +6779,7 @@ void ShowBlankTab()
         PrivBindingTeardownCurrent();
         g_priv_confirm = false;
     }
-    g_state.mode = Mode::View;
+    SetMode(Mode::View);
     g_state.last_fetch_failed = false;
     g_state.render_ready = false;
     g_state.render_dl = nullptr;
@@ -6864,6 +6942,14 @@ void StartFetch(const char* url)
     g_state.page_leaf_spki = priv::SpkiPin{};
     StrCopyCap(g_state.url, kUrlCap, url);
     g_state.url_len = StrLen(g_state.url);
+    // From here on the tab is on `url`: its record says so before the worker
+    // has run, a navigation that starts ends an address-bar edit (Back,
+    // Forward and Reload reach this point with the bar still focused), and it
+    // replaces an address that was waiting for the previous load.
+    g_pages.SetUrl(ActiveTabHandleId(), url);
+    if (g_state.mode == Mode::UrlEdit)
+        SetMode(Mode::View);
+    g_queued_nav[0] = '\0';
     SyncActiveTabFromState(nullptr);
     StrCopyCap(g_state.fetch_url, kUrlCap, url);
     // Callers hold CompositorLock (keyboard / mouse / double-click handlers),
@@ -6908,7 +6994,7 @@ void FollowLink(u32 idx)
     StrCopyCap(tmp, kUrlCap, g_state.link_rects[idx].href);
     StrCopyCap(g_state.url, kUrlCap, tmp);
     g_state.url_len = StrLen(g_state.url);
-    g_state.mode = Mode::View;
+    SetMode(Mode::View);
     StartFetchFromPage(tmp, g_images.page_url);
 }
 
@@ -6928,7 +7014,7 @@ void FollowHref(const char* raw_href)
     ResolveUrl(g_images.page_url, raw_href, abs, sizeof(abs));
     StrCopyCap(g_state.url, kUrlCap, abs);
     g_state.url_len = StrLen(g_state.url);
-    g_state.mode = Mode::View;
+    SetMode(Mode::View);
     StartFetchFromPage(abs, g_images.page_url);
 }
 
@@ -7109,7 +7195,21 @@ void FocusCycleLink(bool forward)
 
 void Reload()
 {
-    if (g_state.history_idx == 0 || g_state.fetch_in_flight)
+    if (g_state.fetch_in_flight)
+        return;
+    // A load that failed or was stopped never reached the history. Its address
+    // is the tab's own, so R / F5 / the reload button retry that one instead
+    // of the page before it; it joins the history when it lands.
+    const char* address = ActiveTabAddress();
+    const bool in_history = g_state.history_idx != 0 && StrEqI(g_state.history[g_state.history_idx - 1], address);
+    if (g_state.last_fetch_failed && address[0] != '\0' && !in_history)
+    {
+        char retry[kUrlCap];
+        StrCopyCap(retry, kUrlCap, address);
+        StartFetch(retry);
+        return;
+    }
+    if (g_state.history_idx == 0)
         return;
     char tmp[kUrlCap];
     StrCopyCap(tmp, kUrlCap, g_state.history[g_state.history_idx - 1]);
@@ -7202,9 +7302,7 @@ void BookmarkRemoveSelected()
 // address is selected, so typing replaces it instead of adding to its end.
 void EnterUrlEdit()
 {
-    if (g_state.mode != Mode::UrlEdit)
-        StrCopyCap(g_url_before_edit, kUrlCap, g_state.url);
-    g_state.mode = Mode::UrlEdit;
+    SetMode(Mode::UrlEdit);
     duetos::apps::LineEdit& bar = UrlBar();
     bar.first = 0;
     bar.SelectAll();
@@ -7236,6 +7334,7 @@ void ClickReload()
     if (g_state.fetch_in_flight)
     {
         g_state.stop_requested = true;
+        ForgetQueuedNavigation();
         return;
     }
     Reload();
@@ -7245,7 +7344,7 @@ void ClickHistory()
 {
     if (g_state.fetch_in_flight)
         return;
-    g_state.mode = Mode::History;
+    SetMode(Mode::History);
     g_state.list_selection = (g_state.history_count > 0) ? g_state.history_count - 1 : 0;
 }
 
@@ -7253,7 +7352,7 @@ void ClickBookmarks()
 {
     if (g_state.fetch_in_flight)
         return;
-    g_state.mode = Mode::Bookmarks;
+    SetMode(Mode::Bookmarks);
     RescanBookmarks();
     g_state.list_selection = 0;
 }
@@ -7280,29 +7379,59 @@ void SummonAssistantPanel(const Rect& body)
         g_assistant.SummonWithSize(body, kAssistantFloatWidthPct, kAssistantFloatHeightPct, kAssistantFloatMinW,
                                    kAssistantFloatMinH);
     }
-    g_state.mode = Mode::AssistantEdit;
+    SetMode(Mode::AssistantEdit);
+}
+
+// Go to an address the user chose: the built-in welcome page or a fetch.
+void NavigateTo(const char* url)
+{
+    if (StrEqI(url, "duet://welcome"))
+        RenderWelcomePage();
+    else
+        StartFetch(url);
+}
+
+// Enter in the address bar while another page is still loading: stop that
+// load and go to `target` once its worker has let go of the fetch token
+// (StartQueuedNavigationLocked, from BrowserTick). One navigation at a time
+// stays the rule; the bar names where the tab is going.
+void QueueNavigation(const char* target)
+{
+    StrCopyCap(g_queued_nav, kUrlCap, target);
+    g_state.stop_requested = true;
+    StrCopyCap(g_state.url, kUrlCap, target);
+    g_state.url_len = StrLen(g_state.url);
+    StatusSet("Stopping the page that was loading...");
+}
+
+// Caller holds CompositorLock and no navigation owns the fetch token. Starts
+// the address QueueNavigation left, if any; true when it did.
+bool StartQueuedNavigationLocked()
+{
+    if (g_queued_nav[0] == '\0')
+        return false;
+    char target[kUrlCap];
+    StrCopyCap(target, kUrlCap, g_queued_nav);
+    g_queued_nav[0] = '\0';
+    NavigateTo(target);
+    return true;
 }
 
 // Enter in the address bar: navigate, search, or ask the Assistant.
 void SubmitUrlBar()
 {
-    g_state.mode = Mode::View;
-    if (g_state.url_len == 0)
-        return;
-    if (StrEqI(g_state.url, "duet://welcome"))
+    char typed[kUrlCap];
+    StrCopyCap(typed, kUrlCap, g_state.url);
+    if (typed[0] == '\0')
     {
-        if (!g_state.fetch_in_flight)
-            RenderWelcomePage();
+        SetMode(Mode::View); // nothing to go to: the page's address comes back
         return;
     }
-    if (OmniboxShouldRouteToAssistant(g_state.url))
+    if (!StrEqI(typed, "duet://welcome") && OmniboxShouldRouteToAssistant(typed))
     {
         char askQuery[kAssistantInputMax] = {};
-        StrCopyCap(askQuery, sizeof(askQuery), g_state.url);
-        // Put the active tab's committed URL back (empty on the Start Page).
-        const PageSource* page = g_pages.Find(ActiveTabHandleId());
-        StrCopyCap(g_state.url, kUrlCap, (page != nullptr) ? page->url : "");
-        g_state.url_len = StrLen(g_state.url);
+        StrCopyCap(askQuery, sizeof(askQuery), typed);
+        SetMode(Mode::View); // the bar shows the tab's address again
         u32 bcx = 0, bcy = 0, bcw = 0, bch = 0;
         Rect body{0U, 0U, 800U, 500U};
         if (BrowserClientRect(&bcx, &bcy, &bcw, &bch))
@@ -7318,36 +7447,42 @@ void SubmitUrlBar()
     // localhost, IP) navigates as typed; anything else (a bare word
     // or a multi-word phrase) becomes a search query instead of
     // being mis-fetched as a hostname -> DNS-fail -> blank page.
-    if (OmniboxLooksLikeUrl(g_state.url))
+    char target[kUrlCap];
+    if (StrEqI(typed, "duet://welcome"))
+    {
+        StrCopyCap(target, kUrlCap, typed);
+    }
+    else if (OmniboxLooksLikeUrl(typed))
     {
         // A typed bare host defaults to HTTPS (no cleartext first hop).
         // ParseUrl's own http default is left for internal callers
         // (redirect / relative resolution).
-        char normalized[kUrlCap];
-        if (!OmniboxNormalizeUrl(g_state.url, normalized, kUrlCap))
+        if (!OmniboxNormalizeUrl(typed, target, kUrlCap))
         {
-            StatusSet("URL too long");
+            StatusSet("URL too long"); // the text stays in the bar to be shortened
             return;
         }
-        StartFetch(normalized);
     }
     else
     {
-        char search[kUrlCap];
-        OmniboxBuildSearchUrl(g_state.url, search, kUrlCap);
-        StartFetch(search);
+        OmniboxBuildSearchUrl(typed, target, kUrlCap);
     }
+    SetMode(Mode::View);
+    if (g_state.fetch_in_flight)
+        QueueNavigation(target);
+    else
+        NavigateTo(target);
 }
 
-// Esc in the address bar: put back what it showed before the edit and leave
-// it. A page that is still loading is stopped too (same as the toolbar's X).
+// Esc in the address bar: leave it, which puts the tab's address back
+// (SetMode). A page that is still loading is stopped too (same as the
+// toolbar's X), and an address waiting for that load is forgotten.
 void CancelUrlBar()
 {
-    StrCopyCap(g_state.url, kUrlCap, g_url_before_edit);
-    g_state.url_len = StrLen(g_state.url);
-    g_state.mode = Mode::View;
+    SetMode(Mode::View);
     if (g_state.fetch_in_flight)
         g_state.stop_requested = true;
+    ForgetQueuedNavigation();
 }
 
 // Ctrl+C / Ctrl+X in the address bar. With nothing selected the clipboard is
@@ -7358,7 +7493,9 @@ void UrlBarCopy(bool cut)
     char clip[kUrlCap];
     if (bar.CopySelection(clip, sizeof(clip)) == 0)
         return;
-    duetos::drivers::video::WindowClipboardSetText(clip);
+    // Not Local (OD-25): the address can come from a link, a redirect, a
+    // remote session's typing or a pasted remote clipboard.
+    duetos::drivers::video::WindowClipboardSetTextUntrusted(clip);
     if (cut)
     {
         bar.DeleteSelection();
@@ -7449,7 +7586,7 @@ void SubmitAssistantAction(const char* promptOrNull)
         }
         StrCopyCap(g_state.url, kUrlCap, norm);
         g_state.url_len = StrLen(g_state.url);
-        g_state.mode = Mode::View;
+        SetMode(Mode::View);
         if (g_assistant.mode == DockMode::Floating)
             g_assistant.Dismiss();
         StartFetch(norm);
@@ -7486,7 +7623,7 @@ void HandleAssistantEditChar(char c)
     const u8 uc = static_cast<u8>(c);
     if (uc == 0x1B) // Esc — unfocus (and close if floating)
     {
-        g_state.mode = Mode::View;
+        SetMode(Mode::View);
         if (g_assistant.mode == DockMode::Floating)
             g_assistant.Dismiss();
         return;
@@ -7564,8 +7701,9 @@ bool RunKeyRoute(BrowserKeyRoute route, u16 keycode, u8 modifiers)
         UrlBarPaste();
         return true;
     case BrowserKeyRoute::CopyPageUrl:
-        if (g_state.url[0] != '\0')
-            duetos::drivers::video::WindowClipboardSetText(g_state.url);
+        // The tab's address, marked like every copy the browser makes (UrlBarCopy).
+        if (ActiveTabAddress()[0] != '\0')
+            duetos::drivers::video::WindowClipboardSetTextUntrusted(ActiveTabAddress());
         return true;
     case BrowserKeyRoute::AssistantPaste:
     {
@@ -7584,6 +7722,7 @@ bool RunKeyRoute(BrowserKeyRoute route, u16 keycode, u8 modifiers)
     case BrowserKeyRoute::StopLoad:
         // Same request as the toolbar's stop X (ClickReload).
         g_state.stop_requested = true;
+        ForgetQueuedNavigation();
         return true;
     case BrowserKeyRoute::Swallow:
         return true;
@@ -8263,7 +8402,7 @@ bool BrowserFeedKey(duetos::u16 keycode, duetos::u8 modifiers)
     // The Assistant dock may have been closed while its question line still
     // had the keyboard (BrowserFeedChar heals the same way).
     if (g_state.mode == Mode::AssistantEdit && g_assistant.mode == DockMode::Hidden)
-        g_state.mode = Mode::View;
+        SetMode(Mode::View);
 
     // Text fields, the start page and Esc-while-loading are decided first.
     if (RunKeyRoute(RouteBrowserKey(CurrentKeyState(), keycode, modifiers), keycode, modifiers))
@@ -8459,7 +8598,7 @@ bool BrowserOnDoubleClick(duetos::u32 sx, duetos::u32 sy)
         return false;
     char tmp[kUrlCap];
     StrCopyCap(tmp, kUrlCap, g_state.bookmarks[idx]);
-    g_state.mode = Mode::View;
+    SetMode(Mode::View);
     StartFetch(tmp);
     duetos::arch::SerialWrite("[browser] double-click bookmark idx=");
     duetos::arch::SerialWriteHex(idx);
@@ -8548,7 +8687,7 @@ bool BrowserFeedChar(char c)
     // Self-heal: if the Assistant dock was closed (e.g. via its 'x' glyph) while
     // we were still in its edit mode, fall back to View so keys route normally.
     if (g_state.mode == Mode::AssistantEdit && g_assistant.mode == DockMode::Hidden)
-        g_state.mode = Mode::View;
+        SetMode(Mode::View);
 
     if (g_state.mode == Mode::AssistantEdit)
     {
@@ -8586,7 +8725,7 @@ bool BrowserFeedChar(char c)
         if (uc == 0x1B || (g_state.mode == Mode::History && (c == 'h' || c == 'H')) ||
             (g_state.mode == Mode::Bookmarks && (c == 'l' || c == 'L')))
         {
-            g_state.mode = Mode::View;
+            SetMode(Mode::View);
             return true;
         }
         if (uc == 0x0A) // Enter
@@ -8600,7 +8739,7 @@ bool BrowserFeedChar(char c)
             StrCopyCap(tmp, kUrlCap, u);
             StrCopyCap(g_state.url, kUrlCap, tmp);
             g_state.url_len = StrLen(g_state.url);
-            g_state.mode = Mode::View;
+            SetMode(Mode::View);
             StartFetch(tmp);
             return true;
         }
@@ -8642,13 +8781,13 @@ bool BrowserFeedChar(char c)
     }
     if (c == 'h' || c == 'H')
     {
-        g_state.mode = Mode::History;
+        SetMode(Mode::History);
         g_state.list_selection = (g_state.history_count > 0) ? g_state.history_count - 1 : 0;
         return true;
     }
     if (c == 'l' || c == 'L')
     {
-        g_state.mode = Mode::Bookmarks;
+        SetMode(Mode::Bookmarks);
         RescanBookmarks();
         g_state.list_selection = 0;
         return true;
@@ -9947,7 +10086,7 @@ void BrowserMouseInput(duetos::u32 cx, duetos::u32 cy, duetos::u8 button_mask)
                 char words[kPrivConfirmWordsCap];
                 if (PrivConfirmDescribe(origin, sizeof(origin), words, sizeof(words)) && PrivArmAffordanceVisible() &&
                     !g_state.fetch_in_flight &&
-                    PageMatchPrivilegedOrigin(g_state.url, g_state.page_redirected, g_state.page_has_spki,
+                    PageMatchPrivilegedOrigin(ActiveTabAddress(), g_state.page_redirected, g_state.page_has_spki,
                                               g_state.page_leaf_spki, nullptr) == g_priv_confirm_idx)
                     PrivArm();
             }
@@ -10011,6 +10150,12 @@ void BrowserMouseInput(duetos::u32 cx, duetos::u32 cy, duetos::u8 button_mask)
             const Rect tb{client_x, tb_top, client_w, tb_h};
             const u32 body_top = tb_top + tb_h + PrivRibbonH();
             const Rect body{client_x, body_top, client_w, (client_bottom > body_top) ? client_bottom - body_top : 0U};
+
+            // A press on any control but the address bar itself ends an edit
+            // first, so Back / Forward / Reload / the Assistant act on the
+            // tab's address and not on text typed into the bar.
+            if (g_state.mode == Mode::UrlEdit && g_omni.HitTest(tb, cx, cy).kind != OmniHitKind::Pill)
+                SetMode(Mode::View);
 
             // Home button carved from the left of PillRect.
             const Rect home = HomeBtnRect(tb);
@@ -10077,7 +10222,7 @@ void BrowserMouseInput(duetos::u32 cx, duetos::u32 cy, duetos::u8 button_mask)
                 {
                     g_assistant.Dismiss();
                     if (g_state.mode == Mode::AssistantEdit)
-                        g_state.mode = Mode::View;
+                        SetMode(Mode::View);
                     MaybeReflowForDockChange();
                 }
                 break;
@@ -10106,7 +10251,7 @@ void BrowserMouseInput(duetos::u32 cx, duetos::u32 cy, duetos::u8 button_mask)
         }
         // Clicking outside the omnibox exits UrlEdit cleanly.
         if (g_state.mode == Mode::UrlEdit)
-            g_state.mode = Mode::View;
+            SetMode(Mode::View);
         // Armed warning ribbon band: the only interactive element is the
         // "[Disarm]" button at its right end. Chrome-owned — the page never
         // sees a press in this band.
@@ -10310,6 +10455,9 @@ bool BrowserTick(duetos::u64 now_ms)
         Reload();
         return true;
     }
+    // An address entered while the previous page was loading: go there now.
+    if (StartQueuedNavigationLocked())
+        return true;
     // Images the browser-img worker published since the last tick: repaint.
     bool repaint = g_img_arrived;
     g_img_arrived = false;
@@ -10413,8 +10561,8 @@ void CompleteDeferredLogoutTeardownLocked()
     g_pages.Clear();
     ScrubBytes(g_state.url, sizeof(g_state.url));
     g_state.url_len = 0;
-    // The address bar's undo text and caret are the previous user's too.
-    ScrubBytes(g_url_before_edit, sizeof(g_url_before_edit));
+    // The address that was waiting and the bar's caret are the previous user's too.
+    ScrubBytes(g_queued_nav, sizeof(g_queued_nav));
     g_url_edit = duetos::apps::LineEdit{};
     ScrubBytes(g_state.status, sizeof(g_state.status));
     g_state.status_code = 0;
@@ -10467,8 +10615,8 @@ void BrowserResetForLogout()
     g_state.history_idx = 0;
     ScrubBytes(g_state.url, sizeof(g_state.url));
     g_state.url_len = 0;
-    // The address bar's undo text and caret are the previous user's too.
-    ScrubBytes(g_url_before_edit, sizeof(g_url_before_edit));
+    // The address that was waiting and the bar's caret are the previous user's too.
+    ScrubBytes(g_queued_nav, sizeof(g_queued_nav));
     g_url_edit = duetos::apps::LineEdit{};
     ScrubBytes(g_state.status, sizeof(g_state.status));
     g_state.status_code = 0;

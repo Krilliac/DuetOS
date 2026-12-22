@@ -80,13 +80,29 @@ Rect StartPage::QuickChipRect(u32 i, const Rect& content) const
     return Rect{startX + i * (chipW + kStartQuickChipGap), y, chipW, kStartQuickChipH};
 }
 
+// The row of tiles never leaves `content`: in a narrow window the tiles get
+// narrower (down to kMinTileW), then the last ones are left out; with no room
+// below the 60 % line there is no row. A tile that is not shown has an empty
+// rectangle, so the painter skips it and HitTest cannot land on it.
 Rect StartPage::TileRect(u32 i, const Rect& content) const
 {
+    constexpr u32 kMinTileW = 44; // badge plus four label characters
+    constexpr u32 kSideMargin = 8;
     const u32 n = tileCount ? tileCount : 1;
-    const u32 total = n * kTileW + (n - 1) * kTileGap;
-    const u32 startX = content.x + (content.w > total ? (content.w - total) / 2 : 0);
     const u32 y = content.y + content.h * 60 / 100;
-    return Rect{startX + i * (kTileW + kTileGap), y, kTileW, kTileH};
+    if (content.w < 2 * kSideMargin + kMinTileW || y + kTileH > content.y + content.h)
+        return Rect{0, 0, 0, 0};
+    const u32 avail = content.w - 2 * kSideMargin;
+    u32 shown = n;
+    while (shown > 1 && shown * kMinTileW + (shown - 1) * kTileGap > avail)
+        --shown;
+    if (i >= shown)
+        return Rect{0, 0, 0, 0};
+    const u32 fitW = (avail - (shown - 1) * kTileGap) / shown;
+    const u32 tileW = (fitW < kTileW) ? fitW : kTileW;
+    const u32 total = shown * tileW + (shown - 1) * kTileGap;
+    const u32 startX = content.x + (content.w - total) / 2;
+    return Rect{startX + i * (tileW + kTileGap), y, tileW, kTileH};
 }
 
 StartHit StartPage::HitTest(const Rect& content, u32 cx, u32 cy) const

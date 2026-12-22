@@ -231,13 +231,37 @@ header-only and has no browser dependency, so other one-line fields can use it.
 It accepts printable ASCII only, so a pasted line break or tab never reaches
 the buffer, and it stops at the buffer's capacity (`kUrlCap`).
 
+**The bar and the tab's address are two things.** The address of the page a
+tab shows or is loading is its `PageStore` record (`ActiveTabAddress()`):
+`StartFetch` writes it when a navigation starts, the fetch worker when a
+response lands on a redirect target. `g_state.url` is the user's text only
+while the bar has the keyboard (`Mode::UrlEdit`). Every focus change goes
+through `SetMode`, and leaving the bar in any way (Esc, a click elsewhere, a
+toolbar button, the Assistant, a list) copies the tab's address back, so
+outside an edit the bar names the page on screen and nothing else. Tab titles,
+the error page, bookmarks, Ctrl+C, the per-tab saved state and the
+privileged-origin checks read the tab's address, never the edit buffer.
+
+- A navigation that starts (Enter, a link, Back / Forward, Reload, a tile, a
+  tab switch) ends an edit and shows its address.
+- A redirect that lands while the bar has focus: untouched text follows it and
+  is selected again; text the user typed meanwhile is left alone. The tab
+  takes the landed address either way, and Esc shows it.
+- Enter while another page loads stops that load and keeps the new address in
+  `g_queued_nav`; `BrowserTick` starts it once the fetch token is free (one
+  navigation at a time stays the rule). Stop or Esc forgets it.
+- Reload (R, F5, Ctrl+R, the button) after a failed or stopped load retries the
+  tab's address: such a load never reached the history.
+- Every copy the browser makes is stored with `WindowClipboardSetTextUntrusted`
+  ([Auth and Login](../security/Auth-and-Login.md), clipboard).
+
 | Key | In the address bar |
 |-----|--------------------|
 | Left / Right / Home / End | move the caret; with Shift, extend the selection |
 | Backspace / Delete | remove the selection, else the character before / after the caret |
 | Ctrl+A / Ctrl+C / Ctrl+X / Ctrl+V | select all / copy / cut / paste (the desktop clipboard) |
-| Enter | navigate, search, or ask the Assistant |
-| Esc | put back the address the bar showed before the edit; stops a page that is still loading |
+| Enter | navigate, search, or ask the Assistant; while another page loads, stop it and go to the new address next |
+| Esc | leave the bar, which shows the tab's address again; stops a page that is still loading and forgets an address waiting for it |
 
 A click on the bar, Ctrl+L, Tab / U, Ctrl+T and the `+` button focus it with the
 whole address selected, so typing replaces the address. A second click places
@@ -257,6 +281,11 @@ Chrome text is drawn with the 8 px console font and the framebuffer has no
 clip rectangle, so every string is cut to its box first
 ([`text_fit.h`](../../kernel/apps/browser/text_fit.h)): one line is elided
 with `..`, a block (the address on the error and loading pages) is wrapped.
+The start page's tiles get narrower in a narrow window and the last ones are
+left out when they no longer fit (`StartPage::TileRect`; a tile that is not
+shown cannot be clicked). Log lines about a page name the site only
+([`url_origin.h`](../../kernel/apps/browser/url_origin.h): scheme, host and
+port; a path, query or fragment can carry a token).
 
 ### Page canvas
 
@@ -270,6 +299,9 @@ computes it with the display list and keeps it per tab. The CSS colour function
 scheme.
 
 Tests: `test_text_edit_core`, `test_browser_omnibox_keys`,
+`test_browser_address_bar` (the real `SubmitUrlBar`, `CancelUrlBar`,
+`RunKeyRoute`, `Reload`, `NavigateBackForward` and the address lines of
+`StartFetch` / `DoFetch`, cut out of `browser.cpp`),
 `test_browser_page_canvas`, and check 1 of `OmniboxSelfTest` at boot. Home and
 End reach the bar from a USB keyboard through the HID navigation-key mapping
 ([Input](../drivers/Input.md), `test_hid_keyboard_nav_keys`).
@@ -278,7 +310,10 @@ End reach the bar from a USB keyboard through the HID navigation-key mapping
 (paste appends; Ctrl+A / C / X do nothing there); the address bar has no mouse
 drag selection, word jumps or undo; there is no framebuffer clip rectangle, so
 the privileged-origin dialog (fixed 520 px) can still extend past a narrower
-window. ASCII glyph fallbacks (no `✦`/`◁`/`▤` glyphs yet); a
+window, and so can the start page's wordmark below about 100 px of content
+width; typed text is not kept when the bar loses focus; an address entered
+during a load starts only when that load's network call returns (there is no
+abort of a fetch in progress). ASCII glyph fallbacks (no `✦`/`◁`/`▤` glyphs yet); a
 docked surface overlays the content instead of reflowing it, and the
 drag/snap gesture + ghost preview aren't wired (the `DockSurface` model
 supports both); no real multi-tab engine. The assistant dock now has a

@@ -586,6 +586,10 @@ void PaintStartPage(const StartPage& page, const Rect& content, const tokens::Br
     for (u32 i = 0u; i < page.tileCount; ++i)
     {
         const Rect t = page.TileRect(i, content);
+        if (t.w == 0u || t.h == 0u)
+        {
+            continue; // no room for this tile in a window this narrow or short
+        }
         const bool hovTile = (hoverHit.kind == StartHitKind::Tile && hoverHit.index == i);
         const u32 tileBg = hovTile ? pal.panel_hi : pal.panel;
         FramebufferFillRoundRect(t.x, t.y, t.w, t.h, tokens::kRadTile, tileBg);

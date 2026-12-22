@@ -8,24 +8,9 @@
 #include "apps/browser/omnibox_classify.h"
 #include "apps/browser/page_source.h"
 #include "apps/browser/tab_strip.h"
+#include "apps/browser/url_origin.h"
 #include "apps/text_edit_core.h"
 #include "host_test_helper.h"
-
-#if __has_include("apps/browser/url_origin.h")
-#include "apps/browser/url_origin.h"
-#else
-// RED: no helper yet; the log lines print the whole address.
-namespace duetos::apps::browser
-{
-inline void UrlOriginForLog(const char* url, char* out, duetos::u32 cap)
-{
-    duetos::u32 i = 0;
-    for (; i + 1 < cap && url[i] != '\0'; ++i)
-        out[i] = url[i];
-    out[i] = '\0';
-}
-} // namespace duetos::apps::browser
-#endif
 
 #include <cstdlib>
 #include <cstring>
@@ -125,7 +110,6 @@ State g_state{};
 TabStrip g_tabs;
 PageStore g_pages(TestAlloc, TestFree);
 duetos::apps::LineEdit g_url_edit{};
-char g_url_before_edit[kUrlCap] = {}; // read by the functions as they were at the RED commit
 char g_queued_nav[kUrlCap] = {};
 
 // What the stand-ins saw.
@@ -187,13 +171,6 @@ void SubmitAssistantAction(const char* question)
 
 void StartFetch(const char* url);
 void SyncActiveTabFromState(const char* title_override = nullptr);
-
-// Before the fix these did not exist: nothing was queued, and the bar had no
-// address of its own to go back to. The real ones (below) win when present.
-template <typename... None> bool StartQueuedNavigationLocked(None...)
-{
-    return false;
-}
 
 #include "ab_active_tab_address.inc"
 #include "ab_set_mode.inc"
@@ -261,8 +238,9 @@ void WorkerBegins()
 }
 
 // DoFetch's publish of a response: the real lines that commit the landed
-// address, then history and the token.
-void WorkerLands(const char* final_url_in, bool redirected)
+// address, then history and the token. `final_url_in` is the address the
+// response came from (a redirect target, say); empty when none was reported.
+void WorkerLands(const char* final_url_in)
 {
     const u32 active_tab_id = ActiveTabHandleId();
     char url[kUrlCap];
@@ -308,7 +286,7 @@ void Load(const char* address)
     Type(address);
     Key(duetos::drivers::input::kKeyEnter);
     WorkerBegins();
-    WorkerLands("", /*redirected=*/false);
+    WorkerLands("");
 }
 
 void ResetBrowser()
@@ -318,7 +296,6 @@ void ResetBrowser()
     g_tabs = TabStrip{};
     (void)g_tabs.AddTab("", "New Tab", TabAccent::Native);
     g_url_edit = duetos::apps::LineEdit{};
-    g_url_before_edit[0] = '\0';
     g_queued_nav[0] = '\0';
     g_fetchStarts = 0;
     g_lastFetch.clear();
@@ -362,7 +339,7 @@ void TestEscAfterARedirectShowsTheLandedAddress()
     Key(kKeyEnter);
     WorkerBegins();
     EnterUrlEdit(); // Ctrl+L during the load
-    WorkerLands("https://www.wikipedia.org/", /*redirected=*/true);
+    WorkerLands("https://www.wikipedia.org/");
 
     EXPECT_STREQ(g_state.url, "https://www.wikipedia.org/");
     EXPECT_TRUE(WholeBarSelected());
@@ -370,6 +347,21 @@ void TestEscAfterARedirectShowsTheLandedAddress()
     EXPECT_TRUE(g_state.mode == Mode::View);
     EXPECT_STREQ(g_state.url, "https://www.wikipedia.org/");
     EXPECT_STREQ(g_tabs.tabs[0].url, "https://www.wikipedia.org/");
+}
+
+// Without a redirect too, the bar ends up with the address that answered.
+void TestBarShowsTheAddressThatAnswered()
+{
+    ResetBrowser();
+    EnterUrlEdit();
+    Type("example.com");
+    Key(kKeyEnter);
+    EXPECT_STREQ(g_state.url, "https://example.com");
+    WorkerBegins();
+    WorkerLands("https://example.com/");
+    EXPECT_STREQ(g_state.url, "https://example.com/");
+    EXPECT_STREQ(TabAddress(), "https://example.com/");
+    EXPECT_STREQ(g_tabs.tabs[0].url, "https://example.com/");
 }
 
 // A redirect that commits while the user types leaves the typed text alone;
@@ -383,7 +375,7 @@ void TestTypingSurvivesARedirect()
     WorkerBegins();
     EnterUrlEdit();
     Type("exam");
-    WorkerLands("https://www.wikipedia.org/", /*redirected=*/true);
+    WorkerLands("https://www.wikipedia.org/");
 
     EXPECT_STREQ(g_state.url, "exam");
     EXPECT_EQ(UrlBar().caret, 4u);
@@ -426,7 +418,7 @@ void TestBackWhileEditingEndsTheEdit()
     EXPECT_TRUE(g_state.mode == Mode::View);
     EXPECT_STREQ(g_state.url, kPageA);
     WorkerBegins();
-    WorkerLands("", /*redirected=*/false);
+    WorkerLands("");
     Key(kKeyEsc);
     EXPECT_STREQ(g_state.url, kPageA);
     EXPECT_STREQ(TabAddress(), kPageA);
@@ -527,7 +519,7 @@ void TestReloadRetriesAFailedLoad()
     EXPECT_STREQ(g_lastFetch.c_str(), "https://nosuch.invalid/");
     EXPECT_FALSE(g_state.history_replay); // a first visit: it joins the history when it lands
     WorkerBegins();
-    WorkerLands("", /*redirected=*/false);
+    WorkerLands("");
     EXPECT_EQ(g_state.history_count, 2u);
 
     // ...and a page that loaded reloads in place.
@@ -535,7 +527,7 @@ void TestReloadRetriesAFailedLoad()
     EXPECT_STREQ(g_lastFetch.c_str(), "https://nosuch.invalid/");
     EXPECT_TRUE(g_state.history_replay);
     WorkerBegins();
-    WorkerLands("", /*redirected=*/false);
+    WorkerLands("");
     EXPECT_EQ(g_state.history_count, 2u);
 }
 
@@ -599,6 +591,7 @@ void TestLoggedAddressHasNoPathQueryOrCredentials()
 int main()
 {
     TestEscAfterARedirectShowsTheLandedAddress();
+    TestBarShowsTheAddressThatAnswered();
     TestTypingSurvivesARedirect();
     TestTypedTextDoesNotOutliveTheEdit();
     TestBackWhileEditingEndsTheEdit();

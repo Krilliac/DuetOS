@@ -540,13 +540,18 @@ writer was dispatching the local console's input. A drsh client's copy (Notes,
 Terminal, Character Map, the launcher's calculator result), the Win32
 clipboard syscall (`WindowClipboardSetTextUntrusted`: any ring-3 process) and
 a Ctrl+Shift+V history rotate done from a non-Local line all leave it marked.
+So does every copy made in the Browser (Ctrl+C / Ctrl+X in the address bar,
+Ctrl+C on a page), whoever pressed the keys (OD-25): a link, a redirect, a
+drsh client's typing or a marked clipboard pasted into the bar can all choose
+that text, and a local copy must not wash the mark off.
 The Terminal PASTE menu item (`TerminalPasteClipboard`,
 `core/menu_dispatch.cpp`) feeds marked text on the Remote line, so the shell
 line gets the Remote mark above and a Local Enter runs it bound Remote; when
 the bind fails nothing is pasted. A paste never submits: only printable ASCII
 is fed, so a newline in the clipboard cannot run a command. Side effect: text
 copied in a Win32 program and pasted into the kernel Terminal runs without the
-console's admin authority; type the command instead.
+console's admin authority; type the command instead. The same holds for an
+address copied in the Browser.
 
 Known limits (GAP):
 
@@ -563,7 +568,8 @@ Known limits (GAP):
   selection in Files, Settings, Task Manager and Device Manager.
 - Copying is not tracked back to its source: text a drsh client typed into
   the Terminal or Notes and the local user then copies is stored as a Local
-  clipboard.
+  clipboard. The Browser is the exception: its copies are always marked
+  (above).
 - The top strip's dropdown menus fire only on a click at the clicked row, on
   the clicker's line; who opened the dropdown is not recorded.
 - A dialog opened by a worker task (not by an input event) carries no line,

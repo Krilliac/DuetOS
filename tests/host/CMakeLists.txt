@@ -11405,12 +11405,12 @@ host_kernel_function(browser_address_bar apps/browser.cpp "void CancelUrlBar" ab
 host_kernel_function(browser_address_bar apps/browser.cpp "void UrlBarCopy" ab_url_bar_copy)
 host_kernel_function(browser_address_bar apps/browser.cpp "void UrlBarPaste" ab_url_bar_paste)
 host_kernel_function(browser_address_bar apps/browser.cpp "bool RunKeyRoute" ab_run_key_route)
-host_kernel_function_optional(browser_address_bar apps/browser.cpp "const char* ActiveTabAddress" ab_active_tab_address)
-host_kernel_function_optional(browser_address_bar apps/browser.cpp "void SetMode" ab_set_mode)
-host_kernel_function_optional(browser_address_bar apps/browser.cpp "void ForgetQueuedNavigation" ab_forget_queued)
-host_kernel_function_optional(browser_address_bar apps/browser.cpp "void NavigateTo" ab_navigate_to)
-host_kernel_function_optional(browser_address_bar apps/browser.cpp "void QueueNavigation" ab_queue_navigation)
-host_kernel_function_optional(browser_address_bar apps/browser.cpp "bool StartQueuedNavigationLocked" ab_start_queued)
+host_kernel_function(browser_address_bar apps/browser.cpp "const char* ActiveTabAddress" ab_active_tab_address)
+host_kernel_function(browser_address_bar apps/browser.cpp "void SetMode" ab_set_mode)
+host_kernel_function(browser_address_bar apps/browser.cpp "void ForgetQueuedNavigation" ab_forget_queued)
+host_kernel_function(browser_address_bar apps/browser.cpp "void NavigateTo" ab_navigate_to)
+host_kernel_function(browser_address_bar apps/browser.cpp "void QueueNavigation" ab_queue_navigation)
+host_kernel_function(browser_address_bar apps/browser.cpp "bool StartQueuedNavigationLocked" ab_start_queued)
 # Reload and SyncActiveTabFromState have forward declarations, so they are cut by span.
 fuvm_extract_span(browser_address_bar apps/browser.cpp
     "void Reload()\n{"

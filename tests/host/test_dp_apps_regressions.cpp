@@ -571,6 +571,11 @@ void CompleteDeferredLogoutTeardownLocked()
     g_state.page_doc = nullptr;
 }
 
+bool StartQueuedNavigationLocked()
+{
+    return false; // nothing waits for the fetch token in these cases
+}
+
 void Reload()
 {
     ++g_reload_calls;

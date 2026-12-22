@@ -18978,7 +18978,11 @@ Rejected:
 
 - The address bar edits `g_state.url` through `kernel/apps/text_edit_core.h` (`LineEdit`: caret, selection, bounded printable-ASCII insert, scroll). It lives in `kernel/apps/`, not `kernel/apps/browser/`, so other one-line fields can adopt it.
 - `RouteBrowserKey` (`apps/browser/key_route.h`) decides every key before the per-mode code: text fields get text keys, the start page has no one-letter shortcuts, a Ctrl chord never types its letter, Esc stops a load.
-- Focusing the bar (click, Ctrl+L, new tab) selects the whole address. Esc restores the text the bar had when it took focus.
+- Focusing the bar (click, Ctrl+L, new tab) selects the whole address.
+- The tab's address is its `PageStore` record, written when a navigation starts and when a response lands; `g_state.url` is the user's text only while the bar has the keyboard. Leaving the bar in any way (`SetMode`) copies the tab's address back, so Esc, a click elsewhere and a toolbar button all end with the bar naming the page on screen. Everything that needs "the page's address" (tab title, error page, bookmarks, copy, saved tab state, privileged-origin checks) reads the record (review rework, same day).
+- A navigation that starts ends an edit. A redirect that lands during an edit replaces untouched text (selected again) and leaves typed text alone.
+- Enter during a load stops it and queues the new address; `BrowserTick` starts it when the fetch token is free. Reload after a failed load retries the tab's address.
+- Every copy the browser makes is marked not Local (OD-25, `WindowClipboardSetTextUntrusted`): a link, a redirect or a remote session can choose that text.
 - A page is painted on its own canvas: white, or the `<html>` / `<body>` background. `light-dark(a, b)` resolves to `a`; the browser renders the light scheme only.
 
 Rejected:
@@ -18986,4 +18990,7 @@ Rejected:
 - Removing the one-letter page shortcuts altogether: they are the documented keyboard navigation on a loaded page. They are off wherever typing is expected instead.
 - Painting pages on the window colour and lightening the default text: a page that sets only a text colour, or only a background, would still be unreadable. Pages are authored against a white canvas.
 - Following the desktop theme for `light-dark()` / `color-scheme`: the engine has no dark user-agent defaults (text, links, form controls), so a dark canvas would pair with black default text.
-- Restoring the committed page address on Esc: after a failed load the bar's address is the failed one (the error page prints it and R retries it), which the page record does not hold.
+- A snapshot of the bar's text taken at focus as the Esc value (the first version): a redirect that landed during the edit left Esc showing the address that was asked for over the page that answered, and text typed before a click-away became the value Esc restored.
+- Keeping typed text in the bar after it loses focus, as desktop browsers do: every reader of `g_state.url` (lock icon, bookmarks, tab state, privileged-origin predicate) would then see text that is no page. Reverting on blur keeps one meaning for the buffer; the cost is that half-typed text is lost on a click elsewhere.
+- Refusing Enter during a load, or starting a second fetch worker beside the first: the first drops the user's input without a word, the second breaks the one-owner rule for the page state (`fetch_in_flight`).
+- Reusing `AppendPublicUrl` for log lines: it drops the query but keeps the path, and reset codes and tokens live in paths too.

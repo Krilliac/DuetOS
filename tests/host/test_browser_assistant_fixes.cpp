@@ -441,11 +441,11 @@ void TestStartTilesStayInsideANarrowWindow()
 {
     StartPage sp;
     sp.InitDefault();
-    u32 outside = 0;    // shown tiles that leave the content rectangle
-    u32 firstBadW = 0;  // the first width that happened at
-    u32 misrouted = 0;  // clicks on a shown tile that did not reach it
-    u32 ghostHits = 0;  // clicks that reached a tile that is not shown
-    u32 crowded = 0;    // slivers and overlaps
+    u32 outside = 0;   // shown tiles that leave the content rectangle
+    u32 firstBadW = 0; // the first width that happened at
+    u32 misrouted = 0; // clicks on a shown tile that did not reach it
+    u32 ghostHits = 0; // clicks that reached a tile that is not shown
+    u32 crowded = 0;   // slivers and overlaps
     const u32 heights[] = {100U, 200U, 420U};
     for (u32 h : heights)
     {
