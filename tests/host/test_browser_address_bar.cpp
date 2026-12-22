@@ -162,6 +162,7 @@ bool g_logout_teardown_pending = false;
 // What the stand-ins saw.
 u32 g_welcomeRenders = 0;
 u32 g_tabRuntimeSaves = 0;
+std::string g_savedTabAddress; // the address the last SaveActiveTabRuntime kept for its tab
 std::string g_assistantQuestion;
 
 struct FakeAssistantSession
@@ -219,9 +220,13 @@ void CompleteDeferredLogoutTeardownLocked() {}
 
 void EnsureActiveTabVisible() {}
 
-void SaveActiveTabRuntime(u32)
+// The address rule of the real one: outside an edit the bar is taken to be
+// the tab's address; during one the tab's record is.
+void SaveActiveTabRuntime(u32 tab_id)
 {
     ++g_tabRuntimeSaves;
+    const PageSource* page = (g_state.mode == Mode::UrlEdit) ? g_pages.Find(tab_id) : nullptr;
+    g_savedTabAddress = (g_state.mode != Mode::UrlEdit) ? g_state.url : ((page != nullptr) ? page->url : "");
 }
 
 void FetchWorker(void*) {}
@@ -402,6 +407,7 @@ void ResetBrowser()
     g_lastFetch.clear();
     g_jsContextsDestroyed = 0;
     g_tabRuntimeSaves = 0;
+    g_savedTabAddress.clear();
     g_welcomeRenders = 0;
     g_assistantQuestion.clear();
     g_clipText.clear();
@@ -831,6 +837,7 @@ void TestNewTabDuringALoadOpensWhenTheLoadEnds()
     EXPECT_FALSE(UrlBar().HasSelection());
     EXPECT_STREQ(TabAddress(), "");
     EXPECT_STREQ(g_tabs.tabs[0].url, kSlowPage);
+    EXPECT_STREQ(g_savedTabAddress.c_str(), kSlowPage); // the tab that was left keeps its own address
     EXPECT_EQ(g_fetchStarts, 2u);
     EXPECT_FALSE(Tick()); // opened once
 
@@ -860,6 +867,9 @@ void TestAddressEnteredForATabThatHasNotOpenedYet()
     EXPECT_STREQ(g_lastFetch.c_str(), "https://example.com");
     EXPECT_STREQ(g_tabs.tabs[1].url, "https://example.com");
     EXPECT_STREQ(g_tabs.tabs[0].url, kSlowPage);
+    // The tab that was left is saved under its own address, not under the one
+    // the bar was showing for the new tab.
+    EXPECT_STREQ(g_savedTabAddress.c_str(), kSlowPage);
     EXPECT_TRUE(g_state.mode == Mode::View);
     EXPECT_STREQ(g_state.url, "https://example.com");
 
@@ -874,6 +884,7 @@ void TestAddressEnteredForATabThatHasNotOpenedYet()
     EXPECT_EQ(g_fetchStarts, 2u);
     EXPECT_STREQ(g_tabs.tabs[1].url, "https://example.com");
     EXPECT_STREQ(g_tabs.tabs[0].url, kSlowPage);
+    EXPECT_STREQ(g_savedTabAddress.c_str(), kSlowPage);
     EXPECT_TRUE(g_state.mode == Mode::View);
     WorkerBegins();
     WorkerLands("");
