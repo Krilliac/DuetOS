@@ -32,7 +32,7 @@ array, so the import binder has one code path regardless of origin.
 
 | Source | Trust | Gated? | Selection |
 |---|---|---|---|
-| Preload table (`spawn.cpp`) | kernel image | no — part of the TCB | fixed ~44-entry list |
+| Preload table (`spawn.cpp`) | kernel image | no — part of the TCB | fixed list |
 | ramfs `/lib/*.dll` | kernel image | no — part of the TCB | every `*.dll` in the directory |
 | FAT32 `/LIB/*.dll` on volume 0 | operator-curated disk | **yes** | every `*.dll` in the directory |
 | The image's OWN directory | guest-writable disk | **yes** | driven by the import table |
@@ -156,13 +156,11 @@ layer does not expose yet.
    `PEEXEC: NOT A VALID PE: ManagedClrImage`.
 3. **Address space**: allocate `mm::AddressSpace`, mirror kernel half.
 4. **Preload set**: register every userland DLL into the per-process
-   DLL table (`Process::dll_images[]`). All 44 production DLLs in
-   `userland/libs/` are preloaded on real hardware (plus 2 customdll
-   test fixtures, for 46 total entries in `preload_set[]`). Under
-   `arch::IsEmulator()` the 9 entries marked `essential=false`
-   (7 production DLLs + 2 fixtures) are skipped to keep CI runs
-   short; the 37 essential production DLLs always preload.
-   ~1100 exports total.
+   DLL table (`Process::dll_images[]`). The production DLLs in
+   `userland/libs/` (plus 2 customdll test fixtures) are preloaded on
+   real hardware. Under `arch::IsEmulator()` the entries marked
+   `essential=false` are skipped to keep CI runs short. DLL and export
+   counts are in Project Statistics in [Home](../Home.md).
    Per-DLL status lives in
    [`Win32-Surface-Status`](../reference/Win32-Surface-Status.md).
 5. **Map sections**: each PE section mapped at `ImageBase + VA` with

@@ -20,7 +20,7 @@ emulator, no host OS underneath.
 ```
 Windows PE applications
         |  imports
-Win32 translator DLLs       userland/libs/   (44 production DLLs, ~1100 exports)
+Win32 translator DLLs       userland/libs/   (counts: wiki/Home.md)
         |  int 0x80
 Native DuetOS kernel
         |
@@ -43,9 +43,9 @@ Not enough argument. Use -h for help.
 
 That is `windows-kill.exe` — a real third-party 80 KB MSVC PE with 100
 imports across 12 DLLs (SEH + TLS + resources) — printing through our
-PE loader, our 44 production userland DLLs (all preloaded on real
-hardware; 37 production DLLs preloaded under the emulator skip-list),
-our scheduler, and our syscalls.
+PE loader, our production userland DLLs (preloaded on real hardware;
+the emulator skips the entries marked non-essential), our scheduler,
+and our syscalls.
 
 ## End-to-end Call Flow Example: `ws2_32!send`
 
@@ -71,7 +71,7 @@ sockets.
 | EAT parser | `kernel/loader/pe_exports.cpp` | `IMAGE_EXPORT_DIRECTORY`, binary-search lookup |
 | DLL loader | `kernel/loader/dll_loader.cpp` | Maps a DLL into a process, applies relocs, parses EAT |
 | NT syscall dispatch | `kernel/subsystems/win32/nt_dispatch.cpp`, `nt_syscall_entry.S` | NT-call entry, routes to the generated table. GAP: not wired; vector 0x2E stays a DPL0 gate (Design-Decisions "IDT vector 0x2E stays DPL0") |
-| Translator DLLs | `userland/libs/{kernel32,ntdll,user32,gdi32,...}` | 44 production DLLs, ~1100 exports |
+| Translator DLLs | `userland/libs/{kernel32,ntdll,user32,gdi32,...}` | Counts in Project Statistics in [Home](../Home.md) |
 | Flat-stubs page (legacy) | `kernel/subsystems/win32/thunks.cpp` | Fallback for anything not yet ported to a real DLL |
 
 ### Retiring the legacy thunk page
@@ -244,12 +244,12 @@ When a PE spawns:
 
 1. PE bytes validated; `PeReport` summarises every directory.
 2. New `mm::AddressSpace` allocated.
-3. **Preload set:** all 44 production DLLs in `userland/libs/` (plus
-   2 `customdll*` test fixtures) mapped into the new AS on real
-   hardware. Under `arch::IsEmulator()` the 9 entries flagged
-   `essential=false` (7 production DLLs + 2 fixtures) are skipped to
-   keep CI runs short; the 37 essential production entries always
-   map. On-demand `LoadLibraryA/W/Ex` and `FreeLibrary` run via
+3. **Preload set:** the production DLLs in `userland/libs/` (plus
+   2 `customdll*` test fixtures) are mapped into the new AS on real
+   hardware. Under `arch::IsEmulator()` the entries flagged
+   `essential=false` are skipped to keep CI runs short; the essential
+   entries always map. On-demand `LoadLibraryA/W/Ex` and `FreeLibrary`
+   run via
    `SYS_DLL_LIFECYCLE` (`233`) + `SYS_DLL_LOAD_FROM_PATH` (`205`) with
    ring-3 `DllMain` (`DLL_PROCESS_ATTACH`/`DETACH`), refcounting,
    `FALSE` rollback + `DllUnload` unmapping, and static-TLS pinning

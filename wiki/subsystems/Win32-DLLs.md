@@ -4,10 +4,10 @@
 >
 > **Execution context:** Userland — DLLs run in the target process's user-mode context
 >
-> **Maturity:** 44 production DLLs in tree, all preloaded on real
-> hardware; 9 preload entries (7 non-essential production DLLs +
-> 2 `customdll*` fixtures) are skipped under `arch::IsEmulator()`
-> to keep CI runs short
+> **Maturity:** production DLLs are preloaded on real hardware (counts:
+> Project Statistics in [Home](../Home.md)); entries marked
+> `essential=false` are skipped under `arch::IsEmulator()` to keep CI
+> runs short
 
 ## Overview
 
@@ -17,7 +17,7 @@ They are *not* parallel subsystems — there is one TCP stack in the
 kernel, one VFS, one registry, one window manager. The DLLs marshal
 Win32 calls into syscalls and trust the kernel's return.
 
-## DLL Inventory (44 production DLLs)
+## DLL Inventory
 
 | Group | DLLs |
 |-------|------|
@@ -30,18 +30,19 @@ Win32 calls into syscalls and trust the kernel's return.
 | DirectX surface | `d3d9`, `d3d11`, `d3d12`, `dxgi`, `d2d1`, `dwrite`, `dinput8`, `ddraw`, `d3dcompiler` |
 | Vulkan | `vulkan-1` |
 
-Total: ~1100 exports across the 44 production DLLs (plus 2
-`customdll*` test fixtures used by the dev-time export-resolver
-smoke). For per-DLL drilldown, LOC, and per-method REAL / GAP /
+DLL and export counts are in Project Statistics in
+[Home](../Home.md). Two `customdll*` test fixtures serve the dev-time
+export-resolver
+smoke. For per-DLL drilldown, LOC, and per-method REAL / GAP /
 STUB / MISSING status, see
 [`Win32-Surface-Status`](../reference/Win32-Surface-Status.md).
 
 ### PE32 (32-bit) variants
 
-Thirteen DLLs ship a parallel 32-bit (`i386`) build under a `_32`
+Some DLLs ship a parallel 32-bit (`i386`) build under a `_32`
 suffix so a WoW64-shaped PE32 import table resolves against a
-matching PE32 image. These are not counted in the 44 production
-total — they are alternate-arch builds of DLLs already in the list:
+matching PE32 image. They are alternate-arch builds of DLLs already
+in the list. Among them:
 
 `advapi32_32`, `bcrypt_32`, `comctl32_32`, `comdlg32_32`,
 `crypt32_32`, `gdi32_32`, `iphlpapi_32`, `kernel32_32`,
