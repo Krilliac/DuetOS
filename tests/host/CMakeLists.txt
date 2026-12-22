@@ -2216,6 +2216,8 @@ host_kernel_function(fpu_task_area sched/sched.cpp "bool AllocFpuState" alloc_fp
 add_host_test(sxs_reloc)
 host_kernel_function(sxs_reloc loader/sxs_dll.cpp "u64 MapAndAppend" sxs_map_and_append)
 target_sources(test_sxs_reloc PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/loader/dll_place.cpp")
+# Side-by-side DLLs whose names differ only after the 63rd character are two DLLs.
+add_host_test(sxs_long_names)
 # The side-by-side DLL cache gives up unused files before it refuses a DLL for want of memory.
 add_host_test(sxs_cache_memory)
 host_kernel_function(sxs_cache_memory loader/sxs_dll.cpp "bool CacheDetachOneLruUnusedLocked" sxs_cache_detach_one)
