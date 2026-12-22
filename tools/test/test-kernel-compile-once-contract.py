@@ -4,9 +4,10 @@
 The kernel is linked twice (stage 1 with a stub symbol table, stage 2 with the
 real one). The objects of the two links are the same, so they belong to one
 OBJECT library; compiling them once per stage doubles the build. The flags of
-that library come from one INTERFACE library, which both executables use for the
-two files of their own. An option set on an executable directly would reach only
-those two files and build a different kernel without an error, so that fails too.
+that library come from one INTERFACE library, which both executables and the
+library with the build time use for the files of their own. An option set on one
+of these directly would reach only those files and build a different kernel
+without an error, so that fails too.
 
 Usage:
     test-kernel-compile-once-contract.py
@@ -24,7 +25,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 KERNEL_CMAKE = ROOT / "kernel" / "CMakeLists.txt"
-EXECUTABLES = ("duetos-kernel-stage1", "duetos-kernel")
+# These compile only files of their own: the build time and what differs between the stages.
+OWN_FILES = ("duetos-kernel-build-date", "duetos-kernel-stage1", "duetos-kernel")
 FLAG_COMMANDS = ("target_compile_definitions", "target_compile_options", "target_include_directories")
 CALL = re.compile(r"^[ \t]*(\w+)\s*\(([^()]*(?:\([^()]*\)[^()]*)*)\)", re.MULTILINE)
 
@@ -46,12 +48,12 @@ def check_cmake(text: str) -> list[str]:
     if len(owners) != 1:
         errors.append(f"the shared kernel sources are compiled by {len(owners)} targets: {', '.join(owners)}")
     for command, words in found:
-        if command in FLAG_COMMANDS and words and words[0] in EXECUTABLES:
-            errors.append(f"{command}({' '.join(words)[:90]}) reaches only the two files of its own stage; "
+        if command in FLAG_COMMANDS and words and words[0] in OWN_FILES:
+            errors.append(f"{command}({' '.join(words)[:90]}) reaches only the files of that target; "
                           "set it on duetos-kernel-config")
     linked = {words[0] for command, words in found
               if command == "target_link_libraries" and "duetos-kernel-config" in words}
-    for target in (*owners, *EXECUTABLES):
+    for target in (*owners, *OWN_FILES):
         if target not in linked:
             errors.append(f"{target} does not use the flags of duetos-kernel-config")
     return errors
@@ -72,6 +74,7 @@ def self_test() -> list[str]:
         add_library(duetos-kernel-config INTERFACE)
         add_library(duetos-kernel-objects OBJECT ${DUETOS_KERNEL_SHARED_SOURCES})
         target_link_libraries(duetos-kernel-objects PRIVATE duetos-kernel-config)
+        target_link_libraries(duetos-kernel-build-date PRIVATE duetos-kernel-config)
         add_executable(duetos-kernel-stage1 $<TARGET_OBJECTS:duetos-kernel-objects> util/symbols_stub.cpp)
         target_link_libraries(duetos-kernel-stage1 PRIVATE duetos-kernel-config)
         add_executable(duetos-kernel $<TARGET_OBJECTS:duetos-kernel-objects> generated.cpp)

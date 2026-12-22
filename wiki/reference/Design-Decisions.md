@@ -19229,9 +19229,11 @@ Rejected:
 - The kernel sources belong to one OBJECT library and their flags to one INTERFACE library; the two link stages share the objects. Every source was compiled twice before.
 - Each Win32 smoke program is one build step. The table stays in `build-smokes.sh`; CMake reads it with `--list`. The programs have a link time of zero.
 - The Rust/C boundary check is a command of the Cargo step instead of a target that runs in every build. New files in a crate are found by a glob that configures again.
+- The git strings are in one source file, and the build time is taken when every other input of the link is ready. Both were in a header that most of the kernel includes, so every configure recompiled about 690 files.
 
 Rejected:
 - A second flag set for one stage: stage 1 only has valid addresses for stage 2 while both links take the same objects.
 - Moving the table of smoke programs into CMake: the script must also work alone, and two tables would drift apart.
+- Keeping the build time of the last configure while commit, branch and options are the same: with uncommitted edits the commit does not move, and a kernel with new code would name an old time.
 - A stamp file for the Rust check: Cargo can run again for a reason that is not an input of the stamp (its output was deleted), and would then start unchecked.
 - Leaving a contract test that fails next to others red: the verdict of the run alone is the one the suite always gave. The `NOTE` line keeps the finding visible.

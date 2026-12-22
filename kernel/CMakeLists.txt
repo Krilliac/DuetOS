@@ -34,13 +34,13 @@
 # CONFIGURE_DEPENDS reruns the glob when a file appears or disappears, so
 # adding a new source file just needs the file itself; no CMakeLists edit.
 # ----------------------------------------------------------------------------
-# Build-info header. The _duetos_git_* / _duetos_build_date vars are
+# Build-info header. The _duetos_git_* vars are
 # computed (and sanitised to valid C string literals) by the top-level
 # CMakeLists.txt before add_subdirectory(kernel), so they are in scope
 # here. configure_file writes them into a FILE on the kernel include
 # path — they never reach the compiler command line / a shell, so a
 # commit subject with shell metacharacters (`;` etc.) can't break the
-# build. util/build_config.h includes the result.
+# build. Only util/build_info.cpp includes the result.
 configure_file(
     "${CMAKE_SOURCE_DIR}/cmake/duetos_build_info.h.in"
     "${CMAKE_CURRENT_BINARY_DIR}/duetos_build_info.h"
@@ -2213,8 +2213,22 @@ add_library(duetos-kernel-objects OBJECT ${DUETOS_KERNEL_SHARED_SOURCES})
 target_link_libraries(duetos-kernel-objects PRIVATE duetos-kernel-config)
 add_dependencies(duetos-kernel-objects ${DUETOS_KERNEL_RUST_TARGET} duetos-service-package-data)
 
+# The build time is the last object to be made; both stages link the same one.
+include("${CMAKE_SOURCE_DIR}/cmake/DuetOSBuildDate.cmake")
+duetos_add_build_date(duetos-kernel-build-date
+    DEPENDS
+        $<TARGET_OBJECTS:duetos-kernel-objects>
+        "${DUETOS_KERNEL_RUST_STATIC_LIB}"
+        "${DUETOS_KERNEL_LINKER_SCRIPT}"
+        "${DUETOS_KERNEL_BLOB_GEN}"
+        "${CMAKE_SOURCE_DIR}/tools/build/gen-symbols.sh"
+)
+target_link_libraries(duetos-kernel-build-date PRIVATE duetos-kernel-config)
+add_dependencies(duetos-kernel-build-date ${DUETOS_KERNEL_RUST_TARGET})
+
 add_executable(duetos-kernel-stage1
     $<TARGET_OBJECTS:duetos-kernel-objects>
+    $<TARGET_OBJECTS:duetos-kernel-build-date>
     util/symbols_stub.cpp
     "${DUETOS_KERNEL_BLOB_STAGE1_S}"
 )
@@ -2296,6 +2310,7 @@ endif()
 # ----------------------------------------------------------------------------
 add_executable(duetos-kernel
     $<TARGET_OBJECTS:duetos-kernel-objects>
+    $<TARGET_OBJECTS:duetos-kernel-build-date>
     "${DUETOS_SYMBOLS_GENERATED}"
     "${DUETOS_KERNEL_BLOB_S}"
 )
@@ -2640,7 +2655,7 @@ endif()
 set_target_properties(duetos-kernel PROPERTIES
     OUTPUT_NAME "duetos-kernel.elf"
 )
-set_target_properties(duetos-kernel-objects duetos-kernel-stage1 duetos-kernel PROPERTIES
+set_target_properties(duetos-kernel-objects duetos-kernel-build-date duetos-kernel-stage1 duetos-kernel PROPERTIES
     C_STANDARD 17
     CXX_STANDARD 23
     CXX_STANDARD_REQUIRED YES
@@ -2649,7 +2664,7 @@ set_target_properties(duetos-kernel-objects duetos-kernel-stage1 duetos-kernel P
 
 # See duetos-kernel-config: a flag on one target would build a different kernel
 # without an error.
-foreach(_duetos_tgt IN ITEMS duetos-kernel-objects duetos-kernel-stage1 duetos-kernel)
+foreach(_duetos_tgt IN ITEMS duetos-kernel-objects duetos-kernel-build-date duetos-kernel-stage1 duetos-kernel)
     foreach(_duetos_prop IN ITEMS COMPILE_DEFINITIONS COMPILE_OPTIONS INCLUDE_DIRECTORIES)
         get_target_property(_duetos_own_flags ${_duetos_tgt} ${_duetos_prop})
         # A new target starts with the options of its directory.

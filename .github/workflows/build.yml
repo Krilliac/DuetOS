@@ -374,6 +374,8 @@ jobs:
         run: python3 tools/test/test-kernel-compile-once-contract.py --compile-commands build/x86_64-debug/compile_commands.json
       - name: Build
         run: cmake --build build/x86_64-debug --parallel $(nproc)
+      - name: Configuring again compiles nothing
+        run: python3 tools/test/test-build-info-contract.py --build-dir build/x86_64-debug
       - name: ccache stats
         if: always()
         run: ccache -s || true

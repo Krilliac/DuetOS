@@ -203,6 +203,15 @@ the table read from stage 1. Both links take the same objects.
   compile only the two files of their own stage, so the kernel would be built
   without the flag and without an error. Configuring fails on such a line, and
   so does `tools/test/test-kernel-compile-once-contract.py`.
+- `util/build_info.cpp` is the only source that sees the git strings, and
+  `duetos-kernel-build-date` (`cmake/DuetOSBuildDate.cmake`) takes the build time
+  when every other input of the link is ready. So a configure without a change
+  leaves the kernel alone, a new commit compiles two small files once CMake
+  configures again, and the build time is never older than the objects.
+  `tools/test/test-build-info-contract.py` checks this; with `--build-dir` it
+  configures and builds a finished tree again and expects no step (CI does that
+  in the debug job). A KARL build is the exception: it draws a new seed whenever
+  CMake configures, unless `DUETOS_KARL_SEED` is set, and every source gets it.
 - On the link line the objects keep the order of the source list (KARL shuffles
   that list) and the files of a stage come last, which keeps the addresses of
   stage 1 valid in stage 2.
@@ -212,8 +221,11 @@ CMake reads the `APPS` table with `build-smokes.sh --list` when it configures
 and runs `build-smokes.sh --out-dir DIR --app NAME` for a program whose source
 or included headers (from the compiler's depfile) changed. Any edit of
 `build-smokes.sh`, one row included, configures again and compiles every
-program again. The programs are linked with a time stamp of zero and written
-only if they differ, so an edit without effect does not reach the kernel. A row
+program again (about 150 steps). The programs are linked with a time stamp of
+zero and written only if they differ, so an edit without effect ends there: no
+kernel source is compiled and the kernel is not linked. One exception: the first
+edit in a clean git tree adds the `+` to the commit hash, which links the kernel
+once. A row
 without a source, or an embedded program without a row, stops the configure
 step with its name. A step that a program needs before it compiles belongs in
 `build_app` in the script, for that program only: the steps run side by side.
@@ -396,7 +408,7 @@ CI is wired in `.github/workflows/`:
   `tools/test/ccache-equivalence.sh` (run by hand, needs ccache) checks that a
   ccache-cold and a ccache-warm kernel are byte-identical to an uncached one
   (run on Node1, `x86_64-release`: identical sha256 for all three, 2026-12-19;
-  it pins `SOURCE_DATE_EPOCH` because the configure-time build date otherwise
+  it pins `SOURCE_DATE_EPOCH` because the build time in the image otherwise
   differs per build). The action takes `enabled` and `ccache` inputs; a job that
   uses it must apt-install ccache or pass `ccache: 'false'`. Pinned by
   `tools/test/test-ci-build-cache-contract.py`.
