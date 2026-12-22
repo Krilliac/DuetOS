@@ -492,6 +492,14 @@ PromptResult RunPrompt(const char* reason, const char* origin, char* out_pw, u32
     return ok ? PromptResult::Answered : PromptResult::Cancelled;
 }
 
+// The gate may have come up between Enter and this point: the text is then
+// neither counted against the account nor used. The self-tests' hook is not
+// behind the gate (RunPrompt): without autologin the gate is up when they run.
+bool PromptAnswerCounts(PromptResult got)
+{
+    return got == PromptResult::Answered && (g_prompt_hook != nullptr || !duetos::core::LoginIsActive());
+}
+
 void ZeroBuf(char* buf, u32 n)
 {
     for (u32 i = 0; i < n; ++i)
@@ -852,9 +860,7 @@ BrokerOutcome BrokerRequestElevation(const BrokerRequest& req)
                 ArmPromptCooldown(req.proc->pid, duetos::time::MonotonicNs());
             return BrokerOutcome::Busy;
         }
-        // The gate may have come up between Enter and this point: the text is
-        // then neither counted against the account nor used.
-        if (got != PromptResult::Answered || duetos::core::LoginIsActive())
+        if (!PromptAnswerCounts(got))
         {
             ZeroBuf(pw, sizeof(pw));
             if (req.rate_limit)
@@ -940,7 +946,7 @@ LocalAdminResult BrokerConfirmLocalAdminPassword(const char* reason)
             KLOG_WARN("broker", "local admin confirmation refused: remote-injected key in the password prompt");
             return LocalAdminResult::RemoteKeystroke;
         }
-        if (got != PromptResult::Answered || duetos::core::LoginIsActive()) // see BrokerRequestElevation
+        if (!PromptAnswerCounts(got))
         {
             ZeroBuf(pw, sizeof(pw));
             return LocalAdminResult::Cancelled;

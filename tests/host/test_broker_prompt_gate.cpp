@@ -473,6 +473,23 @@ void TestNoPromptOverTheGate()
     EXPECT_TRUE(!duetos::security::g_deferred.busy);
 }
 
+// The boot self-tests answer through the hook. In a build without autologin the
+// login gate is up when they run, and no gate covers the hook's answer.
+void TestHookAnswersBehindTheGate()
+{
+    Reset();
+    g_gate_up.store(true);
+    duetos::security::BrokerSetPromptHook(
+        [](const char*, char* out_pw, u32 cap)
+        {
+            std::snprintf(out_pw, cap, "%s", "secret");
+            return true;
+        });
+    EXPECT_TRUE(RequestAsGuest() == BrokerOutcome::Granted);
+    EXPECT_EQ(g_leases, 1);
+    duetos::security::BrokerSetPromptHook(nullptr);
+}
+
 // The request was posted just before the screen locked. The pump runs with a
 // key of the gate in hand: it must not start the prompt, must not claim the
 // key (return true), and must let the waiter go.
@@ -967,6 +984,7 @@ int main()
 {
     TestPromptWorksWithoutGate();
     TestNoPromptOverTheGate();
+    TestHookAnswersBehindTheGate();
     TestPumpLeavesKeysToTheGate();
     TestGateRaisedInsideThePump();
     TestGateRaisedDuringThePrompt();

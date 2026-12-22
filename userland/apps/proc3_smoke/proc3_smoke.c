@@ -11,6 +11,9 @@
  */
 #include "smoke_common.h"
 
+/* A result line goes out in one write: written in pieces, another task's line can land inside it. */
+#define CHECK(cond, name) SmokeExpect(cond, "[proc3_smoke] " name " = PASS\r\n", "[proc3_smoke] " name " = FAIL\r\n")
+
 /* Give up kCapDebug for good, so the child-handle checks below can only pass
  * on the rights CreateProcess itself grants. */
 static int DropDebugPrivilege(void)
@@ -52,52 +55,41 @@ static void CheckChildProcessHandle(void)
     PROCESS_INFORMATION pi = {0};
     DWORD code = 0;
 
-    SmokeOut("[proc3_smoke] drop SeDebugPrivilege = ");
-    SmokeExpect(DropDebugPrivilege(), "PASS\r\n", "FAIL\r\n");
+    CHECK(DropDebugPrivilege(), "drop SeDebugPrivilege");
 
     const int started = StartSuspendedChild(&pi);
-    SmokeOut("[proc3_smoke] CreateProcessA(child)  = ");
-    SmokeExpect(started && pi.hProcess != NULL && pi.hThread != NULL, "PASS\r\n", "FAIL\r\n");
+    CHECK(started && pi.hProcess != NULL && pi.hThread != NULL, "CreateProcessA(child) ");
     if (!started)
         return;
 
-    SmokeOut("[proc3_smoke] OpenProcess(child) refused = ");
-    SmokeExpect(OpenProcess(PROCESS_QUERY_INFORMATION, FALSE, pi.dwProcessId) == NULL, "PASS\r\n", "FAIL\r\n");
+    CHECK(OpenProcess(PROCESS_QUERY_INFORMATION, FALSE, pi.dwProcessId) == NULL, "OpenProcess(child) refused");
 
     /* The child has not run, so the wait must take the whole timeout. */
     const DWORD before = GetTickCount();
     const DWORD waited = WaitForSingleObject(pi.hProcess, 200);
-    SmokeOut("[proc3_smoke] wait on running child  = ");
-    SmokeExpect(waited == WAIT_TIMEOUT && GetTickCount() - before >= 150, "PASS\r\n", "FAIL\r\n");
+    CHECK(waited == WAIT_TIMEOUT && GetTickCount() - before >= 150, "wait on running child ");
 
-    SmokeOut("[proc3_smoke] exit code while alive  = ");
-    SmokeExpect(GetExitCodeProcess(pi.hProcess, &code) && code == STILL_ACTIVE, "PASS\r\n", "FAIL\r\n");
+    CHECK(GetExitCodeProcess(pi.hProcess, &code) && code == STILL_ACTIVE, "exit code while alive ");
 
-    SmokeOut("[proc3_smoke] GetProcessId(child)    = ");
-    SmokeExpect(GetProcessId(pi.hProcess) == pi.dwProcessId, "PASS\r\n", "FAIL\r\n");
+    CHECK(GetProcessId(pi.hProcess) == pi.dwProcessId, "GetProcessId(child)   ");
 
-    SmokeOut("[proc3_smoke] ResumeThread(child)    = ");
-    SmokeExpect(ResumeThread(pi.hThread) != (DWORD)-1, "PASS\r\n", "FAIL\r\n");
+    CHECK(ResumeThread(pi.hThread) != (DWORD)-1, "ResumeThread(child)   ");
 
     const DWORD exited = WaitForMultipleObjects(1, &pi.hProcess, FALSE, 10000);
     code = 0;
     const BOOL queried = GetExitCodeProcess(pi.hProcess, &code);
     PrintHex("[proc3_smoke] child wait result      = ", exited);
     PrintHex("[proc3_smoke] child exit code        = ", code);
-    SmokeOut("[proc3_smoke] wait for child exit    = ");
-    SmokeExpect(exited == WAIT_OBJECT_0 && queried && code == 0xABCDE, "PASS\r\n", "FAIL\r\n");
+    CHECK(exited == WAIT_OBJECT_0 && queried && code == 0xABCDE, "wait for child exit   ");
 
-    SmokeOut("[proc3_smoke] wait on closed handle  = ");
-    SmokeExpect(CloseHandle(pi.hThread) && CloseHandle(pi.hProcess) &&
-                    WaitForSingleObject(pi.hProcess, 0) == WAIT_FAILED,
-                "PASS\r\n", "FAIL\r\n");
+    CHECK(CloseHandle(pi.hThread) && CloseHandle(pi.hProcess) && WaitForSingleObject(pi.hProcess, 0) == WAIT_FAILED,
+          "wait on closed handle ");
 
     PROCESS_INFORMATION doomed = {0};
-    SmokeOut("[proc3_smoke] TerminateProcess(child) = ");
-    SmokeExpect(StartSuspendedChild(&doomed) && TerminateProcess(doomed.hProcess, 42) &&
-                    WaitForSingleObject(doomed.hProcess, 10000) == WAIT_OBJECT_0 &&
-                    GetExitCodeProcess(doomed.hProcess, &code) && code == 42,
-                "PASS\r\n", "FAIL\r\n");
+    CHECK(StartSuspendedChild(&doomed) && TerminateProcess(doomed.hProcess, 42) &&
+              WaitForSingleObject(doomed.hProcess, 10000) == WAIT_OBJECT_0 &&
+              GetExitCodeProcess(doomed.hProcess, &code) && code == 42,
+          "TerminateProcess(child)");
     CloseHandle(doomed.hThread);
     CloseHandle(doomed.hProcess);
 }
@@ -109,8 +101,7 @@ void __cdecl mainCRTStartup(void)
     /* OpenProcess on self. */
     DWORD pid = GetCurrentProcessId();
     HANDLE h = OpenProcess(PROCESS_QUERY_INFORMATION, FALSE, pid);
-    SmokeOut("[proc3_smoke] OpenProcess(self)    = ");
-    SmokeExpect(h != NULL, "PASS\r\n", "FAIL\r\n");
+    CHECK(h != NULL, "OpenProcess(self)   ");
     if (h != NULL)
         CloseHandle(h);
 
@@ -119,15 +110,13 @@ void __cdecl mainCRTStartup(void)
         STARTUPINFOW si = {0};
         si.cb = sizeof(si);
         GetStartupInfoW(&si);
-        SmokeOut("[proc3_smoke] GetStartupInfoW      = ");
-        SmokeExpect(si.cb >= sizeof(si), "PASS\r\n", "FAIL\r\n");
+        CHECK(si.cb >= sizeof(si), "GetStartupInfoW     ");
     }
 
     /* GetCommandLineA — should be non-NULL. */
     {
         LPSTR cl = GetCommandLineA();
-        SmokeOut("[proc3_smoke] GetCommandLineA      = ");
-        SmokeExpect(cl != NULL && cl[0] != '\0', "PASS\r\n", "FAIL\r\n");
+        CHECK(cl != NULL && cl[0] != '\0', "GetCommandLineA     ");
     }
 
     CheckChildProcessHandle();

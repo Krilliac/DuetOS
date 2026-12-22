@@ -1739,7 +1739,7 @@ jobs:
           python3 tools/test/test-ci-guard-wiring-contract.py
           python3 tools/test/test-cargo-host-test-failclosed.py
       - name: Tooling regression suites
-        # Ratchet: 539 split PASS/FAIL verdict writes exist in userland/apps
+        # Ratchet: 528 split PASS/FAIL verdict writes exist in userland/apps
         # today (see check-smoke-line-atomicity.py; SmokeOut + SmokeExpect
         # from smoke_common.h count as split writes). New ones fail the job;
         # lower --max-verdict as apps move to the single-write OutVerdict
@@ -1748,7 +1748,7 @@ jobs:
           python3 tools/test/vmm-parser-vectors.py
           python3 tools/test/test-gpt-image-lfn.py
           python3 tools/test/check-smoke-line-atomicity.py --self-test
-          python3 tools/test/check-smoke-line-atomicity.py --gate --max-verdict 539
+          python3 tools/test/check-smoke-line-atomicity.py --gate --max-verdict 528
           python3 tools/test/check-native-syscall-idl.py
           bash tools/test/lockdep-gate-test.sh
           bash tools/test/lockdep-class-contract.sh
