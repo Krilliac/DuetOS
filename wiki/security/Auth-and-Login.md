@@ -253,19 +253,26 @@ Therefore **every interactive input source that can reach the shell
 must, while `LoginIsActive()`, cook its input into a key code and
 route it to `LoginFeedKey()` instead of the `Shell*` API.**
 
-There are exactly two such sources, and both enforce the gate:
+Three sources reach the shell. The first two enforce the gate:
 
-- **PS/2 keyboard reader** (`kernel/core/main.cpp`) — the original
-  gate; `if (LoginIsActive()) { … LoginFeedKey(ev.code); continue; }`.
+- **Keyboard reader** (`KbdReaderTask`, `kernel/core/boot_tasks.cpp`),
+  fed by PS/2, USB HID and the on-screen keyboard:
+  `if (LoginIsActive()) { … LoginFeedKey(ev.code); continue; }`.
 - **Serial-input pump** (`kernel/core/serial_input.cpp`) — mirrors the
   same gate in `HandleByte`. Before this was added, a host on COM1
   (`-serial stdio`, a real UART, or a BMC serial-over-LAN console)
   got a fully interactive kernel shell with the login screen still
   up — a complete pre-authentication bypass that defeated the entire
   login model on the serial path.
+- **drsh remote shell** (`kernel/net/drsh/drsh_shell.cpp`) is the
+  exception. It authenticates the client with its own key, binds each
+  line as `AuthChannel::Remote` and calls `Dispatch()`. It does not look
+  at the login gate, so a holder of the drsh key can run commands while
+  the login screen is up. Its lines have no session until `login`, so
+  only commands with no admin or cap check work before that.
 
-Any future input feeder (a new console transport, a network REPL)
-**must** replicate this gate. The in-kernel terminal app
+Any future local input feeder (a new console transport) **must**
+replicate the gate. The in-kernel terminal app
 (`kernel/apps/terminal.cpp`) is exempt only because it is launched
 from the post-login desktop and is unreachable before authentication
 by construction.
@@ -276,7 +283,7 @@ Two on-disk schemes coexist:
 
 | Version | Algorithm | Iterations / Cost | Use when |
 |---------|-----------|-------------------|----------|
-| V1 | PBKDF2-HMAC-SHA256 | 100,000 (emulator boot) / 600,000 (bare metal) | Legacy accounts, accounts created before V2 landed |
+| V1 | PBKDF2-HMAC-SHA256 | 1,000 (boot-self-test build under a hypervisor) / 600,000 (every other image) | Legacy accounts, accounts created before V2 landed |
 | V2 | Argon2id (RFC 9106) | per-record params (memory 8–1024 KiB, t ≥ 1, p ≥ 1) | New accounts |
 
 Format on disk (per account record, ASCII for V1, tagged for V2):
@@ -687,9 +694,11 @@ after every command, and the drsh remote shell wipes its line, frame and
 captured-output buffers after each line and on every exit from the
 session (`drsh_shell.cpp`).
 
-The persistence envelope's key is derived via Argon2id from a
-device-bound secret — see the Persistence page for the KEK derivation
-recipe.
+The durable store `AUTH.DUE` is encrypted with a key derived by HKDF from
+a random install root key. That root key is sealed to the TPM or, without
+a TPM, wrapped under a boot passphrase (Argon2id). See
+[Sealing](Sealing.md). Without either, accounts stay in RAM under a random
+per-boot key.
 
 ## Role-Based Access Control
 
@@ -740,37 +749,46 @@ of commands). `elevations` lists currently-active grants.
 
 ## Shell Surface
 
-| Command | Purpose | Cap |
-|---------|---------|-----|
-| `users` | list accounts | open |
-| `useradd <name>` | create new account (prompts for password + role) | `kCapUserAdmin` |
-| `userdel <name>` | delete account | `kCapUserAdmin` |
-| `passwd [<name>]` | change password (self by default) | self: open; other: `kCapUserAdmin` |
+"Admin line" means the line belongs to an open admin session on the same
+console (`ShellLineIsAdmin` / `RequireAdmin`).
+
+| Command | Purpose | Gate |
+|---------|---------|------|
+| `users` | list accounts | admin line |
+| `useradd <name> <password> [role]` | create an account | admin line |
+| `userdel <name>` | delete an account | admin line |
+| `unlock <name>` | clear a lockout | admin line |
+| `passwd <old> <new>` | change your own password | own session |
+| `passwd <name> <new> --force` | set another account's password | admin line |
 | `logout` | end current session | open |
-| `su <name>` | switch to another account | open (prompts for target's password) |
-| `login` | re-launch login surface (mostly used via lock) | open |
-| `elevate <cap>` | acquire cap for the grace window | broker prompt |
+| `su <user> <pw>` | switch to another account | open (checks the target's password) |
+| `login <user> <pw> [<new>]` | open a session for this line | open (checks the password) |
+| `elevate <cap>` | acquire cap for the grace window | session owner; broker prompt |
 | `elevations` | list current grants | open |
-| `roles`, `roleadd`, `roledel` | role bundle management | `kCapUserAdmin` |
-| `secevents` | dump security event ring (filtered) | `kCapAudit` |
-| `caplog` | dump recent cap denials | `kCapAudit` |
-| `idlelock` | configure / trigger idle lock | self: open; settings: `kCapUserAdmin` |
+| `roles` | list role bundles | open |
+| `roleadd <user> <role>`, `roledel <user> <role>` | assign or remove a role | admin line |
+| `secevents [count]` | print ring counters; the events go to COM1 | open (no check) |
+| `caplog [count]` | print recent cap denials of every process | open (no check) |
+| `idlelock [show]` | show the idle-lock threshold | open |
+| `idlelock set <seconds>`, `idlelock off` | change the threshold | admin line |
+
+None of these commands prompts for a password; passwords are arguments,
+and the line editor masks them (above). Only `elevate` prompts.
 
 ## Event Ring
 
-Every login / unlock / lock / failure / lockout / password change /
-elevation prompt fires a structured event into the security event ring
+Every login, failure, lockout, unlock, account creation or deletion and
+password change publishes an event into the security event ring
 ([`event_ring.h`](../../kernel/security/event_ring.h)):
+`AuthLoginSuccess`, `AuthLoginFailure`, `AuthAccountLocked`,
+`AuthAccountUnlocked`, `AuthAccountCreated`, `AuthAccountDeleted` and
+`AuthPasswordChanged`. The event tag carries the account name.
 
-- `AuthLoginSuccess` — account, session id
-- `AuthLoginFailure` — account (or "<unknown>"), failed-attempt count
-- `AuthAccountLocked` — account, lockout duration
-- `AuthAccountUnlocked` — account
-- `AuthPasswordChanged` — account
-- `BrokerElevationGranted` — pid, cap, role
-- `BrokerElevationDenied` — pid, cap, reason
+Elevations are not recorded in the ring. A granted elevation leaves only a
+`KLOG_WARN` line "elevation granted", without the pid or the cap; a wrong
+password at the prompt shows up as `AuthLoginFailure`.
 
-`secevents` filters by kind for an operator dashboard.
+`secevents` takes only a count; it cannot filter by kind.
 
 ## Idle Lock
 
@@ -786,7 +804,8 @@ as initial login — only the current account is allowed.
   optimisation is warranted.
 - Password verification is **slow on purpose** (Argon2id memory-hard).
   It runs outside the lock so a parallel login attempt isn't blocked.
-- The event ring is lock-free (single writer per direction).
+- The event ring is guarded by one spinlock, taken on publish and on every
+  read.
 - The grace cache is guarded by a spinlock; lookup is linear over 64
   slots so the lock is held for sub-microsecond windows.
 
