@@ -7,13 +7,13 @@
 /*
  * DuetOS — I2C-HID v1.0 Precision Touchpad Bridge (`HID_DESC` 30-byte
  * descriptor parser + length-prefixed `INPUT` report extraction feeding
- * `TouchpadPtpDecode`).
+ * `PtpFrameAssembler`, or `TouchpadPtpDecode` for the fixed wire format).
  *
  * Implements the Microsoft HID over I2C Protocol Specification v1.0 wire
  * framing as pure freestanding integer logic (no STL, no heap, no SSE/float,
  * zero direct hardware MMIO/I2C writes) so laptop I2C precision touchpads
  * (ELAN, Synaptics, Goodix, Cirque, PixArt) integrate seamlessly alongside
- * USB HID Precision Touchpads through the shared `TouchpadPtpDecode`,
+ * USB HID Precision Touchpads through the shared `PtpFrameAssembler`,
  * `TouchpadTracker`, and `CompositorGestureTranslator` pipeline.
  *
  * Wire format summary (HID over I2C v1.0 §5.1.1 & §6.1.1, little-endian):
@@ -209,8 +209,9 @@ class I2cHidTouchpadBridge
 
     /// Ingest one raw length-prefixed I2C-HID `INPUT` packet.
     ///   - `0x0000` reset sentinel resets active touch session state cleanly.
-    ///   - Valid PTP reports decode through `TouchpadPtpDecode` into `TouchpadEvent`
-    ///     and optional `CompositorGestureAction`.
+    ///   - Valid PTP reports decode through `PtpFrameAssembler` (dynamic layout) or
+    ///     `TouchpadPtpDecode` (fixed wire format) into `TouchpadEvent` and
+    ///     optional `CompositorGestureAction`.
     ///   - `FramePartial`: the frame goes on in the next report; nothing else is
     ///     written (dynamic layouts only, see `PtpFrameAssembler`).
     ///   - `out_frame` (optional) receives the decoded frame: the pad's button
@@ -242,7 +243,8 @@ static_assert(sizeof(I2cHidTouchpadBridge) < 2560u, "I2cHidTouchpadBridge must r
 
 /// Boot-time self-test: exercises 30-byte I2C-HID `HID_DESC` validation,
 /// length-prefixed `INPUT` extraction, `0x0000` reset sentinel handling,
-/// command framing, and fixed/dynamic `TouchpadPtpDecode` bridge pipelines.
+/// command framing, and the bridge pipelines: fixed (`TouchpadPtpDecode`) and
+/// dynamic (`PtpFrameAssembler`).
 /// Emits `[touchpad-ptp-selftest] PASS (...)\n` or `FAIL` + probe `0x2302`.
 void TouchpadPtpSelfTest();
 
