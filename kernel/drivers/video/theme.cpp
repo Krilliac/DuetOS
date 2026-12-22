@@ -1433,7 +1433,14 @@ void ThemeApplyToAll()
     // DesktopCompose publishes a clean full-surface frame on theme switch.
     WidgetRethemeAll(t.taskbar_tab_inactive, t.taskbar_accent, t.window_border, t.banner_fg);
     TaskbarSetColours(t.taskbar_bg, t.taskbar_fg, t.taskbar_accent, t.taskbar_tab_inactive, t.taskbar_border);
-    ConsoleSetColours(t.console_fg, t.console_bg);
+    if (GetDisplayMode() == DisplayMode::Tty)
+    {
+        ConsoleSetColours(TextModeInk(t.console_fg), 0x00000000); // as on entering text mode
+    }
+    else
+    {
+        ConsoleSetColours(t.console_fg, t.console_bg);
+    }
     CursorSetDesktopBackground(t.desktop_bg);
     CursorSetColours(t.cursor_outline, t.cursor_fill);
     FramebufferDropSnapshot();

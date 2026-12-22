@@ -243,7 +243,7 @@ rows and the dispatcher's branches differ.
 | `hostname` | `$HOSTNAME` or default `duetos` | |
 | `windows` | Registered window list + alive flag | |
 | `mode` | Current display mode (TTY vs Desktop) | Toggle: Ctrl+Alt+T |
-| `console [args...]` | Console output routing / mode query | |
+| `console [show\|hide]` | Show or hide the kernel console on the desktop (no argument: toggle); text mode always shows it | |
 | `theme [LIST\|NEXT\|<name>]` | Show / cycle / set desktop theme | |
 | `tactility [args...]` | Desktop tactile feedback / chrome tuning | |
 | `sysinfo` | One-shot system status summary | |
