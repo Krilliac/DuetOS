@@ -14158,6 +14158,7 @@ host_kernel_function(shell_local_interrupt drivers/input/ps2kbd.cpp "KeyEvent Re
 host_kernel_function(shell_local_interrupt drivers/input/ps2kbd.cpp "KeyEvent Ps2KeyboardReadEvent" sli_read_event)
 host_kernel_function(shell_local_interrupt drivers/input/ps2kbd.cpp "void KeyboardInjectEvent" sli_inject_event)
 host_kernel_function(shell_local_interrupt drivers/input/ps2kbd.cpp "bool KeyboardLookAhead" sli_look_ahead)
+host_kernel_function(shell_local_interrupt drivers/input/ps2kbd.cpp "void KeyboardUnreadEvent" sli_unread_event)
 target_compile_definitions(test_shell_local_interrupt PRIVATE DUETOS_HOST_TEST=1)
 target_sources(test_shell_local_interrupt PRIVATE
     "${CMAKE_SOURCE_DIR}/../../kernel/shell/shell_interrupt.cpp"

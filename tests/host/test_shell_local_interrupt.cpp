@@ -125,6 +125,7 @@ namespace
 #include "sli_inject_event.inc"
 #include "sli_read_event.inc"
 #include "sli_look_ahead.inc"
+#include "sli_unread_event.inc"
 } // namespace duetos::drivers::input
 
 namespace duetos::drivers::video
@@ -304,6 +305,24 @@ void TestCtrlCStopsACommandOnTheReader()
     Reset();
     KeyboardInjectEvent(Key('C', kKeyModCtrl | kKeyModCapsLock));
     EXPECT_TRUE(Poll());
+}
+
+// A prompt the command ran read Ctrl+Alt+Del, ended itself and gave the key back
+// for the reader.
+void TestSecureAttentionAPromptGaveBack()
+{
+    Reset();
+    Ps2Irq({kLCtrl, kLAlt, kE0, kDel});
+    KeyEvent ev = Ps2KeyboardReadEvent();
+    while (ev.code != kKeySecureAttention)
+        ev = Ps2KeyboardReadEvent();
+    KeyboardUnreadEvent(ev);
+    EXPECT_TRUE(Poll());
+    EndLine();
+    EXPECT_EQ(Ps2KeyboardReadEvent().code, u16{kKeySecureAttention});
+    EXPECT_FALSE(KeysWait());
+    BeginLine();
+    EXPECT_FALSE(Poll());
 }
 
 // The user hits many keys first; a command polls in between.
@@ -495,6 +514,7 @@ int main()
     EXPECT_TRUE(core::ShellInterruptRegisterReader(&core::KbdReaderInterruptPoll));
     TestCtrlCStopsACommandOnTheReader();
     TestCtrlCBehindManyKeys();
+    TestSecureAttentionAPromptGaveBack();
     TestSecureAttentionEndsTheCommandAndIsKept();
     TestOtherKeysReachTheReaderInOrder();
     TestCtrlCOfSomeoneElseIsLeftAlone();
