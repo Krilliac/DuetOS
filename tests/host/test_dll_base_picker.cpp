@@ -47,6 +47,9 @@ constexpr DllBaseRange kRealDlls[] = {
 };
 
 constexpr DllBaseRange kSubsystemBlock{0x50000000, 0x30000000};
+// Spelled out again on purpose: the arenas a relocatable DLL stays out of.
+constexpr DllBaseRange kLowArenas{0x20000000, 0x30000000};
+constexpr DllBaseRange kHighArena{0x0000020000000000ull, 0x400000000ull};
 
 DllBaseRequest Curated(u64 size, u64 preferred, bool dynamic = true, bool pe32 = false)
 {
@@ -77,6 +80,11 @@ void ExpectValid(const DllBaseRequest& req, const std::vector<DllBaseRange>& tak
     EXPECT_EQ((pick.base - req.preferred_base) & 0xFFF, u64{0});
     EXPECT_TRUE(pick.base < limit && req.image_size <= limit - pick.base);
     EXPECT_FALSE(Overlaps(pick.base, req.image_size, kSubsystemBlock));
+    if (req.dynamic_base)
+    {
+        EXPECT_FALSE(Overlaps(pick.base, req.image_size, kLowArenas));
+        EXPECT_FALSE(Overlaps(pick.base, req.image_size, kHighArena));
+    }
     for (const DllBaseRange& r : taken)
         EXPECT_FALSE(Overlaps(pick.base, req.image_size, r));
 }
@@ -91,6 +99,115 @@ void WindowFullyTaken()
         Rng rng{seed};
         ExpectValid(req, taken, Pick(req, taken, rng));
     }
+}
+
+// A crowded roll window must not send the image far away: the fallback stays in
+// the near window while that has room.
+void FallbackStaysNear()
+{
+    const std::vector<DllBaseRange> low = {{0x10530000, 0x100000 + 0x3000}};
+    const std::vector<DllBaseRange> high = {{0x180000000ull, 0x100000 + 0x3000}};
+    for (u64 seed = 0; seed < 64; ++seed)
+    {
+        Rng rng{seed};
+        const DllBasePick low_pick = Pick(Curated(0x3000, 0x10530000), low, rng);
+        EXPECT_TRUE(low_pick.found && low_pick.base < 0x20000000);
+        const DllBasePick high_pick = Pick(Curated(0x3000, 0x180000000ull), high, rng);
+        EXPECT_TRUE(high_pick.found && high_pick.base < 0x190000000ull);
+    }
+}
+
+// The only free near slot is just above the roll window: a scan that starts
+// past it has to wrap around to find it.
+void FallbackWraps()
+{
+    constexpr u64 preferred = 0x10530000;
+    constexpr u64 hole = preferred + 0x200000;
+    const std::vector<DllBaseRange> taken = {{preferred, hole - preferred},
+                                             {hole + 0x3000, 0x20000000 - hole - 0x3000}};
+    for (const bool pe32 : {false, true})
+    {
+        for (u64 seed = 0; seed < 64; ++seed)
+        {
+            Rng rng{seed};
+            const DllBasePick pick = Pick(Curated(0x3000, preferred, true, pe32), taken, rng);
+            EXPECT_TRUE(pick.found);
+            EXPECT_EQ(pick.base, hole);
+        }
+    }
+}
+
+// With no room left below a mapping arena, the image goes past the arena.
+void SkipsTheMappingArenas()
+{
+    const std::vector<DllBaseRange> low_full = {{0x10530000, 0x20000000 - 0x10530000}};
+    const std::vector<DllBaseRange> high_full = {{0x1FFFFFF0000ull, 0x10000}};
+    for (u64 seed = 0; seed < 64; ++seed)
+    {
+        Rng rng{seed};
+        for (const bool pe32 : {false, true})
+        {
+            const auto req = Curated(0x3000, 0x10530000, true, pe32);
+            const DllBasePick pick = Pick(req, low_full, rng);
+            ExpectValid(req, low_full, pick);
+            EXPECT_TRUE(pick.base >= 0x80000000ull);
+        }
+        const auto req = Curated(0x3000, 0x1FFFFFF0000ull);
+        const DllBasePick pick = Pick(req, high_full, rng);
+        ExpectValid(req, high_full, pick);
+        EXPECT_TRUE(pick.base >= 0x20400000000ull);
+    }
+}
+
+// Nearly full PE32 layouts with at most two holes, checked against a slot by
+// slot reference: a base is found whenever a free 64 KiB slot exists.
+void CrowdedLayoutsAgainstReference()
+{
+    constexpr u64 preferred = 0xEFF00000; // near window, then 1 MiB above it
+    constexpr u64 top = 0x100000000ull;
+    u64 found = 0;
+    u64 none = 0;
+    for (u64 seed = 0; seed < 600; ++seed)
+    {
+        Rng rng{seed * 31 + 11};
+        const u64 size = ((rng() % 16) + 1) * 0x1000;
+        std::set<u64> pages; // free pages
+        for (u64 holes = rng() % 3; holes > 0; --holes)
+        {
+            const u64 first = preferred + (rng() % ((top - preferred) / 0x1000)) * 0x1000;
+            const u64 len = ((rng() % 48) + 1) * 0x1000;
+            for (u64 va = first; va < first + len && va < top; va += 0x1000)
+                pages.insert(va);
+        }
+        std::vector<DllBaseRange> taken;
+        u64 from = preferred;
+        for (const u64 va : pages)
+        {
+            if (va > from)
+                taken.push_back({from, va - from});
+            from = va + 0x1000;
+        }
+        if (from < top)
+            taken.push_back({from, top - from});
+
+        bool exists = false;
+        for (u64 base = preferred; !exists && base + size <= top; base += 0x10000)
+        {
+            exists = true;
+            for (const DllBaseRange& r : taken)
+                exists = exists && !Overlaps(base, size, r);
+        }
+
+        const auto req = Curated(size, preferred, true, true);
+        const DllBasePick pick = Pick(req, taken, rng);
+        EXPECT_TRUE(pick.found || !exists);
+        if (pick.found)
+            ExpectValid(req, taken, pick);
+        ++(pick.found ? found : none);
+        if (duetos_host_test::failure_count() != 0)
+            return;
+    }
+    EXPECT_TRUE(found > 100 && none > 100); // both outcomes were exercised
 }
 
 void NothingFree()
@@ -200,6 +317,10 @@ void BothPathsKeepEntropy()
 int main()
 {
     WindowFullyTaken();
+    FallbackStaysNear();
+    FallbackWraps();
+    SkipsTheMappingArenas();
+    CrowdedLayoutsAgainstReference();
     NothingFree();
     Pe32StaysBelow4GiB();
     NoDynamicBase();
