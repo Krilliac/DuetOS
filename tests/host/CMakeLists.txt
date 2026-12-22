@@ -11603,6 +11603,22 @@ add_host_test(hid_keyboard_nav_keys)
 target_compile_definitions(test_hid_keyboard_nav_keys PRIVATE DUETOS_HOST_TEST=1 DUETOS_HOSTED_TEST=1)
 target_sources(test_hid_keyboard_nav_keys PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/input/hid_keyboard.cpp")
 
+# MouseReaderTask's own steps from a packet to the apps (tests/host/mouse_reader_steps.h).
+function(mouse_reader_steps target)
+    fuvm_extract_span(${target} core/boot_tasks.cpp
+        "        // Apply primary/secondary button swap if enabled." "// a mouse press voids banked foreground grants"
+        ${target}_steps/mrs_mask)
+    fuvm_extract_span(${target} core/boot_tasks.cpp
+        "        if (press_edge && menu_handled && !composed_this_iter)"
+        "hit != duetos::drivers::video::kWindowInvalid)\n            {"
+        ${target}_steps/mrs_window)
+    fuvm_extract_span(${target} core/boot_tasks.cpp
+        "            if (!apps_served && !line_arbiter.apps.NeedsCancel(p.source))" "\n            }\n"
+        ${target}_steps/mrs_route)
+    target_include_directories(test_${target} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/${target}_steps")
+endfunction()
+mouse_reader_steps(browser_address_bar)
+
 # The "Save download" dialog opens when a server's answer lands: what was meant for the page does not answer it.
 add_host_test(browser_download_dialog)
 target_compile_definitions(test_browser_download_dialog PRIVATE DUETOS_HOST_TEST=1)
@@ -11624,11 +11640,9 @@ fuvm_extract_span(browser_download_dialog apps/browser.cpp
     "struct PendingDownload\n{" "constinit char g_pending_dl_body[128] = {};" bdd_pending)
 host_kernel_function(browser_download_dialog apps/browser.cpp "void OnDownloadConfirm" bdd_on_confirm)
 host_kernel_function(browser_download_dialog apps/browser.cpp "bool QueueDownloadConfirm" bdd_queue_confirm)
+mouse_reader_steps(browser_download_dialog)
 
 # A press a dialog, a menu or a drag took is not a press of the app behind it (real MouseReaderTask steps).
 add_host_test(pointer_withheld_press)
 target_compile_definitions(test_pointer_withheld_press PRIVATE DUETOS_HOST_TEST=1)
-fuvm_extract_span(pointer_withheld_press core/boot_tasks.cpp
-    "        // Apply primary/secondary button swap if enabled." "        prev_left = left_down;" pwp_mask)
-fuvm_extract_span(pointer_withheld_press core/boot_tasks.cpp
-    "            if (!apps_served && !line_arbiter.apps.NeedsCancel(p.source))" "\n            }\n" pwp_route)
+mouse_reader_steps(pointer_withheld_press)

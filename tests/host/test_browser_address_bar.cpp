@@ -13,6 +13,8 @@
 // (R4-2), and Stop against a new tab that waits (SV3-2). Fifth review: a landed
 // page and the lists show what Mark and Remove did (R5-1), and the presses of a
 // double-click, in the order the desktop delivers them, act on one thing (R5-2).
+// Sixth review: the same when its first press answered a dialog or a menu in
+// front of the browser (R6-1).
 
 #include "apps/browser/dock_surface.h"
 #include "apps/browser/key_route.h"
@@ -237,6 +239,8 @@ duetos::u64 TimerTicks()
     return g_now;
 }
 } // namespace duetos::arch
+
+#include "mouse_reader_steps.h"
 
 namespace duetos::apps::browser
 {
@@ -817,9 +821,8 @@ void Press(u32 cx, u32 cy)
 // The desktop's native-window click path (boot_tasks.cpp): the second press at
 // the same pixel goes to BrowserOnDoubleClick first and to the mouse handler
 // after it.
-void Click(u32 cx, u32 cy)
+void DeliverPress(u32 cx, u32 cy)
 {
-    g_now += 10;
     if (g_clickPending && g_clickX == cx && g_clickY == cy && g_now - g_clickTick <= 50)
     {
         (void)BrowserOnDoubleClick(cx, cy);
@@ -833,6 +836,12 @@ void Click(u32 cx, u32 cy)
         g_clickTick = g_now;
     }
     Press(cx, cy);
+}
+
+void Click(u32 cx, u32 cy)
+{
+    g_now += 10;
+    DeliverPress(cx, cy);
 }
 
 // The next press belongs to no earlier one.
@@ -2255,6 +2264,68 @@ void TestALandingUnderThePointerIsNotClicked()
     EXPECT_STREQ(g_lastFetch.c_str(), kPageB);
 }
 
+// R6-1: a dialog or a menu lies over the browser and a double-click answers it.
+// The desktop's mouse reader stands between the presses and the browser.
+void TestADoubleClickOnADialogInFrontOpensNothing()
+{
+    const u32 row_y = kTabStripH + kToolbarH + kListTitleH + 3;
+    enum class Behind
+    {
+        Page,
+        StartPage,
+        List
+    };
+    for (const Behind behind : {Behind::Page, Behind::StartPage, Behind::List})
+    {
+        ResetBrowser();
+        if (behind != Behind::StartPage)
+            Load(kPageA);
+        if (behind == Behind::List)
+        {
+            StrCopyCap(g_state.bookmarks[0], kUrlCap, kPageB);
+            g_state.bookmark_count = 1;
+            EXPECT_TRUE(BrowserFeedChar('l'));
+        }
+        EXPECT_EQ(ShowStartPage(), behind == Behind::StartPage);
+
+        mouse_reader::Reader r;
+        bool up = true; // the dialog; any press answers it
+        r.in_front = [&]
+        {
+            const bool was = up;
+            up = false;
+            return was;
+        };
+        bool was_down = false;
+        r.apps = [&](u8 raw, u8)
+        {
+            const bool down = (raw & duetos::drivers::input::kMouseButtonLeft) != 0;
+            if (down && !was_down)
+                DeliverPress(r.cx, r.cy);
+            was_down = down;
+        };
+        g_pagePresses = 0;
+        const u32 starts = g_fetchStarts;
+        Pause();
+        for (u32 i = 0; i < 4; ++i)
+        {
+            g_now += 10;
+            r.Click(20, row_y);
+        }
+        EXPECT_FALSE(up);
+        EXPECT_EQ(g_pagePresses, 0u);
+        EXPECT_EQ(g_fetchStarts, starts);
+
+        // The next one is meant for what is there now.
+        Pause();
+        r.Click(20, row_y);
+        EXPECT_EQ(g_pagePresses, 1u);
+        g_now += 10;
+        r.Click(20, row_y);
+        EXPECT_EQ(g_fetchStarts, starts + (behind == Behind::List ? 1u : 0u));
+    }
+}
+
 // A press on a window that lies over the browser is that window's.
 void TestAPressOnAWindowInFrontIsNotTheBrowsers()
 {
@@ -2348,6 +2419,7 @@ int main()
     TestTheArmDialogTakesOnlyPressesAimedAtIt();
     TestALandingUnderThePointerIsNotClicked();
     TestAPressOnAWindowInFrontIsNotTheBrowsers();
+    TestADoubleClickOnADialogInFrontOpensNothing();
     TestStopTakesBackAWaitingNewTab();
     g_pages.Clear();
     return ::duetos_host_test::finish_main("browser_address_bar");

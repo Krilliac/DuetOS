@@ -77,6 +77,10 @@ u32 WindowDoubleClickTicks()
 {
     return g_double_click_ticks;
 }
+u32 WindowTopmostAt(u32, u32)
+{
+    return 1; // the browser fills the screen
+}
 
 namespace
 {
@@ -153,6 +157,8 @@ bool SaveDownloadAs(const u8*, u32, const char*, const char*)
 #include "bdd_queue_confirm.inc"
 } // namespace
 } // namespace duetos::apps::browser
+
+#include "mouse_reader_steps.h"
 
 namespace
 {
@@ -308,6 +314,35 @@ void TestOtherDialogsAnswerAtOnce()
     Key(input::kKeyEnter);
     EXPECT_EQ(g_answers, 3u);
 }
+
+// R6-1: Save and Cancel, double-clicked. The press that answers the dialog
+// takes it away; the page behind it does not get the one that follows.
+void TestADoubleClickOnTheDialogStaysWithIt()
+{
+    const video::DialogRect buttons[] = {video::DialogComputeLayout(1024, 768).ok_btn,
+                                         video::DialogComputeLayout(1024, 768).cancel_btn};
+    for (const video::DialogRect& b : buttons)
+    {
+        Lands();
+        mouse_reader::Reader r;
+        r.in_front = [&] { return video::DialogIsActive() && video::DialogOnPress(r.cx, r.cy); };
+        u32 behind = 0;
+        r.apps = [&](u8 raw, u8) { behind += (raw & input::kMouseButtonLeft) != 0 ? 1u : 0u; };
+        g_now += 400;
+        r.Click(b.x + 5, b.y + 5);
+        (void)video::DialogDrainResolved();
+        EXPECT_FALSE(video::DialogIsActive());
+        g_now += 15;
+        r.Click(b.x + 5, b.y + 5);
+        g_now += 15;
+        r.Click(b.x + 6, b.y + 3);
+        EXPECT_EQ(behind, 0u);
+        g_now += 60;
+        r.Click(b.x + 5, b.y + 5);
+        EXPECT_EQ(behind, 1u);
+        EXPECT_EQ(g_saved, &b == &buttons[0] ? 1u : 0u);
+    }
+}
 } // namespace
 
 int main()
@@ -317,5 +352,6 @@ int main()
     TestThePauseIsAtLeastADoubleClick();
     TestEscapeAlwaysLeaves();
     TestOtherDialogsAnswerAtOnce();
+    TestADoubleClickOnTheDialogStaysWithIt();
     return ::duetos_host_test::finish_main("test_browser_download_dialog");
 }
