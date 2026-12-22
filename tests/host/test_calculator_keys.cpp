@@ -102,6 +102,23 @@ void TestOperandTooLargeForTheCalculator()
     Check(sums);
 }
 
+// The memory keys and the sign key read the same entry. One the calculator
+// cannot hold is an error for them too, and the memory keeps its value: C
+// clears the error, not the memory, so MR then recalls what was there before.
+void TestMemoryKeysOnAnOperandTooLarge()
+{
+    const Sum sums[] = {
+        {"store_of_sixteen_nines_is_err", "9999999999999999s", "ERR"},
+        {"m_plus_of_sixteen_nines_is_err", "9999999999999999a", "ERR"},
+        {"m_minus_of_sixteen_nines_is_err", "9999999999999999b", "ERR"},
+        {"negated_sixteen_nines_is_err", "9999999999999999n", "ERR"},
+        {"memory_is_still_5_after_store_of_sixteen_nines", "5sC9999999999999999sCm", "5"},
+        {"memory_is_still_5_after_m_plus_of_sixteen_nines", "5sC9999999999999999aCm", "5"},
+        {"memory_is_still_5_after_m_minus_of_sixteen_nines", "5sC9999999999999999bCm", "5"},
+    };
+    Check(sums);
+}
+
 // The HEX / BIN / OCT band under the display reads the same integer; for an
 // entry the calculator cannot hold it has to be told, or it shows 0x0.
 template <class Flag> void ExpectIntegerReadReportsOverflow(Flag* overflow)
@@ -224,6 +241,7 @@ int main()
 {
     TestProductsAndQuotients();
     TestOperandTooLargeForTheCalculator();
+    TestMemoryKeysOnAnOperandTooLarge();
     bool overflow = false;
     ExpectIntegerReadReportsOverflow(&overflow);
     TestSignedLimits();
