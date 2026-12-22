@@ -569,6 +569,29 @@ void GrowCloseToFourGiB()
     ExpectOneRun(v, 0xFFFFFFFFu);
     EXPECT_EQ(g_disk.bad_transfers, 0u);
 }
+
+// With 512-byte clusters the run cap is only 8 MiB: a longer file is several
+// runs on the way in, on the way out and when it is overwritten in place.
+void RunsLongerThanTheCap()
+{
+    fat32_sparse::ResetDisk(64u * 2048u);
+    REQUIRE(Fat32Format(0, g_disk.sectors));
+    PatchSectorsPerCluster(1);
+    const Volume* v = Mount();
+    REQUIRE(v != nullptr);
+    for (std::size_t n : {std::size_t{16384u * 512u}, std::size_t{16384u * 512u + 1u}, std::size_t{40000u * 512u + 7u}})
+    {
+        const std::vector<u8> first = Pattern(n, 11);
+        const std::vector<u8> second = Pattern(n, 12);
+        EXPECT_EQ(Fat32CreateAtPath(v, "RUNS.BIN", first.data(), n), static_cast<i64>(n));
+        EXPECT_TRUE(RawFile("RUNS.BIN") == first);
+        EXPECT_EQ(Fat32WriteAtPath(v, "RUNS.BIN", 0, second.data(), n), static_cast<i64>(n));
+        EXPECT_TRUE(RawFile("RUNS.BIN") == second);
+        EXPECT_TRUE(DriverFile(v, "RUNS.BIN") == second);
+        EXPECT_TRUE(Fat32DeleteAtPath(v, "RUNS.BIN"));
+    }
+    EXPECT_EQ(g_disk.bad_transfers, 0u);
+}
 } // namespace
 
 int main(int argc, char** argv)
@@ -588,5 +611,6 @@ int main(int argc, char** argv)
         FullVolumeSaysNoSpace(spc);
     FormatAcceptsOnlyWhatMounts();
     GrowCloseToFourGiB();
+    RunsLongerThanTheCap();
     return ::duetos_host_test::finish_main("fat32_large_clusters");
 }
