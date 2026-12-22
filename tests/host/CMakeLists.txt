@@ -11970,6 +11970,15 @@ set_property(
     APPEND PROPERTY LINK_DEPENDS "${DUETOS_EXFAT_HOST_STATICLIB}"
 )
 
+# The DuetFS block-handle backend: runs of blocks, their bounds and cache_id.
+add_host_test(duetfs_block_runs)
+target_compile_definitions(test_duetfs_block_runs PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_duetfs_block_runs
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/duetfs_block_dev.cpp"
+)
+
 # b1-exfat-duetfs: laying another filesystem over a block device makes DuetFS
 # forget the mount state it keeps.
 add_host_test(duetfs_foreign_format)
