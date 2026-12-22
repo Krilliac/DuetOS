@@ -366,11 +366,28 @@ void ApplySelectedResolutionMode()
         return;
     }
     // Stash the live geometry so a lapsed confirm reverts to it, THEN switch.
-    g_prev_w = fb.width;
-    g_prev_h = fb.height;
+    // Not when a confirm is already pending: the mode on screen is then one
+    // nobody confirmed, and the way back stays the mode before it.
+    if (!g_pending)
+    {
+        g_prev_w = fb.width;
+        g_prev_h = fb.height;
+    }
+    // The windows as they are now come back with the mode (widget.h).
+    duetos::drivers::video::DesktopLayoutHoldBegin();
     // Switches and re-lays the windows out (widget.h).
     const DisplaySetModeResult mode_res = duetos::drivers::video::DesktopSetResolution(m.width, m.height, nullptr);
-    if (mode_res == DisplaySetModeResult::kApplied || mode_res == DisplaySetModeResult::kAppliedDegradedMirrors)
+    const bool applied =
+        mode_res == DisplaySetModeResult::kApplied || mode_res == DisplaySetModeResult::kAppliedDegradedMirrors;
+    if (applied && m.width == g_prev_w && m.height == g_prev_h)
+    {
+        // Applied by hand, during a trial, the mode the trial began on:
+        // nothing is left to confirm.
+        g_pending = false;
+        duetos::drivers::video::DesktopLayoutHoldDrop();
+        duetos::drivers::video::NotifyShow("resolution reverted");
+    }
+    else if (applied)
     {
         g_pending = true;
         g_revert_deadline_ticks = ::duetos::arch::TimerTicks() + kRevertSeconds * ::duetos::arch::kTickFrequencyHz;
@@ -380,6 +397,8 @@ void ApplySelectedResolutionMode()
     }
     else
     {
+        if (!g_pending)
+            duetos::drivers::video::DesktopLayoutHoldDrop();
         duetos::drivers::video::NotifyShow("resolution change failed");
     }
 }
@@ -392,6 +411,8 @@ void KeepPendingResolutionMode()
     if (!g_pending)
         return;
     g_pending = false;
+    // The layout on screen is the user's now; nothing is given back later.
+    duetos::drivers::video::DesktopLayoutHoldDrop();
     g_sel = DisplayCurrentModeIndex();
     if (g_sel >= DisplayModeCount())
         g_sel = 0;
@@ -2198,6 +2219,9 @@ bool SettingsDisplayRevertTick()
     bool revert_changed = false;
     const DisplaySetModeResult revert_res =
         duetos::drivers::video::DesktopSetResolution(g_prev_w, g_prev_h, &revert_changed);
+    // The relayout gave the windows back and ended the hold. If the switch
+    // did not get there, the trial layout is what stays on screen.
+    duetos::drivers::video::DesktopLayoutHoldDrop();
     geometry_changed = revert_changed || geometry_changed;
     if (revert_res == DisplaySetModeResult::kApplied || revert_res == DisplaySetModeResult::kAppliedDegradedMirrors)
     {

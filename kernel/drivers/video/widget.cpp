@@ -6293,6 +6293,46 @@ void DesktopApplyBspTiling()
 namespace
 {
 
+// A resolution on trial (widget.h DesktopLayoutHoldBegin): every window as
+// it was before, by window slot, and the geometry that layout belongs to.
+// Under CompositorLock, except the flag, which the session autosave reads
+// without it.
+constinit WindowTrialHold g_layout_hold[kMaxWindows] = {};
+constinit u32 g_layout_hold_fb_w = 0;
+constinit u32 g_layout_hold_fb_h = 0;
+constinit u8 g_layout_hold_active = 0;
+
+WindowLayout WindowLayoutOf(const RegisteredWindow& w)
+{
+    const bool placed = w.maximized || w.snapped;
+    return WindowLayout{
+        w.maximized ? WindowPlacement::Maximized : (w.snapped ? WindowPlacement::Snapped : WindowPlacement::Normal),
+        SnapRect{w.chrome.x, w.chrome.y, w.chrome.w, w.chrome.h},
+        (placed && w.saved_w != 0u && w.saved_h != 0u) ? SnapRect{w.saved_x, w.saved_y, w.saved_w, w.saved_h}
+                                                        : SnapRect{0u, 0u, 0u, 0u}};
+}
+
+// Rectangles only: a layout is given back to a window whose placement
+// (maximized, snapped) did not change meanwhile.
+void WindowLayoutPut(RegisteredWindow& w, const WindowLayout& layout)
+{
+    if (!SnapRectEquals(SnapRect{w.chrome.x, w.chrome.y, w.chrome.w, w.chrome.h}, layout.rect))
+    {
+        w.chrome.x = layout.rect.x;
+        w.chrome.y = layout.rect.y;
+        w.chrome.w = layout.rect.w;
+        w.chrome.h = layout.rect.h;
+        w.dirty = true;
+    }
+    if (layout.restore.w != 0u)
+    {
+        w.saved_x = layout.restore.x;
+        w.saved_y = layout.restore.y;
+        w.saved_w = layout.restore.w;
+        w.saved_h = layout.restore.h;
+    }
+}
+
 // DesktopRelayoutAfterModeChange for a `fb_w` x `fb_h` screen. The size is
 // a parameter so the boot self-test can run the whole relayout on a boot
 // that has no framebuffer (the CI smoke).
@@ -6306,6 +6346,10 @@ void RelayoutDesktopForGeometry(u32 fb_w, u32 fb_h, u32 old_fb_w, u32 old_fb_h)
     const SnapRect new_wa = WorkAreaRectFor(fb_w, fb_h);
     const SnapRect old_wa =
         (old_fb_w != 0u && old_fb_h != 0u) ? WorkAreaRectFor(old_fb_w, old_fb_h) : SnapRect{0u, 0u, 0u, 0u};
+    // A resolution on trial: on the way back to the screen it began on, the
+    // windows get their old places instead of a second one-way fit.
+    const bool hold_active = DesktopLayoutHoldActive();
+    const bool back_home = hold_active && fb_w == g_layout_hold_fb_w && fb_h == g_layout_hold_fb_h;
 
     for (u32 h = 0u; h < kMaxWindows; ++h)
     {
@@ -6325,6 +6369,7 @@ void RelayoutDesktopForGeometry(u32 fb_w, u32 fb_h, u32 old_fb_w, u32 old_fb_h)
             }
         }
 
+        const WindowLayout was = WindowLayoutOf(w);
         const WindowPlacement placement =
             w.maximized ? WindowPlacement::Maximized : (w.snapped ? WindowPlacement::Snapped : WindowPlacement::Normal);
         const SnapRect cur{w.chrome.x, w.chrome.y, w.chrome.w, w.chrome.h};
@@ -6348,6 +6393,22 @@ void RelayoutDesktopForGeometry(u32 fb_w, u32 fb_h, u32 old_fb_w, u32 old_fb_h)
             w.saved_w = saved.w;
             w.saved_h = saved.h;
         }
+        if (hold_active)
+        {
+            WindowLayout before{};
+            if (!back_home)
+            {
+                WindowTrialHoldNote(g_layout_hold[h], w.generation, was, WindowLayoutOf(w));
+            }
+            else if (WindowTrialHoldGiveBack(g_layout_hold[h], w.generation, was, &before))
+            {
+                WindowLayoutPut(w, before);
+            }
+        }
+    }
+    if (back_home)
+    {
+        DesktopLayoutHoldDrop();
     }
     if (g_bsp_mgr.IsAutoBspEnabled())
     {
@@ -6366,6 +6427,47 @@ void RelayoutDesktopForGeometry(u32 fb_w, u32 fb_h, u32 old_fb_w, u32 old_fb_h)
 }
 
 } // namespace
+
+void DesktopLayoutHoldBegin()
+{
+    if (DesktopLayoutHoldActive() || !FramebufferAvailable())
+    {
+        return;
+    }
+    const auto info = FramebufferGet();
+    g_layout_hold_fb_w = info.width;
+    g_layout_hold_fb_h = info.height;
+    for (u32 h = 0u; h < kMaxWindows; ++h)
+    {
+        RegisteredWindow& w = g_windows[h];
+        g_layout_hold[h] = WindowTrialHold{};
+        if (!w.alive)
+        {
+            continue;
+        }
+        // The relayout lands a running tween before it looks at the window;
+        // the hold must remember the same rectangle.
+        for (u32 step = 0u; step < 256u && w.anim_active; ++step)
+        {
+            if (!WindowAnimateStepOne(w))
+            {
+                break;
+            }
+        }
+        WindowTrialHoldTake(g_layout_hold[h], w.generation, WindowLayoutOf(w));
+    }
+    __atomic_store_n(&g_layout_hold_active, static_cast<u8>(1), __ATOMIC_RELEASE);
+}
+
+void DesktopLayoutHoldDrop()
+{
+    __atomic_store_n(&g_layout_hold_active, static_cast<u8>(0), __ATOMIC_RELEASE);
+}
+
+bool DesktopLayoutHoldActive()
+{
+    return __atomic_load_n(&g_layout_hold_active, __ATOMIC_ACQUIRE) != 0;
+}
 
 void DesktopRelayoutAfterModeChange(u32 old_fb_w, u32 old_fb_h)
 {

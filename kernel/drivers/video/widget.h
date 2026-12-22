@@ -1476,6 +1476,24 @@ gpu::DisplaySetModeResult DesktopSetResolution(u32 width, u32 height, bool* out_
 /// outside a compose pass. No allocation.
 void DesktopRelayoutAfterModeChange(u32 old_fb_w, u32 old_fb_h);
 
+/// A resolution is about to go on trial (Settings > Display: 10 s to confirm,
+/// then the old mode comes back). Remembers every window's rectangle and
+/// restore bounds for the live geometry. While the hold is active:
+///   - a relayout that lands back on that geometry gives each window its old
+///     place instead of fitting it a second time (the fit is one way: a
+///     window moved onto a smaller screen would stay there), unless the
+///     window was moved, resized, maximized or restored since the last
+///     relayout, in which case its new place stands; the hold then ends;
+///   - the session autosave does not write window rectangles
+///     (`DesktopLayoutHoldActive`).
+/// A second call while a hold is active keeps the first layout. `Drop` ends
+/// the hold and restores nothing (Keep, or a return that failed). Caller
+/// holds CompositorLock, outside a compose pass (running tweens are landed).
+/// No allocation. `DesktopLayoutHoldActive` may be called without the lock.
+void DesktopLayoutHoldBegin();
+void DesktopLayoutHoldDrop();
+bool DesktopLayoutHoldActive();
+
 /// Boot self-test of the relayout wiring: a normal window with a running
 /// tween, a maximized and a snapped scratch window laid out for a screen
 /// twice the size, then the relayout. Emits `[desktop-relayout-selftest]

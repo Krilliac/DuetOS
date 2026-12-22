@@ -243,6 +243,12 @@ u32 g_context = 0;
 u32 g_window_identity = 0;
 MenuCancelFn g_cancel_notify = nullptr;
 
+// widget.cpp's layout hold.
+WindowTrialHold g_layout_hold[kMaxWindows] = {};
+u32 g_layout_hold_fb_w = 0;
+u32 g_layout_hold_fb_h = 0;
+u8 g_layout_hold_active = 0;
+
 bool WindowAnimateStepOne(RegisteredWindow&)
 {
     return false;
@@ -337,10 +343,15 @@ void MenuOpen(const MenuItem* items, u32 count, u32, u32, u32 context)
 #include "dtr_menu_context.inc"
 #include "dtr_menu_is_open.inc"
 
+#include "dtr_layout_hold_active.inc"
+#include "dtr_layout_hold_drop.inc"
 namespace
 {
+#include "dtr_window_layout_of.inc"
+#include "dtr_window_layout_put.inc"
 #include "dtr_relayout_for_geometry.inc"
 } // namespace
+#include "dtr_layout_hold_begin.inc"
 #include "dtr_relayout_after_mode_change.inc"
 #include "dtr_desktop_set_resolution.inc"
 } // namespace duetos::drivers::video
@@ -625,6 +636,7 @@ void ResetAll()
     win32::g_tp_result = 0;
     g_condvar_signals = 0;
     st::ResetSettings();
+    video::DesktopLayoutHoldDrop();
 }
 
 void Advance(u64 ticks)

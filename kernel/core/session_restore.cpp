@@ -1237,10 +1237,19 @@ void SessionRestoreSave()
     {
         return;
     }
+    // A resolution on trial has moved the windows for a screen the user has
+    // not confirmed. Nothing is written until it is kept or taken back
+    // (widget.h DesktopLayoutHoldBegin); the next save after that carries
+    // whatever else changed meanwhile. Asked again after the format, which
+    // reads the windows without the compositor lock.
+    if (drivers::video::DesktopLayoutHoldActive())
+    {
+        return;
+    }
     char buf[kPayloadCap];
     u64 len = 0;
     FormatPayload(buf, kPayloadCap, &len);
-    if (len == 0)
+    if (len == 0 || drivers::video::DesktopLayoutHoldActive())
     {
         return;
     }
