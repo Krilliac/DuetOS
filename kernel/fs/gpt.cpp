@@ -1,4 +1,5 @@
 #include "fs/gpt.h"
+#include "fs/mbr_parse.h"
 
 #include "arch/x86_64/serial.h"
 #include "core/panic.h"
@@ -120,6 +121,55 @@ void RetirePriorDiskRecords(u32 block_handle)
     }
 }
 
+// --- MBR disks ------------------------------------------------------------
+//
+// A disk without a GPT but with an MBR partition table gets partition views
+// too, read-only. They are kept apart from g_disks: its users (installer,
+// crash dump, system volume, lsgpt) must see GPT disks only. Same caller
+// serialisation as GptProbe.
+
+struct MbrDiskViews
+{
+    u32 block_handle;
+    u32 block_generation; // 0 = slot free
+    u32 view_count;
+    u32 view_handles[mbr::kMbrMaxPartitions];
+    u32 view_generations[mbr::kMbrMaxPartitions];
+};
+
+constinit MbrDiskViews g_mbr_disks[kMaxDisks] = {};
+// "<parent>pN" for each view; the block layer keeps the pointer.
+constinit char g_mbr_part_names[kMaxDisks][mbr::kMbrMaxPartitions][20] = {};
+
+// Unregister the views of `block_handle`'s MBR table (the disk got a GPT).
+void RetireMbrViews(u32 block_handle)
+{
+    for (MbrDiskViews& d : g_mbr_disks)
+    {
+        if (d.block_generation == 0u || d.block_handle != block_handle)
+            continue;
+        for (u32 i = 0; i < d.view_count; ++i)
+        {
+            if (d.view_generations[i] != 0u)
+                (void)drivers::storage::BlockDeviceUnregisterForGeneration(d.view_handles[i], d.view_generations[i]);
+        }
+        d = MbrDiskViews{};
+    }
+}
+
+// Write "<parent>p<number>" (number 1..99) into `out`.
+void FormatPartitionName(const char* parent, u32 number, char (&out)[20])
+{
+    u32 w = 0;
+    for (u32 c = 0; parent[c] != 0 && w < sizeof(out) - 4; ++c)
+        out[w++] = parent[c];
+    out[w++] = 'p';
+    if (number >= 10)
+        out[w++] = static_cast<char>('0' + number / 10);
+    out[w++] = static_cast<char>('0' + number % 10);
+    out[w] = 0;
+}
+
 bool IsZeroGuid(const u8* guid)
 {
     for (u32 i = 0; i < kGuidBytes; ++i)
@@ -160,6 +210,66 @@ bool ReadSectorsForGeneration(u32 handle, u32 expected_generation, u32 sector_si
         cur_buf += u64(n) * sector_size;
     }
     return true;
+}
+
+// True when an entry of the table at LBA 0 is a protective-GPT one (0xEE).
+bool HasProtectiveEntry(const u8* sector)
+{
+    for (u32 i = 0; i < 4; ++i)
+    {
+        if (mbr::MbrEntryAt(sector, i).type == 0xEE)
+            return true;
+    }
+    return false;
+}
+
+// `sector` holds LBA 0 of a disk that is not a GPT disk and is reused as the
+// read buffer. Registers one read-only view per partition of its MBR table, once
+// per block generation. Does nothing for a disk without a usable table.
+void RegisterMbrViews(u32 block_handle, u32 generation, u32 sector_size, u64 sector_count, u8* sector)
+{
+    // A partition's own boot sector is not a table, whatever it looks like.
+    if (HasProtectiveEntry(sector) || drivers::storage::BlockDeviceIsPartition(block_handle))
+        return;
+    MbrDiskViews* slot = nullptr;
+    for (MbrDiskViews& d : g_mbr_disks)
+    {
+        const bool live =
+            d.block_generation != 0u && drivers::storage::BlockDeviceGeneration(d.block_handle) == d.block_generation;
+        if (live && d.block_handle == block_handle)
+            return; // registered by an earlier pass
+        if (!live && slot == nullptr)
+            slot = &d;
+    }
+    mbr::MbrPartition parts[mbr::kMbrMaxPartitions]{};
+    u32 count = 0;
+    auto read_sector = [&](u64 lba) -> const u8*
+    { return ReadSectorsForGeneration(block_handle, generation, sector_size, lba, 1, sector) ? sector : nullptr; };
+    if (!mbr::MbrParse(sector, sector_count, read_sector, parts, &count))
+        return;
+    if (slot == nullptr)
+    {
+        core::Log(core::LogLevel::Warn, "fs/gpt", "MBR disk registry full");
+        return;
+    }
+    // A stale slot's views went away with their disk, so its names are free.
+    *slot = MbrDiskViews{};
+    slot->block_handle = block_handle;
+    slot->block_generation = generation;
+    slot->view_count = count;
+    const char* parent_name = drivers::storage::BlockDeviceName(block_handle);
+    for (u32 i = 0; i < count; ++i)
+    {
+        char(&name)[20] = g_mbr_part_names[slot - g_mbr_disks][i];
+        FormatPartitionName(parent_name, parts[i].number, name);
+        slot->view_handles[i] = drivers::storage::PartitionBlockDeviceCreateForGeneration(
+            name, block_handle, generation, parts[i].first_lba, parts[i].first_lba + parts[i].sector_count - 1,
+            &slot->view_generations[i], /*read_only=*/true);
+        if (slot->view_handles[i] == drivers::storage::kBlockHandleInvalid)
+            core::LogWithValue(core::LogLevel::Error, "fs/gpt", "MBR partition register failed; number",
+                               parts[i].number);
+    }
+    core::LogWithValue(core::LogLevel::Info, "fs/gpt", "MBR partition table: read-only partitions", count);
 }
 
 bool ValidateProtectiveMbr(const u8* sector, u32 sector_size)
@@ -408,6 +518,7 @@ bool GptProbeImpl(u32 block_handle, bool check_gen, u32 expected_generation, u32
     }
     if (!ValidateProtectiveMbr(sector, sector_size))
     {
+        RegisterMbrViews(block_handle, generation, sector_size, sector_count, sector);
         return false;
     }
 
@@ -489,6 +600,7 @@ bool GptProbeImpl(u32 block_handle, bool check_gen, u32 expected_generation, u32
     // 4) Retire any previous records and live partition views for this handle
     // now that the new table is validated, then publish the replacement disk.
     RetirePriorDiskRecords(block_handle);
+    RetireMbrViews(block_handle);
     Disk& disk = g_disks[slot];
     ZeroBytes(reinterpret_cast<u8*>(&disk), sizeof(disk));
     disk.block_handle = block_handle;
@@ -580,20 +692,9 @@ bool GptProbeImpl(u32 block_handle, bool check_gen, u32 expected_generation, u32
     const char* parent_name = drivers::storage::BlockDeviceName(block_handle);
     for (u32 i = 0; i < found; ++i)
     {
-        char* out = g_part_names[index][i];
-        u32 w = 0;
-        for (u32 c = 0; parent_name[c] != 0 && w < sizeof(g_part_names[0][0]) - 4; ++c)
-        {
-            out[w++] = parent_name[c];
-        }
-        out[w++] = 'p';
-        // Partition numbers are 1-based and max 16 per disk, so two
-        // digits is enough. No sprintf in kernel.
-        const u32 n = i + 1;
-        if (n >= 10)
-            out[w++] = static_cast<char>('0' + n / 10);
-        out[w++] = static_cast<char>('0' + n % 10);
-        out[w] = 0;
+        // Partition numbers are 1-based and max 16 per disk.
+        char(&out)[20] = g_part_names[index][i];
+        FormatPartitionName(parent_name, i + 1, out);
 
         u32 ph_gen = 0u;
         const u32 ph = drivers::storage::PartitionBlockDeviceCreateForGeneration(

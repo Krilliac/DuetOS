@@ -1722,7 +1722,7 @@ namespace
 {
 
 u32 PartitionBlockDeviceCreateImpl(const char* name, u32 parent_handle, bool check_gen, u32 expected_parent_generation,
-                                   u64 first_lba, u64 last_lba, u32* out_child_generation)
+                                   u64 first_lba, u64 last_lba, u32* out_child_generation, bool read_only)
 {
     if (out_child_generation != nullptr)
         *out_child_generation = 0u;
@@ -1771,7 +1771,8 @@ u32 PartitionBlockDeviceCreateImpl(const char* name, u32 parent_handle, bool che
                 else
                 {
                     desc.name = name;
-                    desc.ops = (parent.ops->write != nullptr) ? &kPartitionBlockOps : &kPartitionBlockOpsRO;
+                    desc.ops =
+                        (parent.ops->write != nullptr && !read_only) ? &kPartitionBlockOps : &kPartitionBlockOpsRO;
                     desc.cookie = reinterpret_cast<void*>(static_cast<uptr>(token));
                     desc.sector_size = parent.sector_size;
                     desc.sector_count = (last_lba - first_lba) + 1;
@@ -1809,15 +1810,16 @@ u32 PartitionBlockDeviceCreateImpl(const char* name, u32 parent_handle, bool che
 } // namespace
 
 u32 PartitionBlockDeviceCreateForGeneration(const char* name, u32 parent_handle, u32 expected_parent_generation,
-                                            u64 first_lba, u64 last_lba, u32* out_child_generation)
+                                            u64 first_lba, u64 last_lba, u32* out_child_generation, bool read_only)
 {
     return PartitionBlockDeviceCreateImpl(name, parent_handle, /*check_gen=*/true, expected_parent_generation,
-                                          first_lba, last_lba, out_child_generation);
+                                          first_lba, last_lba, out_child_generation, read_only);
 }
 
 u32 PartitionBlockDeviceCreate(const char* name, u32 parent_handle, u64 first_lba, u64 last_lba)
 {
-    return PartitionBlockDeviceCreateImpl(name, parent_handle, /*check_gen=*/false, 0u, first_lba, last_lba, nullptr);
+    return PartitionBlockDeviceCreateImpl(name, parent_handle, /*check_gen=*/false, 0u, first_lba, last_lba, nullptr,
+                                          /*read_only=*/false);
 }
 
 #ifdef DUETOS_HOST_TEST
