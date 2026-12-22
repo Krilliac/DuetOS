@@ -25,6 +25,7 @@ bool LinuxIsRangeSealed(u64 pid, u64 addr, u64 len);
 #include <cstring>
 #include <map>
 #include <memory>
+#include <vector>
 
 namespace linux_mm_rig
 {
@@ -54,6 +55,7 @@ inline u64 g_steps = 0; // page-table questions and unmap calls
 inline u64 g_step_limit = 1'000'000;
 inline u64 g_allocated = 0;
 inline i64 g_charged_bytes = 0;
+inline std::vector<std::array<u64, 2>> g_file_vmas; // [lo, hi) of file mappings, no page faulted in
 inline u64 g_seal_lo = 0;
 inline u64 g_seal_hi = 0;
 
@@ -103,6 +105,7 @@ inline void Reset()
     g_proc.linux_mmap_cursor = 0x700000000000;
     g_pages.clear();
     g_frames.clear();
+    g_file_vmas.clear();
     g_steps = 0;
     g_allocated = 0;
     g_charged_bytes = 0;
@@ -178,6 +181,30 @@ u64 AddressSpaceLastFileVmaPage(const AddressSpace*, u64, u64)
 i64 AddressSpaceUnmapFileRange(AddressSpace*, u64, u64)
 {
     return 0;
+}
+bool AddressSpaceFileRangeCovers(const AddressSpace*, u64 va)
+{
+    for (const auto& vma : g_file_vmas)
+    {
+        Step();
+        if (va >= vma[0] && va < vma[1])
+            return true;
+    }
+    return false;
+}
+bool AddressSpaceProtectFileRange(AddressSpace*, u64, u64, u64, bool)
+{
+    return true;
+}
+// The cost is the kernel's: see test_mm_protect_ledger_cost.
+bool AddressSpaceProtectUserPage(AddressSpace*, u64 va, u64 flags)
+{
+    StepLedgerScan();
+    const auto it = g_pages.find(va);
+    if (it == g_pages.end() || it->second.borrowed)
+        return false;
+    it->second.pte = UserPteMergedFlagsForProtect(it->second.pte, flags) | kPagePresent;
+    return true;
 }
 u64 AddressSpaceDropFileRangePages(AddressSpace*, u64, u64)
 {
@@ -315,6 +342,14 @@ i64 MemfdUnmapRangeWithSplitReserve(core::Process*, u64, u64, i32*)
 bool MemfdRangeOverlaps(core::Process*, u64, u64)
 {
     return false;
+}
+bool MemfdRangeDeniesWrite(core::Process*, u64, u64)
+{
+    return false;
+}
+i64 MemfdProtectPage(core::Process*, u64, u64)
+{
+    return 0;
 }
 } // namespace duetos::subsystems::linux::internal
 

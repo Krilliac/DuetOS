@@ -65,6 +65,8 @@ inline u32 OfdsInUse()
 
 inline u32 g_ofd_status[65];
 inline std::atomic<bool> g_signal_pending; // a caught signal waits for the calling thread
+inline std::atomic<u64> g_refcount_reads;  // KObjectRefcount calls: the search for unreachable queues makes them
+inline void (*g_on_poll_wake)() = nullptr; // runs once at the next poll wake, that is after the payload of a send
 } // namespace linux_socket_rig
 
 namespace duetos::subsystems::linux
@@ -93,7 +95,14 @@ sync::SpinLock g_kobject_lock{};
 }
 #include "lsr_kobject_acquire.inc"
 #include "lsr_kobject_init.inc"
+#define KObjectRefcount KObjectRefcountUncounted
 #include "lsr_kobject_refcount.inc"
+#undef KObjectRefcount
+u32 KObjectRefcount(const KObject* obj)
+{
+    ++linux_socket_rig::g_refcount_reads;
+    return KObjectRefcountUncounted(obj);
+}
 #include "lsr_kobject_release.inc"
 
 // Only kfile.cpp's boot self-test calls these; no test here runs it.
@@ -262,6 +271,11 @@ inline u64 g_poll_sequence = 0;
 void LinuxPollEventWake()
 {
     __atomic_fetch_add(&g_poll_sequence, 1, __ATOMIC_RELEASE);
+    if (auto* hook = linux_socket_rig::g_on_poll_wake; hook != nullptr)
+    {
+        linux_socket_rig::g_on_poll_wake = nullptr;
+        hook();
+    }
 }
 u64 LinuxPollEventSequenceSnapshot()
 {

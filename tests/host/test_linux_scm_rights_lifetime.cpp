@@ -151,6 +151,53 @@ void TestHandOverStillWorks()
     EXPECT_EQ(LiveSockets(), 0u);
 }
 
+// One message left unread must not make the calls of every other socket pay for
+// a search through all queues.
+void TestUnrelatedSocketsDoNotSearch()
+{
+    i32 carrier[2];
+    i32 cargo[2];
+    i32 other[2];
+    EXPECT_TRUE(Pair(kStream, carrier) && Pair(kStream, cargo) && Pair(kStream, other));
+    EXPECT_EQ(SendFds(carrier[0], &cargo[1], 1), i64{1});
+    g_refcount_reads = 0;
+    char buf[4]{};
+    for (u32 i = 0; i < 50; ++i)
+    {
+        EXPECT_EQ(li::DoSendto(static_cast<u64>(other[0]), reinterpret_cast<u64>("hi"), 2, 0, 0, 0), i64{2});
+        EXPECT_EQ(li::DoRecvfrom(static_cast<u64>(other[1]), reinterpret_cast<u64>(buf), 4, 0, 0, 0), i64{2});
+    }
+    std::printf("100 calls on other sockets: %llu queued descriptors looked at\n",
+                static_cast<unsigned long long>(g_refcount_reads));
+    EXPECT_EQ(g_refcount_reads.load(), u64{0});
+    // Once the queue is read, the socket that was in it costs nothing either.
+    i32 got[4]{};
+    EXPECT_EQ(RecvFds(carrier[1], got), 1);
+    g_refcount_reads = 0;
+    EXPECT_EQ(li::DoSendto(static_cast<u64>(got[0]), reinterpret_cast<u64>("hi"), 2, 0, 0, 0), i64{2});
+    EXPECT_EQ(g_refcount_reads.load(), u64{0});
+    for (i32 fd : {carrier[0], carrier[1], cargo[0], cargo[1], other[0], other[1], got[0]})
+        Close(fd);
+    EXPECT_EQ(LiveSockets(), 0u);
+}
+
+// The last descriptor of a socket is closed while the send that queues it in
+// itself is between its payload and its descriptors: the close sees nothing in
+// flight yet, so the send has to look.
+i32 g_race[2];
+void TestCloseDuringTheSendIsCollected()
+{
+    EXPECT_TRUE(Pair(kStream, g_race));
+    g_on_poll_wake = [] { Close(g_race[1]); };
+    EXPECT_EQ(SendFds(g_race[0], &g_race[1], 1), i64{1});
+    EXPECT_TRUE(g_on_poll_wake == nullptr);
+    EXPECT_TRUE(g_fds[g_race[1]].object == nullptr);
+    EXPECT_EQ(LiveSockets(), 1u);
+    Close(g_race[0]);
+    EXPECT_EQ(LiveSockets(), 0u);
+    EXPECT_EQ(OfdsInUse(), 0u);
+}
+
 // unix(7): ETOOMANYREFS for a socket that nests other sockets too deeply. The
 // innermost socket is empty; each round queues it in a new one and lets go.
 void TestNestingLimit()
@@ -181,6 +228,10 @@ int main(int argc, char** argv)
     const char only = argc > 1 ? argv[1][0] : '\0';
     if (only == '\0' || only == 'h')
         TestHandOverStillWorks();
+    if (only == '\0' || only == 'u')
+        TestUnrelatedSocketsDoNotSearch();
+    if (only == '\0' || only == 'r')
+        TestCloseDuringTheSendIsCollected();
     if (only == '\0' || only == 'c')
         TestChainReleaseUsesBoundedStack();
     if (only == '\0' || only == 'n')

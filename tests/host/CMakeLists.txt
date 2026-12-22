@@ -11731,3 +11731,9 @@ host_kernel_function(linux_sigchld_ignore proc/process.cpp "LinuxGroupExitStatus
 host_kernel_function(linux_sigchld_ignore proc/process.cpp "bool ProcessLinuxPublishGroupExit" lsi_publish)
 host_kernel_function(linux_sigchld_ignore proc/process.cpp "Process* QueueLinuxParentExit" lsi_queue_exit)
 host_kernel_function(linux_sigchld_ignore proc/process.cpp "bool ProcessRegisterLinuxChildRelation" lsi_register)
+# d-linux-proc: a page protection change reads no rows of the owned-page ledger.
+add_host_test(mm_protect_ledger_cost)
+target_compile_definitions(test_mm_protect_ledger_cost PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(mm_protect_ledger_cost mm/address_space.cpp "bool ProtectOwnedUserLeaf" mpl_protect_owned_leaf)
+host_kernel_function(mm_protect_ledger_cost mm/address_space.cpp "bool AddressSpaceMarkJitPage" mpl_mark_jit_page)
+host_kernel_function(mm_protect_ledger_cost mm/address_space.cpp "bool AddressSpaceFlipJitPage" mpl_flip_jit_page)

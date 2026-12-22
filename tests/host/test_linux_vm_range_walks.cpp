@@ -99,6 +99,32 @@ void TestMremapShrinkIsBounded()
     EXPECT_TRUE(g_steps < 1000);
 }
 
+void TestMprotectIsLinear()
+{
+    Reset();
+    constexpr u64 kBase = 0x40000000;
+    constexpr u64 kPages = 100 * kMiB / 4096;
+    for (u64 i = 0; i < kPages; ++i)
+        AddPage(kBase + i * 4096, nullptr, false);
+    Bounded("mprotect 100 MiB", [] { EXPECT_EQ(li::DoMprotect(kBase, 100 * kMiB, 1), i64{0}); });
+    u64 still_writable = 0;
+    for (const auto& [va, page] : g_pages)
+        still_writable += (page.pte & mm::kPageWritable) != 0 ? 1 : 0;
+    EXPECT_EQ(still_writable, u64{0});
+
+    // A file mapping nobody touched yet, last in a long list of mappings.
+    Reset();
+    for (u64 i = 0; i < 4000; ++i)
+        g_file_vmas.push_back({0x10000000 + i * 8192, 0x10000000 + i * 8192 + 4096});
+    g_file_vmas.push_back({kBase, kBase + 100 * kMiB});
+    Bounded("mprotect 100 MiB of an untouched file mapping",
+            [] { EXPECT_EQ(li::DoMprotect(kBase, 100 * kMiB, 1), i64{0}); });
+    // Neighbouring mappings cover a range together; a hole behind them is found.
+    g_file_vmas.push_back({kBase + 100 * kMiB, kBase + 101 * kMiB});
+    Bounded("mprotect across two file mappings", [] { EXPECT_EQ(li::DoMprotect(kBase, 101 * kMiB, 1), i64{0}); });
+    Bounded("mprotect into a hole", [] { EXPECT_EQ(li::DoMprotect(kBase, 101 * kMiB + 4096, 1), i64{-12}); });
+}
+
 #if defined(HAVE_SPARSE_WALK)
 // Real walk over simulated page tables.
 void TestSparseWalk()
@@ -172,6 +198,7 @@ int main()
     TestHugeMmapFailsAtOnce();
     TestCursorSkipsWhatIsMapped();
     TestMremapShrinkIsBounded();
+    TestMprotectIsLinear();
 #if defined(HAVE_SPARSE_WALK)
     TestSparseWalk();
 #else
