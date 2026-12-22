@@ -19179,3 +19179,13 @@ ever.
 
 Rejected: EAGAIN for flags 0. getrandom(2) does not allow it there, and
 programs abort on it.
+
+## 2026-12-21 - An ECDSA certificate signature has one accepted encoding
+
+`VerifyRawSigEc` takes only the DER form of `SEQUENCE { r, s }`: minimal
+lengths, minimal INTEGERs, nothing after `s` and nothing after the SEQUENCE.
+Certificates, CRLs and OCSP answers share it.
+
+Rejected: tolerating the BER forms for old issuers. The Baseline Requirements
+call for DER, and one certificate with many valid byte strings breaks every
+check that compares or hashes certificates.

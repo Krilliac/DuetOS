@@ -1917,8 +1917,10 @@ bool EcdsaIntField(const Element& integer, const u8** out, u32* out_len)
     u32 n = integer.len;
     if (v[0] & 0x80)
         return false;
-    while (n > 1 && v[0] == 0x00)
+    if (n > 1 && v[0] == 0x00)
     {
+        if ((v[1] & 0x80) == 0)
+            return false; // DER: a pad byte only where the sign bit needs it (X.690 8.3.2)
         ++v;
         --n;
     }
@@ -1955,18 +1957,21 @@ bool VerifyRawSigEc(const u8* tbs, u32 tbs_len, CertSigAlgo sig_algo, const u8* 
         return false;
     }
 
+    // Ecdsa-Sig-Value ::= SEQUENCE { r INTEGER, s INTEGER } (RFC 3279 2.2.3), one DER encoding per signature: the
+    // SEQUENCE fills the BIT STRING, and r and s fill the SEQUENCE.
     using namespace duetos::crypto::asn1;
     Element sig_seq{};
-    if (Read(sig, sig_len, &sig_seq) != Status::Ok || sig_seq.tag != kTagSequence)
+    if (!ReadStrict(sig, sig_len, &sig_seq) || sig_seq.tag != kTagSequence || sig_seq.header_len + sig_seq.len != sig_len)
         return false;
     Element r_int{};
-    if (Read(sig_seq.value, sig_seq.len, &r_int) != Status::Ok)
+    if (!ReadStrict(sig_seq.value, sig_seq.len, &r_int))
         return false;
     const u32 r_step = r_int.header_len + r_int.len;
     if (r_step >= sig_seq.len)
         return false;
     Element s_int{};
-    if (Read(sig_seq.value + r_step, sig_seq.len - r_step, &s_int) != Status::Ok)
+    if (!ReadStrict(sig_seq.value + r_step, sig_seq.len - r_step, &s_int) ||
+        r_step + s_int.header_len + s_int.len != sig_seq.len)
         return false;
 
     const u8 *r_bytes = nullptr, *s_bytes = nullptr;
