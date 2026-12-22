@@ -13,7 +13,7 @@ itself. Windows only (WHP), so it is run by hand, not by CI.
 
 Usage:  python tools/test/vmm-live-breakpoints.py --kernel <duetos-kernel.elf>
             [--vmm tools/vmm/build/Debug/duetos-vmm.exe] [--mode stub|bridge|all]
-            [--break-at kernel_main] [--then <symbol>] [--secs 60] [--mem 768]
+            [--break-at kernel_main] [--then <symbol>] [--secs 180] [--mem 768]
             [--gdb-port 0]     (bridge: also open the stub, nobody connects)
             [--step] [--guest-traps]
 Needs a Windows gdb and llvm-pdbutil on PATH; the .pdb next to the .exe.
@@ -176,7 +176,8 @@ def main() -> int:
     ap.add_argument("--step", action="store_true", help="bridge: Step() once between the two breakpoints")
     ap.add_argument("--guest-traps", action="store_true",
                     help="bridge, needs --then TrapsSelfTest: the kernel's own int3 and #DB self-tests must still pass")
-    ap.add_argument("--secs", type=int, default=60)
+    ap.add_argument("--secs", type=int, default=180,
+                    help="limit per mode; starting gdb and the VMM alone can take 45 s on a busy PC")
     ap.add_argument("--mem", type=int, default=768)
     ap.add_argument("--gdb-port", type=int, default=0)
     ap.add_argument("--raw", action="store_true", help="bridge: print everything")

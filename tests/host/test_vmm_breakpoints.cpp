@@ -93,7 +93,7 @@ void TrapsAreToldApart()
 }
 
 const std::vector<ImageSegment> kImage = {
-    {0x100000, 0x100000, 0x1000},            // .text.boot, linked where it is loaded
+    {0x100000, 0x100000, 0x1000},              // .text.boot, linked where it is loaded
     {0xffffffff80207000ull, 0x207000, 0x1000}, // .text
 };
 
