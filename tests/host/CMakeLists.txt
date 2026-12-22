@@ -14125,3 +14125,33 @@ host_kernel_function(mm_protect_ledger_cost mm/address_space.cpp "bool ProtectOw
 host_kernel_function(mm_protect_ledger_cost mm/address_space.cpp "bool AddressSpaceMarkJitPage" mpl_mark_jit_page)
 host_kernel_function(mm_protect_ledger_cost mm/address_space.cpp "bool AddressSpaceProtectBorrowedRangeExpected" mpl_protect_borrowed_range)
 host_kernel_function(mm_protect_ledger_cost mm/address_space.cpp "bool AddressSpaceFlipJitPage" mpl_flip_jit_page)
+
+# n-rv-cat: a shell command that runs on the task that reads the keyboard or
+# COM1 is stopped by Ctrl+C typed there (kernel/drivers/input/ps2kbd.cpp rings
+# verbatim; kernel/core/serial_input.cpp whole).
+add_host_test(shell_local_interrupt)
+if(NOT MSVC)
+    target_compile_options(test_shell_local_interrupt PRIVATE -Wno-unused-const-variable -Wno-unused-variable -Wno-unused-function)
+endif()
+fuvm_extract_span(shell_local_interrupt drivers/input/ps2kbd.cpp "constexpr u8 kScanExtendedPrefix = 0xE0;" "constexpr u8 kScanCapsLock = 0x3A;" sli_scan_consts_a)
+fuvm_extract_span(shell_local_interrupt drivers/input/ps2kbd.cpp "constexpr u8 kScanLCtrl = 0x1D;" "constexpr u8 kScanExtMetaRight = 0x5C;" sli_scan_consts_b)
+fuvm_extract_span(shell_local_interrupt drivers/input/ps2kbd.cpp "constexpr u64 kRingSize = 64;" "constinit u64 g_ring_tail = 0; // read cursor (task)" sli_scan_ring)
+fuvm_extract_span(shell_local_interrupt drivers/input/ps2kbd.cpp "constexpr u64 kInjectRingSize = 32;" "    ++g_inject_tail;\n    return true;\n}" sli_inject_ring)
+host_kernel_function(shell_local_interrupt drivers/input/ps2kbd.cpp "u8 Ps2KeyboardRead" sli_ps2_read)
+host_kernel_function(shell_local_interrupt drivers/input/ps2kbd.cpp "u8 CurrentModifiers" sli_current_modifiers)
+host_kernel_function(shell_local_interrupt drivers/input/ps2kbd.cpp "u8 DeleteModifiers" sli_delete_modifiers)
+host_kernel_function(shell_local_interrupt drivers/input/ps2kbd.cpp "u16 TranslateExtendedScan" sli_translate_ext)
+host_kernel_function(shell_local_interrupt drivers/input/ps2kbd.cpp "u16 TranslateFKey" sli_translate_fkey)
+host_kernel_function(shell_local_interrupt drivers/input/ps2kbd.cpp "KeyEvent Ps2KeyboardReadEvent" sli_read_event)
+host_kernel_function(shell_local_interrupt drivers/input/ps2kbd.cpp "void KeyboardInjectEvent" sli_inject_event)
+host_kernel_function(shell_local_interrupt shell/shell.cpp "void ShellInterrupt" sli_interrupt)
+host_kernel_function(shell_local_interrupt shell/shell.cpp "bool ShellInterruptRequested" sli_interrupt_requested)
+add_host_test(serial_input_interrupt)
+target_compile_definitions(test_serial_input_interrupt PRIVATE DUETOS_HOST_TEST=1)
+target_sources(test_serial_input_interrupt PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/core/serial_input.cpp")
+host_kernel_function(serial_input_interrupt shell/shell.cpp "void ShellInterrupt" sii_interrupt)
+host_kernel_function(serial_input_interrupt shell/shell.cpp "bool ShellInterruptRequested" sii_interrupt_requested)
+# n-rv-cat: `bench disk` ends at Ctrl+C and in bounded time (shell_bench_disk.cpp whole).
+add_host_test(shell_bench_disk)
+target_compile_definitions(test_shell_bench_disk PRIVATE DUETOS_HOST_TEST=1)
+target_sources(test_shell_bench_disk PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/shell/shell_bench_disk.cpp")

@@ -3,6 +3,10 @@
 // Hosted ASan + UBSan test, lane d-rofs: `cat` on a file of an exFAT, ext4 or
 // NTFS mount prints the whole file. Before, VfsCatNode had no arm for these
 // backends, so cat answered "CAT: READ ERROR" for a file head could read.
+//
+// Lane n-rv-cat: the size cat reads up to is the one the file system claims,
+// so every arm has to stop at Ctrl+C, and no arm may go on with the clusters
+// of the first disk when another one is mounted into the same slot.
 
 #include "host_test_helper.h"
 
@@ -24,14 +28,39 @@ using namespace duetos;
 namespace
 {
 std::string g_console;
-std::string g_body;          // file content every fake backend serves
-u64 g_fail_at = ~u64{0};     // reads at or past this offset fail
-fs::exfat::Volume g_exfat{}; // only the addresses matter
+std::string g_body;      // file content every fake backend serves
+u64 g_claimed = 0;       // size the metadata claims; zeros from g_body's end up to here
+u64 g_swap_at = ~u64{0}; // the read at this offset finds another disk in the slot
+u64 g_epoch = 7;         // exFAT mount epoch of the slot
+u32 g_polls = 0;         // Ctrl+C checks made
+u32 g_interrupt_at = 0;  // the check that finds Ctrl+C (0 = never pressed)
+i32 g_exit = 0;
+constexpr std::size_t kRunaway = 4u << 20; // printed characters that prove cat does not stop
+u64 g_fail_at = ~u64{0};                   // reads at or past this offset fail
+fs::exfat::Volume g_exfat{};               // only the addresses matter
 fs::ext4::Volume g_ext4{};
 fs::ntfs::Volume g_ntfs{};
 
+// The user swaps the stick between two reads: same slot, other disk.
+void SwapDisk()
+{
+    g_swap_at = ~u64{0};
+    g_body.assign(g_body.size(), 'Z');
+    ++g_epoch;
+    ++g_ext4.block_generation;
+    ++g_ntfs.block_generation;
+}
+
 i64 Serve(u64 offset, void* out, u64 len)
 {
+    if (offset >= g_swap_at)
+        SwapDisk();
+    if (offset >= g_body.size() && offset < g_claimed)
+    {
+        const u64 zeros = len < g_claimed - offset ? len : g_claimed - offset;
+        std::memset(out, 0, static_cast<std::size_t>(zeros));
+        return g_console.size() > kRunaway ? -1 : static_cast<i64>(zeros);
+    }
     if (offset >= g_fail_at)
         return -1;
     if (offset >= g_body.size())
@@ -46,7 +75,27 @@ void ConsoleWriteChar(char c)
 {
     g_console.push_back(c);
 }
+[[maybe_unused]] void ConsoleWriteln(const char* line)
+{
+    g_console += line;
+    g_console += '\n';
+}
 } // namespace
+
+namespace duetos::core
+{
+bool ShellInterruptRequested()
+{
+    ++g_polls;
+    return g_interrupt_at != 0 && g_polls >= g_interrupt_at;
+}
+} // namespace duetos::core
+using duetos::core::ShellInterruptRequested;
+
+void ShellSetExit(i32 code)
+{
+    g_exit = code;
+}
 
 namespace duetos::fs
 {
@@ -56,13 +105,23 @@ i64 RamVolRead(const char*, u64 offset, void* out, u64 len)
 }
 namespace fat32
 {
-const Volume* Fat32Volume(u32)
+Volume g_fat{};
+const Volume* Fat32Volume(u32 index)
 {
-    return nullptr;
+    return index == 1u ? &g_fat : nullptr;
 }
-bool Fat32ReadFileStream(const Volume*, const DirEntry*, ReadChunkCb, void*)
+bool Fat32ReadFileStream(const Volume*, const DirEntry*, ReadChunkCb cb, void* ctx)
 {
-    return false;
+    static u8 cluster[4096];
+    for (u64 off = 0;;)
+    {
+        const i64 got = Serve(off, cluster, sizeof(cluster));
+        if (got < 0)
+            return false;
+        if (got == 0 || !cb(cluster, static_cast<u64>(got), ctx))
+            return true;
+        off += static_cast<u64>(got);
+    }
 }
 } // namespace fat32
 namespace duetfs
@@ -81,6 +140,12 @@ const Volume* ExfatVolumeByIndex(u32 index)
 i64 ExfatReadAt(const Volume*, const DirEntry*, u64 offset, void* out, u64 len)
 {
     return Serve(offset, out, len);
+}
+i64 ExfatReadAtPinned(u32 index, u64 expected_epoch, const DirEntry*, u64 offset, void* out, u64 len)
+{
+    if (offset >= g_swap_at)
+        SwapDisk();
+    return index == 1u && expected_epoch == g_epoch ? Serve(offset, out, len) : -1;
 }
 } // namespace exfat
 namespace ext4
@@ -129,9 +194,13 @@ core::Result<void> NtfsReadFile(const Volume&, const u8*, const DataLocation&, u
 } // namespace ntfs
 } // namespace duetos::fs
 
-extern "C" u32 duetfs_read_file(const fs::duetfs::Device*, u32, u32, void*, usize, usize*)
+extern "C" u32 duetfs_read_file(const fs::duetfs::Device*, u32, u32 offset, void* out, usize len, usize* got)
 {
-    return fs::duetfs::kStatusIo;
+    const i64 n = Serve(offset, out, len);
+    if (n < 0)
+        return fs::duetfs::kStatusIo;
+    *got = static_cast<usize>(n);
+    return fs::duetfs::kStatusOk;
 }
 
 namespace
@@ -144,6 +213,7 @@ void CheckBackend(fs::VfsBackend backend, const char* name)
     n = fs::VfsNode{};
     n.backend = backend;
     n.exfat_volume_idx = 1u;
+    n.expected_mount_incarnation = g_epoch;
     n.ext4_block_handle = 1u;
     n.ntfs_block_handle = 1u;
     std::printf("  %s\n", name);
@@ -175,10 +245,77 @@ void CheckBackend(fs::VfsBackend backend, const char* name)
     n.ntfs_block_handle = 2u;
     EXPECT_FALSE(VfsCatNode(n));
 }
+
+fs::VfsNode& Node(fs::VfsBackend backend)
+{
+    static fs::VfsNode n{};
+    n = fs::VfsNode{};
+    n.backend = backend;
+    n.fat32_volume_idx = 1u;
+    n.exfat_volume_idx = 1u;
+    n.expected_mount_incarnation = g_epoch;
+    n.ext4_block_handle = 1u;
+    n.ntfs_block_handle = 1u;
+    g_fail_at = ~u64{0};
+    g_swap_at = ~u64{0};
+    g_console.clear();
+    g_polls = 0;
+    g_interrupt_at = 0;
+    g_exit = 0;
+    return n;
+}
+
+// Three bytes on the disk, a size of 2^50 in the metadata (exFAT DataLength
+// past ValidDataLength, a sparse ext4 file, an NTFS initialized_size): the
+// driver serves zeros without reading the device. Ctrl+C ends it.
+void CheckInterrupt(fs::VfsBackend backend, const char* name)
+{
+    std::printf("  interrupt: %s\n", name);
+    g_body = "abc";
+    g_claimed = u64{1} << 50;
+    for (const u32 at : {1u, 5u})
+    {
+        fs::VfsNode& n = Node(backend);
+        g_interrupt_at = at;
+        EXPECT_TRUE(VfsCatNode(n)); // stopped, not a read error
+        EXPECT_TRUE(g_console.size() < 64u * 1024u);
+        EXPECT_TRUE(g_console.size() >= 3u && g_console.compare(g_console.size() - 3u, 3u, "^C\n") == 0);
+        EXPECT_EQ(g_exit, 130);
+    }
+    g_claimed = 0;
+}
+
+// The stick is swapped while cat prints and the slot is mounted again: a read
+// error, and not one byte of the other disk.
+void CheckSwappedDisk(fs::VfsBackend backend, const char* name)
+{
+    std::printf("  swapped disk: %s\n", name);
+    for (const u64 at : {u64{512}, u64{1024}})
+    {
+        g_body.assign(3000, 'a');
+        fs::VfsNode& n = Node(backend);
+        g_swap_at = at;
+        EXPECT_FALSE(VfsCatNode(n));
+        EXPECT_TRUE(g_console == std::string(static_cast<std::size_t>(at), 'a'));
+    }
+}
 } // namespace
 
 int main()
 {
+    g_ext4.block_handle = 1u;
+    g_ext4.block_generation = 3u;
+    g_ntfs.block_handle = 1u;
+    g_ntfs.block_generation = 3u;
+    CheckInterrupt(fs::VfsBackend::RamVol, "ramvol");
+    CheckInterrupt(fs::VfsBackend::Fat32, "fat32");
+    CheckInterrupt(fs::VfsBackend::DuetFs, "duetfs");
+    CheckInterrupt(fs::VfsBackend::Exfat, "exfat");
+    CheckInterrupt(fs::VfsBackend::Ext4, "ext4");
+    CheckInterrupt(fs::VfsBackend::Ntfs, "ntfs");
+    CheckSwappedDisk(fs::VfsBackend::Exfat, "exfat");
+    CheckSwappedDisk(fs::VfsBackend::Ext4, "ext4");
+    CheckSwappedDisk(fs::VfsBackend::Ntfs, "ntfs");
     CheckBackend(fs::VfsBackend::Exfat, "exfat");
     CheckBackend(fs::VfsBackend::Ext4, "ext4");
     CheckBackend(fs::VfsBackend::Ntfs, "ntfs");
