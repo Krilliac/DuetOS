@@ -1973,7 +1973,7 @@ static Result<JsValue> StrCase(Interp& I, const JsValue& recv, bool upper)
 // Forward decls for the regex-aware delegations (definitions live in the
 // RegExp-runtime section below). StrSplit / StrReplace dispatch to these
 // when handed a regex argument.
-static Result<JsValue> ReReplace(Interp& I, const JsString* s, JsObject* reObj, const JsValue& repV, bool forceGlobal);
+static Result<JsValue> ReReplace(Interp& I, JsString* s, JsObject* reObj, const JsValue& repV, bool forceGlobal);
 static Result<JsValue> ReSplit(Interp& I, const JsString* s, JsObject* reObj);
 
 static Result<JsValue> StrSplit(Interp& I, const JsValue& recv, const JsValue* args, u32 argc)
@@ -2107,7 +2107,7 @@ static Result<JsValue> StrCharCodeAt(Interp& I, const JsValue& recv, const JsVal
 // string replacements and function replacers `fn(match, offset, string)`.
 static Result<JsValue> StrReplaceImpl(Interp& I, const JsValue& recv, const JsValue* args, u32 argc, bool all)
 {
-    const JsString* s = recv.as.str;
+    JsString* s = recv.as.str;
     if (!s)
         return MakeStrVal(I.arena, "", 0);
     JsValue patV = ArgOr(args, argc, 0);
@@ -2116,7 +2116,7 @@ static Result<JsValue> StrReplaceImpl(Interp& I, const JsValue& recv, const JsVa
     if (patV.type == JsType::Object && patV.as.obj && patV.as.obj->regexp)
         return ReReplace(I, s, patV.as.obj, repV, all);
     if (patV.type != JsType::String || !patV.as.str)
-        return MakeStrVal(I.arena, s->data, s->len);
+        return recv;
     const JsString* pat = patV.as.str;
     const bool fnRep = repV.IsCallable();
     const JsString* repStr = nullptr;
@@ -2163,6 +2163,12 @@ static Result<JsValue> StrReplaceImpl(Interp& I, const JsValue& recv, const JsVa
         return true;
     };
 
+    auto finish = [&]() -> Result<JsValue>
+    {
+        I.Charge(outLen);
+        return MakeStrVal(I.arena, out ? out : "", outLen);
+    };
+
     const bool asciiPair = JsStrIsAscii(s) && JsStrIsAscii(pat);
     const u32 slen = JsStrUnitLen(s);
     const u32 plen = JsStrUnitLen(pat);
@@ -2184,6 +2190,7 @@ static Result<JsValue> StrReplaceImpl(Interp& I, const JsValue& recv, const JsVa
             JsValue rv = r.value();
             if (rv.type == JsType::String && rv.as.str)
             {
+                I.Charge(rv.as.str->len);
                 if (!append(rv.as.str->data, rv.as.str->len))
                     return Err{ErrorCode::OutOfMemory};
             }
@@ -2196,6 +2203,7 @@ static Result<JsValue> StrReplaceImpl(Interp& I, const JsValue& recv, const JsVa
             }
             return {};
         }
+        I.Charge(repStr->len);
         for (u32 i = 0; i < repStr->len; ++i)
         {
             char rc = repStr->data[i];
@@ -2299,10 +2307,10 @@ static Result<JsValue> StrReplaceImpl(Interp& I, const JsValue& recv, const JsVa
             }
         }
         if (!matchedAny)
-            return MakeStrVal(I.arena, s->data, s->len);
+            return recv;
         if (pos < s->len && !append(s->data + pos, s->len - pos))
             return Err{ErrorCode::OutOfMemory};
-        return MakeStrVal(I.arena, out ? out : "", outLen);
+        return finish();
     }
 
     // Streaming non-ASCII UTF-16 path: single strictly-forward pass via
@@ -2388,10 +2396,10 @@ static Result<JsValue> StrReplaceImpl(Interp& I, const JsValue& recv, const JsVa
         searchUnit = emitUnit;
     }
     if (!matchedAny)
-        return MakeStrVal(I.arena, s->data, s->len);
+        return recv;
     if (emitUnit < slen)
         JS_TRY(appendFromCursor(emitCur, emitUnit, slen));
-    return MakeStrVal(I.arena, out ? out : "", outLen);
+    return finish();
 }
 
 // String.prototype.trim / trimStart / trimEnd — strip leading and/or
@@ -4414,7 +4422,9 @@ static Result<JsValue> ReBuildMatchArray(Interp& I, const JsString* s, const ReP
 // string replacement, or a callable function replacer
 // `fn(match, p1..pn, offset, string)`. A `g` flag (or `forceGlobal` from
 // replaceAll) replaces every non-overlapping match, else only the first.
-static Result<JsValue> ReReplace(Interp& I, const JsString* s, JsObject* reObj, const JsValue& repV, bool forceGlobal)
+// A function replacer gets `s` itself, and so does the caller when nothing
+// matches: strings do not change, so neither needs a copy.
+static Result<JsValue> ReReplace(Interp& I, JsString* s, JsObject* reObj, const JsValue& repV, bool forceGlobal)
 {
     JsRegExp* re = reObj->regexp;
     const ReProgram* prog = re->prog;
@@ -4471,7 +4481,7 @@ static Result<JsValue> ReReplace(Interp& I, const JsString* s, JsObject* reObj, 
         if (pos > s->len)
         {
             RegExpSetLastIndex(I, reObj, 0);
-            return MakeStrVal(I.arena, s->data, s->len);
+            return JsValue::Str(s);
         }
     }
 
@@ -4506,8 +4516,7 @@ static Result<JsValue> ReReplace(Interp& I, const JsString* s, JsObject* reObj, 
                     cbArgs[cbArgc++] = JsValue::Undefined();
             }
             cbArgs[cbArgc++] = MatchIndex(I, s, m.start);
-            JS_TRY_ASSIGN(JsValue wholeStr, MakeStrVal(I.arena, s->data, s->len));
-            cbArgs[cbArgc++] = wholeStr;
+            cbArgs[cbArgc++] = JsValue::Str(s);
             if (prog->groupNames)
             {
                 JS_TRY_ASSIGN(JsValue mArr, ReBuildMatchArray(I, s, prog, m));
@@ -4520,6 +4529,7 @@ static Result<JsValue> ReReplace(Interp& I, const JsString* s, JsObject* reObj, 
             JsValue rv = r.value();
             if (rv.type == JsType::String && rv.as.str)
             {
+                I.Charge(rv.as.str->len);
                 if (!append(rv.as.str->data, rv.as.str->len))
                     return Err{ErrorCode::OutOfMemory};
             }
@@ -4534,6 +4544,8 @@ static Result<JsValue> ReReplace(Interp& I, const JsString* s, JsObject* reObj, 
         else
         {
             // expand the replacement, honoring $&, $$, and $1..$9
+            I.Charge(rep->len); // also when it adds nothing to the result
+            bool unclosed = false;
             for (u32 i = 0; i < rep->len; ++i)
             {
                 char rc = rep->data[i];
@@ -4567,7 +4579,7 @@ static Result<JsValue> ReReplace(Interp& I, const JsString* s, JsObject* reObj, 
                         ++i;
                         continue;
                     }
-                    if (nx == '<' && prog->groupNames)
+                    if (nx == '<' && prog->groupNames && !unclosed)
                     {
                         // $<name>: the named capture (empty when unmatched
                         // or unknown); an unterminated `$<` is literal.
@@ -4596,6 +4608,7 @@ static Result<JsValue> ReReplace(Interp& I, const JsString* s, JsObject* reObj, 
                             i = close;
                             continue;
                         }
+                        unclosed = true; // no `>` left for a later `$<` either
                     }
                 }
                 if (!append(&rc, 1))
@@ -4619,11 +4632,13 @@ static Result<JsValue> ReReplace(Interp& I, const JsString* s, JsObject* reObj, 
     }
     if (global)
         RegExpSetLastIndex(I, reObj, 0);
+    if (!any)
+        return JsValue::Str(s);
     // tail
     if (copyFrom < s->len)
         if (!append(s->data + copyFrom, s->len - copyFrom))
             return Err{ErrorCode::OutOfMemory};
-    (void)any;
+    I.Charge(outLen);
     return MakeStrVal(I.arena, out ? out : "", outLen);
 }
 

@@ -439,12 +439,13 @@ void TestReplacingIsChargedByLength()
 // itself, so neither takes memory for a copy.
 void TestReplacingKeepsNoSpareCopies()
 {
-    const std::string head = "var s=('x'.repeat(299)+' ').repeat(100),a=[],n=0; ";
+    // A tab has 256 KiB; a hundred copies are 1 MB.
+    const std::string head = "var s=('x'.repeat(99)+' ').repeat(100),a=[],n=0,r=/q/; ";
     for (const char* use : {
              "for(var i=0;i<100;i++) a.push(s.replace('q','')); a[99]===s;",
              "for(var i=0;i<100;i++) a.push(s.replace('\xC3\xA9','')); a[99]===s;",
-             "for(var i=0;i<100;i++) a.push(s.replace(/q/,'')); a[99]===s;",
-             "var r=/ /y; for(var i=0;i<100;i++){ r.lastIndex=99999; a.push(s.replace(r,'')); } a[99]===s;",
+             "for(var i=0;i<100;i++) a.push(s.replace(r,'')); a[99]===s;",
+             "r=/ /y; for(var i=0;i<100;i++){ r.lastIndex=99999; a.push(s.replace(r,'')); } a[99]===s;",
              "s.replace(/ /g,function(m,i,t){ if(t===s) n++; return m; })===s && n===100;",
          })
     {
