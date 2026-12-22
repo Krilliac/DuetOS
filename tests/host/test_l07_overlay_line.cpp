@@ -246,6 +246,7 @@ Panel g_panels[kMenuMaxStack] = {};
 u32 g_panel_depth = 0;
 u32 g_context = 0;
 u32 g_window_identity = 0;
+MenuCancelFn g_cancel_notify = nullptr;
 input::OverlayLineTaint g_popup_line{};
 #include "l07_menu_panel_height_for.inc"
 #include "l07_menu_item_is_activatable.inc"
@@ -290,6 +291,8 @@ void AeroStartMenuRefreshUserApps()
 #include "l07_menu_stack_depth.inc"
 #include "l07_menu_context.inc"
 #include "l07_menu_window_identity.inc"
+#include "l07_menu_set_cancel_notify.inc"
+#include "l07_menu_close_after_pick.inc"
 #include "l07_menu_close.inc"
 #include "l07_menu_needs_remote_line.inc"
 #include "l07_menu_is_open.inc"
@@ -865,6 +868,18 @@ void TestDuetStartBindFailureNextOpenAndRecents()
 // ---------------------------------------------------------------------------
 
 constexpr u32 kSentinel = duetos::subsystems::win32::kTrackPopupSentinelCtx;
+
+// window_syscall.cpp TrackPopupMenuCancelled: the menu reports a close that
+// was not a pick, and the waiting TrackPopupMenu returns 0. The kernel's
+// completion counts only once per popup (g_tp_completed); this stand-in
+// counts every call, so the cases below see a double report.
+void PopupMenuCancelled(u32 context)
+{
+    if (context == kSentinel)
+    {
+        duetos::subsystems::win32::TrackPopupCompleteFromKernel(0);
+    }
+}
 constexpr duetos::u16 kDown = duetos::drivers::input::kKeyArrowDown;
 constexpr duetos::u16 kRight = duetos::drivers::input::kKeyArrowRight;
 constexpr duetos::u16 kLeft = duetos::drivers::input::kKeyArrowLeft;
@@ -899,6 +914,11 @@ void OpenMenuFrom(bool remote, const video::MenuItem* items, u32 count, u32 ctx)
     core::DesktopInputLine line(remote);
     EXPECT_TRUE(line.ok());
     video::MenuOpen(items, count, 100u, 100u, ctx);
+    if (ctx == kSentinel)
+    {
+        // DoWinTrackPopup names itself as the one waiting for this menu.
+        video::MenuSetCancelNotify(&PopupMenuCancelled);
+    }
 }
 
 // One key event the kbd reader dispatches to the open menu (boot_tasks.cpp
@@ -914,7 +934,7 @@ void MenuKey(bool remote, duetos::u16 code)
     const bool still_open = video::MenuIsOpen();
     if (fired != 0)
     {
-        video::MenuClose();
+        video::MenuCloseAfterPick();
         core::DispatchBootMenuActionOnItsLine(fired, ctx_before, window_identity_before, menu_remote);
     }
     else if (!still_open && ctx_before == kSentinel)
@@ -944,7 +964,10 @@ void MenuMouse(bool remote, u32 x, u32 y, bool press)
     {
         return;
     }
-    video::MenuClose();
+    if (action != 0)
+        video::MenuCloseAfterPick();
+    else
+        video::MenuClose();
     if (action != 0)
     {
         core::DispatchBootMenuActionOnItsLine(action, ctx, window_identity, menu_remote);
@@ -1191,6 +1214,44 @@ void TestTrackPopupAlwaysCompletes()
     EXPECT_EQ(g_track_popup_completes, 1u);
     EXPECT_EQ(g_track_popup_result, 0u);
     EXPECT_EQ(core::g_menu_execs, 0u);
+
+    // A close that no reader branch stands behind (a resolution change, the
+    // start key on the Aero themes, any future caller of MenuClose) still
+    // answers the popup: the menu reports it.
+    ResetAll();
+    OpenMenuFrom(false, kRowItems, 1u, kSentinel);
+    video::MenuClose();
+    EXPECT_EQ(g_track_popup_completes, 1u);
+    EXPECT_EQ(g_track_popup_result, 0u);
+    video::MenuClose(); // already closed: nothing more to report
+    EXPECT_EQ(g_track_popup_completes, 1u);
+
+    // Another menu opened over the popup replaces it without a pick.
+    ResetAll();
+    OpenMenuFrom(false, kRowItems, 1u, kSentinel);
+    video::MenuOpen(kRowItems, 1u, 300u, 300u, 0u);
+    EXPECT_EQ(g_track_popup_completes, 1u);
+    EXPECT_EQ(g_track_popup_result, 0u);
+    EXPECT_TRUE(video::MenuIsOpen());
+    video::MenuClose(); // the new menu has no waiter
+    EXPECT_EQ(g_track_popup_completes, 1u);
+
+    // A pick is reported once, as the pick, never as a cancel first.
+    ResetAll();
+    OpenMenuFrom(false, kRowItems, 1u, kSentinel);
+    MenuMouse(false, kMenuX, kRow0Y, true);
+    EXPECT_EQ(g_track_popup_completes, 1u);
+    EXPECT_EQ(g_track_popup_result, 30u);
+
+    // A click beside the menu and Esc cancel. The reader branches still
+    // complete the popup themselves after the menu has reported it; the
+    // kernel's completion ignores the second one.
+    ResetAll();
+    OpenMenuFrom(false, kRowItems, 1u, kSentinel);
+    MenuMouse(false, 900u, 700u, true);
+    EXPECT_TRUE(g_track_popup_completes >= 1u);
+    EXPECT_EQ(g_track_popup_result, 0u);
+    EXPECT_FALSE(video::MenuIsOpen());
 }
 
 // Popup menus stay inside the work area: below the top strip and above the

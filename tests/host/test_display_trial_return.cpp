@@ -241,6 +241,7 @@ Theme g_theme_colours{0x00102030u};
 u32 g_panel_depth = 0;
 u32 g_context = 0;
 u32 g_window_identity = 0;
+MenuCancelFn g_cancel_notify = nullptr;
 
 bool WindowAnimateStepOne(RegisteredWindow&)
 {
@@ -318,6 +319,10 @@ bool QuakeShellIsTargetOpen()
 // the real MenuOpen).
 void MenuOpen(const MenuItem* items, u32 count, u32, u32, u32 context)
 {
+    if (g_cancel_notify != nullptr)
+    {
+        MenuClose();
+    }
     if (items == nullptr || count == 0)
     {
         return;
@@ -326,6 +331,8 @@ void MenuOpen(const MenuItem* items, u32 count, u32, u32, u32 context)
     g_context = context;
 }
 
+#include "dtr_menu_set_cancel_notify.inc"
+#include "dtr_menu_close_after_pick.inc"
 #include "dtr_menu_close.inc"
 #include "dtr_menu_context.inc"
 #include "dtr_menu_is_open.inc"
@@ -354,6 +361,7 @@ const duetos::drivers::video::MenuItem g_tp_items[1] = {{"Copy", 10u, 0u, nullpt
 } // namespace
 
 #include "dtr_tp_complete_from_kernel.inc"
+#include "dtr_tp_menu_cancelled.inc"
 
 // DoWinTrackPopup up to its wait: the popup is in flight and its menu is
 // open. The lines that open the menu are the kernel's own.

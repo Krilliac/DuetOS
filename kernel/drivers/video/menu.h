@@ -105,8 +105,28 @@ u32 MenuContext();
 /// Optional public HWND attached by MenuOpenWindow, or 0 for a generic menu.
 u32 MenuWindowIdentity();
 
-/// Mark every panel closed. Safe any time.
+/// Told that a menu went away without one of its items being picked.
+/// `context` is the one it was opened with.
+using MenuCancelFn = void (*)(u32 context);
+
+/// Name who waits for the outcome of the menu that is open now. Whatever
+/// closes it without a pick calls `fn` once: `MenuClose` from any caller
+/// (a click outside, Esc, another overlay, a resolution change) and a
+/// `MenuOpen` that replaces it. A Win32 TrackPopupMenu call waits without a
+/// timeout, so its popup is opened with this instead of relying on every
+/// closer to remember it. `fn` runs under the closer's CompositorLock, after
+/// the menu is closed; it must not open or close a menu. Cleared by the
+/// close.
+void MenuSetCancelNotify(MenuCancelFn fn);
+
+/// Mark every panel closed. Safe any time. Reports the close to the
+/// `MenuSetCancelNotify` callback, if the open menu has one.
 void MenuClose();
+
+/// Close after an item was picked and the caller is about to deliver it:
+/// like `MenuClose`, but the cancel callback is not called (the pick is the
+/// outcome).
+void MenuCloseAfterPick();
 
 /// True iff at least one panel is open.
 bool MenuIsOpen();

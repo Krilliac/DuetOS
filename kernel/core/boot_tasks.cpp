@@ -2404,7 +2404,8 @@ void KbdReaderTask(void*)
             const bool still_open = duetos::drivers::video::MenuIsOpen();
             if (fired != 0)
             {
-                duetos::drivers::video::MenuClose();
+                // The dispatch delivers the pick; a plain close reports "cancel".
+                duetos::drivers::video::MenuCloseAfterPick();
                 DispatchBootMenuActionOnItsLine(fired, ctx_before, window_identity_before, menu_remote);
             }
             else if (!still_open && ctx_before == duetos::subsystems::win32::kTrackPopupSentinelCtx)
@@ -5207,7 +5208,11 @@ void MouseReaderTask(void*)
             }
             else
             {
-                duetos::drivers::video::MenuClose();
+                // A pick is delivered by the dispatch; a plain close reports "cancel".
+                if (action != 0)
+                    duetos::drivers::video::MenuCloseAfterPick();
+                else
+                    duetos::drivers::video::MenuClose();
                 if (action != 0)
                 {
                     DispatchBootMenuActionOnItsLine(action, ctx, window_identity, menu_remote);
