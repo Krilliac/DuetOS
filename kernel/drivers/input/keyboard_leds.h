@@ -23,9 +23,13 @@ inline constexpr u8 kHidLedCapsLock = 1u << 1;
 inline constexpr u8 kPs2LedCapsLock = 1u << 2;
 
 /// Show the current Caps Lock state on keyboards that lost it: one was just
-/// plugged in, or the PS/2 controller came back from sleep. Their lights
-/// start dark, so nothing is sent while Caps Lock is off.
+/// plugged in, or the PS/2 keyboard was reset. Their lights start dark, so
+/// nothing is sent while Caps Lock is off.
 void KeyboardLedsRefresh();
+
+/// The PS/2 keyboard went through its start-up again: give it back its repeat
+/// setting and its light. Call it once the mouse is up as well.
+void KeyboardPs2WasReset();
 
 /// Hand the PS/2 repeat setting (the byte of command 0xF3) to the task.
 void KeyboardRequestTypematic(u8 encoded);

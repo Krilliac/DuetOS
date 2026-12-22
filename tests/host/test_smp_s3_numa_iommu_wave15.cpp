@@ -893,8 +893,8 @@ extern "C" u32 AcpiSuspendEnter(AcpiWakeContext* ctx, void (*enter_sleep)())
 
 namespace duetos::drivers::input
 {
-void Ps2KeyboardResume() {}
-void Ps2MouseResume() {}
+void Ps2InputSuspend() {}
+void Ps2InputResume() {}
 } // namespace duetos::drivers::input
 
 namespace duetos::acpi

@@ -83,8 +83,8 @@ struct Controller
     u8 mouse_id = 0;
     bool mouse_reporting = false;
 
-    bool starting = false;     // first controller command seen, mouse not yet live
-    u32 strangers = 0;         // keyboard bytes from the command task while starting
+    bool starting = false;       // first controller command seen, mouse not yet live
+    u32 strangers = 0;           // keyboard bytes from the command task while starting
     bool pins_were_live = false; // a PS/2 interrupt could fire when the start-up began
     void (*at_mouse_test)() = nullptr;
 };
@@ -167,7 +167,7 @@ void ALittleLater()
     std::this_thread::sleep_for(std::chrono::milliseconds(80));
 }
 
-void StartsWithin(bool (*done)())
+void WaitUntil(bool (*done)())
 {
     for (int i = 0; i < 2000; ++i)
     {
@@ -532,13 +532,13 @@ void RestartWithCapsLockOn()
     NewRun(ALittleLater);
     Restart();
     BothDevicesWork(1);
-    StartsWithin(LightIsOn);
+    WaitUntil(LightIsOn);
     EXPECT_TRUE(LightIsOn());
 
     NewRun(ALittleLater); // and the next one
     Restart();
     BothDevicesWork(1);
-    StartsWithin(LightIsOn);
+    WaitUntil(LightIsOn);
     EXPECT_TRUE(LightIsOn());
 }
 
@@ -547,7 +547,7 @@ void CapsLockPressedDuringRestart()
     NewRun(ToggleDuringMouseTest);
     Restart();
     BothDevicesWork(1);
-    StartsWithin(LightIsOff);
+    WaitUntil(LightIsOff);
     ALittleLater();
     EXPECT_FALSE(CapsLockOn());
     EXPECT_TRUE(LightIsOff());
@@ -555,7 +555,7 @@ void CapsLockPressedDuringRestart()
     NewRun(ToggleDuringMouseTest);
     Restart();
     BothDevicesWork(1);
-    StartsWithin(LightIsOn);
+    WaitUntil(LightIsOn);
     EXPECT_TRUE(LightIsOn());
 }
 
@@ -573,11 +573,11 @@ void AHalfSentCommandDoesNotHoldTheRestart()
 void TheRepeatRateSurvivesARestart()
 {
     EXPECT_TRUE(Ps2KeyboardSetTypematic(0x0B, 1));
-    StartsWithin([] { return g_c.kbd_rate == 0x2B; });
+    WaitUntil([] { return g_c.kbd_rate == 0x2B; });
     EXPECT_EQ(g_c.kbd_rate, 0x2B);
     NewRun(nullptr);
     Restart();
-    StartsWithin([] { return g_c.kbd_rate == 0x2B; });
+    WaitUntil([] { return g_c.kbd_rate == 0x2B; });
     EXPECT_EQ(g_c.kbd_rate, 0x2B);
 }
 
@@ -602,7 +602,7 @@ void SleepAndWake(bool reverse)
         g_participants[reverse ? count - 1 - i : i].resume();
     BothDevicesWork(1);
     EXPECT_FALSE(g_c.pins_were_live);
-    StartsWithin(LightIsOn);
+    WaitUntil(LightIsOn);
     EXPECT_TRUE(LightIsOn());
 }
 

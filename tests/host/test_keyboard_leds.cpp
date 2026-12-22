@@ -111,6 +111,7 @@ int g_readers = 0;
 const Keymap* g_keymap = &kKeymapDefault;
 bool g_extended_pending = false;
 bool s_kbd_initialised = true;
+sched::Mutex g_controller_mutex{};
 Ps2ModifierState g_mods{};
 HeldKeys g_held_keys{};
 SakFilter g_sak{};
@@ -132,6 +133,8 @@ namespace duetos::sched
 {
 void WaitQueueWakeOne(int*) {}
 void SchedSleepTicks(u64 ticks);
+void MutexLock(Mutex*) {}
+void MutexUnlock(Mutex*) {}
 } // namespace duetos::sched
 
 namespace duetos::drivers::input
