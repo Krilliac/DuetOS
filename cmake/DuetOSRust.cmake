@@ -91,8 +91,10 @@ function(duetos_collect_rust_workspace_depends)
         message(FATAL_ERROR "Rust workspace checker returned no build dependencies")
     endif()
 
-    # The bounded checker supplies the authoritative current dependency list.
-    # Do not duplicate its traversal with an unbounded CMake GLOB_RECURSE.
+    # The bounded checker supplies the authoritative current dependency list;
+    # never take it from a CMake glob. The CONFIGURE_DEPENDS glob in
+    # kernel/rust/CMakeLists.txt only makes a new or removed file configure
+    # again, which runs this checker.
     # The checker runs again right before Cargo (CHECK_COMMAND below), and
     # Cargo is restricted to --lib, so every newly compiled module must be
     # introduced through an already tracked source or manifest.
