@@ -235,6 +235,27 @@ int main()
         JsDomContextDestroy(c2);
     }
 
+    // A named function expression can re-arm itself by its own name.
+    {
+        Arena dom3(g_dom, sizeof(g_dom));
+        const char* html3 = "<p id=a>0</p>";
+        Node* doc3 = ParseHtml(html3, static_cast<u32>(duetos::core::StrLen(html3)), dom3);
+        JsDomContext* c3 = JsDomContextCreate(doc3, dom3, g_console, sizeof(g_console));
+        Check(c3 != nullptr, "context 3 created");
+        if (c3 == nullptr)
+            return 1;
+        JsDomContextSetClock(c3, 1000);
+        const char* poll = "var n = 0; setTimeout(function tick() { n++;"
+                           " document.getElementById('a').textContent = 'P' + n; setTimeout(tick, 50); }, 50);";
+        Check(static_cast<bool>(JsDomContextRunScript(c3, poll, static_cast<u32>(duetos::core::StrLen(poll)))),
+              "self-arming script runs");
+        Check(JsDomContextRunTimers(c3, 1050) == 1, "tick 1");
+        Check(JsDomContextRunTimers(c3, 1100) == 1, "tick 2");
+        Check(JsDomContextRunTimers(c3, 1150) == 1, "tick 3");
+        Check(Eq(TextOf(ById(doc3, "a")), "P3"), "the callback ran three times");
+        JsDomContextDestroy(c3);
+    }
+
     if (g_failures != 0)
     {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);

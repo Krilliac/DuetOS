@@ -677,6 +677,42 @@ void TestCoreGlobals()
              "k19k0");
 }
 
+void TestArgumentsAndSelfName()
+{
+    CHECK_JS("function f(){return arguments.length+':'+arguments[1]} f(4,5,6);", "3:5");
+    CHECK_JS("var f=function g(n){return n?n+g(n-1):0}; f(4);", "10");
+    CHECK_JS("(function(a,undefined){return a===undefined})();", "true");
+
+    CHECK_JS("function f(){return typeof arguments+','+Array.isArray(arguments)+','+[...arguments].length+','+"
+             "Array.from(arguments).join('')+','+Math.max.apply(null,arguments)+','+[].slice.call(arguments,1).join('')}"
+             "f(1,2,3);",
+             "object,false,3,123,3,23");
+    CHECK_JS("var dl=[]; function gtag(){ dl.push(arguments); } gtag('js',1); gtag('config','G-1',{a:2}); "
+             "dl.length+','+dl[0][0]+','+dl[1].length+','+dl[1][2].a;",
+             "2,js,3,2");
+    CHECK_JS("function f(){var t=0; for(var i=0;i<arguments.length;i++) t+=arguments[i]; return t} f(1,2,3,4);", "10");
+    // An arrow sees the enclosing function's arguments.
+    CHECK_JS("function f(){return (()=>arguments[0])(9)} f(3);", "3");
+    CHECK_JS("function f(a=arguments.length){return a} f()+','+f(5);", "0,5");
+    CHECK_JS("var o={m(){return arguments.length}}; class C{constructor(){this.n=arguments.length}} "
+             "o.m(1,2)+','+new C(1,2,3).n;",
+             "2,3");
+    CHECK_JS("function f(){return {arguments}.arguments.length} f(1,2);", "2");
+    // Ordinary bindings of the same name win.
+    CHECK_JS("function f(arguments){return arguments} f(7);", "7");
+    CHECK_JS("function f(){var arguments; return arguments.length} f(1,2);", "2");
+    CHECK_JS("function f(){function g(){return arguments.length} return g(1)} f(1,2,3);", "1");
+    CHECK_JS("typeof arguments;", "undefined");
+
+    CHECK_JS("var f=function g(){return typeof g}; typeof g+','+f();", "undefined,function");
+    CHECK_JS("var f=function g(g){return g}; f(2);", "2");
+    CHECK_JS("var f=function g(){var g=4; return g}; f();", "4");
+    CHECK_JS("var f=function g(){g=1; return typeof g}; f();", "function");
+    CHECK_JS("var f=function g(){return (()=>g)()===f}; f();", "true");
+    CHECK_JS("(function(undefined){return typeof undefined})(1);", "undefined");
+    CHECK_JS("(undefined=>1)()+','+((a,undefined)=>a)(6);", "1,6");
+}
+
 } // namespace
 
 int main()
@@ -704,6 +740,7 @@ int main()
     TestLiteralForms();
     TestDecimals();
     TestCoreGlobals();
+    TestArgumentsAndSelfName();
 
     if (g_failures != 0)
     {
