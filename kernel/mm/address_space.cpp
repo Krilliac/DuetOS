@@ -81,9 +81,10 @@ constexpr u8 kMaxBorrowedRangePageTables =
 // paths. Plain globals because v0 has no AS allocator concurrency.
 // Saturating: class BB (wrap-to-zero defense gap). Reported by
 // inspect / health; never used for modular arithmetic.
-constinit util::SatU64 g_created = 0;
-constinit util::SatU64 g_destroyed = 0;
-constinit util::SatU64 g_cr3_switches = 0;
+// Atomic: no lock spans two address spaces being created, freed or activated.
+constinit util::SatAtomicU64 g_created = 0;
+constinit util::SatAtomicU64 g_destroyed = 0;
+constinit util::SatAtomicU64 g_cr3_switches = 0;
 
 // One boot-global reservation identity source. This deliberately does not
 // live in AddressSpace: a per-AS sequence combined with an owner pointer can
@@ -4861,11 +4862,14 @@ void DestroyAddressSpace(AddressSpace* as)
 
 AddressSpaceStats AddressSpaceStatsRead()
 {
+    const u64 created = g_created;
+    const u64 destroyed = g_destroyed;
     return AddressSpaceStats{
-        .created = g_created,
-        .destroyed = g_destroyed,
+        .created = created,
+        .destroyed = destroyed,
         .cr3_switches = g_cr3_switches,
-        .live = g_created - g_destroyed,
+        // One may be created and freed between the two reads.
+        .live = created > destroyed ? created - destroyed : 0,
     };
 }
 

@@ -412,13 +412,14 @@ constinit u32 g_last_kernel_irq_rip_head[acpi::kMaxCpus] = {};
 // per-class counter to zero and obscure attack-detection in
 // later audits. wiki/security/Linux-CVE-Audit.md class BB
 // (free-running counter wrap → defense gap).
-constinit util::SatU64 g_fault_access_violation = 0; // non-present #PF
-constinit util::SatU64 g_fault_nx_violation = 0;     // present + instr fetch
-constinit util::SatU64 g_fault_write_to_ro = 0;      // present + write
-constinit util::SatU64 g_fault_stack_overflow = 0;   // #PF cr2 near rsp
-constinit util::SatU64 g_fault_reserved_bit = 0;     // page-table poison
-constinit util::SatU64 g_fault_gp = 0;               // #GP
-constinit util::SatU64 g_fault_ud = 0;               // #UD
+// Atomic: two CPUs can fault at once, and no lock covers them.
+constinit util::SatAtomicU64 g_fault_access_violation = 0; // non-present #PF
+constinit util::SatAtomicU64 g_fault_nx_violation = 0;     // present + instr fetch
+constinit util::SatAtomicU64 g_fault_write_to_ro = 0;      // present + write
+constinit util::SatAtomicU64 g_fault_stack_overflow = 0;   // #PF cr2 near rsp
+constinit util::SatAtomicU64 g_fault_reserved_bit = 0;     // page-table poison
+constinit util::SatAtomicU64 g_fault_gp = 0;               // #GP
+constinit util::SatAtomicU64 g_fault_ud = 0;               // #UD
 
 // Recursive-fault sentinel. Set the moment a halt-bound path
 // (this dispatcher's kernel-mode Panic outcome OR core::Panic /

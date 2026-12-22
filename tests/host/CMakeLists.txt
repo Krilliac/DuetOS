@@ -12385,23 +12385,25 @@ if(NOT MSVC)
 endif()
 
 # What the exFAT driver remembers of the FAT ends with the block generation.
-add_host_test(exfat_device_change)
-target_compile_definitions(test_exfat_device_change PRIVATE DUETOS_HOST_TEST=1)
-target_sources(
-    test_exfat_device_change
-    PRIVATE
-        "${CMAKE_SOURCE_DIR}/../../kernel/fs/exfat.cpp"
-)
-add_dependencies(test_exfat_device_change duetos_exfat_host_rust)
-target_link_libraries(
-    test_exfat_device_change
-    PRIVATE
-        "${DUETOS_EXFAT_HOST_STATICLIB}"
-)
-set_property(
-    TARGET test_exfat_device_change
-    APPEND PROPERTY LINK_DEPENDS "${DUETOS_EXFAT_HOST_STATICLIB}"
-)
+if(NOT MSVC)
+    add_host_test(exfat_device_change)
+    target_compile_definitions(test_exfat_device_change PRIVATE DUETOS_HOST_TEST=1)
+    target_sources(
+        test_exfat_device_change
+        PRIVATE
+            "${CMAKE_SOURCE_DIR}/../../kernel/fs/exfat.cpp"
+    )
+    add_dependencies(test_exfat_device_change duetos_exfat_host_rust)
+    target_link_libraries(
+        test_exfat_device_change
+        PRIVATE
+            "${DUETOS_EXFAT_HOST_STATICLIB}"
+    )
+    set_property(
+        TARGET test_exfat_device_change
+        APPEND PROPERTY LINK_DEPENDS "${DUETOS_EXFAT_HOST_STATICLIB}"
+    )
+endif()
 
 # The DuetFS block-handle backend: runs of blocks, their bounds and cache_id.
 add_host_test(duetfs_block_runs)
@@ -13112,15 +13114,17 @@ add_test(NAME vblk_scratch_marker COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURC
 
 # s-disk-safety: the real exfat.cpp against a disk that is swapped under a
 # mount, and against a root directory longer than the format allows.
-foreach(exfat_case exfat_stale_device exfat_dir_bound)
-    add_host_test(${exfat_case})
-    target_compile_definitions(test_${exfat_case} PRIVATE DUETOS_HOST_TEST=1)
-    target_sources(test_${exfat_case} PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/fs/exfat.cpp")
-    add_dependencies(test_${exfat_case} duetos_exfat_host_rust)
-    target_link_libraries(test_${exfat_case} PRIVATE "${DUETOS_EXFAT_HOST_STATICLIB}")
-    set_property(TARGET test_${exfat_case} APPEND PROPERTY LINK_DEPENDS "${DUETOS_EXFAT_HOST_STATICLIB}")
-endforeach()
-host_kernel_function(exfat_stale_device fs/mount.cpp "MountId VfsMountForeignExfatReadOnly" exfat_stale_mount_foreign)
+if(NOT MSVC)
+    foreach(exfat_case exfat_stale_device exfat_dir_bound)
+        add_host_test(${exfat_case})
+        target_compile_definitions(test_${exfat_case} PRIVATE DUETOS_HOST_TEST=1)
+        target_sources(test_${exfat_case} PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/fs/exfat.cpp")
+        add_dependencies(test_${exfat_case} duetos_exfat_host_rust)
+        target_link_libraries(test_${exfat_case} PRIVATE "${DUETOS_EXFAT_HOST_STATICLIB}")
+        set_property(TARGET test_${exfat_case} APPEND PROPERTY LINK_DEPENDS "${DUETOS_EXFAT_HOST_STATICLIB}")
+    endforeach()
+    host_kernel_function(exfat_stale_device fs/mount.cpp "MountId VfsMountForeignExfatReadOnly" exfat_stale_mount_foreign)
+endif()
 if(TARGET test_dp_fat32_security)
     host_kernel_function(dp_fat32_security fs/mount.cpp "MountId VfsMountForeignFat32ReadOnly" dp_fat32_mount_foreign)
 endif()
