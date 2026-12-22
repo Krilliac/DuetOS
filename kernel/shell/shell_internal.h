@@ -33,7 +33,7 @@ namespace duetos::core
 {
 class ScopedProcessRef;
 struct SpawnStdioPipeConfig;
-}
+} // namespace duetos::core
 
 namespace duetos::core::shell::internal
 {

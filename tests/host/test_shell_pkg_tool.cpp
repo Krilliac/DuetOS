@@ -168,8 +168,8 @@ void TestInstallAuthority()
     g_world.child_exit = 1;
     const char* argv[] = {"duet-pkg", "install", "/a", "00", "/b"};
     EXPECT_EQ(ShellRunDuetPkg(5u, argv, true), 1);
-    const u64 want = Bit(duetos::core::kCapSerialConsole) | Bit(duetos::core::kCapFsRead) |
-                     Bit(duetos::core::kCapFsWrite);
+    const u64 want =
+        Bit(duetos::core::kCapSerialConsole) | Bit(duetos::core::kCapFsRead) | Bit(duetos::core::kCapFsWrite);
     EXPECT_EQ(g_world.caps.bits, want);
     EXPECT_EQ(g_world.ceiling.bits, want);
     EXPECT_TRUE(g_world.image == kImage);

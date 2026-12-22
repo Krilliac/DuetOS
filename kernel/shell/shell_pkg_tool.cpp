@@ -63,10 +63,10 @@ i32 ShellRunDuetPkg(u32 argc, const char* const* argv, bool writes_files)
     // Trusted root: the paths the admin typed name the same files here as in
     // the kernel shell. Trusted tick budget: the sandbox one kills a program
     // after 10 s of CPU time, which would cut off a large package half way.
-    const u64 pid = duetos::core::SpawnElfFile(
-        kToolPath, duetos::fs::RamfsDuetPkgBytes(), duetos::fs::RamfsDuetPkgSize(), caps,
-        duetos::fs::RamfsTrustedRoot(), duetos::mm::kFrameBudgetTrusted, duetos::core::kTickBudgetTrusted, caps,
-        kToolPath, argv, argc, nullptr, 0, &PreparePkgTool, &ctx);
+    const u64 pid = duetos::core::SpawnElfFile(kToolPath, duetos::fs::RamfsDuetPkgBytes(),
+                                               duetos::fs::RamfsDuetPkgSize(), caps, duetos::fs::RamfsTrustedRoot(),
+                                               duetos::mm::kFrameBudgetTrusted, duetos::core::kTickBudgetTrusted, caps,
+                                               kToolPath, argv, argc, nullptr, 0, &PreparePkgTool, &ctx);
     // The child holds its own write end; dropping ours makes its exit the end
     // of the stream.
     duetos::ipc::PipeReleaseWrite(pipe_idx);
