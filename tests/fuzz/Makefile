@@ -94,6 +94,7 @@ HARNESSES := $(BIN)/fuzz_iwl_fw $(BIN)/fuzz_rtl_fw $(BIN)/fuzz_bcm_fw $(BIN)/fuz
              $(BIN)/fuzz_deflate $(BIN)/fuzz_gzip $(BIN)/fuzz_zip \
              $(BIN)/fuzz_bmp $(BIN)/fuzz_tga $(BIN)/fuzz_jpeg $(BIN)/fuzz_png \
              $(BIN)/fuzz_webimg $(BIN)/fuzz_fwtables $(BIN)/fuzz_aml_eval \
+             $(BIN)/fuzz_duetfs \
              $(BIN)/fuzz_asn1 $(BIN)/fuzz_x509 $(BIN)/fuzz_fw_pkg \
              $(BIN)/fuzz_pe_exports $(BIN)/fuzz_vt $(BIN)/fuzz_disasm \
              $(BIN)/fuzz_edid $(BIN)/fuzz_cea861 \
@@ -757,6 +758,32 @@ $(BIN)/libduetos_fwtables_fuzz.a: host_shim/fwtables_fuzz_shim.rs $(FWTABLE_RLIB
 		$(foreach c,dmar ivrs smbios multiboot2,--extern duetos_$(c)=$(BIN)/libduetos_$(c).rlib) $< -o $@
 
 $(BIN)/fuzz_fwtables: fuzz_fwtables.cpp $(BIN)/libduetos_fwtables_fuzz.a host_shim/fuzz_fixup.h | $(BIN)
+	$(CXX) $(CXXFLAGS) $(filter-out %.h,$^) -o $@
+
+# DuetFS, the native filesystem. The only crate here with crates.io
+# dependencies, so cargo builds it, with the versions of the repository's
+# Cargo.lock. cargo runs from / because the build-std setting in the
+# repository's .cargo/config.toml applies to every directory below it and
+# cannot be switched off from the command line. -Z sanitizer needs the pinned
+# nightly, which rustup no longer finds from there, hence RUSTUP_TOOLCHAIN.
+DUETFS := $(FS)/duetfs
+DUETFS_TARGET := $(abspath $(BIN))/duetfs-target
+RUST_HOST := x86_64-unknown-linux-gnu
+DUETFS_DEPS := $(DUETFS_TARGET)/$(RUST_HOST)/release
+
+$(DUETFS_DEPS)/libduetfs.rlib: $(wildcard $(DUETFS)/src/*.rs) $(DUETFS)/Cargo.toml ../../Cargo.lock | $(BIN)
+	channel=$$(sed -n 's/^channel *= *"\(.*\)"/\1/p' ../../rust-toolchain.toml) && cd / && \
+		RUSTUP_TOOLCHAIN=$$channel CARGO_TARGET_DIR=$(DUETFS_TARGET) \
+		RUSTFLAGS="$(RUST_FUZZ_FLAGS) -C debug-assertions=on -Z sanitizer=address" \
+		CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_STRIP=none CARGO_PROFILE_RELEASE_OPT_LEVEL=2 \
+		cargo build --locked --release --lib --target $(RUST_HOST) --manifest-path $(DUETFS)/Cargo.toml
+	touch $@
+
+$(BIN)/libduetfs_fuzz.a: host_shim/duetfs_fuzz_shim.rs $(DUETFS_DEPS)/libduetfs.rlib | $(BIN)
+	$(RUSTC) --edition $(RUST_EDITION) -C panic=abort --crate-type staticlib \
+		-L dependency=$(DUETFS_DEPS)/deps --extern duetfs=$(DUETFS_DEPS)/libduetfs.rlib $< -o $@
+
+$(BIN)/fuzz_duetfs: fuzz_duetfs.cpp $(BIN)/libduetfs_fuzz.a host_shim/fuzz_fixup.h host_shim/fuzz_input.h | $(BIN)
 	$(CXX) $(CXXFLAGS) $(filter-out %.h,$^) -o $@
 
 # Each run-* keeps a persistent corpus and stops after 60 s.
