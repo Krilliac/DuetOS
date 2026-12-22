@@ -104,7 +104,8 @@ static inline int duet_fm_number(const unsigned short* tmpl, unsigned int* k, co
     {
         ++*k;
         const unsigned int at = (*idx)++;
-        return args != (const duet_fm_uptr*)0 && at < arg_count ? (int)(unsigned int)args[at] : 0;
+        const int arg = args != (const duet_fm_uptr*)0 && at < arg_count ? (int)(unsigned int)args[at] : 0;
+        return arg > 100000000 ? 100000000 : arg;
     }
     int v = 0;
     for (; tmpl[*k] >= (unsigned short)'0' && tmpl[*k] <= (unsigned short)'9'; ++*k)

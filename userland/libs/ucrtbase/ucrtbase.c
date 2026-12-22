@@ -816,6 +816,8 @@ static int vfmt_ex(char* buf, size_t cap, const char* fmt, va_list ap, int wide_
             if (*fmt == '*')
             {
                 prec = va_arg_ptr(ap, int);
+                if (prec > 100000000)
+                    prec = 100000000; /* more digits than any field holds; the padding below stays in range */
                 ++fmt;
             }
             else

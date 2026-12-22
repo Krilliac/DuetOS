@@ -818,6 +818,8 @@ static int m32_vfmt(char* out, size_t cap, const char* fmt, va_list ap)
             if (*p == '*')
             {
                 prec = va_arg(ap, int);
+                if (prec > 100000000)
+                    prec = 100000000; /* more digits than any field holds; the padding below stays in range */
                 ++p;
             }
             else

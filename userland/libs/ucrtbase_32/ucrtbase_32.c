@@ -2062,6 +2062,8 @@ static int u32_vfmt(void* out, size_t cap, const char* fmt, va_list ap, int wide
             if (*p == '*')
             {
                 prec = va_arg(ap, int); /* negative: as if none was given */
+                if (prec > 100000000)
+                    prec = 100000000; /* more digits than any field holds; the padding below stays in range */
                 ++p;
             }
             else

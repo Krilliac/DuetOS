@@ -427,6 +427,9 @@ void TestFormatMessagePositionalAndEscapes()
         {"%1!*.*s! %4!d!", {6, 4, w, 42}, "  .tex 42"},
         {"[%1!*.*s!]", {static_cast<duet_fm_uptr>(static_cast<std::uint32_t>(-6)), 4, w}, "[.tex  ]"},
         {"%1!.4X! %2!5.3d!", {0xBEu, 5}, "00BE   005"},
+        {"%1!.*s!", {0x7FFFFFFFu, z}, "abc"},
+        {"[%1!*s!]", {0x80000000u, z}, "[abc]"},
+        {"[%9!*.*s!]", {w}, "[]"}, // arguments that are not there
     };
     for (const PrecisionCase& c : cases)
     {
