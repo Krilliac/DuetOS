@@ -11561,3 +11561,9 @@ if(NOT MSVC)
             -Wno-conversion -Wno-sign-conversion -Wno-shadow -Wno-unused-function)
     endforeach()
 endif()
+
+# c-i2c-touchpad: AML a touchpad's _CRS / _DSM is written in (names and buffer
+# fields inside a method, joined templates, Switch, UUID comparison).
+add_host_test(aml_method_buffers)
+target_compile_definitions(test_aml_method_buffers PRIVATE DUETOS_HOST_TEST=1)
+target_sources(test_aml_method_buffers PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/acpi/aml_eval.cpp")

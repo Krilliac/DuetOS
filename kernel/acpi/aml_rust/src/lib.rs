@@ -1158,4 +1158,66 @@ mod tests {
         assert_eq!(fields[0].bit_offset, 0);
         assert_eq!(fields[0].bit_width, 8);
     }
+
+    // A device whose body holds buffer-field declarations and an If, the
+    // shape laptop firmware uses for its touchpad:
+    //   Device(TPD0) {
+    //       Name(SBFB, Buffer(2) {0, 0})
+    //       CreateWordField(SBFB, 0, BADR)
+    //       CreateField(SBFB, 0, 8, BITS)
+    //       If (One) { Name(HIDE, One) }
+    //       Name(_CID, One)
+    //   }
+    //   Name(LAST, Zero)
+    #[test]
+    fn device_scope_buffer_fields_and_if_do_not_end_the_walk() {
+        let inner: [u8; 53] = [
+            b'T', b'P', b'D', b'0', // name [0..4)
+            0x08, b'S', b'B', b'F', b'B', 0x11, 0x05, 0x0A, 0x02, 0x00, 0x00, // Name(SBFB, ..) [4..15)
+            0x8B, b'S', b'B', b'F', b'B', 0x00, b'B', b'A', b'D', b'R', // CreateWordField [15..25)
+            0x5B, 0x13, b'S', b'B', b'F', b'B', 0x00, 0x0A, 0x08, b'B', b'I', b'T', b'S', // CreateField [25..38)
+            0xA0, 0x08, 0x01, 0x08, b'H', b'I', b'D', b'E', 0x01, // If (One) { Name(HIDE, One) } [38..47)
+            0x08, b'_', b'C', b'I', b'D', 0x01, // Name(_CID, One) [47..53)
+        ];
+        let mut sdt = [0u8; 36 + 3 + 53 + 6];
+        sdt[36] = 0x5B;
+        sdt[37] = 0x82;
+        sdt[38] = 54; // PkgLength: itself + 53 bytes
+        sdt[39..92].copy_from_slice(&inner);
+        sdt[92..98].copy_from_slice(&[0x08, b'L', b'A', b'S', b'T', 0x00]);
+
+        let mut entries = [
+            empty_entry(),
+            empty_entry(),
+            empty_entry(),
+            empty_entry(),
+            empty_entry(),
+            empty_entry(),
+        ];
+        let mut regions = [empty_region()];
+        let mut fields = [empty_field()];
+        let (mut ec, mut rc, mut fc) = (0u32, 0u32, 0u32);
+        unsafe {
+            duetos_aml_walk_table(
+                sdt.as_ptr(),
+                sdt.len() as u32,
+                0,
+                entries.as_mut_ptr(),
+                entries.len() as u32,
+                &mut ec,
+                regions.as_mut_ptr(),
+                regions.len() as u32,
+                &mut rc,
+                fields.as_mut_ptr(),
+                fields.len() as u32,
+                &mut fc,
+            );
+        }
+        // The If body is skipped, not indexed: nothing here evaluates it.
+        assert_eq!(ec, 4);
+        assert_eq!(&entries[0].path[..6], b"\\TPD0\0");
+        assert_eq!(&entries[1].path[..11], b"\\TPD0.SBFB\0");
+        assert_eq!(&entries[2].path[..11], b"\\TPD0._CID\0");
+        assert_eq!(&entries[3].path[..6], b"\\LAST\0");
+    }
 }
