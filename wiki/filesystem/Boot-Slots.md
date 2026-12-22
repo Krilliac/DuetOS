@@ -15,9 +15,10 @@
 
 [`kernel/fs/boot_slot.{h,cpp}`](../../kernel/fs/boot_slot.h)
 implements the kernel-side primitives behind a two-slot redundant
-kernel layout on the ESP. The installer writes a new kernel image
-into the **inactive** slot, validates the on-disk artifact, then
-atomically flips the active-slot marker.
+kernel layout on the ESP. `update apply` stages a new kernel into the
+**inactive** slot; the installer writes both slots on a fresh ESP. Each
+validates the on-disk artifact and then makes the new slot **pending**.
+It becomes active only after a healthy boot.
 
 Rollback is counted in boot attempts, not time. A new slot gets 3
 tries. A kernel that hangs or panics stays stopped until someone resets
