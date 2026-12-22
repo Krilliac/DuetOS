@@ -9543,7 +9543,7 @@ lg_shell_kernel_line(lg_broker_sak_prompt security/broker.cpp kPwBufSize lg_bsp_
 fuvm_extract_span(lg_broker_sak_prompt security/broker.cpp "struct GuiPromptView" "bool secure = false;\n};" lg_bsp_gui_prompt_view)
 host_kernel_function(lg_broker_sak_prompt security/broker.cpp "void PaintGuiPrompt" lg_bsp_paint_gui_prompt)
 host_kernel_function(lg_broker_sak_prompt security/broker.cpp "void PaintGuiPromptThunk" lg_bsp_paint_gui_prompt_thunk)
-fuvm_extract_span(lg_broker_sak_prompt security/broker.cpp "enum class PromptRequest : u8" "PromptRequest::Close : PromptRequest::Ended;\n}" lg_bsp_prompt_request)
+fuvm_extract_span(lg_broker_sak_prompt security/broker.cpp "enum class PromptRequest : u8" "return PromptRequest::Ended;\n}" lg_bsp_prompt_request)
 host_kernel_function(lg_broker_sak_prompt security/broker.cpp "u64 PromptKeyTime" lg_bsp_prompt_key_time)
 host_kernel_function(lg_broker_sak_prompt security/broker.cpp "bool PromptYieldsToGate" lg_bsp_prompt_yields_to_gate)
 host_kernel_function(lg_broker_sak_prompt security/broker.cpp "bool DefaultPromptGui" lg_bsp_default_prompt_gui)
@@ -9588,6 +9588,7 @@ host_kernel_function(lg_ps2_inject_fairness drivers/input/ps2kbd.cpp "u16 Transl
 host_kernel_function(lg_ps2_inject_fairness drivers/input/ps2kbd.cpp "u16 TranslateFKey" lg_fair_translate_fkey)
 host_kernel_function(lg_ps2_inject_fairness drivers/input/ps2kbd.cpp "KeyEvent Ps2KeyboardReadEvent" lg_fair_read_event)
 host_kernel_function(lg_ps2_inject_fairness drivers/input/ps2kbd.cpp "void KeyboardInjectEvent" lg_fair_inject_event)
+host_kernel_function(lg_ps2_inject_fairness drivers/input/ps2kbd.cpp "void KeyboardWakeReaderAfter" lg_fair_wake_after)
 
 # rdbs: the runtime checker's boot-sector baseline/scan skip RAM-backed block
 # devices (the exFAT self-test disk "ramexfat" keeps its FAT at LBA 1); a real

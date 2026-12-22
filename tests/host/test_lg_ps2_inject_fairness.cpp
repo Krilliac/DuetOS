@@ -52,13 +52,32 @@ struct WaitQueue
     int unused = 0;
 };
 // Both rings empty: the kernel would park the reader. Every test below
-// keeps something queued, so getting here is a failure.
+// keeps something queued or a wake pending, so getting here is a failure.
 void WaitQueueBlock(WaitQueue*)
 {
     std::fprintf(stderr, "FAIL: the reader would block (both rings empty)\n");
     std::exit(1);
 }
 void WaitQueueWakeOne(WaitQueue*) {}
+duetos::u64 g_ticks = 100;
+void (*g_during_wait)() = nullptr; // runs half way through the next timed wait
+duetos::u64 SchedNowTicks()
+{
+    return g_ticks;
+}
+bool WaitQueueBlockTimeout(WaitQueue*, duetos::u64 ticks)
+{
+    if (g_during_wait != nullptr)
+    {
+        g_ticks += ticks / 2;
+        void (*const run)() = g_during_wait;
+        g_during_wait = nullptr;
+        run();
+        return true;
+    }
+    g_ticks += ticks;
+    return false;
+}
 } // namespace duetos::sched
 
 namespace duetos::drivers::input
@@ -95,6 +114,7 @@ void ResetAll()
     g_mods = Ps2ModifierState{};
     g_sak = SakFilter{};
     g_inject_served_last = false;
+    g_reader_wake_tick = 0;
 }
 
 // What IrqHandler does with a byte it read from the 8042.
@@ -127,6 +147,7 @@ namespace
 
 #include "lg_fair_read_event.inc"
 #include "lg_fair_inject_event.inc"
+#include "lg_fair_wake_after.inc"
 
 namespace
 {
@@ -276,6 +297,34 @@ void TestOrderWithinEachSourceIsKept()
         EXPECT_EQ(Ps2KeyboardReadEvent().code, static_cast<u16>(want));
 }
 
+// KeyboardWakeReaderAfter: one internal wake when the time is up, after
+// everything that is queued, and bytes that decode to no event do not lose it.
+void TestTimedWake()
+{
+    ResetAll();
+    KeyboardInjectEvent(RemoteKey('a'));
+    KeyboardWakeReaderAfter(50);
+    const u64 start = duetos::sched::g_ticks;
+    EXPECT_EQ(Ps2KeyboardReadEvent().code, static_cast<u16>('a'));
+    EXPECT_EQ(duetos::sched::g_ticks, start);
+
+    duetos::sched::g_during_wait = [] { Ps2Irq({0x7F, kE0}); }; // unmapped, and a lone prefix
+    KeyEvent ev = Ps2KeyboardReadEvent();
+    EXPECT_EQ(ev.code, static_cast<u16>(kKeyNone));
+    EXPECT_TRUE(ev.source == kKeySourceInternal);
+    EXPECT_EQ(duetos::sched::g_ticks, start + 50);
+
+    // Once only, and a key that is there when the time is up comes first.
+    ResetAll();
+    KeyboardWakeReaderAfter(1);
+    duetos::sched::g_ticks += 10;
+    KeyboardInjectEvent(RemoteKey('b'));
+    EXPECT_EQ(Ps2KeyboardReadEvent().code, static_cast<u16>('b'));
+    EXPECT_TRUE(Ps2KeyboardReadEvent().source == kKeySourceInternal);
+    EXPECT_EQ(g_reader_wake_tick, u64{0});
+    EXPECT_EQ(InjectDepth(), u64{0});
+}
+
 } // namespace
 
 } // namespace duetos::drivers::input
@@ -286,5 +335,6 @@ int main()
     duetos::drivers::input::TestFloodChordReleaseAndNextKey();
     duetos::drivers::input::TestPs2DoesNotHoldOffInjectedEvents();
     duetos::drivers::input::TestOrderWithinEachSourceIsKept();
+    duetos::drivers::input::TestTimedWake();
     return ::duetos_host_test::finish_main("lg_ps2_inject_fairness");
 }

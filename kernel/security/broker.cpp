@@ -93,17 +93,24 @@ enum class PromptRequest : u8
 // then stays until Enter or Esc, or until the typing has stopped this long.
 constexpr u64 kPromptOrphanQuietNs = 10ull * 1000ull * 1000ull * 1000ull; // 10 s
 
+// `ev` is the event the prompt just read. Only an internal wake closes the
+// prompt: a key that closed it would be lost, and the ones after it would go
+// to the focused window. While the prompt outlives its request it therefore
+// asks for a wake at the end of the quiet time.
 // `request_id` 0: the prompt runs inline for the keyboard reader itself and
 // has no request to lose. `last_key_ns` 0: nothing was typed.
-PromptRequest PromptRequestState(u64 request_id, u64 last_key_ns)
+PromptRequest PromptRequestState(const duetos::drivers::input::KeyEvent& ev, u64 request_id, u64 last_key_ns)
 {
     if (request_id == 0 || DeferredRequestLive(request_id))
         return PromptRequest::Live;
-    if (last_key_ns == 0)
-        return PromptRequest::Close;
     const u64 now = duetos::time::MonotonicNs();
-    const bool quiet = now > last_key_ns && now - last_key_ns >= kPromptOrphanQuietNs;
-    return quiet ? PromptRequest::Close : PromptRequest::Ended;
+    const u64 idle = now > last_key_ns ? now - last_key_ns : 0;
+    const bool quiet = last_key_ns == 0 || idle >= kPromptOrphanQuietNs;
+    if (quiet && ev.source == duetos::drivers::input::kKeySourceInternal)
+        return PromptRequest::Close;
+    const u64 wait_ns = quiet ? 0 : kPromptOrphanQuietNs - idle;
+    duetos::drivers::input::KeyboardWakeReaderAfter(wait_ns / duetos::time::TickPeriodNs() + 1);
+    return PromptRequest::Ended;
 }
 
 // Time of a local key press for PromptRequestState; never 0.
@@ -156,7 +163,7 @@ bool DefaultPromptCli(const char* reason, const char* origin, char* out_pw, u32 
         }
         // Checked on every event: a withdrawal is announced by an internal
         // wake, which the source filter below drops.
-        const PromptRequest request = PromptRequestState(request_id, last_key_ns);
+        const PromptRequest request = PromptRequestState(ev, request_id, last_key_ns);
         if (request == PromptRequest::Close)
         {
             ConsoleWrite("\n[elevate] the request has ended\n");
@@ -341,7 +348,7 @@ bool DefaultPromptGui(const char* reason, const char* origin, char* out_pw, u32 
         }
         // Checked on every event: a withdrawal is announced by an internal
         // wake, which the source filter below drops.
-        const PromptRequest request = PromptRequestState(request_id, last_key_ns);
+        const PromptRequest request = PromptRequestState(ev, request_id, last_key_ns);
         if (request == PromptRequest::Close)
         {
             repaint = true;
@@ -837,9 +844,14 @@ BrokerOutcome BrokerRequestElevation(const BrokerRequest& req)
         ZeroBuf(pw, sizeof(pw));
         const PromptResult got =
             RunPrompt(req.reason != nullptr ? req.reason : CapName(req.cap), req.origin, pw, sizeof(pw));
-        // No cooldown: this caller raised no prompt.
         if (got == PromptResult::Busy)
+        {
+            // Another request took the slot. No cooldown on the first try:
+            // this caller has raised no prompt then.
+            if (attempt != 0 && req.rate_limit)
+                ArmPromptCooldown(req.proc->pid, duetos::time::MonotonicNs());
             return BrokerOutcome::Busy;
+        }
         // The gate may have come up between Enter and this point: the text is
         // then neither counted against the account nor used.
         if (got != PromptResult::Answered || duetos::core::LoginIsActive())

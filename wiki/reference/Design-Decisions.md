@@ -19149,6 +19149,7 @@ Rejected:
 An elevation request is withdrawn when its program is killed or after two
 minutes. The prompt closes with it, except when a key was typed in the last ten
 seconds: then it stays until Enter, Esc or ten quiet seconds, and uses nothing.
+Only an internal wake closes it, never a key press.
 
 Rejected:
 - Closing at once in every case: a program could end its own request while the

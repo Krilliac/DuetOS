@@ -25,6 +25,7 @@
 #include "security/login.h"
 #include "security/secure_attention.h"
 #include "security/secure_attention_policy.h"
+#include "time/tick.h"
 #include "time/timekeeper.h"
 
 #include <deque>
@@ -119,6 +120,7 @@ u64 MonotonicNs()
 
 namespace duetos::drivers::input
 {
+void KeyboardWakeReaderAfter(u64) {}
 KeyEvent Ps2KeyboardReadEvent()
 {
     // What another task's DesktopCompose would paint right now: while a

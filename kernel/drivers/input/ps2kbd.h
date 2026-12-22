@@ -235,6 +235,13 @@ Ps2Stats Ps2KeyboardStats();
 /// injected event.
 void KeyboardInjectEvent(const KeyEvent& ev);
 
+/// Give the reader one internal wake event (kKeyNone, kKeySourceInternal) once
+/// `ticks` (at least 1) scheduler ticks have passed and it is waiting for
+/// input: whatever is queued is read first. A later call replaces an earlier
+/// one; a wake nobody needs any more is a no-op event. Call only on the task
+/// that reads the keyboard: the state has no lock.
+void KeyboardWakeReaderAfter(u64 ticks);
+
 /// Selectable scancode → ASCII keymap. Affects the PS/2
 /// translator only — xHCI HID keyboards already deliver
 /// decoded events via KeyboardInjectEvent and bypass this

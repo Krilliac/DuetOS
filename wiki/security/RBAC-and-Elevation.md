@@ -226,7 +226,8 @@ The broker resolves this by picking the path at call time:
 State is guarded by `g_deferred_lock`. Single-flight: a second concurrent
 deferred request returns `BrokerOutcome::Busy` at once (`NOT_ALL_ASSIGNED`
 for Win32 callers, "another request is waiting" from `elevate`) and arms no
-cooldown.
+cooldown. A caller that loses the slot between two tries has raised a prompt
+already, so its cooldown does start.
 
 A request always ends, so no program can hold the only slot:
 
@@ -237,9 +238,11 @@ A request always ends, so no program can hold the only slot:
 - Every request has an id. A prompt whose request was withdrawn closes by
   itself, and its answer can never reach a later request.
 - If the user was typing when the request was withdrawn, the prompt says so
-  and keeps the keyboard until Enter or Esc (or ten seconds without a key),
-  and uses nothing. Closing at once would send the rest of the password to
-  the focused window, which can be the asking program's.
+  and keeps the keyboard until Enter or Esc, and uses nothing. Closing at once
+  would send the rest of the password to the focused window, which can be the
+  asking program's. After ten seconds without a key it closes by itself, on a
+  timed wake of the keyboard reader (`KeyboardWakeReaderAfter`); a key press
+  never closes it.
 
 ### The login gate owns the keyboard
 
