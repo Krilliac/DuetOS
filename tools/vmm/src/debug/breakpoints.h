@@ -35,15 +35,31 @@ struct ImageSegment
 
 // Guest virtual -> guest physical. `walk(gva, gpa)` asks the guest's page
 // tables and is not used while paging is off.
+//
+// An address in the kernel image that the guest does not map right now is
+// looked up in `image`: the kernel stays where it was loaded. So its code and
+// data can be reached while boot.S is still in 32-bit mode, and while a user
+// page table without the kernel is active.
 template <typename Walk>
-bool ResolveGva(bool pagingOn, const std::vector<ImageSegment>& /*image*/, uint64_t gva, uint64_t& gpa, Walk&& walk)
+bool ResolveGva(bool pagingOn, const std::vector<ImageSegment>& image, uint64_t gva, uint64_t& gpa, Walk&& walk)
 {
-    if (!pagingOn)
+    if (pagingOn ? walk(gva, gpa) : gva < (1ull << 32))
     {
-        gpa = gva;
-        return gva < (1ull << 32);
+        if (!pagingOn)
+        {
+            gpa = gva;
+        }
+        return true;
     }
-    return walk(gva, gpa);
+    for (const ImageSegment& seg : image)
+    {
+        if (gva >= seg.gva && gva - seg.gva < seg.bytes)
+        {
+            gpa = seg.gpa + (gva - seg.gva);
+            return true;
+        }
+    }
+    return false;
 }
 
 enum class BpState
@@ -280,10 +296,11 @@ constexpr DebugTrap ClassifyDebugTrap(uint8_t vector, bool ownBreakpoint, bool s
     return stepArmed ? DebugTrap::OwnStep : DebugTrap::GuestDebug;
 }
 
-// The stub's answer to Z0.
-constexpr const char* InsertReply(BpState /*state*/)
+// The stub's answer to Z0. A pending breakpoint is OK: the stub keeps it and
+// plants it later. For an error gdb tells the user and does not resume.
+constexpr const char* InsertReply(BpState state)
 {
-    return "OK";
+    return state == BpState::Refused ? "E14" : "OK"; // 14 = EFAULT, as for 'm'
 }
 
 } // namespace duetos::vmm::debug

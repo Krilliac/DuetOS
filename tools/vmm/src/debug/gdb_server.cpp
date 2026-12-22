@@ -468,7 +468,14 @@ GdbServer::Resume GdbServer::ServeStopped(int sig)
                 SendPacket("E22");
                 continue;
             }
-            SendPacket(debug::InsertReply(m_bps.Insert(a)));
+            const debug::BpState state = m_bps.Insert(a);
+            if (state == debug::BpState::Pending)
+            {
+                std::printf("[vmm] gdb: breakpoint at 0x%llx is pending: nothing is mapped there yet\n",
+                            (unsigned long long)a);
+                std::fflush(stdout);
+            }
+            SendPacket(debug::InsertReply(state));
         }
         else if (cmd == 'z' && pkt[1] == '0')
         {
