@@ -150,6 +150,10 @@ void PolicyClearDoq();
 
 ResolverCounters CountersRead();
 
+/// NetDnsCacheRead behind the login-session check that every lookup goes through: a new session never sees the names
+/// of the last one.
+bool CacheRead(u32 index, DnsCacheView* out, u32* out_slots);
+
 #if defined(DUETOS_HOST_TEST)
 /// Host-test hook: override the X.509 verifier callback used by the kernel DoQ backend
 /// (e.g., to trust a synthetic test anchor). Pass nullptr to restore real `net::x509::Verify`.

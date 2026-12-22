@@ -304,10 +304,10 @@ void CmdCacheList()
     u32 slots = 0;
     u32 listed = 0;
     net::DnsCacheView view{};
-    (void)net::NetDnsCacheRead(0, &view, &slots);
+    (void)net::resolver::CacheRead(0, &view, &slots);
     for (u32 i = 0; i < slots; ++i)
     {
-        if (!net::NetDnsCacheRead(i, &view, nullptr))
+        if (!net::resolver::CacheRead(i, &view, nullptr))
             continue;
         ++listed;
         Out(view.name);
