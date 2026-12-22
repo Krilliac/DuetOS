@@ -207,6 +207,15 @@ bool DialogOnPress(u32 cx, u32 cy);
 /// if no dialog is active.
 void DialogCompose();
 
+/// The session that opened the dialog is going away: the sign-in gate came
+/// up, or the desktop is handed to another session. The dialog closes as
+/// Cancel, an answer that was given but has not run yet becomes Cancel, and
+/// the typed text is wiped. The opener's callback still fires with Cancel
+/// from the next DialogDrainResolved, so its own state does not stay stuck
+/// (DialogDismiss fires nothing). No-op when no dialog is up or pending.
+/// Caller holds the compositor lock; never calls a callback itself.
+void DialogCancelForSessionChange();
+
 /// Dismiss any active dialog without firing the callback.
 /// Used by the boot reaper / fault path to clear a stuck
 /// dialog. Production callers should let the user resolve

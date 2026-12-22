@@ -41,6 +41,7 @@
 #include "drivers/usb/usb_class_bind.h"
 #include "drivers/video/chrome_text.h"
 #include "drivers/video/console.h"
+#include "drivers/video/dialog.h"
 #include "drivers/video/duet_start_menu.h"
 #include "drivers/video/field_frame.h"
 #include "drivers/video/framebuffer.h"
@@ -357,6 +358,9 @@ constexpr DesktopScrubHook kDesktopScrubHooks[] = {
     {"start-menu", &duetos::drivers::video::DuetStartMenuResetForLogout},
     {"quick-launcher", &duetos::drivers::video::QuickLauncherResetForLogout},
     {"aero-start", &duetos::drivers::video::AeroStartMenuResetForLogout},
+    // A session change that raises no gate (`su` in the Terminal) must not
+    // leave the previous user's input box up for the next user's Enter.
+    {"dialog", &duetos::drivers::video::DialogCancelForSessionChange},
 };
 
 // In-RAM desktop app state of one session. No I/O.
@@ -1119,9 +1123,9 @@ void LoginDesktopScrubSelfTest()
     // Non-destructive: it only checks that the handover scrub table still
     // carries a hook for every desktop app that keeps session state. Each
     // hook's behaviour is covered by its own app test.
-    constexpr const char* kRequired[] = {"notes",      "files",          "calendar",  "browser",
-                                         "terminal",   "calculator",     "notify",    "clipboard",
-                                         "start-menu", "quick-launcher", "aero-start"};
+    constexpr const char* kRequired[] = {"notes",      "files",          "calendar",   "browser",
+                                         "terminal",   "calculator",     "notify",     "clipboard",
+                                         "start-menu", "quick-launcher", "aero-start", "dialog"};
     // One bit per row, from bit 0; the clipboard behaviour check below owns
     // 0x4000 and 0x8000 (the probe value carries 16 bits).
     static_assert(sizeof(kRequired) / sizeof(kRequired[0]) <= 14u, "row bits run into the behaviour bits");
@@ -1276,7 +1280,8 @@ void LoginStart(LoginMode mode)
     EndChangeStage();
     // Nothing typed or highlighted on the desktop waits behind the gate for
     // the next person's Enter: every lock, logout and switch-user path ends
-    // here. A same-user unlock finds the overlays closed, nothing else lost.
+    // here. A same-user unlock finds the overlays closed and an open input
+    // or confirm box cancelled, nothing else lost.
     ShellOverlaysCloseForGate();
     g_login.input_channels = 0u;
     g_login.gate_generation = AuthCurrentSession().generation;

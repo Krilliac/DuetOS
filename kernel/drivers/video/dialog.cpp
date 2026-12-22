@@ -715,4 +715,32 @@ void DialogDismiss()
     FramebufferDropSnapshot();
 }
 
+void DialogCancelForSessionChange()
+{
+    // An open dialog resolves as Cancel. Its callback still runs (from the
+    // next drain) so the opener clears its own "a dialog of mine is up"
+    // state, but nothing is confirmed.
+    Resolve(DialogResult::Cancel);
+    {
+        // An answer that was given but has not run yet becomes Cancel too:
+        // the readers do not drain while the gate is up, so an OK pressed
+        // just before the lock would otherwise run in the next session.
+        sync::SpinLockGuard guard(g_pending_lock);
+        if (g_pending.pending)
+        {
+            g_pending.result = DialogResult::Cancel;
+        }
+        for (u32 i = 0; i < kDialogInputMax; ++i)
+        {
+            g_pending.input_buf[i] = '\0';
+        }
+    }
+    // ResetState only cuts the string; the typed text itself goes as well.
+    for (u32 i = 0; i < kDialogInputMax; ++i)
+    {
+        g_state.input_buf[i] = '\0';
+    }
+    g_state.input_len = 0;
+}
+
 } // namespace duetos::drivers::video

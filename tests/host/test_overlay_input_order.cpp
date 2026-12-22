@@ -128,6 +128,7 @@ struct Fake
     // What the windows and widgets below were given, and what an app that
     // derives its press from its own previous-button bit made of it.
     std::vector<u8> app_masks;
+    u8 app_mask = 0;
     bool app_prev_left = false;
     u32 app_presses = 0;
     u32 app_releases = 0;
@@ -641,15 +642,23 @@ void Packet(u32 cx, u32 cy, u8 buttons, int wheel = 0)
         int source;
         u8 buttons;
     } p{wheel, 0, buttons};
+    // pointer_line_guard.h: the last mask the apps were given.
     struct
     {
         struct
         {
+            bool Held() const
+            {
+                return g.app_mask != 0;
+            }
             bool NeedsCancel(int) const
             {
                 return false;
             }
-            void Deliver(int, u8) {}
+            void Deliver(int, u8 mask)
+            {
+                g.app_mask = mask;
+            }
         } apps;
     } line_arbiter;
     const u8 buttons_eff = buttons;
@@ -868,6 +877,31 @@ void TestNothingBelowAnOverlaySeesThePointer()
     Packet(700, 100, 0);
     EXPECT_EQ(g.app_presses, 1u);
     EXPECT_EQ(g.app_releases, 1u);
+
+    // An app that got its press before the menu opened (Ctrl+Esc with the
+    // button held) is not left holding it: the release still arrives, and
+    // nothing after it.
+    Reset();
+    Packet(700, 100, 1);
+    g.duet_open = true;
+    Packet(701, 100, 1);
+    Packet(701, 100, 0);
+    EXPECT_EQ(g.app_presses, 1u);
+    EXPECT_EQ(g.app_releases, 1u);
+    const size_t packets_seen = g.app_masks.size();
+    Packet(702, 100, 0);
+    EXPECT_EQ(g.app_masks.size(), packets_seen);
+
+    // The console and the on-screen keyboard hide what they cover, and
+    // only that.
+    Reset();
+    g.quake_open = true;
+    g.osk_visible = true;
+    Packet(300, 100, 0); // over the console
+    Packet(400, 600, 0); // over the keyboard
+    EXPECT_EQ(g.app_masks.size(), static_cast<size_t>(0));
+    Packet(950, 400, 0); // beside both
+    EXPECT_EQ(g.app_masks.size(), static_cast<size_t>(1));
 }
 
 // ---- the modal dialog across a change of user ------------------------------

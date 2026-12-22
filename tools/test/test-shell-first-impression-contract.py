@@ -264,6 +264,7 @@ def main() -> int:
         ("start-menu", "DuetStartMenuResetForLogout"),
         ("quick-launcher", "QuickLauncherResetForLogout"),
         ("aero-start", "AeroStartMenuResetForLogout"),
+        ("dialog", "DialogCancelForSessionChange"),
     ):
         need(
             table is not None and f'"{row}"' in table.group(1) and hook in table.group(1),
@@ -278,6 +279,17 @@ def main() -> int:
     need(
         "CloseOverlaysForQuickLauncher();" in gate_close and "QuickLauncherClose();" in gate_close,
         "boot_tasks.cpp: ShellOverlaysCloseForGate does not close every overlay",
+    )
+    # The modal dialog and the drop-down console are overlays too: an input
+    # box one user filled in must not wait for the next user's Enter.
+    # Behaviour: tests/host/test_overlay_input_order.cpp.
+    need(
+        "DialogCancelForSessionChange();" in gate_close,
+        "boot_tasks.cpp: ShellOverlaysCloseForGate leaves an open dialog behind the gate",
+    )
+    need(
+        "QuakeShellClose();" in (function_body(boot, "void CloseOverlaysForQuickLauncher(") or ""),
+        "boot_tasks.cpp: the overlay closer leaves the drop-down console open",
     )
 
     # File names: the 1 Hz ticker walks the main drive off the compositor

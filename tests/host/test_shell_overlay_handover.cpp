@@ -183,6 +183,16 @@ void NotifyCenterResetForLogout()
 namespace duetos::drivers::video
 {
 
+// The closer also closes the drop-down console, and the gate and the scrub
+// table cancel an open dialog; both have their own test
+// (test_overlay_input_order.cpp).
+bool QuakeShellIsTargetOpen()
+{
+    return false;
+}
+void QuakeShellClose() {}
+void DialogCancelForSessionChange() {}
+
 // ---- the window registry -------------------------------------------------
 u32 WindowRegistryCount()
 {

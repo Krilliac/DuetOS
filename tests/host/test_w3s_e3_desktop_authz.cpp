@@ -124,6 +124,10 @@ void AeroStartMenuResetForLogout()
 {
     ++g_scrub_hook_calls;
 }
+void DialogCancelForSessionChange()
+{
+    ++g_scrub_hook_calls;
+}
 } // namespace duetos::drivers::video
 
 namespace duetos::core
