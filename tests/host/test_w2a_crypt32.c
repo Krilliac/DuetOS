@@ -282,8 +282,8 @@ static void test_hash_shared_core(void)
  * exactly that size, so ASan sees any byte past it. */
 static void test_binary_to_string_size_matches_output(void)
 {
-    static const unsigned int formats[] = {0u /* BASE64HEADER */, 1u /* BASE64 */, 3u /* REQUESTHEADER */,
-                                           4u /* HEX */, 0xcu /* HEXRAW */};
+    static const unsigned int formats[] = {0u /* BASE64HEADER */, 1u /* BASE64 */, 3u /* REQUESTHEADER */, 4u /* HEX */,
+                                           0xcu /* HEXRAW */};
     static const unsigned int flags[] = {0u, 0x80000000u /* NOCR */, 0x40000000u /* NOCRLF */};
     unsigned char data[200];
     for (unsigned int i = 0; i < sizeof(data); ++i)

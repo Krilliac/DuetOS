@@ -879,7 +879,7 @@ static long sh_reg_error(long long status)
         return 1018L; /* ERROR_KEY_DELETED */
     if (st == 0xC000014Du)
         return 1016L; /* ERROR_REGISTRY_IO_FAILED */
-    return 2L; /* ERROR_FILE_NOT_FOUND */
+    return 2L;        /* ERROR_FILE_NOT_FOUND */
 }
 
 /* Delete `name` under `parent` with everything below it, children first. The
@@ -894,8 +894,7 @@ static long sh_delete_tree(unsigned long long parent, const char* name)
     {
         /* u64-aligned: the kernel writes a 32-byte header, then the name. */
         unsigned long long stage[24];
-        const long long st =
-            shlwapi_sys_registry(9 /* enum key */, key, 0, (long long)stage, (long long)sizeof(stage));
+        const long long st = shlwapi_sys_registry(9 /* enum key */, key, 0, (long long)stage, (long long)sizeof(stage));
         if ((unsigned int)st == 0x8000001Au /* no more entries */)
             break;
         rc = sh_reg_error(st);

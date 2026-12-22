@@ -45,7 +45,7 @@ typedef unsigned short wchar_t16;
 #define STG_E_INVALIDHEADER 0x800300FBu
 #define STG_E_INVALIDNAME 0x800300FCu
 #define STG_E_INVALIDFLAG 0x800300FFu
-#define STG_E_REVERTED 0x80030102u /* the element was destroyed or reverted */
+#define STG_E_REVERTED 0x80030102u   /* the element was destroyed or reverted */
 #define STGM_ACCESS_MASK 0x00000003u /* 0 = STGM_READ */
 #define STGM_CREATE 0x00001000u
 #define STGM_TRANSACTED 0x00010000u
@@ -1031,7 +1031,8 @@ __declspec(dllexport) HRESULT CoGetClassObject(const void* rclsid, DWORD dwClsCt
         return E_INVALIDARG;
     /* 1. Process-local registered factories (CoRegisterClassObject). */
     int slot = -1;
-    void* factory = pin_registered_factory((const struct Guid*)rclsid, dwClsCtx ? dwClsCtx : CLSCTX_INPROC_SERVER, &slot);
+    void* factory =
+        pin_registered_factory((const struct Guid*)rclsid, dwClsCtx ? dwClsCtx : CLSCTX_INPROC_SERVER, &slot);
     if (factory)
     {
         IClassFactoryLike* cf = (IClassFactoryLike*)factory;

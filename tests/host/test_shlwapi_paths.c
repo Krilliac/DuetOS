@@ -274,8 +274,8 @@ static void test_join_answers(void)
 static void test_split_answers(void)
 {
     static const char* const kExt[][2] = {
-        {"C:\\dir.v1\\file", ""}, {"a.b c", ""},  {"f.tar.gz", ".gz"},
-        {"C:/x.y/z", ""},         {"a. b", ""},   {"C:\\d\\f.txt", ".txt"},
+        {"C:\\dir.v1\\file", ""}, {"a.b c", ""}, {"f.tar.gz", ".gz"},
+        {"C:/x.y/z", ""},         {"a. b", ""},  {"C:\\d\\f.txt", ".txt"},
     };
     for (unsigned i = 0; i < sizeof(kExt) / sizeof(kExt[0]); ++i)
     {
@@ -289,9 +289,8 @@ static void test_split_answers(void)
         int result;
         const char* out;
     } kSpec[] = {
-        {"C:\\file", 1, "C:\\"},     {"C:\\", 0, "C:\\"},          {"\\file", 1, "\\"},
-        {"file", 1, ""},             {"C:\\a\\b", 1, "C:\\a"},     {"C:\\a\\", 1, "C:\\a"},
-        {"\\\\srv\\sh", 1, "\\\\srv"}, {"C:file", 1, "C:"},
+        {"C:\\file", 1, "C:\\"},  {"C:\\", 0, "C:\\"},     {"\\file", 1, "\\"},           {"file", 1, ""},
+        {"C:\\a\\b", 1, "C:\\a"}, {"C:\\a\\", 1, "C:\\a"}, {"\\\\srv\\sh", 1, "\\\\srv"}, {"C:file", 1, "C:"},
     };
     WideBuf b;
     for (unsigned i = 0; i < sizeof(kSpec) / sizeof(kSpec[0]); ++i)

@@ -49,7 +49,7 @@ static const Row kRows[] = {
     {"app.exe \"C:\\My Files\\a --delete b.txt\"", 2, {"app.exe", "C:\\My Files\\a --delete b.txt"}},
     {"\"C:\\Program Files\\a.exe\" \"my file.txt\"", 2, {"C:\\Program Files\\a.exe", "my file.txt"}},
     {"p a\\\\\\b d\"e f\"g h", 4, {"p", "a\\\\\\b", "de fg", "h"}},
-    {"p a\\\\\\\"b c d", 4, {"p", "a\\\"b", "c", "d"}},          /* 2n+1: literal quote */
+    {"p a\\\\\\\"b c d", 4, {"p", "a\\\"b", "c", "d"}},         /* 2n+1: literal quote */
     {"p a\\\\\\\\\"b c\" d e", 4, {"p", "a\\\\b c", "d", "e"}}, /* 2n: quote mode */
     {"p \"\" x", 3, {"p", "", "x"}},
     {"  p x", 3, {"", "p", "x"}},
