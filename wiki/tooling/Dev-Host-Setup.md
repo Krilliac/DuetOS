@@ -45,7 +45,7 @@ sudo apt-get install -y binutils binutils-x86-64-linux-gnu gdbserver valgrind
 # Fuzz-target link runtime. `tests/fuzz` builds with
 # -fsanitize=fuzzer,address,undefined; clang ships the compiler
 # drivers but NOT libclang_rt.asan*.a, so without this every one of
-# the 37 targets fails at link with "cannot find
+# every target fails at link with "cannot find
 # .../libclang_rt.asan-x86_64.a" — a missing-package error that
 # reads like a code break until you look closely.
 sudo apt-get install -y libclang-rt-18-dev
@@ -100,8 +100,8 @@ Do **NOT** install for:
 ## Canonical smoke invocation
 
 After install, `DUETOS_TIMEOUT=20 tools/qemu/run.sh` is the canonical headless smoke
-invocation (see the script header for other env-var overrides). Once CI lands, the
-same install line goes in the workflow file.
+invocation (see the script header for other env-var overrides). CI installs the
+same packages in `.github/workflows/build.yml`.
 
 ## Smoke-harness gotchas
 
