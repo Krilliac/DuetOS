@@ -748,7 +748,9 @@ void FramebufferReinit();
 /// Drop the active framebuffer surface so a subsequent
 /// `FramebufferReinit` runs cleanly: clears Available(), zeroes
 /// the cached info, drops the present-hook + compose state, and
-/// resets the init-once guard. The MMIO mapping leaks (the arena
+/// resets the init-once guard. The compose shadow and the presented
+/// snapshot are freed, unless a compose is in flight (callers hold
+/// CompositorLock, so none is). The MMIO mapping leaks (the arena
 /// is a bump allocator); see FramebufferRebind for the same
 /// caveat. Idempotent.
 void FramebufferTeardown();
@@ -762,8 +764,8 @@ void FramebufferTeardown();
 /// shadow either reads out-of-bounds (new res larger) or mis-blits
 /// (new res smaller). No-op while a compose pass is active (the
 /// caller must not be mid-frame) and when no shadow exists yet.
-/// Returns the freed pages to the frame allocator — unlike
-/// `FramebufferTeardown`, which leaks them.
+/// Returns the freed pages to the frame allocator. `FramebufferTeardown`
+/// calls it too, unless a compose is in flight.
 void FramebufferDropComposeBuffers();
 
 /// True if init found a usable framebuffer and drawing is permitted.
