@@ -19877,3 +19877,12 @@ Rejected:
 - **A STALL on the LED report is an answer, not a failure**: that interface is not asked again until it is plugged in again. A timeout keeps its retries.
 - **One mutex owns the 8042 while the system runs**; a keyboard command waits for a restart or a sleep to finish. Ruled out: a "busy" flag that makes the command give up (a Caps Lock press during a restart would leave the light wrong, and a check before the write still races) and telling keyboard and mouse bytes apart by the status register's aux bit (some emulated controllers do not set it).
 - **The PS/2 keyboard and mouse are one suspend participant.** S0ix and a refused suspend resume in reverse order, and the keyboard's start-up switches the mouse port off.
+
+### An AML evaluation has one budget, and hitting it refuses the whole evaluation (2026-12-22, n-audit-drivers)
+
+- Live objects, stack and terms are counted for the evaluation as a whole, and the stack limit is measured, not derived from a depth. See [ACPI](../kernel/ACPI.md).
+
+Rejected:
+- Only raising the call depth for a Name: the operand, block and call limits still multiply to several times a task's stack, and a graph without a loop can run for years.
+- One depth limit small enough for the worst frame: the cost per level differs by a factor of five between the operators and between debug and release, so it would refuse real tables.
+- Giving up only on the object that hit the limit: a `Package` would hand out a value with a hole in it.
