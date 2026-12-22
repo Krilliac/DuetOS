@@ -20,6 +20,7 @@
 #include "subsystems/linux/syscall_socket.h"
 
 #include "arch/x86_64/serial.h"
+#include "core/panic.h"
 #include "ipc/kfile.h"
 #include "mm/paging.h"
 #include "net/dgram_stage.h"
@@ -41,6 +42,7 @@ constexpr i64 kEProtoNoSupport = -93;
 constexpr i64 kEAddrInUse = -98;
 constexpr i64 kENotConn = -107;
 constexpr i64 kENetDown = -100;
+constexpr i64 kETooManyRefs = -109;
 
 constexpr u64 kSockNonBlock = 0x800;
 constexpr u64 kSockCloExec = 0x80000;
@@ -68,6 +70,9 @@ constexpr u64 kIpv6V6Only = 26;
 
 constexpr i32 kScmRights = 1;
 constexpr u32 kScmMaxFdsPerMsg = 4;
+// Linux's MAX_RECURSION_LEVEL: a socket with more levels of queued sockets
+// below it cannot be sent.
+constexpr u32 kScmMaxNesting = 4;
 
 struct LinuxSockaddrIn
 {
@@ -133,21 +138,85 @@ void EnsureSocketPollWakeRegistered()
     ::duetos::net::SocketRegisterPollWakeCallback(&LinuxPollEventWake);
 }
 
-// The last KFile holder of `ref` is closing. Marking the incarnation closed
-// and draining it is one g_scm_lock transaction, so an EnqueueScmRights that
-// resolved this target before blocking in its send is refused afterwards.
-void DrainScmRightsForSocket(::duetos::net::SocketRef ref)
+// Socket releases in progress, one per task; guarded by g_scm_lock.
+using ScmRelease = ScmReleaseScope<::duetos::net::kSocketPoolCap>;
+ScmRelease* g_scm_releases = nullptr;
+
+u32 ScmSocketOf(const core::LinuxFdTransfer& t)
 {
-    if (!::duetos::net::SocketRefIsValid(ref))
-        return;
-    core::LinuxFdTransfer dropped[kScmMaxFdsPerMsg]{};
-    u32 count = 0;
+    return t.snapshot.state == 6 && t.kfile_ref != nullptr ? t.snapshot.first_cluster : ScmRightsQueue::kNoSlot;
+}
+
+// g_scm_lock held. The KObject and socket pool locks taken inside are leaves:
+// neither is ever held while entering this file.
+u32 FindUnreachableScmQueueLocked()
+{
+    return g_scm_rights.FindUnreachable(
+        &ScmSocketOf, [](const core::LinuxFdTransfer& t) { return ::duetos::ipc::KObjectRefcount(t.kfile_ref); },
+        [](u32 idx, u64 generation) { return ::duetos::net::SocketRefIsLive({idx, generation}); },
+        [](u32 idx) { return ::duetos::net::SocketPendingAcceptOf(idx); });
+}
+
+// Release the pool reference of every socket in this task's scope, then every
+// queue nobody can reach any more, until there is nothing left. Releasing a
+// transfer can destroy another socket's KFile; its SocketFdRelease finds the
+// scope and only adds to it, so the stack depth does not depend on how the
+// sockets were nested.
+void RunScmReleases(u32 first_idx)
+{
+    ScmRelease scope{};
+    scope.task = sched::CurrentTask();
+    if (first_idx < ::duetos::net::kSocketPoolCap)
+        scope.pending.Add(first_idx);
     {
         sync::SpinLockGuard guard(g_scm_lock);
-        count = g_scm_rights.Close(ref.idx, ref.generation, dropped);
+        scope.Link(&g_scm_releases);
     }
+    for (;;)
+    {
+        core::LinuxFdTransfer dropped[kScmMaxFdsPerMsg]{};
+        u32 count = 0;
+        u32 closing = ScmRightsQueue::kNoSlot;
+        {
+            sync::SpinLockGuard guard(g_scm_lock);
+            closing = scope.pending.Pop();
+            if (closing != ScmRightsQueue::kNoSlot)
+            {
+                // Marking the incarnation closed and draining it is one
+                // transaction, so an EnqueueScmRights that resolved this
+                // target before blocking in its send is refused afterwards.
+                const ::duetos::net::SocketRef ref = ::duetos::net::SocketRefOf(closing);
+                if (::duetos::net::SocketRefIsValid(ref))
+                    count = g_scm_rights.Close(ref.idx, ref.generation, dropped);
+            }
+            else
+            {
+                const u32 unreachable = FindUnreachableScmQueueLocked();
+                if (unreachable == ScmRightsQueue::kNoSlot)
+                {
+                    scope.Unlink(&g_scm_releases);
+                    return;
+                }
+                count = g_scm_rights.TakeAll(unreachable, dropped);
+            }
+        }
+        for (u32 i = 0; i < count; ++i)
+            core::LinuxFdTransferRelease(&dropped[i]);
+        if (closing != ScmRightsQueue::kNoSlot)
+            ::duetos::net::SocketRelease(closing);
+    }
+}
+
+// Would sending these descriptors nest sockets too deeply?
+bool ScmNestingTooDeep(const core::LinuxFdTransfer* transfers, u32 count)
+{
+    sync::SpinLockGuard guard(g_scm_lock);
     for (u32 i = 0; i < count; ++i)
-        core::LinuxFdTransferRelease(&dropped[i]);
+    {
+        if (g_scm_rights.NestedDeeperThan(ScmSocketOf(transfers[i]), kScmMaxNesting, &ScmSocketOf))
+            return true;
+    }
+    return false;
 }
 
 // Queue `transfers` for the exact target incarnation `target` captured before
@@ -837,6 +906,12 @@ static i64 SendMsgSocket(core::Process* p, u32 idx, u64 user_msg, u64 flags, boo
                 }
                 ++scm_count;
             }
+            if (ScmNestingTooDeep(scm_transfers, scm_count))
+            {
+                for (u32 j = 0; j < scm_count; ++j)
+                    core::LinuxFdTransferRelease(&scm_transfers[j]);
+                return kETooManyRefs;
+            }
             if (mh.msg_name != 0 && mh.msg_namelen > 0)
             {
                 char upath[::duetos::net::kSocketUnixPathCap];
@@ -1432,11 +1507,34 @@ i64 SocketFdWrite(u32 idx, u64 user_src, u64 len, bool nonblocking)
 
 void SocketFdRelease(u32 idx)
 {
-    // The KFile still holds its reference here, so SocketRefOf names this
-    // KFile's incarnation; closing it in the SCM table before the release
-    // makes drain + close atomic with respect to a concurrent enqueue.
-    DrainScmRightsForSocket(::duetos::net::SocketRefOf(idx));
-    ::duetos::net::SocketRelease(idx);
+    if (idx >= ::duetos::net::kSocketPoolCap)
+        return;
+    {
+        sync::SpinLockGuard guard(g_scm_lock);
+        if (ScmRelease* outer = ScmRelease::Find(g_scm_releases, sched::CurrentTask()); outer != nullptr)
+        {
+            // One KFile per socket reference: a slot cannot be pending twice.
+            KASSERT(!outer->pending.Has(idx), "linux/socket", "socket released twice");
+            outer->pending.Add(idx);
+            return;
+        }
+    }
+    RunScmReleases(idx);
+}
+
+void SocketFdHolderDropped()
+{
+    // Racy read, on purpose: a send that queues a descriptor right now still
+    // holds its own socket, and dropping that one runs this check again.
+    if (__atomic_load_n(&g_scm_rights.queued_total, __ATOMIC_RELAXED) == 0)
+        return;
+    {
+        sync::SpinLockGuard guard(g_scm_lock);
+        if (ScmRelease::Find(g_scm_releases, sched::CurrentTask()) != nullptr ||
+            FindUnreachableScmQueueLocked() == ScmRightsQueue::kNoSlot)
+            return;
+    }
+    RunScmReleases(ScmRightsQueue::kNoSlot);
 }
 
 bool SocketFdReadReady(u32 idx)

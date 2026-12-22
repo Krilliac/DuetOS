@@ -41,8 +41,18 @@ i64 DoSocketpair(u64 domain, u64 type, u64 protocol, u64 user_sv);
 i64 SocketFdRead(u32 idx, u64 user_dst, u64 len, bool nonblocking = false);
 i64 SocketFdWrite(u32 idx, u64 user_src, u64 len, bool nonblocking = false);
 
-// Called from syscall_file.cpp's DoClose dispatch arm.
+// Destroy callback of a socket's KFile: drops what is queued for the socket
+// (SCM_RIGHTS) and its pool reference. May run nested inside itself, when a
+// queued descriptor was the last one of another socket; the nested call only
+// notes the socket and the outermost one releases it, so stack use is bounded.
+// Task context, no spinlock held.
 void SocketFdRelease(u32 idx);
+
+// A reference to a socket's KFile was dropped and others may remain. When all
+// that remain are queued in sockets nobody can receive from, the destroy
+// callback would never run; this finds and releases them. Costs one load while
+// no descriptor is in flight anywhere. Task context, no spinlock held.
+void SocketFdHolderDropped();
 
 // Non-blocking readiness probes for poll/select/epoll_wait.
 bool SocketFdReadReady(u32 idx);

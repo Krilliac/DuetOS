@@ -41,6 +41,7 @@
 #include "subsystems/linux/devpts_linux.h"
 #include "subsystems/linux/signal_deliver.h"
 #include "subsystems/linux/syscall_internal.h"
+#include "subsystems/linux/syscall_socket.h"
 #include "subsystems/win32/custom.h"
 #include "subsystems/win32/registry.h"
 #include "subsystems/win32/section.h"
@@ -6562,6 +6563,8 @@ void LinuxFdAcquiredRelease(LinuxFdAcquired* acquired)
     LinuxFdClearSnapshot(&acquired->snapshot);
     ::duetos::ipc::KObjectRelease(object);
     LinuxFdReleaseOfd(ofd);
+    if (snap.state == 6)
+        ::duetos::subsystems::linux::internal::SocketFdHolderDropped();
     if (release_devpts)
         ::duetos::subsystems::linux::LinuxDevPtsOnFdClose(snap);
 }
@@ -6899,6 +6902,8 @@ void LinuxFdDetachedRelease(LinuxFdDetached* detached)
         ::duetos::subsystems::linux::internal::PosixMqClearNotifyForFd(owner_pid, source_fd, pool_idx);
     ::duetos::ipc::KObjectRelease(object);
     LinuxFdReleaseOfd(ofd);
+    if (state == 6)
+        ::duetos::subsystems::linux::internal::SocketFdHolderDropped();
     if (::duetos::subsystems::linux::LinuxDevPtsIsFd(snap))
         ::duetos::subsystems::linux::LinuxDevPtsOnFdClose(snap);
 }
@@ -6934,6 +6939,8 @@ void LinuxFdTransferRelease(LinuxFdTransfer* transfer)
     LinuxFdConsumeTransfer(transfer);
     ::duetos::ipc::KObjectRelease(object);
     LinuxFdReleaseOfd(ofd);
+    if (snap.state == 6)
+        ::duetos::subsystems::linux::internal::SocketFdHolderDropped();
     if (release_devpts)
         ::duetos::subsystems::linux::LinuxDevPtsOnFdClose(snap);
 }
@@ -7069,6 +7076,8 @@ bool LinuxFdImportExact(Process* destination, u32 destination_fd, LinuxFdTransfe
                                                                        displaced_snap.first_cluster);
     ::duetos::ipc::KObjectRelease(displaced_object);
     LinuxFdReleaseOfd(displaced_ofd);
+    if (displaced_snap.state == 6)
+        ::duetos::subsystems::linux::internal::SocketFdHolderDropped();
     if (::duetos::subsystems::linux::LinuxDevPtsIsFd(displaced_snap))
         ::duetos::subsystems::linux::LinuxDevPtsOnFdClose(displaced_snap);
     return true;

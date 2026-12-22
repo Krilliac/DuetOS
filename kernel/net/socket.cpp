@@ -2751,6 +2751,17 @@ SocketRef SocketFindUnixBoundRef(const char* path, u32 path_len, u16 type)
     return SocketRef{found, s.generation};
 }
 
+u32 SocketPendingAcceptOf(u32 idx)
+{
+    if (idx >= kSocketPoolCap)
+        return ~u32{0};
+    sync::SpinLockGuard guard(g_sock_lock);
+    const Socket& s = g_pool[idx];
+    if (!s.in_use || s.closing || s.loopback_pending_accept_idx < 0)
+        return ~u32{0};
+    return static_cast<u32>(s.loopback_pending_accept_idx);
+}
+
 bool SocketPairUnix(u16 type, i32* out_a, i32* out_b)
 {
     if (out_a == nullptr || out_b == nullptr)

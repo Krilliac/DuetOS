@@ -359,6 +359,10 @@ i32 SocketFindUnixBound(const char* path, u32 path_len, u16 type);
 SocketRef SocketUnixPeerRef(u32 idx);
 SocketRef SocketFindUnixBoundRef(const char* path, u32 path_len, u16 type);
 
+/// Slot of the connection waiting in listener `idx`'s backlog, or ~0u.
+/// Nothing but the listener refers to that socket until accept().
+u32 SocketPendingAcceptOf(u32 idx);
+
 /// Create a connected AF_UNIX socketpair (SOCK_STREAM or SOCK_DGRAM).
 bool SocketPairUnix(u16 type, i32* out_a, i32* out_b);
 

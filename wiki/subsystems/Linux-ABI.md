@@ -99,6 +99,12 @@ the `/dev/tty` path with and without it.
 
 **Socket fd data is cap-gated.** Every socket-family syscall number needs `kCapNet` at the dispatcher, and so do `read` / `write` on a socket fd. `readv` / `writev` and io_uring `READ` / `WRITE` use the same `DoRead` / `DoWrite` arms, so they are covered (`LinuxSocketFdIoAllowed`, `syscall_io.cpp`). A socket fd carries no authority of its own: one opened under an expired lease, or received over `SCM_RIGHTS`, moves no data without the live cap. A denial returns `-EACCES` and logs `[linux] denied socket-fd-io`.
 
+**Sockets in flight.** A descriptor sent with `SCM_RIGHTS` is owned by the receiving socket's queue (`scm_rights_queue.h`), and it can be a socket with a queue of its own. Three rules keep that bounded (`syscall_socket.cpp`):
+- Release is iterative. The outermost `SocketFdRelease` on a task works nested releases off in a loop, so `close()` uses the same stack for one socket and for a chain of 60.
+- Sockets that only queued messages still refer to, and that no reachable socket leads to, are released (a socket sent to itself, a cycle, a listener queued in its own pending connection). The check runs when a socket descriptor reference is dropped and costs one load while nothing is in flight.
+- Sending a socket with more than 4 levels of sockets queued below it fails with `-ETOOMANYREFS`, as in Linux. The payload is not sent.
+Host test: `test_linux_scm_rights_lifetime`.
+
 **Path policy.** `readlink` / `readlinkat` narrow `bufsiz` to 32-bit signed `int` (matching Linux `do_readlinkat`), reject `<= 0` with `-EINVAL` before copying the path or resolving `dirfd`, and bound the copy by the narrowed count; reading a real filesystem symlink needs `kCapFsRead` (non-symlinks return `-EINVAL` regardless of caps so glibc `realpath` works capless; a capless caller also gets `-EINVAL` for missing paths without probing the backing store); the process's own virtual links (`/proc/self`, `/proc/self/exe`, `/proc/self/fd/N`, `/dev/std*`) do not need `kCapFsRead`. `chdir` resolves its argument the way `open` does, stats it through the same `kCapFsRead` gate (`-ENOENT` / `-ENOTDIR` / `-EACCES`; `chdir("/")` is ungated), and stores the canonical absolute path. `openat2` checks every field of `struct open_how`:
 - `size < 24` gives `-EINVAL`; `size > 4096`, or any nonzero byte past byte 24, gives `-E2BIG`.
 - Unknown `O_*` bits, unknown `RESOLVE_*` bits, `BENEATH|IN_ROOT` together, or a `mode` without `O_CREAT` / `O_TMPFILE` give `-EINVAL`.

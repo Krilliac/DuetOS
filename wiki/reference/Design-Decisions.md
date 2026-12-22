@@ -19111,3 +19111,17 @@ Rejected:
 - W1C of EventOverflow in the drain (the old code): the unit stays stopped and
   nothing records that it needs a restart.
 - Forcing EventLogEn=0 while EventLogRun=1: the spec gives no such step.
+
+## 2026-12-21 - Unreachable in-flight sockets are found on drop, not by a sweeper
+
+Dropping a reference to a socket descriptor checks whether queued `SCM_RIGHTS`
+messages now hold the only references left, and releases what nobody can
+receive any more (`FindUnreachable`, `scm_rights_queue.h`). References are
+compared with the number of queued transfers under the queue lock, so the
+answer cannot go stale while it is acted on.
+
+Rejected:
+- Refusing to send AF_UNIX sockets at all: passing sockets is a normal use.
+- A periodic sweep: until it runs, `pipe()` and `socket()` fail for everyone.
+- Relying on the nesting limit to bound the release stack: a chain can also be
+  built from its tail, where every single send looks shallow.
