@@ -1470,3 +1470,10 @@ profiler have landed — see [Live Updates](../tooling/Live-Updates.md) and
 - **`displayd`:** revocable `DisplayMaster` hardware/compositor lease and transferable surface/input KObject kinds.
 - **`execd`:** sealed `SourceImage` and `LoadPlan` KObject kinds in `duet_kobject_type` plus replay-ledger commit wiring (`kernel/loader/execd_protocol.h` forbids inlining 18 KiB `LoadPlan` payloads over the 4 KiB endpoint frame cap).
 - **`serviced`:** authenticated `LifecycleBroker` manifest-snapshot, lifecycle-event, and reconciliation command ingress replacing the process-private `kDormantManifest` fixture.
+
+### Start menu and shell chrome follow-ups (fx-shell)
+
+- **File search beyond the main drive.** The start menu and the Quick Launcher find folders and files of `/duetfs` by name (`drive_index.{h,cpp}`: 32 names, breadth-first, refreshed once a second by the UI ticker). FAT (`/disks/...`) and ramfs names are not indexed and `FilesOpenPath` cannot walk to them; file contents are not searched. Needs a per-volume index and a Files entry point that takes a path on any volume.
+- **Recently used and pinned apps are not persisted or editable.** The recent list (`DuetStartMenuState::NoteLaunched`) lives for one boot; the pinned set is the fixed `kAeroStartPinnedApps`. Persist both in `SESSION.CFG` and add a pin / unpin gesture.
+- **Switch to TTY has no pointer path.** The classic Start menu's SYSTEM submenu carried it; it is Ctrl+Alt+T only now.
+- **Aero start menu still has its own app list and executor** (`AeroStartMenuState`, `ExecuteAeroStartAction`) beside the Quick Launcher catalog the Duet start menu uses; its "Recent & open" section lists hidden boot-time app windows as open and hands their titles to `FilesOpenPath` as if they were paths (refused with a toast). Move it onto `QuickLauncherCoreState` too, so those rows focus their window.

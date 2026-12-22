@@ -315,6 +315,14 @@ calls `WidgetTooltipTrack(cx, cy, now_tick)` every packet,
 and `DesktopCompose` calls `WidgetTooltipRender()` after
 chrome but before modal dialogs.
 
+Neither arms nor paints a tooltip while a shell overlay is up.
+`ShellOverlayIsOpen()` (`widget.h`) is the one answer to that question:
+the popup menu, the Quick Launcher, the Alt+Tab HUD and both start
+menus. The mouse reader's PE routing asks it too, so pointer motion
+inside an open start menu does not reach the Win32 window hidden under
+it. A new overlay goes into that function, not into a list at a call
+site (`tests/host/test_shell_overlay_guard.cpp`).
+
 ## Window Edge + Corner Resize
 
 A 4-px hit band along each window border flips the cursor to
@@ -480,12 +488,14 @@ painter can express. `AuroraWallpaperPaint` builds it:
 1. `linear-gradient(158deg, --bg-2, --bg-1 52%, --bg-0)`
 2. three radial accent blobs (teal 74%/20%, amber 16%/86%, teal 22%/14%)
 3. a 32-px hairline grid under a radial mask
-4. the hex-dump band — `((r*40+c)*1103515245+12345) & 0xff`, 24 bytes a
-   row, under a 105° linear mask
+4. the hex-dump band — **not painted**. It ran down the left side in the
+   8x8 font, under the desktop icons, and read as stray debug text rather
+   than a motif (see Design-Decisions, "Duet start menu, popup restyle,
+   island dock surface, no frame rate in the chrome, no hex band")
 5. the counter-rotating arcs watermark at 56% / 46%
 6. the vignette
 
-Layers 1–4 and 6 are static for a given (geometry, palette) pair and
+Layers 1–3 and 6 are static for a given (geometry, palette) pair and
 cost roughly 800 k per-pixel blends, so they are generated once into a
 cached full-screen surface (`AllocateContiguousFrames`, ~3 MB at
 1024 × 768) and blitted per compose; `DesktopCompose` skips its own
@@ -555,8 +565,11 @@ reserve. It now carries the three reference panels:
   runs at 1 Hz at best, so a sweeping second hand would claim a
   freshness the reading does not have.
 - **Kernel:** the scheduler-owned 1 Hz sample ring feeds a 46-px CPU
-  sparkline plus live/sleep/blocked/context-switch/FPS rows. FPS reuses
-  the compositor render-stat sampler instead of inventing a second rate.
+  sparkline plus cpu / ram / live / sleep / blocked / context-switch
+  rows, with the uptime (`FormatUptime`, `shell_stats_text.h`) beside the
+  sparkline. That slot showed frames per second until 2026-12-21; the
+  desktop repaints on change, so the honest idle reading was 0.4 to 7 FPS
+  and it looked like a failing machine.
 - **ABI peers:** the same scheduler sample carries process buckets for
   native, Win32 PE and Linux peers. The scheduler maintains one counted
   task representative per process so compositor paint can read the
@@ -596,14 +609,39 @@ Per `README.md` §10 the island's content is different from the strip's:
   has no framebuffer equivalent, so the halo is a hard 1-px accent
   ring);
 - START drops its label and paints the arcs mark alone at 44 px;
-- the right-hand reserve is 270 px, not 400 — the island's cells pack
+- the right-hand reserve is `RightReserve()` in `taskbar.cpp` (353 px
+  with the stats pill), not the strip's 460 — the island's cells pack
   tighter than the strip's.
 
-The right-hand stats pill now matches the README shape: CPU percent,
-a 52-px sparkline from the scheduler sample ring, FPS from
-`RenderFpsSample`, and the clock/date card. The scheduler-owned ring is
-shared with the desktop gadget column so the two surfaces report the
-same CPU answer.
+The right-hand stats pill carries CPU percent, a 52-px sparkline from
+the scheduler sample ring, and memory in use (`MEM nn%`,
+`MemoryUsedPercent` over `mm::SystemMemoryStatsRead`). The scheduler-owned
+ring is shared with the desktop gadget column so the two surfaces report
+the same CPU answer. The pill's right half was the README's "fps" until
+2026-12-21: a true number (`RenderFpsSample`) that reads as a fault on a
+compositor that only repaints on change. No chrome surface shows a frame
+rate now; `gfx stats` in the shell keeps the frame counters and prints
+the present rate since the previous reading (the sampler's one
+remaining caller).
+
+The island's surface treatment follows its rounded outline
+(`taskbar_island.h`, shared with `tests/host/test_shell_chrome_layout.cpp`):
+
+- **Shadow.** `RenderSoftShadowRounded` around the island's own rect with
+  the island's corner radius (bloom 14 px, two thirds of the theme's active
+  shadow opacity). It was a 6-px rectangle above the bar's bounding box,
+  which showed as a detached dark strip over the rounded top edge. The
+  full-width strip keeps the upward 6-px lift.
+- **Gloss.** Each row of the wash is clipped by `TaskbarIslandInnerSpan`
+  to the pixels inside the corner arc and the border, and its alpha follows
+  `TaskbarIslandGlossAlpha` (full at the top, a fifth at 44% of the height,
+  gone by 52%). It was a band inset a full radius from each end with a hard
+  terminator at half height: a square strip on a round surface.
+- **Icons.** App buttons, the search magnifier and the network / volume
+  tray cells draw from the shared set in `shell_icons.{h,cpp}`: 2-px
+  anti-aliased strokes on a 16-unit grid, the same glyphs the Duet start
+  menu uses. The earlier glyphs were 10-px drawings of 1-px rects and lines
+  scaled into a 16-px box.
 
 Together those put the island near the reference's ~65% of screen
 width. Hit rects follow the painted geometry, so click dispatch is
@@ -1114,9 +1152,11 @@ compose pass.
 The compositor owns a single global popup menu primitive
 (`kernel/drivers/video/menu.{h,cpp}`) used by:
 
-- **Native menus**: Start menu, desktop right-click,
-  per-window right-click, title-bar (NC) right-click system
-  menu, and the Files-app per-row context menu.
+- **Native menus**: desktop right-click, taskbar and taskbar-tab
+  right-click, per-window right-click, title-bar (NC) right-click system
+  menu, and the Files-app per-row context menu. The Start menu is not
+  one of them any more: it is a separate overlay
+  ([Start Menu](../kernel/Start-Menu.md)).
 - **PE TrackPopupMenu**: USER32's `TrackPopupMenu` /
   `TrackPopupMenuEx` marshal the userland HMENU into a fixed
   request struct and issue `SYS_WIN_TRACK_POPUP` (173). The
@@ -1136,6 +1176,32 @@ Capabilities of the primitive:
   submenu, Left pops one panel (or closes at root).
 - Per-item flags: `kMenuItemFlagDisabled`, `kMenuItemFlagChecked`,
   `kMenuItemFlagSubmenu`, `kMenuItemFlagSeparator`.
+
+Look and geometry (`menu_layout.h`, shared with
+`tests/host/test_shell_chrome_layout.cpp`):
+
+- A panel is 240 px wide with 5 px of padding above the first and below
+  the last row. Text rows are 28 px; a separator is a 9 px row with a
+  hairline, so a row's top is a running sum (`MenuRowTop`), and paint and
+  hit-test both go through it.
+- Corners follow the theme: `MenuCornerRadius(Theme::surface_radius)`,
+  capped at 10 px, square on the flat palettes. The shadow is
+  `RenderSoftShadowRounded` with the same radius.
+- Labels are centred on the font's cap height (`ChromeTextCenterY`,
+  `chrome_text_layout.h`), which reads the cap height from the chrome
+  font's own `H`. The old fixed 7 px offset under a 13 px TTF baseline put
+  the text on the row separators.
+- Kernel-authored labels are sentence case. Text after a TAB in a label
+  (`"Copy\tCtrl+C"`, the Win32 accelerator convention) is the row's
+  shortcut, drawn right-aligned in muted ink; only chords that do exactly
+  what the row does are listed. A label wider than its row ends in `..`.
+- Row states: hover (accent wash plus outline on rounded palettes, the
+  solid accent bar on flat ones, ink chosen for contrast), disabled (dim
+  ink, no hover), submenu (a chevron; the row stays lit while its child
+  panel is open), checked (a check mark in a gutter the panel reserves
+  only when a row is checked).
+- A submenu opens beside its parent row, tucked 4 px under the parent's
+  edge, and flips to the parent's left when the right side has no room.
 
 Right-click dispatch in the mouse-reader (`kernel/core/main.cpp`):
 
@@ -1357,8 +1423,9 @@ the caller owns. In-kernel native apps are trusted code and call the compositor 
   the timer is registered are silent.
 - **Accessibility output and entry points (2026-12-19)**:
   - *On-screen keyboard*: opened with Ctrl+Alt+O, menu action 51
-    (`kMenuActionToggleOsk`: Start menu root, desktop right-click menu,
-    Aero Start all-apps) or Settings > Display (toggle / O key), all through
+    (`kMenuActionToggleOsk`: the Duet start menu's app list, the desktop
+    right-click menu, Aero Start all-apps) or Settings > Display (toggle /
+    O key), all through
     `OskToggleWithNotice`. Its keys are injected into the kernel keyboard
     queue (`KeyboardInjectEvent`), so they reach hotkeys, the IME and the
     active app like physical keys. Not available while the GUI login gate
@@ -1492,7 +1559,7 @@ the caller owns. In-kernel native apps are trusted code and call the compositor 
   `TaskbarRedraw` and `TaskbarStartBounds`. On Aurora island themes,
   START paints as a sheer rounded 44×36 dark cell carrying the dual-ABI
   teal + amber Duet arcs mark with distinct idle, hovered, and
-  menu-open (`MenuIsStartMenuOpen()`) states rather than a solid
+  menu-open (`DuetStartMenuIsOpen()`) states rather than a solid
   `taskbar_accent` block. Non-island palettes retain their solid accent
   fill, top ridge highlight, and text label.
 - **Native app client-rect hit-testing**: all native desktop apps

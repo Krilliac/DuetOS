@@ -18,7 +18,7 @@
  *                 Calculator, Settings, SysMon, Help) + Recent/Open docs list.
  *   - Right rail: ABI filter chips (All / DUET / PE64 / ELF) + All Installed
  *                 Apps scrollable list with color-coded ABI badges.
- *   - Footer    : User badge (`nathan@duet`) + Lock / Restart / S3 Sleep /
+ *   - Footer    : User badge (the signed-in name) + Lock / Restart / S3 Sleep /
  *                 Shutdown power actions.
  *
  * Context: kernel renderer runs under CompositorLock; pure state is lock-free.
@@ -437,7 +437,7 @@ class AeroStartMenuState
         pending_action_ = {};
         if (user_label_[0] == '\0')
         {
-            detail::AeroStartCopyStr(user_label_, kAeroStartLabelCap, "nathan@duet");
+            detail::AeroStartCopyStr(user_label_, kAeroStartLabelCap, "user");
         }
 
         // Built-in DUET native apps (all ThemeRole entries + system utilities).
@@ -471,7 +471,7 @@ class AeroStartMenuState
         AddInstalledMenuApp("Linux ELF Shell", "elf linux bash io_uring", kAeroStartActionElfShell, kAeroStartAbiElf);
 
         // Default recent documents / paths.
-        AddRecentDoc("/duetfs/home/nathan", "/duetfs/home/nathan", kAeroStartAbiDuet);
+        AddRecentDoc("/duetfs/home", "/duetfs/home", kAeroStartAbiDuet);
         AddRecentDoc("theme.h", "/duetfs/projects/duetos/theme.h", kAeroStartAbiDuet);
         AddRecentDoc("Studio3D.exe", "APPS/STUDIO3D.EXE", kAeroStartAbiPe64);
         AddRecentDoc("wg0.conf", "/duetfs/etc/wg0.conf", kAeroStartAbiElf);
@@ -578,6 +578,21 @@ class AeroStartMenuState
         {
             pending_action_ = {};
         }
+    }
+
+    /// Forget what one session left here, for the desktop handover: closed,
+    /// no query, no pending action, the signed-in name back to the neutral
+    /// default, and the app / recent lists rebuilt from the built-in set
+    /// (they carried the previous session's window titles).
+    constexpr void ResetForLogout() noexcept
+    {
+        Close(true);
+        for (u32 i = 0u; i < kAeroStartLabelCap; ++i)
+        {
+            user_label_[i] = '\0';
+        }
+        ClearRecentDocs();
+        ResetDefaults();
     }
 
     constexpr void Toggle() noexcept
@@ -1068,6 +1083,10 @@ class AeroStartMenuState
 
 void AeroStartMenuOpen(u32 anchor_x = 10u);
 void AeroStartMenuClose();
+/// Desktop handover (login.cpp kDesktopScrubHooks): the menu passes to
+/// another session closed and empty (AeroStartMenuState::ResetForLogout),
+/// with no input-line mark. Caller holds the compositor lock.
+void AeroStartMenuResetForLogout();
 void AeroStartMenuToggle(u32 anchor_x = 10u);
 bool AeroStartMenuIsOpen();
 void AeroStartMenuRedraw();
@@ -1083,6 +1102,5 @@ AeroStartAction AeroStartMenuTakePendingAction();
 /// with the take, under the compositor lock.
 bool AeroStartMenuNeedsRemoteLine();
 void AeroStartMenuRefreshUserApps();
-void AeroStartMenuSetUserLabel(const char* label);
 
 } // namespace duetos::drivers::video

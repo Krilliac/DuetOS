@@ -8970,8 +8970,9 @@ add_test(NAME l07_desktop_input_wiring_contract COMMAND ${Python3_EXECUTABLE} "$
 # press is never completed by a Local packet; also pins the coalescer's never-fold-across-lines rule.
 add_host_test(pointer_line_guard)
 
-# L07 fix cycle 5: an overlay action (Quick Launcher, Aero start menu) runs on the Remote line when Remote input opened
-# or fed the overlay, even when a Local Enter activates it. Lifts the real wrappers and the reader's line-binding step.
+# L07 fix cycle 5: an overlay action (Quick Launcher, Aero start menu, Duet start menu) runs on the Remote line when
+# Remote input opened or fed the overlay, even when a Local Enter activates it. Lifts the real wrappers and the reader's
+# line-binding step.
 add_host_test(l07_overlay_line)
 target_compile_definitions(test_l07_overlay_line PRIVATE DUETOS_HOST_TEST=1)
 host_kernel_function(l07_overlay_line drivers/video/quick_launcher.cpp "void SyncLauncherOpenAtomic" l07_ql_sync_open_atomic)
@@ -8987,6 +8988,16 @@ host_kernel_function(l07_overlay_line drivers/video/aero_start_menu.cpp "bool Ae
 host_kernel_function(l07_overlay_line drivers/video/aero_start_menu.cpp "bool AeroStartMenuFeedChar" l07_as_feed_char)
 host_kernel_function(l07_overlay_line drivers/video/aero_start_menu.cpp "AeroStartAction AeroStartMenuTakePendingAction" l07_as_take_pending)
 host_kernel_function(l07_overlay_line drivers/video/aero_start_menu.cpp "bool AeroStartMenuNeedsRemoteLine" l07_as_needs_remote_line)
+host_kernel_function(l07_overlay_line drivers/video/duet_start_menu.cpp "void DuetSyncOpen" l07_ds_sync_open)
+host_kernel_function(l07_overlay_line drivers/video/duet_start_menu.cpp "void DuetAfterInput" l07_ds_after_input)
+host_kernel_function(l07_overlay_line drivers/video/duet_start_menu.cpp "void DuetStartMenuOpen" l07_ds_open)
+host_kernel_function(l07_overlay_line drivers/video/duet_start_menu.cpp "bool DuetStartMenuIsOpen" l07_ds_is_open)
+host_kernel_function(l07_overlay_line drivers/video/duet_start_menu.cpp "bool DuetStartMenuHandleMouse" l07_ds_handle_mouse)
+host_kernel_function(l07_overlay_line drivers/video/duet_start_menu.cpp "bool DuetStartMenuWheel" l07_ds_wheel)
+host_kernel_function(l07_overlay_line drivers/video/duet_start_menu.cpp "bool DuetStartMenuFeedKey" l07_ds_feed_key)
+host_kernel_function(l07_overlay_line drivers/video/duet_start_menu.cpp "bool DuetStartMenuFeedChar" l07_ds_feed_char)
+host_kernel_function(l07_overlay_line drivers/video/duet_start_menu.cpp "QuickLaunchAction DuetStartMenuTakePendingAction" l07_ds_take_pending)
+host_kernel_function(l07_overlay_line drivers/video/duet_start_menu.cpp "bool DuetStartMenuNeedsRemoteLine" l07_ds_needs_remote_line)
 host_kernel_function(l07_overlay_line core/boot_tasks.cpp "void ExecuteQuickLaunchActionOnItsLine" l07_exec_quick_on_its_line)
 host_kernel_function(l07_overlay_line core/boot_tasks.cpp "void ExecuteAeroStartActionOnItsLine" l07_exec_start_on_its_line)
 host_kernel_function(l07_overlay_line drivers/video/menu.cpp "u32 PanelHeightFor" l07_menu_panel_height_for)
@@ -11698,3 +11709,75 @@ host_kernel_function(win32_memory_status ../userland/libs/kernel32/kernel32_sync
 host_kernel_function(win32_memory_status ../userland/libs/kernel32/kernel32_io.c "__declspec(dllexport) BOOL GetPhysicallyInstalledSystemMemory" wms_installed64)
 host_kernel_function(win32_memory_status ../userland/libs/kernel32_32/kernel32_32_misc.c "__declspec(dllexport) BOOL __stdcall GlobalMemoryStatusEx" wms_ex32)
 host_kernel_function(win32_memory_status ../userland/libs/kernel32_32/kernel32_32_misc.c "__declspec(dllexport) void __stdcall GlobalMemoryStatus" wms_legacy32)
+
+# fx-shell: the Duet start menu's pure state machine and layout (open, type to find apps / windows / settings / paths,
+# arrows, Enter, Esc, mouse, power section, paging the app list with the pointer alone, recently used).
+add_host_test(duet_start_menu)
+
+# fx-shell: popup menu geometry and label split, cap-height text centring, the island dock's gloss / shadow geometry,
+# and the memory / uptime readouts that replaced the FPS figure.
+add_host_test(shell_chrome_layout)
+
+# fx-shell review: no hover tooltip arms or paints while a shell overlay (popup menu, Quick Launcher, Alt+Tab HUD, Duet or
+# Aero start menu) is up. Compiles the kernel's own WidgetTooltipTrack / WidgetTooltipRender against recording stand-ins.
+add_host_test(shell_overlay_guard)
+host_kernel_function_optional(shell_overlay_guard drivers/video/widget.cpp "bool ShellOverlayIsOpen" sog_shell_overlay_is_open)
+host_kernel_function(shell_overlay_guard drivers/video/widget.cpp "void WidgetTooltipTrack" sog_tooltip_track)
+host_kernel_function(shell_overlay_guard drivers/video/widget.cpp "void WidgetTooltipRender" sog_tooltip_render)
+
+# fx-shell review: a path chosen in the start menu or the Quick Launcher is split into the folder names Files walks
+# (kernel/apps/files_path.h); anything the breadcrumb cannot hold exactly is refused. The walk is the kernel's own
+# FilesOpenPath and its helpers, run over a fake volume served through duetfs_readdir.
+add_host_test(files_open_path)
+host_kernel_function(files_open_path apps/files.cpp "void RescanDuetFs" fop_rescan_duetfs)
+host_kernel_function(files_open_path apps/files.cpp "void EnterDriveRoot" fop_enter_drive_root)
+host_kernel_function(files_open_path apps/files.cpp "bool DuetFsEnter" fop_duetfs_enter)
+host_kernel_function(files_open_path apps/files.cpp "bool FilesOpenPath" fop_files_open_path)
+
+# fx-shell review 2: the start menus and the Quick Launcher across a user switch (the gate closes them, the desktop
+# handover resets them: a query staged by one user must not run on the next user's Enter), and which hidden windows
+# their catalogs offer as minimized. The kernel's own overlay wrappers, LoginStart and the scrub table run over
+# stand-ins; a function the tree lacks extracts empty and the behaviour fails at run time.
+add_host_test(shell_overlay_handover)
+target_compile_definitions(test_shell_overlay_handover PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(shell_overlay_handover drivers/video/quick_launcher.cpp "void SyncLauncherOpenAtomic" soh_ql_sync_open_atomic)
+host_kernel_function(shell_overlay_handover drivers/video/quick_launcher.cpp "void QuickLauncherOpen" soh_ql_open)
+host_kernel_function(shell_overlay_handover drivers/video/quick_launcher.cpp "void QuickLauncherOpenPalette" soh_ql_open_palette)
+host_kernel_function(shell_overlay_handover drivers/video/quick_launcher.cpp "void QuickLauncherClose" soh_ql_close)
+host_kernel_function(shell_overlay_handover drivers/video/quick_launcher.cpp "bool QuickLauncherIsOpen" soh_ql_is_open)
+host_kernel_function(shell_overlay_handover drivers/video/quick_launcher.cpp "bool QuickLauncherFeedKey" soh_ql_feed_key)
+host_kernel_function(shell_overlay_handover drivers/video/quick_launcher.cpp "bool QuickLauncherFeedChar" soh_ql_feed_char)
+host_kernel_function(shell_overlay_handover drivers/video/quick_launcher.cpp "QuickLaunchAction QuickLauncherTakePendingAction" soh_ql_take_pending)
+host_kernel_function_optional(shell_overlay_handover drivers/video/quick_launcher.cpp "void QuickLauncherResetForLogout" soh_ql_reset_for_logout)
+host_kernel_function(shell_overlay_handover drivers/video/aero_start_menu.cpp "void AeroStartMenuOpen" soh_as_open)
+host_kernel_function(shell_overlay_handover drivers/video/aero_start_menu.cpp "void AeroStartMenuClose" soh_as_close)
+host_kernel_function(shell_overlay_handover drivers/video/aero_start_menu.cpp "bool AeroStartMenuIsOpen" soh_as_is_open)
+host_kernel_function(shell_overlay_handover drivers/video/aero_start_menu.cpp "bool AeroStartMenuFeedKey" soh_as_feed_key)
+host_kernel_function(shell_overlay_handover drivers/video/aero_start_menu.cpp "bool AeroStartMenuFeedChar" soh_as_feed_char)
+host_kernel_function(shell_overlay_handover drivers/video/aero_start_menu.cpp "AeroStartAction AeroStartMenuTakePendingAction" soh_as_take_pending)
+host_kernel_function_optional(shell_overlay_handover drivers/video/aero_start_menu.cpp "void AeroStartMenuResetForLogout" soh_as_reset_for_logout)
+host_kernel_function(shell_overlay_handover drivers/video/duet_start_menu.cpp "void DuetSyncOpen" soh_ds_sync_open)
+host_kernel_function(shell_overlay_handover drivers/video/duet_start_menu.cpp "void DuetAfterInput" soh_ds_after_input)
+host_kernel_function(shell_overlay_handover drivers/video/duet_start_menu.cpp "void DuetStartMenuOpen" soh_ds_open)
+host_kernel_function(shell_overlay_handover drivers/video/duet_start_menu.cpp "void DuetStartMenuClose" soh_ds_close)
+host_kernel_function(shell_overlay_handover drivers/video/duet_start_menu.cpp "bool DuetStartMenuIsOpen" soh_ds_is_open)
+host_kernel_function(shell_overlay_handover drivers/video/duet_start_menu.cpp "bool DuetStartMenuFeedKey" soh_ds_feed_key)
+host_kernel_function(shell_overlay_handover drivers/video/duet_start_menu.cpp "bool DuetStartMenuFeedChar" soh_ds_feed_char)
+host_kernel_function(shell_overlay_handover drivers/video/duet_start_menu.cpp "QuickLaunchAction DuetStartMenuTakePendingAction" soh_ds_take_pending)
+host_kernel_function_optional(shell_overlay_handover drivers/video/duet_start_menu.cpp "void DuetStartMenuResetForLogout" soh_ds_reset_for_logout)
+host_kernel_function(shell_overlay_handover core/boot_tasks.cpp "void CloseOverlaysForQuickLauncher" soh_close_overlays)
+host_kernel_function_optional(shell_overlay_handover core/boot_tasks.cpp "void ShellOverlaysCloseForGate" soh_overlays_close_for_gate)
+host_kernel_function(shell_overlay_handover security/login.cpp "void LoginActiveStore" soh_login_active_store)
+host_kernel_function(shell_overlay_handover security/login.cpp "void ClearField" soh_login_clear_field)
+host_kernel_function(shell_overlay_handover security/login.cpp "void LoginStart" soh_login_start)
+fuvm_extract_span(shell_overlay_handover security/login.cpp "struct DesktopScrubHook\n{" "\n};" soh_scrub_hook_struct)
+fuvm_extract_span(shell_overlay_handover security/login.cpp "constexpr DesktopScrubHook kDesktopScrubHooks[] = {" "\n};" soh_scrub_hook_table)
+host_kernel_function(shell_overlay_handover security/login.cpp "void ScrubDesktopAppState" soh_scrub_app_state)
+
+# fx-shell review 2: the main-drive name index behind the start menu / Quick Launcher file search (bounded breadth-first
+# walk, never a cut path, nothing deeper than Files walks), its catalog rows, and which hidden windows a catalog lists.
+add_host_test(drive_index)
+
+# fx-shell: static guard that the kernel still calls the pieces above (start routing and its input line, popup, dock,
+# stats, wallpaper, the shared overlay predicate, FilesOpenPath). Runs without a build.
+add_test(NAME shell_first_impression_contract COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/../../tools/test/test-shell-first-impression-contract.py")

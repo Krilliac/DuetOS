@@ -19139,3 +19139,41 @@ Rejected:
 - No limit: one leaking or hostile caller could take every frame, and programs could no longer start. 128 MiB is what every machine had before, so nothing that fitted then is refused by the limit now.
 - Mapping scattered frames into a separate virtual range: it would avoid the need for contiguous runs, but heap pointers are passed to `VirtToPhys` for DMA, which needs the direct map and physically contiguous blocks.
 - Returning every free segment at once: a load that crosses a segment edge would take and poison 8 MiB on each call. One spare segment is kept until memory pressure.
+
+### Duet start menu, popup restyle, island dock surface, no frame rate in the chrome, no hex band (2026-12-21, fx-shell)
+
+- **The Start menu is an overlay, not a popup-menu tree.** Every theme that is not Duet Aero opens `duet_start_menu` from the Start button and Ctrl+Esc: a search field focused on open, a pinned grid, a recently-used-first app list, a power section. `menu.{h,cpp}` is the context-menu / `TrackPopupMenu` primitive only; the `APPS / UTILITIES / SYSTEM / USER APPS / POWER` tables in `boot_tasks.cpp` are deleted, along with `MenuIsStartMenuOpen`.
+- **It reuses the Quick Launcher's search and launch core.** The catalog and scoring are `QuickLauncherCoreState`; an activation is a `QuickLaunchAction` run through `ExecuteQuickLaunchActionOnItsLine`. The menu keeps its own `OverlayLineTaint`, fed by every key, character, click, wheel step and highlight-changing hover, so an action still runs on the line of its least trusted input. "Recently used" records only launches no Remote line touched.
+- **The on-screen keyboard is an app in the launcher catalog** (`quick_launcher_index.h`, action 51), which is what puts it in the start menu's pointer-reachable app list; the list has page buttons because a touch pointer has no wheel.
+- **Popup menu geometry is one pure header** (`menu_layout.h`): variable row heights (28 px rows, 9 px separators), theme-derived corner radius, `Label\tShortcut` labels. Kernel-authored labels are sentence case at the source.
+- **Chrome text is centred on the cap height read from the font** (`ChromeTextCenterY`), not by a per-call pixel offset.
+- **No chrome surface shows frames per second.** The dock pill shows `MEM nn%`, the Kernel gadget shows uptime. The compositor repaints on change, so the true idle figure (0.4 to 7) reads as a fault to anyone who is not thinking about damage tracking. `RenderFpsSample` stays in `render_stats` for diagnostics; `gfx stats` in the shell is its caller.
+- **The Aurora wallpaper does not paint the hex-dump band** (design layer 4). At 1024x768 it sat under the second row of desktop icons, in the 8x8 bitmap font, and the owner read it as a rendering glitch.
+- **The island dock's shadow and gloss follow its rounded outline** (`taskbar_island.h`), and dock / tray / start-menu icons come from one 2-px anti-aliased set (`shell_icons`).
+- **"Is a shell overlay up?" has one answer, `ShellOverlayIsOpen()`** (`widget.h`): popup menu, Quick Launcher, Alt+Tab HUD, Duet and Aero start menu. Tooltips and the PE mouse routing ask it. Both kept their own three-name list, and the Duet start menu was on neither, so a dock tooltip painted over the open menu and pointer motion reached the Win32 window under it.
+- **The search prompt names only what the search finds.** A chosen `/duetfs/...` path walks Files to that folder (`FilesOpenPath`). The prompt said "apps, windows and settings" until the file-name index of the next entry existed; the contract test ties the word "files" to that index.
+
+Rejected:
+- Restyling the classic popup into a better Start menu: it has no text input, a 12-row panel cap and no icons, and a nested-submenu tree cannot show search results.
+- A second search index for the start menu: two catalogs drift (the Aero menu's own app list already lacks entries the launcher has), and a second executor would need its own copy of the input-line rule.
+- Rendering ALL CAPS labels in sentence case at paint time: it would also rewrite labels a Win32 app passes to `TrackPopupMenu` ("OK", "PDF").
+- Moving the hex band clear of the icons: the icon grid grows to 16 cells across several columns and the gadget column owns the right edge, which leaves the band only the middle of the screen, behind the arcs watermark and every window. Softening it in place keeps it under the icons.
+- Keeping FPS with a caption ("repaints on change") or showing "idle" below a threshold: both keep a number on screen whose normal value looks like a failure.
+- Adding `DuetStartMenuIsOpen()` to each existing overlay list: that is the per-call-site whitelist that missed it in the first place.
+- Offsetting a rounded soft shadow downward for a drop-shadow look: `RenderSoftShadowRounded` paints only outside the rect it is given, so an offset opens an unshaded gap under the surface.
+
+### Shell overlays are session state; file search reads a published index (2026-12-21, fx-shell review 2)
+
+- **An overlay that takes typed text belongs to the session that typed it.** The Duet start menu, the Quick Launcher and the Aero start menu each have a `*ResetForLogout` row in `kDesktopScrubHooks`, and `LoginStart` calls `ShellOverlaysCloseForGate` so every gate (lock, logout, switch user, idle lock, TTY) closes every overlay. Found live: 'user' typed `>whoami` into the start menu and locked; admin signed in to an open menu and one Enter ran it. Two layers because they cover different paths: the gate close also covers a same-user unlock (nothing reset, nothing left open), the scrub also covers a session change with no gate (`su` in the Terminal).
+- **File names come from a table the UI ticker publishes** (`drive_index.{h,cpp}`): a bounded breadth-first walk of the boot DuetFS volume once a second with no compositor lock held, then a short copy under it. The overlays read only the table when they open. The fixed `/duetfs/...` folder list is gone: five of its eight folders do not exist on the boot volume.
+- **A path row is exact or absent.** The row's title is the path the executor hands to Files, so a path that does not fit a row, or lies deeper than `FilesOpenPath` walks, is left out and the index says it is incomplete.
+- **`FilesOpenPath` reports its own outcome.** Folder opened, file selected in its folder, name not found, not a main-drive path: one toast each, shown by Files. Both executors (Quick Launcher / Duet menu, Aero menu) call it and add nothing; the Aero one used to discard the result and show the path as if it had opened.
+- **A hidden window is "minimized" only on evidence** (`QuickLaunchListsWindow`): the Alt+Tab minimized set says the user minimized it, or a ring-3 program owns it. A kernel app window hidden since boot is an app in the catalog. The previous rule (skip hidden windows that have a ThemeRole) missed the three viewers registered without one.
+
+Rejected:
+- Walking the volume when the menu opens: every open path holds the compositor lock, and the walk reads the volume.
+- Refreshing the index on a request flag set at open: the first open after a change would still search the old table.
+- Clearing the overlays only in the lock paths of `boot_tasks.cpp`: the menu dispatcher, Settings, the shell `logout`, the idle lock and switch-user raise the gate too; `LoginStart` is the one place they share.
+- Keeping the fixed folder list and filtering it against the volume: it would still miss every folder the list does not name.
+- Returning an enum from `FilesOpenPath` for each caller to turn into a toast: two callers had already drifted apart on a bool.
+

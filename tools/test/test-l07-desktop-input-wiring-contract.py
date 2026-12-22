@@ -280,13 +280,19 @@ class DesktopInputWiring(unittest.TestCase):
             helper = helper[: helper.index("\n}\n")]
             self.assertIn("DesktopInputLine remote_line(needs_remote_line &&", helper)
             self.assertLess(helper.index("if (!remote_line.ok())"), helper.index(f"{name}(act);"))
-            self.assertEqual(len(re.findall(rf"\b{name}OnItsLine\(\w+, \w+_remote\);", SRC)), 2, name)
+            # Kbd and mouse reader each; the Quick Launcher's helper also
+            # serves the Duet start menu (kbd + mouse again).
+            want = 4 if name == "ExecuteQuickLaunchAction" else 2
+            self.assertEqual(len(re.findall(rf"\b{name}OnItsLine\(\w+, \w+_remote\);", SRC)), want, name)
         video = ROOT / "kernel" / "drivers" / "video"
         for rel, var, sigs in (
             ("quick_launcher.cpp", "g_launcher_line",
              ("QuickLauncherFeedKey(", "QuickLauncherFeedChar(", "QuickLauncherFeedMouse(")),
             ("aero_start_menu.cpp", "g_menu_line",
              ("AeroStartMenuFeedKey(", "AeroStartMenuFeedChar(", "AeroStartMenuHandleMouse(")),
+            ("duet_start_menu.cpp", "g_duet_line",
+             ("DuetStartMenuFeedKey(", "DuetStartMenuFeedChar(", "DuetStartMenuHandleMouse(",
+              "DuetStartMenuWheel(")),
         ):
             src = (video / rel).read_text(encoding="utf-8")
             self.assertEqual(src.count(f"{var}.Open(input::CurrentDesktopInputSource());"), 1, rel)
