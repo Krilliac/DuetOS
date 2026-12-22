@@ -75,6 +75,7 @@ void FramebufferEndCompose()
     g_composing = false;
 }
 void FramebufferPresent() {}
+void FramebufferPresentRect(u32, u32, u32, u32) {} // no present hook here
 void FramebufferFillRect(u32 x, u32 y, u32 w, u32 h, u32 rgb)
 {
     for (u32 yi = y; yi < y + h; ++yi)
