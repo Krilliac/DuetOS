@@ -97,9 +97,15 @@ core::Phase BootPhaseCurrent();
 /// caller's wedge block is already one-shot).
 void BootWatchdogOnWedge();
 
-/// Start timing one big imperative bring-up step. `name` must be a string
-/// literal. Boot task only.
+/// Start timing one big imperative bring-up step. The step ends at the next
+/// mark, the next phase boundary or the report. `name` must be a string
+/// literal (only the pointer is kept). Boot task only.
 void BootStepMark(const char* name);
+
+/// Record a step the caller already timed, in TSC ticks (an initcall). Only
+/// the ten slowest are kept; ignored while `BootObserveSuppress` is on. Same
+/// lifetime rule for `name`. Boot task only.
+void BootStepRecord(const char* name, u64 tsc_ticks);
 
 /// Record that the first frame of the desktop (or TTY console) has been
 /// composed; the report turns it into `first_compose_ms`. Later calls are
