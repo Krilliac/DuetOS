@@ -12,6 +12,8 @@
  *   FindFirstFileW / FindNextFileW / FindClose
  *   CloseHandle
  *
+ * Saves through a read-write file mapping on /tmp and reads the file back.
+ *
  * Targets `/etc/version` which exists in the kernel ramfs as
  * `\etc\version` — the previous winkill smoke verified
  * CreateFileW + ReadFile + Close against this exact path, so
@@ -86,6 +88,59 @@ static int CheckMapping(HANDLE f, const char* bytes, DWORD count)
     return ok;
 }
 
+/* Changes made in a view must be in the file after the last unmap, also when
+ * the program closed its file handle first. */
+static int CheckMappingSave(void)
+{
+    static const WCHAR path[] = L"/tmp/fs_smoke_map.tmp";
+    const char* why = NULL;
+    HANDLE f = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    DWORD n = 0;
+    if (f == INVALID_HANDLE_VALUE)
+    {
+        SmokeFail("[fs_smoke] FAIL mapping save: create\r\n");
+        return 0;
+    }
+    if (!WriteFile(f, "AAAA", 4, &n, NULL) || n != 4)
+        why = "[fs_smoke] FAIL mapping save: seed write\r\n";
+    HANDLE m = why ? NULL : CreateFileMappingW(f, NULL, PAGE_READWRITE, 0, 5000, NULL);
+    char* view = m ? MapViewOfFile(m, FILE_MAP_WRITE, 0, 0, 0) : NULL;
+    CloseHandle(f);
+    if (!why && !view)
+        why = "[fs_smoke] FAIL mapping save: map\r\n";
+    if (view)
+    {
+        view[0] = 'B';
+        if (!FlushViewOfFile(view, 0))
+            why = "[fs_smoke] FAIL mapping save: flush\r\n";
+        view[4999] = 'Z';
+        if (!UnmapViewOfFile(view))
+            why = "[fs_smoke] FAIL mapping save: unmap\r\n";
+    }
+    if (m)
+        CloseHandle(m);
+    if (!why)
+    {
+        char head[4] = {0};
+        char tail = 0;
+        LARGE_INTEGER size = {0};
+        f = CreateFileW(path, GENERIC_READ, 0, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (f == INVALID_HANDLE_VALUE || !GetFileSizeEx(f, &size) || size.QuadPart != 5000 ||
+            !ReadFile(f, head, 4, &n, NULL) || n != 4 || head[0] != 'B' || head[1] != 'A' ||
+            SetFilePointer(f, 4999, NULL, FILE_BEGIN) != 4999 || !ReadFile(f, &tail, 1, &n, NULL) || n != 1 ||
+            tail != 'Z')
+            why = "[fs_smoke] FAIL mapping save: file content\r\n";
+        if (f != INVALID_HANDLE_VALUE)
+            CloseHandle(f);
+    }
+    DeleteFileW(path);
+    if (why)
+        SmokeFail(why);
+    else
+        SmokeOut("[fs_smoke] save through a mapping     = PASS\r\n");
+    return why == NULL;
+}
+
 void __cdecl mainCRTStartup(void)
 {
     int all_ok = 1;
@@ -156,6 +211,7 @@ void __cdecl mainCRTStartup(void)
         all_ok = 0;
     }
     all_ok &= CheckMapping(f, buf, got);
+    all_ok &= CheckMappingSave();
 
     HANDLE dup = NULL;
     LARGE_INTEGER sz2;

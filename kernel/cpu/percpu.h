@@ -433,6 +433,11 @@ struct PerCpu
     // Timer ticks since this CPU last entered the scheduler. Owner CPU only.
     u32 ticks_since_sched_pass = 0;
 
+    // The idle task runs because a task yielded, and that task is queued here:
+    // the CPU is meant to rest although there is work (sched/idle.cpp). Set and
+    // cleared by this CPU's scheduler pass, read by its idle task with IF=0.
+    bool rests_after_yield = false;
+
     // Event counts for measurements. See SchedCpuCounters above.
     SchedCpuCounters sched_counters = {};
 

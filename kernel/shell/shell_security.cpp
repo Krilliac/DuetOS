@@ -966,35 +966,48 @@ void CmdAttackSim()
 void CmdSecEvents(u32 argc, char** argv)
 {
     namespace sec = duetos::security;
+    // The lines name accounts, programs and file names.
+    if (!RequireAdmin("SECEVENTS"))
+        return;
     u64 n = 32;
-    if (argc >= 2)
+    sec::EventKind kind = sec::EventKind::Count; // any
+    for (u32 a = 1; a < argc; ++a)
     {
-        // Parse a small unsigned decimal. Bad input falls back to default.
-        u64 parsed = 0;
-        bool any = false;
-        for (const char* p = argv[1]; *p != '\0'; ++p)
+        const char* arg = argv[a];
+        if (arg[0] == 'k' && arg[1] == 'i' && arg[2] == 'n' && arg[3] == 'd' && arg[4] == '=')
         {
-            if (*p < '0' || *p > '9')
+            if (sec::EventKindFromName(arg + 5, &kind))
+                continue;
+            ShellSetExit(1);
+            ConsoleWrite("SECEVENTS: UNKNOWN KIND '");
+            ConsoleWrite(arg + 5);
+            ConsoleWriteln("'. KINDS:");
+            for (u32 i = 1; i < static_cast<u32>(sec::EventKind::Count); ++i)
             {
-                any = false;
-                break;
+                ConsoleWrite("  ");
+                ConsoleWriteln(sec::EventKindName(static_cast<sec::EventKind>(i)));
             }
-            parsed = parsed * 10 + static_cast<u64>(*p - '0');
-            any = true;
+            return;
         }
-        if (any)
-            n = parsed;
+        u64 parsed = 0;
+        bool ok = arg[0] != '\0';
+        for (const char* p = arg; *p != '\0' && ok; ++p)
+        {
+            ok = *p >= '0' && *p <= '9' && parsed < 1000000;
+            parsed = parsed * 10 + static_cast<u64>(*p - '0');
+        }
+        if (!ok)
+        {
+            ShellSetExit(1);
+            ConsoleWriteln("SECEVENTS: USAGE: SECEVENTS [COUNT] [kind=NAME]");
+            return;
+        }
+        n = parsed;
     }
-    const auto stats = sec::EventRingStatsRead();
-    ConsoleWrite("SECEVENTS: published=");
-    WriteU64Dec(stats.published_total);
-    ConsoleWrite(" dropped_oldest=");
-    WriteU64Dec(stats.dropped_oldest);
-    ConsoleWrite(" capacity=");
-    WriteU64Dec(stats.capacity);
-    ConsoleWriteln("");
-    ConsoleWriteln("(detailed event lines on COM1)");
-    sec::EventRingDumpRecent(n);
+    sec::EventRingDumpRecent(n, kind, [](const char* line, void*) { ConsoleWrite(line); });
+    // A copy on COM1, unless this shell's console is COM1.
+    if (ShellLineChannel() != duetos::core::AuthChannel::Serial)
+        sec::EventRingDumpRecent(n, kind);
 }
 
 void CmdPolicy(u32 argc, char** argv)
@@ -1004,7 +1017,9 @@ void CmdPolicy(u32 argc, char** argv)
     {
         const auto snap = sec::PolicyCurrent();
         ConsoleWrite("POLICY PROFILE : ");
-        ConsoleWriteln(sec::PolicyProfileName(snap.profile));
+        ConsoleWrite(sec::PolicyProfileName(snap.profile));
+        // A subsystem was switched on its own since the profile was applied.
+        ConsoleWriteln(sec::PolicyModesMatch(snap, sec::PolicyResolve(snap.profile)) ? "" : " (modified)");
         ConsoleWrite("GUARD          : ");
         ConsoleWriteln(sec::GuardModeName(snap.guard_mode));
         ConsoleWrite("PERSISTENCE    : ");
@@ -1012,6 +1027,10 @@ void CmdPolicy(u32 argc, char** argv)
         ConsoleWrite("BLOCKGUARD     : ");
         ConsoleWriteln(snap.write_guard_mode == duetos::drivers::storage::WriteGuardMode::Deny       ? "DENY"
                        : snap.write_guard_mode == duetos::drivers::storage::WriteGuardMode::Advisory ? "ADVISORY"
+                                                                                                     : "OFF");
+        ConsoleWrite("OWNED WRITES   : ");
+        ConsoleWriteln(snap.owned_write_mode == duetos::drivers::storage::WriteGuardMode::Deny       ? "DENY"
+                       : snap.owned_write_mode == duetos::drivers::storage::WriteGuardMode::Advisory ? "ADVISORY"
                                                                                                      : "OFF");
         ConsoleWriteln("USAGE: POLICY [SHOW|SET <PROFILE>|DIFF <PROFILE>]");
         return;
@@ -1035,6 +1054,14 @@ void CmdPolicy(u32 argc, char** argv)
             return;
         }
         sec::PolicySet(p, 0);
+        if (!sec::PolicyModesMatch(sec::PolicyCurrent(), sec::PolicyResolve(p)))
+        {
+            ShellSetExit(1);
+            ConsoleWrite("POLICY: FAILED, NOT EVERY MODE OF ");
+            ConsoleWrite(sec::PolicyProfileName(p));
+            ConsoleWriteln(" IS IN FORCE (SEE POLICY SHOW)");
+            return;
+        }
         ConsoleWrite("POLICY SET TO ");
         ConsoleWriteln(sec::PolicyProfileName(p));
         return;
@@ -1253,7 +1280,7 @@ void CmdElevate(u32 argc, char** argv)
             // First non-Granted that isn't a cache miss is a hard
             // stop — bail so we don't spam N password prompts.
             if (o == duetos::security::BrokerOutcome::Cancelled || o == duetos::security::BrokerOutcome::BadPassword ||
-                o == duetos::security::BrokerOutcome::NoSession)
+                o == duetos::security::BrokerOutcome::NoSession || o == duetos::security::BrokerOutcome::Busy)
                 break;
         }
         if (!ElevationSessionUnchanged(session))
@@ -1279,6 +1306,10 @@ void CmdElevate(u32 argc, char** argv)
         ConsoleWrite(" — cap ");
         ConsoleWrite(duetos::core::CapName(target.cap));
         ConsoleWriteln(" held for grace window");
+    }
+    else if (outcome == duetos::security::BrokerOutcome::Busy)
+    {
+        ConsoleWriteln(" - ANOTHER REQUEST IS WAITING AT THE LOCAL KEYBOARD; TRY AGAIN");
     }
     else
     {

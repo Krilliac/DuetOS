@@ -57,6 +57,14 @@
   reply posts its residual; `XhciControlInActual` reports the bytes
   received and `XhciControlIn` zero-fills the rest of the caller's
   buffer instead of copying stale scratch bytes.
+- **A failed control transfer does not cost the device its EP0.** The wait
+  (`WaitControlEnd`, `xhci_control.cpp`) takes an error on the Setup, Data or
+  Status TRB as the end of the transfer, so a STALL is seen at once instead
+  of after the poll budget, and it ends early when the device or controller
+  is gone. After any failure `RecoverControlEndpoint` runs Stop Endpoint,
+  Reset Endpoint when the endpoint is halted, and Set TR Dequeue past the old
+  TRBs. If that fails, `DeviceState::ep0_recovery_needed` makes the next
+  transfer try it again first. Host test `test_xhci_keyboard_ep0`.
 - **Timed-out Configure Endpoint** keeps its transfer ring (one page
   leaked): the controller may have accepted the command and own it.
 - **Disable Slot** (`XhciDisableSlot`) zeroes `DCBAA[slot]` only on a
@@ -119,6 +127,11 @@
   loop (`PollTaskArg::running`), and a task that does not leave keeps its
   controller's frames, per-device pages, and `g_poll_rt[c]` slot
   quarantined (skipped on re-init so the stuck poller cannot UAF).
+  With MSI-X bound the task sleeps until the interrupt, with a 1 s safety
+  timeout ([shared gate](Virtio.md#idle-sleep-of-the-interrupt-driven-tasks)).
+  A pass that popped nothing writes ERDP back with Event Handler Busy set
+  (`XhciRearmEventInterrupt`): the controller raises no further interrupt
+  until that bit is cleared, and another consumer may have popped the event.
   `xhci-restart-selftest` on the cmdline restarts once after bring-up and
   checks every recorded frame came back and the frame-allocator delta
   matches (`[xhci-restart-selftest] PASS freed=N`;
@@ -220,7 +233,11 @@ End-to-end USB keyboard input on boot. The boot-protocol report layout
 into the input subsystem. Key events feed the kernel shell + the
 compositor's focused window. Caps Lock toggles the latch all local keyboards
 share, and `XhciKeyboardsSetLeds` sends its light to every USB keyboard
-([Input](Input.md#caps-lock-and-keyboard-lights)).
+([Input](Input.md#caps-lock-and-keyboard-lights)). The report goes to the
+interface that has the keys, with the report ID, bit and length its descriptor
+declares (`HidExtractKeyboardLayout`); a boot-protocol keyboard gets the fixed
+one-byte report. A keyboard that shows the state already gets nothing, and one
+that refuses the report with a STALL is not asked again.
 
 ## USB tablet and other absolute pointers
 
@@ -289,7 +306,9 @@ Both USB NIC drivers (CDC-ECM, RNDIS):
   the DMA pair when the controller dropped the slot or quarantines it
   otherwise. A binding reset under the driver without a detach (xHCI
   shutdown / restart) is found by the next probe and retired with its
-  buffers quarantined. The RX task is spawned once and reused across
+  buffers quarantined. A detach of a device the driver has nothing to do with
+  returns before the mutex (`MayInvolveDevice`), so unplugging a mouse does not
+  wait for an adapter that is still being brought up. The RX task is spawned once and reused across
   re-probes. `test_usbnet_w3c4` pins all of it.
 
 ## Automatic binding (network and Bluetooth)
@@ -321,7 +340,8 @@ itself, at boot and on hot-plug:
   starts devices at once.
 - Devices present at power-on bind when boot has finished: the boot self-tests
   use fixed interface slots. A failed bring-up
-  is retried after 1, 2, 4 and 8 s and then given up until the device is
+  is retried after 1, 2, 4 and 8 s, counted from the end of the attempt, and
+  then given up until the device is
   plugged in again. A second device for a busy driver takes over when the
   first leaves.
 - `[usb-bind] rndis online` on the serial log and a "USB network adapter ready"

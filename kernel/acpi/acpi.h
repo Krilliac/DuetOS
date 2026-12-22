@@ -425,19 +425,30 @@ u32 SsdtLength(u64 index);
 /// the battery's current state this way, just its declaration.
 bool AmlContainsName(const char* name4);
 
+/// What a search of the XSDT and RSDT for one signature found.
+enum class AcpiTableLookup : u8
+{
+    Absent,     ///< every root entry was read and none has the signature
+    Found,      ///< a usable table; address and length were returned
+    Unusable,   ///< listed, but its length is bad or it cannot be mapped (WARN logged)
+    Unreadable, ///< not seen, but a root entry could not be read: it may be the table
+};
+
 /// Locate an arbitrary ACPI table by its 4-byte signature and
 /// return its physical base address + length. `sig4` is the 4-byte
-/// signature (no NUL needed, e.g. "DMAR", "IVRS"). Returns true on
-/// hit; `*out_phys` is the physical base, `*out_len` is the table's
+/// signature (no NUL needed, e.g. "DMAR", "IVRS"). On Found,
+/// `*out_phys` is the physical base and `*out_len` the table's
 /// `length` field (the whole table including the 36-byte SDT
-/// header). Returns false if AcpiInit didn't run, or if the
-/// signature was not present in either the XSDT or the RSDT.
+/// header). Absent as well if AcpiInit didn't run.
 ///
-/// Used by the IOMMU subsystem (DMAR for Intel VT-d, IVRS for
-/// AMD-Vi) to fetch the firmware's IOMMU description without
-/// having to expose the static table cache directly. Mirrors the
-/// MADT / FADT / HPET / MCFG getters but for tables that may be
-/// added by future slices.
+/// A caller that protects the machine with the table (DMAR for Intel
+/// VT-d, IVRS for AMD-Vi), or learns from it what the firmware owns
+/// (HEST for PCIe AER), must use this form and must not take Unusable
+/// or Unreadable for "the firmware has no such table".
+AcpiTableLookup AcpiLookupTable(const char* sig4, u64* out_phys, u32* out_len);
+
+/// AcpiLookupTable for callers to which a table they cannot use is the
+/// same as none: true only for Found.
 bool AcpiFindTablePhys(const char* sig4, u64* out_phys, u32* out_len);
 
 /// Boot-time self-test for the parser-underflow guards added when a

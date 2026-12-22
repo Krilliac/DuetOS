@@ -107,7 +107,7 @@ and is killed after 100 denials.
 | **Purple** | Coverage | Scorecard wrapping AttackSimRun with event-ring snapshot brackets |
 | **Green** | Hardening | W^X / SMEP / SMAP / NX / KASLR (UEFI-loader path only) / FS write-rate guard; CFI planned |
 | **Orange** | Education | Boot self-tests + IR runbook |
-| **White** | Policy | Default / Lab / Production / Forensic profiles compose Guard / Persistence / Blockguard modes atomically (`policy show / set / diff` shell command) |
+| **White** | Policy | Default / Lab / Production / Forensic profiles compose Guard / Persistence / Blockguard modes with `policy show / set / diff`. `show` and `set` read the modes in force, not a stored copy: `show` prints `(modified)` when a subsystem was switched on its own, and `set` puts it back. `Default` has no modes of its own and changes none |
 
 The IR runbook publishes per-EventKind follow-up guidance (summary +
 steps + escalation, 22 entries): it prints the text on COM1 and records
@@ -177,9 +177,15 @@ A v1 ransomware defence layered above `SYS_FILE_*`:
 
 - **Multi-window byte caps**: 1 s / 5 min / 1 h tiers; a process
   exceeding any tier is killed with `KillReason::FsWriteRate*`.
-- **Canary path / suspicious-extension wall**: per-boot dynamic
-  canary salt; touching a canary-path file or writing a known-bad
-  extension (`.locked`, `.encrypted`, `.crypt`) trips the wall.
+- **Canary path / suspicious-extension wall**: creating, writing, renaming
+  or deleting a sentinel name (`/canary/...`, `DUETOS_CANARY.DAT`,
+  `DUETOS_HONEY`, `DO_NOT_DELETE.TXT`, the per-boot random names) or a file
+  with a ransomware-only extension (`.locked`, `.encrypted`, `.encrypt`,
+  `.crypt`, `.crypted`, `.ransom`, `.wcry`, `.wncry`, `.cerber`, `.thor`,
+  `.paymrts`, `.doxxed`) fails the call and ends the program. Names and
+  extensions ordinary programs use (`Cargo.lock`, `index.lock`, `id_rsa`,
+  `out.enc`, `important.docx`) are not on the list. Ransomware that keeps
+  the file names or uses an unlisted extension is left to the rate tiers.
 - **Persistence-drop detector**: creating, truncating, renaming, deleting,
   linking or changing the mode of a file on an autostart or
   system-reserved path fires `EventKind::PersistenceDrop`. The default

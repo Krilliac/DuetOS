@@ -165,7 +165,8 @@ bool Classify(Process* process, u64 handle, WaitSet& set, u32 i)
         {
             sync::SpinLockGuard guard(process->win32_thread_lock);
             const auto& row = process->win32_foreign_threads[slot];
-            if (!row.in_use)
+            // Tid 0: a suspended spawn holds the row but has no thread yet.
+            if (!row.in_use || row.tid == 0)
                 return false;
             tid = row.tid;
         }
@@ -177,7 +178,7 @@ bool Classify(Process* process, u64 handle, WaitSet& set, u32 i)
         return true;
     }
 
-    // debug-access: not-required (waits for exit only; opening the handle already required the rule)
+    // debug-access: not-required (handle from spawn or kCapDebug-gated SYS_PROCESS_OPEN; a wait only shows the exit)
     if (Process* target = core::ProcessLookupWin32ProcessHandleRetained(process, handle))
     {
         set.processes[i] = target;

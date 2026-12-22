@@ -33,11 +33,7 @@
  *     connect). That verdict prints its own PASS/FAIL line later, so the
  *     main PASS line is not delayed by the timeout.
  *
- * Not checked here: netd's fifth-connection rejection. Each loopback
- * connection takes two kernel pipes charged to the connecting process,
- * and the per-process pipe quota (kernel/ipc/pipe_pool.h
- * kPipePoolPerOwnerCap = 8) stops one process at four concurrent
- * loopback connections, so this probe cannot open a fifth. The slot-cap
+ * Not checked here: netd's fifth-connection rejection. The slot-cap
  * decision is pinned by tests/host/test_netd_serve_policy_w3s_e6.cpp.
  *
  * Race handling: netd binds/listens asynchronously after the service
@@ -147,8 +143,7 @@ static int fail(int idle, int s, const char* msg, int code)
 /* Exercise kSockOpAcceptFlags (DUET_SOCK_ACCEPT_NONBLOCK) directly on a
  * loopback listener: unknown flag bits -> -EINVAL, empty listener -> -EAGAIN,
  * queued loopback connect -> accepted sock >= 0, drained listener -> -EAGAIN.
- * Runs after `s` closes and before the 30 s idle-timeout wait so total live
- * loopback pipes stay at <= 4 (well under kPipePoolPerOwnerCap = 8). */
+ * Runs after `s` closes and before the 30 s idle-timeout wait. */
 static int ProbeNonblockingAccept(void)
 {
     const int ls = duet_socket(DUET_AF_INET, DUET_SOCK_STREAM);

@@ -355,7 +355,7 @@ bool BlockDevicePartitionOf(u32 handle, u32* parent_out, u64* first_lba_out);
 i32 BlockDeviceRead(u32 handle, u64 lba, u32 count, void* buf);
 
 /// Generation-checked read: atomically validates under the slot lock that
-/// `handle` is live at `expected_generation` (0 disables generation matching)
+/// `handle` is live at `expected_generation` (0 is refused)
 /// before snapshotting the descriptor and bounds-checking. Returns -1 on any
 /// mismatch, detach, or I/O error.
 i32 BlockDeviceReadForGeneration(u32 handle, u32 expected_generation, u64 lba, u32 count, void* buf);
@@ -675,7 +675,7 @@ constexpr bool PartitionCookieGenMatches(const PartitionCookieFields& f, u32 par
 void BlockOwnedRegionAdd(u32 handle, u64 first_lba, u64 count, const char* tag);
 
 /// Generation-checked sibling of `BlockOwnedRegionAdd`: atomically verifies
-/// `handle` is still live at `expected_generation` (0 = unchecked) and resolves
+/// `handle` is still live at `expected_generation` (0 is refused) and resolves
 /// any partition parent under the slot lock before adding owned regions.
 bool BlockOwnedRegionAddForGeneration(u32 handle, u32 expected_generation, u64 first_lba, u64 count, const char* tag);
 

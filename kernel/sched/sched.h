@@ -1225,6 +1225,10 @@ struct SchedTaskInfo
     // creation. Divide by `SchedTotalTicks()` for a since-boot
     // CPU-%; a `top`-style periodic delta is built by the shell.
     u64 ticks_run;
+    // Times this task was woken from a sleep or a wait since creation
+    // (timer expiry, explicit wake or cancellation). The heartbeat turns
+    // two snapshots into the per-task idle wake-up rate.
+    u64 wakeups;
     // Owning process's pid, or 0 if this is a kernel-only task
     // (the boot task, idle, workers, the keyboard reader, etc.).
     // Lets `dbg ps` walk SchedEnumerate + dedupe by pid instead of
@@ -1482,8 +1486,8 @@ void SchedStartReaper();
 
 /// Spawn the per-CPU idle task. On the BSP, call once after SchedInit
 /// so the runqueue is never empty when the boot task (or any other
-/// task) blocks. The idle task does `sti; hlt` forever — it consumes
-/// no CPU while halted, but its presence on the runqueue means
+/// task) blocks. The idle task loops on IdleEnter() (sched/idle.h),
+/// which waits in HLT or MWAIT; its presence on the runqueue means
 /// Schedule() always has a fallback to pick. On SMP, each AP's
 /// bring-up will call this again with a distinct `name` per CPU.
 void SchedStartIdle(const char* name);

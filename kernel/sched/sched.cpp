@@ -52,6 +52,7 @@
 #include "diag/kpath.h"
 #include "diag/soft_lockup.h"
 #include "sched/exited_task_cpu_table.h"
+#include "sched/idle.h"
 #include "sched/loadavg.h"
 #include "sched/mlfq_policy.h"
 #include "sched/pi_policy.h"
@@ -355,6 +356,8 @@ struct Task
     // how SchedIdleTicks() can report system-wide idle fraction.
     u64 ticks_run;
     u64 schedin_tick;
+    // Wakes out of Sleeping / Blocked. Written under g_sched_lock.
+    u64 wakeups;
     // User/system split of `ticks_run` for process-backed tasks (Linux
     // utime/stime, CLOCK_THREAD_CPUTIME_ID). A tick is "system" while the
     // task is inside a syscall service scope (`syscall_service_depth` > 0,
@@ -1460,6 +1463,7 @@ inline void MlfqBoostOnVoluntaryWakeLocked(Task* t)
     {
         return;
     }
+    ++t->wakeups; // every genuine wake passes here, and only here
     (void)mlfq::SyncBaseBand(t->mlfq, SchedBandForTask(t));
     (void)mlfq::OnVoluntaryBlockWake(t->mlfq);
     if (t->pi_owned_head != nullptr)
@@ -4178,6 +4182,7 @@ TaskCreateResult SchedCreateInternal(TaskEntry entry, void* arg, const char* nam
     t->stats_process_counted = false;
     t->zombie_queued = false;
     t->ticks_run = 0;
+    t->wakeups = 0;
     t->schedin_tick = 0;
     t->utime_ticks = 0;
     t->stime_ticks = 0;
@@ -5064,6 +5069,7 @@ void ScheduleLockedHandoff(sync::IrqFlags lock_flags, bool is_yield)
     {
         ++park_self->sched_counters.entries;
         park_self->ticks_since_sched_pass = 0;
+        park_self->rests_after_yield = false;
     }
     const u32 local_normal_before_pop = (park_self != nullptr) ? park_self->runq_normal_len : 0u;
     const bool is_s3_ap_parking = (park_self != nullptr && park_self->cpu_id != 0 && arch::SmpApShouldParkForS3());
@@ -5357,6 +5363,7 @@ void ScheduleLockedHandoff(sync::IrqFlags lock_flags, bool is_yield)
             {
                 prev->state = TaskState::Ready;
                 RunqueuePushOn(park_self, prev, /*preserve_wait_age=*/false, prefer_head_requeue);
+                park_self->rests_after_yield = (next->priority == TaskPriority::Idle);
             }
             else
             {
@@ -9413,6 +9420,7 @@ void EmitTask(const Task* t, SchedEnumCb cb, void* cookie, bool is_running)
     info.wake_tick = t->wake_tick;
     info.stack_size = t->stack_size;
     info.ticks_run = t->ticks_run;
+    info.wakeups = t->wakeups;
     info.owner_pid = (t->process != nullptr) ? t->process->pid : 0;
     info.state = static_cast<u8>(t->state);
     info.priority = static_cast<u8>(t->priority);
@@ -10083,6 +10091,7 @@ core::ErrorCode SchedSnapshotTasksStopped(SchedTaskInfo* out, u32 capacity, u32*
             info.wake_tick = t->wake_tick;
             info.stack_size = t->stack_size;
             info.ticks_run = t->ticks_run;
+            info.wakeups = t->wakeups;
             info.owner_pid = t->process != nullptr ? t->process->pid : 0;
             info.state = static_cast<u8>(t->state);
             info.priority = static_cast<u8>(t->priority);
@@ -11658,7 +11667,10 @@ u32 SchedAbandonOwnedByTask(Task* task)
 namespace
 {
 
-// Low-power idle. MONITOR/MWAIT lets the core drop into an
+// Low-power wait of an AP's boot sentinel, between joining the scheduler
+// and its first tick. The idle task itself waits in idle.cpp.
+//
+// MONITOR/MWAIT lets the core drop into an
 // MWAIT-C1 power state that is at least as deep as a bare HLT
 // (and lower-power on most parts) while keeping identical wake
 // semantics: `Sti()` is issued before this, so a normal unmasked
@@ -11707,8 +11719,7 @@ inline void CpuIdleLowPower(volatile u8* monitor_cell, bool use_mwait)
 
 [[noreturn]] void IdleMain(void*)
 {
-    const bool use_mwait = MwaitUsable();
-    volatile u8 monitor_cell = 0; // per-idle-task (per-CPU) MONITOR line
+    IdleInitThisCpu();
     for (;;)
     {
         if (arch::SmpApShouldParkForS3())
@@ -11728,8 +11739,7 @@ inline void CpuIdleLowPower(volatile u8* monitor_cell, bool use_mwait)
         // own copy of this loop, so reclamation parallelises
         // across the box at zero scheduling cost.
         sync::RcuReclaimLocal();
-        arch::Sti();
-        CpuIdleLowPower(&monitor_cell, use_mwait);
+        IdleEnter();
     }
 }
 

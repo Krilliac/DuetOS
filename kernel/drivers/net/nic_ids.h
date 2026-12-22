@@ -114,13 +114,14 @@ enum class IntelWiredFamily : u8
 };
 
 // Functional profiles are deliberately narrower than family inventory.
-// These are the two emulated devices exercised by DuetOS' QEMU paths; other
+// These are the three emulated devices exercised by DuetOS' QEMU paths; other
 // exact e1000/e1000e IDs remain visible as candidates until their generation,
 // media, reset, PHY, and DMA contracts have their own verification evidence.
 enum class IntelE1000BringUpProfile : u8
 {
     None = 0,
     Legacy82540Emulated, // 8086:100E, QEMU `-device e1000`
+    Legacy82545Emulated, // 8086:100F, QEMU `-device e1000-82545em`; same register path as 100E
     E1000e82574Emulated, // 8086:10D3, QEMU `-device e1000e`
 };
 
@@ -488,7 +489,7 @@ constexpr bool IntelIsE1000eId(u16 did)
 }
 
 // Modern PCH I219-LM/V subset of e1000e (2016-2026: SPT through NVL).
-// Distinct from the two QEMU-emulated functional profiles (0x100E / 0x10D3).
+// Distinct from the three QEMU-emulated functional profiles (0x100E / 0x100F / 0x10D3).
 constexpr bool IntelIsI219Id(u16 did)
 {
     switch (did)
@@ -585,6 +586,8 @@ constexpr IntelE1000BringUpProfile IntelE1000BringUpProfileFromDeviceId(u16 did)
     {
     case 0x100E:
         return IntelE1000BringUpProfile::Legacy82540Emulated;
+    case 0x100F:
+        return IntelE1000BringUpProfile::Legacy82545Emulated;
     case 0x10D3:
         return IntelE1000BringUpProfile::E1000e82574Emulated;
     default:

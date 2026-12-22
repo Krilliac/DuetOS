@@ -76,6 +76,12 @@ typedef struct
     wchar_t16* Buffer;
 } UNICODE_STRING;
 
+/* Named create for NtCreate{Mutant,Event,Semaphore} (ntdll.c). Returns 0 when
+ * the caller gave no name and has to make an unnamed object, else 1 with the
+ * call's result in *status. kind: 0 mutex, 1 event, 2 semaphore. */
+int ntdll_create_named(unsigned int kind, void* object_attributes, unsigned long long init, HANDLE* out,
+                       NTSTATUS* status);
+
 /* Shared wait plumbing (ntdll.c, ntdll_facades.c). */
 unsigned long long ntdll_timeout_ms(const long long* timeout100ns);
 NTSTATUS ntdll_wait_multi(ULONG count, const HANDLE* handles, int wait_all, int alertable, unsigned long long ms);

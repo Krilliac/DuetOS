@@ -91,6 +91,9 @@ inline constexpr u32 kMaxDirentSetSlots = 32;
 /// Hard bound on clusters traversed in any directory cluster stream
 /// (guards against hostile or cyclic FAT tables; strictly <= kMaxChainClusters).
 inline constexpr u32 kMaxDirClusters = 1024;
+/// The format's limit for one directory in bytes (exFAT specification). A
+/// cluster may be 32 MiB, so the cluster limit alone would allow 32 GiB.
+inline constexpr u64 kMaxDirBytes = 256ull << 20;
 /// Backwards-compatible alias for root-directory cluster traversal cap.
 inline constexpr u32 kMaxRootDirClusters = kMaxDirClusters;
 
@@ -521,6 +524,7 @@ struct DirEntry
 struct Volume
 {
     u32 block_handle;
+    u32 block_generation; // BlockDeviceGeneration at mount; every transfer checks it
     u64 partition_offset_bytes;
     u64 volume_length_sectors;
     u32 fat_offset_sectors;
@@ -690,7 +694,8 @@ i64 ExfatReadAt(const Volume* v, const DirEntry* e, u64 offset, void* out, u64 l
 
 /// Overwrite `len` bytes at byte offset `offset` inside `e`. NO
 /// size change, NO allocation — `offset + len` MUST be <=
-/// `e->size_bytes`. Full clusters inside the span are written
+/// `e->valid_data_len` (bytes past it were never written and read as zeros;
+/// only an append moves that length). Full clusters inside the span are written
 /// directly; head/tail partial clusters are read-modify-written.
 /// Returns bytes written (== len on success) or -1.
 i64 ExfatWriteInPlace(const Volume* v, const DirEntry* e, u64 offset, const void* buf, u64 len);

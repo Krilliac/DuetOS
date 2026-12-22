@@ -14,6 +14,7 @@
  */
 
 #include "drivers/input/hid_keyboard.h"
+#include "drivers/input/keyboard_leds.h"
 #include "drivers/input/pointer_abs.h"
 #include "drivers/input/ps2kbd.h"
 #include "drivers/input/ps2mouse.h"
@@ -214,7 +215,7 @@ void HidKeyboardReportInject(HidEndpoint& ep, const u8* report, u32 len)
         for (u32 b = 0u; b < 8u; ++b)
             curr[b] = report[b];
         // ErrorRollOver reports inject nothing and do not replace ep.prev.
-        HidKeyboardBootReportStep(ep.prev, curr);
+        HidKeyboardBootReportStep(ep.prev, curr, &ep.held_keys);
         return;
     }
 
@@ -234,7 +235,7 @@ void HidKeyboardReportInject(HidEndpoint& ep, const u8* report, u32 len)
         const u8 usage = ep.prev_nkro_usages[i];
         if (UsageListContains(decoded.usages, decoded.usage_count, usage))
             continue;
-        const KeyEvent ev = HidKeyboardMakeEvent(usage, decoded.modifiers, true);
+        const KeyEvent ev = HidKeyboardKeyEvent(&ep.held_keys, usage, decoded.modifiers, true);
         if (ev.code != kKeyNone)
             KeyboardInjectEvent(ev);
     }
@@ -244,7 +245,7 @@ void HidKeyboardReportInject(HidEndpoint& ep, const u8* report, u32 len)
         const u8 usage = decoded.usages[i];
         if (UsageListContains(ep.prev_nkro_usages, ep.prev_nkro_count, usage))
             continue;
-        const KeyEvent ev = HidKeyboardMakeEvent(usage, decoded.modifiers, false);
+        const KeyEvent ev = HidKeyboardKeyEvent(&ep.held_keys, usage, decoded.modifiers, false);
         if (ev.code != kKeyNone)
             KeyboardInjectEvent(ev);
     }
@@ -263,39 +264,51 @@ namespace duetos::drivers::usb::xhci
 bool XhciKeyboardsSetLeds(u8 mask)
 {
     using namespace internal;
+    const bool caps = (mask & input::kHidLedCapsLock) != 0u;
     bool all_ok = true;
     for (u32 i = 0u; i < kMaxDevicesTotal; ++i)
     {
         const u64 token = XhciMakeDeviceToken(i, __atomic_load_n(&g_devices[i].device_gen, __ATOMIC_ACQUIRE));
-        // Copy the targets under the pin; the send takes its own.
-        u8 ifaces[kMaxHidInterfacesPerPort] = {};
-        u8 report_ids[kMaxHidInterfacesPerPort] = {};
-        u32 count = 0u;
+        for (u32 k = 0u; k < kMaxHidInterfacesPerPort; ++k)
         {
-            DeviceOpScope pin(DeviceOpAcquireByToken(token));
-            const DeviceState* dev = pin.Get();
-            if (dev == nullptr || !XhciIsEnumerated(*dev)) // XhciEnumerationFinished asks again
-                continue;
-            for (const HidEndpoint& ep : dev->hid_eps)
+            // Copied under the pin; the send takes its own.
+            u8 iface = 0u;
+            HidKeyboardLight light{};
             {
+                DeviceOpScope pin(DeviceOpAcquireByToken(token));
+                const DeviceState* dev = pin.Get();
+                if (dev == nullptr || !XhciIsEnumerated(*dev)) // XhciEnumerationFinished asks again
+                    break;
+                const HidEndpoint& ep = dev->hid_eps[k];
                 if (!ep.ready || ep.is_mouse || ep.is_gamepad)
                     continue;
-                ifaces[count] = ep.iface_num;
-                report_ids[count] = ep.kbd_has_report_id ? ep.kbd_report_id : u8(0);
-                ++count;
+                iface = ep.iface_num;
+                light = ep.kbd_light;
             }
-        }
-        for (u32 k = 0u; k < count; ++k)
-        {
-            // Boot protocol: one byte. A keyboard with report IDs carries its
-            // lights under the ID of its key report.
-            // GAP: an LED report under another ID is not looked up - revisit
-            // when hid_rust parses Output items.
-            const u8 report[2] = {report_ids[k], mask};
-            const bool prefixed = report_ids[k] != 0u;
-            all_ok = XhciSendHidOutputReportByToken(token, ifaces[k], /*int_out_ep=*/0u, report_ids[k],
-                                                    prefixed ? report : report + 1, prefixed ? 2u : 1u) &&
-                     all_ok;
+            if (!light.present || light.lit == caps)
+                continue;
+
+            u8 report[kXhciMaxHidOutputReportBytes] = {};
+            const u32 prefix = light.report_id != 0u ? 1u : 0u;
+            report[0] = light.report_id;
+            if (caps)
+                report[prefix + light.caps_bit / 8u] |= static_cast<u8>(1u << (light.caps_bit % 8u));
+            u32 code = 0u;
+            const bool ok = XhciSendHidOutputReportByToken(token, iface, /*int_out_ep=*/0u, light.report_id, report,
+                                                           prefix + light.bytes, &code);
+            const bool refused = !ok && code == kCompletionCodeStall;
+            if (!ok && !refused)
+            {
+                all_ok = false;
+                continue;
+            }
+            DeviceOpScope pin(DeviceOpAcquireByToken(token));
+            if (pin.Get() == nullptr)
+                break;
+            if (refused)
+                pin.Get()->hid_eps[k].kbd_light.present = false; // asking again changes nothing
+            else
+                pin.Get()->hid_eps[k].kbd_light.lit = caps;
         }
     }
     return all_ok;

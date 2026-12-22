@@ -10,8 +10,8 @@
 
 `kernel/drivers/audio/` houses the audio drivers, mainly Intel HDA
 (High Definition Audio). HDA playback and capture run through
-`hda_pcm` and the in-kernel mixer, reached by `SYS_AUDIO_WRITE` /
-`SYS_AUDIO_READ`. The syscalls take 48 kHz S16LE stereo; the Win32
+`hda_pcm` and the in-kernel mixer (`kernel/subsystems/audio/`), reached
+by `SYS_AUDIO_WRITE` / `SYS_AUDIO_READ`. The syscalls take 48 kHz S16LE stereo; the Win32
 audio DLLs convert and resample in user mode.
 
 ## Intel HDA driver
@@ -74,7 +74,7 @@ Slice 2 of the ToaruOS clean-room port landed the in-kernel
 backend layer.
 
 ```
-[ Producer ]                       winmm / xaudio2 / native apps
+[ Producer ]                       winmm / xaudio2 / mmdevapi / dsound engines, native apps
         |
 [ Audio backend ]                  kernel/subsystems/audio/audio_backend.{h,cpp}
         |   (Init / Start / Stop / WritePcm* / WriteSine / AudioOnOutputDeviceChange)
@@ -93,7 +93,8 @@ DuetOS's compositor and toolkit are in-kernel rather than userland
 the "audio server" in this stack is also an in-kernel subsystem
 (`kernel/subsystems/audio/`) rather than a separate IPC-isolated
 process. In-kernel producers call its API directly; ring-3 callers
-(the Win32 audio DLLs) reach it through the `SYS_AUDIO_*` syscalls.
+(the Win32 audio DLLs) play through `SYS_AUDIO_WRITE` (210) and ask
+`SYS_AUDIO_DEVICE_INFO` (198) how much is still queued.
 
 The backend's ring format is fixed at S16LE / 48 kHz / stereo,
 HDA's consumer default. Producers convert to that shape before
@@ -124,8 +125,19 @@ the audible result is unverified (DuetOS audio is QEMU-smoke-only).
 
 `kernel/subsystems/audio/audio_backend.{h,cpp}` owns a lock-safe
 (`g_mixer_lock`), LPIB-anchored per-producer write-cursor table
-(`AudioCursorTable`, `kMaxAudioProducers = 8`,
+(`AudioCursorTable`, `kMaxAudioProducers = 32`,
 `kDefaultLeadFrames = 128` ≈ 2.67 ms at 48 kHz):
+
+- **Streams of a process**: `SYS_AUDIO_WRITE` takes a stream id 0..7 in its
+  third argument (`kMaxStreamsPerOwner`). Every process and stream has a slot
+  of its own (`WritePcmForOwner`), so they are all mixed;
+  `SYS_AUDIO_DEVICE_INFO` op 10 reports what one of the caller's streams has
+  queued (`QueuedFramesForOwner`). The user's mixer still shows one entry and
+  one volume per process.
+- **USB output**: the same slots carry a second cursor for the primary USB
+  device's ring (`UsbAudioPrimaryMixPcmS16Stereo`). Writers are summed there
+  too, and a full ring takes less instead of dropping queued sound. Only the
+  kernel's own tones (`WritePcmS16Stereo`) still append and overwrite.
 
 - **Producer lifecycle**: `AcquireProducer(owner_tag)` allocates a slot,
   `WritePcmProducer(producer_id, samples, frame_count)` mixes frames at
@@ -148,6 +160,25 @@ the audible result is unverified (DuetOS audio is QEMU-smoke-only).
   at caller-supplied `frame_offset`) and `WritePcmS16StereoOverwrite`
   (replace at `frame_offset`, used by `WriteSine`) remain available and
   serialized under `g_mixer_lock`.
+
+### User-mode engine of the Win32 audio DLLs
+
+`winmm`, `winmm_32`, `xaudio2_8`, `mmdevapi` and `dsound` include
+`userland/libs/common/duet_audio_engine.h`. One thread per DLL and process
+starts with the first stream and is joined when the last one goes. Each DLL
+plays as a kernel stream of its own (`DUET_AE_STREAM_*`), so a program that
+uses DirectSound for music and waveOut for the rest hears both, and neither
+engine waits for the other. Every 10 ms an engine asks the kernel how much of
+its stream is still queued
+(`SYS_AUDIO_DEVICE_INFO` op 10: 1 + frames, 0 without an active output),
+mixes 10 ms blocks until 50 ms (2400 frames) are queued, keeps what a short
+write did not take, and reports what has been heard. A missing device, one
+whose DMA stands still for 250 ms, or one that takes no frame for that long
+(HDMI reported active without an open stream) drops the sound at the speed of
+the clock, so a program that waits for "buffer done" goes on.
+
+- A stream's resampler keeps its phase and last frame between blocks
+  (`duet_audio_stream_mix`), so 44.1 kHz sound is continuous.
 
 ## Known Limits / GAPs
 
@@ -196,12 +227,16 @@ the audible result is unverified (DuetOS audio is QEMU-smoke-only).
   caller sees no capture device and the microphone is never started. The refusal is not
   counted as a sandbox denial, so a polling capless app is not killed.
   Playback is ungated by design: it is an output, each process mixes only
-  through its own producer cursor (it cannot read, overwrite or silence
+  through its own producer cursors (it cannot read, overwrite or silence
   another producer), and the per-process mixer volume / mute lets the user
   silence any process. See [Capabilities](../security/Capabilities.md).
 - **No kernel-side format or sample-rate conversion on the syscall
   path.** `SYS_AUDIO_WRITE` takes S16LE / 48 kHz / stereo; the Win32
-  audio DLLs convert and resample before they call it.
+  audio DLLs convert and resample before they call it
+  (`userland/libs/common/duet_audio_mix.h`).
+- **The ring repeats when nobody writes.** After the last producer stops,
+  the DMA keeps reading the 85 ms ring; only space a later write enters is
+  cleared.
 
 ## Wave 23 HDA Codec Quirks (`hda_codec_quirks.h`)
 

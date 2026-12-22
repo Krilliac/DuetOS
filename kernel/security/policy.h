@@ -70,9 +70,14 @@ struct PolicySnapshot
     u32 applied_by_pid; // 0 = boot init / kernel
 };
 
-/// Read-only snapshot of the current policy state. Cheap; held
-/// under a spinlock.
+/// The per-subsystem modes in force right now, with the profile that
+/// was applied last, when and by whom. The modes can differ from that
+/// profile's: subsystems can also be switched one by one.
 PolicySnapshot PolicyCurrent();
+
+/// True when both snapshots hold the same four modes. Profile, time
+/// and actor are not compared.
+bool PolicyModesMatch(const PolicySnapshot& got, const PolicySnapshot& want);
 
 /// Apply `profile` atomically. Sets every per-subsystem mode in
 /// a single critical section, publishes a `PolicyChanged` event

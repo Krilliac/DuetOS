@@ -463,13 +463,21 @@ void HungTaskSelfTest()
     // `entered_block` flips to true BEFORE the victim calls
     // WaitQueueBlock, so trusting that flag races the victim's
     // own Running→Blocked transition; the snapshot is the
-    // authoritative answer. Bound the spin so a regression in
-    // the scheduler can't deadlock the boot self-test path.
+    // authoritative answer. Yields alone are no measure of time: the
+    // victim may be placed on a CPU that has to be woken first, and on
+    // a busy host a virtual CPU needs longer for that than all of them
+    // take. So sleep tick by tick after them, for up to 2 s; the bound
+    // keeps a regression in the scheduler from hanging the boot here.
+    constexpr u32 kYieldRounds = 4096;
+    constexpr u32 kSleepRounds = 200;
     const u64 victim_tid = victim.tid;
     bool victim_seen_blocked = false;
-    for (u32 i = 0; i < 4096 && !victim_seen_blocked; ++i)
+    for (u32 i = 0; i < kYieldRounds + kSleepRounds && !victim_seen_blocked; ++i)
     {
-        sched::SchedYield();
+        if (i < kYieldRounds)
+            sched::SchedYield();
+        else
+            sched::SchedSleepTicks(1);
         sched::SchedBlockedTaskInfo probe_buf[kMaxBlockedSnapshotEntries];
         const u64 probe_count = sched::SchedSnapshotBlockedTasks(probe_buf, kMaxBlockedSnapshotEntries);
         for (u64 j = 0; j < probe_count; ++j)

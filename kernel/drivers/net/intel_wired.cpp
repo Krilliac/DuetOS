@@ -3,6 +3,7 @@
 #include "debug/probes.h"
 #include "diag/fma/ereport.h"
 #include "drivers/net/net.h"
+#include "drivers/net/nic_absent.h"
 #include "drivers/net/wireless_watch.h"
 #include "drivers/pci/pci.h"
 #include "log/klog.h"
@@ -131,7 +132,8 @@ bool RestorePciCommandSafe(const pci::DeviceAddress& address, u16 original)
     pci::PciConfigWrite32(address, 0x04, static_cast<u32>(desired));
     const u16 observed = pci::PciConfigRead16(address, 0x04);
     const u16 owned = kPciCommandMemorySpace | kPciCommandBusMaster;
-    return (observed & owned) == (desired & owned);
+    // An empty slot reads as ones, bus-master bit included.
+    return (observed & owned) == (desired & owned) || PciFunctionAbsent(address);
 }
 
 void MaskDeviceInterrupts(IntelWiredCtx& ctx)

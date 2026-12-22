@@ -91,9 +91,12 @@ void SerialWriteByte(u8 byte);
 /// no other writer interleaves between this call's bytes.
 void SerialWrite(const char* str);
 
-/// Write exactly `len` bytes to COM1 from `data`. Atomic at the function
-/// level. Mirrors SerialWrite's LF->CRLF behavior and ignores embedded
-/// NUL bytes.
+/// Write exactly `len` bytes to COM1 from `data`. Up to 256 bytes on the wire
+/// go out under one lock hold; a longer write is sent in slices of at most
+/// that much, cut at a newline where there is one, and other writers may get
+/// in between slices. Between slices the caller's own IF is back in force, so
+/// a caller with interrupts off keeps them off for the whole write.
+/// Mirrors SerialWrite's LF->CRLF behavior and ignores embedded NUL bytes.
 void SerialWriteN(const char* data, u64 len);
 
 /// How a byte of text that a program chose appears in a kernel log line: bytes
@@ -129,6 +132,12 @@ inline void SerialWriteUntrusted(const char* text)
         SerialWrite(chunk);
 }
 
+/// SerialWriteN for bytes a program asked to print. A syscall handler runs
+/// with IF=0; this turns interrupts on between slices (sched::TaskIrqWindow),
+/// so they are off for one slice at most (22 ms at 115200 baud), not for the
+/// whole write (355 ms for 4 KiB). Task context only.
+void SerialWriteFromTask(const char* data, u64 len);
+
 /// Write a 64-bit value as "0x" + 16 hex digits, no newline. Atomic at
 /// the function level.
 void SerialWriteHex(u64 value);
@@ -163,12 +172,37 @@ u64 SerialBytesDropped();
 
 /// Non-blocking read of one byte from COM1. Returns the received byte
 /// in the low 8 bits, or -1 if the receive buffer is empty or no UART
-/// answers (see SerialLsrRxReady). Lock-free, and the LSR + RBR pair is
-/// not atomic, so there must be one reader at a time: the serial-input
-/// pump task, or a boot security prompt (image guard, sealing console)
-/// polling in kboot before the pump exists. Costs one INB on the LSR +
-/// (when ready) one INB on the RBR.
+/// answers (see SerialLsrRxReady). For the kernel's own prompts (image guard,
+/// sealing console), before and after SerialRxStart. Once the serial-input
+/// pump may run, hold a capture around the prompt, or the two share the bytes.
+/// Takes the receive lock with interrupts off; an empty poll costs one INB.
 duetos::i32 SerialReadByteNonblocking();
+
+/// Take COM1 away from the shell for a kernel prompt: from here until
+/// SerialRxCaptureEnd, SerialRxTake returns -1 and only
+/// SerialReadByteNonblocking gets bytes. Both calls discard what was received
+/// and not read, so nothing typed before the prompt answers it and nothing
+/// typed at it reaches the shell. One capture at a time (the guard prompt's
+/// exclusive flag); any task, whichever one the pump is.
+void SerialRxCaptureBegin();
+void SerialRxCaptureEnd();
+
+/// False when nothing decodes COM1 (the line status floats to 0xFF and the
+/// scratch byte does not hold a value). Call before SerialRxStart.
+bool SerialUartPresent();
+
+/// Turn on the COM1 receive interrupt (ISA IRQ 4). `notify` runs in interrupt
+/// context after received bytes were buffered; it must only wake the reader.
+/// Needs the IOAPIC, so not before it is up. Returns false when the interrupt
+/// could not be routed: the reader must then poll. Survives an S3 resume.
+bool SerialRxStart(void (*notify)());
+
+/// The shell pump's read: next received byte, or -1 when there is none or a
+/// prompt has captured COM1. Also collects bytes whose interrupt was lost.
+duetos::i32 SerialRxTake();
+
+/// Bytes lost because the reader fell a full buffer behind.
+u64 SerialRxDropped();
 
 /// Bypass the serial spinlock from this point on. Called by core::Panic
 /// before the panic banner so a panic that fires while another CPU was

@@ -68,7 +68,7 @@ inline constexpr u32 kUsbAudioMaxClockSelectorPins = 8u;
 inline constexpr u32 kUsbAudioMaxDiscreteRates = 8u;
 inline constexpr u32 kUsbAudioMaxClockSubRanges = 16u;
 inline constexpr u32 kUsbAudioMaxDevices = 4u;
-inline constexpr u32 kUsbAudioRingFrames = 1024u; // 1024 stereo S16 frames = 4096 B
+inline constexpr u32 kUsbAudioRingFrames = 4096u; // stereo S16, 85 ms: as long as the HDA ring
 
 // UAC 2.0 Class-Specific Control Request constants (§5.2.2, §A.14, §A.17).
 inline constexpr u8 kUac2ReqTypeOut = 0x21u; // Host-to-device, Class, Interface
@@ -287,6 +287,7 @@ struct UsbAudioDevice
     u32 read_idx;
     u32 write_idx;
     u32 buffered_frames;
+    u64 head_abs; // frames that ever left the ring, played or dropped: the position of read_idx
     u64 frames_pushed;
     u64 frames_popped;
     u32 overrun_count;
@@ -466,6 +467,15 @@ UsbAudioDevice* UsbAudioPrimaryDevice();
 /// Convenience wrappers operating on the primary USB Audio output device.
 u32 UsbAudioPrimaryPushPcmS16Stereo(const i16* samples, u32 frame_count);
 u32 UsbAudioPrimaryPushPcmS16StereoScaled(const i16* samples, u32 frame_count, u8 volume_pct, bool muted);
+/// Mix frames into the primary device's ring at `*cursor`, one writer's own
+/// position on the `head_abs` time line, and move it on. A cursor that has been
+/// overtaken, or that belongs to an earlier device, starts at the head. Takes
+/// only what fits (never drops queued sound) and returns that count. The caller
+/// serialises the writers of one cursor.
+u32 UsbAudioPrimaryMixPcmS16Stereo(u64* cursor, const i16* samples, u32 frame_count, u8 volume_pct, bool muted);
+/// Frames between the primary device's head and `cursor`: what this writer has
+/// queued and not been heard of yet. 0 when there is no device.
+u32 UsbAudioPrimaryQueuedFrames(u64 cursor);
 void UsbAudioPrimarySetVolume(u8 volume_pct);
 void UsbAudioPrimarySetMute(bool muted);
 void UsbAudioPrimaryClearRing();

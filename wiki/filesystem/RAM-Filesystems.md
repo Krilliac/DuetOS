@@ -236,7 +236,7 @@ Create, write and mode rules:
   subsequent regrows or writes past EOF never expose stale tail bytes.
 - **Failed writes roll back.** A write or grow that runs out of frames
   part-way frees the frames it took, so the file keeps exactly its old
-  frames and quota charge (`RamEnsureFrames`). A `RamVolWrite` /
+  frames and quota charge (`RamFramePool`). A `RamVolWrite` /
   `RamVolAppend` that created its file and then failed removes it again:
   a failed write never leaves an empty file behind. Host test:
   `test_w3u_bd_fs_metadata`.
@@ -268,7 +268,15 @@ Create, write and mode rules:
 - **RamVol**: one reentrant spinlock (`g_ram_lock`) covers every
   public op; existence checks and the mutation they guard (exclusive
   create, `RENAME_NOREPLACE` / `RENAME_EXCHANGE`, node-id I/O) are one
-  hold of it.
+  hold of it. The lock keeps interrupts off, so frames are never
+  allocated, zeroed or freed under it (`RamFramePool`): a growing call
+  charges the missing frames to the quota, drops the lock, zeroes them and
+  tries again; dropped frames are freed after the lock is released. A
+  syscall runs with interrupts off from entry to return, so that work also
+  sits in a `sched::TaskIrqWindow`, which turns them on when no lock or
+  interrupt frame is active. What stays under the lock is attaching the
+  frames (one pointer copy) and copying the caller's bytes. Host test:
+  `test_irq_off_windows` (it models IF).
 
 ## Capability Surface
 

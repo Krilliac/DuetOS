@@ -17,6 +17,7 @@ typedef unsigned int DWORD;
 typedef unsigned short wchar_t16;
 typedef unsigned long long size_t;
 
+#include "../kernel32/kernel32_wpath.h"
 #include "../user32/user32_wsprintf_core.h"
 #include "shlwapi_parse.h"
 
@@ -161,14 +162,10 @@ __declspec(dllexport) BOOL PathFileExistsW(const wchar_t16* p)
 {
     if (!p)
         return 0;
+    /* A name with no byte form, or too long, is no file the kernel can hold. */
     char ascii[256];
-    int i = 0;
-    while (i < 255 && p[i] != 0)
-    {
-        ascii[i] = (char)(p[i] & 0xFF);
-        ++i;
-    }
-    ascii[i] = 0;
+    if (Win32WidePathToNarrow(p, ascii, (int)sizeof(ascii)) < 0)
+        return 0;
     return PathFileExistsA(ascii);
 }
 

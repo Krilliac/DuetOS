@@ -300,11 +300,11 @@ SakResult SecureAttentionRun()
         if (act == SakMenuAction::YieldToGate)
         {
             // Another task raised the login gate while the menu was up; the
-            // gate is what the user sees. Hand this event back to the queue
-            // so the gate gets it (a SAK press is dropped: the filter would
-            // neutralise it anyway, and the compose below repaints the gate).
+            // gate is what the user sees. Hand this event back so the gate
+            // gets it, ahead of the keys behind it (a SAK press is dropped:
+            // the compose below repaints the gate).
             if (ev.code != duetos::drivers::input::kKeySecureAttention)
-                duetos::drivers::input::KeyboardInjectEvent(ev);
+                duetos::drivers::input::KeyboardUnreadEvent(ev);
             result = SakResult::GateRepainted;
             break;
         }

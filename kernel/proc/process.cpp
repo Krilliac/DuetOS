@@ -22,6 +22,7 @@
 #include "drivers/video/cursor.h"
 #include "drivers/video/theme.h"
 #include "drivers/video/widget.h"
+#include "fs/dir_snapshot.h"
 #include "fs/file_route.h"
 #include "fs/io_uring.h"
 #include "fs/locks.h"
@@ -847,6 +848,7 @@ Process* ProcessCreate(const char* name, mm::AddressSpace* as, CapSet caps, cons
     {
         p->win32_proc_handles[i].generation = 0;
         p->win32_proc_handles[i].state = Process::Win32ProcessHandleState::Free;
+        p->win32_proc_handles[i].creator = false;
         for (u32 j = 0; j < sizeof(p->win32_proc_handles[i]._pad); ++j)
             p->win32_proc_handles[i]._pad[j] = 0;
         p->win32_proc_handles[i].target = nullptr;
@@ -857,6 +859,7 @@ Process* ProcessCreate(const char* name, mm::AddressSpace* as, CapSet caps, cons
     for (u32 i = 0; i < Process::kWin32ForeignThreadCap; ++i)
     {
         p->win32_foreign_threads[i].in_use = false;
+        p->win32_foreign_threads[i].spawned_child = false;
         for (u32 j = 0; j < sizeof(p->win32_foreign_threads[i]._pad); ++j)
             p->win32_foreign_threads[i]._pad[j] = 0;
         p->win32_foreign_threads[i].tid = 0;
@@ -2167,7 +2170,7 @@ bool IsWin32ProcessHandle(u64 handle)
     return DecodeWin32ProcessHandle(handle, &identity);
 }
 
-u64 ProcessInstallWin32ProcessHandle(Process* owner, Process* target)
+u64 ProcessInstallWin32ProcessHandle(Process* owner, Process* target, bool creator)
 {
     if (owner == nullptr || target == nullptr)
     {
@@ -2188,6 +2191,7 @@ u64 ProcessInstallWin32ProcessHandle(Process* owner, Process* target)
         }
 
         ++row.generation;
+        row.creator = creator;
         row.target = target;
         row.state = Process::Win32ProcessHandleState::Live;
         encoded_handle = EncodeWin32ProcessHandle(Process::Win32ProcessHandleIdentity{i, row.generation});
@@ -2198,8 +2202,10 @@ u64 ProcessInstallWin32ProcessHandle(Process* owner, Process* target)
     return encoded_handle;
 }
 
-Process* ProcessLookupWin32ProcessHandleRetained(Process* owner, u64 handle)
+Process* ProcessLookupWin32ProcessHandleRetained(Process* owner, u64 handle, bool* creator_out)
 {
+    if (creator_out != nullptr)
+        *creator_out = false;
     Process::Win32ProcessHandleIdentity identity{};
     if (owner == nullptr || !DecodeWin32ProcessHandle(handle, &identity))
         return nullptr;
@@ -2212,6 +2218,8 @@ Process* ProcessLookupWin32ProcessHandleRetained(Process* owner, u64 handle)
     {
         target = row.target;
         ProcessRetain(target);
+        if (creator_out != nullptr)
+            *creator_out = row.creator;
     }
     sync::SpinLockRelease(owner->win32_handle_lock, flags);
     return target;
@@ -2233,6 +2241,7 @@ bool ProcessCloseWin32ProcessHandle(Process* owner, u64 handle)
         removed = true;
         target = row.target;
         row.target = nullptr;
+        row.creator = false;
         row.state = (row.generation == Process::kWin32ProcessHandleMaxGeneration)
                         ? Process::Win32ProcessHandleState::Retired
                         : Process::Win32ProcessHandleState::Free;
@@ -2284,6 +2293,7 @@ void ProcessDropOwnedProcessHandles(Process* p)
             }
             targets[target_count++] = h.target;
             h.target = nullptr;
+            h.creator = false;
             h.state = (h.generation == Process::kWin32ProcessHandleMaxGeneration)
                           ? Process::Win32ProcessHandleState::Retired
                           : Process::Win32ProcessHandleState::Free;
@@ -2326,7 +2336,11 @@ bool ProcessConsumeForegroundGrant(Process* process)
     return subsystems::win32::ForegroundGrantFresh(process->foreground_grant_epoch, ProcessUserInputEpoch());
 }
 
-bool ProcessMayDebug(const Process* caller, const Process* target)
+namespace
+{
+// Shared body of ProcessMayDebug and ProcessMayControlChild; `need_debug_cap`
+// is what separates them.
+bool ProcessAuthorityCovers(const Process* caller, const Process* target, bool need_debug_cap)
 {
     if (caller == nullptr || target == nullptr)
         return false;
@@ -2343,7 +2357,8 @@ bool ProcessMayDebug(const Process* caller, const Process* target)
     // The caller's own kCapDebug is checked before anything about the target,
     // so the exited-target allowance below can never admit a caller without it
     // (call sites gate the cap first; the predicate must not depend on that).
-    if ((caller_auth.effective_bits & caller_auth.ceiling_bits & (1ULL << static_cast<u32>(kCapDebug))) == 0)
+    const u64 debug_bit = 1ULL << static_cast<u32>(kCapDebug);
+    if (need_debug_cap && (caller_auth.effective_bits & caller_auth.ceiling_bits & debug_bit) == 0)
         return false;
     if (!ProcessInspectAuthorization(target, &target_auth))
     {
@@ -2356,14 +2371,27 @@ bool ProcessMayDebug(const Process* caller, const Process* target)
         const ProcessLifecycleState lifecycle = ProcessLifecycleLoad(target);
         return lifecycle == ProcessLifecycleState::Exiting || lifecycle == ProcessLifecycleState::Exited;
     }
-    const bool allowed =
-        DebugAccessAllowed(caller_auth.effective_bits & caller_auth.ceiling_bits, caller_auth.ceiling_bits,
-                           target_auth.effective_bits & target_auth.ceiling_bits, target_auth.ceiling_bits,
-                           1ULL << static_cast<u32>(kCapDebug));
+    const u64 caller_effective = caller_auth.effective_bits & caller_auth.ceiling_bits;
+    const u64 target_effective = target_auth.effective_bits & target_auth.ceiling_bits;
+    const bool allowed = need_debug_cap ? DebugAccessAllowed(caller_effective, caller_auth.ceiling_bits,
+                                                             target_effective, target_auth.ceiling_bits, debug_bit)
+                                        : AuthorityWithin(caller_effective, caller_auth.ceiling_bits, target_effective,
+                                                          target_auth.ceiling_bits);
     if (!allowed)
         KLOG_DEBUG_AV(LogArea::Process, "core/process", "debug access refused: target authority exceeds caller",
                       target->pid);
     return allowed;
+}
+} // namespace
+
+bool ProcessMayDebug(const Process* caller, const Process* target)
+{
+    return ProcessAuthorityCovers(caller, target, true);
+}
+
+bool ProcessMayControlChild(const Process* caller, const Process* target)
+{
+    return ProcessAuthorityCovers(caller, target, false);
 }
 
 void ProcessMayDebugSelfTest()
@@ -3000,15 +3028,8 @@ void TeardownProcessRuntimeResources(Process* p, bool observable_exit)
     // Free any directory-iteration snapshots the process leaked
     // by exiting without CloseHandle on its FindFirstFile pairs.
     // Idempotent — slots already freed by a dirfd KFile destroy
-    // (above) are skipped via the entries-null guard.
-    for (u64 i = 0; i < Process::kWin32DirCap; ++i)
-    {
-        if (p->win32_dirs[i].entries != nullptr)
-        {
-            mm::KFree(p->win32_dirs[i].entries);
-            p->win32_dirs[i].entries = nullptr;
-        }
-    }
+    // (above) are skipped.
+    fs::DirSnapshotCloseAll(p);
 
     if (observable_exit)
         TraceRelease("[proc] release: post-win32_dirs\n");
@@ -5196,7 +5217,7 @@ void ProcessHandleLifetimeSelfTest()
     Expect(!ProcessReserveMmapRange(owner, mm::kPageSize, &second_mmap_base),
            "native automatic VM cursor cannot cross the PE32-safe arena");
 
-    // Process handles retain the 0x700..0x707 low-tag dispatch band while
+    // Process handles retain the 0x700..0x71F low-tag dispatch band while
     // carrying a non-zero generation in bits 12..30. Legacy slot-only and
     // PE32-negative values are malformed before any table access.
     Process::Win32ProcessHandleIdentity decoded_process{};
@@ -5258,10 +5279,23 @@ void ProcessHandleLifetimeSelfTest()
            "stale Process close cannot detach a recycled row");
     ProcessRelease(pinned);
 
+    // The creator bit belongs to one row: only the install that asked for it
+    // reports it, and a plain install into the same slot does not inherit it.
+    bool creator_bit = true;
+    Process* probe = ProcessLookupWin32ProcessHandleRetained(owner, second_process_handle, &creator_bit);
+    Expect(probe == target && !creator_bit, "opened Process handle carries no creator right");
+    ProcessRelease(probe);
+    Expect(ProcessCloseWin32ProcessHandle(owner, second_process_handle), "creator-bit probe slot closes");
+    ProcessRetain(target);
+    const u64 creator_handle = ProcessInstallWin32ProcessHandle(owner, target, true);
+    probe = ProcessLookupWin32ProcessHandleRetained(owner, creator_handle, &creator_bit);
+    Expect(probe == target && creator_bit, "spawn-installed Process handle carries the creator right");
+    ProcessRelease(probe);
+
     ProcessDropOwnedProcessHandles(owner);
     ProcessDropOwnedProcessHandles(owner);
     Expect(ProcessWin32ProcessHandleCount(owner) == 0, "process-handle drain is idempotent");
-    Expect(ProcessLookupWin32ProcessHandleRetained(owner, second_process_handle) == nullptr,
+    Expect(ProcessLookupWin32ProcessHandleRetained(owner, creator_handle) == nullptr,
            "drained Process handle cannot be looked up");
     Expect(__atomic_load_n(&target->refcount, __ATOMIC_ACQUIRE) == 1, "process-handle references balance after drain");
 
@@ -5706,7 +5740,11 @@ i64 ProcessReadStdinBlocking(Process* proc, void* dst_user, u64 cap)
         // If a producer published after the empty snapshot, the scheduler
         // declines to block. Otherwise it enqueues us and hands off under one
         // continuous scheduler-lock critical section, closing the lost wake.
-        (void)sched::WaitQueueBlockIfSequenceUnchanged(&r.waiters, &r.event_sequence, observed_sequence);
+        // A killed reader leaves here: no key has to come first, and nothing
+        // was taken from the ring.
+        if (sched::WaitQueueBlockIfSequenceUnchangedCancellable(&r.waiters, &r.event_sequence, observed_sequence) ==
+            sched::WaitQueueBlockResult::Cancelled)
+            return kStdinReadInterrupted;
     }
 
     // User access may fault or block and therefore occurs after dropping the
@@ -5956,22 +5994,14 @@ bool OfdRetainLocked(u16 ofd)
 
 constexpr u64 kLinuxFdKFileRights =
     ::duetos::ipc::kHandleRightDuplicate | ::duetos::ipc::kHandleRightTransfer | ::duetos::ipc::kHandleRightDestroy;
-// Owner-bound KFiles (e.g. DirSnapshot whose destroy callback touches raw
-// `Process* owner->win32_dirs[]`) MUST NEVER carry kHandleRightTransfer so
-// ServiceEndpointIngress / ObjectTransferExport cannot outlive `owner`.
+// Owner-bound KFiles (e.g. DirSnapshot whose destroy callback works on
+// `owner->win32_dirs[]`) MUST NEVER carry kHandleRightTransfer: no other
+// process can use them through ServiceEndpointIngress / ObjectTransferExport.
 constexpr u64 kLinuxFdOwnerBoundKFileRights = ::duetos::ipc::kHandleRightDuplicate | ::duetos::ipc::kHandleRightDestroy;
-
-bool LinuxFdKFileIsOwnerBound(const ::duetos::ipc::KObject* obj)
-{
-    if (obj == nullptr || obj->type != ::duetos::ipc::KObjectType::File)
-        return false;
-    const auto* kf = reinterpret_cast<const ::duetos::ipc::KFile*>(obj);
-    return kf->owner != nullptr || kf->kind == ::duetos::ipc::KFileKind::DirSnapshot;
-}
 
 u64 LinuxFdRightsForKFile(const ::duetos::ipc::KObject* obj)
 {
-    return LinuxFdKFileIsOwnerBound(obj) ? kLinuxFdOwnerBoundKFileRights : kLinuxFdKFileRights;
+    return ::duetos::ipc::KFileIsOwnerBound(obj) ? kLinuxFdOwnerBoundKFileRights : kLinuxFdKFileRights;
 }
 
 bool LinuxFdKFileAllowedInProcess(const ::duetos::ipc::KObject* obj, const Process* destination)

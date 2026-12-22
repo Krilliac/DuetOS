@@ -405,12 +405,19 @@ bool IommuRequireEffective();
 /// Boot-time, single caller (BSP, before drivers probe); exposed for host tests.
 ::duetos::core::Result<void> IommuApplyStrictDefaultDomainVerdict(bool unity_only, bool require);
 
+/// True when IommuInit found no usable DMAR or IVRS and an ACPI root entry
+/// could not be read: that entry may have been the table. An unreadable entry
+/// next to a good table does not count, the IOMMU is then known.
+bool IommuTableMaybeHidden();
+
 /// Fail-closed verdict on firmware IOMMU tables: a DMAR or IVRS table that is
-/// present but was refused (malformed, truncated, overflowed) leaves the kernel
-/// with no usable remapping unit. Returns BadState when `require`
-/// (DUETOS_IOMMU_REQUIRE) is set and either table was rejected; Ok otherwise.
+/// present but was refused (malformed, truncated, overflowed), or that may hide
+/// behind an unreadable root entry, leaves the kernel with no usable remapping
+/// unit. Returns BadState when `require` (DUETOS_IOMMU_REQUIRE) is set and any
+/// of the three holds; Ok otherwise.
 /// Boot-time, single caller (BSP); exposed for host tests.
-::duetos::core::Result<void> IommuApplyFirmwareTableVerdict(bool require, bool dmar_rejected, bool ivrs_rejected);
+::duetos::core::Result<void> IommuApplyFirmwareTableVerdict(bool require, bool dmar_rejected, bool ivrs_rejected,
+                                                            bool maybe_hidden);
 
 /// Configure whether live Interrupt Remapping (`iommu=intremap`) was
 /// explicitly opted-in on the boot command line. Default is false.

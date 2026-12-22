@@ -280,8 +280,10 @@ class SealBootContract(unittest.TestCase):
         # The console reads COM1 only through the serial driver's read, whose
         # line-status test treats 0xFF as no UART.
         self.assertNotIn("arch::Inb(", CONSOLE, "a COM1 port read bypasses SerialReadByteNonblocking's no-UART check")
-        read_byte = body(SERIAL_CPP, "i32 SerialReadByteNonblocking(")
-        self.assertIn("SerialLsrRxReady(Inb(kCom1Port + kRegLineStatus))", read_byte)
+        self.assertIn("RxNext()", body(SERIAL_CPP, "i32 SerialReadByteNonblocking("))
+        self.assertIn("RxFill()", body(SERIAL_CPP, "i32 RxNext("))
+        self.assertIn("SerialLsrRxReady(Inb(kCom1Port + kRegLineStatus))", body(SERIAL_CPP, "void RxFill("))
+        self.assertEqual(SERIAL_CPP.count("Inb(kCom1Port + kRegData)"), 1, "a second COM1 receive path")
         self.assertIn("return lsr != 0xFF && (lsr & 0x01) != 0;", SERIAL_H)
         # COM2 (the GDB stub's port) uses the same readiness test: with no
         # COM2 a bare data-ready bit fed the stub 0xFF junk.

@@ -225,10 +225,53 @@ The broker resolves this by picking the path at call time:
    consumer), stores the password in the slot, sets `completed`,
    and wakes the waiter.
 
-The slot is guarded by `g_deferred_lock`. Single-flight for v0:
-a second concurrent deferred request returns `false` immediately
-and the caller falls through to the legacy denial branch
-(`NOT_ALL_ASSIGNED` for Win32 callers).
+State is guarded by `g_deferred_lock`. Single-flight: a second concurrent
+deferred request returns `BrokerOutcome::Busy` at once (`NOT_ALL_ASSIGNED`
+for Win32 callers, "another request is waiting" from `elevate`) and arms no
+cooldown. A caller that loses the slot between two tries has raised a prompt
+already, so its cooldown does start.
+
+A request always ends, so no program can hold the only slot:
+
+- The wait is cancellable. Killing the program that asked withdraws the
+  request.
+- After two minutes without an answer the request is withdrawn
+  (`Cancelled`).
+- Every request has an id. A prompt whose request was withdrawn closes by
+  itself, and its answer can never reach a later request.
+- If the user was typing when the request was withdrawn, the prompt says so
+  and keeps the keyboard until Enter or Esc, and uses nothing. Closing at once
+  would send the rest of the password to the focused window, which can be the
+  asking program's. After ten seconds without a key it closes by itself, on a
+  timed wake of the keyboard reader (`KeyboardWakeReaderAfter`) or on a key
+  injected by a remote client, which the prompt ignores; a local key press
+  never closes it. The prompt's opening counts as a key: a prompt that has just
+  appeared stays for ten seconds as well, or the program could end its request
+  just before the first key and get the whole password. What remains: after ten
+  seconds without a key the prompt closes at once when the request ends, and
+  keys typed from that instant on go to the focused window. The program cannot
+  see when the user starts to type.
+
+### The login gate owns the keyboard
+
+While `LoginIsActive()` (signed out or locked) every key is input to the
+gate, so no password prompt may read one. Otherwise a program that asks for
+a right on a locked screen would be answered by the unlock password:
+
+- `RunPrompt` refuses a new request (`GateUp`, for the caller `Cancelled`);
+  nothing is posted.
+- `BrokerKbdReaderPumpDeferred` cancels a request that was posted just
+  before the gate came up and returns `false`, so the event the reader
+  holds still reaches the gate. It does the same when the gate comes up
+  between that check and the one in `RunPrompt` (`PromptResult::GateUp`).
+- An open prompt ends as cancelled at its next key event and hands that
+  event back (`PromptYieldsToGate`, `KeyboardUnreadEvent`). The gate reads it
+  first, ahead of the keys typed after it.
+- Text entered before the gate came up is wiped before `AuthVerify`: it
+  is neither counted as a failed login nor used.
+
+`BrokerConfirmLocalAdminPassword` follows the same rules. Test:
+`tests/host/test_broker_prompt_gate.cpp`.
 
 ## File layout
 
@@ -403,9 +446,10 @@ Limits:
   the chord held on one keyboard, a key event from a second keyboard that
   shows Ctrl or Alt up re-arms the filter and the held key's next repeat
   is a second SAK (the secure screen repaints).
-- GAP: a login gate raised by another task while a broker GUI prompt is
-  on the keyboard reader (not the SAK menu) still leaves the prompt
-  reading keys under the visible gate until the prompt ends.
+- A login gate raised by another task while a broker prompt is open ends the
+  prompt at the next key event, not at once: the panel can stay on the gate
+  until a key is pressed. That key and all later ones go to the gate (see
+  [The login gate owns the keyboard](#the-login-gate-owns-the-keyboard)).
 - "No injector can swallow the key" holds in full for the PS/2 keyboard
   only. `Ps2KeyboardReadEvent` serves the PS/2 scan-code ring in turn with
   the inject ring (after an injected event, a waiting scan-code byte goes

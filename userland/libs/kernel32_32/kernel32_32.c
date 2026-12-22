@@ -42,6 +42,8 @@
 
 __declspec(dllexport) WIN32_NORETURN void __stdcall ExitProcess(UINT uExitCode)
 {
+    /* GAP: ends only the calling thread; a multithreaded PE32 stays alive —
+     * revisit when SYS_PROCESS_TERMINATE accepts the 32-bit self handle. */
     /* SYS_EXIT does not return; the kernel destroys the task and
      * never resumes user mode. The ud2 is unreachable but keeps
      * the compiler from inserting a fallthrough into whatever
@@ -169,9 +171,10 @@ __declspec(dllexport) BOOL __stdcall WriteFile(HANDLE h, const void* buf, DWORD 
         if (lpOverlapped != (void*)0)
             (void)Duet32OverlappedBegin(lpOverlapped, &off_lo, &off_hi);
         int frv;
-        int positional = lpOverlapped != (void*)0 && (off_lo & off_hi) != 0xFFFFFFFFu;
+        const int stream = Duet32HandleIsStream(h_low);
+        int positional = !stream && lpOverlapped != (void*)0 && (off_lo & off_hi) != 0xFFFFFFFFu;
         // GAP: EOF append is size query + write, not atomic; two concurrent appenders can pick the same EOF - revisit with a kernel append-write op
-        if (lpOverlapped != (void*)0 && !positional)
+        if (!stream && lpOverlapped != (void*)0 && !positional)
         {
             unsigned long long eof_size = 0ull;
             if (duet_syscall2(24 /* SYS_FILE_FSTAT */, h_low, (unsigned)(unsigned long)&eof_size) == 0)
@@ -186,6 +189,11 @@ __declspec(dllexport) BOOL __stdcall WriteFile(HANDLE h, const void* buf, DWORD 
             /* Positional: no cursor, so no per-handle lock. */
             frv = duet_syscall5(243 /* SYS_FILE_WRITE_AT */, h_low, (unsigned)(unsigned long)buf, n, off_lo, off_hi);
         }
+        else if (stream)
+        {
+            /* No cursor to protect, and the write may wait for a reader. */
+            frv = duet_syscall3(43 /* SYS_FILE_WRITE */, h_low, (unsigned)(unsigned long)buf, n);
+        }
         else
         {
             /* Cursor write under the handle's lock (kernel32_32_fileio.h). */
@@ -195,8 +203,16 @@ __declspec(dllexport) BOOL __stdcall WriteFile(HANDLE h, const void* buf, DWORD 
         }
         if (frv < 0)
         {
+            unsigned status = 0xC0000001u; /* STATUS_UNSUCCESSFUL */
+            unsigned state[4];
+            if (stream && Duet32PipeState(h_low, (void*)0, 0u, state) == 0 && state[0] == 3u)
+            {
+                const int reader_gone = (state[1] & 3u) == 3u;
+                status = reader_gone ? 0xC000014Bu /* STATUS_PIPE_BROKEN */ : 0xC0000022u /* STATUS_ACCESS_DENIED */;
+                SetLastError(reader_gone ? 109 /* ERROR_BROKEN_PIPE */ : 5 /* ERROR_ACCESS_DENIED */);
+            }
             if (lpOverlapped != (void*)0)
-                Duet32OverlappedComplete(lpOverlapped, 0xC0000001u /* STATUS_UNSUCCESSFUL */, 0u);
+                Duet32OverlappedComplete(lpOverlapped, status, 0u);
             return 0;
         }
         if (lpWritten != (DWORD*)0)
@@ -556,9 +572,11 @@ __declspec(dllexport) DWORD __stdcall GetFileType(HANDLE hFile)
     const unsigned h = (unsigned)(unsigned long)hFile;
     if (h == 0xFFFFFFF5u || h == 0xFFFFFFF4u || h == 0xFFFFFFF6u)
         return 0x2; /* FILE_TYPE_CHAR */
-    if (Duet32IsFileHandle(hFile))
-        return 0x1; /* FILE_TYPE_DISK */
-    return 0x0;     /* FILE_TYPE_UNKNOWN */
+    unsigned state[4];
+    if (Duet32IsFileHandle(hFile) && Duet32PipeState(h, (void*)0, 0u, state) == 0)
+        return state[0];
+    SetLastError(6 /* ERROR_INVALID_HANDLE */);
+    return 0x0; /* FILE_TYPE_UNKNOWN */
 }
 
 /* Critical sections, SRW locks, mutexes/events/semaphores, waits and

@@ -1516,17 +1516,17 @@ void ExecuteExport(ServiceEndpointIngressState& state, const ServiceEndpointIngr
         SetStatus(result, DUET_SERVICE_ENDPOINT_STATUS_RIGHTS_DENIED);
         return;
     }
-    // Defense-in-depth against owner-bound KFile escape: a KFile with a raw
-    // Process* owner (such as KFileKind::DirSnapshot) cannot outlive its owning
-    // Process in an endpoint's ObjectTransferTable or a peer handle table.
+    // Defense-in-depth against owner-bound KFile escape: the storage of such a
+    // file (KFileKind::DirSnapshot) is in its owner's tables, so no other
+    // process can use it. It must not reach an endpoint's ObjectTransferTable
+    // or a peer handle table.
     if (type == ipc::KObjectType::File)
     {
         ipc::KObject* obj = ipc::HandleTableLookupRef(*caller.handles, static_cast<ipc::Handle>(request.object_handle),
                                                       ipc::KObjectType::File, ipc::kHandleRightTransfer);
         if (obj != nullptr)
         {
-            const auto* kf = reinterpret_cast<const ipc::KFile*>(obj);
-            const bool owner_bound = (kf->owner != nullptr || kf->kind == ipc::KFileKind::DirSnapshot);
+            const bool owner_bound = ipc::KFileIsOwnerBound(obj);
             ipc::KObjectRelease(obj);
             if (owner_bound)
             {

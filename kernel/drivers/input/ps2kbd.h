@@ -56,12 +56,15 @@ void Ps2KeyboardInit();
 /// `RestartDriverDomain("drivers/input")` can cleanly re-run bring-up.
 ::duetos::core::Result<void> Ps2KeyboardShutdown();
 
-/// Re-run the full controller bring-up after an ACPI S3 resume. The
-/// platform reset powered the 8042 down and IoApicInit rebuilt the
-/// redirection table masked, so both the device dialogue and the IRQ
-/// route have to be re-established. Panics if called before the
-/// matching Init — resume is a re-entry, not an alternative entry.
-void Ps2KeyboardResume();
+/// Sleep and wake of the 8042 with both of its devices. Suspend waits for a
+/// keyboard command on the wire (well under a second) and keeps later ones
+/// back. Resume runs the full bring-up again, keyboard first (its start-up
+/// switches the mouse port off), then lets the commands through; it is also
+/// right after a sleep that was called off. Every Suspend needs one Resume,
+/// from the same task. A stopped "drivers/input" module stays stopped.
+/// Suspend sleeps; Resume also runs with interrupts off (S3).
+void Ps2InputSuspend();
+void Ps2InputResume();
 
 /// Block the calling task until at least one scan-code byte is
 /// available, then return it. If the buffer has multiple queued bytes
@@ -235,6 +238,20 @@ Ps2Stats Ps2KeyboardStats();
 /// the only external producer in v0. Overflow drops the oldest
 /// injected event.
 void KeyboardInjectEvent(const KeyEvent& ev);
+
+/// Hand back the event just read: the next Ps2KeyboardReadEvent returns it
+/// unchanged, ahead of everything that is queued. For a prompt that finds the
+/// keyboard now belongs to someone else; KeyboardInjectEvent would put the key
+/// behind the ones typed after it. Holds one event. Call only on the task that
+/// reads the keyboard: the state has no lock.
+void KeyboardUnreadEvent(const KeyEvent& ev);
+
+/// Give the reader one internal wake event (kKeyNone, kKeySourceInternal) once
+/// `ticks` (at least 1) scheduler ticks have passed and it is waiting for
+/// input: whatever is queued is read first. A later call replaces an earlier
+/// one; a wake nobody needs any more is a no-op event. Call only on the task
+/// that reads the keyboard: the state has no lock.
+void KeyboardWakeReaderAfter(u64 ticks);
 
 /// Switch the active layout. Returns true if the id was
 /// known. Idempotent — repeated calls with the same id no-op.

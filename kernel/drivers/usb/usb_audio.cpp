@@ -864,6 +864,7 @@ u32 UsbAudioPushPcmS16StereoScaled(UsbAudioDevice* dev, const i16* samples, u32 
         {
             dev->read_idx = (dev->read_idx + 1u) % kUsbAudioRingFrames;
             --dev->buffered_frames;
+            ++dev->head_abs;
             ++dev->overrun_count;
         }
         const u32 dst = dev->write_idx * 2u;
@@ -904,6 +905,7 @@ u32 UsbAudioPopPcmS16Stereo(UsbAudioDevice* dev, i16* out_samples, u32 max_frame
         dev->read_idx = (dev->read_idx + 1u) % kUsbAudioRingFrames;
     }
     dev->buffered_frames -= to_pop;
+    dev->head_abs += to_pop;
     dev->frames_popped += to_pop;
     return to_pop;
 }
@@ -1232,6 +1234,50 @@ u32 UsbAudioPrimaryPushPcmS16StereoScaled(const i16* samples, u32 frame_count, u
     return UsbAudioPushPcmS16StereoScaled(dev, samples, frame_count, volume_pct, muted);
 }
 
+u32 UsbAudioPrimaryMixPcmS16Stereo(u64* cursor, const i16* samples, u32 frame_count, u8 volume_pct, bool muted)
+{
+    if (cursor == nullptr || samples == nullptr || frame_count == 0u)
+        return 0u;
+    UsbAudioRegistryLockGuard guard(g_usb_audio_lock);
+    UsbAudioDevice* dev = FindPrimaryDeviceLocked();
+    if (dev == nullptr || !dev->info.playback.valid)
+        return 0u;
+
+    if (*cursor < dev->head_abs || *cursor > dev->head_abs + dev->buffered_frames)
+        *cursor = dev->head_abs;
+    const u32 ahead = static_cast<u32>(*cursor - dev->head_abs);
+    const u32 room = kUsbAudioRingFrames - ahead;
+    const u32 frames = (frame_count < room) ? frame_count : room;
+    for (u32 f = 0u; f < frames; ++f)
+    {
+        i16* const dst = &dev->pcm_ring[((dev->read_idx + ahead + f) % kUsbAudioRingFrames) * 2u];
+        const bool fresh = ahead + f >= dev->buffered_frames; // past everybody's sound: old samples lie there
+        for (u32 c = 0u; c < 2u; ++c)
+        {
+            const i32 sum = (fresh ? 0 : dst[c]) + ApplyAudioGain(samples[f * 2u + c], volume_pct, muted);
+            dst[c] = static_cast<i16>(sum > 32767 ? 32767 : (sum < -32768 ? -32768 : sum));
+        }
+    }
+    if (ahead + frames > dev->buffered_frames)
+    {
+        dev->buffered_frames = ahead + frames;
+        dev->write_idx = (dev->read_idx + dev->buffered_frames) % kUsbAudioRingFrames;
+    }
+    *cursor += frames;
+    dev->frames_pushed += frames;
+    dev->streaming = true;
+    return frames;
+}
+
+u32 UsbAudioPrimaryQueuedFrames(u64 cursor)
+{
+    UsbAudioRegistryLockGuard guard(g_usb_audio_lock);
+    const UsbAudioDevice* dev = FindPrimaryDeviceLocked();
+    if (dev == nullptr || cursor < dev->head_abs || cursor > dev->head_abs + dev->buffered_frames)
+        return 0u;
+    return static_cast<u32>(cursor - dev->head_abs);
+}
+
 void UsbAudioPrimarySetVolume(u8 volume_pct)
 {
     UsbAudioRegistryLockGuard guard(g_usb_audio_lock);
@@ -1256,6 +1302,7 @@ void UsbAudioPrimaryClearRing()
         return;
     dev->read_idx = 0u;
     dev->write_idx = 0u;
+    dev->head_abs += dev->buffered_frames;
     dev->buffered_frames = 0u;
     ZeroBytes(dev->pcm_ring, sizeof(dev->pcm_ring));
 }

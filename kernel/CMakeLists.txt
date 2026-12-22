@@ -1528,6 +1528,7 @@ duetos_embed_blob(generated_kernel32_dll.h
         "${CMAKE_SOURCE_DIR}/userland/libs/kernel32/kernel32_console_input.h"
         "${CMAKE_SOURCE_DIR}/userland/libs/kernel32/kernel32_wpath.h"
         "${CMAKE_SOURCE_DIR}/userland/libs/kernel32/kernel32_sync.c"
+        "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_handle_bands.h"
         "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_srwlock.h"
         "${CMAKE_SOURCE_DIR}/userland/libs/kernel32/kernel32_fs.c"
         "${CMAKE_SOURCE_DIR}/userland/libs/kernel32/kernel32_fattr.h"
@@ -1561,6 +1562,8 @@ duetos_embed_blob(generated_kernel32_32_dll.h
     EXTRA_DEPS
         ${_kernel32_32_srcs}
         "${CMAKE_SOURCE_DIR}/userland/libs/kernel32_32/kernel32_32.def"
+        "${CMAKE_SOURCE_DIR}/userland/libs/kernel32/kernel32_wpath.h"
+        "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_handle_bands.h"
         "${CMAKE_SOURCE_DIR}/userland/libs/common/duet32_syscall.h"
         "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_seh32.h"
         "${CMAKE_SOURCE_DIR}/userland/libs/user32_32/user32_32_mui_paths.h"
@@ -1624,12 +1627,21 @@ macro(duetos_embed_32bit_stub_dll name base_va symbol)
             "${CMAKE_SOURCE_DIR}/userland/libs/gdi32/gdi_ext_abi.h")
     elseif("${name}" STREQUAL "ucrtbase")
         list(APPEND _extra_32_deps
+            "${CMAKE_SOURCE_DIR}/userland/libs/kernel32_32/kernel32_32_paths.h"
             "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_math_ieee754.h"
             "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_checked_mul.h")
+    elseif("${name}" STREQUAL "winmm")
+        list(APPEND _extra_32_deps
+            "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_audio_mix.h"
+            "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_audio_engine.h"
+            "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_waveout.h")
     elseif("${name}" STREQUAL "steam_api")
         list(APPEND _extra_32_deps "${CMAKE_SOURCE_DIR}/userland/libs/steam_api/steam_appid_parse.h")
     elseif("${name}" STREQUAL "ntdll")
-        list(APPEND _extra_32_deps "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_seh32.h")
+        list(APPEND _extra_32_deps
+            "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_handle_bands.h"
+            "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_nt_object_name.h"
+            "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_seh32.h")
     elseif("${name}" STREQUAL "vcruntime140")
         list(APPEND _extra_32_deps
             "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_seh32.h"
@@ -1694,6 +1706,7 @@ duetos_embed_blob(generated_vcruntime140_dll.h
         "${CMAKE_SOURCE_DIR}/userland/libs/vcruntime140/guard_icall.S"
         "${CMAKE_SOURCE_DIR}/userland/libs/vcruntime140/cxx_throw.S"
         "${CMAKE_SOURCE_DIR}/userland/libs/vcruntime140/cxx_funclet.S"
+        "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_process_exit.h"
         "${CMAKE_CURRENT_BINARY_DIR}/generated_ntdll_dll.h"
     COMMENT "Compiling + embedding vcruntime140.dll (C++ EH personality + memops; links ntdll.lib)")
 
@@ -1702,6 +1715,7 @@ duetos_embed_blob(generated_msvcrt_dll.h
     SRC     "${CMAKE_SOURCE_DIR}/userland/libs/msvcrt/msvcrt.c"
     EXTRA_DEPS
         "${CMAKE_SOURCE_DIR}/userland/libs/msvcrt/msvcrt_exc.h"
+        "${CMAKE_SOURCE_DIR}/userland/libs/kernel32/kernel32_wpath.h"
     COMMENT "Compiling + embedding msvcrt.dll (string intrinsics, CRT locks, std::exception)")
 
 duetos_embed_blob(generated_ntdll_dll.h
@@ -1717,6 +1731,9 @@ duetos_embed_blob(generated_ntdll_dll.h
         "${CMAKE_SOURCE_DIR}/userland/libs/ntdll/ntdll_facades.c"
         "${CMAKE_SOURCE_DIR}/userland/libs/ntdll/ntdll_token.c"
         "${CMAKE_SOURCE_DIR}/userland/libs/ntdll/ntdll_bulk.c"
+        "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_nt_object_name.h"
+        "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_handle_bands.h"
+        "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_process_exit.h"
         "${CMAKE_SOURCE_DIR}/userland/libs/common/pe_unwind_bounds.h"
         "${CMAKE_SOURCE_DIR}/userland/libs/ntdll/chkstk.S"
         "${CMAKE_SOURCE_DIR}/userland/libs/ntdll/seh_trampolines.S"
@@ -1794,6 +1811,7 @@ duetos_embed_blob(generated_msvcp140_dll.h
     SRC     "${CMAKE_SOURCE_DIR}/userland/libs/msvcp140/msvcp140.c"
     EXTRA_DEPS
         ${_msvcp140_srcs}
+        "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_process_exit.h"
         "${CMAKE_SOURCE_DIR}/userland/libs/msvcp140/msvcp140.def"
     COMMENT "Compiling + embedding msvcp140.dll (C++ throw helpers, exception_ptr, _Lockit, iostream, C threads)")
 
@@ -1832,6 +1850,8 @@ duetos_embed_blob(generated_ucrtbase_dll.h
     EXTRA_DEPS
         "${CMAKE_SOURCE_DIR}/userland/libs/common/crt_strftime.h"
         "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_math_ieee754.h"
+        "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_process_exit.h"
+        "${CMAKE_SOURCE_DIR}/userland/libs/kernel32/kernel32_wpath.h"
     COMMENT "Compiling + embedding ucrtbase.dll (heap + exit + CRT startup + IEEE-754 math)")
 
 # ----------------------------------------------------------------------------
@@ -1873,6 +1893,16 @@ macro(duetos_stub_dll name base_va exports)
             "${CMAKE_SOURCE_DIR}/userland/libs/dx_dxbc_vm.h")
     elseif("${name}" MATCHES "^(dxgi|ddraw|dinput8|dsound|dwrite|mmdevapi|xaudio2_8)$")
         list(APPEND _extra_stub_deps "${CMAKE_SOURCE_DIR}/userland/libs/dx_shared.h")
+        if("${name}" MATCHES "^(dsound|mmdevapi|xaudio2_8)$")
+            list(APPEND _extra_stub_deps
+                "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_audio_mix.h"
+                "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_audio_engine.h")
+        endif()
+    elseif("${name}" STREQUAL "winmm")
+        list(APPEND _extra_stub_deps
+            "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_audio_mix.h"
+            "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_audio_engine.h"
+            "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_waveout.h")
     elseif("${name}" STREQUAL "user32")
         # user32.c includes its pure cores (dialog focus/font, case map, SPI,
         # keyboard layout, scroll, wsprintf) from the same directory.
@@ -1889,6 +1919,10 @@ macro(duetos_stub_dll name base_va exports)
             "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_capi_hash.h"
             "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_aes.h"
             "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_hash.h")
+    elseif("${name}" STREQUAL "rpcrt4")
+        list(APPEND _extra_stub_deps "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_process_exit.h")
+    elseif("${name}" MATCHES "^(shlwapi|ole32)$")
+        list(APPEND _extra_stub_deps "${CMAKE_SOURCE_DIR}/userland/libs/kernel32/kernel32_wpath.h")
     elseif("${name}" MATCHES "^(winhttp|wininet)$")
         # HTTP response framing shared by the two clients.
         list(APPEND _extra_stub_deps "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_http_framing.h")

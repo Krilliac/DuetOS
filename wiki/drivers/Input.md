@@ -103,24 +103,38 @@ USB and Bluetooth keys alike.
   keyboards, is mapped on every layout.
 - Characters are ASCII: accented letters and dead keys are not typed yet.
 
-Host test: `test_keyboard_altgr_layouts`.
+A key's release names what its press sent, also when Shift, AltGr, Caps Lock
+or the layout changed while it was down. Each keyboard (PS/2, USB boot and
+NKRO, Bluetooth, virtio-input) remembers it in a `HeldKeys` table
+(`held_keys.h`). A PS/2 or virtio key that repeats as another character
+releases the first one before it presses the next.
+
+Host tests: `test_keyboard_altgr_layouts`, `test_xhci_keyboard_ep0`.
 
 ### Caps Lock and keyboard lights
 
 `caps_lock.h` is the one latch every local keyboard toggles and reads.
 Virtio-input, the on-screen keyboard and remote sessions keep their own.
 `keyboard_leds.{h,cpp}` runs the `kbd-cmd` task, which sends the light to the
-PS/2 keyboard (`0xED` and the mask) and to every USB keyboard (a one-byte
-output report), again when a keyboard is plugged in or the PS/2 controller
-wakes from sleep with Caps Lock on. The Settings repeat rate (`0xF3`) goes
-through the same task.
+PS/2 keyboard (`0xED` and the mask) and to every USB keyboard with a light (the
+output report its descriptor declares), again when a keyboard is plugged in. The
+Settings repeat rate (`0xF3`) goes through the same task. Both are sent again
+when the PS/2 controller wakes from sleep or its driver restarts, because the
+start-up resets the keyboard.
+
+Keyboard, mouse and controller answer through one data port, and their start-up
+polls it. `g_controller_mutex` (`ps2kbd.cpp`) keeps the two apart: a restart, a
+stop or a sleep of `drivers/input` holds it over both devices, `kbd-cmd` over
+both bytes of a command. A keyboard that gives no self-test result within 2 s of
+a reset is reset once more: it may have taken the first `0xFF` for the second
+byte of a command that was cut off.
 
 A PS/2 command waits asleep. While one byte is in flight, `IrqHandler` hands
 `0xFA` / `0xFE` to the task and keeps every other byte in the ring, so keys
 pressed around the acknowledgement are typed. A resend request repeats the
 byte, twice at most; a silent keyboard ends the command after 50 ms.
 
-Host test: `test_keyboard_leds`. Bluetooth keyboards toggle the latch but get
+Host tests: `test_keyboard_leds`, `test_ps2_restart`. Bluetooth keyboards toggle the latch but get
 no light yet.
 
 ## USB HID Boot Keyboard
@@ -145,6 +159,12 @@ xHCI interrupt-IN poll (`kernel/drivers/usb/xhci_init.cpp`
 - `Ps2KeyboardReadEvent` serves the inject ring and the PS/2 scan-code
   ring in turn while both hold data, so neither source can hold off the
   other (host test `tests/host/test_lg_ps2_inject_fairness.cpp`).
+- `KeyboardWakeReaderAfter` gives the reader task one internal wake event
+  after a set time without input (same host test). The elevation prompt uses
+  it to close by itself.
+- `KeyboardUnreadEvent` puts one event back: one slot, reader task only.
+  `Ps2KeyboardReadEvent` returns it ahead of both rings and does not pass it
+  through the Secure Attention filter again.
 
 ## USB HID Gamepad
 
@@ -247,9 +267,12 @@ and legacy-UART H:4 controllers attach to `bt_host`, which does LE scan,
 connect, SMP pairing and HID-over-GATT for keyboard, mouse and gamepad. The HID layer drops input
 from any link `bt_host` has not authorised.
 
-Limits: a UART controller is attached only by `bt uart`, bonds are lost
-at reboot, there is no H:5 or high-speed-UART / ACPI serdev support, and
-none of it has been verified with a real radio.
+`bt scan` and `bt connect` find and pair a BLE keyboard, mouse or gamepad;
+`bt_host` then discovers its HID reports and registers the connection. When a
+link drops, every key and button still held is released. A UART controller is
+attached only by `bt uart`, bonds are lost at reboot, and none of it has been
+verified with a real radio. Limits and the pairing commands:
+[Bluetooth](Bluetooth.md).
 
 ## Mouse
 
@@ -329,7 +352,8 @@ Chrome Interactions" for the full chrome-press dispatch.
   currently reports success anyway, so a program that relies on raw input
   gets no input from it.
 - **Bluetooth**: bonds are lost at reboot, UART controllers do not bind
-  automatically, and nothing has been verified with a real radio. See
+  automatically, classic (BR/EDR) devices cannot be searched for, and
+  nothing has been verified with a real radio. See
   [Bluetooth](Bluetooth.md#known-limits--gaps).
 - **Non-Latin input**: every keyboard layout types ASCII only
   ([Layouts](#layouts-altgr-and-the-iso-key)). An IME exists; CJK

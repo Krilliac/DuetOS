@@ -490,9 +490,10 @@ Result<JsValue> GetSymbolMember(Interp& I, const JsValue& obj, u32 symId)
         start = obj.as.obj;
     else if (obj.type == JsType::Function && obj.as.fn)
         start = obj.as.fn->props;
+    PropMeter meter(I);
     for (const JsObject* cur = start; cur; cur = cur->proto)
     {
-        const Prop* pr = ObjFindOwnSym(cur, symId);
+        const Prop* pr = ObjFindOwnSym(cur, symId, meter);
         if (!pr)
             continue;
         if (pr->attrs & kPropAccessor)
@@ -616,9 +617,10 @@ Result<JsValue> GetMemberImpl(Interp& I, const JsValue& obj, const char* key, u3
         JsFunction* fn = obj.as.fn;
         // Own properties first (prototype, class statics, ad-hoc props), then
         // the parent class's statics through the props [[Prototype]] chain.
+        PropMeter meter(I);
         for (const JsObject* cur = fn->props; cur; cur = cur->proto)
         {
-            const Prop* pr = ObjFindOwn(cur, key, keyLen);
+            const Prop* pr = ObjFindOwn(cur, key, keyLen, meter);
             if (!pr)
                 continue;
             if (pr->attrs & kPropAccessor)
@@ -794,6 +796,7 @@ Result<JsValue> GetMemberImpl(Interp& I, const JsValue& obj, const char* key, u3
         if (o->hostGet)
         {
             I.arena.Poison(); // DP-13: host hook may retain JsValues in C++ state
+            const ArenaWorkGuard work(I);
             Result<JsValue> hr = o->hostGet(I, o, key, keyLen);
             if (!hr)
                 return hr;
@@ -879,9 +882,12 @@ Result<JsValue> GetMemberImpl(Interp& I, const JsValue& obj, const char* key, u3
             }
             return pr->value;
         };
+        PropMeter meter(I);
         for (const JsObject* cur = o; cur; cur = cur->proto)
-            if (const Prop* pr = ObjFindOwn(cur, key, keyLen))
+        {
+            if (const Prop* pr = ObjFindOwn(cur, key, keyLen, meter))
                 return readProp(pr);
+        }
         if (NameEq(key, keyLen, "__proto__"))
         {
             if (o->proto)
@@ -896,7 +902,7 @@ Result<JsValue> GetMemberImpl(Interp& I, const JsValue& obj, const char* key, u3
         // objects set nullProto and get no such fallback).
         if (o != I.objectProto && o->proto == nullptr && !o->nullProto && I.objectProto != nullptr)
         {
-            if (const Prop* pr = ObjFindOwn(I.objectProto, key, keyLen))
+            if (const Prop* pr = ObjFindOwn(I.objectProto, key, keyLen, meter))
                 return readProp(pr);
         }
         return JsValue::Undefined();
@@ -1107,6 +1113,14 @@ static Result<JsValue> UnitString(Interp& I, u32 u)
     return MakeStrVal(I.arena, buf, n);
 }
 
+// A unit index into a non-ASCII string is found by walking from its start:
+// charge that walk (ASCII strings index directly).
+static void ChargeUnitSeek(Interp& I, const JsString* s, u32 unit)
+{
+    if (!JsStrIsAscii(s))
+        I.ChargeBulk(unit / kBulkBytesPerItem);
+}
+
 // Substring by code-unit range [us, ue) (clamped by the caller).
 Result<JsValue> JsStrSliceUnits(Interp& I, const JsString* s, u32 us, u32 ue)
 {
@@ -1114,6 +1128,7 @@ Result<JsValue> JsStrSliceUnits(Interp& I, const JsString* s, u32 us, u32 ue)
         return MakeStrVal(I.arena, "", 0);
     if (JsStrIsAscii(s))
         return MakeStrVal(I.arena, s->data + us, ue - us);
+    ChargeUnitSeek(I, s, ue);
     bool midS = false;
     bool midE = false;
     const u32 bs = JsStrUnitToByte(s, us, &midS);
@@ -1305,6 +1320,7 @@ static Result<JsValue> StrAt(Interp& I, const JsValue& recv, const JsValue* args
         idx += len;
     if (idx < 0 || idx >= len)
         return JsValue::Undefined();
+    ChargeUnitSeek(I, s, static_cast<u32>(idx));
     return UnitString(I, JsStrUnitAt(s, static_cast<u32>(idx)));
 }
 
@@ -1314,6 +1330,7 @@ static Result<JsValue> StrCharAt(Interp& I, const JsValue& recv, const JsValue* 
     i64 idx = ToInt(ArgOr(args, argc, 0));
     if (!s || idx < 0 || idx >= static_cast<i64>(JsStrUnitLen(s)))
         return MakeStrVal(I.arena, "", 0);
+    ChargeUnitSeek(I, s, static_cast<u32>(idx));
     return UnitString(I, JsStrUnitAt(s, static_cast<u32>(idx)));
 }
 
@@ -1526,6 +1543,7 @@ static Result<JsValue> StrStartsWith(Interp& I, const JsValue& recv, const JsVal
         return JsValue::Bool(true);
     if (JsStrIsAscii(s) && JsStrIsAscii(pat))
     {
+        I.ChargeBulk(plen / kBulkBytesPerItem);
         for (u32 i = 0; i < plen; ++i)
             if (s->data[pos + i] != pat->data[i])
                 return JsValue::Bool(false);
@@ -1564,6 +1582,7 @@ static Result<JsValue> StrEndsWith(Interp& I, const JsValue& recv, const JsValue
     const u32 startU = endU - plen;
     if (JsStrIsAscii(s) && JsStrIsAscii(pat))
     {
+        I.ChargeBulk(plen / kBulkBytesPerItem);
         for (u32 i = 0; i < plen; ++i)
             if (s->data[startU + i] != pat->data[i])
                 return JsValue::Bool(false);
@@ -1760,12 +1779,12 @@ static Result<JsValue> StrFromCodePoint(Interp& I, const JsValue* args, u32 argc
 // high surrogate followed by a low one combines), else the unit itself.
 static Result<JsValue> StrCodePointAt(Interp& I, const JsValue& recv, const JsValue* args, u32 argc)
 {
-    (void)I;
     const JsString* s = recv.as.str;
     const i64 idx = ToInt(ArgOr(args, argc, 0));
     const u32 len = JsStrUnitLen(s);
     if (!s || idx < 0 || idx >= static_cast<i64>(len))
         return JsValue::Undefined();
+    ChargeUnitSeek(I, s, static_cast<u32>(idx));
     const u32 u = JsStrUnitAt(s, static_cast<u32>(idx));
     if (u >= 0xD800u && u <= 0xDBFFu && static_cast<u32>(idx) + 1u < len)
     {
@@ -2025,12 +2044,13 @@ static Result<JsValue> StrSplit(Interp& I, const JsValue& recv, const JsValue* a
     return JsValue::Obj(arr);
 }
 
-static Result<JsValue> StrCharCodeAt(Interp&, const JsValue& recv, const JsValue* args, u32 argc)
+static Result<JsValue> StrCharCodeAt(Interp& I, const JsValue& recv, const JsValue* args, u32 argc)
 {
     const JsString* s = recv.as.str;
     i64 idx = ToInt(ArgOr(args, argc, 0));
     if (!s || idx < 0 || idx >= static_cast<i64>(JsStrUnitLen(s)))
         return JsValue::Float(Sf32QNaN());
+    ChargeUnitSeek(I, s, static_cast<u32>(idx));
     return JsValue::Int(static_cast<i64>(JsStrUnitAt(s, static_cast<u32>(idx))));
 }
 
@@ -2365,6 +2385,7 @@ static Result<JsValue> StrTrimImpl(Interp& I, const JsValue& recv, bool trimLeft
     const JsString* s = recv.as.str;
     if (!s)
         return MakeStrVal(I.arena, "", 0);
+    I.ChargeBulk(s->len / kBulkBytesPerItem); // an all-blank string is scanned but yields nothing
     u32 start = 0;
     u32 end = s->len;
     if (trimLeft)
@@ -2495,7 +2516,7 @@ static Result<JsValue> ArrJoin(Interp& I, const JsValue& recv, const JsValue* ar
     return JsValue::Str(joined);
 }
 
-static Result<JsValue> ArrIndexOf(Interp&, const JsValue& recv, const JsValue* args, u32 argc)
+static Result<JsValue> ArrIndexOf(Interp& I, const JsValue& recv, const JsValue* args, u32 argc)
 {
     JsObject* arr = recv.as.obj;
     JsValue target = ArgOr(args, argc, 0);
@@ -2507,12 +2528,19 @@ static Result<JsValue> ArrIndexOf(Interp&, const JsValue& recv, const JsValue* a
     if (from >= static_cast<i64>(arr->length))
         return JsValue::Int(-1);
     for (u32 i = static_cast<u32>(from); i < arr->length; ++i)
-        if (StrictEquals(arr->elems[i], target))
+    {
+        if (!I.ChargeBulk(1)) // a long string costs more: StrictEquals adds it
+        {
+            I.hasPendingThrow = false;
+            return Err{ErrorCode::Timeout};
+        }
+        if (StrictEquals(I, arr->elems[i], target))
             return JsValue::Int(static_cast<i64>(i));
+    }
     return JsValue::Int(-1);
 }
 
-static Result<JsValue> ArrIncludes(Interp&, const JsValue& recv, const JsValue* args, u32 argc)
+static Result<JsValue> ArrIncludes(Interp& I, const JsValue& recv, const JsValue* args, u32 argc)
 {
     JsObject* arr = recv.as.obj;
     JsValue target = ArgOr(args, argc, 0);
@@ -2526,9 +2554,14 @@ static Result<JsValue> ArrIncludes(Interp&, const JsValue& recv, const JsValue* 
     bool targetNaN = NumIsNaN(target);
     for (u32 i = static_cast<u32>(from); i < arr->length; ++i)
     {
+        if (!I.ChargeBulk(1)) // a long string costs more: StrictEquals adds it
+        {
+            I.hasPendingThrow = false;
+            return Err{ErrorCode::Timeout};
+        }
         if (targetNaN && NumIsNaN(arr->elems[i]))
             return JsValue::Bool(true);
-        if (StrictEquals(arr->elems[i], target))
+        if (StrictEquals(I, arr->elems[i], target))
             return JsValue::Bool(true);
     }
     return JsValue::Bool(false);
@@ -2586,9 +2619,10 @@ static Result<JsValue> ArrConcat(Interp& I, const JsValue& recv, const JsValue* 
     return JsValue::Obj(out);
 }
 
-static Result<JsValue> ArrReverse(Interp&, const JsValue& recv)
+static Result<JsValue> ArrReverse(Interp& I, const JsValue& recv)
 {
     JsObject* arr = recv.as.obj;
+    I.ChargeBulk(arr->length);
     for (u32 i = 0; i < arr->length / 2; ++i)
     {
         u32 j = arr->length - 1 - i;
@@ -2599,11 +2633,12 @@ static Result<JsValue> ArrReverse(Interp&, const JsValue& recv)
     return recv;
 }
 
-static Result<JsValue> ArrShift(Interp&, const JsValue& recv)
+static Result<JsValue> ArrShift(Interp& I, const JsValue& recv)
 {
     JsObject* arr = recv.as.obj;
     if (arr->length == 0)
         return JsValue::Undefined();
+    I.ChargeBulk(arr->length);
     JsValue first = arr->elems[0];
     for (u32 i = 1; i < arr->length; ++i)
         arr->elems[i - 1] = arr->elems[i];
@@ -2617,6 +2652,7 @@ static Result<JsValue> ArrUnshift(Interp& I, const JsValue& recv, const JsValue*
     if (argc == 0)
         return JsValue::Int(static_cast<i64>(arr->length));
     u32 oldLen = arr->length;
+    I.ChargeBulk(static_cast<u64>(oldLen) + argc);
     for (u32 i = 0; i < argc; ++i)
         if (!ArrPush(arr, I.arena, JsValue::Undefined()))
             return Err{ErrorCode::OutOfMemory};
@@ -2905,6 +2941,7 @@ static Result<JsValue> ArrSort(Interp& I, const JsValue& recv, const JsValue* ar
     const u32 n = arr->length;
     if (n <= 1u)
         return recv;
+    I.ChargeBulk(n); // counting, gathering and writing back; comparisons tick on their own
 
     u32 defCount = 0;
     for (u32 i = 0; i < n; ++i)
@@ -3010,6 +3047,9 @@ static Result<JsValue> ArrSort(Interp& I, const JsValue& recv, const JsValue* ar
                 }
                 else
                 {
+                    const u32 li = srcKeys[i]->len;
+                    const u32 lj = srcKeys[j]->len;
+                    I.ChargeBulk((li < lj ? li : lj) / kBulkBytesPerItem);
                     takeRight = CompareStringsUtf16(srcKeys[i], srcKeys[j]) > 0;
                 }
                 if (takeRight)
@@ -3106,13 +3146,13 @@ static Result<JsValue> ObjFromEntries(Interp& I, const JsValue* args, u32 argc)
         }
         if (keyV.type == JsType::Symbol && keyV.as.sym)
         {
-            if (!ObjSetSym(out, I.arena, keyV.as.sym->id, valV))
+            if (!ObjSetSym(out, I.arena, keyV.as.sym->id, valV, PropMeter(I)))
                 return Err{ErrorCode::OutOfMemory};
         }
         else
         {
             JS_TRY_ASSIGN(JsString * ks, ToJsStringResult(I, keyV));
-            if (!ObjSet(out, I.arena, ks->data, ks->len, valV))
+            if (!ObjSet(out, I.arena, ks->data, ks->len, valV, PropMeter(I)))
                 return Err{ErrorCode::OutOfMemory};
         }
     }
@@ -3128,7 +3168,7 @@ static Result<JsValue> ObjHasOwn(Interp& I, const JsValue* args, u32 argc)
     if (keyArg.type == JsType::Symbol && keyArg.as.sym)
     {
         if (target.type == JsType::Object && target.as.obj)
-            return JsValue::Bool(ObjHasSym(target.as.obj, keyArg.as.sym->id));
+            return JsValue::Bool(ObjHasSym(target.as.obj, keyArg.as.sym->id, PropMeter(I)));
         return JsValue::Bool(false);
     }
     JS_TRY_ASSIGN(JsString * ks, ToJsStringResult(I, keyArg));
@@ -3151,10 +3191,10 @@ static Result<JsValue> ObjHasOwn(Interp& I, const JsValue* args, u32 argc)
         if (ParseCanonicalIndex(ks->data, ks->len, uIdx) && uIdx < target.as.obj->length)
             return JsValue::Bool(true);
     }
-    return JsValue::Bool(ObjHas(target.as.obj, ks->data, ks->len));
+    return JsValue::Bool(ObjHas(target.as.obj, ks->data, ks->len, PropMeter(I)));
 }
 
-static Result<JsValue> ObjIs(const JsValue* args, u32 argc)
+static Result<JsValue> ObjIs(Interp& I, const JsValue* args, u32 argc)
 {
     JsValue a = ArgOr(args, argc, 0);
     JsValue b = ArgOr(args, argc, 1);
@@ -3172,7 +3212,7 @@ static Result<JsValue> ObjIs(const JsValue* args, u32 argc)
             return JsValue::Bool(isNegZero(a) == isNegZero(b));
         return JsValue::Bool(NumCompare(a, b) == 0);
     }
-    return JsValue::Bool(StrictEquals(a, b));
+    return JsValue::Bool(StrictEquals(I, a, b));
 }
 
 // --------------------- Number.prototype.* ---------------------
@@ -3390,7 +3430,7 @@ static u32 U32Dec(u32 v, char* buf)
     return n;
 }
 
-static bool ArrHasKeyStr(const JsObject* arr, const char* k, u32 kl)
+static bool ArrHasKeyStr(const JsObject* arr, const char* k, u32 kl, PropWork* work)
 {
     for (u32 i = 0; arr && i < arr->length; ++i)
     {
@@ -3398,8 +3438,10 @@ static bool ArrHasKeyStr(const JsObject* arr, const char* k, u32 kl)
         if (e.type == JsType::String && e.as.str && e.as.str->len == kl)
         {
             bool eq = true;
-            for (u32 j = 0; j < kl && eq; ++j)
+            u32 j = 0;
+            for (; j < kl && eq; ++j)
                 eq = e.as.str->data[j] == k[j];
+            work->keyBytes += j;
             if (eq)
                 return true;
         }
@@ -3550,6 +3592,7 @@ static Result<JsObject*> JsonOwnKeys(Interp& I, const JsObject* o)
     JsObject* keys = ObjNew(I.arena, true);
     if (!keys)
         return Err{ErrorCode::OutOfMemory};
+    ChargeOwnSlots(I, o);
     for (const PropChunk* ch = o->head; ch; ch = ch->next)
         for (u32 i = 0; i < PropChunk::kSlots; ++i)
         {
@@ -4074,10 +4117,18 @@ static JsValue JsonReadObject(JsonReader& r)
             --r.depth;
             return JsValue::Undefined();
         }
-        if (!ObjSet(obj, r.I.arena, key.as.str->data, key.as.str->len, val))
+        if (!ObjSet(obj, r.I.arena, key.as.str->data, key.as.str->len, val, PropMeter(r.I)))
         {
             --r.depth;
             r.oom = true;
+            r.ok = false;
+            return JsValue::Undefined();
+        }
+        // Each new key is compared with every earlier one, so a single parse
+        // can cost more than the budget: stop here, JsonParse reports it.
+        if (r.I.stepBudget == 0)
+        {
+            --r.depth;
             r.ok = false;
             return JsValue::Undefined();
         }
@@ -4171,8 +4222,8 @@ static Result<JsValue> JsonInternalize(Interp& I, JsFunction* reviver, const JsV
                 JsString* ks = keys->elems[k].as.str;
                 JS_TRY_ASSIGN(JsValue nv, JsonInternalize(I, reviver, val, ks, depth + 1));
                 if (nv.type == JsType::Undefined)
-                    ObjDeleteOwn(o, ks->data, ks->len);
-                else if (!ObjSet(o, I.arena, ks->data, ks->len, nv))
+                    ObjDeleteOwn(o, ks->data, ks->len, PropMeter(I));
+                else if (!ObjSet(o, I.arena, ks->data, ks->len, nv, PropMeter(I)))
                     return Err{ErrorCode::OutOfMemory};
             }
         }
@@ -4190,6 +4241,7 @@ static Result<JsValue> JsonInternalize(Interp& I, JsFunction* reviver, const JsV
 static Result<JsValue> JsonParse(Interp& I, const JsValue* args, u32 argc)
 {
     JS_TRY_ASSIGN(JsString * text, ToJsStringResult(I, ArgOr(args, argc, 0)));
+    I.ChargeBulk(text->len / kBulkBytesPerItem); // malformed text is scanned but leaves nothing behind
     JsonReader r{I, text->data, text->len, 0, 0, true, false, false, false};
     JsValue result = JsonReadValue(r);
     if (r.ok)
@@ -4202,6 +4254,11 @@ static Result<JsValue> JsonParse(Interp& I, const JsValue* args, u32 argc)
     {
         if (r.oom)
             return Err{ErrorCode::OutOfMemory};
+        if (I.stepBudget == 0)
+        {
+            I.hasPendingThrow = false;
+            return Err{ErrorCode::Timeout};
+        }
         if (r.stackLow)
         {
             I.hasPendingThrow = false;
@@ -4288,7 +4345,7 @@ static Result<JsValue> ReBuildGroups(Interp& I, const ReProgram* prog, const JsO
         if (!prog->groupNames[gi])
             continue;
         const JsValue v = gi < caps->length ? caps->elems[gi] : JsValue::Undefined();
-        if (!ObjSet(g, I.arena, prog->groupNames[gi], prog->groupNameLens[gi], v))
+        if (!ObjSet(g, I.arena, prog->groupNames[gi], prog->groupNameLens[gi], v, PropMeter(I)))
             return Err{ErrorCode::OutOfMemory};
     }
     return JsValue::Obj(g);
@@ -5126,7 +5183,12 @@ static Result<JsObject*> JsonAllowList(Interp& I, const JsObject* arr)
         if (e.type != JsType::String && e.type != JsType::Number)
             continue;
         JS_TRY_ASSIGN(JsString * ks, ToJsStringResult(I, e));
-        if (ArrHasKeyStr(keys, ks->data, ks->len))
+        if (!I.ChargeBulk(keys->length))
+        {
+            I.hasPendingThrow = false;
+            return Err{ErrorCode::Timeout};
+        }
+        if (ArrHasKeyStr(keys, ks->data, ks->len, PropMeter(I)))
             continue;
         if (!ArrPush(keys, I.arena, JsValue::Str(ks)))
             return Err{ErrorCode::OutOfMemory};
@@ -5423,6 +5485,7 @@ Result<JsObject*> ForInKeys(Interp& I, const JsValue& v)
     JsObject* seen = ObjNew(I.arena, false);
     if (!keys || !seen)
         return Err{ErrorCode::OutOfMemory};
+    const ArenaWorkGuard work(I); // reached from the for-in statement, not through CallNative
     char buf[12];
     if (v.type == JsType::String)
     {
@@ -5446,21 +5509,34 @@ Result<JsObject*> ForInKeys(Interp& I, const JsValue& v)
             for (u32 i = 0; i < cur->length; ++i)
             {
                 const u32 n = U32Dec(i, buf);
-                if (ObjHas(seen, buf, n))
+                if (!I.ChargeBulk(seen->propCount)) // `seen` is scanned once per key
+                {
+                    I.hasPendingThrow = false;
+                    return Err{ErrorCode::Timeout};
+                }
+                PropMeter meter(I, PropMeter::kKeysOnly); // the slots of `seen` are charged above
+                if (ObjHas(seen, buf, n, meter))
                     continue;
                 JsString* ks = MakeString(I.arena, buf, n);
-                if (!ks || !ObjSet(seen, I.arena, buf, n, JsValue::Bool(true)) ||
+                if (!ks || !ObjSet(seen, I.arena, buf, n, JsValue::Bool(true), meter) ||
                     !ArrPush(keys, I.arena, JsValue::Str(ks)))
                     return Err{ErrorCode::OutOfMemory};
             }
         }
+        ChargeOwnSlots(I, cur);
         for (const PropChunk* c = cur->head; c; c = c->next)
             for (u32 i = 0; i < PropChunk::kSlots; ++i)
             {
                 const Prop& pr = c->slots[i];
-                if (!pr.used || pr.symId != 0 || IsHiddenKey(pr) || ObjHas(seen, pr.key, pr.keyLen))
+                if (pr.used && !I.ChargeBulk(seen->propCount))
+                {
+                    I.hasPendingThrow = false;
+                    return Err{ErrorCode::Timeout};
+                }
+                PropMeter meter(I, PropMeter::kKeysOnly);
+                if (!pr.used || pr.symId != 0 || IsHiddenKey(pr) || ObjHas(seen, pr.key, pr.keyLen, meter))
                     continue;
-                if (!ObjSet(seen, I.arena, pr.key, pr.keyLen, JsValue::Bool(true)))
+                if (!ObjSet(seen, I.arena, pr.key, pr.keyLen, JsValue::Bool(true), meter))
                     return Err{ErrorCode::OutOfMemory};
                 if (pr.attrs & kPropNonEnum)
                     continue;
@@ -5476,6 +5552,10 @@ Result<void> CopyDataProperties(Interp& I, JsObject* target, const JsValue& src,
 {
     if (!target || src.type == JsType::Null || src.type == JsType::Undefined)
         return {};
+    // Each copied key scans `excluded` and, for an object target, its own
+    // property chain.
+    const auto chargeKey = [&I, target, excluded]() -> bool
+    { return I.ChargeBulk(1u + (excluded ? excluded->length : 0u) + (target->isArray ? 0u : target->propCount)); };
     char buf[12];
     if (src.type == JsType::String)
     {
@@ -5486,7 +5566,13 @@ Result<void> CopyDataProperties(Interp& I, JsObject* target, const JsValue& src,
             u32 adv = 0;
             JS_TRY_ASSIGN(JsValue ch, CodePointStringAt(I, s, i, adv));
             const u32 n = U32Dec(unit, buf);
-            if (!ArrHasKeyStr(excluded, buf, n) && !ObjSet(target, I.arena, buf, n, ch))
+            if (!chargeKey())
+            {
+                I.hasPendingThrow = false;
+                return Err{ErrorCode::Timeout};
+            }
+            PropMeter meter(I, PropMeter::kKeysOnly); // chargeKey has the slots
+            if (!ArrHasKeyStr(excluded, buf, n, meter) && !ObjSet(target, I.arena, buf, n, ch, meter))
                 return Err{ErrorCode::OutOfMemory};
             unit += (adv == 4) ? 2u : 1u;
             i += adv;
@@ -5502,28 +5588,41 @@ Result<void> CopyDataProperties(Interp& I, JsObject* target, const JsValue& src,
         for (u32 i = 0; i < o->length; ++i)
         {
             const u32 n = U32Dec(i, buf);
-            if (ArrHasKeyStr(excluded, buf, n))
+            if (!chargeKey())
+            {
+                I.hasPendingThrow = false;
+                return Err{ErrorCode::Timeout};
+            }
+            PropMeter meter(I, PropMeter::kKeysOnly);
+            if (ArrHasKeyStr(excluded, buf, n, meter))
                 continue;
             if (target->isArray)
             {
                 if (!ArrSet(target, I.arena, i, o->elems[i]))
                     return Err{ErrorCode::OutOfMemory};
             }
-            else if (!ObjSet(target, I.arena, buf, n, o->elems[i]))
+            else if (!ObjSet(target, I.arena, buf, n, o->elems[i], meter))
                 return Err{ErrorCode::OutOfMemory};
         }
     }
+    ChargeOwnSlots(I, o);
     for (const PropChunk* c = o->head; c; c = c->next)
         for (u32 i = 0; i < PropChunk::kSlots; ++i)
         {
             const Prop& pr = c->slots[i];
             if (!pr.used || (pr.attrs & kPropNonEnum) || IsHiddenKey(pr))
                 continue;
-            if (pr.symId ? ArrHasSym(excluded, pr.symId) : ArrHasKeyStr(excluded, pr.key, pr.keyLen))
+            if (!chargeKey())
+            {
+                I.hasPendingThrow = false;
+                return Err{ErrorCode::Timeout};
+            }
+            PropMeter meter(I, PropMeter::kKeysOnly);
+            if (pr.symId ? ArrHasSym(excluded, pr.symId) : ArrHasKeyStr(excluded, pr.key, pr.keyLen, meter))
                 continue;
             JS_TRY_ASSIGN(JsValue val, ReadSlot(I, pr, src));
-            const bool ok =
-                pr.symId ? ObjSetSym(target, I.arena, pr.symId, val) : ObjSet(target, I.arena, pr.key, pr.keyLen, val);
+            const bool ok = pr.symId ? ObjSetSym(target, I.arena, pr.symId, val, meter)
+                                     : ObjSet(target, I.arena, pr.key, pr.keyLen, val, meter);
             if (!ok)
                 return Err{ErrorCode::OutOfMemory};
         }
@@ -5539,10 +5638,11 @@ Result<bool> HasPropertyOp(Interp& I, const JsValue& obj, const JsValue& key)
     }
     JS_TRY_ASSIGN(JsValue k, ToPropertyKeyValue(I, key));
     const JsObject* start = PropsOf(I, obj);
+    PropMeter meter(I);
     if (k.type == JsType::Symbol)
     {
         for (const JsObject* cur = start; cur; cur = cur->proto)
-            if (ObjFindOwnSym(cur, k.as.sym->id))
+            if (ObjFindOwnSym(cur, k.as.sym->id, meter))
                 return true;
         if (k.as.sym->id == kSymIterator && obj.type == JsType::Object && obj.as.obj->isArray)
             return true;
@@ -5558,10 +5658,10 @@ Result<bool> HasPropertyOp(Interp& I, const JsValue& obj, const JsValue& key)
             return true;
     }
     for (const JsObject* cur = start; cur; cur = cur->proto)
-        if (ObjFindOwn(cur, ks->data, ks->len))
+        if (ObjFindOwn(cur, ks->data, ks->len, meter))
             return true;
     if (obj.type == JsType::Object && obj.as.obj && !obj.as.obj->proto && !obj.as.obj->nullProto && I.objectProto &&
-        ObjFindOwn(I.objectProto, ks->data, ks->len))
+        ObjFindOwn(I.objectProto, ks->data, ks->len, meter))
         return true;
     if (obj.type == JsType::Object && obj.as.obj && obj.as.obj->nullProto)
         return false;
@@ -5583,10 +5683,12 @@ Result<bool> InstanceOfOp(Interp& I, const JsValue& v, const JsValue& ctor)
                 return true;
             if (v.type != JsType::Object || !v.as.obj)
                 return false;
-            for (const JsObject* cur = v.as.obj; cur; cur = cur->proto)
-                if (cur == I.objectProto || (!cur->proto && !cur->nullProto))
-                    return true;
-            return false;
+            u64 links = 0;
+            const JsObject* last = v.as.obj;
+            for (; last != I.objectProto && last->proto; last = last->proto)
+                ++links;
+            I.ChargeBulk(links);
+            return last == I.objectProto || !last->nullProto;
         }
     }
     if (ctor.type != JsType::Function || !ctor.as.fn)
@@ -5612,10 +5714,7 @@ Result<bool> InstanceOfOp(Interp& I, const JsValue& v, const JsValue& ctor)
     case kRangeErrorCtor:
     case kExtSyntaxErrorCtor:
     {
-        bool inherits = false;
-        for (const JsObject* cur = o; cur && !inherits; cur = cur->proto)
-            inherits = cur == I.errorProto;
-        if (!inherits)
+        if (!I.errorProto || !ProtoChainHas(I, o, I.errorProto))
             return false;
         JS_TRY_ASSIGN(JsValue nm, GetMember(I, v, "name", 4));
         const char* want = fn->nativeId == kTypeErrorCtor    ? "TypeError"
@@ -5634,10 +5733,7 @@ Result<bool> InstanceOfOp(Interp& I, const JsValue& v, const JsValue& ctor)
         Result<JsValue> te = ThrowTypeError(I, "Function has non-object prototype in instanceof check");
         return Err{te.error()};
     }
-    for (const JsObject* cur = o->proto; cur; cur = cur->proto)
-        if (cur == proto)
-            return true;
-    return false;
+    return ProtoChainHas(I, o->proto, proto);
 }
 
 // ----------------------- iterator objects -----------------------
@@ -5855,9 +5951,10 @@ static Result<void> DefinePropertyFromDesc(Interp& I, const JsValue& target, con
         (hasSet && setV.type != JsType::Undefined && !setV.IsCallable()))
         return ThrowTypeErrorVoid(I, "Getter/setter must be a function");
 
+    PropMeter meter(I);
     Prop* existing = nullptr;
     if (key.type == JsType::Symbol)
-        existing = ObjFindOwnSym(o, key.as.sym->id);
+        existing = ObjFindOwnSym(o, key.as.sym->id, meter);
     else
     {
         u32 idx = 0;
@@ -5871,7 +5968,7 @@ static Result<void> DefinePropertyFromDesc(Interp& I, const JsValue& target, con
                 return Err{ErrorCode::OutOfMemory};
             return {};
         }
-        existing = ObjFindOwn(o, key.as.str->data, key.as.str->len);
+        existing = ObjFindOwn(o, key.as.str->data, key.as.str->len, meter);
     }
     if (existing && (existing->attrs & kPropNonConfig))
     {
@@ -5921,7 +6018,7 @@ static Result<void> DefinePropertyFromDesc(Interp& I, const JsValue& target, con
             // data -> accessor: drop the old value first.
             existing->value = JsValue::Undefined();
         }
-        if (!ObjDefineAccessor(o, I.arena, key.as.str->data, key.as.str->len, g, st, attrs))
+        if (!ObjDefineAccessor(o, I.arena, key.as.str->data, key.as.str->len, g, st, attrs, meter))
             return Err{ErrorCode::OutOfMemory};
         return {};
     }
@@ -5931,13 +6028,13 @@ static Result<void> DefinePropertyFromDesc(Interp& I, const JsValue& target, con
     const JsValue value = hasValue ? valV : (existing && !wasAccessor ? existing->value : JsValue::Undefined());
     if (key.type == JsType::Symbol)
     {
-        if (!ObjSetSym(o, I.arena, key.as.sym->id, value))
+        if (!ObjSetSym(o, I.arena, key.as.sym->id, value, meter))
             return Err{ErrorCode::OutOfMemory};
-        if (Prop* pr = ObjFindOwnSym(o, key.as.sym->id))
+        if (Prop* pr = ObjFindOwnSym(o, key.as.sym->id, meter))
             pr->attrs = attrs;
         return {};
     }
-    if (!ObjDefine(o, I.arena, key.as.str->data, key.as.str->len, value, attrs))
+    if (!ObjDefine(o, I.arena, key.as.str->data, key.as.str->len, value, attrs, meter))
         return Err{ErrorCode::OutOfMemory};
     return {};
 }
@@ -5946,6 +6043,7 @@ static Result<void> DefinePropertiesFrom(Interp& I, const JsValue& target, const
 {
     JS_TRY(RequireObjectArg(I, props, "Property descriptors must be an object"));
     const JsObject* po = PropsOf(I, props);
+    ChargeOwnSlots(I, po);
     for (const PropChunk* c = po ? po->head : nullptr; c; c = c->next)
         for (u32 i = 0; i < PropChunk::kSlots; ++i)
         {
@@ -5986,7 +6084,7 @@ static Result<JsValue> GetOwnPropertyDescriptor(Interp& I, const JsValue& target
     auto setB = [&](const char* k, u32 kl, bool b) { return ObjSet(d, I.arena, k, kl, JsValue::Bool(b)); };
     const Prop* pr = nullptr;
     if (key.type == JsType::Symbol)
-        pr = ObjFindOwnSym(o, key.as.sym->id);
+        pr = ObjFindOwnSym(o, key.as.sym->id, PropMeter(I));
     else
     {
         u32 idx = 0;
@@ -6006,7 +6104,7 @@ static Result<JsValue> GetOwnPropertyDescriptor(Interp& I, const JsValue& target
                 return Err{ErrorCode::OutOfMemory};
             return JsValue::Obj(d);
         }
-        pr = ObjFindOwn(o, key.as.str->data, key.as.str->len);
+        pr = ObjFindOwn(o, key.as.str->data, key.as.str->len, PropMeter(I));
     }
     if (!pr || IsHiddenKey(*pr))
         return JsValue::Undefined();
@@ -6058,6 +6156,7 @@ static Result<JsValue> GetOwnPropertyNames(Interp& I, const JsValue& target)
         if (!ls || !ArrPush(out, I.arena, JsValue::Str(ls)))
             return Err{ErrorCode::OutOfMemory};
     }
+    ChargeOwnSlots(I, o);
     for (const PropChunk* c = o ? o->head : nullptr; c; c = c->next)
         for (u32 i = 0; i < PropChunk::kSlots; ++i)
         {
@@ -6077,6 +6176,7 @@ static JsValue SetIntegrity(Interp& I, const JsValue& target, int level)
     JsObject* o = PropsOf(I, target);
     if (!o)
         return target;
+    ChargeOwnSlots(I, o);
     o->nonExtensible = true;
     if (level >= 1)
         for (PropChunk* c = o->head; c; c = c->next)
@@ -6099,6 +6199,7 @@ static bool TestIntegrity(Interp& I, const JsValue& target, int level)
     JsObject* o = PropsOf(I, target);
     if (!o)
         return true; // primitives are frozen / sealed / non-extensible
+    ChargeOwnSlots(I, o);
     if (!o->nonExtensible)
         return false;
     if (level >= 1 && o->isArray && o->length > 0 && !o->frozen)
@@ -6145,9 +6246,8 @@ static Result<JsValue> ObjectApi(Interp& I, u16 id, const JsValue& recv, const J
             o->nullProto = true;
             return a0;
         }
-        for (const JsObject* c = a1.as.obj; c; c = c->proto)
-            if (c == o)
-                return ThrowTypeError(I, "Cyclic __proto__ value");
+        if (ProtoChainHas(I, a1.as.obj, o))
+            return ThrowTypeError(I, "Cyclic __proto__ value");
         if (o->nonExtensible && o->proto != a1.as.obj)
             return ThrowTypeError(I, "Object is not extensible");
         o->proto = a1.as.obj;
@@ -6202,9 +6302,8 @@ static Result<JsValue> ObjectApi(Interp& I, u16 id, const JsValue& recv, const J
     {
         if (recv.type != JsType::Object || a0.type != JsType::Object || !a0.as.obj)
             return JsValue::Bool(false);
-        for (const JsObject* c = a0.as.obj->proto; c; c = c->proto)
-            if (c == recv.as.obj)
-                return JsValue::Bool(true);
+        if (recv.as.obj && ProtoChainHas(I, a0.as.obj->proto, recv.as.obj))
+            return JsValue::Bool(true);
         return JsValue::Bool(recv.as.obj == I.objectProto && !a0.as.obj->proto && !a0.as.obj->nullProto &&
                              a0.as.obj != I.objectProto);
     }
@@ -6216,13 +6315,13 @@ static Result<JsValue> ObjectApi(Interp& I, u16 id, const JsValue& recv, const J
         JS_TRY_ASSIGN(JsValue key, ToPropertyKeyValue(I, a0));
         if (key.type == JsType::Symbol)
         {
-            const Prop* pr = ObjFindOwnSym(o, key.as.sym->id);
+            const Prop* pr = ObjFindOwnSym(o, key.as.sym->id, PropMeter(I));
             return JsValue::Bool(pr && !(pr->attrs & kPropNonEnum));
         }
         u32 idx = 0;
         if (o->isArray && ParseCanonicalIndex(key.as.str->data, key.as.str->len, idx))
             return JsValue::Bool(idx < o->length);
-        const Prop* pr = ObjFindOwn(o, key.as.str->data, key.as.str->len);
+        const Prop* pr = ObjFindOwn(o, key.as.str->data, key.as.str->len, PropMeter(I));
         return JsValue::Bool(pr && !(pr->attrs & kPropNonEnum) && !IsHiddenKey(*pr));
     }
     default:
@@ -6481,6 +6580,7 @@ Result<JsValue> CallNative(Interp& I, u16 id, const JsValue& recv, const JsValue
     if (I.nativeDepth >= kMaxNativeReentry)
         return ThrowRangeError(I, "Maximum call stack size exceeded", ErrorCode::Overflow);
     NativeDepthGuard nativeGuard(I);
+    const ArenaWorkGuard work(I);
     if (id >= kExtPromiseFirst && id <= kExtPromiseLast)
         return CallPromiseNative(I, id, recv, args, argc);
     if (IsStringReceiverNative(id) && recv.type != JsType::String)
@@ -6499,6 +6599,8 @@ Result<JsValue> CallNative(Interp& I, u16 id, const JsValue& recv, const JsValue
     case kParseInt:
     {
         JsValue v = ArgOr(args, argc, 0);
+        if (v.type == JsType::String && v.as.str)
+            I.ChargeBulk(v.as.str->len / kBulkBytesPerItem);
         // Radix argument (arg[1]): 0 (or absent) auto-detects 0x/decimal.
         int radix = 0;
         if (argc >= 2 && args[1].type == JsType::Number)
@@ -6536,6 +6638,7 @@ Result<JsValue> CallNative(Interp& I, u16 id, const JsValue& recv, const JsValue
             return v;
         if (v.type == JsType::String)
         {
+            I.ChargeBulk(v.as.str->len / kBulkBytesPerItem);
             bool isInt = false;
             i64 iv = 0;
             Sf32 fv = Sf32Zero();
@@ -7144,7 +7247,7 @@ Result<JsValue> CallNative(Interp& I, u16 id, const JsValue& recv, const JsValue
             return JsValue::Bool(false);
         JsValue keyArg = ArgOr(args, argc, 0);
         if (keyArg.type == JsType::Symbol && keyArg.as.sym)
-            return JsValue::Bool(ObjHasSym(recv.as.obj, keyArg.as.sym->id));
+            return JsValue::Bool(ObjHasSym(recv.as.obj, keyArg.as.sym->id, PropMeter(I)));
         JS_TRY_ASSIGN(JsString * ks, ToJsStringResult(I, keyArg));
         if (recv.as.obj->isArray)
         {
@@ -7152,14 +7255,14 @@ Result<JsValue> CallNative(Interp& I, u16 id, const JsValue& recv, const JsValue
             if (ParseCanonicalIndex(ks->data, ks->len, uIdx) && uIdx < recv.as.obj->length)
                 return JsValue::Bool(true);
         }
-        return JsValue::Bool(ObjHas(recv.as.obj, ks->data, ks->len));
+        return JsValue::Bool(ObjHas(recv.as.obj, ks->data, ks->len, PropMeter(I)));
     }
     case kExtObjFromEntries:
         return ObjFromEntries(I, args, argc);
     case kExtObjHasOwn:
         return ObjHasOwn(I, args, argc);
     case kExtObjIs:
-        return ObjIs(args, argc);
+        return ObjIs(I, args, argc);
 
     case kObjKeys:
     case kObjValues:
@@ -7218,6 +7321,7 @@ Result<JsValue> CallNative(Interp& I, u16 id, const JsValue& recv, const JsValue
             for (u32 i = 0; i < o->length; ++i)
                 if (!pushEntry(num, U32Dec(i, num), o->elems[i]))
                     return Err{ErrorCode::OutOfMemory};
+        ChargeOwnSlots(I, o);
         for (const PropChunk* c = o->head; c; c = c->next)
             for (u32 i = 0; i < PropChunk::kSlots; ++i)
             {
@@ -7267,6 +7371,7 @@ Result<JsValue> CallNative(Interp& I, u16 id, const JsValue& recv, const JsValue
             if (so->isArray)
                 for (u32 i = 0; i < so->length; ++i)
                     JS_TRY(SetMember(I, targetV, num, U32Dec(i, num), so->elems[i]));
+            ChargeOwnSlots(I, so);
             for (const PropChunk* c = so->head; c; c = c->next)
                 for (u32 i = 0; i < PropChunk::kSlots; ++i)
                 {
@@ -7277,7 +7382,7 @@ Result<JsValue> CallNative(Interp& I, u16 id, const JsValue& recv, const JsValue
                     if (pr.symId != 0)
                     {
                         JsObject* to = PropsOf(I, targetV);
-                        if (!to || !ObjSetSym(to, I.arena, pr.symId, val))
+                        if (!to || !ObjSetSym(to, I.arena, pr.symId, val, PropMeter(I)))
                             return Err{ErrorCode::OutOfMemory};
                     }
                     else

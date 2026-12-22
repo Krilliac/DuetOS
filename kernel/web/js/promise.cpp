@@ -301,6 +301,7 @@ Result<JsValue> AllOrRace(Interp& I, const JsValue& iterable, bool race)
     JsValue fns[2];
     if (!MakePair(I, result, &rp, fns))
         return Err{ErrorCode::OutOfMemory};
+    I.ChargeBulk(src->length);
     AllCtx* all = nullptr;
     if (!race)
     {

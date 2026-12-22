@@ -120,6 +120,44 @@ void TestModeSetReadAndVerdict()
     EXPECT_FALSE(sec::PersistenceCheck(kRunKey, "write"));
 }
 
+// The canary wall ends the caller, so it may only name files no ordinary
+// program writes. Lock files, keys, encrypted copies and documents are
+// ordinary files.
+void TestCanaryWallSparesOrdinaryNames()
+{
+    static const char* const kOrdinary[] = {
+        "repo/.git/index.lock", "Cargo.lock",          "home/u/.ssh/id_rsa", "docs/important.docx", "out.enc",
+        "backup.zip",           "a/secret.txt",        "a/passwords.txt",    "a/password.txt",      "important.doc",
+        "important.txt",        "wallet.dat",          "invoices.pdf",       "payroll.xls",         "disk.aes",
+        "server.rsa",           "a/lib.crypto",        "week1.pay",          "notes.txt",           "yarn.LOCK",
+        "/canary-islands.txt",  "a/unlocked/file.txt", "a/clocked"};
+    for (const char* path : kOrdinary)
+    {
+        const u64 kills_before = g_kill_flags.load();
+        const bool refused = sec::CanaryCheck(path, "create");
+        if (refused || g_kill_flags.load() != kills_before)
+            std::fprintf(stderr, "ordinary name refused: %s\n", path);
+        EXPECT_FALSE(refused);
+        EXPECT_FALSE(sec::CanaryMatchesPath(path));
+        EXPECT_FALSE(sec::CanaryMatchesSuspiciousExtension(path));
+        EXPECT_EQ(g_kill_flags.load(), kills_before);
+    }
+
+    // What stays: DuetOS's own bait and the suffixes only ransomware uses.
+    static const char* const kBait[] = {"/canary/x",         "DUETOS_CANARY.DAT", "docs/duetos_canary.dat",
+                                        "DO_NOT_DELETE.TXT", "DUETOS_HONEY",      "a.locked",
+                                        "a.encrypted",       "a.encrypt",         "a.crypt",
+                                        "a.crypted",         "a.ransom",          "a.wcry",
+                                        "a.wncry",           "a.cerber",          "a.thor",
+                                        "a.paymrts",         "a.doxxed",          "docs/report.docx.LOCKED"};
+    for (const char* path : kBait)
+    {
+        const u64 kills_before = g_kill_flags.load();
+        EXPECT_TRUE(sec::CanaryCheck(path, "create"));
+        EXPECT_EQ(g_kill_flags.load(), kills_before + 1u);
+    }
+}
+
 void TestConcurrentModeFlipAndCheck()
 {
     const sec::PersistenceStats& stats = sec::PersistenceStatsRead();
@@ -181,6 +219,7 @@ void TestConcurrentModeFlipAndCheck()
 int main()
 {
     TestModeSetReadAndVerdict();
+    TestCanaryWallSparesOrdinaryNames();
     TestConcurrentModeFlipAndCheck();
     return duetos_host_test::finish_main("test_canary_persistence_mode_h14");
 }

@@ -62,8 +62,20 @@ extern "C"
         DuetosUsbHidMouseField h_tilt;
     } DuetosUsbHidMouseLayout;
 
+    typedef struct DuetosUsbHidKeyboardLayout
+    {
+        bool valid;
+        bool has_report_ids;
+        uint8_t key_report_id;
+        bool led_present;
+        uint8_t led_report_id;
+        uint16_t caps_lock_bit;
+        uint16_t led_report_bytes;
+    } DuetosUsbHidKeyboardLayout;
+
     bool duetos_usbhid_parse_descriptor(const uint8_t* buf, uint32_t len, DuetosUsbHidReportSummary* out);
     bool duetos_usbhid_extract_mouse_layout(const uint8_t* buf, uint32_t len, DuetosUsbHidMouseLayout* out);
+    bool duetos_usbhid_extract_keyboard_layout(const uint8_t* buf, uint32_t len, DuetosUsbHidKeyboardLayout* out);
 
 #ifdef __cplusplus
 }

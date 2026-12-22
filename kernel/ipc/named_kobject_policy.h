@@ -7,16 +7,19 @@
  *
  * Keeps named Mutex / Event / Semaphore namespace isolation, Win32
  * Global\ / Local\ prefix canonicalization, capability checks, and
- * per-domain slot quotas pure and host-testable without SpinLock,
+ * per-domain name quotas pure and host-testable without SpinLock,
  * Process, or heap dependencies.
  */
 
 namespace duetos::ipc
 {
 
-inline constexpr u32 kNamedKObjectSlots = 32;
+inline constexpr u32 kNamedKObjectSlots = 256;
 inline constexpr u32 kNamedKObjectMaxNameLen = 64;
-inline constexpr u32 kNamedKObjectPerDomainCap = 8;
+inline constexpr u32 kNamedKObjectPerDomainCap = 64;
+// Places that only Global\ names (kCapDebug) may use, so that unprivileged
+// process trees together cannot lock a service out of its name.
+inline constexpr u32 kNamedKObjectGlobalReserve = 32;
 
 struct NamedKObjectScope
 {
@@ -175,10 +178,12 @@ inline NamedKObjectAuthDecision ParseAndAuthorizeNamedKObject(const char* raw_na
     return out;
 }
 
-template <typename ObjectPtr, u32 SlotCap = kNamedKObjectSlots, u32 PerDomainCap = kNamedKObjectPerDomainCap>
+template <typename ObjectPtr, u32 SlotCap = kNamedKObjectSlots, u32 PerDomainCap = kNamedKObjectPerDomainCap,
+          u32 GlobalReserve = kNamedKObjectGlobalReserve>
 struct NamedKObjectTable
 {
-    static_assert(PerDomainCap > 0 && PerDomainCap <= SlotCap, "invalid PerDomainCap");
+    static_assert(PerDomainCap > 0 && GlobalReserve < SlotCap && PerDomainCap <= SlotCap - GlobalReserve,
+                  "invalid PerDomainCap");
 
     struct Entry
     {
@@ -187,11 +192,9 @@ struct NamedKObjectTable
         char name[kNamedKObjectMaxNameLen];
         ObjectPtr obj;
         bool valid;
-        u64 last_used_tick;
     };
 
     Entry entries[SlotCap];
-    u64 next_tick;
 
     static bool IsValidName(const char* name)
     {
@@ -206,43 +209,27 @@ struct NamedKObjectTable
         return detail::CStrEqBounded(e.name, name, kNamedKObjectMaxNameLen);
     }
 
-    u32 FindSlotIndex(const NamedKObjectScope& scope, u8 type, const char* name)
+    u32 FindSlotIndex(const NamedKObjectScope& scope, u8 type, const char* name) const
     {
         if (!IsValidName(name))
             return SlotCap;
         for (u32 i = 0; i < SlotCap; ++i)
         {
             if (EntryMatches(entries[i], scope, type, name))
-            {
-                entries[i].last_used_tick = ++next_tick;
                 return i;
-            }
         }
         return SlotCap;
     }
 
-    // Select a slot for a new entry under `scope`:
-    //   1. Non-global scopes are capped at `PerDomainCap` active slots; once
-    //      at quota they recycle only their own LRU slot so one domain can never
-    //      starve or evict another domain or `Global\` entries.
-    //   2. Otherwise, take the first empty slot.
-    //   3. If the entire table is full:
-    //      - `Global\` scopes may evict the LRU non-global slot (or LRU overall
-    //        if every slot is global).
-    //      - Non-global scopes evict their own LRU slot if they have one, or
-    //        return `SlotCap` (fail closed) rather than evicting a sibling or
-    //        `Global\` entry.
+    // The slot for a new entry under `scope`, or SlotCap when the name must be
+    // refused. Every entry is a name in use (it goes when its last handle is
+    // closed), so nothing is ever evicted: a dropped live name would let two
+    // processes hold two different objects for "the same" lock.
     u32 PickSlotForScope(const NamedKObjectScope& scope) const
     {
         u32 same_scope_count = 0;
-        u32 same_scope_lru = SlotCap;
-        u64 same_scope_oldest = static_cast<u64>(-1);
+        u32 non_global_count = 0;
         u32 first_empty = SlotCap;
-        u32 non_global_lru = SlotCap;
-        u64 non_global_oldest = static_cast<u64>(-1);
-        u32 any_lru = SlotCap;
-        u64 any_oldest = static_cast<u64>(-1);
-
         for (u32 i = 0; i < SlotCap; ++i)
         {
             const Entry& e = entries[i];
@@ -253,33 +240,13 @@ struct NamedKObjectTable
                 continue;
             }
             if (e.scope == scope)
-            {
                 ++same_scope_count;
-                if (e.last_used_tick < same_scope_oldest)
-                {
-                    same_scope_oldest = e.last_used_tick;
-                    same_scope_lru = i;
-                }
-            }
-            if (!e.scope.is_global && e.last_used_tick < non_global_oldest)
-            {
-                non_global_oldest = e.last_used_tick;
-                non_global_lru = i;
-            }
-            if (e.last_used_tick < any_oldest)
-            {
-                any_oldest = e.last_used_tick;
-                any_lru = i;
-            }
+            if (!e.scope.is_global)
+                ++non_global_count;
         }
-
-        if (!scope.is_global && same_scope_count >= PerDomainCap)
-            return same_scope_lru;
-        if (first_empty != SlotCap)
-            return first_empty;
-        if (scope.is_global)
-            return (non_global_lru != SlotCap) ? non_global_lru : any_lru;
-        return same_scope_lru;
+        if (!scope.is_global && (same_scope_count >= PerDomainCap || non_global_count >= SlotCap - GlobalReserve))
+            return SlotCap;
+        return first_empty;
     }
 
     void CommitSlot(u32 slot, const NamedKObjectScope& scope, u8 type, const char* name, ObjectPtr obj)
@@ -289,7 +256,6 @@ struct NamedKObjectTable
         detail::CopyNameBounded(entries[slot].name, name, kNamedKObjectMaxNameLen);
         entries[slot].obj = obj;
         entries[slot].valid = true;
-        entries[slot].last_used_tick = ++next_tick;
     }
 };
 

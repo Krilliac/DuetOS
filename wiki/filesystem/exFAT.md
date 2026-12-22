@@ -84,7 +84,7 @@ boot sector first and dispatch by signature.
 | `ExfatScanAll()`            | Iterate every registered block handle and call `ExfatProbe`.               |
 | `ExfatRefreshVolume(index)` | Re-walk the root directory for registry slot `index` in place. Needed after mutating a volume through a caller-owned working copy (the mutation API takes `Volume*`, but `ExfatVolumeByIndex` only hands out `const Volume*`) — resyncs the registry's own cached listing before a reader (e.g. the VFS path) goes through it. |
 | `ExfatFindInRoot(v, name)`  | Look up a root entry by name; returns the cached `DirEntry` or nullptr.     |
-| `ExfatReadAt(v, e, off, out, len)` | Offset-aware read-only access (mirrors `fat32::Fat32ReadAt`); the VFS read-dispatch entry point. Fails closed (-1) on corrupt metadata — nonzero size with no valid first cluster, or a FAT chain that ends before `size_bytes` is satisfied — rather than returning something that looks like EOF or a short read. |
+| `ExfatReadAt(v, e, off, out, len)` | Offset-aware read-only access (mirrors `fat32::Fat32ReadAt`); the VFS read-dispatch entry point. Fails closed (-1) on corrupt metadata — nonzero size with no valid first cluster, or a FAT chain that ends before the written part of the file is satisfied — rather than returning something that looks like EOF or a short read. Disk is read only up to ValidDataLength; the rest of the file reads as zeros. |
 | `ExfatWriteInPlace(...)`    | Write `len` bytes at `offset` within an existing root file (FAT chain walk + flush). |
 | `ExfatAppendInRoot(...)`    | Append to a root file, extending the FAT chain, then flush.                 |
 | `ExfatCreateInRoot(...)`    | Create a new root file from a byte buffer, then flush.                      |
@@ -116,8 +116,13 @@ from concurrent VFS callers.
   memory (write-through), and the driver remembers where the last transfer
   stopped in its chain, so a sequential reader does not re-walk it. Both are
   dropped on mount, forget and `ExfatRefreshVolume`; the position also on
-  every FAT write. Code that changes the media of a mounted volume behind the
-  driver must call `ExfatRefreshVolume`.
+  every FAT write. Both belong to the block generation of the volume and are
+  used only while it is the device's: a disk pulled and put back on the same
+  port keeps its handle, and may have been written elsewhere
+  (`test_exfat_device_change`; the volume itself is refused then, see
+  "Threading & Locking Model"). Code that changes the media
+  of a mounted volume behind the driver without a new generation must call
+  `ExfatRefreshVolume`.
 - **Allocator.** `AllocateRun` reads the bitmap up to 4 KiB at a time, scans it
   by word from a per-device hint (first cluster that may be free; lowered on
   every free, cleared on mount) and wraps once, over every cluster the bitmap
@@ -211,7 +216,9 @@ clear.
   `tests/host/test_exfat_multisector.cpp`). The in-memory `Volume`
   registry still caches the first `kMaxDirEntries = 32` entries for
   quick inspection, while on-disk lookup and write operations traverse
-  the full root FAT chain (capped at `kMaxRootDirClusters = 1024`).
+  the full root FAT chain. Every directory walk ends after
+  `kMaxDirClusters = 1024` clusters or `kMaxDirBytes` (256 MiB, the format's
+  limit for a directory), whichever comes first.
 - **Subdirectory recursion & multi-component VFS landed (Wave 9).**
   `ExfatFindByPath`, `ExfatListDir`, `ExfatMkdir`, and
   `Exfat{Create,Append,Truncate}AtPath` walk and mutate arbitrary nested
@@ -236,6 +243,14 @@ across DMA. Three scratch buffers (`g_dir_scratch`, `g_set_scratch`,
 position and the allocation hints are guarded by `g_exfat_mutex` through
 `ExfatGuard`: a sleeping mutex, re-entrant for nested calls, bypassed only
 before the scheduler runs.
+
+A volume keeps the block generation it was mounted on
+(`Volume::block_generation`) and every read, write and flush names it. After
+the device behind the handle was detached or replaced, the volume only
+returns I/O errors, as FAT32 and DuetFS do; the caches are keyed by the
+generation too. It keeps its slot until it is unmounted, and mounting the
+handle again reads the new disk into another slot
+(`tests/host/test_exfat_stale_device.cpp`).
 
 ## Capability / Privilege Surface
 

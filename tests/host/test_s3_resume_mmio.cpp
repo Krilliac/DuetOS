@@ -208,8 +208,8 @@ void LapicTimerStartOnCurrent()
 
 namespace duetos::drivers::input
 {
-void Ps2KeyboardResume() {}
-void Ps2MouseResume() {}
+void Ps2InputSuspend() {}
+void Ps2InputResume() {}
 } // namespace duetos::drivers::input
 
 namespace duetos::acpi

@@ -170,7 +170,7 @@ void AcpiSciInit(sched::WaitQueue* wake)
 
     const u32 pm1a_evt = Pm1aEventPort();
     const u8 evt_len = Pm1EventLen();
-    if (pm1a_evt == 0 || evt_len < 2)
+    if (pm1a_evt == 0 || evt_len < 4)
     {
         KLOG_WARN("acpi/sci", "no PM1 event block in FADT — SCI not serviced");
         return;

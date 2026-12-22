@@ -29,7 +29,8 @@ void DoAudioDeviceInfo(arch::TrapFrame* frame)
     // that returns ENODEV downstream. Ops 0..3 report playback
     // device presence and canonical 48 kHz / stereo / 16-bit
     // format; ops 4..7 report capture presence and format;
-    // ops 8..9 report live playback / capture DMA positions.
+    // ops 8..9 report live playback / capture DMA positions; op 10 how much
+    // of one of the caller's own streams (rsi) is still queued.
     u64 hda_count = 0;
     const u64 total = ::duetos::drivers::audio::AudioControllerCount();
     for (u64 i = 0; i < total; ++i)
@@ -76,6 +77,15 @@ void DoAudioDeviceInfo(arch::TrapFrame* frame)
     case 9:
         frame->rax = may_capture ? static_cast<u64>(ab::CaptureStreamPos()) : 0ULL;
         return;
+    case 10:
+    {
+        const Process* proc = CurrentProcess();
+        frame->rax =
+            ab::IsActive() && frame->rsi < ab::kMaxStreamsPerOwner
+                ? 1ULL + ab::QueuedFramesForOwner(proc != nullptr ? proc->pid : 0ULL, static_cast<u32>(frame->rsi))
+                : 0ULL;
+        return;
+    }
     default:
         frame->rax = 0;
         return;
@@ -87,7 +97,8 @@ void DoAudioWrite(arch::TrapFrame* frame)
     namespace ab = ::duetos::subsystems::audio;
     const auto user_ptr = reinterpret_cast<const void*>(frame->rdi);
     u64 len = frame->rsi;
-    if (user_ptr == nullptr || len < ab::kBytesPerFrame || !ab::IsActive())
+    const u64 stream = frame->rdx; // each stream of a process has a write cursor of its own
+    if (user_ptr == nullptr || len < ab::kBytesPerFrame || stream >= ab::kMaxStreamsPerOwner || !ab::IsActive())
     {
         frame->rax = 0;
         return;
@@ -102,7 +113,7 @@ void DoAudioWrite(arch::TrapFrame* frame)
 
     // Stream user PCM into the multi-producer backend mixer ring in
     // stack-sized chunks (no big kernel allocation): CopyFromUser bounces
-    // each chunk, WritePcmForOwner mixes through this PID's cursor slot.
+    // each chunk, WritePcmForOwner mixes through this stream's cursor slot.
     alignas(2) unsigned char bounce[2048];
     u64 moved = 0;
     u64 frames_accepted = 0;
@@ -118,7 +129,8 @@ void DoAudioWrite(arch::TrapFrame* frame)
             break;
         }
         const u32 frames = static_cast<u32>(step / ab::kBytesPerFrame);
-        const u32 written = ab::WritePcmForOwner(owner_pid, reinterpret_cast<const i16*>(bounce), frames);
+        const u32 written =
+            ab::WritePcmForOwner(owner_pid, reinterpret_cast<const i16*>(bounce), frames, static_cast<u32>(stream));
         frames_accepted += written;
         moved += step;
         if (written < frames)

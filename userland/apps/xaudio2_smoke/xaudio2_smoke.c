@@ -94,11 +94,17 @@ void __cdecl mainCRTStartup(void)
         ((PFN_GS)src_vt[25])(src, st, 0);
         Check("[xaudio2_smoke] Queued while stopped = ", ReadU32(st + 8) == 1u && ReadU32(st + 12) == 0u);
 
-        /* slot 19 = Start (consumes the queue), 20 = Stop */
+        /* slot 19 = Start (the engine thread plays the queue), 20 = Stop */
         typedef long (*PFN_SS)(void*, UINT, UINT);
         hr = ((PFN_SS)src_vt[19])(src, 0, 0);
         Check("[xaudio2_smoke] Source::Start        = ", hr == 0);
-        ((PFN_GS)src_vt[25])(src, st, 0);
+        for (int i = 0; i < 200; ++i) /* 2 s at most */
+        {
+            ((PFN_GS)src_vt[25])(src, st, 0);
+            if (ReadU32(st + 8) == 0u)
+                break;
+            Sleep(10);
+        }
         Check("[xaudio2_smoke] Start consumed queue = ", ReadU32(st + 8) == 0u && ReadU32(st + 12) == 64u);
         hr = ((PFN_SS)src_vt[20])(src, 0, 0);
         Check("[xaudio2_smoke] Source::Stop         = ", hr == 0);

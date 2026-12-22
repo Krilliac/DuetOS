@@ -164,6 +164,10 @@ inline u64 DriverOperationGatePinCount(const DriverOperationGate* gate)
 
 inline constexpr u64 kDriverWorkerLeasePreparing = ~u64(0);
 
+// How often the worker of a vanished card looks whether it may exit. Well
+// inside every driver's join budget (200 ticks or more).
+inline constexpr u64 kNicGoneSleepTicks = 10;
+
 /// Reserve and publish a new generation. Returns zero when the context is
 /// already active or generation space is exhausted. Call before SchedCreate.
 inline u64 DriverWorkerLeasePrepare(DriverWorkerLease* lease)
@@ -226,6 +230,17 @@ inline bool DriverWorkerLeaseIsAcknowledged(const DriverWorkerLease* lease, u64 
 {
     return lease != nullptr && generation != 0 &&
            worker_lease_detail::LoadAcquire(&lease->acknowledged_generation) == generation;
+}
+
+/// Last step of a worker: acknowledge `generation`. A worker that stops on its
+/// own (its card vanished) gets here before anybody asked it to, and an
+/// acknowledge is only accepted after the request, so it first waits for that,
+/// calling `sleep` in between. Without the wait the owner could never join it.
+template <typename Sleep> inline bool DriverWorkerLeaseFinish(DriverWorkerLease* lease, u64 generation, Sleep sleep)
+{
+    while (DriverWorkerLeaseShouldRun(lease, generation))
+        sleep();
+    return DriverWorkerLeaseAcknowledge(lease, generation);
 }
 
 /// Release a retired generation for reuse. Refuses early release and stale

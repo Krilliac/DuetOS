@@ -58,6 +58,19 @@ static long long k32_sys_virtual_protect(void* addr, unsigned long long sz, unsi
     return 1LL;
 }
 
+/* ExitProcess must take the whole-process exit path; the hook longjmps back. */
+#include <setjmp.h>
+static jmp_buf g_exit_jmp;
+static int g_exit_calls = 0;
+static unsigned int g_exit_code = 0;
+static int g_views_flushed = 0;
+__attribute__((unused, noreturn)) static void k32_sys_process_exit(unsigned int code)
+{
+    ++g_exit_calls;
+    g_exit_code = code;
+    longjmp(g_exit_jmp, 1);
+}
+
 #define __declspec(x)
 #include "../../userland/libs/kernel32/kernel32.c"
 #include "../../userland/libs/kernel32/kernel32_strmem.c"
@@ -92,14 +105,23 @@ long long syscall_get_tid(void)
     return 1LL;
 }
 void syscall_yield(void) {}
+void kernel32_flush_mapped_views(void)
+{
+    ++g_views_flushed;
+}
+static DWORD g_wait_count = 0;
+static const HANDLE* g_wait_handles = 0;
+static BOOL g_wait_all = 0;
+static DWORD g_wait_ms = 0;
+static BOOL g_wait_alertable = 1;
 DWORD kernel32_wait_multiple_objects_ex(DWORD n, const HANDLE* h, BOOL a, DWORD ms, BOOL al)
 {
-    (void)n;
-    (void)h;
-    (void)a;
-    (void)ms;
-    (void)al;
-    return 0u;
+    g_wait_count = n;
+    g_wait_handles = h;
+    g_wait_all = a;
+    g_wait_ms = ms;
+    g_wait_alertable = al;
+    return 0x102u;
 }
 HANDLE CreateThread(void* sa, SIZE_T stk, ThreadStartFn fn, void* param, DWORD flags, DWORD* tid)
 {
@@ -187,9 +209,33 @@ static void test_threadpool_timer_hardening(void)
     CloseThreadpoolTimer(t);
 }
 
+/* SYS_EXIT ends only the calling thread: a process with a worker thread would
+ * never exit, and its exit code would be whatever the last thread passed. */
+static void test_exit_process_ends_the_process(void)
+{
+    setvbuf(stdout, (char*)0, _IONBF, 0);
+    if (setjmp(g_exit_jmp) == 0)
+        ExitProcess(7u);
+    W2A_EXPECT(g_exit_calls == 1);
+    W2A_EXPECT(g_exit_code == 7u);
+    W2A_EXPECT(g_views_flushed == 1); /* saved before the process ends: the exit does not return */
+}
+
+/* The wait itself, and the last error it sets, is in kernel32_sync.c (see
+ * test_dp_win32_kernel32_sync.c); this must hand everything over unchanged. */
+static void test_wait_multiple_forwards(void)
+{
+    const HANDLE handles[2] = {(HANDLE)0x1700ULL, (HANDLE)0x1701ULL};
+    W2A_EXPECT(WaitForMultipleObjects(2u, handles, 1, 50u) == 0x102u);
+    W2A_EXPECT(g_wait_count == 2u && g_wait_handles == handles);
+    W2A_EXPECT(g_wait_all == 1 && g_wait_ms == 50u && g_wait_alertable == 0);
+}
+
 int main(void)
 {
     test_foreign_process_handle_fail_closed();
     test_threadpool_timer_hardening();
+    test_exit_process_ends_the_process();
+    test_wait_multiple_forwards();
     return w2a_finish("dp_win32_kernel32_core");
 }

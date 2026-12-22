@@ -246,10 +246,21 @@ constinit BtusbState g_state{};
 // up (usb_class_gate.h). Open == the driver is online.
 constinit UsbClassGate g_gate = {};
 
-// Token BringUp is binding right now (0 = none). Lets BtusbDetachDevice
-// skip g_life_mutex for unrelated devices so a Realtek firmware download
-// never stalls hotplug of other USB ports.
+// The device a bring-up or the retirement of a binding works on under
+// g_life_mutex (0 = none). Lets BtusbDetachDevice skip g_life_mutex for
+// unrelated devices so a Realtek firmware download never stalls hotplug of
+// other USB ports. A retirement sets it before it closes the gate and keeps
+// it until the quarantine entry is written.
 constinit u64 g_bringup_token = 0u;
+
+class BringupTokenScope
+{
+  public:
+    explicit BringupTokenScope(u64 token) { gate_detail::Store(g_bringup_token, token); }
+    ~BringupTokenScope() { gate_detail::Store(g_bringup_token, 0u); }
+    BringupTokenScope(const BringupTokenScope&) = delete;
+    BringupTokenScope& operator=(const BringupTokenScope&) = delete;
+};
 
 // Desired SCO interface-1 alternate setting written atomically by
 // BtusbScoRequestAlt / RetireBinding and applied asynchronously by the
@@ -1251,7 +1262,6 @@ void ReapRetiredBuffersLocked()
         return;
     const bool free_frames = g_state.buffers_dma_released;
     const u64 retired_token = g_state.device_token;
-    gate_detail::Store(g_state.buffers_pending_reclaim, 0u);
     g_state.buffers_dma_released = false;
     if (g_state.diag_slot_valid)
     {
@@ -1259,6 +1269,8 @@ void ReapRetiredBuffersLocked()
         g_state.diag_slot_valid = false;
     }
     ForgetDmaBuffers(free_frames, retired_token);
+    // After the quarantine entry: BtusbDetachDevice looks at both without the lock.
+    gate_detail::Store(g_state.buffers_pending_reclaim, 0u);
     g_state.slot_id = 0;
     g_state.device_token = 0;
 }
@@ -1593,11 +1605,7 @@ bool BringUp(u64 device_token)
     KLOG_TRACE_SCOPE("drivers/usb/btusb", "BringUp");
     if (device_token == 0)
         return false;
-    gate_detail::Store(g_bringup_token, device_token);
-    struct BringupTokenClear
-    {
-        ~BringupTokenClear() { gate_detail::Store(g_bringup_token, 0u); }
-    } bringup_token_clear;
+    const BringupTokenScope bringup(device_token);
     const u8 slot_id = xhci::XhciDeviceSlotId(device_token);
     if (slot_id == 0)
         return false;
@@ -2210,6 +2218,7 @@ bool ProbeLocked(u64 only_token)
         // The adapter was reset under the binding without a detach
         // callback (xHCI shutdown / restart): retire it, quarantining the
         // buffers since the halted controller's release is unknown.
+        const BringupTokenScope retiring(token); // a detach of it waits for the quarantine entry
         const UsbClassGateDrain drain = UsbClassGateCloseAndDrain(g_gate, token);
         if (drain != UsbClassGateDrain::NotBound)
         {
@@ -2260,6 +2269,7 @@ bool ProbeLocked(u64 only_token)
         if (!duetos::net::bluetooth::BtHostAttach(kBtusbHciTransport)) // LE/SMP/GATT/SSP/SCO host stack
         {
             const u64 token = UsbClassGateToken(g_gate);
+            const BringupTokenScope retiring(token); // as above
             duetos::net::bluetooth::BtHostDetach(kBtusbHciTransport);
             const UsbClassGateDrain drain = UsbClassGateCloseAndDrain(g_gate, token);
             RetireBinding(/*dma_released=*/false, drain == UsbClassGateDrain::Drained);
@@ -2304,6 +2314,7 @@ bool BtusbDetachDevice(u64 device_token, bool dma_released)
     // Realtek firmware download during BringUp never stalls non-BT hotplug.
     if (gate_detail::Load(g_bringup_token) != device_token &&
         (!UsbClassGateIsOpen(g_gate) || UsbClassGateToken(g_gate) != device_token) &&
+        gate_detail::Load(g_bringup_token) != device_token && // set before a retirement closes the gate
         gate_detail::Load(g_state.buffers_pending_reclaim) == 0u && !HasQuarantinedTokenLockFree(device_token))
         return false;
 

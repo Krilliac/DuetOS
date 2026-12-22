@@ -1192,7 +1192,6 @@ i64 DoEpollCtl(u64 epfd, u64 op, u64 fd, u64 user_event)
         core::LinuxFdAcquiredRelease(&candidate);
         return kEINVAL;
     }
-
     EpollEvent ev{};
     if (op != kEpollCtlDel)
     {
@@ -1201,6 +1200,13 @@ i64 DoEpollCtl(u64 epfd, u64 op, u64 fd, u64 user_event)
             core::LinuxFdAcquiredRelease(&candidate);
             return kEFAULT;
         }
+    }
+    // A directory cannot be polled (Linux answers EPERM as well), and its
+    // snapshot belongs to this process while the epoll can be shared.
+    if (ipc::KFileIsOwnerBound(candidate.kfile_ref))
+    {
+        core::LinuxFdAcquiredRelease(&candidate);
+        return kEPERM;
     }
 
     core::LinuxFdAcquired detached{};

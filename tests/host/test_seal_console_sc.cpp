@@ -5,8 +5,8 @@
 // Covers kernel TU: kernel/security/seal_console.cpp (FlushInput,
 // ReadSecretLine through SealPromptUnlock, SealPromptNewPassphrase and
 // SealConfirmReprovision) and the COM1 read it calls,
-// kernel/arch/x86_64/serial.cpp SerialReadByteNonblocking (extracted by the
-// gp CMake block). The CMake block generates a shim arch/x86_64/cpu.h that
+// kernel/arch/x86_64/serial.cpp SerialReadByteNonblocking with its receive
+// ring (extracted by the gp CMake block). The CMake block generates a shim arch/x86_64/cpu.h that
 // declares Inb out of line, so the test owns every port read: a 16550 at
 // 0x3F8 with a receive queue, or no UART at all (every COM1 port reads 0xFF,
 // the floating ISA bus). The PS/2 keyboard is a faked scan-code ring behind
@@ -31,12 +31,14 @@
 
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/serial.h"
+#include "arch/x86_64/serial_rx_ring.h"
 #include "arch/x86_64/timer.h"
 #include "drivers/input/ps2kbd.h"
 #include "log/klog.h"
 #include "security/auth.h"
 #include "security/seal_console.h"
 #include "security/seal_key.h"
+#include "sync/spinlock.h"
 
 #include <algorithm>
 #include <cstring>
@@ -85,8 +87,19 @@ void Release()
     }
 }
 
+} // namespace
+
+namespace duetos::arch
+{
+void ResetRx(); // empties the receive ring, defined with it below
+}
+
+namespace
+{
+
 void Reset()
 {
+    duetos::arch::ResetRx();
     g_script.clear();
     g_next = 0;
     g_com1.clear();
@@ -112,6 +125,15 @@ constexpr bool kCom1 = true;
 constexpr bool kPs2 = false;
 
 } // namespace
+
+namespace duetos::sync
+{
+IrqFlags SpinLockAcquire(SpinLock&)
+{
+    return {0};
+}
+void SpinLockRelease(SpinLock&, IrqFlags) {}
+} // namespace duetos::sync
 
 namespace duetos::arch
 {
@@ -147,14 +169,21 @@ u64 TimerTicks()
     return now;
 }
 
-namespace
-{
-// serial.cpp's register offsets, which SerialReadByteNonblocking uses.
+// serial.cpp's receive state and register offsets, which SerialReadByteNonblocking uses.
 constexpr u16 kRegData = 0;
 constexpr u16 kRegLineStatus = 5;
-} // namespace
+constexpr u32 kRxPumpBudget = 64;
+duetos::sync::SpinLock g_rx_lock{};
+SerialRxRing g_rx_ring{};
 
+#include "sc_rx_fill.inc"
+#include "sc_rx_next.inc"
 #include "sc_serial_read_byte.inc"
+
+void ResetRx()
+{
+    g_rx_ring = SerialRxRing{};
+}
 } // namespace duetos::arch
 
 namespace duetos::drivers::input

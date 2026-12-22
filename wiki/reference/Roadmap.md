@@ -102,7 +102,7 @@ is live — see [Input](../drivers/Input.md#ps2-keyboard-v0).
 ### Cooperative cancellation of blocked user waits — remaining surfaces
 
 Core cancellable WaitQueue/mutex/condvar detach (KEvent, KSemaphore, KMailbox,
-KWaitable wait-any, GUI message wait) and the process-wide kill tombstone
+KWaitable wait-any, GUI message wait, keyboard read) and the process-wide kill tombstone
 linearized with spawn are live — see [Process Model](../kernel/Process-Model.md).
 
 - **Residual:**
@@ -1204,6 +1204,15 @@ and fibers have all landed — see [PE Loader](../subsystems/PE-Loader.md),
 - **Power management (residuals):** SeaBIOS S3 (including NVMe/AHCI/NIC
   quiesce+resume and SMP AP park/resume) is live; UEFI/OVMF S3 resume is
   unproven (OVMF never re-enters the waking vector) and S0ix is untouched.
+- **PCI config space is not restored after S3 (found 2026-12-21, a-pollers):**
+  under SeaBIOS the wake resets the chipset, so the ECAM window is gone and
+  every config read returns 0, vendor IDs included; the BARs are cleared too.
+  The e1000 stays down after the wake (`S3 resume: controller did not come
+  back`), which contradicts "NIC resume is live" above, and NVMe / AHCI
+  config access runs into the same reads. Needs a PCI core save/restore
+  (host bridge PCIEXBAR through 0xCF8, then BARs, command, MSI-X control)
+  before the device participants resume. PROOF: `NIC_AFTER_S3=1 python3
+  tools/test/e1000e-msix-smoke.py` passes (it fails today, in poll mode too).
 - **S3 resume participants for xHCI, HDA, display, virtio-blk, SDHCI,
   USB4, the IOMMU and the TPM:** each now vetoes S3 (`VetoScope::S3Only`,
   `kernel/power/suspend_vetoes.cpp`), so UI Sleep refuses by name on any
@@ -1224,11 +1233,14 @@ and fibers have all landed — see [PE Loader](../subsystems/PE-Loader.md),
   `power/shutdown_hooks.cpp`. PROOF: a swtpm QEMU boot whose
   `[shutdown] prepare done` is preceded by a successful TPM2_Shutdown
   response.
-- **CPU frequency scaling — idle governors & silicon proof:** reading,
-  P-state selection, clamped EPP, and `IpiCallEach` broadcast are live behind
-  `cpufreq=tune` + `kCapPowerTune`; remaining work: enabling HWP where
-  firmware left it off (`IA32_PM_ENABLE`), idle governors / C-state selection,
-  and real-silicon MSR validation.
+- **CPU power management — silicon proof and defaults:** P-state selection
+  (`cpufreq=tune`), HWP / CPPC with an energy preference (`cpufreq=auto`) and
+  C1 / C1E / C6 idle selection with wake by store are in tree. Remaining: a
+  bare-metal run of each (package watts at idle against `idle=c1`; effective
+  MHz and watts under one load against `cpufreq=auto`), the owner's decision
+  whether `cpufreq=auto` becomes the default, AMD states below C1 (ACPI
+  `_CST`), and stopping the tick on idle CPUs, without which no idle lasts
+  longer than 10 ms.
 - **Full-disk encryption (residual):** block-layer FDE volume integration
   (kernel CRB/AES-256-GCM policy tier landed in `tpm_crb_fde.{h,cpp}`).
 - **Measured boot (residual):** nothing has run against a physical TPM/swtpm,
@@ -1284,7 +1296,11 @@ disk quotas, and NFSv3 client have all landed — see owning pages under
   on the IPv4 datapath because `FwEvaluatePacket` has no caller — wire NAT
   into `stack.cpp` ingress/egress or call `FwEvaluatePacket` there. No bridge
   code exists in `kernel/net`.)
-- **Wi-Fi depth** — roaming and first real hardware `WirelessDevice` driver
+- **Wi-Fi depth** — roaming, the group key handshake (after an AP rekeys its
+  GTK, broadcast frames are lost), scans that name the network to join in
+  `ssid_filter` and profiles that remember a WPA3 network (until then a flood of
+  32 or more stronger forged beacons can hide the WPA3 entry, and a WPA2-PSK
+  fake of the same name collects a handshake) and first real hardware `WirelessDevice` driver
   (`ath9k_htc` HTC/WMI or `iwlwifi` live rings; software CCMP-128 default +
   GCMP-128 data plane, WPA3-SAE, and iwlwifi firmware load landed).
   (backlog: `ledger-roadmap:tier5-roadmap-claims-landed-features-open`,
@@ -1428,9 +1444,8 @@ profiler have landed — see [Live Updates](../tooling/Live-Updates.md) and
 
 ### Win32 userland follow-ups (LG-win32-userland-libs, added 2026-12-19)
 
-- **CreateProcess hProcess is a raw PID (triage-E B10).** `CreateProcessA/W` (`userland/libs/kernel32/kernel32_fs.c`) store the child PID in `PROCESS_INFORMATION.hProcess`, so `WaitForSingleObject`, `GetExitCodeProcess`, `TerminateProcess` and `CloseHandle` act on a number, not a handle. Fix: `kernel/subsystems/win32/spawn_syscall.cpp` already returns a process handle alone (`kProcessSpawnFlagOutProcess`, `spawn_syscall.h`) or a thread handle alone, but CreateProcess needs both together and it rejects `OutThread | OutProcess` (`spawn_syscall.cpp` around line 616), and the kernel32 wait/exit-code paths need a process-handle branch. Exit: a host or QEMU test that waits on `hProcess` and reads the child exit code. **Owner:** kernel Win32 subsystem (`spawn_syscall.cpp`) plus kernel32 (`kernel32_fs.c`, L23's file); no 2026-12-19 lane owns it.
 - **32-bit C++ runtime leftovers (c-pe32-cxx).** Catching works (`duet_cxx_frame32.h`); still missing around it: `vcruntime140_32` exports no `__RTDynamicCast` / `__RTtypeid`, so a program using `dynamic_cast` or `typeid` binds them to the unresolved-import stub, which ends the process with `0xDEAD0042`; `terminate` handlers are never called (`__std_terminate` exits with code 3); an uncaught C++ exception ends the process without asking `SetUnhandledExceptionFilter`; `kernel32_32` lacks what the static CRT of a /MT program calls at start-up (`FlsAlloc`, `FlsFree`, `FlsGetValue`, `FlsSetValue`, `InitializeSListHead`, `EncodePointer`, `DecodePointer`, `FindFirstFileExW`, `FindNextFileW`, `GetConsoleOutputCP`). With those ten supplied by a shim, an MSVC /MT build of `pe32_cxxeh` passes on DuetOS. Exit: that build passes without the shim, and a `dynamic_cast` case is added to the fixture.
-- **Remaining `& 0xFF` name narrowing.** These still mask UTF-16 code units, so distinct names can alias. Known name and path sites: `kernel32_32_sync.c` (named PE32 sync objects), `kernel32_32.c` (`GetModuleHandleW`), `advapi32.c` (`reg_w_to_a`, registry subkey and value names), `user32.c` (the `LoadImageW` `LR_LOADFROMFILE` path and `RegisterClassW`), `msvcrt.c` / `ucrtbase.c` (`_wopen` and siblings), `ws2_32.c` (`ws2_w2a`), `wininet.c` (`wininet_w2a`), `shlwapi.c` (`PathFileExistsW`) and `vcruntime140.c` (`__vcrt_GetModuleHandleW`). The list is not exhaustive; `git grep -nE '\(char\) ?\(.*& ?0x[Ff][Ff]u?\)' -- userland/libs` shows the candidates. Route them through `Win32WidePathToNarrow` / `Duet32WideToAscii` and fail on a code unit above 0xFF.
+- **Remaining name narrowing.** These still mask UTF-16 code units with `& 0xFF`, or put `?` in their place, so distinct names can alias. Known name and path sites: `kernel32_32.c` (`GetModuleHandleW`); the registry key and value names in `advapi32.c` (`reg_w_to_a`), `advapi32_32_reg.c`, `ntdll_reg.c` and `ntdll_token.c` (`tok_reg_resolve`, used by `NtCreateKey`), where a create, set or delete can reach another key or value; `user32.c` (the `LoadImageW` `LR_LOADFROMFILE` path and `RegisterClassW`); `d3dcompiler_47.c` (`D3DCompileFromFile`, which also cuts the path at 511 units); `ws2_32.c` (`ws2_w2a`), `wininet.c` (`wininet_w2a`) and `vcruntime140.c` (`__vcrt_GetModuleHandleW`). The list is not exhaustive; `git grep -nE '\(char\) ?\(.*& ?0x[Ff][Ff]u?\)' -- userland/libs` and a search for `: '?'` show the candidates. Route them through `Win32WidePathToNarrow` / `Duet32WideToAscii` and fail on a code unit above 0xFF.
 
 ### ResourceDomain frame + tick charging
 

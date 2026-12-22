@@ -8,10 +8,13 @@
 //   - a report line in the ring names the function, and keeps naming it;
 //   - status a PCI rescan left behind is cleared, not counted;
 //   - status discarded by a baseline is still visible at DEBUG;
-//   - a second uncorrectable type inside a burst is announced.
+//   - a second uncorrectable type inside a burst is announced;
+//   - an HEST that is listed but cannot be used leaves AER alone;
+//   - so does a valid HEST that says firmware handles the errors first, while
+//     one that does not say so lets the poller run.
 //
 // The poller keeps state for the life of the process, so the steps in main()
-// run in order.
+// run in order, and each HEST case is a process of its own, named by argv[1].
 
 #include "host_test_helper.h"
 
@@ -82,7 +85,11 @@ struct Function
 std::map<u8, Function> g_functions = {{u8{1}, {0x8086, 0x10d3}}, {u8{2}, {0x1b36, 0x000c}}};
 u64 g_generation = 2; // as after the boot enumeration
 u32 g_config_reads = 0;
+u32 g_config_writes = 0;
 bool g_cycle_starts_under_next_read = false;
+duetos::acpi::AcpiTableLookup g_hest = duetos::acpi::AcpiTableLookup::Absent; // no HEST: the OS owns AER
+constexpr u64 kHestPhys = 0x7FE1000;
+std::vector<u8> g_hest_table; // what AcpiMapTable shows at kHestPhys when g_hest is Found
 
 std::vector<u64> g_debug_values; // the values of the DEBUG lines
 std::string g_dmesg;
@@ -209,6 +216,7 @@ u32 PciConfigReadExt32(DeviceAddress addr, u16 offset)
 }
 void PciConfigWriteExt32(DeviceAddress addr, u16 offset, u32 value)
 {
+    ++g_config_writes;
     Function& f = g_functions.at(addr.bus);
     if (offset - kAerAt == 0x04)
     {
@@ -223,13 +231,19 @@ void PciConfigWriteExt32(DeviceAddress addr, u16 offset, u32 value)
 
 namespace duetos::acpi
 {
-bool AcpiFindTablePhys(const char*, u64*, u32*)
+AcpiTableLookup AcpiLookupTable(const char* sig4, u64* out_phys, u32* out_len)
 {
-    return false; // no HEST: the OS owns AER
+    EXPECT_EQ(std::string(sig4, 4), std::string("HEST"));
+    if (g_hest == AcpiTableLookup::Found)
+    {
+        *out_phys = kHestPhys;
+        *out_len = static_cast<u32>(g_hest_table.size());
+    }
+    return g_hest;
 }
-const void* AcpiMapTable(u64, u64)
+const void* AcpiMapTable(u64 phys, u64 len)
 {
-    return nullptr;
+    return phys == kHestPhys && len == g_hest_table.size() ? g_hest_table.data() : nullptr;
 }
 } // namespace duetos::acpi
 
@@ -355,10 +369,99 @@ void TestARescanInFlightIsNotSampled()
     EXPECT_EQ(Dmesg("Unsupported Request"), 0u);
 }
 
+// Firmware may own AER here, and nothing says it does not: its error records
+// must stay in the status registers.
+void TestUnusableHestLeavesAerAlone(duetos::acpi::AcpiTableLookup hest)
+{
+    g_hest = hest;
+    g_functions[1].uncor = kUnsupported;
+    g_functions[2].cor = kBadTlp;
+    Poll();
+    Poll();
+    EXPECT_EQ(g_config_reads, 0u);
+    EXPECT_EQ(g_config_writes, 0u);
+    EXPECT_EQ(g_functions[1].uncor, kUnsupported);
+    EXPECT_EQ(g_functions[2].cor, kBadTlp);
+    EXPECT_EQ(Dmesg("HEST unreadable"), 1u);
+}
+
+// A well-formed HEST with one PCIe endpoint AER entry (type 7, 44 bytes) and
+// this FLAGS byte; bit 0 is FIRMWARE_FIRST.
+void UseValidHest(u8 flags)
+{
+    g_hest_table.assign(40 + 44, 0);
+    const char sig[] = {'H', 'E', 'S', 'T'};
+    std::copy(sig, sig + 4, g_hest_table.begin());
+    g_hest_table[4] = static_cast<u8>(g_hest_table.size());
+    g_hest_table[36] = 1; // error source count
+    g_hest_table[40] = 7;
+    g_hest_table[46] = flags;
+    u8 sum = 0;
+    for (const u8 b : g_hest_table)
+    {
+        sum = static_cast<u8>(sum + b);
+    }
+    g_hest_table[9] = static_cast<u8>(0u - sum);
+    g_hest = duetos::acpi::AcpiTableLookup::Found;
+}
+
+// The table is fine and names the firmware as owner: not one config access,
+// and no warning, because nothing is wrong.
+void TestFirmwareFirstHestLeavesAerAlone()
+{
+    UseValidHest(/*flags=*/1);
+    g_functions[1].uncor = kUnsupported;
+    g_functions[2].cor = kBadTlp;
+    Poll();
+    Poll();
+    EXPECT_EQ(g_config_reads, 0u);
+    EXPECT_EQ(g_config_writes, 0u);
+    EXPECT_EQ(g_functions[1].uncor, kUnsupported);
+    EXPECT_EQ(g_functions[2].cor, kBadTlp);
+    EXPECT_EQ(Dmesg("HEST unreadable"), 0u);
+}
+
+// The same table without the flag: the OS owns AER, so the poller works. Shows
+// that the case above is decided by the flag and not by a HEST being there.
+void TestHestWithoutFirmwareFirstIsPolled()
+{
+    UseValidHest(/*flags=*/0);
+    Poll(); // the baseline
+    g_functions[1].cor = kBadTlp;
+    Poll();
+    EXPECT_EQ(g_functions[1].cor, 0u);
+    EXPECT_EQ(Counts(1).corrected, 1u);
+}
+
 } // namespace
 
-int main()
+int main(int argc, char** argv)
 {
+    if (argc > 1)
+    {
+        const std::string hest = argv[1];
+        if (hest == "hest-unusable")
+        {
+            TestUnusableHestLeavesAerAlone(duetos::acpi::AcpiTableLookup::Unusable);
+        }
+        else if (hest == "hest-unreadable")
+        {
+            TestUnusableHestLeavesAerAlone(duetos::acpi::AcpiTableLookup::Unreadable);
+        }
+        else if (hest == "hest-firmware-first")
+        {
+            TestFirmwareFirstHestLeavesAerAlone();
+        }
+        else if (hest == "hest-os-owned")
+        {
+            TestHestWithoutFirmwareFirstIsPolled();
+        }
+        else
+        {
+            EXPECT_EQ(hest, std::string("a known HEST case"));
+        }
+        return ::duetos_host_test::finish_main("test_pci_aer_poll (HEST case)");
+    }
     TestBootStatusIsDiscardedButShownAtDebug();
     TestTheRingLineNamesTheFunctionAndKeepsNamingIt();
     TestASecondUncorrectableTypeInABurstIsAnnounced();

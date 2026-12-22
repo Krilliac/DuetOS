@@ -264,6 +264,7 @@ set +e
     /export:OpenFileMappingW \
     /export:MapViewOfFile \
     /export:UnmapViewOfFile \
+    /export:FlushViewOfFile \
     /export:CreateJobObjectW \
     /export:AssignProcessToJobObject \
     /export:IsProcessInJob \

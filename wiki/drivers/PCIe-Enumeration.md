@@ -109,12 +109,15 @@ nothing inside a cycle may call a public PCI writer.
 BAR sizing disables memory/I/O decode for the probe window, and the
 config lock does not stop a live driver's MMIO on another CPU (reads
 return all-ones, doorbell writes are lost). So only the first
-enumeration that sees a function (keyed by address + vendor/device ID)
-sizes its BARs for the `bar<N>=` log tags and caches the set; a rescan
-logs the cached set without touching the device (`EnumerationBars`;
-valid because this layer never relocates BARs). A function new to the
-boot (hot-added, nothing bound yet) is still sized. The cache holds 128
-functions; past that a new function logs `bars=unsized`.
+enumeration that sees a type-0 function (keyed by address +
+vendor/device ID) sizes its BARs and caches the set, at every log level
+and before any driver binds. A rescan uses the cached set without
+touching the device (`EnumerationBars`; valid because this layer never
+relocates BARs). A function new to the boot (hot-added, nothing bound
+yet) is still sized. The cache has two users: `PciValidateMsixBar`, which
+refuses an MSI-X table inside another device's BAR, and the `bar<N>=`
+tags of the device table. It holds 128 functions; past that a new
+function is not sized, one WARN says so, and its tag is `bars=unsized`.
 
 ## What Gets Recorded
 
@@ -221,7 +224,9 @@ mask, severity and Root Error Command registers are never written.
   shows `N ERR` for a function that has reported errors. A count is one
   error type seen by one poll: repeats within 5 s count once.
 - **Ownership.** An HEST AER entry with `FIRMWARE_FIRST`, or an HEST that
-  cannot be walked, leaves AER alone entirely.
+  cannot be walked, leaves AER alone entirely. So does an HEST whose header
+  is damaged, and, when no HEST is found, an ACPI root entry that cannot be
+  read: it may be the HEST.
 
 ```text
 [W] pci-aer : corrected error: Bad TLP 01:00.0 8086:10d3
@@ -231,7 +236,7 @@ mask, severity and Root Error Command registers are never written.
 `pcie_aer_inject_error` and reads the captured serial log;
 `tests/host/test_pci_aer.cpp` covers the decoder, the all-ones read, the burst
 rule and the HEST walk, and `test_pci_aer_poll.cpp` runs the poller itself
-(what `dmesg` prints from the ring, baseline after a rescan).
+(what `dmesg` prints from the ring, baseline after a rescan, an unusable or firmware-first HEST).
 
 GAPs: `_OSC` is never evaluated (the AML interpreter has no
 `CreateDWordField`); any firmware-first HEST entry disables polling for all

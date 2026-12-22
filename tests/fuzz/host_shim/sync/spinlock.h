@@ -32,8 +32,9 @@ inline IrqFlags SpinLockAcquire(SpinLock& lock)
 #if defined(DUETOS_HOST_TEST)
     // Hosted whole-TU tests are multithreaded. Use the mirrored ticket words
     // as real atomics so their production critical sections remain serialized
-    // and ThreadSanitizer can observe the acquire/release edge. LibFuzzer does
-    // not define DUETOS_HOST_TEST and keeps the cheaper single-threaded shim.
+    // and ThreadSanitizer can observe the acquire/release edge. The fuzz
+    // harnesses define DUETOS_HOST_TEST too (tests/fuzz/Makefile) and get the
+    // same lock; without the macro this is a no-op for one thread.
 #if defined(_MSC_VER) && !defined(__clang__)
     static_assert(sizeof(lock.next_ticket) == sizeof(long), "SpinLock ticket width");
     const u32 ticket =
@@ -53,6 +54,10 @@ inline IrqFlags SpinLockAcquire(SpinLock& lock)
 #endif
     return IrqFlags{0};
 }
+#if defined(DUETOS_HOST_TEST)
+// A test may run code after every release: that is where another CPU gets in.
+inline void (*g_host_after_release)() = nullptr;
+#endif
 inline void SpinLockRelease(SpinLock& lock, IrqFlags)
 {
 #if defined(DUETOS_HOST_TEST)
@@ -61,6 +66,8 @@ inline void SpinLockRelease(SpinLock& lock, IrqFlags)
 #else
     (void)__atomic_fetch_add(&lock.now_serving, 1u, __ATOMIC_RELEASE);
 #endif
+    if (g_host_after_release != nullptr)
+        g_host_after_release();
 #else
     (void)lock;
 #endif

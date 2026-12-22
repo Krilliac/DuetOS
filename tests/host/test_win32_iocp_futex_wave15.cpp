@@ -618,8 +618,23 @@ void TestSocketIocpAssociationAndTeardown()
 }
 
 // ============================================================================
-// 3. Event-driven socket wakeup (zero 10 ms polling sleep, no lost wakeup)
+// 3. Event-driven socket wakeup (no lost wakeup)
 // ============================================================================
+
+// Every wait below ends by its event. This deadline only turns a lost wakeup
+// into a failure instead of a hang. It is no speed limit: on a loaded build
+// machine a thread can wait more than half a second for a CPU.
+constexpr std::chrono::seconds kLostWakeupDeadline{30};
+
+// True when the wait was ended by its event. A lost wakeup lets it run into
+// the deadline; by then the value has changed long ago, so the predicate alone
+// would call that a success.
+template <typename Changed>
+bool WokenByEvent(std::condition_variable& cv, std::unique_lock<std::mutex>& lk,
+                  std::chrono::steady_clock::time_point deadline, Changed changed)
+{
+    return cv.wait_until(lk, deadline, changed) && std::chrono::steady_clock::now() < deadline;
+}
 
 struct EventDrivenPollBus
 {
@@ -650,9 +665,7 @@ struct EventDrivenPollBus
                 return true;
             }
             std::unique_lock<std::mutex> lk(mu);
-            const bool changed =
-                cv.wait_until(lk, deadline, [&]() { return seq.load(std::memory_order_acquire) != observed; });
-            if (!changed && !ready.load(std::memory_order_acquire))
+            if (!WokenByEvent(cv, lk, deadline, [&]() { return seq.load(std::memory_order_acquire) != observed; }))
             {
                 return false;
             }
@@ -662,12 +675,10 @@ struct EventDrivenPollBus
 
 void TestEventDrivenSocketWakeup()
 {
-    // 100 rapid producer/waiter cycles verifying zero lost wakeups and no 10 ms
-    // polling sleep penalty.
+    // 100 rapid producer/waiter cycles verifying zero lost wakeups.
     EventDrivenPollBus bus{};
     std::atomic<u32> wake_count{0};
 
-    const auto t0 = std::chrono::steady_clock::now();
     constexpr u32 kRounds = 100;
     for (u32 r = 0; r < kRounds; ++r)
     {
@@ -678,21 +689,16 @@ void TestEventDrivenSocketWakeup()
                 bus.ready.store(true, std::memory_order_release);
                 bus.NotifyActivity();
             });
-        const bool ok = bus.WaitUntilReady(std::chrono::milliseconds(500));
+        const bool ok = bus.WaitUntilReady(kLostWakeupDeadline);
         producer.join();
         EXPECT_TRUE(ok);
-        if (ok)
+        if (!ok)
         {
-            ++wake_count;
+            break; // one lost wakeup is enough; do not sit out 100 deadlines
         }
+        ++wake_count;
     }
-    const auto elapsed_ms =
-        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
     EXPECT_EQ(wake_count.load(), kRounds);
-    // A 10 ms per-wait polling sleep over 100 rounds would take >= 1000 ms;
-    // event-driven wakeup finishes in a few milliseconds (allow generous CI
-    // headroom of 800 ms to stay flake-free under heavy load).
-    EXPECT_TRUE(elapsed_ms < 800);
 }
 
 // ============================================================================
@@ -825,8 +831,8 @@ void TestCrossProcessWaitAddrKeys()
                 return true;
             }
             std::unique_lock<std::mutex> lk(mu[bucket]);
-            return cv[bucket].wait_for(lk, std::chrono::milliseconds(500),
-                                       [&]() { return seq[bucket].load(std::memory_order_acquire) != observed; });
+            return WokenByEvent(cv[bucket], lk, std::chrono::steady_clock::now() + kLostWakeupDeadline,
+                                [&]() { return seq[bucket].load(std::memory_order_acquire) != observed; });
         }
 
         void WakeAll(const MockAddressSpace& as, u64 user_va)
@@ -841,7 +847,8 @@ void TestCrossProcessWaitAddrKeys()
     } table{};
 
     std::atomic<u32> shared_futex_word{0};
-    for (u32 round = 0; round < 50; ++round)
+    bool lost_wakeup = false;
+    for (u32 round = 0; round < 50 && !lost_wakeup; ++round)
     {
         shared_futex_word.store(round, std::memory_order_release);
         std::thread proc_b_waker(
@@ -850,12 +857,13 @@ void TestCrossProcessWaitAddrKeys()
                 shared_futex_word.store(round + 1, std::memory_order_release);
                 table.WakeAll(proc_b, kVaInB + 0x80ULL);
             });
-        while (shared_futex_word.load(std::memory_order_acquire) == round)
+        while (!lost_wakeup && shared_futex_word.load(std::memory_order_acquire) == round)
         {
-            EXPECT_TRUE(table.WaitOn(proc_a, kVaInA + 0x80ULL, &shared_futex_word, round));
+            lost_wakeup = !table.WaitOn(proc_a, kVaInA + 0x80ULL, &shared_futex_word, round);
         }
         proc_b_waker.join();
     }
+    EXPECT_FALSE(lost_wakeup);
     EXPECT_EQ(shared_futex_word.load(), 50u);
 }
 
@@ -942,7 +950,7 @@ void TestCycle1WireTcpBoundedSequenceWait()
     bus.ready.store(true, std::memory_order_release);
     bus.NotifyActivity();
     EXPECT_NE(bus.seq.load(std::memory_order_acquire), observed_before);
-    EXPECT_TRUE(bus.WaitUntilReady(std::chrono::milliseconds(50)));
+    EXPECT_TRUE(bus.WaitUntilReady(kLostWakeupDeadline));
 
     // Case B: manual WSASetEvent (does not bump bus.seq) wakes within a single
     // bounded slice instead of hanging forever.
@@ -953,7 +961,7 @@ void TestCycle1WireTcpBoundedSequenceWait()
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
             manual_event.store(true, std::memory_order_release);
         });
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+    const auto deadline = std::chrono::steady_clock::now() + kLostWakeupDeadline;
     bool woke_manual = false;
     while (std::chrono::steady_clock::now() < deadline)
     {

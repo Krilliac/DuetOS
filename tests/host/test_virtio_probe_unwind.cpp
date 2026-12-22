@@ -44,6 +44,7 @@
 #include "sched/sched.h"
 #include "sync/adaptive_mutex.h"
 #include "sync/spinlock.h"
+#include "time/cyclic.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -310,12 +311,22 @@ u64 WaitQueueWakeAll(WaitQueue*)
 {
     return 0;
 }
-bool WaitQueueBlockTimeout(WaitQueue*, u64)
+WaitQueueBlockResult WaitQueueBlockIfSequenceUnchangedTimeoutCancellable(WaitQueue*, const u64*, u64, u64)
 {
-    std::fprintf(stderr, "unexpected WaitQueueBlockTimeout (RX worker never starts)\n");
+    std::fprintf(stderr, "unexpected timed sequence wait (no worker runs here)\n");
     std::abort();
 }
 } // namespace duetos::sched
+
+namespace duetos::time
+{
+// The klog mirror (and its doorbell) needs the RX worker, so neither is used.
+CyclicId CyclicRegister(CyclicLevel, u64, CyclicFn, void*, const char*)
+{
+    return kInvalidCyclicId;
+}
+void CyclicRemove(CyclicId) {}
+} // namespace duetos::time
 
 namespace duetos::drivers::input
 {

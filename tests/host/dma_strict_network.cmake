@@ -48,7 +48,6 @@ if(NOT MSVC)
             "drivers/net/net.cpp|constexpr u32 kE1000RxBufBytes = 2048;"
             "drivers/net/net.cpp|struct alignas(16) E1000RxDesc\n{\n    u64 addr;\n    u16 length;\n    u16 checksum;\n    u8 status;\n    u8 errors;\n    u16 special;\n};"
             "drivers/net/net.cpp|struct alignas(16) E1000TxDesc\n{\n    u64 addr;\n    u16 length;\n    u8 cso;\n    u8 cmd;\n    u8 sta;\n    u8 css;\n    u16 special;\n};"
-            "drivers/net/pcnet.cpp|constexpr u32 kRingLog2 = 3;"
             "drivers/net/rtl8125.cpp|struct Descriptor\n{\n    u32 options1;\n    u32 options2;\n    u64 address;\n};"
             "drivers/virtio/virtio_net.cpp|constexpr u32 kRxBuffersPerFrame = static_cast<u32>(mm::kPageSize / contract::kRxBufferBytes);"
             "drivers/virtio/virtio_net.cpp|constexpr u32 kRxFrames = contract::kRxSlots / kRxBuffersPerFrame;")

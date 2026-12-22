@@ -488,19 +488,26 @@ class DesktopInputWiring(unittest.TestCase):
         }
         carried = {  # forwards the line of the input that produced the key
             "kernel/drivers/video/osk.cpp": "OskToKeyEvent(ev)",
-            # the secure screen yielding to the login gate re-queues the event it read, unchanged
-            "kernel/security/secure_attention.cpp": "duetos::drivers::input::KeyboardInjectEvent(ev);",
         }
         internal = {  # kernel's own events: reader wake (kKeyNone), boot-time GUI fuzz / pentest
             "kernel/security/broker.cpp",
             "kernel/security/gui_fuzz.cpp",
             "kernel/security/pentest_gui.cpp",
         }
+        # KeyboardUnreadEvent hands the event just read back to the reader,
+        # unchanged (so with the source it came with): a prompt and the secure
+        # screen that find the login gate up.
+        unread = {"kernel/security/broker.cpp", "kernel/security/secure_attention.cpp"}
         callers = set()
+        unread_callers = set()
         for path in sorted((ROOT / "kernel").rglob("*.cpp")):
             text = path.read_text(encoding="utf-8", errors="replace")
             code = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
             code = re.sub(r"//[^\n]*", "", code)
+            for arg in re.findall(r"\bKeyboardUnreadEvent\(([^)]*)\)", code):
+                if arg != "const KeyEvent& ev":  # its definition in ps2kbd.cpp
+                    unread_callers.add(path.relative_to(ROOT).as_posix())
+                    self.assertEqual(arg, "ev", path)
             if re.search(r"\bKeyboardInjectEvent\(", code) and not re.search(
                 r"\nvoid KeyboardInjectEvent\(const KeyEvent& ev\)\n\{", code
             ):
@@ -510,6 +517,7 @@ class DesktopInputWiring(unittest.TestCase):
                     if rel in table:
                         self.assertIn(table[rel], code, rel)
         self.assertEqual(callers, hardware | set(remote) | set(carried) | internal)
+        self.assertEqual(unread_callers, unread)
         # The RDP listener's pointer packets carry the same Remote line as its keys.
         rdp = (ROOT / "kernel" / "net" / "rdp_listener_platform.cpp").read_text(encoding="utf-8")
         inject_mouse = rdp[rdp.index("\nvoid InjectMouse(") :]

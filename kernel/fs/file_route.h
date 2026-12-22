@@ -202,6 +202,38 @@ u64 CloseForProcess(::duetos::core::Process* proc, u64 handle);
 /// the endpoint does not take, -EINVAL for a bad argument.
 i64 DevPtsIoctlForProcess(::duetos::core::Process* proc, u64 handle, u32 request, void* arg, u64 arg_len);
 
+/// What a handle is and, for a pipe, what it holds right now.
+struct HandleStreamState
+{
+    enum class Kind : u8
+    {
+        File,
+        Pipe,
+        Terminal,
+    };
+    Kind kind;
+    bool pipe_write_end;
+    bool pipe_other_gone; // nobody is left on the other side of the pipe
+    u32 pipe_available;
+    u32 pipe_copied; // bytes of the ring put into `peek`; they stay in the ring
+};
+
+/// Fill `out` for a live handle. `peek` is a kernel buffer of `peek_cap` bytes
+/// (null with 0) for the front of a pipe's ring; only the read end gets data.
+/// Never waits for data, but like every operation on the row it waits for one
+/// that is in flight. False for a dead handle.
+[[nodiscard]] bool StreamStateForProcess(::duetos::core::Process* proc, u64 handle, u8* peek, u32 peek_cap,
+                                         HandleStreamState* out);
+
+/// DisconnectNamedPipe: only the handle that CreateNamedPipe made may do it.
+[[nodiscard]] bool NamedPipeDisconnectForProcess(::duetos::core::Process* proc, u64 handle);
+
+/// FlushFileBuffers on the write end of a pipe: waits, cancellably, until the
+/// other side has read what is in the pipe now. 0 (also for any other handle),
+/// `ipc::kPipeErrBrokenPipe` when the readers left some of it, or another
+/// negative value for a dead handle or a killed caller.
+[[nodiscard]] i64 PipeFlushForProcess(::duetos::core::Process* proc, u64 handle);
+
 /// Duplicate one inheritable Win32 file handle into an unpublished child.
 /// Parent row validation, snapshot, and pipe-end retain are atomic with
 /// respect to CloseForProcess; child publication uses the generation-checked

@@ -23,6 +23,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "../common/duet_process_exit.h"
+
 typedef unsigned char BYTE;
 typedef unsigned short WORD;
 typedef unsigned short WCHAR;
@@ -92,9 +94,7 @@ static unsigned long long rpc_perf_counter(void)
 
 static void rpc_exit_exception(RPC_STATUS exception)
 {
-    long long discard;
-    __asm__ volatile("int $0x80" : "=a"(discard) : "a"((long long)0) /* SYS_EXIT */, "D"((long long)exception));
-    (void)discard;
+    duet_process_fatal_exit((unsigned int)exception);
 }
 
 #endif /* DUETOS_RPCRT4_HOST_TEST */

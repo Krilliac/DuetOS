@@ -9,6 +9,7 @@
 #include "host_test_helper.h"
 
 #include "drivers/input/hid_keyboard.h"
+#include "drivers/input/held_keys.h"
 #include "drivers/input/keymaps.h"
 #include "drivers/input/ps2_modifiers.h"
 #include "drivers/input/ps2kbd.h"
@@ -16,6 +17,7 @@
 
 #include <deque>
 #include <initializer_list>
+#include <set>
 #include <string>
 
 namespace duetos::arch
@@ -46,8 +48,11 @@ std::deque<u8> g_script;
 const Keymap* g_keymap = &kKeymapDefault;
 bool g_extended_pending = false;
 Ps2ModifierState g_mods{};
+HeldKeys g_held_keys{};
 SakFilter g_sak{};
 bool g_inject_served_last = false;
+KeyEvent g_unread_event{};
+bool g_unread_pending = false;
 u64 g_ring_head = 0;
 u64 g_ring_tail = 0;
 
@@ -110,6 +115,7 @@ void Use(KeyboardLayout layout)
     }
     g_script.clear();
     g_mods = Ps2ModifierState{};
+    g_held_keys = HeldKeys{};
     CapsLockSet(false);
     g_extended_pending = false;
     g_sak = SakFilter{};
@@ -237,7 +243,7 @@ void TestPs2AltGr()
     EXPECT_EQ(ev.modifiers, 0);
     ev = Ps2({kIsoKey}, 1);
     EXPECT_EQ(ev.code, u16{'|'});
-    ev = Ps2({0xE0, 0xB8, 0x10}, 2); // right Alt up, Q
+    ev = Ps2({0x90, 0xE0, 0xB8, 0x10}, 3); // Q up, right Alt up, Q
     EXPECT_EQ(ev.code, u16{'q'});
 
     // Left Alt is Alt on every layout, and never picks the third level.
@@ -310,6 +316,57 @@ void TestUsUnchanged()
     EXPECT_EQ(KeymapGlyph(kKeymapDefault, 0x80, false, false, false), 0);
 }
 
+// Reads scan codes to the Esc that ends them; returns the keys still down.
+std::multiset<u16> StillDown(KeyboardLayout layout, std::initializer_list<u8> bytes, int* presses = nullptr)
+{
+    Use(layout);
+    g_script.assign(bytes);
+    g_script.push_back(0x01);
+    g_script.push_back(0x81);
+    std::multiset<u16> down;
+    for (;;)
+    {
+        const KeyEvent ev = Ps2KeyboardReadEvent();
+        if (ev.code == kKeyEsc && ev.is_release)
+            break;
+        if (ev.code == kKeyNone || ev.code == kKeyEsc)
+            continue;
+        // One key for the key-state table, whatever the case.
+        const u16 key = ev.code >= 'A' && ev.code <= 'Z' ? u16(ev.code + 0x20) : ev.code;
+        if (ev.is_release)
+            down.erase(key);
+        else
+            down.insert(key);
+        if (presses != nullptr && !ev.is_release)
+            ++*presses;
+    }
+    return down;
+}
+
+// Shift or AltGr changes between a key's press and its release: the release
+// still names what the press sent.
+void TestReleaseNamesThePressedCode()
+{
+    // W, then AltGr, which has nothing on W.
+    EXPECT_TRUE(StillDown(KeyboardLayout::DE, {0x11, 0xE0, 0x38, 0x91, 0xE0, 0xB8}).empty());
+    // AltGr+Q types @; AltGr goes up first.
+    EXPECT_TRUE(StillDown(KeyboardLayout::DE, {0xE0, 0x38, 0x10, 0xE0, 0xB8, 0x90}).empty());
+    // Shift+2 types @, in both orders.
+    EXPECT_TRUE(StillDown(KeyboardLayout::US, {0x2A, 0x03, 0xAA, 0x83}).empty());
+    EXPECT_TRUE(StillDown(KeyboardLayout::US, {0x03, 0x2A, 0x83, 0xAA}).empty());
+    // The keyboard repeats Q after AltGr went up: @ ends, then q starts.
+    int presses = 0;
+    EXPECT_TRUE(StillDown(KeyboardLayout::DE, {0xE0, 0x38, 0x10, 0xE0, 0xB8, 0x10, 0x10, 0x90}, &presses).empty());
+    EXPECT_EQ(presses, 2);
+    // Repeats that change nothing, or only the case, all arrive.
+    presses = 0;
+    EXPECT_TRUE(StillDown(KeyboardLayout::US, {0x10, 0x10, 0x10, 0x90}, &presses).empty());
+    EXPECT_EQ(presses, 3);
+    presses = 0;
+    EXPECT_TRUE(StillDown(KeyboardLayout::US, {0x2A, 0x10, 0x10, 0xAA, 0x10, 0x90}, &presses).empty());
+    EXPECT_EQ(presses, 3);
+}
+
 } // namespace
 
 int main()
@@ -320,5 +377,6 @@ int main()
     TestSecureAttentionWithAltGr();
     TestHidAltGrAndIsoKeys();
     TestUsUnchanged();
+    TestReleaseNamesThePressedCode();
     return ::duetos_host_test::finish_main("test_keyboard_altgr_layouts");
 }

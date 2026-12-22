@@ -476,6 +476,7 @@
 #include "mm/page.h"
 #include "mm/paging.h"
 #include "../../boot/uefi/boot_info.h"
+#include "sched/idle.h"
 #include "sched/sched.h"
 #include "sched/workpool.h"
 #include "security/attack_sim.h"
@@ -1658,6 +1659,14 @@ void BootBringupKernelServices(const char* cmdline, duetos::uptr multiboot_info)
     // window the part itself advertises. Never voltage, never a guest.
     if (CmdlineContains(cmdline, "cpufreq=tune"))
         duetos::arch::CpuFreqTuneEnable();
+    // A switch of its own: let HWP / CPPC pick the frequency and set only the
+    // energy preference. Applied by the environment monitor, on every CPU.
+    if (CmdlineContains(cmdline, "cpufreq=auto"))
+        duetos::arch::CpuFreqAutoEnable();
+
+    // `idle=c1`: every CPU keeps the shallow idle state and interrupt wakes.
+    if (CmdlineContains(cmdline, "idle=c1"))
+        duetos::sched::IdleForceC1();
 
     // Owned-write chokepoint enforcement opt-in. Default Off; an operator
     // can soak the registry coverage (`ownedwrite=advisory`, logs writes
@@ -1844,12 +1853,12 @@ void BootBringupKernelServices(const char* cmdline, duetos::uptr multiboot_info)
     {
         SerialWrite("[boot] IOMMU enable skipped — iommu=off on cmdline\n");
     }
-    else if (!duetos::drivers::iommu::IommuApplyFirmwareTableVerdict(duetos::drivers::iommu::IommuRequireEffective(),
-                                                                     duetos::drivers::iommu::DmarTableRejected(),
-                                                                     duetos::drivers::iommu::IvrsTableRejected())
+    else if (!duetos::drivers::iommu::IommuApplyFirmwareTableVerdict(
+                  duetos::drivers::iommu::IommuRequireEffective(), duetos::drivers::iommu::DmarTableRejected(),
+                  duetos::drivers::iommu::IvrsTableRejected(), duetos::drivers::iommu::IommuTableMaybeHidden())
                   .has_value())
     {
-        duetos::core::Panic("boot/iommu", "DUETOS_IOMMU_REQUIRE set but the DMAR/IVRS table was rejected");
+        duetos::core::Panic("boot/iommu", "DUETOS_IOMMU_REQUIRE set but the DMAR/IVRS table is unusable or unreadable");
     }
     else if (duetos::drivers::iommu::IommuEnableEffective())
     {
@@ -2875,6 +2884,9 @@ void BootBringupDevices(bool force_net_smoke)
     SerialWrite("[boot] Detecting NICs.\n");
     if (!duetos::drivers::net::NetInit())
         SerialWrite("[boot] NIC registry unavailable (transition or quarantined teardown).\n");
+    // Stop and start the network drivers twice (tools/test/e1000e-msix-smoke.py).
+    if (duetos::core::CmdlineContains(duetos::core::FindBootCmdline(0), "nic-restart-selftest"))
+        duetos::drivers::net::NetRestartSelfTest();
     // drivers/net fault domain self-registers via
     // KERNEL_INITCALL(Drivers, "drivers/net.module", ...) in
     // `kernel/drivers/net/net.cpp`.
@@ -4506,12 +4518,13 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
     win_b_chrome.y = 100;
     win_b_chrome.w = 380;
     win_b_chrome.h = 200;
-    // NOTEPAD — native DuetOS notes app. The content-draw
+    // NOTES — native DuetOS notes app, titled as the launcher and the Duet
+    // start menu's app list name it (test-app-window-title-contract.py). The content-draw
     // callback is installed inside NotesInit; the kbd-reader
     // thread below routes keystrokes here when this window
     // is active (focus == keyboard owner).
     const duetos::drivers::video::WindowHandle notes_handle =
-        duetos::drivers::video::WindowRegister(win_b_chrome, "Notepad");
+        duetos::drivers::video::WindowRegister(win_b_chrome, "Notes");
     duetos::drivers::video::ThemeRegisterWindow(Role::Notes, notes_handle);
     duetos::apps::notes::NotesInit(notes_handle);
     duetos::drivers::video::WindowSetVisible(notes_handle, false);

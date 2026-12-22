@@ -23,7 +23,7 @@
  *     Remapping readiness.
  *
  * Context: kernel. IvrsInit runs once after AcpiInit(); the IVRS
- * table address is fetched via acpi::AcpiFindTablePhys.
+ * table address is fetched via acpi::AcpiLookupTable.
  */
 
 namespace duetos::drivers::iommu
@@ -70,10 +70,14 @@ bool IvrsMatchSpecialDevice(const IvrsSpecialDevice* devices, u32 count, IvrsSpe
 /// is reported.
 void IvrsInit();
 
-/// True when an IVRS table exists in ACPI but could not be mapped or was
-/// refused by the parser (malformed, truncated, overflowed). DUETOS_IOMMU_REQUIRE
-/// builds must fail closed on it.
+/// True when an IVRS table exists in ACPI but its length is bad, it could not be
+/// mapped or it was refused by the parser (malformed, truncated, overflowed).
+/// DUETOS_IOMMU_REQUIRE builds must fail closed on it.
 bool IvrsTableRejected();
+
+/// True when no IVRS was seen but an XSDT / RSDT entry could not be read, so
+/// one may exist. See IommuTableMaybeHidden.
+bool IvrsTableUnreadable();
 
 /// True when firmware reported an IVRS AND the parse succeeded.
 /// False on Intel-only / QEMU-default / VirtualBox; false on AMD

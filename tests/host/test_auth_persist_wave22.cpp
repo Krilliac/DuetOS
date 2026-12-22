@@ -207,8 +207,22 @@ void SchedYield() {}
 namespace duetos::security
 {
 
-void EventRingPublishKind(EventKind, u32, u64, u64, const char*)
+// Every event the auth code published since the last clear.
+struct RecordedEvent
 {
+    EventKind kind;
+    u64 aux1;
+    std::string tag;
+};
+std::mutex g_events_mu;
+std::vector<RecordedEvent> g_events;
+
+void EventRingPublishKind(EventKind kind, u32, u64 aux1, u64, const char* tag)
+{
+    {
+        std::lock_guard<std::mutex> lock(g_events_mu);
+        g_events.push_back({kind, aux1, tag != nullptr ? tag : ""});
+    }
     if (g_spinlock_depth != 0)
     {
         g_lock_contract_violations.fetch_add(1u, std::memory_order_relaxed);
@@ -2466,6 +2480,127 @@ void TestSessionChangeHook()
     EXPECT_EQ(g_hook_generations.size(), delivered);
 }
 
+void FailLogin(const char* user, u32 times)
+{
+    for (u32 i = 0; i < times; ++i)
+        EXPECT_FALSE(duetos::core::AuthVerify(user, "wrong-password"));
+}
+
+// locked_until_ns is a time on the since-boot clock. Carried over a reboot as
+// it is, it refuses the right password for as long as the last boot had run.
+void TestLockoutDoesNotOutliveAReboot()
+{
+    using namespace duetos::core;
+    constexpr u64 kSecond = 1'000'000'000ULL;
+    constexpr u64 kTenDays = 10ULL * 24 * 3600 * kSecond;
+    const u64 clock_before = g_mono_ns.load();
+
+    MockAuthStore store{};
+    AuthPersistenceBackend backend{&MockAuthRead, &MockAuthWrite, &MockAuthSealKey, &store};
+    AuthSetPersistenceBackend(&backend);
+    AuthClearPersistedForTest();
+    AuthInit();
+    EXPECT_TRUE(AuthAddUser("bob", "bob-right-pw", AuthRole::User));
+
+    // Up for ten days, bob is locked, and another change saves the store.
+    g_mono_ns.store(kTenDays);
+    FailLogin("bob", kAuthLockoutThreshold);
+    EXPECT_TRUE(AuthIsLocked("bob"));
+    EXPECT_TRUE(AuthAddUser("dora", "dora-pw-1", AuthRole::User));
+
+    g_mono_ns.store(kSecond); // reboot
+    AuthInit();
+    AccountView v{};
+    EXPECT_TRUE(AuthAccountByName("bob", &v));
+    // The reboot does not cut the lock short either.
+    EXPECT_TRUE(AuthIsLocked("bob"));
+    EXPECT_FALSE(AuthVerify("bob", "bob-right-pw"));
+    g_mono_ns.fetch_add(kAuthLockoutDurationNs + kSecond);
+    EXPECT_FALSE(AuthIsLocked("bob"));
+    EXPECT_TRUE(AuthVerify("bob", "bob-right-pw"));
+
+    // A lock that was over when the store was saved does not come back.
+    g_mono_ns.store(kTenDays);
+    FailLogin("bob", kAuthLockoutThreshold);
+    g_mono_ns.fetch_add(kAuthLockoutDurationNs + kSecond);
+    EXPECT_TRUE(AuthAddUser("emil", "emil-pw-1", AuthRole::User));
+    g_mono_ns.store(kSecond);
+    AuthInit();
+    EXPECT_TRUE(AuthAccountByName("bob", &v));
+    EXPECT_FALSE(v.locked);
+    EXPECT_EQ(v.failed_attempts, 0u);
+    EXPECT_TRUE(AuthVerify("bob", "bob-right-pw"));
+
+    AuthSetPersistenceBackend(nullptr);
+    AuthClearPersistedForTest();
+    g_mono_ns.store(clock_before + kSecond);
+}
+
+// `passwd <guess> <new>`: every fifth wrong old password locks the account,
+// not only the first five.
+void TestChangePasswordLocksAgain()
+{
+    using namespace duetos::core;
+    ResetCleanAuth();
+    EXPECT_TRUE(AuthAddUser("bob", "bob-right-pw", AuthRole::User));
+    for (u32 round = 0; round < 3; ++round)
+    {
+        for (u32 i = 0; i < kAuthLockoutThreshold; ++i)
+        {
+            AccountView v{};
+            EXPECT_TRUE(AuthAccountByName("bob", &v));
+            EXPECT_FALSE(v.locked);
+            EXPECT_FALSE(AuthChangePassword("bob", "a-wrong-guess", "new-password-1"));
+        }
+        AccountView v{};
+        EXPECT_TRUE(AuthAccountByName("bob", &v));
+        EXPECT_TRUE(v.locked);
+        // The right old password is refused while the lock lasts.
+        EXPECT_FALSE(AuthChangePassword("bob", "bob-right-pw", "new-password-1"));
+        g_mono_ns.fetch_add(kAuthLockoutDurationNs + 1'000'000'000ULL);
+    }
+    // After the lock one wrong guess counts as one, and the right one works.
+    EXPECT_FALSE(AuthChangePassword("bob", "a-wrong-guess", "new-password-1"));
+    AccountView v{};
+    EXPECT_TRUE(AuthAccountByName("bob", &v));
+    EXPECT_EQ(v.failed_attempts, 1u);
+    EXPECT_TRUE(AuthChangePassword("bob", "bob-right-pw", "new-password-1"));
+    ResetCleanAuth();
+}
+
+// The sign-in form starts in the user-name field, so a password typed there
+// arrives as a user name. It must not be kept in the security event list.
+void TestUnknownUserNameIsNotRecorded()
+{
+    using namespace duetos::core;
+    using duetos::security::EventKind;
+    ResetCleanAuth();
+    duetos::security::g_events.clear();
+    EXPECT_FALSE(AuthVerify("hunter2-secret", ""));
+    EXPECT_FALSE(AuthLogin("hunter2-secret", "x"));
+    EXPECT_FALSE(AuthVerifyOneTimePassword("hunter2-secret", "x"));
+    u32 failures = 0;
+    for (const auto& ev : duetos::security::g_events)
+    {
+        EXPECT_TRUE(ev.tag.find("hunter2") == std::string::npos);
+        if (ev.kind == EventKind::AuthLoginFailure)
+        {
+            ++failures;
+            EXPECT_FALSE(ev.tag.empty());
+            EXPECT_TRUE(ev.aux1 != 0 && ev.aux1 != 1); // told apart from "wrong password" and "locked"
+        }
+    }
+    EXPECT_EQ(failures, 3u);
+
+    // An existing account is still named.
+    EXPECT_TRUE(AuthAddUser("bob", "bob-right-pw", AuthRole::User));
+    duetos::security::g_events.clear();
+    EXPECT_FALSE(AuthVerify("bob", "nope"));
+    EXPECT_EQ(duetos::security::g_events.size(), std::size_t{1});
+    EXPECT_EQ(duetos::security::g_events.back().tag, std::string("bob"));
+    ResetCleanAuth();
+}
+
 void TestSelfTestsAndLockContract()
 {
     using namespace duetos::core;
@@ -2549,6 +2684,9 @@ int main()
     TestGrantBoundToAccountIdentity();
     TestConfirmedGrantSurvivesStaleGrant();
     TestSessionChangeHook();
+    TestLockoutDoesNotOutliveAReboot();
+    TestChangePasswordLocksAgain();
+    TestUnknownUserNameIsNotRecorded();
     TestSelfTestsAndLockContract();
     return ::duetos_host_test::finish_main("tests/host/test_auth_persist_wave22.cpp");
 }

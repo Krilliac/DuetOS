@@ -129,7 +129,9 @@ either `TransferredPublished` or `ConsumedFailed`. Both are terminal and stale
 or replayed receipts fail closed.
 
 `ServiceBootstrapActivateV1` is the activation consumer. Before it owns
-anything, it revalidates the retained package, matches the broker's manifest
+anything, it audits the retained package (`ServiceObjectPackageAuditV1` hashes
+every byte; status queries compare sizes and stored hashes only, because they
+hold the stage lock with interrupts off), matches the broker's manifest
 identity, authority identity, hash, extent, service/dependency counts, resolves
 the exact service/transfer-reference pair again, and accepts only native or
 broker services using the authenticated-service resource profile. It then:

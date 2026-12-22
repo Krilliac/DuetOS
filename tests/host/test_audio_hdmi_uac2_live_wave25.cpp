@@ -610,11 +610,12 @@ void TestUac2LiveIsochPacerAndHotUnplugFallback()
     EXPECT_EQ(static_cast<u8>(dev->isoch_pacer.speed), static_cast<u8>(usb::UsbAudioIsochSpeed::HighSpeed8000Hz));
     EXPECT_EQ(dev->isoch_pacer.sample_rate_hz, 44100u);
 
-    // Keep ring at mid-band (512 / 1024 frames) so watermark guards stay inactive,
+    // Keep ring at mid-band (half full) so watermark guards stay inactive,
     // and verify 80 microframes (10 ms) plan EXACTLY 441 frames!
     usb::UsbAudioPrimaryClearRing();
-    static i16 mid_fill[512u * 2u] = {};
-    EXPECT_EQ(usb::UsbAudioPushPcmS16Stereo(dev, mid_fill, 512u), 512u);
+    constexpr u32 kHalf = usb::kUsbAudioRingFrames / 2u;
+    static i16 mid_fill[kHalf * 2u] = {};
+    EXPECT_EQ(usb::UsbAudioPushPcmS16Stereo(dev, mid_fill, kHalf), kHalf);
 
     u32 planned_10ms = 0u;
     for (u32 u = 0u; u < 80u; ++u)
@@ -632,16 +633,17 @@ void TestUac2LiveIsochPacerAndHotUnplugFallback()
     // Switch to 48 kHz (exact 6 frames/uframe) and exercise watermark guards + 16.16 feedback.
     EXPECT_EQ(audio::AudioRequestSampleRate(48000u), 48000u);
 
-    // High watermark (>= 75% full: 900/1024) -> overrun guard nudges +1 frame to 7.
+    // High watermark (>= 75% full) -> overrun guard nudges +1 frame to 7.
     usb::UsbAudioPrimaryClearRing();
-    static i16 high_fill[900u * 2u] = {};
-    EXPECT_EQ(usb::UsbAudioPushPcmS16Stereo(dev, high_fill, 900u), 900u);
+    constexpr u32 kHigh = usb::kUsbAudioRingFrames / 8u * 7u;
+    static i16 high_fill[kHigh * 2u] = {};
+    EXPECT_EQ(usb::UsbAudioPushPcmS16Stereo(dev, high_fill, kHigh), kHigh);
     usb::UsbAudioIsochPacketPlan plan{};
     ASSERT_TRUE(usb::UsbAudioPrimaryPlanIsochPacket(&plan));
     EXPECT_EQ(plan.frame_count, 7u);
     EXPECT_TRUE(plan.overrun_guard_active);
 
-    // Low watermark (<= 25% full: 100/1024) -> underrun guard trims -1 frame to 5.
+    // Low watermark (<= 25% full) -> underrun guard trims -1 frame to 5.
     usb::UsbAudioPrimaryClearRing();
     EXPECT_EQ(usb::UsbAudioPushPcmS16Stereo(dev, mid_fill, 100u), 100u);
     ASSERT_TRUE(usb::UsbAudioPrimaryPlanIsochPacket(&plan));

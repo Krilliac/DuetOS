@@ -6,6 +6,7 @@
 #include "net/wireless/ccmp.h"
 #include "net/wireless/mlme.h"
 #include "net/wireless/wifi_diag.h"
+#include "sync/spinlock.h"
 #include "time/tick.h"
 #if !defined(DUETOS_HOST_TEST)
 #include "sched/sched.h"
@@ -21,6 +22,10 @@ namespace
 constinit WirelessDevice g_devices[kWdevMaxDevices] = {};
 constinit u32 g_count = 0;
 constinit u32 g_next_id = 1;
+
+// Guards the scan fields of every WirelessDevice. A leaf lock: nothing is
+// logged and no other lock is taken while it is held.
+constinit sync::SpinLock g_scan_lock{.next_ticket = 0, .now_serving = 0, .owner_cpu = 0xFFFFFFFFu, .class_id = 0};
 
 #if !defined(DUETOS_HOST_TEST)
 // Recursive MLME lock: `g_mlme_owner` is the holder's task id (atomic so a
@@ -56,6 +61,129 @@ bool MacEqual(const u8 a[6], const u8 b[6])
         if (a[i] != b[i])
             return false;
     return true;
+}
+
+bool NameEqual(const BeaconParsed& a, const BeaconParsed& b)
+{
+    if (a.ssid_length != b.ssid_length)
+        return false;
+    for (u32 i = 0; i < a.ssid_length; ++i)
+        if (a.ssid[i] != b.ssid[i])
+            return false;
+    return true;
+}
+
+// How firmly an entry says that its network is a WPA3-Personal one: not at all,
+// beside a WPA2-PSK this station would join, or without one. The last kind must
+// win over the others, since a forged beacon can add PSK to a copy of the real
+// one; within it, the AKM the station can do counts more.
+u32 Wpa3Rank(const WirelessDevice& wdev, const BeaconParsed& b)
+{
+    if (!BeaconOffersWpa3Personal(b))
+        return 0;
+    if (!MlmeWpa3RulesOutPsk(b, wdev.ops.verifies_mgmt_protection))
+        return 1;
+    return BeaconOffersAkm(b, kAkmSae) ? 3 : 2;
+}
+
+// How much an entry matters to the scan that is running. WPA3 entries of the
+// wanted network come first: MlmeConnect relies on seeing them to refuse a
+// WPA2-PSK access point that borrows the name.
+// GAP: no in-tree caller names the wanted network in ssid_filter, and then all
+// entries rank alike: a table full of stronger forged beacons pushes the WPA3
+// entry out, and a WPA2-PSK fake is joined - revisit when a hardware
+// WirelessDevice registers or the Wi-Fi UI starts scans to join.
+u32 ScanKeepRank(const WirelessDevice& wdev, const BeaconParsed& b)
+{
+    u32 wanted_len = 0;
+    while (wanted_len < kSsidMaxBytes && wdev.scan_wanted_ssid[wanted_len] != '\0')
+        ++wanted_len;
+    if (wanted_len == 0 || b.ssid_length != wanted_len)
+        return 0;
+    for (u32 i = 0; i < wanted_len; ++i)
+        if (b.ssid[i] != wdev.scan_wanted_ssid[i])
+            return 0;
+    return 1 + Wpa3Rank(wdev, b);
+}
+
+// An entry is one BSSID with one name. Were it the BSSID alone, a forged
+// beacon with another name would take a network out of the table. A hidden name
+// may be any, so it matches the entry whose name we know.
+bool SameNetwork(const BeaconParsed& a, const BeaconParsed& b)
+{
+    return MacEqual(a.bssid, b.bssid) && (a.hidden_ssid || b.hidden_ssid || NameEqual(a, b));
+}
+
+// True when a further beacon of a stored entry says less than the entry does:
+// the name is hidden (beacon after a probe response), or WPA3 is suddenly not
+// offered any more, or offered beside PSK. Then only signal and time are taken
+// over.
+// GAP: a stored entry whose name is still hidden is not protected: the first
+// named beacon of its BSSID replaces it, also a forged WPA2-PSK one after a
+// WPA3 one - revisit when a hardware WirelessDevice registers (take over the
+// name, keep the stricter RSN fields).
+bool KeepsStoredEntry(const WirelessDevice& wdev, const BeaconParsed& stored, const BeaconParsed& heard)
+{
+    if (heard.hidden_ssid && !stored.hidden_ssid)
+        return true;
+    return NameEqual(stored, heard) && Wpa3Rank(wdev, heard) < Wpa3Rank(wdev, stored);
+}
+
+enum class ScanStore : u8
+{
+    Added,
+    Updated,
+    Replaced,
+    Dropped,
+};
+
+// Caller holds g_scan_lock.
+ScanStore StoreScanResult(WirelessDevice& wdev, const BeaconParsed& heard, u32* index)
+{
+    for (u32 i = 0; i < wdev.scan_result_count; ++i)
+    {
+        BeaconParsed& stored = wdev.scan_results[i];
+        if (!SameNetwork(stored, heard))
+            continue;
+        *index = i;
+        if (KeepsStoredEntry(wdev, stored, heard))
+        {
+            stored.rssi_dbm = heard.rssi_dbm;
+            stored.last_seen_tick = heard.last_seen_tick;
+        }
+        else
+            stored = heard;
+        return ScanStore::Updated;
+    }
+    if (wdev.scan_result_count < kWdevMaxScanResults)
+    {
+        *index = wdev.scan_result_count;
+        wdev.scan_results[wdev.scan_result_count++] = heard;
+        return ScanStore::Added;
+    }
+
+    u32 weakest = 0;
+    u32 weakest_rank = ScanKeepRank(wdev, wdev.scan_results[0]);
+    for (u32 i = 1; i < kWdevMaxScanResults; ++i)
+    {
+        const BeaconParsed& e = wdev.scan_results[i];
+        const BeaconParsed& w = wdev.scan_results[weakest];
+        const u32 rank = ScanKeepRank(wdev, e);
+        const bool weaker = rank != weakest_rank       ? rank < weakest_rank
+                            : e.rssi_dbm != w.rssi_dbm ? e.rssi_dbm < w.rssi_dbm
+                                                       : e.last_seen_tick < w.last_seen_tick;
+        if (weaker)
+        {
+            weakest = i;
+            weakest_rank = rank;
+        }
+    }
+    const u32 rank = ScanKeepRank(wdev, heard);
+    if (rank < weakest_rank || (rank == weakest_rank && heard.rssi_dbm <= wdev.scan_results[weakest].rssi_dbm))
+        return ScanStore::Dropped;
+    *index = weakest;
+    wdev.scan_results[weakest] = heard;
+    return ScanStore::Replaced;
 }
 
 } // namespace
@@ -244,32 +372,76 @@ void WirelessWipeSecurityState(WirelessDevice* wdev, bool preserve_failure_diag)
         return pr;
     }
 
-    // Dedupe by BSSID — overwrite an existing entry if present.
-    for (u32 i = 0; i < wdev->scan_result_count; ++i)
+    parsed.rssi_dbm = f.rssi_dbm;
+    parsed.last_seen_tick = duetos::time::TickCount();
+    u32 index = 0;
+    ScanStore stored;
     {
-        if (MacEqual(wdev->scan_results[i].bssid, parsed.bssid))
-        {
-            wdev->scan_results[i] = parsed;
-            diag::RecordOk(diag::Layer::Rx, "beacon-dup", parsed.channel, i, wdev->wdev_id, parsed.ssid);
-            return ::duetos::core::Result<void>{};
-        }
+        sync::SpinLockGuard guard(g_scan_lock);
+        stored = StoreScanResult(*wdev, parsed, &index);
     }
-    if (wdev->scan_result_count < kWdevMaxScanResults)
+    switch (stored)
     {
-        wdev->scan_results[wdev->scan_result_count++] = parsed;
+    case ScanStore::Updated:
+        diag::RecordOk(diag::Layer::Rx, "beacon-dup", parsed.channel, index, wdev->wdev_id, parsed.ssid_display);
+        break;
+    case ScanStore::Added:
         KLOG_TRACE_AV(::duetos::core::LogArea::Wireless, "net/wireless/wdev", "scan-result added; channel",
                       static_cast<u64>(parsed.channel));
-        diag::RecordOk(diag::Layer::Rx, "beacon-new", parsed.channel, wdev->scan_result_count - 1, wdev->wdev_id,
-                       parsed.ssid);
-    }
-    else
-    {
-        KLOG_ONCE_WARN("net/wireless/wdev", "scan-result table full — dropping beacons");
+        diag::RecordOk(diag::Layer::Rx, "beacon-new", parsed.channel, index, wdev->wdev_id, parsed.ssid_display);
+        break;
+    case ScanStore::Replaced:
+        diag::RecordOk(diag::Layer::Rx, "beacon-replace", parsed.channel, index, wdev->wdev_id, parsed.ssid_display);
+        break;
+    case ScanStore::Dropped:
+        KLOG_ONCE_WARN("net/wireless/wdev", "scan-result table full; dropping the weakest beacons");
         diag::RecordErr(diag::Layer::Rx, "beacon-full", static_cast<u32>(::duetos::core::ErrorCode::OutOfMemory),
                         kWdevMaxScanResults, 0, 0);
+        break;
     }
-    wdev->scan_completed_tick = duetos::time::TickCount();
     return ::duetos::core::Result<void>{};
+}
+
+void WirelessDeliverScanComplete(WirelessDevice* wdev, u32 scan_id)
+{
+    if (wdev == nullptr)
+        return;
+    const u64 now = duetos::time::TickCount();
+    sync::SpinLockGuard guard(g_scan_lock);
+    if (scan_id != wdev->scan_id)
+        return; // an earlier scan, given up on after its timeout
+    wdev->scan_completed_tick = now;
+    wdev->scan_complete = true;
+}
+
+u32 WirelessScanBegin(WirelessDevice* wdev, const WirelessScanRequest& req)
+{
+    const u64 now = duetos::time::TickCount();
+    sync::SpinLockGuard guard(g_scan_lock);
+    wdev->scan_result_count = 0;
+    wdev->scan_started_tick = now;
+    wdev->scan_complete = false;
+    if (++wdev->scan_id == 0)
+        wdev->scan_id = 1; // 0 is a request that never went through here
+    for (u32 i = 0; i < kSsidMaxBytes; ++i)
+        wdev->scan_wanted_ssid[i] = req.ssid_filter[i];
+    wdev->scan_wanted_ssid[kSsidMaxBytes] = '\0';
+    return wdev->scan_id;
+}
+
+bool WirelessScanFinished(const WirelessDevice& wdev)
+{
+    sync::SpinLockGuard guard(g_scan_lock);
+    return wdev.scan_complete;
+}
+
+bool WirelessScanResultAt(const WirelessDevice& wdev, u32 index, BeaconParsed* out)
+{
+    sync::SpinLockGuard guard(g_scan_lock);
+    if (out == nullptr || index >= wdev.scan_result_count || index >= kWdevMaxScanResults)
+        return false;
+    *out = wdev.scan_results[index];
+    return true;
 }
 
 ::duetos::core::Result<void> WirelessDeliverMgmt(WirelessDevice* wdev, const WirelessFrameRx& f)
@@ -400,7 +572,20 @@ void WirelessWipeSecurityState(WirelessDevice* wdev, bool preserve_failure_diag)
             KLOG_INFO_A(::duetos::core::LogArea::Wireless, "net/wireless/wdev", "pairwise TK installed");
             diag::RecordOk(diag::Layer::KeyMgmt, "tk-installed", k.key_len, 0, wdev->wdev_id);
         }
-        if (wdev->fw.gtk_valid && wdev->ops.InstallKey != nullptr)
+        // GAP: the GTK comes from message 3 only; the group key handshake that
+        // replaces it later is not handled (FourWayProcessIncoming refuses it),
+        // so group frames stop at the AP's first group rekey - revisit with the
+        // first hardware WirelessDevice.
+        if (wdev->fw.gtk_valid && wdev->fw.gtk_index == 0u)
+        {
+            // Key ID 0 is the pairwise key (InstallKey would replace the TK
+            // with the group key). The link works, group frames do not.
+            KLOG_WARN_A(::duetos::core::LogArea::Wireless, "net/wireless/wdev",
+                        "GTK with key id 0 refused: no broadcast reception on this link");
+            diag::RecordErr(diag::Layer::KeyMgmt, "gtk-key-id-zero",
+                            static_cast<u32>(::duetos::core::ErrorCode::Corrupt), 0, 0, 0);
+        }
+        else if (wdev->fw.gtk_valid && wdev->ops.InstallKey != nullptr)
         {
             WirelessKeyInstallRequest gk{};
             duetos::crypto::ScopeWipe wipe_gk{&gk, sizeof(gk)};
@@ -411,6 +596,7 @@ void WirelessWipeSecurityState(WirelessDevice* wdev, bool preserve_failure_diag)
             gk.key_index = wdev->fw.gtk_index;
             gk.cipher = kPackedSuiteCcmp128;
             gk.tx_capable = false;
+            CopyBytes(gk.rsc, wdev->fw.gtk_rsc, sizeof(gk.rsc));
             auto kr = wdev->ops.InstallKey(wdev, gk);
             if (!kr.has_value())
             {

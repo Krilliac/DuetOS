@@ -65,59 +65,111 @@ pub(crate) struct DirentDupKey {
     pub(crate) name_len: u8,
 }
 
+/// One name whose `(crc32, name_len)` another name in the directory shares.
+#[derive(Clone, Copy)]
+struct SuspectName {
+    class: u32,
+    blk_idx: u16,
+    slot_idx: u8,
+    chunk: u64,
+}
+
+/// Name bytes compared per pass of `count_duplicate_dirent_names`.
+const DUP_CHUNK_BYTES: usize = core::mem::size_of::<u64>();
+
+/// Split every class of `v` (sorted by class and chunk) into the names whose
+/// chunks are equal too, drop names that are now alone, and number the classes
+/// from 0. Returns how many are left.
+fn split_suspect_classes(v: &mut Vec<SuspectName>) -> u32 {
+    let mut classes = 0u32;
+    let mut kept = 0usize;
+    let mut i = 0usize;
+    while i < v.len() {
+        let mut end = i + 1;
+        while end < v.len() && (v[end].class, v[end].chunk) == (v[i].class, v[i].chunk) {
+            end += 1;
+        }
+        if end - i >= 2 {
+            for k in i..end {
+                v[kept] = SuspectName { class: classes, ..v[k] };
+                kept += 1;
+            }
+            classes += 1;
+        }
+        i = end;
+    }
+    v.truncate(kept);
+    classes
+}
+
 /// Count duplicate dirent names across all blocks referenced by `keys`.
-/// Only reads blocks on `(crc32(name), name_len)` collisions and performs
-/// exact byte comparisons, so there are zero false positives and zero false
-/// negatives.
+/// Only names that share `(crc32(name), name_len)` with another one are read
+/// back, and they are compared byte for byte, so there are zero false
+/// positives and zero false negatives.
+///
+/// CRC32 is not collision-resistant: any number of valid names can share one.
+/// So names are not compared in pairs. Each pass reads the next eight bytes of
+/// all remaining names, block by block, and splits the classes by them: at most
+/// `NAME_MAX / 8` passes over the directory, whatever the names are.
 pub(crate) fn count_duplicate_dirent_names<F>(keys: &mut [DirentDupKey], mut read_block: F) -> FsResult<u32>
 where
     F: FnMut(u16, &mut [u8; BLOCK_SIZE]) -> FsResult<()>,
 {
-    if keys.len() < 2 {
+    keys.sort_unstable_by_key(|k| (k.hash, k.name_len));
+    let same = |a: &DirentDupKey, b: &DirentDupKey| (a.hash, a.name_len) == (b.hash, b.name_len);
+    let is_suspect =
+        |i: usize| (i > 0 && same(&keys[i], &keys[i - 1])) || (i + 1 < keys.len() && same(&keys[i], &keys[i + 1]));
+    let count = (0..keys.len()).filter(|&i| is_suspect(i)).count();
+    if count == 0 {
         return Ok(0);
     }
-    keys.sort_unstable_by_key(|k| (k.hash, k.name_len, k.blk_idx, k.slot_idx));
 
-    let mut dups = 0u32;
-    let mut blk_a: Option<BlockBuf> = None;
-    let mut blk_b: Option<BlockBuf> = None;
-    let mut i = 0usize;
-    while i < keys.len() {
-        let mut end = i + 1;
-        while end < keys.len() && keys[end].hash == keys[i].hash && keys[end].name_len == keys[i].name_len {
-            end += 1;
+    let mut suspects: Vec<SuspectName> = try_vec_with_capacity(count)?;
+    let mut max_len = 0usize;
+    let mut class = 0u32;
+    for (i, k) in keys.iter().enumerate() {
+        if i > 0 && !same(k, &keys[i - 1]) {
+            class += 1;
         }
-        if end - i >= 2 {
-            if blk_a.is_none() {
-                blk_a = Some(BlockBuf::new_zeroed().map_err(|_| FsError::Io)?);
-            }
-            let buf_a = blk_a.as_mut().expect("blk_a initialized");
-            for cur in (i + 1)..end {
-                let k_cur = keys[cur];
-                read_block(k_cur.blk_idx, buf_a)?;
-                let slot_cur = DirentBlock::read_slot(buf_a, k_cur.slot_idx as usize);
-                let name_cur = slot_cur.name_bytes();
-                for &k_prev in &keys[i..cur] {
-                    let name_prev_slot = if k_prev.blk_idx == k_cur.blk_idx {
-                        DirentBlock::read_slot(buf_a, k_prev.slot_idx as usize)
-                    } else {
-                        if blk_b.is_none() {
-                            blk_b = Some(BlockBuf::new_zeroed().map_err(|_| FsError::Io)?);
-                        }
-                        let buf_b = blk_b.as_mut().expect("blk_b initialized");
-                        read_block(k_prev.blk_idx, buf_b)?;
-                        DirentBlock::read_slot(buf_b, k_prev.slot_idx as usize)
-                    };
-                    if name_prev_slot.name_bytes() == name_cur {
-                        dups = dups.saturating_add(1);
-                        break;
-                    }
-                }
-            }
+        if is_suspect(i) {
+            max_len = max_len.max(k.name_len as usize);
+            try_push(
+                &mut suspects,
+                SuspectName {
+                    class,
+                    blk_idx: k.blk_idx,
+                    slot_idx: k.slot_idx,
+                    chunk: 0,
+                },
+            )?;
         }
-        i = end;
     }
-    Ok(dups)
+
+    let mut buf = BlockBuf::new_zeroed().map_err(|_| FsError::Io)?;
+    let mut classes = 0u32;
+    for off in (0..max_len).step_by(DUP_CHUNK_BYTES) {
+        suspects.sort_unstable_by_key(|s| (s.blk_idx, s.slot_idx));
+        let mut loaded = None;
+        for s in suspects.iter_mut() {
+            if loaded != Some(s.blk_idx) {
+                read_block(s.blk_idx, &mut buf)?;
+                loaded = Some(s.blk_idx);
+            }
+            let slot = DirentBlock::read_slot(&buf, s.slot_idx as usize);
+            let mut chunk = [0u8; DUP_CHUNK_BYTES];
+            for (dst, src) in chunk.iter_mut().zip(slot.name_bytes().iter().skip(off)) {
+                *dst = *src;
+            }
+            s.chunk = u64::from_le_bytes(chunk);
+        }
+        suspects.sort_unstable_by_key(|s| (s.class, s.chunk));
+        classes = split_suspect_classes(&mut suspects);
+        if classes == 0 {
+            return Ok(0);
+        }
+    }
+    // Every class that is left is one name, stored as often as it has members.
+    Ok(suspects.len() as u32 - classes)
 }
 
 /// Map logical block index `logical_blk` to its physical LBA across `extents`.

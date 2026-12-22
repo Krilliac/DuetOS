@@ -772,7 +772,7 @@ console (`ShellLineIsAdmin` / `RequireAdmin`).
 | `elevations` | list current grants | open |
 | `roles` | list role bundles | open |
 | `roleadd <user> <role>`, `roledel <user> <role>` | assign or remove a role | admin line |
-| `secevents [count]` | print ring counters; the events go to COM1 | open (no check) |
+| `secevents [COUNT] [kind=NAME]` | print the newest security events, all or one kind | admin line |
 | `caplog [count]` | print recent cap denials of every process | open (no check) |
 | `idlelock [show]` | show the idle-lock threshold | open |
 | `idlelock set <seconds>`, `idlelock off` | change the threshold | admin line |
@@ -789,11 +789,20 @@ password change publishes an event into the security event ring
 `AuthAccountUnlocked`, `AuthAccountCreated`, `AuthAccountDeleted` and
 `AuthPasswordChanged`. The event tag carries the account name.
 
+For `AuthLoginFailure` `aux1` is 1 for a locked account and 2 for a name that
+is no account. The tag is then `<unknown>`, never the submitted text: the
+sign-in form starts in the user-name field, so that text can be a password.
+
 Elevations are not recorded in the ring. A granted elevation leaves only a
 `KLOG_WARN` line "elevation granted", without the pid or the cap; a wrong
 password at the prompt shows up as `AuthLoginFailure`.
 
-`secevents` takes only a count; it cannot filter by kind.
+`secevents kind=AuthLoginFailure` shows one kind. It copies a few events at a
+time under the ring lock and prints them without it, so a slow serial port
+does not hold up a CPU that publishes an event; events overwritten meanwhile
+are reported as `overwritten while printing`. With `kind=` that number is an
+upper limit: it counts lost events of every kind, because the kind of an
+overwritten event is not known any more.
 
 ## Idle Lock
 
@@ -876,6 +885,11 @@ is drawn for the next user.
 - **No Kerberos / domain login.** Local accounts only.
 - **Grace cache is global per pid.** Per-thread or per-syscall-class
   granularity not modelled.
+- **A lockout ends at most 60 s after a boot.** The stored deadline is a time
+  on the since-boot clock of the boot that wrote it. It is bounded to 60 s from
+  the load, and a lockout that was over when the store was written is stored as
+  none. The rest of a lockout after a restart is therefore not exact: up to 60 s,
+  less when it was set early in the previous boot.
 - **Lockout duration is fixed.** Adaptive (exponential) backoff is a
   Roadmap entry.
 - **`autologin=1` is a lab-build property.** Release kernels refuse it

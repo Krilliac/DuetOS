@@ -109,11 +109,13 @@ const char* StateName(State s);
 
 // -------------------------------------------------------------------
 // TcbId — a stable handle into the table. Packs (index | generation)
-// so a stale handle can't accidentally resurrect a freed slot.
+// so a stale handle can't accidentally resurrect a freed slot. A remote
+// peer decides how often a slot is reused, so the generation has 48 bits:
+// it does not come round while the machine runs.
 // 0 is reserved for "no TCB".
 // -------------------------------------------------------------------
 
-using TcbId = u32;
+using TcbId = u64;
 inline constexpr TcbId kInvalidTcbId = 0;
 
 // -------------------------------------------------------------------
@@ -139,14 +141,21 @@ struct Stats
     u64 connects;
     u64 accepts;
     u64 closes;
-    u64 oo_segs;           // out-of-order segments received
-    u64 reass_drops;       // OOO segment dropped (queue full)
-    u64 backlog_drops;     // SYN dropped — listener backlog full
-    u64 timeouts;          // retransmit gave up
-    u64 keepalive_probes;  // keepalive probes sent
-    u64 persist_probes;    // zero-window persist probes sent
-    u64 paws_drops;        // segments dropped by PAWS (RFC 7323)
-    u64 limited_transmits; // RFC 3042 limited-transmit sends
+    u64 oo_segs;          // out-of-order segments received
+    u64 reass_drops;      // OOO segment dropped (queue full)
+    u64 backlog_drops;    // SYN dropped — listener backlog full
+    u64 timeouts;         // retransmit gave up
+    u64 keepalive_probes; // keepalive probes sent
+    u64 persist_probes;   // zero-window persist probes sent
+    u64 paws_drops;       // segments dropped by PAWS (RFC 7323)
+    // Segments dropped before they reach a connection. Some are normal: peers keep sending to our old address after it
+    // changed, and one that rebooted can send an ACK that does not fit. Numbers that keep growing without that point at
+    // a middlebox that rewrites ACK numbers, or at spoofing.
+    u64 dst_not_ours;           // IPv4 destination is not the interface's address
+    u64 ack_missing;            // synchronized state, no ACK flag
+    u64 ack_unacceptable;       // ACK outside RFC 5961's range, or not for our SYN+ACK
+    u64 ack_replies_suppressed; // unacceptable ACK left unanswered, reply cap reached
+    u64 limited_transmits;      // RFC 3042 limited-transmit sends
     u64 tcbs_alive;
 };
 
@@ -306,10 +315,14 @@ bool SetKeepAlive(TcbId id, bool on);
 // IPv4 recv path threads it through so AccECN and classic ECN
 // connections observe every ECN marking. Callers without an ECN-capable
 // network layer leave the default (0 = Not-ECT).
+//
+// `dst_ip` is the destination in the IPv4 header. A segment for any other
+// address than the interface's own (another host, broadcast, multicast, or
+// an interface without an address) is dropped without an answer.
 // -------------------------------------------------------------------
 
-void OnSegment(u32 iface_index, const MacAddress& peer_mac, Ipv4Address peer_ip, const u8* tcp, u64 tcp_len,
-               u8 ip_ecn = 0);
+void OnSegment(u32 iface_index, const MacAddress& peer_mac, Ipv4Address peer_ip, Ipv4Address dst_ip, const u8* tcp,
+               u64 tcp_len, u8 ip_ecn = 0);
 
 /// IPv6 TCP RX hook. Called from `Ipv6HandleIncoming` in `net/ipv6.cpp` after
 /// RFC 8200 fixed/extension header parsing, pseudo-header checksum validation,
@@ -318,8 +331,8 @@ void OnSegmentV6(u32 iface_index, const MacAddress& peer_mac, const Ipv6Address&
                  const u8* tcp, u64 tcp_len, u8 ip_ecn = 0);
 
 // -------------------------------------------------------------------
-// Timer tick. The tcp-timer kernel task calls this every kTimerTickMs
-// ms to walk the TCB table for RTO / TIME_WAIT / delack / keepalive.
+// Timer tick. While a connection exists the tcp-timer kernel task calls
+// this every kTimerTickMs ms to walk the TCB table for RTO / TIME_WAIT / delack / keepalive.
 // Exposed for selftests; production wiring is internal.
 // -------------------------------------------------------------------
 

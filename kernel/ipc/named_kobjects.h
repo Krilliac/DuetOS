@@ -12,56 +12,47 @@
  * return handles to the SAME kernel object (when authorised via
  * `kCapDebug`), while unprefixed and `Local\` names resolve strictly
  * inside the caller's `ResourceDomainKey` (or process-identity
- * fallback) with a per-domain slot quota (`kNamedKObjectPerDomainCap`).
+ * fallback) with a per-domain name quota (`kNamedKObjectPerDomainCap`).
  *
  * Storage: a fixed-size table (kNamedKObjectSlots) of
  * (scope, type, name, KObject*) entries guarded by a single
- * spinlock. Lookup is a linear scan — fine at 32 slots; swap
- * for a hash table when the slot count grows.
+ * spinlock. Lookup is a linear scan.
  *
- * Lifetime: the table holds a refcount on every registered
- * KObject. The entry's refcount is released only when the
- * slot is LRU-evicted by an eligible Register call. Callers of
- * NamedKObjectFind receive a fresh refcount that they're
- * responsible for releasing (typically by handing the
- * kobject off to a HandleTable, which takes its own ref).
+ * Lifetime: a name lives exactly as long as its object has open handles. The
+ * entry holds one reference, and the registry hooks the object's
+ * `last_handle_closed`, so the close that takes `handle_count` to 0 also takes
+ * the name out. An open that races with that close is settled under the
+ * registry lock: Find and Register hand out a handle count together with the
+ * reference, and the removal looks at the count again under the same lock.
+ * Names in use are never evicted; a full table or quota refuses the new name.
+ *
+ * GAP: a handle in flight in an object transfer holds a reference but no
+ * handle count, so the name goes if the sender closes its last handle before
+ * the receiver accepts - revisit when named objects are sent that way.
  */
 
 namespace duetos::ipc
 {
 
-/// Look up an already-registered object by (scope, type, name).
-/// On hit, returns a pointer with a freshly-acquired refcount
-/// that the caller owns; on miss (or refcount-saturated / dying
-/// target), returns nullptr. `name` must be canonical,
-/// NUL-terminated, non-empty, and < kNamedKObjectMaxNameLen.
-KObject* NamedKObjectFind(const NamedKObjectScope& scope, KObjectType type, const char* name);
+/// Look up an already-registered object by (scope, type, name). On a hit the
+/// caller owns one reference and one handle count: pass both on with
+/// HandleTableInsertHeld, or give them back with KObjectDropHandle and then
+/// KObjectRelease. nullptr on a miss or a saturated refcount. `name` must be
+/// canonical, NUL-terminated, non-empty, and < kNamedKObjectMaxNameLen.
+[[nodiscard]] KObject* NamedKObjectFind(const NamedKObjectScope& scope, KObjectType type, const char* name);
 
-/// Register `obj` under (scope, type, name). Idempotent if
-/// (scope, type, name) is already present (keeps existing slot's
-/// object and refreshes its LRU timestamp without taking an extra
-/// ref). On insert, acquires one table ref on `obj` and enforces
-/// per-domain quota + cross-domain eviction isolation via
-/// `NamedKObjectTable::PickSlotForScope`. When the global table has
-/// no empty slots and the caller is below its own per-domain cap (or
-/// Global\), orphaned non-global entries whose sole remaining ref is
-/// the table itself (`refcount == 1`) are reclaimed LRU-first so
-/// exited domains cannot permanently exhaust the table (gm:s25:00).
-/// Returns false on invalid args, refcount failure, or table
-/// saturation when every non-global slot is still actively referenced.
-bool NamedKObjectRegister(const NamedKObjectScope& scope, KObjectType type, const char* name, KObject* obj);
+/// Give `obj` the name (scope, type, name). The caller must hold a handle count
+/// on `obj` (KObjectAcquireHandle); without one nothing would ever end the
+/// name. Returns
+///   - `obj`: the name is new and refers to it (the table took a reference);
+///     what the caller owns is unchanged;
+///   - another object: the name was taken first. The caller now also owns a
+///     reference and a handle count on that one, as after NamedKObjectFind;
+///   - nullptr: refused (bad arguments, no handle count, quota or table full).
+[[nodiscard]] KObject* NamedKObjectRegister(const NamedKObjectScope& scope, KObjectType type, const char* name,
+                                            KObject* obj);
 
-/// Remove `(scope, type, name)` from the registry if present and drop
-/// the table's reference outside the table lock. Returns true iff an
-/// entry was removed.
-bool NamedKObjectUnregister(const NamedKObjectScope& scope, KObjectType type, const char* name);
-
-/// Remove every entry registered under `scope` and drop their table
-/// references outside the table lock. Returns the number of entries
-/// purged.
-u32 NamedKObjectPurgeScope(const NamedKObjectScope& scope);
-
-/// Boot self-test exercising scoped Find/Register/Unregister/refcount/isolation.
+/// Boot self-test exercising scoped Find/Register/last-close/refcount/isolation.
 void NamedKObjectSelfTest();
 
 } // namespace duetos::ipc

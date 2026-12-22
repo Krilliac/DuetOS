@@ -985,9 +985,7 @@ bool ReadFileData(const SyntheticNtfsImage& img, const u8* rec, const duetos::fs
         *out_read = rem;
         return true;
     }
-    const u64 init_lim = (data.initialized_size != 0ull && data.initialized_size < data.size_bytes)
-                             ? data.initialized_size
-                             : data.size_bytes;
+    const u64 init_lim = (data.initialized_size < data.size_bytes) ? data.initialized_size : data.size_bytes;
     u64 from_runs = 0ull;
     if (offset < init_lim)
     {

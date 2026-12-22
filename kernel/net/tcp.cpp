@@ -41,7 +41,7 @@ namespace internal
 // early boot paths; constant (zero) initialization is required because the
 // kernel only walks .init_array after the heap is online.
 constinit Tcb g_tcbs[kTcbCap] = {};
-constinit u8 g_buckets[kTcbBuckets] = {};
+constinit u16 g_buckets[kTcbBuckets] = {};
 constinit Stats g_stats = {};
 constinit bool g_initialised = false;
 
@@ -151,24 +151,26 @@ DUETOS_NO_SANITIZE_WRAP u32 GenIsnV6(const Ipv6Address& local_ip6, u16 local_por
     return u32(NowTicks() >> 6) + keyed;
 }
 
-TcbId MakeId(u32 idx, u8 generation)
+static_assert(kTcbCap < 0xFFFFu);
+
+TcbId MakeId(u32 idx, u64 generation)
 {
-    // Bits[31:24] = generation, bits[23:0] = idx + 1 (so idx 0 is
+    // Bits[63:16] = generation, bits[15:0] = idx + 1 (so idx 0 is
     // a valid handle and TcbId == 0 still means "invalid").
-    return (u32(generation) << 24) | ((idx + 1) & 0x00FFFFFFu);
+    return (generation << 16) | ((idx + 1) & 0xFFFFu);
 }
 
 bool DecodeId(TcbId id, u32* out_idx)
 {
     if (id == kInvalidTcbId)
         return false;
-    const u32 idx_plus_one = id & 0x00FFFFFFu;
+    const u32 idx_plus_one = u32(id & 0xFFFFu);
     if (idx_plus_one == 0 || idx_plus_one > kTcbCap)
         return false;
     const u32 idx = idx_plus_one - 1;
     if (!g_tcbs[idx].in_use || g_tcbs[idx].initializing)
         return false;
-    if (g_tcbs[idx].generation != u8(id >> 24))
+    if (MakeId(idx, g_tcbs[idx].generation) != id)
         return false;
     *out_idx = idx;
     return true;
@@ -188,7 +190,7 @@ void BucketInsert(u32 idx)
     const u32 h = t.is_ipv6 ? BucketHashV6(t.interface_binding, t.local_ip6, t.local_port, t.remote_ip6, t.peer_port)
                             : BucketHash(t.interface_binding, t.local_ip, t.local_port, t.peer_ip, t.peer_port);
     t.bucket_next = g_buckets[h];
-    g_buckets[h] = u8(idx);
+    g_buckets[h] = u16(idx);
 }
 
 void BucketRemove(u32 idx)
@@ -196,10 +198,10 @@ void BucketRemove(u32 idx)
     Tcb& t = g_tcbs[idx];
     const u32 h = t.is_ipv6 ? BucketHashV6(t.interface_binding, t.local_ip6, t.local_port, t.remote_ip6, t.peer_port)
                             : BucketHash(t.interface_binding, t.local_ip, t.local_port, t.peer_ip, t.peer_port);
-    u8* prev = &g_buckets[h];
+    u16* prev = &g_buckets[h];
     while (*prev != kBucketNone)
     {
-        if (*prev == u8(idx))
+        if (*prev == u16(idx))
         {
             *prev = t.bucket_next;
             t.bucket_next = kBucketNone;
@@ -212,7 +214,7 @@ void BucketRemove(u32 idx)
 u32 LookupExact(NetInterfaceBinding binding, Ipv4Address local_ip, u16 local_port, Ipv4Address peer_ip, u16 peer_port)
 {
     const u32 h = BucketHash(binding, local_ip, local_port, peer_ip, peer_port);
-    u8 idx = g_buckets[h];
+    u16 idx = g_buckets[h];
     while (idx != kBucketNone)
     {
         Tcb& t = g_tcbs[idx];
@@ -229,7 +231,7 @@ u32 LookupExactV6(NetInterfaceBinding binding, const Ipv6Address& local_ip6, u16
                   const Ipv6Address& remote_ip6, u16 peer_port)
 {
     const u32 h = BucketHashV6(binding, local_ip6, local_port, remote_ip6, peer_port);
-    u8 idx = g_buckets[h];
+    u16 idx = g_buckets[h];
     while (idx != kBucketNone)
     {
         Tcb& t = g_tcbs[idx];
@@ -395,6 +397,8 @@ void ResetTcbStorage(Tcb& t)
     t.nodelay = false;
     t.sws_override = false;
     t.max_snd_wnd = 0;
+    t.ack_reply_round_start = 0;
+    t.ack_replies = 0;
     t.peer_fin_seen = false;
     t.peer_fin_seq = 0;
     t.tx_closed = false;
@@ -565,7 +569,7 @@ TcbId Listen(u32 iface_index, Ipv4Address local_ip, u16 local_port, u32 backlog)
         return kInvalidTcbId;
     }
     Tcb& t = g_tcbs[idx];
-    const u8 gen = u8(t.generation + 1);
+    const u64 gen = t.generation + 1;
     ResetTcbStorage(t);
     t.generation = gen;
     t.in_use = true;
@@ -702,10 +706,10 @@ TcbId Connect(u32 iface_index, Ipv4Address dst_ip, u16 dst_port, u16 local_port)
         return kInvalidTcbId;
     }
     Tcb& t = g_tcbs[idx];
-    const u8 gen = u8(t.generation + 1);
+    const u64 gen = t.generation + 1;
     ResetTcbStorage(t);
     t.generation = gen;
-    t.in_use = true;
+    MarkTcbLive(t);
     t.initializing = true;
     // Pin the chosen local port before releasing g_tcb_lock so a peer CPU
     // running AllocEphemeralPort() cannot hand out the same port while
@@ -1222,7 +1226,7 @@ TcbId ListenV6(u32 iface_index, const Ipv6Address& local_ip6, u16 local_port, u3
         return kInvalidTcbId;
     }
     Tcb& t = g_tcbs[idx];
-    const u8 gen = u8(t.generation + 1);
+    const u64 gen = t.generation + 1;
     ResetTcbStorage(t);
     t.generation = gen;
     t.in_use = true;
@@ -1341,10 +1345,10 @@ TcbId ConnectV6(u32 iface_index, const Ipv6Address& dst_ip6, u16 dst_port, u16 l
         return kInvalidTcbId;
     }
     Tcb& t = g_tcbs[idx];
-    const u8 gen = u8(t.generation + 1);
+    const u64 gen = t.generation + 1;
     ResetTcbStorage(t);
     t.generation = gen;
-    t.in_use = true;
+    MarkTcbLive(t);
     t.initializing = true;
     t.local_port = local_port;
     sync::SpinLockRelease(g_tcb_lock, flags);
