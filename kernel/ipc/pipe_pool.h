@@ -68,7 +68,7 @@ inline constexpr u32 kPipePoolKernelReserve = 2;
 // These match the POSIX/Linux negative-errno encoding consumed directly
 // by Linux syscalls and translated by kernel VFS / Win32 / socket callers.
 inline constexpr i64 kPipeErrInterrupted = -4; // -EINTR (cancellable wait interrupted)
-inline constexpr i64 kPipeErrWouldBlock = -11; // -EAGAIN (PipeTry* only: the op would park)
+inline constexpr i64 kPipeErrWouldBlock = -11; // -EAGAIN (PipeTry*: would park; PipeReadKernelTimeout: timed out)
 inline constexpr i64 kPipeErrFault = -14;      // -EFAULT (user copy fault)
 inline constexpr i64 kPipeErrInvalid = -22;    // -EINVAL (e.g. splice/tee self-pipe)
 inline constexpr i64 kPipeErrBrokenPipe = -32; // -EPIPE (every reader closed)
@@ -98,12 +98,6 @@ i64 PipeWrite(u32 idx, u64 user_src, u64 len);
 i64 PipeReadKernel(u32 idx, u8* dst, u64 len);
 i64 PipeWriteKernel(u32 idx, const u8* src, u64 len);
 
-/// PipeReadKernel that waits at most about `ticks` scheduler ticks for the
-/// first byte and returns `kPipeErrWouldBlock` when none came. For a reader
-/// that has something else to check now and then. Data, EOF and cancellation
-/// end the wait at once.
-i64 PipeReadKernelTimeout(u32 idx, u8* dst, u64 len, u64 ticks);
-
 /// Non-blocking twins of the four calls above. Identical results, except that
 /// where the blocking call would park (read: ring empty with writers left;
 /// write: ring full with readers left) they return `kPipeErrWouldBlock`. EOF
@@ -112,6 +106,12 @@ i64 PipeTryRead(u32 idx, u64 user_dst, u64 len);
 i64 PipeTryWrite(u32 idx, u64 user_src, u64 len);
 i64 PipeTryReadKernel(u32 idx, u8* dst, u64 len);
 i64 PipeTryWriteKernel(u32 idx, const u8* src, u64 len);
+
+/// PipeReadKernel that waits at most about `ticks` scheduler ticks for the
+/// first byte and returns `kPipeErrWouldBlock` when none came. For a reader
+/// that has something else to check now and then. Data, EOF and cancellation
+/// end the wait at once.
+i64 PipeReadKernelTimeout(u32 idx, u8* dst, u64 len, u64 ticks);
 
 /// Release one read-end or write-end reference. Wakes opposite-end waiters
 /// when an end count reaches 0, and frees the ring + slot once both end

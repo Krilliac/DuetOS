@@ -105,11 +105,6 @@ i64 PipeReadKernelTimeout(u32 idx, u8* dst, u64 len, u64 ticks)
     g_world.tick += std::min(ticks, event - g_world.tick);
     return TryRead(dst, len);
 }
-i64 PipeTryReadKernel(u32 idx, u8* dst, u64 len)
-{
-    EXPECT_EQ(idx, kPipe);
-    return TryRead(dst, len);
-}
 void PipeReleaseRead(u32 idx)
 {
     EXPECT_EQ(idx, kPipe);
