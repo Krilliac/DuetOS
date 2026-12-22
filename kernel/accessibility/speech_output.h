@@ -16,6 +16,10 @@
  * more than what is still being read. One exception: a line that is not
  * urgent waits until an urgent (assertive) one has been spoken.
  *
+ * While the login gate is up nothing is spoken or queued, whoever posts it:
+ * the session behind the gate must not be read out to whoever stands in front
+ * of it.
+ *
  * Cost: nothing until the first line is posted (no task, no memory beyond
  * the static buffers). After that the worker sleeps on a wait queue, and it
  * gives its mixer slot and the audio stream back shortly after the last line.

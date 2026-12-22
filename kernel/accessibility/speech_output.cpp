@@ -1,5 +1,6 @@
 #include "accessibility/speech_output.h"
 
+#include "security/login.h"
 #include "sync/spinlock.h"
 #include "util/utf8.h"
 
@@ -103,6 +104,12 @@ u32 SpeechPull(SpeechPlayer* player, i16* out, u32 frames)
     if (player == nullptr || out == nullptr || frames == 0u)
     {
         return 0u;
+    }
+    // The gate goes up on several paths, and not all of them clear the caption.
+    // Nothing to stop must not count as an event, or the worker never sleeps.
+    if (core::LoginIsActive() && (player->speaking || SpeechPending() != 0u))
+    {
+        SpeechStop();
     }
     u32 written = 0u;
     while (written < frames)
@@ -422,7 +429,7 @@ void WakeWorker() {}
 
 void SpeechSay(const char* text, bool assertive, bool starts_line)
 {
-    if (text == nullptr || text[0] == '\0')
+    if (text == nullptr || text[0] == '\0' || core::LoginIsActive())
     {
         return;
     }

@@ -40,6 +40,9 @@ volume mixer while it is speaking.
   the newest one is kept. An alert cuts off everything, another alert too.
 - `UiClearNarrationCaption` (lock, logout) and turning the narrator off stop
   the voice, empty the queue and wipe the text.
+- While the login gate is up nothing is spoken or queued. The worker checks
+  this every 10 ms, so every way of locking the screen silences it, also those
+  that do not clear the caption.
 - A window that comes to the front is announced, unless the application has
   already named something more exact in it (the selected row in Files).
 - Secret text never gets here: the narrator masks it before it is queued.
@@ -67,6 +70,7 @@ the line is dropped and the captions go on.
 - The voice is plainly synthetic. As a yardstick, the speech recogniser built
   into Windows picks the right one of 60 interface phrases every time, and
   transcribes 23 of the 60 word for word without being given the list.
+- Silent at the login screen, which is not in the accessibility tree.
 - No braille and no serial output.
 - Rate and volume have no control in Settings yet.
 
