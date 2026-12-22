@@ -553,7 +553,7 @@ void TestThemeCommandRepairsCurrentTheme()
     BootWithTheme(v::ThemeId::Duet);
     v::ThemeSet(v::ThemeId::DuetLight); // id only: the half-applied state
     TypeTheme("duetlight");
-    EXPECT_TRUE(g_console == "THEME ALREADY duetlight\n");
+    EXPECT_TRUE(g_console == "Duet Light is already the theme. Repainted.\n");
     ExpectPublished(v::ThemeId::DuetLight);
     EXPECT_EQ(g_compose_count, 1u);
     EXPECT_EQ(g_compose_unlocked, 0u);

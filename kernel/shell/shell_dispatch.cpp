@@ -402,8 +402,8 @@ void CmdTheme(u32 argc, char** argv)
         // Publish anyway: someone who names the theme they already have is
         // looking at a desktop that does not show it.
         ApplyThemeAndRepaint();
-        ConsoleWrite("THEME ALREADY ");
-        ConsoleWriteln(ThemeIdName(id));
+        ConsoleWrite(ThemeDisplayName(id));
+        ConsoleWriteln(" is already the theme. Repainted.");
         return;
     }
     ThemeSet(id);
