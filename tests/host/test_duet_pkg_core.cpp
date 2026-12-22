@@ -48,6 +48,7 @@ struct FakeVfs
     int vm_alloc_calls = 0;
     int fail_write_after = -1;
     bool fail_rename = false;
+    bool fail_create = false;
     unsigned long ticks = 0UL;          // the kernel's 100 Hz counter
     unsigned long ticks_per_read = 0UL; // how long one read of 4 KiB takes
 
@@ -67,6 +68,7 @@ struct FakeVfs
         vm_alloc_calls = 0;
         fail_write_after = -1;
         fail_rename = false;
+        fail_create = false;
         ticks = 0UL;
         ticks_per_read = 0UL;
     }
@@ -125,7 +127,7 @@ unsigned long duet_file_open(const char* path)
 unsigned long duet_file_create(const char* path)
 {
     ++g_vfs.create_calls;
-    if (path == nullptr || path[0] == '\0')
+    if (g_vfs.fail_create || path == nullptr || path[0] == '\0')
         return 0UL;
     // CREATE_NEW semantics matching kernel DoFileCreate.
     if (g_vfs.files.find(path) != g_vfs.files.end())
@@ -510,8 +512,9 @@ void TestLargePackageIsStreamed()
     EXPECT_EQ(g_vfs.vm_allocs.size(), 0u);
 }
 
-// A slow copy says how far it is and which temp file it writes, so that
-// someone who stops it knows what is left on the disk. A quick one is quiet.
+// Every install names its temp file before the first byte, so that someone who
+// stops it at any time knows what is left on the disk. A slow copy also says
+// how far it is.
 void TestSlowCopyReportsProgress()
 {
     g_vfs.Reset();
@@ -521,6 +524,7 @@ void TestSlowCopyReportsProgress()
 
     EXPECT_EQ(RunCli({"duet-pkg", "install", "/disk/0/big.pkg", pin, "/disk/0/big.out"}), 0);
     EXPECT_EQ(g_vfs.stdout_log.find("MiB"), std::string::npos);
+    EXPECT_EQ(g_vfs.stdout_log.find("[duet-pkg] writing /disk/0/big.out.7.part\n"), 0u);
 
     // 1024 reads of 10 ms: 10 s, a line every 5 s.
     g_vfs.ticks_per_read = 1UL;
@@ -537,6 +541,14 @@ void TestSlowCopyReportsProgress()
     g_vfs.stdout_log.clear();
     EXPECT_EQ(RunCli({"duet-pkg", "verify", "/disk/0/big.pkg", pin}), 0);
     EXPECT_NE(g_vfs.stdout_log.find("[duet-pkg] 1 MiB read\n"), std::string::npos);
+    EXPECT_EQ(g_vfs.stdout_log.find("writing"), std::string::npos);
+
+    // No temp file, no name.
+    g_vfs.stdout_log.clear();
+    g_vfs.fail_create = true;
+    EXPECT_EQ(RunCli({"duet-pkg", "install", "/disk/0/big.pkg", pin, "/disk/0/new.out"}), 1);
+    g_vfs.fail_create = false;
+    EXPECT_EQ(g_vfs.stdout_log.find("writing"), std::string::npos);
 }
 
 } // namespace

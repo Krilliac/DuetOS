@@ -588,6 +588,7 @@ i32 g_tool_exit = 0;
 
 namespace duetos::core::shell::internal
 {
+#include "wave22_tmp_leaf.inc"
 #include "wave22_fat_leaf.inc"
 #include "wave22_disk_alias_path.inc"
 
@@ -715,9 +716,9 @@ void TestShellCmdPkgAndRdpOps()
     }
     // `pkg verify-file`: no write authority.
     {
-        CmdPkg(("verify-file /tmp/src " + pin).c_str());
+        CmdPkg(("verify-file /disk/0/src " + pin).c_str());
         EXPECT_EQ(cap.last_exit, 0);
-        const std::vector<std::string> want = {"duet-pkg", "verify", "/tmp/src", pin};
+        const std::vector<std::string> want = {"duet-pkg", "verify", "/disk/0/src", pin};
         EXPECT_EQ(g_tool_runs.size(), 3u);
         EXPECT_TRUE(!g_tool_runs.empty() && g_tool_runs.back().argv == want && !g_tool_runs.back().writes_files);
     }
@@ -736,6 +737,28 @@ void TestShellCmdPkgAndRdpOps()
         CmdPkg(4u, argv);
         const std::vector<std::string> verify = {"duet-pkg", "verify", "/disk/0/" + leaf, pin};
         EXPECT_TRUE(g_tool_runs.back().argv == verify);
+    }
+    // The shell's /tmp and the programs' /tmp are two stores: the tool would
+    // check or write a file that this shell's ls, cat and rm cannot see.
+    {
+        const size_t runs = g_tool_runs.size();
+        const std::string refused[] = {
+            "install /tmp/src " + pin + " /disk/0/out",
+            "install /disk/0/src " + pin + " /tmp/out",
+            "verify-file /tmp/src " + pin,
+            "verify-file /tmp " + pin,
+        };
+        for (const std::string& line : refused)
+        {
+            cap.output.clear();
+            cap.last_exit = 0;
+            CmdPkg(line.c_str());
+            EXPECT_EQ(cap.last_exit, 1);
+            EXPECT_NE(cap.output.find("/tmp IS NOT THE SHELL'S /tmp"), std::string::npos);
+        }
+        EXPECT_EQ(g_tool_runs.size(), runs);
+        CmdPkg(("verify-file /tmpfile " + pin).c_str());
+        EXPECT_EQ(g_tool_runs.size(), runs + 1u);
     }
 
     cap.output.clear();

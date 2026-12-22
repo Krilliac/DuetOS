@@ -3949,6 +3949,7 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hmac.cpp"
 )
 target_include_directories(test_pkg_rdp_ops_wave22 PRIVATE "${CMAKE_SOURCE_DIR}/l19_release_keys")
+host_kernel_function(pkg_rdp_ops_wave22 shell/shell_pathutil.cpp "const char* TmpLeaf" wave22_tmp_leaf)
 host_kernel_function(pkg_rdp_ops_wave22 shell/shell_pathutil.cpp "const char* FatLeaf" wave22_fat_leaf)
 host_kernel_function(pkg_rdp_ops_wave22 shell/shell_pathutil.cpp "const char* DiskAliasPath" wave22_disk_alias_path)
 
