@@ -286,6 +286,17 @@ mapped hint address. On a mid-loop failure it releases the reservation,
 which unwinds the pages already mapped. (Security audit SEC-003,
 CWE-617/459, 2026-06-07.)
 
+Giving a reservation back never fails because of a kernel write lease
+(`AddressSpaceAcquireWriteLease`: a syscall pins the user pages it will store
+its result to). Leases on reserved ranges are ordinary, since every thread stack
+is a reservation. If one overlaps the range, `AddressSpaceReleaseUserReservation`
+marks the row `closing` and returns true at once: the token is dead, the range
+takes no new page, reservation or lease, the leased pages and their frames stay,
+and the last overlapping lease finishes the release. It does not wait, because
+its caller can be the reaper. A lease dropped where the task cannot sleep leaves
+the rest to the next reservation, exec or the destruction of the address space.
+Host test: `test_as_reservation_lease`.
+
 ## File Page Cache
 
 `kernel/mm/page_cache.{h,cpp}` (index in `page_cache_core.h`) caches the

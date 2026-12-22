@@ -274,6 +274,9 @@ struct AddressSpaceUserReservation
     u64 lo;          // inclusive, page-aligned
     u64 hi;          // exclusive, page-aligned
     u64 token_value; // non-zero and never reused anywhere in this boot
+    // Given back by its owner while a write lease still covered a page: the
+    // token is dead, the pages stay until the last overlapping lease ends.
+    bool closing = false;
 };
 
 struct AddressSpaceWriteLeaseRow
@@ -309,7 +312,7 @@ inline constexpr u32 kFileVmaMayWrite = 1u << 2;
 inline constexpr u16 kMaxFileVmasPerAs = 4096;
 
 static_assert(sizeof(AddressSpaceUserRegion) == 24, "user-region ledger cost changed");
-static_assert(sizeof(AddressSpaceUserReservation) == 24, "user-reservation ledger cost changed");
+static_assert(sizeof(AddressSpaceUserReservation) == 32, "user-reservation ledger cost changed");
 static_assert(sizeof(AddressSpaceWriteLeaseRow) == 24, "write-lease ledger cost changed");
 
 struct AddressSpace
@@ -387,7 +390,10 @@ struct AddressSpace
     // AddressSpaceReleaseWriteLease to complete deferred revocation once the
     // lease ends.
     u8 deferred_truncate_revoke;
-    u8 _pad_acm[3];
+    // Same protocol: set when a reservation release finds a live lease in its
+    // range and leaves the row `closing` for the lease release to finish.
+    u8 deferred_reservation_release;
+    u8 _pad_acm[2];
 
     // [task context, thread-safe] Serializes complete VM mutations,
     // including their prepare and retire phases. Slow work is legal
@@ -501,6 +507,11 @@ bool AddressSpaceCommitUserReservationReplacingOwnedRange(AddressSpace* as,
 /// the exact [expected_lo, expected_hi) reservation. Returns false without
 /// mutation for a stale token or range mismatch. The owning Task must already
 /// be unreachable (or still private/current during creation/exec unwind).
+///
+/// True means the caller is done with the range, not always that it is free:
+/// while a write lease of another thread overlaps it, the pages stay mapped,
+/// the range refuses new maps, reservations and leases, and the release
+/// finishes when the last such lease ends. It never waits for a lease.
 bool AddressSpaceReleaseUserReservation(AddressSpace* as, const AddressSpaceReservationToken& token, u64 expected_lo,
                                         u64 expected_hi);
 

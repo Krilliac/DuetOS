@@ -64,12 +64,12 @@ void TestReleaseUnderLease()
     EXPECT_TRUE(mm::AddressSpaceAcquireWriteLease(as, kCommitLo + 8, 56, &first) == AddressSpaceWriteLeaseStatus::Ok);
     EXPECT_TRUE(mm::AddressSpaceAcquireWriteLease(as, kHi - 64, 56, &second) == AddressSpaceWriteLeaseStatus::Ok);
     const mm::PhysAddr leased_frame = mm::AddressSpaceLookupUserFrame(as, kCommitLo);
-    const u64 free_before = mm::FreeFramesCount();
 
     // The owner gives the range up. That succeeds, and the leased page stays.
+    EXPECT_TRUE(mm::FrameAllocatorTaskAccountingBegin());
     EXPECT_TRUE(mm::AddressSpaceReleaseUserReservation(as, token, kLo, kHi));
     EXPECT_TRUE(Present(as, kCommitLo));
-    EXPECT_EQ(mm::FreeFramesCount(), free_before);
+    EXPECT_EQ(mm::FrameAllocatorTaskAccountingEnd().task_freed, u64{0});
 
     // From here on the token is dead and nothing new gets into the range.
     EXPECT_FALSE(mm::AddressSpaceReleaseUserReservation(as, token, kLo, kHi));
@@ -93,12 +93,13 @@ void TestReleaseUnderLease()
     EXPECT_TRUE(mm::AddressSpaceReleaseWriteLease(&first));
     EXPECT_TRUE(Present(as, kHi - kPage)); // the second lease still holds the range
     EXPECT_TRUE(mm::AddressSpaceCopyToWriteLease(second, 0, &value, sizeof(value)));
+    EXPECT_TRUE(mm::FrameAllocatorTaskAccountingBegin());
     EXPECT_TRUE(mm::AddressSpaceReleaseWriteLease(&second));
+    EXPECT_TRUE(mm::FrameAllocatorTaskAccountingEnd().task_freed >= 2); // both pages, and their page tables
 
     // The last lease finished the release.
     EXPECT_FALSE(Present(as, kCommitLo));
     EXPECT_FALSE(Present(as, kHi - kPage));
-    EXPECT_TRUE(mm::FreeFramesCount() >= free_before + 2);
     EXPECT_EQ(mm::AddressSpaceUserPageCount(as), u64{0});
     EXPECT_TRUE(mm::AddressSpaceReserveUserRange(as, kLo, kHi, &other));
 }

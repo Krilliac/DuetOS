@@ -19323,3 +19323,12 @@ Rejected:
 - First-fit fallback (what the curated preload did): the address is the same in every process.
 - A scan over all of user space from a random start: a 64-bit DLL could land terabytes away, and 32-bit relocations in a low image would truncate.
 - Negative relocation deltas to use the space below the preferred base: `DllLoad` takes an unsigned delta and nothing needs that space.
+
+### A reservation release under a write lease is deferred (2026-12-22, s-lease-unmap)
+
+- `AddressSpaceReleaseUserReservation` succeeds while a kernel write lease covers part of the range; the last such lease takes the pages out. One change in `mm/address_space.cpp` covers thread stacks, DLL rollback and `SYS_VM_ALLOCATE`. See [Memory Management](../kernel/Memory-Management.md).
+
+Rejected:
+- Refusing leases on reserved ranges: every thread stack is one, and `SendMessage` passes packets on it.
+- Waiting for the lease inside the release: the caller can be the reaper, and a lease holder may sleep on a lock whose owner needs the reaper.
+- Letting each caller retry: the callers have nothing left to do but stop, and a new caller would forget.
