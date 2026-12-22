@@ -11579,16 +11579,22 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/i18n/ime_input_bridge.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/drivers/input/ime.cpp"
 )
-# live_ui_hooks.cpp speaks through the same sources in its own test.
-target_sources(
-    test_ime_a11y_live_hooks_wave22
-    PRIVATE
-        "${CMAKE_SOURCE_DIR}/../../kernel/accessibility/speech_text.cpp"
-        "${CMAKE_SOURCE_DIR}/../../kernel/accessibility/speech_synth.cpp"
-        "${CMAKE_SOURCE_DIR}/../../kernel/accessibility/speech_output.cpp"
-)
-# The narrator's worker task over the real audio backend and USB ring; the test
-# plays the scheduler and the device.
+# live_ui_hooks.cpp speaks through the same sources in the other tests that
+# compile it. ui_ticker_loop comes from the lane fx-ticker; a tree without that
+# lane does not have it.
+foreach(_speech_target test_ime_a11y_live_hooks_wave22 test_ui_ticker_loop)
+    if(TARGET ${_speech_target})
+        target_sources(
+            ${_speech_target}
+            PRIVATE
+                "${CMAKE_SOURCE_DIR}/../../kernel/accessibility/speech_text.cpp"
+                "${CMAKE_SOURCE_DIR}/../../kernel/accessibility/speech_synth.cpp"
+                "${CMAKE_SOURCE_DIR}/../../kernel/accessibility/speech_output.cpp"
+        )
+    endif()
+endforeach()
+# The narrator's worker task over the real audio backend, USB ring and HD Audio
+# ring; the test plays the scheduler and the device.
 add_host_test(speech_usb_output)
 target_compile_definitions(test_speech_usb_output PRIVATE DUETOS_HOST_TEST=1 DUETOS_SPEECH_WORKER_HOST_TEST=1)
 target_sources(
