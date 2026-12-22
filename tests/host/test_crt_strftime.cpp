@@ -56,6 +56,8 @@ void TestHashFlagAndWeekCodes()
     EXPECT_TRUE(at("%G-W%V", 0, 0, 0, 29, 11, 125, 1, 362) == "2026-W01");   // Mon 2025-12-29
     EXPECT_TRUE(at("%G-W%V", 0, 0, 0, 31, 11, 126, 4, 364) == "2026-W53");   // Thu 2026-12-31
     EXPECT_TRUE(at("%G-W%V", 0, 0, 0, 30, 11, 124, 1, 364) == "2025-W01");   // Mon 2024-12-30
+    // The UCRT ignores # on %g: Wednesday 2003-01-08 keeps both digits.
+    EXPECT_TRUE(at("%#g|%g|%#G", 0, 0, 0, 8, 0, 103, 3, 7) == "03|03|2003");
     // 1 January on each weekday: week 1 starts on the first Sunday / Monday.
     for (int wday = 0; wday < 7; ++wday)
     {
