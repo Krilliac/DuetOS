@@ -856,6 +856,12 @@ void TestArgumentsAndSelfName()
     CHECK_JS("function f(){var arguments; return arguments.length} f(1,2);", "2");
     CHECK_JS("function f(){function g(){return arguments.length} return g(1)} f(1,2,3);", "1");
     CHECK_JS("typeof arguments;", "undefined");
+    // Its class tag is Arguments, however it is asked for.
+    CHECK_JS("function f(){return Object.prototype.toString.call(arguments)} f(1);", "[object Arguments]");
+    CHECK_JS("function f(){return arguments.toString()} f(1,2);", "[object Arguments]");
+    CHECK_JS("function f(){return ''+arguments} f(1,2);", "[object Arguments]");
+    CHECK_JS("function f(){return String(arguments)+`,${arguments}`} f();", "[object Arguments],[object Arguments]");
+    CHECK_JS("function f(){return [arguments, 3].join(';')} f(1,2);", "[object Arguments];3");
 
     CHECK_JS("var f=function g(){return typeof g}; typeof g+','+f();", "undefined,function");
     CHECK_JS("var f=function g(g){return g}; f(2);", "2");
