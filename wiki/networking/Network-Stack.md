@@ -130,7 +130,8 @@ static boot is tested directly instead of being misreported as a DHCP failure.
 
 `DhcpStart` (shell `dhcp renew`, the network panel) replaces a transaction older
 than 2 seconds. It does not extend the old lease: the address still goes when its
-time is up. A NIC whose link comes up starts DHCP by itself.
+time is up. A NIC whose link comes up starts DHCP by itself, if its driver passes
+packets; a driver that only reports the link (Intel I2xx/I219) starts nothing.
 
 GAP: a new link always starts with DISCOVER; the client does not first ask for
 its last address (RFC 2131 INIT-REBOOT).

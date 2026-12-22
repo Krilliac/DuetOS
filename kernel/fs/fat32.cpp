@@ -900,6 +900,14 @@ bool Fat32VolumeIsReadOnly(const Volume* v)
     return v->read_only;
 }
 
+bool Fat32VolumeMountedReadOnly(const Volume* v)
+{
+    if (v == nullptr)
+        return false;
+    Fat32VolumeGuard guard(v);
+    return VolumeIsLiveLocked(v) && v->mounted_read_only;
+}
+
 u64 Fat32VolumeMountIncarnation(const Volume* v)
 {
     if (v == nullptr)

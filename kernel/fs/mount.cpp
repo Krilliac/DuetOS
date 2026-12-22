@@ -315,7 +315,7 @@ MountId VfsMountForeignFat32ReadOnly(const char* mount_point, u32 block_handle, 
         if (existing != nullptr &&
             fat32::Fat32VolumeMatchesIdentity(existing, block_handle, live_generation,
                                               fat32::Fat32VolumeMountIncarnation(existing)) &&
-            fat32::Fat32VolumeIsReadOnly(existing))
+            fat32::Fat32VolumeMountedReadOnly(existing)) // the slot the backend adopts
         {
             already_mounted_ro = true;
             break;

@@ -6,6 +6,7 @@
 #include "net/tcp_sack.h"
 #include "sched/sched.h"
 #include "sync/spinlock.h"
+#include "util/compiler.h"
 #include "util/types.h"
 
 /*
@@ -22,6 +23,19 @@ namespace duetos::net::tcp
 
 namespace internal
 {
+
+// Sequence-space arithmetic is modulo 2^32 (RFC 9293 3.4). Every sum or
+// difference of sequence numbers goes through these (or sits in a function
+// marked as a whole), so the integer sanitizer reports only real overflows.
+DUETOS_NO_SANITIZE_WRAP constexpr u32 SeqAdd(u32 seq, u32 len)
+{
+    return seq + len;
+}
+/// The number `len` before `seq`; also the bytes from `len` up to `seq`.
+DUETOS_NO_SANITIZE_WRAP constexpr u32 SeqSub(u32 seq, u32 len)
+{
+    return seq - len;
+}
 
 inline constexpr u8 kFlagFin = 0x01;
 inline constexpr u8 kFlagSyn = 0x02;

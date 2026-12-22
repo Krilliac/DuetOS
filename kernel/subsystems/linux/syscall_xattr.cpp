@@ -128,8 +128,8 @@ i64 StatusErrno(u32 status)
     }
 }
 
-// Copy in the attribute name and decide whether a program may use it.
-i64 CopyName(u64 user_name, Access access, XattrName* out)
+// Copy in the attribute name. Only copy errors are answered here.
+i64 CopyName(u64 user_name, XattrName* out)
 {
     if (user_name == 0)
         return kEFAULT;
@@ -141,13 +141,18 @@ i64 CopyName(u64 user_name, Access access, XattrName* out)
     out->len = 0;
     while (out->text[out->len] != '\0')
         ++out->len;
-    if (out->len == 0)
-        return kERANGE;
-    if (StartsWith(out->text, "trusted.") || StartsWith(out->text, "security."))
+    return out->len == 0 ? kERANGE : 0;
+}
+
+// May a program use this name? Asked after the file was found, so that errno
+// still tells a missing file or descriptor from a missing attribute.
+i64 NameVerdict(const XattrName& name, Access access)
+{
+    if (StartsWith(name.text, "trusted.") || StartsWith(name.text, "security."))
         return access == Access::Write ? kEPERM : kENODATA;
-    if (!StartsWith(out->text, kUserPrefix))
+    if (!StartsWith(name.text, kUserPrefix))
         return kEOPNOTSUPP;
-    return out->len == sizeof(kUserPrefix) - 1 ? kEINVAL : 0;
+    return name.len == sizeof(kUserPrefix) - 1 ? kEINVAL : 0;
 }
 
 // Find the file at canonical path `canon` and its DuetFS volume. Only a node
@@ -198,6 +203,16 @@ i64 ResolvePath(core::Process* p, u64 user_path, bool follow, XattrTarget* out)
     return ResolveCanonical(p, canon, out);
 }
 
+// Does the path the descriptor was opened by now lead to another disk in the
+// same block handle? Handle, node id and node generation can all match that
+// disk, so only the block generation tells.
+bool DiskWasReplaced(core::Process* p, const core::Process::LinuxFd& file)
+{
+    fs::VfsBackendTarget mapped{};
+    return fs::VfsMapPathForProcess(p, file.path, 256, &mapped) && mapped.backend == fs::VfsBackend::DuetFs &&
+           mapped.handle == file.vfs_volume && mapped.expected_block_generation != file.vfs_block_gen;
+}
+
 // The file behind a descriptor. DuetFS takes attributes by path, so the path
 // the file was opened by must still name the same incarnation of the node.
 // GAP: EOPNOTSUPP for a file that was renamed or unlinked since the open, and
@@ -221,6 +236,10 @@ i64 ResolveFd(core::Process* p, u64 fd, XattrTarget* out)
         rc = ResolveCanonical(p, file.path, out);
         if (rc == kENOENT)
             rc = 0;
+        // EIO, as read and write answer. Asked after the device was pinned: a
+        // disk swapped in between is refused here or by the pinned device.
+        if (rc == 0 && DiskWasReplaced(p, file))
+            rc = kEIO;
         if (rc == 0 && out->stored)
             out->stored = out->handle == file.vfs_volume && out->node_id == file.first_cluster &&
                           duet::DuetFsNodeGeneration(out->handle, out->node_id) == file.vfs_generation;
@@ -298,7 +317,7 @@ template <typename Resolve> i64 SetXattr(u64 user_name, u64 user_value, u64 size
     if ((flags & ~(kXattrCreate | kXattrReplace)) != 0)
         return kEINVAL;
     XattrName name;
-    const i64 name_rc = CopyName(user_name, Access::Write, &name);
+    const i64 name_rc = CopyName(user_name, &name);
     if (name_rc != 0)
         return name_rc;
     if (size > kXattrSizeMax)
@@ -315,6 +334,8 @@ template <typename Resolve> i64 SetXattr(u64 user_name, u64 user_value, u64 size
     if (rc == 0)
         rc = resolve(p, &target);
     if (rc == 0)
+        rc = NameVerdict(name, Access::Write);
+    if (rc == 0)
         rc = StoreValue(target, name, staged, size, flags);
     mm::KFree(staged);
     return rc;
@@ -326,11 +347,13 @@ template <typename Resolve> i64 GetXattr(u64 user_name, u64 user_value, u64 size
     if (!HasCap(p, Access::Read))
         return kEACCES;
     XattrName name;
-    const i64 name_rc = CopyName(user_name, Access::Read, &name);
+    const i64 name_rc = CopyName(user_name, &name);
     if (name_rc != 0)
         return name_rc;
     XattrTarget target{};
     if (const i64 rc = resolve(p, &target); rc != 0)
+        return rc;
+    if (const i64 rc = NameVerdict(name, Access::Read); rc != 0)
         return rc;
     if (const i64 rc = CheckTarget(target, Access::Read); rc != 0)
         return rc;
@@ -414,11 +437,13 @@ template <typename Resolve> i64 RemoveXattr(u64 user_name, Resolve resolve)
     if (!HasCap(p, Access::Write))
         return kEACCES;
     XattrName name;
-    const i64 name_rc = CopyName(user_name, Access::Write, &name);
+    const i64 name_rc = CopyName(user_name, &name);
     if (name_rc != 0)
         return name_rc;
     XattrTarget target{};
     if (const i64 rc = resolve(p, &target); rc != 0)
+        return rc;
+    if (const i64 rc = NameVerdict(name, Access::Write); rc != 0)
         return rc;
     if (const i64 rc = CheckTarget(target, Access::Write); rc != 0)
         return rc;

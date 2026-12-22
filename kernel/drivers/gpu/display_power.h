@@ -58,6 +58,10 @@ namespace duetos::drivers::gpu
 /// every transition, but it keeps the boot-log ordering tidy.
 void DpmsRegisterBackendHook();
 
+/// Panic path only (BsodRender): if DPMS holds the screen dark, wake every
+/// backend so the crash screen can be seen.
+void DisplayLightForPanic();
+
 /// Self-test: drive a quick On→Off→On cycle through the registered
 /// hook. Validates that the dispatcher commits its transitions and
 /// returns the bookkeeper to On so the boot-time state matches the

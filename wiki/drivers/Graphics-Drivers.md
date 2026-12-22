@@ -374,6 +374,14 @@ Device Developer Kit.
   answers the Bochs VBE ports too, for its VGA half, and
   `display_power.cpp` drives both; the Bochs path asks for the same
   repaint, so only the host test shows whether this one works.
+- **Busy domain.** A present that cannot get the drivers/gpu domain lock
+  within its budget is dropped with one WARN. The next present or
+  `Svga2Poll` sends the whole screen.
+- **Panic.** `BsodRender` calls `DisplayLightForPanic()` before it draws,
+  so a screen DPMS holds dark is woken on all three backends. A backend
+  whose lock another owner holds stays as it is. No tick runs after this,
+  so the SVGA II panic present waits, bounded, for one host refresh and
+  sends the whole screen again. Proven by the host test only.
 - **After a mode write** QEMU drops the updates it read before its first
   refresh. The driver sends the whole screen once more when the host has
   refreshed, from the next present or from `Svga2Poll` on the ui-ticker.

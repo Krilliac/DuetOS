@@ -20740,3 +20740,14 @@ Rejected:
 - Counting the mapping's use of the file in kernel32 only: the C runtimes and `NtClose` close with the system call. The file was gone at the write-back, and the entry of the closed handle stayed taken.
 - Sending `_close`, `fclose` and `NtClose` through a counted close in kernel32: it holds only until the next caller that does not know of it.
 - A kernel duplicate for `DuplicateHandle` too: a duplicate has its own file position, and on Windows the two handles share one. It needs a counted open-file object in the kernel first.
+
+## 2026-12-22: the panic path wakes a dark screen itself
+
+`BsodRender` calls `DisplayLightForPanic()`, which wakes each display backend on its own, then draws. While DPMS
+held a screen dark, the crash screen was drawn and never shown.
+
+Rejected:
+- `DpmsSetState(On)` from the panic path: it holds the drivers/gpu domain across the backend hook, and a panic
+  acquire refuses even its own owner, so every backend call would fail.
+- Switching the output on inside the SVGA II present hook: it covers one of three backends.
+- Forcing the domain lock in a panic: the owner may be a command half built on another, halted CPU.

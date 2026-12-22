@@ -137,6 +137,7 @@ struct FakeSvga
     std::vector<u8> dac = std::vector<u8>(768u, 0x3Fu);
     u32 dac_at = 0u;
     bool refuse_disable = false;
+    u32 refresh_in = 0u;            // the host refreshes its window at this ENABLE read
     bool forgets_on_enable = false; // the VGA half keeps the memory it was given
 
     u32 PitchBytes() const
@@ -236,6 +237,8 @@ struct FakeSvga
         case kId:
             return id;
         case kEnable:
+            if (refresh_in != 0u && --refresh_in == 0u)
+                Refresh();
             return enable;
         case kWidth:
             return stuck_width >= 0 ? static_cast<u32>(stuck_width) : width;
@@ -350,11 +353,16 @@ struct World
     u32 rebinds = 0u;
     u32 fail_rebinds = 0u; // the next N rebinds fail
     u32 drops = 0u;
+    bool vbe_present = false; // the other two backends, off unless a case asks
+    bool virtio_present = false;
+    u32 vbe_wakes = 0u;
+    u32 virtio_wakes = 0u;
     std::vector<Update> invalidated; // snapshot rects the next compose must blit
     std::vector<u32> port_ios;       // every port touched
 };
 
 World g_w;
+u32 g_svga_warns = 0u;
 
 void Reset()
 {
@@ -961,6 +969,105 @@ void TestDriverRestarts()
     EXPECT_TRUE(g_w.hook != nullptr);
 }
 
+// A present that cannot have the drivers/gpu domain within its budget is lost.
+// The compositor has already counted that damage as shown, so the driver must
+// send the whole screen as soon as it gets the domain again, idle or not.
+void TestBusyDomainDropIsRepaired()
+{
+    constexpr u64 kForeign = 0x5A5Au;
+    for (const bool idle : {true, false})
+    {
+        Reset();
+        Boot();
+        gpu::GpuDomainTestSetBudgetCap(1000000ull);
+        const u32 warns = g_svga_warns;
+        EXPECT_TRUE(gpu::GpuDomainLockForTest().TryAcquireNoRecurse(kForeign));
+        Present(10u, 20u, 30u, 40u);
+        Present(100u, 20u, 30u, 40u);
+        gpu::Svga2Poll();
+        EXPECT_TRUE(gpu::GpuDomainLockForTest().Release(kForeign));
+        gpu::GpuDomainTestSetBudgetCap(0u);
+        g_w.dev.Refresh();
+        EXPECT_TRUE(g_w.dev.updates.empty());
+        EXPECT_EQ(g_svga_warns, warns + 1u); // said once, not once per rectangle
+
+        if (idle)
+            gpu::Svga2Poll();
+        else
+            Present(500u, 500u, 5u, 5u);
+        g_w.dev.Refresh();
+        EXPECT_EQ(g_w.dev.updates.size(), size_t(1));
+        if (!g_w.dev.updates.empty())
+            EXPECT_TRUE((g_w.dev.updates[0] == Update{0u, 0u, 1280u, 800u}));
+
+        // Repaired once: nothing more is owed.
+        g_w.dev.updates.clear();
+        gpu::Svga2Poll();
+        Present(1u, 2u, 3u, 4u);
+        g_w.dev.Refresh();
+        EXPECT_EQ(g_w.dev.updates.size(), size_t(1));
+        if (!g_w.dev.updates.empty())
+            EXPECT_TRUE((g_w.dev.updates[0] == Update{1u, 2u, 3u, 4u}));
+    }
+}
+
+// A panic while DPMS holds the screen dark: what BsodRender draws must show.
+// The panic path lights every backend without the recursive domain lock, and
+// no ui-ticker runs afterwards to repair a dropped update.
+void TestPanicLightsADarkScreen()
+{
+    Reset();
+    Boot();
+    g_w.vbe_present = true;
+    g_w.virtio_present = true;
+
+    // A lit screen is left alone.
+    gpu::GpuDomainTestSetPanic(true);
+    gpu::DisplayLightForPanic();
+    EXPECT_TRUE(g_w.dev.writes.empty());
+    EXPECT_EQ(g_w.vbe_wakes + g_w.virtio_wakes, 0u);
+    gpu::GpuDomainTestSetPanic(false);
+
+    EXPECT_TRUE(gpu::DpmsSetState(gpu::DpmsState::Off));
+    g_w.dev.Refresh();
+    EXPECT_FALSE(g_w.dev.window_lit);
+
+    // Another owner holds the device: give up on it at once.
+    constexpr u64 kForeign = 0x5A5Au;
+    gpu::GpuDomainTestSetPanic(true);
+    EXPECT_TRUE(gpu::GpuDomainLockForTest().TryAcquireNoRecurse(kForeign));
+    gpu::DisplayLightForPanic();
+    EXPECT_TRUE(gpu::GpuDomainLockForTest().Release(kForeign));
+    EXPECT_EQ(g_w.dev.enable, 0u);
+    g_w.vbe_wakes = 0u; // these two stubs do not model the lock
+    g_w.virtio_wakes = 0u;
+
+    // The host refreshes while the driver waits for it.
+    g_w.dev.refresh_in = 5u;
+    gpu::DisplayLightForPanic();
+    EXPECT_EQ(g_w.dev.enable, 1u);
+    EXPECT_EQ(g_w.vbe_wakes, 1u);
+    EXPECT_EQ(g_w.virtio_wakes, 1u);
+    Present(0u, 0u, 1280u, 800u); // BsodRender's present
+    g_w.dev.Refresh();
+    EXPECT_TRUE(g_w.dev.window_lit);
+    gpu::GpuDomainTestSetPanic(false);
+
+    // A host that never refreshes does not hang the panic path.
+    Reset();
+    Boot();
+    EXPECT_TRUE(gpu::DpmsSetState(gpu::DpmsState::Off));
+    gpu::GpuDomainTestSetPanic(true);
+    gpu::DisplayLightForPanic();
+    Present(0u, 0u, 1280u, 800u);
+    Present(0u, 0u, 10u, 10u);
+    EXPECT_EQ(g_w.dev.enable, 1u);
+    gpu::GpuDomainTestSetPanic(false);
+    g_w.dev.Process();
+    EXPECT_FALSE(g_w.dev.updates.empty());
+    EXPECT_FALSE(g_w.dev.bad_command);
+}
+
 } // namespace
 
 // ---- Kernel services the linked TUs reference -------------------------------
@@ -977,7 +1084,11 @@ SerialLineGuard::~SerialLineGuard() {}
 
 namespace duetos::core
 {
-void Log(LogLevel, const char*, const char*, const char*, u32) {}
+void Log(LogLevel level, const char* subsystem, const char*, const char*, u32)
+{
+    if (level == LogLevel::Warn && std::string(subsystem) == "drivers/gpu/svga2")
+        ++g_svga_warns;
+}
 void LogWithValue(LogLevel, const char*, const char*, u64, const char*, u32) {}
 void LogWithString(LogLevel, const char*, const char*, const char*, const char*, const char*, u32) {}
 void InitcallAutoRegister(Phase, const char*, InitcallFn) {}
@@ -1147,11 +1258,14 @@ void Svga2HostOut32(u16 port, u32 value)
 void VbeSelfTest() {}
 VbeCaps VbeQuery()
 {
-    return VbeCaps{};
+    VbeCaps caps{};
+    caps.present = g_w.vbe_present;
+    return caps;
 }
-bool VbeSetEnabled(bool)
+bool VbeSetEnabled(bool enable)
 {
-    return false;
+    g_w.vbe_wakes += enable && g_w.vbe_present ? 1u : 0u;
+    return g_w.vbe_present;
 }
 
 VirtioGpuLayout VirtioGpuProbe(u8, u8, u8)
@@ -1187,6 +1301,7 @@ const VirtioScanoutInfo& VirtioGpuScanoutInfo()
 bool VirtioGpuScanoutSnapshot(VirtioScanoutInfo* out)
 {
     *out = VirtioScanoutInfo{};
+    out->ready = g_w.virtio_present;
     return true;
 }
 bool VirtioGpuFlushScanout(u32, u32, u32, u32)
@@ -1205,9 +1320,10 @@ bool VirtioGpuScanoutUncertain()
 {
     return false;
 }
-bool VirtioGpuSetScanoutEnabled(bool)
+bool VirtioGpuSetScanoutEnabled(bool enable)
 {
-    return false;
+    g_w.virtio_wakes += enable && g_w.virtio_present ? 1u : 0u;
+    return g_w.virtio_present;
 }
 bool VirtioGpuScanoutEnabled()
 {
@@ -1262,5 +1378,7 @@ int main()
     TestWakeSurvivesTheDroppedUpdate();
     TestWakeRepaintsLostMemory();
     TestDriverRestarts();
+    TestBusyDomainDropIsRepaired();
+    TestPanicLightsADarkScreen();
     return ::duetos_host_test::finish_main("svga2_display");
 }

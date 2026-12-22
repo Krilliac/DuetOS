@@ -82,6 +82,10 @@ constexpr u32 kFifoMaxBytes = 256 * 1024;
 // drains a full FIFO in a handful. Bounds a present under CompositorLock.
 constexpr u32 kDrainReads = 2000;
 
+// Panic only: register reads spent waiting for a refresh of the host's window.
+// Each is a port access, which makes this a fraction of a second or more.
+constexpr u32 kPanicSettleReads = 200000;
+
 struct Svga2State
 {
     u16 io_base;
@@ -303,13 +307,49 @@ void SettleAfterModeSet()
     g_svga.owe_full = true;
 }
 
+// In a panic no ui-ticker runs SettleAfterModeSet, so a mode write (the wake
+// by DisplayLightForPanic) would cost the crash screen its only update: wait
+// for the host to take what is queued, then send the screen again. Bounded;
+// waits once, whether or not the host answered. The caller holds the domain.
+void SettleInPanic()
+{
+    u32 pending = 0;
+    for (u32 i = 0; i < kPanicSettleReads && FifoPending(&pending) && pending != 0; ++i)
+        (void)ReadReg(kRegEnable);
+    g_svga.unsettled = false;
+    (void)QueueUpdate(0, 0, g_svga.width, g_svga.height);
+}
+
+// A present dropped because the domain was busy. Written without the domain,
+// so both live outside g_svga and are accessed atomically. The compositor has
+// counted that damage as shown: the next holder sends the whole screen.
+constinit bool g_present_lost = false;
+constinit bool g_present_busy_logged = false;
+
+// Turn a lost present into an owed full update. The caller holds the domain.
+bool TakeLostPresent()
+{
+    if (!__atomic_exchange_n(&g_present_lost, false, __ATOMIC_ACQ_REL))
+        return false;
+    __atomic_store_n(&g_present_busy_logged, false, __ATOMIC_RELEASE);
+    g_svga.owe_full = true;
+    return true;
+}
+
 // Present hook: runs once per damage rectangle under CompositorLock.
 void PresentHook(const ::duetos::drivers::video::DamageRect& damage)
 {
     if (!damage.valid)
         return;
     GpuDomainScope domain;
-    if (!domain.Held() || !Svga2Ready())
+    if (!domain.Held())
+    {
+        __atomic_store_n(&g_present_lost, true, __ATOMIC_RELEASE);
+        if (!GpuDomainInPanic() && !__atomic_exchange_n(&g_present_busy_logged, true, __ATOMIC_ACQ_REL))
+            KLOG_WARN("drivers/gpu/svga2", "present dropped: GPU domain busy past budget; full redraw queued");
+        return;
+    }
+    if (!Svga2Ready())
         return;
     if (!g_svga.enabled)
     {
@@ -319,9 +359,12 @@ void PresentHook(const ::duetos::drivers::video::DamageRect& damage)
     if (damage.x >= g_svga.width || damage.y >= g_svga.height || damage.w == 0 || damage.h == 0)
         return;
     SettleAfterModeSet();
+    (void)TakeLostPresent();
     const u32 room_w = g_svga.width - damage.x;
     const u32 room_h = g_svga.height - damage.y;
     (void)QueueUpdate(damage.x, damage.y, damage.w < room_w ? damage.w : room_w, damage.h < room_h ? damage.h : room_h);
+    if (g_svga.unsettled && GpuDomainInPanic())
+        SettleInPanic();
 }
 
 // ---- Mode setting -----------------------------------------------------
@@ -708,6 +751,9 @@ bool Svga2Poll()
         if (!g_svga.unsettled || !g_svga.probe_queued)
             (void)QueueUpdate(0, 0, g_svga.width, g_svga.height);
     }
+    // An idle desktop presents nothing more, so the tick repairs a lost frame.
+    if (TakeLostPresent())
+        (void)QueueUpdate(0, 0, g_svga.width, g_svga.height);
     if (!g_svga.repaint)
         return false;
     // The VGA half owned the memory while the screen was dark. A compose
