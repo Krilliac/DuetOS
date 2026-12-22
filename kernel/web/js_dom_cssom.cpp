@@ -209,7 +209,7 @@ bool StyleWrite(DomCtx& ctx, Node* el, const char* name, u32 nameLen, const char
 }
 
 // The declared value of `name` (kebab-case) as a JS string; "" when absent.
-JsValue StyleRead(Interp& I, const Node* el, const char* name, u32 nameLen)
+Result<JsValue> StyleRead(Interp& I, const Node* el, const char* name, u32 nameLen)
 {
     const char* cur = el->GetAttr("style");
     if (cur)
@@ -288,7 +288,7 @@ Result<JsValue> MStyleRemoveProperty(Interp& I, const JsValue& recv, const JsVal
     if (!nb)
         return IllegalInvocation(I);
     JS_TRY_ASSIGN(js::JsString * name, ArgStr(I, args, argc, 0));
-    const JsValue old = StyleRead(I, nb->node, name->data, name->len);
+    JS_TRY_ASSIGN(const JsValue old, StyleRead(I, nb->node, name->data, name->len));
     if (!StyleWrite(*nb->ctx, nb->node, name->data, name->len, "", 0))
         return Err{ErrorCode::OutOfMemory};
     return old;
@@ -612,7 +612,7 @@ u32 PutDec(char* buf, u32 n, u32 v)
     return n;
 }
 
-JsValue ColorString(Interp& I, const Color& c)
+Result<JsValue> ColorString(Interp& I, const Color& c)
 {
     char buf[40];
     u32 n = 0;
@@ -636,7 +636,7 @@ JsValue ColorString(Interp& I, const Color& c)
     return js::MakeStrVal(I.arena, buf, n);
 }
 
-JsValue PxString(Interp& I, i64 v)
+Result<JsValue> PxString(Interp& I, i64 v)
 {
     char buf[24];
     u32 n = 0;
