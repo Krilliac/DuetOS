@@ -155,9 +155,10 @@ starts with the first stream and is joined when the last one goes. Every
 10 ms it asks the kernel how much of the process's sound is still queued
 (`SYS_AUDIO_DEVICE_INFO` op 10: 1 + frames, 0 without an active output),
 mixes 10 ms blocks until 50 ms (2400 frames) are queued, keeps what a short
-write did not take, and reports what has been heard. A missing device, or
-one whose DMA stands still for 250 ms, drops the sound at the speed of the
-clock, so a program that waits for "buffer done" goes on.
+write did not take, and reports what has been heard. A missing device, one
+whose DMA stands still for 250 ms, or one that takes no frame for that long
+(HDMI reported active without an open stream) drops the sound at the speed of
+the clock, so a program that waits for "buffer done" goes on.
 
 - A stream's resampler keeps its phase and last frame between blocks
   (`duet_audio_stream_mix`), so 44.1 kHz sound is continuous.
