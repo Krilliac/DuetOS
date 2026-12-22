@@ -66,6 +66,7 @@
 #include "drivers/video/aero_start_menu.h"
 #include "drivers/video/alt_tab_hud.h"
 #include "drivers/video/calendar.h"
+#include "drivers/video/console.h"
 #include "drivers/video/cursor.h"
 #include "drivers/video/desktop_icons.h"
 #include "drivers/video/dialog.h"
@@ -265,6 +266,9 @@ struct Fake
     std::vector<KeyMsg> key_msgs;
     u32 keys_past = 0;
     u32 interrupts = 0;
+    bool stdin_owner = false;
+    std::string stdin_line;
+    bool console_paints = false; // the desktop keeps the kernel console hidden
     u32 active = 1;     // WindowActive
     u32 gone = ~u32{0}; // a window that has closed
 
@@ -908,6 +912,21 @@ ControlCenterAction ControlCenterTakePendingAction()
     g.cc_pending = false;
     return act;
 }
+// widget.cpp: SetDisplayMode.
+bool ConsoleIsPaintEnabled()
+{
+    return g.console_paints;
+}
+void ConsoleSetPaintEnabled(bool enabled)
+{
+    g.console_paints = enabled;
+}
+namespace
+{
+DisplayMode g_display_mode = DisplayMode::Desktop;
+}
+#include "oio_set_display_mode.inc"
+
 // top_strip.cpp, over a shell style that has a strip or not.
 bool FramebufferAvailable()
 {
@@ -1352,6 +1371,16 @@ bool GuardPromptActive()
 namespace duetos::core
 {
 void DispatchMenuAction(u32, u32, u32) {}
+// The user's shell, when it has the console: usershell takes Ctrl+C as ETX.
+bool ProcessFeedStdinFocusChar(char c)
+{
+    if (g.stdin_owner)
+    {
+        g.stdin_line += c;
+    }
+    return g.stdin_owner;
+}
+void ShellInterrupt() {}
 void ShellInterruptLine()
 {
     ++g.interrupts;
@@ -3486,6 +3515,27 @@ void TestTextModeKeysAreTheConsoles()
     EXPECT_TRUE(g.interrupts == 1 && g.key_msgs.empty() && g.keys_past == 0);
     Tap(kKeyEnter);
     EXPECT_TRUE(g.key_msgs.empty() && g.keys_past == 1);
+    // The user's shell has the console: Ctrl+C is for the line typed there.
+    TableReset();
+    g.tty = true;
+    g.stdin_owner = true;
+    Tap('c', kCtrl);
+    EXPECT_TRUE(g.interrupts == 0 && g.stdin_line == "\x03");
+}
+
+// Text mode shows the console, also when the desktop keeps it hidden.
+void TestTextModePaintsTheConsole()
+{
+    for (const bool on_desktop : {false, true})
+    {
+        g.console_paints = on_desktop;
+        video::SetDisplayMode(video::DisplayMode::Tty);
+        EXPECT_TRUE(g.console_paints);
+        video::SetDisplayMode(video::DisplayMode::Tty); // chosen again from a menu
+        EXPECT_TRUE(g.console_paints);
+        video::SetDisplayMode(video::DisplayMode::Desktop);
+        EXPECT_EQ(g.console_paints, on_desktop);
+    }
 }
 
 // The theme changes to one without a top strip while its drop-down is open:
@@ -3614,6 +3664,7 @@ int main()
     TestAProgramPopupNeedsAFreeDesktop();
     TestAKeyIsReleasedWhereItWasPressed();
     TestTextModeKeysAreTheConsoles();
+    TestTextModePaintsTheConsole();
     TestTheDropDownGoesWithTheStrip();
     TestTheFlyoutsAnswerOnEveryTheme();
     return ::duetos_host_test::finish_main("overlay_input_order");

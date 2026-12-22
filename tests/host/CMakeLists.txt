@@ -12208,6 +12208,7 @@ fuvm_extract_span(overlay_input_order core/boot_tasks.cpp
     "        // App-routed keystrokes. When the active window is an" oio_key_to_window)
 host_kernel_function_optional(overlay_input_order core/boot_tasks.cpp "void PostKeyUpLocked" oio_key_up)
 host_kernel_function_optional(overlay_input_order core/boot_tasks.cpp "void LetGoWindowKeysLocked" oio_keys_let_go)
+host_kernel_function(overlay_input_order drivers/video/widget.cpp "void SetDisplayMode" oio_set_display_mode)
 # The top strip's drop-down is open only while it is on the screen (rv4-1): the strip's own predicate and press.
 host_kernel_function(overlay_input_order drivers/video/top_strip.cpp "TopStripLayout CurrentTopLayout" oio_strip_layout)
 host_kernel_function(overlay_input_order drivers/video/top_strip.cpp "bool TopStripIsMenuOpen" oio_strip_is_open)
