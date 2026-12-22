@@ -2386,6 +2386,11 @@ void TestTheOnScreenKeyboardTypesIntoAnInputBox()
     EXPECT_TRUE(Key('o', false, true));
     EXPECT_TRUE(g.osk_visible);
     EXPECT_TRUE(std::string(video::g_state.input_buf) == "A");
+    // Ctrl+Alt+K goes on to the lock, which an open box must not prevent; the
+    // chord beside it does not.
+    EXPECT_FALSE(Key('k', false, true));
+    EXPECT_TRUE(Key('l', false, true));
+    EXPECT_TRUE(std::string(video::g_state.input_buf) == "A");
     // ... and a tap on a key types into the box.
     g.osk_types = true;
     Packet(400, 600, 1);
