@@ -336,6 +336,29 @@ void TestOneProcessCannotExhaustThePool()
     ReleaseAll(hog, hogged);
 }
 
+// The refusal names its reason: the process's own cap (EMFILE) or a full
+// pool (ENFILE).
+void TestRefusalReason()
+{
+    std::array<i32, kSocketPoolCap> first{};
+    std::array<i32, kSocketPoolCap> second{};
+    const u32 n1 = FillFor(kPidA, first);
+    CHECK(SocketAllocForOwner(kSocketDomainInet, kSocketTypeStream, kPidA) == kSocketAllocOwnerLimit);
+    i32 a = -1;
+    i32 b = -1;
+    i32 why = 0;
+    CHECK(!SocketPairUnix(kSocketTypeDgram, &a, &b, kPidA, &why));
+    CHECK(why == kSocketAllocOwnerLimit);
+    const u32 n2 = FillFor(kPidB, second); // stops at the kernel reserve
+    CHECK(n2 < kSocketPerOwnerCap);
+    CHECK(SocketAllocForOwner(kSocketDomainInet, kSocketTypeStream, kPidB) == kSocketAllocFailed);
+    why = 0;
+    CHECK(!SocketPairUnix(kSocketTypeDgram, &a, &b, 3003, &why));
+    CHECK(why == kSocketAllocFailed);
+    ReleaseAll(first, n1);
+    ReleaseAll(second, n2);
+}
+
 // Several processes together still leave the kernel a reserve.
 void TestKernelReserveSurvivesSeveralProcesses()
 {
@@ -660,6 +683,7 @@ int main()
     TestLoopbackChildrenAreCharged(Loop::V6);
     TestLoopbackChildrenAreCharged(Loop::Unix);
     TestSocketPairIsCharged();
+    TestRefusalReason();
     TestDnsReceiptIsolation();
     if (g_failures != 0)
     {

@@ -73,6 +73,9 @@ inline constexpr u32 kSocketPoolCap = 256;
 // share between them - revisit with per-job resource limits.
 inline constexpr u32 kSocketPerOwnerCap = 128;
 inline constexpr u32 kSocketKernelReserve = 32;
+// Failure values of SocketAllocForOwner (EMFILE / ENFILE in the Linux ABI).
+inline constexpr i32 kSocketAllocFailed = -1;     // pool or reserve exhausted, bad arguments, OOM
+inline constexpr i32 kSocketAllocOwnerLimit = -2; // the owner holds kSocketPerOwnerCap slots
 inline constexpr u32 kSocketUdpRxQueueCap = 8;      // per-socket RX queue depth
 inline constexpr u32 kSocketDgramPayloadCap = 1500; // standard MTU
 
@@ -373,7 +376,7 @@ SocketRef SocketFindUnixBoundRef(const char* path, u32 path_len, u16 type);
 
 /// Create a connected AF_UNIX socketpair (SOCK_STREAM or SOCK_DGRAM).
 /// Both ends are charged to `owner` (see SocketAllocForOwner).
-bool SocketPairUnix(u16 type, i32* out_a, i32* out_b, u64 owner = 0);
+bool SocketPairUnix(u16 type, i32* out_a, i32* out_b, u64 owner = 0, i32* out_error = nullptr);
 
 /// Bind / connect / send on AF_UNIX sockets.
 bool SocketBindUnix(u32 idx, const char* path, u32 path_len);

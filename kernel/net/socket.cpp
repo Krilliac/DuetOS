@@ -2781,8 +2781,9 @@ SocketRef SocketFindUnixBoundRef(const char* path, u32 path_len, u16 type)
     return SocketRef{found, s.generation};
 }
 
-bool SocketPairUnix(u16 type, i32* out_a, i32* out_b, u64 owner)
+bool SocketPairUnix(u16 type, i32* out_a, i32* out_b, u64 owner, i32* out_error)
 {
+    (void)out_error;
     if (out_a == nullptr || out_b == nullptr)
         return false;
     if (type != kSocketTypeStream && type != kSocketTypeDgram)
