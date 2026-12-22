@@ -107,6 +107,32 @@ or a driver-supplied address occupies a lower slot than the static wired link.
 The forced live network smoke uses the same active-route selector, so a valid
 static boot is tested directly instead of being misreported as a DHCP failure.
 
+### DHCP over time
+
+`DhcpTick` runs from `NetHealthPoll`, once a second, for every bound interface
+(USB adapters included). It follows RFC 2131:
+
+- DISCOVER and REQUEST are repeated after about 4, 8, 16, 32 and then every 64
+  seconds, each time moved by up to one second. The transaction ID stays.
+- A REQUEST without an answer three times (28 s), or a NAK, starts over with a
+  new DISCOVER, so a host that offers an address and then stays silent does not
+  block the real server.
+- At half of the lease (or option 58) the client asks its server by unicast to
+  renew. At 7/8 (or option 59) it asks every server. When the lease runs out, or
+  the server refuses the renewal, the address, gateway and DNS server are taken
+  off the interface and the search starts again.
+- Time asleep in S3 counts towards all of this: `DhcpNowTicks` is the tick count
+  plus `BoottimeOffsetNs()`. An address whose lease ran out while the machine
+  slept goes at the first poll after the resume.
+- DHCP never enters a tunnel, the unicast renewal included.
+
+`DhcpStart` (shell `dhcp renew`, the network panel) replaces a transaction older
+than 2 seconds. It does not extend the old lease: the address still goes when its
+time is up. A NIC whose link comes up starts DHCP by itself.
+
+GAP: a new link always starts with DISCOVER; the client does not first ask for
+its last address (RFC 2131 INIT-REBOOT).
+
 ## Native Socket ABI (`SYS_SOCKET_OP`)
 
 `SYS_SOCKET_OP = 153` is the native ABI front-end into the stack — a
@@ -419,9 +445,10 @@ See [Shell Commands](../reference/Shell-Commands.md) for the full list.
   same fail-closed exact-result contract as DNS.
 - **DHCP** accepts replies only on UDP 67→68 with Ethernet BOOTP type/length,
   the exact bound client MAC, transaction ID, interface generation, and a
-  nonzero option-54 server identifier. This v0 client implements SELECTING:
-  ACK is accepted only after REQUEST and must repeat the chosen OFFER's server
-  identifier and `yiaddr`; an unsolicited or cross-offer ACK is dropped.
+  nonzero option-54 server identifier. An ACK is accepted only after REQUEST and
+  must repeat the chosen OFFER's server identifier and `yiaddr`; an unsolicited
+  or cross-offer ACK is dropped. A NAK counts only from the server that was
+  asked, or from any server while rebinding.
 
 ## Operator Surface
 

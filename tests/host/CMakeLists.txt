@@ -12389,3 +12389,6 @@ host_kernel_function(aml_namespace_ready acpi/aml.cpp "bool AmlNamespaceReady" a
 if(NOT MSVC)
     add_tcp_wire_test(tcp_peer_state)
 endif()
+
+# Lane d-nic: the wired NIC drivers' send and receive paths over fake rings.
+include("${CMAKE_CURRENT_SOURCE_DIR}/nic_driver_paths.cmake")

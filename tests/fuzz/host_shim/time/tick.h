@@ -4,6 +4,12 @@
 
 namespace duetos::time
 {
+// Time spent in S3 (time/timekeeper.h). TickCount() stands still meanwhile.
+inline u64 g_host_sleep_ns = 0;
+inline u64 BoottimeOffsetNs()
+{
+    return g_host_sleep_ns;
+}
 inline constexpr u64 kTickHz = 100;
 // A host test that needs time to pass defines DUETOS_HOST_TICKS_EXTERNAL and
 // supplies TickCount.

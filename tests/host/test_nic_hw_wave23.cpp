@@ -113,10 +113,11 @@ void TestIntelWiredMatrix()
         EXPECT_FALSE(IntelE1000BringUpEligible(did));
     }
 
-    // Functional e1000 QEMU profiles remain strictly 0x100E and 0x10D3, disjoint from intel_wired.
+    // Functional e1000 QEMU profiles remain strictly 0x100E, 0x100F and 0x10D3, disjoint from intel_wired.
     EXPECT_EQ(IntelE1000BringUpProfileFromDeviceId(0x100E), IntelE1000BringUpProfile::Legacy82540Emulated);
     EXPECT_EQ(IntelE1000BringUpProfileFromDeviceId(0x10D3), IntelE1000BringUpProfile::E1000e82574Emulated);
     EXPECT_FALSE(IntelWiredExtendedProbeEligible(0x100E));
+    EXPECT_FALSE(IntelWiredExtendedProbeEligible(0x100F));
     EXPECT_FALSE(IntelWiredExtendedProbeEligible(0x10D3));
 
     for (u32 did = 0; did <= 0xFFFFu; ++did)
@@ -124,7 +125,7 @@ void TestIntelWiredMatrix()
         const u16 id = static_cast<u16>(did);
         const bool e1000_emulated = IntelE1000BringUpEligible(id);
         const bool extended = IntelWiredExtendedProbeEligible(id);
-        EXPECT_EQ(e1000_emulated, id == 0x100E || id == 0x10D3);
+        EXPECT_EQ(e1000_emulated, id == 0x100E || id == 0x100F || id == 0x10D3);
         EXPECT_FALSE(e1000_emulated && extended);
         if (extended)
         {

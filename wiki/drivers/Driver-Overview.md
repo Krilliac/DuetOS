@@ -23,7 +23,7 @@ directly.
 | VirtIO | `kernel/drivers/virtio/` | Shared transport + virtio-rng, blk, net, console, balloon, input, scsi and vsock (scsi and vsock attach but have no block-layer or socket consumer yet) |
 | Storage | `kernel/drivers/storage/` | NVMe, AHCI, RAID, SDHCI (`sdhci_blk`; PCI 08h/05h binding in `sdhci_pci`) |
 | USB | `kernel/drivers/usb/` | xHCI host + HID/MSC/CDC-ECM/RNDIS/UAC/BTUSB. UVC, Printer and the USB4 Connection Manager (`usb4_pci` NHI) are protocol code and self-tests only; no real device is driven yet |
-| Network | `kernel/drivers/net/` | Intel e1000/e1000e (only `8086:100E` and `8086:10D3`), Realtek RTL8125/RTL8126, AMD PCnet (wired; virtio-net is in `virtio/`). Intel I219/igb/igc are detected but carry no traffic. PCI Wi-Fi (mt76 / iwlwifi / rtl88xx / bcm43xx) is inventory only; ath9k_htc (USB) is a firmware-upload shell |
+| Network | `kernel/drivers/net/` | Intel e1000/e1000e (only `8086:100E`, `8086:100F` and `8086:10D3`), Realtek RTL8125/RTL8126, AMD PCnet (wired; virtio-net is in `virtio/`). Intel I219/igb/igc are detected but carry no traffic. PCI Wi-Fi (mt76 / iwlwifi / rtl88xx / bcm43xx) is inventory only; ath9k_htc (USB) is a firmware-upload shell |
 | GPU | `kernel/drivers/gpu/` | virtio-gpu; Intel/AMD discovery + bring-up; NVIDIA discovery-only (GSP staging, no GPU register writes) |
 | Audio | `kernel/drivers/audio/` | Intel HDA |
 | Input | `kernel/drivers/input/` | PS/2 keyboard/mouse, HID keyboard/mouse/gamepad, IME. Precision Touchpad (`touchpad_hid`, `touchpad_ptp`) is protocol code and self-tests only; no real device is driven yet |

@@ -12,7 +12,7 @@ Several NIC paths feed the same kernel net stack today:
 
 | Driver | Path | Maturity |
 |--------|------|----------|
-| Intel e1000 / e1000e (wired) | `kernel/drivers/net/net.cpp` | v0 — packet-I/O profiles enabled only for QEMU identities `8086:100E` and `8086:10D3`; restart QEMU proof pending |
+| Intel e1000 / e1000e (wired) | `kernel/drivers/net/net.cpp` | v0 — packet-I/O profiles enabled only for QEMU identities `8086:100E`, `8086:100F` and `8086:10D3`; restart QEMU proof pending |
 | Realtek RTL8125 / Killer E3000 / RTL8126 (wired) | `kernel/drivers/net/rtl8125.cpp` | v0 — vendor `10EC`, any board-vendor subsystem ID and revision; polled rings; not yet proven on real silicon |
 | Intel I219 / I210 / I350 / I225 / I226 (wired) | `kernel/drivers/net/intel_wired.cpp` | detection, MAC and link status only; no TX/RX, so no networking |
 | AMD PCnet (wired) | `kernel/drivers/net/pcnet.cpp` | v0 — exact `1022:2000` profile with restart-safe polled packet I/O; QEMU runtime proof pending |
@@ -24,8 +24,9 @@ Several NIC paths feed the same kernel net stack today:
 
 The e1000 classifier recognizes exact classic/e1000e inventory families, but
 full register bring-up is deliberately narrower: `8086:100E` (QEMU
-`-device e1000`) and `8086:10D3` (QEMU `-device e1000e`) are the only enabled
-functional profiles. Other family members remain inventory-only until their
+`-device e1000`), `8086:100F` (QEMU `-device e1000-82545em`, driven exactly like
+`100E`) and `8086:10D3` (QEMU `-device e1000e`) are the only enabled functional
+profiles. Other family members remain inventory-only until their
 reset, media, PHY, interrupt, and DMA contracts are verified. AMD PCnet's exact
 `1022:2000` profile now uses the same generation-owned stack binding,
 operation gate, worker join, DMA-synchronization, and bus-master shutdown proof
@@ -61,12 +62,24 @@ The worker is polled and uses the generation-owned `NetInterfaceBinding`,
 with descriptor ownership, frame-length, and ring-address bounds checks.
 Shutdown closes operations, retires and joins the worker, drains the binding,
 disables RX/TX and PCI bus mastering, restores the original safe PCI command,
-then frees DMA; failed proofs quarantine and retain the context. The
+then frees DMA; failed proofs quarantine and retain the context (for a card
+that was pulled see [Vanished cards](#vanished-cards)). The
 implementation intentionally performs no PHY, OCP, or firmware writes. Link
-state is reported only from the primary-sourced `PHYstatus` bit; no carrier
-means no DHCP claim. RTL8125A firmware/link-management behavior
-and live traffic are not yet proven on real silicon; the host contract test
-does not claim those gates.
+state is reported only from the primary-sourced `PHYstatus` bit. DHCP starts
+without a carrier too and repeats its request until a cable is there.
+RTL8125A firmware/link-management behavior and live traffic are not yet proven
+on real silicon; the host contract test does not claim those gates.
+
+The worker takes up to 64 descriptors per pass. When it used all of them it
+yields and goes on; otherwise it sleeps one tick.
+
+Sending rings the 16-bit doorbell at `0x90` with bit 0 (queue 0). Bring-up
+programs the DMA burst, descriptor fetch, interframe gap and multicast hash
+from `rtl8125_contract.h`, in the order and with the values of Linux v6.12
+`r8169_main.c`; for the revisions Linux does not list (8125BP, 8125D, unknown)
+the pause-slot bit stays off. Not done here, and possibly needed on real cards:
+Linux's MAC-OCP writes in `rtl_hw_start_8125`, among them the one that turns the
+newer transmit descriptor format off.
 
 Address policy remains outside the driver. RTL8125 publishes `0.0.0.0` like
 the other DHCP-capable adapters; `NetStackBindInterfaceOwned` may substitute a
@@ -88,7 +101,7 @@ properties, pinned by `tests/host/test_nic_ids.cpp` and
   LAN multicast to the stack, which has no multicast group-membership
   filter (GAP, see Design-Decisions "e1000 multicast (B35)").
 - **The e1000 family classifiers are explicit ID allow-lists**, not
-  ranges, while the functional gate contains only `100E` and `10D3`.
+  ranges, while the functional gate contains only `100E`, `100F` and `10D3`.
   Intel's igb (82575/I210/I350), igc (I225/I226), ixgbe
   (82598/82599/X540/X550) and i40e (X710) device IDs interleave with
   the e1000e ID space; those families use queue-based ring register
@@ -120,6 +133,11 @@ properties, pinned by `tests/host/test_nic_ids.cpp` and
   fragment/error/FCS bounds before injecting through its exact-generation
   `NetInterfaceBinding`; CSR0 runtime causes use explicit write-one-to-clear
   values and never echo control/status reads.
+- Both rings have 256 entries (one page of descriptors, 512 KiB of buffers
+  each). The worker takes up to 64 descriptors per pass, goes on at once when it
+  used all of them, and otherwise sleeps one tick.
+- The hash filter accepts every multicast group, like e1000's MPE and with the
+  same GAP: the stack has no group-membership filter.
 - Shutdown closes new operations, retires and joins the exact poll-worker
   generation, drains the stack receipt, proves STOP with RXON/TXON clear,
   disables bus mastering, restores the safe PCI command value, and only then
@@ -129,6 +147,23 @@ properties, pinned by `tests/host/test_nic_ids.cpp` and
   lease races, TX reclaim, CSR0 semantics, and teardown ordering. A focused
   QEMU `-device pcnet` restart smoke is still required before claiming runtime
   readiness on the emulator or physical Am79C97x hardware.
+
+## Vanished cards
+
+e1000, PCnet, RTL8125 and the Intel igb/igc scaffold mark a card as gone when
+its registers read as all ones. `NetShutdown` can still finish for such a card:
+
+- The poll worker stops touching the card but stays until it is asked to retire
+  (`DriverWorkerLeaseFinish`), because a lease that nobody retired cannot be
+  acknowledged.
+- "Stopped" and "bus master off" cannot be read back from an empty slot.
+  `PciFunctionAbsent` (`nic_absent.h`) replaces both proofs: the vendor/device id
+  reads as ones four times in a row. Then the rings are freed and `drivers/net`
+  can start again.
+- Dead registers with a live id are not enough: the function may still write to
+  memory, so the driver must show bus mastering off or stays quarantined.
+
+virtio-net does not use this: it keeps its DMA memory after an `0xFF` status.
 
 ## USB Network (CDC-ECM + RNDIS)
 
@@ -201,7 +236,7 @@ through a hover-preview popup.
 
 ## Wave 23 Commodity Wired NIC Expansion (`intel_wired`, `rtl8125`)
 
-- **Intel Wired Controllers (`kernel/drivers/net/intel_wired.{h,cpp}`):** Adds controller classification and MMIO bring-up/quiesce/health-poll paths for `I219` (Modern PCH I219-LM/V), `igb` (82575/82576/82580/I350/I210/I211), and `igc` (I220/I221/I225/I226 2.5GbE) distinct from the two QEMU-emulated `e1000` profiles in `net.cpp`, plus expanded PCI ID classification in `nic_ids.h` and `rtl8125.{h,cpp}` depth (`test_nic_hw_wave23`). For the Intel parts this is detection, MAC and link status only: `driver_online` stays false and Bus Master stays off, so they send and receive nothing on any hardware. RTL8125/RTL8126 traffic on physical silicon is not yet proven.
+- **Intel Wired Controllers (`kernel/drivers/net/intel_wired.{h,cpp}`):** Adds controller classification and MMIO bring-up/quiesce/health-poll paths for `I219` (Modern PCH I219-LM/V), `igb` (82575/82576/82580/I350/I210/I211), and `igc` (I220/I221/I225/I226 2.5GbE) distinct from the QEMU-emulated `e1000` profiles in `net.cpp`, plus expanded PCI ID classification in `nic_ids.h` and `rtl8125.{h,cpp}` depth (`test_nic_hw_wave23`). For the Intel parts this is detection, MAC and link status only: `driver_online` stays false and Bus Master stays off, so they send and receive nothing on any hardware. RTL8125/RTL8126 traffic on physical silicon is not yet proven.
 
 ## Related Pages
 

@@ -29,7 +29,7 @@ GRUB + Multiboot2 kernel handoff.
 | Class | DuetOS has | DuetOS does NOT have |
 |---|---|---|
 | Storage | **AHCI/SATA**, **NVMe** | LSI Logic SCSI, VMware PVSCSI, virtio-blk-as-boot |
-| NIC | Intel **82540EM** (8086:100E) and **82574L** (8086:10D3), AMD **PCnet** (1022:2000), modern **virtio-net** (1AF4:1041), Realtek **RTL8125** (exact tested profile) | vmxnet3, transitional virtio-net (1AF4:1000), 82545EM and other Intel parts (inventory only) |
+| NIC | Intel **82540EM** (8086:100E), **82545EM** (8086:100F) and **82574L** (8086:10D3), AMD **PCnet** (1022:2000), modern **virtio-net** (1AF4:1041), Realtek **RTL8125** (exact tested profile) | vmxnet3, transitional virtio-net (1AF4:1000), other Intel parts (inventory only) |
 | USB | **xHCI** + USB HID; **PS/2** kbd/mouse | EHCI/UHCI-only setups |
 | Display | **UEFI GOP** linear FB on UEFI; Bochs VBE on BIOS; Intel/AMD/NVIDIA (real HW) | accelerated VMware SVGA-II / VBox VBVA (classified `tier3-vm`, software FB only) |
 | Firmware | **UEFI or BIOS**, both through GRUB + Multiboot2; UEFI is the preferred VM profile | direct `BOOTX64.EFI` kernel handoff (experimental, not a CI gate) |
@@ -68,7 +68,8 @@ header). Required settings:
 `VBoxManage modifyvm <vm> --firmware efi --nic1 nat
 --nictype1 82540EM --storagectl "SATA" --add sata
 --uartmode1 file <path>`; attach the ISO to the SATA controller.
-82540EM is the e1000 the driver matches; do not pick 82545EM.
+82540EM and 82545EM are the two e1000 choices the driver binds; other Intel
+adapter types are listed but get no packet I/O.
 
 ### Bare metal
 
