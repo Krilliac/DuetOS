@@ -7,6 +7,7 @@
 #include "drivers/video/chrome_text_layout.h"
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/notify.h"
+#include "drivers/video/quick_launcher_ink.h"
 #include "drivers/video/theme.h"
 #include "security/auth.h"
 
@@ -359,25 +360,34 @@ void DesktopIconsPaint()
         }
 
         // 8x8 text: ChromeTextDraw would stamp an opaque cell behind every
-        // glyph, and a bar under each name read as four selected icons. The
-        // name stands on the wallpaper with a one-pixel shadow instead; only
-        // the hovered icon gets a bar, in the accent with the on-accent ink.
-        // Bold is a second pass one pixel to the right, which widens every
-        // stem without a second background.
-        u32 label_ink = label_fg;
+        // glyph, and a bar under each name read as four selected icons. Only
+        // the hovered icon gets a bar: the accent, 12 px high (the 8 px text
+        // plus 4) with 4 px at each end, and the on-accent ink.
         if (static_cast<int>(i) == g_hover)
         {
-            FramebufferFillRect(lx - 2u, ly - 1u, lw + 5u, 10u, accent);
-            label_ink = (Rec601Luma(accent) > 140u) ? 0x000B0E13u : kWhite;
+            FramebufferFillRect(lx - 4u, ly - 2u, lw + 8u, 12u, accent);
+            FramebufferDrawStringTransparent(lx, ly, label, QuickInkOnAccent(accent));
+            continue;
         }
-        else
+
+        // Every other name stands on the wallpaper inside a one-pixel
+        // outline of the opposite pole, on all eight neighbours: the
+        // wallpaper paints its own colours over desktop_bg, and white on
+        // Duet Classic's teal was 3.97:1 with a shadow on two sides only.
+        // The ink is one pass; a second pass one pixel right closed the
+        // counters of M and n.
+        const u32 outline = light ? kWhite : 0x00000000u;
+        for (u32 dy = 0; dy < 3u; ++dy)
         {
-            const u32 shadow = light ? kWhite : 0x00000000u;
-            FramebufferDrawStringTransparent(lx + 1u, ly + 1u, label, shadow);
-            FramebufferDrawStringTransparent(lx + 2u, ly + 1u, label, shadow);
+            for (u32 dx = 0; dx < 3u; ++dx)
+            {
+                if (dx != 1u || dy != 1u)
+                {
+                    FramebufferDrawStringTransparent(lx + dx - 1u, ly + dy - 1u, label, outline);
+                }
+            }
         }
-        FramebufferDrawStringTransparent(lx, ly, label, label_ink);
-        FramebufferDrawStringTransparent(lx + 1u, ly, label, label_ink);
+        FramebufferDrawStringTransparent(lx, ly, label, label_fg);
     }
 }
 
