@@ -396,11 +396,19 @@ void TestHaltedEndpointClearFeatureFails()
     PostEvent(kTrbTypeCmdCompletion, PhysOf(&g_cmd[2]), kCompletionCodeSuccess << 24, kSlot);
     // EP0 CLEAR_FEATURE returns Stall Error (cc=6).
     PostEvent(kTrbTypeTransferEvent, PhysOf(&g_ep0[1]), 6u << 24);
+    // The refused CLEAR_FEATURE halts EP0, which is then recovered as well.
+    PostEvent(kTrbTypeCmdCompletion, PhysOf(&g_cmd[3]), epr::kCcContextStateError << 24, kSlot);
+    PostEvent(kTrbTypeCmdCompletion, PhysOf(&g_cmd[4]), kCompletionCodeSuccess << 24, kSlot);
+    PostEvent(kTrbTypeCmdCompletion, PhysOf(&g_cmd[5]), kCompletionCodeSuccess << 24, kSlot);
     XhciEndpointRecoverResult r{};
     EXPECT_TRUE(XhciEndpointRecover(kSlot, kOutEp, failed, &r));
     EXPECT_TRUE(r.was_halted);
     EXPECT_FALSE(r.device_halt_cleared);
     EXPECT_EQ(r.failed_stage, 0u);
+    EXPECT_EQ(CmdType(g_cmd[4]), epr::kTrbTypeResetEndpoint);
+    EXPECT_EQ(CmdType(g_cmd[5]), epr::kTrbTypeSetTrDequeue);
+    EXPECT_EQ((g_cmd[5].control >> 16) & 0x1Fu, 1u);
+    EXPECT_FALSE(g_devices[0].ep0_recover_pending);
     g_devices[0] = {};
 }
 

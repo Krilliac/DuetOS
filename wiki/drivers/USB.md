@@ -149,6 +149,18 @@
   escalation. Boot self-test `[xhci-eprecover-selftest]`; host test
   `test_xhci_ep_recover` (real ring / event / xfer / control TUs over a
   fake command and event ring).
+- **Control transfers (`xhci_control.cpp`) leave EP0 usable.**
+  `WaitControlTd` ends when the Status Stage completes, when an earlier stage
+  fails (the controller then names that stage's TRB and halts EP0), or at once
+  when the device is gone, so a detach is not held up by the caller's
+  device-operation pin. After a failed or unanswered transfer `Ep0Recover` runs
+  the same Stop / Reset Endpoint / Set TR Dequeue sequence on DCI 1 before the
+  call returns. A failed recovery is kept in `ep0_recover_pending`, and the next
+  transfer retries it before it queues anything. While a device is being
+  enumerated `Ep0GivenUp` stops asking it after 3 unanswered transfers, or 1 for
+  a hub, because every one costs a full busy-wait with the xHCI life lock held;
+  refused requests do not count. GAP: no `CLEAR_TT_BUFFER` for a full- or
+  low-speed device behind a high-speed hub. Host test: `test_xhci_ep0_robust`.
 - **Configuring an endpoint needs the input context
   (`InputContextScope`, `xhci_xfer.cpp`).** Every device has one input-context
   page. The bulk, interrupt-IN, interrupt-OUT and isochronous configure calls

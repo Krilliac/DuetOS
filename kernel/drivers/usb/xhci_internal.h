@@ -592,7 +592,12 @@ struct DeviceState
     // a Halted endpoint whose SetTrDequeue or CLEAR_FEATURE(ENDPOINT_HALT)
     // failed, cleared only once CLEAR_FEATURE(ENDPOINT_HALT) succeeds.
     volatile u32 ep_halt_clear_pending_mask;
-    bool gone; // latched true on device/controller unplug
+    // EP0 recovery state, owned by whoever may run a control transfer
+    // (enumeration, later the Ep0Scope holder). `ep0_recover_pending`: a
+    // failed transfer's TD may still sit on the ring, see Ep0Recover.
+    bool ep0_recover_pending;
+    u32 ep0_timeouts; // transfers the device never answered
+    bool gone;        // latched true on device/controller unplug
     // Fields from ep0_in_use onward sit OUTSIDE the ZeroBytes prefix in
     // ResetDeviceState so teardown drains in-flight users and preserves
     // monotonic generations + locks without zeroing them mid-flight.
@@ -741,6 +746,43 @@ EventRouteResult EventRingPopRouted(Runtime& rt, EventClaimFn claim, void* ctx, 
 // Other events are routed through EventRingPopRouted. `out` captures
 // the matching TRB by value. Returns false on timeout / controller gone.
 bool WaitEvent(Runtime& rt, u64 expect_phys, u32 expect_type, Trb* out, u64 iters);
+
+// The TRBs of one control transfer. `data` is 0 without a data stage.
+struct ControlTd
+{
+    u64 setup;
+    u64 data;
+    u64 status;
+};
+
+enum class ControlWait : u8
+{
+    Completed, // see ControlTdResult::code
+    TimedOut,
+    Aborted, // the device or its controller is gone
+};
+
+struct ControlTdResult
+{
+    u32 code;          // completion code that ended the transfer
+    u32 data_residual; // bytes not transferred; valid with data_event
+    bool data_event;   // the data stage posted an event of its own (short packet)
+};
+
+// Wait for a control transfer to end: its Status Stage completed, or an earlier
+// stage failed (the controller then halts EP0, names the failing TRB and never
+// runs the Status Stage). Stops at once when `dev` is gone, because a detach
+// waits for the caller's device pin. The caller owns EP0. Busy-waits; task
+// context.
+ControlWait WaitControlTd(Runtime& rt, const DeviceState& dev, const ControlTd& td, u64 iters, ControlTdResult* out);
+
+// Take EP0 back from the controller after a failed or unanswered control
+// transfer: Stop / Reset Endpoint, then Set TR Dequeue past every queued TRB.
+// Without it a Halted EP0 ignores every later doorbell. A failure stays
+// recorded in ep0_recover_pending and the next transfer tries again first. The
+// device side needs nothing: the next SETUP clears a control-endpoint STALL
+// (USB 2.0 8.5.3.4). The caller owns EP0. Task context.
+bool Ep0Recover(Runtime& rt, DeviceState& dev);
 
 // WaitEvent specialised for command-completion events. 4M iter cap.
 bool WaitCmdCompletion(Runtime& rt, u64 expect_phys, u32* out_status, u8* out_slot_id);
@@ -982,6 +1024,18 @@ inline bool XhciIsDeviceGone(const DeviceState& dev)
 #else
     return __atomic_load_n(&dev.gone, __ATOMIC_ACQUIRE);
 #endif
+}
+
+inline constexpr u32 kEp0EnumTimeoutLimit = 3;
+
+// Enumeration runs in the hotplug / boot path with the xHCI life lock held, so
+// a device that stops answering may cost it only a few transfer timeouts; a
+// hub, which is asked about each of its ports, just one. Refused (STALLed)
+// requests do not count. After enumeration only the device's own class driver
+// waits, and there is no limit.
+inline bool Ep0GivenUp(const DeviceState& dev)
+{
+    return !dev.enumerated && dev.ep0_timeouts >= (dev.topology.is_hub ? 1u : kEp0EnumTimeoutLimit);
 }
 
 inline bool XhciIsEnumerated(const DeviceState& dev)

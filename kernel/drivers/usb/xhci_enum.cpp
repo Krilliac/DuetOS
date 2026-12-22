@@ -1625,12 +1625,18 @@ void EnumerateHubDownstream(Runtime& rt, ControllerInfo& info, PortRecord& hub_p
         (void)DoControlNoData(rt, hub_dev, /*bmRequestType=*/0x23u, kUsbHubReqSetFeature, kUsbHubFeatPortPower,
                               static_cast<u16>(p), "HUB SET_FEATURE(PORT_POWER)");
     }
+    if (Ep0GivenUp(*hub_dev))
+    {
+        KLOG_WARN_AV(::duetos::core::LogArea::USB, "drivers/usb/xhci", "hub stopped answering, ports not scanned; slot",
+                     static_cast<u64>(hub_dev->slot_id));
+        return;
+    }
     XhciBusyWaitMs(hub_info.power_on_good_ms);
 
     // Probe each downstream port, reset connected devices, and bring them up.
     for (u8 p = 1u; p <= hub_info.num_ports; ++p)
     {
-        if (XhciIsControllerGone(rt))
+        if (XhciIsControllerGone(rt) || XhciIsDeviceGone(*hub_dev) || Ep0GivenUp(*hub_dev))
             break;
 
         for (u32 b = 0u; b < 4u; ++b)

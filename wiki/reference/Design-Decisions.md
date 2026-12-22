@@ -19344,3 +19344,13 @@ Rejected:
 - A `sched::Mutex` in `DeviceState`: a waiter could not leave when the device goes, so it would hold its device-operation pin past the detach drain deadline and get the record quarantined.
 - One input-context page per class driver: `ctx_entries_high_water` would still need one owner, and each device would cost more pages.
 - Holding `Runtime::cmd_lock` across the command: it is a spinlock shared by every device on the controller.
+
+### EP0 is recovered by the transfer that broke it (2026-12-22, s-usb-robust)
+
+A control transfer that fails or is never answered recovers EP0 before it
+returns, with the command sequence the bulk endpoints already use.
+
+Rejected:
+- Recovery left to the callers (as for bulk): most enumeration requests are optional and ignore the result, so each of them would have to remember it.
+- Reset Endpoint alone after a STALL: one sequence driven by completion codes also covers an unanswered transfer, for one extra command.
+- A shorter wait instead of a limit on unanswered transfers: some devices are slow to answer one request, and the limit bounds the total just as well.

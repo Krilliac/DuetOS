@@ -1797,6 +1797,27 @@ bool EndpointRecoverForDevice(DeviceState* dev, u8 ep_addr, u64 stuck_trb, XhciE
 
 } // namespace
 
+// GAP: a full- or low-speed device behind a high-speed hub also needs
+// CLEAR_TT_BUFFER on that hub after a failed control transfer (USB 2.0
+// 11.24.2.3) - revisit when split transactions get their own recovery.
+bool internal::Ep0Recover(Runtime& rt, DeviceState& dev)
+{
+    EpRecoverCtx ctx{&rt, dev.slot_id, /*dci=*/1,
+                     eprecover::SetTrDequeueParam(dev.ep0_ring_phys, dev.ep0_idx, dev.ep0_cycle)};
+    const eprecover::Outcome outcome = eprecover::Run(IssueEpRecoverCmd, &ctx);
+    dev.ep0_recover_pending = !eprecover::Succeeded(outcome);
+    if (dev.ep0_recover_pending)
+    {
+        KLOG_WARN_S("drivers/usb/xhci", "EP0 recovery failed", "step", eprecover::OutcomeName(outcome));
+        KLOG_DEBUG_V("drivers/usb/xhci", "EP0 recovery failed, slot", dev.slot_id);
+        return false;
+    }
+    // See EndpointRecoverForDevice: Stop on an idle endpoint posts an event at
+    // the address the next transfer starts at.
+    (void)TrbEventCacheTake(ctx.dequeue & ~0xFull, nullptr, nullptr, nullptr);
+    return true;
+}
+
 bool XhciEndpointRecover(u8 slot_id, u8 ep_addr, u64 stuck_trb, XhciEndpointRecoverResult* out)
 {
     DeviceOpScope pin(DeviceOpAcquireBySlot(slot_id));
