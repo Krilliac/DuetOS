@@ -64,10 +64,11 @@ inline constexpr u64 kRandomSeedCreditBytes = 32;
 /// virtio-rng through `RandomMix`. Keyed on the DRBG, not the CPU tier,
 /// so a CPU generator that is dropped or runs out of retries later does
 /// not change the answer.
-/// Key and nonce consumers (persistence AEAD envelope) MUST refuse to
-/// run while this is false: a TSC-only seed is modelable and a
-/// repeated salt+nonce pair under one password reuses the
-/// ChaCha20 keystream.
+/// Key and nonce consumers MUST refuse to run while this is false: a
+/// TSC-only seed is modelable and a repeated salt+nonce pair under one
+/// password reuses the ChaCha20 keystream. They draw through
+/// `RandomFillKeyBytes`, which makes the check for them. Never turns
+/// false again once true.
 ///
 /// A pre-RDRAND CPU with no TPM and no virtio-rng is seeded by the
 /// health-tested TSC-jitter source (`RandomCollectJitter`).
@@ -79,8 +80,19 @@ inline constexpr u64 kRandomSeedCreditBytes = 32;
 bool RandomIsSeeded();
 
 /// Fill `buf` with `len` random bytes. Any context, any length; always
-/// succeeds. Key material must also check `RandomIsSeeded()`.
+/// succeeds. Keys and nonces use `RandomFillKeyBytes` instead.
 void RandomFillBytes(void* buf, u64 len);
+
+/// Random bytes for a key, a secret scalar or a nonce. Returns false and
+/// writes nothing while the pool is unseeded: the caller must give up, not
+/// fall back to another source. Any context, any length.
+[[nodiscard]] inline bool RandomFillKeyBytes(void* buf, u64 len)
+{
+    if (!RandomIsSeeded())
+        return false;
+    RandomFillBytes(buf, len);
+    return true;
+}
 
 /// 64 bits of randomness.
 u64 RandomU64();

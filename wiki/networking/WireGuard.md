@@ -25,6 +25,7 @@ The command lives in `kernel/shell/shell_wireguard.cpp` and is host-tested by `t
 - Cryptokey routing is enforced on both ends: the destination of outbound packets and the source of
   decrypted packets must match the peer's AllowedIPs. The inner IPv4 header must be self-consistent
   (IHL >= 20, total length covers the header and fits the plaintext) or the packet is rejected.
+- With no secure random source (`RandomIsSeeded()` false) no handshake is sent or answered: `NoEntropy`.
 - Only the session initiator renews on time (REKEY_AFTER_TIME); the responder steps in after an extra
   REKEY_TIMEOUT in case the initiator is gone.
 - The top strip and Control Center show "wg up" only while a peer has a live session

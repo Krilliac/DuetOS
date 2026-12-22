@@ -857,8 +857,8 @@ WgStatus CreateInitiation(u32 iface_id, u32 peer_idx, u64 now_ticks, u8 out_pkt[
     crypto::ScopeWipe wipe_eph{eph_priv, sizeof(eph_priv)};
     if (opt_ephemeral_priv != nullptr)
         CopyBytes(eph_priv, opt_ephemeral_priv, kWgKeyBytes);
-    else
-        core::RandomFillBytes(eph_priv, kWgKeyBytes);
+    else if (!core::RandomFillKeyBytes(eph_priv, kWgKeyBytes))
+        return WgStatus::NoEntropy;
 
     u8 eph_pub[kWgKeyBytes];
     crypto::X25519Base(eph_pub, eph_priv);
@@ -1127,8 +1127,8 @@ WgStatus CreateResponse(u32 iface_id, u32 peer_idx, u64 now_ticks, u8 out_pkt[kW
     crypto::ScopeWipe wipe_eph{eph_priv, sizeof(eph_priv)};
     if (opt_ephemeral_priv != nullptr)
         CopyBytes(eph_priv, opt_ephemeral_priv, kWgKeyBytes);
-    else
-        core::RandomFillBytes(eph_priv, kWgKeyBytes);
+    else if (!core::RandomFillKeyBytes(eph_priv, kWgKeyBytes))
+        return WgStatus::NoEntropy;
 
     u8 eph_pub[kWgKeyBytes];
     crypto::X25519Base(eph_pub, eph_priv);
@@ -2146,6 +2146,11 @@ bool IsUdpFromPort(const u8* pkt, u64 len, u16 port)
 void WireGuardSelfTest()
 {
     using arch::SerialWrite;
+    if (!core::RandomIsSeeded())
+    {
+        SerialWrite("[wireguard-selftest] SKIP (no secure random source)\n");
+        return;
+    }
 
     Reset();
 

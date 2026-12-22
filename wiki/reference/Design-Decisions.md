@@ -19156,3 +19156,15 @@ Rejected:
   lock that is now held for about a microsecond.
 - Handing out raw CPU words while nothing external is mixed in (the old
   shortcut): a generator that sticks after boot then becomes the key.
+
+## 2026-12-21 - A key consumer refuses to run on an unseeded pool
+
+`RandomFillKeyBytes` returns false while no hardware or jitter entropy has been
+credited. TLS, SAE, the 4-way handshake and WireGuard then fail with an error,
+and Bluetooth does not start pairing.
+
+Rejected:
+- Warn and go on: the peer and the user see a normal secure connection whose
+  keys come from a clock reading.
+- Make `RandomFillBytes` itself fail: its other callers (ASLR, port choice,
+  hash secrets) want the best value available and have no error path.

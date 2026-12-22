@@ -72,6 +72,7 @@ enum class WgStatus : u8
     ZeroSharedSecret,
     TransportFailed, // sink.send_udp refused the datagram
     NoSession,       // no live session; a rate-limited initiation was sent, packet dropped
+    NoEntropy,       // the random pool is unseeded: no ephemeral key can be made
 };
 
 /// 64-bit sliding anti-replay window for 64-bit transport packet counters.

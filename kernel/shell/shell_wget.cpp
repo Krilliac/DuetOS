@@ -493,12 +493,17 @@ bool TlsHandshakeOverSocket(u32 sock, duetos::net::tls::Connection* c, const u8 
     u8 p256_priv[duetos::net::tls::kP256ScalarBytes];
     duetos::crypto::ScopeWipe wipe_x25519(x25519_priv, sizeof(x25519_priv));
     duetos::crypto::ScopeWipe wipe_p256(p256_priv, sizeof(p256_priv));
-    duetos::core::RandomFillBytes(x25519_priv, sizeof(x25519_priv));
+    if (!duetos::core::RandomFillKeyBytes(x25519_priv, sizeof(x25519_priv)))
+    {
+        c->state = duetos::net::tls::State::Failed;
+        c->err = "no secure random source";
+        return false;
+    }
     bool have_p256 = false;
     for (u32 attempt = 0; attempt < 8 && !have_p256; ++attempt)
     {
-        duetos::core::RandomFillBytes(p256_priv, sizeof(p256_priv));
-        have_p256 = duetos::crypto::P256PrivateIsValid(p256_priv);
+        have_p256 = duetos::core::RandomFillKeyBytes(p256_priv, sizeof(p256_priv)) &&
+                    duetos::crypto::P256PrivateIsValid(p256_priv);
     }
     if (!have_p256 || !duetos::net::tls::ConnectionSetP256Key(c, p256_priv))
     {
@@ -629,8 +634,13 @@ void DoHttpsFetch(const ParsedUrl& url, const char* dest)
     u8 client_random[32];
     u8 pms[48];
     duetos::crypto::ScopeWipe wipe_pms(pms, sizeof(pms));
-    duetos::core::RandomFillBytes(client_random, sizeof(client_random));
-    duetos::core::RandomFillBytes(pms, sizeof(pms));
+    if (!duetos::core::RandomFillKeyBytes(client_random, sizeof(client_random)) ||
+        !duetos::core::RandomFillKeyBytes(pms, sizeof(pms)))
+    {
+        duetos::net::SocketRelease(static_cast<u32>(sock));
+        ConsoleWriteln("WGET: no secure random source, TLS refused");
+        return;
+    }
     pms[0] = 0x03;
     pms[1] = 0x03;
 

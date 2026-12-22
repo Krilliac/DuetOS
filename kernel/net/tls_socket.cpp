@@ -494,21 +494,6 @@ i64 ReadOneRecord(const TlsTransport& t, u8* rec, u32 cap)
     return static_cast<i64>(total);
 }
 
-// Fill `dst[0..n)` from the kernel CSPRNG.
-void FillRandomBytes(u8* dst, u32 n)
-{
-    u32 i = 0;
-    while (i < n)
-    {
-        u64 r = core::RandomU64();
-        for (u32 b = 0; b < 8 && i < n; ++b, ++i)
-        {
-            dst[i] = static_cast<u8>(r & 0xFF);
-            r >>= 8;
-        }
-    }
-}
-
 // Everything one handshake needs, off the stack: the TLS 1.3 client context
 // (~24 KiB), a record-sized inbound buffer (a TLS 1.3 server flight is
 // commonly ONE record of up to 16 KiB + 256), a small reassembly buffer for
@@ -613,15 +598,24 @@ bool TlsSocketHandshake(TlsSocketState* s, const TlsTransport& transport, const 
     u8 x25519_private[kTls13X25519Bytes];
     u8 p256_private[kP256ScalarBytes];
     u8 session_id[kTls13MaxSessionIdBytes];
-    FillRandomBytes(x25519_private, sizeof(x25519_private));
-    FillRandomBytes(session_id, sizeof(session_id));
+    // The caller's client_random and pms came from the same pool, so this one check covers them too.
+    if (!core::RandomFillKeyBytes(x25519_private, sizeof(x25519_private)) ||
+        !core::RandomFillKeyBytes(session_id, sizeof(session_id)))
+    {
+        if (s != nullptr)
+        {
+            s->conn.state = State::Failed;
+            s->conn.err = "no secure random source";
+        }
+        return false;
+    }
     // Rejection-sample the P-256 scalar into [1, n-1] (the rejection probability is about 2^-32 per draw, so the
     // bounded loop never realistically exhausts; if it did, fail closed rather than advertise a group we cannot do).
     bool have_p256 = false;
     for (u32 attempt = 0; attempt < 8 && !have_p256; ++attempt)
     {
-        FillRandomBytes(p256_private, sizeof(p256_private));
-        have_p256 = crypto::P256PrivateIsValid(p256_private);
+        have_p256 = core::RandomFillKeyBytes(p256_private, sizeof(p256_private)) &&
+                    crypto::P256PrivateIsValid(p256_private);
     }
     const bool ok = have_p256 && TlsSocketHandshakeWithKeysP256(s, transport, hostname, client_random, pms,
                                                                 x25519_private, session_id, p256_private);
@@ -2793,6 +2787,11 @@ void TlsSocketSelfTest()
     // 0. TLS 1.3 key schedule / record layer / state-machine self-test
     //    ("[net/tls-selftest] PASS (rfc8446 tls13)"). Fast + deterministic.
     Tls13SelfTest();
+    if (!core::RandomIsSeeded())
+    {
+        arch::SerialWrite("[tls-socket-selftest] SKIP (no secure random source)\n");
+        return;
+    }
 
     // 1. In-memory loopback handshake: client driver vs. a server
     //    built from the same tls.h primitives. The ClientHello offers TLS

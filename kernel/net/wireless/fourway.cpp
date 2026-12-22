@@ -338,18 +338,24 @@ void FourWayWipe(FourWayContext& ctx)
                 return ::duetos::core::Err{::duetos::core::ErrorCode::Corrupt};
             }
         }
+        // Fresh 256-bit SNonce, drawn before `ctx` changes: with no seeded pool the M1 is discarded and the access
+        // point's repeat of it is still accepted later.
+        u8 snonce[32];
+        if (!::duetos::core::RandomFillKeyBytes(snonce, sizeof(snonce)))
+        {
+            ++ctx.discarded_messages;
+            KLOG_WARN_A(::duetos::core::LogArea::Wireless, "net/wireless/fourway",
+                        "no secure random source - M1 discarded");
+            diag::RecordErr(diag::Layer::Eapol, "4way-m1-entropy",
+                            static_cast<u32>(::duetos::core::ErrorCode::NotReady), 0, 0, 0);
+            return ::duetos::core::Err{::duetos::core::ErrorCode::NotReady};
+        }
         ctx.pmkid_verified = m1_pmkid_matched;
         CopyBytes(ctx.anonce, f.key_nonce, 32);
         CopyBytes(ctx.last_replay, f.replay_counter, kEapolReplayBytes);
         ctx.replay_seen = true;
         ++ctx.messages_processed;
-        // Generate fresh 256-bit SNonce from kernel CSPRNG.
-        for (u32 off = 0; off < 32; off += 8)
-        {
-            const u64 r = ::duetos::core::RandomU64();
-            for (u32 b = 0; b < 8; ++b)
-                ctx.snonce[off + b] = static_cast<u8>((r >> (b * 8u)) & 0xFFu);
-        }
+        CopyBytes(ctx.snonce, snonce, sizeof(snonce));
 
         // Derive PTK.
         u8 seed[76];
@@ -610,6 +616,12 @@ void FourWayWipe(FourWayContext& ctx)
 void FourWaySelfTest()
 {
     KLOG_TRACE_SCOPE("net/wireless/fourway", "FourWaySelfTest");
+    if (!::duetos::core::RandomIsSeeded())
+    {
+        KLOG_WARN_A(::duetos::core::LogArea::Wireless, "net/wireless/fourway",
+                    "self-test SKIP: no secure random source");
+        return;
+    }
     KLOG_INFO_A(::duetos::core::LogArea::Wireless, "net/wireless/fourway",
                 "self-test: synthetic 4-way handshake (M1→M2→M3→M4)");
     // Synthetic two-party 4-way handshake. PMK is 32 bytes of

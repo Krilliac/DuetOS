@@ -126,6 +126,12 @@ of a 4096-byte request and of a 32-byte one, which is about the longest hold.
 for good, with one WARN (`CPU RNG repeated a word`). The DRBG keeps its
 credited state and goes on without it.
 
+**Keys and nonces** come from `RandomFillKeyBytes`, which returns false and
+writes nothing while the pool is unseeded. TLS (browser, DoH, `wget`), the
+WPA3-SAE scalars, the WPA2 SNonce and WireGuard's ephemeral keys use it and
+stop with an error; Bluetooth refuses to start pairing (a bonded peer still
+reconnects). `RandomFillBytes` never fails and is for everything else.
+
 **Seeding and readiness.** `RandomInit` runs before HPET and the timer
 are up, so on a CPU without RDRAND/RDSEED its seed is effectively one
 RDTSC reading (HPET and tick read 0 then; `_kernel_start_phys` is a
