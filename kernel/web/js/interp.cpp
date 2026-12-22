@@ -847,8 +847,7 @@ Result<JsValue> EvalBinaryOp(Interp& I, Op op, JsValue a, JsValue b)
         int cmp = 0;
         if (a.type == JsType::String && b.type == JsType::String)
         {
-            ChargeStringCompare(I, a, b);
-            cmp = CompareStringsUtf16(a.as.str, b.as.str);
+            cmp = CompareStringsCharged(I, a.as.str, b.as.str);
         }
         else
         {

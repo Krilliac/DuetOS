@@ -113,10 +113,12 @@ Ctrl+Alt+Del as the Secure Attention Key for every keyboard that feeds it
 single-consumer SMP invariant: the IRQ writes only `g_ring_head`,
 task-context readers write only `g_ring_tail`, and overflow drops the
 incoming (newest) scan code rather than advancing `g_ring_tail` from
-IRQ context. The IRQ path and `Ps2KeyboardRead` (raw bytes, single-reader
-with `Cli()` check-then-block handoff) remain untouched for any future
-consumer that needs the raw set-1 bytes, a debugger-side view, or an
-alternate keymap.
+IRQ context; a module stop leaves both cursors alone. Every producer (the IRQ
+and `KeyboardInjectEvent`, on any CPU) raises `g_event_seq` before it wakes the
+reader, and `Ps2KeyboardRead` notes it before it looks at the rings, so a key
+that arrives while the reader falls asleep is read at once (host test
+`tests/host/test_ps2_reader_wakeup.cpp`). `Ps2KeyboardRead` (raw set-1 bytes)
+has one reader by design.
 
 ### Auto-repeat suppression is VirtualBox-only (F-002)
 
@@ -208,6 +210,12 @@ xHCI interrupt-IN poll (`kernel/drivers/usb/xhci_init.cpp`
   (`HidKeyboardBootReportStep`) and the Bluetooth HID path emit nothing
   for it and keep the previous report, so held keys are not released and
   re-pressed around it (B42; host test `tests/host/test_lg_hid_rollover.cpp`).
+- The navigation block maps to the codes the PS/2 driver produces: Insert
+  `0x49`, Home `0x4A`, Page Up `0x4B`, End `0x4D`, Page Down `0x4E` and the
+  arrows `0x4F`..`0x52`, with or without Shift (host test
+  `tests/host/test_hid_keyboard_nav_keys.cpp`). Until 2026-12-21 only the
+  arrows and Delete were in the table, so Home / End / Page Up / Page Down /
+  Insert did nothing in any app on a USB or Bluetooth keyboard.
 - Delete Forward (usage `0x4C`) is `kKeyDelete`. Keypad . / Del (usage
   `0x63`) is injected as `kKeyKeypadDelete`, which only the Secure
   Attention filter resolves (the chord's Delete with Ctrl+Alt held, no key

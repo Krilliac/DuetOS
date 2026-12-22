@@ -105,8 +105,30 @@ static void test_wait_failures(void)
     W2A_EXPECT(WSAWaitForMultipleEvents(2, ev, 0, 100, 0) == 1u);
 }
 
+/* A busy or silent resolver says nothing about the name: "try again", not "host not found". */
+static void test_name_lookup_failures(void)
+{
+    static const struct
+    {
+        long long rv;
+        int wsa;
+    } kCases[] = {{-11, 11002}, {-110, 11002}, {-2, 11001}, {-22, 11001}};
+    for (unsigned i = 0; i < sizeof(kCases) / sizeof(kCases[0]); ++i)
+    {
+        g_ws2_next_rv = kCases[i].rv;
+        g_wsa_last_error = 0;
+        W2A_EXPECT(gethostbyname("busy.example") == (void*)0);
+        W2A_EXPECT(g_wsa_last_error == kCases[i].wsa);
+        void* list = (void*)0;
+        g_wsa_last_error = 0;
+        W2A_EXPECT(getaddrinfo("busy.example", (const char*)0, (const void*)0, (void*)&list) == kCases[i].wsa);
+        W2A_EXPECT(g_wsa_last_error == kCases[i].wsa);
+    }
+}
+
 int main(void)
 {
+    test_name_lookup_failures();
     test_every_row();
     test_unknown_codes();
     test_wait_failures();

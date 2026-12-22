@@ -155,7 +155,7 @@ translates Winsock onto the same op table. Defined in
 | 9 | `kSockOpClose` | Close the socket |
 | 10 | `kSockOpGetSock` | Read local `sockaddr` |
 | 11 | `kSockOpGetPeer` | Read peer `sockaddr` |
-| 12 | `kSockOpResolveA` | Blocking A-record lookup |
+| 12 | `kSockOpResolveA` | Blocking A-record lookup. Waits 3 s at most for the DNS answer; with DoH or DoQ on, the wait for the encrypted exchange comes on top. -ENOENT: no such name; -ETIMEDOUT: no answer; -EAGAIN: no free place, or the resolver failed; -EINVAL: not sent |
 | 13 | `kSockOpGetLease` | Snapshot the active IPv4 configuration and source (legacy op name) |
 | 14 | `kSockOpPollEvents` | Non-blocking readiness probe (FD_READ / FD_WRITE / FD_ACCEPT / FD_CLOSE), backs the Winsock event surface (`net::SocketPollEvents`) |
 | 19 | `kSockOpSetOpt` | Set Winsock socket option (`SO_KEEPALIVE`, `SO_REUSEADDR`, `TCP_NODELAY`, `SO_RCVTIMEO`, `SO_SNDTIMEO`; timeouts in DWORD milliseconds, 0 or `0xFFFFFFFF` = none, expiry returns `-ETIMEDOUT`) |
@@ -655,10 +655,11 @@ for the normal IPv4 RX path.
 
 ## Name resolution (`net/name_resolver.cpp`, `net/name_resolver_kernel.cpp`)
 
-Every kernel A lookup goes through `NetDnsQueryA`, and `NetDnsQueryA` asks the system resolver
-(`NetDnsSetRouteHook`, installed at boot by `resolver::ResolverInit`) where the name goes before it
-builds a packet. Callers (browser, `wget`, `nslookup`, the DNS syscall, revocation fetches, the
-net smoke) did not change. `tools/test/check-resolver-wiring.sh` pins the wiring.
+Every kernel A lookup asks the system resolver (`NetDnsRouteFor`, whose hook
+`resolver::ResolverInit` installs at boot) where the name goes before a packet is built: kernel
+callers (browser, `wget`, `nslookup`, revocation fetches, the net smoke) in `NetDnsQueryA`, program
+lookups (the DNS syscall) once per lookup in `NetDnsResolveA` (`net/dns_resolve.cpp`), the only
+place that may call `NetDnsQueryRouted`. `tools/test/check-resolver-wiring.sh` pins the wiring.
 
 1. An IPv4 literal is answered with no packet.
 2. `*.local` goes to a one-shot mDNS query (RFC 6762 5.1): UDP to 224.0.0.251:5353 at
@@ -718,12 +719,40 @@ and transaction id.
   process leaves the oldest and that query stays on the wire for them. Processes keep at most 6
   slots busy together and hold 7 of the 8 places on one query, so the kernel's own lookups
   (certificate revocation among them) always get in. When that share is used up, a further process
-  lookup is refused instead of pushing one out. Several processes together can
-  therefore still make other processes' lookups fail while theirs stay unanswered (at most 10 s per
-  name), but not the kernel's.
+  lookup gets `Busy` instead of pushing one out. `NetDnsResolveA` (`net/dns_resolve.h`, behind
+  `kSockOpResolveA`) then tries again every tick for the rest of its 3 s and returns -EAGAIN after
+  that. The 3 s start once the policy has decided: with DoH or DoQ on, up to 5 s for a turn and then
+  the exchange itself come first (DoQ gives up on a silent server after 3 s, DoH on a connected one
+  after 30 s), so a dead encrypted server with `fallback` still leaves the plain query its full
+  wait, and an address found late is still returned. What is left: two processes that keep six
+  threads between them asking for names nobody answers can hold all six places and so delay or fail
+  other processes' lookups for as long as they go on, but not the kernel's. With DoH or DoQ on there
+  is a tighter limit: all lookups that go there take turns on one encrypted exchange, in no order
+  and without a share per process, so one program that keeps asking slow names can delay or fail the
+  lookups of all others, the kernel's included (after 5 s without a turn: plain DNS with `fallback`,
+  else refused, which a program sees as "host not found", not as "try again"). One process alone holds at most four; a fifth name pushes out its own oldest
+  lookup, which asks again after 100 ms, 400 ms and 1.6 s. The name-resolution policy
+  (`NetDnsRouteFor`) is asked once per program lookup, not per retry, so counters and encrypted
+  exchanges are per lookup; a policy changed meanwhile applies from the next lookup on. The browser
+  and the certificate revocation check repeat `NetDnsQueryA` instead, and each repeat asks the
+  policy again.
+- **Ports.** A lookup never draws a port whose UDP binding still exists, also not one that is just
+  being given back: it would share that binding and lose it.
+- **A lookup ends with its last waiter.** Receipts are counted per principal. `NetDnsQueryCancel`
+  gives one back, and when nobody else waits, the query leaves the wire and its place is free at
+  once. `DnsQueryHold` does that on every way out of a wait; a killed thread unwinds its system call
+  and so runs it too. Asking again with the older receipt still in hand keeps the query, its id and
+  its port. The 10 s life of a query is only a backstop, and an expired one counts for nobody.
 - **Waiting.** `NetDnsResultWait` parks until the lookup is decided instead of polling every tick.
 - **"No such name"** (RCODE 3, or no A record, with AA or RA set) ends the wait at once:
-  `superseded` with `no_such_name`. A server failure is not an answer about the name.
+  `superseded` with `no_such_name`.
+- **Server failure.** SERVFAIL or REFUSED from the resolver we asked, after the same source, port, id
+  and question checks as an answer, ends the wait with `server_failed`. It says nothing about the
+  name and is not cached. mDNS ignores it: one host of many cannot speak for the others.
+- **Windows names for it.** `gethostbyname` and `getaddrinfo` map -EAGAIN and -ETIMEDOUT to
+  WSATRY_AGAIN and the rest to WSAHOST_NOT_FOUND; `DnsQuery` returns DNS_ERROR_RCODE_SERVER_FAILURE,
+  ERROR_TIMEOUT or DNS_ERROR_RCODE_NAME_ERROR. WinHTTP and WinINet map -ETIMEDOUT to their timeout
+  error (12002) and the rest to "name not resolved" (12007).
 
 `DnsCache` keeps 128 names with up to 4 addresses that take turns. An entry belongs to a lower-case
 name, a resolver, and one generation of one interface. It is filled only by `DnsOnUdp`, after the
@@ -733,8 +762,9 @@ is not cached; "no such name" lasts 5 s. mDNS, DoH and DoQ answers are never cac
 is consulted only after the policy chose plain DNS, so it cannot answer around strict DoH.
 
 It is emptied by a new DHCP lease, a leased address that is dropped, an interface unbind, any
-`resolver` policy change, a change of login session (checked at the next lookup), and `resolver
-flush`. A renewed lease keeps it while address, router and DNS server stay the same. A query on the wire at that moment still
+`resolver` policy change, a change of login session (checked at the next lookup or `resolver
+cache`), and `resolver flush`. A renewed lease keeps it while address, router and DNS server stay
+the same. A query on the wire at that moment still
 reaches its caller but is not cached. `resolver cache` lists the names; both commands need the admin
 role, because the names tell which sites other users visited. Processes share the cache, so a
 process with network access can tell by timing that a name was looked up recently, not by whom.

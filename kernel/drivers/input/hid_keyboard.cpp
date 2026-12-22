@@ -156,8 +156,20 @@ u16 HidKeyboardTranslateUsage(u8 usage, bool shift, bool altgr, bool caps)
         return u16(kKeyF11);
     case 0x45:
         return u16(kKeyF12);
+    // The navigation block, as the PS/2 driver maps it. Shift does not
+    // change these: Shift+Home is Home carrying the Shift modifier.
+    case 0x49:
+        return u16(kKeyInsert);
+    case 0x4A:
+        return u16(kKeyHome);
+    case 0x4B:
+        return u16(kKeyPageUp);
     case 0x4C: // Delete Forward (the grey Delete key)
         return u16(kKeyDelete);
+    case 0x4D:
+        return u16(kKeyEnd);
+    case 0x4E:
+        return u16(kKeyPageDown);
     case 0x4F:
         return u16(kKeyArrowRight);
     case 0x50:

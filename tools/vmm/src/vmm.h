@@ -12,8 +12,11 @@
 #include "debug/elf_symbols.h"
 #include "debug/exit_trace.h"
 #include "debug/gdb_server.h"
+#include "debug/guest_code.h"
 #include "debug/guest_view.h"
+#include "debug/host_stop.h"
 #include "debug/record.h"
+#include "devices/absent_tpm.h"
 #include "devices/ioapic.h"
 #include "devices/pit8254.h"
 #include "devices/ps2_i8042.h"
@@ -92,7 +95,14 @@ public:
     void* DbgHostPtr(uint64_t gpa, uint64_t len) const;
     const ElfSymbols::Sym* DbgFindSym(const char* name) const;
     const ElfSymbols& DbgSymbols() const;
+    HostBridge& DbgHostBridge() { return *m_hostBridge; }
     Partition& DbgPartition() { return m_part; }
+
+    // Single steps of either debugger; vCPU thread only, guest not running.
+    debug::SingleStep& DbgStep() { return *m_step; }
+    debug::DebugExit DbgExitState(const WHV_RUN_VP_EXIT_CONTEXT& exit) const;
+    void BeginStep();                        // the next instruction raises #DB
+    void EndStep(const debug::DebugExit& at); // it did, or something else came first
 
     // Typed live view of curated guest kernel globals. Populated
     // lazily on each guest exit via RefreshGuestView(). Inspect in
@@ -105,10 +115,15 @@ private:
     void SetupVcpu(uint64_t entry, uint64_t mbInfoGpa);
     void HandleIoPort(const WHV_RUN_VP_EXIT_CONTEXT& exit);
     void StartHelperThreads();
-    void SetTrapFlag(bool on);
     // Applies a GDB resume decision (sets/clears TF, handles the
     // step-off-breakpoint dance). Returns false on detach.
     bool ApplyResume(GdbServer::Resume r);
+    // A #DB/#BP exit that no debugger answers: back to the guest, except for a
+    // step that a debugger has left behind. False for any other exception.
+    bool PassTrapOn(const WHV_RUN_VP_EXIT_CONTEXT& exit);
+    // Acts on vmm_dbg::Claim()/Release(), holds the guest for a gdb client
+    // and turns the debug exits on or off.
+    bool SyncDebugOwner();
 
     void RecordExit(const WHV_RUN_VP_EXIT_CONTEXT& exit);
     std::string Monitor(const std::string& cmd);   // gdb `monitor`
@@ -123,10 +138,15 @@ private:
     VmConfig                       m_cfg;
     Partition                      m_part;
     std::unique_ptr<GuestMemory>   m_mem;
+    std::unique_ptr<LiveGuestCode> m_code;
+    std::unique_ptr<HostBridge>    m_hostBridge;
+    std::unique_ptr<debug::SingleStep> m_step;              // vCPU thread
+    bool                           m_hostOwnsDebug = false; // vCPU thread
     FbWindow                       m_window;
     Serial16550                    m_com1;
     Pit8254                        m_pit;
     IoApic                         m_ioapic;
+    AbsentTpm                      m_absentTpm;
     Ps2I8042                       m_ps2{[this](uint32_t irq) { RaiseGuestLine(irq); }};
 
     std::unique_ptr<GdbServer> m_gdb;

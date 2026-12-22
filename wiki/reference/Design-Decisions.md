@@ -20618,3 +20618,115 @@ Rejected:
 - Keeping the build time of the last configure while commit, branch and options are the same: with uncommitted edits the commit does not move, and a kernel with new code would name an old time.
 - A stamp file for the Rust check: Cargo can run again for a reason that is not an input of the stamp (its output was deleted), and would then start unchecked.
 - Leaving a contract test that fails next to others red: the verdict of the run alone is the one the suite always gave. The `NOTE` line keeps the finding visible.
+
+### Browser Assistant: per-tab page source, explicit page sharing, narrow omnibox routing (2026-12-21, fx-browser)
+
+- The browser keeps each tab's committed URL and fetched source (`page_source.h`), sized to the page, instead of one shared body buffer.
+- A remote model receives the question only; the page leaves the machine only for a line starting `@page `.
+- The omnibox sends a line to the Assistant only on an explicit prefix or when the whole line is a calculation or conversion.
+- The Docs destination is `wiki/Home.md` on github.com: the repository's GitHub wiki tab is disabled and there is no Pages site.
+
+Rejected:
+- Keeping only a digest per tab: Save needs the source, and a second copy of the text would have to be kept in step with it.
+- Attaching the page to every non-local prompt (the previous behaviour): page text, title and address left the machine without being asked for.
+- Matching command phrases ("shell commands", "page status") in the omnibox without a prefix: they are also ordinary searches.
+- `raw.githubusercontent.com` for Docs: in a VM the Markdown file loaded and painted nothing.
+
+### Browser address bar: shared edit core, one key router, a canvas per page (2026-12-21, fx-browser)
+
+- The address bar edits `g_state.url` through `kernel/apps/text_edit_core.h` (`LineEdit`: caret, selection, bounded printable-ASCII insert, scroll). It lives in `kernel/apps/`, not `kernel/apps/browser/`, so other one-line fields can adopt it.
+- `RouteBrowserKey` (`apps/browser/key_route.h`) decides every key before the per-mode code: text fields get text keys, the start page has no one-letter shortcuts, a Ctrl chord never types its letter, Esc stops a load.
+- Focusing the bar (click, Ctrl+L, new tab) selects the whole address.
+- The tab's address is its `PageStore` record, written when a navigation starts and when a response lands; `g_state.url` is the user's text only while the bar has the keyboard. Leaving the bar in any way (`SetMode`) copies the tab's address back, so Esc, a click elsewhere and a toolbar button all end with the bar naming the page on screen. Everything that needs "the page's address" (tab title, error page, bookmarks, copy, saved tab state, privileged-origin checks) reads the record (review rework, same day).
+- A navigation that starts ends an edit. A redirect that lands during an edit replaces untouched text (selected again) and leaves typed text alone.
+- Enter during a load stops it and queues the new address; `BrowserTick` starts it when the fetch token is free. Reload after a failed load retries the tab's address.
+- A queued address that starts while the bar has the keyboard again goes to the tab; the bar keeps its text, caret and focus (second review, same day).
+- Ctrl+T / `+` during a load stops it and opens the tab when the token is free. The bar is the new tab's from the request on, so text typed meanwhile moves into it. Esc in that bar takes the request back.
+- A temperature in the omnibox is a conversion only when the line ends at the target unit, and two years in ascending order are a range (a search), not a subtraction. A year with a day and a month, joined by the same `-` or `/`, is a date (a search) with or without spaces; `=` in front computes it.
+- Every address the user picks goes through `GoToAddress`: the History / Bookmarks list queues during a load like the bar does. A queued address belongs to the active tab and to the session it was typed in; a tab switch, Home, another navigation or a session change drops it (third review, 2026-12-22).
+- What takes the keys is what is painted: the History / Bookmarks list stays on screen while a page loads under it, with the load's status in its footer, and the double-click uses the painter's row geometry (fourth review, 2026-12-22).
+- The outcome of a user action has its own line (`NoticeSet`), apart from the load's status line, which is on screen only during a load. The band at the bottom of the pane was already reserved, so nothing moves when a notice comes or goes (fifth review, 2026-12-22).
+- A quick series of presses belongs to what its first press hit (`PressGuard`). A page, a slow load or a panel that closes can change what is under the pointer between two presses; the second one is then dropped, not re-aimed.
+- The same rule for the whole desktop sits in the mouse reader (`PressSeries`, `drivers/input/press_series.h`): a quick second press reaches a window only when the first one went to that window. A press counts as taken in front (dialog, menu, flyout, taskbar, sign-in) unless the reader hands it on, so a new overlay needs no code for it. A press on a title bar ends there. Exception, on purpose: title-bar buttons and browser tabs close in a row at one place, as elsewhere (sixth review, 2026-12-22).
+- A dialog that opens at a moment the user did not choose asks for a pause first (`DialogRequirePause`: the double-click time, at least half a second, restarted by every early press or key). Dialogs the user opened answer at once.
+- The mouse reader hands the apps a button only when it went down with that very packet or they already hold it (`PointerLineArbiter::AppsButtons`). A press that a dialog, a menu or a drag took is no press for the app behind it.
+- The lock beside the address stands for a landed HTTPS page whose address the bar shows, not for the scheme of the bar's text.
+- Every copy the browser makes is marked not Local (OD-25, `WindowClipboardSetTextUntrusted`): a link, a redirect or a remote session can choose that text.
+- A page is painted on its own canvas: white, or the `<html>` / `<body>` background. `light-dark(a, b)` resolves to `a`; the browser renders the light scheme only.
+
+Rejected:
+- Telling only the browser about presses it did not get: Files, Settings and every Windows program behind a menu or a dialog had the same fault.
+- Wiring the orphaned text model in `Omnibox` (`text` / `caret` / `InsertChar`): it had no selection and would have been a second buffer beside `g_state.url`, which the fetch, tab and logout code all write. It is deleted; `Omnibox` is geometry only.
+- Removing the one-letter page shortcuts altogether: they are the documented keyboard navigation on a loaded page. They are off wherever typing is expected instead.
+- Painting pages on the window colour and lightening the default text: a page that sets only a text colour, or only a background, would still be unreadable. Pages are authored against a white canvas.
+- Following the desktop theme for `light-dark()` / `color-scheme`: the engine has no dark user-agent defaults (text, links, form controls), so a dark canvas would pair with black default text.
+- A snapshot of the bar's text taken at focus as the Esc value (the first version): a redirect that landed during the edit left Esc showing the address that was asked for over the page that answered, and text typed before a click-away became the value Esc restored.
+- Keeping typed text in the bar after it loses focus, as desktop browsers do: every reader of `g_state.url` (lock icon, bookmarks, tab state, privileged-origin predicate) would then see text that is no page. Reverting on blur keeps one meaning for the buffer; the cost is that half-typed text is lost on a click elsewhere.
+- Refusing Enter during a load, or starting a second fetch worker beside the first: the first drops the user's input without a word, the second breaks the one-owner rule for the page state (`fetch_in_flight`).
+- Reusing `AppendPublicUrl` for log lines: it drops the query but keeps the path, and reset codes and tokens live in paths too.
+- Holding a queued address back, or forgetting it, once the user types again: the Enter was a decision and a desktop browser loads that page while the next address is typed.
+- Opening a tab under a running load, or refusing Ctrl+T until it ends: the first needs a fetch worker per tab (the worker owns `g_state`'s page fields), the second dropped the tab and ran the text typed after it as page shortcuts.
+- Moving an address that was waiting in the old tab into that tab's record when Ctrl+T arrives: a page that has already landed can still hold the token (favicon fetch), and the record would then name an address over a different page.
+- Leaving the History / Bookmarks list when a load starts under it, instead of painting it: an Enter or X already on its way would be lost or act on the page, and a page's brokered fetch, which takes the same fetch token without any key pressed, would close the list by itself. (Until the fourth review the list kept the keys but was not painted during a load, so "the user is reading it" was not a reason.)
+- Tagging the queued address with its tab and starting it when that tab is selected again: a page the user walked away from would then load minutes later, over whatever the tab shows by then.
+- A toast for what Mark did: it outlives the page it is about and covers other windows; the notice sits with the page.
+- Putting the focus of the download dialog on Cancel instead of a pause: a stray Enter would then throw the download away without a word, and a stray click on Save would still save.
+- A pause for every dialog: delete and overwrite prompts open under the user's own hand, and an Enter that is ignored there reads as a hang.
+- Treating every `a - b` with `a < b` as a range: `5 - 12` is a sum people type. Only two four-digit years (1000 to 2999) are read as a range.
+
+### Recursive web code is always optimised, and string walks are paid for (2026-12-22, s-js-depth)
+
+- **Debug kernels build `web/js`, the CSS code and the layout with `-O2`.** The stack checks reserve 24 KiB for scripts and 8 KiB for layout; `-O0` frames are larger than that. See [Web Engine](../kernel/Web-Engine.md).
+- **Finding a UTF-16 index in non-ASCII text costs one step per 64 units walked.** Each string remembers the character it looked up last and walks from there, forwards or backwards, or from the start when that is nearer. A loop that stays near one place, in either direction, costs what it costs over ASCII. One that keeps jumping between two distant places of the same text pays for every jump.
+- **Comparing strings costs one step per 64 bytes compared.** This holds for equality, ordering, `startsWith`, `endsWith`, the default sort and array searches. The charge follows the bytes looked at, not the length, so strings that differ early stay cheap.
+- **Turning text into a number costs one step per 64 characters**, wherever a script can do it: operators, loose equality, `isNaN`, `parseInt`, `parseFloat`, `JSON.parse`, `Date.parse`. Digits that can no longer change the result (the value is infinite, or the digit is too far behind the point) are only checked, not calculated, so 64 of them really are as cheap as a step.
+- **Comparisons, conversions, trims and copies share one charge function, `Interp::ChargeBulk`, and it carries the remainder.** Rounding each call down made any number of short comparisons or conversions free. The search loops of `indexOf`, `includes`, `split` and `replace` still count per call: a call costs steps of its own, so many short searches stay bounded.
+- **Joined with the metering of DP-16:** `StrictEquals` takes the `Interp` and charges the bytes it compared, so a caller cannot forget it. Only plain copies and arena growth use the cheaper rate (`kBulkBytesPerItem`, one step per 512 bytes).
+
+Rejected:
+- A larger margin for Debug builds only: it would need about 45 of the 128 KiB, and the two flavours would then stop a page at different depths.
+- A lower limit on nested groups in a pattern: the room left depends on the caller, so any fixed number is wrong for some of them.
+- A limit on the length of a `bind()` chain: the walk is linear and already counted.
+- Charging the walk without remembering the position: a page of ordinary Cyrillic or Chinese text would run out of steps in a plain loop.
+- An index table per string: memory for every string, and most are ASCII or read in order.
+- A second remembered position: 8 bytes in every string, for the few loops that read one long text from both ends.
+- A higher price per digit instead of skipping the arithmetic: a comparison of a long text that is no number at all would pay it too.
+
+### A name lookup belongs to whoever waits for it (2026-12-22, n-dns-bounds)
+
+- **Decision:** a DNS query holds one of the eight shared places only while a caller waits for it. Receipts are counted per principal, `NetDnsQueryCancel` / `DnsQueryHold` give one back, and SERVFAIL or REFUSED ends the query. A process that finds no place waits for one within its own time budget and then gets "try again".
+- **Why:** a place stayed taken for 10 s although its caller had left after 3, so two programs that looked up dead names made every other program's lookups fail with "host not found".
+- **Revisit when:** programs hold all six process places on purpose. A share that shrinks with the number of processes that wait would then be the next step.
+
+Rejected:
+- A shorter life for every query: a slow resolver that answers after 4 s would never be heard, and dead lookups would still block for that time.
+- Cleaning up by PID at process exit: it does not help while the program lives, and a killed thread already unwinds its system call.
+- Dropping the query as soon as one receipt of a process is given up: all receipts of one process for a query are the same, so another thread would lose its answer.
+- Letting a newer lookup push out another process's: that is the attack the fixed share prevents.
+
+### `duetos-vmm` turns its debug exits on when a debugger takes the guest, not at start (2026-12-21, g-vmm)
+
+- `#DB`/`#BP` leave the guest only while the gdb stub is open or `vmm_dbg::Claim()` is in effect. WHP accepts a new `ExceptionExitBitmap` after partition setup, so the choice is made again before every vCPU run (`Vmm::SyncDebugOwner`). `--break` alone does not turn them on: with no `Claim()` nobody would answer the exit.
+- What is decided (which breakpoint is planted, pending or refused, who owns a trap, whether the guest waits for gdb) lives in `tools/vmm/src/debug/breakpoints.h` without Windows types and is proved by `tests/host/test_vmm_breakpoints.cpp`.
+- A breakpoint is in guest memory only while its side has control. It is put back at the physical address it was planted at.
+- Kernel addresses resolve through the loaded ELF segments when the page tables do not map them, so a breakpoint set at the first stop holds before paging is on.
+- The guest's own `int3` is given back as a pending software interrupt, which makes the CPU push the address behind it.
+- A step that another stop cuts short leaves `RFLAGS.TF` in a saved interrupt frame. `debug::SingleStep` keeps the address and stack pointer of each such step and recognises its late `#DB` by them; the VMM swallows it. `DR6` comes from the register: on AMD the exit's `ExceptionParameter` is 0 for a `#DB`.
+
+Rejected:
+- Exits always on: a run without a debugger would lose the kernel's own `int3` and `#DB` handling.
+- Only retrying a pending breakpoint after each exit: the first exit after paging comes in `long_mode_entry`, so earlier code would be missed.
+- Debug registers for early breakpoints: there are four, and the kernel uses them itself.
+- Treating every single-step `#DB` after a cut-short step as the debugger's: the kernel steps too, to put its own breakpoints back, and would lose that step.
+- Clearing `TF` in the saved frame at the stop: the frame may belong to a task that is not running, on a stack that only the scheduler knows.
+- Injecting `#BP` as a pending exception: WHP then refuses to run the vCPU (exit reason 5).
+
+### An AML evaluation has one budget, and hitting it refuses the whole evaluation (2026-12-22, n-audit-drivers)
+
+- Nesting, steps, delays and stack are counted for the evaluation as a whole, and the stack limit is measured, not derived from a depth. See [ACPI](../kernel/ACPI.md).
+
+Rejected:
+- Only raising the call depth for a Name: the operand, block and call limits still multiply to several times a task's stack, and a graph without a loop can run for years.
+- One depth limit small enough for the worst frame: the cost per level differs by a factor of five between the operators and between debug and release, so it would refuse real tables.
+- Leaving a Name that needs itself to the depth limits: a `Package` that holds itself fills the arena first, and came out as a value with holes.
+- Giving up only on the object that hit the limit: a `Package` would hand out a value with a hole in it.

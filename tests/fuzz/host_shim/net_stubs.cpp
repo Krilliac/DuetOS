@@ -156,8 +156,13 @@ namespace duetos::core
 u64 RandomU64()
 {
     static u64 s = 0x9E3779B97F4A7C15ull;
-    s = s * 6364136223846793005ull + 1442695040888963407ull;
-    return s;
+    u64 seen = __atomic_load_n(&s, __ATOMIC_RELAXED);
+    u64 next = 0;
+    do
+    {
+        next = seen * 6364136223846793005ull + 1442695040888963407ull;
+    } while (!__atomic_compare_exchange_n(&s, &seen, next, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED));
+    return next;
 }
 
 // firewall.cpp's FwInit seeds operator exceptions from the

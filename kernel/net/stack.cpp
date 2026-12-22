@@ -659,6 +659,16 @@ void UdpBindingUnbindExact(UdpBindingReceipt receipt)
     }
 }
 
+// A binding for `port` is live, or on its way out.
+bool UdpBindingExists(u16 port)
+{
+    const sync::SpinLockGuard guard(g_udp_lock);
+    for (const UdpBinding& binding : g_udp_bindings)
+        if ((binding.in_use || binding.closing) && binding.port == port)
+            return true;
+    return false;
+}
+
 void UdpBindingUnbindPort(u16 port)
 {
     UdpBindingReceipt receipt = kInvalidUdpBindingReceipt;
@@ -3383,7 +3393,7 @@ constexpr u32 kDnsSlotsPerOwner = 4;
 constexpr u32 kDnsSlotsForProcesses = kDnsSlots - 2;
 constexpr u32 kDnsWaitersMax = 8;                           // the last place is the kernel's
 constexpr u64 kDnsResendTicks = kDnsTicksPerSecond;         // a repeated request sends a lost packet again after this
-constexpr u64 kDnsQueryLifeTicks = 10 * kDnsTicksPerSecond; // longer than any caller waits
+constexpr u64 kDnsQueryLifeTicks = 10 * kDnsTicksPerSecond; // for a caller that forgot NetDnsQueryCancel
 
 enum class DnsPhase : u8
 {
@@ -3392,13 +3402,16 @@ enum class DnsPhase : u8
     Pending,    // on the wire
     Answered,   // result_ip is valid
     NoSuchName, // the resolver said so
+    Failed,     // the resolver said that it cannot answer
 };
 
-// One principal waiting for a query. All its receipts for that query are the same.
+// One principal waiting for a query. All its receipts for that query are the same, so they are counted: a thread that
+// gives up must not end the wait of another thread.
 struct DnsWaiter
 {
     u64 transaction;
     u64 owner;
+    u32 receipts;
 };
 
 // One query. ML-03: a reply is only accepted when it arrives from the resolver we queried, from UDP source port 53
@@ -3502,8 +3515,13 @@ u32 DnsProcessSlotsLocked()
 u64 DnsJoinLocked(DnsSlot& slot, u64 owner)
 {
     for (u32 i = 0; i < slot.waiter_count; ++i)
+    {
         if (slot.waiters[i].owner == owner)
+        {
+            ++slot.waiters[i].receipts;
             return slot.waiters[i].transaction;
+        }
+    }
     if (owner != kDnsOwnerKernel)
     {
         const u32 processes = DnsOtherProcessesLocked(slot, kDnsOwnerKernel);
@@ -3511,12 +3529,12 @@ u64 DnsJoinLocked(DnsSlot& slot, u64 owner)
         if (processes == kDnsWaitersMax - 1 || (processes == 0 && DnsProcessSlotsLocked() >= kDnsSlotsForProcesses))
             return 0;
     }
-    const DnsWaiter waiter{DnsNextTransactionLocked(), owner};
+    const DnsWaiter waiter{DnsNextTransactionLocked(), owner, 1};
     slot.waiters[slot.waiter_count++] = waiter;
     return waiter.transaction;
 }
 
-// `owner` stops waiting in `slot`; its receipt reads superseded from now on.
+// `owner` stops waiting in `slot`; all its receipts read superseded from now on.
 void DnsLeaveLocked(DnsSlot& slot, u64 owner)
 {
     u32 kept = 0;
@@ -3567,24 +3585,31 @@ DnsSlot* DnsPickSlotLocked(u64 owner)
     return reusable;
 }
 
+// A slot gives up its port before the UDP binding goes, which happens without g_dns_lock. Until then the port is taken
+// too: a new query would get that same binding and lose it a moment later. Takes g_udp_lock inside g_dns_lock.
 bool DnsPortTakenLocked(u16 port, const DnsSlot* except)
 {
     for (const DnsSlot& slot : g_dns_slots)
         if (&slot != except && slot.src_port == port)
             return true;
-    return false;
+    return UdpBindingExists(port);
 }
 
-// Collect the ports of queries that no longer need one, and drop queries nobody can still be waiting for. The ports
-// cannot be unbound here (that may sleep) nor in DnsOnUdp (it would wait for itself), so the next lookup does it.
-// `out` has room for kDnsSlots receipts.
-u32 DnsCollectPortsLocked(u64 now, UdpBindingReceipt* out)
+// Drop queries that are over their time. Before anything counts slots: they must not use up anybody's share.
+void DnsExpireLocked(u64 now)
+{
+    for (DnsSlot& slot : g_dns_slots)
+        if (slot.phase == DnsPhase::Pending && now - slot.started >= kDnsQueryLifeTicks)
+            slot.phase = DnsPhase::Free;
+}
+
+// Collect the ports of queries that no longer need one. The ports cannot be unbound here (that may sleep) nor in
+// DnsOnUdp (it would wait for itself), so the next lookup does it. `out` has room for kDnsSlots receipts.
+u32 DnsCollectPortsLocked(UdpBindingReceipt* out)
 {
     u32 count = 0;
     for (DnsSlot& slot : g_dns_slots)
     {
-        if (slot.phase == DnsPhase::Pending && now - slot.started >= kDnsQueryLifeTicks)
-            slot.phase = DnsPhase::Free;
         if (DnsPhaseActive(slot.phase) || !UdpBindingReceiptIsValid(slot.udp_binding))
             continue;
         out[count++] = slot.udp_binding;
@@ -3686,10 +3711,13 @@ void DnsOnUdp(u32 iface_index, Ipv4Address src_ip, u16 src_port, u16 dst_port, c
     if (xid != snapshot.xid)
         return;
     // Flags: QR=1 (response), OPCODE=0 (standard query), TC=0 (not truncated),
-    // RCODE=0 (no error) or 3 (no such name).
+    // RCODE=0 (no error), 3 (no such name), 2 (SERVFAIL) or 5 (REFUSED).
     const u16 flags = (u16(b[2]) << 8) | u16(b[3]);
     const u16 rcode = u16(flags & 0x000Fu);
-    if ((flags & 0x8000u) == 0 || (flags & 0x7800u) != 0 || (flags & 0x0200u) != 0 || (rcode != 0 && rcode != 3))
+    // "I cannot answer": no better one will come from the resolver we asked. One mDNS host of many cannot say so.
+    const bool server_failed = !snapshot.mdns && (rcode == 2 || rcode == 5);
+    if ((flags & 0x8000u) == 0 || (flags & 0x7800u) != 0 || (flags & 0x0200u) != 0 ||
+        (rcode != 0 && rcode != 3 && !server_failed))
         return;
     const u16 qdcount = (u16(b[4]) << 8) | u16(b[5]);
     const u16 ancount = (u16(b[6]) << 8) | u16(b[7]);
@@ -3698,7 +3726,7 @@ void DnsOnUdp(u32 iface_index, Ipv4Address src_ip, u16 src_port, u16 dst_port, c
         return;
     // "No such name", or a name without an A record. Only the resolver we asked can say so (AA or RA set), not a
     // referral and not one mDNS host of many.
-    const bool no_address = rcode == 3 || ancount == 0;
+    const bool no_address = !server_failed && (rcode == 3 || ancount == 0);
     if (no_address && (snapshot.mdns || (flags & 0x0480u) == 0))
         return;
 
@@ -3729,7 +3757,8 @@ void DnsOnUdp(u32 iface_index, Ipv4Address src_ip, u16 src_port, u16 dst_port, c
 
     // Walk answers looking for an IN A record matching the queried name (or
     // a validated CNAME target chain rooted at the queried name).
-    for (u32 i = 0; !no_address && i < ancount && off < len; ++i)
+    const bool has_records = !server_failed && !no_address;
+    for (u32 i = 0; has_records && i < ancount && off < len; ++i)
     {
         if (!DnsDecodeName(b, off, len, decoded_name, sizeof(decoded_name), &decoded_len, &off))
             return;
@@ -3784,7 +3813,7 @@ void DnsOnUdp(u32 iface_index, Ipv4Address src_ip, u16 src_port, u16 dst_port, c
                 break;
         }
     }
-    if (!no_address && addr_count == 0)
+    if (has_records && addr_count == 0)
         return;
 
     state_flags = sync::SpinLockAcquire(g_dns_lock);
@@ -3794,10 +3823,11 @@ void DnsOnUdp(u32 iface_index, Ipv4Address src_ip, u16 src_port, u16 dst_port, c
                           current.src_port == snapshot.src_port && IpEq(current.resolver_ip, snapshot.resolver_ip);
     if (accepted)
     {
-        current.phase = no_address ? DnsPhase::NoSuchName : DnsPhase::Answered;
+        current.phase = server_failed ? DnsPhase::Failed : no_address ? DnsPhase::NoSuchName : DnsPhase::Answered;
         current.decided = DnsNextTransactionLocked();
         current.result_ip = addrs[0];
-        if (!current.mdns && current.cache_epoch == g_dns_cache_epoch)
+        // A failure says nothing about the name, so it is not remembered.
+        if (!server_failed && !current.mdns && current.cache_epoch == g_dns_cache_epoch)
         {
             const DnsCacheKey key{current.binding, current.resolver_ip, current.query_name, current.query_name_len};
             if (no_address)
@@ -3907,22 +3937,25 @@ void NetDnsSetRouteHook(DnsRouteFn fn)
     __atomic_store_n(&g_dns_route_hook, fn, __ATOMIC_RELEASE);
 }
 
-bool NetDnsQueryA(u32 iface_index, Ipv4Address resolver_ip, const char* name, u64 owner, DnsQueryReceipt* out_receipt)
+DnsRoute NetDnsRouteFor(const char* name, u64 owner)
+{
+    if (name == nullptr)
+        return DnsRoute{.kind = DnsRouteKind::Refused};
+    const DnsRouteFn route_hook = __atomic_load_n(&g_dns_route_hook, __ATOMIC_ACQUIRE);
+    return route_hook != nullptr ? route_hook(name, owner) : DnsRoute{};
+}
+
+bool NetDnsQueryRouted(u32 iface_index, Ipv4Address resolver_ip, const char* name, u64 owner, const DnsRoute& route,
+                       DnsQueryReceipt* out_receipt)
 {
     if (out_receipt == nullptr)
         return false;
+    // A caller that asks again gives up its older receipt, but only at the end: that keeps the query, and with it the
+    // id and port, when it is the same name.
+    DnsQueryReceipt older = *out_receipt;
+    const DnsQueryHold give_up_older(older);
     *out_receipt = kInvalidDnsQueryReceipt;
-    if (name == nullptr)
-        return false;
-
-    // System name-resolution policy (net/name_resolver): every A lookup in the kernel passes
-    // through here, so this is where a name is kept off plaintext UDP/53. The hook may block (a
-    // DoH exchange), so it runs before the interface is pinned.
-    DnsRoute route{};
-    const DnsRouteFn route_hook = __atomic_load_n(&g_dns_route_hook, __ATOMIC_ACQUIRE);
-    if (route_hook != nullptr)
-        route = route_hook(name, owner);
-    if (route.kind == DnsRouteKind::Refused)
+    if (name == nullptr || route.kind == DnsRouteKind::Refused)
         return false;
 
     const InterfaceOperationGuard interface_guard(iface_index);
@@ -3969,6 +4002,7 @@ bool NetDnsQueryA(u32 iface_index, Ipv4Address resolver_ip, const char* name, u6
     const auto share = [&]() -> bool
     {
         const u64 now = NowTicks();
+        DnsExpireLocked(now);
         Ipv4Address cached{};
         const DnsCacheHit hit =
             mdns ? DnsCacheHit::Miss
@@ -3986,14 +4020,14 @@ bool NetDnsQueryA(u32 iface_index, Ipv4Address resolver_ip, const char* name, u6
         for (DnsSlot& slot : g_dns_slots)
         {
             if (!DnsPhaseActive(slot.phase) || slot.mdns != mdns || slot.cache_epoch != g_dns_cache_epoch ||
-                now - slot.started >= kDnsQueryLifeTicks || !NetInterfaceBindingEqual(slot.binding, binding) ||
-                !IpEq(slot.resolver_ip, resolver_ip) ||
+                !NetInterfaceBindingEqual(slot.binding, binding) || !IpEq(slot.resolver_ip, resolver_ip) ||
                 !DnsWireNameEqualCi(slot.query_name, slot.query_name_len, wire_name, name_len))
                 continue;
             const u64 joined = DnsJoinLocked(slot, owner);
             if (joined == 0)
             {
                 refused = true;
+                out_receipt->kind = DnsReceiptKind::Busy;
                 return true;
             }
             *out_receipt = DnsQueryReceipt{.binding = binding, .transaction = joined, .owner = owner};
@@ -4044,13 +4078,14 @@ bool NetDnsQueryA(u32 iface_index, Ipv4Address resolver_ip, const char* name, u6
         return !refused;
     }
     const u64 now = NowTicks();
-    u32 old_count = DnsCollectPortsLocked(now, old_ports);
+    u32 old_count = DnsCollectPortsLocked(old_ports);
     DnsSlot* const picked = DnsPickSlotLocked(owner);
     if (picked == nullptr)
     {
         sync::SpinLockRelease(g_dns_lock, state_flags);
         for (u32 i = 0; i < old_count; ++i)
             UdpBindingUnbindExact(old_ports[i]);
+        out_receipt->kind = DnsReceiptKind::Busy;
         return false;
     }
     DnsSlot& slot = *picked;
@@ -4067,7 +4102,7 @@ bool NetDnsQueryA(u32 iface_index, Ipv4Address resolver_ip, const char* name, u6
     slot.xid = xid;
     slot.src_port = sport;
     slot.query = transaction;
-    slot.waiters[0] = DnsWaiter{transaction, owner};
+    slot.waiters[0] = DnsWaiter{transaction, owner, 1};
     slot.waiter_count = 1;
     slot.started = now;
     slot.last_sent = now;
@@ -4101,7 +4136,8 @@ bool NetDnsQueryA(u32 iface_index, Ipv4Address resolver_ip, const char* name, u6
     if (!published || !bound)
     {
         UdpBindingUnbindExact(udp_binding);
-        DnsSignal(); // others may have joined
+        DnsSignal();                              // others may have joined
+        out_receipt->kind = DnsReceiptKind::Busy; // no free port binding
         return false;
     }
 
@@ -4124,10 +4160,20 @@ bool NetDnsQueryA(u32 iface_index, Ipv4Address resolver_ip, const char* name, u6
         UdpBindingUnbindExact(failed_binding);
         DnsSignal();
     }
-    if (!sent || !still_current)
+    if (!sent)
         return false;
+    // No longer current: the owner's other lookups pushed it out meanwhile. The receipt then reads superseded, as it
+    // does when that happens a moment later.
     *out_receipt = DnsQueryReceipt{.binding = binding, .transaction = transaction, .owner = owner};
     return true;
+}
+
+bool NetDnsQueryA(u32 iface_index, Ipv4Address resolver_ip, const char* name, u64 owner, DnsQueryReceipt* out_receipt)
+{
+    // System name-resolution policy (net/name_resolver): every A lookup in the kernel asks it first, here or in
+    // NetDnsResolveA, so this is where a name is kept off plaintext UDP/53. The hook may block (a DoH exchange), so
+    // it runs before the interface is pinned.
+    return NetDnsQueryRouted(iface_index, resolver_ip, name, owner, NetDnsRouteFor(name, owner), out_receipt);
 }
 
 bool NetDnsQueryA(u32 iface_index, Ipv4Address resolver_ip, const char* name, DnsQueryReceipt* out_receipt)
@@ -4142,6 +4188,7 @@ DnsResult NetDnsResultRead(DnsQueryReceipt receipt)
     // This receipt's answer can never be published.
     constexpr DnsResult kSuperseded{.resolved = false, .ip = {}, .superseded = true};
     constexpr DnsResult kNoSuchName{.resolved = false, .ip = {}, .superseded = true, .no_such_name = true};
+    constexpr DnsResult kFailed{.resolved = false, .ip = {}, .superseded = true, .server_failed = true};
     // Held across the read: the binding cannot retire between the check and the answer.
     const InterfaceOperationGuard interface_guard(receipt.binding.iface_index, receipt.binding.generation);
     if (!interface_guard)
@@ -4167,7 +4214,39 @@ DnsResult NetDnsResultRead(DnsQueryReceipt receipt)
     // A receipt naming another principal is never answered.
     if (waiter.owner != receipt.owner || DnsPhaseActive(phase))
         return DnsResult{};
+    if (phase == DnsPhase::Failed)
+        return kFailed;
     return phase == DnsPhase::Answered ? DnsResult{.resolved = true, .ip = ip, .superseded = false} : kNoSuchName;
+}
+
+void NetDnsQueryCancel(DnsQueryReceipt* receipt)
+{
+    if (receipt == nullptr)
+        return;
+    const DnsQueryReceipt given = *receipt;
+    *receipt = kInvalidDnsQueryReceipt;
+    if (!DnsQueryReceiptIsValid(given) || given.kind != DnsReceiptKind::Query)
+        return;
+    UdpBindingReceipt port = kInvalidUdpBindingReceipt;
+    DnsWaiter waiter{};
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_dns_lock);
+    DnsSlot* const slot = DnsFindTransactionLocked(given.transaction, &waiter);
+    // A decided query keeps its answer for the other receipts; its place is free for the next lookup anyway.
+    if (slot != nullptr && DnsPhaseActive(slot->phase) && waiter.owner == given.owner)
+    {
+        for (u32 i = 0; i < slot->waiter_count; ++i)
+            if (slot->waiters[i].owner == given.owner)
+                --slot->waiters[i].receipts;
+        if (waiter.receipts == 1)
+            DnsLeaveLocked(*slot, given.owner);
+        if (slot->waiter_count == 0)
+        {
+            port = slot->udp_binding;
+            *slot = {};
+        }
+    }
+    sync::SpinLockRelease(g_dns_lock, flags);
+    UdpBindingUnbindExact(port);
 }
 
 DnsResult NetDnsResultWait(DnsQueryReceipt receipt, u64 max_ticks)

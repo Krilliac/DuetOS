@@ -486,42 +486,34 @@ const char* TypeofString(const JsValue& v)
 
 // ----------------------- equality -----------------------
 
-static bool StrEq(const JsString* a, const JsString* b)
+static bool StrEq(const JsString* a, const JsString* b, u32& looked)
 {
+    looked = 0;
     if (a == b)
         return true;
     if (!a || !b)
         return (!a || a->len == 0) && (!b || b->len == 0);
     if (a->len == b->len)
     {
-        bool same = true;
-        for (u32 i = 0; i < a->len; ++i)
-        {
-            if (a->data[i] != b->data[i])
-            {
-                same = false;
-                break;
-            }
-        }
-        if (same)
+        while (looked < a->len && a->data[looked] == b->data[looked])
+            ++looked;
+        if (looked == a->len)
             return true;
     }
     if (JsStrIsAscii(a) && JsStrIsAscii(b))
         return false;
-    return CompareStringsUtf16(a, b) == 0;
+    // The second walk starts over: count the longer of the two.
+    u32 decoded = 0;
+    const bool equal = CompareStringsUtf16(a, b, &decoded) == 0;
+    if (decoded > looked)
+        looked = decoded;
+    return equal;
 }
 
-void ChargeStringCompare(Interp& I, const JsValue& a, const JsValue& b)
+bool StrictEquals(const JsValue& a, const JsValue& b, u32* looked)
 {
-    if (a.type != JsType::String || b.type != JsType::String || a.as.str == b.as.str || !a.as.str || !b.as.str)
-        return;
-    const u32 la = a.as.str->len;
-    const u32 lb = b.as.str->len;
-    I.ChargeBulk((la < lb ? la : lb) / kBulkBytesPerItem);
-}
-
-bool StrictEquals(Interp& I, const JsValue& a, const JsValue& b)
-{
+    if (looked)
+        *looked = 0;
     if (a.type != b.type)
         return false;
     switch (a.type)
@@ -534,11 +526,13 @@ bool StrictEquals(Interp& I, const JsValue& a, const JsValue& b)
     case JsType::Number:
         return NumCompare(a, b) == 0;
     case JsType::String:
-        // ASCII strings of different length differ without a look at the bytes.
-        if (a.as.str && b.as.str && a.as.str->len != b.as.str->len && JsStrIsAscii(a.as.str) && JsStrIsAscii(b.as.str))
-            return false;
-        ChargeStringCompare(I, a, b);
-        return StrEq(a.as.str, b.as.str);
+    {
+        u32 compared = 0;
+        const bool equal = StrEq(a.as.str, b.as.str, compared);
+        if (looked)
+            *looked = compared;
+        return equal;
+    }
     case JsType::Object:
         return a.as.obj == b.as.obj;
     case JsType::Function:
@@ -549,7 +543,23 @@ bool StrictEquals(Interp& I, const JsValue& a, const JsValue& b)
     return false;
 }
 
-static JsValue StringToNumberValue(const char* s, u32 len);
+bool StrictEquals(Interp& I, const JsValue& a, const JsValue& b)
+{
+    u32 looked = 0;
+    const bool equal = StrictEquals(a, b, &looked);
+    I.ChargeBulk(looked);
+    return equal;
+}
+
+int CompareStringsCharged(Interp& I, const JsString* a, const JsString* b)
+{
+    u32 looked = 0;
+    const int order = CompareStringsUtf16(a, b, &looked);
+    I.ChargeBulk(looked);
+    return order;
+}
+
+static JsValue StringToNumberValue(Interp& I, const JsString* str);
 
 // Loose == with full ToPrimitive / StringToNumber / Symbol semantics and
 // exception propagation.
@@ -570,8 +580,7 @@ Result<bool> LooseEqualsResult(Interp& I, const JsValue& a, const JsValue& b)
     // number vs string
     if (a.type == JsType::Number && b.type == JsType::String)
     {
-        I.ChargeBulk(b.as.str ? b.as.str->len / kBulkBytesPerItem : 0);
-        const JsValue bn = StringToNumberValue(b.as.str ? b.as.str->data : "", b.as.str ? b.as.str->len : 0);
+        const JsValue bn = StringToNumberValue(I, b.as.str);
         return NumCompare(a, bn) == 0;
     }
     if (a.type == JsType::String && b.type == JsType::Number)
@@ -707,7 +716,7 @@ static bool ParseRadixInt(const char* s, u32 start, u32 end, u32 radix, bool& is
                 v = v * radix + d;
             }
         }
-        else
+        else if (!Sf32IsInf(sf)) // stays infinite: no soft-float work for the rest of a long text
         {
             sf = Sf32Add(Sf32Mul(sf, radF), Sf32FromU32(d));
         }
@@ -848,7 +857,7 @@ bool ParseNumberText(const char* s, u32 len, bool& isInt, i64& iv, Sf32& fv)
                         intPart = intPart * 10u + d;
                     }
                 }
-                else
+                else if (!Sf32IsInf(intFloat))
                 {
                     intFloat = Sf32Add(Sf32Mul(intFloat, ten), Sf32FromU32(d));
                 }
@@ -915,10 +924,13 @@ bool ParseNumberText(const char* s, u32 len, bool& isInt, i64& iv, Sf32& fv)
     return true;
 }
 
-static JsValue StringToNumberValue(const char* s, u32 len)
+static JsValue StringToNumberValue(Interp& I, const JsString* str)
 {
-    if (!s)
+    if (!str || !str->data)
         return JsValue::Int(0);
+    const char* s = str->data;
+    const u32 len = str->len;
+    I.ChargeBulk(len);
     u32 i = 0;
     u32 e = len;
     TrimJsSpace(s, len, i, e);
@@ -947,8 +959,7 @@ Result<JsValue> ToNumber(Interp& I, const JsValue& v)
     case JsType::Boolean:
         return JsValue::Int(v.as.boolean ? 1 : 0);
     case JsType::String:
-        I.ChargeBulk(v.as.str ? v.as.str->len / kBulkBytesPerItem : 0);
-        return StringToNumberValue(v.as.str ? v.as.str->data : "", v.as.str ? v.as.str->len : 0);
+        return StringToNumberValue(I, v.as.str);
     case JsType::Symbol:
         return ThrowTypeError(I, "Cannot convert a Symbol value to a number");
     case JsType::Object:

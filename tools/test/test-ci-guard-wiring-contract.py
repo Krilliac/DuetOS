@@ -105,6 +105,7 @@ MANUAL: dict[str, str] = {
     "run-contract-tests.py": "wholesale runner rejected in Design-Decisions (B1 entry)",
     "stdin-focus-once.py": "manual QEMU keyboard-focus proof",
     "top-page-verdict.py": "called by tools/test/top-page-syscall-smoke.sh (build.yml tool-smokes); pinned by test-top-page-verdict-contract.py (build.yml)",
+    "vmm-live-breakpoints.py": "needs Windows (WHP), gdb and a kernel image; the decisions are proved by tests/host/test_vmm_breakpoints.cpp",
 }
 
 # Jobs that must gate both rolling publication jobs.

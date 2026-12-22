@@ -466,21 +466,7 @@ constexpr DragRestorePlacement ComputeDragRestorePlacement(u32 cursor_x, u32 cur
     return DragRestorePlacement{nx, ny, out_grab_x, out_grab_y};
 }
 
-constexpr i32 SaturatingAddI32(i32 a, i32 b)
-{
-    constexpr i64 kMin = -2147483647LL - 1LL;
-    constexpr i64 kMax = 2147483647LL;
-    const i64 sum = static_cast<i64>(a) + static_cast<i64>(b);
-    if (sum < kMin)
-    {
-        return static_cast<i32>(kMin);
-    }
-    if (sum > kMax)
-    {
-        return static_cast<i32>(kMax);
-    }
-    return static_cast<i32>(sum);
-}
+using input::SaturatingAddI32;
 
 // Drain queued same-button motion/wheel packets from `try_read` into `acc`.
 // Stops immediately on the first packet whose button mask differs from

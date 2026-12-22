@@ -107,6 +107,27 @@ static void test_dns_failure_is_not_200(void)
     close_chain(&c);
 }
 
+/* No answer in time says nothing about the name; every other failure stays "not resolved". */
+static void test_dns_timeout_is_a_timeout(void)
+{
+    static const struct
+    {
+        long long rc;
+        DWORD err;
+    } cases[] = {{-110, 12002u}, {-11, 12007u}, {-2, 12007u}, {-22, 12007u}};
+    for (unsigned int i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i)
+    {
+        w2a_sock_reset();
+        g_w2a_sock.resolve_rc = cases[i].rc;
+        Chain c = open_chain(80, 0);
+        g_w2a_last_error = 0;
+        W2A_EXPECT(WinHttpSendRequest(c.request, (const wchar_t16*)0, 0, (void*)0, 0, 0, 0) == 0);
+        W2A_EXPECT(g_w2a_last_error == cases[i].err);
+        W2A_EXPECT(g_w2a_sock.op_count[W2A_SOP_CREATE] == 0);
+        close_chain(&c);
+    }
+}
+
 static void test_connect_and_socket_failures(void)
 {
     w2a_sock_reset();
@@ -249,6 +270,7 @@ int main(void)
 {
     test_secure_request_never_plaintext();
     test_dns_failure_is_not_200();
+    test_dns_timeout_is_a_timeout();
     test_connect_and_socket_failures();
     test_header_length_honoured();
     test_resend_does_not_duplicate_headers();

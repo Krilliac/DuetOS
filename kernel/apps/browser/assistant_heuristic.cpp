@@ -2,6 +2,7 @@
 
 #include "apps/browser/omnibox_classify.h"
 #include "crypto/wipe.h"
+#include "util/utf8.h"
 
 /*
  * DuetOS browser — Assistant on-device engine & conversation model.
@@ -28,9 +29,15 @@ using duetos::u8;
 constexpr i64 kMaxI64 = 0x7FFFFFFFFFFFFFFFLL;
 constexpr i64 kMinI64 = static_cast<i64>(0x8000000000000000ULL);
 
-constexpr const char kWelcomeBanner[] = "On-device mode (local heuristic - no cloud calls).\n"
-                                        "Ask to summarize this page, list links, diagnose errors, "
-                                        "evaluate 0xFF / 256 KiB / 12*34, or check DuetOS shortcuts & commands.";
+// The same text for both modes, so it stays true when a remote model is configured
+// after it was written into the transcript.
+constexpr const char kWelcomeBanner[] =
+    "Page summaries, links, status, math and DuetOS help run on this device.\n"
+    "With a remote model configured (badge REMOTE) other questions are sent to it: only the question, "
+    "unless you start it with `@page ` to include this page's title, address and an excerpt.";
+
+constexpr const char kMathOverflow[] = "Math error: 64-bit integer overflow.";
+constexpr const char kThinking[] = "Thinking...";
 
 char LowerCh(char c)
 {
@@ -66,6 +73,29 @@ u32 StrLen32(const char* s)
     return n;
 }
 
+// A byte-bounded copy can stop inside a UTF-8 sequence; drop the partial tail.
+void DropPartialUtf8(char* s, u32* len)
+{
+    u32 p = *len;
+    u32 cont = 0u;
+    while (p > 0u && cont < 3u && duetos::util::Utf8IsContinuation(s[p - 1u]))
+    {
+        --p;
+        ++cont;
+    }
+    if (p == 0u)
+    {
+        return;
+    }
+    const u8 lead = static_cast<u8>(s[p - 1u]);
+    const u32 need = (lead >= 0xF0u) ? 3u : ((lead >= 0xE0u) ? 2u : ((lead >= 0xC2u) ? 1u : 0u));
+    if (need > cont)
+    {
+        *len = p - 1u;
+        s[*len] = '\0';
+    }
+}
+
 void CopyZ(char* dst, u32 cap, const char* src)
 {
     if (dst == nullptr || cap == 0u)
@@ -81,6 +111,10 @@ void CopyZ(char* dst, u32 cap, const char* src)
         }
     }
     dst[i] = '\0';
+    if (src != nullptr && src[i] != '\0')
+    {
+        DropPartialUtf8(dst, &i);
+    }
 }
 
 void AppendLit(char* out, u32 cap, u32* pos, const char* s)
@@ -96,6 +130,10 @@ void AppendLit(char* out, u32 cap, u32* pos, const char* s)
     if (*pos < cap)
     {
         out[*pos] = '\0';
+    }
+    if (*s != '\0')
+    {
+        DropPartialUtf8(out, pos);
     }
 }
 
@@ -115,13 +153,19 @@ void AppendSlice(char* out, u32 cap, u32* pos, const char* s, u32 len)
     {
         return;
     }
-    for (u32 i = 0u; i < len && s[i] != '\0' && *pos + 1u < cap; ++i)
+    u32 i = 0u;
+    for (; i < len && s[i] != '\0' && *pos + 1u < cap; ++i)
     {
         out[(*pos)++] = s[i];
     }
     if (*pos < cap)
     {
         out[*pos] = '\0';
+    }
+    // `i >= len` is tested first: `s` need not be readable past the slice.
+    if (i >= len || s[i] != '\0')
+    {
+        DropPartialUtf8(out, pos);
     }
 }
 
@@ -451,16 +495,6 @@ bool CheckedSubI64(i64 a, i64 b, i64* out)
     return true;
 }
 
-bool CheckedNegI64(i64 a, i64* out)
-{
-    if (a == kMinI64)
-    {
-        return false;
-    }
-    *out = -a;
-    return true;
-}
-
 bool CheckedMulI64(i64 a, i64 b, i64* out)
 {
     const bool neg = (a < 0) != (b < 0);
@@ -495,7 +529,9 @@ bool CheckedMulI64(i64 a, i64 b, i64* out)
 // Number, Base, Unit & Expression Evaluators
 // ============================================================================
 
-bool ParseUnsignedLiteral(const char* s, u32* ioPos, u64* outVal, u32* outBase)
+// With `outOverflow` an out-of-range literal is consumed and flagged; without it
+// the call fails.
+bool ParseUnsignedLiteral(const char* s, u32* ioPos, u64* outVal, u32* outBase, bool* outOverflow = nullptr)
 {
     u32 p = *ioPos;
     u32 base = 10u;
@@ -544,7 +580,14 @@ bool ParseUnsignedLiteral(const char* s, u32* ioPos, u64* outVal, u32* outBase)
         }
         if (acc > (~0ULL - static_cast<u64>(d)) / static_cast<u64>(base))
         {
-            return false; // u64 overflow
+            if (outOverflow == nullptr)
+            {
+                return false;
+            }
+            *outOverflow = true;
+            ++digits;
+            ++p;
+            continue;
         }
         acc = acc * static_cast<u64>(base) + static_cast<u64>(d);
         ++digits;
@@ -682,7 +725,7 @@ bool TryFormatBaseConversion(const char* query, char* out, u32 cap)
     return true;
 }
 
-bool ParseScaledDecimal(const char* s, u32* ioPos, u64* outWhole, u64* outMilli, bool* outHasDot)
+bool ParseScaledDecimal(const char* s, u32* ioPos, u64* outWhole, u64* outMilli, bool* outHasDot, bool* outOverflow)
 {
     u32 p = *ioPos;
     if (!IsDigit(s[p]))
@@ -700,7 +743,9 @@ bool ParseScaledDecimal(const char* s, u32* ioPos, u64* outWhole, u64* outMilli,
         const u32 d = static_cast<u32>(s[p] - '0');
         if (whole > (~0ULL - d) / 10ULL)
         {
-            return false;
+            *outOverflow = true;
+            ++p;
+            continue;
         }
         whole = whole * 10ULL + d;
         ++p;
@@ -829,10 +874,16 @@ bool TryFormatUnitConversion(const char* query, char* out, u32 cap)
     u64 whole = 0ULL;
     u64 milli = 0ULL;
     bool hasDot = false;
-    if (!ParseScaledDecimal(p, &pos, &whole, &milli, &hasDot))
+    bool tooBig = false;
+    if (!ParseScaledDecimal(p, &pos, &whole, &milli, &hasDot, &tooBig))
     {
         return false;
     }
+    const auto overflow = [&]()
+    {
+        WriteReply(out, cap, kMathOverflow);
+        return true;
+    };
     const u32 numEnd = pos;
     while (p[pos] == ' ')
     {
@@ -864,11 +915,43 @@ bool TryFormatUnitConversion(const char* query, char* out, u32 cap)
             {
                 ++pos;
             }
-            const char tgt = LowerCh(p[pos]);
-            if ((fromC && tgt == 'f') || (!fromC && tgt == 'c'))
+            // The target is one whole word, the other scale, and the line
+            // ends there: "100 f in california" is a search, not 37.8 C.
+            char target[12] = {};
+            u32 targetLen = 0u;
+            while (IsAlpha(p[pos]))
             {
-                const i64 mVal = (neg ? -1LL : 1LL) * (static_cast<i64>(whole) * 1000LL + static_cast<i64>(milli));
-                const i64 resMilli = fromC ? ((mVal * 9LL) / 5LL + 32000LL) : (((mVal - 32000LL) * 5LL) / 9LL);
+                if (targetLen + 1u < sizeof(target))
+                {
+                    target[targetLen] = LowerCh(p[pos]);
+                }
+                ++targetLen;
+                ++pos;
+            }
+            while (p[pos] == ' ' || p[pos] == '?')
+            {
+                ++pos;
+            }
+            const bool wholeLine = p[pos] == '\0' && targetLen < sizeof(target);
+            const bool toF = StrEq(target, "f") || StrEq(target, "fahrenheit");
+            const bool toC = StrEq(target, "c") || StrEq(target, "celsius");
+            if (wholeLine && ((fromC && toF) || (!fromC && toC)))
+            {
+                // The input in thousandths of a degree; every step is checked.
+                if (tooBig || whole > static_cast<u64>(kMaxI64 - 999) / 1000ULL)
+                {
+                    return overflow();
+                }
+                const i64 magnitude = static_cast<i64>(whole * 1000ULL + milli);
+                const i64 mVal = neg ? -magnitude : magnitude;
+                i64 scaled = 0;
+                const bool ok = fromC ? CheckedMulI64(mVal, 9, &scaled)
+                                      : (CheckedSubI64(mVal, 32000, &scaled) && CheckedMulI64(scaled, 5, &scaled));
+                if (!ok)
+                {
+                    return overflow();
+                }
+                const i64 resMilli = fromC ? (scaled / 5 + 32000) : (scaled / 9);
                 u32 o = 0u;
                 AppendSlice(out, cap, &o, p, numEnd);
                 AppendLit(out, cap, &o, fromC ? " C = " : " F = ");
@@ -913,6 +996,10 @@ bool TryFormatUnitConversion(const char* query, char* out, u32 cap)
             }
             if ((fromMs && StrEqCi(p + pos, "s")) || (!fromMs && StrEqCi(p + pos, "ms")))
             {
+                if (tooBig || whole > (~0ULL - milli) / 1000ULL)
+                {
+                    return overflow();
+                }
                 u32 o = 0u;
                 AppendSlice(out, cap, &o, p, unitStart + unitLen);
                 AppendLit(out, cap, &o, " = ");
@@ -981,16 +1068,16 @@ bool TryFormatUnitConversion(const char* query, char* out, u32 cap)
     }
 
     u64 totalBytes = 0ULL;
-    if (!CheckedMulU64(whole, factor, &totalBytes))
+    if (tooBig || !CheckedMulU64(whole, factor, &totalBytes))
     {
-        return false;
+        return overflow();
     }
     if (hasDot && milli > 0ULL)
     {
         u64 fracPart = 0ULL;
-        if (!CheckedMulU64(factor, milli, &fracPart))
+        if (!CheckedMulU64(factor, milli, &fracPart) || totalBytes > ~0ULL - fracPart / 1000ULL)
         {
-            return false;
+            return overflow();
         }
         totalBytes += fracPart / 1000ULL;
     }
@@ -1049,22 +1136,171 @@ bool TryFormatUnitConversion(const char* query, char* out, u32 cap)
 enum class ExprErr : u8
 {
     None = 0,
-    Syntax = 1,
-    DivZero = 2,
-    Overflow = 3,
+    DivZero = 1,
+    Overflow = 2,
+    NotInteger = 3,
 };
 
+// The one value the calculator computes with: an integer (den == 1), an exact
+// reduced fraction (den > 1), or an error that every later operation keeps.
+struct CalcValue
+{
+    i64 num = 0;
+    i64 den = 1;
+    ExprErr err = ExprErr::None;
+};
+
+CalcValue CalcError(ExprErr e)
+{
+    return CalcValue{0, 1, e};
+}
+
+u64 Gcd(u64 a, u64 b)
+{
+    while (b != 0ULL)
+    {
+        const u64 t = a % b;
+        a = b;
+        b = t;
+    }
+    return a;
+}
+
+CalcValue MakeRatio(bool neg, u64 num, u64 den)
+{
+    if (den == 0ULL)
+    {
+        return CalcError(ExprErr::DivZero);
+    }
+    const u64 g = Gcd(num, den); // > 0 because den > 0
+    num /= g;
+    den /= g;
+    const u64 numMax = neg ? 0x8000000000000000ULL : static_cast<u64>(kMaxI64);
+    if (den > static_cast<u64>(kMaxI64) || num > numMax)
+    {
+        return CalcError(ExprErr::Overflow);
+    }
+    i64 n = static_cast<i64>(num);
+    if (neg && num != 0ULL)
+    {
+        n = (num == 0x8000000000000000ULL) ? kMinI64 : -static_cast<i64>(num);
+    }
+    return CalcValue{n, static_cast<i64>(den), ExprErr::None};
+}
+
+CalcValue CalcAdd(const CalcValue& a, const CalcValue& b, bool subtract)
+{
+    if (a.err != ExprErr::None || b.err != ExprErr::None)
+    {
+        return (a.err != ExprErr::None) ? a : b;
+    }
+    const i64 g = static_cast<i64>(Gcd(static_cast<u64>(a.den), static_cast<u64>(b.den)));
+    i64 left = 0;
+    i64 right = 0;
+    i64 num = 0;
+    i64 den = 0;
+    if (!CheckedMulI64(a.num, b.den / g, &left) || !CheckedMulI64(b.num, a.den / g, &right) ||
+        !(subtract ? CheckedSubI64(left, right, &num) : CheckedAddI64(left, right, &num)) ||
+        !CheckedMulI64(a.den, b.den / g, &den))
+    {
+        return CalcError(ExprErr::Overflow);
+    }
+    return MakeRatio(num < 0, AbsI64ToU64(num), static_cast<u64>(den));
+}
+
+// a * b, or a / b when `divide`. Common factors cancel first, so only a result
+// that really is out of range overflows.
+CalcValue CalcMulDiv(const CalcValue& a, const CalcValue& b, bool divide)
+{
+    if (a.err != ExprErr::None || b.err != ExprErr::None)
+    {
+        return (a.err != ExprErr::None) ? a : b;
+    }
+    if (divide && b.num == 0)
+    {
+        return CalcError(ExprErr::DivZero);
+    }
+    const u64 an = AbsI64ToU64(a.num);
+    const u64 bn = divide ? static_cast<u64>(b.den) : AbsI64ToU64(b.num);
+    const u64 ad = static_cast<u64>(a.den);
+    const u64 bd = divide ? AbsI64ToU64(b.num) : static_cast<u64>(b.den);
+    const u64 g1 = Gcd(an, bd);
+    const u64 g2 = Gcd(bn, ad);
+    u64 num = 0ULL;
+    u64 den = 0ULL;
+    if (!CheckedMulU64(an / g1, bn / g2, &num) || !CheckedMulU64(ad / g2, bd / g1, &den))
+    {
+        return CalcError(ExprErr::Overflow);
+    }
+    return MakeRatio((a.num < 0) != (b.num < 0), num, den);
+}
+
+enum class IntOp : u8
+{
+    Mod,
+    Shl,
+    Shr,
+    And,
+    Xor,
+    Or,
+};
+
+// Operators that only mean something on whole numbers.
+CalcValue CalcIntOp(const CalcValue& a, const CalcValue& b, IntOp op)
+{
+    if (a.err != ExprErr::None || b.err != ExprErr::None)
+    {
+        return (a.err != ExprErr::None) ? a : b;
+    }
+    if (a.den != 1 || b.den != 1)
+    {
+        return CalcError(ExprErr::NotInteger);
+    }
+    const i64 x = a.num;
+    const i64 y = b.num;
+    const u64 ux = static_cast<u64>(x);
+    const u64 uy = static_cast<u64>(y);
+    switch (op)
+    {
+    case IntOp::Mod:
+        if (y == 0)
+        {
+            return CalcError(ExprErr::DivZero);
+        }
+        return CalcValue{(y == -1) ? 0 : (x % y)};
+    case IntOp::Shl:
+        if (y < 0 || y > 63 || x > (kMaxI64 >> y) || x < (kMinI64 >> y))
+        {
+            return CalcError(ExprErr::Overflow);
+        }
+        return CalcValue{static_cast<i64>(ux << uy)};
+    case IntOp::Shr:
+        if (y < 0 || y > 63)
+        {
+            return CalcError(ExprErr::Overflow);
+        }
+        return CalcValue{x >> y}; // arithmetic: -8 >> 1 == -4
+    case IntOp::And:
+        return CalcValue{static_cast<i64>(ux & uy)};
+    case IntOp::Xor:
+        return CalcValue{static_cast<i64>(ux ^ uy)};
+    case IntOp::Or:
+        return CalcValue{static_cast<i64>(ux | uy)};
+    }
+    return CalcError(ExprErr::Overflow);
+}
+
+// Recursive descent over the whole line. A syntax error stops the parse; value
+// errors (CalcValue::err) do not, so "1/0 + 2" still parses as an expression.
 struct ExprParser
 {
     const char* src = nullptr;
     u32 pos = 0;
     u32 depth = 0;
     bool sawOperator = false;
+    bool sawBinaryOp = false;
     bool sawHexOrBin = false;
-    bool topDivHasRem = false;
-    i64 topDivNum = 0;
-    i64 topDivDen = 1;
-    ExprErr err = ExprErr::None;
+    bool bad = false;
 
     void SkipWs()
     {
@@ -1074,301 +1310,289 @@ struct ExprParser
         }
     }
 
-    i64 ParseBitOr()
+    void TakeBinary(u32 width)
     {
-        i64 lhs = ParseBitXor();
-        while (err == ExprErr::None)
+        pos += width;
+        sawOperator = true;
+        sawBinaryOp = true;
+    }
+
+    CalcValue ParseBitOr()
+    {
+        CalcValue v = ParseBitXor();
+        while (!bad)
         {
             SkipWs();
-            if (src[pos] == '|' && src[pos + 1u] != '|')
-            {
-                ++pos;
-                sawOperator = true;
-                const i64 rhs = ParseBitXor();
-                lhs = static_cast<i64>(static_cast<u64>(lhs) | static_cast<u64>(rhs));
-            }
-            else
+            if (src[pos] != '|' || src[pos + 1u] == '|')
             {
                 break;
             }
+            TakeBinary(1u);
+            const CalcValue rhs = ParseBitXor();
+            v = CalcIntOp(v, rhs, IntOp::Or);
         }
-        return lhs;
+        return v;
     }
 
-    i64 ParseBitXor()
+    CalcValue ParseBitXor()
     {
-        i64 lhs = ParseBitAnd();
-        while (err == ExprErr::None)
+        CalcValue v = ParseBitAnd();
+        while (!bad)
         {
             SkipWs();
-            if (src[pos] == '^')
-            {
-                ++pos;
-                sawOperator = true;
-                const i64 rhs = ParseBitAnd();
-                lhs = static_cast<i64>(static_cast<u64>(lhs) ^ static_cast<u64>(rhs));
-            }
-            else
+            if (src[pos] != '^')
             {
                 break;
             }
+            TakeBinary(1u);
+            const CalcValue rhs = ParseBitAnd();
+            v = CalcIntOp(v, rhs, IntOp::Xor);
         }
-        return lhs;
+        return v;
     }
 
-    i64 ParseBitAnd()
+    CalcValue ParseBitAnd()
     {
-        i64 lhs = ParseShift();
-        while (err == ExprErr::None)
+        CalcValue v = ParseShift();
+        while (!bad)
         {
             SkipWs();
-            if (src[pos] == '&' && src[pos + 1u] != '&')
-            {
-                ++pos;
-                sawOperator = true;
-                const i64 rhs = ParseShift();
-                lhs = static_cast<i64>(static_cast<u64>(lhs) & static_cast<u64>(rhs));
-            }
-            else
+            if (src[pos] != '&' || src[pos + 1u] == '&')
             {
                 break;
             }
+            TakeBinary(1u);
+            const CalcValue rhs = ParseShift();
+            v = CalcIntOp(v, rhs, IntOp::And);
         }
-        return lhs;
+        return v;
     }
 
-    i64 ParseShift()
+    CalcValue ParseShift()
     {
-        i64 lhs = ParseAddSub();
-        while (err == ExprErr::None)
+        CalcValue v = ParseAddSub();
+        while (!bad)
         {
             SkipWs();
-            if (src[pos] == '<' && src[pos + 1u] == '<')
-            {
-                pos += 2u;
-                sawOperator = true;
-                const i64 rhs = ParseAddSub();
-                if (err != ExprErr::None)
-                {
-                    return 0;
-                }
-                if (rhs < 0 || rhs >= 63)
-                {
-                    err = ExprErr::Overflow;
-                    return 0;
-                }
-                lhs = static_cast<i64>(static_cast<u64>(lhs) << static_cast<u32>(rhs));
-            }
-            else if (src[pos] == '>' && src[pos + 1u] == '>')
-            {
-                pos += 2u;
-                sawOperator = true;
-                const i64 rhs = ParseAddSub();
-                if (err != ExprErr::None)
-                {
-                    return 0;
-                }
-                if (rhs < 0 || rhs >= 63)
-                {
-                    err = ExprErr::Overflow;
-                    return 0;
-                }
-                lhs = static_cast<i64>(static_cast<u64>(lhs) >> static_cast<u32>(rhs));
-            }
-            else
+            const char c = src[pos];
+            if ((c != '<' && c != '>') || src[pos + 1u] != c)
             {
                 break;
             }
+            TakeBinary(2u);
+            const CalcValue rhs = ParseAddSub();
+            v = CalcIntOp(v, rhs, (c == '<') ? IntOp::Shl : IntOp::Shr);
         }
-        return lhs;
+        return v;
     }
 
-    i64 ParseAddSub()
+    CalcValue ParseAddSub()
     {
-        i64 lhs = ParseMulDiv();
-        while (err == ExprErr::None)
+        CalcValue v = ParseMulDiv();
+        while (!bad)
         {
             SkipWs();
             const char op = src[pos];
-            if (op == '+' || op == '-')
-            {
-                ++pos;
-                sawOperator = true;
-                topDivHasRem = false;
-                const i64 rhs = ParseMulDiv();
-                if (err != ExprErr::None)
-                {
-                    return 0;
-                }
-                i64 next = 0;
-                const bool ok = (op == '+') ? CheckedAddI64(lhs, rhs, &next) : CheckedSubI64(lhs, rhs, &next);
-                if (!ok)
-                {
-                    err = ExprErr::Overflow;
-                    return 0;
-                }
-                lhs = next;
-            }
-            else
+            if (op != '+' && op != '-')
             {
                 break;
             }
+            TakeBinary(1u);
+            const CalcValue rhs = ParseMulDiv();
+            v = CalcAdd(v, rhs, op == '-');
         }
-        return lhs;
+        return v;
     }
 
-    i64 ParseMulDiv()
+    CalcValue ParseMulDiv()
     {
-        i64 lhs = ParseUnary();
-        while (err == ExprErr::None)
+        CalcValue v = ParseUnary();
+        while (!bad)
         {
             SkipWs();
             const char op = src[pos];
-            if (op == '*' || op == '/' || op == '%')
-            {
-                ++pos;
-                sawOperator = true;
-                const i64 rhs = ParseUnary();
-                if (err != ExprErr::None)
-                {
-                    return 0;
-                }
-                if (op == '*')
-                {
-                    topDivHasRem = false;
-                    i64 next = 0;
-                    if (!CheckedMulI64(lhs, rhs, &next))
-                    {
-                        err = ExprErr::Overflow;
-                        return 0;
-                    }
-                    lhs = next;
-                }
-                else
-                {
-                    if (rhs == 0)
-                    {
-                        err = ExprErr::DivZero;
-                        return 0;
-                    }
-                    if (lhs == kMinI64 && rhs == -1)
-                    {
-                        err = ExprErr::Overflow;
-                        return 0;
-                    }
-                    if (op == '/' && (lhs % rhs) != 0 && depth == 0u)
-                    {
-                        topDivHasRem = true;
-                        topDivNum = lhs;
-                        topDivDen = rhs;
-                    }
-                    else
-                    {
-                        topDivHasRem = false;
-                    }
-                    lhs = (op == '/') ? (lhs / rhs) : (lhs % rhs);
-                }
-            }
-            else
+            if (op != '*' && op != '/' && op != '%')
             {
                 break;
             }
+            TakeBinary(1u);
+            const CalcValue rhs = ParseUnary();
+            v = (op == '%') ? CalcIntOp(v, rhs, IntOp::Mod) : CalcMulDiv(v, rhs, op == '/');
         }
-        return lhs;
+        return v;
     }
 
-    i64 ParseUnary()
+    CalcValue ParseUnary()
     {
-        if (err != ExprErr::None)
+        // Bounds the recursion (parentheses and prefix operators) on the kernel stack.
+        if (bad || depth >= 24u)
         {
-            return 0;
-        }
-        if (depth >= 24u)
-        {
-            err = ExprErr::Syntax;
-            return 0;
+            bad = true;
+            return CalcValue{};
         }
         SkipWs();
-        if (src[pos] == '+')
+        const char c = src[pos];
+        if (c != '+' && c != '-' && c != '~')
         {
-            ++pos;
-            ++depth;
-            const i64 v = ParseUnary();
-            --depth;
+            return ParsePrimary();
+        }
+        ++pos;
+        ++depth;
+        const CalcValue v = ParseUnary();
+        --depth;
+        if (c == '+')
+        {
             return v;
         }
-        if (src[pos] == '-')
+        sawOperator = true;
+        if (v.err != ExprErr::None)
         {
-            ++pos;
-            sawOperator = true;
-            ++depth;
-            const i64 v = ParseUnary();
-            --depth;
-            if (err != ExprErr::None)
-            {
-                return 0;
-            }
-            i64 neg = 0;
-            if (!CheckedNegI64(v, &neg))
-            {
-                err = ExprErr::Overflow;
-                return 0;
-            }
-            return neg;
+            return v;
         }
-        if (src[pos] == '~')
+        if (c == '-')
         {
-            ++pos;
-            sawOperator = true;
-            ++depth;
-            const i64 v = ParseUnary();
-            --depth;
-            return static_cast<i64>(~static_cast<u64>(v));
+            return MakeRatio(v.num > 0, AbsI64ToU64(v.num), static_cast<u64>(v.den));
         }
-        return ParsePrimary();
+        if (v.den != 1)
+        {
+            return CalcError(ExprErr::NotInteger);
+        }
+        return CalcValue{static_cast<i64>(~static_cast<u64>(v.num))};
     }
 
-    i64 ParsePrimary()
+    CalcValue ParsePrimary()
     {
         SkipWs();
         if (src[pos] == '(')
         {
             ++pos;
             ++depth;
-            const i64 v = ParseBitOr();
+            const CalcValue v = ParseBitOr();
             --depth;
             SkipWs();
             if (src[pos] != ')')
             {
-                err = ExprErr::Syntax;
-                return 0;
+                bad = true;
+                return CalcValue{};
             }
             ++pos;
             return v;
         }
         u64 raw = 0ULL;
         u32 base = 10u;
-        if (!ParseUnsignedLiteral(src, &pos, &raw, &base))
+        bool tooBig = false;
+        if (!ParseUnsignedLiteral(src, &pos, &raw, &base, &tooBig))
         {
-            err = ExprErr::Syntax;
-            return 0;
+            bad = true;
+            return CalcValue{};
         }
         if (base != 10u)
         {
             sawHexOrBin = true;
         }
-        if (raw > static_cast<u64>(kMaxI64))
+        // A 64-bit hex / binary / octal literal is a bit pattern; a decimal one is a value.
+        if (tooBig || (base == 10u && raw > static_cast<u64>(kMaxI64)))
         {
-            if (base != 10u)
-            {
-                return static_cast<i64>(raw);
-            }
-            err = ExprErr::Overflow;
-            return 0;
+            return CalcError(ExprErr::Overflow);
         }
-        return static_cast<i64>(raw);
+        return CalcValue{static_cast<i64>(raw)};
+    }
+
+    // Parse all of `src`; false when it is not one expression.
+    bool Parse(CalcValue* out)
+    {
+        *out = ParseBitOr();
+        SkipWs();
+        return !bad && src[pos] == '\0';
     }
 };
+
+// Copy without the trailing spaces and '?' of "what is 12*34 ?".
+void CopyExpression(const char* text, char (&cleaned)[kAssistantInputMax])
+{
+    CopyZ(cleaned, sizeof(cleaned), text);
+    u32 len = StrLen32(cleaned);
+    while (len > 0u && (cleaned[len - 1u] == ' ' || cleaned[len - 1u] == '?'))
+    {
+        cleaned[--len] = '\0';
+    }
+}
+
+// True when all of `text` is an expression with at least one two-operand operator.
+bool ParsesAsBinaryExpression(const char* text)
+{
+    char cleaned[kAssistantInputMax] = {};
+    CopyExpression(text, cleaned);
+    ExprParser parser{};
+    parser.src = cleaned;
+    CalcValue value{};
+    return parser.Parse(&value) && parser.sawBinaryOp;
+}
+
+// Exact fraction as a decimal to 3 places ('~' when rounded), then the fraction
+// with its truncated quotient and remainder.
+void AppendFraction(char* out, u32 cap, u32* pos, const CalcValue& v)
+{
+    const u64 den = static_cast<u64>(v.den);
+    const u64 mag = AbsI64ToU64(v.num);
+    u64 whole = mag / den;
+    u64 rem = mag % den;
+    u32 frac = 0u;
+    for (u32 place = 0u; place < 3u; ++place)
+    {
+        // rem * 10 / den by repeated addition: acc and rem stay below den < 2^63.
+        u64 acc = 0ULL;
+        u32 digit = 0u;
+        for (u32 k = 0u; k < 10u; ++k)
+        {
+            acc += rem;
+            if (acc >= den)
+            {
+                acc -= den;
+                ++digit;
+            }
+        }
+        rem = acc;
+        frac = frac * 10u + digit;
+    }
+    const bool inexact = rem != 0ULL;
+    if (rem >= den - rem)
+    {
+        ++frac;
+    }
+    if (frac >= 1000u)
+    {
+        frac = 0u;
+        ++whole;
+    }
+    if (inexact)
+    {
+        AppendChar(out, cap, pos, '~');
+    }
+    if (v.num < 0 && (whole != 0ULL || frac != 0u))
+    {
+        AppendChar(out, cap, pos, '-');
+    }
+    AppendU64Dec(out, cap, pos, whole);
+    if (frac != 0u)
+    {
+        AppendChar(out, cap, pos, '.');
+        for (u32 scale = 100u; frac != 0u; scale /= 10u)
+        {
+            AppendChar(out, cap, pos, static_cast<char>('0' + frac / scale));
+            frac %= scale;
+        }
+    }
+    AppendLit(out, cap, pos, " (exact ");
+    AppendI64Dec(out, cap, pos, v.num);
+    AppendChar(out, cap, pos, '/');
+    AppendI64Dec(out, cap, pos, v.den);
+    AppendLit(out, cap, pos, ", quot ");
+    AppendI64Dec(out, cap, pos, v.num / v.den);
+    AppendLit(out, cap, pos, ", rem ");
+    AppendI64Dec(out, cap, pos, v.num % v.den);
+    AppendChar(out, cap, pos, ')');
+}
 
 bool TryFormatMathExpression(const char* query, char* out, u32 cap)
 {
@@ -1402,103 +1626,58 @@ bool TryFormatMathExpression(const char* query, char* out, u32 cap)
     {
         ++p;
     }
-    if (*p == '\0')
-    {
-        return false;
-    }
 
-    // Strip optional trailing '?' for questions like "what is 12*34?".
     char cleaned[kAssistantInputMax] = {};
-    CopyZ(cleaned, sizeof(cleaned), p);
-    u32 clen = StrLen32(cleaned);
-    while (clen > 0u && (cleaned[clen - 1u] == ' ' || cleaned[clen - 1u] == '?'))
-    {
-        cleaned[--clen] = '\0';
-    }
-    if (clen == 0u)
+    CopyExpression(p, cleaned);
+    if (cleaned[0] == '\0')
     {
         return false;
     }
 
     ExprParser parser{};
     parser.src = cleaned;
-    const i64 val = parser.ParseBitOr();
-    parser.SkipWs();
-    if (parser.src[parser.pos] != '\0')
-    {
-        return false;
-    }
-    if (!hadExplicitPrefix && !parser.sawOperator)
+    CalcValue value{};
+    if (!parser.Parse(&value) || (!hadExplicitPrefix && !parser.sawOperator))
     {
         return false;
     }
 
-    if (parser.err == ExprErr::DivZero)
+    switch (value.err)
     {
+    case ExprErr::DivZero:
         WriteReply(out, cap, "Math error: division by zero.");
         return true;
-    }
-    if (parser.err == ExprErr::Overflow)
-    {
-        WriteReply(out, cap, "Math error: 64-bit integer overflow.");
+    case ExprErr::Overflow:
+        WriteReply(out, cap, kMathOverflow);
         return true;
-    }
-    if (parser.err != ExprErr::None)
-    {
-        return false;
+    case ExprErr::NotInteger:
+        WriteReply(out, cap, "Math error: bitwise, shift and % operators need whole numbers.");
+        return true;
+    case ExprErr::None:
+        break;
     }
 
+    // The output form depends only on the final value.
     u32 o = 0u;
     AppendLit(out, cap, &o, cleaned);
     AppendLit(out, cap, &o, " = ");
-    if (parser.topDivHasRem && parser.topDivDen != 0)
+    if (value.den != 1)
     {
-        const bool neg = (parser.topDivNum < 0) != (parser.topDivDen < 0);
-        const u64 numAbs = AbsI64ToU64(parser.topDivNum);
-        const u64 denAbs = AbsI64ToU64(parser.topDivDen);
-        const u64 q = numAbs / denAbs;
-        const u64 r = numAbs % denAbs;
-        const u64 milli = (r * 1000ULL + denAbs / 2ULL) / denAbs;
-        if (neg)
-        {
-            AppendChar(out, cap, &o, '-');
-        }
-        AppendU64Dec(out, cap, &o, q + (milli >= 1000ULL ? 1ULL : 0ULL));
-        const u64 fm = milli % 1000ULL;
-        if (fm > 0ULL)
-        {
-            AppendChar(out, cap, &o, '.');
-            AppendChar(out, cap, &o, static_cast<char>('0' + static_cast<u32>((fm / 100ULL) % 10ULL)));
-            if ((fm % 100ULL) != 0ULL)
-            {
-                AppendChar(out, cap, &o, static_cast<char>('0' + static_cast<u32>((fm / 10ULL) % 10ULL)));
-                if ((fm % 10ULL) != 0ULL)
-                {
-                    AppendChar(out, cap, &o, static_cast<char>('0' + static_cast<u32>(fm % 10ULL)));
-                }
-            }
-        }
-        AppendLit(out, cap, &o, " (quot ");
-        AppendI64Dec(out, cap, &o, val);
-        AppendLit(out, cap, &o, ", rem ");
-        AppendI64Dec(out, cap, &o, parser.topDivNum % parser.topDivDen);
-        AppendChar(out, cap, &o, ')');
-        return true;
+        AppendFraction(out, cap, &o, value);
     }
-
-    if (val >= 0)
+    else if (value.num >= 0)
     {
-        AppendU64Grouped(out, cap, &o, static_cast<u64>(val));
-        if (val >= 10 || parser.sawHexOrBin)
+        AppendU64Grouped(out, cap, &o, static_cast<u64>(value.num));
+        if (value.num >= 10 || parser.sawHexOrBin)
         {
             AppendLit(out, cap, &o, " (");
-            AppendU64Hex(out, cap, &o, static_cast<u64>(val));
+            AppendU64Hex(out, cap, &o, static_cast<u64>(value.num));
             AppendChar(out, cap, &o, ')');
         }
     }
     else
     {
-        AppendI64Dec(out, cap, &o, val);
+        AppendI64Dec(out, cap, &o, value.num);
     }
     return true;
 }
@@ -1518,6 +1697,7 @@ struct HtmlDigest
     u32 totalLinksFound = 0;
     char excerpt[260] = {};
     u32 excerptLen = 0;
+    bool excerptCut = false;
     u32 wordCount = 0;
 };
 
@@ -1535,9 +1715,103 @@ bool TagMatchesBounded(const char* html, u32 start, u32 end, const char* tagLit)
     return (start + i == end);
 }
 
-char DecodeHtmlEntity(const char* html, u32 len, u32* ioIdx)
+u32 EncodeUtf8(u32 cp, char (&out)[4])
 {
-    const u32 start = *ioIdx; // points at '&'
+    if (cp < 0x80u)
+    {
+        out[0] = static_cast<char>(cp);
+        return 1u;
+    }
+    if (cp < 0x800u)
+    {
+        out[0] = static_cast<char>(0xC0u | (cp >> 6u));
+        out[1] = static_cast<char>(0x80u | (cp & 0x3Fu));
+        return 2u;
+    }
+    if (cp < 0x10000u)
+    {
+        out[0] = static_cast<char>(0xE0u | (cp >> 12u));
+        out[1] = static_cast<char>(0x80u | ((cp >> 6u) & 0x3Fu));
+        out[2] = static_cast<char>(0x80u | (cp & 0x3Fu));
+        return 3u;
+    }
+    out[0] = static_cast<char>(0xF0u | (cp >> 18u));
+    out[1] = static_cast<char>(0x80u | ((cp >> 12u) & 0x3Fu));
+    out[2] = static_cast<char>(0x80u | ((cp >> 6u) & 0x3Fu));
+    out[3] = static_cast<char>(0x80u | (cp & 0x3Fu));
+    return 4u;
+}
+
+// Controls and the Unicode spaces.
+bool IsTextSeparator(u32 cp)
+{
+    return cp <= 0x20u || (cp >= 0x7Fu && cp <= 0xA0u) || (cp >= 0x2000u && cp <= 0x200Bu) || cp == 0x2028u ||
+           cp == 0x2029u || cp == 0x202Fu || cp == 0x205Fu || cp == 0x3000u || cp == 0xFEFFu;
+}
+
+// Kana and CJK ideographs are written without spaces: each counts as a word.
+bool IsIdeograph(u32 cp)
+{
+    return (cp >= 0x3041u && cp <= 0x30FFu) || (cp >= 0x3400u && cp <= 0x4DBFu) || (cp >= 0x4E00u && cp <= 0x9FFFu) ||
+           (cp >= 0xF900u && cp <= 0xFAFFu) || (cp >= 0x20000u && cp <= 0x3FFFFu);
+}
+
+bool IsWidePunct(u32 cp)
+{
+    return (cp >= 0x3001u && cp <= 0x303Fu) || (cp >= 0xFF01u && cp <= 0xFF0Fu) || (cp >= 0xFF1Au && cp <= 0xFF20u);
+}
+
+// Whitespace-collapsing UTF-8 writer over a fixed, zero-filled buffer. Once a
+// code point does not fit the sink stays cut, so no later text follows a gap.
+struct TextSink
+{
+    char* buf = nullptr;
+    u32 cap = 0;
+    u32 len = 0;
+    bool cut = false;
+
+    void Put(u32 cp)
+    {
+        if (cut || buf == nullptr)
+        {
+            return;
+        }
+        if (IsTextSeparator(cp))
+        {
+            if (len == 0u || buf[len - 1u] == ' ')
+            {
+                return;
+            }
+            cp = ' ';
+        }
+        char enc[4] = {};
+        const u32 n = EncodeUtf8(cp, enc);
+        if (len + n + 1u > cap)
+        {
+            cut = true;
+            return;
+        }
+        for (u32 i = 0u; i < n; ++i)
+        {
+            buf[len++] = enc[i];
+        }
+        buf[len] = '\0';
+    }
+
+    void Trim()
+    {
+        while (len > 0u && buf[len - 1u] == ' ')
+        {
+            buf[--len] = '\0';
+        }
+    }
+};
+
+// html[*ioIdx] == '&'. For a recognised reference returns its code point and
+// leaves *ioIdx on the ';'; anything else is a literal '&' and *ioIdx stays.
+u32 DecodeHtmlEntity(const char* html, u32 len, u32* ioIdx)
+{
+    const u32 start = *ioIdx;
     u32 end = start + 1u;
     while (end < len && end - start < 12u && html[end] != ';' && html[end] != '<' && !IsSpace(html[end]))
     {
@@ -1549,131 +1823,197 @@ char DecodeHtmlEntity(const char* html, u32 len, u32* ioIdx)
     }
     const u32 bodyStart = start + 1u;
     const u32 bodyLen = end - bodyStart;
-    *ioIdx = end;
 
-    if (TagMatchesBounded(html, bodyStart, end, "amp"))
+    struct Named
+    {
+        const char* name;
+        u32 cp;
+    };
+    static constexpr Named kNamed[] = {
+        {"amp", '&'},   {"lt", '<'},    {"gt", '>'},   {"quot", '"'},   {"apos", '\''}, {"nbsp", ' '},
+        {"mdash", '-'}, {"ndash", '-'}, {"bull", '*'}, {"middot", '*'}, {"rarr", '>'},
+    };
+    for (const Named& named : kNamed)
+    {
+        if (TagMatchesBounded(html, bodyStart, end, named.name))
+        {
+            *ioIdx = end;
+            return named.cp;
+        }
+    }
+    if (bodyLen < 2u || html[bodyStart] != '#')
     {
         return '&';
     }
-    if (TagMatchesBounded(html, bodyStart, end, "lt"))
+    const bool hex = html[bodyStart + 1u] == 'x' || html[bodyStart + 1u] == 'X';
+    const u32 base = hex ? 16u : 10u;
+    u32 code = 0u;
+    for (u32 k = bodyStart + (hex ? 2u : 1u); k < end; ++k)
     {
-        return '<';
+        const char c = LowerCh(html[k]);
+        u32 digit = 99u;
+        if (c >= '0' && c <= '9')
+        {
+            digit = static_cast<u32>(c - '0');
+        }
+        else if (c >= 'a' && c <= 'f')
+        {
+            digit = 10u + static_cast<u32>(c - 'a');
+        }
+        if (digit >= base)
+        {
+            return '&';
+        }
+        if (code <= 0x10FFFFu)
+        {
+            code = code * base + digit;
+        }
     }
-    if (TagMatchesBounded(html, bodyStart, end, "gt"))
-    {
-        return '>';
-    }
-    if (TagMatchesBounded(html, bodyStart, end, "quot"))
-    {
-        return '"';
-    }
-    if (TagMatchesBounded(html, bodyStart, end, "apos"))
-    {
-        return '\'';
-    }
-    if (TagMatchesBounded(html, bodyStart, end, "nbsp"))
-    {
-        return ' ';
-    }
-    if (TagMatchesBounded(html, bodyStart, end, "mdash") || TagMatchesBounded(html, bodyStart, end, "ndash"))
+    *ioIdx = end;
+    if (code == 0x2013u || code == 0x2014u)
     {
         return '-';
     }
-    if (TagMatchesBounded(html, bodyStart, end, "bull") || TagMatchesBounded(html, bodyStart, end, "middot"))
+    if (code > 0x10FFFFu || (code >= 0xD800u && code <= 0xDFFFu))
     {
-        return '*';
-    }
-    if (TagMatchesBounded(html, bodyStart, end, "rarr"))
-    {
-        return '>';
-    }
-    if (bodyLen >= 2u && html[bodyStart] == '#')
-    {
-        u32 code = 0u;
-        if (html[bodyStart + 1u] == 'x' || html[bodyStart + 1u] == 'X')
-        {
-            for (u32 k = bodyStart + 2u; k < end; ++k)
-            {
-                const char c = html[k];
-                if (c >= '0' && c <= '9')
-                {
-                    code = (code << 4u) | static_cast<u32>(c - '0');
-                }
-                else if (c >= 'a' && c <= 'f')
-                {
-                    code = (code << 4u) | (10u + static_cast<u32>(c - 'a'));
-                }
-                else if (c >= 'A' && c <= 'F')
-                {
-                    code = (code << 4u) | (10u + static_cast<u32>(c - 'A'));
-                }
-            }
-        }
-        else
-        {
-            for (u32 k = bodyStart + 1u; k < end; ++k)
-            {
-                if (html[k] >= '0' && html[k] <= '9')
-                {
-                    code = code * 10u + static_cast<u32>(html[k] - '0');
-                }
-            }
-        }
-        if (code >= 0x20u && code <= 0x7Eu)
-        {
-            return static_cast<char>(code);
-        }
-        if (code == 8212u || code == 8211u)
-        {
-            return '-';
-        }
         return ' ';
     }
-    return ' ';
+    return code;
 }
 
-void AppendCollapsedChar(char* dst, u32 cap, u32* ioLen, char c)
+// Next code point of page text: a character reference or one UTF-8 sequence (a
+// byte that is not UTF-8 reads as Latin-1). `*ioIdx < len`; advances past it.
+u32 NextTextCodePoint(const char* html, u32 len, u32* ioIdx)
 {
-    if (dst == nullptr || cap <= 1u)
+    if (html[*ioIdx] == '&')
     {
-        return;
+        const u32 cp = DecodeHtmlEntity(html, len, ioIdx);
+        ++*ioIdx;
+        return cp;
     }
-    const u8 uc = static_cast<u8>(c);
-    const char norm = (IsSpace(c) || uc < 0x20u || uc > 0x7Eu) ? ' ' : c;
-    if (norm == ' ')
+    u32 used = 1u;
+    const u32 cp = duetos::util::Utf8DecodeNext(html + *ioIdx, len - *ioIdx, &used);
+    *ioIdx += used;
+    return cp;
+}
+
+struct HtmlTag
+{
+    u32 nameStart = 0;
+    u32 nameEnd = 0;
+    u32 end = 0; // the closing '>' or the end of input
+    bool closing = false;
+    bool selfClosing = false;
+};
+
+// html[at] == '<'. False when it does not start a tag (then it is text).
+bool ScanTag(const char* html, u32 len, u32 at, HtmlTag* tag)
+{
+    u32 p = at + 1u;
+    tag->closing = p < len && html[p] == '/';
+    if (tag->closing)
     {
-        if (*ioLen == 0u || dst[*ioLen - 1u] == ' ')
+        ++p;
+    }
+    if (p >= len || !IsAlpha(html[p]))
+    {
+        return false;
+    }
+    tag->nameStart = p;
+    while (p < len && !IsSpace(html[p]) && html[p] != '/' && html[p] != '>')
+    {
+        ++p;
+    }
+    tag->nameEnd = p;
+    // A '>' inside a quoted attribute value does not end the tag.
+    bool afterEquals = false;
+    while (p < len && html[p] != '>')
+    {
+        const char c = html[p];
+        if (afterEquals && (c == '"' || c == '\''))
         {
-            return;
+            ++p;
+            while (p < len && html[p] != c)
+            {
+                ++p;
+            }
+            if (p < len)
+            {
+                ++p;
+            }
+            afterEquals = false;
+            continue;
+        }
+        if (c == '=')
+        {
+            afterEquals = true;
+        }
+        else if (!IsSpace(c))
+        {
+            afterEquals = false;
+        }
+        ++p;
+    }
+    tag->end = p;
+    tag->selfClosing = p > tag->nameEnd && html[p - 1u] == '/';
+    return true;
+}
+
+// Elements whose content is not markup: nothing but their own end tag ends it.
+const char* RawTextName(const char* html, const HtmlTag& tag)
+{
+    static constexpr const char* kRaw[] = {
+        "script", "style", "textarea", "title", "noscript", "iframe", "xmp", "noembed", "noframes",
+    };
+    for (const char* name : kRaw)
+    {
+        if (TagMatchesBounded(html, tag.nameStart, tag.nameEnd, name))
+        {
+            return name;
         }
     }
-    if (*ioLen + 1u < cap)
-    {
-        dst[(*ioLen)++] = norm;
-        dst[*ioLen] = '\0';
-    }
+    return nullptr;
 }
 
-void TrimTrailingSpace(char* s, u32* ioLen)
+// Index of the "</name" (followed by space, '/', '>' or the end) that closes a
+// raw-text element, or `len`.
+u32 FindRawTextEnd(const char* html, u32 len, u32 from, const char* name)
 {
-    while (*ioLen > 0u && s[*ioLen - 1u] == ' ')
+    for (u32 i = from; i + 1u < len; ++i)
     {
-        s[--(*ioLen)] = '\0';
+        if (html[i] != '<' || html[i + 1u] != '/')
+        {
+            continue;
+        }
+        u32 p = i + 2u;
+        u32 k = 0u;
+        while (name[k] != '\0' && p < len && LowerCh(html[p]) == name[k])
+        {
+            ++p;
+            ++k;
+        }
+        if (name[k] == '\0' && (p >= len || IsSpace(html[p]) || html[p] == '/' || html[p] == '>'))
+        {
+            return i;
+        }
     }
+    return len;
 }
 
+// The href of an <a> tag with character references decoded; "" when there is
+// none or it does not fit (a cut URL would name a different resource).
 void ExtractHrefAttr(const char* html, u32 attrStart, u32 tagEnd, char* outHref, u32 outCap)
 {
     outHref[0] = '\0';
     u32 i = attrStart;
     while (i < tagEnd)
     {
-        while (i < tagEnd && IsSpace(html[i]))
+        while (i < tagEnd && (IsSpace(html[i]) || html[i] == '/'))
         {
             ++i;
         }
         const u32 nameStart = i;
-        while (i < tagEnd && !IsSpace(html[i]) && html[i] != '=' && html[i] != '>')
+        while (i < tagEnd && !IsSpace(html[i]) && html[i] != '=' && html[i] != '/')
         {
             ++i;
         }
@@ -1697,48 +2037,114 @@ void ExtractHrefAttr(const char* html, u32 attrStart, u32 tagEnd, char* outHref,
             quote = html[i++];
         }
         const u32 valStart = i;
-        while (i < tagEnd)
+        while (i < tagEnd && ((quote != '\0') ? (html[i] != quote) : !IsSpace(html[i])))
         {
-            if (quote != '\0')
-            {
-                if (html[i] == quote)
-                {
-                    break;
-                }
-            }
-            else if (IsSpace(html[i]) || html[i] == '>')
-            {
-                break;
-            }
             ++i;
         }
         const u32 valEnd = i;
-        if (quote != '\0' && i < tagEnd && html[i] == quote)
+        if (quote != '\0' && i < tagEnd)
         {
             ++i;
         }
-        if (TagMatchesBounded(html, nameStart, nameEnd, "href") && valEnd > valStart)
+        if (!TagMatchesBounded(html, nameStart, nameEnd, "href"))
         {
-            u32 o = 0u;
-            for (u32 k = valStart; k < valEnd && o + 1u < outCap; ++k)
+            continue;
+        }
+        u32 o = 0u;
+        for (u32 k = valStart; k < valEnd; ++k)
+        {
+            char enc[4] = {html[k]};
+            u32 n = 1u;
+            if (html[k] == '&')
             {
-                const u8 uc = static_cast<u8>(html[k]);
-                if (uc > 0x20u && uc < 0x7Fu)
+                const u32 before = k;
+                const u32 cp = DecodeHtmlEntity(html, valEnd, &k);
+                if (k != before)
                 {
-                    outHref[o++] = html[k];
+                    n = EncodeUtf8(cp, enc);
                 }
             }
-            outHref[o] = '\0';
-            if (StartsWithCi(outHref, "javascript:") || StartsWithCi(outHref, "data:") ||
-                StartsWithCi(outHref, "vbscript:") || outHref[0] == '#')
+            const u8 first = static_cast<u8>(enc[0]);
+            if (first <= 0x20u || first == 0x7Fu)
+            {
+                continue;
+            }
+            if (o + n + 1u > outCap)
             {
                 outHref[0] = '\0';
+                return;
             }
-            return;
+            for (u32 b = 0u; b < n; ++b)
+            {
+                outHref[o++] = enc[b];
+            }
         }
+        outHref[o] = '\0';
+        return;
     }
 }
 
+// Collapse "." and ".." path segments of an absolute URL in place.
+void NormalizeDotSegments(char* url)
+{
+    u32 i = 0u;
+    while (url[i] != '\0' && !(url[i] == ':' && url[i + 1u] == '/' && url[i + 2u] == '/'))
+    {
+        ++i;
+    }
+    if (url[i] == '\0')
+    {
+        return;
+    }
+    i += 3u;
+    while (url[i] != '\0' && url[i] != '/' && url[i] != '?')
+    {
+        ++i;
+    }
+    const u32 root = i;
+    u32 w = i;
+    u32 r = i;
+    while (url[r] == '/')
+    {
+        u32 end = r + 1u;
+        while (url[end] != '\0' && url[end] != '/' && url[end] != '?')
+        {
+            ++end;
+        }
+        const bool dot = end - r == 2u && url[r + 1u] == '.';
+        const bool dotDot = end - r == 3u && url[r + 1u] == '.' && url[r + 2u] == '.';
+        if (dotDot)
+        {
+            while (w > root && url[--w] != '/')
+            {
+            }
+        }
+        if (dot || dotDot)
+        {
+            if (url[end] != '/')
+            {
+                url[w++] = '/';
+            }
+        }
+        else
+        {
+            for (u32 k = r; k < end; ++k)
+            {
+                url[w++] = url[k];
+            }
+        }
+        r = end;
+    }
+    while (url[r] != '\0')
+    {
+        url[w++] = url[r++];
+    }
+    url[w] = '\0';
+}
+
+// Resolve `rawHref` against the page URL for listing, following browser.cpp's
+// ResolveUrl: non-web schemes are dropped, "?q" keeps the path, "#..." is
+// removed and dot segments collapse. `out` is "" when there is nothing to list.
 void ResolveHrefSimple(const char* baseUrl, const char* rawHref, char* out, u32 cap)
 {
     if (out == nullptr || cap == 0u)
@@ -1746,75 +2152,101 @@ void ResolveHrefSimple(const char* baseUrl, const char* rawHref, char* out, u32 
         return;
     }
     out[0] = '\0';
-    if (rawHref == nullptr || rawHref[0] == '\0')
+    if (rawHref == nullptr)
     {
         return;
     }
-    if (StartsWithCi(rawHref, "http://") || StartsWithCi(rawHref, "https://") || StartsWithCi(rawHref, "duet://"))
+    char ref[192] = {};
+    for (u32 n = 0u; rawHref[n] != '\0' && rawHref[n] != '#' && n + 1u < sizeof(ref); ++n)
     {
-        CopyZ(out, cap, rawHref);
+        ref[n] = rawHref[n];
+    }
+    if (ref[0] == '\0')
+    {
         return;
     }
-    if (baseUrl == nullptr || baseUrl[0] == '\0')
+
+    u32 colon = 0u;
+    while (IsAlpha(ref[colon]) ||
+           (colon > 0u && (IsDigit(ref[colon]) || ref[colon] == '+' || ref[colon] == '-' || ref[colon] == '.')))
     {
-        CopyZ(out, cap, rawHref);
+        ++colon;
+    }
+    const bool hasScheme = colon > 0u && ref[colon] == ':';
+    if (hasScheme && !StartsWithCi(ref, "http://") && !StartsWithCi(ref, "https://") && !StartsWithCi(ref, "duet://"))
+    {
         return;
     }
-    // Extract scheme + authority ("https://host:port") from baseUrl.
+
     u32 schemeEnd = 0u;
-    while (baseUrl[schemeEnd] != '\0' &&
+    while (baseUrl != nullptr && baseUrl[schemeEnd] != '\0' &&
            !(baseUrl[schemeEnd] == ':' && baseUrl[schemeEnd + 1u] == '/' && baseUrl[schemeEnd + 2u] == '/'))
     {
         ++schemeEnd;
     }
-    if (baseUrl[schemeEnd] == '\0')
-    {
-        CopyZ(out, cap, rawHref);
-        return;
-    }
-    if (rawHref[0] == '/' && rawHref[1] == '/')
-    {
-        u32 pos = 0u;
-        AppendSlice(out, cap, &pos, baseUrl, schemeEnd + 1u); // "https:"
-        AppendLit(out, cap, &pos, rawHref);
-        return;
-    }
-    const u32 authStart = schemeEnd + 3u;
-    u32 pathStart = authStart;
-    while (baseUrl[pathStart] != '\0' && baseUrl[pathStart] != '/' && baseUrl[pathStart] != '?' &&
-           baseUrl[pathStart] != '#')
-    {
-        ++pathStart;
-    }
-    if (rawHref[0] == '/')
-    {
-        u32 pos = 0u;
-        AppendSlice(out, cap, &pos, baseUrl, pathStart);
-        AppendLit(out, cap, &pos, rawHref);
-        return;
-    }
-    // Relative to directory of baseUrl.
-    u32 lastSlash = pathStart;
-    for (u32 i = pathStart; baseUrl[i] != '\0' && baseUrl[i] != '?' && baseUrl[i] != '#'; ++i)
-    {
-        if (baseUrl[i] == '/')
-        {
-            lastSlash = i;
-        }
-    }
     u32 pos = 0u;
-    if (baseUrl[pathStart] == '\0')
+    if (hasScheme || baseUrl == nullptr || baseUrl[schemeEnd] == '\0')
     {
-        AppendSlice(out, cap, &pos, baseUrl, pathStart);
-        AppendChar(out, cap, &pos, '/');
+        AppendLit(out, cap, &pos, ref);
+    }
+    else if (ref[0] == '/' && ref[1] == '/')
+    {
+        AppendSlice(out, cap, &pos, baseUrl, schemeEnd + 1u); // "https:"
+        AppendLit(out, cap, &pos, ref);
     }
     else
     {
-        AppendSlice(out, cap, &pos, baseUrl, lastSlash + 1u);
+        u32 pathStart = schemeEnd + 3u;
+        while (baseUrl[pathStart] != '\0' && baseUrl[pathStart] != '/' && baseUrl[pathStart] != '?' &&
+               baseUrl[pathStart] != '#')
+        {
+            ++pathStart;
+        }
+        u32 pathEnd = pathStart;
+        u32 lastSlash = pathStart;
+        while (baseUrl[pathEnd] != '\0' && baseUrl[pathEnd] != '?' && baseUrl[pathEnd] != '#')
+        {
+            if (baseUrl[pathEnd] == '/')
+            {
+                lastSlash = pathEnd;
+            }
+            ++pathEnd;
+        }
+        if (ref[0] == '/')
+        {
+            AppendSlice(out, cap, &pos, baseUrl, pathStart);
+        }
+        else if (ref[0] == '?')
+        {
+            AppendSlice(out, cap, &pos, baseUrl, pathEnd);
+            if (pathEnd == pathStart)
+            {
+                AppendChar(out, cap, &pos, '/');
+            }
+        }
+        else
+        {
+            // Same directory: the base up to its last '/', or "/" for a bare host.
+            AppendSlice(out, cap, &pos, baseUrl, lastSlash);
+            AppendChar(out, cap, &pos, '/');
+        }
+        AppendLit(out, cap, &pos, ref);
     }
-    AppendLit(out, cap, &pos, rawHref);
+    if (pos + 1u >= cap)
+    {
+        out[0] = '\0';
+        return;
+    }
+    NormalizeDotSegments(out);
 }
 
+bool IsHeadingTag(const char* html, const HtmlTag& tag)
+{
+    return tag.nameEnd - tag.nameStart == 2u && LowerCh(html[tag.nameStart]) == 'h' &&
+           html[tag.nameStart + 1u] >= '1' && html[tag.nameStart + 1u] <= '4';
+}
+
+// One pass over `html[0, htmlLen)`; never reads past it (no NUL needed).
 void DigestHtml(const char* html, u32 htmlLen, const char* pageUrl, HtmlDigest* out)
 {
     *out = HtmlDigest{};
@@ -1823,224 +2255,180 @@ void DigestHtml(const char* html, u32 htmlLen, const char* pageUrl, HtmlDigest* 
         return;
     }
 
-    bool skipContent = false; // inside <script>/<style>/<noscript>/<template>/<svg>
-    const char* skipCloseTag = nullptr;
-    bool inTitle = false;
-    u32 titleLen = 0u;
+    TextSink excerpt{out->excerpt, sizeof(out->excerpt)};
+    TextSink title{out->title, sizeof(out->title)};
+    TextSink heading{};
+    TextSink anchor{};
+    const char* skipName = nullptr; // inside <template> / <svg>
+    u32 skipDepth = 0u;
     bool inHeading = false;
-    u32 headingLen = 0u;
     bool inAnchor = false;
-    u32 anchorIdx = 0u;
-    u32 anchorLabelLen = 0u;
     bool inWord = false;
 
     u32 i = 0u;
     while (i < htmlLen)
     {
-        if (html[i] == '<')
+        if (html[i] == '<' && i + 1u < htmlLen)
         {
-            inWord = false;
-            // HTML comment <!-- ... -->
-            if (i + 3u < htmlLen && html[i + 1u] == '!' && html[i + 2u] == '-' && html[i + 3u] == '-')
+            const char next = html[i + 1u];
+            if (next == '!' && i + 3u < htmlLen && html[i + 2u] == '-' && html[i + 3u] == '-')
             {
-                i += 4u;
-                while (i + 2u < htmlLen && !(html[i] == '-' && html[i + 1u] == '-' && html[i + 2u] == '>'))
-                {
-                    ++i;
-                }
-                i = (i + 2u < htmlLen) ? (i + 3u) : htmlLen;
-                continue;
-            }
-            u32 tagEnd = i + 1u;
-            while (tagEnd < htmlLen && html[tagEnd] != '>')
-            {
-                ++tagEnd;
-            }
-            u32 p = i + 1u;
-            while (p < tagEnd && IsSpace(html[p]))
-            {
-                ++p;
-            }
-            bool closing = false;
-            if (p < tagEnd && html[p] == '/')
-            {
-                closing = true;
-                ++p;
-                while (p < tagEnd && IsSpace(html[p]))
+                // Comment: only "-->" ends it ("<!-->" is a whole one).
+                u32 p = i + 2u;
+                while (p + 2u < htmlLen && !(html[p] == '-' && html[p + 1u] == '-' && html[p + 2u] == '>'))
                 {
                     ++p;
                 }
-            }
-            const u32 nameStart = p;
-            while (p < tagEnd && !IsSpace(html[p]) && html[p] != '/' && html[p] != '>')
-            {
-                ++p;
-            }
-            const u32 nameEnd = p;
-
-            if (skipContent)
-            {
-                if (closing && skipCloseTag != nullptr && TagMatchesBounded(html, nameStart, nameEnd, skipCloseTag))
-                {
-                    skipContent = false;
-                    skipCloseTag = nullptr;
-                }
-                i = (tagEnd < htmlLen) ? (tagEnd + 1u) : htmlLen;
+                i = (p + 2u < htmlLen) ? (p + 3u) : htmlLen;
+                inWord = false;
                 continue;
             }
-
-            if (!closing)
+            HtmlTag tag{};
+            const bool isTag = ScanTag(html, htmlLen, i, &tag);
+            if (!isTag && (next == '!' || next == '?' || next == '/'))
             {
-                if (TagMatchesBounded(html, nameStart, nameEnd, "script"))
+                while (i < htmlLen && html[i] != '>')
                 {
-                    skipContent = true;
-                    skipCloseTag = "script";
+                    ++i;
                 }
-                else if (TagMatchesBounded(html, nameStart, nameEnd, "style"))
+                i = (i < htmlLen) ? (i + 1u) : htmlLen;
+                continue;
+            }
+            if (isTag)
+            {
+                inWord = false;
+                i = (tag.end < htmlLen) ? (tag.end + 1u) : htmlLen;
+                const auto is = [&](const char* name)
+                { return TagMatchesBounded(html, tag.nameStart, tag.nameEnd, name); };
+
+                const char* raw = tag.closing ? nullptr : RawTextName(html, tag);
+                if (raw != nullptr && !(skipDepth != 0u && tag.selfClosing))
                 {
-                    skipContent = true;
-                    skipCloseTag = "style";
+                    const u32 rawEnd = FindRawTextEnd(html, htmlLen, i, raw);
+                    if (skipDepth == 0u && title.len == 0u && is("title"))
+                    {
+                        while (i < rawEnd)
+                        {
+                            title.Put(NextTextCodePoint(html, rawEnd, &i));
+                        }
+                    }
+                    i = rawEnd;
+                    continue;
                 }
-                else if (TagMatchesBounded(html, nameStart, nameEnd, "noscript"))
+                if (skipDepth != 0u)
                 {
-                    skipContent = true;
-                    skipCloseTag = "noscript";
+                    if (is(skipName))
+                    {
+                        if (tag.closing)
+                        {
+                            --skipDepth;
+                        }
+                        else if (!tag.selfClosing)
+                        {
+                            ++skipDepth;
+                        }
+                    }
+                    continue;
                 }
-                else if (TagMatchesBounded(html, nameStart, nameEnd, "template"))
+                if (!tag.closing && (is("template") || is("svg")))
                 {
-                    skipContent = true;
-                    skipCloseTag = "template";
+                    // HTML ignores "/" on <template>; only foreign <svg/> is empty.
+                    if (!(tag.selfClosing && is("svg")))
+                    {
+                        skipName = is("svg") ? "svg" : "template";
+                        skipDepth = 1u;
+                    }
+                    continue;
                 }
-                else if (TagMatchesBounded(html, nameStart, nameEnd, "svg"))
+
+                if (IsHeadingTag(html, tag))
                 {
-                    skipContent = true;
-                    skipCloseTag = "svg";
-                }
-                else if (TagMatchesBounded(html, nameStart, nameEnd, "title"))
-                {
-                    inTitle = true;
-                    titleLen = 0u;
-                }
-                else if (TagMatchesBounded(html, nameStart, nameEnd, "h1") ||
-                         TagMatchesBounded(html, nameStart, nameEnd, "h2") ||
-                         TagMatchesBounded(html, nameStart, nameEnd, "h3") ||
-                         TagMatchesBounded(html, nameStart, nameEnd, "h4"))
-                {
-                    if (out->headingCount < 4u)
+                    if (!tag.closing && out->headingCount < 4u)
                     {
                         inHeading = true;
-                        headingLen = 0u;
+                        out->headings[out->headingCount][0] = '\0';
+                        heading = TextSink{out->headings[out->headingCount], sizeof(out->headings[0])};
                     }
-                    AppendCollapsedChar(out->excerpt, sizeof(out->excerpt), &out->excerptLen, ' ');
+                    else if (tag.closing && inHeading)
+                    {
+                        heading.Trim();
+                        if (heading.len > 0u)
+                        {
+                            ++out->headingCount;
+                        }
+                        inHeading = false;
+                    }
+                    excerpt.Put(' ');
                 }
-                else if (TagMatchesBounded(html, nameStart, nameEnd, "a"))
+                else if (is("a"))
                 {
+                    if (tag.closing)
+                    {
+                        if (inAnchor)
+                        {
+                            anchor.Trim();
+                            inAnchor = false;
+                        }
+                        continue;
+                    }
                     char rawHref[192] = {};
-                    ExtractHrefAttr(html, nameEnd, tagEnd, rawHref, sizeof(rawHref));
-                    if (rawHref[0] != '\0')
+                    char href[192] = {};
+                    ExtractHrefAttr(html, tag.nameEnd, tag.end, rawHref, sizeof(rawHref));
+                    ResolveHrefSimple(pageUrl, rawHref, href, sizeof(href));
+                    if (href[0] != '\0')
                     {
                         ++out->totalLinksFound;
                         if (out->linkExtracted < 8u)
                         {
                             inAnchor = true;
-                            anchorIdx = out->linkExtracted++;
-                            anchorLabelLen = 0u;
-                            ResolveHrefSimple(pageUrl, rawHref, out->linkHrefs[anchorIdx],
-                                              sizeof(out->linkHrefs[anchorIdx]));
+                            const u32 idx = out->linkExtracted++;
+                            CopyZ(out->linkHrefs[idx], sizeof(out->linkHrefs[idx]), href);
+                            anchor = TextSink{out->linkLabels[idx], sizeof(out->linkLabels[0])};
                         }
                     }
                 }
-                else if (TagMatchesBounded(html, nameStart, nameEnd, "p") ||
-                         TagMatchesBounded(html, nameStart, nameEnd, "br") ||
-                         TagMatchesBounded(html, nameStart, nameEnd, "li") ||
-                         TagMatchesBounded(html, nameStart, nameEnd, "div") ||
-                         TagMatchesBounded(html, nameStart, nameEnd, "tr"))
+                else if (is("p") || is("br") || is("li") || is("div") || is("tr"))
                 {
-                    AppendCollapsedChar(out->excerpt, sizeof(out->excerpt), &out->excerptLen, ' ');
+                    excerpt.Put(' ');
                 }
-            }
-            else
-            {
-                if (TagMatchesBounded(html, nameStart, nameEnd, "title"))
-                {
-                    TrimTrailingSpace(out->title, &titleLen);
-                    inTitle = false;
-                }
-                else if (inHeading && (TagMatchesBounded(html, nameStart, nameEnd, "h1") ||
-                                       TagMatchesBounded(html, nameStart, nameEnd, "h2") ||
-                                       TagMatchesBounded(html, nameStart, nameEnd, "h3") ||
-                                       TagMatchesBounded(html, nameStart, nameEnd, "h4")))
-                {
-                    TrimTrailingSpace(out->headings[out->headingCount], &headingLen);
-                    if (headingLen > 0u)
-                    {
-                        ++out->headingCount;
-                    }
-                    inHeading = false;
-                    AppendCollapsedChar(out->excerpt, sizeof(out->excerpt), &out->excerptLen, ' ');
-                }
-                else if (inAnchor && TagMatchesBounded(html, nameStart, nameEnd, "a"))
-                {
-                    TrimTrailingSpace(out->linkLabels[anchorIdx], &anchorLabelLen);
-                    inAnchor = false;
-                }
-                else if (TagMatchesBounded(html, nameStart, nameEnd, "p") ||
-                         TagMatchesBounded(html, nameStart, nameEnd, "li") ||
-                         TagMatchesBounded(html, nameStart, nameEnd, "div"))
-                {
-                    AppendCollapsedChar(out->excerpt, sizeof(out->excerpt), &out->excerptLen, ' ');
-                }
-            }
-
-            i = (tagEnd < htmlLen) ? (tagEnd + 1u) : htmlLen;
-            continue;
-        }
-
-        if (skipContent)
-        {
-            ++i;
-            continue;
-        }
-
-        char ch = html[i];
-        if (ch == '&')
-        {
-            ch = DecodeHtmlEntity(html, htmlLen, &i);
-        }
-        ++i;
-
-        if (inTitle)
-        {
-            AppendCollapsedChar(out->title, sizeof(out->title), &titleLen, ch);
-            continue;
-        }
-
-        const bool ws = IsSpace(ch) || static_cast<u8>(ch) < 0x20u || static_cast<u8>(ch) > 0x7Eu;
-        if (!ws)
-        {
-            if (!inWord)
-            {
-                inWord = true;
-                ++out->wordCount;
+                continue;
             }
         }
-        else
+
+        const u32 cp = NextTextCodePoint(html, htmlLen, &i);
+        if (skipDepth != 0u)
+        {
+            continue;
+        }
+        if (IsTextSeparator(cp) || IsWidePunct(cp))
         {
             inWord = false;
         }
-
-        if (inHeading && out->headingCount < 4u)
+        else if (IsIdeograph(cp))
         {
-            AppendCollapsedChar(out->headings[out->headingCount], sizeof(out->headings[0]), &headingLen, ch);
+            ++out->wordCount;
+            inWord = false;
         }
-        if (inAnchor && anchorIdx < 8u)
+        else if (!inWord)
         {
-            AppendCollapsedChar(out->linkLabels[anchorIdx], sizeof(out->linkLabels[0]), &anchorLabelLen, ch);
+            inWord = true;
+            ++out->wordCount;
         }
-        AppendCollapsedChar(out->excerpt, sizeof(out->excerpt), &out->excerptLen, ch);
+        if (inHeading)
+        {
+            heading.Put(cp);
+        }
+        if (inAnchor)
+        {
+            anchor.Put(cp);
+        }
+        excerpt.Put(cp);
     }
 
-    TrimTrailingSpace(out->excerpt, &out->excerptLen);
+    title.Trim();
+    excerpt.Trim();
+    out->excerptLen = excerpt.len;
+    out->excerptCut = excerpt.cut;
 }
 
 // ============================================================================
@@ -2061,30 +2449,55 @@ void FormatPageErrorDiagnosis(const AssistantPageContext& ctx, char* out, u32 ca
         AppendLit(out, cap, &o, st);
     }
 
-    if (ContainsCi(st, "DNS"))
+    // browser.cpp starts the status with a fixed message and appends a host name
+    // or detail; only the fixed part may choose the diagnosis.
+    if (StartsWith(st, "[S] "))
     {
-        AppendLit(out, cap, &o,
-                  "\nCause: DNS name lookup returned no A record (NXDOMAIN or offline resolver).\n"
-                  "Fix: Check domain spelling, or open Quake Shell (Win+`) and run `ifconfig`, `route`, or "
-                  "`nslookup example.com`.");
+        st += 4;
     }
-    else if (ContainsCi(st, "TLS") || ContainsCi(st, "certificate"))
+    struct Cause
     {
-        AppendLit(out, cap, &o,
-                  "\nCause: HTTPS TLS handshake or X.509 certificate chain/revocation check failed.\n"
-                  "Note: DuetOS verifies real Mozilla NSS roots + OCSP/CRL and never downgrades HTTPS to HTTP.");
-    }
-    else if (ContainsCi(st, "TCP") || ContainsCi(st, "connect"))
+        const char* prefix;
+        const char* text;
+    };
+    static constexpr Cause kCauses[] = {
+        {"DNS resolve failed",
+         "DNS name lookup returned no A record (NXDOMAIN or offline resolver).\n"
+         "Fix: Check domain spelling, or open Quake Shell (Win+`) and run `ifconfig`, `route`, or "
+         "`nslookup example.com`."},
+        {"TCP connect failed", "Remote host refused or timed out on the TCP handshake.\n"
+                               "Fix: Verify host/port and check `firewall stats` or `nic` in Terminal."},
+        {"TLS cert error", "The server's certificate was not trusted (chain or revocation check).\n"
+                           "Note: DuetOS verifies real Mozilla NSS roots + OCSP/CRL and never falls back to HTTP."},
+        {"TLS failed", "The HTTPS TLS handshake with the server failed.\n"
+                       "Note: DuetOS never downgrades HTTPS to HTTP."},
+        {"Bad URL", "Malformed URL. Try `https://example.com` or `open welcome`."},
+        {"OOM", "The browser ran out of memory for this page. Close tabs and reload."},
+        {"Stopped", "The load was stopped before the page was shown."},
+        {"Page too complex", "The server answered, but the browser could not lay it out: the page is too "
+                             "large or complex."},
+        {"Fetch failed", "The browser could not start its fetch worker. Reload to try again."},
+        {"HTTP error: connection reset", "The connection was reset or timed out before the response arrived."},
+        {"HTTP error: connection write", "The connection broke while the request was being sent."},
+        {"HTTP error: connection failed", "The connection to the server could not be opened."},
+        {"HTTP error: too many redirects", "The site sent too many redirects."},
+        {"HTTP error: invalid redirect", "The site sent a redirect the browser cannot follow."},
+        {"HTTP error: page exceeds", "The response is larger than the browser accepts."},
+        {"HTTP error: response headers", "The server's response headers are too large."},
+        {"HTTP error: invalid chunked", "The server sent a malformed HTTP response."},
+        {"HTTP error: malformed", "The server sent a malformed HTTP response."},
+    };
+    for (const Cause& cause : kCauses)
     {
-        AppendLit(out, cap, &o,
-                  "\nCause: Remote host refused or timed out on the TCP handshake.\n"
-                  "Fix: Verify host/port and check `firewall stats` or `nic` in Terminal.");
+        if (StartsWithCi(st, cause.prefix))
+        {
+            AppendLit(out, cap, &o, "\nCause: ");
+            AppendLit(out, cap, &o, cause.text);
+            return;
+        }
     }
-    else if (ContainsCi(st, "bad URL"))
-    {
-        AppendLit(out, cap, &o, "\nCause: Malformed URL. Try `https://example.com` or `open welcome`.");
-    }
-    else if (ctx.statusCode >= 400u)
+
+    if (ctx.statusCode >= 400u)
     {
         AppendLit(out, cap, &o, "\nCause: Server returned HTTP ");
         AppendU64Dec(out, cap, &o, ctx.statusCode);
@@ -2134,7 +2547,7 @@ void FormatPageSummary(const AssistantPageContext& ctx, char* out, u32 cap)
     {
         WriteReply(out, cap,
                    "Start Page (New Tab) - no web page loaded yet.\n"
-                   "Pins: Home (example.com), Docs (DuckDuckGo Lite), GitHub, Wiki.\n"
+                   "Pins: Home (built-in welcome page), Docs (DuetOS wiki on GitHub), GitHub, Wiki (Wikipedia).\n"
                    "Tip: Type `open welcome` for the built-in HTML/CSS/JS demo page, or `open example.com`.");
         return;
     }
@@ -2166,7 +2579,14 @@ void FormatPageSummary(const AssistantPageContext& ctx, char* out, u32 cap)
     }
     if (ctx.truncated)
     {
-        AppendLit(out, cap, &o, " (64 KiB cap)");
+        AppendLit(out, cap, &o, " (page truncated");
+        if (ctx.truncatedKib > 0u)
+        {
+            AppendLit(out, cap, &o, " at ");
+            AppendU64Dec(out, cap, &o, ctx.truncatedKib);
+            AppendLit(out, cap, &o, " KiB");
+        }
+        AppendChar(out, cap, &o, ')');
     }
 
     if (d.headingCount > 0u)
@@ -2186,7 +2606,7 @@ void FormatPageSummary(const AssistantPageContext& ctx, char* out, u32 cap)
     {
         AppendLit(out, cap, &o, "\nSummary: ");
         AppendLit(out, cap, &o, d.excerpt);
-        if (d.excerptLen + 2u >= sizeof(d.excerpt))
+        if (d.excerptCut)
         {
             AppendLit(out, cap, &o, "...");
         }
@@ -2206,13 +2626,16 @@ void FormatPageLinks(const AssistantPageContext& ctx, char* out, u32 cap)
     }
     if (ctx.onStartPage && (ctx.html == nullptr || ctx.htmlLen == 0u))
     {
-        WriteReply(out, cap,
-                   "Start Page shortcuts:\n"
-                   "1. [Home] https://example.com\n"
-                   "2. [Docs] https://lite.duckduckgo.com/lite/\n"
-                   "3. [GitHub] https://github.com/Krilliac/DuetOS\n"
-                   "4. [Wiki] https://en.wikipedia.org/wiki/Main_Page\n"
-                   "5. [Demo] duet://welcome (`open welcome`)");
+        u32 pos = 0u;
+        AppendLit(out, cap, &pos,
+                  "Start Page shortcuts:\n"
+                  "1. [Home] duet://welcome\n"
+                  "2. [Docs] ");
+        AppendLit(out, cap, &pos, kBrowserDocsUrl);
+        AppendLit(out, cap, &pos,
+                  "\n"
+                  "3. [GitHub] https://github.com/Krilliac/DuetOS\n"
+                  "4. [Wiki] https://en.wikipedia.org/wiki/Main_Page");
         return;
     }
 
@@ -2372,11 +2795,19 @@ bool ResolveOpenTarget(const char* rawTarget, char* out, u32 cap)
     }
 
     const char* mapped = nullptr;
-    if (StrEqCi(target, "home") || StrEqCi(target, "example"))
+    if (StrEqCi(target, "home"))
+    {
+        mapped = "duet://welcome";
+    }
+    else if (StrEqCi(target, "example"))
     {
         mapped = "https://example.com";
     }
-    else if (StrEqCi(target, "docs") || StrEqCi(target, "doc") || StrEqCi(target, "search"))
+    else if (StrEqCi(target, "docs") || StrEqCi(target, "doc"))
+    {
+        mapped = kBrowserDocsUrl;
+    }
+    else if (StrEqCi(target, "search"))
     {
         mapped = "https://lite.duckduckgo.com/lite/";
     }
@@ -2439,6 +2870,242 @@ bool IsStrictTypedDomainOrUrl(const char* s)
 bool IsTopicWordMatch(const char* q, const char* word)
 {
     return ContainsCi(q, word);
+}
+
+bool EqualsAnyCi(const char* q, const char* const* list, u32 count)
+{
+    for (u32 i = 0u; i < count; ++i)
+    {
+        if (StrEqCi(q, list[i]))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Whole-line requests about the page or DuetOS that only this device can answer.
+bool IsLocalCommand(const char* q)
+{
+    static constexpr const char* kCommands[] = {
+        "summarize",
+        "summarize page",
+        "summarize this page",
+        "summary",
+        "tldr",
+        "tl;dr",
+        "read page",
+        "what is this page",
+        "what's on this page",
+        "about this page",
+        "links",
+        "list links",
+        "extract links",
+        "show links",
+        "page links",
+        "anchors",
+        "headings",
+        "outline",
+        "page headings",
+        "page status",
+        "diagnose",
+        "explain error",
+        "duetos shortcuts",
+        "browser shortcuts",
+        "shell commands",
+        "duetos commands",
+        "terminal commands",
+        "commands",
+        "themes",
+        "keys",
+    };
+    return EqualsAnyCi(q, kCommands, static_cast<u32>(sizeof(kCommands) / sizeof(kCommands[0])));
+}
+
+// Drop a leading "?", "ask " or "@ask ": they address the Assistant and are not
+// part of the question.
+void StripAskPrefix(const char* src, char (&q)[kAssistantInputMax])
+{
+    TrimCopy(src, q, sizeof(q));
+    u32 skip = 0u;
+    if (q[0] == '?' && q[1] != '\0')
+    {
+        skip = 1u;
+    }
+    else if (StartsWithCi(q, "ask "))
+    {
+        skip = 4u;
+    }
+    else if (StartsWithCi(q, "@ask "))
+    {
+        skip = 5u;
+    }
+    if (skip != 0u)
+    {
+        char rest[kAssistantInputMax] = {};
+        TrimCopy(q + skip, rest, sizeof(rest));
+        CopyZ(q, sizeof(q), rest);
+    }
+}
+
+// The question of an "@page <question>" line -- the user asking for the page to
+// be sent to the remote model -- else nullptr.
+const char* PageRequestQuestion(const char* q)
+{
+    if (!StartsWithCi(q, "@page "))
+    {
+        return nullptr;
+    }
+    q += 6;
+    while (*q == ' ')
+    {
+        ++q;
+    }
+    return (*q != '\0') ? q : nullptr;
+}
+
+bool CanSendPage(const AssistantPageContext& ctx)
+{
+    return !ctx.onStartPage && ctx.url != nullptr && ctx.url[0] != '\0' && !ctx.lastFetchFailed && !ctx.fetchInFlight;
+}
+
+// scheme://host[:port]/path only: userinfo, query and fragment can carry tokens.
+void AppendPublicUrl(char* out, u32 cap, u32* pos, const char* url)
+{
+    u32 start = 0u;
+    while (url[start] != '\0' && !(url[start] == ':' && url[start + 1u] == '/' && url[start + 2u] == '/'))
+    {
+        ++start;
+    }
+    if (url[start] != '\0')
+    {
+        start += 3u;
+        AppendSlice(out, cap, pos, url, start);
+        for (u32 i = start; url[i] != '\0' && url[i] != '/' && url[i] != '?' && url[i] != '#'; ++i)
+        {
+            if (url[i] == '@')
+            {
+                start = i + 1u;
+            }
+        }
+    }
+    else
+    {
+        start = 0u;
+    }
+    for (u32 i = start; url[i] != '\0' && url[i] != '?' && url[i] != '#'; ++i)
+    {
+        AppendChar(out, cap, pos, url[i]);
+    }
+}
+
+// The line is `count` plain numbers of one to four digits, joined by one and
+// the same '-' or '/', spaced any way, and nothing else but a '?' at the end.
+struct JoinedNumbers
+{
+    u32 count = 0u; // 0: the line is not of that form
+    char joint = '\0';
+    u32 value[3] = {};
+    u32 digits[3] = {};
+};
+
+JoinedNumbers ReadJoinedNumbers(const char* q)
+{
+    JoinedNumbers r{};
+    u32 i = 0u;
+    for (u32 n = 0u; n < 3u; ++n)
+    {
+        while (q[i] == ' ')
+        {
+            ++i;
+        }
+        for (; IsDigit(q[i]); ++i)
+        {
+            if (++r.digits[n] > 4u)
+            {
+                return {};
+            }
+            r.value[n] = r.value[n] * 10u + static_cast<u32>(q[i] - '0');
+        }
+        if (r.digits[n] == 0u)
+        {
+            return {};
+        }
+        while (q[i] == ' ')
+        {
+            ++i;
+        }
+        r.count = n + 1u;
+        if (n == 2u || (q[i] != '-' && q[i] != '/') || (r.joint != '\0' && q[i] != r.joint))
+        {
+            break;
+        }
+        r.joint = q[i++];
+    }
+    while (q[i] == '?' || q[i] == ' ')
+    {
+        ++i;
+    }
+    return (q[i] == '\0') ? r : JoinedNumbers{};
+}
+
+bool IsYear(const JoinedNumbers& n, u32 at)
+{
+    return n.digits[at] == 4u && n.value[at] >= 1000u && n.value[at] < 3000u;
+}
+
+// "2020 - 2024": two years, the earlier one first, are a range to look up. The
+// later one first ("2024 - 1990", an age) is a sum.
+bool IsYearRange(const JoinedNumbers& n)
+{
+    return n.count == 2u && n.joint == '-' && IsYear(n, 0u) && IsYear(n, 1u) && n.value[0] < n.value[1];
+}
+
+// "2024 - 12 - 25", "25 / 12 / 2024", "12 / 25 / 2024": a year at one end and
+// a day and a month in either order.
+bool IsDate(const JoinedNumbers& n)
+{
+    if (n.count != 3u || IsYear(n, 0u) == IsYear(n, 2u))
+    {
+        return false;
+    }
+    const u32 a = IsYear(n, 0u) ? n.value[1] : n.value[0];
+    const u32 b = IsYear(n, 0u) ? n.value[2] : n.value[1];
+    return a >= 1u && b >= 1u && a <= 31u && b <= 31u && (a <= 12u || b <= 12u);
+}
+
+// The omnibox hands a line to the Assistant unasked only when the whole line is
+// a sum or a conversion. Dates, ranges, ratios ("24/7"), phone numbers, model
+// names and bare literals (error codes) stay web searches.
+bool IsOmniboxCalculation(const char* q)
+{
+    char probe[128] = {};
+    if (q[0] == '=')
+    {
+        return TryFormatMathExpression(q, probe, sizeof(probe));
+    }
+    if (StartsWithCi(q, "what is "))
+    {
+        return false;
+    }
+    if ((ContainsCi(q, " to ") || ContainsCi(q, " in ") || ContainsCi(q, " as ")) &&
+        (TryFormatBaseConversion(q, probe, sizeof(probe)) || TryFormatUnitConversion(q, probe, sizeof(probe))))
+    {
+        return true;
+    }
+    const JoinedNumbers joined = ReadJoinedNumbers(q);
+    if (IsYearRange(joined) || IsDate(joined))
+    {
+        return false;
+    }
+    // Digits joined only by - / . : (or a leading +) read as a number, not a sum.
+    bool compact = true;
+    for (u32 i = 0u; compact && q[i] != '\0'; ++i)
+    {
+        const char c = q[i];
+        compact = IsDigit(c) || c == '-' || c == '/' || c == '.' || c == ':' || c == '?' || (c == '+' && i == 0u);
+    }
+    return !compact && ParsesAsBinaryExpression(q);
 }
 
 } // namespace heur
@@ -2506,31 +3173,31 @@ bool AssistantRespondWithContext(const char* userMsg, const AssistantPageContext
     out[0] = '\0';
 
     char q[kAssistantInputMax] = {};
-    TrimCopy(userMsg, q, sizeof(q));
-    if (q[0] == '?' && q[1] != '\0')
+    StripAskPrefix(userMsg, q);
+    // "@page" asks for the page to be sent; on this device the page is already here.
+    if (const char* page = PageRequestQuestion(q))
     {
-        char sub[kAssistantInputMax] = {};
-        TrimCopy(q + 1, sub, sizeof(sub));
-        CopyZ(q, sizeof(q), sub);
-    }
-    else if (StartsWithCi(q, "ask "))
-    {
-        char sub[kAssistantInputMax] = {};
-        TrimCopy(q + 4, sub, sizeof(sub));
-        CopyZ(q, sizeof(q), sub);
+        char rest[kAssistantInputMax] = {};
+        CopyZ(rest, sizeof(rest), page);
+        CopyZ(q, sizeof(q), rest);
     }
 
     // 1. Help / capabilities summary.
     if (q[0] == '\0' || StrEqCi(q, "help") || StrEq(q, "?") || ContainsCi(q, "what can you do") ||
         StrEqCi(q, "capabilities"))
     {
-        WriteReply(out, cap,
-                   "Local on-device assistant capabilities:\n"
-                   "- Page: `summarize`, `links`, `headings`, `status`, `diagnose`\n"
-                   "- Math & data: `12*34`, `(16+8)*4`, `0xFF`, `0b1010`, `256 KiB`\n"
-                   "- DuetOS help: `shortcuts`, `browser shortcuts`, `commands`, `themes`\n"
-                   "- Navigate: `open <url|docs|wiki|welcome>`, `search <query>`\n"
-                   "(open <url> & local mode - zero external data sent)");
+        u32 o = 0u;
+        AppendLit(out, cap, &o,
+                  "Assistant capabilities:\n"
+                  "- Page: `summarize`, `links`, `headings`, `status`, `diagnose`\n"
+                  "- Math & data: `12*34`, `(16+8)*4`, `0xFF`, `0b1010`, `256 KiB`\n"
+                  "- DuetOS help: `shortcuts`, `browser shortcuts`, `commands`, `themes`\n"
+                  "- Navigate: `open <url|docs|wiki|welcome>`, `search <query>`\n");
+        AppendLit(out, cap, &o,
+                  ctx.remoteConfigured
+                      ? "Remote model on: other questions are sent to it, the question only. Start one with "
+                        "`@page ` to send this page's title, address and excerpt with it."
+                      : "(Local mode: nothing is sent anywhere unless you open or search.)");
         return true;
     }
 
@@ -2704,7 +3371,10 @@ bool AssistantRespondWithContext(const char* userMsg, const AssistantPageContext
 
     // 6. Honest local-mode catch-all: never hallucinate internet facts.
     u32 o = 0u;
-    AppendLit(out, cap, &o, "On-device mode (no cloud LLM) - I won't guess unverified facts. Try `help`, or `search ");
+    AppendLit(out, cap, &o,
+              ctx.remoteConfigured ? "No on-device answer for that."
+                                   : "On-device mode (no cloud LLM) - I won't guess unverified facts.");
+    AppendLit(out, cap, &o, " Try `help`, or `search ");
     AppendSlice(out, cap, &o, q, 48u);
     AppendLit(out, cap, &o, "`.");
     return true;
@@ -2714,7 +3384,11 @@ bool AssistantIsDeterministicLocalIntent(const char* userMsg)
 {
     using namespace heur;
     char q[kAssistantInputMax] = {};
-    TrimCopy(userMsg, q, sizeof(q));
+    StripAskPrefix(userMsg, q);
+    if (PageRequestQuestion(q) != nullptr)
+    {
+        return false;
+    }
     if (q[0] == '\0' || StrEqCi(q, "help") || StrEq(q, "?") || StrEqCi(q, "clear") || StrEqCi(q, "/clear") ||
         StrEqCi(q, "status") || StrEqCi(q, "arm?"))
     {
@@ -2726,13 +3400,13 @@ bool AssistantIsDeterministicLocalIntent(const char* userMsg)
     {
         return true;
     }
-    char probe[128] = {};
-    if (TryFormatBaseConversion(q, probe, sizeof(probe)) || TryFormatUnitConversion(q, probe, sizeof(probe)) ||
-        TryFormatMathExpression(q, probe, sizeof(probe)))
+    if (IsLocalCommand(q) || ContainsCi(q, "shortcut") || ContainsCi(q, "hotkey") || ContainsCi(q, "keybind"))
     {
         return true;
     }
-    return false;
+    char probe[128] = {};
+    return TryFormatBaseConversion(q, probe, sizeof(probe)) || TryFormatUnitConversion(q, probe, sizeof(probe)) ||
+           TryFormatMathExpression(q, probe, sizeof(probe));
 }
 
 void AssistantBuildRemotePromptWithContext(const char* userMsg, const AssistantPageContext& ctx, char* outPrompt,
@@ -2744,28 +3418,97 @@ void AssistantBuildRemotePromptWithContext(const char* userMsg, const AssistantP
         return;
     }
     outPrompt[0] = '\0';
+    const char* msg = (userMsg != nullptr) ? userMsg : "";
+    const char* pageQuestion = PageRequestQuestion(msg);
     u32 o = 0u;
-    if (!ctx.onStartPage && ctx.url != nullptr && ctx.url[0] != '\0')
-    {
-        HtmlDigest d{};
-        DigestHtml(ctx.html, ctx.htmlLen, ctx.url, &d);
-        AppendLit(outPrompt, cap, &o, "[Active DuetOS Browser Page: ");
-        if (d.title[0] != '\0')
-        {
-            AppendLit(outPrompt, cap, &o, d.title);
-            AppendLit(outPrompt, cap, &o, " | ");
-        }
-        AppendLit(outPrompt, cap, &o, ctx.url);
-        AppendLit(outPrompt, cap, &o, "]\n");
-        if (d.excerptLen > 0u)
-        {
-            AppendLit(outPrompt, cap, &o, "Excerpt: ");
-            AppendSlice(outPrompt, cap, &o, d.excerpt, 220u);
-            AppendChar(outPrompt, cap, &o, '\n');
-        }
-    }
+    // The question goes first: a cut prompt loses page text, never the question.
     AppendLit(outPrompt, cap, &o, "User: ");
-    AppendLit(outPrompt, cap, &o, (userMsg != nullptr) ? userMsg : "");
+    AppendLit(outPrompt, cap, &o, (pageQuestion != nullptr) ? pageQuestion : msg);
+    if (pageQuestion == nullptr || !CanSendPage(ctx))
+    {
+        return;
+    }
+    HtmlDigest d{};
+    DigestHtml(ctx.html, ctx.htmlLen, ctx.url, &d);
+    AppendLit(outPrompt, cap, &o, "\n[Active DuetOS Browser Page: ");
+    if (d.title[0] != '\0')
+    {
+        AppendLit(outPrompt, cap, &o, d.title);
+        AppendLit(outPrompt, cap, &o, " | ");
+    }
+    AppendPublicUrl(outPrompt, cap, &o, ctx.url);
+    AppendLit(outPrompt, cap, &o, "]");
+    if (d.excerptLen > 0u)
+    {
+        AppendLit(outPrompt, cap, &o, "\nExcerpt: ");
+        AppendSlice(outPrompt, cap, &o, d.excerpt, 220u);
+    }
+}
+
+bool OmniboxShouldRouteToAssistant(const char* typed)
+{
+    using namespace heur;
+    if (typed == nullptr)
+    {
+        return false;
+    }
+    while (IsSpace(*typed))
+    {
+        ++typed;
+    }
+    // Longer than an assistant line: it would be cut, so it is not one.
+    if (StrLen32(typed) >= kAssistantInputMax)
+    {
+        return false;
+    }
+    char q[kAssistantInputMax] = {};
+    TrimCopy(typed, q, sizeof(q));
+    if (q[0] == '\0' || OmniboxLooksLikeUrl(q))
+    {
+        return false;
+    }
+    if (q[0] == '?')
+    {
+        return q[1] != '\0';
+    }
+    if (PageRequestQuestion(q) != nullptr)
+    {
+        return true;
+    }
+    // "ask ..." is also English ("ask reddit"): it needs something we can answer.
+    if (StartsWithCi(q, "ask ") || StartsWithCi(q, "@ask "))
+    {
+        char rest[kAssistantInputMax] = {};
+        StripAskPrefix(q, rest);
+        return IsLocalCommand(rest) || IsOmniboxCalculation(rest);
+    }
+    return IsOmniboxCalculation(q);
+}
+
+OmniboxIntentKind OmniboxClassifyInput(const char* typed)
+{
+    if (typed == nullptr)
+    {
+        return OmniboxIntentKind::Empty;
+    }
+    const char* p = typed;
+    while (*p == ' ' || *p == '\t')
+    {
+        ++p;
+    }
+    if (*p == '\0')
+    {
+        return OmniboxIntentKind::Empty;
+    }
+    if (OmniboxLooksLikeUrl(p))
+    {
+        return OmniboxIntentKind::Url;
+    }
+    if (OmniboxShouldRouteToAssistant(p))
+    {
+        return OmniboxIntentKind::Assistant;
+    }
+    return OmniboxIntentKind::WebSearch;
 }
 
 const char* AssistantChipLabel(duetos::u32 chipIndex, const AssistantPageContext& ctx)
@@ -2773,17 +3516,17 @@ const char* AssistantChipLabel(duetos::u32 chipIndex, const AssistantPageContext
     switch (chipIndex)
     {
     case 0u:
-        return "Summarize";
+        return "Summary";
     case 1u:
         return "Links";
     case 2u:
         if (ctx.lastFetchFailed)
         {
-            return "Diagnose";
+            return "Explain";
         }
-        return ctx.onStartPage ? "Open Docs" : "Status";
+        return ctx.onStartPage ? "Docs" : "Status";
     case 3u:
-        return "Shortcuts";
+        return "Keys";
     default:
         return "";
     }
@@ -2830,6 +3573,7 @@ void AssistantSession::ResetConversation()
         messages[i] = AssistantMessage{};
     }
     messageCount = 0u;
+    duetos::crypto::VolatileZero(remoteFallback, sizeof(remoteFallback));
     scrollLine = 0u;
     cachedTotalLines = 0u;
     cachedVisibleLines = 0u;
@@ -2848,6 +3592,7 @@ void AssistantSession::Scrub()
     historyCount = 0u;
     historyCursor = 0u;
     duetos::crypto::VolatileZero(draft, sizeof(draft));
+    duetos::crypto::VolatileZero(remoteFallback, sizeof(remoteFallback));
     scrollLine = 0u;
     cachedTotalLines = 0u;
     cachedVisibleLines = 0u;
@@ -3071,35 +3816,84 @@ void AssistantSession::CommitRemoteReply(const char* replyText, bool fromRemote)
 {
     using namespace heur;
     inFlight = false;
-    const char* safeText =
-        (replyText != nullptr && replyText[0] != '\0') ? replyText : "No response received from assistant.";
+    const bool haveText = replyText != nullptr && replyText[0] != '\0';
     const AssistantMsgRole role = fromRemote ? AssistantMsgRole::AssistantRemote : AssistantMsgRole::AssistantLocal;
-    if (messageCount > 0u && StrEq(messages[messageCount - 1u].text, "Thinking..."))
+
+    AssistantMessage* pending = nullptr;
+    u32 noteLen = 0u; // the "what was handed over" line before kThinking
+    if (messageCount > 0u)
     {
         AssistantMessage& last = messages[messageCount - 1u];
-        last.role = role;
-        CopyZ(last.text, kAssistantMsgTextCap, safeText);
-        last.len = StrLen32(last.text);
-        autoScrollBottom = true;
-        return;
+        const u32 thinkingLen = StrLen32(kThinking);
+        if (last.role == AssistantMsgRole::AssistantRemote && last.len >= thinkingLen &&
+            StrEq(last.text + last.len - thinkingLen, kThinking))
+        {
+            pending = &last;
+            noteLen = last.len - thinkingLen;
+        }
     }
-    AppendMessage(role, safeText);
+
+    char text[kAssistantMsgTextCap] = {};
+    u32 o = 0u;
+    if (fromRemote && haveText && pending != nullptr)
+    {
+        AppendSlice(text, sizeof(text), &o, pending->text, noteLen);
+        AppendLit(text, sizeof(text), &o, replyText);
+    }
+    else if (haveText)
+    {
+        // An error from the caller: nothing was handed to the remote model.
+        AppendLit(text, sizeof(text), &o, replyText);
+    }
+    else if (remoteFallback[0] != '\0' && pending != nullptr)
+    {
+        AppendSlice(text, sizeof(text), &o, pending->text, noteLen);
+        AppendLit(text, sizeof(text), &o, "Remote model unavailable; answered on this device.\n");
+        AppendLit(text, sizeof(text), &o, remoteFallback);
+    }
+    else
+    {
+        AppendLit(text, sizeof(text), &o, "No response received from assistant.");
+    }
+    duetos::crypto::VolatileZero(remoteFallback, sizeof(remoteFallback));
+
+    if (pending == nullptr)
+    {
+        AppendMessage(role, text);
+    }
+    else
+    {
+        pending->role = role;
+        CopyZ(pending->text, kAssistantMsgTextCap, text);
+        pending->len = StrLen32(pending->text);
+        autoScrollBottom = true;
+    }
+    duetos::crypto::VolatileZero(text, sizeof(text));
 }
 
-duetos::u32 AssistantSession::BuildVisualLines(duetos::u32 maxCols, AssistantVisualLine* outLines,
-                                               duetos::u32 maxLines) const
+duetos::u32 AssistantSession::BuildVisualLines(duetos::u32 maxCols, AssistantVisualLine* outLines, duetos::u32 maxLines,
+                                               duetos::u32 firstLine) const
 {
     using namespace heur;
     if (maxCols < 4u || messageCount == 0u)
     {
         return 0u;
     }
+    if (firstLine == kAssistantLinesTail)
+    {
+        firstLine = 0u;
+        if (outLines != nullptr)
+        {
+            const u32 all = BuildVisualLines(maxCols, nullptr, 0u, 0u);
+            firstLine = (all > maxLines) ? (all - maxLines) : 0u;
+        }
+    }
     u32 total = 0u;
     auto pushLine = [&](u8 msgIdx, AssistantMsgRole role, u8 isHeader, u16 startOff, u16 len)
     {
-        if (outLines != nullptr && total < maxLines)
+        if (outLines != nullptr && total >= firstLine && total - firstLine < maxLines)
         {
-            AssistantVisualLine& vl = outLines[total];
+            AssistantVisualLine& vl = outLines[total - firstLine];
             vl.msgIndex = msgIdx;
             vl.role = role;
             vl.isHeader = isHeader;
@@ -3138,15 +3932,18 @@ duetos::u32 AssistantSession::BuildVisualLines(duetos::u32 maxCols, AssistantVis
                 continue;
             }
 
+            // One cell per code point, as the 8x8 font draws it; never split one.
             u32 lineEnd = pos;
             u32 lastSpace = 0xFFFFFFFFu;
-            while (lineEnd < msg.len && msg.text[lineEnd] != '\n' && (lineEnd - pos) < bodyCols)
+            for (u32 cells = 0u; lineEnd < msg.len && msg.text[lineEnd] != '\n' && cells < bodyCols; ++cells)
             {
                 if (msg.text[lineEnd] == ' ')
                 {
                     lastSpace = lineEnd;
                 }
-                ++lineEnd;
+                u32 used = 1u;
+                (void)duetos::util::Utf8DecodeNext(msg.text + lineEnd, msg.len - lineEnd, &used);
+                lineEnd += used;
             }
 
             u32 takeLen = lineEnd - pos;
@@ -3170,13 +3967,9 @@ duetos::u32 AssistantSession::BuildVisualLines(duetos::u32 maxCols, AssistantVis
             }
         }
 
-        if (outLines != nullptr && total > 0u)
+        if (outLines != nullptr && total > firstLine && total - 1u - firstLine < maxLines)
         {
-            const u32 lastIdx = (total - 1u < maxLines) ? (total - 1u) : (maxLines - 1u);
-            if (outLines[lastIdx].msgIndex == msgIdx && outLines[lastIdx].isHeader != 2u)
-            {
-                outLines[lastIdx].isLastInBubble = 1u;
-            }
+            outLines[total - 1u - firstLine].isLastInBubble = 1u;
         }
     }
     return total;
@@ -3276,11 +4069,27 @@ AssistantSubmitKind AssistantSession::SubmitPrompt(const char* prompt, const Ass
 
     AppendMessage(AssistantMsgRole::User, trimmed);
 
-    if (ctx.remoteConfigured && !AssistantIsDeterministicLocalIntent(trimmed) && outRemotePrompt != nullptr &&
-        remoteCap > 0u)
+    char question[kAssistantInputMax] = {};
+    StripAskPrefix(trimmed, question);
+    const bool wantsPage = PageRequestQuestion(question) != nullptr;
+    if (ctx.remoteConfigured && (wantsPage || !AssistantIsDeterministicLocalIntent(question)) &&
+        outRemotePrompt != nullptr && remoteCap > 0u)
     {
-        AssistantBuildRemotePromptWithContext(trimmed, ctx, outRemotePrompt, remoteCap);
-        AppendMessage(AssistantMsgRole::AssistantRemote, "Thinking...");
+        AssistantBuildRemotePromptWithContext(question, ctx, outRemotePrompt, remoteCap);
+        // Answered now, while `ctx` still points at the page asked about; shown
+        // only if the remote model fails.
+        AssistantRespondWithContext(question, ctx, remoteFallback, sizeof(remoteFallback));
+        if (StartsWith(remoteFallback, "navigate:"))
+        {
+            remoteFallback[0] = '\0';
+        }
+        char pending[128] = {};
+        u32 o = 0u;
+        AppendLit(pending, sizeof(pending), &o,
+                  (wantsPage && CanSendPage(ctx)) ? "[Sending your question and this page's title, address, excerpt]\n"
+                                                  : "[Sending your question only]\n");
+        AppendLit(pending, sizeof(pending), &o, kThinking);
+        AppendMessage(AssistantMsgRole::AssistantRemote, pending);
         inFlight = true;
         return AssistantSubmitKind::DispatchRemote;
     }

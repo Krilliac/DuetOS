@@ -2894,9 +2894,13 @@ inline constexpr u64 kSockOpGetPeer = 11;
 // kSockOpResolveA: blocking A-record lookup. rsi = user const char*
 // hostname (NUL-terminated, ≤256 bytes). rdx = user u32* out_be_ipv4.
 // Returns 0 on success (out_be_ipv4 written in network byte order),
-// negative errno on miss / timeout. Routes to NetDnsQueryA against
-// the active interface's DHCP- or static-supplied resolver, with a
-// built-in 3-second wait.
+// -ENOENT (-2) when the name has no address, -ETIMEDOUT (-110) without an
+// answer, -EAGAIN (-11) when too many lookups were running all the time or
+// the resolver failed, -EINVAL (-22) when the lookup could not be sent,
+// -ENETDOWN (-100) without a configured resolver. Routes to NetDnsResolveA against
+// the active interface's DHCP- or static-supplied resolver and waits 3 s at
+// most for its answer. With DoH or DoQ on, the encrypted exchange comes first
+// and its time on top: up to 5 s for its turn, then the exchange itself.
 inline constexpr u64 kSockOpResolveA = 12;
 // kSockOpGetLease: snapshot the current active IPv4 configuration into the caller-
 // supplied SocketLeaseInfo buffer. rsi = user SocketLeaseInfo* out.

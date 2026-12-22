@@ -674,6 +674,7 @@ bool StackHasRoom(u64 entry_stack)
 // Per-evaluation node arena for Package elements (so nested packages
 // don't churn the kernel heap). Lives on the stack of the outermost
 // AmlEvaluate frame and is threaded through every recursive call.
+class LiveName;
 struct Arena
 {
     AmlValue nodes[kAmlArenaCap];
@@ -687,6 +688,7 @@ struct Arena
     u32 steps = 0;         // statements and operands evaluated
     u64 delay_left_ns = 0; // Stall / Sleep time still allowed
     bool stopped = false;  // a bound was hit: every level gives up
+    const LiveName* live_names = nullptr;
     Arena();
     int Alloc() { return used < kAmlArenaCap ? int(used++) : -1; }
     bool Step();
@@ -759,6 +761,36 @@ bool Arena::Within(u32 level, u32 limit)
     stopped = true;
     return false;
 }
+
+// A Name of the namespace while its value is worked out, linked to the ones
+// that led to it. A Name that is needed for its own value has none, and the
+// evaluation is over. The depth limits do not see every such loop: a Package
+// that holds itself fills the arena first, and would come out with holes.
+class LiveName
+{
+  public:
+    LiveName(Arena& arena, const AmlNamespaceEntry* name) : m_arena(arena), m_name(name), m_outer(arena.live_names)
+    {
+        for (const LiveName* n = m_outer; n != nullptr; n = n->m_outer)
+        {
+            if (n->m_name != name)
+                continue;
+            if (!arena.stopped)
+                KLOG_ONCE_WARN_V("acpi/aml-eval", "evaluation stopped: a Name needs its own value, steps", arena.steps);
+            arena.stopped = true;
+            break;
+        }
+        arena.live_names = this;
+    }
+    ~LiveName() { m_arena.live_names = m_outer; }
+    LiveName(const LiveName&) = delete;
+    LiveName& operator=(const LiveName&) = delete;
+
+  private:
+    Arena& m_arena;
+    const AmlNamespaceEntry* const m_name;
+    const LiveName* const m_outer;
+};
 
 // Names and buffer fields a method declares while it runs. They belong to that
 // one invocation: a called method does not see them, and they end with it.
@@ -1259,8 +1291,10 @@ void StoreToTarget(const Target& tgt, const AmlValue& v, EvalState& st)
 #if !defined(_MSC_VER)
 [[gnu::noinline]]
 #endif
-bool EvalNameObject(const u8* body, u32 blen, const char* path, const EvalState& st, AmlValue& out)
+bool EvalNameObject(const AmlNamespaceEntry* e, const u8* body, u32 blen, const char* path, const EvalState& st,
+                    AmlValue& out)
 {
+    const LiveName live(st.arena, e);
     u32 sp = 0;
     EvalState sub{st.arena, path, st.args, st.argc};
     sub.depth = st.depth;
@@ -1311,7 +1345,7 @@ bool ResolveNameValue(const NameRef& nr, EvalState& st, const u8* p, u32 len, u3
             const u8* body = nullptr;
             u32 blen = 0;
             if (AmlNameValue(e, &body, &blen))
-                return EvalNameObject(body, blen, abs, st, out);
+                return EvalNameObject(e, body, blen, abs, st, out);
             out = AmlValue{};
             return true;
         }
@@ -2380,6 +2414,7 @@ bool AmlEvaluateComputedRegionBounds(const u8* expr_bytes, u32 expr_len, const c
         u32 dlen = 0;
         if (!AmlNameValue(e, &data, &dlen))
             return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
+        const LiveName live(arena, e);
         EvalState st{arena, path, args, u8(argc > 7 ? 7 : argc)};
         u32 sp = 0;
         if (!EvalTermArg(data, dlen, sp, st, *out) || arena.stopped)
@@ -2433,6 +2468,7 @@ bool EvaluatePackage(const char* path, const AmlValue* args, u32 argc, Arena& ar
         u32 dlen = 0;
         if (!AmlNameValue(e, &data, &dlen))
             return false;
+        const LiveName live(arena, e);
         EvalState st{arena, path, args, u8(argc > 7 ? 7 : argc)};
         u32 sp = 0;
         if (!EvalTermArg(data, dlen, sp, st, r) || arena.stopped)

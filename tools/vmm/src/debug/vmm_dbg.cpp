@@ -8,7 +8,6 @@
 // The LiveResolver body includes vmm.h (which drags in WHP headers).
 // Gate it so the test binary (VMM_DBG_NO_LIVE) compiles without WHP.
 #ifndef VMM_DBG_NO_LIVE
-#include <map>
 #include <mutex>
 #include <windows.h>
 #include "debug/host_stop.h"
@@ -288,90 +287,15 @@ void SetTestResolver(Resolver* r)
 
 namespace
 {
-
-// Layer-C breakpoint table: guestVA -> original byte.
-// Independent of GdbServer::m_bps — the two tables coexist and never share
-// entries.  Protected by g_layerCBpsMutex.
-std::map<uint64_t, uint8_t> g_layerCBps;
-std::mutex                  g_layerCBpsMutex;
-
-// Plant a single 0xCC at gva, shadowing the original byte in g_layerCBps.
-// Must be called with g_layerCBpsMutex held (or during single-threaded
-// guest-paused context — the mutex is still taken for correctness).
-void PlantBpAtGva(uint64_t gva)
+// Makes a running vCPU leave the guest, so that Vmm::SyncDebugOwner() acts
+// on Claim()/Release() now and not at the guest's next own exit.
+void KickVcpu()
 {
-    Vmm* v = Vmm::Active();
-    if (!v)
+    if (Vmm* v = Vmm::Active())
     {
-        return;
-    }
-    // Already planted — don't clobber the shadow.
-    if (g_layerCBps.count(gva))
-    {
-        return;
-    }
-    uint64_t gpa = 0;
-    if (!v->DbgResolveGpa(gva, gpa))
-    {
-        return;
-    }
-    uint8_t* p = static_cast<uint8_t*>(v->DbgHostPtr(gpa, 1));
-    if (!p)
-    {
-        return;
-    }
-    g_layerCBps[gva] = *p;
-    *p = 0xCC;
-}
-
-// Restore the original byte at gva and remove it from the table.
-// Caller must hold g_layerCBpsMutex.
-void ClearBpAtGva(uint64_t gva)
-{
-    auto it = g_layerCBps.find(gva);
-    if (it == g_layerCBps.end())
-    {
-        return;
-    }
-    Vmm* v = Vmm::Active();
-    if (v)
-    {
-        uint64_t gpa = 0;
-        if (v->DbgResolveGpa(gva, gpa))
-        {
-            uint8_t* p = static_cast<uint8_t*>(v->DbgHostPtr(gpa, 1));
-            if (p)
-            {
-                *p = it->second;
-            }
-        }
-    }
-    g_layerCBps.erase(it);
-}
-
-// Re-plant 0xCC for every entry in the table (used by Run()).
-// Caller must hold g_layerCBpsMutex.
-void ReinsertAllLayerC()
-{
-    Vmm* v = Vmm::Active();
-    if (!v)
-    {
-        return;
-    }
-    for (auto& kv : g_layerCBps)
-    {
-        uint64_t gpa = 0;
-        if (v->DbgResolveGpa(kv.first, gpa))
-        {
-            uint8_t* p = static_cast<uint8_t*>(v->DbgHostPtr(gpa, 1));
-            if (p)
-            {
-                *p = 0xCC;
-            }
-        }
+        v->DbgPartition().CancelRun(0);
     }
 }
-
 } // namespace
 
 const char* Claim()
@@ -388,12 +312,14 @@ const char* Claim()
         std::fflush(stderr);
     }
     bool prev = g_hostAttachOwns.exchange(true, std::memory_order_acq_rel);
+    KickVcpu();
     return prev ? "host" : "gdb-or-none";
 }
 
 const char* Release()
 {
     bool prev = g_hostAttachOwns.exchange(false, std::memory_order_acq_rel);
+    KickVcpu();
     return prev ? "host" : "gdb-or-none";
 }
 
@@ -414,9 +340,27 @@ bool Bp(const char* name)
         OutputDebugStringA(msg);
         return false;
     }
-    std::lock_guard<std::mutex> lk(g_layerCBpsMutex);
-    PlantBpAtGva(va);
-    return g_layerCBps.count(va) != 0;
+    Vmm* v = Vmm::Active();
+    if (!v)
+    {
+        return false;
+    }
+    debug::BpState state;
+    {
+        HostBridge& bridge = v->DbgHostBridge();
+        std::lock_guard<std::mutex> lk(bridge.mutex);
+        state = bridge.bps.Insert(va);
+    }
+    if (state == debug::BpState::Planted)
+    {
+        return true;
+    }
+    const bool kept = state == debug::BpState::Pending;
+    char msg[256];
+    std::snprintf(msg, sizeof(msg), "vmm_dbg::Bp: %s at 0x%llx %s\n", name, (unsigned long long)va,
+                  kept ? "is pending: set once the guest runs under Claim() and maps it" : "cannot be set: no RAM there");
+    OutputDebugStringA(msg);
+    return kept;
 }
 
 bool Clr(const char* name)
@@ -431,81 +375,38 @@ bool Clr(const char* name)
     {
         return false;
     }
-    std::lock_guard<std::mutex> lk(g_layerCBpsMutex);
-    if (!g_layerCBps.count(va))
+    Vmm* v = Vmm::Active();
+    if (!v)
     {
         return false;
     }
-    ClearBpAtGva(va);
-    return true;
+    HostBridge& bridge = v->DbgHostBridge();
+    std::lock_guard<std::mutex> lk(bridge.mutex);
+    return bridge.bps.Remove(va);
 }
 
-void Step()
+namespace
+{
+// HandleHostStop() does the rest on the vCPU thread.
+void Resume(bool step)
 {
     if (!g_stop_state.stopped.load(std::memory_order_acquire))
     {
         return;
     }
-
-    Vmm* v = Vmm::Active();
-    if (!v)
-    {
-        return;
-    }
-
-    // If a layer-C BP sits at RIP, lift the 0xCC so the instruction can
-    // execute.  Keep the shadow in the table — it is re-planted on next stop
-    // via ReinsertAllLayerC() called from Run().
-    {
-        std::lock_guard<std::mutex> lk(g_layerCBpsMutex);
-        uint64_t rip = g_stop_state.rip;
-        auto     it  = g_layerCBps.find(rip);
-        if (it != g_layerCBps.end())
-        {
-            uint64_t gpa = 0;
-            if (v->DbgResolveGpa(rip, gpa))
-            {
-                uint8_t* p =
-                    static_cast<uint8_t*>(v->DbgHostPtr(gpa, 1));
-                if (p)
-                {
-                    *p = it->second; // restore; keep shadow
-                }
-            }
-        }
-    }
-
-    // Arm EFLAGS.TF for single-step.
-    {
-        WHV_REGISTER_NAME  n = WHvX64RegisterRflags;
-        WHV_REGISTER_VALUE val = {};
-        v->DbgPartition().GetRegisters(0, &n, 1, &val);
-        val.Reg64 |= (1ull << 8); // TF
-        v->DbgPartition().SetRegisters(0, &n, 1, &val);
-    }
-
-    // Unblock the vCPU. TF was armed on the partition above, so the vCPU
-    // thread's next WHvRunVirtualProcessor will single-step and raise #DB,
-    // which re-enters HandleHostStop with reason=1.
+    g_stop_state.step = step;
     g_stop_state.stopped.store(false, std::memory_order_release);
+}
+} // namespace
+
+void Step()
+{
+    Resume(/*step=*/true);
 }
 
 void Run()
 {
-    if (!g_stop_state.stopped.load(std::memory_order_acquire))
-    {
-        return;
-    }
-
-    // Re-plant all layer-C BPs before letting the guest run so it hits
-    // them on future passes.
-    {
-        std::lock_guard<std::mutex> lk(g_layerCBpsMutex);
-        ReinsertAllLayerC();
-    }
-
-    // Unblock the vCPU.
-    g_stop_state.stopped.store(false, std::memory_order_release);
+    Resume(/*step=*/false);
 }
 
 #else // VMM_DBG_NO_LIVE — stubs so the test binary links cleanly

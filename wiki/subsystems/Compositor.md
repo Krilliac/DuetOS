@@ -236,8 +236,8 @@ the drag behaves normally.
 
 ## Double-Click
 
-Press-edge double-click detection lives in
-`kernel/core/boot_tasks.cpp` mouse loop. Fires on two press edges
+Press-edge double-click detection lives in the mouse loop
+(`MouseReaderTask`, `kernel/core/boot_tasks.cpp`). Fires on two press edges
 within `WindowDoubleClickTicks()` (default 50 ticks = 500 ms, configurable) at the
 same pixel on the same HWND. Three independent detectors:
 
@@ -248,6 +248,18 @@ same pixel on the same HWND. Three independent detectors:
 - **Title bar (any window)** — toggles
   `WindowMaximize` / `WindowRestore`. The detector lives in the
   chrome branch so it short-circuits the drag-start.
+
+A double-click belongs to what its first press hit (`PressSeries`,
+`kernel/drivers/input/press_series.h`). A press that follows another
+one within the double-click time and 8 pixels goes to a window only
+when the one before went to the same window. When the first one was
+taken by a dialog, a menu, a flyout, the taskbar or the sign-in screen,
+the second one does nothing, unless something in front takes it too.
+GAP: only the press is held back from a Windows program; the release
+still arrives there as a `WM_LBUTTONUP` without a button-down.
+A press on a title bar or one of its buttons ends there: the window
+behind a closed window does not get it. Title-bar buttons act on the
+window that is there now, so maximized windows can be closed in a row.
 
 ## Cursor Shapes
 

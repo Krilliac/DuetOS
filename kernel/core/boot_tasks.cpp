@@ -37,6 +37,7 @@
 #include "drivers/input/ps2kbd.h"
 #include "drivers/input/pointer_abs.h"
 #include "drivers/input/pointer_line_guard.h"
+#include "drivers/input/press_series.h"
 #include "drivers/input/ps2mouse.h"
 #include "drivers/iommu/iommu.h"
 #include "drivers/net/net.h"
@@ -2445,6 +2446,22 @@ void KbdReaderTask(void*)
             }
         }
 
+        // Ctrl+C in the Browser copies (the address-bar selection, or the
+        // page address) and must not interrupt the kernel shell.
+        if (ctrl && !alt && !shift && (ev.code == 'c' || ev.code == 'C'))
+        {
+            duetos::drivers::video::CompositorLock();
+            const auto active = duetos::drivers::video::WindowActive();
+            if (active != duetos::drivers::video::kWindowInvalid && active == duetos::apps::browser::BrowserWindow())
+            {
+                duetos::apps::browser::BrowserFeedKey(static_cast<duetos::u16>(ev.code), ev.modifiers);
+                duetos::drivers::video::CompositorUnlock();
+                SerialWrite("[ui] ^C browser copy\n");
+                continue;
+            }
+            duetos::drivers::video::CompositorUnlock();
+        }
+
         // Ctrl+C latches the shell interrupt flag. No
         // DesktopCompose here — the long-running command
         // holding the shell will notice next time it polls.
@@ -2490,8 +2507,8 @@ void KbdReaderTask(void*)
                 {
                     // ShellInterruptLine: clears the typed line, prints
                     // "^C", and redraws the prompt — readline-style. It
-                    // also latches g_interrupt so any command starting in
-                    // the same tick sees the signal.
+                    // also latches g_interrupt for a command that another
+                    // task (COM1) is running.
                     duetos::core::ShellInterruptLine();
                     SerialWrite("[ui] ^C line-cancel\n");
                 }
@@ -3893,7 +3910,8 @@ void KbdReaderTask(void*)
                     app_consumed = duetos::apps::imageview::ImageViewFeedArrow(static_cast<duetos::u16>(ev.code));
                 }
                 else if (active == duetos::apps::browser::BrowserWindow() &&
-                         (ev.code == kKeyEsc || ev.code == kKeyArrowUp || ev.code == kKeyArrowDown ||
+                         (ctrl || ev.code == kKeyEsc || ev.code == kKeyArrowUp || ev.code == kKeyArrowDown ||
+                          ev.code == kKeyArrowLeft || ev.code == kKeyArrowRight || ev.code == kKeyDelete ||
                           ev.code == kKeyPageUp || ev.code == kKeyPageDown || ev.code == kKeyHome ||
                           ev.code == kKeyEnd || ev.code == kKeyF5))
                 {
@@ -4182,8 +4200,8 @@ void FlushTrailingMotionForCompose(PendingMousePacket& pending, const duetos::dr
     duetos::i32 edy = tail.dy;
     if (sens != 128 && !gesture_active && !tail.absolute)
     {
-        edx = static_cast<duetos::i32>((static_cast<duetos::i64>(edx) * sens) / 128);
-        edy = static_cast<duetos::i32>((static_cast<duetos::i64>(edy) * sens) / 128);
+        edx = duetos::drivers::input::ScalePointerMotion(edx, sens);
+        edy = duetos::drivers::input::ScalePointerMotion(edy, sens);
     }
     duetos::drivers::video::CursorMove(edx, edy);
     duetos::drivers::video::CursorPosition(cx_io, cy_io);
@@ -4399,6 +4417,9 @@ void MouseReaderTask(void*)
     static duetos::drivers::input::PointerLineArbiter line_arbiter{};
     static duetos::drivers::input::DeferredPointerPacket<duetos::drivers::input::MousePacket> line_deferred{};
 
+    // A double-click belongs to what its first press hit (press_series.h).
+    static duetos::drivers::input::PressSeries press_series{};
+
     for (;;)
     {
         duetos::drivers::input::MousePacket arbitrated{};
@@ -4507,8 +4528,8 @@ void MouseReaderTask(void*)
         duetos::i32 mdy = p.dy;
         if (sens != 128 && !gesture_active && !p.absolute)
         {
-            mdx = static_cast<duetos::i32>((static_cast<duetos::i64>(mdx) * sens) / 128);
-            mdy = static_cast<duetos::i32>((static_cast<duetos::i64>(mdy) * sens) / 128);
+            mdx = duetos::drivers::input::ScalePointerMotion(mdx, sens);
+            mdy = duetos::drivers::input::ScalePointerMotion(mdy, sens);
         }
         duetos::drivers::video::CursorMove(mdx, mdy);
 
@@ -4722,17 +4743,24 @@ void MouseReaderTask(void*)
         // (left) action and vice versa. Swap is a simple bit
         // exchange of the L and R bits in the buttons byte;
         // all downstream code sees the adjusted mask.
-        u8 buttons_eff = p.buttons;
-        if (duetos::drivers::video::WindowMouseButtonSwap())
+        const auto effective_buttons = [](u8 mask) -> u8
         {
-            const bool phys_left = (buttons_eff & duetos::drivers::input::kMouseButtonLeft) != 0;
-            const bool phys_right = (buttons_eff & duetos::drivers::input::kMouseButtonRight) != 0;
-            buttons_eff &= ~(duetos::drivers::input::kMouseButtonLeft | duetos::drivers::input::kMouseButtonRight);
+            if (!duetos::drivers::video::WindowMouseButtonSwap())
+                return mask;
+            const bool phys_left = (mask & duetos::drivers::input::kMouseButtonLeft) != 0;
+            const bool phys_right = (mask & duetos::drivers::input::kMouseButtonRight) != 0;
+            mask &= ~(duetos::drivers::input::kMouseButtonLeft | duetos::drivers::input::kMouseButtonRight);
             if (phys_left)
-                buttons_eff |= duetos::drivers::input::kMouseButtonRight;
+                mask |= duetos::drivers::input::kMouseButtonRight;
             if (phys_right)
-                buttons_eff |= duetos::drivers::input::kMouseButtonLeft;
-        }
+                mask |= duetos::drivers::input::kMouseButtonLeft;
+            return mask;
+        };
+        const u8 buttons_eff = effective_buttons(p.buttons);
+
+        // What the apps may see of it: not a press that something in front of
+        // them took (a dialog, a menu, a drag) while the button is still down.
+        const u8 apps_buttons = line_arbiter.AppsButtons(p.buttons);
 
         // This packet's button mask now reaches the desktop's edge detection.
         line_arbiter.desktop.Deliver(p.source, p.buttons);
@@ -4741,6 +4769,10 @@ void MouseReaderTask(void*)
         const bool press_edge = left_down && !prev_left;
         const bool release_edge = !left_down && prev_left;
         prev_left = left_down;
+        // Taken by something in front until it is handed to a window below, so
+        // that every early way out of this loop counts as that.
+        if (press_edge)
+            press_series.Press(cx, cy, duetos::arch::TimerTicks(), duetos::drivers::video::WindowDoubleClickTicks());
         if (press_edge)
             duetos::core::ProcessNoteUserInput(); // a mouse press voids banked foreground grants
 
@@ -5716,7 +5748,20 @@ void MouseReaderTask(void*)
         else if (press_edge && !drag.active && !menu_handled)
         {
             const auto hit = duetos::drivers::video::WindowTopmostAt(cx, cy);
-            if (hit != duetos::drivers::video::kWindowInvalid)
+            const bool on_frame = hit != duetos::drivers::video::kWindowInvalid &&
+                                  (duetos::drivers::video::WindowPointInTitle(hit, cx, cy) ||
+                                   duetos::drivers::video::WindowPointInCloseBox(hit, cx, cy) ||
+                                   duetos::drivers::video::WindowPointInMaxBox(hit, cx, cy) ||
+                                   duetos::drivers::video::WindowPointInMinBox(hit, cx, cy) ||
+                                   duetos::drivers::video::DesktopWindowPointInTabAddBox(hit, cx, cy));
+            // The second press of a double-click on a dialog's button, a menu
+            // item or a window that has closed is not for the window that is
+            // under the pointer now.
+            const bool counts = press_series.ReachesWindow(on_frame, duetos::drivers::video::WindowPublicHandle(hit));
+            // A press on a title bar ends here: when it closes the window, the
+            // one behind it must not get the same press below.
+            menu_handled = on_frame || !counts;
+            if (counts && hit != duetos::drivers::video::kWindowInvalid)
             {
                 if (duetos::drivers::video::WindowPointInCloseBox(hit, cx, cy))
                 {
@@ -6283,8 +6328,8 @@ void MouseReaderTask(void*)
             // packet): the packet is withheld and the next one cancels first.
             if (!apps_served && !line_arbiter.apps.NeedsCancel(p.source))
             {
-                route_to_apps(p.buttons, buttons_eff);
-                line_arbiter.apps.Deliver(p.source, p.buttons);
+                route_to_apps(apps_buttons, effective_buttons(apps_buttons));
+                line_arbiter.apps.Deliver(p.source, apps_buttons);
             }
         }
 

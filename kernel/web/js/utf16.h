@@ -18,8 +18,11 @@
  * Pure-ASCII strings (the common case) are detected once and cached on
  * the JsString, after which units == bytes and every map is O(1).
  *
- * Cost: non-ASCII index maps are O(n) scans (no index table); callers
- * that walk a whole string should iterate bytes directly.
+ * Cost: a non-ASCII index map walks from the character looked up last, forwards
+ * or backwards, or from the start when that is nearer (no index table). Ask
+ * JsStrSeekUnits / JsStrSeekBytes for that distance BEFORE the map and charge
+ * it to the script (ChargeUnitSeek in builtins.cpp); callers that walk a
+ * whole string should iterate with Utf16Cursor.
  *
  * Context: any; no allocation, no globals. Thread affinity follows the
  * owning Interp (the JsString cache fields are written lazily).
@@ -143,6 +146,61 @@ inline u32 JsStrUnitLen(const JsString* s)
     return s->unitLen;
 }
 
+// Start of the sequence that ends at `i` (i > 0, on a sequence boundary). A
+// byte that is no continuation byte always starts a sequence, so the nearest
+// one before `i` tells: either its sequence ends at `i`, or the byte before `i`
+// is a stray continuation byte, a sequence of its own.
+inline u32 Wtf8PrevStart(const char* s, u32 len, u32 i)
+{
+    for (u32 back = 1; back <= 4u && back <= i; ++back)
+    {
+        const u32 p = i - back;
+        if ((static_cast<u8>(s[p]) & 0xC0u) != 0x80u)
+            return p + Wtf8SeqLen(s, len, p) == i ? p : i - 1u;
+    }
+    return i - 1u;
+}
+
+// Whether a walk to `to` is shorter from the start than back from `from`.
+inline bool JsStrStartIsNearer(u32 from, u32 to)
+{
+    return to < from && to < from - to;
+}
+
+inline u32 JsStrWalkLength(u32 from, u32 to)
+{
+    if (to >= from)
+        return to - from;
+    return JsStrStartIsNearer(from, to) ? to : from - to;
+}
+
+// How many units JsStrUnitToByte(s, u) is about to walk over.
+inline u32 JsStrSeekUnits(const JsString* s, u32 u)
+{
+    if (JsStrIsAscii(s))
+        return 0;
+    return JsStrWalkLength(s->seekUnit, u < s->unitLen ? u : s->unitLen);
+}
+
+// How many bytes JsStrByteToUnit(s, b) is about to walk over.
+inline u32 JsStrSeekBytes(const JsString* s, u32 b)
+{
+    if (JsStrIsAscii(s))
+        return 0;
+    return JsStrWalkLength(s->seekByte, b < s->len ? b : s->len);
+}
+
+// Remember where a walk ended. The first characters are always cheap to find:
+// a look at them keeps the place of a loop further on.
+inline void JsStrRemember(const JsString* s, u32 unit, u32 byte)
+{
+    constexpr u32 kNearStart = 64;
+    if (unit < kNearStart)
+        return;
+    s->seekUnit = unit;
+    s->seekByte = byte;
+}
+
 // Byte offset of unit index `u` (clamped to the end). When `u` falls on
 // the LOW half of a surrogate pair, *mid is set and the offset of the
 // 4-byte sequence is returned.
@@ -154,23 +212,30 @@ inline u32 JsStrUnitToByte(const JsString* s, u32 u, bool* mid = nullptr)
         return 0;
     if (JsStrIsAscii(s))
         return u < s->len ? u : s->len;
-    u32 units = 0;
-    for (u32 i = 0; i < s->len;)
+    const bool fromStart = JsStrStartIsNearer(s->seekUnit, u);
+    u32 units = fromStart ? 0u : s->seekUnit;
+    u32 i = fromStart ? 0u : s->seekByte;
+    while (units > u)
     {
-        if (units == u)
-            return i;
+        const u32 p = Wtf8PrevStart(s->data, s->len, i);
+        units -= (i - p == 4u) ? 2u : 1u;
+        i = p;
+    }
+    while (i < s->len)
+    {
         const u32 n = Wtf8SeqLen(s->data, s->len, i);
         const u32 w = (n == 4) ? 2u : 1u;
         if (units + w > u)
         {
             if (mid)
-                *mid = true;
-            return i;
+                *mid = units != u;
+            break;
         }
         units += w;
         i += n;
     }
-    return s->len;
+    JsStrRemember(s, units, i);
+    return i;
 }
 
 // Unit index of byte offset `b` (b on a sequence boundary).
@@ -180,13 +245,22 @@ inline u32 JsStrByteToUnit(const JsString* s, u32 b)
         return 0;
     if (JsStrIsAscii(s))
         return b < s->len ? b : s->len;
-    u32 units = 0;
-    for (u32 i = 0; i < s->len && i < b;)
+    const bool fromStart = JsStrStartIsNearer(s->seekByte, b);
+    u32 units = fromStart ? 0u : s->seekUnit;
+    u32 i = fromStart ? 0u : s->seekByte;
+    while (i > b)
+    {
+        const u32 p = Wtf8PrevStart(s->data, s->len, i);
+        units -= (i - p == 4u) ? 2u : 1u;
+        i = p;
+    }
+    while (i < s->len && i < b)
     {
         const u32 n = Wtf8SeqLen(s->data, s->len, i);
         units += (n == 4) ? 2u : 1u;
         i += n;
     }
+    JsStrRemember(s, units, i);
     return units;
 }
 
@@ -236,9 +310,12 @@ inline i32 NextUtf16Unit(const JsString* s, Utf16Cursor& cur)
 // IsLessThan semantics, BS53). Returns -1, 0, or +1. Equivalent WTF-8
 // encodings (e.g. unfused ED A0 80 ED B0 80 vs fused F0 90 80 80) decode to
 // identical UTF-16 code-unit streams and return 0, and malformed bytes fall
-// back symmetrically to single-byte units.
-inline int CompareStringsUtf16(const JsString* x, const JsString* y)
+// back symmetrically to single-byte units. `looked` receives how many bytes of
+// `x` were compared.
+inline int CompareStringsUtf16(const JsString* x, const JsString* y, u32* looked = nullptr)
 {
+    if (looked)
+        *looked = 0;
     if (x == y)
         return 0;
     const u32 lx = x ? x->len : 0;
@@ -254,9 +331,15 @@ inline int CompareStringsUtf16(const JsString* x, const JsString* y)
         if (bx >= 0x80u || by >= 0x80u)
             break;
         if (bx != by)
+        {
+            if (looked)
+                *looked = i;
             return bx < by ? -1 : 1;
+        }
         ++i;
     }
+    if (looked)
+        *looked = i;
     if (i == lx && i == ly)
         return 0;
     if (i == lx)
@@ -276,7 +359,11 @@ inline int CompareStringsUtf16(const JsString* x, const JsString* y)
             }
         }
         if (same)
+        {
+            if (looked)
+                *looked = lx;
             return 0;
+        }
     }
     Utf16Cursor cx{i, 0};
     Utf16Cursor cy{i, 0};
@@ -284,6 +371,8 @@ inline int CompareStringsUtf16(const JsString* x, const JsString* y)
     {
         const i32 ux = NextUtf16Unit(x, cx);
         const i32 uy = NextUtf16Unit(y, cy);
+        if (looked)
+            *looked = cx.bytePos;
         if (ux != uy)
             return ux < uy ? -1 : 1;
         if (ux < 0)

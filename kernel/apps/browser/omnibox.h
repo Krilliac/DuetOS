@@ -8,14 +8,12 @@
  * control geometry (nav buttons, the pill, the ✦ Ask AI button, the
  * Library button, the overflow menu). Shell redesign Phase 1.
  *
- * Pure state + geometry — boot-self-tested, no rendering.
+ * Pure geometry — boot-self-tested, no rendering.
  */
 
 namespace duetos::apps::browser
 {
 using duetos::drivers::video::app_widgets::Rect;
-
-constexpr duetos::u32 kOmniCap = 256;
 
 // Toolbar control metrics.
 constexpr duetos::u32 kOmniNavW = 24;
@@ -44,18 +42,9 @@ struct OmniHit
 
 struct Omnibox
 {
-    char text[kOmniCap] = {};
-    duetos::u32 len = 0;
-    duetos::u32 caret = 0;
-    bool editing = false;
-
-    void BeginEdit();
-    void EndEdit();
-    void SetText(const char* s);
-    void InsertChar(char c);
-    void Backspace();
-
-    // Geometry (given the toolbar rect).
+    // Geometry (given the toolbar rect). The address text itself, its caret
+    // and its selection live in the browser: g_state.url edited through
+    // apps/text_edit_core.h.
     Rect NavRect(duetos::u32 i, const Rect& toolbar) const; // i in [0,kOmniNavCount)
     Rect PillRect(const Rect& toolbar) const;
     Rect AskRect(const Rect& toolbar) const;

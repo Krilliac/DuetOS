@@ -2,7 +2,8 @@
 # check-resolver-wiring.sh - source contract for the system name resolver.
 #
 # What: pins the wiring that makes net/name_resolver the single front end for name lookups:
-#   1. NetDnsQueryA (kernel/net/stack.cpp) consults the route hook before it builds a packet;
+#   1. every lookup consults the route hook before a packet is built: NetDnsQueryA does it itself, and only
+#      kernel/net/dns_resolve.cpp, which asks once per lookup, may hand NetDnsQueryRouted a route it already has;
 #   2. boot installs the hook (ResolverInit in kernel/core/boot_bringup.cpp);
 #   3. no kernel source outside stack.cpp sends its own plaintext DNS query (a UDP send to
 #      port 53), so no caller can bypass the policy;
@@ -45,22 +46,36 @@ if [ "$problems" -ne 0 ]; then
     exit 1
 fi
 
-# 1. The hook is consulted inside NetDnsQueryA, before the query is sent.
-body="$(awk '/^bool NetDnsQueryA\(u32 iface_index, Ipv4Address resolver_ip, const char\* name, u64 owner,/ {on=1} on {print} on && /^}/ {exit}' kernel/net/stack.cpp)"
-hook_line="$(printf '%s\n' "$body" | grep -n 'route_hook(name, owner)' | head -1 | cut -d: -f1 || true)"
+# 1. The hook is consulted for every lookup, and its verdict is honoured where the query is sent.
+body_of() { # body_of FILE FIRST-LINE-REGEX
+    awk -v re="$2" '$0 ~ re {on=1} on {print} on && /^}/ {exit}' "$1"
+}
+route_for="$(body_of kernel/net/stack.cpp '^DnsRoute NetDnsRouteFor[(]')"
+grep -q 'route_hook(name, owner)' <<<"$route_for" || fail "NetDnsRouteFor does not call the route hook"
+front="$(body_of kernel/net/stack.cpp '^bool NetDnsQueryA[(].*u64 owner,')"
+grep -q 'return NetDnsQueryRouted(.*, NetDnsRouteFor(name, owner), out_receipt);' <<<"$front" ||
+    fail "NetDnsQueryA does not take its route from NetDnsRouteFor"
+body="$(body_of kernel/net/stack.cpp '^bool NetDnsQueryRouted[(]')"
+refused_line="$(printf '%s\n' "$body" | grep -n 'route.kind == DnsRouteKind::Refused' | head -1 | cut -d: -f1 || true)"
 send_line="$(printf '%s\n' "$body" | grep -n 'NetUdpSend(' | head -1 | cut -d: -f1 || true)"
-if [ -z "$hook_line" ]; then
-    fail "NetDnsQueryA does not call the route hook"
-elif [ -z "$send_line" ]; then
-    fail "NetDnsQueryA no longer sends through NetUdpSend (update this check)"
-elif [ "$hook_line" -ge "$send_line" ]; then
-    fail "NetDnsQueryA sends before it consults the route hook"
+if [ -z "$send_line" ]; then
+    fail "NetDnsQueryRouted no longer sends through NetUdpSend (update this check)"
+elif [ -z "$refused_line" ] || [ "$refused_line" -ge "$send_line" ]; then
+    fail "NetDnsQueryRouted sends before it looks at a Refused route"
+fi
+routed="$(grep -rl 'NetDnsQueryRouted(' kernel --include='*.cpp' --include='*.h' | grep -v -e '^kernel/net/stack\.\(cpp\|h\)$' -e '^kernel/net/dns_resolve.cpp$' || true)"
+if [ -n "$routed" ]; then
+    fail "NetDnsQueryRouted called outside dns_resolve.cpp, which could bypass the policy: $(echo "$routed" | tr '\n' ' ')"
+fi
+need kernel/net/dns_resolve.cpp 'const DnsRoute route = NetDnsRouteFor\(name, owner\);' "NetDnsResolveA does not ask the policy"
+if [ "$(grep -c 'DnsRoute\b' kernel/net/dns_resolve.cpp)" -ne 1 ]; then
+    fail "NetDnsResolveA makes up a route of its own"
 fi
 # Search a string, not a pipe: with pipefail, `printf ... | grep -q` fails when grep finds its match early and
 # printf is still writing (seen under load, 2026-12-21).
-grep -q 'DnsRouteKind::Refused' <<<"$body" || fail "NetDnsQueryA does not honour a Refused route"
-grep -q 'DnsRouteKind::Mdns' <<<"$body" || fail "NetDnsQueryA does not honour an Mdns route"
-grep -q 'DnsRouteKind::Answered' <<<"$body" || fail "NetDnsQueryA does not honour an Answered route"
+grep -q 'DnsRouteKind::Refused' <<<"$body" || fail "NetDnsQueryRouted does not honour a Refused route"
+grep -q 'DnsRouteKind::Mdns' <<<"$body" || fail "NetDnsQueryRouted does not honour an Mdns route"
+grep -q 'DnsRouteKind::Answered' <<<"$body" || fail "NetDnsQueryRouted does not honour an Answered route"
 
 # 2. Boot installs it.
 need kernel/core/boot_bringup.cpp 'net::resolver::ResolverInit\(\)' "boot does not call ResolverInit"

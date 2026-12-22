@@ -83,8 +83,12 @@ class BrowserFetchLimits(unittest.TestCase):
             self.assertRegex(src, r"SocketSetRecvTimeout\([^;]*kStreamRecvPollTicks\)")
 
     def test_stop_and_logout_cancel_the_fetch(self) -> None:
-        for fn in ("void ClickReload(", "void BrowserResetForLogout("):
+        for fn in ("void RequestStopLocked(", "void BrowserResetForLogout("):
             self.assertIn("FetchCancelAllLocked()", body(BROWSER, fn), fn)
+        self.assertIn("RequestStopLocked()", body(BROWSER, "void ClickReload("))
+        # Any other way to stop a load goes through RequestStopLocked too, or
+        # the worker would sit out its network wait first.
+        self.assertEqual(BROWSER.count("stop_requested = true"), 2)
 
     def test_page_fetch_stops_at_its_buffer(self) -> None:
         self.assertIn("spec->stop_at_cap = allow_truncate;", body(BROWSER, "FetchStatus FetchUrl("))

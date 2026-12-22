@@ -77,9 +77,13 @@ std::string g_status;
 std::string g_started;
 u32 g_starts = 0;
 
-void StatusAlert(const char* msg)
+void NoticeSet(const char* msg)
 {
     g_status = msg;
+}
+void SetMode(Mode next)
+{
+    g_state.mode = next;
 }
 void StartFetchFromPage(const char* url, const char*)
 {

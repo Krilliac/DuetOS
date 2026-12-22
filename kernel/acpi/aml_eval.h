@@ -36,6 +36,11 @@
  *     evaluated via AmlEvaluateComputedRegionBounds on FieldRead /
  *     FieldWrite with recursion + overflow + length bounds checks.
  *
+ * Limits: tables are firmware input, so an evaluation that would need itself
+ * (a Name whose value leads back to the Name), nests deeper than its stack
+ * allows or runs too long is refused as a whole: every entry point then
+ * reports failure, never a partial value. The numbers are in aml_eval.cpp.
+ *
  * Context: kernel, process context only (Stall/Sleep busy-wait on
  * the monotonic clock; never call from IRQ context).
  */

@@ -307,6 +307,25 @@ void TestClasses()
              "E:boom:true");
 }
 
+void TestBoundNameAndLength()
+{
+    CHECK_JS("function f(a, b, c) {} f.bind(null, 1).length;", "2");
+    CHECK_JS("function f(a, b, c) {} f.bind(null, 1).bind(null, 2).bind().length;", "1");
+    CHECK_JS("function f(a) {} f.bind(null, 1, 2).bind(null, 3).length;", "0");
+    CHECK_JS("function f() {} f.bind().bind().name;", "bound bound f");
+    // An own property on the way ends the walk there, as reading it would.
+    CHECK_JS("function f(a, b) {} let g = f.bind(); Object.defineProperty(g, 'length', { value: 9 }); "
+             "g.bind(null, 1).bind(null, 2).length;",
+             "7");
+    CHECK_JS("function f() {} let g = f.bind(); Object.defineProperty(g, 'name', { value: 'own' }); "
+             "g.bind().bind().name;",
+             "bound bound own");
+    CHECK_JS("function f() {} let g = f.bind(); Object.defineProperty(g, 'name', { get() { return this === g; } }); "
+             "g.bind().name;",
+             "bound true");
+    CHECK_JS("function f(a, b) {} let g = f.bind(); g.other = 1; g.bind().length;", "2");
+}
+
 void TestTemplates()
 {
     CHECK_JS("function t(s, ...v) { return s.raw.join('|') + '#' + v.join(','); } t`a${1}b${2}c`;", "a|b|c#1,2");
@@ -857,6 +876,7 @@ int main()
     TestDestructuring();
     TestSpread();
     TestClasses();
+    TestBoundNameAndLength();
     TestTemplates();
     TestUnicode();
     TestAsi();

@@ -32,24 +32,6 @@ constexpr uint32_t kBspApicId = 0;
 
 // Singleton pointer — set in Vmm ctor, cleared in dtor.
 Vmm* g_activeVmm = nullptr;
-
-// Re-deliver a guest-originated #BP (an int3 the debugger did not
-// plant) through the guest's own IDT, as QEMU/KVM re-inject a #BP
-// that is not one of gdb's breakpoints. WHP reports the #BP exit with
-// RIP already past the 0xCC (trap semantics; see
-// GdbServer::OnException), so an exception-type pending event pushes
-// exactly the return RIP a native int3 would, and the guest handler's
-// iretq resumes after the int3. Delivered on the next run of vCPU 0.
-void InjectGuestBreakpoint(Partition& part)
-{
-    const WHV_REGISTER_NAME n = WHvRegisterPendingEvent;
-    WHV_REGISTER_VALUE v = {};
-    v.ExceptionEvent.EventPending = 1;
-    v.ExceptionEvent.EventType = WHvX64PendingEventException;
-    v.ExceptionEvent.DeliverErrorCode = 0;
-    v.ExceptionEvent.Vector = 3; // #BP
-    part.SetRegisters(0, &n, 1, &v);
-}
 } // namespace
 
 // static
@@ -60,7 +42,7 @@ Vmm* Vmm::Active()
 
 bool Vmm::DbgResolveGpa(uint64_t gva, uint64_t& gpa) const
 {
-    return m_part.TranslateGva(0, gva, gpa);
+    return m_code->Translate(gva, gpa);
 }
 
 void* Vmm::DbgHostPtr(uint64_t gpa, uint64_t len) const
@@ -78,7 +60,7 @@ const ElfSymbols& Vmm::DbgSymbols() const
     return m_symbols;
 }
 
-Vmm::Vmm(VmConfig cfg) : m_cfg(std::move(cfg)), m_part(/*cpuCount=*/1, /*debugExits=*/m_cfg.gdbPort != 0)
+Vmm::Vmm(VmConfig cfg) : m_cfg(std::move(cfg)), m_part(/*cpuCount=*/1)
 {
     // Route B evidence: report whether this host's WinHvPlatform.dll exports
     // the vPCI (device-assignment) API. Diagnostic only; see the GAP in
@@ -95,6 +77,9 @@ Vmm::Vmm(VmConfig cfg) : m_cfg(std::move(cfg)), m_part(/*cpuCount=*/1, /*debugEx
     m_mem = std::make_unique<GuestMemory>(m_part, m_cfg.ramBytes);
 
     LoadedImage img = LoadElf64(m_cfg.kernelPath, *m_mem);
+    m_code = std::make_unique<LiveGuestCode>(m_part, *m_mem, img.segments);
+    m_hostBridge = std::make_unique<HostBridge>(*m_code);
+    m_step = std::make_unique<debug::SingleStep>(*m_code);
     std::printf("[vmm] kernel: entry=0x%llx load=[0x%llx,0x%llx)\n", (unsigned long long)img.entry,
                 (unsigned long long)img.lowPaddr, (unsigned long long)img.highPaddr);
 
@@ -105,14 +90,15 @@ Vmm::Vmm(VmConfig cfg) : m_cfg(std::move(cfg)), m_part(/*cpuCount=*/1, /*debugEx
         Align2M(std::max<uint64_t>({img.highPaddr, kAcpiGpa + acpi.blob.size(), kMbInfoGpa + 0x10000}));
 
     Mb2Params mp;
-    // When the GDB stub is enabled, tell the guest kernel that a debugger
+    // When the GDB stub is enabled, or --break is about to give a native
+    // debugger the chance to Claim(), tell the guest kernel that a debugger
     // host owns #BP/#DB so it stands down its boot-time int3 / DR
     // self-tests (TrapsSelfTest's int3, BpSelfTest, WatchSelfTest), which
     // would otherwise collide with our exception intercept and wedge or
     // corrupt the boot. The kernel keys off the "debugstub=1" cmdline
     // token (see kernel/core/boot_cmdline.cpp).
     mp.cmdline = m_cfg.cmdline;
-    if (m_cfg.gdbPort != 0)
+    if (m_cfg.gdbPort != 0 || (m_cfg.breakAtStart && IsDebuggerPresent()))
     {
         mp.cmdline += " debugstub=1";
     }
@@ -178,7 +164,7 @@ Vmm::Vmm(VmConfig cfg) : m_cfg(std::move(cfg)), m_part(/*cpuCount=*/1, /*debugEx
 
     if (m_cfg.gdbPort != 0)
     {
-        m_gdb = std::make_unique<GdbServer>(m_part, *m_mem, m_cfg.gdbPort);
+        m_gdb = std::make_unique<GdbServer>(m_part, *m_code, m_cfg.gdbPort);
         m_gdb->SetMonitor([this](const std::string& c) { return Monitor(c); });
         // Wire VS Pause / Break-All to a WHP cancellation. The
         // GdbServer watcher thread (started in WaitForConnection)
@@ -276,20 +262,76 @@ void Vmm::PumpReplay()
     }
 }
 
-void Vmm::SetTrapFlag(bool on)
+debug::DebugExit Vmm::DbgExitState(const WHV_RUN_VP_EXIT_CONTEXT& exit) const
 {
-    WHV_REGISTER_NAME n = WHvX64RegisterRflags;
-    WHV_REGISTER_VALUE v = {};
-    m_part.GetRegisters(0, &n, 1, &v);
-    if (on)
+    constexpr uint64_t kTrapFlag = 1ull << 8;
+    const WHV_REGISTER_NAME names[] = {WHvX64RegisterRip, WHvX64RegisterRsp, WHvX64RegisterRflags, WHvX64RegisterDr6,
+                                       WHvX64RegisterDr7};
+    WHV_REGISTER_VALUE v[5] = {};
+    m_part.GetRegisters(0, names, 5, v);
+    debug::DebugExit at;
+    if (exit.ExitReason == WHvRunVpExitReasonException)
     {
-        v.Reg64 |= (1ull << 8); // EFLAGS.TF
+        // Measured on AMD: ExceptionParameter is 0 for a #DB, and DR6 already
+        // names the cause.
+        at.vector = exit.VpException.ExceptionType;
+        at.dr6 = v[3].Reg64 | exit.VpException.ExceptionParameter;
+        at.dr7 = v[4].Reg64;
     }
-    else
+    at.rip = v[0].Reg64;
+    at.rsp = v[1].Reg64;
+    at.trapFlag = (v[2].Reg64 & kTrapFlag) != 0;
+    return at;
+}
+
+void Vmm::BeginStep()
+{
+    const debug::DebugExit at = DbgExitState({});
+    m_step->Begin(at.rip, at.rsp);
+    m_part.SetTrapFlag(0, true);
+}
+
+void Vmm::EndStep(const debug::DebugExit& at)
+{
+    if (!m_step->End(at))
     {
-        v.Reg64 &= ~(1ull << 8);
+        return;
     }
-    m_part.SetRegisters(0, &n, 1, &v);
+    m_part.SetTrapFlag(0, false);
+    if (at.vector == 1)
+    {
+        // DR6.BS stays set until software clears it. The guest would take its
+        // next own #DB for a single step.
+        constexpr uint64_t kStep = 1ull << 14;
+        const WHV_REGISTER_NAME n = WHvX64RegisterDr6;
+        WHV_REGISTER_VALUE v = {};
+        v.Reg64 = at.dr6 & ~kStep;
+        m_part.SetRegisters(0, &n, 1, &v);
+    }
+}
+
+bool Vmm::PassTrapOn(const WHV_RUN_VP_EXIT_CONTEXT& exit)
+{
+    const uint8_t et = exit.VpException.ExceptionType;
+    if (et != 1 && et != 3)
+    {
+        return false;
+    }
+    const debug::DebugExit at = DbgExitState(exit);
+    const debug::DebugTrap trap = m_step->Classify(at, /*ownBreakpoint=*/false);
+    if (trap != debug::DebugTrap::GuestDebug)
+    {
+        EndStep(at);
+    }
+    if (trap == debug::DebugTrap::GuestInt3)
+    {
+        m_part.DeliverGuestInt3(0, exit.VpContext);
+    }
+    else if (trap == debug::DebugTrap::GuestDebug || debug::GuestHitToo(at.dr6, at.dr7))
+    {
+        m_part.DeliverGuestDebugTrap(0, exit.VpException.ExceptionParameter);
+    }
+    return true;
 }
 
 bool Vmm::ApplyResume(GdbServer::Resume r)
@@ -297,15 +339,18 @@ bool Vmm::ApplyResume(GdbServer::Resume r)
     switch (r)
     {
     case GdbServer::Resume::Detach:
+        std::printf("[vmm] gdb: client detached, the guest runs on without a debugger\n");
+        std::fflush(stdout);
+        m_gdb->SetArmed(false); // a client that just vanished left them in
         m_gdb.reset();
-        SetTrapFlag(false);
+        m_part.SetTrapFlag(0, false);
         return false;
     case GdbServer::Resume::Step:
         if (m_gdb->RipAtBreakpoint(0))
         {
             m_gdb->StepOffBegin(0); // lift the 0xCC under RIP
         }
-        SetTrapFlag(true);
+        BeginStep();
         return true;
     case GdbServer::Resume::Continue:
     default:
@@ -314,11 +359,11 @@ bool Vmm::ApplyResume(GdbServer::Resume r)
             // Single-step off the planted 0xCC, then free-run.
             m_gdb->StepOffBegin(0);
             m_continueAfterStepOff = true;
-            SetTrapFlag(true);
+            BeginStep();
         }
         else
         {
-            SetTrapFlag(false);
+            m_part.SetTrapFlag(0, false);
         }
         return true;
     }
@@ -544,6 +589,38 @@ void Vmm::StartHelperThreads()
         });
 }
 
+// Runs on the vCPU thread before each entry into the guest, so nothing else
+// touches the vCPU while control changes hands. Returns false when the loop
+// has to look again before it runs the guest.
+bool Vmm::SyncDebugOwner()
+{
+    const bool hostOwns = HostAttachOwnsDebug();
+    if (hostOwns != m_hostOwnsDebug)
+    {
+        m_hostOwnsDebug = hostOwns;
+        EndStep(DbgExitState({})); // of the losing side
+        m_continueAfterStepOff = false;
+        if (m_gdb)
+        {
+            m_gdb->SetArmed(!hostOwns);
+        }
+        m_hostBridge->SetArmed(hostOwns);
+    }
+    if (debug::HoldForGdbClient(m_gdb != nullptr, m_gdb && m_gdb->attached(), hostOwns))
+    {
+        // Before the first instruction, so the client can plant boot
+        // breakpoints (the QEMU `-S` flow VS expects), or where the guest
+        // is when the host bridge released it.
+        if (!m_gdb->WaitForConnection([this] { return m_stop.load() || HostAttachOwnsDebug(); }))
+        {
+            return false;
+        }
+        ApplyResume(m_gdb->ServeStopped(5));
+    }
+    m_part.SetDebugExits(debug::WantDebugExits(m_gdb != nullptr, hostOwns, m_step->LateExpected()));
+    return true;
+}
+
 int Vmm::Run()
 {
     std::printf("[vmm] booting DuetOS guest (1 vCPU, %llu MiB)\n", (unsigned long long)(m_cfg.ramBytes >> 20));
@@ -582,13 +659,15 @@ int Vmm::Run()
     // break). For SOURCE-LEVEL kernel debugging via the stub, just
     // continue past this break; do NOT call vmm_dbg::Claim() — Claim()
     // routes #BP/#DB to the host bridge's __debugbreak (VMM host code)
-    // and starves the stub. IsDebuggerPresent gates the trap.
+    // and starves the stub. After Claim() the guest starts without
+    // waiting for a gdb client. IsDebuggerPresent gates the trap.
     if (m_cfg.breakAtStart)
     {
         if (IsDebuggerPresent())
         {
             std::printf("[vmm] --break: halting after construction "
-                        "(GDB stub listening, vmm_dbg:: bridge live)\n");
+                        "(%svmm_dbg:: bridge live)\n",
+                        m_gdb ? "GDB stub listening, " : "");
             std::fflush(stdout);
             __debugbreak();
         }
@@ -598,14 +677,6 @@ int Vmm::Run()
                         "continuing\n");
             std::fflush(stdout);
         }
-    }
-
-    if (m_gdb)
-    {
-        // Stop before the first instruction so the client can plant
-        // boot breakpoints (matches the QEMU `-S` flow VS expects).
-        m_gdb->WaitForConnection();
-        ApplyResume(m_gdb->ServeStopped(5));
     }
 
     auto dumpFatal = [&]
@@ -623,9 +694,24 @@ int Vmm::Run()
         {
             return 0;
         }
+        if (!SyncDebugOwner())
+        {
+            continue;
+        }
         WHV_RUN_VP_EXIT_CONTEXT exit = m_part.Run(0);
         RecordExit(exit);
         RefreshGuestView(kernel, *this);
+        if (m_hostOwnsDebug)
+        {
+            if (!m_step->Armed()) // else the lifted one must stay lifted until its #DB
+            {
+                m_hostBridge->PlantPending();
+            }
+        }
+        else if (m_gdb)
+        {
+            m_gdb->PlantPending();
+        }
         PumpReplay(); // feed recorded inputs due at this exit-seq
         switch (exit.ExitReason)
         {
@@ -643,16 +729,28 @@ int Vmm::Run()
             break;
 
         case WHvRunVpExitReasonMemoryAccess:
-            if (m_ioapic.Handles(exit.MemoryAccess.Gpa))
+        {
+            const uint64_t gpa = exit.MemoryAccess.Gpa;
+            MmioDevice* dev = nullptr;
+            if (m_ioapic.Handles(gpa))
             {
-                EmulateMmio(m_part, 0, exit.MemoryAccess, m_ioapic);
+                dev = &m_ioapic;
+            }
+            else if (m_absentTpm.Handles(gpa))
+            {
+                dev = &m_absentTpm;
+            }
+            if (dev != nullptr)
+            {
+                EmulateMmio(m_part, 0, exit.MemoryAccess, *dev);
                 haltSpins = 0;
                 break;
             }
-            std::printf("\n[vmm] unhandled MMIO @ 0x%llx rip=%s\n", (unsigned long long)exit.MemoryAccess.Gpa,
+            std::printf("\n[vmm] unhandled MMIO @ 0x%llx rip=%s\n", (unsigned long long)gpa,
                         m_symbols.Symbolize(exit.VpContext.Rip).c_str());
             dumpFatal();
             return 1;
+        }
 
         case WHvRunVpExitReasonX64Halt:
             // The LAPIC timer (WHP-emulated) or an IOAPIC-routed
@@ -671,7 +769,7 @@ int Vmm::Run()
             // give it first crack.  HandleHostStop returns true for #BP/#DB
             // and blocks until the host calls Step() or Run().  Any other
             // exception type returns false, falling through to the GDB stub.
-            if (HostAttachOwnsDebug())
+            if (m_hostOwnsDebug)
             {
                 if (HandleHostStop(*this, exit))
                 {
@@ -684,43 +782,54 @@ int Vmm::Run()
             const uint8_t et = exit.VpException.ExceptionType;
             if (!m_gdb)
             {
+                if (PassTrapOn(exit))
+                {
+                    haltSpins = 0;
+                    break;
+                }
                 std::printf("\n[vmm] exception %u with no debugger "
                             "rip=%s\n",
                             et, m_symbols.Symbolize(exit.VpContext.Rip).c_str());
                 dumpFatal();
                 return 1;
             }
-            SetTrapFlag(false); // the TF single-step has completed
-            const bool wasStepOff = m_gdb->stepOffPending();
-            if (wasStepOff)
+            // A guest-originated int3 (the kernel's traps self-test, or any
+            // in-kernel KBP probe) would never reach the kernel's handler,
+            // because every #BP exits while a debugger is attached. It
+            // surfaces to the client as a one-shot SIGTRAP AND goes to that
+            // handler when the client resumes (continue, step, or detach
+            // alike). Asked before StepOffEnd(): an int3 that ran where a
+            // breakpoint was lifted for a step is the guest's own.
+            const debug::DebugExit at = DbgExitState(exit);
+            const debug::DebugTrap trap = m_step->Classify(at, m_gdb->OwnsBreakpoint(at.rip));
+            const bool guestInt3 = trap == debug::DebugTrap::GuestInt3;
+            const bool guestHit = et == 1 && debug::GuestHitToo(at.dr6, at.dr7);
+            EndStep(at);
+            if (trap == debug::DebugTrap::LateStep && !guestHit)
             {
-                m_gdb->StepOffEnd(); // re-plant the lifted 0xCC
-            }
-            if (m_continueAfterStepOff && et == 1)
-            {
-                // Finished stepping off a breakpoint for `continue`.
-                m_continueAfterStepOff = false;
-                ApplyResume(GdbServer::Resume::Continue);
                 haltSpins = 0;
-                break;
+                break; // gdb has long been told how that step ended
             }
-            // A #BP not in m_bps is a guest-originated int3 (the
-            // kernel's traps self-test, or any in-kernel KBP probe).
-            // With a debugger attached the VMM intercepts every #BP,
-            // so such an int3 would otherwise never reach the kernel
-            // handler. OnException rewinds RIP by one iff rip-1 is a
-            // planted breakpoint, so an unchanged RIP identifies the
-            // guest's own int3. It still surfaces to the client as a
-            // one-shot SIGTRAP (unchanged debugger UX), AND is queued
-            // as a pending #BP so the kernel handler runs when the
-            // client resumes (continue, step, or detach alike).
-            const uint64_t exitRip = exit.VpContext.Rip;
-            const int sig = m_gdb->OnException(0, et);
-            if (et == 3 && m_part.GetRip(0) == exitRip)
+            m_gdb->StepOffEnd(); // re-plant a lifted 0xCC
+            if (m_continueAfterStepOff)
             {
-                InjectGuestBreakpoint(m_part);
+                m_continueAfterStepOff = false;
+                if (trap == debug::DebugTrap::OwnStep && !guestHit)
+                {
+                    // Finished stepping off a breakpoint for `continue`.
+                    ApplyResume(GdbServer::Resume::Continue);
+                    haltSpins = 0;
+                    break;
+                }
             }
-            const GdbServer::Resume r = m_gdb->ServeStopped(sig);
+            if (guestInt3)
+            {
+                m_part.DeliverGuestInt3(0, exit.VpContext);
+            }
+            // gdb sent `c` or `s` and says nothing until it hears of the stop.
+            constexpr int kSigTrap = 5;
+            m_gdb->SendStopReply(kSigTrap);
+            const GdbServer::Resume r = m_gdb->ServeStopped(kSigTrap);
             ApplyResume(r); // Detach drops m_gdb and free-runs
             haltSpins = 0;
             break;
@@ -730,7 +839,7 @@ int Vmm::Run()
             break;
 
         case WHvRunVpExitReasonCanceled:
-            // Two callers can drive Canceled:
+            // Three callers can drive Canceled:
             //   (1) m_stop.store(true) + CancelRun — clean shutdown
             //       (window close, /quit, helper-thread fatal). Fall
             //       through to the existing return below.
@@ -740,15 +849,20 @@ int Vmm::Run()
             //       can distinguish the two. Send the proactive S05
             //       stop reply gdb is waiting for after `c`, then
             //       enter ServeStopped just like a #BP exit would.
+            //   (3) vmm_dbg::Claim()/Release(): nothing to do here, the
+            //       top of the loop acts on it.
             if (m_gdb && m_gdb->IrqPending())
             {
                 m_gdb->ClearIrqPending();
+                EndStep(DbgExitState(exit)); // the pause can come in the middle of one
+                m_gdb->StepOffEnd();
+                m_continueAfterStepOff = false;
                 m_gdb->SendStopReply(5);
                 ApplyResume(m_gdb->ServeStopped(5));
                 haltSpins = 0;
                 break;
             }
-            return m_stop.load() ? 0 : 1;
+            break; // m_stop is checked at the top of the loop
 
         default:
             std::printf("\n[vmm] unexpected exit %d rip=%s\n", (int)exit.ExitReason,

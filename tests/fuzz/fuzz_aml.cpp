@@ -36,7 +36,9 @@
 #include <cstddef>
 #include <cstdint>
 #ifdef DUETOS_FUZZ_AML_EVAL
+#include <cstdio>
 #include <cstring>
+#include <initializer_list>
 #endif
 
 // The panic=abort Rust staticlib references the unwinder personality
@@ -136,6 +138,8 @@ void EvaluateSome(duetos::u32 entries, duetos::u32 window)
     static const bool ready = []
     {
         AmlSetHostMmioHooks(&MapPage, &RemapPage, nullptr);
+        AmlSetHostRegionExprHook([](void*, const AmlRegionInfo* ri, const duetos::u8** bytes, duetos::u32* len)
+                                 { return AmlRegionExprBytes(ri, bytes, len); }, nullptr);
         for (duetos::u8 space = 1; space < 6; ++space)
             AmlRegisterRegionHandler(static_cast<AmlRegionSpace>(space), &RegionIo, nullptr);
         return true;
@@ -152,6 +156,27 @@ void EvaluateSome(duetos::u32 entries, duetos::u32 window)
             continue;
         (void)AmlEvaluate(e->path, args, 2, &out);
         (void)AmlEvaluatePackageInts(e->path, ints, 8, &count);
+    }
+}
+
+// What the EC and PCI bring-up ask Devices for at boot.
+void IdentifyDevices(duetos::u32 entries)
+{
+    using namespace duetos::acpi;
+    static AmlValue out;
+    for (duetos::u32 i = 0, left = 8; i < entries && left != 0; ++i)
+    {
+        const AmlNamespaceEntry* const e = AmlNamespaceEntryAt(i);
+        if (e == nullptr || e->kind != AmlObjectKind::Device)
+            continue;
+        --left;
+        for (const char* leaf : {"_HID", "_CID", "_CRS"})
+        {
+            char path[sizeof(e->path) + 8];
+            std::snprintf(path, sizeof(path), "%s.%s", e->path, leaf);
+            (void)AmlEvaluate(path, nullptr, 0, &out);
+            (void)AmlPackageAnyElement(path, [](const AmlValue&) { return false; });
+        }
     }
 }
 
@@ -212,6 +237,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
     }
 #ifdef DUETOS_FUZZ_AML_EVAL
     EvaluateSome(n, data[9]); // the header checksum, which nothing here reads
+    IdentifyDevices(n);
     ForgetEvaluations();
 #endif
     (void)AmlRegionCount();

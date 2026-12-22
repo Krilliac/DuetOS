@@ -2744,6 +2744,7 @@ target_sources(test_browser_tab_strip PRIVATE
 # DownloadLog formatting (apps/browser/{tokens.h,dock_surface,start_page,tab_strip}).
 add_host_test(browser_library_theme)
 target_sources(test_browser_library_theme PRIVATE
+    "${CMAKE_SOURCE_DIR}/../../kernel/apps/browser/assistant_heuristic.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/apps/browser/dock_surface.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/apps/browser/start_page.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/apps/browser/tab_strip.cpp"
@@ -6125,7 +6126,8 @@ add_tcp_wire_test(tcp_stream_wait DUETOS_NET_STUBS_EXTERNAL_SCHED=1 DUETOS_NET_S
 add_tcp_wire_test(tcp_rwin_scale)
 
 # DNS answer cache and parallel lookups, over the same wire harness.
-add_tcp_wire_test(net_dns_cache)
+add_tcp_wire_test(net_dns_cache DUETOS_NET_STUBS_EXTERNAL_SCHED=1 DUETOS_NET_STUBS_EXTERNAL_WAIT=1 DUETOS_HOST_SPIN_HOOK=1)
+target_sources(test_net_dns_cache PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/net/dns_resolve.cpp")
 set_tests_properties(net_dns_cache PROPERTIES TIMEOUT 60)
 endif()
 
@@ -7780,6 +7782,8 @@ host_kernel_function(w3s_e2_shell shell/shell.cpp "void ShellFeedChar" w3s_e2_fe
 host_kernel_function(w3s_e2_shell shell/shell.cpp "void ShellSerialEditBegin" w3s_e2_serial_edit_begin)
 host_kernel_function(w3s_e2_shell shell/shell.cpp "void ShellSerialEditEnd" w3s_e2_serial_edit_end)
 host_kernel_function(w3s_e2_shell shell/shell.cpp "void ShellInterruptLine" w3s_e2_interrupt_line)
+host_kernel_function(w3s_e2_shell shell/shell.cpp "void ShellInterrupt" w3s_e2_interrupt)
+host_kernel_function(w3s_e2_shell shell/shell.cpp "bool ShellInterruptRequested" w3s_e2_interrupt_requested)
 # L07 fix cycle 5 (smallest addition to this test): the Remote line mark next to the serial mark.
 host_kernel_function(w3s_e2_shell shell/shell.cpp "void ShellBackspace" w3s_e2_backspace)
 host_kernel_function(w3s_e2_shell shell/shell.cpp "bool ShellRemoteEditBegin" w3s_e2_remote_edit_begin)
@@ -9919,6 +9923,26 @@ host_kernel_function(lg_ps2_inject_fairness drivers/input/ps2kbd.cpp "void Keybo
 host_kernel_function(lg_ps2_inject_fairness drivers/input/ps2kbd.cpp "void KeyboardWakeReaderAfter" lg_fair_wake_after)
 host_kernel_function(lg_ps2_inject_fairness drivers/input/ps2kbd.cpp "void KeyboardUnreadEvent" lg_fair_unread_event)
 
+# The keyboard reader against producers on other CPUs: an event that comes
+# between its look at the rings and its sleep, and the rings' cursors.
+add_host_test(ps2_reader_wakeup)
+add_test(NAME ps2_reader_wakeup_threads COMMAND test_ps2_reader_wakeup threads)
+set_tests_properties(ps2_reader_wakeup_threads PROPERTIES TIMEOUT 120)
+target_link_libraries(test_ps2_reader_wakeup PRIVATE Threads::Threads)
+if(NOT MSVC)
+    target_compile_options(test_ps2_reader_wakeup PRIVATE -Wno-unused-const-variable -Wno-unused-variable -Wno-unused-function)
+endif()
+fuvm_extract_span(ps2_reader_wakeup drivers/input/ps2kbd.cpp "constexpr u16 kDataPort = 0x60;" "constexpr u16 kStatusPort = 0x64;" ps2_wake_ports)
+fuvm_extract_span(ps2_reader_wakeup drivers/input/ps2kbd.cpp "constexpr u8 kStatusOutputFull = 1U << 0;" "constexpr u8 kStatusMouseData = 1U << 5;" ps2_wake_status)
+fuvm_extract_span(ps2_reader_wakeup drivers/input/ps2kbd.cpp "constexpr u64 kRingSize = 64;" "constinit u64 g_ring_tail = 0; // read cursor (task)" ps2_wake_ring)
+fuvm_extract_span(ps2_reader_wakeup drivers/input/ps2kbd.cpp "constinit util::SatU64 g_irqs_seen = 0;" "constinit util::SatU64 g_bytes_dropped = 0;" ps2_wake_stats)
+fuvm_extract_span(ps2_reader_wakeup drivers/input/ps2kbd.cpp "constinit bool g_command_waiting = false;" "constexpr u8 kKbdResend = 0xFE;" ps2_wake_command_state)
+fuvm_extract_span(ps2_reader_wakeup drivers/input/ps2kbd.cpp "constexpr u64 kInjectRingSize = 32;" "    ++g_inject_tail;\n    return true;\n}" ps2_wake_inject)
+host_kernel_function(ps2_reader_wakeup drivers/input/ps2kbd.cpp "void IrqHandler" ps2_wake_irq_handler)
+host_kernel_function(ps2_reader_wakeup drivers/input/ps2kbd.cpp "void KeyboardInjectEvent" ps2_wake_inject_event)
+host_kernel_function(ps2_reader_wakeup drivers/input/ps2kbd.cpp "u8 Ps2KeyboardRead" ps2_wake_read)
+host_kernel_function(ps2_reader_wakeup drivers/input/ps2kbd.cpp "::duetos::core::Result<void> Ps2KeyboardShutdown" ps2_wake_shutdown)
+
 # rdbs: the runtime checker's boot-sector baseline/scan skip RAM-backed block
 # devices (the exFAT self-test disk "ramexfat" keeps its FAT at LBA 1); a real
 # whole disk is still baselined, guarded and reported. CaptureMissingDiskBaselines
@@ -10725,9 +10749,9 @@ fuvm_extract_span(
 fuvm_extract_span(
     browser_fetch_publish apps/browser.cpp "constexpr u32 kHtmlFetchCap" ";" browser_fetch_publish_cap
 )
-fuvm_extract_span(browser_fetch_publish apps/browser.cpp "struct ParsedUrl" "};" browser_fetch_publish_parsed_url)
-host_kernel_function(browser_fetch_publish apps/browser.cpp "ParsedUrl ParseUrl" browser_fetch_publish_parse_url)
 host_kernel_function(browser_fetch_publish apps/browser.cpp "void FetchWorker" browser_fetch_worker)
+host_kernel_function(browser_fetch_publish apps/browser.cpp "bool StrEqI" browser_fetch_str_eqi)
+host_kernel_function(browser_fetch_publish apps/browser.cpp "duetos::apps::LineEdit& UrlBar" browser_fetch_url_bar)
 
 # AssistantWorker commits its reply only under CompositorLock after the logout
 # epoch check of that same hold.
@@ -12871,6 +12895,9 @@ if(NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
             "${_c_simd_obj}")
         target_compile_definitions(${_c_simd_target} PRIVATE DUETOS_HOST_SIMD_ROWS=1)
     endforeach()
+    # test_blend watches which copy row blend_rows.cpp calls.
+    target_link_options(test_blend PRIVATE
+        "LINKER:--wrap=KernelSimdCopySse2" "LINKER:--wrap=KernelSimdCopyAvx2")
 endif()
 
 # c-dma-alias (LG-14): the root buses the ACPI host bridges declare, read with
@@ -12885,6 +12912,29 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/acpi/pci_roots.cpp"
 )
 host_kernel_function(pci_rescan_gate drivers/pci/pci.cpp "void LoadRootBuses" pcirg_load_root_buses)
+
+# Firmware AML that leads the evaluator back into itself: one test per way in.
+add_host_test(aml_eval_recursion)
+# The test runs each case on a stack of about 4 MiB of its own.
+target_compile_definitions(test_aml_eval_recursion PRIVATE DUETOS_HOST_TEST=1
+    "DUETOS_AML_UNKNOWN_STACK_BUDGET=(2560u*1024u)")
+target_sources(test_aml_eval_recursion PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/acpi/aml_eval.cpp")
+target_link_libraries(test_aml_eval_recursion PRIVATE Threads::Threads)
+set_tests_properties(aml_eval_recursion PROPERTIES TIMEOUT 120)
+foreach(_aml_case name_self name_pair package_self method_self name_method alias_self region_self name_chain
+        method_chain fan_out nested_loops deepest)
+    add_test(NAME aml_eval_recursion_${_aml_case} COMMAND test_aml_eval_recursion ${_aml_case})
+    set_tests_properties(aml_eval_recursion_${_aml_case} PROPERTIES TIMEOUT 60)
+endforeach()
+
+# The pointer events of a virtio-input device, any 32-bit value in them.
+add_host_test(virtio_input_pointer)
+target_compile_definitions(test_virtio_input_pointer PRIVATE DUETOS_HOST_TEST=1)
+if(NOT MSVC)
+    target_compile_options(test_virtio_input_pointer PRIVATE -Wno-unused-const-variable -Wno-unused-variable -Wno-unused-function)
+endif()
+target_sources(test_virtio_input_pointer PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/input/keymaps.cpp")
+fuvm_extract_span(virtio_input_pointer drivers/virtio/virtio_input.cpp "using duetos::drivers::input::KeyEvent;" "    ev.modifiers = ModMask(dev);\n    EmitEvent(ev);\n}" virtio_input_decoder)
 
 # c-dma-alias (review SV-2): the namespace counts as ready when its tables have
 # been walked, not when the walk starts.
@@ -14053,6 +14103,296 @@ add_test(NAME rust_check_step_contract
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-rust-check-step-contract.py")
 add_test(NAME build_info_contract
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-build-info-contract.py")
+
+# Browser Assistant / omnibox / start page behaviour (review BA-2..BA-16).
+add_host_test(browser_assistant_fixes)
+target_sources(test_browser_assistant_fixes PRIVATE
+    "${CMAKE_SOURCE_DIR}/../../kernel/apps/browser/assistant_heuristic.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/apps/browser/dock_surface.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/apps/browser/start_page.cpp"
+)
+
+# Per-tab page record the browser feeds to the Assistant and Save (review BA-1, BA-14).
+add_host_test(browser_page_store)
+# What browser.cpp hands the Assistant comes from the active tab's record.
+add_test(
+    NAME browser_assistant_context_contract
+    COMMAND Python3::Interpreter -B
+            "${CMAKE_SOURCE_DIR}/../../tools/test/test-browser-assistant-context-contract.py"
+)
+
+# Single-line text editing core (apps/text_edit_core.h): caret, selection, paste, bounds.
+add_host_test(text_edit_core)
+
+# Browser key routing and chrome text fitting (appux-01-browser-omnibox-editing).
+add_host_test(browser_omnibox_keys)
+
+# What the address bar shows and where Enter / Esc / Back / Reload / copy take it:
+# the real functions out of apps/browser.cpp over a small stand-in state.
+add_host_test(browser_address_bar)
+target_sources(test_browser_address_bar PRIVATE
+    "${CMAKE_SOURCE_DIR}/../../kernel/apps/browser/tab_strip.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/apps/browser/dock_surface.cpp"
+)
+host_kernel_function(browser_address_bar apps/browser.cpp "u32 StrLen" ab_str_len)
+host_kernel_function(browser_address_bar apps/browser.cpp "bool StrEqI" ab_str_eqi)
+host_kernel_function(browser_address_bar apps/browser.cpp "void StrCopyCap" ab_str_copy_cap)
+host_kernel_function(browser_address_bar apps/browser.cpp "void HistoryPush" ab_history_push)
+host_kernel_function(browser_address_bar apps/browser.cpp "duetos::apps::LineEdit& UrlBar" ab_url_bar)
+host_kernel_function(browser_address_bar apps/browser.cpp "void UrlBarCommit" ab_url_bar_commit)
+host_kernel_function(browser_address_bar apps/browser.cpp "void EnterUrlEdit" ab_enter_url_edit)
+host_kernel_function(browser_address_bar apps/browser.cpp "void NavigateBackForward" ab_nav_back_forward)
+host_kernel_function(browser_address_bar apps/browser.cpp "void SubmitUrlBar" ab_submit_url_bar)
+host_kernel_function(browser_address_bar apps/browser.cpp "void CancelUrlBar" ab_cancel_url_bar)
+host_kernel_function(browser_address_bar apps/browser.cpp "void UrlBarCopy" ab_url_bar_copy)
+host_kernel_function(browser_address_bar apps/browser.cpp "void UrlBarPaste" ab_url_bar_paste)
+host_kernel_function(browser_address_bar apps/browser.cpp "bool RunKeyRoute" ab_run_key_route)
+host_kernel_function(browser_address_bar apps/browser.cpp "const char* ActiveTabAddress" ab_active_tab_address)
+host_kernel_function(browser_address_bar apps/browser.cpp "void SetMode" ab_set_mode)
+host_kernel_function(browser_address_bar apps/browser.cpp "void ForgetQueuedNavigation" ab_forget_queued)
+host_kernel_function(browser_address_bar apps/browser.cpp "void NavigateTo" ab_navigate_to)
+host_kernel_function(browser_address_bar apps/browser.cpp "void QueueNavigation" ab_queue_navigation)
+host_kernel_function(browser_address_bar apps/browser.cpp "bool StartQueuedNavigationLocked" ab_start_queued)
+host_kernel_function(browser_address_bar apps/browser.cpp "void BrowserNewTab" ab_new_tab)
+host_kernel_function_optional(browser_address_bar apps/browser.cpp "void ResumeUrlEdit" ab_resume_url_edit)
+host_kernel_function_optional(browser_address_bar apps/browser.cpp "bool OpenPendingNewTabLocked" ab_open_pending_new_tab)
+# Third review: the History / Bookmarks lists, the bookmark, the lock and the tab switches.
+host_kernel_function_optional(browser_address_bar apps/browser.cpp "void GoToAddress" ab_go_to_address)
+host_kernel_function_optional(browser_address_bar apps/browser.cpp "bool BarNamesSecurePage" ab_bar_names_secure_page)
+host_kernel_function(browser_address_bar apps/browser.cpp "ParsedUrl ParseUrl" ab_parse_url)
+host_kernel_function(browser_address_bar apps/browser.cpp "bool BookmarkContains" ab_bookmark_contains)
+host_kernel_function(browser_address_bar apps/browser.cpp "void BookmarkCurrent" ab_bookmark_current)
+host_kernel_function(browser_address_bar apps/browser.cpp "BrowserKeyState CurrentKeyState" ab_current_key_state)
+host_kernel_function(browser_address_bar apps/browser.cpp "bool ShowStartPage" ab_show_start_page)
+host_kernel_function(browser_address_bar apps/browser.cpp "bool BrowserFeedChar" ab_feed_char)
+host_kernel_function(browser_address_bar apps/browser.cpp "bool BrowserOnDoubleClick" ab_double_click)
+host_kernel_function(browser_address_bar apps/browser.cpp "void BrowserCloseTab" ab_close_tab)
+host_kernel_function(browser_address_bar apps/browser.cpp "void BrowserCycleTab" ab_cycle_tab)
+# Fourth review: the body pane DrawFn paints, the list geometry, the bookmark file and the toolbar's stop X.
+host_kernel_function(browser_address_bar apps/browser.cpp "void BookmarkRemoveSelected" ab_bookmark_remove)
+host_kernel_function(browser_address_bar apps/browser.cpp "void DrawList" ab_draw_list)
+host_kernel_function(browser_address_bar apps/browser.cpp "u32 ListVisibleRows" ab_list_visible_rows)
+host_kernel_function(browser_address_bar apps/browser.cpp "u32 ListFirstRow" ab_list_first_row)
+fuvm_extract_span(browser_address_bar apps/browser.cpp
+    "    const Rect contentRect = DockSurface::ReflowContentRect(body, g_assistant, g_library);"
+    "    // Dockable surfaces overlay/dock within `body`."
+    ab_paint_body_span
+)
+# Fifth review: what is said under the page, and the presses of a double-click.
+host_kernel_function(browser_address_bar apps/browser.cpp "bool StrAppend" ab_str_append)
+host_kernel_function(browser_address_bar apps/browser.cpp "void RequestStopLocked" ab_request_stop)
+host_kernel_function_optional(browser_address_bar apps/browser.cpp "void NoticeSet" ab_notice_set)
+host_kernel_function_optional(browser_address_bar apps/browser.cpp "void DrawNotice" ab_draw_notice)
+host_kernel_function_optional(browser_address_bar apps/browser.cpp "PressSpot PressSpotAt" ab_press_spot_at)
+host_kernel_function_optional(browser_address_bar apps/browser.cpp "bool PressAdmitted" ab_press_admitted)
+host_kernel_function(browser_address_bar apps/browser.cpp "u32 LibraryCurrentItemCount" ab_library_item_count)
+host_kernel_function(browser_address_bar apps/browser.cpp "bool HandleLibraryClick" ab_library_click)
+host_kernel_function(browser_address_bar apps/browser.cpp "Rect PrivConfirmDialogRect" ab_priv_dialog_rect)
+host_kernel_function(browser_address_bar apps/browser.cpp "Rect PrivConfirmYesRect" ab_priv_yes_rect)
+# BrowserMouseInput: whose press it is, and a press up to the modal dialog.
+fuvm_extract_span(browser_address_bar apps/browser.cpp
+    "    const bool inside_window = ("
+    "    // Track in-flight header drag"
+    ab_inside_window_span
+)
+fuvm_extract_span(browser_address_bar apps/browser.cpp
+    "    if (press_edge && inside_window)\n    {"
+    "        // Tab strip band (top)"
+    ab_press_top_span
+)
+# These two have forward declarations, so they are cut by span.
+fuvm_extract_span(browser_address_bar apps/browser.cpp "bool SaveBookmarks()\n{" "\n}" ab_save_bookmarks)
+fuvm_extract_span(browser_address_bar apps/browser.cpp "void ClickReload()\n{" "\n}" ab_click_reload)
+fuvm_extract_span(browser_address_bar apps/browser.cpp
+    "void ActivateTab(u32 idx, bool save_outgoing_scroll)\n{"
+    "    StartFetch(tmp);\n}"
+    ab_activate_tab
+)
+fuvm_extract_span(browser_address_bar apps/browser.cpp
+    "void ShowBlankTab()\n{"
+    "    SaveActiveTabRuntime(ActiveTabHandleId());\n}"
+    ab_show_blank_tab
+)
+# SaveActiveTabRuntime: the address a tab is saved under.
+fuvm_extract_span(browser_address_bar apps/browser.cpp
+    "    TabRuntime* tr = FindOrAllocTabRuntime(tab_id);"
+    "    tr->url_len = address_len;"
+    ab_save_tab_address_span
+)
+# RenderWelcomePage: what it does to the tab's address and the bar.
+fuvm_extract_span(browser_address_bar apps/browser.cpp
+    "    g_pages.SetUrl(ActiveTabHandleId(), \"duet://welcome\");"
+    "    g_state.last_fetch_failed = false;"
+    ab_welcome_span
+)
+# The toolbar painter: lock or globe beside the bar's text.
+fuvm_extract_span(browser_address_bar apps/browser.cpp
+    "    const bool hasUrl = (g_state.url[0] != '\\0');"
+    "    const i32 iconX = static_cast<i32>(pill.x + 14U);"
+    ab_lock_span
+)
+# Reload and SyncActiveTabFromState have forward declarations, so they are cut by span.
+fuvm_extract_span(browser_address_bar apps/browser.cpp
+    "void Reload()\n{"
+    "    StartFetch(tmp);\n}"
+    ab_reload
+)
+fuvm_extract_span(browser_address_bar apps/browser.cpp
+    "void SyncActiveTabFromState(const char* title_override)\n{"
+    "    g_tabs.tabs[g_tabs.active].live = true;\n}"
+    ab_sync_active_tab
+)
+# StartFetch: the lines that say what the bar and the tab show for a new navigation.
+fuvm_extract_span(browser_address_bar apps/browser.cpp
+    "    StrCopyCap(g_state.url, kUrlCap, url);"
+    "    StrCopyCap(g_state.fetch_url, kUrlCap, url);"
+    ab_start_fetch_span
+)
+# StartFetch: the start of the worker and what happens when there is none.
+fuvm_extract_span(browser_address_bar apps/browser.cpp
+    "    if (!sched::SchedCreate(FetchWorker, g_state.fetch_url, \"browser-fetch\").created)"
+    "        StatusSet(\"Fetch failed: could not start worker\");\n    }"
+    ab_start_fetch_worker_span
+)
+# BrowserTick: what it starts once no navigation owns the fetch token.
+fuvm_extract_span(browser_address_bar apps/browser.cpp
+    "    // An address entered while the previous page was loading: go there now."
+    "    if (StartQueuedNavigationLocked() || opened_tab)\n        return true;"
+    ab_tick_span
+)
+# DoFetch: the lines that commit the address a response landed on.
+fuvm_extract_span(browser_address_bar apps/browser.cpp
+    "    const char* effective_url = (final_url[0] != '\\0') ? final_url : url;"
+    "        SyncActiveTabFromState(nullptr);\n    }"
+    ab_landing_span
+)
+# BrowserMouseInput: a press outside the toolbar while the bar has the keyboard.
+fuvm_extract_span(browser_address_bar apps/browser.cpp
+    "        // Clicking outside the omnibox exits UrlEdit cleanly."
+    "        // Armed warning ribbon band"
+    ab_click_away_span
+)
+
+# Nothing the Assistant panel or the start page paints leaves the browser's window (real painters).
+add_host_test(browser_surface_paint)
+target_sources(
+    test_browser_surface_paint
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/apps/browser/assistant_heuristic.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/apps/browser/assistant_paint.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/apps/browser/dock_surface.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/apps/browser/start_page.cpp"
+)
+
+# Two browser workers at their first HTTPS connection: neither goes on without a certificate verifier.
+add_host_test(browser_tls_install)
+target_link_libraries(test_browser_tls_install PRIVATE Threads::Threads)
+host_kernel_function(browser_tls_install apps/browser.cpp "void InstallTlsVerifierOnce" browser_tls_install)
+
+# The colour behind a web page: white by default, <html>/<body> backgrounds, light-dark().
+add_host_test(browser_page_canvas)
+target_sources(
+    test_browser_page_canvas
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/dom.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/entities.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/html.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/css.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/css_parse.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/css_apply.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/css_values.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/css_ua.cpp"
+)
+if(NOT MSVC)
+    target_compile_options(test_browser_page_canvas PRIVATE -Wno-conversion -Wno-sign-conversion)
+endif()
+
+# A USB / Bluetooth keyboard delivers Home, End, Page Up, Page Down and Insert (real hid_keyboard.cpp).
+add_host_test(hid_keyboard_nav_keys)
+target_compile_definitions(test_hid_keyboard_nav_keys PRIVATE DUETOS_HOST_TEST=1 DUETOS_HOSTED_TEST=1)
+target_sources(test_hid_keyboard_nav_keys PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/input/hid_keyboard.cpp")
+
+# MouseReaderTask's own steps from a packet to the apps (tests/host/mouse_reader_steps.h).
+function(mouse_reader_steps target)
+    fuvm_extract_span(${target} core/boot_tasks.cpp
+        "        // Apply primary/secondary button swap if enabled." "// a mouse press voids banked foreground grants"
+        ${target}_steps/mrs_mask)
+    fuvm_extract_span(${target} core/boot_tasks.cpp
+        "        if (press_edge && menu_handled && !composed_this_iter)"
+        "hit != duetos::drivers::video::kWindowInvalid)\n            {"
+        ${target}_steps/mrs_window)
+    fuvm_extract_span(${target} core/boot_tasks.cpp
+        "            if (!apps_served && !line_arbiter.apps.NeedsCancel(p.source))" "\n            }\n"
+        ${target}_steps/mrs_route)
+    target_include_directories(test_${target} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/${target}_steps")
+endfunction()
+mouse_reader_steps(browser_address_bar)
+
+# The "Save download" dialog opens when a server's answer lands: what was meant for the page does not answer it.
+add_host_test(browser_download_dialog)
+target_compile_definitions(test_browser_download_dialog PRIVATE DUETOS_HOST_TEST=1)
+fuvm_extract_span(browser_download_dialog drivers/video/dialog.cpp
+    "enum class DialogKind : u8\n{" "    return DialogComputeLayout(fb.width, fb.height);\n}" bdd_dialog_state)
+fuvm_extract_span(browser_download_dialog drivers/video/dialog.cpp
+    "void Resolve(DialogResult r)\n{" "    FramebufferDropSnapshot();\n}" bdd_dialog_resolve)
+fuvm_extract_span(browser_download_dialog drivers/video/dialog.cpp
+    "bool MessageBoxOpen(" "    return LoadKind() != DialogKind::None;\n}" bdd_dialog_open)
+host_kernel_function(browser_download_dialog drivers/video/dialog.cpp "bool DialogDrainResolved" bdd_dialog_drain)
+host_kernel_function(browser_download_dialog drivers/video/dialog.cpp "bool DialogFeedKey" bdd_dialog_feed_key)
+host_kernel_function(browser_download_dialog drivers/video/dialog.cpp "bool DialogFeedChar" bdd_dialog_feed_char)
+host_kernel_function(browser_download_dialog drivers/video/dialog.cpp "bool DialogOnPress" bdd_dialog_on_press)
+host_kernel_function(browser_download_dialog drivers/video/dialog.cpp "void DialogDismiss" bdd_dialog_dismiss)
+host_kernel_function(browser_download_dialog apps/browser.cpp "u32 StrLen" bdd_str_len)
+host_kernel_function(browser_download_dialog apps/browser.cpp "bool StrAppend" bdd_str_append)
+host_kernel_function(browser_download_dialog apps/browser.cpp "void StrCopyCap" bdd_str_copy_cap)
+fuvm_extract_span(browser_download_dialog apps/browser.cpp
+    "struct PendingDownload\n{" "constinit char g_pending_dl_body[128] = {};" bdd_pending)
+host_kernel_function(browser_download_dialog apps/browser.cpp "void OnDownloadConfirm" bdd_on_confirm)
+host_kernel_function(browser_download_dialog apps/browser.cpp "bool QueueDownloadConfirm" bdd_queue_confirm)
+mouse_reader_steps(browser_download_dialog)
+
+# A press a dialog, a menu or a drag took is not a press of the app behind it (real MouseReaderTask steps).
+add_host_test(pointer_withheld_press)
+target_compile_definitions(test_pointer_withheld_press PRIVATE DUETOS_HOST_TEST=1)
+mouse_reader_steps(pointer_withheld_press)
+
+# s-js-depth: the JS engine on a real 128 KiB kernel stack slot. The thread
+# stack is the thing measured, so AddressSanitizer, which moves locals off it
+# and pads the rest, stays out of these sources; -O2 and
+# -fstack-protector-all are how the debug kernel builds the engine
+# (kernel/CMakeLists.txt), and release frames are smaller. Another compiler
+# still lays out other frames: the kernel's own come from
+# tools/debug/native-recursion-report.py.
+if(UNIX)
+    add_host_test(web_js_native_stack)
+    target_include_directories(test_web_js_native_stack BEFORE PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/kstack_shim")
+    target_sources(test_web_js_native_stack PRIVATE ${DUETOS_HOST_WEB_JS_SOURCES})
+    target_compile_options(
+        test_web_js_native_stack
+        PRIVATE -O2 -fstack-protector-all -fno-sanitize=address,thread -Wno-conversion -Wno-sign-conversion
+    )
+    target_link_libraries(test_web_js_native_stack PRIVATE Threads::Threads)
+endif()
+add_test(NAME js_engine_stack_contract COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/../../tools/test/test-js-engine-stack-contract.py")
+# What indexing a non-ASCII string costs a page script.
+add_host_test(web_js_string_index)
+target_sources(test_web_js_string_index PRIVATE ${DUETOS_HOST_WEB_JS_SOURCES})
+if(NOT MSVC)
+    target_compile_options(test_web_js_string_index PRIVATE -Wno-conversion -Wno-sign-conversion)
+endif()
+
+# n-dns-bounds: every `bench` run ends by itself, whatever the server or the operator asks for.
+add_host_test(shell_bench_limits)
+target_compile_definitions(test_shell_bench_limits PRIVATE DUETOS_HOST_TEST=1 DUETOS_HOST_TICKS_EXTERNAL=1)
+target_include_directories(test_shell_bench_limits BEFORE PRIVATE "${CMAKE_SOURCE_DIR}/../fuzz/host_shim")
+target_sources(test_shell_bench_limits PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/shell/shell_bench_net.cpp")
+fuvm_extract_span(shell_bench_limits shell/shell_bench.cpp "constexpr u64 kDefaultKmallocIters" "constexpr u64 kKmallocSize = 64;" sbl_iters)
+host_kernel_function(shell_bench_limits shell/shell_bench.cpp "void CmdBench" sbl_cmd_bench)
+
+# g-vmm: which breakpoints duetos-vmm keeps, plants and refuses, and when its
+# debug exits are on (tools/vmm/src/debug/breakpoints.h, no Windows types).
+add_host_test(vmm_breakpoints)
+
 # d-linux-proc: AF_UNIX sockets queued in sockets (bounded release, collection of unreachable ones, nesting limit) on the real socket syscall TU.
 if(NOT MSVC)
     function(add_linux_socket_tu_test name)

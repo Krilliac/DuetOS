@@ -4,16 +4,19 @@
 //
 // Compiled verbatim from kernel/apps/browser.cpp:
 //   the publish block of DoFetch (from the post-network CompositorLock() to
-//   the favicon kick) with ParseUrl and the page cap it uses, and FetchWorker,
-//   which releases the token.
+//   the favicon kick) and FetchWorker, which releases the token.
 // The renderer, the shell chrome and the filesystem are stand-ins that record
-// what they were handed. The last case links the real HTML parser: the worker
+// what they were handed; the tab's page record and the log-safe address are the
+// real page_source.h and url_origin.h. The last case links the real HTML parser: the worker
 // frees the response buffer right after RenderPage, so the DOM must own every
 // string it keeps.
 
 #include "host_test_helper.h"
 
 #include "apps/browser/fetch_policy.h"
+#include "apps/browser/page_source.h"
+#include "apps/browser/url_origin.h"
+#include "apps/text_edit_core.h"
 #include "util/string.h"
 #include "util/types.h"
 #include "web/dom.h"
@@ -39,6 +42,8 @@ const char* g_render_ptr = nullptr;
 std::string g_render_bytes;
 bool g_render_fails = false;
 bool g_logout_during_render = false;
+bool g_source_alloc_fails = false;
+std::string g_log; // every WARN line of the run
 int g_status_writes = 0;
 std::string g_status;
 int g_tab_saves = 0;
@@ -49,7 +54,6 @@ bool g_queue_accepts = false;   // the confirm prompt opened and owns the buffer
 int g_queue_calls = 0;
 const duetos::u8* g_queue_ptr = nullptr;
 duetos::u32 g_queue_len = 0;
-std::vector<std::string> g_warnings;
 duetos::u32 g_session_epoch = 0;
 std::vector<std::string> g_worker_events;
 bool g_worker_token = false;
@@ -114,15 +118,21 @@ void SchedExit()
 }
 } // namespace duetos::sched
 
-#define KLOG_WARN_S(subsystem, message, key, value) g_warnings.push_back(std::string(key) + "=" + (value))
+#define KLOG_WARN_S(subsystem, message, key, value) (g_log += std::string(message) + " " + (key) + "=" + (value) + "\n")
 
 namespace duetos::apps::browser
 {
 namespace
 {
 constexpr u32 kUrlCap = 256;
-constexpr u32 kBodyCap = 64; // small, so the g_state.body copy truncates
+constexpr u32 kTab = 1;
 #include "browser_fetch_publish_cap.inc"
+
+enum class Mode : u8
+{
+    View = 0,
+    UrlEdit = 1,
+};
 
 struct SpkiPin
 {
@@ -135,6 +145,7 @@ enum class ImagePrewarm
 };
 struct BrowserState
 {
+    Mode mode;
     bool stop_requested;
     bool fetch_in_flight;
     bool truncated;
@@ -146,12 +157,22 @@ struct BrowserState
     SpkiPin page_leaf_spki;
     char url[kUrlCap];
     u32 url_len;
-    char body[kBodyCap];
-    u32 body_len;
     u32 render_viewport_w;
     const void* render_dl;
 };
 BrowserState g_state{};
+duetos::apps::LineEdit g_url_edit{};
+
+void* SourceAlloc(u64 bytes)
+{
+    return g_source_alloc_fails ? nullptr : std::malloc(bytes);
+}
+void SourceFree(void* p)
+{
+    std::free(p);
+}
+PageStore g_pages(SourceAlloc, SourceFree);
+
 struct PrivTab
 {
     bool IsArmed() const { return false; }
@@ -171,6 +192,7 @@ void StatusSet(const char* s)
     ++g_status_writes;
     g_status = s;
 }
+char g_notice[128] = {}; // the band at the bottom of the pane
 void SaveActiveTabRuntime(u32)
 {
     ++g_tab_saves;
@@ -192,8 +214,9 @@ void StrCopyCap(char* dst, u32 cap, const char* src)
         dst[i] = src[i];
     dst[i] = '\0';
 }
-#include "browser_fetch_publish_parsed_url.inc"
-#include "browser_fetch_publish_parse_url.inc"
+#include "browser_fetch_str_eqi.inc"
+#include "browser_fetch_url_bar.inc"
+
 bool ShouldDownload(const char*, const char*)
 {
     return g_should_download;
@@ -210,6 +233,7 @@ bool QueueDownloadConfirm(u8* raw, u32 got, const char*, u32, const char*)
     ++g_queue_calls;
     g_queue_ptr = raw;
     g_queue_len = got;
+    std::strcpy(g_notice, g_queue_accepts ? "Download awaiting confirmation..." : "download refused: admin required");
     return g_queue_accepts;
 }
 void HistoryPush(const char*) {}
@@ -236,21 +260,23 @@ void FetchAndStoreActiveTabFavicon(u32, const char*)
     g_favicon_locked = (g_lock_depth != 0);
 }
 
+// DoFetch's locals at the publish point. The address carries what must never
+// reach a log line: credentials, a path, a query and a fragment.
+constexpr char kPageUrl[] = "http://user:pw@example.test/reset/tok-1?code=tok-2#tok-3";
+
 // What the network half of DoFetch found out about the response.
 struct Fetched
 {
-    const char* url = "http://example.test/";
+    const char* url = kPageUrl;
     u16 code = 200;
     bool truncated = false;
     bool decoded = true;
     u32 fetch_cap = kHtmlFetchCap;
 };
 
-// DoFetch's locals at the publish point.
 void PublishFetched(u32 epoch, u8* raw, u32 got, const Fetched& in = Fetched{})
 {
-    char url[kUrlCap];
-    StrCopyCap(url, kUrlCap, in.url);
+    const char* url = in.url;
     char final_url[kUrlCap] = "";
     char content_type[8] = "";
     char content_disp[8] = "";
@@ -262,7 +288,7 @@ void PublishFetched(u32 epoch, u8* raw, u32 got, const Fetched& in = Fetched{})
     const bool has_spki = false;
     const SpkiPin leaf_spki{};
     const bool is_history_replay = false;
-    const u32 active_tab_id = 1;
+    const u32 active_tab_id = kTab;
 #include "browser_fetch_publish_span.inc"
 }
 
@@ -277,15 +303,16 @@ void ReleaseFetchInFlight()
 }
 #include "browser_fetch_worker.inc"
 
-// Longer than kBodyCap: the renderer must get all of it.
 constexpr char kPage[] = "<html><head><title>t</title></head><body><p class=\"a\">alpha &amp; beta gamma "
                          "delta epsilon zeta eta theta</p><!--c--><script>var x = 1;</script></body></html>";
 constexpr u32 kPageLen = static_cast<u32>(sizeof(kPage) - 1u);
-static_assert(kPageLen > kBodyCap);
 
 u8* ResetWorld()
 {
     g_state = BrowserState{};
+    g_pages.Clear();
+    g_source_alloc_fails = false;
+    g_log.clear();
     g_state.fetch_in_flight = true; // StartFetch took the token
     g_lock_depth = 0;
     g_lock_errors = 0;
@@ -304,11 +331,17 @@ u8* ResetWorld()
     g_queue_calls = 0;
     g_queue_ptr = nullptr;
     g_queue_len = 0;
-    g_warnings.clear();
+    g_notice[0] = '\0';
     g_session_epoch = 5;
     g_raw = static_cast<u8*>(std::malloc(kPageLen)); // exact size, no NUL
     std::memcpy(g_raw, kPage, kPageLen);
     return g_raw;
+}
+
+bool TabHasSource()
+{
+    const PageSource* page = g_pages.Find(kTab);
+    return page != nullptr && page->bytes != nullptr;
 }
 
 void ExpectBalancedAndFreedOnce()
@@ -326,17 +359,48 @@ void TestRenderedBufferIsOwnedAndLockedWhileRendered()
     EXPECT_TRUE(g_render_locked);
     EXPECT_TRUE(g_render_token_held);
     EXPECT_TRUE(g_render_buffer_live);
-    // The worker's private response buffer, or g_state.body (guarded by the
-    // token); never some third buffer another task can rewrite.
-    EXPECT_TRUE(g_render_ptr == reinterpret_cast<const char*>(raw) || g_render_ptr == g_state.body);
+    // The worker's private response buffer; never one another task can rewrite.
+    EXPECT_TRUE(g_render_ptr == reinterpret_cast<const char*>(raw));
     EXPECT_TRUE(g_render_bytes == std::string(kPage, kPageLen));
-    // The saved copy is the same bytes, cut to the body buffer.
-    EXPECT_EQ(g_state.body_len, kBodyCap - 1u);
-    EXPECT_EQ(std::memcmp(g_state.body, kPage, kBodyCap - 1u), 0);
+    // The tab's record keeps the address and a copy of its own of all the bytes.
+    const PageSource* page = g_pages.Find(kTab);
+    EXPECT_TRUE(page != nullptr && page->bytes != nullptr);
+    if (page != nullptr && page->bytes != nullptr)
+    {
+        EXPECT_TRUE(std::string(page->url) == kPageUrl);
+        EXPECT_TRUE(page->bytes != reinterpret_cast<const char*>(raw));
+        EXPECT_TRUE(std::string(page->bytes, page->len) == std::string(kPage, kPageLen));
+        EXPECT_EQ(page->truncatedKib, 0u);
+    }
+    EXPECT_TRUE(g_log.empty());
     // The token is the worker's to release, not the publish block's.
     EXPECT_TRUE(g_state.fetch_in_flight);
     EXPECT_EQ(g_favicon_calls, 1);
     EXPECT_FALSE(g_favicon_locked); // network I/O
+    ExpectBalancedAndFreedOnce();
+}
+
+void TestTruncatedSourceSaysSo()
+{
+    u8* raw = ResetWorld();
+    PublishFetched(5u, raw, kPageLen, Fetched{.truncated = true});
+    const PageSource* page = g_pages.Find(kTab);
+    EXPECT_TRUE(page != nullptr);
+    if (page != nullptr)
+        EXPECT_EQ(page->truncatedKib, 384u);
+    ExpectBalancedAndFreedOnce();
+}
+
+// No memory for the tab's copy: the page still shows, and the log names the
+// site only.
+void TestNoMemoryForSourceStillRenders()
+{
+    u8* raw = ResetWorld();
+    g_source_alloc_fails = true;
+    PublishFetched(5u, raw, kPageLen);
+    EXPECT_EQ(g_render_calls, 1);
+    EXPECT_FALSE(TabHasSource());
+    EXPECT_TRUE(g_log == "no memory to keep the page source site=http://example.test\n");
     ExpectBalancedAndFreedOnce();
 }
 
@@ -345,7 +409,7 @@ void TestStaleEpochRendersNothing()
     u8* raw = ResetWorld();
     PublishFetched(4u, raw, kPageLen); // a logout landed during the fetch
     EXPECT_EQ(g_render_calls, 0);
-    EXPECT_EQ(g_state.body_len, 0u);
+    EXPECT_TRUE(g_pages.Find(kTab) == nullptr);
     EXPECT_EQ(g_state.status_code, 0);
     EXPECT_EQ(g_status_writes, 0);
     EXPECT_EQ(g_tab_saves, 0);
@@ -359,7 +423,7 @@ void TestStopClickRendersNothing()
     g_state.stop_requested = true;
     PublishFetched(5u, raw, kPageLen);
     EXPECT_EQ(g_render_calls, 0);
-    EXPECT_EQ(g_state.body_len, 0u);
+    EXPECT_FALSE(TabHasSource());
     EXPECT_TRUE(g_status == "Stopped");
     EXPECT_EQ(g_favicon_calls, 0);
     ExpectBalancedAndFreedOnce();
@@ -382,12 +446,17 @@ void TestRenderFailureReportsAndFrees()
 {
     u8* raw = ResetWorld();
     g_render_fails = true;
-    PublishFetched(5u, raw, kPageLen, Fetched{.url = "http://example.test:8080/cb?token=secret"});
+    PublishFetched(5u, raw, kPageLen);
     EXPECT_TRUE(g_state.last_fetch_failed);
     EXPECT_TRUE(g_status == "Page too complex or large to render");
+    EXPECT_TRUE(g_log == "RenderPage produced no display list site=http://example.test\n");
     EXPECT_EQ(g_favicon_calls, 0);
-    // The log names the host only: a query string can carry a token.
-    EXPECT_TRUE(g_warnings == std::vector<std::string>{"host=example.test"});
+    ExpectBalancedAndFreedOnce();
+
+    raw = ResetWorld();
+    g_render_fails = true;
+    PublishFetched(5u, raw, kPageLen, Fetched{.url = "http://example.test:8080/cb?token=secret"});
+    EXPECT_TRUE(g_log == "RenderPage produced no display list site=http://example.test:8080\n");
     ExpectBalancedAndFreedOnce();
 }
 
@@ -417,7 +486,7 @@ void TestRefusedBodySaysWhy()
         EXPECT_STREQ(g_status.c_str(), c.status);
         EXPECT_TRUE(g_state.last_fetch_failed);
         EXPECT_EQ(g_render_calls, 0);
-        EXPECT_EQ(g_state.body_len, 0u);
+        EXPECT_FALSE(TabHasSource());
         EXPECT_EQ(g_queue_calls, 0);
         EXPECT_EQ(g_favicon_calls, 0);
         ExpectBalancedAndFreedOnce();
@@ -438,6 +507,8 @@ void TestDownloadBufferHasOneOwner()
         EXPECT_TRUE(g_queue_ptr == raw);
         EXPECT_EQ(g_queue_len, kPageLen);
         EXPECT_EQ(g_state.last_fetch_failed, !accepted);
+        // The failure page gives the reason too, not the load's last status.
+        EXPECT_STREQ(g_status.c_str(), accepted ? "" : "download refused: admin required");
         EXPECT_EQ(g_render_calls, 0);
         EXPECT_EQ(g_lock_errors, 0);
         EXPECT_EQ(g_lock_depth, 0);
@@ -504,6 +575,8 @@ int main()
 {
     using namespace duetos::apps::browser;
     TestRenderedBufferIsOwnedAndLockedWhileRendered();
+    TestTruncatedSourceSaysSo();
+    TestNoMemoryForSourceStillRenders();
     TestStaleEpochRendersNothing();
     TestStopClickRendersNothing();
     TestLogoutDuringRenderPublishesNothingMore();
@@ -512,5 +585,6 @@ int main()
     TestDownloadBufferHasOneOwner();
     TestWorkerReleasesTokenAfterFetch();
     TestDomOutlivesResponseBuffer();
+    g_pages.Clear(); // LeakSanitizer: the store has no destructor
     return duetos_host_test::finish_main("browser_fetch_publish");
 }

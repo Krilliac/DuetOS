@@ -4,8 +4,9 @@
 // VMM must execute the instruction's effect itself.
 //
 // SCOPE (deliberately narrow): the only MMIO DuetOS performs that
-// reaches us is the IOAPIC window, accessed through `volatile u32*`
-// (see kernel/arch/x86_64/ioapic.cpp). clang lowers that to aligned
+// reaches us is the IOAPIC window and one read of the TPM window,
+// both through `volatile u32*` (see kernel/arch/x86_64/ioapic.cpp and
+// kernel/drivers/tpm/tpm_tis.cpp). clang lowers that to aligned
 // 32-bit MOVs, so we decode exactly:
 //   89 /r   MOV r/m32, r32     (store: device <- reg)
 //   8B /r   MOV r32, r/m32     (load:  reg <- device)

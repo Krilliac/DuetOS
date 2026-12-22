@@ -4,54 +4,6 @@ namespace duetos::apps::browser
 {
 using duetos::u32;
 
-void Omnibox::BeginEdit()
-{
-    editing = true;
-    caret = len;
-}
-
-void Omnibox::EndEdit()
-{
-    editing = false;
-}
-
-void Omnibox::SetText(const char* s)
-{
-    u32 i = 0;
-    if (s != nullptr)
-        for (; s[i] != '\0' && i + 1 < kOmniCap; ++i)
-            text[i] = s[i];
-    text[i] = '\0';
-    len = i;
-    caret = i;
-    editing = false;
-}
-
-void Omnibox::InsertChar(char c)
-{
-    if (len + 1 >= kOmniCap)
-        return;
-    if (caret > len)
-        caret = len;
-    for (u32 i = len; i > caret; --i)
-        text[i] = text[i - 1];
-    text[caret] = c;
-    ++len;
-    ++caret;
-    text[len] = '\0';
-}
-
-void Omnibox::Backspace()
-{
-    if (caret == 0 || len == 0)
-        return;
-    for (u32 i = caret - 1; i < len; ++i)
-        text[i] = text[i + 1];
-    --len;
-    --caret;
-    text[len] = '\0';
-}
-
 Rect Omnibox::NavRect(u32 i, const Rect& toolbar) const
 {
     const u32 x = toolbar.x + kOmniPad + i * (kOmniNavW + kOmniGap);

@@ -101,13 +101,17 @@ struct JsSymbol
 // as 2 units, a BMP code point (1..3 bytes) as 1. web/js/utf16.h maps
 // between unit indices and byte offsets; `unitLen`/`unitState` cache
 // the unit length (state 0 = not yet computed, 1 = pure ASCII so
-// units == bytes, 2 = non-ASCII and unitLen is valid).
+// units == bytes, 2 = non-ASCII and unitLen is valid). `seekUnit` /
+// `seekByte` remember the character last looked up in a non-ASCII string (its
+// first unit and first byte), so reading near it does not start over.
 struct JsString
 {
     const char* data; // arena-owned, NUL-terminated
     u32 len;          // BYTES (not code units)
     mutable u32 unitLen = 0;
     mutable u8 unitState = 0;
+    mutable u32 seekUnit = 0;
+    mutable u32 seekByte = 0;
 };
 
 // A closure: an AST function/arrow node + the lexical environment it

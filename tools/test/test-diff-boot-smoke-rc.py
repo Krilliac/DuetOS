@@ -107,6 +107,7 @@ def run(case_env: dict[str, str]) -> tuple[int, str]:
 SLEEP = "[smoke] sleeping ticks=0x0000000000000064"
 BLOCK_WHOLE = "[block] registered name=raid_st0 handle=0x4 gen=0x1 writable=yes"
 KLOG = "[t=76281.421ms] [D] arch/timer : tick   val=0x1ce8 (7400)"
+MARKER = "[boot] >>> SmokeProfileSleepAndExit"
 
 CASES = [
     ("all rows agree", {}, 0),
@@ -127,6 +128,22 @@ CASES = [
      {"STUB_EXTRA_A": BLOCK_WHOLE,
       "STUB_EXTRA_B": "[block] registered name=" + KLOG + "\\nraid_st0 handle=0x4 gen=0x1 writable=yes",
       "STUB_EXTRA_C": "[block] registered name=raid_st0 handle=0x4 gen=0x1" + KLOG + "\\n writable=yes"}, 0),
+    # A boot marker is one write, newline included. It lands inside a line that
+    # another writer prints in pieces, also behind a blank (PR 519, job
+    # 157694203823: row C lacked the marker; saved boot logs show the shapes).
+    ("boot marker behind a fragment that ends in a blank -> 0",
+     {"STUB_EXTRA_A": "[guard] " + MARKER + "\\nALLOW kind=pe",
+      "STUB_EXTRA_B": MARKER, "STUB_EXTRA_C": MARKER}, 0),
+    ("boot marker inside a sentinel is taken out and the sentinel rejoined -> 0",
+     {"STUB_EXTRA_A": MARKER + "\\n" + BLOCK_WHOLE,
+      "STUB_EXTRA_B": "[block] registered name=" + MARKER + "\\nraid_st0 handle=0x4 gen=0x1 writable=yes",
+      "STUB_EXTRA_C": "[block] registered " + MARKER + "\\nname=raid_st0 handle=0x4 gen=0x1 writable=yes"}, 0),
+    ("boot marker really missing on A -> 2",
+     {"STUB_EXTRA_A": "[guard] ALLOW kind=pe",
+      "STUB_EXTRA_B": MARKER, "STUB_EXTRA_C": MARKER}, 2),
+    ("boot marker cut off on A -> 2",
+     {"STUB_EXTRA_A": "[guard] " + MARKER[:-4],
+      "STUB_EXTRA_B": MARKER, "STUB_EXTRA_C": MARKER}, 2),
     ("sentinel really missing on A (only the fragment left) -> 2",
      {"STUB_EXTRA_A": "0xffffffff8954c810",
       "STUB_EXTRA_B": SLEEP, "STUB_EXTRA_C": SLEEP}, 2),

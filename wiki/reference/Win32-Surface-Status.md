@@ -3104,7 +3104,8 @@ Handle pool of 8 slots, claimed atomically; encoding `0x4000 | (kind<<8) | slot`
 never collide with NULL or INVALID_HANDLE_VALUE. A handle works once its fields
 are set, and of two threads that close it at once one does. DNS / connect / send
 failures and a reply without a valid `HTTP/` status line fail the call
-with the matching WinINet error (12007 / 12029 / 12030 / 12152); there
+with the matching WinINet error (12002 for a DNS timeout / 12007 /
+12029 / 12030 / 12152); there
 is no synthesized response. A body cut short of its `Content-Length` or
 last chunk, or reset, fails the read with 12030 instead of ending cleanly.
 `InternetSetOption` `SEND_TIMEOUT` / `RECEIVE_TIMEOUT` reach the socket
@@ -3163,7 +3164,8 @@ persistence).
 `WinHttpQueryHeaders`, `WinHttpAddRequestHeaders`,
 `WinHttpCloseHandle` — REAL. Of two threads that close one handle at once,
 one does. Network failures and malformed replies
-fail with the WinHTTP error (12007 / 12029 / 12030 / 12152); there is
+fail with the WinHTTP error (12002 for a DNS timeout / 12007 / 12029 /
+12030 / 12152); there is
 no synthesized response. Header lengths are honoured; a resend keeps
 `AddRequestHeaders` headers once and replaces the previous send's.
 

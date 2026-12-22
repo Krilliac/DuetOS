@@ -91,14 +91,6 @@ psapi memory calls already repeat the kernel's numbers; use the same source.
 - **Residual:** run the strict multi-vCPU boot gate for the `AdaptiveMutex`
   surface, then delete. (unverified 2026-12-19: needs a run/hardware)
 
-### PS/2 scan-code ring — single-reader & `Cli()` handoff (residual)
-
-The SMP single-producer/single-consumer ring invariant (overflow drops newest)
-is live — see [Input](../drivers/Input.md#ps2-keyboard-v0).
-
-- **Residual:** the raw API (`Ps2KeyboardRead`) remains single-reader, and the
-  blocking reader still uses the `Cli()` check-then-block handoff.
-
 ### Cooperative cancellation of blocked user waits — remaining surfaces
 
 Core cancellable WaitQueue/mutex/condvar detach (KEvent, KSemaphore, KMailbox,
@@ -1525,3 +1517,7 @@ profiler have landed — see [Live Updates](../tooling/Live-Updates.md) and
 - **Recently used and pinned apps are not persisted or editable.** The recent list (`DuetStartMenuState::NoteLaunched`) lives for one boot; the pinned set is the fixed `kAeroStartPinnedApps`. Persist both in `SESSION.CFG` and add a pin / unpin gesture.
 - **Switch to TTY has no pointer path.** The classic Start menu's SYSTEM submenu carried it; it is Ctrl+Alt+T only now.
 - **Aero start menu still has its own app list and executor** (`AeroStartMenuState`, `ExecuteAeroStartAction`) beside the Quick Launcher catalog the Duet start menu uses; its "Recent & open" section lists hidden boot-time app windows as open and hands their titles to `FilesOpenPath` as if they were paths (refused with a toast). Move it onto `QuickLauncherCoreState` too, so those rows focus their window.
+
+### Web scripts: short numbers with an exponent (s-js-depth)
+
+- `ParseNumberText` in `kernel/web/js/convert.cpp` does one soft-float operation per unit of a decimal exponent, up to about 45 for a text of four characters such as `1e37`. `JSON.parse` of a long list of such numbers takes about seven times as long per step as plain digits (218 against 31 ms per 100,000 steps on the build host). Scale by a table of powers of ten instead.

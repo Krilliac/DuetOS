@@ -1,5 +1,6 @@
 #pragma once
 
+#include "drivers/input/pointer_abs.h"
 #include "drivers/pci/pci.h"
 #include "util/types.h"
 
@@ -782,7 +783,7 @@ constexpr void AccumulateInputAbs(InputDeviceSlot* slot, u16 axis_code, i32 valu
     {
         if (slot->abs_seen_x)
         {
-            slot->ptr_dx += (value - slot->last_abs_x);
+            slot->ptr_dx = input::ClampToI32(static_cast<i64>(slot->ptr_dx) + value - slot->last_abs_x);
             slot->ptr_dirty = true;
         }
         else
@@ -795,7 +796,7 @@ constexpr void AccumulateInputAbs(InputDeviceSlot* slot, u16 axis_code, i32 valu
     {
         if (slot->abs_seen_y)
         {
-            slot->ptr_dy += (value - slot->last_abs_y);
+            slot->ptr_dy = input::ClampToI32(static_cast<i64>(slot->ptr_dy) + value - slot->last_abs_y);
             slot->ptr_dirty = true;
         }
         else

@@ -340,7 +340,7 @@ class NetProtocolStateSyncContractTests(unittest.TestCase):
         ):
             self.assertIn(token, dns_rx)
 
-        dns_query = function_body(self.stack, "NetDnsQueryA")
+        dns_query = function_body(self.stack, "NetDnsQueryRouted")
         ordered(
             dns_query,
             "slot.phase = DnsPhase::Starting",
@@ -375,7 +375,7 @@ class NetProtocolStateSyncContractTests(unittest.TestCase):
         ):
             self.assertIn(token, self.header)
 
-        dns_queries = function_bodies(self.stack, "NetDnsQueryA")
+        dns_queries = function_bodies(self.stack, "NetDnsQueryRouted")
         exact_dns_query = next(body for body in dns_queries if "out_receipt" in body)
         ordered(
             exact_dns_query,

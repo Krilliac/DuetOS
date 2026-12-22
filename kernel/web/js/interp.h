@@ -423,12 +423,13 @@ JsString* MakeString(Arena& a, const char* s, u32 n);
 // becomes a JsValue: consumers rely on a String value having a string.
 Result<JsValue> MakeStrVal(Arena& a, const char* s, u32 n);
 
-// Charges a comparison that may read two distinct strings up to the shorter
-// length; any other pair is free.
-void ChargeStringCompare(Interp& I, const JsValue& a, const JsValue& b);
-// Strict (===) and loose (==) equality. Both charge the string bytes they may
-// read, so no caller can compare long strings for free.
+// Strict (===) and loose (==) equality. Both charge the string bytes they
+// compare, so no caller can compare long strings for free. The form without an
+// Interp charges nothing: `looked` receives how many bytes the caller owes.
 bool StrictEquals(Interp& I, const JsValue& a, const JsValue& b);
+bool StrictEquals(const JsValue& a, const JsValue& b, u32* looked);
+// Ordering as CompareStringsUtf16, charged the same way.
+int CompareStringsCharged(Interp& I, const JsString* a, const JsString* b);
 bool LooseEquals(Interp& I, const JsValue& a, const JsValue& b);
 Result<bool> LooseEqualsResult(Interp& I, const JsValue& a, const JsValue& b);
 

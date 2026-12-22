@@ -14,6 +14,7 @@
 #include "net/tcp_internal.h"
 
 #include <cstring>
+#include <functional>
 #include <vector>
 
 namespace tcp_wire
@@ -41,6 +42,8 @@ struct Captured
 };
 
 inline std::vector<Captured> g_frames;
+// Runs after each transmitted frame, inside the call that sent it: what another CPU does at that moment.
+inline std::function<void()> g_after_tx;
 inline NetInterfaceBinding g_binding = kInvalidNetInterfaceBinding;
 
 inline bool RecordTx(void*, u32, const void* frame, u64 frame_len)
@@ -48,6 +51,8 @@ inline bool RecordTx(void*, u32, const void* frame, u64 frame_len)
     Captured c;
     c.bytes.assign(static_cast<const u8*>(frame), static_cast<const u8*>(frame) + frame_len);
     g_frames.push_back(c);
+    if (g_after_tx)
+        g_after_tx();
     return true;
 }
 

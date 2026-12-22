@@ -117,13 +117,14 @@ std::string Vmm::Monitor(const std::string& cmd)
         for (uint64_t i = 0; i < n; ++i)
         {
             uint64_t gpa = 0;
-            if (!m_part.TranslateGva(0, s->addr + i, gpa))
+            // As the stub's 'm' packet does, so that kernel code can be
+            // read before boot.S has turned paging on.
+            if (!m_code->Translate(s->addr + i, gpa))
             {
                 out += " <unmapped>";
                 break;
             }
-            uint8_t* p =
-                static_cast<uint8_t*>(m_mem->HostPtr(gpa, 1));
+            const uint8_t* p = m_code->Byte(gpa);
             if (!p)
             {
                 out += " <oob>";
