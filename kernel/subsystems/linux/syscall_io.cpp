@@ -27,6 +27,7 @@
 #include "subsystems/linux/fs_modify_notify.h"
 #include "subsystems/linux/inotify.h"
 #include "subsystems/linux/linux_append_section.h"
+#include "subsystems/linux/linux_exit_work.h"
 #include "subsystems/linux/linux_file_locks.h"
 #include "subsystems/linux/linux_file_mmap.h"
 #include "subsystems/linux/linux_stat_times.h"
@@ -2388,7 +2389,12 @@ i64 DoSendfile(u64 out_fd, u64 in_fd, u64 user_offset, u64 count)
     constexpr u64 kChunk = 4096;
     u8 chunk[kChunk];
     i64 transferred = 0;
-    u64 remaining = (count <= static_cast<u64>(kSignedI64Max)) ? count : static_cast<u64>(kSignedI64Max);
+    // One call moves a bounded number of bytes, ends early for a kill or a
+    // signal, and lets other tasks run: /dev/zero to /dev/null never blocks,
+    // and a syscall runs with interrupts off, so nothing else would stop it.
+    constexpr u32 kChunksPerYield = 16;
+    u32 chunks = 0;
+    u64 remaining = (count <= kLinuxMaxRwCount) ? count : kLinuxMaxRwCount;
     while (remaining > 0)
     {
         u64 want = remaining < kChunk ? remaining : kChunk;
@@ -2508,6 +2514,10 @@ i64 DoFallocate(u64 fd, u64 mode, u64 offset, u64 len)
         core::LinuxFdAcquiredRelease(&acquired);
         return kEBADF;
     }
+        if (sched::SchedCurrentTaskKillPending() || LinuxWaitInterrupted(p))
+            break;
+        if (++chunks % kChunksPerYield == 0)
+            sched::SchedYield();
     // Explicit backend allowlist (gm:s41:00): only RamVol, Fat32, and DuetFs
     // support fallocate(mode=0). Read-only / virtual / unsupported backings
     // (Ramfs, Ext4, Ntfs, DevPts, Cgroup, VirtualDev, VirtualProc) return

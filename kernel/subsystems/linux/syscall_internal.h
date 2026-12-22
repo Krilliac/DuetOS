@@ -59,6 +59,10 @@ inline constexpr i64 kENOSYS = -38;
 inline constexpr i64 kELOOP = -40;
 inline constexpr i64 kEIDRM = -43;
 inline constexpr i64 kENOTSOCK = -88;
+
+// The most one read / write style call moves: Linux MAX_RW_COUNT, INT_MAX
+// rounded down to a page.
+inline constexpr u64 kLinuxMaxRwCount = 0x7FFFF000;
 inline constexpr i64 kECONNREFUSED = -111;
 inline constexpr i64 kEINPROGRESS = -115;
 

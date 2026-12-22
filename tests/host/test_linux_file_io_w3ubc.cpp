@@ -37,6 +37,7 @@
 #include "log/klog.h"
 #include "proc/process.h"
 #include "sched/sched.h"
+#include "subsystems/linux/linux_exit_work.h"
 #include "security/canary.h"
 #include "subsystems/linux/cgroup_linux.h"
 #include "subsystems/linux/devpts_linux.h"
@@ -349,6 +350,11 @@ void PageCacheNoteFileWrite(const PageCacheFileIdentity&, u64, const void*, u64)
 
 namespace duetos::sched
 {
+bool SchedCurrentTaskKillPending()
+{
+    return false;
+}
+void SchedYield() {}
 void MutexLock(Mutex* m)
 {
     if (m == &subsystems::linux::internal::g_linux_append_mutex)
@@ -799,6 +805,10 @@ namespace
 } // namespace
 #include "lfio_do_preadv2.inc"
 #include "lfio_do_pwritev2.inc"
+bool LinuxWaitInterrupted(core::Process*)
+{
+    return false;
+}
 #include "lfio_do_sendfile.inc"
 #include "lfio_do_sync_file_range.inc"
 } // namespace duetos::subsystems::linux::internal
