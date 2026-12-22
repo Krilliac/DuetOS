@@ -82,6 +82,11 @@ u64 MonotonicNs()
 
 namespace duetos::arch
 {
+bool IsEmulator()
+{
+    return false;
+}
+
 bool SmbiosIsLaptopChassis()
 {
     return g_mock_acpi.laptop_chassis;

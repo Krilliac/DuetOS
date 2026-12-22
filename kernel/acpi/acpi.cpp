@@ -52,6 +52,15 @@ using arch::Halt;
 using arch::SerialWrite;
 using arch::SerialWriteHex;
 
+// The `[acpi] step=` breadcrumbs that localise a wedge in table parsing.
+void TraceStep(const char* line)
+{
+    if (core::SerialTraceEnabled())
+    {
+        arch::SerialWrite(line);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // ACPI table layouts — only the fields we actually touch. All ACPI structs
 // are little-endian on x86 so no swapping; all are byte-packed per spec.
@@ -506,13 +515,17 @@ const Rsdp* FindRsdpInMultiboot(uptr info_phys, usize* out_payload_len = nullptr
     uptr cursor = base + sizeof(mm::MultibootInfoHeader);
     const uptr end = base + static_cast<uptr>(bound_size);
 
-    arch::SerialWrite("[acpi/rsdp-walk] source=");
-    arch::SerialWrite(snap != nullptr ? "snapshot" : "phys-direct");
-    arch::SerialWrite(" info_phys=");
-    SerialWriteHex(info_phys);
-    arch::SerialWrite(" total_size=");
-    SerialWriteHex(bound_size);
-    arch::SerialWrite("\n");
+    const bool trace = core::SerialTraceEnabled();
+    if (trace)
+    {
+        arch::SerialWrite("[acpi/rsdp-walk] source=");
+        arch::SerialWrite(snap != nullptr ? "snapshot" : "phys-direct");
+        arch::SerialWrite(" info_phys=");
+        SerialWriteHex(info_phys);
+        arch::SerialWrite(" total_size=");
+        SerialWriteHex(bound_size);
+        arch::SerialWrite("\n");
+    }
 
     const Rsdp* old_rsdp = nullptr;
     const Rsdp* new_rsdp = nullptr;
@@ -524,11 +537,14 @@ const Rsdp* FindRsdpInMultiboot(uptr info_phys, usize* out_payload_len = nullptr
     {
         const auto* tag = reinterpret_cast<const mm::MultibootTagHeader*>(cursor);
         const usize remaining = static_cast<usize>(end - cursor);
-        arch::SerialWrite("[acpi/rsdp-walk]   tag type=");
-        SerialWriteHex(tag->type);
-        arch::SerialWrite(" size=");
-        SerialWriteHex(tag->size);
-        arch::SerialWrite("\n");
+        if (trace)
+        {
+            arch::SerialWrite("[acpi/rsdp-walk]   tag type=");
+            SerialWriteHex(tag->type);
+            arch::SerialWrite(" size=");
+            SerialWriteHex(tag->size);
+            arch::SerialWrite("\n");
+        }
         if (tag->size < sizeof(mm::MultibootTagHeader) || static_cast<usize>(tag->size) > remaining)
         {
             arch::SerialWrite("[acpi/rsdp-walk] aborting: malformed tag size\n");
@@ -567,11 +583,14 @@ const Rsdp* FindRsdpInMultiboot(uptr info_phys, usize* out_payload_len = nullptr
             break;
         }
     }
-    arch::SerialWrite("[acpi/rsdp-walk] done; new_rsdp=");
-    SerialWriteHex(reinterpret_cast<uptr>(new_rsdp));
-    arch::SerialWrite(" old_rsdp=");
-    SerialWriteHex(reinterpret_cast<uptr>(old_rsdp));
-    arch::SerialWrite("\n");
+    if (trace)
+    {
+        arch::SerialWrite("[acpi/rsdp-walk] done; new_rsdp=");
+        SerialWriteHex(reinterpret_cast<uptr>(new_rsdp));
+        arch::SerialWrite(" old_rsdp=");
+        SerialWriteHex(reinterpret_cast<uptr>(old_rsdp));
+        arch::SerialWrite("\n");
+    }
     if (new_rsdp != nullptr)
     {
         if (out_payload_len != nullptr)
@@ -1258,18 +1277,21 @@ void AcpiInit(uptr multiboot_info_phys)
     // we already hold, or its formatting could re-page-fault). A
     // clean boot adds ~13 short lines; a fault loop pins the last
     // line printed to the failing step.
-    arch::SerialWrite("[acpi] step=enter\n");
+    TraceStep("[acpi] step=enter\n");
 
-    arch::SerialWrite("[acpi] step=find-rsdp\n");
+    TraceStep("[acpi] step=find-rsdp\n");
     usize rsdp_payload_len = 0;
     const Rsdp* rsdp = FindRsdpInMultiboot(multiboot_info_phys, &rsdp_payload_len);
     if (rsdp == nullptr)
     {
         PanicAcpi("no ACPI RSDP tag in Multiboot2 info");
     }
-    arch::SerialWrite("[acpi] step=rsdp-found rev=");
-    SerialWriteHex(rsdp->revision);
-    arch::SerialWrite("\n");
+    if (core::SerialTraceEnabled())
+    {
+        arch::SerialWrite("[acpi] step=rsdp-found rev=");
+        SerialWriteHex(rsdp->revision);
+        arch::SerialWrite("\n");
+    }
     // Delegate signature + checksum validation to the Rust walker
     // (`duetos_acpi_parse_rsdp`) after bounding `raw_len` strictly to the
     // verified Multiboot2 ACPI tag payload length.
@@ -1286,26 +1308,26 @@ void AcpiInit(uptr multiboot_info_phys)
             PanicAcpi("RSDP failed Rust signature/checksum validation");
         }
     }
-    arch::SerialWrite("[acpi] step=rsdp-validated\n");
+    TraceStep("[acpi] step=rsdp-validated\n");
 
     g_rsdp = rsdp;
 
     AcpiDiagDumpTables(*rsdp);
-    arch::SerialWrite("[acpi] step=diag-dumped\n");
+    TraceStep("[acpi] step=diag-dumped\n");
 
     const SdtHeader* madt_hdr = FindTable(*rsdp, "APIC");
     if (madt_hdr == nullptr)
     {
         PanicAcpi("MADT (APIC signature) not found in RSDT/XSDT");
     }
-    arch::SerialWrite("[acpi] step=madt-found\n");
+    TraceStep("[acpi] step=madt-found\n");
     if (!ChecksumOk(madt_hdr, madt_hdr->length))
     {
         PanicAcpi("MADT checksum failed");
     }
-    arch::SerialWrite("[acpi] step=madt-checksummed\n");
+    TraceStep("[acpi] step=madt-checksummed\n");
     ParseMadt(*reinterpret_cast<const Madt*>(madt_hdr));
-    arch::SerialWrite("[acpi] step=madt-parsed\n");
+    TraceStep("[acpi] step=madt-parsed\n");
 
     // FADT is optional — a missing one leaves reset unsupported and
     // the SCI vector at the ACPI default (9). Every PC firmware we
@@ -1319,7 +1341,7 @@ void AcpiInit(uptr multiboot_info_phys)
     // "absent" is consistent with the optional-FADT contract above
     // — the reset register and SCI overrides simply stay at their
     // ACPI defaults, same as if no FADT at all were published.
-    arch::SerialWrite("[acpi] step=find-fadt\n");
+    TraceStep("[acpi] step=find-fadt\n");
     const SdtHeader* fadt_hdr = FindTable(*rsdp, "FACP");
     if (fadt_hdr != nullptr)
     {
@@ -1337,12 +1359,12 @@ void AcpiInit(uptr multiboot_info_phys)
             ParseFadt(*reinterpret_cast<const Fadt*>(fadt_hdr));
         }
     }
-    arch::SerialWrite("[acpi] step=fadt-done\n");
+    TraceStep("[acpi] step=fadt-done\n");
 
     // HPET is optional — QEMU q35 provides it, older boards may
     // not. Missing is fine; present-but-malformed panics so we
     // don't silently drift past a firmware bug.
-    arch::SerialWrite("[acpi] step=find-hpet\n");
+    TraceStep("[acpi] step=find-hpet\n");
     const SdtHeader* hpet_hdr = FindTable(*rsdp, "HPET");
     if (hpet_hdr != nullptr)
     {
@@ -1356,7 +1378,7 @@ void AcpiInit(uptr multiboot_info_phys)
         }
         ParseHpet(*reinterpret_cast<const HpetTable*>(hpet_hdr));
     }
-    arch::SerialWrite("[acpi] step=hpet-done\n");
+    TraceStep("[acpi] step=hpet-done\n");
 
     // DSDT was discovered via FADT.dsdt (above). SSDTs are
     // separate XSDT/RSDT entries — walk once more and cache
@@ -1364,14 +1386,14 @@ void AcpiInit(uptr multiboot_info_phys)
     // itself is deferred (see wiki/reference/Roadmap.md, "Battery
     // + ACPI suspend"), but surfacing the addresses at boot lets
     // follow-on slices land without re-walking.
-    arch::SerialWrite("[acpi] step=collect-ssdts\n");
+    TraceStep("[acpi] step=collect-ssdts\n");
     CollectSsdts(*rsdp);
-    arch::SerialWrite("[acpi] step=ssdts-collected\n");
+    TraceStep("[acpi] step=ssdts-collected\n");
 
     // MCFG is optional — QEMU q35 provides it, legacy platforms
     // without PCIe do not. PCI drivers use the cached base to enable
     // ECAM config access; missing means "fall back to port IO."
-    arch::SerialWrite("[acpi] step=find-mcfg\n");
+    TraceStep("[acpi] step=find-mcfg\n");
     const SdtHeader* mcfg_hdr = FindTable(*rsdp, "MCFG");
     if (mcfg_hdr != nullptr)
     {
@@ -1385,28 +1407,28 @@ void AcpiInit(uptr multiboot_info_phys)
         }
         ParseMcfg(*reinterpret_cast<const McfgTable*>(mcfg_hdr));
     }
-    arch::SerialWrite("[acpi] step=mcfg-done\n");
+    TraceStep("[acpi] step=mcfg-done\n");
 
     // SRAT — optional. UMA-only firmware may omit it entirely; the
     // parser treats null + bad-checksum tables as "absent" without
     // panicking. Consumed by `cpu/topology.cpp` to assign cluster
     // IDs in the scheduler. ParseSrat doesn't reach into our file-
     // local types — it's a flat byte-walk in `acpi/srat.cpp`.
-    arch::SerialWrite("[acpi] step=find-srat\n");
+    TraceStep("[acpi] step=find-srat\n");
     const SdtHeader* srat_hdr = FindTable(*rsdp, "SRAT");
-    arch::SerialWrite("[acpi] step=srat-init\n");
+    TraceStep("[acpi] step=srat-init\n");
     srat::SratInit(srat_hdr);
-    arch::SerialWrite("[acpi] step=srat-done\n");
+    TraceStep("[acpi] step=srat-done\n");
 
     // SLIT — optional System Locality Distance Information Table.
     // Provides an N×N matrix of relative NUMA memory-access distances
     // consumed by `cpu/topology.cpp` and the scheduler's active load
     // balancer. Absence or corruption falls back cleanly to 10/20.
-    arch::SerialWrite("[acpi] step=find-slit\n");
+    TraceStep("[acpi] step=find-slit\n");
     const SdtHeader* slit_hdr = FindTable(*rsdp, "SLIT");
-    arch::SerialWrite("[acpi] step=slit-init\n");
+    TraceStep("[acpi] step=slit-init\n");
     slit::SlitInit(slit_hdr);
-    arch::SerialWrite("[acpi] step=slit-done\n");
+    TraceStep("[acpi] step=slit-done\n");
 
     // ECDT — optional Embedded Controller Boot Resources Table.
     // Validated by the Rust decoder; malformed tables log a warning

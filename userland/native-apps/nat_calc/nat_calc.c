@@ -124,29 +124,15 @@ static int eval_one(const char* expr, long expected)
         s.error = 1;
     if (s.error)
     {
-        puts_str("[nat-calc] ERR  expr='");
-        puts_str(expr);
-        puts_str("' code=");
-        print_int(s.error);
-        puts_char('\n');
+        print_fmt("[nat-calc] ERR  expr='%s' code=%d\n", expr, s.error);
         return 1;
     }
     if (got != expected)
     {
-        puts_str("[nat-calc] FAIL expr='");
-        puts_str(expr);
-        puts_str("' got=");
-        print_int(got);
-        puts_str(" expected=");
-        print_int(expected);
-        puts_char('\n');
+        print_fmt("[nat-calc] FAIL expr='%s' got=%ld expected=%ld\n", expr, got, expected);
         return 1;
     }
-    puts_str("[nat-calc] OK   expr='");
-    puts_str(expr);
-    puts_str("' = ");
-    print_int(got);
-    puts_char('\n');
+    print_fmt("[nat-calc] OK   expr='%s' = %ld\n", expr, got);
     return 0;
 }
 
@@ -168,8 +154,6 @@ int main(void)
         println("[nat-calc] all eval cases passed");
         return 0xCA1C;
     }
-    puts_str("[nat-calc] ");
-    print_int(failures);
-    println(" eval case(s) FAILED");
+    print_fmt("[nat-calc] %d eval case(s) FAILED\n", failures);
     return 0xBAD;
 }

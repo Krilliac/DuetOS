@@ -542,17 +542,21 @@ const char* FindingName(u32 code)
 void LogReport(const ImageDescriptor& desc, const Report& r)
 {
     using arch::SerialWrite;
-    SerialWrite("[guard] ");
-    SerialWrite(VerdictName(r.verdict));
-    SerialWrite(" kind=");
-    SerialWrite(KindName(desc.kind));
-    SerialWrite(" name=\"");
-    SerialWrite(desc.name);
-    SerialWrite("\" findings=");
-    arch::SerialWriteHex(r.finding_count);
-    SerialWrite("\n");
+    {
+        arch::SerialLineGuard line;
+        SerialWrite("[guard] ");
+        SerialWrite(VerdictName(r.verdict));
+        SerialWrite(" kind=");
+        SerialWrite(KindName(desc.kind));
+        SerialWrite(" name=\"");
+        SerialWrite(desc.name);
+        SerialWrite("\" findings=");
+        arch::SerialWriteHex(r.finding_count);
+        SerialWrite("\n");
+    }
     for (u32 i = 0; i < r.finding_count; ++i)
     {
+        arch::SerialLineGuard line;
         SerialWrite("[guard]   - ");
         SerialWrite(FindingName(r.findings[i].code));
         SerialWrite(": ");

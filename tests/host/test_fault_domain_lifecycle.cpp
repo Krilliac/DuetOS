@@ -441,6 +441,10 @@ const char* ErrorCodeName(ErrorCode)
     return "err";
 }
 void Log(LogLevel, const char*, const char*, const char*, u32) {}
+LogLevel GetLogThreshold()
+{
+    return LogLevel::Warn;
+}
 void LogWithValue(LogLevel, const char*, const char*, u64, const char*, u32) {}
 void LogWithString(LogLevel, const char*, const char*, const char*, const char*, const char*, u32) {}
 [[noreturn]] void Panic(const char*, const char*)

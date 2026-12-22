@@ -123,31 +123,52 @@ size_t print_hex(unsigned long v, unsigned width)
     return rc > 0 ? (size_t)rc : 0;
 }
 
-/* Tiny printf — see header for the supported specifier subset.
- * Walks the format string char-by-char, batches plain ASCII into
- * a single write() per literal run, then handles each `%X`
- * directive separately. */
+/* print_fmt collects its output here and hands it to write() once, so a
+ * line from one program is not split by another's. Output longer than the
+ * buffer goes out in buffer-sized pieces. */
+typedef struct
+{
+    char data[256];
+    size_t len;
+    size_t total; /* bytes write() accepted */
+} FmtOut;
+
+static void fmt_flush(FmtOut* out)
+{
+    if (out->len == 0)
+        return;
+    const ssize_t rc = write(STDOUT_FILENO, out->data, out->len);
+    if (rc > 0)
+        out->total += (size_t)rc;
+    out->len = 0;
+}
+
+static void fmt_put(FmtOut* out, const char* s, size_t n)
+{
+    for (size_t i = 0; i < n; ++i)
+    {
+        if (out->len == sizeof(out->data))
+            fmt_flush(out);
+        out->data[out->len++] = s[i];
+    }
+}
+
+/* Tiny printf — see header for the supported specifier subset. */
 size_t print_fmt(const char* fmt, ...)
 {
     if (fmt == NULL)
         return 0;
     va_list ap;
     va_start(ap, fmt);
-    size_t total = 0;
-    const char* run = fmt;
-    while (*fmt != '\0')
+    FmtOut out;
+    out.len = 0;
+    out.total = 0;
+    for (; *fmt != '\0'; ++fmt)
     {
         if (*fmt != '%')
         {
-            ++fmt;
+            fmt_put(&out, fmt, 1);
             continue;
-        }
-        /* Flush the literal run before the '%'. */
-        if (fmt > run)
-        {
-            const ssize_t rc = write(STDOUT_FILENO, run, (size_t)(fmt - run));
-            if (rc > 0)
-                total += (size_t)rc;
         }
         ++fmt; /* past '%' */
         int is_long = 0;
@@ -156,77 +177,63 @@ size_t print_fmt(const char* fmt, ...)
             is_long = 1;
             ++fmt;
         }
+        char buf[24];
         switch (*fmt)
         {
         case 's':
         {
             const char* s = va_arg(ap, const char*);
-            total += puts_str(s != NULL ? s : "(null)");
+            if (s == NULL)
+                s = "(null)";
+            fmt_put(&out, s, strlen(s));
             break;
         }
         case 'c':
         {
-            const int c = va_arg(ap, int);
-            total += puts_char((char)c);
+            buf[0] = (char)va_arg(ap, int);
+            fmt_put(&out, buf, 1);
             break;
         }
         case 'd':
         {
             const long v = is_long ? va_arg(ap, long) : (long)va_arg(ap, int);
-            total += print_int(v);
+            fmt_put(&out, buf, format_decimal(v, buf));
             break;
         }
         case 'u':
         {
-            char buf[24];
             const unsigned long u = is_long ? va_arg(ap, unsigned long) : (unsigned long)va_arg(ap, unsigned);
-            const size_t w = format_unsigned_decimal(u, buf);
-            const ssize_t rc = write(STDOUT_FILENO, buf, w);
-            if (rc > 0)
-                total += (size_t)rc;
+            fmt_put(&out, buf, format_unsigned_decimal(u, buf));
             break;
         }
         case 'x':
         {
             const unsigned long v = is_long ? va_arg(ap, unsigned long) : (unsigned long)va_arg(ap, unsigned);
-            char buf[24];
-            const size_t w = format_hex(v, 0, /*prefix=*/0, buf);
-            const ssize_t rc = write(STDOUT_FILENO, buf, w);
-            if (rc > 0)
-                total += (size_t)rc;
+            fmt_put(&out, buf, format_hex(v, 0, /*prefix=*/0, buf));
             break;
         }
         case 'p':
         {
             void* p = va_arg(ap, void*);
-            char buf[24];
-            const size_t w = format_hex((unsigned long)p, 16, /*prefix=*/1, buf);
-            const ssize_t rc = write(STDOUT_FILENO, buf, w);
-            if (rc > 0)
-                total += (size_t)rc;
+            fmt_put(&out, buf, format_hex((unsigned long)p, 16, /*prefix=*/1, buf));
             break;
         }
         case '%':
         {
-            total += puts_char('%');
+            fmt_put(&out, "%", 1);
             break;
         }
         default:
             /* Echo the unrecognised directive verbatim so
              * mistakes are visible. */
-            total += puts_char('%');
-            total += puts_char(*fmt);
+            fmt_put(&out, "%", 1);
+            fmt_put(&out, fmt, *fmt != '\0' ? 1 : 0);
             break;
         }
-        ++fmt;
-        run = fmt;
+        if (*fmt == '\0')
+            break;
     }
-    if (fmt > run)
-    {
-        const ssize_t rc = write(STDOUT_FILENO, run, (size_t)(fmt - run));
-        if (rc > 0)
-            total += (size_t)rc;
-    }
+    fmt_flush(&out);
     va_end(ap);
-    return total;
+    return out.total;
 }

@@ -134,9 +134,9 @@ inline constexpr u32 kRandomJitterMaxSamples = 2u * kRandomJitterRequiredSamples
 
 /// Collect TSC-jitter entropy and, if every sample passed the RCT/APT
 /// health tests and enough were non-stuck, credit 32 conditioned bytes via
-/// RandomMix. No-op (false) when the pool is already seeded or a previous
-/// call already ran this boot. Returns true iff the pool is seeded after the
-/// credit. Boot task only: spins for a few milliseconds.
+/// RandomMix. No-op (false) when the pool is already seeded or two runs have
+/// already been refused this boot (one retry). Returns true iff the pool is
+/// seeded after the credit. Boot task only: spins for a few milliseconds.
 bool RandomCollectJitter();
 
 // -------------------------------------------------------------------

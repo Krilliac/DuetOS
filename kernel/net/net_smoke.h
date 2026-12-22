@@ -31,9 +31,9 @@ namespace duetos::net
 /// call is a no-op. Safe to call before IPv4 configuration completes; the task
 /// internally waits up to 5 seconds for a gateway-capable DHCP/static route.
 ///
-/// `force_on_emulator` overrides the IsEmulator gate. Used to opt
-/// in to the live www.google.com probe under QEMU SLIRP (which does
-/// support DHCP+DNS+TCP egress when invoked deliberately).
-void NetSmokeTestStart(bool force_on_emulator = false);
+/// `force` is `netsmoke=force` on the cmdline and runs the probe on any
+/// boot (QEMU SLIRP supports DHCP+DNS+TCP egress). Without it only a test
+/// build on bare metal runs it: see core::BootNetSmokeEnabled.
+void NetSmokeTestStart(bool force = false);
 
 } // namespace duetos::net

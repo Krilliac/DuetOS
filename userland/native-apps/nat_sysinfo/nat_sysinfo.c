@@ -141,30 +141,11 @@ static void print_clock(void)
         println("[nat-sysinfo] time: SYS_GETTIME_ST failed");
         return;
     }
-    /* ISO 8601 ish — manual format so we don't need printf
-     * width specifiers (the v0 print_fmt subset doesn't cover
-     * zero-padded widths). */
-    print_fmt("[nat-sysinfo] time   %u-", (unsigned)st.year);
-    if (st.month < 10)
-        puts_char('0');
-    print_int(st.month);
-    puts_char('-');
-    if (st.day < 10)
-        puts_char('0');
-    print_int(st.day);
-    puts_char('T');
-    if (st.hour < 10)
-        puts_char('0');
-    print_int(st.hour);
-    puts_char(':');
-    if (st.minute < 10)
-        puts_char('0');
-    print_int(st.minute);
-    puts_char(':');
-    if (st.second < 10)
-        puts_char('0');
-    print_int(st.second);
-    puts_str("Z\n");
+    /* ISO 8601 ish. print_fmt has no zero-padded widths, so the padding is
+     * passed as a string; one call keeps the line whole. */
+    print_fmt("[nat-sysinfo] time   %u-%s%u-%s%uT%s%u:%s%u:%s%uZ\n", (unsigned)st.year, st.month < 10 ? "0" : "",
+              (unsigned)st.month, st.day < 10 ? "0" : "", (unsigned)st.day, st.hour < 10 ? "0" : "", (unsigned)st.hour,
+              st.minute < 10 ? "0" : "", (unsigned)st.minute, st.second < 10 ? "0" : "", (unsigned)st.second);
 }
 
 int main(void)

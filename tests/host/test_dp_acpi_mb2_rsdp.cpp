@@ -43,6 +43,14 @@ namespace duetos::arch
 void SerialWrite(const char*) {}
 } // namespace duetos::arch
 
+namespace duetos::core
+{
+bool SerialTraceEnabled()
+{
+    return false;
+}
+} // namespace duetos::core
+
 namespace duetos::mm
 {
 const void* MultibootInfoSnapshot()
