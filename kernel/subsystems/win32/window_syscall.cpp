@@ -54,6 +54,7 @@
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/gui_send_service.h"
 #include "drivers/video/menu.h"
+#include "drivers/video/menu_layout.h"
 #include "drivers/video/theme.h"
 #include "drivers/video/widget.h"
 #include "mm/address_space.h"
@@ -3063,14 +3064,11 @@ constexpr u32 kTpFlagRightAlign = 0x0008;  // matches Win32 TPM_RIGHTALIGN
 constexpr u32 kTpFlagVCenterAlign = 0x0010; // matches Win32 TPM_VCENTERALIGN
 constexpr u32 kTpFlagBottomAlign = 0x0020;  // matches Win32 TPM_BOTTOMALIGN
 
-// Menu primitive geometry mirrors `kernel/drivers/video/menu.cpp` —
-// 240 px fixed width, 22 px per row, +4 px for the 2-px border on
-// top and bottom. Aligning the menu against (x, y) needs these
-// before we open, since the menu primitive itself only takes a
-// top-left anchor.
-constexpr u32 kMenuWidth = 240;
-constexpr u32 kMenuRowHeight = 22;
-constexpr u32 kMenuVPadding = 4;
+// The menu primitive only takes a top-left anchor, so aligning the popup
+// against (x, y) needs its size before it opens. That size comes from
+// `kernel/drivers/video/menu_layout.h` (kMenuPanelWidth, MenuPanelHeightFor),
+// the same helpers the menu paints and hit-tests with: a private copy of the
+// row height here went stale when the rows grew.
 
 // Wire format the userland TrackPopupMenu thunk packs onto the
 // caller's stack and passes via rdi. Fixed-size to keep the
@@ -3386,13 +3384,13 @@ void DoWinTrackPopup(arch::TrapFrame* frame)
     //   TPM_BOTTOMALIGN  → menu bottom edge at screen_y (shift up by h)
     // Anchor math uses the root panel's height — submenus open
     // adjacent to their parent rows and don't grow the root.
-    const u32 menu_h = req.root_count * kMenuRowHeight + kMenuVPadding;
+    const u32 menu_h = MenuPanelHeightFor(g_tp_items, req.root_count);
     i64 ax = static_cast<i64>(req.screen_x);
     i64 ay = static_cast<i64>(req.screen_y);
     if ((req.flags & kTpFlagCenterAlign) != 0)
-        ax -= static_cast<i64>(kMenuWidth / 2);
+        ax -= static_cast<i64>(kMenuPanelWidth / 2);
     else if ((req.flags & kTpFlagRightAlign) != 0)
-        ax -= static_cast<i64>(kMenuWidth);
+        ax -= static_cast<i64>(kMenuPanelWidth);
     if ((req.flags & kTpFlagVCenterAlign) != 0)
         ay -= static_cast<i64>(menu_h / 2);
     else if ((req.flags & kTpFlagBottomAlign) != 0)
