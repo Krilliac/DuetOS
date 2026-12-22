@@ -98,7 +98,9 @@ and [Duet Theme Spec](../specifications/Duet-Theme-Spec.md).
 in the kernel shell) hot-swaps every chrome colour. `theme <name>` with
 the current theme's name publishes and repaints it again. A theme saved in
 `SESSION.CFG` wins over the cmdline: `SessionRestoreApply` reads it after
-the desktop was built with the boot theme and publishes it when it differs.
+the desktop was built with the boot theme and, when it differs, publishes
+it and composes one frame in the same lock hold. The boot theme's desktop
+is on screen by then, and the publish alone repaints only the pointer.
 
 ## Mouse Wheel
 

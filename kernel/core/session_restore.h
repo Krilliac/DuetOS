@@ -63,7 +63,8 @@ namespace duetos::core
 /// for each role — otherwise WindowMoveTo silently no-ops on
 /// invalid handles. Idempotent — calling twice applies the same
 /// state twice. When the payload changes the theme, the new palette is
-/// published (ThemeApplyToAll) under CompositorLock: call without that lock.
+/// published (ThemeApplyToAll) and one frame is composed, both under
+/// CompositorLock: call without that lock.
 void SessionRestoreApply();
 
 /// Snapshot the current theme + every registered role-window's
