@@ -1285,6 +1285,120 @@ void TestOle32HGlobalContentIsNotAHeader()
     ole_sys_heap_free(canary);
 }
 
+// An existing document is never replaced or changed unless the mode asks for it.
+void TestOle32DocfileModes()
+{
+    using namespace host_ole32;
+    const uint32_t kAccessDenied = 0x80030005u;
+    const uint32_t kFileNotFound = 0x80030002u;
+    const uint32_t kExists = 0x80030050u;
+    const uint32_t kBadName = 0x800300FCu;
+
+    auto path = ToUtf16("/tmp/Abc.ole");
+    auto a = ToUtf16("A");
+    auto b = ToUtf16("B");
+    ULONG n = 0;
+
+    void* raw = nullptr;
+    EXPECT_EQ(StgCreateDocfile(path.data(), 0x12u, 0, &raw), S_OK); // no file yet
+    auto* stg = static_cast<OleStorageObj*>(raw);
+    void* sraw = nullptr;
+    EXPECT_EQ(stg->lpVtbl->CreateStream(stg, a.data(), 0x12u, 0, 0, &sraw), S_OK);
+    auto* sm = static_cast<OleStreamObj*>(sraw);
+    EXPECT_EQ(sm->lpVtbl->Write(sm, "keep me", 8u, &n), S_OK);
+    sm->lpVtbl->Release(sm);
+    stg->lpVtbl->Release(stg); // direct mode saves on the last release
+    const std::vector<uint8_t> original = g_mock_vfs["/tmp/Abc.ole"];
+    EXPECT_TRUE(!original.empty());
+
+    // Default creation mode is STGM_FAILIFTHERE.
+    raw = nullptr;
+    EXPECT_EQ(StgCreateDocfile(path.data(), 0x12u, 0, &raw), kExists);
+    EXPECT_TRUE(raw == nullptr);
+    if (raw)
+        static_cast<OleStorageObj*>(raw)->lpVtbl->Release(static_cast<OleStorageObj*>(raw));
+    EXPECT_TRUE(g_mock_vfs["/tmp/Abc.ole"] == original);
+    g_mock_vfs["/tmp/Abc.ole"] = original;
+
+    // STGM_CONVERT is not implemented: refused, file untouched.
+    raw = nullptr;
+    EXPECT_TRUE(StgCreateDocfile(path.data(), 0x20012u, 0, &raw) != S_OK);
+    EXPECT_TRUE(g_mock_vfs["/tmp/Abc.ole"] == original);
+    g_mock_vfs["/tmp/Abc.ole"] = original;
+
+    // Transacted: released without Commit, nothing is written.
+    raw = nullptr;
+    EXPECT_EQ(StgOpenStorage(path.data(), nullptr, 0x10012u, nullptr, 0, &raw), S_OK);
+    stg = static_cast<OleStorageObj*>(raw);
+    sraw = nullptr;
+    EXPECT_EQ(stg->lpVtbl->CreateStream(stg, b.data(), 0x12u, 0, 0, &sraw), S_OK);
+    static_cast<OleStreamObj*>(sraw)->lpVtbl->Release(static_cast<OleStreamObj*>(sraw));
+    stg->lpVtbl->Release(stg);
+    EXPECT_TRUE(g_mock_vfs["/tmp/Abc.ole"] == original);
+    g_mock_vfs["/tmp/Abc.ole"] = original;
+
+    // Transacted Revert goes back to the committed image.
+    raw = nullptr;
+    EXPECT_EQ(StgOpenStorage(path.data(), nullptr, 0x10012u, nullptr, 0, &raw), S_OK);
+    stg = static_cast<OleStorageObj*>(raw);
+    sraw = nullptr;
+    EXPECT_EQ(stg->lpVtbl->CreateStream(stg, b.data(), 0x12u, 0, 0, &sraw), S_OK);
+    static_cast<OleStreamObj*>(sraw)->lpVtbl->Release(static_cast<OleStreamObj*>(sraw));
+    EXPECT_EQ(stg->lpVtbl->Revert(stg), S_OK);
+    sraw = nullptr;
+    EXPECT_EQ(stg->lpVtbl->OpenStream(stg, b.data(), nullptr, 0x10u, 0, &sraw), kFileNotFound);
+    if (sraw)
+        static_cast<OleStreamObj*>(sraw)->lpVtbl->Release(static_cast<OleStreamObj*>(sraw));
+    sraw = nullptr;
+    EXPECT_EQ(stg->lpVtbl->OpenStream(stg, a.data(), nullptr, 0x10u, 0, &sraw), S_OK);
+    static_cast<OleStreamObj*>(sraw)->lpVtbl->Release(static_cast<OleStreamObj*>(sraw));
+    stg->lpVtbl->Release(stg);
+    EXPECT_TRUE(g_mock_vfs["/tmp/Abc.ole"] == original);
+    g_mock_vfs["/tmp/Abc.ole"] = original;
+
+    // STGM_READ: every modification is refused and nothing is written.
+    raw = nullptr;
+    EXPECT_EQ(StgOpenStorage(path.data(), nullptr, 0x10u, nullptr, 0, &raw), S_OK);
+    stg = static_cast<OleStorageObj*>(raw);
+    sraw = nullptr;
+    EXPECT_EQ(stg->lpVtbl->OpenStream(stg, a.data(), nullptr, 0x10u, 0, &sraw), S_OK);
+    sm = static_cast<OleStreamObj*>(sraw);
+    EXPECT_EQ(sm->lpVtbl->Write(sm, "x", 1u, &n), kAccessDenied);
+    EXPECT_EQ(sm->lpVtbl->SetSize(sm, 0u), kAccessDenied);
+    sm->lpVtbl->Release(sm);
+    const struct Guid clsid = {1u, 2u, 3u, {4, 5, 6, 7, 8, 9, 10, 11}};
+    void* child = nullptr;
+    EXPECT_EQ(stg->lpVtbl->CreateStream(stg, b.data(), 0x12u, 0, 0, &child), kAccessDenied);
+    EXPECT_EQ(stg->lpVtbl->CreateStorage(stg, b.data(), 0x12u, 0, 0, &child), kAccessDenied);
+    EXPECT_EQ(stg->lpVtbl->RenameElement(stg, a.data(), b.data()), kAccessDenied);
+    EXPECT_EQ(stg->lpVtbl->DestroyElement(stg, a.data()), kAccessDenied);
+    EXPECT_EQ(stg->lpVtbl->SetClass(stg, &clsid), kAccessDenied);
+    EXPECT_EQ(stg->lpVtbl->Commit(stg, 0u), kAccessDenied);
+    stg->lpVtbl->Release(stg);
+    EXPECT_TRUE(g_mock_vfs["/tmp/Abc.ole"] == original);
+    g_mock_vfs["/tmp/Abc.ole"] = original;
+
+    // U+0141 masked to 7 bits is 'A': it must not reach that file. Nor may a cut name.
+    auto alias = ToUtf16("/tmp/?bc.ole");
+    alias[5] = 0x0141;
+    raw = nullptr;
+    EXPECT_EQ(StgCreateDocfile(alias.data(), 0x1012u, 0, &raw), kBadName);
+    if (raw)
+        static_cast<OleStorageObj*>(raw)->lpVtbl->Release(static_cast<OleStorageObj*>(raw));
+    EXPECT_TRUE(g_mock_vfs["/tmp/Abc.ole"] == original);
+    raw = nullptr;
+    EXPECT_EQ(StgOpenStorage(alias.data(), nullptr, 0x10u, nullptr, 0, &raw), kBadName);
+    if (raw)
+        static_cast<OleStorageObj*>(raw)->lpVtbl->Release(static_cast<OleStorageObj*>(raw));
+    auto longname = ToUtf16(("/tmp/" + std::string(300u, 'n')).c_str());
+    const size_t files_before = g_mock_vfs.size();
+    raw = nullptr;
+    EXPECT_EQ(StgCreateDocfile(longname.data(), 0x1012u, 0, &raw), kBadName);
+    if (raw)
+        static_cast<OleStorageObj*>(raw)->lpVtbl->Release(static_cast<OleStorageObj*>(raw));
+    EXPECT_EQ(g_mock_vfs.size(), files_before);
+}
+
 // ============================================================================
 // 4. iphlpapi: MIB tables + Longest-Prefix-Match GetBestRoute
 // ============================================================================
@@ -1451,6 +1565,7 @@ int main()
     TestRpcrt4UuidsBindingsAndNdr();
     TestOle32MallocCfbAndMonikers();
     TestOle32HGlobalContentIsNotAHeader();
+    TestOle32DocfileModes();
     TestIphlpapiMibAndRoutes();
     return finish_main("test_win32_advapi_rpc_ole_wave16");
 }
