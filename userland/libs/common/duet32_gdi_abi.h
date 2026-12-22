@@ -56,4 +56,16 @@ static inline unsigned Duet32GdiObjectColour(const void* obj, unsigned tag)
     return v & DUET32_GDI_COLOUR_MASK;
 }
 
+/* What an HBRUSH handed to a fill call asks for. */
+#define DUET32_BRUSH_SOLID 0    /* *value is the colour */
+#define DUET32_BRUSH_NONE 1     /* paint nothing */
+#define DUET32_BRUSH_SYSCOLOR 2 /* *value is a GetSysColor index */
+#define DUET32_BRUSH_FOREIGN 3  /* not a handle of ours; *value is 0 */
+
+static inline int Duet32ResolveFillBrush(const void* brush, unsigned* value)
+{
+    *value = Duet32GdiObjectColour(brush, DUET32_GDI_BRUSH_TAG);
+    return DUET32_BRUSH_SOLID;
+}
+
 #endif /* DUETOS_COMMON_DUET32_GDI_ABI_H */
