@@ -68,7 +68,10 @@ header). Required settings:
 - **Display:** `svga.present = "TRUE"` (the generator writes it) gives
   the SVGA II adapter; the log shows `[svga2] online mode=...` and
   Settings -> Display can switch resolution. The driver is live-tested
-  under QEMU `-vga vmware` only, not yet inside a VMware product
+  under QEMU `-vga vmware` only, not yet inside a VMware product. The
+  driver takes over the framebuffer the firmware set up; with firmware
+  that has none for this adapter (Debian's OVMF under QEMU) DuetOS stays
+  on the serial console
 
 ### VirtualBox
 

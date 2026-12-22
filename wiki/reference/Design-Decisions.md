@@ -19220,7 +19220,7 @@ Rejected:
 
 Rejected:
 - Screen objects and guest memory regions: QEMU does not have them, and the framebuffer path would still be needed.
-- Blanking with `SVGA_REG_ENABLE = 0` alone: the VGA half then shows video memory as garbage. It is blanked through the attribute controller first.
+- Blanking with `SVGA_REG_ENABLE = 0` alone: the VGA half then shows video memory as garbage. Its palette is set to black first; the attribute controller's blank bit is not enough, because QEMU repaints for it only sometimes.
 - Blanking by painting the framebuffer black: composes keep drawing into it, and a host window that is redrawn shows them.
 - Changing resolution at bring-up: `GpuInit` runs without the compositor lock, and the compose buffers have the firmware mode's size.
 - A hardware pointer in this driver alone: it needs the backend hook the virtio-gpu cursor queue also needs, and QEMU cannot test it.

@@ -356,10 +356,10 @@ Device Developer Kit.
   limited by the device's maximum size and its video memory; a refused
   mode puts the previous one back.
 - **DPMS.** Off clears `SVGA_REG_ENABLE`, which hands the screen to the
-  adapter's VGA half; that half is blanked first through the VGA attribute
-  controller, or it would decode the desktop's pixels as VGA memory. On
-  programs the mode again and sends the whole screen. `display_power.cpp`
-  leaves QEMU's Bochs VBE ports on this adapter alone.
+  adapter's VGA half; that half's palette is set to black first, or it
+  would decode the desktop's pixels as VGA memory. On programs the mode
+  again and sends the whole screen. QEMU's adapter answers the Bochs VBE
+  ports too, for its VGA half, and `display_power.cpp` drives both.
 - **After a mode write** QEMU drops the updates it read before its first
   refresh. The driver sends the whole screen once more when the host has
   refreshed, from the next present or from `Svga2Poll` on the ui-ticker.
