@@ -109,6 +109,8 @@ __declspec(dllexport) BOOL VirtualProtect(void* lpAddress, SIZE_T dwSize, DWORD 
  * side), bytes in the pipe, bytes copied to buf}. The copied bytes stay in the
  * pipe. 0 on success, negative for a dead handle. */
 long long kernel32_pipe_state(HANDLE h, void* buf, DWORD cap, unsigned int out[4]);
+/* A SYS_WIN32_EXT_OP with two arguments (kernel32_io.c). */
+long long kernel32_pipe_ext_op(unsigned long long op, unsigned long long a, unsigned long long b);
 int kernel32_path_has_dotdot(const char* s);
 int kernel32_make_disk0_fallback(const char* path, int path_len, char* out, int out_cap);
 int kernel32_collapse_dot_segments(char* path);

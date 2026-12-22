@@ -374,6 +374,30 @@ long long kernel32_pipe_state(void* h, void* buf, unsigned int cap, unsigned int
     return 0;
 }
 
+/* A named pipe as the kernel reports it: 0 a client can connect, 1 another
+ * client is there, -1 no such name. It gets free after g_np_busy_polls. */
+static long long g_np_state = -1;
+static int g_np_busy_polls = 0;
+static int g_np_polls = 0;
+static long long k32_io_sys_named_pipe_open(const char* name, int name_len)
+{
+    (void)name;
+    (void)name_len;
+    return g_np_state == 0 ? 0x1100 : g_np_state == 1 ? -2 : -1;
+}
+long long kernel32_pipe_ext_op(unsigned long long op, unsigned long long a, unsigned long long b);
+long long kernel32_pipe_ext_op(unsigned long long op, unsigned long long a, unsigned long long b)
+{
+    (void)a;
+    (void)b;
+    if (op != 17u) /* kWin32ExtNamedPipeListed */
+        return -1;
+    ++g_np_polls;
+    if (g_np_state == 1 && g_np_busy_polls > 0 && --g_np_busy_polls == 0)
+        g_np_state = 0;
+    return g_np_state;
+}
+
 #define __declspec(x)
 #define __stdcall
 #define asm __asm__

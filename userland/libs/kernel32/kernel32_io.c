@@ -165,6 +165,28 @@ long long kernel32_pipe_state(HANDLE h, void* buf, DWORD cap, unsigned int out[4
                      : "memory");
     return rv;
 }
+
+/* See kernel32_internal.h. */
+long long kernel32_pipe_ext_op(unsigned long long op, unsigned long long a, unsigned long long b)
+{
+    long long rv;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)240) /* SYS_WIN32_EXT_OP */, "D"((long long)op), "S"((long long)a),
+                       "d"((long long)b)
+                     : "memory");
+    return rv;
+}
+
+static long long k32_io_sys_named_pipe_open(const char* name, int name_len)
+{
+    long long rv;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)203) /* SYS_NAMED_PIPE_OPEN */, "D"((long long)name), "S"((long long)name_len)
+                     : "memory");
+    return rv;
+}
 #endif /* !DUETOS_K32_IO_HOST_TEST */
 
 static BOOL kernel32_is_live_file_handle(HANDLE handle)
@@ -2680,17 +2702,6 @@ __declspec(dllexport) BOOL CreatePipe(HANDLE* rd, HANDLE* wr, void* sa, DWORD sz
  * no overlapped-wait surface). WaitNamedPipe asks once whether a
  * server has the name open. */
 
-/* SYS_WIN32_EXT_OP (240) with two arguments; 0 on success. */
-static long long kernel32_pipe_ext_op(unsigned long long op, unsigned long long a, unsigned long long b)
-{
-    long long rv;
-    __asm__ volatile("int $0x80"
-                     : "=a"(rv)
-                     : "a"((long long)240), "D"((long long)op), "S"((long long)a), "d"((long long)b)
-                     : "memory");
-    return rv;
-}
-
 #define DUETOS_PIPE_ACCESS_INBOUND 0x00000001UL
 #define DUETOS_PIPE_ACCESS_OUTBOUND 0x00000002UL
 #define DUETOS_PIPE_ACCESS_DUPLEX 0x00000003UL
@@ -3902,13 +3913,7 @@ static HANDLE win32_create_file_normalized(const char* path, int path_len, DWORD
     {
         const char* name = path + 9;
         const int name_len = path_len - 9;
-        long long rv_pipe;
-        __asm__ volatile("int $0x80"
-                         : "=a"(rv_pipe)
-                         : "a"((long long)203), /* SYS_NAMED_PIPE_OPEN */
-                           "D"((long long)name), "S"((long long)name_len)
-                         : "memory");
-        return (HANDLE)rv_pipe;
+        return (HANDLE)k32_io_sys_named_pipe_open(name, name_len);
     }
 
     char disk_path[300];
