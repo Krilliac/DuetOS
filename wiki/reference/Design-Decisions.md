@@ -18960,3 +18960,14 @@ Rejected:
 - Keeping the H:4 `0x04` prefix inside `hci_rust`: forced `hci.cpp` to duplicate event parsing because `btusb` and `BtUartHciLink` both deliver transport-stripped event buffers.
 - Leaving `BtUartHciLink` without shared PB START+CONT ACL reassembly: fragmented LE L2CAP PDUs (SMP Public Key, GATT Read Blob) over UART would misroute differently from `btusb`.
 - Registering a stubbed `ath9k_htc` `WirelessDevice` whose `Up` op returns `Unsupported`: would advertise a non-functional interface instead of tracking the HTC/WMI slice honestly in the Roadmap.
+
+### One DLL base picker, random scan start (2026-12-21, fx-dll-base)
+
+- **One picker.** Four loops chose a DLL's base; two gave up once 32 rolls in a 1 MiB window had collided, so a runtime `LoadLibrary("shcore.dll")` failed in about 1 process in 23. All loaders now use `core::DllLoadAtFreeBase` (`loader/dll_base_picker.h` + `mm::AddressSpaceUserOccupantEnd`).
+- **The fallback starts at a random slot and wraps**, inside a near window above the preferred base, so a crowded window does not turn every late DLL into a fixed, predictable address.
+
+Rejected:
+- Widening the roll window: it only lowers the failure rate, and any window can fill.
+- First-fit fallback (what the curated preload did): the address is the same in every process.
+- A scan over all of user space from a random start: a 64-bit DLL could land terabytes away, and 32-bit relocations in a low image would truncate.
+- Negative relocation deltas to use the space below the preferred base: `DllLoad` takes an unsigned delta and nothing needs that space.
