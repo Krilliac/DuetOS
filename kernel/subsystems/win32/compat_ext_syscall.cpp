@@ -305,6 +305,8 @@ u32 KlidForLayout(drivers::input::KeyboardLayout layout)
         // Not a shipped Windows layout; MSKLC-style custom KLID over
         // the en-US language id.
         return 0xA0000409u;
+    case KeyboardLayout::ES:
+        return 0x0000040Au; // es-ES
     case KeyboardLayout::US:
     default:
         return 0x00000409u; // en-US

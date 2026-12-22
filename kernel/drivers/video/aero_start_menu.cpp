@@ -11,6 +11,7 @@
 #include "drivers/video/theme.h"
 #include "drivers/video/wallpaper_aurora.h"
 #include "drivers/video/widget.h"
+#include "security/auth.h"
 
 namespace duetos::drivers::video
 {
@@ -182,17 +183,14 @@ void AeroStartMenuRefreshUserApps()
     g_state.RebuildFiltered();
 }
 
-void AeroStartMenuSetUserLabel(const char* label)
-{
-    EnsureInitialized();
-    g_state.SetUserLabel(label);
-}
-
 void AeroStartMenuOpen(u32 anchor_x)
 {
     g_menu_line.Open(input::CurrentDesktopInputSource());
     g_anchor_x = anchor_x;
     AeroStartMenuRefreshUserApps();
+    // The footer shows who is signed in (display only; an empty name keeps
+    // the neutral default). It used to be a fixed string.
+    g_state.SetUserLabel(core::AuthCurrentUserName());
     g_state.Open();
     g_last_layout = CurrentLayout();
 }
@@ -204,6 +202,17 @@ void AeroStartMenuClose()
         return;
     }
     g_state.Close(true);
+    FramebufferDropSnapshot();
+}
+
+void AeroStartMenuResetForLogout()
+{
+    g_menu_line = {};
+    if (!g_initialized)
+    {
+        return; // never opened: nothing of any session is in it
+    }
+    g_state.ResetForLogout();
     FramebufferDropSnapshot();
 }
 
@@ -472,12 +481,18 @@ void AeroStartMenuRedraw()
         FramebufferBlendFill(ft.x + 1u, ft.y + 1u, (ft.w > 2u) ? (ft.w - 2u) : ft.w, (ft.h > 2u) ? (ft.h - 2u) : ft.h,
                              light ? 0x3294A3B8u : 0x38000000u);
 
-        // User avatar circle + `nathan@duet` label.
+        // User avatar circle (the name's initial) + the signed-in name.
         const u32 av_x = ft.x + 12u;
         const u32 av_y = ft.y + ((ft.h > 22u) ? (ft.h - 22u) / 2u : 4u);
         FramebufferFillRoundRect(av_x, av_y, 22u, 22u, 11u, accent_rgb);
-        ChromeTextDraw(ChromeTextRole::Caption, av_x + 7u, av_y + 5u, "N", 0x0007101Fu, accent_rgb,
-                       ChromeTextWeight::Bold);
+        char initial[2] = {g_state.UserLabel()[0], '\0'};
+        if (initial[0] >= 'a' && initial[0] <= 'z')
+        {
+            initial[0] = static_cast<char>(initial[0] - 'a' + 'A');
+        }
+        const u32 initial_w = ChromeTextMeasure(ChromeTextRole::Caption, initial, ChromeTextWeight::Bold);
+        ChromeTextDraw(ChromeTextRole::Caption, av_x + ((22u > initial_w) ? (22u - initial_w) / 2u : 0u), av_y + 5u,
+                       initial, 0x0007101Fu, accent_rgb, ChromeTextWeight::Bold);
         const u32 u_y = ft.y + ((ft.h > 13u) ? (ft.h - 13u) / 2u : 6u);
         const u32 u_max_w = (lay.btn_lock.x > av_x + 36u) ? (lay.btn_lock.x - av_x - 36u) : 80u;
         DrawClippedText(ChromeTextRole::Body, av_x + 30u, u_y, u_max_w, g_state.UserLabel(), text_primary, panel_bg_rgb,

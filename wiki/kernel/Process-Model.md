@@ -19,36 +19,38 @@ context switch remains a single pointer load.
 
 ## Files
 
-- `kernel/core/process.{h,cpp}` — `Process`, `CapSet`, `CapSetEmpty`,
+- `kernel/proc/process.{h,cpp}` — `Process`, `CapSet`, `CapSetEmpty`,
   `CapSetTrusted`, `ProcessCreate / Retain / Release`, `CurrentProcess`,
   `CapName`.
 - `kernel/proc/process.h` — `Process::root` (per-process VFS root).
 - `kernel/sched/sched.{h,cpp}` — `Task::process` pointer,
   `SchedCreateUser(..., core::Process*)`, `TaskProcess(Task*)`.
-- `kernel/syscall/syscall.cpp` — every privileged syscall gates on
-  `CurrentProcess()->caps` before proceeding.
+- `kernel/syscall/syscall.cpp` + `cap_gate.cpp` — every privileged syscall
+  gate checks `ProcessCapsSnapshot()` before proceeding: durable caps plus
+  live leases, masked by the grant ceiling.
 
 ## Lifecycle
 
-1. **Create**: `ProcessCreate(name, caps_template)` allocates the
-   `Process`, attaches a fresh `mm::AddressSpace` (loaded with the
-   higher-half kernel mirror), sets caps, and assigns a pid.
+1. **Create**: `ProcessCreate(name, as, caps, root, user_code_va,
+   user_stack_va, tick_budget, cap_ceiling)` allocates the `Process` around
+   an `mm::AddressSpace` the caller built, sets caps, and assigns a pid.
 2. **Spawn task**: `SchedCreateUser(entry, arg, name, process)` makes
    a ring-3 task whose `Task::process` points back. Multi-threaded
    processes share one `Process` across many `Task`s.
 3. **Refcount**: `ProcessRetain` / `ProcessRelease`. The reaper calls
-   `ProcessRelease` on each task death; the destructor runs when the
-   last reference drops.
-4. **Destroy**: Process destructor transitively releases the
-   `AddressSpace`. AS destructor unmaps every user-half page and
-   returns frames.
+   `ProcessRelease` on each task death.
+4. **Exiting**: at last-task exit, `TeardownProcessRuntimeResources`
+   releases the handle tables, sockets and address space. The AS destructor
+   unmaps every user-half page and returns frames.
+5. **Exited**: the `Process` record stays for waiters and other handle
+   holders until the last reference drops; then `ProcessRelease` frees it.
 
 ### Exit-time reclamation
 
-The destructor is the last chance to reclaim anything the guest holds
-out of a **kernel-wide, fixed-size** pool — a slot leaked there is not
-a per-process leak, it is gone for the rest of the boot. `ProcessRelease`
-therefore drains, in this order:
+Last-task exit is where everything the guest holds out of a
+**kernel-wide, fixed-size** pool is reclaimed — a slot leaked there is not
+a per-process leak, it is gone for the rest of the boot.
+`TeardownProcessRuntimeResources` therefore drains these tables:
 
 | Table | Owns | Released via |
 |-------|------|--------------|
@@ -63,17 +65,14 @@ therefore drains, in this order:
 `win32_reg_handles[]` (borrowed `RegKey*`) and `win32_foreign_threads[]`
 (an immutable TID) own nothing and need no drain.
 
-**`win32_proc_handles[8]` is the exception and is NOT drained here.**
-Each slot holds a `ProcessRetain` on its target, and `Process::refcount`
-is live tasks *plus* handle holders — so the retained reference is
-precisely what keeps the refcount above 0 and makes the destructor
-unreachable. `NtOpenProcess` does not refuse the caller's own pid, so a
-self-handle pins a process forever and a mutual pair forms a cycle. The
-drop therefore runs at **last-task exit**, an earlier event than
-last-reference-drop: the reaper calls
-`core::ProcessDropOwnedProcessHandles` once
-`sched::SchedCountLiveTasksForProcess` reaches 0, and `ProcessRelease`
-also calls it idempotently early in teardown. `win32_proc_handles` uses an
+**`win32_proc_handles[8]`** is not in that table because it is dropped
+first. Each slot holds a `ProcessRetain` on its target, and
+`Process::refcount` is live tasks *plus* handle holders. `NtOpenProcess`
+does not refuse the caller's own pid, so a self-handle would pin a process
+forever and a mutual pair would form a cycle. The drop therefore runs at
+**last-task exit**: `core::ProcessDropOwnedProcessHandles`, once
+`sched::SchedCountLiveTasksForProcess` reaches 0. The teardown also calls
+it idempotently early on. `win32_proc_handles` uses an
 IRQ-safe owner lock: lookups take a target reference before dropping that
 lock, and close/drain detach rows under it before releasing. Owner Jobs
 drain at the last-task boundary, `SpawnEx` installs inherited stdio before
@@ -107,9 +106,9 @@ on success, `0` on any failure, with all partial state unwound through
 `AddressSpaceRelease`):
 
 ```cpp
-u64 SpawnElfFile (const char* name, const u8* elf_bytes, u64 elf_len, ...);  // spawn.h:99
-u64 SpawnElfLinux(const char* name, const u8* elf_bytes, u64 elf_len, ...);  // spawn.h:113
-u64 SpawnPeFile  (const char* name, const u8* pe_bytes,  u64 pe_len,  ...);  // spawn.h:122
+u64 SpawnElfFile (const char* name, const u8* elf_bytes, u64 elf_len, ...);
+u64 SpawnElfLinux(const char* name, const u8* elf_bytes, u64 elf_len, ...);
+u64 SpawnPeFile  (const char* name, const u8* pe_bytes,  u64 pe_len,  ...);
 ```
 
 - **`SpawnElfFile`** loads a native ELF via `ElfLoad` (see
@@ -137,13 +136,20 @@ u64 SpawnPeFile  (const char* name, const u8* pe_bytes,  u64 pe_len,  ...);  // 
 ## Service Manager (init / supervisor)
 
 `kernel/core/service.{h,cpp}` is the kernel-resident init equivalent. It
-owns a single declarative manifest of the userland programs DuetOS
-launches at boot (`usershell`, `hello_native`, `nat_calc`, `nat_sysinfo`,
-`duet-pkg`) — replacing the hand-unrolled `SpawnElfFile` blocks that used
+owns a single declarative manifest of nine userland programs
+(`usershell`, `hello_native`, `nat_calc`, `nat_sysinfo`, `duet-pkg`,
+`netd`, `netd_probe`, `pty_probe`, `duet-term`; `duet-term` is not
+autostarted) — replacing the hand-unrolled `SpawnElfFile` blocks that used
 to live inline in `boot_bringup.cpp`. `ServiceManagerStartAll()` (called
 from boot) spawns every `autostart` entry in manifest order through the
-canonical `core::Spawn*File` API and starts the `svcmon` supervisor task,
-which:
+canonical `core::Spawn*File` API and starts the `svcmon` supervisor task.
+Everything except `usershell` is a test program (the probes and the `netd`
+echo daemon): `core/boot_optins.h` lets only a test build
+(`kBootSelfTests`) start those at boot, so a release boot spawns no probe
+and runs no demo daemon; the authenticated bootstrap activation pass, which
+also carries `netd`, applies the same gate
+(`reason=test-build-only` in its report). `svc start <name>` still starts
+any of them. The supervisor:
 
 - polls liveness via `SchedProcessAlive(pid)` to track each service's
   state (`Running` → `Exited`). This walks the scheduler's *all-tasks*
@@ -157,10 +163,11 @@ which:
   `Failed`).
 
 The `svc` shell command drives the set at runtime (`list` for any user;
-`start`/`stop`/`restart <name>` admin-gated). v0 scope: services run with
-the trusted cap-set (a per-service sandbox profile is a future knob). The
-five boot programs are oneshot (`Never`); **`netd`** — a resident TCP echo
-server on :7777 (`userland/native-apps/netd`, using the native-libc BSD
+`start`/`stop`/`restart <name>` admin-gated). A service the authenticated
+service manifest governs (`netd`) gets capabilities and budgets no wider
+than its row (`ResolveCompatLaunch` in `service.cpp`); the others keep the
+trusted profile. All entries but one are oneshot (`Never`); **`netd`** — a resident TCP echo
+server on 127.0.0.1:7777, loopback only (`userland/native-apps/netd`, using the native-libc BSD
 socket wrappers in `duet/socket.h`) — is the first `Always` entry, so the
 respawn path is exercised by a real resident process as well as by
 `ServiceManagerSelfTest`'s crash-loop-rate-limiter unit test. `netd`
@@ -195,7 +202,8 @@ the blocking/non-blocking accept policy.
 So that a
 crashed daemon can actually re-bind its port on respawn, kernel sockets
 are now owner-stamped and reclaimed on process exit
-(`SocketReleaseByOwner`, called from `ProcessRelease`). **Why
+(`SocketReleaseByOwner`, called from `TeardownProcessRuntimeResources`
+when the last task exits). **Why
 kernel-resident rather than
 a `/sbin/init` ELF:** a userland PID-1 needs ring-3 process-spawns-process
 plumbing that does not exist yet; the supervisor lives where the other
@@ -229,7 +237,8 @@ walls**:
 2. **Capability-gated syscalls** — the locked effective Process
    capability snapshot is checked at every privileged surface.
 3. **VFS namespace jail** — `Process::root` rooted at a per-process
-   subtree. `..` is rejected outright.
+   subtree. The VFS walker rejects `..`; the Linux ABI resolves it
+   inside the root before calling the walker.
 4. **W^X enforcement** — `AddressSpaceMapUserPage` panics on
    write+execute combinations. `kPageGlobal` is also refused on user
    pages.
@@ -264,7 +273,7 @@ See [Sandboxing](../security/Sandboxing.md) for the full layered story.
   path (`AddressSpaceRelease`) is single-owner.
 - Refcounting (`ProcessRetain` / `ProcessRelease`) is the
   cross-context safe handle: the reaper releases on task death from a
-  different context than the spawner, and the destructor runs only when
+  different context than the spawner, and the record is freed only when
   the last reference drops.
 
 ## Known Limits / GAPs
@@ -272,22 +281,15 @@ See [Sandboxing](../security/Sandboxing.md) for the full layered story.
 These carry live `// GAP:` markers in
 [`kernel/proc/process.cpp`](../../kernel/proc/process.cpp):
 
-- **Pre-OFD open status flags seeded empty.** Opens that predate the
-  OFD (open-file-description) tracking get their description flags
-  seeded to `0` rather than the real status flags
-  ([`process.cpp:1445`](../../kernel/proc/process.cpp)) — revisit when
-  `sys_open` / `pipe2` / `socket` route through the OFD pool.
-- **Inline offset writers don't propagate to dup siblings.** Syscall
-  TUs that write `linux_fds[fd].offset` directly (read, write, lseek,
-  sendfile, splice) bypass `LinuxFdSetOffset`, so the shared offset
-  isn't propagated to `dup`'d siblings until those write sites migrate
-  to the accessor ([`process.cpp:1591`](../../kernel/proc/process.cpp)).
-  The OFD is the source of truth; the inline field is a per-fd cache.
-- **`fork` under OFD-pool pressure loses offset sharing.** If the OFD
-  pool is exhausted at `fork` time, the child's fd is degraded to a
-  private offset for that fd (safe, but no longer shared)
-  ([`process.cpp:1667`](../../kernel/proc/process.cpp)) — revisit by
-  growing `kOfdPoolCap`.
+- **Budgets are per process.** N concurrently running children hold N times
+  the parent's remaining budget in aggregate; charging frames and ticks to
+  the spawn-tree `ResourceDomain` would bound the tree.
+- **Initial foreground grant.** A child of a foreground untrusted parent
+  gets no initial foreground grant. The grant is also minted for spawns that
+  are not user actions (a service restart, a helper, a child of a
+  `kCapInput` holder), so such a process created while the user is idle can
+  take the foreground once. A launch-context token would limit minting to
+  user launches.
 
 ## Related Pages
 

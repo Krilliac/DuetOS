@@ -1271,10 +1271,7 @@ void RefreshFat32OutsideLock(const char* notify_msg)
 // AuthLocalConsoleIsAdmin. Checked at the commit point of every mutation,
 // not when a dialog opens, because the session can change while it is up.
 // `locked` says whether the caller already holds the compositor lock
-// (key and menu handlers) or not (dialog and drop callbacks). The refusal
-// buzz plays only when unlocked: SoundCueError blocks for 150 ms and must
-// not run under the compositor lock (sound_cue.h), so a locked caller's
-// refusal is the warning toast alone.
+// (key and menu handlers) or not (dialog and drop callbacks).
 bool FatMutationAllowed(bool locked)
 {
     if (duetos::core::AuthLocalConsoleIsAdmin())
@@ -1284,10 +1281,10 @@ bool FatMutationAllowed(bool locked)
     duetos::drivers::video::NotifyShowKind("files: changing the disk requires admin",
                                            duetos::drivers::video::NotifyKind::Warning);
     if (!locked)
-    {
         duetos::drivers::video::CompositorUnlock();
-        duetos::drivers::video::SoundCueError();
-    }
+    // The warning toast buzzes only the first time its text is pushed; a
+    // repeated refusal needs its own buzz. Cues coalesce, so never two.
+    duetos::drivers::video::SoundCueError();
     return false;
 }
 
@@ -1436,21 +1433,48 @@ void SwitchToTrash()
     }
 }
 
+// Show the main-drive view at its root, whatever view was up and
+// wherever the drive view was left.
+void EnterDriveRoot()
+{
+    g_state.mode = Mode::DuetFs;
+    g_state.duet_selection = 0;
+    g_state.duet_depth = 0;
+    ClearPending();
+    TypeaheadReset();
+    g_state.filter.Clear();
+    g_state.hover_row_1 = 0;
+    g_state.crumb_hover_1 = 0;
+    RescanDuetFs();
+}
+
 void SwitchToDrive()
 {
     if (g_state.mode != Mode::DuetFs)
     {
-        g_state.mode = Mode::DuetFs;
-        g_state.duet_selection = 0;
-        g_state.duet_depth = 0;
-        ClearPending();
-        TypeaheadReset();
-        g_state.filter.Clear();
-        g_state.hover_row_1 = 0;
-        g_state.crumb_hover_1 = 0;
-        RescanDuetFs();
+        EnterDriveRoot();
         duetos::drivers::video::NotifyShow("files: main drive");
     }
+}
+
+// Enter folder `e` of the main-drive view: push it on the navigation
+// stack and page it in. `e` may be a row of the entry cache; it is read
+// before the cache is refilled. False for a file or a full stack.
+bool DuetFsEnter(const duetos::fs::duetfs::DirEntry& e)
+{
+    if (e.kind != duetos::fs::duetfs::kKindDir || g_state.duet_depth >= kMaxDepth)
+        return false;
+    const u32 nl = e.name_len < 63 ? e.name_len : 63;
+    g_state.duet_stack[g_state.duet_depth] = e.node_id;
+    u32 k = 0;
+    for (; k < nl; ++k)
+        g_state.duet_names[g_state.duet_depth][k] = static_cast<char>(e.name[k]);
+    g_state.duet_names[g_state.duet_depth][k] = '\0';
+    ++g_state.duet_depth;
+    g_state.duet_selection = 0;
+    g_state.filter.Clear();
+    RescanDuetFs();
+    return true;
 }
 
 // ---- End mode-switch helpers ------------------------------------------
@@ -5181,6 +5205,61 @@ void FilesFocusSearch()
     g_state.filter.focused = true;
 }
 
+bool FilesOpenPath(const char* path)
+{
+    using duetos::drivers::video::NotifyKind;
+    using duetos::drivers::video::NotifyShow;
+    using duetos::drivers::video::NotifyShowKind;
+    fpath::DuetFsFolders folders{};
+    if (!fpath::SplitDuetFsPath(path, &folders))
+    {
+        // Not a main-drive path, or one the breadcrumb cannot hold exactly.
+        NotifyShowKind("Files cannot open that path", NotifyKind::Warning);
+        return false;
+    }
+    EnterDriveRoot();
+    for (u32 f = 0; f < folders.count; ++f)
+    {
+        const char* want = folders.names[f];
+        u32 want_len = 0;
+        while (want[want_len] != '\0')
+            ++want_len;
+        u32 row = kFatMax;
+        for (u32 i = 0; i < g_state.duet_count && row == kFatMax; ++i)
+        {
+            const auto& e = g_state.duet_entries[i];
+            if (e.name_len != want_len)
+                continue;
+            u32 k = 0;
+            while (k < want_len && static_cast<char>(e.name[k]) == want[k])
+                ++k;
+            if (k == want_len)
+                row = i;
+        }
+        if (row != kFatMax && g_state.duet_entries[row].kind == duetos::fs::duetfs::kKindDir)
+        {
+            if (DuetFsEnter(g_state.duet_entries[row]))
+                continue;
+        }
+        else if (row != kFatMax && f + 1 == folders.count &&
+                 g_state.duet_entries[row].kind == duetos::fs::duetfs::kKindFile)
+        {
+            // The path names a file: its folder is open, select the file.
+            // EnterDriveRoot / DuetFsEnter cleared the filter, so the row
+            // of the entry cache is the row of the view.
+            g_state.duet_selection = row;
+            NotifyShow("File selected in its folder");
+            return true;
+        }
+        // No such name, a file in the middle of the path, or a full
+        // stack: the view stays in the deepest folder that exists.
+        NotifyShowKind("Not found on the main drive", NotifyKind::Warning);
+        return false;
+    }
+    NotifyShow(path);
+    return true;
+}
+
 bool FilesClearSearch()
 {
     const bool was_active = g_state.filter.active || g_state.filter.focused || (g_state.filter.len > 0);
@@ -5473,18 +5552,7 @@ bool FilesFeedChar(char c)
             const u32 nl = e.name_len < 63 ? e.name_len : 63;
             if (e.kind == duetos::fs::duetfs::kKindDir)
             {
-                if (g_state.duet_depth < kMaxDepth)
-                {
-                    g_state.duet_stack[g_state.duet_depth] = e.node_id;
-                    u32 k = 0;
-                    for (; k < nl; ++k)
-                        g_state.duet_names[g_state.duet_depth][k] = static_cast<char>(e.name[k]);
-                    g_state.duet_names[g_state.duet_depth][k] = '\0';
-                    ++g_state.duet_depth;
-                    g_state.duet_selection = 0;
-                    g_state.filter.Clear();
-                    RescanDuetFs();
-                }
+                (void)DuetFsEnter(e);
             }
             else
             {
@@ -6499,16 +6567,16 @@ namespace
 //                   verb is meaningless without a row and vice versa.
 //              49 - CUT (FAT32 row). 48 / 49 exhaust the Files band.
 constinit duetos::drivers::video::MenuItem kFilesContextMenuItems[] = {
-    {"OPEN", 30, 0, nullptr, 0},          {"RENAME", 31, 0, nullptr, 0},     {"DELETE", 32, 0, nullptr, 0},
-    {"COPY", 48, 0, nullptr, 0},          {"CUT", 49, 0, nullptr, 0},        {"PROPERTIES", 33, 0, nullptr, 0},
-    {"NEW TEXT FILE", 35, 0, nullptr, 0}, {"NEW FOLDER", 36, 0, nullptr, 0}, {"REFRESH", 34, 0, nullptr, 0},
+    {"Open", 30, 0, nullptr, 0},          {"Rename\tF2", 31, 0, nullptr, 0},  {"Delete", 32, 0, nullptr, 0},
+    {"Copy\tCtrl+C", 48, 0, nullptr, 0},  {"Cut\tCtrl+X", 49, 0, nullptr, 0}, {"Properties", 33, 0, nullptr, 0},
+    {"New text file", 35, 0, nullptr, 0}, {"New folder", 36, 0, nullptr, 0},  {"Refresh", 34, 0, nullptr, 0},
 };
 // Disk view, right-click on empty space (opened with ctx == kFilesNoRow).
 constinit duetos::drivers::video::MenuItem kFilesBackgroundMenuItems[] = {
-    {"PASTE", 48, 0, nullptr, 0},
-    {"NEW TEXT FILE", 35, 0, nullptr, 0},
-    {"NEW FOLDER", 36, 0, nullptr, 0},
-    {"REFRESH", 34, 0, nullptr, 0},
+    {"Paste\tCtrl+V", 48, 0, nullptr, 0},
+    {"New text file", 35, 0, nullptr, 0},
+    {"New folder", 36, 0, nullptr, 0},
+    {"Refresh", 34, 0, nullptr, 0},
 };
 constexpr duetos::u32 kFilesBackgroundMenuItemsN =
     sizeof(kFilesBackgroundMenuItems) / sizeof(kFilesBackgroundMenuItems[0]);
@@ -6523,9 +6591,9 @@ constexpr duetos::u32 kFilesContextMenuItemsN = sizeof(kFilesContextMenuItems) /
 // menu, but each now has its own variant (below) so the per-row
 // verb set matches the per-mode semantics.
 constinit duetos::drivers::video::MenuItem kFilesGenericMenuItems[] = {
-    {"OPEN", 37, 0, nullptr, 0},
-    {"PROPERTIES", 38, 0, nullptr, 0},
-    {"REFRESH", 39, 0, nullptr, 0},
+    {"Open", 37, 0, nullptr, 0},
+    {"Properties", 38, 0, nullptr, 0},
+    {"Refresh", 39, 0, nullptr, 0},
 };
 constexpr duetos::u32 kFilesGenericMenuItemsN = sizeof(kFilesGenericMenuItems) / sizeof(kFilesGenericMenuItems[0]);
 
@@ -6537,8 +6605,8 @@ constexpr duetos::u32 kFilesGenericMenuItemsN = sizeof(kFilesGenericMenuItems) /
 // bytes via the existing FAT32 read path so a user can peek at a
 // binned screenshot / .txt without restoring first.
 constinit duetos::drivers::video::MenuItem kFilesTrashMenuItems[] = {
-    {"OPEN", 44, 0, nullptr, 0},       {"RESTORE", 45, 0, nullptr, 0}, {"DELETE FOREVER", 46, 0, nullptr, 0},
-    {"PROPERTIES", 38, 0, nullptr, 0}, {"REFRESH", 39, 0, nullptr, 0},
+    {"Open", 44, 0, nullptr, 0},       {"Restore", 45, 0, nullptr, 0}, {"Delete forever", 46, 0, nullptr, 0},
+    {"Properties", 38, 0, nullptr, 0}, {"Refresh", 39, 0, nullptr, 0},
 };
 constexpr duetos::u32 kFilesTrashMenuItemsN = sizeof(kFilesTrashMenuItems) / sizeof(kFilesTrashMenuItems[0]);
 
@@ -6546,10 +6614,10 @@ constexpr duetos::u32 kFilesTrashMenuItemsN = sizeof(kFilesTrashMenuItems) / siz
 // DELETE routes action 47 through the shared Y-confirmation + security-wall
 // path before invoking `fs::RamfsUnlink`.
 constinit duetos::drivers::video::MenuItem kFilesRamfsMenuItems[] = {
-    {"OPEN", 37, 0, nullptr, 0},
-    {"DELETE", 47, 0, nullptr, 0},
-    {"PROPERTIES", 38, 0, nullptr, 0},
-    {"REFRESH", 39, 0, nullptr, 0},
+    {"Open", 37, 0, nullptr, 0},
+    {"Delete", 47, 0, nullptr, 0},
+    {"Properties", 38, 0, nullptr, 0},
+    {"Refresh", 39, 0, nullptr, 0},
 };
 constexpr duetos::u32 kFilesRamfsMenuItemsN = sizeof(kFilesRamfsMenuItems) / sizeof(kFilesRamfsMenuItems[0]);
 
@@ -6557,10 +6625,10 @@ constexpr duetos::u32 kFilesRamfsMenuItemsN = sizeof(kFilesRamfsMenuItems) / siz
 // operators see the read-only boundary up front; direct dispatch still
 // enforces read-only refusal fail-closed.
 constinit duetos::drivers::video::MenuItem kFilesRamfsReadOnlyMenuItems[] = {
-    {"OPEN", 37, 0, nullptr, 0},
-    {"DELETE", 47, duetos::drivers::video::kMenuItemFlagDisabled, nullptr, 0},
-    {"PROPERTIES", 38, 0, nullptr, 0},
-    {"REFRESH", 39, 0, nullptr, 0},
+    {"Open", 37, 0, nullptr, 0},
+    {"Delete", 47, duetos::drivers::video::kMenuItemFlagDisabled, nullptr, 0},
+    {"Properties", 38, 0, nullptr, 0},
+    {"Refresh", 39, 0, nullptr, 0},
 };
 constexpr duetos::u32 kFilesRamfsReadOnlyMenuItemsN =
     sizeof(kFilesRamfsReadOnlyMenuItems) / sizeof(kFilesRamfsReadOnlyMenuItems[0]);

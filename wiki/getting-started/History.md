@@ -63,7 +63,7 @@ blocks, counts TLS callbacks. It is called for every PE spawn —
 including ones the loader will reject.
 
 We then pointed it at `windows-kill.exe`: a real 80 KiB MSVC console
-utility with 8 sections, 52 imports across 6 DLLs, SEH, TLS, and a
+utility with 8 sections, 100 imports across 12 DLLs, SEH, TLS, and a
 resource directory. The report told us exactly what "run Windows
 binaries natively" would require:
 
@@ -2251,3 +2251,7 @@ Four parallel slices landed together, retiring 5 `// STUB:` markers (36 → 31):
 ### Fleet 2026-12-21 (L13b)
 
 - **Rust HCI event parser adoption, transport-agnostic `bt_host` + H:4 UART attach, BT security hardening (`db:s17:00`, `gm:s28:00`), and 802.11 CCMP-128 data plane (`kernel/net/hci_rust/`, `kernel/crypto/aes_ccm.{h,cpp}`, `kernel/net/wireless/{ext_iv.h,ccmp.{h,cpp},wnetif.{h,cpp}}`, `kernel/net/bluetooth/{hci_transport.h,acl_ingress.h,bt_host.{h,cpp},btuart_link.{h,cpp},hid.{h,cpp},le_conn.cpp,smp.cpp}`, `kernel/drivers/serial/bt_uart16550.{h,cpp}`, `tools/test/test-hci-rust-adoption-contract.py`):** Ported `hci_rust` to transport-stripped 2-byte HCI events and wired all 6 exports into `hci.cpp` + `bt_host.cpp`; added NIST SP 800-38C AES-CCM, IEEE 802.11-2020 12.5.3 CCMP-128 (default WPA2/WPA3 data plane alongside GCMP-128), and `WNetifCipherFromSuite`; decoupled `bt_host` via `BtHciTransport` + `BtHostDetach` with shared PB START+CONT ACL reassembly and legacy 16550 H:4 UART attach (`bt uart`); and closed `db:s17:00` (adapter-generation HID auth wipe on detach/reattach) and `gm:s28:00` (fail-closed LE encryption drop / failed key refresh teardown).
+
+### Fleet 2026-12-21 (c-pe32-cxx)
+
+- **32-bit programs catch C++ exceptions** (`userland/libs/common/duet_cxx_frame32.h`, `userland/libs/vcruntime140_32/`, `userland/apps/pe32_cxxeh/`, `tests/host/test_pe32_cxx_frame.cpp`) -- `__CxxFrameHandler3` for i386 with destructor unwinding, rethrow and nested catches; the fs:[0] dispatcher no longer stops at 64 frames and suits the C++ runtime linked into /MT programs.

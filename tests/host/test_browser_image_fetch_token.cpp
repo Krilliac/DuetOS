@@ -165,9 +165,10 @@ void TestRenderPagePublishedUnderLock(const std::string& src)
     // Nothing inside that lock may block on the network (ImagePrewarm::Queue).
     // The publish hold has early-return branches that unlock (stale epoch,
     // stop click, download); the fall-through path keeps the lock.
+    // Which buffer is rendered, and that the token, lock and epoch cover it,
+    // is checked by behaviour in test_browser_fetch_publish.
     EXPECT_EQ(Count(fetch, "RenderPage("), 1u);
-    const std::size_t render =
-        fetch.find("RenderPage(g_state.body, g_state.body_len, effective_url, vw, ImagePrewarm::Queue)");
+    const std::size_t render = fetch.find("RenderPage(");
     EXPECT_TRUE(render != std::string::npos);
     if (render == std::string::npos)
         return;

@@ -34,11 +34,17 @@
 #include "crypto/wipe.h"
 #include "arch/x86_64/rtc.h"
 #include "arch/x86_64/serial.h"
+#include "core/boot_tasks.h"
 #include "debug/probes.h"
 #include "drivers/input/ps2kbd.h"
+#include "drivers/video/aero_start_menu.h"
+#include "drivers/usb/usb_class_bind.h"
 #include "drivers/video/chrome_text.h"
 #include "drivers/video/console.h"
+#include "drivers/video/duet_start_menu.h"
+#include "drivers/video/field_frame.h"
 #include "drivers/video/framebuffer.h"
+#include "drivers/video/quick_launcher.h"
 #include "drivers/video/theme.h"
 #include "drivers/video/shadow.h"
 #include "drivers/video/wallpaper.h"
@@ -72,7 +78,6 @@ using duetos::drivers::video::ConsoleWriteChar;
 using duetos::drivers::video::ConsoleWriteln;
 using duetos::drivers::video::FramebufferBeginCompose;
 using duetos::drivers::video::FramebufferDrawCircle;
-using duetos::drivers::video::FramebufferDrawRect;
 using duetos::drivers::video::FramebufferEndCompose;
 using duetos::drivers::video::FramebufferFillCircle;
 using duetos::drivers::video::FramebufferFillRect;
@@ -80,7 +85,6 @@ using duetos::drivers::video::FramebufferGet;
 using duetos::drivers::video::RenderSoftShadowWithStroke;
 using duetos::drivers::video::ThemeCurrent;
 using duetos::drivers::video::WallpaperPaint;
-using duetos::drivers::video::WindowPaintFocusGlow;
 
 namespace
 {
@@ -165,6 +169,8 @@ bool LoginActiveLoad()
 void LoginActiveStore(bool v)
 {
     __atomic_store_n(&g_login.active, v, __ATOMIC_RELEASE);
+    if (!v)
+        duetos::drivers::usb::UsbClassBindSignedIn(); // adapters plugged in at the gate waited for this
 }
 
 // Colours for the Pass B corner-card login screen.
@@ -330,7 +336,9 @@ void CopyName(char* dst, const char* src, u32 cap)
 //
 // Every desktop app that keeps session-scoped state in RAM has one row in
 // kDesktopScrubHooks; LoginDesktopScrubSelfTest pins the row names so a
-// dropped hook fails the boot self-test.
+// dropped hook fails the boot self-test. The shell overlays that take
+// typed text count: a query one user typed into a start menu or the Quick
+// Launcher must not be there for the next user's Enter.
 struct DesktopScrubHook
 {
     const char* name;
@@ -346,6 +354,9 @@ constexpr DesktopScrubHook kDesktopScrubHooks[] = {
     {"calculator", &duetos::apps::calculator::CalculatorResetForLogout},
     {"notify", &duetos::apps::notify_center::NotifyCenterResetForLogout},
     {"clipboard", &duetos::drivers::video::WindowClipboardClear},
+    {"start-menu", &duetos::drivers::video::DuetStartMenuResetForLogout},
+    {"quick-launcher", &duetos::drivers::video::QuickLauncherResetForLogout},
+    {"aero-start", &duetos::drivers::video::AeroStartMenuResetForLogout},
 };
 
 // In-RAM desktop app state of one session. No I/O.
@@ -910,17 +921,16 @@ void GuiRepaint()
 
     // Field body: taskbar_bg gives the same elevated-panel surface used by the
     // avatar fill — reads as a recessed input well inside the card.
-    FramebufferFillRect(pwd_x, pwd_y, pwd_w, pwd_h, ThemeCurrent().taskbar_bg);
-
-    // Focus indicator: Pass A WindowPaintFocusGlow when the password field has
-    // keyboard focus; thin window_border stroke otherwise (matches Task 13).
-    if (g_login.focus == Field::Password)
+    // Focus indicator: the theme's focus ring when the password field has
+    // keyboard focus (an accent outline on a theme without one); thin
+    // window_border stroke otherwise. FieldFramePaint rounds the body and
+    // the resting stroke with the ring's own radius, so the body's corners
+    // stay inside the ring.
     {
-        WindowPaintFocusGlow(pwd_x, pwd_y, pwd_w, pwd_h, /*is_pe_window=*/false);
-    }
-    else
-    {
-        FramebufferDrawRect(pwd_x, pwd_y, pwd_w, pwd_h, ThemeCurrent().window_border, 1u);
+        const duetos::drivers::video::FieldFrameColours field_colours{
+            ThemeCurrent().taskbar_bg, ThemeCurrent().window_border, ThemeCurrent().taskbar_accent};
+        duetos::drivers::video::FieldFramePaint(pwd_x, pwd_y, pwd_w, pwd_h, field_colours,
+                                                g_login.focus == Field::Password);
     }
 
     // Masked password echo: render one asterisk per typed character.
@@ -1109,8 +1119,12 @@ void LoginDesktopScrubSelfTest()
     // Non-destructive: it only checks that the handover scrub table still
     // carries a hook for every desktop app that keeps session state. Each
     // hook's behaviour is covered by its own app test.
-    constexpr const char* kRequired[] = {"notes",    "files",      "calendar", "browser",
-                                         "terminal", "calculator", "notify",   "clipboard"};
+    constexpr const char* kRequired[] = {"notes",      "files",          "calendar",  "browser",
+                                         "terminal",   "calculator",     "notify",    "clipboard",
+                                         "start-menu", "quick-launcher", "aero-start"};
+    // One bit per row, from bit 0; the clipboard behaviour check below owns
+    // 0x4000 and 0x8000 (the probe value carries 16 bits).
+    static_assert(sizeof(kRequired) / sizeof(kRequired[0]) <= 14u, "row bits run into the behaviour bits");
     u32 fail = 0;
     u32 bit = 1;
     for (const char* name : kRequired)
@@ -1138,13 +1152,13 @@ void LoginDesktopScrubSelfTest()
         if (duetos::drivers::video::WindowClipboardGetText(probe, sizeof(probe)) == 0 ||
             duetos::drivers::video::WindowClipboardHistoryCount() == 0)
         {
-            fail |= 0x100u; // setup did not land: the check below would be vacuous
+            fail |= 0x4000u; // setup did not land: the check below would be vacuous
         }
         duetos::drivers::video::WindowClipboardClear();
         if (duetos::drivers::video::WindowClipboardGetText(probe, sizeof(probe)) != 0 ||
             duetos::drivers::video::WindowClipboardHistoryCount() != 0)
         {
-            fail |= 0x200u;
+            fail |= 0x8000u;
         }
     }
     if (fail == 0)
@@ -1260,6 +1274,10 @@ void LoginStart(LoginMode mode)
     AuthEndBootSelfTestWindow();
     ShellConfigSealBootSeeds(); // no-op after boot; backstop if boot order changes (opus-sec-authz:1)
     EndChangeStage();
+    // Nothing typed or highlighted on the desktop waits behind the gate for
+    // the next person's Enter: every lock, logout and switch-user path ends
+    // here. A same-user unlock finds the overlays closed, nothing else lost.
+    ShellOverlaysCloseForGate();
     g_login.input_channels = 0u;
     g_login.gate_generation = AuthCurrentSession().generation;
     LoginActiveStore(true);

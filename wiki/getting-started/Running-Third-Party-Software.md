@@ -25,8 +25,9 @@ Read this before porting a program or when asking "will X run?".
   DLLs under `userland/libs/`; `int 0x80` enters the kernel
   ([Win32 PE Subsystem](../subsystems/Win32-PE-Subsystem.md),
   [PE Loader](../subsystems/PE-Loader.md)).
-- A real 80 KB MSVC binary (`windows-kill.exe`, 52 imports, SEH + TLS) runs on
-  every boot. An import the loader cannot resolve is bound to a miss-logger
+- A real 80 KB MSVC binary (`windows-kill.exe`, 100 imports across 12 DLLs, SEH + TLS) runs with
+  `smoke=pe-winkill` or `pe-smokes=1`, and on bare metal; the default
+  QEMU desktop boot skips it. An import the loader cannot resolve is bound to a miss-logger
   that names the function when called (`[win32-miss]`), so a failing app tells
   you which export to add.
 - Per-export status (REAL / STUB / MISSING) is in
@@ -46,21 +47,24 @@ What PE programs need beyond today:
 
 | Need | Gap | Roadmap item |
 |------|-----|--------------|
-| C++ programs using exceptions, locale, iostreams | `msvcp140` is now real for throw helpers, C threads, `exception_ptr` and narrow iostreams; locale facets are still stubs and `std::system_error` is thrown as `runtime_error` (see [Win32 Surface Status](../reference/Win32-Surface-Status.md)) | Real `msvcp140` |
-| Installers (`.msi`), registry-heavy apps | 32-slot registry pool, no `msi.dll` ([Win32 Registry](../subsystems/Win32-Registry.md)) | Registry growth + `msi.dll` |
+| C++ programs using exceptions, locale, iostreams | `msvcp140` is now real for throw helpers, C threads, `exception_ptr` and narrow iostreams; locale facets are still stubs (see [Win32 Surface Status](../reference/Win32-Surface-Status.md)) | Real `msvcp140` |
+| Installers (`.msi`), registry-heavy apps | registry limited to 512 values (128 per process tree, 256 bytes each) and 64 created keys (16 per owner), no `msi.dll` ([Win32 Registry](../subsystems/Win32-Registry.md)) | Registry growth + `msi.dll` |
 | .NET / managed executables | Needs a hosted CLR; deferred | .NET through the Win32 path |
 | D3D / GPU apps | Rendering is CPU-side | GPU compute (Roadmap) |
 
 ## Linux ELF (Linux subsystem)
 
-- `SpawnElfLinux` loads the ELF; Linux syscalls are translated to native ones
-  (~360 handled, [Linux ABI](../subsystems/Linux-ABI.md)). Static binaries are
-  the validated default and run in the per-boot self-tests (`synfull` and
-  friends).
+- `SpawnElfLinux` loads the ELF; Linux syscalls are served by the Linux
+  dispatcher over DuetOS kernel APIs (~360 handled,
+  [Linux ABI](../subsystems/Linux-ABI.md)). Static binaries are the
+  validated default. The self-tests (`synfull` and friends) run with
+  `smoke=linux` or on bare metal with no smoke profile; a default QEMU
+  boot starts none of them.
 - Dynamic binaries: the kernel honours `PT_INTERP` and maps the interpreter,
   searching the exact path and then fixed fallbacks
   (`/lib64/ld-musl-x86_64.so.1`, `/usr/lib/ld-musl-x86_64.so.1`, four glibc
-  `ld-linux-x86-64.so.2` locations) in `kernel/proc/spawn.cpp`. **No
+  `ld-linux-x86-64.so.2` locations) listed in
+  `kernel/proc/linux_interp_fallback.h`. **No
   loader, libc or `/usr` tree ships in the OS image**; a missing
   interpreter fails the spawn.
 - To try any ELF (static or dynamic), use `tools/test/run-elf.sh <host-elf>`:

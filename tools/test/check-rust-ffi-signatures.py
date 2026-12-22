@@ -902,7 +902,7 @@ def parse_header_callbacks_text(
     if not callback_aliases:
         return callbacks
     alias_pattern = "|".join(re.escape(name) for name in sorted(callback_aliases, key=len, reverse=True))
-    field_re = re.compile(rf"\b(?P<alias>{alias_pattern})\s+(?P<field>[A-Za-z_][A-Za-z0-9_]*)\s*;")
+    field_re = re.compile(rf"\b(?P<alias>{alias_pattern})\s+(?P<field>[A-Za-z_][A-Za-z0-9_]*)\s*(?:=\s*nullptr\s*)?;")
     for c_container in aliases.values():
         struct_match = re.search(rf"\bstruct\s+{re.escape(c_container)}\s*\{{", code)
         if struct_match is None:

@@ -19,11 +19,11 @@ listed in the signed origin policy (DP-22; the intended entry is
 instantly-revocable system-access API exposed to page JS as `window.duetos.*`.
 
 The load-bearing invariant (spec §13.1): **arming skips the interactive prompt,
-not enforcement.** Every `window.duetos.*` call still flows broker validator →
-cap-gated kernel path → audit; the kernel re-checks the capability and the
-structural invariants independently. The broker is belt-and-suspenders, never a
-replacement for the cap gate. A page can never exceed
-`(browser-app caps) ∩ (armed scope) ∩ (kernel invariants)`.
+not enforcement.** Every `window.duetos.*` call flows broker validator →
+executor → audit. The browser runs as kernel threads without a `Process`,
+so no capability gate applies to these calls. `ValidateRequest` (operation
+and scope) and `CanonicalizeAndContain` (path containment) are the only
+enforcement, followed by the audit record.
 
 This is **Client A** of the "one Privilege Engine, many authenticated clients"
 architecture: the engine core is client-agnostic so a future headless self-dev
@@ -62,7 +62,7 @@ source of truth every client reads).
 | `kernel/security/privilege/broker.*` | `ValidateRequest` — the pure yes/no validator (armed? cap in scope? contained? bounded?). Decides **without** executing. |
 | `kernel/security/privilege/audit.*` | Client-tagged JSON audit-line formatter + the serial mirror + the durable `/AUDIT.LOG` fs sink. |
 | `kernel/security/privilege/config.*` | Boot-flag parse + `PrivConfigCurrent()`. |
-| `kernel/web/priv_binding.*` | The `window.duetos.*` host-object tree; marshals each call → `ValidateRequest` → cap-gated fs syscall → audit. The JS bridge (engine stays JS-free). |
+| `kernel/web/priv_binding.*` | The `window.duetos.*` host-object tree; marshals each call → `ValidateRequest` → direct `fs::fat32` / spawn call → audit. The JS bridge (engine stays JS-free). |
 | `kernel/web/js_dom.cpp` | `JsDomContextInstallPrivBinding` — installs the binding onto a live page's JS global env on arm. |
 | `kernel/apps/browser.cpp` | Armed crimson chrome, arm/disarm reconfirm, `Ctrl+Shift+Esc` kill switch, per-navigation lifetime. |
 
@@ -256,9 +256,9 @@ Installed onto the page's JS global env **only** when `available && tab.IsArmed(
   PE/ELF, and spawn it with caps **derived strictly from the armed scope** (child ⊆
   broker — never trusted) into the **sandbox** ramfs namespace under **sandbox-class
   budgets** (tick: ~10 s auto-kill so a hostile page can't spawn an infinite-loop
-  DoS; frame: bounded, well below the trusted ceiling). _GAP: `argv` is
-  validated/audited as a count but not delivered — the spawn ABI carries no argv
-  vector yet._
+  DoS; frame: bounded, well below the trusted ceiling). _GAP: `proc.spawn`
+  does not forward `argv` yet. It is validated and audited; the spawn API can
+  carry it (`SpawnElfFile` argv overload), but `PrivSpawnExec` does not use it._
 - `duetos.net.fetch(url[, opts])` → `{ok, status, body}` — URL shape-validated
   (`http`/`https`, non-empty host), audited (url + method, never the body), then run
   over the **same page-fetch transport** a normal load uses (`OpenTransport` +
@@ -334,11 +334,13 @@ disarmed fail-closed, ISO-8601 shape, volume-absent no-op),
 - **Symlink-TOCTOU** is closed by string containment + a re-check, which is
   sufficient on FAT32 (no symlinks). A symlink-capable write backend (ext4) must
   re-enforce scope in the fs layer **after** path resolution.
-- **`proc.spawn` argv** is validated/audited as a count but **not delivered** to the
-  child — the `SpawnPe/ElfFile` ABI carries no argv vector yet. Revisit when it gains one.
-- **Assistant `RemoteLlm` backend is inert** — the `net.fetch` transport seam is wired,
-  but the off-device LLM path stays disabled until a secret-store for the API key lands;
-  the live Assistant backend is the deterministic local heuristic (`assistant_heuristic.cpp`).
+- **`proc.spawn` argv** is validated and audited but **not forwarded** to the
+  child. The `SpawnElfFile` argv overload can carry it; `PrivSpawnExec` does
+  not use it.
+- **Assistant `RemoteLlm` backend is not reachable.** The `RemoteLlm` backend
+  and the sealed key store exist, but nothing calls
+  `BrowserConfigureRemoteAssistantFromSealed` yet, so the local heuristic
+  (`assistant_heuristic.cpp`) is the only live path.
 - **SPKI pins** come only from the signed origin policy (none compiled in); whether the
   live page reports a verified leaf SPKI and redirect history is up to the browser fetch
   path (`page_has_spki` / `page_redirected`); no leaf SPKI => never privileged.

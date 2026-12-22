@@ -84,7 +84,7 @@ __declspec(dllexport) NTSTATUS NtSignalAndWaitForSingleObject(HANDLE ObjectToSig
                          : "=a"(sig_status)
                          : "a"((long long)27), "D"((long long)ObjectToSignal)
                          : "memory");
-    else if (sig_is_opaque && sig_low_tag > 0x300u && sig_low_tag < 0x340u)
+    else if (sig_is_opaque && sig_low_tag > 0x300u && sig_low_tag < 0x380u)
         __asm__ volatile("int $0x80"
                          : "=a"(sig_status)
                          : "a"((long long)31), "D"((long long)ObjectToSignal)
@@ -608,13 +608,10 @@ __declspec(dllexport) NTSTATUS NtFlushInstructionCache(HANDLE ProcessHandle, voi
     return NTSTATUS_SUCCESS;
 }
 
-__declspec(dllexport) NTSTATUS NtTestAlert(void)
+/* Run every queued user-mode APC of this thread, oldest first, via
+ * SYS_DRAIN_USER_APC (188). Returns how many ran. */
+unsigned int ntdll_run_user_apcs(void)
 {
-    /* Drain and execute every queued user-mode APC for this thread via
-     * SYS_DRAIN_USER_APC (188), then consume any pending kernel alert flag
-     * via SYS_NT_INVOKE(NtTestAlert). Returns STATUS_USER_APC (0x000000C0)
-     * if any APC executed, STATUS_ALERTED (0x00000101) if an alert flag was
-     * set with no APCs, else NTSTATUS_SUCCESS (0x00000000). */
     unsigned int fired = 0;
     for (;;)
     {
@@ -639,6 +636,16 @@ __declspec(dllexport) NTSTATUS NtTestAlert(void)
             ++fired;
         }
     }
+    return fired;
+}
+
+__declspec(dllexport) NTSTATUS NtTestAlert(void)
+{
+    /* Run the queued APCs, then consume any pending kernel alert flag
+     * via SYS_NT_INVOKE(NtTestAlert). Returns STATUS_USER_APC (0x000000C0)
+     * if any APC executed, STATUS_ALERTED (0x00000101) if an alert flag was
+     * set with no APCs, else NTSTATUS_SUCCESS (0x00000000). */
+    const unsigned int fired = ntdll_run_user_apcs();
     long long alert_rv = 0;
     __asm__ volatile("int $0x80"
                      : "=a"(alert_rv)

@@ -1,7 +1,7 @@
 #pragma once
-/* Handle-value bands shared by kernel32 and ntdll. The row counts mirror the
- * kernel tables in kernel/proc/process.h (kWin32ProcessCap,
- * kWin32ForeignThreadCap); change them together. */
+/* Handle-value bands shared by kernel32 and ntdll, 32-bit companions
+ * included. The row counts mirror the kernel tables in kernel/proc/process.h
+ * (kWin32ProcessCap, kWin32ForeignThreadCap); change them together. */
 
 /* Process handle: (generation << 12) | (0x700 + slot), from CreateProcess,
  * NtCreateUserProcess or SYS_PROCESS_OPEN. */

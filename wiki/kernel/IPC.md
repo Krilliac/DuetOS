@@ -64,7 +64,8 @@ syscalls.
 | `KEvent`        | [`ipc/kevent.h`](../../kernel/ipc/kevent.h)          | `CreateEvent` / eventfd                                  | Binary signal, manual-reset or auto-reset; Wait / Set / Reset (Reset clears either mode, as Win32 `ResetEvent`). |
 | `KSemaphore`    | [`ipc/ksemaphore.h`](../../kernel/ipc/ksemaphore.h)  | `CreateSemaphore` / POSIX `sem_t`                        | Counting semaphore; `Acquire` blocks, `Release(n)` broadcasts once and count admits at most n waiters. |
 | `KMailbox`      | [`ipc/kmailbox.h`](../../kernel/ipc/kmailbox.h)      | `PostThreadMessage` / POSIX message queues               | Bounded FIFO of 32-byte typed messages; `not_full`/`not_empty` condvars.     |
-| `KWaitable`     | [`ipc/kwaitable.h`](../../kernel/ipc/kwaitable.h)    | `WaitForMultipleObjects`                                 | Composite "wait on any of N predicates"; up to 64 predicates per Waitable.   |
+| `KWaitable`     | [`ipc/kwaitable.h`](../../kernel/ipc/kwaitable.h)    | (kernel-internal)                                        | Composite "wait on any of N predicates"; up to 64 predicates per Waitable.   |
+| `KMultiWait`    | [`ipc/kwait_multi.h`](../../kernel/ipc/kwait_multi.h) | `WaitForMultipleObjects` / `NtWaitForMultipleObjects`   | Not an object: the blocking wait-any / wait-all call over the types above.   |
 | `KMessagePort`  | [`ipc/kmessage_port.h`](../../kernel/ipc/kmessage_port.h) | Native framed message channel                         | Fixed-storage message ring with a level-triggered readable wait.              |
 | `KFile`         | [`ipc/kfile.h`](../../kernel/ipc/kfile.h)            | NT file handle / POSIX `fd`                              | Open-file abstraction; per-kind release callback routes destroy → fd-pool.   |
 | `IocpPort`      | [`ipc/iocp.h`](../../kernel/ipc/iocp.h)              | `CreateIoCompletionPort` / `GetQueuedCompletionStatus`   | Fixed-capacity I/O completion ring with retained-handle blocking removal.    |
@@ -73,27 +74,57 @@ Every concrete type embeds `KObject base` as its **first member** so
 a `KObject*` from the handle table can be `reinterpret_cast`'d back
 to the concrete type after a `KObjectType` check.
 
+## Waiting on Several Objects
+
+`SYS_WAIT_MULTI` (`subsystems/win32/wait_syscall.cpp`) turns handles into
+`KWaitItem`s and calls `KMultiWait`, the only multi-object wait in the kernel.
+It blocks once; nothing polls.
+
+- **Waitable:** events, semaphores, mutexes, threads (own and foreign),
+  processes, and console input. File handles and stdout/stderr are always
+  ready. IOCP, registry, section, job and directory handles, and stale
+  handles, fail the call.
+- **Wait-any** consumes the lowest-index ready object only. **Wait-all**
+  consumes every object in one step or none, and never holds part of the set
+  while it sleeps. The same object twice in a wait-all is refused.
+- **Order:** a ready object wins over a pending APC, an APC over a timeout.
+- **Close during the wait** is harmless: the call holds a reference on every
+  object. A killed task leaves the wait as `Cancelled`.
+
+Each waitable object embeds a `KWaitList` (`ipc/kwait_list.h`). A source
+changes its state first and calls `KWaitListSignal` second; a waiter links
+itself first and reads the state second. **A new way to make an object ready
+must signal its list**, otherwise an INFINITE wait on it never ends. There is
+no periodic re-check that would hide the mistake.
+
+| Lock order | Held while |
+|------------|------------|
+| event / semaphore `inner` mutexes, by address | testing and consuming a wait-all |
+| `KWaitList::lock` -> `g_sched_lock` | linking, unlinking, signalling |
+
 ## Handle Table
 
 [`handle_table.h`](../../kernel/ipc/handle_table.h) exposes a small
 surface:
 
-- `HandleTableInsert(table, obj)` — takes ownership of the caller's
-  reference (no extra `KObjectAcquire`).
-- `HandleTableLookup(table, h, type)` — non-refcounting lookup;
-  pointer is only valid until the next `HandleTableRemove` on the
-  same slot.
-- `HandleTableLookupRef(table, h, type)` — refcounted lookup; pairs
-  with `KObjectRelease`. Use this in any syscall that blocks (Wait /
-  Acquire / Receive) so a parallel close can't free the object out
-  from under you.
+- `HandleTableInsert(table, obj, requested_rights)` — installs `obj`
+  with explicit rights and adopts the caller's reference on success
+  (no extra `KObjectAcquire`).
+- `HandleTableLookupRef(table, h, type, required_rights = 0)` —
+  refcounted lookup; pairs with `KObjectRelease`, so a parallel close
+  can't free the object out from under you.
 - `HandleTableRemove(table, h)` — closes the handle; calls
   `KObjectRelease`.
-- `HandleTableDuplicate(src, dst, h)` — cross-process duplication,
-  acquires the destination side under canonical lock order (lower
-  table address first).
+- `HandleTableDuplicate(src, dst, h)` — duplicates into `dst`. It takes a
+  reference under the source lock, drops the lock, then inserts under the
+  destination lock; the two locks are never held together.
 - `HandleTableDrain(table)` — used by process tear-down to release
   every live handle.
+
+Win32 handles carry a type band in the low 12 bits (`HandleEncodeTagged`).
+Event handles step by two, so **bit 0 of an event handle is always clear**:
+`OVERLAPPED.hEvent` uses that bit to say "signal, but post no completion
+packet". Any code may therefore clear bit 0 of an `hEvent` to get the handle.
 
 `kHandleInvalid = 0` is reserved so a zeroed `HandleTable` is in the
 "all-empty" state and any code that mistakenly treats `0` as valid
@@ -240,7 +271,7 @@ Adding a syscall is an ABI change — review the contract in
 |---------------|----------------------|--------------------------------------------------------------|
 | `KMutex`      | `SYS_MUTEX_*` (25–27)| Create / Wait / Release; reentrant; FIFO wakeup via wait-queue. |
 | `KEvent`      | `SYS_EVENT_*` (30–33)| Create / Set / Reset / Wait; manual-reset vs. auto-reset.    |
-| `KWaitable`   | `SYS_WAIT_MULTI` (48)| Wait on multiple events / mutexes / semaphores.              |
+| `KMultiWait`  | `SYS_WAIT_MULTI` (48)| Wait for any or all of up to 64 handles, optionally alertable. |
 | `KSemaphore`  | `SYS_SEM_*` (51–53)  | Create / Release / Wait.                                     |
 | Named pipes   | `SYS_NAMED_PIPE_*` (202–203) | Create on server side; Open on client side.           |
 | `KFile`       | (no direct syscall)  | Backing object for POSIX `fd` and NT file handle migrations. |
@@ -249,11 +280,10 @@ Adding a syscall is an ABI change — review the contract in
 ## Capability / Privilege Surface
 
 Unnamed IPC objects are not gated by capability — anyone can create a
-`KMutex`. **Cross-process reach** is gated:
+`KMutex`. Named objects and handle rights are checked:
 
-- `HandleTableDuplicate` requires `kCapDuplicateHandle` on the
-  duplicating process (kernel-mediated; ABI front-ends consult
-  `ProcessHasCap` before they call it).
+- `HandleTableDuplicate` checks the per-handle Duplicate right. There is
+  no capability for duplication.
 - `SYS_NAMED_KOBJ_OPEN_OR_CREATE` (`DoNamedKObjOpenOrCreate`) enforces:
   - `Global\` namespace access requires `kCapDebug` (logged via
     `RecordSandboxDenial(kCapDebug)` on denial); unprefixed and `Local\`
@@ -263,16 +293,18 @@ Unnamed IPC objects are not gated by capability — anyone can create a
     requires `kCapSpawnThread` (matching `kHandleRightSignal` in
     `HandleRightsForProcess`).
 
-Crossing the ABI does **not** widen the surface. Win32
-`NtDuplicateHandle` and Linux `dup`/`dup2` both reach
-`HandleTableDuplicate` after their thunks translate the handle
-shape.
+No ABI syscall reaches `HandleTableDuplicate` today. Win32
+`DuplicateHandle` reference-counts aliases inside kernel32, and Linux
+`dup` / `dup2` use the fd table. Cross-process duplication is not
+available. `kernel32!DuplicateHandle` does not refuse such a request: it
+returns TRUE with the source value, which is not valid in the target
+process.
 
 ## Refcount Semantics
 
 ```
 KObjectInit(obj, type, destroy)                 refcount = 1, caller owns
-HandleTableInsert(table, obj)                   table takes the +1 (no extra acquire)
+HandleTableInsert(table, obj, rights)           table takes the +1 (no extra acquire)
 HandleTableDuplicate(src, dst, h)               KObjectAcquire (refcount += 1)
 HandleTableRemove(table, h)                     KObjectRelease (refcount -= 1; destroy if 0)
 NamedKObjectRegister(scope, type, name, obj)    KObjectAcquire on register; release on evict
@@ -292,8 +324,9 @@ fault-domain helper, not recurse.
   global form for auditability; if SMP profiling shows contention,
   the obvious upgrade is a per-object atomic counter.
 - **Handle-table lock**: each `HandleTable` carries its own
-  `SpinLock`. Cross-process duplicate takes both locks in canonical
-  address order to avoid the symmetric-deadlock pair.
+  `SpinLock`. Duplicate takes a reference under the source lock, drops
+  it, then inserts under the destination lock; the two locks are never
+  held together.
 - **Pipe-pool lock**: `g_pipe_lock` (`kernel/ipc/pipe_pool.cpp`,
   `sync::kLockClassPipePool`) serialises the 16-slot shared pipe pool.
   `named_pipes::g_table_lock → kLockClassPipePool → kLockClassSched` is
@@ -348,9 +381,10 @@ time a refactor introduces a regression.
 
 ## Shell / Diagnostic Surface
 
-- `inspect ipc` (`shell_debug.cpp::CmdInspectIpc`) — lists every
-  known `KObjectType` and its name. A future slice will extend this
-  to live counts per type (refcount sum across the handle table).
+- `inspect ipc` (`shell_debug.cpp::CmdInspectIpc`) — lists six
+  `KObjectType` values and their names (Mutex, Event, Semaphore,
+  Mailbox, Waitable, File). `Iocp`, `MessagePort` and `ServiceEndpoint`
+  are missing from the list. It shows no live counts.
 - Per-object self-tests are not user-callable but emit a serial
   `PASS` line during boot; absence is a failure signal.
 
@@ -364,14 +398,12 @@ time a refactor introduces a regression.
   teardown; the legacy 8-port global pool (`iocp_job.cpp`) is
   deleted. `SYS_IOCP_POST` (213) is the Win32-shaped
   `PostQueuedCompletionStatus` wrapper over `IocpTryPost`,
-  exported from ntdll. Remaining GAP: kernel32's
-  `CreateIoCompletionPort` / `GetQueuedCompletionStatus` /
-  `PostQueuedCompletionStatus` still service an in-process v0 ring
-  (0x8000-range handles) — re-routing them onto the kernel ports
-  (and the `OVERLAPPED`-completion delivery for real async file
-  I/O) is the follow-up consolidation slice.
-- **Named-kobject permission gating** is unimplemented; see
-  [`security/Capabilities.md`](../security/Capabilities.md).
+  exported from ntdll. kernel32 completion ports are kernel IOCP
+  objects; its in-process ring (0x8000-range handles) is only the
+  fallback when `SYS_IOCP_CREATE` is denied.
+- **No per-object ACLs.** Named objects are gated by scope and
+  capability in `named_kobj_syscall.cpp` (see
+  [`security/Capabilities.md`](../security/Capabilities.md)).
 - **Per-process handle-table capacity is 64.** Workloads that need
   thousands of handles need the `kHandleTableCapacity` bump and a
   matching stress test before it can land.
@@ -389,12 +421,10 @@ time a refactor introduces a regression.
   mutex / wait-queue primitives.
 - [Process Model](Process-Model.md) — where `HandleTable` lives on
   `Process`.
-- [Capabilities](../security/Capabilities.md) — gate definitions
-  (`kCapDuplicateHandle`, etc.).
+- [Capabilities](../security/Capabilities.md) — gate definitions.
 - [Subsystem Isolation](Subsystem-Isolation.md) — why ABI front-ends
   must route through the kernel handle table rather than mutating
   state directly.
-- [Sandboxing](../security/Sandboxing.md) — capability profiles that
-  remove `kCapDuplicateHandle` from untrusted PEs.
+- [Sandboxing](../security/Sandboxing.md) — capability profiles.
 - [Syscall ABI](../specifications/Syscall-ABI.md) — fixed numbers
   for the IPC syscall bands.

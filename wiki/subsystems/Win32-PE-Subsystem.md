@@ -20,7 +20,7 @@ emulator, no host OS underneath.
 ```
 Windows PE applications
         |  imports
-Win32 translator DLLs       userland/libs/   (44 production DLLs, ~1100 exports)
+Win32 translator DLLs       userland/libs/   (counts: wiki/Home.md)
         |  int 0x80
 Native DuetOS kernel
         |
@@ -34,25 +34,26 @@ each reachable from two entry ABIs (native + Win32). See
 
 ## Live Verification
 
-The serial log on every boot includes:
+A boot with `smoke=pe-winkill` or `pe-smokes=1` on the kernel command
+line, or a bare-metal boot, prints these lines on the serial log. The
+default QEMU desktop boot does not.
 
 ```
 Windows Kill 1.1.4 | Windows Kill Library 3.1.3
 Not enough argument. Use -h for help.
 ```
 
-That is `windows-kill.exe` — a real third-party 80 KB MSVC PE with 52
-imports across 6 DLLs (SEH + TLS + resources) — printing through our
-PE loader, our 44 production userland DLLs (all preloaded on real
-hardware; 37 production DLLs preloaded under the emulator skip-list),
-our scheduler, and our syscalls.
+That is `windows-kill.exe` — a real third-party 80 KB MSVC PE with 100
+imports across 12 DLLs (SEH + TLS + resources) — printing through our
+PE loader, our preloaded userland DLLs, our scheduler, and our
+syscalls.
 
 ## End-to-end Call Flow Example: `ws2_32!send`
 
 ```
 PE .text:  call [__imp_send]
    -> ws2_32!send                     (translator DLL: userland/libs/ws2_32/)
-   -> Win32 calling convention -> SYS_SOCK_SEND marshal
+   -> Win32 calling convention -> SYS_SOCKET_OP marshal
    -> int 0x80
    -> kernel syscall dispatch          kernel/syscall/syscall.cpp
    -> net stack send path              kernel/net/
@@ -71,7 +72,7 @@ sockets.
 | EAT parser | `kernel/loader/pe_exports.cpp` | `IMAGE_EXPORT_DIRECTORY`, binary-search lookup |
 | DLL loader | `kernel/loader/dll_loader.cpp` | Maps a DLL into a process, applies relocs, parses EAT |
 | NT syscall dispatch | `kernel/subsystems/win32/nt_dispatch.cpp`, `nt_syscall_entry.S` | NT-call entry, routes to the generated table. GAP: not wired; vector 0x2E stays a DPL0 gate (Design-Decisions "IDT vector 0x2E stays DPL0") |
-| Translator DLLs | `userland/libs/{kernel32,ntdll,user32,gdi32,...}` | 44 production DLLs, ~1100 exports |
+| Translator DLLs | `userland/libs/{kernel32,ntdll,user32,gdi32,...}` | Preloaded from `kPreloadTable` / `kPreloadTablePe32` (`kernel/proc/spawn.cpp`); counts in Project Statistics in [Home](../Home.md) |
 | Flat-stubs page (legacy) | `kernel/subsystems/win32/thunks.cpp` | Fallback for anything not yet ported to a real DLL |
 
 ### Retiring the legacy thunk page
@@ -131,6 +132,8 @@ per-thread values with slot generations so a recycled index cannot
 reveal stale data from an earlier lifetime.
 PE32 uses its separate i386 companion DLL and unresolved-import
 gateway, so it is intentionally outside this x64 retirement policy.
+The full list of retired names is
+`kernel/subsystems/win32/thunk_retirement_wave1.inc`.
 For PE32+, a kernel32/kernelbase/API-set ordinal import may bind a real
 preloaded EAT ordinal, but an ordinal miss is fatal: `#<ordinal>` has no
 trustworthy name for either the manifest or the legacy table and must
@@ -183,10 +186,11 @@ on another primitive under test. The older compatibility-zoo
 `interlock_smoke` now exits nonzero on any failed subcheck instead of
 printing an unconditional final PASS.
 
-### NT syscall handlers (17 `*_syscall.cpp` TUs)
+### NT syscall handlers (25 `*_syscall.cpp` TUs)
 
 Each TU owns one resource family; the kernel routes each `SYS_*`
-through the relevant TU. One subsystem per file (CLAUDE.md rule):
+through the relevant TU. One subsystem per file (CLAUDE.md rule). The
+main ones:
 
 | TU | Resource family |
 |----|-----------------|
@@ -232,7 +236,7 @@ raised inside our syscall path.
 
 `kernel/subsystems/win32/nt_coverage.cpp` prints a boot-log
 scoreboard from the generated tables in
-`nt_syscall_table_generated.h`: **50 / 292 bedrock NT calls**
+`nt_syscall_table_generated.h`: **63 / 292 bedrock NT calls**
 (present on every Windows XP→Win11 build) are wired to a DuetOS
 syscall, against a **489-entry full table** of every NT syscall
 known on the target Windows version. See
@@ -244,12 +248,10 @@ When a PE spawns:
 
 1. PE bytes validated; `PeReport` summarises every directory.
 2. New `mm::AddressSpace` allocated.
-3. **Preload set:** all 44 production DLLs in `userland/libs/` (plus
-   2 `customdll*` test fixtures) mapped into the new AS on real
-   hardware. Under `arch::IsEmulator()` the 9 entries flagged
-   `essential=false` (7 production DLLs + 2 fixtures) are skipped to
-   keep CI runs short; the 37 essential production entries always
-   map. On-demand `LoadLibraryA/W/Ex` and `FreeLibrary` run via
+3. **Preload set:** `kPreloadTable` (32-bit: `kPreloadTablePe32`) is
+   mapped into the new AS. Under `arch::IsEmulator()` a non-essential
+   entry loads only when the .exe or a DLL beside it imports it. On-demand
+   `LoadLibraryA/W/Ex` and `FreeLibrary` run via
    `SYS_DLL_LIFECYCLE` (`233`) + `SYS_DLL_LOAD_FROM_PATH` (`205`) with
    ring-3 `DllMain` (`DLL_PROCESS_ATTACH`/`DETACH`), refcounting,
    `FALSE` rollback + `DllUnload` unmapping, and static-TLS pinning
@@ -284,22 +286,26 @@ Per-process cost: ~96 frames for the preloaded DLL set.
   fixes it forced through stay in tree and the same
   invocation works against a binary the operator drops into
   FAT32 `/lib/` at boot.
-- **Windowed Win32 PEs** (`windowed_hello`) — Phase 6, end-to-end on
-  every boot.
+- **Windowed Win32 PEs** (`windowed_hello`) — since Phase 6. It
+  starts by itself only on bare metal; under QEMU start it from the
+  shell with `peexec /bin/windowed_hello.exe` (administrator only).
 - **Live Internet** (DNS + TCP to a real Internet host) — Phase 6.
 
 See [History](../getting-started/History.md) for the full evolution.
 
 ## What Doesn't Work (Yet)
 
-- **COM apartments**, real `CoInitialize` / `CoCreateInstance`.
-- **DirectX rendering** beyond Clear + Present (`Draw*` returns
-  `E_NOTIMPL`).
-- **Common controls, scroll bars, outline fonts, multi-threaded
-  message queues**.
-- **Most of `winsock2`'s asynchronous surface** (synchronous BSD
-  socket subset works).
-- **Arbitrary file writes** through the FS write paths.
+- **Cross-process COM**: DCOM, cross-process apartments, OBJREF
+  marshalling.
+- **Real file pickers** (`IFileOpenDialog::Show` returns `S_FALSE`).
+- **GPU-executed rendering** (D3D and Vulkan run on the CPU).
+- **Common controls** (ListView, TreeView, Toolbar, Rebar), **selecting an
+  outline font face**, **multi-threaded message queues**.
+- **Menus and scroll-bar calls in 32-bit programs** (`user32_32` has no
+  `SetScrollInfo`).
+
+Per-export status is in
+[Win32 Surface Status](../reference/Win32-Surface-Status.md).
 
 ## Threading & Locking Model
 

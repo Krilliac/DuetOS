@@ -740,26 +740,14 @@ __declspec(dllexport) void* DecodePointer(void* Ptr)
     return Ptr;
 }
 
+extern DWORD kernel32_wait_multiple_objects_ex(DWORD nCount, const HANDLE* lpHandles, BOOL bWaitAll,
+                                               DWORD dwMilliseconds, BOOL bAlertable);
+
 __declspec(dllexport) DWORD WaitForMultipleObjects(DWORD nCount, const HANDLE* lpHandles, BOOL bWaitAll,
                                                    DWORD dwMilliseconds)
 {
-    long long rv;
-    register long long r10_reg __asm__("r10") = (long long)(unsigned long long)dwMilliseconds;
-    __asm__ volatile("int $0x80"
-                     : "=a"(rv)
-                     : "a"((long long)48), /* SYS_WAIT_MULTI */
-                       "D"((long long)(unsigned long long)nCount), "S"((long long)(UINT_PTR)lpHandles),
-                       "d"((long long)(unsigned long long)bWaitAll), "r"(r10_reg)
-                     : "memory");
-    /* WAIT_FAILED: a bad count, else a handle the kernel cannot wait on (a
-     * closed or stale process handle fails the whole wait). */
-    if ((DWORD)rv == 0xFFFFFFFFu)
-        SetLastError(nCount == 0 || nCount > 64 ? 87u /* ERROR_INVALID_PARAMETER */ : 6u /* ERROR_INVALID_HANDLE */);
-    return (DWORD)rv;
+    return kernel32_wait_multiple_objects_ex(nCount, lpHandles, bWaitAll, dwMilliseconds, 0);
 }
-
-extern DWORD kernel32_wait_multiple_objects_ex(DWORD nCount, const HANDLE* lpHandles, BOOL bWaitAll,
-                                               DWORD dwMilliseconds, BOOL bAlertable);
 
 __declspec(dllexport) DWORD WaitForMultipleObjectsEx(DWORD nCount, const HANDLE* lpHandles, BOOL bWaitAll,
                                                      DWORD dwMilliseconds, BOOL bAlertable)

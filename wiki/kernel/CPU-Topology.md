@@ -37,52 +37,52 @@ Three scheduler paths consume `cluster_id`:
 
    ```
    pass 0: for each peer in round-robin order, skip if peer.cluster_id != self.cluster_id; try steal
-   pass 1: for each peer in round-robin order, skip if peer.cluster_id == self.cluster_id; try steal
+   pass 1: visit the other-cluster peers nearest first (ACPI SLIT distance); try steal
    ```
 
 2. **Wake placement** (`PickClusterPlacement`, on every Normal-band
-   wake-side enqueue). Routes from the task's `last_cpu` to the
-   least-loaded peer in the same cluster when `last_cpu.runq_normal_len
-   - peer.runq_normal_len ≥ kClusterPlacementMargin (2)`. Cross-cluster
-   peers are skipped; cross-cluster routing is the work-stealing
-   pass-1 fallback's job.
+   wake-side enqueue). An idle CPU always wins: `last_cpu`, then a
+   wholly idle core and any idle CPU in its cluster, then the same
+   outside the cluster. With every allowed CPU busy it routes from
+   `last_cpu` to the least-loaded peer in the same cluster when the load
+   differs by `≥ kClusterPlacementMargin (2)`. `SchedPlacementInit`
+   turns the topology into the CPU sets this uses, right after
+   `TopologyAssignClusters`.
 
 3. **Periodic active load balancing** (`PeriodicBalanceTick`, fired
-   from `OnTimerTick` every `kBalancePeriodTicks` per CPU,
-   phase-shifted by `cpu_id`). Pulls one Ready task from the heaviest
-   same-cluster peer when the imbalance is `≥ kBalanceMargin (4)`.
-   Same-cluster only — see `kernel/sched/sched.cpp` `PickBalanceVictim`
-   for the design rationale.
+   from every CPU's timer tick once per `kBalancePeriodTicks`,
+   phase-shifted by `cpu_id`). Pulls one Ready task from the peer with
+   the highest distance-weighted excess load, `≥ kBalanceMargin (4)`
+   within a NUMA node and proportionally more across nodes — see
+   `kernel/sched/sched.cpp` `PickBalanceVictim`.
 
-4. **SMT-aware placement** (`EffectiveLoad`, consumed by
+4. **SMT- and hybrid-aware placement** (`EffectiveLoad`, consumed by
    `PickClusterPlacement` and `PickBalanceVictim`). Effective load =
-   `runq_normal_len + kSmtSiblingPenalty (2)` when a CPU's SMT sibling
-   already has Normal-band work, else the raw length. Set equal to
-   `kClusterPlacementMargin` so a fully-idle physical core always wins
+   Normal tasks on the CPU, queued and running, `+ kSmtSiblingPenalty
+   (2)` when a CPU's SMT sibling already has Normal-band work, plus
+   `kHybridEcorePenalty` for an E-core while a P-core is idle. The SMT
+   penalty equals `kClusterPlacementMargin`, so a fully idle physical core wins
    placement over an SMT sibling of a busy core with the same
    no-oscillation equilibrium. **`StealNormalFromPeer` is intentionally
    *not* SMT-weighted**: it is the idle-pull path, so `self` is going
    idle and handing it work can never create a two-on-one-core
-   situation — weighting it would only risk the byte-for-byte non-SMT
-   ordering invariant for zero benefit. On non-SMT / undecoded CPUs
-   (`core_group == kTopologyUnknownCoreGroup` or `smt_sibling_count ==
-   0`) `EffectiveLoad` returns the raw length verbatim, so every
-   decision stays byte-for-byte identical to the pre-SMT scheduler.
+   situation. On non-hybrid CPUs without SMT or a decoded topology,
+   `EffectiveLoad` adds no penalty.
 
-No new locks. `g_sched_lock` still covers all per-CPU runqueue access. `cluster_id` is a `u16` field on `cpu::PerCpu`, appended past the syscall-stub-relevant offsets (`kPerCpuKernelRsp = 32`, `kPerCpuUserRspScratch = 40` are guarded by `static_assert`s in `kernel/cpu/percpu.h`).
+Each runqueue has its own lock; stealing and balancing try-lock the peer (`SpinLockTryGuard`). `g_sched_lock` still covers the blocking paths. `cluster_id` is a `u16` field on `cpu::PerCpu`, appended past the syscall-stub-relevant offsets (`kPerCpuKernelRsp = 32`, `kPerCpuUserRspScratch = 40` are guarded by `static_assert`s in `kernel/cpu/percpu.h`).
 
 ## Init order
 
 | # | Where | Call |
 |---|-------|------|
 | 1 | `kernel/acpi/acpi.cpp` tail of `AcpiInit` | `srat::SratInit(srat_hdr)` |
-| 2 | `kernel/core/main.cpp` after `PerCpuInitBsp()` | `cpu::TopologyInitBsp()` |
-| 3 | `kernel/arch/x86_64/smp.cpp` in `ApEntryFromTrampoline` **before** the `online_flag = 1` write | `cpu::TopologyInitAp(cpu_id)` |
+| 2 | `kernel/core/boot_bringup.cpp` after `PerCpuInitBsp()` | `cpu::TopologyInitBsp()` |
+| 3 | `kernel/arch/x86_64/smp.cpp` `CpuhpStartTopology`, on the AP **before** it publishes its ready token | `cpu::TopologyInitAp(cpu_id)` |
 | 4 | `kernel/core/main.cpp` after `SmpStartAps()` returns | `cpu::TopologyAssignClusters(); cpu::TopologyDump();` |
 
 `TopologyAssignClusters` (step 4) also runs `AssignCoreGroups()` at its tail, after every row's `cluster_id` is finalized — the SMT `core_group` / `smt_sibling_count` / `smt_primary` fields are derived there. No new init step or rendezvous: it reuses the same one-shot-on-BSP point, so the order above is unchanged.
 
-The trampoline sets `online_flag = 1` only after the AP has populated its own `k_topo[cpu_id]` row. The BSP's `WaitForApOnline` poll inside `SmpStartAps` therefore doubles as the rendezvous on AP topology decode — no separate done flag, no race when `TopologyAssignClusters` runs.
+The AP publishes its ready token only after it has filled its own `k_topo[cpu_id]` row. The BSP's `WaitForApReady(attempt_token)` poll inside `SmpStartAps` (one token per start attempt) therefore doubles as the rendezvous on AP topology decode: no separate done flag, no race when `TopologyAssignClusters` runs.
 
 ## Failure handling
 
@@ -203,7 +203,7 @@ reintroduces a real bug. `CpuhpBringUp` loads the AP's IDT and enables its
 LAPIC, so a fixed-vector IPI aimed at a mid-bring-up AP is *accepted and
 left pending* — but the AP still runs with IF=0 until `SchedEnterOnAp`
 reaches `sti`, two serial writes and an allocating scheduler join later.
-The BSP sets `online = true` well before that (`smp.cpp:1206`), so an
+The BSP sets `online = true` well before that, so an
 `online`-gated mask counts a CPU that cannot ack. The requestor then burns
 its bounded spin (`kSpinLimit = 1e6` `pause`, ~17 ms at 3 GHz), logs
 `tlb shootdown timeout`, and proceeds on a stale writable TLB entry.
@@ -242,25 +242,26 @@ across 6 boots at SMP=8; 0 across 6 after the fix.
 - `kernel/cpu/percpu.h` — `PerCpu.cluster_id` (with offset `static_assert`s)
 - `kernel/sched/sched.cpp` — `StealNormalFromPeer` two-pass loop, `PickClusterPlacement` wake-side router, `PickBalanceVictim` / `PeriodicBalanceTick` periodic balancer
 - `kernel/arch/x86_64/smp.cpp` — `TopologyInitAp` invocation in `ApEntryFromTrampoline`
-- `kernel/core/main.cpp` — `TopologyInitBsp` + `TopologyAssignClusters` + `TopologyDump` wiring
+- `kernel/core/boot_bringup.cpp` — `TopologyInitBsp` wiring
+- `kernel/core/main.cpp` — `TopologyAssignClusters` + `TopologyDump` wiring
 - `kernel/debug/probes.h` / `probes.cpp` — `kTopologyParseFailed`
 
 ## Known Limits / GAPs
 
-- **NUMA-unaware frame allocator detail** — SRAT NUMA ranges feed
-  `cluster_id`, but the frame allocator itself is still a single global
-  pool; per-node pools are deferred (see [Memory Management](Memory-Management.md)).
+- **NUMA preference only** — `AllocateFrame` prefers frames of the
+  calling CPU's SRAT node and falls back to any node
+  (see [Memory Management](Memory-Management.md)).
 - **SRAT entries with `apic_id >= 256`** — logged once and skipped,
   out of v0 scope (see [Failure handling](#failure-handling) above).
 - The deferred follow-on slices below.
 
 ## Follow-on slices (deferred)
 
-- **Per-cluster runqueue split** — decompose `g_sched_lock` along cluster boundaries; intra-cluster moves bypass the global lock. Roadmap entry **B2-followup**.
+- **Per-cluster runqueue split** — decompose `g_sched_lock` along cluster boundaries; intra-cluster moves bypass the global lock.
 - **Cluster-broadcast IPIs** — extend `arch::SmpSendIpi` with cluster-scoped destination bits when `x2APIC` cluster mode is in use.
 
 ## Related pages
 
 - [Scheduler](Scheduler.md) — work-stealing and per-CPU runqueues
 - [SMP AP Bringup Scope](../advanced/SMP-AP-Bringup-Scope.md) — AP enumeration and bring-up
-- [Memory Management](Memory-Management.md) — frame allocator (NUMA-unaware today)
+- [Memory Management](Memory-Management.md) — frame allocator (node-local preference)

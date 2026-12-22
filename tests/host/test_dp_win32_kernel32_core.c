@@ -6,8 +6,6 @@
  *    without signed-negation UB, roll back g_tp_thread_started if CreateThread
  *    fails, close the service thread handle on spawn, and serialize timer table
  *    mutations safely with CloseThreadpoolTimer. */
-#define _GNU_SOURCE 1
-#include "dp_win32_int80_trap.h"
 #include "w2a_c_check.h"
 
 #include <limits.h>
@@ -106,14 +104,19 @@ long long syscall_get_tid(void)
     return 1LL;
 }
 void syscall_yield(void) {}
+static DWORD g_wait_count = 0;
+static const HANDLE* g_wait_handles = 0;
+static BOOL g_wait_all = 0;
+static DWORD g_wait_ms = 0;
+static BOOL g_wait_alertable = 1;
 DWORD kernel32_wait_multiple_objects_ex(DWORD n, const HANDLE* h, BOOL a, DWORD ms, BOOL al)
 {
-    (void)n;
-    (void)h;
-    (void)a;
-    (void)ms;
-    (void)al;
-    return 0u;
+    g_wait_count = n;
+    g_wait_handles = h;
+    g_wait_all = a;
+    g_wait_ms = ms;
+    g_wait_alertable = al;
+    return 0x102u;
 }
 HANDLE CreateThread(void* sa, SIZE_T stk, ThreadStartFn fn, void* param, DWORD flags, DWORD* tid)
 {
@@ -212,28 +215,14 @@ static void test_exit_process_ends_the_process(void)
     W2A_EXPECT(g_exit_code == 7u);
 }
 
-/* SYS_WAIT_MULTI fails the whole wait for a closed or stale process handle;
- * WaitForMultipleObjects must say why, like WaitForSingleObject does. Runs
- * last: the int 0x80 trap stays installed. */
-static void test_wait_multiple_failure_sets_last_error(void)
+/* The wait itself, and the last error it sets, is in kernel32_sync.c (see
+ * test_dp_win32_kernel32_sync.c); this must hand everything over unchanged. */
+static void test_wait_multiple_forwards(void)
 {
     const HANDLE handles[2] = {(HANDLE)0x1700ULL, (HANDLE)0x1701ULL};
-    W2A_EXPECT(dp_int80_trap_install() == 0);
-
-    g_int80_reply = 0xFFFFFFFFLL;
-    g_w2a_last_error = 0u;
-    W2A_EXPECT(WaitForMultipleObjects(2u, handles, 0, 0u) == 0xFFFFFFFFu);
-    W2A_EXPECT(g_w2a_last_error == 6u /* ERROR_INVALID_HANDLE */);
-
-    g_w2a_last_error = 0u;
-    W2A_EXPECT(WaitForMultipleObjects(65u, handles, 0, 0u) == 0xFFFFFFFFu);
-    W2A_EXPECT(g_w2a_last_error == 87u /* ERROR_INVALID_PARAMETER */);
-
-    /* A satisfied or timed-out wait leaves the last error alone. */
-    g_int80_reply = 0x102LL;
-    g_w2a_last_error = 0u;
-    W2A_EXPECT(WaitForMultipleObjects(2u, handles, 0, 0u) == 0x102u);
-    W2A_EXPECT(g_w2a_last_error == 0u);
+    W2A_EXPECT(WaitForMultipleObjects(2u, handles, 1, 50u) == 0x102u);
+    W2A_EXPECT(g_wait_count == 2u && g_wait_handles == handles);
+    W2A_EXPECT(g_wait_all == 1 && g_wait_ms == 50u && g_wait_alertable == 0);
 }
 
 int main(void)
@@ -241,6 +230,6 @@ int main(void)
     test_foreign_process_handle_fail_closed();
     test_threadpool_timer_hardening();
     test_exit_process_ends_the_process();
-    test_wait_multiple_failure_sets_last_error();
+    test_wait_multiple_forwards();
     return w2a_finish("dp_win32_kernel32_core");
 }

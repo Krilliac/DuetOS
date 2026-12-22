@@ -32,7 +32,7 @@
  *     collection summaries).
  *   - Per-field usage tables (a real driver would want to know
  *     "byte 2 bit 3 is KEY_CAPSLOCK" — we just count bits).
- *   - Value mapping (logical/physical min/max scaling).
+ *   - Physical units (Physical Minimum / Maximum, Unit).
  *
  * References:
  *   - USB HID 1.11 §6.2.2 "Report Descriptor"
@@ -123,13 +123,18 @@ bool HidParseDescriptor(const u8* buf, u32 len, HidReportSummary* out);
 /// or 16 bits in shipping hardware. `is_signed` is true for
 /// relative axes (X / Y / wheel / horizontal tilt — Logical
 /// Minimum < 0); false for absolute fields (button bits, report
-/// IDs, digitizer pressure).
+/// IDs, digitizer pressure). `is_absolute` is the Input item's
+/// Relative bit inverted: the field is a position in
+/// [logical_min, logical_max], not a movement.
 struct HidMouseField
 {
     bool present;
     bool is_signed;
     u8 bit_size;
+    bool is_absolute;
     u32 bit_offset; ///< from the start of the report bit stream
+    i32 logical_min;
+    i32 logical_max;
 };
 
 /// Resolved mouse-report layout. `report_size_bits` is the total

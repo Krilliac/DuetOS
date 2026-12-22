@@ -740,6 +740,7 @@ if(MINGW_W64_GCC)
         COMMAND "${CMAKE_COMMAND}" -E touch "${DUETOS_SMOKE_PE_STAMP}"
         DEPENDS "${DUETOS_SMOKE_PE_BUILD_SCRIPT}" ${DUETOS_SMOKE_PE_SOURCES}
                 "${CMAKE_SOURCE_DIR}/userland/apps/smoke_common.h"
+                "${CMAKE_SOURCE_DIR}/userland/apps/wait_smoke/wait_tests.h"
         COMMENT "Compiling source-built Win32 smoke PE fixtures"
         VERBATIM)
 else()
@@ -759,6 +760,30 @@ else()
     message(STATUS "  After installing, re-run cmake configure (or rebuild with --fresh) to pick it up.")
 endif()
 add_custom_target(duetos-smoke-pes DEPENDS "${DUETOS_SMOKE_PE_STAMP}")
+
+# pe32_wait.exe - the WaitForMultipleObjects checks of wait_smoke, built as
+# i386 so the PE32 kernel32 path is graded by the same assertions. Built with
+# clang + lld, so it needs only the mingw-w64 headers, not the i686 compiler.
+if(MINGW_W64_GCC)
+    duetos_embed_blob(generated_pe32_wait_pe.h
+        SCRIPT     "${CMAKE_SOURCE_DIR}/tools/build/build-pe32-wait.sh"
+        SRC        "${CMAKE_SOURCE_DIR}/userland/apps/pe32_wait/pe32_wait.c"
+        EXTRA_DEPS
+            "${CMAKE_SOURCE_DIR}/userland/apps/pe32_wait/kernel32_x86.def"
+            "${CMAKE_SOURCE_DIR}/userland/apps/smoke_common.h"
+            "${CMAKE_SOURCE_DIR}/userland/apps/wait_smoke/wait_tests.h"
+        COMMENT    "Compiling + embedding pe32_wait.exe (i386 WaitForMultipleObjects)")
+else()
+    add_custom_command(
+        OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/generated_pe32_wait_pe.h"
+        COMMAND python3 "${DUETOS_EMBED_BLOB_SCRIPT}" --empty
+                "${CMAKE_CURRENT_BINARY_DIR}/generated_pe32_wait_pe.h"
+                kBinPe32WaitBytes --namespace "duetos::fs::generated"
+        DEPENDS "${DUETOS_EMBED_BLOB_SCRIPT}"
+        COMMENT "Emitting pe32_wait PE stub (mingw-w64 headers absent)"
+        VERBATIM)
+    list(APPEND DUETOS_KERNEL_SHARED_SOURCES "${CMAKE_CURRENT_BINARY_DIR}/generated_pe32_wait_pe.h")
+endif()
 
 # Side-by-side DLL fixture (SXSTEST.EXE + SXSLIB.DLL). Unlike every
 # other PE fixture here these are deliberately NOT embedded into the
@@ -1318,6 +1343,7 @@ duetos_embed_smoke_pe(paths2_smoke   kBinPaths2SmokeBytes)
 duetos_embed_smoke_pe(advapi_smoke   kBinAdvapiSmokeBytes)
 duetos_embed_smoke_pe(heap3_smoke    kBinHeap3SmokeBytes)
 duetos_embed_smoke_pe(thread3_smoke  kBinThread3SmokeBytes)
+duetos_embed_smoke_pe(wait_smoke     kBinWaitSmokeBytes)
 duetos_embed_smoke_pe(wstr_smoke     kBinWstrSmokeBytes)
 duetos_embed_smoke_pe(intl_smoke     kBinIntlSmokeBytes)
 duetos_embed_smoke_pe(disp_smoke     kBinDispSmokeBytes)
@@ -1524,6 +1550,7 @@ duetos_embed_blob(generated_kernel32_32_dll.h
     EXTRA_DEPS
         ${_kernel32_32_srcs}
         "${CMAKE_SOURCE_DIR}/userland/libs/kernel32_32/kernel32_32.def"
+        "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_handle_bands.h"
         "${CMAKE_SOURCE_DIR}/userland/libs/common/duet32_syscall.h"
         "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_seh32.h"
         "${CMAKE_SOURCE_DIR}/userland/libs/user32_32/user32_32_mui_paths.h"
@@ -1593,11 +1620,14 @@ macro(duetos_embed_32bit_stub_dll name base_va symbol)
     elseif("${name}" STREQUAL "steam_api")
         list(APPEND _extra_32_deps "${CMAKE_SOURCE_DIR}/userland/libs/steam_api/steam_appid_parse.h")
     elseif("${name}" STREQUAL "ntdll")
-        list(APPEND _extra_32_deps "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_seh32.h")
+        list(APPEND _extra_32_deps
+            "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_handle_bands.h"
+            "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_seh32.h")
     elseif("${name}" STREQUAL "vcruntime140")
         list(APPEND _extra_32_deps
             "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_seh32.h"
-            "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_cxx_throw32.h")
+            "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_cxx_throw32.h"
+            "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_cxx_frame32.h")
     elseif("${name}" STREQUAL "advapi32")
         list(APPEND _extra_32_deps
             "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_security_acl.h"
@@ -1731,6 +1761,18 @@ duetos_embed_blob(generated_cxxeh_pe.h
         "${CMAKE_CURRENT_BINARY_DIR}/generated_vcruntime140_dll.h"
     COMMENT "Compiling + embedding cxxeh_pe.exe (clang-windows C++ throw/catch)")
 
+# pe32_cxxeh.exe - the same for 32-bit programs: i386 __CxxFrameHandler3 over
+# the fs:[0] chain. Built with clang + lld against the import libraries of
+# our own i386 DLLs, so it needs no i686 mingw.
+duetos_embed_blob(generated_pe32_cxxeh_pe.h
+    SCRIPT  "${CMAKE_SOURCE_DIR}/tools/build/build-pe32-cxxeh.sh"
+    SRC     "${CMAKE_SOURCE_DIR}/userland/apps/pe32_cxxeh/pe32_cxxeh.cpp"
+    EXTRA_DEPS
+        "${CMAKE_CURRENT_BINARY_DIR}/generated_kernel32_32_dll.h"
+        "${CMAKE_CURRENT_BINARY_DIR}/generated_vcruntime140_32_dll.h"
+        "${CMAKE_SOURCE_DIR}/userland/apps/pe32_cxxeh/msvcrt_x86.def"
+    COMMENT "Compiling + embedding pe32_cxxeh.exe (i386 C++ throw/catch)")
+
 duetos_embed_blob(generated_dbghelp_dll.h
     SCRIPT  "${CMAKE_SOURCE_DIR}/tools/build/build-dbghelp-dll.sh"
     SRC     "${CMAKE_SOURCE_DIR}/userland/libs/dbghelp/dbghelp.c"
@@ -1851,6 +1893,9 @@ macro(duetos_stub_dll name base_va exports)
         list(APPEND _extra_stub_deps "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_process_exit.h")
     elseif("${name}" STREQUAL "shlwapi")
         list(APPEND _extra_stub_deps "${CMAKE_SOURCE_DIR}/userland/libs/kernel32/kernel32_wpath.h")
+    elseif("${name}" MATCHES "^(winhttp|wininet)$")
+        # HTTP response framing shared by the two clients.
+        list(APPEND _extra_stub_deps "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_http_framing.h")
     elseif("${name}" STREQUAL "bcrypt")
         # MD5 / SHA-1 / SHA-256 cores shared with advapi32.dll; AES shared with the CryptoAPI core.
         list(APPEND _extra_stub_deps

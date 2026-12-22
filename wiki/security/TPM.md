@@ -97,7 +97,7 @@ even locally.
 | Measured-boot tripwire | REAL | See below |
 | Seal / unseal | REAL | Big-endian marshalling + response validation (`CreatePrimary`, `Create`, `Load`, `Unseal`, `StartAuthSession`, `PolicyPCR`, `PolicyGetDigest`) in `tpm_wire.h`, software PCR policy digest builder in `tpm_seal.h`, and `TpmSeal` / `TpmUnseal` in `tpm.cpp` (`kObjUserWithAuth` cleared so password auth cannot bypass PCR policy) |
 | CRB interface | REAL | Start method 7 (AMD fTPM / Intel PTT): `TpmCrbTransactHardened` in `tpm.cpp` (locality, Ready/Idle, bounded `CTRL_START` polling with cancel) over the `tpm_crb` register model; same allow-list gate as TIS |
-| NV monotonic counters | REAL | `NV_DefineSpace` / `NV_ReadPublic` / `NV_Increment` / `NV_Read` in `tpm_nv.{h,cpp}`; kernel API `TpmNvCounterEnsure` / `TpmNvCounterRead` / `TpmNvCounterReadAnchored` (also reports whether `NV_ReadPublic` proved the counter when the value read fails) / `TpmNvCounterIncrement` in `tpm.h`. Consumed by the auth-store rollback epoch (`security/seal_boot.cpp`) and the sealed-baseline epoch (`tpm_baseline_boot.cpp`). See "NV monotonic counters" below |
+| NV monotonic counters | REAL | `NV_DefineSpace` / `NV_ReadPublic` / `NV_Increment` / `NV_Read` in `tpm_nv.{h,cpp}`; kernel API `TpmNvCounterEnsure` / `TpmNvCounterRead` / `TpmNvCounterReadAnchored` (also reports whether `NV_ReadPublic` proved the counter when the value read fails) / `TpmNvCounterIncrement` in `tpm.h`. Consumed by the auth-store and RBAC-store rollback epochs (`security/seal_boot.cpp`), the update floor (`security/seal_update_floor.cpp`) and the sealed-baseline epoch (`tpm_baseline_boot.cpp`). See "NV monotonic counters" below |
 
 Registers are at the architectural window `0xFED40000`. That covers a
 discrete LPC/SPI chip and an fTPM in AMD PSP or Intel PTT identically —
@@ -142,6 +142,10 @@ What is measured:
 The composite is SHA-256 over PCR 0-7, 10 and 11, each **read back from
 the chip** rather than computed locally — that is what makes anything
 else that extended a PCR visible.
+
+PCR 10 is reported by the kernel itself. It does not hash the kernel file,
+so a modified kernel that reports the same git hash and branch gives the
+same value.
 
 Two exclusions are deliberate and were both found by running the thing:
 
@@ -270,7 +274,7 @@ against a wire-level fake TPM; `tests/host/test_tpm_nv_w2t.cpp` covers
 A TPM NV counter only ever increases; it is what lets a sealed store
 notice that an older copy of itself was put back (rollback).
 
-**Indices.** All three live in the Owner range of the TCG *Registry of
+**Indices.** All five live in the Owner range of the TCG *Registry of
 Reserved TPM 2.0 Handles and Localities* v1.1 rev 1.00, Table 2
 (`01 80 00 00`..`01 BF FF FF`, "OS or application specific usages" per
 Table 3). The registry assigns nothing inside that range, so a value
@@ -282,6 +286,8 @@ refused, never adopted.
 | `0x018D0E00` (`nv::kNvIndexRollbackCounter`) | Auth-store rollback epoch. Defined at key provisioning, incremented once per sealed auth-store save (`security/seal_store.cpp`) |
 | `0x018D0E01` (`nv::kNvIndexSelfTestCounter`) | Boot self-test only, so the self-test's per-boot increment never moves the rollback epoch |
 | `0x018D0E02` (`nv::kNvIndexBaselineCounter`) | Sealed measured-boot baseline epoch. Incremented only by a `tpm.baseline=seal` provisioning (the first one also defines it and spends one increment initialising it); read on every boot check |
+| `0x018D0E03` (`nv::kNvIndexRbacRollbackCounter`) | RBAC-store (`RBAC.DUE`) rollback epoch (`security/seal_store.cpp`) |
+| `0x018D0E04` (`nv::kNvIndexUpdateFloorCounter`) | Update anti-rollback floor (`security/seal_update_floor.cpp`) |
 
 **Attributes** (`nv::kCounterAttributes` = `0x02040014`):
 `TPM_NT_COUNTER | AUTHWRITE | AUTHREAD | NO_DA`, SHA-256 nameAlg, empty

@@ -48,6 +48,17 @@ void RtlRestoreContext(void* ctx, void* rec)
     __builtin_trap();
 }
 
+unsigned int ntdll_run_user_apcs(void)
+{
+    return 0;
+}
+
+int dp_ntdll_wait(unsigned long long handle)
+{
+    const long long poll = 0;
+    return NtWaitForSingleObject((HANDLE)handle, 0, &poll);
+}
+
 /* which: 0 second chance, 1 unhandled first chance, 2 RtlUnwindEx with no
  * continuation, 3 NtContinue(NULL). */
 void dp_fatal_ntdll(int which, unsigned int code)

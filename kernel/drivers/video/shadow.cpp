@@ -78,6 +78,16 @@ inline u8 AtlasAlphaBilinearQ8(u32 ax_q8, u32 ay_q8)
     return static_cast<u8>((res > 255U) ? 255U : res);
 }
 
+// Falloff alpha `k` pixels out from the window edge for a bloom of
+// `radius` pixels: the atlas's edge profile (its y = 0 row), stretched to
+// `radius` and filtered. The straight strips and the corner pieces all
+// take the falloff along their seam from this one expression, so the
+// strips meet the corners without a step at any radius.
+inline u8 EdgeFalloffAlpha(u32 k, u32 radius)
+{
+    return AtlasAlphaBilinearQ8((k * (kShadowAtlasSize << 8)) / radius, 0U);
+}
+
 // Paint one of the four corner quadrants. (qx, qy) selects the
 // direction: (-1, -1) = TL, (+1, -1) = TR, (-1, +1) = BL,
 // (+1, +1) = BR. (cx, cy) is the corner-pixel anchor (just
@@ -131,9 +141,9 @@ void PaintCorner(i32 cx, i32 cy, u32 radius, u8 opacity, u32 colour, int qx, int
     }
 }
 
-// Paint a vertical edge strip (left or right of the window) by
-// sampling the atlas y=0 row — the "edge alpha" curve. qx = -1
-// paints to the left of `ex`, +1 to the right.
+// Paint a vertical edge strip (left or right of the window) from the
+// edge falloff profile (`EdgeFalloffAlpha`). qx = -1 paints to the left
+// of `ex`, +1 to the right.
 void PaintVEdge(i32 ex, i32 y0, u32 h, u32 radius, u8 opacity, u32 colour, int qx, u32 fb_w, u32 fb_h)
 {
     if (h == 0 || fb_w == 0 || fb_h == 0)
@@ -152,8 +162,7 @@ void PaintVEdge(i32 ex, i32 y0, u32 h, u32 radius, u8 opacity, u32 colour, int q
 
     for (u32 dx = 0; dx < radius; ++dx)
     {
-        const u32 ax = (dx * kShadowAtlasSize) / radius;
-        const u32 argb = ShadowArgb(AtlasAlpha(ax, 0), opacity, colour);
+        const u32 argb = ShadowArgb(EdgeFalloffAlpha(dx, radius), opacity, colour);
         if (argb == 0)
         {
             continue;
@@ -167,8 +176,8 @@ void PaintVEdge(i32 ex, i32 y0, u32 h, u32 radius, u8 opacity, u32 colour, int q
     }
 }
 
-// Horizontal edge strip (top or bottom). Symmetric to
-// PaintVEdge — samples the atlas x=0 column.
+// Horizontal edge strip (top or bottom). Symmetric to PaintVEdge, and
+// drawn from the same profile.
 void PaintHEdge(i32 x0, i32 ey, u32 w, u32 radius, u8 opacity, u32 colour, int qy, u32 fb_w, u32 fb_h)
 {
     if (w == 0 || fb_w == 0 || fb_h == 0)
@@ -187,8 +196,7 @@ void PaintHEdge(i32 x0, i32 ey, u32 w, u32 radius, u8 opacity, u32 colour, int q
 
     for (u32 dy = 0; dy < radius; ++dy)
     {
-        const u32 ay = (dy * kShadowAtlasSize) / radius;
-        const u32 argb = ShadowArgb(AtlasAlpha(0, ay), opacity, colour);
+        const u32 argb = ShadowArgb(EdgeFalloffAlpha(dy, radius), opacity, colour);
         if (argb == 0)
         {
             continue;
@@ -205,9 +213,10 @@ void PaintHEdge(i32 x0, i32 ey, u32 w, u32 radius, u8 opacity, u32 colour, int q
 // Paint one rounded corner quadrant of size `(cr + radius) x (cr + radius)`
 // around arc centre `(arc_cx, arc_cy)` in direction `(qx, qy)` in {-1, +1}^2.
 // Pixels inside the rounded interior (`dx^2 + dy^2 <= (cr - 1)^2`) are left
-// untouched; pixels outside sample radial falloff from `AtlasAlpha(d, 0)`
-// so the shadow joins `PaintVEdge` and `PaintHEdge` seamlessly with zero
-// square corner artefacts.
+// untouched; pixels outside take the same edge falloff profile the strips
+// use, by their distance from the arc, filtered the same way. On the row
+// and column where a corner piece touches `PaintVEdge` / `PaintHEdge` the
+// two give identical alphas (tests/host/test_shadow_edge_join.cpp).
 void PaintRoundedCorner(i32 arc_cx, i32 arc_cy, u32 cr, u32 radius, u8 opacity, u32 colour, int qx, int qy, u32 fb_w,
                         u32 fb_h)
 {
@@ -272,6 +281,109 @@ void PaintRoundedCorner(i32 arc_cx, i32 arc_cy, u32 cr, u32 radius, u8 opacity, 
         {
             FramebufferBlendRgba(static_cast<u32>(clip_x0), static_cast<u32>(py), span_w, 1U, row_buf, span_w);
         }
+    }
+}
+
+// The corner radius the shadow follows for a `w` x `h` object: clamped to
+// half its shorter side and to the 24 px `PaintRoundedCorner` supports. A
+// radius of 0 or 1 is a square corner and comes back as 0.
+u32 ShadowCornerRadius(u32 w, u32 h, u32 corner_radius)
+{
+    u32 cr = RoundedCornerClampRadius(w, h, corner_radius);
+    if (cr > 24U)
+    {
+        cr = 24U;
+    }
+    return (cr <= 1U) ? 0U : cr;
+}
+
+// Columns the rounded corners cut off row `py` of the `w` x `h` object whose
+// top row is `top`: the outline `FramebufferFillRoundRect` paints. A row
+// outside the object has no pixels at all, reported as `w`.
+u32 OutlineRowInset(i64 py, i64 top, u32 w, u32 h, u32 cr)
+{
+    const i64 from_top = py - top;
+    const i64 from_bottom = top + static_cast<i64>(h) - 1 - py;
+    if (from_top < 0 || from_bottom < 0)
+    {
+        return w;
+    }
+    if (from_top < static_cast<i64>(cr))
+    {
+        return RoundedCornerRowInset(cr, static_cast<u32>(from_top));
+    }
+    return (from_bottom < static_cast<i64>(cr)) ? RoundedCornerRowInset(cr, static_cast<u32>(from_bottom)) : 0U;
+}
+
+// Blend `argb` over columns [x0, x1) of row `py`, clipped to the screen.
+void BlendRowSpan(i64 x0, i64 x1, i64 py, u32 argb, u32 fb_w)
+{
+    const i64 cx0 = (x0 < 0) ? 0 : x0;
+    const i64 cx1 = (x1 > static_cast<i64>(fb_w)) ? static_cast<i64>(fb_w) : x1;
+    if (cx0 < cx1)
+    {
+        FramebufferBlendFill(static_cast<u32>(cx0), static_cast<u32>(py), static_cast<u32>(cx1 - cx0), 1U, argb);
+    }
+}
+
+// A shadow moved `shift` rows down (up when negative) from the object that
+// casts it. The object uncovers a band of that shadow on the side it moved
+// to. So the ring is drawn around the object and the band together (the
+// object's own rect made `shift` rows taller, same corners) and the band,
+// which lies inside that outline but outside the object's, is filled at the
+// ring's inner strength. Every pixel is blended at most once, and none
+// inside the object's outline: glass chrome blurs what is under it.
+void PaintShiftedShadow(i32 x, i32 y, u32 w, u32 h, i32 shift, u32 radius, u8 opacity, u32 colour, u32 corner_radius)
+{
+    if (shift == 0)
+    {
+        RenderSoftShadowRounded(x, y, w, h, radius, opacity, colour, corner_radius);
+        return;
+    }
+    if (!FramebufferAvailable())
+    {
+        return;
+    }
+    const auto fb = FramebufferGet();
+    if (fb.width == 0 || fb.height == 0)
+    {
+        return;
+    }
+    // An offset beyond the widest bloom is not a shadow of this object any more.
+    constexpr i32 kMaxShift = 48;
+    shift = (shift > kMaxShift) ? kMaxShift : ((shift < -kMaxShift) ? -kMaxShift : shift);
+    const u32 grow = static_cast<u32>((shift < 0) ? -shift : shift);
+    const i32 hull_y = (shift < 0) ? (y + shift) : y;
+    const u32 hull_h = h + grow;
+    const u32 cr = ShadowCornerRadius(w, h, corner_radius);
+    RenderSoftShadowRounded(x, hull_y, w, hull_h, radius, opacity, colour, cr);
+
+    const u32 argb = ShadowArgb(AtlasAlpha(0U, 0U), opacity, colour);
+    if (argb == 0U)
+    {
+        return;
+    }
+    // Only the rows where the two outlines differ: the uncovered rows and
+    // the object's corner rows next to them.
+    const i64 obj_y = y;
+    const i64 obj_end = obj_y + static_cast<i64>(h);
+    i64 row0 = (shift < 0) ? static_cast<i64>(hull_y) : (obj_end - static_cast<i64>(cr));
+    i64 row1 = (shift < 0) ? (obj_y + static_cast<i64>(cr)) : (obj_end + static_cast<i64>(grow));
+    row0 = (row0 < 0) ? 0 : row0;
+    row1 = (row1 > static_cast<i64>(fb.height)) ? static_cast<i64>(fb.height) : row1;
+    const i64 left = x;
+    const i64 right = left + static_cast<i64>(w);
+    for (i64 py = row0; py < row1; ++py)
+    {
+        const i64 hull_inset = OutlineRowInset(py, hull_y, w, hull_h, cr);
+        const i64 obj_inset = OutlineRowInset(py, obj_y, w, h, cr);
+        if (py < obj_y || py >= obj_end)
+        {
+            BlendRowSpan(left + hull_inset, right - hull_inset, py, argb, fb.width);
+            continue;
+        }
+        BlendRowSpan(left + hull_inset, left + obj_inset, py, argb, fb.width);
+        BlendRowSpan(right - obj_inset, right - hull_inset, py, argb, fb.width);
     }
 }
 
@@ -341,12 +453,8 @@ void RenderSoftShadowRounded(i32 x, i32 y, u32 w, u32 h, u32 radius, u8 opacity,
     {
         radius = 48;
     }
-    u32 cr = RoundedCornerClampRadius(w, h, corner_radius);
-    if (cr > 24U)
-    {
-        cr = 24U;
-    }
-    if (cr <= 1U)
+    const u32 cr = ShadowCornerRadius(w, h, corner_radius);
+    if (cr == 0U)
     {
         RenderSoftShadow(x, y, w, h, radius, opacity, colour);
         return;
@@ -420,8 +528,8 @@ void RenderShadowProfile(i32 x, i32 y, u32 w, u32 h, const ShadowProfile& profil
         static_cast<u8>((static_cast<u32>(profile.opacity) * static_cast<u32>(theme_intensity) + 127U) / 255U);
     if (eff_opacity != 0U)
     {
-        RenderSoftShadowRounded(x, y + profile.offset_y, w, h, profile.radius, eff_opacity, profile.colour,
-                                profile.corner_radius);
+        PaintShiftedShadow(x, y, w, h, profile.offset_y, profile.radius, eff_opacity, profile.colour,
+                           profile.corner_radius);
     }
     if (stroke_colour == 0U || x < 0 || y < 0)
     {

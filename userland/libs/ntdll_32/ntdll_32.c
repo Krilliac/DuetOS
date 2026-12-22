@@ -9,6 +9,7 @@
 #ifndef DUETOS_NTDLL32_HOST_TEST
 #include "../common/duet32_syscall.h"
 #endif
+#include "../common/duet_handle_bands.h"
 
 typedef unsigned char BYTE;
 typedef unsigned short WORD;
@@ -858,10 +859,32 @@ __declspec(dllexport) NTSTATUS __stdcall NtProtectVirtualMemory(HANDLE hProcess,
     return STATUS_SUCCESS;
 }
 
+/* Relative NT timeout (negative, 100 ns units) to milliseconds, rounded up so
+ * that a wait is never cut short. NULL is INFINITE; an absolute time counts as
+ * already due, as in the 64-bit ntdll. The division is done by the CPU's
+ * 64/32 DIV because this DLL links no compiler runtime for 64-bit division;
+ * a high word below the divisor is what keeps the quotient within 32 bits. */
+static ULONG NtTimeoutToMs(const long long* timeout)
+{
+    if (timeout == (const long long*)0)
+        return 0xFFFFFFFFu;
+    if (*timeout >= 0)
+        return 0u;
+    const unsigned long long units = 0ull - (unsigned long long)*timeout + 9999ull;
+    const ULONG high = (ULONG)(units >> 32);
+    if (high >= 10000u)
+        return 0xFFFFFFFEu; /* more than 49 days */
+    ULONG quotient;
+    ULONG remainder;
+    __asm__("divl %4" : "=a"(quotient), "=d"(remainder) : "a"((ULONG)units), "d"(high), "r"(10000u) : "cc");
+    (void)remainder;
+    return quotient == 0xFFFFFFFFu ? 0xFFFFFFFEu : quotient;
+}
+
 __declspec(dllexport) NTSTATUS __stdcall NtWaitForSingleObject(HANDLE h, BOOLEAN alertable, const long long* timeout)
 {
-    (void)alertable;
-    ULONG ms = (timeout == (const long long*)0) ? 0xFFFFFFFFu : ((*timeout == 0) ? 0u : 100u);
+    (void)alertable; /* GAP: an alertable native wait is not ended by an APC - revisit when ntdll_32 can run APCs */
+    const ULONG ms = NtTimeoutToMs(timeout);
     ULONG raw = (ULONG)h;
     ULONG low = raw & 0xFFFu;
     int nr = 33; /* SYS_EVENT_WAIT */
@@ -871,7 +894,9 @@ __declspec(dllexport) NTSTATUS __stdcall NtWaitForSingleObject(HANDLE h, BOOLEAN
         nr = 54; /* SYS_THREAD_WAIT */
     else if (low > 0x500u && low < 0x540u)
         nr = 53; /* SYS_SEM_WAIT */
-    int rv = duet_syscall2(nr, (ULONG)h, ms);
+    else if (duet_is_process_handle(raw) || duet_is_foreign_thread_handle(raw) || raw >= 0xFFFFFFFEu)
+        nr = 48; /* process, thread of another process, current process / thread: SYS_WAIT_MULTI */
+    int rv = nr == 48 ? duet_syscall4(48, 1u, (ULONG)&h, 0u, ms) : duet_syscall2(nr, (ULONG)h, ms);
     if (rv < 0)
         return STATUS_INVALID_HANDLE;
     return (rv == 258) ? STATUS_TIMEOUT : STATUS_SUCCESS;

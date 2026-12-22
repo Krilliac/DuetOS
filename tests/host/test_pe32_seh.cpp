@@ -499,6 +499,13 @@ int cb_collided_unwind(DUET32_EXCEPTION_RECORD* /*rec*/, void* /*frame*/, DUET32
     return DUET32_DISPOSITION_COLLIDED_UNWIND;
 }
 
+int g_count_calls;
+int cb_count(DUET32_EXCEPTION_RECORD*, void*, DUET32_CONTEXT*, void*)
+{
+    ++g_count_calls;
+    return DUET32_DISPOSITION_CONTINUE_SEARCH;
+}
+
 void test_rtl_unwind_and_chain_guards()
 {
     reset_all();
@@ -552,19 +559,82 @@ void test_rtl_unwind_and_chain_guards()
     duet_seh32_set_chain_head(&null_h);
     EXPECT_EQ(duet_seh32_dispatch(&rec, &ctx), DUET32_DISPATCH_UNHANDLED);
 
-    /* Overlong chain (> DUET32_SEH_MAX_FRAMES = 64) caps cleanly */
+    /* A long healthy chain is walked to its end: 80 nested functions with
+     * destructors are ordinary C++. */
     reset_all();
     DUET32_SEH_REGISTRATION chain[80]{};
     for (std::size_t i = 0; i < 79; ++i)
     {
         chain[i].Next = &chain[i + 1];
-        chain[i].Handler = &cb_mid_raw_handler;
+        chain[i].Handler = &cb_count;
     }
     chain[79].Next = sentinel_end;
-    chain[79].Handler = &cb_mid_raw_handler;
+    chain[79].Handler = &cb_count;
     duet_seh32_set_chain_head(&chain[0]);
+    g_count_calls = 0;
     EXPECT_EQ(duet_seh32_dispatch(&rec, &ctx), DUET32_DISPATCH_UNHANDLED);
-    EXPECT_EQ(g_trace.events.size(), DUET32_SEH_MAX_FRAMES);
+    EXPECT_EQ(g_count_calls, 80);
+    g_count_calls = 0;
+    duet_seh32_unwind(&chain[79], nullptr, &rec, 0u, &ctx);
+    EXPECT_EQ(g_count_calls, 79);
+    EXPECT_EQ(duet_seh32_get_chain_head(), &chain[79]);
+
+    /* One that loops after more nodes than that still ends. */
+    reset_all();
+    for (std::size_t i = 0; i < 79; ++i)
+        chain[i].Next = &chain[i + 1];
+    chain[79].Next = &chain[78];
+    duet_seh32_set_chain_head(&chain[0]);
+    g_count_calls = 0;
+    EXPECT_EQ(duet_seh32_dispatch(&rec, &ctx), DUET32_DISPATCH_UNHANDLED);
+    EXPECT_EQ(g_count_calls, 80);
+}
+
+/* What the C++ runtime linked into a /MT program does when it catches
+ * (MSVC crt/src/i386/trnsctrl.cpp): _UnwindNestedFrames links the node it
+ * found at fs:[0] back in after RtlUnwind, _JumpToContinuation drops the
+ * first node of the chain. */
+int cb_static_runtime_catch(DUET32_EXCEPTION_RECORD* rec, void* frame, DUET32_CONTEXT* ctx, void*)
+{
+    if ((rec->ExceptionFlags & DUET32_EXCEPTION_UNWIND_MASK) != 0u)
+        return DUET32_DISPOSITION_CONTINUE_SEARCH;
+    DUET32_SEH_REGISTRATION* const dispatcher = duet_seh32_get_chain_head();
+    duet_seh32_unwind(frame, nullptr, rec, 0u, ctx);
+    rec->ExceptionFlags &= ~DUET32_EXCEPTION_UNWINDING;
+    dispatcher->Next = duet_seh32_get_chain_head();
+    duet_seh32_set_chain_head(dispatcher);
+
+    duet_seh32_set_chain_head(duet_seh32_get_chain_head()->Next);
+    return DUET32_DISPOSITION_CONTINUE_EXECUTION;
+}
+
+void test_dispatcher_node()
+{
+    auto* const sentinel_end = reinterpret_cast<DUET32_SEH_REGISTRATION*>(static_cast<duet32_uintptr>(0xFFFFFFFFu));
+    for (int crossed = 0; crossed < 2; ++crossed)
+    {
+        reset_all();
+        DUET32_SEH_REGISTRATION outer{sentinel_end, &cb_count};
+        DUET32_SEH_REGISTRATION catching{&outer, &cb_static_runtime_catch};
+        DUET32_SEH_REGISTRATION inner{&catching, &cb_count};
+        duet_seh32_set_chain_head(crossed != 0 ? &inner : &catching);
+        DUET32_EXCEPTION_RECORD rec{};
+        rec.ExceptionCode = 0xE06D7363u;
+        DUET32_CONTEXT ctx{};
+        EXPECT_EQ(duet_seh32_dispatch(&rec, &ctx), DUET32_DISPATCH_CONTINUE_EXECUTION);
+        /* The function that caught is on top, and its own link still leads out. */
+        EXPECT_EQ(duet_seh32_get_chain_head(), &catching);
+        EXPECT_EQ(catching.Next, &outer);
+    }
+
+    /* A search that finds nothing leaves the chain as it was. */
+    reset_all();
+    DUET32_SEH_REGISTRATION only{sentinel_end, &cb_count};
+    duet_seh32_set_chain_head(&only);
+    DUET32_EXCEPTION_RECORD rec{};
+    DUET32_CONTEXT ctx{};
+    EXPECT_EQ(duet_seh32_dispatch(&rec, &ctx), DUET32_DISPATCH_UNHANDLED);
+    EXPECT_EQ(duet_seh32_get_chain_head(), &only);
 }
 
 } // namespace
@@ -577,5 +647,6 @@ int main()
     test_seh4_valid_and_unwind();
     test_seh4_corrupted_cookies_fail_closed();
     test_rtl_unwind_and_chain_guards();
+    test_dispatcher_node();
     return duetos_host_test::finish_main("pe32_seh");
 }

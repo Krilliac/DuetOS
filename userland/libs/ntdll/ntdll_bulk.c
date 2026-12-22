@@ -1599,33 +1599,16 @@ __declspec(dllexport) NTSTATUS NtWaitForAlertByThreadId(void)
 __declspec(dllexport) NTSTATUS NtWaitForMultipleObjects(ULONG Count, const HANDLE* Handles, ULONG WaitType,
                                                         unsigned char Alertable, const long long* Timeout)
 {
-    (void)Alertable;
-    if (Count == 0 || Handles == (const HANDLE*)0)
+    const int wait_all = WaitType == 0u; /* WaitAll == 0, WaitAny == 1 */
+    if (Count == 0 || Count > 64 || Handles == (const HANDLE*)0)
         return NTSTATUS_INVALID_PARAMETER;
-    long long wait_all = (WaitType == 0u) ? 1LL : 0LL; /* WaitAll == 0, WaitAny == 1 */
-    long long timeout_ms = (long long)0xFFFFFFFFULL;
-    if (Timeout != (const long long*)0)
-    {
-        long long t = *Timeout;
-        if (t == 0)
-            timeout_ms = 0;
-        else if (t < 0)
-            timeout_ms = (-t) / 10000LL;
-        else
-            timeout_ms = 0;
-    }
-    long long rv = -1;
-    register long long r10_reg __asm__("r10") = timeout_ms;
-    __asm__ volatile("int $0x80"
-                     : "=a"(rv)
-                     : "a"((long long)48 /* SYS_WAIT_MULTI */), "D"((long long)Count), "S"((long long)Handles),
-                       "d"(wait_all), "r"(r10_reg)
-                     : "memory");
-    if (rv == (long long)0xFFFFFFFFULL || rv < 0)
-        return (NTSTATUS)0xC0000008; /* STATUS_INVALID_HANDLE */
-    if (rv == 258LL)
-        return (NTSTATUS)0x00000102; /* STATUS_TIMEOUT */
-    return (NTSTATUS)rv;
+    const NTSTATUS st = ntdll_wait_multi(Count, Handles, wait_all, Alertable != 0, ntdll_timeout_ms(Timeout));
+    /* The kernel refuses one object twice in a wait-all; name that case. */
+    for (ULONG i = 1; st == (NTSTATUS)0xC0000008 && wait_all && i < Count; ++i)
+        for (ULONG j = 0; j < i; ++j)
+            if (Handles[i] == Handles[j])
+                return NTSTATUS_INVALID_PARAMETER_MIX;
+    return st;
 }
 __declspec(dllexport) NTSTATUS NtWaitForMultipleObjects32(void)
 {

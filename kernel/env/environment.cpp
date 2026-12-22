@@ -133,7 +133,7 @@ void Compose(SystemEnvironment& e)
     }
     e.cpu_hybrid = AnyHybridCore();
 
-    e.ram_bytes = mm::TotalFrames() * mm::kPageSize;
+    e.ram_bytes = mm::InstalledFrames() * mm::kPageSize;
     e.numa = acpi::srat::SratPresent();
     e.numa_nodes = e.numa ? static_cast<u32>(acpi::srat::SratNodeCount()) : 1u;
 

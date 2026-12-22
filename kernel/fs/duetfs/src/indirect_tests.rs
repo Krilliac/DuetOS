@@ -939,6 +939,7 @@ fn hundred_disjoint_extents_roundtrip_via_ffi() {
         read: Some(vec_read),
         write: Some(vec_write),
         flush: Some(crate::test_support::noop_flush),
+        ..crate::ffi::DuetFsDevice::NONE
     };
 
     let target_path = b"/many_extents.bin\0";

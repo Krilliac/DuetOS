@@ -31,6 +31,8 @@ static volatile long long g_int80_a1 = 0;
 static long long g_int80_reply = 0;
 /* Calls that returned to the caller (not an exit). */
 static volatile long long g_int80_returned = 0;
+/* Number of the last call that returned. */
+static volatile long long g_int80_returned_nr = -1;
 /* Bytes SYS_WRITE took. */
 static volatile long long g_int80_write_bytes = 0;
 
@@ -38,6 +40,8 @@ static void dp_int80_handler(int sig, siginfo_t* info, void* raw)
 {
     ucontext_t* uc = (ucontext_t*)raw;
     (void)sig;
+    if (info->si_syscall != DP_SYS_EXIT && info->si_syscall != DP_SYS_PROCESS_TERMINATE)
+        g_int80_returned_nr = info->si_syscall;
     if (info->si_syscall == DP_SYS_WRITE)
     {
         const long long len = uc->uc_mcontext.gregs[REG_RDX];

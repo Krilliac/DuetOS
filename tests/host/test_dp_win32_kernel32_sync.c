@@ -63,14 +63,13 @@ static int g_resume_calls = 0;
 static unsigned long long g_resume_handle = 0;
 static long long g_resume_result = 0;
 
-__attribute__((unused)) static long long k32_sync_sys_wait_multi(unsigned long long count,
-                                                                 const unsigned long long* handles, int wait_all,
-                                                                 unsigned long timeout_ms)
+__attribute__((unused)) static unsigned int k32_sys_wait_multi(unsigned int count, void* const* handles, unsigned mode,
+                                                               unsigned int timeout_ms)
 {
     ++g_wait_multi_calls;
-    g_wait_multi_handle = (count == 1 && !wait_all) ? handles[0] : 0;
+    g_wait_multi_handle = (count == 1 && mode == 0) ? (unsigned long long)handles[0] : 0;
     g_wait_multi_timeout = timeout_ms;
-    return g_wait_multi_result;
+    return (unsigned int)g_wait_multi_result;
 }
 
 __attribute__((unused)) static long long k32_sync_sys_thread_resume(unsigned long long handle)
@@ -238,6 +237,11 @@ static void test_wait_on_process_handle(void)
     W2A_EXPECT(WaitForSingleObject((HANDLE)0x271FULL, 0xFFFFFFFFu) == 0u);
     W2A_EXPECT(g_wait_multi_calls == 2);
 
+    /* The last row of the foreign-thread band waits too. */
+    W2A_EXPECT(WaitForSingleObject((HANDLE)0x81FULL, 0xFFFFFFFFu) == 0u);
+    W2A_EXPECT(g_wait_multi_calls == 3);
+    W2A_EXPECT(g_wait_multi_handle == 0x81FULL);
+
     g_wait_multi_result = -1; /* closed handle */
     g_w2a_last_error = 0u;
     W2A_EXPECT(WaitForSingleObject((HANDLE)0x1700ULL, 0u) == 0xFFFFFFFFu);
@@ -246,6 +250,30 @@ static void test_wait_on_process_handle(void)
     g_w2a_last_error = 0u;
     W2A_EXPECT(WaitForSingleObject((HANDLE)0, 0u) == 0xFFFFFFFFu);
     W2A_EXPECT(g_w2a_last_error == 6u);
+}
+
+/* SYS_WAIT_MULTI fails the whole wait for a closed or stale process handle;
+ * WaitForMultipleObjects must say why, like WaitForSingleObject does. */
+static void test_wait_multiple_failure_sets_last_error(void)
+{
+    HANDLE handles[65];
+    for (int i = 0; i < 65; ++i)
+        handles[i] = (HANDLE)(0x1700ULL + (unsigned long long)i);
+
+    g_wait_multi_result = -1;
+    g_w2a_last_error = 0u;
+    W2A_EXPECT(kernel32_wait_multiple_objects_ex(2u, handles, 0, 0u, 0) == 0xFFFFFFFFu);
+    W2A_EXPECT(g_w2a_last_error == 6u /* ERROR_INVALID_HANDLE */);
+
+    g_w2a_last_error = 0u;
+    W2A_EXPECT(kernel32_wait_multiple_objects_ex(65u, handles, 0, 0u, 0) == 0xFFFFFFFFu);
+    W2A_EXPECT(g_w2a_last_error == 87u /* ERROR_INVALID_PARAMETER */);
+
+    /* A satisfied or timed-out wait leaves the last error alone. */
+    g_wait_multi_result = 0x102;
+    g_w2a_last_error = 0u;
+    W2A_EXPECT(kernel32_wait_multiple_objects_ex(2u, handles, 0, 0u, 0) == 0x102u);
+    W2A_EXPECT(g_w2a_last_error == 0u);
 }
 
 /* CreateProcess(CREATE_SUSPENDED) + ResumeThread: the primary-thread handle
@@ -269,6 +297,7 @@ int main(void)
 {
     setvbuf(stdout, (char*)0, _IONBF, 0);
     test_wait_on_process_handle();
+    test_wait_multiple_failure_sets_last_error();
     test_resume_spawned_thread();
     test_named_denied_never_falls_back_to_unnamed();
     test_no_local_named_cache_and_strict_wide_names();

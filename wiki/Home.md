@@ -46,13 +46,17 @@ category.
 ## Live Verification (current state)
 
 The kernel boots end-to-end on QEMU `-vga virtio` and exercises every landed
-subsystem on its way to the desktop. Headline capabilities:
+subsystem on its way to the desktop. The PE fixtures below do not all run
+on a default desktop boot: `windows-kill.exe` needs `smoke=pe-winkill` or
+`pe-smokes=1` (or bare metal), and `windowed_hello` starts by itself only
+on bare metal. Headline capabilities:
 
 - **PE / Win32**: Real-world MSVC PEs (e.g. `windows-kill.exe`, ~80 KB,
-  52 imports across 6 DLLs, SEH + TLS + resources) load and exit cleanly.
+  100 imports across 12 DLLs, SEH + TLS + resources) load and exit cleanly.
 - **Win32 windowing**: `windowed_hello` paints with GDI primitives, dispatches
   `WM_PAINT` / `WM_TIMER` through a user-registered WndProc, exits cleanly.
-- **Storage / FS**: NVMe + GPT + FAT32 + scoped NTFS/exFAT/ext4 writes (foreign NTFS/ext4 strictly read-only).
+- **Storage / FS**: NVMe + GPT + FAT32 + driver-level scoped NTFS/exFAT/ext4
+  writes that no program reaches today (foreign NTFS/ext4 strictly read-only).
 - **Net**: e1000 wired NIC + USB CDC-ECM + USB RNDIS reach Google over real DNS + TCP; dual-stack IPv6 sockets + extension headers.
 - **Render**: virtio-gpu 2D scanout cycle as the kernel framebuffer.
 - **Security**: SMEP / SMAP / NX / W^X on; 2 MiB KASLR on the UEFI direct-loader path only (the GRUB/Multiboot2 ISO boots unslid); CFI planned (not enabled).
@@ -84,18 +88,18 @@ DuetOS is licensed under the terms in [`LICENSE`](../LICENSE).
 <!-- AUTO:stats -->
 | Metric | Count |
 |--------|-------|
-| Header files | 1048 |
-| Source files | 1363 |
-| Syscalls (numbered) | 241 |
-| Capability bits | 13 |
-| Kernel drivers | 16 |
+| Header files | 1179 |
+| Source files | 1425 |
+| Syscalls (numbered) | 244 |
+| Capability bits | 14 |
+| Kernel drivers | 17 |
 | Userland DLLs | 94 |
-| DLL exports (approx) | 5633 |
-| Test files | 727 |
-| STUB markers | 28 |
-| GAP markers | 217 |
-| Wiki pages | 141 |
-| *Last synced* | *2026-12-19 11:11* |
+| DLL exports (approx) | 5648 |
+| Test files | 1015 |
+| STUB markers | 37 |
+| GAP markers | 325 |
+| Wiki pages | 144 |
+| *Last synced* | *2026-12-22 01:49* |
 <!-- /AUTO:stats -->
 
 _Run `docs/sync-wiki.sh sync` to refresh this block from the live tree._

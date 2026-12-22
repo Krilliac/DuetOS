@@ -167,10 +167,10 @@ path) and interrupt-IN → HCI event processing (diag ring +
 adapter stamping from the Command_Complete answers,
 Disconnection_Complete → `BtHidUnregister`). The interrupt-IN
 xHCI primitive is additive — independent `DeviceState` fields +
-functions — so no bulk/HID/EP0 caller is perturbed. Like
-`CdcEcmProbe` it is not auto-claimed at boot (event-ring race;
-see the CdcEcmProbe note in `kernel/core/main.cpp`); invoked on
-demand via the `bt probe` shell command. **The remaining gap is
+functions — so no bulk/HID/EP0 caller is perturbed. An adapter is
+claimed when it is enumerated, at boot or on hot-plug
+([USB](USB.md#automatic-binding-network-and-bluetooth)); `bt probe`
+tries every device by hand. **The remaining gap is
 the connection manager** — LE scan/connect, SMP pairing, GATT
 (HOGP) discovery — a deliberate SMP-gated frontier (see
 [Known Limits](#known-limits--gaps)). Once a link is up and a

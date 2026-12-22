@@ -33,6 +33,11 @@
  * from the mouse reader thread.
  */
 
+namespace duetos::drivers::gpu
+{
+enum class DisplaySetModeResult : u8; // drivers/gpu/modeset.h
+}
+
 namespace duetos::drivers::video
 {
 
@@ -92,6 +97,16 @@ u32 WidgetRouteMouse(u32 cursor_x, u32 cursor_y, u8 button_mask);
 /// (if any) is alive + visible. Used by the mouse loop to flip
 /// the cursor sprite to `Hand` when hovering a clickable.
 bool WidgetCursorOverButton(u32 cx, u32 cy);
+
+/// True while a shell overlay is up: the popup menu, the Quick
+/// Launcher, the Alt+Tab HUD, or the Duet or Aero start menu. Each
+/// covers part of the desktop and owns the pointer, so whatever lies
+/// under it (tooltips, a PE window's mouse messages) stands down.
+/// Ask this instead of naming overlays one by one: a list kept at a
+/// call site is the list the next overlay is missing from.
+/// Context: compositor lock held (the popup and Aero bits are
+/// compositor-lock state).
+bool ShellOverlayIsOpen();
 
 /// Track cursor hover for tooltips. Called from the mouse loop
 /// every packet; the implementation timestamps the first
@@ -1424,6 +1439,49 @@ void DesktopSetWindowPinned(WindowHandle h, bool pinned);
 /// Toggle (`Win+T`) or apply Dynamic BSP Auto-Tiling on the active workspace.
 void DesktopToggleBspTiling();
 void DesktopApplyBspTiling();
+
+/// Change the display resolution and lay the desktop out for it. This is
+/// the one way to change the resolution at runtime: Settings (apply, the
+/// auto-revert, the saved-mode restore) and the shell's `vbe W H` all call
+/// it, and nothing else may call the modeset coordinator or re-bind the
+/// framebuffer (tools/test/test-modeset-single-path-contract.py).
+///   1. `gpu::DisplaySetModeDetailed(width, height)`: program the device,
+///      re-bind the framebuffer, drop the old-sized compose buffers;
+///   2. when the live geometry is no longer what it was on entry (the new
+///      mode, or a recovery that landed elsewhere),
+///      `DesktopRelayoutAfterModeChange` with the geometry on entry.
+/// Returns the coordinator's result. `*out_geometry_changed` (optional) is
+/// true iff the geometry changed: the new surface holds no frame yet, so
+/// the caller must compose (or let the ui-ticker do it).
+/// Caller holds CompositorLock, is the only compositor user (true while it
+/// holds the lock) and is outside a compose pass. No allocation here; the
+/// next compose allocates its buffers at the new size.
+gpu::DisplaySetModeResult DesktopSetResolution(u32 width, u32 height, bool* out_geometry_changed);
+
+/// Lay the desktop out again after the framebuffer geometry changed.
+/// `DesktopSetResolution` above calls it; nothing else needs to.
+/// `old_fb_w` x `old_fb_h` is the geometry windows were laid out for; pass
+/// 0 x 0 when it is unknown (snapped windows are then only clamped).
+///   - every window stays reachable: one that no longer lies on screen with
+///     its title bar in the work area is moved (and, when larger than the
+///     work area, shrunk) inside it;
+///   - maximized windows fill the new work area, snapped windows keep their
+///     share of it, and their restore bounds are fitted too
+///     (`ComputeWindowRefit`, window_refit.h);
+///   - the taskbar is re-anchored now; gadgets and desktop icons place
+///     themselves from the framebuffer on every paint;
+///   - an open menu, the snap popover and the tooltip are dismissed, and
+///     the pointer is pulled back on screen.
+/// Running tweens are landed first. Caller holds CompositorLock and is
+/// outside a compose pass. No allocation.
+void DesktopRelayoutAfterModeChange(u32 old_fb_w, u32 old_fb_h);
+
+/// Boot self-test of the relayout wiring: a normal window with a running
+/// tween, a maximized and a snapped scratch window laid out for a screen
+/// twice the size, then the relayout. Emits `[desktop-relayout-selftest]
+/// PASS` / `FAIL ...`. Runs before the UI tasks exist; restores every other
+/// window's rectangles and closes its scratch windows.
+void DesktopRelayoutSelfTest();
 
 /// Cross-ABI Titlebar Tab-Stacking helpers under `CompositorLock()`.
 bool DesktopWindowPointInTabAddBox(WindowHandle h, u32 cx, u32 cy);

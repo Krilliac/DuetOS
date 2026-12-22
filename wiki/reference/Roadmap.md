@@ -45,6 +45,25 @@ Remaining scalability/portability follow-ons:
   out of `arch::TimerInit` into `time::TimerConfigure(hz)` once an ARM64 /
   generic-timer backend justifies the abstraction.
 
+### RAM above 1 GiB (MEM-02)
+
+Only the first 1 GiB of physical memory can be handed out, because the boot
+direct map (`kDirectMapBytes`, `kernel/mm/page.h`) ends there. A 4 GiB machine
+reports 4091 MiB fitted and 1023 MiB usable. What the full map has to change:
+
+- `g_alloc_ceiling_frames` (`kernel/mm/frame_allocator.cpp`) is the only cap in
+  the allocator; `TotalFrames()` and `InstalledFrames()` then agree by themselves.
+- `g_heap_pages` and `InsidePool` (`kernel/mm/kheap.cpp`) are sized by
+  `kDirectMapBytes`. The heap limit follows `TotalFrames()`.
+- Heap memory is used for DMA through `VirtToPhys`; devices limited to 32-bit
+  addresses need a zone for heap growth once frames above 4 GiB exist.
+
+### Win32 system information — memory figures from `NtQuerySystemInformation`
+
+`userland/libs/ntdll/ntdll_info.c`: `SystemBasicInformation` reports 0 physical
+pages and `SystemPerformanceInformation` returns fixed figures. The kernel32 and
+psapi memory calls already repeat the kernel's numbers; use the same source.
+
 ### Topology — cluster-scoped IPI fan-out
 
 - **Residual:** the *cluster-scoped* fan-out (one ICR write to
@@ -103,9 +122,10 @@ retrofitted after. See
 verdict matrix. (Classes E, M, N, O, CC, FF, GG, II-scaffolding
 landed.)
 
-- **Class D — COW / `fork()`.** Dirty-bit clear-and-fault must be
-  atomic w.r.t. any region-shrink primitive (`madvise(DONTNEED)`).
-  Mirror Linux's `FOLL_WRITE` gate in the v0 design.
+- **Class D — COW / `fork()`.** `fork`/COW and `MADV_DONTNEED` have landed, so
+  the Class D re-audit is due now. The invariant: dirty-bit clear-and-fault must
+  be atomic w.r.t. any region-shrink primitive (`madvise(DONTNEED)`), mirroring
+  Linux's `FOLL_WRITE` gate.
 - **Class C — zero-copy sendmsg / IPsec.** Every externally-backed
   skb fragment carries an ownership marker; every in-place
   transform refuses to operate on a marked fragment. Bake into
@@ -116,14 +136,12 @@ landed.)
 - **Class I — Bluetooth upper stack.** L2CAP / RFCOMM / SDP
   parser invariants per class C (Wave 19 L2CAP/RFCOMM/SDP/GATT/A2DP are in
   `kernel/net/bluetooth/`, bounds and standalone-link safety checked; keep
-  enforcing on any extension). The `Linux-CVE-Audit` Class I row still reads
-  *Absent* and is stale.
+  enforcing on any extension).
 - **Class L — IPv6 reassembly.** Every fragment length/offset
   comparison uses `len > end - off` form (never `end - len`).
 - **Class K — FS write paths.** Re-audit when ext4 write / NTFS
   directory parsing / any write-remount path lands. (Ownership-gated ext4/NTFS
-  write paths are now live, so this re-audit trigger has fired; the
-  `Linux-CVE-Audit` Class K row still says "ext4/NTFS RO".)
+  write paths are now live, so this re-audit is due.)
 - **Class V — programmable kernel filters.** Do **not** adopt an
   unprivileged-JIT BPF-equivalent; gate any programmable filter
   behind a capability or a formally-verified interpreter.
@@ -627,12 +645,7 @@ and [Win32 PE Subsystem](../subsystems/Win32-PE-Subsystem.md); the remaining
 *Cooperative cancellation of blocked user waits* above.)
 
 - **Residual:** runtime concurrent socket open/close/I/O stress validation
-  under multi-vCPU boot beyond the host contract checks. Also open:
-  `SO_KEEPALIVE` / `TCP_NODELAY` are accepted but not plumbed to TCP
-  (`tcp::SetKeepAlive` has no caller; nothing in TCP reads `opt_tcp_nodelay`;
-  no Nagle or sender SWS avoidance) (backlog: `net-core:so-keepalive-nodelay-unplumbed`,
-  `markers-sweep:tcp-keepalive-seam-unwired`,
-  `linux-subsystem-syscalls:so-keepalive-dropped`).
+  under multi-vCPU boot beyond the host contract checks.
 
 ### Chrome tactility (Pass A) - residual
 
@@ -641,6 +654,27 @@ Pass A, Pass B, and Pass C are landed and documented in
 
 - **Residual:** VirtualBox boot verification only (LAPIC / GS-base
   differences from QEMU have caught real bugs before). (unverified 2026-12-19: needs a run/hardware)
+
+### Compositor text and strokes - residual
+
+The glyph cache, the anti-aliased line / path / arc strokes and the static
+wallpaper arcs are landed and documented in
+[`Compositor`](../subsystems/Compositor.md#glyph-cache-and-anti-aliased-strokes).
+
+- **Wallpaper arcs:** they are stroked on every compose and do not move.
+  Bake the Aurora watermark into the cached backdrop
+  (`wallpaper_aurora.cpp`). Rotation can return, with a fractional-angle
+  arc entry point, once a compose can repaint just the arcs' region at
+  10 Hz or more.
+- **Stroke joints:** fringe pixels shared by two pieces of a stroked path
+  are blended twice (`// GAP:` at `StrokeThickLine`); needs a per-path
+  coverage pass.
+- **Glyph cache hit path:** a cached glyph still costs a face resolve and
+  a cmap lookup per draw; a per-string or per-code-point shortcut would
+  remove them.
+- **Dialog input box and buttons** (`dialog.cpp`) fill with a fixed 6 px
+  radius under a focus ring that uses `Theme::window_radius`; move them to
+  `FieldFramePaint` or pass the ring a radius.
 
 ### App widgets (Pass D) - residual
 
@@ -732,12 +766,10 @@ and [RBAC and Elevation](../security/RBAC-and-Elevation.md); the wiki's KDF
   DuetFS system partition, GRUB stub, real `BOOTX64.EFI` stamped
   to the spec-mandated removable path, opt-in kernel-ELF embed
   via `DUETOS_INSTALLER_KERNEL_EMBED`) is all in tree and the
-  layout math runs a boot self-test every boot. Known blockers for real
-  hardware: the installed `grub.cfg` (emitted by `boot_slot.cpp`) lacks the
-  GRUB 2.12 EFI heap-headroom line and video setup (backlog:
-  `gap-boot-install-update-power:installed-grubcfg-no-heap-headroom`), and the
-  installer leaks registered partitions on a partial failure (backlog:
-  `gap-error-path-resource-leaks:installer-partial-partition-create`).
+  layout math runs a boot self-test every boot. The installed `grub.cfg`
+  carries the GRUB 2.12 EFI heap-headroom line and the video setup, and a
+  failed partition step rolls its partitions back
+  ([Boot Slots](../filesystem/Boot-Slots.md)).
 
 ### System updater — production signing ops & bare-metal A/B soak (residual)
 
@@ -1103,8 +1135,7 @@ and fibers have all landed — see [PE Loader](../subsystems/PE-Loader.md),
 [PE Resources](../subsystems/PE-Resources.md), and
 [Win32 Surface Status](Win32-Surface-Status.md).)
 
-- **C++ EH & PE TLS residuals:** non-trivial copy-constructor catch objects
-  and `ESTypeList` in `__CxxFrameHandler3/4`; `DLL_THREAD_DETACH` /
+- **PE TLS residuals:** `DLL_THREAD_DETACH` /
   `DLL_PROCESS_DETACH` PE TLS callbacks. (unverified 2026-12-19: needs a run/hardware; backlog: `win32-subsystem:tls-backfill-race`)
 - **.NET spike (DEFERRED by owner, 2026-07-29):** see
   [.NET / CLR hosting](#net--clr-hosting--deferred-owner-acknowledged-2026-07-29).
@@ -1230,7 +1261,7 @@ disk quotas, and NFSv3 client have all landed — see owning pages under
 
 ### Tier 5 — networking
 
-(TLS 1.3 + mTLS/PSK/OCSP, dual-stack IPv6 + NDP/SLAAC, and `http_pool` have landed; WireGuard is wired to a UDP transport (`wg up`, off by default; live interop against a reference peer and a two-node QEMU smoke are PROOF pending); DoQ, DoH, and mDNS are wired into name resolution (`resolver`: `.local` via one-shot mDNS, opt-in strict DoQ over real QUIC v1 / TLS 1.3 / X.509 (`resolver doq`), opt-in strict DoH, opt-in mDNS responder; AAAA in `NetDnsQueryA`, a boot-time TLS verifier for DoH, and live internet DoQ interop remain open); the RDP TCP listener exists, off by default, behind an access-key pre-handshake (server-side TLS/CredSSP and stock-client interop remain open) — see [Network Stack](../networking/Network-Stack.md) and [WireGuard](../networking/WireGuard.md).)
+(TLS 1.3 + PSK/OCSP (mTLS is in `tls13.cpp` with host tests only; no kernel caller uses it), dual-stack IPv6 + NDP/SLAAC, and `http_pool` have landed; WireGuard is wired to a UDP transport (`wg up`, off by default; live interop against a reference peer and a two-node QEMU smoke are PROOF pending); DoQ, DoH, and mDNS are wired into name resolution (`resolver`: `.local` via one-shot mDNS, opt-in strict DoQ over real QUIC v1 / TLS 1.3 / X.509 (`resolver doq`), opt-in strict DoH, opt-in mDNS responder; AAAA in `NetDnsQueryA`, a boot-time TLS verifier for DoH, and live internet DoQ interop remain open); the RDP TCP listener exists, off by default, behind an access-key pre-handshake (server-side TLS/CredSSP and stock-client interop remain open) — see [Network Stack](../networking/Network-Stack.md) and [WireGuard](../networking/WireGuard.md).)
 
 - **IPv6 deferred items:** MLD multicast and IPv6 fragment reassembly.
 - **NAT + bridging.** (The firewall / packet filter and WPA3-SAE
@@ -1381,7 +1412,7 @@ profiler have landed — see [Live Updates](../tooling/Live-Updates.md) and
 
 ### Win32 userland follow-ups (LG-win32-userland-libs, added 2026-12-19)
 
-- **PE32 C++ catch (B34 rest).** `__CxxFrameHandler3` in `userland/libs/vcruntime140_32/vcruntime140_32.c` returns ExceptionContinueSearch (`// GAP:`), so a 0xE06D7363 throw is never caught and `__scrt_common_main_seh`'s `_seh_filter_exe` exits the app. Exit: an MSVC-built PE32 fixture with try/catch that returns from its catch block.
+- **32-bit C++ runtime leftovers (c-pe32-cxx).** Catching works (`duet_cxx_frame32.h`); still missing around it: `vcruntime140_32` exports no `__RTDynamicCast` / `__RTtypeid`, so a program using `dynamic_cast` or `typeid` binds them to a no-op stub; `terminate` handlers are never called (`__std_terminate` exits with code 3); an uncaught C++ exception ends the process without asking `SetUnhandledExceptionFilter`; `kernel32_32` lacks what the static CRT of a /MT program calls at start-up (`FlsAlloc`, `FlsFree`, `FlsGetValue`, `FlsSetValue`, `InitializeSListHead`, `EncodePointer`, `DecodePointer`, `FindFirstFileExW`, `FindNextFileW`, `GetConsoleOutputCP`). With those ten supplied by a shim, an MSVC /MT build of `pe32_cxxeh` passes on DuetOS. Exit: that build passes without the shim, and a `dynamic_cast` case is added to the fixture.
 - **Remaining `& 0xFF` name narrowing.** These still mask UTF-16 code units, so distinct names can alias: `kernel32_32_sync.c` (named PE32 sync objects); `kernel32_32.c` (two path/module-name copies). Route them through `Win32WidePathToNarrow` / `Duet32WideToAscii` and fail on a code unit above 0xFF.
 - **WinHTTP upload body.** `WinHttpWriteData` reports bytes as written without sending them, and `WinHttpSendRequest` sends `lpOptional` without a Content-Length unless the caller supplies one (`dwTotalLength` is ignored). A `lpOptional` body above 1500 bytes used to be cut short silently by the kernel stream-send clamp (`kDgramStageInline`); the body and wire block are now looped out whole, but the Content-Length gap stays.
 
@@ -1424,8 +1455,15 @@ profiler have landed — see [Live Updates](../tooling/Live-Updates.md) and
 
 ### Native service daemons (`displayd`, `execd`, `serviced`) — missing kernel surfaces
 
-`SYS_SERVICE_ENDPOINT_OP` (243) is live, but all three userland system daemons remain intentionally DORMANT (`DUET_SERVICE_READINESS_REASON_DORMANT_INGRESS_UNAVAILABLE`, DP-23) until their domain-specific kernel surfaces land (`// STUB:` in `userland/native-apps/{displayd,execd,serviced}/*.c`):
+`SYS_SERVICE_ENDPOINT_OP` (227) is live, but all three userland system daemons remain intentionally DORMANT (`DUET_SERVICE_READINESS_REASON_DORMANT_INGRESS_UNAVAILABLE`, DP-23) until their domain-specific kernel surfaces land (`// STUB:` in `userland/native-apps/{displayd,execd,serviced}/*.c`):
 
 - **`displayd`:** revocable `DisplayMaster` hardware/compositor lease and transferable surface/input KObject kinds.
 - **`execd`:** sealed `SourceImage` and `LoadPlan` KObject kinds in `duet_kobject_type` plus replay-ledger commit wiring (`kernel/loader/execd_protocol.h` forbids inlining 18 KiB `LoadPlan` payloads over the 4 KiB endpoint frame cap).
 - **`serviced`:** authenticated `LifecycleBroker` manifest-snapshot, lifecycle-event, and reconciliation command ingress replacing the process-private `kDormantManifest` fixture.
+
+### Start menu and shell chrome follow-ups (fx-shell)
+
+- **File search beyond the main drive.** The start menu and the Quick Launcher find folders and files of `/duetfs` by name (`drive_index.{h,cpp}`: 32 names, breadth-first, refreshed once a second by the UI ticker). FAT (`/disks/...`) and ramfs names are not indexed and `FilesOpenPath` cannot walk to them; file contents are not searched. Needs a per-volume index and a Files entry point that takes a path on any volume.
+- **Recently used and pinned apps are not persisted or editable.** The recent list (`DuetStartMenuState::NoteLaunched`) lives for one boot; the pinned set is the fixed `kAeroStartPinnedApps`. Persist both in `SESSION.CFG` and add a pin / unpin gesture.
+- **Switch to TTY has no pointer path.** The classic Start menu's SYSTEM submenu carried it; it is Ctrl+Alt+T only now.
+- **Aero start menu still has its own app list and executor** (`AeroStartMenuState`, `ExecuteAeroStartAction`) beside the Quick Launcher catalog the Duet start menu uses; its "Recent & open" section lists hidden boot-time app windows as open and hands their titles to `FilesOpenPath` as if they were paths (refused with a toast). Move it onto `QuickLauncherCoreState` too, so those rows focus their window.

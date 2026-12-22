@@ -479,7 +479,11 @@ jobs:
       - name: Release ELF carries no demo package key
         run: python3 tools/test/test-pkg-release-no-demo-key.py --elf build/x86_64-release/kernel/duetos-kernel.elf
       - name: Boot shipped kernel with autologin=1
-        run: DUETOS_TIMEOUT=120 bash tools/test/autologin-release-gate-smoke.sh build/x86_64-release
+        run: DUETOS_GATE_LOG=build/x86_64-release/autologin-gate.log DUETOS_TIMEOUT=120 bash tools/test/autologin-release-gate-smoke.sh build/x86_64-release
+      - name: Release boot serial byte budget
+        run: python3 tools/test/boot-serial-budget.py build/x86_64-release/autologin-gate.log
+      - name: Release boot has no unexplained warning or error
+        run: bash tools/test/boot-log-analyze.sh --strict-warnings build/x86_64-release/autologin-gate.log
 
   # Idle-desktop frame-elision smoke: boots the DEBUG kernel under TCG (it
   # relies on autologin=1, which owner decision 2 compiles out of release
@@ -1362,6 +1366,10 @@ jobs:
     #     ui-ticker and verifies clean detach/reclaim without leak or panic.
     #   xhci-restart-smoke.sh: bringup profile + xhci-restart-selftest; one
     #     XhciRestart returns every controller-wide DMA frame and re-enumerates.
+    #   usb-net-hotplug-smoke.sh: a usb-net adapter added after boot binds by
+    #     itself and gets a lease; the e1000e still answers afterwards.
+    #   usb-tablet-smoke.sh: absolute positions put the cursor tip within two
+    #     pixels of each point.
     # installer-uefi-boot-smoke.sh needs a kernel built with
     # DUETOS_INSTALLER_KERNEL_EMBED=ON, so it has its own job below.
     # Every smoke exits 2 when a prerequisite is missing. This job installs
@@ -1399,6 +1407,8 @@ jobs:
           - usb-msc-early-unplug-smoke.sh
           - xhci-restart-smoke.sh
           - usb-audio-isoch-smoke.sh
+          - usb-net-hotplug-smoke.sh
+          - usb-tablet-smoke.sh
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/build-cache

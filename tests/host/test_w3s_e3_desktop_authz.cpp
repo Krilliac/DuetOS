@@ -110,6 +110,20 @@ void WindowClipboardClear()
 {
     ++g_scrub_hook_calls;
 }
+// The shell overlays' rows (start menus, Quick Launcher); their behaviour is
+// covered by test_shell_overlay_handover.cpp.
+void DuetStartMenuResetForLogout()
+{
+    ++g_scrub_hook_calls;
+}
+void QuickLauncherResetForLogout()
+{
+    ++g_scrub_hook_calls;
+}
+void AeroStartMenuResetForLogout()
+{
+    ++g_scrub_hook_calls;
+}
 } // namespace duetos::drivers::video
 
 namespace duetos::core

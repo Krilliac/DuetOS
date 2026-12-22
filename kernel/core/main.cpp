@@ -230,6 +230,7 @@
 #include "mm/zone.h"
 #include "ipc/handle_table.h"
 #include "ipc/iocp.h"
+#include "diag/boot_observe.h"
 #include "diag/event_trace.h"
 #include "diag/fault_inject.h"
 #include "diag/fault_react.h"
@@ -759,6 +760,7 @@ extern "C" void kernel_main(duetos::u32 multiboot_magic, duetos::uptr multiboot_
     // the per-CPU topology table is complete. Pick a cluster-id
     // rule (NUMA-node, package, or single) and propagate to PerCpu.
     duetos::cpu::TopologyAssignClusters();
+    duetos::sched::SchedPlacementInit();
     duetos::cpu::TopologyDump();
 
     // Post-SMP live S3 suspend/resume self-test (`s3test=smp`): proves APs
@@ -783,7 +785,7 @@ extern "C" void kernel_main(duetos::u32 multiboot_magic, duetos::uptr multiboot_
         duetos::power::PowerSuspendVetoSelfTest();
     }
 
-    // `stress=cpu|mem|mix|spin` arms the stress driver in
+    // `stress=cpu|mem|mix|spin|sched` arms the stress driver in
     // kernel/diag/stress_driver.cpp. No-op when the token is absent, so a
     // normal boot pays nothing. Tunables come from the same cmdline:
     // stress-secs=N, stress-workers=N, stress-mib=N.
@@ -968,6 +970,34 @@ extern "C" void kernel_main(duetos::u32 multiboot_magic, duetos::uptr multiboot_
                                                   duetos::sched::SchedApTickSelfTest();
                                                   return duetos::core::Result<void>{};
                                               });
+        // Active balancing on the APs, with real tasks on real CPUs.
+        duetos::core::InitcallRegisterOrPanic(duetos::core::Phase::Userland, "sched-apbalance-selftest",
+                                              []()
+                                              {
+                                                  duetos::sched::SchedApBalanceSelfTest();
+                                                  return duetos::core::Result<void>{};
+                                              });
+        // Wake placement prefers an idle CPU over the busy waker's own.
+        duetos::core::InitcallRegisterOrPanic(duetos::core::Phase::Userland, "sched-wakeidle-selftest",
+                                              []()
+                                              {
+                                                  duetos::sched::SchedWakeIdleSelfTest();
+                                                  return duetos::core::Result<void>{};
+                                              });
+        // The tick enters the scheduler only when it could change something.
+        duetos::core::InitcallRegisterOrPanic(duetos::core::Phase::Userland, "sched-tickpass-selftest",
+                                              []()
+                                              {
+                                                  duetos::sched::SchedTickPassSelfTest();
+                                                  return duetos::core::Result<void>{};
+                                              });
+        // A yielding task rests on its CPU instead of hopping between idle ones.
+        duetos::core::InitcallRegisterOrPanic(duetos::core::Phase::Userland, "sched-yieldrest-selftest",
+                                              []()
+                                              {
+                                                  duetos::sched::SchedYieldRestSelfTest();
+                                                  return duetos::core::Result<void>{};
+                                              });
         // MWAIT-idle feature-gate test. PASSes on every guest
         // (reports mwait vs hlt-fallback) — a real green signal.
         duetos::core::InitcallRegisterOrPanic(duetos::core::Phase::Userland, "idle-power-selftest",
@@ -1042,6 +1072,13 @@ extern "C" void kernel_main(duetos::u32 multiboot_magic, duetos::uptr multiboot_
     SerialWrite("[boot] >>> SmokeProfileSleepAndExit\n");
     duetos::test::SmokeProfileSleepAndExit();
     SerialWrite("[boot] <<< SmokeProfileSleepAndExit (returned, profile=None path)\n");
+
+    // A smoke profile emits the report before its completion sentinel; a
+    // plain boot has no sentinel, so emit it here.
+    if (duetos::test::SmokeProfileGet() == duetos::test::SmokeProfile::None)
+    {
+        duetos::diag::BootReportEmit();
+    }
 
 #ifdef DUETOS_CRTRACE_SURVEY
     // Survey-mode dump. The shell-side `crtrace show` command also

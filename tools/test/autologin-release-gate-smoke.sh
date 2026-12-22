@@ -9,7 +9,8 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 BUILD_DIR="${1:-${ROOT}/build/x86_64-release}"
-LOG="$(mktemp "${TMPDIR:-/tmp}/duetos-autologin-gate.XXXXXX.log")"
+# DUETOS_GATE_LOG keeps the serial capture at a known path for a later check.
+LOG="${DUETOS_GATE_LOG:-$(mktemp "${TMPDIR:-/tmp}/duetos-autologin-gate.XXXXXX.log")}"
 # A tree whose cache says lab=ON is the wrong subject. A tree with no cache
 # (CI artifact download) is fine: the log assertions below are the proof.
 if grep -qE '^DUETOS_LAB_BUILD:BOOL=(ON|1|TRUE|YES)$' "${BUILD_DIR}/CMakeCache.txt" 2>/dev/null; then

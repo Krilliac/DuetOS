@@ -13,6 +13,7 @@ void dp_fatal_vcruntime(int which);
 void dp_fatal_msvcp(void);
 void dp_fatal_ntdll(int which, unsigned int code);
 void dp_fatal_rpcrt4(long code);
+int dp_ntdll_wait(unsigned long long handle);
 
 static void expect_process_exit(const char* what, unsigned int code)
 {
@@ -35,6 +36,31 @@ static void expect_process_exit(const char* what, unsigned int code)
         expect_process_exit(#call, code);                                                                              \
     } while (0)
 
+/* The parent's side of the same contract: NtWaitForSingleObject waits in the
+ * kernel for every row of the process and foreign-thread tables, and reports a
+ * stale handle. A value outside the bands does not reach SYS_WAIT_MULTI. */
+static void test_native_wait_covers_whole_handle_bands(void)
+{
+    static const unsigned long long waited[] = {0x1700ULL, 0x171FULL, 0x800ULL, 0x81FULL};
+    static const unsigned long long other[] = {0x700ULL, 0x1720ULL, 0x820ULL};
+    for (unsigned i = 0; i < sizeof(waited) / sizeof(waited[0]); ++i)
+    {
+        g_int80_returned_nr = -1;
+        g_int80_reply = 0x102;
+        W2A_EXPECT(dp_ntdll_wait(waited[i]) == 0x102);
+        W2A_EXPECT(g_int80_returned_nr == 48 /* SYS_WAIT_MULTI */);
+        g_int80_reply = -1;
+        W2A_EXPECT((unsigned int)dp_ntdll_wait(waited[i]) == 0xC0000008u /* STATUS_INVALID_HANDLE */);
+    }
+    g_int80_reply = 0;
+    for (unsigned i = 0; i < sizeof(other) / sizeof(other[0]); ++i)
+    {
+        g_int80_returned_nr = -1;
+        (void)dp_ntdll_wait(other[i]);
+        W2A_EXPECT(g_int80_returned_nr != 48);
+    }
+}
+
 int main(void)
 {
     setvbuf(stdout, (char*)0, _IONBF, 0);
@@ -49,5 +75,6 @@ int main(void)
         EXPECT_FATAL(dp_fatal_ntdll(which, 0xC0000094u), 0xC0000094u);
     EXPECT_FATAL(dp_fatal_ntdll(3, 0u), 0u);
     EXPECT_FATAL(dp_fatal_rpcrt4(1722), 1722u);
+    test_native_wait_covers_whole_handle_bands();
     return w2a_finish("dp_win32_fatal_exit");
 }

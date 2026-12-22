@@ -6,7 +6,7 @@
  *   - OnSegment:   the public RX hook called from Ipv4HandleIncoming.
  *   - DeliverSegment: the per-TCB RFC-793 state machine.
  *   - Option encode/decode (MSS, window scale, timestamps).
- *   - Reassembly queue insertion.
+ *   - Reassembly: out-of-order runs kept in place in the receive ring.
  *   - DrainSendBuffer / Retransmit helpers used by the public API
  *     and the timer task.
  *
@@ -58,17 +58,46 @@ u16 ChecksumTcp(Ipv4Address src, Ipv4Address dst, const u8* tcp, u64 tcp_len)
     return u16(~sum & 0xFFFF);
 }
 
-// Count out-of-order segments currently held in the reassembly
-// queue. Used to decide whether emitting a SACK option is worth
-// the bytes — empty queue means in-order traffic; nothing to
-// report.
-u32 OoSegmentCount(const Tcb& t)
+void RingWrite(u8* ring, u32 cap, u32 pos, const u8* src, u32 len)
 {
-    u32 n = 0;
-    for (u32 i = 0; i < kReassQueueMax; ++i)
-        if (t.oo_queue[i].in_use)
-            ++n;
-    return n;
+    const u32 first = (len < cap - pos) ? len : cap - pos;
+    memcpy(ring + pos, src, first);
+    if (len > first)
+        memcpy(ring, src + first, len - first);
+}
+
+void RingRead(const u8* ring, u32 cap, u32 pos, u8* dst, u32 len)
+{
+    const u32 first = (len < cap - pos) ? len : cap - pos;
+    memcpy(dst, ring + pos, first);
+    if (len > first)
+        memcpy(dst + first, ring, len - first);
+}
+
+// Window field of an outgoing segment. A SYN is never scaled (RFC 7323 2.2). Rounding down may hide up to
+// (1 << shift) - 1 bytes of free space, which 2.4 allows; acceptance always uses the exact rcv_wnd.
+static u16 WindowField(const Tcb& t, u8 flags)
+{
+    const u8 shift = ((flags & kFlagSyn) != 0) ? u8(0) : t.rcv_wscale;
+    const u32 advertised = t.rcv_wnd >> shift;
+    return (advertised > 0xFFFFu) ? u16(0xFFFF) : u16(advertised);
+}
+
+static void PutBe32(u8* p, u32 v)
+{
+    p[0] = u8(v >> 24);
+    p[1] = u8(v >> 16);
+    p[2] = u8(v >> 8);
+    p[3] = u8(v);
+}
+
+// Index of the run holding the newest out-of-order segment, or oo_count when that data has been delivered since.
+static u32 NewestRange(const Tcb& t)
+{
+    for (u32 i = 0; i < t.oo_count; ++i)
+        if (u32(t.oo_newest - t.oo_ranges[i].left) < u32(t.oo_ranges[i].right - t.oo_ranges[i].left))
+            return i;
+    return t.oo_count;
 }
 
 // Build options for an outgoing segment. Returns the option-block
@@ -88,6 +117,8 @@ static u32 BuildOptionsWithAccEcn(const Tcb& t, u8 flags, u8* opts, u32 opt_budg
         *out_emitted_accecn = false;
     u32 i = 0;
     const bool syn = (flags & kFlagSyn) != 0;
+    // A SYN+ACK answers: it may only carry the options the peer's SYN offered (RFC 7323 1.3 and 3.2, RFC 2018 2).
+    const bool offer = syn && (flags & kFlagAck) == 0;
     if (syn)
     {
         // MSS
@@ -96,23 +127,26 @@ static u32 BuildOptionsWithAccEcn(const Tcb& t, u8 flags, u8* opts, u32 opt_budg
         const u16 mss = t.is_ipv6 ? static_cast<u16>(kDefaultMssV6) : static_cast<u16>(kDefaultMss);
         opts[i++] = u8(mss >> 8);
         opts[i++] = u8(mss & 0xFF);
-        // Window scale (RFC-7323). We always advertise 0 on SYN —
-        // the peer's reply tells us whether they support it; if so,
-        // we still scale our rcv window by zero (no shift). Future
-        // slice: bump to 7 when rcvbuf grows past 64 KiB.
-        opts[i++] = kOptNop;
-        opts[i++] = kOptWindowScale;
-        opts[i++] = 3;
-        opts[i++] = 0; // shift count
+        // Window scale (RFC 7323). It takes effect only once both sides have sent it (rcv_wscale).
+        if (offer || t.peer_supports_wscale)
+        {
+            opts[i++] = kOptNop;
+            opts[i++] = kOptWindowScale;
+            opts[i++] = 3;
+            opts[i++] = kRcvWindowShift;
+        }
         // SACK-permitted. v1 emits SACK blocks from the receiver
         // side (out-of-order reassembly queue → option) AND consumes
         // inbound SACK blocks on the sender side (ParseSackBlocks →
         // ApplySackScoreboard → SackNextSeg, RFC 6675): the option is
         // load-bearing in both directions.
-        opts[i++] = kOptSackPermitted;
-        opts[i++] = 2;
+        if (offer || t.peer_supports_sack)
+        {
+            opts[i++] = kOptSackPermitted;
+            opts[i++] = 2;
+        }
     }
-    if (t.peer_supports_timestamps || syn)
+    if (offer || t.peer_supports_timestamps)
     {
         // 12-byte timestamp option, NOP+NOP-padded.
         opts[i++] = kOptNop;
@@ -133,26 +167,22 @@ static u32 BuildOptionsWithAccEcn(const Tcb& t, u8 flags, u8* opts, u32 opt_budg
     // SACK blocks (RFC 2018). Only on non-SYN segments to a peer
     // that negotiated SACK-permitted and only when we hold
     // out-of-order data. Each block is 8 bytes (left + right edge);
-    // option header is 2 bytes; we emit up to 4 blocks. Most-recent
-    // first per RFC 2018 §4 — that lets the sender's scoreboard
-    // narrow the lost-segment window cheaply. We approximate
-    // "most recent" by walking the oo_queue in slot order from
-    // the most recently inserted backward; the segment dispatcher
-    // inserts at the first empty slot so a forward walk would
-    // bias toward stale entries.
+    // option header is 2 bytes; we emit up to 4 blocks. The run with
+    // the segment that arrived last goes first (RFC 2018 §4), then the
+    // others from the highest down. Every run leads at least one ACK,
+    // because each out-of-order arrival is acknowledged at once.
     constexpr u32 kMaxTcpOptBytes = 40;
     // Word-aligned ceiling for the droppable options below.
     const u32 opt_cap = (opt_budget < kMaxTcpOptBytes) ? (opt_budget & ~3u) : kMaxTcpOptBytes;
     if (!syn && t.peer_supports_sack)
     {
-        const u32 oo_count = OoSegmentCount(t);
         // Space check: 2 NOP pad + 2 hdr + 8 * emit <= opt_cap - i.
         // With Timestamps (12 bytes) already emitted above and no budget
         // limit, 28 bytes remain, so at most 3 SACK blocks
         // (4 + 24 = 28 -> total 40 bytes) fit.
         const u32 rem = (opt_cap > i + 4u) ? (opt_cap - i - 4u) : 0u;
         const u32 max_blocks = rem / 8u;
-        u32 emit = oo_count;
+        u32 emit = t.oo_count;
         if (emit > 4u)
             emit = 4u;
         if (emit > max_blocks)
@@ -163,25 +193,22 @@ static u32 BuildOptionsWithAccEcn(const Tcb& t, u8 flags, u8* opts, u32 opt_budg
             opts[i++] = kOptNop;
             opts[i++] = kOptSack;
             opts[i++] = u8(2 + 8 * emit);
-            // Walk oo_queue from the last slot backward, picking
-            // the first `emit` in-use entries. Reverse iteration
-            // approximates LIFO (most-recent-insert first).
+            const u32 newest = NewestRange(t);
             u32 picked = 0;
-            for (i32 si = i32(kReassQueueMax) - 1; si >= 0 && picked < emit; --si)
+            if (newest < t.oo_count)
             {
-                const OoSegment& oo = t.oo_queue[si];
-                if (!oo.in_use)
+                PutBe32(opts + i, t.oo_ranges[newest].left);
+                PutBe32(opts + i + 4, t.oo_ranges[newest].right);
+                i += 8;
+                ++picked;
+            }
+            for (u32 k = t.oo_count; k-- > 0 && picked < emit;)
+            {
+                if (k == newest)
                     continue;
-                const u32 left = oo.seq;
-                const u32 right = oo.seq + oo.len;
-                opts[i++] = u8(left >> 24);
-                opts[i++] = u8(left >> 16);
-                opts[i++] = u8(left >> 8);
-                opts[i++] = u8(left);
-                opts[i++] = u8(right >> 24);
-                opts[i++] = u8(right >> 16);
-                opts[i++] = u8(right >> 8);
-                opts[i++] = u8(right);
+                PutBe32(opts + i, t.oo_ranges[k].left);
+                PutBe32(opts + i + 4, t.oo_ranges[k].right);
+                i += 8;
                 ++picked;
             }
         }
@@ -523,8 +550,7 @@ static TCP_SEG_NOINLINE bool SendSegmentV6(const Tcb& t, u8 flags, u8 byte12_off
     tcp[11] = u8(ack);
     tcp[12] = byte12_off;
     tcp[13] = flags;
-    const u32 advertised = t.rcv_wnd >> t.rcv_wscale;
-    const u16 win = (advertised > 0xFFFF) ? 0xFFFF : u16(advertised);
+    const u16 win = WindowField(t, flags);
     tcp[14] = u8(win >> 8);
     tcp[15] = u8(win & 0xFF);
     tcp[16] = 0;
@@ -533,8 +559,8 @@ static TCP_SEG_NOINLINE bool SendSegmentV6(const Tcb& t, u8 flags, u8 byte12_off
     tcp[19] = 0;
     for (u32 i = 0; i < opt_len; ++i)
         tcp[20 + i] = opt_block[i];
-    for (u32 i = 0; i < payload_len; ++i)
-        tcp[tcp_header_len + i] = payload[i];
+    if (payload_len > 0)
+        memcpy(tcp + tcp_header_len, payload, payload_len);
     return ::duetos::net::Ipv6SendTcpSegment(t.interface_binding, t.peer_mac, t.local_mac, t.local_ip6, t.remote_ip6,
                                              ip_tos, tcp, tcp_len);
 }
@@ -621,11 +647,7 @@ bool SendSegment(Tcb& t, u8 flags, u32 seq, u32 ack, const u8* payload, u32 payl
     tcp[11] = u8(ack);
     tcp[12] = byte12_off;
     tcp[13] = flags;
-    // Advertise rcv_wnd shifted by rcv_wscale. The header field is
-    // 16 bits; we shift our internal window down so the peer
-    // reconstructs it after applying the scale option.
-    const u32 advertised = t.rcv_wnd >> t.rcv_wscale;
-    const u16 win = (advertised > 0xFFFF) ? 0xFFFF : u16(advertised);
+    const u16 win = WindowField(t, flags);
     tcp[14] = u8(win >> 8);
     tcp[15] = u8(win & 0xFF);
     tcp[16] = 0;
@@ -634,8 +656,8 @@ bool SendSegment(Tcb& t, u8 flags, u32 seq, u32 ack, const u8* payload, u32 payl
     tcp[19] = 0;
     for (u32 i = 0; i < opt_len; ++i)
         tcp[20 + i] = opt_block[i];
-    for (u32 i = 0; i < payload_len; ++i)
-        tcp[tcp_header_len + i] = payload[i];
+    if (payload_len > 0)
+        memcpy(tcp + tcp_header_len, payload, payload_len);
     const u16 ck = ChecksumTcp(t.local_ip, t.peer_ip, tcp, tcp_header_len + payload_len);
     tcp[16] = u8(ck >> 8);
     tcp[17] = u8(ck & 0xFF);
@@ -868,11 +890,8 @@ void DrainSendBuffer(Tcb& t, u32 extra_cwnd)
         sb.flags = kFlagAck | kFlagPsh;
         sb.sacked = false; // freshly queued — not yet SACKed by the peer.
         sb.ticks_sent = NowTicks();
-        for (u32 i = 0; i < take; ++i)
-        {
-            sb.data[i] = t.sndbuf[t.sndbuf_tail];
-            t.sndbuf_tail = (t.sndbuf_tail + 1) % kSndBufBytes;
-        }
+        RingRead(t.sndbuf, kSndBufBytes, t.sndbuf_tail, sb.data, take);
+        t.sndbuf_tail = RingAdvance(t.sndbuf_tail, take, kSndBufBytes);
         t.sndbuf_count -= take;
         ++t.rtx_count;
         t.snd_nxt += take;
@@ -896,7 +915,7 @@ void DrainSendBuffer(Tcb& t, u32 extra_cwnd)
     }
     // Wake any waiter blocked on space.
     if (kSndBufBytes - t.sndbuf_count >= t.mss_send)
-        sched::WaitQueueWakeAll(&t.write_wq);
+        SignalTcb(t, t.write_wq);
 
     // Persist / SWS-override timer (RFC 9293 3.8.6.1 and 3.8.6.2.1 (4)). DrainSendBuffer runs on every send
     // opportunity AND after each inbound ACK updates snd_wnd, so it owns arm/disarm. A shut window with queued data
@@ -936,6 +955,14 @@ void ArmRtxTimer(Tcb& t)
     t.rtx_deadline = NowTicks() + t.rto_ticks;
 }
 
+void SignalTcb(Tcb& t, sched::WaitQueue& wq)
+{
+    // Release pairs with the scheduler's acquire load under its own lock: the waiter either sees the new value and does
+    // not park, or is already queued and gets the wake.
+    __atomic_fetch_add(&t.event_seq, 1, __ATOMIC_RELEASE);
+    sched::WaitQueueWakeAll(&wq);
+}
+
 void EnterTimeWait(Tcb& t)
 {
     t.state = State::TimeWait;
@@ -947,8 +974,8 @@ void EnterTimeWait(Tcb& t)
     for (u32 i = 0; i < kRtxQueueMax; ++i)
         t.rtx_queue[i].len = 0;
     t.rtx_deadline = 0;
-    sched::WaitQueueWakeAll(&t.read_wq);
-    sched::WaitQueueWakeAll(&t.write_wq);
+    SignalTcb(t, t.read_wq);
+    SignalTcb(t, t.write_wq);
 }
 
 bool NotifyParentAccept(Tcb& child)
@@ -1051,9 +1078,9 @@ void DropTcb(u32 idx)
             --parent->syn_backlog_count;
         t.parent_listener = 0;
     }
-    sched::WaitQueueWakeAll(&t.read_wq);
-    sched::WaitQueueWakeAll(&t.write_wq);
-    sched::WaitQueueWakeAll(&t.connect_wq);
+    SignalTcb(t, t.read_wq);
+    SignalTcb(t, t.write_wq);
+    SignalTcb(t, t.connect_wq);
     sched::WaitQueueWakeAll(&t.accept_wq);
     FreeTcbBuffers(t);
     const u8 gen = u8(t.generation + 1);
@@ -1297,93 +1324,108 @@ u32 ProcessAck(Tcb& t, u32 ack, bool has_timestamp, u32 tsecr, bool grow_cwnd = 
     return acked;
 }
 
-// Try to integrate an OOO segment into the rcv buffer + reassembly
-// queue. Returns true if anything was delivered (caller should ACK).
-bool DeliverPayload(Tcb& t, u32 seq, const u8* data, u32 len)
+// Record [left, right) as received out of order, merging it with every run it touches. Offsets are taken from rcv_nxt,
+// so the comparisons are free of sequence wrap: all runs lie within one receive window. False when kReassRangesMax
+// separate runs exist already; the caller then drops the segment and the peer sends it again.
+DUETOS_NO_SANITIZE_WRAP static bool AddOoRange(Tcb& t, u32 left, u32 right)
 {
-    if (len == 0)
+    const u32 base = t.rcv_nxt;
+    u32 lo = left - base;
+    u32 hi = right - base;
+    u32 first = 0;
+    while (first < t.oo_count && u32(t.oo_ranges[first].right - base) < lo)
+        ++first;
+    u32 last = first; // one past the runs that merge with the new one
+    while (last < t.oo_count && u32(t.oo_ranges[last].left - base) <= hi)
+    {
+        const u32 run_lo = t.oo_ranges[last].left - base;
+        const u32 run_hi = t.oo_ranges[last].right - base;
+        lo = (run_lo < lo) ? run_lo : lo;
+        hi = (run_hi > hi) ? run_hi : hi;
+        ++last;
+    }
+    if (last == first)
+    {
+        if (t.oo_count >= kReassRangesMax)
+            return false;
+        for (u32 i = t.oo_count; i > first; --i)
+            t.oo_ranges[i] = t.oo_ranges[i - 1];
+        ++t.oo_count;
+    }
+    else
+    {
+        const u32 gone = last - first - 1;
+        for (u32 i = first + 1; i + gone < t.oo_count; ++i)
+            t.oo_ranges[i] = t.oo_ranges[i + gone];
+        t.oo_count -= gone;
+    }
+    t.oo_ranges[first] = SeqRange{base + lo, base + hi};
+    return true;
+}
+
+// Take one segment's payload. The part inside the receive window goes straight to its place in rcvbuf (rcv_wnd never
+// exceeds the free space, so the slot exists); in-order data then advances rcv_nxt over it and over every
+// out-of-order run it reaches. Returns true if any byte was kept.
+DUETOS_NO_SANITIZE_WRAP bool DeliverPayload(Tcb& t, u32 seq, const u8* data, u32 len)
+{
+    if (len == 0 || t.rcvbuf == nullptr || t.rcvbuf_count > t.rcvbuf_cap)
         return false;
-    // Drop anything fully past rcv_wnd from the right edge.
-    const u32 rcv_end = t.rcv_nxt + t.rcv_wnd;
-    if (u32(seq - t.rcv_nxt) > t.rcv_wnd)
+    const u32 free_bytes = t.rcvbuf_cap - t.rcvbuf_count;
+    const u32 window = (t.rcv_wnd < free_bytes) ? t.rcv_wnd : free_bytes;
+    u32 off = seq - t.rcv_nxt;
+    if (static_cast<i32>(off) < 0)
+    {
+        // Starts below rcv_nxt: skip what we already have.
+        const u32 old = 0u - off;
+        if (old >= len)
+            return false;
+        data += old;
+        len -= old;
+        off = 0;
+    }
+    if (off >= window)
     {
         ++g_stats.reass_drops;
         return false;
     }
-    // In-order: copy directly into rcvbuf.
-    if (seq == t.rcv_nxt)
+    if (len > window - off)
+        len = window - off;
+
+    if (off != 0)
     {
-        const u32 free_bytes = kRcvBufBytes - t.rcvbuf_count;
-        const u32 take = (len < free_bytes) ? len : free_bytes;
-        for (u32 i = 0; i < take; ++i)
+        if (!AddOoRange(t, t.rcv_nxt + off, t.rcv_nxt + off + len))
         {
-            t.rcvbuf[t.rcvbuf_head] = data[i];
-            t.rcvbuf_head = (t.rcvbuf_head + 1) % kRcvBufBytes;
+            ++g_stats.reass_drops;
+            return false;
         }
-        t.rcvbuf_count += take;
-        t.rcv_nxt += take;
-        // Try to coalesce any OOO segments that now line up.
-        bool progressed = true;
-        while (progressed)
-        {
-            progressed = false;
-            for (u32 i = 0; i < kReassQueueMax; ++i)
-            {
-                OoSegment& oo = t.oo_queue[i];
-                if (!oo.in_use)
-                    continue;
-                if (oo.seq == t.rcv_nxt)
-                {
-                    const u32 room = kRcvBufBytes - t.rcvbuf_count;
-                    const u32 oot = (oo.len < room) ? oo.len : room;
-                    for (u32 j = 0; j < oot; ++j)
-                    {
-                        t.rcvbuf[t.rcvbuf_head] = oo.data[j];
-                        t.rcvbuf_head = (t.rcvbuf_head + 1) % kRcvBufBytes;
-                    }
-                    t.rcvbuf_count += oot;
-                    t.rcv_nxt += oot;
-                    oo.in_use = false;
-                    progressed = true;
-                }
-                else if (u32(t.rcv_nxt - oo.seq) <= oo.len)
-                {
-                    // Old segment now entirely below rcv_nxt — drop.
-                    oo.in_use = false;
-                    progressed = true;
-                }
-            }
-        }
-        // Shrink advertised window by the bytes we hold.
-        const u32 free_after = kRcvBufBytes - t.rcvbuf_count;
-        t.rcv_wnd = free_after;
-        sched::WaitQueueWakeAll(&t.read_wq);
+        RingWrite(t.rcvbuf, t.rcvbuf_cap, RingAdvance(t.rcvbuf_head, off, t.rcvbuf_cap), data, len);
+        t.oo_newest = t.rcv_nxt + off;
+        ++g_stats.oo_segs;
         return true;
     }
-    // Out-of-order — stash in oo_queue.
-    (void)rcv_end;
-    for (u32 i = 0; i < kReassQueueMax; ++i)
+
+    RingWrite(t.rcvbuf, t.rcvbuf_cap, t.rcvbuf_head, data, len);
+    u32 advance = len;
+    u32 joined = 0;
+    while (joined < t.oo_count && u32(t.oo_ranges[joined].left - t.rcv_nxt) <= advance)
     {
-        OoSegment& oo = t.oo_queue[i];
-        if (oo.in_use && oo.seq == seq)
-            return true; // duplicate, just ACK
+        const u32 run_end = t.oo_ranges[joined].right - t.rcv_nxt;
+        advance = (run_end > advance) ? run_end : advance;
+        ++joined;
     }
-    for (u32 i = 0; i < kReassQueueMax; ++i)
+    if (joined != 0)
     {
-        OoSegment& oo = t.oo_queue[i];
-        if (!oo.in_use)
-        {
-            oo.in_use = true;
-            oo.seq = seq;
-            oo.len = (len < kSegmentBytes) ? len : kSegmentBytes;
-            for (u32 j = 0; j < oo.len; ++j)
-                oo.data[j] = data[j];
-            ++g_stats.oo_segs;
-            return true;
-        }
+        for (u32 i = joined; i < t.oo_count; ++i)
+            t.oo_ranges[i - joined] = t.oo_ranges[i];
+        t.oo_count -= joined;
     }
-    ++g_stats.reass_drops;
-    return false;
+    t.rcvbuf_head = RingAdvance(t.rcvbuf_head, advance, t.rcvbuf_cap);
+    t.rcvbuf_count += advance;
+    t.rcv_nxt += advance;
+    // Right edge = first unread byte + capacity: it moves only when the reader takes data, never back.
+    t.rcv_wnd = t.rcvbuf_cap - t.rcvbuf_count;
+    SignalTcb(t, t.read_wq);
+    return true;
 }
 
 // Any acceptable segment from the peer proves it is alive: re-arm the keep-alive idle deadline and forget
@@ -1394,6 +1436,47 @@ static void NoteKeepAliveActivity(Tcb& t)
         return;
     t.keepalive_unanswered = 0;
     t.keepalive_deadline = NowTicks() + MsToTicks(kKeepAliveIdleMs);
+}
+
+// Active open: settle every option the peer's SYN (or SYN+ACK) carries. Options are decided here once; a later segment
+// can no longer switch one on, which would change the size of segments already queued for retransmit.
+static void AbsorbPeerSynOptions(Tcb& t, const ParsedOptions& po)
+{
+    t.peer_supports_timestamps = po.has_timestamp;
+    if (po.has_timestamp)
+    {
+        t.ts_recent = po.tsval;
+        t.ts_recent_age_ticks = NowTicks();
+    }
+    t.peer_supports_wscale = po.has_wscale;
+    t.snd_wscale = po.has_wscale ? po.wscale : 0;
+    t.rcv_wscale = po.has_wscale ? kRcvWindowShift : u8(0);
+    t.peer_supports_sack = po.sack_permitted;
+    if (po.mss > 0)
+    {
+        constexpr u16 kMinPeerMss = 536;
+        u16 clamped = (po.mss < t.mss_send) ? po.mss : t.mss_send;
+        if (clamped < kMinPeerMss)
+            clamped = kMinPeerMss;
+        t.mss_send = clamped;
+    }
+}
+
+// RFC 9293 3.10.7.3 / 3.10.7.4: an ACK that does not acknowledge our SYN belongs to some other incarnation of the
+// connection. Tell its sender with <SEQ=SEG.ACK><CTL=RST> and leave our half-open TCB alone.
+static void ResetUnacceptableHandshakeAck(Tcb& t, u32 ack)
+{
+    SendSegment(t, kFlagRst, ack, 0, nullptr, 0);
+}
+
+// The handshake completed: its round trip is the receiver's first RTT sample, unless a retransmit made it ambiguous
+// (Karn), and the first growth round starts now.
+static void NoteHandshakeDone(Tcb& t)
+{
+    const u64 now = NowTicks();
+    if (t.retries == 0 && now >= t.handshake_sent_ticks)
+        t.handshake_rtt_ticks = u32(now - t.handshake_sent_ticks);
+    t.rcv_round_start = now;
 }
 
 void DeliverSegment(u32 idx, const MacAddress& peer_mac, Ipv4Address peer_ip, const u8* tcp, u64 tcp_len, u8 ip_ecn,
@@ -1474,20 +1557,18 @@ void DeliverSegment(u32 idx, const MacAddress& peer_mac, Ipv4Address peer_ip, co
     // SYN_SENT → ESTABLISHED on SYN+ACK.
     if (t.state == State::SynSent)
     {
-        if ((flags & kFlagSyn) != 0 && (flags & kFlagAck) != 0 && AckInWindow(ack, t.snd_una, t.snd_nxt))
+        // Our SYN is the only thing in flight, so SND.NXT is the one valid acknowledgement.
+        if ((flags & kFlagAck) != 0 && ack != t.snd_nxt)
+        {
+            ResetUnacceptableHandshakeAck(t, ack);
+            return;
+        }
+        if ((flags & kFlagSyn) != 0 && (flags & kFlagAck) != 0)
         {
             t.peer_mac = peer_mac;
-            if (po.has_timestamp)
-            {
-                t.peer_supports_timestamps = true;
-                t.ts_recent = po.tsval;
-                t.ts_recent_age_ticks = NowTicks();
-            }
+            AbsorbPeerSynOptions(t, po);
             t.irs = seq;
             t.rcv_nxt = seq + 1;
-            t.peer_supports_wscale = po.has_wscale;
-            t.snd_wscale = po.has_wscale ? po.wscale : 0;
-            t.peer_supports_sack = po.sack_permitted;
             // RFC 9768 §3.1.2 Table 2 + RFC 3168 §6.1.1 fallback:
             //   - AccECN SYN-ACK (010/011/100/110) -> AccECN mode
             //   - Classic ECN SYN-ACK (001: ECE=1, CWR=0, AE=0) -> Classic ECN
@@ -1505,14 +1586,6 @@ void DeliverSegment(u32 idx, const MacAddress& peer_mac, Ipv4Address peer_ip, co
                 t.accecn.mode = t.ecn_ok ? AccEcnMode::Classic : AccEcnMode::Off;
                 t.accecn.handshake = AccEcnHandshake::Established;
             }
-            if (po.mss > 0)
-            {
-                constexpr u16 kMinPeerMss = 536;
-                u16 clamped = (po.mss < t.mss_send) ? po.mss : t.mss_send;
-                if (clamped < kMinPeerMss)
-                    clamped = kMinPeerMss;
-                t.mss_send = clamped;
-            }
             // Mark our SYN as acked.
             t.snd_una = ack;
             // SYN windows are unscaled (RFC 7323 §2.3).  Seed the
@@ -1526,9 +1599,10 @@ void DeliverSegment(u32 idx, const MacAddress& peer_mac, Ipv4Address peer_ip, co
             for (u32 i = 0; i < kRtxQueueMax; ++i)
                 t.rtx_queue[i].len = 0;
             t.rtx_deadline = 0;
+            NoteHandshakeDone(t);
             t.state = State::Established;
             SendSegment(t, kFlagAck, t.snd_nxt, t.rcv_nxt, nullptr, 0);
-            sched::WaitQueueWakeAll(&t.connect_wq);
+            SignalTcb(t, t.connect_wq);
             // Kick any queued data.
             DrainSendBuffer(t);
         }
@@ -1536,12 +1610,7 @@ void DeliverSegment(u32 idx, const MacAddress& peer_mac, Ipv4Address peer_ip, co
         {
             // Simultaneous open. Move to SYN_RCVD.
             t.peer_mac = peer_mac;
-            if (po.has_timestamp)
-            {
-                t.peer_supports_timestamps = true;
-                t.ts_recent = po.tsval;
-                t.ts_recent_age_ticks = NowTicks();
-            }
+            AbsorbPeerSynOptions(t, po);
             t.irs = seq;
             t.rcv_nxt = seq + 1;
             t.state = State::SynRcvd;
@@ -1572,9 +1641,10 @@ void DeliverSegment(u32 idx, const MacAddress& peer_mac, Ipv4Address peer_ip, co
 
     // Refresh peer MAC and timestamp state only after acceptability.
     t.peer_mac = peer_mac;
-    if (po.has_timestamp)
+    // RFC 7323 4.3 (2): only a segment at or below the left window edge, with a TSval that does not run backwards, moves
+    // TS.Recent. Taking it from an out-of-order segment would make PAWS drop the older segment that fills the gap.
+    if (po.has_timestamp && t.peer_supports_timestamps && SeqGeq(t.rcv_nxt, seq) && SeqGeq(po.tsval, t.ts_recent))
     {
-        t.peer_supports_timestamps = true;
         t.ts_recent = po.tsval;
         t.ts_recent_age_ticks = NowTicks();
     }
@@ -1583,7 +1653,12 @@ void DeliverSegment(u32 idx, const MacAddress& peer_mac, Ipv4Address peer_ip, co
     bool handshake_ack = false;
     if (t.state == State::SynRcvd)
     {
-        if ((flags & kFlagAck) != 0 && AckInWindow(ack, t.snd_una, t.snd_nxt))
+        if ((flags & kFlagAck) != 0 && ack != t.snd_nxt)
+        {
+            ResetUnacceptableHandshakeAck(t, ack);
+            return;
+        }
+        if ((flags & kFlagAck) != 0)
         {
             handshake_ack = true;
             if (t.accecn.mode == AccEcnMode::Accurate)
@@ -1602,10 +1677,11 @@ void DeliverSegment(u32 idx, const MacAddress& peer_mac, Ipv4Address peer_ip, co
             for (u32 i = 0; i < kRtxQueueMax; ++i)
                 t.rtx_queue[i].len = 0;
             t.rtx_deadline = 0;
+            NoteHandshakeDone(t);
             t.state = State::Established;
             if (NotifyParentAccept(t) && out_woke_accept != nullptr)
                 *out_woke_accept = true;
-            sched::WaitQueueWakeAll(&t.connect_wq);
+            SignalTcb(t, t.connect_wq);
             // Fall through to data processing.
         }
         else
@@ -1838,10 +1914,12 @@ void DeliverSegment(u32 idx, const MacAddress& peer_mac, Ipv4Address peer_ip, co
         }
     }
 
-    if (payload_len > 0)
-    {
+    // Out-of-order data, and data that fills a gap, is acknowledged at once (RFC 5681 4.2): the sender's loss recovery
+    // runs on those ACKs. Nothing can follow the peer's FIN, so payload after it is ignored (RFC 9293 3.10.7.4).
+    bool ack_now = t.oo_count != 0;
+    if (payload_len > 0 && !t.peer_fin_seen)
         DeliverPayload(t, seq, payload, payload_len);
-    }
+    ack_now = ack_now || t.oo_count != 0;
 
     if ((flags & kFlagFin) != 0 && !t.peer_fin_seen)
     {
@@ -1853,7 +1931,8 @@ void DeliverSegment(u32 idx, const MacAddress& peer_mac, Ipv4Address peer_ip, co
             t.peer_fin_seen = true;
             t.peer_fin_seq = fin_seq;
             t.rcv_nxt = fin_seq + 1;
-            sched::WaitQueueWakeAll(&t.read_wq);
+            t.oo_count = 0; // anything held beyond the FIN is not part of the stream
+            SignalTcb(t, t.read_wq);
             switch (t.state)
             {
             case State::Established:
@@ -1879,7 +1958,7 @@ void DeliverSegment(u32 idx, const MacAddress& peer_mac, Ipv4Address peer_ip, co
     if (payload_len > 0 || (flags & kFlagFin) != 0)
     {
         const bool accecn_ce_ack = (t.accecn.mode == AccEcnMode::Accurate && ecn_code == kIpEcnCe);
-        if ((flags & kFlagFin) != 0 || payload_len >= t.mss_send || accecn_ce_ack)
+        if ((flags & kFlagFin) != 0 || payload_len >= t.mss_send || accecn_ce_ack || ack_now)
         {
             SendSegment(t, kFlagAck, t.snd_nxt, t.rcv_nxt, nullptr, 0);
             t.delack_pending = false;
@@ -1903,7 +1982,7 @@ void DeliverSegment(u32 idx, const MacAddress& peer_mac, Ipv4Address peer_ip, co
     }
     // Wake any sender if peer window opened up.
     if (t.snd_wnd > 0)
-        sched::WaitQueueWakeAll(&t.write_wq);
+        SignalTcb(t, t.write_wq);
 }
 
 void HandleListenSyn(u32 listener_idx, const NetInterfaceSnapshot& interface, const MacAddress& peer_mac,
@@ -2005,6 +2084,7 @@ void HandleListenSyn(u32 listener_idx, const NetInterfaceSnapshot& interface, co
     }
     child.peer_supports_wscale = po.has_wscale;
     child.snd_wscale = po.has_wscale ? po.wscale : 0;
+    child.rcv_wscale = po.has_wscale ? kRcvWindowShift : u8(0);
     child.peer_supports_timestamps = po.has_timestamp;
     child.peer_supports_sack = po.sack_permitted;
     if (po.has_timestamp)
@@ -2019,6 +2099,7 @@ void HandleListenSyn(u32 listener_idx, const NetInterfaceSnapshot& interface, co
     child.ecn_react_seq = child.iss; // ECN reactions armed from the first byte
     BucketInsert(idx);
     SendSegment(child, u8(kFlagSyn | kFlagAck), child.iss, child.rcv_nxt, nullptr, 0);
+    child.handshake_sent_ticks = NowTicks();
     child.rtx_deadline = NowTicks() + child.rto_ticks;
 }
 
@@ -2112,6 +2193,7 @@ void HandleListenSynV6(u32 listener_idx, const NetInterfaceSnapshot& interface, 
     child.cwnd = 4u * child.mss_send;
     child.peer_supports_wscale = po.has_wscale;
     child.snd_wscale = po.has_wscale ? po.wscale : 0;
+    child.rcv_wscale = po.has_wscale ? kRcvWindowShift : u8(0);
     child.peer_supports_timestamps = po.has_timestamp;
     child.peer_supports_sack = po.sack_permitted;
     if (po.has_timestamp)
@@ -2122,6 +2204,7 @@ void HandleListenSynV6(u32 listener_idx, const NetInterfaceSnapshot& interface, 
     child.ecn_react_seq = child.iss;
     BucketInsert(idx);
     SendSegment(child, u8(kFlagSyn | kFlagAck), child.iss, child.rcv_nxt, nullptr, 0);
+    child.handshake_sent_ticks = NowTicks();
     child.rtx_deadline = NowTicks() + child.rto_ticks;
 }
 

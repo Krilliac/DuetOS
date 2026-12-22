@@ -13,10 +13,10 @@ measured against.
 | Area              | State |
 |-------------------|-------|
 | Slate Duet palette + per-role title hues | **Yes** |
-| Duet variants (Light, Blue, Violet, Green, Classic) | **Yes** — 6 Duet-family themes ship |
+| Duet variants (Light, Blue, Violet, Green, Classic, Aero, Aero Light) | **Yes** — 12 themes ship, eight of them Duet-family: Duet, DuetLight, DuetBlue, DuetViolet, DuetGreen, DuetClassic, DuetAero, DuetAeroLight |
 | Window chrome (gradient title, ridge, drop shadow, X-glyph close, min/max/restore controls, subtitle, dim-on-blur, rounded corners on Duet family) | **Yes** |
-| Per-theme `title_bar_height` (22 / 30 px) | **Yes** — Duet family at 30 px (spec target) |
-| Per-theme `taskbar_height` (28 / 44 px) | **Yes** — Duet family at 44 px (spec target) |
+| Per-theme `title_bar_height` (22 / 30 px) | **Yes** — Duet family at 30 px (spec target); DuetClassic at 22 px |
+| Per-theme `taskbar_height` (28 / 44 px) | **Yes** — Duet family at 44 px (spec target); DuetClassic at 28 px |
 | Per-theme `title_button_width` (46 px Duet, derived elsewhere) | **Yes** |
 | Per-theme `title_text_scale` (2x titles on Duet, 1x compact) | **Yes** — chrome titles + subtitles route through `FramebufferDrawStringScaled` |
 | Accessibility theme | **Yes** — `ThemeId::HighContrast` (10th theme) ships pure black bg / pure white ink / yellow accents (WCAG AAA) |
@@ -25,12 +25,12 @@ measured against.
 | DuetMark on START | **Yes** — partial-arc form (189° sweeps, primary at -30° and amber at 150°) backed by `FramebufferStrokeArc` |
 | Login screen + start menu + calendar + netpanel chrome polish | **Yes** |
 | Theme-aware cursor | **Yes** |
-| Per-window alpha (post-paint overlay) + 30-px titlebar + 44-px taskbar | **Yes** — Duet family ships 30/44; per-window opacity via `WindowSetOpacity` + Ctrl+Alt+,/. fades window via post-paint black-alpha overlay (no per-window backbuffer; full alpha-blend toward the underlying surface still requires a real compositor). |
-| TTF/OTF rasterizer (Inter / JetBrains Mono at 7 sizes) | **Partial** — `FramebufferDrawStringScaled` ships an integer-scaled bitmap font (1..8x); Duet banner uses 2x. Real TTF parsing + scanline glyph fill remains a multi-slice project. |
-| `FramebufferStrokePath` + partial-arc DuetMark | **Yes** — `FramebufferStrokePath` ships (cubic-Bezier flattener, thick-line stroker, wallpaper ribbon consumer); partial-arc DuetMark already ships via `FramebufferStrokeArc`. Topo / syscalls SVG wallpapers still deferred (needs SVG loader) |
+| Per-window alpha (post-paint overlay) + 30-px titlebar + 44-px taskbar | **Yes** — Duet family ships 30/44 (DuetClassic 22/28); per-window opacity via `WindowSetOpacity` + Ctrl+Alt+,/. fades window via post-paint black-alpha overlay (no per-window backbuffer; full alpha-blend toward the underlying surface still requires a real compositor). |
+| TTF/OTF rasterizer (Inter / JetBrains Mono at 7 sizes) | **Yes** — TrueType rasterizer (`ttf.cpp`, `ttf_raster.cpp`) with Liberation Sans Regular and Bold on seven Duet themes; Inter and JetBrains Mono are not shipped. |
+| `FramebufferStrokePath` + partial-arc DuetMark | **Yes** — `FramebufferStrokePath` ships (cubic-Bezier flattener, thick-line stroker, wallpaper ribbon consumer); partial-arc DuetMark ships via `FramebufferStrokeArc`. The topo and syscalls-grid SVG wallpapers are loaded and rendered. |
 | Window keyboard tiling (`Ctrl+Alt+Arrow` snap/maximize, `Ctrl+Alt+Shift+Arrow` resize, `Ctrl+Alt+1..9` direct theme select) | **Yes** |
-| Userland shell ELF + spawn at boot | **Partial** — `/bin/usershell.elf` (hand-built 181-byte ELF) spawns at end of init; calls `SYS_WRITE("Hello from usershell\n") + SYS_GETPID + SYS_EXIT(pid)`. The exit-code-as-pid trick lets the reaper log the userland shell's PID. TOML reader + `~/.config/duet/shell.toml` + a real prompt loop remain a follow-on slice. |
-| procfs/sysfs entries (`/proc/boottrace`, `/sys/syscalls`, `/proc/abi/native`, `/proc/abi/win32`, `/proc/cpuhist`, `/sys/inspect/<basename>`) | **Yes** — all six materialise at boot via `Ramfs*Snapshot()` calls. `/sys/inspect/<basename>` covers each PE in `/bin` via the new `PeQuickSummaryTo` writer. |
+| Userland shell ELF + spawn at boot | **Partial** — `/bin/usershell.elf` is compiled from `userland/shell/shell.c`, is started by the service manifest and runs a real prompt loop. The `~/.config/duet/shell.toml` reader is still open. |
+| procfs/sysfs entries (`/proc/boottrace`, `/sys/syscalls`, `/proc/abi/native`, `/proc/abi/win32`, `/proc/cpuhist`, `/sys/inspect/<basename>`) | **Yes** — all six materialise at boot via `Ramfs*Snapshot()` calls. `/sys/inspect/<basename>` covers seven fixed `/bin` PEs (hello, hello_winapi, thread_stress, syscall_stress, windowed_hello, customdll_test, windows-kill) via the `PeQuickSummaryTo` writer. |
 
 ## Personality (short form)
 
@@ -40,15 +40,6 @@ measured against.
 > the UI. Win7/10 grammar (bottom taskbar with Start | search |
 > pinned | tray | clock) rendered in DuetOS's own visual language —
 > no Microsoft chrome lifted verbatim.
-
-Where the prototype offers three modes (`slate` / `light` /
-`classic`), v0 of the kernel-side Duet palette ships **slate**
-only. Slate is the default mode in the prototype, the only one
-needed to hit "land Duet alongside Classic / Slate10 / Amber",
-and the only one whose contrast story works with the existing
-single-buffer framebuffer (no compositor backdrop blur, no
-alpha). Light + Classic Duet variants are deferred to a later
-slice (see "Deferred to follow-on slices" below).
 
 ## Palette translation — slate (default)
 
@@ -104,50 +95,43 @@ The prototype calls for **Inter** (UI) and **JetBrains Mono**
 (kernel/inspect/log) at sizes `10 / 10.5 / 11 / 11.5 / 12 / 14
 / 18`.
 
-Today the kernel renderer ships a single 8×8 bitmap font
-(`kernel/drivers/video/font8x8.h`). No TTF rasterizer, no
-sub-pixel sizes. That gap is a Phase 6 prerequisite, not a
-blocker for the palette landing — the existing themes draw with
-the same font and look correct in their own terms.
-
-For the v0 Duet palette: `console_fg` / `console_bg` are
-verified against the 8×8 font's contrast budget, identical to
-how Slate10 and Amber were tuned. When a TTF rasterizer lands,
-the Duet `Theme` does not change — the font stack is per-app
-state, not theme state.
+The kernel renderer has a TrueType rasterizer (`ttf.cpp`,
+`ttf_raster.cpp`) that draws chrome text with Liberation Sans on seven
+Duet themes. Inter and JetBrains Mono are not shipped. The 8×8 bitmap
+font (`kernel/drivers/video/font8x8.h`) remains the console font and
+the font of the bitmap themes.
 
 ## Window chrome — what the prototype wants vs. what we ship
 
 | Prototype spec                                         | Ships in v0 Duet palette? | Notes |
 |--------------------------------------------------------|---------------------------|-------|
-| 30-px titlebar (26-px in compact)                      | Partial — `Theme.title_bar_height` is now per-theme. Duet family (Duet / DuetLight / DuetBlue / DuetViolet / DuetGreen) ships 26 px; non-Duet themes + DuetClassic stay at 22 px. The full 30-px target awaits a chrome-side pass that gives content rooms more vertical breathing room. |
+| 30-px titlebar (26-px in compact)                      | Yes, 30 px on the Duet family; DuetClassic and non-Duet themes 22 px |
 | 1-px border                                            | Yes — `window_border` is sampled by the existing border-draw path |
-| 6-px corner radius (0 when maximized)                  | Yes (Duet only) — `FramebufferPunchCorners(x, y, w, h, 6, desktop_rgb)` overpaints the four corner-quadrant pixels OUTSIDE the curve so the silhouette reads as rounded. Other themes keep rectangular chrome. Compositor mask is still the proper fix, but the punch is good enough as a v0 approximation. |
+| 6-px corner radius (0 when maximized)                  | Yes — 8 px (Aero 10 px, others 0 in `Theme::window_radius`; DuetClassic punches 4 px) |
 | Vertical gradient on focus titlebar                    | Yes — `WindowDraw` paints `LightenRgb(colour_title, 24) → colour_title` with a 1-px highlight ridge on top |
-| Square title buttons, 46-px wide                       | Partial — chrome now paints a min / max / close trio sized off `title_bar_height` rather than a fixed 46-px width. Pixel-perfect fixed widths await a per-theme dimensions slice. |
+| Square title buttons, 46-px wide                       | Yes, 46 px (Aero 34 px) |
 | Red-on-hover close button                              | Yes — `window_close = 0x00E3413C` matches the prototype's `TitleBtn` close hover; chrome now also draws an "X" glyph inside the close box |
-| 3% dim on unfocused windows                            | Yes — `WindowDrawAllOrdered` alpha-blends `0x18000000` over the whole inactive-window rect when more than one window is visible |
-| Drop shadow on every window                            | Yes — `FramebufferDropShadow(depth=4, alpha=0x60)` from `WindowDraw` |
-| Subtitle / context-tag rendering                        | Yes — `WindowDrawAllOrdered` paints `WindowGetSubtitle` in dim ink right of the title (separator: `\|`) |
+| 3% dim on unfocused windows                            | Yes — alpha 0x18 (about 9%) toward the desktop colour |
+| Drop shadow on every window                            | Yes — soft shadow radius 24 active / 16 inactive; strip fallback depth 6 alpha 0x88 / depth 2 alpha 0x30 |
+| Subtitle / context-tag rendering                        | Yes — `WindowDrawAllOrdered` paints the subtitle in dim ink right of the title, separated by spacing |
 
 ## Taskbar — same delta
 
 | Prototype spec                                         | Ships in v0 Duet palette? | Notes |
 |--------------------------------------------------------|---------------------------|-------|
-| 44-px (compact 38-px) bar                              | Partial — `Theme.taskbar_height` per palette (Duet family ships 36 px, others 28 px). The full 44-px bar awaits a content-density pass on the strip itself. `WindowMaximize` reads the live value via `TaskbarHeight()` so the maximize reserve adapts. |
-| 4 positions (bottom/top/left/right)                    | No — taskbar position fixed |
+| 44-px (compact 38-px) bar                              | Yes, 44 px on the Duet family; DuetClassic and non-Duet themes 28 px. `WindowMaximize` reads the live value via `TaskbarHeight()` so the maximize reserve adapts. |
+| 4 positions (bottom/top/left/right)                    | Partial — bottom and top (`TaskbarSetDock`); left and right are not implemented |
 | Accent-rail "Show desktop" sliver                      | Yes — paints a 4-px theme-accent rail at the right edge of the strip; clicking the rail snapshots visibility of every alive window via `WindowShowDesktopToggle`, hides them all, and a second click restores the snapshot. Rail body alpha shifts (0x60 → 0xC0) when the toggle is active so the user has a visible "armed" cue. |
 | 2-px tall focus dot under running apps (8 / 14 px)     | Yes — active-tab dot is 8 px when the window is pinned (kernel boot apps marked via `ThemeRegisterWindow` → `WindowSetPinned(true)`) and 14 px otherwise (ring-3 PE windows + any unpinned). Per-window `WindowIsPinned` / `WindowSetPinned` accessors back the distinction. |
 | Rounded START + tabs                                    | Yes — `FramebufferFillRoundRect` + `FramebufferDrawRoundRect` (radius 4 / 3) |
 | Vertical gradient on the strip                          | Yes — `LightenRgb(g_bg, 12) → g_bg` |
 | Bottom-default w/ Start | search | pinned | tray | clock | Already shipping in this layout — colours sampled from Duet palette transparently |
 
-## Start menu — unchanged
+## Start menu
 
-The kernel side has a `menu.cpp` (start-menu equivalent). It
-already samples `taskbar_accent` and `taskbar_fg`. Duet's
-palette flows through it without code change: the menu paints
-teal accents on a slate panel.
+The Aero themes use a two-column pinned / all-apps menu
+(`aero_start_menu.cpp`). Other themes use `menu.cpp`, which samples
+`taskbar_accent` and `taskbar_fg`, so the Duet palette flows through it.
 
 A 520×540 modeless panel with a 3-col pinned grid, recommended
 column, recents column, and user/power footer is a Phase 5
@@ -172,19 +156,7 @@ stroke-width = max(1.6, size * 0.11)
 stroke-linecap = round
 ```
 
-Reproduced in `kernel/drivers/video/menu.cpp` would require
-either a parametric arc rasterizer or a bake-to-bitmap pass at
-build time. The existing renderer can already draw a filled or
-outlined ellipse (`WindowClientFillEllipse` /
-`WindowClientDrawEllipse`); a "draw partial-arc stroke" call
-would be a small extension.
-
-For v0 the Start button paints the existing 3-letter "D u e"
-glyph in `taskbar_fg` over `taskbar_accent`, matching how
-Classic / Slate10 / Amber draw it today.
-
-The DuetMark now ships in its prototype-faithful partial-arc
-form. `FramebufferStrokeArc(cx, cy, r, start_deg, sweep_deg,
+`FramebufferStrokeArc(cx, cy, r, start_deg, sweep_deg,
 thickness, rgb)` (backed by a 91-entry Q16.16 sin table) walks
 the arc in 1° steps and plots concentric pixels for thickness.
 The START button paints two 189° arcs (~52% sweep, matching
@@ -192,11 +164,6 @@ the prototype's `dasharray = (r·π·1.05, r·π·2)`) — primary
 arc rotated -30° in the variant accent, amber arc rotated
 150°. Two-pixel stroke survives the active-tab gradient and
 inactive-window dim overlay.
-
-The full `FramebufferStrokePath` (cubic-Bézier flattener, etc.)
-is still a Phase 3+ item; the partial-arc primitive that
-landed here is sufficient for circular-arc work without a
-full path stroker.
 
 ## Wallpaper — same approach
 
@@ -218,8 +185,8 @@ skipping the taskbar zone), Slate10 gets `PaintSlate10Grid`
 (sparse 32-px grid of single-pixel dots, blended toward the
 theme's Win10-blue accent), Amber gets `PaintAmberScanlines`
 (every-3rd-row 1-px lift in brightness — CRT phosphor
-interlace). A real SVG loader for the prototype's `topo` /
-`syscalls` files remains deferred.
+interlace). `wallpaper.cpp` also loads and renders the `topo` and
+syscalls-grid SVGs.
 
 ## Scope inside this slice
 
@@ -237,46 +204,21 @@ Phase 2 lands strictly:
    already wraps over `kCount` and now visits Duet as the
    fourth entry.
 
-## Phase 3+ prerequisites (what greenlights look like)
+## Phase 3+ prerequisites
 
-These are the new framebuffer primitives, kernel APIs, and
-userland surfaces that the prototype assumes but DuetOS doesn't
-ship yet. Each is its own slice — none are inside this commit.
-
-- **Framebuffer primitives**
-  - `FramebufferBlendFill(x, y, w, h, argb)` — pre-multiplied
-    alpha-over composite, needed for all the prototype's
-    `color-mix` accent washes.
-  - `FramebufferFillRectGradient(x, y, w, h, top_rgb, bot_rgb)` —
-    vertical gradient, needed for focus titlebars and Start
-    menu header.
-  - `FramebufferFillRoundRect(x, y, w, h, radius, rgb)` — needed
-    for 6-px window corners and pill widgets.
-  - ~~`FramebufferStrokePath(...)`~~ — **Yes**. Adaptive de
-    Casteljau cubic-Bézier flattener (depth-cap 8, chord
-    deviation ≤ 1 px) with a thick-line stroker (Bresenham
-    walk, square stamp at each pixel). `PathSegment[]` API
-    with `Move`/`Line`/`Cubic`/`Close` ops. Wallpaper-side
-    consumer: `PaintDuetArcs` traces a single connecting
-    cubic ribbon between the two arcs in the teal/amber
-    midpoint colour.
-- **Font subsystem**
-  - TTF/OTF rasterizer (FreeType-style) so Inter and JetBrains
-    Mono can render at the prototype's seven sizes. Existing
-    8×8 bitmap stays as the kernel-console fallback.
-- **Compositor**
-  - Per-window alpha so unfocused windows can dim 3%.
-  - Per-window rounded-corner mask.
-  - Optional decoration "subtitle" slot on the titlebar
-    (additive `WindowSetSubtitle(handle, str)`).
+- **Framebuffer primitives** — all ship: `FramebufferBlendFill`,
+  `FramebufferFillRectGradient`, `FramebufferFillRoundRect` and
+  `FramebufferStrokePath` (adaptive de Casteljau cubic-Bézier
+  flattener, depth-cap 8, chord deviation ≤ 1 px, with a thick-line
+  stroker; `PathSegment[]` API with `Move`/`Line`/`Cubic`/`Close`
+  ops).
 - **Userland**
-  - A user-mode shell process (today the Start menu / taskbar
-    are kernel widgets). Until that lands, "Duet shell" is
-    additive paint policy on the existing kernel taskbar.
-  - `~/.config/duet/shell.toml` reader. Requires a TOML parser
+  - The Start menu and taskbar are kernel widgets, not a user-mode
+    shell process. "Duet shell" is paint policy on the kernel taskbar.
+  - `~/.config/duet/shell.toml` reader: open. Requires a TOML parser
     in userland (or in the shell, with parsing bounded to a
     sub-process).
-- **New procfs / sysfs entries** — five of six landed
+- **procfs / sysfs entries** — all six landed
   - `/proc/boottrace` — **Yes**. `RamfsBoottraceSnapshot()`
     routes `core::DumpLogRingTo` into a 16 KiB .bss buffer
     just before the login gate.
@@ -287,21 +229,16 @@ ship yet. Each is its own slice — none are inside this commit.
     `/sys/syscalls` plus a `#`-prefixed header so consumers
     that key off path layout (Task Manager → ABI tab) don't
     have to special-case.
-  - `/proc/abi/win32` — **Yes**. New `Win32ThunksDumpTo(fn)`
-    public API in `kernel/subsystems/win32/thunks.h` walks the
-    constexpr `kThunksTable` and emits 4 chunks per row;
+  - `/proc/abi/win32` — **Yes**. `Win32ThunksDumpTo(fn)` in
+    `kernel/subsystems/win32/thunks.h` walks the constexpr
+    `kThunksTable` and emits 4 chunks per row;
     `RamfsAbiSnapshot()` collects them into a 32 KiB buffer.
   - `/proc/cpuhist` — **Yes**. 60-sample ring of CPU busy %
     derived from `sched::SchedStatsRead()` deltas. The ring
     fills only at calls to `RamfsCpuhistSnapshot()` — a
-    `#`-prefixed header in the file makes the gap explicit;
-    a future slice will hang the snapshot off a 1 Hz timer.
-  - `/sys/inspect/<pid_or_path>` — still **Deferred**. The
-    other five materialise into a static buffer at boot;
-    `inspect` needs per-path / per-pid fanout (the buffer
-    depends on which target you ask about) and that requires
-    a callback node type the rest of the VFS doesn't have
-    yet.
+    `#`-prefixed header in the file makes the gap explicit.
+  - `/sys/inspect/<basename>` — **Yes**, built at boot from a fixed
+    list; per-pid inspection is not implemented.
 
 ## Deferred to follow-on slices
 
@@ -321,12 +258,6 @@ ship yet. Each is its own slice — none are inside this commit.
   preserved. The DuetMark START glyph picks up the variant's
   primary accent automatically; the wallpaper falls through to
   the same duet-arcs paint path.
-- DuetMark-as-Start-glyph in the kernel taskbar — _v0 simplified
-  form lands (two interlocking outlined circles); partial-arc
-  stroke form deferred to the path-stroker slice._
-- Three Duet wallpapers in the framebuffer — _duet-arcs lands as
-  a programmatic two-ring backdrop; topo + syscalls + an actual
-  SVG loader remain deferred._
 - All Phase 4–9 chrome / shell / app / widget / cleanup work
   (each is its own slice; this spec only commits to the Phase
   1 + Phase 2 deliverables).
@@ -343,6 +274,8 @@ ship yet. Each is its own slice — none are inside this commit.
   test is exercised against the new id at boot.
 
 That's it. No widget changes, no compositor changes, no
-userland changes. Cycle order on `Ctrl+Alt+Y` becomes:
+userland changes. Cycle order on `Ctrl+Alt+Y` is now:
 
-> Classic → Slate10 → Amber → **Duet** → (wraps)
+> Classic → Slate10 → Amber → Duet → DuetLight → DuetBlue →
+> DuetViolet → DuetGreen → DuetClassic → HighContrast → DuetAero →
+> DuetAeroLight → (wraps)

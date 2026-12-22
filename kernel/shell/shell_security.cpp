@@ -18,6 +18,7 @@
 
 #include "arch/x86_64/serial.h"
 #include "drivers/video/console.h"
+#include "drivers/video/widget.h"
 #include "security/attack_sim.h"
 #include "security/broker.h"
 #include "security/cap_audit.h"
@@ -635,7 +636,13 @@ void CmdLogout()
     duetos::core::ShellHistorySecureWipe();
     ConsoleWrite("LOGOUT: GOODBYE, ");
     ConsoleWriteln(user);
+    // The gate paints the screen and closes the shell overlays, both
+    // compositor-lock state (login.h). A shell line runs with no lock held
+    // (as `theme` relies on), so take it here; without it the gate raced
+    // the mouse reader and the UI ticker.
+    duetos::drivers::video::CompositorLock();
     LoginReopenGate();
+    duetos::drivers::video::CompositorUnlock();
 }
 
 void CmdSu(u32 argc, char** argv)

@@ -239,7 +239,7 @@ bool BootSlotLayoutPresent();
 /// registered volume's own per-volume mutex with `timeout_ticks` before
 /// probing `/boot/duetos-slot.cfg`. Returns false (and leaves `*out_present`
 /// false) if any volume lock is contended so `kheartbeat` retries next beat
-/// without blocking `HungTaskTick()`.
+/// without blocking the heartbeat.
 bool BootSlotLayoutPresentBestEffort(u64 timeout_ticks, bool* out_present);
 
 /// True when `/boot/grub/grub.cfg` on `vol` is exactly what

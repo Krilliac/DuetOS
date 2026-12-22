@@ -52,6 +52,15 @@ namespace duetos::mm
 namespace
 {
 
+// Teardown breadcrumbs, printed only with the serial trace on.
+void TraceAs(const char* line)
+{
+    if (core::SerialTraceEnabled())
+    {
+        arch::SerialWrite(line);
+    }
+}
+
 // Same magic numbers paging.cpp uses; duplicated rather than exported
 // so paging.cpp's internal constants stay internal. If they ever
 // drift, the static_asserts below catch it.
@@ -1189,11 +1198,15 @@ core::Result<AddressSpace*> AddressSpaceCreate(u64 frame_budget)
 
     ++g_created;
 
-    arch::SerialWrite("[as] created pml4_phys=");
-    arch::SerialWriteHex(pml4_frame);
-    arch::SerialWrite(" as=");
-    arch::SerialWriteHex(reinterpret_cast<u64>(as));
-    arch::SerialWrite("\n");
+    if (core::SerialTraceEnabled())
+    {
+        arch::SerialLineGuard line;
+        arch::SerialWrite("[as] created pml4_phys=");
+        arch::SerialWriteHex(pml4_frame);
+        arch::SerialWrite(" as=");
+        arch::SerialWriteHex(reinterpret_cast<u64>(as));
+        arch::SerialWrite("\n");
+    }
 
     return as;
 }
@@ -4021,6 +4034,58 @@ bool AddressSpaceRangeBusyForBorrowedOp(AddressSpace* as, u64 virt, u64 count)
     return RangeOverlapsReservation(as, virt, range_hi) || RangeOverlapsWriteLease(as, virt, range_hi);
 }
 
+u64 AddressSpaceUserOccupantEnd(AddressSpace* as, u64 lo, u64 hi)
+{
+    if (as == nullptr || lo >= hi || hi > kUserVaTopExclusive)
+    {
+        return hi;
+    }
+    const u64 first = lo & ~(kPageSize - 1);
+    const u64 last = (hi + kPageSize - 1) & ~(kPageSize - 1);
+    if (last - first > kMaxOccupantQueryBytes)
+    {
+        return hi;
+    }
+
+    AddressSpaceMutationGuard mutation(*as);
+    u64 end = 0;
+    auto note = [&](u64 taken_lo, u64 taken_hi)
+    {
+        if (taken_lo < last && first < taken_hi && taken_hi > end)
+        {
+            end = taken_hi;
+        }
+    };
+    for (u16 i = 0; i < as->reservation_count; ++i)
+    {
+        note(as->reservations[i].lo, as->reservations[i].hi);
+    }
+    for (u16 i = 0; i < as->file_vma_count; ++i)
+    {
+        note(as->file_vmas[i].lo, as->file_vmas[i].hi);
+    }
+    {
+        sync::SpinLockGuard guard(as->regions_lock);
+        for (u16 i = 0; i < as->region_count; ++i)
+        {
+            note(as->regions[i].vaddr, as->regions[i].vaddr + kPageSize);
+        }
+    }
+    // Borrowed views have no ledger row: probe the PTEs from the top, down to
+    // what the ledgers already found.
+    for (u64 va = last; va > first && va > end;)
+    {
+        va -= kPageSize;
+        const u64* pte = WalkToPteIn(as->pml4_virt, va, nullptr);
+        if (pte != nullptr && (*pte & kPagePresent) != 0)
+        {
+            end = va + kPageSize;
+            break;
+        }
+    }
+    return end;
+}
+
 void AddressSpaceActivate(AddressSpace* as)
 {
     // One pin across the whole check-and-switch. The CR3 write, current_as
@@ -4654,11 +4719,15 @@ void AddressSpaceRelease(AddressSpace* as)
             regions_at_destroy = as->region_count;
         }
 
-        arch::SerialWrite("[as] destroying pml4_phys=");
-        arch::SerialWriteHex(as->pml4_phys);
-        arch::SerialWrite(" regions=");
-        arch::SerialWriteHex(regions_at_destroy);
-        arch::SerialWrite("\n");
+        if (core::SerialTraceEnabled())
+        {
+            arch::SerialLineGuard line;
+            arch::SerialWrite("[as] destroying pml4_phys=");
+            arch::SerialWriteHex(as->pml4_phys);
+            arch::SerialWrite(" regions=");
+            arch::SerialWriteHex(regions_at_destroy);
+            arch::SerialWrite("\n");
+        }
 
         // Detach one owned frame at a time under the structural lock,
         // then return it after interrupts are restored. The whole drain
@@ -4685,7 +4754,7 @@ void AddressSpaceRelease(AddressSpace* as)
             // AS's reference instead of freeing outright.
             RetireOwnedFrame(frame, old_pte);
         }
-        arch::SerialWrite("[as] regions freed\n");
+        TraceAs("[as] regions freed\n");
         detached_vmas = as->file_vmas;
         detached_vma_count = as->file_vma_count;
         as->file_vmas = nullptr;
@@ -4698,13 +4767,13 @@ void AddressSpaceRelease(AddressSpace* as)
 
         // Free intermediate user-half tables, then the PML4 itself.
         FreeUserHalfTables(as->pml4_virt);
-        arch::SerialWrite("[as] tables freed\n");
+        TraceAs("[as] tables freed\n");
         FreeFrame(as->pml4_phys);
         if (arch::KptiActive())
         {
             FreeFrame(as->pml4_phys + kPageSize); // the paired KPTI user root
         }
-        arch::SerialWrite("[as] pml4 frame freed\n");
+        TraceAs("[as] pml4 frame freed\n");
 
         // Free the heap-allocated ledgers before the struct itself. Live
         // reservation rows are legal here (e.g. a PE load/spawn failure):
@@ -4723,9 +4792,9 @@ void AddressSpaceRelease(AddressSpace* as)
     // mutation's destructor must release the embedded lock before the
     // AddressSpace allocation itself becomes invalid.
     KFree(as);
-    arch::SerialWrite("[as] AddressSpace struct freed\n");
+    TraceAs("[as] AddressSpace struct freed\n");
     ++g_destroyed;
-    arch::SerialWrite("[as] release done\n");
+    TraceAs("[as] release done\n");
 }
 
 AddressSpaceStats AddressSpaceStatsRead()
@@ -4967,6 +5036,24 @@ void AddressSpaceSelfTest()
     {
         PanicAs("self-test: user-VA reservation setup failed", kReservedVa);
     }
+
+    // The occupant query (DLL placement) sees an empty reservation and a
+    // borrowed view, which has no ledger row, and nothing beside them.
+    constexpr u64 kViewVa = 0x0000000053000000ULL;
+    PhysAddr view_frame = AllocateFrame().value_or(kNullFrame);
+    if (view_frame == kNullFrame ||
+        !AddressSpaceMapBorrowedPage(a, kViewVa, view_frame, kPagePresent | kPageUser | kPageNoExecute))
+    {
+        PanicAs("self-test: occupant-query view setup failed", kViewVa);
+    }
+    if (AddressSpaceUserOccupantEnd(a, kReservedVa - kPageSize, kReservedVa + 1) != kReservedHi ||
+        AddressSpaceUserOccupantEnd(a, kReservedHi, kViewVa) != 0 ||
+        AddressSpaceUserOccupantEnd(a, kViewVa - kPageSize, kViewVa + 4 * kPageSize) != kViewVa + kPageSize ||
+        !AddressSpaceUnmapBorrowedPage(a, kViewVa) || AddressSpaceUserOccupantEnd(a, kViewVa, kViewVa + kPageSize) != 0)
+    {
+        PanicAs("self-test: occupant query is wrong", kViewVa);
+    }
+    FreeFrame(view_frame);
 
     PhysAddr rejected_owned = AllocateFrame().value_or(kNullFrame);
     if (rejected_owned == kNullFrame ||

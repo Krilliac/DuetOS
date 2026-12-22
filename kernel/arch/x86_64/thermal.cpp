@@ -3,6 +3,7 @@
 #include "acpi/acpi_power.h"
 #include "arch/x86_64/cpu_info.h"
 #include "arch/x86_64/cpu_sensor_math.h"
+#include "arch/x86_64/hypervisor.h"
 #include "arch/x86_64/msr_safe.h"
 #include "arch/x86_64/serial.h"
 #include "core/panic.h"
@@ -285,12 +286,14 @@ void ThermalProbe()
         // no MSR support at all, a vendor whose sensor we do not know
         // how to reach, or a sensor that is there but declined to
         // answer (a hypervisor, typically).
+        const char* why = "no readable CPU temperature sensor (probe declined) - reporting unsupported";
         if (!CpuHas(kCpuFeatMsr))
-            KLOG_WARN("arch/thermal", "no MSR support (CpuFeatMsr) - no CPU temperature on this machine");
+            why = "no MSR support (CpuFeatMsr) - no CPU temperature on this machine";
         else if (CpuVendorIsAmd() && !cpu_sensor_math::ZenFamilySupported(CpuInfoGet().family))
-            KLOG_WARN("arch/thermal", "AMD family outside 17h/19h/1Ah - SMN temperature layout unknown, unsupported");
-        else
-            KLOG_WARN("arch/thermal", "no readable CPU temperature sensor (probe declined) - reporting unsupported");
+            why = "AMD family outside 17h/19h/1Ah - SMN temperature layout unknown, unsupported";
+        // Expected in a VM, which models no sensor; a warning on real hardware.
+        const core::LogLevel level = arch::IsEmulator() ? core::LogLevel::Info : core::LogLevel::Warn;
+        core::Log(level, "arch/thermal", why, __FILE__, __LINE__);
         SerialWrite("[thermal] source=none temp=unsupported\n");
         return;
     }

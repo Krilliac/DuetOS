@@ -5,8 +5,7 @@
 >
 > **Execution context:** Kernel — runs in the syscall dispatch hot path
 >
-> **Maturity:** v0 — native-gap and NT→Linux fills wired; per-call
-> coverage reporter active
+> **Maturity:** v0 — native-gap and NT→Linux fills wired
 
 ## Overview
 
@@ -16,20 +15,14 @@ at [`kernel/subsystems/translation/`](../../kernel/subsystems/translation/).
 
 Its job:
 
-- When the native syscall surface is missing a primitive the Linux ABI
-  needs (e.g. an older Linux flavour or a syscall that has no native
-  equivalent), `NativeGapFill()` synthesises the right return-shape
-  from neighbouring primitives. The Linux caller sees a successful
-  result; the native ABI table did not have to grow a row.
-- When NT thunks reach the kernel (the legacy `int 0x2E` gate is not
-  wired: vector 0x2E stays a DPL0 IRQ14 gate, see Design-Decisions "IDT
-  vector 0x2E stays DPL0"), `NtTranslateToLinux()` is available as a future bridge for
-  paths where the NT shape is close enough to a Linux shape that
-  routing through Linux is cheaper than building a dedicated native
-  implementation.
-- A boot-time **coverage reporter** emits one line summarising how
-  many of the in-table Linux + NT syscalls have been observed during
-  this boot, with a sample of misses. CI grepss for this.
+- `NativeGapFill()` handles four native syscall numbers the core
+  dispatcher does not: clock, random, Win32 alloc and Win32 free.
+- `NtTranslateToLinux()` serves `SYS_NT_INVOKE`: 18 NT calls, each
+  translated by hand (table below). The legacy `int 0x2E` gate is not
+  wired (vector 0x2E stays a DPL0 IRQ14 gate, see Design-Decisions "IDT
+  vector 0x2E stays DPL0").
+- `TranslatorBootSummaryEmit()` prints one summary line. Only the
+  smoke-profile code calls it, and no CI check reads it.
 
 The layer is intentionally **not** a general-purpose ABI converter.
 Every translation it performs is hand-written, with an explicit
@@ -41,41 +34,26 @@ data-driven "table of shapes."
 The [Subsystem Isolation](../kernel/Subsystem-Isolation.md) rule says
 "no subsystem-to-subsystem coupling" — Win32 cannot call Linux, Linux
 cannot call Win32. The translation layer is the **only** code that
-spans both. It exists because:
-
-- Some Linux primitives (`io_uring`, `pidfd_*`, `splice`) have no NT
-  analogue worth modelling. When a PE calls them through a compat
-  shim, the layer fills the gap.
-- The native syscall surface tries to stay small. When growing it
-  would mean two near-duplicate calls (native `SYS_FOO` + Linux
-  `__NR_foo` with one trivial shape difference), the translation
-  layer lets the native side stay generic and the Linux side adapt.
-
-The discipline that keeps the layer from becoming a junk drawer is the
-**coverage reporter**: every translation is logged sample-rate-limited,
-and a translation that never fires within a boot is a candidate for
-removal at the next audit.
+spans both. It exists because some NT calls are close enough to a
+Linux primitive to reuse it, and a few native numbers are cheaper to
+synthesise here than to give a dispatcher of their own.
 
 ## Public Surface
 
 ```cpp
 namespace translation {
 
-// Fill in a native syscall that returned -ENOSYS by synthesising the
-// result from neighbouring primitives. Called from the native dispatch
-// path when a row maps to nothing concrete.
-void NativeGapFill(TrapFrame*);
+// Handle a native syscall number the core dispatcher did not.
+Result NativeGapFill(arch::TrapFrame*);
 
-// Translate an NT syscall trap frame to a Linux primitive. The Linux
-// dispatch path then runs the request and writes the result back
-// using NT errno mapping.
-void NtTranslateToLinux(TrapFrame*);
+// Translate an NT syscall trap frame and return an NTSTATUS.
+Result NtTranslateToLinux(arch::TrapFrame*);
 
-// Name lookup — used by the coverage reporter and by kdbg.
+// Syscall name lookup.
 const char* LinuxName(u64 nr);
 const char* NtName(u64 nr);
 
-// CI hook — emit one line per boot with translation stats.
+// Emit one line of translation stats.
 void TranslatorBootSummaryEmit();
 
 }
@@ -99,67 +77,43 @@ Each cross-ABI call carries three shape concerns:
    NT returns `NTSTATUS` (top-bit-set = error). Mapping rules live in
    `error.h`; the translator picks the right direction.
 
-Example — Linux `clone()` with `CLONE_THREAD|CLONE_VM` is routed to
-the native thread-create syscall:
+The NT calls routed today:
 
-```text
-Linux clone():
-   rdi = flags    (CLONE_VM | CLONE_THREAD | CLONE_SIGHAND | ...)
-   rsi = child_stack
-   rdx = parent_tid_ptr
-   r10 = child_tid_ptr
-   r8  = tls
-
-Native SYS_THREAD_CREATE:
-   rdi = entry_rip       (must derive from caller's RIP + child_stack tail)
-   rsi = stack_top       (= child_stack)
-   rdx = tls_base        (= tls)
-   r10 = thread_id_out   (-> *parent_tid_ptr on success)
-
-Return:
-   parent: thread id (positive)
-   child:  0
-```
-
-The errno-space mapping for the same example: native returns
-`Ok{tid}` or `Err{ErrorCode::OutOfMemory}` → `NoMemory` translates to
-Linux `-ENOMEM` (-12).
+| NT call | Target |
+|---------|--------|
+| `NtClose` | Linux close |
+| `NtYieldExecution` | Linux sched_yield |
+| `NtDelayExecution` | Linux nanosleep |
+| `NtQueryPerformanceCounter` | Linux clock_gettime |
+| `NtGetCurrentProcessorNumber` | always 0 |
+| `NtFlushBuffersFile` | Linux fsync |
+| `NtGetTickCount` | monotonic time in ms |
+| `NtQuerySystemTime` | native wall clock |
+| `NtSetInformationThread` | native |
+| `NtQueryDefaultLocale` / `NtSetDefaultLocale` | native |
+| `NtQueryDefaultUILanguage` / `NtSetDefaultUILanguage` | native |
+| `NtFlushInstructionCache` | success (x86 caches are coherent) |
+| `NtAlertThread` / `NtTestAlert` | native |
+| `NtTerminateThread` | Linux exit |
+| `NtTerminateProcess` | native |
 
 ## Miss Sampling
 
-A naive log-on-every-miss approach drowns the serial console as soon
-as a high-throughput Linux app hits an unmapped syscall. The translation
-layer rate-limits its `[translate]` log lines using power-of-two
-sampling:
-
-- First **3** misses on a given syscall number — always logged.
-- Subsequent misses — logged at hits 4, 8, 16, 32, 64, 128, …
-
-The full miss count is exposed in the boot summary:
-
-```
-[translate] native_calls=18234 nt_calls=84 misses=12 (samples: linux:329 nt:0x18)
-```
-
-CI greps for `[translate] native_calls=` and asserts the miss count is
-zero on a clean boot.
+Every translated call logs one line (`[nt-translate] ...` for NT).
+Only misses are sampled, per syscall number: the first 3, then hits
+4, 8, 16, 32, and so on.
 
 ## Coverage Reporter
 
-`TranslatorBootSummaryEmit()` is wired into the late-boot phase. It
-walks the per-syscall counters and prints one summary line. The
-counters are also queryable from the shell — `translate stats` —
-returning per-call hit counts.
+`TranslatorBootSummaryEmit()` (`translate.cpp`) prints one line:
 
-Use cases:
+```
+[smoke] translate_summary native_calls=<hex> native_total_c=... nt_calls=... nt_miss_total=...
+```
 
-- Find Linux syscalls that the smoke profile never exercises. If a
-  call site claims to support `__NR_renameat2` but the counter is
-  zero across every smoke profile, the support is unverified and
-  belongs on the audit list.
-- Find NT syscalls that translation has decided to route through
-  Linux. A new NT slice may want to claim those for direct native
-  implementation.
+It is called from `kernel/test/smoke_profile.cpp` only, and no CI
+check reads it. The shell command `translate` (no argument) lists the
+native hit counters only.
 
 ## Threading and Locking
 
@@ -192,23 +146,10 @@ and [Subsystem Isolation](../kernel/Subsystem-Isolation.md).
 
 ## Known Limits / GAPs
 
-- **`NtTranslateToLinux` is wired** via `SYS_NT_INVOKE` in
-  `kernel/syscall/syscall.cpp`; six NT calls in the auto-generated
-  `nt_syscall_table_generated.h` currently route through it. The
-  bridge is opt-in per NT-syscall row, not a wholesale rerouting
-  of the NT dispatch — additional NT shapes flip onto the path
-  when the per-call argument shuffle is worth less code than a
-  dedicated native handler.
-- **Locale and thread-info classes** are not exposed through
-  translation — they are NT-only concepts with no Linux analogue
-  worth bridging. `// GAP:` markers in `translate.cpp` (e.g. the
-  thread-info classes near `translate.cpp:600`) pin the specific
-  calls.
-- **Alertable waits** — `NtTestAlert` (`translate.cpp:691`) returns
-  `STATUS_SUCCESS` because there is no alertable-wait state machine
-  yet, so there is nothing to drain. Once alertable waits land it
-  must consume the alert flag and run any queued user-APC. `// GAP:`
-  marker pins it.
+- **`NtTranslateToLinux` covers only the 18 calls above.** Any other
+  number returns `STATUS_NOT_IMPLEMENTED`.
+- **`NtTestAlert`** returns `STATUS_ALERTED`, `STATUS_USER_APC` or
+  `STATUS_SUCCESS`.
 - **`NtTerminateThread` / `NtTerminateProcess` serve only the
   caller.** `NtTerminateThread(NULL | NtCurrentThread())` ends the
   calling thread; `NtTerminateProcess(NtCurrentProcess())` ends the

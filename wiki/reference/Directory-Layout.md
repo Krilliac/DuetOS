@@ -25,7 +25,7 @@ userland/
   shell/              command shell — planned
   tools/              native userland utilities — planned
   apps/               sample/test apps (native + PE)
-  libs/               44 production userland Win32 DLLs (38 preloaded into every Win32-imports PE; remainder load on demand)
+  libs/               userland Win32 DLLs (counts: Project Statistics in wiki/Home.md; preload set: kPreloadTable in kernel/proc/spawn.cpp)
 third_party/          vendored dependencies (compiler-rt fragments, zlib, etc.)
 tools/
   build/              build helpers, image builders, initrd packer
@@ -50,14 +50,16 @@ cmake/                CMake helpers
 acpi/                 ACPI tables (RSDP, MADT, FADT) + AML parser
 apps/                 in-kernel native apps (calculator, clock, gfxdemo, files, ...)
 arch/x86_64/          bootstrap, paging, GDT/IDT, trap frames, APIC, context switch
-arch/aarch64/         (later) ARM64 equivalents
+arch/aarch64/         AArch64 bring-up tier (QEMU virt): boot, MMU, GICv3, timer,
+                      exceptions, context switch
 core/                 entry (main.cpp), panic, early init
 cpu/                  per-CPU data structures
 debug/                breakpoints, probes, syscall scan, exception tables
 diag/                 kdbg, crprobe, runtime checker, hexdump, recovery, crash dump
 drivers/              in-kernel device drivers (see Driver Overview)
 fs/                   VFS, path resolution, FAT32, exFAT, ext4, NTFS, ramfs, GPT
-ipc/                  (planned) capability-based IPC, ports, shared memory
+ipc/                  handle table and kernel objects (KMutex, KEvent, KSemaphore, KMailbox,
+                      KFile), named pipes, IOCP, message ports
 loader/               ELF + PE loaders, DLL loader, firmware loader
 log/                  klog (kernel log ring + sinks)
 mm/                   physical frame allocator, paging, slab/heap, kstack, address spaces
@@ -71,7 +73,7 @@ subsystems/           Linux ABI, Win32 ABI, graphics, ABI translation
 sync/                 spinlocks, mutexes, RW locks, RCU-lite
 syscall/              native syscall dispatch + cap_table.def
 test/                 in-kernel tests (run during boot smoke)
-time/                 (planned) HPET/TSC/APIC timer, clocksource, scheduler tick
+time/                 clocksource, scheduler tick, timekeeper, timezone
 util/                 Result<T,E>, string helpers, types, symbols, random
 ```
 
@@ -100,7 +102,8 @@ win32/                flat-stubs page (legacy fallback), Win32 syscall handlers
 
 ## Userland DLLs (`userland/libs/`)
 
-44 production DLLs (and 2 dev test fixtures) as of writing — see
+DLL counts are in Project Statistics in [Home](../Home.md); the preload
+set is `kPreloadTable` in `kernel/proc/spawn.cpp`. See
 [Win32 DLLs](../subsystems/Win32-DLLs.md) for the per-DLL list and
 [Win32-Surface-Status](Win32-Surface-Status.md) for the live
 implementation-status drilldown.
@@ -110,7 +113,7 @@ implementation-status drilldown.
 ```
 build/<preset>/
   kernel/duetos-kernel.elf       kernel ELF
-  userland/libs/<dll>/<dll>.dll  per-DLL build artifact
+  kernel/<dll>/<dll>.dll         per-DLL build artifact
   kernel/smoke-pes/<app>/<app>.exe  generated per-app PE
   duetos.iso                     hybrid ISO bootable on SeaBIOS + UEFI
 ```

@@ -30,8 +30,11 @@ crypto, etc. The smokes share three properties:
   fails on `failed>0`, and `ctest-boot-smoke.sh` / `bochs-smoke.sh` forbid
   both `] FAIL` and `[pe-compat-smoke] fail name=` (a row that reported
   FAIL or never printed a verdict). `ctest-boot-smoke.sh` also requires the
-  `[pe-compat-smoke] passed=` summary line and fails on `failed>0`, so an
-  Always row that hangs and never reports now fails the required gate.
+  `[pe-compat-smoke] passed=` summary line and fails on `failed>0`. It is
+  the release gate (`release.yml`) and a local CTest; pull-request CI does
+  not run it. PR CI runs `profile-boot-smoke.sh`, which fails on `] FAIL`
+  but does not check the summary, so a row that never reports is caught
+  only by the release gate or `boot-log-analyze.sh`.
 - **No internal deps.** Smokes don't link against each other; each
   binary stands alone.
 
@@ -49,23 +52,42 @@ page is the per-test inventory.
 
 Battery smokes are embedded in the kernel image and spawned by the PE-compat
 battery. Where a build stages one on the FAT32 volume, it can also be run from
-the shell:
+the shell in an administrator session (`exec` is the ELF loader):
 
 ```
-exec /APPS/console_smoke.exe
+peexec /APPS/console_smoke.exe
 ```
 
 From CI, the boot dispatcher launches the smoke that matches the
-profile selected by the `smoke=` cmdline:
+profile selected by the `smoke=` cmdline. The kernel is Multiboot2 only,
+so `qemu -kernel` does not boot it. Run a profile with its verdict:
 
 ```
-qemu -kernel … -append "smoke=pe-hello"           # spawns hello_pe.exe
-qemu -kernel … -append "smoke=pe-winapi"          # spawns hello_winapi.exe
-qemu -kernel … -append "smoke=pe-winkill"         # spawns windows_kill.exe
-qemu -kernel … -append "smoke=linux"              # spawns the Linux smoke
-qemu -kernel … -append "smoke=browser"           # spawns browser_pe.exe + mini_browser.exe
-qemu -kernel … -append "smoke=cancellation-smp"  # runs the four SMP cancellation races
-qemu -kernel … -append "smoke=bringup"           # boots to desktop, runs nothing
+tools/test/profile-boot-smoke.sh <profile> build/x86_64-debug
+```
+
+where `<profile>` is one of these (the cmdline token is in the second
+column):
+
+| `<profile>` | cmdline | Spawns |
+|---|---|---|
+| `pe-hello` | `smoke=pe-hello` | `hello_pe.exe` |
+| `pe-winapi` | `smoke=pe-winapi` | `hello_winapi.exe` |
+| `pe-winkill` | `smoke=pe-winkill` | `windows_kill.exe` |
+| `linux` | `smoke=linux` | the Linux smoke |
+| `browser` | `smoke=browser` | `browser_pe.exe` + `mini_browser.exe` |
+| `cancellation-smp` | `smoke=cancellation-smp` | the four SMP cancellation races |
+| `bringup` | `smoke=bringup` | nothing (boots to desktop) |
+| `ring3` | `smoke=ring3` | `ring3-smoke-A/B/sandbox` and the ring-3 fixtures the script names |
+| `pe-threads` | `smoke=pe-threads` | the thread, wait and syscall-stress PEs |
+| `domain-fault` | `smoke=domain-fault` | no program; injects a kernel fault into a test domain (needs a `DUETOS_INJECT_DOMAIN_FAULT=ON` build) |
+| `hw-passthrough` | `smoke=bringup` | nothing; host-only profile that needs `DUETOS_VFIO` devices |
+
+To boot without the verdict (`hw-passthrough` is not a kernel token; use
+`bringup`):
+
+```
+DUETOS_SMOKE_PROFILE=<profile> tools/qemu/run.sh build/x86_64-debug/duetos.iso
 ```
 
 `smoke=browser` is the emulator-friendly path for the two browser PEs (they
@@ -137,6 +159,7 @@ the closest existing smoke before adding a new one.
 | Smoke | What it checks |
 |-------|----------------|
 | `thread2_smoke`, `thread3_smoke`, `thread_stress` | `CreateThread`, `WaitForSingleObject`, thread-exit, stress |
+| `wait_smoke` (PE64), `pe32_wait` (PE32) | `WaitForMultipleObjects(Ex)`: wait-any / wait-all, consumption, abandoned mutex, close during the wait, APC alert, and that an INFINITE wait uses no CPU. Shared checks in `wait_smoke/wait_tests.h` |
 | `tls_smoke` | TLS slot allocation + thread-local fetch |
 | `fiber_smoke` | `CreateFiber`, `SwitchToFiber` |
 | `critsec_smoke` | `EnterCriticalSection`, `LeaveCriticalSection` |
@@ -263,7 +286,7 @@ the closest existing smoke before adding a new one.
 | `windowed_hello` | `WM_PAINT` with GDI primitives, `WM_TIMER`, registered WndProc |
 | `dx_demo`, `dx_demo_window` | DirectX device + window cycle |
 | `mini_browser` | composite HTTP + UI demo (uses winhttp + windowing) |
-| `windows_kill` | real-world MSVC PE (~80 KB, 52 imports across 6 DLLs, SEH + TLS + resources) |
+| `windows_kill` | real-world MSVC PE (~80 KB, 100 imports across 12 DLLs, SEH + TLS + resources) |
 
 ### virtio-gpu display smokes (own ISO, `-vga virtio`)
 
@@ -346,7 +369,8 @@ catalogue:
 - `Bringup` — run the bring-up suite (no app spawn)
 - `Ring3` — spawn the ring-3 verification harness
 - `PeHello` / `PeWinapi` / `PeWinkill` — single named PE smoke
-- `PeThreads` — `thread_stress`, `thread2_smoke`, `thread3_smoke` and the
+- `PeThreads` — `thread_stress`, `thread2_smoke`, `thread3_smoke`,
+  `wait_smoke`, `pe32_wait` and the
   syscall-stress rows
 - `Linux` — Linux ABI verification harness
 - `Browser` — `browser_pe` + `mini_browser` (`PASS outcome=` gate)
@@ -381,7 +405,7 @@ reaches `boot : metrics bringup-complete` in ~45 s of guest time instead
 of ~520 s. A full on-target verification run passes `selftests=full` —
 e.g. `DUETOS_EXTRA_CMDLINE="selftests=full" tools/qemu/run.sh`, or with
 the bringup profile via `DUETOS_EXTRA_CMDLINE="selftests=full"
-tools/test/profile-boot-smoke.sh bringup`.
+tools/test/profile-boot-smoke.sh bringup build/x86_64-debug`.
 
 **Where the per-PR crypto coverage actually lives: hosted ctest.** The
 heavy crypto verification is pure computation over embedded byte

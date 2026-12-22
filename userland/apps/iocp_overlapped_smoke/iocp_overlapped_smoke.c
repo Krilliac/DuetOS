@@ -8,6 +8,8 @@
  *   3. Issue a ReadFile with a non-NULL OVERLAPPED.
  *   4. Drain the IOCP via GetQueuedCompletionStatus and
  *      verify (key, OVERLAPPED*, bytes) match.
+ *      Repeat with an hEvent: every event handle gets its packet,
+ *      and only a handle tagged with bit 0 suppresses it.
  *   5. Exercise GetOverlappedResult / Ex success, pending,
  *      terminal-failure, and invalid-argument contracts.
  *
@@ -27,6 +29,49 @@
 #define TEST_PATH "/disk/0/IOCPOVL.BIN"
 #define TEST_BYTES 32
 #define LG_PATH "/disk/0/LGAPPEND.BIN"
+
+/* One overlapped read that signals `event`, with bit 0 of hEvent set when
+ * `tagged`. Win32: the event is signaled either way, and the completion
+ * packet is posted only without the tag. */
+static int ReadPostsPacket(HANDLE file, HANDLE iocp, HANDLE event, int tagged)
+{
+    char buf[TEST_BYTES];
+    OVERLAPPED ov;
+    DWORD got = 0;
+    ULONG_PTR key = 0;
+    OVERLAPPED* done = NULL;
+    for (unsigned i = 0; i < sizeof(ov); ++i)
+        ((unsigned char*)&ov)[i] = 0;
+    ov.hEvent = (HANDLE)((ULONG_PTR)event | (tagged ? 1u : 0u));
+    ResetEvent(event);
+    if (!ReadFile(file, buf, TEST_BYTES, &got, &ov) || WaitForSingleObject(event, 0) != WAIT_OBJECT_0)
+        return 0;
+    const BOOL packet = GetQueuedCompletionStatus(iocp, &got, &key, &done, 50);
+    return tagged ? (!packet && done == NULL) : (packet && done == &ov && key == TEST_KEY);
+}
+
+#define TEST_EVENTS 8
+
+/* Consecutive events use consecutive handle slots, odd and even. */
+static void TestEventHandles(HANDLE file, HANDLE iocp)
+{
+    HANDLE events[TEST_EVENTS];
+    int plain = 0;
+    int tagged = 0;
+    for (int i = 0; i < TEST_EVENTS; ++i)
+        events[i] = CreateEventW(NULL, TRUE, FALSE, NULL);
+    for (int i = 0; i < TEST_EVENTS; ++i)
+    {
+        plain += ReadPostsPacket(file, iocp, events[i], 0);
+        tagged += ReadPostsPacket(file, iocp, events[i], 1);
+    }
+    for (int i = 0; i < TEST_EVENTS; ++i)
+        CloseHandle(events[i]);
+    SmokeOut("[iocp_overlapped] every hEvent posts      = ");
+    SmokeExpect(plain == TEST_EVENTS, "PASS\r\n", "FAIL\r\n");
+    SmokeOut("[iocp_overlapped] tagged hEvent only sets = ");
+    SmokeExpect(tagged == TEST_EVENTS, "PASS\r\n", "FAIL\r\n");
+}
 
 void __cdecl mainCRTStartup(void)
 {
@@ -229,6 +274,8 @@ void __cdecl mainCRTStartup(void)
         SmokeFinish("ring3-iocp-overlapped-smoke");
     }
     SmokeOut("[iocp_overlapped] result failure semantics = PASS\r\n");
+
+    TestEventHandles(rf, iocp);
 
     /* LG-win32-userland-libs B11: an OVERLAPPED whose Offset and OffsetHigh
      * are both 0xFFFFFFFF is FILE_WRITE_TO_END_OF_FILE: the write appends at

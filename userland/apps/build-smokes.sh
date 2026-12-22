@@ -147,6 +147,7 @@ declare -A APPS=(
     [advapi_smoke]="-lkernel32 -ladvapi32"
     [heap3_smoke]="-lkernel32 -lmsvcrt"
     [thread3_smoke]="-lkernel32"
+    [wait_smoke]="-lkernel32 -lntdll"
     [wstr_smoke]="-lkernel32 -lmsvcrt -lshlwapi"
     [intl_smoke]="-lkernel32"
     [disp_smoke]="-lkernel32 -luser32"

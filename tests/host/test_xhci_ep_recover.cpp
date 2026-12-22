@@ -239,6 +239,7 @@ DeviceState& ResetDevice()
     DeviceState& dev = g_devices[0];
     dev = {};
     dev.in_use = true;
+    dev.enumerated = true;
     dev.slot_id = kSlot;
     dev.ctrlr_idx = 0;
     dev.ep0_ring = g_ep0.data();

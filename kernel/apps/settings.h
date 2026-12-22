@@ -176,14 +176,50 @@ bool SettingsDateTimeSelfTestPassed();
 void SettingsDisplaySelfTest();
 bool SettingsDisplaySelfTestPassed();
 
-/// Drive the Display panel's resolution revert-timeout (F-029). If a
-/// resolution change is pending confirmation and its 10 s window has
-/// lapsed without a Keep, revert to the previous mode. MUST be called
-/// OUTSIDE a compose pass (it re-binds the framebuffer + drops the
-/// compose shadow), under the compositor lock — the UiTickerTask
-/// calls it after CompositorLock and before DesktopCompose. No-op
-/// when nothing is pending. Returns true iff it performed a revert.
+/// Drive the Display panel's timed resolution changes (F-029):
+///   - a change awaiting confirmation whose 10 s window lapsed without a
+///     Keep is reverted to the previous mode;
+///   - after boot, the resolution the last session kept
+///     (`SettingsDisplayLoadSavedMode`) is applied once, when the desktop
+///     owns the screen and a runtime-modeset backend is available.
+/// MUST be called OUTSIDE a compose pass (it re-binds the framebuffer +
+/// drops the compose shadow), under the compositor lock — the UiTickerTask
+/// calls it after CompositorLock and before DesktopCompose. Windows are
+/// re-laid out here. Returns true iff the framebuffer geometry changed: the
+/// new surface is unpainted, so the caller must repaint whatever owns the
+/// screen (desktop, login panel, console).
 bool SettingsDisplayRevertTick();
+
+/// The resolution the user confirmed with Keep (or that the session file
+/// carried in), for SessionRestoreSave's `display.mode=WxH` line. False
+/// when there is none; a mode that was applied but not confirmed is never
+/// reported.
+bool SettingsDisplaySavedMode(duetos::u32* width, duetos::u32* height);
+
+/// SessionRestoreApply read `display.mode=WxH`. A mode the mode list does
+/// not offer is ignored (and so drops out of the file at the next save).
+/// Otherwise it is remembered and SettingsDisplayRevertTick applies it; a
+/// mode that then fails to apply is forgotten, so it cannot fail on every
+/// boot.
+void SettingsDisplayLoadSavedMode(duetos::u32 width, duetos::u32 height);
+
+/// True from the moment SESSION.CFG handed over a saved mode until the
+/// ui-ticker applied it or gave up for this boot (console owns the screen:
+/// still pending). While it is true the windows are laid out for the boot
+/// geometry, not for the saved one: session restore holds the saved window
+/// rectangles back and does not write the clamped ones over them.
+/// Changes under CompositorLock; a caller without it gets a value that may
+/// be one tick old.
+bool SettingsDisplaySavedModeRestorePending();
+
+/// Self-test support (core/session_restore.cpp): copy the saved-mode state
+/// out and put a copy back, so a test that loads a synthetic
+/// `display.mode=` can leave the user's state as it found it. Caller holds
+/// CompositorLock, which is what keeps the ui-ticker from acting on the
+/// synthetic value in between.
+struct SavedDisplayMode; // apps/settings_saved_mode.h
+void SettingsDisplaySavedModeSnapshot(SavedDisplayMode* out);
+void SettingsDisplaySavedModePut(const SavedDisplayMode& state);
 void SettingsKeyboardSelfTest();
 bool SettingsKeyboardSelfTestPassed();
 void SettingsMouseSelfTest();

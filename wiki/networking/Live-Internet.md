@@ -2,13 +2,13 @@
 
 > **Audience:** Net stack hackers, evaluators
 >
-> **Execution context:** Kernel — driver IRQ + socket API
+> **Execution context:** Kernel — NIC RX polling task + socket API
 >
 > **Maturity:** v0 — DuetOS reaches Google over real DNS + TCP
 
 ## Overview
 
-DuetOS's net stack is verified end-to-end by a live boot that reaches
+DuetOS's net stack can be checked end-to-end by a live boot that reaches
 the real Internet. The path:
 
 1. e1000 link comes up (or USB CDC-ECM / RNDIS, if those are
@@ -27,29 +27,31 @@ verification. Cheap to run, expensive to fake.
 
 ## Where the Code Lives
 
-- `kernel/drivers/net/e1000/` — wired NIC driver
-- `kernel/drivers/usb/class/{cdc-ecm,rndis}/` — USB Ethernet
+- `kernel/drivers/net/net.cpp` — wired NIC driver (e1000/e1000e)
+- `kernel/drivers/usb/cdc_ecm.cpp`, `kernel/drivers/usb/rndis.cpp` — USB Ethernet
 - `kernel/net/` — protocol stacks
 - `kernel/shell/` — shell commands that drive verification
 
 ## Reproducing
 
-The QEMU smoke harness includes a `-netdev user,model=e1000` route
-that reaches the host's network. The smoke entry-point invokes the
-HTTP fetch and asserts a 2xx / 3xx response.
+This is a manual check. Boot the "DuetOS — Live Internet" GRUB entry, or
+add `netsmoke=force`, and read the `[net-smoke]` serial lines. On bare
+metal it runs on every boot. Under QEMU, `tools/qemu/run.sh` attaches an
+e1000e on a user-mode netdev.
+
+Step 4 passes on any HTTP reply and prints the status code; nothing fails
+the boot and CI does not run it. The fetch is plain HTTP on port 80; use
+the shell's `wget https://...` (TLS 1.2 only) or the browser for HTTPS.
 
 ## Known Limits / GAPs
 
-- **DNS over UDP only.** No DoT/DoH yet.
-- **HTTPS lands** via the in-kernel TLS 1.2 client
-  ([TLS Client](TLS-Roadmap.md)) with an embedded root store, so the
-  fetch above can run over `https://` as well as plain HTTP. The known
-  cert-verification limits (no P-521 / Ed25519, `kMaxChainDepth = 4`
-  chain cap) live on the TLS page.
-- **IPv6 is partial.** `kernel/net/ipv6.cpp` answers ICMPv6 echo and
-  link-local Neighbor Discovery, but the transport demux is still
-  v4-keyed (`ipv6.cpp:385`, `:403`), so the live verification above runs
-  over IPv4. See [Network Stack](Network-Stack.md#known-limits--gaps).
+- **DNS** uses UDP/53 by default; DoH and DoQ are opt-in
+  (`resolver doh on <ip> <host>`, `resolver doq on <ip> <host>`). There is
+  no DoT.
+- **HTTPS** clients are in-kernel ([TLS](TLS-Roadmap.md)). Certificate
+  limits are on the TLS page.
+- **IPv6** UDP and TCP work; this probe itself uses IPv4. See
+  [Network Stack](Network-Stack.md#known-limits--gaps).
 
 ## Related Pages
 

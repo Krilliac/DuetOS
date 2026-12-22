@@ -95,8 +95,8 @@ void UiNotifyWindowTitleChanged(u32 window_id, const char* title);
 /// pending screen-reader narration to the speech cue sink.
 /// Passing `window_id == 0u` clears focus cleanly.
 /// Callers holding `CompositorLock()` (e.g. `WindowRegister`, `WindowSetFocus`)
-/// MUST pass `emit_audio_cue_now = false` so blocking audio cues are deferred
-/// until `UiFlushPendingAudioCues()` runs unlocked after `CompositorUnlock()`.
+/// MUST pass `emit_audio_cue_now = false`: the cue is latched and coalesced
+/// until `UiFlushPendingAudioCues()` runs after `CompositorUnlock()`.
 void UiNotifyWindowFocused(u32 window_id, i32 anchor_x = 0, i32 anchor_y = 0, u32 cursor_h = 16u, u32 session_id = 0u,
                            bool emit_audio_cue_now = true);
 
@@ -216,8 +216,10 @@ u32 UiDrainNarrationsDeferred();
 void UiArmHardwareAudioCues(bool armed);
 [[nodiscard]] bool UiHardwareAudioCuesArmed();
 
-/// Mark entry/exit of a lock scope (such as `CompositorLock()`) where blocking
-/// `SoundCue*` / `PcSpeakerBeep` calls must be deferred until unlock.
+/// Mark entry/exit of a lock scope (such as `CompositorLock()`) in which
+/// narration cues are only latched, so that one coalesced cue plays after the
+/// unlock. `SoundCue*` never blocks and may be called there; `PcSpeakerBeep`
+/// sleeps for its whole tone and must not be.
 void UiEnterAudioCueDefer();
 void UiLeaveAudioCueDefer();
 

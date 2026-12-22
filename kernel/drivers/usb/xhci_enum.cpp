@@ -32,7 +32,9 @@
 #include "drivers/usb/rndis.h"
 #include "drivers/usb/usb_audio.h"
 #include "drivers/usb/usb_audio_isoch.h"
+#include "drivers/usb/usb_class_bind.h"
 #include "drivers/input/hid_gamepad.h"
+#include "drivers/input/keyboard_leds.h"
 
 namespace duetos::drivers::usb::xhci::internal
 {
@@ -878,6 +880,10 @@ bool FetchAndParseConfig(Runtime& rt, PortRecord& port)
         }
     }
 
+    // USB network and Bluetooth: XhciEnumerationFinished wakes the "usb-bind" task.
+    const UsbClassDriver class_driver = UsbClassMatchConfig(port.device_class, dev->scratch_virt, want);
+    __atomic_store_n(&dev->class_driver, static_cast<u8>(class_driver), __ATOMIC_RELEASE);
+
     return ParseConfigForHidBoot(dev->scratch_virt, want, port);
 }
 
@@ -1162,6 +1168,7 @@ bool BringUpHidKeyboard(Runtime& rt, PortRecord& port, HidInterfaceRecord& iface
         }
     }
 
+    ep->iface_num = iface.interface_num;
     if (!ConfigureHidInterruptIn(rt, dev, ep, iface))
     {
         ReleaseHidEndpoint(dev, ep);
@@ -1757,6 +1764,26 @@ void EnumerateHubDownstream(Runtime& rt, ControllerInfo& info, PortRecord& hub_p
     }
 }
 
+void XhciEnumerationFinished(u32 ctrlr_idx, u8 port_num)
+{
+    bool bindable = false;
+    bool keyboard = false;
+    for (DeviceState& dev : g_devices)
+    {
+        if (IsDeviceDrainQuarantined(dev) || !__atomic_load_n(&dev.in_use, __ATOMIC_ACQUIRE) ||
+            dev.ctrlr_idx != ctrlr_idx || (port_num != 0u && dev.port_num != port_num))
+            continue;
+        __atomic_store_n(&dev.enumerated, true, __ATOMIC_RELEASE);
+        bindable = bindable || dev.class_driver != static_cast<u8>(UsbClassDriver::None);
+        for (const HidEndpoint& ep : dev.hid_eps)
+            keyboard = keyboard || (ep.ready && !ep.is_mouse && !ep.is_gamepad);
+    }
+    if (bindable)
+        UsbClassBindArrived();
+    if (keyboard)
+        ::duetos::drivers::input::KeyboardLedsRefresh();
+}
+
 } // namespace duetos::drivers::usb::xhci::internal
 
 namespace duetos::drivers::usb::xhci
@@ -1991,6 +2018,7 @@ bool XhciPortReattachLocked(u32 ctrlr_idx, u8 port_num)
         ++info.hubs_enumerated;
         EnumerateHubDownstream(rt, info, rec, DeviceForControllerSlot(ctrlr_idx, rec.slot_id), /*depth=*/0u);
     }
+    XhciEnumerationFinished(ctrlr_idx, port_num);
 
     KLOG_INFO_2V("drivers/usb/xhci", "port re-attached online", "port", static_cast<u64>(port_num), "slot",
                  static_cast<u64>(rec.slot_id));

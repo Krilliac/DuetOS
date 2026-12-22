@@ -75,6 +75,10 @@ _SECTION_DIRECTIVES = ("SECTIONS", "SEGMENTS", "IMPORTS")
 _DLLEXPORT_DEF = re.compile(r"__declspec\s*\(\s*dllexport\s*\)([^;{}]*?)[\(=;\[]", re.DOTALL)
 _TRAILING_IDENT = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)\s*$")
 
+# `__attribute__((...))` may stand between __declspec(dllexport) and the name; its parenthesis is not the
+# parameter list. One nested level covers aligned(16) and section("x").
+_ATTRIBUTE = re.compile(r"__attribute__\s*\(\((?:[^()]|\([^()]*\))*\)\)")
+
 # Assembly globals — `.globl name` / `.global name`.
 _ASM_GLOBL = re.compile(r"^\s*\.glob(?:a)?l\s+([A-Za-z_@?][A-Za-z0-9_@?$]*)", re.MULTILINE)
 
@@ -137,7 +141,7 @@ def parse_definitions(directory):
                 text = fh.read()
             if _EXPORT_MACRO.search(text):
                 uses_macro = True
-            body = strip_comments(text)
+            body = _ATTRIBUTE.sub(" ", strip_comments(text))
             for m in _DLLEXPORT_DEF.finditer(body):
                 ident = _TRAILING_IDENT.search(m.group(1))
                 if ident:

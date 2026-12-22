@@ -57,8 +57,9 @@ Examples seen on every healthy boot:
 
 ## Pentest Suite
 
-Adversarial probes that try to break sandbox invariants, run as part
-of boot. See [Attack Simulation](../security/Attack-Simulation.md).
+Adversarial ring-3 probes that try to break sandbox invariants. They run
+on every bare-metal boot and are skipped under a hypervisor, so QEMU and
+CI do not exercise them. See [Attack Simulation](../security/Attack-Simulation.md).
 
 ## Contract & Fuzz Suites
 
@@ -117,6 +118,14 @@ of boot. See [Attack Simulation](../security/Attack-Simulation.md).
   no `gen_<name>_seeds.py` or a generator writes nothing, and `fuzz-all.sh` fails a
   harness whose generator exits non-zero or leaves an empty corpus.
 
+## Host-test sanitizers
+
+The ASan+UBSan lane (`DUETOS_HOST_TESTS_SANITIZERS`, on by default) builds with
+`-fno-sanitize-recover=undefined`, so any UBSan report ends the test.
+`ubsan_reports_are_fatal` fails if that flag is lost. Turn a check off only for
+the code that breaks it by design, with a comment saying why: the D3D11 harnesses
+mark just their type-erased IUnknown helpers `no_sanitize("function")`.
+
 ## Coverage
 
 There is no coverage report yet. KASAN-equivalent in the kernel and
@@ -130,11 +139,11 @@ sanitizers; line coverage is a follow-up item.
 - **On-target self-test**: add a `<subsys>SelfTest()` function
   called from the subsystem's `Init()`. Keep output terse — every
   line costs serial bandwidth on every boot.
-- **Pentest probe**: add to `kernel/security/pentest/` following
+- **Pentest probe**: add the probe to `kernel/proc/ring3_smoke.cpp` following
   the existing probe pattern — `jail`, `nx`, `priv`, `badint`,
   `kread`, and `crosspid` are the templates. Each probe runs in
-  ring 3 with `CapSetEmpty`, fires the syscall under test, and
-  records a sandbox-denial event the kernel side asserts on.
+  ring 3 with `CapSetEmpty`. `crosspid` ends in a sandbox-denial kill,
+  the others in a `[task-kill]` line. No test checks that they appear.
 
 ## Related Pages
 

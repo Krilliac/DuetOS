@@ -211,8 +211,10 @@ are gone:
   point), a `[W]` line says so, and the login screen marks it
   `WEAK RNG`. The forced change replaces it at first login.
 - **guest** — still exists (RBAC binds it to the `guest` role), but is
-  seeded with a random 48-character password nobody is told, so it is
-  disabled. `guest` with an empty password is refused.
+  seeded disabled: its record has a random salt and a random tag, so no
+  password matches it (`guest` with an empty password is refused). A
+  refusal costs a full derivation like any other; seeding it costs none
+  (`tests/host/test_auth_guest_record.cpp`).
 - **Boot self-test window** — debug builds (`DUETOS_BOOT_SELFTESTS`) seed
   admin with `kAuthBootSelfTestPassword` so the boot self-tests
   (`AuthSelfTest`, `BrokerSelfTest`, `AuthBruteForceProbe`) can log in.
@@ -230,8 +232,8 @@ are gone:
   window, and the self-tests print `SKIP` instead of failing. Release
   builds never install the credential. Pinned by
   `tests/host/test_w2g_auth_window.cpp`.
-- **Restored stores** — a passwordless `guest` from an older build is given
-  a random password on adoption (disabled), with a `[W]` line.
+- **Restored stores** — a passwordless `guest` from an older build is
+  disabled the same way on adoption, with a `[W]` line.
 - **Tooling** — host harnesses (`tools/security/attack_from_gui.py`,
   `tools/test/live-os-ux-and-security-suite.py --run-purple`) read the
   `[auth] first-boot admin one-time password:` line from the serial log.
@@ -253,19 +255,26 @@ Therefore **every interactive input source that can reach the shell
 must, while `LoginIsActive()`, cook its input into a key code and
 route it to `LoginFeedKey()` instead of the `Shell*` API.**
 
-There are exactly two such sources, and both enforce the gate:
+Three sources reach the shell. The first two enforce the gate:
 
-- **PS/2 keyboard reader** (`kernel/core/main.cpp`) — the original
-  gate; `if (LoginIsActive()) { … LoginFeedKey(ev.code); continue; }`.
+- **Keyboard reader** (`KbdReaderTask`, `kernel/core/boot_tasks.cpp`),
+  fed by PS/2, USB HID and the on-screen keyboard:
+  `if (LoginIsActive()) { … LoginFeedKey(ev.code); continue; }`.
 - **Serial-input pump** (`kernel/core/serial_input.cpp`) — mirrors the
   same gate in `HandleByte`. Before this was added, a host on COM1
   (`-serial stdio`, a real UART, or a BMC serial-over-LAN console)
   got a fully interactive kernel shell with the login screen still
   up — a complete pre-authentication bypass that defeated the entire
   login model on the serial path.
+- **drsh remote shell** (`kernel/net/drsh/drsh_shell.cpp`) is the
+  exception. It authenticates the client with its own key, binds each
+  line as `AuthChannel::Remote` and calls `Dispatch()`. It does not look
+  at the login gate, so a holder of the drsh key can run commands while
+  the login screen is up. Its lines have no session until `login`, so
+  only commands with no admin or cap check work before that.
 
-Any future input feeder (a new console transport, a network REPL)
-**must** replicate this gate. The in-kernel terminal app
+Any future local input feeder (a new console transport) **must**
+replicate the gate. The in-kernel terminal app
 (`kernel/apps/terminal.cpp`) is exempt only because it is launched
 from the post-login desktop and is unreachable before authentication
 by construction.
@@ -276,8 +285,8 @@ Two on-disk schemes coexist:
 
 | Version | Algorithm | Iterations / Cost | Use when |
 |---------|-----------|-------------------|----------|
-| V1 | PBKDF2-HMAC-SHA256 | 100,000 (emulator boot) / 600,000 (bare metal) | Legacy accounts, accounts created before V2 landed |
-| V2 | Argon2id (RFC 9106) | per-record params (memory 8–1024 KiB, t ≥ 1, p ≥ 1) | New accounts |
+| V1 | PBKDF2-HMAC-SHA256 | 1,000 (boot-self-test build under a hypervisor) / 600,000 (every other image) | Legacy accounts, accounts created before V2 landed |
+| V2 | Argon2id (RFC 9106) | per-record params: 64 MiB, t=3, p=1 by default; 16 MiB, t=2 in the cheap or low-RAM case | New accounts |
 
 Format on disk (per account record, ASCII for V1, tagged for V2):
 
@@ -295,14 +304,15 @@ re-hash that fell back to PBKDF2 under heap pressure is never installed
 over an Argon2id record. An account is upgraded the first time the user
 logs in after the defaults rise; no operator action required.
 
-The cheap profile (64 KiB / t=2 Argon2id, 1000 PBKDF2 iterations) exists
+The cheap profile (16 MiB / t=2 Argon2id, 1000 PBKDF2 iterations) exists
 because 600 k PBKDF2 iterations at the HPET cadence are slow enough to
 annoy the boot smoke profile on QEMU. It is chosen only when
 `PasswordKdfCheapProfile()` is true: a boot-self-test build
 (`kBootSelfTests`) that is also running under a hypervisor
 (`IsEmulator()`). Every other image, bare metal or VM, creates production
-records; the hypervisor flag alone never lowers the cost. Argon2id
-parameters are stored in the record itself, so older records still
+records; the hypervisor flag alone never lowers the cost. Argon2id also
+drops to 16 MiB / t=2, never lower, when less than 128 MiB of RAM is free.
+Its parameters are stored in the record itself, so older records still
 verify.
 
 ## Account Table
@@ -687,9 +697,11 @@ after every command, and the drsh remote shell wipes its line, frame and
 captured-output buffers after each line and on every exit from the
 session (`drsh_shell.cpp`).
 
-The persistence envelope's key is derived via Argon2id from a
-device-bound secret — see the Persistence page for the KEK derivation
-recipe.
+The durable store `AUTH.DUE` is encrypted with a key derived by HKDF from
+a random install root key. That root key is sealed to the TPM or, without
+a TPM, wrapped under a boot passphrase (Argon2id). See
+[Sealing](Sealing.md). Without either, accounts stay in RAM under a random
+per-boot key.
 
 ## Role-Based Access Control
 
@@ -698,7 +710,7 @@ to a `kCap*` mask. The built-in bundles:
 
 | Role | Caps |
 |------|------|
-| **root** | all caps; short 30-second sensitive lease on `kCapNetAdmin` |
+| **root** | all caps; short 30-second sensitive lease on `kCapNetAdmin` and `kCapPowerTune` |
 | **developer** | `kCapFsRead`, `kCapFsWrite`, `kCapSpawnThread`, `kCapDebug`, `kCapSerialConsole`, `kCapInput`; 30-minute grace on `kCapFsWrite` |
 | **netop** | `kCapNet`, `kCapNetAdmin`, `kCapFsRead`; short 30-second sensitive lease on `kCapNetAdmin` |
 | **auditor** | `kCapFsRead`, `kCapSerialConsole`, `kCapInput` |
@@ -730,9 +742,10 @@ The broker ([`broker.h`](../../kernel/security/broker.h)) handles
    outcome and later privileged syscalls remain denied.
 
 The grace cache is in-memory metadata only — 64 slots, linear scan,
-evict earliest-deadline on full. Expiry and eviction cannot revoke or
-extend authority; the Process lease deadline is authoritative. Process
-IDs are monotonic, so stale metadata cannot attach to a later process.
+evict earliest-deadline on full. A row that is evicted, or whose session or
+role ends, takes its Process lease with it; the lease deadline ends it in
+any case. Process IDs are monotonic, so stale metadata cannot attach to a
+later process.
 
 Shell command: `elevate <cap>` prompts for elevation up-front (used
 when an operator wants to acquire the cap before running a sequence
@@ -740,37 +753,46 @@ of commands). `elevations` lists currently-active grants.
 
 ## Shell Surface
 
-| Command | Purpose | Cap |
-|---------|---------|-----|
-| `users` | list accounts | open |
-| `useradd <name>` | create new account (prompts for password + role) | `kCapUserAdmin` |
-| `userdel <name>` | delete account | `kCapUserAdmin` |
-| `passwd [<name>]` | change password (self by default) | self: open; other: `kCapUserAdmin` |
-| `logout` | end current session | open |
-| `su <name>` | switch to another account | open (prompts for target's password) |
-| `login` | re-launch login surface (mostly used via lock) | open |
-| `elevate <cap>` | acquire cap for the grace window | broker prompt |
+"Admin line" means the line belongs to an open admin session on the same
+console (`ShellLineIsAdmin` / `RequireAdmin`).
+
+| Command | Purpose | Gate |
+|---------|---------|------|
+| `users` | list accounts | admin line |
+| `useradd <name> <password> [role]` | create an account | admin line |
+| `userdel <name>` | delete an account | admin line |
+| `unlock <name>` | clear a lockout | admin line |
+| `passwd <old> <new>` | change your own password | own session |
+| `passwd <name> <new> --force` | set another account's password | admin line |
+| `logout` | end current session | session owner |
+| `su <user> <pw>` | switch to another account | open (checks the target's password) |
+| `login <user> <pw> [<new>]` | open a session for this line | open (checks the password) |
+| `elevate <cap>` | acquire cap for the grace window | session owner; broker prompt |
 | `elevations` | list current grants | open |
-| `roles`, `roleadd`, `roledel` | role bundle management | `kCapUserAdmin` |
-| `secevents` | dump security event ring (filtered) | `kCapAudit` |
-| `caplog` | dump recent cap denials | `kCapAudit` |
-| `idlelock` | configure / trigger idle lock | self: open; settings: `kCapUserAdmin` |
+| `roles` | list role bundles | open |
+| `roleadd <user> <role>`, `roledel <user> <role>` | assign or remove a role | admin line |
+| `secevents [count]` | print ring counters; the events go to COM1 | open (no check) |
+| `caplog [count]` | print recent cap denials of every process | open (no check) |
+| `idlelock [show]` | show the idle-lock threshold | open |
+| `idlelock set <seconds>`, `idlelock off` | change the threshold | admin line |
+
+None of these commands prompts for a password; passwords are arguments,
+and the line editor masks them (above). Only `elevate` prompts.
 
 ## Event Ring
 
-Every login / unlock / lock / failure / lockout / password change /
-elevation prompt fires a structured event into the security event ring
+Every login, failure, lockout, unlock, account creation or deletion and
+password change publishes an event into the security event ring
 ([`event_ring.h`](../../kernel/security/event_ring.h)):
+`AuthLoginSuccess`, `AuthLoginFailure`, `AuthAccountLocked`,
+`AuthAccountUnlocked`, `AuthAccountCreated`, `AuthAccountDeleted` and
+`AuthPasswordChanged`. The event tag carries the account name.
 
-- `AuthLoginSuccess` — account, session id
-- `AuthLoginFailure` — account (or "<unknown>"), failed-attempt count
-- `AuthAccountLocked` — account, lockout duration
-- `AuthAccountUnlocked` — account
-- `AuthPasswordChanged` — account
-- `BrokerElevationGranted` — pid, cap, role
-- `BrokerElevationDenied` — pid, cap, reason
+Elevations are not recorded in the ring. A granted elevation leaves only a
+`KLOG_WARN` line "elevation granted", without the pid or the cap; a wrong
+password at the prompt shows up as `AuthLoginFailure`.
 
-`secevents` filters by kind for an operator dashboard.
+`secevents` takes only a count; it cannot filter by kind.
 
 ## Idle Lock
 
@@ -786,7 +808,8 @@ as initial login — only the current account is allowed.
   optimisation is warranted.
 - Password verification is **slow on purpose** (Argon2id memory-hard).
   It runs outside the lock so a parallel login attempt isn't blocked.
-- The event ring is lock-free (single writer per direction).
+- The event ring is guarded by one spinlock, taken on publish and on every
+  read.
 - The grace cache is guarded by a spinlock; lookup is linear over 64
   slots so the lock is held for sub-microsecond windows.
 
@@ -815,13 +838,22 @@ state: the cookie jar and browser HTTP state, then one row per desktop app in
 and scrollback rings, byte-wise), Calculator (display, expression, memory),
 the notification history and toast, the clipboard and its history ring, and the
 Browser (all tabs but one start page, history, in-RAM bookmarks, links,
-image-cache URLs, assistant text, in-flight navigation). The scrubs use
-volatile stores. `LoginDesktopScrubSelfTest` pins the row names so a dropped
-hook fails the boot self-test.
+image-cache URLs, assistant text, in-flight navigation), and the three shell
+overlays that take typed text: the Duet start menu, the Quick Launcher and the
+Aero start menu (closed; query, pending action, recent apps, window titles and
+signed-in name gone). The app scrubs use volatile stores.
+`LoginDesktopScrubSelfTest` pins the row names so a dropped hook fails the
+boot self-test.
+
+The gate itself closes every shell overlay when it comes up: `LoginStart`
+calls `ShellOverlaysCloseForGate` (boot_tasks.cpp), so a query or a highlighted
+menu row does not wait behind the sign-in screen for the next person's Enter.
+A same-user unlock finds the overlays closed and nothing else changed. See
+[Start-Menu](../kernel/Start-Menu.md), "A user switch".
 
 Calendar events and browser bookmarks are per user on the FAT volume:
-`CALENDAR/<8 hex>.TXT` and `BOOKMARK/<8 hex>.TXT` (FNV-1a 32 of the account
-name, the Notes scheme; `kernel/apps/user_scope.h`). They are loaded when the
+`CALENDAR/<64 hex>.TXT` and `BOOKMARK/<64 hex>.TXT` (SHA-256 of the account
+name; `kernel/apps/user_scope.h`). They are loaded when the
 desktop is handed to a session and refuse to save without a Local session or
 after the session changed. The pre-per-user root `CALENDAR.TXT` and
 `BOOKMARK.TXT` are never read again (their owner is unknown) and stay on disk;
