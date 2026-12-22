@@ -17,6 +17,7 @@ std::string g_out;
 duetos::u32 g_kills = 0;
 int g_exit_requests = 0;
 int g_exit_code = 0;
+int g_status = 0;
 } // namespace
 
 namespace duetos::drivers::video
@@ -55,7 +56,10 @@ void WriteU64Dec(u64 v)
 {
     g_out += std::to_string(v);
 }
-void ShellSetExit(int) {}
+void ShellSetExit(int status)
+{
+    g_status = status;
+}
 bool ShellInterruptRequested()
 {
     return false;
@@ -67,14 +71,17 @@ void ScriptRequestExit(i32 code)
 }
 
 #include "shnum_cmd_exit.inc"
+#include "shnum_cmd_expr.inc"
 #include "shnum_cmd_kill.inc"
 #include "shnum_cmd_seq.inc"
 #include "shnum_line_count.inc"
 #include "shnum_parse_bare_hex.inc"
 #include "shnum_parse_dec_u64.inc"
+#include "shnum_parse_i64.inc"
 #include "shnum_parse_tid.inc"
 #include "shnum_parse_u32.inc"
 #include "shnum_parse_u64_dec.inc"
+#include "shnum_write_i64.inc"
 } // namespace duetos::core::shell::internal
 
 using namespace duetos;
@@ -143,6 +150,39 @@ void ExitCodeOutsideI32IsRefused()
     EXPECT_EQ(g_exit_requests, 2);
 }
 
+// `expr A OP B`, as typed. Returns what it printed, without the newline.
+std::string Expr(const char* a, const char* op, const char* b)
+{
+    std::string name = "expr", left = a, sign = op, right = b;
+    char* argv[] = {name.data(), left.data(), sign.data(), right.data()};
+    g_out.clear();
+    g_status = 0;
+    sh::CmdExpr(4, argv);
+    if (!g_out.empty() && g_out.back() == '\n')
+        g_out.pop_back();
+    return g_out;
+}
+
+void ExprAtTheEndsOfTheI64Range()
+{
+    constexpr const char* kMax = "9223372036854775807";
+    constexpr const char* kMin = "-9223372036854775808";
+    EXPECT_TRUE(Expr("7", "/", "-2") == "-3");
+    EXPECT_TRUE(Expr(kMax, "+", "1") == "EXPR: OVERFLOW");
+    EXPECT_EQ(g_status, 2);
+    EXPECT_TRUE(Expr("-9223372036854775807", "-", "2") == "EXPR: OVERFLOW");
+    EXPECT_TRUE(Expr(kMax, "*", "2") == "EXPR: OVERFLOW");
+    EXPECT_TRUE(Expr("-9223372036854775807", "-", "1") == kMin);
+    EXPECT_TRUE(Expr(kMin, "+", "0") == kMin);
+    EXPECT_TRUE(Expr(kMin, "/", "-1") == "EXPR: OVERFLOW");
+    EXPECT_TRUE(Expr(kMin, "%", "-1") == "EXPR: OVERFLOW");
+    for (const char* bad : {"9223372036854775808", "-9223372036854775809", "18446744073709551617", "-"})
+    {
+        EXPECT_TRUE(Expr(bad, "+", "0") == "EXPR: BAD NUMBER");
+        EXPECT_EQ(g_status, 2);
+    }
+}
+
 } // namespace
 
 int main()
@@ -151,5 +191,6 @@ int main()
     KillOfAnOverlongTidKillsNothing();
     CountsAreRefusedOrCapped();
     ExitCodeOutsideI32IsRefused();
+    ExprAtTheEndsOfTheI64Range();
     return duetos_host_test::finish_main("shell_numbers");
 }

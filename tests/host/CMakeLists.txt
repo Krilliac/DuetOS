@@ -12105,6 +12105,9 @@ host_kernel_function(shell_numbers shell/shell_leakcheck.cpp "bool ParseDecU64" 
 host_kernel_function(shell_numbers shell/shell_process.cpp "bool ParseTid" shnum_parse_tid)
 host_kernel_function(shell_numbers shell/shell_loadtest.cpp "bool ParseU32" shnum_parse_u32)
 host_kernel_function(shell_numbers shell/shell_wget.cpp "bool ParseU64Dec" shnum_parse_u64_dec)
+host_kernel_function(shell_numbers shell/shell_utilities.cpp "void CmdExpr" shnum_cmd_expr)
+host_kernel_function(shell_numbers shell/shell_pathutil.cpp "bool ParseI64" shnum_parse_i64)
+host_kernel_function(shell_numbers shell/shell_format.cpp "void WriteI64Dec" shnum_write_i64)
 
 # LG-05: the hung-task detector keeps running while the heartbeat is stuck in
 # block I/O.
