@@ -301,9 +301,10 @@ void DrawModalDecision(const char* what, u32)
 
 } // namespace
 
-PromptChoice RunPrompt()
+PromptChoice RunPrompt(const PeImportSummary* pe_imports = nullptr)
 {
-    const ImageDescriptor desc{ImageKind::WindowsPE, "evil.exe", nullptr, 0};
+    ImageDescriptor desc{ImageKind::WindowsPE, "evil.exe", nullptr, 0};
+    desc.pe_imports = pe_imports;
     Report report{};
     report.verdict = Verdict::Warn;
     report.finding_count = 1;
@@ -356,6 +357,17 @@ void TestNoUartKeyboardAnswers()
     EXPECT_TRUE(RunPrompt() == PromptChoice::AllowAlways);
     EXPECT_TRUE(OutHas("a (keyboard)\n[guard] admin ALLOWED and added a persistent exception"));
     EXPECT_EQ(g_data_reads, 0u);
+
+    // A streamed image can still be refused on the names it binds, so nothing
+    // is stored yet and the prompt must not say it is.
+    Reset(AuthChannel::Local);
+    g_com1_present = false;
+    Type(kPs2, "a\r", 300);
+    const duetos::security::PeImportSummary streamed{};
+    EXPECT_TRUE(RunPrompt(&streamed) == PromptChoice::AllowAlways);
+    EXPECT_FALSE(OutHas("added a persistent exception"));
+    EXPECT_TRUE(OutHas("a (keyboard)\n[guard] admin ALLOWED always"));
+    EXPECT_TRUE(std::string(g_decision).find("EXCEPTION ADDED") == std::string::npos);
 
     Reset(AuthChannel::Local);
     g_com1_present = false;
