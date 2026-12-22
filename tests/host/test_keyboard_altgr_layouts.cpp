@@ -9,6 +9,7 @@
 #include "host_test_helper.h"
 
 #include "drivers/input/hid_keyboard.h"
+#include "drivers/input/held_keys.h"
 #include "drivers/input/keymaps.h"
 #include "drivers/input/ps2_modifiers.h"
 #include "drivers/input/ps2kbd.h"
@@ -47,6 +48,7 @@ std::deque<u8> g_script;
 const Keymap* g_keymap = &kKeymapDefault;
 bool g_extended_pending = false;
 Ps2ModifierState g_mods{};
+HeldKeys g_held_keys{};
 SakFilter g_sak{};
 bool g_inject_served_last = false;
 u64 g_ring_head = 0;
@@ -111,6 +113,7 @@ void Use(KeyboardLayout layout)
     }
     g_script.clear();
     g_mods = Ps2ModifierState{};
+    g_held_keys = HeldKeys{};
     CapsLockSet(false);
     g_extended_pending = false;
     g_sak = SakFilter{};
@@ -238,7 +241,7 @@ void TestPs2AltGr()
     EXPECT_EQ(ev.modifiers, 0);
     ev = Ps2({kIsoKey}, 1);
     EXPECT_EQ(ev.code, u16{'|'});
-    ev = Ps2({0xE0, 0xB8, 0x10}, 2); // right Alt up, Q
+    ev = Ps2({0x90, 0xE0, 0xB8, 0x10}, 3); // Q up, right Alt up, Q
     EXPECT_EQ(ev.code, u16{'q'});
 
     // Left Alt is Alt on every layout, and never picks the third level.

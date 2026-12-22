@@ -215,7 +215,7 @@ void HidKeyboardReportInject(HidEndpoint& ep, const u8* report, u32 len)
         for (u32 b = 0u; b < 8u; ++b)
             curr[b] = report[b];
         // ErrorRollOver reports inject nothing and do not replace ep.prev.
-        HidKeyboardBootReportStep(ep.prev, curr);
+        HidKeyboardBootReportStep(ep.prev, curr, &ep.held_keys);
         return;
     }
 
@@ -235,7 +235,7 @@ void HidKeyboardReportInject(HidEndpoint& ep, const u8* report, u32 len)
         const u8 usage = ep.prev_nkro_usages[i];
         if (UsageListContains(decoded.usages, decoded.usage_count, usage))
             continue;
-        const KeyEvent ev = HidKeyboardMakeEvent(usage, decoded.modifiers, true);
+        const KeyEvent ev = HidKeyboardKeyEvent(&ep.held_keys, usage, decoded.modifiers, true);
         if (ev.code != kKeyNone)
             KeyboardInjectEvent(ev);
     }
@@ -245,7 +245,7 @@ void HidKeyboardReportInject(HidEndpoint& ep, const u8* report, u32 len)
         const u8 usage = decoded.usages[i];
         if (UsageListContains(ep.prev_nkro_usages, ep.prev_nkro_count, usage))
             continue;
-        const KeyEvent ev = HidKeyboardMakeEvent(usage, decoded.modifiers, false);
+        const KeyEvent ev = HidKeyboardKeyEvent(&ep.held_keys, usage, decoded.modifiers, false);
         if (ev.code != kKeyNone)
             KeyboardInjectEvent(ev);
     }

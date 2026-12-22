@@ -19333,3 +19333,9 @@ state. Ruled out: claiming only on success (an unbounded number of attempts
 against a source that keeps failing) and dropping the later call (a machine the
 old, later attempt would have seeded would lose its sealed stores for the whole
 boot). The first-boot password drawn after a refused run stays flagged weak.
+
+### A key's release names its press; EP0 is recovered on the spot (2026-12-22, m-usb-input)
+
+- **Every keyboard decoder remembers the code each held key sent** (`HeldKeys`) and releases that code. Ruled out: releasing every key when a modifier changes (a game loses the held key) and translating the release with the modifiers of the press (the layout or Caps Lock can change too).
+- **A failed control transfer recovers EP0 before it returns**, whoever asked. Ruled out: recovery in the callers (the next caller finds a halted endpoint) and a port reset (it drops the device's other interfaces).
+- **A STALL on the LED report is an answer, not a failure**: that interface is not asked again until it is plugged in again. A timeout keeps its retries.

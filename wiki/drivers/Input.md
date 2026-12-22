@@ -103,16 +103,23 @@ USB and Bluetooth keys alike.
   keyboards, is mapped on every layout.
 - Characters are ASCII: accented letters and dead keys are not typed yet.
 
-Host test: `test_keyboard_altgr_layouts`.
+A key's release names what its press sent, also when Shift, AltGr, Caps Lock
+or the layout changed while it was down. Each keyboard (PS/2, USB boot and
+NKRO, Bluetooth, virtio-input) remembers it in a `HeldKeys` table
+(`held_keys.h`). A PS/2 or virtio key that repeats as another character
+releases the first one before it presses the next.
+
+Host tests: `test_keyboard_altgr_layouts`, `test_xhci_keyboard_ep0`.
 
 ### Caps Lock and keyboard lights
 
 `caps_lock.h` is the one latch every local keyboard toggles and reads.
 Virtio-input, the on-screen keyboard and remote sessions keep their own.
 `keyboard_leds.{h,cpp}` runs the `kbd-cmd` task, which sends the light to the
-PS/2 keyboard (`0xED` and the mask) and to every USB keyboard (a one-byte
-output report), again when a keyboard is plugged in or the PS/2 controller
-wakes from sleep with Caps Lock on. The Settings repeat rate (`0xF3`) goes
+PS/2 keyboard (`0xED` and the mask) and to every USB keyboard with a light (the
+output report its descriptor declares), again when a keyboard is plugged in, or
+when the PS/2 controller wakes from sleep or its driver restarts with Caps Lock
+on. The Settings repeat rate (`0xF3`) goes
 through the same task.
 
 A PS/2 command waits asleep. While one byte is in flight, `IrqHandler` hands

@@ -21,6 +21,7 @@
 #include "drivers/input/ps2kbd.h"
 
 #include "drivers/input/caps_lock.h"
+#include "drivers/input/held_keys.h"
 #include "drivers/input/keyboard_leds.h"
 #include "drivers/input/keymaps.h"
 #include "drivers/input/ps2_modifiers.h"
@@ -214,6 +215,7 @@ constinit const Keymap* g_keymap = &kKeymapDefault;
 // decoders below, which run on the single keyboard-reader task.
 constinit Ps2ModifierState g_mods{};
 constinit bool g_extended_pending = false;
+constinit HeldKeys g_held_keys{}; // reader task only, by scan code
 
 // Secure Attention Key reservation (secure_attention_key.h): every KeyEvent
 // Ps2KeyboardReadEvent returns that can be a Delete key goes through this
@@ -1030,9 +1032,24 @@ KeyEvent Ps2KeyboardReadEvent()
         // Ps2KeyboardReadChar so the two APIs stay consistent
         // when fed the same physical keypresses.
         const char glyph = KeymapGlyph(*g_keymap, code, g_mods.Shift(), g_mods.RightAlt(), CapsLockOn());
-        if (glyph != 0)
+        u16 key = static_cast<u8>(glyph);
+        if (released)
         {
-            ev.code = static_cast<u16>(static_cast<u8>(glyph));
+            const u16 pressed = g_held_keys.Release(code);
+            key = pressed != kKeyNone ? pressed : key;
+        }
+        else if (key != kKeyNone)
+        {
+            const u16 other = g_held_keys.Press(code, key);
+            if (other != kKeyNone)
+            {
+                key = other;
+                ev.is_release = true;
+            }
+        }
+        if (key != kKeyNone)
+        {
+            ev.code = key;
             ev.modifiers = CurrentModifiers();
             return ev;
         }

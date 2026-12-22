@@ -24,6 +24,7 @@
 #if !defined(DUETOS_HOST_TEST)
 #include "sync/spinlock.h"
 #endif
+#include "drivers/input/held_keys.h"
 #include "drivers/usb/hid_descriptor.h"
 #include "drivers/usb/xhci.h"
 #include "drivers/usb/xhci_quirks.h"
@@ -443,6 +444,8 @@ struct HidEndpoint
     u8 prev_nkro_mod;
     u8 prev_nkro_count;
     u8 prev_nkro_usages[kXhciMaxNkroSimultaneousKeys];
+    // What each key that is down sent.
+    input::HeldKeys held_keys;
     u64 outstanding_phys; // TRB phys addr we're waiting on, or 0
     u32 gamepad_slot;     // drivers/input slot index, valid iff is_gamepad
     bool mouse_layout_valid;

@@ -18,6 +18,7 @@
 #include "host_test_helper.h"
 
 #include "drivers/input/ps2_modifiers.h"
+#include "drivers/input/held_keys.h"
 #include "drivers/input/ps2kbd.h"
 #include "drivers/input/secure_attention_key.h"
 #include "sync/spinlock.h"
@@ -82,6 +83,7 @@ const Keymap* g_keymap = &g_test_keymap;
 
 bool g_extended_pending = false;
 Ps2ModifierState g_mods{};
+HeldKeys g_held_keys{};
 SakFilter g_sak{};
 bool g_inject_served_last = false;
 
@@ -92,6 +94,7 @@ void ResetAll()
     CapsLockSet(false);
     g_extended_pending = false;
     g_mods = Ps2ModifierState{};
+    g_held_keys = HeldKeys{};
     g_sak = SakFilter{};
     g_inject_served_last = false;
 }

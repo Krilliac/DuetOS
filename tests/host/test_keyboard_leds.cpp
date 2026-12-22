@@ -10,6 +10,7 @@
 #include "core/init.h"
 #include "drivers/input/hid_keyboard.h"
 #include "drivers/input/keyboard_leds.h"
+#include "drivers/input/held_keys.h"
 #include "drivers/input/keymaps.h"
 #include "drivers/input/ps2_modifiers.h"
 #include "drivers/input/ps2kbd.h"
@@ -110,6 +111,7 @@ const Keymap* g_keymap = &kKeymapDefault;
 bool g_extended_pending = false;
 bool s_kbd_initialised = true;
 Ps2ModifierState g_mods{};
+HeldKeys g_held_keys{};
 SakFilter g_sak{};
 bool g_inject_served_last = false;
 std::deque<KeyEvent> g_injected;
@@ -262,6 +264,7 @@ void Reset()
     g_usb_reports.clear();
     g_usb_refuses = false;
     g_mods = Ps2ModifierState{};
+    g_held_keys = HeldKeys{};
 }
 
 // The bytes of one press and release arrive by interrupt.

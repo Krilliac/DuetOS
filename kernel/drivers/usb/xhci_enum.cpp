@@ -1128,6 +1128,7 @@ bool ConfigureHidInterruptIn(Runtime& rt, DeviceState* dev, HidEndpoint* ep, con
     ep->outstanding_phys = trb_phys;
     for (u32 i = 0; i < 8; ++i)
         ep->prev[i] = 0;
+    ep->held_keys = {};
     RingDoorbell(rt, dev->slot_id, ep->ep_xhci_idx);
 
     ep->ready = true;

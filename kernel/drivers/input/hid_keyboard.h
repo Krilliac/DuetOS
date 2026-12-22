@@ -1,5 +1,6 @@
 #pragma once
 
+#include "drivers/input/held_keys.h"
 #include "drivers/input/ps2kbd.h"
 #include "util/types.h"
 
@@ -65,6 +66,12 @@ u8 HidKeyboardTranslateModifiers(u8 hid_mod);
 /// Alt, except on a Delete key, where it still completes Ctrl+Alt+Del.
 KeyEvent HidKeyboardMakeEvent(u8 usage, u8 hid_mod, bool is_release);
 
+/// HidKeyboardMakeEvent for one key of a keyboard that keeps `held`: a release
+/// carries the code of its press, whatever the modifiers are now. Without
+/// `held` the release is translated like a press. `held` belongs to the
+/// keyboard and is used by its one caller at a time.
+KeyEvent HidKeyboardKeyEvent(HeldKeys* held, u8 usage, u8 hid_mod, bool is_release);
+
 /// Pure: diff `prev`→`curr` (two 8-byte boot reports) into ordered
 /// KeyEvents written to `out` (capacity `max`). Emits a
 /// modifier-only event (code == kKeyNone) on any modifier-byte
@@ -72,13 +79,13 @@ KeyEvent HidKeyboardMakeEvent(u8 usage, u8 hid_mod, bool is_release);
 /// the live inject path uses. Returns the event count (≤ max). A
 /// null/short arg yields 0, and so does a rollover `curr`
 /// (`HidKeyboardReportIsRollover`): its modifier byte and key slots
-/// are not trusted.
-u32 HidKeyboardDiffEvents(const u8 prev[8], const u8 curr[8], KeyEvent* out, u32 max);
+/// are not trusted. `held` as in HidKeyboardKeyEvent.
+u32 HidKeyboardDiffEvents(const u8 prev[8], const u8 curr[8], KeyEvent* out, u32 max, HeldKeys* held = nullptr);
 
 /// Diff `prev`→`curr` and push every resulting KeyEvent through
 /// `KeyboardInjectEvent`. This is the transport-neutral entry the
 /// xHCI HID poll task and the Bluetooth HID path both call.
-void HidKeyboardDiffAndInject(const u8 prev[8], const u8 curr[8]);
+void HidKeyboardDiffAndInject(const u8 prev[8], const u8 curr[8], HeldKeys* held = nullptr);
 
 /// Pure: true when `report` is the keyboard's phantom state: one or more
 /// key slots hold 0x01 (ErrorRollOver, HID 1.11 Appendix B.1), which a boot
@@ -92,9 +99,9 @@ bool HidKeyboardReportIsRollover(const u8 report[8]);
 /// nothing and leaves `prev` as the last trusted report, so the keys held
 /// across the phantom state are neither released nor pressed twice; a key
 /// that really was released meanwhile is released by the next trusted
-/// report. `prev` is caller-owned per-device state; one caller per device
+/// report. `prev` and `held` are caller-owned per-device state; one caller per device
 /// at a time (the device's poll task).
-void HidKeyboardBootReportStep(u8 prev[8], const u8 curr[8]);
+void HidKeyboardBootReportStep(u8 prev[8], const u8 curr[8], HeldKeys* held = nullptr);
 
 /// Boot-time self-test. Drives canned report transitions through
 /// `HidKeyboardDiffEvents` and KASSERTs the decoded KeyEvents
