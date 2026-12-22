@@ -585,8 +585,9 @@ void TestLiteralForms()
     ExpectParseError("3in [];", __LINE__);
 }
 
-// A fractional literal is one correctly rounded division: `.5` used to read
-// back as 0.499999 because a quotient below 1 lost its last bit.
+// A literal with up to nine fraction digits and no exponent is one correctly
+// rounded division: `.5` used to read back as 0.499999 because a quotient below 1
+// lost its last bit. Each step of an exponent rounds again.
 void TestDecimals()
 {
     CHECK_JS(".5+','+0.5+','+0.1+','+0.25+','+(1/10)+','+(5/8)+','+1.5e-1;", "0.5,0.5,0.1,0.25,0.1,0.625,0.15");

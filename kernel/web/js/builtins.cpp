@@ -618,6 +618,38 @@ static Result<JsValue> BoundFnName(Interp& I, const JsFunction* fn)
     return JsValue::Str(js);
 }
 
+// Statics of the native constructors that keep none in `props` (Array, Date,
+// Symbol); undefined when `fn` has no such static.
+static JsValue NativeCtorStatic(Interp& I, const JsFunction* fn, const char* key, u32 keyLen)
+{
+    if (fn->nativeId == kArrCtor)
+    {
+        if (NameEq(key, keyLen, "from"))
+            return NativeFnVal(I, kExtArrFrom, "from");
+        if (NameEq(key, keyLen, "of"))
+            return NativeFnVal(I, kExtArrOf, "of");
+        if (NameEq(key, keyLen, "isArray"))
+            return NativeFnVal(I, kArrIsArray, "isArray");
+    }
+    if (fn->nativeId == kDateCtor)
+    {
+        if (NameEq(key, keyLen, "now"))
+            return NativeFnVal(I, kDateNow, "now");
+        if (NameEq(key, keyLen, "parse"))
+            return NativeFnVal(I, kDateParse, "parse");
+        if (NameEq(key, keyLen, "UTC"))
+            return NativeFnVal(I, kDateUTC, "UTC");
+    }
+    if (fn->nativeId == kSymbolCtor)
+    {
+        if (NameEq(key, keyLen, "iterator"))
+            return I.symIterator ? JsValue::Sym(I.symIterator) : JsValue::Undefined();
+        if (NameEq(key, keyLen, "toPrimitive"))
+            return I.symToPrimitive ? JsValue::Sym(I.symToPrimitive) : JsValue::Undefined();
+    }
+    return JsValue::Undefined();
+}
+
 Result<JsValue> GetMemberImpl(Interp& I, const JsValue& obj, const char* key, u32 keyLen)
 {
     if (obj.type == JsType::Null)
@@ -762,36 +794,13 @@ Result<JsValue> GetMemberImpl(Interp& I, const JsValue& obj, const char* key, u3
             return NativeFnVal(I, kExtFnToString, "toString");
         if (NameEq(key, keyLen, "hasOwnProperty"))
             return NativeFnVal(I, kObjHasOwnProperty, "hasOwnProperty");
-        if (fn->nativeId == kArrCtor)
-        {
-            if (NameEq(key, keyLen, "from"))
-                return NativeFnVal(I, kExtArrFrom, "from");
-            if (NameEq(key, keyLen, "of"))
-                return NativeFnVal(I, kExtArrOf, "of");
-        }
-        if (fn->nativeId == kSymbolCtor && NameEq(key, keyLen, "iterator"))
-            return I.symIterator ? JsValue::Sym(I.symIterator) : JsValue::Undefined();
-        // Statics on native constructor functions (Date.*, Array.*, Symbol.*).
-        if (obj.as.fn && obj.as.fn->nativeId == kDateCtor)
-        {
-            if (NameEq(key, keyLen, "now"))
-                return NativeFnVal(I, kDateNow, "now");
-            if (NameEq(key, keyLen, "parse"))
-                return NativeFnVal(I, kDateParse, "parse");
-            if (NameEq(key, keyLen, "UTC"))
-                return NativeFnVal(I, kDateUTC, "UTC");
-        }
-        if (obj.as.fn && obj.as.fn->nativeId == kArrCtor)
-        {
-            if (NameEq(key, keyLen, "isArray"))
-                return NativeFnVal(I, kArrIsArray, "isArray");
-        }
-        if (obj.as.fn && obj.as.fn->nativeId == kSymbolCtor)
-        {
-            if (NameEq(key, keyLen, "toPrimitive"))
-                return I.symToPrimitive ? JsValue::Sym(I.symToPrimitive) : JsValue::Undefined();
-        }
-        return JsValue::Undefined();
+        if (NameEq(key, keyLen, "valueOf"))
+            return NativeFnVal(I, kObjValueOf, "valueOf");
+        if (NameEq(key, keyLen, "isPrototypeOf"))
+            return NativeFnVal(I, kExtObjIsProtoOf, "isPrototypeOf");
+        if (NameEq(key, keyLen, "propertyIsEnumerable"))
+            return NativeFnVal(I, kExtObjPropIsEnum, "propertyIsEnumerable");
+        return NativeCtorStatic(I, fn, key, keyLen);
     }
     if (obj.type == JsType::Object)
     {
@@ -2660,6 +2669,12 @@ static Result<JsValue> ArrSlice(Interp& I, const JsValue& recv, const JsValue* a
     return JsValue::Obj(out);
 }
 
+// ECMA-262 IsArray: `arguments` uses array storage but is not an Array.
+static bool IsArrayVal(const JsValue& v)
+{
+    return v.type == JsType::Object && v.as.obj && v.as.obj->isArray && !v.as.obj->isArguments;
+}
+
 static Result<JsValue> ArrConcat(Interp& I, const JsValue& recv, const JsValue* args, u32 argc)
 {
     JsObject* arr = recv.as.obj;
@@ -2671,7 +2686,7 @@ static Result<JsValue> ArrConcat(Interp& I, const JsValue& recv, const JsValue* 
             return Err{ErrorCode::OutOfMemory};
     for (u32 i = 0; i < argc; ++i)
     {
-        if (args[i].type == JsType::Object && args[i].as.obj && args[i].as.obj->isArray && !args[i].as.obj->isArguments)
+        if (IsArrayVal(args[i]))
         {
             JsObject* sub = args[i].as.obj;
             for (u32 j = 0; j < sub->length; ++j)
@@ -2871,7 +2886,7 @@ static Result<void> FlattenIntoArray(Interp& I, JsObject* out, const JsObject* s
             return Err{ErrorCode::Timeout};
         }
         const JsValue& elem = src->elems[i];
-        if (depth > 0 && elem.type == JsType::Object && elem.as.obj && elem.as.obj->isArray)
+        if (depth > 0 && IsArrayVal(elem))
         {
             JS_TRY(FlattenIntoArray(I, out, elem.as.obj, depth - 1u, recDepth + 1u));
         }
@@ -2933,7 +2948,7 @@ static Result<JsValue> ArrFlatMap(Interp& I, const JsValue& recv, const JsValue*
         if (!r)
             return r;
         JsValue rv = r.value();
-        if (rv.type == JsType::Object && rv.as.obj && rv.as.obj->isArray)
+        if (IsArrayVal(rv))
         {
             const JsObject* sub = rv.as.obj;
             for (u32 j = 0; j < sub->length; ++j)
@@ -3218,41 +3233,6 @@ static Result<JsValue> ObjFromEntries(Interp& I, const JsValue* args, u32 argc)
         }
     }
     return JsValue::Obj(out);
-}
-
-static Result<JsValue> ObjHasOwn(Interp& I, const JsValue* args, u32 argc)
-{
-    JsValue target = ArgOr(args, argc, 0);
-    if (target.type == JsType::Null || target.type == JsType::Undefined)
-        return ThrowTypeError(I, "Cannot convert undefined or null to object");
-    JsValue keyArg = ArgOr(args, argc, 1);
-    if (keyArg.type == JsType::Symbol && keyArg.as.sym)
-    {
-        if (target.type == JsType::Object && target.as.obj)
-            return JsValue::Bool(ObjHasSym(target.as.obj, keyArg.as.sym->id));
-        return JsValue::Bool(false);
-    }
-    JS_TRY_ASSIGN(JsString * ks, ToJsStringResult(I, keyArg));
-    if (target.type == JsType::String && target.as.str)
-    {
-        if (NameEq(ks->data, ks->len, "length"))
-            return JsValue::Bool(true);
-        u32 uIdx = 0;
-        if (ParseCanonicalIndex(ks->data, ks->len, uIdx) && uIdx < target.as.str->len)
-            return JsValue::Bool(true);
-        return JsValue::Bool(false);
-    }
-    if (target.type != JsType::Object || !target.as.obj)
-        return JsValue::Bool(false);
-    if (target.as.obj->isArray)
-    {
-        if (NameEq(ks->data, ks->len, "length"))
-            return JsValue::Bool(true);
-        u32 uIdx = 0;
-        if (ParseCanonicalIndex(ks->data, ks->len, uIdx) && uIdx < target.as.obj->length)
-            return JsValue::Bool(true);
-    }
-    return JsValue::Bool(ObjHas(target.as.obj, ks->data, ks->len));
 }
 
 static Result<JsValue> ObjIs(const JsValue* args, u32 argc)
@@ -3651,6 +3631,13 @@ static Result<JsObject*> JsonOwnKeys(Interp& I, const JsObject* o)
     JsObject* keys = ObjNew(I.arena, true);
     if (!keys)
         return Err{ErrorCode::OutOfMemory};
+    char ibuf[12];
+    for (u32 i = 0; o->isArray && i < o->length; ++i) // `arguments`
+    {
+        JsString* ks = MakeString(I.arena, ibuf, U32Dec(i, ibuf));
+        if (!ks || !ArrPush(keys, I.arena, JsValue::Str(ks)))
+            return Err{ErrorCode::OutOfMemory};
+    }
     for (const PropChunk* ch = o->head; ch; ch = ch->next)
         for (u32 i = 0; i < PropChunk::kSlots; ++i)
         {
@@ -3687,7 +3674,7 @@ static Result<void> JsonSerializeObject(JsonCtx& c, const JsValue& v)
     c.stack[c.depth++] = o;
     const u32 level = c.depth;
     char ibuf[12];
-    if (o->isArray)
+    if (IsArrayVal(v))
     {
         c.sink.Put('[');
         // Re-read the length each step: a toJSON / replacer may mutate it.
@@ -5241,7 +5228,7 @@ static Result<JsValue> JsonStringify(Interp& I, const JsValue* args, u32 argc)
     const JsValue replacer = ArgOr(args, argc, 1);
     if (replacer.IsCallable())
         c.replacerFn = replacer.as.fn;
-    else if (replacer.type == JsType::Object && replacer.as.obj && replacer.as.obj->isArray)
+    else if (IsArrayVal(replacer))
     {
         JS_TRY_ASSIGN(JsObject * keys, JsonAllowList(I, replacer.as.obj));
         c.allowKeys = keys;
@@ -5361,6 +5348,41 @@ static Result<JsValue> ReadSlot(Interp& I, const Prop& pr, const JsValue& recv)
 static bool IsHiddenKey(const Prop& pr)
 {
     return pr.key && pr.keyLen > 0 && pr.key[0] == '%';
+}
+
+// Own-property test behind Object.hasOwn and hasOwnProperty.
+static Result<JsValue> HasOwn(Interp& I, const JsValue& target, const JsValue& keyArg)
+{
+    if (target.type == JsType::Null || target.type == JsType::Undefined)
+        return ThrowTypeError(I, "Cannot convert undefined or null to object");
+    JsFunction* fn = target.type == JsType::Function ? target.as.fn : nullptr;
+    const JsObject* o = target.type == JsType::Object ? target.as.obj : (fn ? fn->props : nullptr);
+    if (keyArg.type == JsType::Symbol && keyArg.as.sym)
+        return JsValue::Bool(ObjHasSym(o, keyArg.as.sym->id));
+    JS_TRY_ASSIGN(JsString * ks, ToJsStringResult(I, keyArg));
+    const Prop* pr = o ? ObjFindOwn(o, ks->data, ks->len) : nullptr;
+    if (pr && !IsHiddenKey(*pr))
+        return JsValue::Bool(true);
+    if (fn)
+    {
+        // These are own properties too, but not stored in `props`.
+        if (NameEq(ks->data, ks->len, "name") || NameEq(ks->data, ks->len, "length"))
+            return JsValue::Bool(true);
+        if (NameEq(ks->data, ks->len, "prototype"))
+            return JsValue::Bool(FunctionPrototypeObject(I, fn) != nullptr);
+        return JsValue::Bool(NativeCtorStatic(I, fn, ks->data, ks->len).type != JsType::Undefined);
+    }
+    // Strings, arrays and `arguments` have indices and a length.
+    u32 len = 0;
+    if (target.type == JsType::String && target.as.str)
+        len = JsStrUnitLen(target.as.str);
+    else if (o && o->isArray)
+        len = o->length;
+    else
+        return JsValue::Bool(false);
+    u32 idx = 0;
+    return JsValue::Bool(NameEq(ks->data, ks->len, "length") ||
+                         (ParseCanonicalIndex(ks->data, ks->len, idx) && idx < len));
 }
 
 static bool ArrHasSym(const JsObject* arr, u32 symId)
@@ -6306,13 +6328,16 @@ static Result<JsValue> ObjectApi(Interp& I, u16 id, const JsValue& recv, const J
     }
     case kExtObjIsProtoOf:
     {
-        if (recv.type != JsType::Object || a0.type != JsType::Object || !a0.as.obj)
+        const JsObject* p = PropsOf(I, recv);
+        const JsObject* o = PropsOf(I, a0);
+        if (!p || !o)
             return JsValue::Bool(false);
-        for (const JsObject* c = a0.as.obj->proto; c; c = c->proto)
-            if (c == recv.as.obj)
+        for (const JsObject* c = o->proto; c; c = c->proto)
+            if (c == p)
                 return JsValue::Bool(true);
-        return JsValue::Bool(recv.as.obj == I.objectProto && !a0.as.obj->proto && !a0.as.obj->nullProto &&
-                             a0.as.obj != I.objectProto);
+        // Functions and objects without a prototype link inherit Object.prototype.
+        return JsValue::Bool(p == I.objectProto && o != p &&
+                             (a0.type == JsType::Function || (!o->proto && !o->nullProto)));
     }
     case kExtObjPropIsEnum:
     {
@@ -6653,6 +6678,9 @@ static Result<JsValue> MathHypot(Interp& I, const JsValue* args, u32 argc)
     bool exact = true;
     Sf32 largest = Sf32Zero();
     bool nan = false;
+    Sf32* mags = I.arena.NewArray<Sf32>(argc); // each argument is converted once
+    if (argc != 0 && !mags)
+        return Err{ErrorCode::OutOfMemory};
     for (u32 i = 0; i < argc; ++i)
     {
         JS_TRY_ASSIGN(const JsValue v, ToNumber(I, args[i]));
@@ -6661,6 +6689,7 @@ static Result<JsValue> MathHypot(Interp& I, const JsValue* args, u32 argc)
         if (exact)
             sum += static_cast<u64>(n * n);
         const Sf32 mag = Sf32Abs(NumberToSf32(v));
+        mags[i] = mag;
         if (Sf32IsInf(mag))
             return JsValue::Float(mag); // even beside a NaN
         nan = nan || Sf32IsNaN(mag);
@@ -6681,8 +6710,7 @@ static Result<JsValue> MathHypot(Interp& I, const JsValue* args, u32 argc)
     Sf32 total = Sf32Zero();
     for (u32 i = 0; i < argc; ++i)
     {
-        JS_TRY_ASSIGN(const JsValue v, ToNumber(I, args[i]));
-        const Sf32 q = Sf32Div(NumberToSf32(v), largest);
+        const Sf32 q = Sf32Div(mags[i], largest);
         total = Sf32Add(total, Sf32Mul(q, q));
     }
     return JsValue::Float(Sf32Mul(largest, Sf32Sqrt(total)));
@@ -7526,8 +7554,7 @@ Result<JsValue> CallNative(Interp& I, u16 id, const JsValue& recv, const JsValue
     case kArrIsArray:
     {
         JsValue arg = ArgOr(args, argc, 0);
-        return JsValue::Bool(arg.type == JsType::Object && arg.as.obj != nullptr && arg.as.obj->isArray &&
-                             !arg.as.obj->isArguments);
+        return JsValue::Bool(IsArrayVal(arg));
     }
     case kArrCtor:
     {
@@ -7672,25 +7699,11 @@ Result<JsValue> CallNative(Interp& I, u16 id, const JsValue& recv, const JsValue
         // ToPrimitive falls on to toString.
         return recv;
     case kObjHasOwnProperty:
-    {
-        if (recv.type != JsType::Object || !recv.as.obj)
-            return JsValue::Bool(false);
-        JsValue keyArg = ArgOr(args, argc, 0);
-        if (keyArg.type == JsType::Symbol && keyArg.as.sym)
-            return JsValue::Bool(ObjHasSym(recv.as.obj, keyArg.as.sym->id));
-        JS_TRY_ASSIGN(JsString * ks, ToJsStringResult(I, keyArg));
-        if (recv.as.obj->isArray)
-        {
-            u32 uIdx = 0;
-            if (ParseCanonicalIndex(ks->data, ks->len, uIdx) && uIdx < recv.as.obj->length)
-                return JsValue::Bool(true);
-        }
-        return JsValue::Bool(ObjHas(recv.as.obj, ks->data, ks->len));
-    }
+        return HasOwn(I, recv, ArgOr(args, argc, 0));
     case kExtObjFromEntries:
         return ObjFromEntries(I, args, argc);
     case kExtObjHasOwn:
-        return ObjHasOwn(I, args, argc);
+        return HasOwn(I, ArgOr(args, argc, 0), ArgOr(args, argc, 1));
     case kExtObjIs:
         return ObjIs(args, argc);
 
@@ -7828,7 +7841,7 @@ Result<JsValue> CallNative(Interp& I, u16 id, const JsValue& recv, const JsValue
         return Es6Native(I, id, recv, args, argc);
 
     default:
-        if (id >= kExtIterToArray && id <= kExtFnToString && id != kExtStrFromCodePoint && id != kExtStrCodePointAt &&
+        if (id >= kExtIterToArray && id <= kExtUriErrorCtor && id != kExtStrFromCodePoint && id != kExtStrCodePointAt &&
             id != kExtStrSubstr)
             return Es6Native(I, id, recv, args, argc);
         return Err{ErrorCode::Unsupported};

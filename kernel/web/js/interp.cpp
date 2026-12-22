@@ -396,6 +396,8 @@ Result<Env*> BindCallEnv(Interp& I, JsFunction* fn, u32 argc, GetArg getArg, con
         // First, so that a parameter of the same name replaces it.
         // GAP: not linked to the parameters: writing `arguments[0]` leaves the
         // first parameter alone, as in strict mode.
+        // GAP: `length` follows the elements as in an Array: writing past the end
+        // of `arguments` raises it.
         JsObject* list = ObjNew(I.arena, true);
         if (!list)
             return Err{ErrorCode::OutOfMemory};
