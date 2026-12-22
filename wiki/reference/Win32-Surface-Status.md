@@ -4120,8 +4120,8 @@ above and are deliberately absent from this list.
 ### Audio / video
 
 - **Audio output and capture** — PCM reaches the HDA streams
-  (`SYS_AUDIO_WRITE` / `SYS_AUDIO_READ`). GAP: no `waveOut`
-  completion callbacks; `PlaySoundW` is silent.
+  (`SYS_AUDIO_WRITE` / `SYS_AUDIO_READ`); `waveOut` and its
+  callbacks are under winmm.dll above. GAP: `PlaySoundW` is silent.
 - **MIDI** — STUB.
 - **Webcam / WIA / MediaCapture** — STUB.
 - **Hardware video decode** (DXVA2 / D3D11 video) — STUB.
