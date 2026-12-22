@@ -1251,7 +1251,6 @@ void ReapRetiredBuffersLocked()
         return;
     const bool free_frames = g_state.buffers_dma_released;
     const u64 retired_token = g_state.device_token;
-    gate_detail::Store(g_state.buffers_pending_reclaim, 0u);
     g_state.buffers_dma_released = false;
     if (g_state.diag_slot_valid)
     {
@@ -1259,6 +1258,8 @@ void ReapRetiredBuffersLocked()
         g_state.diag_slot_valid = false;
     }
     ForgetDmaBuffers(free_frames, retired_token);
+    // After the quarantine entry: BtusbDetachDevice looks at both without the lock.
+    gate_detail::Store(g_state.buffers_pending_reclaim, 0u);
     g_state.slot_id = 0;
     g_state.device_token = 0;
 }
@@ -2210,6 +2211,7 @@ bool ProbeLocked(u64 only_token)
         // The adapter was reset under the binding without a detach
         // callback (xHCI shutdown / restart): retire it, quarantining the
         // buffers since the halted controller's release is unknown.
+        gate_detail::Store(g_bringup_token, token); // a detach of it waits for the quarantine entry
         const UsbClassGateDrain drain = UsbClassGateCloseAndDrain(g_gate, token);
         if (drain != UsbClassGateDrain::NotBound)
         {
@@ -2217,6 +2219,7 @@ bool ProbeLocked(u64 only_token)
             duetos::net::bluetooth::BtHostDetach(kBtusbHciTransport);
             ReapRetiredBuffersLocked();
         }
+        gate_detail::Store(g_bringup_token, 0u);
     }
     // A worker left inside by a timed-out drain must leave before a new
     // binding overwrites the state it may still read.
@@ -2304,6 +2307,7 @@ bool BtusbDetachDevice(u64 device_token, bool dma_released)
     // Realtek firmware download during BringUp never stalls non-BT hotplug.
     if (gate_detail::Load(g_bringup_token) != device_token &&
         (!UsbClassGateIsOpen(g_gate) || UsbClassGateToken(g_gate) != device_token) &&
+        gate_detail::Load(g_bringup_token) != device_token && // set before a retirement closes the gate
         gate_detail::Load(g_state.buffers_pending_reclaim) == 0u && !HasQuarantinedTokenLockFree(device_token))
         return false;
 
