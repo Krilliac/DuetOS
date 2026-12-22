@@ -19,12 +19,17 @@
 
 #include "host_test_helper.h"
 
+#include "arch/x86_64/traps.h"
+#include "cpu/critical.h"
+#include "cpu/percpu.h"
 #include "fs/tmpfs.h"
 #include "log/klog.h"
 #include "mm/frame_allocator.h"
 #include "mm/kheap.h"
 #include "mm/page.h"
 #include "proc/process.h"
+#include "sched/sched.h"
+#include "sched/task_irq_window.h"
 #include "sync/spinlock.h"
 
 #include <cstdio>
@@ -146,13 +151,75 @@ void* PhysToVirt(PhysAddr phys)
 } // namespace duetos::mm
 
 // ---- serial.cpp SerialWriteN over a fake lock and wire ----------------------
+namespace
+{
+// The state TaskIrqWindow asks about.
+cpu::PerCpu g_cpu{};
+bool g_bsp_installed = true;
+bool g_have_task = true;
+u32 g_critical = 0;
+u64 g_hard_irq = 0;
+u64 g_nmi = 0;
+} // namespace
+
 namespace duetos::cpu
 {
 u32 CurrentCpuIdOrBsp()
 {
     return 0;
 }
+bool BspInstalled()
+{
+    return g_bsp_installed;
+}
+PerCpu* CurrentCpu()
+{
+    return &g_cpu;
+}
+u32 CriticalNesting()
+{
+    return g_critical;
+}
 } // namespace duetos::cpu
+
+namespace duetos::arch
+{
+u64 HardIrqNestDepth()
+{
+    return g_hard_irq;
+}
+u64 NmiIstNestDepth()
+{
+    return g_nmi;
+}
+u64 ReadRflags()
+{
+    return g_if ? 1ULL << 9 : 0;
+}
+void Sti()
+{
+    g_if = true;
+}
+void Cli()
+{
+    g_if = false;
+}
+} // namespace duetos::arch
+
+namespace duetos::sched
+{
+Task* CurrentTask()
+{
+    return g_have_task ? reinterpret_cast<Task*>(&g_cpu) : nullptr;
+}
+namespace
+{
+#include "iow_may_enable.inc"
+} // namespace
+#include "iow_window_open.inc"
+
+#include "iow_window_close.inc"
+} // namespace duetos::sched
 
 namespace duetos::arch
 {
@@ -313,6 +380,55 @@ void TestSysWriteOpensInterruptWindows()
     EXPECT_EQ(arch::g_gaps_if_off, 0);
 }
 
+// The window must stay shut wherever an interrupt could do harm.
+void TestWindowStaysShutWhenUnsafe()
+{
+    const auto opens = []
+    {
+        g_if = false;
+        bool on = false;
+        {
+            const sched::TaskIrqWindow window;
+            on = g_if;
+            {
+                const sched::TaskIrqWindow nested;
+                EXPECT_EQ(g_if, on);
+            }
+            EXPECT_EQ(g_if, on);
+        }
+        EXPECT_FALSE(g_if);
+        return on;
+    };
+    EXPECT_TRUE(opens());
+    g_cpu.held_locks_count = 1;
+    EXPECT_FALSE(opens());
+    g_cpu.held_locks_count = 0;
+    g_critical = 1;
+    EXPECT_FALSE(opens());
+    g_critical = 0;
+    g_hard_irq = 1;
+    EXPECT_FALSE(opens());
+    g_hard_irq = 0;
+    g_nmi = 1;
+    EXPECT_FALSE(opens());
+    g_nmi = 0;
+    g_have_task = false;
+    EXPECT_FALSE(opens());
+    g_have_task = true;
+    g_bsp_installed = false;
+    EXPECT_FALSE(opens());
+    g_bsp_installed = true;
+    EXPECT_TRUE(opens());
+
+    // A caller that already has interrupts on keeps them on.
+    g_if = true;
+    {
+        const sched::TaskIrqWindow window;
+        EXPECT_TRUE(g_if);
+    }
+    EXPECT_TRUE(g_if);
+}
+
 // The same for /tmp: grow, fail half-way, shrink and delete with IF=0 at entry.
 void TestRamVolOpensInterruptWindows()
 {
@@ -430,6 +546,7 @@ void TestRamVolGrowsOutsideTheLock()
 int main()
 {
     TestSerialHoldsAreBounded();
+    TestWindowStaysShutWhenUnsafe();
     TestSysWriteOpensInterruptWindows();
     TestRamVolGrowsOutsideTheLock();
     TestRamVolOpensInterruptWindows();

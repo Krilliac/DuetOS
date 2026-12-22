@@ -44,6 +44,7 @@
 #include "mm/page_cache.h"
 #include "mm/page_ref.h"
 #include "mm/uaccess_bounds.h"
+#include "sched/task_irq_window.h"
 #include "util/string.h"
 
 namespace duetos::mm
@@ -393,53 +394,7 @@ class AddressSpaceMutationGuard
 // unlocked shootdown barrier only when no spinlock, critical section, or
 // hardware IRQ frame is active, and restore incoming IF on scope exit so
 // callers' return stubs (e.g. syscall_entry.S swapgs+iretq) still see IF=0.
-class ScopedTaskIrqEnableForShootdown
-{
-  public:
-    ScopedTaskIrqEnableForShootdown()
-    {
-        const bool was_enabled = (arch::ReadRflags() & kRflagsIf) != 0;
-        if (!was_enabled && CanEnableInterrupts())
-        {
-            arch::Sti();
-            m_enabled_here = true;
-        }
-    }
-
-    ~ScopedTaskIrqEnableForShootdown()
-    {
-        if (m_enabled_here)
-        {
-            arch::Cli();
-        }
-    }
-
-    ScopedTaskIrqEnableForShootdown(const ScopedTaskIrqEnableForShootdown&) = delete;
-    ScopedTaskIrqEnableForShootdown& operator=(const ScopedTaskIrqEnableForShootdown&) = delete;
-
-  private:
-    static constexpr u64 kRflagsIf = 1ULL << 9;
-
-    static bool CanEnableInterrupts()
-    {
-        if (!cpu::BspInstalled() || sched::CurrentTask() == nullptr)
-        {
-            return false;
-        }
-        if (cpu::CriticalNesting() != 0 || arch::HardIrqNestDepth() != 0 || arch::NmiIstNestDepth() != 0)
-        {
-            return false;
-        }
-        const cpu::PerCpu* self = cpu::CurrentCpu();
-        if (self == nullptr || self->held_locks_count != 0)
-        {
-            return false;
-        }
-        return true;
-    }
-
-    bool m_enabled_here = false;
-};
+using ScopedTaskIrqEnableForShootdown = sched::TaskIrqWindow;
 
 // #PF resolution window. The #PF gate always enters with IF=0, and the
 // interrupted context may itself have run with IF=0 (the Linux SYSCALL entry

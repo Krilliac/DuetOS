@@ -6,6 +6,7 @@
 #include "mm/frame_allocator.h"
 #include "mm/kheap.h"
 #include "mm/page.h"
+#include "sched/task_irq_window.h"
 #include "sync/spinlock.h"
 #include "util/string.h"
 
@@ -769,9 +770,11 @@ constexpr u32 kRamIdBuckets = 256;
 constinit RamNode* g_ram_id_index[kRamIdBuckets] = {};
 
 // Frames on their way into or out of RamVol files, so that allocating,
-// zeroing and freeing them never happens with g_ram_lock held (interrupts
-// off). A stack object, declared BEFORE the lock guard: the guard is gone
-// when the destructor frees what is left.
+// zeroing and freeing them never happens with g_ram_lock held. The callers are
+// syscalls, which run with interrupts off throughout, so Refill and the
+// destructor also open a TaskIrqWindow for that work. A stack object, declared
+// BEFORE the lock guard: the guard is gone when the destructor frees what is
+// left.
 //
 // Growing is two-step. RamEnsureFrames charges the shortfall to the quota
 // and fails; the caller drops the lock, calls Refill() and tries again.
@@ -989,6 +992,11 @@ RamNode* RamWalk(const char* path, bool want_parent, const char** leaf, u64* lea
 
 RamFramePool::~RamFramePool()
 {
+    if (m_frames == nullptr && m_charged == 0 && m_dead == mm::kNullFrame)
+    {
+        return;
+    }
+    const sched::TaskIrqWindow irqs_on;
     for (u32 k = 0; k < m_count; ++k)
     {
         mm::FreeFrame(m_frames[k]);
@@ -1016,6 +1024,7 @@ bool RamFramePool::Refill()
     {
         return false;
     }
+    const sched::TaskIrqWindow irqs_on;
     if (m_charged > m_cap)
     {
         auto* grown = static_cast<mm::PhysAddr*>(mm::KMalloc(sizeof(mm::PhysAddr) * m_charged));

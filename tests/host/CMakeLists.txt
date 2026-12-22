@@ -11446,3 +11446,11 @@ host_kernel_function_optional(irq_off_windows arch/x86_64/serial.cpp "u64 Serial
 host_kernel_function(irq_off_windows arch/x86_64/serial.cpp "void SerialWriteN" iow_serial_write_n)
 host_kernel_function_optional(irq_off_windows arch/x86_64/serial.cpp "void SerialWriteFromTask" iow_serial_write_from_task)
 host_kernel_function(irq_off_windows syscall/syscall.cpp "i64 DoWrite" iow_sys_write)
+host_kernel_function(irq_off_windows sched/task_irq_window.cpp "bool TaskMayEnableIrqs" iow_may_enable)
+host_kernel_function(irq_off_windows sched/task_irq_window.cpp "TaskIrqWindow::TaskIrqWindow" iow_window_open)
+host_kernel_function(irq_off_windows sched/task_irq_window.cpp "TaskIrqWindow::~TaskIrqWindow" iow_window_close)
+# The other tests that include tmpfs.cpp do not model IF.
+foreach(ramvol_test ramvol_page_cache_gone_w2h ramvol_vfs_quota_lg shell_tmpfs_w2s w2j_rename_fswatch
+        w3u_bd_fs_metadata)
+    target_sources(test_${ramvol_test} PRIVATE fake_task_irq_window.cpp)
+endforeach()

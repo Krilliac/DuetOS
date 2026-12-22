@@ -267,9 +267,12 @@ Create, write and mode rules:
   hold of it. The lock keeps interrupts off, so frames are never
   allocated, zeroed or freed under it (`RamFramePool`): a growing call
   charges the missing frames to the quota, drops the lock, zeroes them and
-  tries again; dropped frames are freed after the lock is released. What
-  stays under the lock is attaching the frames (one pointer copy) and
-  copying the caller's bytes. Host test: `test_irq_off_windows`.
+  tries again; dropped frames are freed after the lock is released. A
+  syscall runs with interrupts off from entry to return, so that work also
+  sits in a `sched::TaskIrqWindow`, which turns them on when no lock or
+  interrupt frame is active. What stays under the lock is attaching the
+  frames (one pointer copy) and copying the caller's bytes. Host test:
+  `test_irq_off_windows` (it models IF).
 
 ## Capability Surface
 
