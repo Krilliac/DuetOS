@@ -11364,7 +11364,7 @@ target_sources(
 
 # s-lease-unmap: a refused unmap never frees memory.
 # The production io_uring.cpp over a page-table model that refuses leased pages, and the part of execve that drops the
-# old image.
+# old image, in both exec system calls.
 add_host_test(iouring_refused_unmap)
 target_compile_definitions(test_iouring_refused_unmap PRIVATE DUETOS_HOST_TEST=1)
 target_sources(test_iouring_refused_unmap PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/fs/io_uring.cpp")
@@ -11374,4 +11374,11 @@ fuvm_extract_span(
     "    caller->stack = {};"
     "    mm::AddressSpaceClearUserMappings(caller->as);"
     iru_exec_drop_old_image
+)
+fuvm_extract_span(
+    iouring_refused_unmap
+    syscall/syscall.cpp
+    "        caller->stack = {};"
+    "        mm::AddressSpaceClearUserMappings(caller->as);"
+    iru_native_exec_drop_old_image
 )

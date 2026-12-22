@@ -9,6 +9,7 @@
 #include "host_test_helper.h"
 
 #include "arch/x86_64/serial.h"
+#include "arch/x86_64/traps.h"
 #include "core/panic.h"
 #include "fs/io_uring.h"
 #include "log/klog.h"
@@ -50,6 +51,7 @@ struct World
     u32 ring_slot = 0;
     int exec_cleared_with_ptes = -1; // borrowed pages left when exec dropped the owned ones
     bool exec_killed = false;
+    u32 lock_holds = 0;
     core::ProcessLifecycleState lifecycle = core::ProcessLifecycleState::Published;
 };
 World g_w;
@@ -229,6 +231,7 @@ namespace duetos::sync
 {
 IrqFlags SpinLockAcquire(SpinLock&)
 {
+    ++g_w.lock_holds;
     return IrqFlags{0};
 }
 void SpinLockRelease(SpinLock&, IrqFlags) {}
@@ -379,6 +382,53 @@ void TestExecEndsTheProcessWhenARingStays()
     fs::IoUringDetachProcess(Proc()->pid);
     ExpectAllGone(r);
 }
+
+// The same part of the native SYS_EXECVE, which any ABI can call.
+void NativeExecDropsOldImage(core::Process* caller, arch::TrapFrame* frame)
+{
+    [[maybe_unused]] FakeVmTransaction vm_transaction;
+    [[maybe_unused]] u8* buf = nullptr;
+    frame->rax = 0;
+#include "iru_native_exec_drop_old_image.inc"
+}
+
+void TestNativeExecDropsRingMappings()
+{
+    const Ring r = MapRing();
+    fs::IoUringCloseFd(g_w.ring_slot);
+    arch::TrapFrame frame{};
+    NativeExecDropsOldImage(Proc(), &frame);
+    EXPECT_FALSE(g_w.exec_killed);
+    EXPECT_EQ(g_w.exec_cleared_with_ptes, 0);
+    ExpectAllGone(r);
+    fs::IoUringDetachProcess(Proc()->pid); // leaves nothing for the next scenario either way
+}
+
+void TestNativeExecEndsTheProcessWhenARingStays()
+{
+    const Ring r = MapRing();
+    fs::IoUringCloseFd(g_w.ring_slot);
+    g_w.leased.insert(kRingVa);
+    arch::TrapFrame frame{};
+    NativeExecDropsOldImage(Proc(), &frame);
+    EXPECT_TRUE(g_w.exec_killed);
+    EXPECT_EQ(g_w.exec_cleared_with_ptes, -1);
+    EXPECT_EQ(g_w.frees_while_mapped, 0u);
+    g_w.leased.clear();
+    fs::IoUringDetachProcess(Proc()->pid);
+    ExpectAllGone(r);
+}
+
+// Every munmap and every exit pass here, most of them without any ring.
+void TestNoRingCostsOneScan()
+{
+    g_w = World{};
+    EXPECT_EQ(static_cast<i64>(fs::IoUringUnmapRange(Proc(), kRingVa, kPage)), i64{0});
+    EXPECT_TRUE(g_w.lock_holds <= 2); // exited owners, then the caller's rows
+    g_w.lock_holds = 0;
+    fs::IoUringDetachProcess(Proc()->pid);
+    EXPECT_TRUE(g_w.lock_holds <= 2); // the maps, then the rings
+}
 } // namespace
 
 int main()
@@ -389,5 +439,8 @@ int main()
     TestRefusedDetachWaitsForTheAddressSpace();
     TestExecDropsRingMappings();
     TestExecEndsTheProcessWhenARingStays();
+    TestNativeExecDropsRingMappings();
+    TestNativeExecEndsTheProcessWhenARingStays();
+    TestNoRingCostsOneScan();
     return duetos_host_test::finish_main("test_iouring_refused_unmap");
 }
