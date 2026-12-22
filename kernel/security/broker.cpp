@@ -351,6 +351,9 @@ bool DefaultPromptGui(const char* reason, const char* origin, char* out_pw, u32 
     return ok;
 }
 
+// See BrokerPromptActive (broker.h).
+constinit bool g_gui_prompt_active = false;
+
 bool RunPrompt(const char* reason, const char* origin, char* out_pw, u32 cap)
 {
     if (g_prompt_hook != nullptr)
@@ -364,7 +367,20 @@ bool RunPrompt(const char* reason, const char* origin, char* out_pw, u32 cap)
         return RunPromptDeferred(reason, origin, out_pw, cap);
     if (duetos::drivers::video::GetDisplayMode() == duetos::drivers::video::DisplayMode::Tty)
         return DefaultPromptCli(reason, origin, out_pw, cap);
-    return DefaultPromptGui(reason, origin, out_pw, cap);
+    // The panel is painted straight onto the screen. While it is up the desktop
+    // is not composed over it (DesktopCompose asks BrokerPromptActive) and the
+    // pointer has nothing under it.
+    __atomic_store_n(&g_gui_prompt_active, true, __ATOMIC_RELEASE);
+    const bool entered = DefaultPromptGui(reason, origin, out_pw, cap);
+    __atomic_store_n(&g_gui_prompt_active, false, __ATOMIC_RELEASE);
+    // Whatever was held back meanwhile, and the panel itself, are repainted now.
+    using namespace duetos::drivers::video;
+    CompositorLock();
+    CursorHide();
+    DesktopCompose(ThemeCurrent().desktop_bg, nullptr);
+    CursorShow();
+    CompositorUnlock();
+    return entered;
 }
 
 void ZeroBuf(char* buf, u32 n)
@@ -491,6 +507,11 @@ void ArmPromptCooldown(u64 pid, u64 now_ns)
 void BrokerSetKbdReaderTid(u64 tid)
 {
     __atomic_store_n(&g_kbd_reader_tid, tid, __ATOMIC_RELEASE);
+}
+
+bool BrokerPromptActive()
+{
+    return __atomic_load_n(&g_gui_prompt_active, __ATOMIC_ACQUIRE);
 }
 
 bool BrokerKbdReaderPumpDeferred()

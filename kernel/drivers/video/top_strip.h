@@ -439,6 +439,9 @@ struct TopStripDropdownLayout
 // ---------------------------------------------------------------------------
 
 void TopStripRedraw();
+/// The open global menu's drop-down. Painted after the taskbar: it is a menu,
+/// and lies over whatever it covers.
+void TopStripMenuRedraw();
 bool TopStripIsVisible();
 u32 TopStripEffectiveHeight();
 void TopStripUpdateTelemetry(const TopStripTelemetry& telemetry);

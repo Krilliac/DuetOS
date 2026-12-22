@@ -5,6 +5,7 @@
 #include "drivers/video/cursor.h"
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/notify.h"
+#include "drivers/video/overlay_order.h"
 #include "drivers/video/shadow.h"
 #include "drivers/video/theme.h"
 
@@ -283,7 +284,7 @@ void CalendarRedraw()
 
     u32 cur_x = 0u;
     u32 cur_y = 0u;
-    CursorPosition(&cur_x, &cur_y);
+    OverlayCursorFor(OverlaySurface::Calendar, &cur_x, &cur_y);
 
     // Drop shadow first so the popup reads as raised — atlas-based
     // 9-slice shadow when tactility is effective, fallback to the
@@ -308,11 +309,12 @@ void CalendarRedraw()
     const u32 hdr_w = kPanelW - kMargin * 2;
     u32 body_bg_for_text = g_body_rgb;
     u32 header_bg_for_text = g_header_rgb;
-    u32 header_ink = g_ink_rgb;
+    // By contrast: the header is the theme's accent, yellow on High Contrast.
+    u32 header_ink = OverlayContrastInk(g_header_rgb);
     u32 day_ink = g_ink_rgb;
     u32 weekday_ink = kDimRgb;
     u32 today_bg = kTodayRgb;
-    u32 today_ink = g_ink_rgb;
+    u32 today_ink = OverlayContrastInk(kTodayRgb);
 
     if (pal.aurora_glass)
     {

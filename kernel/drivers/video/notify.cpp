@@ -10,6 +10,7 @@
 #include "drivers/video/sound_cue.h"
 #include "drivers/video/taskbar.h"
 #include "drivers/video/theme.h"
+#include "sched/sched.h"
 
 namespace duetos::drivers::video
 {
@@ -26,6 +27,16 @@ struct ToastState
 };
 
 constinit ToastState g_toast = {};
+
+// Where the last NotifyRedraw painted the toast; w == 0 while none is up.
+struct ToastBox
+{
+    u32 x, y, w, h;
+};
+constinit ToastBox g_toast_box = {};
+
+// See NotifyMuteTask. 0 = nobody.
+constinit u64 g_muted_task = 0;
 
 // History ring. Front-loaded: index 0 is the most recent
 // displayed toast, index `count - 1` is the oldest. Pushed on
@@ -88,11 +99,12 @@ bool HistoryPush(const char* text, u32 len, NotifyKind kind)
     return true;
 }
 
-// RGB swatches for each severity. The three fixed ones are dark;
-// the text ink is picked against the fill actually used (see
-// NotifyRedraw), not taken from the theme. Picked to match the "panel + 1px dark border" chrome the live toast
-// uses. Info falls through to the theme's accent so each
-// theme's palette still drives the neutral case.
+// RGB swatches for each severity, picked to match the "panel +
+// 1px dark border" chrome of the live toast. The three fixed ones
+// are dark; Info falls through to the theme's accent, so each
+// theme's palette still drives the neutral case. The text ink is
+// picked against the fill actually used (see NotifyRedraw), not
+// taken from the theme.
 u32 KindPanelRgb(NotifyKind kind, u32 theme_accent)
 {
     switch (kind)
@@ -277,8 +289,18 @@ void NotifyShowKind(const char* text, NotifyKind kind)
     NotifyShowKindFor(text, kind, kNotifyDefaultTtlTicks);
 }
 
+void NotifyMuteTask(u64 task_id)
+{
+    __atomic_store_n(&g_muted_task, task_id, __ATOMIC_RELEASE);
+}
+
 void NotifyShowKindFor(const char* text, NotifyKind kind, u32 ttl_ticks)
 {
+    const u64 muted = __atomic_load_n(&g_muted_task, __ATOMIC_ACQUIRE);
+    if (muted != 0 && muted == duetos::sched::CurrentTaskId())
+    {
+        return;
+    }
     if (text == nullptr || text[0] == '\0' || ttl_ticks == 0)
     {
         const bool was_active = (g_toast.ttl > 0 && g_toast.len > 0);
@@ -365,24 +387,6 @@ void NotifyHistoryClear()
     g_history_count = 0;
 }
 
-void NotifyHistoryDropNewest(u32 count)
-{
-    if (count > g_history_count)
-        count = g_history_count;
-    if (count == 0)
-        return;
-    // Index 0 is the newest: close the gap, then empty the vacated tail.
-    for (u32 i = count; i < g_history_count; ++i)
-        g_history[i - count] = g_history[i];
-    for (u32 i = g_history_count - count; i < g_history_count; ++i)
-    {
-        g_history[i].text[0] = '\0';
-        g_history[i].len = 0;
-        g_history[i].kind = NotifyKind::Info;
-    }
-    g_history_count -= count;
-}
-
 void NotifyScrubAll()
 {
     // Volatile byte stores over every slot and the live toast: the text of a
@@ -408,8 +412,24 @@ bool NotifyIsActive()
     return g_toast.ttl > 0 && g_toast.len > 0;
 }
 
+bool NotifyContains(u32 x, u32 y)
+{
+    return x >= g_toast_box.x && x - g_toast_box.x < g_toast_box.w && y >= g_toast_box.y &&
+           y - g_toast_box.y < g_toast_box.h;
+}
+
+void NotifyDismiss()
+{
+    g_toast.ttl = 0;
+    g_toast.len = 0;
+    g_toast.text[0] = '\0';
+    g_toast_box = {};
+    FramebufferDropSnapshot();
+}
+
 void NotifyRedraw()
 {
+    g_toast_box = {};
     if (g_toast.ttl == 0 || g_toast.len == 0)
     {
         return;
@@ -440,6 +460,7 @@ void NotifyRedraw()
             return;
         }
 
+        g_toast_box = {layout.box_x, layout.box_y, layout.box_w, layout.box_h};
         const u32 stripe_rgb = NotifyCategoryAccentRgb(g_toast.kind, pal);
         const u32 max_r = ((layout.box_w < layout.box_h) ? layout.box_w : layout.box_h) / 2u;
         const u32 radius = (pal.corner_radius > 10u ? 10u : pal.corner_radius);
@@ -492,6 +513,7 @@ void NotifyRedraw()
         const u32 box_x = fb.width - box_w - margin;
         const u32 baseline = (fb.height > tb_h) ? fb.height - tb_h : 0;
         const u32 box_y = (baseline > box_h + margin) ? baseline - box_h - margin : 0;
+        g_toast_box = {box_x, box_y, box_w, box_h};
 
         // Background panel: severity-driven (Info uses theme accent;
         // Warning / Error / Success use fixed swatches that read as

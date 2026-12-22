@@ -17,6 +17,7 @@
 #include "drivers/video/duet_start_menu.h"
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/menu.h"
+#include "drivers/video/overlay_order.h"
 #include "drivers/video/quick_launcher.h"
 #include "drivers/video/shadow.h"
 #include "drivers/video/shell_icons.h"
@@ -732,7 +733,7 @@ void DrawAeroHoverPreviewCard(WindowHandle h, const AeroHoverPreviewLayout& lay,
     // Close (`x`) button.
     u32 cx = 0u;
     u32 cy = 0u;
-    CursorPosition(&cx, &cy);
+    OverlayCursorFor(OverlaySurface::TaskbarPreview, &cx, &cy);
     const bool close_hov = lay.close_btn.Contains(cx, cy);
     if (close_hov)
     {
@@ -849,7 +850,7 @@ void DrawAeroTaskbar()
 
     u32 cur_x = 0u;
     u32 cur_y = 0u;
-    CursorPosition(&cur_x, &cur_y);
+    OverlayCursorFor(OverlaySurface::TaskbarPreview, &cur_x, &cur_y);
 
     // 1. Concept D 36px Circular Start Orb.
     const bool orb_hovered = lay.orb.Contains(cur_x, cur_y);
@@ -1410,7 +1411,7 @@ void TaskbarRedraw()
 
     u32 start_cursor_x = 0;
     u32 start_cursor_y = 0;
-    CursorPosition(&start_cursor_x, &start_cursor_y);
+    OverlayCursorFor(OverlaySurface::Taskbar, &start_cursor_x, &start_cursor_y);
     const bool start_hovered = start_rect.Contains(start_cursor_x, start_cursor_y);
     const bool start_menu_open = DuetStartMenuIsOpen();
     const bool is_duet_family = IsDuetFamily(ThemeCurrentId());
@@ -1513,7 +1514,7 @@ void TaskbarRedraw()
         const bool launcher_open = QuickLauncherIsOpen();
         u32 scx = 0;
         u32 scy = 0;
-        CursorPosition(&scx, &scy);
+        OverlayCursorFor(OverlaySurface::Taskbar, &scx, &scy);
         const bool search_hovered = RectContains(scx, scy, sx, sy, kSearchW, sh);
 
         const u32 well_argb = launcher_open
@@ -1603,7 +1604,7 @@ void TaskbarRedraw()
     WindowHandle roster[kMaxTabs] = {};
     u32 tab_cursor_x = 0;
     u32 tab_cursor_y = 0;
-    CursorPosition(&tab_cursor_x, &tab_cursor_y);
+    OverlayCursorFor(OverlaySurface::Taskbar, &tab_cursor_x, &tab_cursor_y);
     const u32 peer_rgb = (ThemeCurrent().accent_peer != 0U) ? ThemeCurrent().accent_peer : 0x00FFC046U;
 
     const u32 count = BuildButtonRoster(roster, kMaxTabs);

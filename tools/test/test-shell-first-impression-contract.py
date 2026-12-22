@@ -207,48 +207,31 @@ def main() -> int:
     widget = code("kernel/drivers/video/widget.cpp")
     shell_display = code("kernel/shell/shell_display.cpp")
 
-    # One predicate answers "is a shell overlay up?", and it knows both
-    # start menus. The readers that must stand down under an overlay ask
-    # it instead of naming overlays one by one (the Duet start menu was
-    # missing from two such lists: tooltips painted over it, and pointer
-    # motion reached the PE window hidden under it).
-    overlay = function_body(widget, "bool ShellOverlayIsOpen(")
-    need(overlay is not None, "widget.cpp: no ShellOverlayIsOpen()")
-    for probe in ("MenuIsOpen()", "QuickLauncherIsOpen()", "AltTabHudIsOpen()", "DuetStartMenuIsOpen()", "AeroStartMenuIsOpen()"):
-        need(probe in (overlay or ""), f"widget.cpp: ShellOverlayIsOpen does not ask {probe}")
-    for sig in ("void WidgetTooltipTrack(", "void WidgetTooltipRender("):
-        need("ShellOverlayIsOpen()" in (function_body(widget, sig) or ""), f"widget.cpp: {sig[5:-1]} does not stand down under a shell overlay")
-    pe_guard = re.search(r"if \(([^{};]*)\)\s*\{\s*const auto captured = duetos::drivers::video::WindowGetCapture\(\);", boot)
-    need(pe_guard is not None, "boot_tasks.cpp: the PE mouse-routing guard was not found (check ran on nothing)")
-    # Both gates ask the one rule (overlay_order.h): a shell overlay is open,
-    # or the console or the on-screen keyboard covers the point; and neither
-    # takes a press the shell took. Behaviour: tests/host/test_overlay_input_order.cpp.
-    order_h = code("kernel/drivers/video/overlay_order.h")
-    hides = function_body(order_h, "inline bool OverlayHidesPointAt(") or ""
-    need("ShellOverlayIsOpen()" in hides, "overlay_order.h: OverlayHidesPointAt does not ask ShellOverlayIsOpen()")
-    if pe_guard is not None:
-        # The gate asks per button (left_reaches_below / right_reaches_below);
-        # each of those is "not a press the shell took, and not at a point an
-        # overlay hides unless the window holds that button".
-        need(
-            "(left_reaches_below || right_reaches_below)" in pe_guard.group(1)
-            and "const bool below_hidden = duetos::drivers::video::OverlayHidesPointAt(cx, cy);" in boot
-            and "(!below_hidden || below_keeps_press)" in boot
-            and "(!below_hidden || below_keeps_right)" in boot,
-            "boot_tasks.cpp: pointer motion still reaches a PE window under an open shell overlay",
+    # One function answers "what is topmost here", from one list that has both
+    # start menus (the Duet one was missing from two hand-kept lists:
+    # tooltips painted over it, and pointer motion reached the PE window
+    # hidden under it). Behaviour: tests/host/test_overlay_input_order.cpp;
+    # completeness of the list: test-overlay-paint-order-contract.py.
+    for sig in ("bool WidgetTooltipTrack(", "void WidgetTooltipRender("):
+        need("OverlaySurfaceAt(" in (function_body(widget, sig) or ""), f"widget.cpp: {sig[5:-1]} does not ask what is topmost there")
+    need(
+        "pointer.Step(duetos::drivers::video::OverlaySurfaceAt(cx, cy), left_down, right_down);" in boot,
+        "boot_tasks.cpp: the mouse reader does not decide who gets the packet (check ran on nothing)",
+    )
+    need(
+        "const bool moves_reach_below = pointer.BelowSeesMoves();" in boot
+        and re.search(
+            r"if \(moves_reach_below \|\| wheel_reaches_below\)\s*\{\s*const auto captured = duetos::drivers::video::WindowGetCapture\(\);",
+            boot,
         )
-        need(
-            "const bool left_reaches_below = !shell_press_withheld &&" in boot
-            and "const bool right_reaches_below = !shell_right_withheld &&" in boot,
-            "boot_tasks.cpp: a PE window still gets the buttons of a press the shell took",
-        )
-    native_guard = re.search(r"else if \(([^{};]*)\)\s*\{\s*if \(!apps_served[^{}]*\{\s*route_to_apps\(p\.buttons, buttons_eff\);", boot, re.S)
-    need(native_guard is not None, "boot_tasks.cpp: the native-app pointer gate was not found (check ran on nothing)")
-    if native_guard is not None:
-        need(
-            "OverlayHidesPointAt(cx, cy)" in native_guard.group(1) and "!shell_press_withheld" in native_guard.group(1),
-            "boot_tasks.cpp: a native app still gets the pointer under an open shell overlay",
-        )
+        is not None,
+        "boot_tasks.cpp: pointer motion still reaches a PE window under an open shell overlay",
+    )
+    need(
+        re.search(r"if \(\(moves_reach_below \|\| line_arbiter\.apps\.Held\(\)\)[^{}]*\)\s*\{[^{}]*route_to_apps\(app_mask, app_mask\);", boot)
+        is not None,
+        "boot_tasks.cpp: a native app still gets the pointer under an open shell overlay",
+    )
 
     # The search field promises only what the catalog finds. It may say
     # "files" exactly when the menu reads the main drive's name index.
@@ -312,7 +295,8 @@ def main() -> int:
         "boot_tasks.cpp: ShellOverlaysCloseForGate leaves an open dialog behind the gate",
     )
     need(
-        "QuakeShellClose();" in (function_body(boot, "void CloseOverlaysForQuickLauncher(") or ""),
+        "QuakeShellClose();" in (function_body(boot, "bool CloseFlyoutsExceptLocked(") or "")
+        and "CloseFlyoutsExceptLocked(OverlaySurface::Desktop)" in (function_body(boot, "void CloseOverlaysForQuickLauncher(") or ""),
         "boot_tasks.cpp: the overlay closer leaves the drop-down console open",
     )
 
@@ -333,17 +317,11 @@ def main() -> int:
     aero_open = case_body(boot, "case AeroStartActionKind::OpenPath:")
     need("NotifyShow(" not in aero_open, "boot_tasks.cpp: the Aero start menu toasts a path whatever Files did with it")
 
-    # The Aero snap grid stands down under any shell overlay, and at a point
-    # another overlay covers (hover_hidden_below is OverlayHidesPointAt, which
-    # asks ShellOverlayIsOpen: checked above).
+    # The Aero snap grid pops only where the title bar itself is topmost.
     snap = re.search(r"snap_grid_hover_enabled\s*&&([^{};]*)\)\s*\{", boot)
     need(snap is not None, "boot_tasks.cpp: the snap-grid hover guard was not found (check ran on nothing)")
     if snap is not None:
-        need(
-            "!hover_hidden_below" in snap.group(1)
-            and "const bool hover_hidden_below = duetos::drivers::video::OverlayHidesPointAt(cx, cy);" in boot,
-            "boot_tasks.cpp: the snap grid can pop under an open start menu",
-        )
+        need("on <= OverlaySurface::SnapGrid" in snap.group(1), "boot_tasks.cpp: the snap grid can pop under an open start menu")
 
     # The dock's CPU figure is formatted like the memory one ("7%", not
     # "07%"; the hand-rolled two digits also broke at 100).

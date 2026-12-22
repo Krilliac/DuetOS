@@ -3063,6 +3063,30 @@ void TestAPressOnTheGateIsNotOneOnTheDesktop()
     EXPECT_EQ(g.pe_downs, 1u);
 }
 
+// The other way round: a key held on the on-screen keyboard when a gate or
+// prompt comes up is let go there, once.
+void TestAKeyHeldWhenAGateComesUpIsLetGo()
+{
+    for (const char* name : {"SignInGate", "SecureAttention", "GuardPrompt", "ElevationPrompt"})
+    {
+        for (const Row& row : kRows)
+        {
+            if (!Is(row, name))
+            {
+                continue;
+            }
+            TableReset();
+            g.osk_visible = true;
+            Packet(kAllX, kAllY, 1);
+            SetOpen(row, true);
+            Packet(kAllX, kAllY, 1);
+            Packet(kAllX, kAllY, 0);
+            Packet(kAllX, kAllY, 0);
+            EXPECT_ROW(g.osk_presses == 1 && g.osk_releases == 1, row, "a key held on the keyboard is let go");
+        }
+    }
+}
+
 // The window closes under the pointer: the rest of the press is not one on
 // the window behind it.
 void TestTheCloseBoxPressEndsAtTheCloseBox()
@@ -3123,6 +3147,7 @@ int main()
     TestEverySurfaceOverEveryOther();
     TestOneFlyoutAtATime();
     TestAPressOnTheGateIsNotOneOnTheDesktop();
+    TestAKeyHeldWhenAGateComesUpIsLetGo();
     TestTheCloseBoxPressEndsAtTheCloseBox();
     TestAProgramPopupNeedsAFreeDesktop();
     return ::duetos_host_test::finish_main("overlay_input_order");

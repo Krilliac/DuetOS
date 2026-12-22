@@ -67,6 +67,7 @@
 #include "drivers/video/netpanel.h"
 #include "drivers/video/notify.h"
 #include "drivers/video/osk.h"
+#include "drivers/video/overlay_order.h"
 #include "drivers/video/quake_shell.h"
 #include "drivers/video/quick_launcher.h"
 #include "drivers/video/shadow.h"
@@ -84,6 +85,7 @@
 #include "drivers/video/window_refit.h"
 #include "drivers/video/window_tabs.h"
 #include "mm/kheap.h"
+#include "security/broker.h"
 #include "security/guard.h"
 #include "security/login.h"
 #include "security/secure_attention.h"
@@ -196,7 +198,7 @@ void PaintButton(const ButtonWidget& b)
     }
     u32 cur_x = 0;
     u32 cur_y = 0;
-    CursorPosition(&cur_x, &cur_y);
+    OverlayCursorFor(OverlaySurface::Desktop, &cur_x, &cur_y);
     const bool hovered = PointInButton(b, cur_x, cur_y);
     const bool active_control = b.pressed || hovered;
     const Theme& theme = ThemeCurrent();
@@ -336,6 +338,8 @@ constinit u32 g_tooltip_widget = kWidgetInvalid;
 constinit bool g_tooltip_is_taskbar = false;
 constinit char g_tooltip_text[kTooltipTextCap] = {};
 constinit u64 g_tooltip_arm_tick = 0;
+// The last compose painted a tooltip.
+constinit bool g_tooltip_shown = false;
 constinit u32 g_tooltip_cursor_x = 0;
 constinit u32 g_tooltip_cursor_y = 0;
 constexpr u64 kTooltipArmTicks = 100; // ~1 second at 100Hz
@@ -430,14 +434,20 @@ u32 PurgeWidgetsForOwner(WindowHandle owner)
 
 } // namespace
 
-bool ShellOverlayIsOpen()
+bool WidgetTooltipTrack(u32 cx, u32 cy, u64 now_tick)
 {
-    return MenuIsOpen() || QuickLauncherIsOpen() || AltTabHudIsOpen() || DuetStartMenuIsOpen() || AeroStartMenuIsOpen();
-}
-
-void WidgetTooltipTrack(u32 cx, u32 cy, u64 now_tick)
-{
-    if (ShellOverlayIsOpen())
+    // True when the tooltip on the screen no longer belongs to what is under
+    // the pointer: the caller composes, or it stays there until something else
+    // does.
+    const auto dropped = []()
+    {
+        const bool shown = g_tooltip_shown;
+        g_tooltip_shown = false;
+        return shown;
+    };
+    // A widget or a dock control under an overlay is not under the pointer.
+    const OverlaySurface on = OverlaySurfaceAt(cx, cy);
+    if (on != OverlaySurface::Desktop && on != OverlaySurface::Taskbar)
     {
         g_tooltip_widget = kWidgetInvalid;
         g_tooltip_is_taskbar = false;
@@ -445,13 +455,15 @@ void WidgetTooltipTrack(u32 cx, u32 cy, u64 now_tick)
         g_tooltip_arm_tick = now_tick;
         g_tooltip_cursor_x = cx;
         g_tooltip_cursor_y = cy;
-        return;
+        return dropped();
     }
-    const u32 hit = FindWidgetAt(cx, cy);
+    const u32 hit = (on == OverlaySurface::Desktop) ? FindWidgetAt(cx, cy) : kWidgetInvalid;
     if (hit != kWidgetInvalid)
     {
+        bool changed = false;
         if (g_tooltip_is_taskbar || hit != g_tooltip_widget)
         {
+            changed = dropped();
             g_tooltip_is_taskbar = false;
             g_tooltip_text[0] = '\0';
             g_tooltip_widget = hit;
@@ -459,13 +471,15 @@ void WidgetTooltipTrack(u32 cx, u32 cy, u64 now_tick)
         }
         g_tooltip_cursor_x = cx;
         g_tooltip_cursor_y = cy;
-        return;
+        return changed;
     }
-    const char* tb_tip = TaskbarHoverTooltipText(cx, cy);
+    const char* tb_tip = (on == OverlaySurface::Taskbar) ? TaskbarHoverTooltipText(cx, cy) : nullptr;
     if (tb_tip != nullptr && tb_tip[0] != '\0')
     {
+        bool changed = false;
         if (!g_tooltip_is_taskbar || !TooltipTextsEqual(g_tooltip_text, tb_tip))
         {
+            changed = dropped();
             CopyTooltipText(g_tooltip_text, sizeof(g_tooltip_text), tb_tip);
             g_tooltip_is_taskbar = true;
             g_tooltip_widget = kWidgetInvalid;
@@ -473,7 +487,7 @@ void WidgetTooltipTrack(u32 cx, u32 cy, u64 now_tick)
         }
         g_tooltip_cursor_x = cx;
         g_tooltip_cursor_y = cy;
-        return;
+        return changed;
     }
     g_tooltip_widget = kWidgetInvalid;
     g_tooltip_is_taskbar = false;
@@ -481,11 +495,15 @@ void WidgetTooltipTrack(u32 cx, u32 cy, u64 now_tick)
     g_tooltip_arm_tick = now_tick;
     g_tooltip_cursor_x = cx;
     g_tooltip_cursor_y = cy;
+    return dropped();
 }
 
 void WidgetTooltipRender()
 {
-    if (ShellOverlayIsOpen())
+    g_tooltip_shown = false;
+    // Something may have opened over the control since the pointer last moved.
+    if (OverlaySurfaceAt(g_tooltip_cursor_x, g_tooltip_cursor_y) !=
+        (g_tooltip_is_taskbar ? OverlaySurface::Taskbar : OverlaySurface::Desktop))
         return;
     const char* label = nullptr;
     if (g_tooltip_is_taskbar)
@@ -515,6 +533,7 @@ void WidgetTooltipRender()
     const u32 lw = ChromeTextMeasure(ChromeTextRole::Caption, label);
     if (lw == 0)
         return;
+    g_tooltip_shown = true;
     const u32 pad = 4;
     const u32 lh = ChromeTextRoleHeight(ChromeTextRole::Caption);
     const u32 panel_w = lw + 2 * pad;
@@ -1612,7 +1631,7 @@ void WindowDrawInternal(const WindowChrome& w, bool is_active, bool allow_hover,
         {
             u32 hover_x = 0;
             u32 hover_y = 0;
-            CursorPosition(&hover_x, &hover_y);
+            OverlayCursorFor(OverlaySurface::Desktop, &hover_x, &hover_y);
             const u8 eff_hover_lift = glass ? ThemeIntensityEffective(theme.hover_lift_alpha) : 0U;
 
             auto paint_ctrl_bg = [&](const TitlebarRect& r, const TitlebarButtonVisual& vis)
@@ -3336,7 +3355,7 @@ void WindowDrawAllOrdered()
 
         u32 hover_cur_x = 0;
         u32 hover_cur_y = 0;
-        CursorPosition(&hover_cur_x, &hover_cur_y);
+        OverlayCursorFor(OverlaySurface::Desktop, &hover_cur_x, &hover_cur_y);
         const bool allow_hover = (WindowTopmostAt(hover_cur_x, hover_cur_y) == h);
         const bool blur_body = (g_windows[h].content_fn == nullptr);
         WindowDrawInternal(drawn, is_active, allow_hover, blur_body, g_windows[h].maximized);
@@ -3634,6 +3653,14 @@ void DesktopCompose(u32 desktop_rgb, const char* banner)
         return;
     }
 
+    // The elevation prompt's panel is painted like the guard's, straight onto
+    // the screen; its owner composes the desktop when it is done. (Moved onto
+    // the secure screen, it is repainted above.)
+    if (duetos::security::BrokerPromptActive())
+    {
+        return;
+    }
+
     if (g_display_mode == DisplayMode::Tty)
     {
         // TTY mode: fullscreen console, no windows / cursor /
@@ -3661,8 +3688,11 @@ void DesktopCompose(u32 desktop_rgb, const char* banner)
     //      (each inactive window gets a 10% dim overlay)
     //   5. Freestanding widgets (float on top of windows for v0)
     //   6. Banner (desktop-level label)
-    //   7. Taskbar
-    //   8. Menu (popup, on top of everything)
+    //   7. The bars, then every overlay, in the order of
+    //      overlay_surfaces.h. That list also decides who gets the
+    //      pointer and the keys: a surface painted here after the
+    //      windows has to be in it, at the same place
+    //      (tools/test/test-overlay-paint-order-contract.py).
     // The cursor is not touched here — the mouse reader owns
     // CursorHide / CursorShow around this call.
     //
@@ -3763,6 +3793,7 @@ void DesktopCompose(u32 desktop_rgb, const char* banner)
     }
     TopStripRedraw();
     TaskbarRedraw();
+    TopStripMenuRedraw();
     if (AeroStartMenuIsOpen())
     {
         AeroStartMenuRedraw();
@@ -6862,6 +6893,19 @@ void DesktopSnapGridUpdateHover(u32 cx, u32 cy)
                                                     g_snap_popover.btn_h, fb_w, fb_h);
     const SnapGridPopoverLayout lay = ComputeSnapGridCellRects(pop);
     g_snap_popover.hover_cell = HitTestSnapGridPopover(lay, cx, cy);
+}
+
+bool DesktopSnapGridContains(u32 cx, u32 cy)
+{
+    if (!DesktopSnapGridIsOpen())
+    {
+        return false;
+    }
+    const auto info = FramebufferGet();
+    const SnapRect pop = ComputeSnapGridPopoverRect(g_snap_popover.btn_x, g_snap_popover.btn_y, g_snap_popover.btn_w,
+                                                    g_snap_popover.btn_h, info.width ? info.width : 1024u,
+                                                    info.height ? info.height : 768u);
+    return cx >= pop.x && cx < pop.x + pop.w && cy >= pop.y && cy < pop.y + pop.h;
 }
 
 bool DesktopSnapGridHandleClick(u32 cx, u32 cy)

@@ -23,6 +23,18 @@
 #include <cmath>
 #include <initializer_list>
 
+namespace
+{
+duetos::u64 g_task = 1;
+}
+namespace duetos::sched
+{
+u64 CurrentTaskId()
+{
+    return g_task;
+}
+} // namespace duetos::sched
+
 namespace duetos::drivers::video
 {
 namespace
@@ -30,18 +42,27 @@ namespace
 
 #include "nti_kind_panel.inc"
 #include "nti_history.inc"
-#ifdef NTI_HAS_HISTORY_DROP
-#include "nti_history_drop.inc"
-#else
-// A tree without the helper cannot take a row back.
-void NotifyHistoryDropNewest(u32) {}
-#endif
-
 struct Toast
 {
     NotifyKind kind = NotifyKind::Info;
+    char text[kNotifyMaxText + 1] = {};
+    u32 len = 0;
+    u32 ttl = 0;
 };
 Toast g_toast;
+u64 g_muted_task = 0;
+u32 StrLenCapped(const char* s, u32 cap)
+{
+    u32 n = 0;
+    while (s[n] != '\0' && n < cap)
+    {
+        ++n;
+    }
+    return n;
+}
+void FramebufferDropSnapshot() {}
+void SoundCueError() {}
+void SoundCueChime() {}
 struct FakeTheme
 {
     u32 taskbar_accent;
@@ -112,6 +133,12 @@ void TestTheToastTextReadsOnItsFill()
     EXPECT_EQ(g_fill, 0x00FFFF00u);
 }
 
+} // namespace
+#include "nti_mute.inc"
+#include "nti_show.inc"
+namespace
+{
+
 void Push(const char* text)
 {
     u32 len = 0;
@@ -135,41 +162,40 @@ bool RowIs(u32 idx, const char* text)
     return row.len == i;
 }
 
-void TestTheNewestHistoryRowsCanBeTakenBack()
+// A dialog that a session change ended runs its Cancel callback with this
+// task muted (dialog.cpp): the callback's toast is neither shown nor listed,
+// what another task says meanwhile is, and a live toast stays.
+void TestAMutedTasksToastsGoNowhere()
 {
-    Push("wifi connected");
-    Push("rename cancelled");
-    EXPECT_EQ(g_history_count, 2u);
-    NotifyHistoryDropNewest(1);
+    g_history_count = 0;
+    g_task = 7;
+    NotifyShowKindFor("wifi connected", NotifyKind::Info, 3);
+    NotifyMuteTask(7);
+    NotifyShowKindFor("rename cancelled", NotifyKind::Info, 3);
+    NotifyShowKindFor(nullptr, NotifyKind::Info, 0); // nor does it take the live one down
     EXPECT_EQ(g_history_count, 1u);
     EXPECT_TRUE(RowIs(0, "wifi connected"));
-    // The vacated row keeps nothing.
-    EXPECT_EQ(g_history[1].len, 0u);
-    EXPECT_EQ(g_history[1].text[0], '\0');
-    // 0 rows, more rows than there are, and an empty ring.
-    NotifyHistoryDropNewest(0);
-    EXPECT_EQ(g_history_count, 1u);
-    NotifyHistoryDropNewest(5);
-    EXPECT_EQ(g_history_count, 0u);
-    NotifyHistoryDropNewest(1);
-    EXPECT_EQ(g_history_count, 0u);
-    // A full ring: the two newest go, the fourteen older rows keep their order.
+    EXPECT_EQ(g_toast.ttl, 3u);
+    EXPECT_TRUE(g_toast.text[0] == 'w');
+    g_task = 8;
+    NotifyShowKindFor("battery low", NotifyKind::Warning, 3);
+    EXPECT_EQ(g_history_count, 2u);
+    // A full ring keeps its rows: counting them and taking the difference back
+    // did not, because a push into a full ring does not change the count.
     char text[] = "row A";
     for (u32 i = 0; i < kNotifyHistoryCap; ++i)
     {
         text[4] = static_cast<char>('A' + i);
         Push(text);
     }
+    g_task = 7;
+    NotifyShowKindFor("rename cancelled", NotifyKind::Info, 3);
     EXPECT_EQ(g_history_count, kNotifyHistoryCap);
-    NotifyHistoryDropNewest(2);
-    EXPECT_EQ(g_history_count, kNotifyHistoryCap - 2u);
-    EXPECT_TRUE(RowIs(0, "row N"));
-    EXPECT_TRUE(RowIs(kNotifyHistoryCap - 3u, "row A"));
-    EXPECT_EQ(g_history[kNotifyHistoryCap - 1u].len, 0u);
-    // All of a full ring.
-    NotifyHistoryDropNewest(kNotifyHistoryCap);
-    EXPECT_EQ(g_history_count, 0u);
-    EXPECT_EQ(g_history[0].len, 0u);
+    EXPECT_TRUE(RowIs(0, "row P"));
+    EXPECT_TRUE(RowIs(kNotifyHistoryCap - 1u, "row A"));
+    NotifyMuteTask(0);
+    NotifyShowKindFor("rename cancelled", NotifyKind::Info, 3);
+    EXPECT_TRUE(RowIs(0, "rename cancelled"));
 }
 
 } // namespace
@@ -178,6 +204,6 @@ void TestTheNewestHistoryRowsCanBeTakenBack()
 int main()
 {
     duetos::drivers::video::TestTheToastTextReadsOnItsFill();
-    duetos::drivers::video::TestTheNewestHistoryRowsCanBeTakenBack();
+    duetos::drivers::video::TestAMutedTasksToastsGoNowhere();
     return ::duetos_host_test::finish_main("notify_toast_ink");
 }

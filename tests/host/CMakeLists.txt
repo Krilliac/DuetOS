@@ -10543,7 +10543,7 @@ fuvm_extract_span(
 fuvm_extract_span(
     compositor_submit_unlocked
     core/boot_tasks.cpp
-    "        if (duetos::drivers::video::QuakeShellIsTargetOpen())\n        {"
+    "        if (keys == OverlaySurface::QuakeShell)\n        {"
     "                if (consumed)\n                {\n                    continue;\n                }\n            }\n        }"
     submit_quake_block
 )
@@ -11847,11 +11847,9 @@ add_host_test(duet_start_menu)
 # and the memory / uptime readouts that replaced the FPS figure.
 add_host_test(shell_chrome_layout)
 
-# fx-shell review: no hover tooltip arms or paints while a shell overlay (popup menu, Quick Launcher, Alt+Tab HUD, Duet or
-# Aero start menu) is up. Compiles the kernel's own WidgetTooltipTrack / WidgetTooltipRender against recording stand-ins.
+# fx-shell review: no hover tooltip arms or paints under any surface of the overlay list (overlay_surfaces.h). Compiles the kernel's own WidgetTooltipTrack / WidgetTooltipRender against recording stand-ins.
 add_host_test(shell_overlay_guard)
-host_kernel_function_optional(shell_overlay_guard drivers/video/widget.cpp "bool ShellOverlayIsOpen" sog_shell_overlay_is_open)
-host_kernel_function(shell_overlay_guard drivers/video/widget.cpp "void WidgetTooltipTrack" sog_tooltip_track)
+host_kernel_function(shell_overlay_guard drivers/video/widget.cpp "bool WidgetTooltipTrack" sog_tooltip_track)
 host_kernel_function(shell_overlay_guard drivers/video/widget.cpp "void WidgetTooltipRender" sog_tooltip_render)
 
 # fx-shell review: a path chosen in the start menu or the Quick Launcher is split into the folder names Files walks
@@ -11894,6 +11892,7 @@ host_kernel_function(shell_overlay_handover drivers/video/duet_start_menu.cpp "b
 host_kernel_function(shell_overlay_handover drivers/video/duet_start_menu.cpp "bool DuetStartMenuFeedChar" soh_ds_feed_char)
 host_kernel_function(shell_overlay_handover drivers/video/duet_start_menu.cpp "QuickLaunchAction DuetStartMenuTakePendingAction" soh_ds_take_pending)
 host_kernel_function_optional(shell_overlay_handover drivers/video/duet_start_menu.cpp "void DuetStartMenuResetForLogout" soh_ds_reset_for_logout)
+host_kernel_function(shell_overlay_handover core/boot_tasks.cpp "bool CloseFlyoutsExceptLocked" soh_close_flyouts)
 host_kernel_function(shell_overlay_handover core/boot_tasks.cpp "void CloseOverlaysForQuickLauncher" soh_close_overlays)
 host_kernel_function_optional(shell_overlay_handover core/boot_tasks.cpp "void ShellOverlaysCloseForGate" soh_overlays_close_for_gate)
 host_kernel_function(shell_overlay_handover security/login.cpp "void LoginActiveStore" soh_login_active_store)
@@ -11910,6 +11909,9 @@ add_host_test(drive_index)
 # fx-shell: static guard that the kernel still calls the pieces above (start routing and its input line, popup, dock,
 # stats, wallpaper, the shared overlay predicate, FilesOpenPath). Runs without a build.
 add_test(NAME shell_first_impression_contract COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/../../tools/test/test-shell-first-impression-contract.py")
+
+# What DesktopCompose paints over the windows is in overlay_surfaces.h, in the same order.
+add_test(NAME overlay_paint_order_contract COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/../../tools/test/test-overlay-paint-order-contract.py")
 
 # fx-bar-shadow: no gap between an object and its soft shadow. Real
 # shadow.cpp against the baked atlas (shared with shadow_edge_join), and the
@@ -12240,12 +12242,8 @@ add_host_test(notify_toast_ink)
 host_kernel_function(notify_toast_ink drivers/video/notify.cpp "u32 KindPanelRgb" nti_kind_panel)
 fuvm_extract_span(notify_toast_ink drivers/video/notify.cpp
     "        const u32 panel_rgb = KindPanelRgb(" "        Compose compose_ctx{};" nti_flat_bind)
-# sv2-5: the history ring and "take the newest rows back", which a dialog ended by a session change uses.
+# sv2-5, sv3-2: the history ring, and the mute a dialog ended by a session change puts on its Cancel callback.
 fuvm_extract_span(notify_toast_ink drivers/video/notify.cpp
     "struct HistorySlot\n{" "        ++g_history_count;\n    return true;\n}" nti_history)
-host_kernel_function_optional(notify_toast_ink drivers/video/notify.cpp "void NotifyHistoryDropNewest" nti_history_drop)
-file(READ "${CMAKE_CURRENT_SOURCE_DIR}/../../kernel/drivers/video/notify.cpp" _nti_notify)
-string(FIND "${_nti_notify}" "\nvoid NotifyHistoryDropNewest(" _nti_history_drop)
-if(NOT _nti_history_drop LESS 0)
-    target_compile_definitions(test_notify_toast_ink PRIVATE NTI_HAS_HISTORY_DROP=1)
-endif()
+host_kernel_function(notify_toast_ink drivers/video/notify.cpp "void NotifyMuteTask" nti_mute)
+host_kernel_function(notify_toast_ink drivers/video/notify.cpp "void NotifyShowKindFor" nti_show)

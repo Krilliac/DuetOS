@@ -96,12 +96,13 @@ class DesktopInputWiring(unittest.TestCase):
         acquire = reader.index("AcquireArbitratedPacket(")
         bind = reader.index("DesktopInputLine input_line(")
         deliver = reader.index("line_arbiter.desktop.Deliver(p.source, p.buttons);")
-        edge = reader.index("const bool release_edge = !left_down && prev_left;")
+        # The one place that finds the button edges, for every surface.
+        edge = reader.index("pointer.Step(duetos::drivers::video::OverlaySurfaceAt(cx, cy), left_down, right_down);")
         self.assertLess(acquire, bind)
         self.assertLess(bind, deliver)
         self.assertLess(deliver, edge)
         # The display-mode skip drops the packet waiting behind a cancel packet too.
-        tty = reader[reader.index("DisplayMode::Tty") : deliver]
+        tty = reader[reader.index("DisplayMode::Tty") : edge]
         self.assertRegex(tty, r"if\s*\(cancel_packet\)\s*line_deferred\.valid\s*=\s*false;\s*continue;")
         # The widget table and the app handlers are fed only inside route_to_apps.
         lam = reader[reader.index("auto route_to_apps = [&]") :]
@@ -122,8 +123,8 @@ class DesktopInputWiring(unittest.TestCase):
         )
         self.assertRegex(
             outside,
-            r"if\s*\(!apps_served\s*&&\s*!line_arbiter\.apps\.NeedsCancel\(p\.source\)\)\s*\{\s*"
-            r"route_to_apps\(p\.buttons, buttons_eff\);\s*line_arbiter\.apps\.Deliver\(p\.source, p\.buttons\);",
+            r"if\s*\([^{}]*!apps_served\s*&&\s*!line_arbiter\.apps\.NeedsCancel\(p\.source\)\)\s*\{[^{}]*"
+            r"route_to_apps\(app_mask, app_mask\);\s*line_arbiter\.apps\.Deliver\(p\.source, app_mask\);",
         )
         # The cancel is delivered after the gate branch returned.
         gate = outside.index("duetos::core::LoginFocusUsername();")
@@ -211,7 +212,7 @@ class DesktopInputWiring(unittest.TestCase):
         calls = set(re.findall(r"duetos::core::(Login\w+)\(", reader))
         self.assertEqual(
             calls,
-            {"LoginIsActive", "LoginCurrentMode", "LoginHitTestSignInButton", "LoginFeedKey",
+            {"LoginIsActive", "LoginHitTestSignInButton", "LoginFeedKey",
              "LoginHitTestPasswordField", "LoginFocusPassword", "LoginHitTestUsernameField", "LoginFocusUsername"},
         )
 

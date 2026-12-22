@@ -98,21 +98,13 @@ u32 WidgetRouteMouse(u32 cursor_x, u32 cursor_y, u8 button_mask);
 /// the cursor sprite to `Hand` when hovering a clickable.
 bool WidgetCursorOverButton(u32 cx, u32 cy);
 
-/// True while a shell overlay is up: the popup menu, the Quick
-/// Launcher, the Alt+Tab HUD, or the Duet or Aero start menu. Each
-/// covers part of the desktop and owns the pointer, so whatever lies
-/// under it (tooltips, a PE window's mouse messages) stands down.
-/// Ask this instead of naming overlays one by one: a list kept at a
-/// call site is the list the next overlay is missing from.
-/// Context: compositor lock held (the popup and Aero bits are
-/// compositor-lock state).
-bool ShellOverlayIsOpen();
-
 /// Track cursor hover for tooltips. Called from the mouse loop
 /// every packet; the implementation timestamps the first
 /// hover-on-a-widget so a 1-second linger triggers a tooltip
-/// in the next compose.
-void WidgetTooltipTrack(u32 cx, u32 cy, u64 now_tick);
+/// in the next compose. Only what is topmost under the cursor has
+/// one (overlay_order.h). True when a tooltip on the screen is not
+/// valid any more: the caller composes. Compositor lock held.
+bool WidgetTooltipTrack(u32 cx, u32 cy, u64 now_tick);
 
 /// Render a tooltip if one is currently armed. Called from
 /// `DesktopCompose` after every other surface paints (just
@@ -1496,6 +1488,8 @@ bool DesktopSnapGridIsOpen();
 WindowHandle DesktopSnapGridWindow();
 void DesktopSnapGridUpdateHover(u32 cx, u32 cy);
 bool DesktopSnapGridHandleClick(u32 cx, u32 cy);
+/// True when the open popover's panel holds the point.
+bool DesktopSnapGridContains(u32 cx, u32 cy);
 void DesktopApplySnapGridCell(WindowHandle h, u8 cell_raw);
 
 } // namespace duetos::drivers::video

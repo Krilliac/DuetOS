@@ -195,6 +195,13 @@ bool UiGetCachedImeOverlay(ImeOverlayState* out);
 /// `ImeOverlayState` and renders it when visible.
 bool UiRenderCachedImeOverlay(u32 fb_w, u32 fb_h);
 
+/// True when the candidate box / the caption strip that the last compose
+/// painted covers (x, y). Both are opaque, so a press there is not one on what
+/// they hide (drivers/video/overlay_surfaces.h). Leaf lock only; safe under
+/// `CompositorLock()`.
+[[nodiscard]] bool UiImeOverlayContains(u32 x, u32 y);
+[[nodiscard]] bool UiNarrationCaptionContains(u32 x, u32 y);
+
 /// Drain all pending utterances from `GlobalA11yCompositor()` into the speech
 /// cue diagnostic sink (bounded to `accessibility::kMaxUtterances` per call).
 /// When `emit_audio_cue` is true and at least one utterance was drained:

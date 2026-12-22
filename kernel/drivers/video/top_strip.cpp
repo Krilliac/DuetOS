@@ -680,8 +680,24 @@ void TopStripRedraw()
         const u32 cx = lay.clock_btn.x + ((lay.clock_btn.w > cw) ? (lay.clock_btn.w - cw) / 2u : 2u);
         ChromeTextDraw(ChromeTextRole::Caption, cx, text_y, clk, text_primary, bar_bg_rgb, ChromeTextWeight::Bold);
     }
+}
 
-    // --- Optional open Global Menu Dropdown ---
+void TopStripMenuRedraw()
+{
+    if (!ShellTopStripEffective() || !FramebufferAvailable())
+    {
+        return;
+    }
+    const auto info = FramebufferGet();
+    const TopStripLayout lay = TopStripComputeLayout(info.width, true, ShellStyleCurrent().workspace_strip_visible);
+    if (!lay.visible)
+    {
+        return;
+    }
+    const bool light = (ThemeCurrentId() == ThemeId::DuetAeroLight);
+    const ShellStyleConfig& style = ShellStyleCurrent();
+    const u32 text_primary = light ? 0x000F172Au : 0x00E6EDF7u;
+    const u32 accent_rgb = light ? 0x000284C7u : 0x0038BDF8u;
     if (TopStripIsMenuOpen())
     {
         const u32 m = static_cast<u32>(g_open_menu_idx);

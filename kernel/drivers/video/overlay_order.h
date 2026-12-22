@@ -1,185 +1,161 @@
 #pragma once
 
+#include "drivers/video/overlay_surfaces.h"
 #include "util/types.h"
 
 /*
- * DuetOS - which shell overlay is on top.
+ * DuetOS - which surface the pointer and the keyboard belong to.
  *
- * DesktopCompose (widget.cpp) paints the overlays in one fixed order, and
- * the one painted last is the one the user sees at a point. Input has to
- * follow the same order: the overlay on top gets every button edge (press
- * and release, left and right), the wheel, the hover and the keys, and
- * nothing under it sees the pointer. The readers in
- * kernel/core/boot_tasks.cpp ask their overlays in a historical order of
- * their own; this header holds the paint order once, and each reader block
- * of a lower overlay asks it before acting, so a block cannot take input
- * that the screen shows as belonging to something drawn over it.
+ * What the user sees at a point is what DesktopCompose painted there last,
+ * and that surface gets every kind of input: both buttons (press and
+ * release), the wheel, moves and hover, the pointer's shape, the tooltip.
+ * Nothing under it sees the pointer. The readers in kernel/core/boot_tasks.cpp
+ * ask one question per packet, OverlaySurfaceAt, before anything else runs,
+ * and each of their blocks acts only for its own surface.
  *
- * What goes wrong without it: the on-screen keyboard lies over the lower
- * part of the start menu, and a tap on a visible key fired the tile hidden
- * under it ("Shut down" under the Left arrow at 1024x768); the same tap
- * over the Control Center switched image-load enforcement to advisory.
+ * What goes wrong without it: the on-screen keyboard lies over the lower part
+ * of the start menu, and a tap on a visible key fired the tile hidden under it
+ * ("Shut down" under the Left arrow at 1024x768). Every overlay that was not
+ * on some block's list of exceptions had the same fault.
  *
- * The second half of the rule is about time: a press belongs to whoever
- * took it until that button comes up (ShellPressLatch, a pair per button).
- * The shell's press is not a window's a pixel later, and a window that
- * holds a button still gets its moves and its release when the pointer
- * crosses an overlay.
+ * The second half of the rule is about time: a press belongs to the surface it
+ * landed on until that button comes up (OverlayPointer). The shell's press is
+ * not a window's a pixel later, a window that holds a button keeps its moves
+ * and gets its release when the pointer crosses an overlay, and a click on the
+ * sign-in button is not a click on the window behind the gate.
  *
- * Context: every function here only asks the overlays' own predicates, so
- * it runs wherever those run. The mouse reader calls under the compositor
- * lock. The keyboard reader's first look happens before it takes the lock,
- * as its own `...IsOpen()` look does, and is advisory in the same way.
- * No state except the four ShellPressLatch instances, which the mouse
- * reader owns.
- *
- * tests/host/test_overlay_input_order.cpp runs the readers' blocks over it.
+ * Context: the functions only ask the surfaces' own predicates, so they run
+ * wherever those run. The mouse reader and the painters call them under the
+ * compositor lock. The keyboard reader's first look happens before it takes
+ * the lock and is advisory; its blocks look again under the lock.
+ * Nothing here allocates or keeps state; OverlayPointer is owned by the mouse
+ * reader task alone.
  */
 
 namespace duetos::drivers::video
 {
 
-// Declared by each overlay's own header (osk.h, quake_shell.h, widget.h).
-// Repeated so this header needs none of them: the host test supplies
-// stand-in surfaces.
-bool QuakeShellIsOpen();
-bool QuakeShellIsTargetOpen();
-bool QuakeShellFeedMouse(u32 x, u32 y, bool press_edge);
-bool OskIsVisible();
-bool OskContains(u32 x, u32 y);
-bool ShellOverlayIsOpen();
-bool AeroStartMenuIsOpen();
-bool AeroStartMenuContains(u32 x, u32 y);
-// Each is false while its flyout is closed. The tray flyout's rectangle is
-// the Control Center's while that is the panel it shows.
-bool CalendarContains(u32 x, u32 y);
-bool NetPanelContains(u32 x, u32 y);
-bool VolumeFlyoutContains(u32 x, u32 y);
-bool TrayFlyoutContains(u32 x, u32 y);
-bool DialogIsActive();
-bool DialogContains(u32 x, u32 y);
-
-/// The overlays whose input the readers order, as DesktopCompose paints
-/// them, lowest first. The modal dialog is above all of them: it covers
-/// every layer (OverlayCoveredAt) and both readers ask it first, so it needs
-/// no entry.
-enum class OverlayLayer : u8
+/// The surfaces in paint order, lowest first (overlay_surfaces.h).
+enum class OverlaySurface : u8
 {
-    Desktop = 0, // what lies under every overlay: windows, desktop icons, top strip, taskbar
-    SnapGrid,    // SnapGridRenderPopover (between the windows and the taskbar; only its cells take a click)
-    AeroStart,   // AeroStartMenuRedraw
-    PopupLayer,  // MenuRedraw: Duet start menu, popup menus, Alt+Tab HUD, Quick Launcher
-    Flyouts,     // CalendarRedraw, NetPanelRedraw, VolumeFlyoutRedraw, TrayFlyoutRedraw (Control Center)
-    QuakeShell,  // QuakeShellRedraw
-    Osk,         // OskPaint
+#define DUETOS_OVERLAY_ENUM(name, painter, covers, has_keys) name,
+    DUETOS_OVERLAY_SURFACES(DUETOS_OVERLAY_ENUM)
+#undef DUETOS_OVERLAY_ENUM
 };
 
-/// The modal dialog is drawn over everything and takes every press, with
-/// one exception: the on-screen keyboard is how a desk without a hardware
-/// keyboard answers it. Where the box itself does not cover the keyboard,
-/// a left press is the keyboard's (its keys reach the dialog through the
-/// keyboard reader, which asks the dialog first). DesktopCompose paints in
-/// the same order while a dialog is up: dim layer, keyboard, box.
-inline bool OverlayDialogTakesPressAt(u32 x, u32 y)
+#define DUETOS_OVERLAY_COUNT(name, painter, covers, has_keys) +1u
+inline constexpr u32 kOverlaySurfaceCount = 0u DUETOS_OVERLAY_SURFACES(DUETOS_OVERLAY_COUNT);
+#undef DUETOS_OVERLAY_COUNT
+
+/// The surface a pointer at (x, y) belongs to: the topmost one there.
+/// OverlaySurface::Desktop when no overlay is.
+OverlaySurface OverlaySurfaceAt(u32 x, u32 y);
+
+/// The surface that has the keyboard: the topmost one that takes keys and is
+/// up. OverlaySurface::Desktop is the active window.
+OverlaySurface OverlayKeyboardOwner();
+
+/// Name for logs, as it stands in the list.
+const char* OverlaySurfaceName(OverlaySurface surface);
+
+/// The pointer's position as far as `surface` may paint a hover state for it:
+/// (~0, ~0), which is in no rectangle, when something painted over `surface`
+/// has the pointer. A painter that asks CursorPosition instead lights a
+/// control the user cannot press.
+void OverlayCursorFor(OverlaySurface surface, u32* x, u32* y);
+
+/// The surface is painted instead of the desktop, not over it. While one is
+/// up no reader block of the desktop runs.
+constexpr bool OverlayTakesScreen(OverlaySurface surface) noexcept
 {
-    return DialogIsActive() && (DialogContains(x, y) || !(OskIsVisible() && OskContains(x, y)));
+    return surface >= OverlaySurface::Tty;
 }
 
-/// True when something painted above `layer` is open and covers (x, y):
-/// the modal dialog (everywhere, for every layer under the keyboard), the
-/// on-screen keyboard, the console, a flyout, the Aero start menu's panel.
-/// A button edge, the wheel or a hover there belongs to that overlay;
-/// `layer` must neither act on it nor dismiss itself because of it. Every
-/// reader block that runs before the block of an overlay above it asks
-/// this first, and so does the right button's chain. For a left press the
-/// reader also asks it once for OverlayLayer::Desktop after the console and
-/// the keyboard had their turn: what is left is a flyout's or the Aero
-/// start menu's press, also where that panel has no control of its own.
-inline bool OverlayCoveredAt(OverlayLayer layer, u32 x, u32 y)
+/// A panel that a press of either button beside it closes, while the press
+/// goes on to what it landed on. (A menu takes such a press itself.)
+constexpr bool OverlayIsFlyout(OverlaySurface surface) noexcept
 {
-    if (OverlayDialogTakesPressAt(x, y))
-    {
-        return true;
-    }
-    if (layer < OverlayLayer::Osk && OskIsVisible() && OskContains(x, y))
-    {
-        return true;
-    }
-    // press_edge = false is the console's containment query; nothing is fed.
-    if (layer < OverlayLayer::QuakeShell && QuakeShellIsOpen() && QuakeShellFeedMouse(x, y, false))
-    {
-        return true;
-    }
-    if (layer < OverlayLayer::Flyouts &&
-        (CalendarContains(x, y) || NetPanelContains(x, y) || VolumeFlyoutContains(x, y) || TrayFlyoutContains(x, y)))
-    {
-        return true;
-    }
-    return layer < OverlayLayer::AeroStart && AeroStartMenuIsOpen() && AeroStartMenuContains(x, y);
+    return surface == OverlaySurface::SnapGrid ||
+           (surface >= OverlaySurface::Calendar && surface <= OverlaySurface::QuakeShell);
 }
 
-/// True when an overlay painted above `layer` has the keyboard. The
-/// on-screen keyboard never has it: it types into whatever does.
-inline bool OverlayKeyboardTakenAbove(OverlayLayer layer)
+/// A press on `surface` closes the flyouts beside it. Not one on the toast,
+/// the on-screen keyboard, a dialog or anything above: those answer what is
+/// open, or have nothing to do with it.
+constexpr bool OverlayPressClosesFlyouts(OverlaySurface surface) noexcept
 {
-    return layer < OverlayLayer::QuakeShell && QuakeShellIsTargetOpen();
+    return surface < OverlaySurface::Toast;
 }
 
-/// True when the windows, widgets and apps under the overlays must not get
-/// a pointer packet at (x, y): a modal overlay is open (the dialog, which
-/// takes everything, or a menu, where a press outside only dismisses it),
-/// or a flyout, the console or the on-screen keyboard covers the point.
-/// Moves, button edges and the wheel all ask this. A window that holds a
-/// button is the exception the readers make for that button's edges and
-/// the moves (ShellPressLatch, second instance), never for the wheel.
-inline bool OverlayHidesPointAt(u32 x, u32 y)
+/// Whether a program may raise a popup menu (TrackPopupMenu) now. Not while
+/// the user has something of the shell's open: the popup would take it down
+/// or lie dead under it, and the user's next keys would go to the program.
+/// (A popup menu that is already up is replaced.)
+constexpr bool OverlayAllowsProgramPopup(OverlaySurface keyboard_owner) noexcept
 {
-    return ShellOverlayIsOpen() || OverlayCoveredAt(OverlayLayer::Desktop, x, y);
+    return keyboard_owner == OverlaySurface::Desktop || keyboard_owner == OverlaySurface::PopupMenu;
 }
 
-/// A press the shell took (an overlay, the taskbar, window chrome) is the
-/// shell's until the button comes up. Apps derive a press from their own
-/// previous-button bit, so the next packet with the button still held would
-/// read as a fresh press on whatever is under the pointer by then: a click
-/// on a start-menu tile closes the menu, and one pixel of motion later the
-/// window behind it had a press of its own.
-///
-/// The reader keeps a second instance for the other direction: a press that
-/// went to what lies under the overlays is theirs until the button comes
-/// up, so a window dragging across the on-screen keyboard keeps its moves
-/// and gets its release (a PE window was left without WM_LBUTTONUP).
-///
-/// The right button has the same pair: a right press the shell swallowed,
-/// used to dismiss a menu or answered with a context menu withholds its
-/// release (no WM_RBUTTONUP / WM_CONTEXTMENU for a click that only closed
-/// the start menu), and a window that got WM_RBUTTONDOWN gets WM_RBUTTONUP
-/// over an overlay. The buttons are independent: one button held by the
-/// shell never keeps the other one's release from the window.
-///
-/// All instances are owned by the mouse reader task; no locking.
-struct ShellPressLatch
+/// One pointer button: whose the current press is, from the press edge to the
+/// packet that reports the release, inclusive.
+struct OverlayButton
 {
-    bool held = false;
+    OverlaySurface owner = OverlaySurface::Desktop;
+    bool down = false;
+    bool live = false; // a press is being held, or its release is in this packet
+    // The press landed on the desktop layer and the shell acted on it (title
+    // bar, close box, desktop icon, context menu): it is no window's.
+    bool shell = false;
+    bool pressed = false;  // this packet has the press edge
+    bool released = false; // this packet has the release edge
 
-    /// Call once per pointer packet, after the shell's own press handling
-    /// for this latch's button.
-    /// `took_press`: on a press edge, whether this latch's side took it.
-    /// Returns true when this packet's buttons belong to that side, the
-    /// release that ends the gesture included.
-    constexpr bool Update(bool press_edge, bool button_down, bool took_press) noexcept
+    constexpr void Step(OverlaySurface on, bool now_down) noexcept
     {
-        if (press_edge)
+        pressed = now_down && !down;
+        released = !now_down && down;
+        if (pressed)
         {
-            // Every new press decides afresh, so a latch left over from a
-            // gesture whose release this reader never saw cannot eat a click.
-            held = took_press;
+            // Every press decides afresh.
+            owner = on;
+            shell = false;
         }
-        const bool withheld = held;
-        if (!button_down)
-        {
-            held = false;
-        }
-        return withheld;
+        live = now_down || released;
+        down = now_down;
+    }
+
+    constexpr bool PressedOn(OverlaySurface surface) const noexcept { return pressed && owner == surface; }
+    constexpr bool HeldBy(OverlaySurface surface) const noexcept { return live && owner == surface; }
+    constexpr bool Below() const noexcept { return live && owner == OverlaySurface::Desktop && !shell; }
+    constexpr bool Shell() const noexcept { return live && !Below(); }
+};
+
+/// What the mouse reader decides once per packet, before any of its blocks or
+/// early returns. The two buttons are independent: one the shell holds never
+/// keeps the other one's release from a window.
+struct OverlayPointer
+{
+    OverlaySurface on = OverlaySurface::Desktop; // topmost under the pointer
+    OverlayButton left;
+    OverlayButton right;
+
+    constexpr void Step(OverlaySurface surface, bool left_down, bool right_down) noexcept
+    {
+        on = surface;
+        left.Step(surface, left_down);
+        right.Step(surface, right_down);
+    }
+
+    /// A window or app holds a button; its gesture goes on over an overlay.
+    constexpr bool BelowHolds() const noexcept { return left.Below() || right.Below(); }
+
+    /// The windows and apps get this packet's motion: it is their gesture, or
+    /// nothing covers them here and the shell holds no button.
+    constexpr bool BelowSeesMoves() const noexcept { return BelowHolds() || BelowSeesWheel(); }
+
+    /// The wheel is nobody's gesture: it goes to what is under the pointer.
+    constexpr bool BelowSeesWheel() const noexcept
+    {
+        return on == OverlaySurface::Desktop && !left.Shell() && !right.Shell();
     }
 };
 

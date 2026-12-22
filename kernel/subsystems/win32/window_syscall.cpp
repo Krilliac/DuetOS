@@ -57,7 +57,8 @@
 #include "drivers/video/gui_send_service.h"
 #include "drivers/video/menu.h"
 #include "drivers/video/menu_layout.h"
-#include "drivers/video/quake_shell.h"
+#include "drivers/video/netpanel.h"
+#include "drivers/video/overlay_order.h"
 #include "drivers/video/theme.h"
 #include "drivers/video/widget.h"
 #include "mm/address_space.h"
@@ -3416,28 +3417,23 @@ void DoWinTrackPopup(arch::TrapFrame* frame)
         ay = 0;
     else if (ay > max_ay)
         ay = max_ay;
-    if (QuakeShellIsOpen())
+    if (!OverlayAllowsProgramPopup(OverlayKeyboardOwner()))
     {
-        // The drop-down console is the kernel shell's own surface: it is
-        // drawn over the popup layer and has the keys, a password prompt's
-        // included. Admission above only asks for the active window, which
-        // opening the console does not change, so a program must not be
-        // able to take the console down, or to put a popup under it, and
-        // collect what the user types next. The popup is refused: the
-        // call returns 0, as for an owner that is not eligible. (A context
-        // menu that the user's own right press opens beside the console
-        // does close it: boot_tasks.cpp.)
+        // The user has something of the shell's open: the console (it has the
+        // keys, a password prompt's included), a start menu, the launcher, a
+        // flyout, a dialog. Admission above only asks for the active window,
+        // which opening those does not change, so a program must not be able
+        // to take one down, or to put a popup under it, and collect what the
+        // user types next. The popup is refused: the call returns 0, as for
+        // an owner that is not eligible. (A context menu that the user's own
+        // right press opens does close a flyout: boot_tasks.cpp.)
         TrackPopupCompleteFromKernel(0);
     }
     else
     {
-        // An open start menu takes the first press and the keys, and the
-        // popup is drawn on its layer (menu.cpp: never open together), so a
-        // popup a program raises over one would be dead. The start menu goes.
-        if (DuetStartMenuIsOpen())
-            DuetStartMenuClose();
-        if (AeroStartMenuIsOpen())
-            AeroStartMenuClose();
+        // Not a panel the user opened, only the pointer resting on the dock.
+        if (NetPanelCurrentMode() == NetPanelMode::Preview)
+            NetPanelClose();
         MenuOpen(g_tp_items, req.root_count, static_cast<u32>(ax), static_cast<u32>(ay), kTrackPopupSentinelCtx);
         DesktopCompose(ThemeCurrent().desktop_bg, nullptr);
     }

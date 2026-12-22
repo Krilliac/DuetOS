@@ -22,6 +22,7 @@
 #include "host_test_helper.h"
 
 #include "drivers/video/menu_layout.h"
+#include "drivers/video/overlay_order.h"
 #include "util/types.h"
 
 #include <cstring>
@@ -102,9 +103,8 @@ std::string StoredLabel(const char* wire_label)
 // ---- the lines that open the popup ----------------------------------------
 struct Shell
 {
-    bool console_open = false;
-    bool duet_open = false;
-    bool aero_open = false;
+    duetos::drivers::video::OverlaySurface keyboard_owner = duetos::drivers::video::OverlaySurface::Desktop;
+    bool net_preview = false;
     u32 menus_opened = 0;
     u32 composes = 0;
     u32 completions = 0;
@@ -112,31 +112,25 @@ struct Shell
 };
 Shell g_shell;
 
-// A tree without the refusal never completes the call from here.
-[[maybe_unused]] constexpr u32 kTrackPopupSentinelCtx = 0xFFFF0001u;
-[[maybe_unused]] bool QuakeShellIsOpen()
+constexpr u32 kTrackPopupSentinelCtx = 0xFFFF0001u;
+using duetos::drivers::video::OverlaySurface;
+// Function objects, for the same reason as MenuOpen below.
+const auto OverlayKeyboardOwner = []() { return g_shell.keyboard_owner; };
+const auto OverlayAllowsProgramPopup = [](OverlaySurface owner)
+{ return duetos::drivers::video::OverlayAllowsProgramPopup(owner); };
+enum class NetPanelMode : duetos::u8
 {
-    return g_shell.console_open;
+    Closed,
+    Preview,
+    Full,
+};
+NetPanelMode NetPanelCurrentMode()
+{
+    return g_shell.net_preview ? NetPanelMode::Preview : NetPanelMode::Closed;
 }
-[[maybe_unused]] void QuakeShellClose()
+void NetPanelClose()
 {
-    g_shell.console_open = false;
-}
-[[maybe_unused]] bool DuetStartMenuIsOpen()
-{
-    return g_shell.duet_open;
-}
-[[maybe_unused]] void DuetStartMenuClose()
-{
-    g_shell.duet_open = false;
-}
-[[maybe_unused]] bool AeroStartMenuIsOpen()
-{
-    return g_shell.aero_open;
-}
-[[maybe_unused]] void AeroStartMenuClose()
-{
-    g_shell.aero_open = false;
+    g_shell.net_preview = false;
 }
 // A function object: a call that finds one does not go on to look in the
 // namespace of its arguments, where menu.h declares the real MenuOpen.
@@ -173,30 +167,32 @@ void OpenPopup()
 #include "tpa_open.inc"
 }
 
-// sv2-3
-void TestAPopupIsRefusedWhileTheConsoleIsOpen()
+// sv2-3, sv3-4: the program asked for a popup while the user has something of
+// the shell's open. It neither takes that down nor puts a popup under it.
+void TestAPopupIsRefusedWhileTheUserHasAnOverlayOpen()
 {
+    for (const OverlaySurface open :
+         {OverlaySurface::QuakeShell, OverlaySurface::DuetStart, OverlaySurface::AeroStart,
+          OverlaySurface::QuickLauncher, OverlaySurface::AltTabHud, OverlaySurface::Calendar, OverlaySurface::NetPanel,
+          OverlaySurface::Dialog, OverlaySurface::SignInGate})
+    {
+        g_shell = {};
+        g_shell.keyboard_owner = open;
+        OpenPopup();
+        EXPECT_EQ(g_shell.menus_opened, 0u);
+        // The caller is answered at once with 0, as for an owner that is not
+        // eligible, and nothing on the screen changed for it.
+        EXPECT_EQ(g_shell.completions, 1u);
+        EXPECT_EQ(g_shell.completed_with, 0u);
+        EXPECT_EQ(g_shell.composes, 0u);
+    }
+    // Control: a free desktop. The popup opens, and the dock's hover card goes.
     g_shell = {};
-    g_shell.console_open = true;
-    g_shell.duet_open = true;
-    OpenPopup();
-    EXPECT_TRUE(g_shell.console_open);
-    EXPECT_EQ(g_shell.menus_opened, 0u);
-    // The caller is answered at once with 0, as for an owner that is not
-    // eligible, and nothing else on screen changed for it.
-    EXPECT_EQ(g_shell.completions, 1u);
-    EXPECT_EQ(g_shell.completed_with, 0u);
-    EXPECT_TRUE(g_shell.duet_open);
-
-    // Control: no console. The popup opens and an open start menu goes.
-    g_shell = {};
-    g_shell.duet_open = true;
-    g_shell.aero_open = true;
+    g_shell.net_preview = true;
     OpenPopup();
     EXPECT_EQ(g_shell.menus_opened, 1u);
     EXPECT_EQ(g_shell.completions, 0u);
-    EXPECT_FALSE(g_shell.duet_open);
-    EXPECT_FALSE(g_shell.aero_open);
+    EXPECT_FALSE(g_shell.net_preview);
 }
 
 void TestOneTabReachesTheShortcutColumn()
@@ -252,6 +248,6 @@ int main()
     duetos::subsystems::win32::TestABottomAlignedPopupEndsAtItsAnchor();
     duetos::subsystems::win32::TestTheOtherAlignments();
     duetos::subsystems::win32::TestOneTabReachesTheShortcutColumn();
-    duetos::subsystems::win32::TestAPopupIsRefusedWhileTheConsoleIsOpen();
+    duetos::subsystems::win32::TestAPopupIsRefusedWhileTheUserHasAnOverlayOpen();
     return ::duetos_host_test::finish_main("track_popup_align");
 }

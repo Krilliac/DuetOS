@@ -7,10 +7,12 @@
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/modal_input.h"
 #include "drivers/video/notify.h"
+#include "drivers/video/overlay_order.h"
 #include "drivers/video/shadow.h"
 #include "drivers/video/sound_cue.h"
 #include "drivers/video/theme.h"
 #include "drivers/video/widget.h"
+#include "sched/sched.h"
 #include "security/auth.h"
 #include "sync/spinlock.h"
 
@@ -266,27 +268,25 @@ bool DialogDrainResolved()
     const bool ended_by_session = other_session || item.session_cancelled;
     if (item.kind == DialogKind::Message && item.result == DialogResult::Cancel && !ended_by_session)
         SoundCueError();
-    // What the callback itself adds to the notification history is taken
-    // back below when the session ended the dialog.
-    u32 history_before = 0;
-    if (ended_by_session)
-    {
-        CompositorLock();
-        history_before = NotifyHistoryCount();
-        CompositorUnlock();
-    }
     if (item.cb != nullptr)
     {
+        // The opener's own toast ("rename cancelled") would read as if the
+        // user had cancelled, and its history row would be listed for the next
+        // account: the handover scrub ran before it. The notice below says
+        // what happened instead.
+        if (ended_by_session)
+            NotifyMuteTask(duetos::sched::CurrentTaskId());
         const char* text =
             (item.result == DialogResult::Ok && item.kind == DialogKind::Input) ? item.input_buf : nullptr;
         item.cb(item.result, text, item.user);
+        if (ended_by_session)
+            NotifyMuteTask(0);
         sync::SpinLockGuard guard(g_pending_lock);
         g_pending.firing = false;
     }
     if (ended_by_session)
     {
-        // The opener's own toast ("rename cancelled") would read as if the
-        // user had cancelled. The user who locked the screen and came back
+        // The user who locked the screen and came back
         // is told once what happened to the box; the next user is told
         // nothing about a box that was never theirs. "Came back" is the
         // same session (idle lock) or the same account in a new one (the
@@ -309,18 +309,12 @@ bool DialogDrainResolved()
                 notice[n++] = *tail;
         }
         notice[n] = '\0';
-        CompositorLock();
-        // The callback's line goes from the history as well as from the
-        // screen: the handover scrub ran before it, so the next account's
-        // Notification Center would list it.
-        // GAP: with a full history ring the callback's row stays (its push
-        // does not change the count) -- revisit if a callback's text ever
-        // carries user data; they are fixed literals today.
-        const u32 history_now = NotifyHistoryCount();
-        if (history_now > history_before)
-            NotifyHistoryDropNewest(history_now - history_before);
-        NotifyShowFor(n != 0 ? notice : nullptr, kClosedNoticeTtlTicks);
-        CompositorUnlock();
+        if (n != 0)
+        {
+            CompositorLock();
+            NotifyShowFor(notice, kClosedNoticeTtlTicks);
+            CompositorUnlock();
+        }
     }
     return true;
 }
@@ -663,7 +657,7 @@ void DialogComposeBox()
 
     u32 cur_x = 0u;
     u32 cur_y = 0u;
-    CursorPosition(&cur_x, &cur_y);
+    OverlayCursorFor(OverlaySurface::Dialog, &cur_x, &cur_y);
     const bool hover_ok = lay.ok_btn.Contains(cur_x, cur_y);
     const bool hover_cancel = lay.cancel_btn.Contains(cur_x, cur_y);
     const bool focus_ok = (kind == DialogKind::Input) ? false : !g_state.focus_cancel;

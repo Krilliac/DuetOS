@@ -156,8 +156,11 @@ if gui:
     if swap_back < 0 or force < 0 or restore < 0 or force > restore:
         fails.append("broker.cpp: the prompt must force a full repaint before it hands the secure screen back")
 
-gate = re.search(r"if \(duetos::security::SecureAttentionScreenActive\(\)\)\n\s*\{(.*?)continue;", tasks, re.S)
-if not gate or "OskHandleMouse(cx, cy, false, true)" not in gate.group(1) or "release_edge" not in gate.group(1):
+# The release is handed over before the one early return that keeps every
+# whole-screen surface's packets from the desktop.
+release = tasks.find("osk_released = duetos::drivers::video::OskHandleMouse(cx, cy, false, true);")
+screen_return = tasks.find("if (duetos::drivers::video::OverlayTakesScreen(on))")
+if release < 0 or screen_return < release or "if (release_edge && pointer.left.HeldBy(OverlaySurface::Osk)" not in tasks[:release]:
     fails.append("boot_tasks.cpp: with the secure screen up, a button release must still reach the on-screen keyboard")
 
 # --- 2. nothing logs under g_input_lock --------------------------------------

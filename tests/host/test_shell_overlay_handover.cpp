@@ -51,6 +51,7 @@
 #include "drivers/video/duet_start_menu.h"
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/menu.h"
+#include "drivers/video/overlay_order.h"
 #include "drivers/video/quick_launcher.h"
 #include "drivers/video/start_menu_apps.h"
 #include "drivers/video/taskbar.h"
@@ -191,6 +192,10 @@ bool QuakeShellIsTargetOpen()
     return false;
 }
 void QuakeShellClose() {}
+bool DesktopSnapGridIsOpen()
+{
+    return false;
+}
 void DialogCancelForSessionChange() {}
 
 // ---- the window registry -------------------------------------------------
@@ -431,6 +436,7 @@ void TtyPrintBanner() {}
 
 // ---- the kernel's code ---------------------------------------------------
 void CloseOverlaysForQuickLauncher();
+#include "soh_close_flyouts.inc"
 #include "soh_close_overlays.inc"
 #include "soh_overlays_close_for_gate.inc"
 

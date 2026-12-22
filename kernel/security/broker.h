@@ -165,6 +165,11 @@ void BrokerSetKbdReaderTid(u64 tid);
 /// for the synthetic wake-up event that arrived alongside).
 bool BrokerKbdReaderPumpDeferred();
 
+/// True while the graphical password prompt is up. It owns the screen:
+/// DesktopCompose leaves its pixels alone and the mouse reader gives nothing
+/// on the desktop behind it a click. Single-byte atomic read, any context.
+bool BrokerPromptActive();
+
 /// True when a deferred elevation request is waiting for the keyboard reader
 /// to run its prompt; then `reason` / `origin` (each optional, NUL-terminated,
 /// truncated to its cap) receive what the prompt will show. The Secure
