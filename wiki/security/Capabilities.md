@@ -11,8 +11,15 @@
 DuetOS uses a capability-bit model for privilege gating. Every process
 holds durable caps, generation-tagged temporary leases, and a monotonic
 grant ceiling. Every privileged syscall checks an effective snapshot:
-`(durable | unexpired_leases) & ceiling`. Denials log
-`[sys] denied syscall=<NAME> pid=<P> cap=<NAME>` and return `-1`.
+`(durable | unexpired_leases) & ceiling`.
+
+A denial by the central gate logs `SyscallDispatch: capability gate denied`
+with the syscall number and the pid, and returns `-EACCES`; the shell
+command `caplog` shows the missing cap. Handlers with their own check
+return their own failure value (`SYS_WRITE` returns `-EACCES`,
+`SYS_FILE_OPEN` `-1`, `SYS_PROCESS_OPEN` 0). Some of them, such as these
+three, print `[sys] denied syscall=<NAME> pid=<P> cap=<NAME>`; others,
+such as `SYS_FILE_WRITE`, only count the denial.
 
 There is no setuid. Capability state is the only privilege model, and
 the elevation broker is the only controlled post-spawn grant bridge.
@@ -271,9 +278,10 @@ path.
   `[sys] denied syscall=<NAME> pid=<P> cap=<NAME>`** — the process
   lacks the required bit. The first line comes from the central gate and
   does not name the cap; `caplog` does. The second comes from handlers
-  with their own check, such as `SYS_WRITE`. Either it was started with `CapSetEmpty` (or
-  a profile missing that bit), or the syscall is gated on a cap the
-  workload legitimately needs and the profile should grant it.
+  with their own check, such as `SYS_WRITE`. Either the process was
+  started with `CapSetEmpty` (or a profile missing that bit), or the
+  syscall is gated on a cap the workload legitimately needs and the
+  profile should grant it.
 - **A Win32 PE got success from `NtAdjustPrivilegesToken` but still
   can't do the thing.** The privilege may be unmapped, its broker
   request may have returned `STATUS_NOT_ALL_ASSIGNED`, its lease may
