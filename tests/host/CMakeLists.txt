@@ -7499,6 +7499,8 @@ add_host_test(sched_rt_order_l11)
 target_compile_definitions(test_sched_rt_order_l11 PRIVATE DUETOS_HOST_TEST=1)
 target_sources(test_sched_rt_order_l11 PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/sched/rt_policy.cpp")
 add_test(NAME sched_rt_order_wiring_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-sched-rt-order-wiring-contract.py")
+# Balance cadence, wake placement and tick decisions (kernel/sched/sched_load_policy.h).
+add_host_test(sched_load_policy)
 # L11 C7 (B22): truncate -> SIGBUS past-EOF page revocation & truncate_seq TOCTOU.
 if(NOT MSVC)
     add_host_test(page_cache_truncate_sigbus_l11)

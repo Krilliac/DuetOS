@@ -57,6 +57,7 @@
 #include "cpu/percpu.h"
 #include "drivers/video/console.h"
 #include "ipc/kevent.h"
+#include "diag/sched_bench.h"
 #include "log/klog.h"
 #include "mm/kheap.h"
 #include "sched/sched.h"
@@ -485,6 +486,7 @@ void PrintUsage()
     ConsoleWriteln("  bench mutex   [ITERS]       — uncontended sched::Mutex acq/rel");
     ConsoleWriteln("  bench syscall [ITERS]       — SyscallDispatch(SYS_GETPID)");
     ConsoleWriteln("  bench wakeup  [ITERS]       — KEvent set/wait, worker on peer CPU");
+    ConsoleWriteln("  bench sched   [SECS]        — idle switches/s, wake latency, 4-task load");
     ConsoleWriteln("  bench all     [ITERS]       — run every benchmark, print table");
     ConsoleWrite("  defaults: kmalloc/mutex/syscall=");
     WriteDecPadded(kDefaultKmallocIters, 0);
@@ -593,6 +595,20 @@ void CmdBench(u32 argc, char** argv)
         const auto r = RunWakeup(iters);
         PrintRow(r);
         EmitSummary(r);
+        return;
+    }
+    if (StrEq(sub, "sched"))
+    {
+        const u64 secs = resolve_iters(3);
+        if (secs == 0)
+        {
+            return;
+        }
+        const u32 window = (secs > 60) ? 60u : static_cast<u32>(secs);
+        if (!::duetos::core::diag::SchedBenchRun(window, &ConsoleWrite))
+        {
+            ConsoleWriteln("BENCH: sched benchmark did not complete");
+        }
         return;
     }
     if (StrEq(sub, "all"))
