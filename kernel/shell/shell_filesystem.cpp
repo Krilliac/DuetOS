@@ -58,7 +58,10 @@ u32 ParseLineCount(u32 argc, char** argv, u32 default_n, u32* path_idx_out)
                 n = default_n;
                 break;
             }
-            n = n * 10 + static_cast<u32>(argv[1][i] - '0');
+            u64 wide = n;
+            if (!AccumulateDigit(&wide, 10, static_cast<u64>(argv[1][i] - '0'), 0xFFFFFFFFull))
+                wide = 0xFFFFFFFFull; // a line count: every line
+            n = static_cast<u32>(wide);
         }
         *path_idx_out = 2;
         return (n == 0) ? default_n : n;

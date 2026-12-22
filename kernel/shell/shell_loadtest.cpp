@@ -181,16 +181,15 @@ bool ParseU32(const char* s, u32* out)
     {
         return false;
     }
-    u32 v = 0;
+    u64 v = 0;
     for (u32 i = 0; s[i] != '\0'; ++i)
     {
-        if (s[i] < '0' || s[i] > '9')
+        if (s[i] < '0' || s[i] > '9' || !AccumulateDigit(&v, 10, static_cast<u64>(s[i] - '0'), 0xFFFFFFFFull))
         {
             return false;
         }
-        v = v * 10 + static_cast<u32>(s[i] - '0');
     }
-    *out = v;
+    *out = static_cast<u32>(v);
     return true;
 }
 

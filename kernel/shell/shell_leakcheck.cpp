@@ -161,7 +161,8 @@ bool ParseDecU64(const char* s, u64* out)
     {
         if (s[i] < '0' || s[i] > '9')
             return false;
-        v = v * 10 + u64(s[i] - '0');
+        if (!AccumulateDigit(&v, 10, u64(s[i] - '0'), ~0ull))
+            return false;
     }
     *out = v;
     return true;

@@ -145,7 +145,8 @@ bool ParseU64Str(const char* s, u64* out)
             d = static_cast<u64>(*s - 'A' + 10);
         else
             return false;
-        v = v * base + d;
+        if (!AccumulateDigit(&v, base, d, ~0ull))
+            return false;
     }
     *out = v;
     return true;

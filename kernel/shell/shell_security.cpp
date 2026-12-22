@@ -1483,7 +1483,8 @@ void CmdCaplog(u32 argc, char** argv)
                 ok = false;
                 break;
             }
-            v = v * 10 + static_cast<u64>(*s - '0');
+            if (!AccumulateDigit(&v, 10, static_cast<u64>(*s - '0'), ~0ull))
+                v = ~0ull; // a count: everything there is
             ok = true;
         }
         if (!ok)

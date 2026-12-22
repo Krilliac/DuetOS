@@ -490,6 +490,16 @@ const char* FatLeaf(const char* path);
 // `buf` (cap bytes) and returns `buf`.
 const char* DiskAliasPath(const char* path, char* buf, u32 cap);
 bool ParseU64Str(const char* s, u64* out);
+
+// *v = *v * base + digit. False, with *v unchanged, when that would exceed
+// `max`: every command that reads a number refuses or caps it, never wraps it.
+inline bool AccumulateDigit(u64* v, u32 base, u64 digit, u64 max)
+{
+    if (digit > max || *v > (max - digit) / base)
+        return false;
+    *v = *v * base + digit;
+    return true;
+}
 i64 ParseInt(const char* s);
 bool ParseI64(const char* s, i64* out);
 bool ParseU16Decimal(const char* s, u16* out);

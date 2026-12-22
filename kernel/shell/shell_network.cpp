@@ -1175,7 +1175,10 @@ void CmdWifi(u32 argc, char** argv)
                     n = 0;
                     break;
                 }
-                n = n * 10u + static_cast<u32>(*p - '0');
+                u64 wide = n;
+                if (!AccumulateDigit(&wide, 10, static_cast<u64>(*p - '0'), 0xFFFFFFFFull))
+                    wide = 0xFFFFFFFFull; // a count: everything there is
+                n = static_cast<u32>(wide);
             }
             max = n;
         }

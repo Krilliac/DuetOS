@@ -262,7 +262,11 @@ void CmdKill(u32 argc, char** argv)
             ConsoleWriteln("KILL: BAD TID");
             return;
         }
-        tid = tid * 10 + static_cast<u64>(argv[1][i] - '0');
+        if (!AccumulateDigit(&tid, 10, static_cast<u64>(argv[1][i] - '0'), ~0ull))
+        {
+            ConsoleWriteln("KILL: BAD TID");
+            return;
+        }
     }
     const auto r = duetos::sched::SchedKillByTid(tid);
     switch (r)
@@ -336,7 +340,8 @@ bool ParseTid(const char* s, u64* out)
     {
         if (s[i] < '0' || s[i] > '9')
             return false;
-        v = v * 10 + static_cast<u64>(s[i] - '0');
+        if (!AccumulateDigit(&v, 10, static_cast<u64>(s[i] - '0'), ~0ull))
+            return false;
     }
     *out = v;
     return true;
