@@ -30,7 +30,8 @@ namespace duetos::net::tls
 namespace
 {
 
-constexpr u64 kDnsPollTicks = 300;        // 3 s at the 100 Hz kernel tick
+constexpr u64 kDnsPollTicks = 300;        // 3 s at the 100 Hz kernel tick, for all attempts together
+constexpr u32 kDnsMaxAttempts = 3;
 constexpr u64 kRecvTimeoutTicks = 500;    // 5 s per blocking read
 constexpr u64 kFetchDeadlineTicks = 1000; // 10 s for the whole response
 
@@ -77,22 +78,29 @@ bool ResolveIpv4(const char* host, Ipv4Address* out)
 {
     if (ParseDottedQuad(host, out))
         return true;
-    u32 iface = kInvalidNetInterfaceIndex;
-    Ipv4InterfaceConfig cfg{};
-    if (!ActiveIpv4ConfigRead(&iface, &cfg, Ipv4ConfigRequirement::Dns))
-        return false;
-    DnsQueryReceipt receipt = kInvalidDnsQueryReceipt;
-    if (!NetDnsQueryA(iface, cfg.dns, host, &receipt))
-        return false;
-    for (u64 i = 0; i < kDnsPollTicks; ++i)
+    u64 polls = 0;
+    for (u32 attempt = 0; attempt < kDnsMaxAttempts; ++attempt)
     {
-        const DnsResult r = NetDnsResultWait(receipt, 1);
-        if (r.resolved)
+        u32 iface = kInvalidNetInterfaceIndex;
+        Ipv4InterfaceConfig cfg{};
+        if (!ActiveIpv4ConfigRead(&iface, &cfg, Ipv4ConfigRequirement::Dns))
+            return false;
+        DnsQueryReceipt receipt = kInvalidDnsQueryReceipt;
+        if (!NetDnsQueryA(iface, cfg.dns, host, &receipt))
+            return false;
+        DnsResult r{};
+        for (; polls < kDnsPollTicks && !r.superseded; ++polls)
         {
-            *out = r.ip;
-            return true;
+            r = NetDnsResultWait(receipt, 1);
+            if (r.resolved)
+            {
+                *out = r.ip;
+                return true;
+            }
         }
-        if (r.superseded)
+        // Superseded means that this lookup was pushed out or its interface came back, not that the name cannot be
+        // resolved: giving up here would turn a busy moment into "revocation status unavailable".
+        if (!r.superseded || r.no_such_name)
             return false;
     }
     return false;

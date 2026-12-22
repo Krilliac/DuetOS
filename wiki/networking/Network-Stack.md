@@ -625,7 +625,14 @@ and transaction id.
 - **Identical lookups share a query.** Every principal gets its own receipt, and only its owner can
   read it. This also keeps one id and port per question, so asking repeatedly gives a forger no more
   chances (RFC 5452 5). A lookup repeated after 1 s without an answer sends the same packet again.
-- **Fairness.** A process holds at most 4 slots; its fifth name replaces its own oldest lookup.
+- **Fairness.** No process can end another principal's lookup. A process waits for at most 4 names;
+  the fifth replaces its oldest lookup that nobody else waits for. If others wait for all four, the
+  process leaves the oldest and that query stays on the wire for them. Processes keep at most 6
+  slots busy together and hold 7 of the 8 places on one query, so the kernel's own lookups
+  (certificate revocation among them) always get in. When that share is used up, a further process
+  lookup is refused instead of pushing one out. Several processes together can
+  therefore still make other processes' lookups fail while theirs stay unanswered (at most 10 s per
+  name), but not the kernel's.
 - **Waiting.** `NetDnsResultWait` parks until the lookup is decided instead of polling every tick.
 - **"No such name"** (RCODE 3, or no A record, with AA or RA set) ends the wait at once:
   `superseded` with `no_such_name`. A server failure is not an answer about the name.

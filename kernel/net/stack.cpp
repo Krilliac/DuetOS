@@ -3105,10 +3105,12 @@ namespace
 {
 
 constexpr u32 kDnsSlots = 8;
-// Slots one process may keep waiting. Beyond it a new lookup replaces the process's own oldest one, so a process that
-// asks for many names cannot push out another's. The kernel's own lookups are not limited.
+// Lookups one process may wait for. At the limit a new name costs the process its own oldest lookup.
 constexpr u32 kDnsSlotsPerOwner = 4;
-constexpr u32 kDnsWaitersMax = 8;
+// Slots that processes may keep busy together. The rest is always there for the kernel's own lookups (certificate
+// revocation among them), so no number of processes can hold those up.
+constexpr u32 kDnsSlotsForProcesses = kDnsSlots - 2;
+constexpr u32 kDnsWaitersMax = 8; // the last place is the kernel's
 constexpr u64 kDnsResendTicks = kDnsTicksPerSecond;         // a repeated request sends a lost packet again after this
 constexpr u64 kDnsQueryLifeTicks = 10 * kDnsTicksPerSecond; // longer than any caller waits
 
@@ -3141,7 +3143,8 @@ struct DnsSlot
     u16 src_port; // 0 = no port bound
     u32 waiter_count;
     u32 query_name_len;
-    u64 query; // identity of this use of the slot
+    u64 query;   // identity of this use of the slot; a later one is larger
+    u64 decided; // place in the order of decided queries; 0 = not decided
     u64 started;
     u64 last_sent;
     u64 cache_epoch; // g_dns_cache_epoch when the query started; an older one must not fill the cache
@@ -3204,55 +3207,93 @@ DnsSlot* DnsFindTransactionLocked(u64 transaction, DnsWaiter* out_waiter)
     return nullptr;
 }
 
-// Take `owner` into the waiter list; the same owner always gets the same transaction. A ninth principal replaces the
-// one that waited longest.
+// Processes other than `except` that wait in `slot`.
+u32 DnsOtherProcessesLocked(const DnsSlot& slot, u64 except)
+{
+    u32 count = 0;
+    for (u32 i = 0; i < slot.waiter_count; ++i)
+        if (slot.waiters[i].owner != kDnsOwnerKernel && slot.waiters[i].owner != except)
+            ++count;
+    return count;
+}
+
+// Undecided queries that a process waits for.
+u32 DnsProcessSlotsLocked()
+{
+    u32 count = 0;
+    for (const DnsSlot& slot : g_dns_slots)
+        if (DnsPhaseActive(slot.phase) && DnsOtherProcessesLocked(slot, kDnsOwnerKernel) != 0)
+            ++count;
+    return count;
+}
+
+// Take `owner` into the waiter list; the same owner always gets the same transaction. 0 = no place for another process.
 u64 DnsJoinLocked(DnsSlot& slot, u64 owner)
 {
     for (u32 i = 0; i < slot.waiter_count; ++i)
         if (slot.waiters[i].owner == owner)
             return slot.waiters[i].transaction;
-    if (slot.waiter_count == kDnsWaitersMax)
+    if (owner != kDnsOwnerKernel)
     {
-        for (u32 i = 1; i < kDnsWaitersMax; ++i)
-            slot.waiters[i - 1] = slot.waiters[i];
-        --slot.waiter_count;
+        const u32 processes = DnsOtherProcessesLocked(slot, kDnsOwnerKernel);
+        // Joining a query that only the kernel waits for takes one of the processes' slots.
+        if (processes == kDnsWaitersMax - 1 || (processes == 0 && DnsProcessSlotsLocked() >= kDnsSlotsForProcesses))
+            return 0;
     }
     const DnsWaiter waiter{DnsNextTransactionLocked(), owner};
     slot.waiters[slot.waiter_count++] = waiter;
     return waiter.transaction;
 }
 
-// Pick the slot for a new query of `owner`, or nullptr when every slot is mid-start.
+// `owner` stops waiting in `slot`; its receipt reads superseded from now on.
+void DnsLeaveLocked(DnsSlot& slot, u64 owner)
+{
+    u32 kept = 0;
+    for (u32 i = 0; i < slot.waiter_count; ++i)
+        if (slot.waiters[i].owner != owner)
+            slot.waiters[kept++] = slot.waiters[i];
+    slot.waiter_count = kept;
+}
+
+// Pick the slot for a new query of `owner`, or nullptr to refuse it. An undecided query is given up only when `owner`
+// alone waits for it: whatever one principal asks, the lookups of the others stay.
 DnsSlot* DnsPickSlotLocked(u64 owner)
 {
-    DnsSlot* free_slot = nullptr;
-    DnsSlot* finished = nullptr;
-    DnsSlot* pending = nullptr;
-    DnsSlot* own_pending = nullptr;
+    DnsSlot* reusable = nullptr; // free, else decided longest ago: its callers had the most time to read it
+    DnsSlot* alone = nullptr;    // oldest query on the wire that only `owner` waits for
+    DnsSlot* shared = nullptr;   // the same, with others
     u32 own_active = 0;
-    const auto older = [](DnsSlot* best, DnsSlot* slot)
-    { return (best == nullptr || slot->query < best->query) ? slot : best; };
     for (DnsSlot& slot : g_dns_slots)
     {
-        const bool own = slot.waiter_count != 0 && slot.waiters[0].owner == owner;
-        if (DnsPhaseActive(slot.phase) && own)
-            ++own_active;
-        if (slot.phase == DnsPhase::Free)
-            free_slot = &slot;
-        else if (slot.phase == DnsPhase::Pending)
+        if (!DnsPhaseActive(slot.phase))
         {
-            pending = older(pending, &slot);
-            if (own)
-                own_pending = older(own_pending, &slot);
+            if (reusable == nullptr || slot.decided < reusable->decided)
+                reusable = &slot;
+            continue;
         }
-        else if (slot.phase != DnsPhase::Starting)
-            finished = older(finished, &slot);
+        bool own = false;
+        for (u32 i = 0; i < slot.waiter_count; ++i)
+            own = own || slot.waiters[i].owner == owner;
+        if (!own)
+            continue;
+        ++own_active;
+        DnsSlot*& oldest = (slot.waiter_count == 1) ? alone : shared;
+        if (slot.phase == DnsPhase::Pending && (oldest == nullptr || slot.query < oldest->query))
+            oldest = &slot;
     }
-    if (owner != kDnsOwnerKernel && own_active >= kDnsSlotsPerOwner)
-        return own_pending;
-    if (free_slot != nullptr)
-        return free_slot;
-    return finished != nullptr ? finished : pending;
+    if (owner == kDnsOwnerKernel)
+        return reusable != nullptr ? reusable : alone;
+
+    const bool room = DnsProcessSlotsLocked() < kDnsSlotsForProcesses;
+    if (own_active < kDnsSlotsPerOwner)
+        return room ? reusable : nullptr;
+    if (alone != nullptr)
+        return alone;
+    // Leaving a query makes room only if no other process waits for it.
+    if (shared == nullptr || reusable == nullptr || (!room && DnsOtherProcessesLocked(*shared, owner) != 0))
+        return nullptr;
+    DnsLeaveLocked(*shared, owner);
+    return reusable;
 }
 
 bool DnsPortTakenLocked(u16 port, const DnsSlot* except)
@@ -3483,6 +3524,7 @@ void DnsOnUdp(u32 iface_index, Ipv4Address src_ip, u16 src_port, u16 dst_port, c
     if (accepted)
     {
         current.phase = no_address ? DnsPhase::NoSuchName : DnsPhase::Answered;
+        current.decided = DnsNextTransactionLocked();
         current.result_ip = addrs[0];
         if (!current.mdns && current.cache_epoch == g_dns_cache_epoch)
         {
@@ -3648,7 +3690,9 @@ bool NetDnsQueryA(u32 iface_index, Ipv4Address resolver_ip, const char* name, u6
     MacAddress dst_mac = {};
 
     // A cached answer, or a query for the same name that is already out: no new query.
-    // Call with g_dns_lock held. True when `*out_receipt` is filled; resend_xid != 0 then asks for the packet again.
+    // Call with g_dns_lock held. True when that settles it: `*out_receipt` is filled, or the query has no place for
+    // another process (`refused`). resend_xid != 0 then asks for the packet again.
+    bool refused = false;
     u16 resend_xid = 0;
     u16 resend_port = 0;
     const auto share = [&]() -> bool
@@ -3675,8 +3719,13 @@ bool NetDnsQueryA(u32 iface_index, Ipv4Address resolver_ip, const char* name, u6
                 !IpEq(slot.resolver_ip, resolver_ip) ||
                 !DnsWireNameEqualCi(slot.query_name, slot.query_name_len, wire_name, name_len))
                 continue;
-            *out_receipt =
-                DnsQueryReceipt{.binding = binding, .transaction = DnsJoinLocked(slot, owner), .owner = owner};
+            const u64 joined = DnsJoinLocked(slot, owner);
+            if (joined == 0)
+            {
+                refused = true;
+                return true;
+            }
+            *out_receipt = DnsQueryReceipt{.binding = binding, .transaction = joined, .owner = owner};
             if (slot.phase == DnsPhase::Pending && now - slot.last_sent >= kDnsResendTicks)
             {
                 slot.last_sent = now;
@@ -3692,7 +3741,7 @@ bool NetDnsQueryA(u32 iface_index, Ipv4Address resolver_ip, const char* name, u6
     bool shared = share();
     sync::SpinLockRelease(g_dns_lock, state_flags);
     if (shared && resend_xid == 0)
-        return true;
+        return !refused;
 
     // Resolve the L2 destination. First try direct resolver IP;
     // on miss, resolve and use the gateway. (The mDNS group maps to its multicast MAC.)
@@ -3721,7 +3770,7 @@ bool NetDnsQueryA(u32 iface_index, Ipv4Address resolver_ip, const char* name, u6
     if (shared)
     {
         sync::SpinLockRelease(g_dns_lock, state_flags);
-        return true;
+        return !refused;
     }
     const u64 now = NowTicks();
     u32 old_count = DnsCollectPortsLocked(now, old_ports);
@@ -3734,7 +3783,6 @@ bool NetDnsQueryA(u32 iface_index, Ipv4Address resolver_ip, const char* name, u6
         return false;
     }
     DnsSlot& slot = *picked;
-    const bool evicted = slot.phase == DnsPhase::Pending;
     if (UdpBindingReceiptIsValid(slot.udp_binding))
         old_ports[old_count++] = slot.udp_binding;
     // Two queries on one port would share a binding, and ending one would end the other.
@@ -3759,8 +3807,7 @@ bool NetDnsQueryA(u32 iface_index, Ipv4Address resolver_ip, const char* name, u6
     slot.query_name_len = name_len;
     memcpy(slot.query_name, wire_name, name_len);
     sync::SpinLockRelease(g_dns_lock, state_flags);
-    if (evicted)
-        DnsSignal();
+    DnsSignal(); // an older lookup of this owner may have ended
 
     // The UDP demux table is small: give back the ports of finished queries before taking a new one.
     for (u32 i = 0; i < old_count; ++i)

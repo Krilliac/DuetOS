@@ -652,7 +652,7 @@ struct DnsResult
     bool resolved;
     Ipv4Address ip;
     // True when no answer will ever come for this receipt: the name does not
-    // exist, other lookups pushed the query out, it failed, or its interface
+    // exist, the same owner asked for too many other names, it failed, or its interface
     // was rebound. A poller should stop waiting; asking again is allowed and,
     // for a name that does not exist, costs no packet.
     bool superseded;
@@ -699,7 +699,9 @@ inline constexpr bool DnsQueryReceiptIsValid(DnsQueryReceipt receipt)
 /// DNS server (typically the DHCP-supplied value or 10.0.2.3 for
 /// QEMU SLIRP). Returns false on oversized name, malformed
 /// labels, interface missing, or unresolved L2 destination
-/// after direct ARP + gateway fallback attempts.
+/// after direct ARP + gateway fallback attempts, and for a process
+/// when other processes' lookups fill the table: nobody's lookup is
+/// dropped for another principal's.
 ///
 /// Only the receipt-bearing overloads exist: a caller that holds no receipt
 /// cannot tell its own answer from another caller's.

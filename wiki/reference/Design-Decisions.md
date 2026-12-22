@@ -18978,11 +18978,13 @@ Rejected:
 
 - One cache for the system, filled only from validated plain-DNS answers, keyed by name, resolver and interface generation. See [Network Stack](../networking/Network-Stack.md).
 - Eight query slots; the same question from several callers is one query with one receipt per principal.
+- A query is given up only by the principal that alone waits for it. Two slots and one place per query are kept for the kernel.
 
 Rejected:
 - A cache per process: most lookups come from short-lived kernel callers, and the timing leak it avoids says only that some program looked a name up.
 - Caching the CNAME target or additional records under their own names: they were not asked for, and accepting them is the classic poisoning path.
 - A second query with a new id for a repeated question: each open id is one more target for a forger.
+- Replacing the oldest lookup when the table is full: any process could then cancel another's lookup, or a revocation check's. The newcomer is refused instead.
 - Hooking the auth session-change callback: it has one owner (`security/grace.cpp`); the resolver compares the session generation instead.
 
 ### Sharded CRLs count only for their own distribution point (2026-12-21, a-tcp-dns)
