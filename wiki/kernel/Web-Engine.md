@@ -83,6 +83,12 @@ stack slot, starting at every depth, and fails when a run passes the end.
 `tools/debug/native-recursion-report.py` lists the call cycles without a check
 and the measured frame sizes of a build.
 
+The step budget also pays for work on text whose size the script chose, one
+step per 64 characters (`Interp::Charge`): searches, comparisons, and the walk
+to a UTF-16 index in non-ASCII text. New natives that loop over a string or an
+array must call `Tick()` or `Charge()` too. Natives that copy text and property
+lookups are not counted yet; see the [Roadmap](../reference/Roadmap.md).
+
 The **parser** recurses on the native kernel stack (the Pratt expression
 chain *and* the statement-brace chain `ParseStatement`→`ParseBlock`,
 whose frame carries a 2 KiB `tmp[256]`). Because per-level byte cost

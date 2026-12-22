@@ -720,9 +720,9 @@ Result<JsValue> EvalBinaryOp(Interp& I, Op op, JsValue a, JsValue b)
         return JsValue::Bool(is);
     }
     if (op == Op::StrictEq)
-        return JsValue::Bool(StrictEquals(a, b));
+        return JsValue::Bool(StrictEqualsCharged(I, a, b));
     if (op == Op::StrictNotEq)
-        return JsValue::Bool(!StrictEquals(a, b));
+        return JsValue::Bool(!StrictEqualsCharged(I, a, b));
 
     if (op == Op::Add)
     {
@@ -781,7 +781,7 @@ Result<JsValue> EvalBinaryOp(Interp& I, Op op, JsValue a, JsValue b)
         int cmp = 0;
         if (a.type == JsType::String && b.type == JsType::String)
         {
-            cmp = CompareStringsUtf16(a.as.str, b.as.str);
+            cmp = CompareStringsCharged(I, a.as.str, b.as.str);
         }
         else
         {

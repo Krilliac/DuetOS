@@ -486,33 +486,29 @@ const char* TypeofString(const JsValue& v)
 
 // ----------------------- equality -----------------------
 
-static bool StrEq(const JsString* a, const JsString* b)
+static bool StrEq(const JsString* a, const JsString* b, u32& looked)
 {
+    looked = 0;
     if (a == b)
         return true;
     if (!a || !b)
         return (!a || a->len == 0) && (!b || b->len == 0);
     if (a->len == b->len)
     {
-        bool same = true;
-        for (u32 i = 0; i < a->len; ++i)
-        {
-            if (a->data[i] != b->data[i])
-            {
-                same = false;
-                break;
-            }
-        }
-        if (same)
+        while (looked < a->len && a->data[looked] == b->data[looked])
+            ++looked;
+        if (looked == a->len)
             return true;
     }
     if (JsStrIsAscii(a) && JsStrIsAscii(b))
         return false;
-    return CompareStringsUtf16(a, b) == 0;
+    return CompareStringsUtf16(a, b, &looked) == 0;
 }
 
-bool StrictEquals(const JsValue& a, const JsValue& b)
+bool StrictEquals(const JsValue& a, const JsValue& b, u32* looked)
 {
+    if (looked)
+        *looked = 0;
     if (a.type != b.type)
         return false;
     switch (a.type)
@@ -525,7 +521,13 @@ bool StrictEquals(const JsValue& a, const JsValue& b)
     case JsType::Number:
         return NumCompare(a, b) == 0;
     case JsType::String:
-        return StrEq(a.as.str, b.as.str);
+    {
+        u32 compared = 0;
+        const bool equal = StrEq(a.as.str, b.as.str, compared);
+        if (looked)
+            *looked = compared;
+        return equal;
+    }
     case JsType::Object:
         return a.as.obj == b.as.obj;
     case JsType::Function:
@@ -536,6 +538,22 @@ bool StrictEquals(const JsValue& a, const JsValue& b)
     return false;
 }
 
+bool StrictEqualsCharged(Interp& I, const JsValue& a, const JsValue& b)
+{
+    u32 looked = 0;
+    const bool equal = StrictEquals(a, b, &looked);
+    I.Charge(looked);
+    return equal;
+}
+
+int CompareStringsCharged(Interp& I, const JsString* a, const JsString* b)
+{
+    u32 looked = 0;
+    const int order = CompareStringsUtf16(a, b, &looked);
+    I.Charge(looked);
+    return order;
+}
+
 static JsValue StringToNumberValue(const char* s, u32 len);
 
 // Loose == with full ToPrimitive / StringToNumber / Symbol semantics and
@@ -543,7 +561,7 @@ static JsValue StringToNumberValue(const char* s, u32 len);
 Result<bool> LooseEqualsResult(Interp& I, const JsValue& a, const JsValue& b)
 {
     if (a.type == b.type)
-        return StrictEquals(a, b);
+        return StrictEqualsCharged(I, a, b);
     if ((a.type == JsType::Null && b.type == JsType::Undefined) ||
         (a.type == JsType::Undefined && b.type == JsType::Null))
         return true;

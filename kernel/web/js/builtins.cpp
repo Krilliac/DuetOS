@@ -1153,24 +1153,17 @@ static Result<JsValue> UnitString(Interp& I, u32 u)
     return MakeStrVal(I.arena, buf, n);
 }
 
-static void ChargeSeek(Interp& I, u32 distance)
-{
-    const u64 steps = distance / 64u;
-    I.stepBudget = steps < I.stepBudget ? I.stepBudget - steps : 0;
-}
-
 // A unit index into a non-ASCII string is found by walking: charge that walk,
-// before it is made. The budget stops at 0 and the next Tick() raises the
-// Timeout, so one walk is the most a script gets on credit.
+// before it is made. One walk is the most a script gets on credit.
 static void ChargeUnitSeek(Interp& I, const JsString* s, u32 unit)
 {
-    ChargeSeek(I, JsStrSeekUnits(s, unit));
+    I.Charge(JsStrSeekUnits(s, unit));
 }
 
 // Unit index of the regular expression match at byte `b`, charged the same way.
 static JsValue MatchIndex(Interp& I, const JsString* s, u32 b)
 {
-    ChargeSeek(I, JsStrSeekBytes(s, b));
+    I.Charge(JsStrSeekBytes(s, b));
     return JsValue::Int(static_cast<i64>(JsStrByteToUnit(s, b)));
 }
 
@@ -1582,6 +1575,16 @@ static Result<JsValue> StrSubstr(Interp& I, const JsValue& recv, const JsValue* 
     return JsStrSliceUnits(I, s, start, start + count);
 }
 
+// Whether `text` starts with all of `pat` (both ASCII, and long enough).
+static Result<JsValue> AsciiStartsWith(Interp& I, const char* text, const JsString* pat)
+{
+    u32 same = 0;
+    while (same < pat->len && text[same] == pat->data[same])
+        ++same;
+    I.Charge(same);
+    return JsValue::Bool(same == pat->len);
+}
+
 static Result<JsValue> StrStartsWith(Interp& I, const JsValue& recv, const JsValue* args, u32 argc)
 {
     const JsString* s = recv.as.str;
@@ -1597,12 +1600,7 @@ static Result<JsValue> StrStartsWith(Interp& I, const JsValue& recv, const JsVal
     if (plen == 0)
         return JsValue::Bool(true);
     if (JsStrIsAscii(s) && JsStrIsAscii(pat))
-    {
-        for (u32 i = 0; i < plen; ++i)
-            if (s->data[pos + i] != pat->data[i])
-                return JsValue::Bool(false);
-        return JsValue::Bool(true);
-    }
+        return AsciiStartsWith(I, s->data + pos, pat);
     u32 work = 0;
     Utf16Cursor cur{0, 0};
     if (!SeekCursorToUnit(I, s, pos, work, cur))
@@ -1635,12 +1633,7 @@ static Result<JsValue> StrEndsWith(Interp& I, const JsValue& recv, const JsValue
         return JsValue::Bool(true);
     const u32 startU = endU - plen;
     if (JsStrIsAscii(s) && JsStrIsAscii(pat))
-    {
-        for (u32 i = 0; i < plen; ++i)
-            if (s->data[startU + i] != pat->data[i])
-                return JsValue::Bool(false);
-        return JsValue::Bool(true);
-    }
+        return AsciiStartsWith(I, s->data + startU, pat);
     u32 work = 0;
     Utf16Cursor cur{0, 0};
     if (!SeekCursorToUnit(I, s, startU, work, cur))
@@ -2561,7 +2554,17 @@ static Result<JsValue> ArrJoin(Interp& I, const JsValue& recv, const JsValue* ar
     return JsValue::Str(joined);
 }
 
-static Result<JsValue> ArrIndexOf(Interp&, const JsValue& recv, const JsValue* args, u32 argc)
+// One step of a search through an array, before element `i`: false when the
+// budget is gone, also when a comparison before this one used it up.
+static bool TickArraySearch(Interp& I, u32 i)
+{
+    if (I.stepBudget != 0 && ((i & 63u) != 0u || I.Tick()))
+        return true;
+    I.hasPendingThrow = false;
+    return false;
+}
+
+static Result<JsValue> ArrIndexOf(Interp& I, const JsValue& recv, const JsValue* args, u32 argc)
 {
     JsObject* arr = recv.as.obj;
     JsValue target = ArgOr(args, argc, 0);
@@ -2573,12 +2576,16 @@ static Result<JsValue> ArrIndexOf(Interp&, const JsValue& recv, const JsValue* a
     if (from >= static_cast<i64>(arr->length))
         return JsValue::Int(-1);
     for (u32 i = static_cast<u32>(from); i < arr->length; ++i)
-        if (StrictEquals(arr->elems[i], target))
+    {
+        if (!TickArraySearch(I, i))
+            return Err{ErrorCode::Timeout};
+        if (StrictEqualsCharged(I, arr->elems[i], target))
             return JsValue::Int(static_cast<i64>(i));
+    }
     return JsValue::Int(-1);
 }
 
-static Result<JsValue> ArrIncludes(Interp&, const JsValue& recv, const JsValue* args, u32 argc)
+static Result<JsValue> ArrIncludes(Interp& I, const JsValue& recv, const JsValue* args, u32 argc)
 {
     JsObject* arr = recv.as.obj;
     JsValue target = ArgOr(args, argc, 0);
@@ -2592,9 +2599,11 @@ static Result<JsValue> ArrIncludes(Interp&, const JsValue& recv, const JsValue* 
     bool targetNaN = NumIsNaN(target);
     for (u32 i = static_cast<u32>(from); i < arr->length; ++i)
     {
+        if (!TickArraySearch(I, i))
+            return Err{ErrorCode::Timeout};
         if (targetNaN && NumIsNaN(arr->elems[i]))
             return JsValue::Bool(true);
-        if (StrictEquals(arr->elems[i], target))
+        if (StrictEqualsCharged(I, arr->elems[i], target))
             return JsValue::Bool(true);
     }
     return JsValue::Bool(false);
@@ -3076,7 +3085,7 @@ static Result<JsValue> ArrSort(Interp& I, const JsValue& recv, const JsValue* ar
                 }
                 else
                 {
-                    takeRight = CompareStringsUtf16(srcKeys[i], srcKeys[j]) > 0;
+                    takeRight = CompareStringsCharged(I, srcKeys[i], srcKeys[j]) > 0;
                 }
                 if (takeRight)
                 {
@@ -3220,7 +3229,7 @@ static Result<JsValue> ObjHasOwn(Interp& I, const JsValue* args, u32 argc)
     return JsValue::Bool(ObjHas(target.as.obj, ks->data, ks->len));
 }
 
-static Result<JsValue> ObjIs(const JsValue* args, u32 argc)
+static Result<JsValue> ObjIs(Interp& I, const JsValue* args, u32 argc)
 {
     JsValue a = ArgOr(args, argc, 0);
     JsValue b = ArgOr(args, argc, 1);
@@ -3238,7 +3247,7 @@ static Result<JsValue> ObjIs(const JsValue* args, u32 argc)
             return JsValue::Bool(isNegZero(a) == isNegZero(b));
         return JsValue::Bool(NumCompare(a, b) == 0);
     }
-    return JsValue::Bool(StrictEquals(a, b));
+    return JsValue::Bool(StrictEqualsCharged(I, a, b));
 }
 
 // --------------------- Number.prototype.* ---------------------
@@ -7225,7 +7234,7 @@ Result<JsValue> CallNative(Interp& I, u16 id, const JsValue& recv, const JsValue
     case kExtObjHasOwn:
         return ObjHasOwn(I, args, argc);
     case kExtObjIs:
-        return ObjIs(args, argc);
+        return ObjIs(I, args, argc);
 
     case kObjKeys:
     case kObjValues:

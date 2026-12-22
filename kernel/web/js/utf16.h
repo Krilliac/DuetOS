@@ -310,9 +310,12 @@ inline i32 NextUtf16Unit(const JsString* s, Utf16Cursor& cur)
 // IsLessThan semantics, BS53). Returns -1, 0, or +1. Equivalent WTF-8
 // encodings (e.g. unfused ED A0 80 ED B0 80 vs fused F0 90 80 80) decode to
 // identical UTF-16 code-unit streams and return 0, and malformed bytes fall
-// back symmetrically to single-byte units.
-inline int CompareStringsUtf16(const JsString* x, const JsString* y)
+// back symmetrically to single-byte units. `looked` receives how many bytes of
+// `x` were compared.
+inline int CompareStringsUtf16(const JsString* x, const JsString* y, u32* looked = nullptr)
 {
+    if (looked)
+        *looked = 0;
     if (x == y)
         return 0;
     const u32 lx = x ? x->len : 0;
@@ -331,6 +334,8 @@ inline int CompareStringsUtf16(const JsString* x, const JsString* y)
             return bx < by ? -1 : 1;
         ++i;
     }
+    if (looked)
+        *looked = i;
     if (i == lx && i == ly)
         return 0;
     if (i == lx)
@@ -350,7 +355,11 @@ inline int CompareStringsUtf16(const JsString* x, const JsString* y)
             }
         }
         if (same)
+        {
+            if (looked)
+                *looked = lx;
             return 0;
+        }
     }
     Utf16Cursor cx{i, 0};
     Utf16Cursor cy{i, 0};
@@ -358,6 +367,8 @@ inline int CompareStringsUtf16(const JsString* x, const JsString* y)
     {
         const i32 ux = NextUtf16Unit(x, cx);
         const i32 uy = NextUtf16Unit(y, cy);
+        if (looked)
+            *looked = cx.bytePos;
         if (ux != uy)
             return ux < uy ? -1 : 1;
         if (ux < 0)

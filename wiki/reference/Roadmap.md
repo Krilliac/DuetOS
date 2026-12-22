@@ -1468,3 +1468,8 @@ profiler have landed — see [Live Updates](../tooling/Live-Updates.md) and
 - **Recently used and pinned apps are not persisted or editable.** The recent list (`DuetStartMenuState::NoteLaunched`) lives for one boot; the pinned set is the fixed `kAeroStartPinnedApps`. Persist both in `SESSION.CFG` and add a pin / unpin gesture.
 - **Switch to TTY has no pointer path.** The classic Start menu's SYSTEM submenu carried it; it is Ctrl+Alt+T only now.
 - **Aero start menu still has its own app list and executor** (`AeroStartMenuState`, `ExecuteAeroStartAction`) beside the Quick Launcher catalog the Duet start menu uses; its "Recent & open" section lists hidden boot-time app windows as open and hands their titles to `FilesOpenPath` as if they were paths (refused with a toast). Move it onto `QuickLauncherCoreState` too, so those rows focus their window.
+
+### Web scripts: steps for copies and property lookups (s-js-depth)
+
+- **Natives that copy text or arrays** (`slice`, `trim`, `repeat`, case mapping, `join`, `concat`, string `+`, `JSON.stringify`, `Object.keys` in `kernel/web/js/`) cost a fixed number of steps whatever the size. Charge the arena bytes a call allocates, with `Interp::Charge`.
+- **Property lookup** (`FindSlot` in `kernel/web/js/object.cpp`) scans every slot and compares whole keys uncounted, so filling one object with many properties takes quadratic time. Give large objects a hash index, or count the slots looked at.

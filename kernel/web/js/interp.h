@@ -180,6 +180,15 @@ struct Interp
         --stepBudget;
         return true;
     }
+
+    // Pay for work whose size the script chose: one step per 64 characters.
+    // The budget stops at 0 and the next Tick() raises the Timeout, so a caller
+    // that loops over such work must look at `stepBudget` itself.
+    void Charge(u32 characters)
+    {
+        const u64 steps = characters / 64u;
+        stepBudget = steps < stepBudget ? stepBudget - steps : 0;
+    }
 };
 
 // Function.prototype.bind payload (JsFunction::nativeCtx of a kFnBound
@@ -315,8 +324,12 @@ u32 ValueToChars(const JsValue& v, char* out, u32 cap);
 // Allocate an arena JsString from raw chars.
 JsString* MakeString(Arena& a, const char* s, u32 n);
 
-// Strict (===) and loose (==) equality.
-bool StrictEquals(const JsValue& a, const JsValue& b);
+// Strict (===) and loose (==) equality. `looked` receives how many bytes of a
+// string were compared; StrictEqualsCharged takes them from the step budget,
+// which is what every comparison a script can ask for must use.
+bool StrictEquals(const JsValue& a, const JsValue& b, u32* looked = nullptr);
+bool StrictEqualsCharged(Interp& I, const JsValue& a, const JsValue& b);
+int CompareStringsCharged(Interp& I, const JsString* a, const JsString* b);
 bool LooseEquals(Interp& I, const JsValue& a, const JsValue& b);
 Result<bool> LooseEqualsResult(Interp& I, const JsValue& a, const JsValue& b);
 
