@@ -191,8 +191,9 @@ the audible result is unverified (DuetOS audio is QEMU-smoke-only).
   `SYS_AUDIO_DEVICE_INFO` require `kCapAudioCapture` (cap 14,
   `kernel/syscall/audio_syscall.cpp`). `kCapInput` does not grant
   recording. No built-in role except `root` holds it; grant it
-  explicitly (`elevate AudioCapture`). Without it the caller sees no
-  capture device and the microphone is never started. The refusal is not
+  explicitly (`elevate AudioCapture`). The trusted set
+  (`CapSetTrusted()`) holds every cap, this one included. Without it the
+  caller sees no capture device and the microphone is never started. The refusal is not
   counted as a sandbox denial, so a polling capless app is not killed.
   Playback is ungated by design: it is an output, each process mixes only
   through its own producer cursor (it cannot read, overwrite or silence
