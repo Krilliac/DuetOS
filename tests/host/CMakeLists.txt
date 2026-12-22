@@ -11615,6 +11615,9 @@ target_compile_definitions(test_settings_saved_mode PRIVATE DUETOS_HOST_TEST=1)
 # so no caller can skip the window relayout or the compositor lock.
 add_test(NAME modeset_single_path_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-modeset-single-path-contract.py")
 
+# d-gpu: IA32_PAT is per-CPU, so AP bring-up and S3 resume both program it.
+add_test(NAME pat_every_cpu_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-pat-every-cpu-contract.py")
+
 # LG-02: UI sound cues are raised under the compositor lock, so a caller must
 # never wait out the tone.
 add_host_test(sound_cue)
