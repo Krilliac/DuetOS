@@ -4,7 +4,7 @@
 >
 > **Execution context:** Kernel — boot bring-up (process context, before SMP); per-device domain map/unmap from driver init/teardown (process context); VT-d fault IRQ (vector `0x58`) feeds a lock-free fault ring drained at heartbeat cadence
 >
-> **Maturity:** v0 — Intel VT-d discovery → decode → identity page tables → enable is complete and **ON by default** (`DUETOS_IOMMU_ENABLE=ON`; identity map + GCMD.TE when a DMAR is present); Wave 23 adds runtime `iommu=off|passthrough|strict` (`IommuPolicyMode` / `IommuSetPolicyMode`) and `IommuRegisterCriticalUnityRegion` (protecting the UEFI GOP framebuffer across boot handoff); AMD-Vi identity/command/event paths and DMAR fault-IRQ (`0x58`) remain unverified on real AMD/Intel bare-metal silicon
+> **Maturity:** v0 — Intel VT-d discovery → decode → page tables → enable is complete and **ON by default** (`DUETOS_IOMMU_ENABLE=ON`; GCMD.TE when a DMAR is present). The default strict policy gives unclaimed devices a unity-only domain and drivers per-device domains; the 512 GiB identity tree is used only at xHCI's explicit request or with `iommu=passthrough`. Wave 23 adds runtime `iommu=off|passthrough|strict` (`IommuPolicyMode` / `IommuSetPolicyMode`) and `IommuRegisterCriticalUnityRegion` (protecting the UEFI GOP framebuffer across boot handoff); AMD-Vi identity/command/event paths and DMAR fault-IRQ (`0x58`) remain unverified on real AMD/Intel bare-metal silicon
 
 ## Overview
 
@@ -122,17 +122,22 @@ etc.). Slice 27b is **read-only** — no control bits written.
 
 ### Intel VT-d page tables — `kernel/drivers/iommu/vtd_paging.h`
 
-`VtdPagingInit()` allocates a root table, a single shared context table, and a
-shared second-level page-table tree that **identity-maps** physical memory 1:1
-(IOVA == phys). Identity passthrough is the conservative default that turns the
-IOMMU on without breaking existing DMA: drivers keep handing devices physical
-addresses and the IOMMU translates them to themselves. `VtdWalk(bus, dev, func,
-iova)` is a software walk that simulates the hardware translation for tests.
+`VtdPagingInit()` allocates a root table, a single shared context table, and two
+second-level trees: one that **identity-maps** 512 GiB of physical memory
+(IOVA == phys) and, under the default strict policy, a **unity-only** one that
+holds just the firmware regions. Every context entry starts on the unity-only
+tree, so a device no driver has claimed reaches only those regions. Drivers that
+attach get per-device domains. The identity tree is used only at xHCI's explicit
+request or with `iommu=passthrough` (a unit with hardware pass-through skips the
+tree then). See [DP-20](#dp-20-per-device-dma-domains-in-strict). `VtdWalk(bus,
+dev, func, iova)` is a software walk that simulates the hardware translation for
+tests.
 
 - AGAW: 3-level (39-bit) by default, 4-level (48-bit) when a firmware region
   lies above 512 GiB or the unit lacks 39-bit support.
-- Memory cost: **12 KiB per IOMMU** (root + shared context + shared PDPT of
-  512×1 GiB identity leaves). All 256 root entries share one context table.
+- Memory cost: **12 KiB** for the identity side (root + shared context + shared
+  PDPT of 512×1 GiB identity leaves), plus the unity-only tree under strict.
+  All 256 root entries share one context table.
   The 1 GiB (level-3 PS) leaves need SLLPS 1 GiB support on every unit
   (`VtdAllIommusSupport1G`); without it the base window is built from 2 MiB
   leaves (one extra PD page per GiB, about 2 MiB of tables) and a unit with
@@ -191,10 +196,9 @@ via DMA. See [Driver and Fault Domains](../security/Driver-Domains.md).
 
 - One-time boot cost: a handful of ACPI-table reads, a few MMIO register reads
   per DRHD, and three 4 KiB frame allocations per IOMMU.
-- With translation enabled, the hardware IOTLB caches translations; identity
-  passthrough with 1 GiB super-pages keeps the page-walk depth at one level, so
-  the steady-state DMA overhead is negligible. The per-device
-  domains below trade some of that for isolation.
+- With translation enabled, the hardware IOTLB caches translations. The identity
+  tree with 1 GiB super-pages keeps the page-walk depth at one level; the
+  per-device domains below trade some of that for isolation.
 
 ## DP-20: per-device DMA domains in Strict
 
@@ -571,7 +575,7 @@ resolved over the device table by `pci::PciDmaAlias`).
 | Symptom | Likely cause / fix |
 |---------|--------------------|
 | `[dmar] present=0` / `[ivrs] present=0` under QEMU | No IOMMU emulated. Launch with `-device intel-iommu` (Intel) to exercise the VT-d path. |
-| Device DMA breaks after enabling `DUETOS_IOMMU_ENABLE` | An RMRR/IVMD region the firmware requires wasn't identity-mapped, or the device needs a region outside the 0..512 GiB identity window. Check the `[vtd]`/`[dmar]` boot lines for the RMRR list. |
+| Device DMA breaks after enabling `DUETOS_IOMMU_ENABLE` | Under strict, its driver attached no domain and requested no legacy identity, so it reaches only firmware regions (look for its `[iommu] domain` line). Otherwise an RMRR/IVMD region the firmware requires wasn't mapped; check the `[vtd]`/`[dmar]` boot lines for the RMRR list. |
 | Boot panics in `boot/iommu` with "DMAR/IVRS table was rejected" | `DUETOS_IOMMU_REQUIRE` is set and firmware handed over a malformed or truncated DMAR/IVRS; the `[dmar] present=no (parse rejected the table)` line precedes it. Fix the firmware table (BIOS update) or boot a non-REQUIRE kernel. |
 | Boot panics in `boot/iommu` | `DUETOS_IOMMU_REQUIRE` is set but `IommuEnableAtBoot` failed — read the preceding `[iommu]`/`[vtd]` lines for the failing step (map failed, `RTPS`/`TES` timeout, paging not built). |
 | `VtdProgramAndEnable` returns `Timeout` | `GSTS.RTPS` or `GSTS.TES` didn't flip within the hardware bound — usually a wrong RTADDR or a register window mapped at the wrong offset. |
