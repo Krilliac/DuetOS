@@ -217,6 +217,14 @@ class LinuxPipeWaitCancellationContract(unittest.TestCase):
             for call in calls:
                 self.assertIn(call, body, signature)
             self.assertNotIn("WaitQueueWakeOne(", body, signature)
+        # Peek and tee leave the bytes where they are: the next reader is woken,
+        # but the epochs, which are also the EPOLLET tokens, stay.
+        look = function_body(PIPE_SOURCE, r"void\s+PipePassReadWakeLocked")
+        self.assertIn("WaitQueueWakeOne(&p.read_wq)", look)
+        self.assertNotIn("WaitSequencePublishLocked", look)
+        self.assertNotIn("write_wq", look)
+        self.assertIn("PipePassReadWakeLocked(p)", function_body(PIPE_SOURCE, r"i64\s+PipeReadTake"))
+        self.assertIn("PipePassReadWakeLocked(src)", function_body(PIPE_SOURCE, r"i64\s+PipeMoveImpl"))
 
     def test_nonblocking_pipe_io_decides_under_the_pool_lock(self) -> None:
         # B26: O_NONBLOCK must be decided where the blocking twin would park,

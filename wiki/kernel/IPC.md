@@ -221,8 +221,12 @@ same kernel object.
   task moves only its own request, so a bare wake-one stranded every parked
   reader (or writer) after the first; e.g. two parked 1-byte readers and one
   2-byte write left the second reader parked with a byte in the ring
-  (triage B6, fixed 2026-12-13). Splice and tee signal both pipes. A
-  blocking splice/tee that is woken on one pipe but cannot use the wake
+  (triage B6, fixed 2026-12-13). Splice signals both pipes. A peek, and a
+  tee on its source, take nothing out: they wake the next reader and leave
+  `read_sequence` / `write_sequence` alone (`PipePassReadWakeLocked`), because
+  those are also the change tokens of `EPOLLET` watches (`PipePollTokens`) and
+  a program that peeks at an incomplete message would be woken by its own
+  peek. A blocking splice/tee that is woken on one pipe but cannot use the wake
   (it then parks on the other pipe, or returns EOF / -EPIPE) passes that
   wake on first (`PipePassBatonLocked`), so a plain reader or writer
   queued behind it on the same queue is not stranded. Re-parking on the
