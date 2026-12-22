@@ -124,6 +124,35 @@ void EventRingPublishKind(EventKind, u32, u64, u64, const char*)
 }
 } // namespace duetos::security
 
+// The `policy` command itself, verbatim from shell_security.cpp.
+namespace duetos::core::shell::internal
+{
+std::string g_console;
+int g_exit = 0;
+bool StrEq(const char* a, const char* b)
+{
+    return std::string(a) == b;
+}
+void ConsoleWrite(const char* s)
+{
+    g_console += s;
+}
+void ConsoleWriteln(const char* s)
+{
+    g_console += s;
+    g_console += '\n';
+}
+void ShellSetExit(int code)
+{
+    g_exit = code;
+}
+bool RequireAdmin(const char*)
+{
+    return true;
+}
+#include "plm_cmd_policy.inc"
+} // namespace duetos::core::shell::internal
+
 namespace
 {
 using namespace duetos::security;
@@ -200,10 +229,45 @@ void TestSelfTestStillRestores()
     EXPECT_TRUE(g_owned == WriteGuardMode::Advisory);
     EXPECT_TRUE(PolicyCurrent().profile == PolicyProfile::Default);
 }
+
+std::string RunPolicy(const char* sub, const char* arg)
+{
+    namespace shell = duetos::core::shell::internal;
+    char cmd[] = "policy";
+    std::string s = sub;
+    std::string a = arg;
+    char* argv[] = {cmd, s.data(), a.data()};
+    shell::g_console.clear();
+    shell::g_exit = 0;
+    shell::CmdPolicy(a.empty() ? 2 : 3, argv);
+    return shell::g_console;
+}
+
+// What the user is told: the modes in force, that they are not the profile's
+// any more, and a failure when a subsystem did not take its mode.
+void TestPolicyCommand()
+{
+    Boot();
+    EXPECT_TRUE(RunPolicy("set", "production").find("POLICY SET TO Production") != std::string::npos);
+    EXPECT_TRUE(RunPolicy("show", "").find("Production\n") != std::string::npos);
+    g_block = WriteGuardMode::Off;
+    const std::string shown = RunPolicy("show", "");
+    EXPECT_TRUE(shown.find("Production (modified)") != std::string::npos);
+    EXPECT_TRUE(shown.find("BLOCKGUARD     : OFF") != std::string::npos);
+
+    SetGuardMode(Mode::Off);
+    g_guard_refuses = true;
+    const std::string failed = RunPolicy("set", "production");
+    EXPECT_TRUE(failed.find("POLICY SET TO") == std::string::npos);
+    EXPECT_TRUE(failed.find("FAILED") != std::string::npos);
+    EXPECT_EQ(duetos::core::shell::internal::g_exit, 1);
+    g_guard_refuses = false;
+}
 } // namespace
 
 int main()
 {
+    TestPolicyCommand();
     TestSetProductionAfterADirectChange();
     TestCurrentReportsLiveModes();
     TestUnchangedModeIsNotSetAgain();

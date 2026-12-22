@@ -997,7 +997,9 @@ void CmdPolicy(u32 argc, char** argv)
     {
         const auto snap = sec::PolicyCurrent();
         ConsoleWrite("POLICY PROFILE : ");
-        ConsoleWriteln(sec::PolicyProfileName(snap.profile));
+        ConsoleWrite(sec::PolicyProfileName(snap.profile));
+        // A subsystem was switched on its own since the profile was applied.
+        ConsoleWriteln(sec::PolicyModesMatch(snap, sec::PolicyResolve(snap.profile)) ? "" : " (modified)");
         ConsoleWrite("GUARD          : ");
         ConsoleWriteln(sec::GuardModeName(snap.guard_mode));
         ConsoleWrite("PERSISTENCE    : ");
@@ -1005,6 +1007,10 @@ void CmdPolicy(u32 argc, char** argv)
         ConsoleWrite("BLOCKGUARD     : ");
         ConsoleWriteln(snap.write_guard_mode == duetos::drivers::storage::WriteGuardMode::Deny       ? "DENY"
                        : snap.write_guard_mode == duetos::drivers::storage::WriteGuardMode::Advisory ? "ADVISORY"
+                                                                                                     : "OFF");
+        ConsoleWrite("OWNED WRITES   : ");
+        ConsoleWriteln(snap.owned_write_mode == duetos::drivers::storage::WriteGuardMode::Deny       ? "DENY"
+                       : snap.owned_write_mode == duetos::drivers::storage::WriteGuardMode::Advisory ? "ADVISORY"
                                                                                                      : "OFF");
         ConsoleWriteln("USAGE: POLICY [SHOW|SET <PROFILE>|DIFF <PROFILE>]");
         return;
@@ -1028,6 +1034,14 @@ void CmdPolicy(u32 argc, char** argv)
             return;
         }
         sec::PolicySet(p, 0);
+        if (!sec::PolicyModesMatch(sec::PolicyCurrent(), sec::PolicyResolve(p)))
+        {
+            ShellSetExit(1);
+            ConsoleWrite("POLICY: FAILED, NOT EVERY MODE OF ");
+            ConsoleWrite(sec::PolicyProfileName(p));
+            ConsoleWriteln(" IS IN FORCE (SEE POLICY SHOW)");
+            return;
+        }
         ConsoleWrite("POLICY SET TO ");
         ConsoleWriteln(sec::PolicyProfileName(p));
         return;
