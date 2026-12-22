@@ -483,6 +483,11 @@ core::Process::LinuxFd OpenHeld(const char* leaf, u64 flags)
     return g_bound;
 }
 
+bool SameFile(const core::Process::LinuxFd& a, const core::Process::LinuxFd& b)
+{
+    return fs::fat32::Fat32SameFileAtSlots(V(), a.vfs_object, a.vfs_generation, b.vfs_object, b.vfs_generation);
+}
+
 // A freed directory slot is handed out again at once, so the slot alone names
 // two files: `tail -F` and Python's WatchedFileHandler compare fstat(fd) with
 // stat(path) after a rotation and would keep using the old file.
@@ -505,14 +510,25 @@ void TestInodeFollowsTheOpenFile()
     EXPECT_TRUE(fs::fat32::Fat32RenameAtPath(V(), "A.OLD", "A.OLDER"));
     EXPECT_TRUE(NumberOf(log) == NumberOf("A.OLDER"));
     EXPECT_TRUE(NumberOf(old) == NumberOf("A.OLDER"));
+    // Two identities, one file: what copy_file_range must see as an overlap.
+    EXPECT_FALSE(log.vfs_object == old.vfs_object && log.vfs_generation == old.vfs_generation);
+    EXPECT_TRUE(SameFile(log, old));
+    EXPECT_TRUE(SameFile(old, log));
+    EXPECT_TRUE(SameFile(log, log));
+    EXPECT_FALSE(SameFile(log, next));
+    EXPECT_FALSE(SameFile(old, next));
 
     // Unlinked: both keep the number it had; nobody else gets it.
     const FileNumber before = NumberOf("A.OLDER");
     EXPECT_TRUE(fs::fat32::Fat32DeleteAtPath(V(), "A.OLDER"));
     EXPECT_TRUE(NumberOf(log) == before);
     EXPECT_TRUE(NumberOf(old) == before);
+    EXPECT_TRUE(SameFile(log, old));
     EXPECT_EQ(fs::fat32::Fat32CreateAtPath(V(), "A.OLDER", "", 0), 0);
     EXPECT_FALSE(NumberOf(log) == NumberOf("A.OLDER"));
+    const core::Process::LinuxFd reborn = OpenHeld("A.OLDER", kO_RDWR);
+    EXPECT_FALSE(SameFile(log, reborn));
+    EXPECT_FALSE(SameFile(old, reborn));
 
     // Unlink, then a new file under the same name.
     const core::Process::LinuxFd gone = OpenHeld("B.LOG", kNew);
@@ -529,6 +545,7 @@ void TestInodeFollowsTheOpenFile()
 
     g_held.clear();
     fs::fat32::Fat32ReapUnreferenced(V());
+    EXPECT_FALSE(SameFile(log, old)); // gone: names no file
 }
 
 // A directory that cannot grow on a full volume is ENOSPC, not EIO.

@@ -2610,6 +2610,17 @@ bool Fat32CurrentEntryAtSlot(const Volume* v, u64 slot_pos, u64 slot_gen, DirEnt
     return true;
 }
 
+bool Fat32SameFileAtSlots(const Volume* v, u64 a_pos, u64 a_gen, u64 b_pos, u64 b_gen)
+{
+    if (v == nullptr)
+        return false;
+    Fat32VolumeGuard guard(v);
+    RecordLoc a{0, 0, kNoOrphan};
+    RecordLoc b{0, 0, kNoOrphan};
+    return VolumeIsLiveLocked(v) && Fat32TrackResolve(*v, a_pos, a_gen, &a) &&
+           Fat32TrackResolve(*v, b_pos, b_gen, &b) && a.lba == b.lba && a.off == b.off && a.orphan == b.orphan;
+}
+
 i64 Fat32ListDirWindowAtSlot(const Volume* v, u32 first_cluster, u64 dir_slot_pos, u64 dir_gen, u64 start_slot,
                              DirEntry* out, u32 cap, u64* out_next_slot, bool* out_end)
 {

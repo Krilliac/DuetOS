@@ -643,6 +643,12 @@ bool Fat32EntryAtSlot(const Volume* v, u64 slot_pos, u64 slot_gen, DirEntry* out
 /// identity-addressed call still wants the identity the holder keeps.
 bool Fat32CurrentEntryAtSlot(const Volume* v, u64 slot_pos, u64 slot_gen, DirEntry* out);
 
+/// True when two identities name one file. Holders that opened it on either
+/// side of a rename have different ones, so comparing the pairs is not enough.
+/// Both are resolved in one volume-lock hold: between two, a rename could make
+/// one file look like two. False when either incarnation is gone. No I/O.
+bool Fat32SameFileAtSlots(const Volume* v, u64 a_pos, u64 a_gen, u64 b_pos, u64 b_gen);
+
 /// Identity-addressed append / resize (no path): the same semantics as
 /// Fat32AppendAtPath / Fat32TruncateAtPath on the file incarnation
 /// (`slot_pos`, `slot_gen`), following renames and orphans like

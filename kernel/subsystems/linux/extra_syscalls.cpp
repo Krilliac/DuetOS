@@ -2048,7 +2048,10 @@ i64 DoCopyFileRange(u64 fd_in, u64 user_off_in, u64 fd_out, u64 user_off_out, u6
             return 0;
         }
 
-        const bool same_file = same_ofd || (src_e.slot_pos == dst_e.slot_pos && src_e.slot_gen == dst_e.slot_gen);
+        // By where the file is now: opened on either side of a rename, one file
+        // has two identities.
+        const bool same_file = same_ofd || fs::fat32::Fat32SameFileAtSlots(vol, src_e.slot_pos, src_e.slot_gen,
+                                                                           dst_e.slot_pos, dst_e.slot_gen);
         const u64 src_base = src_off;
         const u64 dst_base = dst_off;
         const u64 avail_total = src_size - src_base;

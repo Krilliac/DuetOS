@@ -266,6 +266,11 @@ bool Fat32EntryAtSlot(const Volume* v, u64 slot_pos, u64, DirEntry* out)
     out->slot_pos = slot_pos;
     return true;
 }
+bool Fat32SameFileAtSlots(const Volume* v, u64 a_pos, u64, u64 b_pos, u64)
+{
+    const FakeFile* a = BySlot(IndexOf(v), a_pos);
+    return a != nullptr && a == BySlot(IndexOf(v), b_pos);
+}
 i64 Fat32ReadAt(const Volume* v, const DirEntry* e, u64 offset, void* out, u64 max)
 {
     ++g_reads[IndexOf(v)];
