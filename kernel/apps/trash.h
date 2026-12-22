@@ -97,6 +97,7 @@ enum class MoveResult : u8
     // device failed and the (complete) folder shows under both names.
     // The only folder-verb failure that changed the disk: list again.
     Partial = 7,
+    PathTooLong = 8, // a path the verb needs does not fit; nothing changed
 };
 MoveResult TrashMove(const fs::fat32::Volume* v, const char* src_path, const fs::fat32::DirEntry* expect = nullptr);
 
@@ -196,7 +197,7 @@ MoveResult DirCopy(const fs::fat32::Volume* v, const char* src_path, const fs::f
 /// times and attributes stay, and a power cut leaves the old or the new name.
 /// `dst_path` may be the same name in another letter case. The whole tree is
 /// checked first: `screen`, up to 128 levels and 2^20 entries (TooBig beyond),
-/// and no entry under a folder path past fat32.h kParentPathCap (Failed), since
+/// and no entry under a folder path past fat32.h kParentPathCap (PathTooLong), since
 /// it could not be changed or deleted there. A failure leaves the old name;
 /// only when the device fails the way back as well do both show
 /// (MoveResult::Partial, and the volume is read-only until it is mounted

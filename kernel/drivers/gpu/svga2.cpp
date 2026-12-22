@@ -510,8 +510,9 @@ bool Svga2BringUp(pci::DeviceAddress addr)
     if (!domain.Held() || Svga2Ready()) // one adapter per driver, like virtio-gpu
         return false;
     // After a restart: a repaint nobody has done yet is still due, and a screen
-    // that was dark is switched on below, which is a wake like any other.
-    const bool repaint = g_svga.fifo != nullptr && (g_svga.repaint || !g_svga.enabled);
+    // that was dark is switched on below, which is a wake like any other. The
+    // request outlives a restart that fails before it maps the FIFO.
+    const bool repaint = g_svga.repaint || (g_svga.fifo != nullptr && !g_svga.enabled);
     g_svga = Svga2State{};
     g_svga.repaint = repaint;
     if (!DiscoverDevice(addr))

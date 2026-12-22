@@ -188,10 +188,6 @@ bool AddressSpaceUnmapBorrowedRangeExpected(AddressSpace*, u64 virt, const PhysA
 {
     return UnmapModel(virt, expected_frames, count);
 }
-bool AddressSpaceUnmapBorrowedPage(AddressSpace*, u64 virt)
-{
-    return UnmapModel(virt, nullptr, 1);
-}
 void AddressSpaceClearUserMappings(AddressSpace*)
 {
     g_w.exec_cleared_with_ptes = static_cast<int>(g_w.ptes.size());

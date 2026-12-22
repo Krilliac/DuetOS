@@ -556,7 +556,7 @@ bool AddressSpaceUnmapUserPageIfFrame(AddressSpace* as, u64 virt, PhysAddr expec
 /// overlaps a live user-VA reservation, or page-table preparation runs out
 /// of frames. Panics on the same invariant violations as MapUserPage.
 ///
-/// Pairs with AddressSpaceUnmapBorrowedPage. Callers MUST
+/// Pairs with AddressSpaceUnmapBorrowedRangeExpected. Callers MUST
 /// keep their own ledger of the (virt, frame) pairs they
 /// installed via this API — there is no kernel-side record.
 bool AddressSpaceMapBorrowedPage(AddressSpace* as, u64 virt, PhysAddr frame, u64 flags);
@@ -607,19 +607,12 @@ bool AddressSpaceIsBorrowedVa(const AddressSpace* as, u64 user_va);
 /// unmapped/non-user. Unpinned snapshot — for keying/diagnostics only.
 PhysAddr AddressSpaceWalkUserPhysAddr(const AddressSpace* as, u64 user_va);
 
-/// Reverse of MapBorrowedPage: clear the leaf PTE at `virt`
-/// in `as` without touching the regions table and without
-/// freeing the backing frame. Returns true if a present
-/// PTE was cleared, false if `virt` was already unmapped.
-/// Panics if `virt` is unaligned or outside the canonical user half.
-/// TLB invalidation is broadcast to every CPU currently using `as`
-/// before the caller may release or reuse the borrowed frame.
-bool AddressSpaceUnmapBorrowedPage(AddressSpace* as, u64 virt);
-
-/// Atomically clear `count` consecutive borrowed mappings only when every
-/// present PTE still names the corresponding frame in `expected_frames`.
-/// A mismatch, missing PTE, or invalid count returns false without clearing
-/// any PTE. The function never frees the borrowed frames; after it returns
+/// Reverse of MapBorrowedPage / MapBorrowedRange: atomically clear `count`
+/// consecutive borrowed mappings only when every present PTE still names the
+/// corresponding frame in `expected_frames`. A mismatch, missing PTE, invalid
+/// count, live reservation or write lease in the range returns false without
+/// clearing any PTE: the mapping, and so the frames, must then stay alive.
+/// Panics if `virt` is unaligned or outside the canonical user half. The function never frees the borrowed frames; after it returns
 /// true, the range-wide TLB shootdown has completed and the owner may release
 /// or reuse them.
 bool AddressSpaceUnmapBorrowedRangeExpected(AddressSpace* as, u64 virt, const PhysAddr* expected_frames, u64 count);
@@ -988,10 +981,11 @@ inline constexpr u64 kAddressSpaceRefStallTicks = 100;
 inline constexpr u64 kAddressSpaceRefStallRepeatTicks = 3000;
 
 /// Ask to give up the owner's reference: AddressSpaceTryRetain hands out no new
-/// ones from here on. Returns true when the owner's is the only one left; it
-/// stays the only one, so AddressSpaceReleaseAsLastOwner will not wait. False:
-/// somebody still holds a short reference, call again later. Any context, never
-/// sleeps. The caller owns a reference and no task may run on `as` any more.
+/// ones from here on. Returns true when the owner's is the only one left. No
+/// lasting reference can be added after that; a TryRetain running at the same
+/// moment may raise the count for an instant before it backs out, so
+/// AddressSpaceReleaseAsLastOwner waits one tick at most. False: somebody still
+/// holds a short reference, call again later. Any context, never sleeps. The caller owns a reference and no task may run on `as` any more.
 bool AddressSpaceBeginLastRelease(AddressSpace* as);
 
 /// Drop the owner's reference and return only when `as` is destroyed: no PTE is

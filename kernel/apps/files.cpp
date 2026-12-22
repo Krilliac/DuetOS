@@ -3852,6 +3852,11 @@ void TrashJobWorker(void* /*arg*/)
         duetos::drivers::video::NotifyShowKind("folder: too deep or too many entries; nothing changed",
                                                duetos::drivers::video::NotifyKind::Warning);
     }
+    else if (rc == trash::MoveResult::PathTooLong && dir)
+    {
+        duetos::drivers::video::NotifyShowKind("folder: a path inside would be too long; nothing changed",
+                                               duetos::drivers::video::NotifyKind::Warning);
+    }
     else if (rc == trash::MoveResult::IntoItself)
     {
         duetos::drivers::video::NotifyShowKind("paste: a folder cannot go inside itself",

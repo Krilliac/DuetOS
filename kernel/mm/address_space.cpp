@@ -3872,9 +3872,7 @@ bool AddressSpaceFlipJitPage(AddressSpace* as, u64 virt, bool to_exec)
     return true;
 }
 
-namespace
-{
-bool UnmapBorrowedRange(AddressSpace* as, u64 virt, const PhysAddr* expected_frames, u64 count, bool require_expected)
+bool AddressSpaceUnmapBorrowedRangeExpected(AddressSpace* as, u64 virt, const PhysAddr* expected_frames, u64 count)
 {
     if (as == nullptr)
     {
@@ -3884,7 +3882,7 @@ bool UnmapBorrowedRange(AddressSpace* as, u64 virt, const PhysAddr* expected_fra
     {
         PanicAs("AddressSpaceUnmapBorrowedRange: unaligned virt", virt);
     }
-    if (count == 0 || count > kMaxBorrowedRangePages || (require_expected && expected_frames == nullptr))
+    if (count == 0 || count > kMaxBorrowedRangePages || expected_frames == nullptr)
     {
         return false;
     }
@@ -3894,14 +3892,11 @@ bool UnmapBorrowedRange(AddressSpace* as, u64 virt, const PhysAddr* expected_fra
     {
         PanicAs("AddressSpaceUnmapBorrowedRange: range outside canonical low half", virt);
     }
-    if (require_expected)
+    for (u64 page = 0; page < count; ++page)
     {
-        for (u64 page = 0; page < count; ++page)
+        if ((expected_frames[page] & 0xFFF) != 0)
         {
-            if ((expected_frames[page] & 0xFFF) != 0)
-            {
-                PanicAs("AddressSpaceUnmapBorrowedRange: unaligned expected phys", expected_frames[page]);
-            }
+            PanicAs("AddressSpaceUnmapBorrowedRange: unaligned expected phys", expected_frames[page]);
         }
     }
 
@@ -3920,8 +3915,7 @@ bool UnmapBorrowedRange(AddressSpace* as, u64 virt, const PhysAddr* expected_fra
         {
             const u64 page_virt = virt + page * kPageSize;
             u64* pte = WalkToPteIn(as->pml4_virt, page_virt, nullptr);
-            if (pte == nullptr || (*pte & kPagePresent) == 0 ||
-                (require_expected && (*pte & kAddrMask) != expected_frames[page]))
+            if (pte == nullptr || (*pte & kPagePresent) == 0 || (*pte & kAddrMask) != expected_frames[page])
             {
                 return false;
             }
@@ -3946,17 +3940,6 @@ bool UnmapBorrowedRange(AddressSpace* as, u64 virt, const PhysAddr* expected_fra
     }
     ReleaseRetiredRangeTables(retired_tables);
     return true;
-}
-} // namespace
-
-bool AddressSpaceUnmapBorrowedRangeExpected(AddressSpace* as, u64 virt, const PhysAddr* expected_frames, u64 count)
-{
-    return UnmapBorrowedRange(as, virt, expected_frames, count, true);
-}
-
-bool AddressSpaceUnmapBorrowedPage(AddressSpace* as, u64 virt)
-{
-    return UnmapBorrowedRange(as, virt, nullptr, 1, false);
 }
 
 bool AddressSpaceProtectBorrowedRangeExpected(AddressSpace* as, u64 virt, const PhysAddr* expected_frames, u64 count,
@@ -5173,7 +5156,8 @@ void AddressSpaceSelfTest()
     if (AddressSpaceUserOccupantEnd(a, kReservedVa - kPageSize, kReservedVa + 1) != kReservedHi ||
         AddressSpaceUserOccupantEnd(a, kReservedHi, kViewVa) != 0 ||
         AddressSpaceUserOccupantEnd(a, kViewVa - kPageSize, kViewVa + 4 * kPageSize) != kViewVa + kPageSize ||
-        !AddressSpaceUnmapBorrowedPage(a, kViewVa) || AddressSpaceUserOccupantEnd(a, kViewVa, kViewVa + kPageSize) != 0)
+        !AddressSpaceUnmapBorrowedRangeExpected(a, kViewVa, &view_frame, 1) ||
+        AddressSpaceUserOccupantEnd(a, kViewVa, kViewVa + kPageSize) != 0)
     {
         PanicAs("self-test: occupant query is wrong", kViewVa);
     }

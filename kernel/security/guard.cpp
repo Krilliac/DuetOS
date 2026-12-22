@@ -539,6 +539,13 @@ const char* FindingName(u32 code)
     }
 }
 
+// The name is the program's own file name (or null): it must not end its log
+// line or forge another one.
+void WriteImageName(const ImageDescriptor& desc)
+{
+    arch::SerialWriteUntrusted(desc.name != nullptr ? desc.name : "<unnamed>");
+}
+
 void LogReport(const ImageDescriptor& desc, const Report& r)
 {
     using arch::SerialWrite;
@@ -549,7 +556,7 @@ void LogReport(const ImageDescriptor& desc, const Report& r)
         SerialWrite(" kind=");
         SerialWrite(KindName(desc.kind));
         SerialWrite(" name=\"");
-        SerialWrite(desc.name);
+        WriteImageName(desc);
         SerialWrite("\" findings=");
         arch::SerialWriteHex(r.finding_count);
         SerialWrite("\n");
@@ -1026,7 +1033,7 @@ PromptChoice PromptUser(const ImageDescriptor& desc, const Report& r, u64 timeou
     if (!GuardPromptAuthorized(session.active, session_admin_at_console, duetos::core::LoginIsActive()))
     {
         SerialWrite("[guard] prompt suppressed for ");
-        SerialWrite(desc.name);
+        WriteImageName(desc);
         SerialWrite(": no admin session at the console - default-deny\n");
         return PromptChoice::Deny;
     }
@@ -1047,7 +1054,7 @@ PromptChoice PromptUser(const ImageDescriptor& desc, const Report& r, u64 timeou
     if (__atomic_exchange_n(&g_prompt_active, true, __ATOMIC_ACQ_REL))
     {
         SerialWrite("[guard] prompt already up for another image - default-deny for ");
-        SerialWrite(desc.name);
+        WriteImageName(desc);
         SerialWrite("\n");
         return PromptChoice::Deny;
     }
@@ -1065,7 +1072,7 @@ PromptChoice PromptUser(const ImageDescriptor& desc, const Report& r, u64 timeou
     SerialWrite("\n[guard] ========================================\n");
     SerialWrite("[guard]  SECURITY GUARD PROMPT\n");
     SerialWrite("[guard]    image  : ");
-    SerialWrite(desc.name);
+    WriteImageName(desc);
     SerialWrite("\n[guard]    kind   : ");
     SerialWrite(KindName(desc.kind));
     SerialWrite("\n[guard]    verdict: ");
@@ -1304,7 +1311,7 @@ bool GateWithOptions(const ImageDescriptor& desc, const GateOptions& opts)
         {
             ++g_allow_count;
             arch::SerialWrite("[guard] allowlist hit (pre-approved): ");
-            arch::SerialWrite(desc.name);
+            WriteImageName(desc);
             arch::SerialWrite("\n");
             return true;
         }

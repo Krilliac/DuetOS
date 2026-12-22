@@ -1305,8 +1305,8 @@ void TestMoveKeepsEveryEntryChangeable()
             {
                 g_screen_veto = nullptr;
                 const u64 writes = g_writes;
-                EXPECT_TRUE(trash::DirMove(v, "SRC", nullptr, dst.c_str(), screen) == trash::MoveResult::Failed);
-                EXPECT_TRUE(trash::DirCopy(v, "SRC", nullptr, dst.c_str(), screen) == trash::MoveResult::Failed);
+                EXPECT_TRUE(trash::DirMove(v, "SRC", nullptr, dst.c_str(), screen) == trash::MoveResult::PathTooLong);
+                EXPECT_TRUE(trash::DirCopy(v, "SRC", nullptr, dst.c_str(), screen) == trash::MoveResult::PathTooLong);
                 EXPECT_EQ(g_writes, writes);
                 EXPECT_TRUE(Holds(v, ("SRC" + inner + "/F.TXT").c_str(), body));
             }

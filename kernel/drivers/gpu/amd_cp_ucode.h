@@ -6,8 +6,9 @@
 #include "util/types.h"
 
 /*
- * DuetOS — AMD GFX9/GFX10 CP microcode upload (and GFX11/GFX12
- * PSP-mediation generation gate). The amd_gpu CP ring is programmed
+ * DuetOS — AMD GFX9 CP microcode upload, and the generation gate that
+ * refuses it on GFX10 (no CP_*_IC_BASE path yet) and GFX11/GFX12
+ * (PSP-mediated only). The amd_gpu CP ring is programmed
  * but inert until PFP/CE/ME microcode is loaded; a partial image set
  * remains halted rather than being released into the ring.
  *

@@ -891,6 +891,21 @@ void TestWakeRepaintsLostMemory()
     EXPECT_TRUE(gpu::Svga2Poll());
     EXPECT_EQ(g_w.invalidated.size(), std::size_t{1});
 
+    // So does a restart that the device refuses, followed by one that works.
+    EXPECT_TRUE(gpu::DpmsSetState(gpu::DpmsState::Off));
+    EXPECT_TRUE(gpu::DpmsSetState(gpu::DpmsState::On));
+    g_w.invalidated.clear();
+    EXPECT_TRUE(gpu::GpuShutdown().has_value());
+    g_w.dev.ports_dead = true;
+    gpu::GpuInit();
+    EXPECT_FALSE(gpu::DisplayModesetAvailable());
+    EXPECT_TRUE(gpu::GpuShutdown().has_value());
+    g_w.dev.ports_dead = false;
+    gpu::GpuInit();
+    EXPECT_TRUE(gpu::DisplayModesetAvailable());
+    EXPECT_TRUE(gpu::Svga2Poll());
+    EXPECT_EQ(g_w.invalidated.size(), std::size_t{1});
+
     // A restart in the dark switches the output on, and the device then
     // refuses to go dark again: that is a wake too.
     EXPECT_TRUE(gpu::DpmsSetState(gpu::DpmsState::Off));

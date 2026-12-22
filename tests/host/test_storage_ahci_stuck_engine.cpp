@@ -941,6 +941,19 @@ void TestDriveThatStaysSilent()
     HbaTick();
     AhciHotplugPoll();
     EXPECT_TRUE(Works(0));
+
+    // S3 gives a silent drive a new start: it woke up with the machine and
+    // reports as soon as the driver lets it (FRE).
+    WedgeInARead();
+    g_hba.ports[0].wedge_on = kNoCommand;
+    g_hba.ports[0].mute = true;
+    AhciHotplugPoll();
+    NextPoll();
+    EXPECT_FALSE(Tracked(0)->online);
+    g_hba.ports[0].mute = false;
+    SleepAndWake();
+    AhciHotplugPoll();
+    EXPECT_TRUE(Works(0));
 }
 
 // An HBA whose ports stay without a link until the driver spins them up: a reset

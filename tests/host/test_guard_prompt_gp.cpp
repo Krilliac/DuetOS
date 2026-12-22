@@ -296,6 +296,7 @@ void DrawModalDecision(const char* what, u32)
     g_decision = what;
 }
 
+#include "gp_write_image_name.inc"
 #include "gp_flush_prompt_input.inc"
 #include "gp_prompt_user.inc"
 

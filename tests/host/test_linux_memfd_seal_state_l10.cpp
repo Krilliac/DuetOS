@@ -268,14 +268,6 @@ u64 AddressSpaceProbePteRaw(const AddressSpace* as, u64 virt)
         return 0;
     return e->phys | e->flags;
 }
-bool AddressSpaceUnmapBorrowedPage(AddressSpace* as, u64 virt)
-{
-    FakePteEntry* e = FindFakePte(as, virt);
-    if (e == nullptr)
-        return false;
-    *e = FakePteEntry{};
-    return true;
-}
 } // namespace duetos::mm
 
 namespace duetos::subsystems::linux::internal

@@ -374,6 +374,8 @@ MoveResult ResultOf(Why w)
         return MoveResult::Blocked;
     if (w == Why::TooBig)
         return MoveResult::TooBig;
+    if (w == Why::PathTooLong)
+        return MoveResult::PathTooLong;
     if (w == Why::IntoItself)
         return MoveResult::IntoItself;
     if (w == Why::RemoveIncomplete || w == Why::BothNames)
@@ -610,6 +612,14 @@ bool TreeSetPath(char* out, u32* len, const char* path)
     return i != 0;
 }
 
+// Is `path` the volume root (empty, or slashes only)?
+bool IsRootPath(const char* path)
+{
+    while (*path == '/')
+        ++path;
+    return *path == '\0';
+}
+
 // Append "/<name>"; false (path unchanged) when it does not fit.
 bool TreeAppend(char* path, u32* len, const char* name)
 {
@@ -842,6 +852,8 @@ Why TreeBeginHeld(const fat::Volume* v, TreeWork* w, const char* src_path, const
     w->has_dst = dst_path != nullptr;
     w->dst_len = 0;
     w->dst[0] = '\0';
+    if (IsRootPath(src_path) || (w->has_dst && IsRootPath(dst_path)))
+        return Why::DirOpFailed;
     if (!TreeSetPath(w->src, &w->src_len, src_path) || (w->has_dst && !TreeSetPath(w->dst, &w->dst_len, dst_path)))
         return Why::PathTooLong;
     if (!fat::Fat32LookupPath(v, w->src, root))
@@ -853,7 +865,10 @@ Why TreeBeginHeld(const fat::Volume* v, TreeWork* w, const char* src_path, const
         return Why::IdentityMismatch;
     if (refuse_trash)
     {
-        // By name first: a failed lookup must not let the trash itself through.
+        // By name first, so that a failed lookup does not let the plain
+        // spelling through. Another spelling ("./TRASH", a short-name alias) is
+        // caught by its record only, that is while the lookup below works;
+        // Files builds its paths from listed names and never makes one.
         fat::DirEntry bin;
         if (IsTrashDirPath(w->src))
             return Why::Blocked;

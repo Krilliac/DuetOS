@@ -791,6 +791,7 @@ enum class MoveResult : u8
     TooBig = 5,
     IntoItself = 6,
     Partial = 7,
+    PathTooLong = 8,
 };
 using TreeScreenFn = bool (*)(const char* src_path, const char* dst_path, void* ctx);
 MoveResult g_job_rc = MoveResult::Ok;
@@ -1497,6 +1498,10 @@ void TestFilesWorkerScreensFolderVerbsAndRestore()
     RunFolderJob(TrashJobKind::MoveTo, "/A/src", MoveResult::Ok);
     EXPECT_EQ(LastToast(), std::string("folder renamed"));
     EXPECT_EQ(g_refreshes, 1);
+    // A folder whose entries would get too long a path: said as such.
+    RunFolderJob(TrashJobKind::MoveTo, "/A/LONG", MoveResult::PathTooLong);
+    EXPECT_EQ(LastToast(), std::string("folder: a path inside would be too long; nothing changed"));
+    EXPECT_EQ(g_refreshes, 0);
     RunFolderJob(TrashJobKind::MoveTo, "/A/SRC/SUB/SRC", MoveResult::IntoItself);
     EXPECT_EQ(LastToast(), std::string("paste: a folder cannot go inside itself"));
 

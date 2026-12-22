@@ -4289,7 +4289,7 @@ TaskCreateResult SchedCreateInternal(TaskEntry entry, void* arg, const char* nam
         SerialWrite("[sched] created task id=");
         SerialWriteHex(t->id);
         SerialWrite(" name=\"");
-        SerialWrite(name);
+        arch::SerialWriteUntrusted(name); // a program's own file name
         SerialWrite("\" rsp=");
         SerialWriteHex(t->rsp);
         SerialWrite(" as=");

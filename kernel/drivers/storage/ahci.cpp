@@ -750,12 +750,12 @@ void SpinUpPortIfNeeded(volatile u8* port, u32 hba_cap)
 // presence detection (AHCI 1.3.1 sec 10.4.3), and without them no drive ever
 // raises the link the poll looks for. Both bits read 1 everywhere else. Does not
 // wait: the link comes up by a later poll. The port must be offline; the bits
-// may only change while PxCMD.ST is clear (sec 5.3.2.3).
+// may only change while PxCMD.ST and PxCMD.CR are clear (sec 10.3.1).
 void SpinUpOfflinePort(volatile u8* port)
 {
     constexpr u32 kSpunUp = kCmdSud | kCmdPod;
     const u32 cmd = Reg(port, kPortRegCmd);
-    if (cmd == kMmioGone || (cmd & kCmdSt) != 0u || (cmd & kSpunUp) == kSpunUp)
+    if (cmd == kMmioGone || (cmd & (kCmdSt | kCmdCr)) != 0u || (cmd & kSpunUp) == kSpunUp)
     {
         return;
     }

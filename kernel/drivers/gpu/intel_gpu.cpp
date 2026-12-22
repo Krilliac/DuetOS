@@ -1057,6 +1057,13 @@ u32 IntelBatchExecProbe(u32 cookie)
     }
     mm::DmaSyncForCpu(g_rcs_scratch, 0, 4u);
     const u32 readback = *scratch;
+    // HEAD at TAIL is no proof that the batch ran when its cookie is not there:
+    // the engine may still fetch from the page (see IntelBltColorFillProbe).
+    if (readback != cookie)
+    {
+        QuarantineDma(batch);
+        return readback;
+    }
     // The batch's GGTT slot leaks (one high-window entry) — acceptable
     // for a one-shot boot probe; the page itself is freed.
     mm::FreeDmaCoherent(batch);

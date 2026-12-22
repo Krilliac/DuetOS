@@ -554,6 +554,9 @@ void TestIntelProbeTimeoutQuarantine()
 
     const auto br2 = intel::Bringup(g);
     EXPECT_TRUE(br2.has_value());
+    // This GPU reaches TAIL without running anything: the batch probe of the
+    // bring-up never saw its cookie, so its page is not given back either.
+    EXPECT_EQ(intel::QuarantinedDmaCountForTest(), 1u);
     g_intel_stall_head = true;
     g_ns_step = 60ULL * 1000ULL * 1000ULL;
 
@@ -566,7 +569,7 @@ void TestIntelProbeTimeoutQuarantine()
     if (!blt_surf_dma.freed && blt_surf_dma.virt != nullptr)
         static_cast<volatile u32*>(blt_surf_dma.virt)[0] = 0x55AA55AAu;
     EXPECT_FALSE(intel::IsBroughtUp());
-    EXPECT_EQ(intel::QuarantinedDmaCountForTest(), 1u);
+    EXPECT_EQ(intel::QuarantinedDmaCountForTest(), 2u);
 
     g_intel_bar = nullptr;
     g_intel_stall_head = false;
