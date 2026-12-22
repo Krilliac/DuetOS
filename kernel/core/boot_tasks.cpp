@@ -2481,8 +2481,8 @@ void KbdReaderTask(void*)
                 {
                     // ShellInterruptLine: clears the typed line, prints
                     // "^C", and redraws the prompt — readline-style. It
-                    // also latches g_interrupt so any command starting in
-                    // the same tick sees the signal.
+                    // also latches g_interrupt for a command that another
+                    // task (COM1) is running.
                     duetos::core::ShellInterruptLine();
                     SerialWrite("[ui] ^C line-cancel\n");
                 }

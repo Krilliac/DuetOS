@@ -63,7 +63,8 @@ the dispatcher (`RequireAdmin`).
 - Type the command, press **Enter**.
 - **Up / Down** arrows recall history; **Tab** completes builtin names.
 - **Ctrl+C** interrupts long-running commands (the latched flag is
-  polled by `seq`, `sort`, `grep`, `sleep`, `pause`, `yes`, …).
+  polled by `seq`, `sort`, `grep`, `sleep`, `pause`, `yes`, …). **Enter**
+  drops one that is still latched, so it never stops the next command.
 - `echo TEXT > /tmp/out` and `echo TEXT >> /tmp/out` write to a tmpfs file.
   Only `echo` supports redirection; use `script` to capture another command's
   output.

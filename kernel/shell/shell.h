@@ -145,7 +145,8 @@ void ShellTabComplete();
 
 /// Keyboard reader calls this when Ctrl+C is pressed. Sets
 /// a latched flag that long-running commands poll via
-/// ShellInterruptRequested.
+/// ShellInterruptRequested. ShellSubmit drops one that is still
+/// latched, so it never stops a command started after it.
 void ShellInterrupt();
 
 /// Cancel the current input line (readline-style Ctrl+C): prints
