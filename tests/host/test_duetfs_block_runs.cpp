@@ -10,6 +10,8 @@
 //      block goes through the bounce buffer.
 //   3. cache_id, under which DuetFS keeps mount state, changes with the
 //      generation, and a device of the old generation is refused.
+//   4. DeviceWriteCount moves with every write, on a disk and in memory, and
+//      with nothing else.
 
 #include "cpu/critical.h"
 #include "drivers/storage/block.h"
@@ -272,6 +274,35 @@ void TestIdentityFollowsTheGeneration()
     EXPECT_EQ(MakeBlockHandleDevice(kHandle).cache_id, 0u);
 }
 
+void TestWriteCount()
+{
+    using duetos::fs::duetfs::DeviceWriteCount;
+    using duetos::fs::duetfs::MakeMemoryDevice;
+    Reset(512);
+    Buffer image(2, 0);
+    Buffer buf(2, 0);
+    const Device disk = MakeBlockHandleDevice(kHandle);
+    const Device memory = MakeMemoryDevice(image.data, 2u * kBlock, false);
+    u64 last = DeviceWriteCount();
+    const auto moved = [&last]
+    {
+        const u64 before = last;
+        last = DeviceWriteCount();
+        return last != before;
+    };
+    EXPECT_EQ(disk.write(disk.cookie, 1, buf.data), 0);
+    EXPECT_TRUE(moved());
+    EXPECT_EQ(disk.write_many(disk.cookie, 1, 2, buf.data), 0);
+    EXPECT_TRUE(moved());
+    EXPECT_EQ(memory.write(memory.cookie, 1, buf.data), 0);
+    EXPECT_TRUE(moved());
+    EXPECT_EQ(disk.read(disk.cookie, 1, buf.data), 0);
+    EXPECT_EQ(disk.read_many(disk.cookie, 1, 2, buf.data), 0);
+    EXPECT_EQ(memory.read(memory.cookie, 1, buf.data), 0);
+    EXPECT_EQ(memory.flush(memory.cookie), 0);
+    EXPECT_FALSE(moved());
+}
+
 } // namespace
 
 int main()
@@ -282,5 +313,6 @@ int main()
         TestSingleUnalignedBlock(sector_size);
     }
     TestIdentityFollowsTheGeneration();
+    TestWriteCount();
     return ::duetos_host_test::finish_main("duetfs_block_runs");
 }

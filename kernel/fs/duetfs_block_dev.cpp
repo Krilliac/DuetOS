@@ -43,6 +43,17 @@ constexpr Device kNoDevice = {.cookie = nullptr,
                               .read_many = nullptr,
                               .write_many = nullptr};
 
+// Writes done through any Device built here (DeviceWriteCount). Counted after
+// the transfer, failed ones too: a reader that sampled the count before it
+// looked at the volume then always sees the count move for what it missed.
+constinit u64 g_write_count = 0;
+
+i32 CountWrite(i32 rc)
+{
+    __atomic_add_fetch(&g_write_count, 1u, __ATOMIC_RELEASE);
+    return rc;
+}
+
 // ---- Memory backend -------------------------------------------------
 
 struct MemCookie
@@ -79,7 +90,7 @@ i32 MemWrite(void* cookie, u32 lba, const u8* src)
         return -1;
     }
     __builtin_memcpy(c->buf + static_cast<usize>(lba) * kBlockSize, src, kBlockSize);
-    return 0;
+    return CountWrite(0);
 }
 
 i32 MemFlush(void* cookie)
@@ -243,7 +254,7 @@ i32 BlockHandleRead(void* cookie, u32 lba, u8* dst)
 
 i32 BlockHandleWrite(void* cookie, u32 lba, const u8* src)
 {
-    return MoveBlocks(cookie, lba, 1u, nullptr, src);
+    return CountWrite(MoveBlocks(cookie, lba, 1u, nullptr, src));
 }
 
 i32 BlockHandleReadMany(void* cookie, u32 lba, u32 count, u8* dst)
@@ -253,7 +264,7 @@ i32 BlockHandleReadMany(void* cookie, u32 lba, u32 count, u8* dst)
 
 i32 BlockHandleWriteMany(void* cookie, u32 lba, u32 count, const u8* src)
 {
-    return MoveBlocks(cookie, lba, count, nullptr, src);
+    return CountWrite(MoveBlocks(cookie, lba, count, nullptr, src));
 }
 
 i32 BlockHandleFlush(void* cookie)
@@ -276,9 +287,9 @@ i32 BlockHandleFlush(void* cookie)
 // takes a Device, so one call's Fs::open / node + block allocation /
 // directory update / journal commit never interleaves with another's (two
 // creates used to scan the node table concurrently and publish the same
-// inode). Global across volumes: block transfers already share one bounce
-// buffer, so per-volume locks would add no parallelism. Lock order: this
-// mutex, then g_block_io_mutex (taken per transfer inside the call).
+// inode). Global across volumes: the crate keeps mount state in one slot for
+// all of them (src/mount_cache.rs), which this lock guards. Lock order: this
+// mutex, then g_block_io_mutex (taken per unaligned block inside the call).
 constinit sched::Mutex g_meta_mutex = {
     .owner = nullptr, .waiters = {}, .class_id = duetos::sync::kLockClassUnclassified};
 
@@ -322,6 +333,11 @@ extern "C" void duetos_duetfs_meta_unlock(u32 taken)
     {
         sched::MutexUnlock(&g_meta_mutex);
     }
+}
+
+u64 DeviceWriteCount()
+{
+    return __atomic_load_n(&g_write_count, __ATOMIC_ACQUIRE);
 }
 
 Device MakeMemoryDevice(u8* buf, usize len, bool read_only)

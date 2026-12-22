@@ -52,7 +52,8 @@ top), 500 px wide, the same size whether or not a query is typed:
 - **Files.** Typing a name finds a folder or file of the main drive
   (`/duetfs/...`); Enter raises Files in that folder, with a file selected
   in it (`FilesOpenPath`). The names come from `drive_index.{h,cpp}`: the
-  1 Hz UI ticker walks the boot DuetFS volume with no compositor lock held
+  1 Hz UI ticker walks the boot DuetFS volume, when something was written
+  since the last walk, with no compositor lock held
   and publishes a fixed table of up to 32 paths, breadth-first, which the
   menu and the Quick Launcher copy from when they open. No path is named in
   the catalog itself, so nothing is offered that the drive does not hold.

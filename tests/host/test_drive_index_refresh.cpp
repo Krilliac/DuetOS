@@ -59,7 +59,6 @@ Device DeviceForMountHandle(u32)
     d.cache_id = g_cache_id;
     return d;
 }
-u64 DeviceWriteCount();
 u64 DeviceWriteCount()
 {
     return g_writes;
