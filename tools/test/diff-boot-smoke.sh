@@ -150,6 +150,9 @@ CANON_TAGS='smoke|boot|panic|panic-summary|health|bringup-tail|string-selftest|h
 #      and gets the same treatment whatever stands in front of it:
 #        [guard] [boot] >>> SmokeProfileSleepAndExit
 #        ALLOW kind=pe ...
+#      So does a spawn line, which is one guarded write:
+#        [duet-pkg] writing [ring3] elf spawn name="/bin/netd_probe" ...
+#        /tmp/duet-pkg-selftest.toml.132.part
 #   2. A guarded sentinel can start while an unguarded writer is mid-line,
 #      gluing that writer's fragment in front of it:
 #        0xffffffff8954c810[smoke] sleeping ticks=0x64
@@ -164,7 +167,7 @@ untangle_serial() {
         BEGIN {
             tag = "\\[(" ENVIRON["CANON_TAGS"] ")\\]"
             stamp = "\\[t[=~][0-9]+(\\.[0-9]+)?ms\\]"
-            whole = stamp "|\\[boot\\] (>>>|<<<) "
+            whole = stamp "|\\[boot\\] (>>>|<<<) |\\[ring3\\] (linux )?elf spawn name="
             carry = ""
         }
         function emit(s) {

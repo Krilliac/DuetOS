@@ -110,6 +110,7 @@ SLEEP = "[smoke] sleeping ticks=0x0000000000000064"
 BLOCK_WHOLE = "[block] registered name=raid_st0 handle=0x4 gen=0x1 writable=yes"
 KLOG = "[t=76281.421ms] [D] arch/timer : tick   val=0x1ce8 (7400)"
 MARKER = "[boot] >>> SmokeProfileSleepAndExit"
+SPAWN = '[ring3] elf spawn name="/bin/netd_probe" pid=0xb entry=0x400080 stack_top=0x7ffff000'
 
 CASES = [
     ("all rows agree", {}, 0),
@@ -140,6 +141,12 @@ CASES = [
      {"STUB_EXTRA_A": MARKER + "\\n" + BLOCK_WHOLE,
       "STUB_EXTRA_B": "[block] registered name=" + MARKER + "\\nraid_st0 handle=0x4 gen=0x1 writable=yes",
       "STUB_EXTRA_C": "[block] registered " + MARKER + "\\nname=raid_st0 handle=0x4 gen=0x1 writable=yes"}, 0),
+    # The same for the spawn line, which lands behind the blank of a user program's unfinished line (2026-12-22, row C).
+    ("spawn line behind a fragment that ends in a blank -> 0",
+     {"STUB_EXTRA_A": SPAWN, "STUB_EXTRA_B": SPAWN,
+      "STUB_EXTRA_C": "[duet-pkg] writing " + SPAWN + "\\n/tmp/selftest.toml.part" + KLOG + "\\n"}, 0),
+    ("spawn line really missing on C -> 2",
+     {"STUB_EXTRA_A": SPAWN, "STUB_EXTRA_B": SPAWN, "STUB_EXTRA_C": "[duet-pkg] writing /tmp/selftest.toml.part"}, 2),
     ("boot marker really missing on A -> 2",
      {"STUB_EXTRA_A": "[guard] ALLOW kind=pe",
       "STUB_EXTRA_B": MARKER, "STUB_EXTRA_C": MARKER}, 2),
