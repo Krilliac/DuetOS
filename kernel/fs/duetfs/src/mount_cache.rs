@@ -17,6 +17,8 @@
 //     kept.
 //   - Format, fsck, snapshot create / restore and the raw journal calls run
 //     without the state and leave the slot empty.
+//   - Whatever writes another filesystem or a partition table over a block
+//     device calls duetfs_forget_mounts, which empties the slot.
 //   - The first write of a call that runs on kept state re-reads the
 //     superblock and refuses if it changed (FfiDev::write_block), so a
 //     volume something else formatted is not written with stale metadata.
@@ -156,9 +158,9 @@ struct Slot {
 
 struct LockedSlot(UnsafeCell<Slot>);
 
-// SAFETY: `take` and `put` are the only accesses and both need a
+// SAFETY: `take`, `put` and `forget_all` are the only accesses and all need a
 // `MetaLockGuard`, which one task holds at a time (early boot, before the
-// scheduler exists, is a single thread on one CPU). Neither calls out while
+// scheduler exists, is a single thread on one CPU). None calls out while
 // it holds the reference.
 unsafe impl Sync for LockedSlot {}
 
@@ -171,6 +173,15 @@ pub(crate) fn take(_lock: &MetaLockGuard, key: MediumKey) -> (u64, Option<Kept>)
     let slot = unsafe { &mut *SLOT.0.get() };
     slot.calls += 1;
     (slot.calls, slot.kept.take().filter(|k| k.key == key))
+}
+
+/// Forget the state of every medium. A call further up this task's stack keeps
+/// its state out of the slot too: its ticket no longer matches.
+pub(crate) fn forget_all(_lock: &MetaLockGuard) {
+    // SAFETY: see `LockedSlot`; the reference ends before this returns.
+    let slot = unsafe { &mut *SLOT.0.get() };
+    slot.calls += 1;
+    slot.kept = None;
 }
 
 /// End the call that got `ticket`: store `kept`, or leave the slot empty for

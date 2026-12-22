@@ -376,6 +376,7 @@ side reads `src/ffi.rs`.
 
 | Function | Purpose |
 |---|---|
+| `duetfs_forget_mounts()` | Drop the mount state kept between calls, for every device. For code that wrote something else over a block device. |
 | `duetfs_probe(dev)` | Return 1 if the device holds a valid v9 superblock (`Fs::open` requires `version == VERSION`, valid `sb_crc32`, and `owner_guid == DUETOS_OWNER_GUID`). |
 | `duetfs_mkfs(dev)` | Format the device. Wipes superblock + bitmap + node table; creates the root dir. |
 | `duetfs_lookup(dev, path, path_max, out)` | Resolve a path; fill `LookupResult{kind, node_id, size_bytes, child_count, mode}` (20 bytes; `mode` is `Node::mode()`, 0 on a miss). |
@@ -434,9 +435,13 @@ and verifies everything.
 - The first write of a call that runs on kept state re-reads the superblock
   and fails with `kStatusIo` if it changed.
 
-**Multi-block transfers.** Whole blocks of file data move between the
-caller's buffer and the device in runs of up to `kMaxRunBlocks` (16 blocks,
-64 KiB): a contiguous 256 KiB read is 4 device calls (it was 64) and a
+**Multi-block transfers.** File data moves in runs of up to `kMaxRunBlocks`
+(16 blocks, 64 KiB). Reads go from the device straight into the caller's
+buffer. Writes are first copied into a private staging buffer (`WriteStage`,
+up to 64 KiB, one block when memory is short), and both the checksum and the
+device use that copy: page-cache writeback passes the live page of a shared
+mapping, and a store to it between the checksum and the transfer would leave a
+block that no longer reads. A contiguous 256 KiB read is 4 device calls (it was 64) and a
 256 KiB write 12, journal included (it was 72). Every block of a run is
 still checked against its CRC; if one is bad the call fails with
 `kStatusCorrupt` and that run's part of the buffer is zeroed. When a device
@@ -448,8 +453,10 @@ directly and bounces only unaligned ones, a block at a time.
 
 Known limit: code that writes a mounted DuetFS volume through the raw block
 API instead of this one is not noticed by reads until the next write or
-until the state is dropped. Detach and re-registration change the
-generation and are noticed at once.
+until the state is dropped. Code that puts another filesystem or a partition
+table on a block device therefore calls `duetfs_forget_mounts()` afterwards;
+the shell's `mkfs` and the installer do. Detach and re-registration change
+the generation and are noticed at once.
 
 **Metadata lock.** Every call that takes a `Device` holds one global
 DuetFS metadata lock for the whole call (`src/meta_lock.rs`, backed by a

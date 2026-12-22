@@ -449,8 +449,7 @@ impl FfiDev {
     /// The probe found no volume here: forget any state kept for it.
     fn forget_kept(&self) {
         if self.key.cache_id != 0 {
-            let (ticket, _) = mount_cache::take(&self._meta, self.key);
-            mount_cache::put(&self._meta, ticket, None);
+            mount_cache::forget_all(&self._meta);
         }
     }
 }
@@ -642,6 +641,18 @@ pub unsafe extern "C" fn duetfs_probe(desc: *const DuetFsDevice) -> c_uint {
         dev.forget_kept();
     }
     is_volume as c_uint
+}
+
+/// Forget the mount state kept between calls, whatever device it belongs to
+/// (a volume can be overwritten through its own handle, a partition's or the
+/// whole disk's). STATUS_INVALID when the metadata lock is refused.
+#[no_mangle]
+pub extern "C" fn duetfs_forget_mounts() -> c_uint {
+    let Some(meta) = MetaLockGuard::acquire() else {
+        return STATUS_INVALID;
+    };
+    mount_cache::forget_all(&meta);
+    STATUS_OK
 }
 
 /// # Safety

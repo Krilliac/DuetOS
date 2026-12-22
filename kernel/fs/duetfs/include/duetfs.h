@@ -166,7 +166,7 @@ struct Device
     /// handle, or 0 when there is none (memory images). DuetFS keeps the
     /// validated mount state of a device with an identity between calls, so
     /// two media must never share one, and every write to such a medium must
-    /// go through this API.
+    /// go through this API or be followed by duetfs_forget_mounts().
     u64 cache_id = 0;
     /// Optional: move `count` (1..=kMaxRunBlocks) consecutive blocks in one
     /// call. Null, or a refusal (non-zero), makes DuetFS move them one by one.
@@ -244,6 +244,14 @@ extern "C"
     /// superblock + bitmap + node table, then creates the root dir.
     /// Returns kStatusOk or an error code.
     u32 duetfs_mkfs(const Device* dev);
+
+    /// Forget the mount state DuetFS keeps between calls (Device::cache_id),
+    /// for every device. Call it after writing another filesystem or a
+    /// partition table over a block device: until then lookups on a volume
+    /// that was there may still be answered from memory. Costs the next call
+    /// one full mount. kStatusInvalid inside a critical section, where the
+    /// metadata lock is refused; otherwise kStatusOk. May sleep.
+    u32 duetfs_forget_mounts();
 
     /// Resolve `path` (NUL-terminated, kernel buffer, bounded by
     /// `path_max`) against the FS. POSIX-`lstat`-style — symbolic

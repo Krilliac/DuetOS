@@ -20,14 +20,14 @@ use std::string::String;
 
 use crate::crc32::crc32;
 use crate::ffi::{
-    duetfs_create_path, duetfs_fsck, duetfs_link, duetfs_lookup, duetfs_mkfs, duetfs_read_file, duetfs_rename,
-    duetfs_set_mode_path, duetfs_snapshot_create, duetfs_snapshot_restore, duetfs_truncate, duetfs_unlink_path,
-    duetfs_write_at, duetfs_xattr_set, DuetFsDevice, DuetFsFsckReport, DuetFsLookupResult,
+    duetfs_create_path, duetfs_forget_mounts, duetfs_fsck, duetfs_link, duetfs_lookup, duetfs_mkfs, duetfs_read_file,
+    duetfs_rename, duetfs_set_mode_path, duetfs_snapshot_create, duetfs_snapshot_restore, duetfs_truncate,
+    duetfs_unlink_path, duetfs_write_at, duetfs_xattr_set, DuetFsDevice, DuetFsFsckReport, DuetFsLookupResult,
 };
 use crate::format::{BLOCK_SIZE, DIRENT_SLOTS_PER_BLOCK, NODE_KIND_DIR, NODE_KIND_FILE, ROOT_NODE_ID, SUPERBLOCK_LBA};
 use crate::fs::{Fs, FS_OPENS};
 use crate::journal;
-use crate::meta_lock::MetaLockGuard;
+use crate::meta_lock::{set_refuse_for_test, MetaLockGuard};
 use crate::test_support::VecBlockDev;
 
 pub(crate) const STATUS_OK: u32 = 0;
@@ -505,6 +505,26 @@ fn a_volume_replaced_behind_the_cache_is_not_written() {
     assert_ne!(create(&d, "/g", NODE_KIND_FILE).0, STATUS_OK);
     assert!(*m.blocks.borrow() == before, "wrote to a volume that is gone");
     assert_ne!(stat(&d, "/f").0, STATUS_OK);
+}
+
+#[test]
+fn another_formatter_can_make_duetfs_forget_the_erased_volume() {
+    let _hold = MetaLockGuard::acquire().expect("lock");
+    let m = Medium::formatted(128);
+    let d = m.desc(0x1_0000_000A);
+    assert_eq!(create(&d, "/old", NODE_KIND_FILE).0, STATUS_OK);
+    assert_eq!(stat(&d, "/old").0, STATUS_OK);
+    m.blocks.borrow_mut()[SUPERBLOCK_LBA as usize] = [0xEB; BLOCK_SIZE];
+    // The documented limit: nothing told DuetFS yet.
+    assert_eq!(stat(&d, "/old").0, STATUS_OK);
+    assert_eq!(duetfs_forget_mounts(), STATUS_OK);
+    assert_ne!(stat(&d, "/old").0, STATUS_OK);
+
+    // Without the metadata lock it must not claim to have forgotten.
+    set_refuse_for_test(true);
+    let refused = duetfs_forget_mounts();
+    set_refuse_for_test(false);
+    assert_ne!(refused, STATUS_OK);
 }
 
 #[test]
