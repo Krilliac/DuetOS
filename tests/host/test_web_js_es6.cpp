@@ -506,6 +506,79 @@ void TestNativeArgCount()
     CHECK_JS("let s=[]; for(let i=0;i<100;i++) s.push(i); let g=Math.max.bind(null, 5, ...s); g(3, 200);", "200");
 }
 
+void ExpectParseError(const char* src, int line)
+{
+    ExpectJsErr(src, ErrorCode::InvalidArgument, line);
+}
+
+void TestBitwise()
+{
+    CHECK_JS("(7.9|0)+','+(5&3)+','+(5^3)+','+(~5)+','+(1<<4)+','+(-1>>>28);", "7,1,6,-6,16,15");
+    CHECK_JS("2**3**2;", "512");
+    CHECK_JS("(2**-1)+','+((-2)**2)+','+(2*3**2);", "0.5,4,18");
+    ExpectParseError("-2**2;", __LINE__);
+    CHECK_JS("(-1>>>0)+','+(1<<31)+','+(-9>>1)+','+(1<<33)+','+(~~-7.9);", "4294967295,-2147483648,-5,2,-7");
+    CHECK_JS("((4294967296+5)|0)+','+('12'|0)+','+(NaN|0)+','+(null|0)+','+(undefined>>>0)+','+(Infinity|0);",
+             "5,12,0,0,0,0");
+    // Precedence: | < ^ < & < == < relational < shift < additive.
+    CHECK_JS("(1|2&3^1)+','+(1+2<<1)+','+(5&1==1)+','+(1<2<<1)+','+(1||2|4);", "3,6,1,true,1");
+    CHECK_JS("var a=5; a&=3; a|=8; a^=1; a<<=2; a>>=1; a>>>=0; a**=2; a;", "256");
+    CHECK_JS("var o={n:6}; o.n&=3; o['n']<<=3; o.n;", "16");
+    CHECK_JS("var h=5381; var s='hello'; for(var i=0;i<s.length;i++) h=((h<<5)+h+s.charCodeAt(i))|0; h;",
+             "261238937");
+    CHECK_JS(THROWS("Symbol('x')|0;"), "TypeError");
+}
+
+void TestNullish()
+{
+    CHECK_JS("(null?\?'a')+','+(undefined?\?'b')+','+(0?\?'c')+','+(''?\?'d')+','+(false?\?1);", "a,b,0,,false");
+    CHECK_JS("var c=0; 1?\?c++; c;", "0");
+    CHECK_JS("((null||0)?\?5)+','+(null?\?(0||7));", "0,7");
+    ExpectParseError("null?\?1||2;", __LINE__);
+    ExpectParseError("1&&2?\?3;", __LINE__);
+    CHECK_JS("var c=0,p={n:1}; p.n ||= ++c; c;", "0");
+    CHECK_JS("var o={n:0}; o.n||=4; o['m']?\?=5; var z=1; z&&=9; var u=null; u?\?=3; o.n+','+o.m+','+z+','+u;",
+             "4,5,9,3");
+    // A skipped assignment does not write (no setter call).
+    CHECK_JS("var w=0,o={get x(){return 1},set x(v){w++}}; o.x||=2; o.x?\?=2; o['x']||=2; o.x&&=2; w;", "1");
+    CHECK_JS("var a=[null,1],i=0; a[i++]?\?=8; a[i]?\?=8; a.join()+i;", "8,11");
+}
+
+void TestOptionalChain()
+{
+    CHECK_JS("var o=null; (o?.a.b.c()) ?\? 'd';", "d");
+    CHECK_JS("var o={a:{b:2}}; o?.a?.b+','+o?.['a'].b+','+o.x?.y.z;", "2,2,undefined");
+    CHECK_JS("var o={f(){return this.v},v:3}; o?.f()+','+o.f?.()+','+o?.f?.()+','+o['f']?.()+','+o.g?.();",
+             "3,3,3,3,undefined");
+    // The skipped part of the chain is not evaluated.
+    CHECK_JS("var c=0,n=null; n?.[c++]; n?.f(c++).g[c++]; n?.a.b(c++); c;", "0");
+    CHECK_JS("true?.5:1;", "0.5");
+    CHECK_JS("var o={a:null}; " THROWS("(o?.a).b;"), "TypeError");
+    CHECK_JS("var o=null; " THROWS("(o?.a).b;"), "TypeError");
+    CHECK_JS("var o={a:1}; " THROWS("o?.a();"), "TypeError");
+    CHECK_JS("var o={a:1},n=null; (delete o?.a)+','+('a' in o)+','+(delete n?.a);", "true,false,true");
+    CHECK_JS("var f=null,g=x=>x*2; f?.(1)+','+g?.(4);", "undefined,8");
+    CHECK_JS("var r=[]; for (const e of [null,{id:7}]) r.push(e?.id ?\? 'none'); r.join();", "none,7");
+    ExpectParseError("var o={}; o?.a=1;", __LINE__);
+    ExpectParseError("var o={}; o?.a++;", __LINE__);
+    ExpectParseError("var o={}; new o?.a();", __LINE__);
+    ExpectParseError("var o={}; o?.a`x`;", __LINE__);
+}
+
+void TestLiteralForms()
+{
+    CHECK_JS("('\\xA9'==='\\u00A9')+','+'\\xA9'.length+','+'\\x41';", "true,1,A");
+    CHECK_JS("(`\\xA9`==='\\u00A9')+','+`\\x41`;", "true,A");
+    CHECK_JS("'ab\\\ncd'+'|'+'e\\\r\nf'+'|'+`g\\\nh`;", "abcd|ef|gh");
+    CHECK_JS("1_000+','+0b101+','+0B11+','+0o17+','+0xFF_FF+','+1_0.5_0+','+0b1111_0000;",
+             "1000,5,3,15,65535,10.5,240");
+    ExpectParseError("1__0;", __LINE__);
+    ExpectParseError("1_;", __LINE__);
+    ExpectParseError("0b12;", __LINE__);
+    ExpectParseError("0o8;", __LINE__);
+    ExpectParseError("3in [];", __LINE__);
+}
+
 } // namespace
 
 int main()
@@ -527,6 +600,10 @@ int main()
     duetos::web::js::JsSelfTest();
     TestBoundChain();
     TestNativeArgCount();
+    TestBitwise();
+    TestNullish();
+    TestOptionalChain();
+    TestLiteralForms();
 
     if (g_failures != 0)
     {
