@@ -232,6 +232,11 @@ compositor's focused window. Caps Lock toggles the latch all local keyboards
 share, and `XhciKeyboardsSetLeds` sends its light to every USB keyboard
 ([Input](Input.md#caps-lock-and-keyboard-lights)).
 
+The configuration parsers for boot HID, mass storage and hubs skip an endpoint
+descriptor whose endpoint number is 0: that is the default control endpoint, and
+configuring it as an interrupt or bulk pipe would take EP0 away from the device.
+Host test: `test_xhci_hid_composite`.
+
 ## USB tablet and other absolute pointers
 
 An Input item without the Relative flag carries a position. `hid_rust` reports

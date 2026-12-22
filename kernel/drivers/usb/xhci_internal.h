@@ -219,11 +219,12 @@ inline constexpr u8 kIfaceClassHub = 0x09;
 
 // Endpoint descriptor bmAttributes bits 0..1 = transfer type
 // (0=control, 1=iso, 2=bulk, 3=interrupt). bEndpointAddress bit 7
-// is direction (1=IN, 0=OUT).
+// is direction (1=IN, 0=OUT), bits 0..3 the endpoint number.
 inline constexpr u8 kEpAttrTypeMask = 0x03;
 inline constexpr u8 kEpAttrTypeBulk = 0x02;
 inline constexpr u8 kEpAttrTypeInterrupt = 0x03;
 inline constexpr u8 kEpAddrDirIn = 0x80;
+inline constexpr u8 kEpAddrNumberMask = 0x0F;
 
 // PORTSC bit layout we care about.
 inline constexpr u32 kPortScCcs = 1u << 0;  // current-connect status (RO)
