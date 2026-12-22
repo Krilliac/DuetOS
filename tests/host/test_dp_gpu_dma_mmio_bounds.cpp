@@ -74,6 +74,7 @@ u64 g_amd_bar5_phys = 0xE0000000ULL;
 u64 g_amd_bar5_size = 0u;
 std::vector<u8> g_mock_ucode_blob;
 bool g_serve_mock_ucode = false;
+bool g_serve_mock_rlc = false;
 
 void StoreLe16(u8* p, u16 v)
 {
@@ -156,6 +157,14 @@ Result<FwBlob> FwLoad(const FwLoadRequest& req)
         return Err{ErrorCode::NotFound};
     if (std::strcmp(req.basename, "gfx_pfp.bin") == 0 || std::strcmp(req.basename, "gfx_ce.bin") == 0 ||
         std::strcmp(req.basename, "gfx_me.bin") == 0)
+    {
+        FwBlob blob{};
+        blob.data = g_mock_ucode_blob.data();
+        blob.size = static_cast<u32>(g_mock_ucode_blob.size());
+        blob.verified = true;
+        return blob;
+    }
+    if (g_serve_mock_rlc && std::strcmp(req.basename, "gfx_rlc.bin") == 0)
     {
         FwBlob blob{};
         blob.data = g_mock_ucode_blob.data();
@@ -645,6 +654,104 @@ void TestAmdSmallBar5Bounds()
     ResetDmaLog();
 }
 
+// Literal BAR5 byte offsets, (segment base + dword) * 4 with GC seg0 = 0x2000 and
+// seg1 = 0xA000 (Linux v6.12 gc_9_0_offset.h, vega10_ip_offset.h). Deliberately
+// not the driver's constants: a fake that uses those agrees with any mistake.
+constexpr usize kHwCpMeCntl = 0x86D8u;
+constexpr usize kHwRlcCntl = 0x3B000u;
+constexpr usize kHwPfpData = 0x3E054u;
+constexpr usize kHwMeData = 0x3E05Cu;
+constexpr usize kHwCeData = 0x3E064u;
+constexpr usize kHwRlcGpmData = 0x3E0F4u;
+constexpr u8 kBarPattern = 0xA5u;
+constexpr u32 kBarPattern32 = 0xA5A5A5A5u;
+constexpr u32 kLastUcodeDword = 0xDDEEFF00u;
+
+usize CountChangedBytes(const std::vector<u8>& bar, usize first, usize end)
+{
+    usize changed = 0u;
+    for (usize i = first; i < end; ++i)
+        changed += (bar[i] != kBarPattern) ? 1u : 0u;
+    return changed;
+}
+
+// Without the firmware files, the loader must not write a single register: the
+// CP stays as the platform firmware left it, and so does the RLC.
+void TestAmdUcodeMissingWritesNothing()
+{
+    using namespace duetos::drivers::gpu::amd;
+
+    g_serve_mock_ucode = false;
+    std::vector<u8> bar(512u * 1024u, kBarPattern);
+    const auto res = AmdCpLoadMicrocode(bar.data(), bar.size());
+    EXPECT_FALSE(res.has_value());
+    EXPECT_EQ(res.error(), duetos::core::ErrorCode::NotFound);
+    EXPECT_EQ(CountChangedBytes(bar, 0u, bar.size()), 0u);
+}
+
+// The images land in the GC block, not in the UMC / CLK ranges above it.
+void TestAmdUcodeLandsInGcBlock()
+{
+    using namespace duetos::drivers::gpu::amd;
+
+    g_mock_ucode_blob = BuildValidAmdGfxV1Ucode();
+    g_serve_mock_ucode = true;
+    g_serve_mock_rlc = true;
+    std::vector<u8> bar(512u * 1024u, kBarPattern);
+    EXPECT_TRUE(AmdCpLoadMicrocode(bar.data(), bar.size()).has_value());
+    EXPECT_EQ(LoadLe32(bar.data() + kHwPfpData), kLastUcodeDword);
+    EXPECT_EQ(LoadLe32(bar.data() + kHwCeData), kLastUcodeDword);
+    EXPECT_EQ(LoadLe32(bar.data() + kHwMeData), kLastUcodeDword);
+    EXPECT_EQ(LoadLe32(bar.data() + kHwRlcGpmData), kLastUcodeDword);
+    EXPECT_EQ(LoadLe32(bar.data() + kHwCpMeCntl), 0u);
+    EXPECT_EQ(LoadLe32(bar.data() + kHwRlcCntl), kBarPattern32 | 1u);
+    // Everything from the UMC segment (dword 0x14000) up keeps its contents.
+    EXPECT_EQ(CountChangedBytes(bar, 0x14000u * 4u, bar.size()), 0u);
+
+    // Without an RLC image the RLC is not touched at all.
+    g_serve_mock_rlc = false;
+    std::vector<u8> no_rlc(512u * 1024u, kBarPattern);
+    EXPECT_TRUE(AmdCpLoadMicrocode(no_rlc.data(), no_rlc.size()).has_value());
+    EXPECT_EQ(LoadLe32(no_rlc.data() + kHwPfpData), kLastUcodeDword);
+    EXPECT_EQ(LoadLe32(no_rlc.data() + kHwRlcCntl), kBarPattern32);
+    EXPECT_EQ(CountChangedBytes(no_rlc, 0x14000u * 4u, no_rlc.size()), 0u);
+    g_serve_mock_ucode = false;
+}
+
+// GFX10 / GFX10.3 fetch CP microcode from memory (CP_*_IC_BASE). Streaming a
+// whole image into the data ports is the GFX9 protocol and must not happen.
+void TestAmdGfx10DirectUploadRefused()
+{
+    using namespace duetos::drivers::gpu;
+    using namespace duetos::drivers::gpu::amd;
+
+    ResetDmaLog();
+    amd::ResetStateForTest();
+    g_mock_ucode_blob = BuildValidAmdGfxV1Ucode();
+    g_serve_mock_ucode = true;
+    std::vector<u8> bar(512u * 1024u, 0u);
+    StoreLe32(bar.data() + kHwCpMeCntl, 0x15000000u);
+    g_amd_bar5 = bar.data();
+    g_amd_bar5_size = static_cast<u64>(bar.size());
+
+    GpuInfo g{};
+    g.vendor_id = kVendorAmd;
+    g.device_id = 0x73BFu;
+    g.family = "gfx10.3-navi21";
+    g.bus = 4u;
+    amd::Probe(g);
+    EXPECT_TRUE(amd::Bringup(g).has_value());
+    EXPECT_FALSE(amd::GetCommandRingState().microcode_loaded);
+    EXPECT_EQ(LoadLe32(bar.data() + kHwCpMeCntl), 0x15000000u);
+    EXPECT_EQ(LoadLe32(bar.data() + kHwPfpData), 0u);
+
+    g_amd_bar5 = nullptr;
+    g_amd_bar5_size = 0u;
+    g_serve_mock_ucode = false;
+    amd::ResetStateForTest();
+    ResetDmaLog();
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -660,6 +767,12 @@ int main(int argc, char** argv)
         TestAmdProbeTimeoutQuarantine();
     if (want("amd_bar5"))
         TestAmdSmallBar5Bounds();
+    if (want("amd_ucode_missing"))
+        TestAmdUcodeMissingWritesNothing();
+    if (want("amd_ucode_offsets"))
+        TestAmdUcodeLandsInGcBlock();
+    if (want("amd_ucode_gfx10"))
+        TestAmdGfx10DirectUploadRefused();
 
     return duetos_host_test::finish_main("dp_gpu_dma_mmio_bounds");
 }
