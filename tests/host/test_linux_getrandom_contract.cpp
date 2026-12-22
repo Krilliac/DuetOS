@@ -19,6 +19,7 @@
 #include "sched/sched.h"
 #include "subsystems/linux/linux_exit_work.h"
 #include "subsystems/linux/syscall_internal.h"
+#include "syscall/random_user.h"
 #include "util/random.h"
 
 #include <cstring>
@@ -80,6 +81,16 @@ bool SchedCurrentTaskKillPending()
 {
     return g_kill;
 }
+// Model of sched/task_irq_window.h, whose real body executes sti and cli.
+class ScopedTaskIrqEnable
+{
+  public:
+    ScopedTaskIrqEnable() : m_was(g_if) { g_if = true; }
+    ~ScopedTaskIrqEnable() { g_if = m_was; }
+
+  private:
+    bool m_was;
+};
 } // namespace duetos::sched
 
 namespace duetos::mm
@@ -100,6 +111,11 @@ bool CopyToUser(void*, const void* src, u64 len)
     return true;
 }
 } // namespace duetos::mm
+
+namespace duetos::core
+{
+#include "lgr_random_fill_user.inc"
+} // namespace duetos::core
 
 namespace duetos::subsystems::linux::internal
 {

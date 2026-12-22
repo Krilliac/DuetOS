@@ -23,9 +23,9 @@
 #include "subsystems/linux/linux_exit_work.h"
 #include "subsystems/linux/linux_file_locks.h"
 
-#include "crypto/wipe.h"
 #include "log/klog.h"
 #include "proc/process.h"
+#include "syscall/random_user.h"
 #include "util/nospec.h"
 #include "util/random.h"
 #include "fs/fat32.h"
@@ -702,7 +702,8 @@ i64 DoFutex(u64 uaddr, u64 op, u64 val, u64 timeout, u64 uaddr2, u64 val3)
 // Linux: getrandom(buf, count, flags), from the kernel random pool. The flag
 // rules and their order are those of v6.12 drivers/char/random.c. A request
 // above 256 bytes ends early, with the count so far, at a deliverable signal,
-// a kill or an unwritable page.
+// a kill or an unwritable page. RandomFillUser keeps interrupts on for the bulk
+// of the work, so the length a program asks for does not hold up the CPU.
 i64 DoGetRandom(u64 user_buf, u64 count, u64 flags)
 {
     constexpr u32 kGrndNonblock = 1;
@@ -726,20 +727,12 @@ i64 DoGetRandom(u64 user_buf, u64 count, u64 flags)
     if (count > kMaxBytes)
         count = kMaxBytes;
 
-    u8 chunk[256];
-    crypto::ScopeWipe wipe_chunk{chunk, sizeof(chunk)};
-    u64 done = 0;
-    while (done < count)
-    {
-        if (done != 0 && (sched::SchedCurrentTaskKillPending() || LinuxWaitInterrupted(core::CurrentProcess())))
-            break;
-        const u64 step = (count - done < sizeof(chunk)) ? (count - done) : sizeof(chunk);
-        core::RandomFillBytes(chunk, step);
-        if (!mm::CopyToUser(reinterpret_cast<void*>(user_buf + done), chunk, step))
-            return done != 0 ? static_cast<i64>(done) : kEFAULT;
-        done += step;
-    }
-    return static_cast<i64>(done);
+    if (count == 0)
+        return 0;
+    const u64 done = core::RandomFillUser(
+        user_buf, count,
+        [] { return sched::SchedCurrentTaskKillPending() || LinuxWaitInterrupted(core::CurrentProcess()); });
+    return done != 0 ? static_cast<i64>(done) : kEFAULT;
 }
 
 // Linux: sysinfo(info). Fills the kernel's current memory + uptime

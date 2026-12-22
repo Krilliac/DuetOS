@@ -49,7 +49,6 @@
 #include "syscall/service_control_ingress.h"
 #include "syscall/service_endpoint_ingress.h"
 #include "syscall/syscall.h"
-#include "crypto/wipe.h"
 #include "drivers/tty/pty_syscall.h"
 #include "drivers/video/cursor.h"
 #include "drivers/input/hid_gamepad.h"
@@ -143,6 +142,7 @@
 #include "proc/ring3_smoke.h"
 #include "proc/spawn.h"
 #include "syscall/audio_syscall.h"
+#include "syscall/random_user.h"
 #include "syscall/time_syscall.h"
 #include "time/tick.h"
 #include "time/timekeeper.h"
@@ -5430,18 +5430,14 @@ void SyscallDispatch(arch::TrapFrame* frame)
             frame->rax = 0;
             return;
         }
-        u8 bounce[256];
-        ::duetos::crypto::ScopeWipe wipe_bounce{bounce, sizeof(bounce)};
-        u64 done = 0;
-        while (done < len)
+        if (!RandomIsSeeded())
         {
-            const u64 step = (len - done < sizeof(bounce)) ? (len - done) : sizeof(bounce);
-            RandomFillBytes(bounce, step);
-            if (!mm::CopyToUser(reinterpret_cast<void*>(user_buf + done), bounce, step))
-                break; // partial fill on a faulting buffer — report the short count
-            done += step;
+            // GAP: a caller cannot tell that no entropy source was credited yet - revisit when every supported
+            // machine has one; failing here would stop programs that abort without random bytes.
+            KLOG_ONCE_WARN("core/random", "SYS_RANDOM_BYTES served from an unseeded pool");
         }
-        frame->rax = done;
+        // A short count means a faulting buffer or a killed task.
+        frame->rax = RandomFillUser(user_buf, len, sched::SchedCurrentTaskKillPending);
         return;
     }
 

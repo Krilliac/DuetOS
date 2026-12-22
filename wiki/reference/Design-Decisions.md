@@ -19117,8 +19117,10 @@ Rejected:
 A PE32+ function import that nothing resolves is bound to a miss stub that
 returns 0. For NTSTATUS, SECURITY_STATUS and `WinVerifyTrust` 0 is success, so
 a signature check that never ran passed. Every function of `bcrypt.dll` and
-`ncrypt.dll`, and `WinVerifyTrust` / `WinVerifyTrustEx`, now get a second stub
-that logs the same line and returns `STATUS_NOT_SUPPORTED`.
+`ncrypt.dll`, `WinVerifyTrust` / `WinVerifyTrustEx`, and crypt32.dll's
+`CertVerifyTimeValidity` / `CertVerifyCRLTimeValidity` (0 = "within the
+period") now get a second stub that logs the same line and returns
+`STATUS_NOT_SUPPORTED`.
 
 Rejected:
 - Failing the load: programs that import one of these and never call it, or
@@ -19126,7 +19128,8 @@ Rejected:
 - A failure status for every unresolved import: BOOL and pointer functions
   would then read it as TRUE or use it as a pointer.
 - A list of function names per DLL: the next unlisted name would be success
-  again. Only wintrust.dll needs names, because its helpers return pointers.
+  again. Only wintrust.dll and crypt32.dll need names, because their other
+  functions return pointers and BOOLs.
 
 ## 2026-12-21 - User-mode DLLs never read RDRAND themselves
 
@@ -19134,6 +19137,10 @@ Rejected:
 The kernel checks the CPU generator and mixes it in; a DLL that executes the
 instruction sees only the carry flag, and a generator stuck at one value sets
 it.
+
+On a pool that is not seeded yet `SYS_RANDOM_BYTES` answers and logs one
+warning, as `getrandom` with flags 0 does: Windows documents no "not ready"
+result, and programs abort when `ProcessPrng` fails.
 
 Rejected:
 - Keeping RDRAND as a fast path: the saved syscall is not worth keys from a
@@ -19153,9 +19160,11 @@ Rejected:
 - Dropping the lock every N bytes inside the old loop: still 512 slow draws
   for each 4 KiB, and other CPUs still queue behind each piece.
 - A DRBG per CPU: another state to seed, reseed and wipe on every CPU, for a
-  lock that is now held for less than a microsecond (`bench rand` in a VM
-  without RDRAND: a whole 32-byte read takes 3,705 cycles at 4.4 GHz, and a
-  4 KiB read went from 1,942,527 cycles, all under the lock, to 60,510).
+  lock whose hold no longer grows with the request. Measured only without a
+  CPU generator (`bench rand` in a VM without RDRAND at 4.4 GHz): a whole
+  32-byte read takes 3,705 cycles, and a 4 KiB read went from 1,942,527
+  cycles, all under the lock, to 60,510. With RDSEED or RDRAND the hold also
+  has up to four CPU draws in it, which that figure does not cover.
 - Handing out raw CPU words while nothing external is mixed in (the old
   shortcut): a generator that sticks after boot then becomes the key.
 
@@ -19182,6 +19191,21 @@ ever.
 Rejected: EAGAIN for flags 0. getrandom(2) does not allow it there, and
 programs abort on it.
 
+## 2026-12-22 - Random bytes for a program are made with interrupts on
+
+Both system call gates enter with interrupts off, so a loop over a length the
+program chose kept its CPU deaf to the timer and to IPIs: 1.45 s for 1 MiB on
+a debug kernel. `RandomFillUser`, the shared body of `getrandom` and
+`SYS_RANDOM_BYTES`, makes each 256-byte piece inside `ScopedTaskIrqEnable` and
+copies it out with the interrupt state the call came in with.
+
+Rejected:
+- A 4 KiB limit per call: getrandom(2) promises the whole request, and the
+  callers that take a short read as an error were the reason to lift it.
+- Smaller chunks in the DLLs: any program can issue the system call itself.
+- One window around the whole loop: the copy would then be preemptible while
+  it runs with SMAP open, for no shorter masked time worth having.
+
 ## 2026-12-21 - An ECDSA certificate signature has one accepted encoding
 
 `VerifyRawSigEc` takes only the DER form of `SEQUENCE { r, s }`: minimal
@@ -19195,9 +19219,10 @@ check that compares or hashes certificates.
 ## 2026-12-21 - RSA certificate keys below 2048 bits are refused everywhere
 
 A leaf, intermediate, OCSP responder or trust anchor with an RSA modulus under
-2048 bits (real bit length) does not verify. The browser names the reason. The
-limit is certificate policy, so it sits in `x509_verify.cpp`; `rsa.cpp` still
-does the arithmetic for any size.
+2048 bits (real bit length) does not verify. The browser names the reason when
+the short key is the leaf's; for the rest of the chain it shows its general
+certificate error. The limit is certificate policy, so it sits in
+`x509_verify.cpp`; `rsa.cpp` still does the arithmetic for any size.
 
 There is no exception for a user-installed anchor: a private CA with an old
 short key has to reissue. A per-anchor exception would be one more setting to

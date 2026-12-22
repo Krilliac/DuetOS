@@ -11710,6 +11710,7 @@ add_host_test(linux_getrandom_contract)
 target_compile_definitions(test_linux_getrandom_contract PRIVATE DUETOS_HOST_TEST=1)
 host_kernel_function(linux_getrandom_contract subsystems/linux/syscall_misc.cpp "i64 DoGetRandom" lgr_do_getrandom)
 fuvm_extract_case(linux_getrandom_contract SYS_RANDOM_BYTES lgr_sys_random_bytes)
+host_kernel_function(linux_getrandom_contract syscall/random_user.cpp "u64 RandomFillUser" lgr_random_fill_user)
 
 # cert-ecdsa-der-and-edge-vectors: committed Wycheproof subset (tools/test/gen-wycheproof-header.py).
 add_host_test(wycheproof_ecdsa)
