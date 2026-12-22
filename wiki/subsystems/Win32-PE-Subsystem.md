@@ -34,7 +34,9 @@ each reachable from two entry ABIs (native + Win32). See
 
 ## Live Verification
 
-The serial log on every boot includes:
+A boot with `smoke=pe-winkill` or `pe-smokes=1` on the kernel command
+line, or a bare-metal boot, prints these lines on the serial log. The
+default QEMU desktop boot does not.
 
 ```
 Windows Kill 1.1.4 | Windows Kill Library 3.1.3
@@ -284,22 +286,24 @@ Per-process cost: ~96 frames for the preloaded DLL set.
   fixes it forced through stay in tree and the same
   invocation works against a binary the operator drops into
   FAT32 `/lib/` at boot.
-- **Windowed Win32 PEs** (`windowed_hello`) — Phase 6, end-to-end on
-  every boot.
+- **Windowed Win32 PEs** (`windowed_hello`) — since Phase 6. It
+  starts by itself only on bare metal; under QEMU start it from the
+  shell with `peexec /bin/windowed_hello.exe` (administrator only).
 - **Live Internet** (DNS + TCP to a real Internet host) — Phase 6.
 
 See [History](../getting-started/History.md) for the full evolution.
 
 ## What Doesn't Work (Yet)
 
-- **COM apartments**, real `CoInitialize` / `CoCreateInstance`.
-- **DirectX rendering** beyond Clear + Present (`Draw*` returns
-  `E_NOTIMPL`).
-- **Common controls, scroll bars, outline fonts, multi-threaded
-  message queues**.
-- **Most of `winsock2`'s asynchronous surface** (synchronous BSD
-  socket subset works).
-- **Arbitrary file writes** through the FS write paths.
+- **Cross-process COM/RPC**.
+- **Real file pickers** (`IFileOpenDialog::Show` returns `S_FALSE`).
+- **GPU-accelerated rendering** (D3D and Vulkan run on the CPU).
+- **GDI outline fonts** and **common controls** (ListView, TreeView,
+  Toolbar, Rebar).
+- **Scroll-bar calls on PE32** (`user32_32` has no `SetScrollInfo`).
+
+Per-export status is in
+[Win32 Surface Status](../reference/Win32-Surface-Status.md).
 
 ## Threading & Locking Model
 

@@ -127,12 +127,12 @@ and [Capabilities](../security/Capabilities.md).
 
 ### What still doesn't work?
 
-- Cross-process COM/RPC, monikers, structured storage
+- Cross-process COM/RPC
 - Real file pickers (`IFileOpenDialog::Show` returns `S_FALSE`)
 - GPU-accelerated rendering (D3D and Vulkan run on the CPU)
-- GDI outline fonts, common controls, scroll bars
-- Most of `winsock2`'s asynchronous surface (synchronous BSD-socket
-  subset works)
+- GDI outline fonts, common controls (ListView, TreeView, Toolbar,
+  Rebar)
+- Scroll-bar calls on PE32 (`user32_32` has no `SetScrollInfo`)
 
 Per-export status is in
 [Win32 Surface Status](../reference/Win32-Surface-Status.md).

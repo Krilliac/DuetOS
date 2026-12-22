@@ -86,7 +86,7 @@ Toolchain: Clang 18+, lld, CMake 3.25+, Ninja, Python 3.11+ and rustup (`rust-to
 |---|---|
 | Freestanding PEs (no CRT, direct `int 0x80`) | IPv6 results from `getaddrinfo`, overlapped `WSARecv`/`WSASend` edge cases (STUB, see Win32-Surface-Status ws2_32) |
 | Console PEs with CRT: threads, mutexes, events, atomics, `printf`, file I/O. Client-area GDI paint (`FillRect`/`Rectangle`/`TextOut`/`Line`/`Ellipse`/`Polygon`/`BitBlt`, `GetPixel` readback) | GDI advanced surface: 8x8 bitmap font only, no anti-aliasing, or outline fonts |
-| Registry queries against a real Win32-shaped hive | Scrollbars, DDE (STUB) |
+| Registry queries against a real Win32-shaped hive | Scrollbar state calls on PE32, DDE (STUB) |
 | Windowing: `CreateWindowExA` / `ShowWindow` / `MessageBoxA` land in the compositor; per-window message queues with a real `GetMessage` / `PeekMessage` pump and keyboard VK codes in `WM_KEYDOWN` / `WM_KEYUP` | Fences, cross-DLL DXGI / D3D11/12 swap-chain marriage |
 | Winsock: synchronous BSD-socket subset (`socket`/`connect`/`send`/`recv`) plus event and IOCP tiers over the kernel TCP stack | `IModalWindow::Show` returns `S_FALSE` (no file-picker UI) |
 | `CoCreateInstance` returns real `IFileOpenDialog` / `IFileSaveDialog` objects | GPU-accelerated rendering |
