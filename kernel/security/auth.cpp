@@ -1540,8 +1540,10 @@ bool VerifyImpl(const char* username, const char* password, bool one_time_only)
         // an unknown user doesn't respond faster than a bad password
         // against a real user.
         (void)sec::PasswordHashVerifyV2(pw, pw_len, decoy_copy);
-        sec::EventRingPublishKind(sec::EventKind::AuthLoginFailure, 0u, 0ULL, 0ULL,
-                                  username != nullptr ? username : "");
+        // Never the submitted text: the sign-in form starts in the user-name
+        // field, so it can be a password. Not a hash either: a short password
+        // can be guessed from one.
+        sec::EventRingPublishKind(sec::EventKind::AuthLoginFailure, 0u, 2ULL /*unknown user*/, 0ULL, "<unknown>");
         return false;
     }
 

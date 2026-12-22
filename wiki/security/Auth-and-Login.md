@@ -763,7 +763,10 @@ elevation prompt fires a structured event into the security event ring
 ([`event_ring.h`](../../kernel/security/event_ring.h)):
 
 - `AuthLoginSuccess` — account, session id
-- `AuthLoginFailure` — account (or "<unknown>"), failed-attempt count
+- `AuthLoginFailure` — account, failed-attempt count; `aux1` is 1 for a locked
+  account and 2 for a name that is no account. The tag is then `<unknown>`,
+  never the submitted text: the sign-in form starts in the user-name field, so
+  that text can be a password
 - `AuthAccountLocked` — account, lockout duration
 - `AuthAccountUnlocked` — account
 - `AuthPasswordChanged` — account
