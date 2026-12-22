@@ -1274,6 +1274,65 @@ void TestFolderBoundsRefuseBeforeChanging()
     EXPECT_TRUE(Holds(v, "WIDE4/LAST.TXT", body));
 }
 
+// A folder moves without its entries being touched, so nothing else would
+// notice that they land under a folder path the FAT32 calls cannot take: they
+// would show, but could not be appended to, deleted or removed any more. Such
+// a move or copy is refused before anything is written; one byte less works.
+void TestMoveKeepsEveryEntryChangeable()
+{
+    const Volume* v = FreshVolume();
+    const std::vector<u8> body = Pattern(9u, 7u);
+    const std::string a(100, 'a');
+    const std::string b(100, 'b');
+    const std::string inner = "/" + a + "/" + b; // 202 bytes
+    EXPECT_TRUE(Fat32MkdirAtPath(v, "SRC"));
+    EXPECT_TRUE(Fat32MkdirAtPath(v, ("SRC/" + a).c_str()));
+    EXPECT_TRUE(Fat32MkdirAtPath(v, ("SRC" + inner).c_str()));
+    Put(v, ("SRC" + inner + "/F.TXT").c_str(), body);
+    const std::string far(100, 'd');
+    const std::string over(50, 'e'); // folder of F.TXT: 50 + 4 + 202 = 256 bytes
+    const std::string fits(49, 'f'); // 255 bytes, the longest that works
+    for (const std::string& d : {far, over, fits})
+        EXPECT_TRUE(Fat32MkdirAtPath(v, d.c_str()));
+
+    const std::vector<u8> before = g_disk;
+    for (const std::string& d : {far, over})
+    {
+        for (const char* lead : {"", "/"})
+        {
+            const std::string dst = lead + d + "/SRC";
+            for (const trash::TreeScreenFn screen : {trash::TreeScreenFn{nullptr}, trash::TreeScreenFn{ScreenCb}})
+            {
+                g_screen_veto = nullptr;
+                const u64 writes = g_writes;
+                EXPECT_TRUE(trash::DirMove(v, "SRC", nullptr, dst.c_str(), screen) == trash::MoveResult::Failed);
+                EXPECT_TRUE(trash::DirCopy(v, "SRC", nullptr, dst.c_str(), screen) == trash::MoveResult::Failed);
+                EXPECT_EQ(g_writes, writes);
+                EXPECT_TRUE(Holds(v, ("SRC" + inner + "/F.TXT").c_str(), body));
+            }
+        }
+    }
+    EXPECT_TRUE(g_disk == before);
+
+    const std::string file = fits + "/SRC" + inner + "/F.TXT";
+    EXPECT_TRUE(trash::DirMove(v, "SRC", nullptr, ("/" + fits + "/SRC").c_str()) == trash::MoveResult::Ok);
+    EXPECT_TRUE(Holds(v, file.c_str(), body));
+    EXPECT_EQ(Fat32AppendAtPath(v, file.c_str(), "x", 1), i64{1});
+    EXPECT_TRUE(Fat32DeleteAtPath(v, file.c_str()));
+    EXPECT_TRUE(trash::DirRemoveTree(v, (fits + "/SRC").c_str(), nullptr) == trash::MoveResult::Ok);
+
+    // The same limit for the moved folder itself: its parent has 255 bytes.
+    const std::string p1(126, 'p');
+    const std::string p2 = p1 + "/" + std::string(126, 'q');
+    const std::string parent = p2 + "/r";
+    for (const std::string& d : {p1, p2, parent, std::string("LONE")})
+        EXPECT_TRUE(Fat32MkdirAtPath(v, d.c_str()));
+    EXPECT_EQ(parent.size(), std::size_t(255));
+    EXPECT_TRUE(trash::DirMove(v, "LONE", nullptr, ("/" + parent + "/LONE").c_str()) == trash::MoveResult::Ok);
+    EXPECT_TRUE(Exists(v, (parent + "/LONE").c_str()));
+    EXPECT_TRUE(trash::DirRemoveTree(v, (parent + "/LONE").c_str(), nullptr) == trash::MoveResult::Ok);
+}
+
 } // namespace
 
 int main()
@@ -1297,6 +1356,7 @@ int main()
     TestFolderRemoveStoppedPartWayIsPartial();
     TestFolderCopyFailureRollsBack();
     TestFolderBoundsRefuseBeforeChanging();
+    TestMoveKeepsEveryEntryChangeable();
     // Every failure path above logs; none of it may run under the hold.
     EXPECT_EQ(g_logged_under_hold, 0);
     return ::duetos_host_test::finish_main("trash_w2m");

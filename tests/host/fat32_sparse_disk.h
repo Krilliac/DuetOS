@@ -70,6 +70,7 @@ struct Disk
     bool trace_on = false; // record every read command as (lba, sectors)
     std::vector<std::pair<u64, u32>> read_trace;
     u64 fail_read_lba = ~u64{0}; // every read that covers this sector fails
+    u32 fail_read_at = 0;        // the n-th read from now fails (0 = none)
     bool fail_kmalloc = false;   // KMalloc returns nullptr
     u32 bad_transfers = 0;
     std::string log;               // every WARN / ERROR line, newline separated
@@ -524,6 +525,8 @@ i32 BlockDeviceRead(u32 handle, u64 lba, u32 count, void* buf)
         g_disk.read_trace.emplace_back(lba, count);
     ++g_disk.read_calls;
     if (g_disk.fail_read_lba >= lba && g_disk.fail_read_lba - lba < count)
+        return -1;
+    if (g_disk.fail_read_at != 0u && --g_disk.fail_read_at == 0u)
         return -1;
     for (u32 i = 0; i < count; ++i)
         LoadSector(g_disk.media, lba + i, static_cast<u8*>(buf) + std::size_t(i) * kSectorBytes);

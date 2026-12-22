@@ -57,7 +57,9 @@ namespace
 
 using namespace duetos;
 using namespace duetos::fs::fat32;
+using apps::trash::DirCopy;
 using apps::trash::DirMove;
+using apps::trash::DirRemoveTree;
 using apps::trash::MoveResult;
 using fat32_sparse::CheckVolume;
 using fat32_sparse::g_disk;
@@ -430,6 +432,60 @@ void RefusalsChangeNothing()
     EXPECT_EQ(g_disk.write_calls, writes);
 }
 
+// The guards against moving or copying a folder into itself, and against
+// moving or deleting /TRASH, look paths up. One failed read there must refuse
+// the call, not switch the guard off.
+void ReadErrorNeverSwitchesAGuardOff()
+{
+    struct Call
+    {
+        const char* name;
+        std::function<bool(const Volume*)> run; // true = the volume took the change
+    };
+    const std::vector<Call> calls = {
+        {"rename into itself", [](const Volume* v) { return Fat32RenameDirAtPath(v, "A/SRC", "/A/SRC/Inner/NEW"); }},
+        {"rename into itself, other spelling",
+         [](const Volume* v) { return Fat32RenameDirAtPath(v, "/a/src", "A/SRC/Inner/NEW"); }},
+        {"move into itself",
+         [](const Volume* v) { return DirMove(v, "A/SRC", nullptr, "/A/SRC/Inner/NEW") == MoveResult::Ok; }},
+        {"copy into itself",
+         [](const Volume* v) { return DirCopy(v, "A/SRC", nullptr, "/A/SRC/Inner/NEW") == MoveResult::Ok; }},
+        {"move the trash", [](const Volume* v) { return DirMove(v, "/TRASH", nullptr, "/BIN2") == MoveResult::Ok; }},
+        {"delete the trash", [](const Volume* v) { return DirRemoveTree(v, "/TRASH", nullptr) == MoveResult::Ok; }},
+    };
+    const Volume* v = FreshVolume();
+    REQUIRE(v != nullptr);
+    REQUIRE(Fat32MkdirAtPath(v, "A") && Folder(v, "A/SRC") && Folder(v, "TRASH"));
+    (void)Fat32ForgetVolume(0);
+    const Media before = g_disk.media;
+    for (const Call& c : calls)
+    {
+        u32 n = 0;
+        for (bool fired = true; fired;)
+        {
+            ++n;
+            REQUIRE(n < 200u);
+            DropMount(); // nothing cached
+            g_disk.media = before;
+            v = Mount();
+            REQUIRE(v != nullptr);
+            const u64 writes = g_disk.write_calls;
+            g_disk.fail_read_at = n;
+            const bool changed = c.run(v);
+            fired = g_disk.fail_read_at == 0u;
+            g_disk.fail_read_at = 0;
+            if (changed || g_disk.write_calls != writes)
+                std::printf("%s: went ahead when read %u failed\n", c.name, n);
+            EXPECT_FALSE(changed);
+            EXPECT_EQ(g_disk.write_calls, writes);
+        }
+        std::printf("%s: refused with each of %u reads failing\n", c.name, n - 1u);
+        EXPECT_TRUE(n > 1u);
+    }
+    DropMount();
+    g_disk.media = before;
+}
+
 } // namespace
 
 int main()
@@ -443,6 +499,7 @@ int main()
         DeviceErrorLeavesOldOrNew(s);
     }
     RefusalsChangeNothing();
+    ReadErrorNeverSwitchesAGuardOff();
     EXPECT_EQ(g_disk.bad_transfers, 0u);
     return ::duetos_host_test::finish_main("fat32_dir_move");
 }
