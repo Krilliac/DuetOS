@@ -639,6 +639,39 @@ void TestDecimals()
     }
 }
 
+// Keys that start with '%' are ordinary keys; only the parent link a derived
+// class keeps in its own properties stays hidden.
+void TestPercentKeys()
+{
+    CHECK_JS("var o={}; o['%20']=1; o.hasOwnProperty('%20')+','+Object.hasOwn({'%E3':1},'%E3')+','+"
+             "Object.hasOwn(Object.fromEntries([['%2F',1]]),'%2F')+','+o.hasOwnProperty('%21');",
+             "true,true,true,false");
+    CHECK_JS(
+        "var c={}; function look(s){return c.hasOwnProperty(s) ? 'hit' : (c[s]=1,'miss')} look('%41')+look('%41');",
+        "misshit");
+    CHECK_JS("var o={'%parent':1}; function f(){} f['%a']=1; o.hasOwnProperty('%parent')+','+f.hasOwnProperty('%a');",
+             "true,true");
+    CHECK_JS("var o={'%a':1,b:2}; Object.keys(o).join()+'|'+Object.values(o).join()+'|'+Object.entries(o).join()+'|'+"
+             "Object.getOwnPropertyNames(o).join();",
+             "%a,b|1,2|%a,1,b,2|%a,b");
+    CHECK_JS("JSON.stringify({'%a':1,n:{'%b':[2]}})+JSON.stringify(JSON.parse('{\"%c\":3}'));",
+             "{\"%a\":1,\"n\":{\"%b\":[2]}}{\"%c\":3}");
+    CHECK_JS("var o={'%a':1,b:2}; var s={...o}, {b,...r}=o, t=Object.assign({},o); s['%a']+','+r['%a']+','+t['%a'];",
+             "1,1,1");
+    CHECK_JS("var s=''; for(var k in {'%a':1,b:2}) s+=k; s;", "%ab");
+    CHECK_JS("var o={'%a':1}; o.propertyIsEnumerable('%a')+','+Object.getOwnPropertyDescriptor(o,'%a').value+','+"
+             "Object.defineProperties({},{'%d':{value:4}})['%d'];",
+             "true,1,4");
+    CHECK_JS("Object.isFrozen(Object.preventExtensions({'%a':1}))+','+Object.isFrozen(Object.freeze({'%a':1}));",
+             "false,true");
+    CHECK_JS(
+        "class A{} class B extends A{} var s=''; for(var k in B) s+=k; B.x=1; B.hasOwnProperty('%parent')+','+"
+        "Object.hasOwn(B,'%parent')+','+Object.keys(B).join()+','+Object.getOwnPropertyNames(B).includes('%parent')+"
+        "','+Object.getOwnPropertyDescriptor(B,'%parent')+','+B.propertyIsEnumerable('%parent')+','+s+','+"
+        "JSON.stringify({...B})+','+(Object.getPrototypeOf(B)===A);",
+        "false,false,x,false,undefined,false,,{\"x\":1},true");
+}
+
 void TestCoreGlobals()
 {
     CHECK_JS("String(5)+Number('7')+[0,1,'',2].filter(Boolean).length;", "572");
@@ -724,9 +757,32 @@ void TestCoreGlobals()
              "hasOwnProperty('x');",
              "true,true,true,false,false");
     CHECK_JS(THROWS("Object.prototype.hasOwnProperty.call(null,'x');"), "TypeError");
+    TestPercentKeys();
+    // Asking for a constructor's static allocates nothing: 1 MiB is enough for any number of queries.
+    // They stand in the loop's condition because what a loop body allocates is released per round.
+    static u8 small[1024 * 1024];
+    char con[8] = {};
+    EvalConfig cfg;
+    cfg.stepBudget = 100ull * 1000 * 1000;
+    const char* loop = "var h=Object.hasOwn,n=0; while(n<60000&&h(Array,'isArray')&&h(Date,'now')) n++; n;";
+    JsValue n = JsValue::Undefined();
+    Result<void> r =
+        JsEval(loop, static_cast<u32>(core::StrLen(loop)), &n, con, sizeof(con), cfg, small, sizeof(small));
+    if (!r.has_value() || !n.IsNumber() || n.as.num.ival != 60000)
+    {
+        std::fprintf(stderr, "FAIL: hasOwn on constructor statics: error=%u count=%d\n",
+                     r.has_value() ? 0u : static_cast<unsigned>(r.error()),
+                     r.has_value() && n.IsNumber() ? static_cast<int>(n.as.num.ival) : -1);
+        ++g_failures;
+    }
 
     // Each argument is converted once.
     CHECK_JS("var n=0; var h=Math.hypot({valueOf(){n++; return n*1.5}}, 2); n+','+h;", "1,2.5");
+    CHECK_JS(
+        "var n=0; var v={valueOf(){n++; return NaN}}; Math.hypot(Infinity,v,-Infinity,v)+','+Math.hypot(v,-Infinity)+"
+        "','+n;",
+        "Infinity,Infinity,3");
+    CHECK_JS(THROWS("Math.hypot(Infinity,{valueOf(){throw new RangeError('x')}});"), "RangeError");
 
     CHECK_JS("var a=[1,2,3,4,5]; var r=a.splice(-2); var q=a.splice(1,0,'x','y'); a.join()+'|'+r.join()+'|'+q.length;",
              "1,x,y,2,3|4,5|0");
