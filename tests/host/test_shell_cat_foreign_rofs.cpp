@@ -6,7 +6,8 @@
 //
 // Lane n-rv-cat: the size cat reads up to is the one the file system claims,
 // so every arm has to stop at Ctrl+C, and no arm may go on with the clusters
-// of the first disk when another one is mounted into the same slot.
+// of the first disk when another one is mounted into the same slot. fatcat and
+// xxd end like cat when a pipe or drsh takes no more.
 
 #include "host_test_helper.h"
 
@@ -77,6 +78,10 @@ void ConsoleWriteChar(char c)
 {
     g_console.push_back(c);
 }
+void ConsoleWrite(const char* text)
+{
+    g_console += text;
+}
 void ConsoleWriteln(const char* line)
 {
     g_console += line;
@@ -114,6 +119,14 @@ Volume g_fat{};
 const Volume* Fat32Volume(u32 index)
 {
     return index == 1u ? &g_fat : nullptr;
+}
+u32 Fat32VolumeCount()
+{
+    return 2;
+}
+bool Fat32FindInRootCopy(const Volume*, const char*, DirEntry*)
+{
+    return true;
 }
 bool Fat32ReadFileStream(const Volume*, const DirEntry*, ReadChunkCb cb, void* ctx)
 {
@@ -206,6 +219,20 @@ namespace
 #include "scf_cat_must_end.inc"
 #include "scf_vfs_cat_node.inc"
 
+bool ShellRequireFsRead(const char*)
+{
+    return true;
+}
+bool ParseU64Str(const char* s, u64* out)
+{
+    *out = static_cast<u64>(s[0] - '0');
+    return true;
+}
+#include "scf_cmd_fatcat.inc"
+#include "scf_xxd_rows.inc"
+    ; // the span ends with the declaration of XxdChunkCb
+#include "scf_xxd_chunk.inc"
+
 void CheckBackend(fs::VfsBackend backend, const char* name)
 {
     static fs::VfsNode n{};
@@ -213,6 +240,7 @@ void CheckBackend(fs::VfsBackend backend, const char* name)
     n.backend = backend;
     n.exfat_volume_idx = 1u;
     n.expected_mount_incarnation = g_epoch;
+    n.expected_block_generation = g_ext4.block_generation;
     n.ext4_block_handle = 1u;
     n.ntfs_block_handle = 1u;
     std::printf("  %s\n", name);
@@ -253,6 +281,7 @@ fs::VfsNode& Node(fs::VfsBackend backend)
     n.fat32_volume_idx = 1u;
     n.exfat_volume_idx = 1u;
     n.expected_mount_incarnation = g_epoch;
+    n.expected_block_generation = g_ext4.block_generation;
     n.ext4_block_handle = 1u;
     n.ntfs_block_handle = 1u;
     g_fail_at = ~u64{0};
@@ -304,6 +333,40 @@ void CheckSwappedDisk(fs::VfsBackend backend, const char* name)
         EXPECT_FALSE(VfsCatNode(n));
         EXPECT_TRUE(g_console == std::string(static_cast<std::size_t>(at), 'a'));
     }
+    // Before the first read: the lookup still found the first disk.
+    fs::VfsNode& n = Node(backend);
+    SwapDisk();
+    EXPECT_FALSE(VfsCatNode(n));
+    EXPECT_TRUE(g_console.empty());
+}
+
+// fatcat and xxd into a pipe or drsh: the largest FAT32 file is 4 GiB.
+void CheckOtherPrintersEndWithTheCapture()
+{
+    char cmd[] = "fatcat";
+    char vol[] = "1";
+    char name[] = "BIG";
+    char* argv[] = {cmd, vol, name};
+    Node(fs::VfsBackend::Fat32);
+    g_body = "abc";
+    g_claimed = u64{1} << 50;
+    g_capture_size = 5000;
+    CmdFatcat(3, argv);
+    EXPECT_TRUE(g_console.size() < 5000u + 4096u + 2u);
+    Node(fs::VfsBackend::Fat32);
+    XxdStreamCtx s{};
+    bool stopped = false;
+    EXPECT_TRUE(ShellStreamFat32(nullptr, nullptr, &XxdChunkCb, &s, &stopped));
+    EXPECT_FALSE(stopped);
+    EXPECT_TRUE(g_console.size() < 5000u + 256u * 80u);
+    g_capture_size = ~std::size_t{0};
+    g_claimed = 0;
+
+    // To the screen the whole file, on a row of its own.
+    Node(fs::VfsBackend::Fat32);
+    g_body.assign(9000, 'x');
+    CmdFatcat(3, argv);
+    EXPECT_TRUE(g_console == g_body + "\n");
 }
 } // namespace
 
@@ -325,5 +388,6 @@ int main()
     CheckBackend(fs::VfsBackend::Exfat, "exfat");
     CheckBackend(fs::VfsBackend::Ext4, "ext4");
     CheckBackend(fs::VfsBackend::Ntfs, "ntfs");
+    CheckOtherPrintersEndWithTheCapture();
     return ::duetos_host_test::finish_main("shell_cat_foreign_rofs");
 }
