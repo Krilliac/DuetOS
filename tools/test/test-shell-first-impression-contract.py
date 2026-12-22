@@ -173,17 +173,21 @@ def main() -> int:
     # --- 3. the dock ------------------------------------------------------
     redraw = function_body(taskbar, "void TaskbarRedraw(") or ""
     need(redraw != "", "taskbar.cpp: TaskbarRedraw() not found")
+    # One helper paints the bar's shadow in both shapes. It gets the rect and the radius the bar is painted with: a
+    # strip beside the bar would leave a band of clean wallpaper above it (the "transparent bar" of 2026-12-21).
+    shadow = function_body(taskbar, "void DrawTaskbarShadow(") or ""
     need(
-        re.search(r"RenderSoftShadowRounded\([^;]*bar_radius\);", redraw, re.S) is not None,
+        re.search(r"RenderSoftShadowRounded\([^;]*\bcorner_radius\);", shadow, re.S) is not None,
         "taskbar.cpp: the island's shadow does not follow its rounding",
     )
-    strip = re.search(r"RenderSoftShadow\(static_cast<i32>\(bar_x\), static_cast<i32>\(g_y\) - 6", redraw)
-    if strip is not None:
-        before = redraw[: strip.start()]
-        need(
-            before.rstrip().endswith("{") and "else if (g_y >= 6U" in before[-200:],
-            "taskbar.cpp: the 6 px shadow strip is painted for the island too",
-        )
+    need(
+        re.search(r"DrawTaskbarShadow\(bar_x, g_y, bar_w, g_h, bar_radius,", redraw) is not None,
+        "taskbar.cpp: TaskbarRedraw() does not cast the shadow from the bar's own rect and radius",
+    )
+    need(
+        not any("Shadow" in call for call in re.findall(r"[^;]*g_y\)? - \d[^;]*;", redraw + shadow)),
+        "taskbar.cpp: a shadow is cast from a strip above the bar",
+    )
     need("TaskbarIslandInnerSpan(" in redraw and "TaskbarIslandGlossAlpha(" in redraw, "taskbar.cpp: the gloss wash is not clipped to the island's outline")
     need("DrawTaskbarGlyph" not in taskbar, "taskbar.cpp: the 1 px outline glyphs are back")
     need(taskbar.count("ShellIconDraw(") >= 4, "taskbar.cpp: dock and tray icons do not come from the shared icon set")
