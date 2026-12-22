@@ -168,6 +168,7 @@ struct Fake
 
     std::string toast;
     u32 toast_ttl = 0;
+    std::vector<std::string> history; // notify.cpp: every toast is also a history row, newest last here
     std::vector<std::string> paint; // the tail of DesktopCompose, in order
     u32 error_cues = 0;
 
@@ -621,6 +622,21 @@ void NotifyShowFor(const char* text, u32 ttl_ticks)
 {
     g.toast = (text != nullptr) ? text : "";
     g.toast_ttl = g.toast.empty() ? 0u : ttl_ticks;
+    if (!g.toast.empty())
+    {
+        g.history.push_back(g.toast);
+    }
+}
+u32 NotifyHistoryCount()
+{
+    return static_cast<u32>(g.history.size());
+}
+void NotifyHistoryDropNewest(u32 count)
+{
+    for (; count != 0 && !g.history.empty(); --count)
+    {
+        g.history.pop_back();
+    }
 }
 void NotifyShow(const char* text)
 {
@@ -1830,6 +1846,8 @@ void TestTheSameUserIsToldTheirBoxWasClosed()
     EXPECT_FALSE(g_dialog_log.owner_busy);
     EXPECT_TRUE(g.toast == "Rename was closed when the screen locked");
     EXPECT_TRUE(g.toast_ttl > 3u); // longer than a default toast: it appears right after the sign-in screen
+    // sv2-5: the history has the notice, not the opener's "rename cancelled".
+    EXPECT_TRUE(g.history == (std::vector<std::string>{"Rename was closed when the screen locked"}));
 
     // An OK that was pressed but had not run when the lock came.
     DialogReset();
@@ -1886,6 +1904,8 @@ void TestTheSameUserIsToldTheirBoxWasClosed()
     (void)video::DialogDrainResolved();
     EXPECT_EQ(g_dialog_log.cancel, 1u);
     EXPECT_TRUE(g.toast.empty());
+    // sv2-5: nor does the next user's notification history list a line about it.
+    EXPECT_TRUE(g.history.empty());
 
     // Control: a Cancel the user pressed keeps the opener's own toast.
     DialogReset();
@@ -1894,6 +1914,7 @@ void TestTheSameUserIsToldTheirBoxWasClosed()
     (void)video::DialogDrainResolved();
     EXPECT_EQ(g_dialog_log.cancel, 1u);
     EXPECT_TRUE(g.toast == "rename cancelled");
+    EXPECT_TRUE(g.history == (std::vector<std::string>{"rename cancelled"}));
 }
 
 // rv2-2, sv2-4, UX2-1: the modal dialog is asked first for every button and

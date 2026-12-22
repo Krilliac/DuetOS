@@ -12274,3 +12274,18 @@ fuvm_extract_span(track_popup_align subsystems/win32/window_syscall.cpp
 # sv2-3: a program may not take the kernel console down with a popup; the syscall's own opening lines.
 fuvm_extract_span(track_popup_align subsystems/win32/window_syscall.cpp
     "    else if (ay > max_ay)" "    CompositorUnlock();" tpa_open)
+# UX2-3: the flat toast's text is drawn in an ink that reads on the toast's own fill (white on High Contrast's
+# yellow measured 1.07:1). KindPanelRgb and the lines of NotifyRedraw that bind fill, border and ink.
+add_host_test(notify_toast_ink)
+host_kernel_function(notify_toast_ink drivers/video/notify.cpp "u32 KindPanelRgb" nti_kind_panel)
+fuvm_extract_span(notify_toast_ink drivers/video/notify.cpp
+    "        const u32 panel_rgb = KindPanelRgb(" "        Compose compose_ctx{};" nti_flat_bind)
+# sv2-5: the history ring and "take the newest rows back", which a dialog ended by a session change uses.
+fuvm_extract_span(notify_toast_ink drivers/video/notify.cpp
+    "struct HistorySlot\n{" "        ++g_history_count;\n    return true;\n}" nti_history)
+host_kernel_function_optional(notify_toast_ink drivers/video/notify.cpp "void NotifyHistoryDropNewest" nti_history_drop)
+file(READ "${CMAKE_CURRENT_SOURCE_DIR}/../../kernel/drivers/video/notify.cpp" _nti_notify)
+string(FIND "${_nti_notify}" "\nvoid NotifyHistoryDropNewest(" _nti_history_drop)
+if(NOT _nti_history_drop LESS 0)
+    target_compile_definitions(test_notify_toast_ink PRIVATE NTI_HAS_HISTORY_DROP=1)
+endif()
