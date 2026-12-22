@@ -82,6 +82,10 @@ u64 PciDeviceCount()
     return __atomic_load_n(&g_device_count, __ATOMIC_ACQUIRE);
 }
 bool g_dma_alias_full_table_logged = false;
+// Root buses read from ACPI at the first enumeration.
+[[maybe_unused]] u8 g_root_buses[256] = {};
+[[maybe_unused]] u32 g_root_bus_count = 0;
+[[maybe_unused]] bool g_root_buses_complete = true;
 } // namespace duetos::drivers::pci
 
 namespace
@@ -394,6 +398,8 @@ void ResetAliasFakes()
     g_rescan_fn = nullptr;
     g_klog_warns = 0;
     pci::g_dma_alias_full_table_logged = false;
+    pci::g_root_bus_count = 0u;
+    pci::g_root_buses_complete = true;
 }
 
 pci::DeviceAddress AddrOf(u16 bdf)
@@ -456,6 +462,27 @@ void TestDmaAliasFullTableLoggedOnce()
     EXPECT_EQ(g_klog_warns, 1);
 }
 
+// LG-14: the root buses recorded from ACPI reach the resolver. P1 on root
+// bus 0 is the only claimant of bus 5, where D sits.
+void TestDmaAliasUsesRecordedRootBuses()
+{
+    ResetAliasFakes();
+    const u16 bdfs[] = {kP1, kD};
+    const u8 types[] = {1u, 0u};
+    LoadTable(bdfs, types, 2u);
+    pci::DeviceAddress alias{};
+
+    // One root bus: P1 is a real bridge and D gets its alias.
+    pci::g_root_buses[0] = 0x00u;
+    pci::g_root_bus_count = 1u;
+    EXPECT_TRUE(pci::PciDmaAlias(AddrOf(kD), &alias) == pci::PciDmaAliasResult::Alias);
+
+    // Bus 5 is a second root bus: P1's claim is forged.
+    pci::g_root_buses[1] = 0x05u;
+    pci::g_root_bus_count = 2u;
+    EXPECT_TRUE(pci::PciDmaAlias(AddrOf(kD), &alias) == pci::PciDmaAliasResult::Untrusted);
+}
+
 } // namespace
 
 int main()
@@ -466,5 +493,6 @@ int main()
     TestSnapshotCopiesAndRefuses();
     TestDmaAliasOneGeneration();
     TestDmaAliasFullTableLoggedOnce();
+    TestDmaAliasUsesRecordedRootBuses();
     return ::duetos_host_test::finish_main("test_pci_rescan_gate");
 }
