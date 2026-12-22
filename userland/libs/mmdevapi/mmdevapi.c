@@ -64,8 +64,11 @@ static void mmdev_event_set(void* h)
 #define AUDCLNT_E_INVALID_SIZE ((HRESULT)0x88890009UL)
 #define AUDCLNT_E_BUFFER_OPERATION_PENDING ((HRESULT)0x8889000BUL)
 #define AUDCLNT_E_EVENTHANDLE_NOT_EXPECTED ((HRESULT)0x88890011UL)
+#define AUDCLNT_E_BUFDURATION_PERIOD_NOT_EQUAL ((HRESULT)0x88890013UL)
+#define AUDCLNT_E_BUFFER_SIZE_ERROR ((HRESULT)0x88890016UL)
 #define AUDCLNT_E_EVENTHANDLE_NOT_SET ((HRESULT)0x88890014UL)
 #define AUDCLNT_E_SERVICE_NOT_RUNNING ((HRESULT)0x88890010UL)
+#define AUDCLNT_SHAREMODE_EXCLUSIVE 1u
 #define AUDCLNT_STREAMFLAGS_EVENTCALLBACK 0x00040000u
 #define AUDCLNT_BUFFERFLAGS_SILENT 0x2u
 
@@ -419,6 +422,9 @@ static void* const g_clk_vtbl[6] = {
  * IAudioClient (IUnknown(3) + 12 methods)                          *
  * ---------------------------------------------------------------- */
 
+#define AC_MIN_PERIOD 30000LL /* 3 ms, in 100 ns */
+#define AC_MAX_BUFFER_MS 2000u
+
 struct AudioClientImpl
 {
     void* const* lpVtbl;
@@ -437,9 +443,12 @@ struct AudioClientImpl
     DWORD stream_flags;
     void* event;
     int holds_engine; /* started once: owns one duet_ae_acquire */
-    /* Render: the endpoint buffer, `buffer_frames` frames in the client's
-     * format. fifo_read is the oldest frame, fifo_fill the padding. */
+    /* Render: the endpoint buffer, `fifo_frames` frames in the client's
+     * format. fifo_read is the oldest frame, fifo_fill the padding. It is the
+     * buffer the client knows, or two of them with whole_buffers. */
+    int whole_buffers; /* exclusive and event-driven: one whole buffer per event */
     BYTE* fifo;
+    UINT fifo_frames;
     UINT fifo_read;
     UINT fifo_fill;
     UINT reserved;       /* frames GetBuffer handed out, not released yet */
@@ -529,13 +538,13 @@ static UINT duet_ae_client_mix(short* block, UINT frames, DuetAeU64 start)
         UINT at = 0u;
         while (at < frames && ac->fifo_fill != 0u)
         {
-            UINT run = ac->buffer_frames - ac->fifo_read; /* up to the wrap */
+            UINT run = ac->fifo_frames - ac->fifo_read; /* up to the wrap */
             if (run > ac->fifo_fill)
                 run = ac->fifo_fill;
             UINT used = 0u;
             at += duet_audio_stream_mix(&ac->resample, ac->fifo + (SIZE_T)ac->fifo_read * ac->block_align, run, &used,
                                         &p, block + at * 2u, frames - at, 1);
-            ac->fifo_read = (ac->fifo_read + used) % ac->buffer_frames;
+            ac->fifo_read = (ac->fifo_read + used) % ac->fifo_frames;
             ac->fifo_fill -= used;
             ac->frames_mixed += used;
         }
@@ -548,8 +557,15 @@ static UINT duet_ae_client_mix(short* block, UINT frames, DuetAeU64 start)
     return longest;
 }
 
+/* Room for the client's next packet: any frame at all, or a whole buffer. */
+static int ac_has_room(const AudioClientImpl* ac)
+{
+    return ac->fifo_frames - ac->fifo_fill >= (ac->whole_buffers ? ac->buffer_frames : 1u);
+}
+
 /* Once per period: tell event-driven clients that there is room (or, for
- * capture, that the device has recorded more). */
+ * capture, that the device has recorded more). With whole buffers the room
+ * itself sets the pace: a client that lost time catches up. */
 static int duet_ae_client_service(DuetAeU64 played)
 {
     (void)played;
@@ -561,7 +577,7 @@ static int duet_ae_client_service(DuetAeU64 played)
         if (!ac->started)
             continue;
         started = 1;
-        if (ac->event == NULL || now - ac->signal_ms < DUET_AE_PERIOD_MS)
+        if (ac->event == NULL || (!ac->whole_buffers && now - ac->signal_ms < DUET_AE_PERIOD_MS))
             continue;
         if (ac->data_flow == 1u)
         {
@@ -571,7 +587,7 @@ static int duet_ae_client_service(DuetAeU64 played)
             ac->total_dma_bytes += (pos - ac->last_dma_pos) & 16383u; /* 16 KiB capture ring */
             ac->last_dma_pos = pos;
         }
-        else if (ac->fifo_fill >= ac->buffer_frames)
+        else if (!ac_has_room(ac))
         {
             continue;
         }
@@ -606,19 +622,35 @@ static UINT64 ac_position_bytes(AudioClientImpl* ac)
     return bytes;
 }
 
-/* GetBuffer: claim room for `num_frames`. */
+/* GetBuffer: claim room for `num_frames`.
+ *
+ * With whole buffers a set event can be older than the packet the client has
+ * just handed over: the engine cannot see whether the client took it for this
+ * buffer or for the one before. Such a client does not expect a refusal, so
+ * wait for the buffer that is being played. */
 static HRESULT ac_reserve(AudioClientImpl* ac, UINT num_frames)
 {
-    HRESULT hr = DX_S_OK;
-    duet_ae_lock();
-    if (ac->reserved != 0u)
-        hr = AUDCLNT_E_OUT_OF_ORDER;
-    else if (num_frames > ac->buffer_frames - ac->fifo_fill)
-        hr = AUDCLNT_E_BUFFER_TOO_LARGE;
-    else
-        ac->reserved = num_frames;
-    duet_ae_unlock();
-    return hr;
+    if (ac->whole_buffers && num_frames != 0u && num_frames != ac->buffer_frames)
+        return AUDCLNT_E_BUFFER_SIZE_ERROR;
+    const DuetAeU32 since = duet_ae_sys_now_ms();
+    for (;;)
+    {
+        HRESULT hr = DX_S_OK;
+        duet_ae_lock();
+        if (ac->reserved != 0u)
+            hr = AUDCLNT_E_OUT_OF_ORDER;
+        else if (num_frames > ac->fifo_frames - ac->fifo_fill)
+            hr = AUDCLNT_E_BUFFER_TOO_LARGE;
+        else
+            ac->reserved = num_frames;
+        const int wait = hr == AUDCLNT_E_BUFFER_TOO_LARGE && ac->whole_buffers && ac->started;
+        duet_ae_unlock();
+        /* The engine plays or drops a buffer in its own time, whatever the
+         * device does; the limit only keeps a fault there from hanging the client. */
+        if (!wait || duet_ae_sys_now_ms() - since > AC_MAX_BUFFER_MS + 1000u)
+            return hr;
+        duet_ae_sys_sleep_ms(1u);
+    }
 }
 
 /* ReleaseBuffer: append `num_frames` frames, or silence when `data` is NULL. */
@@ -636,8 +668,8 @@ static HRESULT ac_commit(AudioClientImpl* ac, const BYTE* data, UINT num_frames)
         UINT done = 0u;
         while (done < num_frames)
         {
-            const UINT at = (ac->fifo_read + ac->fifo_fill) % ac->buffer_frames;
-            UINT run = ac->buffer_frames - at;
+            const UINT at = (ac->fifo_read + ac->fifo_fill) % ac->fifo_frames;
+            UINT run = ac->fifo_frames - at;
             if (run > num_frames - done)
                 run = num_frames - done;
             BYTE* dst = ac->fifo + (SIZE_T)at * ac->block_align;
@@ -652,7 +684,10 @@ static HRESULT ac_commit(AudioClientImpl* ac, const BYTE* data, UINT num_frames)
         }
         ac->reserved = 0u;
     }
+    const int next = hr == DX_S_OK && num_frames != 0u && ac->whole_buffers && ac->started && ac_has_room(ac);
     duet_ae_unlock();
+    if (next)
+        duet_ae_kick(); /* ask for the next buffer now: one per 10 ms would never refill the queue */
     return hr;
 }
 
@@ -701,8 +736,6 @@ static ULONG ac_Release(AudioClientImpl* self)
 static HRESULT ac_Initialize(AudioClientImpl* self, DWORD share_mode, DWORD stream_flags, REFERENCE_TIME buf_dur,
                              REFERENCE_TIME periodicity, const void* fmt, REFIID audio_session)
 {
-    (void)share_mode; /* exclusive streams are mixed like shared ones */
-    (void)periodicity;
     (void)audio_session;
     if (self->initialized)
         return AUDCLNT_E_ALREADY_INITIALIZED;
@@ -710,6 +743,13 @@ static HRESULT ac_Initialize(AudioClientImpl* self, DWORD share_mode, DWORD stre
         return DX_E_POINTER;
     if (!duet_audio_format_ok(fmt))
         return AUDCLNT_E_UNSUPPORTED_FORMAT;
+    /* Exclusive streams are mixed like shared ones, but the event-driven kind
+     * has a contract of its own: two buffers of exactly the period asked for. */
+    const int whole = share_mode == AUDCLNT_SHAREMODE_EXCLUSIVE && (stream_flags & AUDCLNT_STREAMFLAGS_EVENTCALLBACK);
+    if (whole && (buf_dur != periodicity || buf_dur <= 0))
+        return AUDCLNT_E_BUFDURATION_PERIOD_NOT_EQUAL;
+    if (whole && buf_dur > AC_MAX_BUFFER_MS * 10000LL)
+        return AUDCLNT_E_BUFFER_SIZE_ERROR;
     duet_audio_parse_waveformat(fmt, &self->format_code, &self->channels, &self->sample_rate, &self->bits,
                                 &self->block_align);
     /* The buffer asked for, at least two periods and a bit (22 ms, as Windows
@@ -717,15 +757,22 @@ static HRESULT ac_Initialize(AudioClientImpl* self, DWORD share_mode, DWORD stre
     unsigned long long dur_ms = buf_dur > 0 ? (unsigned long long)buf_dur / 10000ULL : 0ULL;
     if (dur_ms < 22ULL)
         dur_ms = 22ULL;
-    if (dur_ms > 2000ULL)
-        dur_ms = 2000ULL;
-    const UINT frames = (UINT)(dur_ms * self->sample_rate / 1000ULL);
+    if (dur_ms > AC_MAX_BUFFER_MS)
+        dur_ms = AC_MAX_BUFFER_MS;
+    UINT frames = (UINT)(dur_ms * self->sample_rate / 1000ULL);
+    if (whole)
+    {
+        const REFERENCE_TIME dur = buf_dur < AC_MIN_PERIOD ? AC_MIN_PERIOD : buf_dur;
+        frames = (UINT)(((unsigned long long)dur * self->sample_rate + 5000000ULL) / 10000000ULL);
+    }
     if (self->data_flow != 1u)
     {
-        self->fifo = (BYTE*)dx_heap_alloc((SIZE_T)frames * self->block_align);
+        self->fifo_frames = whole ? frames * 2u : frames;
+        self->fifo = (BYTE*)dx_heap_alloc((SIZE_T)self->fifo_frames * self->block_align);
         if (!self->fifo)
             return DX_E_OUTOFMEMORY;
         self->buffer_frames = frames;
+        self->whole_buffers = whole;
     }
     self->stream_flags = stream_flags;
     self->initialized = 1;
@@ -759,6 +806,8 @@ static HRESULT ac_GetCurrentPadding(AudioClientImpl* self, UINT* out_pad)
         return AUDCLNT_E_NOT_INITIALIZED;
     duet_ae_lock();
     *out_pad = self->fifo_fill;
+    if (self->whole_buffers) /* of the buffer the client fills next: 0 when it may */
+        *out_pad = self->fifo_fill > self->buffer_frames ? self->fifo_fill - self->buffer_frames : 0u;
     duet_ae_unlock();
     return DX_S_OK;
 }
@@ -806,7 +855,7 @@ static HRESULT ac_GetDevicePeriod(AudioClientImpl* self, REFERENCE_TIME* def_per
     if (def_per)
         *def_per = 100000LL; /* 10 ms */
     if (min_per)
-        *min_per = 30000LL; /* 3 ms */
+        *min_per = AC_MIN_PERIOD;
     return DX_S_OK;
 }
 

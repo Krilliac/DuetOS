@@ -3561,7 +3561,9 @@ render streams with an endpoint buffer of the size asked for (22 ms to
 room; for capture when the device has recorded more), real padding,
 IAudioClock counting what has been heard, ISimpleAudioVolume, the
 documented `AUDCLNT_E_*` errors for calls in the wrong state, polled
-capture. Exclusive mode is mixed like shared mode. Host test:
+capture. Exclusive mode is mixed like shared mode, so it is not bit-exact and
+needs no free device; with events it keeps the Windows contract (two buffers
+of the period asked for, one whole buffer per event). Host test:
 `test_gwa_wasapi`.
 
 ### ddraw.dll  (~380 LOC) — `DirectDrawCreate{,Ex}`, `DirectDrawEnumerateA/W`
