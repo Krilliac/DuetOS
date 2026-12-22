@@ -19153,10 +19153,17 @@ Rejected:
 ## 2026-12-21 - Linux inode numbers come from the backend's own identity
 
 `linux_file_id.h` builds (st_dev, st_ino) for path stat, `fstat` and
-`StatIsFat32Node`. A FAT32 file is its directory slot, a directory its first
-cluster.
+`StatIsFat32Node`. A FAT32 file is its directory slot together with the slot's
+generation, a directory its first cluster. `fstat` follows a rename to the
+slot the file has now (`Fat32CurrentEntryAtSlot`); an unlinked file keeps its
+last one. So a rename changes a file's number, for path and descriptor alike.
 
 Rejected:
+- The slot alone: a freed slot goes to the next new file, so after a log
+  rotation the new log had the number of the old, still open one, and
+  `tail -F` and Python's `WatchedFileHandler` kept using the old file.
+- The slot the descriptor was opened with: `fstat` and `stat` of a renamed file
+  would disagree.
 - The first cluster for FAT32 files: 0 for every empty file, and it changes on
   the first write, so `tail -F` and editors would see a new file.
 - A hash of the path for every backend: a rename would change `/tmp` numbers,

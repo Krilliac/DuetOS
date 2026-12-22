@@ -664,6 +664,10 @@ bool Fat32EntryAtSlot(const Volume*, u64, u64, DirEntry* out)
     out->size_bytes = static_cast<u32>(g_fat_file.size());
     return true;
 }
+bool Fat32CurrentEntryAtSlot(const Volume* v, u64 slot_pos, u64 slot_gen, DirEntry* out)
+{
+    return Fat32EntryAtSlot(v, slot_pos, slot_gen, out);
+}
 i64 Fat32WriteInPlace(const Volume*, const DirEntry*, u64 offset, const void* src, u64 len)
 {
     WriteStrAt(&g_fat_file, offset, src, len);

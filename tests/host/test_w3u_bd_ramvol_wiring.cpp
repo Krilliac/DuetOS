@@ -441,6 +441,10 @@ bool Fat32EntryAtSlot(const Volume*, u64, u64, DirEntry*)
 {
     return false;
 }
+bool Fat32CurrentEntryAtSlot(const Volume*, u64, u64, DirEntry*)
+{
+    return false;
+}
 i64 Fat32CreateAtPath(const Volume*, const char*, const void*, u64)
 {
     return -1;

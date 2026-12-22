@@ -2584,6 +2584,32 @@ bool Fat32EntryAtSlot(const Volume* v, u64 slot_pos, u64 slot_gen, DirEntry* out
     return true;
 }
 
+bool Fat32CurrentEntryAtSlot(const Volume* v, u64 slot_pos, u64 slot_gen, DirEntry* out)
+{
+    if (v == nullptr || out == nullptr || slot_pos == 0)
+        return false;
+    // One hold for the entry and its place: a rename between two would pair
+    // the entry with a slot that is already another file's.
+    Fat32VolumeGuard guard(v);
+    RecordLoc loc{0, 0, kNoOrphan};
+    DirEntry e{};
+    if (!Fat32EntryAtSlot(v, slot_pos, slot_gen, &e) || !Fat32TrackResolve(*v, slot_pos, slot_gen, &loc))
+        return false;
+    if (loc.orphan != kNoOrphan)
+    {
+        const TrackOrphan& o = TrackFor(*v).orphan[loc.orphan % kTrackOrphanCap];
+        e.slot_pos = o.pos;
+        e.slot_gen = o.gen;
+    }
+    else
+    {
+        e.slot_pos = loc.lba * v->bytes_per_sector + loc.off;
+        e.slot_gen = Fat32SlotGeneration(*v, e.slot_pos);
+    }
+    *out = e;
+    return true;
+}
+
 i64 Fat32ListDirWindowAtSlot(const Volume* v, u32 first_cluster, u64 dir_slot_pos, u64 dir_gen, u64 start_slot,
                              DirEntry* out, u32 cap, u64* out_next_slot, bool* out_end)
 {

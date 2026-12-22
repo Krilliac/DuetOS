@@ -636,6 +636,13 @@ bool Fat32RegisterIdentityProbe(Fat32IdentityInUseFn fn);
 /// when the incarnation is gone. Takes the volume lock.
 bool Fat32EntryAtSlot(const Volume* v, u64 slot_pos, u64 slot_gen, DirEntry* out);
 
+/// The same entry, but `out->slot_pos / slot_gen` name the record the file
+/// has NOW, as a path lookup of its present name returns them. An unlinked
+/// file keeps the last ones it had, which no other file ever gets. For
+/// comparing a holder's file with a path (fstat against stat); every
+/// identity-addressed call still wants the identity the holder keeps.
+bool Fat32CurrentEntryAtSlot(const Volume* v, u64 slot_pos, u64 slot_gen, DirEntry* out);
+
 /// Identity-addressed append / resize (no path): the same semantics as
 /// Fat32AppendAtPath / Fat32TruncateAtPath on the file incarnation
 /// (`slot_pos`, `slot_gen`), following renames and orphans like

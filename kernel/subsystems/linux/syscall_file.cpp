@@ -1311,12 +1311,14 @@ static bool FillStatFromSnapshotUntimed(core::Process* p, const core::Process::L
             e.first_cluster = snap.first_cluster;
             e.size_bytes = snap.size;
             e.slot_pos = snap.vfs_object;
-            // Live entry (size, chain, and on-disk mtime_date / mtime_time) of
-            // a slot-identified FAT32 file so fstat agrees with path stat.
+            e.slot_gen = snap.vfs_generation;
+            // Live entry (size, chain, on-disk mtime_date / mtime_time and the
+            // directory slot it has now) of a slot-identified FAT32 file so
+            // fstat agrees with path stat, also after a rename.
             fs::fat32::DirEntry live{};
             if (snap.vfs_backing == core::Process::kLinuxFdBackingFat32 && snap.vfs_object != 0 &&
-                fs::Fat32LiveEntryFor(fs::fat32::Fat32Volume(snap.vfs_volume), snap.path, snap.vfs_object,
-                                      snap.vfs_generation, &live))
+                fs::fat32::Fat32CurrentEntryAtSlot(fs::fat32::Fat32Volume(snap.vfs_volume), snap.vfs_object,
+                                                   snap.vfs_generation, &live))
             {
                 e = live;
             }
