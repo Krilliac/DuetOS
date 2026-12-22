@@ -47,6 +47,8 @@ using FakeDisk = std::map<std::string, FakeFile>;
 core::Process g_proc{};
 fs::fat32::Volume g_volumes[2] = {};
 FakeDisk g_disk[2];
+// Identities a file had before a rename: old slot -> the slot it has now.
+std::map<u64, u64> g_forward[2];
 u32 g_reads[2] = {};
 u32 g_writes[2] = {}; // creates included
 LinuxFd g_fds[16] = {};
@@ -65,6 +67,8 @@ u32 IndexOf(const fs::fat32::Volume* v)
 }
 FakeFile* BySlot(u32 vol, u64 slot)
 {
+    if (const auto moved = g_forward[vol].find(slot); moved != g_forward[vol].end())
+        slot = moved->second;
     for (auto& entry : g_disk[vol])
         if (entry.second.slot == slot)
             return &entry.second;
@@ -251,12 +255,15 @@ bool Fat32LookupPath(const Volume* v, const char* path, DirEntry* out)
     Describe(it->second, out);
     return true;
 }
+// As the driver: the entry comes back under the identity asked for, not under
+// the slot the file has now.
 bool Fat32EntryAtSlot(const Volume* v, u64 slot_pos, u64, DirEntry* out)
 {
     const FakeFile* f = BySlot(IndexOf(v), slot_pos);
     if (f == nullptr)
         return false;
     Describe(*f, out);
+    out->slot_pos = slot_pos;
     return true;
 }
 i64 Fat32ReadAt(const Volume* v, const DirEntry* e, u64 offset, void* out, u64 max)
@@ -310,6 +317,7 @@ void Reset()
     for (u32 v = 0; v < 2; ++v)
     {
         g_disk[v].clear();
+        g_forward[v].clear();
         g_reads[v] = 0;
         g_writes[v] = 0;
     }
@@ -478,6 +486,42 @@ void TestOverlapGrowsTheFile()
     EXPECT_TRUE(g_disk[0]["F"].data == text.substr(0, 100) + text);
     EXPECT_EQ(to, 100 + 3 * 4096);
 }
+
+// One file, opened on either side of a rename: the two descriptors hold
+// different identities, and it is still one file. Copied head first, the
+// second chunk would read what the first one wrote.
+void TestOverlapAcrossARename()
+{
+    std::string text;
+    for (u32 i = 0; i < 3 * 4096; ++i)
+        text += static_cast<char>('a' + (i / 7) % 26);
+    const std::string expected = text.substr(0, 100) + text;
+    for (u32 newer_is_output = 0; newer_is_output < 2; ++newer_is_output)
+    {
+        Reset();
+        g_disk[0]["F"] = FakeFile{11, text};
+        const u32 older = newer_is_output != 0 ? 3 : 4;
+        Open(older, kFat, 0, "F", kRdwr);
+        g_disk[0]["G"] = FakeFile{31, text};
+        g_disk[0].erase("F");
+        g_forward[0][11] = 31;
+        Open(older == 3 ? 4 : 3, kFat, 0, "G", kRdwr);
+        i64 to = 100;
+        EXPECT_EQ(DoCopyFileRange(3, 0, 4, reinterpret_cast<u64>(&to), 3 * 4096, 0), 3 * 4096);
+        EXPECT_TRUE(g_disk[0]["G"].data == expected);
+    }
+
+    // Both opened before the last rename, under two earlier names.
+    Reset();
+    g_disk[0]["H"] = FakeFile{31, text};
+    g_forward[0][11] = 31;
+    g_forward[0][21] = 31;
+    Open(3, kFat, 0, "F", kRdwr).vfs_object = 11;
+    Open(4, kFat, 0, "G", kRdwr).vfs_object = 21;
+    i64 to = 100;
+    EXPECT_EQ(DoCopyFileRange(3, 0, 4, reinterpret_cast<u64>(&to), 3 * 4096, 0), 3 * 4096);
+    EXPECT_TRUE(g_disk[0]["H"].data == expected);
+}
 } // namespace
 
 int main()
@@ -489,5 +533,6 @@ int main()
     TestOtherBackends();
     TestKillEndsTheCopy();
     TestOverlapGrowsTheFile();
+    TestOverlapAcrossARename();
     return duetos_host_test::finish_main("linux_copy_file_range");
 }

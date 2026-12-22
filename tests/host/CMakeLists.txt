@@ -10481,6 +10481,7 @@ target_sources(
 host_kernel_function(linux_file_locks_handlers subsystems/linux/syscall_fd.cpp "i64 FcntlHandleSeals" lfl_fcntl_seals)
 host_kernel_function(linux_file_locks_handlers subsystems/linux/syscall_fd.cpp "i64 DoFcntl" lfl_do_fcntl)
 host_kernel_function(linux_file_locks_handlers subsystems/linux/syscall_misc.cpp "i64 DoFlock" lfl_do_flock)
+host_kernel_function(linux_file_locks_handlers subsystems/linux/syscall_file.cpp "i64 OpenDirSnapshotFd" lfl_open_dir_fd)
 
 # L10b (vfork + membarrier): pure rules + verbatim DoMembarrier and vfork
 # completion-table primitives with TSan stress.
