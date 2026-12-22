@@ -3452,13 +3452,13 @@ so a caller that blocks on it without a timeout hangs. STUB (`DIERR_UNSUPPORTED`
 
 **Bound to real hardware since 2026-08-05.** Every export issues
 `SYS_GAMEPAD_STATE` (230) with a slot index (0..3) and receives a
-44-byte kernel-owned wire snapshot of the `hid_gamepad` driver's
-slot table. The DLL never hands the kernel report data — the
+kernel-owned wire snapshot of the `hid_gamepad` driver's slot table:
+v1 (44 bytes) or v2 (48 bytes, adds battery type and level). The DLL never hands the kernel report data — the
 kernel is the only writer of gamepad state, and the syscall has no
 write arm. The userland wire twin (`xinput_wire.h`) mirrors the
 kernel twin in `kernel/subsystems/win32/input_syscall.h`; both
-sides `static_assert` the 44-byte size, and the kernel rejects any
-`rdx` that is not exactly that.
+sides `static_assert` both sizes, and the kernel rejects any `rdx`
+that is neither.
 
 - `XInputGetState` — REAL. Maps the wire snapshot to
   `XINPUT_STATE`: packet number, button mask, both triggers, both
@@ -3477,10 +3477,11 @@ sides `static_assert` the 44-byte size, and the kernel rejects any
   dispatches motor speeds through `SYS_GAMEPAD_RUMBLE` (234, `kCapInput`)
   to the bound xHCI Interrupt-OUT / HID `SET_REPORT` sink (`xinput1_4.dll`
   and `xinput1_3.dll`; pinned by `tests/host/test_hid_rumble_ffb.cpp`).
-- `XInputGetBatteryInformation` — GAP: the connection state is
-  real, but every connected pad is reported `BATTERY_TYPE_WIRED` /
-  `BATTERY_LEVEL_FULL`. No battery level is plumbed through the
-  HID driver. Revisit with wireless receivers.
+- `XInputGetBatteryInformation` — REAL. Queries the v2 wire (v1 as
+  fallback) and returns the type and level that the HID driver decodes
+  from the pad's Battery Strength field. A pad without that field
+  reads `BATTERY_TYPE_WIRED` / `BATTERY_LEVEL_FULL`. The device-type
+  argument is ignored.
 - `XInputGetKeystroke` — REAL. Per-slot (`0..3`) digital edge
   detection across all 14 buttons, 2 analog triggers (threshold
   30), and 2x8-way analog thumbsticks into a bounded `VK_PAD_*`

@@ -723,11 +723,12 @@ to mint an image whose clears paint the live framebuffer), and
   OOB-no-clobber invariant. Explicit LOD (no mipmap chain) and
   multisample images remain unimplemented.
 - **SPIR-V derivative / barrier / atomic opcodes.** `OpDPdx`,
-  `OpDPdy`, `OpFwidth` (plus `Fine` / `Coarse` variants) return
-  zero — GAP: real derivatives need 2×2-quad fragment execution
-  that the serial interpreter doesn't model. `OpControlBarrier`
-  and `OpMemoryBarrier` are no-ops because invocations run
-  serially (the barrier is satisfied trivially). `OpAtomicLoad`,
+  `OpDPdy`, `OpFwidth` (plus `Fine` / `Coarse` variants) are finite
+  differences across a 2×2 pixel quad: a fragment shader that uses
+  them runs its four lanes in step (`ExecuteFragmentQuad`).
+  `OpControlBarrier` pauses each compute invocation until the whole
+  workgroup has reached it (`ExecuteComputeWorkgroup`);
+  `OpMemoryBarrier` is a memory fence. `OpAtomicLoad`,
   `OpAtomicStore`, and the RMW family (`Exchange` / `IIncrement` /
   `IDecrement` / `IAdd` / `ISub` / `SMin` / `UMin` / `SMax` /
   `UMax` / `And` / `Or` / `Xor`) collapse to non-atomic

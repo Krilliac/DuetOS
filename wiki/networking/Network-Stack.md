@@ -17,8 +17,8 @@ two ABI front-ends:
 - **Win32 sockets**: `userland/libs/ws2_32/` translates the Winsock
   API to `SYS_SOCK_*`
 
-The live driver adapters include e1000, PCnet, VirtIO-net, the exact audited
-RTL8125 target, USB CDC-ECM, and USB RNDIS. See
+The live driver adapters include e1000, PCnet, VirtIO-net, Realtek
+RTL8125/RTL8126, USB CDC-ECM, and USB RNDIS. See
 [Networking Drivers](../drivers/Networking-Drivers.md).
 
 ## Layered Composition
