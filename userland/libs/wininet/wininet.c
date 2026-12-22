@@ -686,7 +686,7 @@ static int wininet_perform_request(WininetSlot* s)
     unsigned long ip_be = 0;
     long long rc = wininet_op(WSOP_RESOLVE_A, (long long)s->host, (long long)&ip_be, 0, 0, 0);
     if (rc < 0 || ip_be == 0)
-        return wininet_fail(s, WININET_ERROR_NAME_NOT_RESOLVED);
+        return wininet_fail(s, rc == WININET_K_ETIMEDOUT ? WININET_ERROR_TIMEOUT : WININET_ERROR_NAME_NOT_RESOLVED);
     long long sock = wininet_op(WSOP_CREATE, 2, 1, 0, 0, 0);
     if (sock < 0)
         return wininet_fail(s, WININET_ERROR_CANNOT_CONNECT);

@@ -559,15 +559,18 @@ __declspec(dllexport) BOOL WinHttpSendRequest(HANDLE h, const wchar_t16* hdrs, D
         return whttp_fail(req, WHTTP_ERROR_INSUFFICIENT_BUFFER);
 
     unsigned int ip_be = 0;
+    DWORD resolve_err = WHTTP_ERROR_NAME_NOT_RESOLVED;
     int resolved = whttp_parse_ipv4(req->host, &ip_be);
     if (!resolved && req->host[0] != '\0')
     {
         long long r = winhttp_sock_op(12 /* kSockOpResolveA */, (long long)req->host, (long long)&ip_be, 0, 0, 0);
         if (r == 0 && ip_be != 0)
             resolved = 1;
+        else if (r == WHTTP_K_ETIMEDOUT)
+            resolve_err = WHTTP_ERROR_TIMEOUT; /* nothing is known about the name */
     }
     if (!resolved)
-        return whttp_fail(req, WHTTP_ERROR_NAME_NOT_RESOLVED);
+        return whttp_fail(req, resolve_err);
     long long sock = winhttp_sock_op(1 /* kSockOpCreate */, 2 /* AF_INET */, 1 /* SOCK_STREAM */, 0, 0, 0);
     if (sock < 0)
         return whttp_fail(req, WHTTP_ERROR_CANNOT_CONNECT);
