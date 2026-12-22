@@ -11561,3 +11561,9 @@ if(NOT MSVC)
             -Wno-conversion -Wno-sign-conversion -Wno-shadow -Wno-unused-function)
     endforeach()
 endif()
+
+# c-cpu-power: MWAIT state selection from recorded CPUID tables and the
+# write-to-wake line (kernel/sched/idle_policy.h), two real threads.
+add_host_test(cpu_idle_policy)
+find_package(Threads REQUIRED)
+target_link_libraries(test_cpu_idle_policy PRIVATE Threads::Threads)
