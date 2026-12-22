@@ -318,9 +318,9 @@ API-set policy state to a caller. See [Syscalls](Syscalls.md).
 - **No PE forwarder chains.** A DLL export that forwards to another
   DLL's export resolves to one hop; multi-hop chains fail and need to
   be detected in the parser.
-- **DLL TLS is parsed but not initialised.** The PE loader builds the
-  TLS template; the per-thread allocator + callback dispatch are still
-  on the v0 happy path (see Roadmap).
+- **TLS detach callbacks are partial.** DLL static TLS and attach
+  callbacks work; some detach callbacks never run (see
+  [PE Loader](../subsystems/PE-Loader.md)).
 - **No relocation streaming.** Whole-image relocation runs in one pass
   before the image is handed back. Lazy relocation is not planned.
 

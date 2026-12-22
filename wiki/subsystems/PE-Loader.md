@@ -399,13 +399,6 @@ false` because it dies by design).
   so the bytes must outlive every process that mapped them. The cache
   is bounded rather than reclaimed; a refcounted unload path lands with
   process-teardown DLL unmapping, which does not exist yet.
-- **Runtime `LoadLibrary` does not dispatch `DllMain`.** The image is mapped,
-  its own imports are bound before publication, and exports are callable, but
-  `DLL_PROCESS_ATTACH` / `_DETACH`, per-DLL TLS, refcounts, and unload rollback
-  need a pending-attach + user-trampoline + finalize protocol. A direct jump
-  from the load syscall would be unsafe because `DllMain(FALSE)` must roll the
-  mapping and module-table row back, and no VM lock may be held while user code
-  executes.
 - **No SEH unwinding by the loader**. SEH tables are mapped (so the
   `__C_specific_handler` finds them) but DuetOS does not unwind on
   exception — exceptions inside a PE produce a process kill.
