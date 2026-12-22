@@ -47,6 +47,8 @@ u64 g_wall = 1800000000u; // wall-clock seconds, keeps going across boots
 
 // What another task does right after the mount table lock is dropped, once.
 void (*g_after_table_unlock)() = nullptr;
+// What another task does while a mount report counts orphan blocks, once.
+void (*g_during_count)() = nullptr;
 } // namespace
 
 // ----- kernel services the sliced mount code and the policy need -------------
@@ -75,6 +77,11 @@ bool QuotaPolicySystemWrite(const void*)
 }
 u64 QuotaPolicyOrphanBlocks(u32, u32)
 {
+    if (void (*other)() = g_during_count)
+    {
+        g_during_count = nullptr;
+        other();
+    }
     return 0u;
 }
 } // namespace duetos::fs::quota
@@ -260,6 +267,16 @@ void UnmountFirst()
     EXPECT_TRUE(dfs::VfsUmount(0u));
 }
 
+void Remount()
+{
+    UnmountFirst();
+    MountOtherVolume();
+}
+void ReportOlderMount()
+{
+    QuotaPolicyOnMount("/disk/0", dfs::FsType::Fat32, 0u, 5u);
+}
+
 // A mount point is unmounted and mounted again by two tasks at once: the
 // policy hears of the changes in the wrong order and must still end up on the
 // volume that is mounted.
@@ -282,6 +299,29 @@ void TestRemountRace()
     g_after_table_unlock = &UnmountFirst;
     (void)Mount("/disk/0", dfs::FsType::Fat32, 0u);
     EXPECT_EQ(QuotaBridgeMountCount(), 0u);
+
+    // Unmounted and mounted again in the middle of the first mount's report.
+    Reboot();
+    EXPECT_EQ(QuotaPolicyEnable("/disk/0"), QuotaPolicyStatus::Ok);
+    EXPECT_EQ(QuotaPolicySetLimit("/disk/0", 1000u, 0u, 4096u, 0u, 0u), QuotaPolicyStatus::Ok);
+    g_during_count = &Remount;
+    (void)Mount("/disk/0", dfs::FsType::Fat32, 0u);
+    EXPECT_TRUE(g_during_count == nullptr);
+    EXPECT_EQ(QuotaBridgeMountCount(), 1u);
+    EXPECT_FALSE(Write(QuotaHookBackend::Fat32, 1u, 0u, 4097u));
+    EXPECT_TRUE(Write(QuotaHookBackend::Fat32, 0u, 0u, 65536u));
+
+    // The replaced mount is reported in the middle of the newer one's report.
+    Reboot();
+    EXPECT_EQ(QuotaPolicyEnable("/disk/0"), QuotaPolicyStatus::Ok);
+    EXPECT_EQ(QuotaPolicySetLimit("/disk/0", 1000u, 0u, 4096u, 0u, 0u), QuotaPolicyStatus::Ok);
+    g_during_count = &ReportOlderMount;
+    QuotaPolicyOnMount("/disk/0", dfs::FsType::Fat32, 1u, 6u);
+    EXPECT_TRUE(g_during_count == nullptr);
+    QuotaPolicyOnUmount("/disk/0", 5u);
+    EXPECT_EQ(QuotaBridgeMountCount(), 1u);
+    EXPECT_FALSE(Write(QuotaHookBackend::Fat32, 1u, 0u, 4097u));
+    EXPECT_TRUE(Write(QuotaHookBackend::Fat32, 0u, 0u, 65536u));
 }
 
 void TestDefaultOff()
