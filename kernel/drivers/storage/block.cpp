@@ -1544,12 +1544,11 @@ namespace
 
 // Counters surfacing the block layer's discard activity since
 // boot — saturating so a misbehaving caller cannot wrap them and
-// obscure the actual hint volume in post-incident audit. Read
-// without atomics: 64-bit aligned scalars on x86_64 are torn-free
-// for reads against a single writer at this layer (the write-guard
-// counter follows the same pattern at line 249).
-constinit util::SatU64 g_discard_issued_count = 0;
-constinit util::SatU64 g_discard_sectors_hinted = 0;
+// obscure the actual hint volume in post-incident audit. Atomic:
+// they are bumped after g_slots_lock is dropped (the write-guard
+// counter is bumped under it).
+constinit util::SatAtomicU64 g_discard_issued_count = 0;
+constinit util::SatAtomicU64 g_discard_sectors_hinted = 0;
 
 i32 DiscardChecked(u32 handle, bool check_gen, u32 expected_gen, u32 gen_mask, u64 lba, u32 count)
 {

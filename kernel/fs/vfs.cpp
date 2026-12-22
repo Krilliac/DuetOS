@@ -157,7 +157,8 @@ constinit u64 g_dentry_cache_gen = 0;
 // Lifetime cache stats — saturating per class BB. Reported by
 // inspect / shell; never used for modular arithmetic.
 constinit util::SatU64 g_dentry_cache_hits = 0;
-constinit util::SatU64 g_dentry_cache_misses = 0;
+// Atomic: counted after g_dentry_cache_lock is dropped.
+constinit util::SatAtomicU64 g_dentry_cache_misses = 0;
 
 void DentryCacheSyncGenLocked()
 {
