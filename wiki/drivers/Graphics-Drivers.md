@@ -118,8 +118,11 @@ primitives). See [Compositor and Window Manager](../subsystems/Compositor.md).
   function, but the driver state describes one. A probe of a second
   function while the bound one has a live or poisoned controlq resets
   only the new function and leaves the driver, its layout and the
-  display on the bound one; a function whose controlq never came up is
-  taken over. A re-probe of the bound function that finds no usable
+  display on the bound one; the probe reports it as `left_unused` and
+  `GpuInit` neither brings it up nor binds it (it used to, and a restart
+  painted the boot test pattern over the live desktop:
+  `virtio_gpu_second_function` host test). A function whose controlq never
+  came up is taken over. A re-probe of the bound function that finds no usable
   common_cfg resets nothing and changes nothing.
 - **Multi-head** — see [virtio-gpu multi-head](#virtio-gpu-multi-head).
 - Not the default smoke GPU: `tools/qemu/run.sh` boots QEMU's standard

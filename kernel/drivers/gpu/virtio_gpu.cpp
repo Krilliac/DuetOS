@@ -365,6 +365,7 @@ VirtioGpuLayout VirtioGpuProbe(u8 bus, u8 device, u8 function)
         KLOG_INFO_V("drivers/gpu/virtio_gpu",
                     "additional virtio-gpu function left unused; driver stays on common_cfg phys",
                     g_last.common_cfg_phys);
+        L.left_unused = true;
         return L;
     }
     if (L.common_cfg == nullptr && same_function)
