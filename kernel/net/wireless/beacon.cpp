@@ -41,17 +41,10 @@ void DeriveSecurity(BeaconParsed* p)
     {
         // WPA3 if ANY AKM is of the SAE family or OWE; WPA2-Ent if 802.1X
         // family; WPA2 if PSK; otherwise still WPA2.
-        bool has_sae = BeaconOffersWpa3Personal(*p);
-        bool has_ent = false;
-        for (u32 i = 0; i < p->rsn_akm_count; ++i)
-        {
-            const u8 type = static_cast<u8>(p->rsn_akm_suites[i] & 0xFFu);
-            if (type == kAkmOwe)
-                has_sae = true;
-            else if (type == kAkm8021x || type == kAkm8021xSha256 || type == kAkmFt8021x || type == kAkmFt8021xSha384 ||
-                     type == kAkmFils)
-                has_ent = true;
-        }
+        const bool has_sae = BeaconOffersWpa3Personal(*p) || BeaconOffersAkm(*p, kAkmOwe);
+        const bool has_ent = BeaconOffersAkm(*p, kAkm8021x) || BeaconOffersAkm(*p, kAkm8021xSha256) ||
+                             BeaconOffersAkm(*p, kAkmFt8021x) || BeaconOffersAkm(*p, kAkmFt8021xSha384) ||
+                             BeaconOffersAkm(*p, kAkmFils);
         if (has_sae)
             p->security = has_ent ? WirelessSecurity::Wpa3Ent : WirelessSecurity::Wpa3;
         else if (has_ent)
