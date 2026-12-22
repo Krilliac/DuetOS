@@ -6,6 +6,11 @@
  * into 10 ms blocks, keeps about 50 ms queued in the kernel's playback ring
  * and tells the DLL how far the sound has really been played.
  *
+ * Every DLL plays as a stream of its own (DUET_AE_STREAM, defined before this
+ * header is included): the kernel keeps a write position per process and
+ * stream, sums them, and reports to each engine only what it queued itself.
+ * So the DLLs of one process never see, wait for or hold up each other.
+ *
  * Time line: "mixed" counts the output frames (48 kHz stereo) mixed so far,
  * "played" how many of them have left the ring. A DLL notes the `mixed`
  * position at which a buffer ends and reports it done once `played` gets
@@ -34,6 +39,16 @@
 #define DUETOS_COMMON_DUET_AUDIO_ENGINE_H
 
 #include "duet_audio_mix.h"
+
+/* The streams, all in one place so that no two DLLs share one. 0 is left to
+ * programs that call SYS_AUDIO_WRITE themselves; the kernel knows 0..7. */
+#define DUET_AE_STREAM_WINMM 1u
+#define DUET_AE_STREAM_XAUDIO2 2u
+#define DUET_AE_STREAM_WASAPI 3u
+#define DUET_AE_STREAM_DSOUND 4u
+#ifndef DUET_AE_STREAM
+#error "define DUET_AE_STREAM before including duet_audio_engine.h"
+#endif
 
 typedef unsigned int DuetAeU32;
 typedef unsigned long long DuetAeU64;
@@ -77,13 +92,13 @@ static long long duet_ae_syscall(int nr, DuetAePtr a1, DuetAePtr a2, DuetAePtr a
 }
 #endif
 
-static long long duet_ae_sys_info(DuetAeU32 op)
+static long long duet_ae_sys_info(DuetAeU32 op, DuetAeU32 stream)
 {
-    return duet_ae_syscall(198 /* SYS_AUDIO_DEVICE_INFO */, op, 0, 0, 0);
+    return duet_ae_syscall(198 /* SYS_AUDIO_DEVICE_INFO */, op, stream, 0, 0);
 }
-static long long duet_ae_sys_write(const void* pcm, DuetAeU32 bytes)
+static long long duet_ae_sys_write(const void* pcm, DuetAeU32 bytes, DuetAeU32 stream)
 {
-    return duet_ae_syscall(210 /* SYS_AUDIO_WRITE */, (DuetAePtr)pcm, bytes, 0, 0);
+    return duet_ae_syscall(210 /* SYS_AUDIO_WRITE */, (DuetAePtr)pcm, bytes, stream, 0);
 }
 static DuetAeU32 duet_ae_sys_now_ms(void)
 {
@@ -158,8 +173,6 @@ typedef struct DuetAudioEngine
     DuetAeU32 dropped_ms;
 } DuetAudioEngine;
 
-/* Per DLL, and the kernel keeps one write position per process. */
-// GAP: a process that plays through two of these DLLs at once gets their blocks one after the other instead of mixed -- revisit when SYS_AUDIO_WRITE takes a stream id.
 static DuetAudioEngine g_duet_ae = {.thread = -1};
 static short g_duet_ae_block[DUET_AE_BLOCK_FRAMES * 2u];
 
@@ -183,7 +196,7 @@ static DuetAeU32 duet_ae_level(void)
 {
     DuetAudioEngine* e = &g_duet_ae;
     const DuetAeU32 now = duet_ae_sys_now_ms();
-    const long long queued = duet_ae_sys_info(10u); /* 0 = no output, else frames + 1 */
+    const long long queued = duet_ae_sys_info(10u, DUET_AE_STREAM); /* 0 = no output, else frames + 1 */
     DuetAeU32 level = 0u;
     if (queued > 0)
     {
@@ -234,7 +247,8 @@ static void duet_ae_push(void)
     {
         /* After a refusal every block is still offered first: that is how the
          * engine notices that the output is back. */
-        const long long got = duet_ae_sys_write(g_duet_ae_block + e->pending_at * 2u, e->pending_len * 4u);
+        const long long got =
+            duet_ae_sys_write(g_duet_ae_block + e->pending_at * 2u, e->pending_len * 4u, DUET_AE_STREAM);
         e->refused = got <= 0;
         if (got > 0 && got < (long long)taken)
             taken = (DuetAeU32)got;

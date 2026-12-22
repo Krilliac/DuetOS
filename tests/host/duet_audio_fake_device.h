@@ -273,13 +273,13 @@ FAD_FN void fad_event(unsigned long long h)
 #endif /* !FAD_CLIENT */
 
 /* The engine's system calls. */
-static long long duet_ae_sys_info(unsigned op)
+static long long duet_ae_sys_info(unsigned op, unsigned stream)
 {
-    return fad_stream_info(op, 0u);
+    return fad_stream_info(op, stream);
 }
-static long long duet_ae_sys_write(const void* pcm, unsigned bytes)
+static long long duet_ae_sys_write(const void* pcm, unsigned bytes, unsigned stream)
 {
-    return fad_stream_write(pcm, bytes, 0u);
+    return fad_stream_write(pcm, bytes, stream);
 }
 static unsigned duet_ae_sys_now_ms(void)
 {

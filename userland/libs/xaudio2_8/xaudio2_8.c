@@ -15,6 +15,7 @@
  * Build: tools/build/build-stub-dll.sh (base 0x10290000).
  */
 
+#define DUET_AE_STREAM DUET_AE_STREAM_XAUDIO2
 #include "../common/duet_audio_engine.h"
 #include "../dx_shared.h"
 

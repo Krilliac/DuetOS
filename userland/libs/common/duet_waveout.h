@@ -16,6 +16,7 @@
 #ifndef DUETOS_COMMON_DUET_WAVEOUT_H
 #define DUETOS_COMMON_DUET_WAVEOUT_H
 
+#define DUET_AE_STREAM DUET_AE_STREAM_WINMM
 #include "duet_audio_engine.h"
 
 /* WAVEHDR of mmsystem.h: 48 bytes on x64, 32 on x86. */
@@ -206,7 +207,7 @@ static int duet_ae_client_service(DuetAeU64 played)
 
 static DuetAeU32 duet_wo_device_count(void)
 {
-    const long long n = duet_ae_sys_info(0u);
+    const long long n = duet_ae_sys_info(0u, DUET_AE_STREAM);
     return n > 0 ? (DuetAeU32)n : 0u;
 }
 

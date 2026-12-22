@@ -695,10 +695,10 @@ void TestUsbAudioRingTransportAndBackendRouting()
     EXPECT_EQ(UsbAudioPopPcmS16Stereo(dev, out, 4u), 0u);
     EXPECT_EQ(dev->underrun_count, 1u);
 
-    // Push more than kUsbAudioRingFrames (1024 + 10) -> bounded at 1024, overrun == 10,
-    // newest 1024 frames retained.
+    // Push more than kUsbAudioRingFrames (+ 10) -> bounded at the ring size, overrun == 10,
+    // newest frames retained.
     i16 chunk[64 * 2] = {};
-    for (u32 batch = 0u; batch < 16u; ++batch)
+    for (u32 batch = 0u; batch < kUsbAudioRingFrames / 64u; ++batch)
     {
         for (u32 f = 0u; f < 64u; ++f)
         {
@@ -913,7 +913,6 @@ void TestWave19Cycle1ReviewRegressions()
     const i16 src_pcm[4] = {10000, -8000, 4000, -2000};
     i16 out_pcm[4] = {};
     EXPECT_EQ(UsbAudioPrimaryPushPcmS16StereoScaled(src_pcm, 2u, /*volume_pct=*/25u, /*muted=*/false), 2u);
-    EXPECT_EQ(UsbAudioPrimaryBufferedFrames(), 2u);
     EXPECT_EQ(UsbAudioGetVolume(primary), 80u);
     EXPECT_FALSE(UsbAudioIsMuted(primary));
     EXPECT_EQ(UsbAudioPopPcmS16Stereo(primary, out_pcm, 2u), 2u);

@@ -122,8 +122,19 @@ the audible result is unverified (DuetOS audio is QEMU-smoke-only).
 
 `kernel/subsystems/audio/audio_backend.{h,cpp}` owns a lock-safe
 (`g_mixer_lock`), LPIB-anchored per-producer write-cursor table
-(`AudioCursorTable`, `kMaxAudioProducers = 8`,
+(`AudioCursorTable`, `kMaxAudioProducers = 32`,
 `kDefaultLeadFrames = 128` ≈ 2.67 ms at 48 kHz):
+
+- **Streams of a process**: `SYS_AUDIO_WRITE` takes a stream id 0..7 in its
+  third argument (`kMaxStreamsPerOwner`). Every process and stream has a slot
+  of its own (`WritePcmForOwner`), so they are all mixed;
+  `SYS_AUDIO_DEVICE_INFO` op 10 reports what one of the caller's streams has
+  queued (`QueuedFramesForOwner`). The user's mixer still shows one entry and
+  one volume per process.
+- **USB output**: the same slots carry a second cursor for the primary USB
+  device's ring (`UsbAudioPrimaryMixPcmS16Stereo`). Writers are summed there
+  too, and a full ring takes less instead of dropping queued sound. Only the
+  kernel's own tones (`WritePcmS16Stereo`) still append and overwrite.
 
 - **Producer lifecycle**: `AcquireProducer(owner_tag)` allocates a slot,
   `WritePcmProducer(producer_id, samples, frame_count)` mixes frames at
@@ -151,8 +162,11 @@ the audible result is unverified (DuetOS audio is QEMU-smoke-only).
 
 `winmm`, `winmm_32`, `xaudio2_8`, `mmdevapi` and `dsound` include
 `userland/libs/common/duet_audio_engine.h`. One thread per DLL and process
-starts with the first stream and is joined when the last one goes. Every
-10 ms it asks the kernel how much of the process's sound is still queued
+starts with the first stream and is joined when the last one goes. Each DLL
+plays as a kernel stream of its own (`DUET_AE_STREAM_*`), so a program that
+uses DirectSound for music and waveOut for the rest hears both, and neither
+engine waits for the other. Every 10 ms an engine asks the kernel how much of
+its stream is still queued
 (`SYS_AUDIO_DEVICE_INFO` op 10: 1 + frames, 0 without an active output),
 mixes 10 ms blocks until 50 ms (2400 frames) are queued, keeps what a short
 write did not take, and reports what has been heard. A missing device, one
@@ -162,9 +176,6 @@ the clock, so a program that waits for "buffer done" goes on.
 
 - A stream's resampler keeps its phase and last frame between blocks
   (`duet_audio_stream_mix`), so 44.1 kHz sound is continuous.
-- GAP: each DLL mixes on its own and the kernel has one write cursor per
-  process, so a process that plays through two of these DLLs at once hears
-  them one after the other.
 
 ## Known Limits / GAPs
 
@@ -210,7 +221,7 @@ the clock, so a program that waits for "buffer done" goes on.
   capture device and the microphone is never started. The refusal is not
   counted as a sandbox denial, so a polling capless app is not killed.
   Playback is ungated by design: it is an output, each process mixes only
-  through its own producer cursor (it cannot read, overwrite or silence
+  through its own producer cursors (it cannot read, overwrite or silence
   another producer), and the per-process mixer volume / mute lets the user
   silence any process. GAP: capture shares `kCapInput` until a dedicated
   capture cap exists. See [Capabilities](../security/Capabilities.md).

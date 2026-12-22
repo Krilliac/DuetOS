@@ -19221,10 +19221,15 @@ Rejected:
   `SYS_AUDIO_DEVICE_INFO` op 10. XAudio2 buffer callbacks follow processing, as on Windows.
 - Callbacks run on the engine thread with no lock held. DLLs join the thread on the last release, because
   FreeLibrary really unmaps the code.
+- Each DLL is a kernel stream of its own (third argument of `SYS_AUDIO_WRITE`, 0..7), with its own write
+  position and level. With one level per process an engine took the other DLL's sound for its own queue and never
+  mixed. A USB output sums the streams in its ring, as the HDA ring does.
 
 Rejected:
 - A blocking `SYS_AUDIO_WRITE`: the caller's thread would still be the mixer, two voices would still play one
   after the other, and a refilled XAudio2 voice would still hold `Start`.
+- Counting the outstanding frames in each engine over one write position per process: nobody would starve, but
+  two DLLs would still play one after the other at half speed.
 - Reading the raw DMA position (op 8) from the DLLs: it wraps every 85 ms and does not say what is queued.
 - An audio server process: it needs a shared-memory port and a policy for its caps; the per-process engine can
   move behind one later without a change to the DLLs' front ends.

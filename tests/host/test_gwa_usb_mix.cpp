@@ -97,6 +97,37 @@ void TestTwoProgramsAreMixed()
     EXPECT_EQ(audio::QueuedFramesForOwner(kPidB), 0u);
 }
 
+// Two audio DLLs of one program, on either output.
+void TestStreamsOfOneProgram()
+{
+    const auto a = Tone(480, 1000);
+    const auto b = Tone(480, 2000);
+    SelectUsb();
+    EXPECT_EQ(audio::WritePcmForOwner(kPidA, a.data(), 480u, 1u), 480u);
+    EXPECT_EQ(audio::QueuedFramesForOwner(kPidA, 4u), 0u);
+    EXPECT_EQ(audio::WritePcmForOwner(kPidA, b.data(), 480u, 4u), 480u);
+    EXPECT_EQ(audio::QueuedFramesForOwner(kPidA, 1u), 480u);
+    EXPECT_EQ(audio::QueuedFramesForOwner(kPidA, 4u), 480u);
+    EXPECT_TRUE(AllAre(Drain(480u), 0u, 480u, 3000));
+    EXPECT_EQ(audio::WritePcmForOwner(kPidA, a.data(), 480u, audio::kMaxStreamsPerOwner), 0u);
+
+    // One program in the user's mixer list, with one volume.
+    audio::AudioOwnerMixerEntry list[4] = {};
+    EXPECT_EQ(audio::AudioListOwnerMixers(list, 4u), 1u);
+    EXPECT_TRUE(audio::AudioSetOwnerVolume(kPidA, 50u));
+    EXPECT_EQ(audio::WritePcmForOwner(kPidA, a.data(), 480u, 1u), 480u);
+    EXPECT_EQ(audio::WritePcmForOwner(kPidA, b.data(), 480u, 4u), 480u);
+    EXPECT_TRUE(AllAre(Drain(480u), 0u, 480u, 1500));
+
+    EXPECT_TRUE(audio::AudioSetOutputBackend(audio::AudioOutputBackend::Hda));
+    EXPECT_TRUE(audio::AudioSetOwnerVolume(kPidA, 100u));
+    EXPECT_EQ(audio::WritePcmForOwner(kPidA, a.data(), 480u, 1u), 480u);
+    EXPECT_EQ(audio::WritePcmForOwner(kPidA, b.data(), 480u, 4u), 480u);
+    EXPECT_EQ(audio::QueuedFramesForOwner(kPidA, 1u), 480u + audio::kDefaultLeadFrames);
+    EXPECT_EQ(audio::AudioHostTestMixerRing()[audio::kDefaultLeadFrames * 2u], 3000);
+    EXPECT_EQ(audio::ReleaseProducersForOwner(kPidA), 2u);
+}
+
 // A full ring takes no more; nothing that was accepted is thrown away.
 void TestShortWrites()
 {
@@ -146,6 +177,7 @@ void TestReplugAndClear()
 int main()
 {
     TestTwoProgramsAreMixed();
+    TestStreamsOfOneProgram();
     TestShortWrites();
     TestReplugAndClear();
     return ::duetos_host_test::finish_main("gwa_usb_mix");

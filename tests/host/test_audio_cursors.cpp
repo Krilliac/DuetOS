@@ -220,6 +220,34 @@ void TestQueuedForOwner()
     EXPECT_EQ(CursorTableQueuedForOwner(&table, 7u), 0u);
 }
 
+// Two streams of one process (two audio DLLs): each has its own write position
+// and its own level, and they are summed.
+void TestStreamsOfOneOwner()
+{
+    AudioCursorTable table{};
+    CursorTableInit(&table, kTestRingFrames, kTestLeadFrames);
+    i16 ring[kTestRingFrames * kChannels] = {};
+    i16 one[20 * kChannels];
+    i16 two[20 * kChannels];
+    for (u32 i = 0; i < 20 * kChannels; ++i)
+    {
+        one[i] = 1000;
+        two[i] = 2000;
+    }
+    const auto write = [&](const i16* pcm, u32 frames, u32 stream)
+    { return CursorTableWriteForOwner(&table, ring, 7u, pcm, frames, 0, 100, false, kBytesPerFrame, stream); };
+    EXPECT_EQ(write(one, 20, 1), 20u);
+    EXPECT_EQ(CursorTableQueuedForOwner(&table, 7u, 1), 20u + kTestLeadFrames);
+    EXPECT_EQ(CursorTableQueuedForOwner(&table, 7u, 4), 0u);
+    EXPECT_EQ(write(two, 10, 4), 10u);
+    EXPECT_EQ(CursorTableQueuedForOwner(&table, 7u, 1), 20u + kTestLeadFrames);
+    EXPECT_EQ(CursorTableQueuedForOwner(&table, 7u, 4), 10u + kTestLeadFrames);
+    EXPECT_EQ(ring[kTestLeadFrames * kChannels], 3000);
+    EXPECT_EQ(ring[(kTestLeadFrames + 10) * kChannels], 1000);
+    // The process ends: all its streams go.
+    EXPECT_EQ(CursorTableReleaseForOwner(&table, 7u), 2u);
+}
+
 } // namespace
 
 int main()
@@ -230,5 +258,6 @@ int main()
     TestSaturatingMixClampingAndMasterGain();
     TestProducerSlotCapacityAndRelease();
     TestQueuedForOwner();
+    TestStreamsOfOneOwner();
     return ::duetos_host_test::finish_main("audio_cursors");
 }
