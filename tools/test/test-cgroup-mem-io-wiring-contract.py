@@ -74,10 +74,21 @@ owned_fn = body_of(mm, "u64 UnmapOwnedPages(")
 if owned_fn is None:
     fails.append("syscall_mm.cpp: UnmapOwnedPages missing")
 else:
-    pos_skip = owned_fn.find("if (!mm::AddressSpaceUnmapUserPage(p->as, va))")
-    pos_count = owned_fn.find("++unmapped;")
-    if pos_skip < 0 or "continue;" not in owned_fn[pos_skip : pos_skip + 90] or pos_count < pos_skip:
-        fails.append("syscall_mm.cpp UnmapOwnedPages must count only pages AddressSpaceUnmapUserPage released")
+    if "unmapped = mm::AddressSpaceUnmapOwnedRange(p->as, begin, end," not in owned_fn or "return unmapped;" not in owned_fn:
+        fails.append("syscall_mm.cpp UnmapOwnedPages must return the page count of AddressSpaceUnmapOwnedRange")
+# That count goes up only after a page was detached; a leased page is skipped before.
+aspace = read("kernel/mm/address_space.cpp")
+range_fn = body_of(aspace, "u64 UnmapOwnedPagesInRangeMutationLocked(")
+if range_fn is None:
+    fails.append("address_space.cpp: UnmapOwnedPagesInRangeMutationLocked missing")
+else:
+    pos_lease = range_fn.find("if (RangeOverlapsWriteLease(as, retired.virt,")
+    pos_detach = range_fn.rfind("DetachUserPageByIndexLocked(as, scan)")
+    pos_count = range_fn.find("++retired_count;")
+    if pos_lease < 0 or "continue;" not in range_fn[pos_lease : pos_lease + 160] or not pos_lease < pos_detach < pos_count:
+        fails.append("address_space.cpp UnmapOwnedPagesInRangeMutationLocked must count only detached pages")
+    if range_fn.count("++retired_count;") != 1:
+        fails.append("address_space.cpp UnmapOwnedPagesInRangeMutationLocked must count each page once")
 
 prep_fn = body_of(mm, "bool PrepareFixedTargetRange(")
 if prep_fn is None:
