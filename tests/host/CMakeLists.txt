@@ -11730,3 +11730,12 @@ target_sources(
 if(NOT MSVC)
     target_compile_options(test_wycheproof_ecdsa PRIVATE -Wno-comment)
 endif()
+add_host_test(wycheproof_primitives)
+target_sources(
+    test_wycheproof_primitives
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/x25519.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes_gcm.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes_keywrap.cpp"
+)
