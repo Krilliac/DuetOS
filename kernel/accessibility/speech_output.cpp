@@ -277,6 +277,13 @@ void CloseOutput()
     {
         return;
     }
+    audio::AudioProducerCursorInfo info{};
+    if (audio::GetProducerCursorInfo(g_producer, &info) && info.underrun_count != 0u)
+    {
+        // Heard as a stutter: the worker did not run for longer than it mixes
+        // ahead (kAheadFrames).
+        KLOG_DEBUG_V("a11y/speech", "speech fell behind the hardware, times", info.underrun_count);
+    }
     (void)audio::ReleaseProducer(g_producer);
     g_producer = audio::kInvalidProducerId;
     audio::AudioOwnerMixerEntry other{};
@@ -307,6 +314,8 @@ bool WriteSilentRing()
 
 [[noreturn]] void SpeechTask(void*)
 {
+    // Parked for as long as nobody is told anything, which is not a hang.
+    sched::SchedExemptCurrentFromHungTask();
     bool ring_dirty = false;
     for (;;)
     {
@@ -338,7 +347,11 @@ bool WriteSilentRing()
         if (ring_dirty)
         {
             ring_dirty = false;
-            (void)WriteSilentRing();
+            if (WriteSilentRing() && SpeechPending() == 0u)
+            {
+                // The next line starts fresh; the pause is not an underrun.
+                (void)audio::ResetProducerCursor(g_producer);
+            }
             continue;
         }
         if (g_producer != audio::kInvalidProducerId)
