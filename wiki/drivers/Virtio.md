@@ -223,7 +223,8 @@ fails activation (virtio-net MAC / status).
   marker in sector 0 (`tools/qemu/make-scratch-disk.sh` makes one,
   `VirtioBlkSelfTestMayWrite` checks it) and only reads from any other.
   Emits `[virtio-blk-selftest] PASS (irq-completion, N requests, read-write)`
-  or `... read-only)`.
+  or `... read-only)`; `profile-boot-smoke.sh bringup` requires the read-write
+  form on a build with boot self-tests, because `run.sh` attaches a marked disk.
 
 Config-change interrupts are consumed when the queue MSI-X bind succeeds:
 MSI-X entry 1 routes to `VirtioBlkConfigIrqHandler`, which re-reads
