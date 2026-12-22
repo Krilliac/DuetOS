@@ -345,7 +345,9 @@ disk must not keep an unreadable mode on screen.
   `SettingsDisplayTrialFrameDue` says when the line would read
   differently (a whole second less, or the click guard ran out); the
   win-timer task asks at 20 Hz and composes the desktop when the desktop
-  owns the screen. At most eleven frames a trial.
+  owns the screen. At most eleven frames a trial. The toast that names
+  the key lives for twelve compose passes, not the default three, so
+  those frames do not use it up.
 - **A switch leaves a black surface.** The mode set keeps the video
   memory, so the old frame stood at the new pitch until the next
   compose. `DesktopSetResolution` fills and presents black before it

@@ -439,9 +439,16 @@ void ApplySelectedResolutionMode()
         g_pending = true;
         g_revert_deadline_ticks = ::duetos::arch::TimerTicks() + kRevertSeconds * ::duetos::arch::kTickFrequencyHz;
         g_keep_click_from_ticks = ::duetos::arch::TimerTicks() + KeepClickGuardTicks();
-        duetos::drivers::video::NotifyShow(mode_res == DisplaySetModeResult::kAppliedDegradedMirrors
-                                               ? "Resolution applied (mirror degraded). Press K to keep it."
-                                               : "Resolution applied. Press K to keep it.");
+        // A toast lives for a number of compose passes, and the trial brings
+        // one for each of its seconds (SettingsDisplayTrialFrameDue): at the
+        // default three this one was gone after two. It names the key for a
+        // user who is not looking at the keep line, so it outlasts the
+        // trial's own frames. Keep and the return put theirs in its place.
+        duetos::drivers::video::NotifyShowKindFor(mode_res == DisplaySetModeResult::kAppliedDegradedMirrors
+                                                      ? "Resolution applied (mirror degraded). Press K to keep it."
+                                                      : "Resolution applied. Press K to keep it.",
+                                                  duetos::drivers::video::NotifyKind::Info,
+                                                  static_cast<u32>(kRevertSeconds) + 2U);
     }
     else
     {
