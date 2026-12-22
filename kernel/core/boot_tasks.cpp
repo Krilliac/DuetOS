@@ -203,8 +203,8 @@ void SleepFromUi()
     const auto res = duetos::power::PowerSuspendSystem();
     const char* outcome = res.used_s0ix ? duetos::power::S0ixOutcomeName(res.s0ix_outcome)
                                         : duetos::power::SuspendOutcomeName(res.s3_outcome);
-    // Name the driver that refused ("device-refused: xhci") so the user
-    // sees why Sleep did nothing. NotifyShowKind copies the text, so a
+    // Say in words why Sleep did nothing and name the driver that refused; the
+    // log keeps the outcome's own name. NotifyShowKind copies the text, so a
     // stack buffer is enough.
     char text[96];
     duetos::u32 n = 0;
@@ -213,12 +213,22 @@ void SleepFromUi()
         for (duetos::u32 i = 0; s != nullptr && s[i] != '\0' && n + 1 < sizeof(text); ++i)
             text[n++] = s[i];
     };
-    append(outcome);
     const char* refuser = res.succeeded ? nullptr : duetos::power::PowerSuspendLastRefuser();
-    if (refuser != nullptr)
+    if (res.succeeded)
     {
-        append(": ");
+        append("Awake again.");
+    }
+    else if (refuser != nullptr)
+    {
+        append("This computer can't sleep: the ");
         append(refuser);
+        append(" driver doesn't support it.");
+    }
+    else
+    {
+        append("This computer can't sleep (");
+        append(outcome);
+        append(").");
     }
     text[n] = '\0';
     NotifyShowKindSafe(text, res.succeeded ? duetos::drivers::video::NotifyKind::Success

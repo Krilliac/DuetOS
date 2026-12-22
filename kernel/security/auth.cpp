@@ -111,12 +111,17 @@ constinit u64 g_session_generation = 0;
 constinit AuthSessionChangeHook g_session_change_hook = nullptr;
 constinit bool g_session_change_pending = false;
 
+// AuthLineMayPower inputs besides the session. Both guarded by g_auth_lock.
+constinit bool g_autologin_desktop = false;
+constinit bool g_power_admin_only = false;
+
 // Caller holds g_auth_lock and has just written g_session. The caller's public
 // entry point must call NotifySessionChange() after dropping g_auth_lock.
 void SessionChangedLocked()
 {
     ++g_session_generation;
     g_session_change_pending = true;
+    g_autologin_desktop = false;
 }
 
 // Deliver a pending session change. Call with g_auth_lock NOT held, after
@@ -1695,6 +1700,47 @@ bool AuthLocalConsoleIsAdmin()
     return AuthSnapshotAdminOnLine(AuthCurrentSession(),
                                    AuthTaskChannelOr(duetos::sched::CurrentTaskId(), AuthChannel::Local));
 #endif
+}
+
+bool AuthLineMayPower(AuthChannel line)
+{
+    duetos::sync::SpinLockGuard guard(g_auth_lock);
+    AuthSessionSnapshot snapshot{};
+    snapshot.active = g_session.active;
+    snapshot.role = g_session.active ? g_session.role : AuthRole::Guest;
+    snapshot.channel = g_session.active ? g_session.channel : AuthChannel::Local;
+    snapshot.generation = g_session_generation;
+    return AuthSnapshotMayPowerOnLine(snapshot, line, g_autologin_desktop, g_power_admin_only);
+}
+
+bool AuthLocalConsoleMayPower()
+{
+#if defined(DUETOS_HOST_TEST)
+    return AuthLineMayPower(AuthChannel::Local);
+#else
+    return AuthLineMayPower(AuthTaskChannelOr(duetos::sched::CurrentTaskId(), AuthChannel::Local));
+#endif
+}
+
+void AuthMarkAutologinDesktop()
+{
+    if constexpr (kLabBuild)
+    {
+        duetos::sync::SpinLockGuard guard(g_auth_lock);
+        g_autologin_desktop = !g_session.active;
+    }
+}
+
+void AuthEndAutologinDesktop()
+{
+    duetos::sync::SpinLockGuard guard(g_auth_lock);
+    g_autologin_desktop = false;
+}
+
+void AuthRestrictPowerToAdmin()
+{
+    duetos::sync::SpinLockGuard guard(g_auth_lock);
+    g_power_admin_only = true;
 }
 
 #if !defined(DUETOS_HOST_TEST)

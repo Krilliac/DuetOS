@@ -175,8 +175,11 @@ The shell exposes:
   expectations; the ACPI literature would call this S5).
 - `halt` — runs the shutdown preparation, then parks the calling CPU.
 
-`reboot`, `halt`, `shutdown` and `poweroff` need an administrator
-session. There is no power capability to elevate.
+`reboot`, `shutdown` and `poweroff`, the start menu's Restart and Shut
+down, and the same buttons in Settings work for whoever is signed in at
+the machine, admin or not (`AuthLineMayPower`). A COM1 or drsh line needs an
+administrator session of its own, and `halt` always needs an administrator.
+There is no power capability to elevate.
 
 ## Threading and Locking
 
@@ -551,8 +554,8 @@ opt out with `PowerSuspendVeto(name, reason, scope)`. `scope` is
 `VetoScope::AllModes` (the default; blocks S3 and S0ix) or
 `VetoScope::S3Only` (a controller that loses its state in S3 but keeps it
 in S0ix, where the device stays powered). `PowerSuspendLastRefuser()`
-names whoever refused the last attempt, and the UI Sleep notice shows it
-(`device-refused: xhci`).
+names whoever refused the last attempt, and the UI Sleep notice says it in
+words ("the xhci driver doesn't support it").
 
 Before any participant prepares, S3 and S0ix run the storage flush
 (`PowerFlushStorage`: the shutdown `Filesystem` and `BlockFlush` hooks,

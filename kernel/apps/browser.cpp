@@ -4145,7 +4145,8 @@ void RunScripts(duetos::web::JsDomContext* ctx, duetos::web::Node* root)
                         duetos::web::JsDomContextRunScript(ctx, t->text, StrLen(t->text));
                     if (!sr)
                     {
-                        KLOG_WARN("apps/browser", "page script error");
+                        KLOG_INFO_S("apps/browser", "page script stopped", "reason",
+                                    duetos::core::ErrorCodeName(sr.error()));
                     }
                 }
             }

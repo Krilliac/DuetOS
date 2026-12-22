@@ -254,6 +254,10 @@ void ClearLoginFieldsPaced()
         SerialWrite("\n");
     }
 
+    // Whoever is signed in at the machine may restart it or shut it down;
+    // random clicks and keys must not.
+    AuthRestrictPowerToAdmin();
+
     // Wait for the login session to open. Pair with autologin=1 so
     // this resolves in the first second; bail loud after ~30s (safe
     // under slow TCG + selftests) with a non-PASS exit code so CI

@@ -196,17 +196,17 @@ void DoTzUp()
 }
 
 // Power actions follow the shell's rule for `reboot` / `shutdown`
-// (RequireAdmin): only an administrator session may end the machine.
-// Desktop input is a Local line, so the gate is AuthLocalConsoleIsAdmin:
-// a COM1 / drsh admin session does not give the person at the desktop
-// power rights. The refusal is an expected outcome, shown to the user.
+// (RequirePowerRight): whoever is signed in at the machine may end it. A
+// COM1 / drsh session does not give the person at the desktop power rights.
+// The refusal is an expected outcome, shown to the user.
 bool PowerActionAllowed()
 {
-    if (duetos::core::AuthLocalConsoleIsAdmin())
+    if (duetos::core::AuthLocalConsoleMayPower())
     {
         return true;
     }
-    duetos::drivers::video::NotifyShowKind("settings: reboot / shut down requires admin",
+    duetos::arch::SerialWrite("[settings] power action refused: not signed in at this computer\n");
+    duetos::drivers::video::NotifyShowKind("Only someone signed in at this computer can restart it or shut it down.",
                                            duetos::drivers::video::NotifyKind::Warning);
     return false;
 }

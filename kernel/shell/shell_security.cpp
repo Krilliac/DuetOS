@@ -314,6 +314,13 @@ bool RequireAdmin(const char* cmd)
     return false;
 }
 
+bool RequirePowerRight(const char* cmd)
+{
+    if (duetos::core::AuthLineMayPower(ShellLineChannel()))
+        return true;
+    return RequireAdmin(cmd);
+}
+
 void CmdUsers()
 {
     // Account roles, lock state, failure and login counters are on-demand

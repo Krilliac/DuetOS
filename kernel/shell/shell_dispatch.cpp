@@ -3387,7 +3387,7 @@ void Dispatch(char* line)
     }
     if (StrEq(cmd, "reboot"))
     {
-        if (!RequireAdmin("REBOOT"))
+        if (!RequirePowerRight("REBOOT"))
             return;
         CmdRebootNow();
         // unreachable
@@ -3401,7 +3401,7 @@ void Dispatch(char* line)
     }
     if (StrEq(cmd, "shutdown") || StrEq(cmd, "poweroff"))
     {
-        if (!RequireAdmin("SHUTDOWN"))
+        if (!RequirePowerRight("SHUTDOWN"))
             return;
         CmdShutdownNow();
         // unreachable
@@ -3552,6 +3552,13 @@ void Dispatch(char* line)
     ShellSetExit(127);
     ConsoleWrite("COMMAND NOT FOUND: ");
     ConsoleWriteln(cmd);
+    if (const ShellHelpGroupInfo* group = ShellHelpGroupFind(cmd); group != nullptr)
+    {
+        // `help` lists groups by name, so people type the name on its own.
+        ConsoleWrite("THAT IS A HELP GROUP. TYPE: help ");
+        ConsoleWriteln(group->name);
+        return;
+    }
     ConsoleWriteln("TYPE HELP FOR A LIST OF COMMANDS.");
 }
 

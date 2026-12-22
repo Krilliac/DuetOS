@@ -132,9 +132,10 @@ void TerminalPasteClipboard()
 
 void MenuReboot()
 {
-    if (!duetos::core::AuthLocalConsoleIsAdmin())
+    if (!duetos::core::AuthLocalConsoleMayPower())
     {
-        duetos::drivers::video::NotifyShowKind("reboot / shut down requires admin",
+        duetos::arch::SerialWrite("[ui] restart refused: not signed in at this computer\n");
+        duetos::drivers::video::NotifyShowKind("Only someone signed in at this computer can restart it.",
                                                duetos::drivers::video::NotifyKind::Warning);
         return;
     }
@@ -146,9 +147,10 @@ void MenuReboot()
 
 void MenuShutdown()
 {
-    if (!duetos::core::AuthLocalConsoleIsAdmin())
+    if (!duetos::core::AuthLocalConsoleMayPower())
     {
-        duetos::drivers::video::NotifyShowKind("reboot / shut down requires admin",
+        duetos::arch::SerialWrite("[ui] shut down refused: not signed in at this computer\n");
+        duetos::drivers::video::NotifyShowKind("Only someone signed in at this computer can shut it down.",
                                                duetos::drivers::video::NotifyKind::Warning);
         return;
     }

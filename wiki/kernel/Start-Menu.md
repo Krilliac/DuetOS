@@ -206,7 +206,7 @@ power section here. The dispatch handler is `DispatchMenuAction` in
 | Band      | Use                                              |
 |-----------|--------------------------------------------------|
 | `1..39`   | Misc commands (1=ABOUT, 2=CYCLE, 5=TTY, 6=HELP, 10/11=RAISE/CLOSE, 20-25=system menu, 30-33=Files context). |
-| `40..49`  | Power / session: 40=REBOOT (local admin), 41=SHUT DOWN (local admin), 42=LOCK, 43=LOG OUT. |
+| `40..49`  | Power / session: 40=REBOOT, 41=SHUT DOWN (both: signed in at the machine, `AuthLocalConsoleMayPower`), 42=LOCK, 43=LOG OUT. |
 | `50..59`  | System shortcuts: 50=SCREENSHOT, 51=ON-SCREEN KEYBOARD (`kMenuActionToggleOsk`). |
 | `60..69`  | Bespoke viewer windows (no ThemeRole today): 60=NETWORK STATUS, 61=DEVICE MANAGER, 62=FIREWALL, 63=DEBUGGER (admin only). |
 | `100..199`| Open app by ThemeRole (id = 100 + role index).   |

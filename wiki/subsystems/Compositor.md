@@ -1359,7 +1359,7 @@ Action-id allocation:
 | 10–11 | Window menu (Raise / Close legacy) |
 | 20–25 | System menu (NC) — Restore / Move / Size / Min / Max / Close |
 | 30–39 | Files app FAT32 + non-FAT generic menus (30–33 OPEN / RENAME / DELETE / PROPERTIES, 34 REFRESH, 35–36 NEW FILE / FOLDER, 37–39 generic OPEN / PROPERTIES / REFRESH reused by DuetFS + ramfs) |
-| 40–43 | Power / session (40 REBOOT / 41 SHUTDOWN require local admin via `AuthLocalConsoleIsAdmin`; 42 LOCK / 43 LOGOUT) |
+| 40–43 | Power / session (40 REBOOT / 41 SHUTDOWN require a session opened at the machine via `AuthLocalConsoleMayPower`; 42 LOCK / 43 LOGOUT) |
 | 44–47 | Files app Trash + ramfs row menus (44 OPEN trash / 45 RESTORE / 46 DELETE FOREVER / 47 ramfs DELETE — disabled placeholder) |
 | 48–49 | Files app disk view: 48 COPY (row) / PASTE (empty space, ctx = `kFilesNoRow`), 49 CUT. These exhaust the Files band. |
 | 50–59 | System shortcuts (50 SCREENSHOT, 51 ON-SCREEN KEYBOARD toggle) |
