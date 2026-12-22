@@ -297,11 +297,19 @@ same kernel object.
   reads or writes. A Win32 call can wait before it gets to the pool: for the
   handle's operation mutex, behind another thread's parked call, and in the
   copy-in of `WriteFile`. So `HandleOperation` and `DoFileWrite` take a
-  `PipeMark` before they wait (`PipeCallStart`, `file_route.cpp`), and
-  `ReadFile`, `WriteFile` and `FlushFileBuffers` pass it on.
-  A call that starts after the disconnect belongs to the next session. That
-  also holds for the next piece of a long transfer, when the disconnect falls
-  between two pieces: a `WriteFile` of more than 4 KiB, `vmsplice`, `sendfile`.
+  `PipeMark` before they wait (`PipeCallStart`, `file_route.cpp`), and the
+  system calls for a read, a write and a flush pass it on.
+  `ReadFile` and `WriteFile` can make other system calls before that one: what
+  the handle is (every call of the PE32 DLL), a transfer at the offset of an
+  `OVERLAPPED`, the size for an append, a seek for the `ByteOffset` of
+  `NtReadFile`. For a pipe the kernel answers all of these without the
+  operation mutex (`LiveRowKind`), so the transfer does not start later because
+  another thread's call is parked. `PeekNamedPipe` does not wait for it either.
+  A system call that starts after the disconnect belongs to the next session.
+  That also holds for the next piece of a transfer, when the disconnect falls
+  between two pieces: `WriteFile` goes on in further calls when it has more than
+  4 KiB, and with any size above one byte when the ring has room for only a part
+  of it; `vmsplice` and `sendfile` also move their data in pieces.
 - **`FlushFileBuffers` on the write end waits** until the other side has read what
   was in the pipe at the call (`PipeFlush`, `SYS_WIN32_EXT_OP` op 18), so that
   write, flush, disconnect does not lose the reply. It fails with

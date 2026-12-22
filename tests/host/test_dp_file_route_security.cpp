@@ -998,6 +998,13 @@ class HandleOperation final
     bool m_keep = false;
 };
 
+bool IsStreamHandle(core::Process*, u64 slot)
+{
+    using Kind = core::Process::FsBackingKind;
+    return slot < 16u && g_mock.table_used[slot] &&
+           (g_mock.table[slot].kind == Kind::Pipe || g_mock.table[slot].kind == Kind::DevPts);
+}
+
 #include "dpfr_ro_access_helper.inc"
 #include "dpfr_canary_node_helpers.inc"
 #include "dpfr_parse_disk_path.inc"

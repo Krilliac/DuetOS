@@ -235,8 +235,10 @@ struct HandleStreamState
 
 /// Fill `out` for a live handle. `peek` is a kernel buffer of `peek_cap` bytes
 /// (null with 0) for the front of a pipe's ring; only the read end gets data.
-/// Never waits for data, but like every operation on the row it waits for one
-/// that is in flight. False for a dead handle.
+/// Never waits, neither for data nor for a transfer in flight on the handle:
+/// the DLLs ask this before their own transfer. The positional calls, SeekForProcess
+/// and FstatForProcess answer for a pipe or terminal without waiting as well.
+/// False for a dead handle.
 [[nodiscard]] bool StreamStateForProcess(::duetos::core::Process* proc, u64 handle, u8* peek, u32 peek_cap,
                                          HandleStreamState* out);
 
