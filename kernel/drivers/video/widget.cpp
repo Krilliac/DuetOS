@@ -6434,6 +6434,9 @@ void RelayoutDesktopForGeometry(u32 fb_w, u32 fb_h, u32 old_fb_w, u32 old_fb_h)
     {
         TrayFlyoutClose();
     }
+    // The dock moved from under the pointer; only a mouse packet over the
+    // chevron lights it again.
+    TaskbarChevronSetHover(false);
     if (CalendarIsOpen())
     {
         CalendarClose();
