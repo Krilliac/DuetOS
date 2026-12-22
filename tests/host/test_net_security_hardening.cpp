@@ -233,9 +233,14 @@ void RandomFillBytes(void* buf, u64 len)
 }
 // false: the boot-clock-only pool that key consumers must refuse.
 static bool g_pool_seeded = true;
+// The pool becomes seeded right after the next question about it.
+static bool g_seed_after_next_ask = false;
 bool RandomIsSeeded()
 {
-    return g_pool_seeded;
+    const bool now = g_pool_seeded;
+    g_pool_seeded = g_pool_seeded || g_seed_after_next_ask;
+    g_seed_after_next_ask = false;
+    return now;
 }
 const char* FindBootCmdline(uptr)
 {
@@ -2339,6 +2344,21 @@ void TestUnseededPoolRefusesKeys()
     EXPECT_TRUE(ctx.ptk_valid);
 }
 
+// The pre-master secret is drawn before the handshake asks about the pool, so the
+// pool may be seeded by then. The secret's own draw has to be the one that asks.
+void TestUnseededPreMasterSecretIsNotUsed()
+{
+    core::g_pool_seeded = false;
+    core::g_seed_after_next_ask = true;
+    tls::TlsSocketState sock{};
+    EXPECT_EQ(tls::TlsSocketConnect(&sock, "tls-loopback.duetos.test", 0x0100007Fu, 443), -1);
+    EXPECT_FALSE(core::g_seed_after_next_ask); // it asked before it connected
+    EXPECT_EQ(sock.conn.state, tls::State::Failed);
+    EXPECT_TRUE(sock.conn.err != nullptr && std::strcmp(sock.conn.err, "no secure random source") == 0);
+    core::g_seed_after_next_ask = false;
+    core::g_pool_seeded = true;
+}
+
 int main()
 {
     TestC1TcpOptionsSackOverflow();
@@ -2359,5 +2379,6 @@ int main()
     TestWave11Ipv6PrefixFirewallRules();
     TestS9Icmpv6FirewallCoverage();
     TestUnseededPoolRefusesKeys();
+    TestUnseededPreMasterSecretIsNotUsed();
     return duetos_host_test::finish_main("net_security_hardening");
 }
