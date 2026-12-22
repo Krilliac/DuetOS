@@ -1,0 +1,962 @@
+// tests/host/test_display_trial_return.cpp
+//
+// Settings > Display tries a resolution and takes it back when nobody
+// confirms it. This runs that whole path, compiled verbatim from the kernel
+// sources via host_kernel_function() / fuvm_extract_span():
+//   kernel/apps/settings_display.cpp   ApplySelectedResolutionMode,
+//       KeepPendingResolutionMode, SettingsDisplayRevertTick,
+//       SettingsDisplayTrialTick, the click on the action line in Mouse()
+//   kernel/drivers/video/widget.cpp    DesktopSetResolution,
+//       DesktopRelayoutAfterModeChange, RelayoutDesktopForGeometry and the
+//       layout hold around them
+//   kernel/drivers/video/menu.cpp      MenuClose, MenuCloseAfterPick,
+//       MenuSetCancelNotify, MenuIsOpen, MenuContext
+//   kernel/subsystems/win32/window_syscall.cpp  TrackPopupCompleteFromKernel,
+//       TrackPopupMenuCancelled, the lines of DoWinTrackPopup that open the
+//       popup's menu
+//   kernel/core/boot_tasks.cpp         StartMenuToggleLocked,
+//       WinTimerTickerTask
+//   kernel/core/session_restore.cpp    SessionRestoreSave
+// The display, the window registry's storage, the scheduler, the paint and
+// the disk are stand-ins.
+//
+// What it holds the kernel to:
+//   - the return happens at the deadline, to the size that was live before,
+//     not before it, not after Keep, and a failed switch is reported;
+//   - a TrackPopupMenu popup that is open when the screen changes is
+//     answered with "cancel" (the program waits without a timeout), and so
+//     is one closed by the start key on the Aero themes;
+//   - the windows come back with the resolution, and their trial positions
+//     are not written to the session file meanwhile;
+//   - the second half of a double click does not confirm the mode;
+//   - the return does not run on the task that does the disk work.
+
+#include "host_test_helper.h"
+
+#include "apps/settings_saved_mode.h"
+#include "drivers/video/menu.h"
+#include "drivers/video/window_refit.h"
+#include "subsystems/win32/window_syscall.h"
+
+#include <cstring>
+#include <string>
+
+#define KLOG_WARN(subsystem, message) ((void)0)
+#define KLOG_INFO(subsystem, message) ((void)0)
+
+using duetos::i32;
+using duetos::i64;
+using duetos::u32;
+using duetos::u64;
+using duetos::u8;
+
+// ---------------------------------------------------------------------------
+// Stand-ins: clock, scheduler, display.
+// ---------------------------------------------------------------------------
+namespace
+{
+u64 g_now_ticks = 1000;
+u32 g_fb_w = 1280;
+u32 g_fb_h = 800;
+bool g_set_mode_fails = false;
+u32 g_set_mode_calls = 0;
+std::string g_last_toast;
+u32 g_condvar_signals = 0;
+u32 g_desktop_composes = 0;
+u32 g_login_repaints = 0;
+u32 g_sleeps_left = 0;
+struct StopTask
+{
+};
+} // namespace
+
+namespace duetos::arch
+{
+inline constexpr u64 kTickFrequencyHz = 100;
+u64 TimerTicks()
+{
+    return g_now_ticks;
+}
+void SerialWrite(const char*) {}
+} // namespace duetos::arch
+
+namespace duetos::sched
+{
+struct Mutex
+{
+};
+struct Condvar
+{
+};
+void MutexLock(Mutex*) {}
+void MutexUnlock(Mutex*) {}
+void CondvarSignal(Condvar*)
+{
+    ++g_condvar_signals;
+}
+// The ticker tasks never return; the fixture lets one pass run and stops
+// the task at its next sleep.
+void SchedSleepTicks(u64)
+{
+    if (g_sleeps_left == 0)
+    {
+        throw StopTask{};
+    }
+    --g_sleeps_left;
+}
+} // namespace duetos::sched
+
+namespace duetos::drivers::gpu
+{
+namespace
+{
+DisplayMode g_modes[3] = {};
+void InitModes()
+{
+    g_modes[0].width = 1280;
+    g_modes[0].height = 800;
+    g_modes[1].width = 1024;
+    g_modes[1].height = 768;
+    g_modes[2].width = 800;
+    g_modes[2].height = 600;
+}
+} // namespace
+
+const DisplayMode& DisplayModeAt(u32 index)
+{
+    return g_modes[index < 3u ? index : 0u];
+}
+u32 DisplayModeCount()
+{
+    return 3u;
+}
+u32 DisplayCurrentModeIndex()
+{
+    for (u32 i = 0; i < 3u; ++i)
+    {
+        if (g_modes[i].width == g_fb_w && g_modes[i].height == g_fb_h)
+        {
+            return i;
+        }
+    }
+    return 3u;
+}
+bool DisplayModesetAvailable()
+{
+    return true;
+}
+DisplaySetModeResult DisplaySetModeDetailed(u32 width, u32 height)
+{
+    ++g_set_mode_calls;
+    if (g_set_mode_fails)
+    {
+        return DisplaySetModeResult::kFailed;
+    }
+    g_fb_w = width;
+    g_fb_h = height;
+    return DisplaySetModeResult::kApplied;
+}
+} // namespace duetos::drivers::gpu
+
+// ---------------------------------------------------------------------------
+// The compositor side: window storage stand-in, the real relayout.
+// ---------------------------------------------------------------------------
+namespace duetos::drivers::video
+{
+struct FramebufferInfo
+{
+    u32 width;
+    u32 height;
+};
+FramebufferInfo FramebufferGet()
+{
+    return FramebufferInfo{g_fb_w, g_fb_h};
+}
+bool FramebufferAvailable()
+{
+    return true;
+}
+void FramebufferDropSnapshot() {}
+void NotifyShow(const char* text)
+{
+    g_last_toast = text;
+}
+u32 WindowDoubleClickTicks()
+{
+    return 50u; // 500 ms, the kernel's default
+}
+
+inline constexpr u32 kMaxWindows = 40;
+inline constexpr u32 kWidgetInvalid = 0xFFFFFFFFu;
+struct WindowChrome
+{
+    u32 x, y, w, h;
+};
+// The fields of widget.cpp's RegisteredWindow a resolution change reads.
+struct RegisteredWindow
+{
+    WindowChrome chrome;
+    u32 generation;
+    u32 saved_x, saved_y, saved_w, saved_h;
+    bool anim_active;
+    bool alive;
+    bool dirty;
+    bool maximized;
+    bool snapped;
+};
+struct BspStandIn
+{
+    bool IsAutoBspEnabled() const { return false; }
+};
+struct SnapPopoverOverlayState
+{
+    bool open = false;
+};
+
+enum class DisplayMode : u8
+{
+    Desktop,
+    Tty,
+};
+enum class ThemeId : u8
+{
+    Duet,
+    DuetAero,
+};
+struct Theme
+{
+    u32 desktop_bg;
+};
+
+namespace
+{
+RegisteredWindow g_windows[kMaxWindows] = {};
+BspStandIn g_bsp_mgr;
+SnapPopoverOverlayState g_snap_popover;
+u32 g_tooltip_widget = kWidgetInvalid;
+ThemeId g_theme = ThemeId::Duet;
+Theme g_theme_colours{0x00102030u};
+
+// menu.cpp's state; the real MenuClose / MenuIsOpen / MenuContext run on it.
+u32 g_panel_depth = 0;
+u32 g_context = 0;
+u32 g_window_identity = 0;
+
+bool WindowAnimateStepOne(RegisteredWindow&)
+{
+    return false;
+}
+void DesktopApplyBspTiling() {}
+// 40 px taskbar along the bottom, as in the review's example.
+SnapRect WorkAreaRectFor(u32 fb_w, u32 fb_h)
+{
+    return SnapRect{0u, 0u, fb_w, fb_h - 40u};
+}
+} // namespace
+
+void TaskbarReanchor() {}
+void CursorMove(i32, i32) {}
+void CursorHide() {}
+void CursorShow() {}
+void CompositorLock() {}
+void CompositorUnlock() {}
+void DesktopCompose(u32, void*)
+{
+    ++g_desktop_composes;
+}
+const Theme& ThemeCurrent()
+{
+    return g_theme_colours;
+}
+ThemeId ThemeCurrentId()
+{
+    return g_theme;
+}
+bool IsDuetAeroTheme(ThemeId id)
+{
+    return id == ThemeId::DuetAero;
+}
+DisplayMode GetDisplayMode()
+{
+    return DisplayMode::Desktop;
+}
+bool QuickLauncherIsOpen()
+{
+    return false;
+}
+void QuickLauncherClose() {}
+bool DuetStartMenuIsOpen()
+{
+    return false;
+}
+void DuetStartMenuClose() {}
+void DuetStartMenuOpen() {}
+void TaskbarStartBounds(u32* x, u32* y, u32* w, u32* h)
+{
+    *x = 0;
+    *y = 0;
+    *w = 40;
+    *h = 40;
+}
+void AeroStartMenuToggle(u32) {}
+void WindowTimerTick() {}
+bool WindowAnimateStepAll()
+{
+    return false;
+}
+u8 QuakeShellAnimProgress()
+{
+    return 0;
+}
+bool QuakeShellIsTargetOpen()
+{
+    return false;
+}
+
+// The opener's side of MenuOpen: one root panel with this context. Layout
+// and hover are not what this test is about (test_l07_overlay_line.cpp runs
+// the real MenuOpen).
+void MenuOpen(const MenuItem* items, u32 count, u32, u32, u32 context)
+{
+    if (items == nullptr || count == 0)
+    {
+        return;
+    }
+    g_panel_depth = 1;
+    g_context = context;
+}
+
+#include "dtr_menu_close.inc"
+#include "dtr_menu_context.inc"
+#include "dtr_menu_is_open.inc"
+
+namespace
+{
+#include "dtr_relayout_for_geometry.inc"
+} // namespace
+#include "dtr_relayout_after_mode_change.inc"
+#include "dtr_desktop_set_resolution.inc"
+} // namespace duetos::drivers::video
+
+// ---------------------------------------------------------------------------
+// The Win32 side: a program waiting in TrackPopupMenu.
+// ---------------------------------------------------------------------------
+namespace duetos::subsystems::win32
+{
+namespace
+{
+duetos::sched::Mutex g_tp_lock{};
+duetos::sched::Condvar g_tp_done{};
+bool g_tp_in_flight = false;
+bool g_tp_completed = false;
+u32 g_tp_result = 0;
+const duetos::drivers::video::MenuItem g_tp_items[1] = {{"Copy", 10u, 0u, nullptr, 0u}};
+} // namespace
+
+#include "dtr_tp_complete_from_kernel.inc"
+
+// DoWinTrackPopup up to its wait: the popup is in flight and its menu is
+// open. The lines that open the menu are the kernel's own.
+void OpenTrackedPopup()
+{
+    using namespace duetos::drivers::video;
+    g_tp_in_flight = true;
+    g_tp_completed = false;
+    g_tp_result = 0xDEADu;
+    g_condvar_signals = 0;
+    const struct
+    {
+        u32 root_count;
+    } req{1u};
+    const i64 ax = 100;
+    const i64 ay = 100;
+#include "dtr_tp_open_menu.inc"
+}
+
+// What the waiting program sees: has TrackPopupMenu returned, and with what.
+bool PopupReturned()
+{
+    return g_tp_completed;
+}
+u32 PopupResult()
+{
+    return g_tp_result;
+}
+} // namespace duetos::subsystems::win32
+
+// ---------------------------------------------------------------------------
+// Settings > Display: the real apply / keep / return and the action click.
+// ---------------------------------------------------------------------------
+namespace duetos::apps::settings
+{
+namespace
+{
+constexpr u64 kRevertSeconds = 10;
+u32 g_sel = 0;
+bool g_selftest_mode_rows = false;
+bool g_pending = false;
+u64 g_revert_deadline_ticks = 0;
+u32 g_prev_w = 0;
+u32 g_prev_h = 0;
+SavedDisplayMode g_saved{};
+
+// The after-boot restore has its own test (test_settings_saved_mode.cpp).
+bool RestoreSavedModeTick()
+{
+    return false;
+}
+
+#include "dtr_apply_selected.inc"
+#include "dtr_keep_pending.inc"
+} // namespace
+
+#include "dtr_revert_tick.inc"
+
+namespace
+{
+// One press and release on the action line ("[Apply Selected]", which turns
+// into "KEEP THIS MODE? click here" in place): the branch Mouse() ends in.
+bool ClickActionLine()
+{
+    const bool hit_mode_action = true;
+    const bool was_mode_action = true;
+    bool changed = false;
+    if (false)
+    {
+    }
+#include "dtr_action_click.inc"
+    return changed;
+}
+} // namespace
+
+bool TrialPending()
+{
+    return g_pending;
+}
+bool ModeSaved()
+{
+    u32 w = 0;
+    u32 h = 0;
+    return SavedModeGet(g_saved, &w, &h);
+}
+void SelectMode(u32 index)
+{
+    g_sel = index;
+}
+void ApplySelected()
+{
+    ApplySelectedResolutionMode();
+}
+void KeepByKey()
+{
+    KeepPendingResolutionMode();
+}
+bool ClickAction()
+{
+    return ClickActionLine();
+}
+void ResetSettings()
+{
+    g_sel = 0;
+    g_pending = false;
+    g_revert_deadline_ticks = 0;
+    g_prev_w = 0;
+    g_prev_h = 0;
+    g_saved = SavedDisplayMode{};
+}
+} // namespace duetos::apps::settings
+
+// ---------------------------------------------------------------------------
+// The session file's autosave.
+// ---------------------------------------------------------------------------
+namespace
+{
+u32 g_session_writes = 0;
+std::string g_session_written;
+} // namespace
+
+namespace duetos::fs::fat32
+{
+struct Volume
+{
+};
+enum class Fat32ReplaceStatus : u8
+{
+    Committed,
+    CommittedStagingRetained,
+    OldPreserved,
+    RecoveryStaged,
+    Rejected,
+};
+const Volume* Fat32Volume(u32)
+{
+    static const Volume volume{};
+    return &volume;
+}
+Fat32ReplaceStatus Fat32ReplaceAtPathPreservingOld(const Volume*, const char*, const char*, const char* data, u64 len)
+{
+    ++g_session_writes;
+    g_session_written.assign(data, static_cast<size_t>(len));
+    return Fat32ReplaceStatus::Committed;
+}
+} // namespace duetos::fs::fat32
+
+namespace duetos::core
+{
+namespace
+{
+struct SessionGuard
+{
+    SessionGuard() {}
+    ~SessionGuard() {}
+};
+constexpr u64 kPayloadCap = 256;
+constexpr const char* kCfgPath = "SESSION.CFG";
+constexpr const char* kStagingPath = "SESSION.TMP";
+char g_last_payload[kPayloadCap] = {};
+u64 g_last_len = 0;
+
+// The real one writes theme, settings and every role window's rectangle;
+// window 0's is enough to see what a save would have recorded.
+void FormatPayload(char* dst, u64 cap, u64* len_out)
+{
+    const auto& c = duetos::drivers::video::g_windows[0].chrome;
+    const std::string text = "win.0.x=" + std::to_string(c.x) + "\nwin.0.w=" + std::to_string(c.w) + "\n";
+    const u64 n = text.size() < cap ? text.size() : cap;
+    std::memcpy(dst, text.data(), static_cast<size_t>(n));
+    *len_out = n;
+}
+bool BytewiseEqual(const char* a, u64 a_len, const char* b, u64 b_len)
+{
+    return a_len == b_len && std::memcmp(a, b, static_cast<size_t>(a_len)) == 0;
+}
+
+void CloseOverlaysForQuickLauncher() {}
+} // namespace
+
+enum class LoginMode : u8
+{
+    Gui,
+    Tty,
+};
+bool LoginIsActive()
+{
+    return false;
+}
+LoginMode LoginCurrentMode()
+{
+    return LoginMode::Gui;
+}
+void LoginRepaint()
+{
+    ++g_login_repaints;
+}
+
+#include "dtr_session_restore_save.inc"
+
+namespace
+{
+#include "dtr_start_menu_toggle_locked.inc"
+} // namespace
+
+#include "dtr_win_timer_ticker_task.inc"
+
+// Ctrl+Esc, or a click on the Start button.
+void PressStartKey()
+{
+    StartMenuToggleLocked();
+}
+} // namespace duetos::core
+
+// ---------------------------------------------------------------------------
+// The tests.
+// ---------------------------------------------------------------------------
+namespace
+{
+namespace gpu = duetos::drivers::gpu;
+namespace video = duetos::drivers::video;
+namespace win32 = duetos::subsystems::win32;
+namespace st = duetos::apps::settings;
+namespace core = duetos::core;
+
+constexpr u32 kMode1280 = 0;
+constexpr u32 kMode1024 = 1;
+constexpr u32 kMode800 = 2;
+
+void PutWindow(u32 slot, u32 x, u32 y, u32 w, u32 h)
+{
+    video::RegisteredWindow& win = video::g_windows[slot];
+    win = video::RegisteredWindow{};
+    win.alive = true;
+    win.generation = 1u + slot;
+    win.chrome = video::WindowChrome{x, y, w, h};
+}
+
+void ResetAll()
+{
+    g_now_ticks = 1000;
+    g_fb_w = 1280;
+    g_fb_h = 800;
+    g_set_mode_fails = false;
+    g_set_mode_calls = 0;
+    g_last_toast.clear();
+    g_desktop_composes = 0;
+    g_login_repaints = 0;
+    g_session_writes = 0;
+    g_session_written.clear();
+    core::g_last_len = 0;
+    video::g_theme = video::ThemeId::Duet;
+    for (auto& w : video::g_windows)
+    {
+        w = video::RegisteredWindow{};
+    }
+    // Close whatever an earlier case left open, then start with no popup.
+    video::MenuClose();
+    win32::g_tp_in_flight = false;
+    win32::g_tp_completed = false;
+    win32::g_tp_result = 0;
+    g_condvar_signals = 0;
+    st::ResetSettings();
+}
+
+void Advance(u64 ticks)
+{
+    g_now_ticks += ticks;
+}
+
+// One 1 Hz pass of the UI ticker, as far as the display is concerned.
+bool UiTickerPass()
+{
+    return st::SettingsDisplayRevertTick();
+}
+
+// One pass of the win-timer task (20 Hz, compositor lock only, no disk).
+void WinTimerPass()
+{
+    g_sleeps_left = 1;
+    try
+    {
+        core::WinTimerTickerTask(nullptr);
+    }
+    catch (const StopTask&)
+    {
+    }
+}
+
+// Whichever task carries the return, both get their turn.
+void LetTheTickersRun()
+{
+    WinTimerPass();
+    (void)UiTickerPass();
+}
+
+void ApplyMode(u32 index)
+{
+    st::SelectMode(index);
+    st::ApplySelected();
+}
+
+// The automatic return itself: not early, to the old size, not after Keep,
+// and a switch that fails is said out loud (display-mode-6).
+void TestReturnTiming()
+{
+    ResetAll();
+    ApplyMode(kMode1024);
+    EXPECT_EQ(g_fb_w, 1024u);
+    EXPECT_EQ(g_fb_h, 768u);
+    EXPECT_TRUE(st::TrialPending());
+    EXPECT_FALSE(st::ModeSaved()); // applied is not kept
+
+    Advance(999); // 9.99 s
+    LetTheTickersRun();
+    EXPECT_EQ(g_fb_w, 1024u);
+    EXPECT_TRUE(st::TrialPending());
+
+    Advance(1); // 10.00 s
+    LetTheTickersRun();
+    EXPECT_EQ(g_fb_w, 1280u);
+    EXPECT_EQ(g_fb_h, 800u);
+    EXPECT_FALSE(st::TrialPending());
+    EXPECT_FALSE(st::ModeSaved());
+    EXPECT_STREQ(g_last_toast.c_str(), "resolution reverted (not confirmed)");
+
+    // Nothing more happens later.
+    const u32 calls = g_set_mode_calls;
+    Advance(2000);
+    LetTheTickersRun();
+    EXPECT_EQ(g_set_mode_calls, calls);
+
+    // Keep just before the deadline: the mode stays and is saved.
+    ResetAll();
+    ApplyMode(kMode1024);
+    Advance(999);
+    st::KeepByKey();
+    EXPECT_FALSE(st::TrialPending());
+    EXPECT_TRUE(st::ModeSaved());
+    Advance(500);
+    LetTheTickersRun();
+    EXPECT_EQ(g_fb_w, 1024u);
+    EXPECT_EQ(g_fb_h, 768u);
+
+    // The switch back fails: the trial mode stays, the user is told, and
+    // the timer does not fire again every tick.
+    ResetAll();
+    ApplyMode(kMode1024);
+    Advance(1000);
+    g_set_mode_fails = true;
+    LetTheTickersRun();
+    EXPECT_EQ(g_fb_w, 1024u);
+    EXPECT_FALSE(st::TrialPending());
+    EXPECT_STREQ(g_last_toast.c_str(), "could not revert the resolution");
+    const u32 failed_calls = g_set_mode_calls;
+    Advance(100);
+    LetTheTickersRun();
+    EXPECT_EQ(g_set_mode_calls, failed_calls);
+
+    // A switch that fails at Apply arms nothing.
+    ResetAll();
+    g_set_mode_fails = true;
+    ApplyMode(kMode1024);
+    EXPECT_FALSE(st::TrialPending());
+    EXPECT_EQ(g_fb_w, 1280u);
+    EXPECT_STREQ(g_last_toast.c_str(), "resolution change failed");
+}
+
+// A second Apply while the first still waits for Keep must not make the
+// unconfirmed mode the one to return to.
+void TestSecondApplyKeepsTheWayBack()
+{
+    ResetAll();
+    ApplyMode(kMode1024);
+    Advance(300);
+    ApplyMode(kMode800);
+    EXPECT_EQ(g_fb_w, 800u);
+    EXPECT_TRUE(st::TrialPending());
+    Advance(1000);
+    LetTheTickersRun();
+    EXPECT_EQ(g_fb_w, 1280u);
+    EXPECT_EQ(g_fb_h, 800u);
+    EXPECT_FALSE(st::TrialPending());
+}
+
+// cross-1 / video-ui-1 / display-mode-1 / video-core-1: a program waits in
+// TrackPopupMenu, its popup is open, and the trial runs out. The relayout
+// closes the popup; the program must get its answer (0, cancelled).
+void TestPopupIsAnsweredWhenTheScreenChanges()
+{
+    ResetAll();
+    ApplyMode(kMode1024);
+    win32::OpenTrackedPopup();
+    EXPECT_TRUE(video::MenuIsOpen());
+    EXPECT_FALSE(win32::PopupReturned());
+
+    Advance(1000);
+    LetTheTickersRun();
+    EXPECT_EQ(g_fb_w, 1280u);
+    EXPECT_FALSE(video::MenuIsOpen());
+    EXPECT_TRUE(win32::PopupReturned());
+    EXPECT_EQ(win32::PopupResult(), 0u);
+    EXPECT_EQ(g_condvar_signals, 1u);
+
+    // The Apply itself, with a popup already open (`vbe W H` from a shell
+    // takes the same DesktopSetResolution path).
+    ResetAll();
+    win32::OpenTrackedPopup();
+    ApplyMode(kMode1024);
+    EXPECT_FALSE(video::MenuIsOpen());
+    EXPECT_TRUE(win32::PopupReturned());
+    EXPECT_EQ(win32::PopupResult(), 0u);
+    EXPECT_EQ(g_condvar_signals, 1u);
+}
+
+// The same rule for the close that was missing before this diff: the start
+// key on the Aero themes closes an open popup.
+void TestPopupIsAnsweredByTheStartKeyOnAero()
+{
+    ResetAll();
+    video::g_theme = video::ThemeId::DuetAero;
+    win32::OpenTrackedPopup();
+    core::PressStartKey();
+    EXPECT_FALSE(video::MenuIsOpen());
+    EXPECT_TRUE(win32::PopupReturned());
+    EXPECT_EQ(win32::PopupResult(), 0u);
+    EXPECT_EQ(g_condvar_signals, 1u);
+}
+
+// display-mode-3 / video-core-3: the windows come back with the resolution.
+// 1280x800 with a 40 px taskbar, trial 1024x768.
+void TestWindowsComeBackWithTheResolution()
+{
+    ResetAll();
+    PutWindow(0, 700, 100, 500, 300);  // right part off the trial screen
+    PutWindow(1, 50, 40, 1100, 700);   // larger than the trial screen
+    PutWindow(2, 100, 100, 300, 200);  // fits both
+    PutWindow(3, 0, 0, 1280, 760);     // maximized
+    video::g_windows[3].maximized = true;
+    video::g_windows[3].saved_x = 600;
+    video::g_windows[3].saved_y = 100;
+    video::g_windows[3].saved_w = 650;
+    video::g_windows[3].saved_h = 500;
+    PutWindow(4, 900, 300, 300, 200); // the user moves this one during the trial
+
+    ApplyMode(kMode1024);
+    EXPECT_EQ(video::g_windows[0].chrome.x, 524u);
+    EXPECT_EQ(video::g_windows[1].chrome.w, 1024u);
+    EXPECT_EQ(video::g_windows[3].chrome.w, 1024u);
+    // Dragged while the trial is on screen: this is where the user wants it.
+    video::g_windows[4].chrome.x = 10;
+    video::g_windows[4].chrome.y = 20;
+
+    Advance(1000);
+    LetTheTickersRun();
+    EXPECT_EQ(g_fb_w, 1280u);
+
+    EXPECT_EQ(video::g_windows[0].chrome.x, 700u);
+    EXPECT_EQ(video::g_windows[0].chrome.y, 100u);
+    EXPECT_EQ(video::g_windows[0].chrome.w, 500u);
+    EXPECT_EQ(video::g_windows[0].chrome.h, 300u);
+
+    EXPECT_EQ(video::g_windows[1].chrome.x, 50u);
+    EXPECT_EQ(video::g_windows[1].chrome.y, 40u);
+    EXPECT_EQ(video::g_windows[1].chrome.w, 1100u);
+    EXPECT_EQ(video::g_windows[1].chrome.h, 700u);
+
+    EXPECT_EQ(video::g_windows[2].chrome.x, 100u);
+    EXPECT_EQ(video::g_windows[2].chrome.w, 300u);
+
+    // Maximized again on the old screen, and Restore still goes back to
+    // where the window was before it was maximized.
+    EXPECT_EQ(video::g_windows[3].chrome.w, 1280u);
+    EXPECT_EQ(video::g_windows[3].chrome.h, 760u);
+    EXPECT_EQ(video::g_windows[3].saved_x, 600u);
+    EXPECT_EQ(video::g_windows[3].saved_y, 100u);
+    EXPECT_EQ(video::g_windows[3].saved_w, 650u);
+    EXPECT_EQ(video::g_windows[3].saved_h, 500u);
+
+    EXPECT_EQ(video::g_windows[4].chrome.x, 10u);
+    EXPECT_EQ(video::g_windows[4].chrome.y, 20u);
+
+    // Keep makes the trial layout the layout: a later change back to the
+    // old size is an ordinary change and fits windows, it restores nothing.
+    ResetAll();
+    PutWindow(0, 700, 100, 500, 300);
+    ApplyMode(kMode1024);
+    st::KeepByKey();
+    video::g_windows[0].chrome.x = 400; // moved after Keep
+    ApplyMode(kMode1280);
+    EXPECT_EQ(g_fb_w, 1280u);
+    EXPECT_EQ(video::g_windows[0].chrome.x, 400u);
+}
+
+// The 1 Hz session autosave must not record where the trial put the windows:
+// the user has not accepted that screen.
+void TestAutosaveDoesNotRecordTheTrialLayout()
+{
+    ResetAll();
+    PutWindow(0, 700, 100, 500, 300);
+    core::SessionRestoreSave();
+    EXPECT_EQ(g_session_writes, 1u);
+    EXPECT_STREQ(g_session_written.c_str(), "win.0.x=700\nwin.0.w=500\n");
+
+    ApplyMode(kMode1024);
+    EXPECT_EQ(video::g_windows[0].chrome.x, 524u);
+    core::SessionRestoreSave();
+    EXPECT_EQ(g_session_writes, 1u);
+
+    Advance(1000);
+    LetTheTickersRun();
+    core::SessionRestoreSave();
+    EXPECT_EQ(g_session_writes, 1u); // back where it was: nothing new to write
+    EXPECT_STREQ(g_session_written.c_str(), "win.0.x=700\nwin.0.w=500\n");
+
+    // After Keep the new layout is the user's and is saved.
+    ApplyMode(kMode1024);
+    st::KeepByKey();
+    core::SessionRestoreSave();
+    EXPECT_EQ(g_session_writes, 2u);
+    EXPECT_STREQ(g_session_written.c_str(), "win.0.x=524\nwin.0.w=500\n");
+}
+
+// display-mode-2: "[Apply Selected]" turns into "KEEP THIS MODE? click here"
+// under the pointer. A double click must apply, not apply and keep.
+void TestDoubleClickDoesNotKeep()
+{
+    ResetAll();
+    st::SelectMode(kMode1024);
+    EXPECT_TRUE(st::ClickAction()); // applies
+    EXPECT_EQ(g_fb_w, 1024u);
+    EXPECT_TRUE(st::TrialPending());
+
+    Advance(20); // 200 ms: the second half of the double click
+    (void)st::ClickAction();
+    EXPECT_TRUE(st::TrialPending());
+    EXPECT_FALSE(st::ModeSaved());
+
+    // And so the mode still goes back when nobody confirms it.
+    Advance(980);
+    LetTheTickersRun();
+    EXPECT_EQ(g_fb_w, 1280u);
+    EXPECT_FALSE(st::ModeSaved());
+
+    // A click the user had time to mean does keep it.
+    ResetAll();
+    st::SelectMode(kMode1024);
+    (void)st::ClickAction();
+    Advance(200); // 2 s
+    (void)st::ClickAction();
+    EXPECT_FALSE(st::TrialPending());
+    EXPECT_TRUE(st::ModeSaved());
+    EXPECT_EQ(g_fb_w, 1024u);
+
+    // The K key is a different key from the one that applied: no guard.
+    ResetAll();
+    ApplyMode(kMode1024);
+    Advance(20);
+    st::KeepByKey();
+    EXPECT_FALSE(st::TrialPending());
+    EXPECT_TRUE(st::ModeSaved());
+}
+
+// display-mode-5: the UI ticker writes logs and walks the drive before it
+// reaches the display. With that task stuck behind a disk, the return must
+// still happen: the win-timer task (compositor lock only) carries it, and
+// paints, because the new surface holds no frame yet.
+void TestReturnDoesNotWaitForTheDiskTicker()
+{
+    ResetAll();
+    ApplyMode(kMode1024);
+    Advance(1000);
+    g_desktop_composes = 0;
+    WinTimerPass(); // the UI ticker never gets its turn
+    EXPECT_EQ(g_fb_w, 1280u);
+    EXPECT_EQ(g_fb_h, 800u);
+    EXPECT_FALSE(st::TrialPending());
+    EXPECT_TRUE(g_desktop_composes >= 1u);
+
+    // No trial, or one still inside its 10 s: the task leaves the display alone.
+    ResetAll();
+    WinTimerPass();
+    EXPECT_EQ(g_set_mode_calls, 0u);
+    EXPECT_EQ(g_desktop_composes, 0u);
+    ApplyMode(kMode1024);
+    Advance(500);
+    WinTimerPass();
+    EXPECT_EQ(g_fb_w, 1024u);
+    EXPECT_TRUE(st::TrialPending());
+}
+
+} // namespace
+
+int main()
+{
+    gpu::InitModes();
+    TestReturnTiming();
+    TestSecondApplyKeepsTheWayBack();
+    TestPopupIsAnsweredWhenTheScreenChanges();
+    TestPopupIsAnsweredByTheStartKeyOnAero();
+    TestWindowsComeBackWithTheResolution();
+    TestAutosaveDoesNotRecordTheTrialLayout();
+    TestDoubleClickDoesNotKeep();
+    TestReturnDoesNotWaitForTheDiskTicker();
+    return duetos_host_test::finish_main("display_trial_return");
+}

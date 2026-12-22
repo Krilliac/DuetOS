@@ -11741,6 +11741,30 @@ target_compile_definitions(test_settings_saved_mode PRIVATE DUETOS_HOST_TEST=1)
 # so no caller can skip the window relayout or the compositor lock.
 add_test(NAME modeset_single_path_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-modeset-single-path-contract.py")
 
+# m-display: Settings > Display tries a resolution and takes it back. The real
+# apply / keep / return, the relayout, the menu close and the TrackPopupMenu
+# completion over a stand-in display: the return is on time and to the old
+# size, an open popup is answered, the windows come back, a double click does
+# not confirm, the session file does not record the trial layout, and the
+# return does not ride on the task that does the disk work.
+add_host_test(display_trial_return)
+target_compile_definitions(test_display_trial_return PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(display_trial_return apps/settings_display.cpp "void ApplySelectedResolutionMode" dtr_apply_selected)
+host_kernel_function(display_trial_return apps/settings_display.cpp "void KeepPendingResolutionMode" dtr_keep_pending)
+host_kernel_function(display_trial_return apps/settings_display.cpp "bool SettingsDisplayRevertTick" dtr_revert_tick)
+fuvm_extract_span(display_trial_return apps/settings_display.cpp "        else if (hit_mode_action && was_mode_action)\n" "            changed = true;\n        }\n" dtr_action_click)
+host_kernel_function(display_trial_return drivers/video/widget.cpp "void RelayoutDesktopForGeometry" dtr_relayout_for_geometry)
+host_kernel_function(display_trial_return drivers/video/widget.cpp "void DesktopRelayoutAfterModeChange" dtr_relayout_after_mode_change)
+host_kernel_function(display_trial_return drivers/video/widget.cpp "gpu::DisplaySetModeResult DesktopSetResolution" dtr_desktop_set_resolution)
+host_kernel_function(display_trial_return drivers/video/menu.cpp "void MenuClose" dtr_menu_close)
+host_kernel_function(display_trial_return drivers/video/menu.cpp "u32 MenuContext" dtr_menu_context)
+host_kernel_function(display_trial_return drivers/video/menu.cpp "bool MenuIsOpen" dtr_menu_is_open)
+host_kernel_function(display_trial_return subsystems/win32/window_syscall.cpp "void TrackPopupCompleteFromKernel" dtr_tp_complete_from_kernel)
+fuvm_extract_span(display_trial_return subsystems/win32/window_syscall.cpp "    MenuOpen(g_tp_items, req.root_count," "    DesktopCompose(ThemeCurrent().desktop_bg, nullptr);\n" dtr_tp_open_menu)
+host_kernel_function(display_trial_return core/session_restore.cpp "void SessionRestoreSave" dtr_session_restore_save)
+host_kernel_function(display_trial_return core/boot_tasks.cpp "void StartMenuToggleLocked" dtr_start_menu_toggle_locked)
+host_kernel_function(display_trial_return core/boot_tasks.cpp "void WinTimerTickerTask" dtr_win_timer_ticker_task)
+
 # LG-02: UI sound cues are raised under the compositor lock, so a caller must
 # never wait out the tone.
 add_host_test(sound_cue)
