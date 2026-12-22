@@ -41,11 +41,17 @@ the elevation broker is the only controlled post-spawn grant bridge.
 > distinct namespace from `core::Cap` (`kCap*`). The kernel cap gate
 > uses `kCap*`, not this enum — don't conflate the two.
 
-## Two Profiles
+## Three Profiles
 
-- **`CapSetEmpty`** — zero bits. The sandbox profile. Only
-  unprivileged syscalls (`SYS_GETPID`, `SYS_YIELD`, `SYS_EXIT`)
-  succeed; everything observable from outside the process AS denies.
+- **`CapSetEmpty`** — zero bits. The sandbox profile. It denies every
+  cap-gated effect (files, spawn, network, debug, registry writes, serial
+  output, microphone). It is not a full seal: a capless process can still
+  create windows, draw, exchange window messages and play audio, because
+  those syscalls carry no capability.
+- **`CapSetUserLaunch`** — `kCapSerialConsole`, `kCapFsRead` and
+  `kCapSpawnThread`. This is what a program started by the user runs with:
+  it can read files its root exposes and start threads, but has no file
+  writes, network, input snooping, debug or diagnostics.
 - **`CapSetTrusted`** — every defined cap. For kernel-shipped userland
   fixtures and trusted system processes **only** — never for an
   operator-chosen binary (it includes `kCapDebug` = cross-process VM
@@ -64,13 +70,14 @@ selectively-granted bits. Caps are ABI: numbers never change.
 > The rule is re-checked at every use, because caps change after a
 > handle is opened.
 
-> **User-launched binaries get least privilege.** The Files app and the
-> shell `peexec` command launch arbitrary user-chosen `.exe`/`.elf`
-> files — these are **untrusted** and now spawn with `CapSetEmpty` plus
-> only `kCapSerialConsole + kCapFsRead + kCapSpawnThread`, into the
-> sandbox ramfs root with sandbox-class budgets (modelled on the browser
-> broker's `DeriveChildCaps`). They no longer inherit `CapSetTrusted`.
-> (Security audit SEC-008, CWE-250/269, 2026-06-07.)
+> **User-launched binaries get least privilege.** The Files app, the Apps
+> menu, the shell `peexec` command and a boot-time `peexec` launch
+> arbitrary user-chosen `.exe`/`.elf` files — these are **untrusted** and
+> spawn with `CapSetUserLaunch` as caps and as grant ceiling, into the
+> sandbox ramfs root. Linux ELFs started from the shell also get
+> `kCapFsWrite` (`ShellPeerLaunchCaps`). None of them inherits
+> `CapSetTrusted`. The frame budgets are larger than the sandbox profile's;
+> see [Sandboxing](Sandboxing.md). (Security audit SEC-008, CWE-250/269.)
 
 ## Why `kCapNone = 0` is a Sentinel
 
@@ -219,25 +226,26 @@ performs the authoritative cap check.
 <!-- AUTO:cap_list -->
 | # | Capability |
 |---|------------|
-| 1 | `kCapAudioCapture` |
-| 2 | `kCapDebug` |
-| 3 | `kCapDiag` |
-| 4 | `kCapFsRead` |
-| 5 | `kCapFsWrite` |
-| 6 | `kCapInput` |
-| 7 | `kCapJitCode` |
-| 8 | `kCapNet` |
-| 9 | `kCapNetAdmin` |
-| 10 | `kCapPowerTune` |
-| 11 | `kCapSchedPriority` |
-| 12 | `kCapSerialConsole` |
-| 13 | `kCapServiceControl` |
-| 14 | `kCapSpawnThread` |
+| 1 | `kCapSerialConsole` |
+| 2 | `kCapFsRead` |
+| 3 | `kCapDebug` |
+| 4 | `kCapFsWrite` |
+| 5 | `kCapSpawnThread` |
+| 6 | `kCapNet` |
+| 7 | `kCapInput` |
+| 8 | `kCapNetAdmin` |
+| 9 | `kCapDiag` |
+| 10 | `kCapSchedPriority` |
+| 11 | `kCapPowerTune` |
+| 12 | `kCapServiceControl` |
+| 13 | `kCapJitCode` |
+| 14 | `kCapAudioCapture` |
 <!-- /AUTO:cap_list -->
 
 _The capability inventory above is auto-synced by
 `docs/sync-wiki.sh sync` from the `kCap*` enum in
-`kernel/proc/process.h`._
+`kernel/proc/process.h`. `#` is the enum value, which is the cap's bit
+number._
 
 ## Threading and Locking
 
@@ -259,8 +267,11 @@ path.
 
 ## Troubleshooting
 
-- **`[sys] denied syscall=<NAME> pid=<P> cap=<NAME>`** — the process
-  lacks the required bit. Either it was started with `CapSetEmpty` (or
+- **`SyscallDispatch: capability gate denied` (with `num` and `pid`), or
+  `[sys] denied syscall=<NAME> pid=<P> cap=<NAME>`** — the process
+  lacks the required bit. The first line comes from the central gate and
+  does not name the cap; `caplog` does. The second comes from handlers
+  with their own check, such as `SYS_WRITE`. Either it was started with `CapSetEmpty` (or
   a profile missing that bit), or the syscall is gated on a cap the
   workload legitimately needs and the profile should grant it.
 - **A Win32 PE got success from `NtAdjustPrivilegesToken` but still
