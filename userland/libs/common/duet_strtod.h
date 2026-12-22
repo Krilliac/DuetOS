@@ -218,8 +218,9 @@ static inline int duet_strtod_word(const void* s, int wide, int i, const char* w
 /* A number of at most 15 digits and a power of ten up to 10^22 are both exact
  * doubles, so one IEEE operation on them rounds correctly. Only where double
  * arithmetic is evaluated in double precision: x87 (i386 without SSE2) would
- * round twice. */
-#if defined(__FLT_EVAL_METHOD__) && __FLT_EVAL_METHOD__ == 0
+ * round twice. clang reports method 0 for SSE without SSE2 as well, hence the
+ * second test. */
+#if defined(__FLT_EVAL_METHOD__) && __FLT_EVAL_METHOD__ == 0 && (!defined(__i386__) || defined(__SSE2_MATH__))
 #define DUET_STRTOD_HAS_EXACT_PATH 1
 static inline unsigned long long duet_strtod_exact(const duet_bignum* num, int exp10)
 {
