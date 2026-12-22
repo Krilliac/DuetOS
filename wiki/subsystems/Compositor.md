@@ -86,13 +86,23 @@ window in the screenshots comes from a real PE issuing
 
 ## Themes
 
-`kernel/drivers/video/theme.cpp` is a flat token table sampled by the
-window registry, taskbar, console, and cursor backing on every
-recompose. See [Graphics Drivers > Themes](../drivers/Graphics-Drivers.md#themes)
+`kernel/drivers/video/theme.cpp` is a flat token table. Painters that
+call `ThemeCurrent()` while drawing (wallpaper, app interiors) follow a
+theme switch by themselves. The window frames, taskbar, menus, popups,
+buttons, console and cursor keep their own copy of the colours and change
+only when `ThemeApplyToAll()` publishes the palette to them. So a switch
+is always `ThemeSet` **and** `ThemeApplyToAll`, the second one under
+`CompositorLock`, followed by a compose. See
+[Graphics Drivers > Themes](../drivers/Graphics-Drivers.md#themes)
 and [Duet Theme Spec](../specifications/Duet-Theme-Spec.md).
 
 `Ctrl+Alt+Y` (or `theme=<name>` on the kernel cmdline / `theme <name>`
-in the kernel shell) hot-swaps every chrome colour.
+in the kernel shell) hot-swaps every chrome colour. `theme <name>` with
+the current theme's name publishes and repaints it again. A theme saved in
+`SESSION.CFG` wins over the cmdline: `SessionRestoreApply` reads it after
+the desktop was built with the boot theme and, when it differs, publishes
+it and composes one frame in the same lock hold. The boot theme's desktop
+is on screen by then, and the publish alone repaints only the pointer.
 
 ## Mouse Wheel
 

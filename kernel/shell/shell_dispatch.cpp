@@ -353,9 +353,9 @@ void ApplyThemeAndRepaint()
 // `theme`                 — print the current theme.
 // `theme list`            — list every registered theme, mark the current.
 // `theme next` / `cycle`  — advance to the next theme and repaint.
-// `theme <name>`          — switch by name (case-insensitive); no-op +
-//                           error if the name doesn't match a registered
-//                           theme.
+// `theme <name>`          — switch by name (case-insensitive); the current
+//                           theme's name repaints it; no-op + error if the
+//                           name doesn't match a registered theme.
 void CmdTheme(u32 argc, char** argv)
 {
     using namespace duetos::drivers::video;
@@ -399,6 +399,9 @@ void CmdTheme(u32 argc, char** argv)
     }
     if (id == ThemeCurrentId())
     {
+        // Publish anyway: someone who names the theme they already have is
+        // looking at a desktop that does not show it.
+        ApplyThemeAndRepaint();
         ConsoleWrite("THEME ALREADY ");
         ConsoleWriteln(ThemeIdName(id));
         return;

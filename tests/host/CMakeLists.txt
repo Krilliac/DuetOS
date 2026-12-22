@@ -12658,3 +12658,29 @@ target_sources(
 )
 target_link_libraries(test_fat32_batched_append PRIVATE Threads::Threads)
 set_tests_properties(fat32_batched_append PROPERTIES TIMEOUT 300)
+
+# fx-theme-restore: a theme read back from SESSION.CFG (or named again in the
+# shell) is published to every surface that keeps its own colours. Real
+# theme.cpp; the restore path and the `theme` command are lifted out of their
+# kernel files.
+add_host_test(session_theme_apply)
+target_sources(test_session_theme_apply PRIVATE
+    "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/theme.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/probe_fire_stub_lg.cpp"
+)
+fuvm_extract_span(session_theme_apply core/session_restore.cpp "constexpr const char kCfgPath[]" "    bool owns_ = false;\n};" sta_session_state)
+host_kernel_function(session_theme_apply core/session_restore.cpp "bool ParseU32" sta_parse_u32)
+host_kernel_function(session_theme_apply core/session_restore.cpp "bool ParseI32" sta_parse_i32)
+host_kernel_function(session_theme_apply core/session_restore.cpp "bool ParseI64" sta_parse_i64)
+host_kernel_function(session_theme_apply core/session_restore.cpp "bool KeyboardLayoutFromName" sta_layout_from_name)
+host_kernel_function(session_theme_apply core/session_restore.cpp "bool ApplyOne" sta_apply_one)
+host_kernel_function(session_theme_apply core/session_restore.cpp "void HeldWinForget" sta_held_win_forget)
+host_kernel_function(session_theme_apply core/session_restore.cpp "void ApplyPayload" sta_apply_payload)
+host_kernel_function_optional(session_theme_apply core/session_restore.cpp "void ApplySavedSession" sta_apply_saved_session)
+host_kernel_function(session_theme_apply core/session_restore.cpp "void SessionRestoreApply" sta_session_restore_apply)
+host_kernel_function(session_theme_apply shell/shell_dispatch.cpp "void ApplyThemeAndRepaint" sta_apply_theme_and_repaint)
+host_kernel_function(session_theme_apply shell/shell_dispatch.cpp "void CmdTheme" sta_cmd_theme)
+if(NOT MSVC)
+    target_compile_options(test_session_theme_apply PRIVATE
+        -Wno-conversion -Wno-sign-conversion -Wno-shadow -Wno-unused-function)
+endif()
