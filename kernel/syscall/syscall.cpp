@@ -3578,9 +3578,8 @@ void SyscallDispatch(arch::TrapFrame* frame)
                 started = true;
                 while (ticks < kResolveTickBudget)
                 {
-                    ::duetos::sched::SchedSleepTicks(1);
+                    dns = ::duetos::net::NetDnsResultWait(receipt, 1);
                     ++ticks;
-                    dns = ::duetos::net::NetDnsResultRead(receipt);
                     if (dns.resolved || dns.superseded)
                         break;
                 }

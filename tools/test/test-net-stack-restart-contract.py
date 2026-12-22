@@ -194,7 +194,7 @@ class NetStackRestartContractTests(unittest.TestCase):
         )
         self.assertIn("InterfaceGenerationIsOpen(iface_index, binding_generation)", function_body(self.stack, "ArpLookup"))
         self.assertIn("InterfaceGenerationIsOpen(iface_index, binding_generation)", function_body(self.stack, "ArpInsert"))
-        for state in ("g_dhcp", "g_ping_binding_generation", "g_dns_binding_generation", "g_ntp_binding_generation"):
+        for state in ("g_dhcp", "g_ping_binding_generation", "g_dns_slots", "g_ntp_binding_generation"):
             self.assertIn(state, function_body(self.stack, "NetStackUnbindInterface"))
 
     def test_legacy_entry_points_remain_available_during_migration(self) -> None:

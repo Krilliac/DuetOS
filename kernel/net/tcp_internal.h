@@ -83,14 +83,11 @@ struct SegmentBuf
     u8 data[kSegmentBytes];
 };
 
-// One out-of-order received segment, awaiting in-order delivery.
-struct OoSegment
+// A run of received bytes above rcv_nxt, half-open [left, right).
+struct SeqRange
 {
-    bool in_use;
-    u8 _pad[3];
-    u32 seq;
-    u32 len;
-    u8 data[kSegmentBytes];
+    u32 left;
+    u32 right;
 };
 
 struct Tcb
@@ -272,6 +269,10 @@ struct Tcb
     sched::WaitQueue read_wq;
     sched::WaitQueue write_wq;
     sched::WaitQueue connect_wq;
+    // Bumped before every wake of the three queues above (SignalTcb), so a waiter can prove that nothing happened
+    // between its last look and its park. Never reset, not even when the slot is reused: a waiter still holding the
+    // previous owner's value must see a change.
+    u64 event_seq;
 
     // Bucket linkage. kBucketNone for chain tail.
     u8 bucket_next;
@@ -283,6 +284,16 @@ struct Tcb
     u8* rcvbuf; // ring of in-order bytes ready for Recv().
     SegmentBuf* rtx_queue;
 
+    // Capacity of rcvbuf: kRcvBufBytes, or more once GrowRcvBuffer swapped in a bigger ring. 0 without buffers.
+    u32 rcvbuf_cap;
+    // Growth measurement: bytes the reader took since rcv_round_start, judged once per round trip.
+    u64 rcv_round_start;
+    u32 rcv_round_bytes;
+    bool rcv_growing; // one GrowRcvBuffer is allocating for this TCB with the lock dropped
+    // Round trip of the handshake, the receiver's only sample until our own data is acknowledged.
+    u32 handshake_rtt_ticks;
+    u64 handshake_sent_ticks;
+
     u32 sndbuf_head;
     u32 sndbuf_tail;
     u32 sndbuf_count;
@@ -291,7 +302,11 @@ struct Tcb
     u32 rcvbuf_count;
     u32 rtx_count;
 
-    OoSegment oo_queue[kReassQueueMax];
+    // Out-of-order runs, sorted by sequence, disjoint and not adjacent, all inside (rcv_nxt, rcv_nxt + rcv_wnd). Their
+    // bytes are already in rcvbuf at rcvbuf_head + (left - rcv_nxt).
+    u32 oo_count;
+    u32 oo_newest; // left edge of the segment that arrived last; its run leads the SACK option (RFC 2018 4)
+    SeqRange oo_ranges[kReassRangesMax];
 };
 
 // These are `extern` declarations; the definitions in tcp.cpp are
@@ -312,6 +327,8 @@ extern constinit u16 g_ephemeral_cursor;
 // a deterministic function of the 4-tuple so TIME_WAIT old-duplicate
 // monotonicity is preserved across reincarnated connections.
 extern constinit u64 g_isn_secret;
+// Receive-ring bytes above kRcvBufBytes held by all TCBs (atomic: FreeTcbBuffers also runs without g_tcb_lock).
+extern constinit u32 g_rcv_growth_bytes;
 // Cross-CPU guard for the TCB table. Public entry points and the RX/timer
 // paths share this lock; internal state-machine helpers require it held.
 extern constinit sync::SpinLock g_tcb_lock;
@@ -492,10 +509,20 @@ bool EcnOnEce(Tcb& t);
 /// option encoding without going through the wire path.
 u32 BuildOptions(const Tcb& t, u8 flags, u8* opts);
 
-/// Number of in-use slots in the OoO reassembly queue. O(N) walk
-/// over kReassQueueMax — at the v0 cap (8) it's cheaper than a
-/// running counter we'd have to keep in sync.
-u32 OoSegmentCount(const Tcb& t);
+/// Copy into / out of one of a TCB's byte rings. `pos` < cap, len <= cap; at most two memcpy calls.
+void RingWrite(u8* ring, u32 cap, u32 pos, const u8* src, u32 len);
+void RingRead(const u8* ring, u32 cap, u32 pos, u8* dst, u32 len);
+/// (pos + delta) mod cap for pos < cap, delta <= cap.
+inline u32 RingAdvance(u32 pos, u32 delta, u32 cap)
+{
+    const u32 next = pos + delta;
+    return next >= cap ? next - cap : next;
+}
+
+// Publish an event on `t` and wake everything parked on `wq` (one of t's own queues). Caller holds g_tcb_lock. Every
+// wake of read_wq / write_wq / connect_wq goes through here; a bare WaitQueueWakeAll would leave a waiter that has
+// looked but not yet parked asleep.
+void SignalTcb(Tcb& t, sched::WaitQueue& wq);
 
 // Move a TCB into TIME_WAIT (arms the 2*MSL timer).
 void EnterTimeWait(Tcb& t);
