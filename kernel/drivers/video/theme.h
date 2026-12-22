@@ -543,13 +543,16 @@ struct Theme
     // False keeps whatever wallpaper.cpp's per-theme painter draws.
     bool aurora_wallpaper;
 
-    // Alpha (0..255) of a window's client-area fill when the body is
-    // composited rather than stamped. 0 (and 255) keep the historical
-    // opaque body; any value in between makes the body a real
-    // Porter-Duff blend over the already-painted backdrop, which is
-    // what lets the wallpaper's aurora glow read through the chrome
-    // (IMPLEMENTATION.md §4). Rides the tactility gate. The design's
-    // `--glass-2` rgba(11,16,22,.58) is 148.
+    // Alpha (0..255) of window glass. 0 (and 255) keep the historical
+    // opaque chrome. Any value in between frosts two things over the
+    // already-painted backdrop, which is what lets the wallpaper's
+    // aurora glow read through the chrome (IMPLEMENTATION.md §4): the
+    // title bar of every window (denser, a + (255 - a) / 3), and the
+    // body of a window WITHOUT a content painter. A window with a
+    // content painter (every kernel app) has a solid `colour_client`
+    // body on every theme; this value does not touch it. Rides the
+    // tactility gate. The design's `--glass-2` rgba(11,16,22,.58) is
+    // 148.
     u8 glass_alpha;
 };
 
@@ -644,7 +647,8 @@ void ThemeSetTactilityOverride(i8 v);
 
 // ----- Motion runtime override (Pass B) -----
 //
-// Three-state: kAuto = honour active theme's motion_intensity,
+// Three-state: kAuto = honour active theme's motion_intensity (splash
+// only; the desktop wallpaper stays still, see ThemeMotionRequested),
 // kOff = force 0 (no motion), kOn = force 255 (full motion).
 // tactility_enabled is the master gate — kOn under HighContrast
 // still produces zero motion (see spec §7). Set via the `motion=`
@@ -661,6 +665,11 @@ void ThemeSetMotionOverride(MotionOverride o);
 /// runtime override and the tactility_enabled master gate.
 /// Use this from every motion-aware paint path.
 u8 ThemeEffectiveMotionIntensity();
+
+/// True when `motion=on` asked for motion and the theme allows it. Continuous
+/// desktop motion needs this explicit request; under kAuto the wallpaper is
+/// still, because animating it costs a full compose per frame.
+bool ThemeMotionRequested();
 
 /// Resolved tactility setting for the active theme. Equivalent to
 /// `(override == -1) ? current_theme.tactility_enabled

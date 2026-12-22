@@ -63,6 +63,11 @@ Sources:
 - [`kernel/acpi/ec.h`](../../kernel/acpi/ec.h) +
   [`ec.cpp`](../../kernel/acpi/ec.cpp) — Embedded Controller driver +
   EmbeddedControl region handler
+- [`kernel/acpi/pci_roots.h`](../../kernel/acpi/pci_roots.h) +
+  [`pci_roots.cpp`](../../kernel/acpi/pci_roots.cpp) — root bus numbers of
+  the PCI host bridges (`PNP0A03` / `PNP0A08`, segment 0) from `_BBN`, then
+  `_CRS`; used by the
+  [IOMMU alias resolver](../drivers/IOMMU.md)
 - [`kernel/acpi/acpi_sci.h`](../../kernel/acpi/acpi_sci.h) +
   [`acpi_sci.cpp`](../../kernel/acpi/acpi_sci.cpp) — System Control
   Interrupt handler (power button, PM1/GPE status); see
@@ -88,15 +93,47 @@ Sources:
 
 What a bad table does depends on the table:
 
-- A bad XSDT or RSDT, a missing or bad MADT, and a present FADT, HPET or
-  MCFG with a bad checksum panic the boot. An HPET too short for the
-  fields read, or an MCFG shorter than its header, panics too.
-- A FADT shorter than the struct is skipped with a WARN.
+- A bad XSDT or RSDT and a missing or bad MADT panic the boot.
+- A FADT, HPET or MCFG that is too short or has a bad checksum is ignored
+  with a WARN, as if it were missing.
 - DSDT, SSDT, SRAT, SLIT and ECDT are skipped when bad. The FADT-referenced
   DSDT is checked once it is mapped in full (`DsdtTableValid`: `DSDT`
   signature + checksum), so the AML namespace is built only from verified
   bytes.
 - `kAcpiMcfgTruncated` fires only for an MCFG too short to hold one entry.
+
+### Hostile or sloppy tables
+
+Firmware tables are input, not trusted code (host test
+`tests/host/test_acpi_hostile_tables.cpp`):
+
+- An XSDT/RSDT **entry** that is null, unmappable or has a bad length is
+  skipped by every walker (`MatchRootEntry`). The one-time boot walk
+  (`AcpiDiagDumpRoot`) logs a WARN for each such entry, with its signature
+  when the header can be read; a search that wants exactly that table logs
+  another. Only the RSDP, the root table itself and the MADT are required; a
+  defect there still panics. A bad FADT, HPET or MCFG is ignored like a
+  missing one.
+- Skipped is not the same as absent. `AcpiLookupTable` answers `Absent`,
+  `Found`, `Unusable` (listed, but the length is bad or it cannot be mapped)
+  or `Unreadable` (not seen, but some entry's header could not be read). The
+  IOMMU code uses it for DMAR and IVRS, so a `DUETOS_IOMMU_REQUIRE` build
+  refuses to boot on the last two (see [IOMMU](../drivers/IOMMU.md)). The
+  PCIe AER poller uses it for HEST and leaves AER to the firmware on the last
+  two (see [PCIe Enumeration](../drivers/PCIe-Enumeration.md)).
+  `AcpiFindTablePhys` is the short form for tables whose loss only turns a
+  feature off (TPM2, FACP).
+- FADT port blocks (PM1a/b event and control, PM timer, GPE0/1, `SMI_CMD`,
+  an I/O `RESET_REG`) must lie wholly inside the 16-bit port space
+  (`AcpiIoPortSpanValid`), or the block counts as absent. They are never
+  narrowed: `0x10060` would become the keyboard controller's `0x60`.
+- `PM1_EVT_LEN` must be even and at least 4, or PM1 events stay off: the
+  enable register sits at half the length, so a short block would put it on
+  top of the write-1-to-clear status bits.
+- AML `SystemIO` accesses follow the same port rule and are at most 32 bits
+  wide. A zero-length OperationRegion allows no access.
+- A field write narrower than its access unit reads the unit first. If that
+  read fails the write is abandoned, so neighbouring bits are never zeroed.
 
 ## Public Read APIs
 

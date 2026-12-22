@@ -322,6 +322,27 @@ long long bad_iocp(long long h, long long k, long long v, long long st) {
             self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
             self.assertIn("RATCHET-FAIL", proc.stdout)
 
+    def test_short_file_syscall_is_flagged(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = write_fixture_repo(
+                td,
+                {
+                    "userland/libs/crt_32/crt_32.c": """
+static inline int duet_syscall1(int nr, unsigned a1) {
+    int rv;
+    __asm__ volatile("int $0x80" : "=a"(rv) : "a"(nr), "b"(a1) : "memory");
+    return rv;
+}
+int bad_unlink(unsigned p) { return duet_syscall1(143 /* SYS_FILE_UNLINK */, p); }
+int bad_attr(unsigned p) { return duet_syscall2(SYS_FILE_QUERY_ATTRIBUTES, p, 4); }
+int good_open(unsigned p, unsigned n) { return duet_syscall2(20, p, n); }
+""",
+                },
+            )
+            res = CHECKER.audit_repo(repo)
+            short = [f for f in res.findings if f.code == "SHORT_FILE_SYSCALL"]
+            self.assertEqual([f.line for f in short], [7, 8], res.findings)
+
 
 if __name__ == "__main__":
     unittest.main()

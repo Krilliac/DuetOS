@@ -256,6 +256,10 @@ JsValue NumMul(const JsValue& a, const JsValue& b);
 JsValue NumDiv(const JsValue& a, const JsValue& b);
 JsValue NumMod(const JsValue& a, const JsValue& b);
 JsValue NumNeg(const JsValue& a);
+// `**` / Math.pow: exact while the result stays a safe integer.
+JsValue NumPow(const JsValue& base, const JsValue& exp);
+// ECMA-262 7.1.7 ToUint32 of a number (ToInt32 is the same bits as an i32).
+u32 NumToU32(const JsValue& v);
 
 // Number ordering: -1 a<b, 0 a==b, 1 a>b, 2 unordered (NaN).
 int NumCompare(const JsValue& a, const JsValue& b);

@@ -23,5 +23,7 @@ void EventfdRetain(u32 idx);
 // Non-blocking readiness probe — used by epoll_wait.
 // EventfdReady is true when the slot is live and counter > 0.
 bool EventfdReady(u32 idx);
+// Differs from an earlier sample iff the eventfd was written in between.
+u64 EventfdPollToken(u32 idx);
 
 } // namespace duetos::subsystems::linux::internal

@@ -42,22 +42,22 @@ void XhciAckInterrupter(Runtime& rt)
 void XhciIrq0()
 {
     XhciAckInterrupter(g_poll_rt[0]);
-    duetos::sched::WaitQueueWakeOne(&g_poll_args[0].wait);
+    duetos::drivers::irq_poll::GateSignalIrq(g_poll_args[0].gate);
 }
 void XhciIrq1()
 {
     XhciAckInterrupter(g_poll_rt[1]);
-    duetos::sched::WaitQueueWakeOne(&g_poll_args[1].wait);
+    duetos::drivers::irq_poll::GateSignalIrq(g_poll_args[1].gate);
 }
 void XhciIrq2()
 {
     XhciAckInterrupter(g_poll_rt[2]);
-    duetos::sched::WaitQueueWakeOne(&g_poll_args[2].wait);
+    duetos::drivers::irq_poll::GateSignalIrq(g_poll_args[2].gate);
 }
 void XhciIrq3()
 {
     XhciAckInterrupter(g_poll_rt[3]);
-    duetos::sched::WaitQueueWakeOne(&g_poll_args[3].wait);
+    duetos::drivers::irq_poll::GateSignalIrq(g_poll_args[3].gate);
 }
 
 } // namespace

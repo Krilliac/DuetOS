@@ -188,6 +188,9 @@ layer does not expose yet.
    - **If the export is a forwarder** (`Dll.Func` or `Dll.#N`),
      recurse through the per-process DLL table. Bounded depth.
    - Patch the IAT slot with the absolute VA of the resolved entry.
+   - Limits (`loader/pe_import_limits.h`, shared with the image guard): 128
+     DLLs and 16384 functions from one DLL (the rest stay unbound), and 65536
+     functions in one table (more fails the load).
 8. **Bootstrap heap + main thread**. The main thread's stack is a
    demand-grown reservation sized from the Optional Header — see
    [Ring-3 Stacks](#ring-3-stacks).
@@ -392,13 +395,14 @@ false` because it dies by design).
   with guard pages and an unmapped gap between slots.
 - **Exceptions.** A fault is delivered to `ntdll`; the process is killed
   only when no handler takes it or `ntdll` is not mapped.
-- **Main-image TLS callbacks on DETACH**: `DLL_PROCESS_ATTACH` and
+- **TLS callbacks on DETACH**: `DLL_PROCESS_ATTACH` and
   `DLL_THREAD_ATTACH` are both delivered for the executable's TLS callback
   array (see
-  [TLS](#tls-static-data-and-callbacks) below), but neither
-  `DLL_THREAD_DETACH` nor `DLL_PROCESS_DETACH` is — thread and
-  process teardown do not walk the callback array. A CRT that frees
-  per-thread state in its detach callback leaks it.
+  [TLS](#tls-static-data-and-callbacks) below). No module's TLS callbacks
+  run for `DLL_THREAD_DETACH` (thread exit calls only `DllMain`), and the
+  executable's callbacks do not run for `DLL_PROCESS_DETACH`. DLL callbacks
+  do run `DLL_PROCESS_DETACH` on `FreeLibrary` and load rollback. A CRT that
+  frees per-thread state in its detach callback leaks it.
 - **VC6-form delay-load descriptors** (`dlattrRva` clear, fields are
   absolute VAs rather than RVAs) are skipped rather than bound. No
   linker since VC7 emits that form.

@@ -628,6 +628,10 @@ void TestFixCycle3()
         }
         // Direct C++ check on raw unfused WTF-8 bytes (ED A0 80 ED B0 80 vs F0 90 80 80)
         // so CompareStringsUtf16 / StrictEquals are proven independently of fromCodePoint fusion.
+        u8 cmpMem[256];
+        js::Arena cmpArena(cmpMem, sizeof(cmpMem));
+        js::ConsoleBuf cmpConsole{};
+        js::Interp cmpInterp(cmpArena, cmpConsole);
         js::JsString unfused{"\xED\xA0\x80\xED\xB0\x80", 6, 0, 0};
         js::JsString fused{"\xF0\x90\x80\x80", 4, 0, 0};
         js::JsString unfusedZ{"\xED\xA0\x80\xED\xB0\x80"
@@ -640,7 +644,7 @@ void TestFixCycle3()
               "fc3: raw unfused surrogate pair compares equal (0) to fused 4-byte UTF-8");
         Check(js::CompareStringsUtf16(&fused, &unfused) == 0,
               "fc3: fused 4-byte UTF-8 compares equal (0) to raw unfused surrogate pair");
-        Check(js::StrictEquals(js::JsValue::Str(&unfused), js::JsValue::Str(&fused)),
+        Check(js::StrictEquals(cmpInterp, js::JsValue::Str(&unfused), js::JsValue::Str(&fused)),
               "fc3: StrictEquals agrees with UTF-16 comparison on raw unfused vs fused surrogate pairs");
         Check(js::CompareStringsUtf16(&unfusedZ, &fusedA) > 0,
               "fc3: trailing chars after equivalent surrogate pair decide order (z > a)");

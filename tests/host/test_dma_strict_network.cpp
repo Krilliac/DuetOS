@@ -236,7 +236,6 @@ u16 Bdf(u8 bus, u8 dev, u8 func)
 namespace duetos::drivers::net::pcnet_t
 {
 namespace contract = ::duetos::drivers::net::pcnet_contract;
-constexpr u32 kRingLog2 = 3;
 struct NicInfo
 {
     u8 mac[6];
@@ -374,10 +373,7 @@ struct NetState
     VirtioQueue rxq;
     bool dma_armed;
     bool dma_published;
-    mm::PhysAddr header_phys;
-    u8* header_virt;
-    mm::PhysAddr tx_buffer_phys;
-    u8* tx_buffer_virt;
+    mm::DmaBuffer tx_dma;
     mm::DmaBuffer rx_dma;
     mm::PhysAddr rx_buffer_phys[contract::kRxSlots];
     u8* rx_buffer_virt[contract::kRxSlots];
@@ -555,6 +551,10 @@ void CheckPcnet(pn::PcnetCtx& c, const mm::DmaDevice& dev)
 {
     namespace contract = ::duetos::drivers::net::pcnet_contract;
     EXPECT_TRUE(Reachable(dev, c.init_dma.phys, sizeof(contract::PcnetInitBlock))); // CSR1/CSR2 address
+    // An all-zero hash filter makes the chip drop every multicast frame:
+    // Router Advertisements, Neighbor Solicitations, mDNS.
+    EXPECT_EQ(c.init_block->logical_filter_low, 0xFFFFFFFFu);
+    EXPECT_EQ(c.init_block->logical_filter_high, 0xFFFFFFFFu);
     EXPECT_TRUE(
         Reachable(dev, c.init_block->rx_ring_address, contract::kRxRingSlots * sizeof(contract::PcnetDescriptor)));
     EXPECT_TRUE(
@@ -676,8 +676,7 @@ const DriverUnderTest<rt::Context> kRtl8125 = {
 void CheckVirtioNet(vn::NetState& c, const mm::DmaDevice& dev)
 {
     namespace contract = ::duetos::drivers::virtio::virtio_net_contract;
-    EXPECT_TRUE(Reachable(dev, c.header_phys, sizeof(contract::NetHeader)));
-    EXPECT_TRUE(Reachable(dev, c.tx_buffer_phys, contract::kMaximumFrameBytes));
+    EXPECT_TRUE(Reachable(dev, c.tx_dma.phys, u64(contract::kTxSlots) * contract::kTxBufferBytes));
     u32 bad = 0;
     for (u32 i = 0; i < contract::kRxSlots; ++i)
         bad += Reachable(dev, c.rx_buffer_phys[i], contract::kRxBufferBytes) ? 0u : 1u;
@@ -686,7 +685,7 @@ void CheckVirtioNet(vn::NetState& c, const mm::DmaDevice& dev)
 const DriverUnderTest<vn::NetState> kVirtioNet = {
     "virtio-net",
     Bdf(0, 5, 0),
-    3, // header page, TX page, ONE contiguous RX run (not one range per frame)
+    2, // one contiguous TX run and one RX run (not one range per frame)
     false,
     []()
     {
@@ -717,7 +716,8 @@ void TestVirtioNetWithoutDmaDevice()
     c.dma_armed = true;
     EXPECT_TRUE(vn::AllocatePacketBuffers(c));
     EXPECT_EQ(g_iommu.map_calls, 0u);
-    EXPECT_EQ(PoolPagesUsed(), 2u + vn::kRxFrames);
+    namespace contract = ::duetos::drivers::virtio::virtio_net_contract;
+    EXPECT_EQ(PoolPagesUsed(), contract::kTxSlots * contract::kTxBufferBytes / mm::kPageSize + vn::kRxFrames);
     vn::FreeDmaStorage(c);
     EXPECT_EQ(PoolPagesUsed(), 0u);
     EXPECT_FALSE(c.dma_armed);

@@ -108,7 +108,9 @@ make the build unbootable or unusable rather than more-checked:
   …) this is *thousands* of false-positive incidents per boot —
   enough to prevent the boot from completing inside the QEMU
   smoke window. Lives in `x86_64-debug-san` for targeted
-  conversion/truncation hunts.
+  conversion/truncation hunts. The host test `ubsan_integer_kat`
+  (clang only) runs the crypto self-tests and a few wrapping
+  kernel functions under the same family with every report fatal.
 - `-Wconversion` / `-Wsign-conversion` as a build-floor gate. Same
   reason as the integer sanitizer above: the kernel narrows
   deliberately and pervasively (network header fields are `u16`,
@@ -425,7 +427,7 @@ CI is wired in `.github/workflows/`:
   `bootslot-grubenv` builds the `test_w2k_boot_slot_accounting` host
   binary first) against the debug artifact, with QEMU, OVMF, GRUB-EFI, parted, mtools and
   musl installed. Each leg runs with `TMPDIR` under the runner temp dir and
-  `DUETOS_KEEP_WORK=1` and uploads its serial logs as `tool-smoke-logs-<n>`. The `installer-uefi-smoke` job
+  `DUETOS_KEEP_WORK=1` and uploads its serial logs and the pictures of a failure as `tool-smoke-logs-<n>`. The `installer-uefi-smoke` job
   builds its own `DUETOS_INSTALLER_KERNEL_EMBED=ON` kernel and runs
   `installer-uefi-boot-smoke.sh`. A skip (exit 2) fails either job; the tool-smokes run step sets `DUETOS_SMOKE_STRICT=1` so `env-powerbtn-smoke.sh` exits 2 on SKIP. Neither
   gates `publish-rolling`.

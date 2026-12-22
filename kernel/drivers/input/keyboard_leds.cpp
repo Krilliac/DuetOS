@@ -22,8 +22,9 @@ constexpr u32 kUsbRetries = 3; // a transfer can fail once; the light is worth a
 constexpr u64 kRetryTicks = 50;
 
 constinit sched::WaitQueue g_wait{};
-constinit u64 g_requests = 0; // bumped before each wake
-constinit u32 g_typematic = kNoTypematic;
+constinit u64 g_requests = 0;                  // bumped before each wake
+constinit u32 g_typematic = kNoTypematic;      // to be sent
+constinit u32 g_typematic_kept = kNoTypematic; // last one asked for
 
 // Touched only by the task.
 constinit u32 g_usb_failures = 0;
@@ -87,8 +88,17 @@ void KeyboardLedsRefresh()
         Request();
 }
 
+void KeyboardPs2WasReset()
+{
+    const u32 typematic = __atomic_load_n(&g_typematic_kept, __ATOMIC_ACQUIRE);
+    if (typematic != kNoTypematic)
+        KeyboardRequestTypematic(static_cast<u8>(typematic));
+    KeyboardLedsRefresh();
+}
+
 void KeyboardRequestTypematic(u8 encoded)
 {
+    __atomic_store_n(&g_typematic_kept, u32(encoded), __ATOMIC_RELEASE);
     __atomic_store_n(&g_typematic, u32(encoded), __ATOMIC_RELEASE);
     Request();
 }

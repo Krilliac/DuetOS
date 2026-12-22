@@ -136,7 +136,7 @@ constinit util::SatU64 g_bin_alloc_hits = 0;
 constexpr u32 kInvalidBin = 0xFFFFFFFFu;
 constinit bool g_route_enabled = false;
 constinit SlabCache* g_route_caches[kSlabRouteClassCount] = {};
-constinit util::SatU64 g_routed_alloc_count = 0;
+constinit util::SatAtomicU64 g_routed_alloc_count = 0;
 
 #include "w3ua2_kheap_bin_index.inc"
 #include "w3ua2_kheap_round_up.inc"

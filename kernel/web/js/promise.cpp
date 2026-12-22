@@ -301,6 +301,7 @@ Result<JsValue> AllOrRace(Interp& I, const JsValue& iterable, bool race)
     JsValue fns[2];
     if (!MakePair(I, result, &rp, fns))
         return Err{ErrorCode::OutOfMemory};
+    I.ChargeBulk(src->length);
     AllCtx* all = nullptr;
     if (!race)
     {
@@ -564,7 +565,8 @@ Result<void> InstallPromise(Interp& I)
         if (fn.type != JsType::Function || !ObjSet(statics, I.arena, m.name, m.len, fn))
             return Err{ErrorCode::OutOfMemory};
     }
-    if (!ObjSet(statics, I.arena, "prototype", 9, JsValue::Obj(proto)))
+    if (!ObjSet(statics, I.arena, "prototype", 9, JsValue::Obj(proto)) ||
+        !ObjDefine(proto, I.arena, "constructor", 11, ctor, kPropNonEnum))
         return Err{ErrorCode::OutOfMemory};
     if (!EnvDefine(I.global, I.arena, "Promise", 7, ctor) || !EnvDefine(I.global, I.arena, "queueMicrotask", 14, qm))
         return Err{ErrorCode::OutOfMemory};

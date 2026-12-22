@@ -17,6 +17,8 @@
 
 #include <pthread.h>
 #include <stdlib.h>
+
+#include "duet_audio_fake_device.h"
 #include <unistd.h>
 
 #define __stdcall
@@ -62,6 +64,19 @@ static unsigned int winmm_current_tid(void)
         pthread_mutex_unlock(&g_tid_mu);
     }
     return g_tid;
+}
+
+/* The audio half of winmm.c is not used here (test_gwa_winmm covers it). */
+static long long winmm_audio_device_info(long long op)
+{
+    (void)op;
+    return 0;
+}
+static long long winmm_audio_read(void* dst, unsigned long bytes)
+{
+    (void)dst;
+    (void)bytes;
+    return 0;
 }
 
 #define DUETOS_WINMM_HOST_TEST 1

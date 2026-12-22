@@ -14,6 +14,7 @@
 #include "drivers/input/ps2kbd.h"
 #include "drivers/input/ps2mouse.h"
 #include "drivers/pci/pci.h"
+#include "drivers/pci/pci_aer.h"
 #include "drivers/storage/block.h"
 #include "drivers/usb/usb.h"
 #include "drivers/usb/xhci.h"
@@ -523,6 +524,7 @@ struct DmColors
     u32 hl_bg;
     u32 hover_bg;
     u32 ok_fg;
+    u32 warn_fg;
 };
 
 DmColors CurrentColors()
@@ -539,10 +541,12 @@ DmColors CurrentColors()
             p.sel,
             duetos::drivers::video::BlendOver(p.body, p.accent, 20U),
             light ? 0x001E7E34U : 0x004CD964U,
+            light ? 0x009A5600U : 0x00F5B73AU, // AppThemeSurface::warn_fg
         };
     }
     return DmColors{
-        kBg, kFg, kFgDim, kSection, 0x001C2838U, duetos::drivers::video::BlendOver(kBg, kFg, 18U), 0x0040C040U,
+        kBg,         kFg,         kFgDim, kSection, 0x001C2838U, duetos::drivers::video::BlendOver(kBg, kFg, 18U),
+        0x0040C040U, 0x00F5B73AU,
     };
 }
 
@@ -865,13 +869,22 @@ void DrawPciLeafRow(u32 cx, u32 cw, u32 y, u32 dev_idx, bool highlighted, bool h
     BuildDeviceName(name, sizeof(name), d.vendor_id, d.class_code, d.subclass, d.prog_if);
     draw_col(rx + kColName, name, c.fg);
 
-    // Col 3: status — "EJECTED" if user-detached, localized "OK" if a known
-    // driver covers this device, else "no driver"
+    // Col 3: status — "EJECTED" if user-detached, "N ERR" if the function
+    // has reported PCIe link errors, localized "OK" if a known driver covers
+    // this device, else "no driver"
     const char* drv = PciDriverName(d.class_code, d.subclass, d.prog_if, d.vendor_id, d.device_id);
     const bool has_driver = detail::HasBoundDriver(drv);
     const bool detached = IsDeviceDetached(d.addr);
     const char* status = detached ? "EJECTED" : (has_driver ? detail::DeviceMgrOkStatusLabel(0u) : "no driver");
-    const u32 status_fg = detached ? c.section : (has_driver ? c.ok_fg : c.dim);
+    u32 status_fg = detached ? c.section : (has_driver ? c.ok_fg : c.dim);
+    duetos::drivers::pci::AerCounts errors{};
+    char error_status[duetos::drivers::pci::aer::kStatusBytes];
+    if (!detached && duetos::drivers::pci::PciAerCountsFor(d.addr, &errors) &&
+        duetos::drivers::pci::aer::FormatStatus(error_status, errors))
+    {
+        status = error_status;
+        status_fg = c.warn_fg;
+    }
     draw_col(rx + kColStatus, status, status_fg);
 
     // Col 4: bound driver name

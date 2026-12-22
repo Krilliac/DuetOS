@@ -17,10 +17,11 @@ namespace
 
 void TestWireAndRxPolicy()
 {
-    static_assert(sizeof(NetHeader) == 10);
+    static_assert(sizeof(NetHeader) == 12);
     static_assert(offsetof(NetHeader, flags) == 0);
     static_assert(offsetof(NetHeader, header_length) == 2);
     static_assert(offsetof(NetHeader, checksum_offset) == 8);
+    static_assert(offsetof(NetHeader, num_buffers) == 10);
     NetHeader header{};
     EXPECT_TRUE(HeaderIsSupported(header));
     header.flags = 1;
@@ -31,6 +32,13 @@ void TestWireAndRxPolicy()
     header = {};
     header.checksum_start = 1;
     EXPECT_FALSE(HeaderIsSupported(header));
+    EXPECT_FALSE(ReceivedHeaderIsSupported(header));
+    header = {};
+    EXPECT_TRUE(ReceivedHeaderIsSupported(header)); // QEMU before 10.0 leaves the field alone
+    header.num_buffers = 1;
+    EXPECT_TRUE(ReceivedHeaderIsSupported(header));
+    header.num_buffers = 2;
+    EXPECT_FALSE(ReceivedHeaderIsSupported(header));
 
     const RxInspection short_frame = InspectRxCompletion(kRxSlots, 0, sizeof(NetHeader));
     EXPECT_EQ(short_frame.disposition, RxDisposition::Drop);

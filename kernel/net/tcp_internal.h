@@ -40,7 +40,9 @@ inline constexpr u8 kOptSackPermitted = 4;
 inline constexpr u8 kOptSack = 5;
 inline constexpr u8 kOptTimestamp = 8;
 
-inline constexpr u8 kBucketNone = 0xFF;
+// End of a hash chain. Links are slot numbers, so no slot may have this one.
+inline constexpr u16 kBucketNone = 0xFFFF;
+static_assert(kTcbCap <= kBucketNone);
 
 class StackInterfacePinGuard
 {
@@ -94,8 +96,8 @@ struct Tcb
 {
     bool in_use;
     bool is_listener;
-    u8 generation;
     State state;
+    u64 generation; // +1 on every allocation and every free; the low 48 bits are part of the TcbId
 
     NetInterfaceBinding interface_binding;
     Ipv4Address local_ip;
@@ -132,7 +134,8 @@ struct Tcb
     u32 syn_backlog_count;
     u32 backlog_head;
     u32 backlog_tail;
-    u32 backlog_ring[kListenBacklogMax];
+    TcbId backlog_ring[kListenBacklogMax];
+    u32 backlog_arrivals; // children ever queued: the poll token (PollTokensRead)
     sched::WaitQueue accept_wq;
 
     // Child connections track their parent listener so the state
@@ -259,6 +262,9 @@ struct Tcb
     bool nodelay;
     bool sws_override; // SWS override timeout fired: release one held segment (DrainSendBuffer)
     u32 max_snd_wnd;   // Max(SND.WND) seen; RFC 9293 3.8.6.2.1 Fs test (DrainSendBuffer)
+    // Replies to unacceptable ACKs are counted per round (AnswerUnacceptableAck).
+    u64 ack_reply_round_start;
+    u32 ack_replies;
     bool peer_fin_seen;
     u32 peer_fin_seq;
     bool tx_closed;
@@ -275,8 +281,7 @@ struct Tcb
     u64 event_seq;
 
     // Bucket linkage. kBucketNone for chain tail.
-    u8 bucket_next;
-    u8 _pad1[3];
+    u16 bucket_next;
 
     // Heap-backed buffers (allocated by AllocTcbBuffers, freed by
     // FreeTcbBuffers).
@@ -317,7 +322,7 @@ struct Tcb
 // definition from here; suppress with that rationale.
 // NOLINTBEGIN(bugprone-dynamic-static-initializers)
 extern constinit Tcb g_tcbs[kTcbCap];
-extern constinit u8 g_buckets[kTcbBuckets];
+extern constinit u16 g_buckets[kTcbBuckets];
 extern constinit Stats g_stats;
 extern constinit bool g_initialised;
 extern constinit u16 g_ephemeral_cursor;
@@ -332,6 +337,11 @@ extern constinit u32 g_rcv_growth_bytes;
 // Cross-CPU guard for the TCB table. Public entry points and the RX/timer
 // paths share this lock; internal state-machine helpers require it held.
 extern constinit sync::SpinLock g_tcb_lock;
+
+// Put a freshly reset slot in use and make sure the tcp-timer task runs: it
+// parks while no connection exists. Caller holds g_tcb_lock. Every path that
+// creates a connection TCB must come through here.
+void MarkTcbLive(Tcb& t);
 // NOLINTEND(bugprone-dynamic-static-initializers)
 
 // Helpers shared across the TCP TUs. All table/state-machine helpers
@@ -351,7 +361,7 @@ u32 BucketHashV6(NetInterfaceBinding binding, const Ipv6Address& local_ip6, u16 
 // tcp.cpp; called from the active-open and passive-open paths.
 u32 GenIsn(Ipv4Address local_ip, u16 local_port, Ipv4Address peer_ip, u16 peer_port);
 u32 GenIsnV6(const Ipv6Address& local_ip6, u16 local_port, const Ipv6Address& remote_ip6, u16 peer_port);
-TcbId MakeId(u32 idx, u8 generation);
+TcbId MakeId(u32 idx, u64 generation);
 bool DecodeId(TcbId id, u32* out_idx);
 Tcb* TcbFromId(TcbId id);
 void BucketInsert(u32 idx);

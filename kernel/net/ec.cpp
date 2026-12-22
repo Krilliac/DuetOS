@@ -5,6 +5,7 @@
 #include "crypto/bigint.h"
 #include "crypto/wipe.h"
 #include "debug/probes.h"
+#include "util/compiler.h"
 
 /*
  * ECDSA verification over NIST P-256 / P-384. See ec.h for scope and
@@ -160,7 +161,8 @@ void Fe521Carry(Fe521& f)
     f.v[1] += c0;
 }
 
-void Fe521Canonicalize(Fe521& f)
+// is_p - 1 wraps to the keep mask on purpose.
+DUETOS_NO_SANITIZE_UWRAP void Fe521Canonicalize(Fe521& f)
 {
     Fe521Carry(f);
     Fe521Carry(f);

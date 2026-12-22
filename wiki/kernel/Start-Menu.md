@@ -35,7 +35,7 @@ top), 500 px wide, the same size whether or not a query is typed:
 | [Calc] [Sett] [SysM] [Help]                |
 | All apps                    1-5 of 24  ^ v |  recently used first, then every app
 |  o Terminal                        Recent  |
-|  o Calculator                Built-in App  |
+|  o Calculator                         App  |
 |--------------------------------------------|
 | (a) ada   Lock Log out Sleep Restart Shut  |  user chip + power section
 +--------------------------------------------+
@@ -52,12 +52,13 @@ top), 500 px wide, the same size whether or not a query is typed:
 - **Files.** Typing a name finds a folder or file of the main drive
   (`/duetfs/...`); Enter raises Files in that folder, with a file selected
   in it (`FilesOpenPath`). The names come from `drive_index.{h,cpp}`: the
-  1 Hz UI ticker walks the boot DuetFS volume with no compositor lock held
+  1 Hz UI ticker walks the boot DuetFS volume, when something was written
+  since the last walk, with no compositor lock held
   and publishes a fixed table of up to 32 paths, breadth-first, which the
   menu and the Quick Launcher copy from when they open. No path is named in
   the catalog itself, so nothing is offered that the drive does not hold.
 - **Windows.** A visible window is listed. A hidden one is listed as
-  "Minimized - Restore" only when the user minimized it (the Alt+Tab
+  "Minimized" only when the user minimized it (the Alt+Tab
   minimized set) or a ring-3 program owns it (`QuickLaunchListsWindow`).
   The kernel's own app windows are registered hidden at boot, with or
   without a ThemeRole; they are apps in the list above, not windows.
@@ -85,6 +86,56 @@ top), 500 px wide, the same size whether or not a query is typed:
   theme's own ink on the flat ones (Classic, Amber, High Contrast). Text is
   centred on the font's cap height (`ChromeTextCenterY`); icons are the
   shared set in `shell_icons.{h,cpp}`.
+
+### Quick Launcher colours
+
+The Quick Launcher (Ctrl+Space, Alt+Space, the dock's search pill) paints
+the same catalog as a centred palette. Its colours are resolved once per
+paint by `QuickLauncherInkResolve` (`quick_launcher_ink.h`, pure and
+constexpr), each against the fill it lands on. One case is left to the
+theme table: on #0078D7 (Slate 10, Duet Blue with tactility off) neither
+on-accent ink reaches 4.5:1, and white stands at 4.4996.
+
+- **Selected row.** Glass themes wash the row with the accent and keep
+  the ink; the right-hand text is promoted from muted to ink. The 3 px
+  marker is the accent where it has 3:1 on the wash, else the accent
+  blended halfway to the ink (Duet Light, Aero Light). Bitmap themes, and
+  any theme with tactility off, fill the row with the accent and write
+  title, right-hand text, icon and marker in the on-accent ink: whichever
+  of near-black `#0B0E13` and white has the higher contrast ratio on the
+  accent (`QuickInkOnAccent`). Never a fixed white, and not a luma
+  threshold: that picked white at 4.13:1 on Duet Light's teal.
+- **Hovered row.** A glass row under the pointer that is not the selected
+  one (hover, then Home or End; the USB keyboard driver does not map
+  these two keys yet) gets an ink wash; its right-hand text
+  steps from muted toward the ink where muted misses 4.5:1 on the wash
+  (Aero Light). The wash alphas are constants of the header
+  (`kQuickSelWashAlpha`, `kQuickHoverWashAlpha`), used by the painter and
+  by the resolver.
+- **Muted ink** on bitmap themes is ink at alpha 166, or 200 where 166
+  misses 4.5:1 on the panel or in the search field (Amber).
+- **Search field.** Outline, magnifier and caret use the accent when it
+  has 3:1 on the field, else ink at alpha 128. The hint is the start
+  menu's wording, the longest of three that fits, 5 px right of the caret.
+- **Rows** start with the 16 px shell icon of their kind
+  (`DuetStartIconFor`) in the row's ink; there is no text tag. A file of
+  the main drive has the page icon, a folder the folder icon.
+- **Footer.** What Enter does to the selected row, by its kind: "Enter to
+  open" (app, path), "Enter to switch" (window), "Enter to run" (action,
+  shell command), "Enter to copy" (calculation). No footer at all when no
+  row matches, because Enter does nothing then. The range ("1-8 of 60") shows
+  only when the list overflows. The count is not shown anywhere else.
+- **Right-hand texts** are sentence case and whole words ("App", "Open
+  window", "Run command", "Result").
+- **One name per app.** A role app's window is titled as the catalog
+  lists it (`tools/test/test-app-window-title-contract.py`), so an open
+  app's window row and its app row agree: "Notes", not "Notepad".
+- **Shadow.** None on bitmap themes. Glass themes cast the popup shadow
+  (blur 16, 4 px down, opacity 112, 44 on a light panel) from the panel's
+  own rect and radius through `RenderShadowProfile`.
+
+Contrast is WCAG 2.x in integers (`QuickInkContrast100`, a 256-entry
+sRGB table; 450 is 4.50:1), so the paint path needs no floating point.
 
 ### One executor, one line rule
 
@@ -135,6 +186,10 @@ the screen, and the next account to sign in ran it with one Enter.
 - `tests/host/test_l07_overlay_line.cpp` — the kernel wrapper lifted
   verbatim: Remote-typed / Local-Enter, Remote hover, Remote wheel, bind
   failure, recents.
+- `tests/host/test_quick_launcher_ink.cpp` — `QuickLauncherRender` lifted
+  and run against a recorder on all twelve palettes: every text reaches
+  4.5:1 on its fill, field outline and marker 3:1, an icon per row, a whole
+  hint right of the caret, one count, the shadow rule.
 - `tools/test/test-shell-first-impression-contract.py` — the readers still
   route Start and Ctrl+Esc here and still run the action on its line.
 
@@ -186,6 +241,8 @@ power section here. The dispatch handler is `DispatchMenuAction` in
   input-line mark.
 - `kernel/drivers/video/quick_launcher_index.h` — the search catalog and
   scoring both launchers share.
+- `kernel/drivers/video/quick_launcher_ink.h` — the Quick Launcher's
+  colours and the integer contrast they are chosen with.
 - `kernel/drivers/video/drive_index.{h,cpp}` — the main-drive name index
   behind the file search.
 - `kernel/drivers/video/shell_icons.{h,cpp}` — app and action glyphs.

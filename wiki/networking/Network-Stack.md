@@ -17,8 +17,8 @@ two ABI front-ends:
 - **Win32 sockets**: `userland/libs/ws2_32/` translates the Winsock
   API to `SYS_SOCK_*`
 
-The live driver adapters include e1000, PCnet, VirtIO-net, the exact audited
-RTL8125 target, USB CDC-ECM, and USB RNDIS. See
+The live driver adapters include e1000, PCnet, VirtIO-net, Realtek
+RTL8125/RTL8126, USB CDC-ECM, and USB RNDIS. See
 [Networking Drivers](../drivers/Networking-Drivers.md).
 
 ## Layered Composition
@@ -106,6 +106,34 @@ legacy unknown-prefix fallback. This matters when an inventory-only Wi-Fi NIC
 or a driver-supplied address occupies a lower slot than the static wired link.
 The forced live network smoke uses the same active-route selector, so a valid
 static boot is tested directly instead of being misreported as a DHCP failure.
+
+### DHCP over time
+
+`DhcpTick` runs from `NetHealthPoll`, once a second, for every bound interface
+(USB adapters included). It follows RFC 2131:
+
+- DISCOVER and REQUEST are repeated after about 4, 8, 16, 32 and then every 64
+  seconds, each time moved by up to one second. The transaction ID stays.
+- A REQUEST without an answer three times (28 s), or a NAK, starts over with a
+  new DISCOVER, so a host that offers an address and then stays silent does not
+  block the real server.
+- At half of the lease (T1, option 58) the client asks its server by unicast to
+  renew. At 7/8 (T2, option 59) it asks every server. Each option counts by
+  itself; when the two times do not satisfy T1 < T2 < lease, both defaults
+  apply. When the lease runs out, or
+  the server refuses the renewal, the address, gateway and DNS server are taken
+  off the interface and the search starts again.
+- Time asleep in S3 counts towards all of this: `DhcpNowTicks` is the tick count
+  plus `BoottimeOffsetNs()`. An address whose lease ran out while the machine
+  slept goes at the first poll after the resume.
+- DHCP never enters a tunnel, the unicast renewal included.
+
+`DhcpStart` (shell `dhcp renew`, the network panel) replaces a transaction older
+than 2 seconds. It does not extend the old lease: the address still goes when its
+time is up. A NIC whose link comes up starts DHCP by itself.
+
+GAP: a new link always starts with DISCOVER; the client does not first ask for
+its last address (RFC 2131 INIT-REBOOT).
 
 ## Native Socket ABI (`SYS_SOCKET_OP`)
 
@@ -209,6 +237,52 @@ and freed in `BrowserHttpClose` (`HttpClose`). Both tables and the session
 latch are protected by lockdep-registered spinlocks (`kLockClassNetHttpPool`,
 `kLockClassNetHttpCache`, `kLockClassBrowserHttpGen`) never held across
 network I/O, `on_close`, or `body_sink`.
+
+Limits against a hostile server:
+
+- **Headers.** `Content-Length`, `Transfer-Encoding`, `Location`, `Connection`,
+  `Content-Type`, `Content-Encoding` and `Content-Disposition` are critical. An
+  oversized one fails the response. When the 32-slot table is full, a late
+  framing header fails the response and any other critical header takes the slot
+  of a non-critical one. Other oversized or surplus headers are dropped and set
+  `had_truncated_header`; such a response is never cached, never refreshes a
+  cached entry, and evicts the entry it would have replaced, because the
+  dropped header may have been `Cache-Control: no-store`.
+- **Body size.** `HttpRequestSpec::stop_at_cap` returns the prefix that fits
+  (`body_truncated`) and stops reading; the connection is then closed, not
+  pooled. The browser uses it for pages (384 KiB). A file longer than that is
+  refused, never saved as a prefix.
+- **Body coding.** `net/http_content.cpp` decodes gzip and deflate and checks the
+  CRC-32 / ISIZE or Adler-32. A page that stays encoded (`br`, `zstd`, damaged,
+  cut off, over the cap) is neither rendered nor saved.
+- **Time.** `apps/browser/fetch_guard.h` gives each fetch one deadline that covers
+  DNS, redirects, handshakes and body: 60 s for a navigation, 20 s for an image
+  or favicon, 180 s for an assistant request. 30 s without a byte ends a fetch
+  earlier, except an assistant request that has been sent: its server may be silent for
+  the whole 180 s (`TlsSocketSetIdleLimit`). Socket reads wake every 250 ms
+  (`net/stream_poll.h`) and ask the guard, so Stop and logout also end a fetch
+  that is waiting for data. The TLS layer asks through
+  `TlsSocketSetInterruptCheck`. `SocketRecvStream` honours the receive timeout on
+  a loopback pair too: with a timeout it polls the pipe once per tick, without
+  one it parks. Two waits do not ask the guard. A TCP connect in progress ends at
+  its own 10 s limit. A send blocks only while its buffer is full (32 KiB for
+  TCP, 4 KiB for a loopback pair); a request head is at most 4 KiB.
+- **URLs.** The browser holds URLs of up to 255 characters. A longer one is
+  refused, never cut, because a cut URL asks for something else and a cut host is
+  compared as another site. `ResolveUrl` reports `TooLong` and gives no URL: a
+  clicked link shows "Link not opened: URL too long" in a toast and the page
+  stays, and an image is not loaded. `StartFetch`, the address bar, searches,
+  favicon links and redirects refuse in the same way. A host has at most 127
+  characters: a redirect to a longer one is refused too, and a relative link on a
+  page whose own address does not parse gives no URL. A click on a link into the
+  same page (`#section`) does nothing yet.
+- **Assistant replies.** `AssistantHttpReplyEnd` says when a reply is whole: all of
+  `Content-Length`, the last chunk, or, with neither, an orderly close. A reply that
+  was reset, cut off or longer than its 5 KiB buffer is dropped, and the on-device
+  assistant answers instead.
+- **Stack.** `HttpResult` is 37 KiB. Reset one with `HttpResultReset`; never
+  assign `HttpResult{}`. `kernel/CMakeLists.txt` refuses frames over 16 KiB in
+  the files of the fetch call chain.
 
 ## Cookie Jar
 
@@ -358,9 +432,11 @@ See [Shell Commands](../reference/Shell-Commands.md) for the full list.
   no longer get an answer reads back `superseded = true` so its caller stops
   waiting at once. Parallel lookups and the answer cache are described under
   [DNS lookups and cache](#dns-lookups-and-cache-netstackcpp-netdns_cachecpp).
-  Every caller, including the browser's `ResolveHost` (which re-issues a
-  superseded query at most 3 times inside its 5 s budget), uses the receipt
-  API; the receipt-less `NetDnsQueryA(iface, ip, name)` / `NetDnsResultRead()`
+  Every caller uses the receipt API. The browser's `ResolveHost` and the
+  revocation fetcher share `net/dns_retry.h`: a superseded lookup is asked for
+  again after 150 ms, at most four times, unless the resolver said that the
+  name does not exist; the browser re-sends a silent query twice (1.2 s apart),
+  then waits 5 s. The receipt-less `NetDnsQueryA(iface, ip, name)` / `NetDnsResultRead()`
   pair (which returned whichever query was latest, even another PID's) no
   longer exists, and the contract test fails if one is reintroduced.
   (Security audit ML-03, CWE-290.)
@@ -371,9 +447,10 @@ See [Shell Commands](../reference/Shell-Commands.md) for the full list.
   same fail-closed exact-result contract as DNS.
 - **DHCP** accepts replies only on UDP 67→68 with Ethernet BOOTP type/length,
   the exact bound client MAC, transaction ID, interface generation, and a
-  nonzero option-54 server identifier. This v0 client implements SELECTING:
-  ACK is accepted only after REQUEST and must repeat the chosen OFFER's server
-  identifier and `yiaddr`; an unsolicited or cross-offer ACK is dropped.
+  nonzero option-54 server identifier. An ACK is accepted only after REQUEST and
+  must repeat the chosen OFFER's server identifier and `yiaddr`; an unsolicited
+  or cross-offer ACK is dropped. A NAK counts only from the server that was
+  asked, or from any server while rebinding.
 
 ## Operator Surface
 
@@ -645,8 +722,9 @@ records in the message are ignored. The TTL is the shortest of the chain, clampe
 is not cached; "no such name" lasts 5 s. mDNS, DoH and DoQ answers are never cached, and the cache
 is consulted only after the policy chose plain DNS, so it cannot answer around strict DoH.
 
-It is emptied by a DHCP lease, an interface unbind, any `resolver` policy change, a change of login
-session (checked at the next lookup), and `resolver flush`. A query on the wire at that moment still
+It is emptied by a new DHCP lease, a leased address that is dropped, an interface unbind, any
+`resolver` policy change, a change of login session (checked at the next lookup), and `resolver
+flush`. A renewed lease keeps it while address, router and DNS server stay the same. A query on the wire at that moment still
 reaches its caller but is not cached. `resolver cache` lists the names; both commands need the admin
 role, because the names tell which sites other users visited. Processes share the cache, so a
 process with network access can tell by timing that a name was looked up recently, not by whom.

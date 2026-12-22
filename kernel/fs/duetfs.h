@@ -42,6 +42,11 @@ Device MakeBlockHandleDevice(u32 block_handle);
 /// `block_handle` detaches / changes generation.
 Device MakeBlockHandleDeviceForGeneration(u32 block_handle, u32 expected_generation);
 
+/// How many block writes went out through the Devices built above, on any
+/// volume. A reader that samples it before it walks a volume knows, while the
+/// count stands still, that the walk still describes the volume.
+u64 DeviceWriteCount();
+
 /// Fast header check on raw block 0 bytes before invoking the full Rust
 /// superblock/layout/CRC validator. Verifies little-endian magic `"DuetFS01"`
 /// at offset 0 and version == `kVersion` at offset 8.

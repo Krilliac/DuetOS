@@ -14,7 +14,7 @@
  *   2. The owning GPU (`drivers/gpu/gpu.h`): vendor, family tag,
  *      tier classification, MMIO BAR, architecture decode.
  *   3. The present backend (firmware passthrough, Bochs VBE,
- *      virtio-gpu): which one is driving the framebuffer right
+ *      virtio-gpu, SVGA II): which one is driving the framebuffer right
  *      now, and is its scanout backing live.
  *
  * Used by the `gfx` shell command, the future Vulkan ICD's
@@ -41,6 +41,7 @@ enum class PresentBackend : u8
     Direct = 1,    // firmware framebuffer / Bochs VBE — write-and-it-shows
     VirtioGpu = 2, // virtio-gpu present hook (transfer + flush)
     Unknown = 3,   // hook is set but doesn't match a known backend
+    Svga2 = 4,     // VMware SVGA II present hook (update rectangles in its command FIFO)
 };
 
 struct DisplayInfo

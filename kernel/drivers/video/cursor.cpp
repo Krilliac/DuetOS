@@ -300,8 +300,8 @@ u32 ClampMove(u32 value, i32 delta, u32 max)
 // helper that fell back to g_desktop_rgb on OOR coordinates. The
 // chrome-tactility work consolidated the API: the canonical external-
 // linkage definition is now in framebuffer.cpp (returns 0 on OOR /
-// unavailable). cursor.cpp's call sites resolve to the external one
-// via the framebuffer.h decl; the fallback colour difference is
+// unavailable). SaveAt uses its compose-aware sibling,
+// FramebufferReadComposePixel; the fallback colour difference is
 // invisible because RestoreAt for OOR coords no-ops in
 // FramebufferPutPixel anyway.
 
@@ -330,7 +330,9 @@ void InvalidateIfDirectWrite(u32 x, u32 y)
 // Save every pixel the cursor sprite covers so a later RestoreAt
 // can put them back exactly — even if a widget painted under the
 // cursor between move events. Only samples pixels the mask will
-// actually overwrite; fully-transparent pixels are skipped.
+// actually overwrite; fully-transparent pixels are skipped. During a
+// compose the pixels come from the frame being composed, else from the
+// live surface.
 void SaveAt(u32 x, u32 y)
 {
     for (u32 yi = 0; yi < kCursorHeight; ++yi)
@@ -341,7 +343,7 @@ void SaveAt(u32 x, u32 y)
             {
                 continue;
             }
-            g_backing[yi][xi] = FramebufferReadPixel(x + xi, y + yi);
+            g_backing[yi][xi] = FramebufferReadComposePixel(x + xi, y + yi);
         }
     }
     g_backing_valid = true;
@@ -407,6 +409,15 @@ void DrawAt(u32 x, u32 y)
     InvalidateIfDirectWrite(x, y);
 }
 
+// An adapter with a present hook (virtio-gpu, SVGA II) shows only what it
+// was told about, and a sprite drawn between composes is in no frame's
+// damage. Tell it once the sprite is complete, so the host never shows a
+// restored background with the pointer missing.
+void PresentSpriteAt(u32 x, u32 y)
+{
+    FramebufferPresentRect(x, y, kCursorWidth, kCursorHeight);
+}
+
 } // namespace
 
 void CursorInit(u32 desktop_rgb)
@@ -453,11 +464,26 @@ void CursorMove(i32 dx, i32 dy)
     {
         return;
     }
+    const u32 old_x = g_x;
+    const u32 old_y = g_y;
     RestoreAt(g_x, g_y);
     g_x = new_x;
     g_y = new_y;
     SaveAt(g_x, g_y);
     DrawAt(g_x, g_y);
+
+    // Usually the two sprite areas overlap: one rectangle is one command.
+    // After a jump, the area between them has not changed.
+    const u32 dist_x = (new_x > old_x) ? new_x - old_x : old_x - new_x;
+    const u32 dist_y = (new_y > old_y) ? new_y - old_y : old_y - new_y;
+    if (dist_x < kCursorWidth && dist_y < kCursorHeight)
+    {
+        FramebufferPresentRect((new_x < old_x) ? new_x : old_x, (new_y < old_y) ? new_y : old_y, kCursorWidth + dist_x,
+                               kCursorHeight + dist_y);
+        return;
+    }
+    PresentSpriteAt(new_x, new_y);
+    PresentSpriteAt(old_x, old_y);
 }
 
 void CursorPosition(u32* x_out, u32* y_out)
@@ -500,6 +526,7 @@ void CursorShow()
     }
     SaveAt(g_x, g_y);
     DrawAt(g_x, g_y);
+    PresentSpriteAt(g_x, g_y);
     g_ready = true;
 }
 
@@ -523,12 +550,12 @@ void CursorOverlayInCompose()
     // + content diff carry it, and the cursor visibly relocates
     // atomically with the rest of the frame.
     //
-    // No SaveAt here — backing remains owned by MouseReader's
-    // CursorMove. The cursor sprite is composed; the backing
-    // tracks what's UNDER the cursor on live FB. Both are correct
-    // because the invalidation-driven force-blit puts wallpaper
-    // (not cursor) at the cursor's PRIOR rect into live FB before this
-    // overlay's blit lands the cursor sprite at the new position.
+    // The backing is taken again from this frame: the blit replaces what is
+    // under the cursor, and the next CursorMove would otherwise put pixels of
+    // the previous frame back on live FB until something else composes. It is
+    // read from the shadow, which has no cursor in it yet; v2-v4 read live FB
+    // here and saved the sprite itself. Motion and composes both hold the
+    // compositor lock, so the two never interleave.
     if (!g_ready)
     {
         return;
@@ -537,6 +564,7 @@ void CursorOverlayInCompose()
     {
         return;
     }
+    SaveAt(g_x, g_y);
     DrawAt(g_x, g_y);
 }
 
@@ -555,6 +583,7 @@ void CursorSetColours(u32 outline_rgb, u32 fill_rgb)
     if (g_ready)
     {
         DrawAt(g_x, g_y);
+        PresentSpriteAt(g_x, g_y);
     }
 }
 
@@ -616,6 +645,7 @@ void CursorSetShape(CursorShape s)
     {
         SaveAt(g_x, g_y);
         DrawAt(g_x, g_y);
+        PresentSpriteAt(g_x, g_y);
     }
 }
 
@@ -783,6 +813,7 @@ void CursorSetShapeCustom(u32 custom_id)
     {
         SaveAt(g_x, g_y);
         DrawAt(g_x, g_y);
+        PresentSpriteAt(g_x, g_y);
     }
 }
 

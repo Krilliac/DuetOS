@@ -314,7 +314,8 @@ boundary stays safe:
   transaction's CRCs or frees, so `Fs::meta_stale` is set and every later
   metadata write (node writes, commits, block allocation and frees, data
   block writes, `sync`) refuses with `kStatusIo` until the next mount.
-  Each FFI call opens a fresh `Fs`, so this lasts one call.
+  A state with `meta_stale` set is never kept between calls, so this lasts
+  one call: the next one mounts from the device.
 - **A pending committed transaction blocks new ones.** `journal::apply`
   reads the descriptor first and refuses (`kStatusIo`) while a COMMITTED
   transaction is still pending (an earlier apply failed after its commit
@@ -401,7 +402,7 @@ side reads `src/ffi.rs`.
 | `duetfs_mkfs(dev)` | Format the device. Wipes superblock + bitmap + node table; creates the root dir. |
 | `duetfs_lookup(dev, path, path_max, out)` | Resolve a path; fill `LookupResult{kind, node_id, size_bytes, child_count, mode}` (20 bytes; `mode` is `Node::mode()`, 0 on a miss). |
 | `duetfs_read_file(dev, node_id, off, dst, dst_max, out_copied)` | Copy file bytes into `dst`. |
-| `duetfs_readdir(dev, dir_node_id, start_index, out, out_max, out_count)` | Page a directory's children into `DirEntry[]{node_id, kind, size_bytes, name_len, name}`. Advance `start_index` by `out_count` until it returns 0. |
+| `duetfs_readdir(dev, dir_node_id, start_index, out, out_max, out_count)` | Page a directory's children into `DirEntry[]{node_id, kind, size_bytes, name_len, name}`. Advance `start_index` by `out_count` until it returns 0. Two equal names make the directory corrupt; the check (`count_duplicate_dirent_names`) reads each block at most `NAME_MAX / 8` more times, also when many names share a CRC32. |
 | `duetfs_write_at(dev, node_id, off, src, src_max, out_written)` | Write bytes; auto-grow file if needed. |
 | `duetfs_write_at_no_hole(dev, node_id, off, src, src_max, out_written)` | Like `duetfs_write_at`, but checks `off <= node.size_bytes` under the same metadata lock hold and returns `kStatusInvalid` without modifying the file if `off` lies past live EOF (Win32 `SYS_FILE_WRITE_AT` positional write). |
 | `duetfs_write_in_place(dev, node_id, off, src, src_max, out_written)` | Like `duetfs_write_at`, but never extends past live `node.size_bytes` (`*out_written` reports the short count, 0 at/after EOF), checked under the same metadata lock hold (Linux page-cache writeback). |
@@ -444,7 +445,8 @@ and verifies everything.
   data blocks (directories, mostly), written through. Every use of a block
   still checks its CRC. At most about 200 KiB of kernel heap.
 - A call takes the state out of the slot and returns it only after a clean
-  finish. A device error, a failed transaction, a read-only mount that
+  finish. A device error, a block that fails its CRC (it may have been
+  damaged on the way in only), a failed transaction, a read-only mount that
   needed the journal overlay, or an early return loses it, and the next
   call mounts normally.
 - Format, fsck, the snapshot calls and the raw journal and block calls

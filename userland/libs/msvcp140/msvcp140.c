@@ -28,6 +28,7 @@ typedef unsigned long long size_t;
         __builtin_unreachable();                                                                                       \
     } while (0)
 
+#include "../common/duet_process_exit.h"
 #include "msvcp140_internal.h"
 
 /* ------------------------------------------------------------------
@@ -151,8 +152,7 @@ static unsigned int msvcp_current_tid(void)
 
 __declspec(dllexport) NORETURN void msvcp_terminate(void)
 {
-    __asm__ volatile("int $0x80" : : "a"((long long)0) /* SYS_EXIT */, "D"((long long)3));
-    DUET_USER_TRAP_UNREACHABLE();
+    duet_process_fatal_exit(3);
 }
 
 __declspec(dllexport) long long msvcp_return_zero(void)

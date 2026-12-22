@@ -1,6 +1,7 @@
 #include "drivers/video/notify.h"
 
 #include "arch/x86_64/serial.h"
+#include "arch/x86_64/timer.h"
 #include "drivers/video/app_widgets/app_label.h"
 #include "drivers/video/app_widgets/app_panel.h"
 #include "drivers/video/app_widgets/widget_group.h"
@@ -22,11 +23,15 @@ struct ToastState
 {
     char text[kNotifyMaxText + 1];
     u32 len;
-    u32 ttl;
+    u32 ttl; // requested lifetime in seconds; 0 = no toast
     NotifyKind kind;
+    u64 expire_tick; // arch::TimerTicks() at which the toast ends
 };
 
 constinit ToastState g_toast = {};
+
+// The last compose left a toast in the frame.
+constinit bool g_toast_painted = false;
 
 // History ring. Front-loaded: index 0 is the most recent
 // displayed toast, index `count - 1` is the oldest. Pushed on
@@ -132,7 +137,7 @@ u32 StrLenCapped(const char* s, u32 cap)
 // there is no NotifyMouseInput and no AppButton.
 //
 // Carve-outs: none. The full toast chrome composes through the
-// WidgetGroup — the per-frame ttl decrement + headless-fb early
+// WidgetGroup — the expiry check + headless-fb early
 // exit stay in NotifyRedraw since they are state mechanics, not
 // paint.
 
@@ -300,6 +305,7 @@ void NotifyShowKindFor(const char* text, NotifyKind kind, u32 ttl_ticks)
     g_toast.text[n] = '\0';
     g_toast.len = n;
     g_toast.ttl = ttl_ticks;
+    g_toast.expire_tick = arch::TimerTicks() + static_cast<u64>(ttl_ticks) * arch::kTickFrequencyHz;
     g_toast.kind = kind;
     const bool pushed = HistoryPush(g_toast.text, n, kind);
     // UI sound cue — gated on `pushed` so a service that keeps
@@ -388,22 +394,34 @@ void NotifyScrubAll()
 
 bool NotifyIsActive()
 {
-    return g_toast.ttl > 0 && g_toast.len > 0;
+    return g_toast.ttl > 0 && g_toast.len > 0 && arch::TimerTicks() < g_toast.expire_tick;
+}
+
+bool NotifyNeedsCompose()
+{
+    return g_toast_painted || NotifyIsActive();
 }
 
 void NotifyRedraw()
 {
+    g_toast_painted = false;
     if (g_toast.ttl == 0 || g_toast.len == 0)
     {
+        return;
+    }
+    if (!NotifyIsActive())
+    {
+        // Expired since the last compose. The lifetime is a tick deadline: a
+        // drag composes a hundred times a second, an idle desktop hardly ever.
+        g_toast.ttl = 0;
+        g_toast.len = 0;
+        g_toast.text[0] = '\0';
+        FramebufferDropSnapshot();
         return;
     }
     const auto fb = FramebufferGet();
     if (fb.width == 0 || fb.height == 0)
     {
-        // Decrement the TTL anyway so a head-less compose still
-        // ages the toast — matches the user expectation that "3
-        // seconds" is wall-clock, not paint count.
-        --g_toast.ttl;
         return;
     }
 
@@ -419,7 +437,6 @@ void NotifyRedraw()
         const NotifyToastLayout layout = ComputeNotifyToastLayout(fb.width, fb.height, tb_h, text_w, text_h, true);
         if (!layout.valid)
         {
-            --g_toast.ttl;
             return;
         }
 
@@ -458,6 +475,7 @@ void NotifyRedraw()
         BindNotifyOnce();
         RebindNotifyBounds(layout.box_x, layout.box_y, layout.box_w, layout.box_h, layout.text_x, layout.text_y,
                            layout.text_w, layout.text_h, pal.surface_rgb, pal.border_rgb, pal.ink_rgb);
+        g_toast_painted = true;
     }
     else
     {
@@ -469,7 +487,6 @@ void NotifyRedraw()
         const u32 margin = 8;
         if (box_w + margin > fb.width)
         {
-            --g_toast.ttl;
             return;
         }
         const u32 box_x = fb.width - box_w - margin;
@@ -495,14 +512,7 @@ void NotifyRedraw()
 
         Compose compose_ctx{};
         g_notify.PaintAll(compose_ctx);
-    }
-
-    --g_toast.ttl;
-    if (g_toast.ttl == 0)
-    {
-        g_toast.len = 0;
-        g_toast.text[0] = '\0';
-        FramebufferDropSnapshot();
+        g_toast_painted = true;
     }
 }
 

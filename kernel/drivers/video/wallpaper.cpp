@@ -78,11 +78,10 @@ u32 AmbientStrokeRgb(u32 bg, u32 amount)
 // the max curve deviation vs the true cosine is ~1.5 %, invisible at the
 // 8 % alpha amplitude this drives.
 //
-// The arcs themselves do not move. They used to rock by ±5 degrees, but
-// the wallpaper only ticks every couple of seconds (boot_tasks.cpp), so the
-// motion showed as a jump of about two degrees, 11 px at the outer ring,
-// each time. A rotation that reads as motion needs 10 or more steps a
-// second, which needs a compose that repaints only the arcs' region. Until
+// The arcs themselves do not move. They used to rock by ±5 degrees at one
+// step every couple of seconds, which showed as a jump of about two degrees,
+// 11 px at the outer ring, each time. A rotation that reads as motion on the
+// Aurora backdrop needs a compose that repaints only the arcs' region. Until
 // one exists they are drawn at a fixed angle.
 // -----------------------------------------------------------------------
 
@@ -101,16 +100,13 @@ static MotionState g_motion = {0, 0, 0, 0.0};
 // under the compositor lock.
 static bool g_aurora_backdrop_painted = false;
 
-// Motion cadences — tuned for the observed VBox compose rate (~4 Hz
-// effective, since each DesktopCompose ~25-30 ms on VBox and the
-// WinTimerTickerTask sub-divider only fires WallpaperTick every Nth
-// 10 ms iteration). Per-frame deltas must be visible at the actual
-// frame rate, not the nominal one: previous rates were tuned for an
-// optimistic 14 Hz target and looked like a slideshow when the system
-// only delivered 4-5 Hz.
+// Motion periods. The phases come from the clock, so the speed does not
+// depend on the frame rate. WallpaperTick runs at 25 FPS from the win-timer
+// thread, and only with `motion=on` (ThemeMotionRequested): the wallpaper is
+// still by default. The boot splash also ticks it once per boot stage.
 constexpr u64 kPulsePeriodMs = 6000;   // 6 s breath (slightly snappier)
 constexpr double kPulsePeak = 0.20;    // alpha boost at peak (~2.5× the original)
-constexpr i32 kTopoDriftPxPerSec = 15; // 15 px/s — ~4 px per 4-Hz frame, clearly visible
+constexpr i32 kTopoDriftPxPerSec = 15; // 15 px/s — under a pixel per frame at 25 FPS
 
 // Smoothstep breath [0..peak..0] over period_ms.
 // Kernel approximation of the sine breath in the hosted test — no
@@ -718,9 +714,8 @@ bool WallpaperTick()
         }
     }
 
-    // Clock-minute roll check: runs at every tick (one every two seconds
-    // from the UI ticker); the comparison is a single integer divide +
-    // compare.
+    // Clock-minute roll check: runs at every tick; the comparison is a
+    // single integer divide + compare.
     // Fires at most once per minute: calls LoginRefreshClock which is a
     // no-op when the login gate is inactive or in TTY mode.
     // NOTE: t_ms is elapsed since base_ms, not wall-clock minutes —

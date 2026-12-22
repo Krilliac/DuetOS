@@ -206,6 +206,12 @@ inline std::atomic<u64>& LogLines()
     static std::atomic<u64> n{0};
     return n;
 }
+
+inline std::atomic<u64>& ProbeFires()
+{
+    static std::atomic<u64> n{0};
+    return n;
+}
 } // namespace mm_world
 
 #define EXPECT_PANIC(expr)                                                                                             \
@@ -291,7 +297,10 @@ void DbgEmit(DbgChannel, const char*, const char*) {}
 
 namespace duetos::debug
 {
-void ProbeFire(ProbeId, u64, u64) {}
+void ProbeFire(ProbeId, u64, u64)
+{
+    ++mm_world::ProbeFires();
+}
 } // namespace duetos::debug
 
 namespace duetos::diag

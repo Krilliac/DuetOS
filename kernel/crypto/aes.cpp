@@ -14,9 +14,9 @@
  * S-box would leak key-dependent cache lines to any local observer
  * with a cycle counter.
  *
- * GAP: no AES-NI path — the kernel builds with -mno-sse and has no
- * kernel-mode SIMD save/restore section to borrow XMM state in; revisit
- * when that facility exists (it would give both speed and constant time).
+ * GAP: no AES-NI path. It would give both speed and constant time; add it
+ * as assembly rows that run inside a KernelSimdSection (arch/x86_64/fpu.h)
+ * and keep this code for the contexts where a section is refused.
  */
 
 namespace duetos::crypto

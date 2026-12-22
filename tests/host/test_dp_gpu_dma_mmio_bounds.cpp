@@ -64,6 +64,7 @@ struct DmaEntry
 std::vector<DmaEntry> g_dma_log;
 u64 g_next_phys = 0x10000000ULL;
 
+constexpr u64 kIntelBarBytes = 4u * 1024u * 1024u;
 u8* g_intel_bar = nullptr;
 bool g_intel_stall_head = false;
 u64 g_fake_ns = 1000ULL;
@@ -74,6 +75,7 @@ u64 g_amd_bar5_phys = 0xE0000000ULL;
 u64 g_amd_bar5_size = 0u;
 std::vector<u8> g_mock_ucode_blob;
 bool g_serve_mock_ucode = false;
+bool g_serve_mock_rlc = false;
 
 void StoreLe16(u8* p, u16 v)
 {
@@ -116,6 +118,87 @@ std::vector<u8> BuildValidAmdGfxV1Ucode()
     return b;
 }
 
+// A CP that follows the ring the way the hardware registers describe it. The
+// offsets are literals from Linux v6.12 gc_9_0_offset.h (seg0 = 0x2000), not the
+// driver's constants. It executes PACKET3(WRITE_DATA) and publishes RPTR.
+u8* g_amd_cp_bar = nullptr;
+
+u8* DmaBytesAt(u64 phys)
+{
+    for (const DmaEntry& e : g_dma_log)
+    {
+        if (!e.freed && phys >= e.phys && phys - e.phys < e.bytes)
+            return static_cast<u8*>(e.virt) + (phys - e.phys);
+    }
+    return nullptr;
+}
+
+void RunFakeCp(u8* bar)
+{
+    const u64 ring_phys =
+        (static_cast<u64>(LoadLe32(bar + 0xC100u)) << 8u) | (static_cast<u64>(LoadLe32(bar + 0xC2C4u) & 0xFFu) << 40u);
+    const u8* ring = DmaBytesAt(ring_phys);
+    const u32 wptr = LoadLe32(bar + 0xC150u);
+    u32 rptr = LoadLe32(bar + 0x8700u);
+    if (ring == nullptr)
+        return;
+    while (rptr != wptr)
+    {
+        const u32 header = LoadLe32(ring + rptr * 4u);
+        const u32 total = ((header >> 16u) & 0x3FFFu) + 2u;
+        if ((header >> 30u) != 3u || rptr + total > 1024u)
+            return; // not a packet this model knows: hang, as a CP would
+        if (((header >> 8u) & 0xFFu) == 0x37u)
+        {
+            const u64 dst = static_cast<u64>(LoadLe32(ring + (rptr + 2u) * 4u)) |
+                            (static_cast<u64>(LoadLe32(ring + (rptr + 3u) * 4u)) << 32u);
+            u8* target = DmaBytesAt(dst);
+            if (target != nullptr)
+                StoreLe32(target, LoadLe32(ring + (rptr + 4u) * 4u));
+        }
+        rptr = (rptr + total) % 1024u;
+    }
+    StoreLe32(bar + 0x8700u, rptr);
+}
+
+// Dword at a GGTT address: the page table fills the upper half of BAR0.
+u32* IntelGpuDword(u64 ggtt)
+{
+    const u64 pte_offset = kIntelBarBytes / 2u + (ggtt >> 12u) * 8u;
+    if (pte_offset + 8u > kIntelBarBytes)
+        return nullptr;
+    const u64 pte =
+        LoadLe32(g_intel_bar + pte_offset) | (static_cast<u64>(LoadLe32(g_intel_bar + pte_offset + 4u)) << 32u);
+    if ((pte & 1u) == 0u)
+        return nullptr;
+    return reinterpret_cast<u32*>(DmaBytesAt((pte & 0x00003FFFFFFFF000ull) | (ggtt & 0xFFFu)));
+}
+
+// Bringup keeps the ring only when a store and a 2D fill land, so the fake
+// executes those two (the fill's one row) and steps over everything else.
+void RunFakeIntelRing()
+{
+    using namespace duetos::drivers::gpu::intel;
+    u32 dw = LoadLe32(g_intel_bar + kIntelRcsHead) / 4u;
+    const u32 tail = LoadLe32(g_intel_bar + kIntelRcsTail);
+    const u32* ring = IntelGpuDword(LoadLe32(g_intel_bar + kIntelRcsStart));
+    while (ring != nullptr && dw < tail / 4u)
+    {
+        const u32* c = ring + dw;
+        const u32 op = (c[0] >> 23u) & 0x3Fu;
+        const bool is_2d = (c[0] >> 29u) == 2u;
+        if (is_2d || op == 0x20u)
+        {
+            const u32 at = is_2d ? 4u : 1u; // first address dword
+            u32* dst = IntelGpuDword(c[at] | (static_cast<u64>(c[at + 1u]) << 32u));
+            for (u32 x = 0u; dst != nullptr && x < (is_2d ? c[3] & 0xFFFFu : 1u); ++x)
+                dst[x] = is_2d ? c[7] : c[3];
+        }
+        dw += is_2d ? (c[0] & 0xFFu) + 2u : (op < 0x10u ? 1u : (c[0] & 0x3Fu) + 2u);
+    }
+    StoreLe32(g_intel_bar + kIntelRcsHead, tail);
+}
+
 void ResetDmaLog()
 {
     for (DmaEntry& e : g_dma_log)
@@ -156,6 +239,14 @@ Result<FwBlob> FwLoad(const FwLoadRequest& req)
         return Err{ErrorCode::NotFound};
     if (std::strcmp(req.basename, "gfx_pfp.bin") == 0 || std::strcmp(req.basename, "gfx_ce.bin") == 0 ||
         std::strcmp(req.basename, "gfx_me.bin") == 0)
+    {
+        FwBlob blob{};
+        blob.data = g_mock_ucode_blob.data();
+        blob.size = static_cast<u32>(g_mock_ucode_blob.size());
+        blob.verified = true;
+        return blob;
+    }
+    if (g_serve_mock_rlc && std::strcmp(req.basename, "gfx_rlc.bin") == 0)
     {
         FwBlob blob{};
         blob.data = g_mock_ucode_blob.data();
@@ -226,12 +317,11 @@ namespace duetos::time
 
 u64 MonotonicNs()
 {
+    if (g_amd_cp_bar != nullptr)
+        RunFakeCp(g_amd_cp_bar);
     using namespace duetos::drivers::gpu::intel;
     if (g_intel_bar != nullptr && !g_intel_stall_head)
-    {
-        const u32 tail = LoadLe32(g_intel_bar + kIntelRcsTail);
-        StoreLe32(g_intel_bar + kIntelRcsHead, tail);
-    }
+        RunFakeIntelRing();
     g_fake_ns += g_ns_step;
     return g_fake_ns;
 }
@@ -318,6 +408,7 @@ bool ForcewakeGetForRing(const GpuInfo&)
 {
     return true;
 }
+void ForcewakePutForRing(const GpuInfo&) {}
 void IntelRingUnstop(const GpuInfo&) {}
 ::duetos::core::Result<void> IntelGscFwParse(const u8*, u32, IntelGscFwParsed*)
 {
@@ -396,7 +487,7 @@ void TestIntelProbeTimeoutQuarantine()
     ResetDmaLog();
     intel::ResetStateForTest();
     GgttResetForTest();
-    std::vector<u8> bar0_4m(4u * 1024u * 1024u, 0u);
+    std::vector<u8> bar0_4m(kIntelBarBytes, 0u);
     g_intel_bar = bar0_4m.data();
     g_intel_stall_head = true;
     g_ns_step = 60ULL * 1000ULL * 1000ULL;
@@ -463,6 +554,9 @@ void TestIntelProbeTimeoutQuarantine()
 
     const auto br2 = intel::Bringup(g);
     EXPECT_TRUE(br2.has_value());
+    // This GPU reaches TAIL without running anything: the batch probe of the
+    // bring-up never saw its cookie, so its page is not given back either.
+    EXPECT_EQ(intel::QuarantinedDmaCountForTest(), 1u);
     g_intel_stall_head = true;
     g_ns_step = 60ULL * 1000ULL * 1000ULL;
 
@@ -475,7 +569,7 @@ void TestIntelProbeTimeoutQuarantine()
     if (!blt_surf_dma.freed && blt_surf_dma.virt != nullptr)
         static_cast<volatile u32*>(blt_surf_dma.virt)[0] = 0x55AA55AAu;
     EXPECT_FALSE(intel::IsBroughtUp());
-    EXPECT_EQ(intel::QuarantinedDmaCountForTest(), 1u);
+    EXPECT_EQ(intel::QuarantinedDmaCountForTest(), 2u);
 
     g_intel_bar = nullptr;
     g_intel_stall_head = false;
@@ -496,7 +590,7 @@ void TestAmdProbeTimeoutQuarantine()
     g_mock_ucode_blob = BuildValidAmdGfxV1Ucode();
     g_serve_mock_ucode = true;
 
-    // 512 KiB BAR5 covers all CP/RLC microcode registers (up to 0x5C0F4).
+    // 512 KiB BAR5 covers all CP/RLC microcode registers (up to 0x3E0F4).
     std::vector<u8> bar5(512u * 1024u, 0u);
     StoreLe32(bar5.data() + kAmdRegGrbmStatus, 0x40000000u); // idle, live
     g_amd_bar5 = bar5.data();
@@ -505,8 +599,8 @@ void TestAmdProbeTimeoutQuarantine()
 
     GpuInfo g{};
     g.vendor_id = kVendorAmd;
-    g.device_id = 0x73BFu; // Navi21 GFX10.3 (legacy CP eligible)
-    g.family = "gfx10.3-navi21";
+    g.device_id = 0x687Fu; // Vega 10, GFX9: the one generation with a direct upload
+    g.family = "gfx9-vega";
     g.bus = 1u;
     g.device = 0u;
     g.function = 0u;
@@ -608,7 +702,7 @@ void TestAmdSmallBar5Bounds()
     g_mock_ucode_blob = BuildValidAmdGfxV1Ucode();
     g_serve_mock_ucode = true;
 
-    // 4096-byte BAR5: smaller than kAmdRegCpMeCntl (0x86D8) and kAmdRegCpPfpUcodeAddr (0x5C050).
+    // 4096-byte BAR5: smaller than kAmdRegCpMeCntl (0x86D8) and kAmdRegCpPfpUcodeAddr (0x3E050).
     std::vector<u8> small_bar5(4096u, 0u);
     g_amd_bar5 = small_bar5.data();
     g_amd_bar5_size = static_cast<u64>(small_bar5.size());
@@ -645,6 +739,147 @@ void TestAmdSmallBar5Bounds()
     ResetDmaLog();
 }
 
+// Literal BAR5 byte offsets, (segment base + dword) * 4 with GC seg0 = 0x2000 and
+// seg1 = 0xA000 (Linux v6.12 gc_9_0_offset.h, vega10_ip_offset.h). Deliberately
+// not the driver's constants: a fake that uses those agrees with any mistake.
+constexpr usize kHwCpMeCntl = 0x86D8u;
+constexpr usize kHwRlcCntl = 0x3B000u;
+constexpr usize kHwPfpData = 0x3E054u;
+constexpr usize kHwMeData = 0x3E05Cu;
+constexpr usize kHwCeData = 0x3E064u;
+constexpr usize kHwRlcGpmData = 0x3E0F4u;
+constexpr u8 kBarPattern = 0xA5u;
+constexpr u32 kBarPattern32 = 0xA5A5A5A5u;
+constexpr u32 kLastUcodeDword = 0xDDEEFF00u;
+
+usize CountChangedBytes(const std::vector<u8>& bar, usize first, usize end)
+{
+    usize changed = 0u;
+    for (usize i = first; i < end; ++i)
+        changed += (bar[i] != kBarPattern) ? 1u : 0u;
+    return changed;
+}
+
+// Without the firmware files, the loader must not write a single register: the
+// CP stays as the platform firmware left it, and so does the RLC.
+void TestAmdUcodeMissingWritesNothing()
+{
+    using namespace duetos::drivers::gpu::amd;
+
+    g_serve_mock_ucode = false;
+    std::vector<u8> bar(512u * 1024u, kBarPattern);
+    const auto res = AmdCpLoadMicrocode(bar.data(), bar.size());
+    EXPECT_FALSE(res.has_value());
+    EXPECT_EQ(res.error(), duetos::core::ErrorCode::NotFound);
+    EXPECT_EQ(CountChangedBytes(bar, 0u, bar.size()), 0u);
+}
+
+// The images land in the GC block, not in the UMC / CLK ranges above it.
+void TestAmdUcodeLandsInGcBlock()
+{
+    using namespace duetos::drivers::gpu::amd;
+
+    g_mock_ucode_blob = BuildValidAmdGfxV1Ucode();
+    g_serve_mock_ucode = true;
+    g_serve_mock_rlc = true;
+    std::vector<u8> bar(512u * 1024u, kBarPattern);
+    EXPECT_TRUE(AmdCpLoadMicrocode(bar.data(), bar.size()).has_value());
+    EXPECT_EQ(LoadLe32(bar.data() + kHwPfpData), kLastUcodeDword);
+    EXPECT_EQ(LoadLe32(bar.data() + kHwCeData), kLastUcodeDword);
+    EXPECT_EQ(LoadLe32(bar.data() + kHwMeData), kLastUcodeDword);
+    EXPECT_EQ(LoadLe32(bar.data() + kHwRlcGpmData), kLastUcodeDword);
+    EXPECT_EQ(LoadLe32(bar.data() + kHwCpMeCntl), 0u);
+    EXPECT_EQ(LoadLe32(bar.data() + kHwRlcCntl), kBarPattern32 | 1u);
+    // Everything from the UMC segment (dword 0x14000) up keeps its contents.
+    EXPECT_EQ(CountChangedBytes(bar, 0x14000u * 4u, bar.size()), 0u);
+
+    // Without an RLC image the RLC is not touched at all.
+    g_serve_mock_rlc = false;
+    std::vector<u8> no_rlc(512u * 1024u, kBarPattern);
+    EXPECT_TRUE(AmdCpLoadMicrocode(no_rlc.data(), no_rlc.size()).has_value());
+    EXPECT_EQ(LoadLe32(no_rlc.data() + kHwPfpData), kLastUcodeDword);
+    EXPECT_EQ(LoadLe32(no_rlc.data() + kHwRlcCntl), kBarPattern32);
+    EXPECT_EQ(CountChangedBytes(no_rlc, 0x14000u * 4u, no_rlc.size()), 0u);
+    g_serve_mock_ucode = false;
+}
+
+// A working CP: the ring test must see the read pointer move and the cookie land.
+void TestAmdRingProbeFollowsReadPointer()
+{
+    using namespace duetos::drivers::gpu;
+    using namespace duetos::drivers::gpu::amd;
+
+    ResetDmaLog();
+    amd::ResetStateForTest();
+    g_mock_ucode_blob = BuildValidAmdGfxV1Ucode();
+    g_serve_mock_ucode = true;
+    std::vector<u8> bar(512u * 1024u, 0u);
+    // Stale firmware state above bit 39 of the ring base: Bringup must clear it.
+    StoreLe32(bar.data() + 0xC2C4u, 0x7Fu);
+    StoreLe32(bar.data() + 0x3B100u, 0x00C0FFEEu); // RLC_GPM_STAT, GFX9
+    g_amd_bar5 = bar.data();
+    g_amd_bar5_size = static_cast<u64>(bar.size());
+    g_ns_step = 1000ULL;
+
+    GpuInfo g{};
+    g.vendor_id = kVendorAmd;
+    g.device_id = 0x687Fu;
+    g.family = "gfx9-vega";
+    g.bus = 5u;
+    g_crypto_serial.clear();
+    amd::Probe(g);
+    EXPECT_TRUE(g_crypto_serial.find("C0FFEE") != std::string::npos ||
+                g_crypto_serial.find("c0ffee") != std::string::npos);
+    EXPECT_TRUE(amd::Bringup(g).has_value());
+    EXPECT_TRUE(amd::GetCommandRingState().microcode_loaded);
+
+    g_amd_cp_bar = bar.data();
+    EXPECT_EQ(amd::AmdCpWriteDataProbe(0xC0DEC0DEu), 0xC0DEC0DEu);
+    EXPECT_TRUE(amd::IsBroughtUp());
+    EXPECT_EQ(amd::QuarantinedDmaCountForTest(), 0u);
+    g_amd_cp_bar = nullptr;
+
+    g_amd_bar5 = nullptr;
+    g_amd_bar5_size = 0u;
+    g_serve_mock_ucode = false;
+    amd::ResetStateForTest();
+    ResetDmaLog();
+}
+
+// GFX10 / GFX10.3 fetch CP microcode from memory (CP_*_IC_BASE). Streaming a
+// whole image into the data ports is the GFX9 protocol and must not happen.
+void TestAmdGfx10DirectUploadRefused()
+{
+    using namespace duetos::drivers::gpu;
+    using namespace duetos::drivers::gpu::amd;
+
+    ResetDmaLog();
+    amd::ResetStateForTest();
+    g_mock_ucode_blob = BuildValidAmdGfxV1Ucode();
+    g_serve_mock_ucode = true;
+    std::vector<u8> bar(512u * 1024u, 0u);
+    StoreLe32(bar.data() + kHwCpMeCntl, 0x15000000u);
+    g_amd_bar5 = bar.data();
+    g_amd_bar5_size = static_cast<u64>(bar.size());
+
+    GpuInfo g{};
+    g.vendor_id = kVendorAmd;
+    g.device_id = 0x73BFu;
+    g.family = "gfx10.3-navi21";
+    g.bus = 4u;
+    amd::Probe(g);
+    EXPECT_TRUE(amd::Bringup(g).has_value());
+    EXPECT_FALSE(amd::GetCommandRingState().microcode_loaded);
+    EXPECT_EQ(LoadLe32(bar.data() + kHwCpMeCntl), 0x15000000u);
+    EXPECT_EQ(LoadLe32(bar.data() + kHwPfpData), 0u);
+
+    g_amd_bar5 = nullptr;
+    g_amd_bar5_size = 0u;
+    g_serve_mock_ucode = false;
+    amd::ResetStateForTest();
+    ResetDmaLog();
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -660,6 +895,14 @@ int main(int argc, char** argv)
         TestAmdProbeTimeoutQuarantine();
     if (want("amd_bar5"))
         TestAmdSmallBar5Bounds();
+    if (want("amd_ucode_missing"))
+        TestAmdUcodeMissingWritesNothing();
+    if (want("amd_ucode_offsets"))
+        TestAmdUcodeLandsInGcBlock();
+    if (want("amd_ring_rptr"))
+        TestAmdRingProbeFollowsReadPointer();
+    if (want("amd_ucode_gfx10"))
+        TestAmdGfx10DirectUploadRefused();
 
     return duetos_host_test::finish_main("dp_gpu_dma_mmio_bounds");
 }

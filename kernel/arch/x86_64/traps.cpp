@@ -412,13 +412,14 @@ constinit u32 g_last_kernel_irq_rip_head[acpi::kMaxCpus] = {};
 // per-class counter to zero and obscure attack-detection in
 // later audits. wiki/security/Linux-CVE-Audit.md class BB
 // (free-running counter wrap → defense gap).
-constinit util::SatU64 g_fault_access_violation = 0; // non-present #PF
-constinit util::SatU64 g_fault_nx_violation = 0;     // present + instr fetch
-constinit util::SatU64 g_fault_write_to_ro = 0;      // present + write
-constinit util::SatU64 g_fault_stack_overflow = 0;   // #PF cr2 near rsp
-constinit util::SatU64 g_fault_reserved_bit = 0;     // page-table poison
-constinit util::SatU64 g_fault_gp = 0;               // #GP
-constinit util::SatU64 g_fault_ud = 0;               // #UD
+// Atomic: two CPUs can fault at once, and no lock covers them.
+constinit util::SatAtomicU64 g_fault_access_violation = 0; // non-present #PF
+constinit util::SatAtomicU64 g_fault_nx_violation = 0;     // present + instr fetch
+constinit util::SatAtomicU64 g_fault_write_to_ro = 0;      // present + write
+constinit util::SatAtomicU64 g_fault_stack_overflow = 0;   // #PF cr2 near rsp
+constinit util::SatAtomicU64 g_fault_reserved_bit = 0;     // page-table poison
+constinit util::SatAtomicU64 g_fault_gp = 0;               // #GP
+constinit util::SatAtomicU64 g_fault_ud = 0;               // #UD
 
 // Recursive-fault sentinel. Set the moment a halt-bound path
 // (this dispatcher's kernel-mode Panic outcome OR core::Panic /
@@ -2531,11 +2532,9 @@ extern "C" void TrapDispatch(TrapFrame* frame)
         // Instruction-at-RIP dump. Most user-mode faults are a wild
         // jump into a garbage page or a malformed opcode the loader
         // wrote; having the actual bytes in the log tells you which
-        // without re-running the program under a debugger. The
-        // plausibility check rejects user-space RIPs (< 1 GiB is
-        // plausible, but > 1 GiB user-space RIPs fall outside the
-        // PlausibleKernelAddress range and emit a skipped line).
-        core::DumpInstructionBytes("user-fault-rip", frame->rip, 16);
+        // without re-running the program under a debugger. The RIP is
+        // user-chosen, so only memory ring 3 can read is printed.
+        core::DumpUserInstructionBytes("user-fault-rip", frame->rip, 16);
         // Emit a Windows-format minidump for the faulting PE before
         // we reap the task. Kernel-mode panics already do this at the
         // hard-panic site below; ring-3 faults previously left no
@@ -3073,6 +3072,14 @@ void IrqFreeVector(u8 vector)
     }
     if (!g_irq_vector_pool.Free(vector))
         KLOG_WARN_V("arch/traps", "IrqFreeVector: concurrent double free", vector);
+}
+
+u32 IrqVectorsInUse()
+{
+    u32 used = 0;
+    for (u32 v = kIrqPoolFirst; v <= kIrqPoolLast; ++v)
+        used += g_irq_vector_pool.IsAllocated(static_cast<u8>(v)) ? 1u : 0u;
+    return used;
 }
 
 

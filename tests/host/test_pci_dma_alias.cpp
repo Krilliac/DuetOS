@@ -34,15 +34,22 @@ DmaAliasBridge Bridge(u8 bus, u8 dev, u8 sec, u8 sub, DmaAliasBridgeKind kind)
 // Resolved alias, or kUntrusted when the resolver refuses the topology.
 constexpr u32 kUntrusted = 0xFFFF0000u;
 
-u32 Resolve(u16 bdf, const DmaAliasBridge* br, u32 n)
+u32 ResolveWith(u16 bdf, const DmaAliasBridge* br, u32 n, const DmaAliasRootBuses& roots)
 {
     u16 alias = 0xFFFFu;
-    if (DmaAliasResolve(bdf, br, n, &alias) != DmaAliasStatus::Resolved)
+    if (DmaAliasResolve(bdf, br, n, roots, &alias) != DmaAliasStatus::Resolved)
     {
         EXPECT_EQ(u32{alias}, u32{bdf}); // refused: the out value is the own id, never a guess
         return kUntrusted;
     }
     return alias;
+}
+
+constexpr DmaAliasRootBuses kSingleRoot{nullptr, 0u, true};
+
+u32 Resolve(u16 bdf, const DmaAliasBridge* br, u32 n)
+{
+    return ResolveWith(bdf, br, n, kSingleRoot);
 }
 
 void TestClassify()
@@ -63,7 +70,7 @@ void TestPcieEndpointHasNoAlias()
     const u16 ep = DmaAliasEncodeBdf(0x01u, 0x00u, 0u);
     EXPECT_EQ(Resolve(ep, br, 1u), u32{ep});
     EXPECT_EQ(Resolve(ep, nullptr, 0u), u32{ep});
-    EXPECT_TRUE(DmaAliasResolve(ep, br, 1u, nullptr) == DmaAliasStatus::Untrusted);
+    EXPECT_TRUE(DmaAliasResolve(ep, br, 1u, kSingleRoot, nullptr) == DmaAliasStatus::Untrusted);
 }
 
 void TestBehindPcieToPciBridge()
@@ -214,6 +221,80 @@ void TestNonBridgeClassRefused()
     EXPECT_EQ(Resolve(DmaAliasEncodeBdf(0x06u, 0x00u, 0u), &odd, 1u), kUntrusted);
 }
 
+// Resolve() with the root buses the firmware declares (ACPI host bridges).
+u32 ResolveRooted(u16 bdf, const DmaAliasBridge* br, u32 n, const u8* roots, u32 root_count)
+{
+    return ResolveWith(bdf, br, n, DmaAliasRootBuses{roots, root_count, true});
+}
+
+// LG-14: two root buses, 0x00 and 0x40. H is a type-1 function that sits
+// directly on root bus 0, so no bridge window above it bounds its claim; its
+// bus-number register names the other root bus. It is the only claimant.
+void TestForgedClaimOfRootBusRefused()
+{
+    const u8 roots[] = {0x00u, 0x40u};
+    const u16 victim = DmaAliasEncodeBdf(0x40u, 0x03u, 0u);
+    const DmaAliasBridgeKind kinds[] = {DmaAliasBridgeKind::OwnId, DmaAliasBridgeKind::PcieToPci,
+                                        DmaAliasBridgeKind::PcieForwarding};
+    for (const DmaAliasBridgeKind kind : kinds)
+    {
+        const DmaAliasBridge exact = Bridge(0x00u, 0x05u, 0x40u, 0x40u, kind);
+        EXPECT_EQ(ResolveRooted(victim, &exact, 1u, roots, 2u), kUntrusted);
+        const DmaAliasBridge wide = Bridge(0x00u, 0x05u, 0x40u, 0xFFu, kind);
+        EXPECT_EQ(ResolveRooted(victim, &wide, 1u, roots, 2u), kUntrusted);
+    }
+    // The victim sits below a real root port of root bus 0x40: the forged
+    // claim is met one hop further up.
+    const DmaAliasBridge below[] = {
+        Bridge(0x40u, 0x01u, 0x41u, 0x41u, DmaAliasBridgeKind::PcieForwarding),
+        Bridge(0x00u, 0x05u, 0x40u, 0x50u, DmaAliasBridgeKind::OwnId),
+    };
+    EXPECT_EQ(ResolveRooted(DmaAliasEncodeBdf(0x41u, 0x00u, 0u), below, 2u, roots, 2u), kUntrusted);
+    // A claim of a bus past the other root bus (nobody else claims 0x41)
+    // crosses that root as well.
+    const DmaAliasBridge past = Bridge(0x00u, 0x05u, 0x41u, 0x41u, DmaAliasBridgeKind::OwnId);
+    EXPECT_EQ(ResolveRooted(DmaAliasEncodeBdf(0x41u, 0x00u, 0u), &past, 1u, roots, 2u), kUntrusted);
+    // H's own children, below a window that swallows the other root bus.
+    const DmaAliasBridge swallow = Bridge(0x00u, 0x05u, 0x05u, 0x40u, DmaAliasBridgeKind::OwnId);
+    EXPECT_EQ(ResolveRooted(DmaAliasEncodeBdf(0x05u, 0x01u, 0u), &swallow, 1u, roots, 2u), kUntrusted);
+    // Three roots, forged claim from the middle one.
+    const u8 three[] = {0x80u, 0x00u, 0x40u};
+    const DmaAliasBridge middle = Bridge(0x40u, 0x05u, 0x80u, 0x80u, DmaAliasBridgeKind::OwnId);
+    EXPECT_EQ(ResolveRooted(DmaAliasEncodeBdf(0x80u, 0x03u, 0u), &middle, 1u, three, 3u), kUntrusted);
+}
+
+// Real bridges of either root bus resolve as they do with one root bus.
+void TestRealBridgesOfTwoRootsResolve()
+{
+    const u8 roots[] = {0x00u, 0x40u};
+    const DmaAliasBridge br[] = {
+        Bridge(0x00u, 0x1Eu, 0x05u, 0x05u, DmaAliasBridgeKind::OwnId),
+        Bridge(0x00u, 0x1Cu, 0x06u, 0x3Fu, DmaAliasBridgeKind::PcieForwarding),
+        Bridge(0x40u, 0x02u, 0x41u, 0x42u, DmaAliasBridgeKind::PcieForwarding),
+        Bridge(0x41u, 0x00u, 0x42u, 0x42u, DmaAliasBridgeKind::PcieToPci),
+    };
+    EXPECT_EQ(ResolveRooted(DmaAliasEncodeBdf(0x05u, 0x01u, 0u), br, 4u, roots, 2u),
+              u32{DmaAliasEncodeBdf(0x00u, 0x1Eu, 0u)});
+    EXPECT_EQ(ResolveRooted(DmaAliasEncodeBdf(0x06u, 0x00u, 0u), br, 4u, roots, 2u), 0x0600u);
+    EXPECT_EQ(ResolveRooted(DmaAliasEncodeBdf(0x42u, 0x03u, 0u), br, 4u, roots, 2u), 0x4200u);
+    EXPECT_EQ(ResolveRooted(DmaAliasEncodeBdf(0x40u, 0x03u, 0u), br, 4u, roots, 2u), 0x4018u);
+}
+
+// Firmware declares a host bridge whose bus number could not be read: an own
+// id stays provable, an id rewritten by a bridge does not.
+void TestUnknownRootBusRefusesRewrittenIds()
+{
+    const u8 roots[] = {0x00u};
+    const DmaAliasRootBuses partial{roots, 1u, false};
+    const DmaAliasBridge conventional = Bridge(0x00u, 0x1Eu, 0x05u, 0x05u, DmaAliasBridgeKind::OwnId);
+    EXPECT_EQ(ResolveWith(DmaAliasEncodeBdf(0x05u, 0x01u, 0u), &conventional, 1u, partial), kUntrusted);
+    const DmaAliasBridge to_pci = Bridge(0x00u, 0x1Eu, 0x05u, 0x05u, DmaAliasBridgeKind::PcieToPci);
+    EXPECT_EQ(ResolveWith(DmaAliasEncodeBdf(0x05u, 0x01u, 0u), &to_pci, 1u, partial), kUntrusted);
+    const DmaAliasBridge port = Bridge(0x00u, 0x1Cu, 0x05u, 0x05u, DmaAliasBridgeKind::PcieForwarding);
+    EXPECT_EQ(ResolveWith(DmaAliasEncodeBdf(0x05u, 0x00u, 0u), &port, 1u, partial), 0x0500u);
+    EXPECT_EQ(ResolveWith(0x0010u, &conventional, 1u, partial), 0x0010u);
+}
+
 } // namespace
 
 int main()
@@ -230,5 +311,8 @@ int main()
     TestOutOfRangeClaimantRefused();
     TestRootBusVictimRefused();
     TestNonBridgeClassRefused();
+    TestForgedClaimOfRootBusRefused();
+    TestRealBridgesOfTwoRootsResolve();
+    TestUnknownRootBusRefusesRewrittenIds();
     return ::duetos_host_test::finish_main("test_pci_dma_alias");
 }

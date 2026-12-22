@@ -10,10 +10,12 @@
 #include "core/init.h"
 #include "drivers/input/hid_keyboard.h"
 #include "drivers/input/keyboard_leds.h"
+#include "drivers/input/held_keys.h"
 #include "drivers/input/keymaps.h"
 #include "drivers/input/ps2_modifiers.h"
 #include "drivers/input/ps2kbd.h"
 #include "drivers/input/secure_attention_key.h"
+#include "drivers/usb/hid_descriptor.h"
 #include "drivers/usb/xhci.h"
 #include "drivers/usb/xhci_internal.h"
 #include "log/klog.h"
@@ -109,9 +111,13 @@ int g_readers = 0;
 const Keymap* g_keymap = &kKeymapDefault;
 bool g_extended_pending = false;
 bool s_kbd_initialised = true;
+sched::Mutex g_controller_mutex{};
 Ps2ModifierState g_mods{};
+HeldKeys g_held_keys{};
 SakFilter g_sak{};
 bool g_inject_served_last = false;
+KeyEvent g_unread_event{};
+bool g_unread_pending = false;
 std::deque<KeyEvent> g_injected;
 
 bool InjectRingPop(KeyEvent* out)
@@ -129,6 +135,8 @@ namespace duetos::sched
 {
 void WaitQueueWakeOne(int*) {}
 void SchedSleepTicks(u64 ticks);
+void MutexLock(Mutex*) {}
+void MutexUnlock(Mutex*) {}
 } // namespace duetos::sched
 
 namespace duetos::drivers::input
@@ -227,7 +235,7 @@ DeviceState* DeviceOpAcquireByToken(u64 token)
     return nullptr;
 }
 void DeviceOpRelease(DeviceState&) {}
-bool XhciSendHidOutputReportByToken(u64 token, u8 iface, u8 int_out_ep, u8 report_id, const u8* data, u32 len)
+bool XhciSendHidOutputReportByToken(u64 token, u8 iface, u8 int_out_ep, u8 report_id, const u8* data, u32 len, u32*)
 {
     EXPECT_EQ(int_out_ep, 0u);
     if (g_usb_refuses)
@@ -235,6 +243,7 @@ bool XhciSendHidOutputReportByToken(u64 token, u8 iface, u8 int_out_ep, u8 repor
     g_usb_reports.push_back({token, iface, report_id, std::vector<u8>(data, data + len)});
     return true;
 }
+#include "leds_apply_layout.inc"
 } // namespace internal
 #include "leds_xhci_set.inc"
 } // namespace duetos::drivers::usb::xhci
@@ -262,6 +271,7 @@ void Reset()
     g_usb_reports.clear();
     g_usb_refuses = false;
     g_mods = Ps2ModifierState{};
+    g_held_keys = HeldKeys{};
 }
 
 // The bytes of one press and release arrive by interrupt.
@@ -374,11 +384,12 @@ void UsbLightsFollowCapsLock()
     namespace x = duetos::drivers::usb::xhci;
     Reset();
     // A boot keyboard, a keyboard with report IDs next to a mouse, a gamepad.
+    // xhci_keyboard_ep0 checks that the bring-up fills these records in.
     xi::DeviceState& boot = xi::g_devices[1];
     boot.in_use = true;
     boot.device_gen = 7;
     boot.hid_eps[0].ready = true;
-    boot.hid_eps[0].iface_num = 0;
+    boot.hid_eps[0].kbd_light = {.present = true, .report_id = 0, .bytes = 1, .caps_bit = 1, .lit = false};
     xi::DeviceState& combo = xi::g_devices[4];
     combo.in_use = true;
     combo.device_gen = 9;
@@ -386,8 +397,8 @@ void UsbLightsFollowCapsLock()
     combo.hid_eps[0].is_mouse = true;
     combo.hid_eps[1].ready = true;
     combo.hid_eps[1].iface_num = 2;
-    combo.hid_eps[1].kbd_has_report_id = true;
-    combo.hid_eps[1].kbd_report_id = 3;
+    combo.hid_eps[1].kbd_light = {.present = true, .report_id = 3, .bytes = 1, .caps_bit = 1, .lit = false};
+    combo.hid_eps[2].ready = true; // types, but has no light
     xi::DeviceState& pad = xi::g_devices[5];
     pad.in_use = true;
     pad.hid_eps[0].ready = true;
@@ -413,7 +424,12 @@ void UsbLightsFollowCapsLock()
     // The PS/2 keyboard shows the same state.
     EXPECT_TRUE((g_sent == std::vector<u8>{0xED, 0x04}));
 
-    // A keyboard that refuses is asked again a few times, not forever.
+    // Both show it now: nothing to say.
+    EXPECT_FALSE(KeyboardCommandsTestPass());
+    EXPECT_EQ(g_usb_reports.size(), size_t(2));
+
+    // A keyboard that does not take it is asked again a few times, not forever.
+    CapsLockSet(false);
     g_usb_refuses = true;
     int passes = 0;
     while (KeyboardCommandsTestPass() && passes < 50)
@@ -421,6 +437,24 @@ void UsbLightsFollowCapsLock()
     EXPECT_EQ(passes, 3);
     for (xi::DeviceState* d : {&boot, &combo, &pad})
         *d = {};
+}
+
+// The light's bit has to lie in the report that carries it: the bit number
+// comes from the device, and the report is a buffer on the stack.
+void ALightOutsideItsReportIsNoLight()
+{
+    namespace xi = duetos::drivers::usb::xhci::internal;
+    duetos::drivers::usb::hid::HidKeyboardLayout layout{};
+    layout.valid = true;
+    layout.led_present = true;
+    layout.led_report_bytes = 2;
+    for (const u32 bit : {0u, 1u, 15u, 16u, 2048u, 65535u})
+    {
+        xi::HidEndpoint ep{};
+        layout.caps_lock_bit = static_cast<u16>(bit);
+        xi::ApplyHidKeyboardLayout(&ep, layout, /*report_protocol=*/true);
+        EXPECT_EQ(ep.kbd_light.present, bit < 16u);
+    }
 }
 
 // A Bluetooth keyboard toggles the latch under a spinlock: that must not
@@ -457,6 +491,7 @@ void OneTaskAndNoNeedlessTraffic()
 int main()
 {
     TheTaskExistsBeforeTheFirstToggle();
+    ALightOutsideItsReportIsNoLight();
     UsbCapsLockTypesCapitals();
     Ps2LightFollowsCapsLock();
     KeysAroundTheAcknowledgementSurvive();

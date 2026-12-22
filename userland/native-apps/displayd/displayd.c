@@ -41,8 +41,7 @@ static void ParkWithoutEndpoint(void)
     // STUB: SYS_SERVICE_ENDPOINT_OP (243) exists, but the native ABI has no
     // revocable DisplayMaster lease or surface/input KObject transfer yet.
     // Keep displayd parked DORMANT until those kernel surfaces exist.
-    for (;;)
-        duet_sleep_ms(1000UL);
+    duet_park_forever();
 }
 
 int main(void)
@@ -63,6 +62,8 @@ int main(void)
      */
     (void)duet_service_mark_dormant(DUET_SERVICE_READINESS_REASON_DORMANT_INGRESS_UNAVAILABLE);
 
+    /* The self-check is over and nothing reads the engine again. */
+    (void)duet_vm_free(engine, sizeof(DisplaydEngine));
     ParkWithoutEndpoint();
     return 0;
 }

@@ -53,6 +53,10 @@ HostWaitQueue* g_active_wq = nullptr;
 // HungTaskSelfTest so a stack-allocated SelfTestFixture triggers live ASan
 // stack-use-after-return / stack UAF and TSan data race on RED.
 std::atomic<bool> g_delay_victim_exit{true};
+// Let the victim thread start late, as on a CPU that has to be woken first.
+std::atomic<bool> g_delay_victim_start{false};
+// Another task has been blocked for longer than the self-test's grace window.
+std::atomic<bool> g_long_blocked_neighbour{false};
 
 } // namespace
 
@@ -218,6 +222,8 @@ TaskCreateResult SchedCreate(TaskEntry entry, void* arg, const char*)
     g_victim_thread = std::thread(
         [entry, arg]()
         {
+            if (g_delay_victim_start.load())
+                std::this_thread::sleep_for(std::chrono::milliseconds(150));
             try
             {
                 entry(arg);
@@ -227,6 +233,12 @@ TaskCreateResult SchedCreate(TaskEntry entry, void* arg, const char*)
                 // SchedExit throws PanicHaltReached to unwind the victim thread cleanly.
             }
         });
+    // The self-test looks for the blocked victim for a bounded number of yields.
+    // On a busy host those pass before the new thread first runs, so wait for it.
+    {
+        std::unique_lock<std::mutex> lk(g_sched_mu);
+        g_sched_cv.wait(lk, []() { return g_victim_blocked; });
+    }
     return TaskCreateResult{true, 42u};
 }
 
@@ -280,6 +292,12 @@ void SchedYield()
     std::this_thread::yield();
 }
 
+// 100 Hz, like the kernel's tick.
+void SchedSleepTicks(u64 ticks)
+{
+    std::this_thread::sleep_for(std::chrono::milliseconds(10 * ticks));
+}
+
 [[noreturn]] void SchedExit()
 {
     throw PanicHaltReached{};
@@ -291,7 +309,10 @@ u64 SchedSnapshotBlockedTasks(SchedBlockedTaskInfo* out, u64 cap)
     if (!g_victim_blocked || cap == 0)
         return 0;
     out[0] = SchedBlockedTaskInfo{42u, "hung-task-selftest-victim", g_victim_block_start};
-    return 1;
+    if (!g_long_blocked_neighbour.load() || cap == 1)
+        return 1;
+    out[1] = SchedBlockedTaskInfo{43u, "reader", g_now_ticks - 400u};
+    return 2;
 }
 
 u64 SchedSelftestRewindBlockStart(const char*, u64 delta)
@@ -421,11 +442,73 @@ void TestGmS1000HungTaskSelfTestNoStackUaf()
     g_active_wq = nullptr;
 }
 
+// A slow boot leaves other tasks blocked for longer than the grace window (300
+// ticks) that the self-test checks. That is theirs, not a failed check.
+// False after a panic: the victim then stays blocked, and no later case can run.
+bool TestHungTaskSelfTestIgnoresOtherBlockedTasks()
+{
+    g_delay_victim_exit.store(false);
+    g_long_blocked_neighbour.store(true);
+    bool panicked = false;
+    try
+    {
+        diag::HungTaskSelfTest();
+    }
+    catch (const PanicHaltReached&)
+    {
+        panicked = true;
+    }
+    EXPECT_FALSE(panicked);
+    if (panicked)
+    {
+        g_victim_thread.detach();
+        return false;
+    }
+    if (g_victim_thread.joinable())
+        g_victim_thread.join();
+    delete g_active_wq;
+    g_active_wq = nullptr;
+    g_long_blocked_neighbour.store(false);
+    return true;
+}
+
+// The victim may start late: a sleeping CPU has to be woken first, and on a busy
+// host that takes longer than any fixed number of yields. That is no reason to
+// panic the boot. Runs last: after a panic the victim stays blocked for good.
+void TestHungTaskSelfTestWaitsForASlowVictim()
+{
+    g_delay_victim_exit.store(false);
+    g_delay_victim_start.store(true);
+    bool panicked = false;
+    try
+    {
+        diag::HungTaskSelfTest();
+    }
+    catch (const PanicHaltReached&)
+    {
+        panicked = true;
+    }
+    EXPECT_FALSE(panicked);
+    if (panicked)
+    {
+        std::unique_lock<std::mutex> g(g_sched_mu);
+        g_sched_cv.wait(g, []() { return g_victim_blocked; });
+        g_victim_thread.detach();
+        return;
+    }
+    if (g_victim_thread.joinable())
+        g_victim_thread.join();
+    delete g_active_wq;
+    g_active_wq = nullptr;
+}
+
 } // namespace
 
 int main()
 {
     TestGmS0702PanicUsesLockFreeFixJournalRecorder();
     TestGmS1000HungTaskSelfTestNoStackUaf();
+    if (TestHungTaskSelfTestIgnoresOtherBlockedTasks())
+        TestHungTaskSelfTestWaitsForASlowVictim();
     return duetos_host_test::finish_main("dp_sec_panic_hung_task");
 }

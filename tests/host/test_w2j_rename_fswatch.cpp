@@ -528,7 +528,12 @@ bool Fat32LookupPath(const Volume* v, const char* path, DirEntry* out)
 }
 bool Fat32DeleteAtPath(const Volume* v, const char* path)
 {
-    return FatTree(v).erase(path) != 0;
+    FakeTree& t = FatTree(v);
+    auto it = t.find(path);
+    if (it == t.end() || it->second.dir)
+        return false; // a file delete never removes a directory
+    t.erase(it);
+    return true;
 }
 bool Fat32MkdirAtPath(const Volume* v, const char* path)
 {
@@ -655,12 +660,24 @@ bool ResolveDuetFsForMutation(const core::Process*, const char* canon, u32* out_
     return true;
 }
 
-const fs::fat32::Volume* ResolveFat32ForMutation(const core::Process*, const char* canon, char (&out_leaf)[256])
+const fs::fat32::Volume* ResolveFat32ForMutation(const core::Process*, const char* canon, char (&out_leaf)[256],
+                                                 i64* out_err)
 {
+    *out_err = kENOENT;
     if (!HasPrefix(canon, "/fa/") && !HasPrefix(canon, "/fb/"))
         return nullptr;
     CopyOut(out_leaf, canon + 4); // "rest", no leading '/'
     return &g_fat_volumes[(canon[2] == 'a') ? 0 : 1];
+}
+
+// Mount-gate fakes (the real rules: test_linux_mount_gate_rofs).
+bool LinuxPathsOnSameMount(const core::Process*, const char*, const char*)
+{
+    return true;
+}
+i64 RefusalAfterLookup(core::Process*, const char*, i64 err, i64, i64)
+{
+    return err;
 }
 
 #include "w2j_require_fs_write.inc"
@@ -1181,6 +1198,10 @@ void TestWatchVolumeScopingFat32()
     EXPECT_EQ(MkdirCanonical(&g_proc, "/fa/d", 0777), 0);
     ExpectScoped(va, vb, "/d");
     g_events.clear();
+    // unlink(2) refuses a directory by name and says why.
+    EXPECT_EQ(UnlinkCanonical(&g_proc, "/fa/d"), kEISDIR);
+    EXPECT_EQ(UnlinkCanonical(&g_proc, "/fa/none"), kENOENT);
+    EXPECT_EQ(g_events.size(), 0u);
     EXPECT_EQ(RmdirCanonical(&g_proc, "/fa/d"), 0);
     ExpectScoped(va, vb, "/d");
 

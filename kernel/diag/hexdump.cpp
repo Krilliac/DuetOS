@@ -164,6 +164,37 @@ void DumpInstructionBytes(const char* tag, u64 addr, u32 len)
     }
 }
 
+void DumpUserInstructionBytes(const char* tag, u64 addr, u32 len)
+{
+    if (len > kMaxInstructionDumpBytes)
+    {
+        len = kMaxInstructionDumpBytes;
+    }
+    // Stay in the starting page: the next one may be unmapped.
+    const u64 end_of_page = kPageSize - (addr & (kPageSize - 1ULL));
+    if (len > end_of_page)
+    {
+        len = static_cast<u32>(end_of_page);
+    }
+    arch::SerialWrite("  [");
+    arch::SerialWrite(tag);
+    arch::SerialWrite("] instr@");
+    arch::SerialWriteHex(addr);
+    arch::SerialWrite(" :");
+    u8 buf[kMaxInstructionDumpBytes];
+    if (!::duetos::mm::CopyFromUser(buf, reinterpret_cast<const void*>(addr), len))
+    {
+        arch::SerialWrite(" <unreadable: not user memory>\n");
+        return;
+    }
+    for (u32 i = 0; i < len; ++i)
+    {
+        arch::SerialWrite(" ");
+        WriteHexByte(buf[i]);
+    }
+    arch::SerialWrite("\n");
+}
+
 void DumpHexRegion(const char* tag, u64 addr, u32 len)
 {
     DumpHexRegionSafe(tag, addr, len, 0);

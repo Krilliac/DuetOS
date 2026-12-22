@@ -1650,7 +1650,7 @@ void PageCacheNoteFileTruncate(const PageCacheFileIdentity& id, u64 new_size)
                         }
                         else
                         {
-                            // Owner refcount already reached 0 (teardown in progress).
+                            // The owner is being torn down; its pages go with it.
                             sub.last_revoked_seq = target_seq;
                         }
                     }

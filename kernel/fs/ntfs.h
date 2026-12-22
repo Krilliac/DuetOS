@@ -176,6 +176,7 @@ struct DataLocation
 struct Volume
 {
     u32 block_handle;
+    u32 block_generation; // BlockDeviceGeneration at probe; every transfer checks it
     u16 bytes_per_sector;
     u8 sectors_per_cluster;
     i8 clusters_per_mft_record; // raw signed byte from BPB @ 0x40

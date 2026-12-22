@@ -1,11 +1,12 @@
 /*
  * DuetOS — runtime display modeset coordinator: implementation.
  *
- * Companion to modeset.h. Supports both virtio-gpu (reset-scanout +
- * FramebufferRebindExternal) and QEMU Bochs VBE (`0x1234:0x1111`,
- * VbeSetMode + FramebufferRebind + PAT WC). The Bochs probe, checks, apply
- * sequence and rollback are in modeset_bochs.h, where the host tests run
- * them; this file supplies the device backend.
+ * Companion to modeset.h. Supports virtio-gpu (reset-scanout +
+ * FramebufferRebindExternal), VMware SVGA II (svga2.h does the switch and
+ * the rollback) and QEMU Bochs VBE (`0x1234:0x1111`, VbeSetMode +
+ * FramebufferRebind + PAT WC). The Bochs probe, checks, apply sequence and
+ * rollback are in modeset_bochs.h, where the host tests run them; this file
+ * supplies the device backend.
  */
 
 #include "drivers/gpu/modeset.h"
@@ -13,6 +14,7 @@
 #include "arch/x86_64/serial.h"
 #include "drivers/gpu/dpms.h"
 #include "drivers/gpu/gpu_domain.h"
+#include "drivers/gpu/svga2.h"
 #include "drivers/gpu/virtio_gpu.h"
 #include "drivers/video/framebuffer.h"
 
@@ -115,7 +117,7 @@ void SyncVirtualConnectorFromScanout()
     const u32 prev_debounce = mgr.debounce_ms;
     mgr.debounce_ms = 0u;
     const u32 idx = DisplayTopologyRegisterConnector(&mgr, DisplayConnectorKind::Virtual, 0u,
-                                                     sc_ready ? "Virtual-1" : "Firmware-1");
+                                                     (sc_ready || Svga2Ready()) ? "Virtual-1" : "Firmware-1");
     if (idx != kDisplayInvalidConnector)
     {
         (void)DisplayTopologyNotifyHpd(&mgr, idx, true, 0ull);
@@ -124,6 +126,42 @@ void SyncVirtualConnectorFromScanout()
         RefreshConnectorSignalPlan(mgr, idx, 0ull, /*update_hpd_ms=*/true);
     }
     mgr.debounce_ms = prev_debounce;
+}
+
+// Common tail for the adapters whose framebuffer stays in the same aperture
+// (Bochs VBE, SVGA II): DPMS, the connector topology and the log line.
+// `mode_changed` is false for "already there" and for every refusal.
+DisplaySetModeResult FinishApertureModeset(const char* backend, DisplaySetModeResult res, bool mode_changed, u32 width,
+                                           u32 height)
+{
+    // Programming a mode, the previous one on a rollback included, switches
+    // the output on.
+    if ((mode_changed || res == DisplaySetModeResult::kRecoveredPrior) && !DpmsReapply())
+        arch::SerialWrite("[modeset] DPMS low-power state refused after modeset; bookkeeper reset to On\n");
+    if (res != DisplaySetModeResult::kApplied)
+        return res;
+
+    SyncVirtualConnectorFromScanout();
+    DisplayTopologyManager& mgr = DisplayTopologyGlobal();
+    const u32 primary = DisplayTopologyGetSnapshot(mgr).primary_index;
+    if (primary != kDisplayInvalidConnector)
+    {
+        if (mode_changed)
+            (void)DisplayTopologySetConnectorMode(&mgr, primary, static_cast<u16>(width), static_cast<u16>(height),
+                                                  kDisplayFallbackRefreshMhz);
+        RefreshConnectorSignalPlan(mgr, primary, 0ull, /*update_hpd_ms=*/false);
+    }
+    if (!mode_changed)
+        return DisplaySetModeResult::kApplied; // already there
+
+    arch::SerialWrite("[modeset] ");
+    arch::SerialWrite(backend);
+    arch::SerialWrite(" resolution changed to ");
+    arch::SerialWriteHex(width);
+    arch::SerialWrite("x");
+    arch::SerialWriteHex(height);
+    arch::SerialWrite("\n");
+    return DisplaySetModeResult::kApplied;
 }
 
 #ifndef DUETOS_HOST_TEST
@@ -215,6 +253,8 @@ bool DisplayModesetAvailable()
     VirtioScanoutInfo sc{};
     if (VirtioGpuScanoutSnapshot(&sc) && sc.ready)
         return true;
+    if (Svga2Ready())
+        return true;
 #ifndef DUETOS_HOST_TEST
     return ProbeBochsVbeOnce().available;
 #else
@@ -240,6 +280,13 @@ DisplaySetModeResult DisplaySetModeDetailed(u32 width, u32 height)
     VirtioScanoutInfo sc_check{};
     const bool virtio_ready = VirtioGpuScanoutSnapshot(&sc_check) && sc_check.ready;
 
+    if (!virtio_ready && Svga2Ready())
+    {
+        bool mode_changed = false;
+        const DisplaySetModeResult res = Svga2ApplyMode(width, height, &mode_changed);
+        return FinishApertureModeset("svga2", res, mode_changed, width, height);
+    }
+
 #ifndef DUETOS_HOST_TEST
     // Probed with the domain held, so the GPU table read cannot come back
     // busy here (the acquire inside is recursive).
@@ -248,38 +295,13 @@ DisplaySetModeResult DisplaySetModeDetailed(u32 width, u32 height)
         KernelBochsBackend backend;
         bool mode_changed = false;
         const DisplaySetModeResult res = BochsApplyMode(backend, g_bochs_vbe, width, height, &mode_changed);
-        if (res != DisplaySetModeResult::kApplied)
-            return res;
-
-        if (mode_changed && !DpmsReapply())
-            arch::SerialWrite(
-                "[modeset] DPMS low-power state refused after bochs-vbe modeset; bookkeeper reset to On\n");
-
-        SyncVirtualConnectorFromScanout();
-        DisplayTopologyManager& mgr = DisplayTopologyGlobal();
-        const u32 primary = DisplayTopologyGetSnapshot(mgr).primary_index;
-        if (primary != kDisplayInvalidConnector)
-        {
-            if (mode_changed)
-                (void)DisplayTopologySetConnectorMode(&mgr, primary, static_cast<u16>(width), static_cast<u16>(height),
-                                                      kDisplayFallbackRefreshMhz);
-            RefreshConnectorSignalPlan(mgr, primary, 0ull, /*update_hpd_ms=*/false);
-        }
-        if (!mode_changed)
-            return DisplaySetModeResult::kApplied; // already there
-
-        arch::SerialWrite("[modeset] bochs-vbe resolution changed to ");
-        arch::SerialWriteHex(width);
-        arch::SerialWrite("x");
-        arch::SerialWriteHex(height);
-        arch::SerialWrite("\n");
-        return DisplaySetModeResult::kApplied;
+        return FinishApertureModeset("bochs-vbe", res, mode_changed, width, height);
     }
 #endif
 
     if (!virtio_ready)
     {
-        arch::SerialWrite("[modeset] no re-programmable backend (virtio-gpu / bochs-vbe not live)\n");
+        arch::SerialWrite("[modeset] no re-programmable backend (virtio-gpu / svga2 / bochs-vbe not live)\n");
         return DisplaySetModeResult::kFailed;
     }
 
@@ -409,10 +431,12 @@ DisplaySetModeResult DisplaySetModeDetailed(u32 width, u32 height)
 
 bool DisplayResyncFramebufferAfterRestart()
 {
-#ifndef DUETOS_HOST_TEST
     VirtioScanoutInfo sc{};
     if (VirtioGpuScanoutSnapshot(&sc) && sc.ready)
         return false; // virtio-gpu re-binds its own backing on the drivers/gpu restart
+    if (Svga2Ready())
+        return Svga2ResyncFramebuffer();
+#ifndef DUETOS_HOST_TEST
     KernelBochsBackend backend;
     return BochsResyncFramebuffer(backend, g_bochs_vbe);
 #else

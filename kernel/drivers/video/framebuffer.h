@@ -291,7 +291,8 @@ inline constexpr u8 kPatTypeWp = 0x05U;
 inline constexpr u8 kPatTypeWb = 0x06U;
 inline constexpr u8 kPatTypeUcMinus = 0x07U;
 // PA6 (PAT=1, PCD=1, PWT=0) resets to UC- (0x07) architecturally, so any CPU
-// that has not yet loaded the WC entry falls back safely to UC- rather than WB.
+// without the WC entry falls back safely to UC- rather than WB. APs load it
+// during bring-up (arch/x86_64/pat.h).
 inline constexpr u8 kPatWcSlotIndex = 6U;
 
 constexpr u64 PatEncodeSlot(u64 pat_msr, u8 slot, u8 mem_type)
@@ -804,8 +805,8 @@ void FramebufferPutPixel(u32 x, u32 y, u32 rgb);
 /// Read one pixel from the LIVE framebuffer at (x, y). Returns
 /// `0` for out-of-range coordinates or `!Available()`. Bypasses
 /// the compose shadow buffer — callers that need "what was just
-/// written this compose pass" must finish their pass + EndCompose
-/// first. The cursor backing-store sampler is the primary client.
+/// written this compose pass" use FramebufferReadComposePixel or
+/// finish their pass + EndCompose first.
 u32 FramebufferReadPixel(u32 x, u32 y);
 
 /// Read one pixel from the active compose target (`g_shadow_base`
@@ -1115,6 +1116,9 @@ void FramebufferDrawStringTransparent(u32 x, u32 y, const char* text, u32 fg);
 /// exceed framebuffer width.
 void FramebufferDrawStringScaled(u32 x, u32 y, const char* text, u32 fg, u32 bg, u32 scale);
 
+/// The same without a background: only the ink is painted.
+void FramebufferDrawStringScaledTransparent(u32 x, u32 y, const char* text, u32 fg, u32 scale);
+
 /// Pixel width of `text` rendered at scale (i.e. strlen * 8 *
 /// scale, bounded). NUL-safe.
 u32 StringPixelWidthScaled(const char* text, u32 scale);
@@ -1190,6 +1194,14 @@ bool FramebufferRebindExternal(void* virt, u64 phys, u32 width, u32 height, u32 
 using FramebufferPresentFn = void (*)(const DamageRect& damage);
 void FramebufferSetPresentHook(FramebufferPresentFn fn);
 void FramebufferPresent();
+
+/// Send one rectangle of the live surface to the present hook now, outside
+/// the compositor's damage accounting. For writers that draw on the live
+/// surface between composes: the mouse pointer, the security guard's prompt.
+/// No-op without a hook (firmware framebuffer, Bochs VBE) and during a
+/// compose, whose pixels are not on the live surface yet. The caller owns
+/// the live surface (CompositorLock, or the guard's exclusive prompt).
+void FramebufferPresentRect(u32 x, u32 y, u32 w, u32 h);
 
 /// Manually extend the damage union by `(x, y, w, h)`. Called
 /// internally by every pixel-write primitive after it clips its

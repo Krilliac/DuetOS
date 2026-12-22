@@ -41,8 +41,8 @@ SCRW, SCRH = 1024, 768
 # title scores highest, so Enter launches it.
 LAUNCH_QUERY = {
     "calculator": "calculator",
-    "notes":      "notepad",
-    "notepad":    "notepad",
+    "notes":      "notes",
+    "notepad":    "notes",
     "files":      "files",
     "clock":      "clock",
     "calendar":   "calendar",

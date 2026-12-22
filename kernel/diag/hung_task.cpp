@@ -463,13 +463,20 @@ void HungTaskSelfTest()
     // `entered_block` flips to true BEFORE the victim calls
     // WaitQueueBlock, so trusting that flag races the victim's
     // own Running→Blocked transition; the snapshot is the
-    // authoritative answer. Bound the spin so a regression in
-    // the scheduler can't deadlock the boot self-test path.
+    // authoritative answer. Yields alone are no measure of time: on
+    // a busy host the virtual CPU can lose more than all of them take.
+    // So sleep tick by tick after them, for up to 2 s; the bound
+    // keeps a regression in the scheduler from hanging the boot here.
+    constexpr u32 kYieldRounds = 4096;
+    constexpr u32 kSleepRounds = 200;
     const u64 victim_tid = victim.tid;
     bool victim_seen_blocked = false;
-    for (u32 i = 0; i < 4096 && !victim_seen_blocked; ++i)
+    for (u32 i = 0; i < kYieldRounds + kSleepRounds && !victim_seen_blocked; ++i)
     {
-        sched::SchedYield();
+        if (i < kYieldRounds)
+            sched::SchedYield();
+        else
+            sched::SchedSleepTicks(1);
         sched::SchedBlockedTaskInfo probe_buf[kMaxBlockedSnapshotEntries];
         const u64 probe_count = sched::SchedSnapshotBlockedTasks(probe_buf, kMaxBlockedSnapshotEntries);
         for (u64 j = 0; j < probe_count; ++j)
@@ -519,10 +526,20 @@ void HungTaskSelfTest()
     // mark. The rewind above subtracted 200 ticks from `now`, so
     // any threshold ≤ 200 will trigger the warning for the
     // victim. The boot-time long-blocked tasks (reaper,
-    // usershell) sit at 0..50 ticks blocked, well under 100, so
-    // they don't false-trigger.
+    // usershell) are usually far below it. On a slow boot one may be
+    // above, and is then warned about too: the checks below ask about
+    // the victim only.
     const u64 selftest_threshold = 100;
     const u64 now = sched::SchedNowTicks();
+    const auto victim_was_warned_about = [victim_tid]()
+    {
+        for (u32 i = 0; i < kMaxConcurrentHungTracks; ++i)
+        {
+            if (g_slots[i].warned_tid == victim_tid)
+                return true;
+        }
+        return false;
+    };
 
     // F-040 saturation tolerance check: with victim stuck ~200 ticks, a
     // saturated-but-progressing system with threshold=150 applies a 2x grace
@@ -531,8 +548,8 @@ void HungTaskSelfTest()
     {
         core::Panic("diag/hung-task", "self-test: zero now_ticks was not skipped");
     }
-    const u64 emitted_saturated = TickInternal(now, 150, /*saturated_progress=*/true);
-    if (emitted_saturated != 0)
+    (void)TickInternal(now, 150, /*saturated_progress=*/true);
+    if (victim_was_warned_about())
     {
         core::Panic("diag/hung-task", "self-test: saturated-progress grace did not defer transient block");
     }
@@ -551,16 +568,7 @@ void HungTaskSelfTest()
     // implementation bug that filtered our victim out of the
     // snapshot but warned about the system tasks would still
     // pass the >=1 emitted check.
-    bool victim_slotted = false;
-    for (u32 i = 0; i < kMaxConcurrentHungTracks; ++i)
-    {
-        if (g_slots[i].warned_tid == victim_tid)
-        {
-            victim_slotted = true;
-            break;
-        }
-    }
-    if (!victim_slotted)
+    if (!victim_was_warned_about())
     {
         core::Panic("diag/hung-task", "self-test: victim TID was not slotted after first pass");
     }

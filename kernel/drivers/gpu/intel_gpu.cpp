@@ -33,11 +33,30 @@ namespace duetos::drivers::gpu::intel
 namespace
 {
 
+// This flag and the next one are read and written without a common lock, only
+// through FlagIsSet / SetFlag: a fill can time out on one CPU while a restart
+// runs Bringup on another.
 bool g_brought_up = false;
-// Sticky for the lifetime of the boot. The probe only reports verified
-// hardware execution after the CPU read-back matches the submitted
-// colour; failed or unavailable probes leave it false.
+// Set when the ring is given up. Bringup runs again on every drivers/gpu
+// restart, and a ring that failed once must not be armed again.
+bool g_ring_retired = false;
+// Set by the BLT probe once the CPU read-back matches the submitted
+// colour; cleared for good when the ring is given up.
 bool g_blt_color_fill_verified = false;
+
+// What the engine is told to write by the probes that verify a new ring, and
+// what the CPU read back. IntelRcsRingSelfTest reports it.
+constexpr u32 kStoreImmCookie = 0xC0DEFACEu;
+constexpr u32 kBatchCookie = 0xBA7C0DE5u;
+constexpr u32 kBltProbeColor = 0xFF00FF00u;
+struct RingCheck
+{
+    bool ran;
+    u32 store;
+    u32 batch;
+    u32 fill;
+};
+RingCheck g_ring_check = {};
 
 // The RCS ring buffer is owned for the lifetime of the boot on
 // success — we retain the DmaBuffer here so the controller's
@@ -52,6 +71,8 @@ mm::DmaBuffer g_rcs_ring = {};
 // The probe's success signal is the scratch dword reading back
 // the value the engine was told to store.
 mm::DmaBuffer g_rcs_scratch = {};
+// Where the engine finds that page; 0 until it is mapped.
+u64 g_rcs_scratch_ggtt = 0;
 
 // Driver-owned snapshot of the GpuInfo Bringup ran against, and the
 // pointer the ring consumers dereference. Bringup's argument is a
@@ -119,6 +140,28 @@ inline void CpuPause()
 #endif
 }
 
+// Whoever sees a flag set by SetFlag also sees everything written before it.
+bool FlagIsSet(const bool& flag)
+{
+#if defined(_MSC_VER) && !defined(__clang__)
+    const bool value = *static_cast<const volatile bool*>(&flag);
+    _ReadWriteBarrier(); // x86 orders the loads itself
+    return value;
+#else
+    return __atomic_load_n(&flag, __ATOMIC_ACQUIRE);
+#endif
+}
+
+void SetFlag(bool& flag, bool value)
+{
+#if defined(_MSC_VER) && !defined(__clang__)
+    _ReadWriteBarrier(); // x86 orders the stores itself
+    *static_cast<volatile bool*>(&flag) = value;
+#else
+    __atomic_store_n(&flag, value, __ATOMIC_RELEASE);
+#endif
+}
+
 bool TryClaimBltSubmission()
 {
 #if defined(_MSC_VER) && !defined(__clang__)
@@ -166,6 +209,14 @@ void Mmio32Write(const GpuInfo& g, u64 offset, u32 value)
     IntelReg32Write(g, offset, value);
 }
 
+// True when the engine has executed everything up to byte offset `tail`.
+// RING_HEAD counts its wraps above the offset, so the raw values stop matching
+// after the first trip around the ring. All ones is a GPU that is gone.
+bool RingHeadReached(u32 head, u32 tail)
+{
+    return head != 0xFFFFFFFFu && (head & kIntelRingHeadAddrMask) == tail;
+}
+
 // Request STOP_RING via masked RING_MI_MODE, wait for MODE_IDLE, then clear
 // RCS_CTL and confirm readback. Returns true ONLY when the engine explicitly
 // confirmed MODE_IDLE and RCS_CTL.ENABLE == 0 (rejecting 0xFFFFFFFF dead decode).
@@ -203,6 +254,61 @@ bool StopAndQuiesceRcsRing(const GpuInfo& g)
     Mmio32Write(g, kIntelRcsStart, 0u);
     Mmio32Write(g, kIntelRcsHead, 0u);
     Mmio32Write(g, kIntelRcsTail, 0u);
+    return true;
+}
+
+// Give the live ring up for the boot: stop it, let the GT sleep again, and
+// refuse every later submission. The ring pages stay allocated.
+void RetireRcsRing(const GpuInfo& g)
+{
+    // First: a fill can time out while a restart runs Bringup, which must never
+    // see the ring gone but not retired.
+    SetFlag(g_ring_retired, true);
+    (void)StopAndQuiesceRcsRing(g);
+    ForcewakePutForRing(g);
+    SetFlag(g_brought_up, false);
+    g_blt_color_fill_verified = false;
+}
+
+// Prove the ring Bringup just started: a store, a batch, a 2D fill. A fill is
+// the only thing the kernel uses the ring for, so without a verified one the
+// ring is given up instead of holding the GT awake for nobody.
+bool VerifyRcsRing(const GpuInfo& g)
+{
+    g_ring_check = {true, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
+    g_ring_check.store = IntelRcsStoreImmProbe(kStoreImmCookie);
+    if (g_ring_check.store == kStoreImmCookie)
+    {
+        g_ring_check.batch = IntelBatchExecProbe(kBatchCookie);
+        g_ring_check.fill = IntelBltColorFillProbe(kBltProbeColor);
+    }
+    if (g_blt_color_fill_verified)
+        return true;
+    if (FlagIsSet(g_brought_up)) // a probe that timed out has retired it already
+        RetireRcsRing(g);
+    KLOG_WARN("drivers/gpu/intel", "RCS ring: no verified 2D fill; ring stopped, fills stay on the CPU");
+    KLOG_DEBUG_V("drivers/gpu/intel", "RCS verify store readback", g_ring_check.store);
+    KLOG_DEBUG_V("drivers/gpu/intel", "RCS verify batch readback", g_ring_check.batch);
+    KLOG_DEBUG_V("drivers/gpu/intel", "RCS verify fill readback", g_ring_check.fill);
+    return false;
+}
+
+// Allocate the scratch page and map it for the engine, once per boot.
+bool EnsureRcsScratch(const GpuInfo& g)
+{
+    if (g_rcs_scratch_ggtt != 0)
+        return true;
+    auto r = mm::AllocDmaCoherent(0x1000u, mm::Zone::Dma32);
+    if (!r.has_value())
+        return false;
+    const u64 va = GgttMapPage(g, r.value().phys);
+    if (va == 0)
+    {
+        mm::FreeDmaCoherent(r.value());
+        return false;
+    }
+    g_rcs_scratch = r.value();
+    g_rcs_scratch_ggtt = va;
     return true;
 }
 
@@ -309,7 +415,7 @@ bool QueueColorBlt(const GpuInfo& g, u64 dst_va, const BltSurfaceDescriptor& sur
 
     const u32 cur_head = Mmio32(g, kIntelRcsHead);
     const u32 cur_tail = Mmio32(g, kIntelRcsTail);
-    if (cur_head != cur_tail || cur_tail >= kIntelRingBytes || (cur_tail & 3u) != 0)
+    if (!RingHeadReached(cur_head, cur_tail) || cur_tail >= kIntelRingBytes || (cur_tail & 3u) != 0)
         return false;
 
     const IntelBltKind blt_kind = IntelSelectBltKind(g.device_id);
@@ -366,7 +472,7 @@ bool PollColorBlt(const GpuInfo& g, u32 new_tail)
     const u64 start_ns = ::duetos::time::MonotonicNs();
     for (u32 iter = 0; iter < kIterCap; ++iter)
     {
-        if (Mmio32(g, kIntelRcsHead) == new_tail)
+        if (RingHeadReached(Mmio32(g, kIntelRcsHead), new_tail))
             return true;
         CpuPause();
         if (start_ns != 0)
@@ -623,8 +729,13 @@ void Probe(GpuInfo& g)
 ::duetos::core::Result<void> Bringup(GpuInfo& g)
 {
     KLOG_TRACE_SCOPE("drivers/gpu/intel", "Bringup");
-    if (g_brought_up)
+    if (FlagIsSet(g_brought_up))
         return ::duetos::core::Err{::duetos::core::ErrorCode::AlreadyExists};
+    if (FlagIsSet(g_ring_retired))
+    {
+        KLOG_INFO("drivers/gpu/intel", "RCS ring was given up earlier this boot; left alone");
+        return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
+    }
     if (g.vendor_id != kVendorIntel || g.mmio_virt == nullptr || !g.mmio_live)
         return ::duetos::core::Err{::duetos::core::ErrorCode::NotReady};
     if (IntelSafeModeEnabled())
@@ -639,17 +750,22 @@ void Probe(GpuInfo& g)
         return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
     }
 
-    // Allocate the RCS ring backing. Zone::Dma32 so the engine sees
-    // the address inside the 32-bit aperture without GTT
-    // intervention — the Render Command Streamer's RCS_START is a
-    // 32-bit register on Gen9..Gen13 and is interpreted as a guest-
-    // physical address when GTT isn't programmed (i915 calls this
-    // "ggtt unbound" mode; for v0 it's exactly what we want).
+    // Allocate the RCS ring backing and map it into the GGTT. RCS_START is
+    // always a GGTT address: the engine has no physical mode, so a physical
+    // address there makes it fetch commands from whatever page the firmware
+    // mapped at that offset.
     // The frame allocator zeroes the buffer, so the ring already
     // holds 1024 `MI_NOOP` (= 0x00000000) entries on return.
     auto r = mm::AllocDmaCoherent(kIntelRingBytes, mm::Zone::Dma32);
     if (!r.has_value())
         return ::duetos::core::Err{r.error()};
+    const u64 ring_va = (GgttInit(g) != 0) ? GgttMapPage(g, r.value().phys) : 0;
+    if (ring_va == 0)
+    {
+        mm::FreeDmaCoherent(r.value());
+        KLOG_WARN("drivers/gpu/intel", "no GGTT mapping for the RCS ring; ring left alone");
+        return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
+    }
     g_rcs_ring = r.value();
 
     arch::SerialWrite("[gpu/intel] rcs_ring_phys=");
@@ -663,9 +779,7 @@ void Probe(GpuInfo& g)
     // GuC / context-state bits we don't have:
     //   1) Drain any prior ring state — CTL=0 first.
     //   2) Reset head + tail to the start of the buffer.
-    //   3) Point RCS_START at the buffer's guest-physical base
-    //      (must be 4 KiB aligned; AllocDmaCoherent guarantees
-    //      page alignment).
+    //   3) Point RCS_START at the ring's GGTT address (4 KiB aligned).
     //   4) Re-enable with the length encoded in the high bits:
     //      `length` is (#pages - 1) << 12 — for a 1-page ring
     //      that's 0, AND the enable bit.
@@ -673,21 +787,18 @@ void Probe(GpuInfo& g)
     // Slice 1 precondition: real silicon power-gates the GT register
     // block, so hold forcewake on RENDER+GT (the two domains the RCS
     // 0x2000 block straddles) and un-stop the ring before programming
-    // it — otherwise the writes below are dropped on metal. Held for
-    // the boot. Reached only on a live Intel BAR0 (QEMU never gets
-    // here), and on a forcewake-ack miss the HEAD poll below still
-    // reports the failure uniformly, so we don't early-return.
+    // it — otherwise the writes below are dropped on metal. Held while the
+    // ring lives; every path that gives it up releases both. Reached only on
+    // a live Intel BAR0 (QEMU never gets here), and on a forcewake-ack miss
+    // the HEAD poll below still reports the failure uniformly, so we don't
+    // early-return.
     ForcewakeGetForRing(g);
     IntelRingUnstop(g);
-    // Slice 2: stand up the GGTT high window (the foundation batch-
-    // buffer execution in slice 3 maps its batch + surfaces through).
-    // Consumed there; standing it up here is harmless.
-    (void)GgttInit(g);
 
     Mmio32Write(g, kIntelRcsCtl, 0);
     Mmio32Write(g, kIntelRcsTail, 0);
     Mmio32Write(g, kIntelRcsHead, 0);
-    Mmio32Write(g, kIntelRcsStart, static_cast<u32>(g_rcs_ring.phys));
+    Mmio32Write(g, kIntelRcsStart, static_cast<u32>(ring_va));
     const u32 ctl = (static_cast<u32>(kIntelRingBytes - 0x1000u) & kIntelRingLengthMask) | kIntelRingEnable;
     Mmio32Write(g, kIntelRcsCtl, ctl);
 
@@ -721,7 +832,7 @@ void Probe(GpuInfo& g)
     for (u32 iter = 0; iter < kIterCap; ++iter)
     {
         head = Mmio32(g, kIntelRcsHead);
-        if (head == kSubmitBytes)
+        if (RingHeadReached(head, kSubmitBytes))
         {
             ring_live = true;
             break;
@@ -737,13 +848,16 @@ void Probe(GpuInfo& g)
 
     if (!ring_live)
     {
-        // Bring-up did not converge. Stop the RCS ring and confirm MODE_IDLE +
+        // Bring-up did not converge. The ring is given up like one that fails
+        // later: a restart must not arm it again. Stop the RCS ring and confirm MODE_IDLE +
         // CTL==0 before freeing the DMA ring; if the engine does not confirm
         // quiescence, quarantine the ring pages for the boot to prevent DMA UAF.
+        SetFlag(g_ring_retired, true);
         const bool quiesced = StopAndQuiesceRcsRing(g);
         const u32 final_head = Mmio32(g, kIntelRcsHead);
         const u32 final_tail = Mmio32(g, kIntelRcsTail);
         const u32 final_ctl = Mmio32(g, kIntelRcsCtl);
+        ForcewakePutForRing(g);
         KBP_PROBE_V(::duetos::debug::ProbeId::kGpuRingBringupFail, final_head);
         KLOG_WARN_V("drivers/gpu/intel", "RCS ring head never caught tail (head)", final_head);
         KLOG_DEBUG_V("drivers/gpu/intel", "RCS final tail", final_tail);
@@ -762,51 +876,34 @@ void Probe(GpuInfo& g)
         return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
     }
 
-    g_brought_up = true;
     g_intel_info_storage = g;
     g_intel_info = &g_intel_info_storage;
+    SetFlag(g_brought_up, true); // after what its readers use
     arch::SerialWrite("[gpu/intel/rcs] ring online head=tail=");
     arch::SerialWriteHex(head);
     arch::SerialWrite(" ctl=");
     arch::SerialWriteHex(ctl);
-    arch::SerialWrite(" phys=");
-    arch::SerialWriteHex(g_rcs_ring.phys);
+    arch::SerialWrite(" ggtt=");
+    arch::SerialWriteHex(ring_va);
     arch::SerialWrite("\n");
+    if (!VerifyRcsRing(g_intel_info_storage))
+        return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
     return {};
 }
 
 u32 IntelRcsStoreImmProbe(u32 value)
 {
-    if (!g_brought_up || g_intel_info == nullptr || g_rcs_ring.virt == nullptr)
+    if (!FlagIsSet(g_brought_up) || g_intel_info == nullptr || g_rcs_ring.virt == nullptr)
         return 0xFFFFFFFFu;
 
-    // Lazy-alloc the scratch on first call. One DMA-coherent page;
-    // we only need a dword but page-granularity is the allocator's
-    // minimum and lets the GPU touch the address through a normal
-    // DMA path. Use Zone::Dma32 to match the ring's addressability
-    // constraint (RCS_START is 32-bit).
-    if (g_rcs_scratch.virt == nullptr)
+    if (!EnsureRcsScratch(*g_intel_info))
     {
-        auto r = mm::AllocDmaCoherent(0x1000u, mm::Zone::Dma32);
-        if (!r.has_value())
-        {
-            KLOG_WARN("drivers/gpu/intel", "RCS store-imm: scratch alloc failed");
-            return 0xFFFFFFFFu;
-        }
-        g_rcs_scratch = r.value();
+        KLOG_WARN("drivers/gpu/intel", "RCS store-imm: no scratch page");
+        return 0xFFFFFFFFu;
     }
 
-    // Build the MI_STORE_DWORD_IMM packet (4 dwords on Gen9+).
-    // Layout per Intel's "Render Engine Command Streamer" PRM:
-    //   dw0 = opcode (0x20 << 23) | (length=2)  (length is total
-    //         dwords minus 2 per Intel convention)
-    //   dw1 = address bits 31:0
-    //   dw2 = address bits 63:32  (zero for our 32-bit physical
-    //         scratch — no GGTT translation needed since we cleared
-    //         the use_global_gtt bit)
-    //   dw3 = data to store
-    const u32 phys_lo = static_cast<u32>(g_rcs_scratch.phys & 0xFFFFFFFFu);
-    const u32 phys_hi = static_cast<u32>((g_rcs_scratch.phys >> 32) & 0xFFFFFFFFu);
+    // MI_STORE_DWORD_IMM, 4 dwords: opcode, address bits 31:0, address bits
+    // 63:32, data.
     u32* ring = static_cast<u32*>(g_rcs_ring.virt);
     const u64 ring_dwords = kIntelRingBytes / 4u;
 
@@ -826,8 +923,8 @@ u32 IntelRcsStoreImmProbe(u32 value)
         ofs_dw = 0;
     }
     ring[ofs_dw + 0] = kIntelMiStoreDwordImm;
-    ring[ofs_dw + 1] = phys_lo;
-    ring[ofs_dw + 2] = phys_hi;
+    ring[ofs_dw + 1] = static_cast<u32>(g_rcs_scratch_ggtt & 0xFFFFFFFFu);
+    ring[ofs_dw + 2] = static_cast<u32>(g_rcs_scratch_ggtt >> 32);
     ring[ofs_dw + 3] = value;
     const u32 new_tail = static_cast<u32>(((ofs_dw + 4u) * 4u) % kIntelRingBytes);
 
@@ -846,7 +943,7 @@ u32 IntelRcsStoreImmProbe(u32 value)
     bool engine_advanced = false;
     for (u32 iter = 0; iter < kIterCap; ++iter)
     {
-        if (Mmio32(*g_intel_info, kIntelRcsHead) == new_tail)
+        if (RingHeadReached(Mmio32(*g_intel_info, kIntelRcsHead), new_tail))
         {
             engine_advanced = true;
             break;
@@ -878,18 +975,13 @@ u32 IntelBatchExecProbe(u32 cookie)
     // with [MI_STORE_DWORD_IMM(scratch, cookie) ; MI_BATCH_BUFFER_END],
     // and dispatch it from the ring via MI_BATCH_BUFFER_START(GGTT).
     // If the engine fetched the batch through the GGTT and ran it, the
-    // (physical, gtt-bypass) scratch dword reads back `cookie`.
-    if (!g_brought_up || g_intel_info == nullptr || g_rcs_ring.virt == nullptr || !GgttReady())
+    // scratch dword reads back `cookie`.
+    if (!FlagIsSet(g_brought_up) || g_intel_info == nullptr || g_rcs_ring.virt == nullptr || !GgttReady())
         return 0xFFFFFFFFu;
     const GpuInfo& g = *g_intel_info;
 
-    if (g_rcs_scratch.virt == nullptr)
-    {
-        auto sr = mm::AllocDmaCoherent(0x1000u, mm::Zone::Dma32);
-        if (!sr.has_value())
-            return 0xFFFFFFFFu;
-        g_rcs_scratch = sr.value();
-    }
+    if (!EnsureRcsScratch(g))
+        return 0xFFFFFFFFu;
     auto* scratch = static_cast<volatile u32*>(g_rcs_scratch.virt);
     *scratch = 0xDEADBEEFu;
 
@@ -904,13 +996,11 @@ u32 IntelBatchExecProbe(u32 cookie)
         return 0xFFFFFFFFu;
     }
 
-    // Build the batch: store the cookie to the physical scratch, then
-    // end. The store targets a guest-physical address (GGTT-bypass),
-    // matching IntelRcsStoreImmProbe's convention.
+    // Build the batch: store the cookie to the scratch dword, then end.
     u32* b = static_cast<u32*>(batch.virt);
     b[0] = kIntelMiStoreDwordImm;
-    b[1] = static_cast<u32>(g_rcs_scratch.phys & 0xFFFFFFFFu);
-    b[2] = static_cast<u32>((g_rcs_scratch.phys >> 32) & 0xFFFFFFFFu);
+    b[1] = static_cast<u32>(g_rcs_scratch_ggtt & 0xFFFFFFFFu);
+    b[2] = static_cast<u32>(g_rcs_scratch_ggtt >> 32);
     b[3] = cookie;
     b[4] = kMiBatchBufferEnd;
     mm::DmaSyncForDevice(batch, 0, 0x1000u);
@@ -942,7 +1032,7 @@ u32 IntelBatchExecProbe(u32 cookie)
     bool advanced = false;
     for (u32 iter = 0; iter < kIterCap; ++iter)
     {
-        if (Mmio32(g, kIntelRcsHead) == new_tail)
+        if (RingHeadReached(Mmio32(g, kIntelRcsHead), new_tail))
         {
             advanced = true;
             break;
@@ -959,9 +1049,7 @@ u32 IntelBatchExecProbe(u32 cookie)
     {
         // Timeout: halt/disarm the RCS ring and quarantine the GGTT-mapped batch
         // page instead of freeing it while delayed GPU fetches may still target it.
-        (void)StopAndQuiesceRcsRing(g);
-        g_brought_up = false;
-        g_blt_color_fill_verified = false;
+        RetireRcsRing(g);
         QuarantineDma(batch);
         KLOG_WARN("drivers/gpu/intel",
                   "RCS batch-exec: HEAD did not catch TAIL; ring halted and batch DMA page quarantined");
@@ -969,6 +1057,13 @@ u32 IntelBatchExecProbe(u32 cookie)
     }
     mm::DmaSyncForCpu(g_rcs_scratch, 0, 4u);
     const u32 readback = *scratch;
+    // HEAD at TAIL is no proof that the batch ran when its cookie is not there:
+    // the engine may still fetch from the page (see IntelBltColorFillProbe).
+    if (readback != cookie)
+    {
+        QuarantineDma(batch);
+        return readback;
+    }
     // The batch's GGTT slot leaks (one high-window entry) — acceptable
     // for a one-shot boot probe; the page itself is freed.
     mm::FreeDmaCoherent(batch);
@@ -980,9 +1075,12 @@ u32 IntelBltColorFillProbe(u32 argb)
     // Escalation rung 4: the first ACCELERATED workload. GGTT-map an
     // OFFSCREEN 32-bpp page, XY_COLOR_BLT a solid colour into it, flush,
     // and read pixel[0] back over the CPU mapping. Never touches the
-    // live framebuffer (the safe pre-scanout proof). 0xFFFFFFFF on
+    // live framebuffer (the safe pre-scanout proof).
+    // GAP: 2D commands belong on the blitter ring; the render ring may refuse
+    // them, and fills then stay on the CPU - revisit with the BCS ring
+    // (Roadmap, Intel iGPU command submission, slice 4). 0xFFFFFFFF on
     // not-ready / failure. Gated; real-HW only.
-    if (!g_brought_up || g_intel_info == nullptr || g_rcs_ring.virt == nullptr || !GgttReady())
+    if (!FlagIsSet(g_brought_up) || g_intel_info == nullptr || g_rcs_ring.virt == nullptr || !GgttReady())
         return 0xFFFFFFFFu;
     const GpuInfo& g = *g_intel_info;
 
@@ -1047,7 +1145,7 @@ u32 IntelBltColorFillProbe(u32 argb)
     bool advanced = false;
     for (u32 iter = 0; iter < kIterCap; ++iter)
     {
-        if (Mmio32(g, kIntelRcsHead) == new_tail)
+        if (RingHeadReached(Mmio32(g, kIntelRcsHead), new_tail))
         {
             advanced = true;
             break;
@@ -1064,9 +1162,7 @@ u32 IntelBltColorFillProbe(u32 argb)
     {
         // Timeout: halt/disarm the RCS ring and quarantine the GGTT-mapped surface
         // page instead of freeing it while a delayed BLT write may still land.
-        (void)StopAndQuiesceRcsRing(g);
-        g_brought_up = false;
-        g_blt_color_fill_verified = false;
+        RetireRcsRing(g);
         QuarantineDma(surf);
         KLOG_WARN("drivers/gpu/intel",
                   "RCS blt-fill: HEAD did not catch TAIL; ring halted and surface DMA page quarantined");
@@ -1074,8 +1170,14 @@ u32 IntelBltColorFillProbe(u32 argb)
     }
     mm::DmaSyncForCpu(surf, 0, 4u);
     const u32 readback = px[0];
-    if (readback == argb)
-        g_blt_color_fill_verified = true;
+    // HEAD at TAIL is no proof that the fill is over when its colour is not
+    // there: it may still land, so the page must not be handed out again.
+    if (readback != argb)
+    {
+        QuarantineDma(surf);
+        return readback;
+    }
+    g_blt_color_fill_verified = true;
     mm::FreeDmaCoherent(surf); // GGTT slot leaks (one high-window entry) — fine for a one-shot probe
     return readback;
 }
@@ -1087,8 +1189,8 @@ bool IntelBltColorFillVerified()
 
 bool IntelBltColorFill(const BltSurfaceDescriptor& surface, u32 x, u32 y, u32 width, u32 height, u32 argb)
 {
-    if (!g_blt_color_fill_verified || !g_brought_up || g_intel_info == nullptr || g_rcs_ring.virt == nullptr ||
-        !GgttReady() || !IsBltSurfaceGeometryValid(surface.geometry) ||
+    if (!g_blt_color_fill_verified || !FlagIsSet(g_brought_up) || g_intel_info == nullptr ||
+        g_rcs_ring.virt == nullptr || !GgttReady() || !IsBltSurfaceGeometryValid(surface.geometry) ||
         !IsBltRectValid(surface.geometry, x, y, width, height) || !BltSurfacePhysicalRangeValid(surface))
     {
         return false;
@@ -1116,9 +1218,7 @@ bool IntelBltColorFill(const BltSurfaceDescriptor& surface, u32 x, u32 y, u32 wi
         // A timeout means the ring can no longer be trusted for this boot.
         // Halt the ring and disarm accelerated fills; callers continue with
         // their existing CPU implementation and no later operation is submitted.
-        (void)StopAndQuiesceRcsRing(*g_intel_info);
-        g_blt_color_fill_verified = false;
-        g_brought_up = false;
+        RetireRcsRing(*g_intel_info);
         KLOG_WARN("drivers/gpu/intel", "RCS blt-fill: serialized compose submission timed out; CPU fallback armed");
         return false;
     }
@@ -1128,7 +1228,7 @@ bool IntelBltColorFill(const BltSurfaceDescriptor& surface, u32 x, u32 y, u32 wi
 
 bool IsBroughtUp()
 {
-    return g_brought_up;
+    return FlagIsSet(g_brought_up);
 }
 
 void IntelRcsRingSelfTest()
@@ -1160,61 +1260,41 @@ void IntelRcsRingSelfTest()
         return;
     }
 
-    if (IsBroughtUp())
+    // Bringup ran the probes, because a build without self-tests needs their
+    // verdict too. This only reports what they found.
+    if (g_ring_check.ran)
     {
-        // Fire one MI_STORE_DWORD_IMM through the ring and verify
-        // the scratch dword reads back the value. This goes beyond
-        // the MI_NOOP-only liveness check: a wedged-but-running
-        // engine could advance HEAD on MI_NOOPs without actually
-        // executing meaningful work, but it cannot store a chosen
-        // value to a chosen address without honouring the opcode.
-        constexpr u32 kStoreImmCookie = 0xC0DEFACEu;
-        const u32 readback = IntelRcsStoreImmProbe(kStoreImmCookie);
-        if (readback == kStoreImmCookie)
+        if (g_ring_check.store != kStoreImmCookie)
         {
-            arch::SerialWrite("[gpu/intel/rcs] selftest PASS (ring online, MI_STORE_DWORD_IMM verified, "
-                              "scratch=0xC0DEFACE)\n");
-            // Escalation rung 3 (real-HW only): dispatch a GGTT-mapped
-            // batch via MI_BATCH_BUFFER_START. Informational — batch
-            // execution has never been proven on silicon, so a miss is
-            // "not yet working", not a regression; we don't fail the
-            // boot on it (unlike the store-imm rung, which a wedged
-            // engine genuinely regressing would trip).
-            constexpr u32 kBatchCookie = 0xBA7C0DE5u;
-            const u32 batch_rb = IntelBatchExecProbe(kBatchCookie);
-            if (batch_rb == kBatchCookie)
-                arch::SerialWrite("[gpu/intel/cmds] batch-exec PASS (GGTT MI_BATCH_BUFFER_START + store, "
-                                  "scratch=0xBA7C0DE5)\n");
-            else
-            {
-                arch::SerialWrite("[gpu/intel/cmds] batch-exec readback=");
-                arch::SerialWriteHex(batch_rb);
-                arch::SerialWrite(" (GGTT batch dispatch unverified on this part)\n");
-            }
-            // Escalation rung 4 (real-HW only): the first ACCELERATED
-            // workload — XY_COLOR_BLT into an offscreen surface, read
-            // the pixel back. Informational (never proven on silicon).
-            constexpr u32 kBltColor = 0xFF00FF00u;
-            const u32 blt_rb = IntelBltColorFillProbe(kBltColor);
-            if (blt_rb == kBltColor)
-                arch::SerialWrite("[gpu/intel/cmds] blt-fill PASS (XY_COLOR_BLT offscreen, pixel=0xFF00FF00)\n");
-            else
-            {
-                arch::SerialWrite("[gpu/intel/cmds] blt-fill readback=");
-                arch::SerialWriteHex(blt_rb);
-                arch::SerialWrite(" (2D BLT unverified on this part)\n");
-            }
+            // The engine accepts MI_NOOP but refuses or drops the store: a
+            // regression worth flagging on real Intel hardware.
+            KBP_PROBE_V(::duetos::debug::ProbeId::kBootSelftestFail, g_ring_check.store);
+            arch::SerialWrite("[gpu/intel/rcs] selftest FAIL (ring online but MI_STORE_DWORD_IMM readback=");
+            arch::SerialWriteHex(g_ring_check.store);
+            arch::SerialWrite(")\n");
             return;
         }
-        // The bring-up succeeded but the store-imm didn't land.
-        // On real Intel hardware that's a regression worth flagging
-        // (engine accepts NOOP, refuses or silently drops STORE).
-        // On QEMU / virtio (which we already filtered out via the
-        // "no Intel device" path earlier) we never get here.
-        KBP_PROBE_V(::duetos::debug::ProbeId::kBootSelftestFail, readback);
-        arch::SerialWrite("[gpu/intel/rcs] selftest FAIL (ring online but MI_STORE_DWORD_IMM readback=");
-        arch::SerialWriteHex(readback);
-        arch::SerialWrite(")\n");
+        arch::SerialWrite("[gpu/intel/rcs] selftest PASS (ring online, MI_STORE_DWORD_IMM verified, "
+                          "scratch=0xC0DEFACE)\n");
+        // Batch dispatch and the BLT have never been proven on silicon, so a
+        // miss there is "not yet working", not a failed boot.
+        if (g_ring_check.batch == kBatchCookie)
+            arch::SerialWrite("[gpu/intel/cmds] batch-exec PASS (GGTT MI_BATCH_BUFFER_START + store, "
+                              "scratch=0xBA7C0DE5)\n");
+        else
+        {
+            arch::SerialWrite("[gpu/intel/cmds] batch-exec readback=");
+            arch::SerialWriteHex(g_ring_check.batch);
+            arch::SerialWrite(" (GGTT batch dispatch unverified on this part)\n");
+        }
+        if (g_ring_check.fill == kBltProbeColor)
+            arch::SerialWrite("[gpu/intel/cmds] blt-fill PASS (XY_COLOR_BLT offscreen, pixel=0xFF00FF00)\n");
+        else
+        {
+            arch::SerialWrite("[gpu/intel/cmds] blt-fill readback=");
+            arch::SerialWriteHex(g_ring_check.fill);
+            arch::SerialWrite(" (2D BLT unverified on this part; ring stopped)\n");
+        }
         return;
     }
 
@@ -1232,9 +1312,12 @@ void IntelRcsRingSelfTest()
 void ResetStateForTest()
 {
     g_brought_up = false;
+    g_ring_retired = false;
+    g_ring_check = {};
     g_blt_color_fill_verified = false;
     g_rcs_ring = {};
     g_rcs_scratch = {};
+    g_rcs_scratch_ggtt = 0;
     g_intel_info_storage = {};
     g_intel_info = nullptr;
     g_blt_surface_mapping = {};

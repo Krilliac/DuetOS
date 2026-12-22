@@ -92,7 +92,7 @@ static void PutBe32(u8* p, u32 v)
 }
 
 // Index of the run holding the newest out-of-order segment, or oo_count when that data has been delivered since.
-static u32 NewestRange(const Tcb& t)
+DUETOS_NO_SANITIZE_WRAP static u32 NewestRange(const Tcb& t)
 {
     for (u32 i = 0; i < t.oo_count; ++i)
         if (u32(t.oo_newest - t.oo_ranges[i].left) < u32(t.oo_ranges[i].right - t.oo_ranges[i].left))
@@ -202,8 +202,9 @@ static u32 BuildOptionsWithAccEcn(const Tcb& t, u8 flags, u8* opts, u32 opt_budg
                 i += 8;
                 ++picked;
             }
-            for (u32 k = t.oo_count; k-- > 0 && picked < emit;)
+            for (u32 n = t.oo_count; n > 0 && picked < emit; --n)
             {
+                const u32 k = n - 1;
                 if (k == newest)
                     continue;
                 PutBe32(opts + i, t.oo_ranges[k].left);
@@ -1009,6 +1010,7 @@ bool NotifyParentAccept(Tcb& child)
     parent->backlog_ring[parent->backlog_head] = MakeId(u32(&child - &g_tcbs[0]), child.generation);
     parent->backlog_head = (parent->backlog_head + 1) % kListenBacklogMax;
     ++parent->backlog_count;
+    ++parent->backlog_arrivals;
     // The child graduates from half-open to accept-queued, so it stops
     // counting against the SYN backlog. The full-queue path above drops
     // the child, and DropTcb releases the half-open accounting there.
@@ -1083,7 +1085,7 @@ void DropTcb(u32 idx)
     SignalTcb(t, t.connect_wq);
     sched::WaitQueueWakeAll(&t.accept_wq);
     FreeTcbBuffers(t);
-    const u8 gen = u8(t.generation + 1);
+    const u64 gen = t.generation + 1;
     t.cc_algo = CcAlgo::Cubic;
     t.bbr = BbrState{};
     t.in_use = false;
@@ -1469,6 +1471,35 @@ static void ResetUnacceptableHandshakeAck(Tcb& t, u32 ack)
     SendSegment(t, kFlagRst, ack, 0, nullptr, 0);
 }
 
+// RFC 5961 §5.2: SND.UNA - MAX.SND.WND <= SEG.ACK <= SND.NXT. An older ACK inside that range is normal for reordered
+// data; anything else was not sent by a peer that sees our side of the connection.
+DUETOS_NO_SANITIZE_WRAP static bool SegmentAckAcceptable(const Tcb& t, u32 ack)
+{
+    const u32 behind = (t.snd_wnd > t.max_snd_wnd) ? t.snd_wnd : t.max_snd_wnd;
+    return AckInWindow(ack, t.snd_una - behind, t.snd_nxt);
+}
+
+// Answer an unacceptable ACK with our own state (RFC 9293 §3.10.7.4), at most kAckRepliesPerRound times per round and
+// connection (RFC 5961 §7): two ends that disagree about the sequence space would otherwise answer each other for ever.
+static void AnswerUnacceptableAck(Tcb& t)
+{
+    constexpr u32 kAckRepliesPerRound = 10;
+    constexpr u32 kAckReplyRoundMs = 5000;
+    const u64 now = NowTicks();
+    if (now - t.ack_reply_round_start >= MsToTicks(kAckReplyRoundMs))
+    {
+        t.ack_reply_round_start = now;
+        t.ack_replies = 0;
+    }
+    if (t.ack_replies >= kAckRepliesPerRound)
+    {
+        ++g_stats.ack_replies_suppressed;
+        return;
+    }
+    ++t.ack_replies;
+    SendSegment(t, kFlagAck, t.snd_nxt, t.rcv_nxt, nullptr, 0);
+}
+
 // The handshake completed: its round trip is the receiver's first RTT sample, unless a retransmit made it ambiguous
 // (Karn), and the first growth round starts now.
 static void NoteHandshakeDone(Tcb& t)
@@ -1634,12 +1665,34 @@ void DeliverSegment(u32 idx, const MacAddress& peer_mac, Ipv4Address peer_ip, co
         return;
     }
 
-    // Keep-alive liveness: any segment that passed the acceptability test (including the pure-ACK reply to a
-    // keep-alive probe, which the dup-ACK leg below would otherwise swallow) proves the peer is alive. Before this
-    // test a blind out-of-window segment must not keep a dead peer alive.
+    // The same section, step 5, and RFC 5961 §5: a segment whose ACK is missing or unacceptable is dropped here, before
+    // it can touch anything. Without this a sender who only hits the receive window could move the peer MAC and
+    // TS.Recent, keep a dead peer alive, and feed the reader data or a FIN.
+    if ((flags & kFlagAck) == 0)
+    {
+        ++g_stats.ack_missing;
+        return;
+    }
+    if (t.state == State::SynRcvd)
+    {
+        if (ack != t.snd_nxt)
+        {
+            ++g_stats.ack_unacceptable;
+            ResetUnacceptableHandshakeAck(t, ack);
+            return;
+        }
+    }
+    else if (!SegmentAckAcceptable(t, ack))
+    {
+        ++g_stats.ack_unacceptable;
+        AnswerUnacceptableAck(t);
+        return;
+    }
+
+    // Keep-alive liveness: any acceptable segment (including the pure-ACK reply to a keep-alive probe, which the dup-ACK
+    // leg below would otherwise swallow) proves the peer is alive.
     NoteKeepAliveActivity(t);
 
-    // Refresh peer MAC and timestamp state only after acceptability.
     t.peer_mac = peer_mac;
     // RFC 7323 4.3 (2): only a segment at or below the left window edge, with a TSval that does not run backwards, moves
     // TS.Recent. Taking it from an out-of-order segment would make PAWS drop the older segment that fills the gap.
@@ -1649,51 +1702,34 @@ void DeliverSegment(u32 idx, const MacAddress& peer_mac, Ipv4Address peer_ip, co
         t.ts_recent_age_ticks = NowTicks();
     }
 
-    // SYN_RCVD: expect ACK for our SYN+ACK.
+    // SYN_RCVD: this segment acknowledges our SYN+ACK.
     bool handshake_ack = false;
     if (t.state == State::SynRcvd)
     {
-        if ((flags & kFlagAck) != 0 && ack != t.snd_nxt)
+        handshake_ack = true;
+        if (t.accecn.mode == AccEcnMode::Accurate)
         {
-            ResetUnacceptableHandshakeAck(t, ack);
-            return;
-        }
-        if ((flags & kFlagAck) != 0)
-        {
-            handshake_ack = true;
-            if (t.accecn.mode == AccEcnMode::Accurate)
-            {
-                if (!AccEcnCompleteServerHandshake(t.accecn, seg_ace, po.has_accecn, po.accecn_opt))
-                    t.ecn_ok = false;
-            }
-            else
-            {
-                t.accecn.handshake = AccEcnHandshake::Established;
-            }
-            (void)UpdateSendWindow(t, seq, ack, win, flags);
-            t.snd_una = ack;
-            t.sack_high = ack; // seed the SACK scoreboard at snd_una.
-            t.rtx_count = 0;
-            for (u32 i = 0; i < kRtxQueueMax; ++i)
-                t.rtx_queue[i].len = 0;
-            t.rtx_deadline = 0;
-            NoteHandshakeDone(t);
-            t.state = State::Established;
-            if (NotifyParentAccept(t) && out_woke_accept != nullptr)
-                *out_woke_accept = true;
-            SignalTcb(t, t.connect_wq);
-            // Fall through to data processing.
+            if (!AccEcnCompleteServerHandshake(t.accecn, seg_ace, po.has_accecn, po.accecn_opt))
+                t.ecn_ok = false;
         }
         else
         {
-            return;
+            t.accecn.handshake = AccEcnHandshake::Established;
         }
+        (void)UpdateSendWindow(t, seq, ack, win, flags);
+        t.snd_una = ack;
+        t.sack_high = ack; // seed the SACK scoreboard at snd_una.
+        t.rtx_count = 0;
+        for (u32 i = 0; i < kRtxQueueMax; ++i)
+            t.rtx_queue[i].len = 0;
+        t.rtx_deadline = 0;
+        NoteHandshakeDone(t);
+        t.state = State::Established;
+        if (NotifyParentAccept(t) && out_woke_accept != nullptr)
+            *out_woke_accept = true;
+        SignalTcb(t, t.connect_wq);
+        // Fall through to data processing.
     }
-
-    // RFC 9293 §3.10.7.4 Step 5: in synchronized states, segments
-    // without ACK set are dropped.
-    if ((flags & kFlagAck) == 0)
-        return;
 
     // ESTABLISHED / FIN_WAIT_1 / FIN_WAIT_2 / CLOSE_WAIT / CLOSING /
     // LAST_ACK / TIME_WAIT: process ACK + ECN + data + FIN.
@@ -2011,11 +2047,11 @@ void HandleListenSyn(u32 listener_idx, const NetInterfaceSnapshot& interface, co
         return;
     }
     Tcb& child = g_tcbs[idx];
-    const u8 gen = u8(child.generation + 1);
+    const u64 gen = child.generation + 1;
     const TcbId parent_id = MakeId(listener_idx, parent.generation);
     ResetTcbStorage(child);
     child.generation = gen;
-    child.in_use = true;
+    MarkTcbLive(child);
     child.initializing = true;
     sync::SpinLockRelease(g_tcb_lock, lock_flags);
     if (!AllocTcbBuffers(child))
@@ -2121,11 +2157,11 @@ void HandleListenSynV6(u32 listener_idx, const NetInterfaceSnapshot& interface, 
         return;
     }
     Tcb& child = g_tcbs[idx];
-    const u8 gen = u8(child.generation + 1);
+    const u64 gen = child.generation + 1;
     const TcbId parent_id = MakeId(listener_idx, parent.generation);
     ResetTcbStorage(child);
     child.generation = gen;
-    child.in_use = true;
+    MarkTcbLive(child);
     child.initializing = true;
     sync::SpinLockRelease(g_tcb_lock, lock_flags);
     if (!AllocTcbBuffers(child))
@@ -2227,7 +2263,8 @@ void SetAcceptWakeCallback(AcceptWakeFn fn)
     __atomic_store_n(&g_accept_wake_cb, fn, __ATOMIC_RELEASE);
 }
 
-void OnSegment(u32 iface_index, const MacAddress& peer_mac, Ipv4Address peer_ip, const u8* tcp, u64 tcp_len, u8 ip_ecn)
+void OnSegment(u32 iface_index, const MacAddress& peer_mac, Ipv4Address peer_ip, Ipv4Address dst_ip, const u8* tcp,
+               u64 tcp_len, u8 ip_ecn)
 {
     using namespace internal;
     if (tcp == nullptr || tcp_len < 20)
@@ -2238,6 +2275,13 @@ void OnSegment(u32 iface_index, const MacAddress& peer_mac, Ipv4Address peer_ip,
     const NetInterfaceSnapshot& interface = interface_guard.snapshot();
     auto lock_flags = sync::SpinLockAcquire(g_tcb_lock);
     ++g_stats.segs_rx;
+    // The firewall judged the segment by the destination it carries, so it may only reach what lives at that address.
+    if (IpZero(interface.ip) || !IpEq(dst_ip, interface.ip))
+    {
+        ++g_stats.dst_not_ours;
+        sync::SpinLockRelease(g_tcb_lock, lock_flags);
+        return;
+    }
     const u16 src_port = (u16(tcp[0]) << 8) | u16(tcp[1]);
     const u16 dst_port = (u16(tcp[2]) << 8) | u16(tcp[3]);
     const u32 seq = (u32(tcp[4]) << 24) | (u32(tcp[5]) << 16) | (u32(tcp[6]) << 8) | u32(tcp[7]);

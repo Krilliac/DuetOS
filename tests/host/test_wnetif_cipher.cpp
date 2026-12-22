@@ -16,6 +16,8 @@ using duetos::core::ErrorCode;
 using duetos::net::Ipv4Address;
 using duetos::net::MacAddress;
 using duetos::net::NetTxFn;
+using duetos::net::wireless::CcmpProtect;
+using duetos::net::wireless::GcmpProtect;
 using duetos::net::wireless::kCcmpOverheadBytes;
 using duetos::net::wireless::kGcmpOverheadBytes;
 using duetos::net::wireless::kPackedSuiteCcmp128;
@@ -31,6 +33,7 @@ using duetos::net::wireless::WNetifCipherFromSuite;
 using duetos::net::wireless::WNetifCtx;
 using duetos::net::wireless::WNetifDecap;
 using duetos::net::wireless::WNetifEncap;
+using duetos::net::wireless::WNetifEncapGroup;
 using duetos::net::wireless::WNetifInjectDecrypted;
 
 u32 g_rx_calls = 0;
@@ -282,6 +285,223 @@ void TestTxTrampolineBoundsAndRebind()
     EXPECT_EQ(std::memcmp(ctx2->tk, kTk2, 16u), 0);
 }
 
+// ---------------------------------------------------------------------------
+// Group-addressed frames from the AP (IEEE 802.11-2020 12.5.3.4): decrypted
+// with the GTK the Key ID names, against that key's own replay counter.
+// ---------------------------------------------------------------------------
+constexpr u8 kGrpSta[6] = {0x02, 0x31, 0x32, 0x33, 0x34, 0x35};
+constexpr u8 kGrpAp[6] = {0x02, 0xD1, 0xD2, 0xD3, 0xD4, 0xD5};
+constexpr u8 kGrpPeer[6] = {0x02, 0x99, 0x98, 0x97, 0x96, 0x95};
+constexpr u8 kBroadcast[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+constexpr u8 kGrpTk[16] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+constexpr u8 kGtkA[16] = {0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7,
+                          0xA8, 0xA9, 0xAA, 0xAB, 0xAC, 0xAD, 0xAE, 0xAF};
+constexpr u8 kGtkB[16] = {0xB0, 0xB1, 0xB2, 0xB3, 0xB4, 0xB5, 0xB6, 0xB7,
+                          0xB8, 0xB9, 0xBA, 0xBB, 0xBC, 0xBD, 0xBE, 0xBF};
+constexpr u8 kZeroRsc[8] = {};
+
+// The AP's side of the link, built from the cipher primitives alone so the
+// test does not depend on the encapsulation helpers it checks. The MSDU is an
+// ARP request ("who has ... tell ..."); its bytes do not matter to the netif.
+u32 ApFrame(WNetifCipher cipher, const u8 key[16], u8 key_id, const u8 a1[6], const u8 a3[6], u64 pn, u8 (&wire)[256])
+{
+    u8 hdr[kWNetif80211Hdr] = {0x08, 0x42}; // Data, Protected | FromDS
+    std::memcpy(hdr + 4, a1, 6);
+    std::memcpy(hdr + 10, kGrpAp, 6);
+    std::memcpy(hdr + 16, a3, 6);
+    u8 msdu[36] = {0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00, 0x08, 0x06, 0x00, 0x01, 0x08, 0x00, 0x06, 0x04, 0x00, 0x01};
+    std::memcpy(msdu + 16, a3, 6);
+    std::memcpy(wire, hdr, sizeof(hdr));
+    u32 body = 0;
+    auto r = (cipher == WNetifCipher::Ccmp128) ? CcmpProtect(key, hdr, sizeof(hdr), pn, msdu, sizeof(msdu),
+                                                             wire + sizeof(hdr), sizeof(wire) - sizeof(hdr), &body)
+                                               : GcmpProtect(key, kGrpAp, pn, hdr, sizeof(hdr), msdu, sizeof(msdu),
+                                                             wire + sizeof(hdr), sizeof(wire) - sizeof(hdr), &body);
+    EXPECT_TRUE(r.has_value());
+    // The Key ID (bits 6..7 of the KeyId octet) is outside AAD and nonce.
+    wire[sizeof(hdr) + 3u] = static_cast<u8>(wire[sizeof(hdr) + 3u] | (key_id << 6u));
+    return static_cast<u32>(sizeof(hdr)) + body;
+}
+
+bool InstallGtk(WNetifCtx* ctx, u8 key_id, const u8 gtk[16], WNetifCipher cipher, const u8 rsc[8])
+{
+    return WNetifInstallGroupKey(ctx, key_id, gtk, cipher, rsc).has_value();
+}
+
+// The AP-side helper the software access point uses produces the same frame.
+void TestEncapGroupMatchesTheWireFormat()
+{
+    const u8 l3[28] = {0x00, 0x01, 0x08, 0x00, 0x06, 0x04, 0x00, 0x01, 0x02, 0x99, 0x98, 0x97, 0x96, 0x95};
+    u8 eth[42] = {};
+    std::memcpy(eth, kBroadcast, 6);
+    std::memcpy(eth + 6, kGrpPeer, 6);
+    eth[12] = 0x08u;
+    eth[13] = 0x06u;
+    std::memcpy(eth + 14, l3, sizeof(l3));
+    for (const WNetifCipher cipher : {WNetifCipher::Ccmp128, WNetifCipher::Gcmp128})
+    {
+        u8 want[256] = {};
+        u8 got[256] = {};
+        const u32 want_len = ApFrame(cipher, kGtkA, 2u, kBroadcast, kGrpPeer, 77u, want);
+        u32 got_len = 0;
+        EXPECT_TRUE(
+            WNetifEncapGroup(kGtkA, 2u, cipher, kGrpAp, 77u, eth, sizeof(eth), got, sizeof(got), &got_len).has_value());
+        EXPECT_EQ(got_len, want_len);
+        EXPECT_EQ(std::memcmp(got, want, want_len), 0);
+
+        // Neither helper takes the other one's frames.
+        EXPECT_FALSE(WNetifEncap(kGrpTk, cipher, kGrpSta, kGrpAp, /*from_ds=*/true, 1u, eth, sizeof(eth), got,
+                                 sizeof(got), &got_len)
+                         .has_value());
+        EXPECT_FALSE(
+            WNetifEncapGroup(kGtkA, 0u, cipher, kGrpAp, 1u, eth, sizeof(eth), got, sizeof(got), &got_len).has_value());
+        std::memcpy(eth, kGrpSta, 6);
+        EXPECT_FALSE(
+            WNetifEncapGroup(kGtkA, 1u, cipher, kGrpAp, 1u, eth, sizeof(eth), got, sizeof(got), &got_len).has_value());
+        std::memcpy(eth, kBroadcast, 6);
+    }
+}
+
+void TestGroupFramesFromAp()
+{
+    WirelessDevice wdev{};
+    const WNetifCipher kCiphers[2] = {WNetifCipher::Ccmp128, WNetifCipher::Gcmp128};
+    for (const WNetifCipher cipher : kCiphers)
+    {
+        WNetifCtx* ctx = WNetifBind(&wdev, 2u, kGrpSta, kGrpAp, kGrpTk, cipher);
+        EXPECT_NE(ctx, nullptr);
+        if (ctx == nullptr)
+            return;
+        EXPECT_TRUE(InstallGtk(ctx, 1u, kGtkA, cipher, kZeroRsc));
+        g_rx_calls = 0;
+        u8 wire[256] = {};
+
+        // A broadcast ARP request from a peer behind the AP reaches the stack
+        // as an 802.3 broadcast from that peer.
+        u32 len = ApFrame(cipher, kGtkA, 1u, kBroadcast, kGrpPeer, 100u, wire);
+        EXPECT_TRUE(WNetifInjectDecrypted(ctx, wire, len).has_value());
+        EXPECT_EQ(g_rx_calls, 1u);
+        EXPECT_EQ(g_last_rx_len, static_cast<u64>(14u + 28u));
+        EXPECT_EQ(std::memcmp(g_last_rx_buf, kBroadcast, 6), 0);
+        EXPECT_EQ(std::memcmp(g_last_rx_buf + 6, kGrpPeer, 6), 0);
+        EXPECT_EQ(g_last_rx_buf[12], static_cast<u8>(0x08u));
+        EXPECT_EQ(g_last_rx_buf[13], static_cast<u8>(0x06u));
+        EXPECT_EQ(ctx->rx_auth_fail, static_cast<u64>(0u));
+
+        // Multicast takes the same path.
+        const u8 mdns[6] = {0x01, 0x00, 0x5E, 0x00, 0x00, 0xFB};
+        len = ApFrame(cipher, kGtkA, 1u, mdns, kGrpPeer, 101u, wire);
+        EXPECT_TRUE(WNetifInjectDecrypted(ctx, wire, len).has_value());
+        EXPECT_EQ(g_rx_calls, 2u);
+        EXPECT_EQ(std::memcmp(g_last_rx_buf, mdns, 6), 0);
+
+        // Replayed group frame: refused and counted.
+        EXPECT_FALSE(WNetifInjectDecrypted(ctx, wire, len).has_value());
+        EXPECT_EQ(ctx->rx_replays, static_cast<u64>(1u));
+        EXPECT_EQ(g_rx_calls, 2u);
+
+        // The two counters are separate: a unicast PN below the group PN is new.
+        len = ApFrame(cipher, kGrpTk, 0u, kGrpSta, kGrpPeer, 5u, wire);
+        EXPECT_TRUE(WNetifInjectDecrypted(ctx, wire, len).has_value());
+        EXPECT_EQ(g_rx_calls, 3u);
+        EXPECT_EQ(ctx->rx_pn_seen, static_cast<u64>(5u));
+
+        // Our own broadcast, relayed back by the AP, is not a frame for us.
+        len = ApFrame(cipher, kGtkA, 1u, kBroadcast, kGrpSta, 102u, wire);
+        EXPECT_TRUE(WNetifInjectDecrypted(ctx, wire, len).has_value());
+        EXPECT_EQ(g_rx_calls, 3u);
+        EXPECT_EQ(ctx->rx_auth_fail, static_cast<u64>(0u));
+
+        // Rekey: Key ID 2 is unknown until its GTK is installed; Key ID 1 keeps
+        // working beside it for the frames still queued under the old key.
+        len = ApFrame(cipher, kGtkB, 2u, kBroadcast, kGrpPeer, 1u, wire);
+        EXPECT_FALSE(WNetifInjectDecrypted(ctx, wire, len).has_value());
+        EXPECT_TRUE(InstallGtk(ctx, 2u, kGtkB, cipher, kZeroRsc));
+        EXPECT_TRUE(WNetifInjectDecrypted(ctx, wire, len).has_value());
+        len = ApFrame(cipher, kGtkA, 1u, kBroadcast, kGrpPeer, 103u, wire);
+        EXPECT_TRUE(WNetifInjectDecrypted(ctx, wire, len).has_value());
+        EXPECT_EQ(g_rx_calls, 5u);
+    }
+}
+
+void TestGroupKeyMisuseRefused()
+{
+    WirelessDevice wdev{};
+    const WNetifCipher cipher = WNetifCipher::Ccmp128;
+    WNetifCtx* ctx = WNetifBind(&wdev, 2u, kGrpSta, kGrpAp, kGrpTk, cipher);
+    EXPECT_NE(ctx, nullptr);
+    if (ctx == nullptr)
+        return;
+    const u8 rsc[8] = {10, 0, 0, 0, 0, 0, 0, 0};
+    EXPECT_TRUE(InstallGtk(ctx, 1u, kGtkA, cipher, rsc));
+    g_rx_calls = 0;
+    u8 wire[256] = {};
+
+    struct Case
+    {
+        const u8* key;
+        u8 key_id;
+        const u8* a1;
+    };
+    // Group frame under the pairwise key, unicast frame under the GTK, and a
+    // unicast frame under the right key but a group Key ID.
+    const Case kCases[] = {
+        {kGrpTk, 0u, kBroadcast}, {kGrpTk, 1u, kBroadcast}, {kGtkA, 0u, kBroadcast},
+        {kGtkA, 0u, kGrpSta},     {kGtkA, 1u, kGrpSta},     {kGrpTk, 1u, kGrpSta},
+    };
+    for (const Case& c : kCases)
+    {
+        const u64 fails = ctx->rx_auth_fail;
+        const u32 len = ApFrame(cipher, c.key, c.key_id, c.a1, kGrpPeer, 50u, wire);
+        EXPECT_FALSE(WNetifInjectDecrypted(ctx, wire, len).has_value());
+        EXPECT_EQ(ctx->rx_auth_fail, fails + 1u);
+    }
+    EXPECT_EQ(g_rx_calls, 0u);
+
+    // The key's receive sequence counter is the floor: what the AP sent before
+    // we joined is a replay for us.
+    u32 len = ApFrame(cipher, kGtkA, 1u, kBroadcast, kGrpPeer, 10u, wire);
+    EXPECT_FALSE(WNetifInjectDecrypted(ctx, wire, len).has_value());
+    EXPECT_EQ(ctx->rx_replays, static_cast<u64>(1u));
+    len = ApFrame(cipher, kGtkA, 1u, kBroadcast, kGrpPeer, 11u, wire);
+    EXPECT_TRUE(WNetifInjectDecrypted(ctx, wire, len).has_value());
+    EXPECT_EQ(g_rx_calls, 1u);
+
+    // Installing the same key again (repeated handshake message), even under
+    // another Key ID, must not reopen the window.
+    EXPECT_TRUE(InstallGtk(ctx, 1u, kGtkA, cipher, kZeroRsc));
+    EXPECT_FALSE(WNetifInjectDecrypted(ctx, wire, len).has_value());
+    EXPECT_TRUE(InstallGtk(ctx, 2u, kGtkA, cipher, kZeroRsc));
+    len = ApFrame(cipher, kGtkA, 2u, kBroadcast, kGrpPeer, 11u, wire);
+    EXPECT_FALSE(WNetifInjectDecrypted(ctx, wire, len).has_value());
+    EXPECT_EQ(g_rx_calls, 1u);
+
+    // A key is good for one Key ID, the latest: the ID is not authenticated,
+    // so with two of them a frame would pass once under each.
+    len = ApFrame(cipher, kGtkA, 2u, kBroadcast, kGrpPeer, 12u, wire);
+    EXPECT_TRUE(WNetifInjectDecrypted(ctx, wire, len).has_value());
+    EXPECT_EQ(g_rx_calls, 2u);
+    wire[kWNetif80211Hdr + 3u] = static_cast<u8>((wire[kWNetif80211Hdr + 3u] & 0x3Fu) | (1u << 6));
+    EXPECT_FALSE(WNetifInjectDecrypted(ctx, wire, len).has_value());
+    EXPECT_EQ(g_rx_calls, 2u);
+    g_rx_calls = 1;
+
+    // Key ID 0 is the pairwise key's, 4 does not exist.
+    EXPECT_FALSE(InstallGtk(ctx, 0u, kGtkB, cipher, kZeroRsc));
+    EXPECT_FALSE(InstallGtk(ctx, 4u, kGtkB, cipher, kZeroRsc));
+    EXPECT_EQ(std::memcmp(ctx->tk, kGrpTk, 16), 0);
+
+    // A new association starts without group keys.
+    ctx = WNetifBind(&wdev, 2u, kGrpSta, kGrpAp, kGrpTk, cipher);
+    EXPECT_NE(ctx, nullptr);
+    len = ApFrame(cipher, kGtkA, 1u, kBroadcast, kGrpPeer, 200u, wire);
+    EXPECT_FALSE(WNetifInjectDecrypted(ctx, wire, len).has_value());
+    EXPECT_EQ(g_rx_calls, 1u);
+
+    // Too short to hold a header and a Key ID.
+    EXPECT_FALSE(WNetifInjectDecrypted(ctx, wire, kWNetif80211Hdr + 3u).has_value());
+}
+
 } // namespace
 
 int main()
@@ -290,5 +510,8 @@ int main()
     TestEncapDecapBothCiphersAndDirections();
     TestBindAndInjectReplay();
     TestTxTrampolineBoundsAndRebind();
+    TestEncapGroupMatchesTheWireFormat();
+    TestGroupFramesFromAp();
+    TestGroupKeyMisuseRefused();
     return ::duetos_host_test::finish_main("wnetif_cipher");
 }

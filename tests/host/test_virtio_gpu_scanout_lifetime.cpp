@@ -44,9 +44,14 @@
 #include "mm/frame_allocator.h"
 #include "mm/page.h"
 #include "mm/paging.h"
+#include "security/fault_domain.h"
+#include "time/timekeeper.h"
 
+#include <atomic>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <thread>
 #include <vector>
 
 using namespace duetos_host_test;
@@ -203,6 +208,17 @@ u32 g_head_sets = 0;       // SET_SCANOUTs seen for scanouts other than 0
 bool g_edid_error = false; // GET_EDID answers RESP_ERR_UNSPEC
 u32 g_edid_size = 128;     // size field of the GET_EDID response
 
+// The driver's clock runs this many times faster than real time, so a command
+// that never completes does not cost its whole budget in every test. The
+// slow-host test sets it to 1.
+std::atomic<u64> g_clock_speed{20};
+// Restart requests the driver made for the drivers/gpu fault domain.
+constexpr u32 kGpuDomainIdForTest = 7;
+u32 g_restart_marks = 0;
+// The next command is answered, but its completion is not published yet: the
+// test's own thread does that later.
+bool g_reply_later = false;
+
 u32 Responder(const u8* req, u32 req_len, u8* resp, u32 resp_cap)
 {
     if (req_len < 4 || resp_cap < 24)
@@ -210,6 +226,13 @@ u32 Responder(const u8* req, u32 req_len, u8* resp, u32 resp_cap)
     u32 type = 0;
     std::memcpy(&type, req, sizeof(type));
     ++g_cmds;
+    if (g_reply_later)
+    {
+        g_reply_later = false;
+        std::memset(resp, 0, 24);
+        std::memcpy(resp, &kRespOkNoData, sizeof(kRespOkNoData));
+        return 0;
+    }
     if (type == kCmdTransferToHost2d && req_len >= 40)
     {
         if (g_xfer_fault == Fault::kHang)
@@ -1373,6 +1396,86 @@ void TestTimeoutLeavesDmaBuffersUntouched()
     EXPECT_TRUE(VirtioGpuControlqHealthy());
 }
 
+u8* UsedRingOfBoundFunction()
+{
+    u32 lo = 0;
+    u32 hi = 0;
+    std::memcpy(&lo, g_bar + 0x30, sizeof(lo)); // queue_device
+    std::memcpy(&hi, g_bar + 0x34, sizeof(hi));
+    FakeRun* r = FindRun((static_cast<u64>(hi) << 32) | lo);
+    return r == nullptr ? nullptr : r->host;
+}
+
+// A host that needs 200 ms for one command (a snapshot, a blocked display, a
+// loaded machine) is slow, not broken: the flush waits for it, and the queue
+// stays usable.
+void TestSlowHostReplyIsNotAFault()
+{
+    using namespace duetos::drivers::gpu;
+    (void)BootFakeFunction();
+    EXPECT_TRUE(VirtioGpuFlushScanout(0, 0, 8, 8));
+    u8* used = UsedRingOfBoundFunction();
+    EXPECT_TRUE(used != nullptr);
+    if (used == nullptr)
+        return;
+
+    g_restart_marks = 0;
+    g_clock_speed = 1;
+    g_reply_later = true;
+    std::thread host(
+        [used]()
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            u16 idx = 0;
+            std::memcpy(&idx, used + 2, sizeof(idx));
+            const u32 elem[2] = {0u, 24u}; // descriptor 0, 24 bytes written
+            std::memcpy(used + 4 + (idx % 32u) * 8u, elem, sizeof(elem));
+            __atomic_store_n(reinterpret_cast<u16*>(used + 2), static_cast<u16>(idx + 1), __ATOMIC_RELEASE);
+        });
+    EXPECT_TRUE(VirtioGpuFlushScanout(0, 0, 8, 8));
+    host.join();
+    g_clock_speed = 20;
+    g_reply_later = false;
+    EXPECT_TRUE(VirtioGpuControlqHealthy());
+    EXPECT_EQ(g_restart_marks, 0u);
+    EXPECT_TRUE(VirtioGpuFlushScanout(0, 0, 8, 8));
+}
+
+// A host that never answers: the queue is poisoned, and the driver itself asks
+// for the restart that recovers it. One request per fault.
+void TestDeadHostRequestsOneDomainRestart()
+{
+    using namespace duetos::drivers::gpu;
+    (void)BootFakeFunction();
+    g_fb_width = 800;
+    g_fb_height = 600;
+    g_restart_marks = 0;
+    g_xfer_fault = Fault::kHang;
+    EXPECT_FALSE(VirtioGpuFlushScanout(0, 0, 8, 8));
+    EXPECT_FALSE(VirtioGpuControlqHealthy());
+    EXPECT_EQ(g_restart_marks, 1u);
+    EXPECT_FALSE(VirtioGpuFlushScanout(0, 0, 8, 8)); // already faulted: no second request
+    EXPECT_EQ(g_restart_marks, 1u);
+
+    // What the domain restart then does.
+    g_xfer_fault = Fault::kNone;
+    EXPECT_TRUE(VirtioGpuShutdown());
+    EXPECT_TRUE(VirtioGpuProbe(0, 3, 0).present);
+    EXPECT_TRUE(VirtioGpuBringUp());
+    EXPECT_TRUE(VirtioGpuRestoreScanout() == VirtioGpuRestoreResult::kRestored);
+    EXPECT_TRUE(VirtioGpuFlushScanout(0, 0, 8, 8));
+    EXPECT_EQ(g_restart_marks, 1u);
+
+    // A crash screen that cannot be shown must not ask for a restart.
+    g_restart_marks = 0;
+    g_xfer_fault = Fault::kHang;
+    GpuDomainTestSetPanic(true);
+    EXPECT_FALSE(VirtioGpuFlushScanout(0, 0, 8, 8));
+    GpuDomainTestSetPanic(false);
+    EXPECT_EQ(g_restart_marks, 0u);
+    g_xfer_fault = Fault::kNone;
+}
+
 // L17 BLOCKING #3: An idle GPU with a pending retired backing must NOT call
 // FreeContiguousFrames() (which acquires g_frame_lock) during panic mode.
 void TestPanicFlushSkipsRetiredBackingFree()
@@ -1813,7 +1916,26 @@ void InitcallAutoRegister(Phase, const char*, InitcallFn) {}
 {
     std::abort();
 }
+FaultDomainId FaultDomainFind(const char* name)
+{
+    return std::strcmp(name, "drivers/gpu") == 0 ? kGpuDomainIdForTest : kFaultDomainInvalid;
+}
+void FaultDomainMarkRestart(FaultDomainId id)
+{
+    if (id == kGpuDomainIdForTest)
+        ++g_restart_marks;
+}
 } // namespace duetos::core
+
+namespace duetos::time
+{
+u64 MonotonicNs()
+{
+    static const auto start = std::chrono::steady_clock::now();
+    const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start);
+    return 1u + static_cast<u64>(ns.count()) * g_clock_speed.load(std::memory_order_relaxed);
+}
+} // namespace duetos::time
 
 namespace duetos::debug
 {
@@ -2000,6 +2122,8 @@ int main()
     TestMirrorHeadsFollowPrimary();
     TestResetDropsMirrorsAndEdid();
     TestTimeoutLeavesDmaBuffersUntouched();
+    TestSlowHostReplyIsNotAFault();
+    TestDeadHostRequestsOneDomainRestart();
     TestPanicFlushSkipsRetiredBackingFree();
     TestMirrorDetachFailureVetoesDpmsOffAndBlankRestore();
     TestFailedFlushPreservesFullRedrawPending();

@@ -700,9 +700,10 @@ enum SyscallNumber : u64
     // SYS_WIN_MSGBOX — synchronous message-box surrogate. No
     // modal dialog is drawn in v0; the text + caption are
     // emitted to the serial console as a single [msgbox]
-    // record so the call is visible + debuggable, and IDOK is
-    // returned so callers that branch on the result continue
-    // along the "user clicked OK" path.
+    // record so the call is visible + debuggable, if the caller
+    // holds kCapSerialConsole (control bytes show as '?'). IDOK
+    // is returned either way, so callers that branch on the
+    // result continue along the "user clicked OK" path.
     //   rdi = user pointer to NUL-terminated ASCII text
     //         (bounded to kWinMsgBoxTextMax)
     //   rsi = user pointer to NUL-terminated ASCII caption
@@ -1361,7 +1362,8 @@ enum SyscallNumber : u64
     //         (handle not in caller's table, target dead, etc.).
     //
     // Cap-gated on kCapDebug because the same operation accepts a
-    // foreign handle. The scheduler resolves the row's immutable
+    // foreign handle (a creator may still RESUME its own child, see
+    // SYS_THREAD_RESUME). The scheduler resolves the row's immutable
     // TID under its lifetime lock; no Task pointer escapes into
     // the process handle table.
     SYS_THREAD_SUSPEND = 135,
@@ -1373,6 +1375,9 @@ enum SyscallNumber : u64
     // pushes it onto the runqueue Ready); a resume that hits
     // count == 0 is a no-op returning 0. Resume on a thread
     // with prior count > 1 just decrements without unparking.
+    // The thread handle a spawn returned for the caller's own child
+    // needs no kCapDebug while the child's authority stays within
+    // the caller's (ProcessMayControlChild).
     SYS_THREAD_RESUME = 136,
 
     // SYS_THREAD_GET_CONTEXT — read the suspended target's
@@ -1497,7 +1502,10 @@ enum SyscallNumber : u64
     //                           proc handle → walk every Task whose
     //                           process == target and signal each
     //                           for termination; cap-gated on
-    //                           kCapDebug for the foreign case).
+    //                           kCapDebug for the foreign case, except
+    //                           through the handle a spawn returned for
+    //                           the caller's own child, which needs only
+    //                           ProcessMayControlChild).
     //                           rsi = exit status (passed through to
     //                           SchedExit on the self path).
     //                           rax = number of tasks signalled, or
@@ -1861,6 +1869,8 @@ enum SyscallNumber : u64
     //         (whose r10 high half is always zero): r10 = initial
     //         count, r9 = maximum count (non-zero, >= initial). It
     //         names the same object kind as type 2.
+    //   rdi | 0x100 asks whether the object was already there: then
+    //         bit 31 of the returned handle is set. Strip it.
     // Returns: handle (with kWin32{Mutex,Event,Semaphore}Base
     // bias added) on success, (u64)-1 on bad params / OOM /
     // open-only-miss.
@@ -2011,6 +2021,9 @@ enum SyscallNumber : u64
     //         7 = capture bit depth (16 if capture active)
     //         8 = current playback DMA StreamPos() in bytes
     //         9 = current capture DMA CaptureStreamPos() in bytes
+    //        10 = 1 + frames this process has written to stream rsi and
+    //             not yet heard, 0 if there is no active playback output
+    //   rsi = u64 stream id 0..7 of SYS_AUDIO_WRITE (op 10 only)
     // Returns the queried value, or 0 on bad op / no device.
     SYS_AUDIO_DEVICE_INFO = 198,
 
@@ -2019,10 +2032,13 @@ enum SyscallNumber : u64
     // Backs Win32 winmm `waveOutWrite`.
     //   rdi = const i16* user pointer to PCM samples [L,R,L,R,...]
     //   rsi = u64 byte length of the PCM buffer
+    //   rdx = u64 stream id 0..7: each stream of a process has its own
+    //         write position, all of them are mixed
     // The kernel bounded-copies (CopyFromUser, capped at the
-    // backend ring size), writes from frame offset 0, and flips the
-    // stream RUN bit. Returns the number of frames accepted, or 0
-    // if no audio backend is active / bad arguments. Audible output
+    // backend ring size), mixes at the stream's write position and
+    // flips the stream RUN bit. Returns the number of frames accepted
+    // (short when the ring is full), or 0 if no audio backend is
+    // active / bad arguments. Audible output
     // additionally requires a routed codec path (see
     // subsystems::audio::CodecRouted) — absent on QEMU virtual
     // codecs, where the bytes are still DMA'd.
@@ -2081,7 +2097,8 @@ enum SyscallNumber : u64
     //   rdi = const char* user name      // bare pipe name (no
     //                                    //  "\\.\pipe\" prefix; the
     //                                    //  userland thunk strips it)
-    //   rsi = u64 name_len_cap           // bounds the name copy
+    //   rsi = u64 name_len               // without the terminator, which
+    //                                    //  must follow (0 = up to the cap)
     //   rdx = u64 open_mode              // PIPE_ACCESS_INBOUND (1)
     //                                    //  or PIPE_ACCESS_OUTBOUND (2);
     //                                    //  PIPE_ACCESS_DUPLEX (3) is
@@ -2102,11 +2119,12 @@ enum SyscallNumber : u64
     // recognition in `userland/libs/kernel32`.
     //
     //   rdi = const char* user name      // bare pipe name
-    //   rsi = u64 name_len_cap
+    //   rsi = u64 name_len                 // as for SYS_NAMED_PIPE_CREATE
     // Returns an opaque positive Win32 file handle with low tag 0x100 through
     // 0x10F and non-zero generation in bits 12 through 30 for the client end
     // on success, (u64)-1 on miss (name not registered, server end
-    // already closed) or handle-table full. The client's handle
+    // already closed) or handle-table full, (u64)-2 while the server has a
+    // client that it has not disconnected (ERROR_PIPE_BUSY). The client's handle
     // does not touch the registry on close — it's an ordinary
     // pipe-pool handle from that point onward.
     SYS_NAMED_PIPE_OPEN = 203,

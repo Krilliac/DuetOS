@@ -61,6 +61,12 @@ void WirelessDataPlaneSelfTest()
     KASSERT(IpEq(lease.ip, lease_ip), "net/wireless/data", "leased IP is not the gateway's pool address");
     KASSERT(IpEq(duetos::net::InterfaceIp(kIface), lease_ip), "net/wireless/data", "iface IP not rebound to lease");
 
+    // The gateway answers DHCP by broadcast, so the lease above can only have
+    // come in under the group key message 3 delivered.
+    KASSERT(drv.ap_group_pn != 0, "net/wireless/data", "DHCP replies were not sent under the GTK");
+    KASSERT(drv.netif->group_keys[drv.sta_group_index - 1u].pn_seen != 0, "net/wireless/data",
+            "no group-addressed frame was accepted");
+
     // ICMP: ping the gateway. ARP for gw_ip was auto-seeded by the
     // stack from the inbound DHCP IPv4 frames.
     duetos::net::NetPingArm(0xBEEF, 1);

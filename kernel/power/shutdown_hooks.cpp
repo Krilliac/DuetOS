@@ -7,7 +7,8 @@
  *   Filesystem     session-restore (SESSION.CFG), klog-persist (KERNEL.LOG)
  *   BlockFlush     block-flush: BlockDeviceFlush on every live whole device
  *                  (virtio-blk, NVMe, AHCI, USB MSC, RAID, ...)
- *   ControllerOff  nvme-shn (CC.SHN normal shutdown), ahci-standby
+ *   ControllerOff  fat32-clean (mark FAT32 volumes clean and freeze them),
+ *                  nvme-shn (CC.SHN normal shutdown), ahci-standby
  *                  (flush + STANDBY IMMEDIATE on power-off + port stop)
  *
  * It also installs PowerFlushStorage as the S3 / S0ix pre-prepare flush.
@@ -23,6 +24,7 @@
 #include "drivers/storage/ahci.h"
 #include "drivers/storage/block.h"
 #include "drivers/storage/nvme.h"
+#include "fs/fat32.h"
 #include "log/klog.h"
 #include "log/klog_persist.h"
 #include "power/suspend.h"
@@ -118,6 +120,27 @@ void BlockFlushAllHook(ShutdownKind /*kind*/)
     arch::SerialWrite(line);
 }
 
+// The last file system writes: every writable FAT32 volume is made durable,
+// marked clean and frozen, so the next boot has nothing to repair.
+void Fat32CleanHook(ShutdownKind /*kind*/)
+{
+    const fs::fat32::Fat32FreezeResult r = fs::fat32::Fat32FreezeForShutdown();
+
+    // Structural sentinel, one write (the shutdown smoke greps it).
+    char line[96];
+    constexpr u32 kTextCap = sizeof(line) - 1u; // one byte kept for '\n'
+    u32 len = 0;
+    AppendStr(line, kTextCap, &len, "[shutdown] fat32-clean clean=");
+    AppendDec(line, kTextCap, &len, r.clean);
+    AppendStr(line, kTextCap, &len, " dirty=");
+    AppendDec(line, kTextCap, &len, r.dirty);
+    AppendStr(line, kTextCap, &len, " busy=");
+    AppendDec(line, kTextCap, &len, r.busy);
+    line[len++] = '\n';
+    line[len] = '\0';
+    arch::SerialWrite(line);
+}
+
 } // namespace
 
 void PowerShutdownInit()
@@ -132,6 +155,10 @@ void PowerShutdownInit()
     PowerShutdownRegister("session-restore", ShutdownPhase::Filesystem, &SessionRestoreHook);
     PowerShutdownRegister("klog-persist", ShutdownPhase::Filesystem, &KlogPersistHook);
     PowerShutdownRegister("block-flush", ShutdownPhase::BlockFlush, &BlockFlushAllHook);
+    // Not a Filesystem-phase hook: that phase also runs before S3 / S0ix, and
+    // a resumed system must keep writing. First in its phase, so the devices
+    // are still online; it flushes them itself.
+    PowerShutdownRegister("fat32-clean", ShutdownPhase::ControllerOff, &Fat32CleanHook);
     PowerShutdownRegister("nvme-shn", ShutdownPhase::ControllerOff, &drivers::storage::NvmeShutdownPrepare);
     PowerShutdownRegister("ahci-standby", ShutdownPhase::ControllerOff, &drivers::storage::AhciShutdownPrepare);
 

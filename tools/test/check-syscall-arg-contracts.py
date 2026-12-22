@@ -35,6 +35,11 @@ WHAT
          trampoline call (`iphlp_sock_op`, `ws2_op`, `wininet_op`, `ws2op*`)
          binds every `frame->{rsi,rdx,r10,r8,r9}` slot inspected by the kernel.
 
+    4. Path-taking SYS_FILE_* calls through the i386 `duet_syscallN` trampolines:
+       - SHORT_FILE_SYSCALL: fewer arguments than the kernel reads (it needs the
+         path length next to every path, and the out-buffer + capacity for the
+         attribute query), so the handler sees register garbage and fails.
+
 USAGE
     python3 tools/test/check-syscall-arg-contracts.py [--root <repo>]
               [--ratchet] [--baseline] [--json]
@@ -216,6 +221,36 @@ def parse_operands(section: str) -> list[dict[str, str | None]]:
 
 def extract_string_literals(section: str) -> str:
     return "\n".join(re.findall(r'"((?:\\.|[^"\\])*)"', section))
+
+
+# Syscalls whose handlers read a path length (and more) after the path.
+FILE_SYSCALL_ARITY = {
+    "SYS_FILE_OPEN": 2,
+    "SYS_FILE_CREATE": 4,
+    "SYS_FILE_UNLINK": 2,
+    "SYS_FILE_RENAME": 4,
+    "SYS_FILE_QUERY_ATTRIBUTES": 4,
+}
+FILE_SYSCALL_NUMBERS = {
+    "20": "SYS_FILE_OPEN",
+    "44": "SYS_FILE_CREATE",
+    "143": "SYS_FILE_UNLINK",
+    "144": "SYS_FILE_RENAME",
+    "151": "SYS_FILE_QUERY_ATTRIBUTES",
+}
+_FILE_CALL = re.compile(r"\bduet_syscall([0-6])\s*\(\s*(\d+|SYS_FILE_[A-Z_]+)\b")
+
+
+def scan_file_syscall_arity(rel: str, clean: str, findings: list[Finding]) -> None:
+    for m in _FILE_CALL.finditer(clean):
+        supplied = int(m.group(1))
+        name = FILE_SYSCALL_NUMBERS.get(m.group(2), m.group(2))
+        needed = FILE_SYSCALL_ARITY.get(name)
+        if needed is not None and supplied < needed:
+            line_no = clean.count("\n", 0, m.start()) + 1
+            findings.append(
+                Finding(rel, line_no, "SHORT_FILE_SYSCALL", f"{name} needs {needed} argument(s), call passes {supplied}")
+            )
 
 
 _INT80_INSN = re.compile(r"\bint\s*\$0x80\b")
@@ -559,6 +594,7 @@ def audit_repo(root: Path) -> AuditResult:
         if rel.endswith(".h"):
             all_wrappers.update(w_slots)
         cleaned_files.append((rel, clean, w_slots))
+        scan_file_syscall_arity(rel, clean, findings)
 
     for rel, clean, local_slots in cleaned_files:
         merged_slots = dict(all_wrappers)

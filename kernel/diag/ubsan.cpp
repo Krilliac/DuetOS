@@ -34,7 +34,8 @@ namespace
 // Per-handler total — saturating per class BB. An adversarial path
 // that keeps hitting one UBSAN handler cannot wrap the report count
 // to zero and fool the "report freshness" health probe.
-constinit util::SatU64 g_reports = 0;
+// Atomic: reports come from any CPU and any context.
+constinit util::SatAtomicU64 g_reports = 0;
 
 // Pointer-sanity guard for handler arguments. The compiler emits
 // UBSan handler calls with a static metadata pointer that's always

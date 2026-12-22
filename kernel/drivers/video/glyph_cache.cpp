@@ -1,9 +1,11 @@
 #include "drivers/video/glyph_cache.h"
 
+#include "util/compiler.h"
+
 namespace duetos::drivers::video
 {
 
-u32 GlyphCache::BucketOf(const GlyphCacheKey& key)
+DUETOS_NO_SANITIZE_WRAP u32 GlyphCache::BucketOf(const GlyphCacheKey& key)
 {
     // One multiplicative mix over the whole key; the high bits are the well
     // mixed ones. Faces differ in their high address bits, glyphs in the low

@@ -153,7 +153,7 @@ syscall table:
 | keyrings | [`keyrings.cpp`](../../kernel/subsystems/linux/keyrings.cpp) | `add_key` / `request_key` / `keyctl` key-management calls. |
 | SysV IPC | [`sysv_ipc.cpp`](../../kernel/subsystems/linux/sysv_ipc.cpp) | `shmget`/`shmat`, `semget`/`semop`, `msgget`/`msgsnd` System V IPC. |
 | POSIX mqueues | [`msg_queues.cpp`](../../kernel/subsystems/linux/msg_queues.cpp) | `mq_open` / `mq_timedsend` / `mq_timedreceive` message queues. |
-| async I/O | [`syscall_async_io.cpp`](../../kernel/subsystems/linux/syscall_async_io.cpp) | `io_setup` / `io_submit` (Linux AIO). |
+| epoll, timerfd, signalfd | [`syscall_async_io.cpp`](../../kernel/subsystems/linux/syscall_async_io.cpp) | `epoll_ctl` / `epoll_wait` (see "epoll modes" below), `timerfd_*`, `signalfd4`. |
 | io_uring | [`extra_syscalls.cpp`](../../kernel/subsystems/linux/extra_syscalls.cpp) → [`fs/io_uring.cpp`](../../kernel/fs/io_uring.cpp), engine in [`fs/io_uring_engine.h`](../../kernel/fs/io_uring_engine.h) | `io_uring_setup` / `io_uring_enter` / `io_uring_register` (425-427); contract below. |
 | pidfd / splice | [`pidfd_splice.cpp`](../../kernel/subsystems/linux/pidfd_splice.cpp) | `pidfd_open` / `pidfd_send_signal` / `pidfd_getfd` plus `splice` / `tee` / `vmsplice`. |
 
@@ -177,6 +177,13 @@ KFile reference *is* the per-pool reference, so no explicit `*Retain`
 belongs at the call site. `flags` must be zero and the returned
 descriptor is close-on-exec, matching `pidfd_getfd(2)`. States 2
 (regular file), 11 (dirfd) and 14 (memfd) stay unshareable.
+
+**A directory fd stays in its process.** Its snapshot is a slot of the
+process that opened it, so `sendmsg(SCM_RIGHTS)` refuses it with `EINVAL`
+before sending anything (Linux would pass it), and `epoll_ctl` refuses it
+with `EPERM`, as Linux does. The check is `ipc::KFileIsOwnerBound`. The
+`KFile` also holds a reference on its owner, so a short hold elsewhere can
+be the last one to let go.
 
 **SysV shm isolation.** An `IPC_PRIVATE` (`key == 0`) shared-memory segment
 carries no sharing token, so `shmat` refuses attach from any pid other than
@@ -241,9 +248,17 @@ portable `IoUringEngine` runs the ring:
   intact) or wholly after (ring already gone); the dispatcher does no
   pre-check of its own. Lock order: `vm_transaction_lock` ->
   `g_io_uring_lock` (dropped before every address-space edit).
+- *Ring frames are freed only after their PTEs are gone.* If the address space
+  refuses to unmap a ring (a kernel write lease covers one of its pages), the
+  mapping, its `map_refs` and the frames stay as they were and `munmap` returns
+  `-EBUSY`, as it does for a memfd mapping. At process exit such a mapping is
+  dropped after the address space is destroyed. `execve` unmaps every ring of the
+  caller together with its memfd mappings, and so does the native `SYS_EXECVE`
+  (which refuses to run with memfd mappings).
 
 Host coverage: `tests/host/test_iouring_nodrop_link_w3be.cpp`,
-`test_iouring_b2_wave16.cpp` and `test_linux_munmap_uring_seal_w3s.cpp`
+`test_iouring_b2_wave16.cpp`, `test_iouring_refused_unmap.cpp` (refused unmap,
+exit, execve) and `test_linux_munmap_uring_seal_w3s.cpp`
 (munmap/mseal transaction, with the source contract in
 `tools/test/test-linux-mmap-vm-receipt-contract.py`); boot coverage: `[io-uring-selftest] PASS`
 (deferred link, GETEVENTS `-ETIME`, `-EINTR`, and a wait that outlives the
@@ -293,7 +308,11 @@ never steps back) and CLOCK_REALTIME advances by the time asleep. POSIX timers
 on CLOCK_BOOTTIME keep their own kind (`kLinuxTimerClockBoottime`): their
 deadlines live on the monotonic axis and a `TIMER_ABSTIME` value (read from
 `clock_gettime(CLOCK_BOOTTIME)`) has `BoottimeOffsetNs()` subtracted
-(`LinuxTimerAbsBoottimeToMono`), so `clock_gettime(7) + X` fires X later.
+(`LinuxTimerAbsBoottimeToMono`), so `clock_gettime(7) + X` fires X later. Every
+`TIMER_ABSTIME` value is converted from the reading `clock_gettime` gives
+(`LinuxClockAxisNowNs`), not from `time::MonotonicNs()` or the RTC, when the timer is
+armed. GAP: drift between the two while the timer runs is not followed. Host test:
+`linux_posix_timer_clock`.
 GAP: a BOOTTIME timer still pending across an S3 sleep is not pulled earlier
 by that sleep (relative arms, and absolute arms converted before it).
 `clock_nanosleep(CLOCK_BOOTTIME, TIMER_ABSTIME)` re-reads the BOOTTIME clock
@@ -335,7 +354,7 @@ kernel honours `PT_INTERP` and maps the interpreter (see
 | `writev` | On a file (RamVol, ramfs, FAT32, DuetFS, ext4, NTFS, exFAT) or a memfd the vector is gathered into one 4 KiB unit per `WriteRegularAcquired` / `WriteMemfdAcquired` call (one OFD guard hold, one append section), so a record of up to 4 KiB spread over several elements lands contiguously. GAP: a longer vector is committed in 4 KiB units. Pipes, sockets, ptys, `/dev` devices (including `/dev/tty`) and cgroup control files go element by element through `write` (a cgroup file takes one command per write). |
 | `preadv2` / `pwritev2` | Offset -1 means the current file position, which advances (readv / writev). Accepted flags: `RWF_HIPRI` (no-op), `RWF_DSYNC` / `RWF_SYNC` (the fsync path runs before return; a flush error replaces the count), `RWF_APPEND` (written at the live end whatever the offset; the position moves only for offset -1; a pipe at an explicit offset is `-ESPIPE`). `RWF_NOWAIT`, `RWF_NOAPPEND`, `RWF_ATOMIC`, `RWF_DONTCACHE` and unknown bits are `-EOPNOTSUPP`. |
 | `fsync` / `fdatasync` / `sync_file_range` | Flush the device holding the file: FAT32 `Fat32SyncStatus`, DuetFS `BlockDeviceFlush` on the fd's block handle (a device with no flush command is not an error). A directory fd flushes the FAT32 or DuetFS volume its path maps to in the caller's namespace, so `fsync(dirfd)` after a rename makes the rename durable (GAP: a directory renamed or removed while open is judged by what its path names now). RamVol, ramfs and memfd return 0; ext4, NTFS and exFAT are read-only through this ABI and return 0 without a flush. Only a caller holding `kCapFsWrite` flushes; without it there is nothing of its own to flush and the call returns 0, so a sandboxed ELF cannot issue device flushes. A tty, pipe, eventfd, socket or virtual `/dev`, `/proc`, cgroup file is `-EINVAL` (`sync_file_range`: `-ESPIPE` for streams and devices, unknown flags or a negative range `-EINVAL`, and only `SYNC_FILE_RANGE_WRITE` flushes). GAP: dirty `MAP_SHARED` pages reach the backend at `msync` / `munmap`, not `fsync`. `sync` flushes every writable FAT32 volume (`Fat32SyncStatus`) and every registered on-disk DuetFS mount (`DiskMountFlush`) through the fs layer when the caller holds `kCapFsWrite` and always returns 0; `syncfs(fd)` is `fsync(fd)`'s per-volume flush, with `-EINVAL` (pipe, tty, virtual file) mapped to 0 (`syscall_stub.cpp`). `NtFlushBuffersFile` forwards to `fsync` and treats `-EINVAL` (a pipe) as success, as `FlushFileBuffers` does. Host test: `test_linux_file_io_w3ubc`. |
-| `chmod` / `fchmod` / `fchmodat` / `fchmodat2`, `chown` / `fchown` / `lchown` / `fchownat` | Need `kCapFsWrite` and an existing target. RamVol stores the permission bits (`IN_ATTRIB`), and Linux `stat` / `fstat` report the stored RamVol mode. FAT32 / exFAT: silent no-op whatever the mode or owner (vfat `quiet`), `-EROFS` on a read-only volume or mount; exFAT is read-only through the Linux ABI, so today it answers `-EROFS`. Ext4 / NTFS are read-only tiers through the Linux ABI and always answer `-EROFS` (even for the reported mode or unchanged owner). The quiet rule needs the `stat` answer itself to come from FAT32 / exFAT (`StatIsFat32Node` checks st_dev / st_ino), so the virtual `/dev`, `/proc` and cgroup objects and `/proc/self/fd/N` links never take it. DuetFS stores the bits too (owner decision 2026-12-13): chmod writes `mode & 07777` (permission, setuid, setgid, sticky; the file type never changes) into the node, publishes `IN_ATTRIB`, and `stat` / `fstat` / `statx` report it; a read-only mount or device is `-EROFS`. The path form resolves and stores in one locked DuetFS call; the fd form addresses the node by id and refuses (`-EIO`) a node id the fd no longer owns (check and store are one call under the node-retirement lock); a directory fd is judged by the path it was opened with, and one whose directory was removed succeeds without effect, as Linux succeeds on the orphaned inode. The DuetFS arm needs the `stat` identity (st_dev 5, st_ino the node) to match, so virtual paths under a DuetFS root are never claimed. ramfs / virtual objects: only the mode `stat` reports succeeds, anything else is `-EPERM`; chown accepts only uid/gid 0 or -1 on every backend except FAT32 / exFAT (quiet) and ext4 / NTFS (`-EROFS`); DuetFS stores no owner. `fchmodat2(AT_SYMLINK_NOFOLLOW)` on a symlink is `-EOPNOTSUPP`. Mode bits are metadata only: nothing enforces them, authority stays capability-based. GAP: chmod through a `/proc/self/fd/N` link to a DuetFS file is judged by the reported mode. Host tests: `test_w3u_bd_fs_metadata`, `test_w3u_bd_ramvol_wiring`, DuetFS crate `mode_tests.rs`. |
+| `chmod` / `fchmod` / `fchmodat` / `fchmodat2`, `chown` / `fchown` / `lchown` / `fchownat` | Need `kCapFsWrite` and an existing target. RamVol stores the permission bits (`IN_ATTRIB`), and Linux `stat` / `fstat` report the stored RamVol mode. FAT32 / exFAT: silent no-op whatever the mode or owner (vfat `quiet`), `-EROFS` on a read-only volume or mount; exFAT is read-only through the Linux ABI, so today it answers `-EROFS`. Ext4, NTFS and SMB2 / NFS shares are read-only tiers through the Linux ABI and always answer `-EROFS` (even for the reported mode or unchanged owner). The quiet rule needs the `stat` answer itself to come from FAT32 / exFAT (`StatIsFat32Node` checks st_dev / st_ino), so the virtual `/dev`, `/proc` and cgroup objects and `/proc/self/fd/N` links never take it. DuetFS stores the bits too (owner decision 2026-12-13): chmod writes `mode & 07777` (permission, setuid, setgid, sticky; the file type never changes) into the node, publishes `IN_ATTRIB`, and `stat` / `fstat` / `statx` report it; a read-only mount or device is `-EROFS`. The path form resolves and stores in one locked DuetFS call; the fd form addresses the node by id and refuses (`-EIO`) a node id the fd no longer owns (check and store are one call under the node-retirement lock); a directory fd is judged by the path it was opened with, and one whose directory was removed succeeds without effect, as Linux succeeds on the orphaned inode. The DuetFS arm needs the `stat` identity (st_dev 5, st_ino the node) to match, so virtual paths under a DuetFS root are never claimed. ramfs / virtual objects: only the mode `stat` reports succeeds, anything else is `-EPERM`; chown accepts only uid/gid 0 or -1 on every backend except FAT32 / exFAT (quiet) and ext4 / NTFS (`-EROFS`); DuetFS stores no owner. `fchmodat2(AT_SYMLINK_NOFOLLOW)` on a symlink is `-EOPNOTSUPP`. Mode bits are metadata only: nothing enforces them, authority stays capability-based. GAP: chmod through a `/proc/self/fd/N` link to a DuetFS file is judged by the reported mode. Host tests: `test_w3u_bd_fs_metadata`, `test_w3u_bd_ramvol_wiring`, DuetFS crate `mode_tests.rs`. |
 | `open(O_CREAT)` / `openat2` / `creat`, `mkdir`, `mknod` create modes | On DuetFS the new node carries the create mode from the start: `mode & 07777 & ~umask` for files and `mknod`, `mode & 01777 & ~umask` for `mkdir` (setuid / setgid dropped, as Linux does). `mknod` creates a regular file (type `S_IFREG` or 0) on DuetFS; FIFO, char, block and socket nodes and regular files on other backends stay `-EPERM` (GAP). RamVol and FAT32 ignore the create mode. On a read-only DuetFS mount or device the creates fail in Linux's order (`filename_create` / `lookup_open`): the parent walk's `-ENOENT` / `-ENOTDIR` / `-ELOOP` first, then `-EEXIST` for an existing name (`mkdir`, `mknod`; `open` leaves it to `O_EXCL`), then `-EROFS`; a `mkdir` whose parent is a file is `-ENOTDIR`. `umask(2)` stores `mask & 0777` per process (default `0022`, inherited on `fork`, preserved across `execve`) and returns the previous mask; DuetFS creates apply it. GAP: threads without `CLONE_FS` still share process umask and RamVol creates ignore umask. Boot probe: synfs `[duetfs-mode-selftest]` (create 0767 -> 0745, fchmod 0700, chmod 0755 then stat 0755, mkdir 0750 -> 0750, directory chmod 0711 then stat 0711, mknod `S_IFREG` 0640 -> 0640). Host tests: `test_w3u_bd_fs_metadata`, `test_w2j_rename_fswatch`. |
 | `utimensat` / `utimes` / `futimesat` / `utime` | Validated as Linux does before any lookup: flags other than `AT_SYMLINK_NOFOLLOW` / `AT_EMPTY_PATH` are `-EINVAL`, `tv_nsec` must be `UTIME_NOW`, `UTIME_OMIT` or in [0, 1e9) (timevals: `tv_usec` in [0, 1e6)), an unreadable array is `-EFAULT`, and futimens with `AT_SYMLINK_NOFOLLOW` is `-EINVAL`. The request is stored in the `fs::file_times` overlay (rows keyed by fork-stable process root identity and canonical path, `linux_stat_times.h`), which `stat` / `fstat` / `newfstatat` / `statx` read back (including `AT_FDCWD` + `""` + `AT_EMPTY_PATH` for CWD): an omitted time (`UTIME_OMIT`) keeps its value (two `UTIME_OMIT` entries leave ctime untouched), `UTIME_NOW` and a NULL array are the vDSO-coherent clock, ctime becomes now, and futimens (`path == NULL`, or `AT_EMPTY_PATH` with `""`) stores under the fd's canonical open path (`LinuxFd::times_path`, including FAT32 and custom-root RamVol fds); NULL path with `AT_FDCWD` is `-EFAULT`, with flags `-EINVAL`. Read-only mounts and devices (including DuetFS device-level `read_only`, FAT32 RO volumes, ext4/NTFS) return `-EROFS`. A successful write, truncate, `chmod`/`fchmod`, create (`O_CREAT`, `O_TRUNC`, `mkdir`, `mknod`, `symlink`) and rename advance or carry the times; unlink and rmdir drop the row; a FAT32 file with no row reports its on-disk write time. GAP: times are boot-session only (no per-backend persistence), ctime mirrors the stamp rather than a separate change time on FAT32, Win32 `GetFileTime` and Linux rows are separate (Linux rows are path-keyed), open fds retain their open-time canonical path across rename, hard links and directory renames do not carry rows, and copy_file_range, sendfile, splice, fallocate, io_uring writes and MAP_SHARED writeback do not advance mtime. |
 | `/dev/ptmx` + `/dev/pts/<N>` `read` / `write` / `poll` / `TCSETSF` | The line discipline (`kernel/drivers/tty/pty.cpp`) keeps canonical input as records. A slave `read` returns one line (or up to the buffer size, the rest stays for the next read); a `VEOF` typed on an empty line reads as a 0-byte result in the position it was typed, and a `VEOF` after a partial line ends that read without a second empty one. `FIONREAD` counts data bytes only. Committed input is never dropped: when the 2048-byte slave ring cannot take the pending line plus its delimiter, a master `write` is short (or `-EAGAIN`) and master `POLLOUT` clears until the slave reads. With `ISIG`, one master `write` delivers at most 16 signals; it stops before the 17th signal character and the caller retries. `TCSETSF` discards all unread input (committed lines, queued `VEOF`s, the partial line) before it applies the termios. Leaving `ICANON` turns a queued `VEOF` into the literal byte, as Linux does; entering it makes bytes buffered in raw mode one record. `LinuxDevPtsRead` does one line-discipline read per slave `read`, so a raw slave `read` returns at most 512 bytes per call (a short read). GAP: no `VMIN`/`VTIME`, `VEOL`, `IEXTEN`/`VLNEXT`/`VWERASE`, `TCFLSH`, `TIOCPKT` or flow control (`IXON`); a canonical line longer than 511 bytes has its excess discarded (Linux keeps 4095). Host test `tests/host/test_pty_line_discipline_lg.cpp`. |
@@ -355,8 +374,37 @@ kernel honours `PT_INTERP` and maps the interpreter (see
   (100 ms); a masked GETEVENTS wait reports `-EINTR` before submitting when a
   sibling thread already holds the process's saved-mask slot.
 
-- **Mount-aware file routing** — `DoOpenat` tries the virtual files,
-  the VFS mounts and ramfs first; FAT32 volume 0 is the last fallback.
+- **Mount-aware file routing** — a path under a mount belongs to that mount
+  (`kernel/subsystems/linux/linux_mount_gate.h`). `DoOpenat` tries the virtual
+  files, the VFS mounts and ramfs first. FAT32 volume 0 is the
+  fallback only for a path no visible mount covers, which is how `/HELLO.TXT`,
+  `/fat/...` and `/lib64/...` reach the system disk. `unlink`, `rmdir`,
+  `mkdir`, `rename` and `truncate` on a backend without a Linux write arm
+  answer `-EROFS` (ext4, NTFS, exFAT) or `-EOPNOTSUPP` (a writable SMB2 / NFS
+  share); a FAT32, DuetFS or network mount with the read-only flag is
+  `-EROFS`, for `open` with any access mode but `O_RDONLY` too, and for
+  `symlink` on DuetFS. `mkdir` of an existing name is `-EEXIST` and `truncate`
+  of a missing one `-ENOENT` first; a rename between two different mounts is
+  `-EXDEV`, also between `/tmp` and `/run`, which share one RamVol. Two names of
+  one FAT32 or DuetFS volume (`/docs/x` and `/disk/0/docs/x`) are not two mounts
+  in this sense: the rename moves the file. `write` on a descriptor of a tier
+  without a write arm is `-EROFS` whatever its access mode. `copy_file_range`
+  copies only between two files on FAT32 volume 0; with any other backing or
+  volume at either end it is `-EXDEV` (GAP), on which callers copy with `read`
+  and `write`. An input not open for reading, or an output not open for writing
+  or opened with `O_APPEND`, is `-EBADF`. A length of 0 answers 0 before these
+  checks. `name_to_handle_at` makes handles for
+  files on FAT32 volume 0; any path that ends on a mount, relative ones
+  included, is `-EOPNOTSUPP`. GAP: a read-only flag on a RamVol mount is ignored
+  (no boot or shell path sets one). GAP: mount points are compared byte for
+  byte while FAT32 ignores case, so with a mount at `/docs` the path `/DOCS/x`
+  still reaches a `docs` directory on volume 0. A mount whose backing went away
+  answers `-EIO`. `chmod` / `chown` / `utimensat` on a share are `-EROFS`.
+  Shares can be listed and `stat`ed (`st_dev` 11 SMB2, 12 NFS; `st_ino` is a
+  hash of the path). GAP: opening a regular file on a share is `-EOPNOTSUPP`
+  until Linux fds get a network backing.
+  Host tests: `test_linux_mount_gate_rofs`, `test_w3u_bd_ramvol_wiring`,
+  `test_linux_file_io_w3ubc`.
   Wave 22 wired `/dev/ptmx` + `/dev/pts/<N>` PTY syscalls
   (`kernel/subsystems/linux/devpts_linux.{h,cpp}`,
   `[devpts-linux-selftest] PASS`, `tests/host/test_linux_devpts_wave22.cpp`)
@@ -364,8 +412,7 @@ kernel honours `PT_INTERP` and maps the interpreter (see
   `sched_*` syscalls (`kernel/subsystems/linux/cgroup_linux.{h,cpp}`,
   `syscall_sched.cpp`, `[cgroup-linux-selftest] PASS`,
   `tests/host/test_linux_cgroup_rt_wave22.cpp`) cleanly through the Linux
-  FD layer. Full mount-table routing for arbitrary disk filesystems
-  remains a follow-on.
+  FD layer.
 - **cgroup v2 controllers, RT priority ordering & per-thread signal masks (L11)** —
   - `pids.max` counts tasks: a `CLONE_THREAD` thread is admitted like a fork child (`LinuxCgroupReserveThreadCharge` before `SchedCreateUserPrepared`, the tid bound to its ledger row in the private-Task initializer, released by `LinuxSchedOnTaskExit`, rolled back by `LinuxCgroupCancelThreadCharge` when creation fails, refusals counted in `pids.events`). All `g_thread_charges` mutations funnel through `SetThreadChargeRowLocked` maintaining an atomic `g_bound_thread_charges` count so `LinuxCgroupOnTaskExit` returns lock-free when no thread charge is bound. Process detach and `cgroup.procs` migration move the process together with every charged thread (`CgroupPidEntry::extra_tasks`). `getdents64` on a cgroup directory lists `memory.events`, `pids.events` and `io.max` alongside the 12 core control files.
   - `memory.max` / `memory.high` are enforced on `brk`, `mmap`, `mremap`, `munmap`, and `execve` teardown (`syscall_mm.cpp`, `syscall.cpp`): over-limit allocations fail `-ENOMEM` (`memory.events` `max`), `memory.high` sets pressure (`memory.events` `high`), and every operation reconciles against observed `mm::AddressSpaceUserPageCount(p->as)` deltas so unmapping holes or borrowed frames never drains `memory.current`.
@@ -447,6 +494,40 @@ kernel honours `PT_INTERP` and maps the interpreter (see
   second thread. Host tests: `test_linux_membarrier_rules`,
   `test_linux_membarrier_handler_l10b`. Smokes: `VFORK-OK`, `MEMBAR-OK`.
 - **Clocks, sleeps, signal waits (w3u-bh)** — clock ids are classified once (`linux_time_rules.h`, `LinuxClassifyPosixClock`): ids 10, 12 and up, clock fds and the alarm clocks (8, 9; no RTC wake alarm) are `-EINVAL` for `clock_gettime` / `clock_getres`; `CLOCK_TAI` reads `CLOCK_REALTIME` plus the adjtimex TAI offset; per-thread CPU clocks work only inside the caller's thread group (a foreign tid is `-EINVAL`, like a missing one). `clock_nanosleep` follows upstream: no nsleep op (`MONOTONIC_RAW`, the `COARSE` clocks, `THREAD_CPUTIME_ID`, clock fds, the alarm clocks) is `-EOPNOTSUPP` before the request is read; a dynamic per-thread clock naming pid 0 or the caller's own tid is `-EINVAL`; `PROCESS_CPUTIME_ID` and valid dynamic process / sibling-thread CPU clocks sleep in rate-bounded wall steps (`LinuxCpuSleepLoop`), re-reading terminal process counters after observing `Exited` and registering active sibling-thread CPU sleepers in an intrusive stack-owned scheduler waiter list (`exited_task_cpu_table.h`, backed by a 64-entry recent-exit ring) so a deadline met right before exit still returns 0 even across ring wrap with no fixed waiter cap. GAP: a forward `CLOCK_REALTIME` step during an absolute sleep is seen only when the current tick step ends. `TIMER_ABSTIME` is honoured (a passed deadline returns 0 at once, `rem` is never written). Requests saturate instead of wrapping. `rt_sigaction` / `rt_sigprocmask` / `rt_sigsuspend` / `epoll_pwait` / `ppoll` / `pselect6` need sigsetsize 8; `rt_sigpending` copies up to 8 bytes. `rt_sigtimedwait` takes one pending signal of the set (thread set first, never `SIGKILL` / `SIGSTOP`) with its siginfo, `-EAGAIN` on timeout, `-EINTR` for a handled signal outside the set. `epoll_pwait` / `epoll_pwait2` / `ppoll` / `pselect6` install the sigmask for the wait (GAP: one saved-mask slot per process); `epoll_wait` returns `-EINTR` for a pending handled signal, and a sent signal wakes poll / select / epoll waiters at once. `syslog` is `-EPERM` (`dmesg_restrict` model; GAP: no privileged reader), `acct` is `-ENOSYS`, `seccomp(GET_ACTION_AVAIL)` is `-EOPNOTSUPP` (no filter engine). Host tests: `test_linux_time_sig_w3ubh`, `test_linux_clone_w3ubh`.
+- **epoll modes** (`epoll_trigger.h`, `syscall_async_io.cpp`): level-triggered by default, `EPOLLET`,
+  `EPOLLONESHOT` and `EPOLLRDHUP`. `EPOLLEXCLUSIVE` is `-EINVAL`. An edge is a change of the object's poll
+  tokens (`ipc::PipePollTokens`, `net::SocketPollStateRead`, `EventfdPollToken`, `InotifyPollState`, the
+  timerfd expiry count, the process signal sequence) or a newly set ready bit, so data that arrives on an
+  already readable descriptor is a new event and an idle writable connection is reported once. Differs from
+  Linux: a read or write that leaves the descriptor ready reports it once more, because one call moves at
+  most a staging buffer (256 bytes on a pipe, 1500 on a stream socket) and a short count does not mean
+  "drained". Of several threads in `epoll_wait` one gets the event. GAP: a pty has no token of its own; any
+  poll event in the system lets a ready one report again. An inotify descriptor is pollable.
+  Host tests: `linux_epoll_trigger_modes`, `net_socket_w3u_d2`, `net_loopback_pipe_try`.
+- **timerfd clocks** (`LinuxTimerfdScheduleAbs`, `linux_time_rules.h`): `timerfd_create` takes
+  `CLOCK_REALTIME`, `CLOCK_MONOTONIC` and `CLOCK_BOOTTIME`; every other id is `-EINVAL`, also the two alarm
+  clocks (no RTC wake alarm; `timer_create` answers the same). A `TFD_TIMER_ABSTIME` value is a time of that
+  clock; one that has passed is readable at once, with every missed period counted. Setting the wall clock
+  re-maps armed absolute `CLOCK_REALTIME` timers (`LinuxTimerfdClockWasSet`). The time is the one
+  `clock_gettime` reports (`LinuxClockAxisNowNs`; the vDSO page and `time::MonotonicNs()` drift apart), read
+  before `g_async_lock` is taken (without a TSC it comes from the RTC, which takes milliseconds); a count of
+  clock changes shows whether the reading is still good. When the tick of an absolute timer comes, the clock is
+  read again (`TimerfdAskClock`), so it never expires before its clock has reached the time. Before the wall
+  clock is set, the timers it has reached expire (`LinuxTimerfdClockWillBeSet`); ticks could not tell, they drift.
+  GAP: ticks stand still in S3, so a pending `CLOCK_BOOTTIME` or absolute `CLOCK_REALTIME` timerfd is late by the
+  time asleep; a clock that runs faster than the ticks makes an absolute one late by the drift. A relative timer
+  counts ticks, the running one included, and can be up to a tick short, like `nanosleep`.
+  `TFD_TIMER_CANCEL_ON_SET` is `-EINVAL`. Expiry has the resolution of the 10 ms scheduler tick. Host test: `linux_timerfd_clock`.
+  An expiring timerfd wakes nobody: `epoll_wait`, `poll` and `select` shorten their 100 ms step to the nearest
+  watched timer (`LinuxFdPollStepTicks`), and an io_uring wait with polls looks every tick.
+  Host test: `linux_timerfd_poll_latency`.
+- **Extended attributes** (`syscall_xattr.cpp`): the twelve calls resolve the file like `open` does (root,
+  working directory, symlinks; the `l` forms take the link itself) and keep the attributes in DuetFS, one 4 KiB
+  block per file and 1024 bytes per value (`-ENOSPC` above). GAP: every other backend answers `-EOPNOTSUPP` and
+  lists nothing. Programs get `user.*` names on regular files and directories; `trusted.*` and `security.*`
+  are `-EPERM` to write and `-ENODATA` to read, any other name is `-EOPNOTSUPP`, and foreign names on a disk
+  are not listed. GAP: the `f` forms answer `-EOPNOTSUPP` for a directory descriptor and for a file renamed or
+  unlinked since the open; ctime is not updated. Host test: `linux_xattr_identity`.
 - **openat2 `RESOLVE_NO_XDEV`** (`GAP:` in `syscall_file.cpp` `DoOpenat2`): refused with `-EINVAL`, the answer of a kernel that predates the flag, until the VFS exposes a mount identity per path component. The `RESOLVE_*` walk expands the same symlink set as the VFS resolver (RamVol and DuetFS).
 - Re-derive the live per-handler inventory with
   `git grep -nE "// (STUB|GAP):" kernel/subsystems/linux`.

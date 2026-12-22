@@ -119,6 +119,44 @@ bool AppendDecBounded(char* dst, u32 cap, u32* pos, u32 v)
     return true;
 }
 
+// `name` is lower case and ends in ':'.
+bool IsHeaderLine(const char* line, u32 len, const char* name)
+{
+    u32 i = 0u;
+    for (; name[i] != '\0'; ++i)
+    {
+        if (i >= len)
+            return false;
+        const char c = (line[i] >= 'A' && line[i] <= 'Z') ? static_cast<char>(line[i] + ('a' - 'A')) : line[i];
+        if (c != name[i])
+            return false;
+    }
+    return true;
+}
+
+constexpr duetos::u64 kUnreadableLength = ~0ull; // more than any reply buffer holds
+
+// A Content-Length value: digits with optional blanks around them.
+duetos::u64 ParseReplyLength(const char* s, u32 len)
+{
+    const auto blank = [](char c) { return c == ' ' || c == '\t' || c == '\r'; };
+    u32 i = 0u;
+    while (i < len && blank(s[i]))
+        ++i;
+    const u32 first = i;
+    duetos::u64 v = 0u;
+    for (; i < len && s[i] >= '0' && s[i] <= '9'; ++i)
+    {
+        v = v * 10u + static_cast<duetos::u64>(s[i] - '0');
+        if (v > 0xFFFFFFFFull)
+            return kUnreadableLength;
+    }
+    const bool digits = i > first;
+    while (i < len && blank(s[i]))
+        ++i;
+    return (digits && i == len) ? v : kUnreadableLength;
+}
+
 bool IsHeaderSafe(const char* s, u32 len)
 {
     if (s == nullptr || len == 0u)
@@ -533,6 +571,55 @@ bool AssistantParseHttpsResponse(const char* rawResp, u32 rawLen, u32* outStatus
         }
     }
     return false;
+}
+
+AssistantReplyEnd AssistantHttpReplyEnd(const char* rawResp, u32 rawLen)
+{
+    u32 head = 0u; // length of the header section
+    for (u32 i = 0u; rawResp != nullptr && i + 3u < rawLen && head == 0u; ++i)
+    {
+        if (rawResp[i] == '\r' && rawResp[i + 1u] == '\n' && rawResp[i + 2u] == '\r' && rawResp[i + 3u] == '\n')
+            head = i + 4u;
+    }
+    if (head == 0u)
+        return AssistantReplyEnd::NotYet;
+
+    bool chunked = false;
+    bool sized = false;
+    duetos::u64 want = 0u;
+    for (u32 line = 0u; line < head;)
+    {
+        u32 end = line; // the header section ends in '\n'
+        while (rawResp[end] != '\n')
+            ++end;
+        if (IsHeaderLine(rawResp + line, end - line, "transfer-encoding:"))
+            chunked = true;
+        if (IsHeaderLine(rawResp + line, end - line, "content-length:"))
+        {
+            constexpr u32 kNameLen = 15u;
+            const duetos::u64 value = ParseReplyLength(rawResp + line + kNameLen, end - line - kNameLen);
+            want = (!sized || value == want) ? value : kUnreadableLength;
+            sized = true;
+        }
+        line = end + 1u;
+    }
+
+    if (chunked)
+    {
+        static constexpr char kLastChunk[] = "\r\n0\r\n\r\n";
+        constexpr u32 kLast = sizeof(kLastChunk) - 1u;
+        if (rawLen < head + kLast)
+            return AssistantReplyEnd::NotYet;
+        for (u32 i = 0u; i < kLast; ++i)
+        {
+            if (rawResp[rawLen - kLast + i] != kLastChunk[i])
+                return AssistantReplyEnd::NotYet;
+        }
+        return AssistantReplyEnd::Complete;
+    }
+    if (sized)
+        return (rawLen - head >= want) ? AssistantReplyEnd::Complete : AssistantReplyEnd::NotYet;
+    return AssistantReplyEnd::AtClose;
 }
 
 bool AssistantExtractLlmReplyText(const char* jsonResp, u32 jsonLen, char* outReply, u32 outCap)

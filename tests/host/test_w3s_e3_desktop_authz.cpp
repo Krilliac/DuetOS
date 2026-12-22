@@ -791,6 +791,7 @@ enum class MoveResult : u8
     TooBig = 5,
     IntoItself = 6,
     Partial = 7,
+    PathTooLong = 8,
 };
 using TreeScreenFn = bool (*)(const char* src_path, const char* dst_path, void* ctx);
 MoveResult g_job_rc = MoveResult::Ok;
@@ -1266,9 +1267,9 @@ void TestFilesRenameNeedsAdmin()
     EXPECT_EQ(duetos::drivers::video::g_lock_depth, 0);
 }
 
-// L05: FAT32 has no in-place folder rename, so RENAME on a folder row is
-// handed to the Files worker as a tree move of the listed folder. It never
-// takes the regular-file rename path, and it needs the same admin rule.
+// L05: RENAME on a folder row is handed to the Files worker, which screens the
+// whole tree and then renames the folder in place. It never takes the
+// regular-file rename path, and it needs the same admin rule.
 void TestFilesFolderRenameGoesToWorker()
 {
     namespace fat = duetos::fs::fat32;
@@ -1339,9 +1340,9 @@ std::string LastToast()
     return shown.empty() ? std::string() : shown.back();
 }
 
-// L05 fix cycle 1: a folder delete / move that stops while removing the
-// source has already taken entries and subfolders away (trash.cpp
-// TreeRemoveHeld). Files must list again and drop every path-stack /
+// L05 fix cycle 1: a folder delete that stops part-way has already taken
+// entries and subfolders away (trash.cpp TreeRemoveHeld), and a folder move
+// that the device failed shows under both names. Files must list again and drop every path-stack /
 // history frame that may point at a freed cluster, and say what is left.
 // Pre-fix the worker did that only on Ok: the listing stayed stale and the
 // toast was the plain "failed" one.
@@ -1360,18 +1361,18 @@ void TestFilesWorkerRelistsAfterPartialFolderRemove()
     EXPECT_EQ(g_trash_slot.finishes, 1);
     EXPECT_EQ(duetos::drivers::video::g_lock_depth, 0);
 
-    // A move to another folder: the copy is whole, the source is not.
+    // A move the device failed: one folder under two names.
     RunFolderJob(TrashJobKind::MoveTo, "/B/SRC", MoveResult::Partial);
     EXPECT_EQ(g_refreshes, 1);
     EXPECT_EQ(g_state.fat_depth, 0u);
     EXPECT_EQ(g_state.fat_hist_len, 0u);
     EXPECT_FALSE(g_clip.live); // a second paste would only collide
-    EXPECT_EQ(LastToast(), std::string("move: the copy is complete - the old folder is partly left"));
+    EXPECT_EQ(LastToast(), std::string("disk error: folder shows twice, disk is read-only until restart"));
 
     // A rename (same parent) says so, instead of "rename failed".
     RunFolderJob(TrashJobKind::MoveTo, "/A/NEW", MoveResult::Partial);
     EXPECT_EQ(g_refreshes, 1);
-    EXPECT_EQ(LastToast(), std::string("rename: the new folder is complete - the old one is partly left"));
+    EXPECT_EQ(LastToast(), std::string("disk error: folder shows twice, disk is read-only until restart"));
 
     // A refusal before anything changed leaves the view where it was.
     RunFolderJob(TrashJobKind::RmDir, "", MoveResult::Failed);
@@ -1493,10 +1494,13 @@ void TestFilesWorkerScreensFolderVerbsAndRestore()
         EXPECT_TRUE(move_fn(kCanary, kFree, nullptr));
     }
 
-    // A folder "moved" onto itself within one parent is a rename that
-    // changes letter case only: said as such, not as a paste into itself.
-    RunFolderJob(TrashJobKind::MoveTo, "/A/src", MoveResult::IntoItself);
-    EXPECT_EQ(LastToast(), std::string("rename: only the letter case differs; not supported for folders"));
+    // A rename that changes letter case only is an ordinary one.
+    RunFolderJob(TrashJobKind::MoveTo, "/A/src", MoveResult::Ok);
+    EXPECT_EQ(LastToast(), std::string("folder renamed"));
+    EXPECT_EQ(g_refreshes, 1);
+    // A folder whose entries would get too long a path: said as such.
+    RunFolderJob(TrashJobKind::MoveTo, "/A/LONG", MoveResult::PathTooLong);
+    EXPECT_EQ(LastToast(), std::string("folder: a path inside would be too long; nothing changed"));
     EXPECT_EQ(g_refreshes, 0);
     RunFolderJob(TrashJobKind::MoveTo, "/A/SRC/SUB/SRC", MoveResult::IntoItself);
     EXPECT_EQ(LastToast(), std::string("paste: a folder cannot go inside itself"));

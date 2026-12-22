@@ -117,8 +117,10 @@ bool ReservationMatches(const HandleSlot& slot, const DecodedHandle& decoded, Ha
            slot.rights != 0;
 }
 
+// `hold_handle` also takes a handle count while the source row is pinned, so a
+// close of the source handle during a duplicate is never the last close.
 ::duetos::core::Result<RetainedSnapshot> RetainSnapshot(HandleTable& table, Handle handle, KObjectType expected_type,
-                                                        u64 required_rights)
+                                                        u64 required_rights, bool hold_handle = false)
 {
     DecodedHandle decoded{};
     if (!DecodeHandleNospec(handle, &decoded) || (required_rights & ~kHandleRightAll) != 0)
@@ -151,6 +153,8 @@ bool ReservationMatches(const HandleSlot& slot, const DecodedHandle& decoded, Ha
     // is present. Retain outside table.lock to avoid table -> KObject
     // lock nesting and to keep every external lifetime callback out.
     const bool retained = KObjectAcquire(obj);
+    if (retained && hold_handle)
+        KObjectAcquireHandle(obj);
 
     {
         sync::SpinLockGuard guard(table.lock);
@@ -282,6 +286,20 @@ u64 HandleRightsForProcess(KObjectType type, const ::duetos::core::CapSet& caps)
 
 ::duetos::core::Result<Handle> HandleTableInsert(HandleTable& table, KObject* obj, u64 requested_rights)
 {
+    if (obj == nullptr)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+    // Track the live handle-table reference outside table.lock so KObject's
+    // lock never nests beneath table.lock and a concurrent detach immediately
+    // after publication cannot observe handle_count == 0. Roll back on failure.
+    KObjectAcquireHandle(obj);
+    auto inserted = HandleTableInsertHeld(table, obj, requested_rights);
+    if (!inserted.has_value())
+        KObjectDropHandle(obj);
+    return inserted;
+}
+
+::duetos::core::Result<Handle> HandleTableInsertHeld(HandleTable& table, KObject* obj, u64 requested_rights)
+{
     if (obj == nullptr || obj->type == KObjectType::Invalid || requested_rights == 0 ||
         (requested_rights & ~kHandleRightAll) != 0)
         return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
@@ -290,11 +308,6 @@ u64 HandleRightsForProcess(KObjectType type, const ::duetos::core::CapSet& caps)
         return ::duetos::core::Err{::duetos::core::ErrorCode::PermissionDenied};
     if (KObjectRefcount(obj) == 0)
         return ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
-
-    // Track the live handle-table reference outside table.lock so KObject's
-    // lock never nests beneath table.lock and a concurrent detach immediately
-    // after publication cannot observe handle_count == 0. Roll back on failure.
-    KObjectAcquireHandle(obj);
 
     Handle allocated = kHandleInvalid;
     ::duetos::core::ErrorCode err = ::duetos::core::ErrorCode::OutOfMemory;
@@ -343,7 +356,6 @@ u64 HandleRightsForProcess(KObjectType type, const ::duetos::core::CapSet& caps)
     }
     if (allocated != kHandleInvalid)
         return allocated;
-    (void)KObjectReleaseHandle(obj);
     return ::duetos::core::Err{err};
 }
 
@@ -446,7 +458,7 @@ u64 HandleRightsForProcess(KObjectType type, const ::duetos::core::CapSet& caps)
     }
     if (published)
         return reservation.handle;
-    (void)KObjectReleaseHandle(obj);
+    KObjectDropHandle(obj);
     return ::duetos::core::Err{err};
 }
 
@@ -551,7 +563,7 @@ bool HandleCheckRight(HandleTable& table, Handle h, u64 required_rights)
         }
         if (detached != nullptr)
         {
-            (void)KObjectReleaseHandle(detached);
+            KObjectDropHandle(detached);
             return detached;
         }
         PauseWhileClosing();
@@ -573,20 +585,22 @@ bool HandleCheckRight(HandleTable& table, Handle h, u64 required_rights)
     if (requested_rights == 0 || (requested_rights & ~kHandleRightAll) != 0)
         return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
 
-    auto source = RetainSnapshot(src, h, KObjectType::Invalid, kHandleRightDuplicate);
+    auto source = RetainSnapshot(src, h, KObjectType::Invalid, kHandleRightDuplicate, /*hold_handle=*/true);
     if (!source.has_value())
         return ::duetos::core::Err{source.error()};
     KObject* obj = source.value().obj;
     const u64 source_rights = source.value().rights;
     if ((requested_rights & ~source_rights) != 0)
     {
+        KObjectDropHandle(obj);
         KObjectRelease(obj);
         return ::duetos::core::Err{::duetos::core::ErrorCode::PermissionDenied};
     }
 
-    auto inserted = HandleTableInsert(dst, obj, requested_rights);
+    auto inserted = HandleTableInsertHeld(dst, obj, requested_rights);
     if (!inserted.has_value())
     {
+        KObjectDropHandle(obj);
         KObjectRelease(obj);
         return ::duetos::core::Err{inserted.error()};
     }
@@ -595,13 +609,14 @@ bool HandleCheckRight(HandleTable& table, Handle h, u64 required_rights)
 
 ::duetos::core::Result<Handle> HandleTableDuplicate(HandleTable& src, HandleTable& dst, Handle h)
 {
-    auto source = RetainSnapshot(src, h, KObjectType::Invalid, kHandleRightDuplicate);
+    auto source = RetainSnapshot(src, h, KObjectType::Invalid, kHandleRightDuplicate, /*hold_handle=*/true);
     if (!source.has_value())
         return ::duetos::core::Err{source.error()};
     KObject* obj = source.value().obj;
-    auto inserted = HandleTableInsert(dst, obj, source.value().rights);
+    auto inserted = HandleTableInsertHeld(dst, obj, source.value().rights);
     if (!inserted.has_value())
     {
+        KObjectDropHandle(obj);
         KObjectRelease(obj);
         return ::duetos::core::Err{inserted.error()};
     }
@@ -687,7 +702,7 @@ bool HandleCheckRight(HandleTable& table, Handle h, u64 required_rights)
     }
     if (!began_replace)
     {
-        (void)KObjectReleaseHandle(replacement);
+        KObjectDropHandle(replacement);
         return ::duetos::core::Err{err};
     }
 
@@ -716,7 +731,7 @@ bool HandleCheckRight(HandleTable& table, Handle h, u64 required_rights)
         }
         if (displaced != nullptr)
         {
-            (void)KObjectReleaseHandle(displaced);
+            KObjectDropHandle(displaced);
             return HandleAdoptReplaceResult{replacement_handle, displaced};
         }
         PauseWhileClosing();
@@ -836,7 +851,7 @@ void HandleTableDrain(HandleTable& table)
     // callback is entitled to use.
     for (u32 i = 0; i < victim_count; ++i)
     {
-        (void)KObjectReleaseHandle(victims[i]);
+        KObjectDropHandle(victims[i]);
         KObjectRelease(victims[i]);
     }
 

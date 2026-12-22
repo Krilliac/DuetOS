@@ -18,6 +18,7 @@
 
 #include "host_test_helper.h"
 
+#include "arch/x86_64/serial.h"
 #include "log/klog.h"
 
 #include <fstream>

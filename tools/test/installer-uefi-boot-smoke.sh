@@ -7,7 +7,9 @@
 #
 # What it does:
 #   1. Builds a one-entry install ISO (grub-mkrescue) that boots the kernel
-#      with `boot=tty autologin=1`, and a blank 1 GiB NVMe disk.
+#      with `boot=tty autologin=1`, and a blank sparse 20 GiB NVMe disk. The
+#      size matters: above 8 GiB Fat32Format picks clusters over 4 KiB, which
+#      the driver once refused to mount after the disk was already formatted.
 #   2. Boot 1 (OVMF, ISO + blank disk): waits for the shell, logs in as
 #      admin with the first-boot one-time password the kernel prints on
 #      serial (`login admin <one-time> <new>`; install is admin-gated; the
@@ -40,12 +42,14 @@
 # Usage:   tools/test/installer-uefi-boot-smoke.sh [BUILD_DIR]
 # Env:     DUETOS_BOOT_TIMEOUT  seconds per boot phase (default 420)
 #          DUETOS_INSTALL_TIMEOUT  seconds for the install itself (default 3600)
+#          DUETOS_INSTALL_DISK_SIZE  size of the blank disk (default 20G, sparse)
 #          DUETOS_KEEP_WORK=1   keep the work dir (disk image, logs)
 # Needs:   qemu-system-x86_64, OVMF, grub-mkrescue + xorriso, sgdisk, mtools.
 # Exit:    0 PASS, 1 FAIL, 2 missing tool / wrong build.
 
 set -u
 REPO="$(cd "$(dirname "$0")/../.." && pwd)"
+source "${REPO}/tools/test/guest-log.sh"
 BUILD_DIR="${1:-${DUETOS_BUILD_DIR:-${REPO}/build/x86_64-debug}}"
 BUILD_DIR="$(cd "${BUILD_DIR}" && pwd)"
 KERNEL="${BUILD_DIR}/kernel/duetos-kernel.elf"
@@ -88,7 +92,7 @@ trap cleanup EXIT
 ACCEL="tcg"
 [[ -r /dev/kvm && -w /dev/kvm ]] && ACCEL="kvm:tcg"
 DISK="${WORK}/disk.img"
-truncate -s 1G "${DISK}"
+truncate -s "${DUETOS_INSTALL_DISK_SIZE:-20G}" "${DISK}"
 
 # ---- 1. install ISO ---------------------------------------------------------------
 mkdir -p "${WORK}/iso/boot/grub"
@@ -146,7 +150,7 @@ if ! wait_for "${S1}" "All subsystems online" "${TIMEOUT}"; then
     DUETOS_KEEP_WORK=1
     exit 1
 fi
-OTP="$(tr -d '\r' < "${S1}" | sed -n 's/^.*\[auth\] first-boot admin one-time password: \([a-z0-9][a-z0-9]*\).*$/\1/p' | tail -1)"
+OTP="$(finished_lines "${S1}" | tr -d '\r' | sed -n 's/^.*\[auth\] first-boot admin one-time password: \([a-z0-9][a-z0-9]*\).*$/\1/p' | tail -1)"
 [[ -n "${OTP}" ]] || { echo "${TAG} FAIL: no first-boot admin one-time password on serial"; DUETOS_KEEP_WORK=1; exit 1; }
 # The boot self-tests open and close sessions too: wait for a NEW one.
 sessions_before="$(tr -d '\r' < "${S1}" | grep -ac "auth : session begin")"
@@ -162,7 +166,7 @@ if (( left <= 0 )); then
     exit 1
 fi
 echo "${TAG} logged in as admin"
-HANDLE="$(tr -d '\r' < "${S1}" | sed -n 's/^.*\[block\] registered name=nvme0n1 handle=0x0*\([0-9a-fA-F][0-9a-fA-F]*\) .*$/\1/p' | head -1)"
+HANDLE="$(finished_lines "${S1}" | tr -d '\r' | sed -n 's/^.*\[block\] registered name=nvme0n1 handle=0x0*\([0-9a-fA-F][0-9a-fA-F]*\) .*$/\1/p' | head -1)"
 [[ -n "${HANDLE}" ]] || { echo "${TAG} FAIL: blank disk handle not in the boot log"; DUETOS_KEEP_WORK=1; exit 1; }
 echo "${TAG} blank disk nvme0n1 handle=0x${HANDLE}; typing: install 0x${HANDLE} INSTALL"
 printf "install 0x%s INSTALL\r" "${HANDLE}" > "${WORK}/com1.in"
@@ -191,8 +195,9 @@ while (( left > 0 )); do
     # A log line from another task can split the shell's text mid-word on COM1
     # ("i[t=...]\nl: failed"), so also match the installer's own error line.
     # "(continuing)" lines are non-fatal Warns (sentinel writes); the install
-    # still completes after them, so they must not count as a failure.
-    if tr -d '\r' < "${S1}" | grep -aE "(stall|nstall|install): failed|fs/installer : Install: .* failed" \
+    # still completes after them, so they must not count as a failure; an
+    # unfinished line may yet end in one.
+    if finished_lines "${S1}" | tr -d '\r' | grep -aE "(stall|nstall|install): failed|fs/installer : Install: .* failed" \
         | grep -qav "(continuing)"; then
         echo "${TAG} FAIL: the installer reported failure"
         break

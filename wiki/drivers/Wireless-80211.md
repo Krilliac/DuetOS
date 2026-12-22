@@ -70,17 +70,24 @@ vtable:
 
 ```cpp
 struct WirelessDeviceOps {
-    Result<void> (*Scan)(WirelessDevice&, ScanRequest);
-    Result<void> (*Auth)(WirelessDevice&, AuthRequest);
-    Result<void> (*Assoc)(WirelessDevice&, AssocRequest);
-    Result<void> (*SendMgmt)(WirelessDevice&, span<const u8> frame);
-    Result<void> (*InstallKey)(WirelessDevice&, KeyDescriptor);
-    Result<void> (*Disconnect)(WirelessDevice&);
-    // RX callbacks — the driver calls these from its IRQ tail
-    void          (*OnBeaconRx)(WirelessDevice&, span<const u8>);
-    void          (*OnEapolRx)(WirelessDevice&, span<const u8>);
+    void* drv_ctx;
+    Result<void> (*Up)(WirelessDevice* wdev);
+    Result<void> (*Down)(WirelessDevice* wdev);
+    Result<void> (*Scan)(WirelessDevice* wdev, const WirelessScanRequest& req);
+    Result<void> (*Authenticate)(WirelessDevice* wdev, const WirelessAuthRequest& req);
+    Result<void> (*Associate)(WirelessDevice* wdev, const WirelessAssocRequest& req);
+    Result<void> (*Disconnect)(WirelessDevice* wdev, u16 reason_code);
+    Result<void> (*InstallKey)(WirelessDevice* wdev, const WirelessKeyInstallRequest& req);
+    Result<void> (*SendMgmtFrame)(WirelessDevice* wdev, const u8* frame, u32 frame_len, u8 channel);
+    Result<void> (*SendEapolFrame)(WirelessDevice* wdev, const u8* eapol_frame, u32 frame_len);
+    Result<void> (*SendDataFrame)(WirelessDevice* wdev, const u8* eth_frame, u32 frame_len);
+    bool verifies_mgmt_protection;
 };
 ```
+
+There are no RX callbacks. Drivers deliver RX by calling
+`WirelessDeliverBeacon`, `WirelessDeliverMgmt` and
+`WirelessDeliverEapol` from process context.
 
 Per-device state:
 
@@ -89,8 +96,21 @@ Per-device state:
   EU / JP — see [Wireless Regulatory](Wireless-Regulatory.md)) but is
   **not yet consumed** by the MLME scan / channel-selection / TX path,
   so per-region frequency and EIRP gating is not enforced here yet.
-- Up to 32 scan results
-- Up to 8 cipher suites + 8 AKM suites per BSS
+- Up to 32 scan results, one per BSSID and name. A beacon that hides the
+  name (empty or all NULs) refreshes the entry of its BSSID; if there is none
+  it gets one, which the first named beacon of that BSSID replaces. A full table
+  gives up its weakest entry (the oldest of equally weak ones) for a stronger
+  one; entries with the SSID named in
+  `WirelessScanRequest::ssid_filter` are kept before all others.
+- An SSID is 0-32 arbitrary octets. `BeaconParsed::ssid` keeps them as sent
+  and is what matching, the PMK, SAE and the association request use;
+  `ssid_display` replaces everything outside printable ASCII with `?` and is
+  for logs and menus only.
+- A scan lasts until the driver calls `WirelessDeliverScanComplete` with the
+  request's `scan_id` or the caller's timeout passes; the first beacon does
+  not end it, nor does the late end of an earlier scan.
+- Up to 4 cipher suites + 4 AKM suites listed per BSS; `BeaconOffersAkm` also
+  knows the AKMs further down a longer list
 - State machine: `Down → Idle → Scanning → Authenticating →
   Associating → Handshaking → Connected | Failed | Disconnecting`
 
@@ -109,11 +129,12 @@ Recognised IEs:
 - SSID (IE 0)
 - Supported Rates (IE 1) + Extended Supported Rates (IE 50)
 - DS Parameter Set (IE 3) — channel
-- TIM (IE 5) — DTIM count / period
-- HT Capabilities + HT Operation (IE 45 / 61) — 11n features
-- VHT Capabilities + VHT Operation (IE 191 / 192) — 11ac features
+- HT Operation (IE 61) — primary channel only
 - RSN (IE 48) — WPA2 / WPA3 cipher + AKM suites
+- RSNX (IE 244)
 - WPA-1 vendor (IE 221 with Microsoft OUI) — legacy WPA
+
+TIM, HT Capabilities and VHT are not parsed.
 
 The `WirelessSecurity` enum classifies the BSS:
 
@@ -123,7 +144,7 @@ The `WirelessSecurity` enum classifies the BSS:
 | `WEP` | Legacy WEP (Privacy bit only) |
 | `WPA` | WPA-1 vendor IE present |
 | `WPA2` | RSN with PSK AKM |
-| `WPA3` | RSN with SAE AKM |
+| `WPA3` | RSN with an SAE-family AKM (8, 9, 24, 25) or OWE |
 | `Wpa2Ent` | RSN with 802.1X AKM |
 | `Wpa3Ent` | RSN with SAE-EAP AKM |
 
@@ -136,17 +157,36 @@ shows next to each SSID.
 the full sequence:
 
 1. **Pick BSS** — scan results filtered by SSID (and optionally
-   BSSID + channel). Highest RSSI wins.
+   BSSID). Entries this station cannot use (802.1X-only, WEP, Open although a
+   passphrase was given, an RSN element too long to check message 3 against)
+   are skipped; WPA3-SAE is preferred over WPA2-PSK, then the
+   stronger signal. An entry with a WPA3-Personal AKM (SAE, FT-SAE or their
+   EXT-KEY forms; this station does plain SAE only)
+   that cannot be used rules out WPA2-PSK entries of the same name, because
+   such an entry may be a fake that collects handshakes for offline guessing;
+   naming its BSSID overrides that. When beacons with the same BSSID and name
+   disagree, the scan table keeps the element that leaves this station no
+   WPA2-PSK join, whichever came last, so a copied BSSID does not get around the
+   rule and naming the BSSID does not either.
+   Known limit: the rule sees only what the scan table holds. A scan that does
+   not name the network in `ssid_filter` (no in-tree caller does yet) can lose
+   the WPA3 entry to 32 or more stronger forged beacons, and nothing remembers
+   a WPA3 network that was not heard in this scan. A WPA3 network heard only
+   through beacons that hide its name does not count either: a forged WPA2-PSK
+   beacon with its BSSID and the name replaces the entry. On a driver that does
+   SAE, forged entries that offer SAE beside PSK can push the real one out of a
+   directed scan too; the join is then an SAE attempt at a fake, which fails,
+   never a WPA2-PSK handshake.
 2. **Derive PMK** — for WPA2-PSK: PBKDF2-HMAC-SHA1(passphrase, ssid,
    4096, 32) via [`crypto/pbkdf2`](../kernel/Crypto.md). For WPA3-SAE:
    the SAE exchange runs first to produce a PMK.
 3. **Auth** — Open System auth (Open / WPA2) or SAE auth (WPA3). The
-   driver's `Auth` op pushes the management frame.
-4. **Assoc** — driver's `Assoc` op. The AP returns AssocResp with the
+   driver's `Authenticate` op pushes the management frame.
+4. **Assoc** — driver's `Associate` op. The AP returns AssocResp with the
    negotiated capabilities.
 5. **4-way handshake** — `fourway.cpp` runs M1 → M4. The driver
-   delivers received EAPOL frames via the `OnEapolRx` callback; the
-   handshake module replies through `SendMgmt`.
+   delivers received EAPOL frames via `WirelessDeliverEapol`; the
+   handshake module replies through `SendEapolFrame`.
 6. **InstallKey** — the negotiated PTK + GTK go to the hardware via
    `InstallKey`. On most chips this means programming a key index in
    the MAC.
@@ -157,8 +197,9 @@ Failure at any step transitions to `Failed` with a 802.11 reason code
 in the diagnostic ring. A timeout in step 5 is the most common failure
 on real APs — usually a passphrase mismatch.
 
-`MlmeDisconnect(wdev, reason)` sends Deauth + Disassoc and the driver
-tears its hardware keys down.
+`MlmeDisconnect(wdev, reason)` wipes keys and connection state, then
+calls the driver's `Disconnect` op, which is responsible for any
+Deauthentication frame.
 
 ## 4-Way Handshake Detail
 
@@ -181,8 +222,8 @@ Key derivation:
 - TK = PTK[32..47] (data confidentiality key)
 - GTK is unwrapped from M3 using AES-Key-Wrap with KEK as the wrapping key
 
-The MIC algorithm is HMAC-SHA1 for WPA2 (legacy PSK), HMAC-SHA256 for
-WPA3 / modern AKM suites. The fourway module picks based on the AKM
+The MIC is AES-128-CMAC (with the SHA-256 KDF) for WPA3-SAE and
+PSK-SHA256, and HMAC-SHA1 for legacy WPA2-PSK. The fourway module picks based on the AKM
 negotiated in step 4 of MLME.
 
 ## EAPOL Frame Layer
@@ -197,36 +238,33 @@ the parser side feeds the fourway state machine from driver RX.
 ## Hardware Inventory
 
 `WirelessInventoryRefresh()` walks both PCI and USB device tables and
-emits a boot-log block:
+fills the inventory table; `WirelessInventoryDump()` prints it:
 
 ```
-[wifi-inventory]
-  pci  00:14.0 8086:9d2f iwlwifi    driver_online=yes fw_state=loaded basename=iwlwifi-7265D-29
-  usb  bus0-2  0bda:8812 rtl88xx    driver_online=yes fw_state=requested basename=rtlwifi/rtl8812aufw_NIC.bin
+=== WIRELESS HARDWARE INVENTORY ===
+  [pci 02:00.0] vid=.. did=.. family=.. driver=off fw=n/a (..)
+=== END WIRELESS INVENTORY (.. adapters, .. firmware-ready) ===
 ```
 
-The `fw_state` column reflects the firmware loader's view:
-`absent`, `requested`, `denied`, `loaded`. The `openness` column on
-the per-driver inventory tracks `OpenSource` / `Redistributable` /
-`None`; see [Wireless Firmware](Wireless-Firmware.md) for the trust
-model.
+The `fw` column is one of: not applicable (`n/a`), ready, missing,
+incompatible, load error, upload failed. The openness column tracks
+whether the firmware is open-source or redistributable; see
+[Wireless Firmware](Wireless-Firmware.md) for the trust model.
 
 ## Threading and Locking
 
-- **MLME ops** run in process context on a worker thread. Drivers
-  must be safe to call from process context.
-- **`OnBeaconRx` / `OnEapolRx`** fire from the driver's IRQ tail.
-  The handlers copy the relevant fields and queue work for the MLME
-  worker; they do not run the state machine themselves.
-- **Per-wdev spinlock** guards the state-machine transition. All op
-  callbacks acquire it with IRQs masked.
+All MLME entry points and `WirelessDeliverMgmt` /
+`WirelessDeliverEapol` run synchronously under one global recursive
+sleeping mutex (`WirelessMlmeLock`). Call them from process context only,
+never from an IRQ or bottom half; drivers must defer RX to a task.
 
 ## Capability Gates
 
-Wireless management is gated on `kCapNetAdmin`. The default user
-cannot scan or connect; elevation is required (see
+The shell `wifi` command needs an administrator session. The network
+status window can start a scan without one. No `kCapNetAdmin` check
+exists in the Wi-Fi layer. See
 [Capabilities](../security/Capabilities.md) and
-[Auth and Login](../security/Auth-and-Login.md)).
+[Auth and Login](../security/Auth-and-Login.md).
 
 ## Known Limits / GAPs
 
@@ -240,16 +278,20 @@ cannot scan or connect; elevation is required (see
   slice.
 - **No 6 GHz / Wi-Fi 6E / Wi-Fi 7.** 5 GHz top.
 - **No monitor mode, no AP mode, no IBSS.** STA only.
-- **WPA3-SAE simplified.** v0 implements SAE-H2E for the most-common
-  curve; full RFC 7664 not exercised across all curves.
+- **WPA3-SAE simplified.** SAE defaults to Hunting-and-Pecking;
+  Hash-to-Element is selected with `MlmeConnectRequest.sae_method`. Full
+  RFC 7664 is not exercised across all curves.
 - **No FT (fast transition / 802.11r).** Roaming requires a fresh
   full handshake.
-- **PMF not enforced.** The code recognises the bit but does not
-  reject unprotected mgmt frames.
-- **Live driver RX path varies.** ath9k_htc / iwlwifi / rtl88xx
-  driver-side RX completeness is per-driver; the test harness covers
-  the control tier *and* the post-association data plane end-to-end
-  on a software loopback (fake AP + fake gateway).
+- **PMF is enforced when negotiated:** unprotected or unverified Deauth,
+  Disassoc and SA Query frames are dropped. It is negotiated only for
+  drivers that set `verifies_mgmt_protection`, which so far is only the
+  test device.
+- **No hardware driver delivers RX today.** Only software test code
+  (the loopback driver, the mock AP and self-tests) calls the
+  `WirelessDeliver*` entry points. The test harness covers the
+  control tier *and* the post-association data plane end-to-end on
+  the software loopback (fake AP + fake gateway).
 - **Data plane supports CCMP-128 (default) and GCMP-128, 3-address non-QoS frames.**
   `WNetifCipherFromSuite` binds the data plane to the installed pairwise suite
   (`00-0F-AC:4` CCMP-128 default for WPA2/WPA3-Personal, `00-0F-AC:8` GCMP-128,
@@ -258,10 +300,19 @@ cannot scan or connect; elevation is required (see
   `tests/host/test_wifi_ccmp.cpp`, and `tests/host/test_wnetif_cipher.cpp` pin
   the data plane. `ccmp.cpp` supports Management, Data, QoS Data, 4-address,
   and `+HTC` header shapes, while `wnetif.cpp` currently builds 3-address
-  non-QoS frames for the software loopback. **No hardware driver registers a
+  non-QoS frames for the software loopback. Group-addressed frames from the AP
+  (ARP requests, broadcast DHCP replies, multicast) are decrypted with the GTK
+  their Key ID names: `WNetifInstallGroupKey` fills one slot per Key ID 1-3,
+  each with its own replay floor starting at the Key RSC of message 3; a GTK
+  installed again under another Key ID moves there with its floor. Group
+  frames under the pairwise key and unicast frames under a GTK are refused, and
+  our own broadcasts relayed back by the AP are not injected. **No hardware driver registers a
   `WirelessDevice` yet** — `ath9k_htc` HTC/WMI service bring-up and hardware
   `wdev` registration are tracked in
   [Roadmap](../reference/Roadmap.md#ath9k_htc--htc-service-negotiation).
+- **No group key handshake.** The GTK comes from message 3 only. When the AP
+  replaces it later (hostapd: once a day by default) the EAPOL-Key frame is
+  refused and broadcast reception stops until the next association.
 - **Live mock-ISP backend is one WPA2-PSK network.** `mock_isp`
   registers `WifiBackendOps` at boot in a test build (boot self-tests on)
   or with `mockisp=1` on the cmdline (`core/boot_optins.h`), never on a

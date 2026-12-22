@@ -4,10 +4,10 @@
  * See named_pipes.h for the API contract + lifetime model.
  *
  * The registry maps name → pool_idx; the pipe pool owns the data
- * ring + the read/write refcounts. PipeAlloc's opposite-end reference is
- * owned by the registry until exact server close. Every client takes a fresh
- * reference of its own, so registry teardown releases its reference whether
- * or not a client connected.
+ * ring + the read/write refcounts. The registry has a listener hold on the
+ * slot until exact server close; it is neither a reader nor a writer. Every
+ * client takes a reference for its own session, so registry teardown gives
+ * the hold back whether or not a client connected.
  */
 
 #include "ipc/named_pipes.h"
@@ -156,6 +156,8 @@ i32 NamedPipeRegisterServerScoped(const NamedKObjectScope& scope, const char* na
             e.generation += 1;
             StoreName(e, name);
             *out_generation = e.generation;
+            // The client-side reference of PipeAlloc becomes the registry's hold.
+            ::duetos::ipc::PipeListen(pool_idx, server_is_writer);
         }
     }
     if (table_full)
@@ -169,8 +171,10 @@ i32 NamedPipeRegisterServerScoped(const NamedKObjectScope& scope, const char* na
 }
 
 bool NamedPipeConnectClientScoped(const NamedKObjectScope& scope, const char* name, u32* out_pool_idx,
-                                  bool* out_server_is_writer)
+                                  bool* out_server_is_writer, bool* out_busy)
 {
+    if (out_busy != nullptr)
+        *out_busy = false;
     if (name == nullptr || name[0] == '\0' || out_pool_idx == nullptr || out_server_is_writer == nullptr)
         return false;
 
@@ -178,22 +182,18 @@ bool NamedPipeConnectClientScoped(const NamedKObjectScope& scope, const char* na
     const i32 slot = FindByScopedName(scope, name);
     if (slot < 0)
         return false;
-    NamedPipeEntry& e = g_table[slot];
-    const u32 pool_idx = e.pool_idx;
-    const bool server_is_writer = e.server_is_writer;
+    const NamedPipeEntry& e = g_table[slot];
     // Exact server close must remove this same entry under g_table_lock before
-    // releasing the registry-owned opposite end. Take the client's distinct
-    // retain before exposing the pool index, closing the lookup -> close ->
-    // pool-recycle race without transferring registry ownership.
-    const bool client_is_writer = !server_is_writer;
-    const bool retained =
-        client_is_writer ? ::duetos::ipc::PipeRetainWrite(pool_idx) : ::duetos::ipc::PipeRetainRead(pool_idx);
-    if (retained)
-    {
-        *out_pool_idx = pool_idx;
-        *out_server_is_writer = server_is_writer;
-    }
-    return retained;
+    // it gives the listener hold back. Take the client's reference before the
+    // pool index gets out, so a close and a reuse of the slot cannot come in
+    // between.
+    const PipeConnectResult result = ::duetos::ipc::PipeConnect(e.pool_idx, out_pool_idx);
+    if (out_busy != nullptr)
+        *out_busy = result == PipeConnectResult::Busy;
+    if (result != PipeConnectResult::Connected)
+        return false;
+    *out_server_is_writer = e.server_is_writer;
+    return true;
 }
 
 i32 NamedPipeRegisterServer(const char* name, u32 pool_idx, bool server_is_writer, u32* out_generation)
@@ -212,7 +212,6 @@ void NamedPipeOnServerClose(i32 slot, u32 generation)
         return;
 
     u32 pool_idx = 0;
-    bool server_is_writer = false;
     bool released_entry = false;
     {
         TableLockGuard guard(g_table_lock);
@@ -224,7 +223,6 @@ void NamedPipeOnServerClose(i32 slot, u32 generation)
         if (e.in_use && e.generation == generation)
         {
             pool_idx = e.pool_idx;
-            server_is_writer = e.server_is_writer;
             e.in_use = false;
             e.scope = {};
             e.pool_idx = 0;
@@ -235,14 +233,32 @@ void NamedPipeOnServerClose(i32 slot, u32 generation)
     if (!released_entry)
         return;
 
-    // Outside the lock: always release the registry-owned opposite-end
-    // reference seeded by PipeAlloc. A connected client owns a distinct fresh
-    // retain; treating that retain as if it replaced the registry reference
-    // leaves refs=(0,1)/(1,0) after the client closes and leaks the pool slot.
-    if (server_is_writer)
-        ::duetos::ipc::PipeReleaseRead(pool_idx);
-    else
-        ::duetos::ipc::PipeReleaseWrite(pool_idx);
+    // Outside the lock. A connected client has its own reference.
+    ::duetos::ipc::PipeUnlisten(pool_idx);
+}
+
+NamedPipeAvailability NamedPipeQueryScoped(const NamedKObjectScope& scope, const char* name)
+{
+    if (name == nullptr || name[0] == '\0')
+        return NamedPipeAvailability::Missing;
+    TableLockGuard guard(g_table_lock);
+    const i32 slot = FindByScopedName(scope, name);
+    if (slot < 0)
+        return NamedPipeAvailability::Missing;
+    return ::duetos::ipc::PipeHasClient(g_table[slot].pool_idx) ? NamedPipeAvailability::Busy
+                                                                : NamedPipeAvailability::Free;
+}
+
+bool NamedPipeDisconnect(i32 slot, u32 generation)
+{
+    if (slot < 0 || static_cast<u32>(slot) >= kNamedPipeSlots)
+        return false;
+    TableLockGuard guard(g_table_lock);
+    const NamedPipeEntry& e = g_table[slot];
+    if (!e.in_use || e.generation != generation)
+        return false;
+    ::duetos::ipc::PipeDisconnect(e.pool_idx);
+    return true;
 }
 
 #if defined(DUETOS_HOST_TEST)
@@ -317,17 +333,15 @@ bool NamedPipeAbaReplayCheck()
     u32 aba_pool = u32(-1);
     bool aba_writer = true;
     const bool aba_connected = NamedPipeConnectClient("selftest-pipe-d", &aba_pool, &aba_writer);
-    if (!aba_connected || aba_pool != static_cast<u32>(pool_d))
+    if (!aba_connected || ::duetos::ipc::PipeSlotOf(aba_pool) != static_cast<u32>(pool_d))
         ::duetos::core::Panic("ipc/named-pipes", "stale close unregistered a recycled live entry");
-    // D's ring is empty and its write end is still reserved, so a read
-    // would block — PipeReadReady only turns true once every writer is
-    // gone. A wrongly-fired orphan release would have dropped exactly
-    // that reservation.
+    // D's ring is empty and its client is connected, so a read would block —
+    // PipeReadReady only turns true once that client is gone.
     if (::duetos::ipc::PipeReadReady(static_cast<u32>(pool_d)))
-        ::duetos::core::Panic("ipc/named-pipes", "stale close dropped a recycled reservation reference");
+        ::duetos::core::Panic("ipc/named-pipes", "stale close ended a recycled connection");
 
-    // Drain the server end, registry reservation, and the probe's atomically
-    // retained client end in real close order.
+    // Drain the server end, the listener hold and the probe's client end in
+    // real close order.
     ::duetos::ipc::PipeReleaseRead(static_cast<u32>(pool_d));
     NamedPipeOnServerClose(slot_d, gen_d);
     if (aba_connected)
@@ -397,7 +411,7 @@ void NamedPipeSelfTest()
         NamedPipeOnServerClose(slot_a, gen_a);
         return;
     }
-    if (looked_up_pool != static_cast<u32>(pool_a) || looked_up_writer != false)
+    if (::duetos::ipc::PipeSlotOf(looked_up_pool) != static_cast<u32>(pool_a) || looked_up_writer != false)
     {
         ::duetos::arch::SerialWrite("[selftest:named-pipe] FAIL connect returned wrong values\n");
         ::duetos::ipc::PipeReleaseRead(static_cast<u32>(pool_a));
@@ -417,7 +431,7 @@ void NamedPipeSelfTest()
         ::duetos::arch::SerialWrite("[selftest:named-pipe] FAIL miss returned hit\n");
         ::duetos::ipc::PipeReleaseRead(static_cast<u32>(pool_a));
         NamedPipeOnServerClose(slot_a, gen_a);
-        ::duetos::ipc::PipeReleaseWrite(static_cast<u32>(pool_a));
+        ::duetos::ipc::PipeReleaseWrite(looked_up_pool);
         if (!dummy_writer)
             ::duetos::ipc::PipeReleaseWrite(dummy_pool);
         else
@@ -426,14 +440,14 @@ void NamedPipeSelfTest()
     }
 
     // 6. Model actual close order: the server handle drops its read ref, the
-    //    registry drops its always-owned initial write ref, then the atomic
-    //    connect retain is dropped. The pool must become reusable.
+    //    registry its listener hold, then the client its reference. The pool
+    //    slot must become reusable.
     ::duetos::ipc::PipeReleaseRead(static_cast<u32>(pool_a));
     NamedPipeOnServerClose(slot_a, gen_a);
-    ::duetos::ipc::PipeReleaseWrite(static_cast<u32>(pool_a));
+    ::duetos::ipc::PipeReleaseWrite(looked_up_pool);
 
     // 7. Orphan-release path: register a fresh entry, never connect,
-    //    let NamedPipeOnServerClose drop the unused write_ref.
+    //    let NamedPipeOnServerClose give the listener hold back.
     const i32 pool_b = ::duetos::ipc::PipeAlloc();
     if (pool_b < 0)
     {
@@ -455,8 +469,8 @@ void NamedPipeSelfTest()
         ::duetos::arch::SerialWrite("[selftest:named-pipe] FAIL register B\n");
         return;
     }
-    // Orphan close follows the same ownership rule: server read first, then
-    // the registry-owned initial write reference.
+    // Orphan close follows the same order: server read first, then the
+    // listener hold.
     ::duetos::ipc::PipeReleaseRead(static_cast<u32>(pool_b));
     NamedPipeOnServerClose(slot_b, gen_b);
 

@@ -101,19 +101,32 @@ inline bool OmniboxLooksLikeUrl(const char* s)
 
 // Percent-encode `query` (x-www-form-urlencoded: space -> '+', the
 // unreserved set [A-Za-z0-9-_.~] literal, everything else -> %XX) into a
-// search URL written NUL-terminated into `out`, bounded by `cap`.
+// search URL written NUL-terminated into `out`, bounded by `cap`. Returns
+// false, with `out` empty, when it does not fit: a cut query is another search.
 // Default engine: DuckDuckGo's lightweight HTML endpoint (its leaf
 // chains to an embedded root, and the no-JS page suits the v0 engine).
-inline void OmniboxBuildSearchUrl(const char* query, char* out, unsigned cap)
+inline bool OmniboxBuildSearchUrl(const char* query, char* out, unsigned cap)
 {
     if (out == nullptr || cap == 0)
     {
-        return;
+        return false;
     }
     unsigned n = 0;
-    for (const char* p = "https://duckduckgo.com/html/?q="; *p != '\0' && n + 1 < cap; ++p)
+    bool fits = true;
+    const auto put = [&](char c)
     {
-        out[n++] = *p;
+        if (n + 1 < cap)
+        {
+            out[n++] = c;
+        }
+        else
+        {
+            fits = false;
+        }
+    };
+    for (const char* p = "https://duckduckgo.com/html/?q="; *p != '\0'; ++p)
+    {
+        put(*p);
     }
     const char* kHex = "0123456789ABCDEF";
     if (query != nullptr)
@@ -122,29 +135,26 @@ inline void OmniboxBuildSearchUrl(const char* query, char* out, unsigned cap)
         {
             ++query;
         }
-        for (const char* p = query; *p != '\0' && n + 1 < cap; ++p)
+        for (const char* p = query; *p != '\0' && fits; ++p)
         {
             const char c = *p;
             const bool unreserved = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
                                     c == '-' || c == '_' || c == '.' || c == '~';
-            if (c == ' ')
+            if (c == ' ' || unreserved)
             {
-                out[n++] = '+';
+                put(c == ' ' ? '+' : c);
             }
-            else if (unreserved)
-            {
-                out[n++] = c;
-            }
-            else if (n + 3 < cap)
+            else
             {
                 const unsigned char b = static_cast<unsigned char>(c);
-                out[n++] = '%';
-                out[n++] = kHex[(b >> 4) & 0xF];
-                out[n++] = kHex[b & 0xF];
+                put('%');
+                put(kHex[(b >> 4) & 0xF]);
+                put(kHex[b & 0xF]);
             }
         }
     }
-    out[(n < cap) ? n : cap - 1] = '\0';
+    out[fits ? n : 0] = '\0';
+    return fits;
 }
 
 // Canonicalise a URL the user typed into the omnibox (call only when

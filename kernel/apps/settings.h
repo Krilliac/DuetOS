@@ -15,7 +15,7 @@
  *   - Theme cycle / direct picker
  *   - Active-window opacity (only meaningful when another window
  *     is active; the Settings window itself stays opaque)
- *   - Wall-clock readout (RTC, refreshed on each compose tick)
+ *   - Wall-clock readout (RTC, repainted once a second)
  *   - About / build banner
  *
  * The Ctrl+Alt chords still work — the Settings window is just a
@@ -36,7 +36,9 @@
  * Right of the buttons, a stacked text readout shows: current
  * theme name, current active-window opacity, the wall clock, and
  * the boot version banner. The clock readout uses RtcRead on
- * every paint, so the 1 Hz compositor tick refreshes it for free.
+ * every paint. Nothing composes the desktop once a second by
+ * itself: SettingsInit asks for a 1 s repaint with
+ * WindowSetRepaintPeriod.
  *
  * Input routes:
  *   - Mouse clicks — `SettingsOnWidgetEvent(id)` is called by the
@@ -117,7 +119,8 @@ enum class Panel : u8
 Panel SettingsActivePanel();
 
 /// Switch sub-panel. The next compose paints the new content;
-/// no immediate redraw — the ui-ticker's recompose handles it.
+/// no immediate redraw — the caller's compose or the window's 1 s
+/// repaint shows it.
 void SettingsSetActivePanel(Panel p);
 
 /// Per-panel draw callback. Receives the sub-panel content
@@ -326,10 +329,17 @@ struct AppThemeSurface
     duetos::u32 footer_fg;
 };
 
-constexpr AppThemeSurface ResolveAppThemeSurface(duetos::u32 raw_client_rgb, duetos::u32 desktop_bg,
+/// `raw_client_rgb` is the window's client colour (`Theme::role_client`).
+/// WindowDrawInternal paints the body of an app window in exactly that
+/// colour, solid, on every theme, so it is the surface as it stands: the
+/// tints below are resolved against it and a panel filled with `bg` meets
+/// the body without a seam (tests/host/test_app_surface_solid_body.cpp).
+/// The desktop colour and the glass alpha are not read: they only mattered
+/// while the body was blended over the backdrop.
+constexpr AppThemeSurface ResolveAppThemeSurface(duetos::u32 raw_client_rgb, duetos::u32 /*desktop_bg*/,
                                                  duetos::u32 console_fg, duetos::u32 taskbar_accent,
                                                  duetos::u32 accent_peer, duetos::u32 taskbar_bg,
-                                                 duetos::u8 glass_alpha, bool aurora_wallpaper)
+                                                 duetos::u8 /*glass_alpha*/, bool aurora_wallpaper)
 {
     using duetos::drivers::video::BlendOver;
     using duetos::drivers::video::app_widgets::AppLuma;
@@ -338,10 +348,7 @@ constexpr AppThemeSurface ResolveAppThemeSurface(duetos::u32 raw_client_rgb, due
     using duetos::drivers::video::app_widgets::kAppInkDark;
     using duetos::drivers::video::app_widgets::kAppInkLight;
 
-    const duetos::u32 body = (glass_alpha != 0U && glass_alpha != 255U)
-                                 ? BlendOver(desktop_bg, raw_client_rgb, glass_alpha)
-                                 : (raw_client_rgb & 0x00FFFFFFU);
-    const AppPalette pal = AppPaletteMake(body, taskbar_accent, accent_peer, aurora_wallpaper);
+    const AppPalette pal = AppPaletteMake(raw_client_rgb & 0x00FFFFFFU, taskbar_accent, accent_peer, aurora_wallpaper);
     const bool light = AppLuma(pal.body) > 128U;
 
     AppThemeSurface s{};

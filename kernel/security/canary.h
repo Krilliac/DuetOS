@@ -56,9 +56,10 @@ namespace duetos::security
 bool CanaryMatchesPath(const char* path);
 
 /// Returns true if `path`'s extension matches a known
-/// ransomware-typical suffix (`.locked`, `.encrypted`,
-/// `.crypto`, `.crypt`, `.ransom`, `.enc`, `.crypted`, etc).
-/// Case-insensitive. The intent is "if a process is creating a
+/// ransomware-only suffix (`.locked`, `.encrypted`, `.crypt`,
+/// `.crypted`, `.ransom`, `.wncry`, etc). Suffixes ordinary
+/// programs write (`.lock`, `.enc`, `.aes`, `.rsa`) are not in
+/// the list. Case-insensitive. The intent is "if a process is creating a
 /// new file with this extension, it is almost certainly the
 /// encrypted-output side of a ransomware loop" — a defense
 /// independent of which files the kernel registered as

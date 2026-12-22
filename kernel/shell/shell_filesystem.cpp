@@ -27,8 +27,11 @@
 
 #include "drivers/video/console.h"
 #include "fs/duetfs.h"
+#include "fs/exfat.h"
+#include "fs/ext4.h"
 #include "fs/fat32.h"
 #include "fs/mount.h"
+#include "fs/ntfs.h"
 #include "fs/ramfs.h"
 #include "fs/tmpfs.h"
 #include "fs/vfs.h"
@@ -315,7 +318,87 @@ bool VfsCatNode(const duetos::fs::VfsNode& n)
         }
         return true;
     }
-    return false;
+    if (n.backend != VfsBackend::Exfat && n.backend != VfsBackend::Ext4 && n.backend != VfsBackend::Ntfs)
+    {
+        return false; // network shares have no streaming read here
+    }
+
+    // Foreign volumes: find the file once, then read it in small pieces.
+    namespace exf = duetos::fs::exfat;
+    namespace ext4 = duetos::fs::ext4;
+    namespace ntfs = duetos::fs::ntfs;
+    const exf::Volume* exfat_vol = nullptr;
+    const ext4::Volume* ext4_vol = nullptr;
+    const ntfs::Volume* ntfs_vol = nullptr;
+    ext4::InodeInfo inode{};
+    ntfs::DataLocation data{};
+    u8 rec[ntfs::kMaxMftRecordSize];
+    if (n.backend == VfsBackend::Exfat)
+    {
+        exfat_vol = exf::ExfatVolumeByIndex(n.exfat_volume_idx);
+        if (exfat_vol == nullptr)
+        {
+            return false;
+        }
+    }
+    else if (n.backend == VfsBackend::Ext4)
+    {
+        ext4_vol = ext4::Ext4VolumeByHandle(n.ext4_block_handle);
+        if (ext4_vol == nullptr || !ext4::Ext4ReadInode(*ext4_vol, n.ext4_inode, &inode))
+        {
+            return false;
+        }
+    }
+    else
+    {
+        ntfs_vol = ntfs::NtfsVolumeByHandle(n.ntfs_block_handle);
+        if (ntfs_vol == nullptr || ntfs_vol->mft_record_size > ntfs::kMaxMftRecordSize ||
+            !ntfs::NtfsReadMftRecord(*ntfs_vol, n.ntfs_mft_reference, rec) ||
+            !ntfs::NtfsResolveData(*ntfs_vol, rec, &data) || !data.valid)
+        {
+            return false;
+        }
+    }
+    u8 chunk[512];
+    u8 last = 0;
+    for (u64 off = 0;;)
+    {
+        u64 got = 0;
+        bool ok = false;
+        if (exfat_vol != nullptr)
+        {
+            const duetos::i64 n_read = exf::ExfatReadAt(exfat_vol, &n.exfat_entry, off, chunk, sizeof(chunk));
+            ok = n_read >= 0;
+            got = ok ? static_cast<u64>(n_read) : 0;
+        }
+        else if (ext4_vol != nullptr)
+        {
+            ok = static_cast<bool>(ext4::Ext4ReadFile(*ext4_vol, inode, off, chunk, sizeof(chunk), &got));
+        }
+        else
+        {
+            ok = static_cast<bool>(ntfs::NtfsReadFile(*ntfs_vol, rec, data, off, chunk, sizeof(chunk), &got));
+        }
+        if (!ok)
+        {
+            return false;
+        }
+        if (got == 0)
+        {
+            break;
+        }
+        for (u64 i = 0; i < got; ++i)
+        {
+            ConsoleWriteChar(static_cast<char>(chunk[i]));
+        }
+        last = chunk[got - 1];
+        off += got;
+    }
+    if (last != '\n')
+    {
+        ConsoleWriteChar('\n');
+    }
+    return true;
 }
 
 // Enumerate a resolved directory to the console. Every backend

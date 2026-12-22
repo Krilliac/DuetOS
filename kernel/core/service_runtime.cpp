@@ -278,7 +278,9 @@ ServiceRuntimeInitializeResultV1 InitializeRuntime(ServiceRuntimeV1* runtime, Se
     }
 
     ServiceObjectPackageManifestV1 manifest{};
-    const ServiceObjectPackageResult package = ServiceObjectPackageGetManifestV1(&stage->package, &manifest);
+    ServiceObjectPackageResult package = ServiceObjectPackageAuditV1(&stage->package);
+    if (package.status == ServiceObjectPackageStatus::Ok)
+        package = ServiceObjectPackageGetManifestV1(&stage->package, &manifest);
     result.package_status = package.status;
     result.manifest_error = package.manifest_error;
     if (package.status != ServiceObjectPackageStatus::Ok || manifest.plan == nullptr || manifest.authority == nullptr)

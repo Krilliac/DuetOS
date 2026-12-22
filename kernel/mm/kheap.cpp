@@ -109,10 +109,10 @@ inline void PoisonPayload(ChunkHeader* chunk)
 {
     u8* payload = reinterpret_cast<u8*>(chunk) + sizeof(ChunkHeader);
     const u64 payload_size = chunk->size - sizeof(ChunkHeader);
-    for (u64 i = 0; i < payload_size; ++i)
-    {
-        payload[i] = kHeapFreePoison;
-    }
+    // memset (string_erms.S), not a loop: this runs with interrupts off under
+    // g_kheap_lock, and for 64 KiB `rep stosb` takes 0.3 us where a byte loop
+    // took 2 us (release) or 34 us (debug).
+    __builtin_memset(payload, kHeapFreePoison, payload_size);
 }
 
 inline void AssertMagic(const ChunkHeader* chunk, u64 expected, const char* context)
@@ -202,8 +202,9 @@ constexpr u32 kInvalidBin = 0xFFFFFFFFu;
 // LAST in init, so a true value implies every cache pointer is valid.
 constinit bool g_route_enabled = false;
 constinit SlabCache* g_route_caches[kSlabRouteClassCount] = {};
-constinit util::SatU64 g_routed_alloc_count = 0;
-constinit util::SatU64 g_routed_free_count = 0;
+// Atomic: the route path runs outside g_kheap_lock, on every CPU at once.
+constinit util::SatAtomicU64 g_routed_alloc_count = 0;
+constinit util::SatAtomicU64 g_routed_free_count = 0;
 
 // Route-cache object layout: [16 B route header | class payload | 16 B
 // trailer canary]. All class payloads are multiples of 16, so the

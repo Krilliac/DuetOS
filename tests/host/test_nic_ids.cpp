@@ -76,16 +76,17 @@ void TestIntelWiredDispatch()
 
 void TestE1000BringUpGate()
 {
-    // Functional support is narrower than family inventory: only the two
+    // Functional support is narrower than family inventory: only the three
     // QEMU-backed profiles exercised by DuetOS are authorized today.
     EXPECT_TRUE(IntelE1000BringUpEligible(0x100E));
+    EXPECT_TRUE(IntelE1000BringUpEligible(0x100F)); // 82545EM: VirtualBox option, QEMU e1000-82545em
     EXPECT_TRUE(IntelE1000BringUpEligible(0x10D3));
     EXPECT_EQ(IntelE1000BringUpProfileFromDeviceId(0x100E), IntelE1000BringUpProfile::Legacy82540Emulated);
     EXPECT_EQ(IntelE1000BringUpProfileFromDeviceId(0x10D3), IntelE1000BringUpProfile::E1000e82574Emulated);
 
     // Same-family devices are inventory-only until their exact hardware
     // generation and media contracts have evidence.
-    constexpr u16 kInventoryOnlySameFamily[] = {0x1000, 0x100F, 0x107C, 0x107F, 0x156F, 0x2E6E};
+    constexpr u16 kInventoryOnlySameFamily[] = {0x1000, 0x1004, 0x100C, 0x107C, 0x107F, 0x156F, 0x2E6E};
     for (const u16 did : kInventoryOnlySameFamily)
     {
         EXPECT_FALSE(IntelE1000BringUpEligible(did));
@@ -118,7 +119,7 @@ void TestE1000BringUpGate()
     {
         const auto f = IntelWiredFamilyFromDeviceId(static_cast<u16>(did));
         const bool eligible = IntelE1000BringUpEligible(static_cast<u16>(did));
-        const bool tested_profile = did == 0x100E || did == 0x10D3;
+        const bool tested_profile = did == 0x100E || did == 0x100F || did == 0x10D3;
         EXPECT_EQ(eligible, tested_profile);
         EXPECT_EQ(eligible,
                   IntelE1000BringUpProfileFromDeviceId(static_cast<u16>(did)) != IntelE1000BringUpProfile::None);

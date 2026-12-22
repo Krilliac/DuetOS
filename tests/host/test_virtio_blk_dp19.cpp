@@ -79,6 +79,20 @@ bool WaitQueueBlockTimeout(WaitQueue*, u64 ticks)
     duetos::arch::g_ticks += ticks;
     return false;
 }
+enum class WaitQueueBlockResult : u8
+{
+    Woken,
+    TimedOut,
+    Cancelled,
+    SequenceChanged,
+};
+WaitQueueBlockResult WaitQueueBlockIfSequenceUnchangedTimeout(WaitQueue*, const u64* sequence, u64 observed, u64 ticks)
+{
+    if (*sequence != observed)
+        return WaitQueueBlockResult::SequenceChanged;
+    duetos::arch::g_ticks += ticks;
+    return WaitQueueBlockResult::TimedOut;
+}
 } // namespace duetos::sched
 
 namespace duetos::drivers::virtio
@@ -129,7 +143,8 @@ struct ReqSlot
 {
     volatile u8 done;
     u8 in_use;
-    u8 _pad[2];
+    u64 wake_seq;
+    duetos::sched::WaitQueue wait;
 };
 
 struct DeviceState
@@ -153,6 +168,7 @@ struct DeviceState
     sync::SpinLock vq_lock;
     duetos::sched::WaitQueue cq_wait;
     duetos::sched::WaitQueue slot_free_wait;
+    u64 slot_free_seq;
 };
 
 // The fake transport. Every knob defaults to a healthy device.
@@ -243,6 +259,7 @@ bool ParkKeepingDmaDomain(const VirtioPciLayout& layout)
 }
 
 #include "vbd_claim_slot.inc"
+#include "vbd_wake_slot_owners.inc"
 #include "vbd_quiesce_device.inc"
 #include "vbd_try_reinit.inc"
 
@@ -375,6 +392,14 @@ void TestQuiesceThenReinitRestoresDevice()
     EXPECT_EQ(g_tp.parks, 1u);
     EXPECT_EQ(dev.cq_wait.wakes, 1u);
     EXPECT_EQ(dev.slot_free_wait.wakes, 1u);
+    // Every request waiter sleeps on its own slot: each one must be woken, and
+    // its sequence bumped so a waiter about to sleep does not.
+    for (const ReqSlot& s : dev.slots)
+    {
+        EXPECT_EQ(s.wait.wakes, 1u);
+        EXPECT_EQ(s.wake_seq, 1u);
+    }
+    EXPECT_EQ(dev.slot_free_seq, 1u);
     // A delayed request that passed the `up` check before the quiesce.
     EXPECT_EQ(ClaimSlot(&dev), -1);
 
@@ -632,7 +657,7 @@ void TestQuiesceOrdering(bool park_ok)
     EXPECT_FALSE(g_obs_up_at_park);
     EXPECT_FALSE(g_obs_quiesced_at_park);
     // At the first wake: quiesced is published with the park result and tick.
-    EXPECT_EQ(g_wake_obs.wakes, 2u); // cq_wait, then slot_free_wait
+    EXPECT_EQ(g_wake_obs.wakes, 2u + kBlkSlots); // cq_wait, each slot's owner, then slot_free_wait
     EXPECT_TRUE(g_wake_obs.quiesced);
     EXPECT_FALSE(g_wake_obs.up);
     EXPECT_EQ(g_wake_obs.unconfirmed, !park_ok);

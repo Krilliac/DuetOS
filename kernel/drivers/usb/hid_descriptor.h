@@ -165,6 +165,24 @@ struct HidMouseLayout
 /// the v0 input dispatcher consumes).
 bool HidExtractMouseLayout(const u8* buf, u32 len, HidMouseLayout* out);
 
+/// What a keyboard interface needs beside its keys: the report they come in,
+/// and where its Caps Lock light sits. `caps_lock_bit` and `led_report_bytes`
+/// do not count the report-ID byte.
+struct HidKeyboardLayout
+{
+    bool valid;          ///< the descriptor parsed
+    bool has_report_ids; ///< every report starts with an ID byte
+    u8 key_report_id;    ///< 0 = no IDs, or keys in several reports
+    bool led_present;    ///< an Output item declares Caps Lock
+    u8 led_report_id;    ///< 0 = no ID
+    u16 caps_lock_bit;
+    u16 led_report_bytes;
+};
+
+/// Fill `*out` from a report descriptor. Any descriptor that parses is valid;
+/// whether it is a keyboard is HidParseDescriptor's answer.
+bool HidExtractKeyboardLayout(const u8* buf, u32 len, HidKeyboardLayout* out);
+
 /// Boot-time sanity test — feeds the canonical USB boot-keyboard
 /// and boot-mouse descriptors through the parser and KASSERTs
 /// the expected classification + bit counts. Prints PASS/FAIL on

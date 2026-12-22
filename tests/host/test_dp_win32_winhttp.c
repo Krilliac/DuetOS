@@ -6,6 +6,8 @@
  *     WinHttpWriteData (handling partial sends cleanly),
  *  3) fail closed on unsent requests, writes exceeding dwTotalLength, or
  *     socket send errors instead of silently returning TRUE with fake byte counts. */
+#define _POSIX_C_SOURCE 200809L /* pthread_barrier_t */
+
 #include "w2a_c_check.h"
 #include "w2a_sock_mock.h"
 
@@ -273,6 +275,28 @@ static void test_chunked_and_complete_bodies(void)
     expect_body("hi");
 }
 
+#include "w2a_chunk_limits.h"
+
+static void query_until_error(void)
+{
+    Chain c = open_get();
+    W2A_EXPECT(send_get(&c) == 1);
+    int failed = 0;
+    for (int i = 0; i < 8 && !failed; ++i)
+    {
+        char body[64];
+        DWORD avail = 0;
+        DWORD got = 0;
+        g_w2a_last_error = 0;
+        failed = !WinHttpQueryDataAvailable(c.request, &avail);
+        if (!failed &&
+            (avail == 0 || !WinHttpReadData(c.request, body, avail < sizeof(body) ? avail : sizeof(body), &got)))
+            break;
+    }
+    W2A_EXPECT(failed && g_w2a_last_error == 12152u);
+    close_chain(&c);
+}
+
 static void test_data_available_after_buffer_drains(void)
 {
     w2a_sock_reset();
@@ -437,6 +461,27 @@ static void test_close_while_blocked(void)
     cancel_in_body(-9);
 }
 
+/* Two threads close one handle: the second close starts while the first is
+ * inside the socket close, and the program opens another request before the
+ * first one finishes. The socket is closed once and the new request lives. */
+static void test_close_during_close(void)
+{
+    w2a_sock_reset();
+    w2a_sock_add_segment("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+    g_blocked = open_get();
+    W2A_EXPECT(send_get(&g_blocked) == 1);
+    g_reopened = (HANDLE)0;
+    g_w2a_sock.on_close = reopen_blocked_request;
+    WinHttpCloseHandle(g_blocked.request);
+    W2A_EXPECT(g_w2a_sock.op_count[W2A_SOP_CLOSE] == 1);
+    W2A_EXPECT(g_reopened != (HANDLE)0);
+    g_blocked.request = g_reopened;
+    w2a_sock_reset();
+    w2a_sock_add_segment("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+    W2A_EXPECT(send_get(&g_blocked) == 1);
+    close_chain(&g_blocked);
+}
+
 static int g_slot_owner[256];
 static int g_slot_shared;
 
@@ -467,6 +512,79 @@ static void test_concurrent_handle_allocation(void)
     W2A_EXPECT(g_slot_shared == 0);
 }
 
+static HANDLE g_shared_session;
+static HANDLE g_own_session;
+static pthread_barrier_t g_close_barrier;
+static int g_own_handle_lost;
+
+#define CLOSE_ROUNDS 20000
+
+static void* close_worker(void* arg)
+{
+    (void)arg;
+    for (int i = 0; i < CLOSE_ROUNDS; ++i)
+    {
+        pthread_barrier_wait(&g_close_barrier);
+        WinHttpCloseHandle(g_shared_session);
+        pthread_barrier_wait(&g_close_barrier);
+    }
+    return 0;
+}
+
+/* Opens and uses handles of another kind meanwhile: no stale close names them. */
+static void* own_handle_worker(void* arg)
+{
+    (void)arg;
+    for (int i = 0; i < CLOSE_ROUNDS * 2; ++i)
+    {
+        HANDLE h = WinHttpConnect(g_own_session, kHost, 80, 0);
+        if (h == (HANDLE)0)
+            continue;
+        if (!WinHttpSetTimeouts(h, 0, 0, 1000, 1000))
+            __atomic_store_n(&g_own_handle_lost, 1, __ATOMIC_SEQ_CST);
+        WinHttpCloseHandle(h);
+    }
+    return 0;
+}
+
+static void test_concurrent_close_of_one_handle(void)
+{
+    pthread_t threads[3];
+    g_own_session = WinHttpOpen((const wchar_t16*)0, 0, (const wchar_t16*)0, (const wchar_t16*)0, 0);
+    W2A_EXPECT(pthread_barrier_init(&g_close_barrier, 0, 3) == 0);
+    W2A_EXPECT(pthread_create(&threads[0], 0, close_worker, 0) == 0);
+    W2A_EXPECT(pthread_create(&threads[1], 0, close_worker, 0) == 0);
+    W2A_EXPECT(pthread_create(&threads[2], 0, own_handle_worker, 0) == 0);
+    for (int i = 0; i < CLOSE_ROUNDS; ++i)
+    {
+        g_shared_session = WinHttpOpen((const wchar_t16*)0, 0, (const wchar_t16*)0, (const wchar_t16*)0, 0);
+        pthread_barrier_wait(&g_close_barrier);
+        pthread_barrier_wait(&g_close_barrier);
+    }
+    for (int i = 0; i < 3; ++i)
+        pthread_join(threads[i], 0);
+    pthread_barrier_destroy(&g_close_barrier);
+    WinHttpCloseHandle(g_own_session);
+    W2A_EXPECT(g_own_handle_lost == 0);
+}
+
+/* Handle values no open returned: kind 0 (what a free slot holds), a slot past
+ * the pool, an unknown kind, no magic, more than 16 bits. */
+static void test_made_up_handles(void)
+{
+    static const unsigned long long kBad[] = {0x5000u, 0x5001u, 0x5005u,  0x51ffu, 0x5106u,
+                                              0x5f00u, 0x100u,  0x15100u, ~0ull};
+    w2a_sock_reset();
+    for (unsigned i = 0; i < sizeof(kBad) / sizeof(kBad[0]); ++i)
+    {
+        HANDLE h = (HANDLE)kBad[i];
+        g_w2a_last_error = 0;
+        W2A_EXPECT(WinHttpSetTimeouts(h, 0, 0, 1000, 1000) == 0);
+        W2A_EXPECT(g_w2a_last_error == 6u);
+        W2A_EXPECT(WinHttpReceiveResponse(h, (void*)0) == 0);
+    }
+}
+
 int main(void)
 {
     test_streamed_write_data_and_auto_content_length();
@@ -475,11 +593,15 @@ int main(void)
     test_truncated_bodies();
     test_chunked_and_complete_bodies();
     test_read_data_ex_errors();
+    test_chunk_framing_limits(query_until_error);
     test_data_available_after_buffer_drains();
     test_timeouts();
     test_header_limit();
     test_control_characters_refused();
     test_close_while_blocked();
+    test_made_up_handles();
     test_concurrent_handle_allocation();
+    test_close_during_close();
+    test_concurrent_close_of_one_handle();
     return w2a_finish("dp_win32_winhttp");
 }

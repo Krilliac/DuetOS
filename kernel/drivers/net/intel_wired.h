@@ -7,8 +7,8 @@
  * DuetOS — Intel wired NIC driver contracts and kernel interface for modern
  * igb (I210/I211/I350), igc (I225/I226 2.5GbE), and PCH I219-V/LM controllers.
  *
- * Distinct from the two QEMU-emulated functional profiles (8086:100E and
- * 8086:10D3) owned by the legacy e1000 path in `net.cpp`. Every hardware
+ * Distinct from the three QEMU-emulated functional profiles (8086:100E,
+ * 8086:100F and 8086:10D3) owned by the legacy e1000 path in `net.cpp`. Every hardware
  * register offset and status bit below is taken from the Linux `e1000e`,
  * `igb`, and `igc` register definitions (`e1000_regs.h` / `igc_regs.h` /
  * `igc_defines.h`).

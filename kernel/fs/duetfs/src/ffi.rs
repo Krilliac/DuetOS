@@ -299,6 +299,9 @@ enum DevUse {
     Probe,
 }
 
+// Returned once per call and unpacked by the caller at once: a box would cost an
+// allocation that can fail, to save a copy of one device.
+#[allow(clippy::large_enum_variant)]
 enum DevOpen {
     Ready(FfiDev),
     BadDescriptor,
@@ -398,8 +401,9 @@ struct FfiDev {
     /// That comparison failed: refuse every write of this call.
     wrong_volume: bool,
     wrote: bool,
-    /// A device call failed. Its effect on the medium is unknown, so nothing
-    /// is served from memory from here on, or kept.
+    /// A device call failed or a block arrived damaged. What memory holds may
+    /// not be what the medium holds, so nothing is served from memory from here
+    /// on, or kept.
     failed: Cell<bool>,
     _meta: MetaLockGuard,
 }
@@ -430,8 +434,7 @@ impl FfiDev {
 
     fn note(&self, r: BlockResult<()>) -> BlockResult<()> {
         if r.is_err() {
-            self.failed.set(true);
-            self.blocks.borrow_mut().clear();
+            self.check_failed();
         }
         r
     }
@@ -525,6 +528,13 @@ impl BlockDevice for FfiDev {
     fn flush(&mut self) -> BlockResult<()> {
         let r = self.dev.flush();
         self.note(r)
+    }
+
+    /// The bad copy may be in `blocks`, or the kept CRC table may be the one
+    /// that is wrong: drop both, so the next call reads the medium again.
+    fn check_failed(&self) {
+        self.failed.set(true);
+        self.blocks.borrow_mut().clear();
     }
 }
 

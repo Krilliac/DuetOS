@@ -1553,7 +1553,8 @@ void CheckRunNotFree(u64 first, u64 count)
     {
         for (u32 j = 0; j < p.count; ++j)
         {
-            if ((p.frames[j] >> kPageSizeLog2) - first < count)
+            const u64 frame = p.frames[j] >> kPageSizeLog2;
+            if (frame >= first && frame - first < count)
             {
                 core::PanicWithValue("mm/frame_allocator", "FreeFrame on frame already in per-CPU pool (double-free?)",
                                      p.frames[j]);

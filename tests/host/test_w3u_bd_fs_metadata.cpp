@@ -60,6 +60,7 @@
 #include "mm/paging.h"
 #include "proc/process.h"
 #include "security/canary.h"
+#include "subsystems/linux/linux_mount_gate.h"
 #include "subsystems/linux/linux_stat_times.h"
 #include "subsystems/linux/syscall_internal.h"
 #include "sync/spinlock.h"
@@ -408,6 +409,12 @@ bool VfsHasGlobalRootOverride()
 bool VfsMountVisibleFromRoot(const RamfsNode*, const char* mount_point)
 {
     return g_fat_mount_visible && std::strcmp(mount_point, "/disk/0") == 0;
+}
+
+// Unmapped paths in this test lie outside every mount.
+bool VfsMountResolveVisibleCopy(const RamfsNode*, const char*, u64, MountEntry*, const char**)
+{
+    return false;
 }
 
 const MountEntry* VfsMountResolve(const char*, const char**)
@@ -778,7 +785,6 @@ namespace
 #include "w3ubd_utimens_timespec_error.inc"
 #include "w3ubd_utimes_timeval_error.inc"
 #include "w3ubd_ramvol_chmod_errno.inc"
-#include "fuchmod_fat32_mount_visible.inc"
 #include "fuchmod_stat_u64_at.inc"
 #include "fuchmod_stat_is_fat32_node.inc"
 #include "fuchmod_resolve_modeless_fat.inc"

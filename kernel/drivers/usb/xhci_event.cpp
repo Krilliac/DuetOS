@@ -321,6 +321,8 @@ bool ClaimExpectedEvent(const Trb& e, void* raw)
     return type == want->type && ptr == want->phys;
 }
 
+} // namespace
+
 void CpuRelax()
 {
 #if defined(_MSC_VER)
@@ -329,8 +331,6 @@ void CpuRelax()
     asm volatile("pause" : : : "memory");
 #endif
 }
-
-} // namespace
 
 void TrbEventCacheStash(u64 trb_phys, u32 completion_code, u32 residual, u32 trb_len)
 {
@@ -399,9 +399,15 @@ EventRouteResult EventRingPopRouted(Runtime& rt, EventClaimFn claim, void* ctx, 
     XhciSpinLockGuard evt_guard(rt.evt_lock);
     if (rt.evt_ring == nullptr || rt.evt_slots == 0 || rt.evt_idx >= rt.evt_slots)
         return EventRouteResult::Empty;
-    const Trb e = rt.evt_ring[rt.evt_idx];
-    if ((e.control & 1u) != (rt.evt_cycle & 1u))
+    // The controller writes the cycle bit last, so it must be read first. A
+    // plain struct copy loads the pointer before it: caught mid-write, that
+    // pairs last lap's pointer with a fresh cycle bit, the completion goes to
+    // the wrong transfer and its waiter runs into the timeout.
+    const Trb& slot = rt.evt_ring[rt.evt_idx];
+    const u32 control = AtomicLoadU32Acquire(&slot.control);
+    if ((control & 1u) != (rt.evt_cycle & 1u))
         return EventRouteResult::Empty;
+    const Trb e = slot;
     AdvanceEventRing(rt);
     if (claim != nullptr && claim(e, ctx))
     {
@@ -433,6 +439,17 @@ EventRouteResult EventRingPopRouted(Runtime& rt, EventClaimFn claim, void* ctx, 
     // Port Status Change and other events carry no waiter; hotplug
     // reads PORTSC directly.
     return EventRouteResult::Dropped;
+}
+
+bool XhciRearmEventInterrupt(Runtime& rt)
+{
+    XhciSpinLockGuard evt_guard(rt.evt_lock);
+    if (XhciIsControllerGone(rt) || rt.intr0 == nullptr || rt.evt_ring == nullptr || rt.evt_idx >= rt.evt_slots)
+        return false;
+    // Same dequeue pointer, EHB (bit 3) written as 1 to clear it.
+    WriteMmio64(rt.intr0, /*kIntrErdpLo=*/0x18, (rt.evt_phys + u64(rt.evt_idx) * sizeof(Trb)) | (1ull << 3));
+    const volatile u32* const control = &rt.evt_ring[rt.evt_idx].control;
+    return (*control & 1u) == (rt.evt_cycle & 1u);
 }
 
 bool WaitEvent(Runtime& rt, u64 expect_phys, u32 expect_type, Trb* out, u64 iters)

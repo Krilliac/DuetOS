@@ -20,13 +20,13 @@ directly.
 | Class | Path | Notable drivers |
 |-------|------|-----------------|
 | PCI bus | `kernel/drivers/pci/` | PCIe enumeration |
-| VirtIO | `kernel/drivers/virtio/` | Shared transport + virtio-rng, virtio-blk, virtio-net (virtqueues + I/O) |
+| VirtIO | `kernel/drivers/virtio/` | Shared transport + virtio-rng, blk, net, console, balloon, input, scsi and vsock (scsi and vsock attach but have no block-layer or socket consumer yet) |
 | Storage | `kernel/drivers/storage/` | NVMe, AHCI, RAID, SDHCI (`sdhci_blk`; PCI 08h/05h binding in `sdhci_pci`) |
-| USB | `kernel/drivers/usb/` | xHCI host + HID/MSC/CDC-ECM/RNDIS/UAC/UVC/Printer/BTUSB + USB4 Connection Manager (`usb4_pci` NHI) |
-| Network | `kernel/drivers/net/` | AMD PCnet and exact-identity RTL8125 (wired); mt76 / iwlwifi / rtl88xx / bcm43xx / ath9k_htc (wireless shells) |
+| USB | `kernel/drivers/usb/` | xHCI host + HID/MSC/CDC-ECM/RNDIS/UAC/BTUSB. UVC, Printer and the USB4 Connection Manager (`usb4_pci` NHI) are protocol code and self-tests only; no real device is driven yet |
+| Network | `kernel/drivers/net/` | Intel e1000/e1000e (only `8086:100E`, `8086:100F` and `8086:10D3`), Realtek RTL8125/RTL8126, AMD PCnet (wired; virtio-net is in `virtio/`). Intel I219/igb/igc are detected but carry no traffic. PCI Wi-Fi (mt76 / iwlwifi / rtl88xx / bcm43xx) is inventory only; ath9k_htc (USB) is a firmware-upload shell |
 | GPU | `kernel/drivers/gpu/` | virtio-gpu; Intel/AMD discovery + bring-up; NVIDIA discovery-only (GSP staging, no GPU register writes) |
 | Audio | `kernel/drivers/audio/` | Intel HDA |
-| Input | `kernel/drivers/input/` | PS/2 keyboard/mouse, HID keyboard/gamepad, Precision Touchpad (`touchpad_hid`), IME |
+| Input | `kernel/drivers/input/` | PS/2 keyboard/mouse, HID keyboard/mouse/gamepad, IME. Precision Touchpad (`touchpad_hid`, `touchpad_ptp`) is protocol code and self-tests only; no real device is driven yet |
 | TTY | `kernel/drivers/tty/` | POSIX PTY master/slave pairs (`/dev/ptmx`, `/dev/pts/*` via `devpts`); reached from the Linux ABI (`devpts_linux`) and from the native ABI (`devpts_native` file handles + `SYS_PTY_IOCTL`, see [Native-Apps](../tooling/Native-Apps.md)) |
 | Video | `kernel/drivers/video/` | Framebuffer, compositor primitives, theme, ConsoleMux, OSK |
 | Power | `kernel/drivers/power/` | Reboot / shutdown |
@@ -42,11 +42,13 @@ NICs or NVMe controllers. `VirtioInit()` walks every modern VirtIO
 PCI function (vendor `0x1AF4`, device `0x1040..0x107F`), maps the
 common / notify / isr / device cfg cap regions through `mm::MapMmio`,
 runs the reset → ACK → DRIVER → FEATURES_OK → DRIVER_OK status
-dance, and dispatches by class to the per-device probe. v0 ships
-`virtio-rng`, `virtio-blk` and `virtio-net` as full drivers:
-each negotiates features, sets up its virtqueues, and runs real
-I/O — virtio-blk does read/write/flush/discard, virtio-net wires
-the RX/TX queue pair into the kernel net stack. See
+dance, and dispatches by class to the per-device probe. There are
+probes for `virtio-rng`, `blk`, `net`, `console`, `balloon`,
+`input`, `scsi` and `vsock` (virtio-gpu is handled in
+`drivers/gpu/`): virtio-blk does read/write/flush/discard and
+virtio-net wires the RX/TX queue pair into the kernel net stack,
+while scsi and vsock attach but have no block-layer or socket
+consumer yet. See
 [VirtIO](Virtio.md) for the per-device detail.
 
 ## Hardware Target Matrix
@@ -59,7 +61,7 @@ tier 3 the dev/QEMU-only path.
 |-------|--------|--------|--------------|
 | CPU | Intel x86_64 (Coffee Lake → Sapphire Rapids), AMD Zen+ | Intel pre-Coffee Lake, AMD pre-Zen+ | QEMU TCG |
 | GPU | Intel iGPU (Gen9+), AMD Radeon (GFX9+), NVIDIA (Turing+) | Older Intel/AMD/NVIDIA | virtio-gpu |
-| NIC | AMD PCnet; exact-identity Realtek RTL8125 | Realtek rtl8169, Broadcom bcm57xx | virtio-net, AMD PCnet |
+| NIC | Realtek RTL8125/RTL8126 | Realtek rtl8169, Broadcom bcm57xx | Intel e1000/e1000e, AMD PCnet, virtio-net |
 | Wi-Fi | iwlwifi (Intel), rtl88xx, bcm43xx | (none yet) | (none) |
 | USB | xHCI 1.0+ | EHCI (legacy fallback) | (none) |
 | Storage | NVMe, AHCI/SATA | (legacy IDE deferred) | virtio-blk |
@@ -104,21 +106,21 @@ userland. See [Subsystem Isolation](../kernel/Subsystem-Isolation.md).
 | Class | Source files | Path |
 |-------|--------------|------|
 | `audio` | 7 | `kernel/drivers/audio/` |
-| `gpu` | 33 | `kernel/drivers/gpu/` |
-| `input` | 9 | `kernel/drivers/input/` |
+| `gpu` | 34 | `kernel/drivers/gpu/` |
+| `input` | 12 | `kernel/drivers/input/` |
 | `iommu` | 6 | `kernel/drivers/iommu/` |
 | `mei` | 1 | `kernel/drivers/mei/` |
 | `net` | 26 | `kernel/drivers/net/` |
 | `npu` | 1 | `kernel/drivers/npu/` |
-| `pci` | 2 | `kernel/drivers/pci/` |
+| `pci` | 3 | `kernel/drivers/pci/` |
 | `power` | 2 | `kernel/drivers/power/` |
 | `psp` | 1 | `kernel/drivers/psp/` |
 | `serial` | 1 | `kernel/drivers/serial/` |
 | `storage` | 7 | `kernel/drivers/storage/` |
 | `tpm` | 9 | `kernel/drivers/tpm/` |
 | `tty` | 4 | `kernel/drivers/tty/` |
-| `usb` | 32 | `kernel/drivers/usb/` |
-| `video` | 66 | `kernel/drivers/video/` |
+| `usb` | 33 | `kernel/drivers/usb/` |
+| `video` | 68 | `kernel/drivers/video/` |
 | `virtio` | 11 | `kernel/drivers/virtio/` |
 <!-- /AUTO:driver_list -->
 

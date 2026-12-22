@@ -829,8 +829,8 @@ void TestAmdPspDmcubSdmaGfx12()
 
     // --- AMD CP ucode generation gate (GFX12 RDNA 4 / RX 9060 XT) ---
     EXPECT_EQ(amd::AmdCpFirmwarePathForFamily("gfx9-vega"), amd::AmdCpFirmwarePath::kDirectHostUpload);
-    EXPECT_EQ(amd::AmdCpFirmwarePathForFamily("gfx10-navi1x"), amd::AmdCpFirmwarePath::kDirectHostUpload);
-    EXPECT_EQ(amd::AmdCpFirmwarePathForFamily("gfx10.3-navi2x"), amd::AmdCpFirmwarePath::kDirectHostUpload);
+    EXPECT_EQ(amd::AmdCpFirmwarePathForFamily("gfx10-navi1x"), amd::AmdCpFirmwarePath::kMemoryIcBase);
+    EXPECT_EQ(amd::AmdCpFirmwarePathForFamily("gfx10.3-navi2x"), amd::AmdCpFirmwarePath::kMemoryIcBase);
     EXPECT_EQ(amd::AmdCpFirmwarePathForFamily("gfx11-navi3x"), amd::AmdCpFirmwarePath::kPspMediated);
     EXPECT_EQ(amd::AmdCpFirmwarePathForFamily("gfx11-navi3x"), amd::AmdCpFirmwarePath::kPspRequired);
     EXPECT_EQ(amd::AmdCpFirmwarePathForFamily("gfx12-navi4x"), amd::AmdCpFirmwarePath::kPspMediated);

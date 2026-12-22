@@ -73,6 +73,7 @@ struct FourWayContext
     u8 gtk[kGtkMaxBytes];
     u32 gtk_len;
     u8 gtk_index;
+    u8 gtk_rsc[kEapolRscBytes]; // Key RSC of the message that carried the GTK
     bool gtk_valid;
 
     u8 last_replay[kEapolReplayBytes];

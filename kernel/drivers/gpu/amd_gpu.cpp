@@ -495,7 +495,8 @@ void Probe(GpuInfo& g)
     }
 
     const u32 grbm = Mmio32Window(probe_regs, probe_bytes, kAmdRegGrbmStatus);
-    const u32 rlc = Mmio32Window(probe_regs, probe_bytes, kAmdRegRlcGpmStat);
+    const u64 rlc_stat_off = AmdRlcGpmStatOffset(AmdClassifyAsic(g.device_id));
+    const u32 rlc = (rlc_stat_off != 0u) ? Mmio32Window(probe_regs, probe_bytes, rlc_stat_off) : 0u;
     if (ephemeral_map)
         mm::UnmapMmio(probe_regs, probe_bytes);
 
@@ -503,8 +504,12 @@ void Probe(GpuInfo& g)
     arch::SerialWriteHex(grbm);
     arch::SerialWrite(" (");
     arch::SerialWrite(GrbmStatusTag(grbm));
-    arch::SerialWrite(") RLC_GPM_STAT=");
-    arch::SerialWriteHex(rlc);
+    arch::SerialWrite(")");
+    if (rlc_stat_off != 0u)
+    {
+        arch::SerialWrite(" RLC_GPM_STAT=");
+        arch::SerialWriteHex(rlc);
+    }
     arch::SerialWrite("\n");
 
     // Stash the GRBM read so the cross-vendor diagnostic can show
@@ -651,7 +656,8 @@ void Probe(GpuInfo& g)
 
     const u32 ring_base_lo = static_cast<u32>(ring_buf.phys >> 8u);
     const u32 ring_base_hi = static_cast<u32>(ring_buf.phys >> 40u);
-    const u32 cntl = kAmdCpRbCntlSizeFor4KiB | kAmdCpRbCntlBlkszFor16Dw | kAmdCpRbCntlRptrWrEna;
+    const u32 cntl = kAmdCpRbCntlSizeFor4KiB | kAmdCpRbCntlBlkszFor16Dw;
+    static_assert(((kAmdCpRbCntlSizeFor4KiB | kAmdCpRbCntlBlkszFor16Dw) & kAmdCpRbCntlRptrWrEna) == 0u);
 
     u32 rb_base = 0u;
     u32 rb_base_hi = 0u;
@@ -682,7 +688,9 @@ void Probe(GpuInfo& g)
             // `gfx_v9_0_cp_gfx_resume`:
             //   1) Drain the ring control word before changing base.
             //   2) Program BASE_HI / BASE (bits [47:40] / [39:8] of phys addr).
-            //   3) Re-enable with encoded size + block + RPTR_WR_ENA.
+            //   3) Re-enable with encoded size + block.
+            // GAP: the ring base is a system physical address, while amdgpu
+            // programs a GPU virtual address here -- revisit with a live GPUVM.
             reg_write(kAmdRegCpRb0Cntl, 0u);
             reg_write(kAmdRegCpRb0BaseHi, ring_base_hi);
             reg_write(kAmdRegCpRb0Base, ring_base_lo);
@@ -775,9 +783,9 @@ void Probe(GpuInfo& g)
     arch::SerialWrite(" rptr=");
     arch::SerialWriteHex(rb_rptr);
     arch::SerialWrite(" -- attempting CP microcode upload\n");
-    // Direct CP microcode upload is valid for GFX9/GFX10 only. Real-HW
-    // needs gfx_*.bin under the open-firmware path; an incomplete load
-    // leaves CP_ME_CNTL halted and therefore cannot reach the PM4 probe.
+    // Direct CP microcode upload is valid for GFX9 only. Real-HW needs
+    // gfx_*.bin under the open-firmware path; an incomplete set writes
+    // nothing and therefore cannot reach the PM4 probe.
     const AmdCpFirmwarePath firmware_path = AmdCpFirmwarePathForFamily(family);
     if (firmware_path == AmdCpFirmwarePath::kDirectHostUpload)
     {

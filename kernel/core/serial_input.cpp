@@ -1,7 +1,7 @@
 /*
  * Serial-input pump.
  *
- * Polls COM1's RBR for incoming bytes and translates them into the
+ * Takes COM1's incoming bytes and translates them into the
  * same kernel-shell API the PS/2 keyboard reader feeds (ShellFeedChar
  * / ShellBackspace / ShellSubmit / ShellHistoryPrev / ShellHistoryNext
  * / ShellTabComplete / ShellInterrupt). With this in place, a headless
@@ -10,12 +10,12 @@
  * into shell input, and the shell's responses land back on the same
  * COM1 stream the operator was already watching.
  *
- * Why a polling thread and not an IRQ:
- *   The 16550 IRQ path needs IDT plumbing + IOAPIC routing + the
- *   serial output side coordinating against an IRQ that can fire
- *   mid-write. Polling at 50 Hz (one wake per ~20 ms) is well below
- *   any keystroke rate a human can produce, costs one INB per poll
- *   when idle, and shares zero state with the write path.
+ * Waking up:
+ *   The UART's receive interrupt (ISA IRQ 4) buffers the bytes and wakes
+ *   this task (arch::SerialRxStart, drivers/irq_poll_gate.h). COM1 is the
+ *   CI control channel, so the sleep keeps a 1 s safety timeout: a lost
+ *   interrupt costs at most that, once, and then the task polls every tick
+ *   until interrupts are seen again. Without a UART the task is not started.
  *
  * Terminal protocol cooked here:
  *   - 0x0D CR or 0x0A LF                  -> ShellSubmit
@@ -54,6 +54,7 @@
 
 #include "arch/x86_64/serial.h"
 #include "drivers/input/ps2kbd.h"
+#include "drivers/irq_poll_gate.h"
 #include "drivers/video/console.h"
 #include "drivers/video/widget.h"
 #include "sched/sched.h"
@@ -214,28 +215,46 @@ void HandleByte(u8 byte, EscState& esc)
     // Anything else (NUL, other C0 controls, raw 8-bit) — drop.
 }
 
+namespace irq_poll = ::duetos::drivers::irq_poll;
+
+constinit irq_poll::Gate g_rx_gate = {};
+
+void SerialRxNotify()
+{
+    irq_poll::GateSignalIrq(g_rx_gate);
+}
+
 void SerialInputThread(void*)
 {
+    // Asleep for as long as nobody types, which is not a hang.
+    sched::SchedExemptCurrentFromHungTask();
+    const bool irq_bound = arch::SerialRxStart(&SerialRxNotify);
+    irq_poll::GateOpen(g_rx_gate, irq_bound);
+    if (irq_bound)
+        KLOG_INFO("core/serial-input", "COM1 receive interrupt armed");
+    else
+        KLOG_WARN("core/serial-input", "COM1 receive interrupt not routed - polling every tick");
     EscState esc = EscState::Idle;
+    u64 reported_drops = 0;
     for (;;)
     {
-        // Drain any pending bytes before yielding. The 16550 has a
-        // 16-byte FIFO and a paste of "policy show\n" arrives in one
-        // burst — process the whole burst per wakeup so the shell
-        // sees the line atomically rather than across two ticks.
-        for (;;)
+        // Drain every pending byte before sleeping: a paste of
+        // "policy show\n" arrives in one burst, and the shell should
+        // see the line in one wakeup.
+        irq_poll::GateBeginPass(g_rx_gate);
+        bool any = false;
+        for (i32 b = arch::SerialRxTake(); b >= 0; b = arch::SerialRxTake())
         {
-            const i32 b = arch::SerialReadByteNonblocking();
-            if (b < 0)
-            {
-                break;
-            }
+            any = true;
             HandleByte(static_cast<u8>(b), esc);
         }
-        // 50 Hz wake rate — half a tick at the 100 Hz scheduler
-        // base. Comfortably faster than a human types, low enough
-        // that idle CPU draw from this thread is negligible.
-        sched::SchedSleepTicks(2);
+        const u64 drops = arch::SerialRxDropped();
+        if (drops != reported_drops)
+        {
+            KLOG_WARN_V("core/serial-input", "COM1 input lost, reader too slow; bytes", drops - reported_drops);
+            reported_drops = drops;
+        }
+        irq_poll::GateSleep(g_rx_gate, any, "core/serial-input");
     }
 }
 
@@ -248,6 +267,11 @@ void SerialInputStart()
     // into. Without this, output is framebuffer-only — invisible
     // under `-display none`.
     drivers::video::ConsoleEnableSerialMirror(true);
+    if (!arch::SerialUartPresent())
+    {
+        KLOG_INFO("core/serial-input", "no UART answers at COM1 - input pump not started");
+        return;
+    }
     sched::SchedCreate(SerialInputThread, nullptr, "serial-input");
 }
 

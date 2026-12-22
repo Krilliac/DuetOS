@@ -24,6 +24,7 @@ panic handlers.
 KLOG_INFO("subsys", "message");
 KLOG_INFO_V("mm", "value", value);
 KLOG_WARN("subsys", "message");
+KLOG_WARN_S("pe", "missing DLL", "name", dll_name);
 KLOG_ERROR("subsys", "message");
 KLOG_TRACE("subsys", "message");
 
@@ -35,6 +36,14 @@ There is no `printf`-style formatting. Each line carries the monotonic
 timestamp. The kernel shell changes the runtime filter with `loglevel`
 (severity threshold) and `logarea` (per-area on / off).
 
+Text that a program, a disk or the network chose (a DLL name, a path, a task
+name) must not be able to end its record and start a forged one. The value of
+`KLOG_*_S` is cleaned on every sink: non-ASCII and control bytes print as `?`,
+a double quote as a single one. In a direct serial line, write such text with
+`arch::SerialWriteUntrusted`, which follows the same rule, and never with
+`SerialWrite`. Not every older direct line does so yet (see the
+[Roadmap](../reference/Roadmap.md)).
+
 The ring takes no lock. Concurrent writers on several CPUs can interleave
 or overwrite a line; an SMP-safe ring is future work (`klog.h`).
 
@@ -43,6 +52,16 @@ or overwrite a line; an SMP-safe ring is future work (`klog.h`).
 - **Serial sink (COM1)** — primary output during QEMU smoke and
   bringup. Color codes are emitted as ANSI when the host terminal
   supports them.
+  COM1 input is interrupt-driven: ISA IRQ 4 (vector 0x24) moves the bytes into
+  a 1 KiB ring and wakes the `serial-input` task (`arch::SerialRxStart`,
+  [`serial_input.cpp`](../../kernel/core/serial_input.cpp)). The task looks
+  for itself once a second, and polls every tick if interrupts are lost or
+  could not be routed. Without a UART the task is not started. `SerialInit`
+  re-arms the interrupt after S3. `tools/test/serial-paste-smoke.py` pastes 200
+  characters and measures the echo (`SERIAL_AFTER_S3=1`: after a resume); it
+  fails when a receive interrupt is reported lost or the echo is as slow as a poll.
+  A kernel prompt takes COM1 over with `arch::SerialRxCaptureBegin` / `End`;
+  until it gives it back the task gets no bytes.
 - **Ring buffer sink** — fixed-size in-RAM ring with no lock. Crash dump
   prints the last N entries inline. The cleanroom-trace surface reads
   the ring without bumping reader cursors so the boot survey is
@@ -73,6 +92,10 @@ log survives a reboot for post-mortem inspection.
 - **Flush** — `KlogPersistFlush()` drains the 4 KiB scratch to disk; it
   is called on the 1 Hz UI tick so a long-uptime log reflects the ring
   within roughly a second. Safe to call when the sink isn't installed.
+- **Drain worker** — when the pending ring fills past its high-water mark or
+  drops a line, the producer rings a doorbell. A timer callback looks at it
+  every 2 ticks and wakes the `klog-drain` task, which otherwise sleeps. A
+  producer never wakes the task itself: it may hold the scheduler's own lock.
 - **Cross-boot retention** — on install, `KERNEL.LOG` ages to
   `KERNEL.0`, the existing `KERNEL.<i>` archive chain shifts down one
   slot, and the oldest is dropped. A bounded number of past boots
@@ -150,6 +173,12 @@ thread's `LoadLibrary` holds the ledger the dump logs `[minidump]
 module list omitted: DLL ledger busy` and carries an empty module
 list. Each build owns its write cursor, so the buffer cannot be
 overrun even by a build that bypassed the claim.
+
+A ring-3 program chooses its own RSP and RIP, so a dump of a ring-3
+frame (`CS.RPL == 3`) never copies supervisor memory: the stack and
+code windows read as zeros when they point into the kernel, and the
+`[task-kill]` path's `user-fault-rip` line reads its bytes through
+`CopyFromUser`. Kernel-mode dumps are unchanged.
 
 The shell `lastdump` reads the buffer back only through
 `ReadLastMinidump`, which copies the bytes under the same emit claim

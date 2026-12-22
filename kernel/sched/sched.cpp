@@ -52,6 +52,7 @@
 #include "diag/kpath.h"
 #include "diag/soft_lockup.h"
 #include "sched/exited_task_cpu_table.h"
+#include "sched/idle.h"
 #include "sched/loadavg.h"
 #include "sched/mlfq_policy.h"
 #include "sched/pi_policy.h"
@@ -355,6 +356,8 @@ struct Task
     // how SchedIdleTicks() can report system-wide idle fraction.
     u64 ticks_run;
     u64 schedin_tick;
+    // Wakes out of Sleeping / Blocked. Written under g_sched_lock.
+    u64 wakeups;
     // User/system split of `ticks_run` for process-backed tasks (Linux
     // utime/stime, CLOCK_THREAD_CPUTIME_ID). A tick is "system" while the
     // task is inside a syscall service scope (`syscall_service_depth` > 0,
@@ -639,6 +642,14 @@ namespace
 using arch::Halt;
 using arch::SerialWrite;
 using arch::SerialWriteHex;
+
+// A user task is named after its program's file, so the name may hold any byte.
+// Put the call between quotes: the boot-smoke gates parse these lines, and a
+// raw name could end its field or its line and forge the rest.
+void SerialWriteTaskName(const Task* task)
+{
+    arch::SerialWriteUntrusted(task->name != nullptr ? task->name : "<unknown>");
+}
 
 Task* FindTaskByTidLocked(u64 tid);
 
@@ -1452,6 +1463,7 @@ inline void MlfqBoostOnVoluntaryWakeLocked(Task* t)
     {
         return;
     }
+    ++t->wakeups; // every genuine wake passes here, and only here
     (void)mlfq::SyncBaseBand(t->mlfq, SchedBandForTask(t));
     (void)mlfq::OnVoluntaryBlockWake(t->mlfq);
     if (t->pi_owned_head != nullptr)
@@ -2165,7 +2177,7 @@ inline void RunqueuePoppedSanity(Task* t)
         arch::SerialWrite("  id=");
         arch::SerialWriteHex(t->id);
         arch::SerialWrite("  name=\"");
-        arch::SerialWrite(t->name ? t->name : "<null>");
+        SerialWriteTaskName(t);
         arch::SerialWrite("\"  state=");
         arch::SerialWriteHex(static_cast<u64>(t->state));
         arch::SerialWrite(bad_state ? "  [DEAD]" : "");
@@ -3551,7 +3563,7 @@ extern "C" void SchedTaskTrampolineValidateEntry(void* entry)
             arch::SerialWrite("  id=");
             arch::SerialWriteHex(self->id);
             arch::SerialWrite("  name=\"");
-            arch::SerialWrite(self->name != nullptr ? self->name : "<null>");
+            SerialWriteTaskName(self);
             arch::SerialWrite("\"");
         }
     }
@@ -4170,6 +4182,7 @@ TaskCreateResult SchedCreateInternal(TaskEntry entry, void* arg, const char* nam
     t->stats_process_counted = false;
     t->zombie_queued = false;
     t->ticks_run = 0;
+    t->wakeups = 0;
     t->schedin_tick = 0;
     t->utime_ticks = 0;
     t->stime_ticks = 0;
@@ -4289,7 +4302,7 @@ TaskCreateResult SchedCreateInternal(TaskEntry entry, void* arg, const char* nam
         SerialWrite("[sched] created task id=");
         SerialWriteHex(t->id);
         SerialWrite(" name=\"");
-        SerialWrite(name);
+        arch::SerialWriteUntrusted(name); // a program's own file name
         SerialWrite("\" rsp=");
         SerialWriteHex(t->rsp);
         SerialWrite(" as=");
@@ -4810,7 +4823,7 @@ bool PublishKillIntent(Task* task, KillReason reason, u32 exit_code)
         SerialWrite("[sched] finalizing task cancellation id=");
         SerialWriteHex(task->id);
         SerialWrite(" name=\"");
-        SerialWrite(task->name != nullptr ? task->name : "<unknown>");
+        SerialWriteTaskName(task);
         SerialWrite("\" reason=");
         SerialWrite(KillReasonName(PendingKillReason(task)));
         SerialWrite("\n");
@@ -5056,6 +5069,7 @@ void ScheduleLockedHandoff(sync::IrqFlags lock_flags, bool is_yield)
     {
         ++park_self->sched_counters.entries;
         park_self->ticks_since_sched_pass = 0;
+        park_self->rests_after_yield = false;
     }
     const u32 local_normal_before_pop = (park_self != nullptr) ? park_self->runq_normal_len : 0u;
     const bool is_s3_ap_parking = (park_self != nullptr && park_self->cpu_id != 0 && arch::SmpApShouldParkForS3());
@@ -5239,7 +5253,7 @@ void ScheduleLockedHandoff(sync::IrqFlags lock_flags, bool is_yield)
             arch::SerialWrite(" id=");
             arch::SerialWriteHex(next->id);
             arch::SerialWrite(" name=\"");
-            arch::SerialWrite(next->name != nullptr ? next->name : "<unknown>");
+            SerialWriteTaskName(next);
             arch::SerialWrite("\" cpu=");
             cpu::PerCpu* dbg_self = cpu::CurrentCpu();
             arch::SerialWriteHex(dbg_self != nullptr ? static_cast<u64>(dbg_self->cpu_id) : 0xFFu);
@@ -5349,6 +5363,7 @@ void ScheduleLockedHandoff(sync::IrqFlags lock_flags, bool is_yield)
             {
                 prev->state = TaskState::Ready;
                 RunqueuePushOn(park_self, prev, /*preserve_wait_age=*/false, prefer_head_requeue);
+                park_self->rests_after_yield = (next->priority == TaskPriority::Idle);
             }
             else
             {
@@ -5579,7 +5594,7 @@ void ScheduleLockedHandoff(sync::IrqFlags lock_flags, bool is_yield)
             arch::SerialWrite("  id=");
             arch::SerialWriteHex(next->id);
             arch::SerialWrite("  name=\"");
-            arch::SerialWrite(next->name ? next->name : "<null>");
+            SerialWriteTaskName(next);
             arch::SerialWrite("\"  slot=");
             arch::SerialWriteHex(reinterpret_cast<u64>(trampoline_ra_slot));
             arch::SerialWrite("  tramp_base=");
@@ -5658,7 +5673,7 @@ void ScheduleLockedHandoff(sync::IrqFlags lock_flags, bool is_yield)
                 arch::SerialWrite("  id=");
                 arch::SerialWriteHex(next->id);
                 arch::SerialWrite("  name=\"");
-                arch::SerialWrite(next->name ? next->name : "<null>");
+                SerialWriteTaskName(next);
                 arch::SerialWrite("\"  slot=");
                 arch::SerialWriteHex(reinterpret_cast<u64>(entry_slot));
                 arch::SerialWrite("  text=[");
@@ -5764,7 +5779,7 @@ void ScheduleLockedHandoff(sync::IrqFlags lock_flags, bool is_yield)
                 arch::SerialWrite("\n  next id   = ");
                 arch::SerialWriteHex(next->id);
                 arch::SerialWrite("  name=\"");
-                arch::SerialWrite(next->name ? next->name : "<null>");
+                SerialWriteTaskName(next);
                 arch::SerialWrite("\"  state=");
                 arch::SerialWriteHex(static_cast<::duetos::u64>(next->state));
                 arch::SerialWrite(next->state == TaskState::Dead ? "  [DEAD — reaped task resumed!]" : "");
@@ -5791,7 +5806,7 @@ void ScheduleLockedHandoff(sync::IrqFlags lock_flags, bool is_yield)
                 arch::SerialWrite("  id=");
                 arch::SerialWriteHex(prev->id);
                 arch::SerialWrite("  name=\"");
-                arch::SerialWrite(prev->name ? prev->name : "<null>");
+                SerialWriteTaskName(prev);
                 arch::SerialWrite("\"");
             }
             arch::SerialWrite("\n");
@@ -9405,6 +9420,7 @@ void EmitTask(const Task* t, SchedEnumCb cb, void* cookie, bool is_running)
     info.wake_tick = t->wake_tick;
     info.stack_size = t->stack_size;
     info.ticks_run = t->ticks_run;
+    info.wakeups = t->wakeups;
     info.owner_pid = (t->process != nullptr) ? t->process->pid : 0;
     info.state = static_cast<u8>(t->state);
     info.priority = static_cast<u8>(t->priority);
@@ -9437,19 +9453,6 @@ void EmitTask(const Task* t, SchedEnumCb cb, void* cookie, bool is_running)
     info.mapped_pages =
         static_cast<u32>(mm::AddressSpaceUserPageCount((t->process != nullptr) ? t->process->as : nullptr));
     cb(info, cookie);
-}
-
-// Walk a singly-linked list threaded by `next`. De-dup against
-// the already-emitted current task so the running thread isn't
-// printed twice when it also sits on a runqueue head.
-void EmitList(Task* head, SchedEnumCb cb, void* cookie, const Task* skip)
-{
-    for (Task* t = head; t != nullptr; t = t->next)
-    {
-        if (t == skip)
-            continue;
-        EmitTask(t, cb, cookie, false);
-    }
 }
 
 } // namespace
@@ -9944,9 +9947,9 @@ StackHealth SchedCheckTaskStacks()
         if (got != kStackCanary)
         {
             ++out.canary_broken;
-            arch::SerialWrite("[health] STACK OVERFLOW detected task=");
-            arch::SerialWrite(t->name ? t->name : "<anon>");
-            arch::SerialWrite(" id=");
+            arch::SerialWrite("[health] STACK OVERFLOW detected task=\"");
+            SerialWriteTaskName(t);
+            arch::SerialWrite("\" id=");
             arch::SerialWriteHex(t->id);
             arch::SerialWrite(" expected=");
             arch::SerialWriteHex(kStackCanary);
@@ -9965,9 +9968,9 @@ StackHealth SchedCheckTaskStacks()
             if (t->rsp < base || t->rsp >= top)
             {
                 ++out.rsp_out_of_range;
-                arch::SerialWrite("[health] RSP OUT OF RANGE task=");
-                arch::SerialWrite(t->name ? t->name : "<anon>");
-                arch::SerialWrite(" id=");
+                arch::SerialWrite("[health] RSP OUT OF RANGE task=\"");
+                SerialWriteTaskName(t);
+                arch::SerialWrite("\" id=");
                 arch::SerialWriteHex(t->id);
                 arch::SerialWrite(" rsp=");
                 arch::SerialWriteHex(t->rsp);
@@ -10021,35 +10024,16 @@ void SchedEnumerate(SchedEnumCb cb, void* cookie)
     {
         EmitTask(running, cb, cookie, true);
     }
-    // Walk every CPU's Normal bands (high→low) then Idle runqueue.
-    // EmitList already skips the running task by pointer comparison, so
-    // iterating every per-CPU queue is safe even though `running` is on
-    // this CPU's currently-active slot, not on a runqueue at all.
+    // g_all_tasks_head, not the run / sleep / zombie lists: a task in a wait
+    // with no timeout (a parked service, a parent waiting for a child) or a
+    // suspended one is on none of them, nor is one running on another CPU.
+    for (const Task* t = g_all_tasks_head; t != nullptr; t = t->all_next)
     {
-        const u32 cpu_limit = arch::SmpCpuIdLimit();
-        for (u32 i = 0; i < cpu_limit; ++i)
+        if (t != running)
         {
-            cpu::PerCpu* p = arch::SmpGetPercpu(i);
-            if (p == nullptr)
-            {
-                continue;
-            }
-            for (u8 band = 0; band < cpu::kSchedBands; ++band)
-            {
-                EmitList(RunqHead(p, band), cb, cookie, running);
-            }
-            EmitList(RunqHeadIdle(p), cb, cookie, running);
+            EmitTask(t, cb, cookie, false);
         }
     }
-    // Sleep queue is threaded by sleep_next, not next — walk
-    // that separately.
-    for (Task* t = g_sleep_head; t != nullptr; t = t->sleep_next)
-    {
-        if (t == running)
-            continue;
-        EmitTask(t, cb, cookie, false);
-    }
-    EmitList(g_zombies, cb, cookie, running);
 }
 
 core::ErrorCode SchedSnapshotTasksStopped(SchedTaskInfo* out, u32 capacity, u32* total_out)
@@ -10075,6 +10059,7 @@ core::ErrorCode SchedSnapshotTasksStopped(SchedTaskInfo* out, u32 capacity, u32*
             info.wake_tick = t->wake_tick;
             info.stack_size = t->stack_size;
             info.ticks_run = t->ticks_run;
+            info.wakeups = t->wakeups;
             info.owner_pid = t->process != nullptr ? t->process->pid : 0;
             info.state = static_cast<u8>(t->state);
             info.priority = static_cast<u8>(t->priority);
@@ -10180,6 +10165,12 @@ u64 SchedSnapshotBlockedTasks(SchedBlockedTaskInfo* out, u64 cap)
             // for user keystrokes. Scoped strictly to this wait queue so
             // genuine deadlocks in the same process on mutexes, pipes, or
             // filesystem locks remain fully covered by the hung-task detector.
+            continue;
+        }
+        if (t->waiting_on != nullptr && t->waiting_on->idle_wait)
+        {
+            // An endless wait for an exit, or for nothing (a parked
+            // service, a shell behind a long command): see KMultiWait.
             continue;
         }
         out[written].id = t->id;
@@ -11246,6 +11237,7 @@ bool DriveServiceRuntimeMaintenance()
         arch::Sti();
 
         const bool service_runtime_work_pending = DriveServiceRuntimeMaintenance();
+        const bool exits_deferred = core::ProcessRetryDeferredExitsFromReaper();
 
         // Detach the entire zombie list. `SchedFinishTaskSwitch`
         // adds new zombies under `g_sched_lock` (the SMP-safe
@@ -11265,7 +11257,7 @@ bool DriveServiceRuntimeMaintenance()
         sync::IrqFlags wait_flags = sync::SpinLockAcquire(g_sched_lock);
         if (g_zombies == nullptr)
         {
-            if (service_runtime_work_pending)
+            if (service_runtime_work_pending || exits_deferred)
             {
                 // Never poll while holding g_sched_lock. A one-tick park gives
                 // a peer resumed by terminal ChannelCore close a fair chance
@@ -11478,7 +11470,7 @@ bool DriveServiceRuntimeMaintenance()
                 arch::SerialWrite("  id=");
                 arch::SerialWriteHex(dead->id);
                 arch::SerialWrite("  name=\"");
-                arch::SerialWrite(dead->name ? dead->name : "<null>");
+                SerialWriteTaskName(dead);
                 arch::SerialWrite("\"  state=");
                 arch::SerialWriteHex(static_cast<::duetos::u64>(dead->state));
                 arch::SerialWrite(on_runq ? "  [STILL ON A RUNQUEUE]" : "");
@@ -11542,7 +11534,12 @@ bool DriveServiceRuntimeMaintenance()
                     // runtime drain, cycle-breaking hooks, observer queueing,
                     // release publication of Exited, and post-publication
                     // wakes. No scheduler lock or VM transaction is held here.
-                    core::ProcessCompleteExitFromReaper(dead_process);
+                    // An exit that would have to wait for somebody else's
+                    // address-space reference is retried on a later pass.
+                    if (!core::ProcessDeferExitFromReaper(dead_process))
+                    {
+                        core::ProcessCompleteExitFromReaper(dead_process);
+                    }
                 }
                 // Other processes may wait on this thread or this process.
                 ipc::KWaitListSignal(&dead_process->exit_waiters);
@@ -11644,7 +11641,10 @@ u32 SchedAbandonOwnedByTask(Task* task)
 namespace
 {
 
-// Low-power idle. MONITOR/MWAIT lets the core drop into an
+// Low-power wait of an AP's boot sentinel, between joining the scheduler
+// and its first tick. The idle task itself waits in idle.cpp.
+//
+// MONITOR/MWAIT lets the core drop into an
 // MWAIT-C1 power state that is at least as deep as a bare HLT
 // (and lower-power on most parts) while keeping identical wake
 // semantics: `Sti()` is issued before this, so a normal unmasked
@@ -11693,8 +11693,7 @@ inline void CpuIdleLowPower(volatile u8* monitor_cell, bool use_mwait)
 
 [[noreturn]] void IdleMain(void*)
 {
-    const bool use_mwait = MwaitUsable();
-    volatile u8 monitor_cell = 0; // per-idle-task (per-CPU) MONITOR line
+    IdleInitThisCpu();
     for (;;)
     {
         if (arch::SmpApShouldParkForS3())
@@ -11714,8 +11713,7 @@ inline void CpuIdleLowPower(volatile u8* monitor_cell, bool use_mwait)
         // own copy of this loop, so reclamation parallelises
         // across the box at zero scheduling cost.
         sync::RcuReclaimLocal();
-        arch::Sti();
-        CpuIdleLowPower(&monitor_cell, use_mwait);
+        IdleEnter();
     }
 }
 
@@ -12318,6 +12316,38 @@ bool WaitQueueBlockTimeout(WaitQueue* wq, u64 ticks)
     // is reused on the next wait.
     const bool timed_out = Current()->wake_by_timeout;
     return !timed_out;
+}
+
+WaitQueueBlockResult WaitQueueBlockIfSequenceUnchangedTimeout(WaitQueue* wq, const u64* sequence, u64 observed_sequence,
+                                                              u64 ticks)
+{
+    KASSERT(wq != nullptr, "sched", "WaitQueueBlockIfSequenceUnchangedTimeout null queue");
+    KASSERT(sequence != nullptr, "sched", "WaitQueueBlockIfSequenceUnchangedTimeout null sequence");
+    KASSERT_WITH_VALUE(cpu::CriticalNesting() == 0, "sched",
+                       "WaitQueueBlockIfSequenceUnchangedTimeout from inside critical section", cpu::CriticalNesting());
+
+    const u64 wait_ticks = ClampRelativeWaitTicks(ticks);
+
+    // Same two exhaustive outcomes as WaitQueueBlockIfSequenceUnchanged: the
+    // producer's sequence bump is visible here, or its wake (which needs
+    // g_sched_lock) finds this task already on the queue.
+    sync::IrqFlags flags = sync::SpinLockAcquire(g_sched_lock);
+    if (__atomic_load_n(sequence, __ATOMIC_ACQUIRE) != observed_sequence)
+    {
+        sync::SpinLockRelease(g_sched_lock, flags);
+        return WaitQueueBlockResult::SequenceChanged;
+    }
+    if (wait_ticks == 0)
+    {
+        sync::SpinLockRelease(g_sched_lock, flags);
+        SchedYield();
+        return WaitQueueBlockResult::TimedOut;
+    }
+    WaitQueueBlockCurrentUntilLocked(wq, RelativeDeadlineFromNow(g_tick_now, wait_ticks));
+    ScheduleLockedHandoff(flags);
+
+    // Written by whichever wake path won, as in WaitQueueBlockTimeout.
+    return Current()->wake_by_timeout ? WaitQueueBlockResult::TimedOut : WaitQueueBlockResult::Woken;
 }
 
 WaitQueueBlockResult WaitQueueBlockCancellable(WaitQueue* wq)

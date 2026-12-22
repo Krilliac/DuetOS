@@ -1912,7 +1912,7 @@ bool Key(char c)
     using duetos::drivers::gpu::DpmsState;
 
     // Resolution selector controls (F-029). Active on any re-programmable
-    // backend (virtio-gpu or QEMU Bochs VBE).
+    // backend (virtio-gpu, VMware SVGA II or QEMU Bochs VBE).
     if (DisplayModesetAvailable())
     {
         if (!g_sel_init)

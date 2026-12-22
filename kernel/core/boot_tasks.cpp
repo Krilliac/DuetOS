@@ -63,6 +63,7 @@
 #include "drivers/video/osk.h"
 #include "drivers/video/quake_shell.h"
 #include "drivers/video/quick_launcher.h"
+#include "drivers/video/render_stats.h"
 #include "drivers/video/scrollbar.h"
 #include "drivers/video/snap_zone_core.h"
 #include "drivers/video/start_menu_apps.h"
@@ -74,8 +75,10 @@
 #include "drivers/video/tray_flyout.h"
 #include "drivers/video/ttf.h"
 #include "drivers/video/ttf_raster.h"
+#include "drivers/video/ui_cadence.h"
 #include "drivers/video/volume_flyout.h"
 #include "drivers/video/wallpaper.h"
+#include "drivers/gpu/svga2.h"
 #include "drivers/gpu/virtio_gpu_heads.h"
 #include "drivers/video/widget.h"
 #include "log/klog.h"
@@ -265,37 +268,35 @@ void UiTickerTask(void*)
     bool prev_vtd = false;
     bool prev_wg0 = false;
     bool prev_guard = false;
-    bool prev_notify_active = false;
-    duetos::u32 idle_wallpaper_div = 0u;
     // The 1 Hz housekeeping pass is split into sub-slices so Browser JS
     // timers (setTimeout / setInterval) fire at ~50 ms resolution when the
-    // Browser window is visible. When Browser is hidden we sleep 250 ms per
-    // slice instead of 50 ms, cutting idle wakeups and CompositorLock traffic
-    // by 5x while preserving 1 Hz telemetry/housekeeping.
+    // Browser window is visible. A hidden Browser is throttled to one tick
+    // per pass (background-tab behaviour), not frozen: its timers and loads
+    // go on, and the 250 ms slice only notices when the window comes back.
+    // The pass itself runs at a deadline, so neither the work above nor a
+    // late wake-up stretches the second.
     constexpr duetos::u64 kBrowserActiveSliceTicks = 5; // 50 ms
     constexpr duetos::u64 kBrowserIdleSliceTicks = 25;  // 250 ms
-    constexpr duetos::u64 kOneSecondTicks = 100;        // 100 x 10 ms = 1 s
+    constexpr duetos::u64 kOneSecondTicks = duetos::drivers::video::kUiTicksPerSecond;
+    duetos::u64 pass_due = duetos::sched::SchedNowTicks() + kOneSecondTicks;
     for (;;)
     {
-        duetos::u64 elapsed_ticks = 0;
-        while (elapsed_ticks < kOneSecondTicks)
+        bool pass_reached = false;
+        while (!pass_reached)
         {
             const auto browser_win = duetos::apps::browser::BrowserWindow();
-            const bool browser_open = (browser_win != duetos::drivers::video::kWindowInvalid) &&
-                                      duetos::drivers::video::WindowIsVisible(browser_win);
-            duetos::u64 sleep_ticks = browser_open ? kBrowserActiveSliceTicks : kBrowserIdleSliceTicks;
-            if (elapsed_ticks + sleep_ticks > kOneSecondTicks)
-            {
-                sleep_ticks = kOneSecondTicks - elapsed_ticks;
-            }
-            duetos::sched::SchedSleepTicks(sleep_ticks);
-            elapsed_ticks += sleep_ticks;
-            if (browser_open)
+            const bool browser_exists = browser_win != duetos::drivers::video::kWindowInvalid;
+            const bool browser_open = browser_exists && duetos::drivers::video::WindowIsVisible(browser_win);
+            duetos::sched::SchedSleepTicks(
+                duetos::drivers::video::UiSleepTicks(duetos::sched::SchedNowTicks(), pass_due,
+                                                     browser_open ? kBrowserActiveSliceTicks : kBrowserIdleSliceTicks));
+            pass_reached = duetos::sched::SchedNowTicks() >= pass_due;
+            if (browser_open || (browser_exists && pass_reached))
             {
                 duetos::drivers::video::CompositorLock();
                 const duetos::u64 slice_ms = duetos::time::MonotonicNs() / 1000000ULL;
                 const bool relaid = duetos::apps::browser::BrowserTick(slice_ms);
-                if (relaid && !duetos::core::LoginIsActive() &&
+                if (relaid && browser_open && !duetos::core::LoginIsActive() &&
                     duetos::drivers::video::GetDisplayMode() != duetos::drivers::video::DisplayMode::Tty)
                 {
                     duetos::drivers::video::CursorHide();
@@ -305,6 +306,7 @@ void UiTickerTask(void*)
                 duetos::drivers::video::CompositorUnlock();
             }
         }
+        pass_due = duetos::drivers::video::UiNextDeadline(duetos::sched::SchedNowTicks(), pass_due, kOneSecondTicks);
         // Drain buffered log chunks to KERNEL.LOG once per
         // tick. Outside the compositor lock so a slow FAT32
         // append never stalls the desktop redraw.
@@ -384,8 +386,10 @@ void UiTickerTask(void*)
 
         duetos::drivers::video::CompositorLock();
         const duetos::u64 tick_ms = duetos::time::MonotonicNs() / 1000000ULL;
-        const bool heads_changed = duetos::drivers::gpu::VirtioGpuHeadsPoll(tick_ms);
+        const bool svga2_repaint = duetos::drivers::gpu::Svga2Poll();
+        const bool heads_changed = duetos::drivers::gpu::VirtioGpuHeadsPoll(tick_ms) || svga2_repaint;
         duetos::drivers::video::TopStripUpdateTelemetry(strip_tel);
+        duetos::drivers::video::RenderStatsOnUiTickerPass();
         // F-029: drive the Display panel's timed resolution changes
         // here — OUTSIDE the compose pass (DesktopCompose below) but
         // under the compositor lock, so the framebuffer rebind +
@@ -421,31 +425,14 @@ void UiTickerTask(void*)
         }
         else
         {
-            auto is_win_visible = [](duetos::drivers::video::WindowHandle h) -> bool
-            { return (h != duetos::drivers::video::kWindowInvalid) && duetos::drivers::video::WindowIsVisible(h); };
-            const bool notify_active = duetos::drivers::video::NotifyIsActive();
-            const bool notify_dirty = notify_active || prev_notify_active;
-            prev_notify_active = notify_active;
-            const bool live_window_visible =
-                is_win_visible(duetos::apps::taskman::TaskmanWindow()) ||
-                is_win_visible(duetos::apps::sysmon::SysmonWindow()) ||
-                is_win_visible(duetos::drivers::video::ThemeRoleWindow(duetos::drivers::video::ThemeRole::LogView)) ||
-                is_win_visible(duetos::apps::clock::ClockWindow()) ||
-                is_win_visible(duetos::apps::gfxdemo::GfxDemoWindow()) ||
-                is_win_visible(duetos::apps::netstatus::NetStatusWindow()) ||
-                is_win_visible(duetos::apps::dbg::DbgWindow()) || notify_dirty;
-            bool wallpaper_dirty = false;
-            if (duetos::drivers::video::ThemeEffectiveMotionIntensity() != 0u)
-            {
-                if (++idle_wallpaper_div >= 2u)
-                {
-                    idle_wallpaper_div = 0u;
-                    // False while the wallpaper on screen has nothing that moves.
-                    wallpaper_dirty = duetos::drivers::video::WallpaperTick();
-                }
-            }
-            if (telemetry_changed || heads_changed || pty_pumped > 0u || live_window_visible || wallpaper_dirty ||
-                display_mode_changed)
+            // Windows whose content follows the clock ask for their repaint
+            // (WindowSetRepaintPeriod); the tray flyout shows a live uptime,
+            // the network panel link and lease state.
+            const bool repaint_due =
+                duetos::drivers::video::WindowRepaintDue(duetos::sched::SchedNowTicks()) ||
+                duetos::drivers::video::TrayFlyoutIsOpen() || duetos::drivers::video::NetPanelIsOpen() ||
+                duetos::drivers::video::NotifyNeedsCompose() || duetos::i18n::UiNarrationCaptionNeedsCompose();
+            if (telemetry_changed || heads_changed || pty_pumped > 0u || repaint_due || display_mode_changed)
             {
                 duetos::drivers::video::CursorHide();
                 duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);
@@ -1125,9 +1112,16 @@ void ExecuteQuickLaunchAction(const duetos::drivers::video::QuickLaunchAction& a
             num_buf[pos++] = rev[--ri];
         }
         num_buf[pos] = '\0';
+        char toast[48] = "Copied ";
+        duetos::u32 out = 7u;
+        for (duetos::u32 i = 0u; num_buf[i] != '\0' && out + 1u < sizeof(toast); ++i)
+        {
+            toast[out++] = num_buf[i];
+        }
+        toast[out] = '\0';
         CompositorLock();
         WindowClipboardSetText(num_buf);
-        NotifyShow(act.label[0] != '\0' ? act.label : num_buf);
+        NotifyShow(toast);
         compose_desktop_locked();
         CompositorUnlock();
         SerialWrite("[ui] palette copy-math\n");
@@ -2487,7 +2481,7 @@ void KbdReaderTask(void*)
             if (notes_focused)
             {
                 duetos::apps::notes::NotesCopyToClipboard();
-                duetos::drivers::video::NotifyShow("copied to clipboard");
+                NotifyShowKindSafe("copied to clipboard", duetos::drivers::video::NotifyKind::Info);
                 SerialWrite("[ui] ^C copy notes -> clipboard\n");
                 continue;
             }
@@ -2547,11 +2541,11 @@ void KbdReaderTask(void*)
                     toast[o++] = '.';
                 }
                 toast[o] = '\0';
-                duetos::drivers::video::NotifyShow(toast);
+                NotifyShowKindSafe(toast, duetos::drivers::video::NotifyKind::Info);
             }
             else
             {
-                duetos::drivers::video::NotifyShow("clip history empty");
+                NotifyShowKindSafe("clip history empty", duetos::drivers::video::NotifyKind::Info);
             }
             SerialWrite("[ui] ^+V clipboard rotate\n");
             continue;
@@ -2571,7 +2565,7 @@ void KbdReaderTask(void*)
             {
                 duetos::apps::terminal::TerminalCopyVisibleViewport();
                 duetos::drivers::video::CompositorUnlock();
-                duetos::drivers::video::NotifyShow("copied viewport to clipboard");
+                NotifyShowKindSafe("copied viewport to clipboard", duetos::drivers::video::NotifyKind::Info);
                 SerialWrite("[ui] ^+C terminal copy viewport\n");
                 continue;
             }
@@ -2591,7 +2585,7 @@ void KbdReaderTask(void*)
                 duetos::drivers::video::CompositorUnlock();
                 if (n > 0)
                 {
-                    duetos::drivers::video::NotifyShow("pasted from clipboard");
+                    NotifyShowKindSafe("pasted from clipboard", duetos::drivers::video::NotifyKind::Info);
                 }
                 SerialWrite("[ui] ^V paste -> notes\n");
                 continue;
@@ -2635,7 +2629,7 @@ void KbdReaderTask(void*)
             {
                 duetos::apps::notes::NotesSelectAll();
                 duetos::drivers::video::CompositorUnlock();
-                duetos::drivers::video::NotifyShow("notes: selected all");
+                NotifyShowKindSafe("notes: selected all", duetos::drivers::video::NotifyKind::Info);
                 continue;
             }
             duetos::drivers::video::CompositorUnlock();
@@ -2793,7 +2787,8 @@ void KbdReaderTask(void*)
             {
                 const bool ok = duetos::apps::notes::NotesFindNext();
                 duetos::drivers::video::CompositorUnlock();
-                duetos::drivers::video::NotifyShow(ok ? "find: next match" : "find: no match");
+                NotifyShowKindSafe(ok ? "find: next match" : "find: no match",
+                                   duetos::drivers::video::NotifyKind::Info);
                 continue;
             }
             duetos::drivers::video::CompositorUnlock();
@@ -2961,7 +2956,7 @@ void KbdReaderTask(void*)
             {
                 const bool ok = duetos::apps::notes::NotesUndo();
                 duetos::drivers::video::CompositorUnlock();
-                duetos::drivers::video::NotifyShow(ok ? "undo" : "nothing to undo");
+                NotifyShowKindSafe(ok ? "undo" : "nothing to undo", duetos::drivers::video::NotifyKind::Info);
                 SerialWrite(ok ? "[ui] ^Z undo notes\n" : "[ui] ^Z notes undo (empty)\n");
                 continue;
             }
@@ -2990,9 +2985,9 @@ void KbdReaderTask(void*)
             {
                 const bool ok = duetos::apps::calendar::CalendarLoad();
                 duetos::drivers::video::CompositorUnlock();
-                duetos::drivers::video::NotifyShowKind(ok ? "calendar loaded" : "calendar load failed",
-                                                       ok ? duetos::drivers::video::NotifyKind::Success
-                                                          : duetos::drivers::video::NotifyKind::Error);
+                NotifyShowKindSafe(ok ? "calendar loaded" : "calendar load failed",
+                                   ok ? duetos::drivers::video::NotifyKind::Success
+                                      : duetos::drivers::video::NotifyKind::Error);
                 SerialWrite(ok ? "[ui] ^O calendar loaded\n" : "[ui] ^O calendar load FAILED\n");
                 continue;
             }
@@ -6389,29 +6384,23 @@ void MouseReaderTask(void*)
     }
 }
 
-// Win32 timer ticker: walks the per-window timer table every
-// scheduler tick and posts WM_TIMER under the compositor lock.
-// Doubles as the 100 Hz driver for `WindowAnimateStepAll` — the
-// min / max / restore / snap tweens advance one step per call
-// here (the only path in the kernel that runs at 100 Hz under
-// the compositor lock). When a tween is actively stepping, the
-// task forces a `DesktopCompose` so the user sees the motion;
-// the 1 Hz `UiTickerTask`'s cadence is too coarse to render
-// a ~100 ms transition smoothly.
+// Win32 timer ticker: posts WM_TIMER and drives everything else on the
+// desktop that moves between composes - window tweens, the quake-console
+// slide, the tooltip delay, the caret blink and, with `motion=on`, the
+// wallpaper. It sleeps until the earliest deadline among them
+// (WindowCadenceNextDue) and is woken when an earlier one is armed, so an
+// idle desktop costs one wake-up a second. Everything it calls takes the
+// current tick: the number of passes says nothing about time.
 void WinTimerTickerTask(void*)
 {
     auto desktop_bg = []() { return duetos::drivers::video::ThemeCurrent().desktop_bg; };
-    // Dirty-driven cadence: run at 100 Hz (1 tick = 10 ms) ONLY while a
-    // window tween or QuakeShell slide animation is actively stepping so
-    // transitions stay silky smooth. When idle (no animation active), sleep
-    // 5 ticks (50 ms = 20 Hz) for Win32 WM_TIMER dispatch and DO NOT force
-    // 25 FPS full-screen software DesktopCompose passes — ambient wallpaper
-    // & telemetry updates are driven lazily by UiTickerTask.
-    constexpr duetos::u64 kIdlePollTicks = 5;
-    duetos::u64 next_sleep = kIdlePollTicks;
+    // Longest sleep. Every deadline is armed with a wake-up, so this only
+    // bounds the damage of a path that changes state without the lock.
+    constexpr duetos::u64 kMaxSleepTicks = duetos::drivers::video::kUiTicksPerSecond;
+    constexpr duetos::u64 kWallpaperFrameTicks = 4; // 25 FPS
+    duetos::u64 wallpaper_due = 0;
     for (;;)
     {
-        duetos::sched::SchedSleepTicks(next_sleep);
         duetos::drivers::video::CompositorLock();
         // A resolution on trial goes back from here when nobody confirmed
         // it. Not from the UI ticker alone: that task does disk work before
@@ -6421,46 +6410,47 @@ void WinTimerTickerTask(void*)
         // The keep line of a trial counts its seconds down. Nothing else
         // composes while the pointer rests, so it asks for its frames here.
         const bool trial_frame_due = duetos::apps::settings::SettingsDisplayTrialFrameDue();
-        duetos::drivers::video::WindowTimerTick();
-        const bool anim_stepped = duetos::drivers::video::WindowAnimateStepAll();
-        const duetos::u8 quake_prog = duetos::drivers::video::QuakeShellAnimProgress();
-        const bool quake_animating = (quake_prog > 0u && quake_prog < 255u) ||
-                                     (duetos::drivers::video::QuakeShellIsTargetOpen() && quake_prog == 0u);
-
-        const bool gate_active =
-            duetos::core::LoginIsActive() && duetos::core::LoginCurrentMode() == duetos::core::LoginMode::Gui;
-        const bool is_tty = duetos::drivers::video::GetDisplayMode() == duetos::drivers::video::DisplayMode::Tty;
-
-        if (trial_returned)
+        const bool desktop_visible = duetos::drivers::video::DesktopOwnsScreen();
+        const duetos::u64 now = duetos::sched::SchedNowTicks();
+        bool compose = duetos::drivers::video::WindowCadenceStep(now, desktop_visible);
+        const bool wallpaper_moves = desktop_visible && duetos::drivers::video::ThemeMotionRequested();
+        if (wallpaper_moves && now >= wallpaper_due)
         {
-            // The new surface holds no frame yet: whoever owns the screen
-            // paints it now.
-            if (gate_active)
+            wallpaper_due = duetos::drivers::video::UiNextDeadline(now, wallpaper_due, kWallpaperFrameTicks);
+            // False while the wallpaper on screen has nothing that moves.
+            compose = duetos::drivers::video::WallpaperTick() || compose;
+        }
+        if (desktop_visible && (compose || trial_returned || trial_frame_due))
+        {
+            // No CursorHide around it: DesktopCompose puts the pointer into the
+            // frame, and hiding it would publish each frame without one.
+            duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);
+        }
+        else if (trial_returned)
+        {
+            // The new surface holds no frame yet and the desktop is not what
+            // is on it: whoever owns the screen paints it now.
+            if (duetos::core::LoginIsActive() && duetos::core::LoginCurrentMode() == duetos::core::LoginMode::Gui)
             {
                 duetos::core::LoginRepaint();
             }
             else
             {
+                const bool is_tty =
+                    duetos::drivers::video::GetDisplayMode() == duetos::drivers::video::DisplayMode::Tty;
                 duetos::drivers::video::DesktopCompose(is_tty ? 0x00000000u : desktop_bg(), nullptr);
             }
         }
-        if (anim_stepped || quake_animating)
+        const duetos::u64 sequence = duetos::drivers::video::WindowCadenceSequence();
+        const duetos::u64 planned = duetos::sched::SchedNowTicks();
+        duetos::u64 due = duetos::drivers::video::WindowCadenceNextDue(planned, desktop_visible);
+        if (wallpaper_moves)
         {
-            next_sleep = 1; // 100 Hz while actively animating
-            if (!gate_active && !is_tty)
-            {
-                duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);
-            }
-        }
-        else
-        {
-            next_sleep = kIdlePollTicks;
-            if (trial_frame_due && !gate_active && !is_tty)
-            {
-                duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);
-            }
+            due = duetos::drivers::video::UiEarlier(due, wallpaper_due);
         }
         duetos::drivers::video::CompositorUnlock();
+        duetos::drivers::video::WindowCadenceWait(sequence,
+                                                  duetos::drivers::video::UiSleepTicks(planned, due, kMaxSleepTicks));
     }
 }
 

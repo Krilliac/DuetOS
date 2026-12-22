@@ -2573,8 +2573,12 @@ bool AssistantRespondWithContext(const char* userMsg, const AssistantPageContext
         if (*term != '\0')
         {
             char searchUrl[256] = {};
-            OmniboxBuildSearchUrl(term, searchUrl, sizeof(searchUrl));
             u32 o = 0u;
+            if (!OmniboxBuildSearchUrl(term, searchUrl, sizeof(searchUrl)))
+            {
+                AppendLit(out, cap, &o, "That search text is too long.");
+                return true;
+            }
             AppendLit(out, cap, &o, "navigate:");
             AppendLit(out, cap, &o, searchUrl);
             return true;

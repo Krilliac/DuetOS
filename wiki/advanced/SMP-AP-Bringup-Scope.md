@@ -1,15 +1,14 @@
 # SMP AP Bring-up — Scope & Staged Plan
 
-_Last updated: 2026-05-06_
+_Last updated: 2026-12-21_
 
 ## Status: SMP online
 
 All five staged commits (A–E) plus the per-CPU runqueue refactor and
 work-stealing have landed. APs run kernel tasks; cross-CPU wakes fire
-reschedule-IPIs; idle CPUs steal from busy peers. The single
-remaining limitation is lock granularity — every per-CPU runqueue is
-still covered by one global `g_sched_lock`. Splitting the lock
-per-CPU is the next slice when contention shows up in profiles.
+reschedule-IPIs; idle CPUs steal from busy peers. The main
+remaining limitation is lock granularity: every `Schedule()` on every
+CPU still takes the global `g_sched_lock` (limitation 1 below).
 
 ## Why this doc exists (historical)
 
@@ -84,26 +83,21 @@ AP triple fault in one slice.
 
 ## Known limitations / GAPs
 
-1. **`g_sched_lock` is still global.** Every per-CPU runqueue is
-   covered by the same lock; every `Schedule()` call on every CPU
-   serialises through it. Per-CPU lock split is a follow-up when
-   profiles show contention. The lock-passing protocol generalises
-   directly — the slot in `PerCpu` already references a pointer.
-2. **`g_ticks` multi-writer race** — every CPU's
-   `LapicTimerStartOnCurrent`-fed handler increments the same
-   global. Bounded misbehaviour (lost / duplicated tick observation
-   in load average); scheduling is driven by per-CPU `need_resched`
-   not the absolute tick. Atomic-`g_ticks` upgrade roadmapped
-   separately.
-3. **AP boot sentinel stack leak.** Each AP keeps the trampoline
+1. **`g_sched_lock` is still global.** Each runqueue has its own lock
+   (`g_runq_locks`), but it is only taken under `g_sched_lock`. Every
+   `Schedule()` on every CPU, including preemption and yield, takes
+   `g_sched_lock` and holds it across `ContextSwitch`, so scheduling
+   serialises across CPUs. See
+   [Scheduler, Known Limits](../kernel/Scheduler.md#known-limits--gaps).
+2. **AP boot sentinel stack leak.** Each AP keeps the trampoline
    allocated 16 KiB stack referenced by its boot sentinel forever
    (the sentinel never re-enqueues, so `Schedule()` never resumes
    it). Bounded at 16 KiB × kMaxAps = 512 KiB worst case.
-4. **Per-package LAPIC frequency variance.** `LapicTimerStartOnCurrent`
+3. **Per-package LAPIC frequency variance.** `LapicTimerStartOnCurrent`
    reuses BSP's calibration assuming a homogeneous package — true
    on every commodity x86 today, but a future heterogeneous
    platform will need per-CPU recalibration.
-5. **Single ring-3 path on APs not yet exercised.** Per-AP TSS +
+4. **Single ring-3 path on APs not yet exercised.** Per-AP TSS +
    IST landed, but no ring-3 task has run on an AP. Ring-3-on-AP
    is a separate validation slice when a workload lands.
 
@@ -177,11 +171,6 @@ optimisation.
 - **Does Mutex's `waiters` WaitQueue need a separate lock?** Probably
   not — today it's touched only under the sched lock. Revisit if
   profiles show contention.
-- **Panic-on-SMP behaviour.** Today `core::Panic` halts the calling
-  CPU. On SMP the other CPUs keep running on potentially
-  inconsistent state. Need a broadcast-NMI halt. See recovery
-  strategy §"Class A" revisit markers.
-
 ## Estimated effort
 
 Commits A + B alone: ~3-4 hours of focused work including QEMU
@@ -190,11 +179,5 @@ sessions. Doable; just not same-day work.
 
 ## See also
 
-- `smp-foundations-v0.md` — the spinlock + PerCpu primitives already
-  in place.
-- `scheduler-v0.md` + `sched-blocking-primitives-v0.md` — the
-  subsystems that need the SMP-safe refactor in Commit C.
-- `runtime-recovery-strategy.md` — the Class A "broadcast-halt peer
-  CPUs" gap flagged above.
-- `design-decisions-log.md` entries 017, 018, 019, 020 — the recent
-  foundations this builds on.
+- [Scheduler](../kernel/Scheduler.md)
+- [Synchronization](../kernel/Synchronization.md)

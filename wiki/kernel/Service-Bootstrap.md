@@ -129,7 +129,9 @@ either `TransferredPublished` or `ConsumedFailed`. Both are terminal and stale
 or replayed receipts fail closed.
 
 `ServiceBootstrapActivateV1` is the activation consumer. Before it owns
-anything, it revalidates the retained package, matches the broker's manifest
+anything, it audits the retained package (`ServiceObjectPackageAuditV1` hashes
+every byte; status queries compare sizes and stored hashes only, because they
+hold the stage lock with interrupts off), matches the broker's manifest
 identity, authority identity, hash, extent, service/dependency counts, resolves
 the exact service/transfer-reference pair again, and accepts only native or
 broker services using the authenticated-service resource profile. It then:
@@ -287,6 +289,12 @@ sealed `SourceImage`/`LoadPlan` KObject kinds in `duet_kobject_type` for
 `execd`, and the revocable `DisplayMaster` lease + surface/input KObjects for
 `displayd`) do not exist yet. `netd` declares READY only after `listen()`.
 `registryd` still exits 73 without declaring anything.
+
+A parked service costs no timer wake-ups and no engine storage: it frees the
+self-check engine with `duet_vm_free` and calls `duet_park_forever`, an
+infinite `SYS_WAIT_MULTI` on the current-process pseudo-handle. That wait is
+cancellable, so `kill <tid>` ends a parked service (`ps` and Task Manager list
+it). `svc stop` does not manage boot services: they are not in its manifest.
 
 ### Start order is not serving
 

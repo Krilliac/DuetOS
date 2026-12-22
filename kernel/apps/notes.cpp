@@ -1060,9 +1060,9 @@ void DrawFn(u32 cx, u32 cy, u32 cw, u32 ch, void* /*cookie*/)
     const u32 eh0 = (ch > top_off + kFooterH) ? ch - top_off - kFooterH : 0U;
     if (eh0 > 0U)
     {
-        // Paint opaque editor paper so Aurora's translucent window fill keeps
-        // frosted glass on the titlebar without letting lower windows bleed
-        // through behind Notepad's text.
+        // The editor paper is its own colour (cream on the light themes),
+        // not the window's client colour, so it is filled here. The body
+        // under it is already solid; only the title bar is glass.
         FramebufferFillRect(cx, ey0, cw, eh0, paper_bg);
     }
     if (cw <= 2 * kPad || eh0 <= 2 * kPad)

@@ -78,8 +78,9 @@ relative paths and `..` inside the process root before calling the
 walker.
 
 The VFS self-test (self-test builds) asserts that a sandbox root cannot
-resolve `/etc/version`, `/bin` or a disk mount. A regression halts the
-boot with a message such as `JAIL: sandbox cannot see /etc/version`.
+resolve `/etc/version`, `/bin` or a disk mount. A regression prints a
+line such as `[fs/vfs-selftest] FAIL JAIL: sandbox cannot see /etc/version`
+and halts the boot in a panic.
 
 Files: `kernel/fs/{ramfs,vfs}.{h,cpp}`. See
 [VFS](../filesystem/VFS.md).

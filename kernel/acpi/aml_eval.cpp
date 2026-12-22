@@ -412,6 +412,13 @@ bool DirectRegionAccess(AmlRegionSpace space, bool write, u64 addr, u32 width_bi
     {
     case AmlRegionSpace::SystemIO:
     {
+        // Refuse rather than narrow: a port past 0xFFFF would wrap round to
+        // an unrelated device, and x86 has no 64-bit port access.
+        if (width_bits > 32 || !AcpiIoPortSpanValid(addr, width_bits / 8u))
+        {
+            KLOG_ONCE_WARN_V("acpi/aml-eval", "SystemIO access outside port space refused", addr);
+            return false;
+        }
 #if !defined(DUETOS_HOST_TEST)
         const u16 port = static_cast<u16>(addr);
         if (write)
@@ -501,9 +508,16 @@ bool ResolveRegionBounds(const AmlRegionInfo* ri, Arena* caller_arena, u8 region
 {
     if (ri == nullptr || out_base == nullptr || out_length == nullptr)
         return false;
+    // A zero-length region contains no address, so it allows no access. It must
+    // not mean "length unknown, skip the bounds check".
     if (ri->computed == 0)
     {
-        if (ri->length > 0 && ri->base > (~0ULL - ri->length))
+        if (ri->length == 0)
+        {
+            KLOG_ONCE_WARN_V("acpi/aml-eval", "access to a zero-length OperationRegion refused", ri->base);
+            return false;
+        }
+        if (ri->base > (~0ULL - ri->length))
             return false;
         *out_base = ri->base;
         *out_length = ri->length;
@@ -515,8 +529,14 @@ bool ResolveRegionBounds(const AmlRegionInfo* ri, Arena* caller_arena, u8 region
         return false;
     char scope[64];
     DeriveParentScope(ri->path, scope, sizeof(scope));
-    return EvalComputedRegionBoundsInArena(expr_bytes, expr_len, scope, caller_arena, region_depth, out_base,
-                                           out_length);
+    if (!EvalComputedRegionBoundsInArena(expr_bytes, expr_len, scope, caller_arena, region_depth, out_base, out_length))
+        return false;
+    if (*out_length == 0)
+    {
+        KLOG_ONCE_WARN_V("acpi/aml-eval", "access to a zero-length computed OperationRegion refused", *out_base);
+        return false;
+    }
+    return true;
 }
 
 // Read/write a FieldUnit. Splits the access into access_bytes-sized
@@ -541,7 +561,7 @@ bool FieldRead(const AmlFieldInfo* fi, u64* out, Arena* caller_arena, u8 region_
         const u64 unit_index = bit / acc_bits;
         const u32 unit_lo = bit % acc_bits;
         const u64 byte_off = unit_index * static_cast<u64>(acc);
-        if (reg_len > 0 && (byte_off > reg_len || static_cast<u64>(acc) > (reg_len - byte_off)))
+        if (byte_off > reg_len || static_cast<u64>(acc) > (reg_len - byte_off))
             return false;
         if (reg_base > (~0ULL - byte_off))
             return false;
@@ -579,7 +599,7 @@ bool FieldWrite(const AmlFieldInfo* fi, u64 in, Arena* caller_arena, u8 region_d
         const u64 unit_index = bit / acc_bits;
         const u32 unit_lo = bit % acc_bits;
         const u64 byte_off = unit_index * static_cast<u64>(acc);
-        if (reg_len > 0 && (byte_off > reg_len || static_cast<u64>(acc) > (reg_len - byte_off)))
+        if (byte_off > reg_len || static_cast<u64>(acc) > (reg_len - byte_off))
             return false;
         if (reg_base > (~0ULL - byte_off))
             return false;
@@ -591,8 +611,13 @@ bool FieldWrite(const AmlFieldInfo* fi, u64 in, Arena* caller_arena, u8 region_d
         u64 raw = 0;
         if (put != acc_bits)
         {
+            // Without the current value the neighbouring bits are unknown;
+            // writing zeros there would clear them. Abandon the write.
             if (!RegionAccess(ri->space, false, unit_addr, acc_bits, &raw))
-                raw = 0; // write-only region: assume zero background
+            {
+                KLOG_ONCE_WARN_V("acpi/aml-eval", "partial field write abandoned: register read failed", unit_addr);
+                return false;
+            }
         }
         raw &= ~(fmask << unit_lo);
         raw |= ((in >> done) & fmask) << unit_lo;
@@ -1824,17 +1849,16 @@ bool AmlEvaluateInteger(const char* path, u64* out, const AmlValue* args, u32 ar
     return true;
 }
 
-bool AmlEvaluatePackageInts(const char* path, u64* out, u32 cap, u32* count, const AmlValue* args, u32 argc)
+namespace
 {
-    if (path == nullptr || out == nullptr || count == nullptr)
-        return false;
-    *count = 0;
+
+// Evaluate `path` to a Package whose elements stay in the caller's `arena`.
+bool EvaluatePackage(const char* path, const AmlValue* args, u32 argc, Arena& arena, AmlValue& r)
+{
     const AmlNamespaceEntry* e = AmlNamespaceFind(path);
     if (e == nullptr)
         return false;
 
-    Arena arena;
-    AmlValue r{};
     if (e->kind == AmlObjectKind::Method)
     {
         const u8* body = nullptr;
@@ -1865,7 +1889,19 @@ bool AmlEvaluatePackageInts(const char* path, u64* out, u32 cap, u32* count, con
     {
         return false;
     }
-    if (r.type != AmlType::Package)
+    return r.type == AmlType::Package;
+}
+
+} // namespace
+
+bool AmlEvaluatePackageInts(const char* path, u64* out, u32 cap, u32* count, const AmlValue* args, u32 argc)
+{
+    if (path == nullptr || out == nullptr || count == nullptr)
+        return false;
+    *count = 0;
+    Arena arena;
+    AmlValue r{};
+    if (!EvaluatePackage(path, args, argc, arena, r))
         return false;
     // Arena still alive here — flatten before it dies with this frame.
     const u32 n = r.pkg_count < cap ? r.pkg_count : cap;
@@ -1876,6 +1912,22 @@ bool AmlEvaluatePackageInts(const char* path, u64* out, u32 cap, u32* count, con
     }
     *count = n;
     return true;
+}
+
+bool AmlPackageAnyElement(const char* path, bool (*match)(const AmlValue& element))
+{
+    if (path == nullptr || match == nullptr)
+        return false;
+    Arena arena;
+    AmlValue r{};
+    if (!EvaluatePackage(path, nullptr, 0u, arena, r))
+        return false;
+    for (u32 i = 0; i < r.pkg_count; ++i)
+    {
+        if (match(arena.nodes[r.pkg_first + i]))
+            return true;
+    }
+    return false;
 }
 
 void AmlEvalSelfTest()

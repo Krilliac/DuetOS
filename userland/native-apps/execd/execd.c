@@ -42,8 +42,7 @@ static void ParkWithoutEndpoint(void)
     // sealed SourceImage/LoadPlan KObject kinds (and execd_protocol.h forbids
     // inlining 18 KiB LoadPlans over the 4 KiB frame cap). Keep execd parked
     // DORMANT until those KObject kinds and replay-ledger commits exist.
-    for (;;)
-        duet_sleep_ms(1000UL);
+    duet_park_forever();
 }
 
 int main(void)
@@ -65,6 +64,9 @@ int main(void)
      */
     (void)duet_service_mark_dormant(DUET_SERVICE_READINESS_REASON_DORMANT_INGRESS_UNAVAILABLE);
 
+    /* The self-check is over and nothing reads the worker again. */
+    (void)duet_vm_free(worker, sizeof(ExecdWorker));
+    (void)duet_vm_free(cleanup, sizeof(ExecdWorkerCleanupBatch));
     ParkWithoutEndpoint();
     return 0;
 }

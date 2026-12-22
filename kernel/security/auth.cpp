@@ -1443,6 +1443,22 @@ duetos::security::PasswordHashRecordV2 AuthDecoyRecordForTest()
 namespace
 {
 
+// End a lockout whose time is over: the deadline and the failure counter go
+// together, so the next kAuthLockoutThreshold failures lock again. Every path
+// that reads the deadline calls this first; one that does not leaves a stale
+// deadline behind, and CountFailedAttempt then never arms a new one. True when
+// a lockout ended here. Caller holds g_auth_lock.
+bool ExpireLockoutLocked(Account* a, u64 now_ns)
+{
+    if (a->locked_until_ns == 0 || now_ns < a->locked_until_ns)
+    {
+        return false;
+    }
+    a->locked_until_ns = 0;
+    a->failed_attempts = 0;
+    return true;
+}
+
 // Count one failed password check against `name` and lock the account at
 // the threshold. Takes g_auth_lock itself; logs and publishes outside it.
 void CountFailedAttempt(const char* name, u64 now_ns)
@@ -1455,6 +1471,7 @@ void CountFailedAttempt(const char* name, u64 now_ns)
         Account* a = FindAccountLocked(name);
         if (a != nullptr)
         {
+            (void)ExpireLockoutLocked(a, now_ns);
             if (a->failed_attempts < 0xFFFFFFFFu)
             {
                 ++a->failed_attempts;
@@ -1504,20 +1521,9 @@ bool VerifyImpl(const char* username, const char* password, bool one_time_only)
         {
             found = true;
             a->last_attempt_ns = now_ns;
-            if (a->locked_until_ns != 0)
-            {
-                if (now_ns < a->locked_until_ns)
-                {
-                    locked = true;
-                }
-                else
-                {
-                    a->locked_until_ns = 0;
-                    a->failed_attempts = 0;
-                    auto_unlocked = true;
-                    auto_unlock_role = a->role;
-                }
-            }
+            auto_unlocked = ExpireLockoutLocked(a, now_ns);
+            auto_unlock_role = a->role;
+            locked = a->locked_until_ns != 0;
             snap = *a;
             snapshot_gen = a->password_gen;
             StrCopy(name_buf, a->name, kAuthNameMax);
@@ -1536,8 +1542,10 @@ bool VerifyImpl(const char* username, const char* password, bool one_time_only)
         // an unknown user doesn't respond faster than a bad password
         // against a real user.
         (void)sec::PasswordHashVerifyV2(pw, pw_len, decoy_copy);
-        sec::EventRingPublishKind(sec::EventKind::AuthLoginFailure, 0u, 0ULL, 0ULL,
-                                  username != nullptr ? username : "");
+        // Never the submitted text: the sign-in form starts in the user-name
+        // field, so it can be a password. Not a hash either: a short password
+        // can be guessed from one.
+        sec::EventRingPublishKind(sec::EventKind::AuthLoginFailure, 0u, 2ULL /*unknown user*/, 0ULL, "<unknown>");
         return false;
     }
 
@@ -2117,20 +2125,27 @@ bool AuthChangePassword(const char* username, const char* old_password, const ch
     duetos::security::PasswordHashRecordV2 decoy_copy{};
     bool found = false;
     bool locked = false;
+    bool auto_unlocked = false;
     u32 snapshot_gen = 0u;
     char name_buf[kAuthNameMax] = {};
     {
         duetos::sync::SpinLockGuard guard(g_auth_lock);
         decoy_copy = g_decoy_record;
-        const Account* a = FindAccountLocked(username);
+        Account* a = FindAccountLocked(username);
         if (a != nullptr)
         {
+            auto_unlocked = ExpireLockoutLocked(a, now_ns);
+            locked = a->locked_until_ns != 0;
             snap = *a;
             snapshot_gen = a->password_gen;
             found = true;
-            locked = a->locked_until_ns != 0 && now_ns < a->locked_until_ns;
             StrCopy(name_buf, a->name, kAuthNameMax);
         }
+    }
+    if (auto_unlocked)
+    {
+        duetos::security::EventRingPublishKind(duetos::security::EventKind::AuthAccountUnlocked, 0u, 0ULL,
+                                               static_cast<u64>(snap.role), name_buf);
     }
     if (!found)
     {
@@ -2281,21 +2296,10 @@ bool AuthIsLocked(const char* username)
         {
             return false;
         }
-        if (a->locked_until_ns != 0)
-        {
-            if (now_ns < a->locked_until_ns)
-            {
-                locked = true;
-            }
-            else
-            {
-                a->locked_until_ns = 0;
-                a->failed_attempts = 0;
-                auto_unlocked = true;
-                role = a->role;
-                StrCopy(name_copy, a->name, kAuthNameMax);
-            }
-        }
+        auto_unlocked = ExpireLockoutLocked(a, now_ns);
+        locked = a->locked_until_ns != 0;
+        role = a->role;
+        StrCopy(name_copy, a->name, kAuthNameMax);
     }
 
     if (auto_unlocked)
@@ -2456,7 +2460,7 @@ u32 ComputePayloadBytes(u32 account_count)
     return kAuthSubHeaderBytes + account_count * kAccountSnapshotRecordBytes;
 }
 
-bool EncodeAccount(const Account& a, u8 out[kAccountSnapshotRecordBytes])
+bool EncodeAccount(const Account& a, u64 now_ns, u8 out[kAccountSnapshotRecordBytes])
 {
     for (u32 i = 0; i < kAccountSnapshotRecordBytes; ++i)
     {
@@ -2510,9 +2514,13 @@ bool EncodeAccount(const Account& a, u8 out[kAccountSnapshotRecordBytes])
     off += 8;
     StoreU64LE(out + off, a.last_attempt_ns);
     off += 8;
-    StoreU64LE(out + off, a.locked_until_ns);
+    // The deadline is a time on this boot's clock (ImportPlainPayload
+    // bounds it on the way in). A lockout that is over is stored as none, so it does
+    // not start again on a later boot.
+    const bool lock_over = a.locked_until_ns != 0 && now_ns >= a.locked_until_ns;
+    StoreU64LE(out + off, lock_over ? 0u : a.locked_until_ns);
     off += 8;
-    StoreU32LE(out + off, a.failed_attempts);
+    StoreU32LE(out + off, lock_over ? 0u : a.failed_attempts);
     off += 4;
     StoreU32LE(out + off, a.total_logins);
     off += 4;
@@ -2735,6 +2743,7 @@ bool EncodeSnapshotPlainLocked(u8* plain, u32* payload_out)
     StoreU32LE(plain + off, 0);
     off += 4;
 
+    const u64 now_ns = NowNs();
     bool encode_ok = true;
     for (u32 i = 0; i < kAuthMaxAccounts; ++i)
     {
@@ -2742,7 +2751,7 @@ bool EncodeSnapshotPlainLocked(u8* plain, u32* payload_out)
         {
             continue;
         }
-        if (!EncodeAccount(g_accounts[i], plain + off))
+        if (!EncodeAccount(g_accounts[i], now_ns, plain + off))
         {
             encode_ok = false;
             break;
@@ -2915,6 +2924,12 @@ bool ImportPlainPayload(const u8* plain, u32 record_size)
         return false;
     }
 
+    // A stored lockout deadline is a since-boot time of the boot that saved
+    // it; this boot's clock started again at zero. Taken as it is, it could
+    // refuse the right password for as long as that boot had been up. No
+    // lockout lasts longer than kAuthLockoutDurationNs from now.
+    const u64 latest_deadline = NowNs() + kAuthLockoutDurationNs;
+
     // Atomic commit under g_auth_lock after full authentication & validation.
     {
         duetos::sync::SpinLockGuard guard(g_auth_lock);
@@ -2923,6 +2938,10 @@ bool ImportPlainPayload(const u8* plain, u32 record_size)
             g_accounts[i] = scratch[i];
             if (g_accounts[i].in_use)
             {
+                if (g_accounts[i].locked_until_ns > latest_deadline)
+                {
+                    g_accounts[i].locked_until_ns = latest_deadline;
+                }
                 g_accounts[i].password_gen = NextPasswordGenLocked();
                 // The table was replaced: a name may now be another account.
                 g_accounts[i].account_id = NextAccountIdLocked();

@@ -755,6 +755,11 @@ i64 WriteRegularAcquired(core::Process* process, u32 fd, core::LinuxFdAcquired* 
         return FinishRegularWrite(process, &guard, acquired, written, static_cast<i64>(written));
     }
 
+    // Only a FAT32 descriptor goes on. On any other backing (ext4, NTFS, exFAT)
+    // the volume index and first cluster belong to another volume, and taking
+    // them for FAT32 ones would write into the system disk.
+    if (snapshot.vfs_backing != core::Process::kLinuxFdBackingFat32)
+        return FinishRegularIo(&guard, acquired, kEROFS);
     const auto* volume = fs::fat32::Fat32Volume(snapshot.vfs_volume);
     if (volume == nullptr)
         return FinishRegularIo(&guard, acquired, kEIO);
@@ -1067,7 +1072,7 @@ i64 LinuxTtyWriteToSerial(core::Process* p, u64 user_buf, u64 len)
                      "write(stdout/stderr): CopyFromUser failed -> EFAULT; user_buf", user_buf);
         return kEFAULT;
     }
-    arch::SerialWriteN(reinterpret_cast<const char*>(kbuf), to_copy);
+    arch::SerialWriteFromTask(reinterpret_cast<const char*>(kbuf), to_copy);
     return static_cast<i64>(to_copy);
 }
 
@@ -2204,7 +2209,7 @@ i64 SendfileWriteChunk(core::Process* process, u64 fd, const u8* kernel_src, u64
             return kEACCES;
         const u64 to_copy = (len > kLinuxIoMax) ? kLinuxIoMax : len;
         if (to_copy > 0)
-            arch::SerialWriteN(reinterpret_cast<const char*>(kernel_src), to_copy);
+            arch::SerialWriteFromTask(reinterpret_cast<const char*>(kernel_src), to_copy);
         return static_cast<i64>(to_copy);
     }
     if (acquired.snapshot.state == 4)

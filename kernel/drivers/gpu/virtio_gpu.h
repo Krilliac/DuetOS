@@ -50,6 +50,10 @@ struct VirtioGpuLayout
     u16 num_queues;
     u32 device_features_lo;
     u8 device_status_after_reset;
+    // The driver stays on another function (see VirtioGpuProbe): this one was
+    // reset and is not driven. The caller must not bring it up or bind it; the
+    // bring-up and scanout calls would act on the other, live function.
+    bool left_unused;
 };
 
 /// Probe a virtio-gpu device given its PCI bus/device/function.
@@ -60,7 +64,8 @@ struct VirtioGpuLayout
 /// must be followed by VirtioGpuBringUp + VirtioGpuSetupScanout again.
 /// The driver drives one function: a probe of a different function while
 /// the bound one holds a live or poisoned controlq resets the new function
-/// but leaves the driver state and VirtioGpuLastLayout on the bound one;
+/// but leaves the driver state and VirtioGpuLastLayout on the bound one
+/// (the returned layout has `left_unused` set);
 /// otherwise the probed function becomes the bound one. A re-probe of the
 /// bound function that finds no usable common_cfg resets nothing and
 /// changes nothing. Capability windows shorter than their structure

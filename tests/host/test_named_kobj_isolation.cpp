@@ -1,5 +1,5 @@
 // test_named_kobj_isolation.cpp — hosted unit test for scoped named KObject
-// namespace isolation, capability gates, and per-domain eviction quotas
+// namespace isolation, capability gates, and per-domain name quotas
 // (kernel/ipc/named_kobject_policy.h).
 
 #include "host_test_helper.h"
@@ -83,7 +83,7 @@ void TestPrefixParsingAndCapabilities()
 
 void TestScopedTableIsolationAndQuotas()
 {
-    ipc::NamedKObjectTable<void*, 8u, 2u> table{};
+    ipc::NamedKObjectTable<void*, 8u, 2u, 2u> table{}; // 8 places, 2 per domain, 2 kept for Global names
     const ipc::NamedKObjectScope domainA = ipc::MakeDomainNamedScope(1u, 10u);
     const ipc::NamedKObjectScope domainA_recycled = ipc::MakeDomainNamedScope(1u, 11u);
     const ipc::NamedKObjectScope domainB = ipc::MakeDomainNamedScope(2u, 10u);
@@ -124,31 +124,22 @@ void TestScopedTableIsolationAndQuotas()
     EXPECT_EQ(table.FindSlotIndex(domainA_recycled, kMutex, "SharedLock"), 8u);
     EXPECT_EQ(table.FindSlotIndex(proc99, kMutex, "SharedLock"), 8u);
 
-    // 3. Per-domain quota enforcement: Domain A spams 5 more names; PerDomainCap=2
-    //    must recycle only Domain A's own slots and leave Global\ and Domain B intact.
-    for (u32 i = 0u; i < 5u; ++i)
-    {
-        char nm[16] = {'A', '_', static_cast<char>('0' + i), '\0'};
-        const u32 s = table.PickSlotForScope(domainA);
-        EXPECT_TRUE(s < 8u);
-        if (s >= 8u)
-            return;
-        table.CommitSlot(s, domainA, kMutex, nm, TagPtr(10u + i));
-    }
+    // 3. Quota: domain A may add one more name. The next one is refused, and
+    //    the names in use (its own as well as everybody else's) stay.
+    const u32 a1 = table.PickSlotForScope(domainA);
+    EXPECT_TRUE(a1 < 8u);
+    if (a1 >= 8u)
+        return;
+    table.CommitSlot(a1, domainA, kMutex, "Second", TagPtr(4u));
+    EXPECT_EQ(table.PickSlotForScope(domainA), 8u);
+    EXPECT_EQ(table.FindSlotIndex(domainA, kMutex, "SharedLock"), hit_a);
+    EXPECT_EQ(table.FindSlotIndex(domainA, kMutex, "Second"), a1);
     EXPECT_EQ(table.FindSlotIndex(global_scope, kMutex, "SharedLock"), hit_g);
     EXPECT_EQ(table.FindSlotIndex(domainB, kMutex, "SharedLock"), hit_b);
-    u32 domainA_count = 0u;
-    for (u32 i = 0u; i < 8u; ++i)
-    {
-        if (table.entries[i].valid && table.entries[i].scope == domainA)
-            ++domainA_count;
-    }
-    EXPECT_EQ(domainA_count, 2u);
 
-    // 4. Exhaust remaining empty slots with distinct domains (C, D, E, F) so
-    //    all 8 slots are occupied, then verify a brand-new unprivileged domain Z
-    //    fails closed instead of evicting Global\ or sibling domains.
-    for (u32 d = 3u; d <= 6u; ++d)
+    // 4. Other domains fill the places open to them (6 of 8 are not kept for
+    //    Global names); after that a new domain is refused although places are free.
+    for (u32 d = 3u; d <= 5u; ++d)
     {
         const ipc::NamedKObjectScope dom = ipc::MakeDomainNamedScope(d, 1u);
         const u32 s = table.PickSlotForScope(dom);
@@ -160,15 +151,17 @@ void TestScopedTableIsolationAndQuotas()
     const ipc::NamedKObjectScope domainZ = ipc::MakeDomainNamedScope(7u, 1u);
     EXPECT_EQ(table.PickSlotForScope(domainZ), 8u);
 
-    // 5. Meanwhile a privileged Global\ registration can reclaim the LRU non-global
-    //    slot without clobbering existing Global\ entries.
+    // 5. A Global name still gets the last place. On a full table it is refused too:
+    //    it never takes a name away from a program that is using it.
     const u32 g2 = table.PickSlotForScope(global_scope);
     EXPECT_TRUE(g2 < 8u);
     if (g2 >= 8u)
         return;
-    EXPECT_FALSE(table.entries[g2].scope.is_global);
+    EXPECT_FALSE(table.entries[g2].valid);
     table.CommitSlot(g2, global_scope, kMutex, "KernelShared", TagPtr(999u));
+    EXPECT_EQ(table.PickSlotForScope(global_scope), 8u);
     EXPECT_EQ(table.FindSlotIndex(global_scope, kMutex, "SharedLock"), hit_g);
+    EXPECT_EQ(table.FindSlotIndex(domainA, kMutex, "SharedLock"), hit_a);
 }
 
 } // namespace

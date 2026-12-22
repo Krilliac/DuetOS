@@ -66,7 +66,7 @@ and the compositor flushes through damage rects.
 | [`menu.h`](../../kernel/drivers/video/menu.h) / `.cpp` | Context / start menu. |
 | [`dialog.h`](../../kernel/drivers/video/dialog.h) / `.cpp` | Modal dialogs — OK/Cancel, text input. |
 | [`modal_input.h`](../../kernel/drivers/video/modal_input.h) / `.cpp` | Captured-cursor gesture mode for window Move and Size. |
-| [`notify.h`](../../kernel/drivers/video/notify.h) / `.cpp` | Toast notifications with TTL (default 3 sec at 1 Hz compose). |
+| [`notify.h`](../../kernel/drivers/video/notify.h) / `.cpp` | Toast notifications with TTL (default 3 seconds). |
 | [`scrollbar.h`](../../kernel/drivers/video/scrollbar.h) / `.cpp` | Generic scroll bar widget. |
 | [`dnd.h`](../../kernel/drivers/video/dnd.h) / `.cpp` | Drag-and-drop with per-window drop targets and preview. |
 | [`magnifier.h`](../../kernel/drivers/video/magnifier.h) / `.cpp` | Zoom-and-pan accessibility overlay. |
@@ -238,10 +238,11 @@ the modal dialog and the cursor.
 
 There is no compositor thread. Whoever changes or paints the UI takes
 `CompositorLock()`: the input readers, `UiTickerTask` (1 Hz
-housekeeping), `WinTimerTickerTask` (every 50 ms, every 10 ms while an
-animation steps) and the `SYS_WIN_*` / `SYS_GDI_*` handlers on the
-calling thread. That lock protects the window registry, framebuffer,
-damage rect and glyph cache. See
+housekeeping), `WinTimerTickerTask` (at its next deadline, see
+[Periodic work](Compositor.md#periodic-work-elapsed-ticks-not-passes))
+and the `SYS_WIN_*` / `SYS_GDI_*` handlers on the calling thread. That
+lock protects the window registry, framebuffer, damage rect and glyph
+cache. See
 [Compositor, Threading & Locking Model](Compositor.md#threading--locking-model).
 
 ## Capability Gates

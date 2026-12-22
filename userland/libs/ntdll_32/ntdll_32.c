@@ -6,9 +6,12 @@
  * and unwinding live in ntdll_32_seh.c).
  */
 
+#include "../common/duet_nt_object_name.h"
+
 #ifndef DUETOS_NTDLL32_HOST_TEST
 #include "../common/duet32_syscall.h"
 #endif
+#include "../common/duet_handle_bands.h"
 
 typedef unsigned char BYTE;
 typedef unsigned short WORD;
@@ -893,23 +896,95 @@ __declspec(dllexport) NTSTATUS __stdcall NtWaitForSingleObject(HANDLE h, BOOLEAN
         nr = 54; /* SYS_THREAD_WAIT */
     else if (low > 0x500u && low < 0x540u)
         nr = 53; /* SYS_SEM_WAIT */
-    else if ((raw >> 12) != 0u && low >= 0x700u && low < 0x708u)
-        nr = 48; /* process: SYS_WAIT_MULTI */
-    else if ((raw >= 0x800u && raw < 0x808u) || raw >= 0xFFFFFFFEu)
-        nr = 48; /* thread of another process; current process / thread */
+    else if (duet_is_process_handle(raw) || duet_is_foreign_thread_handle(raw) || raw >= 0xFFFFFFFEu)
+        nr = 48; /* process, thread of another process, current process / thread: SYS_WAIT_MULTI */
     int rv = nr == 48 ? duet_syscall4(48, 1u, (ULONG)&h, 0u, ms) : duet_syscall2(nr, (ULONG)h, ms);
     if (rv < 0)
         return STATUS_INVALID_HANDLE;
     return (rv == 258) ? STATUS_TIMEOUT : STATUS_SUCCESS;
 }
 
+static int ntdll32_wstr_to_ascii_strict(const UNICODE_STRING32* us, char* dst, ULONG cap, ULONG* out_len)
+{
+    if (us == (const UNICODE_STRING32*)0 || dst == (char*)0 || cap == 0u)
+        return 0;
+    if ((us->Length & 1u) != 0u)
+        return 0;
+    const ULONG chars = (ULONG)us->Length / 2u;
+    if (chars == 0u)
+    {
+        dst[0] = '\0';
+        if (out_len)
+            *out_len = 0u;
+        return 1;
+    }
+    if (us->Buffer == (const WCHAR*)0 || chars >= cap)
+        return 0;
+    for (ULONG i = 0; i < chars; ++i)
+    {
+        const WCHAR c = us->Buffer[i];
+        if (c == 0u || c >= 0x7Fu)
+            return 0;
+        dst[i] = (char)c;
+    }
+    dst[chars] = '\0';
+    if (out_len)
+        *out_len = chars;
+    return 1;
+}
+
+/* Named create for the three NtCreate* calls below, in the table that kernel32
+ * uses. Returns 0 when there is no name, else 1 with the result in *status.
+ * kind: 0 mutex, 1 event, 3 semaphore with separate counts. */
+static int ntdll32_create_named(ULONG kind, const OBJECT_ATTRIBUTES32* oa, ULONG init, ULONG maximum, HANDLE* out,
+                                NTSTATUS* status)
+{
+    if (oa == (const OBJECT_ATTRIBUTES32*)0 || oa->ObjectName == (UNICODE_STRING32*)0 || oa->ObjectName->Length == 0u)
+        return 0;
+    char name[DUET_NT_OBJECT_NAME_CAP];
+    const UNICODE_STRING32* text = oa->ObjectName;
+    if (text->Buffer == (const WCHAR*)0 || (text->Length & 1u) != 0u)
+    {
+        *status = (NTSTATUS)0xC0000033; /* STATUS_OBJECT_NAME_INVALID */
+        return 1;
+    }
+    const ULONG refused = duet_nt_object_name(text->Buffer, text->Length / 2u, name);
+    if (refused != 0u)
+    {
+        *status = (NTSTATUS)refused;
+        return 1;
+    }
+    /* 0x100: bit 31 of the handle reports an object that was already there. No
+     * handle is 0x7FFFFFFF, so -1 stays the failure value. */
+    const int rv = duet_syscall6(185 /* SYS_NAMED_KOBJ_OPEN_OR_CREATE */, kind | 0x100u,
+                                 (ntdll32_uarg_t)(unsigned long)name, sizeof(name), init, 0u, maximum);
+    if (rv == -1 || rv == 0)
+    {
+        *status = (NTSTATUS)0xC0000022; /* STATUS_ACCESS_DENIED */
+        return 1;
+    }
+    const HANDLE handle = (HANDLE)((ULONG)rv & 0x7FFFFFFFu);
+    const int existed = ((ULONG)rv & 0x80000000u) != 0u;
+    if (existed && (oa->Attributes & 0x80u /* OBJ_OPENIF */) == 0u)
+    {
+        (void)NtClose(handle);
+        *status = (NTSTATUS)0xC0000035; /* STATUS_OBJECT_NAME_COLLISION */
+        return 1;
+    }
+    *out = handle;
+    *status = existed ? (NTSTATUS)0x40000000 /* STATUS_OBJECT_NAME_EXISTS */ : STATUS_SUCCESS;
+    return 1;
+}
+
 __declspec(dllexport) NTSTATUS __stdcall NtCreateEvent(HANDLE* out, ULONG access, OBJECT_ATTRIBUTES32* oa, ULONG type,
                                                        BOOLEAN initial)
 {
     (void)access;
-    (void)oa;
     if (out == (HANDLE*)0)
         return STATUS_INVALID_PARAMETER;
+    NTSTATUS status;
+    if (ntdll32_create_named(1u, oa, (type == 0 ? 1u : 0u) | (initial ? 2u : 0u), 0u, out, &status))
+        return status;
     int rv = duet_syscall2(30 /* SYS_EVENT_CREATE */, type == 0 ? 1u : 0u, initial ? 1u : 0u);
     if (rv < 0)
         return STATUS_NO_MEMORY;
@@ -941,9 +1016,11 @@ __declspec(dllexport) NTSTATUS __stdcall NtCreateMutant(HANDLE* out, ULONG acces
                                                         BOOLEAN initial_owner)
 {
     (void)access;
-    (void)oa;
     if (out == (HANDLE*)0)
         return STATUS_INVALID_PARAMETER;
+    NTSTATUS status;
+    if (ntdll32_create_named(0u, oa, initial_owner ? 1u : 0u, 0u, out, &status))
+        return status;
     int rv = duet_syscall1(25 /* SYS_MUTEX_CREATE */, initial_owner ? 1u : 0u);
     if (rv < 0)
         return STATUS_NO_MEMORY;
@@ -965,9 +1042,11 @@ __declspec(dllexport) NTSTATUS __stdcall NtCreateSemaphore(HANDLE* out, ULONG ac
                                                            LONG initial, LONG max_cnt)
 {
     (void)access;
-    (void)oa;
     if (out == (HANDLE*)0 || max_cnt <= 0 || initial < 0 || initial > max_cnt)
         return STATUS_INVALID_PARAMETER;
+    NTSTATUS status;
+    if (ntdll32_create_named(3u, oa, (ULONG)initial, (ULONG)max_cnt, out, &status))
+        return status;
     int rv = duet_syscall2(51 /* SYS_SEM_CREATE */, (ULONG)initial, (ULONG)max_cnt);
     if (rv < 0)
         return STATUS_NO_MEMORY;
@@ -1002,35 +1081,6 @@ __declspec(dllexport) NTSTATUS __stdcall NtDuplicateObject(HANDLE src_proc, HAND
         return STATUS_SUCCESS;
     }
     return STATUS_NOT_IMPLEMENTED;
-}
-
-static int ntdll32_wstr_to_ascii_strict(const UNICODE_STRING32* us, char* dst, ULONG cap, ULONG* out_len)
-{
-    if (us == (const UNICODE_STRING32*)0 || dst == (char*)0 || cap == 0u)
-        return 0;
-    if ((us->Length & 1u) != 0u)
-        return 0;
-    const ULONG chars = (ULONG)us->Length / 2u;
-    if (chars == 0u)
-    {
-        dst[0] = '\0';
-        if (out_len)
-            *out_len = 0u;
-        return 1;
-    }
-    if (us->Buffer == (const WCHAR*)0 || chars >= cap)
-        return 0;
-    for (ULONG i = 0; i < chars; ++i)
-    {
-        const WCHAR c = us->Buffer[i];
-        if (c == 0u || c >= 0x7Fu)
-            return 0;
-        dst[i] = (char)c;
-    }
-    dst[chars] = '\0';
-    if (out_len)
-        *out_len = chars;
-    return 1;
 }
 
 static int ntdll32_prefix_eq_ci(const char* s, const char* prefix, ULONG plen)

@@ -37,6 +37,17 @@
  *     blocked readers (EOF -> 0).
  *   - When `read_refs == 0 && write_refs == 0 && pins == 0`, the ring buffer
  *     is freed outside the lock and the slot returns to the pool.
+ *   - A named pipe also has a listener hold (`PipeListen`), owned by the name
+ *     registry. It keeps the slot but is no reader and no writer. Until the
+ *     first client connects, the server's end behaves as if the other side
+ *     were there; after the client has gone it sees end of file or a broken
+ *     pipe, until `PipeDisconnect`.
+ *   - A named pipe has one client at a time. `PipeConnect` gives the client a
+ *     token for its session instead of the bare slot number. `PipeDisconnect`
+ *     ends the session: the references move to `stale_refs`, which keep the
+ *     slot but are no reader and no writer, and every call with the old token
+ *     sees end of file or a broken pipe. So a client that keeps its handle can
+ *     neither wait for ever nor touch the next session.
  *
  * Wakeups:
  *   Every transfer wakes one waiter per direction whose predicate the ring now
@@ -58,11 +69,27 @@ namespace duetos::ipc
 {
 
 inline constexpr u32 kPipeBufBytes = 4096;
-inline constexpr u32 kPipePoolCap = 16;
-// Per-process ceiling and kernel reserve so no single untrusted process can
-// exhaust all 16 pipe-pool slots (which also back loopback stream sockets).
-inline constexpr u32 kPipePoolPerOwnerCap = 8;
-inline constexpr u32 kPipePoolKernelReserve = 2;
+inline constexpr u32 kPipePoolCap = 256;
+// The token of a named-pipe client: this bit | session << 8 | slot. Every call
+// below that takes an `idx` takes a slot number or such a token.
+inline constexpr u32 kPipeClientBit = 0x80000000u;
+inline constexpr u32 kPipeSessionMax = 0x7FFFFFu;
+static_assert((kPipeClientBit | (kPipeSessionMax * kPipePoolCap) | (kPipePoolCap - 1)) == ~0U);
+
+/// The pool slot behind a slot number or a client token.
+constexpr u32 PipeSlotOf(u32 idx)
+{
+    return (idx & kPipeClientBit) != 0 ? idx % kPipePoolCap : idx;
+}
+// Ceilings per process and per spawn tree (resource domain), so that neither a
+// program nor a program with its children can use up the slots, which also back
+// the loopback stream sockets (two per connection). The ring of a live pipe is
+// heap memory: at most 256 KiB for one tree.
+inline constexpr u32 kPipePoolPerOwnerCap = 32;
+inline constexpr u32 kPipePoolPerDomainCap = 64;
+inline constexpr u32 kPipePoolKernelReserve = 8;
+static_assert(kPipePoolPerOwnerCap <= kPipePoolPerDomainCap &&
+              kPipePoolPerDomainCap * 2 <= kPipePoolCap - kPipePoolKernelReserve);
 
 // Canonical negative error codes returned by pipe pool I/O operations.
 // These match the POSIX/Linux negative-errno encoding consumed directly
@@ -73,16 +100,25 @@ inline constexpr i64 kPipeErrFault = -14;      // -EFAULT (user copy fault)
 inline constexpr i64 kPipeErrInvalid = -22;    // -EINVAL (e.g. splice/tee self-pipe)
 inline constexpr i64 kPipeErrBrokenPipe = -32; // -EPIPE (every reader closed)
 
+/// Who a pipe is charged to: the process and its resource domain (spawn tree).
+/// process == 0 is the kernel; domain_generation == 0 means no domain.
+struct PipeOwner
+{
+    u64 process = 0;
+    u32 domain_slot = 0;
+    u64 domain_generation = 0;
+};
+
 /// Claim a fresh pipe pool slot. Initialises both refcounts to 1 (one for
 /// the read end, one for the write end) so callers can hand each end off
 /// without further refcount bumps. Returns the pool index (>= 0) on success,
-/// -1 on pool exhaustion, per-owner quota exhaustion, or OOM.
+/// -1 on pool exhaustion, a full process or spawn-tree quota, or OOM.
 ///
-/// In kernel builds, `PipeAlloc()` attributes the slot to `CurrentProcess()`
-/// (0 for kernel tasks); `PipeAllocForOwner(owner_id)` allows explicit owner
-/// attribution (owner_id == 0 is kernel/unscoped and may use reserved slots).
+/// In kernel builds, `PipeAlloc()` charges `CurrentProcess()` and its resource
+/// domain (nobody for kernel tasks, which may use the reserved slots);
+/// `PipeAllocForOwner` names the owner.
 i32 PipeAlloc();
-i32 PipeAllocForOwner(u64 owner_id);
+i32 PipeAllocForOwner(const PipeOwner& owner);
 
 /// User-buffer read / write. Pin live pool entries across cancellable waits
 /// and user copies; pool teardown is deferred until pins drain.
@@ -119,6 +155,42 @@ void PipeReleaseWrite(u32 idx);
 [[nodiscard]] bool PipeRetainRead(u32 idx);
 [[nodiscard]] bool PipeRetainWrite(u32 idx);
 
+/// Named pipes. `PipeListen` turns the client-side reference that PipeAlloc made
+/// into the listener hold; `PipeUnlisten` gives the hold back. `PipeConnect`
+/// starts a session with one reference for the client, held by the token in
+/// `*client_idx`; it is Busy from then until `PipeDisconnect`, also when the
+/// client has gone, because the ring still belongs to it. `PipeDisconnect` ends
+/// the session, throws away what is in the ring and waits for a client again.
+enum class PipeConnectResult : u8
+{
+    Connected,
+    Busy,
+    NoServer,
+};
+void PipeListen(u32 idx, bool server_is_writer);
+void PipeUnlisten(u32 idx);
+[[nodiscard]] PipeConnectResult PipeConnect(u32 idx, u32* client_idx);
+[[nodiscard]] bool PipeHasClient(u32 idx);
+void PipeDisconnect(u32 idx);
+
+/// Wait until everything that is in the ring now has been read. Returns 0,
+/// `kPipeErrBrokenPipe` when the readers left some of it (or the pipe was
+/// disconnected), or `kPipeErrInterrupted`. A named pipe without a client yet
+/// waits for one.
+i64 PipeFlush(u32 idx);
+
+/// What one end of a pipe sees at this moment.
+struct PipeEndState
+{
+    u32 available;   // bytes in the ring
+    u32 copied;      // bytes put into the caller's buffer
+    bool other_gone; // no writer (seen from the read end) or no reader is left
+};
+
+/// Look at a pipe without taking anything out: up to `cap` bytes from the front
+/// of the ring go to the kernel buffer `dst` (null with cap 0). Never waits.
+[[nodiscard]] bool PipePeek(u32 idx, bool write_end, u8* dst, u32 cap, PipeEndState* out);
+
 /// Non-blocking readiness probes: an advisory snapshot for poll/select/epoll.
 /// Never gate a blocking transfer on them; use the `PipeTry*` calls instead.
 ///   PipeReadReady: true iff the slot is live and either has buffered bytes
@@ -127,6 +199,18 @@ void PipeReleaseWrite(u32 idx);
 ///                   or every reader has closed (write fails immediately with EPIPE).
 bool PipeReadReady(u32 idx);
 bool PipeWriteReady(u32 idx);
+
+/// Change tokens for edge-triggered polling. `*readable` differs from an
+/// earlier sample if since then bytes arrived, a read left bytes behind or the
+/// last writer closed; `*writable` if a transfer left free space or the last
+/// reader closed. Both change when a named pipe's server disconnects or goes
+/// away. 0 for an invalid index.
+void PipePollTokens(u32 idx, u64* readable, u64* writable);
+
+/// True once every write end is closed (a read returns EOF after the queued
+/// bytes), for a named-pipe client whose session has ended, and for a slot
+/// that is not live. False on a named pipe that no client has opened yet.
+bool PipeWritersGone(u32 idx);
 
 /// Pipe-to-pipe byte movement inside kernel ring buffers (no user copy).
 ///   PipeSpliceFromPipe: single-iteration consume (moves <= min(len, src_avail, dst_free)).
@@ -152,6 +236,9 @@ void PipePoolHostSetAllocFail(bool fail_alloc);
 u32 PipePoolHostLiveCount();
 /// Tasks currently parked on slot `idx`'s read (readers == true) or write queue.
 u32 PipePoolHostWaiterCount(u32 idx, bool readers);
+u32 PipePoolHostFlushWaiterCount(u32 idx);
+/// Pretend that `session` clients have been here, to reach the counter's end.
+void PipePoolHostSetSession(u32 idx, u32 session);
 #endif
 
 } // namespace duetos::ipc

@@ -280,6 +280,7 @@ __declspec(dllexport) void __std_type_info_destroy_list(void* root)
  * NEW exception thrown from inside a catch body.
  * ------------------------------------------------------------------ */
 
+#include "../common/duet_process_exit.h"
 #include "../common/pe_unwind_bounds.h"
 #include "cxx_catch_object.h"
 #include "cxx_rethrow.h"
@@ -668,8 +669,7 @@ static u64_ cxx_current_tid(void)
  * throw from its body re-select the same catch forever. */
 static SEH_NORETURN void cxx_eh_fatal(void)
 {
-    __asm__ volatile("int $0x80" : : "a"((long long)0), "D"((long long)3) : "memory");
-    DUET_USER_TRAP_UNREACHABLE();
+    duet_process_fatal_exit(3);
 }
 
 /* SYS_WIN32_EXT_OP (240) op 9, ThreadAlive: 1 while `tid` is a live
@@ -1369,14 +1369,12 @@ SEH_NORETURN void __attribute__((ms_abi)) _CxxThrowExceptionImpl(void* object, c
 
 __declspec(dllexport) SEH_NORETURN void _purecall(void)
 {
-    __asm__ volatile("int $0x80" : : "a"((long long)0), "D"((long long)3));
-    DUET_USER_TRAP_UNREACHABLE();
+    duet_process_fatal_exit(3);
 }
 
 __declspec(dllexport) SEH_NORETURN void __std_terminate(void)
 {
-    __asm__ volatile("int $0x80" : : "a"((long long)0), "D"((long long)3));
-    DUET_USER_TRAP_UNREACHABLE();
+    duet_process_fatal_exit(3);
 }
 
 __declspec(dllexport) void __std_exception_copy(void* from, void* to)
@@ -1417,8 +1415,7 @@ __declspec(dllexport) SEH_NORETURN void __CxxUnwind(void* target_frame, void* ta
     (void)target_ip;
     (void)exc_record;
     (void)return_value;
-    __asm__ volatile("int $0x80" : : "a"((long long)0), "D"((long long)3));
-    DUET_USER_TRAP_UNREACHABLE();
+    duet_process_fatal_exit(3);
 }
 
 /* ------------------------------------------------------------------
@@ -1463,24 +1460,21 @@ __declspec(dllexport) void __security_check_cookie(unsigned long long cookie)
      * `__report_gsfailure` is noreturn). */
     if (cookie != __security_cookie)
     {
-        __asm__ volatile("int $0x80" : : "a"((long long)0), "D"((long long)3));
-        DUET_USER_TRAP_UNREACHABLE();
+        duet_process_fatal_exit(3);
     }
 }
 
 __declspec(dllexport) SEH_NORETURN void __report_gsfailure(unsigned long long cookie)
 {
     (void)cookie;
-    __asm__ volatile("int $0x80" : : "a"((long long)0), "D"((long long)3));
-    DUET_USER_TRAP_UNREACHABLE();
+    duet_process_fatal_exit(3);
 }
 
 /* MSVC also emits __report_rangefailure for /GS-related range
  * checks (e.g. variable-length array bounds). Treat as fatal. */
 __declspec(dllexport) SEH_NORETURN void __report_rangefailure(void)
 {
-    __asm__ volatile("int $0x80" : : "a"((long long)0), "D"((long long)3));
-    DUET_USER_TRAP_UNREACHABLE();
+    duet_process_fatal_exit(3);
 }
 
 /* ------------------------------------------------------------------

@@ -743,9 +743,9 @@ class AuthChannelBindingContract(unittest.TestCase):
         broker_h = (KERNEL_DIR / "security/broker.h").read_text(encoding="utf-8")
         self.assertIn("const char* origin;", broker_h[broker_h.index("struct BrokerRequest"):])
         broker = (KERNEL_DIR / "security/broker.cpp").read_text(encoding="utf-8")
-        run = body(broker, "bool RunPrompt(const char* reason, const char* origin, char* out_pw, u32 cap)")
-        for path in ("RunPromptDeferred(reason, origin, out_pw, cap)", "DefaultPromptCli(reason, origin, out_pw, cap)",
-                     "DefaultPromptGui(reason, origin, out_pw, cap)"):
+        run = body(broker, "PromptResult RunPrompt(const char* reason, const char* origin, char* out_pw, u32 cap,")
+        for path in ("RunPromptDeferred(reason, origin, out_pw, cap)", "DefaultPromptCli(reason, origin, out_pw, cap, request_id)",
+                     "DefaultPromptGui(reason, origin, out_pw, cap, request_id)"):
             self.assertIn(path, run)
         self.assertIn("req.origin, pw, sizeof(pw))", body(broker, "BrokerOutcome BrokerRequestElevation("))
         self.assertIn("StrCopyBounded(g_deferred.origin, origin", broker)

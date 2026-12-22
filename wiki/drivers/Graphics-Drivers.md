@@ -4,14 +4,13 @@
 >
 > **Execution context:** Kernel — IRQ + process; pixel ops in compositor pass
 >
-> **Maturity:** virtio-gpu v0 scanout; Intel Render Command Streamer
-> ring bring-up wired (MI_NOOP submission proven, MI_STORE_DWORD_IMM
-> read-back verified on the boot self-test — concrete proof the
-> engine executes real opcodes, not just MI_NOOPs); AMD CP_RB0
-> register file programmed + read-back verified (firmware push is
-> the next gate); NVIDIA Turing+ diagnostic probe + GSP firmware
-> probe wired (PFIFO submission is gated on the multi-month GSP
-> RPC slice); Vulkan ICD v1 (CPU-side lifecycle, command tape
+> **Maturity:** virtio-gpu v0 scanout; the Intel and AMD ring paths are
+> written but have never run on a real GPU. Intel bring-up verifies its
+> ring itself (store, batch, 2D fill) and keeps it only for a verified
+> fill; AMD has a boot self-test. Under QEMU both are skipped. Real Intel
+> or AMD graphics use the firmware framebuffer with CPU drawing; NVIDIA
+> Turing+ diagnostic probe + GSP firmware staging only (PFIFO submission
+> is gated on GSP boot); Vulkan ICD v1 (CPU-side lifecycle, command tape
 > replay, scanout-backed clears, CPU triangle rasterizer, AND
 > SPIR-V interpreter wired into `vkCmdDraw` via the shader hook).
 
@@ -69,10 +68,15 @@ primitives). See [Compositor and Window Manager](../subsystems/Compositor.md).
   framebuffer drawing into it. The probe's own
   reset does the same, so a re-probe can never leave `BringUp` or
   `SetupScanout` reporting a configuration the device forgot. A restart
-  also recovers a faulted controlq. A device that never completes its
+  also recovers a faulted controlq, and the driver asks for it itself: a
+  command may take 500 ms (50 ms while the kernel panics); past that, or on
+  a malformed reply, the queue is poisoned and `MarkControlqFaulted` marks
+  the `drivers/gpu` domain. The heartbeat restarts it within about 5 s and
+  parks it after 5 restarts in 60 s, after which `domain restart
+  drivers/gpu` is manual again. A device that never completes its
   reset fails the teardown (`Timeout`, domain stays Stopped) and keeps
-  every buffer it may still own. Intel / AMD / NVIDIA ring state stays
-  live across a restart (their Bringup is once per boot).
+  every buffer it may still own. A restart leaves Intel / AMD / NVIDIA
+  ring state as it is (their Bringup is once per boot).
 - **Restart serialisation (drivers/gpu domain lock).** One recursive,
   owner-tracked lock (`kernel/drivers/gpu/gpu_domain.{h,cpp}`, core in
   `gpu_domain_lock.h`) covers the whole domain. `GpuShutdown` and
@@ -113,8 +117,11 @@ primitives). See [Compositor and Window Manager](../subsystems/Compositor.md).
   function, but the driver state describes one. A probe of a second
   function while the bound one has a live or poisoned controlq resets
   only the new function and leaves the driver, its layout and the
-  display on the bound one; a function whose controlq never came up is
-  taken over. A re-probe of the bound function that finds no usable
+  display on the bound one; the probe reports it as `left_unused` and
+  `GpuInit` neither brings it up nor binds it (it used to, and a restart
+  painted the boot test pattern over the live desktop:
+  `virtio_gpu_second_function` host test). A function whose controlq never
+  came up is taken over. A re-probe of the bound function that finds no usable
   common_cfg resets nothing and changes nothing.
 - **Multi-head** — see [virtio-gpu multi-head](#virtio-gpu-multi-head).
 - Not the default smoke GPU: `tools/qemu/run.sh` boots QEMU's standard
@@ -128,8 +135,9 @@ the rectangle as the current scanout image. EDID parsing, CVT
 timing, and CEA-861 extension blocks are decoded; mode-set
 negotiation against a vendor-specific (Intel/AMD/NVIDIA) GPU driver
 is roadmap work, but **runtime resolution change** works on virtio-gpu
-(2026-06-08, F-029) and on Bochs VBE, QEMU's default VGA (2026-12) —
-see [Runtime modeset](#runtime-modeset-virtio-gpu-and-bochs-vbe-f-029).
+(2026-06-08, F-029), on Bochs VBE, QEMU's default VGA (2026-12), and on
+VMware SVGA II (2026-12) —
+see [Runtime modeset](#runtime-modeset-virtio-gpu-vmware-svga-ii-and-bochs-vbe-f-029).
 
 ### virtio-gpu multi-head
 
@@ -140,7 +148,7 @@ topology (`display_connector.cpp`, `modeset.h`) from the device:
   topology's capacity) gets one `Virtual` connector, registered once and
   kept across driver restarts. Head 0 adopts the connector `modeset.cpp`
   synthesises for a live scanout, so that display is never listed twice.
-- Hot-plug: the ui-ticker polls `events_read` every 50 ms slice (one MMIO
+- Hot-plug: the ui-ticker polls `events_read` in its 1 Hz pass (one MMIO
   read) and acks `VIRTIO_GPU_EVENT_DISPLAY` through `events_clear`. On an
   event, or after a driver restart, it re-reads `GET_DISPLAY_INFO`, diffs
   the enabled heads and calls `DisplayHandleHotplugEvent` for each change
@@ -163,7 +171,7 @@ topology (`display_connector.cpp`, `modeset.h`) from the device:
   `-device virtio-vga,max_outputs=2` and expects `heads=2 connected=1`
   (a headless QEMU enables one output; a live second head needs a QEMU UI).
 
-### Runtime modeset (virtio-gpu and Bochs VBE, F-029)
+### Runtime modeset (virtio-gpu, VMware SVGA II and Bochs VBE, F-029)
 
 **Boot default.** The ISO and installed disks boot at **1280x800x32**,
 falling back to 1280x720x32 and then 1024x768x32, on BIOS and UEFI
@@ -209,6 +217,9 @@ re-bind also fails, or either command times out (controlq faulted),
 the scanout is marked down: `ready = false`, the resource's UNREF is
 queued for the next setup, and the old backing stays allocated
 because the CPU framebuffer still maps it.
+
+**VMware SVGA II** (PCI `15AD:0405`): see
+[VMware SVGA II](#vmware-svga-ii) below.
 
 **Bochs VBE** (QEMU `-vga std`, PCI `1234:1111`;
 `kernel/drivers/gpu/modeset_bochs.h`). The mode is programmed through
@@ -399,14 +410,64 @@ and the panel falls back to the read-only info it always showed. See
 [Design Decisions](../reference/Design-Decisions.md) (F-029 entry and
 "Default video mode is set after `multiboot2`").
 
+## VMware SVGA II
+
+`kernel/drivers/gpu/svga2.{h,cpp}` drives PCI `15AD:0405`: the display of
+VMware Workstation / Fusion / ESXi, VirtualBox with the VMSVGA
+controller, and QEMU `-vga vmware`. Written from VMware's public SVGA
+Device Developer Kit.
+
+- **Takeover.** `GpuInit` negotiates `SVGA_ID_2`, maps the command FIFO
+  (BAR2) and programs the live framebuffer's own size, so nothing
+  resizes at boot. Every size and offset the device reports is checked
+  against its BARs. If the live framebuffer is not in this adapter's
+  memory or a check fails, the registers go back (a locked scanline
+  length included) and the firmware framebuffer stays in use. Safe mode and `nomodeset` skip it.
+- **Drawing.** The CPU draws into the linear framebuffer (BAR1). The
+  present hook queues one `SVGA_CMD_UPDATE` per dirty rectangle. The
+  driver keeps its own write position and validates the read position
+  the device publishes. A FIFO the host stops reading costs one bounded
+  wait; updates are then dropped until there is room, and the next one
+  covers the whole screen.
+- **Mode setting.** `DisplaySetMode` goes through `Svga2ApplyMode`,
+  limited by the device's maximum size and its video memory; a refused
+  mode puts the previous one back. If that fails too, a screen DPMS had
+  switched off stays off.
+- **DPMS.** Off clears `SVGA_REG_ENABLE`, which hands the screen to the
+  adapter's VGA half; that half's palette is set to black first, or it
+  would decode the desktop's pixels as VGA memory. On programs the mode
+  again and sends the whole screen. The next `Svga2Poll` then has the
+  compositor blit every pixel again: the VGA half owned the video memory
+  in between, and an idle desktop has no damage of its own. A driver
+  restart in between keeps that request. QEMU's adapter
+  answers the Bochs VBE ports too, for its VGA half, and
+  `display_power.cpp` drives both; the Bochs path asks for the same
+  repaint, so only the host test shows whether this one works.
+- **After a mode write** QEMU drops the updates it read before its first
+  refresh. The driver sends the whole screen once more when the host has
+  refreshed, from the next present or from `Svga2Poll` on the ui-ticker.
+- **Evidence.** Boot log: `[svga2] online mode=... first-update=done`
+  (the host consumed the first command). `gpu` in the shell prints the
+  mode, the updates queued and lost, and the bytes the host has not read
+  yet. A QEMU `screendump` reads video memory directly and does not
+  prove that updates arrive.
+- **Proofs.** `tests/host/test_svga2_display.cpp` runs the driver
+  against a device model, with and without the extended FIFO;
+  `tools/test/svga2-smoke.sh` runs the restart stress under
+  `-vga vmware`.
+- **Not verified:** VMware and VirtualBox themselves.
+- **GAP:** no hardware pointer (`SVGA_CMD_DEFINE_ALPHA_CURSOR`).
+  `cursor.cpp` has no backend hook and QEMU does not implement the
+  command, so the pointer is drawn in software.
+
 ## GPU Discovery
 
 `kernel/drivers/gpu/` walks the PCI device list at boot:
 
 - Identifies Intel iGPU (Gen9+ recognised), AMD Radeon (GFX9+
   recognised), NVIDIA (Turing+ recognised).
-- Maps BARs (deferred MMIO probe).
-- Records the device for future driver bringup.
+- Maps BAR0, reads vendor ID registers and, unless `nomodeset` or
+  `hw-safe=1` is set, attempts vendor bring-up.
 
 ## Discrete GPU driver scaffolds
 
@@ -415,18 +476,31 @@ Each tier-1 vendor now has a dedicated driver TU under
 
 - `intel_gpu.{h,cpp}` — Gen9..Gen13 register map and **live RCS
   bring-up** at MMIO 0x2000. `Bringup` allocates a 4 KiB DMA-
-  coherent ring in Zone::Dma32, programs
-  `RCS_CTL=0 → RCS_TAIL=0 → RCS_HEAD=0 → RCS_START=ring.phys →
+  coherent ring, maps it into the GGTT (no mapping: `Unsupported`, and
+  no ring register is written), programs
+  `RCS_CTL=0 → RCS_TAIL=0 → RCS_HEAD=0 → RCS_START=ring GGTT address →
   RCS_CTL=length|enable`, walks `RCS_TAIL` past 64 `MI_NOOP`
   instructions, then bounded-polls `RCS_HEAD` (100 ms wall-clock
   OR 1 Mi iterations, whichever first) until head catches tail.
-  On success the ring buffer is retained for the lifetime of the
-  boot and `[gpu/intel/rcs] ring online …` is emitted. On
+  When it does, `[gpu/intel/rcs] ring online …` is emitted. On
   timeout the ring is disabled (CTL←0), a `kGpuRingBringupFail`
-  probe fires with the last-seen `RCS_HEAD`, the buffer is freed,
+  probe fires with the last-seen `RCS_HEAD`, the buffer is freed
+  (quarantined if the engine does not confirm it is idle),
   and one `KLOG_WARN` summarises the failure.
+  A live ring is verified at once, still inside `Bringup` and so in
+  release builds too: a store, a batch, an offscreen 2D fill. The
+  compositor's fills are the ring's only user, so **the ring is kept
+  only if the fill was verified**. Otherwise, and when a later
+  submission times out, the ring is stopped and stays given up for the
+  boot: after a `drivers/gpu` restart `Bringup` returns `Unsupported`
+  before any register write. Every path that gives the ring up releases
+  render and GT forcewake, so the GT can enter RC6.
+  `RCS_HEAD` carries a wrap count in bits 31:21, so every comparison with
+  `RCS_TAIL` goes through `RingHeadReached`. The
+  `intel_ring_live` host test drives all of this against a fake GT;
+  no real Intel GPU has run it.
   **`IntelRcsStoreImmProbe`** then appends one `MI_STORE_DWORD_IMM`
-  packet (`opcode=0x20 << 23 | length=2`, address bits 31:0,
+  packet (`opcode=0x20 << 23 | GGTT bit 22 | length=2`, address bits 31:0,
   address bits 63:32, data) to the ring, bumps `RCS_TAIL` past
   it, polls `RCS_HEAD` again, and reads back the 32-bit value
   the engine was told to store into a DMA-coherent scratch
@@ -434,8 +508,9 @@ Each tier-1 vendor now has a dedicated driver TU under
   proof that the engine is executing the opcode stream — not
   merely advancing past `MI_NOOP`s, which a wedged engine could
   do without honouring real work.
-  `IntelRcsRingSelfTest` hooked to `DUETOS_BOOT_SELFTEST` emits a
-  structural sentinel — `[gpu/intel/rcs] selftest PASS (ring
+  `IntelRcsRingSelfTest`, hooked to `DUETOS_BOOT_SELFTEST`, submits
+  nothing: it reports what `Bringup` read back, as a structural
+  sentinel — `[gpu/intel/rcs] selftest PASS (ring
   online, MI_STORE_DWORD_IMM verified, scratch=0xC0DEFACE)`,
   `selftest FAIL …`, or `no Intel device — skipped` — that CI
   greps for. QEMU's emulated `-vga std` / `-vga virtio` boots
@@ -458,19 +533,21 @@ Each tier-1 vendor now has a dedicated driver TU under
   policy), and on `Bringup` allocates a 4 KiB DMA-coherent CP
   ring buffer (Zone::Dma32) + programs `mmCP_RB0_BASE` /
   `mmCP_RB0_BASE_HI` / `mmCP_RB0_CNTL` (encoded as
-  `log2(ring_dwords)-1` | `block-size` | `RPTR_WR_ENA`). Each
+  `log2(ring_dwords)-1` | `block-size`; the CP owns RPTR). Each
   register is read back; a readback mismatch fires
   `kGpuRingBringupFail` (carrying a packed which-register-
   mismatched bitmap as `value`), drops a `KLOG_WARN`, frees the
   buffer, and disables the ring. On success the ring buffer is
-  retained for the lifetime of the boot. On GFX9/GFX10, `Bringup`
-  streams PFP/CE/ME firmware when the required blobs are present and
-  keeps `CP_ME_CNTL` halted on a partial set. After a complete direct
+  retained for the lifetime of the boot. On GFX9, `Bringup`
+  streams PFP/CE/ME firmware when all the required blobs are present and
+  writes no CP or RLC register on a partial set. GFX10/GFX10.3 fetch their
+  CP images from memory (`CP_*_IC_BASE`), which is not implemented, so
+  their ring stays inert. After a complete direct
   upload, `AmdCpWriteDataProbe` emits a PM4 `PACKET3(WRITE_DATA)` cookie
   to a Zone::Dma32 scratch page, polls RPTR with a bounded timeout,
   and verifies the read-back. GFX11+ remains PSP-gated.
   `AmdCpRingSelfTest` hooked to `DUETOS_BOOT_SELFTEST` emits one of seven
-  exact sentinels (`kernel/drivers/gpu/amd_gpu.cpp:1078-1122`):
+  exact sentinels (`AmdCpRingSelfTest` in `kernel/drivers/gpu/amd_gpu.cpp`):
   `[gpu/amd/cp] no AMD device — skipped` (QEMU `-vga std` / `-vga virtio`
   boots), `[gpu/amd/cp] selftest PASS (safe-mode active; CP bringup skipped)`,
   `[gpu/amd/cp] selftest PASS (<family> safety-gated; read-only GOP fallback)`
@@ -485,8 +562,10 @@ Each tier-1 vendor now has a dedicated driver TU under
   SKU / stepping), `PMC_INTR_EN_0` / `PFIFO_INTR` /
   `PBUS_INTR_0` (engine + bus liveness), and `PFB_PRI_RD`
   (memory-subsystem decode), then walks the firmware-loader for
-  the three standard GSP blobs (`gsp_rm.bin` / `gsp_log.bin` /
-  `bootloader.bin` under the open-firmware path policy). Pure
+  the GSP blobs under the open-firmware path policy: the chip's own
+  `gsp_tu10x.bin` / `gsp_ga10x.bin` / `gsp_ad10x.bin` /
+  `gsp_gb20x.bin`, then `gsp_rm.bin` (the fallback), `gsp_log.bin` and
+  `bootloader.bin`. Pure
   observation — not a single register is written, because
   unlike Intel (no firmware needed for `MI_NOOP`) and AMD (a few
   configuration writes are safe without microcode) NVIDIA
@@ -494,8 +573,12 @@ Each tier-1 vendor now has a dedicated driver TU under
   write to a PFIFO / PGRAPH register is safe. `Bringup` stays
   scaffold/`Unsupported` for the same reason — the smallest
   meaningful bring-up step is the GSP firmware push + RPC
-  channel, and that is multi-month work whose RPC schema has no
-  public documentation. `gpu.cpp` calls `Bringup` after `Probe`
+  channel. The boot sequence and RPC schema are published in NVIDIA's
+  `open-gpu-kernel-modules` and nouveau's GSP-RM code. The firmware
+  container parser, WPR layout and message queues exist as software
+  models; FWSEC, Booter, the RISC-V kick, the sequencer and INIT_DONE
+  are not implemented, so GSP never boots (see
+  [GPU Implementation Notes](../reference/GPU-Implementation-Notes.md)). `gpu.cpp` calls `Bringup` after `Probe`
   when the BAR0 decode is live and safe mode is off (the same gate
   as Intel/AMD), so a real NVIDIA boot logs the firmware validation,
   the WPR layout against the probed VRAM/BAR1 and the RPC ring
@@ -519,9 +602,11 @@ Each driver exposes:
     without firmware — see the `intel_gpu` bullet above).
   * **AMD** programs `CP_RB0_BASE` / `_BASE_HI` / `_CNTL` and
     read-back-verifies the writes (see the `amd_gpu` bullet
-    above). The CP itself stays inert until microcode is pushed;
-    submission-style verification needs the MEC/PFP/ME firmware
-    loader, which is the next gate.
+    above). On GFX9 it then uploads PFP/CE/ME microcode, which
+    is implemented but unproven on silicon. Open: MEC firmware, the
+    GFX10 upload through memory (`CP_*_IC_BASE`), and the
+    PSP-gated GFX11/GFX12 (RX 7000 and 9000), which DuetOS leaves on the
+    firmware framebuffer.
   * **NVIDIA** validates the staged GSP firmware, lays out the WPR,
     allocates and frees the RPC rings, and returns `Unsupported`
     without writing a GPU register (`// STUB:` at its phase-4 stop):
@@ -544,8 +629,8 @@ array of 32-byte partition entries — that
 [`intel/igsc`](https://github.com/intel/igsc) consumes when
 pushing firmware updates to the GSC over MEI.
 
-DuetOS does not yet ship an MEI driver, so we cannot push an
-update. The parser is wired into `intel::Probe()` purely as a
+DuetOS's MEI driver (`kernel/drivers/mei/`) is a PCI scaffold with no
+HECI protocol, so we cannot push an update. The parser is wired into `intel::Probe()` purely as a
 diagnostic: if the operator drops a firmware image at
 `/lib/firmware/duetos/open/intel-gsc/gsc.bin` (preferred) or
 `/lib/firmware/intel-gsc/gsc.bin` (vendor namespace), the boot
@@ -566,7 +651,7 @@ firmware-format self-tests. Bad-marker, oversized
 `num_entries`, entry-array-overflow, single-bogus-span, and
 manufacturing-flag-detection cases are all asserted.
 
-When the MEI subsystem lands, this parser becomes the
+When the HECI protocol lands, this parser becomes the
 front-end of the GSC update path: per-partition manifest
 validation (CPD/SHA-256 hash chain) plugs in at the same call
 site, then the updater walks each partition payload over the
@@ -583,10 +668,10 @@ the HECI bus protocol (H2M/M2H handshake, version negotiation,
 per-client multiplexing).
 
 `intel::Probe()` also looks up `guc.bin` and `huc.bin` under the
-firmware loader's open-firmware path policy — every Gen9+ GPU
-needs both blobs to bring up the command rings. The lookups are
-advisory today (no ring submission) and feed the existing
-`fwtrace show` ring.
+firmware loader's open-firmware path policy. The driver submits on
+the bare render ring and needs no firmware for it. `guc.bin` and
+`huc.bin` are only looked up and logged (they feed the existing
+`fwtrace show` ring); GuC upload is not implemented.
 
 ## Compositor Primitives
 
@@ -598,9 +683,9 @@ The compositor exposes:
 - Window-chrome primitives (titlebar gradient, X-glyph close,
   taskbar gradient)
 
-These are the same primitives the DirectX v0 DLLs (`d3d9` / `d3d11` /
-`d3d12` / `dxgi`) call into when an MSVC PE goes
-`D3D11CreateDeviceAndSwapChain -> ClearRenderTargetView -> Present`.
+The DirectX DLLs (`d3d9` / `d3d11` / `d3d12` / `dxgi`) do not call
+these. They are userland DLLs that draw in user mode (or, for D3D11,
+through `SYS_VK_CALL`) and present with `SYS_GDI_BITBLT`.
 
 See [DirectX v0 Path](../subsystems/DirectX.md).
 
@@ -682,6 +767,14 @@ phase change) produces an empty diff — the blit and the
 virtio-gpu round-trip are both skipped, and the snapshot already
 mirrors the screen.
 
+The ui-ticker composes only when something changed, and lifting the
+pointer around its compose leaves a forced rect, so its own frames are
+rarely `clean`. To check the elision, `gfx recompose [N]` composes the
+unchanged desktop N times under one lock hold: all but the first should be
+`clean`. The default theme's live CPU / FPS / task readouts change while a
+slow (TCG) burst runs, so `tools/test/gfx-frames-clean-smoke.sh` boots
+`theme=classic`, which has none.
+
 The decision is **content-derived**, so it cannot freeze: a
 paint path can never "forget" to mark itself dirty, because a
 pixel that genuinely changed is found by the compare and one that
@@ -725,6 +818,18 @@ invalidate — doing so would ask for a forced blit + snapshot re-sync +
 backend upload of the cursor rect on every single compose and destroy
 the idle-frame elision.
 
+**The writer also presents its own pixels.** Between composes nothing
+else tells a present-hook backend about them, so on virtio-gpu and
+SVGA II the pointer used to move on the host screen only when something
+else on the desktop changed, and the security guard's prompt and the
+boot splash were not shown at all. `FramebufferPresentRect(x, y, w, h)`
+hands one live rectangle to the hook; it does nothing without a hook or
+during a compose. `cursor.cpp` calls it once the sprite is complete (one
+rectangle for a normal move, two for a jump, none from `CursorHide`),
+the guard after drawing its prompt; the splash calls
+`FramebufferPresent`. Tests: `test_cursor_present`,
+`test_direct_draw_present`.
+
 The list holds 8 rects between composes (overflow merges into the
 nearest existing rect), is drained by every `EndCompose`, and is
 cleared by `FramebufferTeardown` / `FramebufferDropComposeBuffers` —
@@ -736,11 +841,13 @@ a pending rect there names the old geometry.
 counters that the `gfx` shell command surfaces:
 
 - `frames_composed` / `frames_presented` — totals.
+- `ui_ticker_passes` — 1 Hz ui-ticker passes, composed or not; the sign
+  that the ticker still runs on a desktop where nothing changes.
 - `frames_clean` — present passes that skipped the flush because
   the compositor wrote nothing **or** the content-diff found the
-  recompose pixel-identical to the presented frame. On an idle
-  desktop this climbs ~once/second — the runtime signal that the
-  flicker-elision is working.
+  recompose pixel-identical to the presented frame. An idle desktop
+  need not climb it: the ui-ticker composes only on a change (see
+  "Content-diff frame elision").
 - `frames_full` / `frames_partial` — split by ≥95% surface
   coverage. Heavy chrome frames (full window redraw) land in
   "full"; cursor / clock / hover frames in "partial". The split
@@ -787,7 +894,7 @@ the per-pixel inner loops, so the per-frame cost is constant.
 `Query()` that bundles framebuffer geometry, owning GPU
 identification (vendor / family / tier / arch / BAR0), and
 present-backend classification (`direct` / `virtio-gpu` /
-`none`) into one struct. Used by the `gfx` shell command and
+`svga2` / `none`) into one struct. Used by the `gfx` shell command and
 by the Vulkan ICD's `vkGetPhysicalDeviceProperties` /
 `vkGetPhysicalDeviceMemoryProperties` queries (it's the
 source of truth for vendorID, deviceName, framebuffer-sized
@@ -861,8 +968,9 @@ Implemented:
   `vkCmdResetEvent`, `vkCmdWaitEvents`, `vkCmdBeginQuery`,
   `vkCmdEndQuery`, `vkCmdResetQueryPool`,
   `vkCmdWriteTimestamp`, `vkCmdBindDescriptorSets`. Each
-  opcode is appended to the command buffer's tape (32 ops
-  max). `vkResetCommandPool` resets every cb in the pool back
+  opcode is appended to the command buffer's tape, which starts
+  at 32 ops and grows to 1024; past that, recording returns
+  `ErrorOutOfHostMemory`. `vkResetCommandPool` resets every cb in the pool back
   to Initial.
 - `vkQueueSubmit` walks the tape:
   * `vkCmdClearColorImage` and `vkCmdBeginRenderPass` clears
@@ -931,8 +1039,10 @@ Implemented:
   reads it back.  Small fixed-size table (16 most recent).
 - Format introspection: `vkGetPhysicalDeviceFormatProperties` /
   `vkGetPhysicalDeviceImageFormatProperties` (recognise
-  `VK_FORMAT_B8G8R8A8_UNORM` only; everything else reports
-  zero features / `ErrorFormatNotSupported`).
+  `B8G8R8A8_UNORM`, `R8G8B8A8_UNORM`, `R8_UNORM`, `R8G8_UNORM`,
+  `R16_UNORM`, `R32G32B32A32_SFLOAT`, `R8G8B8_UNORM`,
+  `B8G8R8_UNORM`, `R8G8B8A8_SRGB` and `R5G6B5_UNORM_PACK16`; anything
+  else reports zero features / `ErrorFormatNotSupported`).
 - Push descriptors: `vkCmdPushDescriptorSetKHR` records each
   write as a tape op for stats.
 - Secondary command buffers: `VkAllocateCommandBuffers2`
@@ -998,8 +1108,9 @@ Suspend / Off) plus a single-hook integration seam that drivers
 register against.
 
 `kernel/drivers/gpu/display_power.{h,cpp}` is the canonical hook
-implementation that drives the two emulated backends DuetOS ships
-today:
+implementation that drives the emulated backends DuetOS ships
+today (the third, VMware SVGA II, is described
+[above](#vmware-svga-ii)):
 
 - **Bochs VBE** — `VbeSetEnabled(bool)` toggles the `ENABLE.ENABLED`
   bit via the legacy port pair (0x1CE / 0x1CF). Other ENABLE flags
@@ -1065,9 +1176,14 @@ and the boot `[gpu-domain-selftest]` DPMS leg on the live scanout.
 
 ## Themes
 
-`kernel/drivers/video/theme.cpp` is a flat token table the window
-registry, taskbar, console, and cursor backing all sample on every
-recompose. Four themes ship:
+`kernel/drivers/video/theme.cpp` is a flat token table. Painters that
+call `ThemeCurrent()` while drawing follow a theme switch by themselves;
+the window registry, taskbar, menus, buttons, console, and cursor backing
+keep their own copy of the colours, which only `ThemeApplyToAll()`
+refreshes (see [Compositor > Themes](../subsystems/Compositor.md#themes)).
+Twelve themes ship (`ThemeId` in `theme.h`): Classic, Slate10, Amber,
+Duet, DuetLight, DuetBlue, DuetViolet, DuetGreen, DuetClassic,
+HighContrast, DuetAero and DuetAeroLight. The four oldest:
 
 - **Classic** — teal / slate-blue (the original)
 - **Slate10** — Win10 x Unreal Slate hybrid
@@ -1089,26 +1205,25 @@ recompose. Four themes ship:
   present (serial output is unaffected); the lock is hand-rolled and
   invisible to lockdep; a `domain restart drivers/gpu` issued before
   the boot's own `GpuInit` uses up that init (GpuInit is once per
-  start). Each `GpuInit` also re-maps BAR0 from the MMIO bump arena,
-  which never reclaims virtual ranges.
-- **Intel RCS executes `MI_NOOP` + `MI_STORE_DWORD_IMM`.** The
-  Render Command Streamer ring is programmed, alive (head catches
-  tail after a 64-NOOP batch), AND verified to actually execute
-  by the boot self-test's `MI_STORE_DWORD_IMM` probe (writes a
-  cookie value into a DMA-coherent scratch dword and reads it
-  back). Real workloads still need `MI_BATCH_BUFFER_START` + a
-  populated GTT, plus GuC/HuC firmware push (the firmware files
-  are located via `intel::Probe` but never uploaded — there is no
-  MEI driver to deliver them). On QEMU's emulated `-vga std` /
-  `-vga virtio` the Intel RCS path is correctly inert: those
-  devices report vendor IDs 0x1234 / 0x1AF4 and the
-  `IntelRcsRingSelfTest` emits the structural "no Intel device
-  — skipped" sentinel.
+  start).
+- **Intel ring paths are unproven.** The render ring, the
+  `MI_STORE_DWORD_IMM` probe, forcewake, GGTT, batch dispatch and the
+  blitter colour fill are in tree but have never run on a real GPU.
+  Under QEMU `-vga std` / `-vga virtio` (vendor IDs 0x1234 / 0x1AF4)
+  `IntelRcsRingSelfTest` prints "no Intel device — skipped". Ring, store
+  target and batch are GGTT addresses, and `Bringup` runs the three
+  probes in every build; the `intel_ring_live` host test covers them
+  against a fake GT. The fill is queued on the render ring, which a real
+  part may refuse; the ring is then stopped and fills stay on the CPU.
+  Open: real-hardware proof, copy blits, GDI wiring and display modeset.
+  GuC/HuC upload is not implemented (the files are only looked up).
 - **AMD CP execution is firmware-gated and real-hardware-only.** GFX9+
   hardware has `mmCP_RB0_BASE` / `_BASE_HI` / `_CNTL` programmed and
-  read-back verified. For GFX9/GFX10, `amd::Bringup` streams the
-  required PFP/CE/ME images through the UCODE_DATA registers and keeps
-  `CP_ME_CNTL` halted if any required image is missing. A complete
+  read-back checked by the driver (never run on a real GPU). For GFX9,
+  `amd::Bringup` streams the
+  required PFP/CE/ME images through the UCODE_DATA registers, and
+  writes nothing if any required image is missing. GFX10 needs the
+  `CP_*_IC_BASE` memory path and is refused. A complete
   direct upload enables the PM4 `WRITE_DATA` cookie probe, which polls
   RPTR and reads the cookie back from Zone::Dma32 scratch. GFX11+
   remains PSP-gated; QEMU has no AMD model, so the proof is not
@@ -1116,13 +1231,17 @@ recompose. Four themes ship:
 - **NVIDIA Turing+ is observation-only.** The driver now reads
   a wider diagnostic register set (PMC_BOOT_0 / _42 / _8 +
   PMC_INTR_EN_0 + PFIFO_INTR + PBUS_INTR_0 + PFB_PRI_RD) and
-  probes the firmware loader for `gsp_rm.bin` / `gsp_log.bin` /
-  `bootloader.bin`, but writes nothing — every PFIFO-side effect
-  on Turing+ goes through the GSP RPC ring and there is no
-  smaller intermediate gate to land first. GSP firmware push +
-  RPC channel is a multi-month effort whose schema has no public
-  documentation (the only reference is reverse-engineering work
-  in the `nouveau` driver), so it stays the next gate.
+  probes the firmware loader for the per-chip GSP blob, then
+  `gsp_rm.bin` / `gsp_log.bin` / `bootloader.bin`, but writes nothing —
+  every PFIFO-side effect on Turing+ goes through the GSP RPC ring and
+  there is no smaller intermediate gate to land first. GSP firmware
+  push + RPC channel stays the next gate. The boot sequence and RPC
+  schema are published in NVIDIA's `open-gpu-kernel-modules` and
+  nouveau's GSP-RM code. The firmware container parser, WPR layout and
+  message queues exist as software models; FWSEC, Booter, the RISC-V
+  kick, the sequencer and INIT_DONE are not implemented, so GSP never
+  boots (see
+  [GPU Implementation Notes](../reference/GPU-Implementation-Notes.md)).
 - **No GPU command queue exposed to userland.** Submission is
   kernel-side direct register writes (virtio-gpu's tiny command
   set; Intel's NOOP submitter). The Vulkan ICD is still CPU-only

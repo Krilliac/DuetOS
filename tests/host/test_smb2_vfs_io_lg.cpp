@@ -7,6 +7,9 @@
 //        a VFS call on another mount cannot overwrite a reply that is still being
 //        parsed, and a second call on the same mount waits for the first.
 //   BS27 Smb2ListDirStream keeps paging past 64 QUERY_DIRECTORY responses.
+//   d-rofs A server that never ends a listing cannot hold the mount ("." for
+//        ever, one new name per nearly-timed-out reply); an unregister stops a
+//        running listing after the RPC in flight; the directory is closed.
 //   Mount handles carry a generation: a handle kept past Smb2UnregisterMount
 //   (an open fd's VfsNode) never reaches a later mount that reuses the slot.
 
@@ -52,6 +55,19 @@ void PutLe64(u8* p, u64 v)
     for (u32 i = 0; i < 8u; ++i)
     {
         p[i] = static_cast<u8>((v >> (8u * i)) & 0xFFu);
+    }
+}
+
+// The transport's clock is new with the listing time limit; the RED build has none.
+template <typename Transport> void SetClock(Transport& t, u64 (*fn)(void*))
+{
+    if constexpr (requires { t.monotonic_ticks; })
+    {
+        t.monotonic_ticks = fn;
+    }
+    else
+    {
+        (void)fn;
     }
 }
 
@@ -269,6 +285,161 @@ void TestListDirPagesPast64()
     EXPECT_EQ(rc, static_cast<i32>(kPages));
     EXPECT_EQ(seen, kPages);
     EXPECT_TRUE(Smb2UnregisterMount(mh));
+}
+
+// ---------------------------------------------------------------------------
+// d-rofs: a listing always ends.
+// ---------------------------------------------------------------------------
+
+// Answers each CREATE / QUERY_DIRECTORY / CLOSE as it is sent; the directory
+// never ends.
+struct EndlessDirServer
+{
+    CannedTransport ct;
+    bool only_dots = false;
+    u32 end_after = 0u;       // NO_MORE_FILES at this query (0 = never)
+    u64 ticks_per_reply = 0u; // clock advance per QUERY_DIRECTORY reply
+    u64 now = 1000u;
+    u32 park_on_query = 0u; // 1-based query that waits for `released` (0 = never)
+    std::atomic<bool> parked{false};
+    std::atomic<bool> released{false};
+    u32 queries = 0u;
+    u32 closes = 0u;
+
+    static i64 Write(void* ctx, const u8* buf, u32 len)
+    {
+        auto* self = static_cast<EndlessDirServer*>(ctx);
+        const u8* h = (len >= 4u && buf[0] == 0u) ? buf + 4u : buf; // skip the NetBIOS length
+        if (static_cast<usize>(buf + len - h) < kSmb2HeaderBytes || h[0] != 0xFEu)
+        {
+            return static_cast<i64>(len);
+        }
+        const u16 command = static_cast<u16>(h[12] | (h[13] << 8u));
+        if (command == kCmdCreate)
+        {
+            self->ct.QueueCreate();
+        }
+        else if (command == kCmdClose)
+        {
+            ++self->closes;
+            self->ct.QueueClose();
+        }
+        else if (command == kCmdQueryDirectory)
+        {
+            self->Query();
+        }
+        return static_cast<i64>(len);
+    }
+
+    void Query()
+    {
+        ++queries;
+        now += ticks_per_reply;
+        if (queries == park_on_query)
+        {
+            parked = true;
+            while (!released)
+            {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        }
+        if (end_after != 0u && queries >= end_after)
+        {
+            ct.QueueError(kCmdQueryDirectory, kStatusNoMoreFiles);
+            return;
+        }
+        char name[16] = {};
+        std::snprintf(name, sizeof(name), "f%05u", queries);
+        ct.QueueDirPage(only_dots ? "." : name);
+    }
+
+    u32 Register(const char* name, const char* mount_point)
+    {
+        Smb2Client cli{};
+        Smb2Transport t{[](void* ctx, u8* buf, u32 len) -> i64
+                        {
+                            const Smb2Transport inner = static_cast<EndlessDirServer*>(ctx)->ct.Make();
+                            return inner.read(inner.ctx, buf, len);
+                        },
+                        &EndlessDirServer::Write, this};
+        SetClock(t, [](void* ctx) -> u64 { return static_cast<EndlessDirServer*>(ctx)->now; });
+        Smb2ClientInit(&cli, t);
+        cli.negotiated = true;
+        cli.authenticated = true;
+        cli.tree_connected = true;
+        cli.session_id = 1u;
+        cli.tree_id = 1u;
+        return Smb2RegisterMount(name, mount_point, "srv", "share", cli, false);
+    }
+};
+
+bool AcceptEntry(const Smb2DirEntry&, void*)
+{
+    return true;
+}
+
+void TestListDirWithoutProgressStops()
+{
+    Smb2ResetMounts();
+    auto srv = std::make_unique<EndlessDirServer>();
+    srv->only_dots = true;
+    srv->end_after = 2000u; // keeps the run on unfixed code short
+    const u32 mh = srv->Register("dots", "/smb/dots");
+    EXPECT_EQ(Smb2ListDirStream(mh, "/", &AcceptEntry, nullptr), -1);
+    std::printf("d-rofs smb2 endless dots: %u requests (want <= 16)\n", srv->queries);
+    EXPECT_TRUE(srv->queries <= 16u);
+    EXPECT_EQ(srv->closes, 1u);
+    EXPECT_TRUE(Smb2UnregisterMount(mh));
+}
+
+// One new name per reply, each just inside the 1000-tick receive timeout.
+void TestListDirHasAnOverallTimeLimit()
+{
+    Smb2ResetMounts();
+    auto srv = std::make_unique<EndlessDirServer>();
+    srv->ticks_per_reply = 999u;
+    srv->end_after = 2000u;
+    const u32 mh = srv->Register("slow", "/smb/slow");
+    EXPECT_EQ(Smb2ListDirStream(mh, "/", &AcceptEntry, nullptr), -1);
+    std::printf("d-rofs smb2 slow server: %u requests (want <= 16)\n", srv->queries);
+    EXPECT_TRUE(srv->queries <= 16u);
+    EXPECT_EQ(srv->closes, 1u);
+    EXPECT_TRUE(Smb2UnregisterMount(mh));
+}
+
+void TestUnregisterStopsARunningListing()
+{
+    Smb2ResetMounts();
+    auto srv = std::make_unique<EndlessDirServer>();
+    srv->park_on_query = 5u;
+    srv->end_after = 2000u;
+    const u32 mh = srv->Register("detach", "/smb/detach");
+    std::atomic<i32> rc{-2};
+    std::thread lister([&] { rc = Smb2ListDirStream(mh, "/", &AcceptEntry, nullptr); });
+    while (!srv->parked)
+    {
+        std::this_thread::yield();
+    }
+    std::atomic<bool> unregistered{false};
+    std::thread detacher([&] { unregistered = Smb2UnregisterMount(mh); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    srv->released = true;
+    detacher.join();
+    lister.join();
+    std::printf("d-rofs smb2 detach: unregistered=%d after %u requests, list rc=%d\n", unregistered.load() ? 1 : 0,
+                srv->queries, rc.load());
+    EXPECT_TRUE(unregistered.load());
+    EXPECT_EQ(rc.load(), -1);
+    EXPECT_EQ(srv->queries, 5u);
+    EXPECT_EQ(srv->closes, 1u);
+
+    // The slot is usable again.
+    auto next = std::make_unique<EndlessDirServer>();
+    next->end_after = 4u;
+    const u32 mh2 = next->Register("detach2", "/smb/detach2");
+    EXPECT_TRUE(mh2 != kSmb2InvalidHandle);
+    EXPECT_EQ(Smb2ListDirStream(mh2, "/", &AcceptEntry, nullptr), 3);
+    EXPECT_TRUE(Smb2UnregisterMount(mh2));
 }
 
 // ---------------------------------------------------------------------------
@@ -515,6 +686,9 @@ int main()
     TestWriteFailingFirstChunkStillFails();
     TestPartialReadReportsLandedBytes();
     TestListDirPagesPast64();
+    TestListDirWithoutProgressStops();
+    TestListDirHasAnOverallTimeLimit();
+    TestUnregisterStopsARunningListing();
     TestDifferentMountsDoNotShareWireBuffer();
     TestSameMountCallsAreSerialized();
     TestStaleHandleDoesNotReachReusedSlot();

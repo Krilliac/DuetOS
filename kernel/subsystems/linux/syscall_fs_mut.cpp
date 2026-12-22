@@ -18,6 +18,7 @@
 #include "subsystems/linux/cgroup_linux.h"
 #include "subsystems/linux/fs_modify_notify.h"
 #include "subsystems/linux/linux_file_mmap.h"
+#include "subsystems/linux/linux_mount_gate.h"
 #include "subsystems/linux/linux_stat_times.h"
 #include "subsystems/linux/syscall_internal.h"
 
@@ -63,12 +64,6 @@ static inline bool RequireFsWrite(core::Process* p)
     return true;
 }
 
-static inline bool LinuxFat32MountVisible(const core::Process* p)
-{
-    return p != nullptr && !core::ProcessHasCustomVfsRoot(p) && !fs::VfsHasGlobalRootOverride() &&
-           fs::VfsMountVisibleFromRoot(p->root, "/disk/0");
-}
-
 u64 MutPathLen(const char* s)
 {
     if (s == nullptr)
@@ -96,6 +91,9 @@ bool CopyMutPath(char (&dst)[256], const char* src)
     return src[i] == '\0';
 }
 
+// GAP: a read-only flag on a RamVol mount entry is ignored, here and in open:
+// the calls change the volume. No boot or shell path mounts RamVol read-only --
+// revisit when one does.
 bool ResolveRamVolForMutation(const core::Process* p, const char* canon, char (&out_abs)[256], bool* out_private_denied)
 {
     out_abs[0] = '\0';
@@ -202,9 +200,15 @@ void PublishFat32Event(const fs::fat32::Volume* v, const char* leaf, u32 mask, u
         fs::FsWatchVolume{static_cast<u32>(fs::VfsBackend::Fat32), Fat32VolumeIndexOf(v), cookie}, path, mask);
 }
 
-const fs::fat32::Volume* ResolveFat32ForMutation(const core::Process* p, const char* canon, char (&out_leaf)[256])
+// The FAT32 volume and leaf a mutation of `canon` applies to, or null with the
+// errno in *out_err. Volume 0 is the fallback only for a path outside every
+// mount (linux_mount_gate.h). A refusal here comes before any lookup of the
+// name; mkdir and truncate look it up first (RefusalAfterLookup).
+const fs::fat32::Volume* ResolveFat32ForMutation(const core::Process* p, const char* canon, char (&out_leaf)[256],
+                                                 i64* out_err)
 {
     out_leaf[0] = '\0';
+    *out_err = kENOENT;
     if (p == nullptr || canon == nullptr)
         return nullptr;
     fs::VfsBackendTarget mapped{};
@@ -215,15 +219,43 @@ const fs::fat32::Volume* ResolveFat32ForMutation(const core::Process* p, const c
             const fs::fat32::Volume* v = fs::fat32::Fat32Volume(mapped.handle);
             if (v == nullptr)
                 return nullptr;
+            if (mapped.read_only)
+            {
+                *out_err = kEROFS;
+                return nullptr;
+            }
             const char* leaf = (mapped.backend_path[0] == '/') ? (mapped.backend_path + 1) : mapped.backend_path;
             return CopyMutPath(out_leaf, leaf) ? v : nullptr;
+        }
+        if (const i64 uerr = LinuxUnroutedMutationError(mapped); uerr != 0)
+        {
+            *out_err = uerr;
+            return nullptr;
         }
         if (mapped.custom_root)
             return nullptr;
     }
-    if (!LinuxFat32MountVisible(p))
+    if (const i64 ferr = LinuxFat32FallbackError(p, canon); ferr != 0)
+    {
+        *out_err = ferr;
         return nullptr;
+    }
     return CopyMutPath(out_leaf, StripFatPrefix(canon)) ? fs::fat32::Fat32Volume(0) : nullptr;
+}
+
+// Linux looks the name up before it finds the mount read-only in truncate
+// (ENOENT) and mkdir (EEXIST). `err` is ResolveFat32ForMutation's refusal;
+// `missing` / `existing` is the errno for a name that is not / is there, 0 to
+// keep `err`.
+i64 RefusalAfterLookup(core::Process* p, const char* canon, i64 err, i64 missing, i64 existing)
+{
+    if (err != kEROFS && err != kEOPNOTSUPP)
+        return err;
+    u8 sbuf[144];
+    const i64 src = LinuxStatCanonicalPath(p, canon, true, sbuf);
+    if (src == 0)
+        return existing != 0 ? existing : err;
+    return (src == kENOENT && missing != 0) ? missing : err;
 }
 
 // truncate / ftruncate length gate, in Linux order: a negative length is
@@ -301,8 +333,11 @@ i64 UnlinkCanonical(core::Process* p, const char* canon)
     u32 duet_handle = 0;
     u32 duet_block_gen = 0;
     char duet_sub[256];
-    if (ResolveDuetFsForMutation(p, canon, &duet_handle, duet_sub, nullptr, &duet_block_gen))
+    bool duet_read_only = false;
+    if (ResolveDuetFsForMutation(p, canon, &duet_handle, duet_sub, &duet_read_only, &duet_block_gen))
     {
+        if (duet_read_only)
+            return kEROFS;
         if (::duetos::security::CanaryCheck(duet_sub, "unlink"))
             return kEACCES;
         if (::duetos::security::PersistenceCheck(duet_sub, "unlink"))
@@ -321,9 +356,10 @@ i64 UnlinkCanonical(core::Process* p, const char* canon)
     }
 
     char leaf[256];
-    const fs::fat32::Volume* v = ResolveFat32ForMutation(p, canon, leaf);
+    i64 resolve_err = 0;
+    const fs::fat32::Volume* v = ResolveFat32ForMutation(p, canon, leaf, &resolve_err);
     if (v == nullptr)
-        return kENOENT;
+        return resolve_err;
     if (fs::fat32::Fat32VolumeIsReadOnly(v))
         return kEROFS;
     if (::duetos::security::CanaryCheck(leaf, "unlink"))
@@ -331,7 +367,10 @@ i64 UnlinkCanonical(core::Process* p, const char* canon)
     if (::duetos::security::PersistenceCheck(leaf, "unlink"))
         return kEACCES;
     if (!fs::fat32::Fat32DeleteAtPath(v, leaf))
-        return kENOENT;
+    {
+        fs::fat32::DirEntry e{};
+        return (fs::fat32::Fat32LookupPath(v, leaf, &e) && (e.attributes & 0x10) != 0) ? kEISDIR : kENOENT;
+    }
     PublishFat32Event(v, leaf, fs::FsWatchMask::kDelete);
     return 0;
 }
@@ -400,9 +439,10 @@ i64 MkdirCanonical(core::Process* p, const char* canon, u64 mode)
     }
 
     char leaf[256];
-    const fs::fat32::Volume* v = ResolveFat32ForMutation(p, canon, leaf);
+    i64 resolve_err = 0;
+    const fs::fat32::Volume* v = ResolveFat32ForMutation(p, canon, leaf, &resolve_err);
     if (v == nullptr)
-        return kENOENT;
+        return RefusalAfterLookup(p, canon, resolve_err, 0, kEEXIST);
     if (fs::fat32::Fat32VolumeIsReadOnly(v))
         return kEROFS;
     if (::duetos::security::CanaryCheck(leaf, "mkdir"))
@@ -448,8 +488,11 @@ i64 RmdirCanonical(core::Process* p, const char* canon)
     u32 duet_handle = 0;
     u32 duet_block_gen = 0;
     char duet_sub[256];
-    if (ResolveDuetFsForMutation(p, canon, &duet_handle, duet_sub, nullptr, &duet_block_gen))
+    bool duet_read_only = false;
+    if (ResolveDuetFsForMutation(p, canon, &duet_handle, duet_sub, &duet_read_only, &duet_block_gen))
     {
+        if (duet_read_only)
+            return kEROFS;
         if (::duetos::security::CanaryCheck(duet_sub, "rmdir"))
             return kEACCES;
         const auto dev = fs::duetfs::DeviceForMountHandleForGeneration(duet_handle, duet_block_gen);
@@ -473,9 +516,10 @@ i64 RmdirCanonical(core::Process* p, const char* canon)
     }
 
     char leaf[256];
-    const fs::fat32::Volume* v = ResolveFat32ForMutation(p, canon, leaf);
+    i64 resolve_err = 0;
+    const fs::fat32::Volume* v = ResolveFat32ForMutation(p, canon, leaf, &resolve_err);
     if (v == nullptr)
-        return kENOENT;
+        return resolve_err;
     if (fs::fat32::Fat32VolumeIsReadOnly(v))
         return kEROFS;
     if (::duetos::security::CanaryCheck(leaf, "rmdir"))
@@ -532,8 +576,9 @@ i64 RenameCanonical(core::Process* p, const char* old_canon, const char* new_can
     const bool new_rv = ResolveRamVolForMutation(p, new_canon, new_rv_abs, &new_denied);
     if (old_rv || new_rv)
     {
-        if (!old_rv || !new_rv)
-            return kEINVAL; // cross-device rename
+        // /tmp and /run are two mounts on the one RamVol.
+        if (!old_rv || !new_rv || !LinuxPathsOnSameMount(p, old_canon, new_canon))
+            return kEXDEV;
         if (old_denied || new_denied)
             return kEACCES;
         if (::duetos::security::CanaryCheck(old_rv_abs, "rename-src"))
@@ -592,12 +637,18 @@ i64 RenameCanonical(core::Process* p, const char* old_canon, const char* new_can
     u32 new_duet_gen = 0;
     char old_duet_sub[256];
     char new_duet_sub[256];
-    const bool old_duet = ResolveDuetFsForMutation(p, old_canon, &old_duet_h, old_duet_sub, nullptr, &old_duet_gen);
-    const bool new_duet = ResolveDuetFsForMutation(p, new_canon, &new_duet_h, new_duet_sub, nullptr, &new_duet_gen);
+    bool old_duet_ro = false;
+    bool new_duet_ro = false;
+    const bool old_duet =
+        ResolveDuetFsForMutation(p, old_canon, &old_duet_h, old_duet_sub, &old_duet_ro, &old_duet_gen);
+    const bool new_duet =
+        ResolveDuetFsForMutation(p, new_canon, &new_duet_h, new_duet_sub, &new_duet_ro, &new_duet_gen);
     if (old_duet || new_duet)
     {
         if (!old_duet || !new_duet || old_duet_h != new_duet_h || old_duet_gen != new_duet_gen)
-            return kEINVAL;
+            return kEXDEV;
+        if (old_duet_ro || new_duet_ro)
+            return kEROFS;
         if (::duetos::security::CanaryCheck(old_duet_sub, "rename-src"))
             return kEACCES;
         if (::duetos::security::CanaryCheck(new_duet_sub, "rename-dst"))
@@ -644,12 +695,19 @@ i64 RenameCanonical(core::Process* p, const char* old_canon, const char* new_can
 
     char old_leaf[256];
     char new_leaf[256];
-    const fs::fat32::Volume* old_v = ResolveFat32ForMutation(p, old_canon, old_leaf);
-    const fs::fat32::Volume* new_v = ResolveFat32ForMutation(p, new_canon, new_leaf);
+    i64 old_err = 0;
+    i64 new_err = 0;
+    const fs::fat32::Volume* old_v = ResolveFat32ForMutation(p, old_canon, old_leaf, &old_err);
+    const fs::fat32::Volume* new_v = ResolveFat32ForMutation(p, new_canon, new_leaf, &new_err);
     if (old_v == nullptr || new_v == nullptr)
-        return kENOENT;
+    {
+        // Linux compares the mounts before it asks whether they are writable.
+        if (!LinuxPathsOnSameMount(p, old_canon, new_canon))
+            return kEXDEV;
+        return old_v == nullptr ? old_err : new_err;
+    }
     if (old_v != new_v)
-        return kEINVAL;
+        return kEXDEV;
     if (fs::fat32::Fat32VolumeIsReadOnly(old_v))
         return kEROFS;
     if (::duetos::security::CanaryCheck(old_leaf, "rename-src"))
@@ -896,7 +954,7 @@ bool ResolveModelessFatForMutation(const core::Process* p, const char* canon, co
         }
         return false;
     }
-    if (!LinuxFat32MountVisible(p))
+    if (LinuxFat32FallbackError(p, canon) != 0)
         return false;
     const fs::fat32::Volume* v0 = fs::fat32::Fat32Volume(0);
     if (!StatIsFat32Node(v0, 0, StripFatPrefix(canon), st))
@@ -936,17 +994,20 @@ bool ModelessFatFd(core::Process* p, const core::Process::LinuxFd& snap, bool* o
     return false;
 }
 
-// Ext4 and NTFS are read-only tiers through the Linux ABI (st_dev 6 and 7
-// from LinuxStatCanonicalPath). Like Linux's mnt_want_write, any chmod or
+// Ext4, NTFS and the network shares (no Linux write arm yet, see
+// linux_mount_gate.h) are read-only tiers through the Linux ABI (st_dev 6, 7,
+// 11 and 12 from LinuxStatCanonicalPath). Like Linux's mnt_want_write, any chmod or
 // chown on them answers EROFS (even for the same mode or unchanged owner).
 bool StatIsReadOnlyTier(const u8* st)
 {
     constexpr u64 kStatDevExt4 = 6;
     constexpr u64 kStatDevNtfs = 7;
+    constexpr u64 kStatDevSmb2 = 11;
+    constexpr u64 kStatDevNfs3 = 12;
     if (st == nullptr)
         return false;
     const u64 dev = StatU64At(st, 0);
-    return dev == kStatDevExt4 || dev == kStatDevNtfs;
+    return dev == kStatDevExt4 || dev == kStatDevNtfs || dev == kStatDevSmb2 || dev == kStatDevNfs3;
 }
 
 bool ReadOnlyTierFd(core::Process* p, const core::Process::LinuxFd& snap)
@@ -1590,7 +1651,8 @@ i64 DoTruncate(u64 user_path, u64 length)
     u32 duet_handle = 0;
     u32 duet_block_gen = 0;
     char duet_sub[256];
-    if (ResolveDuetFsForMutation(p, canon, &duet_handle, duet_sub, nullptr, &duet_block_gen))
+    bool duet_read_only = false;
+    if (ResolveDuetFsForMutation(p, canon, &duet_handle, duet_sub, &duet_read_only, &duet_block_gen))
     {
         if (::duetos::security::CanaryCheck(duet_sub, "truncate"))
             return kEACCES;
@@ -1605,6 +1667,8 @@ i64 DoTruncate(u64 user_path, u64 length)
             return kENOENT;
         if (probe.kind != fs::duetfs::kKindFile)
             return kEISDIR;
+        if (duet_read_only)
+            return kEROFS;
         const u32 tst = fs::duetfs::duetfs_truncate(&dev, probe.node_id, static_cast<u32>(length));
         if (tst != fs::duetfs::kStatusOk)
             return DuetFsTruncateErrno(tst);
@@ -1618,9 +1682,10 @@ i64 DoTruncate(u64 user_path, u64 length)
     }
 
     char leaf[256];
-    const fs::fat32::Volume* v = ResolveFat32ForMutation(p, canon, leaf);
+    i64 resolve_err = 0;
+    const fs::fat32::Volume* v = ResolveFat32ForMutation(p, canon, leaf, &resolve_err);
     if (v == nullptr)
-        return kENOENT;
+        return RefusalAfterLookup(p, canon, resolve_err, kENOENT, 0);
     if (fs::fat32::Fat32VolumeIsReadOnly(v))
         return kEROFS;
     if (::duetos::security::CanaryCheck(leaf, "truncate"))
@@ -2001,8 +2066,13 @@ i64 DoSymlinkat(u64 target, i64 newdirfd, u64 linkpath)
     u32 duet_handle = 0;
     u32 duet_block_gen = 0;
     char duet_sub[256];
-    if (ResolveDuetFsForMutation(p, link_canon, &duet_handle, duet_sub, nullptr, &duet_block_gen))
+    bool duet_read_only = false;
+    if (ResolveDuetFsForMutation(p, link_canon, &duet_handle, duet_sub, &duet_read_only, &duet_block_gen))
     {
+        if (const i64 rorc =
+                LinuxDuetFsReadOnlyCreateError(duet_handle, duet_sub, duet_read_only, true, duet_block_gen);
+            rorc != 0)
+            return rorc;
         if (::duetos::security::CanaryCheck(duet_sub, "symlink"))
             return kEACCES;
         if (::duetos::security::PersistenceCheck(duet_sub, "symlink"))

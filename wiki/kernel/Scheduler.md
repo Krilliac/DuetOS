@@ -4,7 +4,7 @@
 >
 > **Execution context:** Kernel — `Schedule()` runs after IRQ EOI or in `cli` cooperative paths
 >
-> **Maturity:** SMP-online — per-CPU runqueues, work-stealing, reschedule-IPI, cluster-aware wake placement, periodic active load balancer, SMT-aware placement, hybrid P/E-core bias, hard CPU affinity, MWAIT low-power idle; per-CPU runqueue locks with a per-CPU switch fast path, `g_sched_lock` still covers the blocking and exit paths
+> **Maturity:** SMP-online — per-CPU runqueues, work-stealing, reschedule-IPI, cluster-aware wake placement, periodic active load balancer, SMT-aware placement, hybrid P/E-core bias, hard CPU affinity, MWAIT low-power idle; per-CPU runqueue locks with a per-CPU switch fast path, both nested under the global `g_sched_lock`, which every switch still takes
 
 ## Overview
 
@@ -13,16 +13,11 @@ CPU has its own runqueue (Normal + Idle bands) stored in `cpu::PerCpu`.
 `SchedInit` wraps `kernel_main` as task 0 (the boot task) on the BSP;
 `SchedStartIdle` spawns a per-CPU idle task (`idle-bsp` on the BSP,
 `idle-apN` on each AP) that loops on a low-power idle so each CPU's
-runqueue is never empty. The idle uses `MONITOR`/`MWAIT` (C1 hint)
-when CPUID.1:ECX[3] is set — the core drops into an MWAIT-C1 power
-state that is at least as deep as a bare `HLT` — and falls back to
-`sti; hlt` verbatim otherwise. Wake semantics are unchanged: an IRQ
-(timer tick or reschedule IPI) breaks `MWAIT` exactly as it breaks
-`HLT`, and the monitored cell is a per-idle-task (per-CPU) stack
-byte nothing ever writes, so there is no lost-wakeup window beyond
-the one `sti; hlt` already had. `SchedCreate(entry, arg, name)` spawns a regular kernel
-thread with its own 128 KiB stack on the spawning CPU's runqueue. Sleep
-/ wait queues / mutexes layer on top.
+runqueue is never empty. How it waits (`HLT`, or `MWAIT` in C1, C1E or
+C6) and what wakes it (an interrupt, or a store to the CPU's wake line)
+is under [Idle Wait](#idle-wait). `SchedCreate(entry, arg, name)` spawns
+a regular kernel thread with its own 128 KiB stack on the spawning CPU's
+runqueue. Sleep / wait queues / mutexes layer on top.
 
 Cross-CPU work routing: every Task carries a `last_cpu` field updated
 on every `Schedule()` switch-in. `RunqueuePush(t)` picks a CPU for a
@@ -61,6 +56,36 @@ SP into `*old_rsp_slot`, adopts `new_rsp`, pops, `ret`s. The return
 target is whatever quad is on top of the new stack — either the
 previous `Schedule()` return address (for a resumed task) or
 `SchedTaskTrampoline` (for a fresh task).
+
+## Kernel Vector Sections
+
+Each task's x87 / SSE / AVX state is saved and restored eagerly around
+`ContextSwitch`, so the registers always hold the current task's values,
+also while the kernel runs. The kernel is compiled with
+`-mgeneral-regs-only` and never touches them, with one exception:
+`KernelSimdSection` (`kernel/arch/x86_64/fpu.h`).
+
+- `KernelSimdBegin` turns preemption off, saves the live state into a
+  buffer of this CPU and returns the level the caller may use: `Sse2`,
+  `Avx2`, or `None`. `KernelSimdEnd` restores the state, which also
+  removes the kernel's values, and turns preemption back on. Interrupts
+  stay enabled.
+- `None` means: use the scalar code. That happens in interrupt, NMI and
+  machine-check context, inside another section, before the per-CPU areas exist,
+  and on a CPU without a usable vector unit. Every caller needs a scalar
+  path that gives the same result.
+- The level is the lowest of all online CPUs, from CPUID, XCR0 and the
+  size of the XSAVE area.
+- A section costs about 0.6 us (KVM guest), so small jobs stay scalar.
+- Keep a section short (at most 32768 blended pixels): it delays the
+  scheduler on this CPU. Do not sleep or take a mutex inside.
+- Vector instructions live only in `.S` files
+  (`kernel/arch/x86_64/kernel_simd.S`). Do not change compiler flags to
+  get them from C++.
+
+Tests: the boot self-test `[kernel-simd-selftest]` compares the whole
+register image across a section, and `tools/test/kernel-simd-smoke.sh`
+runs ring-3 tasks and kernel sections against each other on every CPU.
 
 ## EOI-then-Schedule Ordering (critical)
 
@@ -248,8 +273,9 @@ the current task to the tail and pop the head.
 **Lock granularity**: each per-CPU runqueue has its own lock
 (`g_runq_locks`), and stealing and balancing try-lock the peer. The
 per-CPU fast path of lock-split step 4 is in place
-(`SchedSetPercpuFastpath`, counters in `SchedPercpuFastpathStats`);
-`g_sched_lock` still covers the remaining paths.
+(`SchedSetPercpuFastpath`, counters in `SchedPercpuFastpathStats`), but
+it holds the local runqueue lock in addition to `g_sched_lock`: every
+switch still takes the global lock.
 
 **Lock-passing across `ContextSwitch`**: `Schedule()` holds
 `g_sched_lock` across the stack swap. The source CPU writes the
@@ -415,6 +441,62 @@ bit vs a fresh CPUID, CpuInfo initialised) and reports the selected
 idle path; it PASSes on every guest (no SKIP). Each emits one
 `[<name>] PASS` (or `SKIP`) line so CI can grep for it.
 
+## Idle Wait
+
+The idle task waits in `kernel/sched/idle.cpp`; the decisions are the pure
+functions of `kernel/sched/idle_policy.h`.
+
+- **Wake by store.** On bare metal whose MWAIT can end on a masked interrupt
+  (`CPUID.05H:ECX[1:0]`), an idle CPU waits with IF=0 on a cache line of its
+  own. `SmpSendReschedIpi` stores to that line instead of sending an
+  interrupt when it finds the CPU waiting. The line is open only between
+  publish and retire, both with IF=0, so no interrupt can switch tasks while
+  a waker still sees "waiting". Other interrupts (tick, TLB shootdown,
+  function calls) end the wait as before.
+- **Depth.** The hint follows the shorter of the last idle and the running
+  average: C1 below 20 us, C1E below 800 us, C6 from there. C1E and C6 need an
+  Intel part with ARAT and an invariant TSC; C6 also a named model from
+  Skylake on. AMD's MWAIT reaches C1 only.
+- **Everything else keeps the plain wait** (`sti; mwait` hint 0, or `sti;
+  hlt`, woken by interrupts): every hypervisor, parts whose MONITOR misses
+  stores (Goldmont, Lunar Lake) or needs a CLFLUSH first, and `idle=c1` on the
+  boot command line.
+- **A queued task comes first, except after a yield.** Before it waits, the
+  idle task asks for one pass if anything is queued on its CPU, so that no
+  task sits there until the next tick. A task that has just called
+  `SchedYield` is queued on purpose, and the CPU rests
+  (`PerCpu::rests_after_yield`, `IdleAsksForPass`). The plain wait does not
+  check and leaves this to the tick.
+- The 100 Hz tick still runs on every idle CPU, so no idle lasts longer than
+  10 ms.
+
+`idle-wake-selftest` plays 10,000 rounds of ping-pong between two pinned
+tasks. It passes when:
+
+- every round finished and every stored wake was consumed (`unconsumed=no`);
+- wakes by store ended the wait under test at least once in ten rounds;
+- with MWAIT, at most `2 + 4 * late_polls` wakes were `late`.
+
+A wake is late when the wait ended more than 0.5 ms after the store: the MWAIT
+missed it and the next interrupt ended the wait. The waker leaves the time of
+its store in the wake line for this, and each side holds the ball for 20 us so
+that the other really is in its MWAIT (`mwait_wakes`). A guest CPU that had
+lost its host CPU looks the same. So every other block of 50 rounds polls the
+line, which cannot miss a store: `late_polls` is that noise, 0 on a quiet
+machine. `slow` (rounds over half a tick) and `stranded` (waits skipped for a
+queued task) are only printed.
+
+Under a hypervisor all rounds poll. That says nothing about MWAIT, so the line
+reads `wait=poll late=unmeasured`. To run the real MWAIT path in a guest, boot
+under KVM with `-overcommit cpu-pm=on` and
+`DUETOS_CPU=host,-hypervisor,+monitor`; the log then says `[idle] wait=mwait
+wake=store`. Such a guest is less strict than bare metal: every host interrupt
+ends the MWAIT too and can hide a missed store, and a busy host raises
+`late_polls`.
+
+`cpufreq` prints the policy, the entries per state and the stored wakes. Host
+test: `tests/host/test_cpu_idle_policy.cpp`.
+
 ## Blocking Primitives (sister doc)
 
 `SchedSleepTicks`, `WaitQueue`, and `Mutex` were added on top of the
@@ -449,7 +531,12 @@ invariants:
   /*ticks=*/1)` restores both: a real wake is still immediate, and a
   timeout wake is a free retry through the loop the driver already
   has. The Cli re-check stays, demoted to what it actually is — a
-  fast path that skips the deschedule. A queue woken by a peer
+  fast path that skips the deschedule. A lost wake then still costs
+  the whole tick, so a latency-sensitive driver uses
+  `WaitQueueBlockIfSequenceUnchangedTimeout`: the ISR bumps a
+  sequence before it wakes, the waiter samples it before its last
+  look, and the enqueue re-checks it under `g_sched_lock`. NVMe, AHCI
+  and virtio-blk block that way. A queue woken by a peer
   *task* is out of scope: that waker takes `g_sched_lock`, and
   blocking untimed there is the ordinary condition-variable
   contract. `tools/test/untimed-waitqueue-audit.py` is the static
@@ -477,10 +564,11 @@ must transition `Ready` and re-enqueue.
 
 ## Known Limits / GAPs
 
-- **`g_sched_lock` is still taken on the remaining paths.** Per-CPU
+- **`g_sched_lock` is still taken on every switch.** Per-CPU
   runqueue locks (`g_runq_locks`, class `kLockClassSchedRunq`) bracket
-  every list mutation, and the step-4 per-CPU fast path is in place; the
-  blocking and exit paths still hand off under the global lock.
+  every list mutation, and the step-4 per-CPU fast path is in place, but
+  both nest under the global lock; the blocking and exit paths hand off
+  under the global lock alone.
   Wave 22 hardened the exit/reap handoff by
   draining `PerCpu::ctxsw_dying_task_to_zombie`, setting
   `Task::zombie_queued`, pushing onto `g_zombies`, and waking

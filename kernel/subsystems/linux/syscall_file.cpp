@@ -21,6 +21,7 @@
 #include "subsystems/linux/fanotify.h"
 #include "subsystems/linux/inotify.h"
 #include "subsystems/linux/linux_file_locks.h"
+#include "subsystems/linux/linux_mount_gate.h"
 #include "subsystems/linux/linux_stat_times.h"
 #include "subsystems/linux/linux_tty_gate.h"
 #include "subsystems/linux/syscall_async_io.h"
@@ -249,12 +250,6 @@ static inline bool RequireFsRead(core::Process* p)
         return false;
     }
     return true;
-}
-
-static inline bool LinuxFat32MountVisible(const core::Process* p)
-{
-    return p != nullptr && !core::ProcessHasCustomVfsRoot(p) && !fs::VfsHasGlobalRootOverride() &&
-           fs::VfsMountVisibleFromRoot(p->root, "/disk/0");
 }
 
 void DirfdReleaseOwnerAware(::duetos::core::Process* owner, u32 pool_index)
@@ -1194,7 +1189,7 @@ i64 LinuxWriteVirtualFile(core::Process* p, const core::Process::LinuxFd& snap, 
         if (!LinuxTtySerialWriteAllowed(p))
             return kEACCES;
         if (len > 0 && kernel_src != nullptr)
-            arch::SerialWriteN(static_cast<const char*>(kernel_src), len);
+            arch::SerialWriteFromTask(static_cast<const char*>(kernel_src), len);
         return static_cast<i64>(len);
     default:
         return kEACCES;
@@ -1549,6 +1544,22 @@ static i64 StatCanonicalPathUntimed(core::Process* p, const char* canon, bool fo
             FillStatRaw(out_stat_144, ino, is_dir ? 0x41EDu : 0x8124u, is_dir ? 0 : sz, 0, dev_id);
             return 0;
         }
+        else if (mapped.backend == fs::VfsBackend::Smb2 || mapped.backend == fs::VfsBackend::Nfs3)
+        {
+            const fs::VfsNode vnode = fs::VfsResolveForProcess(p, canon, 256);
+            if (vnode.backend != mapped.backend)
+                return kENOENT;
+            const bool is_dir = fs::VfsNodeIsDir(vnode);
+            // The node carries no file id; st_ino is a hash of the path on the
+            // share (FNV-1a), so a directory never looks like its own parent
+            // (find and rm would report a directory loop).
+            u64 ino = 0xCBF29CE484222325ULL;
+            for (const char* c = mapped.backend_path; *c != '\0'; ++c)
+                ino = (ino ^ static_cast<u8>(*c)) * 0x100000001B3ULL;
+            FillStatRaw(out_stat_144, ino, is_dir ? 0x41EDu : 0x8124u, is_dir ? 0 : fs::VfsNodeSize(vnode), 0,
+                        mapped.backend == fs::VfsBackend::Smb2 ? 11 : 12);
+            return 0;
+        }
     }
 
     // 4. Embedded Ramfs (enforce kCapDiag on diagnostic /proc/* nodes).
@@ -1573,8 +1584,8 @@ static i64 StatCanonicalPathUntimed(core::Process* p, const char* canon, bool fo
 
     // 5. Fallback: FAT32 volume 0 (preserving legacy /HELLO.TXT and /fat/... paths;
     //    disabled when process has a custom VfsNode root or global root pivot).
-    if (!LinuxFat32MountVisible(p))
-        return kENOENT;
+    if (const i64 ferr = LinuxFat32FallbackError(p, canon); ferr != 0)
+        return ferr;
     return StatFat32Path(0, StripFatPrefix(canon), out_stat_144);
 }
 
@@ -1860,6 +1871,17 @@ i64 OpenCanonicalPath(core::Process* p, const char* canon, u64 flags, bool follo
         if (mapped.backend == fs::VfsBackend::Fat32)
         {
             const char* leaf = (mapped.backend_path[0] == '/') ? (mapped.backend_path + 1) : mapped.backend_path;
+            if (mapped.read_only)
+            {
+                // Not "O_WRONLY or O_RDWR": write() refuses only O_RDONLY, so
+                // access mode 3 would give a writable descriptor.
+                if ((flags & kO_ACCMODE) != 0 || (flags & kO_TRUNC) != 0)
+                    return kEROFS;
+                // The create half of O_CREAT: an existing name opens.
+                u8 sbuf[144];
+                if ((flags & kO_CREAT) != 0 && StatFat32Path(static_cast<u8>(mapped.handle), leaf, sbuf) != 0)
+                    return kEROFS;
+            }
             return OpenOnFat32Volume(p, static_cast<u8>(mapped.handle), leaf, canon, flags);
         }
 
@@ -1900,11 +1922,12 @@ i64 OpenCanonicalPath(core::Process* p, const char* canon, u64 flags, bool follo
                 }
                 if ((flags & kO_DIRECTORY) != 0)
                     return kENOTDIR;
+                // write() goes to the node and never sees the mount's flag.
+                if (mapped.read_only && ((flags & kO_ACCMODE) != 0 || (flags & kO_TRUNC) != 0))
+                    return kEROFS;
                 const bool open_canary = ::duetos::security::CanaryMatchesPath(mapped.backend_path);
                 if ((flags & kO_TRUNC) != 0)
                 {
-                    if (mapped.read_only)
-                        return kEROFS;
                     if (open_canary)
                     {
                         ::duetos::security::CanaryTrip(mapped.backend_path, "open-O_TRUNC");
@@ -1984,8 +2007,7 @@ i64 OpenCanonicalPath(core::Process* p, const char* canon, u64 flags, bool follo
             }
             if ((flags & kO_DIRECTORY) != 0)
                 return kENOTDIR;
-            const u64 acc = flags & kO_ACCMODE;
-            if (acc == kO_WRONLY || acc == kO_RDWR || (flags & kO_TRUNC) != 0)
+            if ((flags & kO_ACCMODE) != 0 || (flags & kO_TRUNC) != 0)
                 return kEROFS;
             core::Process::LinuxFd payload{};
             payload.state = 2;
@@ -2027,6 +2049,26 @@ i64 OpenCanonicalPath(core::Process* p, const char* canon, u64 flags, bool follo
             CopyCStringBounded(payload.path, sizeof(payload.path), mapped.backend_path);
             CopyCStringBounded(payload.times_path, sizeof(payload.times_path), canon);
             return BindSimpleRegularFd(p, payload, flags);
+        }
+        else if (mapped.backend == fs::VfsBackend::Smb2 || mapped.backend == fs::VfsBackend::Nfs3)
+        {
+            const fs::VfsNode vnode = fs::VfsResolveForProcess(p, canon, 256);
+            if (vnode.backend != mapped.backend)
+                return ((flags & kO_CREAT) != 0) ? LinuxUnroutedMutationError(mapped) : kENOENT;
+            if ((flags & kO_EXCL) != 0 && (flags & kO_CREAT) != 0)
+                return kEEXIST;
+            if (fs::VfsNodeIsDir(vnode))
+            {
+                const u64 acc = flags & kO_ACCMODE;
+                if (acc == kO_WRONLY || acc == kO_RDWR)
+                    return kEISDIR;
+                return OpenDirSnapshotFd(p, canon, canon, flags);
+            }
+            if ((flags & kO_DIRECTORY) != 0)
+                return kENOTDIR;
+            // GAP: no Linux fd backing for a file on a network share -- open is
+            // refused until one exists (listing and stat work).
+            return kEOPNOTSUPP;
         }
     }
 
@@ -2079,8 +2121,8 @@ i64 OpenCanonicalPath(core::Process* p, const char* canon, u64 flags, bool follo
     }
 
     // 7. Fallback: FAT32 volume 0 (handles "/HELLO.TXT", "/fat/...", "/lib64/...").
-    if (!LinuxFat32MountVisible(p))
-        return kENOENT;
+    if (const i64 ferr = LinuxFat32FallbackError(p, canon); ferr != 0)
+        return ferr;
     return OpenOnFat32Volume(p, 0, StripFatPrefix(canon), canon, flags);
 }
 
@@ -2277,7 +2319,6 @@ constexpr u64 kValidOpenFlags = 0x7FFFC3;
 constexpr u64 kO_TMPFILE_BIT = 0x400000; // __O_TMPFILE
 constexpr u64 kSIallugo = 07777;
 constexpr i64 kE2BIG = -7;
-constexpr i64 kEXDEV = -18;
 constexpr u32 kOpenat2MaxSymlinkHops = 8; // the VFS resolver's own hop bound
 
 // The directory a relative openat2 path starts from: the dirfd's recorded

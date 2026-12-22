@@ -27,8 +27,19 @@
  *                               row is labelled `wakeup-same-cpu` so
  *                               the operator reads the number
  *                               correctly.
- *   bench all     [ITERS]     — runs every benchmark and prints a
- *                               formatted table.
+ *   bench blend   [ITERS]     — compositor row loops over a 256x64 heap
+ *                               surface, scalar reference against the
+ *                               version the compositor uses; ns per 1000
+ *                               pixels and Mpix/s.
+ *   bench sched   [SECS]      — scheduler benchmark for SECS-second windows
+ *                               (diag/sched_bench.h).
+ *   bench disk [HANDLE [MIB]] — read-only disk throughput and latency
+ *                               (shell_bench_disk.cpp).
+ *   bench all     [ITERS]     — kmalloc, kmalloc-scan, mutex, syscall,
+ *                               wakeup and blend, as tables. Leaves out
+ *                               sched (loads the machine for seconds), and
+ *                               disk, tcp and aesgcm, which report MiB/s
+ *                               or KiB/s.
  *   bench tcp IP PORT [PATH]  — HTTP download over one TCP connection
  *   bench aesgcm [KIB]        — AES-128-GCM throughput; both live in
  *                               shell_bench_net.cpp
@@ -58,6 +69,7 @@
 #include "arch/x86_64/traps.h"
 #include "core/panic.h"
 #include "cpu/percpu.h"
+#include "drivers/video/blend_bench.h"
 #include "drivers/video/console.h"
 #include "ipc/kevent.h"
 #include "diag/sched_bench.h"
@@ -89,6 +101,9 @@ constexpr u64 kDefaultKmallocScanIters = 50'000;
 constexpr u64 kDefaultMutexIters = 100'000;
 constexpr u64 kDefaultSyscallIters = 100'000;
 constexpr u64 kDefaultWakeupIters = 10'000;
+constexpr u64 kDefaultBlendIters = 1'000;
+// The pixel count is multiplied by 1000 before the division.
+constexpr u64 kMaxBlendIters = 1'000'000;
 constexpr u64 kKmallocSize = 64;
 constexpr u64 kKmallocScanLiveSlots = 128;
 constexpr u64 kKmallocScanSize = 256;
@@ -471,6 +486,32 @@ BenchResult RunWakeup(u64 iters)
 }
 
 // ------------------------------------------------------------------
+// blend bench — the compositor's row loops on heap memory (see
+// drivers/video/blend_bench.h). The narrow rows show what entering a
+// vector section costs on a small area.
+// ------------------------------------------------------------------
+void RunBlend(u64 iters)
+{
+    namespace video = ::duetos::drivers::video;
+    video::BlendBenchRow rows[video::kBlendBenchRows] = {};
+    if (!video::BlendBenchRun(iters, rows))
+    {
+        ConsoleWriteln("BENCH: blend setup failed — heap exhausted");
+        return;
+    }
+    ConsoleWrite("benchmark              pixels     ns/1000px       Mpix/s\n");
+    for (const video::BlendBenchRow& row : rows)
+    {
+        WriteNamePadded(row.name, 18);
+        WriteDecPadded(row.pixels, 11);
+        WriteDecPadded(video::BlendBenchNsPer1000Px(row), 14);
+        WriteDecPadded(video::BlendBenchMpixPerSec(row), 13);
+        ConsoleWriteChar('\n');
+        KLOG_INFO_V("shell/bench", row.name, video::BlendBenchMpixPerSec(row));
+    }
+}
+
+// ------------------------------------------------------------------
 // Summary emit — one boot-log greppable line per bench. Uses
 // KLOG_INFO_V so default log levels surface it; CI smoke can grep
 // for "shell/bench" to confirm the harness ran.
@@ -490,7 +531,9 @@ void PrintUsage()
     ConsoleWriteln("  bench syscall [ITERS]       — SyscallDispatch(SYS_GETPID)");
     ConsoleWriteln("  bench wakeup  [ITERS]       — KEvent set/wait, worker on peer CPU");
     ConsoleWriteln("  bench sched   [SECS]        — idle switches/s, wake latency, 4-task load");
-    ConsoleWriteln("  bench all     [ITERS]       — run every benchmark, print table");
+    ConsoleWriteln("  bench blend   [ITERS]       — compositor blend + copy, Mpix/s");
+    ConsoleWriteln("  bench all     [ITERS]       — all of the above except sched, as tables");
+    ConsoleWriteln("  bench disk [HANDLE [MIB]]   — read-only disk MiB/s and 4 KiB latency");
     ConsoleWriteln("  bench tcp IP PORT [PATH]    — HTTP download over one connection, KiB/s");
     ConsoleWriteln("  bench aesgcm [KIB]          — AES-128-GCM, 16 KiB records, KiB/s");
     ConsoleWrite("  defaults: kmalloc/mutex/syscall=");
@@ -626,6 +669,26 @@ void CmdBench(u32 argc, char** argv)
         CmdBenchAesGcm(argc, argv);
         return;
     }
+    if (StrEq(sub, "blend"))
+    {
+        const u64 iters = resolve_iters(kDefaultBlendIters);
+        if (iters == 0)
+        {
+            return;
+        }
+        if (iters > kMaxBlendIters)
+        {
+            ConsoleWriteln("BENCH: bad ITERS");
+            return;
+        }
+        RunBlend(iters);
+        return;
+    }
+    if (StrEq(sub, "disk"))
+    {
+        BenchDisk(argc, argv);
+        return;
+    }
     if (StrEq(sub, "all"))
     {
         const u64 iters_short = resolve_iters(kDefaultKmallocIters);
@@ -654,6 +717,10 @@ void CmdBench(u32 argc, char** argv)
         {
             EmitSummary(r);
         }
+        // Scaled like the defaults: one blend iteration (eight times 16384
+        // pixels) per 100 KMalloc round-trips.
+        const u64 iters_blend = (argc >= 3) ? (iters_short / 100 + 1) : kDefaultBlendIters;
+        RunBlend((iters_blend > kMaxBlendIters) ? kMaxBlendIters : iters_blend);
         KLOG_INFO("shell/bench", "all complete");
         return;
     }

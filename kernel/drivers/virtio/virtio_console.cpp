@@ -6,12 +6,14 @@
 #include "arch/x86_64/traps.h"
 #include "core/boot_cmdline.h"
 #include "drivers/input/ps2kbd.h"
+#include "drivers/irq_poll_gate.h"
 #include "drivers/net/wireless_watch.h"
 #include "log/klog.h"
 #include "mm/frame_allocator.h"
 #include "mm/page.h"
 #include "sched/sched.h"
 #include "sync/spinlock.h"
+#include "time/cyclic.h"
 
 /*
  * virtio-console — paravirtualised serial with VIRTIO_CONSOLE_F_MULTIPORT
@@ -38,7 +40,7 @@ inline constexpr u32 kCtrlTxOffset = contract::kMaxPorts * kPortBufLen;
 inline constexpr u32 kCtrlRxSlots = 8u;
 inline constexpr u32 kCtrlRxSlotStride = 128u;
 inline constexpr u32 kCtrlRxBaseOffset = contract::kMaxPorts * kPortBufLen;
-inline constexpr u32 kConsoleRxPollTicks = 2u;
+inline constexpr u32 kMirrorPollTicks = 2u; // klog mirror pace while lines are queued, and its doorbell period
 inline constexpr u32 kConsoleJoinBudgetTicks = 200u;
 
 struct PortQueueState
@@ -67,7 +69,7 @@ struct ConsoleState
     VirtioQueue ctrl_rxq;
     VirtioQueue ctrl_txq;
     sync::SpinLock vq_lock;
-    duetos::sched::WaitQueue rx_wait;
+    irq_poll::Gate rx_gate; // RX worker sleep; signalled by the MSI-X handler and the mirror doorbell
     driver_lifetime::DriverWorkerLease rx_worker;
     mm::PhysAddr tx_buf_phys; // ports[0..7] TX + ctrl TX
     u8* tx_buf_virt;
@@ -92,6 +94,9 @@ namespace mirror = virtio_console_mirror;
 constinit mirror::Fifo g_klog_mirror = {};
 bool g_klog_mirror_on = false;      // atomic; gates the producer hook
 u32 g_klog_mirror_tx_failures = 0u; // RX worker only
+// Timer callback that wakes the worker for queued lines; kInvalidCyclicId when
+// it could not be registered (the worker then polls the FIFO itself).
+::duetos::time::CyclicId g_klog_mirror_doorbell = ::duetos::time::kInvalidCyclicId;
 
 // klog's LogMirror hook: any context, arbitrary locks held. Copy or drop.
 void KlogMirrorPush(const char* line, u32 len)
@@ -101,12 +106,34 @@ void KlogMirrorPush(const char* line, u32 len)
     (void)mirror::TryPush(g_klog_mirror, line, len);
 }
 
+// Timer tick (cyclic Lock level). A producer may hold any lock, the
+// scheduler's included, so it must not wake the worker; this does it instead.
+void KlogMirrorDoorbell(void* /*arg*/)
+{
+    if (__atomic_load_n(&g_klog_mirror_on, __ATOMIC_ACQUIRE) && mirror::UsedBytes(g_klog_mirror) != 0u)
+        irq_poll::GateSignal(g_console.rx_gate);
+}
+
 // Task context. Unhooks klog first, so no new line is queued.
 void KlogMirrorUninstall()
 {
     if (!__atomic_exchange_n(&g_klog_mirror_on, false, __ATOMIC_ACQ_REL))
         return;
     ::duetos::core::SetLogMirror(nullptr);
+    ::duetos::time::CyclicRemove(
+        __atomic_exchange_n(&g_klog_mirror_doorbell, ::duetos::time::kInvalidCyclicId, __ATOMIC_ACQ_REL));
+}
+
+// Longest the worker may sleep as far as the mirror is concerned: queued lines
+// (a burst larger than one drain, a port not routable yet, a failed write)
+// keep the old pace, and so does a mirror without a doorbell.
+u32 KlogMirrorMaxSleepTicks()
+{
+    if (!__atomic_load_n(&g_klog_mirror_on, __ATOMIC_ACQUIRE))
+        return irq_poll::kSafetyTicks;
+    const bool has_doorbell =
+        __atomic_load_n(&g_klog_mirror_doorbell, __ATOMIC_ACQUIRE) != ::duetos::time::kInvalidCyclicId;
+    return (has_doorbell && mirror::UsedBytes(g_klog_mirror) == 0u) ? irq_poll::kSafetyTicks : kMirrorPollTicks;
 }
 
 // Task context, after the RX worker (the only drainer) is running.
@@ -119,6 +146,10 @@ void KlogMirrorInstall()
     }
     g_klog_mirror_tx_failures = 0u;
     __atomic_store_n(&g_klog_mirror_on, true, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_klog_mirror_doorbell,
+                     ::duetos::time::CyclicRegister(::duetos::time::CyclicLevel::Lock, kMirrorPollTicks,
+                                                    &KlogMirrorDoorbell, nullptr, "virtcon-mirror"),
+                     __ATOMIC_RELEASE);
     ::duetos::core::SetLogMirror(&KlogMirrorPush);
     // Deterministic marker the virtio-console klog smoke looks for on the
     // host side of the virtconsole chardev.
@@ -224,10 +255,11 @@ bool SendControlLocked(const contract::ControlMessage& msg)
     return false;
 }
 
-void DrainCtrlRxLocked()
+// Returns true when the budget ran out, i.e. more messages may be waiting.
+bool DrainCtrlRxLocked()
 {
     if (!g_console.multiport || !g_console.ctrl_rxq.up || g_console.rx_buf_virt == nullptr)
-        return;
+        return false;
     u32 head = 0u;
     u32 used_len = 0u;
     // Every pop is reposted (restoring the outstanding count TryPop bounds the
@@ -264,6 +296,7 @@ void DrainCtrlRxLocked()
         if (head < kCtrlRxSlots)
             PostCtrlRxSlotLocked(static_cast<u16>(head));
     }
+    return budget == 0u;
 }
 
 void DrainPortTxUsedLocked(u32 port_id)
@@ -311,7 +344,7 @@ void VirtioConsoleIrqHandler()
         }
         sync::SpinLockRelease(g_console.vq_lock, flags);
     }
-    duetos::sched::WaitQueueWakeAll(&g_console.rx_wait);
+    irq_poll::GateSignalIrq(g_console.rx_gate);
 }
 
 void VirtioConsoleRxEntry(void*)
@@ -321,6 +354,7 @@ void VirtioConsoleRxEntry(void*)
         return;
     const u32 my_gen = VirtioModuleGeneration();
     u8 prev_byte = 0u;
+    irq_poll::GateOpen(g_console.rx_gate, g_console.irq_vector != 0u);
     while (driver_lifetime::DriverWorkerLeaseShouldRun(&g_console.rx_worker, generation) &&
            VirtioModuleGeneration() == my_gen)
     {
@@ -331,11 +365,13 @@ void VirtioConsoleRxEntry(void*)
             sync::SpinLockRelease(g_console.vq_lock, flags);
             break;
         }
+        irq_poll::GateBeginPass(g_console.rx_gate);
+        bool more = false;
         if (g_console.multiport)
         {
             auto flags = sync::SpinLockAcquire(g_console.vq_lock);
             if (g_console.up)
-                DrainCtrlRxLocked();
+                more = DrainCtrlRxLocked();
             sync::SpinLockRelease(g_console.vq_lock, flags);
         }
 
@@ -368,10 +404,11 @@ void VirtioConsoleRxEntry(void*)
         if (!driver_lifetime::DriverWorkerLeaseShouldRun(&g_console.rx_worker, generation) ||
             VirtioModuleGeneration() != my_gen)
             break;
-        if (g_console.irq_vector != 0u)
-            (void)duetos::sched::WaitQueueBlockTimeout(&g_console.rx_wait, kConsoleRxPollTicks);
-        else
-            duetos::sched::SchedSleepTicks(kConsoleRxPollTicks);
+        // A drain that stopped at its budget may have left input behind that
+        // no further interrupt announces.
+        more = more || drained == kPortBufLen;
+        irq_poll::GateSleep(g_console.rx_gate, drained != 0u, "drivers/virtio/console",
+                            more ? irq_poll::kFallbackTicks : KlogMirrorMaxSleepTicks());
     }
     (void)driver_lifetime::DriverWorkerLeaseAcknowledge(&g_console.rx_worker, generation);
 }
@@ -525,7 +562,7 @@ bool VirtioConsoleProbe(const VirtioPciLayout& L)
             for (u16 s = 0u; s < slots; ++s)
                 PostCtrlRxSlotLocked(s);
             (void)SendControlLocked(contract::MakeDeviceReady(true));
-            DrainCtrlRxLocked();
+            (void)DrainCtrlRxLocked();
             // Ensure port 0 stays usable even if the host delays PORT_ADD.
             if (!g_console.port_table.ports[0].present)
             {
@@ -595,12 +632,12 @@ void VirtioConsoleQuiesce()
     if (rx_gen != 0u)
     {
         (void)driver_lifetime::DriverWorkerLeaseRequestRetire(&g_console.rx_worker, rx_gen);
-        duetos::sched::WaitQueueWakeAll(&g_console.rx_wait);
+        irq_poll::GateSignal(g_console.rx_gate);
         for (u32 waited = 0u; waited < kConsoleJoinBudgetTicks; ++waited)
         {
             if (driver_lifetime::DriverWorkerLeaseIsAcknowledged(&g_console.rx_worker, rx_gen))
                 break;
-            duetos::sched::WaitQueueWakeAll(&g_console.rx_wait);
+            irq_poll::GateSignal(g_console.rx_gate);
             duetos::sched::SchedSleepTicks(1u);
         }
     }

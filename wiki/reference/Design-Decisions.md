@@ -937,11 +937,10 @@ get an inline "superseded by <commit>" note and stay.
   processes — `pidfd_splice.cpp:207` refuses state 11 in
   `pidfd_getfd`, and `syscall_clone.cpp` (DoFork) closes every
   inherited dirfd slot in the child immediately after
-  `LinuxFdInheritFromParent`. The owner pointer is therefore
-  pinned to the same Process for every reference of every
-  KFile. No `ProcessRetain` / refcount bump on the owner is
-  needed; keeping the pointer non-owning avoids the cycle the
-  full retain shape would introduce.
+  `LinuxFdInheritFromParent`. The owner pointer was not counted
+  at first, on the assumption that this pins it; since
+  2026-12-21 the KFile retains its owner (see "A KFile retains
+  the process that owns its storage").
 - **Process-exit ordering:** moved `HandleTableDrain` BEFORE
   the `win32_dirs[]` sweep in `ProcessRelease`. Drain fires
   every live KFile destroy (including dirfd's owner-aware
@@ -7282,6 +7281,10 @@ doc helps future readers audit the trail.
 ---
 
 ## 2026-05-10 — Cross-process named-object namespace (T6-04)
+
+> Superseded in part on 2026-12-21 ("A kernel object's name lives as long as its
+> open handles"): no LRU eviction, no entries kept after the last close, no name
+> cache in the DLLs.
 
 - **Scope:** new `kernel/ipc/named_kobjects.{h,cpp}`,
   new `kernel/subsystems/win32/named_kobj_syscall.{h,cpp}`,
@@ -14371,8 +14374,10 @@ _2026-07-30_
   3. an explicit DuetOS safe-probe profile backed by verified register,
      reset, firmware, DMA, interrupt, and shutdown contracts.
 - **Concrete enabled profiles:** Intel wired inventory covers exact upstream
-  e1000/e1000e/igb/igc/ixgbe/i40e sets, but only QEMU-backed `8086:100E` and
-  `8086:10D3` may enter the e1000 register path. Modern virtio-net
+  e1000/e1000e/igb/igc/ixgbe/i40e sets, but only QEMU-backed `8086:100E`,
+  `8086:100F` (added 2026-12-21: QEMU's `e1000-82545em` runs the same device
+  model as `100E`, with the same PHY id) and `8086:10D3` may enter the e1000
+  register path. Modern virtio-net
   `1AF4:1041` may enter the virtio 1.x capability transport; transitional
   `1AF4:1000` remains inventory-only. All PCI wireless safe-probe sets are
   empty.
@@ -17552,7 +17557,7 @@ Rejected:
 - A new `x86_64-debug-published` preset: `tools/test/test-ci-preset-coverage-contract.py` requires every preset cache flag to be compiled by a `build.yml` job, so it would cost another CI build for a flag that changes one constexpr bool.
 - Making `ON` imply Debug in CMake (`FATAL_ERROR` otherwise): the gate keeps `kIsDebugBuild`, so `-DDUETOS_BOOT_RUNNERS=ON` on a Release build is inert rather than an error.
 
-Fixed: `build.yml` `publish-rolling` publishes `latest-debug` from the `build-debug-publish` job (`x86_64-debug` with `-DDUETOS_BOOT_RUNNERS=OFF`), not the CI `build-debug` artifact that `tool-smokes` (`linux-dyn-smoke.sh`) needs with the runners on; one extra debug build per push to `main`.
+Fixed: `build.yml` `publish-rolling` publishes `latest-debug` from the `build-debug-publish` job (`x86_64-debug` with `-DDUETOS_BOOT_RUNNERS=OFF`), not the CI `build-debug` artifact that `tool-smokes` (`linux-dyn-smoke.sh`) needs with the runners on; one extra debug build per push to `main`. `tools/test/check-pe-compat-disk-row.sh` pins both: the publish job's configure line carries the flag, and `publish-rolling` takes its debug image from that job's artifact.
 
 ## 2026-12-19 - L21b: trap-loop detector counts only nested descents per CPU; software breakpoints are single-CPU only; PMU samples are attributed in the NMI (claude/fl-l21b-diag-debug)
 
@@ -17872,7 +17877,9 @@ Rejected:
 
 ### Foreign job assignment needs kCapDebug, including the caller's own child (2026-12-19, LG-win32-kernel-syscalls)
 
-`SysJobAssign` treats every process other than the caller as foreign and re-checks `kCapDebug` live, the same policy `SYS_PROCESS_TERMINATE` applies to children. So `CreateProcess(CREATE_SUSPENDED)` followed by `AssignProcessToJobObject(child)` fails for a process without `kCapDebug`. When the spawn `OutThread` copy-out faults, spawn returns -1 although the child already runs (possibly suspended) and the caller holds no handle to resume it; this matches the `OutProcess` branch and gives a sandboxed caller no new capability.
+Superseded in part (2026-12-21, a-win32-crt): `SYS_PROCESS_TERMINATE` now lets a creator terminate its own child without `kCapDebug` (see "Child process handles carry creator rights"). Job assignment keeps the debug gate, so it is deliberately stricter than terminate.
+
+`SysJobAssign` treats every process other than the caller as foreign and re-checks `kCapDebug` live, the same policy `SYS_PROCESS_TERMINATE` applied to children at the time. So `CreateProcess(CREATE_SUSPENDED)` followed by `AssignProcessToJobObject(child)` fails for a process without `kCapDebug`. When the spawn `OutThread` copy-out faults, spawn returns -1 although the child already runs (possibly suspended) and the caller holds no handle to resume it; this matches the `OutProcess` branch and gives a sandboxed caller no new capability.
 
 Rejected:
 - Exempting the caller's own children from the recheck: the job-terminate reach it would give over a child the caller can no longer manage diverges from the process-terminate policy.
@@ -18431,7 +18438,7 @@ Rejected:
 
 ### Multi-head v0 is mirror-only, hot-plug is polled on the ui-ticker (2026-12-20, L17-gpu-display)
 
-Secondary virtio-gpu scanouts are bound to the primary's resource, so one flush presents to every head and the compositor is unchanged. The existing display-connector topology is the only head table. Topology changes run on the ui-ticker under `CompositorLock` (the topology has no lock of its own); a driver restart only raises a resync request. The host's display event is polled every 50 ms slice (one MMIO read).
+Secondary virtio-gpu scanouts are bound to the primary's resource, so one flush presents to every head and the compositor is unchanged. The existing display-connector topology is the only head table. Topology changes run on the ui-ticker under `CompositorLock` (the topology has no lock of its own); a driver restart only raises a resync request. The host's display event is polled in the 1 Hz ui-ticker pass (one MMIO read).
 
 Rejected:
 - Extended / span desktop now: it needs a per-head framebuffer or one wide resource with per-head rects, plus window-to-head placement in the compositor. Kept as a Roadmap residual and a GAP marker at the mirror bind.
@@ -18851,7 +18858,7 @@ Rejected:
 
 ### Keeping `displayd`, `execd`, and `serviced` DORMANT while documenting real missing kernel surfaces (2026-12-21, L24-userland-native)
 
-Although `SYS_SERVICE_ENDPOINT_OP` (243) is now wired in the kernel and native libc, `displayd`, `execd`, and `serviced` remain explicitly DORMANT (`duet_service_mark_dormant(DUET_SERVICE_READINESS_REASON_DORMANT_INGRESS_UNAVAILABLE)` + `ParkWithoutEndpoint()`), preserving DP-23's contract (`test-service-dormant-readiness-contract.py` and `test-displayd-engine-contract.py`). Their stale `STUB` comments and stderr diagnostics are updated from claiming `ServiceEndpoint` does not exist to naming the concrete missing kernel surfaces: revocable `DisplayMaster` lease + surface/input KObjects (`displayd`), sealed `SourceImage`/`LoadPlan` KObject kinds in `duet_kobject_type` (`execd`, where `execd_protocol.h` forbids inlining 18 KiB `LoadPlan` payloads in 4 KiB frames), and authenticated `LifecycleBroker` snapshot/event ingress (`serviced`).
+Although `SYS_SERVICE_ENDPOINT_OP` (227) is now wired in the kernel and native libc, `displayd`, `execd`, and `serviced` remain explicitly DORMANT (`duet_service_mark_dormant(DUET_SERVICE_READINESS_REASON_DORMANT_INGRESS_UNAVAILABLE)` + `ParkWithoutEndpoint()`), preserving DP-23's contract (`test-service-dormant-readiness-contract.py` and `test-displayd-engine-contract.py`). Their stale `STUB` comments and stderr diagnostics are updated from claiming `ServiceEndpoint` does not exist to naming the concrete missing kernel surfaces: revocable `DisplayMaster` lease + surface/input KObjects (`displayd`), sealed `SourceImage`/`LoadPlan` KObject kinds in `duet_kobject_type` (`execd`, where `execd_protocol.h` forbids inlining 18 KiB `LoadPlan` payloads in 4 KiB frames), and authenticated `LifecycleBroker` snapshot/event ingress (`serviced`).
 
 Rejected:
 - Marking `displayd`, `execd`, or `serviced` READY over `SYS_SERVICE_ENDPOINT_OP` without those kernel surfaces (violates DP-23 by advertising Connect admission for services that cannot actually serve requests).
@@ -18962,6 +18969,93 @@ Rejected:
 - Keeping the H:4 `0x04` prefix inside `hci_rust`: forced `hci.cpp` to duplicate event parsing because `btusb` and `BtUartHciLink` both deliver transport-stripped event buffers.
 - Leaving `BtUartHciLink` without shared PB START+CONT ACL reassembly: fragmented LE L2CAP PDUs (SMP Public Key, GATT Read Blob) over UART would misroute differently from `btusb`.
 - Registering a stubbed `ath9k_htc` `WirelessDevice` whose `Up` op returns `Unsupported`: would advertise a non-functional interface instead of tracking the HTC/WMI slice honestly in the Roadmap.
+
+### Desktop periodic work is deadline-driven; the wallpaper is still by default (2026-12-21, fx-ticker)
+
+- **Elapsed ticks, not passes.** `win-timer` and `ui-ticker` sleep a varying time, so every period they drive is an absolute due tick (`kernel/drivers/video/ui_cadence.h`). `WM_TIMER` counted passes and ran five times too slow once the idle sleep became 5 ticks; toasts, the quake slide and the Gfx Demo auto-cycle counted composes.
+- **`win-timer` sleeps to the next deadline** and is woken by `CompositorUnlock` when an earlier one is armed, instead of polling at 20 or 100 Hz.
+- **One queued `WM_TIMER` per timer**, checked and posted in one queue-lock transaction (`GuiMessagePostTimer`).
+- **Wallpaper motion needs `motion=on`** and then runs at 25 FPS. `auto` is still: one jump every 2 s looks like a fault, and smooth motion costs a full software compose per frame. What moves is the pulse and the topo drift; a wallpaper that shows neither (the Aurora backdrop) costs no compose.
+- **The Terminal grid has its own leaf spinlock**, so `ShellSubmit` can stay outside the compositor lock while a compose resizes the grid.
+
+Rejected:
+- Holding the compositor lock across `ShellSubmit`: a command that needs the compositor, or a long one, freezes the desktop.
+- A sleeping mutex for the grid: console output reaches the VT parser from contexts that cannot sleep.
+- A full compose per caret flip: two software frames a second for a 2-pixel bar.
+- A list of live windows in `ui-ticker`: Settings, About and the Display countdown were missing from it. The window now asks (`WindowSetRepaintPeriod`).
+
+### Child process handles carry creator rights (2026-12-21, a-win32-crt)
+
+`SYS_PROCESS_SPAWN_EX` returns the thread and process handles together and marks
+both table rows as belonging to the creator. That mark lets the creator terminate
+and resume its own child without `kCapDebug`, as long as the child's effective
+capabilities and ceiling are still a subset of the creator's
+(`ProcessMayControlChild`). Waiting and querying exit status, times and pids
+(information classes 0 and 4) need neither a capability nor the subset rule:
+they reveal only how the child ran, and the PEB address stays hidden. Handles
+from `SYS_PROCESS_OPEN` / `SYS_THREAD_OPEN` never carry the mark, and memory
+access, thread context and job assignment keep the debug gate.
+
+Rejected:
+- Requiring `kCapDebug` to use one's own child handle: ordinary launchers and
+  installers do not hold it, so `CreateProcess` + wait + exit code would fail.
+- Letting the creator mark bypass the subset rule for control: a child elevated
+  through the broker after spawn would stay killable by a weaker parent.
+- Applying the subset rule to exit status too: a launcher whose child was
+  elevated could wait for it but never learn how it ended.
+- Returning success when the handle table is full: the caller would get a
+  running process it can never wait on, so the spawn fails before publication.
+- Failing `WaitForSingleObject` for every handle kind without a wait object:
+  only `NULL` fails now; file, console, pipe, job and IOCP handles keep the old
+  immediate success until they gain wait objects.
+
+### Firmware table defects: skip, never guess (2026-12-21, DP-14)
+
+A null or stale XSDT/RSDT entry, a bad optional table (FADT, HPET, MCFG), a port block outside the 16-bit I/O space and a zero-length AML region are each dropped with a WARN; the machine keeps booting without that feature. Only the RSDP, the root table and the MADT stay fatal.
+
+The exception is a table that protects the machine. `AcpiLookupTable` tells "absent" from "listed but unusable" and "an entry could not be read", and a `DUETOS_IOMMU_REQUIRE` build refuses to boot on the last two for DMAR and IVRS. An unreadable entry counts only while neither table was found: with a good DMAR in use, a stale entry elsewhere must not stop the machine. A null entry points at nothing and never counts. The PCIe AER poller asks the same way for HEST, which says whether the firmware owns the error records: on either answer it leaves AER alone.
+
+Rejected:
+- Reporting a malformed table as absent to every caller: the IOMMU code then took "no DMAR" for a successful boot.
+- Panicking on a malformed optional table to make firmware bugs visible: one bad table made the machine unbootable, and the WARN carries the same information.
+- Treating a zero-length OperationRegion as "length unknown": it switched the bounds check off for the whole region.
+- Assuming zero for the untouched bits when the read half of a partial field write fails (meant for write-only registers): it cleared neighbouring control bits. A write covering the whole access unit still needs no read.
+
+### Script budget: charge at the dispatch point, no id index (2026-12-21, DP-16)
+
+Work done inside a builtin or DOM call counts against the script's step budget. Allocating builtins are metered in one place, by the arena bytes they leave behind (`ArenaWorkGuard`); only loops that allocate nothing carry their own charge. Where such a loop has one shared routine, the charge sits there (`StrictEquals`, `ReadAttr`, `SetAttribute`) and the routine takes the `Interp`, so a new caller cannot forget it. Property lookups count their own work (`PropWork`: slots seen along the chain, key bytes compared or copied) and a `PropMeter` charges it; the first 256 slots and 64 bytes of an operation are free, so ordinary objects cost what they did. The budget saturates at zero, so a short single pass may ignore the result and the next evaluated node raises the Timeout.
+
+Rejected:
+- A `Tick()` in every loop of every builtin: dozens of sites, and the next new builtin would miss it.
+- Raising the 5,000,000-step budget: the ordinary-page test and the existing web tests all pass within it.
+- Charging a lookup by `propCount` per object: long keys, long prototype chains and the empty slots that deletes leave behind all went uncounted.
+- A hash per key instead of a charge: an equal key must still be compared in full, and a page can build colliding keys.
+- An id index for `getElementById`: it must follow every attribute and tree mutation, and charging the walk already bounds the cost. Worth its own change if real pages need the speed.
+
+### Short interrupts-off windows for console, /tmp and service calls (2026-12-21, DP-10)
+
+- Both syscall entry paths mask IF and nothing turned it on again, so a handler ran with interrupts off throughout and dropping a lock changed nothing. `sched::TaskIrqWindow` (moved out of `address_space.cpp`, where the TLB shootdown already used it) turns them on around long work when the CPU holds no spinlock, critical section or interrupt frame, and off again after it.
+- `SerialWriteN` holds the serial lock for at most 256 bytes on the wire at a time (a newline is CR+LF), cut at a newline where there is one. `SerialWriteFromTask` adds the window and is what every guest console write uses: native `SYS_WRITE`, the two debug-print syscalls, Linux fd 1/2, `/dev/tty` and `sendfile`. A 4 KiB write used to keep interrupts off for about 355 ms at 115200 baud (calculated); now it is one slice, about 22 ms.
+- RamVol allocates, zeroes and frees frames outside `g_ram_lock` and inside a window (`RamFramePool`). The missing frames are charged to the quota before the lock is dropped.
+- `ServiceObjectPackageGetManifestV1` no longer hashes the package bytes; `ServiceObjectPackageAuditV1` does, at runtime bring-up and before a service is activated or restaged. Self-service control calls from a process that is no service are refused from the lifecycle table alone.
+
+**Owner decision (safe default taken):** corruption of a boot service's package bytes is now noticed when a service starts or restarts, not on the next status query. The bytes are kernel-image memory no program can write, and nothing executes them between those points.
+
+Rejected:
+- Turning interrupts on for every syscall at the entry stub: handlers that rely on IF=0 would all need an audit first. Worth its own change; until then long work opens a window.
+- Opening the window inside `SerialWriteN`: kernel callers that masked interrupts with a bare `Cli()` would get them back in the middle of their own critical region.
+- Zeroing frames outside the lock without charging them first: several callers could then hold far more memory than the `/tmp` quota.
+- Growing a file in chunks under separate lock holds: a grow that fails half-way would be visible to readers.
+- Keeping one lock hold per console write and shortening the syscall's maximum instead: programs would see short writes, and the kernel's own long writes would still block.
+- Dropping the package hash altogether: a service must never start from changed bytes.
+
+### Unwritten file ranges read as zeros on exFAT and NTFS (2026-12-21, DP-17)
+
+exFAT reads stop at ValidDataLength and NTFS reads at the initialized size, also when that is 0; the rest of the file is returned as zeros. An exFAT append zeroes an old unwritten tail on disk before it publishes the new length; growing or shrinking such a file keeps its valid length. `ExfatWriteInPlace` refuses a span past the valid length, because it has no dirent to move that length with. An NTFS record that claims an initialized size but no data size is an empty file.
+
+Rejected:
+- Zeroing the whole unwritten tail when a file grows: a large preallocated file would cost a long write for bytes that already read as zeros.
+- Keeping "0 means unknown" for the NTFS initialized size: the attribute parser always sets it, so the special case only exposed old disk contents.
 
 ### Glyph coverage cache, distance-based anti-aliased strokes, static wallpaper arcs (2026-12-21, fx-aa-glyph)
 
@@ -19194,6 +19288,8 @@ Rejected:
 - `winhttp.dll` and `wininet.dll` share one response-head parser and body decoder
   (`userland/libs/common/duet_http_framing.h`). A connection that ends before the declared
   `Content-Length` or the last chunk is an error, never a short success.
+  Chunk framing has a limit too (4 KiB between two chunks, 64 KiB of trailer): it yields no body bytes and every
+  packet restarts the receive timeout, so without one a server could keep a single read from ever returning.
 - `SO_RCVTIMEO` / `SO_SNDTIMEO` are socket-layer state (`SocketSetRecvTimeout` / `SocketSetSendTimeout`),
   set through `kSockOpSetOpt` in milliseconds; an expired wait returns `-ETIMEDOUT`. Connect and resolve
   keep their fixed kernel limits.
@@ -19333,6 +19429,794 @@ state. Ruled out: claiming only on success (an unbounded number of attempts
 against a source that keeps failing) and dropping the later call (a machine the
 old, later attempt would have seeded would lose its sealed stores for the whole
 boot). The first-boot password drawn after a refused run stays flagged weak.
+
+### Browser fetches: bounded in time, size and stack; nothing cut silently (2026-12-21, fx-net)
+
+- **One deadline per fetch, keyed by task.** `FetchGuardTable` (`apps/browser/fetch_guard.h`) holds the deadline and the cancel counter of the fetch each task runs. DNS polling, the plain and TLS socket reads and the revocation fetch ask it every 250 ms, so a server that trickles bytes, the Stop button and a logout all end the fetch. Before, the 30 s receive timeout restarted on every byte and `stop_requested` was read only after the fetch.
+- **Critical headers fail closed or displace.** `Content-Type`, `Content-Disposition` and `Content-Encoding` join `Location` and `Connection`: oversized ones fail the response, late ones take a non-critical slot. A response with any dropped header evicts the cached entry for its URL.
+- **A prefix is a page, never a file.** Over 384 KiB the browser stops reading and renders the prefix; a download is refused. A body whose `Content-Encoding` could not be undone, checksum included, is refused.
+- **`HttpResultReset`, plus `-Wframe-larger-than=16384` on the call chain.** The debug chain `DoFetch` to `HttpPooledRequest` measured 132,272 bytes against a 131,072-byte stack, because four `HttpResult{}` temporaries were built in frames; it is 42,688 bytes down to `DoOne` now.
+- **DNS pollers share `net/dns_retry.h`.** A caller whose lookup was pushed out waits 150 ms before it asks again, so the lookup that displaced it can finish. The revocation fetcher reads the network configuration again for every attempt.
+- **A URL is refused where it would be cut.** `ResolveUrl` returns `UrlRefStatus` and an empty string when the result is over 255 characters; `StartFetch`, `OmniboxBuildSearchUrl` and `FaviconExtractLinkHref` refuse too. Checking only in `ParseUrl` was not enough, because every caller had already cut the URL to the buffer. A redirect whose host `ParseUrl` cannot hold is refused as well, and a relative reference to a base that does not parse gives no URL: returned as it was, `img/a.png` named the host `img`.
+- **The silence limit belongs to the fetch, not to the connection.** Only an assistant request sets one (`FetchGuardTable::AllowSilence`, its whole 180 s, and only after the request was sent), and the TLS layer asks for it per read; everything else keeps 30 s, handshakes included. A longer wait makes "is the reply whole?" matter, so `AssistantHttpReplyEnd` decides it from the framing: a cut one is dropped, a whole one is taken without waiting for a close, which many servers send late or never.
+- **The receive timeout also holds on a loopback pair.** `SocketRecvStream` polls the pipe once per tick when a timeout is set (a TCB parks until data or the deadline), so the fetch guard is asked. Without a timeout it parks as before.
+
+Rejected:
+- A guard pointer in the transport or `TlsSocketState`: pooled connections outlive the fetch that opened them, so the pointer would dangle or have to be re-pointed on every reuse.
+- Draining the rest of an over-cap page (the previous 2 MiB discard sink): it downloads data nobody reads, and pages over the drain limit failed after all of it.
+- Raising `kMaxHeaders`: it moves the limit an attacker has to pad past.
+- Cutting a long host, path or landed URL to the buffer: `http.cpp` connects to the full name, so the page was compared as another site for `SameSite`.
+- Raising the browser's 256-byte URL buffers: history, tabs, bookmarks and link rectangles all carry one, and a limit remains either way.
+- Blocking public pages that redirect to loopback or private addresses is not decided here; mainstream browsers allow the navigation, and local pages need it.
+
+### PCIe errors are polled; HEST firmware-first is the ownership test (2026-12-21, c-pcie-aer)
+
+- **Decision:** `PciAerPoll` reads and clears AER status from the heartbeat and only reports (log line, ereport, Device Manager count). AER is left alone when an HEST AER entry asks for firmware-first handling or the HEST cannot be walked. `_OSC` is not evaluated.
+- **Why:** a failing drive, riser or slot shows up as link errors first. Polling needs no vector, no root-port setup and no AML, and writes nothing but the status bits it just reported.
+- **Revisit when:** the AML interpreter gains `CreateDWordField` (then request AER control through `_OSC`), or PCIe hot-plug or AER interrupts are added, which need that request.
+
+Rejected:
+- Treating the presence of an `_OSC` method as "firmware keeps AER": nearly every PCIe machine, QEMU's q35 included, has one, so nothing would ever be reported.
+- Enabling AER interrupts and error reporting on root ports: it changes device state and needs ownership that has not been negotiated.
+- A log line per error: some boards raise correctable errors continuously.
+- Making the klog ring copy string values so the device could stay in `dev=`: it grows every entry of every subsystem for one caller. The poller keeps its few distinct lines in its own table instead.
+
+### Kernel vector code runs in short sections, only from assembly (2026-12-21, c-simd)
+
+- **Decision:** the kernel may use SSE2 / AVX2 only between `KernelSimdBegin` and `KernelSimdEnd` (`kernel/arch/x86_64/fpu.h`), and only through the routines in `kernel_simd.S`. Begin saves the live registers into a per-CPU buffer and turns preemption off; End restores them. Interrupt, NMI and nested use is refused, and every caller keeps a scalar path with the same result. First user: the compositor's blend, copy and blur rows (`kernel/drivers/video/blend_rows.cpp`).
+- **Why:** blending was the largest avoidable cost of a compose. On a release kernel under KVM with AVX2, 1000 pixels of constant-colour blend went from 4.1 us to 0.23 us and of per-pixel alpha from 5.9 us to 0.43 us; with SSE2 alone the gain is 5 to 6 times.
+- **Cost:** a section takes about 0.6 us, so blends under 256 pixels and copies under 4096 stay scalar, and a section holds off preemption for at most 32768 blended or copied pixels, or 8192 blurred ones (one row if a row is longer). A section that blurs columns stops after the block of 8 columns that reaches 8192, so it can take 8192 pixels plus one such block.
+- **Revisit when:** something needs vectors in interrupt context, or the scheduler stops saving FPU state eagerly (Begin could then skip the save for a kernel thread).
+
+Rejected:
+- Dropping `-mgeneral-regs-only` for some files: the compiler may then use vector registers anywhere in them, also outside a section and in code inlined from headers.
+- Saving into the Task instead of a per-CPU buffer: the scheduler writes that area on a switch, and a section must not be visible there.
+- Allowing nesting or interrupt use with a stack of buffers: no caller needs it, and an XSAVE per interrupt would cost more than the short loops there.
+- 32-byte or VEX stores to the live framebuffer: a hypervisor that traps the access has to emulate the instruction, and an emulator may not know VEX encodings.
+
+## 2026-12-21 - The gfx clean-frame smoke asks for unchanged recomposes
+
+The ui-ticker composes only when something changed, so the smoke no longer waits for `frames clean` to climb on an idle desktop. `gfx recompose [N]` (1..16, one `CompositorLock` hold, refused at the login gate) composes an unchanged scene and reports the counter deltas; a ui-ticker pass counter shows the ticker runs; the idle window is over a minute so the clock forces a compose. It is ungated like `gfx stats` because COM1 is never an admin line: the work is bounded and the output is counters. The smoke boots `theme=classic`: on the default theme the FPS, CPU and task readouts change while the burst runs under TCG, and a healthy build landed only 2 of 8 clean. Rejected: restoring unconditional 1 Hz recomposes (CPU spent to satisfy a test); lowering the threshold to one clean frame on the default theme (depends on compose speed). Known limit: a ticker that composes on every pass is not distinguishable from one that composes on changed passes, because the CPU readout differs on nearly every pass under TCG (measured 57 composes for 58 passes on a healthy build, 58 for 58 with the change test removed).
+
+### App windows have a solid body; label ink is chosen by contrast ratio (2026-12-21, fx-solid-body)
+
+- **Decision:** on glass themes `WindowDrawInternal` frosts the body only of a window without a content painter. A window with one (`content_fn`, every kernel app) gets solid `colour_client`, as on the flat themes, and the surface colour an app computes for itself (`AppPaletteFor`, `ResolveAppThemeSurface`) is that same colour, unblended. `PaintButton` keeps the theme's label colour when it reads at 4.5:1 on both ends of the face as painted, and otherwise takes the ink `PickReadableInk` returns (`kernel/drivers/video/contrast.h`: the WCAG contrast ratio in integer maths).
+- **Why:** the body of a painter window was blended with `glass_alpha` and not blurred, on the assumption that the painter covers the client area. Settings paints its right half only, so the sharp text of the window behind stood between its buttons. The label rule compared luma: white on Duet Classic's light grey is 85 luma apart and reads at 1.86:1, and the accent fill of a pressed button failed on eight themes.
+- **Rules out:** a translucent body under app content, with or without blur; blending an app's surface colour over `desktop_bg` by `glass_alpha` (it put Settings' panel at 0x10151C beside a 0x141A22 body on Duet; host test `app_surface_solid_body`); and luma-distance thresholds for new ink choices: use `contrast.h`.
+- **Revisit when:** `PickContrastingInk` (`apps/settings.h`) and `ContrastInk` (`alt_tab_hud.cpp`) move to the ratio.
+
+Rejected:
+- Blurring the body of painter windows as well: one more blur per app window per compose, and widgets and text would still stand on a ground that changes with whatever lies behind.
+- Raising the luma threshold from 64 to about 100: luma distance does not track the ratio. White on 0x999999 is 102 luma apart and reads at 2.85:1, so the next theme would fail the same way.
+- Only dark slate and white as fallback inks: neither reaches 4.5:1 on 0x0078D7, 0x8B5CF6, 0x0F8C80 or 0x0284C7 (white stops at 4.49:1 on the first). Black does, so it is the last resort.
+- Floating point for the ratio: not available in kernel paint paths. A 256-entry linearisation table (512 bytes) and one 64-bit divide per ratio stay within 0.008 of the floating-point value (host test `button_ink_contrast`).
+
+### Root buses come from ACPI, and an unknown one refuses rewritten ids (2026-12-21, c-dma-alias)
+
+- **Decision:** `DmaAliasResolve` takes the segment's root buses, read once from the ACPI host bridges (`AcpiPciRootBuses`). A bridge whose bus window reaches another root bus is `Untrusted`. When the machine has several host bridges and one bus number is unknown, every id a bridge rewrites is refused; a function that keeps its own id still attaches.
+- **Why:** a type-1 function on root bus 0 that names root bus 0x40 as its secondary is that bus's only claimant and looks like a real bridge in config space, so it received the DMA mappings of every function there.
+- **Revisit when:** the AML namespace table grows past 512 objects or its walker enters `If` blocks; the "one host bridge found" case can then be trusted on large firmware.
+
+Rejected:
+- Dropping the forged claim and letting the victim attach with its own id. The topology is then known to be hostile or misread; every other bad claim is refused as well.
+- `_CRS` before `_BBN` (the Linux order). The v0 interpreter has no `CreateWordField`, so a `_CRS` method that patches its template would report the unpatched range, usually bus 0. `_CRS` is read when `_BBN` is absent, unreadable or 0.
+- Treating a full namespace table as "root buses unknown" on a machine with one host bridge. Real firmware often declares more than 512 objects, and conventional slots on single-root boards would stop working under `iommu=strict`.
+- Root buses from the ECAM sweep (buses no bridge claims). A forged claim removes its victim from exactly that list.
+
+### Raster ops on a window DC live in the display list (2026-12-21, s-draw-scope)
+
+- `PatBlt` and `Ellipse` with an op that keeps the destination are recorded with that op; the replay combines them with the window's own content, in order. GDI code never reads the framebuffer.
+
+Rejected:
+- Sampling the screen under the window: what is visible there can belong to another process or to the sign-in screen, and a covered or moved window would keep those pixels.
+- Replaying the window into a staging buffer and recording the result as a blit: up to 4 MiB per call against a 256 KiB payload pool, so larger areas were silently dropped.
+
+### A Vulkan submit has one work budget (2026-12-21, s-draw-scope)
+
+- Everything a `vkQueueSubmit` replays charges one budget; when it is used up or the task is being killed, the submit ends with `VK_ERROR_DEVICE_LOST` and a signalled fence. See [Vulkan ICD](../subsystems/Vulkan-ICD.md).
+- Only command buffers owned by the kernel draw to the screen. A draw without an image is a screen draw for them and nothing for a program.
+- SPIR-V steps count the length of an instruction, not only the instruction.
+
+Rejected:
+- A cap on each draw or dispatch: a command buffer holds many of them, and each could stay below the cap.
+- A wall-clock limit: the same frame would pass or fail with the load of the machine.
+- Dropping the fence with the rest of the submit: another thread may wait for it without a timeout.
+- A capability that lets a program draw to the screen: windows and the two gated framebuffer calls already cover that need.
+
+### Program text on the kernel console (2026-12-21, s-draw-scope)
+
+- The message box trace needs `kCapSerialConsole`, like `SYS_WRITE` to the console. Text a program chose is written with `arch::SerialWriteUntrusted`, which keeps it printable and inside its quotes.
+
+Rejected:
+- Counting a missing capability as a sandbox denial: the program asked for a message box, not for the console, and 100 denials end a process.
+- Cleaning inside `SerialWrite`: kernel lines, colour codes and the capability-gated `SYS_WRITE` need the raw bytes.
+
+## 2026-12-21 - AMD CP microcode: files first, GFX9 only
+
+`AmdCpLoadMicrocode` loads and parses PFP, CE and ME before its first register
+write and touches the RLC only when an RLC image is present. The register-pair
+stream runs on GFX9 only.
+
+Rejected:
+- Halting the CP first and leaving it halted on a partial set (the old code):
+  the default install has no firmware files, so every boot stopped a CP that
+  the platform firmware had set up.
+- Streaming the GFX9 way on GFX10/GFX10.3: those parts fetch the images from
+  memory through `CP_*_IC_BASE` and take only a jump table through the data
+  port (Linux v6.12 `gfx_v10_0.c`). It needs a GPU-visible buffer first.
+
+## 2026-12-21 - virtio-gpu: time budget per command, and the driver requests its own restart
+
+A control-queue command gets 500 ms of `MonotonicNs` time. A timeout still
+poisons the queue (the device may own the DMA buffers) and now marks the
+`drivers/gpu` fault domain, also when the fault happens during a restart. The
+fault-domain throttle (5 restarts in 60 s) bounds the retries.
+
+Rejected:
+- A loop count (the old 1,000,000 PAUSEs): it is 10 to 50 ms depending on the
+  CPU, less than an ordinary host hiccup.
+- Reusing the queue after a timeout: a late completion would write into the
+  buffers of the next command.
+- A rate limiter inside the driver: the fault domain already has one.
+
+## 2026-12-21 - IA32_PAT: publish the boot CPU's value, load it on every other path
+
+The CPU that programs write-combining publishes its `IA32_PAT`; AP bring-up and
+S3 resume load that value.
+
+Rejected:
+- Enabling write-combining only after the APs are up: the boot screen would be
+  painted uncached, and S3 would still lose it.
+- Each CPU encoding slot 6 on its own: two places could then disagree, which is
+  the failure this prevents.
+
+## 2026-12-21 - Intel render ring: GGTT mapping required, no physical fallback
+
+`intel::Bringup` maps the ring into the GGTT and refuses without a mapping.
+Ring, store target and batch are all GGTT addresses, and every PTE update
+writes `GFX_FLSH_CNTL_GEN6`.
+
+Rejected:
+- A physical `RING_START` when the GGTT is not up (the old code): the engine has
+  no physical mode, so it would fetch commands from a firmware-mapped page.
+- One flush after the last PTE of a surface: mappings are made once and cached,
+  so the extra uncached writes cost nothing that repeats.
+
+## 2026-12-22 - Intel render ring: verified inside bring-up, kept only for a verified fill
+
+`intel::Bringup` runs the store, batch and 2D fill probes itself and returns
+with the ring armed only if the fill was verified. Otherwise the ring is stopped
+and forcewake released. A ring given up, then or later, is not tried again in
+the same boot, also not by a `drivers/gpu` restart.
+
+Rejected:
+- Probing from the boot self-test (the old code): release builds have none, so
+  the ring held the GT awake there and fills were never enabled.
+- Keeping a ring that executes stores but no fills: nothing else submits to it.
+  Revisit when a second user exists or the fills move to the blitter ring.
+- A new attempt on every restart: it would arm the ring that just failed.
+
+### VMware SVGA II is driven through its registers and UPDATE commands (2026-12-21, g-svga2)
+
+- **Decision:** `kernel/drivers/gpu/svga2.cpp` programs the legacy mode registers, keeps the CPU drawing into the adapter's linear framebuffer and queues one `SVGA_CMD_UPDATE` per dirty rectangle. Each FIFO word is published as soon as it is written.
+- **Why:** this subset exists on every product that offers the adapter (VMware, VirtualBox VMSVGA, QEMU). Publishing word by word needs neither the reserve capability nor a bounce buffer at the wrap, and the commands are five words long.
+- **Decision:** a writer that draws on the live framebuffer between composes presents its own rectangle (`FramebufferPresentRect`).
+- **Rules out:** relying on the next compose to show such pixels: on a present-hook backend there may be no next compose.
+
+Rejected:
+- Screen objects and guest memory regions: QEMU does not have them, and the framebuffer path would still be needed.
+- Blanking with `SVGA_REG_ENABLE = 0` alone: the VGA half then shows video memory as garbage. Its palette is set to black first; the attribute controller's blank bit is not enough, because QEMU repaints for it only sometimes.
+- Blanking by painting the framebuffer black: composes keep drawing into it, and a host window that is redrawn shows them.
+- Changing resolution at bring-up: `GpuInit` runs without the compositor lock, and the compose buffers have the firmware mode's size.
+- A hardware pointer in this driver alone: it needs the backend hook the virtio-gpu cursor queue also needs, and QEMU cannot test it.
+
+### A reservation release under a write lease is deferred (2026-12-22, s-lease-unmap)
+
+- `AddressSpaceReleaseUserReservation` succeeds while a kernel write lease covers part of the range; the last such lease takes the pages out. One change in `mm/address_space.cpp` covers thread stacks, DLL rollback and `SYS_VM_ALLOCATE`. See [Memory Management](../kernel/Memory-Management.md).
+
+Rejected:
+- Refusing leases on reserved ranges: every thread stack is one, and `SendMessage` passes packets on it.
+- Waiting for the lease inside the release: the caller can be the reaper, and a lease holder may sleep on a lock whose owner needs the reaper.
+- Letting each caller retry: the callers have nothing left to do but stop, and a new caller would forget.
+
+### Process exit waits for short address-space references (2026-12-22, s-lease-unmap)
+
+- `AddressSpaceReleaseAsLastOwner` refuses new `AddressSpaceTryRetain` calls, waits until the exiting process holds the only reference, then claims 1 -> 0 in one step. The assertion that the count is already 1 is gone. See [Memory Management](../kernel/Memory-Management.md).
+- The reaper does not do that waiting. It checks before the teardown starts (`AddressSpaceBeginLastRelease`) and retries the whole exit on a later pass while a reference is left. A wait of over a second is logged with the count, on either path.
+
+Rejected:
+- Moving the deferred section and memfd releases to whoever drops the last reference: they would run inside a truncate, under locks chosen by its caller.
+- Only dropping the page-cache subscriptions before the check: a debugger read holds a reference too, and a truncate that already has one is not affected.
+- Waiting without refusing new references: a program that keeps truncating could hold up the reaper.
+- Waiting in the reaper: `SchedSuspendByTid` can park a thread inside the kernel while it holds such a reference, and then no process in the system would be reaped.
+- Putting aside only the address-space step: the section, memfd and io_uring releases and the Exited state all depend on it, so the exit would have to be cut in two.
+- Not parking a task that holds a reference: suspension acts at the next schedule, and every holder would need its own marking.
+
+### Storage waits and direct DMA: a buffer goes back only when the device cannot touch it (2026-12-21, a-disk-dma)
+
+- **Completion waits:** NVMe, AHCI and virtio-blk block with `sched::WaitQueueBlockIfSequenceUnchangedTimeout`. The interrupt handler bumps a sequence before it wakes, and the enqueue re-checks it under `g_sched_lock`. The 1-tick (virtio-blk: 2-tick) timeout stays as a counted backstop.
+- **NVMe direct DMA:** the PRPs name caller pages only for dword-aligned direct-map memory inside the controller's IOMMU domain, on a function whose bus mastering can be cut. A failed transfer returns once the command was aborted and its CQE consumed, the reset was confirmed, or bus mastering reads back 0. If the hardware refuses all three, the request never returns: one hung I/O on an offline controller instead of a device writing into memory that has a new owner.
+- **AHCI:** a port whose engine will not halt while its command names a caller's memory costs the whole HBA its bus mastering. Its other ports go offline until the next hotplug poll has reset the HBA. If the command names only driver memory (IDENTIFY, flush, TRIM), that page is kept and the other ports are left alone.
+
+Rejected:
+- Polling before the sleep: the wait no longer loses wake-ups, and no measurement showed a gain that would pay for the CPU time.
+- Trusting `ctrl.faulted` after a failed direct transfer: another thread's `QuiesceController` sets it before the reset has taken effect.
+- Resetting the AHCI HBA from the failing request itself: that needs every port's lock, and a sibling may hold its own for 30 s. The poll only try-locks and comes back.
+- Spinning the ports up (PxCMD.SUD/POD) only right after that HBA reset: S3 clears the same bits, also on ports that were offline or empty when the machine went to sleep. The hotplug poll sets them on every offline port, without waiting for the link.
+- Quarantining the caller's pages when DMA cannot be stopped: the driver does not own them, and the block layer has no way to take them away from the caller.
+
+### xHCI bulk chains end at the Link TRB (2026-12-21, a-disk-dma)
+
+`XhciBulkSubmitChainByToken` queues at most the TRBs left before the ring's Link TRB and returns the byte count; the caller sends the rest as a second transfer. That costs one extra doorbell per 255 TRBs.
+
+Rejected:
+- Chaining across the Link TRB: xHCI 4.11.7.1 allows it only at a max-burst boundary (up to 16 KiB on SuperSpeed), which page-sized pieces do not guarantee.
+- Padding the ring's end with No Op TRBs: an emulated controller may treat them as zero-length packets, and a Bulk-Only device stalls on an unexpected one. Not tested, avoided.
+- One 64 KiB contiguous staging buffer: a stick plugged in late would fail to bind on fragmented memory. Separate frames cost 16 TRBs instead of one.
+
+### No flush elision in the block layer (2026-12-21, a-disk-dma)
+
+Skipping a device flush when nothing was written since the last one was measured first and dropped: in a boot, a login, 30 s idle, ten FAT32 shell operations and a shutdown, 0 of 218 NVMe flushes had no write before them (counted from QEMU's `-trace pci_nvme_io_cmd` log). FAT32's barriers already sit between writes. The bookkeeping would add a way to lose data and save nothing. Fewer barriers per operation (a FAT32 create issues 5 to 9) is where the time is. Revisit only if a workload shows redundant flushes, such as repeated `fsync` with no writes.
+
+### FAT32 clusters over 4 KiB are moved in scratch-sized pieces (2026-12-21, a-fat32)
+
+`Fat32Format` chose 8 to 32 KiB clusters above 8 GiB while the mount path refused a cluster larger than its 4 KiB scratch, so the installer erased such a disk and then failed. Volumes with clusters up to 64 KiB now mount. All cluster contents go through `NextClusterPiece` (`fat32_geometry.h`), whose result cannot exceed the staging buffer in use (the 4 KiB scratch, or a heap block of up to 64 KiB, see below); the three hand-written "whole cluster" copies in append, in-place write and offset write became one pair of helpers, `StoreRun` and `StoreInChain`. `Fat32Format` runs the mount path's geometry check before its first write.
+
+Rejected:
+- A 64 KiB scratch per volume: 1 MiB of static memory for 16 slots, and a one-byte update would read and write 64 KiB. The piece loop touches only the sectors involved.
+- Capping the formatter at 4 KiB clusters: hides the installer failure, but FAT32 media formatted elsewhere stay unreadable and the FAT grows to 16 MiB per 16 GiB.
+- Letting a directory grow to the 64-cluster search bound: past 2 MiB every walk fails (FAT limit), which would hide all of its entries.
+
+### FAT32 folders are renamed by moving one record; `..` settles a torn move (2026-12-21, a-fat32)
+
+Files used to rename a folder by copying the tree and deleting the original. `Fat32RenameDirAtPath` plants the new record, rewrites `..` if the parent changed, then retires the old record, with a flush after each step. After a power cut with both records on disk, the mount scan keeps the record in the directory that `..` names.
+
+Rejected:
+- Rewriting `..` last: a cut before it leaves one record and a wrong `..`, a damaged volume that no duplicate scan would notice.
+- Retiring the old record first: a cut leaves neither name.
+- Letting `Fat32RenameAtPath` take folders: the Linux and Win32 rename calls use it and check only two paths, so a program could prepare a tree and move it over protected paths. They stay refused until they check every entry.
+- Carrying on after the device failed both the move and its undo: two records own one folder, and deleting either empties the other. The volume turns read-only until it is mounted again.
+
+### FAT32 file data is staged in a heap block of up to 64 KiB (2026-12-21, a-fat32)
+
+Reads used one disk command per 4 KiB. Clusters that are adjacent on disk are now read with one command of up to 64 KiB, through a heap block that lives as long as the call (`StagingBuffer`), with the 4 KiB volume scratch as the fallback when the heap is full. The FAT cache holds a 4 KiB window instead of one sector.
+
+FAT32 does not know the disk's own command limit: each block driver splits a request that is too long for one command. NVMe drives may allow less than 64 KiB (MDTS), so `NvmeDoIo` must split there instead of refusing.
+
+Rejected:
+- Reading straight into the caller's buffer: saves one memory copy, but a stack or vmap buffer is bounced by the block layer anyway, and an odd address would go to AHCI, whose data address must be even.
+- A permanent 64 KiB buffer per volume: 1 MiB of static memory for 16 slots, almost always idle.
+- Commands over 64 KiB: that is the block layer's bounce size and what the NVMe driver stages in one command; the gain beyond it is small.
+
+### FAT32 growth writes data into free clusters before it marks them (2026-12-21, a-fat32)
+
+An append marked, zeroed, linked and filled each new cluster on its own, about 11 commands per cluster. `Fat32BuildChain` now takes free clusters in runs, writes the data first, then all marks and links per FAT sector, and only then does the caller flush, link the chain to the file, flush and store the size. The two invariants (I1, I2) are unchanged.
+
+Rejected:
+- Marks before data (the old order): a failed data write then has marks to take back. Under the volume lock nobody else can take a free cluster, so data first is safe, and a power cut leaves only bytes in free clusters.
+- Linking the tail in the same write as the new marks: one flush less, but when the marks span FAT sectors a power cut can keep the link and lose a mark, and the file then leads to a free cluster that another file may get.
+- Skipping the flush when only the first new cluster shares the tail's FAT sector: the same fault, for the clusters behind the first.
+- Zeroing every new cluster before the data: doubles the writes; only the part of the last cluster behind the data can show old contents.
+
+### A KFile retains the process that owns its storage (2026-12-21, s-dirfd-owner)
+
+- `KFileCreateWithOwner` takes one strong `Process` reference; `KFileDestroy` drops it after the release callback and after freeing the KFile. Whoever holds the last KFile reference, the callback finds a valid process. There is no cycle, for the reason a pidfd has none: the fd table is drained when the last task exits, not when the last reference goes.
+- Every path that shares or stores descriptors refuses an owner-bound file all the same (`ipc::KFileIsOwnerBound`): `sendmsg(SCM_RIGHTS)` answers `EINVAL` before anything is sent, `epoll_ctl` answers `EPERM`, and `fork`, `pidfd_getfd` and object transfer keep their own checks.
+- The exit sweep (`fs::DirSnapshotCloseAll`) closes each slot under `win32_file_lock`, like every other close.
+
+Rejected:
+- Only the refusals: each new holder of a KFile would have to remember the rule, and two did not.
+- Only the reference: a queued message or a watch would keep an exited process's header for a descriptor nobody else can use.
+- Moving the snapshot into the KFile: the Win32 directory handles use the same `win32_dirs[]` slots, so there would be two storage paths.
+
+## 2026-12-21 - A kernel object's name lives as long as its open handles
+
+The registry takes a name out when `KObject::handle_count` reaches 0, through a
+hook on the object (`last_handle_closed`), and refuses a new name when the quota
+(64 per process tree) or the table (256, 32 of them for `Global\`) is full.
+
+Rejected:
+- Evicting the least recently used name at the cap: the ninth name of a tree
+  dropped a mutex that was still held, and the next create under that name made
+  a second lock. Looking for an unused entry first only makes it rarer.
+- Checking `handle_count` again under the registry lock, but handing out plain
+  references: between Find and the handle-table insert the opener has no count,
+  so a close in that gap would end the name of an object about to be used. Find
+  and Register therefore hand out a count with the reference.
+- A direct call from `handle_table.cpp` into the registry: the handle table
+  would depend on one of its users, and every test that links it as well.
+- An unnamed object when the kernel refuses the name (the PE32 DLL did this): a
+  private lock that both programs believe they share.
+
+## 2026-12-21 - Pipes are charged to the process and to its spawn tree
+
+`PipeOwner` carries both identities; a pipe is refused when the process holds 32
+or its resource domain 64 of the 256 slots.
+
+Rejected: a cap per process only (a program with one child took every user slot
+of the old 16) and one integer mixed from PID and domain (it can only count one
+of the two). Live counters per owner were not worth it: every path that frees a
+slot would have to keep them right, to save a short scan when a pipe is made.
+
+## 2026-12-21 - A named-pipe client holds a token for its session, not the slot
+
+`PipeConnect` hands out `kPipeClientBit | session << 8 | slot`, takes one client
+at a time and stays busy until the server disconnects. A disconnect moves the
+client's references to `stale_refs`; every later call with the old token sees end
+of file or a broken pipe.
+
+Rejected:
+- Emptying the ring on disconnect and nothing else: a client that was still open
+  waited for ever, or read what the server wrote for the next one, and a client
+  that connected before the disconnect lost a request it had written with success.
+- Marking the bytes in the ring with their session: the ring would need records,
+  and Linux pipes, sockets and splice share it.
+- A new pool slot per session: a server's handle would have to move to another
+  slot while its other threads use it, and a connect could then fail for the quota.
+- `FlushFileBuffers` that returns at once, with a disconnect that lets the client
+  drain the ring first: Windows drops unread data there, and the next client could
+  not connect until the old one had read everything.
+
+### TCP: 64-bit connection ids, own destination only, ACK checked before any state (2026-12-21, s-tcp-peer)
+
+- **`TcbId` is 64 bits, 48 of them generation.** The remote side decides how often a slot is reused, so the id must not come round while the machine runs.
+- **The destination address is checked in `tcp::OnSegment`**, against the interface snapshot that is also used for the lookup.
+- **An unacceptable ACK (RFC 5961 5) ends processing** before the peer MAC, `ts_recent`, keep-alive state, data or FIN. Replies are limited per connection. This extends entry 069, which gated on the sequence number only.
+
+Rejected:
+- Using the 23 spare bits of a 32-bit id: about four million short connections wrap it, which a fast link reaches in seconds to minutes.
+- Holding a slot until its last reference is gone: a program that ignores a dead socket would then keep a slot of the shared table.
+- One reply limit for the whole machine: its use can be measured from outside and reveals other connections.
+- Checking the destination before the firewall: the verdict would not change, and the check would be away from the address the lookup uses.
+
+## 2026-12-21 - An empty PCI slot proves that a NIC stopped, dead registers do not (d-nic)
+
+The wired NIC drivers free DMA memory only after a proof that the card cannot
+write to it: bus mastering read back as off. A pulled card can never give that
+proof, so its rings stayed quarantined and `drivers/net` could not restart.
+`PciFunctionAbsent` (vendor/device id reads as ones, four times) now counts as
+the proof. No function claims the address, and one that comes back was reset,
+which clears its bus-master enable bit.
+
+Rejected:
+- All ones from the card's registers as proof: MMIO decode can be off, or the
+  link can be down for a moment, while the function still masters the bus.
+- The same rule for virtio-net: its `0xFF` status path keeps DMA on purpose, and
+  the host behind it is not a card in a slot.
+- Letting the worker acknowledge a lease that was not retired: the acknowledge
+  would then no longer mean that the owner asked for the stop.
+
+## 2026-12-21 - DHCP timers run from the 1 Hz health poll (d-nic)
+
+`DhcpTick` is called from `NetHealthPoll`, before that function looks at the NIC
+registry, so USB adapters are served too. A NAK does not send the next DISCOVER
+itself; the next tick does.
+
+Rejected:
+- A task or timer of its own: one second is fine enough for waits of 4 seconds
+  and more.
+- Answering a NAK at once: a host that refuses everything could then make us
+  send at wire speed from the receive path.
+- Remembering a server that offered and stayed silent, to ignore it: its
+  identifier is whatever it writes into option 54.
+- Keeping an address after its lease ran out until a new one arrives: the server
+  may have given it to somebody else (RFC 2131 4.4.5).
+- `TickCount()` as the clock of the deadlines: it stands still in S3, so an
+  address that ran out overnight stayed in use. Moving the deadlines in
+  `NetSuspendResume` instead would need a second place that knows them all.
+
+## 2026-12-21 - The Bluetooth host scans only for a reason and never re-pairs by itself
+
+Without a trusted bond that waits for its device the radio does not scan. An
+automatic reconnect that fails backs off per bond (2 s to 60 s). A bond whose
+key the device refuses stays until an admin runs `bt forget`.
+
+Rejected:
+- Scanning from attach on: the controller works, and every stranger's advert is
+  parsed, for a machine that has no Bluetooth device.
+- One global back-off: a stranger copying one bonded address could then delay
+  the reconnect of every other device.
+- Pairing again when the stored key is refused: a device with a copied address
+  refuses it just the same, and would take over the bond of a trusted keyboard.
+- Announcing a signalling MTU above 48 octets on classic links: one packet of
+  two-octet commands would earn a reply each and fill the shared send queue.
+- A writable or per-link GATT server: nothing needs it, and a shared read-only
+  table leaves a peer nothing to change.
+
+### Bars inside a window cast no shadow; launcher inks are chosen by contrast (2026-12-21, fx-toolbar-launcher)
+
+- **Decision:** `AppToolbar` paints only inside its bounds and ends in a 1 px hairline (the app palette's `line` on Aurora themes, `window_border` on bitmap themes). The Quick Launcher resolves every colour against the fill it lands on (`quick_launcher_ink.h`): on-accent ink on a solid accent row, muted ink stepped from alpha 166 to 200 where 166 misses 4.5:1, the accent as a field outline only when it has 3:1. A result row starts with an icon, not a text tag. On the 8x8 path a desktop icon's name is drawn transparently inside a one-pixel outline on all eight neighbours; only the hovered icon gets a bar. The on-accent ink is whichever of `#0B0E13` and white has the higher contrast ratio on the accent (`QuickInkOnAccent`, review of 2026-12-22). A role app's window is titled as the launcher catalog lists the app.
+- **Why:** the picture review of 2026-12-21 found a dark band above and below every app toolbar on ten themes, white on a yellow selected row (1.07:1) on High Contrast, tag text at 1.02:1, and icon names in black bars on the five bitmap themes.
+- **Rules out:** a shadow on a control or bar that is flush with its window; a fixed white (or any fixed ink) on an accent fill; a row tag that is text in the tag's own colour; a hard drop shadow as the bitmap themes' stand-in for elevation; an opaque text cell over a wallpaper; a luma threshold for the on-accent ink; a second name for an app in its window title.
+
+Rejected:
+- Keeping the toolbar shadow and clipping it to the client area: it still darkens the body under the bar, and a bar flush with its window has no height to cast from.
+- `OverlayContrastInk` (notify.h) for the selected row: its inks are the toast's, not the design's on-accent pair. The file-local rule here is the one `UiOnAccent` (lane b1-type-chrome) implements and is to be replaced by it once both are on one branch.
+- Floating-point WCAG math in the painter: a 256-entry sRGB table gives the same ratios to within 0.01.
+- The on-accent ink by Rec. 601 luma above 140 (the first version here): with tactility off it wrote white on Duet Light's teal at 4.13:1 and on Duet Violet at 4.23:1, where near-black has 4.68 and 4.56.
+- Choosing an 8x8 icon name's ink by its ratio against `desktop_bg`: the wallpaper paints its own colours over that value (Duet Classic shows #118E8E where the table says #008080), so the name carries its own outline instead.
+
+### Overlapped socket calls ignore the socket timeouts (2026-12-22, m-storage-net)
+
+`SO_RCVTIMEO` and `SO_SNDTIMEO` bound blocking calls only. When the kernel reports a timeout to an overlapped
+`WSARecv` / `WSARecvFrom` / `WSASend`, `ws2_32.dll` asks again in place, and stops when `closesocket` ran for the
+handle since the operation was posted.
+
+Rejected:
+- Putting the operation back into its slot and going on with the next one: a second receive on the same socket would then get the data of the first.
+- Clearing the kernel timeout for the length of the call: a blocking `recv` on another thread would lose its limit.
+
+### Idle CPUs wait on a line of their own, with interrupts masked (2026-12-21, c-cpu-power)
+
+- **Decision:** On bare metal with MWAIT's "masked interrupt ends the wait" extension, the idle task publishes, monitors and retires a per-CPU wake line with IF=0. `SmpSendReschedIpi` stores to an open line instead of sending an interrupt. The MWAIT hint is C1, C1E or C6 from the shorter of the last and the average idle length.
+- **Why IF=0:** with interrupts on, the tick can switch to another task while the line still says "waiting"; the next waker then stores to a CPU that is not looking, and its task waits for the following tick.
+- **Rules out:** wake by store without `CPUID.05H:ECX[1:0]`, and under a hypervisor (QEMU TCG advertises the extension and faults on it). Those keep the plain wait.
+
+Rejected:
+- Monitoring `need_resched` itself: it shares a line with fields the owner writes all the time, and a remote store to it would race the owner's read-and-clear.
+- C8 and deeper: up to 0.9 ms to wake, and the 10 ms tick keeps idles too short to pay for it.
+- Judging the self-test by slow rounds: boot work on the same CPUs makes rounds slow too. The waker leaves the time of its store in the line instead, so a store the MWAIT missed is found by its age (over 0.5 ms) although the next tick hides it.
+- A per-model latency table like Linux's intel_idle: one conservative break-even (800 us, the largest among the named models) needs no upkeep and cannot pick a state too early.
+
+### HWP and CPPC behind their own switch (2026-12-21, c-cpu-power)
+
+- **Decision:** `cpufreq=auto` lets the hardware pick the frequency and sets only its energy preference from the scheduler's power bias. It is separate from `cpufreq=tune` and off by default. It answers the question the 2026-07-29 entry left to "a future EPP / idle-governor slice": HWP may be enabled, but only when the person booting asks for it.
+- **Why not the default:** the enable bits cannot be cleared until reset, and no real part has run this code. Turning it on by default needs the owner's decision after a bare-metal measurement.
+- **Rules out:** writing the preference on a part whose CPUID does not offer the field, enabling CPPC before its capabilities read back as a usable window, and a policy that overwrites an operating point set by hand.
+
+Rejected:
+- Applying it once at boot: APs come up later, the power policy changes with AC and battery, and S3 resets the registers. The environment monitor's tick covers all three.
+- 255 as the power-save preference: the system chooses this step by itself, so it must not make the desktop feel slow.
+
+### Win32 audio DLLs play from an engine thread in the process (2026-12-21, lane g-win-audio)
+
+- `userland/libs/common/duet_audio_engine.h` is included by winmm, winmm_32, xaudio2_8, mmdevapi and dsound.
+  One thread per DLL and process mixes 10 ms blocks and keeps 50 ms queued in the kernel ring. This replaces
+  the "synchronous XAudio2" decision of 2026-12-13 (w3e-g4): the ring takes at most 83 ms and does not block,
+  so it never paced anything.
+- Completion (`WHDR_DONE`, DirectSound status, WASAPI clock) follows what has been heard, from
+  `SYS_AUDIO_DEVICE_INFO` op 10. XAudio2 buffer callbacks follow processing, as on Windows.
+- Callbacks run on the engine thread with no lock held. DLLs join the thread on the last release, because
+  FreeLibrary really unmaps the code.
+- Each DLL is a kernel stream of its own (third argument of `SYS_AUDIO_WRITE`, 0..7), with its own write
+  position and level. With one level per process an engine took the other DLL's sound for its own queue and never
+  mixed. A USB output sums the streams in its ring, as the HDA ring does.
+
+Rejected:
+- A blocking `SYS_AUDIO_WRITE`: the caller's thread would still be the mixer, two voices would still play one
+  after the other, and a refilled XAudio2 voice would still hold `Start`.
+- Counting the outstanding frames in each engine over one write position per process: nobody would starve, but
+  two DLLs would still play one after the other at half speed.
+- Reading the raw DMA position (op 8) from the DLLs: it wraps every 85 ms and does not say what is queued.
+- An audio server process: it needs a shared-memory port and a policy for its caps; the per-process engine can
+  move behind one later without a change to the DLLs' front ends.
+
+### BARs are recorded at the first enumeration, whatever the log level (2026-12-22, n-pci-bars)
+
+- **Decision:** `PciEnumerate` records the BARs of every type-0 function new to the boot before it decides whether to print the device table. The serial trace (`core::SerialTraceEnabled`) gates the printing only.
+- **Why:** the record is not log detail. `PciValidateMsixBar` compares an MSI-X table with every other device's BARs and accepts everything while the record is empty, and a set that is missing after boot would be sized later, under a bound driver (see "PCI rescans log cached BAR sets", 2026-12-13).
+
+Rejected:
+- Sizing in the print loop and never printing a function that was not sized at boot. That stops the late sizing but leaves the MSI-X check without data on a release boot.
+- Sizing on demand in `PciValidateMsixBar`. The other devices already have drivers by then.
+
+### The virtio-blk self-test writes only to a marked disk (2026-12-21, s-disk-safety)
+
+- `VirtioBlkSelfTest` writes only when sector 0 starts with the marker that `tools/qemu/make-scratch-disk.sh` puts there; any other disk gets the read-only lanes. This replaces the rule "no partition signature" of the 2026-06-10 IRQ-completion entry. See [Virtio](../drivers/Virtio.md).
+
+Rejected:
+- Recognising foreign content (file system and container signatures): the list is never complete, and a miss costs the user's data.
+- Taking an empty sector 0 as "unused": several file systems leave it empty.
+- Saving and restoring the old sectors: a reset in between still loses them.
+
+### DuetFS compares names that share a CRC32 in passes, not in pairs (2026-12-22, s-disk-safety)
+
+- `count_duplicate_dirent_names` splits all colliding names by their next eight bytes, one pass over the directory at a time. The result stays exact and the work is bounded by the name length. See [DuetFS](../filesystem/DuetFS.md).
+
+Rejected:
+- A limit per hash group with "corrupt" beyond it: such names are valid, and any program that may write to a volume could make a directory unreadable.
+- A second, unkeyed hash: it only moves the collision.
+- Keeping all names in memory: up to 1.8 MiB per listing.
+
+### A key's release names its press; EP0 is recovered on the spot (2026-12-22, m-usb-input)
+
+- **Every keyboard decoder remembers the code each held key sent** (`HeldKeys`) and releases that code. Ruled out: releasing every key when a modifier changes (a game loses the held key) and translating the release with the modifiers of the press (the layout or Caps Lock can change too).
+- **A failed control transfer recovers EP0 before it returns**, whoever asked. Ruled out: recovery in the callers (the next caller finds a halted endpoint) and a port reset (it drops the device's other interfaces).
+- **A STALL on the LED report is an answer, not a failure**: that interface is not asked again until it is plugged in again. A timeout keeps its retries.
+- **One mutex owns the 8042 while the system runs**; a keyboard command waits for a restart or a sleep to finish. Ruled out: a "busy" flag that makes the command give up (a Caps Lock press during a restart would leave the light wrong, and a check before the write still races) and telling keyboard and mouse bytes apart by the status register's aux bit (some emulated controllers do not set it).
+- **The PS/2 keyboard and mouse are one suspend participant.** S0ix and a refused suspend resume in reverse order, and the keyboard's start-up switches the mouse port off.
+
+### Interrupt-driven driver tasks sleep on a shared gate with a 1 s safety timeout (2026-12-21, a-pollers)
+
+- **Decision:** xHCI, virtio-net, virtio-input and virtio-console tasks block through `kernel/drivers/irq_poll_gate.h`: the interrupt handler bumps a sequence before it wakes, and the scheduler re-reads that sequence under its own lock before it blocks. The timeout is 1 s; work found by it with no interrupt counted puts that device on a 1-tick poll until 16 announced passes in a row prove the line again.
+- **Why:** the old waits had to time out every tick because a wake could land between the ring check and the enqueue, so every MSI-X device still woke its task 100 times a second.
+
+Rejected:
+- An untimed block once the race is closed: a controller that drops one interrupt would silence USB input or the network for good.
+- Staying on the 1-tick poll for good after one miss: a single late message would cost the idle machine 100 wakes a second until reboot.
+- Letting klog producers wake the virtio-console worker: they run under arbitrary locks, the scheduler's included. A timer callback looks at the queue instead.
+
+### COM1 input, the klog drain and the TCP timer sleep until there is work (2026-12-21, a-pollers)
+
+- **Decision:** COM1 receive uses ISA IRQ 4 with a ring; the serial-input task keeps a 1 s safety look. The klog doorbell is watched by a cyclic timer callback that wakes `klog-drain`. The TCP timer keeps its 50 ms period while any non-listening TCB is in use and parks otherwise.
+- **Why:** they woke an idle machine 50, 50 and 20 times a second. Serial echo latency fell from about 10 ms to 1 ms.
+
+Rejected:
+- Waking `klog-drain` from the producer: `klog` runs under the scheduler lock too.
+- A next-deadline sleep for the TCP timer: every place that arms a deadline would have to wake the task, and one missed place stalls a connection. A wake at connection creation has four call sites, all through `MarkTcbLive`.
+- Dropping the serial safety look: COM1 is the CI control channel.
+- A prompt that reads the UART itself while the interrupt is on: the interrupt takes the answer first and the shell runs it as a command. Every COM1 read goes through the one ring, and the image guard prompt captures it (`SerialRxCaptureBegin` / `End`) for as long as it is up.
+
+### e1000e (82574L) receives through one MSI-X vector and keeps the poll as fallback (2026-12-21, a-pollers)
+
+- **Decision:** `8086:10D3` binds MSI-X entry 0, maps RX queue 0, TX queue 0 and other causes to it and unmasks only RX queue 0. The handler masks the cause and wakes the worker; the worker clears the cause, drains, unmasks and sleeps on the shared gate. The vector is freed after bus mastering is off and taken again on restart. `e1000-msix=0` forces the old 10 ms poll; `8086:100E` and `8086:100F` have no MSI-X and always poll.
+- **Why:** an idle NIC cost 100 wakes a second and every received frame waited up to 10 ms (ARP round trip 6.6 ms median, 0.4 ms now).
+
+Rejected:
+- One vector each for RX, TX and link: TX completions are reclaimed on send and the link is read by the health poll, so two of them would only add wakes.
+- Keeping the vector across a restart: `IrqFreeVector` waits for a running handler, so returning it is safe and leaks nothing.
+
+### Wi-Fi: choosing between access points of one name (2026-12-21, g-wifi)
+
+- **Decision:** `MlmeConnect` judges every scan entry with the wanted SSID, skips the ones this station cannot use
+  and takes the best of the rest (SAE before WPA2-PSK). An entry with any WPA3-Personal AKM (00-0F-AC:8, 9, 24, 25)
+  that cannot be used blocks WPA2-PSK entries of the same name; `desired_bssid` is the explicit way around it.
+  Among beacons with one BSSID and name, the element that leaves this station no WPA2-PSK join is kept
+  (`MlmeWpa3RulesOutPsk`), in any order of arrival; `desired_bssid` does not override that.
+- **Why:** ending the search at the first unusable entry let any access point with a borrowed name block a join.
+  Skipping an unusable WPA3 entry and joining a WPA2-PSK one instead would let the same attacker obtain a handshake
+  for offline passphrase guessing.
+- **Rules out:** a silent fall-back to WPA2-PSK while the scan table holds a WPA3-only element of that network, also
+  when a forged beacon copies its BSSID; and letting the last beacon of a BSSID decide.
+- **Limit:** a WPA3 access point that was not heard, or that a flood of stronger beacons pushed out of the table in a
+  scan without `ssid_filter`, cannot block anything. Nor can one heard only through beacons that hide its name: a
+  named beacon with the same BSSID replaces that entry, whatever it offers.
+- **Revisit when:** saved network profiles exist; a profile can remember that a network was WPA3.
+
+### Wi-Fi: scan completion and the full scan table (2026-12-21, g-wifi)
+
+- **Decision:** a driver ends its scan with `WirelessDeliverScanComplete`; `MlmeScanAndWait` waits for that or for its
+  timeout. When the 32-entry table is full, a new entry replaces the weakest one if it is stronger; the SSID named in
+  `ssid_filter` outranks all others, and its WPA3 entries outrank its other ones, those that leave no WPA2-PSK join
+  first. An entry is one BSSID with one name. Every scan has a number that the driver returns with its completion; the
+  end of an earlier scan is ignored.
+- **Why:** the first beacon used to end the wait, so networks on later channels were never found, and the first 32
+  beacons kept every later one out.
+- **Rules out:** drivers that never report completion (each scan would take the full timeout), using
+  `scan_completed_tick` as the end-of-scan signal, and telling entries apart by BSSID alone (one forged beacon with
+  another name would remove a network).
+- **Revisit when:** a hardware `WirelessDevice` exists; the wait can then sleep on an event instead of yielding.
+
+## 2026-12-21 - The image guard judges a streamed PE by its import tables
+
+For a PE of which only the header prefix is in memory, `GateStreamedPe`
+reads the import and delay-import tables through the loader's byte source.
+Import data that cannot be followed is a Warn, never an Allow. An image held
+whole keeps the text search for injection names and gets a descriptor count in
+place of the search for ".dll".
+
+Rejected:
+- Judging names from the tables for every image: the text search also finds
+  names a small program passes to `GetProcAddress`, so this would weaken it.
+- Scanning the whole streamed file as text while it is hashed: large ordinary
+  programs (browsers, engines, debuggers) carry these names as strings, and
+  the scan would refuse them again for being large.
+- Allowing a streamed image whose tables cannot be read: a damaged table would
+  be the way past the check.
+
+The binder reads the names later, from the mapped image, after relocation. It
+collects the injection-family names it bound, and the guard is asked again when
+one of them was not in the summary.
+
+Rejected:
+- Following the relocation table in the guard's walk and refusing every target
+  in the import data: relocations can rewrite the relocation table too, and the
+  binder's own writes into address tables would need the same treatment.
+- Judging only after binding: a file the guard refuses would be mapped in full
+  first.
+
+"Allow always" answers the question on the screen, so the exception for a
+streamed image is stored only after `GateBoundPeImports` passed, and the last
+answer is the one that counts. An exception covers whatever the file binds, at
+any load address, and a start with one reads no tables. The bound names can
+depend on the load address, so a crafted file can show harmless names on the
+start where the admin answers "always" and bind others later. The same file
+could look those names up with `GetProcAddress`, which the guard does not see
+either.
+
+Rejected:
+- Storing the exception at once and ignoring it for the second question only:
+  when the admin refuses that one, the next start would pass without a word.
+- Asking about the bound names in spite of an exception from an earlier start:
+  "always" would then not mean always. It would take storing the judged names
+  with the exception.
+
+## 2026-12-21 - The canary wall lists only names no ordinary program writes
+
+A match fails the call and ends the program in every mode, so the list holds
+DuetOS's own sentinels, the per-boot random names and ransomware-only
+extensions. `wallet.dat`, `id_rsa`, `important.docx` and the like, and `.lock`,
+`.enc`, `.aes`, `.rsa`, `.pay` and `.crypto`, are gone.
+
+Rejected:
+- Keeping the bait names and exempting trusted programs: the wall cannot tell a
+  trusted program saving a file from one that was taken over.
+- Logging instead of ending the program for ordinary names: git and Cargo would
+  fill the event list with every commit and build.
+- Bait files placed by the kernel under such names, matched by file identity:
+  sound, but nothing creates bait files today; the sentinels stay until then.
+
+## 2026-12-21 - A withdrawn elevation prompt keeps the keyboard while the user types
+
+An elevation request is withdrawn when its program is killed or after two
+minutes. The prompt closes with it, except when it opened or a key was typed in
+the last ten seconds: then it stays until Enter, Esc or ten quiet seconds, and
+uses nothing. After the quiet time an internal wake or a key from a remote
+client closes it, never a local key press.
+
+Rejected:
+- Closing at once in every case: a program could end its own request while the
+  password is being typed and read the rest in its focused window.
+- Closing at once when nothing was typed yet: the program could end its request
+  just before the first key and read all of it.
+- Restarting the two minutes at each key: the asker's wait would then depend on
+  the prompt, and a stuck key would hold the slot for ever.
+- Handing the open prompt to the next request: the text was typed for another
+  program's name and right.
+
+## 2026-12-21 - A stored login lockout is bounded when it is loaded
+
+The deadline is a time on the since-boot clock, so it means nothing after a
+reboot. Loading the store bounds it to 60 s from now; a lockout that is over is
+stored as none.
+
+Rejected:
+- Dropping every lockout at boot: a restart would then buy five more guesses.
+- Storing wall-clock time: the clock can be set, and can be wrong at boot.
+- Storing the time left: it is only right if the store is rewritten while the
+  lockout runs.
+
+### A restored theme is published by `SessionRestoreApply`, once (2026-12-21, fx-theme-restore)
+
+- **Decision:** `SessionRestoreApply` compares the theme id before and after it applied `SESSION.CFG` and calls `ThemeApplyToAll` once and composes one frame, under `CompositorLock` and after the session mutex is released, when it changed. `theme <name>` in the shell publishes and repaints even when that theme is already current.
+- **Why:** `ThemeSet` switches the id only. The dock, menus, window frames and buttons keep the colours published before the session is read, so every restart with a saved theme other than the boot theme showed two themes mixed.
+
+Rejected:
+- Publishing in the `theme=` branch of `ApplyOne`: the boot self-test feeds that branch a theme and puts only the id back, so its colours would stay on screen; it also runs with the session mutex held, and the session self-checks take the compositor lock first.
+- Publishing inside `ThemeSet`: it is called from self-tests and from callers that do not hold the compositor lock.
+- Publishing without a frame and leaving it to the ui-ticker's first compose: the boot theme's desktop is already on screen and the publish repaints the pointer at once, so the two themes were mixed for 1.4 to 1.7 s at every such boot.
+
+### epoll edges come from per-object change tokens (2026-12-21, g-linux-events)
+
+`EPOLLET` compares two tokens per object (readable side, writable side) that change with every arrival and every
+transfer that leaves the object ready. A watch keeps the tokens of its last report under the epoll table lock.
+
+Rejected:
+- Reporting only a 0 to 1 change of the ready bits: data that arrives before the old data is read, or between a
+  program's draining read and its next `epoll_wait`, would never be reported and the program would hang.
+- Treating every wake of the shared poll queue as an edge: one busy descriptor would make every idle one report.
+- Linux's exact rule (arrivals only): `read` and `write` move at most one staging buffer here, so programs that
+  take a short count for "drained" (tokio, mio) would wait for an event that never comes.
+- Accepting `EPOLLEXCLUSIVE` and ignoring it: a program cannot tell; after `-EINVAL` it registers plainly.
+
+### Linux extended attributes live in the file system or nowhere (2026-12-21, g-linux-events)
+
+The Linux xattr calls store in DuetFS and answer `EOPNOTSUPP` on every other backend.
+
+Rejected:
+- A kernel table with a share per process, keyed by backend, volume, object and generation: every unlink and
+  overwriting rename of six backends would have to drop entries, values would vanish at reboot although the call
+  succeeded, and programs already handle `EOPNOTSUPP`.
+- Passing `system.*`, `security.*` and `trusted.*` names through to the disk: nothing here enforces them, but
+  another system that mounts the disk would, so a sandboxed program could plant file capabilities or ACLs.
+
+### Absolute Linux timers ask the clock programs read (2026-12-22, g-linux-events)
+
+An absolute time from a program is compared with `LinuxClockAxisNowNs`, the reading `clock_gettime` and the vDSO give.
+An absolute timerfd sleeps to a tick and then reads that clock again before it expires.
+The wall clock has one writer (`SetRealtimeOffsetNs`): it lets the timers the old time has reached expire, then steps.
+
+Rejected:
+- `time::MonotonicNs()` for `CLOCK_MONOTONIC` and `CLOCK_BOOTTIME`: its rate is calibrated apart from the vDSO
+  page's, and boots of one machine were up to 1657 ppm apart, seconds per hour of uptime.
+- Telling after a clock step by ticks which timers the old time had reached: after an hour of 1000 ppm drift that is
+  wrong by 3.6 s, so a timer expires early or loses an expiry.
+- One tick more on every absolute timer: it hides the running tick, but not the drift, and makes every timer later.
+- Reading the clock again under `g_async_lock`: without a TSC that is the RTC, milliseconds with interrupts off.
+
+## 2026-12-22 - An endless wait on latches only is not a hung task (g-native-small)
+
+`KMultiWait` marks its wait queue `idle_wait` when the wait has no timeout and
+every item is a latch (a process or thread to exit, a key, the current process),
+and the hung-task detector skips such a sleeper. Parked services and a shell
+behind a long command block for as long as that takes.
+
+Rejected:
+- Sleeping in a loop in user mode to stay out of `Blocked`: it brings the timer
+  wake-ups back and leaves every other program's endless wait reported.
+- `SchedExemptCurrentFromHungTask()` in the syscall: it is never cleared, so a
+  later real hang of the same thread would go unreported.
+- Skipping every user-mode wait: an event, semaphore or mutex that nobody
+  signals is the deadlock the detector is there to name.
+
+Such a wait puts the task on no run, sleep or zombie list, so `SchedEnumerate`
+now walks the task registry instead of those lists. Ruled out: listing from the
+lists plus a second pass for untimed waits, which still misses tasks running on
+another CPU and needs another pass for each new list. (This also outdates the
+reason given in the w2r channel-binding entry, "`SchedEnumerate` misses Blocked
+tasks"; its ledger decision stands.)
+
+### A path under a mount never falls back to the system FAT32 volume (2026-12-21, d-rofs)
+
+Linux path calls hand a path to FAT32 volume 0 only when no mount covers it (`kernel/subsystems/linux/linux_mount_gate.h`). A change under a read-only mount answers `EROFS`; one on a writable network share, which has no Linux write path yet, answers `EOPNOTSUPP`.
+
+Rejected:
+- `ENOENT` for every unrouted path: programs then try to create the file, and the real reason is lost.
+- Listing the mount types that may fall back: each new filesystem would start with the bug again.
+
+### A server cannot keep a listing running; unregister waits (2026-12-21, d-rofs)
+
+An SMB2 or NFS listing ends with an error on a third reply without a new name, a repeated NFS cookie, 60 s in total, a pending kill, or an unregister. `NfsUnregisterMount` marks the slot and waits for the call in flight.
+
+Rejected:
+- Returning what was read so far: a caller cannot tell a cut listing from a whole one, and a copy or delete would act on it.
+- Ending on the first reply that holds only `.` and `..`: a server may send them on their own.
+- Refusing to unregister a busy mount: the server could then decide that the mount stays.
+
+### MBR disks get read-only views outside the GPT registry (2026-12-21, d-rofs)
+
+`GptProbe` registers read-only partition views for a disk with an MBR table, all or nothing, and still returns false.
+
+Rejected:
+- Adding MBR disks to `gpt::Disk` with made-up GUIDs: installer, crash dump and system-volume selection trust those records.
+- Writable views: MBR partitions carry no identity that shows DuetOS owns them.
+- Keeping the plausible entries of a bad table: one false entry leaves no reason to trust the others.
+
+### An NFS TCP session reopens only while its owner keeps it (2026-12-21, d-rofs)
+
+A later call restores a lost connection. All reconnects of one call share one timeout window; after a failed one, calls fail at once for 1 s or four times as long as it took. An unregister or a pending kill ends the retries.
+
+Rejected:
+- A background reconnect task: it would need its own lifetime and lock against unmount, for a mount nobody may be using.
+- Hard-mount behaviour (retry until the server is back): a process would hang in a read with no way out while the shell waits for it.
+- A fixed hold-off only: a server that is powered off answers no connect, so each attempt waits for its timeout and callers would spend most of their time in connects.
+
+## 2026-12-21 - The JS lexer scans twice; `arguments` is a flagged array
+
+Tokens cost 72 bytes per source byte of worst case, which let a 6 KB script
+fail in a 256 KiB tab arena. The lexer now counts first and then fills an exact
+array at the top end of the arena, released after parsing.
+
+`arguments` is a `JsObject` with array storage and `isArguments` set. It exists
+only in functions whose text spells the word.
+
+Rejected:
+- Lexing on demand from the parser: arrow detection scans ahead to the matching
+  `)`, and a `/` needs the previous token to tell a regex from a division, so
+  every lookahead would have to save and restore the lexer.
+- Tokens at the bottom of the arena: the tree is allocated after them, so the
+  bump pointer could not rewind past them.
+- Pointing the tree at the DOM's own script text: a page that rewrites its
+  `<script>` would rename the variables of callbacks that are still registered.
+- `arguments` as a plain object with index properties: about 700 bytes per
+  eight entries, and spread, `apply` and `[].slice.call` would each need a
+  second path.
+
+### Counters shared by several CPUs are `SatAtomicU64` (2026-12-22, n-tsan)
+
+- **Decision:** a saturating counter that no single lock or CPU owns is declared `util::SatAtomicU64`; its operators are one relaxed compare-exchange each. `SatU64` stays the plain load, add and store, for counters under one lock.
+- **Why:** `++` on a `SatU64` lost counts in `KMalloc` / `KFree`, which count routed objects outside `g_kheap_lock`, and the boot self-test compares those counters exactly. The type at the declaration decides, so no call site can forget it.
+
+Rejected:
+- Making `Saturating<T>` itself atomic. Most of its counters are bumped under a lock, some on every frame allocation, and would pay a locked instruction for nothing.
+- Taking `g_kheap_lock` for the count. The slab route exists to stay out of that lock.
+
+### GHASH block intermediates live in the object (2026-12-22, n-ghash-san)
+
+- **Decision:** the fourteen words `Ghash::Block` computes are a member of `Ghash`. The wipe on destruction covers them.
+- **Why:** they are functions of the subkey H, and the multiplication before ctmul64 wiped its intermediates. A wipe inside `Block` costs speed on the AEAD path (host, GHASH alone, best of many, ns/byte at 16 KiB: 1.39 without a wipe, 2.19 with `VolatileZero` per block, 1.67 with a word-wise volatile wipe per block). The member costs about 3 to 4 % on GHASH alone from 1 KiB up (old and new code interleaved, minima) and nothing clear at 64 bytes. The object is wiped word by word: byte by byte, the larger object cost about 16 % on 64-byte inputs (1.70 against 1.98; word by word 1.75).
+- **Rules out:** a per-block wipe; claiming that nothing of H stays on the stack. Compiler temporaries and the helpers' frames are outside what C++ can wipe, above all under `-O0` with UBSan.
+- **Revisit when:** `Ghash` objects start to live longer than one record, so that the last block's intermediates stay in memory for long.
 
 ### Resolution on trial: the menu answers its popup, the layout is held, the return has its own task (2026-12-22, m-display)
 

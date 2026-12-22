@@ -2,6 +2,7 @@
 
 #include "net/bluetooth/hci_transport.h"
 #include "net/bluetooth/le_conn.h"
+#include "net/bluetooth/smp.h"
 #include "util/types.h"
 
 /*
@@ -12,7 +13,8 @@
  *   HCI events  -> LeConnManager (scan, connect, encryption), SspManager
  *                  (classic pairing answers), ScoManager (sync links)
  *   ACL (LE)    -> L2capMux -> CID 0x0006 SmpSession (pairing / bonding)
- *                           -> CID 0x0004 GattClientSession (HOGP)
+ *                           -> CID 0x0004 GattClientSession (HOGP), and a
+ *                              read-only GattServerTable for the peer's requests
  *   HID reports -> keyboard: HID layer boot diff path; mouse:
  *                  drivers::input::MouseInjectPacket; gamepad:
  *                  drivers::input::GamepadConnect / GamepadInjectReport
@@ -69,9 +71,47 @@ struct BtHostStats
     u64 malformed_events;
 };
 
+/// How long BtHostStartDiscovery looks for devices.
+inline constexpr u64 kBtHostDiscoveryMs = 30000u;
+
+/// One device heard while scanning. `name` comes from a stranger's radio:
+/// printable ASCII only (LeParseAdvData), possibly empty, never trustworthy.
+struct BtHostNearbyDevice
+{
+    LeAddress addr;
+    char name[kLeMaxNameBytes + 1u];
+    i8 rssi;
+    bool input_device; // HID service or HID appearance
+    bool connectable;
+    bool bonded;
+    bool connected;
+};
+
+/// What a pairing link waits for the user to do.
+enum class BtHostWaiting : u8
+{
+    Nothing = 0,
+    CompareCode, // `code` is shown on both sides: BtHostConfirm
+    Approval,    // unauthenticated device: BtHostConfirm
+    TypeCode,    // type `code` on the device itself
+};
+
+/// One bonded and/or connected LE device.
+struct BtHostKnownDevice
+{
+    LeAddress addr;
+    bool bonded;
+    bool connected;
+    u16 handle; // valid while connected
+    BtHostWaiting waiting;
+    u32 code; // six digits, valid for CompareCode / TypeCode
+};
+
+inline constexpr u32 kBtHostMaxKnownDevices = kSmpMaxBonds + kLeMaxConnections;
+
 /// Attach `transport` (installs the RX sinks through it), configure the
-/// controller (event masks, SSP, SC host support, BD_ADDR read) and start
-/// active scanning. Idempotent for the same transport; a second, different
+/// controller (event masks, SSP, SC host support, BD_ADDR read). Scanning
+/// starts by itself once a trusted bond has no link. Idempotent for the same transport; a second, different
 /// transport is refused (false) while one is attached.
 bool BtHostAttach(const BtHciTransport& transport);
 /// Detach `transport` if it is the attached one: drop every link, reset
@@ -79,12 +119,30 @@ bool BtHostAttach(const BtHciTransport& transport);
 /// and allow the next BtHostAttach (any transport) to configure its
 /// controller from scratch.
 void BtHostDetach(const BtHciTransport& transport);
-bool BtHostStartScan(bool active);
-bool BtHostStopScan();
+/// Look for nearby LE devices for kBtHostDiscoveryMs (active scan), then go
+/// back to waiting for bonded ones. Starts with an empty list. A connection
+/// attempt interrupts it. False if no controller is attached.
+bool BtHostStartDiscovery();
+/// Copy up to `cap` devices heard since the last BtHostStartDiscovery;
+/// returns how many. The list outlives the scan.
+u32 BtHostScanSnapshot(BtHostNearbyDevice* out, u32 cap);
+/// Copy bonded devices, then connected ones without a bond.
+u32 BtHostKnownSnapshot(BtHostKnownDevice* out, u32 cap);
+/// Connect to `peer` and pair with it. An automatic reconnect that is under way
+/// is cancelled first. False if no controller is attached, `peer` is connected
+/// already, or another BtHostConnect is still running.
 bool BtHostConnect(const LeAddress& peer);
+/// End an LE link. The device is not reconnected automatically until the
+/// next BtHostConnect to it.
 bool BtHostDisconnect(u16 handle);
-/// Automatic reconnect of bonded, trusted HID devices (default on). Never
-/// enables connecting to unknown advertisers.
+/// Delete the bond with `peer` (its link, identity or current private
+/// address; LE and classic) and end its link, so the device can pair again.
+/// The host never replaces a bond by itself: whoever fails to use the stored
+/// key may be someone else with a copied address. False if there is no bond.
+bool BtHostForget(const LeAddress& peer);
+/// Automatic reconnect of bonded, trusted HID devices (default on): the host
+/// scans passively while one of them has no link. Never enables connecting to
+/// unknown advertisers.
 void BtHostSetAutoConnectHid(bool on);
 /// Numeric Comparison answer, or Just Works approval, for an LE link; for a
 /// classic ACL handle, the classic SSP Just Works approval.

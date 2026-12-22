@@ -58,6 +58,7 @@ probe uses a **property-first** gate with a documented exception:
 | Intel `0x8086` | `0x7D1D` | NPU 3720 — Meteor Lake | `intel-npu37` |
 | Intel `0x8086` | `0xAD1D` | NPU 3720 — Arrow Lake  | `intel-npu37` |
 | Intel `0x8086` | `0x643E` | NPU 4000 — Lunar Lake  | `intel-npu40` |
+| Intel `0x8086` | `0xB03E` | NPU 5000 — Panther Lake | `intel-npu50` |
 | AMD `0x1022`   | `0x1502` | AIE-ML — Phoenix / Hawk Point | `amd-xdna1` |
 | AMD `0x1022`   | `0x17F0` | AIE-ML v2 — Strix Point | `amd-xdna2` |
 
@@ -67,7 +68,7 @@ honest fallback. The classifier's coverage is asserted by
 `NpuSelfTest()` (boot self-test, emits `[npu] selftest pass`).
 
 **GAP:** the device-ID table is per-SKU and will lag new silicon
-(Panther Lake, future Ryzen AI). AMD parts keep matching via the
+(silicon newer than Panther Lake, future Ryzen AI). AMD parts keep matching via the
 class gate; an unrecognised *Intel* part is missed until its ID is
 added. Revisit when a board with a newer NPU enters the test matrix.
 

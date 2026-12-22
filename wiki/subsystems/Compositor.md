@@ -65,7 +65,9 @@ and the present hook flushes per compose. See
 
 - `SYS_WIN_CREATE` — `user32!CreateWindowExA/W`
 - `SYS_WIN_SHOW` — `user32!ShowWindow`
-- `SYS_WIN_MSGBOX` — `user32!MessageBoxA/W`
+- `SYS_WIN_MSGBOX` — `user32!MessageBoxA/W`: a `[msgbox]` trace line on the
+  serial console, written only when the caller holds `kCapSerialConsole`. The
+  box itself is an ordinary window that `user32` draws.
 - `SYS_WIN_DESTROY` — `user32!DestroyWindow`
 
 The kernel-side handlers route into the compositor in
@@ -84,13 +86,23 @@ window in the screenshots comes from a real PE issuing
 
 ## Themes
 
-`kernel/drivers/video/theme.cpp` is a flat token table sampled by the
-window registry, taskbar, console, and cursor backing on every
-recompose. See [Graphics Drivers > Themes](../drivers/Graphics-Drivers.md#themes)
+`kernel/drivers/video/theme.cpp` is a flat token table. Painters that
+call `ThemeCurrent()` while drawing (wallpaper, app interiors) follow a
+theme switch by themselves. The window frames, taskbar, menus, popups,
+buttons, console and cursor keep their own copy of the colours and change
+only when `ThemeApplyToAll()` publishes the palette to them. So a switch
+is always `ThemeSet` **and** `ThemeApplyToAll`, the second one under
+`CompositorLock`, followed by a compose. See
+[Graphics Drivers > Themes](../drivers/Graphics-Drivers.md#themes)
 and [Duet Theme Spec](../specifications/Duet-Theme-Spec.md).
 
 `Ctrl+Alt+Y` (or `theme=<name>` on the kernel cmdline / `theme <name>`
-in the kernel shell) hot-swaps every chrome colour.
+in the kernel shell) hot-swaps every chrome colour. `theme <name>` with
+the current theme's name publishes and repaints it again. A theme saved in
+`SESSION.CFG` wins over the cmdline: `SessionRestoreApply` reads it after
+the desktop was built with the boot theme and, when it differs, publishes
+it and composes one frame in the same lock hold. The boot theme's desktop
+is on screen by then, and the publish alone repaints only the pointer.
 
 ## Mouse Wheel
 
@@ -420,7 +432,7 @@ chrome (not type) scales by ≈ 0.53.
 | `taskbar_inset` | 12 | 0 | gap from the screen edge when island |
 | `accent_peer` | `#ffc046` | 0 | second accent — "Win32 PE peer" amber |
 | `aurora_wallpaper` | true | false | six-layer backdrop instead of the flat painter |
-| `glass_alpha` | 148 | 0 | window body / title-bar composite alpha |
+| `glass_alpha` | 148 | 0 | glass alpha of the title bar and of a body without a content painter |
 
 All of them ride `ThemeTactilityEffective()`, so `tactility=off` on the
 cmdline (or `tactility off` at the shell) still yields genuinely flat
@@ -441,20 +453,37 @@ chrome for the debug / screenshot workflow.
   fade reads as a generic gradient.
 - **Sheen hairline.** 1-px white line on the very top edge, fading to
   nothing at both ends, approximated with 16 constant-alpha segments.
-- **Glass body.** With `glass_alpha` set, the body and title bar are
-  `FramebufferBlendFill`ed over the compose surface rather than stamped
-  opaque, so the wallpaper's glow reads through the chrome. Windows are
-  already drawn back-to-front, so an overlapping sibling shows through
-  too. The title bar runs denser than the body (`a + (255-a)/3`) so a
-  13-px title still reads. Corners are cut by splitting the blend into
-  a full-width band plus an inset cap — `BlendFill` is square and
-  `FillRoundRect` is opaque, and at radius 8 a single inset is within a
-  pixel of the true arc.
-  Title strips and windows without a `content_fn` get a real backdrop
-  blur (`FramebufferApplyBackdropBlur`; the Aero themes can instead use
-  a pre-blurred wallpaper or a solid fill, per the shell style).
-  **GAP:** a window that paints through `content_fn` has a tinted but
-  unblurred body.
+- **Glass body.** With `glass_alpha` set, the title bar of every window
+  and the body of a window **without** a content painter are frosted,
+  each in its own way, so the wallpaper and lower windows read through
+  as a soft glow:
+  - body: `FramebufferApplyBackdropBlur` with radius 4 and one pass,
+    tinted with the client colour at `glass_alpha`;
+  - title bar: radius 5 and two passes, tinted with the lightened
+    desktop colour (`LightenRgb(desktop_bg, 10)`, not a per-role hue)
+    at the denser `a + (255-a)/3`, so a 13-px title still reads.
+
+  On the Aero themes the shell's glass mode decides instead:
+  `Preblurred` blits the pre-blurred wallpaper under the Aero tint
+  (window colour for the body, title-bar colour for the bar) when one
+  is cached and falls back to the live blur when not, and
+  `Solid` paints both opaque, the body as a flat fill and the title bar
+  as a gradient.
+  A window **with** a content painter (`content_fn`, every kernel app)
+  gets a solid `colour_client` body on every theme, rounded by
+  `FramebufferFillRoundRect`: a painter need not cover the client area
+  (Settings paints its right half and lets button widgets stand on the
+  body), and a body blended without blur showed the sharp text of the
+  window behind between the widgets. `WindowSetOpacity` still blends the
+  finished window toward the desktop colour once.
+  `tests/host/test_window_solid_body.cpp` pins all three.
+- **Button label ink.** `PaintButton` keeps the theme's label colour
+  when it reads at 4.5:1 (WCAG AA) on both ends of the button face as
+  painted; otherwise `PickReadableInk` (`contrast.h`, the contrast ratio
+  in integer maths) takes the better of dark slate and white, or black
+  on a mid-tone accent where neither reaches it.
+  `tests/host/test_button_ink_contrast.cpp` checks every theme in the
+  normal, hovered and pressed state.
 - **Rounded corners are punched, not painted.** The chrome rounds the
   body, then the display list and `content_fn` fill the client rect
   square and square the corners straight back off. So the pixels under
@@ -540,6 +569,18 @@ Labels are truncated to the 84-px cell before painting. The
 proportional TTF caption fits "Task Manager"; the fixed 8-px bitmap
 caption the flat palettes use does not, and an untruncated label ran
 into the next column's.
+
+When the caption is the 8x8 font (`!ChromeTextUsesTtf()`) the name is
+drawn with `FramebufferDrawStringTransparent`: a one-pixel outline of the
+opposite pole on all eight neighbours, then the ink, once. The outline
+makes the name independent of what the wallpaper painted there (white on
+Duet Classic's teal was 3.97:1 with a shadow on two sides only); a second
+ink pass for bold closed the counters of M and n. Nothing opaque is
+painted behind it; `ChromeTextDraw` would stamp a cell behind every
+glyph, and a bar under each name read as four selected icons. Only the
+hovered icon gets a bar: the accent, 12 px high with 4 px at each end,
+and the on-accent ink (`QuickInkOnAccent`). Pinned by
+`tests/host/test_desktop_icon_labels.cpp`.
 
 Aurora tiles are 40 × 40 at radius 10: a translucent accent wash
 (`accent` 30% → 8%) under a white gloss dome (.30 → .06, gone by 52% of
@@ -721,10 +762,14 @@ Two properties keep it honest:
 - **Relative to the surface.** The framebuffer has no per-pixel alpha
   and `FramebufferDrawString` stamps an opaque cell behind every
   glyph, so a zebra row cannot be a live blend. `AppPaletteFor(body)`
-  resolves every token against the app's own client fill — and, when
-  the theme publishes `glass_alpha`, first flattens that fill over
-  `desktop_bg` so the app's opaque interior seams into its own glass
-  chrome instead of stamping a darker patch inside it. The ink ramp
+  resolves every token against the app's own client fill as it is.
+  The body of an app window is that same solid colour on every theme,
+  so a panel an app fills with `body` (or with
+  `ResolveAppThemeSurface(...).bg`, `apps/settings.h`) meets the window
+  body without a seam; `tests/host/test_app_surface_solid_body.cpp`
+  pins this for every theme and window role. Neither function blends
+  the fill over `desktop_bg` any more: that was right only while the
+  body itself was blended. The ink ramp
   inverts when the surface is light (Notes' cream paper, the whole
   DuetLight family).
 
@@ -736,6 +781,13 @@ collapse without a boot.
 sentinel through the same palette: a `--recess` chip with muted ink
 under Aurora, the historical role-title hue under the flat palettes.
 That is what quiets the app toolbars that never opted in individually.
+
+`AppToolbar` paints inside its own rectangle: the fill, then a 1 px rule
+on its last row. It casts no shadow (a soft shadow paints only outside
+the rect it is given, so it darkened the title bar above the toolbar and
+the app body below it). The rule is the palette's `line` on the Aurora
+themes and `window_border` on the bitmap themes, never the accent.
+Pinned on all twelve palettes by `tests/host/test_app_toolbar_paint.cpp`.
 
 ### Bitmap font lowercase
 
@@ -762,6 +814,16 @@ constexpr `BlendOver(dst_rgb, src_rgb, src_a)` Porter-Duff "src
 over dst" + `ScaleAlpha(argb, scale)` modulator. Pure - no kernel
 deps - so `tests/host/test_blend.cpp` exercises the rounding +
 fast-path math without a QEMU boot.
+
+**Row loops** over RAM surfaces live in
+`kernel/drivers/video/blend_rows.{h,cpp}`: blend fill, per-pixel-alpha
+blend, copy, and the box blur behind glass. They run SSE2 or AVX2 rows
+inside [kernel vector sections](../kernel/Scheduler.md#kernel-vector-sections)
+and fall back to one pixel at a time for small areas and where no section
+can be had. Every path gives the pixels of `BlendOver` bit for bit
+(`tests/host/test_blend.cpp`). The live framebuffer gets 16-byte stores at
+most. `bench blend` measures the loops; the `compose time us` line of
+`gfx stats` shows what one compose costs.
 
 **Atlas-based shadow renderer** lives in
 `kernel/drivers/video/shadow.{h,cpp}`. Reads the 32 x 32
@@ -887,24 +949,69 @@ Overlays (phase ticker, login card, desktop chrome) paint on top
 without recomposing the backdrop — the arcs centroid at (512, 384)
 never moves between scenes.
 
-**Ambient motion** (ticked by the desktop pump in `boot_tasks.cpp`, about
-every two seconds): soft pulse glow (breath via smoothstep), topo curves
-drift horizontally (theme-tinted via the new `SvgRender(..., tint_argb)`
-parameter), login clock refreshes on minute roll. `WallpaperTick` returns
-whether the wallpaper on screen shows any of this; the cached Aurora
-backdrop does not, so on the Aurora and Aero themes the pump does not
-recompose the desktop for the tick and no region is marked as damaged.
-The arcs do not move:
-they used to rock by ±5°, which at this tick rate showed as jumps of
-about 11 px at the outer ring, so they are drawn at a fixed angle with
-the anti-aliased integer `FramebufferStrokeArc` (see
+**Ambient motion** is off on the desktop by default: the wallpaper is
+still, because moving it costs a full compose per frame. With
+`motion=on` on the kernel command line the win-timer thread calls
+`WallpaperTick` at 25 FPS: a soft pulse glow (6 s breath via smoothstep)
+and the topo curves, which drift 15 px/s (theme-tinted via the
+`SvgRender(..., tint_argb)` parameter). The phases come from the clock, so
+the speed does not depend on the frame rate. There is no in-between rate:
+motion is smooth or absent.
+
+`WallpaperTick` returns whether the wallpaper on screen shows any of this,
+and win-timer composes only then. The cached Aurora backdrop does not, so on
+the Aurora and Aero themes `motion=on` costs no compose and marks no region
+as damaged. The arcs do not move: they used to rock by ±5°, which showed as
+jumps of about 11 px at the outer ring, so they are drawn at a fixed angle
+with the anti-aliased integer `FramebufferStrokeArc` (see
 [Glyph Cache and Anti-Aliased Strokes](#glyph-cache-and-anti-aliased-strokes)).
-Gated by `Theme::motion_intensity` (new
-field) and the existing `tactility_enabled` master gate — HighContrast
-opts out entirely; Classic runs at 30% intensity; others run full.
-Runtime override via `motion=on|off|auto` cmdline (mirrors Pass A's
-`tactility=` pattern, with `tactility_enabled` as the unbypassable
-master gate).
+
+The boot splash ticks the same phases once per boot stage under
+`motion=auto`, scaled by `Theme::motion_intensity`. `tactility_enabled`
+stays the unbypassable master gate (HighContrast never moves); `motion=off`
+also stills the splash.
+
+### Periodic work: elapsed ticks, not passes
+
+Two kernel threads drive everything on the desktop that changes without
+input. Both sleep a varying number of ticks and can be late by a compose,
+so nothing they call may count calls. Every period is an absolute due
+tick; the arithmetic is in `kernel/drivers/video/ui_cadence.h`.
+
+| Thread | Runs | Drives |
+|---|---|---|
+| `win-timer` | at the earliest deadline of `WindowCadenceNextDue`, at most 1 s apart | `WM_TIMER`, window tweens, quake-console slide, tooltip delay, caret blink, `motion=on` wallpaper |
+| `ui-ticker` | a 1 Hz pass at a fixed phase; 50 ms slices while the Browser is visible | telemetry, log / session flush, health polls, display hot-plug, `BrowserTick`, periodic window repaints, toast expiry, narrator caption |
+
+- **`WM_TIMER`.** `WindowTimerTick(now)` posts when the due tick is
+  reached and moves it on by whole periods: no drift from late passes, one
+  message after a stall. `GuiMessagePostTimer` keeps at most one
+  `WM_TIMER` per timer in the queue, as on Windows.
+- **Toasts and captions.** Both ask whether the frame on screen still
+  shows something that is over (`NotifyNeedsCompose`,
+  `UiNarrationCaptionNeedsCompose`), so a pass that was held up for longer
+  than a toast lives still erases it.
+- **Wake-up.** Arming a timer, tween, tooltip or caret under the
+  compositor lock records a kick; `CompositorUnlock` wakes `win-timer`
+  after dropping the lock. An idle desktop costs one wake-up a second.
+- **Caret.** `DesktopCompose` saves the pixels below the caret;
+  `WindowCaretTick` flips it by writing only those pixels. It falls back to
+  a compose when the caret moved, is covered, or is under the pointer.
+- **Pointer.** `win-timer` composes without `CursorHide`:
+  `CursorOverlayInCompose` puts the pointer into the frame and takes its
+  backing pixels from that frame. Hiding it first publishes a frame without
+  a pointer, which at 25 FPS makes it vanish most of the time.
+- **Live windows.** A window whose content follows the clock calls
+  `WindowSetRepaintPeriod(handle, 1000)` in its init (Clock, Task Manager,
+  System Monitor, Kernel Log, Network, Debugger, Settings, About, Gfx
+  Demo). The ui-ticker composes while such a window is visible; there is no
+  list of app names.
+- **Toasts** end at a tick deadline, whatever composes in between.
+- **Narrator caption.** `UiNarrationCaptionNeedsCompose` compares the
+  caption that is due now with the one in the last frame. The ui-ticker
+  composes when they differ, so a caption appears and goes within a second
+  of its time and costs at most two composes.
+- **Network panel.** The ui-ticker composes each pass while it is open.
 
 **Files:**
 

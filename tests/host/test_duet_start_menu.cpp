@@ -572,6 +572,13 @@ void TestIconsForCatalogEntries()
     EXPECT_TRUE(DuetStartIconFor(it) == ShellIconId::Window);
     it.kind = QuickLaunchKind::Path;
     EXPECT_TRUE(DuetStartIconFor(it) == ShellIconId::Files);
+    // A file of the main drive is a document, a folder is a folder.
+    QuickLauncherCoreState paths;
+    paths.ResetCatalog();
+    const u32 first = paths.ItemCount();
+    EXPECT_TRUE(paths.AddDrivePath("/duetfs/etc", true) && paths.AddDrivePath("/duetfs/etc/version", false));
+    EXPECT_TRUE(DuetStartIconFor(paths.ItemAt(first)) == ShellIconId::Files);
+    EXPECT_TRUE(DuetStartIconFor(paths.ItemAt(first + 1u)) == ShellIconId::Notes);
     it.kind = QuickLaunchKind::App;
     it.cmd = QuickLaunchCommand::OpenSettingsPanel;
     EXPECT_TRUE(DuetStartIconFor(it) == ShellIconId::Settings);

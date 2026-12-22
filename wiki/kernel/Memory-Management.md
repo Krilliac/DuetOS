@@ -163,6 +163,12 @@ LAPIC/IOAPIC/HPET) and probes that unmap straight away (AMD BAR5/VRAM-tail
 probes, SMBus/I2C, the TPM event log) stay on `MapMmio`; the latter still
 spend VA per call, since `UnmapMmio` frees page tables only.
 
+The write-combining type of the framebuffer comes from PAT slot 6, and
+`IA32_PAT` is per-CPU. `FramebufferEnableWriteCombining` programs the online
+CPUs and publishes the value (`arch/x86_64/pat.h`); an AP loads it in the
+`StartingPat` hotplug step and the boot CPU reloads it on S3 resume. The boot
+self-test `[pat-selftest]` compares the MSR on every CPU.
+
 Proof: `tools/test/mmio-restart-smoke.sh` boots with
 `mmio-restart-probe=1` (`kernel/security/mmio_restart_probe.cpp`), which
 restarts each BAR-owning driver domain and prints
@@ -234,7 +240,8 @@ entries legitimately call one another, e.g.
 each into a `*Locked` worker). Slab is SMP-safe through its per-cache
 lock. Slab caches have per-CPU magazines. The per-CPU frame pool exists
 but still runs under `g_frame_lock`, so it does not reduce lock
-contention yet.
+contention yet. Still open too: buddy coalescing in the frame allocator, and
+per-CPU scaling for `KMalloc` above 512 B (still `g_kheap_lock`).
 
 ### Allocator family — context contract
 
@@ -285,6 +292,30 @@ there, so a guest cannot drive a present-PTE `PanicAs` by allocating at a
 mapped hint address. On a mid-loop failure it releases the reservation,
 which unwinds the pages already mapped. (Security audit SEC-003,
 CWE-617/459, 2026-06-07.)
+
+Giving a reservation back never fails because of a kernel write lease
+(`AddressSpaceAcquireWriteLease`: a syscall pins the user pages it will store
+its result to). Leases on reserved ranges are ordinary, since every thread stack
+is a reservation. If one overlaps the range, `AddressSpaceReleaseUserReservation`
+marks the row `closing` and returns true at once: the token is dead, the range
+takes no new page, reservation or lease, the leased pages and their frames stay,
+and the last overlapping lease finishes the release. It does not wait, because
+its caller can be the reaper. A lease dropped where the task cannot sleep leaves
+the rest to the next reservation, exec or the destruction of the address space.
+Host test: `test_as_reservation_lease`.
+
+A process owns the only lasting reference on its address space; a truncate of a
+mapped file and a debugger read hold one for a moment. Process exit first calls
+`AddressSpaceBeginLastRelease`: no new short references are handed out, and if
+one exists the reaper puts this exit aside and retries it every tick, because the
+holder may be suspended inside the kernel and the one reaper serves every process
+(see [Process Model](Process-Model.md)). `AddressSpaceReleaseAsLastOwner` then
+drops the owner's reference and returns once the page tables are gone. Only after
+that does exit release section and memfd frames whose exact unmap was refused.
+An aborted process creation has no reaper to hold up and waits in
+`AddressSpaceReleaseAsLastOwner` itself. Either wait logs a warning with the
+reference count and fires the probe `mm.as_release_stalled` after one second, then
+every 30 seconds. Host test: `test_exit_as_shared_ref`.
 
 ## File Page Cache
 

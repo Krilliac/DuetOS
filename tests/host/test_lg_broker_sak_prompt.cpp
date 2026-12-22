@@ -22,8 +22,11 @@
 #include "drivers/video/cursor.h"
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/theme.h"
+#include "security/login.h"
 #include "security/secure_attention.h"
 #include "security/secure_attention_policy.h"
+#include "time/tick.h"
+#include "time/timekeeper.h"
 
 #include <deque>
 #include <initializer_list>
@@ -32,6 +35,7 @@
 
 using duetos::u16;
 using duetos::u32;
+using duetos::u64;
 using duetos::u8;
 using duetos::drivers::input::KeyEvent;
 using duetos::security::SecureScreenPainter;
@@ -106,8 +110,17 @@ void SerialWrite(const char* s)
 }
 } // namespace duetos::arch
 
+namespace duetos::time
+{
+u64 MonotonicNs()
+{
+    return 1;
+}
+} // namespace duetos::time
+
 namespace duetos::drivers::input
 {
+void KeyboardWakeReaderAfter(u64) {}
 KeyEvent Ps2KeyboardReadEvent()
 {
     // What another task's DesktopCompose would paint right now: while a
@@ -139,7 +152,20 @@ KeyEvent Ps2KeyboardReadEvent()
     g_keys.pop_front();
     return ev;
 }
+void KeyboardUnreadEvent(const KeyEvent& ev)
+{
+    g_keys.push_front(ev);
+}
 } // namespace duetos::drivers::input
+
+namespace duetos::core
+{
+// The gate is down here; test_broker_prompt_gate.cpp covers the gate.
+bool LoginIsActive()
+{
+    return false;
+}
+} // namespace duetos::core
 
 namespace duetos::drivers::video
 {
@@ -243,6 +269,13 @@ bool g_prompt_saw_remote = false;
 #include "lg_bsp_gui_prompt_view.inc"
 #include "lg_bsp_paint_gui_prompt.inc"
 #include "lg_bsp_paint_gui_prompt_thunk.inc"
+// Every prompt here is an inline one (request id 0): no request to lose.
+bool DeferredRequestLive(u64)
+{
+    return true;
+}
+#include "lg_bsp_prompt_request.inc"
+#include "lg_bsp_prompt_yields_to_gate.inc"
 #include "lg_bsp_default_prompt_gui.inc"
 #include "lg_bsp_default_prompt_cli.inc"
 } // namespace

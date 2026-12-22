@@ -36,7 +36,7 @@
 #                 "pe spawn name=ring3-winkill" + "Windows Kill ".
 #   linux       — spawn the seven Linux ABI smokes.
 #   browser     — spawn the WinInet and raw-WinSock browser PEs.
-#   cancellation-smp — race four cancellation/lifetime boundaries.
+#   cancellation-smp — race five cancellation/lifetime boundaries.
 #   domain-fault - fault inside the extable-bound selftest.inject region
 #                 and require the heartbeat to dump + restart the domain
 #                 (kernel built with -DDUETOS_INJECT_DOMAIN_FAULT=ON; point
@@ -451,6 +451,10 @@ case "${PROFILE}" in
             # failure line "[sync_smoke] RESULT FAIL" does not match the "] FAIL"
             # forbidden pattern, so the PASS line must be named here.
             "[sync_smoke] RESULT PASS"
+            # pipe_smoke and proc3_smoke, spawned next to it: the battery skips
+            # them under QEMU.
+            "[ring3-pipe-smoke] PASS"
+            "[ring3-proc3-smoke] PASS"
         )
         ;;
     pe-winapi)
@@ -666,7 +670,8 @@ case "${PROFILE}" in
             "[cancel-smp] case=kmutex-wake PASS"
             "[cancel-smp] case=iocp-timeout PASS"
             "[cancel-smp] case=message-port-close PASS"
-            "[cancel-smp] PASS cpus=${EXPECTED_CPUS} cases=4"
+            "[cancel-smp] case=stdin-kill PASS"
+            "[cancel-smp] PASS cpus=${EXPECTED_CPUS} cases=5"
         )
         ;;
     domain-fault)
@@ -714,6 +719,15 @@ if [[ " ${DUETOS_EXTRA_CMDLINE:-} " == *" kpti=on "* ]]; then
     fi
 fi
 forbidden+=("[kpti-selftest] FAIL")
+
+# run.sh always attaches a disk made by make-scratch-disk.sh, so the virtio-blk
+# self-test must have run its write lanes. Without the disk's marker it only
+# reads and still says PASS. The end of its PASS line is one serial write, so
+# this part cannot be torn. If it is missing, look at the
+# [virtio-blk-selftest] line and at sector 0 of <build>/vblk-scratch.img.
+if [[ "${KERNEL_PROFILE}" == "bringup" && "${LOCKDEP_BANNER}" == *"+selftests"* ]]; then
+    scenario+=(" requests, read-write)")
+fi
 
 # The PE32 fixtures need i686-w64-mingw32-gcc. A kernel built without one
 # says "[pe-compat-smoke] not built: <label>" at boot, and only then is that

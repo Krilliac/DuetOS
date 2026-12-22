@@ -339,6 +339,7 @@ void DoFileClose(arch::TrapFrame* frame)
         if (h.in_use)
         {
             h.in_use = false;
+            h.spawned_child = false;
             h.tid = 0;
         }
         sync::SpinLockRelease(proc->win32_thread_lock, flags);
@@ -658,8 +659,16 @@ void DoFileUnlink(arch::TrapFrame* frame)
     bool sharing_violation = false;
     if (!fs::routing::UnlinkForProcess(proc, kpath, &sharing_violation))
     {
-        // A FAT32 file held by a Win32 handle without FILE_SHARE_DELETE.
-        frame->rax = sharing_violation ? kStatusSharingViolation : kStatusObjectNameNotFound;
+        // Sharing violation: a FAT32 file held by a Win32 handle without
+        // FILE_SHARE_DELETE. DeleteFile on a directory is "access denied".
+        u64 size = 0;
+        bool is_dir = false;
+        if (sharing_violation)
+            frame->rax = kStatusSharingViolation;
+        else if (fs::routing::StatPathForProcess(proc, kpath, &size, &is_dir) && is_dir)
+            frame->rax = kStatusAccessDenied;
+        else
+            frame->rax = kStatusObjectNameNotFound;
         return;
     }
     frame->rax = kStatusSuccess;

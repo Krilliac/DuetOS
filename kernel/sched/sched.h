@@ -1225,6 +1225,10 @@ struct SchedTaskInfo
     // creation. Divide by `SchedTotalTicks()` for a since-boot
     // CPU-%; a `top`-style periodic delta is built by the shell.
     u64 ticks_run;
+    // Times this task was woken from a sleep or a wait since creation
+    // (timer expiry, explicit wake or cancellation). The heartbeat turns
+    // two snapshots into the per-task idle wake-up rate.
+    u64 wakeups;
     // Owning process's pid, or 0 if this is a kernel-only task
     // (the boot task, idle, workers, the keyboard reader, etc.).
     // Lets `dbg ps` walk SchedEnumerate + dedupe by pid instead of
@@ -1249,12 +1253,11 @@ struct SchedTaskInfo
     u32 mapped_pages;
 };
 
-/// Enumerate every known task — runqueues (Normal + Idle),
-/// sleep queue, zombie list, and the currently-running task.
-/// `cb` is invoked once per task with a snapshot; safe to call
-/// Console* / printf-equivalents from inside the callback.
-/// Internally brackets the walk with CLI to protect against
-/// the timer tick mutating the lists mid-visit.
+/// Enumerate every task in the registry, the currently-running one
+/// first. `cb` is invoked once per task with a snapshot. It runs
+/// under g_sched_lock, so it must copy and return: no blocking, no
+/// re-entry into the scheduler. The shell's `ps`, `top` and `inspect
+/// threads` still print from the callback; do not add another.
 using SchedEnumCb = void (*)(const SchedTaskInfo& info, void* cookie);
 void SchedEnumerate(SchedEnumCb cb, void* cookie);
 
@@ -1482,8 +1485,8 @@ void SchedStartReaper();
 
 /// Spawn the per-CPU idle task. On the BSP, call once after SchedInit
 /// so the runqueue is never empty when the boot task (or any other
-/// task) blocks. The idle task does `sti; hlt` forever — it consumes
-/// no CPU while halted, but its presence on the runqueue means
+/// task) blocks. The idle task loops on IdleEnter() (sched/idle.h),
+/// which waits in HLT or MWAIT; its presence on the runqueue means
 /// Schedule() always has a fallback to pick. On SMP, each AP's
 /// bring-up will call this again with a distinct `name` per CPU.
 void SchedStartIdle(const char* name);
@@ -1516,6 +1519,9 @@ struct WaitQueue
 {
     Task* head;
     Task* tail;
+    /// Set by a waiter whose wait is as long as what it waits for (a process
+    /// to exit, nothing at all): the hung-task detector skips it.
+    bool idle_wait = false;
 };
 
 /// Result from a result-bearing cancellable wait-queue operation. The shared
@@ -1561,6 +1567,18 @@ bool WaitQueueBlockIfSequenceUnchanged(WaitQueue* wq, const u64* sequence, u64 o
 /// Relative durations above INT64_MAX are clamped so signed modular
 /// comparison cannot reinterpret them as already expired.
 bool WaitQueueBlockTimeout(WaitQueue* wq, u64 ticks);
+
+/// Timed form of WaitQueueBlockIfSequenceUnchanged, for kernel waits that keep
+/// a timeout as a backstop (driver command completions). Same contract: the
+/// caller snapshots `*sequence` BEFORE its last look at the predicate, and
+/// every producer publishes the new sequence before it wakes `wq`, so a wake
+/// sent between that look and the enqueue is seen here as SequenceChanged
+/// instead of being lost until the timeout. Returns SequenceChanged (never
+/// blocked), Woken, or TimedOut (`ticks` elapsed; `ticks == 0` yields once).
+/// Not cancellable. Owns interrupt save/restore; callable from task context
+/// outside a critical section. Durations above INT64_MAX are clamped.
+WaitQueueBlockResult WaitQueueBlockIfSequenceUnchangedTimeout(WaitQueue* wq, const u64* sequence, u64 observed_sequence,
+                                                              u64 ticks);
 
 /// Result-bearing counterparts for user-visible operations that can unwind
 /// retained references after cancellation. These APIs own interrupt

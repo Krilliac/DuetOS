@@ -392,15 +392,12 @@ fi
 
 # Raw scratch disk for virtio-blk (IRQ-driven completion +
 # multi-in-flight self-test). Deliberately NOT GPT-formatted: the
-# self-test only writes patterned sectors to a disk carrying no
-# partition signature, so a zero-filled raw file is the fixture.
-# Created once (no per-run regeneration needed — the self-test
-# re-seeds its own patterns every boot and never depends on prior
-# contents).
-VBLK_IMAGE="${BUILD_DIR}/vblk0.img"
-if [[ ! -f "${VBLK_IMAGE}" ]]; then
-    truncate -s 16M "${VBLK_IMAGE}"
-fi
+# self-test writes patterned sectors only to a disk that carries the
+# scratch marker, and only reads from any other. Created once (no
+# per-run regeneration needed — the self-test re-seeds its own
+# patterns every boot and never depends on prior contents).
+VBLK_IMAGE="${BUILD_DIR}/vblk-scratch.img"
+"${BASH}" "${SCRIPT_DIR}/make-scratch-disk.sh" "${VBLK_IMAGE}"
 
 # Use KVM when /dev/kvm is reachable (CI runners on bare metal,
 # Linux dev hosts with the right capability bits), fall through to

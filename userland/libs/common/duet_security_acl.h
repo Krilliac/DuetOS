@@ -898,7 +898,63 @@ extern "C"
         uint32_t mask;
         uint8_t sid[DUET_SID_MAX_BYTES];
         uint32_t sid_len;
+        /* Set for an old entry that is not one of the four "mask + SID" types:
+         * its bytes go into the new ACL unchanged. Points into the old ACL. */
+        const uint8_t* raw;
+        uint32_t raw_len;
     } DuetResolvedAce;
+
+    /* Object ACEs carry a flags word and up to two GUIDs before the SID:
+     * types 5..8 and their callback forms 11, 12, 15 and 16. */
+    DUET_SEC_FN int duet_sec_ace_is_object(uint8_t type)
+    {
+        return (type >= 5u && type <= 8u) || type == 11u || type == 12u || type == 15u || type == 16u;
+    }
+
+    DUET_SEC_FN int duet_sec_ace_is_deny(uint8_t type)
+    {
+        return type == DUET_ACCESS_DENIED_ACE_TYPE || type == 6u || type == 10u || type == 12u;
+    }
+
+    /* The trustee SID inside a preserved ACE of `size` bytes, or null when the
+     * type carries none where it is known to be, or the ACE is too short. */
+    DUET_SEC_FN const uint8_t* duet_sec_ace_raw_sid(const uint8_t* ace, uint32_t size, uint32_t* out_len)
+    {
+        const uint8_t type = ace[0];
+        uint32_t off = 8u;
+        const int is_plain = type == DUET_ACCESS_ALLOWED_ACE_TYPE || type == DUET_ACCESS_DENIED_ACE_TYPE ||
+                             type == DUET_SYSTEM_AUDIT_ACE_TYPE || type == DUET_SYSTEM_MANDATORY_LABEL_ACE_TYPE;
+        if (duet_sec_ace_is_object(type))
+        {
+            if (size < 12u)
+                return (const uint8_t*)0;
+            const uint32_t object_flags = duet_sec_rd32(ace + 8u);
+            off = 12u + ((object_flags & 1u) != 0 ? 16u : 0u) + ((object_flags & 2u) != 0 ? 16u : 0u);
+        }
+        else if (!is_plain && type != 9u && type != 10u && type != 13u && type != 14u)
+        {
+            return (const uint8_t*)0; /* plain and callback types; others keep their own layout */
+        }
+        if (off + 8u > size || !duet_sec_sid_is_valid(ace + off))
+            return (const uint8_t*)0;
+        const uint32_t len = duet_sec_sid_length(ace + off);
+        if (len == 0 || off + len > size)
+            return (const uint8_t*)0;
+        *out_len = len;
+        return ace + off;
+    }
+
+    /* Append a whole ACE (`size` bytes, taken from its own AceSize). */
+    DUET_SEC_FN int duet_sec_acl_append_raw(void* acl, const uint8_t* ace, uint32_t size)
+    {
+        uint8_t* b = (uint8_t*)acl;
+        const uint32_t used = duet_sec_acl_used_bytes(acl);
+        if (used == 0 || used + size > duet_sec_rd16(b + 2))
+            return 0;
+        duet_sec_copy(b + used, ace, size);
+        duet_sec_wr16(b + 4, (uint16_t)(duet_sec_rd16(b + 4) + 1u));
+        return 1;
+    }
 
     DUET_SEC_FN uint32_t duet_sec_set_entries_in_acl_common(uint32_t count, const void* entries, int is_wide,
                                                             const void* old_acl, void** new_acl, const DuetSecOps* ops)
@@ -940,11 +996,17 @@ extern "C"
             duet_sec_zero(&r, sizeof(r));
             r.type = a[0];
             r.flags = a[1];
-            r.mask = duet_sec_rd32(a + 4u);
-            r.sid_len = duet_sec_sid_length(a + 8u);
-            if (r.sid_len == 0 || r.sid_len > DUET_SID_MAX_BYTES)
-                continue;
-            duet_sec_copy(r.sid, a + 8u, r.sid_len);
+            /* An old ACE is written back as it is, up to its AceSize; the
+             * SID is read only to find the entries of a trustee. */
+            r.raw = a;
+            r.raw_len = duet_sec_rd16(a + 2u);
+            uint32_t old_sid_len = 0;
+            const uint8_t* old_sid = duet_sec_ace_raw_sid(a, r.raw_len, &old_sid_len);
+            if (old_sid && old_sid_len <= DUET_SID_MAX_BYTES)
+            {
+                r.sid_len = old_sid_len;
+                duet_sec_copy(r.sid, old_sid, old_sid_len);
+            }
             list[list_n++] = r;
         }
 
@@ -1049,8 +1111,16 @@ extern "C"
 
         /* Compute required ACL byte size. */
         uint32_t total_bytes = 8u;
+        uint32_t revision = old_acl ? ((const uint8_t*)old_acl)[0] : DUET_ACL_REVISION;
         for (uint32_t i = 0; i < list_n; ++i)
-            total_bytes += 8u + list[i].sid_len;
+        {
+            total_bytes += list[i].raw ? list[i].raw_len : 8u + list[i].sid_len;
+            if (list[i].raw && duet_sec_ace_is_object(list[i].type))
+                revision = DUET_ACL_REVISION_DS;
+        }
+        total_bytes = (total_bytes + 3u) & ~3u;
+        if (revision != DUET_ACL_REVISION)
+            revision = DUET_ACL_REVISION_DS;
         if (total_bytes > 0xFFFCu)
         {
             if (ops->free_fn)
@@ -1065,7 +1135,7 @@ extern "C"
                 ops->free_fn(list);
             return DUET_ERR_NOT_ENOUGH_MEMORY;
         }
-        duet_sec_acl_init(acl_mem, total_bytes, DUET_ACL_REVISION);
+        int written = duet_sec_acl_init(acl_mem, total_bytes, revision);
 
         /* Emit in canonical Windows order:
      * phase 0: explicit DENY
@@ -1077,16 +1147,26 @@ extern "C"
             for (uint32_t i = 0; i < list_n; ++i)
             {
                 const int is_inh = (list[i].flags & DUET_INHERITED_ACE) != 0;
-                const int is_deny = (list[i].type == DUET_ACCESS_DENIED_ACE_TYPE);
+                const int is_deny = duet_sec_ace_is_deny(list[i].type);
                 int bucket = (is_inh ? 2 : 0) + (is_deny ? 0 : 1);
-                if (bucket == phase)
-                    duet_sec_acl_add_ace(acl_mem, DUET_ACL_REVISION, list[i].type, list[i].flags, list[i].mask,
-                                         list[i].sid, (uint32_t*)0);
+                if (bucket != phase || !written)
+                    continue;
+                if (list[i].raw)
+                    written = duet_sec_acl_append_raw(acl_mem, list[i].raw, list[i].raw_len);
+                else
+                    written = duet_sec_acl_add_ace(acl_mem, revision, list[i].type, list[i].flags, list[i].mask,
+                                                   list[i].sid, (uint32_t*)0);
             }
         }
 
         if (ops->free_fn)
             ops->free_fn(list);
+        if (!written)
+        {
+            if (ops->free_fn)
+                ops->free_fn(acl_mem);
+            return DUET_ERR_INVALID_ACL;
+        }
         *new_acl = acl_mem;
         return DUET_ERR_SUCCESS;
     }

@@ -138,9 +138,10 @@ Handlers that haven't been updated yet still default to `0` on every
 path. The four classes that scripts will check most often (auth
 denial, parse error, file not found, no-match) are wired today —
 `true` / `false` / `RequireAdmin` / `expr` / file commands like
-`cat` / `head` / `tail` / `wc` / `grep` / `sort` / `uniq` /
+`cat` / `head` / `tail` / `grep` / `sort` / `uniq` /
 `touch` / `rm` / `cp` / `mv`, plus everything in the extended
-`shell_extra.cpp` set.
+`shell_extra.cpp` set. `cmp`, `wc`, `sha256sum`, `crc32`, `base64`, `xxd`,
+`tr`, `dd`, `tee` and `wget` leave 0 on their own errors.
 
 ## Built-ins useful in scripts
 
@@ -170,7 +171,7 @@ denial, parse error, file not found, no-match) are wired today —
 - **64 lines per script**, **64 bytes per line**. Files bigger than
   that get a `SOURCE: WARNING — script exceeded line cap` and the
   trailing lines are ignored.
-- **No functions.** Aliases (`alias name = cmd`) cover the common
+- **No functions.** Aliases (`alias name cmd`) cover the common
   one-line cases; functions land when scripts genuinely need them.
 - **Quoting without escapes.** `"..."` and `'...'` keep blanks, `|`
   and `;` in one argument (rules: [Shell-Commands](Shell-Commands.md#quoting)),
@@ -269,7 +270,7 @@ Two ways to run it:
   ```bash
   cmake --preset x86_64-release -DDUETOS_SHELL_SELFTEST=ON
   cmake --build build/x86_64-release --target duetos-iso
-  DUETOS_TIMEOUT=20 tools/qemu/run.sh | grep SELFTEST
+  DUETOS_PRESET=x86_64-release DUETOS_TIMEOUT=20 tools/qemu/run.sh | grep SELFTEST
   ```
 
   Expected output (one line per assertion, plus the final

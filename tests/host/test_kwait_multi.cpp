@@ -472,6 +472,21 @@ class Runner
         }
     }
 
+    /// Block until the task sleeps, then say whether it marked that sleep as
+    /// one the hung-task detector has to leave alone.
+    bool ParkedIdle()
+    {
+        for (;;)
+        {
+            {
+                std::lock_guard<std::mutex> guard(g_sched);
+                if (m_task.blocked_on != nullptr)
+                    return m_task.blocked_on->idle_wait;
+            }
+            std::this_thread::yield();
+        }
+    }
+
   private:
     void Abandon()
     {
@@ -784,6 +799,38 @@ void TestLatchAndAlert()
     Drop(e);
 }
 
+/// A wait for an exit, or for nothing at all, lasts as long as it lasts: a
+/// parked service and a shell behind a long command are not hung. A wait that
+/// somebody has to signal stays visible to the detector, and so does a timed one.
+void TestOnlyOpenEndedLatchWaitsAreIdle()
+{
+    KWaitItem never{};
+    never.kind = KWaitKind::Latch;
+    never.ready = [](void*, u64) { return false; };
+    KEvent* e = Event(false);
+
+    struct Case
+    {
+        std::initializer_list<KWaitItem> items;
+        u64 ticks;
+        bool idle;
+    };
+    const Case cases[] = {
+        {{never}, kForever, true},    {{never, never}, kForever, true},    {{never}, u64{5000000}, false},
+        {{Item(e)}, kForever, false}, {{never, Item(e)}, kForever, false},
+    };
+    for (const Case& c : cases)
+    {
+        KMultiWaitResult got{};
+        Runner waiter([&] { got = Wait(c.items, false, c.ticks); });
+        EXPECT_TRUE(waiter.ParkedIdle() == c.idle);
+        waiter.Kill();
+        waiter.Join();
+        EXPECT_TRUE(got.status == KMultiWaitStatus::Cancelled);
+    }
+    Drop(e);
+}
+
 void StressAutoResetWakesExactlyOne()
 {
     constexpr int kRounds = 20000;
@@ -1044,6 +1091,7 @@ int main(int argc, char** argv)
     TestKilledWaiterUnlinks();
     TestAbandonedMutex();
     TestLatchAndAlert();
+    TestOnlyOpenEndedLatchWaitsAreIdle();
     StressAutoResetWakesExactlyOne();
     StressPingPong();
     StressOppositeOrderWaitAll();

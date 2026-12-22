@@ -190,8 +190,8 @@ are gone:
 
 - **admin** — on a fresh store `AuthInit` installs a random 16-character
   one-time password (32-symbol alphabet, about 80 bits), seals it into
-  the store, and prints it to COM1 only (never klog, never the
-  framebuffer console grid that the Terminal app later renders):
+  the store, and prints this line to COM1 only (never klog); the
+  login screen also shows the password (below):
 
   ```
   [auth] first-boot admin one-time password: <16 chars>
@@ -206,9 +206,10 @@ are gone:
   `login admin <one-time> <new>`. The change retires and wipes the
   one-time password, and the TTY gate clears the console grid and its
   scrollback once the session opens.
-  If the kernel RNG has no hardware backing (no RDRAND/RDSEED), the
-  password is drawn anyway (no other entropy source exists at that
-  point), a `[W]` line says so, and the login screen marks it
+  On a CPU without RDRAND/RDSEED, boot runs the health-tested TSC-jitter
+  collector (`RandomCollectJitter`) just before `AuthInit`. If that run is
+  refused too, the password is drawn anyway (TPM and virtio-rng come up
+  later), a `[W]` line says so, and the login screen marks it
   `WEAK RNG`. The forced change replaces it at first login.
 - **guest** — still exists (RBAC binds it to the `guest` role), but is
   seeded disabled: its record has a random salt and a random tag, so no
@@ -771,7 +772,7 @@ console (`ShellLineIsAdmin` / `RequireAdmin`).
 | `elevations` | list current grants | open |
 | `roles` | list role bundles | open |
 | `roleadd <user> <role>`, `roledel <user> <role>` | assign or remove a role | admin line |
-| `secevents [count]` | print ring counters; the events go to COM1 | open (no check) |
+| `secevents [COUNT] [kind=NAME]` | print the newest security events, all or one kind | admin line |
 | `caplog [count]` | print recent cap denials of every process | open (no check) |
 | `idlelock [show]` | show the idle-lock threshold | open |
 | `idlelock set <seconds>`, `idlelock off` | change the threshold | admin line |
@@ -788,11 +789,20 @@ password change publishes an event into the security event ring
 `AuthAccountUnlocked`, `AuthAccountCreated`, `AuthAccountDeleted` and
 `AuthPasswordChanged`. The event tag carries the account name.
 
+For `AuthLoginFailure` `aux1` is 1 for a locked account and 2 for a name that
+is no account. The tag is then `<unknown>`, never the submitted text: the
+sign-in form starts in the user-name field, so that text can be a password.
+
 Elevations are not recorded in the ring. A granted elevation leaves only a
 `KLOG_WARN` line "elevation granted", without the pid or the cap; a wrong
 password at the prompt shows up as `AuthLoginFailure`.
 
-`secevents` takes only a count; it cannot filter by kind.
+`secevents kind=AuthLoginFailure` shows one kind. It copies a few events at a
+time under the ring lock and prints them without it, so a slow serial port
+does not hold up a CPU that publishes an event; events overwritten meanwhile
+are reported as `overwritten while printing`. With `kind=` that number is an
+upper limit: it counts lost events of every kind, because the kind of an
+overwritten event is not known any more.
 
 ## Idle Lock
 
@@ -875,6 +885,11 @@ is drawn for the next user.
 - **No Kerberos / domain login.** Local accounts only.
 - **Grace cache is global per pid.** Per-thread or per-syscall-class
   granularity not modelled.
+- **A lockout ends at most 60 s after a boot.** The stored deadline is a time
+  on the since-boot clock of the boot that wrote it. It is bounded to 60 s from
+  the load, and a lockout that was over when the store was written is stored as
+  none. The rest of a lockout after a restart is therefore not exact: up to 60 s,
+  less when it was set early in the previous boot.
 - **Lockout duration is fixed.** Adaptive (exponential) backoff is a
   Roadmap entry.
 - **`autologin=1` is a lab-build property.** Release kernels refuse it

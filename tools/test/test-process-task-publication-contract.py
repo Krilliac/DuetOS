@@ -684,7 +684,7 @@ class ProcessTaskPublicationContractTests(unittest.TestCase):
             with self.subTest(hook=hook):
                 hook_position = teardown.find(hook)
                 self.assertGreaterEqual(hook_position, 0)
-                self.assertLess(hook_position, teardown.index("AddressSpaceRelease(p->as)"))
+                self.assertLess(hook_position, teardown.index("AddressSpaceReleaseAsLastOwner(p->as)"))
 
         lock_begin, lock_end = lock_span_containing(reaper, reaper.index("AllTasksUnlink(dead)"))
         locked_unlink = reaper[lock_begin:lock_end]

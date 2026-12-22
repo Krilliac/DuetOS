@@ -113,8 +113,8 @@ namespace duetos::diag
 {
 namespace
 {
-util::SatU64 g_dispatch_count = 0;
-util::SatU64 g_reaction_counts[5] = {};
+util::SatAtomicU64 g_dispatch_count = 0;
+util::SatAtomicU64 g_reaction_counts[5] = {};
 #include "w3eg3_fr_stricter.inc"
 FaultReaction TestPolicy(const FaultEvidence&)
 {

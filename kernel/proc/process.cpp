@@ -9,6 +9,7 @@
 #include "core/sys_checkpoint_livepatch.h"
 #include "ipc/kfile.h"
 #include "ipc/kobject.h"
+#include "ipc/kwait_list.h"
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/serial.h"
 #include "diag/fix_journal.h"
@@ -21,6 +22,7 @@
 #include "drivers/video/cursor.h"
 #include "drivers/video/theme.h"
 #include "drivers/video/widget.h"
+#include "fs/dir_snapshot.h"
 #include "fs/file_route.h"
 #include "fs/io_uring.h"
 #include "fs/locks.h"
@@ -846,6 +848,7 @@ Process* ProcessCreate(const char* name, mm::AddressSpace* as, CapSet caps, cons
     {
         p->win32_proc_handles[i].generation = 0;
         p->win32_proc_handles[i].state = Process::Win32ProcessHandleState::Free;
+        p->win32_proc_handles[i].creator = false;
         for (u32 j = 0; j < sizeof(p->win32_proc_handles[i]._pad); ++j)
             p->win32_proc_handles[i]._pad[j] = 0;
         p->win32_proc_handles[i].target = nullptr;
@@ -856,6 +859,7 @@ Process* ProcessCreate(const char* name, mm::AddressSpace* as, CapSet caps, cons
     for (u32 i = 0; i < Process::kWin32ForeignThreadCap; ++i)
     {
         p->win32_foreign_threads[i].in_use = false;
+        p->win32_foreign_threads[i].spawned_child = false;
         for (u32 j = 0; j < sizeof(p->win32_foreign_threads[i]._pad); ++j)
             p->win32_foreign_threads[i]._pad[j] = 0;
         p->win32_foreign_threads[i].tid = 0;
@@ -1007,7 +1011,7 @@ Process* ProcessCreate(const char* name, mm::AddressSpace* as, CapSet caps, cons
         arch::SerialWrite("[proc] create pid=");
         arch::SerialWriteHex(p->pid);
         arch::SerialWrite(" name=\"");
-        arch::SerialWrite(name);
+        arch::SerialWriteUntrusted(name);
         arch::SerialWrite("\" caps=");
         arch::SerialWriteHex(caps.bits);
         arch::SerialWrite("(");
@@ -2166,7 +2170,7 @@ bool IsWin32ProcessHandle(u64 handle)
     return DecodeWin32ProcessHandle(handle, &identity);
 }
 
-u64 ProcessInstallWin32ProcessHandle(Process* owner, Process* target)
+u64 ProcessInstallWin32ProcessHandle(Process* owner, Process* target, bool creator)
 {
     if (owner == nullptr || target == nullptr)
     {
@@ -2187,6 +2191,7 @@ u64 ProcessInstallWin32ProcessHandle(Process* owner, Process* target)
         }
 
         ++row.generation;
+        row.creator = creator;
         row.target = target;
         row.state = Process::Win32ProcessHandleState::Live;
         encoded_handle = EncodeWin32ProcessHandle(Process::Win32ProcessHandleIdentity{i, row.generation});
@@ -2197,8 +2202,10 @@ u64 ProcessInstallWin32ProcessHandle(Process* owner, Process* target)
     return encoded_handle;
 }
 
-Process* ProcessLookupWin32ProcessHandleRetained(Process* owner, u64 handle)
+Process* ProcessLookupWin32ProcessHandleRetained(Process* owner, u64 handle, bool* creator_out)
 {
+    if (creator_out != nullptr)
+        *creator_out = false;
     Process::Win32ProcessHandleIdentity identity{};
     if (owner == nullptr || !DecodeWin32ProcessHandle(handle, &identity))
         return nullptr;
@@ -2211,6 +2218,8 @@ Process* ProcessLookupWin32ProcessHandleRetained(Process* owner, u64 handle)
     {
         target = row.target;
         ProcessRetain(target);
+        if (creator_out != nullptr)
+            *creator_out = row.creator;
     }
     sync::SpinLockRelease(owner->win32_handle_lock, flags);
     return target;
@@ -2232,6 +2241,7 @@ bool ProcessCloseWin32ProcessHandle(Process* owner, u64 handle)
         removed = true;
         target = row.target;
         row.target = nullptr;
+        row.creator = false;
         row.state = (row.generation == Process::kWin32ProcessHandleMaxGeneration)
                         ? Process::Win32ProcessHandleState::Retired
                         : Process::Win32ProcessHandleState::Free;
@@ -2283,6 +2293,7 @@ void ProcessDropOwnedProcessHandles(Process* p)
             }
             targets[target_count++] = h.target;
             h.target = nullptr;
+            h.creator = false;
             h.state = (h.generation == Process::kWin32ProcessHandleMaxGeneration)
                           ? Process::Win32ProcessHandleState::Retired
                           : Process::Win32ProcessHandleState::Free;
@@ -2325,7 +2336,11 @@ bool ProcessConsumeForegroundGrant(Process* process)
     return subsystems::win32::ForegroundGrantFresh(process->foreground_grant_epoch, ProcessUserInputEpoch());
 }
 
-bool ProcessMayDebug(const Process* caller, const Process* target)
+namespace
+{
+// Shared body of ProcessMayDebug and ProcessMayControlChild; `need_debug_cap`
+// is what separates them.
+bool ProcessAuthorityCovers(const Process* caller, const Process* target, bool need_debug_cap)
 {
     if (caller == nullptr || target == nullptr)
         return false;
@@ -2342,7 +2357,8 @@ bool ProcessMayDebug(const Process* caller, const Process* target)
     // The caller's own kCapDebug is checked before anything about the target,
     // so the exited-target allowance below can never admit a caller without it
     // (call sites gate the cap first; the predicate must not depend on that).
-    if ((caller_auth.effective_bits & caller_auth.ceiling_bits & (1ULL << static_cast<u32>(kCapDebug))) == 0)
+    const u64 debug_bit = 1ULL << static_cast<u32>(kCapDebug);
+    if (need_debug_cap && (caller_auth.effective_bits & caller_auth.ceiling_bits & debug_bit) == 0)
         return false;
     if (!ProcessInspectAuthorization(target, &target_auth))
     {
@@ -2350,19 +2366,32 @@ bool ProcessMayDebug(const Process* caller, const Process* target)
         // Exiting, before Exited is published, so an Exiting/Exited target has
         // no authority left to escalate into. Treating it as refused would
         // break a parent reading its own child's exit status after the child
-        // died (duet_process_wait polls SYS_PROCESS_QUERY_INFO). Any other
+        // died (duet_process_wait reads SYS_PROCESS_QUERY_INFO). Any other
         // failed snapshot is unknown authority and stays refused.
         const ProcessLifecycleState lifecycle = ProcessLifecycleLoad(target);
         return lifecycle == ProcessLifecycleState::Exiting || lifecycle == ProcessLifecycleState::Exited;
     }
-    const bool allowed =
-        DebugAccessAllowed(caller_auth.effective_bits & caller_auth.ceiling_bits, caller_auth.ceiling_bits,
-                           target_auth.effective_bits & target_auth.ceiling_bits, target_auth.ceiling_bits,
-                           1ULL << static_cast<u32>(kCapDebug));
+    const u64 caller_effective = caller_auth.effective_bits & caller_auth.ceiling_bits;
+    const u64 target_effective = target_auth.effective_bits & target_auth.ceiling_bits;
+    const bool allowed = need_debug_cap ? DebugAccessAllowed(caller_effective, caller_auth.ceiling_bits,
+                                                             target_effective, target_auth.ceiling_bits, debug_bit)
+                                        : AuthorityWithin(caller_effective, caller_auth.ceiling_bits, target_effective,
+                                                          target_auth.ceiling_bits);
     if (!allowed)
         KLOG_DEBUG_AV(LogArea::Process, "core/process", "debug access refused: target authority exceeds caller",
                       target->pid);
     return allowed;
+}
+} // namespace
+
+bool ProcessMayDebug(const Process* caller, const Process* target)
+{
+    return ProcessAuthorityCovers(caller, target, true);
+}
+
+bool ProcessMayControlChild(const Process* caller, const Process* target)
+{
+    return ProcessAuthorityCovers(caller, target, false);
 }
 
 void ProcessMayDebugSelfTest()
@@ -2776,7 +2805,7 @@ void TeardownProcessRuntimeResources(Process* p, bool observable_exit)
         arch::SerialWrite("[proc] destroy pid=");
         arch::SerialWriteHex(p->pid);
         arch::SerialWrite(" name=\"");
-        arch::SerialWrite(p->name);
+        arch::SerialWriteUntrusted(p->name);
         arch::SerialWrite("\"\n");
     }
 
@@ -2843,45 +2872,31 @@ void TeardownProcessRuntimeResources(Process* p, bool observable_exit)
 #endif
 
     // Drop the AS reference we took at create. Tasks retain Process rather
-    // than its AddressSpace, so Process remains the sole AS owner even when
-    // it has multiple tasks. The AS destroy path therefore runs inline:
-    // user-half tables freed, backing frames returned, PML4 frame returned.
+    // than its AddressSpace, so Process remains the sole owner even when it
+    // has multiple tasks. Others hold a reference only for a moment (a truncate
+    // of a mapped file, a debugger read). The reaper comes here only once they
+    // are gone (ProcessDeferExitFromReaper); a creator abort waits for them. The
+    // AS is destroyed when this returns: user-half tables freed, backing frames
+    // returned, PML4 frame returned.
     // An aborted private fork child may already have released its sole-owned
     // AddressSpace inline during memfd rollback, leaving `p->as == nullptr`.
-    bool as_will_destroy = true;
     if (p->as != nullptr)
     {
-        const u64 section_teardown_as_refs = __atomic_load_n(&p->as->refcount.value, __ATOMIC_ACQUIRE);
-        as_will_destroy = section_teardown_as_refs == 1;
-        if (!as_will_destroy && deferred_view_release_count != 0)
-        {
-            KLOG_CRITICAL_V("core/process",
-                            "shared AddressSpace during failed Section unmap; pinning deferred view refs",
-                            section_teardown_as_refs);
-        }
-        KASSERT_WITH_VALUE(as_will_destroy, "core/process",
-                           "deferred Section release requires sole AddressSpace ownership", section_teardown_as_refs);
-        mm::AddressSpaceRelease(p->as);
+        mm::AddressSpaceReleaseAsLastOwner(p->as);
         p->as = nullptr;
     }
 
-    // AddressSpaceRetain currently has no callers: Process owns the sole AS
-    // reference, so the release above destroys every remaining PTE inline.
-    // In an assertion-disabled future shared-AS build, fail safe by pinning
-    // the deferred refs instead of freeing frames below surviving PTEs.
-    if (as_will_destroy)
+    // No PTE is left, so the references whose exact unmap failed can go.
+    for (u32 i = 0; i < deferred_view_release_count; ++i)
     {
-        for (u32 i = 0; i < deferred_view_release_count; ++i)
-        {
-            subsystems::win32::section::SectionRelease(deferred_view_releases[i]);
-        }
-#if !defined(DUETOS_HOST_TEST)
-        if (observable_exit && !memfd_torn_down)
-        {
-            ::duetos::subsystems::linux::internal::MemfdDropProcessClaimsAfterAsDestroy(p);
-        }
-#endif
+        subsystems::win32::section::SectionRelease(deferred_view_releases[i]);
     }
+#if !defined(DUETOS_HOST_TEST)
+    if (observable_exit && !memfd_torn_down)
+    {
+        ::duetos::subsystems::linux::internal::MemfdDropProcessClaimsAfterAsDestroy(p);
+    }
+#endif
     if (observable_exit)
         TraceRelease("[proc] release: post-AS\n");
 
@@ -3013,15 +3028,8 @@ void TeardownProcessRuntimeResources(Process* p, bool observable_exit)
     // Free any directory-iteration snapshots the process leaked
     // by exiting without CloseHandle on its FindFirstFile pairs.
     // Idempotent — slots already freed by a dirfd KFile destroy
-    // (above) are skipped via the entries-null guard.
-    for (u64 i = 0; i < Process::kWin32DirCap; ++i)
-    {
-        if (p->win32_dirs[i].entries != nullptr)
-        {
-            mm::KFree(p->win32_dirs[i].entries);
-            p->win32_dirs[i].entries = nullptr;
-        }
-    }
+    // (above) are skipped.
+    fs::DirSnapshotCloseAll(p);
 
     if (observable_exit)
         TraceRelease("[proc] release: post-win32_dirs\n");
@@ -3356,6 +3364,53 @@ void ProcessCompleteExitFromReaper(Process* process)
     ::duetos::fs::locks::ReleasePosixOwner(process->pid);
     ::duetos::subsystems::linux::internal::LinuxVforkRelease(process->pid);
     ::duetos::subsystems::linux::internal::LinuxPidfdExitWake();
+}
+
+namespace
+{
+// Exits held up by an address-space reference. Only the reaper touches the
+// list, so it has no lock.
+Process* g_deferred_exits = nullptr;
+} // namespace
+
+bool ProcessDeferExitFromReaper(Process* process)
+{
+    if (mm::AddressSpaceBeginLastRelease(process->as))
+        return false;
+    ProcessRetain(process);
+    process->exit_deferred_report_tick = sched::SchedNowTicks() + mm::kAddressSpaceRefStallTicks;
+    process->exit_deferred_next = g_deferred_exits;
+    g_deferred_exits = process;
+    return true;
+}
+
+bool ProcessRetryDeferredExitsFromReaper()
+{
+    Process** link = &g_deferred_exits;
+    while (*link != nullptr)
+    {
+        Process* process = *link;
+        if (mm::AddressSpaceBeginLastRelease(process->as))
+        {
+            *link = process->exit_deferred_next;
+            process->exit_deferred_next = nullptr;
+            ProcessCompleteExitFromReaper(process);
+            ipc::KWaitListSignal(&process->exit_waiters);
+            ProcessRelease(process);
+            continue;
+        }
+        const u64 now = sched::SchedNowTicks();
+        if (now >= process->exit_deferred_report_tick)
+        {
+            const u64 refs = __atomic_load_n(&process->as->refcount.value, __ATOMIC_RELAXED);
+            KLOG_WARN_2V("core/process", "exit waits for an address-space reference that stays", "pid", process->pid,
+                         "refcount", refs);
+            KBP_PROBE_V(::duetos::debug::ProbeId::kAsReleaseStalled, refs);
+            process->exit_deferred_report_tick = now + mm::kAddressSpaceRefStallRepeatTicks;
+        }
+        link = &process->exit_deferred_next;
+    }
+    return g_deferred_exits != nullptr;
 }
 
 void ProcessRelease(Process* p)
@@ -4055,7 +4110,7 @@ void RecordFsWrite(Process* p, u64 bytes)
     arch::SerialWrite("[fsguard] pid=");
     arch::SerialWriteHex(p->pid);
     arch::SerialWrite(" name=\"");
-    arch::SerialWrite(p->name != nullptr ? p->name : "<null>");
+    arch::SerialWriteUntrusted(p->name != nullptr ? p->name : "<null>");
     arch::SerialWrite("\" tripped ");
     arch::SerialWrite(kFsWriteWindowLabels[lvl]);
     arch::SerialWrite(" cap (window_bytes=");
@@ -5162,7 +5217,7 @@ void ProcessHandleLifetimeSelfTest()
     Expect(!ProcessReserveMmapRange(owner, mm::kPageSize, &second_mmap_base),
            "native automatic VM cursor cannot cross the PE32-safe arena");
 
-    // Process handles retain the 0x700..0x707 low-tag dispatch band while
+    // Process handles retain the 0x700..0x71F low-tag dispatch band while
     // carrying a non-zero generation in bits 12..30. Legacy slot-only and
     // PE32-negative values are malformed before any table access.
     Process::Win32ProcessHandleIdentity decoded_process{};
@@ -5224,10 +5279,23 @@ void ProcessHandleLifetimeSelfTest()
            "stale Process close cannot detach a recycled row");
     ProcessRelease(pinned);
 
+    // The creator bit belongs to one row: only the install that asked for it
+    // reports it, and a plain install into the same slot does not inherit it.
+    bool creator_bit = true;
+    Process* probe = ProcessLookupWin32ProcessHandleRetained(owner, second_process_handle, &creator_bit);
+    Expect(probe == target && !creator_bit, "opened Process handle carries no creator right");
+    ProcessRelease(probe);
+    Expect(ProcessCloseWin32ProcessHandle(owner, second_process_handle), "creator-bit probe slot closes");
+    ProcessRetain(target);
+    const u64 creator_handle = ProcessInstallWin32ProcessHandle(owner, target, true);
+    probe = ProcessLookupWin32ProcessHandleRetained(owner, creator_handle, &creator_bit);
+    Expect(probe == target && creator_bit, "spawn-installed Process handle carries the creator right");
+    ProcessRelease(probe);
+
     ProcessDropOwnedProcessHandles(owner);
     ProcessDropOwnedProcessHandles(owner);
     Expect(ProcessWin32ProcessHandleCount(owner) == 0, "process-handle drain is idempotent");
-    Expect(ProcessLookupWin32ProcessHandleRetained(owner, second_process_handle) == nullptr,
+    Expect(ProcessLookupWin32ProcessHandleRetained(owner, creator_handle) == nullptr,
            "drained Process handle cannot be looked up");
     Expect(__atomic_load_n(&target->refcount, __ATOMIC_ACQUIRE) == 1, "process-handle references balance after drain");
 
@@ -5672,7 +5740,11 @@ i64 ProcessReadStdinBlocking(Process* proc, void* dst_user, u64 cap)
         // If a producer published after the empty snapshot, the scheduler
         // declines to block. Otherwise it enqueues us and hands off under one
         // continuous scheduler-lock critical section, closing the lost wake.
-        (void)sched::WaitQueueBlockIfSequenceUnchanged(&r.waiters, &r.event_sequence, observed_sequence);
+        // A killed reader leaves here: no key has to come first, and nothing
+        // was taken from the ring.
+        if (sched::WaitQueueBlockIfSequenceUnchangedCancellable(&r.waiters, &r.event_sequence, observed_sequence) ==
+            sched::WaitQueueBlockResult::Cancelled)
+            return kStdinReadInterrupted;
     }
 
     // User access may fault or block and therefore occurs after dropping the
@@ -5922,22 +5994,14 @@ bool OfdRetainLocked(u16 ofd)
 
 constexpr u64 kLinuxFdKFileRights =
     ::duetos::ipc::kHandleRightDuplicate | ::duetos::ipc::kHandleRightTransfer | ::duetos::ipc::kHandleRightDestroy;
-// Owner-bound KFiles (e.g. DirSnapshot whose destroy callback touches raw
-// `Process* owner->win32_dirs[]`) MUST NEVER carry kHandleRightTransfer so
-// ServiceEndpointIngress / ObjectTransferExport cannot outlive `owner`.
+// Owner-bound KFiles (e.g. DirSnapshot whose destroy callback works on
+// `owner->win32_dirs[]`) MUST NEVER carry kHandleRightTransfer: no other
+// process can use them through ServiceEndpointIngress / ObjectTransferExport.
 constexpr u64 kLinuxFdOwnerBoundKFileRights = ::duetos::ipc::kHandleRightDuplicate | ::duetos::ipc::kHandleRightDestroy;
-
-bool LinuxFdKFileIsOwnerBound(const ::duetos::ipc::KObject* obj)
-{
-    if (obj == nullptr || obj->type != ::duetos::ipc::KObjectType::File)
-        return false;
-    const auto* kf = reinterpret_cast<const ::duetos::ipc::KFile*>(obj);
-    return kf->owner != nullptr || kf->kind == ::duetos::ipc::KFileKind::DirSnapshot;
-}
 
 u64 LinuxFdRightsForKFile(const ::duetos::ipc::KObject* obj)
 {
-    return LinuxFdKFileIsOwnerBound(obj) ? kLinuxFdOwnerBoundKFileRights : kLinuxFdKFileRights;
+    return ::duetos::ipc::KFileIsOwnerBound(obj) ? kLinuxFdOwnerBoundKFileRights : kLinuxFdKFileRights;
 }
 
 bool LinuxFdKFileAllowedInProcess(const ::duetos::ipc::KObject* obj, const Process* destination)

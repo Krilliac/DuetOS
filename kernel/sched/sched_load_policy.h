@@ -53,7 +53,7 @@ struct WakePlacement
 /// Starting behind the previous CPU spreads wakes instead of filling CPU 0.
 constexpr u32 NextCpuAfter(u32 mask, u32 after)
 {
-    const u32 above = (after >= 31u) ? 0u : (mask & (~0u << (after + 1u)));
+    const u32 above = (after >= 31u) ? 0u : (mask & ~((2u << after) - 1u));
     return static_cast<u32>(__builtin_ctz((above != 0u) ? above : mask));
 }
 

@@ -3,7 +3,7 @@
  * See msc_usb.h. The BOT command engine is msc_bot.cpp (pure).
  *
  * Ownership: g_bind[] is file-scope state. A Binding's session, geometry
- * and staging frame are written only by the worker under g_life_mutex
+ * and staging frames are written only by the worker under g_life_mutex
  * while the binding is not registered, then read by block ops under the
  * binding's io_mutex + gate. Retire (detach / worker) closes the gate and
  * drains it before it touches any of that state.
@@ -24,6 +24,7 @@
 #include "sched/sched.h"
 #include "sync/lockdep.h"
 #include "util/crc32.h"
+#include "util/string.h"
 
 namespace duetos::drivers::usb::msc
 {
@@ -45,9 +46,12 @@ constexpr u64 kMscDrainTicks = 700; // 7 s at 100 Hz: > one bulk timeout + the r
 // before forcing retirement if hotplug never arrives (e.g. wedged poller).
 constexpr u32 kMaxDetachPendingScans = 15;
 constexpr u32 kCfgBufBytes = 512;
+// One BOT command's data. Separate frames, so a stick plugged into a machine
+// with fragmented memory still gets them.
+constexpr u32 kStagingFrames = kMscBotMaxCmdBytes / u32(mm::kPageSize);
 constexpr u32 kTurAttempts = 20;
 constexpr u32 kRejectedSlots = 16;
-constexpr u32 kMaxQuarantinedFrames = kMaxBindings * 2u;
+constexpr u32 kMaxQuarantinedAreas = kMaxBindings * 2u;
 constexpr u32 kScanSlots = 64; // >= the xHCI device table (kMaxDevicesTotal, internal)
 constexpr u8 kDescTypeConfig = 0x02;
 constexpr u8 kReqTypeStandardIn = 0x80;
@@ -60,16 +64,24 @@ constexpr u8 kUsbReqSetInterface = 0x0B;
 constexpr u8 kBotReqReset = 0xFF;
 constexpr const char* kNames[kMaxBindings] = {"usbmsc0", "usbmsc1", "usbmsc2", "usbmsc3"};
 
+// DMA staging of one device: CBW, data phase and CSW in turn. `count` is 0 when
+// none is owned. Fewer than kStagingFrames is valid: the data phase then takes
+// more transfers. Whoever holds the area owns its frames.
+struct StagingArea
+{
+    mm::PhysAddr phys[kStagingFrames];
+    u32 count;
+};
+
 struct Binding
 {
     UsbClassGate gate;
     ::duetos::sched::Mutex io_mutex; // serialises commands on the session
     MscBotSession session;
     MscDiskGeometry geo;
-    u64 token;              // device incarnation while bound, else 0; atomic (MscDetachDevice pre-check)
-    u64 xfer_token;         // device incarnation for active xHCI transfers (kept intact until gate is idle)
-    mm::PhysAddr data_phys; // single staging frame: CBW, data chunks and CSW in turn
-    u8* data_virt;
+    u64 token;      // device incarnation while bound, else 0; atomic (MscDetachDevice pre-check)
+    u64 xfer_token; // device incarnation for active xHCI transfers (kept intact until gate is idle)
+    StagingArea staging;
     u64 frame_owner_token; // atomic: device token for a deferred/pending-reclaim frame
     u32 epoch;             // bumped on every bind / retire; atomic (read by block ops)
     u32 block_handle;
@@ -82,10 +94,10 @@ struct Binding
     bool frame_check_session_on_idle; // live-token timed-out drain: inspect !session.wedged only after gate is idle
 };
 
-struct QuarantinedFrame
+struct QuarantinedArea
 {
-    u64 token; // atomic: device token that owned this quarantined frame (0 = empty)
-    mm::PhysAddr phys;
+    u64 token; // atomic: device token that owned these frames (0 = empty)
+    StagingArea area;
 };
 
 struct RetryBackoff
@@ -98,7 +110,7 @@ struct RetryBackoff
 constexpr u32 kMaxRetryBackoffScans = 8;
 
 constinit Binding g_bind[kMaxBindings] = {};
-constinit QuarantinedFrame g_quarantined[kMaxQuarantinedFrames] = {};
+constinit QuarantinedArea g_quarantined[kMaxQuarantinedAreas] = {};
 constinit ::duetos::sched::Mutex g_life_mutex = {
     .owner = nullptr, .waiters = {}, .class_id = ::duetos::sync::kLockClassUnclassified};
 // Worker-only (under g_life_mutex).
@@ -144,36 +156,42 @@ bool DevicePresent(const Binding* b)
     return token != 0 && xhci::XhciDeviceIsAlive(token);
 }
 
-// GAP: one 4 KiB staging frame per device, every transfer copied and split into page-sized TRBs -- revisit with
-// direct-map DMA from the caller's buffer or a TRB-chained bulk submit.
-MscXfer BulkChunked(Binding* b, u8 ep, u8* in_dst, const u8* out_src, u32 len, u32* actual)
+// GAP: every transfer is copied through the staging area -- revisit with DMA from the caller's buffer, as NVMe does.
+MscXfer BulkStaged(Binding* b, u8 ep, u8* in_dst, const u8* out_src, u32 len, u32* actual)
 {
     const u64 token = b->xfer_token;
+    const StagingArea& area = b->staging;
     u32 done = 0;
     while (done < len)
     {
-        const u32 chunk = (len - done < u32(mm::kPageSize)) ? (len - done) : u32(mm::kPageSize);
-        if (out_src != nullptr)
+        xhci::XhciBulkSegment segs[kStagingFrames];
+        u32 count = 0;
+        for (u32 off = done; off < len && count < area.count; ++count)
         {
-            for (u32 i = 0; i < chunk; ++i)
-                b->data_virt[i] = out_src[done + i];
+            const u32 part = (len - off < u32(mm::kPageSize)) ? (len - off) : u32(mm::kPageSize);
+            segs[count] = {area.phys[count], part};
+            if (out_src != nullptr)
+                memcpy(mm::PhysToVirt(area.phys[count]), out_src + off, part);
+            off += part;
         }
-        const u64 trb = xhci::XhciBulkSubmitByToken(token, ep, b->data_phys, chunk);
+        // One chain, one doorbell. The ring's end may cut it short: `chunk` is
+        // what was queued and the next round sends the rest.
+        u32 chunk = 0;
+        const u64 trb = xhci::XhciBulkSubmitChainByToken(token, ep, segs, count, &chunk);
         if (trb == 0)
         {
             *actual = done;
             return MscXfer::Error;
         }
         u32 got = kPollNoCompletion;
-        if (!xhci::XhciBulkPollByToken(token, ep, trb, &got, kBulkTimeoutUs))
+        const bool ok = xhci::XhciBulkPollByToken(token, ep, trb, &got, kBulkTimeoutUs);
+        if (!ok && got == kPollNoCompletion)
         {
             *actual = done;
-            if (got != kPollNoCompletion)
-                return MscXfer::Stall; // any xHCI error completion halts the endpoint (xHCI 4.10.2)
             // No completion. A vanished device wedges the session at once
             // (no Reset Recovery against an empty port); otherwise reclaim
             // the TD (Stop / Set TR Dequeue) so the controller no longer owns
-            // the staging frame. Only a failed reclaim wedges the session.
+            // the staging frames. Only a failed reclaim wedges the session.
             if (!DevicePresent(b))
             {
                 KLOG_WARN_V("drivers/usb/msc", "bulk transfer timed out - device gone, session wedged, ep", ep);
@@ -189,12 +207,25 @@ MscXfer BulkChunked(Binding* b, u8 ep, u8* in_dst, const u8* out_src, u32 len, u
         }
         if (got > chunk)
             got = chunk;
+        // A failed transfer counts only the pages before the one it failed on:
+        // that page may hold babble or a torn packet, and BOT must not match
+        // it against a clean CSW.
+        if (!ok && got != 0)
+            got = (got - 1) / u32(mm::kPageSize) * u32(mm::kPageSize);
         if (in_dst != nullptr)
         {
-            for (u32 i = 0; i < got; ++i)
-                in_dst[done + i] = b->data_virt[i];
+            for (u32 off = 0, i = 0; off < got; off += u32(mm::kPageSize), ++i)
+            {
+                const u32 part = (got - off < u32(mm::kPageSize)) ? (got - off) : u32(mm::kPageSize);
+                memcpy(in_dst + done + off, mm::PhysToVirt(area.phys[i]), part);
+            }
         }
         done += got;
+        if (!ok)
+        {
+            *actual = done;
+            return MscXfer::Stall; // any xHCI error completion halts the endpoint (xHCI 4.10.2)
+        }
         if (got < chunk)
             break; // a short packet ends the phase
     }
@@ -205,13 +236,13 @@ MscXfer BulkChunked(Binding* b, u8 ep, u8* in_dst, const u8* out_src, u32 len, u
 MscXfer BulkOutCb(void* ctx, const u8* buf, u32 len, u32* actual)
 {
     auto* b = static_cast<Binding*>(ctx);
-    return BulkChunked(b, b->session.bulk_out_ep, nullptr, buf, len, actual);
+    return BulkStaged(b, b->session.bulk_out_ep, nullptr, buf, len, actual);
 }
 
 MscXfer BulkInCb(void* ctx, u8* buf, u32 len, u32* actual)
 {
     auto* b = static_cast<Binding*>(ctx);
-    return BulkChunked(b, b->session.bulk_in_ep, buf, nullptr, len, actual);
+    return BulkStaged(b, b->session.bulk_in_ep, buf, nullptr, len, actual);
 }
 
 bool ClearHaltCb(void* ctx, u8 ep)
@@ -318,18 +349,58 @@ constexpr storage::BlockOps kMscBlockOps = {
 
 // --- lifecycle (g_life_mutex held) -----------------------------------------
 
-bool RecordQuarantinedLocked(u64 owner_token, mm::PhysAddr phys)
+void FreeStaging(StagingArea& area)
 {
-    if (phys == mm::kNullFrame)
+    for (u32 i = 0; i < area.count; ++i)
+        mm::FreeFrame(area.phys[i]);
+    area = {};
+}
+
+// Frames the controller can address, as many as there are up to
+// kStagingFrames. False (and nothing held) when there is not even one.
+bool AllocStaging(bool ac64, StagingArea* out)
+{
+    StagingArea area{};
+    while (area.count < kStagingFrames)
+    {
+#if defined(DUETOS_HOST_TEST)
+        const mm::PhysAddr phys = mm::AllocateFrame().value_or(mm::kNullFrame);
+#else
+        const mm::PhysAddr phys =
+            mm::AllocateFrameInRange(ac64 ? mm::PhysAddr{0} : mm::PhysAddr{0x100000000ULL}).value_or(mm::kNullFrame);
+#endif
+        if (phys == mm::kNullFrame)
+            break;
+        area.phys[area.count++] = phys;
+        if (!xhci::XhciPhysRangeAllowed(phys, static_cast<u32>(mm::kPageSize), ac64) || mm::PhysToVirt(phys) == nullptr)
+        {
+            KLOG_ERROR_V("drivers/usb/msc", "staging frame not usable for DMA, phys", phys);
+            FreeStaging(area);
+            return false;
+        }
+    }
+    if (area.count == 0)
+    {
+        KLOG_ERROR("drivers/usb/msc", "staging frame allocation failed");
+        return false;
+    }
+    *out = area;
+    return true;
+}
+
+bool RecordQuarantinedLocked(u64 owner_token, const StagingArea& area)
+{
+    if (area.count == 0)
         return true;
-    KLOG_WARN_V("drivers/usb/msc", "staging frame quarantined (controller may still own it), phys", phys);
+    KLOG_WARN_V("drivers/usb/msc", "staging frames quarantined (controller may still own them), first phys",
+                area.phys[0]);
     if (owner_token == 0)
         return true;
-    for (QuarantinedFrame& q : g_quarantined)
+    for (QuarantinedArea& q : g_quarantined)
     {
         if (__atomic_load_n(&q.token, __ATOMIC_ACQUIRE) == 0u)
         {
-            q.phys = phys;
+            q.area = area;
             __atomic_store_n(&q.token, owner_token, __ATOMIC_SEQ_CST);
             return true;
         }
@@ -341,28 +412,26 @@ bool RecordQuarantinedLocked(u64 owner_token, mm::PhysAddr phys)
 
 void ReleaseFrameIdleLocked(Binding& b, u64 owner_token, bool dma_released)
 {
-    if (b.data_phys != mm::kNullFrame)
+    if (b.staging.count != 0)
     {
         if (dma_released)
         {
-            mm::FreeFrame(b.data_phys);
+            FreeStaging(b.staging);
         }
-        else if (!RecordQuarantinedLocked(owner_token, b.data_phys))
+        else if (!RecordQuarantinedLocked(owner_token, b.staging))
         {
             // Quarantine table overflow: keep ownership published on this
             // binding and keep it non-reusable so MscDetachDevice can still
-            // find and reclaim the frame once Disable Slot completes.
+            // find and reclaim the frames once Disable Slot completes.
             SetFrameOwnerToken(b, owner_token);
-            b.data_virt = nullptr;
             b.xfer_token = 0;
             b.frame_pending_reclaim = true;
             b.frame_dma_released = false;
             b.frame_check_session_on_idle = false;
             return;
         }
-        b.data_phys = mm::kNullFrame;
+        b.staging = {};
     }
-    b.data_virt = nullptr;
     b.xfer_token = 0;
     b.frame_pending_reclaim = false;
     b.frame_dma_released = false;
@@ -404,13 +473,11 @@ void ReclaimQuarantinedForTokenLocked(u64 device_token)
             b.frame_check_session_on_idle = false;
         }
     }
-    for (QuarantinedFrame& q : g_quarantined)
+    for (QuarantinedArea& q : g_quarantined)
     {
         if (__atomic_load_n(&q.token, __ATOMIC_ACQUIRE) == device_token)
         {
-            if (q.phys != mm::kNullFrame)
-                mm::FreeFrame(q.phys);
-            q.phys = mm::kNullFrame;
+            FreeStaging(q.area);
             __atomic_store_n(&q.token, u64(0), __ATOMIC_SEQ_CST);
         }
     }
@@ -418,7 +485,7 @@ void ReclaimQuarantinedForTokenLocked(u64 device_token)
 }
 
 // Caller closed the gate (or never opened it). When `gate_drained` is false,
-// a worker is still inside `b.gate` reading `b.data_virt`/`b.data_phys`/
+// a worker is still inside `b.gate` using `b.staging`/
 // `b.xfer_token`/`b.session`: logically retire the block binding and bump
 // epoch, publish `frame_owner_token` BEFORE clearing `b.token` so a concurrent
 // MscDetachDevice lock-free pre-check never misses ownership, and keep the
@@ -628,32 +695,8 @@ bool BringUp(Binding& b, u8 slot, u64 token, bool configured, bool* out_transien
         return false;
 
     const bool ac64 = xhci::XhciDeviceAllows64BitDma(token);
-#if defined(DUETOS_HOST_TEST)
-    const mm::PhysAddr data_phys = mm::AllocateFrame().value_or(mm::kNullFrame);
-#else
-    const mm::PhysAddr data_phys =
-        mm::AllocateFrameInRange(ac64 ? mm::PhysAddr{0} : mm::PhysAddr{0x100000000ULL}).value_or(mm::kNullFrame);
-#endif
-    if (data_phys == mm::kNullFrame)
-    {
-        KLOG_ERROR("drivers/usb/msc", "staging frame allocation failed");
+    if (!AllocStaging(ac64, &b.staging))
         return false;
-    }
-    if (!xhci::XhciPhysRangeAllowed(data_phys, static_cast<u32>(mm::kPageSize), ac64))
-    {
-        KLOG_ERROR_V("drivers/usb/msc", "staging frame exceeds controller DMA address width, phys", data_phys);
-        mm::FreeFrame(data_phys);
-        return false;
-    }
-    auto* data_virt = static_cast<u8*>(mm::PhysToVirt(data_phys));
-    if (data_virt == nullptr)
-    {
-        KLOG_ERROR_V("drivers/usb/msc", "staging frame PhysToVirt returned null, phys", data_phys);
-        mm::FreeFrame(data_phys);
-        return false;
-    }
-    b.data_phys = data_phys;
-    b.data_virt = data_virt;
     b.slot_id = slot;
     b.xfer_token = token;
     b.iface = p.interface_num;
@@ -753,7 +796,7 @@ void RetireDeadLocked(Binding& b)
     const bool gate_drained = (drain == UsbClassGateDrain::Drained);
     // Only inspect b.session.* once the gate actually drained (no concurrent
     // worker inside b.gate mutating b.session). When drain timed out, pass
-    // dma_released=false so the staging frame is never freed while an in-flight
+    // dma_released=false so the staging frames are never freed while an in-flight
     // transfer may still wedge; ReapRetiredFramesLocked re-evaluates once idle.
     const bool media_swap_only =
         gate_drained && token_live && b.session.media_changed && !b.session.wedged && !b.session.lost;
@@ -883,7 +926,7 @@ bool MscDetachDevice(u64 device_token, bool dma_released)
         ours = ours || __atomic_load_n(&b.token, __ATOMIC_SEQ_CST) == device_token;
     for (const Binding& b : g_bind)
         ours = ours || __atomic_load_n(&b.frame_owner_token, __ATOMIC_SEQ_CST) == device_token;
-    for (const QuarantinedFrame& q : g_quarantined)
+    for (const QuarantinedArea& q : g_quarantined)
         ours = ours || __atomic_load_n(&q.token, __ATOMIC_SEQ_CST) == device_token;
     if (!ours)
         return false;
@@ -928,8 +971,8 @@ void MscTestResetState()
         b = Binding{};
         b.block_handle = storage::kBlockHandleInvalid;
     }
-    for (QuarantinedFrame& q : g_quarantined)
-        q = QuarantinedFrame{};
+    for (QuarantinedArea& q : g_quarantined)
+        q = QuarantinedArea{};
     for (RetryBackoff& r : g_retry)
         r = RetryBackoff{};
     for (u64& r : g_rejected)

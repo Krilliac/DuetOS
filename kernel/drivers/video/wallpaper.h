@@ -80,10 +80,12 @@ void WallpaperPaint(u32 desktop_rgb);
 /// safe to call from any boot phase after `FramebufferInit`.
 void WallpaperSvgInit();
 
-/// Ambient motion tick. Called by the UI ticker (`UiTickerTask`) once
-/// every two seconds while motion is on. Advances the motion state (pulse
-/// phase, topo drift offset; the arcs are drawn at a fixed angle) and, on
-/// a wallpaper that draws those, marks the regions they change as damaged.
+/// Ambient motion tick. Called at 25 FPS by the win-timer thread
+/// (`WinTimerTickerTask`) while `motion=on` (ThemeMotionRequested), and
+/// once per boot stage by the splash; a still wallpaper is the default.
+/// Advances the motion state (pulse phase, topo drift offset; the arcs are
+/// drawn at a fixed angle) and, on a wallpaper that draws those, marks the
+/// regions they change as damaged.
 ///
 /// Returns true when the next `WallpaperPaint` would look different, so
 /// the caller should recompose. Returns false when nothing visible

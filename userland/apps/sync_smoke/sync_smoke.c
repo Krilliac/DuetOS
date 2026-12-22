@@ -10,6 +10,7 @@
  *   D. SRWLOCK concurrent shared readers + TryAcquireSRWLock*.
  *   E. SRWLOCK exclusive mutual exclusion across contending writers.
  *   F. SleepConditionVariableSRW with CONDITION_VARIABLE_LOCKMODE_SHARED.
+ *   G. A named event ends with its last handle; the name then makes a new one.
  *
  * All built on the kernel address-keyed wait. Exit 0 = full PASS.
  */
@@ -390,6 +391,83 @@ static int test_srw_condvar_shared(void)
     return 1;
 }
 
+/* ---- G. Named object lifetime ---- */
+static int test_named_lifetime(void)
+{
+    static const WCHAR name[] = L"sync_smoke_ready";
+    HANDLE first = CreateEventW(NULL, TRUE, TRUE, name);
+    HANDLE second = OpenEventW(SYNCHRONIZE, FALSE, name);
+    int ok = first != NULL && second != NULL;
+    if (first)
+        CloseHandle(first);
+    /* One handle is left: still the same, signaled event. */
+    ok = ok && WaitForSingleObject(second, 0) == WAIT_OBJECT_0;
+    if (second)
+        CloseHandle(second);
+    ok = ok && OpenEventW(SYNCHRONIZE, FALSE, name) == NULL;
+    HANDLE fresh = CreateEventW(NULL, TRUE, FALSE, name);
+    ok = ok && fresh != NULL && WaitForSingleObject(fresh, 0) == WAIT_TIMEOUT;
+    if (fresh)
+        CloseHandle(fresh);
+    return SmokeExpect(ok, "[sync_smoke] named_lifetime: PASS\r\n", "[sync_smoke] named_lifetime: FAIL\r\n") ? 0 : 1;
+}
+
+/* ---- H. A create reports an object that was already there ---- */
+typedef struct
+{
+    USHORT Length;
+    USHORT MaximumLength;
+    PWSTR Buffer;
+} SmokeUnicodeString;
+typedef struct
+{
+    ULONG Length;
+    HANDLE RootDirectory;
+    SmokeUnicodeString* ObjectName;
+    ULONG Attributes;
+    PVOID SecurityDescriptor;
+    PVOID SecurityQualityOfService;
+} SmokeObjectAttributes;
+typedef LONG(NTAPI* NtCreateMutantFn)(HANDLE*, ULONG, SmokeObjectAttributes*, BOOLEAN);
+
+static int test_first_instance(void)
+{
+    static WCHAR name[] = L"sync_smoke_first";
+    static WCHAR path[] = L"\\Sessions\\1\\BaseNamedObjects\\sync_smoke_first";
+    SetLastError(ERROR_ALREADY_EXISTS);
+    HANDLE first = CreateMutexW(NULL, FALSE, name);
+    int ok = first != NULL && GetLastError() == 0;
+    HANDLE second = CreateMutexW(NULL, FALSE, name);
+    ok = ok && second != NULL && GetLastError() == ERROR_ALREADY_EXISTS;
+
+    /* ntdll creates in the same table. */
+    SmokeUnicodeString text = {sizeof(name) - sizeof(WCHAR), sizeof(name), name};
+    SmokeObjectAttributes attributes = {sizeof(attributes), NULL, &text, 0x80 /* OBJ_OPENIF */, NULL, NULL};
+    HANDLE third = NULL;
+    const NtCreateMutantFn create =
+        (NtCreateMutantFn)(void*)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtCreateMutant");
+    ok = ok && create != NULL && create(&third, 0x1F0001, &attributes, FALSE) == 0x40000000 && third != NULL;
+    /* So does the absolute path that native programs pass. */
+    SmokeUnicodeString path_text = {sizeof(path) - sizeof(WCHAR), sizeof(path), path};
+    HANDLE fourth = NULL;
+    attributes.ObjectName = &path_text;
+    ok = ok && create(&fourth, 0x1F0001, &attributes, FALSE) == 0x40000000 && fourth != NULL && CloseHandle(fourth);
+    attributes.Attributes = 0;
+    ok = ok && (ULONG)create(&third, 0x1F0001, &attributes, FALSE) == 0xC0000035u;
+
+    /* All three are one lock: owned through the first, not free for another
+     * thread. The same thread may enter it again through the second. */
+    ok = ok && WaitForSingleObject(first, 0) == WAIT_OBJECT_0 && WaitForSingleObject(second, 0) == WAIT_OBJECT_0;
+    ok = ok && ReleaseMutex(second) && ReleaseMutex(first) && !ReleaseMutex(third);
+    if (first)
+        CloseHandle(first);
+    if (second)
+        CloseHandle(second);
+    if (third)
+        CloseHandle(third);
+    return SmokeExpect(ok, "[sync_smoke] first_instance: PASS\r\n", "[sync_smoke] first_instance: FAIL\r\n") ? 0 : 1;
+}
+
 void __cdecl mainCRTStartup(void)
 {
     SmokeOut("[sync_smoke] starting\r\n");
@@ -400,6 +478,8 @@ void __cdecl mainCRTStartup(void)
     fail |= test_srw_shared();
     fail |= test_srw_exclusive();
     fail |= test_srw_condvar_shared();
+    fail |= test_named_lifetime();
+    fail |= test_first_instance();
     SmokeExpect(!(fail), "[sync_smoke] RESULT PASS\r\n", "[sync_smoke] RESULT FAIL\r\n");
     SmokeOut("[sync_smoke] done\r\n");
     SmokeExit();

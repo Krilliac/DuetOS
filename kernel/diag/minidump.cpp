@@ -201,7 +201,11 @@ bool ReadableKernelAddr(u64 va)
 // kernel-mode load couldn't reach under SMAP — are zero-filled
 // in `dst` but still counted toward the length so the offset
 // math in the dump stays predictable.
-u64 SafeReadInto(u64 va, u8* dst, u64 n)
+// `from_ring3`: `va` came from a ring-3 frame, so the program chose it.
+// Supervisor pages are then refused as well (zero-filled): otherwise a
+// program that points RSP or RIP at kernel memory and crashes would get
+// that memory written into its dump.
+u64 SafeReadInto(u64 va, u8* dst, u64 n, bool from_ring3)
 {
     u64 i = 0;
     while (i < n)
@@ -231,7 +235,7 @@ u64 SafeReadInto(u64 va, u8* dst, u64 n)
         const bool user_page = (leaf & (1ULL << 2)) != 0;
         const u64 in_page = 0x1000 - (cur & 0xFFFULL);
         const u64 chunk = (in_page < (n - i)) ? in_page : (n - i);
-        if (present && !user_page && ReadableKernelAddr(cur))
+        if (!from_ring3 && present && !user_page && ReadableKernelAddr(cur))
         {
             const u8* src = reinterpret_cast<const u8*>(cur);
             for (u64 j = 0; j < chunk; ++j)
@@ -595,6 +599,7 @@ u64 BuildMinidumpInto(const ContextRegs& regs, u32 exception_code)
 {
     const u64 rip = regs.rip;
     const u64 rsp = regs.rsp;
+    const bool from_ring3 = (regs.cs & 3) == 3;
     Cursor c;
 
     // ---------- Phase 1: lay out the FILE HEADER + DIRECTORY ----------
@@ -641,7 +646,7 @@ u64 BuildMinidumpInto(const ContextRegs& regs, u32 exception_code)
         stack_base = 0;
     u32 stack_rva = c.Tell();
     {
-        const u64 read = SafeReadInto(stack_base, g_stack_scratch, kStackBytesToCapture);
+        const u64 read = SafeReadInto(stack_base, g_stack_scratch, kStackBytesToCapture, from_ring3);
         if (c.Reserve(read))
         {
             c.WriteBytes(g_stack_scratch, read);
@@ -653,7 +658,7 @@ u64 BuildMinidumpInto(const ContextRegs& regs, u32 exception_code)
     const u64 rip_page = rip & ~0xFFFULL;
     u32 rip_page_rva = c.Tell();
     {
-        const u64 read = SafeReadInto(rip_page, g_rip_scratch, kRipPageBytes);
+        const u64 read = SafeReadInto(rip_page, g_rip_scratch, kRipPageBytes, from_ring3);
         if (c.Reserve(read))
         {
             c.WriteBytes(g_rip_scratch, read);

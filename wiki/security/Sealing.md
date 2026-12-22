@@ -237,8 +237,8 @@ walks the root directory itself and keeps three answers apart: found,
 absent, and could-not-tell. Absent means the walk reached a real 0x00
 end-of-directory slot or a real on-disk end-of-chain marker. A failed
 cluster or FAT-sector read, a free, bad or out-of-range chain link, and a
-root chain longer than 64 clusters (`kRootChainMaxClusters`, at most
-256 KiB at the 4 KiB maximum cluster size) are all errors (locked or
+root chain longer than 64 clusters (`kRootChainMaxClusters`, 256 KiB of
+root at 4 KiB clusters) are all errors (locked or
 RAM-only), never "no key file" (which would provision over the real one) or
 "no store" (which would migrate the default accounts over an unbound store).
 The generic FAT32 walker (`WalkDirChain`) is bounded at the 2 MiB FAT
@@ -260,8 +260,9 @@ counter-bound stores, where a power cut that loses the unflushed
 closed, RAM-only until an admin replace), never on an older store.
 
 Entropy: the install root key, the passphrase salt and wrap nonce, and every
-`AUTH.DUE` nonce come only from a kernel pool a hardware RNG has seeded
-(`core::RandomIsSeeded`: CPU RDSEED/RDRAND, TPM2 GetRandom or virtio-rng;
+`AUTH.DUE` nonce come only from a kernel pool that is seeded
+(`core::RandomIsSeeded`: CPU RDSEED/RDRAND, TPM2 GetRandom, virtio-rng or
+the health-tested TSC-jitter collector;
 the TSC-seeded DRBG alone is modelable). `SealPlatform::random` returns
 false otherwise and the core refuses with `NoEntropy`, the same rule as
 `PersistenceEncode`. Provisioning draws everything before the TPM counter
@@ -286,8 +287,9 @@ each per pass so neither starves the other, never echoes, waits 60 s per
 attempt, and ends on an empty line or Ctrl-C. A COM1 line-status register
 that reads 0xFF (no UART at 0x3F8, the floating bus) is never data, so a
 machine without COM1 still answers on the keyboard. The COM1 read is
-`arch::SerialReadByteNonblocking` (the serial-input pump's own read, with
-the 0xFF test in `SerialLsrRxReady`), shared with the image guard prompt.
+`arch::SerialReadByteNonblocking` (with the 0xFF test in `SerialLsrRxReady`),
+shared with the image guard prompt. It passes through the same receive ring as
+the serial-input pump's read; a ring slot is wiped when its byte is taken.
 Keys buffered before the prompt are flushed until the PS/2 ring is empty
 (`Ps2KeyboardRawPending`), so a key release in the queue does not stop
 the flush and leave later keys to leak into the passphrase.

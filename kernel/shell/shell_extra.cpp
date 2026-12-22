@@ -473,7 +473,9 @@ void CmdLoadavg()
             auto* s = static_cast<u32*>(cookie);
             ++s[0];
             const auto st = static_cast<duetos::sched::TaskState>(info.state);
-            if (st == duetos::sched::TaskState::Running || st == duetos::sched::TaskState::Ready)
+            // Each CPU's idle task counts as running; it is not load.
+            const bool idle = info.priority == static_cast<duetos::u8>(duetos::sched::TaskPriority::Idle);
+            if (!idle && (st == duetos::sched::TaskState::Running || st == duetos::sched::TaskState::Ready))
             {
                 ++s[1];
             }

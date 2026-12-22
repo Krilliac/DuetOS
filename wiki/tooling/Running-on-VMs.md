@@ -29,9 +29,9 @@ GRUB + Multiboot2 kernel handoff.
 | Class | DuetOS has | DuetOS does NOT have |
 |---|---|---|
 | Storage | **AHCI/SATA**, **NVMe** | LSI Logic SCSI, VMware PVSCSI, virtio-blk-as-boot |
-| NIC | Intel **82540EM** (8086:100E) and **82574L** (8086:10D3), AMD **PCnet** (1022:2000), modern **virtio-net** (1AF4:1041), Realtek **RTL8125** (exact tested profile) | vmxnet3, transitional virtio-net (1AF4:1000), 82545EM and other Intel parts (inventory only) |
+| NIC | Intel **82540EM** (8086:100E), **82545EM** (8086:100F) and **82574L** (8086:10D3), AMD **PCnet** (1022:2000), modern **virtio-net** (1AF4:1041), Realtek **RTL8125** / **RTL8126** (any board-vendor subsystem; not proven on real silicon) | vmxnet3, transitional virtio-net (1AF4:1000), other Intel parts (inventory only) |
 | USB | **xHCI** + USB HID; **PS/2** kbd/mouse | EHCI/UHCI-only setups |
-| Display | **UEFI GOP** linear FB on UEFI; Bochs VBE on BIOS; Intel/AMD/NVIDIA (real HW) | accelerated VMware SVGA-II / VBox VBVA (classified `tier3-vm`, software FB only) |
+| Display | **UEFI GOP** linear FB on UEFI; Bochs VBE on BIOS; **VMware SVGA II** and **virtio-gpu** (mode setting, damage updates, DPMS); Intel/AMD/NVIDIA (real HW) | SVGA II 3D and hardware pointer; VirtualBox VBoxVGA / VBoxSVGA (PCI `80EE:BEEF`, firmware framebuffer only) |
 | Firmware | **UEFI or BIOS**, both through GRUB + Multiboot2; UEFI is the preferred VM profile | direct `BOOTX64.EFI` kernel handoff (experimental, not a CI gate) |
 | Entropy/mem | virtio-rng, virtio-balloon (QEMU) | (optional; absent elsewhere is harmless) |
 
@@ -62,13 +62,24 @@ header). Required settings:
   channel every analysis rig consumes; without it you are blind
 - **vCPUs:** `numvcpus = "4"` for real SMP scaling (VMware uses
   hardware virt, so this measures true scaling — unlike QEMU/TCG)
+- **Display:** `svga.present = "TRUE"` (the generator writes it) gives
+  the SVGA II adapter; the log shows `[svga2] online mode=...` and
+  Settings -> Display can switch resolution. The driver is live-tested
+  under QEMU `-vga vmware` only, not yet inside a VMware product. The
+  driver takes over the framebuffer the firmware set up; with firmware
+  that has none for this adapter (Debian's OVMF under QEMU) DuetOS stays
+  on the serial console
 
 ### VirtualBox
 
 `VBoxManage modifyvm <vm> --firmware efi --nic1 nat
 --nictype1 82540EM --storagectl "SATA" --add sata
 --uartmode1 file <path>`; attach the ISO to the SATA controller.
-82540EM is the e1000 the driver matches; do not pick 82545EM.
+82540EM and 82545EM are the two e1000 choices the driver binds; other Intel
+adapter types are listed but get no packet I/O. Add
+`--graphicscontroller vmsvga` for the SVGA II adapter (runtime
+resolution change; not yet tested inside VirtualBox). With `vboxvga` or
+`vboxsvga` the desktop stays on the firmware framebuffer.
 
 ### Bare metal
 

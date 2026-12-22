@@ -1,6 +1,7 @@
 #include "drivers/video/framebuffer.h"
 
 #include "arch/x86_64/msr_safe.h"
+#include "arch/x86_64/pat.h"
 #include "arch/x86_64/serial.h"
 #include "core/boot_safety_policy.h"
 #include "core/panic.h"
@@ -11,6 +12,7 @@
 #include "drivers/video/aa_stroke.h"
 #include "drivers/video/backdrop_blur.h"
 #include "drivers/video/blend_math.h"
+#include "drivers/video/blend_rows.h"
 #include "drivers/video/font8x8.h"
 #include "drivers/video/render_stats.h"
 #include "drivers/video/ttf_raster.h"
@@ -19,6 +21,7 @@
 #include "mm/multiboot2.h"
 #include "mm/page.h"
 #include "mm/paging.h"
+#include "time/timekeeper.h"
 
 namespace duetos::drivers::video
 {
@@ -68,6 +71,7 @@ extern FramebufferPresentFn g_present_hook;
 constinit void* g_shadow_base = nullptr;
 constinit u32 g_shadow_pitch = 0;
 constinit bool g_compose_active = false;
+constinit u64 g_compose_begin_ns = 0;
 // Contiguous-frame count the shadow + snapshot were each allocated
 // with (they share one geometry). Tracked so `FramebufferDropCompose
 // Buffers` can return the exact run to the allocator after a runtime
@@ -716,6 +720,21 @@ void FramebufferSetPresentHook(FramebufferPresentFn fn)
     __atomic_store_n(&g_present_hook, fn, __ATOMIC_RELEASE);
 }
 
+void FramebufferPresentRect(u32 x, u32 y, u32 w, u32 h)
+{
+    const FramebufferPresentFn present_hook = __atomic_load_n(&g_present_hook, __ATOMIC_ACQUIRE);
+    if (present_hook == nullptr || !g_available || g_compose_active || w == 0 || h == 0 || x >= g_info.width ||
+        y >= g_info.height)
+        return;
+    DamageRect rect{};
+    rect.x = x;
+    rect.y = y;
+    rect.w = (w > g_info.width - x) ? (g_info.width - x) : w;
+    rect.h = (h > g_info.height - y) ? (g_info.height - y) : h;
+    rect.valid = true;
+    present_hook(rect);
+}
+
 void FramebufferPresent()
 {
     const DamageRect d = FramebufferReadDamage();
@@ -907,11 +926,19 @@ void FramebufferBeginCompose()
             SerialWrite("\n");
         }
     }
+    g_compose_begin_ns = time::MonotonicNs();
     g_compose_active = true;
 }
 
 namespace
 {
+
+// Reports the length of the compose pass on every way out of
+// `FramebufferEndCompose`.
+struct ComposeTimeReport
+{
+    ~ComposeTimeReport() { RenderStatsOnComposeTime(time::MonotonicNs() - g_compose_begin_ns); }
+};
 
 // Copy the inclusive-exclusive rect [bx, bx_end) x [by, by_end) from
 // the canonical 0x00RRGGBB shadow surface to the live framebuffer,
@@ -923,15 +950,9 @@ inline void BlitShadowRectToLive(u32 bx, u32 by, u32 bx_end, u32 by_end)
     auto* dst_bytes = reinterpret_cast<u8*>(g_info.virt);
     if (g_color_layout.is_native_bgrx)
     {
-        for (u32 yi = by; yi < by_end; ++yi)
-        {
-            const auto* src_row = reinterpret_cast<const u32*>(src_bytes + static_cast<u64>(yi) * g_shadow_pitch);
-            auto* dst_row = reinterpret_cast<volatile u32*>(dst_bytes + static_cast<u64>(yi) * g_info.pitch);
-            for (u32 xi = bx; xi < bx_end; ++xi)
-            {
-                dst_row[xi] = src_row[xi];
-            }
-        }
+        SurfaceCopyToLive(reinterpret_cast<u32*>(dst_bytes + static_cast<u64>(by) * g_info.pitch) + bx, g_info.pitch,
+                          reinterpret_cast<const u32*>(src_bytes + static_cast<u64>(by) * g_shadow_pitch) + bx,
+                          g_shadow_pitch, bx_end - bx, by_end - by);
         return;
     }
     if (g_info.bpp == 32U)
@@ -967,18 +988,10 @@ inline void BlitShadowRectToLive(u32 bx, u32 by, u32 bx_end, u32 by_end)
 // snapshot stays a faithful mirror of what is on screen.
 inline void SyncShadowRectToSnapshot(u32 bx, u32 by, u32 bx_end, u32 by_end)
 {
-    const auto* src_bytes = reinterpret_cast<const u8*>(g_shadow_base);
-    auto* snap_bytes = reinterpret_cast<u8*>(g_presented_base);
-    for (u32 yi = by; yi < by_end; ++yi)
-    {
-        const u64 off = static_cast<u64>(yi) * g_shadow_pitch;
-        const auto* src_row = reinterpret_cast<const u32*>(src_bytes + off);
-        auto* snap_row = reinterpret_cast<u32*>(snap_bytes + off);
-        for (u32 xi = bx; xi < bx_end; ++xi)
-        {
-            snap_row[xi] = src_row[xi];
-        }
-    }
+    const u64 off = static_cast<u64>(by) * g_shadow_pitch + static_cast<u64>(bx) * 4ULL;
+    SurfaceCopy(reinterpret_cast<u32*>(reinterpret_cast<u8*>(g_presented_base) + off), g_shadow_pitch,
+                reinterpret_cast<const u32*>(reinterpret_cast<const u8*>(g_shadow_base) + off), g_shadow_pitch,
+                bx_end - bx, by_end - by);
 }
 
 } // namespace
@@ -987,6 +1000,7 @@ void FramebufferEndCompose()
 {
     if (!g_compose_active)
         return;
+    const ComposeTimeReport compose_time;
 
     // Snapshot-invalidation pass: external direct-FB writers (cursor)
     // accumulate rects via FramebufferInvalidateSnapshot. The diff
@@ -1258,6 +1272,8 @@ bool FramebufferEnableWriteCombining()
         SerialWrite("[video/fb] IA32_PAT WC unavailable on VM/CPU — staying UC\n");
         return false;
     }
+    // The APs usually start after this, and S3 resets the register.
+    arch::PatPublishFromThisCpu();
 
     const u64 page_off = va & (mm::kPageSize - 1ULL);
     const u64 base_va = va & ~(mm::kPageSize - 1ULL);
@@ -1277,10 +1293,8 @@ u32 FramebufferReadPixel(u32 x, u32 y)
 {
     // Always sample from the LIVE framebuffer, not the compose
     // shadow buffer — callers that need "what was just written this
-    // compose pass" have to issue an EndCompose first. The cursor
-    // backing-store sampler is the primary client and that's the
-    // semantic it has always relied on (it ran a private copy of
-    // this routine before chrome-tactility consolidated the API).
+    // compose pass" use FramebufferReadComposePixel (the cursor's
+    // backing store does) or issue an EndCompose first.
     if (!g_available || x >= g_info.width || y >= g_info.height || g_info.virt == nullptr)
     {
         return 0;
@@ -1337,7 +1351,7 @@ bool FramebufferApplyBackdropBlur(u32 x, u32 y, u32 w, u32 h, u32 radius, u32 pa
 
     const u32 pitch_px = g_shadow_pitch / 4U;
     RoundedCornerUnderlay* corner_buf = (corner_radius > 1U) ? &g_blur_corner_scratch : nullptr;
-    const BackdropBlurRectResult res = BackdropBlurAndTintRect(
+    const BackdropBlurRectResult res = BackdropBlurAndTintRect<SurfaceBlurEngine>(
         reinterpret_cast<u32*>(g_shadow_base), g_info.width, g_info.height, pitch_px, clip_x, clip_y, clip_w, clip_h,
         radius, passes, tint_argb, g_blur_line_scratch, kBackdropBlurMaxLine, corner_radius, corner_buf);
     if (!res.applied)
@@ -1548,7 +1562,13 @@ void FramebufferBlit(u32 dst_x, u32 dst_y, const u32* src, u32 src_w, u32 src_h,
     // pool is not a published physically-contiguous GPU surface), so this
     // slice deliberately keeps the existing CPU copy here. The fill path
     // above is the only operation with a complete ownership descriptor.
-    if (UsingComposeShadow() || g_color_layout.is_native_bgrx)
+    if (UsingComposeShadow())
+    {
+        const WriteTarget wt = GetWriteTarget();
+        SurfaceCopy(reinterpret_cast<u32*>(wt.base + static_cast<u64>(dst_y) * wt.pitch) + dst_x, wt.pitch, src,
+                    static_cast<u64>(src_pitch_px) * 4ULL, x_end - dst_x, y_end - dst_y);
+    }
+    else if (g_color_layout.is_native_bgrx)
     {
         const WriteTarget wt = GetWriteTarget();
         for (u32 yi = dst_y; yi < y_end; ++yi)
@@ -1702,8 +1722,9 @@ namespace
 {
 // Render one 8x8 glyph at (x, y) with each source pixel as a
 // `scale x scale` filled rect. A 0-scale or out-of-range
-// scale collapses to scale=1 to keep the call defensive.
-void DrawCharScaled(u32 x, u32 y, char ch, u32 fg, u32 bg, u32 scale)
+// scale collapses to scale=1 to keep the call defensive. Without
+// a background only the ink is painted.
+void DrawCharScaled(u32 x, u32 y, char ch, u32 fg, const u32* bg, u32 scale)
 {
     if (!g_available || x >= g_info.width || y >= g_info.height)
     {
@@ -1732,13 +1753,15 @@ void DrawCharScaled(u32 x, u32 y, char ch, u32 fg, u32 bg, u32 scale)
                 break;
             }
             const bool on = (bits & (0x80U >> col)) != 0;
-            FramebufferFillRect(x + dx, y + dy, scale, scale, on ? fg : bg);
+            if (on || bg != nullptr)
+            {
+                FramebufferFillRect(x + dx, y + dy, scale, scale, on ? fg : *bg);
+            }
         }
     }
 }
-} // namespace
 
-void FramebufferDrawStringScaled(u32 x, u32 y, const char* text, u32 fg, u32 bg, u32 scale)
+void DrawStringScaled(u32 x, u32 y, const char* text, u32 fg, const u32* bg, u32 scale)
 {
     if (!g_available || text == nullptr)
         return;
@@ -1754,12 +1777,23 @@ void FramebufferDrawStringScaled(u32 x, u32 y, const char* text, u32 fg, u32 bg,
             break;
         u32 cp = 0;
         const char cell_ch = Font8x8NextCell(text, cp);
-        if (!DrawFallbackCell(cx, y, cp, fg, &bg, cell))
+        if (!DrawFallbackCell(cx, y, cp, fg, bg, cell))
         {
             DrawCharScaled(cx, y, cell_ch, fg, bg, scale);
         }
         cx += cell;
     }
+}
+} // namespace
+
+void FramebufferDrawStringScaled(u32 x, u32 y, const char* text, u32 fg, u32 bg, u32 scale)
+{
+    DrawStringScaled(x, y, text, fg, &bg, scale);
+}
+
+void FramebufferDrawStringScaledTransparent(u32 x, u32 y, const char* text, u32 fg, u32 scale)
+{
+    DrawStringScaled(x, y, text, fg, nullptr, scale);
 }
 
 u32 StringPixelWidthScaled(const char* text, u32 scale)
@@ -1833,7 +1867,13 @@ void FramebufferBlendFill(u32 x, u32 y, u32 w, u32 h, u32 argb)
     const u32 x_end = (w > g_info.width - x) ? g_info.width : (x + w);
     const u32 y_end = (h > g_info.height - y) ? g_info.height : (y + h);
 
-    if (UsingComposeShadow() || g_color_layout.is_native_bgrx)
+    if (UsingComposeShadow())
+    {
+        const WriteTarget wt = GetWriteTarget();
+        SurfaceBlendFill(reinterpret_cast<u32*>(wt.base + static_cast<u64>(y) * wt.pitch) + x, wt.pitch, x_end - x,
+                         y_end - y, src_rgb, src_a);
+    }
+    else if (g_color_layout.is_native_bgrx)
     {
         const WriteTarget wt = GetWriteTarget();
         for (u32 yi = y; yi < y_end; ++yi)
@@ -1879,7 +1919,13 @@ usize FramebufferBlendRgba(u32 x, u32 y, u32 w, u32 h, const u32* src_rgba, u32 
     const u32 x_end = (w > g_info.width - x) ? g_info.width : (x + w);
     const u32 y_end = (h > g_info.height - y) ? g_info.height : (y + h);
     usize dirty = 0;
-    if (UsingComposeShadow() || g_color_layout.is_native_bgrx)
+    if (UsingComposeShadow())
+    {
+        const WriteTarget wt = GetWriteTarget();
+        dirty = SurfaceBlendRgba(reinterpret_cast<u32*>(wt.base + static_cast<u64>(y) * wt.pitch) + x, wt.pitch,
+                                 src_rgba, src_pitch_px, x_end - x, y_end - y);
+    }
+    else if (g_color_layout.is_native_bgrx)
     {
         const WriteTarget wt = GetWriteTarget();
         for (u32 yi = y; yi < y_end; ++yi)

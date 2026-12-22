@@ -110,7 +110,7 @@ duetos::drivers::video::app_widgets::AppPalette Pal()
 }
 
 // List-pane ground and muted ink. Under Aurora the list ground IS the
-// window's client fill, so the pane seams into the glass body instead
+// window's client fill, so the pane seams into the window body instead
 // of sitting on it as a second, differently-toned panel.
 u32 ListBg()
 {
@@ -3792,9 +3792,9 @@ void TrashJobWorker(void* /*arg*/)
         ok_msg = "folder renamed";
     else if (dir && job.kind == TrashJobKind::MoveTo)
         ok_msg = "folder moved";
-    // A folder move / delete that stopped while removing the source
-    // (Partial) changed the disk as well: entries and subfolders are gone,
-    // and a move's copy is in place. It is listed again like a success.
+    // Partial changed the disk as well: a delete that stopped part-way, or a
+    // folder move the device failed, which now shows under both names. It is
+    // listed again like a success.
     const bool partial = rc == trash::MoveResult::Partial;
     const bool changed = ok || partial;
     // Re-list both views outside the lock (FAT I/O), then publish.
@@ -3827,10 +3827,8 @@ void TrashJobWorker(void* /*arg*/)
     else if (partial)
     {
         const char* msg = "delete: stopped part-way - part of the folder is left";
-        if (dir_rename)
-            msg = "rename: the new folder is complete - the old one is partly left";
-        else if (job.kind == TrashJobKind::MoveTo)
-            msg = "move: the copy is complete - the old folder is partly left";
+        if (job.kind == TrashJobKind::MoveTo)
+            msg = "disk error: folder shows twice, disk is read-only until restart";
         duetos::drivers::video::NotifyShowKind(msg, duetos::drivers::video::NotifyKind::Error);
     }
     else if (rc == trash::MoveResult::Blocked && job.kind == TrashJobKind::Restore)
@@ -3854,14 +3852,9 @@ void TrashJobWorker(void* /*arg*/)
         duetos::drivers::video::NotifyShowKind("folder: too deep or too many entries; nothing changed",
                                                duetos::drivers::video::NotifyKind::Warning);
     }
-    else if (rc == trash::MoveResult::IntoItself && dir_rename)
+    else if (rc == trash::MoveResult::PathTooLong && dir)
     {
-        // Same parent, so the new name resolved to the folder itself: only
-        // the letter case differs (FAT32 names are case-insensitive).
-        // GAP: a folder cannot be renamed by letter case alone - the rename
-        // is a tree move, which needs a free destination name; revisit when
-        // fs/fat32 has an in-place directory-entry rename.
-        duetos::drivers::video::NotifyShowKind("rename: only the letter case differs; not supported for folders",
+        duetos::drivers::video::NotifyShowKind("folder: a path inside would be too long; nothing changed",
                                                duetos::drivers::video::NotifyKind::Warning);
     }
     else if (rc == trash::MoveResult::IntoItself)
@@ -3992,8 +3985,8 @@ bool ClipFat32Raw(u32 raw_idx, bool cut)
     if (raw_idx >= g_state.fat_count)
         return false;
     const auto& e = g_state.fat_entries[raw_idx];
-    // A folder is clipped like a file; the worker copies / moves the whole
-    // tree (trash::DirCopy / DirMove) and screens every entry inside it.
+    // A folder is clipped like a file; the worker copies the whole tree or
+    // moves its record (trash::DirCopy / DirMove) and screens every entry.
     char path[kFat32PathCap];
     const fpath::PathStatus st = BuildFat32EntryPath(e.name, path, sizeof(path));
     if (st != fpath::PathStatus::Ok)
@@ -4714,7 +4707,16 @@ void OnFat32RenameDialogResult(duetos::drivers::video::DialogResult r, const cha
         const ux::RenameRejectReason pre_reason =
             ux::ValidateRenameRequest(cur.name, text, siblings, g_state.fat_count, false, false, canary_blocked,
                                       persist_deny, false, ux::kFilesNameMaxLen);
-        if (pre_reason != ux::RenameRejectReason::Ok)
+        // A folder may change letter case only: the worker rewrites its record.
+        bool respell = false;
+        if (is_dir && pre_reason == ux::RenameRejectReason::SameName)
+        {
+            u32 i = 0;
+            while (text[i] != '\0' && text[i] == cur.name[i])
+                ++i;
+            respell = text[i] != cur.name[i];
+        }
+        if (pre_reason != ux::RenameRejectReason::Ok && !respell)
         {
             const duetos::drivers::video::NotifyKind kind = (pre_reason == ux::RenameRejectReason::SameName)
                                                                 ? duetos::drivers::video::NotifyKind::Info
@@ -4730,9 +4732,9 @@ void OnFat32RenameDialogResult(duetos::drivers::video::DialogResult r, const cha
         }
         if (is_dir)
         {
-            // FAT32 has no in-place folder rename: the worker moves the tree
-            // to the new name (trash::DirMove), off this lock. KickTrashJob
-            // repeats the admin check, refuses when busy and toasts.
+            // The worker screens the whole tree and renames the folder in
+            // place (trash::DirMove), off this lock. KickTrashJob repeats the
+            // admin check, refuses when busy and toasts.
             KickTrashJob(TrashJobKind::MoveTo, src, &cur, dst);
             duetos::drivers::video::CompositorUnlock();
             return;

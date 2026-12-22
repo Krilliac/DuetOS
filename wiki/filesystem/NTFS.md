@@ -56,7 +56,7 @@ filter.
   (`ntfs.h`) resolve and stream regular-file `$DATA` — resident values, plus
   multi-run and sparse non-resident streams of arbitrary size (up to
   `kMaxDataRuns = 32` runs, zero-filling sparse holes and uninitialized tails
-  past `initialized_size`). Compressed and encrypted streams are rejected
+  past `initialized_size`, which may be 0). Compressed and encrypted streams are rejected
   fail-closed.
 - **Per-volume registry.** Up to `kMaxVolumes = 8` volumes; look
   up by index via `NtfsVolumeByIndex`.
@@ -92,6 +92,10 @@ filter.
   loads up to `kMaxIndexBitmapBytes = 512` bytes (4096 blocks).
 
 ## Capability / Privilege Surface
+
+A volume keeps the block generation it was probed on and every transfer names
+it, so after the disk behind the handle was replaced it only returns I/O
+errors (see [exFAT](exFAT.md#threading--locking-model)).
 
 No production code mounts an NTFS volume, so only the self-tests reach these
 gates. On a mounted volume a foreign one is read-only (`kCapFsRead` to open);

@@ -216,7 +216,7 @@ MockSaeAp* SaeApFromCtx(WirelessDevice* wdev)
     return ::duetos::core::Result<void>{};
 }
 
-::duetos::core::Result<void> MockSaeOpScan(WirelessDevice* wdev, const WirelessScanRequest& /*req*/)
+::duetos::core::Result<void> MockSaeOpScan(WirelessDevice* wdev, const WirelessScanRequest& req)
 {
     MockSaeAp* ap = SaeApFromCtx(wdev);
     if (ap == nullptr)
@@ -232,7 +232,9 @@ MockSaeAp* SaeApFromCtx(WirelessDevice* wdev)
     rx.frame_len = blen;
     rx.rssi_dbm = -42;
     rx.channel = ap->channel;
-    return WirelessDeliverBeacon(wdev, rx);
+    auto delivered = WirelessDeliverBeacon(wdev, rx);
+    WirelessDeliverScanComplete(wdev, req.scan_id);
+    return delivered;
 }
 
 ::duetos::core::Result<void> MockSaeOpSendMgmtFrame(WirelessDevice* wdev, const u8* frame, u32 frame_len,

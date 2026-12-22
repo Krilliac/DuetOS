@@ -72,11 +72,13 @@
 #include "arch/x86_64/lapic.h"
 #include "arch/x86_64/lbr.h"
 #include "arch/x86_64/nmi_watchdog.h"
+#include "arch/x86_64/pat.h"
 #include "arch/x86_64/pic.h"
 #include "arch/x86_64/rtc.h"
 #include "arch/x86_64/serial.h"
 #include "arch/x86_64/smp.h"
 #include "arch/x86_64/timer.h"
+#include "arch/x86_64/kernel_simd_probe.h"
 #include "arch/x86_64/va_ceiling_probe.h"
 #include "cpu/ipi_call.h"
 #include "cpu/percpu.h"
@@ -327,6 +329,7 @@
 #include "mm/kstack.h"
 #include "mm/multiboot2.h"
 #include "mm/paging.h"
+#include "sched/idle.h"
 #include "sched/sched.h"
 #include "sched/workpool.h"
 #include "security/attack_sim.h"
@@ -770,6 +773,10 @@ extern "C" void kernel_main(duetos::u32 multiboot_magic, duetos::uptr multiboot_
         DUETOS_BOOT_SELFTEST(duetos::power::PowerSuspendSelfTest(true));
     }
 
+    // Every CPU must read the shared page tables with the same memory types.
+    // After the s3test=smp block, so that boot also covers the resume path.
+    DUETOS_BOOT_SELFTEST(duetos::arch::PatSelfTest());
+
     // Controllers whose driver has no S3 restore path (xHCI, HDA, display,
     // virtio-blk, IOMMU) veto S3 from here on, so UI Sleep refuses and names
     // them instead of waking a deaf, blank machine. Registered AFTER the
@@ -1006,6 +1013,13 @@ extern "C" void kernel_main(duetos::u32 multiboot_magic, duetos::uptr multiboot_
                                                   duetos::sched::IdlePowerSelfTest();
                                                   return duetos::core::Result<void>{};
                                               });
+        // Write-to-wake line, 10,000 wakes between two CPUs.
+        duetos::core::InitcallRegisterOrPanic(duetos::core::Phase::Userland, "idle-wake-selftest",
+                                              []()
+                                              {
+                                                  duetos::sched::IdleWakeSelfTest();
+                                                  return duetos::core::Result<void>{};
+                                              });
         // APIC-mode consistency test (x2APIC vs xAPIC). PASSes on
         // every guest, reporting the active mode — a real signal.
         duetos::core::InitcallRegisterOrPanic(duetos::core::Phase::Userland, "apic-mode-selftest",
@@ -1068,6 +1082,8 @@ extern "C" void kernel_main(duetos::u32 multiboot_magic, duetos::uptr multiboot_
     // before a smoke profile may print its completion sentinel. No-op by
     // default; graded by tools/test/top-page-syscall-smoke.sh.
     duetos::arch::VaCeilingProbeRunIfRequested();
+    // Opt-in (`simd_probe=1`) stress run of the kernel vector sections.
+    duetos::arch::KernelSimdProbeRunIfRequested();
 
     SerialWrite("[boot] >>> SmokeProfileSleepAndExit\n");
     duetos::test::SmokeProfileSleepAndExit();

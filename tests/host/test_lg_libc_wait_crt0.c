@@ -4,7 +4,8 @@
  *   1. B36 / U18: compiles the REAL userland/libc/src/syscall.c
  *      (`duet_process_wait`) via duet_libc_syscall_host and proves a child
  *      exiting with code 259 (Win32 STILL_ACTIVE) completes cleanly instead of
- *      hanging forever, while a running child keeps polling until exited.
+ *      hanging forever, while a running child is waited for with one blocking
+ *      wait on its process handle and no sleep loop.
  *   2. B39 / U16 / U17: links the REAL assembled userland/libc/src/crt0.S
  *      (with -D_start=duet_crt0_test_start -Dmain=duet_crt0_test_capture) and
  *      executes `_start` on x86-64 against both a SysV native initial stack
@@ -22,9 +23,11 @@
 
 /* Linked from duet_libc_syscall_host (userland/libc/src/syscall.c). */
 int duet_process_wait(unsigned long proc_handle, unsigned int* out_exit_code);
+void duet_park_forever(void);
 
 /* -------------------------------------------------------------------------
- * Mock kernel SYS_PROCESS_QUERY_INFO + duet_sleep_ms for duet_process_wait.
+ * Mock kernel SYS_PROCESS_QUERY_INFO, SYS_WAIT_MULTI and duet_sleep_ms for
+ * duet_process_wait.
  * ------------------------------------------------------------------------- */
 struct mock_proc_times
 {
@@ -54,8 +57,11 @@ typedef struct mock_wait_state
     uint32_t final_exit_code;
     int64_t final_exit_time;
     long fail_class0_status;
-    long fail_after_poll;
-    long fail_status;
+    int wait_calls;
+    unsigned long wait_count;
+    unsigned long wait_handle;
+    unsigned int wait_timeout_ms;
+    long wait_result;
     jmp_buf hang_jmp;
 } mock_wait_state_t;
 
@@ -70,7 +76,6 @@ static void reset_wait(unsigned long handle, int polls_until_exit, uint32_t fina
     g_wait.max_sleeps_before_abort = 32;
     g_wait.final_exit_code = final_code;
     g_wait.final_exit_time = 900000;
-    g_wait.fail_after_poll = -1;
 }
 
 long duet_libc_host_process_query_info(unsigned long proc_handle, unsigned long info_class, void* buf,
@@ -78,9 +83,6 @@ long duet_libc_host_process_query_info(unsigned long proc_handle, unsigned long 
 {
     if (proc_handle != g_wait.expected_handle || buf == NULL)
         return (long)0xC0000008UL; /* STATUS_INVALID_HANDLE */
-
-    if (g_wait.fail_after_poll >= 0 && g_wait.polls_seen >= g_wait.fail_after_poll)
-        return g_wait.fail_status;
 
     const int exited = (g_wait.polls_seen >= g_wait.polls_until_exit);
     if (info_class == 4UL) /* kProcessTimes */
@@ -116,6 +118,21 @@ long duet_libc_host_process_query_info(unsigned long proc_handle, unsigned long 
     return (long)0xC0000003UL;
 }
 
+long duet_libc_host_wait_handles(unsigned long count, const unsigned long* handles, int wait_all,
+                                 unsigned int timeout_ms)
+{
+    (void)wait_all;
+    ++g_wait.wait_calls;
+    g_wait.wait_count = count;
+    g_wait.wait_handle = (count != 0 && handles != NULL) ? handles[0] : 0UL;
+    g_wait.wait_timeout_ms = timeout_ms;
+    if (g_wait.wait_result == 0)
+        g_wait.polls_seen = g_wait.polls_until_exit; /* the child has ended */
+    if (g_wait.wait_calls >= 3)
+        longjmp(g_wait.hang_jmp, 1); /* only duet_park_forever waits this often */
+    return g_wait.wait_result;
+}
+
 void duet_libc_host_sleep_ms(unsigned long ms)
 {
     (void)ms;
@@ -133,6 +150,15 @@ static void check(int cond, const char* msg)
     }
 }
 
+static void check_one_infinite_wait(unsigned long handle)
+{
+    check(g_wait.sleep_calls == 0, "running child: no sleep loop");
+    check(g_wait.wait_calls == 1, "running child: exactly one blocking wait");
+    check(g_wait.wait_count == 1UL, "running child: waits on one handle");
+    check(g_wait.wait_handle == handle, "running child: waits on the child's handle");
+    check(g_wait.wait_timeout_ms == 0xFFFFFFFFu, "running child: the wait has no timeout");
+}
+
 static void test_process_wait(void)
 {
     /* 1. Already exited with exit code 259 (STILL_ACTIVE): MUST return 0 + 259 without hanging! */
@@ -144,13 +170,14 @@ static void test_process_wait(void)
         check(rc == 0, "exit-259 immediate wait returned 0");
         check(code == 259u, "exit-259 immediate wait reported 259");
         check(g_wait.sleep_calls == 0, "exit-259 immediate wait needed 0 sleeps");
+        check(g_wait.wait_calls == 0, "exit-259 immediate wait needed no blocking wait");
     }
     else
     {
         check(0, "exit-259 immediate wait hung forever (STILL_ACTIVE confusion)");
     }
 
-    /* 2. Still running for 3 polls, then exits with code 259: polls 3x then returns 259! */
+    /* 2. Still running, then exits with code 259: one blocking wait, then 259. */
     reset_wait(0x10701UL, 3, 259u);
     code = 0u;
     if (setjmp(g_wait.hang_jmp) == 0)
@@ -158,7 +185,7 @@ static void test_process_wait(void)
         const int rc = duet_process_wait(0x10701UL, &code);
         check(rc == 0, "exit-259 delayed wait returned 0");
         check(code == 259u, "exit-259 delayed wait reported 259");
-        check(g_wait.sleep_calls == 3, "exit-259 delayed wait slept exactly 3 times");
+        check_one_infinite_wait(0x10701UL);
     }
     else
     {
@@ -176,7 +203,7 @@ static void test_process_wait(void)
             const int rc = duet_process_wait(0x10702UL + (unsigned long)i, &code);
             check(rc == 0, "normal exit code wait returned 0");
             check(code == codes[i], "normal exit code matched");
-            check(g_wait.sleep_calls == 2, "normal exit code slept 2 times");
+            check_one_infinite_wait(0x10702UL + (unsigned long)i);
         }
         else
         {
@@ -190,7 +217,7 @@ static void test_process_wait(void)
     {
         const int rc = duet_process_wait(0x10705UL, NULL);
         check(rc == 0, "NULL out_exit_code wait returned 0");
-        check(g_wait.sleep_calls == 1, "NULL out_exit_code slept 1 time");
+        check_one_infinite_wait(0x10705UL);
     }
     else
     {
@@ -203,18 +230,18 @@ static void test_process_wait(void)
     check(g_wait.polls_seen == 0, "handle 0 issues 0 syscalls");
     check(duet_process_wait(0x10999UL, &code) == -1, "bogus handle returns -1");
 
-    /* 6. Mid-wait syscall error aborts wait with -1. */
+    /* 6. A failed wait (WAIT_FAILED) aborts with -1 and no retry loop. */
     reset_wait(0x10707UL, 5, 0u);
-    g_wait.fail_after_poll = 2;
-    g_wait.fail_status = (long)0xC0000022UL; /* STATUS_ACCESS_DENIED */
+    g_wait.wait_result = -1;
     if (setjmp(g_wait.hang_jmp) == 0)
     {
-        check(duet_process_wait(0x10707UL, &code) == -1, "mid-wait error returns -1");
-        check(g_wait.sleep_calls == 2, "mid-wait error stopped after 2 sleeps");
+        check(duet_process_wait(0x10707UL, &code) == -1, "failed wait returns -1");
+        check(g_wait.wait_calls == 1, "failed wait is not retried");
+        check(g_wait.sleep_calls == 0, "failed wait does not fall back to sleeping");
     }
     else
     {
-        check(0, "mid-wait error hung");
+        check(0, "failed wait hung");
     }
 
     /* 7. Failure on final ProcessBasicInformation read returns -1. */
@@ -228,6 +255,19 @@ static void test_process_wait(void)
     {
         check(0, "class-0 query failure hung");
     }
+}
+
+static void test_park_forever(void)
+{
+    /* One infinite wait on the current-process pseudo-handle; no sleeping
+     * while the wait holds, and no spinning if the kernel were to refuse it. */
+    reset_wait(0UL, 0, 0u);
+    if (setjmp(g_wait.hang_jmp) == 0)
+        duet_park_forever();
+    check(g_wait.wait_calls == 3, "park waits again if a wait ever returns");
+    check(g_wait.wait_handle == ~0UL, "park waits on the current-process pseudo-handle");
+    check(g_wait.wait_timeout_ms == 0xFFFFFFFFu, "park has no timeout");
+    check(g_wait.sleep_calls == 2, "park backs off instead of spinning on a returning wait");
 }
 
 /* -------------------------------------------------------------------------
@@ -407,6 +447,7 @@ static void test_real_crt0_execution(void)
 int main(void)
 {
     test_process_wait();
+    test_park_forever();
 #if defined(__x86_64__) && defined(DUET_CRT0_EXEC_TEST)
     test_real_crt0_execution();
 #endif

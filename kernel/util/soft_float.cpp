@@ -301,16 +301,16 @@ Sf32 Sf32Div(Sf32 a, Sf32 b)
     //
     // Fixed-point identity: (ma << 26) / mb yields a value of
     // `(ma/mb) * 2^26`. With ma, mb in [2^23, 2^24), the ratio is
-    // in [0.5, 2), so the quotient is in [2^25, 2^27). Leading bit
-    // is at 25 (ratio < 1) or 26 (ratio >= 1); PackNormal handles
-    // both via its left-shift renormalisation loop, so we don't
-    // need a pre-shift here.
+    // in [0.5, 2). A ratio below 1 is pre-shifted by one so that the
+    // leading bit is always at 26: rounding first and renormalising
+    // afterwards would drop the last bit of every such quotient.
     const u32 ma = pa.mantissa | 0x00800000u;
     const u32 mb = pb.mantissa | 0x00800000u;
-    const u64 num = static_cast<u64>(ma) << 26;
+    const u32 below1 = ma < mb ? 1u : 0u;
+    const u64 num = static_cast<u64>(ma) << (26u + below1);
     u64 q = num / mb;
     const u64 rem = num % mb;
-    const i32 e = pa.exp_raw - pb.exp_raw;
+    const i32 e = pa.exp_raw - pb.exp_raw - static_cast<i32>(below1);
 
     // Sticky from non-zero remainder so RoundTiesToEven sees the
     // truncated low bits.

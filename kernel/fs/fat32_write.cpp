@@ -39,123 +39,195 @@ using namespace internal;
 namespace internal_write
 {
 
-// Write a FAT32 entry, preserving the top 4 reserved bits from
-// whatever was there. Mirrors the update to BOTH FAT copies so
-// the on-disk mirror stays in sync. Returns true on success.
-bool WriteFatEntry(const Volume& v, u32 cluster, u32 value)
+namespace
 {
-    if (v.read_only || !ValidateGeometry(v, kScratchBytes))
+
+constexpr u32 kEndOfChain = 0x0FFFFFFFu;
+
+// Free runs taken per FAT search. A fragmented volume needs several rounds.
+constexpr u32 kExtentBatch = 32;
+
+struct ClusterExtent
+{
+    u32 first;
+    u32 count;
+};
+
+// What WriteFatExtents stores.
+enum class FatFill : u8
+{
+    Chain, // each cluster links to the next one of the list, the last to `last`
+    Free,  // 0
+};
+
+// Write the FAT entries of `n` extents in every FAT copy, with one read and one
+// write per group of adjacent FAT sectors (up to the scratch size). Only sectors
+// that hold a listed entry are written; the top 4 bits of every entry are kept.
+// The caller lists each cluster once. On false some entries may be written.
+bool WriteFatExtents(const Volume& v, const ClusterExtent* ext, u32 n, FatFill fill, u32 last)
+{
+    if (v.read_only || !ValidateGeometry(v))
         return false;
     // Before any metadata write (it reuses the scratch, so it goes first).
     if (!Fat32MarkDirty(v))
         return false;
-    u8* const scratch = VolumeScratch(&v);
     // Reject reserved clusters (< 2), clusters beyond the volume's data
     // region, and FAT entries past fat_size_sectors so a corrupt chain link
     // can never overwrite FAT[0]/FAT[1] or sectors outside the FAT table.
     const u32 data_clusters =
         internal::VolumeDataClusterCount(v.total_sectors, v.data_start_sector, v.sectors_per_cluster);
-    u64 sec_off = 0;
-    u32 byte_in_sec = 0;
-    if (!internal::CheckedFatEntryLocation(cluster, v.bytes_per_sector, v.fat_size_sectors, data_clusters, &sec_off,
-                                           &byte_in_sec))
-        return false;
-    for (u32 copy = 0; copy < v.num_fats; ++copy)
+    const auto valid = [&](u64 cluster)
     {
-        const u64 lba = u64(v.reserved_sectors) + u64(copy) * u64(v.fat_size_sectors) + sec_off;
-        if (VolumeBlockRead(v, lba, 1, scratch) != 0)
-            return false;
-        const u32 existing = LeU32(scratch + byte_in_sec);
-        const u32 merged = (existing & 0xF0000000u) | (value & 0x0FFFFFFFu);
-        scratch[byte_in_sec + 0] = static_cast<u8>(merged & 0xFF);
-        scratch[byte_in_sec + 1] = static_cast<u8>((merged >> 8) & 0xFF);
-        scratch[byte_in_sec + 2] = static_cast<u8>((merged >> 16) & 0xFF);
-        scratch[byte_in_sec + 3] = static_cast<u8>((merged >> 24) & 0xFF);
-        if (VolumeBlockWrite(v, lba, 1, scratch) != 0)
+        u64 sec = 0;
+        u32 at = 0;
+        return cluster <= kClusterNumberMask &&
+               internal::CheckedFatEntryLocation(static_cast<u32>(cluster), v.bytes_per_sector, v.fat_size_sectors,
+                                                 data_clusters, &sec, &at);
+    };
+    for (u32 i = 0; i < n; ++i)
+    {
+        if (ext[i].count == 0 || !valid(ext[i].first) || !valid(u64(ext[i].first) + ext[i].count - 1u))
             return false;
     }
-    // The on-disk FAT sector just changed under us. Drop this volume's FAT
-    // sector cache so the next ReadFatEntry refills with the new bits.
+
+    u8* const scratch = VolumeScratch(&v);
+    const u32 per_sector = v.bytes_per_sector / 4u;
+    const u32 window = kScratchBytes / v.bytes_per_sector;
+    bool ok = true;
+    for (u32 copy = 0; copy < v.num_fats && ok; ++copy)
+    {
+        const u64 fat = u64(v.reserved_sectors) + u64(copy) * u64(v.fat_size_sectors);
+        for (u32 i = 0, k = 0; i < n && ok;)
+        {
+            // The FAT sectors [lo, hi] the next entries touch without a gap.
+            const u32 lo = (ext[i].first + k) / per_sector;
+            u32 hi = lo;
+            for (u32 j = i; j < n; ++j)
+            {
+                const u32 from = (ext[j].first + (j == i ? k : 0u)) / per_sector;
+                const u32 to = (ext[j].first + ext[j].count - 1u) / per_sector;
+                if (from < lo || from > hi + 1u || from >= lo + window)
+                    break;
+                const u32 end = to < lo + window ? to : lo + window - 1u;
+                hi = end > hi ? end : hi;
+                if (end != to)
+                    break;
+            }
+            ok = VolumeBlockRead(v, fat + lo, hi - lo + 1u, scratch) == 0;
+            while (ok && i < n)
+            {
+                const u32 cluster = ext[i].first + k;
+                const u32 sec = cluster / per_sector;
+                if (sec < lo || sec > hi)
+                    break;
+                u32 value = 0;
+                if (fill == FatFill::Chain)
+                    value = k + 1u < ext[i].count ? cluster + 1u : (i + 1u < n ? ext[i + 1u].first : last);
+                u8* const entry = scratch + u64(sec - lo) * v.bytes_per_sector + (cluster % per_sector) * 4u;
+                const u32 merged = (LeU32(entry) & ~kClusterNumberMask) | (value & kClusterNumberMask);
+                entry[0] = static_cast<u8>(merged & 0xFF);
+                entry[1] = static_cast<u8>((merged >> 8) & 0xFF);
+                entry[2] = static_cast<u8>((merged >> 16) & 0xFF);
+                entry[3] = static_cast<u8>((merged >> 24) & 0xFF);
+                if (++k == ext[i].count)
+                {
+                    k = 0;
+                    ++i;
+                }
+            }
+            ok = ok && VolumeBlockWrite(v, fat + lo, hi - lo + 1u, scratch) == 0;
+        }
+    }
+    // The FAT on disk changed under the cache, also when a write failed: that
+    // one, or an earlier one, may have reached the media.
     Fat32InvalidateFatCache(&v);
-    return true;
+    return ok;
 }
 
-// Find a free cluster (FAT entry == 0), mark it as EOC in BOTH FAT
-// copies, and return its number. Returns 0 on full-disk or I/O error.
-// Capped at 1,000,000 clusters scanned so a pathological volume can't
-// spin forever. The search starts from this volume's per-volume rover hint
-// and wraps, so it still covers the whole FAT before declaring the volume full.
-u32 AllocateFreeCluster(const Volume& v)
+// Find up to `want` free clusters (FAT entry == 0) as at most `cap` extents,
+// in the order the search meets them. Writes nothing. Returns the clusters
+// found: 0 on a full disk or an I/O error, less than `want` when `cap` is
+// reached or the rest cannot be found. Capped at kFat32AllocScanHardCap so a
+// pathological volume can't spin forever. The search starts from this volume's
+// rover hint and wraps, so it covers the whole FAT before the volume is full.
+u32 FindFreeExtents(const Volume& v, u32 want, ClusterExtent* out, u32 cap, u32* out_count)
 {
-    if (v.read_only || !ValidateGeometry(v, kScratchBytes))
+    *out_count = 0;
+    if (v.read_only || want == 0 || !ValidateGeometry(v))
         return 0;
-    u8* const scratch = VolumeScratch(&v);
-    u32& alloc_rover = *VolumeAllocRover(&v);
-    const u32 entries_per_sector = v.bytes_per_sector / 4;
     const u32 hard_cap = internal::CheckedAllocClusterCap(v.bytes_per_sector, v.fat_size_sectors, v.total_sectors,
                                                           v.data_start_sector, v.sectors_per_cluster);
     if (hard_cap <= 2)
         return 0;
+    u8* const scratch = VolumeScratch(&v);
+    const u32 per_sector = v.bytes_per_sector / 4u;
+    u32 start = *VolumeAllocRover(&v);
+    if (start < 2 || start >= hard_cap)
+        start = 2;
 
-    // Scan a FAT sector at a time from the per-volume rover hint instead of
-    // restarting at cluster 2 and re-reading the same sector 128 times per sector.
-    if (alloc_rover < 2 || alloc_rover >= hard_cap)
-        alloc_rover = 2;
-    const u32 start = alloc_rover;
-    bool wrapped = false;
-    u32 cluster = start;
-    while (true)
+    u32 found = 0;
+    for (u32 pass = 0; pass < 2u; ++pass)
     {
-        if (cluster >= hard_cap)
+        const u32 stop = pass == 0u ? hard_cap : start;
+        for (u32 cluster = pass == 0u ? start : 2u; cluster < stop;)
         {
-            if (wrapped)
-                break;
-            wrapped = true;
-            cluster = 2;
-            if (start <= 2)
-                break;
-        }
-        // Once wrapped, stop where the first pass began.
-        if (wrapped && cluster >= start)
-            break;
-
-        const u64 byte_off = u64(cluster) * 4;
-        const u64 sec_off = byte_off / v.bytes_per_sector;
-        const u64 lba = u64(v.reserved_sectors) + sec_off;
-        if (VolumeBlockRead(v, lba, 1, scratch) != 0)
-            return 0;
-
-        // Walk every entry that lives in the sector just read.
-        const u32 first_in_sector = static_cast<u32>(sec_off * entries_per_sector);
-        const u32 sector_end = first_in_sector + entries_per_sector;
-        u32 scan_end = sector_end < hard_cap ? sector_end : hard_cap;
-        if (wrapped && scan_end > start)
-            scan_end = start;
-        for (; cluster < scan_end; ++cluster)
-        {
-            // Some tiny fixture images leave the root directory cluster's
-            // FAT entry clear even though the BPB names it as live. Never
-            // hand it out as file data; doing so aliases file writes over
-            // the root directory and corrupts later directory walks.
-            if (cluster == v.root_cluster)
-                continue;
-            // ML-06: 64-bit FAT byte-offset arithmetic (see WriteFatEntry / exfat.cpp).
-            const u32 byte_in_sec = static_cast<u32>((u64(cluster) * 4) % v.bytes_per_sector);
-            const u32 entry = LeU32(scratch + byte_in_sec) & 0x0FFFFFFFu;
-            if (entry == 0)
+            u64 first_sec = 0;
+            const u32 sectors = ReadFatWindow(v, cluster / per_sector, scratch, &first_sec);
+            if (sectors == 0)
+                return found;
+            const u64 base = first_sec * per_sector;
+            const u64 base_end = base + u64(sectors) * per_sector;
+            const u32 end = base_end < stop ? static_cast<u32>(base_end) : stop;
+            for (; cluster < end; ++cluster)
             {
-                // WriteFatEntry reuses this volume's scratch, so the cached
-                // sector is dead after this call — returning immediately is required.
-                if (!WriteFatEntry(v, cluster, 0x0FFFFFFFu))
-                    return 0;
-                alloc_rover = cluster + 1;
-                return cluster;
+                // Some tiny fixture images leave the root directory cluster's
+                // FAT entry clear even though the BPB names it as live. Never
+                // hand it out as file data; doing so aliases file writes over
+                // the root directory and corrupts later directory walks.
+                if (cluster == v.root_cluster || (LeU32(scratch + (cluster - base) * 4u) & kClusterNumberMask) != 0)
+                    continue;
+                if (*out_count != 0 && out[*out_count - 1u].first + out[*out_count - 1u].count == cluster)
+                    ++out[*out_count - 1u].count;
+                else if (*out_count == cap)
+                    return found;
+                else
+                    out[(*out_count)++] = ClusterExtent{cluster, 1u};
+                if (++found == want)
+                    return found;
             }
         }
-        if (cluster >= scan_end && scan_end == start && wrapped)
-            break;
     }
-    return 0;
+    return found;
+}
+
+} // namespace
+
+// Write a FAT32 entry, preserving the top 4 reserved bits from
+// whatever was there. Mirrors the update to BOTH FAT copies so
+// the on-disk mirror stays in sync. Returns true on success.
+bool WriteFatEntry(const Volume& v, u32 cluster, u32 value)
+{
+    const ClusterExtent one{cluster, 1u};
+    return WriteFatExtents(v, &one, 1u, FatFill::Chain, value);
+}
+
+// Find a free cluster, mark it as EOC in BOTH FAT copies, and return its
+// number. Returns 0 on full-disk or I/O error.
+u32 AllocateFreeCluster(const Volume& v)
+{
+    ClusterExtent one{};
+    u32 n = 0;
+    if (FindFreeExtents(v, 1u, &one, 1u, &n) == 0 || !Fat32MarkDirty(v))
+        return 0;
+    if (!WriteFatEntry(v, one.first, kEndOfChain))
+    {
+        // The mark may be on disk in one copy or both: take it back.
+        if (!WriteFatEntry(v, one.first, 0))
+            Fat32LeakUnpublished(v, one.first, "allocate: FAT mark write failed");
+        return 0;
+    }
+    *VolumeAllocRover(&v) = one.first + 1u;
+    return one.first;
 }
 
 // Overwrite a cluster's data sectors with zeros — called on newly
@@ -163,12 +235,161 @@ u32 AllocateFreeCluster(const Volume& v)
 // region don't leak whatever was left on disk.
 bool ZeroCluster(const Volume& v, u32 cluster)
 {
-    if (v.read_only || cluster < 2 || !ValidateGeometry(v, kScratchBytes))
+    if (v.read_only || cluster < 2 || !ValidateGeometry(v))
         return false;
     u8* const scratch = VolumeScratch(&v);
-    const u64 lba = u64(v.data_start_sector) + u64(cluster - 2) * u64(v.sectors_per_cluster);
-    VZero(scratch, u64(v.sectors_per_cluster) * u64(v.bytes_per_sector));
-    return VolumeBlockWrite(v, lba, v.sectors_per_cluster, scratch) == 0;
+    const u64 cluster_bytes = u64(v.sectors_per_cluster) * u64(v.bytes_per_sector);
+    VZero(scratch, (cluster_bytes < kScratchBytes) ? cluster_bytes : kScratchBytes);
+    for (u64 off = 0; off < cluster_bytes;)
+    {
+        ClusterPiece piece{};
+        if (!ClusterPieceAt(v, cluster, off, cluster_bytes - off, &piece) ||
+            VolumeBlockWrite(v, piece.lba, piece.sectors, scratch) != 0)
+            return false;
+        off += piece.bytes;
+    }
+    return true;
+}
+
+namespace
+{
+
+// Write to a run of `clusters` adjacent clusters from byte `offset` on: `len`
+// bytes of `src` (zeros when null). `fresh`: the clusters hold no file data yet
+// and `offset` is on a cluster border; the rest of the run is filled with zeros,
+// so nothing of the old disk contents stays behind the data. Otherwise the bytes
+// around the range that share its sectors are read and kept.
+// `src` must not be the staging buffer. On false part may be on disk.
+bool StoreRun(const Volume& v, const StagingBuffer& buf, u32 first, u32 clusters, u64 offset, const u8* src, u64 len,
+              bool fresh)
+{
+    const u32 bps = v.bytes_per_sector;
+    const u64 end = fresh ? u64(clusters) * v.sectors_per_cluster * bps : offset + len;
+    u8* const data = buf.data();
+    for (u64 at = offset; at < end;)
+    {
+        ClusterPiece piece{};
+        if (!RunPieceAt(v, first, clusters, at, end - at, buf.bytes(), &piece))
+            return false;
+        if (!piece.whole)
+        {
+            // Only the first and the last sector can be partly covered.
+            const u32 last = piece.sectors - 1u;
+            if (u64(piece.sectors) * bps <= kScratchBytes)
+            {
+                if (VolumeBlockRead(v, piece.lba, piece.sectors, data) != 0)
+                    return false;
+            }
+            else if ((piece.skip != 0 && VolumeBlockRead(v, piece.lba, 1, data) != 0) ||
+                     ((piece.skip + piece.bytes) % bps != 0 &&
+                      VolumeBlockRead(v, piece.lba + last, 1, data + u64(last) * bps) != 0))
+            {
+                return false;
+            }
+        }
+        const u64 done = at - offset;
+        u64 copy = (src != nullptr && done < len) ? len - done : 0;
+        copy = copy < piece.bytes ? copy : piece.bytes;
+        if (copy != 0)
+            CopyBytes(data + piece.skip, src + done, copy);
+        ZeroBytes(data + piece.skip + copy, piece.bytes - copy);
+        if (VolumeBlockWrite(v, piece.lba, piece.sectors, data) != 0)
+            return false;
+        at += piece.bytes;
+    }
+    return true;
+}
+
+// StoreRun over `clusters` clusters of the chain from `cluster` on, one run of
+// adjacent clusters at a time. `offset` is below one cluster. False also when
+// the chain ends first or a link cannot be read.
+bool StoreInChain(const Volume& v, const StagingBuffer& buf, u32 cluster, u64 clusters, u64 offset, const u8* src,
+                  u64 len, bool fresh)
+{
+    const u64 cluster_bytes = u64(v.sectors_per_cluster) * v.bytes_per_sector;
+    for (u64 done = 0;;)
+    {
+        const u32 run = ChainRunLength(v, cluster, clusters);
+        const u64 room = run * cluster_bytes - offset;
+        const u64 n = (len - done) < room ? len - done : room;
+        if (!StoreRun(v, buf, cluster, run, offset, src != nullptr ? src + done : nullptr, n, fresh))
+            return false;
+        done += n;
+        offset = 0;
+        clusters -= run;
+        if (clusters == 0)
+            return done == len;
+        u32 next = 0;
+        if (ReadFatLink(v, cluster + run - 1u, &next) != FatLink::Next)
+            return false;
+        cluster = next;
+    }
+}
+
+} // namespace
+
+bool Fat32BuildChain(const Volume& v, const u8* src, u64 len, FreshChain* out)
+{
+    *out = FreshChain{};
+    if (v.read_only || len == 0 || len > internal::kFat32MaxFileSize || !ValidateGeometry(v) || !Fat32MarkDirty(v))
+        return false;
+    const u64 cluster_bytes = u64(v.sectors_per_cluster) * v.bytes_per_sector;
+    u32 left = static_cast<u32>((len + cluster_bytes - 1u) / cluster_bytes);
+    const StagingBuffer buf(v, left * cluster_bytes);
+    // ext[0] is the last cluster of the rounds before: its link is written
+    // together with the marks of this round.
+    ClusterExtent ext[1u + kExtentBatch];
+    ClusterExtent* const found = ext + 1;
+    u32 last = 0;
+    u64 done = 0;
+    while (left != 0)
+    {
+        u32 n = 0;
+        const u32 got = FindFreeExtents(v, left, found, kExtentBatch, &n);
+        // The data goes first: the clusters are still free, so a failure here
+        // leaves nothing to take back.
+        bool ok = got != 0;
+        for (u32 i = 0; i < n && ok; ++i)
+        {
+            const u64 room = found[i].count * cluster_bytes;
+            const u64 bytes = (len - done) < room ? len - done : room;
+            ok = StoreRun(v, buf, found[i].first, found[i].count, 0, src != nullptr ? src + done : nullptr, bytes,
+                          /*fresh=*/true);
+            done += bytes;
+        }
+        if (!ok)
+        {
+            if (out->first != 0)
+                (void)FreeClusterChain(v, out->first);
+            return false;
+        }
+        ext[0] = ClusterExtent{last, 1u};
+        const u32 skip = last == 0 ? 1u : 0u;
+        if (!WriteFatExtents(v, ext + skip, n + 1u - skip, FatFill::Chain, kEndOfChain))
+        {
+            // Any part of these marks may be on disk. Nothing published leads
+            // to them, so they can be cleared again.
+            const bool cleared =
+                WriteFatExtents(v, found, n, FatFill::Free, 0) &&
+                (last == 0 || (WriteFatEntry(v, last, kEndOfChain) && FreeClusterChain(v, out->first)));
+            if (!cleared)
+                Fat32LeakUnpublished(v, out->first != 0 ? out->first : found[0].first,
+                                     "new chain: FAT write and its undo failed");
+            return false;
+        }
+        for (u32 i = 0; i < n; ++i)
+        {
+            const u32 end = found[i].first + found[i].count - 1u;
+            out->lowest = found[i].first < out->lowest ? found[i].first : out->lowest;
+            out->highest = end > out->highest ? end : out->highest;
+        }
+        if (out->first == 0)
+            out->first = found[0].first;
+        last = found[n - 1u].first + found[n - 1u].count - 1u;
+        *VolumeAllocRover(&v) = last + 1u;
+        left -= got;
+    }
+    return true;
 }
 
 // Walk every in-use SFN slot in the root and invoke `visit`.
@@ -392,8 +613,8 @@ bool FindFreeSlotInDir(const Volume& v, u32 first_cluster, u64* out_lba, u32* ou
 }
 
 // Zero the FAT entries of a chain starting at `first_cluster` (in both
-// mirrors). Bounded by the volume's data cluster count so a corrupted
-// self-loop fails loudly instead of spinning.
+// mirrors), a batch of runs at a time. Bounded by the volume's data cluster
+// count, so it reaches the end of every chain that can exist.
 //
 // No flush and no discard: this is the ROLLBACK free for clusters the
 // calling operation allocated and never published (I1 kept every record and
@@ -401,31 +622,52 @@ bool FindFreeSlotInDir(const Volume& v, u32 first_cluster, u64* out_lba, u32* ou
 // published chain goes back to the pool only through Fat32ReleaseChain,
 // which orders the release behind a flush (I2). Rollback frees therefore
 // lose the trim hint; Fat32Trim recovers it.
+//
+// On false the clusters that may still be allocated were reported leaked.
 bool FreeClusterChain(const Volume& v, u32 first_cluster)
 {
-    const u32 data_clusters = (v.sectors_per_cluster != 0 && v.total_sectors > v.data_start_sector)
-                                  ? (v.total_sectors - v.data_start_sector) / v.sectors_per_cluster
-                                  : 0;
-    const u32 hop_bound = (data_clusters != 0 && data_clusters < 65536u) ? data_clusters : 65536u;
-    u32 cluster = first_cluster;
-    for (u32 step = 0; step < hop_bound; ++step)
+    if (first_cluster < 2 || first_cluster >= 0x0FFFFFF8u)
+        return true;
+    ClusterExtent ext[kExtentBatch];
+    u32 n = 0;
+    const auto free_batch = [&]()
     {
-        if (cluster < 2 || cluster >= 0x0FFFFFF8u)
-            return true;
-        u32 next = 0x0FFFFFFFu;
-        const FatLink link = ReadFatLink(v, cluster, &next);
+        const bool ok = n == 0 || WriteFatExtents(v, ext, n, FatFill::Free, 0);
+        if (!ok)
+            Fat32LeakUnpublished(v, ext[0].first, "rollback free: FAT write failed");
+        n = 0;
+        return ok;
+    };
+    u32 left = internal::VolumeDataClusterCount(v.total_sectors, v.data_start_sector, v.sectors_per_cluster);
+    for (u32 cluster = first_cluster;; --left)
+    {
+        u32 next = 0;
+        const FatLink link = left != 0 ? ReadFatLink(v, cluster, &next) : FatLink::Error;
         if (link == FatLink::Error)
         {
             // The rest of the chain is unknown: leak it from here rather than
             // free a cluster on a link nobody could read.
+            (void)free_batch();
             Fat32LeakUnpublished(v, cluster, "rollback free: FAT link read failed");
             return false;
         }
-        if (!WriteFatEntry(v, cluster, 0))
-            return false;
-        cluster = (link == FatLink::Next) ? next : 0x0FFFFFFFu;
+        if (n != 0 && ext[n - 1u].first + ext[n - 1u].count == cluster)
+        {
+            ++ext[n - 1u].count;
+        }
+        else
+        {
+            if (n == kExtentBatch && !free_batch())
+            {
+                Fat32LeakUnpublished(v, cluster, "rollback free: stopped after a failed FAT write");
+                return false;
+            }
+            ext[n++] = ClusterExtent{cluster, 1u};
+        }
+        if (link == FatLink::End)
+            return free_batch();
+        cluster = next;
     }
-    return cluster < 2 || cluster >= 0x0FFFFFF8u;
 }
 
 // Stamp the SFN record at (lba, off) and its preceding LFN fragments (same
@@ -499,7 +741,7 @@ void NoteNeedsFsck(u64 value)
 // refuses clusters < 2, so the clean-shutdown bit gets this dedicated RMW.
 bool WriteCleanShutdownBit(const Volume& v, bool clean)
 {
-    if (v.read_only || !ValidateGeometry(v, kScratchBytes))
+    if (v.read_only || !ValidateGeometry(v))
         return false;
     u8* const scratch = VolumeScratch(&v);
     for (u32 copy = 0; copy < v.num_fats; ++copy)
@@ -666,20 +908,45 @@ void Fat32ReleaseChain(const Volume& v, u32 first_cluster)
     }
 }
 
-void Fat32MarkCleanAtUnmount(const Volume& v)
+bool Fat32MarkClean(const Volume& v)
 {
     DurabilityState& d = DurabilityFor(v);
-    if (!d.dirty_marked || v.read_only || d.frees_inhibited || d.keep_dirty || d.shared_count != 0)
-        return;
+    if (v.read_only)
+        return false;
     // Everything this mount wrote is durable before the volume claims to be
-    // clean; a failed write or flush leaves it dirty (the next mount scans).
-    if (Fat32Barrier(v) && WriteCleanShutdownBit(v, true))
-        (void)Fat32Barrier(v);
+    // clean, and also when it cannot; a failed write or flush leaves it dirty
+    // (the next mount scans).
+    if (!Fat32Barrier(v) || d.frees_inhibited || d.keep_dirty || d.shared_count != 0)
+        return false;
+    // Found clean and no metadata written since: the bit is still set. The
+    // flush above was for file data overwritten in place.
+    if (!d.dirty_marked)
+        return true;
+    // From here on the bit may be set on disk: any later mutation has to clear
+    // it again first.
+    d.dirty_marked = false;
+    return WriteCleanShutdownBit(v, true) && Fat32Barrier(v);
 }
 
 void Fat32ResetDurability(const Volume& v)
 {
     DurabilityFor(v) = DurabilityState{};
+}
+
+void Fat32LatchShared(const Volume& v, u32 first, const char* why)
+{
+    DurabilityState& d = DurabilityFor(v);
+    d.keep_dirty = true;
+    if (!Fat32ChainShared(v, first))
+    {
+        if (d.shared_count < kSharedChainCap)
+            d.shared[d.shared_count++] = first;
+        else
+            d.frees_inhibited = true;
+    }
+    const_cast<Volume&>(v).read_only = true;
+    KLOG_WARN_S("fs/fat32", "chain may have two records: volume read-only until the next mount settles it", "why", why);
+    NoteNeedsFsck(first);
 }
 
 void Fat32LeakUnpublished(const Volume& v, u32 first_cluster, const char* why)
@@ -691,6 +958,55 @@ void Fat32LeakUnpublished(const Volume& v, u32 first_cluster, const char* why)
     KLOG_WARN_S("fs/fat32", "clusters leaked after a failed write (status unknown); volume needs fsck", "why", why);
     KLOG_DEBUG_V("fs/fat32", "leaked chain starts at cluster", first_cluster);
     NoteNeedsFsck(first_cluster);
+}
+
+namespace
+{
+
+// Load the first sector of the directory at `dir` into the volume scratch.
+// False on a read error, or unless it starts with a "." record that names
+// `dir` and a ".." record.
+bool LoadDotRecords(const Volume& v, u32 dir, u64* lba)
+{
+    ClusterPiece piece{};
+    if (!ReadClusterPiece(v, dir, 0, 64, &piece))
+        return false;
+    *lba = piece.lba;
+    const u8* const dot = VolumeScratch(&v);
+    const u8* const up = dot + 32;
+    bool ok = dot[0] == '.' && up[0] == '.' && up[1] == '.' && (dot[11] & kAttrDirectory) != 0 &&
+              (up[11] & kAttrDirectory) != 0 && dot[11] != kAttrLongName && up[11] != kAttrLongName;
+    for (u32 i = 1; i < 11; ++i)
+        ok = ok && dot[i] == ' ' && (i == 1 || up[i] == ' ');
+    const u32 self = (u32(LeU16(dot + 20)) << 16) | LeU16(dot + 26);
+    return ok && (self & 0x0FFFFFFFu) == dir;
+}
+
+} // namespace
+
+bool ReadDirParent(const Volume& v, u32 dir, u32* parent)
+{
+    u64 lba = 0;
+    if (!LoadDotRecords(v, dir, &lba))
+        return false;
+    const u8* const up = VolumeScratch(&v) + 32;
+    const u32 c = ((u32(LeU16(up + 20)) << 16) | LeU16(up + 26)) & 0x0FFFFFFFu;
+    *parent = (c == 0) ? v.root_cluster : c; // FAT names the root 0 here
+    return true;
+}
+
+bool WriteDirParent(const Volume& v, u32 dir, u32 parent)
+{
+    u64 lba = 0;
+    if (v.read_only || !Fat32MarkDirty(v) || !LoadDotRecords(v, dir, &lba))
+        return false;
+    u8* const up = VolumeScratch(&v) + 32;
+    const u32 c = (parent == v.root_cluster) ? 0 : parent;
+    up[20] = static_cast<u8>((c >> 16) & 0xFF);
+    up[21] = static_cast<u8>((c >> 24) & 0xFF);
+    up[26] = static_cast<u8>(c & 0xFF);
+    up[27] = static_cast<u8>((c >> 8) & 0xFF);
+    return VolumeBlockWrite(v, lba, 1, VolumeScratch(&v)) == 0;
 }
 
 namespace
@@ -967,9 +1283,56 @@ void ScanIncomplete(const Volume& v, const char* why)
     NoteNeedsFsck(0xFA7D0000u);
 }
 
+// Does the directory chain at `dir` hold sector `lba`? False when a link
+// cannot be read or the chain is over-long.
+bool DirChainHasSector(const Volume& v, u32 dir, u64 lba, bool* has)
+{
+    *has = false;
+    if (lba < v.data_start_sector)
+        return true;
+    const u64 target = (lba - v.data_start_sector) / v.sectors_per_cluster + 2u;
+    const u32 max_hops = kFat32MaxDirBytes / (v.sectors_per_cluster * v.bytes_per_sector);
+    u32 c = dir;
+    for (u32 hop = 0; hop < max_hops; ++hop)
+    {
+        if (c == target)
+        {
+            *has = true;
+            return true;
+        }
+        u32 next = 0;
+        const FatLink link = ReadFatLink(v, c, &next);
+        if (link != FatLink::Next)
+            return link == FatLink::End;
+        c = next;
+    }
+    return false;
+}
+
+// Two directory records name one folder. If that is a folder move cut short
+// (Fat32RenameDirAtPath), the folder's ".." says how far it got: it names the
+// new parent only once the new record was durable. The stale record is the one
+// in the other directory; for a rename within one directory either may go.
+// Null when the records do not look like that: a real cross-link.
+const ScanRecord* StaleHalfOfTornDirMove(const Volume& v, const ScanCandidate& cand)
+{
+    const ScanRecord& a = cand.first_two[0];
+    const ScanRecord& b = cand.first_two[1];
+    u32 parent = 0;
+    bool a_home = false;
+    bool b_home = false;
+    if (!ReadDirParent(v, cand.first_cluster, &parent) || !DirChainHasSector(v, parent, a.lba, &a_home) ||
+        !DirChainHasSector(v, parent, b.lba, &b_home))
+        return nullptr;
+    if (a_home)
+        return &b;
+    return b_home ? &a : nullptr;
+}
+
 // Settle one repeated first cluster: an exact twin (two DISTINCT
 // regular-file records, same size and attributes: a torn rename) loses its
-// second record, chain kept; anything else is a real cross-link - drop
+// second record, chain kept; a torn folder move loses its stale record
+// (StaleHalfOfTornDirMove); anything else is a real cross-link - drop
 // nothing, never free it. False once the shared table overflows (frees are
 // then inhibited for the mount and further resolution is pointless).
 bool ResolveSharedCandidate(const Volume& v, DurabilityState& d, const ScanCandidate& cand, bool* retired_any)
@@ -986,6 +1349,18 @@ bool ResolveSharedCandidate(const Volume& v, DurabilityState& d, const ScanCandi
         *retired_any = true;
         KLOG_WARN_V("fs/fat32", "mount: torn-rename twin record retired (chain kept) at cluster", cand.first_cluster);
         return true;
+    }
+    if (cand.owners == 2 && distinct && a.attributes == b.attributes && a.size == b.size &&
+        (a.attributes & kAttrDirectory) != 0)
+    {
+        const ScanRecord* const stale = StaleHalfOfTornDirMove(v, cand);
+        if (stale != nullptr && RetireRecordOnDisk(v, stale->lba, stale->off))
+        {
+            *retired_any = true;
+            KLOG_WARN_V("fs/fat32", "mount: interrupted folder move settled (folder kept) at cluster",
+                        cand.first_cluster);
+            return true;
+        }
     }
     KLOG_WARN_V("fs/fat32", "mount: cluster chain owned by several records, kept; volume needs fsck",
                 cand.first_cluster);
@@ -1140,7 +1515,7 @@ bool SplitPath(const char* path, char* parent_out, u32 parent_cap, char* base_ou
 
 bool ResolveParentDir(const Volume& v, const char* path, u32* out_parent_cluster, char* base_out, u32 base_cap)
 {
-    char parent_path[256];
+    char parent_path[kParentPathCap];
     if (!SplitPath(path, parent_path, sizeof(parent_path), base_out, base_cap))
         return false;
     DirEntry parent;
@@ -1316,7 +1691,7 @@ FreeRun FindFreeRunInDir(const Volume& v, u32 dir_cluster, u32 count, u64* out_f
 
 bool ReserveRunInDir(const Volume& v, u32 dir_cluster, u32 count, u64* out_first_lba, u32* out_first_off)
 {
-    if (v.read_only || !ValidateGeometry(v, kScratchBytes))
+    if (v.read_only || !ValidateGeometry(v))
         return false;
     if (!Fat32MarkDirty(v))
         return false;
@@ -1336,11 +1711,13 @@ bool ReserveRunInDir(const Volume& v, u32 dir_cluster, u32 count, u64* out_first
     // read (or is free / bad / out of range) is NOT the tail: linking the
     // fresh cluster there would cut the chain and orphan every entry behind.
     u32 tail = dir_cluster;
+    u32 chain_clusters = 0;
     bool found_tail = false;
     for (u32 step = 0; step < 64; ++step)
     {
         if (tail < 2 || tail >= 0x0FFFFFF8u)
             return false;
+        ++chain_clusters;
         u32 next = 0;
         const FatLink link = ReadFatLink(v, tail, &next);
         if (link == FatLink::Error)
@@ -1353,6 +1730,13 @@ bool ReserveRunInDir(const Volume& v, u32 dir_cluster, u32 count, u64* out_first
         tail = next;
     }
     if (!found_tail)
+        return false;
+    // A directory holds at most 65536 records (kFat32MaxDirBytes). One cluster
+    // more and every walk of it fails, which would hide all of its entries:
+    // report the directory full instead. With clusters of 32 KiB and more the
+    // 64-cluster bound above does not stop this by itself.
+    const u64 cluster_bytes = u64(v.sectors_per_cluster) * u64(v.bytes_per_sector);
+    if ((u64(chain_clusters) + 1u) * cluster_bytes > kFat32MaxDirBytes)
         return false;
     const u32 fresh = AllocateFreeCluster(v);
     if (fresh == 0)
@@ -1575,19 +1959,44 @@ void Fat32TrackReapLocked(const Volume& v)
     TrackRecount(t);
 }
 
+bool Fat32CloseOutLocked(const Volume& v, bool free_held)
+{
+    TrackTable& t = TrackFor(v);
+    if (!v.read_only && __atomic_load_n(&t.live, __ATOMIC_RELAXED) != 0)
+    {
+        // Holders that went away since the last reap point still left their
+        // orphan chains allocated; free them while `v` describes the volume.
+        Fat32TrackReapLocked(v);
+        for (TrackOrphan& o : t.orphan)
+        {
+            if (!o.used)
+                continue;
+            // Unlinked and still held. No record names the chain, so once this
+            // table is gone nobody can free it.
+            if (!free_held)
+            {
+                DurabilityFor(v).keep_dirty = true;
+                KLOG_WARN_V("fs/fat32", "unmount: unlinked file still open, clusters leaked from cluster",
+                            o.first_cluster);
+                continue;
+            }
+            if (o.first_cluster >= 2)
+                Fat32ReleaseChain(v, o.first_cluster);
+            DropForwardsTo(t, o.pos, o.gen);
+            o = TrackOrphan{}; // the holder's identity resolves to nothing now (EIO)
+        }
+        TrackRecount(t);
+    }
+    return Fat32MarkClean(v);
+}
+
 void Fat32TrackResetVolume(const Volume& v, bool unmount)
 {
-    // Outgoing writable mount: holders that went away since the last reap
-    // point still left their orphan chains allocated; free them now, while
-    // `v` still describes the volume. (Fat32TrackReapLocked skips the free on
-    // a read-only volume.)
-    if (unmount && __atomic_load_n(&TrackFor(v).live, __ATOMIC_RELAXED) != 0)
-        Fat32TrackReapLocked(v);
-    // A clean unmount marks the volume clean (after the reap's writes); a
+    // A clean unmount closes the volume out while `v` still describes it; a
     // mount starts from a fresh durability state (Fat32Probe then runs the
     // shared-chain scan when the volume was not cleanly unmounted).
     if (unmount)
-        Fat32MarkCleanAtUnmount(v);
+        (void)Fat32CloseOutLocked(v, /*free_held=*/false);
     Fat32ResetDurability(v);
     TrackTable& t = TrackFor(v);
     for (TrackForward& f : t.fwd)
@@ -1710,48 +2119,18 @@ namespace
 
 bool FindEntryLbaInDir(const Volume& v, u32 first_cluster, const char* want, u64* out_lba, u32* out_off);
 
-// I1 before a FAT link `tail -> fresh` that extends a published chain:
-// fresh's EOC mark must be durable first. When both entries sit in one FAT
-// sector the link's write carries the mark itself (a sector persists whole,
-// as one of its written versions), so no flush is needed.
-bool BarrierBeforeLink(const Volume& v, u32 tail, u32 fresh)
+// I1 before a FAT link `tail -> fresh.first` that extends a published chain:
+// the marks of all fresh clusters must be durable first, or a power cut could
+// leave the chain leading to a cluster that is free. When they and the tail's
+// entry share one FAT sector the link's write carries them itself (a sector
+// persists whole, as one of its written versions), so no flush is needed.
+bool BarrierBeforeLink(const Volume& v, u32 tail, const FreshChain& fresh)
 {
-    const u64 bps = v.bytes_per_sector;
-    if (bps != 0 && (u64(tail) * 4u) / bps == (u64(fresh) * 4u) / bps)
+    const u32 per_sector = v.bytes_per_sector / 4u;
+    const u32 sector = tail / per_sector;
+    if (fresh.lowest / per_sector == sector && fresh.highest / per_sector == sector)
         return true;
     return Fat32Barrier(v);
-}
-
-// Find a root-directory entry by name and patch its 32-bit size
-// field (bytes 28..31) with the new value, then write the
-// containing sector back. Returns true on success, false on miss
-// or I/O error. Only touches the size field — other fields
-// (first_cluster, attrs, times) are preserved.
-bool UpdateEntrySizeInDir(const Volume& v, u32 first_cluster, const char* want, u32 new_size)
-{
-    KDBG_3V(Fat32Walker, "fs/fat32", "UpdateEntrySizeInDir enter", "first_cluster", first_cluster, "want_first_byte",
-            want != nullptr ? static_cast<u64>(static_cast<u8>(want[0])) : 0u, "new_size", new_size);
-
-    u64 lba = 0;
-    u32 off = 0;
-    if (!FindEntryLbaInDir(v, first_cluster, want, &lba, &off))
-    {
-        return false;
-    }
-    if (!Fat32MarkDirty(v))
-        return false;
-
-    u8* const scratch = VolumeScratch(&v);
-    if (VolumeBlockRead(v, lba, 1, scratch) != 0)
-    {
-        return false;
-    }
-
-    scratch[off + 28] = static_cast<u8>(new_size & 0xFF);
-    scratch[off + 29] = static_cast<u8>((new_size >> 8) & 0xFF);
-    scratch[off + 30] = static_cast<u8>((new_size >> 16) & 0xFF);
-    scratch[off + 31] = static_cast<u8>((new_size >> 24) & 0xFF);
-    return VolumeBlockWrite(v, lba, 1, scratch) == 0;
 }
 
 // Find the sector LBA + offset of the root-dir SFN entry whose
@@ -1818,175 +2197,140 @@ bool RecordInRootDir(const Volume& v, u64 lba)
     return false;
 }
 
-// Append `len` bytes to the file whose record is at `loc` (an on-disk SFN
-// record or an orphan row). Shared by the name-addressed AppendInDir and the
-// identity-addressed Fat32AppendAtSlot. Caller holds the volume guard and has
-// validated the geometry.
-i64 AppendAtLoc(const Volume* v, const RecordLoc& loc, const void* buf, u64 len)
+// Most clusters a file may reach by append or truncate: what the delete walk
+// (Fat32ReleaseChain) frees and the stream reader reads.
+constexpr u64 kMaxAppendClusters = 65536u;
+
+// Append `len` bytes of `buf` (zeros when null) to the file whose record is at
+// `loc` (an on-disk SFN record or an orphan row). Shared by the name-addressed
+// AppendInDir, the identity-addressed Fat32AppendAtSlot, growing truncates and
+// WriteInDir. Caller holds the volume guard and has validated the geometry.
+//
+// The bytes go behind the end of the file, then new clusters are chained up out
+// of reach, linked, made durable and only then published by one store of the
+// size (and of the first cluster, for an empty file). So a failure or a power
+// cut anywhere leaves the old file.
+i64 AppendAtLoc(const Volume* v, const RecordLoc& loc, const void* buf, u64 len, u64 max_clusters = kMaxAppendClusters)
 {
-    u8* const scratch = VolumeScratch(v);
     KDBG_2V(Fat32Append, "fs/fat32", "AppendAtLoc enter", "lba", loc.lba, "len", len);
-    DirEntry e_val;
-    if (!Fat32RecordLoad(*v, loc, &e_val))
+    DirEntry e;
+    if (!Fat32RecordLoad(*v, loc, &e))
     {
         KDBG_V(Fat32Append, "fs/fat32", "AppendAtLoc target missing", loc.lba);
         return -1;
     }
-    DirEntry* e = &e_val;
-    if (e->attributes & kAttrDirectory)
+    if (e.attributes & kAttrDirectory)
         return -1; // append-to-directory is nonsensical
     // A chain the mount scan found owned by several records is frozen.
-    if (Fat32ChainShared(*v, e->first_cluster))
+    if (Fat32ChainShared(*v, e.first_cluster))
         return -1;
 
     // FAT32's directory entry has a 32-bit byte size. Validate the complete
-    // request before allocating or linking a first cluster: an oversized
-    // append must be a side-effect-free failure, including for empty files.
-    const u32 old_size = e->size_bytes;
-    u64 new_size_u64 = 0;
-    if (!internal::CheckedWriteEnd(old_size, len, internal::kFat32MaxFileSize, &new_size_u64))
+    // request first: an oversized append must be a side-effect-free failure.
+    const u64 old_size = e.size_bytes;
+    u64 new_size = 0;
+    if (!internal::CheckedWriteEnd(old_size, len, internal::kFat32MaxFileSize, &new_size))
         return -1;
-    const u32 new_size = static_cast<u32>(new_size_u64);
-
+    if (new_size == old_size)
+        return 0;
     const u64 cluster_bytes = u64(v->sectors_per_cluster) * u64(v->bytes_per_sector);
-    if (v->sectors_per_cluster > kScratchBytes / 512)
-        return -1;
-
-    // Handle zero-size files: allocate a first cluster and patch the
-    // record's first_cluster field before the normal append path runs.
-    if (e->first_cluster < 2)
-    {
-        const u32 first = AllocateFreeCluster(*v);
-        if (first == 0)
-            return -1;
-        if (!ZeroCluster(*v, first))
-        {
-            (void)FreeClusterChain(*v, first);
-            return -1;
-        }
-        // I1: the cluster's EOC mark is durable before the record names it.
-        if (!Fat32Barrier(*v))
-        {
-            (void)FreeClusterChain(*v, first);
-            return -1;
-        }
-        if (!Fat32RecordStore(*v, loc, true, first, false, 0))
-        {
-            // The failed record write may still reach the media: leak.
-            Fat32LeakUnpublished(*v, first, "append: first-cluster record write failed");
-            return -1;
-        }
-        e_val.first_cluster = first;
-    }
-
-    // A link read error is not the tail: appending there would overwrite a
-    // mid-chain cluster's data and cut the chain behind it.
-    const u32 append_data_clusters =
+    const u64 used = (old_size + cluster_bytes - 1u) / cluster_bytes; // clusters the size covers
+    const u64 need = (new_size + cluster_bytes - 1u) / cluster_bytes;
+    const u64 volume_clusters =
         internal::VolumeDataClusterCount(v->total_sectors, v->data_start_sector, v->sectors_per_cluster);
-    if (append_data_clusters == 0)
+    const u64 bound = max_clusters < volume_clusters ? max_clusters : volume_clusters;
+    if (need > bound)
         return -1;
-    u32 tail = e->first_cluster;
-    bool found_tail = false;
-    for (u32 step = 0; step < 65536; ++step)
+
+    // Walk to the real end of the chain. A link read error is not the end:
+    // linking there would cut the chain behind it. The chain may be longer than
+    // the size: a power cut after the link and before the size leaves clusters
+    // behind the end, and they are used before new ones are taken.
+    u32 have = 0;        // clusters in the chain
+    u32 tail = 0;        // its last cluster
+    u32 end_cluster = 0; // cluster number `used` - 1, holding the end of the file
+    u32 spare = 0;       // cluster number `used`, the first one behind the size
+    for (u32 cluster = e.first_cluster < 2 ? 0 : e.first_cluster; cluster != 0;)
     {
-        if (tail < 2 || tail >= 0x0FFFFFF8u || u64(tail - 2u) >= u64(append_data_clusters))
-            return -1;
+        if (have == bound)
+            return -1; // over-long or cyclic
+        tail = cluster;
+        ++have;
+        if (have == used)
+            end_cluster = cluster;
+        else if (have == used + 1u)
+            spare = cluster;
         u32 next = 0;
-        const FatLink link = ReadFatLink(*v, tail, &next);
+        const FatLink link = ReadFatLink(*v, cluster, &next);
         if (link == FatLink::Error)
             return -1;
-        if (link == FatLink::End)
-        {
-            found_tail = true;
-            break;
-        }
-        tail = next;
+        cluster = link == FatLink::Next ? next : 0;
     }
-    if (!found_tail)
-        return -1;
-    u64 tail_off = old_size % cluster_bytes;
-    if (tail_off == 0 && old_size > 0)
-    {
-        const u32 fresh = AllocateFreeCluster(*v);
-        if (fresh == 0)
-            return -1;
-        if (!ZeroCluster(*v, fresh) || !BarrierBeforeLink(*v, tail, fresh))
-        {
-            (void)FreeClusterChain(*v, fresh);
-            return -1;
-        }
-        if (!WriteFatEntry(*v, tail, fresh))
-        {
-            Fat32LeakUnpublished(*v, fresh, "append: link write failed");
-            return -1;
-        }
-        tail = fresh;
-        tail_off = 0;
-    }
+    if (have < used)
+        return -1; // the chain is shorter than the size: damaged
 
     const auto* src = static_cast<const u8*>(buf);
-    u64 written = 0;
-    while (written < len)
+    const auto from = [&](u64 at) { return src != nullptr ? src + at : nullptr; };
+    u64 done = 0;
+    // The rest of the cluster that holds the end of the file.
+    if (old_size % cluster_bytes != 0)
     {
-        const u64 remain = len - written;
-        const u64 avail = cluster_bytes - tail_off;
-        const u64 chunk = (remain < avail) ? remain : avail;
-        const u64 lba = u64(v->data_start_sector) + u64(tail - 2) * u64(v->sectors_per_cluster);
-
-        if (tail_off == 0 && chunk == cluster_bytes)
-        {
-            for (u64 i = 0; i < chunk; ++i)
-                scratch[i] = src[written + i];
-            if (VolumeBlockWrite(*v, lba, v->sectors_per_cluster, scratch) != 0)
-                return -1;
-        }
-        else
-        {
-            if (VolumeBlockRead(*v, lba, v->sectors_per_cluster, scratch) != 0)
-                return -1;
-            for (u64 i = 0; i < chunk; ++i)
-                scratch[tail_off + i] = src[written + i];
-            if (VolumeBlockWrite(*v, lba, v->sectors_per_cluster, scratch) != 0)
-                return -1;
-        }
-        written += chunk;
-        tail_off += chunk;
-        if (written == len)
-            break;
-        const u32 fresh = AllocateFreeCluster(*v);
-        if (fresh == 0)
+        const u64 at = old_size % cluster_bytes;
+        done = len < cluster_bytes - at ? len : cluster_bytes - at;
+        const StagingBuffer staging(*v, done);
+        if (!StoreInChain(*v, staging, end_cluster, 1u, at, src, done, /*fresh=*/false))
             return -1;
-        if (!ZeroCluster(*v, fresh) || !BarrierBeforeLink(*v, tail, fresh))
-        {
-            (void)FreeClusterChain(*v, fresh);
+    }
+    // Clusters left behind the end.
+    if (done < len && spare != 0)
+    {
+        const u64 clusters = (need < have ? need : have) - used;
+        const u64 room = clusters * cluster_bytes;
+        const u64 n = len - done < room ? len - done : room;
+        const StagingBuffer staging(*v, room);
+        if (!StoreInChain(*v, staging, spare, clusters, 0, from(done), n, /*fresh=*/true))
             return -1;
-        }
-        if (!WriteFatEntry(*v, tail, fresh))
-        {
-            Fat32LeakUnpublished(*v, fresh, "append: link write failed");
+        done += n;
+    }
+    FreshChain fresh{};
+    if (done < len)
+    {
+        if (!Fat32BuildChain(*v, from(done), len - done, &fresh))
             return -1;
+        if (tail != 0)
+        {
+            if (!BarrierBeforeLink(*v, tail, fresh))
+            {
+                (void)FreeClusterChain(*v, fresh.first);
+                return -1;
+            }
+            if (!WriteFatEntry(*v, tail, fresh.first))
+            {
+                Fat32LeakUnpublished(*v, fresh.first, "append: link write failed");
+                return -1;
+            }
         }
-        tail = fresh;
-        tail_off = 0;
     }
 
     // I1: the appended data and every new FAT mark / link are durable
-    // before the size store makes them part of the file.
+    // before the record store makes them part of the file.
+    const bool first_too = tail == 0;
     if (!Fat32Barrier(*v))
-        return -1;
-    if (!Fat32RecordStore(*v, loc, false, 0, true, new_size))
     {
-        if (KDBG_ON(Fat32Append) && loc.orphan == kNoOrphan && VolumeBlockRead(*v, loc.lba, 1, scratch) == 0)
-        {
-            for (u32 slot = 0; slot < 16; ++slot)
-            {
-                KDBG_3V(Fat32Append, "fs/fat32", "dump-slot", "off", slot * 32u, "first",
-                        static_cast<u64>(scratch[slot * 32]), "attr", static_cast<u64>(scratch[slot * 32 + 11]));
-            }
-        }
+        if (first_too)
+            (void)FreeClusterChain(*v, fresh.first);
         return -1;
     }
-    return static_cast<i64>(written);
+    if (!Fat32RecordStore(*v, loc, first_too, fresh.first, true, static_cast<u32>(new_size)))
+    {
+        // The failed write may still reach the media: leak. (Linked clusters
+        // stay in the file's chain, behind its size.)
+        if (first_too)
+            Fat32LeakUnpublished(*v, fresh.first, "append: record write failed");
+        KDBG_V(Fat32Append, "fs/fat32", "AppendAtLoc record store failed", loc.lba);
+        return -1;
+    }
+    return static_cast<i64>(len);
 }
 
 // Internal worker used by Fat32AppendInRoot and Fat32AppendAtPath.
@@ -1996,7 +2340,7 @@ i64 AppendInDir(const Volume* v, u32 dir_cluster, const char* name, const void* 
 {
     if (v == nullptr || v->read_only || name == nullptr || buf == nullptr)
         return -1;
-    if (!ValidateGeometry(*v, kScratchBytes))
+    if (!ValidateGeometry(*v))
         return -1;
     if (len == 0)
         return 0;
@@ -2041,20 +2385,10 @@ i64 TruncateAtLoc(const Volume* v, const RecordLoc& loc, u64 new_size)
 
     if (new_size > old_size)
     {
-        // Growth: append zero bytes from an immutable .rodata buffer so
-        // concurrent volumes never race on a mutable static scratch array.
+        // Growth: one append of zeros, so the file has the old or the new
+        // size, also when the disk is full or the power fails.
         const u64 grow = new_size - old_size;
-        static constexpr u8 kZeros[1024] = {};
-        u64 remain = grow;
-        while (remain > 0)
-        {
-            const u64 chunk = (remain < sizeof(kZeros)) ? remain : sizeof(kZeros);
-            const i64 a = AppendAtLoc(v, loc, kZeros, chunk);
-            if (a != static_cast<i64>(chunk))
-                return -1;
-            remain -= chunk;
-        }
-        return static_cast<i64>(new_size);
+        return AppendAtLoc(v, loc, nullptr, grow) == static_cast<i64>(grow) ? static_cast<i64>(new_size) : -1;
     }
 
     // Shrinks follow the durable release order (I2; see
@@ -2130,7 +2464,7 @@ i64 TruncateInDir(const Volume* v, u32 dir_cluster, const char* name, u64 new_si
 {
     if (v == nullptr || v->read_only || name == nullptr)
         return -1;
-    if (!ValidateGeometry(*v, kScratchBytes))
+    if (!ValidateGeometry(*v))
         return -1;
     if (new_size > 0xFFFFFFFFu)
         return -1;
@@ -2146,6 +2480,31 @@ i64 TruncateInDir(const Volume* v, u32 dir_cluster, const char* name, u64 new_si
     return rc;
 }
 
+// Overwrite `len` (> 0) bytes at `offset` of the file `e`, all inside its size.
+// Touches no metadata. On false some of the bytes may be written.
+bool OverwriteInFile(const Volume& v, const DirEntry& e, u64 offset, const u8* src, u64 len)
+{
+    // The walk is bounded by the volume's cluster count, so a cyclic chain
+    // cannot spin.
+    const u64 cluster_bytes = u64(v.sectors_per_cluster) * u64(v.bytes_per_sector);
+    const u64 data_clusters =
+        internal::VolumeDataClusterCount(v.total_sectors, v.data_start_sector, v.sectors_per_cluster);
+    const u64 skip = offset / cluster_bytes;
+    const u64 clusters = (offset + len - 1u) / cluster_bytes - skip + 1u;
+    if (e.first_cluster < 2 || skip + clusters > data_clusters)
+        return false;
+    u32 cluster = e.first_cluster;
+    for (u64 i = 0; i < skip; ++i)
+    {
+        u32 next = 0;
+        if (ReadFatLink(v, cluster, &next) != FatLink::Next)
+            return false; // chain ended early (corrupt) or a link read error
+        cluster = next;
+    }
+    const StagingBuffer staging(v, len);
+    return StoreInChain(v, staging, cluster, clusters, offset % cluster_bytes, src, len, /*fresh=*/false);
+}
+
 } // namespace
 
 i64 Fat32WriteInPlace(const Volume* v, const DirEntry* e, u64 offset, const void* buf, u64 len)
@@ -2153,8 +2512,7 @@ i64 Fat32WriteInPlace(const Volume* v, const DirEntry* e, u64 offset, const void
     if (v == nullptr || e == nullptr || buf == nullptr)
         return -1;
     Fat32VolumeGuard guard(v);
-    if (v->read_only || !VolumeIsLiveLocked(v) || !EntryMatchesVolumeMount(*v, *e) ||
-        !ValidateGeometry(*v, kScratchBytes))
+    if (v->read_only || !VolumeIsLiveLocked(v) || !EntryMatchesVolumeMount(*v, *e) || !ValidateGeometry(*v))
         return -1;
     internal::Fat32InvalidatePathCache(v);
     if (len == 0)
@@ -2196,85 +2554,17 @@ i64 Fat32WriteInPlace(const Volume* v, const DirEntry* e, u64 offset, const void
     if (e->first_cluster < 2)
         return -1;
 
-    const u64 cluster_bytes = u64(v->sectors_per_cluster) * u64(v->bytes_per_sector);
-    if (v->sectors_per_cluster > kScratchBytes / 512)
-        return -1; // cluster wider than scratch page
-    u8* const scratch = VolumeScratch(v);
-    const auto* src = static_cast<const u8*>(buf);
-
-    // Phase 1: walk to the cluster containing `offset`, bounded by volume
-    // data cluster count so a cyclic FAT chain cannot spin indefinitely.
-    const u32 data_clusters =
-        internal::VolumeDataClusterCount(v->total_sectors, v->data_start_sector, v->sectors_per_cluster);
-    u32 cluster = e->first_cluster;
-    u64 cluster_idx = offset / cluster_bytes;
-    if (data_clusters == 0 || cluster_idx >= data_clusters || cluster < 2 || cluster >= 0x0FFFFFF8u ||
-        u64(cluster - 2u) >= u64(data_clusters))
-        return -1;
-    for (u64 i = 0; i < cluster_idx; ++i)
-    {
-        u32 next = 0;
-        if (ReadFatLink(*v, cluster, &next) != FatLink::Next)
-            return -1; // chain ended early (corrupt) or a link read error
-        if (next < 2 || next >= 0x0FFFFFF8u || u64(next - 2u) >= u64(data_clusters))
-            return -1;
-        cluster = next;
-    }
-
-    u64 written = 0;
-    u64 in_cluster_off = offset - cluster_idx * cluster_bytes;
-    u64 clusters_touched = cluster_idx;
-
-    while (written < len)
-    {
-        if (cluster < 2 || cluster >= 0x0FFFFFF8u || u64(cluster - 2u) >= u64(data_clusters) ||
-            clusters_touched >= data_clusters)
-            return -1;
-        ++clusters_touched;
-        const u64 lba = u64(v->data_start_sector) + u64(cluster - 2) * u64(v->sectors_per_cluster);
-        const u64 remain = len - written;
-        const u64 avail = cluster_bytes - in_cluster_off;
-        const u64 chunk = (remain < avail) ? remain : avail;
-
-        if (in_cluster_off == 0 && chunk == cluster_bytes)
-        {
-            for (u64 i = 0; i < chunk; ++i)
-                scratch[i] = src[written + i];
-            if (VolumeBlockWrite(*v, lba, v->sectors_per_cluster, scratch) != 0)
-                return -1;
-        }
-        else
-        {
-            if (VolumeBlockRead(*v, lba, v->sectors_per_cluster, scratch) != 0)
-                return -1;
-            for (u64 i = 0; i < chunk; ++i)
-                scratch[in_cluster_off + i] = src[written + i];
-            if (VolumeBlockWrite(*v, lba, v->sectors_per_cluster, scratch) != 0)
-                return -1;
-        }
-
-        written += chunk;
-        if (written == len)
-            break;
-        u32 next = 0;
-        if (ReadFatLink(*v, cluster, &next) != FatLink::Next)
-            return -1; // chain ended inside the size, or a link read error
-        cluster = next;
-        in_cluster_off = 0;
-    }
-
-    return static_cast<i64>(written);
+    return OverwriteInFile(*v, *e, offset, static_cast<const u8*>(buf), len) ? static_cast<i64>(len) : -1;
 }
 
 i64 WriteInDir(const Volume* v, u32 dir_cluster, const char* name, u64 offset, const void* buf, u64 len)
 {
     if (v == nullptr || v->read_only || name == nullptr || buf == nullptr)
         return -1;
-    if (!ValidateGeometry(*v, kScratchBytes) || !VolumeBlockGenerationMatches(*v))
+    if (!ValidateGeometry(*v) || !VolumeBlockGenerationMatches(*v))
         return -1;
     if (len == 0)
         return 0;
-    u8* const scratch = VolumeScratch(v);
     DirEntry e_val;
     if (FindInDirByName(*v, dir_cluster, name, &e_val) != DirFind::Found)
         return -1;
@@ -2292,111 +2582,23 @@ i64 WriteInDir(const Volume* v, u32 dir_cluster, const char* name, u64 offset, c
         return AppendInDir(v, dir_cluster, name, buf, len);
     }
 
-    const u64 cluster_bytes = u64(v->sectors_per_cluster) * u64(v->bytes_per_sector);
-    if (v->sectors_per_cluster > kScratchBytes / 512)
-        return -1;
-
     u64 write_end = 0;
     if (!internal::CheckedWriteEnd(offset, len, internal::kFat32MaxFileSize, &write_end))
         return -1;
-    const u64 new_size_u64 = (write_end > old_size) ? write_end : old_size;
-    const u32 new_size = static_cast<u32>(new_size_u64);
     // Growing a chain the mount scan found shared is refused (append rule).
-    if (new_size > old_size && Fat32ChainShared(*v, e->first_cluster))
+    if (write_end > old_size && Fat32ChainShared(*v, e->first_cluster))
         return -1;
-
-    const u32 data_clusters =
-        internal::VolumeDataClusterCount(v->total_sectors, v->data_start_sector, v->sectors_per_cluster);
-    u32 cluster = e->first_cluster;
-    u32 prev = 0;
-    const u64 cluster_idx = offset / cluster_bytes;
-    if (data_clusters == 0 || cluster_idx >= data_clusters || cluster < 2 || cluster >= 0x0FFFFFF8u ||
-        u64(cluster - 2u) >= u64(data_clusters))
-        return -1;
-    for (u64 i = 0; i < cluster_idx; ++i)
-    {
-        prev = cluster;
-        u32 next = 0;
-        if (ReadFatLink(*v, cluster, &next) != FatLink::Next)
-            return -1;
-        if (next < 2 || next >= 0x0FFFFFF8u || u64(next - 2u) >= u64(data_clusters))
-            return -1;
-        cluster = next;
-    }
 
     const auto* src = static_cast<const u8*>(buf);
-    u64 written = 0;
-    u64 in_cluster_off = offset - cluster_idx * cluster_bytes;
-    u64 clusters_touched = cluster_idx;
-
-    while (written < len)
+    const u64 in_file = (len < old_size - offset) ? len : old_size - offset;
+    if (in_file != 0 && !OverwriteInFile(*v, *e, offset, src, in_file))
+        return -1;
+    if (in_file < len)
     {
-        if (cluster < 2 || cluster >= 0x0FFFFFF8u || u64(cluster - 2u) >= u64(data_clusters) ||
-            clusters_touched >= data_clusters)
-            return -1;
-        ++clusters_touched;
-        const u64 lba = u64(v->data_start_sector) + u64(cluster - 2) * u64(v->sectors_per_cluster);
-        const u64 remain = len - written;
-        const u64 avail = cluster_bytes - in_cluster_off;
-        const u64 chunk = (remain < avail) ? remain : avail;
-
-        if (in_cluster_off == 0 && chunk == cluster_bytes)
-        {
-            for (u64 i = 0; i < chunk; ++i)
-                scratch[i] = src[written + i];
-            if (VolumeBlockWrite(*v, lba, v->sectors_per_cluster, scratch) != 0)
-                return -1;
-        }
-        else
-        {
-            if (VolumeBlockRead(*v, lba, v->sectors_per_cluster, scratch) != 0)
-                return -1;
-            for (u64 i = 0; i < chunk; ++i)
-                scratch[in_cluster_off + i] = src[written + i];
-            if (VolumeBlockWrite(*v, lba, v->sectors_per_cluster, scratch) != 0)
-                return -1;
-        }
-
-        written += chunk;
-        in_cluster_off += chunk;
-        if (written == len)
-            break;
-
-        prev = cluster;
-        // Only a real end-of-chain mark is extended: a link read error is
-        // not the tail (linking there would cut the chain behind it).
-        u32 next = 0;
-        const FatLink link = ReadFatLink(*v, cluster, &next);
-        if (link == FatLink::Error)
-            return -1;
-        if (link == FatLink::Next)
-        {
-            cluster = next;
-        }
-        else
-        {
-            const u32 fresh = AllocateFreeCluster(*v);
-            if (fresh == 0)
-                return -1;
-            if (!ZeroCluster(*v, fresh) || !BarrierBeforeLink(*v, prev, fresh))
-            {
-                (void)FreeClusterChain(*v, fresh);
-                return -1;
-            }
-            if (!WriteFatEntry(*v, prev, fresh))
-            {
-                Fat32LeakUnpublished(*v, fresh, "write: link write failed");
-                return -1;
-            }
-            cluster = fresh;
-        }
-        in_cluster_off = 0;
-    }
-
-    if (new_size != old_size)
-    {
-        // I1: new data and links durable before the size store publishes them.
-        if (!Fat32Barrier(*v) || !UpdateEntrySizeInDir(*v, dir_cluster, name, new_size))
+        RecordLoc loc{0, 0, kNoOrphan};
+        const u64 grow = len - in_file;
+        if (!FindEntryLbaInDir(*v, dir_cluster, name, &loc.lba, &loc.off) ||
+            AppendAtLoc(v, loc, src + in_file, grow, kMaxDataClusters) != static_cast<i64>(grow))
             return -1;
         if (dir_cluster == v->root_cluster)
         {
@@ -2404,8 +2606,7 @@ i64 WriteInDir(const Volume* v, u32 dir_cluster, const char* name, u64 offset, c
             WalkRootIntoSnapshot(*vm, vm->root_cluster);
         }
     }
-
-    return static_cast<i64>(written);
+    return static_cast<i64>(len);
 }
 
 i64 Fat32AppendInRoot(const Volume* v, const char* name, const void* buf, u64 len)
@@ -2571,7 +2772,7 @@ bool Fat32EntryAtSlot(const Volume* v, u64 slot_pos, u64 slot_gen, DirEntry* out
     if (v == nullptr || out == nullptr || slot_pos == 0)
         return false;
     Fat32VolumeGuard guard(v);
-    if (!VolumeIsLiveLocked(v) || !ValidateGeometry(*v, kScratchBytes))
+    if (!VolumeIsLiveLocked(v) || !ValidateGeometry(*v))
         return false;
     RecordLoc loc{0, 0, kNoOrphan};
     DirEntry e{};
@@ -2597,7 +2798,7 @@ i64 Fat32ListDirWindowAtSlot(const Volume* v, u32 first_cluster, u64 dir_slot_po
     // Fat32ListDirWindow re-enters the recursive guard): between two holds an
     // rmdir could free the chain and a new file could take its clusters.
     Fat32VolumeGuard guard(v);
-    if (!VolumeIsLiveLocked(v) || !ValidateGeometry(*v, kScratchBytes))
+    if (!VolumeIsLiveLocked(v) || !ValidateGeometry(*v))
         return -1;
     if (dir_slot_pos != 0)
     {
@@ -2621,7 +2822,7 @@ i64 Fat32AppendAtSlot(const Volume* v, u64 slot_pos, u64 slot_gen, const void* b
     if (v == nullptr || buf == nullptr || slot_pos == 0)
         return -1;
     Fat32VolumeGuard guard(v);
-    if (v->read_only || !VolumeIsLiveLocked(v) || !ValidateGeometry(*v, kScratchBytes))
+    if (v->read_only || !VolumeIsLiveLocked(v) || !ValidateGeometry(*v))
         return -1;
     if (len == 0)
         return 0;
@@ -2647,7 +2848,7 @@ i64 Fat32TruncateAtSlot(const Volume* v, u64 slot_pos, u64 slot_gen, u64 new_siz
     if (v == nullptr || slot_pos == 0)
         return -1;
     Fat32VolumeGuard guard(v);
-    if (v->read_only || !VolumeIsLiveLocked(v) || !ValidateGeometry(*v, kScratchBytes))
+    if (v->read_only || !VolumeIsLiveLocked(v) || !ValidateGeometry(*v))
         return -1;
     RecordLoc loc{0, 0, kNoOrphan};
     if (!Fat32TrackResolve(*v, slot_pos, slot_gen, &loc) || Fat32ReservedSlotRefused(*v, loc))
@@ -2675,7 +2876,7 @@ i64 Fat32WriteAtSlot(const Volume* v, u64 slot_pos, u64 slot_gen, u64 offset, co
     // One hold for the whole sequence: every nested *AtSlot call below
     // re-enters the recursive guard, so no truncate can interleave.
     Fat32VolumeGuard guard(v);
-    if (v->read_only || !VolumeIsLiveLocked(v) || !ValidateGeometry(*v, kScratchBytes))
+    if (v->read_only || !VolumeIsLiveLocked(v) || !ValidateGeometry(*v))
         return -1;
     DirEntry live{};
     if (!Fat32EntryAtSlot(v, slot_pos, slot_gen, &live) || (live.attributes & kAttrDirectory) != 0)
@@ -2790,7 +2991,7 @@ i64 Fat32Trim(const Volume* v)
         return -1;
 
     Fat32VolumeGuard guard(v);
-    if (v->read_only || !VolumeIsLiveLocked(v) || !ValidateGeometry(*v, kScratchBytes))
+    if (v->read_only || !VolumeIsLiveLocked(v) || !ValidateGeometry(*v))
         return -1;
     if (!drivers::storage::BlockDeviceSupportsDiscard(v->block_handle))
         return 0;

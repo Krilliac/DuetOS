@@ -45,6 +45,7 @@ REBIND_OK = {
     "kernel/drivers/video/framebuffer.h",
     "kernel/drivers/gpu/modeset.cpp",
     "kernel/drivers/gpu/gpu.cpp",  # drivers/gpu restart: same geometry, new backing
+    "kernel/drivers/gpu/svga2.cpp",  # the coordinator's SVGA II backend, and bring-up at the same geometry
 }
 SET_MODE_OK = {
     "kernel/drivers/gpu/modeset.cpp",

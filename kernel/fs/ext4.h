@@ -105,9 +105,10 @@ inline constexpr u8 kFileTypeSymlink = 7;
 struct Volume
 {
     u32 block_handle;
-    u32 block_size; // 1024 << s_log_block_size
-    u16 inode_size; // s_inode_size; 128 for ext2, 256 for ext3/4
-    u16 desc_size;  // 32 for classic GDT; 64..1024 when INCOMPAT_64BIT is set
+    u32 block_generation; // BlockDeviceGeneration at probe; every transfer checks it
+    u32 block_size;       // 1024 << s_log_block_size
+    u16 inode_size;       // s_inode_size; 128 for ext2, 256 for ext3/4
+    u16 desc_size;        // 32 for classic GDT; 64..1024 when INCOMPAT_64BIT is set
     u64 inode_count;
     u64 block_count;
     u32 blocks_per_group;

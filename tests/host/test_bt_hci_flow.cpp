@@ -493,6 +493,26 @@ void TestAclAllOrNothingAndFailures()
     EXPECT_FALSE(w.flow.HandleEvent(lying, sizeof(lying)));
 }
 
+// One link that never drains must leave room for every other link to send a PDU
+// as long as the largest one pairing needs (69 bytes, three 27-byte fragments).
+void TestAclQueueIsShared()
+{
+    AclWorld& w = *NewAclWorld();
+    LeBufferSize(w, 0u, 27u, 1u);
+    const std::vector<u8> pdu = Pattern(69u, 1u);
+    u32 accepted = 0u;
+    while (accepted < 100u && w.flow.Send(0x0001u, pdu.data(), 27u))
+        ++accepted;
+    EXPECT_TRUE(accepted >= 4u);
+    EXPECT_TRUE(w.flow.QueuedFragments() < kLeAclTxQueueDepth);
+    for (u16 h = 2u; h <= kLeAclMaxLinks; ++h)
+        EXPECT_TRUE(w.flow.Send(h, pdu.data(), 69u));
+    EXPECT_FALSE(w.flow.Send(0x0001u, pdu.data(), 27u));
+    // Once the stuck link is gone its share is free again.
+    w.flow.OnDisconnect(0x0001u);
+    EXPECT_TRUE(w.flow.Send(0x0002u, pdu.data(), 69u));
+}
+
 } // namespace
 
 int main()
@@ -504,5 +524,6 @@ int main()
     TestAclSharedBuffers();
     TestAclCompletionsAndDisconnect();
     TestAclAllOrNothingAndFailures();
+    TestAclQueueIsShared();
     return duetos_host_test::finish_main("bt_hci_flow");
 }

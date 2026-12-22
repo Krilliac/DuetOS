@@ -215,7 +215,7 @@ class TimerSignalfdReceiptProductionTests(unittest.TestCase):
             self,
             body,
             "SpinLockAcquire(g_async_lock)",
-            "old_spec.it_value_sec",
+            "old_spec = TimerfdTimeLeftLocked(t",
             "t.next_expiry_tick =",
             "SpinLockRelease(g_async_lock",
             "CopyToUser",

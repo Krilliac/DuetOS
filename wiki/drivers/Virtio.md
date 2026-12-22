@@ -6,7 +6,7 @@
 > in the MSI-X IRQ tail with self-healing chunk-wakeup sweeps and
 > automatic polling fallback
 >
-> **Maturity:** v1 — fabric + 7 device classes wired; MSI-X IRQ routing
+> **Maturity:** v1 — fabric + 9 device classes dispatched (gpu handled in `drivers/gpu`); MSI-X IRQ routing
 > with graceful polling fallback across blk/net/rng/console/input/balloon
 
 ## Overview
@@ -27,7 +27,7 @@ VirtioInit() — walks the discovered list, dispatches by class
         +-------+---------+---------+----------+----------+--------+
         v       v         v         v          v          v        v
   net    blk   console   balloon   rng   input    gpu    scsi/socket
-                                                (drivers/gpu/virtio_gpu)  (logged, no probe yet)
+                                                (drivers/gpu/virtio_gpu)
 ```
 
 The fabric does not own driver state — each `virtio_<class>.cpp` keeps
@@ -43,12 +43,12 @@ Firecracker, and a growing list of bare-metal VMMs. It gives DuetOS:
 - A consistent NIC path that doesn't need e1000 emulation
 - A console with a guaranteed shape across hypervisors
 - An entropy source on hosts that don't expose `RDRAND` to the guest
-- An RNG-backed display surface (virtio-gpu) that doesn't need a real GPU
+- A display surface (virtio-gpu) that doesn't need a real GPU
 
-That makes virtio the **default** driver path in QEMU smoke tests; see
-[QEMU Smoke](../tooling/QEMU-Smoke.md). Real hardware drivers
-(NVMe, e1000, iwlwifi, …) are wired for the bare-metal path, but the
-QEMU CI path runs through virtio.
+`tools/qemu/run.sh` boots with NVMe, AHCI, xHCI, e1000e and Intel HDA,
+and adds `virtio-rng`, `virtio-balloon` and a `virtio-blk` scratch disk
+so the virtio code is exercised; see
+[QEMU Smoke](../tooling/QEMU-Smoke.md).
 
 ## Transport: PCI + Queue Layout
 
@@ -67,8 +67,8 @@ config, notify, ISR, device-specific) and exposes:
   for blk, target page count for balloon, …)
 
 The split ring layout (`virtio_queue.cpp`) lays out descriptor / avail /
-used rings, computes notify offsets, and exposes `QueueSubmit()` /
-`QueueDrain()` helpers each device class reuses.
+used rings, computes notify offsets, and exposes `VirtioQueuePublish()` /
+`VirtioQueueTryPop()` helpers each device class reuses.
 
 `VirtioQueueTryPop` treats the used ring as untrusted (S13): it faults the
 queue (`VirtioQueue::faulted`, cleared by `VirtioQueueReprogram`) when
@@ -80,7 +80,7 @@ RX, vsock events) also cap one call at `queue_size` pops. See
 Design-Decisions "virtio: hostile used rings fault the queue".
 
 **DMA isolation (DP-20).** `VirtioPciProbe` gives every virtio function
-except virtio-gpu (still on the legacy display identity) its own IOMMU DMA
+except virtio-gpu (which has no DMA identity yet) its own IOMMU DMA
 identity (`mm::DmaDeviceAttach`, tagged with the class) before Bus Master
 Enable is set; the split rings and each class's buffers (blk bounce, net RX/TX,
 console, input event, rng, balloon PFN, vsock, scsi) are allocated against
@@ -180,10 +180,13 @@ fails activation (virtio-net MAC / status).
   (`VirtioBindQueuesMsix` → `pci::PciMsixBindSimple` +
   `VirtioQueueMsixVectorSet`, both before `DRIVER_OK`); the handler
   drains the used ring (`DrainCompletedSlots`), marks slots done and
-  wakes waiters parked on a `WaitQueue`. `WaitForSlot` also sweeps the
-  used ring under `vq_lock` on chunk wakeup (`EvaluateChunkWake`),
-  making IRQ mode self-healing against missed or coalesced MSI-X edges
-  under multi-vCPU KVM load. If MSI-X is unavailable the driver falls
+  wakes only the owner of each finished slot, on that slot's own
+  `WaitQueue`. The wait is sequence-checked, so a completion between the
+  last check and the sleep is not lost. After a wait that timed out,
+  `WaitForSlot` sweeps the used ring under `vq_lock` (`EvaluateChunkWake`)
+  and reads the device-present register, making IRQ mode self-healing
+  against missed MSI-X edges; completions found that way are counted
+  (`lsblk`, `MISSED COMPLETION IRQS`). A normal completion does no MMIO. If MSI-X is unavailable the driver falls
   back to the fully-serialised polling path.
 - **Concurrency**: up to 10 requests genuinely in flight under IRQ
   completion. An IRQ-safe spinlock (`vq_lock`) guards slot
@@ -219,9 +222,12 @@ fails activation (virtio-net MAC / status).
 - **Boot self-test**: `VirtioBlkSelfTest` (after `GptSelfTest`)
   spawns 3 worker lanes doing interleaved patterned write/read
   rounds against `vblk0`, verifies contents and that completions
-  flowed through the ISR. Write-mode only on a disk with no
-  partition signature; emits
-  `[virtio-blk-selftest] PASS (irq-completion, N requests)`.
+  flowed through the ISR. It writes only to a disk that carries the scratch
+  marker in sector 0 (`tools/qemu/make-scratch-disk.sh` makes one,
+  `VirtioBlkSelfTestMayWrite` checks it) and only reads from any other.
+  Emits `[virtio-blk-selftest] PASS (irq-completion, N requests, read-write)`
+  or `... read-only)`; `profile-boot-smoke.sh bringup` requires the read-write
+  form on a build with boot self-tests, because `run.sh` attaches a marked disk.
 
 Config-change interrupts are consumed when the queue MSI-X bind succeeds:
 MSI-X entry 1 routes to `VirtioBlkConfigIrqHandler`, which re-reads
@@ -234,20 +240,31 @@ still miss a runtime resize — revisit if a hot-resize workload appears.
 [`virtio_net.cpp`](../../kernel/drivers/virtio/virtio_net.cpp). PCI class
 1 (Network).
 
-- **Queues**: `receiveq` + `transmitq` (multi-queue support negotiated
-  but only the queue 0/1 pair driven in v0).
+- **Queues**: `receiveq` + `transmitq`, one RX/TX queue pair; MQ is not
+  negotiated.
 - **Descriptor chains**:
-  - TX: 2 descriptors per packet — 12-byte virtio-net header + frame body.
+  - TX: 1 descriptor per frame, in a 2 KiB slot that holds the 12-byte
+    virtio-net header and the frame. 32 slots. `SendFrame` takes finished
+    slots back, queues the frame and returns; it never waits for the host. A
+    host that is slow to finish only fills the ring: then the frame is refused
+    and the link stays up. A completion for a slot that is not in flight
+    faults the device; a vanished device is marked offline.
   - RX: 1 descriptor per slot, 2 KiB buffer (12-byte virtio-net header +
     up to 2036 bytes of Ethernet frame). 32 slots pre-posted at probe.
-- **Features negotiated**: `MAC` (use device-cfg MAC), `STATUS` (read
-  link state), `MQ` (advertised; v0 still uses one queue pair).
+  - After a forged completion on either ring the device is faulted and marked
+    offline: nothing is sent or received until the driver is restarted.
+  - The header is 12 bytes because `VIRTIO_F_VERSION_1` is always
+    negotiated: `num_buffers` is then present even without `MRG_RXBUF`.
+    Sent frames carry 0. Received frames must carry 0 or 1: the
+    specification asks for 1, QEMU before 10.0 does not write the field.
+- **Features negotiated**: `VERSION_1`, `MAC` (use device-cfg MAC) and
+  `STATUS` (read link state, once a second).
 - **TX**: live via `VirtioNetTransmit` + the kernel net stack's owned
   interface binding (`NetStackBindInterfaceOwned`). **RX**: live —
   `VirtioNetRestart` binds MSI-X entry 0 for `receiveq` when available
-  so the `virtio-net-rx-poll` worker wakes immediately on `rx_wait`
-  upon packet arrival (with a 1-tick timeout / polling fallback when
-  MSI-X is `Unsupported`), validates each completion via
+  so the `virtio-net-rx-poll` worker wakes on packet arrival and sleeps
+  otherwise ([idle sleep](#idle-sleep-of-the-interrupt-driven-tasks)),
+  validates each completion via
   `InspectRxCompletion`, and injects the Ethernet payload into the
   stack via `NetStackInjectRx`.
 - **Restart-safe lifecycle**: `VirtioNetProbe` stages and fingerprints
@@ -256,8 +273,8 @@ still miss a runtime resize — revisit if a hot-resize workload appears.
   closes admission, joins the worker, unbinds the stack receipt, resets
   the device, verifies BME off, and frees DMA pages. S3 resume
   (`VirtioNetSuspendResume`) re-routes the RX queue's MSI-X entry before
-  `DRIVER_OK`, since the reset dropped it; a refused route leaves RX on the
-  worker's timed poll.
+  `DRIVER_OK`, since the reset dropped it; a refused route is noticed
+  by the worker's safety timeout, which then polls every tick.
 
 GAP: checksum / TSO / GSO offload negotiation; multi-queue queue-pair
 selection.
@@ -339,8 +356,10 @@ PCI class 5 (Balloon).
 - **Sink**: `core::RandomMix` — every batch is hashed into the kernel
   DRBG key and credited ([`kernel/util/random.h`](../../kernel/util/random.h));
   the first 64-byte pull seeds the pool (`RandomIsSeeded`) on a CPU
-  without RDRAND. That pull happens in `BootBringupDevices`, after the
-  boot-time auth/rbac seals were already refused; boot registers a
+  without RDRAND when the early TSC-jitter run was refused (a credited run
+  has seeded it before `AuthInit`). That pull happens in
+  `BootBringupDevices`, after such a boot's auth/rbac seals were already
+  refused; boot registers a
   deferred-seal handler (`PersistenceSetDeferredSealHandler`) and both
   `VirtioInit` call sites (`BootBringupDevices` and the `drivers/virtio`
   fault-domain restart callback in `kernel/drivers/virtio/virtio.cpp`)
@@ -356,6 +375,33 @@ This is the only virtio device that's "live" in the sense that it
 matters even when no other device of its class is in use — the
 entropy contribution is non-trivial on hosts that don't expose
 RDRAND to the guest.
+
+### Idle sleep of the interrupt-driven tasks
+
+The virtio-net, virtio-input and virtio-console workers and the xHCI poll
+task share one sleep gate,
+[`irq_poll_gate.h`](../../kernel/drivers/irq_poll_gate.h). The interrupt
+handler bumps a sequence and wakes; the task samples the sequence, drains
+its ring and blocks only if the sequence has not moved, so an event that
+lands between the drain and the sleep is never slept on. The sleep has a 1 s
+safety timeout ([`irq_poll_policy.h`](../../kernel/drivers/irq_poll_policy.h)):
+
+- Work found by the timeout, with no interrupt counted, is a **lost
+  interrupt**. The task logs `interrupt lost - polling every tick` and goes
+  back to a 1-tick poll for that device.
+- After 16 passes in a row that an interrupt did announce, it logs
+  `interrupts work again` and returns to the long sleep.
+- Without MSI-X the task polls every tick, as before.
+
+The console worker also drains the klog mirror. A klog producer may hold any
+lock and must not wake a task, so a timer callback (`KlogMirrorDoorbell`,
+every 2 ticks) wakes the worker when lines are queued.
+
+`tools/test/idle-wakes-smoke.sh` boots with all four devices and fails when a
+task wakes more than 15 times in a 5 s heartbeat (it was about 500). The
+console worker is allowed 40: it wakes about 20 times to mirror the lines the
+heartbeat itself logs.
+`tests/host/test_irq_poll_gate.cpp` covers the policy and the lost-wake window.
 
 ### virtio-input — Keyboard + Pointer
 
@@ -386,8 +432,8 @@ PCI class 18 (Input).
   bind into isolated `InputState` slots with per-slot MSI-X IRQ handler
   thunks (`kInputSlotIrqHandlers`) and per-device `EV_ABS` / `EV_REL`
   accumulators. Each slot's generation-scoped `virtio-input-evt-poll`
-  task sleeps on its `poll_wait` queue woken by the MSI-X ISR (or 1-tick
-  polling fallback when MSI-X is absent). `VirtioInputSetLeds` fans LED
+  task sleeps until the MSI-X ISR signals its `poll_gate`
+  ([idle sleep](#idle-sleep-of-the-interrupt-driven-tasks)). `VirtioInputSetLeds` fans LED
   updates out to every attached slot with an active `statusq`.
 - **Boot sentinel**: each device's `ID_NAME` config string is read
   and logged (`attached (keyboard/pointer, eventq+statusq) name="…"`),
@@ -448,7 +494,7 @@ Every device class follows the same dance, factored into the fabric:
 4. The probe registers with the relevant kernel subsystem (block layer,
    network stack, console mirror, entropy pool).
 5. The probe records itself in the virtio fabric's `GetStats()` table
-   so the boot inventory line and the shell `virtio` command can list it.
+   for the boot inventory line.
 
 A probe failure rolls back its own allocations and logs a one-line
 explanation; it does not panic. The fabric keeps probing the next
@@ -524,7 +570,6 @@ gate (`kCapFsRead` on `read()` against a virtio-blk-backed file,
   the network stack
 - [Graphics Drivers](Graphics-Drivers.md) — virtio-gpu (lives in the GPU
   tree, not the virtio tree)
-- [QEMU Smoke](../tooling/QEMU-Smoke.md) — virtio is the default driver
-  path under QEMU
+- [QEMU Smoke](../tooling/QEMU-Smoke.md) — how the QEMU boot is set up
 - [Memory Management](../kernel/Memory-Management.md) — DMA-coherent
   allocator that backs virtio descriptors

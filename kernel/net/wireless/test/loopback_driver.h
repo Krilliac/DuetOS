@@ -47,6 +47,7 @@ struct LoopbackDriver
     u8 sta_group_key[32];
     u32 sta_group_key_len;
     u8 sta_group_index;
+    u8 sta_group_rsc[8];
 
     // Counters for the test harness.
     u32 scan_calls;
@@ -61,6 +62,7 @@ struct LoopbackDriver
     WNetifCtx* netif; // null until LoopbackDriverBindNetif
     FakeGwConfig gw;  // the software gateway/ISP behind the AP
     u64 ap_tx_pn;     // AP → STA packet number (for replies)
+    u64 ap_group_pn;  // same for the GTK (group-addressed replies)
 
     // AP→STA reply ring (TX-then-poll model, avoids deep recursion).
     static constexpr u32 kRxQueueDepth = 8;

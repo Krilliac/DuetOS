@@ -40,6 +40,7 @@
 #include "drivers/video/blend_math.h"
 #include "drivers/video/contrast.h"
 #include "drivers/video/menu.h"
+#include "drivers/video/ui_cadence.h"
 #include "drivers/video/window_refit.h"
 #include "subsystems/win32/window_syscall.h"
 
@@ -70,11 +71,10 @@ u32 g_set_mode_calls = 0;
 std::string g_last_toast;
 bool g_last_toast_is_warning = false;
 u32 g_last_toast_ttl = 0;
-u32 g_toast_passes_left = 0; // a toast lives for this many compose passes (NotifyRedraw)
+u64 g_toast_expire_tick = 0; // a toast lives until this tick (notify.cpp expire_tick)
 u32 g_condvar_signals = 0;
 u32 g_desktop_composes = 0;
 u32 g_login_repaints = 0;
-u32 g_sleeps_left = 0;
 u32 g_double_click_ticks = 50; // 500 ms, the kernel's default
 bool g_login_gate_up = false;
 // A mode switch keeps the video memory: until something paints, the new
@@ -124,15 +124,9 @@ void CondvarSignal(Condvar*)
 {
     ++g_condvar_signals;
 }
-// The ticker tasks never return; the fixture lets one pass run and stops
-// the task at its next sleep.
-void SchedSleepTicks(u64)
+u64 SchedNowTicks()
 {
-    if (g_sleeps_left == 0)
-    {
-        throw StopTask{};
-    }
-    --g_sleeps_left;
+    return g_now_ticks; // the same counter as arch::TimerTicks
 }
 } // namespace duetos::sched
 
@@ -247,7 +241,7 @@ void FramebufferFillRect(u32, u32, u32 w, u32, u32 rgb)
         g_action_paint.bar_rgb = rgb;
     }
 }
-inline constexpr u32 kNotifyDefaultTtlTicks = 3; // compose passes, as in notify.h
+inline constexpr u32 kNotifyDefaultTtlTicks = 3; // seconds, as in notify.h
 enum class NotifyKind : u8
 {
     Info = 0,
@@ -260,7 +254,7 @@ void NotifyShowKindFor(const char* text, NotifyKind kind, u32 ttl_ticks)
     g_last_toast = text;
     g_last_toast_is_warning = kind == NotifyKind::Warning;
     g_last_toast_ttl = ttl_ticks;
-    g_toast_passes_left = ttl_ticks;
+    g_toast_expire_tick = g_now_ticks + static_cast<u64>(ttl_ticks) * arch::kTickFrequencyHz;
 }
 void NotifyShow(const char* text)
 {
@@ -455,10 +449,6 @@ void DesktopCompose(u32, void*)
 {
     ++g_desktop_composes;
     g_old_frame_on_screen = false;
-    if (g_toast_passes_left > 0u)
-    {
-        --g_toast_passes_left;
-    }
 }
 const Theme& ThemeCurrent()
 {
@@ -495,18 +485,36 @@ void TaskbarStartBounds(u32* x, u32* y, u32* w, u32* h)
     *h = 40;
 }
 void AeroStartMenuToggle(u32) {}
-void WindowTimerTick() {}
-bool WindowAnimateStepAll()
+// The win-timer task's other work (test_win_timer_loop.cpp runs the real
+// schedule): nothing else is armed here.
+bool ThemeMotionRequested()
 {
     return false;
 }
-u8 QuakeShellAnimProgress()
-{
-    return 0;
-}
-bool QuakeShellIsTargetOpen()
+bool WallpaperTick()
 {
     return false;
+}
+bool DesktopOwnsScreen()
+{
+    return !g_login_gate_up;
+}
+bool WindowCadenceStep(u64, bool)
+{
+    return false;
+}
+u64 WindowCadenceNextDue(u64, bool)
+{
+    return kUiNoDeadline;
+}
+u64 WindowCadenceSequence()
+{
+    return 1;
+}
+// The task never returns; the fixture lets one pass run and stops it here.
+void WindowCadenceWait(u64, u64)
+{
+    throw StopTask{};
 }
 
 // The opener's side of MenuOpen: one root panel with this context. Layout
@@ -976,7 +984,7 @@ void ResetAll()
     g_set_mode_fails = false;
     g_set_mode_calls = 0;
     g_last_toast.clear();
-    g_toast_passes_left = 0;
+    g_toast_expire_tick = 0;
     g_desktop_composes = 0;
     g_login_repaints = 0;
     g_double_click_ticks = 50;
@@ -1025,10 +1033,9 @@ bool UiTickerPass()
     return st::SettingsDisplayRevertTick();
 }
 
-// One pass of the win-timer task (20 Hz, compositor lock only, no disk).
+// One pass of the win-timer task (compositor lock only, no disk).
 void WinTimerPass()
 {
-    g_sleeps_left = 1;
     try
     {
         core::WinTimerTickerTask(nullptr);
@@ -1582,7 +1589,7 @@ void TestTheCountdownAsksForItsFrames()
     }
     EXPECT_TRUE(st::TrialPending());
     EXPECT_TRUE(g_last_toast.find("Press K") != std::string::npos);
-    EXPECT_TRUE(g_toast_passes_left > 0u);
+    EXPECT_TRUE(g_toast_expire_tick > g_now_ticks);
 
     // A click guard that ends inside a second gets a frame of its own: the
     // line changes there.

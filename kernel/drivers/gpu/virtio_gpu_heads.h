@@ -78,7 +78,7 @@ constexpr u32 VirtioHeadsDiff(u32 prev_mask, u32 cur_mask, u32 num_heads, Virtio
 /// bring-up or a reset).
 void VirtioGpuHeadsRequestResync();
 
-/// ui-ticker, under CompositorLock: drain a resync request or a host
+/// ui-ticker's 1 Hz pass, under CompositorLock: drain a resync request or a host
 /// VIRTIO_GPU_EVENT_DISPLAY, register connectors for newly advertised
 /// scanouts, push connect / disconnect events into the topology, bind or
 /// detach mirror heads, and print

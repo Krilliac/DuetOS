@@ -696,7 +696,8 @@ $(BIN)/fuzz_uefi_elf: fuzz_uefi_elf.cpp | $(BIN)
 $(BIN)/fuzz_mdns: fuzz_mdns.cpp $(NET)/mdns.cpp | $(BIN)
 	$(CXX) $(CXXFLAGS) $^ -o $@
 
-$(BIN)/fuzz_http: fuzz_http.cpp $(NET)/http.cpp $(NET)/http_pool.cpp | $(BIN)
+$(BIN)/fuzz_http: fuzz_http.cpp $(NET)/http.cpp $(NET)/http_pool.cpp $(NET)/http_content.cpp \
+		$(UTIL)/deflate.cpp $(UTIL)/adler32.cpp $(UTIL)/crc32.cpp | $(BIN)
 	$(CXX) $(CXXFLAGS) $^ -o $@
 
 $(BIN)/fuzz_quic: fuzz_quic.cpp $(NET)/quic.cpp $(CRYPTO_SRCS) \

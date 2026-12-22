@@ -236,7 +236,6 @@ constexpr u8 kAtaCmdDataSetManagement = 0x06;
 constexpr u8 kAtaDsmFeatureTrim = 0x01;
 constexpr u16 kAtaDsmRangeBytes = 8;
 constexpr u32 kAtaDsmSectorBytes = 512u;
-constexpr u32 kMaxSectorsPerXfer = 8u;
 constexpr u32 kPrdtIocBit = 1u << 31;
 constexpr u64 kCmdListOffset = 0;
 constexpr u64 kFisOffset = 1024;
@@ -334,6 +333,8 @@ struct CachedCtrl
     bool active;
     mm::DmaDevice* dma;
     bool panic_bounce_mapped;
+    bool dma_cut;
+    u32 silent_ports;
 };
 
 Port g_ports[kMaxPorts];
@@ -444,13 +445,18 @@ bool AhciDmaReachable(const Port&, mm::PhysAddr, u64)
     return true;
 }
 void SpinUpPortIfNeeded(volatile u8*, u32) {}
+void SpinUpOfflinePort(volatile u8*) {}
 const char* SignatureName(u32)
 {
     return "other";
 }
-bool PortStart(volatile u8*)
+bool StartSataPort(const Port&)
 {
     return true;
+}
+bool SignatureWorthWaiting(u32, u32, u32, u32 sig)
+{
+    return AhciSigIsSata(sig);
 }
 bool IdentifyDevice(Port& p)
 {
@@ -466,6 +472,16 @@ void NamePort(Port& p, u32 idx)
     p.name[2] = '\0';
 }
 void EnableMmioAndBusMaster(pci::DeviceAddress) {}
+// No engine is stuck here: test_storage_ahci_stuck_engine covers the reset.
+bool HbaDmaCut(u32 ctrl_idx)
+{
+    return g_ctrls[ctrl_idx].dma_cut;
+}
+bool ResetHba(CachedCtrl&)
+{
+    return false;
+}
+void RecoverCutHba(u32) {}
 bool AhciDmaAttach(CachedCtrl& cc, pci::DeviceAddress)
 {
     cc.dma = g_fake_dma_dev;

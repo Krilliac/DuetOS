@@ -144,6 +144,11 @@ through `crypto/hmac_parts.h` (header-only HMAC over a gather list) rather than
 copying into a bounded scratch array. `Pbkdf2HmacSha1/256` and
 `HkdfSha256Extract` return `bool` (false = invalid arguments, output untouched).
 
+PBKDF2 hashes the inner and outer HMAC key pads once per call and copies those
+two hash states for every iteration: two compressions each instead of four, so
+a WPA2 PMK takes 16,386 instead of 32,768
+(`tests/host/test_pbkdf2_midstates.cpp` counts them).
+
 ## Threading and Locking
 
 - All primitives are **stateless** at the call surface. The state lives
@@ -169,6 +174,30 @@ Exception: the AES in `kernel/net/wireless/eapol.cpp` and in userland
 `bcrypt.c` is table-based on secret keys; see the
 [Roadmap](../reference/Roadmap.md) bullet "Table-based AES on secret
 keys".
+
+GHASH ([`crypto/ghash.h`](../../kernel/crypto/ghash.h)) keeps the intermediates of
+a block multiplication in the `Ghash` object, so destroying the object wipes them
+with the key state. Copies in registers, compiler spills (many under `-O0` with
+UBSan) and helper frames are not wiped. `tests/host/test_ghash_wipe.cpp` checks
+the named storage only.
+
+## Integer Sanitizer
+
+The `x86_64-debug-san` preset builds these sources with `-fsanitize=integer`, and
+CI accepts no report. A function that wraps or shifts bits out by design carries
+`DUETOS_NO_SANITIZE_WRAP` or `_UWRAP` (`util/compiler.h`). Neither mark covers
+implicit conversions: a byte counter that wraps is written with an explicit cast,
+`ctr = static_cast<u8>(ctr + 1u)`, not `++ctr`.
+
+`tests/host/test_ubsan_integer_kat.cpp` builds the same way (clang) and fails on
+any report. It runs the self-tests of `kernel/crypto`, of the KDF, hash and AEAD
+files in `kernel/security`, of `net/ec`, `net/x509_verify`, TLS 1.2 and 1.3,
+CCMP, GCMP, DRSH SPAKE2+ and the TPM disk unlock, then long messages, the
+Bluetooth P-256 code and OCSP. It does not run every self-test of the protocol
+code around these primitives (for example `net/tls_socket`, `net/wireguard`,
+`net/smb2`, `net/wireless/{eapol,fourway,wnetif}` and `security/auth`), so a
+missing mark in those shows only in the sanitizer boot. A report also needs an
+input that reaches the line. A new crypto file goes into the test's source list.
 
 ## Capability Gates
 

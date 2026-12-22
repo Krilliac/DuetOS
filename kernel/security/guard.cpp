@@ -29,6 +29,7 @@
 #include "security/guard_boot_policy.h"
 #include "security/guard_exploit_load.h"
 #include "security/guard_image_digest.h"
+#include "security/guard_pe_imports.h"
 
 #include "arch/x86_64/cpu.h"
 #include "security/event_ring.h"
@@ -43,6 +44,7 @@
 #include "time/tick.h"
 #include "crypto/sha256.h"
 #include "log/klog.h"
+#include "mm/kheap.h"
 #include "sync/adaptive_mutex.h"
 #include "sync/spinlock.h"
 #include "util/string.h"
@@ -225,7 +227,22 @@ constexpr const char* kSuspiciousApis[] = {
     "CreateRemoteThread", "NtCreateThreadEx", "ZwCreateThreadEx", "WriteProcessMemory", "ReadProcessMemory",
     "VirtualAllocEx",     "VirtualProtectEx", "SetWindowsHookEx", "SetThreadContext",   "QueueUserAPC",
 };
+constexpr bool IsApi(const char* have, const char* want)
+{
+    while (*have != '\0' && *have == *want)
+    {
+        ++have;
+        ++want;
+    }
+    return *have == *want;
+}
+// Indexes of the pair that is refused, not only warned about.
+constexpr u32 kApiCreateRemoteThread = 0;
+constexpr u32 kApiWriteProcessMemory = 3;
 constexpr u32 kSuspiciousApiCount = sizeof(kSuspiciousApis) / sizeof(kSuspiciousApis[0]);
+static_assert(kSuspiciousApiCount <= 32, "one bit each in PeImportSummary::api_mask");
+static_assert(IsApi(kSuspiciousApis[kApiCreateRemoteThread], "CreateRemoteThread"));
+static_assert(IsApi(kSuspiciousApis[kApiWriteProcessMemory], "WriteProcessMemory"));
 
 // ---------------------------------------------------------------
 // String + hash helpers (no libc in kernel).
@@ -365,8 +382,13 @@ Verdict CheckHashDeny(const ImageDescriptor& desc, Report& r)
 // - If BOTH CreateRemoteThread and WriteProcessMemory appear ==> Deny
 //   (the classic CreateRemoteThread-based process injection combo).
 // - Else if >= 2 of the suspicious-API list appear ==> Warn.
-// - Else if zero imports AND the PE-header magic is present ==> Warn
+// - Else if the import directory cannot be read or is empty ==> Warn
 //   (likely packed / self-contained loader — worth a prompt).
+//
+// "Appear" is a text search of the bytes in memory, which also finds names a
+// program hands to GetProcAddress, plus the import tables of a streamed image.
+// GAP: a streamed image's names outside its import tables are not seen -
+// revisit if the guard ever scans the whole file while it is hashed.
 Verdict CheckPeImports(const ImageDescriptor& desc, Report& r)
 {
     if (desc.kind != ImageKind::WindowsPE)
@@ -379,9 +401,26 @@ Verdict CheckPeImports(const ImageDescriptor& desc, Report& r)
     if (desc.bytes[0] != 'M' || desc.bytes[1] != 'Z')
         return Verdict::Allow;
 
-    const bool has_crt = BytesContain(desc.bytes, desc.size, "CreateRemoteThread");
-    const bool has_wpm = BytesContain(desc.bytes, desc.size, "WriteProcessMemory");
-    if (has_crt && has_wpm)
+    PeImportSummary imports{};
+    if (desc.pe_imports != nullptr)
+    {
+        imports = *desc.pe_imports;
+    }
+    else
+    {
+        // Whole image: the text search below covers the names, count only.
+        const PeImportSource whole{desc.bytes, desc.size, desc.size, nullptr, nullptr, nullptr, 0};
+        imports = PeSummarizeImports(whole, nullptr, 0);
+    }
+
+    u32 seen = imports.api_mask;
+    for (u32 i = 0; i < kSuspiciousApiCount; ++i)
+    {
+        if (BytesContain(desc.bytes, desc.size, kSuspiciousApis[i]))
+            seen |= 1u << i;
+    }
+    constexpr u32 kPair = (1u << kApiCreateRemoteThread) | (1u << kApiWriteProcessMemory);
+    if ((seen & kPair) == kPair)
     {
         AppendFinding(r, kFindingPeInjection, "CreateRemoteThread + WriteProcessMemory");
         return Verdict::Deny;
@@ -390,7 +429,7 @@ Verdict CheckPeImports(const ImageDescriptor& desc, Report& r)
     u32 hits = 0;
     for (u32 i = 0; i < kSuspiciousApiCount; ++i)
     {
-        if (BytesContain(desc.bytes, desc.size, kSuspiciousApis[i]))
+        if ((seen & (1u << i)) != 0)
             ++hits;
     }
     if (hits >= 2)
@@ -399,13 +438,19 @@ Verdict CheckPeImports(const ImageDescriptor& desc, Report& r)
         return Verdict::Warn;
     }
 
-    // No-imports heuristic: if the PE import-dir table is blank
-    // (the ASCII byte "api-ms-" / ".dll" stringprint is absent)
-    // the image is either a loader / packer or a stripped binary.
-    const bool has_dll_literal = BytesContain(desc.bytes, desc.size, ".dll");
-    if (!has_dll_literal)
+    // Import data the walk cannot follow is not evidence of anything
+    // harmless: never Allow on it.
+    if (!imports.readable)
     {
-        AppendFinding(r, kFindingPeNoImports, "no .dll references in image");
+        AppendFinding(r, kFindingPeNoImports, "import directory unreadable");
+        return Verdict::Warn;
+    }
+    // No imports: a loader / packer or a stripped binary. A DLL without
+    // imports is ordinary (resources, leaf code), so one that names a DLL
+    // somewhere, usually itself in its export directory, passes.
+    if (imports.descriptor_count == 0 && !(imports.is_dll && BytesContain(desc.bytes, desc.size, ".dll")))
+    {
+        AppendFinding(r, kFindingPeNoImports, "empty import directory");
         return Verdict::Warn;
     }
     return Verdict::Allow;
@@ -539,6 +584,13 @@ const char* FindingName(u32 code)
     }
 }
 
+// The name is the program's own file name (or null): it must not end its log
+// line or forge another one.
+void WriteImageName(const ImageDescriptor& desc)
+{
+    arch::SerialWriteUntrusted(desc.name != nullptr ? desc.name : "<unnamed>");
+}
+
 void LogReport(const ImageDescriptor& desc, const Report& r)
 {
     using arch::SerialWrite;
@@ -549,7 +601,7 @@ void LogReport(const ImageDescriptor& desc, const Report& r)
         SerialWrite(" kind=");
         SerialWrite(KindName(desc.kind));
         SerialWrite(" name=\"");
-        SerialWrite(desc.name);
+        WriteImageName(desc);
         SerialWrite("\" findings=");
         arch::SerialWriteHex(r.finding_count);
         SerialWrite("\n");
@@ -928,6 +980,9 @@ void DrawModal(const ImageDescriptor& desc, const Report& r)
 
     fb::FramebufferDrawString(mx + 16, my + mh - 40, "Wait 1s: once [y Ent] always [a Ent] deny [n]", kHeaderRgb,
                               kBodyRgb);
+    // No compose follows while the prompt is up, so tell an adapter that
+    // shows only presented rectangles (virtio-gpu, SVGA II) itself.
+    fb::FramebufferPresentRect(mx, my, mw, mh);
 }
 
 void DrawModalDecision(const char* what, u32 rgb)
@@ -940,6 +995,7 @@ void DrawModalDecision(const char* what, u32 rgb)
     const u32 mx = (info.width > mw) ? (info.width - mw) / 2 : 0;
     const u32 my = (info.height > mh) ? (info.height - mh) / 2 : 0;
     fb::FramebufferDrawString(mx + 16, my + mh - 20, what, rgb, 0x101418);
+    fb::FramebufferPresentRect(mx, my, mw, mh);
 }
 
 // What the operator chose at the prompt.
@@ -962,6 +1018,9 @@ struct GateOptions
     bool override_mode = false;
     Mode mode = Mode::Enforce;    // read only when override_mode is set
     u64 prompt_timeout_ticks = 0; // 0 => production kPromptTimeoutSecs * kTickHz
+    // Set when the admin answers "always", in place of storing the exception:
+    // the caller has not asked its last question about the image yet.
+    bool* always_out = nullptr;
 };
 
 // Quiet period (no key at all) required before a lone `y`/`a` can arm the
@@ -1022,7 +1081,7 @@ PromptChoice PromptUser(const ImageDescriptor& desc, const Report& r, u64 timeou
     if (!GuardPromptAuthorized(session.active, session_admin_at_console, duetos::core::LoginIsActive()))
     {
         SerialWrite("[guard] prompt suppressed for ");
-        SerialWrite(desc.name);
+        WriteImageName(desc);
         SerialWrite(": no admin session at the console - default-deny\n");
         return PromptChoice::Deny;
     }
@@ -1043,7 +1102,7 @@ PromptChoice PromptUser(const ImageDescriptor& desc, const Report& r, u64 timeou
     if (__atomic_exchange_n(&g_prompt_active, true, __ATOMIC_ACQ_REL))
     {
         SerialWrite("[guard] prompt already up for another image - default-deny for ");
-        SerialWrite(desc.name);
+        WriteImageName(desc);
         SerialWrite("\n");
         return PromptChoice::Deny;
     }
@@ -1058,10 +1117,17 @@ PromptChoice PromptUser(const ImageDescriptor& desc, const Report& r, u64 timeou
         HidCaptureGuard() { duetos::drivers::input::HidConsoleCaptureBegin(); }
         ~HidCaptureGuard() { duetos::drivers::input::HidConsoleCaptureEnd(); }
     } hid_capture_guard;
+    // Same for COM1. The shell pump may be this very task (a line typed on COM1
+    // runs on it) or run beside it; either way it gets no byte until the end.
+    struct SerialCaptureGuard
+    {
+        SerialCaptureGuard() { arch::SerialRxCaptureBegin(); }
+        ~SerialCaptureGuard() { arch::SerialRxCaptureEnd(); }
+    } serial_capture_guard;
     SerialWrite("\n[guard] ========================================\n");
     SerialWrite("[guard]  SECURITY GUARD PROMPT\n");
     SerialWrite("[guard]    image  : ");
-    SerialWrite(desc.name);
+    WriteImageName(desc);
     SerialWrite("\n[guard]    kind   : ");
     SerialWrite(KindName(desc.kind));
     SerialWrite("\n[guard]    verdict: ");
@@ -1158,6 +1224,13 @@ PromptChoice PromptUser(const ImageDescriptor& desc, const Report& r, u64 timeou
         {
             SerialWrite("a");
             SerialWrite(channel);
+            if (desc.pe_imports != nullptr)
+            {
+                // A streamed image: GateBoundPeImports stores the exception.
+                SerialWrite("[guard] admin ALLOWED always (stored once the imports are bound)\n");
+                DrawModalDecision("*** ALLOWED ***", 0x66EE66);
+                return PromptChoice::AllowAlways;
+            }
             SerialWrite("[guard] admin ALLOWED and added a persistent exception\n");
             DrawModalDecision("*** ALLOWED - EXCEPTION ADDED ***", 0x66EE66);
             return PromptChoice::AllowAlways;
@@ -1193,13 +1266,17 @@ PromptChoice PromptUser(const ImageDescriptor& desc, const Report& r, u64 timeou
 // Run the prompt and apply the operator's choice. Shared by the
 // Warn and Deny legs so the two can never drift apart on what
 // "allow" stores.
-bool PromptAndApply(const ImageDescriptor& desc, const Report& r, u64 timeout_ticks_override)
+bool PromptAndApply(const ImageDescriptor& desc, const Report& r, const GateOptions& opts)
 {
-    const PromptChoice choice = PromptUser(desc, r, timeout_ticks_override);
+    const PromptChoice choice = PromptUser(desc, r, opts.prompt_timeout_ticks);
     if (choice == PromptChoice::Deny)
         return false;
 
-    if (choice == PromptChoice::AllowAlways)
+    if (choice == PromptChoice::AllowAlways && opts.always_out != nullptr)
+    {
+        *opts.always_out = true;
+    }
+    else if (choice == PromptChoice::AllowAlways)
     {
         u8 h[kImageDigestBytes];
         if (DescriptorDigest(desc, h))
@@ -1270,13 +1347,15 @@ void MakeSuspiciousPe(u8* pe, u32 len, u8 tag)
         pe[128 + i] = static_cast<u8>(wpm[i]);
 }
 
-bool GateWithOptions(const ImageDescriptor& desc, const GateOptions& opts)
+Mode EffectiveMode(const GateOptions& opts)
 {
-    ++g_scan_count;
+    return opts.override_mode ? opts.mode : static_cast<Mode>(__atomic_load_n(&g_mode_raw, __ATOMIC_ACQUIRE));
+}
 
-    const Mode effective_mode =
-        opts.override_mode ? opts.mode : static_cast<Mode>(__atomic_load_n(&g_mode_raw, __ATOMIC_ACQUIRE));
-
+// True when the image loads without being looked at: the guard is off, or
+// there is an exception for this very file.
+bool AdmittedUnseen(const ImageDescriptor& desc, Mode effective_mode)
+{
     if (effective_mode == Mode::Off)
     {
         ++g_allow_count;
@@ -1300,12 +1379,18 @@ bool GateWithOptions(const ImageDescriptor& desc, const GateOptions& opts)
         {
             ++g_allow_count;
             arch::SerialWrite("[guard] allowlist hit (pre-approved): ");
-            arch::SerialWrite(desc.name);
+            WriteImageName(desc);
             arch::SerialWrite("\n");
             return true;
         }
     }
+    return false;
+}
 
+// Inspect the image, report what was found and decide. Exceptions are not
+// looked at here (AdmittedUnseen).
+bool JudgeImage(const ImageDescriptor& desc, const GateOptions& opts, Mode effective_mode)
+{
     const Report r = Inspect(desc);
     CopyReport(g_last_report, r);
     LogReport(desc, r);
@@ -1350,13 +1435,37 @@ bool GateWithOptions(const ImageDescriptor& desc, const GateOptions& opts)
         return true;
 
     case GateAction::Prompt:
-        return PromptAndApply(desc, r, opts.prompt_timeout_ticks);
+        return PromptAndApply(desc, r, opts);
 
     case GateAction::Deny:
     default:
         // Fail closed on any unexpected verdict or mode value.
         return false;
     }
+}
+
+bool GateWithOptions(const ImageDescriptor& desc, const GateOptions& opts)
+{
+    ++g_scan_count;
+    const Mode effective_mode = EffectiveMode(opts);
+    return AdmittedUnseen(desc, effective_mode) || JudgeImage(desc, opts, effective_mode);
+}
+
+// Fill `out` for a PE of which only the first `prefix_len` bytes are in
+// memory; `read_at` reads the rest. When the import data cannot be read (or
+// there is no memory for the read buffer) the summary says so and
+// CheckPeImports does not allow the image on it.
+void SummarizePeImports(const u8* prefix, u64 prefix_len, u64 file_len, PeImportReadFn read_at, void* ctx,
+                        PeImportSummary* out)
+{
+    constexpr u64 kScratchBytes = 64 * 1024;
+    *out = PeImportSummary{};
+    auto* scratch = static_cast<u8*>(mm::KMalloc(kScratchBytes));
+    if (scratch == nullptr)
+        return;
+    const PeImportSource src{prefix, prefix_len, file_len, read_at, ctx, scratch, kScratchBytes};
+    *out = PeSummarizeImports(src, kSuspiciousApis, kSuspiciousApiCount);
+    mm::KFree(scratch);
 }
 
 // A-S13 load-time Exploit Guard body over `table` (defined after the public
@@ -1786,6 +1895,11 @@ void MitigationSelfTest()
 // Public API.
 // ---------------------------------------------------------------
 
+u32 GuardInjectionApis(const char* function_name)
+{
+    return PeImportNameMask(function_name, detail::kPeImportNameBytes, kSuspiciousApis, kSuspiciousApiCount);
+}
+
 Report Inspect(const ImageDescriptor& desc)
 {
     Report r;
@@ -2054,6 +2168,50 @@ bool GuardAdmitDllImage(const ExploitGuardHostId& host, const char* dll_name, co
 bool Gate(const ImageDescriptor& desc)
 {
     return GateWithOptions(desc, GateOptions{});
+}
+
+bool GateStreamedPe(ImageDescriptor& desc, u64 file_len, PeImportReadFn read_at, void* ctx, StreamedPeJudgement& j)
+{
+    j = StreamedPeJudgement{};
+    ++g_scan_count;
+    GateOptions opts{};
+    opts.always_out = &j.remember;
+    const Mode mode = EffectiveMode(opts);
+    j.unseen = AdmittedUnseen(desc, mode);
+    if (j.unseen)
+        return true;
+    SummarizePeImports(desc.bytes, desc.size, file_len, read_at, ctx, &j.imports);
+    desc.pe_imports = &j.imports;
+    return JudgeImage(desc, opts, mode);
+}
+
+bool GateBoundPeImports(const ImageDescriptor& desc, u32 bound_apis, StreamedPeJudgement& j)
+{
+    // GAP: an exception covers whatever the file binds, also names that depend on the load address and were not on the
+    // screen when it was given - revisit if the judged api_mask is stored with the exception.
+    if (j.unseen)
+        return true;
+    if ((bound_apis & ~j.imports.api_mask) != 0)
+    {
+        arch::SerialWrite("[guard] bound import names differ from the ones in the file: judging the image again\n");
+        j.imports.api_mask |= bound_apis;
+        ImageDescriptor bound = desc;
+        bound.pe_imports = &j.imports;
+        // Only this answer counts now: it was given with the real names on the
+        // screen. An exception is not looked up, one stored since the first
+        // question was given without them.
+        j.remember = false;
+        ++g_scan_count;
+        GateOptions opts{};
+        opts.always_out = &j.remember;
+        if (!JudgeImage(bound, opts, EffectiveMode(opts)))
+            return false;
+    }
+    u8 h[kImageDigestBytes];
+    if (j.remember && DescriptorDigest(desc, h))
+        GuardRememberAllow(h);
+    j.remember = false;
+    return true;
 }
 
 bool GateThread(ImageKind kind, const char* name)

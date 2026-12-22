@@ -494,6 +494,24 @@ bool XhciConfigureBulkEndpoint(u8 slot_id, u8 ep_addr, u16 max_packet);
 /// configured / ring full).
 u64 XhciBulkSubmit(u8 slot_id, u8 ep_addr, u64 buf_phys, u32 len);
 
+/// One physically contiguous piece of a chained bulk transfer. It must not
+/// cross a 64 KiB boundary (xHCI 6.4.1), and every piece except the last must
+/// be a multiple of the endpoint's max packet size.
+struct XhciBulkSegment
+{
+    u64 phys;
+    u32 len;
+};
+
+/// Submit `segs` as one transfer (chained Normal TRBs) with one doorbell and
+/// one completion. Returns the address for XhciBulkPollByToken, or 0 when
+/// nothing was queued. A transfer never spans the ring's Link TRB, so fewer
+/// segments than asked may be queued: `*out_len` is the byte count that was,
+/// and the caller submits the rest once this part completed. The segments
+/// belong to the controller until then or until XhciEndpointRecoverByToken
+/// succeeds. Task context; takes the endpoint lock, never sleeps.
+u64 XhciBulkSubmitChainByToken(u64 token, u8 ep_addr, const XhciBulkSegment* segs, u32 count, u32* out_len);
+
 /// Poll the event ring for a Transfer Event completing `trb_phys`.
 /// Returns true on Success (and writes the byte count the
 /// controller actually transferred into `*out_bytes` if non-null).
@@ -606,8 +624,10 @@ inline constexpr u32 kXhciMaxHidOutputReportBytes = 256;
 bool XhciSendHidOutputReport(u8 slot_id, u8 iface_num, u8 int_out_ep, u8 report_id, const u8* data, u32 len);
 
 /// Send the HID keyboard light mask (keyboard_leds.h) to every live USB
-/// keyboard. False when any of them refused; no keyboard is success. Waits
-/// for each transfer: task context, no lock held.
+/// keyboard that has a Caps Lock light and does not show it yet. False when a
+/// report did not get through and is worth another try; a keyboard that
+/// refuses its report is not asked again. Waits for each transfer: task
+/// context, no lock held.
 bool XhciKeyboardsSetLeds(u8 mask);
 
 // ---- Isochronous endpoints (xhci_isoch.cpp) ----

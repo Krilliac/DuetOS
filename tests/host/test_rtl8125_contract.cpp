@@ -104,6 +104,13 @@ int main()
     EXPECT_EQ(PrepareTxLength(1518), 1518);
     EXPECT_EQ(PrepareTxLength(1519), 0);
 
+    EXPECT_EQ(kTxDoorbellQueue0, 0x0001);
+    EXPECT_EQ(RxConfigFor(ChipRevision::Rtl8125A), (8u << 27) | (7u << 8) | 0x0Eu);
+    EXPECT_EQ(RxConfigFor(ChipRevision::Rtl8125B), (8u << 27) | (7u << 8) | (1u << 11) | 0x0Eu);
+    EXPECT_EQ(RxConfigFor(ChipRevision::Rtl8126A), (8u << 27) | (7u << 8) | (1u << 11) | 0x0Eu);
+    EXPECT_EQ(RxConfigFor(ChipRevision::Unknown), (8u << 27) | (7u << 8) | 0x0Eu);
+    EXPECT_FALSE(MmioWordGone(RxConfigFor(ChipRevision::Rtl8125B)));
+
     TeardownState retained{};
     EXPECT_TRUE(TeardownStep(retained, TeardownAction::CloseOperations));
     EXPECT_FALSE(TeardownStep(retained, TeardownAction::DisableBusMaster));

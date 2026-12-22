@@ -278,7 +278,9 @@ ServiceBootstrapActivationResultV1 ActivateWithPlatform(const ServiceBootstrapAc
         return result;
     }
     ServiceObjectPackageManifestV1 manifest{};
-    result.package_result = ServiceObjectPackageGetManifestV1(&stage->package, &manifest);
+    result.package_result = ServiceObjectPackageAuditV1(&stage->package);
+    if (result.package_result.status == ServiceObjectPackageStatus::Ok)
+        result.package_result = ServiceObjectPackageGetManifestV1(&stage->package, &manifest);
     if (result.package_result.status != ServiceObjectPackageStatus::Ok || manifest.plan == nullptr ||
         manifest.authority == nullptr)
     {

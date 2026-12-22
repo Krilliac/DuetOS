@@ -3,6 +3,7 @@
 #include "arch/x86_64/serial.h"
 #include "arch/x86_64/smp.h"
 #include "drivers/iommu/iommu.h"
+#include "drivers/pci/pci_aer.h"
 #include "drivers/storage/ahci.h"
 #include "drivers/storage/nvme.h"
 #include "drivers/usb/xhci.h"
@@ -28,6 +29,7 @@
 #include "diag/perf_profile.h"
 #include "diag/perf_report.h"
 #include "diag/runtime_checker.h"
+#include "diag/wake_rate.h"
 
 namespace duetos::core
 {
@@ -396,6 +398,23 @@ u32 BridgePmuSamplesToProfiler()
     return prof::ProfilerIngestPerfSamples(prof::ProfilerDefaultSession(), g_pmu_bridge_buf, got);
 }
 
+// Per-task wake-ups since the previous beat (heartbeat thread only).
+constinit ::duetos::diag::wake_rate::Table g_wake_rate = {};
+
+void ReportWakeRate()
+{
+    namespace wr = ::duetos::diag::wake_rate;
+    wr::Begin(g_wake_rate);
+    sched::SchedEnumerate([](const sched::SchedTaskInfo& info, void* cookie)
+                          { wr::Feed(*static_cast<wr::Table*>(cookie), info.id, info.name, info.wakeups); },
+                          &g_wake_rate);
+    const u64 total = wr::End(g_wake_rate);
+    char top[320]; // the rest of a 384-byte klog line is its prefix
+    wr::FormatTop(g_wake_rate, top, sizeof(top));
+    LogWithValue(LogLevel::Info, "kheartbeat", "task_wakes_delta", total);
+    LogWithString(LogLevel::Info, "kheartbeat", "task_wakes_top", "wakes", top);
+}
+
 // One-shot registration of every heartbeat-observed counter into
 // the kstat registry. Called from the first heartbeat beat — the
 // scheduler / heap / frame-allocator surfaces all exist by then
@@ -547,6 +566,7 @@ void RegisterHeartbeatKstats()
         LogWithValue(LogLevel::Info, "kheartbeat", "heap_frees_delta", heap_frees_delta);
         LogWithValue(LogLevel::Info, "kheartbeat", "frames_free", mm::FreeFramesCount());
         LogWithValue(LogLevel::Info, "kheartbeat", "heartbeat_beat_ticks", beat_ticks);
+        ReportWakeRate();
         // Translator overhead snapshot. Match the Info-level kheartbeat
         // telemetry above: emit only when the runtime log threshold allows
         // Info (debug builds or explicit `loglevel i`/`d`), preventing
@@ -594,6 +614,10 @@ void RegisterHeartbeatKstats()
         // and report them per device. Silent when clean; no-op without an
         // IOMMU.
         (void)::duetos::drivers::iommu::IommuFaultPoll();
+
+        // PCIe link errors: read, clear and count each function's AER status,
+        // one log line per burst. Silent when clean.
+        ::duetos::drivers::pci::PciAerPoll();
 
         // Sweep the storage controllers for surprise-removal: a SATA
         // drive or NVMe controller unplugged while idle never raises an

@@ -76,7 +76,7 @@ column):
 | `pe-winkill` | `smoke=pe-winkill` | `windows_kill.exe` |
 | `linux` | `smoke=linux` | the Linux smoke |
 | `browser` | `smoke=browser` | `browser_pe.exe` + `mini_browser.exe` |
-| `cancellation-smp` | `smoke=cancellation-smp` | the four SMP cancellation races |
+| `cancellation-smp` | `smoke=cancellation-smp` | the five SMP cancellation cases |
 | `bringup` | `smoke=bringup` | nothing (boots to desktop) |
 | `ring3` | `smoke=ring3` | `ring3-smoke-A/B/sandbox` and the ring-3 fixtures the script names |
 | `pe-threads` | `smoke=pe-threads` | the thread, wait and syscall-stress PEs |
@@ -174,7 +174,7 @@ the closest existing smoke before adding a new one.
 
 | Smoke | What it checks |
 |-------|----------------|
-| `process_smoke`, `proc2_smoke`, `proc3_smoke` | `CreateProcess`, `OpenProcess`, `GetExitCodeProcess` |
+| `process_smoke`, `proc2_smoke`, `proc3_smoke` | `CreateProcess`, `OpenProcess`, `GetExitCodeProcess`; `proc3_smoke` also runs in the `pe-hello` profile: wait, exit code, resume and terminate through the handles of `CreateProcess` |
 | `debug_smoke`, `debug2_smoke` | `DebugActiveProcess`, `WaitForDebugEvent`, debug event loop |
 | `psapi_smoke` | `EnumProcessModules`, `GetModuleFileNameEx` (GAP: built by `build-smokes.sh` but never spawned from `kernel/`, so no gate runs it; its exit code is unchecked) |
 | `dbghelp_smoke` | `MiniDumpWriteDump`, `SymGetLineFromAddr` |
@@ -299,6 +299,7 @@ hand or from a lane; they are not part of `ctest-boot-smoke.sh`.
 |---|---|
 | `tools/test/gpu-restart-stress-smoke.sh` | cmdline `gpu-restart-stress=1`: 16 `drivers/gpu` domain restarts while one task flushes under `CompositorLock` and another switches mode and DPMS. Expects `[gpu-domain-selftest] PASS (... DPMS replayed ...)` and `[gpu-restart-stress] PASS ... scanout=virtio`; fails on `controlq poisoned`, a panic, or a FAIL / SKIP line. |
 | `tools/test/virtio-gpu-multihead-smoke.sh` | `-device virtio-vga,max_outputs=2`: expects `[display] heads=2 connected=1 primary=virtio-0`. A headless QEMU enables one output, so the second head's connect / mirror path is host-tested only. |
+| `tools/test/svga2-smoke.sh` | `-vga vmware` with `gpu-restart-stress=1`: the VMware SVGA II driver comes up and the host reads its command FIFO (`first-update=done`), a mode switch goes through it, and `[gpu-restart-stress] PASS ... scanout=svga2`. |
 
 ## Adding a New Smoke
 
@@ -374,7 +375,7 @@ catalogue:
   syscall-stress rows
 - `Linux` — Linux ABI verification harness
 - `Browser` — `browser_pe` + `mini_browser` (`PASS outcome=` gate)
-- `CancellationSmp` — the four SMP cancellation races
+- `CancellationSmp` — the five SMP cancellation cases
 
 See [QEMU Smoke](../tooling/QEMU-Smoke.md) for the profile contract
 and what each profile asserts at boot exit.
@@ -444,6 +445,16 @@ dedicated script:
 - The KPTI bad-iret probe (`kpti_probe=bad-iret`, see
   [KPTI](../security/KPTI.md)) is the older probe of this kind; no smoke
   script runs it yet.
+
+### Kernel vector section stress (`simd_probe=1`)
+
+`tools/test/kernel-simd-smoke.sh` boots the `bringup` profile with
+`simd_probe=1`. For 2 s every CPU runs a ring-3 task that keeps a pattern in
+xmm/ymm0-15 and a kernel task that blends in vector sections while it keeps
+a pattern of its own (`kernel/arch/x86_64/kernel_simd_probe.cpp`). Any changed
+register or wrong pixel fails the run. The probe also prints the throughput
+of the compositor's row loops. `DUETOS_CPU=qemu64 DUETOS_SIMD_LEVEL=sse2`
+covers the FXSAVE and SSE2 path. CI: the `tool-smokes` matrix.
 
 ## Known Limits / GAPs
 

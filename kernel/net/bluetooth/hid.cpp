@@ -154,6 +154,7 @@ struct BtHidConnection
     u16 att_report_handle; // LeHogp: 0 = accept any
     u16 interrupt_cid;     // Classic
     u8 prev[8];            // last boot report, for press/release diffing
+    duetos::drivers::input::HeldKeys held_keys;
 
     // Per-connection L2CAP reassembly. Boot keyboard reports never
     // fragment in practice (≤ ~10 bytes, ATT_MTU ≥ 23) but a
@@ -288,8 +289,8 @@ void EmitReportLocked(BtHidConnection& c, const u8 report[8])
     if (g_capture_active)
     {
         duetos::drivers::input::KeyEvent evs[duetos::drivers::input::kHidKbMaxEventsPerDiff];
-        const u32 n = duetos::drivers::input::HidKeyboardDiffEvents(c.prev, report, evs,
-                                                                    duetos::drivers::input::kHidKbMaxEventsPerDiff);
+        const u32 n = duetos::drivers::input::HidKeyboardDiffEvents(
+            c.prev, report, evs, duetos::drivers::input::kHidKbMaxEventsPerDiff, &c.held_keys);
         for (u32 i = 0; i < n; ++i)
         {
             const u32 cap = sizeof(g_capture_buf) / sizeof(g_capture_buf[0]);
@@ -299,13 +300,30 @@ void EmitReportLocked(BtHidConnection& c, const u8 report[8])
     }
     else
     {
-        duetos::drivers::input::HidKeyboardDiffAndInject(c.prev, report);
+        duetos::drivers::input::HidKeyboardDiffAndInject(c.prev, report, &c.held_keys);
     }
     // An ErrorRollOver report yields no events above; keep the last trusted
     // report as the diff base so held keys are not pressed again after it.
     if (!duetos::drivers::input::HidKeyboardReportIsRollover(report))
         CopyBytes(c.prev, report, 8);
     ++c.reports_seen;
+}
+
+// Release whatever a connection still holds: its previous report is the only
+// record of held keys, and no later report can correct it. Caller holds
+// g_hid_lock.
+void ReleaseHeldKeysLocked(BtHidConnection& c)
+{
+    const u8 none_held[8] = {};
+    if (c.live)
+        EmitReportLocked(c, none_held); // no events when nothing was held
+}
+
+// Forget a connection. Caller holds g_hid_lock.
+void DropConnectionLocked(BtHidConnection& c)
+{
+    ReleaseHeldKeysLocked(c);
+    c = {};
 }
 
 // Decode one Input report through the attached map. Returns true if the
@@ -467,7 +485,7 @@ void BtHidResetAll(bool clear_acl_sink)
     auto flags = duetos::sync::SpinLockAcquire(g_hid_lock);
     for (u32 i = 0; i < kBtHidMaxConnections; ++i)
     {
-        g_state.conns[i] = {};
+        DropConnectionLocked(g_state.conns[i]);
         g_auth[i] = {};
     }
     if (clear_acl_sink)
@@ -535,7 +553,7 @@ void BtHidUnregister(u16 acl_handle)
     auto flags = duetos::sync::SpinLockAcquire(g_hid_lock);
     BtHidConnection* c = FindByHandleLocked(acl_handle);
     if (c != nullptr)
-        *c = {};
+        DropConnectionLocked(*c);
     BtHidAuthEntry* a = FindAuthLocked(acl_handle);
     if (a != nullptr)
         *a = {}; // a reused handle starts untrusted
@@ -558,6 +576,9 @@ bool BtHidSetLinkAuthorized(u16 acl_handle, bool authorized)
     {
         if (a != nullptr)
             *a = {};
+        // The key-up report of this link is not taken any more.
+        if (BtHidConnection* c = FindByHandleLocked(acl_handle); c != nullptr)
+            ReleaseHeldKeysLocked(*c);
     }
     else if (a == nullptr)
     {

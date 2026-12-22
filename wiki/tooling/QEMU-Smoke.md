@@ -40,6 +40,14 @@ that shares its line with other output fails as `malformed_completion`
 rather than `missing_completion` (pinned by
 `tools/test/test-serial-sentinel-line-atomicity-contract.py`).
 
+A script that reads the log **while the guest runs** sees lines that are still
+being written: COM1 is slow, and one kernel line is many writes. Waiting for a
+fixed string is safe; taking a value out of a line, or deciding by what a line
+lacks, is not until its newline is there. Shell scripts use `finished_line` and
+`finished_lines` from `tools/test/guest-log.sh`, Python ones match up to the
+`\n` (pinned by `tools/test/test-guest-log-reading-contract.py`, which runs the
+real scripts against a guest that stops inside the line).
+
 The profile jobs boot the hybrid ISO through GRUB + Multiboot2; none
 exercises the experimental direct `BOOTX64.EFI` loader. The separate
 `duetos-uefi-smoke` test boots `BOOTX64.EFI` under OVMF and checks every
@@ -126,12 +134,13 @@ workers, and races these exact boundaries:
 - process kill against additional Task publication;
 - KMutex owner release against waiter cancellation;
 - IOCP finite timeout against waiter cancellation;
-- message-port handle close against waiter cancellation.
+- message-port handle close against waiter cancellation;
+- process kill against a reader that waits for a key (`stdin-kill`).
 
 Every control gate and recovery wait is bounded. The profile fails closed on a
 missing unwind, unexpected linearization, leaked Process/KObject reference, or
 wrong online-CPU count. A passing run ends with the exact marker
-`[cancel-smp] PASS cpus=N cases=4` before the ordinary profile-complete marker.
+`[cancel-smp] PASS cpus=N cases=5` before the ordinary profile-complete marker.
 
 Run both supported SMP verdict legs from the Linux build host:
 
@@ -340,14 +349,32 @@ smokes on this page instead.
 
 ## Gfx clean-frame smoke
 
-`tools/test/gfx-frames-clean-smoke.sh` boots the release kernel on an idle
-desktop under TCG, sends `gfx stats` over COM1 twice (8 s apart) and fails
-unless both `frames composed` and `frames clean` climb (exit 5; exit 4 if the
-counters never parse, exit 3 if `bringup-complete` never appears). CI runs it
-as the `gfx-clean-smoke` job in `build.yml` (needs `build-debug`: the smoke boots with autologin=1, which release kernels will not honour) and uploads
-`gfx-clean.serial.log` on failure. `gfx stats` is ungated because COM1 is never
-an admin line; bare `gfx` stays admin-only. Pinned by
-`tools/test/test-gfx-clean-smoke-contract.py`.
+`tools/test/gfx-frames-clean-smoke.sh` boots the debug kernel on an idle
+autologin desktop (`motion=off theme=classic`) under TCG and proves three
+things over COM1:
+
+- `gfx recompose 8` composes on demand and the content diff elides the
+  unchanged composes (at least 6 of 8 `clean`, none `full`). The ui-ticker
+  composes only when something changed, so it cannot be waited for.
+- Over a 65 s idle window the `ui-ticker passes` counter climbs and at least
+  one frame is composed (the top-strip clock minute turns inside it).
+- No more composes than ticker passes or than about one a second, and no full
+  frame.
+
+It does not tell a ticker that composes on every pass from one that composes on
+changed passes: under TCG the CPU readout differs on nearly every pass.
+Exit 5 is a failed verdict (one `FAIL:` line per failure mode), 4 is a command
+whose output never parsed or a guest sitting at the login screen (COM1 then
+types into the login form; the script reads the `[boot] login gate up` line),
+3 is `bringup-complete` never appearing. CI runs it as the `gfx-clean-smoke`
+job in `build.yml` (needs `build-debug`: the smoke boots with autologin=1,
+which release kernels will not honour) and uploads `gfx-clean.serial.log` on
+failure. `gfx stats` and `gfx recompose` are ungated because COM1 is never an
+admin line; bare `gfx` stays admin-only. Kernel log records can land in the
+middle of a reply, so the script cuts them out before it matches.
+`tools/test/test-gfx-clean-smoke-contract.py` pins the gates, runs the script's
+verdict against each failure mode and runs its driver against a fake COM1
+(login screen, replies cut in two).
 
 ## Screenshot Capture
 

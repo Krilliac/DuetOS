@@ -7,6 +7,7 @@
 #include "log/klog_pending_ring.h"
 #include "log/klog_persist_policy.h"
 #include "sched/sched.h"
+#include "time/cyclic.h"
 #include "time/timekeeper.h"
 
 /*
@@ -150,10 +151,14 @@ constexpr AreaBase kAreaBases[] = {
     {29, "ARITH"},    // Arith
 };
 
-// Drain-worker poll period (scheduler ticks, 10 ms each). The worker only
-// touches FAT32 when the doorbell is set, so an idle poll costs one atomic
-// exchange; 2 ticks bounds the reaction to a burst at ~20 ms.
+// Doorbell period (scheduler ticks, 10 ms each): bounds the reaction to a
+// burst at ~20 ms. A producer may hold any lock, the scheduler's included, so
+// it must not wake the worker; a timer callback looks at the doorbell instead
+// and wakes the worker only when it is set. Where that callback could not be
+// registered the worker looks for itself, at the same period.
 constexpr u64 kDrainPollTicks = 2;
+// The worker's own look while the callback does the watching.
+constexpr u64 kDrainSafetyTicks = 100;
 
 constinit bool g_installed = false;
 constinit klog_pending::Ring g_pending_lines{};
@@ -165,6 +170,10 @@ constinit u64 g_reported_pending_drops = 0;
 constinit u64 g_reported_pending_contention = 0;
 // Set once the drain worker task exists (install runs once per boot).
 constinit bool g_drain_worker_started = false;
+// Drain worker sleep. `g_drain_seq` moves before every wake (atomic).
+constinit sched::WaitQueue g_drain_wait = {};
+constinit u64 g_drain_seq = 0;
+constinit time::CyclicId g_drain_doorbell_cyclic = time::kInvalidCyclicId;
 
 // --- helpers ---------------------------------------------------
 
@@ -568,23 +577,39 @@ void LineSink(LogLevel /*level*/, LogArea area, const char* line, u32 line_len)
     (void)klog_pending::Submit(&g_pending_lines, &g_producer, static_cast<u32>(area), line, line_len);
 }
 
-// Process-context drain worker. Sleeps kDrainPollTicks at a time and drains
-// only when a producer rang the doorbell (ring depth reached kDrainHighWater or
-// a record was dropped). If another consumer holds the gate it is already
-// draining; the request is re-armed so a long self-test hold is retried.
+// Timer tick (cyclic Lock level): one atomic load unless a producer rang.
+void DrainDoorbellTick(void*)
+{
+    if (!klog_pending::DrainRequested(&g_producer))
+    {
+        return;
+    }
+    __atomic_add_fetch(&g_drain_seq, 1ULL, __ATOMIC_RELEASE);
+    (void)sched::WaitQueueWakeAll(&g_drain_wait);
+}
+
+// Process-context drain worker. Sleeps until a producer rang the doorbell
+// (ring depth reached kDrainHighWater or a record was dropped). If another
+// consumer holds the gate it is already draining; the request is re-armed so a
+// long self-test hold is retried, at the doorbell's pace.
 // Thread affinity: any CPU; never exits.
 void DrainWorkerMain(void*)
 {
     for (;;)
     {
-        sched::SchedSleepTicks(kDrainPollTicks);
-        if (!klog_pending::TakeDrainRequest(&g_producer))
-        {
-            continue;
-        }
-        if (!FlushAllAreas())
+        const u64 observed = __atomic_load_n(&g_drain_seq, __ATOMIC_ACQUIRE);
+        if (klog_pending::TakeDrainRequest(&g_producer) && !FlushAllAreas())
         {
             klog_pending::RequestDrain(&g_producer);
+            sched::SchedSleepTicks(kDrainPollTicks);
+            continue;
+        }
+        const bool watched = __atomic_load_n(&g_drain_doorbell_cyclic, __ATOMIC_ACQUIRE) != time::kInvalidCyclicId;
+        const auto woke = sched::WaitQueueBlockIfSequenceUnchangedTimeoutCancellable(
+            &g_drain_wait, &g_drain_seq, observed, watched ? kDrainSafetyTicks : kDrainPollTicks);
+        if (woke == sched::WaitQueueBlockResult::Cancelled)
+        {
+            sched::SchedSleepTicks(kDrainPollTicks);
         }
     }
 }
@@ -690,6 +715,13 @@ bool KlogPersistInstall()
         if (!g_drain_worker_started)
         {
             arch::SerialWrite("[klog-persist] drain worker spawn failed — 1 Hz drain only\n");
+        }
+        else
+        {
+            __atomic_store_n(&g_drain_doorbell_cyclic,
+                             time::CyclicRegister(time::CyclicLevel::Lock, kDrainPollTicks, &DrainDoorbellTick, nullptr,
+                                                  "klog-drain"),
+                             __ATOMIC_RELEASE);
         }
     }
     arch::SerialWrite("[klog-persist] online — per-area logs (KERNEL.LOG + <AREA>.LOG)\n");

@@ -150,7 +150,7 @@ syscalls stay **dynamic** rows in `abi/native_syscalls.json` (no
   (`kernel/subsystems/audio/audio_capture_readers.h`), so one recorder
   cannot drain another; the cursor is released, and the microphone
   stopped with the last recorder, at process exit. Playback is ungated
-  by design: each process mixes only through its own producer cursor and
+  by design: each process mixes only through its own producer cursors and
   the per-process mixer volume / mute can silence it. No built-in role
   except `root` holds `kCapAudioCapture` (`developer`/`auditor` do not).
 - **Linux tty / COM1 output -> `kCapSerialConsole`.** Linux writes that
@@ -161,6 +161,10 @@ syscalls stay **dynamic** rows in `abi/native_syscalls.json` (no
   `-EACCES` and is counted. A redirected fd 1/2 (pipe, file) follows its
   real target and is not gated. See
   [Linux ABI](../subsystems/Linux-ABI.md).
+- **Message box trace -> `kCapSerialConsole`.** `SYS_WIN_MSGBOX` writes its
+  `[msgbox]` console line only for a holder. Without the cap the call still
+  returns IDOK and counts no denial, because the box itself is drawn by
+  `user32`.
 - **Linux socket fd data -> `kCapNet`.** The dispatcher gates every
   socket-family syscall number on `kCapNet`; `read` / `write` on a socket
   fd (and `readv` / `writev` / io_uring `READ` / `WRITE`, which run

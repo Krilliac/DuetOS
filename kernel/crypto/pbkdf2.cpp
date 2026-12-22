@@ -1,7 +1,6 @@
 #include "crypto/pbkdf2.h"
 
 #include "core/panic.h"
-#include "crypto/hmac.h"
 #include "crypto/hmac_parts.h"
 #include "crypto/sha1.h"
 #include "crypto/sha256.h"
@@ -30,27 +29,74 @@ u32 StringLen(const char* s)
     return n;
 }
 
-} // namespace
+struct Sha1Hasher
+{
+    using Ctx = Sha1Ctx;
+    static constexpr u32 kDigestBytes = kSha1DigestBytes;
+    static void Init(Ctx& ctx) { Sha1Init(ctx); }
+    static void Update(Ctx& ctx, const u8* data, u32 len) { Sha1Update(ctx, data, len); }
+    static void Final(Ctx& ctx, u8* out) { Sha1Final(ctx, out); }
+};
 
-bool Pbkdf2HmacSha1(const u8* password, u32 password_len, const u8* salt, u32 salt_len, u32 iterations, u8* out,
-                    u32 out_len)
+struct Sha256Hasher
+{
+    using Ctx = Sha256Ctx;
+    static constexpr u32 kDigestBytes = kSha256DigestBytes;
+    static void Init(Ctx& ctx) { Sha256Init(ctx); }
+    static void Update(Ctx& ctx, const u8* data, u32 len) { Sha256Update(ctx, data, len); }
+    static void Final(Ctx& ctx, u8* out) { Sha256Final(ctx, out); }
+};
+
+// Every HMAC of one derivation has the same key, so the hash states after the
+// inner and the outer key pad are computed once and copied from then on. That
+// leaves two compressions per iteration instead of four (six for a password
+// longer than a hash block, which was hashed again each time).
+template <typename Hasher>
+bool Pbkdf2Hmac(const u8* password, u32 password_len, const u8* salt, u32 salt_len, u32 iterations, u8* out,
+                u32 out_len)
 {
     if (out == nullptr || out_len == 0 || iterations == 0)
         return false;
     if ((password == nullptr && password_len > 0) || (salt == nullptr && salt_len > 0))
         return false;
 
-    // PBKDF2 produces ceil(out_len/20) blocks of 20 bytes without u32
+    // PBKDF2 produces ceil(out_len / digest) blocks, computed without u32
     // addition overflow on large out_len. Each block T_i = U_1 ^ ... ^ U_c.
-    const u32 block_size = kSha1DigestBytes;
-    const u32 num_blocks = ((out_len - 1u) / block_size) + 1u;
+    constexpr u32 kBlockSize = Hasher::kDigestBytes;
+    const u32 num_blocks = ((out_len - 1u) / kBlockSize) + 1u;
 
-    u8 u[kSha1DigestBytes];
-    u8 t[kSha1DigestBytes];
-    u8 u_next[kSha1DigestBytes];
+    // The keyed states are as good as the password for this use: wiped too.
+    typename Hasher::Ctx keyed_inner;
+    typename Hasher::Ctx keyed_outer;
+    typename Hasher::Ctx ctx;
+    ScopeWipe wipe_keyed_inner{&keyed_inner, sizeof(keyed_inner)};
+    ScopeWipe wipe_keyed_outer{&keyed_outer, sizeof(keyed_outer)};
+    ScopeWipe wipe_ctx{&ctx, sizeof(ctx)};
+    {
+        u8 ipad[detail::kHmacPartsBlockBytes];
+        u8 opad[detail::kHmacPartsBlockBytes];
+        ScopeWipe wipe_ipad{ipad, sizeof(ipad)};
+        ScopeWipe wipe_opad{opad, sizeof(opad)};
+        detail::HmacPartsPads(password, password_len, Hasher::kDigestBytes, ipad, opad);
+        Hasher::Init(keyed_inner);
+        Hasher::Update(keyed_inner, ipad, sizeof(ipad));
+        Hasher::Init(keyed_outer);
+        Hasher::Update(keyed_outer, opad, sizeof(opad));
+    }
+
+    u8 u[kBlockSize];
+    u8 t[kBlockSize];
     ScopeWipe wipe_u{u, sizeof(u)};
     ScopeWipe wipe_t{t, sizeof(t)};
-    ScopeWipe wipe_unext{u_next, sizeof(u_next)};
+
+    // Turns the inner hash in `ctx` into the HMAC and leaves it in `u`.
+    const auto finish_hmac = [&]()
+    {
+        Hasher::Final(ctx, u);
+        ctx = keyed_outer;
+        Hasher::Update(ctx, u, kBlockSize);
+        Hasher::Final(ctx, u);
+    };
 
     for (u32 block = 1; block <= num_blocks; ++block)
     {
@@ -58,81 +104,50 @@ bool Pbkdf2HmacSha1(const u8* password, u32 password_len, const u8* salt, u32 sa
         // length limit.
         const u8 block_be[4] = {static_cast<u8>((block >> 24) & 0xFFu), static_cast<u8>((block >> 16) & 0xFFu),
                                 static_cast<u8>((block >> 8) & 0xFFu), static_cast<u8>(block & 0xFFu)};
-        const HmacPart u1_parts[2] = {{salt, salt_len}, {block_be, 4u}};
-        HmacSha1Parts(password, password_len, u1_parts, 2u, u);
-        for (u32 i = 0; i < block_size; ++i)
+        ctx = keyed_inner;
+        if (salt_len > 0)
+            Hasher::Update(ctx, salt, salt_len);
+        Hasher::Update(ctx, block_be, sizeof(block_be));
+        finish_hmac();
+        for (u32 i = 0; i < kBlockSize; ++i)
             t[i] = u[i];
 
         for (u32 j = 1; j < iterations; ++j)
         {
-            HmacSha1(password, password_len, u, kSha1DigestBytes, u_next);
-            for (u32 i = 0; i < block_size; ++i)
-                u[i] = u_next[i];
-            XorInto(t, u, block_size);
-            // WPA-PSK uses 4096 iterations; on TCG emulation each
-            // block takes ~1+ second of guest time, which trips the
-            // soft-lockup detector (threshold ~100 ticks). Periodic
-            // yield breaks the streak — the timer IRQ already fires
-            // unobstructed, but the runqueue picks up any deferred
-            // work between chunks and same_tid_count resets.
+            ctx = keyed_inner;
+            Hasher::Update(ctx, u, kBlockSize);
+            finish_hmac();
+            XorInto(t, u, kBlockSize);
+            // WPA-PSK uses 4096 iterations; on TCG emulation that is long
+            // enough to trip the soft-lockup detector (threshold ~100 ticks).
+            // Periodic yield breaks the streak — the timer IRQ already fires
+            // unobstructed, but the runqueue picks up any deferred work
+            // between chunks and same_tid_count resets.
             if ((j & 0x1FFu) == 0)
                 duetos::sched::SchedYield();
         }
 
         // Copy out into final buffer.
-        const u32 base = (block - 1u) * block_size;
-        const u32 to_copy = (out_len - base < block_size) ? (out_len - base) : block_size;
+        const u32 base = (block - 1u) * kBlockSize;
+        const u32 to_copy = (out_len - base < kBlockSize) ? (out_len - base) : kBlockSize;
         for (u32 i = 0; i < to_copy; ++i)
             out[base + i] = t[i];
     }
     return true;
 }
 
+} // namespace
+
+bool Pbkdf2HmacSha1(const u8* password, u32 password_len, const u8* salt, u32 salt_len, u32 iterations, u8* out,
+                    u32 out_len)
+{
+    return Pbkdf2Hmac<Sha1Hasher>(password, password_len, salt, salt_len, iterations, out, out_len);
+}
+
 bool Pbkdf2HmacSha256(const u8* password, u32 password_len, const u8* salt, u32 salt_len, u32 iterations, u8* out,
                       u32 out_len)
 {
-    if (out == nullptr || out_len == 0 || iterations == 0)
-        return false;
-    if ((password == nullptr && password_len > 0) || (salt == nullptr && salt_len > 0))
-        return false;
-
-    const u32 block_size = kSha256DigestBytes;
-    const u32 num_blocks = ((out_len - 1u) / block_size) + 1u;
-
-    u8 u[kSha256DigestBytes];
-    u8 t[kSha256DigestBytes];
-    u8 u_next[kSha256DigestBytes];
-    ScopeWipe wipe_u{u, sizeof(u)};
-    ScopeWipe wipe_t{t, sizeof(t)};
-    ScopeWipe wipe_unext{u_next, sizeof(u_next)};
-
-    for (u32 block = 1; block <= num_blocks; ++block)
-    {
-        // U_1 = HMAC(P, salt || INT(block)), streamed so the salt has no
-        // length limit.
-        const u8 block_be[4] = {static_cast<u8>((block >> 24) & 0xFFu), static_cast<u8>((block >> 16) & 0xFFu),
-                                static_cast<u8>((block >> 8) & 0xFFu), static_cast<u8>(block & 0xFFu)};
-        const HmacPart u1_parts[2] = {{salt, salt_len}, {block_be, 4u}};
-        HmacSha256Parts(password, password_len, u1_parts, 2u, u);
-        for (u32 i = 0; i < block_size; ++i)
-            t[i] = u[i];
-
-        for (u32 j = 1; j < iterations; ++j)
-        {
-            HmacSha256(password, password_len, u, kSha256DigestBytes, u_next);
-            for (u32 i = 0; i < block_size; ++i)
-                u[i] = u_next[i];
-            XorInto(t, u, block_size);
-            if ((j & 0x1FFu) == 0)
-                duetos::sched::SchedYield();
-        }
-
-        const u32 base = (block - 1u) * block_size;
-        const u32 to_copy = (out_len - base < block_size) ? (out_len - base) : block_size;
-        for (u32 i = 0; i < to_copy; ++i)
-            out[base + i] = t[i];
-    }
-    return true;
+    return Pbkdf2Hmac<Sha256Hasher>(password, password_len, salt, salt_len, iterations, out, out_len);
 }
 
 void WpaPmkDerive(const char* passphrase, const char* ssid, u32 ssid_len, u8 out[kPmkBytes])

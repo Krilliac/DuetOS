@@ -142,7 +142,7 @@ def check_timer(rules: str, timer: str) -> list[str]:
         errs.append("DoTimerSettime does not sample time::BoottimeOffsetNs()")
     if not re.search(
         r"t\.deadline_ns\s*=\s*TimerAbsDeadlineToMono\s*\(\s*t\.clock_kind\s*,\s*new_value_ns\s*,"
-        r"\s*realtime_now\s*,\s*boot_offset\s*,\s*mono_now\s*\)",
+        r"\s*realtime_now\s*,\s*boot_offset\s*,\s*vdso_mono_now\s*,\s*mono_now\s*\)",
         settime,
     ):
         errs.append("the TIMER_ABSTIME arm does not go through TimerAbsDeadlineToMono")
@@ -178,8 +178,7 @@ class LinuxBoottimeContract(unittest.TestCase):
             (rules, timer.replace("return LinuxTimerAbsBoottimeToMono(", "return (")),
             (rules, timer.replace("const u64 boot_offset = ::duetos::time::BoottimeOffsetNs();",
                                   "const u64 boot_offset = 0;")),
-            (rules, timer.replace("TimerAbsDeadlineToMono(t.clock_kind, new_value_ns, realtime_now, boot_offset, mono_now)",
-                                  "new_value_ns")),
+            (rules, timer.replace("= TimerAbsDeadlineToMono(t.clock_kind,", "= Raw(t.clock_kind,")),
         ]
         for i, (r, t) in enumerate(mutants):
             with self.subTest(mutant=i):

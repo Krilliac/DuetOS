@@ -110,7 +110,8 @@ constinit duetos::sched::WaitQueue g_readers{};
 // arithmetic that SatU64 would freeze).
 constinit util::SatU64 g_irqs_seen = 0;
 constinit util::SatU64 g_packets_decoded = 0;
-constinit util::SatU64 g_bytes_dropped = 0;
+// Atomic: the IRQ handler counts resync bytes outside g_ring_lock.
+constinit util::SatAtomicU64 g_bytes_dropped = 0;
 
 // "Available" guard. Ps2MouseInit flips this true only after the
 // mouse ACKed its enable-reporting command. If init failed softly,
@@ -511,21 +512,9 @@ bool Ps2MouseControllerBringup()
 
 } // namespace
 
-// Namespace scope so the S3 resume path can reset it — see
-// Ps2MouseResume below.
+// Namespace scope so Ps2MouseShutdown can clear it: a restart and a wake from
+// sleep (Ps2InputResume) run the bring-up again.
 static constinit bool s_mouse_initialised = false;
-
-void Ps2MouseInit();
-
-void Ps2MouseResume()
-{
-    // Re-entry after ACPI S3: the aux channel lost power and the
-    // IOAPIC route was rebuilt masked, so the bring-up has to run
-    // again. Not the accidental second init the guard catches.
-    KASSERT(s_mouse_initialised, "drivers/ps2mouse", "Ps2MouseResume before Ps2MouseInit");
-    s_mouse_initialised = false;
-    Ps2MouseInit();
-}
 
 void Ps2MouseInit()
 {

@@ -5,6 +5,7 @@ use core::{ptr, slice};
 
 const USAGE_PAGE_GENERIC: u16 = 0x01;
 const USAGE_PAGE_KEYBOARD: u16 = 0x07;
+const USAGE_PAGE_LED: u16 = 0x08;
 const USAGE_PAGE_BUTTON: u16 = 0x09;
 const USAGE_PAGE_CONSUMER: u16 = 0x0C;
 const USAGE_PAGE_DIGITIZER: u16 = 0x0D;
@@ -19,6 +20,7 @@ const USAGE_GENERIC_X: u32 = 0x30;
 const USAGE_GENERIC_Y: u32 = 0x31;
 const USAGE_GENERIC_WHEEL: u32 = 0x38;
 const USAGE_CONSUMER_AC_PAN: u32 = 0x238;
+const USAGE_LED_CAPS_LOCK: u32 = 0x02;
 
 const TYPE_MAIN: u8 = 0;
 const TYPE_GLOBAL: u8 = 1;
@@ -149,6 +151,21 @@ pub struct DuetosUsbHidMouseLayout {
     pub y: DuetosUsbHidMouseField,
     pub wheel: DuetosUsbHidMouseField,
     pub h_tilt: DuetosUsbHidMouseField,
+}
+
+// What a keyboard interface needs beside its keys: which report they come in
+// and where the Caps Lock light sits. `led_report_bytes` and `caps_lock_bit`
+// do not count the report-ID byte.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct DuetosUsbHidKeyboardLayout {
+    pub valid: bool,
+    pub has_report_ids: bool,
+    pub key_report_id: u8,
+    pub led_present: bool,
+    pub led_report_id: u8,
+    pub caps_lock_bit: u16,
+    pub led_report_bytes: u16,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -675,6 +692,175 @@ pub unsafe extern "C" fn duetos_usbhid_extract_mouse_layout(
     out.valid
 }
 
+/// # Safety
+///
+/// Every non-null input pointer must remain readable for its paired length, and
+/// every non-null output pointer must remain writable for its declared C type.
+/// Input and output ranges must not alias for the duration of this call.
+#[no_mangle]
+pub unsafe extern "C" fn duetos_usbhid_extract_keyboard_layout(
+    buf: *const u8,
+    len: u32,
+    out: *mut DuetosUsbHidKeyboardLayout,
+) -> bool {
+    let mut out_scope = ();
+    let Some(out) = (unsafe { write_default(out, &mut out_scope) }) else {
+        return false;
+    };
+    let buf_scope = ();
+    let Some(desc) = (unsafe { descriptor_from_raw(buf, len, &buf_scope) }) else {
+        return false;
+    };
+    // The summary pass rejects truncated and oversized descriptors.
+    let mut summary = DuetosUsbHidReportSummary::default();
+    // SAFETY: as in `duetos_usbhid_extract_mouse_layout`.
+    if !unsafe { duetos_usbhid_parse_descriptor(buf, len, &mut summary) } {
+        return false;
+    }
+    if let Some(layout) = keyboard_layout(desc) {
+        *out = layout;
+    }
+    out.valid
+}
+
+// Position of a usage among the usages of one main item.
+#[derive(Clone, Copy, Default)]
+struct UsageCursor {
+    count: u32,
+    min: Option<(u32, bool)>,  // value, and whether it names its page
+    last_page: Option<u16>,    // page a 32-bit usage named
+    caps: Option<u32>,         // Caps Lock on the LED page
+    caps_unpaged: Option<u32>, // Caps Lock if the main item is on the LED page
+}
+
+impl UsageCursor {
+    // Adds the usages `first..=last`; bits 16 and up are the page when `paged`.
+    fn add(&mut self, first: u32, last: u32, paged: bool) {
+        self.last_page = if paged { Some((first >> 16) as u16) } else { None };
+        let caps = if paged {
+            (u32::from(USAGE_PAGE_LED) << 16) | USAGE_LED_CAPS_LOCK
+        } else {
+            USAGE_LED_CAPS_LOCK
+        };
+        if first > last {
+            return;
+        }
+        if first <= caps && caps <= last {
+            let at = self.count.saturating_add(caps - first);
+            let slot = if paged { &mut self.caps } else { &mut self.caps_unpaged };
+            slot.get_or_insert(at);
+        }
+        self.count = self.count.saturating_add((last - first).saturating_add(1));
+    }
+
+    fn page(&self, global_page: u16) -> u16 {
+        self.last_page.unwrap_or(global_page)
+    }
+
+    fn caps_index(&self, global_page: u16) -> Option<u32> {
+        if global_page == USAGE_PAGE_LED {
+            self.caps.or(self.caps_unpaged)
+        } else {
+            self.caps
+        }
+    }
+}
+
+fn keyboard_layout(desc: &[u8]) -> Option<DuetosUsbHidKeyboardLayout> {
+    let mut out = DuetosUsbHidKeyboardLayout::default();
+    let mut gs = GlobalState::default();
+    let mut stack = [GlobalState::default(); GLOBAL_STACK_MAX];
+    let mut stack_depth = 0usize;
+    let mut usages = UsageCursor::default();
+    // Output bits so far, by report ID. MAX_INPUT_REPORT_BITS fits a u16.
+    let mut output_bits = [0u16; 256];
+    let mut key_report: Option<u8> = None;
+    let mut several_key_reports = false;
+
+    let mut off = 0usize;
+    while off < desc.len() {
+        let prefix = desc[off];
+        if prefix == 0xFE {
+            if !consume_long_item(desc, &mut off) {
+                return None;
+            }
+            continue;
+        }
+        let data_size = item_size(prefix);
+        let data_end = off.checked_add(1 + usize::from(data_size))?;
+        let data = read_u_data(desc.get((off + 1)..data_end)?);
+        off = data_end;
+
+        match (item_type(prefix), item_tag(prefix)) {
+            (TYPE_GLOBAL, GLOBAL_USAGE_PAGE) => gs.usage_page = data as u16,
+            (TYPE_GLOBAL, GLOBAL_REPORT_SIZE) => gs.report_size = data,
+            (TYPE_GLOBAL, GLOBAL_REPORT_COUNT) => gs.report_count = cap_report_count(data),
+            (TYPE_GLOBAL, GLOBAL_REPORT_ID) => {
+                if data == 0 || data > 0xFF {
+                    return None;
+                }
+                gs.report_id = data;
+                out.has_report_ids = true;
+            }
+            (TYPE_GLOBAL, GLOBAL_PUSH) => {
+                if stack_depth < GLOBAL_STACK_MAX {
+                    stack[stack_depth] = gs;
+                    stack_depth += 1;
+                }
+            }
+            (TYPE_GLOBAL, GLOBAL_POP) => {
+                if stack_depth > 0 {
+                    stack_depth -= 1;
+                    gs = stack[stack_depth];
+                }
+            }
+            (TYPE_LOCAL, LOCAL_USAGE) => usages.add(data, data, data_size == 4),
+            (TYPE_LOCAL, LOCAL_USAGE_MIN) => usages.min = Some((data, data_size == 4)),
+            (TYPE_LOCAL, LOCAL_USAGE_MAX) => {
+                if let Some((first, paged)) = usages.min.take() {
+                    usages.add(first, data, paged);
+                }
+            }
+            (TYPE_MAIN, tag) => {
+                let is_constant = (data & 0x01) != 0;
+                let is_variable = (data & 0x02) != 0;
+                let id = gs.report_id as u8;
+                if tag == MAIN_INPUT && !is_constant && usages.page(gs.usage_page) == USAGE_PAGE_KEYBOARD {
+                    several_key_reports |= key_report.is_some_and(|seen| seen != id);
+                    key_report = Some(id);
+                }
+                if tag == MAIN_OUTPUT {
+                    let start = u32::from(output_bits[usize::from(id)]);
+                    output_bits[usize::from(id)] = add_input_bits(start, gs.report_size, gs.report_count)? as u16;
+                    if let Some(index) = usages.caps_index(gs.usage_page) {
+                        if !is_constant
+                            && is_variable
+                            && gs.report_size > 0
+                            && index < gs.report_count
+                            && !out.led_present
+                        {
+                            out.led_present = true;
+                            out.led_report_id = id;
+                            out.caps_lock_bit = (start + index * gs.report_size) as u16;
+                        }
+                    }
+                }
+                usages = UsageCursor::default();
+            }
+            _ => {}
+        }
+    }
+
+    if !several_key_reports {
+        out.key_report_id = key_report.unwrap_or(0);
+    }
+    if out.led_present {
+        out.led_report_bytes = output_bits[usize::from(out.led_report_id)].div_ceil(8);
+    }
+    out.valid = true;
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -789,6 +975,7 @@ mod tests {
     }
 
     // One Input item with X and Y (16 bits each); `flags` is its data byte.
+    #[rustfmt::skip] // one descriptor item per line
     fn xy_pointer(logical_max: [u8; 2], flags: u8) -> [u8; 22] {
         [
             0x05, 0x01, // Usage Page (Generic Desktop)
@@ -846,5 +1033,72 @@ mod tests {
         assert_eq!(cap_report_count(MAX_REPORT_COUNT), MAX_REPORT_COUNT);
         assert_eq!(cap_report_count(MAX_REPORT_COUNT + 1), MAX_REPORT_COUNT);
         assert_eq!(cap_report_count(u32::MAX), MAX_REPORT_COUNT);
+    }
+
+    fn keyboard(desc: &[u8]) -> (bool, DuetosUsbHidKeyboardLayout) {
+        let mut out = DuetosUsbHidKeyboardLayout::default();
+        // SAFETY: as in `extract`.
+        let ok = unsafe { duetos_usbhid_extract_keyboard_layout(desc.as_ptr(), desc.len() as u32, &mut out) };
+        (ok, out)
+    }
+
+    #[test]
+    fn keyboard_light_has_its_own_report_and_bit() {
+        let desc = [
+            0x05, 0x01, 0x09, 0x06, 0xA1, 0x01, // Keyboard application
+            0x85, 0x01, 0x05, 0x07, 0x19, 0x04, 0x29, 0x0B, 0x75, 0x01, 0x95, 0x08, 0x81, 0x02, // keys, ID 1
+            0x85, 0x04, 0x95, 0x03, 0x91, 0x01, // three spare output bits, ID 4
+            0x05, 0x08, 0x19, 0x01, 0x29, 0x05, 0x95, 0x05, 0x91, 0x02, // five lights
+            0xC0,
+        ];
+        let (ok, l) = keyboard(&desc);
+        assert!(ok && l.has_report_ids && l.led_present);
+        assert_eq!((l.key_report_id, l.led_report_id), (1, 4));
+        assert_eq!((l.caps_lock_bit, l.led_report_bytes), (4, 1));
+    }
+
+    #[test]
+    fn keyboard_light_as_single_usages() {
+        // Usages before the page item, and 32-bit usages that name the page.
+        let late_page = [0x09, 0x01, 0x09, 0x02, 0x05, 0x08, 0x75, 0x01, 0x95, 0x02, 0x91, 0x02];
+        let paged = [
+            0x05, 0x01, 0x0B, 0x01, 0x00, 0x08, 0x00, 0x0B, 0x02, 0x00, 0x08, 0x00, 0x75, 0x01, 0x95, 0x02, 0x91, 0x02,
+        ];
+        for desc in [&late_page[..], &paged[..]] {
+            let (ok, l) = keyboard(desc);
+            assert!(ok && l.led_present && !l.has_report_ids);
+            assert_eq!((l.led_report_id, l.caps_lock_bit, l.led_report_bytes), (0, 1, 1));
+        }
+    }
+
+    #[test]
+    fn keyboard_without_a_usable_light() {
+        // Constant, array, too few fields for Caps Lock, another page.
+        for desc in [
+            [0x05, 0x08, 0x19, 0x01, 0x29, 0x05, 0x75, 0x01, 0x95, 0x05, 0x91, 0x01],
+            [0x05, 0x08, 0x19, 0x01, 0x29, 0x05, 0x75, 0x01, 0x95, 0x05, 0x91, 0x00],
+            [0x05, 0x08, 0x19, 0x01, 0x29, 0x05, 0x75, 0x01, 0x95, 0x01, 0x91, 0x02],
+            [0x05, 0x09, 0x19, 0x01, 0x29, 0x05, 0x75, 0x01, 0x95, 0x05, 0x91, 0x02],
+        ] {
+            let (ok, l) = keyboard(&desc);
+            assert!(ok && !l.led_present);
+        }
+        // An output report past the size limit is refused, not wrapped.
+        let huge = [
+            0x05, 0x08, 0x19, 0x01, 0x29, 0x05, 0x75, 0xFF, 0x96, 0x00, 0x10, 0x91, 0x02,
+        ];
+        let (ok, l) = keyboard(&huge);
+        assert!(!ok && !l.valid && !l.led_present);
+    }
+
+    #[test]
+    fn keys_in_two_reports_have_no_single_id() {
+        let desc = [
+            0x05, 0x07, 0x75, 0x08, 0x95, 0x06, 0x85, 0x01, 0x19, 0x00, 0x29, 0x65, 0x81, 0x00, 0x85, 0x03, 0x19, 0x00,
+            0x29, 0x65, 0x81, 0x00,
+        ];
+        let (ok, l) = keyboard(&desc);
+        assert!(ok && l.has_report_ids);
+        assert_eq!(l.key_report_id, 0);
     }
 }

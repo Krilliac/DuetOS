@@ -4,8 +4,8 @@
 >
 > **Execution context:** Kernel — IRQ for key/button events
 >
-> **Maturity:** PS/2 v0 + USB HID boot keyboard v0 + Bluetooth HID
-> keyboard v0 (decode path; transport driver pending)
+> **Maturity:** PS/2 keyboard and mouse v0 + USB HID keyboard, mouse and
+> gamepad v0 + Bluetooth LE HID v0 (not verified with a real radio)
 
 ## Overview
 
@@ -14,7 +14,7 @@ input subsystem into the kernel shell and the focused compositor
 window.
 
 ```
-[ HW: PS/2 controller / USB keyboard / BT keyboard / virtio-input ]
+[ HW: PS/2 controller / USB HID / Bluetooth HID / virtio-input ]
         |  IRQ / poll
 [ Driver: ps2 / xhci+hid / bluetooth (L2CAP→ATT-HOGP|HIDP) / virtio ]
         |
@@ -38,10 +38,10 @@ switch regardless of which bus carried the key.
 
 ## PS/2 Keyboard v0
 
-`kernel/drivers/input/ps2/`.
+`kernel/drivers/input/ps2kbd.{h,cpp}` and `ps2mouse.{h,cpp}`.
 
 - Legacy 8042 controller IRQ-driven path.
-- Scancode -> keycode translation with the standard set-2 mapping.
+- Scan code set 1, forced by the driver with 8042 translation off.
 - The first end-to-end IRQ-driven driver in the kernel (predates xHCI).
 
 Used as the default input device when `-machine` doesn't expose USB
@@ -64,8 +64,8 @@ task-context readers write only `g_ring_tail`, and overflow drops the
 incoming (newest) scan code rather than advancing `g_ring_tail` from
 IRQ context. The IRQ path and `Ps2KeyboardRead` (raw bytes, single-reader
 with `Cli()` check-then-block handoff) remain untouched for any future
-consumer that needs set-2 decoding, debugger-side view, or alternate
-keymap.
+consumer that needs the raw set-1 bytes, a debugger-side view, or an
+alternate keymap.
 
 ### Auto-repeat suppression is VirtualBox-only (F-002)
 
@@ -103,24 +103,38 @@ USB and Bluetooth keys alike.
   keyboards, is mapped on every layout.
 - Characters are ASCII: accented letters and dead keys are not typed yet.
 
-Host test: `test_keyboard_altgr_layouts`.
+A key's release names what its press sent, also when Shift, AltGr, Caps Lock
+or the layout changed while it was down. Each keyboard (PS/2, USB boot and
+NKRO, Bluetooth, virtio-input) remembers it in a `HeldKeys` table
+(`held_keys.h`). A PS/2 or virtio key that repeats as another character
+releases the first one before it presses the next.
+
+Host tests: `test_keyboard_altgr_layouts`, `test_xhci_keyboard_ep0`.
 
 ### Caps Lock and keyboard lights
 
 `caps_lock.h` is the one latch every local keyboard toggles and reads.
 Virtio-input, the on-screen keyboard and remote sessions keep their own.
 `keyboard_leds.{h,cpp}` runs the `kbd-cmd` task, which sends the light to the
-PS/2 keyboard (`0xED` and the mask) and to every USB keyboard (a one-byte
-output report), again when a keyboard is plugged in or the PS/2 controller
-wakes from sleep with Caps Lock on. The Settings repeat rate (`0xF3`) goes
-through the same task.
+PS/2 keyboard (`0xED` and the mask) and to every USB keyboard with a light (the
+output report its descriptor declares), again when a keyboard is plugged in. The
+Settings repeat rate (`0xF3`) goes through the same task. Both are sent again
+when the PS/2 controller wakes from sleep or its driver restarts, because the
+start-up resets the keyboard.
+
+Keyboard, mouse and controller answer through one data port, and their start-up
+polls it. `g_controller_mutex` (`ps2kbd.cpp`) keeps the two apart: a restart, a
+stop or a sleep of `drivers/input` holds it over both devices, `kbd-cmd` over
+both bytes of a command. A keyboard that gives no self-test result within 2 s of
+a reset is reset once more: it may have taken the first `0xFF` for the second
+byte of a command that was cut off.
 
 A PS/2 command waits asleep. While one byte is in flight, `IrqHandler` hands
 `0xFA` / `0xFE` to the task and keeps every other byte in the ring, so keys
 pressed around the acknowledgement are typed. A resend request repeats the
 byte, twice at most; a silent keyboard ends the command after 50 ms.
 
-Host test: `test_keyboard_leds`. Bluetooth keyboards toggle the latch but get
+Host tests: `test_keyboard_leds`, `test_ps2_restart`. Bluetooth keyboards toggle the latch but get
 no light yet.
 
 ## USB HID Boot Keyboard
@@ -145,6 +159,12 @@ xHCI interrupt-IN poll (`kernel/drivers/usb/xhci_init.cpp`
 - `Ps2KeyboardReadEvent` serves the inject ring and the PS/2 scan-code
   ring in turn while both hold data, so neither source can hold off the
   other (host test `tests/host/test_lg_ps2_inject_fairness.cpp`).
+- `KeyboardWakeReaderAfter` gives the reader task one internal wake event
+  after a set time without input (same host test). The elevation prompt uses
+  it to close by itself.
+- `KeyboardUnreadEvent` puts one event back: one slot, reader task only.
+  `Ps2KeyboardReadEvent` returns it ahead of both rings and does not pass it
+  through the Secure Attention filter again.
 
 ## USB HID Gamepad
 
@@ -193,17 +213,19 @@ cap of 8 are counted in `hid_ifaces_dropped` and logged rather than
 bound — revisit if hardware appears with more than eight HID
 interfaces on one device.
 
-The consumer side landed the same day. `SYS_GAMEPAD_STATE` (230)
-copies a fixed 44-byte `GamepadStateWire` — the slot's
+On the consumer side, `SYS_GAMEPAD_STATE` (230)
+copies a `GamepadStateWire` — the slot's
 `XINPUT_STATE` image, its `XINPUT_CAPABILITIES` image, a connected
 flag, and the connected-slot bitmask — out to a caller holding
 `kCapInput`, staged on the kernel stack and delivered in one
 `CopyToUser`. The guest supplies only a slot index and a buffer
-whose size must equal the wire size exactly; there is no write arm,
+whose size must equal either the v1 wire (44 bytes) or the v2 wire
+(48 bytes, adds battery type and level); there is no write arm,
 so ring 3 can read pad state but cannot inject reports. A
 disconnected slot is not an error — it returns `connected = 0` with
 zeroed pad state. `userland/libs/xinput1_4/xinput1_4.c` maps that
-wire to `XINPUT_STATE` / `XINPUT_CAPABILITIES`.
+wire to `XINPUT_STATE` / `XINPUT_CAPABILITIES`;
+`XInputGetBatteryInformation` uses the v2 wire.
 
 **Rumble & Force-Feedback (Wave 5):** `ParseConfigForHidBoot` also captures any
 optional Interrupt-OUT endpoint on gamepad interfaces (`kEpTypeInterruptOut = 3`);
@@ -216,16 +238,15 @@ dispatches the descriptor-driven or Xbox 360 rumble report outside the slot
 spinlock, and backs real `XInputSetState` (`xinput1_4.dll` / `xinput1_3.dll`,
 honouring `XInputEnable` mute zeroing) and `dinput8.dll` `IDirectInputEffect`
 force-feedback (`CreateEffect` / `EnumEffects` / `SendForceFeedbackCommand`).
-See [Roadmap item 22](../reference/Roadmap.md) for the remaining battery-level
-plumbing and [Design decision 065](../reference/Design-Decisions.md) for the
+See [Design decision 065](../reference/Design-Decisions.md) for the
 gamepad ABI split.
 
-## Bluetooth HID Keyboard
+## Bluetooth HID
 
 `kernel/net/bluetooth/hid.{h,cpp}`.
 
-- Single ACL ingress `BtHidDeliverAcl` for a (future) btusb/btuart
-  transport driver's IRQ path. Performs per-connection L2CAP
+- ACL ingress `BtHidDeliverAcl`, fed by the btusb and btuart
+  transports. Performs per-connection L2CAP
   fragment reassembly, B-frame decode, then routes by CID:
   - **BLE HOGP** (CID 0x0004 → ATT): a Handle Value Notification /
     Indication carrying the HID Input report.
@@ -241,27 +262,28 @@ gamepad ABI split.
   fragmented reassembly, and Report-ID strip, with KeyEvents
   captured (not injected) so the boot input stream stays clean.
 
-The btusb transport driver
-(`kernel/drivers/usb/btusb.{h,cpp}`, invoked via the `bt probe`
-shell command) is the real producer: it finds the USB Bluetooth
-controller, configures the bulk + interrupt-IN endpoints, sends
-HCI bring-up commands over EP0, and runs two RX pumps — bulk-IN
-ACL into `BtHidDeliverAcl`, and interrupt-IN HCI events into the
-diag layer / connection teardown.
+USB (`btusb`, [bound automatically](USB.md#automatic-binding-network-and-bluetooth))
+and legacy-UART H:4 controllers attach to `bt_host`, which does LE scan,
+connect, SMP pairing and HID-over-GATT for keyboard, mouse and gamepad. The HID layer drops input
+from any link `bt_host` has not authorised.
 
-GAPs (documented limits, not stubs): no connection manager (LE
-scan/connect + SMP pairing + GATT-HOGP discovery — an SMP-gated
-frontier), and only the boot keyboard report map is decoded. Once
-a link is up the ACL→keystroke path is live and self-tested.
+`bt scan` and `bt connect` find and pair a BLE keyboard, mouse or gamepad;
+`bt_host` then discovers its HID reports and registers the connection. When a
+link drops, every key and button still held is released. A UART controller is
+attached only by `bt uart`, bonds are lost at reboot, and none of it has been
+verified with a real radio. Limits and the pairing commands:
+[Bluetooth](Bluetooth.md).
 
 ## Mouse
 
 PS/2 mouse handling is wired alongside the keyboard. USB mice and absolute
-pointers feed the same packet ring from `kernel/drivers/usb/xhci_input.cpp`.
+pointers feed the same packet ring from `kernel/drivers/usb/xhci_input.cpp`:
+a report-descriptor layout path (16-bit X/Y, wheel, 5 buttons) with a
+boot-protocol fallback. High-DPI mice are not yet verified on real hardware.
 
 The mouse is a **producer/consumer pipeline with bounded
 backpressure**. The IRQ handler (`kernel/drivers/input/ps2mouse.cpp`)
-assembles the 3-byte protocol and pushes *decoded* `MousePacket`s
+assembles 3- or 4-byte (IntelliMouse wheel) packets and pushes *decoded* `MousePacket`s
 into a 32-slot ring; on overflow it drops the **oldest** packet and
 fires a `KLOG_ONCE_WARN` ("mouse packet ring full — consumer too
 slow"). The consumer is the `mouse-reader` task
@@ -302,7 +324,17 @@ at a screen edge, under the sensitivity setting or next to a second mouse;
 sensitivity does not apply to it. Coalescing keeps the last position.
 
 Host test: `test_hid_absolute_pointer`. `tools/test/usb-tablet-smoke.sh`
-measures the cursor on screen against several points (tolerance 2 pixels).
+finds the cursor's sprite on screen at several points (tolerance 2 pixels,
+within 2 s, `TABLET_COME_TIMEOUT`) and then checks that it stays there while
+the screen repaints by itself. On a failure it names what the guest did
+(crashed, stood still, cursor came late, never came, never left, not drawn)
+and keeps two pictures beside its log.
+
+Every pass that composes a whole frame has to put the cursor into it with
+`CursorOverlayInCompose()` before `FramebufferEndCompose()`: `DesktopCompose`,
+the sign-in screen (`GuiRepaint`, host test `test_login_cursor`) and the
+secure screen. A frame without it takes the cursor off the screen until the
+mouse moves again.
 
 ## Compositor Routing
 
@@ -326,22 +358,21 @@ Chrome Interactions" for the full chrome-press dispatch.
 
 ## Known Limits / GAPs
 
-- **No raw input** API (`Win32 GetRawInputData`) — the few PEs that
-  use it fall back to the message-pump path.
-- **Bluetooth connection manager not yet implemented** — the
-  btusb transport driver brings up the controller,
-  pumps ACL into the keyboard stack, and processes HCI events
-  (identity stamping, disconnect teardown). What is missing is LE
-  scan/connect + SMP pairing + GATT-HOGP discovery, so a real BT
-  keyboard can't yet associate on its own — a deliberate SMP-gated
-  frontier. Once a link is up the full ACL→keystroke decode is
-  live and self-tested. See [Bluetooth](Bluetooth.md#hid-keyboard).
-- **No IME / non-Latin layouts** — every layout types ASCII only. See
+- **No raw input**: `WM_INPUT` is never sent. `RegisterRawInputDevices`
+  currently reports success anyway, so a program that relies on raw input
+  gets no input from it.
+- **Bluetooth**: bonds are lost at reboot, UART controllers do not bind
+  automatically, classic (BR/EDR) devices cannot be searched for, and
+  nothing has been verified with a real radio. See
+  [Bluetooth](Bluetooth.md#known-limits--gaps).
+- **Non-Latin input**: every keyboard layout types ASCII only
+  ([Layouts](#layouts-altgr-and-the-iso-key)). An IME exists; CJK
+  dictionaries and a ring-3 candidate window are missing. See
   [Roadmap](../reference/Roadmap.md#ime--non-latin-input).
 
 ## Related Pages
 
 - [Driver Overview](Driver-Overview.md)
 - [USB](USB.md)
-- [Bluetooth](Bluetooth.md) — HID keyboard upper stack
+- [Bluetooth](Bluetooth.md) — HCI host stack and HID upper layer
 - [Compositor and Window Manager](../subsystems/Compositor.md)

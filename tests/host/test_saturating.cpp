@@ -32,6 +32,9 @@
 //     - non-overflowing add commits and returns the new value
 //     - overflow clamps to type-max and stores it
 //     - at-max + n stays at type-max (no spurious bump)
+//   AtomicSaturating<T> wrapper:
+//     - the same clamping through ++ and +=, assignment, conversion
+//     - no step is lost when several threads count at once
 //
 // Note: SatLogClamp is stubbed (sat_log_count tracks how many
 // clamps fired). The test relies on that count to verify that the
@@ -43,13 +46,17 @@
 #include "util/saturating.h"
 
 #include <atomic>
+#include <thread>
+#include <vector>
 
 using duetos::u16;
 using duetos::u32;
 using duetos::u64;
 using duetos::u8;
+using duetos::util::AtomicSaturating;
 using duetos::util::SatAdd;
 using duetos::util::SatAtomicAdd;
+using duetos::util::SatAtomicU64;
 using duetos::util::SatMul;
 using duetos::util::SatSub;
 using duetos::util::SatU16;
@@ -301,6 +308,63 @@ int main()
         EXPECT_EQ(r, 0xFFFFFFFFu);
         EXPECT_EQ(v, 0xFFFFFFFFu);
         EXPECT_EQ(g_sat_log_count, 0ull);
+    }
+
+    // ----- AtomicSaturating -------------------------------------
+    {
+        reset_log();
+        SatAtomicU64 c = 0;
+        EXPECT_EQ(++c, 1ull);
+        EXPECT_EQ(c += 41ull, 42ull);
+        EXPECT_EQ(c += 0ull, 42ull);
+        EXPECT_EQ(static_cast<u64>(c), 42ull);
+        c = 0;
+        EXPECT_EQ(static_cast<u64>(c), 0ull);
+        EXPECT_EQ(g_sat_log_count, 0ull);
+        // One below the maximum: reaches it without a clamp, then stays.
+        c = 0xFFFFFFFFFFFFFFFEull;
+        EXPECT_EQ(++c, 0xFFFFFFFFFFFFFFFFull);
+        EXPECT_EQ(g_sat_log_count, 0ull);
+        EXPECT_EQ(++c, 0xFFFFFFFFFFFFFFFFull);
+        EXPECT_EQ(g_sat_log_count, 1ull);
+        c = 2;
+        EXPECT_EQ(c += 0xFFFFFFFFFFFFFFFFull, 0xFFFFFFFFFFFFFFFFull);
+        EXPECT_EQ(g_sat_log_count, 2ull);
+    }
+    // A narrow type clamps at its own maximum, not after promotion to int.
+    {
+        reset_log();
+        AtomicSaturating<u8> c{u8{254}};
+        EXPECT_EQ(static_cast<int>(++c), 255);
+        EXPECT_EQ(static_cast<int>(++c), 255);
+        EXPECT_EQ(g_sat_log_count, 1ull);
+    }
+    {
+        static_assert(sizeof(SatAtomicU64) == sizeof(u64));
+        static SatAtomicU64 counts[2] = {};
+        std::vector<std::thread> threads;
+        for (int t = 0; t < 4; ++t)
+        {
+            threads.emplace_back(
+                []
+                {
+                    for (int i = 0; i < 50000; ++i)
+                    {
+                        ++counts[0];
+                        counts[1] += 3ull;
+                    }
+                });
+        }
+        while (static_cast<u64>(counts[0]) < 1000)
+        {
+            std::this_thread::yield();
+        }
+        for (std::thread& t : threads)
+        {
+            t.join();
+        }
+        EXPECT_EQ(static_cast<u64>(counts[0]), 200000ull);
+        EXPECT_EQ(static_cast<u64>(counts[1]), 600000ull);
     }
 
     return duetos_host_test::finish_main("test_saturating");

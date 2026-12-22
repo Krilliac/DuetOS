@@ -39,6 +39,7 @@ inline constexpr u16 kOcfSetEventMask = 0x0001u;       // OGF 0x03
 inline constexpr u16 kOcfLeSetEventMask = 0x0001u;     // OGF 0x08
 inline constexpr u16 kOcfLeCreateConnection = 0x000Du; // OGF 0x08
 inline constexpr u16 kOcfLeCreateConnectionCancel = 0x000Eu;
+inline constexpr u16 kOcfLeConnectionUpdate = 0x0013u;
 inline constexpr u16 kOcfLeEnableEncryption = 0x0019u;
 inline constexpr u16 kOcfLeLtkRequestNegativeReply = 0x001Bu;
 
@@ -50,6 +51,7 @@ inline constexpr u8 kLeSubEvtEnhancedConnectionComplete = 0x0Au;
 
 // HCI status / disconnect reasons used here.
 inline constexpr u8 kHciStatusUnknownConnectionId = 0x02u;
+inline constexpr u8 kHciStatusCommandDisallowed = 0x0Cu;
 inline constexpr u8 kHciReasonRemoteUserTerminated = 0x13u;
 inline constexpr u8 kHciReasonAuthFailure = 0x05u;
 
@@ -85,6 +87,10 @@ inline constexpr u64 kHciEventMaskDuetOs = 0x00001FFFFFFFFFFFull | (1ull << 47) 
 /// Update Complete, Read Remote Features Complete, LTK Request, Enhanced
 /// Connection Complete (bit 9).
 inline constexpr u64 kLeEventMaskDuetOs = 0x1Full | (1ull << 9);
+
+/// Are these link settings in range (Vol 4 Part E 7.8.12), and is the
+/// supervision timeout longer than two events the peripheral may skip to?
+bool LeConnParamsValid(u16 interval_min, u16 interval_max, u16 latency, u16 timeout);
 
 struct LeAddress
 {
@@ -150,6 +156,8 @@ u32 HciBuildLeSetEventMask(u8* out, u32 cap, u64 mask);
 u32 HciBuildLeCreateConnection(u8* out, u32 cap, u16 scan_interval, u16 scan_window, const LeAddress& peer,
                                u8 own_addr_type, u16 interval_min, u16 interval_max, u16 latency, u16 timeout);
 u32 HciBuildLeCreateConnectionCancel(u8* out, u32 cap);
+u32 HciBuildLeConnectionUpdate(u8* out, u32 cap, u16 handle, u16 interval_min, u16 interval_max, u16 latency,
+                               u16 timeout);
 u32 HciBuildDisconnect(u8* out, u32 cap, u16 handle, u8 reason);
 /// `ltk` / `rand` in HCI order (LSB first).
 u32 HciBuildLeEnableEncryption(u8* out, u32 cap, u16 handle, const u8 rand[8], u16 ediv, const u8 ltk[16]);
@@ -186,6 +194,12 @@ struct LeConnection
     u16 latency;
     u16 supervision_timeout;
     bool encrypted;
+    bool update_pending; // LE Connection Update sent, not completed
+    // Disconnect was called. It stays true until the link is gone.
+    bool closing;
+    bool close_due; // the command did not go out or failed: again at close_at_ms
+    u8 close_reason;
+    u64 close_at_ms;
 };
 
 struct LeConnParams
@@ -212,6 +226,18 @@ struct LeConnListener
     void (*on_encryption)(void* ctx, u16 handle, u8 status, bool enabled); // may be null
 };
 
+/// LE Create Connection runs in the controller until a link forms or the host
+/// cancels it, so every attempt has a deadline. A user may still be reaching
+/// for the device; an automatic attempt answers an advert just received.
+inline constexpr u64 kLeUserConnectTimeoutMs = 20000u;
+inline constexpr u64 kLeAutoConnectTimeoutMs = 5000u;
+/// How long to wait for the LE Connection Complete that answers a cancel.
+inline constexpr u64 kLeCancelTimeoutMs = 2000u;
+/// How long StartScan refuses after the controller refused to scan.
+inline constexpr u64 kLeScanRetryDelayMs = 2000u;
+/// How long to wait before a disconnect that failed is sent again.
+inline constexpr u64 kLeDisconnectRetryDelayMs = 2000u;
+
 using LeCommandSink = bool (*)(void* ctx, const u8* cmd, u32 len);
 
 class LeConnManager
@@ -224,15 +250,31 @@ class LeConnManager
     /// Send Set Event Mask + LE Set Event Mask.
     bool ConfigureController();
 
+    /// False if the commands cannot be queued, and for kLeScanRetryDelayMs
+    /// after a start failed. A start that the controller refuses later, or
+    /// never answers, returns the state from Scanning to Idle: call again.
     bool StartScan(bool active, u16 interval, u16 window, bool filter_duplicates);
     bool StopScan();
+    /// Not Scanning, but the controller may be: a start whose answer was lost,
+    /// or a stop that failed. False for kLeScanRetryDelayMs after the failure.
+    bool ScanStopDue() const { return scan_enabled_ && now_ms_ >= scan_retry_at_ms_; }
     void ClearScanResults();
 
     /// Stops an active scan first (controllers may reject initiating
-    /// while scanning), then issues LE Create Connection.
-    bool Connect(const LeAddress& peer, const LeConnParams& p);
+    /// while scanning), then issues LE Create Connection. The attempt is
+    /// cancelled `timeout_ms` after the last Tick time; Tick first.
+    bool Connect(const LeAddress& peer, const LeConnParams& p, u64 timeout_ms = kLeUserConnectTimeoutMs);
     bool CancelConnect();
+    /// Enforce the connection-attempt deadline. `now_ms` is a monotonic
+    /// clock. Call it periodically and before Connect.
+    void Tick(u64 now_ms);
+    /// End a link. False only if there is no such link: a command that finds
+    /// the queue full, is refused or gets no answer is sent again by Tick.
     bool Disconnect(u16 handle, u8 reason);
+    /// Change a link's settings. False if they are invalid, or while an
+    /// earlier update of this link is unfinished: the peer triggers these,
+    /// and must not fill the command queue.
+    bool UpdateConnection(u16 handle, u16 interval_min, u16 interval_max, u16 latency, u16 timeout);
     bool StartEncryption(u16 handle, const u8 ltk[16], u16 ediv, const u8 rand[8]);
 
     /// Feed one full HCI event packet (header + params). Returns true if
@@ -255,18 +297,30 @@ class LeConnManager
     static void AdvTrampoline(void* ctx, const LeAdvReport& r);
     bool HandleLeMeta(const u8* params, u32 len);
     void ConnectionComplete(const LeConnectionCompleteEvt& e);
+    void AttemptFailed(u8 status);
+    bool SendScanCommand(const u8* cmd, u32 len);
+    void ScanCommandDone(u16 opcode, u8 status);
+    void SendDisconnect(LeConnection& c);
+    void DisconnectFailed();
     LeConnection* FindMut(u16 handle);
 
     LeCommandSink sink_ = nullptr;
     void* sink_ctx_ = nullptr;
     LeConnListener listener_{};
     LeManagerState state_ = LeManagerState::Idle;
-    bool scan_enabled_ = false;
+    bool scan_enabled_ = false; // the controller scans, or may do so
+    bool scan_params_ok_ = false;
+    u32 scan_cmds_pending_ = 0u; // scan commands without a result yet
+    u64 scan_retry_at_ms_ = 0u;
     LeAddress pending_peer_{};
+    u64 now_ms_ = 0u;
+    u64 attempt_since_ms_ = 0u; // start of the attempt, then of its cancel
+    u64 attempt_timeout_ms_ = 0u;
     u64 malformed_ = 0u;
     u32 scan_seq_ = 0u;
     LeScanResult results_[kLeMaxScanResults] = {};
     LeConnection conns_[kLeMaxConnections] = {};
+    LeConnection refused_{}; // a link that found conns_ full; only ever closing
 };
 
 } // namespace duetos::net::bluetooth

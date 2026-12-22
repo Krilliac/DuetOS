@@ -509,7 +509,8 @@ void IoUringCloseFd(u32 slot_idx);
 
 /// Process-teardown hook (`ProcessDestroy` / `exit_group`). Unmaps any live
 /// borrowed ring mmaps owned by `pid`, marks owned rings closing, wakes waiters,
-/// and reclaims drained slots.
+/// and reclaims drained slots. A mapping the address space refuses to remove
+/// keeps its frames until the process has exited.
 void IoUringDetachProcess(u64 pid);
 
 /// Drain up to `to_submit` SQEs; with `IORING_ENTER_GETEVENTS` wait until at
@@ -534,12 +535,16 @@ i64 IoUringRegisterRing(core::Process* caller, u32 slot_idx, u32 opcode, u64 use
 i64 IoUringTryMmap(core::Process* p, u64 addr, u64 len, u64 prot, u64 flags, u64 fd, u64 off);
 
 /// Unmap any borrowed io_uring ring mappings falling within `[addr, addr + len)`
-/// and drop their `map_refs`. Returns number of pages unmapped.
-/// Called only from Linux `DoMunmap`, after its mseal check and with `p`'s
-/// `vm_transaction_lock` held. Must never take `vm_transaction_lock` itself:
-/// the order is vm_transaction_lock -> g_io_uring_lock, and `g_io_uring_lock`
-/// is dropped before every address-space edit.
-u64 IoUringUnmapRange(core::Process* p, u64 addr, u64 len);
+/// and drop their `map_refs`. Returns the number of pages unmapped, or
+/// `kIoUringErrBusy` when the address space refuses one of the mappings (a
+/// kernel write lease covers a page): that mapping and its frames stay as they
+/// were, mappings handled before it are gone.
+/// Called from Linux `DoMunmap`, after its mseal check, and from the execve
+/// commit, both with `p`'s `vm_transaction_lock` held. Must never take
+/// `vm_transaction_lock` itself: the order is vm_transaction_lock ->
+/// g_io_uring_lock, and `g_io_uring_lock` is dropped before every
+/// address-space edit.
+i64 IoUringUnmapRange(core::Process* p, u64 addr, u64 len);
 
 /// Boot-time kernel self-test (`[io-uring-selftest] PASS ...`).
 void IoUringSelfTest();

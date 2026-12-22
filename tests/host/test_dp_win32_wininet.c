@@ -3,6 +3,8 @@
  * request line, atomic handle allocation, and the INTERNET_BUFFERS members
  * InternetReadFileEx uses. Includes the shipping
  * wininet.c with SYS_SOCKET_OP and SYS_SETLASTERROR replaced by mocks. */
+#define _POSIX_C_SOURCE 200809L /* pthread_barrier_t */
+
 #include "w2a_c_check.h"
 #include "w2a_sock_mock.h"
 
@@ -127,6 +129,28 @@ static void test_truncated_bodies(void)
     w2a_sock_reset();
     w2a_sock_add_segment("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nhel\r\n2\r\nlo\r\n0\r\n\r\n");
     expect_body("hello");
+}
+
+#include "w2a_chunk_limits.h"
+
+static void query_until_error(void)
+{
+    Chain c = open_get();
+    W2A_EXPECT(HttpSendRequestA(c.request, (const char*)0, 0, (void*)0, 0) == 1);
+    int failed = 0;
+    for (int i = 0; i < 8 && !failed; ++i)
+    {
+        char body[64];
+        DWORD avail = 0;
+        DWORD got = 0;
+        g_w2a_last_error = 0;
+        failed = !InternetQueryDataAvailable(c.request, &avail, 0, 0);
+        if (!failed &&
+            (avail == 0 || !InternetReadFile(c.request, body, avail < sizeof(body) ? avail : sizeof(body), &got)))
+            break;
+    }
+    W2A_EXPECT(failed && g_w2a_last_error == 12152u);
+    close_chain(&c);
 }
 
 static void test_data_available_after_buffer_drains(void)
@@ -342,6 +366,55 @@ static void test_read_file_ex_buffers(void)
         W2A_EXPECT(canary[i] == 0);
 }
 
+/* Two threads close one handle: the second close starts while the first is
+ * inside the socket close, and the program opens another request before the
+ * first one finishes. The socket is closed once and the new request lives. */
+static void test_close_during_close(void)
+{
+    w2a_sock_reset();
+    w2a_sock_add_segment("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+    g_blocked = open_get();
+    W2A_EXPECT(HttpSendRequestA(g_blocked.request, (const char*)0, 0, (void*)0, 0) == 1);
+    g_reopened = (HANDLE)0;
+    g_w2a_sock.on_close = reopen_blocked_request;
+    InternetCloseHandle(g_blocked.request);
+    W2A_EXPECT(g_w2a_sock.op_count[W2A_SOP_CLOSE] == 1);
+    W2A_EXPECT(g_reopened != (HANDLE)0);
+    g_blocked.request = g_reopened;
+    w2a_sock_reset();
+    w2a_sock_add_segment("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+    W2A_EXPECT(HttpSendRequestA(g_blocked.request, (const char*)0, 0, (void*)0, 0) == 1);
+    close_chain(&g_blocked);
+}
+
+static HANDLE g_stale_request;
+
+static void close_stale_request(void)
+{
+    InternetCloseHandle(g_stale_request);
+}
+
+/* InternetOpenUrl takes the slot of a request that is closed a second time
+ * while the new one is still connecting: its handle does not exist yet, so the
+ * late close must not end it. */
+static void test_late_close_spares_open_url(void)
+{
+    w2a_sock_reset();
+    w2a_sock_add_segment("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+    HANDLE session = InternetOpenA("dp", 1, (const char*)0, (const char*)0, 0);
+    HANDLE connect = InternetConnectA(session, "example.com", 80, (const char*)0, (const char*)0, 3, 0, 0);
+    g_stale_request = HttpOpenRequestA(connect, "GET", "/", (const char*)0, (const char*)0, (const char**)0, 0, 0);
+    InternetCloseHandle(g_stale_request);
+    g_w2a_sock.on_recv = close_stale_request;
+    HANDLE h = InternetOpenUrlA(session, "http://example.com/", (const char*)0, 0, 0, 0);
+    W2A_EXPECT(h == g_stale_request); /* the same slot, or this proves nothing */
+    char body[8];
+    W2A_EXPECT(h != (HANDLE)0 && read_all(h, body, sizeof(body)) == 1 && strcmp(body, "ok") == 0);
+    InternetCloseHandle(h);
+    InternetCloseHandle(connect);
+    InternetCloseHandle(session);
+}
+
 static int g_slot_owner[256];
 static int g_slot_shared;
 
@@ -372,15 +445,97 @@ static void test_concurrent_handle_allocation(void)
     W2A_EXPECT(g_slot_shared == 0);
 }
 
+static int set_own_timeout(HANDLE h)
+{
+    DWORD ms = 1000;
+    return InternetSetOptionA(h, 6u /* INTERNET_OPTION_RECEIVE_TIMEOUT */, &ms, sizeof(ms));
+}
+
+static HANDLE g_shared_session;
+static HANDLE g_own_session;
+static pthread_barrier_t g_close_barrier;
+static int g_own_handle_lost;
+
+#define CLOSE_ROUNDS 20000
+
+static void* close_worker(void* arg)
+{
+    (void)arg;
+    for (int i = 0; i < CLOSE_ROUNDS; ++i)
+    {
+        pthread_barrier_wait(&g_close_barrier);
+        InternetCloseHandle(g_shared_session);
+        pthread_barrier_wait(&g_close_barrier);
+    }
+    return 0;
+}
+
+/* Opens and uses handles of another kind meanwhile: no stale close names them. */
+static void* own_handle_worker(void* arg)
+{
+    (void)arg;
+    for (int i = 0; i < CLOSE_ROUNDS * 2; ++i)
+    {
+        HANDLE h = InternetConnectA(g_own_session, "example.com", 80, (const char*)0, (const char*)0, 3, 0, 0);
+        if (h == (HANDLE)0)
+            continue;
+        if (!set_own_timeout(h))
+            __atomic_store_n(&g_own_handle_lost, 1, __ATOMIC_SEQ_CST);
+        InternetCloseHandle(h);
+    }
+    return 0;
+}
+
+static void test_concurrent_close_of_one_handle(void)
+{
+    pthread_t threads[3];
+    g_own_session = InternetOpenA("dp", 1, (const char*)0, (const char*)0, 0);
+    W2A_EXPECT(pthread_barrier_init(&g_close_barrier, 0, 3) == 0);
+    W2A_EXPECT(pthread_create(&threads[0], 0, close_worker, 0) == 0);
+    W2A_EXPECT(pthread_create(&threads[1], 0, close_worker, 0) == 0);
+    W2A_EXPECT(pthread_create(&threads[2], 0, own_handle_worker, 0) == 0);
+    for (int i = 0; i < CLOSE_ROUNDS; ++i)
+    {
+        g_shared_session = InternetOpenA("dp", 1, (const char*)0, (const char*)0, 0);
+        pthread_barrier_wait(&g_close_barrier);
+        pthread_barrier_wait(&g_close_barrier);
+    }
+    for (int i = 0; i < 3; ++i)
+        pthread_join(threads[i], 0);
+    pthread_barrier_destroy(&g_close_barrier);
+    InternetCloseHandle(g_own_session);
+    W2A_EXPECT(g_own_handle_lost == 0);
+}
+
+/* Handle values no open returned: kind 0 (what a free slot holds), a slot past
+ * the pool, an unknown kind, no magic, more than 16 bits. */
+static void test_made_up_handles(void)
+{
+    static const unsigned long long kBad[] = {0x4000u, 0x4001u, 0x4005u,  0x41ffu, 0x4106u,
+                                              0x4f00u, 0x100u,  0x14100u, ~0ull};
+    w2a_sock_reset();
+    for (unsigned i = 0; i < sizeof(kBad) / sizeof(kBad[0]); ++i)
+    {
+        HANDLE h = (HANDLE)kBad[i];
+        W2A_EXPECT(set_own_timeout(h) == 0);
+        W2A_EXPECT(InternetCloseHandle(h) == 0);
+    }
+}
+
 int main(void)
 {
     test_headers_in_many_pieces();
     test_truncated_bodies();
+    test_chunk_framing_limits(query_until_error);
     test_data_available_after_buffer_drains();
     test_timeouts();
     test_control_characters_refused();
     test_close_while_blocked();
     test_read_file_ex_buffers();
+    test_made_up_handles();
     test_concurrent_handle_allocation();
+    test_close_during_close();
+    test_late_close_spares_open_url();
+    test_concurrent_close_of_one_handle();
     return w2a_finish("dp_win32_wininet");
 }
