@@ -2568,6 +2568,39 @@ void TestChangePasswordLocksAgain()
     ResetCleanAuth();
 }
 
+// The sign-in form starts in the user-name field, so a password typed there
+// arrives as a user name. It must not be kept in the security event list.
+void TestUnknownUserNameIsNotRecorded()
+{
+    using namespace duetos::core;
+    using duetos::security::EventKind;
+    ResetCleanAuth();
+    duetos::security::g_events.clear();
+    EXPECT_FALSE(AuthVerify("hunter2-secret", ""));
+    EXPECT_FALSE(AuthLogin("hunter2-secret", "x"));
+    EXPECT_FALSE(AuthVerifyOneTimePassword("hunter2-secret", "x"));
+    u32 failures = 0;
+    for (const auto& ev : duetos::security::g_events)
+    {
+        EXPECT_TRUE(ev.tag.find("hunter2") == std::string::npos);
+        if (ev.kind == EventKind::AuthLoginFailure)
+        {
+            ++failures;
+            EXPECT_FALSE(ev.tag.empty());
+            EXPECT_TRUE(ev.aux1 != 0 && ev.aux1 != 1); // told apart from "wrong password" and "locked"
+        }
+    }
+    EXPECT_EQ(failures, 3u);
+
+    // An existing account is still named.
+    EXPECT_TRUE(AuthAddUser("bob", "bob-right-pw", AuthRole::User));
+    duetos::security::g_events.clear();
+    EXPECT_FALSE(AuthVerify("bob", "nope"));
+    EXPECT_EQ(duetos::security::g_events.size(), std::size_t{1});
+    EXPECT_EQ(duetos::security::g_events.back().tag, std::string("bob"));
+    ResetCleanAuth();
+}
+
 void TestSelfTestsAndLockContract()
 {
     using namespace duetos::core;
@@ -2653,6 +2686,7 @@ int main()
     TestSessionChangeHook();
     TestLockoutDoesNotOutliveAReboot();
     TestChangePasswordLocksAgain();
+    TestUnknownUserNameIsNotRecorded();
     TestSelfTestsAndLockContract();
     return ::duetos_host_test::finish_main("tests/host/test_auth_persist_wave22.cpp");
 }
