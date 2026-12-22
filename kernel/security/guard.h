@@ -1,6 +1,7 @@
 #pragma once
 
 #include "security/guard_mitigations.h"
+#include "security/guard_pe_imports.h"
 #include "util/types.h"
 
 /*
@@ -75,7 +76,7 @@ enum FindingCode : u32
     kFindingPeSuspicious = 4,        // PE imports 2+ from the suspicious-API family
     kFindingElfWx = 5,               // ELF has a PT_LOAD segment that is both W and X
     kFindingHighEntropy = 6,         // image contains a region with Shannon entropy > 7.0
-    kFindingPeNoImports = 7,         // PE with zero import descriptors (classic packer signature)
+    kFindingPeNoImports = 7,         // PE whose import directory is empty (packer) or unreadable
     kFindingMitigationViolation = 8, // image violates its Per-Image Exploit Guard mitigation policy
 };
 
@@ -105,7 +106,17 @@ struct ImageDescriptor
     // Allowlist hits, the hash deny list and "always" exceptions key on it, so
     // a header prefix never stands in for the image.
     const u8* full_sha256 = nullptr;
+    // What the whole PE file imports (GuardSummarizePeImports), required when
+    // `bytes` is only a prefix; nullptr means `bytes`/`size` is the whole image.
+    const PeImportSummary* pe_imports = nullptr;
 };
+
+/// Fill `out` for a PE of which only the first `prefix_len` bytes are in
+/// memory; `read_at` reads the rest. When the import data cannot be read (or
+/// there is no memory for the read buffer) the summary says so and Gate does
+/// not allow the image on it. Task context: reads the file.
+void GuardSummarizePeImports(const u8* prefix, u64 prefix_len, u64 file_len, PeImportReadFn read_at, void* ctx,
+                             PeImportSummary* out);
 
 /// Scan an image and produce a Report. Pure function — no side
 /// effects, no prompts, no state changes. Always safe to call

@@ -19111,3 +19111,20 @@ Rejected:
 - W1C of EventOverflow in the drain (the old code): the unit stays stopped and
   nothing records that it needs a restart.
 - Forcing EventLogEn=0 while EventLogRun=1: the spec gives no such step.
+
+## 2026-12-21 - The image guard judges a streamed PE by its import tables
+
+For a PE of which only the header prefix is in memory, `GuardSummarizePeImports`
+reads the import and delay-import tables through the loader's byte source.
+Import data that cannot be followed is a Warn, never an Allow. An image held
+whole keeps the text search for injection names and gets a descriptor count in
+place of the search for ".dll".
+
+Rejected:
+- Judging names from the tables for every image: the text search also finds
+  names a small program passes to `GetProcAddress`, so this would weaken it.
+- Scanning the whole streamed file as text while it is hashed: large ordinary
+  programs (browsers, engines, debuggers) carry these names as strings, and
+  the scan would refuse them again for being large.
+- Allowing a streamed image whose tables cannot be read: a damaged table would
+  be the way past the check.

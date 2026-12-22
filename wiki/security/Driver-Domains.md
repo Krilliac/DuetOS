@@ -139,8 +139,13 @@ For trust, two adjacent primitives complement domains:
 
 - **`guard.h`** — image loading gate. Inspects native ELF and Windows
   PE images for suspicious patterns (W+X sections, name-denylist,
-  packer-no-imports). Modes: `Advisory` (default, scans and logs),
-  `Enforce` (prompts Warn / Deny).
+  injection-family imports, an empty or unreadable import directory).
+  Modes: `Enforce` (boot default, prompts on Warn / Deny and refuses when
+  nobody answers), `Advisory` (scans and logs). A PE over 16 MiB is loaded
+  with only a 64 KiB prefix in memory; its import and delay-import tables
+  are read from the file (`guard_pe_imports.h`), so its size changes the
+  verdict in neither direction. GAP: names such a file holds only as
+  strings (for `GetProcAddress`) are not seen; in a smaller file they are.
 - **`canary.h`** — filesystem self-defense walls. Registered canary
   paths + per-boot randomised honeypot file names. Touches fire
   `CanaryTouch` events into the security event ring. The

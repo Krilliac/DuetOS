@@ -29,6 +29,7 @@
 #include "security/guard_boot_policy.h"
 #include "security/guard_exploit_load.h"
 #include "security/guard_image_digest.h"
+#include "security/guard_pe_imports.h"
 
 #include "arch/x86_64/cpu.h"
 #include "security/event_ring.h"
@@ -43,6 +44,7 @@
 #include "time/tick.h"
 #include "crypto/sha256.h"
 #include "log/klog.h"
+#include "mm/kheap.h"
 #include "sync/adaptive_mutex.h"
 #include "sync/spinlock.h"
 #include "util/string.h"
@@ -225,7 +227,22 @@ constexpr const char* kSuspiciousApis[] = {
     "CreateRemoteThread", "NtCreateThreadEx", "ZwCreateThreadEx", "WriteProcessMemory", "ReadProcessMemory",
     "VirtualAllocEx",     "VirtualProtectEx", "SetWindowsHookEx", "SetThreadContext",   "QueueUserAPC",
 };
+constexpr bool IsApi(const char* have, const char* want)
+{
+    while (*have != '\0' && *have == *want)
+    {
+        ++have;
+        ++want;
+    }
+    return *have == *want;
+}
+// Indexes of the pair that is refused, not only warned about.
+constexpr u32 kApiCreateRemoteThread = 0;
+constexpr u32 kApiWriteProcessMemory = 3;
 constexpr u32 kSuspiciousApiCount = sizeof(kSuspiciousApis) / sizeof(kSuspiciousApis[0]);
+static_assert(kSuspiciousApiCount <= 32, "one bit each in PeImportSummary::api_mask");
+static_assert(IsApi(kSuspiciousApis[kApiCreateRemoteThread], "CreateRemoteThread"));
+static_assert(IsApi(kSuspiciousApis[kApiWriteProcessMemory], "WriteProcessMemory"));
 
 // ---------------------------------------------------------------
 // String + hash helpers (no libc in kernel).
@@ -365,8 +382,13 @@ Verdict CheckHashDeny(const ImageDescriptor& desc, Report& r)
 // - If BOTH CreateRemoteThread and WriteProcessMemory appear ==> Deny
 //   (the classic CreateRemoteThread-based process injection combo).
 // - Else if >= 2 of the suspicious-API list appear ==> Warn.
-// - Else if zero imports AND the PE-header magic is present ==> Warn
+// - Else if the import directory cannot be read or is empty ==> Warn
 //   (likely packed / self-contained loader — worth a prompt).
+//
+// "Appear" is a text search of the bytes in memory, which also finds names a
+// program hands to GetProcAddress, plus the import tables of a streamed image.
+// GAP: a streamed image's names outside its import tables are not seen —
+// revisit if the guard ever scans the whole file while it is hashed.
 Verdict CheckPeImports(const ImageDescriptor& desc, Report& r)
 {
     if (desc.kind != ImageKind::WindowsPE)
@@ -379,9 +401,26 @@ Verdict CheckPeImports(const ImageDescriptor& desc, Report& r)
     if (desc.bytes[0] != 'M' || desc.bytes[1] != 'Z')
         return Verdict::Allow;
 
-    const bool has_crt = BytesContain(desc.bytes, desc.size, "CreateRemoteThread");
-    const bool has_wpm = BytesContain(desc.bytes, desc.size, "WriteProcessMemory");
-    if (has_crt && has_wpm)
+    PeImportSummary imports{};
+    if (desc.pe_imports != nullptr)
+    {
+        imports = *desc.pe_imports;
+    }
+    else
+    {
+        // Whole image: the text search below covers the names, count only.
+        const PeImportSource whole{desc.bytes, desc.size, desc.size, nullptr, nullptr, nullptr, 0};
+        imports = PeSummarizeImports(whole, nullptr, 0);
+    }
+
+    u32 seen = imports.api_mask;
+    for (u32 i = 0; i < kSuspiciousApiCount; ++i)
+    {
+        if (BytesContain(desc.bytes, desc.size, kSuspiciousApis[i]))
+            seen |= 1u << i;
+    }
+    constexpr u32 kPair = (1u << kApiCreateRemoteThread) | (1u << kApiWriteProcessMemory);
+    if ((seen & kPair) == kPair)
     {
         AppendFinding(r, kFindingPeInjection, "CreateRemoteThread + WriteProcessMemory");
         return Verdict::Deny;
@@ -390,7 +429,7 @@ Verdict CheckPeImports(const ImageDescriptor& desc, Report& r)
     u32 hits = 0;
     for (u32 i = 0; i < kSuspiciousApiCount; ++i)
     {
-        if (BytesContain(desc.bytes, desc.size, kSuspiciousApis[i]))
+        if ((seen & (1u << i)) != 0)
             ++hits;
     }
     if (hits >= 2)
@@ -399,13 +438,19 @@ Verdict CheckPeImports(const ImageDescriptor& desc, Report& r)
         return Verdict::Warn;
     }
 
-    // No-imports heuristic: if the PE import-dir table is blank
-    // (the ASCII byte "api-ms-" / ".dll" stringprint is absent)
-    // the image is either a loader / packer or a stripped binary.
-    const bool has_dll_literal = BytesContain(desc.bytes, desc.size, ".dll");
-    if (!has_dll_literal)
+    // Import data the walk cannot follow is not evidence of anything
+    // harmless: never Allow on it.
+    if (!imports.readable)
     {
-        AppendFinding(r, kFindingPeNoImports, "no .dll references in image");
+        AppendFinding(r, kFindingPeNoImports, "import directory unreadable");
+        return Verdict::Warn;
+    }
+    // No imports: a loader / packer or a stripped binary. A DLL without
+    // imports is ordinary (resources, leaf code), so one that names a DLL
+    // somewhere, usually itself in its export directory, passes.
+    if (imports.descriptor_count == 0 && !(imports.is_dll && BytesContain(desc.bytes, desc.size, ".dll")))
+    {
+        AppendFinding(r, kFindingPeNoImports, "empty import directory");
         return Verdict::Warn;
     }
     return Verdict::Allow;
@@ -1781,6 +1826,19 @@ void MitigationSelfTest()
 // ---------------------------------------------------------------
 // Public API.
 // ---------------------------------------------------------------
+
+void GuardSummarizePeImports(const u8* prefix, u64 prefix_len, u64 file_len, PeImportReadFn read_at, void* ctx,
+                             PeImportSummary* out)
+{
+    constexpr u64 kScratchBytes = 64 * 1024;
+    *out = PeImportSummary{};
+    auto* scratch = static_cast<u8*>(mm::KMalloc(kScratchBytes));
+    if (scratch == nullptr)
+        return;
+    const PeImportSource src{prefix, prefix_len, file_len, read_at, ctx, scratch, kScratchBytes};
+    *out = PeSummarizeImports(src, kSuspiciousApis, kSuspiciousApiCount);
+    mm::KFree(scratch);
+}
 
 Report Inspect(const ImageDescriptor& desc)
 {

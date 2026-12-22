@@ -4655,6 +4655,14 @@ PeLoadResult PeLoadInternal(const u8* file, u64 file_len, const PeByteSource* st
     duetos::security::ImageDescriptor gd{duetos::security::ImageKind::WindowsPE,
                                          program_name != nullptr ? program_name : "(pe)", file, file_len,
                                          have_hash ? host_sha : nullptr};
+    // The import data of a streamed image lies outside the prefix in memory.
+    duetos::security::PeImportSummary import_summary{};
+    if (streaming)
+    {
+        duetos::security::GuardSummarizePeImports(file, file_len, total_file_len, stream_src->read_at, stream_src->ctx,
+                                                  &import_summary);
+        gd.pe_imports = &import_summary;
+    }
     if (!duetos::security::Gate(gd))
     {
         arch::SerialWrite("[pe-loader] security guard blocked PE load\n");
