@@ -106,7 +106,7 @@ userland. See [Subsystem Isolation](../kernel/Subsystem-Isolation.md).
 | Class | Source files | Path |
 |-------|--------------|------|
 | `audio` | 7 | `kernel/drivers/audio/` |
-| `gpu` | 33 | `kernel/drivers/gpu/` |
+| `gpu` | 34 | `kernel/drivers/gpu/` |
 | `input` | 12 | `kernel/drivers/input/` |
 | `iommu` | 6 | `kernel/drivers/iommu/` |
 | `mei` | 1 | `kernel/drivers/mei/` |
