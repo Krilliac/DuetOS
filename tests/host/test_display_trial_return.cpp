@@ -44,7 +44,9 @@
 #include <cstring>
 #include <string>
 
-#define KLOG_WARN(subsystem, message) ((void)0)
+// Counted: a warning that repeats once a second is a finding of its own.
+static unsigned g_klog_warns = 0;
+#define KLOG_WARN(subsystem, message) (++g_klog_warns)
 #define KLOG_INFO(subsystem, message) ((void)0)
 
 using duetos::i32;
@@ -630,6 +632,7 @@ namespace
 {
 u32 g_session_writes = 0;
 std::string g_session_written;
+bool g_disk_refuses_writes = false; // Safe Mode: no-disk-write=1
 } // namespace
 
 namespace duetos::fs::fat32
@@ -652,6 +655,10 @@ const Volume* Fat32Volume(u32)
 }
 Fat32ReplaceStatus Fat32ReplaceAtPathPreservingOld(const Volume*, const char*, const char*, const char* data, u64 len)
 {
+    if (g_disk_refuses_writes)
+    {
+        return Fat32ReplaceStatus::Rejected;
+    }
     ++g_session_writes;
     g_session_written.assign(data, static_cast<size_t>(len));
     return Fat32ReplaceStatus::Committed;
@@ -672,6 +679,7 @@ constexpr const char* kCfgPath = "SESSION.CFG";
 constexpr const char* kStagingPath = "SESSION.TMP";
 char g_last_payload[kPayloadCap] = {};
 u64 g_last_len = 0;
+[[maybe_unused]] u8 g_save_failure_said = 0;
 
 void Append(char* dst, u64* pos, u64 cap, const char* s)
 {
@@ -821,6 +829,8 @@ void ResetAll()
     g_session_writes = 0;
     g_session_written.clear();
     core::g_last_len = 0;
+    core::g_save_failure_said = 0;
+    g_disk_refuses_writes = false;
     video::g_before_bounds_of_window_1 = nullptr;
     video::g_theme = video::ThemeId::Duet;
     for (auto& w : video::g_windows)
@@ -1156,6 +1166,32 @@ void TestASaveAcrossTheEndOfATrialIsNotMixed()
                                             "win.1.x=524\nwin.1.y=300\nwin.1.w=500\nwin.1.h=300\n");
 }
 
+// ux-11: Safe Mode refuses every disk write, and the autosave tries once a
+// second: 55 "SESSION.CFG replacement rejected" warnings in a minute of log.
+// A save that keeps failing the same way says so once.
+void TestARefusedSaveIsSaidOnce()
+{
+    ResetAll();
+    PutWindow(0, 700, 100, 500, 300);
+    g_disk_refuses_writes = true;
+    const unsigned before = g_klog_warns;
+    core::SessionRestoreSave();
+    core::SessionRestoreSave();
+    core::SessionRestoreSave();
+    EXPECT_EQ(g_session_writes, 0u);
+    EXPECT_EQ(g_klog_warns - before, 1u);
+
+    // A save that worked ends the streak: the next refusal is news again.
+    g_disk_refuses_writes = false;
+    core::SessionRestoreSave();
+    EXPECT_EQ(g_session_writes, 1u);
+    g_disk_refuses_writes = true;
+    video::g_windows[0].chrome.x = 600; // something new to write
+    core::SessionRestoreSave();
+    core::SessionRestoreSave();
+    EXPECT_EQ(g_klog_warns - before, 2u);
+}
+
 // display-mode-2: "Apply selected" turns into "Keep this resolution?"
 // under the pointer. A double click must apply, not apply and keep.
 void TestDoubleClickDoesNotKeep()
@@ -1338,6 +1374,7 @@ int main()
     TestAutosaveDoesNotRecordTheTrialLayout();
     TestASaveDuringATrialKeepsTheSettings();
     TestASaveAcrossTheEndOfATrialIsNotMixed();
+    TestARefusedSaveIsSaidOnce();
     TestDoubleClickDoesNotKeep();
     TestReturnDoesNotWaitForTheDiskTicker();
     TestOldScreenSurfacesAreDismissed();
