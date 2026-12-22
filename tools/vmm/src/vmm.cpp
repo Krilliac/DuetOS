@@ -594,7 +594,8 @@ int Vmm::Run()
         if (IsDebuggerPresent())
         {
             std::printf("[vmm] --break: halting after construction "
-                        "(GDB stub listening, vmm_dbg:: bridge live)\n");
+                        "(%svmm_dbg:: bridge live)\n",
+                        m_gdb ? "GDB stub listening, " : "");
             std::fflush(stdout);
             __debugbreak();
         }

@@ -358,7 +358,7 @@ bool Bp(const char* name)
     const bool kept = state == debug::BpState::Pending;
     char msg[256];
     std::snprintf(msg, sizeof(msg), "vmm_dbg::Bp: %s at 0x%llx %s\n", name, (unsigned long long)va,
-                  kept ? "is pending: set as soon as the claimed guest maps it" : "cannot be set: no RAM there");
+                  kept ? "is pending: set once the guest runs under Claim() and maps it" : "cannot be set: no RAM there");
     OutputDebugStringA(msg);
     return kept;
 }
