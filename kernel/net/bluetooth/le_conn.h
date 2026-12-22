@@ -228,6 +228,8 @@ inline constexpr u64 kLeUserConnectTimeoutMs = 20000u;
 inline constexpr u64 kLeAutoConnectTimeoutMs = 5000u;
 /// How long to wait for the LE Connection Complete that answers a cancel.
 inline constexpr u64 kLeCancelTimeoutMs = 2000u;
+/// How long StartScan refuses after the controller refused to scan.
+inline constexpr u64 kLeScanRetryDelayMs = 2000u;
 
 using LeCommandSink = bool (*)(void* ctx, const u8* cmd, u32 len);
 
@@ -241,6 +243,9 @@ class LeConnManager
     /// Send Set Event Mask + LE Set Event Mask.
     bool ConfigureController();
 
+    /// False if the commands cannot be queued, and for kLeScanRetryDelayMs
+    /// after a start failed. A start that the controller refuses later, or
+    /// never answers, returns the state from Scanning to Idle: call again.
     bool StartScan(bool active, u16 interval, u16 window, bool filter_duplicates);
     bool StopScan();
     void ClearScanResults();
@@ -281,13 +286,18 @@ class LeConnManager
     bool HandleLeMeta(const u8* params, u32 len);
     void ConnectionComplete(const LeConnectionCompleteEvt& e);
     void AttemptFailed(u8 status);
+    bool SendScanCommand(const u8* cmd, u32 len);
+    void ScanCommandDone(u16 opcode, u8 status);
     LeConnection* FindMut(u16 handle);
 
     LeCommandSink sink_ = nullptr;
     void* sink_ctx_ = nullptr;
     LeConnListener listener_{};
     LeManagerState state_ = LeManagerState::Idle;
-    bool scan_enabled_ = false;
+    bool scan_enabled_ = false; // the controller scans, or may do so
+    bool scan_params_ok_ = false;
+    u32 scan_cmds_pending_ = 0u; // scan commands without a result yet
+    u64 scan_retry_at_ms_ = 0u;
     LeAddress pending_peer_{};
     u64 now_ms_ = 0u;
     u64 attempt_since_ms_ = 0u; // start of the attempt, then of its cancel

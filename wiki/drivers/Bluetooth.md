@@ -38,7 +38,7 @@ system from a link whose bond is not authenticated or approved by the user.
 | `bt disconnect <handle>` | End a link; no automatic reconnect until the next `bt connect` |
 | `bt forget <address> [public\|random]` | Delete the bond (LE and classic) and end the link |
 
-All of these need admin. Names come from strangers' radios: non-printable bytes
+All of these need admin, and so do `bt probe` and `bt uart`. Names come from strangers' radios: non-printable bytes
 are replaced, and a name proves nothing.
 
 **A connection attempt always ends.** LE Create Connection runs in the
@@ -59,7 +59,16 @@ A bonded HID device reconnects on its next advert. A directed advert carries no
 AD data, so there the bond alone decides. An advertiser address can be copied:
 after an attempt that did not end in a trusted link, that bond's automatic
 reconnects wait 2 s, doubling up to 60 s (`BtReconnectBackoff`). A user's
-`bt connect` never waits.
+`bt connect` does not wait for that: it cancels an automatic attempt that is
+under way and starts when the controller has ended it, 2 s later at most.
+
+A scan the controller refuses, or does not answer, is started again every 2 s
+while it is needed (`LeConnManager::ScanCommandDone`).
+
+**A link that is being ended is never trusted again** (`DropLink`). Its input is
+revoked at once, later pairing and encryption events are ignored, and the
+disconnect is repeated until the command queue takes it. A link that forms after
+`bt forget` withdrew the automatic attempt is ended without pairing.
 
 **A lost bond is never replaced silently.** A device that was reset refuses the
 stored key, and so does a stranger using its address. The host drops the link,
@@ -347,7 +356,7 @@ See [Rust Subsystems](../tooling/Rust-Subsystems.md).
 
 The HCI codec has no gate (pure arithmetic). There is no Bluetooth syscall: the
 only front-end is the kernel shell's `bt` command, and every subcommand that
-scans, connects, answers a pairing or removes a bond needs admin
+brings up a controller, scans, connects, answers a pairing or removes a bond needs admin
 (`RequireAdmin`). A user-mode front-end will need its own capability first.
 
 ## Known Limits / GAPs

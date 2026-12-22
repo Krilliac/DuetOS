@@ -41,6 +41,9 @@ struct HostLink
     u16 handle;
     LeAddress peer;
     bool gatt_started;
+    bool closing;      // DropLink: never trusted again, only waits for its end
+    bool close_unsent; // the disconnect did not fit into the command queue
+    u8 close_reason;
     u32 gamepad_slot;
     u32 code;         // pairing code last shown to the user
     u8 mouse_buttons; // last injected mask, released when the link drops
@@ -62,6 +65,8 @@ struct HostState
     u64 discovery_until_ms;          // 0: no discovery
     bool auto_attempt;               // the running connection attempt is automatic,
     SmpAddress auto_bond;            // and is for this bond (SmpBond::peer)
+    u64 user_waits_until_ms;         // 0: no user connect waits for an automatic attempt to end
+    LeAddress user_peer;             // whom that connect is for
     BtAutoConnectPolicy autoconnect; // bonded-HID reconnect only, never unknown advertisers
     bool have_local_addr;
     u8 local_addr[6];
@@ -176,6 +181,18 @@ HostLink* LinkForBond(const SmpBond* bond)
     return nullptr;
 }
 
+// End a link and stop trusting it now. The disconnect may find the command
+// queue full, and events already under way (encryption, pairing) must not make
+// the link trusted meanwhile.
+void DropLink(HostLink* l, u8 reason)
+{
+    l->gatt_started = false;
+    l->closing = true;
+    l->close_reason = reason;
+    (void)BtHidSetLinkAuthorized(l->handle, false);
+    l->close_unsent = !g_le.Disconnect(l->handle, reason);
+}
+
 void DescribeLink(const HostLink* l, BtHostKnownDevice* d)
 {
     if (l == nullptr)
@@ -183,6 +200,8 @@ void DescribeLink(const HostLink* l, BtHostKnownDevice* d)
     d->connected = true;
     d->handle = l->handle;
     d->code = l->code;
+    if (l->closing)
+        return; // no answer counts any more
     const SmpState s = l->smp.State();
     if (s == SmpState::WaitJustWorksApproval)
         d->waiting = BtHostWaiting::Approval;
@@ -211,12 +230,37 @@ bool ReconnectWanted()
     return false;
 }
 
-// Bring the scan in line with what the host needs now. Connecting stops the
-// scan, so this runs on every tick; a full command queue is retried that way.
+// The user's connect that waited for an automatic attempt to end. False while
+// it still has to wait.
+bool StartWaitingConnect(u64 now)
+{
+    if (g_host.user_waits_until_ms == 0u)
+        return true;
+    if (g_le.Connect(g_host.user_peer, LeDefaultConnParams()))
+    {
+        g_host.auto_attempt = false;
+        if (const SmpBond* bond = BondFor(g_host.user_peer); bond != nullptr)
+            g_backoff.Succeeded(bond->peer);
+    }
+    else if (g_le.FindByPeer(g_host.user_peer) == nullptr && now < g_host.user_waits_until_ms)
+    {
+        return false; // the command queue is full: again on the next tick
+    }
+    g_host.user_waits_until_ms = 0u;
+    return true;
+}
+
+// Bring the radio in line with what the host needs now: first a connect that
+// the user waits for, then the scan. Connecting stops the scan, so this runs on
+// every tick; a full command queue and a refused scan are retried that way.
 void UpdateScan(u64 now)
 {
+    if (g_le.State() == LeManagerState::Connecting || g_le.State() == LeManagerState::Cancelling)
+        return;
+    if (!StartWaitingConnect(now))
+        return;
     const LeManagerState state = g_le.State();
-    if (state == LeManagerState::Connecting || state == LeManagerState::Cancelling)
+    if (state == LeManagerState::Connecting)
         return;
     const ScanMode have = (state == LeManagerState::Scanning) ? g_host.scan_mode : ScanMode::Off;
     if (g_host.discovery_until_ms != 0u && now >= g_host.discovery_until_ms)
@@ -308,14 +352,12 @@ bool GattTx(void*, u16 acl, const u8* pdu, u32 len)
 void SmpComplete(void*, u16 handle, u8 status, const SmpBond* bond)
 {
     HostLink* l = LinkFor(handle);
-    if (l == nullptr)
+    if (l == nullptr || l->closing)
         return;
     if (status == kSmpErrLocalBondConflict)
     {
         KLOG_WARN_V(kSubsys, "bond conflict: weaker re-pair of a bonded identity refused, disconnecting", handle);
-        l->gatt_started = false;
-        (void)BtHidSetLinkAuthorized(handle, false);
-        (void)g_le.Disconnect(handle, kHciReasonAuthFailure);
+        DropLink(l, kHciReasonAuthFailure);
         return;
     }
     if (status != 0u)
@@ -324,9 +366,7 @@ void SmpComplete(void*, u16 handle, u8 status, const SmpBond* bond)
         if (status == kSmpErrLocalEncryptionFailed && BondFor(l->peer) != nullptr)
             KLOG_WARN(kSubsys, "a bonded device did not accept the stored key; if it was reset or paired elsewhere, "
                                "run `bt forget <address>`, then `bt connect <address>`");
-        l->gatt_started = false;
-        (void)BtHidSetLinkAuthorized(handle, false);
-        (void)g_le.Disconnect(handle, kHciReasonAuthFailure);
+        DropLink(l, kHciReasonAuthFailure);
         return;
     }
     if (!BtBondTrustedForInput(bond))
@@ -334,15 +374,13 @@ void SmpComplete(void*, u16 handle, u8 status, const SmpBond* bond)
         // Encrypted but neither MITM-authenticated nor user-approved: an
         // input device on this link could type into the system.
         KLOG_WARN_V(kSubsys, "LE link not authenticated or approved, refusing input device", handle);
-        l->gatt_started = false;
-        (void)BtHidSetLinkAuthorized(handle, false);
-        (void)g_le.Disconnect(handle, kHciReasonAuthFailure);
+        DropLink(l, kHciReasonAuthFailure);
         return;
     }
     if (!BtHidSetLinkAuthorized(handle, true))
     {
         KLOG_WARN_V(kSubsys, "HID authorization table full, disconnecting", handle);
-        (void)g_le.Disconnect(handle, kHciReasonRemoteUserTerminated);
+        DropLink(l, kHciReasonRemoteUserTerminated);
         return;
     }
     KLOG_INFO_V(kSubsys, "LE link encrypted and trusted, handle", handle);
@@ -432,7 +470,7 @@ void AttRx(void*, u16 acl, u16, u16, const u8* sdu, u32 len)
 void SmpRx(void*, u16 acl, u16, u16, const u8* sdu, u32 len)
 {
     HostLink* l = LinkFor(acl);
-    if (l != nullptr)
+    if (l != nullptr && !l->closing)
         (void)l->smp.HandlePdu(sdu, len);
 }
 
@@ -483,7 +521,8 @@ void OnAdv(void*, const LeScanResult& r)
     // explicit BtHostConnect from the user.
     if (!BtShouldAutoConnect(g_host.autoconnect, r, g_smp_store))
         return;
-    if (g_le.State() == LeManagerState::Connecting || g_le.State() == LeManagerState::Cancelling)
+    if (g_le.State() == LeManagerState::Connecting || g_le.State() == LeManagerState::Cancelling ||
+        g_host.user_waits_until_ms != 0u)
         return;
     if (g_le.FindByPeer(r.addr) != nullptr || g_le.ConnectionCount() >= kLeMaxConnections)
         return;
@@ -500,6 +539,17 @@ void OnAdv(void*, const LeScanResult& r)
 
 void OnConnected(void*, const LeConnection& c)
 {
+    // The automatic attempt that a waiting user connect tried to cancel may be
+    // for the same device: then this is the link the user asked for.
+    const SmpBond* bond = BondFor(c.peer);
+    if (g_host.user_waits_until_ms != 0u && (BtSameAddress(BtToSmpAddress(c.peer), BtToSmpAddress(g_host.user_peer)) ||
+                                             (bond != nullptr && bond == BondFor(g_host.user_peer))))
+    {
+        g_host.user_waits_until_ms = 0u;
+        g_host.auto_attempt = false;
+    }
+    // `bt forget` came too late to stop the attempt. Only the user pairs.
+    const bool withdrawn = g_host.auto_attempt && bond == nullptr;
     g_host.auto_attempt = false;
     HostLink* l = nullptr;
     for (u32 i = 0u; i < kLeMaxConnections; ++i)
@@ -519,6 +569,8 @@ void OnConnected(void*, const LeConnection& c)
     l->handle = c.handle;
     l->peer = c.peer;
     l->gatt_started = false;
+    l->closing = false;
+    l->close_unsent = false;
     l->gamepad_slot = kNoGamepadSlot;
     l->mouse_buttons = 0u;
     l->code = 0u;
@@ -529,10 +581,15 @@ void OnConnected(void*, const LeConnection& c)
     l->smp.Init(c.handle, local, BtToSmpAddress(c.peer), SmpDefaultPolicy(), &g_smp_host, &g_smp_store);
     l->smp.Tick(NowMs()); // start the session's clock before its first PDU
     KLOG_INFO_V(kSubsys, "LE connected, handle", c.handle);
+    if (withdrawn)
+    {
+        DropLink(l, kHciReasonRemoteUserTerminated);
+        return;
+    }
     if (!g_host.have_local_addr || !l->smp.StartSecurity())
     {
         KLOG_WARN_V(kSubsys, "cannot start LE security, disconnecting", c.handle);
-        (void)g_le.Disconnect(c.handle, kHciReasonAuthFailure);
+        DropLink(l, kHciReasonAuthFailure);
     }
 }
 
@@ -572,7 +629,7 @@ void OnDisconnected(void*, u16 handle, u8 reason)
 void OnEncryption(void*, u16 handle, u8 status, bool enabled)
 {
     HostLink* l = LinkFor(handle);
-    if (l == nullptr)
+    if (l == nullptr || l->closing)
         return;
     const bool was_trusted = (l->smp.State() == SmpState::Paired || l->gatt_started);
     l->smp.OnEncryptionChanged(status, enabled);
@@ -584,7 +641,7 @@ void OnEncryption(void*, u16 handle, u8 status, bool enabled)
         l->gatt_started = false;
         (void)BtHidSetLinkAuthorized(handle, false);
         if (l->smp.State() != SmpState::Failed)
-            (void)g_le.Disconnect(handle, kHciReasonAuthFailure);
+            DropLink(l, kHciReasonAuthFailure);
     }
 }
 
@@ -689,8 +746,11 @@ void TickSessions()
     const u64 now = NowMs();
     for (u32 i = 0u; i < kLeMaxConnections; ++i)
     {
-        if (g_links[i].live)
-            g_links[i].smp.Tick(now);
+        HostLink& l = g_links[i];
+        if (l.live && !l.closing)
+            l.smp.Tick(now);
+        else if (l.live && l.close_unsent)
+            l.close_unsent = !g_le.Disconnect(l.handle, l.close_reason);
     }
     g_le.Tick(now);
 }
@@ -1010,11 +1070,23 @@ bool BtHostConnect(const LeAddress& peer)
 {
     Lock();
     TickSessions(); // the attempt's deadline counts from now
-    const bool ok = g_host.attached && g_le.Connect(peer, LeDefaultConnParams());
-    if (ok)
+    bool ok = false;
+    if (g_host.attached && g_host.user_waits_until_ms == 0u && g_host.auto_attempt)
     {
-        g_host.auto_attempt = false;
-        if (const SmpBond* bond = BondFor(peer); bond != nullptr)
+        // Whoever sends adverts with a bonded address starts such attempts, so
+        // they must not keep the user out. The controller runs one at a time.
+        ok = g_le.FindByPeer(peer) == nullptr;
+        if (ok)
+        {
+            g_host.user_peer = peer;
+            g_host.user_waits_until_ms = NowMs() + kLeUserConnectTimeoutMs;
+            (void)g_le.CancelConnect(); // queue full: the attempt's own deadline does it
+        }
+    }
+    else if (g_host.attached && g_host.user_waits_until_ms == 0u)
+    {
+        ok = g_le.Connect(peer, LeDefaultConnParams());
+        if (const SmpBond* bond = ok ? BondFor(peer) : nullptr; bond != nullptr)
             g_backoff.Succeeded(bond->peer); // wanted again after a disconnect
     }
     Unlock();
@@ -1024,11 +1096,15 @@ bool BtHostConnect(const LeAddress& peer)
 bool BtHostDisconnect(u16 handle)
 {
     Lock();
-    const bool ok = g_host.attached && g_le.Disconnect(handle, kHciReasonRemoteUserTerminated);
-    const HostLink* l = ok ? LinkFor(handle) : nullptr;
-    const SmpBond* bond = (l != nullptr) ? BondFor(l->peer) : nullptr;
-    if (bond != nullptr)
-        g_backoff.Hold(bond->peer); // it would be back with its next advert
+    HostLink* l = g_host.attached ? LinkFor(handle) : nullptr;
+    if (l != nullptr)
+    {
+        if (const SmpBond* bond = BondFor(l->peer); bond != nullptr)
+            g_backoff.Hold(bond->peer); // it would be back with its next advert
+        DropLink(l, kHciReasonRemoteUserTerminated);
+    }
+    // A link we refused to use has no HostLink.
+    const bool ok = l != nullptr || (g_host.attached && g_le.Disconnect(handle, kHciReasonRemoteUserTerminated));
     Unlock();
     return ok;
 }
@@ -1047,9 +1123,7 @@ bool BtHostForget(const LeAddress& peer)
             HostLink& l = g_links[i];
             if (!l.live || BondFor(l.peer) != bond)
                 continue;
-            l.gatt_started = false;
-            (void)BtHidSetLinkAuthorized(l.handle, false);
-            (void)g_le.Disconnect(l.handle, kHciReasonRemoteUserTerminated);
+            DropLink(&l, kHciReasonRemoteUserTerminated);
         }
         const SmpAddress stored = bond->peer;
         if (g_host.auto_attempt && BtSameAddress(g_host.auto_bond, stored))
@@ -1080,7 +1154,8 @@ bool BtHostConfirm(u16 handle, bool accept)
     TickSessions();
     HostLink* l = LinkFor(handle);
     // LE link first; otherwise a classic SSP approval on that ACL handle.
-    const bool ok = (l != nullptr) ? l->smp.UserConfirm(accept) : g_ssp.UserConfirmHandle(handle, accept);
+    const bool ok =
+        (l != nullptr) ? !l->closing && l->smp.UserConfirm(accept) : g_ssp.UserConfirmHandle(handle, accept);
     g_cmd.Tick(NowMs());
     Unlock();
     return ok;
@@ -1091,7 +1166,7 @@ bool BtHostPasskey(u16 handle, u32 passkey)
     Lock();
     TickSessions();
     HostLink* l = LinkFor(handle);
-    const bool ok = l != nullptr && l->smp.UserPasskey(passkey);
+    const bool ok = l != nullptr && !l->closing && l->smp.UserPasskey(passkey);
     g_cmd.Tick(NowMs());
     Unlock();
     return ok;

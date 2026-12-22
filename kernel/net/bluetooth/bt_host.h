@@ -128,6 +128,9 @@ bool BtHostStartDiscovery();
 u32 BtHostScanSnapshot(BtHostNearbyDevice* out, u32 cap);
 /// Copy bonded devices, then connected ones without a bond.
 u32 BtHostKnownSnapshot(BtHostKnownDevice* out, u32 cap);
+/// Connect to `peer` and pair with it. An automatic reconnect that is under way
+/// is cancelled first. False if no controller is attached, `peer` is connected
+/// already, or another BtHostConnect is still running.
 bool BtHostConnect(const LeAddress& peer);
 /// End an LE link. The device is not reconnected automatically until the
 /// next BtHostConnect to it.

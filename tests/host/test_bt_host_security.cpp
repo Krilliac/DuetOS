@@ -1461,10 +1461,11 @@ void TestForgetWithdrawsReconnect()
     EmitAdvert(t, kLeAdvInd, kbd, kHidAd);
     AckFrom(t, mark);
     EXPECT_TRUE(ConnectsTo(t, mark, kbd));
+    mark = CmdMark(t);
     EXPECT_TRUE(BtHostForget(kbd));
+    EXPECT_EQ(CmdsWithOpcode(t, kOpCreateConnCancel, mark).size(), static_cast<usize>(1u));
     usize cursor = 0u;
     (void)ExtractPdus(t, &cursor, kL2capCidSmp);
-    mark = CmdMark(t);
     EmitConnectionComplete(t, 0x00u, 0x0062u, kbd);
     AckFrom(t, mark);
     EXPECT_TRUE(ExtractPdus(t, &cursor, kL2capCidSmp).empty());

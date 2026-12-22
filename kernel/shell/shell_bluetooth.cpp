@@ -508,6 +508,8 @@ void CmdBt(u32 argc, char** argv)
         return;
     if (argc >= 2 && StrEq(argv[1], "probe"))
     {
+        if (!RequireAdmin("BT"))
+            return;
         ConsoleWriteln("BT: probing for a USB Bluetooth controller...");
         const bool ok = duetos::drivers::usb::BtusbProbe();
         ConsoleWrite("BT: btusb probe ");
