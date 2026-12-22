@@ -292,7 +292,7 @@ void TestLinuxMmHardeningContracts()
     EXPECT_TRUE(domunmap.find("AddressSpaceTrySnapshotUserRegionSummary") != std::string::npos);
     EXPECT_TRUE(domunmap.find("UnmapOwnedPages") != std::string::npos);
     const std::string unmap_owned = ExtractFunctionBlock(mm_sc, "u64 UnmapOwnedPages(");
-    EXPECT_TRUE(unmap_owned.find("AddressSpaceNextPresentPage") != std::string::npos);
+    EXPECT_TRUE(unmap_owned.find("AddressSpaceUnmapOwnedRange") != std::string::npos);
 
     const std::string fiber = ReadRepoFile("kernel/subsystems/win32/fiber_syscall.cpp");
     const std::string dofiber = ExtractFunctionBlock(fiber, "void DoFiberCreate(");

@@ -583,11 +583,6 @@ struct UserPageFutexInfo
 /// leaf PTE is absent / supervisor-only.
 UserPageFutexInfo AddressSpaceLookupUserFutexPage(const AddressSpace* as, u64 user_va);
 
-/// [any thread, bounded/IRQ-safe] True iff `user_va` resolves to a present
-/// user-accessible borrowed mapping (e.g. a shared section view not recorded
-/// in the AS-owned `regions` ledger).
-bool AddressSpaceIsBorrowedVa(const AddressSpace* as, u64 user_va);
-
 /// [any thread, bounded/IRQ-safe] Resolve an arbitrary user VA to its exact
 /// physical byte address `(frame | (user_va & 0xFFF))`, or `kNullFrame` if
 /// unmapped/non-user. Unpinned snapshot — for keying/diagnostics only.
@@ -1020,6 +1015,14 @@ UserFaultResult UserPageFaultTryResolve(u64 cr2, u64 error_code);
 /// is refused. Ignored for private mappings (always COW-writable).
 bool AddressSpaceMapFileRange(AddressSpace* as, u64 lo, u64 hi, PageCacheFile* file, u64 pgoff, u64 pte_flags,
                               bool shared, bool may_write);
+
+/// [process context, may sleep] Unmap every AS-owned page in the page-aligned
+/// range `[lo, hi)` with one pass over the ledger, whatever the range's length.
+/// Borrowed pages, reserved pages and pages under a live write lease stay.
+/// Returns the number of pages unmapped (the caller's cgroup charge) and adds
+/// the JIT pages among them to `*jit_pages`, if given. Each page is flushed on
+/// every CPU before its frame is reused.
+u64 AddressSpaceUnmapOwnedRange(AddressSpace* as, u64 lo, u64 hi, u64* jit_pages);
 
 /// Count currently mapped owned user pages in `[lo, hi)` (excluding reserved
 /// pages, borrowed mappings, and pages inside any file VMA). Used by Linux

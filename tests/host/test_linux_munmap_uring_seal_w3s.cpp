@@ -148,18 +148,10 @@ bool AddressSpaceTrySnapshotUserRegionSummary(const AddressSpace*, AddressSpaceU
     *out = AddressSpaceUserRegionSummary{};
     return true;
 }
-u64 AddressSpaceProbePteRaw(const AddressSpace*, u64)
-{
-    return 0;
-}
-u64 AddressSpaceNextPresentPage(const AddressSpace*, u64, u64)
-{
-    return ~u64{0}; // ring frames are gone by the time owned pages are looked for
-}
-bool AddressSpaceUnmapUserPage(AddressSpace*, u64)
+u64 AddressSpaceUnmapOwnedRange(AddressSpace*, u64, u64, u64*)
 {
     ++g_page_unmaps;
-    return true;
+    return 0; // the ring's frames are borrowed and already gone
 }
 } // namespace duetos::mm
 
@@ -189,7 +181,6 @@ namespace
 {
 #include "lmus_page_up.inc"
 #include "lmus_release_jit_pages.inc"
-constexpr u64 kNoPage = ~u64{0};
 #include "lmus_unmap_owned_pages.inc"
 } // namespace
 

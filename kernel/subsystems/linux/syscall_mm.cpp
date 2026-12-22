@@ -136,34 +136,24 @@ bool RangeHasAnyPresentPte(const mm::AddressSpace* as, u64 base, u64 aligned)
 // the caller uncharges them from its cgroup.
 u64 UnmapOwnedPages(core::Process* p, u64 begin, u64 end)
 {
-    u64 unmapped = 0;
-    for (u64 va = mm::AddressSpaceNextPresentPage(p->as, begin, end); va != kNoPage;
-         va = mm::AddressSpaceNextPresentPage(p->as, va + mm::kPageSize, end))
-    {
-        const bool was_jit = (mm::AddressSpaceProbePteRaw(p->as, va) & mm::kPageUserJit) != 0;
-        if (!mm::AddressSpaceUnmapUserPage(p->as, va))
-            continue;
-        if (was_jit)
-            ReleaseJitPages(p, 1);
-        ++unmapped;
-    }
+    u64 jit_pages = 0;
+    const u64 unmapped = mm::AddressSpaceUnmapOwnedRange(p->as, begin, end, &jit_pages);
+    if (jit_pages != 0)
+        ReleaseJitPages(p, static_cast<u32>(jit_pages));
     return unmapped;
 }
 
-// Does [begin, end) contain a page that belongs to a shared object: anonymous
-// MAP_SHARED memory, or a borrowed page (memfd, System V segment), which has
-// no row in the owned-page ledger? The range must hold no file VMA.
+// Does [begin, end) contain a page that belongs to a shared object: MAP_SHARED
+// memory, or a borrowed page (memfd, System V segment)?
 bool RangeHasSharedPages(core::Process* p, u64 begin, u64 end)
 {
-    u64 present = 0;
     for (u64 va = mm::AddressSpaceNextPresentPage(p->as, begin, end); va != kNoPage;
          va = mm::AddressSpaceNextPresentPage(p->as, va + mm::kPageSize, end))
     {
-        if ((mm::AddressSpaceProbePteRaw(p->as, va) & mm::kPageUserShared) != 0)
+        if (mm::UserPteIsSharedObject(mm::AddressSpaceProbePteRaw(p->as, va)))
             return true;
-        ++present;
     }
-    return present > mm::AddressSpaceCountOwnedNonFilePages(p->as, begin, end);
+    return false;
 }
 
 // First address at or after the cursor with `aligned` free bytes; also stores
@@ -476,11 +466,7 @@ i64 DoMadvise(u64 addr, u64 len, u64 advice)
         // Both refuse before the first page is touched.
         if (advice == kMadvFree && mm::AddressSpaceLastFileVmaPage(p->as, addr, page_limit) != kNoPage)
             return kEINVAL;
-        // Asking about one page scans the ledger; a private heap has none.
-        const bool any_shared = RangeHasSharedPages(p, addr, page_limit);
-        const auto is_shared = [&](u64 va, u64 pte)
-        { return any_shared && ((pte & mm::kPageUserShared) != 0 || mm::AddressSpaceIsBorrowedVa(p->as, va)); };
-        if (advice == kMadvFree && any_shared)
+        if (advice == kMadvFree && RangeHasSharedPages(p, addr, page_limit))
             return kEINVAL;
         if (advice == kMadvRemove)
         {
@@ -488,7 +474,7 @@ i64 DoMadvise(u64 addr, u64 len, u64 advice)
                  va = mm::AddressSpaceNextPresentPage(p->as, va + kPageSize, page_limit))
             {
                 const u64 pte = mm::AddressSpaceProbePteRaw(p->as, va);
-                if (!is_shared(va, pte))
+                if (!mm::UserPteIsSharedObject(pte))
                     return kEINVAL;
                 if (!mm::UserPteLogicallyWritable(pte))
                     return kEACCES;
@@ -512,7 +498,7 @@ i64 DoMadvise(u64 addr, u64 len, u64 advice)
                 continue;
             // Dropping one mapping's view of a shared object changes nothing:
             // the next access must see the object's data again.
-            if (advice == kMadvDontneed && is_shared(page_va, pte))
+            if (advice == kMadvDontneed && mm::UserPteIsSharedObject(pte))
                 continue;
             u64 cur = page_va;
             const u64 page_end = (end < page_va + kPageSize) ? end : (page_va + kPageSize);

@@ -74,7 +74,7 @@ constexpr u64 kUserRw = mm::kPagePresent | mm::kPageUser | mm::kPageWritable | m
 
 inline void AddPage(u64 va, std::shared_ptr<std::array<u8, 4096>> data, bool borrowed, u64 pte = kUserRw)
 {
-    g_pages[va] = Page{pte, std::move(data), borrowed, false};
+    g_pages[va] = Page{pte | (borrowed ? mm::kPageUserBorrowed : 0), std::move(data), borrowed, false};
 }
 
 inline u64 OwnedPages()
@@ -183,11 +183,24 @@ u64 AddressSpaceDropFileRangePages(AddressSpace*, u64, u64)
 {
     return 0;
 }
-bool AddressSpaceIsBorrowedVa(const AddressSpace*, u64 va)
+u64 AddressSpaceUnmapOwnedRange(AddressSpace*, u64 lo, u64 hi, u64* jit_pages)
 {
     StepLedgerScan();
-    const auto it = g_pages.find(va & ~u64{4095});
-    return it != g_pages.end() && it->second.borrowed;
+    u64 unmapped = 0;
+    for (auto it = g_pages.lower_bound(lo); it != g_pages.end() && it->first < hi;)
+    {
+        if (it->second.borrowed)
+        {
+            ++it;
+            continue;
+        }
+        Step();
+        if (jit_pages != nullptr && (it->second.pte & kPageUserJit) != 0)
+            ++*jit_pages;
+        it = g_pages.erase(it);
+        ++unmapped;
+    }
+    return unmapped;
 }
 bool AddressSpaceUnmapUserPage(AddressSpace*, u64 va)
 {

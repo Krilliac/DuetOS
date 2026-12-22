@@ -37,6 +37,12 @@
  *                                   anonymous frame, so truncate revocation
  *                                   (B22) distinguishes cache-backed pages
  *                                   from private COW copies cleanly.
+ *   bit 56  kPageUserBorrowed       the frame belongs to another object (memfd,
+ *                                   System V segment, section view, io_uring
+ *                                   ring) and has no row in the owned-page
+ *                                   ledger. Set only by
+ *                                   AddressSpaceMapBorrowedRange, so asking
+ *                                   who owns a page needs no ledger scan.
  *
  * Sharer counts come from kernel/mm/page_ref.h: `sharers` is the number of
  * owners in ADDITION to the caller (0 = exclusive).
@@ -62,11 +68,19 @@ inline constexpr u64 kPageUserShared = 1ULL << 52;
 inline constexpr u64 kPageUserDontFork = 1ULL << 53;
 inline constexpr u64 kPageUserWipeOnFork = 1ULL << 54;
 inline constexpr u64 kPageUserFileBacked = 1ULL << 55;
+inline constexpr u64 kPageUserBorrowed = 1ULL << 56;
 
 /// Software bits that describe the mapping (not the protection) and must
 /// survive every protection rewrite of a present page.
 inline constexpr u64 kPageUserSoftPolicyMask =
-    kPageUserShared | kPageUserDontFork | kPageUserWipeOnFork | kPageUserFileBacked;
+    kPageUserShared | kPageUserDontFork | kPageUserWipeOnFork | kPageUserFileBacked | kPageUserBorrowed;
+
+/// True when the frame is one that other mappings see too: a write or a futex
+/// wake through this page concerns them.
+constexpr bool UserPteIsSharedObject(u64 pte)
+{
+    return (pte & (kPageUserShared | kPageUserBorrowed)) != 0;
+}
 
 /// True when the page may be written by user code, either directly (W set)
 /// or after a COW break (Cow set).

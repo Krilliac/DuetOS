@@ -79,7 +79,7 @@ void TestRemoveClearsTheObject()
     // Only a writable shared mapping may punch a hole.
     EXPECT_EQ(li::DoMadvise(kBase + 4096, 4096, kRemove), i64{-22});
     EXPECT_EQ(At(kBase + 4096), u8{'A'});
-    g_pages.at(kBase + 4 * 4096).pte = kUserRw & ~mm::kPageWritable;
+    g_pages.at(kBase + 4 * 4096).pte &= ~mm::kPageWritable;
     EXPECT_EQ(li::DoMadvise(kBase + 4 * 4096, 4096, kRemove), i64{-13});
     EXPECT_EQ(At(kBase + 4 * 4096), u8{'A'});
 }
