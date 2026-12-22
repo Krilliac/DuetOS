@@ -167,7 +167,9 @@ A selection never moves to another volume.
   its own record that is alone at the probe-all pass is selected until the
   real install's disk is probed; then the contradiction revokes it. Like
   the legacy trust window, sealing slice 4 closes this.
-- **Non-GPT media** (whole-device FAT32; there is no MBR partition parser):
+- **MBR partitions** are never candidates: their views are read-only
+  ([GPT](GPT.md), "MBR disks"), and a candidate must be writable.
+- **Media without a partition table** (whole-device FAT32):
   the record's install id is the only distinguishing value. Copying
   `SYSVOL.DAT` to another such stick forges it, and selection then turns
   ambiguous and picks nothing.

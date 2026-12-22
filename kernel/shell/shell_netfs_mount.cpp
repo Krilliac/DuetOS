@@ -434,18 +434,14 @@ void Detach(const MountRequest& req)
     }
     else if (a.type == FsType::Nfs3)
     {
-        // Unregister first: it refuses while an RPC is in flight, so a busy
-        // mount stays fully attached and the operator can retry.
-        if (!duetos::net::nfs::NfsUnregisterMount(a.nfs_handle))
-        {
-            ConsoleWriteln("MOUNT: NFS mount busy, try again");
-            return;
-        }
+        // Same order as SMB2: no new lookup, then unregister (waits for the RPC
+        // in flight), then close the socket it was using.
         const MountId id = MountIdOf(a.mount_point);
         if (id != duetos::fs::kInvalidMountId)
         {
             (void)duetos::fs::VfsUmount(id);
         }
+        (void)duetos::net::nfs::NfsUnregisterMount(a.nfs_handle);
         if (a.session_idx < duetos::net::nfs::kNfsMaxMounts)
         {
             duetos::net::nfs::NfsSocketSessionClose(&g_nfs_sessions[a.session_idx]);

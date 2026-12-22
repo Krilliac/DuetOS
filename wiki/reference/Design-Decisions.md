@@ -19685,3 +19685,38 @@ lists plus a second pass for untimed waits, which still misses tasks running on
 another CPU and needs another pass for each new list. (This also outdates the
 reason given in the w2r channel-binding entry, "`SchedEnumerate` misses Blocked
 tasks"; its ledger decision stands.)
+
+### A path under a mount never falls back to the system FAT32 volume (2026-12-21, d-rofs)
+
+Linux path calls hand a path to FAT32 volume 0 only when no mount covers it (`kernel/subsystems/linux/linux_mount_gate.h`). A change under a read-only mount answers `EROFS`; one on a writable network share, which has no Linux write path yet, answers `EOPNOTSUPP`.
+
+Rejected:
+- `ENOENT` for every unrouted path: programs then try to create the file, and the real reason is lost.
+- Listing the mount types that may fall back: each new filesystem would start with the bug again.
+
+### A server cannot keep a listing running; unregister waits (2026-12-21, d-rofs)
+
+An SMB2 or NFS listing ends with an error on a third reply without a new name, a repeated NFS cookie, 60 s in total, a pending kill, or an unregister. `NfsUnregisterMount` marks the slot and waits for the call in flight.
+
+Rejected:
+- Returning what was read so far: a caller cannot tell a cut listing from a whole one, and a copy or delete would act on it.
+- Ending on the first reply that holds only `.` and `..`: a server may send them on their own.
+- Refusing to unregister a busy mount: the server could then decide that the mount stays.
+
+### MBR disks get read-only views outside the GPT registry (2026-12-21, d-rofs)
+
+`GptProbe` registers read-only partition views for a disk with an MBR table, all or nothing, and still returns false.
+
+Rejected:
+- Adding MBR disks to `gpt::Disk` with made-up GUIDs: installer, crash dump and system-volume selection trust those records.
+- Writable views: MBR partitions carry no identity that shows DuetOS owns them.
+- Keeping the plausible entries of a bad table: one false entry leaves no reason to trust the others.
+
+### An NFS TCP session reopens only while its owner keeps it (2026-12-21, d-rofs)
+
+A later call restores a lost connection. All reconnects of one call share one timeout window; after a failed one, calls fail at once for 1 s or four times as long as it took. An unregister or a pending kill ends the retries.
+
+Rejected:
+- A background reconnect task: it would need its own lifetime and lock against unmount, for a mount nobody may be using.
+- Hard-mount behaviour (retry until the server is back): a process would hang in a read with no way out while the shell waits for it.
+- A fixed hold-off only: a server that is powered off answers no connect, so each attempt waits for its timeout and callers would spend most of their time in connects.

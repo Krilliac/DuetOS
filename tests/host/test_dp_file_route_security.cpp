@@ -18,6 +18,7 @@
 #include "fs/disk_path_policy.h"
 #include "fs/duetfs.h"
 #include "fs/duetfs/include/duetfs.h"
+#include "fs/exfat.h"
 #include "fs/fat32.h"
 #include "fs/file_route.h"
 #include "fs/file_times.h"
@@ -56,6 +57,9 @@ struct MockState
     bool canary_check_enforces = true;
     u32 duet_open_node_id = 100u;
     u64 duet_open_node_gen = 1u;
+    u64 exfat_epoch = 7u;
+    u32 exfat_index = 0u; // volume the last lookup or read named
+    core::Process::Win32FileHandle child_row{};
     core::Process::Win32FileHandle table[16] = {};
     bool table_used[16] = {};
     u64 next_handle = 1u;
@@ -134,6 +138,15 @@ void KFree(void* p)
 {
     std::free(p);
 }
+bool ProbeUserWriteRange(const void*, u64)
+{
+    return true;
+}
+bool CopyToUser(void* dst, const void* src, u64 len)
+{
+    std::memcpy(dst, src, static_cast<std::size_t>(len));
+    return true;
+}
 void PageCacheNoteFileWrite(const PageCacheFileIdentity&, u64, const void*, u64) {}
 void PageCacheNoteFileTruncate(const PageCacheFileIdentity&, u64) {}
 } // namespace duetos::mm
@@ -162,6 +175,26 @@ u64 RecordSandboxDenial(Cap)
     return 0;
 }
 void RecordFsWrite(Process*, u64) {}
+[[noreturn]] void Panic(const char*, const char*)
+{
+    std::abort();
+}
+bool ProcessReserveWin32FileHandle(Process*, Process::Win32FileReservation*)
+{
+    return true;
+}
+bool ProcessPublishWin32FileHandle(Process*, const Process::Win32FileReservation&,
+                                   const Process::Win32FileHandle& candidate, u64* handle_out)
+{
+    g_mock.child_row = candidate;
+    *handle_out = 0x1100u;
+    return true;
+}
+void ProcessAbortWin32FileHandle(Process*, const Process::Win32FileReservation&) {}
+bool ProcessDetachWin32FileHandle(Process*, u64, Process::Win32FileHandle*)
+{
+    return true;
+}
 } // namespace duetos::core
 
 namespace duetos::security
@@ -197,6 +230,15 @@ DevPtsNativePathKind DevPtsNativeMatchPath(const char*, u32*)
 {
     return DevPtsNativePathKind::None;
 }
+u64 DevPtsNativeRead(DevPtsHandle, u8*, u64)
+{
+    return u64(-1);
+}
+bool DevPtsNativeDup(DevPtsHandle)
+{
+    return false;
+}
+void DevPtsNativeClose(DevPtsHandle) {}
 u64 DevPtsNativeWrite(DevPtsHandle, const u8*, u64)
 {
     return u64(-1);
@@ -205,6 +247,10 @@ u64 DevPtsNativeWrite(DevPtsHandle, const u8*, u64)
 
 namespace duetos::ipc
 {
+i64 PipeReadKernel(u32, u8*, u64)
+{
+    return -1;
+}
 i64 PipeWriteKernel(u32, const u8*, u64)
 {
     return -1;
@@ -295,6 +341,8 @@ bool VfsMapPathForProcess(const core::Process*, const char* path, u64, VfsBacken
     if (MapPrefix(path, "/ro-ntfs", VfsBackend::Ntfs, 2u, true, out))
         return true;
     if (MapPrefix(path, "/rw-ntfs", VfsBackend::Ntfs, 2u, false, out))
+        return true;
+    if (MapPrefix(path, "/disk/exfat0", VfsBackend::Exfat, 3u, true, out))
         return true;
     if (MapPrefix(path, "/ro-rv", VfsBackend::RamVol, 0u, true, out))
         return true;
@@ -437,8 +485,63 @@ u32 DuetFsRenameTracked(const Device*, u32, const u8*, usize, const u8*, usize)
 }
 } // namespace duetfs
 
+// One exFAT volume in slot 3 holding /A.TXT ("exfat bytes") and /dir.
+constexpr char kExfatBody[] = "exfat bytes";
+constexpr u64 kExfatBodyLen = sizeof(kExfatBody) - 1;
+
+namespace exfat
+{
+u64 ExfatVolumeEpoch(u32 index)
+{
+    return index == 3u ? g_mock.exfat_epoch : 0u;
+}
+bool ExfatFindByPathPinned(u32 index, u64 epoch, const char* rel, DirEntry* out)
+{
+    g_mock.exfat_index = index;
+    if (index != 3u || epoch == 0u || epoch != g_mock.exfat_epoch)
+        return false;
+    *out = DirEntry{};
+    if (std::strcmp(rel, "/dir") == 0 || std::strcmp(rel, "/") == 0)
+    {
+        out->attributes = kAttrDirectory;
+        return true;
+    }
+    out->size_bytes = kExfatBodyLen;
+    return std::strcmp(rel, "/A.TXT") == 0 || std::strcmp(rel, "/WALLET.DAT") == 0;
+}
+i64 ExfatReadPathPinned(u32 index, u64 epoch, const char* rel, u64 offset, void* out, u64 len)
+{
+    DirEntry e{};
+    if (!ExfatFindByPathPinned(index, epoch, rel, &e))
+        return -1;
+    if (offset >= kExfatBodyLen)
+        return 0;
+    const u64 take = len < kExfatBodyLen - offset ? len : kExfatBodyLen - offset;
+    std::memcpy(out, kExfatBody + offset, static_cast<std::size_t>(take));
+    return static_cast<i64>(take);
+}
+} // namespace exfat
+
+// Backends of the read path no test here reads from.
+u64 RamfsCopyFileBytes(const RamfsNode*, u64, void*, u64)
+{
+    return 0;
+}
+i64 RamVolRead(const char*, u64, void*, u64)
+{
+    return -1;
+}
+i64 fat32::Fat32ReadAt(const Volume*, const DirEntry*, u64, void*, u64)
+{
+    return -1;
+}
+
 namespace ntfs
 {
+core::Result<void> NtfsReadFile(const Volume&, const u8*, const DataLocation&, u64, void*, u64, u64*)
+{
+    return core::Err{core::ErrorCode::IoError};
+}
 const Volume* NtfsVolumeByHandle(u32)
 {
     return &g_fake_ntfs;
@@ -631,6 +734,14 @@ extern "C"
             *out_id = 55u;
         return duetos::fs::duetfs::kStatusOk;
     }
+    u32 duetfs_read_file(const duetos::fs::duetfs::Device*, u32, u32, void*, usize, usize*)
+    {
+        return duetos::fs::duetfs::kStatusIo;
+    }
+    u32 duetfs_node_size(const duetos::fs::duetfs::Device*, u32, u32*)
+    {
+        return duetos::fs::duetfs::kStatusIo;
+    }
     u32 duetfs_write_at(const duetos::fs::duetfs::Device*, u32, u32, const void*, usize len, usize* wrote)
     {
         ++g_mock.backend_mutations;
@@ -793,6 +904,16 @@ u64 OpenDevPtsForProcess(core::Process*, const char*, u32, u32)
     return u64(-1);
 }
 
+class NtfsRecordBuffer final
+{
+  public:
+    explicit NtfsRecordBuffer(u32) {}
+    u8* data() { return m_buf; }
+
+  private:
+    u8 m_buf[ntfs::kMaxMftRecordSize] = {};
+};
+
 class HandleReservation final
 {
   public:
@@ -816,6 +937,7 @@ class HandleOperation final
     bool IsValid() const { return m_slot < 16u && g_mock.table_used[m_slot]; }
     const core::Process::Win32FileHandle& Snapshot() const { return g_mock.table[m_slot]; }
     void KeepCursor() { m_keep = true; }
+    bool TransferPipeRetainToTable() { return false; }
     bool CommitMutable(const core::Process::Win32FileHandle& updated)
     {
         if (!IsValid())
@@ -839,11 +961,20 @@ class HandleOperation final
 #include "dpfr_duetfs_matches_pin.inc"
 #include "dpfr_parse_ramvol_path.inc"
 #include "dpfr_parse_ntfs_path.inc"
+#include "dpfr_parse_exfat_path.inc"
+#include "dpfr_is_live_file_kind.inc"
+#include "dpfr_deliver_regular_read.inc"
+#define HandleSize RealHandleSize
+#include "dpfr_handle_size.inc"
+#undef HandleSize
 #include "dpfr_allow_rename_endpoints.inc"
 
 } // namespace
 
 #include "dpfr_open_for_process.inc"
+#include "dpfr_read_for_process_impl.inc"
+#include "dpfr_read_for_process.inc"
+#include "dpfr_duplicate_for_child.inc"
 #include "dpfr_file_write_cap_kind.inc"
 #include "dpfr_write_for_process_impl.inc"
 #include "dpfr_write_for_process.inc"
@@ -877,7 +1008,8 @@ void TestReadOnlyMountEnforcement()
     const u8 data[4] = {'T', 'E', 'S', 'T'};
 
     // Path-based mutators on every RO mount must fail with 0 backend mutations.
-    const char* ro_paths[] = {"/ro-duet/f.txt", "/ro-fat/f.txt", "/ro-ntfs/f.txt", "/ro-rv/f.txt"};
+    const char* ro_paths[] = {"/ro-duet/f.txt", "/ro-fat/f.txt", "/ro-ntfs/f.txt", "/ro-rv/f.txt",
+                              "/disk/exfat0/A.TXT"};
     for (const char* p : ro_paths)
     {
         g_mock.backend_mutations = 0;
@@ -1022,6 +1154,60 @@ void TestRamVolHandleStampsCanary()
     EXPECT_TRUE(g_mock.table[hc].is_canary);
 }
 
+// ---------------------------------------------------------------------------
+// 4. d-rofs -- a Win32 program opens and reads a file on an exFAT mount
+// ---------------------------------------------------------------------------
+void TestExfatOpenAndRead()
+{
+    ResetMock();
+    core::Process proc{};
+    char buf[32] = {};
+
+    const u32 read_access = Win32FileAccessNormalize(kGenericRead);
+    const u64 h = OpenForProcess(&proc, "/disk/exfat0/A.TXT", read_access, 0);
+    EXPECT_TRUE(h != u64(-1));
+    if (h != u64(-1))
+    {
+        EXPECT_EQ(ReadForProcess(&proc, h, buf, 6), 6u);
+        EXPECT_EQ(ReadForProcess(&proc, h, buf + 6, sizeof(buf) - 6), kExfatBodyLen - 6);
+        EXPECT_EQ(std::string(buf), std::string(kExfatBody));
+        EXPECT_EQ(ReadForProcess(&proc, h, buf, sizeof(buf)), 0u); // end of file
+        EXPECT_EQ(g_mock.exfat_index, 3u);
+
+        core::Process::Win32FileHandle& row = g_mock.table[h];
+        EXPECT_TRUE(IsLiveFileKind(row.kind));
+        EXPECT_TRUE(FileWriteKindRequiresFsWriteCap(row.kind));
+        EXPECT_EQ(RealHandleSize(row), kExfatBodyLen);
+        // Even an untracked row (granted access 0) cannot write or resize.
+        const u32 granted = row.granted_access;
+        row.granted_access = 0;
+        g_mock.backend_mutations = 0;
+        EXPECT_EQ(WriteForProcess(&proc, h, buf, 4), u64(-1));
+        EXPECT_EQ(TruncateForProcess(&proc, h, 0), u64(-1));
+        EXPECT_EQ(g_mock.backend_mutations, 0);
+        row.granted_access = granted;
+
+        // A child inherits the open file with its position.
+        core::Process child{};
+        EXPECT_EQ(DuplicateForChild(&proc, h, &child), 0x1100u);
+        EXPECT_TRUE(g_mock.child_row.kind == row.kind);
+        EXPECT_EQ(g_mock.child_row.cursor, kExfatBodyLen);
+
+        // The volume was replaced: the old handle reads nothing from the new one.
+        row.cursor = 0;
+        g_mock.exfat_epoch = 8u;
+        EXPECT_EQ(ReadForProcess(&proc, h, buf, sizeof(buf)), u64(-1));
+        g_mock.exfat_epoch = 7u;
+    }
+
+    EXPECT_EQ(OpenForProcess(&proc, "/disk/exfat0/A.TXT", Win32FileAccessNormalize(kGenericWrite), 0), u64(-1));
+    EXPECT_EQ(OpenForProcess(&proc, "/disk/exfat0/NONE.TXT", read_access, 0), u64(-1));
+    EXPECT_EQ(OpenForProcess(&proc, "/disk/exfat0/dir", read_access, 0), u64(-1));
+    EXPECT_EQ(OpenForProcess(&proc, "/disk/exfat0", read_access, 0), u64(-1));
+    const u64 canary = OpenForProcess(&proc, "/disk/exfat0/WALLET.DAT", read_access, 0);
+    EXPECT_TRUE(canary != u64(-1) && g_mock.table[canary].is_canary);
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -1035,6 +1221,8 @@ int main(int argc, char** argv)
         TestCanaryPersistenceAndHardlinkBypassBlocked();
     if (want("ramvol_canary_handle"))
         TestRamVolHandleStampsCanary();
+    if (want("exfat_open_and_read"))
+        TestExfatOpenAndRead();
 
     return duetos_host_test::finish_main("dp_file_route_security");
 }

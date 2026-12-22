@@ -58,7 +58,7 @@ i32 FakeOpen(void* ctx, bool use_tcp)
     return f->fail_open ? -1 : 7;
 }
 
-bool FakeConnect(void* ctx, i32 handle, Ipv4Address ip, u16 port)
+bool FakeConnect(void* ctx, i32 handle, Ipv4Address ip, u16 port, u64)
 {
     auto* f = static_cast<FakeNet*>(ctx);
     EXPECT_EQ(handle, 7);

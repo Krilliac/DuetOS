@@ -262,35 +262,103 @@ bool SendPendingCall(NfsSocketSession* s)
     return SendWireBytes(s, raw_call, s->pending_tx_len);
 }
 
-bool ReconnectTcpSession(NfsSocketSession* s)
+void DropTcpSocket(NfsSocketSession* s)
 {
-    if (s == nullptr || !s->config.use_tcp || s->scratch == nullptr || !ValidateNetOps(s->ops))
-    {
-        return false;
-    }
     if (s->sock_handle >= 0)
     {
         s->ops.close(s->ops.ctx, s->sock_handle);
         s->sock_handle = -1;
     }
     s->connected = false;
+}
+
+// No further attempt: the mount is going away or the calling task is being killed.
+bool RetriesStopped(const NfsSocketSession* s)
+{
+    return NetfsFlagGet(s->retries_stopped) || (s->ops.kill_pending != nullptr && s->ops.kill_pending(s->ops.ctx));
+}
+
+// Ticks the current call may still spend on connects. The first question opens
+// the call's window.
+u64 OutageTicksLeft(NfsSocketSession* s)
+{
+    const u64 now = s->ops.monotonic_ticks(s->ops.ctx);
+    if (!s->outage)
+    {
+        s->outage = true;
+        s->outage_tick = now;
+    }
+    const u64 used = ElapsedTicks(s->outage_tick, now);
+    return (used < s->config.timeout_ticks) ? (s->config.timeout_ticks - used) : 0u;
+}
+
+// Waits for the server at most until the call's window ends.
+bool ReconnectTcpSession(NfsSocketSession* s)
+{
+    if (s == nullptr || !s->owner_open || !s->config.use_tcp || s->scratch == nullptr || !ValidateNetOps(s->ops))
+    {
+        return false;
+    }
+    DropTcpSocket(s);
+    const u64 connect_ticks = OutageTicksLeft(s);
+    if (connect_ticks == 0u || RetriesStopped(s))
+    {
+        return false;
+    }
+    s->reconnect_failed = false;
     s->stream_pos = 0u;
     s->stream_len = 0u;
     NfsTcpFramerReset(&s->framer);
 
+    const u64 start_tick = s->ops.monotonic_ticks(s->ops.ctx);
     const i32 fd = s->ops.socket_open(s->ops.ctx, true);
-    if (fd < 0)
+    if (fd < 0 || !s->ops.connect(s->ops.ctx, fd, s->server_ip, s->active_port, connect_ticks))
     {
-        return false;
-    }
-    if (!s->ops.connect(s->ops.ctx, fd, s->server_ip, s->active_port))
-    {
-        s->ops.close(s->ops.ctx, fd);
+        if (fd >= 0)
+        {
+            s->ops.close(s->ops.ctx, fd);
+        }
+        s->reconnect_failed = true;
+        s->reconnect_failed_tick = s->ops.monotonic_ticks(s->ops.ctx);
+        const u64 scaled = ElapsedTicks(start_tick, s->reconnect_failed_tick) * kNfsReconnectHoldoffFactor;
+        s->reconnect_holdoff_ticks = (scaled > kNfsReconnectHoldoffTicks) ? scaled : kNfsReconnectHoldoffTicks;
         return false;
     }
     s->sock_handle = fd;
     s->connected = true;
     return true;
+}
+
+// A call on a mount whose connection was lost in an earlier call (server
+// restart, network outage): connect again, so the mount recovers by itself.
+bool RestoreLostTcpSession(NfsSocketSession* s)
+{
+    if (s->reconnect_failed &&
+        ElapsedTicks(s->reconnect_failed_tick, s->ops.monotonic_ticks(s->ops.ctx)) < s->reconnect_holdoff_ticks)
+    {
+        return false;
+    }
+    return ReconnectTcpSession(s);
+}
+
+// Wait until `wait_ticks` after `start_tick`, when the failed connect began: a
+// refused one fails at once, so without this every retry would be spent within
+// microseconds; one that waited for a silent server has used its share already.
+// Bounded for a stuck clock.
+void WaitBeforeReconnect(NfsSocketSession* s, u64 start_tick, u64 wait_ticks)
+{
+    if (s->ops.poll_readable == nullptr)
+    {
+        return;
+    }
+    for (u32 iter = 0u; iter < kNfsTransportMaxPollIters && !RetriesStopped(s); ++iter)
+    {
+        if (ElapsedTicks(start_tick, s->ops.monotonic_ticks(s->ops.ctx)) >= wait_ticks)
+        {
+            return;
+        }
+        (void)s->ops.poll_readable(s->ops.ctx, -1, 1u);
+    }
 }
 
 bool ReceiveMatchedReply(NfsSocketSession* s, bool initial_already_sent, usize* out_reply_len)
@@ -307,6 +375,10 @@ bool ReceiveMatchedReply(NfsSocketSession* s, bool initial_already_sent, usize* 
 
     for (u32 attempt = 0u; attempt < max_attempts; ++attempt)
     {
+        if (attempt > 0u && RetriesStopped(s))
+        {
+            break;
+        }
         u64 start_tick = s->last_tx_tick;
         if (attempt > 0u || !initial_already_sent)
         {
@@ -317,9 +389,21 @@ bool ReceiveMatchedReply(NfsSocketSession* s, bool initial_already_sent, usize* 
             if (s->config.use_tcp &&
                 (need_tcp_reconnect || s->framer.failed || s->framer.in_fragment || s->framer.hdr_have != 0u))
             {
+                const u64 connect_tick = s->ops.monotonic_ticks(s->ops.ctx);
+                const u64 left = OutageTicksLeft(s);
+                if (left == 0u)
+                {
+                    need_tcp_reconnect = true;
+                    break;
+                }
                 if (!ReconnectTcpSession(s))
                 {
                     need_tcp_reconnect = true;
+                    if (attempt + 1u < max_attempts)
+                    {
+                        const u64 share = s->config.timeout_ticks / max_retries;
+                        WaitBeforeReconnect(s, connect_tick, (share < left) ? share : left);
+                    }
                     continue;
                 }
                 need_tcp_reconnect = false;
@@ -510,11 +594,9 @@ bool ReceiveMatchedReply(NfsSocketSession* s, bool initial_already_sent, usize* 
         }
     }
 
-    if (s->config.use_tcp && need_tcp_reconnect && s->sock_handle >= 0)
+    if (s->config.use_tcp && need_tcp_reconnect)
     {
-        s->ops.close(s->ops.ctx, s->sock_handle);
-        s->sock_handle = -1;
-        s->connected = false;
+        DropTcpSocket(s);
     }
     return false;
 }
@@ -526,7 +608,12 @@ bool ReceiveMatchedReply(NfsSocketSession* s, bool initial_already_sent, usize* 
 i64 SessionTransportWrite(void* ctx, const u8* buf, u32 len)
 {
     auto* s = static_cast<NfsSocketSession*>(ctx);
-    if (s == nullptr || !s->connected || s->scratch == nullptr || buf == nullptr || len < 4u)
+    if (s == nullptr || s->scratch == nullptr || buf == nullptr || len < 4u)
+    {
+        return -1;
+    }
+    s->outage = false;
+    if (!s->connected && !RestoreLostTcpSession(s))
     {
         return -1;
     }
@@ -566,6 +653,10 @@ i64 SessionTransportWrite(void* ctx, const u8* buf, u32 len)
     {
         if (!s->config.use_tcp || s->config.max_retransmits == 0u)
         {
+            if (s->config.use_tcp)
+            {
+                DropTcpSocket(s); // a dead stream: the next call connects again
+            }
             s->tx_pending = false;
             return -1;
         }
@@ -659,7 +750,7 @@ i32 KernelSocketOpen(void*, bool use_tcp)
     return idx;
 }
 
-bool KernelSocketConnect(void*, i32 handle, Ipv4Address peer_ip, u16 peer_port)
+bool KernelSocketConnect(void*, i32 handle, Ipv4Address peer_ip, u16 peer_port, u64 timeout_ticks)
 {
     if (handle < 0)
     {
@@ -667,7 +758,7 @@ bool KernelSocketConnect(void*, i32 handle, Ipv4Address peer_ip, u16 peer_port)
     }
     // RPC call/reply flights: Nagle would park a short tail behind the peer's delayed ACK (RFC 9293 3.7.4).
     SocketSetTcpNodelay(static_cast<u32>(handle), true);
-    return SocketConnect(static_cast<u32>(handle), peer_ip, peer_port);
+    return SocketConnect(static_cast<u32>(handle), peer_ip, peer_port, timeout_ticks);
 }
 
 i64 KernelSocketSend(void*, i32 handle, const u8* buf, u32 len)
@@ -706,6 +797,10 @@ bool KernelPollReadable(void*, i32 handle, u64 wait_ticks)
 {
     if (handle < 0)
     {
+        if (wait_ticks != 0u)
+        {
+            sched::SchedSleepTicks(1u);
+        }
         return false;
     }
     constexpr u32 kReadableOrCloseMask = 0x01u | 0x20u; // FD_READ | FD_CLOSE
@@ -734,6 +829,11 @@ void KernelSocketClose(void*, i32 handle)
 u64 KernelMonotonicTicks(void*)
 {
     return time::TickCount();
+}
+
+bool KernelKillPending(void*)
+{
+    return sched::SchedCurrentTaskKillPending();
 }
 #endif
 
@@ -900,7 +1000,7 @@ i32 SelftestSockOpen(void* ctx, bool use_tcp)
     return -1;
 }
 
-bool SelftestSockConnect(void* ctx, i32 handle, Ipv4Address /*peer_ip*/, u16 peer_port)
+bool SelftestSockConnect(void* ctx, i32 handle, Ipv4Address /*peer_ip*/, u16 peer_port, u64 /*timeout_ticks*/)
 {
     auto* st = static_cast<SelftestNetState*>(ctx);
     if (handle < 0 || static_cast<u32>(handle) >= kSelftestMaxSocks || !st->socks[static_cast<u32>(handle)].in_use)
@@ -1270,6 +1370,7 @@ NfsNetOps MakeKernelNfsNetOps()
     ops.poll_readable = &KernelPollReadable;
     ops.close = &KernelSocketClose;
     ops.monotonic_ticks = &KernelMonotonicTicks;
+    ops.kill_pending = &KernelKillPending;
     ops.ctx = nullptr;
     return ops;
 }
@@ -1628,7 +1729,7 @@ bool NfsSocketSessionOpen(NfsSocketSession* session, Ipv4Address server_ip, u16 
         return false;
     }
 
-    if (!session->ops.connect(session->ops.ctx, fd, server_ip, port))
+    if (!session->ops.connect(session->ops.ctx, fd, server_ip, port, kNfsConnectTimeoutTicks))
     {
         session->ops.close(session->ops.ctx, fd);
         if (session->static_scratch_slot >= 0)
@@ -1644,6 +1745,9 @@ bool NfsSocketSessionOpen(NfsSocketSession* session, Ipv4Address server_ip, u16 
     session->active_port = port;
     session->sock_handle = fd;
     session->connected = true;
+    session->owner_open = true;
+    NetfsFlagSet(session->retries_stopped, false);
+    session->reconnect_failed = false;
     session->stream_pos = 0u;
     session->stream_len = 0u;
     session->tx_pending = false;
@@ -1666,6 +1770,7 @@ void NfsSocketSessionClose(NfsSocketSession* session)
     }
     session->sock_handle = -1;
     session->connected = false;
+    session->owner_open = false;
     session->tx_pending = false;
     session->has_buffered_rx = false;
     session->pending_tx_len = 0u;
@@ -1697,6 +1802,7 @@ bool NfsSocketSessionTransact(NfsSocketSession* session, const u8* req, usize re
     session->expected_xid = LoadBe32(req);
     session->has_buffered_rx = false;
     session->tx_pending = false;
+    session->outage = false;
 
     usize reply_len = 0u;
     if (!ReceiveMatchedReply(session, /*initial_already_sent=*/false, &reply_len))
@@ -1712,9 +1818,22 @@ bool NfsSocketSessionTransact(NfsSocketSession* session, const u8* req, usize re
     return true;
 }
 
+static u64 SessionTransportTicks(void* ctx)
+{
+    const auto* s = static_cast<const NfsSocketSession*>(ctx);
+    return (s != nullptr && s->ops.monotonic_ticks != nullptr) ? s->ops.monotonic_ticks(s->ops.ctx) : 0u;
+}
+
+static void SessionTransportStopRetries(void* ctx)
+{
+    NetfsFlagSet(static_cast<NfsSocketSession*>(ctx)->retries_stopped, true);
+}
+
 NfsTransport MakeNfsSocketTransport(NfsSocketSession* session)
 {
-    return NfsTransport{&SessionTransportRead, &SessionTransportWrite, session};
+    // An open session has a clock (its ops were checked), see NfsListDirStream.
+    return NfsTransport{&SessionTransportRead, &SessionTransportWrite, session, &SessionTransportTicks,
+                        &SessionTransportStopRetries};
 }
 
 // ===========================================================================

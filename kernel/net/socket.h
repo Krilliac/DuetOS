@@ -453,7 +453,11 @@ bool SocketUdpDispatchV6(u32 iface_index, const Ipv6Address& src_ip6, const Ipv6
 bool SocketBind(u32 idx, Ipv4Address local_ip, u16 local_port);
 
 /// Set peer endpoint. UDP: just records peer. TCP: kicks off the
-/// active-connect state machine in tcp::Connect.
+/// active-connect state machine in tcp::Connect. Blocks up to
+/// `timeout_ticks` (10 s without it) for the TCP handshake; resolving the
+/// next hop's MAC address first can add up to 0.6 s.
+inline constexpr u64 kSocketConnectTimeoutTicks = 1000u;
+bool SocketConnect(u32 idx, Ipv4Address peer_ip, u16 peer_port, u64 timeout_ticks);
 bool SocketConnect(u32 idx, Ipv4Address peer_ip, u16 peer_port);
 
 /// Mark socket as listening (TCP). Allocates a tcp::TcbId via

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "net/netfs_sleep_lock.h"
 #include "net/nfs.h"
 #include "net/stack.h"
 #include "util/types.h"
@@ -48,6 +49,15 @@ inline constexpr i64 kNfsNetTimeout = -110;   // -ETIMEDOUT
 inline constexpr u64 kNfsDefaultTimeoutTicks = 200u; // 2.0 s at 100 Hz
 inline constexpr u32 kNfsDefaultMaxRetransmits = 3u;
 inline constexpr u32 kNfsMaxRetransmitsLimit = 16u;
+/// How long opening a session may wait for the server (10 s).
+inline constexpr u64 kNfsConnectTimeoutTicks = 1000u;
+/// After a failed reconnect, calls fail without another attempt for 1 s, or for
+/// kNfsReconnectHoldoffFactor times as long as that connect took if that is
+/// longer. A refused connect fails at once; one to a silent server (powered off,
+/// unreachable) waits for its whole timeout, and without the factor a caller
+/// that walks a tree would spend most of its time inside connects.
+inline constexpr u64 kNfsReconnectHoldoffTicks = 100u;
+inline constexpr u64 kNfsReconnectHoldoffFactor = 4u;
 inline constexpr u32 kNfsTransportMaxPollIters = 4096u;
 inline constexpr u32 kNfsTransportBufBytes = kRpcMaxRecordBytes + kRpcRecordMarkBytes;
 inline constexpr u32 kNfsStreamChunkBytes = 1024u;
@@ -76,8 +86,9 @@ struct NfsNetOps
     /// Returns handle >= 0 on success or < 0 on error.
     i32 (*socket_open)(void* ctx, bool use_tcp) = nullptr;
 
-    /// Connect socket handle to IPv4 peer (host-order port).
-    bool (*connect)(void* ctx, i32 handle, Ipv4Address peer_ip, u16 peer_port) = nullptr;
+    /// Connect socket handle to IPv4 peer (host-order port), waiting at most
+    /// `timeout_ticks` for the peer's answer.
+    bool (*connect)(void* ctx, i32 handle, Ipv4Address peer_ip, u16 peer_port, u64 timeout_ticks) = nullptr;
 
     /// Transmit bytes on connected socket.
     /// Returns bytes sent (> 0), `kNfsNetWouldBlock` (-11), or < 0 on error.
@@ -90,6 +101,7 @@ struct NfsNetOps
 
     /// Poll whether `handle` is readable (or closed/errored), optionally
     /// sleeping up to `wait_ticks`. Returns true when `recv` should run.
+    /// With no socket (`handle < 0`) it only waits and returns false.
     bool (*poll_readable)(void* ctx, i32 handle, u64 wait_ticks) = nullptr;
 
     /// Close/release socket handle.
@@ -97,6 +109,10 @@ struct NfsNetOps
 
     /// Monotonic tick counter (100 Hz kernel ticks in kernel builds).
     u64 (*monotonic_ticks)(void* ctx) = nullptr;
+
+    /// True when the calling task is being killed: a call then stops retrying.
+    /// Optional.
+    bool (*kill_pending)(void* ctx) = nullptr;
 
     void* ctx = nullptr;
 };
@@ -183,6 +199,20 @@ struct NfsSocketSession
     u16 active_port = 0u;
     i32 sock_handle = -1;
     bool connected = false;
+    /// Set by a successful `NfsSocketSessionOpen`, cleared by
+    /// `NfsSocketSessionClose`: only while set may a lost TCP connection be
+    /// opened again.
+    bool owner_open = false;
+    /// Set by NfsUnregisterMount from another task: the call in flight makes no
+    /// further attempt. Cleared by `NfsSocketSessionOpen`.
+    NetfsFlag retries_stopped = {};
+    bool reconnect_failed = false; // no new attempt for the ticks after the tick below
+    u64 reconnect_failed_tick = 0u;
+    u64 reconnect_holdoff_ticks = 0u;
+    /// All connects of one call, and the waits between them, happen within one
+    /// timeout window. It opens at `outage_tick`, with the call's first connect.
+    bool outage = false;
+    u64 outage_tick = 0u;
     bool client_rm_mode = false;
     bool tx_pending = false;
     bool has_buffered_rx = false;
