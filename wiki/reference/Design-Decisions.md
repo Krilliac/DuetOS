@@ -20730,3 +20730,13 @@ Rejected:
 - One depth limit small enough for the worst frame: the cost per level differs by a factor of five between the operators and between debug and release, so it would refuse real tables.
 - Leaving a Name that needs itself to the depth limits: a `Package` that holds itself fills the arena first, and came out as a value with holes.
 - Giving up only on the object that hit the limit: a `Package` would hand out a value with a hole in it.
+
+### A file mapping owns a kernel handle to its file (2026-12-22, n-rv-filemap)
+
+- `CreateFileMapping` of both kernel32 DLLs duplicates the file handle inside the process (`SYS_WIN32_EXT_OP` op 21, `FileDuplicate`, through the code that child processes inherit files with). The last of mapping handle and views closes the duplicate. It has the access and share mode of the source and no new right. PE32+ does this for `PAGE_READWRITE` only, because it reads the file when the mapping is made; PE32 reads it per view and does it for every file mapping.
+- kernel32's notes about file handles (access, aliases, completion port) have one entry per kernel file slot, so the note of a file that was closed past kernel32 is replaced and never fills a table.
+
+Rejected:
+- Counting the mapping's use of the file in kernel32 only: the C runtimes and `NtClose` close with the system call. The file was gone at the write-back, and the entry of the closed handle stayed taken.
+- Sending `_close`, `fclose` and `NtClose` through a counted close in kernel32: it holds only until the next caller that does not know of it.
+- A kernel duplicate for `DuplicateHandle` too: a duplicate has its own file position, and on Windows the two handles share one. It needs a counted open-file object in the kernel first.

@@ -3963,6 +3963,17 @@ u32 RamVolFdHandleSemanticsFailures(::duetos::core::Process& p, const char* path
     if (inherited != 0)
         CloseForProcess(&child, inherited);
 
+    // A duplicate inside one process outlives the handle it came from.
+    const u64 own = DuplicateForChild(&p, w, &p);
+    CloseForProcess(&p, w);
+    check(own != 0 && own != w && WriteAtForProcess(&p, w, "N", 1, 0) == u64(-1) &&
+              WriteAtForProcess(&p, own, "M", 1, 0) == 1 && duetos::fs::RamVolRead(path, 0, &first, 1) == 1 &&
+              first == 'M',
+          "own duplicate outlives its source", 9);
+    if (own != 0)
+        CloseForProcess(&p, own);
+    check(DuplicateForChild(&p, w, &p) == 0, "closed handle does not duplicate", 10);
+
     CloseForProcess(&p, r);
     CloseForProcess(&p, w);
     return failures;

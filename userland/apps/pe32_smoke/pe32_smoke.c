@@ -19,7 +19,8 @@
  *      delete -> ERROR_ENVVAR_NOT_FOUND) and the 32-bit COM class
  *      registry (CoRegisterClassObject with a real __stdcall
  *      IClassFactory -> CoCreateInstance -> method call -> Release ->
- *      CoRevokeClassObject -> REGDB_E_CLASSNOTREG). Each area prints
+ *      CoRevokeClassObject -> REGDB_E_CLASSNOTREG), and a file mapping
+ *      that is used after its file handle was closed. Each area prints
  *      "[pe32] <area> ... PASS", or "[pe32] <area> FAIL <step>" and
  *      exits 1.
  */
@@ -145,6 +146,13 @@ __declspec(dllimport) DWORD __stdcall GetEnvironmentVariableW(const WCHAR*, WCHA
 __declspec(dllimport) DWORD __stdcall ExpandEnvironmentStringsA(const char*, char*, DWORD);
 __declspec(dllimport) char* __stdcall GetEnvironmentStringsA(void);
 __declspec(dllimport) BOOL __stdcall FreeEnvironmentStringsA(char*);
+__declspec(dllimport) HANDLE __stdcall CreateFileA(const char*, DWORD, DWORD, void*, DWORD, DWORD, HANDLE);
+__declspec(dllimport) BOOL __stdcall ReadFile(HANDLE, void*, DWORD, DWORD*, void*);
+__declspec(dllimport) BOOL __stdcall WriteFile(HANDLE, const void*, DWORD, DWORD*, void*);
+__declspec(dllimport) BOOL __stdcall DeleteFileA(const char*);
+__declspec(dllimport) HANDLE __stdcall CreateFileMappingA(HANDLE, void*, DWORD, DWORD, DWORD, const char*);
+__declspec(dllimport) void* __stdcall MapViewOfFile(HANDLE, DWORD, DWORD, DWORD, unsigned long);
+__declspec(dllimport) BOOL __stdcall UnmapViewOfFile(const void*);
 
 #define HKEY_CLASSES_ROOT ((HKEY)0x80000000u)
 #define HKEY_CURRENT_USER ((HKEY)0x80000001u)
@@ -614,11 +622,42 @@ static void com_parity(void)
     say("[pe32] COM class registry PASS\r\n");
 }
 
+/* ---- 4. A mapping outlives the file handle --------------------- */
+
+static void file_mapping_parity(void)
+{
+    static const char kPath[] = "/tmp/pe32_smoke_map.tmp";
+    char got[4] = {0, 0, 0, 0};
+    DWORD n = 0;
+    HANDLE f = CreateFileA(kPath, 0xC0000000u /* GENERIC_READ | GENERIC_WRITE */, 0u, (void*)0, 2u /* CREATE_ALWAYS */,
+                           0u, (HANDLE)0);
+    if (f == (HANDLE)-1 || !WriteFile(f, "AAAA", 4u, &n, (void*)0) || n != 4u)
+        fail_step("File mapping", "seed");
+    const HANDLE m = CreateFileMappingA(f, (void*)0, 4u /* PAGE_READWRITE */, 0u, 0u, (const char*)0);
+    if (m == (HANDLE)0 || !CloseHandle(f))
+        fail_step("File mapping", "map");
+    char* const view = (char*)MapViewOfFile(m, 2u /* FILE_MAP_WRITE */, 0u, 0u, 0u);
+    if (view == (char*)0 || view[0] != 'A' || !CloseHandle(m))
+        fail_step("File mapping", "view-after-close");
+    view[0] = 'B';
+    if (!UnmapViewOfFile(view))
+        fail_step("File mapping", "unmap");
+    f = CreateFileA(kPath, 0x80000000u, 0u, (void*)0, 3u /* OPEN_EXISTING */, 0u, (HANDLE)0);
+    if (f == (HANDLE)-1 || !ReadFile(f, got, 4u, &n, (void*)0) || n != 4u || got[0] != 'B' || got[3] != 'A')
+        fail_step("File mapping", "saved");
+    (void)CloseHandle(f);
+    /* The mapping's own handle is gone too: nothing holds the file. */
+    if (!DeleteFileA(kPath))
+        fail_step("File mapping", "delete");
+    say("[pe32] File mapping after close PASS\r\n");
+}
+
 static void wow64_parity(void)
 {
     registry_parity();
     environment_parity();
     com_parity();
+    file_mapping_parity();
     say("[pe32] WoW64 parity PASS\r\n");
 }
 

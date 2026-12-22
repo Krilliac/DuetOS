@@ -118,6 +118,12 @@ inline constexpr u64 kWin32ExtNamedPipeListed = 17;
 /// nothing to wait for), 1 when the readers left some of it, u64(-1) for a dead
 /// handle.
 inline constexpr u64 kWin32ExtPipeFlush = 18;
+/// rsi = file handle (caller's own, live). A second handle of the caller to
+/// the same file: same access and share mode, its own file position, which
+/// starts where the source's is. It takes a row of the caller's file table
+/// and outlives the source. (Ops 19 and 20 are taken by work not merged yet.)
+/// rax = the new handle, u64(-1) dead / foreign handle or table full.
+inline constexpr u64 kWin32ExtFileDuplicate = 21;
 
 inline constexpr u64 kWin32ExtKbdLayoutActive = 0xFFFFFFFFu;
 

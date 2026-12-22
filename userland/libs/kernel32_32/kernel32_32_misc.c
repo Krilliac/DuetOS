@@ -1405,6 +1405,9 @@ __declspec(dllexport) HANDLE __stdcall FindFirstFileA(const char* lpFileName, vo
     return h;
 }
 
+/* `hfile` is a kernel handle of the mapping's own (or the program's value when
+ * that names no file). Its views use the same one, and the last of mapping
+ * handle and views closes it, so the program may close its handle in any way. */
 typedef struct
 {
     int in_use;
@@ -1426,10 +1429,34 @@ typedef struct
 static K32MapSlot32 s_map_slots[16];
 static K32MapView32 s_map_views[32];
 
+/* A mapping handle or a view just went: close the file if it was the last. The
+ * tables are unlocked, like the rest of the mapping code. */
+static void k32_32_release_mapped_file(HANDLE hfile)
+{
+    if (!Duet32IsFileHandle(hfile))
+        return;
+    for (int i = 0; i < 16; ++i)
+    {
+        if (s_map_slots[i].in_use && s_map_slots[i].hfile == hfile)
+            return;
+    }
+    for (int i = 0; i < 32; ++i)
+    {
+        if (s_map_views[i].in_use && s_map_views[i].hfile == hfile)
+            return;
+    }
+    duet_syscall1(22 /* SYS_FILE_CLOSE */, (unsigned)(unsigned long)hfile);
+}
+
 void k32_32_close_mapping(unsigned raw)
 {
-    if (raw >= 0xD04A0001u && raw < 0xD04A0011u)
-        s_map_slots[raw - 0xD04A0001u].in_use = 0;
+    if (raw < 0xD04A0001u || raw >= 0xD04A0011u)
+        return;
+    K32MapSlot32* sl = &s_map_slots[raw - 0xD04A0001u];
+    if (!sl->in_use)
+        return;
+    sl->in_use = 0;
+    k32_32_release_mapped_file(sl->hfile);
 }
 
 __declspec(dllexport) HANDLE __stdcall CreateFileMappingA(HANDLE hFile, void* sec, DWORD protect, DWORD sizeHigh,
@@ -1468,6 +1495,22 @@ __declspec(dllexport) HANDLE __stdcall CreateFileMappingA(HANDLE hFile, void* se
     {
         if (!s_map_slots[i].in_use)
         {
+            if (Duet32IsFileHandle(hFile))
+            {
+                /* GAP: this takes one of the 16 file handles of the process -
+                 * revisit when that table grows. */
+                const unsigned hf = (unsigned)(unsigned long)hFile;
+                const int own = duet_syscall2(240 /* SYS_WIN32_EXT_OP */, 21u /* kWin32ExtFileDuplicate */, hf);
+                if (own <= 0)
+                {
+                    unsigned long long fsz = 0ULL;
+                    const int live =
+                        duet_syscall2(24 /* SYS_FILE_FSTAT */, hf, (k32_32_uarg_t)(unsigned long)&fsz) == 0;
+                    SetLastError(live ? 8u /* ERROR_NOT_ENOUGH_MEMORY */ : 6u /* ERROR_INVALID_HANDLE */);
+                    return (HANDLE)0;
+                }
+                hFile = (HANDLE)(unsigned long)(unsigned)own;
+            }
             s_map_slots[i].in_use = 1;
             s_map_slots[i].hfile = hFile;
             s_map_slots[i].protect = base_prot;
@@ -1620,6 +1663,7 @@ __declspec(dllexport) BOOL __stdcall UnmapViewOfFile(const void* lpBaseAddress)
                     (void)duet_syscall3(23 /* SYS_FILE_SEEK */, hf, (unsigned)saved_pos, 0u /* SEEK_SET */);
                 Duet32FileIoUnlock(hf);
             }
+            k32_32_release_mapped_file(hfile);
             break;
         }
     }

@@ -601,6 +601,12 @@ void DoWin32ExtOp(arch::TrapFrame* frame)
         frame->rax = rv == ipc::kPipeErrBrokenPipe ? 1 : rv == 0 ? 0 : kFail;
         return;
     }
+    case kWin32ExtFileDuplicate:
+    {
+        const u64 duplicate = fs::routing::DuplicateForChild(proc, frame->rsi, proc);
+        frame->rax = (duplicate != 0) ? duplicate : kFail;
+        return;
+    }
     default:
         frame->rax = kFail;
         return;
