@@ -68,6 +68,7 @@ std::recursive_mutex g_slot_mutex; // every kernel spinlock of the code under te
 std::mutex g_keys_mutex;
 std::deque<KeyEvent> g_keys;
 int g_gate_after_reads = -1;       // raise the gate just before this read returns
+int g_gate_after_checks = -1;      // raise the gate just after this LoginIsActive() returned
 std::function<void()> g_on_no_key; // the reader is about to sleep on an empty ring
 int g_paints = 0;
 std::string g_console;
@@ -257,7 +258,12 @@ void LogWithValue(LogLevel, const char*, const char*, u64, const char*, u32) {}
 
 bool LoginIsActive()
 {
-    return g_gate_up.load();
+    const bool up = g_gate_up.load();
+    if (g_gate_after_checks == 0)
+        g_gate_up.store(true);
+    if (g_gate_after_checks >= 0)
+        --g_gate_after_checks;
+    return up;
 }
 const char* CapName(Cap)
 {
@@ -365,6 +371,7 @@ void Reset()
     g_gate_up.store(false);
     g_keys.clear();
     g_gate_after_reads = -1;
+    g_gate_after_checks = -1;
     g_on_no_key = nullptr;
     g_paints = 0;
     g_console.clear();
@@ -487,6 +494,33 @@ void TestPumpLeavesKeysToTheGate()
     EXPECT_EQ(g_verify_calls, 0);
     EXPECT_EQ(g_leases, 0);
     EXPECT_EQ(g_wakes, 1);
+}
+
+// The idle lock raises the gate between the pump's own look at it and the
+// prompt's: no prompt was shown, so the event in the reader's hand still
+// belongs to the gate, and the waiter is let go.
+void TestGateRaisedInsideThePump()
+{
+    for (const bool tty : {false, true})
+    {
+        Reset();
+        g_tty = tty;
+        bool taken = true;
+        g_on_wait = [&taken]
+        {
+            Type("secret\n");
+            g_gate_after_checks = 0;
+            taken = ReaderTurn();
+            return WaitQueueBlockResult::Woken;
+        };
+        EXPECT_TRUE(RequestAsGuest() == BrokerOutcome::Cancelled);
+        EXPECT_FALSE(taken);
+        EXPECT_EQ(LocalKeys(), std::string("secret\n"));
+        EXPECT_EQ(g_paints, 0);
+        EXPECT_EQ(g_verify_calls, 0);
+        EXPECT_EQ(g_wakes, 1);
+        EXPECT_TRUE(!duetos::security::g_deferred.busy);
+    }
 }
 
 // The gate comes up after two keys: the prompt ends, what was typed is not
@@ -820,6 +854,37 @@ void TestUntypedPromptClosesWithItsRequest()
         }
 }
 
+// Keys injected by a remote client, two per tick for 20 s: the prompt drops
+// them, so they must not keep it open past the quiet time either.
+void RemoteKeyFlood(u64 until_ns)
+{
+    if (g_now_ns.load() >= until_ns)
+        return;
+    g_now_ns.fetch_add(5'000'000);
+    KeyEvent ev{};
+    ev.code = 'r';
+    ev.source = kKeySourceRemote;
+    KeyboardInjectEvent(ev);
+    g_on_no_key = [until_ns] { RemoteKeyFlood(until_ns); };
+}
+
+void TestRemoteKeysDoNotHoldAnEndedPrompt()
+{
+    for (const bool tty : {false, true})
+    {
+        Reset();
+        g_tty = tty;
+        const u64 opened_at = g_now_ns.load();
+        const KilledWhilePrompting run("se", "", 1'000'000'000,
+                                       [opened_at] { RemoteKeyFlood(opened_at + 20'000'000'000); });
+        EXPECT_FALSE(run.slept);
+        EXPECT_TRUE(run.taken);
+        const u64 open_for = g_now_ns.load() - opened_at;
+        EXPECT_TRUE(open_for >= 10'000'000'000 && open_for < 11'000'000'000);
+        EXPECT_EQ(g_verify_calls, 0);
+    }
+}
+
 // The program withdraws its request just before the user's first key.
 void TestFirstKeyAfterTheWithdrawalStays()
 {
@@ -903,6 +968,7 @@ int main()
     TestPromptWorksWithoutGate();
     TestNoPromptOverTheGate();
     TestPumpLeavesKeysToTheGate();
+    TestGateRaisedInsideThePump();
     TestGateRaisedDuringThePrompt();
     TestGateRaisedBeforeVerify();
     TestKilledRequesterFreesTheSlot();
@@ -912,6 +978,7 @@ int main()
     TestAbandonedEntryCloses();
     TestQuietAfterTheKillCloses();
     TestUntypedPromptClosesWithItsRequest();
+    TestRemoteKeysDoNotHoldAnEndedPrompt();
     TestFirstKeyAfterTheWithdrawalStays();
     TestKeyAfterTheQuietTimeStays();
     TestFirstKeyBeforeTheWakeStays();

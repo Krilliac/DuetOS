@@ -11693,6 +11693,29 @@ host_kernel_function(guard_pe_imports security/guard.cpp "void AppendFinding" gp
 host_kernel_function(guard_pe_imports security/guard.cpp "Verdict CheckPeImports" gpi_check_pe_imports)
 host_kernel_function_optional(guard_pe_imports security/guard.cpp "void GuardSummarizePeImports" gpi_summarize)
 
+# d-security: one load of a streamed PE through the guard: what "allow always"
+# covers, and when its import tables are read at all.
+add_host_test(guard_streamed_pe)
+target_compile_definitions(test_guard_streamed_pe PRIVATE DUETOS_HOST_TEST=1)
+if(NOT MSVC)
+    target_compile_options(test_guard_streamed_pe PRIVATE -Wno-conversion -Wno-sign-conversion -Wno-unused-function)
+endif()
+fuvm_extract_span(guard_streamed_pe security/guard.cpp "constexpr const char* kSuspiciousApis[] = {" "constexpr u32 kSuspiciousApiCount = sizeof(kSuspiciousApis) / sizeof(kSuspiciousApis[0]);" gsp_apis)
+fuvm_extract_span(guard_streamed_pe security/guard.cpp "bool DescriptorDigest(const ImageDescriptor& desc, u8 (&out)[32])\n{" "\n}" gsp_digest)
+host_kernel_function(guard_streamed_pe security/guard.cpp "bool BytesContain" gsp_bytes_contain)
+host_kernel_function(guard_streamed_pe security/guard.cpp "void AppendFinding" gsp_append_finding)
+host_kernel_function(guard_streamed_pe security/guard.cpp "Verdict CheckPeImports" gsp_check_pe_imports)
+fuvm_extract_span(guard_streamed_pe security/guard.cpp "struct GateOptions\n{" "\n};" gsp_gate_options)
+host_kernel_function(guard_streamed_pe security/guard.cpp "bool PromptAndApply" gsp_prompt_and_apply)
+host_kernel_function_optional(guard_streamed_pe security/guard.cpp "bool AdmittedUnseen" gsp_admitted_unseen)
+host_kernel_function_optional(guard_streamed_pe security/guard.cpp "bool JudgeImage" gsp_judge_image)
+host_kernel_function(guard_streamed_pe security/guard.cpp "bool GateWithOptions" gsp_gate_with_options)
+host_kernel_function(guard_streamed_pe security/guard.cpp "bool Gate" gsp_gate)
+host_kernel_function(guard_streamed_pe security/guard.cpp "void GuardSummarizePeImports" gsp_summarize)
+host_kernel_function_optional(guard_streamed_pe security/guard.cpp "bool GateStreamedPe" gsp_gate_streamed)
+host_kernel_function_optional(guard_streamed_pe security/guard.cpp "bool GateBoundPeImports" gsp_gate_bound)
+host_kernel_function_optional(guard_streamed_pe loader/pe_loader.cpp "bool GuardAdmitsBoundImports" gsp_loader_admits_bound)
+
 # d-security: the loader binds every function of a DLL with thousands of
 # imports, and refuses a file whose descriptors share one long table.
 add_host_test(pe_import_limits)
