@@ -98,9 +98,9 @@ namespace duetos::time
 {
 u64 MonotonicNs()
 {
-    return static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                std::chrono::steady_clock::now().time_since_epoch())
-                                .count());
+    return static_cast<u64>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
+            .count());
 }
 } // namespace duetos::time
 
@@ -494,9 +494,9 @@ Bytes WithId(u8 id, const Bytes& items)
 // Modifiers, a reserved byte and six keys: the boot layout.
 Bytes KeyItems()
 {
-    return {0x05, 0x07, 0x19, 0xE0, 0x29, 0xE7, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x08, 0x81, 0x02,
-            0x95, 0x01, 0x75, 0x08, 0x81, 0x01, 0x95, 0x06, 0x75, 0x08, 0x15, 0x00, 0x26, 0xFF, 0x00, 0x05,
-            0x07, 0x19, 0x00, 0x2A, 0xFF, 0x00, 0x81, 0x00};
+    return {0x05, 0x07, 0x19, 0xE0, 0x29, 0xE7, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x08,
+            0x81, 0x02, 0x95, 0x01, 0x75, 0x08, 0x81, 0x01, 0x95, 0x06, 0x75, 0x08, 0x15, 0x00,
+            0x26, 0xFF, 0x00, 0x05, 0x07, 0x19, 0x00, 0x2A, 0xFF, 0x00, 0x81, 0x00};
 }
 // `skip` padding bits, five lights, padding to the byte.
 Bytes LedItems(u8 skip = 0)
@@ -525,8 +525,9 @@ Bytes Keyboard(u8 key_id, bool led, u8 led_id = 0, u8 led_skip = 0)
 }
 Bytes MediaKeys(u8 id)
 {
-    return Application(0x0C, 1, WithId(id, {0x19, 0x00, 0x2A, 0x3C, 0x02, 0x15, 0x00, 0x26, 0x3C, 0x02,
-                                            0x75, 0x10, 0x95, 0x04, 0x81, 0x00}));
+    return Application(
+        0x0C, 1,
+        WithId(id, {0x19, 0x00, 0x2A, 0x3C, 0x02, 0x15, 0x00, 0x26, 0x3C, 0x02, 0x75, 0x10, 0x95, 0x04, 0x81, 0x00}));
 }
 Bytes Mouse()
 {
@@ -593,8 +594,8 @@ bool Plug(const std::vector<Interface>& ifaces, std::function<Answer(const Reque
             g_device.reports[n] = f.report;
     }
     const u32 total = 9 + static_cast<u32>(body.size());
-    g_device.config = {9,   2, static_cast<u8>(total), static_cast<u8>(total >> 8), static_cast<u8>(ifaces.size()), 1, 0,
-                       0xA0, 50};
+    g_device.config = {
+        9, 2, static_cast<u8>(total), static_cast<u8>(total >> 8), static_cast<u8>(ifaces.size()), 1, 0, 0xA0, 50};
     Append(g_device.config, body);
     return XhciPortReattach(0, kPort);
 }
@@ -695,8 +696,8 @@ const Commands kAfterTimeout = {epr::kTrbTypeStopEndpoint, epr::kTrbTypeSetTrDeq
 // working, and nobody asks interface 1 again.
 void ARefusedLightCostsOnlyItself(Answer refusal)
 {
-    EXPECT_TRUE(Plug({kBootKeyboard, {0, 0, 16, Keyboard(0, true)}}, [refusal](const Request& r)
-                     { return IsSetReport(r) && r.index == 1 ? refusal : Answer::Ok; }));
+    EXPECT_TRUE(Plug({kBootKeyboard, {0, 0, 16, Keyboard(0, true)}},
+                     [refusal](const Request& r) { return IsSetReport(r) && r.index == 1 ? refusal : Answer::Ok; }));
     g_commands.clear();
     EXPECT_TRUE(XhciKeyboardsSetLeds(kHidLedCapsLock)); // refused, but nothing to retry
     EXPECT_TRUE(g_commands == kAfterStall);
@@ -780,8 +781,9 @@ void AReleaseNamesThePressedCode()
     for (const bool bitmap : {false, true})
     {
         EXPECT_TRUE(Plug({bitmap ? Interface{0, 0, 32, Keyboard(0, false)} : kBootKeyboard}));
-        for (const Case& c : {Case{KeyboardLayout::DE, kQ, kAltGr, 0, '@'}, Case{KeyboardLayout::DE, kW, 0, kAltGr, 'w'},
-                              Case{KeyboardLayout::US, k2, kShift, 0, '@'}, Case{KeyboardLayout::US, k2, 0, kShift, '2'}})
+        for (const Case& c :
+             {Case{KeyboardLayout::DE, kQ, kAltGr, 0, '@'}, Case{KeyboardLayout::DE, kW, 0, kAltGr, 'w'},
+              Case{KeyboardLayout::US, k2, kShift, 0, '@'}, Case{KeyboardLayout::US, k2, 0, kShift, '2'}})
         {
             g_keymap = KeymapForLayout(c.layout);
             g_keys.clear();

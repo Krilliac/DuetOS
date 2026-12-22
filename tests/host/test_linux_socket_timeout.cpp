@@ -8,6 +8,8 @@
 #include "net/socket.h"
 #include "subsystems/linux/syscall_internal.h"
 
+#include <initializer_list>
+
 namespace
 {
 duetos::u16 g_type = 0;
