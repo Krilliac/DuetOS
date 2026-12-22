@@ -1642,6 +1642,7 @@ macro(duetos_embed_32bit_stub_dll name base_va symbol)
                 "${CMAKE_SOURCE_DIR}" "${_hdr}" "${name}" "${base_va}" "${symbol}"
         DEPENDS ${_srcs} "${_def}" ${_extra_32_deps}
                 "${CMAKE_SOURCE_DIR}/userland/libs/common/duet32_syscall.h"
+                "${CMAKE_SOURCE_DIR}/userland/libs/common/duet32_random.h"
                 "${CMAKE_SOURCE_DIR}/tools/build/build-stub-32-dll.sh"
                 "${DUETOS_EMBED_BLOB_SCRIPT}"
         COMMENT "Compiling + embedding ${name}_32.dll (i386 PE32 stub DLL)"

@@ -1,8 +1,6 @@
 /* bcrypt_32.c — i386 bcrypt.dll v0 stubs. */
 #include "../common/duet32_syscall.h"
-
-/* SYS_RANDOM_BYTES (kernel/syscall/syscall.h) — kernel CSPRNG. */
-#define SYS_RANDOM_BYTES 212
+#include "../common/duet32_random.h"
 
 typedef unsigned int DWORD;
 typedef int NTSTATUS;
@@ -30,8 +28,7 @@ __declspec(dllexport) NTSTATUS __stdcall BCryptGenRandom(HANDLE algo, UCHAR* buf
         return 0; /* STATUS_SUCCESS */
     if (buf == 0)
         return (NTSTATUS)0xC0000001; /* STATUS_UNSUCCESSFUL */
-    int wrote = duet_syscall2(SYS_RANDOM_BYTES, (unsigned)(unsigned long)buf, len);
-    if (wrote < 0 || (DWORD)wrote != len)
+    if (!duet32_random_fill(buf, len))
         return (NTSTATUS)0xC0000001; /* STATUS_UNSUCCESSFUL */
     return 0;                        /* STATUS_SUCCESS */
 }

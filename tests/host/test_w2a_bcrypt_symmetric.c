@@ -19,8 +19,13 @@ static long long bcrypt_random_bytes(unsigned char* buf, unsigned long long len)
 {
     return w2a_mock_random_bytes(buf, len);
 }
-static int has_rdrand(void)
+__attribute__((unused)) static int has_rdrand(void)
 {
+    return 0;
+}
+__attribute__((unused)) static int rdrand_u64(unsigned long long* out)
+{
+    (void)out;
     return 0;
 }
 #define __declspec(x)

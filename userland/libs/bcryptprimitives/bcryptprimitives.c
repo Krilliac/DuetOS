@@ -11,6 +11,15 @@ typedef unsigned long long SIZE_T;
 
 #define SYS_RANDOM_BYTES 212
 
+#ifndef DUETOS_BCRYPTPRIMITIVES_HOST_TEST
+/* Returns the byte count written. Host tests supply this and the RDRAND steps. */
+static long long bcp_random_bytes(unsigned char* buf, unsigned long long len)
+{
+    long long got;
+    __asm__ volatile("int $0x80" : "=a"(got) : "a"((long long)SYS_RANDOM_BYTES), "D"(buf), "S"(len) : "memory");
+    return got;
+}
+
 static int bcp_has_rdrand(void)
 {
     static int probed = 0;
@@ -39,6 +48,7 @@ static int bcp_rdrand_u64(unsigned long long* out)
     }
     return 0;
 }
+#endif /* DUETOS_BCRYPTPRIMITIVES_HOST_TEST */
 
 __declspec(dllexport) BOOL ProcessPrng(unsigned char* pbData, SIZE_T cbData)
 {
@@ -70,9 +80,8 @@ __declspec(dllexport) BOOL ProcessPrng(unsigned char* pbData, SIZE_T cbData)
     {
         const SIZE_T remaining = cbData - i;
         const SIZE_T chunk = remaining < max_chunk ? remaining : max_chunk;
-        SIZE_T got;
-        __asm__ volatile("int $0x80" : "=a"(got) : "a"(SYS_RANDOM_BYTES), "D"(pbData + i), "S"(chunk) : "memory");
-        if (got != chunk)
+        const long long got = bcp_random_bytes(pbData + i, chunk);
+        if (got < 0 || (SIZE_T)got != chunk)
             return 0;
         i += chunk;
     }

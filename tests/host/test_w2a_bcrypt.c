@@ -11,21 +11,30 @@
  *          never destroy another caller's reused slot; BCRYPT_HASH_REUSABLE_
  *          FLAG restarts the object; cbOutput must equal the digest size;
  *          unknown algorithms are refused instead of yielding a zero digest.
- * Includes the shipping bcrypt.c with its SYS_RANDOM_BYTES wrapper and
- * RDRAND probe replaced (DUETOS_BCRYPT_HOST_TEST). */
+ *   win32-rng-one-kernel-source: every byte comes from the kernel, and the
+ *          handle / buffer / flag rules of BCryptGenRandom.
+ * Includes the shipping bcrypt.c with its SYS_RANDOM_BYTES wrapper replaced
+ * (DUETOS_BCRYPT_HOST_TEST). */
 #include "w2a_c_check.h"
 
 #include <stdlib.h>
 
 #define DUETOS_BCRYPT_HOST_TEST 1
-static int g_w2a_has_rdrand = 0;
 static long long bcrypt_random_bytes(unsigned char* buf, unsigned long long len)
 {
     return w2a_mock_random_bytes(buf, len);
 }
-static int has_rdrand(void)
+/* A CPU generator that is stuck at all-ones and still reports success. A DLL
+ * that reads RDRAND itself (instead of asking the kernel, which checks the
+ * source) returns it as random data. */
+__attribute__((unused)) static int has_rdrand(void)
 {
-    return g_w2a_has_rdrand;
+    return 1;
+}
+__attribute__((unused)) static int rdrand_u64(unsigned long long* out)
+{
+    *out = ~0ULL;
+    return 1;
 }
 #define __declspec(x)
 #include "../../userland/libs/bcrypt/bcrypt.c"
@@ -261,7 +270,6 @@ static void test_unknown_algorithm_refused(void)
     /* The RNG provider is real: BCryptGenRandom works with its handle. */
     HANDLE rng = 0;
     W2A_EXPECT(BCryptOpenAlgorithmProvider(&rng, kRng, (const wchar_t16*)0, 0) == STATUS_SUCCESS);
-    g_w2a_has_rdrand = 0;
     w2a_rng_reset();
     W2A_EXPECT(BCryptGenRandom(rng, out, 16, 0) == STATUS_SUCCESS);
     W2A_EXPECT(g_w2a_rng_calls == 1);
@@ -269,21 +277,49 @@ static void test_unknown_algorithm_refused(void)
 
 static void test_genrandom_kernel_path_chunked(void)
 {
-    g_w2a_has_rdrand = 0;
     const ULONG len = (ULONG)W2A_KERNEL_RANDOM_MAX + 3u;
     unsigned char* buf = (unsigned char*)malloc(len);
     W2A_EXPECT(buf != 0);
     if (!buf)
         return;
     w2a_rng_reset();
-    W2A_EXPECT(BCryptGenRandom((HANDLE)0, buf, len, 0) == STATUS_SUCCESS);
+    W2A_EXPECT(BCryptGenRandom((HANDLE)0, buf, len, 2) == STATUS_SUCCESS);
     W2A_EXPECT(g_w2a_rng_calls == 2);
     W2A_EXPECT(g_w2a_rng_bytes == len);
     w2a_rng_reset();
     g_w2a_rng_short_by = 1;
-    W2A_EXPECT(BCryptGenRandom((HANDLE)0, buf, 64, 0) == STATUS_UNSUCCESSFUL);
+    W2A_EXPECT(BCryptGenRandom((HANDLE)0, buf, 64, 2) == STATUS_UNSUCCESSFUL);
     w2a_rng_reset();
     free(buf);
+}
+
+static void test_genrandom_only_kernel_bytes(void)
+{
+    unsigned char buf[32];
+    memset(buf, 0, sizeof(buf));
+    w2a_rng_reset();
+    W2A_EXPECT(BCryptGenRandom((HANDLE)0, buf, sizeof(buf), 2) == STATUS_SUCCESS);
+    W2A_EXPECT(g_w2a_rng_bytes == sizeof(buf));
+    int stuck = 1;
+    for (unsigned i = 0; i < sizeof(buf); ++i)
+        stuck &= buf[i] == 0xFF;
+    W2A_EXPECT(!stuck);
+}
+
+static void test_genrandom_arguments(void)
+{
+    unsigned char buf[32];
+    w2a_rng_reset();
+    /* Nothing was generated, so nothing may report success. */
+    W2A_EXPECT(BCryptGenRandom((HANDLE)0, (unsigned char*)0, 32, 2) == STATUS_INVALID_PARAMETER);
+    /* A NULL handle needs BCRYPT_USE_SYSTEM_PREFERRED_RNG. */
+    W2A_EXPECT(BCryptGenRandom((HANDLE)0, buf, sizeof(buf), 0) == STATUS_INVALID_HANDLE);
+    HANDLE sha = 0;
+    W2A_EXPECT(BCryptOpenAlgorithmProvider(&sha, kSha256, (const wchar_t16*)0, 0) == STATUS_SUCCESS);
+    W2A_EXPECT(BCryptGenRandom(sha, buf, sizeof(buf), 0) == STATUS_INVALID_HANDLE);
+    W2A_EXPECT(g_w2a_rng_calls == 0);
+    W2A_EXPECT(BCryptGenRandom((HANDLE)0, buf, 0, 2) == STATUS_SUCCESS);
+    W2A_EXPECT(BCryptGenRandom((HANDLE)0, (unsigned char*)0, 0, 2) == STATUS_SUCCESS);
 }
 
 int main(void)
@@ -294,5 +330,7 @@ int main(void)
     test_output_size_and_reusable();
     test_unknown_algorithm_refused();
     test_genrandom_kernel_path_chunked();
+    test_genrandom_only_kernel_bytes();
+    test_genrandom_arguments();
     return w2a_finish("w2a_bcrypt");
 }

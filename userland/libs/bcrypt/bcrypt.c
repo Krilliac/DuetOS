@@ -1136,7 +1136,7 @@ __declspec(dllexport) NTSTATUS BCryptGetProperty(HANDLE h, const wchar_t16* prop
 #ifndef DUETOS_BCRYPT_HOST_TEST
 /* Returns the byte count written; a short count means the kernel refused
  * the buffer or faulted part-way. Host tests supply their own definitions
- * of this and has_rdrand (DUETOS_BCRYPT_HOST_TEST). */
+ * of this and the RDRAND steps (DUETOS_BCRYPT_HOST_TEST). */
 static long long bcrypt_random_bytes(unsigned char* buf, unsigned long long len)
 {
     long long got;
@@ -1159,7 +1159,6 @@ static int has_rdrand(void)
     probed = 1;
     return cached;
 }
-#endif /* DUETOS_BCRYPT_HOST_TEST */
 
 static int rdrand_u64(unsigned long long* out)
 {
@@ -1177,6 +1176,7 @@ static int rdrand_u64(unsigned long long* out)
     }
     return 0;
 }
+#endif /* DUETOS_BCRYPT_HOST_TEST */
 
 __declspec(dllexport) NTSTATUS BCryptGenRandom(HANDLE alg, unsigned char* buf, ULONG len, ULONG flags)
 {

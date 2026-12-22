@@ -11676,3 +11676,13 @@ target_compile_options(
     test_win32_miss_fail_closed
     PRIVATE $<$<CXX_COMPILER_ID:Clang>:-fconstexpr-steps=20000000>
 )
+
+# win32-rng-one-kernel-source: the freestanding RNG DLLs, included by the test.
+foreach(_rng_dll bcryptprimitives_prng bcrypt32_genrandom)
+    add_executable(test_${_rng_dll} test_${_rng_dll}.c)
+    target_compile_options(
+        test_${_rng_dll}
+        PRIVATE -Wno-pedantic -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast
+    )
+    add_test(NAME ${_rng_dll} COMMAND test_${_rng_dll})
+endforeach()
