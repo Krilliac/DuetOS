@@ -66,6 +66,7 @@ struct PendingDialog
     u64 session_generation; // State::session_generation
     const char* title;      // State::title (a string literal of the opener)
     bool session_cancelled; // closed by DialogCancelForSessionChange, not by the user
+    bool opener_returned;   // DialogOpenerCameBack: the next session is the opener's account again
 };
 
 constinit State g_state = {};
@@ -157,6 +158,7 @@ void Resolve(DialogResult r)
             g_pending.session_generation = g_state.session_generation;
             g_pending.title = g_state.title;
             g_pending.session_cancelled = false;
+            g_pending.opener_returned = false;
             for (u32 i = 0; i < kDialogInputMax; ++i)
             {
                 g_pending.input_buf[i] = g_state.input_buf[i];
@@ -277,10 +279,13 @@ bool DialogDrainResolved()
         // The opener's own toast ("rename cancelled") would read as if the
         // user had cancelled. The user who locked the screen and came back
         // is told once what happened to the box; the next user is told
-        // nothing about a box that was never theirs.
+        // nothing about a box that was never theirs. "Came back" is the
+        // same session (idle lock) or the same account in a new one (the
+        // keyboard lock logs out; the gate's admission says so).
+        const bool told = item.session_cancelled && (!other_session || item.opener_returned);
         char notice[kDialogInputMax + 40];
         u32 n = 0;
-        if (!other_session && item.title != nullptr)
+        if (told && item.title != nullptr)
         {
             for (u32 i = 0; item.title[i] != '\0' && n < kDialogInputMax; ++i)
                 notice[n++] = item.title[i];
@@ -792,6 +797,15 @@ void DialogCancelForSessionChange()
         g_state.input_buf[i] = '\0';
     }
     g_state.input_len = 0;
+}
+
+void DialogOpenerCameBack()
+{
+    sync::SpinLockGuard guard(g_pending_lock);
+    if (g_pending.pending && g_pending.session_cancelled)
+    {
+        g_pending.opener_returned = true;
+    }
 }
 
 } // namespace duetos::drivers::video

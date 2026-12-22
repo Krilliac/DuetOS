@@ -404,10 +404,20 @@ void HandDesktopTo(const char* user)
     const bool unlocked_same_session = g_login.locked && g_login.desktop_bound &&
                                        g_login.gate_generation == g_login.desktop_generation &&
                                        StrEqual(g_login.desktop_owner, user) && session.channel == AuthChannel::Local;
+    // The same account in a new session: a lock from the keyboard logs out,
+    // so the person who comes back is not the same session any more. Read
+    // before the bind below overwrites the owner.
+    const bool same_account_returns =
+        g_login.desktop_bound && StrEqual(g_login.desktop_owner, user) && session.channel == AuthChannel::Local;
     if (!unlocked_same_session)
     {
         ScrubDesktopState();
         KLOG_INFO("login", "desktop handed to a new session: cookie jar cleared, notes buffer empty");
+    }
+    if (same_account_returns)
+    {
+        // A dialog the gate closed was theirs: its drain may say so.
+        duetos::drivers::video::DialogOpenerCameBack();
     }
     BindDesktopToSession(session.generation, user);
     if (!unlocked_same_session)

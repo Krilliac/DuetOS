@@ -867,7 +867,10 @@ that admitted the user runs it after it dropped the compositor lock), so its
 own "a dialog of mine is open" state is cleared. A same-user unlock therefore
 finds the dialog gone and has to reopen it; in place of the opener's own
 "cancelled" toast they read one notice, `<TITLE>: closed when the screen
-locked`, and no error cue plays. Another user is shown no notice. Files'
+locked`, and no error cue plays. The same holds for the account that locked
+from the keyboard (Ctrl+Alt+Del, L logs out, so it returns in a new session):
+`HandDesktopTo` sees the desktop's owner sign in again and tells the dialog
+(`DialogOpenerCameBack`). Another user is shown no notice. Files'
 two-step delete prompt (Del, then `y`) is the same kind of leftover:
 `FilesResetForLogout` disarms it at the handover. For a session change that reaches
 neither point before the answer (a sign-in on the serial console while the

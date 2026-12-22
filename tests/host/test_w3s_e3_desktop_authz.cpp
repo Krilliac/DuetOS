@@ -124,6 +124,7 @@ void AeroStartMenuResetForLogout()
 {
     ++g_scrub_hook_calls;
 }
+void DialogOpenerCameBack() {}
 void DialogCancelForSessionChange()
 {
     ++g_scrub_hook_calls;

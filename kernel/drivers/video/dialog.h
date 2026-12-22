@@ -197,8 +197,9 @@ bool DialogFeedChar(char c);
 /// A dialog that a session change ended (DialogCancelForSessionChange, or
 /// the session differs here) plays no error cue, and the toast its callback
 /// raised is replaced: by "<TITLE>: closed when the screen locked" for the
-/// session that opened it, by none for another session. Takes the
-/// compositor lock for that, after the callback returned.
+/// session that opened it or the same account coming back
+/// (DialogOpenerCameBack), by none for anyone else. Takes the compositor
+/// lock for that, after the callback returned.
 bool DialogDrainResolved();
 
 /// True when a resolved dialog is waiting whose callback must run on the
@@ -230,6 +231,13 @@ void DialogCompose();
 /// (DialogDismiss fires nothing). No-op when no dialog is up or pending.
 /// Caller holds the compositor lock; never calls a callback itself.
 void DialogCancelForSessionChange();
+
+/// The gate admitted the account that owned the desktop when a dialog was
+/// cancelled by DialogCancelForSessionChange, in a new session (a lock from
+/// the keyboard logs out). The drain then tells that person the box was
+/// closed, as it does for an unlock of the same session. No-op when nothing
+/// cancelled is waiting. Caller holds the compositor lock; takes a spinlock.
+void DialogOpenerCameBack();
 
 /// Dismiss any active dialog without firing the callback.
 /// Used by the boot reaper / fault path to clear a stuck
