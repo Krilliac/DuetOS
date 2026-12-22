@@ -116,6 +116,7 @@ bool NothingToKeep()
 
 void FlushTask(void*)
 {
+    sched::SchedExemptCurrentFromHungTask(); // with no quota it may block for good
     u64 pause = kFlushTicks;
     for (;;)
     {
