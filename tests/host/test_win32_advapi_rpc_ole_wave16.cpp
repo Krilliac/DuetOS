@@ -1538,6 +1538,73 @@ void TestOle32TransactedCreateDefersTheOverwrite()
     static_cast<OleLockBytesObj*>(lkb_raw)->lpVtbl->Release(static_cast<OleLockBytesObj*>(lkb_raw));
 }
 
+// CopyTo reports what the destination refused instead of claiming the copy happened.
+void TestOle32CopyToReportsRefusals()
+{
+    using namespace host_ole32;
+    const uint32_t kAccessDenied = 0x80030005u;
+    const uint32_t kExists = 0x80030050u;
+    const uint32_t kReverted = 0x80030102u;
+    auto sname = ToUtf16("S");
+
+    auto addStorage = [](OleStorageObj* stg, const char* name)
+    {
+        auto wname = ToUtf16(name);
+        void* raw = nullptr;
+        EXPECT_EQ(stg->lpVtbl->CreateStorage(stg, wname.data(), 0x12u, 0, 0, &raw), S_OK);
+        return static_cast<OleStorageObj*>(raw);
+    };
+    auto copy = [](OleStorageObj* from, OleStorageObj* to)
+    { return from->lpVtbl->CopyTo(from, 0, nullptr, nullptr, to); };
+
+    // Source: stream "A", and storage "S" holding stream "Inner".
+    auto* src = docfile::Create("/tmp/copy-src.ole", 0x1012u);
+    docfile::AddStream(src, "A");
+    auto* inner = addStorage(src, "S");
+    docfile::AddStream(inner, "Inner");
+    docfile::Close(inner);
+
+    auto* dst = docfile::Create("/tmp/copy-dst.ole", 0x1012u);
+    EXPECT_EQ(copy(src, dst), S_OK);
+    EXPECT_TRUE(docfile::HasStream(dst, "A"));
+    docfile::Close(dst);
+
+    // A read-only destination takes nothing, even from an empty source.
+    auto* ro = docfile::Open("/tmp/copy-dst.ole", 0x10u);
+    EXPECT_EQ(copy(src, ro), kAccessDenied);
+    auto* empty = docfile::Create("/tmp/copy-empty.ole", 0x1012u);
+    EXPECT_EQ(copy(empty, ro), kAccessDenied);
+    docfile::Close(ro);
+
+    // A destroyed destination.
+    dst = docfile::Create("/tmp/copy-dst.ole", 0x1012u);
+    auto* gone = addStorage(dst, "S");
+    EXPECT_EQ(dst->lpVtbl->DestroyElement(dst, sname.data()), S_OK);
+    EXPECT_EQ(copy(empty, gone), kReverted);
+    docfile::Close(gone);
+    docfile::Close(dst);
+    docfile::Close(empty);
+
+    // A stream in the way of a source storage, and a storage in the way of a source stream.
+    dst = docfile::Create("/tmp/copy-dst.ole", 0x1012u);
+    docfile::AddStream(dst, "S");
+    EXPECT_EQ(copy(src, dst), kExists);
+    docfile::Close(dst);
+    dst = docfile::Create("/tmp/copy-dst.ole", 0x1012u);
+    docfile::Close(addStorage(dst, "A"));
+    EXPECT_EQ(copy(src, dst), kExists);
+    docfile::Close(dst);
+
+    // The same one level down.
+    dst = docfile::Create("/tmp/copy-dst.ole", 0x1012u);
+    auto* sub = addStorage(dst, "S");
+    docfile::Close(addStorage(sub, "Inner"));
+    docfile::Close(sub);
+    EXPECT_EQ(copy(src, dst), kExists);
+    docfile::Close(dst);
+    docfile::Close(src);
+}
+
 // Objects opened on an element stay callable after it is destroyed, and fail.
 void TestOle32DestroyedElementsAreReverted()
 {
@@ -1770,6 +1837,7 @@ int main()
     TestOle32HGlobalContentIsNotAHeader();
     TestOle32DocfileModes();
     TestOle32TransactedCreateDefersTheOverwrite();
+    TestOle32CopyToReportsRefusals();
     TestOle32DestroyedElementsAreReverted();
     TestIphlpapiMibAndRoutes();
     return finish_main("test_win32_advapi_rpc_ole_wave16");
