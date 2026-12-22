@@ -390,6 +390,19 @@ constexpr bool VirtioBlkRegisterWriteOp(bool read_only)
     return !read_only;
 }
 
+// Boot self-test: the sectors its write lanes use, and whether the disk's
+// content allows them.
+inline constexpr u32 kStLanes = 3;
+inline constexpr u64 kStLbaBase = 1024;
+inline constexpr u64 kStLaneStride = 16;
+
+constexpr bool VirtioBlkSelfTestMayWrite(const u8* sector0, u32 sector_size, u64 sector_count)
+{
+    if (sector_count < kStLbaBase + kStLanes * kStLaneStride + 1)
+        return false;
+    return !(sector_size >= 512 && sector0[510] == 0x55 && sector0[511] == 0xAA);
+}
+
 #ifndef DUETOS_VIRTIO_BLK_PURE_ONLY
 
 // VIRTIO_BLK_F_* — driver opts into a small set. SEG_MAX +
@@ -1634,11 +1647,8 @@ bool VirtioBlkProbe(const VirtioPciLayout& L)
 namespace
 {
 
-constexpr u32 kStLanes = 3;
 constexpr u32 kStRounds = 8;
 static_assert(kStRounds * 2u == kBlkSelfTestRequestsPerLane, "join budget must cover every request of a lane");
-constexpr u64 kStLbaBase = 1024;
-constexpr u64 kStLaneStride = 16;
 
 struct StWorkerCtx
 {
@@ -1770,8 +1780,7 @@ void VirtioBlkSelfTest()
     }
 
     const u32 handle = g_blk.block_handle;
-    bool write_mode = BlockDeviceIsWritable(handle) && VirtioBlkAllowsDiskMutation(g_blk.read_only) &&
-                      g_blk.sector_count >= kStLbaBase + kStLanes * kStLaneStride + 1;
+    bool write_mode = BlockDeviceIsWritable(handle) && VirtioBlkAllowsDiskMutation(g_blk.read_only);
 
     // Partition-signature check: GptProbe adopts disks via the LBA-0
     // 0xAA55 signature (MBR or GPT protective MBR). A disk carrying
@@ -1793,8 +1802,7 @@ void VirtioBlkSelfTest()
             StFail(1);
             return;
         }
-        if (g_blk.sector_size >= 512 && sig[510] == 0x55 && sig[511] == 0xAA)
-            write_mode = false;
+        write_mode = write_mode && VirtioBlkSelfTestMayWrite(sig, g_blk.sector_size, g_blk.sector_count);
         VirtioDmaFreePage(&g_blk.layout, sig_phys);
     }
 

@@ -27,7 +27,7 @@ QEMU_DIR = ROOT / "tools/qemu"
 # Every sibling run.sh sources from SCRIPT_DIR besides make-gpt-image.py.
 # Missing entries (e.g. vfio-args.sh before Route A lands) are skipped so
 # regression guards run on both sides of the change.
-LAUNCHER_FILES = ("run.sh", "qmp-env.sh", "vfio-args.sh")
+LAUNCHER_FILES = ("run.sh", "make-scratch-disk.sh", "qmp-env.sh", "vfio-args.sh")
 BDF = "0000:03:00.0"
 
 FAKE_QEMU = """#!/usr/bin/env bash
