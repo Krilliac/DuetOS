@@ -2792,7 +2792,8 @@ void KbdReaderTask(void*)
             {
                 const bool ok = duetos::apps::notes::NotesFindNext();
                 duetos::drivers::video::CompositorUnlock();
-                NotifyShowKindSafe(ok ? "find: next match" : "find: no match", duetos::drivers::video::NotifyKind::Info);
+                NotifyShowKindSafe(ok ? "find: next match" : "find: no match",
+                                   duetos::drivers::video::NotifyKind::Info);
                 continue;
             }
             duetos::drivers::video::CompositorUnlock();
