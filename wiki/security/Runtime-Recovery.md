@@ -130,9 +130,10 @@ kernel lost an invariant — and it escalates to Panic. This is why
 drivers must document what locks they hold in each code path (see
 `CLAUDE.md` "Thread safety rules").
 
-Today an operator (`module restart`) or code that reports a fault itself
-starts the restart, and the heartbeat performs it. No production driver
-recovers from a trap automatically. See
+Today there are two ways to restart. `module restart` runs teardown and
+init at once in the caller's context. Code that reports a fault itself
+only marks the domain, and the heartbeat performs that restart. No
+production driver recovers from a trap automatically. See
 [Kernel Modularization](Kernel-Modularization.md).
 
 ### Class C — Process / task fault (KILL)
@@ -310,7 +311,8 @@ Governing principle 5 ("every recovery emits an audit event") has an
 operator-facing companion: the blue-team incident-response runbook in
 [`kernel/security/ir_runbook.cpp`](../../kernel/security/ir_runbook.cpp).
 When the image guard, the canary and persistence detectors, or the
-sandbox-denial path in `process.cpp` report an event, it emits a short
+sandbox-denial and FS-write-rate kills in `process.cpp` report an event,
+it emits a short
 "what just happened + what to check next + escalation lever" stanza to
 the serial console and publishes an `IrRunbookEmitted` event so the
 purple-team scorecard (see
