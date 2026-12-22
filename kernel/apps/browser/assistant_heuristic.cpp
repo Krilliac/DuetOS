@@ -2999,46 +2999,79 @@ void AppendPublicUrl(char* out, u32 cap, u32* pos, const char* url)
     }
 }
 
-// "2020 - 2024", spaced any way: two years, the earlier one first, are a range
-// to look up. The later one first ("2024 - 1990", an age) is a sum.
-bool IsYearRange(const char* q)
+// The line is `count` plain numbers of one to four digits, joined by one and
+// the same '-' or '/', spaced any way, and nothing else but a '?' at the end.
+struct JoinedNumbers
 {
-    u32 years[2] = {};
+    u32 count = 0u; // 0: the line is not of that form
+    char joint = '\0';
+    u32 value[3] = {};
+    u32 digits[3] = {};
+};
+
+JoinedNumbers ReadJoinedNumbers(const char* q)
+{
+    JoinedNumbers r{};
     u32 i = 0u;
-    for (u32 n = 0u; n < 2u; ++n)
+    for (u32 n = 0u; n < 3u; ++n)
     {
         while (q[i] == ' ')
         {
             ++i;
         }
-        u32 digits = 0u;
-        while (IsDigit(q[i]))
+        for (; IsDigit(q[i]); ++i)
         {
-            if (++digits > 4u)
+            if (++r.digits[n] > 4u)
             {
-                return false;
+                return {};
             }
-            years[n] = years[n] * 10u + static_cast<u32>(q[i] - '0');
-            ++i;
+            r.value[n] = r.value[n] * 10u + static_cast<u32>(q[i] - '0');
         }
-        if (digits != 4u)
+        if (r.digits[n] == 0u)
         {
-            return false;
+            return {};
         }
         while (q[i] == ' ')
         {
             ++i;
         }
-        if (n == 0u && q[i++] != '-')
+        r.count = n + 1u;
+        if (n == 2u || (q[i] != '-' && q[i] != '/') || (r.joint != '\0' && q[i] != r.joint))
         {
-            return false;
+            break;
         }
+        r.joint = q[i++];
     }
     while (q[i] == '?' || q[i] == ' ')
     {
         ++i;
     }
-    return q[i] == '\0' && years[0] >= 1000u && years[0] < years[1] && years[1] < 3000u;
+    return (q[i] == '\0') ? r : JoinedNumbers{};
+}
+
+bool IsYear(const JoinedNumbers& n, u32 at)
+{
+    return n.digits[at] == 4u && n.value[at] >= 1000u && n.value[at] < 3000u;
+}
+
+// "2020 - 2024": two years, the earlier one first, are a range to look up. The
+// later one first ("2024 - 1990", an age) is a sum.
+bool IsYearRange(const JoinedNumbers& n)
+{
+    return n.count == 2u && n.joint == '-' && IsYear(n, 0u) && IsYear(n, 1u) && n.value[0] < n.value[1];
+}
+
+// "2024 - 12 - 25", "25 / 12 / 2024", "12 / 25 / 2024": a year at one end and
+// a day and a month in either order.
+bool IsDate(const JoinedNumbers& n)
+{
+    if (n.count != 3u || IsYear(n, 0u) == IsYear(n, 2u))
+    {
+        return false;
+    }
+    const u32 a = IsYear(n, 0u) ? n.value[1] : n.value[0];
+    const u32 b = IsYear(n, 0u) ? n.value[2] : n.value[1];
+    return a >= 1u && b >= 1u && a <= 31u && b <= 31u && (a <= 12u || b <= 12u);
 }
 
 // The omnibox hands a line to the Assistant unasked only when the whole line is
@@ -3060,7 +3093,8 @@ bool IsOmniboxCalculation(const char* q)
     {
         return true;
     }
-    if (IsYearRange(q))
+    const JoinedNumbers joined = ReadJoinedNumbers(q);
+    if (IsYearRange(joined) || IsDate(joined))
     {
         return false;
     }

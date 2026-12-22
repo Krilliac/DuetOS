@@ -137,6 +137,15 @@ bool LoginDesktopBoundGeneration(u64* out_generation)
         *out_generation = 0;
     return false;
 }
+
+int g_follow_session_calls = 0;
+bool g_follow_session_result = false;
+
+bool LoginDesktopFollowSession()
+{
+    ++g_follow_session_calls;
+    return g_follow_session_result;
+}
 } // namespace duetos::core
 
 namespace duetos::arch
@@ -532,6 +541,8 @@ int g_queued_start_calls = 0;
 int g_queued_starts_before_tab = -1;
 bool g_pending_tab_result = false;
 bool g_queued_start_result = false;
+char g_queued_nav[kUrlCap] = {};
+bool g_new_tab_pending = false;
 
 void ResetBrowserHarness()
 {
@@ -563,6 +574,10 @@ void ResetBrowserHarness()
     g_queued_starts_before_tab = -1;
     g_pending_tab_result = false;
     g_queued_start_result = false;
+    g_queued_nav[0] = '\0';
+    g_new_tab_pending = false;
+    duetos::core::g_follow_session_calls = 0;
+    duetos::core::g_follow_session_result = false;
     duetos::drivers::video::g_dialog_dismiss_calls = 0;
     duetos::web::g_timer_return = 1;
     duetos::web::g_set_logout_in_timer = false;
@@ -844,6 +859,26 @@ void TestBrowserTickStartsWhatWaitedForTheFetchToken()
     EXPECT_EQ(g_pending_tab_calls, 1);
     EXPECT_EQ(g_queued_start_calls, 1);
     EXPECT_TRUE(g_relayout_calls > 0);
+
+    // The session is followed before anything that waited is started, and a
+    // session that changed meanwhile starts nothing (review R3-2). With nothing
+    // waiting the tick does not ask.
+    EXPECT_EQ(duetos::core::g_follow_session_calls, 0);
+    ResetBrowserHarness();
+    std::strcpy(g_queued_nav, "https://b.example");
+    g_queued_start_result = true;
+    EXPECT_TRUE(BrowserTick(100));
+    EXPECT_EQ(duetos::core::g_follow_session_calls, 1);
+    EXPECT_EQ(g_queued_start_calls, 1);
+    ResetBrowserHarness();
+    g_new_tab_pending = true;
+    g_pending_tab_result = true;
+    g_queued_start_result = true;
+    duetos::core::g_follow_session_result = true;
+    EXPECT_TRUE(BrowserTick(100));
+    EXPECT_EQ(duetos::core::g_follow_session_calls, 1);
+    EXPECT_EQ(g_pending_tab_calls, 0);
+    EXPECT_EQ(g_queued_start_calls, 0);
 
     // A logout teardown that was waiting for the token too comes first.
     ResetBrowserHarness();

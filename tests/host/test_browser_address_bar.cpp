@@ -482,6 +482,8 @@ bool LockShown()
     const bool urlFocused = g_state.mode == Mode::UrlEdit;
     const Rect pill{};
 #include "ab_lock_span.inc"
+    (void)urlFocused;
+    (void)hasUrl;
     (void)iconX;
     return isHttps;
 }

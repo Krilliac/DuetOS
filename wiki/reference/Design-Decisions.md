@@ -18984,7 +18984,9 @@ Rejected:
 - Enter during a load stops it and queues the new address; `BrowserTick` starts it when the fetch token is free. Reload after a failed load retries the tab's address.
 - A queued address that starts while the bar has the keyboard again goes to the tab; the bar keeps its text, caret and focus (second review, same day).
 - Ctrl+T / `+` during a load stops it and opens the tab when the token is free. The bar is the new tab's from the request on, so text typed meanwhile moves into it. Esc in that bar takes the request back.
-- A temperature in the omnibox is a conversion only when the line ends at the target unit, and two years in ascending order are a range (a search), not a subtraction.
+- A temperature in the omnibox is a conversion only when the line ends at the target unit, and two years in ascending order are a range (a search), not a subtraction. A year with a day and a month, joined by the same `-` or `/`, is a date (a search) with or without spaces; `=` in front computes it.
+- Every address the user picks goes through `GoToAddress`: the History / Bookmarks list queues during a load like the bar does. A queued address belongs to the active tab and to the session it was typed in; a tab switch, Home, another navigation or a session change drops it (third review, 2026-12-22).
+- The lock beside the address stands for a landed HTTPS page whose address the bar shows, not for the scheme of the bar's text.
 - Every copy the browser makes is marked not Local (OD-25, `WindowClipboardSetTextUntrusted`): a link, a redirect or a remote session can choose that text.
 - A page is painted on its own canvas: white, or the `<html>` / `<body>` background. `light-dark(a, b)` resolves to `a`; the browser renders the light scheme only.
 
@@ -19000,4 +19002,6 @@ Rejected:
 - Holding a queued address back, or forgetting it, once the user types again: the Enter was a decision and a desktop browser loads that page while the next address is typed.
 - Opening a tab under a running load, or refusing Ctrl+T until it ends: the first needs a fetch worker per tab (the worker owns `g_state`'s page fields), the second dropped the tab and ran the text typed after it as page shortcuts.
 - Moving an address that was waiting in the old tab into that tab's record when Ctrl+T arrives: a page that has already landed can still hold the token (favicon fetch), and the record would then name an address over a different page.
+- Leaving the History / Bookmarks list when a reload starts under it, so that no Enter can arrive there during a load: it closes a list the user is reading, and an Enter already on its way would still be lost.
+- Tagging the queued address with its tab and starting it when that tab is selected again: a page the user walked away from would then load minutes later, over whatever the tab shows by then.
 - Treating every `a - b` with `a < b` as a range: `5 - 12` is a sum people type. Only two four-digit years (1000 to 2999) are read as a range.

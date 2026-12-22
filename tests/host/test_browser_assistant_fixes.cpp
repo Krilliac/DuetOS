@@ -182,9 +182,17 @@ void TestOmniboxRouting()
     ExpectRoutes(kTemperatures, OmniboxIntentKind::Assistant, "reach the assistant");
     // The later year first is a sum (an age), and so are other four-digit numbers.
     static constexpr const char* kSums[] = {
-        "2024 - 1990", "2020 - 20", "5000 - 6000", "2020 + 2024",
+        "2024 - 1990",
+        "2020 - 20",
+        "5000 - 6000",
+        "2020 + 2024",
         // Three numbers that are no date: two signs, no such month and day, no year.
-        "2024 - 12 / 25", "2024 - 40 - 25", "2024 - 25 - 25", "2024 - 0 - 5", "100 - 12 - 25", "24 / 4 / 2",
+        "2024 - 12 / 25",
+        "2024 - 40 - 25",
+        "2024 - 25 - 25",
+        "2024 - 0 - 5",
+        "100 - 12 - 25",
+        "24 / 4 / 2",
         "2024 - 12 - 25 - 1",
     };
     ExpectRoutes(kSums, OmniboxIntentKind::Assistant, "reach the assistant");

@@ -374,7 +374,10 @@ Omnibox g_omni;
 // (apps/text_edit_core.h). CompositorLock-protected, like g_state.
 constinit duetos::apps::LineEdit g_url_edit{};
 // An address entered while another page was loading: BrowserTick goes there
-// once that load has let go of the fetch token. Empty when nothing waits.
+// once that load has let go of the fetch token. Empty when nothing waits. It
+// belongs to the active tab: whatever else changes what that tab shows, or
+// which tab is active, drops it (StartFetch, ActivateTab, ShowBlankTab,
+// RenderWelcomePage).
 constinit char g_queued_nav[kUrlCap] = {};
 // Ctrl+T or the tab strip's '+' while a page was loading: that load is being
 // stopped and BrowserTick opens the tab once the fetch token is free
@@ -599,10 +602,10 @@ void SaveActiveTabRuntime(u32 tab_id)
     TabRuntime* tr = FindOrAllocTabRuntime(tab_id);
     if (tr == nullptr)
         return;
-    // While the bar is being edited g_state.url is the user's text, not the
-    // tab's address: the tab keeps its own (the fetch worker saves mid-edit).
-    const PageSource* page = (g_state.mode == Mode::UrlEdit) ? g_pages.Find(tab_id) : nullptr;
-    const char* address = (g_state.mode != Mode::UrlEdit) ? g_state.url : ((page != nullptr) ? page->url : "");
+    // The tab's own address, never the bar's text (g_state.url): that can be
+    // half typed, or an address that still waits for a load to end.
+    const PageSource* page = g_pages.Find(tab_id);
+    const char* address = (page != nullptr) ? page->url : "";
     u32 address_len = 0u;
     for (; address_len + 1u < kUrlCap && address[address_len] != '\0'; ++address_len)
         tr->url[address_len] = address[address_len];
@@ -1170,6 +1173,16 @@ ParsedUrl ParseUrl(const char* url)
 
     out.ok = true;
     return out;
+}
+
+// The lock beside the address: the page on screen came over a verified HTTPS
+// connection and the bar shows its address. Not while a load is under way or
+// after one failed, nor beside text being typed or an address that only waits:
+// no connection stands behind those yet.
+bool BarNamesSecurePage()
+{
+    return g_state.mode != Mode::UrlEdit && !g_state.fetch_in_flight && !g_state.last_fetch_failed &&
+           g_state.render_ready && StrEqI(g_state.url, ActiveTabAddress()) && ParseUrl(g_state.url).scheme_https;
 }
 
 // IPv4 dotted-quad detector. Used to skip DNS when the host is a
@@ -5845,8 +5858,7 @@ void DrawToolbar(u32 cx, u32 cy, u32 cw)
 
     // Left-hand security/origin indicator inside the omnibox pill.
     const bool hasUrl = (g_state.url[0] != '\0');
-    // No lock beside text that is still being typed: it is not a page yet.
-    const bool isHttps = hasUrl && !urlFocused && ParseUrl(g_state.url).scheme_https;
+    const bool isHttps = BarNamesSecurePage();
     const i32 iconX = static_cast<i32>(pill.x + 14U);
     if (armed)
         DrawGlyphShieldAlert(iconX, midY, 0x00FFFFFFU, pillBg);
@@ -6758,6 +6770,7 @@ void RenderWelcomePage()
         "</body></html>";
 
     g_pages.SetUrl(ActiveTabHandleId(), "duet://welcome");
+    g_queued_nav[0] = '\0';
     SetMode(Mode::View);
     StrCopyCap(g_state.url, sizeof(g_state.url), "duet://welcome");
     g_state.url_len = StrLen(g_state.url);
@@ -6789,6 +6802,7 @@ void ShowBlankTab()
         PrivBindingTeardownCurrent();
         g_priv_confirm = false;
     }
+    g_queued_nav[0] = '\0';
     SetMode(Mode::View);
     g_state.last_fetch_failed = false;
     g_state.render_ready = false;
@@ -6872,6 +6886,7 @@ void ActivateTab(u32 idx, bool save_outgoing_scroll)
 
     g_tabs.Select(idx);
     EnsureActiveTabVisible();
+    g_queued_nav[0] = '\0'; // it was entered for the tab that is being left
 
     const Tab& target = g_tabs.tabs[g_tabs.active];
     // Fast path: if the target tab already has a retained render + JsDomContext,
@@ -7282,27 +7297,29 @@ void NavigateBackForward(bool forward)
 
 void BookmarkCurrent()
 {
-    if (g_state.url_len == 0)
+    // The in-RAM list is empty after a handover (BrowserResetForLogout): load
+    // this user's saved list before appending, or the save would overwrite
+    // it with the single new entry. The handover drops the page as well, so
+    // the address is read after it.
+    (void)core::LoginDesktopFollowSession();
+    const char* address = ActiveTabAddress();
+    if (address[0] == '\0')
     {
         StatusSet("no URL to bookmark");
         return;
     }
-    // The in-RAM list is empty after a handover (BrowserResetForLogout): load
-    // this user's saved list before appending, or the save would overwrite
-    // it with the single new entry.
-    (void)core::LoginDesktopFollowSession();
     RescanBookmarks();
     if (g_state.bookmark_count >= kBookmarkCap)
     {
-        StatusSet("bookmarks full (16)");
+        StatusSet("bookmarks full (32)");
         return;
     }
-    if (BookmarkContains(g_state.url))
+    if (BookmarkContains(address))
     {
         StatusSet("already bookmarked");
         return;
     }
-    StrCopyCap(g_state.bookmarks[g_state.bookmark_count], kUrlCap, g_state.url);
+    StrCopyCap(g_state.bookmarks[g_state.bookmark_count], kUrlCap, address);
     ++g_state.bookmark_count;
     SaveBookmarks();
     StatusSet("bookmarked");
@@ -7416,8 +7433,8 @@ void NavigateTo(const char* url)
         StartFetch(url);
 }
 
-// Enter in the address bar while another page is still loading: stop that
-// load and go to `target` once its worker has let go of the fetch token
+// An address picked while another page is still loading (GoToAddress): stop
+// that load and go to `target` once its worker has let go of the fetch token
 // (StartQueuedNavigationLocked, from BrowserTick). One navigation at a time
 // stays the rule; the bar names where the tab is going.
 void QueueNavigation(const char* target)
@@ -7478,19 +7495,32 @@ bool OpenPendingNewTabLocked()
     char typed[kUrlCap];
     StrCopyCap(typed, kUrlCap, g_state.url);
     const duetos::apps::LineEdit edit = UrlBar();
-    if (mode != Mode::UrlEdit)
-    {
-        // The bar may be showing an address entered for the new tab (it is
-        // queued). The tab being left is saved under its own address.
-        StrCopyCap(g_state.url, kUrlCap, ActiveTabAddress());
-        g_state.url_len = StrLen(g_state.url);
-    }
+    // An address queued since the request was entered in the new tab's bar: it
+    // goes along, where BrowserNewTab drops one that belongs to the old tab.
+    char queued[kUrlCap];
+    StrCopyCap(queued, kUrlCap, g_queued_nav);
     BrowserNewTab(); // clears g_new_tab_pending; the new tab's bar is empty and focused
+    StrCopyCap(g_queued_nav, kUrlCap, queued);
     if (mode == Mode::UrlEdit)
         ResumeUrlEdit(typed, edit);
-    else if (mode == Mode::AssistantEdit || g_queued_nav[0] != '\0')
+    else if (mode == Mode::AssistantEdit || queued[0] != '\0')
         SetMode(mode);
     return true;
+}
+
+// Go to an address the user picked, in the bar or in a list: now, or, while a
+// page is loading, as soon as that load has been stopped.
+void GoToAddress(const char* target)
+{
+    if (g_state.fetch_in_flight)
+    {
+        QueueNavigation(target);
+        return;
+    }
+    // A tab asked for during a load that has ended since, before BrowserTick
+    // could open it: this address was typed for that tab.
+    (void)OpenPendingNewTabLocked();
+    NavigateTo(target);
 }
 
 // Enter in the address bar: navigate, search, or ask the Assistant.
@@ -7544,15 +7574,7 @@ void SubmitUrlBar()
         OmniboxBuildSearchUrl(typed, target, kUrlCap);
     }
     SetMode(Mode::View);
-    if (g_state.fetch_in_flight)
-    {
-        QueueNavigation(target);
-        return;
-    }
-    // A tab asked for during a load that has ended since, before BrowserTick
-    // could open it: this address was typed for that tab.
-    (void)OpenPendingNewTabLocked();
-    NavigateTo(target);
+    GoToAddress(target);
 }
 
 // Esc in the address bar: leave it, which puts the tab's address back
@@ -8710,7 +8732,7 @@ bool BrowserOnDoubleClick(duetos::u32 sx, duetos::u32 sy)
     char tmp[kUrlCap];
     StrCopyCap(tmp, kUrlCap, g_state.bookmarks[idx]);
     SetMode(Mode::View);
-    StartFetch(tmp);
+    GoToAddress(tmp);
     duetos::arch::SerialWrite("[browser] double-click bookmark idx=");
     duetos::arch::SerialWriteHex(idx);
     duetos::arch::SerialWrite("\n");
@@ -8848,10 +8870,8 @@ bool BrowserFeedChar(char c)
                                                             : g_state.bookmarks[g_state.list_selection];
             char tmp[kUrlCap];
             StrCopyCap(tmp, kUrlCap, u);
-            StrCopyCap(g_state.url, kUrlCap, tmp);
-            g_state.url_len = StrLen(g_state.url);
             SetMode(Mode::View);
-            StartFetch(tmp);
+            GoToAddress(tmp); // a page may be loading under the list (F5)
             return true;
         }
         if (g_state.mode == Mode::Bookmarks && (c == 'x' || c == 'X'))
@@ -10568,7 +10588,11 @@ bool BrowserTick(duetos::u64 now_ms)
     }
     // An address entered while the previous page was loading: go there now.
     // A tab asked for meanwhile opens first; an address entered since then
-    // was typed in its bar and loads in it.
+    // was typed in its bar and loads in it. All of that belongs to the session
+    // it was typed in: after a shell `su` / `login` the reset drops it here,
+    // before any of it has been copied into the new session.
+    if ((g_new_tab_pending || g_queued_nav[0] != '\0') && core::LoginDesktopFollowSession())
+        return true;
     const bool opened_tab = OpenPendingNewTabLocked();
     if (StartQueuedNavigationLocked() || opened_tab)
         return true;
@@ -10801,6 +10825,7 @@ void BrowserLogoutSelfTest()
     const u32 worker_epoch = g_reset_epoch;
     StrCopyCap(g_state.url, kUrlCap, kVictimUrl);
     g_state.url_len = StrLen(g_state.url);
+    g_pages.SetUrl(ActiveTabHandleId(), kVictimUrl);
     HistoryPush(kVictimUrl);
     g_downloads.Record("SECRET.PDF", kVictimUrl, 123u, true);
     const u32 tab_id = ActiveTabHandleId();

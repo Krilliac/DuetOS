@@ -215,7 +215,10 @@ live `DrawFn` / mouse routing in
   ends at the target unit (`100 f in c`, `100 c to fahrenheit`); `100 f in
   california` is a search. Two years with the earlier one first (`2020 - 2024`,
   spaced any way) are a range and a search; the later one first (`2024 - 1990`)
-  is a sum. `= ...` computes either.
+  is a sum. Three numbers joined by the same `-` or `/`, spaced any way, are a
+  date and a search when one end is a year and the other two can be a day and a
+  month (`2024 - 12 - 25`, `25 / 12 / 2024`); `100 - 12 - 25` is a sum.
+  `= ...` computes any of them.
 - **`StartPage`** (`start_page.*`) — the new-tab command-center (wordmark,
   Ask/URL prompt, dual-accent shortcut tiles). Home is `duet://welcome`; Docs
   is the in-tree wiki on GitHub (`kBrowserDocsUrl`).
@@ -242,18 +245,25 @@ response lands on a redirect target. `g_state.url` is the user's text only
 while the bar has the keyboard (`Mode::UrlEdit`). Every focus change goes
 through `SetMode`, and leaving the bar in any way (Esc, a click elsewhere, a
 toolbar button, the Assistant, a list) copies the tab's address back, so
-outside an edit the bar names the page on screen and nothing else. Tab titles,
-the error page, bookmarks, Ctrl+C, the per-tab saved state and the
-privileged-origin checks read the tab's address, never the edit buffer.
+outside an edit the bar names the page on screen. The one exception is an
+address that waits for a load to be stopped (`g_queued_nav`, below): the bar
+shows where the tab is going. Tab titles, the error page, bookmarks, Ctrl+C,
+the per-tab saved state and the privileged-origin checks read the tab's
+address, never the bar. The lock (`BarNamesSecurePage`) stands only beside the
+address of an HTTPS page that has landed; while a page loads, after a load
+failed, and beside typed or waiting text the bar shows the globe.
 
 - A navigation that starts (Enter, a link, Back / Forward, Reload, a tile, a
   tab switch) ends an edit and shows its address.
 - A redirect that lands while the bar has focus: untouched text follows it and
   is selected again; text the user typed meanwhile is left alone. The tab
   takes the landed address either way, and Esc shows it.
-- Enter while another page loads stops that load and keeps the new address in
-  `g_queued_nav`; `BrowserTick` starts it once the fetch token is free (one
-  navigation at a time stays the rule). Stop or Esc forgets it. If the bar has
+- Enter while another page loads, in the bar or in the History / Bookmarks list
+  (a double-click on a bookmark too), stops that load and keeps the new address
+  in `g_queued_nav` (`GoToAddress`); `BrowserTick` starts it once the fetch
+  token is free (one navigation at a time stays the rule). Stop or Esc forgets
+  it, and so does anything else that changes the tab or what it shows first (a
+  tab switch, closing the tab, Home, another navigation). If the bar has
   the keyboard again by then, the tab goes to the queued address and the bar
   keeps its text, caret, selection and focus (`ResumeUrlEdit`).
 - Ctrl+T or `+` while a page loads stops that load and sets
@@ -264,6 +274,9 @@ privileged-origin checks read the tab's address, never the edit buffer.
   back. An address that was waiting in the old tab is dropped, as Stop drops
   it; the old tab keeps the address it was loading and loads it again when it
   is selected.
+- An address or a new tab that waits belongs to the session it was typed in:
+  `BrowserTick` follows a shell `su` / `login` (`LoginDesktopFollowSession`)
+  before it starts either, and the reset drops both.
 - A navigation whose worker cannot be started is a failed load of the new
   address: the old page is dropped, the error page names the new address and
   Reload retries it.
@@ -320,8 +333,9 @@ scheme.
 
 Tests: `test_text_edit_core`, `test_browser_omnibox_keys`,
 `test_browser_address_bar` (the real `SubmitUrlBar`, `CancelUrlBar`,
-`RunKeyRoute`, `Reload`, `NavigateBackForward` and the address lines of
-`StartFetch` / `DoFetch`, cut out of `browser.cpp`),
+`BrowserFeedChar`, `RunKeyRoute`, `Reload`, `NavigateBackForward`, the tab
+switches, `BookmarkCurrent`, the lock and the address lines of `StartFetch` /
+`DoFetch`, cut out of `browser.cpp`),
 `test_browser_page_canvas`, and check 1 of `OmniboxSelfTest` at boot. Home and
 End reach the bar from a USB keyboard through the HID navigation-key mapping
 ([Input](../drivers/Input.md), `test_hid_keyboard_nav_keys`).
@@ -334,8 +348,9 @@ window, and so can the start page's wordmark below about 100 px of content
 width; typed text is not kept when the bar loses focus; an address entered
 during a load, and a tab asked for during one, start only when that load's
 network call returns (there is no abort of a fetch in progress); closing a
-tab, switching tabs, History, Bookmarks, Mark, Save and link clicks are
-refused without a message while a page loads (one fetch worker owns the page
+tab, switching tabs, opening History or Bookmarks, a click in the Library
+panel, Mark, Save and link clicks are refused without a message while a page
+loads (one fetch worker owns the page
 state; `// GAP:` on `BrowserCloseTab`). ASCII glyph fallbacks (no `✦`/`◁`/`▤` glyphs yet); a
 docked surface overlays the content instead of reflowing it, and the
 drag/snap gesture + ghost preview aren't wired (the `DockSurface` model
