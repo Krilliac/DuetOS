@@ -12,6 +12,9 @@
  */
 #include "smoke_common.h"
 
+/* A result line goes out in one write: written in pieces, another task's line can land inside it. */
+#define CHECK(cond, name) SmokeExpect(cond, "[pipe_smoke] " name " = PASS\r\n", "[pipe_smoke] " name " = FAIL\r\n")
+
 static HANDLE g_stream_rd;
 static HANDLE g_stream_wr;
 static HANDLE g_release_writer;
@@ -50,8 +53,7 @@ static void CheckReadReturnsWhatIsThere(void)
     HANDLE writer = CreateThread(NULL, 0, StreamWriter, NULL, 0, NULL);
     HANDLE reader = CreateThread(NULL, 0, StreamReader, NULL, 0, NULL);
     const DWORD waited = WaitForSingleObject(reader, 1000);
-    SmokeOut("[pipe_smoke] ReadFile(partial)  = ");
-    SmokeExpect(waited == WAIT_OBJECT_0 && g_stream_got == 6, "PASS\r\n", "FAIL\r\n");
+    CHECK(waited == WAIT_OBJECT_0 && g_stream_got == 6, "ReadFile(partial) ");
     SetEvent(g_release_writer);
     WaitForSingleObject(writer, 5000);
     WaitForSingleObject(reader, 5000);
@@ -69,13 +71,11 @@ static void CheckNamedPipePeerClose(void)
     DWORD n = 0;
     DWORD avail = 9;
     HANDLE server = CreateNamedPipeA(name, PIPE_ACCESS_INBOUND, PIPE_TYPE_BYTE | PIPE_WAIT, 1, 4096, 4096, 0, NULL);
-    SmokeOut("[pipe_smoke] CreateNamedPipe    = ");
-    if (!SmokeExpect(server != INVALID_HANDLE_VALUE, "PASS\r\n", "FAIL\r\n"))
+    if (!CHECK(server != INVALID_HANDLE_VALUE, "CreateNamedPipe   "))
         return;
     const BOOL listed = WaitNamedPipeA(name, 100);
     /* Still no client: the pipe is empty, not broken. */
-    SmokeOut("[pipe_smoke] WaitNamedPipe      = ");
-    SmokeExpect(listed && PeekNamedPipe(server, NULL, 0, NULL, &avail, NULL) && avail == 0, "PASS\r\n", "FAIL\r\n");
+    CHECK(listed && PeekNamedPipe(server, NULL, 0, NULL, &avail, NULL) && avail == 0, "WaitNamedPipe     ");
 
     for (int round = 0; round < 2; ++round)
     {
@@ -91,11 +91,12 @@ static void CheckNamedPipePeerClose(void)
             got && !PeekNamedPipe(server, NULL, 0, NULL, &avail, NULL) && GetLastError() == ERROR_BROKEN_PIPE;
         SetLastError(0);
         const BOOL ended = gone && !ReadFile(server, buf, sizeof(buf), &n, NULL) && GetLastError() == ERROR_BROKEN_PIPE;
-        SmokeOut(round == 0 ? "[pipe_smoke] client gone        = " : "[pipe_smoke] next client gone   = ");
-        SmokeExpect(ended, "PASS\r\n", "FAIL\r\n");
+        if (round == 0)
+            CHECK(ended, "client gone       ");
+        else
+            CHECK(ended, "next client gone  ");
         const BOOL empty = DisconnectNamedPipe(server) && PeekNamedPipe(server, NULL, 0, NULL, &avail, NULL);
-        SmokeOut("[pipe_smoke] DisconnectNamedPipe= ");
-        SmokeExpect(empty && avail == 0, "PASS\r\n", "FAIL\r\n");
+        CHECK(empty && avail == 0, "DisconnectNamedPipe");
     }
     CloseHandle(server);
 }
@@ -120,14 +121,12 @@ static void CheckReplySurvivesDisconnect(void)
     DWORD code = 1;
     HANDLE server = CreateNamedPipeA(name, PIPE_ACCESS_OUTBOUND, PIPE_TYPE_BYTE | PIPE_WAIT, 1, 4096, 4096, 0, NULL);
     HANDLE client = CreateFileA(name, GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
-    SmokeOut("[pipe_smoke] reply setup        = ");
-    if (!SmokeExpect(server != INVALID_HANDLE_VALUE && client != INVALID_HANDLE_VALUE, "PASS\r\n", "FAIL\r\n"))
+    if (!CHECK(server != INVALID_HANDLE_VALUE && client != INVALID_HANDLE_VALUE, "reply setup       "))
         return;
 
     SetLastError(0);
     HANDLE second = CreateFileA(name, GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
-    SmokeOut("[pipe_smoke] second client busy = ");
-    SmokeExpect(second == INVALID_HANDLE_VALUE && GetLastError() == ERROR_PIPE_BUSY, "PASS\r\n", "FAIL\r\n");
+    CHECK(second == INVALID_HANDLE_VALUE && GetLastError() == ERROR_PIPE_BUSY, "second client busy");
     if (second != INVALID_HANDLE_VALUE)
         CloseHandle(second);
 
@@ -135,14 +134,12 @@ static void CheckReplySurvivesDisconnect(void)
     const DWORD early = WaitForSingleObject(thread, 200); /* time to lose the reply */
     const BOOL got = PeekNamedPipe(client, NULL, 0, NULL, &avail, NULL) && avail == 5 &&
                      ReadFile(client, buf, sizeof(buf), &n, NULL) && n == 5 && buf[4] == 'y';
-    SmokeOut("[pipe_smoke] flush, disconnect  = ");
-    SmokeExpect(early == WAIT_TIMEOUT && got, "PASS\r\n", "FAIL\r\n");
+    CHECK(early == WAIT_TIMEOUT && got, "flush, disconnect ");
 
     const BOOL ended = WaitForSingleObject(thread, 5000) == WAIT_OBJECT_0 && GetExitCodeThread(thread, &code);
     SetLastError(0);
     const BOOL cut = !PeekNamedPipe(client, NULL, 0, NULL, &avail, NULL) && GetLastError() == ERROR_BROKEN_PIPE;
-    SmokeOut("[pipe_smoke] client cut off     = ");
-    SmokeExpect(ended && code == 0 && cut, "PASS\r\n", "FAIL\r\n");
+    CHECK(ended && code == 0 && cut, "client cut off    ");
     CloseHandle(thread);
     CloseHandle(client);
     CloseHandle(server);
@@ -156,49 +153,37 @@ void __cdecl mainCRTStartup(void)
     HANDLE rd = NULL;
     HANDLE wr = NULL;
     BOOL ok = CreatePipe(&rd, &wr, NULL, 0);
-    SmokeOut("[pipe_smoke] CreatePipe         = ");
-    if (ok && rd != NULL && wr != NULL)
+    if (CHECK(ok && rd != NULL && wr != NULL, "CreatePipe        "))
     {
-        SmokeOut("PASS\r\n");
         /* Try to write + read a byte. */
         char buf[4] = "abc";
         DWORD got = 0;
         BOOL w = WriteFile(wr, buf, 3, &got, NULL);
-        SmokeOut("[pipe_smoke] WriteFile(pipe)    = ");
-        SmokeExpect(w && got == 3, "PASS\r\n", "FAIL\r\n");
+        CHECK(w && got == 3, "WriteFile(pipe)   ");
 
         char pbuf[4] = {0};
         DWORD copied = 0;
         DWORD avail = 0;
         BOOL p = PeekNamedPipe(rd, pbuf, 3, &copied, &avail, NULL);
-        SmokeOut("[pipe_smoke] PeekNamedPipe      = ");
-        SmokeExpect(p && avail == 3 && copied == 3 && pbuf[2] == 'c', "PASS\r\n", "FAIL\r\n");
-        SmokeOut("[pipe_smoke] GetFileType(pipe)  = ");
-        SmokeExpect(GetFileType(rd) == FILE_TYPE_PIPE, "PASS\r\n", "FAIL\r\n");
+        CHECK(p && avail == 3 && copied == 3 && pbuf[2] == 'c', "PeekNamedPipe     ");
+        CHECK(GetFileType(rd) == FILE_TYPE_PIPE, "GetFileType(pipe) ");
 
         char rbuf[4] = {0};
         DWORD rgot = 0;
         BOOL r = ReadFile(rd, rbuf, 3, &rgot, NULL);
-        SmokeOut("[pipe_smoke] ReadFile(pipe)     = ");
-        SmokeExpect(r && rgot == 3 && rbuf[0] == 'a', "PASS\r\n", "FAIL\r\n");
+        CHECK(r && rgot == 3 && rbuf[0] == 'a', "ReadFile(pipe)    ");
 
         CloseHandle(wr);
         SetLastError(0);
         p = PeekNamedPipe(rd, NULL, 0, NULL, &avail, NULL);
-        SmokeOut("[pipe_smoke] Peek(writer gone)  = ");
-        SmokeExpect(!p && GetLastError() == ERROR_BROKEN_PIPE, "PASS\r\n", "FAIL\r\n");
+        CHECK(!p && GetLastError() == ERROR_BROKEN_PIPE, "Peek(writer gone) ");
         CloseHandle(rd);
-    }
-    else
-    {
-        SmokeFail("FAIL\r\n");
     }
 
     /* WaitNamedPipeW on a non-existent pipe — should return FALSE. */
     {
         BOOL w = WaitNamedPipeW(L"\\\\.\\pipe\\does_not_exist", 100);
-        SmokeOut("[pipe_smoke] WaitNamedPipeW(no) = ");
-        SmokeExpect(!w, "PASS (FALSE, as expected)\r\n", "FAIL\r\n");
+        CHECK(!w, "WaitNamedPipeW(no)");
     }
 
     CheckReadReturnsWhatIsThere();

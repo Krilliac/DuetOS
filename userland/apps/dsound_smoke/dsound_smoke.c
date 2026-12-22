@@ -8,6 +8,9 @@
  */
 #include "smoke_common.h"
 
+/* A result line goes out in one write: written in pieces, another task's line can land inside it. */
+#define CHECK(cond, name) SmokeExpect(cond, "[dsound_smoke] " name " = PASS\r\n", "[dsound_smoke] " name " = FAIL\r\n")
+
 extern long DirectSoundCreate8(const void* guid, void** out, void* unk);
 
 void __cdecl mainCRTStartup(void)
@@ -16,8 +19,7 @@ void __cdecl mainCRTStartup(void)
 
     void* ds = NULL;
     long hr = DirectSoundCreate8(NULL, &ds, NULL);
-    SmokeOut("[dsound_smoke] DirectSoundCreate8       = ");
-    SmokeExpect((hr == 0 && ds), "PASS\r\n", "FAIL\r\n");
+    CHECK(hr == 0 && ds, "DirectSoundCreate8      ");
     if (!ds)
     {
         SmokeAbort("ring3-dsound-smoke", "create");
@@ -28,8 +30,7 @@ void __cdecl mainCRTStartup(void)
     /* slot 6 = SetCooperativeLevel */
     typedef long (*PFN_SCL)(void*, HWND, DWORD);
     hr = ((PFN_SCL)ds_vt[6])(ds, NULL, 1 /*DSSCL_NORMAL*/);
-    SmokeOut("[dsound_smoke] SetCooperativeLevel      = ");
-    SmokeExpect((hr == 0), "PASS\r\n", "FAIL\r\n");
+    CHECK(hr == 0, "SetCooperativeLevel     ");
 
     /* DSBUFFERDESC layout (40B):
      *   +0 dwSize, +4 dwFlags, +8 dwBufferBytes, +12 dwReserved,
@@ -43,8 +44,7 @@ void __cdecl mainCRTStartup(void)
     void* buf = NULL;
     typedef long (*PFN_CSB)(void*, const void*, void**, void*);
     hr = ((PFN_CSB)ds_vt[3])(ds, desc, &buf, NULL);
-    SmokeOut("[dsound_smoke] CreateSoundBuffer        = ");
-    SmokeExpect((hr == 0 && buf), "PASS\r\n", "FAIL\r\n");
+    CHECK(hr == 0 && buf, "CreateSoundBuffer       ");
 
     if (buf)
     {
@@ -55,8 +55,7 @@ void __cdecl mainCRTStartup(void)
         DWORD n1 = 0;
         typedef long (*PFN_Lock)(void*, DWORD, DWORD, void**, DWORD*, void**, DWORD*, DWORD);
         hr = ((PFN_Lock)b_vt[11])(buf, 0, 4096, &p1, &n1, NULL, NULL, 0);
-        SmokeOut("[dsound_smoke] Buffer::Lock             = ");
-        SmokeExpect((hr == 0 && p1 && n1 == 4096), "PASS\r\n", "FAIL\r\n");
+        CHECK(hr == 0 && p1 && n1 == 4096, "Buffer::Lock            ");
 
         /* Write a sentinel byte so we know the pointer is real. */
         if (p1)
@@ -65,21 +64,18 @@ void __cdecl mainCRTStartup(void)
         /* slot 19 = Unlock */
         typedef long (*PFN_Unlock)(void*, void*, DWORD, void*, DWORD);
         hr = ((PFN_Unlock)b_vt[19])(buf, p1, n1, NULL, 0);
-        SmokeOut("[dsound_smoke] Buffer::Unlock           = ");
-        SmokeExpect((hr == 0), "PASS\r\n", "FAIL\r\n");
+        CHECK(hr == 0, "Buffer::Unlock          ");
 
         /* slot 12 = Play */
         typedef long (*PFN_Play)(void*, DWORD, DWORD, DWORD);
         hr = ((PFN_Play)b_vt[12])(buf, 0, 0, 0 /*DSBPLAY_LOOPING off*/);
-        SmokeOut("[dsound_smoke] Buffer::Play             = ");
-        SmokeExpect((hr == 0), "PASS\r\n", "FAIL\r\n");
+        CHECK(hr == 0, "Buffer::Play            ");
 
         /* slot 4 = GetCurrentPosition */
         DWORD play = 0, write = 0;
         typedef long (*PFN_GCP)(void*, DWORD*, DWORD*);
         hr = ((PFN_GCP)b_vt[4])(buf, &play, &write);
-        SmokeOut("[dsound_smoke] Buffer::GetCurrentPos    = ");
-        SmokeExpect((hr == 0), "PASS\r\n", "FAIL\r\n");
+        CHECK(hr == 0, "Buffer::GetCurrentPos   ");
 
         /* slot 9 = GetStatus: the 21 ms one-shot ends by itself. */
         DWORD status = 1;
@@ -89,14 +85,12 @@ void __cdecl mainCRTStartup(void)
             Sleep(10);
             hr = ((PFN_GS)b_vt[9])(buf, &status);
         }
-        SmokeOut("[dsound_smoke] Buffer one-shot ends     = ");
-        SmokeExpect((hr == 0 && status == 0), "PASS\r\n", "FAIL\r\n");
+        CHECK(hr == 0 && status == 0, "Buffer one-shot ends    ");
 
         /* slot 18 = Stop */
         typedef long (*PFN_Stop)(void*);
         hr = ((PFN_Stop)b_vt[18])(buf);
-        SmokeOut("[dsound_smoke] Buffer::Stop             = ");
-        SmokeExpect((hr == 0), "PASS\r\n", "FAIL\r\n");
+        CHECK(hr == 0, "Buffer::Stop            ");
 
         typedef unsigned long (*PFN_Rel)(void*);
         ((PFN_Rel)b_vt[2])(buf);
