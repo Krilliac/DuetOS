@@ -6,7 +6,8 @@
  * timer runs with the compositor waiting for it. A loop over the text must stay
  * as cheap as over ASCII text, also when it looks at the neighbours of a
  * character or runs backwards, or ordinary pages in other scripts than Latin
- * run out of budget. Comparing two long strings counts by the length compared.
+ * run out of budget. Comparing two long strings counts by the length compared,
+ * and so does turning a long text into a number.
  *
  * Cost(src) is the smallest step budget under which `src` finishes.
  */
@@ -293,6 +294,106 @@ void TestSplitIsChargedByLength()
     }
 }
 
+// Every way a script turns text into a number; '@' stands for the text.
+void TestNumberParsingIsChargedByLength()
+{
+    const struct
+    {
+        const char* what;
+        const char* longText;
+        const char* shortText;
+        std::vector<const char*> uses;
+    } groups[] = {
+        {"digits",
+         "'1'.repeat(30000)",
+         "'1'",
+         {"@==5;",
+          "5==@;",
+          "@!=5;",
+          "@==true;",
+          "[@]==5;",
+          "@<5;",
+          "5>=@;",
+          "+@;",
+          "-@;",
+          "@*1;",
+          "@-1;",
+          "var t=@; t++;",
+          "isNaN(@);",
+          "isFinite(@);",
+          "parseInt(@);",
+          "parseInt(@,8);",
+          "parseFloat(@);",
+          "JSON.parse(@);",
+          "'abc'.lastIndexOf('b',@);",
+          "RegExp('['+@+']');",
+          "'a'.search('['+@+']');"}},
+        {"a fraction", "'0.'+'1'.repeat(30000)", "'0.1'", {"@==5;", "+@;", "parseFloat(@);", "JSON.parse(@);"}},
+        {"zeros", "'0'.repeat(30000)", "'0'", {"@==5;", "+@;", "parseFloat(@);", "String.fromCodePoint(@);"}},
+        {"hexadecimal digits", "'0x'+'a'.repeat(30000)", "'0xa'", {"@==5;", "+@;", "parseInt(@);"}},
+        {"spaces", "' '.repeat(30000)", "' '", {"@==5;", "+@;", "parseInt(@);", "parseFloat(@);", "Date.parse(@);"}},
+        {"a date", "'2020-01-01T00:00:00.'+'1'.repeat(30000)", "'2020-01-01'", {"Date.parse(@);", "new Date(@);"}},
+    };
+    for (const auto& g : groups)
+        for (const std::string use : g.uses)
+        {
+            const std::string head = std::string("var s=") + g.longText + ",q=" + g.shortText + "; ";
+            const size_t at = use.find('@');
+            const i64 extra = Cost(head + use.substr(0, at) + "s" + use.substr(at + 1)) -
+                              Cost(head + use.substr(0, at) + "q" + use.substr(at + 1));
+            if (extra < 300 || extra > 2000)
+                std::fprintf(stderr, "  %s, %s: %lld steps more than for a short text\n", g.what, use.c_str(),
+                             static_cast<long long>(extra));
+            EXPECT_TRUE(extra >= 300);
+            EXPECT_TRUE(extra <= 2000);
+        }
+    // Ordinary numbers cost what they did, and a prefix parse only pays for
+    // what it reads.
+    for (const char* use : {"q==5;", "q<5;", "+q;", "parseInt(q);", "parseFloat(q);", "JSON.parse(q);"})
+        EXPECT_EQ(Cost(std::string("var q='-1234.5678'; ") + use), Cost(std::string("var q='7'; ") + use));
+    for (const char* call : {"parseInt", "parseFloat"})
+        EXPECT_EQ(Cost(std::string("var s='12px'+'y'.repeat(30000); ") + call + "(s);"),
+                  Cost(std::string("var s='12px'+'y'.repeat(30000); ") + call + "('12px');"));
+    EXPECT_TRUE(Run("var s='1'.repeat(50000),n=0; for(var i=0;i<2000;i++) if(s==5) n++; 1;", 500'000).err ==
+                ErrorCode::Timeout);
+    // One call that parses many long strings ends when the steps do: it does
+    // not get as far as the argument that is no code point.
+    EXPECT_TRUE(Run("var s='0'.repeat(30000),a=[]; for(var i=0;i<200;i++) a.push(s); a.push(-1); "
+                    "String.fromCodePoint(...a);",
+                    50'000)
+                    .err == ErrorCode::Timeout);
+}
+
+void TestNumbersFromLongText()
+{
+    const struct
+    {
+        const char* src;
+        const char* want;
+    } cases[] = {
+        {"var s='1'.repeat(400); [+s, s==Infinity, parseFloat(s), +('-'+s)].join();",
+         "Infinity,true,Infinity,-Infinity"},
+        {"+('0x'+'f'.repeat(400)) === Infinity;", "true"},
+        {"isNaN('1'.repeat(400)+'x');", "true"},
+        {"+('0.'+'5'.repeat(400)) === +('0.'+'5'.repeat(60));", "true"},
+        {"+('0'.repeat(30000)+'7');", "7"},
+        {"+('0.'+'0'.repeat(400)+'5') === 0;", "true"},
+        {"[+('1'.repeat(30)) > 1e29, +('1'.repeat(30)) < 1.2e29, +('1'.repeat(39)) < Infinity].join();",
+         "true,true,true"},
+        {"parseInt('1'.repeat(400)) === 9007199254740992;", "true"},
+        {"[parseInt('  -42px'), parseInt('0x1F'), parseInt('z',36), parseInt('') === parseInt('')].join();",
+         "-42,31,35,false"},
+        {"[parseFloat('  3e2abc'), parseFloat('.') === parseFloat('.')].join();", "300,false"},
+    };
+    for (const auto& c : cases)
+    {
+        const Eval e = Run(c.src, kMaxBudget);
+        if (!e.ok || e.text != c.want)
+            std::fprintf(stderr, "  %s\n    got \"%s\", want \"%s\"\n", c.src, e.text.c_str(), c.want);
+        EXPECT_TRUE(e.ok && e.text == c.want);
+    }
+}
+
 void TestLoopsStayAsCheapAsAscii()
 {
     const char* const loops[] = {
@@ -435,6 +536,8 @@ int main()
     TestLookedCoversTheSharedBytes();
     TestArraySearchIsChargedByLength();
     TestSplitIsChargedByLength();
+    TestNumberParsingIsChargedByLength();
+    TestNumbersFromLongText();
     TestLoopsStayAsCheapAsAscii();
     TestAnyOrderGivesTheSameAnswer();
     TestResultsFromScripts();
