@@ -279,8 +279,7 @@ Chrome Interactions" for the full chrome-press dispatch.
 - **No raw input**: `WM_INPUT` is never sent. `RegisterRawInputDevices`
   currently reports success anyway, so a program that relies on raw input
   gets no input from it.
-- **Bluetooth**: no automatic bind at boot, bonds lost at reboot, only
-  the boot keyboard report map plus the HOGP mouse / gamepad paths, and
+- **Bluetooth**: no automatic bind at boot, bonds lost at reboot, and
   no real-radio verification. See [Bluetooth](Bluetooth.md#known-limits--gaps).
 - **Layouts and IME**: US, UK, Dvorak, DE, FR and Colemak are switchable
   at runtime for PS/2, USB and Bluetooth keyboards (DE and FR are ASCII

@@ -295,7 +295,9 @@ See [Rust Subsystems](../tooling/Rust-Subsystems.md).
 
 The HCI codec has no gate (pure arithmetic). `bt connect`, `confirm`,
 `passkey` and `uart` require an administrator shell line
-(`RequireAdmin`); there is no Bluetooth capability.
+(`RequireAdmin`); there is no Bluetooth capability. `bt probe` has no
+administrator check today, although it powers the radio and starts an
+active LE scan.
 
 ## Known Limits / GAPs
 
