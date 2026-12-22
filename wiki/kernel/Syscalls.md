@@ -8,15 +8,10 @@
 
 ## Overview
 
-DuetOS uses `int 0x80` as the single native syscall gate. There are
-~168 numbered calls today (`SYS_*` numbered through 206, with a few
-retired numbers in the range — see
-[`Syscall-ABI`](../specifications/Syscall-ABI.md) for the canonical
-table). The high band includes `SYS_NAMED_PIPE_CREATE` (202),
-`SYS_NAMED_PIPE_OPEN` (203), `SYS_DIAG_FAULT_INJECT` (204),
-`SYS_DLL_LOAD_FROM_PATH` (205), and `SYS_COMPAT_QUERY` (206). Both
-native binaries and the Win32 translator DLL surface marshal into this
-same gate.
+DuetOS uses `int 0x80` as the single native syscall gate. See
+[`Syscall-ABI`](../specifications/Syscall-ABI.md) for the numbered table.
+Both native binaries and the Win32 translator DLL surface marshal into
+this same gate.
 
 ## Calling Convention
 
@@ -42,24 +37,28 @@ user call site
 
 ## Source of Truth
 
+- `abi/native_syscalls.json` — the source: numbers, names, capability
+  requirements
+- `tools/build/gen-native-syscall-abi.py` — generates the two `.def` files
+  below from it (do not edit them by hand)
 - `kernel/syscall/syscall.cpp` — `int 0x80` entry, dispatcher
-- `kernel/syscall/syscall_names.def` — numbered syscall list (X-macros)
+- `kernel/syscall/syscall_names.def` — generated syscall list (X-macros)
 - `kernel/syscall/syscall_names.cpp` — name lookup
-- `kernel/syscall/cap_table.def` — which capability bit each syscall
-  requires (X-macros)
+- `kernel/syscall/cap_table.def` — generated capability gate rows
 - `kernel/syscall/cap_gate.cpp` — capability gate
 
-The X-macro headers (`*.def`) are the canonical list — `docs/sync-wiki.sh`
-reads them to populate the [Syscall ABI specification](../specifications/Syscall-ABI.md).
+`docs/sync-wiki.sh` reads the generated files to populate the
+[Syscall ABI specification](../specifications/Syscall-ABI.md).
 
 ## Capability Gating
 
-Every privileged syscall checks `CurrentProcess()->caps` against a
-named capability bit before executing. Denials log
-`[sys] denied syscall=<NAME> pid=<P> cap=<NAME>` and return a stable
-negative errno to user mode (for example `-EACCES` for a failed
-capability gate). Unprivileged syscalls (`SYS_GETPID`, `SYS_YIELD`,
-`SYS_EXIT`) run unchecked.
+Central gates check `ProcessCapsSnapshot()` (durable caps plus live
+leases, masked by the grant ceiling) and log
+`SyscallDispatch: capability gate denied num=.. pid=..`; the call returns
+`-EACCES`. Handlers that check for themselves (for example `DoFileOpen`)
+print `[sys] denied syscall=.. pid=.. cap=..` and return their own failure
+value. Unprivileged syscalls (`SYS_GETPID`, `SYS_YIELD`, `SYS_EXIT`) run
+unchecked.
 
 See [Capabilities](../security/Capabilities.md) for the cap inventory
 and gating model.
@@ -68,7 +67,8 @@ and gating model.
 
 Syscall numbers are **ABI commitments once published**. Rules:
 
-1. Always add at the end of `syscall_names.def`. Never reuse a retired
+1. Add a syscall in `abi/native_syscalls.json` with a new number at the
+   end, then run `tools/build/gen-native-syscall-abi.py`. Never reuse a retired
    number — leave it as a deprecated stub if you must remove it.
 2. Argument order in the registers above is part of the ABI too.
 3. Return-value convention (negative errno on failure, zero or positive
@@ -85,7 +85,7 @@ library's symbol set.
 
 A Win32 PE imports `ws2_32!send`. The DLL's `send` adapts the Win32
 calling convention (`rcx, rdx, r8, r9`) to the DuetOS one
-(`rdi, rsi, rdx, r10`), sets `rax = SYS_SOCK_SEND`, and issues
+(`rdi, rsi, rdx, r10`), sets `rax = SYS_SOCKET_OP` (op `kSockOpSendto`), and issues
 `int 0x80`. The kernel-side handler is identical to the one a native
 DuetOS process would hit. See
 [Win32 PE Subsystem](../subsystems/Win32-PE-Subsystem.md).

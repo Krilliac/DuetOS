@@ -335,6 +335,7 @@
 #include "ipc/handle_table.h"
 #include "ipc/iocp.h"
 #include "subsystems/win32/iocp_syscall.h"
+#include "diag/boot_observe.h"
 #include "diag/event_trace.h"
 #include "diag/fault_inject.h"
 #include "diag/fault_react.h"
@@ -405,6 +406,7 @@
 #include "power/suspend.h"
 #include "security/login.h"
 #include "core/boot_cmdline.h"
+#include "core/boot_optins.h"
 #include "core/boot_exec_gate.h"
 #include "core/boot_safety_policy.h"
 #include "core/init.h"
@@ -656,6 +658,19 @@ __attribute__((no_stack_protector, noinline)) void BootBringupEarly(duetos::u32 
     }
 
     duetos::core::BootSafetyPolicyInit(duetos::core::FindBootCmdline(mb_info_phys));
+    // `loglevel=` takes effect from here, so `loglevel=d` brings the raw
+    // serial trace (SerialTraceEnabled) back on a release boot.
+    {
+        const char* cmdline = duetos::core::FindBootCmdline(mb_info_phys);
+        for (duetos::u32 level = 0; level < 5; ++level)
+        {
+            if (duetos::core::CmdlineMatches(cmdline, "loglevel", duetos::core::kBootLogLevelShort[level]) ||
+                duetos::core::CmdlineMatches(cmdline, "loglevel", duetos::core::kBootLogLevelLong[level]))
+            {
+                duetos::core::SetLogThreshold(static_cast<duetos::core::LogLevel>(level));
+            }
+        }
+    }
     {
         const auto policy = duetos::core::BootSafetyPolicyGet();
         if (policy.nomodeset)
@@ -1659,6 +1674,7 @@ void BootBringupKernelServices(const char* cmdline, duetos::uptr multiboot_info)
     // Phase::Vfs — ramfs init imperative (it lays down the v0 root
     // hierarchy + seed files); VFS self-test routes through the
     // registry. (A1-followup, 2026-04-28.)
+    duetos::diag::BootStepMark("ramfs-vfs");
     SerialWrite("[boot] Seeding ramfs + VFS self-test.\n");
     duetos::fs::RamfsInit();
     // Frame-backed writable RAM volume. Heap + frame allocator are
@@ -1697,6 +1713,7 @@ void BootBringupKernelServices(const char* cmdline, duetos::uptr multiboot_info)
     duetos::subsystems::linux::internal::InotifyFsWatchInit();
     duetos::subsystems::win32::Win32DirNotifyInit();
 
+    duetos::diag::BootStepMark("acpi");
     SerialWrite("[boot] Parsing ACPI tables.\n");
     duetos::acpi::AcpiInit(multiboot_info);
     DUETOS_BOOT_SELFTEST(duetos::acpi::AcpiUnderflowSelfTest());
@@ -1708,6 +1725,7 @@ void BootBringupKernelServices(const char* cmdline, duetos::uptr multiboot_info)
     // and the global linear-scan path stays the only path.
     duetos::mm::FrameAllocatorBuildNumaRanges();
     DUETOS_BOOT_SELFTEST(duetos::mm::FrameAllocatorNumaSelfTest());
+    duetos::diag::BootStepMark("aml-iommu");
     SerialWrite("[boot] Building AML namespace from DSDT/SSDT.\n");
     duetos::acpi::AmlNamespaceBuild();
     {
@@ -1855,6 +1873,7 @@ void BootBringupKernelServices(const char* cmdline, duetos::uptr multiboot_info)
         SerialWrite("[boot] DMA layer: per-device IOMMU domains active (strict)\n");
     }
 
+    duetos::diag::BootStepMark("interrupt-controllers");
     SerialWrite("[boot] Disabling 8259 PIC.\n");
     PicDisable();
 
@@ -1953,8 +1972,12 @@ void BootBringupKernelServices(const char* cmdline, duetos::uptr multiboot_info)
     // stashes BIOS setup + POST diagnostic codes + (on some
     // laptops) battery / thermal hints here. Dump it once at boot
     // for observability — the hex grid is enough for a reader to
-    // cross-reference against vendor docs.
-    duetos::arch::CmosDump();
+    // cross-reference against vendor docs. Trace only: the firmware's
+    // settings do not belong in every release serial log.
+    if (duetos::core::SerialTraceEnabled())
+    {
+        duetos::arch::CmosDump();
+    }
 
     SerialWrite("[boot] Installing BSP per-CPU struct.\n");
     duetos::cpu::PerCpuInitBsp();
@@ -2081,6 +2104,7 @@ void BootBringupKernelServices(const char* cmdline, duetos::uptr multiboot_info)
     // rule has live data going into the rest of the kernel boot.
     duetos::sync::LockdepRegisterCanonicalClasses();
 
+    duetos::diag::BootStepMark("timers");
     SerialWrite("[boot] Bringing up periodic timer.\n");
     duetos::time::TimerInit();
 
@@ -2157,6 +2181,7 @@ void BootBringupKernelServices(const char* cmdline, duetos::uptr multiboot_info)
         }
     }
 
+    duetos::diag::BootStepMark("scheduler-selftests");
     SerialWrite("[boot] Bringing up scheduler.\n");
     duetos::sched::SchedInit();
     // Per-task syscall-trail self-test — exercises the ring
@@ -2207,8 +2232,10 @@ void BootBringupKernelServices(const char* cmdline, duetos::uptr multiboot_info)
     // RegistrySelfTest convention) so a release boot still gets
     // the "init-with-validation" coverage; the cyclic ABI is too
     // load-bearing on the first slice to gate behind kBootSelfTests.
+    // Only the registration happens here; CyclicSelfTestFinish grades the
+    // fires at the end of device bring-up, so nothing sleeps waiting for them.
     duetos::time::CyclicInstall();
-    duetos::time::CyclicSelfTest();
+    duetos::time::CyclicSelfTestStart();
     // UI sound cues end their notes from a cyclic timer.
     duetos::drivers::video::SoundCueInit();
 
@@ -2583,6 +2610,7 @@ void BootBringupDevices(bool force_net_smoke)
     using namespace duetos::arch;
     using namespace duetos::mm;
 
+    duetos::diag::BootStepMark("ps2");
     SerialWrite("[boot] Bringing up PS/2 keyboard.\n");
     duetos::drivers::input::Ps2KeyboardInit();
 
@@ -2605,6 +2633,7 @@ void BootBringupDevices(bool force_net_smoke)
     DUETOS_BOOT_SELFTEST(duetos::power::PowerSuspendSelfTest(
         duetos::core::CmdlineMatches(duetos::core::FindBootCmdline(0), "s3test", "1")));
 
+    duetos::diag::BootStepMark("pci-enum");
     SerialWrite("[boot] Enumerating PCI bus.\n");
     duetos::drivers::pci::PciEnumerate();
     DUETOS_BOOT_SELFTEST(duetos::drivers::pci::PciRescanSelfTest());
@@ -2616,6 +2645,7 @@ void BootBringupDevices(bool force_net_smoke)
     // be complete before a driver can publish a binding or deliver RX. PCI
     // enumeration is passive; VirtioInit and NetInit below are the first
     // activation points.
+    duetos::diag::BootStepMark("net-stack-virtio");
     SerialWrite("[boot] Bringing up network stack before NIC activation.\n");
     duetos::net::NetStackInit(duetos::core::FindBootCmdline(0));
 
@@ -2643,9 +2673,10 @@ void BootBringupDevices(bool force_net_smoke)
     DUETOS_BOOT_SELFTEST(duetos::drivers::virtio::VirtioInputSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::drivers::virtio::VirtioSelfTest());
 
-    // No CPU RNG, TPM or virtio-rng credit yet (pre-RDRAND CPU): try the
-    // health-tested TSC-jitter source so deferred seals below and
-    // SealBootAttach can seal this boot. No-op once the pool is seeded.
+    // No CPU RNG, TPM or virtio-rng credit yet (pre-RDRAND CPU): if the
+    // health-tested TSC-jitter source was refused before AuthInit, this is its
+    // one retry, so the deferred seals below and SealBootAttach can still seal
+    // this boot. No-op once the pool is seeded.
     (void)::duetos::core::RandomCollectJitter();
 
     // On a CPU without RDRAND the entropy pool is first seeded by TPM credit
@@ -2663,6 +2694,7 @@ void BootBringupDevices(bool force_net_smoke)
     // Initialise the ME/PSP fence BEFORE the coprocessor probes
     // so each probe can register its BAR + BDF immediately after
     // its own probe-time mapping completes.
+    duetos::diag::BootStepMark("platform-detect");
     SerialWrite("[boot] Arming Intel ME / AMD PSP fence.\n");
     duetos::security::MePspGuardInit();
 
@@ -2678,6 +2710,7 @@ void BootBringupDevices(bool force_net_smoke)
     duetos::drivers::npu::NpuInit();
     DUETOS_BOOT_SELFTEST(duetos::drivers::npu::NpuSelfTest());
 
+    duetos::diag::BootStepMark("gpu");
     SerialWrite("[boot] Detecting GPUs.\n");
     duetos::drivers::gpu::GpuInit();
     // drivers/gpu domain lock, with the scanout live: every entry point
@@ -2709,6 +2742,7 @@ void BootBringupDevices(bool force_net_smoke)
     DUETOS_BOOT_SELFTEST(duetos::drivers::gpu::nvidia::NvidiaGspSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::drivers::gpu::GpuResourcesSelfTest());
 
+    duetos::diag::BootStepMark("net-services");
     SerialWrite("[boot] Bringing up firmware loader (scaffold).\n");
     duetos::core::FwLoaderInit();
     DUETOS_BOOT_SELFTEST(duetos::core::FwPackageSelfTest());
@@ -2835,6 +2869,7 @@ void BootBringupDevices(bool force_net_smoke)
     duetos::core::ServiceManagerInit();
     DUETOS_BOOT_SELFTEST(duetos::core::ServiceManagerSelfTest());
 
+    duetos::diag::BootStepMark("nics");
     SerialWrite("[boot] Detecting NICs.\n");
     if (!duetos::drivers::net::NetInit())
         SerialWrite("[boot] NIC registry unavailable (transition or quarantined teardown).\n");
@@ -2851,6 +2886,7 @@ void BootBringupDevices(bool force_net_smoke)
     duetos::net::wireless::RegTelemetryProbe();
     duetos::arch::UefiNvramProbe(g_uefi_read_vars);
 
+    duetos::diag::BootStepMark("usb");
     SerialWrite("[boot] Detecting USB host controllers.\n");
     duetos::drivers::usb::UsbInit();
     duetos::drivers::usb::xhci::XhciInit();
@@ -2914,6 +2950,7 @@ void BootBringupDevices(bool force_net_smoke)
     // basename it needs. First thing a real-hardware tester reads.
     duetos::net::wireless::WirelessInventoryDump();
 
+    duetos::diag::BootStepMark("audio");
     SerialWrite("[boot] Detecting audio controllers.\n");
     duetos::drivers::audio::AudioInit();
     // drivers/audio fault domain self-registers via
@@ -2943,6 +2980,7 @@ void BootBringupDevices(bool force_net_smoke)
     }
     DUETOS_BOOT_SELFTEST(duetos::subsystems::audio::SelfTest());
 
+    duetos::diag::BootStepMark("power-env");
     SerialWrite("[boot] Bringing up power / thermal shell.\n");
     duetos::drivers::power::PowerInit();
 
@@ -3010,21 +3048,26 @@ void BootBringupDevices(bool force_net_smoke)
     // over a GCMP-encrypted link. Runs here because it needs the
     // IP stack (NetStackInit, above) live.
     DUETOS_BOOT_SELFTEST(duetos::net::wireless::test::WirelessDataPlaneSelfTest());
-    // Live "mock ISP" Wi-Fi backend: makes the SSID show up in
-    // `wifi scan` and joinable via `wifi connect` on a normal
-    // boot (not just the self-test). Needs WifiInit + the IP
-    // stack, both up by here.
-    duetos::net::wireless::MockIspInit();
-    DUETOS_BOOT_SELFTEST(duetos::net::wireless::MockIspSelfTest());
+    // Mock "DuetOS-ISP" Wi-Fi backend, for test builds and `mockisp=1`
+    // only: a user's `wifi scan` must not list a network that does not
+    // exist. Needs WifiInit + the IP stack, both up by here.
+    if (duetos::core::BootMockIspEnabled(
+            duetos::core::kBootSelfTests,
+            duetos::core::CmdlineMatches(duetos::core::FindBootCmdline(0), "mockisp", "1")))
+    {
+        duetos::net::wireless::MockIspInit();
+        DUETOS_BOOT_SELFTEST(duetos::net::wireless::MockIspSelfTest());
+    }
     DUETOS_BOOT_SELFTEST(duetos::core::IdleLockSelfTest());
     // Smoke test runs in its own task. v1 TCP allows the smoke
     // probe and any other concurrent listener to coexist; the v0
-    // single-slot collision is gone. `netsmoke=force` opts in to
-    // running on emulator (QEMU SLIRP supports DNS+TCP egress).
+    // single-slot collision is gone. It talks to public hosts, so a
+    // release boot needs `netsmoke=force` (core/boot_optins.h).
     // force_net_smoke is the `netsmoke=force` cmdline match,
     // evaluated by the caller where CmdlineMatches is in scope.
     duetos::net::NetSmokeTestStart(force_net_smoke);
 
+    duetos::diag::BootStepMark("graphics-win32");
     SerialWrite("[boot] Bringing up graphics ICD.\n");
     duetos::subsystems::graphics::GraphicsIcdInit();
     DUETOS_BOOT_SELFTEST(duetos::subsystems::graphics::GraphicsIcdSelfTest());
@@ -3038,6 +3081,7 @@ void BootBringupDevices(bool force_net_smoke)
     DUETOS_BOOT_SELFTEST(duetos::subsystems::win32::controls::ControlsSyscallSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::subsystems::win32::IocpSyscallSelfTest());
 
+    duetos::diag::BootStepMark("storage");
     SerialWrite("[boot] Bringing up block device layer.\n");
     duetos::drivers::storage::BlockLayerInit();
     DUETOS_BOOT_SELFTEST(duetos::drivers::storage::BlockLayerSelfTest());
@@ -3095,6 +3139,7 @@ void BootBringupDevices(bool force_net_smoke)
     // event surface BEFORE any wall TU starts publishing. Storage
     // is constinit so a stray pre-init publish is safe; this call
     // just zeroes counters + logs the init.
+    duetos::diag::BootStepMark("security-services");
     SerialWrite("[boot] Starting security event ring.\n");
     duetos::security::EventRingInit();
     DUETOS_BOOT_SELFTEST(duetos::security::EventRingSelfTest());
@@ -3133,6 +3178,7 @@ void BootBringupDevices(bool force_net_smoke)
     // RamVol-backed /var/pkg store is online.
     DUETOS_BOOT_SELFTEST(duetos::fs::pkg::PkgRdpOpsSelfTest());
 
+    duetos::diag::BootStepMark("gpt");
     SerialWrite("[boot] Probing GPT on block devices.\n");
     {
         // GptProbe scans with static scratch: hold the storage-pass mutex so
@@ -3174,6 +3220,7 @@ void BootBringupDevices(bool force_net_smoke)
     }
 
     duetos::core::BootSlotCrashHookBeforeStorage(); // A/B test hook; no-op without the cmdline flag
+    duetos::diag::BootStepMark("fat32");
     SerialWrite("[boot] Probing FAT32 on block devices.\n");
     {
         duetos::fs::SystemVolumeStoragePassScope storage_pass;
@@ -3263,6 +3310,7 @@ void BootBringupDevices(bool force_net_smoke)
     DUETOS_BOOT_SELFTEST(duetos::fs::installer::InstallerSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::fs::updater::UpdaterSelfTest());
 
+    duetos::diag::BootStepMark("volumes-seal");
     // Auto-register every probed FAT32 volume in the mount registry
     // so `VfsMountResolve` (and therefore the file-routing layer)
     // sees them. The mount point matches the existing hardcoded
@@ -3612,6 +3660,9 @@ void BootBringupDevices(bool force_net_smoke)
     // the system consumes from here on is steady-state.
     KLOG_METRICS("boot", "bringup-complete");
     SerialWrite("[bringup-tail] post-metrics\n");
+
+    // Registered in BootBringupKernelServices; they have been firing since.
+    duetos::time::CyclicSelfTestFinish();
 
     // Late-boot introspection pass: by now all the boot-time gaps
     // have fired into the in-RAM ring, so the diff against the
@@ -4099,6 +4150,7 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
     // self-test that fits the registry shape today; PCI/NVMe/USB
     // self-tests are inline checks rather than separately-named
     // SelfTest functions. (A1-followup, 2026-04-28.)
+    duetos::diag::BootStepMark("framebuffer-splash");
     SerialWrite("[boot] Bringing up framebuffer (if present).\n");
     duetos::drivers::video::FramebufferInit(multiboot_info);
     // Initialise the DPMS bookkeeper (record state = On, no driver
@@ -4257,6 +4309,7 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
                                               return duetos::core::Result<void>{};
                                           });
     RESULT_LOG_AND_DROP(duetos::core::RunPhase(duetos::core::Phase::Drivers), "boot", "RunPhase Drivers");
+    duetos::diag::BootStepMark("chrome-fonts-theme");
     duetos::drivers::video::SplashAdvancePhase("chrome fonts");
 
     // Phase::Drivers ran the DPMS-hook initcall — by this point the
@@ -4428,6 +4481,7 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
         return c;
     };
 
+    duetos::diag::BootStepMark("app-windows");
     duetos::drivers::video::WindowChrome win_a_chrome = theme_chrome(Role::Calculator);
     win_a_chrome.x = 60;
     win_a_chrome.y = 60;
@@ -5087,6 +5141,7 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
         DUETOS_BOOT_SELFTEST(duetos::drivers::video::DesktopIconsSelfTest());
     }
 
+    duetos::diag::BootStepMark("taskbar-console");
     // DESKTOP GADGETS — the clock/date glass panel down the right edge
     // (README §1's gadget column). Painted from DesktopCompose; nothing
     // to register, so this is just the layout self-test.
@@ -5170,10 +5225,16 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
     duetos::drivers::video::ConsoleWriteln("");
     duetos::drivers::video::ConsoleWriteln("READY.  TRY DRAGGING A WINDOW BY ITS TITLE BAR.");
 
+    duetos::diag::BootStepMark("auth");
     // Account subsystem — seed the built-in admin/guest
     // accounts, run the verify/reject self-test, then arm the
     // login gate below. Order matters: the gate consults the
     // account table, so AuthInit must precede LoginStart.
+    // On a CPU without RDRAND nothing has seeded the pool yet, and AuthInit
+    // draws the first-boot password from it: collect the health-tested
+    // TSC-jitter entropy first. No-op once seeded; if the health tests
+    // refuse it the password is still drawn and flagged weak.
+    (void)::duetos::core::RandomCollectJitter();
     duetos::core::AuthInit();
     DUETOS_BOOT_SELFTEST(duetos::core::AuthSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::core::AuthSnapshotSelfTest());
@@ -5188,6 +5249,7 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
     // needs an explicit Init before broker calls. Order:
     //   RbacInit -> GraceCacheInit -> BrokerSelfTest -> RbacSelfTest -> GraceCacheSelfTest
     // (See wiki/security/RBAC-and-Elevation.md for the design.)
+    duetos::diag::BootStepMark("rbac-broker");
     DUETOS_BOOT_SELFTEST(duetos::security::Blake2bSelfTest());
 
     DUETOS_BOOT_SELFTEST(duetos::security::Argon2idSelfTest());
@@ -5242,6 +5304,7 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
     // subsystem init line keeps the boot log visible above the
     // prompt — the user sees the tail end of the kernel's own
     // output, then their own typing cursor.
+    duetos::diag::BootStepMark("shell-setup");
     duetos::core::ShellInit();
     DUETOS_BOOT_SELFTEST(duetos::drivers::video::ConsoleSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::drivers::tty::PtySelfTest());
@@ -5363,6 +5426,7 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
     // handle so this stays a single block that cannot drift out of
     // sync with the registration order above. No effect on normal
     // boots.
+    duetos::diag::BootStepMark("first-compose");
     const bool demo_windows = CmdlineMatches(cmdline, "demo-windows", "1");
 
     if (want_tty)
@@ -5371,10 +5435,12 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
         duetos::drivers::video::ConsoleSetOrigin(16, 16);
         duetos::drivers::video::ConsoleSetColours(theme0.console_fg, 0x00000000);
         duetos::drivers::video::DesktopCompose(0x00000000, nullptr);
+        duetos::diag::BootMarkFirstCompose();
     }
     else
     {
         duetos::drivers::video::DesktopCompose(theme0.desktop_bg, nullptr);
+        duetos::diag::BootMarkFirstCompose();
         duetos::drivers::video::CursorInit(theme0.desktop_bg);
         if (demo_windows)
         {
@@ -5658,6 +5724,7 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
     // by default, or the x86_64-release-lab preset). A shipped kernel keeps
     // the gate up: picking an "(autologin)" GRUB entry or editing the boot
     // line must never yield an unauthenticated desktop.
+    duetos::diag::BootStepMark("login-gate");
     const bool autologin_requested = CmdlineMatches(cmdline, "autologin", "1");
     const bool autologin = autologin_requested && ::duetos::core::kLabBuild;
     if (autologin_requested && !autologin)

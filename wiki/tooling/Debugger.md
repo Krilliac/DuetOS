@@ -11,13 +11,11 @@ Both surfaces dispatch through the same `dbg_core` helpers (`kernel/apps/dbg_cor
 
 ## Capability gating
 
-Mutating operations require `kCapDebug` on the calling shell session:
-
-- `dbg bp add | rm | resume | step`
-- `dbg watch add | rm`
-- (Future) any `dbg mem-write` syscall surface.
-
-Read-only operations (`dbg ps`, `dbg mem`, `dbg dis`, `dbg bp list`, `dbg watch list`, `dbg regs`, `dbg scan`) work without `kCapDebug`. The GUI app itself runs in kernel context and is implicitly trusted; the cap gate stays in place for the eventual ring-3 wrapper (phase 2).
+Every `dbg` subcommand, reads included, requires an administrator
+session. The GUI ignores keys, widget events and clicks unless the local
+console user is an administrator; only `Esc` (leave the window) always
+works. `kCapDebug` gates the ring-3 syscalls `SYS_BP_INSTALL` and
+`SYS_BP_REMOVE`, not this shell command.
 
 ## GUI keybindings
 
@@ -55,7 +53,7 @@ Up to 32 user-added rows; values are refreshed on every compositor tick (~250 ms
 
 ### Scan
 
-First-pass byte-pattern scan. Run from the shell (`dbg scan <pid> <hexbytes>`); the GUI tab is a stub that points at the shell command. v0 limit: hits are capped at 256 per scan, and a needle straddling a 4 KiB page boundary will not match (known GAP — extend `dbg_core::ScanBytes` if needed).
+First-pass byte-pattern scan. Run from the shell (`dbg scan <pid> <hexbytes>`); the GUI tab is a stub that points at the shell command. v0 limit: `dbg scan` returns at most 64 hits for a needle of up to 16 bytes, and a needle straddling a 4 KiB page boundary will not match (known GAP — extend `dbg_core::ScanBytes` if needed).
 
 ### Disasm
 
@@ -148,7 +146,8 @@ CI greps for both lines once it's wired up. Failure paths emit `[smoke] disasm=F
 
 ## Verification end-to-end
 
-1. Build clean: `cmake --build build/x86_64-release --parallel $(nproc)`.
+1. Build clean: `cmake --preset x86_64-debug && cmake --build build/x86_64-debug --parallel $(nproc)`.
+   Release builds compile these self-tests out.
 2. Boot the kernel; check serial for `[smoke] disasm=ok` and `[smoke] dbg=ok`.
 3. From the kernel shell:
    - `dbg ps` — should show the boot task plus any PE smoke-test processes.

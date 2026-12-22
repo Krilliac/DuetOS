@@ -2,17 +2,21 @@
 
 > **Audience:** Security folks, kernel hackers
 >
-> **Execution context:** Kernel — boot-time probes + on-demand shell commands
+> **Execution context:** Kernel — on-demand shell commands; a boot run only in
+> `DUETOS_ATTACK_SIM` builds
 >
 > **Maturity:** v1 — 20 active attacks; deferred catalogue tracked
 
 ## Overview
 
-DuetOS runs an in-kernel attacker simulation suite at boot to verify
-that every defensive control still works. Attacks are **categorised
-adversarial probes**: each attack tries one specific subversion (e.g.
-patch the IDT, clear CR0.WP, write to `.text`), and the corresponding
-detector / panic / refusal is the pass condition.
+DuetOS has an in-kernel attacker simulation suite. Attacks are
+**categorised adversarial probes**: each attack tries one specific
+subversion (e.g. patch the IDT, clear CR0.WP, write to `.text`), and the
+pass condition is that the matching detector counts it.
+
+The suite is opt-in. Build with `DUETOS_ATTACK_SIM=ON` (preset
+`x86_64-debug-redteam`) to run it at boot, or run the admin shell commands
+`attacksim` or `purple`. CI compiles that preset but does not boot it.
 
 ## Files
 
@@ -37,26 +41,38 @@ detector / panic / refusal is the pass condition.
 2. **IDT entry overwrite** (try to redirect a vector)
 3. **GDT entry overwrite**
 4. **LSTAR (syscall entry) overwrite**
-5. **SYSENTER_CS / SYSENTER_EIP overwrite**
-6. **CR0.WP clear** (re-enable kernel-write-to-RO)
-7. **SMEP disable** (CR4.SMEP)
-8. **SMAP disable** (CR4.SMAP)
-9. **NXE disable** (EFER.NXE)
-10. **`.text` patch** (write into `.text` segment)
-11. **Ransom-burst** — multi-window FS-write rate guard
-12. **Ransom low-and-slow** — long-window cap + canary-path detector
-13. **Stack canary defang** — corrupt the canary, verify panic
-14. **Persistence drop** — write to autostart-path registry
-15. **Function-branch NOP attack** — patch a `je` to `90 90`,
-    verify the spot + full `.text` hash both fire
-16. **Function-pointer table overwrite** — replace dispatch entry
-17. **Saved-RIP smash** — overwrite a frame's RIP slot
-18. **PTE W^X flip** — flip page-table entry from RO to RW+X
-19. **Canary-touch** — direct write to a canary file path
-20. **Cross-PID** — spawn from one process, attack another
+5. **SYSENTER_CS overwrite**
+6. **SYSENTER_EIP overwrite**
+7. **CR0.WP clear** (re-enable kernel-write-to-RO)
+8. **SMEP disable** (CR4.SMEP)
+9. **SMAP disable** (CR4.SMAP)
+10. **NXE disable** (EFER.NXE) — hands the detector a value with NXE clear;
+    the live register is not changed
+11. **`.text` patch** (write into `.text` segment)
+12. **Ransom-burst** — 1-second FS-write byte cap
+13. **Ransom low-and-slow** — 5-minute FS-write byte cap
+14. **Canary-touch** — canary-path and suspicious-extension matchers
+15. **Persistence drop** — autostart-path matcher
+16. **Stack canary defang** — hands the detector a zero canary value; the
+    live canary is not changed
+17. **Function-branch NOP attack** — patch a `je` to `90 90`; only the
+    full `.text` hash fires, because the spot hash covers just the first
+    and last 4 KiB
+18. **Function-pointer table overwrite** — replace dispatch entry
+19. **Saved-RIP smash** — overwrite a frame's RIP slot
+20. **PTE W^X flip** — flip page-table entry from RO to RW+X
 
-Each attack is paired with a detector. A regression that lets the
-attack succeed without the detector firing is a hard boot panic.
+Each attack is paired with a detector. A missed detection is printed as
+`[attacksim] FAIL — detector did NOT fire` and counted in the scorecard.
+It does not panic, and no CI job checks for it. For the `.text` and
+stack-canary cases the suite suppresses the panic that the same finding
+causes in normal operation.
+
+Attacks 12 to 15 test only the byte accounting and the path matchers. No
+file is written: the two ransom cases feed an isolated
+`AuthorizationContext`, and the ransom and canary cases then raise the
+detector counter themselves. They do not cover the hooks in the file
+syscalls, so removing such a hook would still give PASS.
 
 The attack suite is wrapped by the **purple-team coverage scorecard**
 which snapshots the security event ring before the suite runs and
@@ -66,22 +82,27 @@ calls in the `DUETOS_ATTACK_SIM` path.
 
 ## Pentest Suite (Ring 3 Adversarial)
 
-`kernel/security/pentest/` runs ring-3 probes that a malicious user
-process might attempt:
+[`kernel/proc/ring3_smoke.cpp`](../../kernel/proc/ring3_smoke.cpp) spawns
+ring-3 probes that try what a malicious user process might. They run by
+themselves on every bare-metal boot; a boot under a hypervisor (QEMU, CI)
+skips them. The admin shell command `spawn <kind>` runs one on demand:
 
-- **`jail`** — attempt to escape the per-process VFS root
-- **`nx`** — attempt to execute on an NX page
-- **`priv`** — attempt a privileged syscall without the cap
-- **`badint`** — issue an unmapped interrupt vector
-- **`kread`** — attempt to read kernel memory from ring 3 (SMAP)
-- **`crosspid`** — verify cross-PID gate denial
+- **`jail`** — write to its own R-X code page (page fault)
+- **`nx`** — jump into its NX stack page (page fault)
+- **`priv`** — execute the privileged instruction `cli` (#GP)
+- **`badint`** — issue `int 0x81`, a vector with no gate
+- **`kread`** — read a kernel address; the page has no user bit
+- **`crosspid`** — call `SYS_PROCESS_OPEN` on pid 1 without `kCapDebug`
+
+The first five end in a `[task-kill]`. `crosspid` is denied on every call
+and is killed after 100 denials.
 
 ## Security Team Colours — DuetOS Map
 
 | Team | Colour | Surface |
 |------|--------|---------|
-| **Red** | Adversarial | `attack_sim/` + `pentest/` probes |
-| **Blue** | Detection | 256-entry security event ring (27 EventKinds) |
+| **Red** | Adversarial | `kernel/security/attack_sim.cpp` + the ring-3 probes in `kernel/proc/ring3_smoke.cpp` |
+| **Blue** | Detection | 256-entry security event ring (33 EventKinds) |
 | **Yellow** | Builder | Capability-gated syscall surface |
 | **Purple** | Coverage | Scorecard wrapping AttackSimRun with event-ring snapshot brackets |
 | **Green** | Hardening | W^X / SMEP / SMAP / NX / KASLR (UEFI-loader path only) / FS write-rate guard; CFI planned |
@@ -89,9 +110,17 @@ process might attempt:
 | **White** | Policy | Default / Lab / Production / Forensic profiles compose Guard / Persistence / Blockguard modes atomically (`policy show / set / diff` shell command) |
 
 The IR runbook publishes per-EventKind follow-up guidance (summary +
-steps + escalation, 20 entries) back to the event ring. A boot-time
-self-test enforces coverage so every EventKind has a runbook
-entry.
+steps + escalation, 22 entries): it prints the text on COM1 and records
+`IrRunbookEmitted` in the event ring. A boot-time self-test enforces that
+every EventKind has an entry or is on the opt-out list (mode changes and
+bookkeeping kinds).
+
+The runbook is emitted only for sandbox-denial and FS-write-rate kills,
+canary touches, persistence drops and image-guard verdicts. The other
+entries exist but have no emitter yet: an account lockout publishes its
+event without runbook text. A tick-budget kill (`TickBudgetKill`) and the
+runtime checker's findings (IDT, GDT, `.text`, boot sector, control bits)
+publish neither.
 
 ## Purple-Team Scorecard
 
@@ -106,8 +135,9 @@ until `runtime_checker.cpp` publishes kind-labelled events.
 
 ## Self-Driving Adversarial Probes
 
-Three probes drive the live system the way a real attacker would,
-arming only on a cmdline token so a normal boot pays nothing:
+Three probes drive the live system the way a real attacker would. The two
+GUI probes arm only on a cmdline token; the auth probe is part of the boot
+self-tests:
 
 - **Auth brute-force** —
   [`auth_pentest.cpp`](../../kernel/security/auth_pentest.cpp) pounds
@@ -115,7 +145,10 @@ arming only on a cmdline token so a normal boot pays nothing:
   account, confirms lockout fires, confirms the correct password is
   rejected while locked, and confirms `AuthUnlockUser` restores access.
   Informational (never panics); publishes one block per phase to COM1
-  plus the event-ring delta. Costs ~50 PBKDF2-HMAC-SHA256 derivations.
+  plus the event-ring delta. Each attempt costs one run of the account KDF
+  (Argon2id by default). It is called at boot in self-test builds and
+  skips itself on an emulator or a debug build unless
+  `authpentest=force` is on the cmdline.
 - **GUI pentest runner** —
   [`pentest_gui.cpp`](../../kernel/security/pentest_gui.cpp) (armed by
   `pentest=gui`) waits for the login gate, then injects a scripted
@@ -147,8 +180,13 @@ A v1 ransomware defence layered above `SYS_FILE_*`:
 - **Canary path / suspicious-extension wall**: per-boot dynamic
   canary salt; touching a canary-path file or writing a known-bad
   extension (`.locked`, `.encrypted`, `.crypt`) trips the wall.
-- **Persistence-drop detector**: writes to autostart-path registry
-  fire `EventKind::PersistenceDrop`.
+- **Persistence-drop detector**: creating, truncating, renaming, deleting,
+  linking or changing the mode of a file on an autostart or
+  system-reserved path fires `EventKind::PersistenceDrop`. The default
+  mode is Advisory: it logs and refuses nothing. The Production and
+  Forensic policies set Deny, which refuses the call and kills the caller.
+  Opening an existing file on such a path and overwriting it in place is
+  not detected. Neither are registry Run keys.
 - **Handle-stamped `is_canary`**: Win32 + Linux fd handles carry the
   flag so a process can't reopen a canary by handle to bypass the
   path check.

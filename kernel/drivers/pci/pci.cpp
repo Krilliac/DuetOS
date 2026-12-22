@@ -1630,6 +1630,11 @@ void EnumerateHoldingCycle()
     g_device_table_logged = true;
     g_logged_device_count = g_device_count;
     g_logged_ecam_windows = g_ecam_window_count;
+    // The device table is trace; the count above and `lspci` stay.
+    if (!core::SerialTraceEnabled())
+    {
+        return;
+    }
     for (u64 i = 0; i < g_device_count; ++i)
     {
         const Device& d = g_devices[i];

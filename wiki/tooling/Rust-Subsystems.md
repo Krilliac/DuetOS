@@ -6,7 +6,7 @@
 >
 > **Maturity:** Stable foundation; twenty-six production Rust subsystems live in the kernel tree.
 >
-> Production: DuetFS, USB HID, USB class config, DHCP / DNS / TCP-options / IPv4-header byte-walkers, USB MSC SCSI responses, PNG / BMP / TGA / JPEG header validators, ELF / PE-image validators, NTFS metadata walker, exFAT metadata walker, ext4 metadata walker, ACPI table walker, ACPI AML namespace walker, IEEE 802.11 management-frame walker, Bluetooth HCI walker, SMBIOS table walker, PCI / PCIe capability list walkers, Multiboot2 info-structure walker, TLS 1.2 record + handshake walker, VT/ANSI escape parser, NVIDIA GSP firmware-image (nvfw_bin_hdr) parser, AMD GFX9+ microcode-image (gfx_firmware_header_v1_0) parser, Intel iwlwifi TLV firmware parser, Realtek rtlwifi/rtw88/rtw89 firmware-header parser, and Broadcom b43 firmware-record-stream parser.
+> Production: DuetFS, USB HID, USB class config, DHCP / DNS / TCP-options / IPv4-header byte-walkers, USB MSC SCSI responses, PNG / BMP / TGA / JPEG header validators, ELF / PE-image validators, NTFS metadata walker, exFAT metadata walker, ext4 metadata walker, ACPI table walker, ACPI AML namespace walker, IEEE 802.11 management-frame walker, Bluetooth HCI walker, SMBIOS table walker, PCI / PCIe capability list walkers, Intel DMAR and AMD IVRS table parsers, Multiboot2 info-structure walker, TLS 1.2 record + handshake walker, VT/ANSI escape parser, NVIDIA GSP firmware-image (nvfw_bin_hdr) parser, AMD GFX9+ microcode-image (gfx_firmware_header_v1_0) parser, Intel iwlwifi TLV firmware parser, Realtek rtlwifi/rtw88/rtw89 firmware-header parser, and Broadcom b43 firmware-record-stream parser.
 >
 > All twenty-six crates have a current C++ caller; there are no skeleton crates left in this slice.
 
@@ -264,10 +264,12 @@ The repository now has one shared Rust foundation **and actual Rust subsystem co
   unaligned next-offsets, and the all-zero "no ext caps"
   sentinel are clamped to end-of-list. `kernel/drivers/pci/pci.cpp`
   materialises the device's standard config into a 256-byte
-  buffer and routes `PciFindCapability` through the crate. The
-  new `PciFindExtCapability` entry point is ready for the
-  MMCONFIG-routed read primitive that a future PCIe driver
-  needing AER / SR-IOV / ATS will add.
+  buffer and routes `PciFindCapability` through the crate.
+  `PciFindExtCapability` is a bounded C++ walk over
+  `PciConfigReadExt32`, used for Resizable BAR; the crate's
+  extended-list walker has no kernel caller.
+- `/kernel/drivers/iommu/dmar_rust/` parses the Intel DMAR table.
+- `/kernel/drivers/iommu/ivrs_rust/` parses the AMD IVRS table.
 - `/kernel/mm/multiboot2_rust/` (`duetos_multiboot2`) validates
   the Multiboot2 info-structure header and walks the tag list +
   the mmap entry array. The bootloader-controlled `total_size`

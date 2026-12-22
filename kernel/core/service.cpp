@@ -1,6 +1,7 @@
 #include "core/service.h"
 
 #include "arch/x86_64/serial.h"
+#include "core/boot_optins.h"
 #include "crypto/sha256.h"
 #include "core/panic.h"
 #include "core/service_compat_caps.h"
@@ -14,6 +15,7 @@
 #include "sched/sched.h"
 #include "sync/spinlock.h"
 #include "time/timekeeper.h"
+#include "util/build_config.h"
 #include "util/string.h"
 
 /*
@@ -28,6 +30,10 @@
  * (restart=Always), a TCP echo server the supervisor keeps alive. So
  * the respawn path is now exercised by a real process as well as by
  * ServiceManagerSelfTest's crash-loop-rate-limiter unit test.
+ *
+ * Everything except the user shell is a test program. Only a test build
+ * starts those at boot (core/boot_optins.h); `svc start <name>` starts
+ * any of them on demand.
  */
 
 namespace duetos::core
@@ -430,17 +436,21 @@ bool ExecuteStart(const StartReservation& reservation)
     if (result == StartCommitResult::Failed)
     {
         KLOG_WARN("svc", "service spawn failed");
+        arch::SerialLineGuard line;
         arch::SerialWrite("[svc] ");
         arch::SerialWrite(d.name);
         arch::SerialWrite(" FAILED (load/spawn)\n");
         return false;
     }
 
-    arch::SerialWrite("[svc] ");
-    arch::SerialWrite(d.name);
-    arch::SerialWrite(" pid=");
-    arch::SerialWriteHex(spawn.process.pid);
-    arch::SerialWrite("\n");
+    {
+        arch::SerialLineGuard line;
+        arch::SerialWrite("[svc] ");
+        arch::SerialWrite(d.name);
+        arch::SerialWrite(" pid=");
+        arch::SerialWriteHex(spawn.process.pid);
+        arch::SerialWrite("\n");
+    }
     return true;
 }
 
@@ -472,7 +482,7 @@ void ServiceManagerStartAll()
             const ServiceRuntime& runtime = g_rt[i];
             should_start = runtime.state == ServiceState::Stopped && !runtime.start_in_flight;
         }
-        if (kManifest[i].autostart && should_start)
+        if (kManifest[i].autostart && should_start && BootServiceAutostartEnabled(kManifest[i].name, kBootSelfTests))
         {
             if (ServiceBootstrapLiveServiceActiveV1(kManifest[i].name))
             {
@@ -649,7 +659,7 @@ bool ServiceStatusAt(u32 idx, ServiceStatusView* out)
         out->name = d.name;
         out->state = runtime.state;
         out->restart = d.restart;
-        out->autostart = d.autostart;
+        out->autostart = d.autostart && BootServiceAutostartEnabled(d.name, kBootSelfTests);
         out->pid = runtime.process.pid;
         out->restarts = runtime.restarts;
         out->last_spawn_ns = runtime.last_spawn_ns;

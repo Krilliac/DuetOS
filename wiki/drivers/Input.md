@@ -308,7 +308,7 @@ measures the cursor on screen against several points (tolerance 2 pixels).
 
 The compositor's focused window receives keyboard + mouse events
 via `SYS_WIN_*` message-pump syscalls. The kernel kbd-reader and
-mouse-reader in `kernel/core/main.cpp` post `WM_KEYDOWN` /
+mouse-reader in `kernel/core/boot_tasks.cpp` post `WM_KEYDOWN` /
 `WM_SYSKEYDOWN` / `WM_KEYUP` / `WM_SYSKEYUP` / `WM_CHAR` /
 `WM_SYSCHAR` (Alt held flips KEYDOWN/KEYUP/CHAR to their SYS
 variants and sets lParam bit 29) plus `WM_MOUSEMOVE` (0x0200) /

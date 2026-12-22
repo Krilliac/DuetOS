@@ -35,8 +35,13 @@ without reading the whole agent context file.
 - **Scheduler**: MLFQ + per-CPU runqueues, affinity, work-stealing.
   Real-time class reserved, not the default.
 - **Filesystem**: VFS abstraction. First backend: a native FS tuned for
-  the project's needs. FAT32/exFAT/NTFS read-only tier for
-  interoperability; ext4 read-only tier for Linux data partitions.
+  the project's needs. FAT32 is a read + bounded-write tier (in-place,
+  append and create with cluster-chain growth, delete, rename; sparse
+  writes are rejected). exFAT is mounted read-only through the VFS; its
+  driver has in-place, append, create, truncate and mkdir for
+  DuetOS-owned volumes, but in the kernel only the boot self-test calls
+  them, and there is no delete or rename. Foreign NTFS and ext4 volumes
+  are read-only.
 - **Executable formats**: Native ELF-like format **and** full PE/COFF.
   The PE subsystem is a peer, not a shim.
 - **Win32 subsystem**: NT syscall layer -> user-mode `ntdll`,

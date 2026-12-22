@@ -114,7 +114,7 @@ fast-wheel runaway and recomposes after each dispatch.
 
 ## Window Chrome Interactions
 
-The kernel mouse-reader (`kernel/core/main.cpp`) owns every
+The kernel mouse-reader (`kernel/core/boot_tasks.cpp`) owns every
 non-client-area gesture; PE and native windows go through the same
 path. On a press inside a window:
 
@@ -225,8 +225,8 @@ the drag behaves normally.
 ## Double-Click
 
 Press-edge double-click detection lives in
-`kernel/core/main.cpp` mouse loop. Fires on two press edges
-within `kDblClickTicks` (50 ticks @ 100 Hz ≈ 500 ms) at the
+`kernel/core/boot_tasks.cpp` mouse loop. Fires on two press edges
+within `WindowDoubleClickTicks()` (default 50 ticks = 500 ms, configurable) at the
 same pixel on the same HWND. Three independent detectors:
 
 - **PE client area** — posts `WM_LBUTTONDBLCLK` (`0x0203`).
@@ -276,8 +276,8 @@ blocking entirely.
   `DialogFeedKey` / `DialogFeedChar`; every press_edge goes
   to `DialogOnPress`. Menus, app shortcuts, app routing all
   skipped.
-- `DialogCompose()` — paints a 50% theme-coloured dim over the
-  desktop + a centred 400×140 panel + OK/Cancel buttons. Drawn
+- `DialogCompose()` — paints a 40% dim (27% on light Aurora themes) over the
+  desktop + a centred 400×148 panel + OK/Cancel buttons. Drawn
   from `DesktopCompose` after every other surface so it lands
   above chrome and tooltips.
 
@@ -302,8 +302,8 @@ and fires the callback via `WindowDispatchScroll`; thumb click arms an
 `sb_drag` that follows the cursor through subsequent motion via
 `ScrollbarDragTo` + `WindowDispatchScroll`. Wheel dispatch remains the
 incremental fast path. v1 consumers: Files (FAT32 list), Browser
-(body), HexView (grid), Notification Center. Notes / Help skip the
-scrollbar because their content fits the typical render area.
+(body), HexView (grid), Notification Center, Help. Notes skips the
+scrollbar because its content fits the typical render area.
 
 ## Tooltips
 
@@ -350,7 +350,7 @@ via `NotifyHistoryCount()` + `NotifyHistoryGet(idx, out, cap)`
 + `NotifyHistoryGetKind(idx)` + `NotifyHistoryClear()`.
 Consumers:
 
-- `Ctrl+Shift+N` in `kernel/core/main.cpp` — dumps the ring to
+- `Ctrl+Shift+N` in `kernel/core/boot_tasks.cpp` — dumps the ring to
   the framebuffer console between two banner lines.
 - **Notification Center** (`kernel/apps/notify_center.cpp`) —
   windowed reader. Bindings: J/K Up/Down navigate, PageUp /
@@ -376,7 +376,7 @@ load / rename, trash move, calendar / notes save) ship with
 ## First-Run Welcome
 
 After login completes (post-greeter, post-banner-Console
-write), main.cpp fires a one-shot `NotifyShowFor("Welcome to
+write), boot_tasks.cpp fires a one-shot `NotifyShowFor("Welcome to
 DuetOS - press F1 for shortcuts", 8)` with extended TTL. The
 static gate (`s_welcome_shown`) makes it strictly per-boot;
 TTY mode skips the toast since toasts don't paint there.
@@ -445,26 +445,24 @@ chrome for the debug / screenshot workflow.
   `FramebufferBlendFill`ed over the compose surface rather than stamped
   opaque, so the wallpaper's glow reads through the chrome. Windows are
   already drawn back-to-front, so an overlapping sibling shows through
-  too. The title bar runs denser than the body (`a + (255-a)/2`) so a
+  too. The title bar runs denser than the body (`a + (255-a)/3`) so a
   13-px title still reads. Corners are cut by splitting the blend into
   a full-width band plus an inset cap — `BlendFill` is square and
   `FillRoundRect` is opaque, and at radius 8 a single inset is within a
   pixel of the true arc.
-  **GAP:** no backdrop blur. The design's 36-px blur-behind would need
-  a cached per-window box blur of the compose surface
-  (`IMPLEMENTATION.md` §4 "full version"); the glass tints but does not
-  frost.
+  Title strips and windows without a `content_fn` get a real backdrop
+  blur (`FramebufferApplyBackdropBlur`; the Aero themes can instead use
+  a pre-blurred wallpaper or a solid fill, per the shell style).
+  **GAP:** a window that paints through `content_fn` has a tinted but
+  unblurred body.
 - **Rounded corners are punched, not painted.** The chrome rounds the
   body, then the display list and `content_fn` fill the client rect
-  square and square the corners straight back off. After all content
-  lands, `AuroraWallpaperRestoreCorners` replays the exact wallpaper
-  pixels outside each corner arc from the cached backdrop — the cache
-  is what makes this exact rather than a flat-colour punch, since
-  `FramebufferReadPixel` cannot see the compose surface. Skipped on
-  maximized windows.
-  **GAP:** the replay is of the *wallpaper*, so a corner overlapping a
-  lower window shows wallpaper rather than that window (~14 px per
-  corner at radius 8).
+  square and square the corners straight back off. So the pixels under
+  each corner are captured before chrome is painted
+  (`FramebufferCaptureCornerUnderlay`) and restored after content
+  (`FramebufferRestoreCornerUnderlay`), and a lower window shows
+  through. `AuroraWallpaperRestoreCorners` is the fallback when the
+  capture fails. Skipped on maximized windows.
 - **No seam.** On glass the title/client divider and the inner client
   highlight are suppressed: the design's window is one continuous
   surface, and those two lines are what made the title strip read as a
@@ -649,7 +647,7 @@ unchanged.
 
 The island's middle then gained the two cells §10 calls for:
 
-- **Search pill** (132 × 22, radius 10) between START and the app
+- **Search pill** (168 × 22, radius 10) between START and the app
   buttons: a sheer well, a magnifier mark and a dim "Search" prompt.
   It is a launcher affordance, not a query box — clicking it opens the
   Start menu, and it accepts no typed input. Carries a `// GAP:` marker
@@ -833,9 +831,9 @@ tactility-aware paint path consults.
 - `WindowPaintFocusGlow(x, y, w, h, is_pe_window)`: available for
   focused-input + button paint paths; Win32-role windows force
   the accent to amber so the dual-accent identity reads
-  consistently across themes. Not yet wired into a caller — the
-  call site lands with whichever focus-aware widget needs it
-  first.
+  consistently across themes. Used by push buttons, dialog buttons
+  and the dialog input box, `FieldFramePaint` text fields and the
+  Move/Size HUD.
 
 **Self-tests** run from `boot_bringup.cpp` after the existing
 ThemeSelfTest:
@@ -992,7 +990,7 @@ directly to keep cell width predictable.
 | Role | TTF px | Bitmap scale | Surfaces |
 |---|---|---|---|
 | Display | 72 | 8 (64 px) | Login clock, hero numerals |
-| Title | 16 | 2 (16 px) | Window titlebars, dialog titles, login card name, taskbar clock |
+| Title | 13 | 2 (16 px) | Window titlebars, dialog titles, login card name, taskbar clock |
 | Body | 13 | 1 (8 px) | Menu rows, button labels, dialog body, tile labels, password echo |
 | Caption | 11 | 1 (8 px) | Hints, status, date, splash phase ticker, settings hints, taskbar date |
 
@@ -1005,8 +1003,8 @@ the bold font failed to load).
 
 `Theme::font_kind` determines path:
 
-- **TTF themes** (`Duet`, `DuetLight`, `DuetSoft`, `DuetDeep`,
-  `DuetMono`): all roles use Liberation Sans Regular + Bold companion.
+- **TTF themes** (`Duet`, `DuetLight`, `DuetBlue`, `DuetViolet`,
+  `DuetGreen`, `DuetAero`, `DuetAeroLight`): all roles use Liberation Sans Regular + Bold companion.
 - **Bitmap themes** (`Classic`, `Slate10`, `Amber`, `HighContrast`,
   `DuetClassic`): roles map to integer-scaled 8×8.
 
@@ -1026,8 +1024,10 @@ Verify via:
 
 - `tools/test/boot-log-analyze.sh <log>` — Pass C section reports
   `chrome-text=N umbrella=N` + bold-font status.
-- `tools/test/tactility-screenshot-matrix.sh --typography` — 10 themes
-  × 3 surfaces reference set.
+- `tools/test/tactility-screenshot-matrix.sh --typography --all` — 3
+  surfaces × 10 themes = 30 PPMs. Without `--all` it captures only the
+  default theme (3 PPMs). `duetaero` and `duetaerolight` are not in the
+  script's `ALL_THEMES`; pass them with `--theme`.
 - `tools/test/pass-c-soak.sh` — 30 s sustained-load regression guard.
 
 ### API Summary
@@ -1254,7 +1254,7 @@ Look and geometry (`menu_layout.h`, shared with
 - A submenu opens beside its parent row, tucked 4 px under the parent's
   edge, and flips to the parent's left when the right side has no room.
 
-Right-click dispatch in the mouse-reader (`kernel/core/main.cpp`):
+Right-click dispatch in the mouse-reader (`kernel/core/boot_tasks.cpp`):
 
 | Cursor target | Menu opened |
 |---|---|
@@ -1262,7 +1262,7 @@ Right-click dispatch in the mouse-reader (`kernel/core/main.cpp`):
 | Body of a kernel-app window | Enriched window menu (Raise + Min/Max/Restore/Close) |
 | Body of a PE window | No kernel menu — `WM_CONTEXTMENU` (0x007B) is posted to the PE |
 | Body of the Files app | Per-row context menu tuned to the active mode (FAT32: Open / Rename / Delete / Properties / Refresh / New File / New Folder; DuetFS: Open / Properties / Refresh; Trash: Open / Restore / Delete Forever / Properties / Refresh; Ramfs: Open / Delete (disabled) / Properties / Refresh) |
-| Desktop background | Desktop menu (Help / About / Cycle / List / TTY) |
+| Desktop background | Desktop menu (Terminal / Files / Notes / Settings / Cycle Theme / Show Desktop / Screenshot / On-Screen Keyboard) |
 
 PE apps process `WM_CONTEXTMENU` in their `WndProc` — `wparam` is
 the receiving HWND, `lparam` packs screen X/Y. They typically
@@ -1273,7 +1273,7 @@ Action-id allocation:
 
 | Range | Owner |
 |---|---|
-| 1–6 | Desktop menu |
+| 1–9 | General desktop actions (About, Cycle windows, List windows, Ping console, TTY, Help, New text file, Refresh, Show desktop) |
 | 10–11 | Window menu (Raise / Close legacy) |
 | 20–25 | System menu (NC) — Restore / Move / Size / Min / Max / Close |
 | 30–39 | Files app FAT32 + non-FAT generic menus (30–33 OPEN / RENAME / DELETE / PROPERTIES, 34 REFRESH, 35–36 NEW FILE / FOLDER, 37–39 generic OPEN / PROPERTIES / REFRESH reused by DuetFS + ramfs) |
@@ -1281,7 +1281,9 @@ Action-id allocation:
 | 44–47 | Files app Trash + ramfs row menus (44 OPEN trash / 45 RESTORE / 46 DELETE FOREVER / 47 ramfs DELETE — disabled placeholder) |
 | 48–49 | Files app disk view: 48 COPY (row) / PASTE (empty space, ctx = `kFilesNoRow`), 49 CUT. These exhaust the Files band. |
 | 50–59 | System shortcuts (50 SCREENSHOT, 51 ON-SCREEN KEYBOARD toggle) |
-| 60–69 | Bespoke viewer windows (Net Status / Device Manager / Firewall) |
+| 60–63 | Net Status, Device Manager, Firewall, Debugger |
+| 70–72 | Terminal Copy, Paste, Clear |
+| 73–77 | Taskbar tab Restore, Minimize, Maximize, Close, and Cycle Theme |
 | 100–199 | ThemeRole launchers (Calculator, Notes, …) |
 | 200+ | `/APPS/*.MNF` shortcuts |
 | ≥ 0x10000 | PE-app dynamic ids (opaque to kernel) |
@@ -1291,7 +1293,7 @@ Action-id allocation:
 The compositor is **in-kernel** and single-surface: one global
 window registry (`g_windows`, `kMaxWindows = 40`) and one global
 present path. Recompose, hit-testing, and chrome paint run from the
-kernel input readers (`kernel/core/main.cpp` mouse / keyboard loops)
+kernel input readers (`kernel/core/boot_tasks.cpp` mouse / keyboard loops)
 and the `WinTimerTicker` task, all in process context — not from an
 IRQ handler. Userland never touches the registry directly; it reaches
 the surface only through the `SYS_WIN_*` / `SYS_GDI_*` syscalls, which

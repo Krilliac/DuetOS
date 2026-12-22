@@ -385,6 +385,7 @@ void ReleaseProcessResourceDomainOwner(Process*, const char*)
 {
     ++g_teardown_completed_calls;
 }
+void TraceRelease(const char*) {}
 #include "lmf_teardown_runtime_resources.inc"
 } // namespace
 

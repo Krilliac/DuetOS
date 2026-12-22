@@ -170,12 +170,27 @@ CyclicStats CyclicStatsRead();
 /// Idempotent if called twice (second call is a no-op + warn).
 void CyclicInstall();
 
-/// Boot-time self-test. Registers one cyclic at each level with
-/// a short interval, waits long enough for each to fire 3+
-/// times, removes them, asserts the counters advanced. Emits
-/// `[cyclic] self-test OK (...)` on success via the canonical
-/// arch::SerialWrite sentinel pattern (so CI greps can confirm
-/// the test ran). Panics on failure.
-void CyclicSelfTest();
+/// Fires each self-test cyclic must reach before it counts as working.
+inline constexpr u32 kCyclicSelfTestFires = 3;
+
+/// Whether the boot self-test must still wait before it grades its three
+/// cyclics. `now` and `deadline` are scheduler ticks.
+constexpr bool CyclicSelfTestKeepWaiting(u32 high_fires, u32 lock_fires, u32 low_fires, u64 now, u64 deadline)
+{
+    const bool all_fired =
+        high_fires >= kCyclicSelfTestFires && lock_fires >= kCyclicSelfTestFires && low_fires >= kCyclicSelfTestFires;
+    return !all_fired && now < deadline;
+}
+
+/// Boot-time self-test, in two halves so that no boot sleeps for it.
+/// Start registers one cyclic at each level with a short interval;
+/// Finish, called once much later in bring-up, waits only if one of
+/// them has not fired `kCyclicSelfTestFires` times yet (at most until
+/// 250 ms after Start), removes them and grades the counts. Finish
+/// emits `[cyclic] self-test OK (...)` on success via the canonical
+/// arch::SerialWrite sentinel pattern (so CI greps can confirm the
+/// test ran) and panics on failure. Task context, boot task only.
+void CyclicSelfTestStart();
+void CyclicSelfTestFinish();
 
 } // namespace duetos::time

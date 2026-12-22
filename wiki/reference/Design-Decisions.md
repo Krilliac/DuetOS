@@ -19337,3 +19337,13 @@ Rejected:
 - First-fit fallback (what the curated preload did): the address is the same in every process.
 - A scan over all of user space from a random start: a 64-bit DLL could land terabytes away, and 32-bit relocations in a low image would truncate.
 - Negative relocation deltas to use the space below the preferred base: `DllLoad` takes an unsigned delta and nothing needs that space.
+
+### A refused jitter run is retried once (2026-12-21, a-boot-logs)
+
+`RandomCollectJitter` now runs ahead of `AuthInit`, before the timer and
+scheduler are up. A run the SP 800-90B tests refuse there is retried once, at
+the old call site after `VirtioInit`, with a fresh conditioner and health-test
+state. Ruled out: claiming only on success (an unbounded number of attempts
+against a source that keeps failing) and dropping the later call (a machine the
+old, later attempt would have seeded would lose its sealed stores for the whole
+boot). The first-boot password drawn after a refused run stays flagged weak.
