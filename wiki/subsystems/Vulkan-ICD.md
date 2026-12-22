@@ -551,9 +551,10 @@ boot.
 - `[util/soft_float] self-test PASS (63 vectors)` — soft-float
   primitives.
 - `[subsys/graphics/spirv] self-test PASS (7 modules executed)` —
-  seven hand-crafted SPIR-V modules, among them (constant vec4 fragment,
-  Sf32 add via OpFAdd, vec3*scalar via OpVectorTimesScalar) parse
-  and execute end-to-end with the expected outputs.
+  seven hand-crafted SPIR-V modules (among them a constant vec4
+  fragment, Sf32 add via OpFAdd and vec3*scalar via
+  OpVectorTimesScalar) parse and execute end-to-end with the expected
+  outputs.
 
 The shader hook is OPT-IN — it returns false (no paint) when:
 

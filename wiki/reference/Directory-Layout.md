@@ -50,7 +50,8 @@ cmake/                CMake helpers
 acpi/                 ACPI tables (RSDP, MADT, FADT) + AML parser
 apps/                 in-kernel native apps (calculator, clock, gfxdemo, files, ...)
 arch/x86_64/          bootstrap, paging, GDT/IDT, trap frames, APIC, context switch
-arch/aarch64/         (later) ARM64 equivalents
+arch/aarch64/         AArch64 bring-up tier (QEMU virt): boot, MMU, GICv3, timer,
+                      exceptions, context switch
 core/                 entry (main.cpp), panic, early init
 cpu/                  per-CPU data structures
 debug/                breakpoints, probes, syscall scan, exception tables

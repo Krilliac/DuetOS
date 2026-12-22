@@ -44,7 +44,7 @@ sudo apt-get install -y gdb strace ltrace lsof tcpdump
 sudo apt-get install -y binutils binutils-x86-64-linux-gnu gdbserver valgrind
 # Fuzz-target link runtime. `tests/fuzz` builds with
 # -fsanitize=fuzzer,address,undefined; clang ships the compiler
-# drivers but NOT libclang_rt.asan*.a, so without this every one of
+# drivers but NOT libclang_rt.asan*.a, so without this
 # every target fails at link with "cannot find
 # .../libclang_rt.asan-x86_64.a" — a missing-package error that
 # reads like a code break until you look closely.

@@ -15,8 +15,8 @@ measured against.
 | Slate Duet palette + per-role title hues | **Yes** |
 | Duet variants (Light, Blue, Violet, Green, Classic, Aero, Aero Light) | **Yes** — 12 themes ship, eight of them Duet-family: Duet, DuetLight, DuetBlue, DuetViolet, DuetGreen, DuetClassic, DuetAero, DuetAeroLight |
 | Window chrome (gradient title, ridge, drop shadow, X-glyph close, min/max/restore controls, subtitle, dim-on-blur, rounded corners on Duet family) | **Yes** |
-| Per-theme `title_bar_height` (22 / 30 px) | **Yes** — Duet family at 30 px (spec target) |
-| Per-theme `taskbar_height` (28 / 44 px) | **Yes** — Duet family at 44 px (spec target) |
+| Per-theme `title_bar_height` (22 / 30 px) | **Yes** — Duet family at 30 px (spec target); DuetClassic at 22 px |
+| Per-theme `taskbar_height` (28 / 44 px) | **Yes** — Duet family at 44 px (spec target); DuetClassic at 28 px |
 | Per-theme `title_button_width` (46 px Duet, derived elsewhere) | **Yes** |
 | Per-theme `title_text_scale` (2x titles on Duet, 1x compact) | **Yes** — chrome titles + subtitles route through `FramebufferDrawStringScaled` |
 | Accessibility theme | **Yes** — `ThemeId::HighContrast` (10th theme) ships pure black bg / pure white ink / yellow accents (WCAG AAA) |
@@ -25,7 +25,7 @@ measured against.
 | DuetMark on START | **Yes** — partial-arc form (189° sweeps, primary at -30° and amber at 150°) backed by `FramebufferStrokeArc` |
 | Login screen + start menu + calendar + netpanel chrome polish | **Yes** |
 | Theme-aware cursor | **Yes** |
-| Per-window alpha (post-paint overlay) + 30-px titlebar + 44-px taskbar | **Yes** — Duet family ships 30/44; per-window opacity via `WindowSetOpacity` + Ctrl+Alt+,/. fades window via post-paint black-alpha overlay (no per-window backbuffer; full alpha-blend toward the underlying surface still requires a real compositor). |
+| Per-window alpha (post-paint overlay) + 30-px titlebar + 44-px taskbar | **Yes** — Duet family ships 30/44 (DuetClassic 22/28); per-window opacity via `WindowSetOpacity` + Ctrl+Alt+,/. fades window via post-paint black-alpha overlay (no per-window backbuffer; full alpha-blend toward the underlying surface still requires a real compositor). |
 | TTF/OTF rasterizer (Inter / JetBrains Mono at 7 sizes) | **Yes** — TrueType rasterizer (`ttf.cpp`, `ttf_raster.cpp`) with Liberation Sans Regular and Bold on seven Duet themes; Inter and JetBrains Mono are not shipped. |
 | `FramebufferStrokePath` + partial-arc DuetMark | **Yes** — `FramebufferStrokePath` ships (cubic-Bezier flattener, thick-line stroker, wallpaper ribbon consumer); partial-arc DuetMark ships via `FramebufferStrokeArc`. The topo and syscalls-grid SVG wallpapers are loaded and rendered. |
 | Window keyboard tiling (`Ctrl+Alt+Arrow` snap/maximize, `Ctrl+Alt+Shift+Arrow` resize, `Ctrl+Alt+1..9` direct theme select) | **Yes** |
@@ -119,7 +119,7 @@ the font of the bitmap themes.
 
 | Prototype spec                                         | Ships in v0 Duet palette? | Notes |
 |--------------------------------------------------------|---------------------------|-------|
-| 44-px (compact 38-px) bar                              | Yes, 44 px on the Duet family, 28 px elsewhere. `WindowMaximize` reads the live value via `TaskbarHeight()` so the maximize reserve adapts. |
+| 44-px (compact 38-px) bar                              | Yes, 44 px on the Duet family; DuetClassic and non-Duet themes 28 px. `WindowMaximize` reads the live value via `TaskbarHeight()` so the maximize reserve adapts. |
 | 4 positions (bottom/top/left/right)                    | Partial — bottom and top (`TaskbarSetDock`); left and right are not implemented |
 | Accent-rail "Show desktop" sliver                      | Yes — paints a 4-px theme-accent rail at the right edge of the strip; clicking the rail snapshots visibility of every alive window via `WindowShowDesktopToggle`, hides them all, and a second click restores the snapshot. Rail body alpha shifts (0x60 → 0xC0) when the toggle is active so the user has a visible "armed" cue. |
 | 2-px tall focus dot under running apps (8 / 14 px)     | Yes — active-tab dot is 8 px when the window is pinned (kernel boot apps marked via `ThemeRegisterWindow` → `WindowSetPinned(true)`) and 14 px otherwise (ring-3 PE windows + any unpinned). Per-window `WindowIsPinned` / `WindowSetPinned` accessors back the distinction. |
