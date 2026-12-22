@@ -47,6 +47,10 @@ struct ModelPipe
 
 ModelPipe g_pipes[kModelPipes];
 
+// Test seam: runs inside the next PipeAlloc, which a loopback connect calls
+// with the socket pool lock dropped. Null outside such a test.
+void (*g_pipe_alloc_hook)() = nullptr;
+
 duetos::u32 LivePipes()
 {
     duetos::u32 n = 0;
@@ -60,6 +64,8 @@ namespace duetos::ipc
 {
 i32 PipeAlloc()
 {
+    if (g_pipe_alloc_hook != nullptr)
+        g_pipe_alloc_hook();
     for (u32 i = 0; i < kModelPipes; ++i)
     {
         if (!g_pipes[i].read_end && !g_pipes[i].write_end)
@@ -487,6 +493,56 @@ void TestLoopbackChildrenAreCharged(Loop kind)
     SocketRelease(static_cast<u32>(listener));
 }
 
+// A loopback connect drops the pool lock to build the child. If the listener
+// is closed in that window and another socket takes its slot, the connect must
+// fail instead of parking the child on the newcomer.
+Loop g_swap_kind = Loop::V4;
+bool g_swap_listens = false;
+i32 g_swap_listener = -1;
+i32 g_swap_replacement = -1;
+
+void SwapListenerForAnotherSocket()
+{
+    g_pipe_alloc_hook = nullptr; // one shot
+    SocketRelease(static_cast<u32>(g_swap_listener));
+    g_swap_replacement = SocketAllocForOwner(LoopDomain(g_swap_kind), kSocketTypeStream, kPidB);
+    if (g_swap_replacement < 0 || !g_swap_listens)
+        return;
+    const u32 idx = static_cast<u32>(g_swap_replacement);
+    if (g_swap_kind == Loop::V4)
+        CHECK(SocketBind(idx, Ipv4Address{{127, 0, 0, 1}}, 40300));
+    else if (g_swap_kind == Loop::V6)
+        CHECK(SocketBindV6(idx, Ipv6AddressLoopback(), 40301));
+    else
+        CHECK(SocketBindUnix(idx, "/run/other.sock", 15));
+    CHECK(SocketListen(idx, 4));
+}
+
+void TestConnectRefusesAReplacedListener(Loop kind, bool replacement_listens)
+{
+    g_swap_kind = kind;
+    g_swap_listens = replacement_listens;
+    g_swap_replacement = -1;
+    g_swap_listener = SocketAllocForOwner(LoopDomain(kind), kSocketTypeStream, kPidA);
+    CHECK(g_swap_listener >= 0);
+    CHECK(LoopListen(kind, static_cast<u32>(g_swap_listener)));
+    const i32 client = SocketAllocForOwner(LoopDomain(kind), kSocketTypeStream, kPidA);
+    CHECK(client >= 0);
+
+    g_pipe_alloc_hook = SwapListenerForAnotherSocket;
+    CHECK(!LoopConnect(kind, static_cast<u32>(client)));
+    g_pipe_alloc_hook = nullptr;
+
+    CHECK(g_swap_replacement == g_swap_listener); // the slot was reused
+    if (g_swap_replacement >= 0)
+    {
+        CHECK(SocketAcceptNonblocking(static_cast<u32>(g_swap_replacement), nullptr, nullptr) < 0);
+        SocketRelease(static_cast<u32>(g_swap_replacement));
+    }
+    SocketRelease(static_cast<u32>(client));
+    CHECK(LivePipes() == 0);
+}
+
 // socketpair() obeys the same cap, and a refused pair leaves nothing behind.
 void TestSocketPairIsCharged()
 {
@@ -683,6 +739,11 @@ int main()
     TestLoopbackChildrenAreCharged(Loop::V6);
     TestLoopbackChildrenAreCharged(Loop::Unix);
     TestSocketPairIsCharged();
+    for (const Loop kind : {Loop::V4, Loop::V6, Loop::Unix})
+    {
+        TestConnectRefusesAReplacedListener(kind, false);
+        TestConnectRefusesAReplacedListener(kind, true);
+    }
     TestRefusalReason();
     TestDnsReceiptIsolation();
     if (g_failures != 0)
