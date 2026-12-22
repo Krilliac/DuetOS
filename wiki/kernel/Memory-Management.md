@@ -297,6 +297,13 @@ its caller can be the reaper. A lease dropped where the task cannot sleep leaves
 the rest to the next reservation, exec or the destruction of the address space.
 Host test: `test_as_reservation_lease`.
 
+A process owns the only lasting reference on its address space; a truncate of a
+mapped file and a debugger read hold one for a moment. Process exit therefore
+drops its reference with `AddressSpaceReleaseAsLastOwner`: it hands out no new
+short references, waits for the ones that exist, and returns once the page
+tables are gone. Only then does exit release section and memfd frames whose exact
+unmap was refused. Host test: `test_exit_as_shared_ref`.
+
 ## File Page Cache
 
 `kernel/mm/page_cache.{h,cpp}` (index in `page_cache_core.h`) caches the

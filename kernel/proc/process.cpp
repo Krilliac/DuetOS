@@ -2834,45 +2834,30 @@ void TeardownProcessRuntimeResources(Process* p, bool observable_exit)
 #endif
 
     // Drop the AS reference we took at create. Tasks retain Process rather
-    // than its AddressSpace, so Process remains the sole AS owner even when
-    // it has multiple tasks. The AS destroy path therefore runs inline:
-    // user-half tables freed, backing frames returned, PML4 frame returned.
+    // than its AddressSpace, so Process remains the sole owner even when it
+    // has multiple tasks. Others hold a reference only for a moment (a truncate
+    // of a mapped file, a debugger read); this waits for them, so the AS is
+    // destroyed when it returns: user-half tables freed, backing frames
+    // returned, PML4 frame returned.
     // An aborted private fork child may already have released its sole-owned
     // AddressSpace inline during memfd rollback, leaving `p->as == nullptr`.
-    bool as_will_destroy = true;
     if (p->as != nullptr)
     {
-        const u64 section_teardown_as_refs = __atomic_load_n(&p->as->refcount.value, __ATOMIC_ACQUIRE);
-        as_will_destroy = section_teardown_as_refs == 1;
-        if (!as_will_destroy && deferred_view_release_count != 0)
-        {
-            KLOG_CRITICAL_V("core/process",
-                            "shared AddressSpace during failed Section unmap; pinning deferred view refs",
-                            section_teardown_as_refs);
-        }
-        KASSERT_WITH_VALUE(as_will_destroy, "core/process",
-                           "deferred Section release requires sole AddressSpace ownership", section_teardown_as_refs);
-        mm::AddressSpaceRelease(p->as);
+        mm::AddressSpaceReleaseAsLastOwner(p->as);
         p->as = nullptr;
     }
 
-    // AddressSpaceRetain currently has no callers: Process owns the sole AS
-    // reference, so the release above destroys every remaining PTE inline.
-    // In an assertion-disabled future shared-AS build, fail safe by pinning
-    // the deferred refs instead of freeing frames below surviving PTEs.
-    if (as_will_destroy)
+    // No PTE is left, so the references whose exact unmap failed can go.
+    for (u32 i = 0; i < deferred_view_release_count; ++i)
     {
-        for (u32 i = 0; i < deferred_view_release_count; ++i)
-        {
-            subsystems::win32::section::SectionRelease(deferred_view_releases[i]);
-        }
-#if !defined(DUETOS_HOST_TEST)
-        if (observable_exit && !memfd_torn_down)
-        {
-            ::duetos::subsystems::linux::internal::MemfdDropProcessClaimsAfterAsDestroy(p);
-        }
-#endif
+        subsystems::win32::section::SectionRelease(deferred_view_releases[i]);
     }
+#if !defined(DUETOS_HOST_TEST)
+    if (observable_exit && !memfd_torn_down)
+    {
+        ::duetos::subsystems::linux::internal::MemfdDropProcessClaimsAfterAsDestroy(p);
+    }
+#endif
     if (observable_exit)
         arch::SerialWrite("[proc] release: post-AS\n");
 

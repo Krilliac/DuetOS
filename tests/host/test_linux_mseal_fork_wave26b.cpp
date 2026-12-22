@@ -198,6 +198,10 @@ void AddressSpaceRelease(AddressSpace*)
 {
     ++g_as_release_calls;
 }
+void AddressSpaceReleaseAsLastOwner(AddressSpace*)
+{
+    ++g_as_release_calls;
+}
 } // namespace duetos::mm
 
 namespace duetos::arch

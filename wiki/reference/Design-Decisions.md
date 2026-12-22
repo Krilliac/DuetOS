@@ -19332,3 +19332,12 @@ Rejected:
 - Refusing leases on reserved ranges: every thread stack is one, and `SendMessage` passes packets on it.
 - Waiting for the lease inside the release: the caller can be the reaper, and a lease holder may sleep on a lock whose owner needs the reaper.
 - Letting each caller retry: the callers have nothing left to do but stop, and a new caller would forget.
+
+### Process exit waits for short address-space references (2026-12-22, s-lease-unmap)
+
+- `AddressSpaceReleaseAsLastOwner` refuses new `AddressSpaceTryRetain` calls, waits until the exiting process holds the only reference, then claims 1 -> 0 in one step. The assertion that the count is already 1 is gone. See [Memory Management](../kernel/Memory-Management.md).
+
+Rejected:
+- Moving the deferred section and memfd releases to whoever drops the last reference: they would run inside a truncate, under locks chosen by its caller.
+- Only dropping the page-cache subscriptions before the check: a debugger read holds a reference too, and a truncate that already has one is not affected.
+- Waiting without refusing new references: a program that keeps truncating could hold up the reaper.

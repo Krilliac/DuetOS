@@ -4684,7 +4684,7 @@ bool AddressSpaceTryRetain(AddressSpace* as)
     while (true)
     {
         u64 cur = __atomic_load_n(&as->refcount.value, __ATOMIC_ACQUIRE);
-        if (cur == 0 || cur == ~u64{0})
+        if (cur == 0 || cur == ~u64{0} || __atomic_load_n(&as->retiring, __ATOMIC_ACQUIRE) != 0)
         {
             return false;
         }
@@ -4695,6 +4695,39 @@ bool AddressSpaceTryRetain(AddressSpace* as)
             return true;
         }
     }
+}
+
+namespace
+{
+// Tear down `as`. The caller moved its refcount from 1 to 0.
+void DestroyAddressSpace(AddressSpace* as);
+} // namespace
+
+void AddressSpaceReleaseAsLastOwner(AddressSpace* as)
+{
+    if (as == nullptr)
+    {
+        return;
+    }
+    __atomic_store_n(&as->retiring, u8{1}, __ATOMIC_RELEASE);
+    for (;;)
+    {
+        // Claim 1 -> 0 in one step: a TryRetain that passed the `retiring`
+        // check before the store above either raised the count already (and is
+        // waited for) or finds zero.
+        u64 refs = 1;
+        if (__atomic_compare_exchange_n(&as->refcount.value, &refs, u64{0}, /*weak=*/false, __ATOMIC_ACQ_REL,
+                                        __ATOMIC_ACQUIRE))
+        {
+            break;
+        }
+        if (refs == 0)
+        {
+            PanicAs("AddressSpaceReleaseAsLastOwner on AS with refcount==0", reinterpret_cast<u64>(as));
+        }
+        sched::SchedSleepTicks(1);
+    }
+    DestroyAddressSpace(as);
 }
 
 void AddressSpaceRelease(AddressSpace* as)
@@ -4722,11 +4755,16 @@ void AddressSpaceRelease(AddressSpace* as)
             break;
         }
     }
-    if (new_count != 0)
+    if (new_count == 0)
     {
-        return;
+        DestroyAddressSpace(as);
     }
+}
 
+namespace
+{
+void DestroyAddressSpace(AddressSpace* as)
+{
     // Last reference dropped. CRITICAL: if this AS is the currently-
     // active one on this CPU, switch back to the kernel AS BEFORE
     // freeing its tables — otherwise the next memory access would
@@ -4837,6 +4875,7 @@ void AddressSpaceRelease(AddressSpace* as)
     ++g_destroyed;
     arch::SerialWrite("[as] release done\n");
 }
+} // namespace
 
 AddressSpaceStats AddressSpaceStatsRead()
 {
