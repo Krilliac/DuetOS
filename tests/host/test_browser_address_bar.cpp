@@ -1084,6 +1084,31 @@ void TestLoggedAddressHasNoPathQueryOrCredentials()
     UrlOriginForLog("", out, sizeof(out));
     EXPECT_STREQ(out, "");
 
+    // SV4-1: no "://", so no site: at most the scheme, never the text after it.
+    const struct
+    {
+        const char* address;
+        const char* logged;
+    } kNoSite[] = {
+        {"javascript:secret()", "javascript:"},
+        {"secret-token-without-scheme", ""},
+        {"data:text/html,secret", "data:"},
+        {"mailto:someone@host.example", ""},
+        {"user:1234@host.example/x", ""},
+        {"about:", "about:"},
+        {"data:123456", "data:"}, // six digits are no port
+        {"data:12,secret", "data:"},
+        {":8080/secret", ""},
+        {"host.example:/secret", "host.example:"},
+        {"host.example:65535?x", "host.example:65535"},
+        {"secret path:80/x", ""}, // not a host name
+    };
+    for (const auto& c : kNoSite)
+    {
+        UrlOriginForLog(c.address, out, sizeof(out));
+        EXPECT_STREQ(out, c.logged);
+    }
+
     // A short buffer cuts the host; it never writes past the end.
     char tiny[12];
     std::memset(tiny, 'X', sizeof(tiny));

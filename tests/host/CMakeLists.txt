@@ -11543,6 +11543,22 @@ fuvm_extract_span(browser_address_bar apps/browser.cpp
     ab_click_away_span
 )
 
+# Nothing the Assistant panel or the start page paints leaves the browser's window (real painters).
+add_host_test(browser_surface_paint)
+target_sources(
+    test_browser_surface_paint
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/apps/browser/assistant_heuristic.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/apps/browser/assistant_paint.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/apps/browser/dock_surface.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/apps/browser/start_page.cpp"
+)
+
+# Two browser workers at their first HTTPS connection: neither goes on without a certificate verifier.
+add_host_test(browser_tls_install)
+target_link_libraries(test_browser_tls_install PRIVATE Threads::Threads)
+host_kernel_function(browser_tls_install apps/browser.cpp "void InstallTlsVerifierOnce" browser_tls_install)
+
 # The colour behind a web page: white by default, <html>/<body> backgrounds, light-dark().
 add_host_test(browser_page_canvas)
 target_sources(
