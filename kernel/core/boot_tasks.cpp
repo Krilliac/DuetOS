@@ -1896,8 +1896,10 @@ void KbdReaderTask(void*)
         // posted a deferred prompt, the kbd reader takes over the
         // prompt UI here (safe because we ARE the legal
         // Ps2KeyboardReadEvent consumer). On a real handled
-        // prompt, skip the normal routing for the synthetic
-        // kKeyNone wake event that brought us here.
+        // prompt, skip the normal routing for the event that
+        // brought us here (the synthetic kKeyNone wake, as a rule).
+        // A request refused under the sign-in gate is not one: this
+        // may be a key of the password.
         if (duetos::security::BrokerKbdReaderPumpDeferred())
         {
             // The prompt read the keyboard itself, held keys' releases too.
@@ -2565,11 +2567,13 @@ void KbdReaderTask(void*)
             }
         }
         // Text mode shows the console alone. Plain keys are its own and so is
-        // Ctrl+C; the chords of apps and windows would act where nobody can
-        // see it, and the launchers are not painted.
-        if (keys == OverlaySurface::Tty && !(ctrl && alt) && !meta)
+        // Ctrl+C. Of the chords only those go on whose effect is on the screen
+        // there: leave text mode, lock, pick the console, brightness, a
+        // picture, the theme. The rest are for windows, panels and workspaces,
+        // and would act where nobody can see it.
+        if (keys == OverlaySurface::Tty)
         {
-            if (ctrl && !shift && (ev.code == 'c' || ev.code == 'C'))
+            if (ctrl && !alt && !shift && !meta && (ev.code == 'c' || ev.code == 'C'))
             {
                 // Like the plain keys below: for the user's shell while it has
                 // the console, else for the kernel's.
@@ -2580,8 +2584,14 @@ void KbdReaderTask(void*)
                 SerialWrite("[ui] ^C console\n");
                 continue;
             }
-            const bool notice_history = ctrl && shift && (ev.code == 'n' || ev.code == 'N'); // printed there
-            if ((ctrl || alt || ev.code == kKeyF3) && !notice_history)
+            const bool notice_history =
+                ctrl && shift && !alt && !meta && (ev.code == 'n' || ev.code == 'N'); // printed there
+            const bool text_mode_chord =
+                ctrl && alt && !meta &&
+                (ev.code == 't' || ev.code == 'T' || ev.code == 'k' || ev.code == 'K' || ev.code == kKeyF1 ||
+                 ev.code == kKeyF2 || ev.code == kKeyF5 || ev.code == kKeyF6 || ev.code == 'p' || ev.code == 'P' ||
+                 ev.code == 'y' || ev.code == 'Y' || (ev.code >= '1' && ev.code <= '9'));
+            if ((ctrl || alt || meta || ev.code == kKeyF3) && !notice_history && !text_mode_chord)
             {
                 continue;
             }
@@ -3198,17 +3208,27 @@ void KbdReaderTask(void*)
             // Raise the windowed Help reference; new users see
             // a persistent panel they can leave open. Falls
             // through to PrintShortcutHelp so the framebuffer
-            // console scrollback also carries the same text.
+            // console scrollback also carries the same text. In
+            // text mode that text is all: the window would come
+            // up on the desktop nobody is looking at.
+            const bool is_tty = (duetos::drivers::video::GetDisplayMode() == duetos::drivers::video::DisplayMode::Tty);
             const duetos::drivers::video::WindowHandle hh =
                 duetos::drivers::video::ThemeRoleWindow(duetos::drivers::video::ThemeRole::Help);
-            if (hh != duetos::drivers::video::kWindowInvalid)
+            if (!is_tty && hh != duetos::drivers::video::kWindowInvalid)
             {
                 duetos::drivers::video::WindowRaise(hh);
             }
             duetos::core::PrintShortcutHelp();
-            duetos::drivers::video::CursorHide();
-            duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);
-            duetos::drivers::video::CursorShow();
+            if (is_tty)
+            {
+                duetos::drivers::video::DesktopCompose(0x00000000, nullptr);
+            }
+            else
+            {
+                duetos::drivers::video::CursorHide();
+                duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);
+                duetos::drivers::video::CursorShow();
+            }
             duetos::drivers::video::CompositorUnlock();
             SerialWrite("[ui] F1 help\n");
             continue;

@@ -210,7 +210,8 @@ Every place that takes input asks that list:
 | Press beside a flyout | `CloseFlyoutsExceptLocked(on)` | Either button closes it, and still does what it does where it landed |
 | Keys | `KbdReaderTask`: `OverlayKeyboardOwner()` after the sign-in gate | The owner's block; what it does not use is dropped, except the shell's own chords. A Win or Ctrl+Alt chord nobody has is dropped too while an overlay has the keys. Esc closes a flyout. A dialog lets only Ctrl+Alt+O (on-screen keyboard) and Ctrl+Alt+K (lock) through |
 | Key releases | `WindowHeldKeys` (`window_held_keys.h`) | `WM_KEYUP` / `WM_SYSKEYUP` go to the window that got that key's press, once: when the key comes up, or as soon as anything else takes the keyboard. A program hears nothing of a key it did not get |
-| Text mode | `KbdReaderTask`, same owner | Keys go to the shell that has the console (the user's, else the kernel's), Ctrl+C included, never to the hidden active window. Text mode shows the console also when the desktop hides it |
+| Text mode | `KbdReaderTask`, same owner | Keys go to the shell that has the console (the user's, else the kernel's), Ctrl+C included, never to the hidden active window. Of the chords only those whose effect shows there go on: Ctrl+Alt+T (leave), K (lock), F1 / F2 (which console), F5 / F6 (brightness), P (picture), Y and 1-9 (theme), Ctrl+Shift+N. F1 prints its text and raises no Help window. Win chords and the rest are dropped. Text mode shows the console also when the desktop hides it |
+| Text mode, locked or logged out | `GateModeForDisplay` | The graphical gate, which covers the console ([Auth and Login](../security/Auth-and-Login.md)). It takes the keyboard only: text mode has no pointer |
 | Ctrl+Alt+Del, Ctrl+Shift+Esc | keyboard reader, before all of it | Never blocked by an overlay |
 | `TrackPopupMenu` | `OverlayAllowsProgramPopup` | Refused (returns 0) while the user has anything of the shell's open |
 
@@ -248,20 +249,19 @@ flows:
             v
        (cursor moves)
             |
-       WindowTopmostAt(x, y)
+       OverlaySurfaceAt(x, y)
             |
-   +--------+--------+--------+--------+
-   v        v        v        v        v
- Window  Widget   Taskbar   Menu    Dialog
-                                     (modal — eats everything if shown)
+   +--------+---------+
+   v                  v
+ the surface       Desktop:
+ painted on top    WindowTopmostAt(x, y),
+ there             widgets, icons
 ```
 
-Hit-test precedence: dialog > tooltip > drag-drop preview > cursor >
-widget > taskbar > window. A click that does not hit any chrome is
-delivered to the topmost window as a client-area event.
-
-The keyboard reader offers a key first to a live modal gesture
-(`modal_input.h`), then to an open dialog, then to the active window.
+Which surface that is, and which one has the keys (`OverlayKeyboardOwner`),
+is the table in [Input follows the paint order](#input-follows-the-paint-order).
+On the desktop layer a click that does not hit any chrome is delivered to the
+topmost window as a client-area event.
 
 ## Theming
 
