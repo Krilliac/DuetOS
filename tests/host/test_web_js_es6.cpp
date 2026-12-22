@@ -670,6 +670,7 @@ void TestPercentKeys()
         "','+Object.getOwnPropertyDescriptor(B,'%parent')+','+B.propertyIsEnumerable('%parent')+','+s+','+"
         "JSON.stringify({...B})+','+(Object.getPrototypeOf(B)===A);",
         "false,false,x,false,undefined,false,,{\"x\":1},true");
+    CHECK_JS("function f(){} f['%parent']=9; (Object.getPrototypeOf(f)===9)+','+f['%parent'];", "false,9");
 }
 
 void TestCoreGlobals()

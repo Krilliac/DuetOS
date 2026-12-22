@@ -5921,9 +5921,10 @@ static JsValue ProtoValueOf(Interp& I, const JsValue& v)
     }
     if (v.type == JsType::Function && v.as.fn && v.as.fn->props)
     {
-        JsValue parent{};
-        if (ObjGet(v.as.fn->props, "%parent", 7, parent))
-            return parent;
+        // Only the slot `extends` marked: a page may use the same key itself.
+        const Prop* pr = ObjFindOwn(v.as.fn->props, "%parent", 7);
+        if (pr && IsInternalProp(*pr))
+            return pr->value;
     }
     return JsValue::Null();
 }

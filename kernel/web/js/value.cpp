@@ -170,6 +170,8 @@ JsValue NumPow(const JsValue& base, const JsValue& exp)
         if (!overflow)
             return JsValue::Int(r);
     }
+    // GAP: Sf32Pow takes positive bases only: a negative base off the exact path gives NaN ((-2)**62, (-2.5)**2),
+    // and 0 to a negative power gives 0 instead of Infinity -- revisit with |base|**exp and the sign from the parity.
     return JsValue::Float(Sf32Pow(NumberToSf32(base), NumberToSf32(exp)));
 }
 

@@ -1252,7 +1252,8 @@ struct SchedTaskInfo
 /// Enumerate every task in the registry, the currently-running one
 /// first. `cb` is invoked once per task with a snapshot. It runs
 /// under g_sched_lock, so it must copy and return: no blocking, no
-/// re-entry into the scheduler.
+/// re-entry into the scheduler. The shell's `ps`, `top` and `inspect
+/// threads` still print from the callback; do not add another.
 using SchedEnumCb = void (*)(const SchedTaskInfo& info, void* cookie);
 void SchedEnumerate(SchedEnumCb cb, void* cookie);
 

@@ -235,7 +235,10 @@ the only live path.
   `undefined` always gives the value undefined, even where a parameter has
   that name. `(a?.b)()` calls with `this` undefined. No generators, `async`
   functions or `#private` names. `toFixed` rounds half-away and carries only
-  binary32 precision. `TypeError` / `RangeError` raised by the engine are
+  binary32 precision. `**` and `Math.pow` are exact for whole numbers with an
+  exponent under 64 and a result up to 2^53; outside that a negative base gives
+  `NaN` (`(-2)**62`, `(-2.5)**2`) and `0**-1` gives 0. `Math.pow` does not
+  convert string arguments. `TypeError` / `RangeError` raised by the engine are
   catchable, while the step-budget `Timeout` / stack-guard `Overflow`
   propagate **through** `try`/`catch` by design.
   The **RegExp** engine is a bounded subset supporting `g`, `i`, `m`,

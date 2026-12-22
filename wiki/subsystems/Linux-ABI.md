@@ -385,10 +385,13 @@ kernel honours `PT_INTERP` and maps the interpreter (see
   copies only between two files on FAT32 volume 0; with any other backing or
   volume at either end it is `-EXDEV` (GAP), on which callers copy with `read`
   and `write`. An input not open for reading, or an output not open for writing
-  or opened with `O_APPEND`, is `-EBADF`. `name_to_handle_at` makes handles for
+  or opened with `O_APPEND`, is `-EBADF`. A length of 0 answers 0 before these
+  checks. `name_to_handle_at` makes handles for
   files on FAT32 volume 0; any path that ends on a mount, relative ones
   included, is `-EOPNOTSUPP`. GAP: a read-only flag on a RamVol mount is ignored
-  (no boot or shell path sets one). A mount whose backing went away
+  (no boot or shell path sets one). GAP: mount points are compared byte for
+  byte while FAT32 ignores case, so with a mount at `/docs` the path `/DOCS/x`
+  still reaches a `docs` directory on volume 0. A mount whose backing went away
   answers `-EIO`. `chmod` / `chown` / `utimensat` on a share are `-EROFS`.
   Shares can be listed and `stat`ed (`st_dev` 11 SMB2, 12 NFS; `st_ino` is a
   hash of the path). GAP: opening a regular file on a share is `-EOPNOTSUPP`

@@ -35,6 +35,9 @@ inline bool LinuxFat32MountVisible(const core::Process* p)
 /// FAT32 volume 0, else the errno. ENOENT when `p` does not see that volume; EIO
 /// when a mount covers the path (its backing could not be mapped, or the arms
 /// above would have taken it).
+// GAP: mount points match byte for byte, FAT32 names in any case: /DOCS/a under
+// a mount at /docs still reaches the hidden docs/a on volume 0 -- revisit with a
+// case-folded match of the visible mount points here.
 inline i64 LinuxFat32FallbackError(const core::Process* p, const char* canon)
 {
     if (canon == nullptr || !LinuxFat32MountVisible(p))
