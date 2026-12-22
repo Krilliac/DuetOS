@@ -560,6 +560,78 @@ void TestScanWaitsForTheWholeScan()
     }
 }
 
+// ---------------------------------------------------------------------------
+// An SSID is 0..32 arbitrary octets (IEEE 802.11-2020 9.4.2.2)
+// ---------------------------------------------------------------------------
+
+const char* DisplayName(const BeaconParsed& entry)
+{
+    // Dependent access: null while the entry has no separate display text.
+    return [](const auto& e) -> const char*
+    {
+        if constexpr (requires { e.ssid_display; })
+            return e.ssid_display;
+        else
+            return nullptr;
+    }(entry);
+}
+
+void TestNonAsciiNetworkIsJoined()
+{
+    const char cafe[] = "Caf\xC3\xA9";
+    Rig& rig = FreshRig();
+    const u8 bssid[6] = {0x02, 0xAA, 0, 0, 0, 9};
+    EXPECT_TRUE(test::FakeApInit(&rig.ap, cafe, kPass, bssid, 6).has_value());
+    DeliverApBeacon(rig, -50);
+    EXPECT_EQ(rig.wdev.scan_result_count, 1u);
+    EXPECT_EQ(static_cast<u32>(rig.wdev.scan_results[0].ssid_length), 5u);
+    EXPECT_EQ(std::memcmp(rig.wdev.scan_results[0].ssid, cafe, 5), 0);
+    const char* shown = DisplayName(rig.wdev.scan_results[0]);
+    EXPECT_TRUE(shown != nullptr && std::strcmp(shown, "Caf??") == 0);
+
+    EXPECT_TRUE(MlmeConnect(&rig.wdev, JoinRequest(cafe, kPass)).has_value());
+    // The same octets go into the association request and the PSK salt (a wrong
+    // salt fails the AP's check of message 2).
+    EXPECT_EQ(static_cast<u32>(rig.assoc.ssid_len), 5u);
+    EXPECT_EQ(std::memcmp(rig.assoc.ssid, cafe, 5), 0);
+    EXPECT_TRUE(rig.wdev.op_state == WirelessOpState::Handshaking && RunHandshake(rig).has_value());
+    EXPECT_EQ(rig.wdev.op_state, WirelessOpState::Connected);
+
+    // The replacement text is for people only: it names no network.
+    EXPECT_FALSE(MlmeConnect(&rig.wdev, JoinRequest("Caf??", kPass)).has_value());
+}
+
+// Bytes that would be harmful in a log or a menu stay out of the display text,
+// and do not merge two networks into one.
+void TestControlBytesInName()
+{
+    const Rsn psk = MakeRsn(0, kAkmPsk);
+    Rig& rig = FreshRig();
+    const u8 with_nul[3] = {'a', 0x00, 'b'};
+    const u8 with_esc[3] = {'a', 0x1B, 'b'};
+    Bss b{};
+    b.ssid = with_nul;
+    b.ssid_len = 3;
+    b.bssid_low = 1;
+    b.rsn_ie = psk.ie;
+    b.rsn_ie_len = psk.len;
+    b.capability = kCapEss | kCapPrivacy;
+    DeliverBss(&rig.wdev, b);
+    b.ssid = with_esc;
+    b.bssid_low = 2;
+    DeliverBss(&rig.wdev, b);
+    for (u32 i = 0; i < 2u; ++i)
+    {
+        const char* shown = DisplayName(rig.wdev.scan_results[i]);
+        EXPECT_TRUE(shown != nullptr && std::strcmp(shown, "a?b") == 0);
+    }
+    MlmeConnectRequest req = JoinRequest("", kPass);
+    req.ssid_len = 3;
+    std::memcpy(req.ssid, with_esc, 3);
+    EXPECT_TRUE(MlmeConnect(&rig.wdev, req).has_value());
+    EXPECT_TRUE(JoinedBssid(rig.wdev, 2));
+}
+
 } // namespace
 
 int main()
@@ -573,5 +645,7 @@ int main()
     TestStrongerApOfSameNetworkIsJoined();
     TestDirectedScanKeepsWantedNetwork();
     TestScanWaitsForTheWholeScan();
+    TestNonAsciiNetworkIsJoined();
+    TestControlBytesInName();
     return ::duetos_host_test::finish_main("wifi_join_networks");
 }
