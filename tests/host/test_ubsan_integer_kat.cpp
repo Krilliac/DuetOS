@@ -262,6 +262,32 @@ void TestSackOption()
     }
 }
 
+// The walk's edges: more runs than blocks, a newest segment that has been delivered since, and no room for a block.
+void TestSackOptionLimits()
+{
+    using net::tcp::internal::BuildOptionsWithAccEcn;
+    using net::tcp::internal::kFlagAck;
+    using net::tcp::kReassRangesMax;
+    using net::tcp::internal::Tcb;
+    static Tcb t{};
+    t.peer_supports_sack = true;
+    t.oo_count = kReassRangesMax;
+    for (u32 i = 0; i < t.oo_count; ++i)
+        t.oo_ranges[i] = {100 + 200 * i, 200 + 200 * i};
+    // {option budget, expected length}: four blocks, one block, none.
+    constexpr u32 kCases[][2] = {{40, 36}, {12, 12}, {11, 0}, {0, 0}};
+    for (const auto& c : kCases)
+    {
+        Check("tcp sack limits",
+              [&c]
+              {
+                  t.oo_newest = 1; // below every run: delivered
+                  u8 opts[40] = {};
+                  return BuildOptionsWithAccEcn(t, kFlagAck, opts, c[0], nullptr) == c[1];
+              });
+    }
+}
+
 void TestNextCpuAfter()
 {
     Check("sched next cpu",
@@ -330,6 +356,7 @@ int main()
     TestCryptoSelfTests();
     TestNewestRange();
     TestSackOption();
+    TestSackOptionLimits();
     TestNextCpuAfter();
     TestGlyphHash();
     TestCheckRunNotFree();
