@@ -122,11 +122,10 @@ compiler is real enough that:
 
 ## What Returns E_NOTIMPL
 
-- HLSL bytecode is **compiled** by `d3dcompiler.dll` but
-  **not executed** by the d3d11 / d3d12 draw path — the
-  rasterizer always uses pass-through position + per-vertex
-  colour.
-- Texture sampling (SRVs, samplers).
+- Shader instructions the VM has no case for (`ld`, `gather4`,
+  `switch`, comparison samples, doubles, UAV access): skipped, with
+  one debug line when the shader is created.
+- Texture sampling below the top mip level.
 - Geometry / hull / domain / compute shaders.
 - Multi-stream input (only slot 0 of `IASetVertexBuffers` honoured).
 - Cross-DLL DXGI <-> D3D11/12 swap-chain marriage (each DLL's
@@ -251,12 +250,19 @@ and [Subsystem Isolation](../kernel/Subsystem-Isolation.md).
 The DirectX DLLs carry **zero** `// STUB:` / `// GAP:` markers in
 source — this page is the authoritative limit inventory. See
 [What Returns E_NOTIMPL](#what-returns-e_notimpl) above for the
-per-feature list (no shader execution, no texture sampling, no
-cross-DLL DXGI marriage, no fixed-function D3D9
-lighting). `d3dcompiler.dll` compiles a small HLSL subset to a
-DXBC-shaped blob, but the d3d11/d3d12 draw path ignores the
-bytecode on BOTH back ends — the Vulkan path is fixed-function
-pass-through too (app HLSL is still not executed).
+per-feature list (no cross-DLL DXGI marriage, no fixed-function D3D9
+lighting).
+
+SM4/SM5 vertex and pixel shaders run in a CPU register machine
+(`userland/libs/dx_dxbc_vm.h`) that d3d11, d3d12 and the tests of
+`d3dcompiler.dll` share. A D3D11 draw with a valid shader bound uses the
+software rasteriser even when the Vulkan back end is live. The VM reads
+the published opcode numbers, pinned by static asserts, because shaders
+from a real compiler must run: `d3dcompiler.dll` uses the same macros, so
+a wrong number would still round-trip. It executes float, integer,
+bitwise, conversion and structured control-flow instructions and 2D
+samples. GAP: derivatives are 0, and an immediate constant buffer reads
+as 0.
 
 D3D11 depth and stencil tests run on the software rasteriser against
 the bound depth-stencil view. Without a view, or with one whose size
@@ -291,7 +297,8 @@ D3D11 Vulkan back-end limits (v0):
   recorded and finishes the frame in software (kept ordering-correct
   by the flush-then-sync step). It must not find out by being refused:
   the kernel rejects a whole command buffer that lost a command.
-- **No texture sampling / SRVs** on either back end.
+- **No shaders, textures, blending or depth on the tape** — such a draw
+  submits what is recorded and runs on the software rasteriser.
 - **Pixel sync copy** — the kernel-painted image backing is copied
   into the user-heap back buffer at flush, because
   `SYS_GDI_BITBLT` (correctly) rejects kernel-half pointers. One

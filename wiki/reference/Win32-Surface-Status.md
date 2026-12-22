@@ -3536,8 +3536,9 @@ of identical source is byte-exact; `D3DReflect` round-trips the
 blob; `DuetOS_D3DCompiler_PeekBlobMagic` exposes the magic for
 smoke tests.
 
-GAP: the emitted bytecode is **not executed** by the d3d11/d3d12
-draw path — the rasterizer stays pass-through. STUB: texture /
+The emitted bytecode uses the real SM4/SM5 opcode numbers and runs in
+the d3d11/d3d12 shader VM (`userland/libs/dx_dxbc_vm.h`, host test
+`test_dxbc_opcodes`). STUB: texture /
 sampler grammar, control flow, intrinsic library, optimisation.
 `d3dcompiler_47.dll` (versioned alias) is not built today. See
 [`wiki/subsystems/DirectX.md`](../subsystems/DirectX.md) for the

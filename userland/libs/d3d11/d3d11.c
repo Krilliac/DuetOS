@@ -1544,8 +1544,13 @@ static D11_COLD ID3D11ShaderImpl* shader_alloc(UINT kind, const void* code, SIZE
             DxbcProgram* prog = (DxbcProgram*)dx_heap_alloc(sizeof(*prog));
             if (prog)
             {
+                char note[DXBC_UNSUPPORTED_TEXT_BYTES];
                 if (dxbc_decode(s->bytecode, s->bytecode_len, prog))
+                {
                     s->prog = prog;
+                    if (dxbc_unsupported_text(prog, note))
+                        dx_dbg(note);
+                }
                 else
                     dx_heap_free(prog);
             }

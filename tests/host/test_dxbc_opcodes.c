@@ -157,8 +157,26 @@ static void check_control_flow(void)
     W2A_EXPECT(RUN(53u) == DXBC_EXEC_MALFORMED);
 }
 
+/* A shader with an instruction the VM has no case for says so once, when it is
+ * decoded. 45 (ld) is one; every number the streams above use is not. */
+static void check_unsupported_note(void)
+{
+    static const UINT kBodies[2][4] = {{OP(45, 1), OP(200, 1), OP(62, 1), 0}, {OP(58, 1), OP(143, 1), OP(62, 1), 0}};
+    for (int i = 0; i < 2; ++i)
+    {
+        UINT blob[9 + 2 + 2 + 3] = {0x43425844u, 0, 0, 0, 0, 1, sizeof(blob), 1, 36, 0x58454853u, 5 * 4, 0x50, 5};
+        memcpy(blob + 13, kBodies[i], 12);
+        DxbcProgram prog;
+        char text[DXBC_UNSUPPORTED_TEXT_BYTES] = "";
+        W2A_EXPECT(dxbc_decode(blob, sizeof(blob), &prog) == 1);
+        W2A_EXPECT(dxbc_unsupported_text(&prog, text) == (i == 0));
+        W2A_EXPECT(i != 0 || strcmp(text, "[dxbc] shader uses unsupported opcode 45") == 0);
+    }
+}
+
 int main(void)
 {
+    check_unsupported_note();
     check_moved_numbers();
     check_integer_ops();
     check_control_flow();
