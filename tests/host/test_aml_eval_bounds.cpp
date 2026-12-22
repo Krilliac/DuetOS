@@ -370,7 +370,7 @@ void TestStoppedOperandIsNotASuccess()
     for (const Bytes& op : ops)
     {
         Reset();
-        Define("\\SPIN", AmlObjectKind::Method, While(While(kReadCounter)));
+        Define("\\SPIN", AmlObjectKind::Method, While(Bytes{0x5B, 0x22, 0x0B, 0xFF, 0xFF})); // over the Sleep limit
         Define("\\LAST", AmlObjectKind::Method, op);
         EXPECT_FALSE(AmlEvaluate("\\LAST", nullptr, 0, &g_out).has_value());
         Define("\\RETN", AmlObjectKind::Method, Bytes{0xA4} + op);

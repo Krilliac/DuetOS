@@ -637,19 +637,32 @@ struct Arena
     Arena();
     int Alloc() { return used < kAmlArenaCap ? int(used++) : -1; }
     bool Step();
+    bool Within(u32 level, u32 limit);
 };
 
 constexpr u8 kMaxCallDepth = 12;
 // ML-04: bound TermArg operand recursion (e.g. nested Add(Add(...))).
 // The operand path (binop -> ReadIntArg -> EvalTermArg) consumes no arena
 // and is otherwise limited only by table length, so a crafted DSDT/SSDT
-// can recurse ~300+ bytes/frame and overrun the 64 KiB kernel stack.
+// can recurse until it overruns the 128 KiB kernel stack (mm/kstack.h).
 constexpr u16 kMaxExprDepth = 64;
-constexpr u16 kMaxTermDepth = 32;
+// iasl nests every ElseIf and Case one block deeper. The limit leaves 32 to
+// each body of the longest call chain (the first method and kMaxCallDepth
+// calls). On a kernel stack Step() ends the recursion before that where it has
+// to. The 1 MiB boot stack has no guard page to measure against and holds both
+// limits: about 0.5 KiB per block, 7.5 KiB per operand.
+constexpr u16 kMaxTermDepth = 32u * (kMaxCallDepth + 1u);
 constexpr u8 kMaxRegionEvalDepth = 4u;
-// Real methods need a few thousand steps; a loop inside a loop, or methods
-// that call each other in a tree, would otherwise run for hours.
-constexpr u32 kMaxEvalSteps = 250'000u;
+// Passes of one While before it is taken for a runaway loop and left.
+constexpr u32 kMaxLoopPasses = 100'000u;
+// Room for one loop that uses all its passes at 20 steps each (a compare and
+// two sums take 11). A loop inside a loop, or methods that call each other in
+// a tree, would otherwise run for hours. The fuzz build lowers it.
+#if !defined(DUETOS_AML_MAX_EVAL_STEPS)
+constexpr u32 kMaxEvalSteps = 20u * kMaxLoopPasses;
+#else
+constexpr u32 kMaxEvalSteps = DUETOS_AML_MAX_EVAL_STEPS;
+#endif
 // Longest total Stall + Sleep: _PTS and _WAK of real machines stay far below.
 constexpr u64 kMaxEvalDelayNs = 10'000'000'000ULL;
 // One nested call costs up to 12 KiB of frames between two checks.
@@ -659,7 +672,8 @@ Arena::Arena() : delay_left_ns(kMaxEvalDelayNs) {}
 
 // Account for one statement or operand. False once the evaluation is over any
 // of its bounds; it then stays false, so that a caller which ignores a failed
-// operand cannot carry on.
+// operand cannot carry on. The entry points check `stopped` as well: nothing
+// may follow the ignored operand.
 bool Arena::Step()
 {
     if (stopped)
@@ -671,6 +685,17 @@ bool Arena::Step()
         return false;
     }
     return true;
+}
+
+// The same for a nesting level: false, and the evaluation is over, past `limit`.
+bool Arena::Within(u32 level, u32 limit)
+{
+    if (level <= limit)
+        return true;
+    if (!stopped)
+        KLOG_ONCE_WARN_V("acpi/aml-eval", "evaluation stopped: nested too deep, levels", level);
+    stopped = true;
+    return false;
 }
 
 struct EvalState
@@ -1016,13 +1041,16 @@ bool IsNameStart(u8 c)
     return c == '\\' || c == '^' || c == 0x2E || c == 0x2F || IsLeadNameChar(c);
 }
 
-// ML-04: RAII depth guard — bumps st.expr_depth on entry and restores it on
+// ML-04: RAII depth guard — bumps st.arena.expr_depth on entry and restores it on
 // every exit (EvalTermArg has ~40 return points). Over the cap -> bail false.
 struct ExprDepthGuard
 {
     EvalState& st;
     bool ok;
-    explicit ExprDepthGuard(EvalState& s) : st(s), ok(++s.arena.expr_depth <= kMaxExprDepth && s.arena.Step()) {}
+    explicit ExprDepthGuard(EvalState& s)
+        : st(s), ok(s.arena.Within(++s.arena.expr_depth, kMaxExprDepth) && s.arena.Step())
+    {
+    }
     ~ExprDepthGuard() { --st.arena.expr_depth; }
 };
 
@@ -1030,7 +1058,7 @@ struct TermDepthGuard
 {
     EvalState& st;
     bool ok;
-    explicit TermDepthGuard(EvalState& s) : st(s), ok(++s.arena.term_depth <= kMaxTermDepth) {}
+    explicit TermDepthGuard(EvalState& s) : st(s), ok(s.arena.Within(++s.arena.term_depth, kMaxTermDepth)) {}
     ~TermDepthGuard() { --st.arena.term_depth; }
 };
 
@@ -1634,7 +1662,7 @@ bool ExecTermList(const u8* p, u32 len, u32 begin, u32 end, EvalState& st)
             u32 guard = 0;
             for (;;)
             {
-                if (++guard > 100000)
+                if (++guard > kMaxLoopPasses)
                     break; // runaway-loop guard
                 u32 pp = body0;
                 u64 pred = 0;
@@ -1700,7 +1728,7 @@ bool ExecTermList(const u8* p, u32 len, u32 begin, u32 end, EvalState& st)
 bool InvokeMethod(const char* abs_path, const AmlNamespaceEntry* m, EvalState& st, const u8* caller, u32 caller_len,
                   u32& cpos, AmlValue& out)
 {
-    if (st.depth >= kMaxCallDepth)
+    if (!st.arena.Within(st.depth + 1u, kMaxCallDepth))
         return false;
     const u8* body = nullptr;
     u32 blen = 0;
@@ -1761,7 +1789,8 @@ bool EvalComputedRegionBoundsTopLevel(const u8* expr_bytes, u32 expr_len, const 
                                       u64* out_length)
 {
     Arena top_arena;
-    return EvalComputedRegionBoundsCore(expr_bytes, expr_len, scope, top_arena, 0u, out_base, out_length);
+    return EvalComputedRegionBoundsCore(expr_bytes, expr_len, scope, top_arena, 0u, out_base, out_length) &&
+           !top_arena.stopped;
 }
 
 // Reuses the caller's Arena when invoked from an active evaluation so nested
@@ -1791,7 +1820,7 @@ bool AmlEvaluateComputedRegionBounds(const u8* expr_bytes, u32 expr_len, const c
         return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
     Arena arena;
     EvalState st{arena, "\\", args, argc};
-    if (!ExecTermList(aml, len, 0, len, st))
+    if (!ExecTermList(aml, len, 0, len, st) || arena.stopped)
         return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
     *out = st.returned ? st.retval : AmlValue{};
     return {};
@@ -1828,7 +1857,7 @@ bool AmlEvaluateComputedRegionBounds(const u8* expr_bytes, u32 expr_len, const c
         for (u8 i = 0; i < margc && i < 7; ++i)
             ca[i] = (i < argc && args) ? args[i] : AmlValue{};
         EvalState st{arena, path, ca, margc};
-        if (!ExecTermList(body, blen, 0, blen, st))
+        if (!ExecTermList(body, blen, 0, blen, st) || arena.stopped)
             return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
         *out = st.returned ? st.retval : AmlValue{};
         return {};
@@ -1847,7 +1876,7 @@ bool AmlEvaluateComputedRegionBounds(const u8* expr_bytes, u32 expr_len, const c
             return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
         EvalState st{arena, path, args, u8(argc > 7 ? 7 : argc)};
         u32 sp = 0;
-        if (!EvalTermArg(data, dlen, sp, st, *out))
+        if (!EvalTermArg(data, dlen, sp, st, *out) || arena.stopped)
             return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
         return {};
     }
@@ -1889,7 +1918,7 @@ bool AmlEvaluatePackageInts(const char* path, u64* out, u32 cap, u32* count, con
         for (u8 i = 0; i < margc && i < 7; ++i)
             ca[i] = (i < argc && args) ? args[i] : AmlValue{};
         EvalState st{arena, path, ca, margc};
-        if (!ExecTermList(body, blen, 0, blen, st) || !st.returned)
+        if (!ExecTermList(body, blen, 0, blen, st) || !st.returned || arena.stopped)
             return false;
         r = st.retval;
     }
@@ -1901,7 +1930,7 @@ bool AmlEvaluatePackageInts(const char* path, u64* out, u32 cap, u32* count, con
             return false;
         EvalState st{arena, path, args, u8(argc > 7 ? 7 : argc)};
         u32 sp = 0;
-        if (!EvalTermArg(data, dlen, sp, st, r))
+        if (!EvalTermArg(data, dlen, sp, st, r) || arena.stopped)
             return false;
     }
     else
