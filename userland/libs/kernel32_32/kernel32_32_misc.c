@@ -8,7 +8,7 @@
  * for during startup.
  *
  * Why an honest failing export beats no export: an import the loader
- * cannot resolve is bound to a stub that SYS_EXITs the process on
+ * cannot resolve is bound to a stub that ends the process on
  * first call. A guest that calls LoadResource and gets NULL takes its
  * own documented error path; a guest that calls an unresolved
  * LoadResource dies. Every STUB below is therefore deliberate — it
@@ -26,6 +26,7 @@
 #elif defined(DUETOS_K32_32_HOST_TEST)
 /* Host test supplies duet_syscall*, SetLastError, VirtualAlloc/Free/Protect,
  * Duet32IsFileHandle, and Duet32FileIoLock/Unlock before including this TU. */
+#include "../common/duet32_process_exit.h"
 #include "kernel32_32_fmtmsg.h"
 #include "kernel32_32_paths.h"
 #else
@@ -1154,7 +1155,7 @@ __declspec(dllexport) void __stdcall FatalAppExitA(UINT uAction, const char* lpM
     (void)uAction;
     if (lpMessageText)
         OutputDebugStringA(lpMessageText);
-    (void)duet_syscall1(0 /* SYS_EXIT */, 1u);
+    duet32_process_exit(1u);
 }
 
 __declspec(dllexport) int __stdcall CompareFileTime(const DWORD* ft1, const DWORD* ft2)

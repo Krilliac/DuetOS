@@ -1498,7 +1498,8 @@ enum SyscallNumber : u64
 
     // Process / thread termination + introspection.
     //   SYS_PROCESS_TERMINATE — rdi = ProcessHandle (NtCurrentProcess
-    //                           = -1 → self-task-exit; foreign Win32
+    //                           = -1, 0xFFFFFFFF from PE32 → every
+    //                           thread of the caller; foreign Win32
     //                           proc handle → walk every Task whose
     //                           process == target and signal each
     //                           for termination; cap-gated on

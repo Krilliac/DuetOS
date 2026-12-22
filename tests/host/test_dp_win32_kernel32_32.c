@@ -13,6 +13,7 @@
 #include <stdlib.h>
 
 #define DUETOS_K32_32_HOST_TEST 1
+#define DUETOS_COMMON_DUET32_SYSCALL_H /* the test supplies duet_syscall* */
 
 typedef unsigned int DWORD;
 typedef unsigned int UINT;

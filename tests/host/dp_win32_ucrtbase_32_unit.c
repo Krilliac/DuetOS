@@ -1,5 +1,6 @@
 /* Companion TU isolating userland/libs/ucrtbase_32/ucrtbase_32.c for gm:s63:02. */
 #define DUETOS_UCRTBASE32_HOST_TEST 1
+#define DUETOS_COMMON_DUET32_SYSCALL_H /* the calls below stand in for it */
 
 extern int dp_u32_syscall(unsigned nr, unsigned long long a1, unsigned long long a2, unsigned long long a3,
                           unsigned long long a4);

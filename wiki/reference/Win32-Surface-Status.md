@@ -805,8 +805,12 @@ syscall routing shows up immediately.
   `_invalid_parameter_noinfo_noreturn`, `_purecall`, `__std_terminate`, the
   `/GS` failure exports, `msvcp_terminate`, an unhandled exception in ntdll,
   `NtContinue(NULL)` and `RpcRaiseException`. `ExitThread` / `_endthread` still
-  end one thread. PE32 `ExitProcess`, CRT exits and fatal paths still end only
-  the calling thread.
+  end one thread. PE32 is the same (`common/duet32_process_exit.h`):
+  `ExitProcess`, `TerminateProcess` and `NtTerminateProcess` on self, the
+  msvcrt and ucrtbase exits, the fatal paths and the unresolved-import stub.
+  PE32 `TerminateProcess` on another process passes its handle on, and no
+  longer ends the caller. `NtTerminateProcess(NULL)` is
+  `STATUS_INVALID_HANDLE` (`// GAP:` in `ntdll_32.c`).
 - IPC: anonymous pipes (`CreatePipe`) + named pipes
   (`CreateNamedPipeA/W`, `CreateFileA/W` against `\\.\pipe\NAME`,
   `ConnectNamedPipe`, `DisconnectNamedPipe`, `WaitNamedPipeA/W`)

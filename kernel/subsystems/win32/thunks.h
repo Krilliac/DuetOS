@@ -167,7 +167,7 @@ inline constexpr u64 kWin32ThreadExitTrampVa = kWin32ThunksVa + 0x8A6ULL;
 inline constexpr u64 kWin32Thunks32Va = 0x60100000ULL;
 
 // Offset of the "unresolved-import" stub within the 32-bit page.
-// Single shared stub: SYS_EXIT(0xDEAD_0042) so any PE32 call to an
+// Single shared stub: SYS_PROCESS_TERMINATE(self, 0xDEAD_0042) so any PE32 call to an
 // unresolved import terminates the process cleanly with a readable
 // signature in the [proc] destroy / exit-rc log line. Stack
 // corruption from stdcall callee-pop mismatch is bounded because
@@ -185,12 +185,11 @@ void Win32ThunksPopulate(u8* dst);
 /// Populate the 32-bit Win32 thunks page. One stub today: the
 /// unresolved-import handler at offset kWin32Thunks32UnresolvedOffset.
 /// The byte sequence is:
-///   B8 42 00 AD DE   mov eax, 0xDEAD0042
-///   BB 42 00 AD DE   mov ebx, 0xDEAD0042  (SYS_EXIT arg1)
-///   CD 80            int 0x80               (SYS_EXIT)
-///   F4               hlt                    (unreachable / panic
-///                                            if SYS_EXIT ever
-///                                            returns)
+///   B8 91 00 00 00   mov eax, 145         (SYS_PROCESS_TERMINATE)
+///   BB FF FF FF FF   mov ebx, -1          (GetCurrentProcess())
+///   B9 42 00 AD DE   mov ecx, 0xDEAD0042  (exit code)
+///   CD 80            int 0x80             (every thread ends)
+///   F4               hlt                  (unreachable)
 /// Caller supplies a kPageSize buffer; the page must subsequently
 /// be mapped R-X at kWin32Thunks32Va in the PE32 process's AS.
 void Win32Thunks32Populate(u8* dst);

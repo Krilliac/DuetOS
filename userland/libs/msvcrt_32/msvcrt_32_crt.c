@@ -329,7 +329,7 @@ __declspec(dllexport) int _XcptFilter(unsigned long xcptnum, void* pxcptinfoptrs
  * alternatives require unwinding state we do not have.
  *
  * This export exists because an import the loader cannot bind is
- * wired to a stub that SYS_EXITs on first call, and MSVC emits the
+ * wired to a stub that ends the program on first call, and MSVC emits the
  * IAT slot for _except_handler4_common in the image's static data
  * whether or not an exception is ever raised. Resolving it to a
  * defined no-handler is the difference between "runs" and "dies at

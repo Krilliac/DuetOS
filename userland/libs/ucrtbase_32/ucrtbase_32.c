@@ -15,6 +15,7 @@
 #ifndef DUETOS_UCRTBASE32_HOST_TEST
 #include "../common/duet32_syscall.h"
 #endif
+#include "../common/duet32_process_exit.h"
 #include "../common/duet_checked_mul.h"
 #include "../common/duet_math_ieee754.h"
 #include "../common/crt_strftime.h"
@@ -927,9 +928,7 @@ __declspec(dllexport) void* _set_invalid_parameter_handler(void* fn)
 __declspec(dllexport) void _invalid_parameter_noinfo(void) {}
 __declspec(dllexport) void _invalid_parameter_noinfo_noreturn(void)
 {
-    duet_syscall1(0 /* SYS_EXIT */, 3u);
-    __asm__ volatile("ud2" ::: "memory");
-    __builtin_unreachable();
+    duet32_process_exit(3u);
 }
 __declspec(dllexport) int _controlfp_s(unsigned* cur, unsigned newv, unsigned mask)
 {
@@ -1250,9 +1249,7 @@ __declspec(dllexport) void _c_exit(void) {}
 
 __declspec(dllexport) void _exit(int code)
 {
-    duet_syscall1(0 /* SYS_EXIT */, (unsigned)code);
-    __asm__ volatile("ud2" ::: "memory");
-    __builtin_unreachable();
+    duet32_process_exit((unsigned)code);
 }
 
 __declspec(dllexport) void exit(int code)

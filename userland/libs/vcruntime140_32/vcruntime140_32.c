@@ -6,6 +6,7 @@
  * handlers, and C++ exception / RTTI runtime helpers.
  */
 
+#include "../common/duet32_process_exit.h"
 #include "../common/duet32_syscall.h"
 #include "../common/duet_cxx_frame32.h"
 #include "../common/duet_cxx_throw32.h"
@@ -215,16 +216,12 @@ __declspec(dllexport) __attribute__((noreturn)) void __std_terminate(void)
 
 __declspec(dllexport) int _purecall(void)
 {
-    duet_syscall1(0 /* SYS_EXIT */, 3u);
-    __asm__ volatile("ud2" ::: "memory");
-    __builtin_unreachable();
+    duet32_process_exit(3u);
 }
 
 __declspec(dllexport) void __report_gsfailure(void)
 {
-    duet_syscall1(0 /* SYS_EXIT */, 0xC0000409u);
-    __asm__ volatile("ud2" ::: "memory");
-    __builtin_unreachable();
+    duet32_process_exit(0xC0000409u);
 }
 
 struct __std_exception_data32

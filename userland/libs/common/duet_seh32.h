@@ -59,6 +59,7 @@ typedef long long duet32_intptr;
 #endif
 
 #if defined(__i386__) && !defined(DUETOS_HOST_TEST)
+#include "duet32_process_exit.h"
 #include "duet32_syscall.h"
 #define DUET32_TARGET_I386 1
 #define DUET32_FASTCALL __attribute__((fastcall))
@@ -413,16 +414,12 @@ typedef long long duet32_intptr;
 
     static inline __attribute__((noreturn)) void duet_seh32_fastfail(duet32_u32 code)
     {
-        duet_syscall1(0 /* SYS_EXIT */, code);
-        __asm__ volatile("ud2" ::: "memory");
-        __builtin_unreachable();
+        duet32_process_exit(code);
     }
 
     static inline __attribute__((noreturn)) void duet_seh32_terminate(duet32_u32 code)
     {
-        duet_syscall1(0 /* SYS_EXIT */, code);
-        __asm__ volatile("ud2" ::: "memory");
-        __builtin_unreachable();
+        duet32_process_exit(code);
     }
 
 /*

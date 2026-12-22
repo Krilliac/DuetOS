@@ -1180,7 +1180,7 @@ list(APPEND DUETOS_KERNEL_SHARED_SOURCES "${DUETOS_BITMAP_SMOKE_HEADER}")
 # validate the 32-bit Win32 thunks page. The import (user32!
 # SetWindowsHookExA) is NOT in our v0 user32_32 stubs, so the
 # ResolveImports catch-all routes the IAT slot to
-# kWin32Thunks32UnresolvedVa. The stub does SYS_EXIT(0xDEAD0042)
+# kWin32Thunks32UnresolvedVa. The stub ends the process with 0xDEAD0042
 # and the process destroys cleanly.
 set(DUETOS_PE32_MISS_SRC "${CMAKE_SOURCE_DIR}/userland/apps/pe32_miss/pe32_miss.c")
 set(DUETOS_PE32_MISS_EXE "${CMAKE_CURRENT_BINARY_DIR}/pe32_miss.exe")
@@ -1565,6 +1565,7 @@ duetos_embed_blob(generated_kernel32_32_dll.h
         "${CMAKE_SOURCE_DIR}/userland/libs/kernel32_32/kernel32_32.def"
         "${CMAKE_SOURCE_DIR}/userland/libs/kernel32/kernel32_wpath.h"
         "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_handle_bands.h"
+        "${CMAKE_SOURCE_DIR}/userland/libs/common/duet32_process_exit.h"
         "${CMAKE_SOURCE_DIR}/userland/libs/common/duet32_syscall.h"
         "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_seh32.h"
         "${CMAKE_SOURCE_DIR}/userland/libs/user32_32/user32_32_mui_paths.h"
@@ -1581,6 +1582,8 @@ duetos_embed_blob(generated_msvcrt_32_dll.h
     EXTRA_DEPS
         ${_msvcrt_32_srcs}
         "${CMAKE_SOURCE_DIR}/userland/libs/msvcrt_32/msvcrt_32.def"
+        "${CMAKE_SOURCE_DIR}/userland/libs/common/duet32_process_exit.h"
+        "${CMAKE_SOURCE_DIR}/userland/libs/common/duet32_syscall.h"
         "${CMAKE_SOURCE_DIR}/userland/libs/common/crt_strftime.h"
         "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_strtod.h"
         "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_seh32.h"
@@ -1675,6 +1678,7 @@ macro(duetos_embed_32bit_stub_dll name base_va symbol)
         COMMAND "${CMAKE_SOURCE_DIR}/tools/build/build-stub-32-dll.sh"
                 "${CMAKE_SOURCE_DIR}" "${_hdr}" "${name}" "${base_va}" "${symbol}"
         DEPENDS ${_srcs} "${_def}" ${_extra_32_deps}
+                "${CMAKE_SOURCE_DIR}/userland/libs/common/duet32_process_exit.h"
                 "${CMAKE_SOURCE_DIR}/userland/libs/common/duet32_syscall.h"
                 "${CMAKE_SOURCE_DIR}/userland/libs/common/duet32_random.h"
                 "${CMAKE_SOURCE_DIR}/tools/build/build-stub-32-dll.sh"
