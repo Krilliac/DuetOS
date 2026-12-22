@@ -33,6 +33,8 @@ struct alignas(kIdleWakeLineBytes) IdleCpu
     u64 entries[kIdleStateCount];
     u64 store_wakes; // consumed here
     u64 stores_sent; // sent from here, to any CPU
+    u64 stranded;    // waits skipped because a task was queued here
+    bool asked_for_pass;
 };
 
 constinit IdleCpu g_idle_cpus[acpi::kMaxCpus] = {};
@@ -41,31 +43,33 @@ constinit bool g_force_c1 = false;
 // Self-test only: the CPUs (bit per id) that poll the wake line because they
 // cannot MWAIT on it (any guest), so the store path runs under QEMU too.
 constinit u32 g_poll_cpus = 0;
-// Polls that ran out with a task queued here. See PollLine.
-constinit u64 g_poll_stranded = 0;
 
 // Bounded: polling runs with IF=0 and cannot see a pending interrupt.
 constexpr u32 kPollSpins = 2000;
 
-// IF=0, line published. The scheduler can switch from a running task to idle
-// and leave that task queued with nobody to wake it: a reschedule interrupt
-// that arrives when its task already runs finds only the idle task to pick.
-// The next tick repairs that. Here it would only blur the test, so a poll that
-// runs out with a task queued asks for a pass itself, and is counted.
-void PollLine(const IdleCpu& me, cpu::PerCpu* self)
+void PollLine(const IdleCpu& me, const cpu::PerCpu* self)
 {
-    const bool queued = __atomic_load_n(&self->runq_normal_len, __ATOMIC_ACQUIRE) != 0u;
     for (u32 i = 0; i < kPollSpins; ++i)
     {
         if (!IdleLineStillWaiting(&me.line) || self->need_resched)
             return;
         asm volatile("pause" : : : "memory");
     }
-    if (queued)
-    {
-        __atomic_fetch_add(&g_poll_stranded, 1, __ATOMIC_RELAXED);
-        self->need_resched = true;
-    }
+}
+
+// IF=0. The scheduler can switch from a running task to idle and leave that
+// task queued with nobody to wake it: a reschedule interrupt that arrives when
+// its task already runs finds only the idle task to pick. Waiting now would
+// park the task until the next tick, so ask for a pass first. Only once per
+// wait: a task the pass may not pick (RT budget used up) must not make us spin.
+bool AskForPassInsteadOfWaiting(IdleCpu& me, cpu::PerCpu* self)
+{
+    me.asked_for_pass = !me.asked_for_pass && __atomic_load_n(&self->runq_normal_len, __ATOMIC_ACQUIRE) != 0u;
+    if (!me.asked_for_pass)
+        return false;
+    __atomic_fetch_add(&me.stranded, 1, __ATOMIC_RELAXED);
+    self->need_resched = true;
+    return true;
 }
 
 void Monitor(const u32* line)
@@ -193,13 +197,12 @@ void IdleEnter()
     // to a CPU that is no longer looking.
     arch::Cli();
     IdleLinePublish(&me.line);
-    if (poll)
+    if (!AskForPassInsteadOfWaiting(me, self))
     {
-        PollLine(me, self);
-    }
-    else
-    {
-        WaitOnLine(me, self);
+        if (poll)
+            PollLine(me, self);
+        else
+            WaitOnLine(me, self);
     }
     if (IdleLineRetire(&me.line))
     {
@@ -351,6 +354,7 @@ void IdleWakeSelfTest()
     const bool pinned = a.created && b.created && SchedSetAffinityByTid(a.tid, 0) == AffinityResult::Success &&
                         SchedSetAffinityByTid(b.tid, peer) == AffinityResult::Success;
     const u64 wakes_before = SumOverCpus(&IdleCpu::store_wakes);
+    const u64 stranded_before = SumOverCpus(&IdleCpu::stranded);
     const u64 begin = arch::TimerTicks();
     if (pinned)
     {
@@ -378,7 +382,7 @@ void IdleWakeSelfTest()
         arch::SerialWriteHex(wakes);
         arch::SerialWrite(consumed ? " lost=no" : " lost=YES");
         arch::SerialWrite(" stranded=");
-        arch::SerialWriteHex(g_poll_stranded);
+        arch::SerialWriteHex(SumOverCpus(&IdleCpu::stranded) - stranded_before);
         arch::SerialWrite(" slow=");
         arch::SerialWriteHex(pp.slow_rounds);
         arch::SerialWrite(" ticks=");
