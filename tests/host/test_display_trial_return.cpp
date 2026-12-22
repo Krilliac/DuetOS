@@ -601,7 +601,27 @@ void MenuOpen(const MenuItem* items, u32 count, u32, u32, u32 context)
 #include "dtr_menu_is_open.inc"
 
 #include "dtr_layout_hold_active.inc"
+// Stops a DesktopLayoutHoldDrop right after it cleared the flag, as when its
+// task is preempted there, or slower than a save on another CPU.
+bool g_preempt_drop = false;
+struct Preempted
+{
+};
+template <typename T> T HoldDropStep(T value)
+{
+    if (g_preempt_drop && g_layout_hold_active == 0)
+    {
+        throw Preempted{};
+    }
+    return value;
+}
+#define __atomic_exchange_n(p, v, o) HoldDropStep(__atomic_exchange_n(p, v, o))
+#define __atomic_fetch_add(p, v, o) HoldDropStep(__atomic_fetch_add(p, v, o))
+#define __atomic_store_n(p, v, o) (__atomic_store_n(p, v, o), (void)HoldDropStep(0))
 #include "dtr_layout_hold_drop.inc"
+#undef __atomic_exchange_n
+#undef __atomic_fetch_add
+#undef __atomic_store_n
 #include "dtr_layout_hold_epoch.inc"
 #include "dtr_layout_hold_bounds.inc"
 namespace
@@ -1408,6 +1428,46 @@ void TestASaveAcrossTheEndOfATrialIsNotMixed()
                                             "win.1.x=524\nwin.1.y=300\nwin.1.w=500\nwin.1.h=300\n");
 }
 
+// The same, with the save on another CPU so fast that it is over before the
+// task that ends the trial gets past clearing the flag. (r3-3: the epoch moved
+// only after that, so the save saw no change and wrote window 0 from before
+// the trial beside window 1 from during it.)
+void TestASaveInsideTheEndOfATrialIsNotMixed()
+{
+    ResetAll();
+    PutWindow(0, 700, 100, 500, 300);
+    PutWindow(1, 760, 300, 500, 300);
+    ApplyMode(kMode1024);
+    video::g_before_bounds_of_window_1 = []
+    {
+        video::g_preempt_drop = true;
+        try
+        {
+            video::DesktopLayoutHoldDrop();
+        }
+        catch (const video::Preempted&)
+        {
+        }
+        video::g_preempt_drop = false;
+    };
+    core::SessionRestoreSave();
+    EXPECT_TRUE(video::g_before_bounds_of_window_1 == nullptr);
+    EXPECT_FALSE(video::DesktopLayoutHoldActive());
+    EXPECT_EQ(g_session_writes, 0u); // nothing mixed, and no layout guessed
+
+    // The task goes on; the next save writes the layout that is there.
+    video::g_layout_hold_epoch += video::g_layout_hold_epoch & 1u;
+    core::SessionRestoreSave();
+    EXPECT_EQ(g_session_writes, 1u);
+    EXPECT_STREQ(g_session_written.c_str(), "theme=duet\nwin.0.x=524\nwin.0.y=100\nwin.0.w=500\nwin.0.h=300\n"
+                                            "win.1.x=524\nwin.1.y=300\nwin.1.w=500\nwin.1.h=300\n");
+
+    // Ending no trial changes nothing for a save that is under way.
+    const u32 epoch = video::DesktopLayoutHoldEpoch();
+    video::DesktopLayoutHoldDrop();
+    EXPECT_EQ(video::DesktopLayoutHoldEpoch(), epoch);
+}
+
 // ux-11: Safe Mode refuses every disk write, and the autosave tries once a
 // second: 55 "SESSION.CFG replacement rejected" warnings in a minute of log.
 // A save that keeps failing the same way says so once.
@@ -1923,6 +1983,7 @@ int main()
     TestAutosaveDoesNotRecordTheTrialLayout();
     TestASaveDuringATrialKeepsTheSettings();
     TestASaveAcrossTheEndOfATrialIsNotMixed();
+    TestASaveInsideTheEndOfATrialIsNotMixed();
     TestARefusedSaveIsSaidOnce();
     TestDoubleClickDoesNotKeep();
     TestReturnDoesNotWaitForTheDiskTicker();
