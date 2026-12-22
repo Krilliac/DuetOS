@@ -1399,6 +1399,70 @@ void TestOle32DocfileModes()
     EXPECT_EQ(g_mock_vfs.size(), files_before);
 }
 
+// Objects opened on an element stay callable after it is destroyed, and fail.
+void TestOle32DestroyedElementsAreReverted()
+{
+    using namespace host_ole32;
+    const uint32_t kReverted = 0x80030102u;
+    void* lkb_raw = nullptr;
+    EXPECT_EQ(CreateILockBytesOnHGlobal(nullptr, 1, &lkb_raw), S_OK);
+    void* raw = nullptr;
+    EXPECT_EQ(StgCreateDocfileOnILockBytes(lkb_raw, 0x1012u, 0u, &raw), S_OK);
+    auto* root = static_cast<OleStorageObj*>(raw);
+    auto a = ToUtf16("A");
+    auto s = ToUtf16("S");
+    auto d = ToUtf16("Deep");
+    void* sub_raw = nullptr;
+    EXPECT_EQ(root->lpVtbl->CreateStorage(root, a.data(), 0x12u, 0, 0, &sub_raw), S_OK);
+    auto* sub = static_cast<OleStorageObj*>(sub_raw);
+    void* stm_raw = nullptr;
+    EXPECT_EQ(sub->lpVtbl->CreateStream(sub, s.data(), 0x12u, 0, 0, &stm_raw), S_OK);
+    auto* stm = static_cast<OleStreamObj*>(stm_raw);
+    void* deep_raw = nullptr;
+    EXPECT_EQ(sub->lpVtbl->CreateStorage(sub, d.data(), 0x12u, 0, 0, &deep_raw), S_OK);
+    auto* deep = static_cast<OleStorageObj*>(deep_raw);
+    void* enum_raw = nullptr;
+    EXPECT_EQ(sub->lpVtbl->EnumElements(sub, 0, nullptr, 0, &enum_raw), S_OK);
+    auto* en = static_cast<OleEnumStatStgObj*>(enum_raw);
+
+    EXPECT_EQ(root->lpVtbl->DestroyElement(root, a.data()), S_OK);
+
+    DuetStatStg st = {};
+    void* out = nullptr;
+    ULONG n = 0;
+    char byte = 0;
+    EXPECT_EQ(sub->lpVtbl->Stat(sub, &st, 1u), kReverted);
+    EXPECT_EQ(sub->lpVtbl->CreateStream(sub, d.data(), 0x12u, 0, 0, &out), kReverted);
+    EXPECT_EQ(sub->lpVtbl->OpenStream(sub, s.data(), nullptr, 0x12u, 0, &out), kReverted);
+    EXPECT_EQ(sub->lpVtbl->Commit(sub, 0u), kReverted);
+    EXPECT_EQ(deep->lpVtbl->Stat(deep, &st, 1u), kReverted);
+    EXPECT_EQ(deep->lpVtbl->DestroyElement(deep, d.data()), kReverted);
+    EXPECT_EQ(stm->lpVtbl->Write(stm, "x", 1u, &n), kReverted);
+    EXPECT_EQ(stm->lpVtbl->Read(stm, &byte, 1u, &n), kReverted);
+    EXPECT_EQ(stm->lpVtbl->Stat(stm, &st, 1u), kReverted);
+    EXPECT_EQ(stm->lpVtbl->Clone(stm, &out), kReverted);
+    EXPECT_EQ(en->lpVtbl->Next(en, 1u, &st, &n), kReverted);
+
+    deep->lpVtbl->Release(deep);
+    en->lpVtbl->Release(en);
+    stm->lpVtbl->Release(stm);
+    sub->lpVtbl->Release(sub);
+    root->lpVtbl->Release(root);
+
+    // Revert of a transacted root does the same to what it discards.
+    raw = nullptr;
+    EXPECT_EQ(StgOpenStorageOnILockBytes(lkb_raw, nullptr, 0x10012u, nullptr, 0, &raw), S_OK);
+    root = static_cast<OleStorageObj*>(raw);
+    stm_raw = nullptr;
+    EXPECT_EQ(root->lpVtbl->CreateStream(root, s.data(), 0x12u, 0, 0, &stm_raw), S_OK);
+    stm = static_cast<OleStreamObj*>(stm_raw);
+    EXPECT_EQ(root->lpVtbl->Revert(root), S_OK);
+    EXPECT_EQ(stm->lpVtbl->Write(stm, "x", 1u, &n), kReverted);
+    stm->lpVtbl->Release(stm);
+    root->lpVtbl->Release(root);
+    static_cast<OleLockBytesObj*>(lkb_raw)->lpVtbl->Release(static_cast<OleLockBytesObj*>(lkb_raw));
+}
+
 // ============================================================================
 // 4. iphlpapi: MIB tables + Longest-Prefix-Match GetBestRoute
 // ============================================================================
@@ -1566,6 +1630,7 @@ int main()
     TestOle32MallocCfbAndMonikers();
     TestOle32HGlobalContentIsNotAHeader();
     TestOle32DocfileModes();
+    TestOle32DestroyedElementsAreReverted();
     TestIphlpapiMibAndRoutes();
     return finish_main("test_win32_advapi_rpc_ole_wave16");
 }
