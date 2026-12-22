@@ -385,7 +385,7 @@ struct Runtime
 
 // Per-device state allocated at Address Device time. Sized to cover
 // root ports plus depth-1..2 hub-cascaded downstream devices.
-inline constexpr u32 kMaxDevicesTotal = 48;
+inline constexpr u32 kMaxDevicesTotal = kMaxDeviceTokens;
 
 // Where a gamepad's rumble / output reports go. Filled at bring-up and
 // handed to drivers/input as the opaque sink context.

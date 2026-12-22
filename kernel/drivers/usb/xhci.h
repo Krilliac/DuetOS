@@ -394,6 +394,9 @@ u64 XhciDeviceToken(u8 slot_id);
 /// Lock-free snapshot of the device table; task context.
 bool XhciDeviceDetachPending(u64 token);
 
+/// Room for the token of every device the driver can hold.
+inline constexpr u32 kMaxDeviceTokens = 48;
+
 /// Enumerate every live (in-use, not gone) device's globally unique token
 /// across all xHCI controllers (distinguishes identical slot IDs on different
 /// controllers). Returns count written.

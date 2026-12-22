@@ -2246,8 +2246,8 @@ bool ProbeLocked(u64 only_token)
     }
     else if (only_token == 0)
     {
-        u64 tokens[16];
-        const u32 cnt = xhci::XhciEnumerateDeviceTokens(tokens, 16);
+        u64 tokens[xhci::kMaxDeviceTokens];
+        const u32 cnt = xhci::XhciEnumerateDeviceTokens(tokens, xhci::kMaxDeviceTokens);
         for (u32 i = 0; i < cnt && !ok; ++i)
         {
             if (tokens[i] != 0 && BringUp(tokens[i]))

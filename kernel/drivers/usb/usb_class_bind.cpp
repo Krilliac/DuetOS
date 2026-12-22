@@ -22,7 +22,7 @@ namespace duetos::drivers::usb
 namespace
 {
 
-constexpr u32 kMaxDevices = 16;
+constexpr u32 kMaxPending = 16; // devices a class driver can run, not all devices
 // Ticks (100 Hz).
 constexpr u64 kBootPollTicks = 50;
 constexpr u64 kRetryTicks = 100; // doubles per failure
@@ -38,7 +38,7 @@ struct Pending
 };
 
 // Touched only by the bind task.
-constinit Pending g_pending[kMaxDevices] = {};
+constinit Pending g_pending[kMaxPending] = {};
 
 constinit sched::WaitQueue g_wait{};
 constinit u64 g_arrivals = 0; // bumped before each wake
@@ -130,8 +130,8 @@ void Attempt(Pending& p, UsbClassDriver driver, u64 now)
 // nothing is waiting.
 u64 Scan(u64 now)
 {
-    u64 tokens[kMaxDevices];
-    const u32 count = xhci::XhciEnumerateDeviceTokens(tokens, kMaxDevices);
+    u64 tokens[xhci::kMaxDeviceTokens];
+    const u32 count = xhci::XhciEnumerateDeviceTokens(tokens, xhci::kMaxDeviceTokens);
     for (Pending& p : g_pending)
     {
         bool live = false;

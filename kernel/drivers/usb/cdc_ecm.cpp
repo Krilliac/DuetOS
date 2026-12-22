@@ -943,8 +943,8 @@ bool ProbeLocked(u64 only_token)
     // Fall back to "walk every live device token, try-parse each". Covers the
     // composite-device case where the device reports class 0x00 or
     // 0xEF (Misc + IAD) and CDC-ECM lives at an interface.
-    u64 tokens[16] = {only_token};
-    const u32 n = only_token != 0 ? 1u : xhci::XhciEnumerateDeviceTokens(tokens, 16);
+    u64 tokens[xhci::kMaxDeviceTokens] = {only_token};
+    const u32 n = only_token != 0 ? 1u : xhci::XhciEnumerateDeviceTokens(tokens, xhci::kMaxDeviceTokens);
     for (u32 i = 0; i < n; ++i)
     {
         if (tokens[i] == 0)

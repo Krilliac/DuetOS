@@ -1038,8 +1038,8 @@ bool ProbeLocked(u64 only_token)
 
     // The xHCI event-ring consumer routes completions by TRB, so the
     // control / bulk transfers below need no pause of the poll task.
-    u64 tokens[16] = {only_token};
-    const u32 n = only_token != 0 ? 1u : xhci::XhciEnumerateDeviceTokens(tokens, 16);
+    u64 tokens[xhci::kMaxDeviceTokens] = {only_token};
+    const u32 n = only_token != 0 ? 1u : xhci::XhciEnumerateDeviceTokens(tokens, xhci::kMaxDeviceTokens);
     for (u32 i = 0; i < n; ++i)
     {
         if (tokens[i] == 0)
