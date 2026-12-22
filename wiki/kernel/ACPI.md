@@ -42,8 +42,11 @@ ACPI on DuetOS is two things:
    lookup it makes: 64 nested operands, 12 nested calls, 416 nested blocks (32
    for each method of the longest call chain; every `ElseIf` and `Case` is one),
    2 million steps (one loop of 100000 passes, 20 steps each), 10 s of `Stall` +
-   `Sleep`, and 24 KiB kept free above the stack guard page. Past a bound it
-   fails with `Unsupported` and logs one WARN. Fuzzed by
+   `Sleep`, and, on kernel (kstack) stacks, 24 KiB kept free above the guard
+   page. On such a stack that margin, not the limit of 12, ends a chain of
+   nested calls: 128 KiB hold about 8. The 1 MiB boot stack is not measured, it
+   fits all the limits. Past a bound the evaluation fails with `Unsupported`,
+   stores and notifies nothing more, and logs one WARN. Fuzzed by
    `tests/fuzz/fuzz_aml.cpp` (`fuzz_aml_eval`), pinned by `aml_eval_bounds`.
 
 Full ACPICA parity (CreateField/CreateByteField, real Mutex object

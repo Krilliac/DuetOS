@@ -100,6 +100,8 @@ void Reset()
     g_objects.clear();
     g_counter_reads = 0;
     g_counter_writes = 0;
+    g_acpi_notify_ring = AcpiNotifyRing{};
+    AmlResetHostNameOverlay();
 }
 } // namespace
 
@@ -444,6 +446,11 @@ void TestStoppedOperandHasNoEffect()
     EXPECT_EQ(g_acpi_notify_ring.enqueued, 1u);
     EXPECT_TRUE(AmlEvaluate("\\KEEP", nullptr, 0, &g_out).has_value());
     EXPECT_EQ(g_out.integer, 0u);
+
+    // The value a Name was given lasts until the overlay is reset.
+    AmlResetHostNameOverlay();
+    EXPECT_TRUE(AmlEvaluate("\\KEEP", nullptr, 0, &g_out).has_value());
+    EXPECT_EQ(g_out.integer, 7u);
 }
 
 // A method that is cut off anywhere is read up to its last byte, no further:

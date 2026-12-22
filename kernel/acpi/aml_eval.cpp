@@ -649,8 +649,8 @@ constexpr u16 kMaxExprDepth = 64;
 // iasl nests every ElseIf and Case one block deeper. The limit leaves 32 to
 // each body of the longest call chain (the first method and kMaxCallDepth
 // calls). On a kernel stack Step() ends the recursion before that where it has
-// to. The 1 MiB boot stack has no guard page to measure against and holds both
-// limits: about 0.5 KiB per block, 7.5 KiB per operand.
+// to. It cannot measure the boot stack, whose 1 MiB therefore has to hold both
+// limits, and does: about 0.5 KiB per block, 7.5 KiB per operand.
 constexpr u16 kMaxTermDepth = 32u * (kMaxCallDepth + 1u);
 constexpr u8 kMaxRegionEvalDepth = 4u;
 // Passes of one While before it is taken for a runaway loop and left.
@@ -665,15 +665,16 @@ constexpr u32 kMaxEvalSteps = DUETOS_AML_MAX_EVAL_STEPS;
 #endif
 // Longest total Stall + Sleep: _PTS and _WAK of real machines stay far below.
 constexpr u64 kMaxEvalDelayNs = 10'000'000'000ULL;
-// One nested call costs up to 12 KiB of frames between two checks.
+// The longest way from one check to the next takes 12.4 KiB of frames: a field
+// access that evaluates the bounds of a computed OperationRegion.
 constexpr u64 kEvalStackMargin = 24u * 1024u;
 
 Arena::Arena() : delay_left_ns(kMaxEvalDelayNs) {}
 
 // Account for one statement or operand. False once the evaluation is over any
 // of its bounds; it then stays false, so that a caller which ignores a failed
-// operand cannot carry on. The entry points check `stopped` as well: nothing
-// may follow the ignored operand.
+// operand gets no further than its own opcode. What such an opcode can still do
+// checks `stopped` itself: StoreToTarget, Notify and the entry points' result.
 bool Arena::Step()
 {
     if (stopped)
@@ -921,6 +922,8 @@ bool ReadTarget(const u8* p, u32 len, u32& pos, EvalState& st, Target& tgt)
 
 void StoreToTarget(const Target& tgt, const AmlValue& v, EvalState& st)
 {
+    if (st.arena.stopped)
+        return; // `v` may come from an operand that was never evaluated
     switch (tgt.kind)
     {
     case Target::Kind::Local:
@@ -1473,7 +1476,7 @@ bool EvalTermArg(const u8* p, u32 len, u32& pos, EvalState& st, AmlValue& out)
             NameRef nr;
             u32 c = 0;
             bool exists = false;
-            if (IsNameStart(p[pos]) && ReadNameRef(p + pos, len - pos, &nr, &c))
+            if (pos < len && IsNameStart(p[pos]) && ReadNameRef(p + pos, len - pos, &nr, &c))
             {
                 pos += c;
                 char abs[64];
@@ -1711,7 +1714,7 @@ bool ExecTermList(const u8* p, u32 len, u32 begin, u32 end, EvalState& st)
                 return false;
             // Bounded, lock-free enqueue; delivery happens later in process
             // context (AcpiNotifyDrain), never re-entering the caller's locks.
-            if (have_target)
+            if (have_target && !st.arena.stopped)
                 (void)AcpiNotifyEnqueue(target, static_cast<u32>(value & 0xFFFFFFFFu));
             continue;
         }
@@ -2095,6 +2098,14 @@ void AmlSetHostForbiddenMmioHook(AmlHostForbiddenMmioFn fn, void* ctx)
 void AmlResetHostMmioCache()
 {
     g_aml_mmio_cache.Reset();
+}
+
+void AmlResetHostNameOverlay()
+{
+    NameOverlayGuard g;
+    for (NameOverlaySlot& slot : g_name_overlay)
+        slot = NameOverlaySlot{};
+    g_name_overlay_dropped = 0u;
 }
 
 AmlHostMmioCacheStats AmlGetHostMmioCacheStats()

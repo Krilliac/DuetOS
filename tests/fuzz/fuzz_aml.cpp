@@ -28,12 +28,16 @@
 
 #include "acpi/aml.h"
 #ifdef DUETOS_FUZZ_AML_EVAL
+#include "acpi/acpi_notify.h"
 #include "acpi/aml_eval.h"
 #include "mm/page.h"
 #endif
 
 #include <cstddef>
 #include <cstdint>
+#ifdef DUETOS_FUZZ_AML_EVAL
+#include <cstring>
+#endif
 
 // The panic=abort Rust staticlib references the unwinder personality
 // routine; it is never called under panic=abort, but the symbol must
@@ -150,6 +154,16 @@ void EvaluateSome(duetos::u32 entries, duetos::u32 window)
         (void)AmlEvaluatePackageInts(e->path, ints, 8, &count);
     }
 }
+
+// What the interpreter keeps between two evaluations, back to its state at
+// boot: a finding has to replay from its own input alone.
+void ForgetEvaluations()
+{
+    duetos::acpi::AmlResetHostNameOverlay();
+    duetos::acpi::AmlResetHostMmioCache();
+    duetos::acpi::g_acpi_notify_ring = duetos::acpi::AcpiNotifyRing{};
+    std::memset(g_mmio, 0, sizeof(g_mmio));
+}
 } // namespace
 #endif
 
@@ -198,6 +212,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
     }
 #ifdef DUETOS_FUZZ_AML_EVAL
     EvaluateSome(n, data[9]); // the header checksum, which nothing here reads
+    ForgetEvaluations();
 #endif
     (void)AmlRegionCount();
     (void)AmlFieldCount();

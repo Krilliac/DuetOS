@@ -176,6 +176,9 @@ def main() -> None:
     late[9] = 1
     seeds["late_method.bin"] = bytes(late)
 
+    # The table ends inside CondRefOf: the method body is the last thing in it.
+    seeds["condref_end.bin"] = build(method("LAST", 0, b"\x5b\x12"))
+
     for name, data in seeds.items():
         open(os.path.join(out, name), "wb").write(data)
     print(f"seeded {out}: {len(os.listdir(out))} files")

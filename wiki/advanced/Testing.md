@@ -125,6 +125,8 @@ of boot. See [Attack Simulation](../security/Attack-Simulation.md).
   (`host_shim/fuzz_fixup.h`); one input in 16 stays unrepaired so the refusals are
   tested too. A parser with a registry has to be reset after every input: exFAT and
   GPT hold eight volumes, and the old harnesses stopped testing after the eighth.
+  The same goes for state that only colours the next input, as the values
+  `fuzz_aml_eval` stored in Names: with it a finding does not replay from its file.
   `fuzz_webimg` covers the browser's own PNG / APNG / JPEG / ICO decoders,
   `fuzz_fwtables` the DMAR, IVRS, SMBIOS and Multiboot2 crates, and `fuzz_aml_eval`
   runs the methods of a mutated DSDT in the AML interpreter. `fuzz_duetfs` takes a
