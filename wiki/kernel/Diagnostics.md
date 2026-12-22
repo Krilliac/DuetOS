@@ -107,7 +107,6 @@ Each probe's default arm is its row in `kProbeTable`
 ([`probes.cpp`](../../kernel/debug/probes.cpp)): high-signal, low-rate
 probes are `ArmedLog`; medium / high frequency ones are `Disarmed` (turn
 them on for a session).
-```
 
 Macro shorthand at firing sites:
 
