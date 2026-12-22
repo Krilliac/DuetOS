@@ -407,6 +407,159 @@ void TestNoPskFallbackBesideWpa3OnlyAp()
     EXPECT_TRUE(JoinedBssid(rig.wdev, 1));
 }
 
+// ---------------------------------------------------------------------------
+// The scan table and the end of a scan
+// ---------------------------------------------------------------------------
+
+const BeaconParsed* FindEntry(const WirelessDevice& wdev, const char* ssid)
+{
+    for (u32 i = 0; i < wdev.scan_result_count; ++i)
+        if (std::strcmp(wdev.scan_results[i].ssid, ssid) == 0)
+            return &wdev.scan_results[i];
+    return nullptr;
+}
+
+bool HasBssid(const WirelessDevice& wdev, u8 bssid_low)
+{
+    for (u32 i = 0; i < wdev.scan_result_count; ++i)
+        if (wdev.scan_results[i].bssid[5] == bssid_low)
+            return true;
+    return false;
+}
+
+void TestStrongNetworkReplacesWeakest()
+{
+    const Rsn psk = MakeRsn(0, kAkmPsk);
+    Rig& rig = FreshRig();
+    for (u32 i = 0; i < kWdevMaxScanResults; ++i)
+    {
+        time::g_host_ticks = 100u + i;
+        DeliverNamed(&rig.wdev, "noise", static_cast<u8>(i), &psk, -90);
+    }
+    // Heard again: BSSID 0 is now the most recently seen of the weak ones.
+    time::g_host_ticks = 500;
+    DeliverNamed(&rig.wdev, "noise", 0, &psk, -90);
+    DeliverNamed(&rig.wdev, "home", 200, &psk, -40);
+    EXPECT_NE(FindEntry(rig.wdev, "home"), nullptr);
+    EXPECT_EQ(rig.wdev.scan_result_count, kWdevMaxScanResults);
+    EXPECT_TRUE(HasBssid(rig.wdev, 0));
+    EXPECT_FALSE(HasBssid(rig.wdev, 1)); // the oldest of equally weak ones went
+
+    // Not stronger than the weakest entry: nothing is replaced.
+    DeliverNamed(&rig.wdev, "late", 201, &psk, -90);
+    DeliverNamed(&rig.wdev, "faint", 202, &psk, -95);
+    EXPECT_EQ(FindEntry(rig.wdev, "late"), nullptr);
+    EXPECT_EQ(FindEntry(rig.wdev, "faint"), nullptr);
+
+    EXPECT_TRUE(MlmeConnect(&rig.wdev, JoinRequest("home", kPass)).has_value());
+    EXPECT_TRUE(JoinedBssid(rig.wdev, 200));
+    time::g_host_ticks = 0;
+}
+
+// Among equally good entries the stronger signal wins.
+void TestStrongerApOfSameNetworkIsJoined()
+{
+    const Rsn psk = MakeRsn(0, kAkmPsk);
+    Rig& rig = FreshRig();
+    DeliverNamed(&rig.wdev, "home", 1, &psk, -80);
+    DeliverNamed(&rig.wdev, "home", 2, &psk, -45);
+    DeliverNamed(&rig.wdev, "home", 3, &psk, -60);
+    EXPECT_TRUE(MlmeConnect(&rig.wdev, JoinRequest("home", kPass)).has_value());
+    EXPECT_TRUE(JoinedBssid(rig.wdev, 2));
+}
+
+Rsn g_scan_rsn;
+
+bool ScanComplete(WirelessDevice* wdev)
+{
+    // Dependent call: compiles, and reports false, while a driver has no way
+    // to say that its scan is over.
+    return [](auto* w)
+    {
+        if constexpr (requires { WirelessDeliverScanComplete(w); })
+        {
+            WirelessDeliverScanComplete(w);
+            return true;
+        }
+        else
+            return false;
+    }(wdev);
+}
+
+// A scan for one network: its entry survives any number of stronger strangers
+// and gets in although the table is full of them.
+void TestDirectedScanKeepsWantedNetwork()
+{
+    for (const bool wanted_first : {true, false})
+    {
+        Rig& rig = FreshRig();
+        g_scan_rsn = MakeRsn(0, kAkmPsk);
+        static bool s_wanted_first;
+        s_wanted_first = wanted_first;
+        rig.wdev.ops.Scan = [](WirelessDevice* w, const WirelessScanRequest&) -> core::Result<void>
+        {
+            if (s_wanted_first)
+                DeliverNamed(w, "home", 200, &g_scan_rsn, -85);
+            for (u32 i = 0; i < 2u * kWdevMaxScanResults; ++i)
+                DeliverNamed(w, "noise", static_cast<u8>(i), &g_scan_rsn, -30);
+            if (!s_wanted_first)
+                DeliverNamed(w, "home", 200, &g_scan_rsn, -85);
+            // The same AP's beacon that hides the name adds nothing.
+            DeliverNamed(w, "", 200, &g_scan_rsn, -85);
+            EXPECT_TRUE(ScanComplete(w));
+            return {};
+        };
+        WirelessScanRequest req{};
+        std::strcpy(req.ssid_filter, "home");
+        time::g_host_tick_step = 1;
+        EXPECT_TRUE(MlmeScanAndWait(&rig.wdev, req, 50).has_value());
+        time::g_host_tick_step = 0;
+        time::g_host_ticks = 0;
+        EXPECT_NE(FindEntry(rig.wdev, "home"), nullptr);
+    }
+}
+
+u32 g_yields;
+
+// A driver that reports beacons as it hears them: the first one must not end
+// the wait, the driver's own "scan complete" (or the timeout) must.
+void TestScanWaitsForTheWholeScan()
+{
+    for (const bool driver_completes : {true, false})
+    {
+        Rig& rig = FreshRig();
+        g_scan_rsn = MakeRsn(0, kAkmPsk);
+        g_yields = 0;
+        rig.wdev.ops.Scan = [](WirelessDevice* w, const WirelessScanRequest&) -> core::Result<void>
+        {
+            DeliverNamed(w, "first", 1, &g_scan_rsn, -50);
+            return {};
+        };
+        static bool s_completes;
+        s_completes = driver_completes;
+        g_on_yield = []
+        {
+            ++g_yields;
+            if (g_yields == 5u)
+                DeliverNamed(&g_rig.wdev, "second", 2, &g_scan_rsn, -50);
+            if (g_yields == 8u && s_completes)
+                EXPECT_TRUE(ScanComplete(&g_rig.wdev));
+        };
+        time::g_host_tick_step = 1;
+        EXPECT_TRUE(MlmeScanAndWait(&rig.wdev, WirelessScanRequest{}, 50).has_value());
+        time::g_host_tick_step = 0;
+        time::g_host_ticks = 0;
+        g_on_yield = nullptr;
+        EXPECT_EQ(rig.wdev.scan_result_count, 2u);
+        EXPECT_NE(FindEntry(rig.wdev, "second"), nullptr);
+        EXPECT_EQ(rig.wdev.op_state, WirelessOpState::Idle);
+        if (driver_completes)
+            EXPECT_EQ(g_yields, 8u);
+        else
+            EXPECT_TRUE(g_yields > 8u);
+    }
+}
+
 } // namespace
 
 int main()
@@ -416,5 +569,9 @@ int main()
     TestUnusableTwinIsSkipped();
     TestSaePreferredOverPsk();
     TestNoPskFallbackBesideWpa3OnlyAp();
+    TestStrongNetworkReplacesWeakest();
+    TestStrongerApOfSameNetworkIsJoined();
+    TestDirectedScanKeepsWantedNetwork();
+    TestScanWaitsForTheWholeScan();
     return ::duetos_host_test::finish_main("wifi_join_networks");
 }
