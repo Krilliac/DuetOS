@@ -406,7 +406,7 @@ i64 SysProcessSpawn(u64 user_path, u64 flags, u64 user_cmdline)
         if ((flags & kProcessSpawnFlagLinuxAbi) != 0 || !ProbeStreamingFat32Pe(origin_vol, origin_rest))
         {
             arch::SerialWrite("[win32/spawn] read failed path=\"");
-            arch::SerialWrite(path);
+            arch::SerialWriteUntrusted(path);
             arch::SerialWrite("\"\n");
             return -1;
         }
@@ -433,7 +433,7 @@ i64 SysProcessSpawn(u64 user_path, u64 flags, u64 user_cmdline)
     arch::SerialWrite("[win32/spawn] ok pid=");
     arch::SerialWriteHex(pid);
     arch::SerialWrite(" path=\"");
-    arch::SerialWrite(path);
+    arch::SerialWriteUntrusted(path);
     arch::SerialWrite("\" fmt=");
     arch::SerialWriteHex(static_cast<u64>(fmt));
     arch::SerialWrite("\n");
@@ -750,7 +750,7 @@ i64 SysProcessSpawnEx(u64 user_path, u64 flags, u64 user_stdio_bundle, u64 user_
         if ((flags & kProcessSpawnFlagLinuxAbi) != 0 || !ProbeStreamingFat32Pe(origin_vol, origin_rest))
         {
             arch::SerialWrite("[win32/spawn-ex] read failed path=\"");
-            arch::SerialWrite(path);
+            arch::SerialWriteUntrusted(path);
             arch::SerialWrite("\"\n");
             return -1;
         }
@@ -799,7 +799,7 @@ i64 SysProcessSpawnEx(u64 user_path, u64 flags, u64 user_stdio_bundle, u64 user_
     arch::SerialWrite("[win32/spawn-ex] ok pid=");
     arch::SerialWriteHex(pid);
     arch::SerialWrite(" path=\"");
-    arch::SerialWrite(path);
+    arch::SerialWriteUntrusted(path);
     arch::SerialWrite("\" stdio=");
     arch::SerialWriteHex(have_bundle ? 1 : 0);
     arch::SerialWrite("\n");

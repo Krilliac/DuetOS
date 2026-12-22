@@ -1599,7 +1599,7 @@ i64 DoMemfdCreate(u64 user_name, u64 flags)
     arch::SerialWrite(" idx=");
     arch::SerialWriteHex(static_cast<u64>(idx));
     arch::SerialWrite(" name=\"");
-    arch::SerialWrite(name);
+    arch::SerialWriteUntrusted(name);
     arch::SerialWrite("\"\n");
     return static_cast<i64>(fd);
 }
