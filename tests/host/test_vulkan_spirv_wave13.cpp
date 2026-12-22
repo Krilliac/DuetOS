@@ -287,6 +287,11 @@ thread_local void (*g_on_sched_yield)() = nullptr;
 namespace duetos::sched
 {
 
+bool SchedCurrentTaskKillPending()
+{
+    return false;
+}
+
 void SchedYield()
 {
     if (g_on_sched_yield != nullptr)

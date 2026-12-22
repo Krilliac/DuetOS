@@ -408,6 +408,8 @@ void RasterizeLine(const VertexV0& v0, const VertexV0& v1, const RasterState& st
     const i32 step_y = (y0 < y1) ? 1 : -1;
     i32 err = dx - dy;
     const i32 max_steps = dx + dy + 4; // safety bound — bounded by surface extent in the worst case
+    if (!ReplayWorkCharge(st.work, static_cast<u64>(max_steps)))
+        return;
     for (i32 step = 0; step < max_steps; ++step)
     {
         if (x0 >= sx0 && y0 >= sy0 && x0 < sx1 && y0 < sy1)
@@ -549,8 +551,11 @@ void RasterizeOne(const VertexV0& v0, const VertexV0& v1, const VertexV0& v2, co
     const bool flat = (v0.argb == v1.argb) && (v1.argb == v2.argb);
     const u32 flat_argb = v0.argb;
 
+    const u64 row_work = static_cast<u64>(bb.max_x - bb.min_x) + 1u;
     for (i32 py = bb.min_y; py <= bb.max_y; ++py)
     {
+        if (!ReplayWorkCharge(st.work, row_work))
+            break;
         for (i32 px = bb.min_x; px <= bb.max_x; ++px)
         {
             // Edge functions at this pixel — barycentric weights
@@ -632,34 +637,55 @@ void RasterizeOne(const VertexV0& v0, const VertexV0& v1, const VertexV0& v2, co
                     static_cast<u32>(bb.max_x - bb.min_x + 1), static_cast<u32>(bb.max_y - bb.min_y + 1));
 }
 
-// Fetch one index from the bound index buffer. Returns the 32-bit
-// upgraded value (UINT16 indices are zero-extended). On any
-// out-of-range or bad-type, returns false and the caller drops the
-// triangle.
-bool FetchIndex(const RasterState& st, u32 index_pos, u32& out)
+// The bound index buffer, resolved once per draw. `base` points into memory the
+// submit has pinned, as the vertex buffer's does; not owned.
+struct IndexSource
+{
+    const u8* base = nullptr;
+    u64 count = 0; // whole indices from the bound offset to the buffer's end
+    bool wide = false;
+};
+
+bool ResolveIndexBuffer(const RasterState& st, IndexSource& out)
 {
     if (!st.has_index_buffer)
         return false;
     BufferRecord ib{};
     if (!SnapshotBufferRecord(st.index_buffer, CurrentOwnerPid(), &ib) || ib.backing == nullptr)
         return false;
-    const u64 stride = (st.index_type == VkIndexType::Uint32) ? 4u : 2u;
-    const u64 byte_off = static_cast<u64>(index_pos) * stride;
-    if (st.index_offset > ib.size || stride > ib.size - st.index_offset ||
-        byte_off > ib.size - st.index_offset - stride)
+    if (st.index_offset > ib.size)
         return false;
-    const u8* base = static_cast<const u8*>(ib.backing) + st.index_offset;
-    if (stride == 2u)
-    {
-        out = static_cast<u32>(base[byte_off]) | (static_cast<u32>(base[byte_off + 1]) << 8);
-    }
-    else
-    {
-        const u8* p = base + byte_off;
-        out = static_cast<u32>(p[0]) | (static_cast<u32>(p[1]) << 8) | (static_cast<u32>(p[2]) << 16) |
-              (static_cast<u32>(p[3]) << 24);
-    }
+    out.wide = (st.index_type == VkIndexType::Uint32);
+    out.base = static_cast<const u8*>(ib.backing) + st.index_offset;
+    out.count = (ib.size - st.index_offset) / (out.wide ? 4u : 2u);
     return true;
+}
+
+// Fetch one index, UINT16 zero-extended. False past the end of the buffer.
+bool FetchIndex(const IndexSource& src, u64 index_pos, u32& out)
+{
+    if (index_pos >= src.count)
+        return false;
+    const u8* p = src.base + index_pos * (src.wide ? 4u : 2u);
+    out = static_cast<u32>(p[0]) | (static_cast<u32>(p[1]) << 8);
+    if (src.wide)
+        out |= (static_cast<u32>(p[2]) << 16) | (static_cast<u32>(p[3]) << 24);
+    return true;
+}
+
+// `count` elements from `first`, cut to the `available` ones a buffer holds: a
+// primitive that needs a missing element is not drawn, so the rest is no work.
+u32 ClampDrawCount(u32 first, u32 count, u64 available)
+{
+    const u64 rest = (available > first) ? available - first : 0u;
+    return (count < rest) ? count : static_cast<u32>(rest);
+}
+
+u32 TriangleCount(u32 topology, u32 element_count)
+{
+    if (element_count < 3u)
+        return 0;
+    return (topology == kTopologyTriangleList) ? element_count / 3u : element_count - 2u;
 }
 
 // Resolve the bound render-target image into a RasterTarget.
@@ -777,6 +803,9 @@ void RasterizeDuetDraw(const RasterState& st, u32 first_vertex, u32 vertex_count
             return;
     }
 
+    vertex_count =
+        ClampDrawCount(first_vertex, vertex_count, vb_size / ((st.vertex_format == 1) ? kStrideV1 : kStrideV0));
+
     auto fetch = [&](u32 logical_vertex_index, VertexV0& out)
     { return FetchVertex(vb_base, vb_size, logical_vertex_index, st.vertex_format, out); };
 
@@ -786,6 +815,8 @@ void RasterizeDuetDraw(const RasterState& st, u32 first_vertex, u32 vertex_count
     {
         for (u32 i = 0; i < vertex_count; ++i)
         {
+            if (!ReplayWorkCharge(st.work, kReplayPrimitiveWork))
+                return;
             VertexV0 v;
             if (!fetch(first_vertex + i, v))
                 continue;
@@ -798,6 +829,8 @@ void RasterizeDuetDraw(const RasterState& st, u32 first_vertex, u32 vertex_count
         const u32 line_count = vertex_count / 2u;
         for (u32 i = 0; i < line_count; ++i)
         {
+            if (!ReplayWorkCharge(st.work, kReplayPrimitiveWork))
+                return;
             VertexV0 a, b;
             if (!fetch(first_vertex + i * 2u, a) || !fetch(first_vertex + i * 2u + 1u, b))
                 continue;
@@ -809,6 +842,8 @@ void RasterizeDuetDraw(const RasterState& st, u32 first_vertex, u32 vertex_count
     {
         for (u32 i = 0; i + 1u < vertex_count; ++i)
         {
+            if (!ReplayWorkCharge(st.work, kReplayPrimitiveWork))
+                return;
             VertexV0 a, b;
             if (!fetch(first_vertex + i, a) || !fetch(first_vertex + i + 1u, b))
                 continue;
@@ -817,8 +852,11 @@ void RasterizeDuetDraw(const RasterState& st, u32 first_vertex, u32 vertex_count
         return;
     }
 
+    tri_count = TriangleCount(st.topology, vertex_count);
     for (u32 t = 0; t < tri_count; ++t)
     {
+        if (!ReplayWorkCharge(st.work, kReplayPrimitiveWork))
+            return;
         VertexV0 verts[3] = {};
         switch (st.topology)
         {
@@ -914,10 +952,15 @@ void RasterizeDuetDrawIndexed(const RasterState& st, u32 first_index, u32 index_
             return;
     }
 
+    IndexSource indices{};
+    if (!ResolveIndexBuffer(st, indices))
+        return;
+    index_count = ClampDrawCount(first_index, index_count, indices.count);
+
     auto fetch_vert_at_index = [&](u32 index_pos, VertexV0& out)
     {
         u32 idx = 0;
-        if (!FetchIndex(st, index_pos, idx))
+        if (!FetchIndex(indices, index_pos, idx))
             return false;
         const i64 logical = static_cast<i64>(idx) + vertex_offset;
         if (logical < 0)
@@ -929,6 +972,8 @@ void RasterizeDuetDrawIndexed(const RasterState& st, u32 first_index, u32 index_
     {
         for (u32 i = 0; i < index_count; ++i)
         {
+            if (!ReplayWorkCharge(st.work, kReplayPrimitiveWork))
+                return;
             VertexV0 v;
             if (!fetch_vert_at_index(first_index + i, v))
                 continue;
@@ -941,6 +986,8 @@ void RasterizeDuetDrawIndexed(const RasterState& st, u32 first_index, u32 index_
         const u32 line_count = index_count / 2u;
         for (u32 i = 0; i < line_count; ++i)
         {
+            if (!ReplayWorkCharge(st.work, kReplayPrimitiveWork))
+                return;
             VertexV0 a, b;
             if (!fetch_vert_at_index(first_index + i * 2u, a) || !fetch_vert_at_index(first_index + i * 2u + 1u, b))
                 continue;
@@ -952,6 +999,8 @@ void RasterizeDuetDrawIndexed(const RasterState& st, u32 first_index, u32 index_
     {
         for (u32 i = 0; i + 1u < index_count; ++i)
         {
+            if (!ReplayWorkCharge(st.work, kReplayPrimitiveWork))
+                return;
             VertexV0 a, b;
             if (!fetch_vert_at_index(first_index + i, a) || !fetch_vert_at_index(first_index + i + 1u, b))
                 continue;
@@ -960,8 +1009,11 @@ void RasterizeDuetDrawIndexed(const RasterState& st, u32 first_index, u32 index_
         return;
     }
 
+    tri_count = TriangleCount(st.topology, index_count);
     for (u32 t = 0; t < tri_count; ++t)
     {
+        if (!ReplayWorkCharge(st.work, kReplayPrimitiveWork))
+            return;
         VertexV0 verts[3] = {};
         switch (st.topology)
         {

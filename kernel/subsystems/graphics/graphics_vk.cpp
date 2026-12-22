@@ -2917,6 +2917,14 @@ VkResult VkCmdExecuteCommands(VkCommandBuffer cb, u32 count, const VkCommandBuff
     const u64 caller = CurrentOwnerPid();
     {
         const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+        // Only a primary executes others: replay is one level deep, and no
+        // buffer can reach itself.
+        if (!HandleInRange(cb, kCmdBufBase) || !PoolIsLiveForCaller(g_cmdbuf_pool, SlotOf(cb, kCmdBufBase), caller) ||
+            g_cmdbuf_data[SlotOf(cb, kCmdBufBase)].is_secondary)
+        {
+            sync::SpinLockRelease(g_vk_lock, flags);
+            return VkResult::ErrorInitializationFailed;
+        }
         for (u32 i = 0; i < count; ++i)
         {
             if (!HandleInRange(secondaries[i], kCmdBufBase) ||
@@ -3501,9 +3509,9 @@ void ReplayResetQueryPool(const CmdRecord& op, u64 owner_pid)
     sync::SpinLockRelease(g_vk_lock, flags);
 }
 
-void ReplayCommandBufferWithOwner(VkCommandBuffer cb, u64 expected_owner_pid);
+void ReplayCommandBufferWithOwner(VkCommandBuffer cb, u64 expected_owner_pid, ReplayWork* work);
 
-void ReplayExecuteCommands(const CmdRecord& op, u64 owner_pid)
+void ReplayExecuteCommands(const CmdRecord& op, u64 owner_pid, ReplayWork* work)
 {
     u32 sec_ops = 0;
     {
@@ -3526,7 +3534,7 @@ void ReplayExecuteCommands(const CmdRecord& op, u64 owner_pid)
         sync::SpinLockRelease(g_vk_lock, flags);
     }
     (void)sec_ops;
-    ReplayCommandBufferWithOwner(op.secondary_cb, owner_pid);
+    ReplayCommandBufferWithOwner(op.secondary_cb, owner_pid, work);
 }
 
 void ReplayUpdateBuffer(const CmdRecord& op, u64 owner_pid)
@@ -3631,7 +3639,84 @@ static VkImage ResolveFramebufferImage(VkFramebuffer fb_handle, u64 owner_pid)
     return img;
 }
 
-void ReplayCommandBufferWithOwner(VkCommandBuffer cb, u64 expected_owner_pid)
+bool ReplayWorkCharge(ReplayWork* work, u64 units)
+{
+    if (work == nullptr)
+        return true;
+    if (work->stopped)
+        return false;
+    if (units > work->left)
+    {
+        work->stopped = true;
+        return false;
+    }
+    work->left -= units;
+    if (units < work->until_kill_check)
+    {
+        work->until_kill_check -= units;
+        return true;
+    }
+    work->until_kill_check = kReplayWorkPerKillCheck;
+    work->stopped = sched::SchedCurrentTaskKillPending();
+    return !work->stopped;
+}
+
+// Upper bound of what an op that works on whole images or buffers costs. Draws
+// and dispatches return 0 here: they charge as they go.
+u64 ReplayOpWork(const CmdRecord& op, const RasterState& st, u64 owner_pid)
+{
+    const auto image_pixels = [owner_pid](VkImage image) -> u64
+    {
+        ImageRecord img{};
+        if (!SnapshotImageRecord(image, owner_pid, &img))
+            return 0;
+        return static_cast<u64>(img.extent.width) * img.extent.height;
+    };
+    const auto region_pixels = [&](VkImage image) -> u64
+    {
+        const u64 region = static_cast<u64>(op.region_width) * op.region_height;
+        const u64 whole = image_pixels(image);
+        return region < whole ? region : whole;
+    };
+    // Formats are converted in software, a filtered blit reads four texels.
+    constexpr u64 kConvertWork = 4;
+    constexpr u64 kBlitWork = 16;
+    switch (op.op)
+    {
+    case CmdOp::ClearColorImage:
+    case CmdOp::ClearDepthStencilImage:
+    case CmdOp::BeginRendering:
+        return image_pixels(op.image) * 2u; // colour and depth
+    case CmdOp::BeginRenderPass:
+        return image_pixels(ResolveFramebufferImage(op.framebuffer, owner_pid)) * 2u;
+    case CmdOp::ClearAttachments:
+        return image_pixels(st.rt_image) * 2u;
+    case CmdOp::CopyBuffer:
+    case CmdOp::FillBuffer:
+    {
+        BufferRecord dst{};
+        if (!SnapshotBufferRecord(op.dst_buffer, owner_pid, &dst))
+            return 0;
+        return (op.region_size < dst.size ? op.region_size : dst.size) / sizeof(u32);
+    }
+    case CmdOp::CopyBufferToImage:
+    case CmdOp::CopyImage:
+    case CmdOp::ResolveImage:
+        return region_pixels(op.image) * kConvertWork;
+    case CmdOp::CopyImageToBuffer:
+        return region_pixels(op.src_image) * kConvertWork;
+    case CmdOp::BlitImage:
+    {
+        const u64 region = static_cast<u64>(op.dst_rect.extent.width) * op.dst_rect.extent.height;
+        const u64 whole = image_pixels(op.image);
+        return (region < whole ? region : whole) * kBlitWork;
+    }
+    default:
+        return 0;
+    }
+}
+
+void ReplayCommandBufferWithOwner(VkCommandBuffer cb, u64 expected_owner_pid, ReplayWork* work)
 {
     if (!HandleInRange(cb, kCmdBufBase))
         return;
@@ -3658,6 +3743,7 @@ void ReplayCommandBufferWithOwner(VkCommandBuffer cb, u64 expected_owner_pid)
     }
 
     RasterState st{};
+    st.work = work;
     st.topology = 3;      // TriangleList
     st.depth_compare = 1; // Less default unless overridden by SetDepthCompareOp
     // Only an in-kernel owner may draw without a bound image, which means to
@@ -3692,6 +3778,8 @@ void ReplayCommandBufferWithOwner(VkCommandBuffer cb, u64 expected_owner_pid)
             ++g_command_replayed;
             sync::SpinLockRelease(g_vk_lock, flags);
         }
+        if (!ReplayWorkCharge(work, 1u + ReplayOpWork(op, st, owner_pid)))
+            return;
 
         switch (op.op)
         {
@@ -3779,7 +3867,7 @@ void ReplayCommandBufferWithOwner(VkCommandBuffer cb, u64 expected_owner_pid)
             ReplayClearAttachments(op, st, owner_pid);
             break;
         case CmdOp::ExecuteCommands:
-            ReplayExecuteCommands(op, owner_pid);
+            ReplayExecuteCommands(op, owner_pid, st.work);
             break;
         case CmdOp::EndRendering:
         case CmdOp::SetLineWidth:
@@ -3907,7 +3995,8 @@ void ReplayCommandBufferWithOwner(VkCommandBuffer cb, u64 expected_owner_pid)
 
 void ReplayCommandBuffer(VkCommandBuffer cb)
 {
-    ReplayCommandBufferWithOwner(cb, CurrentOwnerPid());
+    ReplayWork work{};
+    ReplayCommandBufferWithOwner(cb, CurrentOwnerPid(), &work);
 }
 
 } // namespace internal
@@ -3970,8 +4059,12 @@ VkResult VkQueueSubmit(VkQueue q, u32 cb_count, const VkCommandBuffer* cbs, VkFe
         sync::SpinLockRelease(g_vk_lock, flags);
     }
 
-    for (u32 i = 0; i < cb_count; ++i)
-        ReplayCommandBufferWithOwner(cbs[i], caller);
+    // One budget for all command buffers of this submit. When it runs out, or
+    // the task is being killed, the rest is dropped; the fence is signalled all
+    // the same so that no waiter is left behind.
+    ReplayWork work{};
+    for (u32 i = 0; i < cb_count && !work.stopped; ++i)
+        ReplayCommandBufferWithOwner(cbs[i], caller, &work);
 
     // Unpin all slots and drain any deferred teardowns (including memory or
     // shader objects allocated and freed mid-submit while this submit was
@@ -4056,7 +4149,7 @@ VkResult VkQueueSubmit(VkQueue q, u32 cb_count, const VkCommandBuffer* cbs, VkFe
             }
         }
     }
-    return VkResult::Success;
+    return work.stopped ? VkResult::ErrorDeviceLost : VkResult::Success;
 }
 
 // -------------------------------------------------------------------
