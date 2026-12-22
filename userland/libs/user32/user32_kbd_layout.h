@@ -65,6 +65,9 @@ static inline unsigned user32_kl_layout_for_hkl(unsigned hkl)
         return USER32_KL_DE;
     case 0x040Cu:
         return USER32_KL_FR;
+    case 0x040Au: /* es-ES, traditional sort */
+    case 0x0C0Au: /* es-ES, modern sort */
+        return USER32_KL_ES;
     default:
         return USER32_KL_ACTIVE;
     }
