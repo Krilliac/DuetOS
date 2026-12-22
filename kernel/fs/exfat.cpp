@@ -2449,7 +2449,7 @@ i64 TruncateLoc(Volume* v, const SlotLoc& loc, bool parent_is_root, u64 new_size
     // Sampled before the sector size: if the device is swapped in between, the
     // reads below fail instead of mixing two disks.
     const u32 generation = drivers::storage::BlockDeviceGeneration(block_handle);
-    if (generation == 0u) // would switch the block layer's check off
+    if (generation == 0u)
         return Err{ErrorCode::NotFound};
     const u32 sector_size = drivers::storage::BlockDeviceSectorSize(block_handle);
     const u64 device_sectors = drivers::storage::BlockDeviceSectorCount(block_handle);

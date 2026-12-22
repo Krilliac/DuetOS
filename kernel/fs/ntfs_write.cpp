@@ -2681,6 +2681,7 @@ Result<void> NtfsFormatOwnedForTest(u32 block_handle, u64 total_sectors, u16 byt
     NtfsGuard guard;
     if (block_handle >= drivers::storage::BlockDeviceCount())
         return Err{ErrorCode::InvalidArgument};
+    const u32 generation = drivers::storage::BlockDeviceGeneration(block_handle);
     if (!drivers::storage::BlockDeviceIsWritable(block_handle))
         return Err{ErrorCode::PermissionDenied};
     const u32 dev_bps = drivers::storage::BlockDeviceSectorSize(block_handle);
@@ -2752,6 +2753,7 @@ Result<void> NtfsFormatOwnedForTest(u32 block_handle, u64 total_sectors, u16 byt
     // Build synthetic Volume handle temporarily for staging `$MFT` / `$LogFile` / `$Bitmap`.
     Volume tmp_vol{};
     tmp_vol.block_handle = block_handle;
+    tmp_vol.block_generation = generation;
     tmp_vol.bytes_per_sector = bytes_per_sector;
     tmp_vol.sectors_per_cluster = sectors_per_cluster;
     tmp_vol.mft_record_size = mft_record_size;
