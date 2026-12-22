@@ -5,15 +5,29 @@
 namespace duetos::crypto
 {
 
+#if defined(DUETOS_WIPE_HOST_COUNT)
+/// Host tests only: how many bytes were asked to be wiped, and how many stores
+/// that took.
+inline u64 g_wipeHostBytes = 0;
+inline u64 g_wipeHostStores = 0;
+#define DUETOS_WIPE_COUNT(counter, n) ((counter) += (n))
+#else
+#define DUETOS_WIPE_COUNT(counter, n) ((void)0)
+#endif
+
 /// Wipe `len` bytes of sensitive memory through a volatile pointer so
 /// the compiler cannot dead-store eliminate the zeroing.
 inline void VolatileZero(void* ptr, u64 len)
 {
     if (ptr == nullptr || len == 0)
         return;
+    DUETOS_WIPE_COUNT(g_wipeHostBytes, len);
     volatile u8* p = static_cast<volatile u8*>(ptr);
     for (u64 i = 0; i < len; ++i)
+    {
         p[i] = 0;
+        DUETOS_WIPE_COUNT(g_wipeHostStores, 1);
+    }
 }
 
 /// Compiler optimization barrier for a single byte. Prevents the optimizer from
