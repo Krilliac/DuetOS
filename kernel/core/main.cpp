@@ -643,6 +643,9 @@ extern "C" void kernel_main(duetos::u32 multiboot_magic, duetos::uptr multiboot_
         // prints `[full] <nr>=<rc>`. Coverage matrix for the
         // entire Linux ABI surface.
         duetos::subsystems::linux::SpawnSynfullElf();
+        // synproc checks behaviour instead of return codes: shared
+        // memory, brk, signal handlers, SIGCHLD and thread end.
+        duetos::subsystems::linux::SpawnSynprocElf();
 
         if (duetos::test::SmokeProfileGet() == duetos::test::SmokeProfile::None)
         {

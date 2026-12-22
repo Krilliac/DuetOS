@@ -252,6 +252,7 @@ the closest existing smoke before adding a new one.
 | `synfs` | Linux-ABI ELF: FS-mutation syscalls with fs caps |
 | `synet` | Linux-ABI ELF: socket-family syscalls with `kCapNet` |
 | `synfull` | Linux-ABI ELF: every spec syscall with zero args, rc per call |
+| `synproc` | Linux-ABI ELF: process, signal and memory behaviour, one `[synproc] <name> PASS` line per probe (the `linux` profile requires all of them) |
 | `syscall_stress` | high-rate syscall loop |
 | `pe_stress` | rapid PE load / unload |
 

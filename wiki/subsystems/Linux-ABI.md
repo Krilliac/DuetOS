@@ -297,7 +297,7 @@ Host tests: `test_linux_vm_range_walks`, `test_linux_shared_pages`,
   the parent's children totals. A handler with `SA_NOCLDWAIT` still runs.
 
 Host tests: `test_linux_clear_tid_per_task`, `test_linux_signal_frame_from_rsp`,
-`test_linux_sigchld_ignore`.
+`test_linux_sigchld_ignore`. Boot test: `synproc` (`linux` smoke profile).
 
 ## vDSO
 

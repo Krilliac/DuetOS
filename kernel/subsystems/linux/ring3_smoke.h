@@ -77,6 +77,11 @@ void SpawnSynetElf();
 /// log carries a complete syscall-coverage matrix.
 void SpawnSynfullElf();
 
+/// Behaviour probes for processes, signals and memory (synproc.c):
+/// shared memory across fork, brk, handlers that do not return,
+/// SIGCHLD ignored, thread end. Prints `[synproc] <name> PASS|FAIL`.
+void SpawnSynprocElf();
+
 /// Exercises the ABI translation unit. Issues one syscall that
 /// the TU fills with a no-op (sys_madvise) and one it declines
 /// with a deliberate -ENOSYS (sys_rseq), then exits. Expected
