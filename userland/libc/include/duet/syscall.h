@@ -117,13 +117,22 @@ int duet_file_rename(const char* src, const char* dst);
 long duet_spawn_ex(const char* path, unsigned long flags, const duet_spawn_stdio_t* stdio, const char* cmdline,
                    unsigned long* out_proc_handle);
 
-/* Block until `proc_handle` reaches ProcessLifecycleState::Exited by polling
- * DUET_SYS_PROCESS_QUERY_INFO (147) ProcessTimes (class 4, ExitTime != 0) +
- * `duet_sleep_ms`, then fetch the exact exit code from ProcessBasicInformation
- * (class 0) into `*out_exit_code` when non-NULL (handling exit code 259 /
- * STILL_ACTIVE unambiguously). Returns 0 on success, -1 on invalid handle or
- * query error. Caller still owns `proc_handle` and must close it via
- * `duet_handle_close`. */
+/* Block until one (or, with `wait_all`, every one) of `count` waitable handles
+ * is signaled, or `timeout_ms` passes (SYS_WAIT_MULTI; needs no capability).
+ * Returns DUET_WAIT_OBJECT_0 + index, DUET_WAIT_TIMEOUT, another Win32 wait
+ * code, or -1 when a handle is stale or cannot be waited on. */
+#define DUET_WAIT_OBJECT_0 0L
+#define DUET_WAIT_TIMEOUT 0x102L
+#define DUET_WAIT_INFINITE 0xFFFFFFFFu
+long duet_wait_handles(unsigned long count, const unsigned long* handles, int wait_all, unsigned int timeout_ms);
+
+/* Block until `proc_handle` reaches ProcessLifecycleState::Exited. Reads
+ * ProcessTimes (class 4, ExitTime != 0) once, waits on the handle if the
+ * process still runs, then fetches the exact exit code from
+ * ProcessBasicInformation (class 0) into `*out_exit_code` when non-NULL (exit
+ * code 259 / STILL_ACTIVE is unambiguous). Returns 0 on success, -1 on invalid
+ * handle, wait or query error. Caller still owns `proc_handle` and must close
+ * it via `duet_handle_close`. */
 int duet_process_wait(unsigned long proc_handle, unsigned int* out_exit_code);
 
 /* Native syscall ABI errno values returned as negative rax payloads.
