@@ -26,7 +26,14 @@ static char g_last_path[320];
 
 static unsigned char g_backing[4096];
 static unsigned int g_backing_size = 128;
-static unsigned int g_backing_cursor = 17;
+/* The open handles on that one file. The tests' own is slot 0, 0x1100. */
+static struct
+{
+    int open;
+    unsigned int generation;
+    unsigned int cursor;
+} g_handles[16] = {{1, 1u, 17u}};
+#define g_backing_cursor g_handles[0].cursor
 static int g_fail_write = 0;
 
 static void SetLastError(DWORD err)
@@ -109,7 +116,37 @@ HANDLE OpenMutexW(DWORD acc, BOOL inh, const wchar_t16* name)
 static int Duet32IsFileHandle(HANDLE h)
 {
     unsigned raw = (unsigned)(unsigned long)h;
-    return raw == 0x1100u;
+    return raw >= 0x1000u && raw <= 0x7FFFFFFFu && (raw & 0xFFFu) >= 0x100u && (raw & 0xFFFu) < 0x110u;
+}
+
+/* Slot of an open handle, or -1. */
+static int handle_slot(unsigned long long h)
+{
+    const unsigned slot = (unsigned)(h & 0xFFFu) - 0x100u;
+    return slot < 16u && g_handles[slot].open && g_handles[slot].generation == (unsigned)(h >> 12) ? (int)slot : -1;
+}
+
+static int open_handle(unsigned cursor)
+{
+    for (unsigned i = 0; i < 16u; ++i)
+    {
+        if (!g_handles[i].open)
+        {
+            g_handles[i].open = 1;
+            g_handles[i].generation += 1u;
+            g_handles[i].cursor = cursor;
+            return (int)((g_handles[i].generation << 12) | (0x100u + i));
+        }
+    }
+    return -1;
+}
+
+static int open_handles(void)
+{
+    int n = 0;
+    for (int i = 0; i < 16; ++i)
+        n += g_handles[i].open;
+    return n;
 }
 void Duet32FileIoLock(unsigned hf)
 {
@@ -161,6 +198,19 @@ static int mock_syscall(unsigned nr, unsigned long long a1, unsigned long long a
         g_last_path[n] = '\0';
         return 0;
     }
+    if (nr == 240u /* SYS_WIN32_EXT_OP */ && a1 == 21u /* FileDuplicate */)
+        return handle_slot(a2) < 0 ? -1 : open_handle(g_handles[handle_slot(a2)].cursor);
+    const int slot = handle_slot(a1);
+    if ((nr >= 21u && nr <= 24u) || nr == 43u)
+    {
+        if (slot < 0)
+            return nr == 22u ? 0 : -1;
+    }
+    if (nr == 22u /* SYS_FILE_CLOSE */)
+    {
+        g_handles[slot].open = 0;
+        return 0;
+    }
     if (nr == 24u /* SYS_FILE_FSTAT */)
     {
         unsigned long long sz = g_backing_size;
@@ -172,23 +222,23 @@ static int mock_syscall(unsigned nr, unsigned long long a1, unsigned long long a
         unsigned int off = (unsigned int)a2;
         unsigned int whence = (unsigned int)a3;
         if (whence == 0u)
-            g_backing_cursor = off;
+            g_handles[slot].cursor = off;
         else if (whence == 1u)
-            g_backing_cursor += off;
+            g_handles[slot].cursor += off;
         else
-            g_backing_cursor = g_backing_size + off;
-        return (int)g_backing_cursor;
+            g_handles[slot].cursor = g_backing_size + off;
+        return (int)g_handles[slot].cursor;
     }
     if (nr == 21u /* SYS_FILE_READ */)
     {
         unsigned int n = (unsigned int)a3;
-        if (g_backing_cursor >= g_backing_size)
+        if (g_handles[slot].cursor >= g_backing_size)
             return 0;
-        unsigned int avail = g_backing_size - g_backing_cursor;
+        unsigned int avail = g_backing_size - g_handles[slot].cursor;
         if (n > avail)
             n = avail;
-        memcpy((void*)a2, g_backing + g_backing_cursor, n);
-        g_backing_cursor += n;
+        memcpy((void*)a2, g_backing + g_handles[slot].cursor, n);
+        g_handles[slot].cursor += n;
         return (int)n;
     }
     if (nr == 43u /* SYS_FILE_WRITE */)
@@ -196,12 +246,12 @@ static int mock_syscall(unsigned nr, unsigned long long a1, unsigned long long a
         if (g_fail_write)
             return -1;
         unsigned int n = (unsigned int)a3;
-        if (g_backing_cursor + n > sizeof(g_backing))
-            n = (unsigned int)sizeof(g_backing) - g_backing_cursor;
-        memcpy(g_backing + g_backing_cursor, (const void*)a2, n);
-        g_backing_cursor += n;
-        if (g_backing_cursor > g_backing_size)
-            g_backing_size = g_backing_cursor;
+        if (g_handles[slot].cursor + n > sizeof(g_backing))
+            n = (unsigned int)sizeof(g_backing) - g_handles[slot].cursor;
+        memcpy(g_backing + g_handles[slot].cursor, (const void*)a2, n);
+        g_handles[slot].cursor += n;
+        if (g_handles[slot].cursor > g_backing_size)
+            g_backing_size = g_handles[slot].cursor;
         return (int)n;
     }
     return 0;
@@ -366,9 +416,102 @@ static void test_file_mapping_writeback_and_guards(void)
     k32_32_close_mapping((unsigned)(unsigned long)hrw);
 }
 
+/* CloseHandle, _close, fclose and NtClose all end in SYS_FILE_CLOSE. */
+static void close_file(HANDLE h)
+{
+    W2A_EXPECT(handle_slot((unsigned long)h) >= 0);
+    (void)mock_syscall(22u, (unsigned long)h, 0u, 0u);
+}
+
+static void test_mapping_outlives_the_file_handle(void)
+{
+    memset(g_backing, 0, sizeof(g_backing));
+    memcpy(g_backing, "AAAABBBB", 8u);
+    g_backing_size = 8u;
+    g_fail_write = 0;
+    memset(g_handles, 0, sizeof(g_handles));
+
+    /* The usual mmap wrapper: map, close the file, store, unmap. */
+    HANDLE f = (HANDLE)(long)open_handle(3u);
+    HANDLE m = CreateFileMappingA(f, (void*)0, 0x04u, 0u, 0u, (const char*)0);
+    char* v = (char*)MapViewOfFile(m, 0x0002u, 0u, 0u, 0u);
+    W2A_EXPECT(v != (char*)0);
+    if (v == (char*)0)
+        return;
+    close_file(f);
+    v[0] = 'X';
+    W2A_EXPECT(UnmapViewOfFile(v) == 1);
+    W2A_EXPECT(memcmp(g_backing, "XAAABBBB", 8u) == 0);
+    k32_32_close_mapping((unsigned)(unsigned long)m);
+    W2A_EXPECT(open_handles() == 0);
+
+    /* A view is read from the file when it is made, also a read-only one. */
+    f = (HANDLE)(long)open_handle(0u);
+    m = CreateFileMappingA(f, (void*)0, 0x02u /* PAGE_READONLY */, 0u, 0u, (const char*)0);
+    close_file(f);
+    v = (char*)MapViewOfFile(m, 0x0004u /* FILE_MAP_READ */, 0u, 0u, 0u);
+    W2A_EXPECT(v != (char*)0 && memcmp(v, "XAAABBBB", 8u) == 0);
+    W2A_EXPECT(UnmapViewOfFile(v) == 1);
+    k32_32_close_mapping((unsigned)(unsigned long)m);
+    W2A_EXPECT(open_handles() == 0);
+
+    /* The views outlive the mapping handle, and the last one ends it. */
+    f = (HANDLE)(long)open_handle(0u);
+    m = CreateFileMappingA(f, (void*)0, 0x04u, 0u, 0u, (const char*)0);
+    v = (char*)MapViewOfFile(m, 0x0002u, 0u, 0u, 4u);
+    char* const v2 = (char*)MapViewOfFile(m, 0x0002u, 0u, 4u, 4u);
+    W2A_EXPECT(v != (char*)0 && v2 != (char*)0);
+    if (v == (char*)0 || v2 == (char*)0)
+        return;
+    close_file(f);
+    k32_32_close_mapping((unsigned)(unsigned long)m);
+    k32_32_close_mapping((unsigned)(unsigned long)m); /* twice: no second close */
+    W2A_EXPECT(open_handles() == 1);
+    v[1] = 'Y';
+    v2[3] = 'Z';
+    W2A_EXPECT(UnmapViewOfFile(v) == 1);
+    W2A_EXPECT(open_handles() == 1);
+    W2A_EXPECT(UnmapViewOfFile(v2) == 1);
+    W2A_EXPECT(memcmp(g_backing, "XYAABBBZ", 8u) == 0);
+    W2A_EXPECT(open_handles() == 0);
+}
+
+static void test_failed_mapping_keeps_no_handle(void)
+{
+    memset(g_handles, 0, sizeof(g_handles));
+    g_backing_size = 8u;
+    const HANDLE f = (HANDLE)(long)open_handle(0u);
+
+    /* Every mapping slot taken by a mapping without a file. */
+    HANDLE taken[16];
+    for (int i = 0; i < 16; ++i)
+        taken[i] = CreateFileMappingA((HANDLE)-1, (void*)0, 0x04u, 0u, 16u, (const char*)0);
+    g_last_err = 0u;
+    W2A_EXPECT(CreateFileMappingA(f, (void*)0, 0x04u, 0u, 0u, (const char*)0) == (HANDLE)0);
+    W2A_EXPECT(g_last_err == 8u && open_handles() == 1);
+    for (int i = 0; i < 16; ++i)
+        k32_32_close_mapping((unsigned)(unsigned long)taken[i]);
+
+    /* The process has no file handle left: refused at once, not lost later. */
+    while (open_handle(0u) > 0)
+    {
+    }
+    g_last_err = 0u;
+    W2A_EXPECT(CreateFileMappingA(f, (void*)0, 0x04u, 0u, 0u, (const char*)0) == (HANDLE)0);
+    W2A_EXPECT(g_last_err == 8u && open_handles() == 16);
+
+    /* A closed file cannot be mapped. */
+    close_file(f);
+    g_last_err = 0u;
+    W2A_EXPECT(CreateFileMappingA(f, (void*)0, 0x04u, 0u, 16u, (const char*)0) == (HANDLE)0);
+    W2A_EXPECT(g_last_err == 6u && open_handles() == 15);
+}
+
 int main(void)
 {
     test_unified_drive_paths_and_overflow();
     test_file_mapping_writeback_and_guards();
+    test_mapping_outlives_the_file_handle();
+    test_failed_mapping_keeps_no_handle();
     return w2a_finish("dp_win32_kernel32_32");
 }

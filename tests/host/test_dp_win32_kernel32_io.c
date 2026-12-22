@@ -37,6 +37,8 @@ typedef struct
 
 static IoFile g_ifiles[16];
 static IoHandle g_ihandles[16];
+/* Per slot and never reset: like the kernel, no handle value is used twice. */
+static unsigned int g_ihandle_generation[16];
 static int g_io_unlink_calls = 0;
 static int g_io_create_calls = 0;
 static int g_io_truncate_calls = 0;
@@ -49,6 +51,7 @@ static int g_fake_pipe_peer_open = 1;
 static int g_fake_pipe_parked = 0; /* reads that would wait for the writer */
 static int g_create_pipe_ok = 0;
 static int g_io_fail_writes = 0;
+static int g_io_fail_reads = 0;
 static int g_io_write_at_calls = 0;
 static char g_last_open_path[256];
 static unsigned int g_last_open_access = 0;
@@ -78,6 +81,7 @@ static void reset_io_vfs(void)
     g_proc_open_rv = 0;
     g_thr_open_rv = 0;
     g_io_fail_writes = 0;
+    g_io_fail_reads = 0;
     g_io_write_at_calls = 0;
     g_fake_pipe_len = 0;
     g_fake_pipe_peer_open = 1;
@@ -122,7 +126,8 @@ static long long ialloc_h(int fidx, unsigned int acc, unsigned int share)
             g_ihandles[i].share = share;
             g_ihandles[i].pos = 0;
             g_ihandles[i].pipe = 0;
-            return (long long)((1ULL << 12) | (0x100ULL + (unsigned long long)i));
+            g_ihandle_generation[i] += 1u;
+            return ((long long)g_ihandle_generation[i] << 12) | (0x100LL + i);
         }
     }
     return -1;
@@ -135,7 +140,15 @@ static int ih_slot(long long h)
     if ((raw >> 12) == 0 || tag < 0x100ULL || tag >= 0x110ULL)
         return -1;
     int s = (int)(tag - 0x100ULL);
-    return g_ihandles[s].open ? s : -1;
+    return g_ihandles[s].open && (raw >> 12) == g_ihandle_generation[s] ? s : -1;
+}
+
+static int io_open_handles(void)
+{
+    int n = 0;
+    for (int i = 0; i < 16; ++i)
+        n += g_ihandles[i].open;
+    return n;
 }
 
 static long long k32_io_sys_query_attrs(const char* path, int path_len, unsigned char* fni, long long cap)
@@ -255,6 +268,8 @@ static long long k32_io_sys_file_seek(unsigned long long h, long long offset, lo
 static long long io_read_at(int s, void* buf, unsigned long long n, long long pos)
 {
     const IoFile* file = &g_ifiles[g_ihandles[s].fidx];
+    if (g_io_fail_reads)
+        return -1;
     if (pos >= file->size)
         return 0;
     if (n > 4096u)
@@ -388,8 +403,18 @@ static long long k32_io_sys_named_pipe_open(const char* name, int name_len)
 long long kernel32_pipe_ext_op(unsigned long long op, unsigned long long a, unsigned long long b);
 long long kernel32_pipe_ext_op(unsigned long long op, unsigned long long a, unsigned long long b)
 {
-    (void)a;
     (void)b;
+    if (op == 21u) /* kWin32ExtFileDuplicate */
+    {
+        const int s = ih_slot((long long)a);
+        const long long dup = s < 0 ? -1 : ialloc_h(g_ihandles[s].fidx, g_ihandles[s].access, g_ihandles[s].share);
+        if (dup > 0)
+        {
+            g_ihandles[ih_slot(dup)].pos = g_ihandles[s].pos;
+            g_ihandles[ih_slot(dup)].pipe = g_ihandles[s].pipe;
+        }
+        return dup;
+    }
     if (op != 17u) /* kWin32ExtNamedPipeListed */
         return -1;
     ++g_np_polls;
@@ -446,11 +471,14 @@ HANDLE LocalFree(HANDLE h)
     free(h);
     return (HANDLE)0;
 }
+static int g_alloc_fail_at = 0; /* n: the n-th VirtualAlloc from now fails */
 void* VirtualAlloc(void* addr, SIZE_T sz, DWORD at, DWORD prot)
 {
     (void)addr;
     (void)at;
     (void)prot;
+    if (g_alloc_fail_at > 0 && --g_alloc_fail_at == 0)
+        return (void*)0;
     return calloc(1u, sz ? (size_t)sz : 1u);
 }
 BOOL VirtualFree(void* addr, SIZE_T sz, DWORD ft)
@@ -704,8 +732,160 @@ static void test_mapping_writes_reach_the_file(void)
     W2A_EXPECT(UnmapViewOfFile(view));
     W2A_EXPECT(memcmp(g_ifiles[0].data, "BAAA", 4u) == 0 && g_ifiles[0].size == 4);
     W2A_EXPECT(CloseHandle(m));
-    /* The mapping held the last reference to the file handle. */
-    W2A_EXPECT(!g_ihandles[0].open);
+    /* The mapping held the last handle to the file. */
+    W2A_EXPECT(io_open_handles() == 0);
+}
+
+/* _close, fclose and NtClose close a file with the system call; kernel32 does
+ * not see it. */
+static void close_past_kernel32(HANDLE h)
+{
+    W2A_EXPECT(ih_slot((long long)h) >= 0);
+    (void)NtClose(h);
+}
+
+static void test_mapping_outlives_a_close_past_kernel32(void)
+{
+    reset_io_vfs();
+    iseed("/disk/0/crt.bin", 4);
+    memcpy(g_ifiles[0].data, "AAAA", 4u);
+
+    /* The usual mmap wrapper: map, close the file, store, unmap. */
+    HANDLE f = open_rw("C:\\crt.bin");
+    HANDLE m = CreateFileMappingW(f, (void*)0, 0x04u, 0u, 0u, (const WCHAR_t*)0);
+    char* view = (char*)MapViewOfFile(m, 0x0002u, 0u, 0u, 0u);
+    W2A_EXPECT(view != (char*)0);
+    if (view == (char*)0)
+        return;
+    close_past_kernel32(f);
+    view[0] = 'B';
+    W2A_EXPECT(UnmapViewOfFile(view));
+    W2A_EXPECT(memcmp(g_ifiles[0].data, "BAAA", 4u) == 0);
+    W2A_EXPECT(CloseHandle(m));
+    W2A_EXPECT(io_open_handles() == 0);
+
+    /* Closed before the view exists, by a handle kernel32 never opened, and
+     * the mapping handle goes before the view does. */
+    f = (HANDLE)k32_io_sys_file_open("/disk/0/crt.bin", 15u, 0xC0000000u, 0u);
+    m = CreateFileMappingW(f, (void*)0, 0x04u, 0u, 0u, (const WCHAR_t*)0);
+    close_past_kernel32(f);
+    view = (char*)MapViewOfFile(m, 0x0002u, 0u, 0u, 0u);
+    W2A_EXPECT(view != (char*)0);
+    if (view == (char*)0)
+        return;
+    W2A_EXPECT(CloseHandle(m));
+    view[1] = 'C';
+    W2A_EXPECT(FlushViewOfFile(view, 0u));
+    W2A_EXPECT(memcmp(g_ifiles[0].data, "BCAA", 4u) == 0);
+    view[2] = 'D';
+    kernel32_flush_mapped_views(); /* what ExitProcess runs */
+    W2A_EXPECT(memcmp(g_ifiles[0].data, "BCDA", 4u) == 0);
+    view[3] = 'E';
+    W2A_EXPECT(UnmapViewOfFile(view));
+    W2A_EXPECT(memcmp(g_ifiles[0].data, "BCDE", 4u) == 0);
+    W2A_EXPECT(io_open_handles() == 0);
+}
+
+/* What kernel32 notes about a file must not stay behind for a closed handle. */
+static void test_closes_past_kernel32_leave_the_tables_usable(void)
+{
+    reset_io_vfs();
+    iseed("/disk/0/many.bin", 1);
+    int lost = 0;
+    for (int i = 0; i < 200; ++i)
+    {
+        const HANDLE f = open_rw("C:\\many.bin");
+        const HANDLE m = CreateFileMappingW(f, (void*)0, 0x04u, 0u, 0u, (const WCHAR_t*)0);
+        unsigned char* view = (unsigned char*)MapViewOfFile(m, 0x0002u, 0u, 0u, 0u);
+        if (view == (unsigned char*)0)
+        {
+            ++lost;
+            break;
+        }
+        view[0] = (unsigned char)(i + 1);
+        /* Half of the time the harmless order: the file goes last. */
+        if ((i & 1) != 0)
+            close_past_kernel32(f);
+        (void)UnmapViewOfFile(view);
+        (void)CloseHandle(m);
+        if ((i & 1) == 0)
+            close_past_kernel32(f);
+        lost += g_ifiles[0].data[0] != (unsigned char)(i + 1);
+    }
+    W2A_EXPECT(lost == 0);
+    W2A_EXPECT(io_open_handles() == 0);
+
+    /* A handle opened for reading is still known as that... */
+    HANDLE f = CreateFileA("C:\\many.bin", 0x80000000u /* GENERIC_READ */, 0u, (void*)0, 3u, 0u, (HANDLE)0);
+    g_w2a_last_error = 0u;
+    W2A_EXPECT(CreateFileMappingW(f, (void*)0, 0x04u, 0u, 0u, (const WCHAR_t*)0) == (HANDLE)0);
+    W2A_EXPECT(g_w2a_last_error == 5u);
+    /* ...and its aliases are still counted. */
+    HANDLE dup = (HANDLE)0;
+    W2A_EXPECT(DuplicateHandle((HANDLE)-1, f, (HANDLE)-1, &dup, 0, 0, 0x2u));
+    W2A_EXPECT(CloseHandle(f) && io_open_handles() == 1);
+    W2A_EXPECT(CloseHandle(dup) && io_open_handles() == 0);
+
+    /* An alias of a file that a C runtime opened does not make it read-only. */
+    f = (HANDLE)k32_io_sys_file_open("/disk/0/many.bin", 16u, 0xC0000000u, 0u);
+    W2A_EXPECT(DuplicateHandle((HANDLE)-1, f, (HANDLE)-1, &dup, 0, 0, 0x2u));
+    const HANDLE m = CreateFileMappingW(f, (void*)0, 0x04u, 0u, 0u, (const WCHAR_t*)0);
+    W2A_EXPECT(m != (HANDLE)0);
+    W2A_EXPECT(CloseHandle(m) && CloseHandle(f) && CloseHandle(dup) && io_open_handles() == 0);
+
+    /* The same for completion ports: 16 associations, each file closed. */
+    g_iocp[0].in_use = 1;
+    g_iocp[0].refs = 1;
+    int unbound = 0;
+    for (int i = 0; i < 40; ++i)
+    {
+        /* One file stays open, so the others move through the slots. */
+        const HANDLE file = open_rw("C:\\many.bin");
+        (void)CreateIoCompletionPort(file, (HANDLE)0x8000, 7u, 0u);
+        unbound += win32_iocp_lookup_binding(file) < 0;
+        if (i != 20)
+            (void)CloseHandle(file);
+    }
+    W2A_EXPECT(unbound == 0);
+    W2A_EXPECT(CloseHandle((HANDLE)0x8000));
+}
+
+/* A mapping that cannot be made leaves no handle and an unchanged file. */
+static void test_failed_mapping_keeps_no_handle(void)
+{
+    reset_io_vfs();
+    iseed("/disk/0/fail.bin", 4);
+    HANDLE f = open_rw("C:\\fail.bin");
+
+    for (int nth = 1; nth <= 2; ++nth)
+    {
+        g_alloc_fail_at = nth;
+        g_w2a_last_error = 0u;
+        W2A_EXPECT(CreateFileMappingW(f, (void*)0, 0x04u, 0u, 5000u, (const WCHAR_t*)0) == (HANDLE)0);
+        W2A_EXPECT(g_w2a_last_error == 8u && io_open_handles() == 1 && g_ifiles[0].size == 4);
+        g_alloc_fail_at = 0;
+    }
+
+    g_io_fail_all_trunc = 1;
+    W2A_EXPECT(CreateFileMappingW(f, (void*)0, 0x04u, 0u, 5000u, (const WCHAR_t*)0) == (HANDLE)0);
+    W2A_EXPECT(g_w2a_last_error == 112u && io_open_handles() == 1);
+    g_io_fail_all_trunc = 0;
+
+    g_io_fail_reads = 1;
+    W2A_EXPECT(CreateFileMappingW(f, (void*)0, 0x04u, 0u, 0u, (const WCHAR_t*)0) == (HANDLE)0);
+    W2A_EXPECT(g_w2a_last_error == 30u && io_open_handles() == 1);
+    g_io_fail_reads = 0;
+
+    /* The process has no file handle left: refused at once, not lost later. */
+    while (ialloc_h(0, 0xC0000000u, 0u) > 0)
+    {
+    }
+    g_w2a_last_error = 0u;
+    W2A_EXPECT(CreateFileMappingW(f, (void*)0, 0x04u, 0u, 5000u, (const WCHAR_t*)0) == (HANDLE)0);
+    W2A_EXPECT(g_w2a_last_error == 8u && g_ifiles[0].size == 4);
+    /* A read-only mapping has read all it needs and takes no handle. */
+    const HANDLE m = CreateFileMappingW(f, (void*)0, 0x02u /* PAGE_READONLY */, 0u, 0u, (const WCHAR_t*)0);
+    W2A_EXPECT(m != (HANDLE)0 && CloseHandle(m));
 }
 
 /* A flush saves at once, writes only what changed, and reports a failure. */
@@ -941,6 +1121,9 @@ static void test_duplicated_process_handle_survives_one_close(void)
 int main(void)
 {
     test_mapping_writes_reach_the_file();
+    test_mapping_outlives_a_close_past_kernel32();
+    test_closes_past_kernel32_leave_the_tables_usable();
+    test_failed_mapping_keeps_no_handle();
     test_flush_view_of_file();
     test_mapping_grows_the_file();
     test_writecopy_mapping_leaves_the_file();
