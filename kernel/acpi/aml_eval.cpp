@@ -1424,9 +1424,9 @@ void SetInt(AmlValue& v, u64 integer)
 }
 
 // Operators with one source: Store and CopyObject (values are copies in this
-// model, so the two do the same), SizeOf, DerefOf, ObjectType, ToInteger, and
-// ToBuffer / ToHexString / ToDecimalString / ToString as the identity (callers
-// on this path want the bytes).
+// model, so the two do the same), SizeOf, DerefOf, ObjectType, ToInteger,
+// ToString (which has a length operand as well), and ToBuffer / ToHexString /
+// ToDecimalString as the identity (callers on this path want the bytes).
 #if !defined(_MSC_VER)
 [[gnu::noinline]]
 #endif
@@ -1456,13 +1456,29 @@ bool EvalOneSource(u8 op, const u8* p, u32 len, u32& pos, EvalState& st, AmlValu
         out = v;
         return true;
     }
+    u64 limit = 0;
+    if (op == 0x9C && !ReadIntArg(p, len, pos, st, limit)) // ToString(Source, LengthArg, Target)
+        return false;
     Target t;
     if (!ReadTarget(p, len, pos, st, t))
         return false;
     if (op == 0x99) // ToInteger
+    {
         SetInt(out, AsInteger(v));
+    }
+    else if (op == 0x9C && (v.type == AmlType::Buffer || v.type == AmlType::String))
+    {
+        // Up to LengthArg characters (Ones: no limit), or up to the first NUL.
+        // The last byte stays 0, as in every string here.
+        ClearValue(out);
+        out.type = AmlType::String;
+        for (; out.len < v.len && out.len < limit && out.len + 1u < kAmlBufCap && v.bytes[out.len] != 0u; ++out.len)
+            out.bytes[out.len] = v.bytes[out.len];
+    }
     else
+    {
         out = v;
+    }
     StoreToTarget(t, out, st);
     return true;
 }
