@@ -1279,7 +1279,8 @@ disk quotas, and NFSv3 client have all landed — see owning pages under
   on the IPv4 datapath because `FwEvaluatePacket` has no caller — wire NAT
   into `stack.cpp` ingress/egress or call `FwEvaluatePacket` there. No bridge
   code exists in `kernel/net`.)
-- **Wi-Fi depth** — roaming and first real hardware `WirelessDevice` driver
+- **Wi-Fi depth** — roaming, the group key handshake (after an AP rekeys its
+  GTK, broadcast frames are lost) and first real hardware `WirelessDevice` driver
   (`ath9k_htc` HTC/WMI or `iwlwifi` live rings; software CCMP-128 default +
   GCMP-128 data plane, WPA3-SAE, and iwlwifi firmware load landed).
   (backlog: `ledger-roadmap:tier5-roadmap-claims-landed-features-open`,

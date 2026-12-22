@@ -142,7 +142,7 @@ copying into a bounded scratch array. `Pbkdf2HmacSha1/256` and
 
 PBKDF2 hashes the inner and outer HMAC key pads once per call and copies those
 two hash states for every iteration: two compressions each instead of four, so
-a WPA2 PMK takes 16,390 instead of 32,768
+a WPA2 PMK takes 16,386 instead of 32,768
 (`tests/host/test_pbkdf2_midstates.cpp` counts them).
 
 ## Threading and Locking
