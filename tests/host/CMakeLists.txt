@@ -8905,6 +8905,8 @@ host_kernel_function(lg_spawn_thread_out subsystems/win32/spawn_syscall.cpp "boo
 host_kernel_function(lg_spawn_thread_out subsystems/win32/spawn_syscall.cpp "bool PrepareChildStdio" lg_prepare_child_stdio)
 host_kernel_function_optional(lg_spawn_thread_out subsystems/win32/spawn_syscall.cpp "u64 ReserveSpawnThreadRow"
                               lg_reserve_spawn_thread_row)
+host_kernel_function_optional(lg_spawn_thread_out subsystems/win32/spawn_syscall.cpp "void ReleaseSpawnThreadRow"
+                              lg_release_spawn_thread_row)
 
 # NT translator syscall numbers must agree with the generated NT table, and the
 # ntdll NtSetInformationThread facade must reach NtDoSetInformationThread.

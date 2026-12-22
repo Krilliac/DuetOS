@@ -751,6 +751,10 @@ __declspec(dllexport) DWORD WaitForMultipleObjects(DWORD nCount, const HANDLE* l
                        "D"((long long)(unsigned long long)nCount), "S"((long long)(UINT_PTR)lpHandles),
                        "d"((long long)(unsigned long long)bWaitAll), "r"(r10_reg)
                      : "memory");
+    /* WAIT_FAILED: a bad count, else a handle the kernel cannot wait on (a
+     * closed or stale process handle fails the whole wait). */
+    if ((DWORD)rv == 0xFFFFFFFFu)
+        SetLastError(nCount == 0 || nCount > 64 ? 87u /* ERROR_INVALID_PARAMETER */ : 6u /* ERROR_INVALID_HANDLE */);
     return (DWORD)rv;
 }
 

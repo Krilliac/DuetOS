@@ -141,6 +141,7 @@ u64 InheritOneStdHandle(core::Process*, core::Process*, u64)
 }
 
 #include "lg_reserve_spawn_thread_row.inc"
+#include "lg_release_spawn_thread_row.inc"
 #include "lg_prepare_child_stdio.inc"
 #include "lg_publish_spawn_thread_out.inc"
 } // namespace
@@ -162,9 +163,10 @@ u64 PreparedThreadRow()
     return g_context.thread_row;
 }
 
-bool PublishForTest(core::Process* p, u64 tid, u64 user, const u64* process_handle = nullptr)
+bool PublishForTest(core::Process* p, u64 tid, u64 user, const u64* process_handle = nullptr,
+                    u64 reserved_row = core::Process::kWin32ForeignThreadCap)
 {
-    return PublishSpawnThreadOut(p, tid, user, process_handle);
+    return PublishSpawnThreadOut(p, tid, user, process_handle, reserved_row);
 }
 } // namespace duetos::subsystems::win32
 
@@ -250,6 +252,18 @@ int main()
     EXPECT_EQ(UsedRows(), 1u);
     EXPECT_TRUE(g_proc.win32_foreign_threads[0].spawned_child);
     EXPECT_EQ(g_proc.win32_foreign_threads[0].tid, 0u);
+
+    // Publishing fills the reserved row instead of claiming a second one.
+    EXPECT_TRUE(PublishForTest(&g_proc, 700, kGoodUser, &proc_handle, PreparedThreadRow()));
+    EXPECT_EQ(UsedRows(), 1u);
+    EXPECT_EQ(g_copied[0], core::Process::kWin32ForeignThreadBase);
+    EXPECT_EQ(g_proc.win32_foreign_threads[0].tid, 700u);
+
+    // A faulting copy-out releases the reserved row too.
+    Reset();
+    EXPECT_TRUE(PrepareForTest(&g_proc, &child, true));
+    EXPECT_TRUE(!PublishForTest(&g_proc, 701, 0, &proc_handle, PreparedThreadRow()));
+    EXPECT_EQ(UsedRows(), 0u);
 
     return ::duetos_host_test::finish_main("lg_spawn_thread_out");
 }

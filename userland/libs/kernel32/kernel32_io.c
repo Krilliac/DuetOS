@@ -1,3 +1,4 @@
+#include "../common/duet_handle_bands.h"
 #include "kernel32_internal.h"
 #include "kernel32_wpath.h"
 
@@ -141,6 +142,37 @@ static void file_meta_record(HANDLE h, DWORD desired_access)
         g_file_meta[idx].desired_access = desired_access;
         g_file_meta[idx].refs = 1;
     }
+}
+
+/* A process handle is one kernel row and DuplicateHandle hands the same value
+ * back, so kernel32 counts the extra aliases and CloseHandle drops one of them
+ * before it closes the row. Word per slot: (handle << 32) | extra aliases, so
+ * a later handle in the same slot starts from zero. */
+static unsigned long long g_process_aliases[DUET_PROCESS_HANDLE_ROWS];
+
+static void process_alias_add(unsigned long long handle)
+{
+    unsigned long long* word = &g_process_aliases[(handle & 0xFFFULL) - DUET_PROCESS_HANDLE_TAG];
+    unsigned long long seen = __atomic_load_n(word, __ATOMIC_ACQUIRE);
+    unsigned long long next;
+    do
+    {
+        const unsigned long long extra = (seen >> 32) == handle ? (seen & 0xFFFFFFFFULL) : 0ULL;
+        next = (handle << 32) | (extra + 1ULL);
+    } while (!__atomic_compare_exchange_n(word, &seen, next, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE));
+}
+
+/* 1 if an alias was dropped and the handle must stay open. */
+static int process_alias_drop(unsigned long long handle)
+{
+    unsigned long long* word = &g_process_aliases[(handle & 0xFFFULL) - DUET_PROCESS_HANDLE_TAG];
+    unsigned long long seen = __atomic_load_n(word, __ATOMIC_ACQUIRE);
+    while ((seen >> 32) == handle && (seen & 0xFFFFFFFFULL) != 0)
+    {
+        if (__atomic_compare_exchange_n(word, &seen, seen - 1ULL, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            return 1;
+    }
+    return 0;
 }
 
 /* CreateFileMappingW / OpenFileMappingW / MapViewOfFile / UnmapViewOfFile:
@@ -2076,8 +2108,8 @@ __declspec(dllexport) BOOL HeapQueryInformation(HANDLE heap, int info_class, voi
     return 0;
 }
 
-/* DuplicateHandle — refcount intra-process duplicates of tracked file
- * handles and file-mapping handles so closing one alias does not close
+/* DuplicateHandle — refcount intra-process duplicates of tracked file,
+ * file-mapping, IOCP and process handles so closing one alias does not close
  * the underlying kernel handle while another owner still holds it. */
 __declspec(dllexport) BOOL DuplicateHandle(HANDLE src_proc, HANDLE src, HANDLE dst_proc, HANDLE* dst, DWORD access,
                                            BOOL inherit, DWORD opts)
@@ -2114,6 +2146,10 @@ __declspec(dllexport) BOOL DuplicateHandle(HANDLE src_proc, HANDLE src, HANDLE d
                 return 0;
             }
             g_iocp[slot].refs += 1;
+        }
+        else if (duet_is_process_handle(src_raw))
+        {
+            process_alias_add(src_raw);
         }
         else if (kernel32_is_file_handle(src_raw))
         {
@@ -3539,6 +3575,11 @@ static int kernel32_try_close_local(HANDLE h, BOOL* out_ok)
             if (g_iocp_bindings[i].in_use && g_iocp_bindings[i].iocp_handle == h)
                 g_iocp_bindings[i].in_use = 0;
         }
+        *out_ok = 1;
+        return 1;
+    }
+    if (duet_is_process_handle(handle_v) && process_alias_drop(handle_v))
+    {
         *out_ok = 1;
         return 1;
     }

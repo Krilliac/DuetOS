@@ -25,7 +25,9 @@ inline constexpr u64 kProcessSpawnFlagOutThread = 1ULL << 3;
 // Install a retained Win32ProcessHandle for the child into the caller before
 // the child is published (closing the race where a short-lived child is reaped
 // before a post-spawn `SYS_PROCESS_OPEN(pid)`); a full handle table aborts the
-// spawn. The flags select the layout written to `user_out_thread`:
+// spawn. So does a full foreign-thread table for Suspended | OutThread, since
+// only hThread can start such a child (a running spawn then reports
+// thread_handle 0). The flags select the layout written to `user_out_thread`:
 //   OutThread               {u64 thread_handle, u64 thread_id}
 //   OutProcess              {u64 process_handle}
 //   OutThread | OutProcess  {u64 thread_handle, u64 thread_id, u64 process_handle}
