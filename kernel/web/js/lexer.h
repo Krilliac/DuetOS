@@ -137,6 +137,23 @@ enum class Tok : u8
     AndAnd, // &&
     OrOr,   // ||
     Not,    // !
+
+    Amp,      // &
+    Pipe,     // |
+    Caret,    // ^
+    Tilde,    // ~
+    Shl,      // <<
+    Shr,      // >>
+    UShr,     // >>>
+    StarStar, // **
+
+    AmpEq,      // &=
+    PipeEq,     // |=
+    CaretEq,    // ^=
+    ShlEq,      // <<=
+    ShrEq,      // >>=
+    UShrEq,     // >>>=
+    StarStarEq, // **=
 };
 
 // Kept to 32 bytes: a script's whole token array sits in the page's small JS

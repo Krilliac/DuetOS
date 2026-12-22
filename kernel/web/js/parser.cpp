@@ -87,6 +87,10 @@ struct Parser
     u32 swContNameLen = 0;
     u32 switchDepth = 0; // lexical switch nesting; uniquifies swContName
 
+    // The expression most recently closed by `)`: `(-2) ** 2` is legal and
+    // `-2 ** 2` is not, but both parse to the same node.
+    const AstNode* parenExpr = nullptr;
+
     u32 tmpCounter = 0; // uniquifies hidden %t<N> temporaries
     bool noIn = false;  // for-statement init: `in` is not a binary operator
 
@@ -718,6 +722,8 @@ struct BinInfo
     int bp;
 };
 
+constexpr int kPowBp = 12; // `**`, the only right-associative one
+
 BinInfo BinOpOf(Tok k)
 {
     switch (k)
@@ -726,36 +732,50 @@ BinInfo BinOpOf(Tok k)
         return {Op::Or, 2};
     case Tok::AndAnd:
         return {Op::And, 3};
+    case Tok::Pipe:
+        return {Op::BitOr, 4};
+    case Tok::Caret:
+        return {Op::BitXor, 5};
+    case Tok::Amp:
+        return {Op::BitAnd, 6};
     case Tok::EqEq:
-        return {Op::EqEq, 4};
+        return {Op::EqEq, 7};
     case Tok::NotEq:
-        return {Op::NotEq, 4};
+        return {Op::NotEq, 7};
     case Tok::EqEqEq:
-        return {Op::StrictEq, 4};
+        return {Op::StrictEq, 7};
     case Tok::NotEqEq:
-        return {Op::StrictNotEq, 4};
+        return {Op::StrictNotEq, 7};
     case Tok::Lt:
-        return {Op::Lt, 5};
+        return {Op::Lt, 8};
     case Tok::Gt:
-        return {Op::Gt, 5};
+        return {Op::Gt, 8};
     case Tok::LtEq:
-        return {Op::Le, 5};
+        return {Op::Le, 8};
     case Tok::GtEq:
-        return {Op::Ge, 5};
+        return {Op::Ge, 8};
     case Tok::KwIn:
-        return {Op::In, 5};
+        return {Op::In, 8};
     case Tok::KwInstanceof:
-        return {Op::Instanceof, 5};
+        return {Op::Instanceof, 8};
+    case Tok::Shl:
+        return {Op::Shl, 9};
+    case Tok::Shr:
+        return {Op::Shr, 9};
+    case Tok::UShr:
+        return {Op::UShr, 9};
     case Tok::Plus:
-        return {Op::Add, 6};
+        return {Op::Add, 10};
     case Tok::Minus:
-        return {Op::Sub, 6};
+        return {Op::Sub, 10};
     case Tok::Star:
-        return {Op::Mul, 7};
+        return {Op::Mul, 11};
     case Tok::Slash:
-        return {Op::Div, 7};
+        return {Op::Div, 11};
     case Tok::Percent:
-        return {Op::Mod, 7};
+        return {Op::Mod, 11};
+    case Tok::StarStar:
+        return {Op::Pow, kPowBp};
     default:
         return {Op::None, 0};
     }
@@ -1846,6 +1866,7 @@ AstNode* ParsePrimary(Parser& p)
         p.Adv();
         AstNode* e = ParseExpr(p);
         p.Expect(Tok::RParen, "expected ')'");
+        p.parenExpr = e;
         return e;
     }
     case Tok::LBracket:
@@ -2094,6 +2115,9 @@ AstNode* ParseUnary(Parser& p)
     case Tok::Not:
         op = Op::NotOp;
         break;
+    case Tok::Tilde:
+        op = Op::BitNot;
+        break;
     case Tok::KwTypeof:
         op = Op::Typeof;
         break;
@@ -2142,8 +2166,24 @@ AstNode* ParseBinary(Parser& p, int minBp)
         if (bi.op == Op::None || bi.bp < minBp || (bi.op == Op::In && p.noIn))
             break;
         Op op = bi.op;
+        if (op == Op::Pow && (lhs->kind == Ast::Unary || lhs->kind == Ast::Delete) && lhs != p.parenExpr)
+        {
+            p.Fail("a unary operand of '**' needs parentheses");
+            return nullptr;
+        }
         p.Adv();
-        AstNode* rhs = ParseBinary(p, bi.bp + 1);
+        AstNode* rhs = nullptr;
+        if (op == Op::Pow)
+        {
+            ParseRecurseGuard recurseGuard(p); // right-associative: one level per operator
+            if (ParseStackExhausted(p))
+                return nullptr;
+            rhs = ParseBinary(p, kPowBp);
+        }
+        else
+        {
+            rhs = ParseBinary(p, bi.bp + 1);
+        }
         if (!p.ok)
             return nullptr;
         bool logical = (op == Op::And || op == Op::Or);
@@ -2201,6 +2241,20 @@ Op AssignOpOf(Tok k)
         return Op::AssignDiv;
     case Tok::PercentEq:
         return Op::AssignMod;
+    case Tok::StarStarEq:
+        return Op::AssignPow;
+    case Tok::AmpEq:
+        return Op::AssignBitAnd;
+    case Tok::PipeEq:
+        return Op::AssignBitOr;
+    case Tok::CaretEq:
+        return Op::AssignBitXor;
+    case Tok::ShlEq:
+        return Op::AssignShl;
+    case Tok::ShrEq:
+        return Op::AssignShr;
+    case Tok::UShrEq:
+        return Op::AssignUShr;
     default:
         return Op::None;
     }

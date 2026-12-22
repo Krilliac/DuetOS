@@ -119,6 +119,21 @@ enum class Op : u8
     In,         // binary `in`
     Instanceof, // binary `instanceof`
     Void,       // unary `void`
+    BitNot,     // unary `~`
+    Pow,        // `**`
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,  // `>>`, sign-propagating
+    UShr, // `>>>`
+    AssignPow,
+    AssignBitAnd,
+    AssignBitOr,
+    AssignBitXor,
+    AssignShl,
+    AssignShr,
+    AssignUShr,
 };
 
 struct AstNode

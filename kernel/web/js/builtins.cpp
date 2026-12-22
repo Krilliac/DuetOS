@@ -6630,34 +6630,7 @@ Result<JsValue> CallNative(Interp& I, u16 id, const JsValue& recv, const JsValue
         return best;
     }
     case kMathPow:
-    {
-        JsValue b = ArgOr(args, argc, 0);
-        JsValue e = ArgOr(args, argc, 1);
-        // exact integer fast-path for small non-negative exponents, promoting to
-        // Sf32 if the product would exceed JS's safe-integer range (2^53 - 1).
-        if (b.IsNumber() && b.as.num.isInt && e.IsNumber() && e.as.num.isInt && e.as.num.ival >= 0 &&
-            e.as.num.ival < 31)
-        {
-            constexpr i64 kSafeMax = (1LL << 53) - 1;
-            const i64 base = b.as.num.ival;
-            const u64 absBase = base < 0 ? static_cast<u64>(-(base + 1)) + 1ULL : static_cast<u64>(base);
-            i64 r = 1;
-            bool overflow = false;
-            for (i64 k = 0; k < e.as.num.ival; ++k)
-            {
-                const u64 absR = r < 0 ? static_cast<u64>(-(r + 1)) + 1ULL : static_cast<u64>(r);
-                if (absBase != 0 && absR > static_cast<u64>(kSafeMax) / absBase)
-                {
-                    overflow = true;
-                    break;
-                }
-                r *= base;
-            }
-            if (!overflow)
-                return JsValue::Int(r);
-        }
-        return JsValue::Float(Sf32Pow(NumberToSf32(b), NumberToSf32(e)));
-    }
+        return NumPow(ArgOr(args, argc, 0), ArgOr(args, argc, 1));
     case kMathSqrt:
         return JsValue::Float(Sf32Sqrt(NumberToSf32(ArgOr(args, argc, 0))));
     case kMathSin:

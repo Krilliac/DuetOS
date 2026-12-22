@@ -142,6 +142,53 @@ JsValue NumNeg(const JsValue& a)
     return JsValue::Float(Sf32Neg(NumberToSf32(a)));
 }
 
+JsValue NumPow(const JsValue& base, const JsValue& exp)
+{
+    // Exact integer path for small non-negative exponents, promoting to Sf32
+    // when the product would exceed JS's safe-integer range (2^53 - 1).
+    if (base.IsNumber() && base.as.num.isInt && exp.IsNumber() && exp.as.num.isInt && exp.as.num.ival >= 0 &&
+        exp.as.num.ival < 64)
+    {
+        constexpr i64 kSafeMax = (1LL << 53) - 1;
+        const i64 b = base.as.num.ival;
+        const u64 absBase = b < 0 ? static_cast<u64>(-(b + 1)) + 1ULL : static_cast<u64>(b);
+        i64 r = 1;
+        bool overflow = false;
+        for (i64 k = 0; k < exp.as.num.ival; ++k)
+        {
+            const u64 absR = r < 0 ? static_cast<u64>(-(r + 1)) + 1ULL : static_cast<u64>(r);
+            if (absBase != 0 && absR > static_cast<u64>(kSafeMax) / absBase)
+            {
+                overflow = true;
+                break;
+            }
+            r *= b;
+        }
+        if (!overflow)
+            return JsValue::Int(r);
+    }
+    return JsValue::Float(Sf32Pow(NumberToSf32(base), NumberToSf32(exp)));
+}
+
+u32 NumToU32(const JsValue& v)
+{
+    if (v.as.num.isInt)
+        return static_cast<u32>(static_cast<u64>(v.as.num.ival)); // two's complement: already modulo 2^32
+    const u32 bits = v.as.num.fval.bits;
+    const u32 biased = (bits >> 23) & 0xFFu;
+    if (biased == 0xFFu || biased < 127u)
+        return 0; // NaN, infinity, or |x| < 1
+    // |x| = mant * 2^shift with a 24-bit mantissa; dropping bits truncates.
+    const u32 mant = (bits & 0x7FFFFFu) | 0x800000u;
+    const i32 shift = static_cast<i32>(biased) - 150;
+    u32 mag = 0;
+    if (shift < 0)
+        mag = mant >> -shift;
+    else if (shift < 32)
+        mag = mant << shift;
+    return (bits >> 31) != 0 ? 0u - mag : mag;
+}
+
 bool NumIsNaN(const JsValue& v)
 {
     return v.type == JsType::Number && !v.as.num.isInt && Sf32IsNaN(v.as.num.fval);

@@ -907,6 +907,14 @@ Tok ScanOperator(Scanner& sc)
 {
     char c = sc.Adv();
     char d = sc.Peek();
+    // Consumes `next` when it follows.
+    const auto eat = [&sc](char next)
+    {
+        if (sc.Peek() != next)
+            return false;
+        sc.Adv();
+        return true;
+    };
     switch (c)
     {
     case '(':
@@ -962,12 +970,9 @@ Tok ScanOperator(Scanner& sc)
         }
         return Tok::Minus;
     case '*':
-        if (d == '=')
-        {
-            sc.Adv();
-            return Tok::StarEq;
-        }
-        return Tok::Star;
+        if (eat('*'))
+            return eat('=') ? Tok::StarStarEq : Tok::StarStar;
+        return eat('=') ? Tok::StarEq : Tok::Star;
     case '/':
         if (d == '=')
         {
@@ -1012,33 +1017,29 @@ Tok ScanOperator(Scanner& sc)
         }
         return Tok::Not;
     case '<':
-        if (d == '=')
-        {
-            sc.Adv();
-            return Tok::LtEq;
-        }
-        return Tok::Lt;
+        if (eat('<'))
+            return eat('=') ? Tok::ShlEq : Tok::Shl;
+        return eat('=') ? Tok::LtEq : Tok::Lt;
     case '>':
-        if (d == '=')
+        if (eat('>'))
         {
-            sc.Adv();
-            return Tok::GtEq;
+            if (eat('>'))
+                return eat('=') ? Tok::UShrEq : Tok::UShr;
+            return eat('=') ? Tok::ShrEq : Tok::Shr;
         }
-        return Tok::Gt;
+        return eat('=') ? Tok::GtEq : Tok::Gt;
     case '&':
-        if (d == '&')
-        {
-            sc.Adv();
+        if (eat('&'))
             return Tok::AndAnd;
-        }
-        return Tok::Error;
+        return eat('=') ? Tok::AmpEq : Tok::Amp;
     case '|':
-        if (d == '|')
-        {
-            sc.Adv();
+        if (eat('|'))
             return Tok::OrOr;
-        }
-        return Tok::Error;
+        return eat('=') ? Tok::PipeEq : Tok::Pipe;
+    case '^':
+        return eat('=') ? Tok::CaretEq : Tok::Caret;
+    case '~':
+        return Tok::Tilde;
     default:
         return Tok::Error;
     }

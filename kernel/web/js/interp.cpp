@@ -766,6 +766,41 @@ Result<JsValue> EvalBinaryOp(Interp& I, Op op, JsValue a, JsValue b)
         }
     }
 
+    switch (op)
+    {
+    case Op::Pow:
+    case Op::BitAnd:
+    case Op::BitOr:
+    case Op::BitXor:
+    case Op::Shl:
+    case Op::Shr:
+    case Op::UShr:
+    {
+        JS_TRY_ASSIGN(const JsValue na, ToNumber(I, a));
+        JS_TRY_ASSIGN(const JsValue nb, ToNumber(I, b));
+        if (op == Op::Pow)
+            return NumPow(na, nb);
+        const u32 x = NumToU32(na);
+        const u32 y = NumToU32(nb);
+        if (op == Op::UShr)
+            return JsValue::Int(x >> (y & 31u)); // the only one with an unsigned result
+        u32 bits = 0;
+        if (op == Op::BitAnd)
+            bits = x & y;
+        else if (op == Op::BitOr)
+            bits = x | y;
+        else if (op == Op::BitXor)
+            bits = x ^ y;
+        else if (op == Op::Shl)
+            bits = x << (y & 31u);
+        else
+            bits = static_cast<u32>(static_cast<i32>(x) >> (y & 31u));
+        return JsValue::Int(static_cast<i32>(bits));
+    }
+    default:
+        break;
+    }
+
     if (op == Op::Lt || op == Op::Gt || op == Op::Le || op == Op::Ge)
     {
         if (a.type == JsType::Object)
@@ -823,6 +858,20 @@ Result<JsValue> EvalCompoundOp(Interp& I, Op assignOp, const JsValue& cur, const
         return EvalBinaryOp(I, Op::Div, cur, rhs);
     case Op::AssignMod:
         return EvalBinaryOp(I, Op::Mod, cur, rhs);
+    case Op::AssignPow:
+        return EvalBinaryOp(I, Op::Pow, cur, rhs);
+    case Op::AssignBitAnd:
+        return EvalBinaryOp(I, Op::BitAnd, cur, rhs);
+    case Op::AssignBitOr:
+        return EvalBinaryOp(I, Op::BitOr, cur, rhs);
+    case Op::AssignBitXor:
+        return EvalBinaryOp(I, Op::BitXor, cur, rhs);
+    case Op::AssignShl:
+        return EvalBinaryOp(I, Op::Shl, cur, rhs);
+    case Op::AssignShr:
+        return EvalBinaryOp(I, Op::Shr, cur, rhs);
+    case Op::AssignUShr:
+        return EvalBinaryOp(I, Op::UShr, cur, rhs);
     default:
         return Err{ErrorCode::BadState};
     }
@@ -2122,6 +2171,15 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
                 case Op::NotOp:
                     completeWith(JsValue::Bool(!ToBoolean(result)));
                     break;
+                case Op::BitNot:
+                {
+                    Result<JsValue> nr = ToNumber(I, result);
+                    if (!nr)
+                        failWith(nr.error());
+                    else
+                        completeWith(JsValue::Int(static_cast<i32>(~NumToU32(nr.value()))));
+                    break;
+                }
                 case Op::Void:
                     completeWith(JsValue::Undefined());
                     break;
