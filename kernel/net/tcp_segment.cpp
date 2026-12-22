@@ -202,8 +202,9 @@ static u32 BuildOptionsWithAccEcn(const Tcb& t, u8 flags, u8* opts, u32 opt_budg
                 i += 8;
                 ++picked;
             }
-            for (u32 k = t.oo_count; k-- > 0 && picked < emit;)
+            for (u32 n = t.oo_count; n > 0 && picked < emit; --n)
             {
+                const u32 k = n - 1;
                 if (k == newest)
                     continue;
                 PutBe32(opts + i, t.oo_ranges[k].left);
