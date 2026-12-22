@@ -10,12 +10,18 @@
 // TPM_* alignment bits and DoWinTrackPopup's alignment lines, over the real
 // kernel/drivers/video/menu_layout.h. The private size constants are taken
 // too while the tree still has them, so the fixture builds either way.
+//
+// Also the syscall's label sanitiser: a label may carry its shortcut after a
+// TAB ("Copy\tCtrl+C", menu_layout.h draws it right-aligned), but every byte
+// below 0x20 became '?', so a PE menu showed "Copy?Ctrl+C".
 #include "host_test_helper.h"
 
 #include "drivers/video/menu_layout.h"
 #include "util/types.h"
 
+#include <cstring>
 #include <initializer_list>
+#include <string>
 
 namespace duetos::subsystems::win32
 {
@@ -67,6 +73,38 @@ u32 FillRows(u32 count, u32 separator_a, u32 separator_b)
     return MenuPanelHeightFor(g_tp_items, count);
 }
 
+// The label of one wire item as DoWinTrackPopup stores it for the menu.
+constexpr u32 kTpLabelMax = 32;
+struct TpItemWire
+{
+    char label[kTpLabelMax];
+};
+char g_tp_labels[1][kTpLabelMax + 1] = {};
+
+std::string StoredLabel(const char* wire_label)
+{
+    struct
+    {
+        TpItemWire items[1];
+    } req{};
+    std::strncpy(req.items[0].label, wire_label, kTpLabelMax);
+    const u32 i = 0;
+    const TpItemWire& w = req.items[i];
+#include "tpa_label_sanitise.inc"
+    return g_tp_labels[0];
+}
+
+void TestOneTabReachesTheShortcutColumn()
+{
+    EXPECT_TRUE(StoredLabel("Copy\tCtrl+C") == "Copy\tCtrl+C");
+    // Only the first one is a separator; control bytes still never reach the renderer.
+    EXPECT_TRUE(StoredLabel("A\tB\tC") == "A\tB?C");
+    EXPECT_TRUE(StoredLabel("Bell\x07\n\x7f") == "Bell???");
+    EXPECT_TRUE(StoredLabel("Plain row") == "Plain row");
+    // A label that fills the wire field is cut at the field, not read past it.
+    EXPECT_EQ(StoredLabel("0123456789012345678901234567890\tXYZ").size(), static_cast<size_t>(kTpLabelMax));
+}
+
 void TestABottomAlignedPopupEndsAtItsAnchor()
 {
     constexpr u32 kNone = 99u;
@@ -107,5 +145,6 @@ int main()
 {
     duetos::subsystems::win32::TestABottomAlignedPopupEndsAtItsAnchor();
     duetos::subsystems::win32::TestTheOtherAlignments();
+    duetos::subsystems::win32::TestOneTabReachesTheShortcutColumn();
     return ::duetos_host_test::finish_main("track_popup_align");
 }

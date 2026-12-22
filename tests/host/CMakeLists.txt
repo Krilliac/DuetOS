@@ -12197,3 +12197,6 @@ host_kernel_span_optional(track_popup_align subsystems/win32/window_syscall.cpp
     "constexpr u32 kMenuWidth = 240;" "constexpr u32 kMenuVPadding = 4;" tpa_private_geometry)
 fuvm_extract_span(track_popup_align subsystems/win32/window_syscall.cpp
     "    const u32 menu_h =" "        ay -= static_cast<i64>(menu_h);" tpa_align)
+# video-ui-7: one TAB survives the syscall's label sanitiser, so "Copy\tCtrl+C" reaches the shortcut column.
+fuvm_extract_span(track_popup_align subsystems/win32/window_syscall.cpp
+    "\n        for (u32 c = 0" "        g_tp_labels[i][kTpLabelMax] = '\\0';" tpa_label_sanitise)
