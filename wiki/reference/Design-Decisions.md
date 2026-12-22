@@ -18997,10 +18997,10 @@ Rejected:
 
 ### App windows have a solid body; label ink is chosen by contrast ratio (2026-12-21, fx-solid-body)
 
-- **Decision:** on glass themes `WindowDrawInternal` frosts the body only of a window without a content painter. A window with one (`content_fn`, every kernel app) gets solid `colour_client`, as on the flat themes. `PaintButton` keeps the theme's label colour when it reads at 4.5:1 on both ends of the face as painted, and otherwise takes the ink `PickReadableInk` returns (`kernel/drivers/video/contrast.h`: the WCAG contrast ratio in integer maths).
+- **Decision:** on glass themes `WindowDrawInternal` frosts the body only of a window without a content painter. A window with one (`content_fn`, every kernel app) gets solid `colour_client`, as on the flat themes, and the surface colour an app computes for itself (`AppPaletteFor`, `ResolveAppThemeSurface`) is that same colour, unblended. `PaintButton` keeps the theme's label colour when it reads at 4.5:1 on both ends of the face as painted, and otherwise takes the ink `PickReadableInk` returns (`kernel/drivers/video/contrast.h`: the WCAG contrast ratio in integer maths).
 - **Why:** the body of a painter window was blended with `glass_alpha` and not blurred, on the assumption that the painter covers the client area. Settings paints its right half only, so the sharp text of the window behind stood between its buttons. The label rule compared luma: white on Duet Classic's light grey is 85 luma apart and reads at 1.86:1, and the accent fill of a pressed button failed on eight themes.
-- **Rules out:** a translucent body under app content, with or without blur, and luma-distance thresholds for new ink choices: use `contrast.h`.
-- **Revisit when:** `AppPaletteFor` and `ResolveAppThemeSurface` stop flattening the client colour over `desktop_bg` (see the Roadmap entry); `PickContrastingInk` (`apps/settings.h`) and `ContrastInk` (`alt_tab_hud.cpp`) move to the ratio.
+- **Rules out:** a translucent body under app content, with or without blur; blending an app's surface colour over `desktop_bg` by `glass_alpha` (it put Settings' panel at 0x10151C beside a 0x141A22 body on Duet; host test `app_surface_solid_body`); and luma-distance thresholds for new ink choices: use `contrast.h`.
+- **Revisit when:** `PickContrastingInk` (`apps/settings.h`) and `ContrastInk` (`alt_tab_hud.cpp`) move to the ratio.
 
 Rejected:
 - Blurring the body of painter windows as well: one more blur per app window per compose, and widgets and text would still stand on a ground that changes with whatever lies behind.

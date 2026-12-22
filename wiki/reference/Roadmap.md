@@ -1452,12 +1452,6 @@ profiler have landed — see [Live Updates](../tooling/Live-Updates.md) and
 - **`execd`:** sealed `SourceImage` and `LoadPlan` KObject kinds in `duet_kobject_type` plus replay-ledger commit wiring (`kernel/loader/execd_protocol.h` forbids inlining 18 KiB `LoadPlan` payloads over the 4 KiB endpoint frame cap).
 - **`serviced`:** authenticated `LifecycleBroker` manifest-snapshot, lifecycle-event, and reconciliation command ingress replacing the process-private `kDormantManifest` fixture.
 
-### App palettes still flatten the client colour for a glass body (fx-solid-body)
-
-`AppPaletteFor` (`kernel/drivers/video/app_widgets/app_palette.cpp`) and `ResolveAppThemeSurface` (`kernel/apps/settings.h`) blend `colour_client` over `desktop_bg` by `glass_alpha`, written for the time the window body was blended the same way. The body of an app window is solid `colour_client` now, so a panel an app paints sits a few levels off the body beside it. Measured in Settings on a live boot: 0x10151C on 0x141A22 on Duet, 0xF1F6FD on 0xF4F8FD on Duet Aero Light, one level on Duet Aero, none on Duet Light. The flatten is also why the Image Viewer's dark canvas (0x161A20 in the Duet Light table) is drawn mid-grey, 0x707378.
-
-- **Scope:** drop the flatten in both functions, update the palette host tests that pin the flattened values and the "Relative to the surface" paragraph of `wiki/subsystems/Compositor.md`, and look at every app in the Duet themes.
-
 ### A theme restored from the session leaves the taskbar and Start menu in the old colours (fx-solid-body)
 
 Seen once in a live boot: the session held `theme=duetlight`, the desktop and windows came up light, the dock and the Start menu stayed dark, and `theme duetlight` answered `THEME ALREADY duetlight` without repainting. `ApplyOne` in `kernel/core/session_restore.cpp` calls `ThemeSet` only; whether a `ThemeApplyToAll` follows the restore was not traced.
