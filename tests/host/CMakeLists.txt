@@ -12948,6 +12948,7 @@ if(NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
     host_kernel_function(desktop_compose_screen drivers/video/widget.cpp "bool DesktopOwnsScreen" dcf_desktop_owns_screen)
     host_kernel_function(desktop_compose_screen security/login.cpp "void GuiRepaint" dcf_gui_repaint)
     host_kernel_function(desktop_compose_screen drivers/gpu/svga2.cpp "bool Svga2Poll" dcf_svga2_poll)
+    host_kernel_function(desktop_compose_screen drivers/gpu/svga2.cpp "bool Svga2SetEnabled" dcf_svga2_set_enabled)
     host_kernel_function(desktop_compose_screen security/guard.cpp "const char* KindName" dcf_kind_name)
     host_kernel_function(desktop_compose_screen security/guard.cpp "const char* VerdictName" dcf_verdict_name)
     host_kernel_function(desktop_compose_screen security/guard.cpp "const char* FindingName" dcf_finding_name)
@@ -12957,6 +12958,14 @@ if(NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
     host_kernel_function(desktop_compose_screen security/guard.cpp "bool GuardPromptActive" dcf_prompt_active)
     host_kernel_function(desktop_compose_screen security/guard.cpp "bool GuardPromptHoldOffBegin" dcf_hold_off_begin)
     host_kernel_function(desktop_compose_screen security/guard.cpp "void GuardPromptHoldOffEnd" dcf_hold_off_end)
+endif()
+
+# n-audit-screen: test_guard_prompt_gp, continued (fuvm_extract_span is defined
+# after its own block).
+if(NOT MSVC)
+    # What a timer tick charges to the program: OnApTimerTick and OnTimerTick.
+    fuvm_extract_span(guard_prompt_gp sched/sched.cpp "// IRQ context. The interrupted task consumes it only after its" "                SetNeedResched();\n            }\n        }" gp_ap_tick_charge)
+    fuvm_extract_span(guard_prompt_gp sched/sched.cpp "::duetos::diag::EventTrace(::duetos::diag::kEventIrq, 32," "            SetNeedResched();\n        }\n    }" gp_bsp_tick_charge)
 endif()
 
 # n-audit-screen: the image guard's prompt takes the PS/2 keys from the keyboard

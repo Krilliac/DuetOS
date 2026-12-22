@@ -34,6 +34,15 @@ inline std::mutex g_compositor;
 inline std::atomic<std::thread::id> g_compositor_owner{};
 inline u32 g_login_paints = 0;
 inline std::atomic<duetos::drivers::gpu::DpmsState> g_dpms{duetos::drivers::gpu::DpmsState::On};
+inline std::atomic<u64> g_dpms_transitions{0};
+inline void SetDpms(duetos::drivers::gpu::DpmsState s)
+{
+    g_dpms_transitions += g_dpms.exchange(s) != s;
+}
+// Runs at the top of the prompt's loop: what other CPUs did while its task did
+// not look (g_on_tick runs inside the loop, between its check and the keys).
+inline std::atomic<TickFn> g_on_pass{nullptr};
+inline std::atomic<bool> g_dark_with_enter{false};
 } // namespace fbtest
 
 namespace duetos::arch
@@ -70,6 +79,8 @@ char Ps2KeyboardTryReadChar()
     if (fbtest::g_answer_sent == 1 && now >= from + 2)
     {
         fbtest::g_answer_sent = 2;
+        if (fbtest::g_dark_with_enter)
+            fbtest::SetDpms(duetos::drivers::gpu::DpmsState::Off);
         return '\r';
     }
     return 0;
@@ -100,6 +111,10 @@ AuthSessionSnapshot AuthCurrentSession()
 }
 bool LoginIsActive()
 {
+    // Not from the compose gate, which asks with the compositor lock held.
+    if (const fbtest::TickFn fn = fbtest::g_on_pass;
+        fn != nullptr && fbtest::g_compositor_owner.load() != std::this_thread::get_id())
+        fn(fbtest::g_ticks);
     return fbtest::g_login_active;
 }
 LoginMode LoginCurrentMode()
@@ -136,6 +151,10 @@ DpmsState DpmsGet()
 {
     return fbtest::g_dpms;
 }
+u64 DpmsTransitionCount()
+{
+    return fbtest::g_dpms_transitions;
+}
 // What the ui ticker asks before each frame: VMware SVGA II after DPMS.
 namespace
 {
@@ -145,9 +164,21 @@ struct GpuDomainScope
 };
 struct SvgaStub
 {
-    bool enabled = true, unsettled = false, probe_queued = false, repaint = false;
-    u32 width = 0, height = 0;
+    bool enabled = true, unsettled = false, probe_queued = false, repaint = false, owe_full = false;
+    u32 width = 0, height = 0, pitch = 0, fb_offset = 0;
 } g_svga;
+constexpr u32 kRegEnable = 1;
+void BlackenVgaPalette() {}
+void WriteReg(u32, u32) {}
+u32 ReadReg(u32)
+{
+    return 0;
+}
+bool ProgramMode(u32, u32)
+{
+    g_svga.enabled = true;
+    return true;
+}
 bool Svga2Ready()
 {
     return true;
@@ -159,6 +190,7 @@ bool QueueUpdate(u32, u32, u32, u32)
 }
 } // namespace
 #include "dcf_svga2_poll.inc"
+#include "dcf_svga2_set_enabled.inc"
 } // namespace duetos::drivers::gpu
 namespace duetos::sched
 {

@@ -9,7 +9,8 @@
 //   2. While the prompt is up nothing covers it: not a compose that was already
 //      running when it opened, not a direct painter, not a mode change.
 //   3. An image is allowed only if its prompt was on the screen: not while the
-//      display is dark, and not after a driver lost the pixels.
+//      display is dark, not in the second after it woke up, and not after a
+//      driver lost the pixels.
 #include "desktop_compose_fixture.h"
 
 #include <chrono>
@@ -71,6 +72,8 @@ void ResetInput()
     g_ticks = 0;
     g_clock_held = false;
     g_on_tick = nullptr;
+    g_on_pass = nullptr;
+    g_dark_with_enter = false;
     g_login_active = false;
     g_dpms = duetos::drivers::gpu::DpmsState::On;
     g_top_window = nullptr;
@@ -334,6 +337,118 @@ void DarkDisplayTakesNoAnswer()
     g_answer_from = 400;
     EXPECT_TRUE(RunPrompt("evil.exe", 0) == PromptChoice::AllowOnce);
     ResetInput();
+}
+
+// Another console switches the display off and on again. The prompt's task sees
+// the wake first where it asks whether the prompt is shown.
+void WakeRestartsTheQuietSecond(u64 off_at, u64 answer_from, PromptChoice want)
+{
+    using duetos::drivers::gpu::DpmsState;
+    ResetInput();
+    Surface s(1024, 768, 0, kNative);
+    Composes(2);
+    static u64 off;
+    off = off_at;
+    g_on_pass = [](u64 t)
+    {
+        if (t >= off && t < 200)
+            SetDpms(DpmsState::Off);
+        if (t >= 200)
+        {
+            g_on_pass = nullptr;
+            SetDpms(DpmsState::Off); // with off_at 200 nobody sees it dark
+            SetDpms(DpmsState::On);
+        }
+    };
+    g_answer_from = answer_from;
+    const PromptChoice got = RunPrompt("evil.exe", 0);
+    std::printf("dark from %llu, on at 200, 'y' at %llu: %s\n", static_cast<unsigned long long>(off_at),
+                static_cast<unsigned long long>(answer_from), got == PromptChoice::Deny ? "denied" : "allowed");
+    EXPECT_TRUE(got == want);
+    ResetInput();
+}
+
+// The same on VMware SVGA II, whose wake loses the pixels. The ui ticker's poll
+// comes up to a second later, or not at all while a Start menu launch holds the
+// compositor lock.
+void SvgaWakePaintsThePromptAgain(const Picture& clean, u64 poll_at, u64 answer_from, PromptChoice want)
+{
+    using duetos::drivers::gpu::DpmsState;
+    namespace gpu = duetos::drivers::gpu;
+    ResetInput();
+    Surface s(1024, 768, 0, kNative);
+    Composes(2);
+    g_surface = &s;
+    gpu::g_svga = {};
+    gpu::g_svga.width = 1024;
+    gpu::g_svga.height = 768;
+    static u64 poll;
+    poll = poll_at;
+    g_on_pass = [](u64 t)
+    {
+        if (t >= 100 && t < 200 && g_dpms == DpmsState::On)
+        {
+            EXPECT_TRUE(gpu::Svga2SetEnabled(false));
+            SetDpms(DpmsState::Off);
+        }
+        if (t >= 200)
+        {
+            g_on_pass = nullptr;
+            std::memset(g_surface->mem, 0, g_surface->bytes);
+            EXPECT_TRUE(gpu::Svga2SetEnabled(true));
+            SetDpms(DpmsState::On);
+        }
+    };
+    g_shot_at = 280;
+    g_on_tick = [](u64 t)
+    {
+        if (t == g_shot_at)
+            g_up = Shot(*g_surface);
+        if (t == poll)
+        {
+            CompositorLock();
+            EXPECT_TRUE(gpu::Svga2Poll());
+            DesktopCompose(kDesktop, nullptr);
+            CompositorUnlock();
+        }
+    };
+    g_answer_from = answer_from;
+    EXPECT_TRUE(RunPrompt("evil.exe", 0) == want);
+    const u32 lost = DifferInPrompt(clean, g_up);
+    std::printf("SVGA II woke up: %u px of the prompt are missing before the poll\n", lost);
+    EXPECT_EQ(lost, 0u);
+    ResetInput();
+}
+
+// The display goes dark between the look at the screen and the Enter key.
+void EnterInTheDarkDoesNotCount()
+{
+    ResetInput();
+    Surface s(1024, 768, 0, kNative);
+    Composes(2);
+    g_answer_from = 300;
+    g_dark_with_enter = true;
+    EXPECT_TRUE(RunPrompt("evil.exe", 0) == PromptChoice::Deny);
+    ResetInput();
+}
+
+// The driver loses the pixels while another CPU paints the prompt.
+void PixelsLostDuringThePaint()
+{
+    ResetInput();
+    Surface s(1024, 768, 0, kNative);
+    CompositorLock();
+    FramebufferHoldScreen(true);
+    FramebufferHoldPaintBegin();
+    FramebufferPixelsLost();
+    FramebufferHoldPaintEnd();
+    EXPECT_FALSE(FramebufferHoldPainted());
+    FramebufferHoldPaintBegin();
+    FramebufferHoldPaintEnd();
+    EXPECT_TRUE(FramebufferHoldPainted());
+    FramebufferHoldScreen(false);
+    FramebufferDropSnapshot();
+    CompositorUnlock();
 }
 
 // The task that plans caret blinks and animations asks who owns the screen.
@@ -609,6 +724,13 @@ int main()
     LostPixelsArePaintedAgain(clean, 300, PromptChoice::AllowOnce);
     LostPixelsArePaintedAgain(clean, 99, PromptChoice::Deny); // 'y' before, Enter after
     DarkDisplayTakesNoAnswer();
+    WakeRestartsTheQuietSecond(100, 205, PromptChoice::Deny);
+    WakeRestartsTheQuietSecond(100, 320, PromptChoice::AllowOnce);
+    WakeRestartsTheQuietSecond(200, 205, PromptChoice::Deny); // off and on between two looks
+    SvgaWakePaintsThePromptAgain(clean, 290, 205, PromptChoice::Deny);
+    SvgaWakePaintsThePromptAgain(clean, ~0ULL, 320, PromptChoice::AllowOnce);
+    EnterInTheDarkDoesNotCount();
+    PixelsLostDuringThePaint();
     DesktopOwnsTheScreenAgainWithTheClosingFrame();
     PromptSurvivesAModeChange();
     LongNameStaysInside();

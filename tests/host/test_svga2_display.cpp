@@ -351,6 +351,7 @@ struct World
     u32 fail_rebinds = 0u; // the next N rebinds fail
     u32 drops = 0u;
     u32 lost = 0;                    // told that the live pixels are gone
+    bool lost_while_dark = false;
     std::vector<Update> invalidated; // snapshot rects the next compose must blit
     std::vector<u32> port_ios;       // every port touched
 };
@@ -869,9 +870,12 @@ void TestWakeRepaintsLostMemory()
 
     // The ui-ticker composes when the poll says so, and that compose blits
     // the invalidated rectangles whatever the content diff says.
-    EXPECT_EQ(g_w.lost, 0u);
+    // A guard prompt that holds the screen cannot wait for the poll: its
+    // pixels are gone before DPMS says On.
+    EXPECT_EQ(g_w.lost, 1u);
+    EXPECT_TRUE(g_w.lost_while_dark);
     EXPECT_TRUE(gpu::Svga2Poll());
-    EXPECT_EQ(g_w.lost, 1u); // also reaches a guard prompt that holds the screen
+    EXPECT_EQ(g_w.lost, 2u);
     EXPECT_EQ(g_w.invalidated.size(), std::size_t{1});
     for (const Update& u : g_w.invalidated)
     {
@@ -1095,6 +1099,7 @@ void FramebufferDropComposeBuffers()
 void FramebufferPixelsLost()
 {
     ++g_w.lost;
+    g_w.lost_while_dark = gpu::DpmsGet() != gpu::DpmsState::On;
 }
 void FramebufferInvalidateSnapshot(u32 x, u32 y, u32 w, u32 h)
 {

@@ -7,7 +7,8 @@
 //      was typed at the prompt never reaches it afterwards.
 //   2. Two CPUs that pop at once never take a byte twice. The tail would pass
 //      the head, and the interrupt handler then drops every key for good.
-//   3. A modifier released at the prompt is up for the reader.
+//   3. A byte that arrives while the reader goes to sleep wakes it.
+//   4. A modifier released at the prompt is up for the reader.
 #include "host_test_helper.h"
 
 #include "drivers/input/ps2_modifiers.h"
@@ -19,6 +20,7 @@
 #include <initializer_list>
 #include <mutex>
 #include <thread>
+#include <utility>
 
 namespace duetos::arch
 {
@@ -52,15 +54,27 @@ struct WaitQueue
     int unused = 0;
 };
 void (*g_on_block)() = nullptr;
+void (*g_before_enqueue)() = nullptr; // another CPU, after the reader saw an empty ring
 u32 g_wakes = 0;
 void WaitQueueBlock(WaitQueue*)
 {
+    if (g_before_enqueue != nullptr)
+        std::exchange(g_before_enqueue, nullptr)();
     if (g_on_block == nullptr)
     {
         std::fprintf(stderr, "FAIL: the reader would block\n");
         std::exit(1);
     }
     g_on_block();
+}
+[[maybe_unused]] bool WaitQueueBlockIfSequenceUnchanged(WaitQueue* wq, const u64* sequence, u64 observed)
+{
+    if (g_before_enqueue != nullptr)
+        std::exchange(g_before_enqueue, nullptr)();
+    if (__atomic_load_n(sequence, __ATOMIC_ACQUIRE) != observed)
+        return false;
+    WaitQueueBlock(wq);
+    return true;
 }
 void WaitQueueWakeOne(WaitQueue*)
 {
@@ -168,6 +182,22 @@ void ReaderGetsNothingWhileCaptured()
     duetos::sched::g_on_block = nullptr;
 }
 
+void PromptEndsWhileTheReaderGoesToSleep()
+{
+    // The reader found nothing because the prompt has the keys. On another CPU
+    // the prompt ends and a key comes in, and both wake a queue that is empty.
+    Ps2KeyboardCaptureBegin();
+    duetos::sched::g_before_enqueue = []
+    {
+        Ps2KeyboardCaptureEnd();
+        Ps2Irq({kA});
+    };
+    EXPECT_EQ(Ps2KeyboardReadEvent().code, u16{'a'});
+    // The same with an injected event.
+    duetos::sched::g_before_enqueue = [] { Inject('i'); };
+    EXPECT_EQ(Ps2KeyboardReadEvent().code, u16{'i'});
+}
+
 void TwoCpusPop()
 {
     u32 wrong = 0;
@@ -240,6 +270,7 @@ int main()
     g_test_lower[kA] = 'a';
     g_test_lower[kN] = 'n';
     ReaderGetsNothingWhileCaptured();
+    PromptEndsWhileTheReaderGoesToSleep();
     TwoCpusPop();
     ModifiersReleasedAtThePromptAreUp();
     return ::duetos_host_test::finish_main("ps2_prompt_capture");

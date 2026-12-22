@@ -34,7 +34,12 @@
 //      then counts none: the prompt turns them on for its wait, and refuses at
 //      once where it must not.
 //   7. One kernel prompt at a time (broker.cpp RunPrompt): while an elevation
-//      password is typed no image prompt opens, and the other way round.
+//      password is typed no image prompt opens, and the other way round. A
+//      waiting password prompt is next, whoever gates another image meanwhile.
+//   8. The wait for the user is not the program's CPU time: both timer ticks
+//      of sched.cpp, lifted, charge a 1000-tick budget (kTickBudgetSandbox).
+//   9. A program that is refused at the prompt cannot raise the next one at
+//      once. What the user starts (a kernel task) always gets its prompt.
 
 #include "host_test_helper.h"
 
@@ -44,6 +49,8 @@
 #include "drivers/input/hid_console.h"
 #include "drivers/input/ps2kbd.h"
 #include "drivers/video/framebuffer.h"
+#include "proc/authorization_context.h"
+#include "sched/sched.h"
 #include "security/auth.h"
 #include "security/guard.h"
 #include "security/guard_boot_policy.h"
@@ -222,6 +229,81 @@ void Sti()
 {
     g_interrupts = true;
 }
+void SerialWriteHex(u64) {}
+} // namespace duetos::arch
+
+// The program that gates the image, and what a timer tick does to it.
+namespace duetos::core
+{
+struct Process
+{
+    u64 pid;
+    u64 ticks_used;
+    u64 tick_budget;
+};
+AuthorizationActionResult ProcessChargeExecutionTicks(Process* process, u64 ticks)
+{
+    process->ticks_used += ticks;
+    const bool over = process->ticks_used >= process->tick_budget;
+    return AuthorizationActionResult{
+        true, false, false, over ? AuthorizationAction::TickBudgetExceeded : AuthorizationAction::None, 0,
+        process->ticks_used};
+}
+} // namespace duetos::core
+namespace duetos::diag
+{
+constexpr u32 kEventIrq = 1;
+void EventTrace(u32, u64, u64) {}
+} // namespace duetos::diag
+namespace duetos::sched
+{
+struct Task
+{
+    core::Process* process;
+    u32 prompt_wait_depth;
+};
+u64 TaskId(const Task*)
+{
+    return 9;
+}
+namespace
+{
+core::Process g_program{};
+Task g_task{}; // no process: a kernel task gates the image
+bool g_ap_tick = false;
+u32 g_budget_kills = 0;
+bool PublishKillIntent(Task*, KillReason reason, u32)
+{
+    g_budget_kills += reason == KillReason::TickBudget;
+    return true;
+}
+void SetNeedResched() {}
+void ChargeTick()
+{
+    Task* cur = &g_task;
+    if (cur->process == nullptr)
+        return;
+    if (g_ap_tick)
+    {
+#include "gp_ap_tick_charge.inc"
+    }
+    else
+    {
+#include "gp_bsp_tick_charge.inc"
+    }
+}
+} // namespace
+} // namespace duetos::sched
+namespace duetos::core
+{
+Process* CurrentProcess()
+{
+    return sched::g_task.process;
+}
+} // namespace duetos::core
+
+namespace duetos::arch
+{
 u64 TimerTicks()
 {
     if (!g_interrupts)
@@ -234,6 +316,7 @@ u64 TimerTicks()
         return g_now;
     }
     const u64 now = g_now++;
+    duetos::sched::ChargeTick();
     Release();
     return now;
 }
@@ -332,6 +415,8 @@ enum class PromptChoice : u8
 
 constexpr u64 kPromptIdleTicks = 100;
 constexpr u64 kPromptDecisionTicks = 40;
+[[maybe_unused]] constexpr u64 kProgramPromptQuietTicks = 3000;
+[[maybe_unused]] constinit u64 g_program_prompts_quiet_until = 0;
 
 const char* KindName(ImageKind)
 {
@@ -479,6 +564,31 @@ PromptChoice RunPromptWhileAnotherIsUp()
 }
 
 // A broker prompt falls due while the guard's prompt is up.
+void ForgetRefusals()
+{
+    g_program_prompts_quiet_until = 0;
+}
+
+// The prompt that is up ends while the broker sleeps, and before it looks
+// again another thread of the program gates the next image.
+PromptChoice GateWhileThePasswordWaits()
+{
+    static PromptChoice choice;
+    static bool overlapped;
+    choice = PromptChoice::AllowOnce;
+    overlapped = false;
+    g_prompt_active = true;
+    duetos::sched::g_on_sleep = []
+    {
+        duetos::sched::g_on_sleep = nullptr;
+        g_prompt_active = false;
+        choice = RunPrompt();
+    };
+    EXPECT_TRUE(AskPassword([] { overlapped = g_prompt_active; }));
+    EXPECT_FALSE(overlapped);
+    return choice;
+}
+
 u32 PasswordWaitsForTheGuard()
 {
     static u32 sleeps;
@@ -505,6 +615,15 @@ namespace
 using duetos::security::PromptChoice;
 using duetos::security::RunPrompt;
 using duetos::security::RunPromptWhileAnotherIsUp;
+
+// The next prompts are raised by a program with this budget; 0 = a kernel task.
+void AsProgram(u64 tick_budget)
+{
+    duetos::sched::g_program = duetos::core::Process{5, 0, tick_budget};
+    duetos::sched::g_task = duetos::sched::Task{tick_budget != 0 ? &duetos::sched::g_program : nullptr, 0};
+    duetos::sched::g_budget_kills = 0;
+    duetos::security::ForgetRefusals();
+}
 
 void TestNoUartKeyboardAnswers()
 {
@@ -790,6 +909,94 @@ void TestOneKernelPromptAtATime()
     duetos::drivers::video::g_display_mode = DisplayMode::Desktop;
     Reset(AuthChannel::Local);
     EXPECT_EQ(duetos::security::PasswordWaitsForTheGuard(), 3u);
+
+    // One prompt ended: the password is next, not the program's next image.
+    Reset(AuthChannel::Local);
+    EXPECT_TRUE(duetos::security::GateWhileThePasswordWaits() == PromptChoice::Deny);
+    EXPECT_EQ(g_modal_draws, 0u);
+    EXPECT_TRUE(OutHas("another kernel prompt"));
+}
+
+// A program from Files, the browser or peexec has 10 s of CPU time in all,
+// which is exactly the prompt's window.
+void TestTheWaitIsNotTheProgramsTime()
+{
+    constexpr u64 kTickBudgetSandbox = 1000;
+    for (const bool ap : {false, true})
+    {
+        duetos::sched::g_ap_tick = ap;
+        Reset(AuthChannel::Local);
+        AsProgram(kTickBudgetSandbox);
+        g_interrupts = false; // a system call
+        EXPECT_TRUE(RunPrompt() == PromptChoice::Deny);
+        EXPECT_TRUE(OutHas("[guard] prompt timeout: default-deny"));
+        EXPECT_EQ(duetos::sched::g_program.ticks_used, 0u);
+        EXPECT_EQ(duetos::sched::g_budget_kills, 0u);
+
+        // A late 'allow' does not kill the program that the user allowed.
+        Reset(AuthChannel::Local);
+        AsProgram(kTickBudgetSandbox);
+        Type(kPs2, "y\r", 990);
+        EXPECT_TRUE(RunPrompt() == PromptChoice::AllowOnce);
+        EXPECT_EQ(duetos::sched::g_program.ticks_used, 0u);
+        EXPECT_EQ(duetos::sched::g_budget_kills, 0u);
+
+        // Afterwards its time counts again.
+        const u64 before = duetos::sched::g_program.ticks_used;
+        for (int i = 0; i < 1000; ++i)
+            (void)duetos::arch::TimerTicks();
+        EXPECT_EQ(duetos::sched::g_program.ticks_used, before + 1000);
+        EXPECT_EQ(duetos::sched::g_budget_kills, 1u);
+    }
+    AsProgram(0);
+}
+
+// A program that starts flagged images in a loop: the console is the user's
+// again for a while after each refusal, for the desktop and Ctrl+Alt+Del.
+void TestRefusedProgramDoesNotPromptAgainAtOnce()
+{
+    constexpr u64 kQuietTicks = 3000; // 30 s
+    for (const bool timeout : {false, true})
+    {
+        Reset(AuthChannel::Local);
+        AsProgram(~0ULL);
+        if (!timeout)
+            Type(kPs2, "n", 50);
+        EXPECT_TRUE(RunPrompt() == PromptChoice::Deny);
+        EXPECT_EQ(g_modal_draws, 1u);
+        const u64 refused_at = g_now;
+
+        // Again at once, and as another process: refused unseen.
+        for (int i = 0; i < 3; ++i)
+        {
+            duetos::sched::g_program.pid += 1;
+            EXPECT_TRUE(RunPrompt() == PromptChoice::Deny);
+        }
+        EXPECT_EQ(g_modal_draws, 1u);
+        EXPECT_TRUE(g_now < refused_at + 100);
+        EXPECT_TRUE(OutHas("refused a moment ago"));
+
+        // The user starts an image from the desktop or the kernel shell.
+        duetos::sched::g_task.process = nullptr;
+        Type(kPs2, "n", g_now + 50);
+        EXPECT_TRUE(RunPrompt() == PromptChoice::Deny);
+        EXPECT_EQ(g_modal_draws, 2u);
+        duetos::sched::g_task.process = &duetos::sched::g_program;
+
+        g_now = refused_at + kQuietTicks - 10;
+        EXPECT_TRUE(RunPrompt() == PromptChoice::Deny);
+        EXPECT_EQ(g_modal_draws, 2u);
+        g_now = refused_at + kQuietTicks + 10;
+        Type(kPs2, "y\r", g_now + 200);
+        EXPECT_TRUE(RunPrompt() == PromptChoice::AllowOnce);
+        EXPECT_EQ(g_modal_draws, 3u);
+
+        // Allowed: its next image is asked about at once.
+        Type(kPs2, "y\r", g_now + 200);
+        EXPECT_TRUE(RunPrompt() == PromptChoice::AllowOnce);
+        EXPECT_EQ(g_modal_draws, 4u);
+    }
+    AsProgram(0);
 }
 
 } // namespace
@@ -805,5 +1012,7 @@ int main()
     TestFlushAndQuietPeriod();
     TestAuthority();
     TestInterruptsOff();
+    TestTheWaitIsNotTheProgramsTime();
+    TestRefusedProgramDoesNotPromptAgainAtOnce();
     return duetos_host_test::finish_main("guard_prompt_gp");
 }
