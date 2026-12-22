@@ -166,7 +166,7 @@ void TestNoSerialOutputUnderTheLock()
 // compiles (and fails) against a kernel that has no such function.
 template <typename Kind> void TestBatchedCopy(Kind kind)
 {
-    if constexpr (requires(Event * out) { EventRingCopyRecent(u64{1}, kind, out, 8u); })
+    if constexpr (requires(Event* out) { EventRingCopyRecent(u64{1}, kind, out, 8u); })
     {
         Fill(256);
         Event out[8] = {};
@@ -238,7 +238,7 @@ void TestPublishDuringTheDump()
 // kind= on the command line.
 template <typename Kind> void TestKindByName(Kind)
 {
-    if constexpr (requires(Kind * out) { EventKindFromName("AuthLoginFailure", out); })
+    if constexpr (requires(Kind* out) { EventKindFromName("AuthLoginFailure", out); })
     {
         for (u32 i = 1; i < static_cast<u32>(EventKind::Count); ++i)
         {

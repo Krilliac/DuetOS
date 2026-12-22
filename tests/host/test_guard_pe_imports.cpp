@@ -137,7 +137,8 @@ std::vector<u8> BuildTable(const Spec& spec, const std::vector<Dll>& dlls, u32 r
             const std::string& fn = dlls[d].functions[i];
             if (fn[0] == '#') // by ordinal
             {
-                Put32(out, thunks_at + i * ent, static_cast<u32>(std::atoi(fn.c_str() + 1)) | (ent == 4 ? 0x80000000u : 0));
+                Put32(out, thunks_at + i * ent,
+                      static_cast<u32>(std::atoi(fn.c_str() + 1)) | (ent == 4 ? 0x80000000u : 0));
                 if (ent == 8)
                     Put32(out, thunks_at + i * ent + 4, 0x80000000u);
                 continue;
@@ -211,8 +212,9 @@ std::vector<u8> Build(const Spec& spec)
     Put32(f, DirEntry(spec, 1) + 4, imp_size);
     Put32(f, DirEntry(spec, 13), delay_rva);
     Put32(f, DirEntry(spec, 13) + 4, delay_size);
-    const u32 sections[2][4] = {{text_raw, kTextRva, text_raw, 0x400},
-                                {static_cast<u32>(data.size()), data_rva, static_cast<u32>(data.size()), 0x400 + text_raw}};
+    const u32 sections[2][4] = {
+        {text_raw, kTextRva, text_raw, 0x400},
+        {static_cast<u32>(data.size()), data_rva, static_cast<u32>(data.size()), 0x400 + text_raw}};
     for (u32 i = 0; i < 2; ++i)
         for (u32 w = 0; w < 4; ++w)
             Put32(f, SectionHeader(spec, i) + 8 + w * 4, sections[i][w]);
@@ -265,7 +267,8 @@ Verdict GateStreamed(const std::vector<u8>& f, u64* bytes_read = nullptr, u64 fa
     return v;
 }
 
-const std::vector<Dll> kOrdinary = {{"KERNEL32.dll", {"ExitProcess", "#7", "CreateFileW"}}, {"USER32.dll", {"MessageBoxW"}}};
+const std::vector<Dll> kOrdinary = {{"KERNEL32.dll", {"ExitProcess", "#7", "CreateFileW"}},
+                                    {"USER32.dll", {"MessageBoxW"}}};
 const std::vector<Dll> kInjection = {{"USER32.dll", {"MessageBoxW"}},
                                      {"KERNEL32.dll", {"OpenProcess", "WriteProcessMemory", "CreateRemoteThread"}}};
 

@@ -144,11 +144,12 @@ void TestCanaryWallSparesOrdinaryNames()
     }
 
     // What stays: DuetOS's own bait and the suffixes only ransomware uses.
-    static const char* const kBait[] = {
-        "/canary/x", "DUETOS_CANARY.DAT", "docs/duetos_canary.dat", "DO_NOT_DELETE.TXT", "DUETOS_HONEY",
-        "a.locked",  "a.encrypted",       "a.encrypt",              "a.crypt",           "a.crypted",
-        "a.ransom",  "a.wcry",            "a.wncry",                "a.cerber",          "a.thor",
-        "a.paymrts", "a.doxxed",          "docs/report.docx.LOCKED"};
+    static const char* const kBait[] = {"/canary/x",         "DUETOS_CANARY.DAT", "docs/duetos_canary.dat",
+                                        "DO_NOT_DELETE.TXT", "DUETOS_HONEY",      "a.locked",
+                                        "a.encrypted",       "a.encrypt",         "a.crypt",
+                                        "a.crypted",         "a.ransom",          "a.wcry",
+                                        "a.wncry",           "a.cerber",          "a.thor",
+                                        "a.paymrts",         "a.doxxed",          "docs/report.docx.LOCKED"};
     for (const char* path : kBait)
     {
         const u64 kills_before = g_kill_flags.load();

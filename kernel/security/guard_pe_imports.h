@@ -169,8 +169,8 @@ class PeImportWalker
         if (magic != 0x10B && magic != 0x20B)
             return false;
         m_pe32 = magic == 0x10B;
-        m_imageBase = m_pe32 ? PeImpLe(opt + 28, 4)
-                             : (static_cast<u64>(PeImpLe(opt + 28, 4)) << 32) | PeImpLe(opt + 24, 4);
+        m_imageBase =
+            m_pe32 ? PeImpLe(opt + 28, 4) : (static_cast<u64>(PeImpLe(opt + 28, 4)) << 32) | PeImpLe(opt + 24, 4);
         m_imageSize = PeImpLe(opt + 56, 4);
         m_dirs = m_pe32 ? 96 : 112;
         return m_optSize >= m_dirs && Read32(m_opt + m_dirs - 4, &m_dirCount);
