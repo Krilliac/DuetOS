@@ -361,36 +361,55 @@ i64 ReadDisplayAsI64()
     return f / kScale;
 }
 
-// Multiply two fixed-point values: (a × b) / kScale, with overflow
-// guards on both the product and the divide-down.
-bool FixedMul(i64 a, i64 b, i64* out)
+// trunc(a * b / d) with the full 128-bit product, so that only a result which
+// does not fit i64 fails; the value in between may be far larger. d must not be
+// 0. Built from 32-bit halves and a shift-subtract divide: the kernel does not
+// link the 128-bit divide of compiler-rt.
+bool MulDivTrunc(i64 a, i64 b, i64 d, i64* out)
 {
-    // a, b are each value×kScale. The raw product is value×kScale²,
-    // which overflows i64 for even modest operands — so split: the
-    // integer×fractional cross terms are computed without first
-    // forming the full square. Decompose a = ai*kScale + af.
-    const i64 ai = a / kScale;
-    const i64 af = a - ai * kScale; // signed remainder (matches a's sign)
-    // out = ai*b + (af*b)/kScale, each step overflow-guarded.
-    i64 t1 = 0;
-    if (__builtin_mul_overflow(ai, b, &t1))
+    // Magnitudes as u64: negating INT64_MIN as i64 is undefined.
+    const u64 ua = (a < 0) ? 0 - static_cast<u64>(a) : static_cast<u64>(a);
+    const u64 ub = (b < 0) ? 0 - static_cast<u64>(b) : static_cast<u64>(b);
+    const u64 ud = (d < 0) ? 0 - static_cast<u64>(d) : static_cast<u64>(d);
+    const bool neg = ((a < 0) != (b < 0)) != (d < 0);
+
+    const u64 p0 = (ua & 0xFFFFFFFFu) * (ub & 0xFFFFFFFFu);
+    const u64 p1 = (ua & 0xFFFFFFFFu) * (ub >> 32);
+    const u64 p2 = (ua >> 32) * (ub & 0xFFFFFFFFu);
+    const u64 mid = (p0 >> 32) + (p1 & 0xFFFFFFFFu) + (p2 & 0xFFFFFFFFu);
+    const u64 lo = (mid << 32) | (p0 & 0xFFFFFFFFu);
+    u64 rem = (ua >> 32) * (ub >> 32) + (p1 >> 32) + (p2 >> 32) + (mid >> 32); // high half
+    if (rem >= ud)
+        return false; // the quotient alone needs more than 64 bits
+    u64 q = 0;
+    for (i32 bit = 63; bit >= 0; --bit)
+    {
+        const bool carry = (rem >> 63) != 0;
+        rem = (rem << 1) | ((lo >> bit) & 1u);
+        q <<= 1;
+        if (carry || rem >= ud)
+        {
+            rem -= ud;
+            q |= 1u;
+        }
+    }
+    const u64 limit = (static_cast<u64>(1) << 63) - (neg ? 0u : 1u);
+    if (q > limit)
         return false;
-    i64 t2 = 0;
-    if (__builtin_mul_overflow(af, b, &t2))
-        return false;
-    t2 /= kScale;
-    return !__builtin_add_overflow(t1, t2, out);
+    *out = static_cast<i64>(neg ? 0 - q : q);
+    return true;
 }
 
-// Divide two fixed-point values: (a × kScale) / b. Caller guarantees
-// b != 0. Returns false on overflow.
+// Multiply two fixed-point values: (a x b) / kScale.
+bool FixedMul(i64 a, i64 b, i64* out)
+{
+    return MulDivTrunc(a, b, kScale, out);
+}
+
+// Divide two fixed-point values: (a x kScale) / b. Caller guarantees b != 0.
 bool FixedDiv(i64 a, i64 b, i64* out)
 {
-    i64 num = 0;
-    if (__builtin_mul_overflow(a, kScale, &num))
-        return false;
-    *out = num / b;
-    return true;
+    return MulDivTrunc(a, kScale, b, out);
 }
 
 // Commit a pending operation against the given fixed-point RHS, store
@@ -695,15 +714,15 @@ void HandlePercent()
     if (g_state.has_pending)
     {
         const i64 lhs = g_state.accumulator;
-        // pct = lhs * cur / 100 (fixed-point); FixedMul handles the
-        // ×kScale²/kScale collapse, then divide by 100.
-        i64 prod = 0;
-        if (!FixedMul(lhs, cur, &prod))
+        // pct = lhs * cur / 100 (fixed-point), in one step: lhs * cur may
+        // not fit although a hundredth of it does.
+        i64 pct = 0;
+        if (!MulDivTrunc(lhs, cur, 100 * kScale, &pct))
         {
             TripErr();
             return;
         }
-        SetDisplayFixed(prod / 100);
+        SetDisplayFixed(pct);
     }
     else
     {
@@ -802,9 +821,27 @@ i64 IntSqrt(i64 v)
     return x;
 }
 
-// sqrt of a fixed-point value. sqrt(value) in fixed-point is
-// floor(sqrt(value × kScale²)) / 1 — i.e. sqrt(scaled × kScale).
-// 144 → scaled 144e6 → 144e6 × 1e6 = 144e12, sqrt = 12e6 → 12.000000.
+// floor(sqrt(v * kScale)) for v >= 0: the square root of a fixed-point value.
+// The product may exceed i64 (any v above 9223372.036854); the root never does.
+i64 FixedSqrt(i64 v)
+{
+    i64 radicand = 0;
+    if (!__builtin_mul_overflow(v, kScale, &radicand))
+        return IntSqrt(radicand);
+    // Newton from above: the root is below 2^42 (v < 2^63, kScale < 2^20), so
+    // every quotient is at most the root and fits.
+    i64 x = 1ll << 42;
+    for (;;)
+    {
+        i64 quotient = 0;
+        (void)MulDivTrunc(v, kScale, x, &quotient);
+        const i64 next = (x + quotient) / 2;
+        if (next >= x)
+            return x;
+        x = next;
+    }
+}
+
 void RecordUnaryTape(const char* tag, i64 arg_fixed)
 {
     char arg_buf[kDisplayCap + 2]{};
@@ -825,19 +862,7 @@ void HandleSqrt()
         TripErr();
         return;
     }
-    i64 radicand = 0;
-    if (__builtin_mul_overflow(cur, kScale, &radicand))
-    {
-        TripErr();
-        return;
-    }
-    const i64 r = IntSqrt(radicand);
-    if (r < 0)
-    {
-        TripErr();
-        return;
-    }
-    SetDisplayFixed(r);
+    SetDisplayFixed(FixedSqrt(cur));
     g_state.fresh_entry = true;
     if (!g_state.error)
         RecordUnaryTape("sqrt", cur);

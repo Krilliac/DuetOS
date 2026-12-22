@@ -61,6 +61,8 @@ i64 ReadDisplayAsFixed(bool* overflow)
     return g_display;
 }
 
+#include "lg_calc_mul_div.inc"
+
 #include "lg_calc_fixed_mul.inc"
 
 #include "lg_calc_fixed_div.inc"

@@ -9369,6 +9369,7 @@ host_kernel_function(lg_apps_screenshot apps/screenshot.cpp "bool ShotFileMatche
 # LG-apps-screenshot-calc (E-B40, E-B41): Calculator bitwise/shift re-scale and M+/M- overflow trip ERR;
 # IntSqrt is exact up to 2^63-1. Functions cut verbatim from kernel/apps/calculator.cpp.
 add_host_test(lg_apps_calc)
+host_kernel_function(lg_apps_calc apps/calculator.cpp "bool MulDivTrunc" lg_calc_mul_div)
 host_kernel_function(lg_apps_calc apps/calculator.cpp "bool FixedMul" lg_calc_fixed_mul)
 host_kernel_function(lg_apps_calc apps/calculator.cpp "bool FixedDiv" lg_calc_fixed_div)
 host_kernel_function(lg_apps_calc apps/calculator.cpp "void ApplyPending" lg_calc_apply_pending)

@@ -7,7 +7,9 @@
 
 #include "apps/calculator.h"
 
+#include <cstdint>
 #include <cstring>
+#include <initializer_list>
 
 namespace duetos::apps::calculator
 {
@@ -86,10 +88,74 @@ void TestProductsAndQuotients()
     Check(sums);
 }
 
+#if defined(__SIZEOF_INT128__)
+__extension__ typedef __int128 Wide;
+
+// MulDivTrunc against the compiler's 128-bit arithmetic, on the i64 limits and
+// on operands of every magnitude.
+void TestMulDivAgainstWideArithmetic()
+{
+    static constexpr duetos::i64 kMax = INT64_MAX;
+    static constexpr duetos::i64 kMin = INT64_MIN;
+    const duetos::i64 edges[] = {0,      1,      -1,       2,        -2,       999999,   1000000,
+                                 -1000000, 1000001, 0xFFFFFFFF, 0x100000000, kMax,     kMax - 1, kMin,
+                                 kMin + 1, kMin / 2, 9223372036854, 100000000};
+    duetos::u64 x = 0x9E3779B97F4A7C15ull;
+    auto next = [&x]
+    {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        return static_cast<duetos::i64>(x) >> (x % 63u);
+    };
+    duetos::u32 wrong = 0;
+    auto one = [&wrong](duetos::i64 a, duetos::i64 b, duetos::i64 d)
+    {
+        if (d == 0)
+            return;
+        // |a * b| <= 2^126, so the reference cannot overflow.
+        const Wide want = static_cast<Wide>(a) * static_cast<Wide>(b) / static_cast<Wide>(d);
+        const bool fits = want >= static_cast<Wide>(kMin) && want <= static_cast<Wide>(kMax);
+        duetos::i64 got = 0;
+        const bool ok = MulDivTrunc(a, b, d, &got);
+        wrong += (ok != fits || (ok && static_cast<Wide>(got) != want)) ? 1u : 0u;
+    };
+    for (const duetos::i64 a : edges)
+        for (const duetos::i64 b : edges)
+            for (const duetos::i64 d : edges)
+                one(a, b, d);
+    for (int i = 0; i < 200000; ++i)
+    {
+        const duetos::i64 a = next();
+        const duetos::i64 b = next();
+        one(a, b, next());
+    }
+    EXPECT_EQ(wrong, 0u);
+}
+
+// floor(sqrt(v * 10^6)) on both sides of the point where v * 10^6 stops fitting.
+void TestFixedSqrt()
+{
+    constexpr duetos::i64 kEdge = INT64_MAX / 1000000;
+    for (const duetos::i64 v : {duetos::i64{0}, duetos::i64{1}, kEdge - 1, kEdge, kEdge + 1, kEdge + 2,
+                                duetos::i64{1} << 50, kEdge * 1000, static_cast<duetos::i64>(INT64_MAX) - 1,
+                                static_cast<duetos::i64>(INT64_MAX)})
+    {
+        const Wide n = static_cast<Wide>(v) * 1000000;
+        const Wide r = FixedSqrt(v);
+        EXPECT_TRUE(r >= 0 && r * r <= n && (r + 1) * (r + 1) > n);
+    }
+}
+#endif
+
 } // namespace
 
 int main()
 {
     TestProductsAndQuotients();
+#if defined(__SIZEOF_INT128__)
+    TestMulDivAgainstWideArithmetic();
+    TestFixedSqrt();
+#endif
     return duetos_host_test::finish_main("calculator_keys");
 }
