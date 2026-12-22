@@ -20,12 +20,21 @@ CHECKS
     (f) gfx-frames-clean-smoke.sh and desktop-frame-diff.sh use `|| RC=$?`
     (g) the script's verdict() (executed here) passes a healthy run and fails each failure mode
     (h) both scripts default to the debug preset: a release kernel refuses autologin=1
+    (i) and to a boot timeout that the debug kernel fits under TCG
+    (j) the script's driver (executed here against a fake COM1) names the login gate
+        and reads a reply that kernel log records have cut in two
 """
 
 from __future__ import annotations
 
+import contextlib
+import io
 import re
 import sys
+import tempfile
+import threading  # noqa: F401 - loaded before run_driver swaps `time` out from under it
+import time
+import types
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -60,6 +69,111 @@ def check_verdict(script: str) -> list[str]:
         got = scope["verdict"](**{**HEALTHY, **change})
         if not any(needle in msg for msg in got):
             errs.append(f"verdict() does not name the failure '{name}' (want {needle!r}, got {got})")
+    return errs
+
+
+class FakeCom1:
+    """The smoke driver's `socket` and `time`: a scripted COM1 and a virtual clock."""
+
+    AF_UNIX = SOCK_STREAM = 0
+
+    def __init__(self, boot: str, answer):
+        self.pending = [boot.encode("utf-8")]
+        self.answer = answer
+        self.now = 0.0
+        self.closed = False
+
+    def socket(self, *_args):
+        return self
+
+    def connect(self, _path):
+        pass
+
+    def sendall(self, data: bytes):
+        reply = self.answer(data.decode("ascii").strip())
+        if reply:
+            self.pending.append(reply.encode("utf-8"))
+
+    def recv(self, _size):
+        while not self.pending:
+            if self.closed:
+                return b""
+            time.sleep(0.002)
+        return self.pending.pop(0)
+
+    def clock(self):
+        return self.now
+
+    def sleep(self, secs):
+        self.now += secs
+        time.sleep(0.01)  # let the driver's reader thread run
+
+
+def run_driver(script: str, boot: str, answer) -> tuple[int, str]:
+    """Execute the script's python heredoc against a FakeCom1; return (exit code, stdout)."""
+    found = re.search(r"<<'PY'[^\n]*\n(.*?)^PY$", script, re.M | re.S)
+    if not found:
+        return -1, "no python heredoc"
+    fake = FakeCom1(boot, answer)
+    fakes = {"socket": fake, "time": types.SimpleNamespace(time=fake.clock, sleep=fake.sleep)}
+    saved = {name: sys.modules.get(name) for name in fakes}
+    saved_argv = sys.argv
+    scope: dict = {}
+    out = io.StringIO()
+    code = 0
+    with tempfile.TemporaryDirectory() as tmp:
+        sys.modules.update(fakes)
+        sys.argv = ["-", "com1", str(Path(tmp) / "serial.log"), "480", "65"]
+        try:
+            with contextlib.redirect_stdout(out):
+                exec(compile(found.group(1), "driver", "exec"), scope)  # noqa: S102 - our own tracked script
+        except SystemExit as e:
+            code = int(e.code or 0)
+        finally:
+            fake.closed = True
+            sys.argv = saved_argv
+            for name, mod in saved.items():
+                sys.modules[name] = mod
+            if "t" in scope:
+                scope["t"].join(timeout=5)
+            if "logf" in scope:
+                scope["logf"].close()
+    return code, out.getvalue()
+
+
+BRINGUP = "[t=90000.000ms] [I] boot : bringup-complete\r\n"
+
+
+def record(n: int) -> str:
+    return f"[t=19185{n}.496ms] [I] cap-audit : sample {n}\r\n"
+
+
+def check_driver(script: str) -> list[str]:
+    errs = []
+
+    # autologin not honoured: COM1 types into the login form, no command ever runs.
+    code, out = run_driver(script, "[boot] login gate up\r\n" + BRINGUP, lambda _line: None)
+    if code != 4 or "login screen" not in out:
+        errs.append(f"driver does not name the login gate (exit {code}): {out.strip()[:200]!r}")
+
+    # Every reply is cut by log records, inside a line and inside a number.
+    stats = iter([(100, 200), (150, 255)])
+
+    def answer(line: str):
+        if line.startswith("gfx recompose"):
+            return ("gfx: recompose: composed=8" + record(1) + record(2) + " clean=7 partial=1"
+                    + "[2026-12-21T17:00:00Z] " + record(3) + " full=0\r\n")
+        if line != "gfx stats":
+            return None
+        composed, passes = next(stats, (150, 255))
+        text = str(passes)
+        return (f"  frames composed:   {composed}" + record(4) + "\r\n"
+                + f"  frames presented:  {composed - 5}  (clean=5 partial={composed - 6} full=1)\r\n"
+                + f"  ui-ticker passes:  {text[:1]}" + record(5) + f"{text[1:]}\r\n")
+
+    code, out = run_driver(script, "[boot] autologin=1 -- skipping login gate\r\n" + BRINGUP, answer)
+    if code != 0 or "composed +50" not in out or "passes +55" not in out:
+        errs.append(f"driver does not read replies split by log records (exit {code}): {out.strip()[:300]!r}")
     return errs
 
 
@@ -120,7 +234,14 @@ def check(root: Path) -> list[str]:
             errs.append(f"{rel}: bare `RC=$?` after a set -e heredoc never runs")
         if 'PRESET="${DUETOS_PRESET:-x86_64-debug}"' not in text:
             errs.append(f"{rel}: must default to x86_64-debug (release kernels refuse autologin=1)")
-    return errs + check_verdict(script)
+        timeout = re.search(r'^BOOT_TIMEOUT="\$\{DUETOS_BOOT_TIMEOUT:-(\d+)\}"$', text, re.M)
+        if not timeout or int(timeout.group(1)) < 480:
+            errs.append(f"{rel}: DUETOS_BOOT_TIMEOUT must default to 480 or more (debug kernel under TCG)")
+
+    bringup = (root / "kernel/core/boot_bringup.cpp").read_text(encoding="utf-8")
+    if r'SerialWrite("[boot] login gate up\n")' not in bringup:
+        errs.append("boot_bringup.cpp no longer writes the '[boot] login gate up' sentinel the smoke reads")
+    return errs + check_verdict(script) + check_driver(script)
 
 
 def main() -> int:
