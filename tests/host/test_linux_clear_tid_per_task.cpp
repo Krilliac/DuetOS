@@ -20,6 +20,8 @@ namespace duetos::arch
 {
 struct SerialLineGuard
 {
+    SerialLineGuard() {}
+    ~SerialLineGuard() {}
 };
 void SerialWrite(const char*) {}
 void SerialWriteHex(u64) {}

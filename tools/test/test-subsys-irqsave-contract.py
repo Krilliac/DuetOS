@@ -383,11 +383,11 @@ class SubsystemIrqsaveContractTests(unittest.TestCase):
         self.assertNotIn("g_signal_deliver_lock", unclaim)
 
         restore = function_body(self.signal_cpp, r"bool\s+LinuxSignalRestoreFrame")
+        # The frame is found from the user rsp, so nothing needs the lock before
+        # the user copies; every copy is done when the lock is taken.
+        self.assertNotIn("CopyFromUser", restore[restore.index("SpinLockAcquire(g_signal_deliver_lock)") :])
         ordered(
             restore,
-            "SpinLockAcquire(g_signal_deliver_lock)",
-            "SlotTake",
-            "SpinLockRelease(g_signal_deliver_lock",
             "CopyFromUser",
             "SpinLockAcquire(g_signal_deliver_lock)",
             "SchedLinuxSigBlockedStore(",

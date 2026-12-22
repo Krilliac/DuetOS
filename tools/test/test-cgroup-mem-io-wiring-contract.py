@@ -68,13 +68,24 @@ for fn_sig in ("i64 TryMmapMemfd(", "i64 DoMmap(", "i64 DoMremap("):
             )
 
 # B5(r3): PrepareFixedTargetRange and DoMunmap must fail closed when AddressSpaceUnmapFileRange < 0.
+# Both release owned pages through UnmapOwnedPages, whose result is the exact
+# number of pages this call took out of the page tables.
+owned_fn = body_of(mm, "u64 UnmapOwnedPages(")
+if owned_fn is None:
+    fails.append("syscall_mm.cpp: UnmapOwnedPages missing")
+else:
+    pos_skip = owned_fn.find("if (!mm::AddressSpaceUnmapUserPage(p->as, va))")
+    pos_count = owned_fn.find("++unmapped;")
+    if pos_skip < 0 or "continue;" not in owned_fn[pos_skip : pos_skip + 90] or pos_count < pos_skip:
+        fails.append("syscall_mm.cpp UnmapOwnedPages must count only pages AddressSpaceUnmapUserPage released")
+
 prep_fn = body_of(mm, "bool PrepareFixedTargetRange(")
 if prep_fn is None:
     fails.append("syscall_mm.cpp: PrepareFixedTargetRange missing")
 else:
     pos_file = prep_fn.find("AddressSpaceUnmapFileRange(")
-    pos_unmap = prep_fn.find("AddressSpaceUnmapUserPage(")
-    if "(void)mm::AddressSpaceUnmapFileRange(" in prep_fn or pos_file < 0 or pos_unmap < 0 or "file_rc < 0" not in prep_fn:
+    pos_unmap = prep_fn.find("UnmapOwnedPages(")
+    if "(void)mm::AddressSpaceUnmapFileRange(" in prep_fn or pos_file < 0 or pos_unmap < pos_file or "file_rc < 0" not in prep_fn:
         fails.append("syscall_mm.cpp PrepareFixedTargetRange must fail closed when AddressSpaceUnmapFileRange < 0")
 
 munmap = body_of(mm, "i64 DoMunmap(")
@@ -83,12 +94,12 @@ if munmap is None:
 else:
     if "AddressSpaceUserPageCount(" in munmap:
         fails.append("syscall_mm.cpp DoMunmap must not uncharge via global AddressSpaceUserPageCount")
-    if "LinuxCgroupUnchargePidMemoryClamped(" not in munmap or "++owned_unmapped;" not in munmap:
+    if "LinuxCgroupUnchargePidMemoryClamped(" not in munmap or "owned_unmapped = UnmapOwnedPages(" not in munmap:
         fails.append("syscall_mm.cpp DoMunmap must uncharge strictly owned_unmapped pages")
     pos_file_err = munmap.find("if (file_freed < 0)")
-    pos_unmap_loop = munmap.find("AddressSpaceUnmapUserPage(")
+    pos_unmap_loop = munmap.find("UnmapOwnedPages(")
     if pos_file_err < 0 or pos_unmap_loop < 0 or pos_file_err >= pos_unmap_loop or "return kENOMEM;" not in munmap[pos_file_err : pos_file_err + 80]:
-        fails.append("syscall_mm.cpp DoMunmap must return kENOMEM when AddressSpaceUnmapFileRange < 0 before AddressSpaceUnmapUserPage")
+        fails.append("syscall_mm.cpp DoMunmap must return kENOMEM when AddressSpaceUnmapFileRange < 0 before UnmapOwnedPages")
 
 if "LinuxCgroupUnchargePidMemoryClamped(" not in sysc or "LinuxCgroupChargePidMemoryChecked(" not in sysc:
     fails.append("syscall.cpp: execve must uncharge old image and charge replacement image pages")

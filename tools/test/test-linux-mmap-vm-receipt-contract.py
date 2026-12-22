@@ -199,7 +199,7 @@ int visible = 7;
         for body, first_state_access in (
             (self.brk, "p->linux_brk_current"),
             (self.mmap, "p->linux_mmap_cursor"),
-            (self.munmap, "AddressSpaceUnmapUserPage"),
+            (self.munmap, "UnmapOwnedPages"),
             (self.mremap, "p->linux_mmap_cursor"),
             (self.mincore, "AddressSpaceProbePte"),
         ):
