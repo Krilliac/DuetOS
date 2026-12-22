@@ -5816,6 +5816,20 @@ if(NOT MSVC)
                 -Wno-cast-function-type
     )
     add_test(NAME shlwapi_paths COMMAND test_shlwapi_paths)
+
+    # CommandLineToArgvW in shell32.dll and the i386 shell32.dll.
+    foreach(_cmdline shell32_cmdline shell32_32_cmdline)
+        add_executable(test_${_cmdline} test_shell32_cmdline.c)
+        target_compile_options(
+            test_${_cmdline}
+            PRIVATE -Wno-conversion -Wno-sign-conversion -Wno-shadow -Wno-pedantic -Wno-incompatible-pointer-types
+                    -Wno-unused-function -Wno-unused-variable -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast
+                    -Wno-cast-function-type -ffunction-sections -fdata-sections
+        )
+        target_link_options(test_${_cmdline} PRIVATE "-Wl,--gc-sections")
+        add_test(NAME ${_cmdline} COMMAND test_${_cmdline})
+    endforeach()
+    target_compile_definitions(test_shell32_32_cmdline PRIVATE SHELL32_TEST_32=1)
 endif()
 
 # Deep-pass wave 2 lane w2c: capability / credential / namespace gates.

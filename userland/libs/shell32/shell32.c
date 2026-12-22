@@ -15,6 +15,8 @@ typedef unsigned long long UINT_PTR;
 #define S_OK 0UL
 #define E_FAIL 0x80004005UL
 
+static void* shell32_heap_alloc(SIZE_T cb);
+
 /* CommandLineToArgvW — minimal whitespace-split parser.
  * Allocates a single LocalAlloc block holding the argv pointer
  * array followed by a parallel buffer of the parsed tokens. */
@@ -51,11 +53,7 @@ __declspec(dllexport) wchar_t16** CommandLineToArgvW(const wchar_t16* cmd, int* 
         return (wchar_t16**)0;
     /* Allocate via SYS_HEAP_ALLOC — argv pointers + parallel chars. */
     unsigned long bytes = (unsigned long)n * sizeof(wchar_t16*) + (unsigned long)total * sizeof(wchar_t16);
-    long long rv;
-    __asm__ volatile("int $0x80"
-                     : "=a"(rv)
-                     : "a"((long long)11) /* SYS_HEAP_ALLOC */, "D"((long long)bytes)
-                     : "memory");
+    const long long rv = (long long)shell32_heap_alloc(bytes);
     if (rv == 0)
         return (wchar_t16**)0;
     wchar_t16** argv = (wchar_t16**)rv;
@@ -1024,12 +1022,14 @@ static unsigned int __stdcall shm_ref(void* s)
     (void)s;
     return 1;
 }
+#ifndef DUETOS_SHELL32_HOST_TEST
 static void* shell32_heap_alloc(SIZE_T cb)
 {
     long long rv;
     __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)11), "D"((long long)(cb ? cb : 1)) : "memory");
     return (void*)(UINT_PTR)rv;
 }
+#endif /* !DUETOS_SHELL32_HOST_TEST */
 static void shell32_heap_free(void* pv)
 {
     if (!pv)
