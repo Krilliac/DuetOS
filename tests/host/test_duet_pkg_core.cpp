@@ -531,6 +531,14 @@ void TestSourceNamedLikeTheTempFileIsKept()
     EXPECT_EQ(RunCli({"duet-pkg", "install", "/disk/0/c.out.7.part", pin, "/disk/0//./C.Out"}), 1);
     EXPECT_TRUE(g_vfs.files["/disk/0/c.out.7.part"] == bytes);
 
+    // The longest DEST the tool takes: its temp path is 255 characters.
+    g_vfs.Reset();
+    const std::string longest = "/" + std::string(247u, 'q');
+    g_vfs.files[longest + ".7.part"] = bytes;
+    EXPECT_EQ(RunCli({"duet-pkg", "install", longest + ".7.PART", pin, longest}), 1);
+    EXPECT_TRUE(g_vfs.files[longest + ".7.part"] == bytes);
+    EXPECT_NE(g_vfs.stdout_log.find("the source has the name of the temporary file"), std::string::npos);
+
     // Names that only look alike install, and the source stays.
     for (const char* src : {"/disk/0/c.out.8.part", "/disk/0/c.out.70.part", "/disk/0/c.out.7.par",
                             "/disk/0/c.out.7.part2", "/disk/0/d/c.out.7.part", "/disk/0/c.out"})

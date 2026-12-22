@@ -20,6 +20,7 @@
  *                                     <dest> only when the digest matches
  *                                     <sha256>. Any failure removes the
  *                                     .part file and leaves <dest> alone.
+ *                                     Refused when <src> is that .part file.
  *     version | --version | -V
  *     help    | --help | -h
  *
@@ -109,6 +110,55 @@ static int BuildTempPath(const char* dest_path, char* out)
     return 0;
 }
 
+/* Step `*path` to its next component and return the length, 0 at the end.
+ * Repeated slashes and "." components are skipped, as the file systems do. */
+static size_t NextComponent(const char** path)
+{
+    const char* p = *path;
+    for (;;)
+    {
+        while (*p == '/')
+            ++p;
+        size_t len = 0u;
+        while (p[len] != '\0' && p[len] != '/')
+            ++len;
+        if (len != 1u || p[0] != '.')
+        {
+            *path = p;
+            return len;
+        }
+        ++p;
+    }
+}
+
+static char AsciiUpper(char c)
+{
+    return (c >= 'a' && c <= 'z') ? (char)(c - 32) : c;
+}
+
+/* 1 when both paths can name the same file. FAT32 ignores ASCII case in names,
+ * so it is ignored here for every file system.
+ * GAP: a second way to the same file (another mount of the volume, a symbolic
+ * link) is not seen - compare file identities once libc can ask for one. */
+static int SamePath(const char* a, const char* b)
+{
+    for (;;)
+    {
+        const size_t len = NextComponent(&a);
+        if (NextComponent(&b) != len)
+            return 0;
+        if (len == 0u)
+            return 1;
+        for (size_t i = 0u; i < len; ++i)
+        {
+            if (AsciiUpper(a[i]) != AsciiUpper(b[i]))
+                return 0;
+        }
+        a += len;
+        b += len;
+    }
+}
+
 typedef enum PkgResult
 {
     PKG_OK = 0,
@@ -118,7 +168,8 @@ typedef enum PkgResult
     PKG_NO_MEMORY = 4,    /* no I/O buffer */
     PKG_CREATE_ERROR = 5, /* the temp file cannot be created */
     PKG_WRITE_ERROR = 6,  /* the temp file cannot be written */
-    PKG_RENAME_ERROR = 7  /* the finished copy cannot replace <dest> */
+    PKG_RENAME_ERROR = 7, /* the finished copy cannot replace <dest> */
+    PKG_SRC_IS_TEMP = 8   /* <src> has the temp file's name: nothing was touched */
 } PkgResult;
 
 static int WriteAll(unsigned long h, const uint8_t* data, size_t len)
@@ -234,6 +285,10 @@ static PkgResult InstallFile(const char* src, const char* pin_hex, const char* d
     if (BuildTempPath(dest, tmp) != 0)
         return PKG_CREATE_ERROR;
 
+    /* The unlink below would delete the only copy of the source. */
+    if (SamePath(src, tmp))
+        return PKG_SRC_IS_TEMP;
+
     /* Task ids restart after a reboot: a leftover under our own name is dead. */
     (void)duet_file_unlink(tmp);
     const unsigned long out_h = duet_file_create(tmp);
@@ -278,6 +333,7 @@ static int ReportFailure(const char* verb, PkgResult rc, const char* path, const
              : rc == PKG_CREATE_ERROR ? " error: cannot create the temporary file beside the destination"
              : rc == PKG_WRITE_ERROR  ? " error: cannot write the temporary file"
              : rc == PKG_RENAME_ERROR ? " error: cannot replace the destination"
+             : rc == PKG_SRC_IS_TEMP  ? " error: the source has the name of the temporary file; rename it"
                                       : " error: cannot read the source");
     puts_str(" path=\"");
     puts_str(path);

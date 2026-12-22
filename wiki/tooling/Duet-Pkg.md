@@ -247,11 +247,16 @@ what the tool wrote. This can go once the shell's `/tmp` goes through the VFS.
 
 **Stopping it.** The shell polls its interrupt flag every 10 ms while the tool
 runs, also while the tool prints nothing. An interrupt kills the tool, the exit
-code is 130 and `DEST` is untouched, but the temp file stays. The tool names it
+code is 130 and `DEST` is untouched, but the temp file stays. Only an interrupt
+in the tool's last moments, after the rename, gives 130 for an install that is
+complete: `pkg verify-file DEST SHA256` tells. The tool names the temp file
 before it copies the first byte (`[duet-pkg] writing /disk/0/big.out.49.part`),
 and `fatrm` removes it when it is on the first FAT32 volume (`/disk/0`, `/fat`).
 GAP: the kernel shell has no command that removes a file from another volume.
 A Ctrl+C from before the command does not count.
+A leftover can be the `SRC` of a later install. If it has the very name that
+run's temp file would get, the tool refuses and touches nothing; the next run has
+another number.
 GAP: Ctrl+C typed at the machine does not stop a command that was typed there.
 `ShellSubmit` runs the command on the task that reads the keyboard, so the key is
 read after the command has ended, and the desktop takes no keys until then. The
@@ -278,7 +283,7 @@ Subcommands today:
 | `selftest` | Runs FIPS 180-4 SHA-256 NIST KATs, streaming-update parity, 64-hex pin verify/tamper rejection, live `/bin/duet-pkg-fixture.toml` verification, and atomic local install to `/tmp/duet-pkg-selftest.toml`. Emits `[duet-pkg-selftest] PASS (sha256 vectors + streaming parity + pin verify + tamper reject + file verify + local install)` on success. Run automatically when spawned with no argv. |
 | `hash <string>` | Prints SHA-256 of an argv string. |
 | `verify <path> <sha256-hex>` | Streams a local file through a 64 KiB buffer and compares its SHA-256 in constant time with an exact 64-hex pin. |
-| `install <src> <sha256-hex> <dest>` | Copies `<src>` to `<dest>.<task id>.part`, hashing the bytes it writes, and renames that over `<dest>` only when the digest matches. On a mismatch or any error the temp is unlinked and `<dest>` is untouched. A killed install leaves its temp behind; it does not block later installs. |
+| `install <src> <sha256-hex> <dest>` | Copies `<src>` to `<dest>.<task id>.part`, hashing the bytes it writes, and renames that over `<dest>` only when the digest matches. Refused, with nothing deleted, when `<src>` has that temp name (compared without ASCII case). On a mismatch or any error the temp is unlinked and `<dest>` is untouched. A killed install leaves its temp behind; it does not block later installs. |
 | `version` / `--version` / `-V` | Prints version + tagline. |
 | `help` / `--help` / `-h` | Lists subcommands. |
 
