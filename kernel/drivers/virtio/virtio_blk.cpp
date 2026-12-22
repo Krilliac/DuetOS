@@ -390,6 +390,28 @@ constexpr bool VirtioBlkRegisterWriteOp(bool read_only)
     return !read_only;
 }
 
+// Boot self-test: the sectors its write lanes use, and whether the disk is one
+// made for them. Only the marker that tools/qemu/make-scratch-disk.sh puts at
+// the start of sector 0 says so. A missing partition signature does not: a file
+// system or an encrypted container directly on the device has none either.
+inline constexpr char kStScratchMarker[] = "DUETOS-SCRATCH-DISK-V1";
+inline constexpr u32 kStLanes = 3;
+inline constexpr u64 kStLbaBase = 1024;
+inline constexpr u64 kStLaneStride = 16;
+
+constexpr bool VirtioBlkSelfTestMayWrite(const u8* sector0, u32 sector_size, u64 sector_count)
+{
+    if (sector_size < 512 || sector_count < kStLbaBase + kStLanes * kStLaneStride + 1)
+        return false;
+    for (u32 i = 0; i < sizeof(kStScratchMarker); ++i)
+    {
+        if (sector0[i] != static_cast<u8>(kStScratchMarker[i]))
+            return false;
+    }
+    // Partitioned later, with the marker left behind: somebody's data.
+    return !(sector0[510] == 0x55 && sector0[511] == 0xAA);
+}
+
 #ifndef DUETOS_VIRTIO_BLK_PURE_ONLY
 
 // VIRTIO_BLK_F_* — driver opts into a small set. SEG_MAX +
@@ -1625,25 +1647,23 @@ bool VirtioBlkProbe(const VirtioPciLayout& L)
 // kStLanes worker tasks doing interleaved BlockDeviceRead/Write
 // of distinct patterned LBAs against vblk0, so several requests
 // are genuinely in flight at once, then verifies contents and
-// that completions flowed through the ISR. Write-mode only when
-// the disk is writable AND carries no partition signature (the
-// QEMU scratch image is raw zeros; a partitioned virtio disk is
-// somebody's data — read-only checks in that case).
+// that completions flowed through the ISR. Write-mode only on a
+// writable disk that carries the scratch marker
+// (VirtioBlkSelfTestMayWrite); any other disk is somebody's data
+// and gets read-only checks.
 // ===================================================================
 
 namespace
 {
 
-constexpr u32 kStLanes = 3;
 constexpr u32 kStRounds = 8;
 static_assert(kStRounds * 2u == kBlkSelfTestRequestsPerLane, "join budget must cover every request of a lane");
-constexpr u64 kStLbaBase = 1024;
-constexpr u64 kStLaneStride = 16;
 
 struct StWorkerCtx
 {
     u32 lane;
     u32 handle;
+    u32 generation; // of the disk whose sector 0 was checked
     u64 lba;
     u32 verify_bytes; // min(sector_size, 4096)
     bool write_mode;
@@ -1697,8 +1717,8 @@ void VirtioBlkSelfTestWorker(void* arg)
     u8* rbuf = static_cast<u8*>(rbuf_virt);
     const u32 n = ctx->verify_bytes;
 
-    using duetos::drivers::storage::BlockDeviceRead;
-    using duetos::drivers::storage::BlockDeviceWrite;
+    using duetos::drivers::storage::BlockDeviceReadForGeneration;
+    using duetos::drivers::storage::BlockDeviceWriteForGeneration;
 
     for (u32 round = 0; round < kStRounds && g_st_fail[ctx->lane] == 0; ++round)
     {
@@ -1709,7 +1729,7 @@ void VirtioBlkSelfTestWorker(void* arg)
             // as a miscompare, not a silent pass.
             for (u32 i = 0; i < n; ++i)
                 wbuf[i] = static_cast<u8>((ctx->lane * 0x35u) ^ (round * 0x5Bu) ^ i);
-            if (BlockDeviceWrite(ctx->handle, ctx->lba, 1, wbuf) != 0)
+            if (BlockDeviceWriteForGeneration(ctx->handle, ctx->generation, ctx->lba, 1, wbuf) != 0)
             {
                 g_st_fail[ctx->lane] = 3;
                 break;
@@ -1717,7 +1737,7 @@ void VirtioBlkSelfTestWorker(void* arg)
             g_st_reqs[ctx->lane] = g_st_reqs[ctx->lane] + 1;
             for (u32 i = 0; i < n; ++i)
                 rbuf[i] = 0;
-            if (BlockDeviceRead(ctx->handle, ctx->lba, 1, rbuf) != 0)
+            if (BlockDeviceReadForGeneration(ctx->handle, ctx->generation, ctx->lba, 1, rbuf) != 0)
             {
                 g_st_fail[ctx->lane] = 4;
                 break;
@@ -1736,7 +1756,7 @@ void VirtioBlkSelfTestWorker(void* arg)
         {
             // Read-only lane: the content is unverifiable, but the
             // request must still round-trip through the IRQ path.
-            if (BlockDeviceRead(ctx->handle, ctx->lba, 1, rbuf) != 0)
+            if (BlockDeviceReadForGeneration(ctx->handle, ctx->generation, ctx->lba, 1, rbuf) != 0)
             {
                 g_st_fail[ctx->lane] = 4;
                 break;
@@ -1770,14 +1790,11 @@ void VirtioBlkSelfTest()
     }
 
     const u32 handle = g_blk.block_handle;
-    bool write_mode = BlockDeviceIsWritable(handle) && VirtioBlkAllowsDiskMutation(g_blk.read_only) &&
-                      g_blk.sector_count >= kStLbaBase + kStLanes * kStLaneStride + 1;
+    const u32 generation = BlockDeviceGeneration(handle);
+    bool write_mode = BlockDeviceIsWritable(handle) && VirtioBlkAllowsDiskMutation(g_blk.read_only);
 
-    // Partition-signature check: GptProbe adopts disks via the LBA-0
-    // 0xAA55 signature (MBR or GPT protective MBR). A disk carrying
-    // one is somebody's data — keep the lanes read-only. The QEMU
-    // scratch image is raw zeros, so write-mode runs there. The
-    // probe read also covers the "device readable at all" gate.
+    // Scratch-marker check. The probe read also covers the "device
+    // readable at all" gate.
     {
         u64 sig_phys = 0;
         void* sig_virt = nullptr;
@@ -1787,14 +1804,13 @@ void VirtioBlkSelfTest()
             return;
         }
         u8* sig = static_cast<u8*>(sig_virt);
-        if (BlockDeviceRead(handle, 0, 1, sig) != 0)
+        if (BlockDeviceReadForGeneration(handle, generation, 0, 1, sig) != 0)
         {
             VirtioDmaFreePage(&g_blk.layout, sig_phys);
             StFail(1);
             return;
         }
-        if (g_blk.sector_size >= 512 && sig[510] == 0x55 && sig[511] == 0xAA)
-            write_mode = false;
+        write_mode = write_mode && VirtioBlkSelfTestMayWrite(sig, g_blk.sector_size, g_blk.sector_count);
         VirtioDmaFreePage(&g_blk.layout, sig_phys);
     }
 
@@ -1804,7 +1820,8 @@ void VirtioBlkSelfTest()
         // passes even when the owned-write chokepoint is armed in
         // Deny mode (the test IS a legitimate writer of this raw
         // scratch region).
-        BlockOwnedRegionAdd(handle, kStLbaBase, kStLanes * kStLaneStride, "virtio-blk-selftest");
+        (void)BlockOwnedRegionAddForGeneration(handle, generation, kStLbaBase, kStLanes * kStLaneStride,
+                                               "virtio-blk-selftest");
     }
 
     const u32 verify_bytes = (g_blk.sector_size <= 4096) ? g_blk.sector_size : 4096;
@@ -1815,9 +1832,10 @@ void VirtioBlkSelfTest()
         g_st_reqs[lane] = 0;
         g_st_ctx[lane].lane = lane;
         g_st_ctx[lane].handle = handle;
+        g_st_ctx[lane].generation = generation;
         // Write lanes scribble well past any boot-sector tooling
-        // might care about; read-only lanes (partitioned or tiny
-        // disk) stay within the always-valid low LBAs instead —
+        // might care about; read-only lanes (any disk without the
+        // marker) stay within the always-valid low LBAs instead —
         // capacity != 0 was checked at probe time.
         g_st_ctx[lane].lba = write_mode ? (kStLbaBase + lane * kStLaneStride) : (lane % g_blk.sector_count);
         g_st_ctx[lane].verify_bytes = verify_bytes;
@@ -1877,7 +1895,7 @@ void VirtioBlkSelfTest()
 
     duetos::arch::SerialWrite("[virtio-blk-selftest] PASS (irq-completion, ");
     SerialWriteDec(total_reqs);
-    duetos::arch::SerialWrite(" requests)\n");
+    duetos::arch::SerialWrite(write_mode ? " requests, read-write)\n" : " requests, read-only)\n");
 }
 
 #endif // !DUETOS_VIRTIO_BLK_PURE_ONLY

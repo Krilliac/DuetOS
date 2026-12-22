@@ -21,7 +21,7 @@ BASH = Path(r"C:\Program Files\Git\bin\bash.exe") if os.name == "nt" else Path("
 FAKE_RUNNER = r"""#!/usr/bin/env bash
 set -eo pipefail
 printf '%s\n' "${DUETOS_SMP}" > "${FAKE_SMP_CAPTURE}"
-printf '%s\n' '[boot] DuetOS build flavor: Debug'
+printf '%s\n' "[boot] DuetOS build flavor: ${FAKE_FLAVOR:-Debug}"
 printf '%s\n' 'boot : metrics bringup-complete'
 case "${FAKE_MODE:-pass}" in
     wrong-order)
@@ -37,6 +37,9 @@ case "${FAKE_MODE:-pass}" in
 esac
 if [[ "${FAKE_MODE:-pass}" == "forged-exit" ]]; then
     printf '%s\n' 'smoke: qemu_rc=33 exit_class=pass exit_phase=n/a'
+fi
+if [[ -n "${FAKE_SERIAL_LINES:-}" ]]; then
+    cat "${FAKE_SERIAL_LINES}"
 fi
 if [[ "${FAKE_MODE:-pass}" == "truncated" ]]; then
     printf '%s' '[smoke] profile=bringup complete'
@@ -87,6 +90,7 @@ class ProfileBootVerdictIntegrationTests(unittest.TestCase):
         observed_total: int | None = None,
         mode: str = "pass",
         qemu_rc: int = 33,
+        extra_env: dict[str, str] | None = None,
     ) -> subprocess.CompletedProcess[str]:
         self.capture.unlink(missing_ok=True)
         env = os.environ.copy()
@@ -101,6 +105,7 @@ class ProfileBootVerdictIntegrationTests(unittest.TestCase):
                 "PATH": str(self.root / "bin") + os.pathsep + env.get("PATH", ""),
             }
         )
+        env.update(extra_env or {})
         return subprocess.run(
             [
                 str(BASH),
@@ -163,6 +168,27 @@ class ProfileBootVerdictIntegrationTests(unittest.TestCase):
                 self.assertEqual(1, completed.returncode)
                 self.assertIn("invalid DUETOS_EXPECTED_CPUS", completed.stderr)
                 self.assertFalse(self.capture.exists())
+
+    SCRATCH_DISK_WRITTEN = "[virtio-blk-selftest] PASS (irq-completion, 48 requests, read-write)"
+
+    def run_selftest_build(self, *serial_lines: str) -> subprocess.CompletedProcess[str]:
+        lines = ["lockdep : inversion detected newly-acquired=selftest-A vs already-held=selftest-B", *serial_lines]
+        serial = self.root / "serial-lines.txt"
+        serial.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+        return self.run_profile(
+            expected_cpus=2,
+            extra_env={"FAKE_FLAVOR": "Debug +selftests", "FAKE_SERIAL_LINES": self._bash_path(serial)},
+        )
+
+    def test_bringup_requires_the_virtio_blk_write_lanes(self) -> None:
+        completed = self.run_selftest_build(self.SCRATCH_DISK_WRITTEN)
+        self.assertEqual(0, completed.returncode, completed.stdout + completed.stderr)
+        # Read-only lanes and a self-test that never ran both boot green.
+        for lines in ((self.SCRATCH_DISK_WRITTEN.replace("read-write", "read-only"),), ()):
+            with self.subTest(lines=lines):
+                completed = self.run_selftest_build(*lines)
+                self.assertEqual(1, completed.returncode, completed.stdout + completed.stderr)
+                self.assertIn("MISSING:  requests, read-write)", completed.stdout)
 
 
 if __name__ == "__main__":

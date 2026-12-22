@@ -325,9 +325,11 @@ QEMU_DMA_ARGS=()
 if [[ "${STRICT}" == "1" ]]; then
     DISK_DIR="${BUILD_DIR}/iommu-smoke-disks"
     mkdir -p "${DISK_DIR}"
-    for d in ahci nvme vblk; do
+    for d in ahci nvme; do
         [[ -f "${DISK_DIR}/${d}.img" ]] || truncate -s 16M "${DISK_DIR}/${d}.img"
     done
+    # Marked, so the virtio-blk self-test also writes through the vIOMMU.
+    "${BASH}" "${SCRIPT_DIR}/../qemu/make-scratch-disk.sh" "${DISK_DIR}/vblk-scratch.img"
     VPLAT=",disable-legacy=on"
     if [[ "${VIRTIO_PLATFORM}" == "1" ]]; then
         VPLAT=",iommu_platform=on,disable-legacy=on"
@@ -339,7 +341,7 @@ if [[ "${STRICT}" == "1" ]]; then
         -device "nvme,drive=nvmedisk,serial=duetosiommu"
         -netdev "user,id=net0" -device "e1000e,netdev=net0"
         -device "intel-hda" -device "hda-duplex"
-        -drive "file=${DISK_DIR}/vblk.img,if=none,id=vblkdisk,format=raw"
+        -drive "file=${DISK_DIR}/vblk-scratch.img,if=none,id=vblkdisk,format=raw"
         -device "virtio-blk-pci,drive=vblkdisk${VPLAT}"
         -netdev "user,id=net1" -device "virtio-net-pci,netdev=net1${VPLAT}"
         -device "virtio-balloon-pci${VPLAT}"

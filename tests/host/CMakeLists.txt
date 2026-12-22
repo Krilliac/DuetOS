@@ -11362,6 +11362,11 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes.cpp"
 )
 
+# s-disk-safety: which disks the virtio-blk boot self-test may write to.
+add_host_test(virtio_blk_selftest_scratch)
+target_compile_definitions(test_virtio_blk_selftest_scratch PRIVATE DUETOS_HOST_TEST=1)
+add_test(NAME vblk_scratch_marker COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-vblk-scratch-marker.py")
+
 # s-lease-unmap: a refused unmap never frees memory.
 # The production io_uring.cpp over a page-table model that refuses leased pages, and the part of execve that drops the
 # old image, in both exec system calls.

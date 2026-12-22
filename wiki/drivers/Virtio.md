@@ -219,9 +219,12 @@ fails activation (virtio-net MAC / status).
 - **Boot self-test**: `VirtioBlkSelfTest` (after `GptSelfTest`)
   spawns 3 worker lanes doing interleaved patterned write/read
   rounds against `vblk0`, verifies contents and that completions
-  flowed through the ISR. Write-mode only on a disk with no
-  partition signature; emits
-  `[virtio-blk-selftest] PASS (irq-completion, N requests)`.
+  flowed through the ISR. It writes only to a disk that carries the scratch
+  marker in sector 0 (`tools/qemu/make-scratch-disk.sh` makes one,
+  `VirtioBlkSelfTestMayWrite` checks it) and only reads from any other.
+  Emits `[virtio-blk-selftest] PASS (irq-completion, N requests, read-write)`
+  or `... read-only)`; `profile-boot-smoke.sh bringup` requires the read-write
+  form on a build with boot self-tests, because `run.sh` attaches a marked disk.
 
 Config-change interrupts are consumed when the queue MSI-X bind succeeds:
 MSI-X entry 1 routes to `VirtioBlkConfigIrqHandler`, which re-reads
