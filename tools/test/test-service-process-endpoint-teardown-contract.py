@@ -161,7 +161,7 @@ class ServiceProcessEndpointTeardownContract(unittest.TestCase):
             "const ProcessKey process_key = ProcessKeySnapshot(p)",
             "ServiceEndpointIngressCancelProcessKernel(process_key)",
             "TransferAcceptedServiceEndpointOwners(process_key)",
-            "mm::AddressSpaceRelease(p->as)",
+            "mm::AddressSpaceReleaseAsLastOwner(p->as)",
             "HandleTableDrain(p->kobj_handles)",
         )
         self.assertEqual(teardown.count("HandleTableDrain(p->kobj_handles)"), 1)

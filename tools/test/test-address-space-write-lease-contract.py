@@ -128,7 +128,7 @@ class AddressSpaceWriteLeaseContract(unittest.TestCase):
         self.assertIn("SchedYield", clear)
         for entry in ("void AddressSpaceRelease(AddressSpace* as)", "void AddressSpaceReleaseAsLastOwner(AddressSpace* as)"):
             self.assertIn("DestroyAddressSpace(as)", function_body(SOURCE, entry))
-        destroy = function_body(SOURCE, "void DestroyAddressSpace(AddressSpace* as)")
+        destroy = function_body(SOURCE, "void DestroyAddressSpace(AddressSpace* as)\n{")
         self.assertIn("AddressSpaceRelease with live write lease", destroy)
 
 
