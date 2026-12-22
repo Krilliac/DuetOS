@@ -505,7 +505,7 @@ void TestAmdProbeTimeoutQuarantine()
     g_mock_ucode_blob = BuildValidAmdGfxV1Ucode();
     g_serve_mock_ucode = true;
 
-    // 512 KiB BAR5 covers all CP/RLC microcode registers (up to 0x5C0F4).
+    // 512 KiB BAR5 covers all CP/RLC microcode registers (up to 0x3E0F4).
     std::vector<u8> bar5(512u * 1024u, 0u);
     StoreLe32(bar5.data() + kAmdRegGrbmStatus, 0x40000000u); // idle, live
     g_amd_bar5 = bar5.data();
@@ -514,8 +514,8 @@ void TestAmdProbeTimeoutQuarantine()
 
     GpuInfo g{};
     g.vendor_id = kVendorAmd;
-    g.device_id = 0x73BFu; // Navi21 GFX10.3 (legacy CP eligible)
-    g.family = "gfx10.3-navi21";
+    g.device_id = 0x687Fu; // Vega 10, GFX9: the one generation with a direct upload
+    g.family = "gfx9-vega";
     g.bus = 1u;
     g.device = 0u;
     g.function = 0u;
@@ -617,7 +617,7 @@ void TestAmdSmallBar5Bounds()
     g_mock_ucode_blob = BuildValidAmdGfxV1Ucode();
     g_serve_mock_ucode = true;
 
-    // 4096-byte BAR5: smaller than kAmdRegCpMeCntl (0x86D8) and kAmdRegCpPfpUcodeAddr (0x5C050).
+    // 4096-byte BAR5: smaller than kAmdRegCpMeCntl (0x86D8) and kAmdRegCpPfpUcodeAddr (0x3E050).
     std::vector<u8> small_bar5(4096u, 0u);
     g_amd_bar5 = small_bar5.data();
     g_amd_bar5_size = static_cast<u64>(small_bar5.size());

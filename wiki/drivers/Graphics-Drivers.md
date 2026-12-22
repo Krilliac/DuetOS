@@ -394,9 +394,11 @@ Each tier-1 vendor now has a dedicated driver TU under
   `kGpuRingBringupFail` (carrying a packed which-register-
   mismatched bitmap as `value`), drops a `KLOG_WARN`, frees the
   buffer, and disables the ring. On success the ring buffer is
-  retained for the lifetime of the boot. On GFX9/GFX10, `Bringup`
-  streams PFP/CE/ME firmware when the required blobs are present and
-  keeps `CP_ME_CNTL` halted on a partial set. After a complete direct
+  retained for the lifetime of the boot. On GFX9, `Bringup`
+  streams PFP/CE/ME firmware when all the required blobs are present and
+  writes no CP or RLC register on a partial set. GFX10/GFX10.3 fetch their
+  CP images from memory (`CP_*_IC_BASE`), which is not implemented, so
+  their ring stays inert. After a complete direct
   upload, `AmdCpWriteDataProbe` emits a PM4 `PACKET3(WRITE_DATA)` cookie
   to a Zone::Dma32 scratch page, polls RPTR with a bounded timeout,
   and verifies the read-back. GFX11+ remains PSP-gated.
@@ -1037,9 +1039,10 @@ recompose. Four themes ship:
   — skipped" sentinel.
 - **AMD CP execution is firmware-gated and real-hardware-only.** GFX9+
   hardware has `mmCP_RB0_BASE` / `_BASE_HI` / `_CNTL` programmed and
-  read-back verified. For GFX9/GFX10, `amd::Bringup` streams the
-  required PFP/CE/ME images through the UCODE_DATA registers and keeps
-  `CP_ME_CNTL` halted if any required image is missing. A complete
+  read-back verified. For GFX9, `amd::Bringup` streams the
+  required PFP/CE/ME images through the UCODE_DATA registers, and
+  writes nothing if any required image is missing. GFX10 needs the
+  `CP_*_IC_BASE` memory path and is refused. A complete
   direct upload enables the PM4 `WRITE_DATA` cookie probe, which polls
   RPTR and reads the cookie back from Zone::Dma32 scratch. GFX11+
   remains PSP-gated; QEMU has no AMD model, so the proof is not

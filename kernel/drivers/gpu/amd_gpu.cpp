@@ -775,9 +775,9 @@ void Probe(GpuInfo& g)
     arch::SerialWrite(" rptr=");
     arch::SerialWriteHex(rb_rptr);
     arch::SerialWrite(" -- attempting CP microcode upload\n");
-    // Direct CP microcode upload is valid for GFX9/GFX10 only. Real-HW
-    // needs gfx_*.bin under the open-firmware path; an incomplete load
-    // leaves CP_ME_CNTL halted and therefore cannot reach the PM4 probe.
+    // Direct CP microcode upload is valid for GFX9 only. Real-HW needs
+    // gfx_*.bin under the open-firmware path; an incomplete set writes
+    // nothing and therefore cannot reach the PM4 probe.
     const AmdCpFirmwarePath firmware_path = AmdCpFirmwarePathForFamily(family);
     if (firmware_path == AmdCpFirmwarePath::kDirectHostUpload)
     {

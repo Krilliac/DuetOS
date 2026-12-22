@@ -19111,3 +19111,17 @@ Rejected:
 - W1C of EventOverflow in the drain (the old code): the unit stays stopped and
   nothing records that it needs a restart.
 - Forcing EventLogEn=0 while EventLogRun=1: the spec gives no such step.
+
+## 2026-12-21 - AMD CP microcode: files first, GFX9 only
+
+`AmdCpLoadMicrocode` loads and parses PFP, CE and ME before its first register
+write and touches the RLC only when an RLC image is present. The register-pair
+stream runs on GFX9 only.
+
+Rejected:
+- Halting the CP first and leaving it halted on a partial set (the old code):
+  the default install has no firmware files, so every boot stopped a CP that
+  the platform firmware had set up.
+- Streaming the GFX9 way on GFX10/GFX10.3: those parts fetch the images from
+  memory through `CP_*_IC_BASE` and take only a jump table through the data
+  port (Linux v6.12 `gfx_v10_0.c`). It needs a GPU-visible buffer first.

@@ -44,10 +44,11 @@
  *     RPTR without firmware), then read every register back to
  *     verify the writes stuck. On success the ring buffer is
  *     retained for the lifetime of the boot and `g_brought_up`
- *     flips to true; GFX9/GFX10 parts then attempt the direct
+ *     flips to true; GFX9 parts then attempt the direct
  *     PFP/CE/ME microcode path. A complete upload enables a bounded
- *     PM4 WRITE_DATA cookie probe; incomplete firmware keeps the CP
- *     halted. GFX11+ remains PSP-gated.
+ *     PM4 WRITE_DATA cookie probe; incomplete firmware leaves the CP
+ *     untouched. GFX10 needs the memory (IC_BASE) path, and GFX11+
+ *     remains PSP-gated.
  *
  * Out of scope:
  *   - PSP-mediated GFX11+ firmware, compute MEC submission, and SDMA.

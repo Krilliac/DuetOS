@@ -1,10 +1,10 @@
 /*
- * DuetOS — AMD GFX9/GFX10 CP microcode upload & GFX11/GFX12 PSP
- * mediation gate. See amd_cp_ucode.h.
+ * DuetOS — AMD GFX9 CP microcode upload & the GFX10 / GFX11 / GFX12
+ * generation gate. See amd_cp_ucode.h.
  *
  * Halt-mask constants proven at COMPILE time. The upload sequence is
  * gated on a live AMD BAR5 and unverified on silicon (no AMD model in
- * QEMU) — needs a real Vega/Navi card with the gfx_*.bin firmware
+ * QEMU) — needs a real Vega card with the gfx_*.bin firmware
  * present under the open-firmware path.
  */
 
@@ -25,8 +25,8 @@ static_assert(kAmdPfpHalt == 0x04000000u, "PFP_HALT");
 static_assert(kAmdMeHalt == 0x10000000u, "ME_HALT");
 static_assert(kAmdCpHaltAll == 0x15000000u, "CP halt-all (ME|PFP|CE)");
 static_assert(AmdCpFirmwarePathForAsic(AmdAsicGen::Gfx9) == AmdCpFirmwarePath::kDirectHostUpload, "GFX9 direct ucode");
-static_assert(AmdCpFirmwarePathForAsic(AmdAsicGen::Gfx10_3) == AmdCpFirmwarePath::kDirectHostUpload,
-              "GFX10.3 direct ucode");
+static_assert(AmdCpFirmwarePathForAsic(AmdAsicGen::Gfx10_3) == AmdCpFirmwarePath::kMemoryIcBase,
+              "GFX10.3 fetches CP ucode from memory");
 static_assert(AmdCpFirmwarePathForAsic(AmdAsicGen::Gfx11) == AmdCpFirmwarePath::kPspMediated, "GFX11 PSP-gated");
 static_assert(AmdCpFirmwarePathForAsic(AmdAsicGen::Gfx12) == AmdCpFirmwarePath::kPspMediated, "GFX12 PSP-gated");
 static_assert(AmdCpFirmwarePathForAsic(AmdAsicGen::Unknown) == AmdCpFirmwarePath::kUnsupported, "Unknown unsupported");
@@ -60,8 +60,10 @@ AmdCpFirmwarePath AmdCpFirmwarePathForFamily(const char* family)
     // gfx1200 / gfx1201 (RDNA 4 / RX 9060 XT). Keep this parser narrow
     // so a future GFX generation cannot silently enter an old direct
     // host MMIO upload path.
-    if (HasPrefix(family, "gfx9") || HasPrefix(family, "gfx10"))
+    if (HasPrefix(family, "gfx9"))
         return AmdCpFirmwarePath::kDirectHostUpload;
+    if (HasPrefix(family, "gfx10"))
+        return AmdCpFirmwarePath::kMemoryIcBase;
     if (HasPrefix(family, "gfx11") || HasPrefix(family, "gfx12"))
         return AmdCpFirmwarePath::kPspMediated;
     return AmdCpFirmwarePath::kUnsupported;
@@ -75,6 +77,8 @@ const char* AmdCpFirmwarePathName(AmdCpFirmwarePath path)
         return "direct-host-upload";
     case AmdCpFirmwarePath::kPspMediated:
         return "psp-mediated";
+    case AmdCpFirmwarePath::kMemoryIcBase:
+        return "memory-ic-base";
     case AmdCpFirmwarePath::kUnsupported:
     default:
         return "unsupported";
@@ -84,44 +88,62 @@ const char* AmdCpFirmwarePathName(AmdCpFirmwarePath path)
 namespace
 {
 
-// Load one engine's microcode: FwLoad + AmdGfxFwParse, then stream the
-// payload dwords into `data_reg` (the ADDR register auto-increments
-// from 0), and write the trailing ucode version to `addr_reg`.
-bool LoadEngine(void* bar5, u64 bar5_bytes, const char* basename, u64 addr_reg, u64 data_reg)
+// One engine's loaded and parsed microcode image. Owns the firmware blob from
+// a successful Load() until it goes out of scope; `parsed.ucode` points into it.
+class EngineImage
 {
-    if (!AmdMmioOffsetInRange(bar5_bytes, addr_reg, 4u) || !AmdMmioOffsetInRange(bar5_bytes, data_reg, 4u))
-        return false;
-
-    ::duetos::core::FwLoadRequest req{};
-    req.vendor = "amd-gpu";
-    req.basename = basename;
-    req.min_bytes = kAmdCommonFwHeaderBytes;
-    req.max_bytes = 0;
-    auto fw = ::duetos::core::FwLoad(req);
-    if (!fw.has_value())
-        return false;
-
-    AmdGfxFwParsed parsed{};
-    auto pr = AmdGfxFwParse(fw.value().data, static_cast<u32>(fw.value().size), &parsed);
-    if (!pr.has_value() || !parsed.valid || parsed.ucode == nullptr)
+  public:
+    EngineImage() = default;
+    ~EngineImage()
     {
-        ::duetos::core::FwRelease(fw.value());
-        return false;
+        if (m_loaded)
+            ::duetos::core::FwRelease(m_blob);
+    }
+    EngineImage(const EngineImage&) = delete;
+    EngineImage& operator=(const EngineImage&) = delete;
+
+    // Touches no hardware. False when the file is absent or malformed.
+    bool Load(const char* basename)
+    {
+        ::duetos::core::FwLoadRequest req{};
+        req.vendor = "amd-gpu";
+        req.basename = basename;
+        req.min_bytes = kAmdCommonFwHeaderBytes;
+        req.max_bytes = 0;
+        auto fw = ::duetos::core::FwLoad(req);
+        if (!fw.has_value())
+            return false;
+        m_blob = fw.value();
+        m_loaded = true;
+        m_basename = basename;
+
+        auto pr = AmdGfxFwParse(m_blob.data, static_cast<u32>(m_blob.size), &m_parsed);
+        return pr.has_value() && m_parsed.valid && m_parsed.ucode != nullptr;
     }
 
-    AmdReg32Write(bar5, bar5_bytes, addr_reg, 0u);
-    for (u32 i = 0; i < parsed.ucode_dword_count; ++i)
-        AmdReg32Write(bar5, bar5_bytes, data_reg, parsed.ucode[i]);
-    AmdReg32Write(bar5, bar5_bytes, addr_reg, parsed.ucode_version); // documented trailing version write
+    // Stream the payload dwords into `data_reg` (the ADDR register
+    // auto-increments from `start`), then write the ucode version to
+    // `addr_reg`, as amdgpu does.
+    void Upload(void* bar5, u64 bar5_bytes, u64 addr_reg, u64 data_reg, u32 start) const
+    {
+        AmdReg32Write(bar5, bar5_bytes, addr_reg, start);
+        for (u32 i = 0; i < m_parsed.ucode_dword_count; ++i)
+            AmdReg32Write(bar5, bar5_bytes, data_reg, m_parsed.ucode[i]);
+        AmdReg32Write(bar5, bar5_bytes, addr_reg, m_parsed.ucode_version);
 
-    arch::SerialWrite("[gpu/amd/ucode] loaded ");
-    arch::SerialWrite(basename);
-    arch::SerialWrite(" dwords=");
-    arch::SerialWriteHex(parsed.ucode_dword_count);
-    arch::SerialWrite("\n");
-    ::duetos::core::FwRelease(fw.value());
-    return true;
-}
+        arch::SerialWrite("[gpu/amd/ucode] loaded ");
+        arch::SerialWrite(m_basename);
+        arch::SerialWrite(" dwords=");
+        arch::SerialWriteHex(m_parsed.ucode_dword_count);
+        arch::SerialWrite("\n");
+    }
+
+  private:
+    ::duetos::core::FwBlob m_blob{};
+    AmdGfxFwParsed m_parsed{};
+    const char* m_basename = "";
+    bool m_loaded = false;
+};
 
 } // namespace
 
@@ -145,46 +167,51 @@ bool LoadEngine(void* bar5, u64 bar5_bytes, const char* basename, u64 addr_reg, 
         return ::duetos::core::Err{::duetos::core::ErrorCode::BufferTooSmall};
     }
 
-    // Halt PFP/CE/ME before touching ucode RAM.
-    AmdReg32Write(bar5, bar5_bytes, kAmdRegCpMeCntl, kAmdCpHaltAll);
+    // Phase 1: have every required image in hand before the first register
+    // write, as gfx_v9_0_cp_gfx_load_microcode does.
+    EngineImage pfp;
+    EngineImage ce;
+    EngineImage me;
+    if (!pfp.Load("gfx_pfp.bin") || !ce.Load("gfx_ce.bin") || !me.Load("gfx_me.bin"))
+    {
+        KLOG_WARN("drivers/gpu/amd", "CP microcode incomplete (need gfx_pfp/ce/me.bin) -- CP left untouched");
+        return ::duetos::core::Err{::duetos::core::ErrorCode::NotFound};
+    }
 
-    const bool pfp = LoadEngine(bar5, bar5_bytes, "gfx_pfp.bin", kAmdRegCpPfpUcodeAddr, kAmdRegCpPfpUcodeData);
-    const bool ce = LoadEngine(bar5, bar5_bytes, "gfx_ce.bin", kAmdRegCpCeUcodeAddr, kAmdRegCpCeUcodeData);
-    const bool me = LoadEngine(bar5, bar5_bytes, "gfx_me.bin", kAmdRegCpMeRamWaddr, kAmdRegCpMeRamData);
-
-    // RLC (optional for the CP-alive gate): disable F32, load, and only
-    // re-enable it after all required CP images are present. Skip cleanly if
-    // the RLC register range falls outside the mapped BAR5 window.
+    // The RLC image is optional. Without it, or when its registers fall outside
+    // the mapped window, the RLC keeps running whatever the platform started.
     const bool rlc_regs_in_range = AmdMmioOffsetInRange(bar5_bytes, kAmdRegRlcCntl, 4u) &&
                                    AmdMmioOffsetInRange(bar5_bytes, kAmdRegRlcGpmUcodeAddr, 4u) &&
                                    AmdMmioOffsetInRange(bar5_bytes, kAmdRegRlcGpmUcodeData, 4u);
-    u32 rlc_cntl = 0u;
-    bool rlc = false;
-    if (rlc_regs_in_range)
+    EngineImage rlc;
+    const bool have_rlc = rlc_regs_in_range && rlc.Load("gfx_rlc.bin");
+
+    // Phase 2: nothing below can fail, so every engine stopped here is started
+    // again. Halt PFP/CE/ME before touching ucode RAM.
+    AmdReg32Write(bar5, bar5_bytes, kAmdRegCpMeCntl, kAmdCpHaltAll);
+    pfp.Upload(bar5, bar5_bytes, kAmdRegCpPfpUcodeAddr, kAmdRegCpPfpUcodeData, 0u);
+    ce.Upload(bar5, bar5_bytes, kAmdRegCpCeUcodeAddr, kAmdRegCpCeUcodeData, 0u);
+    me.Upload(bar5, bar5_bytes, kAmdRegCpMeRamWaddr, kAmdRegCpMeRamData, 0u);
+
+    if (have_rlc)
     {
-        rlc_cntl = AmdReg32(bar5, bar5_bytes, kAmdRegRlcCntl);
+        const u32 rlc_cntl = AmdReg32(bar5, bar5_bytes, kAmdRegRlcCntl);
         AmdReg32Write(bar5, bar5_bytes, kAmdRegRlcCntl, rlc_cntl & ~kAmdRlcEnableF32);
-        rlc = LoadEngine(bar5, bar5_bytes, "gfx_rlc.bin", kAmdRegRlcGpmUcodeAddr, kAmdRegRlcGpmUcodeData);
+        rlc.Upload(bar5, bar5_bytes, kAmdRegRlcGpmUcodeAddr, kAmdRegRlcGpmUcodeData, kAmdRlcGpmUcodeStart);
+        AmdReg32Write(bar5, bar5_bytes, kAmdRegRlcCntl, rlc_cntl | kAmdRlcEnableF32);
     }
 
-    if (pfp && ce && me)
-    {
-        if (rlc && rlc_regs_in_range)
-            AmdReg32Write(bar5, bar5_bytes, kAmdRegRlcCntl, rlc_cntl | kAmdRlcEnableF32);
-        // Un-halt only after every required CP image is resident so the
-        // engine can never fetch a partially initialized instruction RAM.
-        AmdReg32Write(bar5, bar5_bytes, kAmdRegCpMeCntl, 0u);
-        arch::SerialWrite("[gpu/amd/ucode] CP microcode loaded (pfp+ce+me), CP un-halted\n");
-        return {};
-    }
-    KLOG_WARN("drivers/gpu/amd", "CP microcode incomplete (missing gfx_pfp/ce/me.bin) -- CP stays inert");
-    return ::duetos::core::Err{::duetos::core::ErrorCode::NotFound};
+    // Un-halt only after every CP image is resident so the engine can never
+    // fetch a partially initialized instruction RAM.
+    AmdReg32Write(bar5, bar5_bytes, kAmdRegCpMeCntl, 0u);
+    arch::SerialWrite("[gpu/amd/ucode] CP microcode loaded (pfp+ce+me), CP un-halted\n");
+    return {};
 }
 
 ::duetos::core::Result<u32> AmdCpEmitPostUcodeInitPackets(Pm4RingBuffer* ring, AmdIpGfxGen gen, u64 fence_gpu_va,
                                                           u64 fence_value, u64 ib_gpu_va, u32 ib_dwords)
 {
-    // Fail-closed generation gate: ONLY direct-host-upload generations
+    // Fail-closed generation gate: ONLY legacy CP_RB0 generations
     // (GFX9 / GFX10 / GFX10.3) may emit direct CP_RB0 post-ucode init packets.
     // GFX11 / GFX12 remain PSP-gated until [hw-probe] recon validates offsets.
     if (gen != AmdIpGfxGen::Gfx9 && gen != AmdIpGfxGen::Gfx10 && gen != AmdIpGfxGen::Gfx10_3)
@@ -236,8 +263,8 @@ void AmdCpUcodeSelfTest()
                                kAmdPfpHalt == 0x04000000u && kAmdMeHalt == 0x10000000u;
     const bool generation_gate_ok =
         AmdCpFirmwarePathForFamily("gfx9-raven") == AmdCpFirmwarePath::kDirectHostUpload &&
-        AmdCpFirmwarePathForFamily("gfx10-navi1x") == AmdCpFirmwarePath::kDirectHostUpload &&
-        AmdCpFirmwarePathForFamily("gfx10.3-navi2x") == AmdCpFirmwarePath::kDirectHostUpload &&
+        AmdCpFirmwarePathForFamily("gfx10-navi1x") == AmdCpFirmwarePath::kMemoryIcBase &&
+        AmdCpFirmwarePathForFamily("gfx10.3-navi2x") == AmdCpFirmwarePath::kMemoryIcBase &&
         AmdCpFirmwarePathForFamily("gfx11-navi3x") == AmdCpFirmwarePath::kPspMediated &&
         AmdCpFirmwarePathForFamily("gfx12-navi4x") == AmdCpFirmwarePath::kPspMediated &&
         AmdCpFirmwarePathForFamily("gfx12-rdna4") == AmdCpFirmwarePath::kPspMediated &&
@@ -249,7 +276,7 @@ void AmdCpUcodeSelfTest()
         AmdCpFirmwarePathForFamily("gf") == AmdCpFirmwarePath::kUnsupported &&
         AmdCpFirmwarePathForFamily("gfx") == AmdCpFirmwarePath::kUnsupported &&
         AmdCpFirmwarePathForFamily("gfx1") == AmdCpFirmwarePath::kUnsupported &&
-        AmdCpFirmwarePathForAsic(AmdAsicGen::Gfx10_3) == AmdCpFirmwarePath::kDirectHostUpload &&
+        AmdCpFirmwarePathForAsic(AmdAsicGen::Gfx10_3) == AmdCpFirmwarePath::kMemoryIcBase &&
         AmdCpFirmwarePathForAsic(AmdAsicGen::Gfx11) == AmdCpFirmwarePath::kPspMediated &&
         AmdCpFirmwarePathForAsic(AmdAsicGen::Gfx12) == AmdCpFirmwarePath::kPspMediated &&
         AmdCpFirmwarePathForAsic(AmdAsicGen::Unknown) == AmdCpFirmwarePath::kUnsupported;

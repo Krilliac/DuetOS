@@ -23,7 +23,7 @@ has no Intel / AMD / NVIDIA model.
 | Area | In tree | Next gate |
 |---|---|---|
 | Intel iGPU (Gen9-Xe2) | Forcewake + GT init (`intel_forcewake.cpp`), GGTT PTE programming (`intel_ggtt.cpp`), RCS ring kept for the whole boot with an `MI_STORE_DWORD_IMM` read-back self-test, BLT colour fill routed from the compositor fill (`framebuffer.cpp`), GuC CTB/ADS contracts (plan only), GMBUS / DP-AUX display detect (`intel_display.cpp`, probe/plan only). | Batch-buffer execution through the GGTT, then accelerated 2D copy for the compositor/GDI (T4-03). GuC/HuC firmware push (`IntelRingGucDoorbell` returns `Unsupported`). DDI / pipe programming for a real modeset. `intel_gsc_fw` is diagnostic only; HECI (`kernel/drivers/mei`) is not implemented. |
-| AMD (GFX9+) | CP_RB0 ring bring-up with a PM4 `WRITE_DATA` self-test, GFX9/GFX10 PFP/CE/ME and RLC-GPM microcode push (`amd_cp_ucode.cpp`), IP discovery, GPUVM PTE encoders (self-test only). | GFX11/12 are PSP-mediated and return `Unsupported` with no MMIO write; MEC firmware push; a live GPUVM. |
+| AMD (GFX9+) | CP_RB0 ring bring-up with a PM4 `WRITE_DATA` self-test, GFX9 PFP/CE/ME and RLC-GPM microcode push (`amd_cp_ucode.cpp`), IP discovery, GPUVM PTE encoders (self-test only). | GFX10 CP microcode (needs the `CP_*_IC_BASE` memory path); GFX11/12 are PSP-mediated and return `Unsupported` with no MMIO write; MEC firmware push; a live GPUVM. |
 | NVIDIA (Turing-Blackwell) | `PMC_BOOT_0` decode, GSP firmware staging and validation, bounded RPC ring model (`nvidia_gsp_rpc.cpp`). | `nvidia::Bringup` stops at its `// STUB:` (no GSP boot) and returns `Unsupported`; it never writes SEC2 / GSP / PFIFO. Booting GSP needs the signed SEC2/FWSEC booter; then PFIFO/HOST submission. |
 | virtio-gpu | 2D scanout, runtime modeset, driver-domain restart serialised by the drivers/gpu domain lock, DPMS replayed after a restart or modeset, multi-head mirror + hot-plug + EDID (`virtio_gpu_heads.cpp`). | Extended (span) desktop: per-head framebuffer and compositor outputs. Event-driven hot-plug (config-change IRQ instead of the 50 ms poll). |
 | Display topology | Connector / HPD topology (`display_connector.cpp`), EDID preferred-mode selection, DP/HDMI signal planning (`modeset.h`), fed live by virtio-gpu heads. | No real GPU feeds HPD events; `DisplaySetMode` is virtio-gpu only; per-head modeset waits on a vendor display engine. |
@@ -221,26 +221,35 @@ Primary sources:
 CP_RB0_BASE / _BASE_HI / _CNTL are programmed and read-back
 verified at BAR5 MMIO. The direct host upload of PFP / ME / CE / RLC
 microcode through `mmCP_*_UCODE_ADDR` / `_DATA` register-pair streams
-is now implemented and generation-gated. This works without PSP on
-**GFX9 (Vega 10 / 12 / 20 / Raven / Renoir), GFX10 (Navi 1x), and
-GFX10.3 (Navi 2x)** — AMD ships unsigned microcode for these parts.
-**GFX11+** (RX 7000 series, Phoenix, Strix) remains PSP-gated because
-microcode is signed.
+is implemented for **GFX9 only (Vega 10 / 12 / 20 / Raven / Renoir)**,
+where it works without PSP. **GFX10 / GFX10.3 (Navi 1x / 2x)** keep the CP
+images in memory (`mmCP_*_IC_BASE_LO/HI`) and stream only the jump table
+(`gfx_v10_0.c`); DuetOS has no such path yet and refuses the upload with
+`path=memory-ic-base`. **GFX11+** (RX 7000 series, Phoenix, Strix) remains
+PSP-gated because microcode is signed.
 
-Sequence: halt CP via `mmCP_ME_CNTL`, walk
-`mmCP_PFP_UCODE_ADDR=0` then stream dwords to
-`mmCP_PFP_UCODE_DATA` (auto-increment), repeat for CE and ME
-(via `mmCP_ME_RAM_WADDR` / `_DATA`), trailing version write to
-each `*_ADDR`, then un-halt only after PFP/CE/ME are complete. RLC is
-loaded and `RLC_ENABLE_F32=1` when its optional image is present;
-leave PG disabled (`mmRLC_PG_CNTL=0`) for the minimum-viable path.
+Register addresses are `Soc15Byte(segment, dword) = (segment + dword) * 4`
+with GC seg0 = 0x2000 (GFX9) or 0x1260 (GFX10) and seg1 = 0xA000: PFP
+0x3E050/54, ME 0x3E058/5C, CE 0x3E060/64, RLC_CNTL 0x3B000, RLC_GPM_UCODE
+0x3E0F0/F4 on GFX9. (Until 2026-12-21 the seg1 values were computed with
+0x10000 and landed in the UMC and CLK ranges.)
+
+Sequence: load and parse PFP, CE and ME first; if one is missing or
+malformed, write nothing and leave the CP as the platform firmware set it.
+Then halt CP via `mmCP_ME_CNTL`, write `mmCP_PFP_UCODE_ADDR=0` and stream
+dwords to `mmCP_PFP_UCODE_DATA` (auto-increment), repeat for CE and ME
+(via `mmCP_ME_RAM_WADDR` / `_DATA`), trailing version write to each
+`*_ADDR`, then un-halt. The RLC is touched only when its optional image is
+present: clear `RLC_ENABLE_F32`, stream from address 0x2000
+(`RLCG_UCODE_LOADING_START_ADDRESS`), set the bit again. Leave PG disabled
+(`mmRLC_PG_CNTL=0`) for the minimum-viable path.
 
 **Minimum PM4 demo:** `AmdCpWriteDataProbe` emits a
 `PACKET3_WRITE_DATA(0x37)` with `DST_SEL=mem`, `ENGINE_SEL=ME`, and
 `WR_CONFIRM`, pointing into a Zone::Dma32 buffer with a cookie. It
 bumps WPTR, polls RPTR with a 100 ms / 1 Mi iteration bound, and reads
 the cookie back; that read-back proves packet execution. The probe is
-only reached after a complete direct GFX9/GFX10 upload.
+only reached after a complete direct GFX9 upload.
 
 Firmware-header layout: `common_firmware_header` (32 B) +
 `gfx_firmware_header_v1_0` (44 B) → payload at
@@ -250,10 +259,10 @@ Firmware-header layout: `common_firmware_header` (32 B) +
 landed. `drivers/gpu/amd_gfx_fw.{h,cpp}` validates the
 `common_firmware_header` + `gfx_firmware_header_v1_0` layout and
 exposes the ucode payload as a (dword*, count) view. `AmdCpLoadMicrocode`
-halts CP, streams the required images, leaves partial sets halted, and
-unhalts only on a complete PFP/CE/ME set. The boot self-test then runs
-the PM4 WRITE_DATA cookie read-back on real GFX9/GFX10 hardware. The
-upload and probe remain unverified on silicon until a Vega/Navi card is
+needs a complete PFP/CE/ME set before it halts, streams and un-halts the
+CP. The boot self-test then runs
+the PM4 WRITE_DATA cookie read-back on real GFX9 hardware. The
+upload and probe remain unverified on silicon until a Vega card is
 booted with matching open-firmware blobs.
 
 Primary sources: [amdgpu gfx_v9_0.c](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/amd/amdgpu/gfx_v9_0.c),
