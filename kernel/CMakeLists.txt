@@ -144,6 +144,24 @@ if(CMAKE_BUILD_TYPE STREQUAL "Debug")
         crypto/sha256.cpp
         APPEND PROPERTY COMPILE_OPTIONS -O2
     )
+    # Page scripts recurse through these on a 128 KiB kernel stack. At -O0 the
+    # interpreter loop and the builtin dispatcher take 22 and 16 KiB of stack
+    # each, more than the headroom the stack checks leave
+    # (kJsStackGuardMargin). tools/debug/native-recursion-report.py measures it.
+    set_property(SOURCE
+        web/js/builtins.cpp
+        web/js/convert.cpp
+        web/js/engine.cpp
+        web/js/interp.cpp
+        web/js/lexer.cpp
+        web/js/object.cpp
+        web/js/parser.cpp
+        web/js/promise.cpp
+        web/js/regexp.cpp
+        web/js/regexp_exec.cpp
+        web/js/value.cpp
+        APPEND PROPERTY COMPILE_OPTIONS -O2
+    )
 endif()
 
 # ----------------------------------------------------------------------------

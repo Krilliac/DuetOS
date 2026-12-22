@@ -67,6 +67,20 @@ returns `ErrorCode::Overflow` once the frame descends within
 `kJsStackGuardMargin` of the slot's guard page. It measures bytes consumed
 via `__builtin_frame_address`, not a frame count.
 
+The margin must cover everything that runs between one check and the next:
+
+- The regular-expression compiler recurses once per group, so it checks at
+  every `(`. The depth cap (`kReMaxParseDepth`) alone allowed more than the
+  margin.
+- Debug builds compile the engine with `-O2` (`kernel/CMakeLists.txt`). At
+  `-O0` single engine frames are 16 to 22 KiB, and two of them exceed the
+  margin.
+
+`tests/host/test_web_js_native_stack.cpp` runs the engine on a real 128 KiB
+stack slot, starting at every depth, and fails when a run passes the end.
+`tools/debug/native-recursion-report.py` lists the call cycles without a check
+and the measured frame sizes of a build.
+
 The **parser** recurses on the native kernel stack (the Pratt expression
 chain *and* the statement-brace chain `ParseStatement`→`ParseBlock`,
 whose frame carries a 2 KiB `tmp[256]`). Because per-level byte cost

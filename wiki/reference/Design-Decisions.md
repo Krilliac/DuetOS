@@ -19323,3 +19323,11 @@ Rejected:
 - First-fit fallback (what the curated preload did): the address is the same in every process.
 - A scan over all of user space from a random start: a 64-bit DLL could land terabytes away, and 32-bit relocations in a low image would truncate.
 - Negative relocation deltas to use the space below the preferred base: `DllLoad` takes an unsigned delta and nothing needs that space.
+
+### The JavaScript engine is always optimised (2026-12-22, s-js-depth)
+
+- **Debug kernels build `web/js` with `-O2`.** The stack checks reserve 24 KiB; two `-O0` engine frames are larger than that. See [Web Engine](../kernel/Web-Engine.md).
+
+Rejected:
+- A larger margin for Debug builds only: it would need about 45 of the 128 KiB, and the two flavours would then stop a page at different depths.
+- A lower limit on nested groups in a pattern: the room left depends on the caller, so any fixed number is wrong for some of them.
