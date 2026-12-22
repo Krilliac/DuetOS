@@ -88,10 +88,10 @@ and the measured frame sizes of a build.
 The step budget also pays for work on text whose size the script chose, one
 step per 64 characters (`Interp::Charge`): searches, comparisons, the walk to a
 UTF-16 index in non-ASCII text, and parsing (text to number in operators and
-`parseInt`/`parseFloat`, `JSON.parse`, `Date.parse`, `RegExp` patterns). New
-natives that loop over a string or an array must call `Tick()` or `Charge()`
-too. Natives that copy text, `trim`, `console.log`, DOM calls that take text,
-and property lookups are not counted yet; see the
+`parseInt`/`parseFloat`, `JSON.parse`, `Date.parse`, `RegExp` patterns), `trim`
+and `console.log`. New natives that loop over a string or an array must call
+`Tick()` or `Charge()` too. The other natives that copy text, DOM calls that
+take or return text, and property lookups are not counted yet; see the
 [Roadmap](../reference/Roadmap.md).
 
 The **parser** recurses on the native kernel stack (the Pratt expression

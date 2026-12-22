@@ -1133,6 +1133,7 @@ static Result<JsValue> ConsoleLog(Interp& I, const JsValue* args, u32 argc)
         {
             // A string prints at its full length (the console buffer is
             // the only bound), not clipped to the scratch buffer.
+            I.Charge(args[i].as.str->len);
             I.console.Put(args[i].as.str->data, args[i].as.str->len);
             continue;
         }
@@ -2430,6 +2431,7 @@ static Result<JsValue> StrTrimImpl(Interp& I, const JsValue& recv, bool trimLeft
     const JsString* s = recv.as.str;
     if (!s)
         return MakeStrVal(I.arena, "", 0);
+    I.Charge(s->len); // the white space skipped and the rest copied
     u32 start = 0;
     u32 end = s->len;
     if (trimLeft)
