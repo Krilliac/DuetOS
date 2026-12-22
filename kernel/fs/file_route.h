@@ -234,8 +234,8 @@ bool UnlinkForProcess(::duetos::core::Process* proc, const char* path, bool* out
 /// from `proc->root` and live on the same fat32 volume (cross-volume
 /// rename returns false in v0 — needs a streaming copy).
 /// Implementation is copy-then-delete: non-atomic with respect to
-/// power loss. `dst` must
-/// not already exist (no implicit overwrite). Returns true on
+/// power loss. An existing
+/// `dst` file is replaced. Returns true on
 /// success. FAT32: a source (or replaced destination) held by a Win32 handle
 /// without FILE_SHARE_DELETE fails with `*out_sharing_violation` set
 /// (optional); open handles on the source follow the rename.

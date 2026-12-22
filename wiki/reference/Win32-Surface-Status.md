@@ -3599,7 +3599,13 @@ the `GlobalAlloc` block itself (`GlobalSize` bytes of content, grown with
 are fixed pointers, so growth can move the block: re-query
 `GetHGlobalFrom*` after writing.
 Compound files (`StgCreateDocfile`, `StgOpenStorage`, `IStorage`) and
-file / item / composite monikers — implemented in-process.
+file / item / composite monikers — implemented in-process. The open mode
+is honoured: without `STGM_CREATE` an existing file gives
+`STG_E_FILEALREADYEXISTS`, `STGM_READ` refuses every change, and
+`STGM_TRANSACTED` writes on root `Commit` only. Names must be 7-bit and
+fit 255 characters (`STG_E_INVALIDNAME`). Gaps: `STGM_CONVERT` is
+refused; `Revert` works on a transacted root with no element open;
+`MoveElementTo` is `E_NOTIMPL`.
 
 **MISSING entirely:** cross-process apartments, RPC marshalling,
 OBJREFs, persistent COM, classic OLE embedding, and a functional IFileDialog /
