@@ -228,6 +228,12 @@ struct HandleStreamState
 /// DisconnectNamedPipe: only the handle that CreateNamedPipe made may do it.
 [[nodiscard]] bool NamedPipeDisconnectForProcess(::duetos::core::Process* proc, u64 handle);
 
+/// FlushFileBuffers on the write end of a pipe: waits, cancellably, until the
+/// other side has read what is in the pipe now. 0 (also for any other handle),
+/// `ipc::kPipeErrBrokenPipe` when the readers left some of it, or another
+/// negative value for a dead handle or a killed caller.
+[[nodiscard]] i64 PipeFlushForProcess(::duetos::core::Process* proc, u64 handle);
+
 /// Duplicate one inheritable Win32 file handle into an unpublished child.
 /// Parent row validation, snapshot, and pipe-end retain are atomic with
 /// respect to CloseForProcess; child publication uses the generation-checked

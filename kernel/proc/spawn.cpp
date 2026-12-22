@@ -2381,7 +2381,7 @@ bool SpawnAttachPipeStdio(Process* child, const SpawnStdioPipeConfig& config)
             continue;
         if (end != StdioPipeEnd::Read && end != StdioPipeEnd::Write)
             return false;
-        if (config.streams[i].pipe_idx >= ::duetos::ipc::kPipePoolCap)
+        if (::duetos::ipc::PipeSlotOf(config.streams[i].pipe_idx) >= ::duetos::ipc::kPipePoolCap)
             return false;
     }
 

@@ -1040,7 +1040,8 @@ struct Process
         static constexpr u64 kRamVolPathCap = 256;
         char ramvol_path[kRamVolPathCap];
         // Pipe-backed handle. `pipe_pool_idx` indexes the kernel
-        // pipe pool (kernel/subsystems/linux/syscall_pipe.cpp);
+        // pipe pool (kernel/ipc/pipe_pool.h), for a named-pipe client
+        // through a token that is good for one session;
         // `pipe_is_write_end` distinguishes the write side from
         // the read side. Both ends of a single CreatePipe call
         // share the same pool index.

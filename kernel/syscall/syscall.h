@@ -2099,7 +2099,8 @@ enum SyscallNumber : u64
     // Returns an opaque positive Win32 file handle with low tag 0x100 through
     // 0x10F and non-zero generation in bits 12 through 30 for the client end
     // on success, (u64)-1 on miss (name not registered, server end
-    // already closed) or handle-table full. The client's handle
+    // already closed) or handle-table full, (u64)-2 while the server has a
+    // client that it has not disconnected (ERROR_PIPE_BUSY). The client's handle
     // does not touch the registry on close — it's an ordinary
     // pipe-pool handle from that point onward.
     SYS_NAMED_PIPE_OPEN = 203,

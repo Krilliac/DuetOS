@@ -2699,8 +2699,9 @@ __declspec(dllexport) BOOL CreatePipe(HANDLE* rd, HANDLE* wr, void* sa, DWORD sz
  * rejected at the syscall layer; callers see INVALID_HANDLE_VALUE.
  * ConnectNamedPipe is a no-op that returns TRUE (clients may
  * already have connected by the time the server calls it; v0 has
- * no overlapped-wait surface). WaitNamedPipe asks once whether a
- * server has the name open. */
+ * no overlapped-wait surface). A pipe has one client at a time:
+ * until the server disconnects it, others get ERROR_PIPE_BUSY and
+ * can wait with WaitNamedPipe. */
 
 #define DUETOS_PIPE_ACCESS_INBOUND 0x00000001UL
 #define DUETOS_PIPE_ACCESS_OUTBOUND 0x00000002UL
@@ -2788,8 +2789,9 @@ __declspec(dllexport) BOOL ConnectNamedPipe(HANDLE h, void* lpOverlapped)
     return 1;
 }
 
-/* DisconnectNamedPipe — the server is done with this client: unread data goes,
- * and the server's end waits for the next client again. */
+/* DisconnectNamedPipe — the server is done with this client: unread data goes
+ * (FlushFileBuffers waits for the client to read it), a client that is still
+ * there gets an error, and the server's end waits for the next client. */
 __declspec(dllexport) BOOL DisconnectNamedPipe(HANDLE h)
 {
     if (kernel32_pipe_ext_op(16 /* kWin32ExtNamedPipeDisconnect */, (unsigned long long)(UINT_PTR)h, 0) == 0)
@@ -2798,17 +2800,31 @@ __declspec(dllexport) BOOL DisconnectNamedPipe(HANDLE h)
     return 0;
 }
 
-/* WaitNamedPipe — is a server listening on NAME? This must not open the pipe:
- * the server would take the open and close for a client that came and went.
- * dwTimeout is ignored — the registry is non-blocking. */
+/* WaitNamedPipe — wait until the server of NAME can take a client. This must not
+ * open the pipe: the server would take the open and close for a client that came
+ * and went. dwTimeout 0 is the server's default, 50 ms, and 0xFFFFFFFF is for
+ * ever. The kernel has no wait for this, so it looks every 10 ms. */
 __declspec(dllexport) BOOL WaitNamedPipeA(const char* lpName, DWORD dwTimeout)
 {
-    (void)dwTimeout;
     char bare[96];
     const int name_len = duetos_named_pipe_strip_prefix_a(lpName, bare, sizeof(bare));
-    if (name_len > 0 && kernel32_pipe_ext_op(17 /* kWin32ExtNamedPipeListed */, (unsigned long long)(UINT_PTR)bare,
-                                             (unsigned long long)name_len) == 0)
-        return 1;
+    const ULONGLONG limit = dwTimeout == 0u ? 50u : dwTimeout;
+    const ULONGLONG start = GetTickCount64();
+    while (name_len > 0)
+    {
+        const long long state = kernel32_pipe_ext_op(
+            17 /* kWin32ExtNamedPipeListed */, (unsigned long long)(UINT_PTR)bare, (unsigned long long)name_len);
+        if (state == 0)
+            return 1;
+        if (state != 1)
+            break;
+        if (dwTimeout != 0xFFFFFFFFu && GetTickCount64() - start >= limit)
+        {
+            SetLastError(121 /* ERROR_SEM_TIMEOUT */);
+            return 0;
+        }
+        Sleep(10);
+    }
     SetLastError(ERROR_FILE_NOT_FOUND);
     return 0;
 }
@@ -3913,7 +3929,11 @@ static HANDLE win32_create_file_normalized(const char* path, int path_len, DWORD
     {
         const char* name = path + 9;
         const int name_len = path_len - 9;
-        return (HANDLE)k32_io_sys_named_pipe_open(name, name_len);
+        const long long rv_pipe = k32_io_sys_named_pipe_open(name, name_len);
+        if (rv_pipe > 0)
+            return (HANDLE)rv_pipe;
+        SetLastError(rv_pipe == -2 ? 231 /* ERROR_PIPE_BUSY */ : ERROR_FILE_NOT_FOUND);
+        return (HANDLE)(long long)-1;
     }
 
     char disk_path[300];

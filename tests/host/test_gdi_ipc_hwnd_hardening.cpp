@@ -478,12 +478,12 @@ int TestH5NamedPipeIsolationAndQuotas()
     ASSERT_TRUE(slot_b >= 0);
 
     EXPECT_TRUE(NamedPipeConnectClientScoped(dom_a, "app_ipc", &out_pool, &out_writer));
-    EXPECT_EQ(out_pool, static_cast<u32>(pool_a));
+    EXPECT_EQ(PipeSlotOf(out_pool), static_cast<u32>(pool_a));
     EXPECT_TRUE(out_writer);
     PipeReleaseRead(out_pool);
 
     EXPECT_TRUE(NamedPipeConnectClientScoped(dom_b, "app_ipc", &out_pool, &out_writer));
-    EXPECT_EQ(out_pool, static_cast<u32>(pool_b));
+    EXPECT_EQ(PipeSlotOf(out_pool), static_cast<u32>(pool_b));
     EXPECT_FALSE(out_writer);
     PipeReleaseWrite(out_pool);
 
@@ -777,7 +777,8 @@ void TestH5NamedPipeConcurrentStress()
                     }
                     u32 cp = 0;
                     bool cw = false;
-                    if (!NamedPipeConnectClientScoped(scope, "stress", &cp, &cw) || cp != static_cast<u32>(pool) || !cw)
+                    if (!NamedPipeConnectClientScoped(scope, "stress", &cp, &cw) ||
+                        PipeSlotOf(cp) != static_cast<u32>(pool) || !cw)
                     {
                         failures.fetch_add(1);
                     }

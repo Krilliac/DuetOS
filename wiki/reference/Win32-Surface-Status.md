@@ -770,8 +770,12 @@ syscall routing shows up immediately.
   `ReadFile` on a pipe returns after the first transfer that brought data and
   ignores an `OVERLAPPED` offset, and `CreatePipe` fails with
   `ERROR_NO_SYSTEM_RESOURCES` when the kernel has no pipe left.
-  `WaitNamedPipe` looks the name up without connecting, and
-  `DisconnectNamedPipe` drops unread data and waits for the next client.
+  A named pipe has one client at a time: until the server calls
+  `DisconnectNamedPipe`, another open fails with `ERROR_PIPE_BUSY`, and
+  `WaitNamedPipe` waits up to its timeout without connecting. A disconnect drops
+  unread data and cuts off a client that is still open. `FlushFileBuffers` /
+  `NtFlushBuffersFile` on the write end wait until the other side has read
+  everything (x64 and PE32 `kernel32`, x64 `ntdll`).
 - Job objects are a bounded v0 implementation. Unnamed
   `CreateJobObjectW`, `AssignProcessToJobObject`, `IsProcessInJob`,
   `TerminateJobObject`, `QueryInformationJobObject`, and Job

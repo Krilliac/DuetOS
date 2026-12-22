@@ -2441,6 +2441,19 @@ bool NamedPipeDisconnectForProcess(::duetos::core::Process* proc, u64 handle)
            ::duetos::ipc::NamedPipeDisconnect(h.named_pipe_registry_slot, h.named_pipe_registry_gen);
 }
 
+i64 PipeFlushForProcess(::duetos::core::Process* proc, u64 handle)
+{
+    using ::duetos::core::Process;
+    if (proc == nullptr)
+        return -1;
+    HandleOperation operation(proc, handle);
+    if (!operation.IsValid())
+        return -1;
+    const Process::Win32FileHandle& h = operation.Snapshot();
+    return h.kind == Process::FsBackingKind::Pipe && h.pipe_is_write_end ? ::duetos::ipc::PipeFlush(h.pipe_pool_idx)
+                                                                         : 0;
+}
+
 u64 DuplicateForChild(::duetos::core::Process* parent, u64 parent_handle, ::duetos::core::Process* child)
 {
     using ::duetos::core::Process;

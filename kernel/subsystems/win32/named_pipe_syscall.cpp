@@ -21,6 +21,7 @@ namespace
 {
 
 constexpr u64 kBadResult = static_cast<u64>(-1);
+constexpr u64 kPipeBusyResult = static_cast<u64>(-2); // the server has a client
 
 // Win32 PIPE_ACCESS_* constants. We only honour INBOUND/OUTBOUND;
 // DUPLEX requires two pool slots and a wider Win32FileHandle.
@@ -214,10 +215,11 @@ void DoNamedPipeOpen(arch::TrapFrame* frame)
     // server close cannot recycle the pool slot between those steps.
     u32 pool_idx = 0;
     bool server_is_writer = false;
-    if (!NamedPipeConnectClientScoped(auth.effective_scope, auth.canonical_name, &pool_idx, &server_is_writer))
+    bool busy = false;
+    if (!NamedPipeConnectClientScoped(auth.effective_scope, auth.canonical_name, &pool_idx, &server_is_writer, &busy))
     {
         ::duetos::core::ProcessAbortWin32FileHandle(proc, reservation);
-        frame->rax = kBadResult;
+        frame->rax = busy ? kPipeBusyResult : kBadResult;
         return;
     }
 
@@ -243,15 +245,17 @@ void DoNamedPipeOpen(arch::TrapFrame* frame)
     frame->rax = handle;
 }
 
-bool NamedPipeIsListedForProcess(::duetos::core::Process* proc, u64 user_name, u64 name_len)
+::duetos::ipc::NamedPipeAvailability NamedPipeQueryForProcess(::duetos::core::Process* proc, u64 user_name,
+                                                              u64 name_len)
 {
     using namespace ::duetos::ipc;
     char name[kNamedPipeMaxNameLen] = {};
     NamedKObjectAuthDecision auth{};
-    return proc != nullptr &&
-           CopyUserName(proc, reinterpret_cast<const void*>(user_name), name_len, name, sizeof(name)) &&
-           AuthorizeNamedPipeName(proc, name, /*open_only=*/true, &auth) &&
-           NamedPipeIsListedScoped(auth.effective_scope, auth.canonical_name);
+    if (proc == nullptr ||
+        !CopyUserName(proc, reinterpret_cast<const void*>(user_name), name_len, name, sizeof(name)) ||
+        !AuthorizeNamedPipeName(proc, name, /*open_only=*/true, &auth))
+        return NamedPipeAvailability::Missing;
+    return NamedPipeQueryScoped(auth.effective_scope, auth.canonical_name);
 }
 
 } // namespace duetos::subsystems::win32

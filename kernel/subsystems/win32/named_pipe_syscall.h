@@ -1,6 +1,7 @@
 #pragma once
 
 #include "arch/x86_64/traps.h"
+#include "ipc/named_pipes.h"
 #include "util/types.h"
 
 namespace duetos::core
@@ -23,8 +24,8 @@ namespace duetos::subsystems::win32
 void DoNamedPipeCreate(arch::TrapFrame* frame);
 void DoNamedPipeOpen(arch::TrapFrame* frame);
 
-/// True when a server has this name open in the caller's scope. The name is a
+/// What an open of this name in the caller's scope would find. The name is a
 /// user pointer; the check does not connect.
-bool NamedPipeIsListedForProcess(core::Process* proc, u64 user_name, u64 name_len);
+ipc::NamedPipeAvailability NamedPipeQueryForProcess(core::Process* proc, u64 user_name, u64 name_len);
 
 } // namespace duetos::subsystems::win32

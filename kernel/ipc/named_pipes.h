@@ -23,7 +23,8 @@
  * end close.
  *
  * V0 limitations (documented; deliberate):
- *   - One instance per name. CreateNamedPipe with the same name
+ *   - One instance per name, so one client at a time; others get
+ *     ERROR_PIPE_BUSY. CreateNamedPipe with the same name
  *     twice fails with ERROR_PIPE_BUSY-equivalent (-1).
  *   - PIPE_ACCESS_DUPLEX is rejected at the syscall boundary
  *     (requires two pool slots — sub-GAP).
@@ -42,10 +43,11 @@
  * NamedPipeOnServerClose(slot, generation) which:
  *   - gives the registry's listener hold on the pool slot back exactly once
  *   - clears the registry entry so future clients can't find it
- * Every client takes a fresh opposite-end reference; client handles are
+ * A client takes a fresh opposite-end reference; client handles are
  * ordinary pipe-pool ends managed by CloseForProcess. The listener hold is no
  * reader and no writer, so the server sees end of file (or a broken pipe)
- * once its last client has gone, and waits again after NamedPipeDisconnect.
+ * once its client has gone, and waits again after NamedPipeDisconnect. Until
+ * then no other client gets in: what the ring holds belongs to one session.
  */
 
 namespace duetos::ipc
@@ -64,8 +66,11 @@ i32 NamedPipeRegisterServerScoped(const NamedKObjectScope& scope, const char* na
                                   u32* out_generation);
 
 /// Scoped client-side lookup + atomic opposite-end retain within `scope`.
+/// `*out_pool_idx` is a client token (pipe_pool.h), good for this session only.
+/// False with `*out_busy` set when the server has a client it has not
+/// disconnected yet, also one that has already gone.
 bool NamedPipeConnectClientScoped(const NamedKObjectScope& scope, const char* name, u32* out_pool_idx,
-                                  bool* out_server_is_writer);
+                                  bool* out_server_is_writer, bool* out_busy = nullptr);
 
 /// Legacy unscoped wrappers (Global scope) used by kernel self-tests.
 i32 NamedPipeRegisterServer(const char* name, u32 pool_idx, bool server_is_writer, u32* out_generation);
@@ -88,11 +93,18 @@ bool NamedPipeConnectClient(const char* name, u32* out_pool_idx, bool* out_serve
 /// when the slot's generation has moved on.
 void NamedPipeOnServerClose(i32 slot, u32 generation);
 
-/// True when a server has `name` open. Unlike a connect, this is no client: the
-/// server's end does not notice it.
-bool NamedPipeIsListedScoped(const NamedKObjectScope& scope, const char* name);
+/// What a client that opens `name` would find. Unlike a connect, asking is no
+/// client: the server's end does not notice it.
+enum class NamedPipeAvailability : u8
+{
+    Free,
+    Busy,
+    Missing,
+};
+NamedPipeAvailability NamedPipeQueryScoped(const NamedKObjectScope& scope, const char* name);
 
-/// Server-side disconnect: drops unread data and waits for a new client again.
+/// Server-side disconnect: ends the client's session, drops unread data and
+/// waits for a new client again.
 /// False when (slot, generation) is not a live registration.
 bool NamedPipeDisconnect(i32 slot, u32 generation);
 

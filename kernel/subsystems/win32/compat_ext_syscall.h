@@ -106,12 +106,18 @@ inline constexpr u64 kWin32ExtFileIocpComplete = 14;
 inline constexpr u64 kWin32ExtPipeState = 15;
 inline constexpr u32 kWin32ExtPipeWriteEnd = 1;  // the handle is the write end
 inline constexpr u32 kWin32ExtPipeOtherGone = 2; // nobody is on the other side
-/// rsi = server handle of a named pipe. Drops unread data and waits for a new
-/// client again. rax = 0 or u64(-1).
+/// rsi = server handle of a named pipe. Ends the client's session, drops unread
+/// data and waits for a new client again. rax = 0 or u64(-1).
 inline constexpr u64 kWin32ExtNamedPipeDisconnect = 16;
 /// rsi = pipe name without the "\\.\pipe\" part, rdx = its length. rax = 0 when a
-/// server has the name open, else u64(-1). This does not count as a client.
+/// client can connect, 1 when the server is busy with another client, u64(-1)
+/// when nobody has the name open. This does not count as a client.
 inline constexpr u64 kWin32ExtNamedPipeListed = 17;
+/// rsi = file handle. On the write end of a pipe this waits, until the other
+/// side has read all that is in the pipe now. rax = 0 (also for a handle with
+/// nothing to wait for), 1 when the readers left some of it, u64(-1) for a dead
+/// handle.
+inline constexpr u64 kWin32ExtPipeFlush = 18;
 
 inline constexpr u64 kWin32ExtKbdLayoutActive = 0xFFFFFFFFu;
 

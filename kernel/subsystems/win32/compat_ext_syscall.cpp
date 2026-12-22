@@ -586,8 +586,19 @@ void DoWin32ExtOp(arch::TrapFrame* frame)
         frame->rax = fs::routing::NamedPipeDisconnectForProcess(proc, frame->rsi) ? 0 : kFail;
         return;
     case kWin32ExtNamedPipeListed:
-        frame->rax = NamedPipeIsListedForProcess(proc, frame->rsi, frame->rdx) ? 0 : kFail;
+    {
+        const ipc::NamedPipeAvailability state = NamedPipeQueryForProcess(proc, frame->rsi, frame->rdx);
+        frame->rax = state == ipc::NamedPipeAvailability::Missing ? kFail
+                     : state == ipc::NamedPipeAvailability::Busy  ? 1
+                                                                  : 0;
         return;
+    }
+    case kWin32ExtPipeFlush:
+    {
+        const i64 rv = fs::routing::PipeFlushForProcess(proc, frame->rsi);
+        frame->rax = rv == ipc::kPipeErrBrokenPipe ? 1 : rv == 0 ? 0 : kFail;
+        return;
+    }
     default:
         frame->rax = kFail;
         return;

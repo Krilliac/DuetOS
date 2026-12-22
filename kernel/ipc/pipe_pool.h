@@ -40,8 +40,14 @@
  *   - A named pipe also has a listener hold (`PipeListen`), owned by the name
  *     registry. It keeps the slot but is no reader and no writer. Until the
  *     first client connects, the server's end behaves as if the other side
- *     were there; after the last client has gone it sees end of file or a
- *     broken pipe, until `PipeDisconnect` or the next client.
+ *     were there; after the client has gone it sees end of file or a broken
+ *     pipe, until `PipeDisconnect`.
+ *   - A named pipe has one client at a time. `PipeConnect` gives the client a
+ *     token for its session instead of the bare slot number. `PipeDisconnect`
+ *     ends the session: the references move to `stale_refs`, which keep the
+ *     slot but are no reader and no writer, and every call with the old token
+ *     sees end of file or a broken pipe. So a client that keeps its handle can
+ *     neither wait for ever nor touch the next session.
  *
  * Wakeups:
  *   Every transfer wakes one waiter per direction whose predicate the ring now
@@ -64,6 +70,17 @@ namespace duetos::ipc
 
 inline constexpr u32 kPipeBufBytes = 4096;
 inline constexpr u32 kPipePoolCap = 256;
+// The token of a named-pipe client: this bit | session << 8 | slot. Every call
+// below that takes an `idx` takes a slot number or such a token.
+inline constexpr u32 kPipeClientBit = 0x80000000u;
+inline constexpr u32 kPipeSessionMax = 0x7FFFFFu;
+static_assert((kPipeClientBit | (kPipeSessionMax * kPipePoolCap) | (kPipePoolCap - 1)) == ~0U);
+
+/// The pool slot behind a slot number or a client token.
+constexpr u32 PipeSlotOf(u32 idx)
+{
+    return (idx & kPipeClientBit) != 0 ? idx % kPipePoolCap : idx;
+}
 // Ceilings per process and per spawn tree (resource domain), so that neither a
 // program nor a program with its children can use up the slots, which also back
 // the loopback stream sockets (two per connection). The ring of a live pipe is
@@ -140,12 +157,27 @@ void PipeReleaseWrite(u32 idx);
 
 /// Named pipes. `PipeListen` turns the client-side reference that PipeAlloc made
 /// into the listener hold; `PipeUnlisten` gives the hold back. `PipeConnect`
-/// takes a client reference (false when the server has gone). `PipeDisconnect`
-/// throws away what is in the ring and waits for a new client again.
+/// starts a session with one reference for the client, held by the token in
+/// `*client_idx`; it is Busy from then until `PipeDisconnect`, also when the
+/// client has gone, because the ring still belongs to it. `PipeDisconnect` ends
+/// the session, throws away what is in the ring and waits for a client again.
+enum class PipeConnectResult : u8
+{
+    Connected,
+    Busy,
+    NoServer,
+};
 void PipeListen(u32 idx, bool server_is_writer);
 void PipeUnlisten(u32 idx);
-[[nodiscard]] bool PipeConnect(u32 idx, bool client_is_writer);
+[[nodiscard]] PipeConnectResult PipeConnect(u32 idx, u32* client_idx);
+[[nodiscard]] bool PipeHasClient(u32 idx);
 void PipeDisconnect(u32 idx);
+
+/// Wait until everything that is in the ring now has been read. Returns 0,
+/// `kPipeErrBrokenPipe` when the readers left some of it (or the pipe was
+/// disconnected), or `kPipeErrInterrupted`. A named pipe without a client yet
+/// waits for one.
+i64 PipeFlush(u32 idx);
 
 /// What one end of a pipe sees at this moment.
 struct PipeEndState
@@ -192,6 +224,9 @@ void PipePoolHostSetAllocFail(bool fail_alloc);
 u32 PipePoolHostLiveCount();
 /// Tasks currently parked on slot `idx`'s read (readers == true) or write queue.
 u32 PipePoolHostWaiterCount(u32 idx, bool readers);
+u32 PipePoolHostFlushWaiterCount(u32 idx);
+/// Pretend that `session` clients have been here, to reach the counter's end.
+void PipePoolHostSetSession(u32 idx, u32 session);
 #endif
 
 } // namespace duetos::ipc

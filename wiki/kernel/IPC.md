@@ -267,22 +267,32 @@ same kernel object.
 - Translates `\\.\pipe\<name>` registrations to a slot in the
   kernel-owned pipe pool ([`pipe_pool.h`](../../kernel/ipc/pipe_pool.h)),
   reusing the shared pipe primitive for the data path.
-- One instance per name in v0; duplex access rejected at the
-  syscall boundary (would need two pool slots).
+- One instance per name in v0, so one client at a time; duplex access
+  rejected at the syscall boundary (would need two pool slots).
 - Server-side close clears the registry entry so future
   `CreateFile` opens on the same name miss cleanly.
 - **The registry's hold on the slot is no end of the pipe.** It keeps the slot
   for the next client, but it is neither reader nor writer: until the first
-  client connects a server's read or write waits, and once the last client has
+  client connects a server's read or write waits, and once the client has
   gone the server gets end of file or a broken pipe (`WritersGone` /
-  `ReadersGone` in `pipe_pool.cpp`). `DisconnectNamedPipe` drops unread data and
-  makes the server wait for a client again. GAP: a client that keeps its handle
-  over a disconnect still reaches the pipe; that needs pipe instances.
-- `WaitNamedPipe` asks whether the name is listed and does not connect, so it
-  cannot look like a client that came and went.
+  `ReadersGone` in `pipe_pool.cpp`).
+- **What is in the ring belongs to one session.** `PipeConnect` starts a session
+  and gives the client a token for it instead of the bare slot number. Until the
+  server calls `DisconnectNamedPipe`, another open gets `ERROR_PIPE_BUSY`, also
+  when the client has already closed. A disconnect empties the ring and ends the
+  session: a client that is still open sees end of file or a broken pipe, and can
+  neither wait for ever nor touch the next session. Its handles count in
+  `stale_refs`, which only keep the slot.
+- **`FlushFileBuffers` on the write end waits** until the other side has read what
+  was in the pipe at the call (`PipeFlush`, `SYS_WIN32_EXT_OP` op 18), so that
+  write, flush, disconnect does not lose the reply. It fails with
+  `ERROR_BROKEN_PIPE` when the reader leaves some of it, and a kill ends the wait.
+- `WaitNamedPipe` asks for the state of the name (op 17) and does not connect, so
+  it cannot look like a client that came and went. While the server is busy the
+  DLL asks again every 10 ms until the timeout (`ERROR_SEM_TIMEOUT`).
 - On target: `userland/apps/pipe_smoke` in the `pe-hello` smoke profile checks
-  anonymous and named pipes from a PE (peek, partial read, peer close,
-  disconnect).
+  anonymous and named pipes from a PE (peek, partial read, peer close, a flushed
+  reply before a disconnect, a busy pipe).
 - **Registry ownership is per-handle and non-transferable.** Only
   the `Win32FileHandle` that `CreateNamedPipe` stamped carries a
   `named_pipe_registry_slot`; every other reference to the same

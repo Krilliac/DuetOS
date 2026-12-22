@@ -1248,14 +1248,21 @@ __declspec(dllexport) NTSTATUS ZwSetInformationFile(HANDLE FileHandle, void* IoS
 
 __declspec(dllexport) NTSTATUS NtFlushBuffersFile(HANDLE FileHandle, void* IoStatusBlock)
 {
-    (void)FileHandle;
+    /* On the write end of a pipe this waits until the other side has read it all. */
+    long long rv;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)240) /* SYS_WIN32_EXT_OP */, "D"((long long)18) /* kWin32ExtPipeFlush */,
+                       "S"((long long)FileHandle)
+                     : "memory");
+    const NTSTATUS status = rv == 1 ? (NTSTATUS)0xC000014B /* STATUS_PIPE_BROKEN */ : NTSTATUS_SUCCESS;
     if (IoStatusBlock != (void*)0)
     {
         unsigned long long* iosb = (unsigned long long*)IoStatusBlock;
-        iosb[0] = 0;
+        iosb[0] = (unsigned long long)(unsigned int)status;
         iosb[1] = 0;
     }
-    return NTSTATUS_SUCCESS;
+    return status;
 }
 
 __declspec(dllexport) NTSTATUS ZwFlushBuffersFile(HANDLE FileHandle, void* IoStatusBlock)

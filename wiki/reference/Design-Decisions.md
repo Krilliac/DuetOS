@@ -19144,3 +19144,22 @@ Rejected: a cap per process only (a program with one child took every user slot
 of the old 16) and one integer mixed from PID and domain (it can only count one
 of the two). Live counters per owner were not worth it: every path that frees a
 slot would have to keep them right, to save a short scan when a pipe is made.
+
+## 2026-12-21 - A named-pipe client holds a token for its session, not the slot
+
+`PipeConnect` hands out `kPipeClientBit | session << 8 | slot`, takes one client
+at a time and stays busy until the server disconnects. A disconnect moves the
+client's references to `stale_refs`; every later call with the old token sees end
+of file or a broken pipe.
+
+Rejected:
+- Emptying the ring on disconnect and nothing else: a client that was still open
+  waited for ever, or read what the server wrote for the next one, and a client
+  that connected before the disconnect lost a request it had written with success.
+- Marking the bytes in the ring with their session: the ring would need records,
+  and Linux pipes, sockets and splice share it.
+- A new pool slot per session: a server's handle would have to move to another
+  slot while its other threads use it, and a connect could then fail for the quota.
+- `FlushFileBuffers` that returns at once, with a disconnect that lets the client
+  drain the ring first: Windows drops unread data there, and the next client could
+  not connect until the old one had read everything.

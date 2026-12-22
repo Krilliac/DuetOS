@@ -1923,9 +1923,16 @@ __declspec(dllexport) BOOL RemoveDirectoryW(const wchar_t16* path)
     return 0;
 }
 
+/* On the write end of a pipe this waits until the other side has read all of
+ * it, so that a server can disconnect without losing its reply. Writes to a
+ * disk file go through the kernel's file system at once. */
 __declspec(dllexport) BOOL FlushFileBuffers(HANDLE h)
 {
-    (void)h;
+    if (kernel32_pipe_ext_op(18 /* kWin32ExtPipeFlush */, (unsigned long long)(UINT_PTR)h, 0) == 1)
+    {
+        SetLastError(109 /* ERROR_BROKEN_PIPE */);
+        return 0;
+    }
     return 1;
 }
 

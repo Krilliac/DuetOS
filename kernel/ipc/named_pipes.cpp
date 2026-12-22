@@ -171,8 +171,10 @@ i32 NamedPipeRegisterServerScoped(const NamedKObjectScope& scope, const char* na
 }
 
 bool NamedPipeConnectClientScoped(const NamedKObjectScope& scope, const char* name, u32* out_pool_idx,
-                                  bool* out_server_is_writer)
+                                  bool* out_server_is_writer, bool* out_busy)
 {
+    if (out_busy != nullptr)
+        *out_busy = false;
     if (name == nullptr || name[0] == '\0' || out_pool_idx == nullptr || out_server_is_writer == nullptr)
         return false;
 
@@ -180,20 +182,18 @@ bool NamedPipeConnectClientScoped(const NamedKObjectScope& scope, const char* na
     const i32 slot = FindByScopedName(scope, name);
     if (slot < 0)
         return false;
-    NamedPipeEntry& e = g_table[slot];
-    const u32 pool_idx = e.pool_idx;
-    const bool server_is_writer = e.server_is_writer;
+    const NamedPipeEntry& e = g_table[slot];
     // Exact server close must remove this same entry under g_table_lock before
     // it gives the listener hold back. Take the client's reference before the
     // pool index gets out, so a close and a reuse of the slot cannot come in
     // between.
-    const bool retained = ::duetos::ipc::PipeConnect(pool_idx, /*client_is_writer=*/!server_is_writer);
-    if (retained)
-    {
-        *out_pool_idx = pool_idx;
-        *out_server_is_writer = server_is_writer;
-    }
-    return retained;
+    const PipeConnectResult result = ::duetos::ipc::PipeConnect(e.pool_idx, out_pool_idx);
+    if (out_busy != nullptr)
+        *out_busy = result == PipeConnectResult::Busy;
+    if (result != PipeConnectResult::Connected)
+        return false;
+    *out_server_is_writer = e.server_is_writer;
+    return true;
 }
 
 i32 NamedPipeRegisterServer(const char* name, u32 pool_idx, bool server_is_writer, u32* out_generation)
@@ -237,12 +237,16 @@ void NamedPipeOnServerClose(i32 slot, u32 generation)
     ::duetos::ipc::PipeUnlisten(pool_idx);
 }
 
-bool NamedPipeIsListedScoped(const NamedKObjectScope& scope, const char* name)
+NamedPipeAvailability NamedPipeQueryScoped(const NamedKObjectScope& scope, const char* name)
 {
     if (name == nullptr || name[0] == '\0')
-        return false;
+        return NamedPipeAvailability::Missing;
     TableLockGuard guard(g_table_lock);
-    return FindByScopedName(scope, name) >= 0;
+    const i32 slot = FindByScopedName(scope, name);
+    if (slot < 0)
+        return NamedPipeAvailability::Missing;
+    return ::duetos::ipc::PipeHasClient(g_table[slot].pool_idx) ? NamedPipeAvailability::Busy
+                                                                : NamedPipeAvailability::Free;
 }
 
 bool NamedPipeDisconnect(i32 slot, u32 generation)
@@ -329,7 +333,7 @@ bool NamedPipeAbaReplayCheck()
     u32 aba_pool = u32(-1);
     bool aba_writer = true;
     const bool aba_connected = NamedPipeConnectClient("selftest-pipe-d", &aba_pool, &aba_writer);
-    if (!aba_connected || aba_pool != static_cast<u32>(pool_d))
+    if (!aba_connected || ::duetos::ipc::PipeSlotOf(aba_pool) != static_cast<u32>(pool_d))
         ::duetos::core::Panic("ipc/named-pipes", "stale close unregistered a recycled live entry");
     // D's ring is empty and its client is connected, so a read would block —
     // PipeReadReady only turns true once that client is gone.
@@ -407,7 +411,7 @@ void NamedPipeSelfTest()
         NamedPipeOnServerClose(slot_a, gen_a);
         return;
     }
-    if (looked_up_pool != static_cast<u32>(pool_a) || looked_up_writer != false)
+    if (::duetos::ipc::PipeSlotOf(looked_up_pool) != static_cast<u32>(pool_a) || looked_up_writer != false)
     {
         ::duetos::arch::SerialWrite("[selftest:named-pipe] FAIL connect returned wrong values\n");
         ::duetos::ipc::PipeReleaseRead(static_cast<u32>(pool_a));
@@ -427,7 +431,7 @@ void NamedPipeSelfTest()
         ::duetos::arch::SerialWrite("[selftest:named-pipe] FAIL miss returned hit\n");
         ::duetos::ipc::PipeReleaseRead(static_cast<u32>(pool_a));
         NamedPipeOnServerClose(slot_a, gen_a);
-        ::duetos::ipc::PipeReleaseWrite(static_cast<u32>(pool_a));
+        ::duetos::ipc::PipeReleaseWrite(looked_up_pool);
         if (!dummy_writer)
             ::duetos::ipc::PipeReleaseWrite(dummy_pool);
         else
@@ -440,7 +444,7 @@ void NamedPipeSelfTest()
     //    slot must become reusable.
     ::duetos::ipc::PipeReleaseRead(static_cast<u32>(pool_a));
     NamedPipeOnServerClose(slot_a, gen_a);
-    ::duetos::ipc::PipeReleaseWrite(static_cast<u32>(pool_a));
+    ::duetos::ipc::PipeReleaseWrite(looked_up_pool);
 
     // 7. Orphan-release path: register a fresh entry, never connect,
     //    let NamedPipeOnServerClose give the listener hold back.
