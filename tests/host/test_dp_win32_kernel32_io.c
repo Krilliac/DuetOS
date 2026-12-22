@@ -32,6 +32,7 @@ typedef struct
     unsigned int access;
     unsigned int share;
     long long pos;
+    int pipe; /* 0 a file, 1 read end, 2 write end of the one fake pipe */
 } IoHandle;
 
 static IoFile g_ifiles[16];
@@ -42,6 +43,11 @@ static int g_io_truncate_calls = 0;
 static int g_io_open_calls = 0;
 static int g_io_fail_trunc_on_readonly = 0;
 static int g_io_fail_all_trunc = 0;
+static unsigned char g_fake_pipe[8192];
+static int g_fake_pipe_len = 0;
+static int g_fake_pipe_peer_open = 1;
+static int g_fake_pipe_parked = 0; /* reads that would wait for the writer */
+static int g_create_pipe_ok = 0;
 static int g_io_fail_writes = 0;
 static int g_io_write_at_calls = 0;
 static char g_last_open_path[256];
@@ -73,6 +79,10 @@ static void reset_io_vfs(void)
     g_thr_open_rv = 0;
     g_io_fail_writes = 0;
     g_io_write_at_calls = 0;
+    g_fake_pipe_len = 0;
+    g_fake_pipe_peer_open = 1;
+    g_fake_pipe_parked = 0;
+    g_create_pipe_ok = 0;
     g_w2a_last_error = 0u;
 }
 
@@ -111,6 +121,7 @@ static long long ialloc_h(int fidx, unsigned int acc, unsigned int share)
             g_ihandles[i].access = acc;
             g_ihandles[i].share = share;
             g_ihandles[i].pos = 0;
+            g_ihandles[i].pipe = 0;
             return (long long)((1ULL << 12) | (0x100ULL + (unsigned long long)i));
         }
     }
@@ -224,7 +235,7 @@ static long long kernel32_raw_sys_file_fstat(unsigned long long raw, long long* 
     int s = ih_slot((long long)raw);
     if (s < 0)
         return -1;
-    *size_out = g_ifiles[g_ihandles[s].fidx].size;
+    *size_out = g_ihandles[s].pipe != 0 ? 0 : g_ifiles[g_ihandles[s].fidx].size;
     return 0;
 }
 
@@ -275,6 +286,23 @@ static long long k32_io_sys_file_read(unsigned long long h, void* buf, unsigned 
     int s = ih_slot((long long)h);
     if (s < 0)
         return -1;
+    if (g_ihandles[s].pipe != 0)
+    {
+        if (g_ihandles[s].pipe != 1)
+            return -1;
+        if (g_fake_pipe_len == 0 && g_fake_pipe_peer_open)
+        {
+            ++g_fake_pipe_parked;
+            return -1;
+        }
+        int got = g_fake_pipe_len < 4096 ? g_fake_pipe_len : 4096;
+        if ((unsigned long long)got > n)
+            got = (int)n;
+        memcpy(buf, g_fake_pipe, (size_t)got);
+        g_fake_pipe_len -= got;
+        memmove(g_fake_pipe, g_fake_pipe + got, (size_t)g_fake_pipe_len);
+        return got;
+    }
     long long got = io_read_at(s, buf, n, g_ihandles[s].pos);
     if (got > 0)
         g_ihandles[s].pos += got;
@@ -286,6 +314,17 @@ static long long k32_io_sys_file_write(unsigned long long h, const void* buf, un
     int s = ih_slot((long long)h);
     if (s < 0)
         return -1;
+    if (g_ihandles[s].pipe != 0)
+    {
+        if (g_ihandles[s].pipe != 2 || !g_fake_pipe_peer_open)
+            return -1;
+        int put = n < 4096u ? (int)n : 4096;
+        if (put > (int)sizeof(g_fake_pipe) - g_fake_pipe_len)
+            put = (int)sizeof(g_fake_pipe) - g_fake_pipe_len;
+        memcpy(g_fake_pipe + g_fake_pipe_len, buf, (size_t)put);
+        g_fake_pipe_len += put;
+        return put;
+    }
     long long put = io_write_at(s, buf, n, g_ihandles[s].pos);
     if (put > 0)
         g_ihandles[s].pos += put;
@@ -296,7 +335,7 @@ static long long win32_file_xfer_at(long long nr, unsigned long long h, const vo
                                     unsigned long long off)
 {
     int s = ih_slot((long long)h);
-    if (s < 0)
+    if (s < 0 || g_ihandles[s].pipe != 0) /* a pipe has no position */
         return -1;
     if (nr == 242)
         return io_read_at(s, (void*)(size_t)buf, n, (long long)off);
@@ -306,9 +345,33 @@ static long long win32_file_xfer_at(long long nr, unsigned long long h, const vo
 
 static long long k32_io_sys_create_pipe(unsigned long long* read_h, unsigned long long* write_h)
 {
-    (void)read_h;
-    (void)write_h;
-    return -1;
+    if (!g_create_pipe_ok)
+        return -1;
+    *read_h = (unsigned long long)ialloc_h(0, 0x80000000u, 0u);
+    *write_h = (unsigned long long)ialloc_h(0, 0x40000000u, 0u);
+    g_ihandles[ih_slot((long long)*read_h)].pipe = 1;
+    g_ihandles[ih_slot((long long)*write_h)].pipe = 2;
+    return 0;
+}
+
+/* The kernel's answer about a handle: {FILE_TYPE_*, flags (1 write end, 2 the
+ * other side has gone), bytes available, bytes copied}. */
+long long kernel32_pipe_state(void* h, void* buf, unsigned int cap, unsigned int out[4]);
+long long kernel32_pipe_state(void* h, void* buf, unsigned int cap, unsigned int out[4])
+{
+    (void)buf;
+    (void)cap;
+    const int s = ih_slot((long long)(size_t)h);
+    if (s < 0)
+        return -1;
+    memset(out, 0, 4u * sizeof(out[0]));
+    out[0] = g_ihandles[s].pipe != 0 ? 3u : 1u;
+    if (g_ihandles[s].pipe != 0)
+    {
+        out[1] = (g_ihandles[s].pipe == 2 ? 1u : 0u) | (g_fake_pipe_peer_open ? 0u : 2u);
+        out[2] = g_ihandles[s].pipe == 1 ? (unsigned int)g_fake_pipe_len : 0u;
+    }
+    return 0;
 }
 
 #define __declspec(x)
@@ -711,6 +774,79 @@ static void test_writecopy_mapping_leaves_the_file(void)
     W2A_EXPECT(memcmp(g_ifiles[0].data, "AAAA", 4u) == 0);
 }
 
+static void test_file_type_of_a_pipe(void)
+{
+    HANDLE rd = (HANDLE)0;
+    HANDLE wr = (HANDLE)0;
+    reset_io_vfs();
+    g_create_pipe_ok = 1;
+    W2A_EXPECT(CreatePipe(&rd, &wr, (void*)0, 0u) != 0);
+    W2A_EXPECT(GetFileType(rd) == 3u && GetFileType(wr) == 3u);
+    iseed("/disk/type", 1);
+    HANDLE f = CreateFileA("/disk/type", 0x80000000u, 1u, (void*)0, 3u, 0u, (HANDLE)0);
+    W2A_EXPECT(GetFileType(f) == 1u);
+}
+
+static unsigned long long ov_field(const unsigned char* ov, int off)
+{
+    unsigned long long v;
+    memcpy(&v, ov + off, sizeof(v));
+    return v;
+}
+
+static void test_pipe_read_and_write(void)
+{
+    static unsigned char buf[4096];
+    unsigned char ov[32] = {0};
+    HANDLE rd = (HANDLE)0;
+    HANDLE wr = (HANDLE)0;
+    DWORD n = 0u;
+    reset_io_vfs();
+    g_create_pipe_ok = 1;
+    W2A_EXPECT(CreatePipe(&rd, &wr, (void*)0, 0u) != 0);
+
+    /* A read returns what is there; it does not wait to fill the buffer. */
+    W2A_EXPECT(WriteFile(wr, "abcdef", 6u, &n, (void*)0) != 0 && n == 6u);
+    W2A_EXPECT(ReadFile(rd, buf, sizeof(buf), &n, (void*)0) != 0 && n == 6u && memcmp(buf, "abcdef", 6) == 0);
+    W2A_EXPECT(g_fake_pipe_parked == 0);
+
+    /* OVERLAPPED on a pipe: the offset is ignored, the transfer completes. */
+    W2A_EXPECT(WriteFile(wr, "xyz", 3u, &n, ov) != 0 && n == 3u && ov_field(ov, 0) == 0u && ov_field(ov, 8) == 3u);
+    memset(ov, 0, sizeof(ov));
+    W2A_EXPECT(ReadFile(rd, buf, sizeof(buf), &n, ov) != 0 && n == 3u && ov_field(ov, 0) == 0u &&
+               ov_field(ov, 8) == 3u);
+
+    /* The writer has gone: what is left, then broken pipe, not end of file. */
+    W2A_EXPECT(WriteFile(wr, "q", 1u, &n, (void*)0) != 0);
+    g_fake_pipe_peer_open = 0;
+    W2A_EXPECT(ReadFile(rd, buf, sizeof(buf), &n, (void*)0) != 0 && n == 1u);
+    g_w2a_last_error = 0u;
+    W2A_EXPECT(ReadFile(rd, buf, sizeof(buf), &n, (void*)0) == 0 && n == 0u && g_w2a_last_error == 109u);
+    memset(ov, 0, sizeof(ov));
+    g_w2a_last_error = 0u;
+    W2A_EXPECT(ReadFile(rd, buf, sizeof(buf), &n, ov) == 0 && g_w2a_last_error == 109u);
+    W2A_EXPECT((unsigned int)ov_field(ov, 0) == 0xC000014Bu /* STATUS_PIPE_BROKEN */);
+
+    /* Writing after the reader has gone. */
+    g_w2a_last_error = 0u;
+    W2A_EXPECT(WriteFile(wr, "q", 1u, &n, (void*)0) == 0 && n == 0u && g_w2a_last_error == 109u);
+
+    /* A disk file at its end still reads 0 bytes with success. */
+    iseed("/disk/empty", 0);
+    HANDLE f = CreateFileA("/disk/empty", 0x80000000u, 1u, (void*)0, 3u, 0u, (HANDLE)0);
+    W2A_EXPECT(ReadFile(f, buf, sizeof(buf), &n, (void*)0) != 0 && n == 0u);
+}
+
+static void test_create_pipe_refused(void)
+{
+    HANDLE rd = (HANDLE)0;
+    HANDLE wr = (HANDLE)0;
+    reset_io_vfs();
+    W2A_EXPECT(CreatePipe(&rd, &wr, (void*)0, 0u) == 0);
+    W2A_EXPECT(g_w2a_last_error == 1450u /* ERROR_NO_SYSTEM_RESOURCES */);
+    W2A_EXPECT(rd == (HANDLE)0 && wr == (HANDLE)0);
+}
+
 int main(void)
 {
     test_mapping_writes_reach_the_file();
@@ -722,5 +858,9 @@ int main(void)
     test_lcmapstring_sortkey_int_max_guard();
     test_createfile_fallback_no_unlink_access_and_drive_d();
     test_open_process_and_thread_fail_closed();
+
+    test_file_type_of_a_pipe();
+    test_pipe_read_and_write();
+    test_create_pipe_refused();
     return w2a_finish("dp_win32_kernel32_io");
 }
