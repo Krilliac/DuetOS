@@ -81,6 +81,17 @@ void __cdecl mainCRTStartup(void)
         SmokeOut("[dsound_smoke] Buffer::GetCurrentPos    = ");
         SmokeExpect((hr == 0), "PASS\r\n", "FAIL\r\n");
 
+        /* slot 9 = GetStatus: the 21 ms one-shot ends by itself. */
+        DWORD status = 1;
+        typedef long (*PFN_GS)(void*, DWORD*);
+        for (int i = 0; i < 200 && status != 0; ++i) /* 2 s at most */
+        {
+            Sleep(10);
+            hr = ((PFN_GS)b_vt[9])(buf, &status);
+        }
+        SmokeOut("[dsound_smoke] Buffer one-shot ends     = ");
+        SmokeExpect((hr == 0 && status == 0), "PASS\r\n", "FAIL\r\n");
+
         /* slot 18 = Stop */
         typedef long (*PFN_Stop)(void*);
         hr = ((PFN_Stop)b_vt[18])(buf);

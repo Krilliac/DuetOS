@@ -13,7 +13,8 @@
  * Syscalls covered:
  *   SYS_AUDIO_DEVICE_INFO (198) — HDA playback/capture presence,
  *                                 canonical 48k/stereo/16-bit caps,
- *                                 and live DMA stream positions (ops 0..9)
+ *                                 and live DMA stream positions (ops 0..9),
+ *                                 queue level of one stream (op 10)
  *   SYS_AUDIO_WRITE       (210) — bounded-copy user PCM into the
  *                                 in-kernel multi-producer mixer ring + RUN
  *   SYS_AUDIO_READ        (235) — bounded-copy captured PCM from the

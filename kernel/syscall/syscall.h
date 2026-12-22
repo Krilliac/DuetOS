@@ -2011,6 +2011,9 @@ enum SyscallNumber : u64
     //         7 = capture bit depth (16 if capture active)
     //         8 = current playback DMA StreamPos() in bytes
     //         9 = current capture DMA CaptureStreamPos() in bytes
+    //        10 = 1 + frames this process has written to stream rsi and
+    //             not yet heard, 0 if there is no active playback output
+    //   rsi = u64 stream id 0..7 of SYS_AUDIO_WRITE (op 10 only)
     // Returns the queried value, or 0 on bad op / no device.
     SYS_AUDIO_DEVICE_INFO = 198,
 
@@ -2019,10 +2022,13 @@ enum SyscallNumber : u64
     // Backs Win32 winmm `waveOutWrite`.
     //   rdi = const i16* user pointer to PCM samples [L,R,L,R,...]
     //   rsi = u64 byte length of the PCM buffer
+    //   rdx = u64 stream id 0..7: each stream of a process has its own
+    //         write position, all of them are mixed
     // The kernel bounded-copies (CopyFromUser, capped at the
-    // backend ring size), writes from frame offset 0, and flips the
-    // stream RUN bit. Returns the number of frames accepted, or 0
-    // if no audio backend is active / bad arguments. Audible output
+    // backend ring size), mixes at the stream's write position and
+    // flips the stream RUN bit. Returns the number of frames accepted
+    // (short when the ring is full), or 0 if no audio backend is
+    // active / bad arguments. Audible output
     // additionally requires a routed codec path (see
     // subsystems::audio::CodecRouted) — absent on QEMU virtual
     // codecs, where the bytes are still DMA'd.

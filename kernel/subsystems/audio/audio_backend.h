@@ -67,7 +67,11 @@ inline constexpr duetos::u32 kBufferBytes = kBufferPages * 4096u;
 inline constexpr duetos::u32 kBufferFrames = kBufferBytes / kBytesPerFrame;
 
 /// Per-producer write-cursor table geometry.
-inline constexpr duetos::u32 kMaxAudioProducers = 8;
+inline constexpr duetos::u32 kMaxAudioProducers = 32;
+/// Streams one process can play at once through SYS_AUDIO_WRITE, each with a
+/// write cursor of its own: one per audio DLL (duet_audio_engine.h), 0 for
+/// programs that make the call themselves.
+inline constexpr duetos::u32 kMaxStreamsPerOwner = 8;
 inline constexpr duetos::u32 kDefaultLeadFrames = 128; // ~2.67 ms at 48 kHz ahead of HDA LPIB
 inline constexpr duetos::u32 kInvalidProducerId = 0xFFFFFFFFu;
 
@@ -120,6 +124,8 @@ struct AudioProducerSlot
     bool owner_bound; // true for per-PID slots; false for explicit AcquireProducer slots
     duetos::u32 owner_tag;
     duetos::u64 owner_pid;
+    duetos::u32 owner_stream;  // which of the owner's streams, < kMaxStreamsPerOwner
+    duetos::u64 usb_abs_frame; // write cursor in the USB output's ring (UsbAudioPrimaryMixPcmS16Stereo)
     duetos::u64 write_abs_frame;
     duetos::u64 frames_written;
     duetos::u32 underrun_count;
@@ -185,6 +191,8 @@ constexpr duetos::u32 CursorTableAcquire(AudioCursorTable* table, duetos::u32 ow
                 .owner_bound = false,
                 .owner_tag = owner_tag,
                 .owner_pid = 0,
+                .owner_stream = 0,
+                .usb_abs_frame = 0,
                 .write_abs_frame = 0,
                 .frames_written = 0,
                 .underrun_count = 0,
@@ -196,13 +204,14 @@ constexpr duetos::u32 CursorTableAcquire(AudioCursorTable* table, duetos::u32 ow
     return kInvalidProducerId;
 }
 
-/// Look up an active owner-bound producer slot owned by `owner_pid`, acquire a
+/// Look up the active owner-bound producer slot of `owner_pid`'s `stream`, acquire a
 /// free slot, or evict the least-recently-used owner-bound slot (preferring
 /// slots already behind or idle relative to `play_abs_frame`) when all
 /// `kMaxAudioProducers` slots are occupied. Explicit non-owner-bound slots
 /// acquired via `CursorTableAcquire` are never matched, evicted, or released
 /// by owner-PID operations (even when `owner_pid == 0`).
-constexpr duetos::u32 CursorTableFindOrAcquireOwner(AudioCursorTable* table, duetos::u64 owner_pid)
+constexpr duetos::u32 CursorTableFindOrAcquireOwner(AudioCursorTable* table, duetos::u64 owner_pid,
+                                                    duetos::u32 stream = 0)
 {
     if (table == nullptr)
         return kInvalidProducerId;
@@ -214,7 +223,8 @@ constexpr duetos::u32 CursorTableFindOrAcquireOwner(AudioCursorTable* table, due
     {
         if (table->slots[i].active)
         {
-            if (table->slots[i].owner_bound && table->slots[i].owner_pid == owner_pid)
+            if (table->slots[i].owner_bound && table->slots[i].owner_pid == owner_pid &&
+                table->slots[i].owner_stream == stream)
             {
                 table->slots[i].last_activity_seq = ++table->activity_clock;
                 return i;
@@ -264,6 +274,8 @@ constexpr duetos::u32 CursorTableFindOrAcquireOwner(AudioCursorTable* table, due
         .owner_bound = true,
         .owner_tag = static_cast<duetos::u32>(owner_pid & 0xFFFFFFFFu),
         .owner_pid = owner_pid,
+        .owner_stream = stream,
+        .usb_abs_frame = 0,
         .write_abs_frame = 0,
         .frames_written = 0,
         .underrun_count = 0,
@@ -413,17 +425,36 @@ constexpr duetos::u32 CursorTableWritePcm(AudioCursorTable* table, duetos::i16* 
     return to_write;
 }
 
-/// Mix `frame_count` stereo S16LE frames for `owner_pid`, automatically
-/// reusing its cursor slot (or acquiring / LRU-evicting one when full).
+/// Frames `owner_pid` has written to `stream` that the DMA engine has not read
+/// yet (the lead ahead of LPIB included). 0 when it has no slot or ran dry. The
+/// caller has synced `table` to the current LPIB.
+constexpr duetos::u32 CursorTableQueuedForOwner(const AudioCursorTable* table, duetos::u64 owner_pid,
+                                                duetos::u32 stream = 0)
+{
+    if (table == nullptr)
+        return 0;
+    for (duetos::u32 i = 0; i < kMaxAudioProducers; ++i)
+    {
+        const AudioProducerSlot& s = table->slots[i];
+        if (s.active && s.owner_bound && s.owner_pid == owner_pid && s.owner_stream == stream)
+            return (s.anchored && s.write_abs_frame > table->play_abs_frame)
+                       ? static_cast<duetos::u32>(s.write_abs_frame - table->play_abs_frame)
+                       : 0u;
+    }
+    return 0;
+}
+
+/// Mix `frame_count` stereo S16LE frames for `owner_pid`'s `stream`,
+/// automatically reusing its cursor slot (or acquiring / LRU-evicting one when full).
 constexpr duetos::u32 CursorTableWriteForOwner(AudioCursorTable* table, duetos::i16* ring_samples,
                                                duetos::u64 owner_pid, const duetos::i16* samples,
                                                duetos::u32 frame_count, duetos::u32 lpib_bytes,
                                                duetos::u8 master_volume = 100, bool muted = false,
-                                               duetos::u32 bytes_per_frame = kBytesPerFrame)
+                                               duetos::u32 bytes_per_frame = kBytesPerFrame, duetos::u32 stream = 0)
 {
     if (table == nullptr || ring_samples == nullptr || samples == nullptr || frame_count == 0)
         return 0;
-    const duetos::u32 id = CursorTableFindOrAcquireOwner(table, owner_pid);
+    const duetos::u32 id = CursorTableFindOrAcquireOwner(table, owner_pid, stream);
     if (id == kInvalidProducerId)
         return 0;
     return CursorTableWritePcm(table, ring_samples, id, samples, frame_count, lpib_bytes, master_volume, muted,
@@ -635,9 +666,16 @@ bool GetProducerCursorInfo(duetos::u32 producer_id, AudioProducerCursorInfo* out
 duetos::u32 WritePcmProducer(duetos::u32 producer_id, const duetos::i16* samples, duetos::u32 frame_count);
 
 /// Mix `frame_count` frames of S16LE-stereo PCM on behalf of `owner_pid`,
-/// reusing that process's producer cursor slot (or acquiring / LRU-evicting
-/// one when the table is full). Used by `SYS_AUDIO_WRITE`.
-duetos::u32 WritePcmForOwner(duetos::u64 owner_pid, const duetos::i16* samples, duetos::u32 frame_count);
+/// reusing the producer cursor slot of its `stream` (or acquiring /
+/// LRU-evicting one when the table is full), whichever output is active. Takes
+/// what fits and returns that count; 0 for a stream id out of range. Used by
+/// `SYS_AUDIO_WRITE`.
+duetos::u32 WritePcmForOwner(duetos::u64 owner_pid, const duetos::i16* samples, duetos::u32 frame_count,
+                             duetos::u32 stream = 0);
+
+/// Frames `owner_pid` has written to `stream` and the active output has not
+/// played yet. Any task context; takes the mixer lock.
+duetos::u32 QueuedFramesForOwner(duetos::u64 owner_pid, duetos::u32 stream = 0);
 
 /// Release every per-process audio resource owned by `owner_pid`: its mixer
 /// producer cursor slots, its owner-mixer entry and its capture read cursor

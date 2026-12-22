@@ -349,6 +349,25 @@ extern "C"
         return wfx != (const void*)0;
     }
 
+    /* 1 when the mixer can play this WAVEFORMATEX(TENSIBLE): PCM or IEEE float
+     * with a sample size, channel count and rate it knows. */
+    static inline int duet_audio_format_ok(const void* wfx)
+    {
+        const unsigned char* w = (const unsigned char*)wfx;
+        unsigned int tag = (unsigned int)w[0] | ((unsigned int)w[1] << 8);
+        const unsigned int ch = (unsigned int)w[2] | ((unsigned int)w[3] << 8);
+        const unsigned int rate =
+            (unsigned int)w[4] | ((unsigned int)w[5] << 8) | ((unsigned int)w[6] << 16) | ((unsigned int)w[7] << 24);
+        const unsigned int bits = (unsigned int)w[14] | ((unsigned int)w[15] << 8);
+        if (tag == 0xFFFEu && ((unsigned int)w[16] | ((unsigned int)w[17] << 8)) >= 22u) /* cbSize */
+            tag = (unsigned int)w[24] | ((unsigned int)w[25] << 8);
+        if (ch < 1u || ch > DUET_AUDIO_MAX_CHANNELS || rate < 4000u || rate > 192000u)
+            return 0;
+        if (tag == 3u)
+            return bits == 32u;
+        return tag == 1u && (bits == 8u || bits == 16u || bits == 24u || bits == 32u);
+    }
+
     typedef struct DuetAudioMixParams
     {
         unsigned int src_format;
@@ -377,27 +396,103 @@ extern "C"
             p->matrix_q15[i] = 0;
     }
 
-    /* Mix/convert a source PCM buffer into interleaved S16LE stereo at
- * params->dst_sample_rate. Supports U8/S16/S24/S32/F32, 1..8 channels,
- * linear resampling, per-channel volume, 2xN output matrix, master gain,
- * and saturating accumulation when accumulate != 0. Returns dst frames written. */
-    static inline unsigned int duet_audio_mix_to_s16_stereo(const void* src_bytes, unsigned int src_frames,
-                                                            const DuetAudioMixParams* params, short* dst_stereo,
-                                                            unsigned int max_dst_frames, int accumulate)
+    /* Channel mapping of one frame (source samples with the channel gains
+     * already applied) to a stereo pair: 2xN matrix, or the default up/downmix,
+     * then the master gain. */
+    static inline void duet_audio_map_frame(const DuetAudioMixParams* params, unsigned int ch, const int* ch_s,
+                                            short* out_sl, short* out_sr)
     {
-        if (!src_bytes || !params || !dst_stereo || src_frames == 0u || max_dst_frames == 0u)
-            return 0u;
+        int out_l = 0;
+        int out_r = 0;
+        if (params->use_matrix)
+        {
+            for (unsigned int c = 0u; c < ch; ++c)
+            {
+                out_l += duet_audio_scale_q15_i32(ch_s[c], params->matrix_q15[c]);
+                out_r += duet_audio_scale_q15_i32(ch_s[c], params->matrix_q15[ch + c]);
+            }
+        }
+        else if (ch == 1u)
+        {
+            out_l = ch_s[0];
+            out_r = ch_s[0];
+        }
+        else if (ch == 2u)
+        {
+            out_l = ch_s[0];
+            out_r = ch_s[1];
+        }
+        else
+        {
+            /* Standard surround downmix to stereo: FL/FR + 0.707*FC + 0.5*LFE + RL/RR + SL/SR. */
+            out_l = ch_s[0];
+            out_r = ch_s[1];
+            if (ch >= 3u)
+            {
+                int c_mix = duet_audio_scale_q15_i32(ch_s[2], 23170); /* ~0.7071 */
+                out_l += c_mix;
+                out_r += c_mix;
+            }
+            if (ch >= 4u)
+            {
+                int lfe_mix = duet_audio_scale_q15_i32(ch_s[3], 16384); /* 0.5 */
+                out_l += lfe_mix;
+                out_r += lfe_mix;
+            }
+            for (unsigned int c = 4u; c < ch; ++c)
+            {
+                if ((c & 1u) == 0u)
+                    out_l += ch_s[c];
+                else
+                    out_r += ch_s[c];
+            }
+        }
 
-        const unsigned char* src = (const unsigned char*)src_bytes;
+        out_l = duet_audio_scale_q15_i32(out_l, params->master_gain_q15);
+        out_r = duet_audio_scale_q15_i32(out_r, params->master_gain_q15);
+        *out_sl = duet_audio_sat_s16(out_l);
+        *out_sr = duet_audio_sat_s16(out_r);
+    }
+
+/* Position of a stream that is converted in several calls. Between two calls
+ * the read position is either on the last frame of the previous piece (its
+ * samples are kept in prev[], waiting for the next frame to interpolate
+ * towards) or `skip` frames into the next piece. Zeroed = start of a stream;
+ * reset on open, seek and flush. One thread at a time. */
+#define DUET_AUDIO_HAS_STREAM_STATE 1
+    typedef struct DuetAudioStreamState
+    {
+        unsigned int phase; /* position between two source frames, in 1/dst_rate */
+        unsigned int skip;
+        int have_prev;
+        short prev[DUET_AUDIO_MAX_CHANNELS];
+    } DuetAudioStreamState;
+
+    static inline void duet_audio_stream_reset(DuetAudioStreamState* st)
+    {
+        st->phase = 0u;
+        st->skip = 0u;
+        st->have_prev = 0;
+        for (unsigned int c = 0u; c < DUET_AUDIO_MAX_CHANNELS; ++c)
+            st->prev[c] = 0;
+    }
+
+    /* The converter behind both entry points below. `final`: nothing follows
+     * this piece, so its last frame is held instead of kept in the state. */
+    static inline unsigned int duet_audio_convert(DuetAudioStreamState* st, const unsigned char* src,
+                                                  unsigned int src_frames, unsigned int* src_used,
+                                                  const DuetAudioMixParams* params, short* dst_stereo,
+                                                  unsigned int max_dst_frames, int accumulate, int final)
+    {
         unsigned int ch = params->src_channels;
         if (ch == 0u)
             ch = 2u;
         if (ch > DUET_AUDIO_MAX_CHANNELS)
             ch = DUET_AUDIO_MAX_CHANNELS;
 
-        unsigned int src_rate = params->src_sample_rate ? params->src_sample_rate : DUET_AUDIO_DEFAULT_RATE;
-        unsigned int dst_rate = params->dst_sample_rate ? params->dst_sample_rate : DUET_AUDIO_DEFAULT_RATE;
-        unsigned int fmt = params->src_format;
+        const unsigned int src_rate = params->src_sample_rate ? params->src_sample_rate : DUET_AUDIO_DEFAULT_RATE;
+        const unsigned int dst_rate = params->dst_sample_rate ? params->dst_sample_rate : DUET_AUDIO_DEFAULT_RATE;
+        const unsigned int fmt = params->src_format;
 
         unsigned int shift = 0u;
         unsigned int denom_u = dst_rate;
@@ -406,117 +501,130 @@ extern "C"
             denom_u >>= 1;
             ++shift;
         }
-        int denom = (denom_u > 0u) ? (int)denom_u : 1;
+        const int denom = (denom_u > 0u) ? (int)denom_u : 1;
 
-        unsigned int src_idx = 0u;
-        unsigned int phase_num = 0u;
+        if (src_rate == dst_rate || st->phase >= dst_rate)
+        {
+            /* No fractional position at equal rates (or after a rate change). */
+            st->phase = 0u;
+            st->have_prev = 0;
+        }
+
+        unsigned int src_idx = st->skip; /* the frame at the read position; with have_prev: the one after it */
         unsigned int out_i = 0u;
-
         while (out_i < max_dst_frames && src_idx < src_frames)
         {
             int ch_s[DUET_AUDIO_MAX_CHANNELS] = {0};
-            if (src_rate == dst_rate || phase_num == 0u)
+            if (st->phase == 0u)
             {
-                unsigned int base_idx = src_idx * ch;
                 for (unsigned int c = 0u; c < ch; ++c)
-                {
-                    int s = (int)duet_audio_read_sample_s16(src, base_idx + c, fmt);
-                    ch_s[c] = duet_audio_scale_q15_i32(s, params->channel_gain_q15[c]);
-                }
+                    ch_s[c] = (int)duet_audio_read_sample_s16(src, src_idx * ch + c, fmt);
             }
             else
             {
-                unsigned int next_idx = (src_idx + 1u < src_frames) ? (src_idx + 1u) : src_idx;
-                unsigned int base0 = src_idx * ch;
-                unsigned int base1 = next_idx * ch;
-                int num = (int)(phase_num >> shift);
+                unsigned int next_idx = src_idx;
+                if (!st->have_prev)
+                {
+                    if (src_idx + 1u < src_frames)
+                    {
+                        next_idx = src_idx + 1u;
+                    }
+                    else if (!final)
+                    {
+                        /* The frame to interpolate towards is in the next piece. */
+                        for (unsigned int c = 0u; c < ch; ++c)
+                            st->prev[c] = duet_audio_read_sample_s16(src, src_idx * ch + c, fmt);
+                        st->have_prev = 1;
+                        ++src_idx;
+                        break;
+                    }
+                }
+                const int num = (int)(st->phase >> shift);
                 for (unsigned int c = 0u; c < ch; ++c)
                 {
-                    int s0 = (int)duet_audio_read_sample_s16(src, base0 + c, fmt);
-                    int s1 = (int)duet_audio_read_sample_s16(src, base1 + c, fmt);
-                    int interp = s0 + ((s1 - s0) * num) / denom;
-                    ch_s[c] = duet_audio_scale_q15_i32(interp, params->channel_gain_q15[c]);
+                    const int s0 =
+                        st->have_prev ? (int)st->prev[c] : (int)duet_audio_read_sample_s16(src, src_idx * ch + c, fmt);
+                    const int s1 = (int)duet_audio_read_sample_s16(src, next_idx * ch + c, fmt);
+                    ch_s[c] = s0 + ((s1 - s0) * num) / denom;
                 }
             }
+            for (unsigned int c = 0u; c < ch; ++c)
+                ch_s[c] = duet_audio_scale_q15_i32(ch_s[c], params->channel_gain_q15[c]);
 
-            int out_l = 0;
-            int out_r = 0;
-            if (params->use_matrix)
-            {
-                for (unsigned int c = 0u; c < ch; ++c)
-                {
-                    out_l += duet_audio_scale_q15_i32(ch_s[c], params->matrix_q15[c]);
-                    out_r += duet_audio_scale_q15_i32(ch_s[c], params->matrix_q15[ch + c]);
-                }
-            }
-            else if (ch == 1u)
-            {
-                out_l = ch_s[0];
-                out_r = ch_s[0];
-            }
-            else if (ch == 2u)
-            {
-                out_l = ch_s[0];
-                out_r = ch_s[1];
-            }
-            else
-            {
-                /* Standard surround downmix to stereo: FL/FR + 0.707*FC + 0.5*LFE + RL/RR + SL/SR. */
-                out_l = ch_s[0];
-                out_r = ch_s[1];
-                if (ch >= 3u)
-                {
-                    int c_mix = duet_audio_scale_q15_i32(ch_s[2], 23170); /* ~0.7071 */
-                    out_l += c_mix;
-                    out_r += c_mix;
-                }
-                if (ch >= 4u)
-                {
-                    int lfe_mix = duet_audio_scale_q15_i32(ch_s[3], 16384); /* 0.5 */
-                    out_l += lfe_mix;
-                    out_r += lfe_mix;
-                }
-                for (unsigned int c = 4u; c < ch; ++c)
-                {
-                    if ((c & 1u) == 0u)
-                        out_l += ch_s[c];
-                    else
-                        out_r += ch_s[c];
-                }
-            }
-
-            out_l = duet_audio_scale_q15_i32(out_l, params->master_gain_q15);
-            out_r = duet_audio_scale_q15_i32(out_r, params->master_gain_q15);
-
-            short sl = duet_audio_sat_s16(out_l);
-            short sr = duet_audio_sat_s16(out_r);
+            short sl = 0;
+            short sr = 0;
+            duet_audio_map_frame(params, ch, ch_s, &sl, &sr);
             if (accumulate)
             {
-                dst_stereo[out_i * 2u + 0u] = duet_audio_sat_add_s16(dst_stereo[out_i * 2u + 0u], sl);
-                dst_stereo[out_i * 2u + 1u] = duet_audio_sat_add_s16(dst_stereo[out_i * 2u + 1u], sr);
+                sl = duet_audio_sat_add_s16(dst_stereo[out_i * 2u + 0u], sl);
+                sr = duet_audio_sat_add_s16(dst_stereo[out_i * 2u + 1u], sr);
             }
-            else
-            {
-                dst_stereo[out_i * 2u + 0u] = sl;
-                dst_stereo[out_i * 2u + 1u] = sr;
-            }
+            dst_stereo[out_i * 2u + 0u] = sl;
+            dst_stereo[out_i * 2u + 1u] = sr;
             ++out_i;
 
             if (src_rate == dst_rate)
             {
                 ++src_idx;
+                continue;
             }
-            else
+            st->phase += src_rate;
+            while (st->phase >= dst_rate)
             {
-                phase_num += src_rate;
-                while (phase_num >= dst_rate)
-                {
-                    phase_num -= dst_rate;
+                st->phase -= dst_rate;
+                if (st->have_prev)
+                    st->have_prev = 0; /* the read position moves on to src_idx */
+                else
                     ++src_idx;
-                }
             }
         }
+        if (src_idx > src_frames)
+        {
+            st->skip = src_idx - src_frames;
+            src_idx = src_frames;
+        }
+        else
+        {
+            st->skip = 0u;
+        }
+        if (src_used)
+            *src_used = src_idx;
         return out_i;
+    }
+
+    /* Mix/convert a source PCM buffer into interleaved S16LE stereo at
+ * params->dst_sample_rate. Supports U8/S16/S24/S32/F32, 1..8 channels,
+ * linear resampling, per-channel volume, 2xN output matrix, master gain,
+ * and saturating accumulation when accumulate != 0. Returns dst frames written.
+ * The buffer is a whole sound: a stream in pieces needs the function below. */
+    static inline unsigned int duet_audio_mix_to_s16_stereo(const void* src_bytes, unsigned int src_frames,
+                                                            const DuetAudioMixParams* params, short* dst_stereo,
+                                                            unsigned int max_dst_frames, int accumulate)
+    {
+        if (!src_bytes || !params || !dst_stereo || src_frames == 0u || max_dst_frames == 0u)
+            return 0u;
+        DuetAudioStreamState st;
+        duet_audio_stream_reset(&st);
+        return duet_audio_convert(&st, (const unsigned char*)src_bytes, src_frames, (unsigned int*)0, params,
+                                  dst_stereo, max_dst_frames, accumulate, 1);
+    }
+
+    /* Convert the next piece of a stream. The pieces joined give the same output
+     * as one call over the whole stream, however they are cut; only the frame or
+     * two that need a source frame after the last piece are missing. Stops when
+     * the output is full or the piece is used up: *src_used tells how many source
+     * frames to drop before the next call. Returns dst frames written. */
+    static inline unsigned int duet_audio_stream_mix(DuetAudioStreamState* st, const void* src_bytes,
+                                                     unsigned int src_frames, unsigned int* src_used,
+                                                     const DuetAudioMixParams* params, short* dst_stereo,
+                                                     unsigned int max_dst_frames, int accumulate)
+    {
+        if (src_used)
+            *src_used = 0u;
+        if (!st || !src_bytes || !params || !dst_stereo || src_frames == 0u || max_dst_frames == 0u)
+            return 0u;
+        return duet_audio_convert(st, (const unsigned char*)src_bytes, src_frames, src_used, params, dst_stereo,
+                                  max_dst_frames, accumulate, 0);
     }
 
     /* Convert captured S16LE stereo 48 kHz frames into a client's requested

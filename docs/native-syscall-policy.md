@@ -198,7 +198,7 @@ _Generated from `abi/native_syscalls.json`; do not edit by hand._
 | 195 | `SYS_HEAPEX_FREE` | dynamic | dynamic | memory | handle | `rdi` handle; `rsi` scalar |
 | 196 | `SYS_HEAPEX_SIZE` | dynamic | dynamic | memory | handle | `rdi` handle; `rsi` scalar |
 | 197 | `SYS_HEAPEX_REALLOC` | dynamic | dynamic | memory | mixed | `rdi` handle; `rsi` scalar; `rdx` user_pointer |
-| 198 | `SYS_AUDIO_DEVICE_INFO` | dynamic | none | audio | scalar | `rdi` scalar |
+| 198 | `SYS_AUDIO_DEVICE_INFO` | dynamic | none | audio | scalar | `rdi` scalar; `rsi` scalar |
 | 199 | `SYS_VIRTUAL_ALLOC` | dynamic | none | memory | scalar | `rdi` size; `rsi` scalar; `rdx` scalar; `r10` scalar |
 | 200 | `SYS_VIRTUAL_FREE` | dynamic | none | memory | pointer | `rdi` scalar; `rsi` size; `rdx` user_pointer |
 | 201 | `SYS_VIRTUAL_PROTECT` | dynamic | none | memory | scalar | `rdi` scalar; `rsi` size; `rdx` scalar; `r10` scalar |
@@ -210,7 +210,7 @@ _Generated from `abi/native_syscalls.json`; do not edit by hand._
 | 207 | `SYS_MODULE_BASE_BY_VA` | dynamic | none | system | scalar | `rdi` scalar |
 | 208 | `SYS_WAIT_ON_ADDRESS` | dynamic | none | ipc | pointer | `rdi` user_pointer; `rsi` user_pointer; `rdx` size; `r10` scalar |
 | 209 | `SYS_WAKE_BY_ADDRESS` | dynamic | none | ipc | pointer | `rdi` user_pointer; `rsi` user_pointer |
-| 210 | `SYS_AUDIO_WRITE` | dynamic | none | audio | buffer | `rdi` user_pointer; `rsi` user_buffer |
+| 210 | `SYS_AUDIO_WRITE` | dynamic | none | audio | buffer | `rdi` user_pointer; `rsi` user_buffer; `rdx` scalar |
 | 211 | `SYS_VK_CALL` | dynamic | none | graphics | scalar | none |
 | 212 | `SYS_RANDOM_BYTES` | dynamic | none | system | buffer | `rdi` user_buffer; `rsi` size |
 | 213 | `SYS_IOCP_POST` | dynamic | dynamic | ipc | mixed | `rdi` handle; `rsi` scalar; `rdx` scalar; `r10` user_pointer |

@@ -19467,3 +19467,26 @@ Rejected:
 Rejected:
 - Applying it once at boot: APs come up later, the power policy changes with AC and battery, and S3 resets the registers. The environment monitor's tick covers all three.
 - 255 as the power-save preference: the system chooses this step by itself, so it must not make the desktop feel slow.
+
+### Win32 audio DLLs play from an engine thread in the process (2026-12-21, lane g-win-audio)
+
+- `userland/libs/common/duet_audio_engine.h` is included by winmm, winmm_32, xaudio2_8, mmdevapi and dsound.
+  One thread per DLL and process mixes 10 ms blocks and keeps 50 ms queued in the kernel ring. This replaces
+  the "synchronous XAudio2" decision of 2026-12-13 (w3e-g4): the ring takes at most 83 ms and does not block,
+  so it never paced anything.
+- Completion (`WHDR_DONE`, DirectSound status, WASAPI clock) follows what has been heard, from
+  `SYS_AUDIO_DEVICE_INFO` op 10. XAudio2 buffer callbacks follow processing, as on Windows.
+- Callbacks run on the engine thread with no lock held. DLLs join the thread on the last release, because
+  FreeLibrary really unmaps the code.
+- Each DLL is a kernel stream of its own (third argument of `SYS_AUDIO_WRITE`, 0..7), with its own write
+  position and level. With one level per process an engine took the other DLL's sound for its own queue and never
+  mixed. A USB output sums the streams in its ring, as the HDA ring does.
+
+Rejected:
+- A blocking `SYS_AUDIO_WRITE`: the caller's thread would still be the mixer, two voices would still play one
+  after the other, and a refilled XAudio2 voice would still hold `Start`.
+- Counting the outstanding frames in each engine over one write position per process: nobody would starve, but
+  two DLLs would still play one after the other at half speed.
+- Reading the raw DMA position (op 8) from the DLLs: it wraps every 85 ms and does not say what is queued.
+- An audio server process: it needs a shared-memory port and a policy for its caps; the per-process engine can
+  move behind one later without a change to the DLLs' front ends.
