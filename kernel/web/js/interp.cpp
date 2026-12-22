@@ -43,7 +43,7 @@ constexpr u32 kArgChunkSize = 1u << kArgChunkShift; // 64 args per chunk
 constexpr u32 kMaxArgChunks = 64;                   // up to 4096 live call args
 constexpr u32 kMaxArgSlots = kArgChunkSize * kMaxArgChunks;
 
-constexpr u32 kMaxCallArgs = 64;
+constexpr u32 kStackCallArgs = 64; // builtin arguments copied to the C++ stack; longer lists use the arena
 
 enum class FrameKind : u8
 {
@@ -1072,20 +1072,30 @@ Result<JsValue> WriteIndex(Interp& I, const JsValue& obj, const JsValue& idx, co
 }
 
 // Keep the small stack-copied native argument array in a separate helper so
-// RunVm's own C++ frame stays minimal.
+// RunVm's own C++ frame stays minimal. A longer list (spread, apply) goes to an
+// exact arena array: builtins need contiguous arguments and must see them all.
 Result<JsValue> InvokeNativeFromArgStack(Interp& I, JsFunction* fn, const JsValue& recv, u32 argBase, u32 argc)
 {
-    JsValue localArgs[kMaxCallArgs];
-    const u32 n = argc < kMaxCallArgs ? argc : kMaxCallArgs;
-    for (u32 i = 0; i < n; ++i)
-        localArgs[i] = ArgAt(I, argBase + i);
+    JsValue localArgs[kStackCallArgs];
+    JsValue* args = localArgs;
+    if (argc > kStackCallArgs)
+    {
+        args = I.arena.NewArray<JsValue>(argc);
+        if (!args)
+        {
+            I.argTop = argBase;
+            return Err{ErrorCode::OutOfMemory};
+        }
+    }
+    for (u32 i = 0; i < argc; ++i)
+        args[i] = ArgAt(I, argBase + i);
     I.argTop = argBase;
     if (fn->nativeId == kNativeCallback && fn->nativeCall)
     {
         I.arena.Poison(); // DP-13: host callback may retain JsValues in C++ state
-        return fn->nativeCall(I, recv, localArgs, n, fn->nativeCtx);
+        return fn->nativeCall(I, recv, args, argc, fn->nativeCtx);
     }
-    return CallNative(I, fn->nativeId, recv, localArgs, n);
+    return CallNative(I, fn->nativeId, recv, args, argc);
 }
 
 // Prepare an Env for a Block/Program, hoisting named function declarations
