@@ -238,7 +238,7 @@ rows and the dispatcher's branches differ.
 | `date` | Wall time + date from CMOS RTC | `HH:MM:SS YYYY-MM-DD` |
 | `cal` | Current month grid via the RTC | |
 | `whoami` | Active session user | "(no session)" if logged out |
-| `pwd` | Current directory (always `/` in v0) | No per-process cwd yet |
+| `pwd` | Current directory (always `/` in v0) | The shell has no current directory yet |
 | `hostname` | `$HOSTNAME` or default `duetos` | |
 | `windows` | Registered window list + alive flag | |
 | `mode` | Current display mode (TTY vs Desktop) | Toggle: Ctrl+Alt+T |
