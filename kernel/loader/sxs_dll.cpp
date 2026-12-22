@@ -267,6 +267,12 @@ bool ReadCached(u32 volume, const char* path, const u8** out_bytes, u64* out_len
     }
 
     auto* buf = static_cast<u8*>(mm::KMalloc(entry.size_bytes));
+    if (buf == nullptr && SxsCacheEvictUnused() != 0)
+    {
+        // The heap needs one contiguous run for the file. Cached files no
+        // program uses any more may be what is in the way.
+        buf = static_cast<u8*>(mm::KMalloc(entry.size_bytes));
+    }
     if (buf == nullptr)
     {
         KLOG_WARN("sxs", "KMalloc for side-by-side DLL failed (OOM)");
