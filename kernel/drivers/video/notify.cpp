@@ -479,12 +479,16 @@ void NotifyRedraw()
         // Warning / Error / Success use fixed swatches that read as
         // "system chrome" but visually distinct from neutral status).
         const u32 panel_rgb = KindPanelRgb(g_toast.kind, th.taskbar_accent);
+        // The theme's banner ink is not chosen for this panel: High Contrast
+        // has white ink and a yellow accent, and the fixed swatches are dark
+        // under a light theme's dark ink.
+        const u32 ink_rgb = OverlayReadableInk(panel_rgb, th.banner_fg);
 
         BindNotifyOnce();
         const u32 text_x = box_x + padding_x;
         const u32 text_y = box_y + padding_y;
         RebindNotifyBounds(box_x, box_y, box_w, box_h, text_x, text_y, text_w, box_h - 2 * padding_y, panel_rgb,
-                           th.window_border, th.banner_fg);
+                           th.window_border, ink_rgb);
 
         Compose compose_ctx{};
         g_notify.PaintAll(compose_ctx);
