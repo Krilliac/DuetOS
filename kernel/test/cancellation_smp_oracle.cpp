@@ -697,6 +697,54 @@ bool RunMessagePortCloseRace(u32 cpu_count)
     return true;
 }
 
+struct StdinRace
+{
+    core::Process* process;
+    volatile u32 reader_done;
+    volatile u32 reader_failed;
+};
+
+// Not on the coordinator's stack: a reader that the kill does not wake would
+// otherwise come back to a dead frame.
+constinit StdinRace g_stdin_race{};
+
+void StdinReader(void* argument)
+{
+    auto* race = static_cast<StdinRace*>(argument);
+    sched::ScopedTaskCancellationDeferral cancellation;
+    sched::SchedUserBootstrapComplete();
+    u8 byte = 0; // never filled: nobody feeds this process
+    Store(&race->reader_failed, core::ProcessReadStdinBlocking(race->process, &byte, 1) < 0 ? 1u : 0u);
+    Store(&race->reader_done, 1);
+}
+
+// A process that waits for a key must die when it is killed, without a key.
+bool RunStdinKill(u32 cpu_count)
+{
+    constexpr u64 kKillTicks = 100;
+    core::Process* process = CreateOracleProcess("cancel-smp-stdin");
+    if (process == nullptr)
+        return Fail("stdin-kill", "process-create");
+    g_stdin_race.process = process;
+
+    bool affinity = false;
+    const sched::TaskCreateResult reader =
+        CreateUserPinned(&StdinReader, &g_stdin_race, "cancel-stdin-read", process, 1u % cpu_count, &affinity);
+    const bool blocked = reader.created && affinity && WaitForTaskBlocked(reader.tid);
+    const u64 killed = sched::SchedKillByProcess(process);
+    const bool woken = WaitForAtLeast(&g_stdin_race.reader_done, 1, kKillTicks);
+    if (!blocked || killed != 1)
+        return Fail("stdin-kill", "reader-not-blocked"); // the process stays: its reader may still run
+    if (!woken)
+        return Fail("stdin-kill", "reader-not-woken");
+    const bool clean = Load(&g_stdin_race.reader_failed) == 1 && WaitForProcessReaped(process);
+    core::ProcessRelease(process);
+    if (!clean)
+        return Fail("stdin-kill", "unwind-or-refcount");
+    Pass("stdin-kill", "cancelled", 1);
+    return true;
+}
+
 } // namespace
 
 bool RunCancellationSmpOracle()
@@ -714,7 +762,7 @@ bool RunCancellationSmpOracle()
     }
 
     if (!RunPublicationBarrier(cpu_count) || !RunKMutexWakeRace(cpu_count) || !RunIocpTimeoutRace(cpu_count) ||
-        !RunMessagePortCloseRace(cpu_count))
+        !RunMessagePortCloseRace(cpu_count) || !RunStdinKill(cpu_count))
     {
         return false;
     }
@@ -722,7 +770,7 @@ bool RunCancellationSmpOracle()
     arch::SerialLineGuard line;
     arch::SerialWrite("[cancel-smp] PASS cpus=");
     WriteDecimal(cpu_count);
-    arch::SerialWrite(" cases=4\n");
+    arch::SerialWrite(" cases=5\n");
     return true;
 }
 

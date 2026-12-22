@@ -36,7 +36,7 @@
 #                 "pe spawn name=ring3-winkill" + "Windows Kill ".
 #   linux       — spawn the seven Linux ABI smokes.
 #   browser     — spawn the WinInet and raw-WinSock browser PEs.
-#   cancellation-smp — race four cancellation/lifetime boundaries.
+#   cancellation-smp — race five cancellation/lifetime boundaries.
 #   domain-fault - fault inside the extable-bound selftest.inject region
 #                 and require the heartbeat to dump + restart the domain
 #                 (kernel built with -DDUETOS_INJECT_DOMAIN_FAULT=ON; point
@@ -646,7 +646,8 @@ case "${PROFILE}" in
             "[cancel-smp] case=kmutex-wake PASS"
             "[cancel-smp] case=iocp-timeout PASS"
             "[cancel-smp] case=message-port-close PASS"
-            "[cancel-smp] PASS cpus=${EXPECTED_CPUS} cases=4"
+            "[cancel-smp] case=stdin-kill PASS"
+            "[cancel-smp] PASS cpus=${EXPECTED_CPUS} cases=5"
         )
         ;;
     domain-fault)

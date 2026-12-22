@@ -123,12 +123,13 @@ workers, and races these exact boundaries:
 - process kill against additional Task publication;
 - KMutex owner release against waiter cancellation;
 - IOCP finite timeout against waiter cancellation;
-- message-port handle close against waiter cancellation.
+- message-port handle close against waiter cancellation;
+- process kill against a reader that waits for a key (`stdin-kill`).
 
 Every control gate and recovery wait is bounded. The profile fails closed on a
 missing unwind, unexpected linearization, leaked Process/KObject reference, or
 wrong online-CPU count. A passing run ends with the exact marker
-`[cancel-smp] PASS cpus=N cases=4` before the ordinary profile-complete marker.
+`[cancel-smp] PASS cpus=N cases=5` before the ordinary profile-complete marker.
 
 Run both supported SMP verdict legs from the Linux build host:
 

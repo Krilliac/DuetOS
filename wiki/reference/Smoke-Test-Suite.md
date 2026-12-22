@@ -64,7 +64,7 @@ qemu -kernel … -append "smoke=pe-winapi"          # spawns hello_winapi.exe
 qemu -kernel … -append "smoke=pe-winkill"         # spawns windows_kill.exe
 qemu -kernel … -append "smoke=linux"              # spawns the Linux smoke
 qemu -kernel … -append "smoke=browser"           # spawns browser_pe.exe + mini_browser.exe
-qemu -kernel … -append "smoke=cancellation-smp"  # runs the four SMP cancellation races
+qemu -kernel … -append "smoke=cancellation-smp"  # runs the five SMP cancellation cases
 qemu -kernel … -append "smoke=bringup"           # boots to desktop, runs nothing
 ```
 
