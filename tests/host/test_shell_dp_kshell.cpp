@@ -357,8 +357,8 @@ u64 SpawnElfLinux(const char*, const u8*, u64, CapSet caps, const fs::RamfsNode*
         return 0;
     return 101;
 }
-u64 SpawnPeFromFat32(const char*, u32, const char*, CapSet caps, const fs::RamfsNode*, u64, u64, CapSet cap_ceiling,
-                     SpawnPrepareCallback prepare, void* prepare_context, const char*, u64*, u64 origin_incarnation)
+u64 SpawnPeFromFat32(const char*, u32, const char*, u64 origin_incarnation, CapSet caps, const fs::RamfsNode*, u64, u64,
+                     CapSet cap_ceiling, SpawnPrepareCallback prepare, void* prepare_context, const char*, u64*)
 {
     g_spawns.push_back({"pe-fat32", caps, cap_ceiling, origin_incarnation});
     if (prepare != nullptr && !prepare(&g_fake_child, prepare_context))

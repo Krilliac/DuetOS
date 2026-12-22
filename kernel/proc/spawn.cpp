@@ -2187,10 +2187,9 @@ u64 SpawnPeFile(const char* name, const u8* pe_bytes, u64 pe_len, CapSet caps, c
                          out_primary_tid);
 }
 
-u64 SpawnPeFromFat32(const char* name, u32 origin_volume, const char* origin_path, CapSet caps,
+u64 SpawnPeFromFat32(const char* name, u32 origin_volume, const char* origin_path, u64 origin_incarnation, CapSet caps,
                      const fs::RamfsNode* root, u64 frame_budget, u64 tick_budget, CapSet cap_ceiling,
-                     SpawnPrepareCallback prepare, void* prepare_context, const char* cmdline, u64* out_primary_tid,
-                     u64 origin_incarnation)
+                     SpawnPrepareCallback prepare, void* prepare_context, const char* cmdline, u64* out_primary_tid)
 {
     namespace fat = fs::fat32;
     if (name == nullptr || origin_path == nullptr || origin_path[0] == '\0' || root == nullptr)

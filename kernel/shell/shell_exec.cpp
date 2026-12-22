@@ -394,7 +394,7 @@ bool ShellSpawnExternalStage(ShellExternalKind kind, u32 argc, char** argv,
                 return false;
             }
             const u64 pid = duetos::core::SpawnPeFromFat32(
-                fat_path, /*origin_volume=*/0, fat_path, caps, duetos::fs::RamfsSandboxRoot(),
+                fat_path, /*origin_volume=*/0, fat_path, entry.mount_incarnation, caps, duetos::fs::RamfsSandboxRoot(),
                 duetos::mm::kFrameBudgetTrusted, duetos::core::kTickBudgetSandbox, caps, &ShellPreparePipeChild,
                 &prep_ctx, cmdline_buf, nullptr);
             if (pid == 0 || !prep_ctx.retained_proc)
@@ -665,8 +665,8 @@ void CmdPeexec(u32 argc, char** argv)
     cmdline_buf[cn] = '\0';
 
     const u64 pid = duetos::core::SpawnPeFromFat32(
-        path, /*origin_volume=*/0, path, caps, duetos::fs::RamfsSandboxRoot(), duetos::mm::kFrameBudgetTrusted,
-        duetos::core::kTickBudgetSandbox, caps, nullptr, nullptr, cmdline_buf);
+        path, /*origin_volume=*/0, path, entry.mount_incarnation, caps, duetos::fs::RamfsSandboxRoot(),
+        duetos::mm::kFrameBudgetTrusted, duetos::core::kTickBudgetSandbox, caps, nullptr, nullptr, cmdline_buf);
     if (pid == 0)
     {
         ConsoleWriteln("PEEXEC: SPAWNPEFROMFAT32 FAILED (load/import-resolution error — see serial log)");

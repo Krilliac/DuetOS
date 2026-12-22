@@ -466,9 +466,9 @@ i64 SysProcessSpawn(u64 user_path, u64 flags, u64 user_cmdline)
             return -1;
         }
         fmt = 1;
-        pid = core::SpawnPeFromFat32(name, origin_vol, origin_rest, child_caps, child_root, child_frame_budget,
-                                     child_tick_budget, child_ceiling, nullptr, nullptr, opt_cmdline, nullptr,
-                                     origin_incarnation);
+        pid = core::SpawnPeFromFat32(name, origin_vol, origin_rest, origin_incarnation, child_caps, child_root,
+                                     child_frame_budget, child_tick_budget, child_ceiling, nullptr, nullptr,
+                                     opt_cmdline, nullptr);
     }
     else
     {
@@ -842,9 +842,9 @@ i64 SysProcessSpawnEx(u64 user_path, u64 flags, u64 user_stdio_bundle, u64 user_
             arch::SerialWrite("\"\n");
             return -1;
         }
-        pid = ::duetos::core::SpawnPeFromFat32(name, origin_vol, origin_rest, child_caps, child_root,
-                                               child_frame_budget, child_tick_budget, child_ceiling, prepare,
-                                               prepare_arg, opt_cmdline, &primary_tid, origin_incarnation);
+        pid = ::duetos::core::SpawnPeFromFat32(name, origin_vol, origin_rest, origin_incarnation, child_caps,
+                                               child_root, child_frame_budget, child_tick_budget, child_ceiling,
+                                               prepare, prepare_arg, opt_cmdline, &primary_tid);
     }
     else
     {

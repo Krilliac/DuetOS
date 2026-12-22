@@ -408,10 +408,11 @@ inline constexpr bool ShouldStreamPeFromFat32(u64 file_bytes)
 /// resolution and `LoadLibraryW`, and enforces the caller's `caps`, `root`,
 /// `frame_budget`, `tick_budget`, and `cap_ceiling` verbatim. A non-zero
 /// `origin_incarnation` refuses a volume that took the slot since the caller
-/// resolved the path.
-u64 SpawnPeFromFat32(const char* name, u32 origin_volume, const char* origin_path, CapSet caps,
+/// resolved the path: pass `DirEntry::mount_incarnation` of the entry that was
+/// listed or checked, 0 only when there is none.
+u64 SpawnPeFromFat32(const char* name, u32 origin_volume, const char* origin_path, u64 origin_incarnation, CapSet caps,
                      const fs::RamfsNode* root, u64 frame_budget, u64 tick_budget, CapSet cap_ceiling,
                      SpawnPrepareCallback prepare = nullptr, void* prepare_context = nullptr,
-                     const char* cmdline = nullptr, u64* out_primary_tid = nullptr, u64 origin_incarnation = 0);
+                     const char* cmdline = nullptr, u64* out_primary_tid = nullptr);
 
 } // namespace duetos::core
