@@ -23,7 +23,8 @@ and managed paging are online. A fixed boot-global owner retains the sealed
 stage and opens `ServiceRuntimeV1` before the compatibility service manager is
 initialized. `boot_bringup.cpp` stages the services, and `main.cpp` then
 activates them (`ServiceBootstrapLiveActivateAllV1`): processes are created,
-endpoints are published and readiness is reported.
+services are registered in the service
+directory and readiness is reported.
 
 ```text
 authenticated kernel-image policy
@@ -194,7 +195,8 @@ This substrate is deliberately not a send/receive/wait syscall implementation.
 The future ingress adapter must resolve a retained `ServiceEndpoint` handle,
 acquire an endpoint operation, borrow only the role-correct direction for the
 duration of the `KMessagePort` call, and release the operation afterward.
-The boot activation pass publishes the service endpoints.
+The boot activation pass registers each service in the directory;
+an endpoint pair is built when a client connects.
 
 `ServiceRuntimeV1` now provides the one fixed-lifetime owner that composes the
 borrowed staged package with an embedded lifecycle broker, exit observer,
