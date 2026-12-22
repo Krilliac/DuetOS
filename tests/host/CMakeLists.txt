@@ -12077,6 +12077,7 @@ host_kernel_function(keyboard_leds drivers/input/ps2kbd.cpp "bool KbdCommand" le
 host_kernel_function(keyboard_leds drivers/input/ps2kbd.cpp "bool Ps2KeyboardSendTypematic" leds_send_typematic)
 host_kernel_function(keyboard_leds drivers/input/ps2kbd.cpp "bool Ps2KeyboardSendLeds" leds_send_leds)
 host_kernel_function(keyboard_leds drivers/usb/xhci_input.cpp "bool XhciKeyboardsSetLeds" leds_xhci_set)
+host_kernel_function(keyboard_leds drivers/usb/xhci_enum.cpp "void ApplyHidKeyboardLayout" leds_apply_layout)
 
 # m-usb-input: a restart of the "drivers/input" domain and a wake from sleep
 # while the kbd-cmd task has a command for the keyboard (whole drivers).
@@ -12188,3 +12189,11 @@ add_host_test(linux_socket_timeout)
 target_compile_definitions(test_linux_socket_timeout PRIVATE DUETOS_HOST_TEST=1)
 host_kernel_function_optional(linux_socket_timeout subsystems/linux/syscall_socket.cpp "i64 SocketTimeoutToEagain" lst_result)
 host_kernel_function(linux_socket_timeout subsystems/linux/syscall_socket.cpp "i64 SocketFdRead" lst_fd_read)
+host_kernel_function(linux_socket_timeout subsystems/linux/syscall_socket.cpp "i64 SocketFdWrite" lst_fd_write)
+host_kernel_function(linux_socket_timeout subsystems/linux/syscall_socket.cpp "static i64 RecvFromSocket" lst_recv_from)
+host_kernel_function(linux_socket_timeout subsystems/linux/syscall_socket.cpp "static i64 RecvMsgSocket" lst_recv_msg)
+host_kernel_function(linux_socket_timeout subsystems/linux/syscall_socket.cpp "static i64 SendBufferToSocket" lst_send_buffer)
+fuvm_extract_span(linux_socket_timeout subsystems/linux/syscall_socket.cpp "constexpr i64 kEAfNoSupport" "    i32 cmsg_type;\n};" lst_types)
+if(NOT MSVC)
+    target_compile_options(test_linux_socket_timeout PRIVATE -Wno-unused-const-variable -Wno-unused-function)
+endif()

@@ -15,6 +15,7 @@
 #include "drivers/input/ps2_modifiers.h"
 #include "drivers/input/ps2kbd.h"
 #include "drivers/input/secure_attention_key.h"
+#include "drivers/usb/hid_descriptor.h"
 #include "drivers/usb/xhci.h"
 #include "drivers/usb/xhci_internal.h"
 #include "log/klog.h"
@@ -237,6 +238,7 @@ bool XhciSendHidOutputReportByToken(u64 token, u8 iface, u8 int_out_ep, u8 repor
     g_usb_reports.push_back({token, iface, report_id, std::vector<u8>(data, data + len)});
     return true;
 }
+#include "leds_apply_layout.inc"
 } // namespace internal
 #include "leds_xhci_set.inc"
 } // namespace duetos::drivers::usb::xhci
@@ -432,6 +434,24 @@ void UsbLightsFollowCapsLock()
         *d = {};
 }
 
+// The light's bit has to lie in the report that carries it: the bit number
+// comes from the device, and the report is a buffer on the stack.
+void ALightOutsideItsReportIsNoLight()
+{
+    namespace xi = duetos::drivers::usb::xhci::internal;
+    duetos::drivers::usb::hid::HidKeyboardLayout layout{};
+    layout.valid = true;
+    layout.led_present = true;
+    layout.led_report_bytes = 2;
+    for (const u32 bit : {0u, 1u, 15u, 16u, 2048u, 65535u})
+    {
+        xi::HidEndpoint ep{};
+        layout.caps_lock_bit = static_cast<u16>(bit);
+        xi::ApplyHidKeyboardLayout(&ep, layout, /*report_protocol=*/true);
+        EXPECT_EQ(ep.kbd_light.present, bit < 16u);
+    }
+}
+
 // A Bluetooth keyboard toggles the latch under a spinlock: that must not
 // create a task.
 void TheTaskExistsBeforeTheFirstToggle()
@@ -466,6 +486,7 @@ void OneTaskAndNoNeedlessTraffic()
 int main()
 {
     TheTaskExistsBeforeTheFirstToggle();
+    ALightOutsideItsReportIsNoLight();
     UsbCapsLockTypesCapitals();
     Ps2LightFollowsCapsLock();
     KeysAroundTheAcknowledgementSurvive();
