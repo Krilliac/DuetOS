@@ -570,6 +570,10 @@ void TestLiteralForms()
 {
     CHECK_JS("('\\xA9'==='\\u00A9')+','+'\\xA9'.length+','+'\\x41';", "true,1,A");
     CHECK_JS("(`\\xA9`==='\\u00A9')+','+`\\x41`;", "true,A");
+    // Two escapes whose values form a UTF-8 sequence are still two characters.
+    CHECK_JS("'\\xC3\\xA9'.length+','+`\\xC3\\xA9`.length+','+('\\xC3\\xA9'==='\\u00C3\\u00A9')+','+"
+             "'\\xC3\\xA9'.charCodeAt(1);",
+             "2,2,true,169");
     CHECK_JS("'ab\\\ncd'+'|'+'e\\\r\nf'+'|'+`g\\\nh`;", "abcd|ef|gh");
     CHECK_JS("1_000+','+0b101+','+0B11+','+0o17+','+0xFF_FF+','+1_0.5_0+','+0b1111_0000;",
              "1000,5,3,15,65535,10.5,240");
