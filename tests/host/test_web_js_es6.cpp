@@ -525,8 +525,7 @@ void TestBitwise()
     CHECK_JS("(1|2&3^1)+','+(1+2<<1)+','+(5&1==1)+','+(1<2<<1)+','+(1||2|4);", "3,6,1,true,1");
     CHECK_JS("var a=5; a&=3; a|=8; a^=1; a<<=2; a>>=1; a>>>=0; a**=2; a;", "256");
     CHECK_JS("var o={n:6}; o.n&=3; o['n']<<=3; o.n;", "16");
-    CHECK_JS("var h=5381; var s='hello'; for(var i=0;i<s.length;i++) h=((h<<5)+h+s.charCodeAt(i))|0; h;",
-             "261238937");
+    CHECK_JS("var h=5381; var s='hello'; for(var i=0;i<s.length;i++) h=((h<<5)+h+s.charCodeAt(i))|0; h;", "261238937");
     CHECK_JS(THROWS("Symbol('x')|0;"), "TypeError");
 }
 
@@ -645,15 +644,17 @@ void TestCoreGlobals()
              "Math.sign('0')+','+Math.hypot(3,4)+','+Math.log2(8)+','+Math.log10(1000)+','+Math.cbrt(27)+','+"
              "Math.cbrt(-8);",
              "true,true,-1,0,5,3,3,3,-2");
-    CHECK_JS("Math.trunc('7.8')+','+Math.trunc(-0.5)+','+Math.trunc(1000000000000000)+','+Math.sign('x')+','+Math.hypot();",
-             "7,0,1000000000000000,NaN,0");
+    CHECK_JS(
+        "Math.trunc('7.8')+','+Math.trunc(-0.5)+','+Math.trunc(1000000000000000)+','+Math.sign('x')+','+Math.hypot();",
+        "7,0,1000000000000000,NaN,0");
 
-    CHECK_JS("encodeURIComponent(\"-_.!~*'()AZaz09\")+encodeURIComponent('/?:@&=+$,#')+encodeURIComponent('\\u{1F600}');",
-             "-_.!~*'()AZaz09%2F%3F%3A%40%26%3D%2B%24%2C%23%F0%9F%98%80");
+    CHECK_JS(
+        "encodeURIComponent(\"-_.!~*'()AZaz09\")+encodeURIComponent('/?:@&=+$,#')+encodeURIComponent('\\u{1F600}');",
+        "-_.!~*'()AZaz09%2F%3F%3A%40%26%3D%2B%24%2C%23%F0%9F%98%80");
     CHECK_JS("encodeURI('http://h/a b?c=\\u00e9&d#f%');", "http://h/a%20b?c=%C3%A9&d#f%25");
     CHECK_JS("decodeURIComponent('a%20b%26%C3%A9%F0%9F%98%80')==='a b&\\u00e9\\u{1F600}';", "true");
     CHECK_JS("decodeURI('%23%41%2f%20')+'|'+decodeURIComponent('%23%41%2f');", "%23A%2f |#A/");
-    CHECK_JS(THROWS("decodeURIComponent('%');") , "URIError");
+    CHECK_JS(THROWS("decodeURIComponent('%');"), "URIError");
     CHECK_JS(THROWS("decodeURIComponent('%E9');"), "URIError");
     CHECK_JS(THROWS("decodeURIComponent('%C0%80');"), "URIError");
     CHECK_JS(THROWS("decodeURIComponent('%ED%A0%80');"), "URIError");
@@ -683,10 +684,11 @@ void TestArgumentsAndSelfName()
     CHECK_JS("var f=function g(n){return n?n+g(n-1):0}; f(4);", "10");
     CHECK_JS("(function(a,undefined){return a===undefined})();", "true");
 
-    CHECK_JS("function f(){return typeof arguments+','+Array.isArray(arguments)+','+[...arguments].length+','+"
-             "Array.from(arguments).join('')+','+Math.max.apply(null,arguments)+','+[].slice.call(arguments,1).join('')}"
-             "f(1,2,3);",
-             "object,false,3,123,3,23");
+    CHECK_JS(
+        "function f(){return typeof arguments+','+Array.isArray(arguments)+','+[...arguments].length+','+"
+        "Array.from(arguments).join('')+','+Math.max.apply(null,arguments)+','+[].slice.call(arguments,1).join('')}"
+        "f(1,2,3);",
+        "object,false,3,123,3,23");
     CHECK_JS("var dl=[]; function gtag(){ dl.push(arguments); } gtag('js',1); gtag('config','G-1',{a:2}); "
              "dl.length+','+dl[0][0]+','+dl[1].length+','+dl[1][2].a;",
              "2,js,3,2");
