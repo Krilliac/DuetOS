@@ -1,5 +1,6 @@
 #pragma once
 
+#include "drivers/usb/usb_class_bind.h"
 #include "util/types.h"
 
 /*
@@ -49,17 +50,15 @@ namespace duetos::drivers::usb
 
 /// Walk every xHCI-enumerated device for class 0x02 / subclass
 /// 0x06 (CDC-ECM). On a match, parse its config descriptor, bring
-/// it up, and bind it as iface 1 in the network stack. Idempotent —
+/// it up, and bind it to a free slot of the network stack. Idempotent —
 /// second call no-ops. Returns true iff a CDC-ECM device came online.
-///
-/// NOT AUTO-CALLED AT BOOT in v0. See the knowledge entry
-/// `usb-cdc-ecm-driver-v0.md` for the DHCP-regression issue that
-/// surfaces when the probe runs during xHCI init — short version:
-/// the probe's synchronous control transfers interact badly with
-/// the pre-poll-task event-ring state and stall the e1000 RX path.
-/// Call this manually from a shell command / kernel thread once a
-/// real CDC-ECM device is attached.
+/// For the `usbnet probe` shell command: it sends control transfers to
+/// every device. Devices bind by themselves through CdcEcmProbeDevice.
 bool CdcEcmProbe();
+
+/// Bring the driver up on this one device (the "usb-bind" task,
+/// usb_class_bind.h). Task context.
+UsbClassBindResult CdcEcmProbeDevice(u64 device_token);
 
 struct CdcEcmStats
 {

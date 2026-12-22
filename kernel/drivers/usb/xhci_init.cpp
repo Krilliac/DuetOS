@@ -1202,6 +1202,7 @@ bool InitOne(const HostControllerInfo& h, ControllerInfo& out)
                 __atomic_store_n(&g_poll_args[idx].running, 0u, __ATOMIC_RELEASE);
             if (UsbAudioPrimarySlot() != 0u)
                 UsbAudioIsochStartDrainTask();
+            XhciEnumerationFinished(idx, /*port_num=*/0u);
         }
     }
 

@@ -49,6 +49,7 @@
 #include "sync/spinlock.h"
 #include "util/debug_assert.h"
 #include "util/saturating.h"
+#include "util/string.h"
 
 // Linker-script symbols. Both are PHYSICAL addresses: the kernel image is
 // loaded contiguously starting at 1 MiB and the bitmap reservation needs
@@ -92,7 +93,12 @@ constinit u64 g_bitmap_bytes = 0;
 constinit u64 g_alloc_ceiling_frames = 0;
 constinit u64 g_next_hint = 0; // search hint for AllocateFrame
 constinit u64 g_free_count = 0;
+// RAM the allocator manages: RAM frames below g_alloc_ceiling_frames. Holes in
+// the physical address space and RAM above the ceiling are not in it, so
+// total - free is always memory something is really using.
 constinit u64 g_total_frames = 0;
+// All RAM in the machine, including what lies above the ceiling.
+constinit u64 g_installed_frames = 0;
 constinit u64 g_peak_used_frames = 0;
 constinit u64 g_hw_reserved_frames = 0;
 constinit u64 g_kernel_image_frames = 0;
@@ -257,33 +263,19 @@ constinit FramePool g_frame_pools[acpi::kMaxCpus] = {};
 constinit util::SatU64 g_pool_alloc_hits = 0;
 constinit util::SatU64 g_pool_free_hits = 0;
 
-constexpr u64 kFrameRflagsIfBit = 1ULL << 9;
-
-inline u64 FrameReadRflags()
+// Runs whose free is half done: checked, but the lock is dropped for the poison
+// fill. A second free that overlaps one is a double free, and must stop before
+// it gives the frames to a new owner. Used only under g_frame_lock. Slots belong
+// to frees, not CPUs, because a free can be preempted or interrupted in the
+// middle. When all are taken, a free keeps the lock for its fill instead.
+struct FreeingRun
 {
-    u64 f;
-    asm volatile("pushfq; pop %0" : "=r"(f)::"memory");
-    return f;
-}
-
-// IRQ-off scope guard for pool fast paths. Disabling interrupts on
-// the running CPU pins us there (no migration mid-access) and keeps
-// any IRQ handler that itself allocates frames from observing a
-// half-updated pool.
-struct FramePoolIrqOff
-{
-    u64 saved_rflags;
-    FramePoolIrqOff() : saved_rflags(FrameReadRflags()) { arch::Cli(); }
-    ~FramePoolIrqOff()
-    {
-        if ((saved_rflags & kFrameRflagsIfBit) != 0)
-        {
-            arch::Sti();
-        }
-    }
-    FramePoolIrqOff(const FramePoolIrqOff&) = delete;
-    FramePoolIrqOff& operator=(const FramePoolIrqOff&) = delete;
+    u64 first;
+    u64 count; // 0 = slot not in use
 };
+inline constexpr u32 kFreeingRunSlots = 32;
+constinit FreeingRun g_freeing_runs[kFreeingRunSlots] = {};
+constinit u32 g_freeing_run_count = 0; // slots in use; mostly 0, so checks skip the table
 
 // Local alias keeps call sites tidy; delegates to the central core::Panic
 // so the output format matches every other subsystem.
@@ -337,6 +329,37 @@ inline bool BitmapIsUsed(u64 frame)
         return true;
     }
     return (g_bitmap[frame >> 3] & (1u << (frame & 7))) != 0;
+}
+
+// Kernel page-table frame registry. SplitPsPage allocates new 4 KiB PT frames during ProtectKernelImage
+// and never frees them — they're live for the kernel's lifetime. A
+// stale-pointer FreeFrame on one of those frames would zero / poison
+// the PT, un-mapping every 4 KiB page it covers. The kernel-image
+// check (CheckRunNotReserved) catches frees inside [_kernel_start_phys,
+// _kernel_end_phys), but kernel PT frames live OUTSIDE that range
+// (allocated by AllocateFrame post-init). Track them explicitly so
+// FreeFrame can panic on any attempt to free one.
+//
+// 256 slots × 8 bytes = 2 KiB. A typical x86_64 kernel image with
+// W^X protection split across .text/.rodata/.data/.bss takes ~10-20
+// PTs (one per 2 MiB region the protection flags need to subdivide).
+// 256 leaves headroom for future kernel-half mappings (per-CPU areas,
+// MMIO arenas) without forcing a dynamic-grow path.
+constexpr u32 kMaxKernelPtFrames = 256;
+constinit PhysAddr g_kernel_pt_frames[kMaxKernelPtFrames] = {};
+constinit u32 g_kernel_pt_count = 0;
+
+// True if a registered page table lies in [base, end). Caller holds g_frame_lock.
+bool AnyKernelPtInRun(PhysAddr base, PhysAddr end)
+{
+    for (u32 i = 0; i < g_kernel_pt_count; ++i)
+    {
+        if (g_kernel_pt_frames[i] >= base && g_kernel_pt_frames[i] < end)
+        {
+            return true;
+        }
+    }
+    return false;
 }
 
 // Overflow-free ceiling page count for any 64-bit physical address (gm:s27:01).
@@ -679,18 +702,55 @@ void FreeAvailableMmapEntry(const MultibootMmapEntry& entry)
         return;
     }
 
-    // Overflow-free page bounds clamped to the bitmap ceiling (gm:s27:01).
+    // Overflow-free page bounds clamped to the bitmap (gm:s27:01) and to the
+    // allocation ceiling: a frame the allocator can never hand out stays
+    // "used" in the bitmap, so it is never counted as free memory.
     const u64 first = FrameCountCeil(entry.base_addr);
     const u64 end = entry.base_addr + entry.length;
     u64 last = end >> kPageSizeLog2;
-    if (last > g_bitmap_frames)
+    const u64 limit = (g_alloc_ceiling_frames < g_bitmap_frames) ? g_alloc_ceiling_frames : g_bitmap_frames;
+    if (last > limit)
     {
-        last = g_bitmap_frames;
+        last = limit;
     }
     for (u64 f = first; f < last; ++f)
     {
         BitmapMarkFree(f);
     }
+}
+
+// RAM frames the memory map describes below `limit_frames`. ACPI tables and
+// NVS live in RAM, so they count; holes, MMIO and reserved ranges do not.
+// Entries are rounded inwards exactly like FreeAvailableMmapEntry, and the sum
+// is capped at the limit, so the result is never below the number of frames
+// that function frees, even for a map whose entries overlap.
+u64 CountRamFramesBelow(uptr info_phys, u64 limit_frames)
+{
+    u64 frames = 0;
+    ForEachMmapEntry(info_phys,
+                     [&](const MultibootMmapEntry& entry)
+                     {
+                         if (entry.type != kMmapTypeAvailable && entry.type != kMmapTypeAcpiReclaimable &&
+                             entry.type != kMmapTypeAcpiNvs)
+                         {
+                             return;
+                         }
+                         if (entry.length == 0 || entry.length > (~0ULL - entry.base_addr))
+                         {
+                             return;
+                         }
+                         const u64 first = FrameCountCeil(entry.base_addr);
+                         u64 last = (entry.base_addr + entry.length) >> kPageSizeLog2;
+                         if (last > limit_frames)
+                         {
+                             last = limit_frames;
+                         }
+                         if (last > first)
+                         {
+                             frames += last - first;
+                         }
+                     });
+    return (frames < limit_frames) ? frames : limit_frames;
 }
 
 } // namespace
@@ -829,12 +889,14 @@ void FrameAllocatorInit(uptr multiboot_info_phys, const FrameAllocatorBootLayout
     {
         g_bitmap[i] = 0xFF;
     }
-    g_total_frames = g_bitmap_frames;
+    // Not g_bitmap_frames: that is an address bound and spans the PCI hole.
+    g_total_frames = CountRamFramesBelow(multiboot_info_phys, g_alloc_ceiling_frames);
+    g_installed_frames = CountRamFramesBelow(multiboot_info_phys, g_bitmap_frames);
     g_free_count = 0;
 
     ForEachMmapEntry(multiboot_info_phys, [&](const MultibootMmapEntry& entry) { FreeAvailableMmapEntry(entry); });
 
-    // Hardware/firmware reserved holes already excluded by the Multiboot2 map.
+    // RAM the firmware keeps (ACPI tables and NVS).
     u64 hw_reserved = (g_total_frames > g_free_count) ? (g_total_frames - g_free_count) : 0ULL;
     u64 kernel_image = 0ULL;
     auto charge_delta = [](u64 free_before, u64* bucket)
@@ -1126,21 +1188,43 @@ u8 CurrentCpuNumaNode()
     return row->numa_node;
 }
 
-PhysAddr AllocateFrameAtIndex(u64 frame)
+// Mark a free frame used and hand back its physical address. `node` is the
+// NUMA index whose hint moves with it, or acpi::srat::kNoNode for the global
+// path. Caller holds g_frame_lock and must call ZeroFrame after dropping it.
+PhysAddr TakeFrame(u64 frame, u8 node)
 {
-    sync::SpinLockRecursiveGuard g_lock(g_frame_lock);
+    const PhysAddr phys = frame << kPageSizeLog2;
+    // Mirror of FreeFrame's guard. A free frame that is still registered as a
+    // live kernel page table was freed by someone without unregistering it;
+    // stop here rather than triple-fault when the new owner overwrites it.
+    if (FrameAllocatorIsRegisteredKernelPt(phys))
+    {
+        core::PanicWithValue("mm/frame_allocator",
+                             "AllocateFrame returning a registered kernel-PT frame (stale free upstream)", phys);
+    }
+    // Unreachable today: no frame past the direct map is ever marked free. It
+    // could not be zeroed, and handing it out dirty would leak its contents.
+    if (phys >= kDirectMapBytes)
+    {
+        PanicFrame("AllocateFrame: frame past direct map, cannot zero");
+    }
     BitmapMarkUsed(frame);
     g_next_hint = frame + 1;
-    const PhysAddr phys = frame << kPageSizeLog2;
-    // Same direct-map zero policy as AllocateFrame — we cannot zero
-    // a frame past the direct map without spilling into MapMmio,
-    // and handing back un-zeroed memory is an info-leak primitive.
-    if (phys >= kDirectMapBytes)
-        PanicFrame("AllocateFrameAtIndex: frame past direct map, cannot zero");
-    auto* virt = static_cast<u8*>(PhysToVirt(phys));
-    for (u64 b = 0; b < kPageSize; ++b)
-        virt[b] = 0;
+    if (node < acpi::srat::kMaxNumaNodes)
+    {
+        g_node_hint[node] = frame + 1;
+    }
     return phys;
+}
+
+// Wipe a frame that was just taken, so no caller ever sees what the previous
+// owner (a task struct, a heap chunk, another process's page) left in it, nor
+// the free poison. Runs after g_frame_lock is dropped: the frame is already
+// marked used and nobody else knows its address, so the 4 KiB fill does not
+// have to keep every other CPU, and this CPU's interrupts, waiting.
+void ZeroFrame(PhysAddr phys)
+{
+    memset(PhysToVirt(phys), 0, kPageSize);
 }
 
 } // namespace
@@ -1321,44 +1405,47 @@ static core::Result<PhysAddr> AllocateFrameInRangeUnaccounted(PhysAddr max_phys)
         KLOG_ONCE_WARN("mm/frame", "AllocateFrameInRange: no free frame in range");
         return core::Err{core::ErrorCode::OutOfMemory};
     }
-    return AllocateFrameAtIndex(frame);
+    return TakeFrame(frame, acpi::srat::kNoNode);
 }
 
 namespace
 {
 
-// Finalise a successful frame pick — common tail shared by the
-// global linear scan and the NUMA-biased path. Performs the kernel-
-// PT registry guard, marks the bitmap, advances hints, zeros the
-// page, and returns its physical address. `node` is the dense
-// NUMA index when the frame came out of a NUMA-biased path
-// (so g_node_hint[node] gets its round-robin update), or
-// `acpi::srat::kNoNode` for the global path (only g_next_hint
-// advances).
-PhysAddr ProcessAndReturnFrame(u64 frame, u8 node)
+// Consume one step of an armed OOM injection. True when this allocation is the
+// one that has to fail.
+bool OomInjectionFires()
 {
-    const PhysAddr phys = frame << kPageSizeLog2;
-    if (FrameAllocatorIsRegisteredKernelPt(phys))
+    if (!OomInjectionAppliesHere())
     {
-        core::PanicWithValue("mm/frame_allocator",
-                             "AllocateFrame returning a registered kernel-PT frame (stale free upstream)", phys);
+        return false;
     }
-    BitmapMarkUsed(frame);
-    g_next_hint = frame + 1;
-    if (node != acpi::srat::kNoNode && node < acpi::srat::kMaxNumaNodes)
+    if (g_fail_after == 1)
     {
-        g_node_hint[node] = frame + 1;
+        g_fail_after = 0;
+        g_fail_after_task = nullptr;
+        return true;
     }
-    if (phys >= kDirectMapBytes)
+    --g_fail_after;
+    return false;
+}
+
+// Take a frame from `node` if it has a range with room, else from anywhere. A
+// remote frame beats a failed allocation. kNullFrame when nothing is free.
+PhysAddr TakeFrameNear(u8 node)
+{
+    u64 lo = 0;
+    u64 hi = 0;
+    u64 hint = 0;
+    if (NumaNodeRange(node, &lo, &hi, &hint))
     {
-        PanicFrame("AllocateFrame: frame past direct map, cannot zero");
+        const u64 local = BitmapFindFreeInRange(lo, hi, hint);
+        if (local < g_bitmap_frames)
+        {
+            return TakeFrame(local, node);
+        }
     }
-    auto* virt = static_cast<u8*>(PhysToVirt(phys));
-    for (u64 b = 0; b < kPageSize; ++b)
-    {
-        virt[b] = 0;
-    }
-    return phys;
+    const u64 frame = BitmapFindFreeBelow(g_alloc_ceiling_frames);
+    return (frame < g_bitmap_frames) ? TakeFrame(frame, acpi::srat::kNoNode) : kNullFrame;
 }
 
 } // namespace
@@ -1366,42 +1453,13 @@ PhysAddr ProcessAndReturnFrame(u64 frame, u8 node)
 static core::Result<PhysAddr> AllocateFrameNodeUnaccounted(u8 node)
 {
     // Caller (the public wrapper below, or AllocateFrameUnaccounted) holds g_frame_lock.
-    if (OomInjectionAppliesHere())
+    if (OomInjectionFires())
     {
-        if (g_fail_after == 1)
-        {
-            g_fail_after = 0;
-            g_fail_after_task = nullptr;
-            return core::Err{core::ErrorCode::OutOfMemory};
-        }
-        --g_fail_after;
+        return core::Err{core::ErrorCode::OutOfMemory};
     }
-    u64 lo = 0;
-    u64 hi = 0;
-    u64 hint = 0;
-    if (NumaNodeRange(node, &lo, &hi, &hint))
+    if (const PhysAddr phys = TakeFrameNear(node); phys != kNullFrame)
     {
-        const u64 frame = BitmapFindFreeInRange(lo, hi, hint);
-        if (frame < g_bitmap_frames)
-        {
-            return ProcessAndReturnFrame(frame, node);
-        }
-        // Local node exhausted — fall through to the global path.
-        // Same-node OOM is rare on a healthy NUMA box; when it
-        // happens we'd rather have a remote frame than fail the
-        // allocation.
-    }
-    // Global linear scan (UMA fallback). Identical semantics to the
-    // pre-NUMA AllocateFrame loop.
-    for (u64 i = 0; i < g_alloc_ceiling_frames; ++i)
-    {
-        u64 frame = g_next_hint + i;
-        if (frame >= g_alloc_ceiling_frames)
-            frame -= g_alloc_ceiling_frames;
-        if (!BitmapIsUsed(frame))
-        {
-            return ProcessAndReturnFrame(frame, /*node=*/acpi::srat::kNoNode);
-        }
+        return phys;
     }
     KLOG_ONCE_WARN("mm/frame", "out of physical frames (AllocateFrameNode)");
     KLOG_CRITICAL_A(::duetos::core::LogArea::Memory, "mm/frame", "AllocateFrameNode: physical OOM");
@@ -1434,131 +1492,27 @@ static core::Result<PhysAddr> AllocateFrameUnaccounted()
     // drives the failing leg the slow path is meant to exercise.
     if (!OomInjectionAppliesHere())
     {
-        PhysAddr from_pool = kNullFrame;
+        const u32 cpu = cpu::CurrentCpuIdOrBsp();
+        if (cpu < acpi::kMaxCpus)
         {
-            FramePoolIrqOff guard;
-            const u32 cpu = cpu::CurrentCpuIdOrBsp();
-            if (cpu < acpi::kMaxCpus)
+            FramePool& p = g_frame_pools[cpu];
+            if (p.count > 0)
             {
-                FramePool& p = g_frame_pools[cpu];
-                if (p.count > 0)
-                {
-                    from_pool = p.frames[--p.count];
-                    ++g_pool_alloc_hits;
-                }
+                // Already bitmap=USED: FreeFrame's pool push keeps the bit set.
+                ++g_pool_alloc_hits;
+                return p.frames[--p.count];
             }
-        }
-        if (from_pool != kNullFrame)
-        {
-            // Frame is bitmap=USED already (it came from FreeFrame's
-            // pool push, which keeps the bitmap bit set). Zero before
-            // returning to satisfy the same info-leak invariant as
-            // the slow path: any prior content (including the 0xDE
-            // poison stamped on free) is wiped before a new caller
-            // can read it.
-            if (from_pool >= kDirectMapBytes)
-            {
-                PanicFrame("AllocateFrame: pool frame past direct map, cannot zero");
-            }
-            auto* virt = static_cast<u8*>(PhysToVirt(from_pool));
-            for (u64 b = 0; b < kPageSize; ++b)
-            {
-                virt[b] = 0;
-            }
-            return from_pool;
         }
     }
-
-    // Hot path with NUMA bias. When SRAT memory-affinity records
-    // were registered, route through `AllocateFrameNode` with the
-    // current CPU's local node (for free on UMA — kNoNode falls
-    // straight through to the global scan). The OOM-injection
-    // counter is consumed inside `AllocateFrameNode` so the
-    // per-test scaffolding still drives the same OOM ladder.
-    if (g_numa_node_count > 0)
+    if (OomInjectionFires())
     {
-        return AllocateFrameNodeUnaccounted(CurrentCpuNumaNode());
+        return core::Err{core::ErrorCode::OutOfMemory};
     }
-
-    // UMA / pre-NUMA path — identical behaviour to the original
-    // hot loop. Kept verbatim so SRAT-less boots see no regression.
-    if (OomInjectionAppliesHere())
+    // Prefer this CPU's NUMA node when SRAT gave us memory ranges.
+    const u8 node = (g_numa_node_count > 0) ? CurrentCpuNumaNode() : acpi::srat::kNoNode;
+    if (const PhysAddr phys = TakeFrameNear(node); phys != kNullFrame)
     {
-        if (g_fail_after == 1)
-        {
-            g_fail_after = 0;
-            g_fail_after_task = nullptr;
-            return core::Err{core::ErrorCode::OutOfMemory};
-        }
-        --g_fail_after;
-    }
-    for (u64 i = 0; i < g_alloc_ceiling_frames; ++i)
-    {
-        const u64 frame = g_next_hint + i;
-        if (frame >= g_alloc_ceiling_frames)
-        {
-            // Wrap the hint and try from 0.
-            g_next_hint = 0;
-            return AllocateFrameUnaccounted();
-        }
-
-        if (!BitmapIsUsed(frame))
-        {
-            const PhysAddr phys = frame << kPageSizeLog2;
-            // Symmetric check to FreeFrame's PT-registry guard:
-            // if AllocateFrame is about to return a frame that's
-            // currently registered as a live kernel page table,
-            // SOMEONE freed it earlier without unregistering. Panic
-            // with the offending physical address so the bad caller
-            // surfaces in the boot log instead of the kernel
-            // silently triple-faulting later when the new owner
-            // overwrites the PT.
-            if (FrameAllocatorIsRegisteredKernelPt(phys))
-            {
-                core::PanicWithValue("mm/frame_allocator",
-                                     "AllocateFrame returning a registered kernel-PT frame (stale free upstream)",
-                                     phys);
-            }
-            BitmapMarkUsed(frame);
-            g_next_hint = frame + 1;
-            // Zero the frame before handing it out. Prevents any
-            // stale content (a reaper'd task struct, freed kheap
-            // chunk, previous user process's page) from leaking
-            // into the new owner. Hardens against info-leak
-            // primitives in future user-visible allocation paths
-            // (SYS_MMAP etc.): a malicious process that allocates
-            // a fresh page and reads it sees only zeros.
-            //
-            // Only frames inside the 1 GiB direct map are
-            // reachable for zeroing today. A frame above the
-            // direct-map window has no virtual alias we can
-            // safely touch without spilling the allocator into
-            // MapMmio during bring-up. Until a dynamic-direct-map
-            // or MapMmio-based zeroing helper lands, halt loud
-            // rather than quietly hand out un-zeroed memory —
-            // that would be an info-leak primitive as soon as a
-            // user-visible allocator (SYS_MMAP, page-cache) gets
-            // a consumer with >1 GiB of RAM. Bitmap initialisation
-            // already reserves memory past the direct-map window
-            // as used, so this branch should be unreachable today;
-            // the panic is defence-in-depth against a future
-            // caller accidentally freeing or coloring a high
-            // frame back into the pool.
-            //
-            // Cost: 4 KiB memset per allocation. Boot does hundreds
-            // of these (~ms total). If this ever shows up in a
-            // profile, a GFP_ZERO / GFP_NOZERO split is the fix.
-            if (phys >= kDirectMapBytes)
-            {
-                PanicFrame("AllocateFrame: frame past direct map, cannot zero");
-            }
-            auto* virt = static_cast<u8*>(PhysToVirt(phys));
-            for (u64 b = 0; b < kPageSize; ++b)
-            {
-                virt[b] = 0;
-            }
-            return phys;
-        }
+        return phys;
     }
     // Physical memory exhausted. Warn once per boot — repeat spam
     // during a sustained OOM storm helps nobody. Callers get the
@@ -1572,144 +1526,154 @@ static core::Result<PhysAddr> AllocateFrameUnaccounted()
     return core::Err{core::ErrorCode::OutOfMemory};
 }
 
-static void FreeFrameUnaccounted(PhysAddr frame)
+namespace
 {
-    // Caller (the public wrapper below) holds g_frame_lock.
-    if (frame == kNullFrame)
+
+// Panic if any frame of the run is already free, in the bitmap or parked in a
+// CPU's pool, or is being freed right now by someone whose poison fill is still
+// running. Marking such a frame free again would hand it to two owners. All
+// pools are searched, not just this CPU's: the frame may have been freed on
+// another CPU. Frames past the bitmap read as used and are not checked.
+// Caller holds g_frame_lock.
+void CheckRunNotFree(u64 first, u64 count)
+{
+    if (g_freeing_run_count != 0)
     {
-        return; // Freeing a null pointer is a no-op, matches convention.
+        for (const FreeingRun& r : g_freeing_runs)
+        {
+            if (first < r.first + r.count && r.first < first + count)
+            {
+                core::PanicWithValue("mm/frame_allocator",
+                                     "FreeFrame on frame another free is releasing (double-free?)",
+                                     r.first << kPageSizeLog2);
+            }
+        }
     }
-    // A non-page-aligned frame address means the caller computed it
-    // wrong — masking the low bits would silently free an unrelated
-    // adjacent frame. Halt loudly so the corruption stops here.
-    if ((frame & (kPageSize - 1)) != 0)
+    for (const FramePool& p : g_frame_pools)
     {
-        core::PanicWithValue("mm/frame_allocator", "FreeFrame called with non-page-aligned address", frame);
+        for (u32 j = 0; j < p.count; ++j)
+        {
+            if ((p.frames[j] >> kPageSizeLog2) - first < count)
+            {
+                core::PanicWithValue("mm/frame_allocator", "FreeFrame on frame already in per-CPU pool (double-free?)",
+                                     p.frames[j]);
+            }
+        }
     }
-    // Guard against any caller freeing a frame that backs the kernel
-    // image (.text / .rodata / .data / .bss / boot tables). Those
-    // frames are reserved at FrameAllocatorInit and never legitimately
-    // handed out, so a FreeFrame call inside that range is always a
-    // caller bug.
-    const u64 kimg_start = reinterpret_cast<u64>(_kernel_start_phys);
-    const u64 kimg_end = g_linked_override_end_phys > reinterpret_cast<u64>(_kernel_end_phys)
-                             ? g_linked_override_end_phys
-                             : reinterpret_cast<u64>(_kernel_end_phys);
-    if (frame >= kimg_start && frame < kimg_end)
+    for (u64 index = first; index < first + count; ++index)
+    {
+        if (!BitmapIsUsed(index))
+        {
+            core::PanicWithValue("mm/frame_allocator", "FreeFrame on already-free frame (double-free?)",
+                                 index << kPageSizeLog2);
+        }
+    }
+}
+
+// Panic if the run touches memory that is reserved for the whole boot: the
+// kernel image, the UEFI loader's tables, or a live kernel page table. Such a
+// free is always a caller bug, and would end in a silent triple fault.
+// Caller holds g_frame_lock.
+void CheckRunNotReserved(PhysAddr base, u64 count)
+{
+    const PhysAddr end = base + (count << kPageSizeLog2);
+    const auto overlaps = [base, end](PhysAddr lo, PhysAddr hi) { return hi > lo && base < hi && end > lo; };
+    const PhysAddr linked_end = reinterpret_cast<u64>(_kernel_end_phys);
+    const PhysAddr image_end = (g_linked_override_end_phys > linked_end) ? g_linked_override_end_phys : linked_end;
+    if (overlaps(reinterpret_cast<u64>(_kernel_start_phys), image_end))
     {
         core::PanicWithValue("mm/frame_allocator", "FreeFrame attempts to free a kernel-image frame (bug in caller)",
-                             frame);
+                             base);
     }
-    if (g_slid_kernel_end_phys > g_slid_kernel_start_phys && frame >= g_slid_kernel_start_phys &&
-        frame < g_slid_kernel_end_phys)
+    if (overlaps(g_slid_kernel_start_phys, g_slid_kernel_end_phys))
     {
         core::PanicWithValue("mm/frame_allocator",
-                             "FreeFrame attempts to free a slid kernel-image frame (bug in caller)", frame);
+                             "FreeFrame attempts to free a slid kernel-image frame (bug in caller)", base);
     }
-    if (g_slid_blob_end_phys > g_slid_blob_start_phys && frame >= g_slid_blob_start_phys &&
-        frame < g_slid_blob_end_phys)
+    if (overlaps(g_slid_blob_start_phys, g_slid_blob_end_phys))
     {
         core::PanicWithValue("mm/frame_allocator",
-                             "FreeFrame attempts to free a slid kernel-blob frame (bug in caller)", frame);
+                             "FreeFrame attempts to free a slid kernel-blob frame (bug in caller)", base);
     }
-    if (g_uefi_reserved_end_phys > g_uefi_reserved_start_phys && frame >= g_uefi_reserved_start_phys &&
-        frame < g_uefi_reserved_end_phys)
+    if (overlaps(g_uefi_reserved_start_phys, g_uefi_reserved_end_phys))
     {
         core::PanicWithValue("mm/frame_allocator",
-                             "FreeFrame attempts to free a UEFI reserved boot/page-table frame (bug in caller)", frame);
+                             "FreeFrame attempts to free a UEFI reserved boot/page-table frame (bug in caller)", base);
     }
-    // Guard against freeing a frame that's currently in use as a
-    // kernel page table. SplitPsPage allocates new PT frames during
-    // ProtectKernelImage; any FreeFrame on one of those is a bug
-    // that would corrupt kernel-half page tables and triple-fault.
-    if (FrameAllocatorIsRegisteredKernelPt(frame))
+    if (AnyKernelPtInRun(base, end))
     {
         core::PanicWithValue("mm/frame_allocator",
-                             "FreeFrame attempts to free a kernel page-table frame (bug in caller)", frame);
+                             "FreeFrame attempts to free a kernel page-table frame (bug in caller)", base);
     }
+}
+
+// Note a checked run as being freed. Returns nullptr if every slot is taken.
+// Caller holds g_frame_lock.
+FreeingRun* ClaimRunForFree(u64 first, u64 count)
+{
+    if (g_freeing_run_count == kFreeingRunSlots)
+    {
+        return nullptr;
+    }
+    for (FreeingRun& r : g_freeing_runs)
+    {
+        if (r.count == 0)
+        {
+            r = FreeingRun{first, count};
+            ++g_freeing_run_count;
+            return &r;
+        }
+    }
+    return nullptr;
+}
+
+// Stamp the freed-page poison over a run that has passed the checks, so that a
+// use-after-free reader sees 0xDE instead of plausible stale data.
+void PoisonRun(PhysAddr base, u64 count)
+{
+    const bool bad_ram = PoisonedFrameCount() != 0;
+    for (u64 i = 0; i < count; ++i)
+    {
+        const PhysAddr phys = base + (i << kPageSizeLog2);
+        // A frame the machine-check path tagged as failing stays out of the
+        // pool (see the *Unaccounted bodies). Do not write to it either: that
+        // could fault, or damage its neighbours through a shared ECC line.
+        if (bad_ram && IsFramePoisoned(phys))
+        {
+            KLOG_WARN_V("mm/frame_allocator", "FreeFrame dropping poisoned frame (kept out of pool) phys", phys);
+            continue;
+        }
+        PoisonFreedPage(PhysToVirt(phys), kPageSize);
+    }
+}
+
+} // namespace
+
+// Gives a frame back. Caller (GiveBackRun) holds g_frame_lock; the frame has
+// been checked and poisoned.
+static void FreeFrameUnaccounted(PhysAddr frame)
+{
     const u64 index = frame >> kPageSizeLog2;
-    // Documentation-of-invariant: by this point we've already checked
-    // alignment, so `index` is the unique frame number for this
-    // physical address. The bit we touch in the bitmap below is a
-    // function of `index`, not `frame` directly; the assert pins the
-    // expectation that the conversion is well-formed.
-    DEBUG_ASSERT(frame == (index << kPageSizeLog2), "mm/frame_allocator", "frame⇄index round-trip mismatch");
-
-    // Double-free detection (Class A in runtime-recovery-strategy.md).
-    // Silently marking an already-free frame "free" would let the bit
-    // stay set for a real allocation that happened after the first
-    // free, corrupting the bitmap's view of reality. Halt loudly so
-    // the guilty caller is visible in the panic banner rather than
-    // manifesting later as a surprise double-allocation.
-    //
-    // Out-of-range indices already return "used" from BitmapIsUsed
-    // by default, so they bypass this check — reserved memory past
-    // the bitmap coverage is never actually freed.
-    if (index < g_bitmap_frames && !BitmapIsUsed(index))
-    {
-        core::PanicWithValue("mm/frame_allocator", "FreeFrame on already-free frame (double-free?)", frame);
-    }
-
-    // Hardware-poison guard (mm/poison.h::IsFramePoisoned). A frame
-    // that was tagged by the SRAR machine-check path (or a future
-    // PFA / CMCI predictive-failure escalation) must NOT re-enter
-    // the free pool — leaving the bitmap bit set as USED is
-    // equivalent to never-allocating-from-it. The frame is leaked
-    // for the remainder of the boot; persistence across reboots is
-    // the rmap+/system/badmem-list follow-on documented in the
-    // hwpoison research notes. Log per poisoned-free so the
-    // operator can correlate boot-log entries with a known bad
-    // DIMM cell. Critical: take this branch BEFORE the
-    // PoisonFreedPage(0xDE) stamp below — writing 4 KiB into a
-    // known-bad frame could fault (or worse, scribble adjacent
-    // memory via a shared ECC line).
     if (IsFramePoisoned(frame))
     {
-        KLOG_WARN_V("mm/frame_allocator", "FreeFrame dropping poisoned frame (kept out of pool) phys", frame);
-        return;
+        return; // failing RAM: stays "used" for the rest of the boot
     }
-
-    // Freed-page poison (plan C2). Stamp 0xDE across the whole 4 KiB
-    // page just before returning it to the bitmap. A use-after-free
-    // reader sees an obviously stale pattern instead of plausible
-    // stale data; the next AllocateFrame caller is expected to
-    // initialise the page before reading. Cheap (one 4 KiB store
-    // per free), unconditional. The page is reachable through the
-    // higher-half direct map.
-    PoisonFreedPage(PhysToVirt(frame), kPageSize);
 
     // ---- Per-CPU warm pool fast path ------------------------------
     // Park the freed frame on the running CPU's pool instead of
     // marking the bitmap bit clear. The bitmap bit stays set so a
     // peer CPU's slow-path scan can never hand the same frame out
     // twice. AllocateFrame's matching fast path will pop it back
-    // (after re-zeroing) without a bitmap walk.
+    // without a bitmap walk.
+    const u32 cpu = cpu::CurrentCpuIdOrBsp();
+    if (cpu < acpi::kMaxCpus)
     {
-        FramePoolIrqOff guard;
-        const u32 cpu = cpu::CurrentCpuIdOrBsp();
-        if (cpu < acpi::kMaxCpus)
+        FramePool& p = g_frame_pools[cpu];
+        if (p.count < kFramePoolDepth)
         {
-            FramePool& p = g_frame_pools[cpu];
-            // The bitmap-based double-free panic above cannot see a
-            // frame already parked in this pool (pool entries keep
-            // the bitmap bit set by design). Scan the pool so a
-            // double-free of a still-pooled frame halts loudly here
-            // instead of being pushed twice and later handed to two
-            // distinct owners.
-            for (u32 j = 0; j < p.count; ++j)
-            {
-                if (p.frames[j] == frame)
-                {
-                    core::PanicWithValue("mm/frame_allocator",
-                                         "FreeFrame on frame already in per-CPU pool (double-free?)", frame);
-                }
-            }
-            if (p.count < kFramePoolDepth)
-            {
-                p.frames[p.count++] = frame;
-                ++g_pool_free_hits;
-                return;
-            }
+            p.frames[p.count++] = frame;
+            ++g_pool_free_hits;
+            return;
         }
     }
 
@@ -1767,15 +1731,9 @@ static core::Result<PhysAddr> AllocateContiguousFramesUnaccounted(u64 count)
     FrameAllocatorDrainPools();
     // Test-only OOM injection mirrors the AllocateFrame path so multi-
     // frame allocations also exercise the failing leg.
-    if (OomInjectionAppliesHere())
+    if (OomInjectionFires())
     {
-        if (g_fail_after == 1)
-        {
-            g_fail_after = 0;
-            g_fail_after_task = nullptr;
-            return core::Err{core::ErrorCode::OutOfMemory};
-        }
-        --g_fail_after;
+        return core::Err{core::ErrorCode::OutOfMemory};
     }
 
     // Linear scan for a run of `count` consecutive free frames. v0: O(n).
@@ -1806,7 +1764,6 @@ static core::Result<PhysAddr> AllocateContiguousFramesUnaccounted(u64 count)
             return run_start << kPageSizeLog2;
         }
     }
-    KLOG_WARN_V("mm/frame", "no contiguous run available; requested frames", count);
     return core::Err{core::ErrorCode::OutOfMemory};
 }
 
@@ -1863,30 +1820,17 @@ static core::Result<PhysAddr> AllocateContiguousFramesInRangeUnaccounted(u64 cou
     return core::Err{core::ErrorCode::OutOfMemory};
 }
 
+// Same contract as FreeFrameUnaccounted, for a run.
 static void FreeContiguousFramesUnaccounted(PhysAddr base, u64 count)
 {
-    // Caller (the public wrapper below) holds g_frame_lock.
-    if (base == kNullFrame || count == 0)
-    {
-        return;
-    }
     const u64 first = base >> kPageSizeLog2;
-    for (u64 i = 0; i < count; ++i)
+    const bool bad_ram = PoisonedFrameCount() != 0;
+    for (u64 index = first; index < first + count; ++index)
     {
-        const u64 idx = first + i;
-        if (idx < g_bitmap_frames && !BitmapIsUsed(idx))
+        if (!bad_ram || !IsFramePoisoned(index << kPageSizeLog2))
         {
-            // Same double-free logic as FreeFrame. A run is treated
-            // as "in use" iff every frame in it is in use; freeing a
-            // run where any frame is already free means someone else
-            // released part of it already — bitmap state is no longer
-            // consistent with what the caller thought it owned.
-            core::PanicWithValue("mm/frame_allocator", "FreeContiguousFrames: frame already free in run",
-                                 idx << kPageSizeLog2);
+            BitmapMarkFree(index);
         }
-        // Freed-page poison (plan C2) — see FreeFrame for rationale.
-        PoisonFreedPage(PhysToVirt(idx << kPageSizeLog2), kPageSize);
-        BitmapMarkFree(idx);
     }
     if (first < g_next_hint)
     {
@@ -1905,58 +1849,147 @@ static void FreeContiguousFramesUnaccounted(PhysAddr base, u64 count)
 // holds it, such as the NUMA self-test, nests) and keeps it across both
 // the body and AccountFrames, so the g_free_count change and the charge
 // are one critical section. See g_acct_task for why that matters. This
-// is the only lock acquire on the path; the bodies no longer take it.
+// is the only lock acquire on the allocation path.
+//
+// The 4 KiB fills run outside that critical section. A single frame is zeroed
+// after it; AllocateContiguousFrames does not zero runs, only the count == 1
+// case that is really an AllocateFrame. A free poisons before it; both frees
+// share FreeRun, which holds the lock a first time to check and claim the run.
 
 core::Result<PhysAddr> AllocateFrameInRange(PhysAddr max_phys)
 {
-    sync::SpinLockRecursiveGuard g_lock(g_frame_lock);
-    auto r = AllocateFrameInRangeUnaccounted(max_phys);
+    core::Result<PhysAddr> r = core::Err{core::ErrorCode::OutOfMemory};
+    {
+        sync::SpinLockRecursiveGuard g_lock(g_frame_lock);
+        r = AllocateFrameInRangeUnaccounted(max_phys);
+        if (r)
+        {
+            AccountFrames(1, /*allocated=*/true);
+        }
+    }
     if (r)
     {
-        AccountFrames(1, /*allocated=*/true);
+        ZeroFrame(r.value());
     }
     return r;
 }
 
 core::Result<PhysAddr> AllocateFrameNode(u8 node)
 {
-    sync::SpinLockRecursiveGuard g_lock(g_frame_lock);
-    auto r = AllocateFrameNodeUnaccounted(node);
+    core::Result<PhysAddr> r = core::Err{core::ErrorCode::OutOfMemory};
+    {
+        sync::SpinLockRecursiveGuard g_lock(g_frame_lock);
+        r = AllocateFrameNodeUnaccounted(node);
+        if (r)
+        {
+            AccountFrames(1, /*allocated=*/true);
+        }
+    }
     if (r)
     {
-        AccountFrames(1, /*allocated=*/true);
+        ZeroFrame(r.value());
     }
     return r;
 }
 
 core::Result<PhysAddr> AllocateFrame()
 {
-    sync::SpinLockRecursiveGuard g_lock(g_frame_lock);
-    auto r = AllocateFrameUnaccounted();
+    core::Result<PhysAddr> r = core::Err{core::ErrorCode::OutOfMemory};
+    {
+        sync::SpinLockRecursiveGuard g_lock(g_frame_lock);
+        r = AllocateFrameUnaccounted();
+        if (r)
+        {
+            AccountFrames(1, /*allocated=*/true);
+        }
+    }
     if (r)
     {
-        AccountFrames(1, /*allocated=*/true);
+        ZeroFrame(r.value());
     }
     return r;
 }
 
+// Give a checked and poisoned run back and charge it. Caller holds g_frame_lock.
+static void GiveBackRun(PhysAddr base, u64 count, bool single)
+{
+    if (single)
+    {
+        FreeFrameUnaccounted(base);
+    }
+    else
+    {
+        FreeContiguousFramesUnaccounted(base, count);
+    }
+    AccountFrames(count, /*allocated=*/false);
+}
+
+// Body of both frees. The run is checked before a byte is written, so a bad
+// free cannot damage someone else's page. It is then claimed, which makes any
+// other free of it panic while the lock is dropped for the poison fill; the
+// claim ends in the critical section that gives the run back.
+static void FreeRun(PhysAddr base, u64 count, bool single)
+{
+    // Masking the low bits would silently free an unrelated frame.
+    if ((base & (kPageSize - 1)) != 0)
+    {
+        core::PanicWithValue("mm/frame_allocator", "FreeFrame called with non-page-aligned address", base);
+    }
+    const u64 first = base >> kPageSizeLog2;
+    FreeingRun* claim = nullptr;
+    {
+        sync::SpinLockRecursiveGuard g_lock(g_frame_lock);
+        CheckRunNotReserved(base, count);
+        CheckRunNotFree(first, count);
+        claim = ClaimRunForFree(first, count);
+        if (claim == nullptr)
+        {
+            // Too many frees in progress to note this one: do it in one go.
+            PoisonRun(base, count);
+            GiveBackRun(base, count, single);
+            return;
+        }
+    }
+    PoisonRun(base, count);
+    sync::SpinLockRecursiveGuard g_lock(g_frame_lock);
+    *claim = FreeingRun{};
+    --g_freeing_run_count;
+    GiveBackRun(base, count, single);
+}
+
 void FreeFrame(PhysAddr frame)
 {
-    sync::SpinLockRecursiveGuard g_lock(g_frame_lock);
-    FreeFrameUnaccounted(frame);
-    if (frame != kNullFrame)
+    if (frame == kNullFrame)
     {
-        AccountFrames(1, /*allocated=*/false);
+        return; // Freeing a null pointer is a no-op, matches convention.
     }
+    FreeRun(frame, 1, /*single=*/true);
+}
+
+core::Result<PhysAddr> TryAllocateContiguousFrames(u64 count)
+{
+    core::Result<PhysAddr> r = core::Err{core::ErrorCode::OutOfMemory};
+    {
+        sync::SpinLockRecursiveGuard g_lock(g_frame_lock);
+        r = AllocateContiguousFramesUnaccounted(count);
+        if (r)
+        {
+            AccountFrames(count, /*allocated=*/true);
+        }
+    }
+    if (r && count == 1)
+    {
+        ZeroFrame(r.value());
+    }
+    return r;
 }
 
 core::Result<PhysAddr> AllocateContiguousFrames(u64 count)
 {
-    sync::SpinLockRecursiveGuard g_lock(g_frame_lock);
-    auto r = AllocateContiguousFramesUnaccounted(count);
-    if (r)
+    const core::Result<PhysAddr> r = TryAllocateContiguousFrames(count);
+    if (!r && count > 1) // a single frame that cannot be had is reported by AllocateFrame's body
     {
-        AccountFrames(count, /*allocated=*/true);
+        KLOG_WARN_V("mm/frame", "no contiguous run available; requested frames", count);
     }
     return r;
 }
@@ -1974,12 +2007,11 @@ core::Result<PhysAddr> AllocateContiguousFramesInRange(u64 count, PhysAddr max_p
 
 void FreeContiguousFrames(PhysAddr base, u64 count)
 {
-    sync::SpinLockRecursiveGuard g_lock(g_frame_lock);
-    FreeContiguousFramesUnaccounted(base, count);
-    if (base != kNullFrame && count != 0)
+    if (base == kNullFrame || count == 0)
     {
-        AccountFrames(count, /*allocated=*/false);
+        return;
     }
+    FreeRun(base, count, /*single=*/false);
 }
 
 bool FrameAllocatorTaskAccountingBegin()
@@ -2033,6 +2065,11 @@ u64 TotalFrames()
     return g_total_frames;
 }
 
+u64 InstalledFrames()
+{
+    return g_installed_frames;
+}
+
 u64 FreeFramesCount()
 {
     return g_free_count;
@@ -2048,8 +2085,8 @@ u64 KernelImageFrames()
     return g_kernel_image_frames;
 }
 
-// Counts free bitmap bits strictly below `max_phys` against `g_bitmap_frames`;
-// intentionally does not clamp to `g_alloc_ceiling_frames`.
+// Counts free bitmap bits strictly below `max_phys`. Frames above
+// `g_alloc_ceiling_frames` are never marked free, so none are counted.
 u64 FreeFramesInRange(PhysAddr max_phys)
 {
     sync::SpinLockRecursiveGuard g_lock(g_frame_lock);
@@ -2260,27 +2297,6 @@ void FrameAllocatorSelfTest()
     SerialWrite("[mm] frame allocator self-test OK\n");
 }
 
-// ----------------------------------------------------------------------
-// Kernel page-table frame registry
-// ----------------------------------------------------------------------
-// SplitPsPage allocates new 4 KiB PT frames during ProtectKernelImage
-// and never frees them — they're live for the kernel's lifetime. A
-// stale-pointer FreeFrame on one of those frames would zero / poison
-// the PT, un-mapping every 4 KiB page it covers. The kernel-image
-// guard above catches frees inside [_kernel_start_phys,
-// _kernel_end_phys), but kernel PT frames live OUTSIDE that range
-// (allocated by AllocateFrame post-init). Track them explicitly so
-// FreeFrame can panic on any attempt to free one.
-//
-// 256 slots × 8 bytes = 2 KiB. A typical x86_64 kernel image with
-// W^X protection split across .text/.rodata/.data/.bss takes ~10-20
-// PTs (one per 2 MiB region the protection flags need to subdivide).
-// 256 leaves headroom for future kernel-half mappings (per-CPU areas,
-// MMIO arenas) without forcing a dynamic-grow path.
-constexpr u32 kMaxKernelPtFrames = 256;
-constinit PhysAddr g_kernel_pt_frames[kMaxKernelPtFrames] = {};
-constinit u32 g_kernel_pt_count = 0;
-
 void FrameAllocatorRegisterKernelPt(PhysAddr frame)
 {
     if (frame == kNullFrame)
@@ -2304,12 +2320,7 @@ bool FrameAllocatorIsRegisteredKernelPt(PhysAddr frame)
     if (frame == kNullFrame)
         return false;
     sync::SpinLockRecursiveGuard g_lock(g_frame_lock);
-    for (u32 i = 0; i < g_kernel_pt_count; ++i)
-    {
-        if (g_kernel_pt_frames[i] == frame)
-            return true;
-    }
-    return false;
+    return AnyKernelPtInRun(frame, frame + 1);
 }
 
 } // namespace duetos::mm

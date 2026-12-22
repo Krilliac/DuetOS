@@ -706,6 +706,12 @@ u64 TotalFrames()
     return hw::g_map.RamFrames();
 }
 
+u64 InstalledFrames()
+{
+    // The arm64 map reaches all RAM, so everything fitted is managed.
+    return hw::g_map.RamFrames();
+}
+
 u64 FreeFramesCount()
 {
     hw::IrqSpinGuard guard(hw::g_lock);

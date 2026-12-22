@@ -412,6 +412,9 @@ void LapicTimerStartOnCurrent();
 /// the `Userland` phase.
 void MarkInitComplete();
 
+/// True once bring-up, boot self-tests included, has finished. Any context.
+bool InitIsComplete();
+
 /// Configure the init-wedge watchdog escalation. 0 (default) =
 /// warn-only: the watchdog logs an `[init-wedge] WARN` line and
 /// fires the `boot.init_wedge` probe but the kernel keeps trying

@@ -419,6 +419,8 @@ bool ControlInActualForDevice(DeviceState* dev, u8 bmRequestType, u8 bRequest, u
     }
     if (dev == nullptr || dev->ctrlr_idx >= kMaxControllers)
         return false;
+    if (!XhciIsEnumerated(*dev)) // enumeration owns EP0 and the scratch page
+        return false;
     Runtime& rt = g_poll_rt[dev->ctrlr_idx];
     if (XhciCheckControllerGone(rt, "control-in"))
         return false;
@@ -468,6 +470,8 @@ bool ControlOutForDevice(DeviceState* dev, u8 bmRequestType, u8 bRequest, u16 wV
         return false;
     }
     if (dev == nullptr || dev->ctrlr_idx >= kMaxControllers)
+        return false;
+    if (!XhciIsEnumerated(*dev)) // enumeration owns EP0 and the scratch page
         return false;
     Runtime& rt = g_poll_rt[dev->ctrlr_idx];
     if (XhciCheckControllerGone(rt, "control-out"))
@@ -884,7 +888,7 @@ bool XhciDeviceHasMassStorage(u64 token, bool* already_configured, u8* out_slot_
 {
     DeviceOpScope pin(DeviceOpAcquireByToken(token));
     const DeviceState* dev = pin.Get();
-    if (dev == nullptr || !dev->msc_ready)
+    if (dev == nullptr || !XhciIsEnumerated(*dev) || !dev->msc_ready)
         return false;
     if (already_configured != nullptr)
         *already_configured = dev->config_set;
@@ -897,7 +901,7 @@ bool XhciSlotHasMassStorage(u8 slot_id, bool* already_configured)
 {
     DeviceOpScope pin(DeviceOpAcquireBySlot(slot_id));
     const DeviceState* dev = pin.Get();
-    if (dev == nullptr || !dev->msc_ready)
+    if (dev == nullptr || !XhciIsEnumerated(*dev) || !dev->msc_ready)
         return false;
     if (already_configured != nullptr)
         *already_configured = dev->config_set;

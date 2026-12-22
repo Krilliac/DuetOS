@@ -227,7 +227,7 @@ void CmdResmon()
     ConsoleWrite("% used  ");
     WriteU64Dec(s.heap_used_bytes);
     ConsoleWrite(" / ");
-    WriteU64Dec(s.heap_pool_bytes);
+    WriteU64Dec(s.heap_limit_bytes);
     ConsoleWrite("  (largest free run ");
     WriteU64Dec(s.heap_largest_run);
     ConsoleWriteln(")");

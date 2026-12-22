@@ -29,12 +29,24 @@
 #include "net/mdns_service.h"
 #include "net/name_resolver.h"
 #include "net/tls_socket.h"
+#include "security/auth.h"
 #include "shell/shell_resolver.h"
 #include "time/timekeeper.h"
 
 #include <algorithm>
 #include <cstdio>
 #include <string>
+
+// The login session as the resolver sees it: only the generation matters.
+duetos::u64 g_session_generation = 1;
+
+namespace duetos::core
+{
+AuthSessionSnapshot AuthCurrentSession()
+{
+    return AuthSessionSnapshot{true, AuthRole::User, AuthChannel::Local, g_session_generation};
+}
+} // namespace duetos::core
 
 namespace
 {
@@ -290,6 +302,46 @@ void TestPlainNameGoesToUdp53()
     const DnsResult r = NetDnsResultRead(g_receipt);
     EXPECT_TRUE(r.resolved);
     EXPECT_EQ(std::memcmp(r.ip.octets, ip, 4), 0);
+}
+
+// What plain DNS answered is reused, but not across a change of policy or of the login session.
+void TestCacheFollowsPolicyAndSession()
+{
+    const u8 ip[4] = {192, 0, 2, 8};
+    const auto packets = [&]
+    {
+        EXPECT_TRUE(Query("cached.example"));
+        const std::vector<Sent> sent = SentUdp();
+        if (!sent.empty())
+            WireUdp(kOurMac, kResolverIp, kOurIp, 53, sent[0].sport, AnswerFor(sent[0].payload, ip));
+        const DnsResult r = NetDnsResultRead(g_receipt);
+        EXPECT_TRUE(r.resolved);
+        EXPECT_EQ(std::memcmp(r.ip.octets, ip, 4), 0);
+        return sent.size();
+    };
+    EXPECT_EQ(packets(), 1u);
+    EXPECT_EQ(packets(), 0u);
+    res::PolicySetMdns(true);
+    EXPECT_EQ(packets(), 1u);
+    EXPECT_EQ(packets(), 0u);
+    res::PolicyClearDoh();
+    EXPECT_EQ(packets(), 1u);
+    res::PolicyClearDoq();
+    EXPECT_EQ(packets(), 1u);
+    EXPECT_EQ(packets(), 0u);
+    ++g_session_generation;
+    EXPECT_EQ(packets(), 1u);
+    EXPECT_EQ(packets(), 0u);
+    SetShellResolverHostHooks(IsAdmin, Capture, nullptr, &g_exit);
+    g_admin = false;
+    EXPECT_EQ(Resolver("cache"), 1);
+    EXPECT_EQ(Resolver("flush"), 1);
+    EXPECT_EQ(packets(), 0u);
+    g_admin = true;
+    EXPECT_EQ(Resolver("cache"), 0);
+    EXPECT_TRUE(Has("cached.example 192.0.2.8 ttl="));
+    EXPECT_EQ(Resolver("flush"), 0);
+    EXPECT_EQ(packets(), 1u);
 }
 
 void TestLocalGoesToMdnsOnly()
@@ -1059,6 +1111,7 @@ int main()
     res::ResolverInit();
     res::ResolverInit(); // idempotent
     TestPlainNameGoesToUdp53();
+    TestCacheFollowsPolicyAndSession();
     TestLocalGoesToMdnsOnly();
     TestMdnsOffLinkAnswerDropped();
     TestMdnsRoutingOffUsesDns();

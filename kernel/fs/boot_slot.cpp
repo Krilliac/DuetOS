@@ -734,29 +734,43 @@ const char* SlotKernelPath(Slot s)
 namespace
 {
 
-// GRUB 2.12 x86_64-efi heap headroom, the same text as boot/grub/grub.cfg (see
-// the comment there and tools/test/test-grub-heap-headroom-contract.py). The
-// multiboot2 `boot` path calls ExitBootServices (OVMF clears
-// SystemTable->BootServices) and only then allocates the relocator's scratch
-// arrays; with no free heap block left GRUB calls through the NULL pointer and
-// OVMF reports #UD at RIP ~0x2129 before the kernel banner. Building and
-// freeing a 1 MiB string after `multiboot2` leaves a free block big enough.
-// Every installed disk boots this generated file, so it must carry the fix.
+// The function every menuentry calls after `multiboot2`, the same text as
+// boot/grub/grub.cfg (see the comment there and
+// tools/test/test-grub-heap-headroom-contract.py). Two jobs:
+//
+// Video mode. GRUB's `multiboot2` command overwrites `gfxpayload` with the
+// kernel's Multiboot2 framebuffer request (1024x768x32, boot.S), so the
+// default mode list has to be assigned after it; this is the only place that
+// runs there. The list ends with GRUB's own value for that request
+// ("1024x768x32,1024x768,auto"): a PC-BIOS GRUB appends ";text" at `boot`, so
+// without the generic tail a VBE that has none of the 32-bpp modes would leave
+// the kernel without a framebuffer.
+//
+// GRUB 2.12 x86_64-efi heap headroom. The multiboot2 `boot` path calls
+// ExitBootServices (OVMF clears SystemTable->BootServices) and only then
+// allocates the relocator's scratch arrays; with no free heap block left GRUB
+// calls through the NULL pointer and OVMF reports #UD at RIP ~0x2129 before
+// the kernel banner. Building and freeing a 1 MiB string after `multiboot2`
+// leaves a free block big enough; it stays the last statement so that block is
+// still free at `boot`. Every installed disk boots this generated file, so it
+// must carry both.
 constexpr const char kGrubHeapHeadroomFn[] =
     "function duetos_heap_headroom {\n"
+    "    set gfxpayload=1280x800x32,1280x720x32,1024x768x32,1024x768,auto\n"
     "    set duetos_heap_pad=\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"; "
     "for duetos_heap_i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14; "
     "do set duetos_heap_pad=\"${duetos_heap_pad}${duetos_heap_pad}\"; done; "
     "unset duetos_heap_pad; unset duetos_heap_i\n"
     "}\n";
 
-// Video setup lines copied from boot/grub/grub.cfg (the contract test requires
-// every line to appear there): load every video driver, request the mode the
-// kernel's multiboot2 framebuffer tag asks for, and keep it across the
-// hand-off so the kernel gets a framebuffer (otherwise the desktop is blank).
+// Video setup, the same statements as boot/grub/grub.cfg: load every video
+// driver and name the mode list (it sizes GRUB's menu when a graphical
+// terminal is in use). The kernel's mode comes from kGrubHeapHeadroomFn; a
+// `set gfxpayload=` here would be overwritten by `multiboot2`.
+// tests/host/test_grub_video_mode.cpp runs this generator's output and the ISO
+// file through the same model of GRUB's statement order and compares them.
 constexpr const char kGrubVideoSetup[] = "insmod all_video\n"
-                                         "set gfxmode=1024x768x32\n"
-                                         "set gfxpayload=keep\n";
+                                         "set gfxmode=1280x800x32,1280x720x32,1024x768x32,1024x768,auto\n";
 
 // Every generated menuentry ends with this tail: reserve the heap headroom
 // after `multiboot2`, then boot. The contract test requires that no other

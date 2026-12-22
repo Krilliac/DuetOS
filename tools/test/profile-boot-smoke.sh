@@ -357,6 +357,26 @@ case "${PROFILE}" in
             "[pe32_seh] hw-pf-de PASS"
             "[pe32_seh] RESULT PASS"
             "[ring3-pe32-seh] PASS"
+            # C++ exceptions in a 32-bit program. Failure lines read
+            # "<case>: FAIL", so the PASS lines are named.
+            "[pe32_cxxeh] int-catch: PASS"
+            "[pe32_cxxeh] same-function: PASS"
+            "[pe32_cxxeh] class-ref-catch: PASS"
+            "[pe32_cxxeh] catch-all: PASS"
+            "[pe32_cxxeh] base-class: PASS"
+            "[pe32_cxxeh] virtual-base: PASS"
+            "[pe32_cxxeh] pointer-catch: PASS"
+            "[pe32_cxxeh] destructor-order: PASS"
+            "[pe32_cxxeh] rethrow: PASS"
+            "[pe32_cxxeh] throw-from-catch: PASS"
+            "[pe32_cxxeh] rethrow-inside-catch: PASS"
+            "[pe32_cxxeh] deep-unwind: PASS"
+            "[pe32_cxxeh] registers: PASS"
+            "[pe32_cxxeh] aligned-frame: PASS"
+            "[pe32_cxxeh] queries: PASS"
+            "[pe32_cxxeh] order omnab+BANMh5kK67H-8O"
+            "[pe32_cxxeh] RESULT PASS"
+            "[ring3-pe32-cxxeh] PASS"
             # PAGE_GUARD / PAGE_NOACCESS (T5-01, L09 C5). guard_smoke's
             # failure lines read "<case>: FAIL", which the forbidden
             # "] FAIL" pattern does not match, so the PASS lines are named.
@@ -694,6 +714,27 @@ if [[ " ${DUETOS_EXTRA_CMDLINE:-} " == *" kpti=on "* ]]; then
     fi
 fi
 forbidden+=("[kpti-selftest] FAIL")
+
+# The PE32 fixtures need i686-w64-mingw32-gcc. A kernel built without one
+# says "[pe-compat-smoke] not built: <label>" at boot, and only then is that
+# fixture's output skipped, out loud. CI installs the compiler and never skips,
+# so a CI kernel that lost a fixture fails on the missing lines.
+if [[ "${PROFILE}" == "ring3" && -z "${CI:-}" && -z "${GITHUB_ACTIONS:-}" ]]; then
+    kept=()
+    for sig in "${scenario[@]}"; do
+        case "${sig}" in
+            "[pe32] "*) fixture="ring3-pe32-smoke" ;;
+            "[pe32_seh] "* | "[ring3-pe32-seh] "*) fixture="ring3-pe32-seh" ;;
+            *) fixture="" ;;
+        esac
+        if [[ -n "${fixture}" ]] && grep -aqF -- "[pe-compat-smoke] not built: ${fixture}" "${SERIAL_LOG}"; then
+            echo "SKIP (fixture ${fixture} not built: no i686-w64-mingw32-gcc): ${sig}"
+            continue
+        fi
+        kept+=("${sig}")
+    done
+    scenario=("${kept[@]}")
+fi
 expected=("${common_expected[@]}" "${scenario[@]}")
 
 # Boot-banner sniff — selftest pass-marker signatures

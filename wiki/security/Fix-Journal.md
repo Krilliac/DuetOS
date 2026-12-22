@@ -2,7 +2,7 @@
 
 ## What it is
 
-A kernel-internal **observation-only** record of "this gap was hit at this site." When the running kernel reaches a `// STUB:` / `// GAP:` site, an unmapped Win32 thunk, an unknown syscall number, a soft-fault recovery, or a PE/ELF loader reject, the journal captures the event into a structured `FixRecord`. Records persist (in priority order) into:
+A kernel-internal **observation-only** record of "this gap was hit at this site." When the running kernel reaches an unmapped Win32 thunk, an unknown syscall number, a soft-fault recovery, or a PE loader reject, the journal captures the event into a structured `FixRecord`. Records persist (in priority order) into:
 
 1. **Tier 1** — in-RAM ring (`kernel/diag/fix_journal.cpp`, 1024 records × 128 B = 128 KiB)
 2. **Tier 2** — FAT32 file `/KERNEL.FIX` with cross-boot rotation (`kernel/diag/fix_journal_persist.cpp`, depth = 4)
@@ -50,12 +50,12 @@ doesn't carry it; this is the convention each producer uses):
 
 | Detector | Source pin format | Where it fires |
 |----------|-------------------|----------------|
-| `StubMarker` | `path:Function` | `FIX_NOTE_STUB(...)` macro (1 line below a `// STUB:` comment) |
-| `GapMarker` | `path:Function` | `FIX_NOTE_GAP(...)` macro (1 line below a `// GAP:` comment) |
+| `StubMarker` | `path:Function` | `FIX_NOTE_STUB(...)` macro. No call sites today; only the self-test records it |
+| `GapMarker` | `path:Function` | `FIX_NOTE_GAP(...)` macro. No call sites today; only the self-test records it |
 | `UnknownSyscall` | `syscall#<hex>` | `kernel/syscall/syscall.cpp` default arm, after `NativeGapFill` declines |
 | `UnmappedThunk` | `<dll>!<func>` | `kernel/loader/pe_loader.cpp` Win32 catch-all branch |
-| `SoftFaultRecov` | caller-supplied label | `RetryWithBackoff`, fault-react `RetryNow`/`RestartDomain`/`KillProcess`, kheap OOM, frame-allocator OOM, sandbox cap denial |
-| `LoaderReject` | `loader/pe:<status>` | PE rejected for `BadMachine`, `RelocsNonEmpty`, `TlsCallbacksUnsupported`, etc. |
+| `SoftFaultRecov` | caller-supplied label | fault-react `RetryNow`/`RestartDomain`/`KillProcess`, kheap OOM, frame-allocator OOM, sandbox cap denial. `RetryWithBackoff` would record here too, but it has no callers yet |
+| `LoaderReject` | `loader/pe:<status>` | PE rejected with a status such as `BadMachine` or `SectionOutOfBounds`. `ImportsPresent` and `TlsPresent` are not journalled |
 | `CapDenial` | `cap.<MissingCap>` | `kernel/security/cap_audit.cpp` `RingPushDenial` — mirrors the in-RAM 256-slot deny ring into the persistent journal. ctx_a = syscall number, ctx_b = proc id. Dedup keys on the missing cap kind so a wave of denies for one cap across many syscalls collapses to one row keyed by "this cap is chronically missing." |
 | `TrapCapture` | auto-pin `func+0xOFF` | `kernel/arch/x86_64/traps.cpp` panic-bound CPU-exception arm. Recorded from trap context via `FixJournalRecordFromTrap2` BEFORE the panic so the FAT32 / NVMe panic-write tier persists the bytes even when the box halts. `caller_rip` = faulting RIP, `ctx_a` = `(vector << 32) \| error_code`, `ctx_b` = CR2 (for #PF; 0 otherwise). The offline patch generator resolves the RIP via addr2line, reads ±8 lines of source context, optionally disassembles the faulting instruction, classifies common fault patterns (null-deref, SMAP-bypass, stack-overflow, divide-by-zero, undefined-opcode, GP), and emits a per-trap brief with a *proposed* defensive shape. The proposed shape is REVIEW-framed in markdown, never auto-applied (Decision #016). |
 | `UserFault` | `user.fault` | `kernel/arch/x86_64/traps.cpp` ring-3 trap arm. Captures CPU exceptions in ring 3 (the user task is killed; the kernel keeps running). Same `ctx_a` / `ctx_b` shape as `TrapCapture` but `caller_rip` is a USER RIP — addr2line against the kernel ELF won't resolve it. The brief surfaces three triage paths (chronically-broken task vs vtable-smashing task vs broken shared DLL) and decodes the page-fault flag bits / sentinel CR2 values. |
@@ -175,7 +175,7 @@ For each unique record:
 
 Patch files are unified diffs ready for `git apply`. Re-running after applying is safe — the script doesn't re-emit a patch for a row that already exists. Optional `--apply` runs `git apply` on each patch with a y/n prompt; `--yes` skips the prompts (use only in CI). Marker-manifest generation is deliberately conservative: it only auto-inserts macros into indented, in-function kernel source markers where the macro is a valid statement. Header comments, userland DLL code, and namespace-scope declarations are surfaced as notes instead of risking an invalid patch.
 
-**Instrumentation recognition.** A marker counts as already-wired (`has_macro` in the manifest) when the lookahead window holds *either* a `FIX_NOTE_STUB` / `FIX_NOTE_GAP` macro *or* a direct `FixJournalRecord*(... FixDetector::StubMarker / GapMarker ...)` call. The direct-call form is what a site uses when it needs to attach detector-specific `ctx_a` / `ctx_b` (e.g. `kernel/drivers/virtio/virtio.cpp` records the unprobed `cls_idx` / `device_id`) — the parameterless macro can't carry that. Recognising both forms stops the generator emitting a redundant double-instrumentation patch over a site that is already observable.
+**Instrumentation recognition.** A marker counts as already-wired (`has_macro` in the manifest) when the lookahead window holds *either* a `FIX_NOTE_STUB` / `FIX_NOTE_GAP` macro *or* a direct `FixJournalRecord*(... FixDetector::StubMarker / GapMarker ...)` call. The direct-call form is what a site uses when it needs to attach detector-specific `ctx_a` / `ctx_b` — the parameterless macro can't carry that. Recognising both forms stops the generator emitting a redundant double-instrumentation patch over a site that is already observable.
 
 **Runtime-fault → modified-code patch (the `soft_fault_recov` fault-react path).** When the journal shows the fault-react dispatcher took a recovery decision (`RetryNow` / `RestartDomain` / `KillProcess`) for a *detected runtime fault* — an exception, a driver fault, a memory-corruption / page-fault that decayed to a Class-C kill — the generator emits a candidate patch with modified code, not just a brief. The patch is **additive observability only**: it adds `ProbeId::kFaultReactRecover` to `probes.h`, the matching `kProbeTable` row to `probes.cpp` (keeping the size `static_assert` balanced), and a `KBP_PROBE_V(...)` next to each of the three `FixJournalRecordSev` recovery records in `fault_react.cpp`, plus the `debug/probes.h` include. After it is applied, the *next* fault-react recovery of any kind is GDB-breakable (`b duetos::debug::ProbeFire`) and leaves a `[probe]` line — exactly the discipline CLAUDE.md "Diagnostic Logging — Keep It, Gate It, Probe It" prescribes for a recurring fault path.
 
@@ -185,18 +185,16 @@ This is the *only* mechanically-sound shape of "emit a fix patch in response to 
 
 **Documented comment-only markers** carry a precise rationale instead of the generic "likely namespace scope" guess. `gen-fix-patches.py`'s `_MARKER_SKIP_REASONS` pins the *why* for each marker that is intentionally never auto-instrumented (DMA hot-path cache maintenance, the `virtio_pci` transport-only DRIVER_OK design boundary, the `fault_inject` namespace-scope assumption note, and the `NtQueryDefaultLocale` / `NtQueryDefaultUILanguage` GAPs that annotate their absent `NtSet*` counterparts rather than the complete Query function they sit in). A reviewer reading the plan sees the real reason, not a heuristic stand-in.
 
-Current in-tree marker coverage is intentionally source-aware rather than blanket. The journal is fed from the actual runtime branches of:
+**No source site uses the marker detectors today.** The macros and the direct-call form exist, the generator can insert them, and the self-test exercises them, but a search of `kernel/` finds no `FIX_NOTE_STUB`, `FIX_NOTE_GAP`, `StubMarker` or `GapMarker` record outside the journal itself: a `// STUB:` or `// GAP:` marker is found with `git grep -nE "// (STUB|GAP):"`, not through the journal. What feeds the journal at runtime:
 
-- GPU bring-up — `nvidia_gpu` GSP channel, Intel GSC manufacturing partitions.
-- DuetFS emulator probe gating.
-- iwlwifi legacy RBD encoding + TFD DMA upload.
-- virtio transport — unprobed scsi/input/socket device classes (carries `cls_idx`/`device_id` as ctx), virtio-blk single-in-flight request assumption, virtio-balloon inflate/deflate dispatch.
-- Security — RBAC role/membership tables that re-seed every boot (persistence pending a writable system FS).
-- Linux subsystem — `DoOpen` read-only / non-mount-aware FAT32 path.
-- NT translation — `NtSetInformationThread` (TLS-slot / exit-status classes ignored) and `NtTestAlert` (no alertable-wait drain).
-- DRSH desktop — client-side resize-ack negotiation.
+- `UnknownSyscall`: the native dispatcher's default arm (`syscall/syscall.cpp`); `InferredGap`: `syscall/inferred_gap.cpp`.
+- `UnmappedThunk` and `LoaderReject`: the PE loader (`loader/pe_loader.cpp`).
+- `CapDenial`: `security/cap_audit.cpp`.
+- `SoftFaultRecov`: trap recovery, `diag/fault_react.cpp`, `diag/recovery.h`, the frame allocator, the kernel heap and process teardown.
+- `TrapCapture` and `UserFault`: `arch/x86_64/traps.cpp`; `KassertFail`: `core/panic.cpp`.
+- `AutonomicProposal`: `env/autonomic.cpp` and `env/config_proposal.cpp`.
 
-Comment-only-on-purpose (a journal call here would be noise or mis-attributed, not a real gap signal):
+Some markers should stay comment-only even if the macros are used again (a journal call here would be noise or mis-attributed, not a real gap signal):
 
 - Architecture-deferred DMA cache maintenance (`mm/dma.cpp`) — hot synchronization path; a record on every DMA sync would be the wrong fix.
 - `virtio_pci` negotiate DRIVER_OK — correct for the transport-only path; per-device drivers install queues, so this is not a behavioural gap.
@@ -287,7 +285,7 @@ git push -u origin <branch>
 | `tools/build/gen-fix-report.py` | Offline markdown summarizer | 250 |
 | `tools/build/gen-fix-patches.py` | Offline source-patch generator (--apply) | 380 |
 
-Insertions into existing files (single-digit lines each): `kernel/syscall/syscall.cpp`, `kernel/loader/pe_loader.cpp`, `kernel/diag/recovery.h`, `kernel/core/main.cpp`, `kernel/core/panic.cpp`, `kernel/diag/heartbeat.cpp`, plus six representative `// STUB:` / `// GAP:` sites that gained `FIX_NOTE_*` macros.
+Insertions into existing files (single-digit lines each): `kernel/syscall/syscall.cpp`, `kernel/loader/pe_loader.cpp`, `kernel/diag/recovery.h`, `kernel/core/main.cpp`, `kernel/core/panic.cpp`, `kernel/diag/heartbeat.cpp`.
 
 ## Verification
 

@@ -9159,6 +9159,8 @@ endpoint.
   `HidPollEntry` and regresses the e1000 DHCP path until the
   TRB-dispatch slice lands. This reuses the existing documented
   decision rather than inventing a second probe-timing model.
+  (Superseded 2026-12-21: adapters bind when enumerated, see
+  "USB class drivers start on arrival".)
 - **Deliberate stop at the connection-manager frontier.** btusb
   brings the controller up, pumps ACL into the HID stack, and
   processes HCI events (diag stamping, Disconnection_Complete →
@@ -17630,7 +17632,7 @@ Rejected:
 
 **Overlapped append (B11).** An `OVERLAPPED` with Offset = OffsetHigh = 0xFFFFFFFF resolves to the file size (`SYS_FILE_FSTAT`) and writes with `SYS_FILE_WRITE_AT`. GAP: the size read and the write are not atomic, so two concurrent appenders can pick the same EOF.
 
-**PE32 `_CxxThrowException` (B34).** It raises 0xE06D7363 through the fs:[0] SEH chain (`duet_cxx_throw32.h`) instead of exiting. The `__CxxFrameHandler3` catch/unwind personality is still absent (GAP in `vcruntime140_32.c`).
+**PE32 `_CxxThrowException` (B34).** It raises 0xE06D7363 through the fs:[0] SEH chain (`duet_cxx_throw32.h`) instead of exiting. The `__CxxFrameHandler3` catch/unwind personality followed on 2026-12-21 (c-pe32-cxx, below).
 
 **HTTP request framing (U24 follow-up).** The POST/PUT body is only sent after a complete header block. wininet measures the request line + headers before any socket exists and fails `HttpSendRequestA/W` (and the lazy send in `InternetReadFile`) with `ERROR_INSUFFICIENT_BUFFER`, not sticky, when they need more than 2048 bytes; caller header blocks in `HttpSendRequestA/W`, `HttpAddRequestHeadersA/W`, `InternetOpenUrlA/W` and the WinHTTP `WinHttpSendRequest` / `WinHttpAddRequestHeaders` copies are taken whole or refused the same way, and an unterminated last header line gets its own CRLF before the blank line.
 
@@ -19007,3 +19009,330 @@ Rejected:
 - Raising the luma threshold from 64 to about 100: luma distance does not track the ratio. White on 0x999999 is 102 luma apart and reads at 2.85:1, so the next theme would fail the same way.
 - Only dark slate and white as fallback inks: neither reaches 4.5:1 on 0x0078D7, 0x8B5CF6, 0x0F8C80 or 0x0284C7 (white stops at 4.49:1 on the first). Black does, so it is the last resort.
 - Floating point for the ratio: not available in kernel paint paths. A 256-entry linearisation table (512 bytes) and one 64-bit divide per ratio stay within 0.008 of the floating-point value (host test `button_ink_contrast`).
+
+### Default video mode is set after `multiboot2`; modeset relayout, pointer gate and kept-mode persistence (2026-12-21, fx-modeset)
+
+- **Default mode 1280x800x32, then 1280x720x32, then 1024x768x32, on BIOS and UEFI.** GRUB's `multiboot2` command copies the kernel's Multiboot2 framebuffer request into `gfxpayload` (`"1024x768x32,1024x768,auto"`), replacing whatever grub.cfg set, and `boot` sets that mode; `set gfxmode=1280x800...` + `gfxpayload=keep` therefore only resized GRUB's menu and the kernel still came up at 1024x768. The list is now assigned to `gfxpayload` after every `multiboot2` line, inside `duetos_heap_headroom` (the function every entry already calls there), in `boot/grub/grub.cfg` and in the `kernel/fs/boot_slot.cpp` generator. `tests/host/test_grub_video_mode.cpp` runs both through one model of GRUB's statement order and compares what the kernel is handed.
+- **Windows are re-laid out by one function on every geometry change.** `DesktopRelayoutAfterModeChange(old_w, old_h)` (`widget.cpp`, pure rules in `window_refit.h`) is called by `DesktopSetResolution(w, h, &changed)`, the single entry point for a runtime resolution change: it calls the coordinator and then the relayout. Settings apply, the revert timer, the saved-mode restore and the shell's `vbe W H` all go through it, under `CompositorLock`; `tools/test/test-modeset-single-path-contract.py` keeps `VbeSetMode`, `FramebufferRebind*` and `DisplaySetMode*` from growing another caller. This supersedes the F-029 entry's "the desktop relays out ... window clamps ... with no explicit relayout call": only the taskbar, wallpaper, gadgets and icons follow `FramebufferGet()` by themselves; nothing moved or resized windows.
+- **Settings takes pointer input only as the visible, topmost window under the cursor,** and resolution rows act on press + release on the same row. A closed native window is hidden, not destroyed, and keeps its client rectangle.
+- **The kept resolution is `display.mode=WxH` in `SESSION.CFG`,** written only after Keep, applied after boot by the ui-ticker (compositor thread, outside a compose) when the mode list offers it and a backend exists; a mode that fails to apply is forgotten. The rules are pure (`apps/settings_saved_mode.h`).
+- **Window rectangles are held while the kept resolution is still owed.** `win.*` lines are saved on the kept screen, but session restore runs on the boot screen. Until the ui-ticker switched (or gave up for this boot) the file's rectangles are what a save writes, and then `SessionRestoreApplyHeldWindows` applies them, size first. Without this every reboot clamped the layout to the boot mode and the 1 Hz autosave wrote the clamp back.
+- **Bochs modeset requires the live framebuffer to start inside the Bochs BAR0,** does not cache a busy GPU-table read, and its logic lives in a device-free header so host tests run it (`modeset_bochs.h`). After a `framebuffer` domain restart the framebuffer is bound back, under `CompositorLock`, to the mode read from the controller's registers (the coordinator's cached mode is only the fallback when they read 0 x 0).
+
+Rejected:
+- Changing the `boot.S` framebuffer request to 1280x800: every grub.cfg in `tools/` (smokes, screenshots) and any loader that reads only the tag would change resolution with it, and a firmware without 1280x800 gets GRUB's `auto` (the lowest VBE mode under VirtualBox) instead of 1024x768. The tag stays the fallback; its comment says so.
+- A list of the three 32-bpp modes only (`1280x800x32,1280x720x32,1024x768x32`, what this entry first shipped): at `boot` a PC-BIOS GRUB sets `<gfxpayload>;text`, so a VBE with none of them at 32 bpp (QEMU `-vga cirrus`) fell to VGA text and the kernel had no framebuffer, where the bare `boot.S` request gave it 1024x768 at 24 bpp. The list is `1280x800x32,1280x720x32,1024x768x32,1024x768,auto`: the better modes in front of the exact string `multiboot2` builds, never instead of it. `test_grub_video_mode.cpp` models the BIOS and UEFI choice.
+- Keeping `set gfxmode=1024x768x32` (overwritten on the next line) and `set gfxpayload=keep` in grub.cfg so a text search for the generator's lines still matched: both were dead, and the search is what let the generator fall behind. The contract now pins one `gfxmode` assignment and no `gfxpayload` outside the function.
+- Detecting a geometry change inside `DesktopCompose` and moving windows there: window state would change in the middle of a paint, and the old geometry (needed to keep a snapped window's share of the screen) is gone by then.
+- Applying the saved mode inside `SessionRestoreApply` on the boot thread: the switch re-binds the framebuffer and drops the compose buffers, which belongs to the thread that owns the compositor; the splash is still painting at that point.
+- Persisting a mode as soon as it is applied: an unconfirmed mode the display cannot show would come back on every boot. Only Keep writes it.
+- Leaving the shell's `vbe W H` on its own `VbeSetMode` + `FramebufferRebind` path "because it is an admin tool": no compositor lock, no relayout, the old compose shadow kept and the coordinator's cache stale, so a window was left off screen and the next `framebuffer` restart bound the cached mode over the real one. It takes 32 bpp only now; other depths are refused rather than bound through a 32-bpp path.
+- Trusting the coordinator's cached mode in the restart resync: the cache only knows what the coordinator did. The registers are read instead.
+- Applying the `win.*` rectangles only after the mode switch (not at all at boot): with no backend, a console boot or a refused mode the windows would keep their compiled-in positions until the restore gave up. They are applied at once for the boot screen and again, unclamped, when the kept mode is live.
+- Saving nothing while the kept mode is owed (a blanket autosave pause): theme, volume and every other key changed in that window would be lost on a crash. Only the `win.*` values are held.
+- Following the framebuffer with the controller after a `framebuffer` restart (re-programming VBE to the boot mode): it would silently drop the resolution the user chose and needs a window relayout from a driver-restart hook.
+
+## 2026-12-21 - UI sound cues are timed by a cyclic timer, not by a waiting task (LG-02)
+
+`SoundCue*` gates the PC speaker on (`PcSpeakerStart`) and returns; a 1-tick
+`Lock`-level cyclic ends each note. One cue sounds at a time and later ones are
+dropped. Before `SoundCueInit` there is no timer, so cues are silent rather
+than played synchronously.
+
+Rejected:
+- A worker task that plays queued cues with the blocking `PcSpeakerBeep`: it
+  needs a task, a queue and a wake path to do what a deadline check does, and a
+  queue would replay a burst of toasts as a long run of beeps.
+- A synchronous fallback for cues raised before the timer exists: it brings back
+  the stall on exactly the paths that cannot be seen to be early.
+
+`PcSpeakerBeep` stays blocking: the shell `beep` command and Win32 `Beep` are
+synchronous by contract.
+
+## 2026-12-21 - A calendar save never replaces a file the table does not hold (LG-03)
+
+`CalendarSave` overwrites `CALENDAR/<hash>.TXT` only when the in-memory table
+was read whole from it (or written to it), it still parses whole and its SHA-256
+is still the one read or written, so an edit made in Files or Notes is kept.
+Anything else is renamed to a `.BD0`..`.BD9` sibling first; with no free name, or a
+failed rename, the save is refused. An orphaned `.TMP` from an interrupted
+first save is set aside the same way, so it cannot block later saves.
+
+A power cut or a failed write after the rename leaves neither `.TXT` nor `.BAK`.
+A load that finds no document lists every kept `.BDn` in the window footer.
+
+Rejected:
+- Setting the file aside at load time: a transient read error would move a good
+  calendar out of sight although nothing was about to replace it.
+- Refusing every save after a bad load: the user could then never save again
+  without repairing the file by hand.
+- Promoting the orphaned `.TMP` to the document: `FatWriteAtomic` treats a temp
+  with no document as unverified, and it can be a partial write.
+- Staging the new document before setting the old one aside: it needs a hook
+  inside `FatWriteAtomic` and still has a moment with no document.
+- A toast from the load: the welcome toast replaces it at the first sign-in.
+- Naming one "newest" `.BDn` in the footer: a deleted name is reused, so the
+  digit records no order, and a write-time comparison would rest on the RTC.
+- Keeping the loaded document to compare byte for byte: a 4 KiB copy of the
+  user's events that logout would also have to scrub.
+
+## 2026-12-21 - The hung-task detector has its own task, off the heartbeat (LG-05)
+
+`HungTaskTick` runs on `khungtask`, which only sleeps and ticks. `kheartbeat`
+reads block devices (the ESP boot-slot record, LBA 0/1 of every disk in the
+health scan), and a wedged USB stick can hold such a read for ever.
+
+Rejected:
+- Moving only the boot-slot step to a worker task: the health scan's sector
+  reads stay on the heartbeat, so the detector could still be silenced, and the
+  next disk-touching heartbeat duty would reopen the hole.
+- A timeout on the USB mass-storage session lock alone: it bounds one driver,
+  not the detector's dependence on whatever the heartbeat calls.
+
+## 2026-12-21 - PE32 smoke signatures are skipped only on the booted kernel's word (LG-06)
+
+The kernel prints `[pe-compat-smoke] not built: <label>` for an empty fixture
+blob, and `profile-boot-smoke.sh ring3` drops that fixture's lines with a SKIP
+line each, except under `CI` / `GITHUB_ACTIONS`.
+
+Rejected:
+- A marker written by CMake into the build tree: the CI smoke job re-runs
+  `cmake --preset` on a runner without mingw around a prebuilt kernel, so the
+  marker would describe the wrong kernel.
+- Dropping the signatures whenever the host has no mingw: it describes the host
+  running the test, not the kernel under it.
+
+## 2026-12-21 - duet-pkg temp files are named per process (LG-08)
+
+`duet-pkg install` stages into `<dest>.<pid>.part`, so the leftover of a killed
+install cannot make `CREATE_NEW` fail on every retry.
+
+Rejected:
+- Unlinking a fixed `<dest>.part` before create: two installs of one
+  destination could then delete each other's temp, and the first would rename
+  the second's half-written file over `<dest>` after verifying only its own
+  buffer.
+
+## 2026-12-21 - AMD-Vi event-log restart runs from the poll, in spec order (LG-11)
+
+After an overflow the next `AmdViPollEvents` restarts logging as AMD spec 48882
+(rev 3.11) section 2.5.1 orders it: EventLogRun=0, EventLogEn=0, W1C
+EventOverflow, EventLogEn=1. EventOverflow stays latched until then.
+
+Rejected:
+- Restarting from the event-log IRQ: the EventLogRun wait is a bounded spin of
+  uncached reads, too long for interrupt context, and a faulting device could
+  make it recur.
+- W1C of EventOverflow in the drain (the old code): the unit stays stopped and
+  nothing records that it needs a restart.
+- Forcing EventLogEn=0 while EventLogRun=1: the spec gives no such step.
+
+### Total RAM means usable RAM; fitted RAM is a separate figure (2026-12-21, a-memory)
+
+`TotalFrames()` used to be the bitmap size, an address bound that spans the PCI hole (4 GiB fitted read as 6 GiB), and `FreeFramesCount()` included RAM above the 1 GiB direct map that no allocation can return. Pressure checks compare the two, so they could not fire on a machine with more than 1 GiB. Both now describe only RAM the allocator manages, and `InstalledFrames()` reports what is fitted. Windows (`GlobalMemoryStatusEx` against `GetPhysicallyInstalledSystemMemory`) and Linux (`MemTotal`) make the same split.
+
+Rejected:
+- Reporting all fitted RAM as the total: programs size caches and pools from it and would plan for memory they can never get, and `total - free` would show gigabytes "in use" on an idle machine.
+- Leaving unreachable frames marked free and clamping in each reader: about 15 callers read the pair, and one missed clamp brings the wrong pressure figure back.
+
+### Page zeroing and freed-page poison run outside the frame lock (2026-12-21, a-memory)
+
+Each allocation zeroed 4 KiB, and each free poisoned 4 KiB, with the one global frame lock held and interrupts off. Both fills now run with the lock dropped, through `memset` (`rep stosb`). A free takes the lock twice: once to validate the run before anything is written and to record it in a small table of runs being freed, once to remove that record and give the run back. Any free that overlaps a recorded run panics as a double free. If the table is full, the free is done in one critical section.
+
+Rejected:
+- Checking "not free" again after the fill instead of recording the run: a second free can finish in between and the frame can go to a new owner. The first free then poisons that owner's page, finds it "in use", and hands it out a second time.
+- One record per CPU: a free can be preempted between its two lock holds, and the next free on that CPU would need the same record.
+- A per-CPU pool of frames zeroed ahead of time by the idle task: a free frame would then hold zeros instead of the `0xDE` poison, and a use-after-free read would look like valid empty data.
+- Poisoning before the ownership checks to save a lock round trip: a bad free would overwrite a live page table or another owner's page before the panic.
+- Skipping the zero fill for callers that overwrite the page: one wrong caller leaks another process's memory.
+
+### The kernel heap grows in segments, up to a quarter of RAM (2026-12-21, a-memory)
+
+Boot carved out 128 MiB, a quarter of a 512 MiB machine, for a heap that uses about 1 MiB on an idle desktop, and a load that needed more got null with hundreds of megabytes free. The heap now starts at 16 MiB, adds contiguous segments on demand and returns the unused ones, up to the larger of 128 MiB and a quarter of usable RAM.
+
+Rejected:
+- No limit: one leaking or hostile caller could take every frame, and programs could no longer start. 128 MiB is what every machine had before, so nothing that fitted then is refused by the limit now.
+- Mapping scattered frames into a separate virtual range: it would avoid the need for contiguous runs, but heap pointers are passed to `VirtToPhys` for DMA, which needs the direct map and physically contiguous blocks.
+- Returning every free segment at once: a load that crosses a segment edge would take and poison 8 MiB on each call. One spare segment is kept until memory pressure.
+
+### Duet start menu, popup restyle, island dock surface, no frame rate in the chrome, no hex band (2026-12-21, fx-shell)
+
+- **The Start menu is an overlay, not a popup-menu tree.** Every theme that is not Duet Aero opens `duet_start_menu` from the Start button and Ctrl+Esc: a search field focused on open, a pinned grid, a recently-used-first app list, a power section. `menu.{h,cpp}` is the context-menu / `TrackPopupMenu` primitive only; the `APPS / UTILITIES / SYSTEM / USER APPS / POWER` tables in `boot_tasks.cpp` are deleted, along with `MenuIsStartMenuOpen`.
+- **It reuses the Quick Launcher's search and launch core.** The catalog and scoring are `QuickLauncherCoreState`; an activation is a `QuickLaunchAction` run through `ExecuteQuickLaunchActionOnItsLine`. The menu keeps its own `OverlayLineTaint`, fed by every key, character, click, wheel step and highlight-changing hover, so an action still runs on the line of its least trusted input. "Recently used" records only launches no Remote line touched.
+- **The on-screen keyboard is an app in the launcher catalog** (`quick_launcher_index.h`, action 51), which is what puts it in the start menu's pointer-reachable app list; the list has page buttons because a touch pointer has no wheel.
+- **Popup menu geometry is one pure header** (`menu_layout.h`): variable row heights (28 px rows, 9 px separators), theme-derived corner radius, `Label\tShortcut` labels. Kernel-authored labels are sentence case at the source.
+- **Chrome text is centred on the cap height read from the font** (`ChromeTextCenterY`), not by a per-call pixel offset.
+- **No chrome surface shows frames per second.** The dock pill shows `MEM nn%`, the Kernel gadget shows uptime. The compositor repaints on change, so the true idle figure (0.4 to 7) reads as a fault to anyone who is not thinking about damage tracking. `RenderFpsSample` stays in `render_stats` for diagnostics; `gfx stats` in the shell is its caller.
+- **The Aurora wallpaper does not paint the hex-dump band** (design layer 4). At 1024x768 it sat under the second row of desktop icons, in the 8x8 bitmap font, and the owner read it as a rendering glitch.
+- **The island dock's shadow and gloss follow its rounded outline** (`taskbar_island.h`), and dock / tray / start-menu icons come from one 2-px anti-aliased set (`shell_icons`).
+- **"Is a shell overlay up?" has one answer, `ShellOverlayIsOpen()`** (`widget.h`): popup menu, Quick Launcher, Alt+Tab HUD, Duet and Aero start menu. Tooltips and the PE mouse routing ask it. Both kept their own three-name list, and the Duet start menu was on neither, so a dock tooltip painted over the open menu and pointer motion reached the Win32 window under it.
+- **The search prompt names only what the search finds.** A chosen `/duetfs/...` path walks Files to that folder (`FilesOpenPath`). The prompt said "apps, windows and settings" until the file-name index of the next entry existed; the contract test ties the word "files" to that index.
+
+Rejected:
+- Restyling the classic popup into a better Start menu: it has no text input, a 12-row panel cap and no icons, and a nested-submenu tree cannot show search results.
+- A second search index for the start menu: two catalogs drift (the Aero menu's own app list already lacks entries the launcher has), and a second executor would need its own copy of the input-line rule.
+- Rendering ALL CAPS labels in sentence case at paint time: it would also rewrite labels a Win32 app passes to `TrackPopupMenu` ("OK", "PDF").
+- Moving the hex band clear of the icons: the icon grid grows to 16 cells across several columns and the gadget column owns the right edge, which leaves the band only the middle of the screen, behind the arcs watermark and every window. Softening it in place keeps it under the icons.
+- Keeping FPS with a caption ("repaints on change") or showing "idle" below a threshold: both keep a number on screen whose normal value looks like a failure.
+- Adding `DuetStartMenuIsOpen()` to each existing overlay list: that is the per-call-site whitelist that missed it in the first place.
+- Offsetting a rounded soft shadow downward for a drop-shadow look: `RenderSoftShadowRounded` paints only outside the rect it is given, so an offset opens an unshaded gap under the surface.
+
+### Shell overlays are session state; file search reads a published index (2026-12-21, fx-shell review 2)
+
+- **An overlay that takes typed text belongs to the session that typed it.** The Duet start menu, the Quick Launcher and the Aero start menu each have a `*ResetForLogout` row in `kDesktopScrubHooks`, and `LoginStart` calls `ShellOverlaysCloseForGate` so every gate (lock, logout, switch user, idle lock, TTY) closes every overlay. Found live: 'user' typed `>whoami` into the start menu and locked; admin signed in to an open menu and one Enter ran it. Two layers because they cover different paths: the gate close also covers a same-user unlock (nothing reset, nothing left open), the scrub also covers a session change with no gate (`su` in the Terminal).
+- **File names come from a table the UI ticker publishes** (`drive_index.{h,cpp}`): a bounded breadth-first walk of the boot DuetFS volume once a second with no compositor lock held, then a short copy under it. The overlays read only the table when they open. The fixed `/duetfs/...` folder list is gone: five of its eight folders do not exist on the boot volume.
+- **A path row is exact or absent.** The row's title is the path the executor hands to Files, so a path that does not fit a row, or lies deeper than `FilesOpenPath` walks, is left out and the index says it is incomplete.
+- **`FilesOpenPath` reports its own outcome.** Folder opened, file selected in its folder, name not found, not a main-drive path: one toast each, shown by Files. Both executors (Quick Launcher / Duet menu, Aero menu) call it and add nothing; the Aero one used to discard the result and show the path as if it had opened.
+- **A hidden window is "minimized" only on evidence** (`QuickLaunchListsWindow`): the Alt+Tab minimized set says the user minimized it, or a ring-3 program owns it. A kernel app window hidden since boot is an app in the catalog. The previous rule (skip hidden windows that have a ThemeRole) missed the three viewers registered without one.
+
+Rejected:
+- Walking the volume when the menu opens: every open path holds the compositor lock, and the walk reads the volume.
+- Refreshing the index on a request flag set at open: the first open after a change would still search the old table.
+- Clearing the overlays only in the lock paths of `boot_tasks.cpp`: the menu dispatcher, Settings, the shell `logout`, the idle lock and switch-user raise the gate too; `LoginStart` is the one place they share.
+- Keeping the fixed folder list and filtering it against the volume: it would still miss every folder the list does not name.
+- Returning an enum from `FilesOpenPath` for each caller to turn into a toast: two callers had already drifted apart on a bool.
+
+
+### A soft shadow's rect is the object that casts it (2026-12-21, fx-bar-shadow)
+
+- **Decision:** `RenderSoftShadow*` take the rect of the surface that is painted on top, with its corner radius. A shadow that falls to one side goes through `RenderShadowProfile` (`offset_y`): the ring is drawn around the object made `offset_y` rows taller on that side, and the rows the object uncovers are filled at the ring's inner strength. The taskbar passes its own rect through `DrawTaskbarShadow`.
+- **Why:** the painter fills only what lies outside its rect. The taskbar passed a 6 px strip above the bar, and the Aero profile moved the window's rect down by the offset; both left rows of clean background with a dark outline around them (the half-transparent bar above the taskbar, a light strip under every Aero window) and blended shadow under glass chrome.
+- **Rules out:** passing a strip beside the object, and adding an offset to the rect by hand at a call site.
+
+Rejected:
+- Moving the whole ring by the offset and filling only the gap: the ring would then start weaker on the far side and the walk outward from the object would not start at the inner strength on all four sides, which is the property `tests/host/test_shadow_no_gap.cpp` pins.
+
+### HTTP client framing and socket timeouts (2026-12-21, a-win32-net DP-03)
+
+- `winhttp.dll` and `wininet.dll` share one response-head parser and body decoder
+  (`userland/libs/common/duet_http_framing.h`). A connection that ends before the declared
+  `Content-Length` or the last chunk is an error, never a short success.
+- `SO_RCVTIMEO` / `SO_SNDTIMEO` are socket-layer state (`SocketSetRecvTimeout` / `SocketSetSendTimeout`),
+  set through `kSockOpSetOpt` in milliseconds; an expired wait returns `-ETIMEDOUT`. Connect and resolve
+  keep their fixed kernel limits.
+- WinINet starts with 30 s send and receive timeouts, the value WinHTTP documents.
+- A timeout value is a DWORD (`kernel/net/socket_timeout.h`): 0 and `0xFFFFFFFF` mean none, and
+  `getsockopt` reports at most `0xFFFFF000` so a PE32 caller cannot read it as `-errno`.
+- A WinHTTP / WinINet call that finds, on return from `recv`, that another thread closed its handle fails
+  with `ERROR_*_OPERATION_CANCELLED` (a per-slot generation count). The check covers the `recv` return path
+  only, so it narrows the cross-thread close race and does not close it. The kernel has already copied any
+  received bytes into slot memory when the check runs (a reused slot can receive them), a close between
+  the check and the slot writes goes unseen, and failed connects and sends have no check: they close the
+  slot's current socket and store a sticky error in it. These stay open until slots are reference counted.
+
+Rejected:
+- Per-DLL framing code: WinINet's chunk decoder and WinHTTP's single-read header scan had already drifted apart.
+- A user-mode poll loop for timeouts: it would leave `ws2_32` callers, which share the kernel socket, unbounded.
+- Infinite WinINet defaults: a silent server would hang every program that sets no timeout.
+- Reading a timeout value as signed: it refused `INFINITE`.
+
+### DuetFS mount state is kept between calls, in one slot, and only after a clean finish (2026-12-21, b1-exfat-duetfs)
+
+- Every DuetFS FFI call used to mount the volume again (about 35 reads on a full-size one). `kernel/fs/duetfs/src/mount_cache.rs` keeps the validated state for the medium named by `Device::cache_id` (block handle and generation). A call moves the state out of the slot and moves it back only after a clean finish, so every error path, including one added later, costs a mount and never leaves stale metadata behind.
+- `Device` also gained `read_many` / `write_many`; file data moves in 64 KiB runs, metadata and the journal do not.
+- File writes are staged in a private buffer that both the checksum and the device read (`WriteStage`). Code that formats a block device as something else calls `duetfs_forget_mounts()`.
+
+Rejected:
+- Keeping the state in place and invalidating it on failure: one forgotten error path would write stale bitmaps or checksums to disk.
+- One slot per volume: two handles can name the same medium, and each would then trust its own copy. A second slot needs a medium identity that does not depend on the handle.
+- Checksumming and writing straight from the caller's buffer, which saves one copy: page-cache writeback passes the live page of a shared mapping, so a store between the two would commit a checksum that does not match the block.
+- Caching memory images: they have no generation, their reads are memory copies, and the self-tests edit them directly.
+- A pool of bounce buffers for file data: the metadata lock admits one DuetFS call at a time, so a second buffer would never be used.
+
+### Scheduler balancing, idle-CPU wakes and tick passes (2026-12-21, a-sched)
+
+- **Balancer on every CPU:** `BalanceOnTick` runs from both tick paths and compares balance period numbers, because an AP samples the boot CPU's tick count and may see a value twice or miss one.
+- **Wakes go to an idle CPU, in any cluster:** `load::PickIdleCpu` prefers the last CPU, then the nearest idle one. A CPU counts as idle by what it runs, not by its queue length.
+- **A yielding task stays on its CPU:** only wakes and preempted tasks look for an idle CPU (`load::YieldStaysOnCpu`).
+- **A tick enters the scheduler only when that could change something:** `load::TickWantsPass`, with a safety pass every 10 ticks.
+
+Rejected:
+- Testing for one exact tick (`(now + cpu_id) % period == 0`) on the APs: with a doubled or skipped sample it runs twice or never.
+- Keeping wakes inside the cluster when another cluster has an idle CPU: that CPU steals the task at its next tick anyway, after letting it wait.
+- Skipping the idle task on `SchedYield` too: polling loops built on it would spin at full speed, and their retry counts would run out far sooner.
+- Placing a yielding task like a woken one: its own CPU still counts as busy, so a lone polling task hopped to another idle CPU on every yield, about 14000 times a second instead of 340.
+- Dropping the safety pass: a lost reschedule request would then stall a task until some unrelated interrupt.
+
+### USB class drivers start on arrival; absolute pointers, AltGr and keyboard lights (2026-12-21, b1-usb-input-net)
+
+- **USB class drivers start on arrival:** enumeration matches the configuration descriptor it already holds and the `usb-bind` task probes only the matching device. The earlier rule (probe by hand, because a probe inside USB init stopped e1000 reception) is retired: events are routed by TRB now, and `usb-net-hotplug-smoke.sh` pins the e1000e in both plug orders.
+- **Route metric is the interface slot:** PCI NICs fill slots from 0 and USB NICs from the top, so a wired PCI lease keeps the default route and DNS. The slot alone does not cover a USB lease that claims a public range as its own subnet, so while a built-in NIC has a gateway a USB NIC only gets private-range neighbours, never the built-in NIC's own gateway or DNS server, and the DHCP client refuses leases wider than /8 (OD-24).
+- **Enumeration owns a device until it says so:** one flag per device, set where enumeration ends, gates the class drivers, the keyboard lights and every public control transfer.
+- **Nothing new starts at the sign-in screen (OD-23):** whoever plugs something into an unattended PC gets no network path. The cost is that a Bluetooth keyboard cannot type the first password.
+- **Absolute pointers carry a position, not a delta:** the packet keeps the 16-bit position and the mouse reader resolves it against the live cursor.
+- **Right Alt is AltGr only on layouts with a third level** (German, French, Spanish): there it picks a glyph and is not reported as Alt, except for a Delete key, so Ctrl+AltGr+Del is still the Secure Attention chord. Left Alt is always Alt (`VK_MENU`).
+- **One Caps Lock latch for local keyboards, one task that talks to them:** decoders toggle the latch; `kbd-cmd` waits for the PS/2 acknowledgement, which the interrupt handler separates from scan codes, and for the USB transfers.
+
+Rejected:
+- A fixed delay between enumeration and the first probe: one stalled transfer behind a hub takes 4 s.
+- Longest-prefix routing: a USB lease inside the LAN's range would beat the LAN.
+- Probing every device from the bind task: control transfers to keyboards, sticks and cameras for nothing, and NCM adapters would match the ECM parser.
+- A delta against the last absolute position: it drifts at screen edges, under the sensitivity setting and with a second pointer.
+- Falling back to the US glyph for an AltGr key without a third level: types a character the key does not carry.
+- Sending the light command from the keyboard interrupt or the reader: both would wait for the keyboard, and polling for the acknowledgement loses to the interrupt handler on another CPU.
+
+### A running 32-bit catch is a node on the SEH chain (2026-12-21, c-pe32-cxx)
+
+- **Decision:** while a catch body of an i386 program runs, `vcruntime140_32` keeps a `DUET32_CXX_CATCH_GUARD` on the fs:[0] chain, in front of the function's own registration node (`userland/libs/common/duet_cxx_frame32.h`). `throw;`, the ownership of the exception object, `std::current_exception` and `std::uncaught_exceptions` are all answered by walking that chain. The fs:[0] dispatcher (`duet_seh32.h`) now also links a node of its own while it calls handlers, and follows chains of up to 65536 frames.
+- **Why:** on i386 everything about a frame that can catch is already on that chain, per thread and per fiber, and a `longjmp` that leaves a catch body drops the record along with the frames. The C++ runtime linked into /MT programs assumes the dispatcher's node: without it the catching function's node is linked to itself. The old limit of 64 frames ended a program whose recursion was deeper than that, without a message.
+- **Checked against:** Windows 11's 32-bit `vcruntime140.dll`. `pe32_cxxeh` gives the same output there and on DuetOS, built by MSVC 19.44 and by clang.
+- **Revisit when:** a compiler emits the compressed FH4 tables for x86 (today MSVC uses them on x64 only).
+
+Rejected:
+- The x64 design, a table of active catches keyed by thread ID (`cxx_rethrow.h`): it needs a system call per lookup, a limit on threads and a way to reclaim the slots of dead threads, all to recover what the chain gives for free here. x64 has no such chain.
+- Thread-local storage for "the current exception", as Microsoft's runtime does: the DLL has no TLS slot and no thread-detach hook, and fibers would share one value.
+- Forwarding msvcrt's names in `msvcrt_32.def`: lld 18 writes `_vcruntime140.` as the target of an i386 `.def` forwarder, which the loader cannot find. They are `/export:` options in `build-msvcrt-32-dll.sh`.
+
+### CUBIC with a NewReno floor is the default TCP congestion control (2026-12-21, e-docs-fs-net)
+
+CUBIC replaced Reno as the default; each TCB keeps a NewReno floor and a kill
+switch (`t.cubic.enabled`, `kernel/net/tcp.cpp`). This supersedes the CUBIC
+and SACK deferrals in the TCP v1 entry: SACK recovery (RFC 6675) is also live.
+
+### TCP receive path: event waits, a growing ring, reassembly in place (2026-12-21, a-tcp-dns)
+
+- **Blocking waits** park on the TCB's queues with a sequence check (`StreamWait`, `SignalTcb`) instead of sleeping ticks.
+- **Receive ring** starts at 32 KiB, doubles to at most 512 KiB while the reader keeps up, under one 8 MiB budget for all connections. We offer window shift 4.
+- **Out-of-order data** is stored at its final ring position; a TCB keeps 32 runs of 8 bytes.
+
+Rejected:
+- A bare `WaitQueueWakeAll` without a sequence: an event between the failed attempt and the park is lost.
+- Waiting on the global socket poll queue: every reader would wake for every connection's traffic.
+- Out-of-order segments in heap buffers: an allocation in the receive path chosen by the peer, and a second copy.
+- A large fixed ring: 256 TCBs at 512 KiB is the whole kernel heap.
+- Growing on received bytes rather than bytes read: a peer could then grow the ring of an application that does not read.
+
+### DNS answer cache in the kernel client (2026-12-21, a-tcp-dns)
+
+- One cache for the system, filled only from validated plain-DNS answers, keyed by name, resolver and interface generation. See [Network Stack](../networking/Network-Stack.md).
+- Eight query slots; the same question from several callers is one query with one receipt per principal.
+- A query is given up only by the principal that alone waits for it. Two slots and one place per query are kept for the kernel.
+
+Rejected:
+- A cache per process: most lookups come from short-lived kernel callers, and the timing leak it avoids says only that some program looked a name up.
+- Caching the CNAME target or additional records under their own names: they were not asked for, and accepting them is the classic poisoning path.
+- A second query with a new id for a repeated question: each open id is one more target for a forger.
+- Replacing the oldest lookup when the table is full: any process could then cancel another's lookup, or a revocation check's. The newcomer is refused instead.
+- Hooking the auth session-change callback: it has one owner (`security/grace.cpp`); the resolver compares the session generation instead.
+
+### Sharded CRLs count only for their own distribution point (2026-12-21, a-tcp-dns)
+
+- The issuingDistributionPoint must name a distribution point of the certificate before a missing entry means "good". See [TLS Roadmap](../networking/TLS-Roadmap.md).
+
+Rejected:
+- Accepting any CRL the issuer signed: CRLs come over plain HTTP, so an attacker could answer with another genuine shard that does not list the revoked certificate.
+- Checking the CRL against the URL it was fetched from: the signed certificate, not the transfer, says where the entry would be.
+- Ignoring the extension when it is not critical: the scope is the same, only the marking is wrong.
+- Dropping an entry found in a CRL whose scope does not fit: serial numbers are unique per issuer, so that would turn a known revocation into a soft failure.
+
+### One DLL base picker, random scan start (2026-12-21, fx-dll-base)
+
+- **One picker.** Four loops chose a DLL's base; two gave up once 32 rolls in a 1 MiB window had collided, so a runtime `LoadLibrary("shcore.dll")` failed in about 1 process in 23. All loaders now use `core::DllLoadAtFreeBase` (`loader/dll_base_picker.h` + `mm::AddressSpaceUserOccupantEnd`).
+- **The fallback starts at a random slot and wraps**, inside a near window above the preferred base, so a crowded window does not turn every late DLL into a fixed, predictable address.
+- **A preferred base that the keep-out ranges swallow is moved past them before anything random happens.** Otherwise every try misses and the scan returns the first address after the range in every process. ImageBase 0 is treated as `0x10000` rather than refused, because `DYNAMICBASE` images with it loaded before.
+
+Rejected:
+- Widening the roll window: it only lowers the failure rate, and any window can fill.
+- First-fit fallback (what the curated preload did): the address is the same in every process.
+- A scan over all of user space from a random start: a 64-bit DLL could land terabytes away, and 32-bit relocations in a low image would truncate.
+- Negative relocation deltas to use the space below the preferred base: `DllLoad` takes an unsigned delta and nothing needs that space.

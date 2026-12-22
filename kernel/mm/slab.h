@@ -39,11 +39,10 @@
  *     The block boundary is bookkeeping only — alloc / free walk
  *     a single global freelist that spans every slab in the
  *     cache.
- *   - Caches NEVER shrink — once a slab is allocated, it stays
- *     allocated until `SlabCacheDestroy`. Empty-slab reaping is
- *     a follow-on; the v0 cost ceiling is one slab's worth of
- *     unused storage per workload spike, which is acceptable for
- *     the size classes we target (≤ 2 KiB).
+ *   - Caches shrink only when asked: `SlabCacheTrim` gives wholly
+ *     free slabs back to the kheap, keeping one for the next
+ *     burst. The memory-pressure drain calls it. Alloc and free
+ *     never look for empty slabs, so they stay O(1).
  *
  * THREADING
  *   Each cache has a slow-path lock guarding the global freelist +
@@ -159,11 +158,21 @@ void SlabCacheDrainLocalMagazine(SlabCache* c);
 /// (0 on nullptr or already-empty magazines).
 u64 SlabCacheDrainAllMagazines(SlabCache* c);
 
+/// Give wholly free slabs back to the kheap, keeping one spare. Drains
+/// every CPU's magazine first. Freed objects are checked for writes after
+/// free before their slab goes, exactly as SlabAlloc would have done.
+/// Walks the cache's whole freelist (once per 64 slabs) under the slow-path
+/// lock: a memory-pressure call, not a hot path. Must not be called with the
+/// kheap lock held (lock order is cache, then kheap). Safe from IRQ context
+/// for irq-safe caches. Returns the number of slabs released; nullptr is a
+/// no-op.
+u64 SlabCacheTrim(SlabCache* c);
+
 struct SlabStats
 {
     u64 obj_size;
     u64 objects_per_slab;
-    u64 slabs;          ///< Total slabs ever allocated for this cache.
+    u64 slabs;          ///< Slabs the cache holds now.
     u64 obj_in_use;     ///< Currently allocated, awaiting SlabFree.
     u64 obj_free;       ///< In a slab but not currently allocated (global freelist + magazines).
     u64 alloc_count;    ///< Lifetime SlabAlloc calls that returned non-null.

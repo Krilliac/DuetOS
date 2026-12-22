@@ -12,6 +12,9 @@
 > OS, and must not be able to observe or affect anything outside its
 > box.
 
+That is the goal, not the current state: see
+[What's Missing](#whats-missing).
+
 A process running with `CapSetEmpty` is bounded by **five orthogonal
 walls**, any one of which would be sufficient against a narrow class
 of attack, and which compose so that compromising any single one does
@@ -35,16 +38,31 @@ Files: `kernel/mm/address_space.{h,cpp}`.
 
 ### 2. Capability-gated syscalls — effective Process authority
 
-Every syscall that observably affects the world outside the caller's
-AS (`SYS_WRITE`, `SYS_STAT`, `SYS_READ`, ...) checks a bit in an
-effective Process snapshot before proceeding. The snapshot combines
+Cap-gated syscalls check a bit in an effective Process snapshot before
+proceeding. The snapshot combines
 durable caps with unexpired broker leases, masks both through a
 monotonic ceiling, and lazily expires leases under `Process::cap_lock`.
-Unprivileged syscalls (`SYS_GETPID`, `SYS_YIELD`, `SYS_EXIT`) run
-unchecked. Denials log `[sys] denied syscall=<NAME> pid=<P> cap=<NAME>`.
 
-Two profiles: `CapSetTrusted` (every defined cap) and `CapSetEmpty`
-(zero caps and a zero grant ceiling). Spawn inherits durable authority
+`CapSetEmpty` denies every cap-gated effect (files, spawn, network,
+debug, registry writes, serial output, microphone). It is not a full
+seal: a capless process can still create windows, draw, exchange window
+messages and play audio, because those syscalls carry no capability.
+
+Denials log in one of two shapes. The central gate logs
+`SyscallDispatch: capability gate denied` with the syscall number and the
+pid; the shell command `caplog` shows the missing cap. Some handlers with
+their own check, such as `SYS_WRITE`, print
+`[sys] denied syscall=<NAME> pid=<P> cap=<NAME>`; others, such as
+`SYS_FILE_WRITE`, only count the denial.
+
+Three profiles:
+
+- `CapSetTrusted` — every defined cap.
+- `CapSetUserLaunch` — `kCapSerialConsole`, `kCapFsRead` and
+  `kCapSpawnThread`. This is what a program started by the user runs with.
+- `CapSetEmpty` — zero caps and a zero grant ceiling.
+
+Spawn inherits durable authority
 and the ceiling, never temporary lease bits. The three spawn syscalls
 require exactly `kCapFsRead | kCapSpawnThread`.
 
@@ -53,13 +71,15 @@ See [Capabilities](Capabilities.md).
 ### 3. VFS namespace jail — `core::Process::root`
 
 Every process has a `root` pointer into the ramfs tree. Path
-resolution **always** starts here. No ambient global root. No
-per-process cwd — every path is root-relative. `..` is rejected
-outright.
+resolution **always** starts here. No ambient global root. The VFS
+walker and native / Win32 file calls take root-relative paths and
+reject `..`. The Linux ABI keeps a per-process cwd and resolves
+relative paths and `..` inside the process root before calling the
+walker.
 
-The boot-time VFS self-test asserts that a sandbox root cannot
-resolve `/etc/version` (named "JAIL BROKEN" in the panic). Boot halts
-on regression.
+The VFS self-test (self-test builds) asserts that a sandbox root cannot
+resolve `/etc/version`, `/bin` or a disk mount. A regression halts the
+boot with a message such as `JAIL: sandbox cannot see /etc/version`.
 
 Files: `kernel/fs/{ramfs,vfs}.{h,cpp}`. See
 [VFS](../filesystem/VFS.md).
@@ -68,8 +88,11 @@ Files: `kernel/fs/{ramfs,vfs}.{h,cpp}`. See
 
 `AddressSpaceMapUserPage` panics if flags include `kPageWritable`
 without `kPageNoExecute`. `mm::MapPage` mirrors the same check for
-kernel-half mappings. **No writable-executable page can be created** —
-the canonical shellcode-injection substrate simply does not exist.
+kernel-half mappings. **No mapping API creates a writable-executable
+page** — the canonical shellcode-injection substrate simply does not
+exist. The one exception is inside the kernel: software breakpoints and
+boot-time hot patches briefly make one `.text` page writable, only while a
+single CPU is online.
 
 `kPageGlobal` is also refused on user pages (a global mapping would
 survive a CR3 flush -> cross-process TLB leak).
@@ -80,9 +103,14 @@ Files: `kernel/mm/address_space.cpp`, `kernel/mm/paging.cpp`. See
 ### 5. Per-AS frame budget
 
 `AddressSpace::frame_budget` caps how many 4 KiB user frames a
-process can own. Sandbox profile: 8 frames. Trusted: 32.
-`AddressSpaceMapUserPage` refuses once the count hits the budget.
-Bounds resource exhaustion.
+process can own. `AddressSpaceMapUserPage` refuses once the count hits
+the budget.
+
+| Started as | Budget |
+|------------|--------|
+| Sandbox profile (probes, manifest Sandbox profile) | 8 frames |
+| Program started from Files or the Apps menu | 16384 frames (64 MiB) |
+| Shell exec and trusted processes | 65534 frames (about 256 MiB) |
 
 ### 5b. Per-process CPU-tick budget
 
@@ -107,9 +135,10 @@ process is marked dead.
 - **Compositor isolation**: a sandbox process can post a window today.
   Co-process window-content read-back is gated by HWND ownership but
   not impossible-to-read by construction.
-- **Audio**: same story as compositor — audio output bypass is
-  capability-gated, not yet IPC-isolated.
-- **Side-channels**: KASAN-equivalent is on, KASLR only on the UEFI direct-loader path; KPTI
+- **Audio**: playback carries no capability by design: a sandboxed process
+  can play sound, and only its per-process mixer volume and mute limit it.
+  Microphone capture needs `kCapAudioCapture`.
+- **Side-channels**: KASLR only on the UEFI direct-loader path; KPTI
   switches on automatically on Meltdown-affected CPUs (`kpti=` to
   override). See [KPTI](KPTI.md).
 

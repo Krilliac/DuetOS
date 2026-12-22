@@ -998,21 +998,26 @@ typedef struct
     unsigned long long ullAvailExtendedVirtual;
 } DUET32_MEMORYSTATUSEX;
 
+static int k32_32_sys_mem_status(DUET32_MEMORYSTATUSEX* status)
+{
+    return duet_syscall1(47 /* SYS_MEM_STATUS */, (unsigned)(unsigned long)status);
+}
+
+/* The kernel fills the whole struct from its frame counters, or leaves it
+ * alone and fails. Only the address-space figures need fixing up: the kernel
+ * reports the 64-bit user range, a 32-bit program has 2 GiB. */
 __declspec(dllexport) BOOL __stdcall GlobalMemoryStatusEx(DUET32_MEMORYSTATUSEX* lpBuffer)
 {
-    if (!lpBuffer || lpBuffer->dwLength < sizeof(*lpBuffer))
+    const unsigned long long user_bytes = 0x7FFE0000ULL; /* 0x00010000..0x7FFEFFFF, as GetSystemInfo reports */
+    unsigned long long mapped;
+    if (!lpBuffer || lpBuffer->dwLength != sizeof(*lpBuffer) || k32_32_sys_mem_status(lpBuffer) != 0)
     {
         SetLastError(87 /* ERROR_INVALID_PARAMETER */);
         return 0;
     }
-    lpBuffer->dwMemoryLoad = 25u;
-    lpBuffer->ullTotalPhys = 512ULL * 1024ULL * 1024ULL;
-    lpBuffer->ullAvailPhys = 384ULL * 1024ULL * 1024ULL;
-    lpBuffer->ullTotalPageFile = 512ULL * 1024ULL * 1024ULL;
-    lpBuffer->ullAvailPageFile = 384ULL * 1024ULL * 1024ULL;
-    lpBuffer->ullTotalVirtual = 2048ULL * 1024ULL * 1024ULL;
-    lpBuffer->ullAvailVirtual = 1536ULL * 1024ULL * 1024ULL;
-    lpBuffer->ullAvailExtendedVirtual = 0ULL;
+    mapped = lpBuffer->ullTotalVirtual - lpBuffer->ullAvailVirtual;
+    lpBuffer->ullTotalVirtual = user_bytes;
+    lpBuffer->ullAvailVirtual = (mapped < user_bytes) ? user_bytes - mapped : 0ULL;
     return 1;
 }
 
@@ -2472,16 +2477,26 @@ __declspec(dllexport) BOOL __stdcall GlobalUnlock(HANDLE hMem)
 
 __declspec(dllexport) void __stdcall GlobalMemoryStatus(DWORD* lpBuffer)
 {
+    DUET32_MEMORYSTATUSEX ex;
+    unsigned long long sizes[6];
+    int i;
     if (!lpBuffer)
         return;
-    lpBuffer[0] = 32u;                   /* dwLength */
-    lpBuffer[1] = 20u;                   /* dwMemoryLoad */
-    lpBuffer[2] = 1024u * 1024u * 1024u; /* dwTotalPhys = 1 GiB */
-    lpBuffer[3] = 768u * 1024u * 1024u;  /* dwAvailPhys */
-    lpBuffer[4] = 1024u * 1024u * 1024u; /* dwTotalPageFile */
-    lpBuffer[5] = 768u * 1024u * 1024u;  /* dwAvailPageFile */
-    lpBuffer[6] = 2048u * 1024u * 1024u; /* dwTotalVirtual */
-    lpBuffer[7] = 1536u * 1024u * 1024u; /* dwAvailVirtual */
+    ex.dwLength = sizeof(ex);
+    if (!GlobalMemoryStatusEx(&ex))
+        return;
+    sizes[0] = ex.ullTotalPhys;
+    sizes[1] = ex.ullAvailPhys;
+    sizes[2] = ex.ullTotalPageFile;
+    sizes[3] = ex.ullAvailPageFile;
+    sizes[4] = ex.ullTotalVirtual;
+    sizes[5] = ex.ullAvailVirtual;
+    lpBuffer[0] = 32u; /* dwLength */
+    lpBuffer[1] = ex.dwMemoryLoad;
+    /* The fields hold 32 bits. Windows caps them at 2 GiB - 1 so programs
+     * that treat them as signed keep working; do the same. */
+    for (i = 0; i < 6; ++i)
+        lpBuffer[2 + i] = (sizes[i] > 0x7FFFFFFFULL) ? 0x7FFFFFFFu : (DWORD)sizes[i];
 }
 
 __declspec(dllexport) BOOL __stdcall IsBadCodePtr(const void* lpfn)

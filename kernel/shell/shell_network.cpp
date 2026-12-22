@@ -502,11 +502,10 @@ void CmdNslookup(u32 argc, char** argv)
     }
     for (u32 i = 0; i < 200; ++i) // wait up to ~2 seconds
     {
-        duetos::sched::SchedSleepTicks(1);
-        const auto r = duetos::net::NetDnsResultRead(receipt);
+        const auto r = duetos::net::NetDnsResultWait(receipt, 1);
         if (r.superseded)
         {
-            ConsoleWriteln("NSLOOKUP: query superseded by another lookup; retry");
+            ConsoleWriteln(r.no_such_name ? "NSLOOKUP: no such name" : "NSLOOKUP: query dropped; retry");
             return;
         }
         if (r.resolved)
@@ -1574,8 +1573,7 @@ void CmdNet(u32 argc, char** argv)
         duetos::net::DnsResult dr{};
         for (u32 i = 0; i < 300; ++i)
         {
-            duetos::sched::SchedSleepTicks(1);
-            dr = duetos::net::NetDnsResultRead(dns_receipt);
+            dr = duetos::net::NetDnsResultWait(dns_receipt, 1);
             if (dr.resolved || dr.superseded)
                 break;
         }

@@ -14,6 +14,7 @@
 #include "net/ip_fragment.h"
 #include "net/ipv6.h"
 #include "net/ndp_resolve.h"
+#include "net/socket_timeout.h"
 #include "net/tcp.h"
 
 #include "core/panic.h"
@@ -517,7 +518,37 @@ struct SocketSnapshot
     i32 unix_peer_idx = -1;
     u32 unix_path_len = 0;
     u64 recv_timeout_ticks = 0;
+    u64 send_timeout_ticks = 0;
     u32 udp_count = 0;
+};
+
+// Deadline for one blocking socket wait, armed on its first would-block so a
+// call that completes at once never reads the clock. 0 ticks = wait forever.
+struct SocketDeadline
+{
+    u64 ticks = 0;
+    u64 deadline = 0;
+    bool armed = false;
+
+    // Not expired: lowers *park to the ticks that are left, so a wait of that length ends with the deadline.
+    bool Expired(u64* park = nullptr)
+    {
+        if (ticks == 0)
+            return false;
+        const u64 now = ::duetos::time::TickCount();
+        if (!armed)
+        {
+            deadline = now + ticks;
+            armed = true;
+        }
+        else if (now >= deadline)
+        {
+            return true;
+        }
+        if (park != nullptr && deadline - now < *park)
+            *park = deadline - now;
+        return false;
+    }
 };
 
 // Caller holds g_sock_lock. The caller must hold a SocketOperationPin while
@@ -547,6 +578,7 @@ SocketSnapshot SnapshotSocketLocked(const Socket& s)
     out.unix_peer_idx = s.unix_peer_idx;
     out.unix_path_len = s.unix_path_len;
     out.recv_timeout_ticks = s.recv_timeout_ticks;
+    out.send_timeout_ticks = s.send_timeout_ticks;
     out.udp_count = s.udp_count;
     return out;
 }
@@ -812,6 +844,21 @@ void FinishSocketTeardown(const SocketTeardown& td)
     NotifySocketPollWake();
 }
 
+// The last user reference went away while an operation still pins the slot. That operation may be parked on the TCB, not
+// on the socket, so wake it there; it sees `closing` and unwinds, which lets the deferred teardown run. Takes
+// g_sock_lock and g_tcb_lock one after the other, never nested.
+void WakePinnedStreamWaiters(u32 idx)
+{
+    tcp::TcbId tcb = tcp::kInvalidTcbId;
+    {
+        sync::SpinLockGuard guard(g_sock_lock);
+        if (g_pool[idx].in_use && g_pool[idx].closing)
+            tcb = g_pool[idx].tcb;
+    }
+    if (tcb != tcp::kInvalidTcbId)
+        tcp::WakeStreamWaiters(tcb);
+}
+
 // Caller holds g_sock_lock. Reserved slots are allocation transactions
 // in flight; they are not free even though their Socket is not live yet.
 u32 FindFreeSocketSlotLocked()
@@ -881,6 +928,7 @@ void PublishSocketLocked(Socket& s, u16 domain, u16 type, SocketDgram* rx)
     s.opt_sndbuf = 65536;
     s.opt_rcvbuf = 65536;
     s.recv_timeout_ticks = 0; // block forever until a caller opts in
+    s.send_timeout_ticks = 0;
     s.read_wq.head = nullptr;
     s.read_wq.tail = nullptr;
     s.accept_wq.head = nullptr;
@@ -1135,6 +1183,7 @@ bool SocketReleaseOwned(u32 idx, u64 pid)
     sync::SpinLockRelease(g_sock_lock, flags);
     if (became_closing && !td.taken)
     {
+        WakePinnedStreamWaiters(idx);
         NotifySocketClose(idx);
         NotifySocketPollWake();
     }
@@ -1193,6 +1242,7 @@ void SocketReleaseByOwner(u64 pid)
             // a transient operation pin defers FinishSocketTeardown.
             if (became_closing && !td.taken)
             {
+                WakePinnedStreamWaiters(i);
                 NotifySocketClose(i);
                 NotifySocketPollWake();
             }
@@ -1226,6 +1276,7 @@ void SocketRelease(u32 idx)
     sync::SpinLockRelease(g_sock_lock, flags);
     if (became_closing && !td.taken)
     {
+        WakePinnedStreamWaiters(idx);
         NotifySocketClose(idx);
         NotifySocketPollWake();
     }
@@ -2120,6 +2171,7 @@ i64 SocketRecvDgramEx(u32 idx, u8* out, u32 cap, u32* out_len, Ipv4Address* out_
         sync::SpinLockRelease(g_sock_lock, flags);
         return -88;
     }
+    SocketDeadline wait{s.recv_timeout_ticks};
     while (s.in_use && !s.closing && s.type == kSocketTypeDgram && s.udp_count == 0)
     {
         if ((s.shutdown_flags & 0x1) != 0)
@@ -2131,6 +2183,11 @@ i64 SocketRecvDgramEx(u32 idx, u8* out, u32 cap, u32* out_len, Ipv4Address* out_
         {
             sync::SpinLockRelease(g_sock_lock, flags);
             return -11; // -EAGAIN
+        }
+        if (wait.Expired())
+        {
+            sync::SpinLockRelease(g_sock_lock, flags);
+            return -110; // -ETIMEDOUT
         }
         sync::SpinLockRelease(g_sock_lock, flags);
         sched::WaitQueueBlockTimeout(&s.read_wq, /*ticks=*/5);
@@ -2204,7 +2261,30 @@ i64 SocketSendStream(u32 idx, const u8* data, u32 len)
         // Kernel-buffer variant: `data` is the syscall handler's kernel
         // staging buffer, not a user pointer — the user-pointer PipeWrite
         // would CopyFromUser it and fail the user-range check (-EFAULT).
-        const i64 wrote = ::duetos::ipc::PipeWriteKernel(send_pipe.pipe_idx(), data, len);
+        i64 wrote = 0;
+        if (state.send_timeout_ticks == 0)
+            wrote = ::duetos::ipc::PipeWriteKernel(send_pipe.pipe_idx(), data, len);
+        else
+        {
+            // The blocking pipe write has no timeout: poll the ring instead.
+            // GAP: a full ring costs up to one tick (10 ms) per refill, not a wake from the reader - add a timed pipe wait that close/shutdown also wake when localhost throughput matters
+            SocketDeadline wait{state.send_timeout_ticks};
+            while ((wrote = ::duetos::ipc::PipeTryWriteKernel(send_pipe.pipe_idx(), data, len)) ==
+                   ::duetos::ipc::kPipeErrWouldBlock)
+            {
+                if (wait.Expired())
+                {
+                    wrote = -110;
+                    break;
+                }
+                sched::SchedSleepTicks(1);
+                if (!SocketAlive(idx))
+                {
+                    wrote = -32;
+                    break;
+                }
+            }
+        }
         send_pipe.Release();
         if (wrote > 0)
         {
@@ -2220,8 +2300,11 @@ i64 SocketSendStream(u32 idx, const u8* data, u32 len)
         return -107;
     // Block until at least one byte fits.
     u32 sent_total = 0;
+    SocketDeadline send_wait{state.send_timeout_ticks};
     while (sent_total < len)
     {
+        tcp::StreamWait wait{};
+        const bool can_wait = tcp::SendWaitSnapshot(state.tcb, &wait);
         const i32 n = tcp::Send(state.tcb, data + sent_total, len - sent_total);
         if (n < 0)
         {
@@ -2232,11 +2315,15 @@ i64 SocketSendStream(u32 idx, const u8* data, u32 len)
         }
         if (n == 0)
         {
-            // Buffer full — sleep on the wait queue until acks
-            // open room.
-            sched::SchedSleepTicks(1);
+            // Buffer full — park until an ACK opens room, the connection
+            // dies, the socket is closed under us or the send timeout ends.
             if (!SocketAlive(idx))
-                return (sent_total > 0) ? static_cast<i64>(sent_total) : -32;
+                return -32;
+            u64 park = tcp::kStreamParkMaxTicks;
+            if (send_wait.Expired(&park))
+                return -110; // -ETIMEDOUT: no room within the send timeout
+            if (can_wait && tcp::StreamWaitPark(wait, park) == sched::WaitQueueBlockResult::Cancelled)
+                return -4; // -EINTR: this task is being killed
             continue;
         }
         sent_total += static_cast<u32>(n);
@@ -2287,7 +2374,30 @@ i64 SocketRecvStream(u32 idx, u8* out, u32 cap)
         // Kernel-buffer variant: `out` is the syscall handler's kernel
         // staging buffer (the handler CopyToUser's it afterwards), so the
         // user-pointer PipeRead would CopyToUser it and fail (-EFAULT).
-        const i64 got = ::duetos::ipc::PipeReadKernel(recv_pipe.pipe_idx(), out, cap);
+        i64 got = 0;
+        if (state.recv_timeout_ticks == 0)
+            got = ::duetos::ipc::PipeReadKernel(recv_pipe.pipe_idx(), out, cap);
+        else
+        {
+            // The blocking pipe read has no timeout: poll the ring instead.
+            // GAP: a dry ring costs up to one tick (10 ms) per refill, not a wake from the writer - add a timed pipe wait that close/shutdown also wake when localhost throughput matters
+            SocketDeadline wait{state.recv_timeout_ticks};
+            while ((got = ::duetos::ipc::PipeTryReadKernel(recv_pipe.pipe_idx(), out, cap)) ==
+                   ::duetos::ipc::kPipeErrWouldBlock)
+            {
+                if (wait.Expired())
+                {
+                    got = -110;
+                    break;
+                }
+                sched::SchedSleepTicks(1);
+                if (!SocketAlive(idx) || SocketReadShutdown(idx))
+                {
+                    got = 0;
+                    break;
+                }
+            }
+        }
         recv_pipe.Release();
         if (got > 0)
         {
@@ -2301,14 +2411,12 @@ i64 SocketRecvStream(u32 idx, u8* out, u32 cap)
     }
     if (state.tcb == tcp::kInvalidTcbId)
         return -107;
-    // Receive-timeout deadline, armed lazily on the first would-block so a
-    // recv that returns data immediately never reads the clock. 0 timeout
-    // = block forever (the default); see SocketSetRecvTimeout.
-    const u64 timeout = state.recv_timeout_ticks;
-    bool deadline_armed = false;
-    u64 deadline = 0;
+    // 0 timeout = block forever (the default); see SocketSetRecvTimeout.
+    SocketDeadline recv_wait{state.recv_timeout_ticks};
     while (true)
     {
+        tcp::StreamWait wait{};
+        const bool can_wait = tcp::RecvWaitSnapshot(state.tcb, &wait);
         const i32 n = tcp::RecvNonblocking(state.tcb, out, cap);
         if (n > 0)
         {
@@ -2326,22 +2434,13 @@ i64 SocketRecvStream(u32 idx, u8* out, u32 cap)
             // -2: would block — wait for data or peer FIN. Bound the wait
             // by the socket's recv timeout (if set) so an established-but-
             // silent peer can't hang the caller forever.
-            if (timeout != 0)
-            {
-                const u64 now = ::duetos::time::TickCount();
-                if (!deadline_armed)
-                {
-                    deadline = now + timeout;
-                    deadline_armed = true;
-                }
-                else if (now >= deadline)
-                {
-                    return -110; // -ETIMEDOUT: peer silent past recv timeout
-                }
-            }
-            sched::SchedSleepTicks(1);
             if (!SocketAlive(idx) || SocketReadShutdown(idx))
                 return 0;
+            u64 park = tcp::kStreamParkMaxTicks;
+            if (recv_wait.Expired(&park))
+                return -110; // -ETIMEDOUT: peer silent past recv timeout
+            if (can_wait && tcp::StreamWaitPark(wait, park) == sched::WaitQueueBlockResult::Cancelled)
+                return -4; // -EINTR: this task is being killed
             continue;
         }
         (void)ReconcileRetiredStreamTcb(pin);
@@ -2360,6 +2459,55 @@ void SocketSetRecvTimeout(u32 idx, u64 ticks)
     pin.mutable_socket().recv_timeout_ticks = ticks;
 }
 
+void SocketSetSendTimeout(u32 idx, u64 ticks)
+{
+    if (idx >= kSocketPoolCap)
+        return;
+    SocketOperationPin pin(idx);
+    if (!pin)
+        return;
+    sync::SpinLockGuard guard(g_sock_lock);
+    pin.mutable_socket().send_timeout_ticks = ticks;
+}
+
+u64 SocketGetRecvTimeout(u32 idx)
+{
+    if (idx >= kSocketPoolCap)
+        return 0;
+    SocketOperationPin pin(idx);
+    if (!pin)
+        return 0;
+    sync::SpinLockGuard guard(g_sock_lock);
+    return pin.mutable_socket().recv_timeout_ticks;
+}
+
+u64 SocketGetSendTimeout(u32 idx)
+{
+    if (idx >= kSocketPoolCap)
+        return 0;
+    SocketOperationPin pin(idx);
+    if (!pin)
+        return 0;
+    sync::SpinLockGuard guard(g_sock_lock);
+    return pin.mutable_socket().send_timeout_ticks;
+}
+
+i64 SocketTimeoutOption(u32 idx, bool set, u64 name, u32 ms)
+{
+    const bool send = (name == kSocketOptSndTimeo);
+    if (!set)
+    {
+        const u64 ticks = send ? SocketGetSendTimeout(idx) : SocketGetRecvTimeout(idx);
+        return static_cast<i64>(DuetSockTimeoutMs(ticks, ::duetos::time::kTickHz));
+    }
+    const u64 ticks = DuetSockTimeoutTicks(ms, ::duetos::time::kTickHz);
+    if (send)
+        SocketSetSendTimeout(idx, ticks);
+    else
+        SocketSetRecvTimeout(idx, ticks);
+    return 0;
+}
+
 bool SocketShutdown(u32 idx, u32 how)
 {
     if (idx >= kSocketPoolCap)
@@ -2369,6 +2517,7 @@ bool SocketShutdown(u32 idx, u32 how)
         return false;
     tcp::TcbId half_close = tcp::kInvalidTcbId;
     tcp::TcbId half_close6 = tcp::kInvalidTcbId; // dual-stack listener's IPv6 half
+    tcp::TcbId parked = tcp::kInvalidTcbId;
     i32 drop_recv_pipe = -1;
     i32 drop_send_pipe = -1;
     {
@@ -2376,6 +2525,7 @@ bool SocketShutdown(u32 idx, u32 how)
         Socket& s = g_pool[idx];
         if (!s.in_use || s.closing)
             return false;
+        parked = s.tcb;
         if (how == 0 || how == 2)
         {
             s.shutdown_flags |= 0x1;
@@ -2422,6 +2572,8 @@ bool SocketShutdown(u32 idx, u32 how)
         tcp::Close(half_close);
     if (half_close6 != tcp::kInvalidTcbId)
         tcp::Close(half_close6);
+    if (parked != tcp::kInvalidTcbId)
+        tcp::WakeStreamWaiters(parked);
     NotifySocketPollWake();
     return true;
 }
@@ -3759,6 +3911,7 @@ i64 SocketRecvDgramExV6(u32 idx, u8* out, u32 cap, u32* out_len, Ipv6Address* ou
         sync::SpinLockRelease(g_sock_lock, flags);
         return -88;
     }
+    SocketDeadline wait{s.recv_timeout_ticks};
     while (s.in_use && !s.closing && s.type == kSocketTypeDgram && s.udp_count == 0)
     {
         if ((s.shutdown_flags & 0x1) != 0)
@@ -3770,6 +3923,11 @@ i64 SocketRecvDgramExV6(u32 idx, u8* out, u32 cap, u32* out_len, Ipv6Address* ou
         {
             sync::SpinLockRelease(g_sock_lock, flags);
             return -11; // -EAGAIN
+        }
+        if (wait.Expired())
+        {
+            sync::SpinLockRelease(g_sock_lock, flags);
+            return -110; // -ETIMEDOUT
         }
         sync::SpinLockRelease(g_sock_lock, flags);
         sched::WaitQueueBlockTimeout(&s.read_wq, /*ticks=*/5);

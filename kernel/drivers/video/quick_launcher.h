@@ -21,8 +21,9 @@ namespace duetos::drivers::video
 {
 
 /// Open the Quick-Search overlay, resetting the search query and
-/// snapshotting all alive windows + built-in apps + system actions +
-/// Universal Command Palette paths/shell commands/actions.
+/// snapshotting the open and minimized windows + built-in apps + system
+/// actions + Universal Command Palette shell commands/actions + the main
+/// drive's folders and files (drive_index.h).
 void QuickLauncherOpen();
 
 /// Explicit alias for opening the Universal Command Palette (Alt+Space),
@@ -32,6 +33,12 @@ void QuickLauncherOpenPalette(const char* initial_query = nullptr);
 /// Close the Quick-Search overlay, clearing input state and dropping the
 /// compositor snapshot so soft shadows clear cleanly.
 void QuickLauncherClose();
+
+/// Desktop handover (login.cpp kDesktopScrubHooks): the launcher passes to
+/// another session closed, with no query, no pending action, no window
+/// titles or typed text left in its catalog and no input-line mark. Caller
+/// holds the compositor lock.
+void QuickLauncherResetForLogout();
 
 /// True iff the Quick-Search overlay is currently open.
 bool QuickLauncherIsOpen();

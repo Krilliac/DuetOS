@@ -123,17 +123,45 @@ inline void AssertMagic(const ChunkHeader* chunk, u64 expected, const char* cont
     }
 }
 
-constinit u8* g_pool_base = nullptr;
-constinit u64 g_pool_bytes = 0;
+// First bytes of every segment, followed by its first chunk. Because it sits
+// there, the last chunk of one segment never ends where the first chunk of the
+// next begins, so ChunkAdjacent cannot merge across two segments whose frames
+// happen to be neighbours.
+struct alignas(kHeapAlignment) HeapSegment
+{
+    HeapSegment* next;
+    PhysAddr phys; // first frame
+    u64 bytes;     // whole pages, including this header
+    u64 reserved;
+};
+static_assert(sizeof(HeapSegment) == 32, "keeps chunks aligned like ChunkHeader does");
+
+// All guarded by g_kheap_lock. The segment taken at boot is the list head and
+// is never released.
+constinit HeapSegment* g_segments = nullptr;
+constinit HeapSegment* g_spare_segment = nullptr; // wholly free grown segment kept for the next burst
+constinit u64 g_pool_bytes = 0;                   // chunk bytes in all segments
+constinit u64 g_committed_bytes = 0;              // frames held or about to be taken
+constinit u64 g_limit_bytes = 0;                  // set once by KernelHeapInit
+
+// One bit per direct-map page: set while the page belongs to the heap. Lets
+// KFree reject a foreign pointer in O(1) however many segments there are.
+// Written under g_kheap_lock, read without it: the page of a live allocation
+// cannot leave the heap, so its owner always reads a settled bit.
+constexpr u64 kDirectMapPages = kDirectMapBytes / kPageSize;
+constinit u64 g_heap_pages[kDirectMapPages / 64] = {};
+constinit const u8* g_direct_map = nullptr;
+
 constinit ChunkHeader* g_freelist = nullptr;
 // Cross-CPU lock for the freelist + size-class bins. KheapIrqOff
 // only did cli/sti (same-CPU IRQ re-entrancy) — no exclusion
 // across CPUs, so concurrent KMalloc/KFree from APs could corrupt
 // the freelist. Reentrant so KernelHeapSelfTest's nested
 // KMalloc/KFree don't self-deadlock; irqsave, so it subsumes the
-// old KheapIrqOff. Runtime path never calls the frame allocator
-// (the 2 MiB pool is carved once in KernelHeapInit, pre-SMP), so
-// the only cross-allocator order is slab-cache -> kheap, acyclic.
+// old KheapIrqOff. Order: slab-cache -> kheap -> frame allocator. The
+// frame allocator never calls back into the heap, so this is acyclic.
+// Growing and shrinking still call it with this lock dropped, because
+// finding a long run and poisoning megabytes would stall other CPUs.
 constinit sync::SpinLock g_kheap_lock{};
 constinit util::SatU64 g_alloc_count = 0;
 constinit util::SatU64 g_free_count = 0;
@@ -220,8 +248,29 @@ inline u64 RoundUp(u64 value, u64 align)
 
 inline bool InsidePool(const void* ptr)
 {
-    const u8* p = static_cast<const u8*>(ptr);
-    return p >= g_pool_base && p < g_pool_base + g_pool_bytes;
+    const u64 offset = reinterpret_cast<u64>(ptr) - reinterpret_cast<u64>(g_direct_map);
+    if (offset >= kDirectMapBytes)
+    {
+        return false;
+    }
+    const u64 page = offset / kPageSize;
+    return ((__atomic_load_n(&g_heap_pages[page / 64], __ATOMIC_ACQUIRE) >> (page % 64)) & 1) != 0;
+}
+
+// Record that a segment's pages do or do not belong to the heap.
+void MarkSegmentPages(const HeapSegment* seg, bool owned)
+{
+    u64 page = (reinterpret_cast<u64>(seg) - reinterpret_cast<u64>(g_direct_map)) / kPageSize;
+    const u64 end = page + seg->bytes / kPageSize;
+    while (page < end)
+    {
+        const u64 shift = page % 64;
+        const u64 count = (end - page < 64 - shift) ? end - page : 64 - shift;
+        const u64 mask = ((count == 64) ? ~u64{0} : ((u64{1} << count) - 1)) << shift;
+        u64* word = &g_heap_pages[page / 64];
+        __atomic_store_n(word, owned ? (*word | mask) : (*word & ~mask), __ATOMIC_RELEASE);
+        page += count;
+    }
 }
 
 inline bool ChunkAdjacent(const ChunkHeader* lhs, const ChunkHeader* rhs)
@@ -231,22 +280,22 @@ inline bool ChunkAdjacent(const ChunkHeader* lhs, const ChunkHeader* rhs)
 }
 
 // Insert `chunk` into the address-ordered freelist and coalesce with the
-// neighbours that turn out to be physically adjacent. Returns nothing —
-// the freelist invariant is restored before this returns.
+// neighbours that turn out to be physically adjacent. Returns the free
+// chunk that now holds it; the freelist invariant is restored by then.
 //
 // The freelist is singly-linked but address-sorted, so the insertion
 // walk already produces the predecessor (or nullptr for "insert at
 // head") for free. Reuse that predecessor for the backward coalesce
 // instead of re-walking the list — KFree was previously paying the
 // O(n) cost twice per free.
-void FreelistInsertAndCoalesce(ChunkHeader* chunk)
+ChunkHeader* FreelistInsertAndCoalesce(ChunkHeader* chunk)
 {
     chunk->next = nullptr;
 
     if (g_freelist == nullptr)
     {
         g_freelist = chunk;
-        return;
+        return chunk;
     }
 
     ChunkHeader* prev = nullptr;
@@ -315,7 +364,9 @@ void FreelistInsertAndCoalesce(ChunkHeader* chunk)
         chunk->magic = 0;
         chunk->size = 0;
         chunk->next = nullptr;
+        return prev;
     }
+    return chunk;
 }
 
 // Drain every parked chunk from size-class bins back into the address-ordered
@@ -337,115 +388,23 @@ bool DrainBinsLocked()
         while (head != nullptr)
         {
             ChunkHeader* next = head->next;
-            FreelistInsertAndCoalesce(head);
+            (void)FreelistInsertAndCoalesce(head);
             head = next;
         }
     }
     return drained_any;
 }
 
-} // namespace
-
-// ---------------------------------------------------------------------------
-// Public API
-// ---------------------------------------------------------------------------
-void KernelHeapInit()
+inline ChunkHeader* FirstChunk(HeapSegment* seg)
 {
-    KLOG_TRACE_SCOPE("mm/kheap", "KernelHeapInit");
-    constexpr u64 kFrames = kKernelHeapBytes / kPageSize;
-    static_assert(kFrames * kPageSize == kKernelHeapBytes, "Heap size must be a multiple of the page size");
-
-    auto base_phys_r = AllocateContiguousFrames(kFrames);
-    if (!base_phys_r)
-    {
-        PanicHeap("could not allocate contiguous frames for the heap pool");
-    }
-    const PhysAddr base_phys = base_phys_r.value();
-
-    g_pool_base = static_cast<u8*>(PhysToVirt(base_phys));
-    g_pool_bytes = kKernelHeapBytes;
-    g_freelist = reinterpret_cast<ChunkHeader*>(g_pool_base);
-    g_freelist->size = kKernelHeapBytes;
-    g_freelist->magic = kHeapMagicFree;
-    g_freelist->next = nullptr;
-    g_freelist->caller_rip = 0;
-    g_alloc_count = 0;
-    g_free_count = 0;
-
-    SerialWrite("[mm] kernel heap online: pool=");
-    SerialWriteHex(kKernelHeapBytes);
-    SerialWrite(" base_virt=");
-    SerialWriteHex(reinterpret_cast<u64>(g_pool_base));
-    SerialWrite(" base_phys=");
-    SerialWriteHex(base_phys);
-    SerialWrite("\n");
+    return reinterpret_cast<ChunkHeader*>(seg + 1);
 }
 
-void* KMalloc(u64 bytes)
+// Take a chunk of exactly `needed` bytes (header, payload and canary) from the
+// bins or the freelist, and mark it live. Returns the payload, or nullptr if no
+// free chunk is large enough. Caller holds g_kheap_lock with IRQs off.
+void* AllocChunkLocked(u64 needed, u64 caller_rip)
 {
-    // ---- Small-allocation slab route -------------------------------
-    // BEFORE g_kheap_lock: the route path takes a route-cache spinlock
-    // and, on slab growth, re-enters KMalloc for the 16 KiB backing
-    // block — lock order is route-cache -> kheap. Keeping the route
-    // check outside the kheap lock keeps that order acyclic (the kheap
-    // itself never calls into the slab). No recursion either: both the
-    // grow (16 KiB) and SlabCacheCreate's own allocations are > 512 B,
-    // so re-entrant KMalloc calls always take the classic path below.
-    if (g_route_enabled && bytes != 0 && bytes <= kSlabRouteMaxBytes)
-    {
-        const u32 route_class = SizeToRouteClass(bytes);
-        void* obj = SlabAlloc(g_route_caches[route_class]);
-        if (obj != nullptr)
-        {
-            auto* base = static_cast<u8*>(obj);
-            // 16 B route header: [0..8) the magic+class discriminator
-            // KFree reads at ptr-16; [8..16) caller RIP, mirroring
-            // ChunkHeader::caller_rip for a future routed-leak walker.
-            *reinterpret_cast<u64*>(base) = EncodeRouteHeader(route_class);
-            *reinterpret_cast<u64*>(base + 8) = reinterpret_cast<u64>(__builtin_return_address(0));
-            // Same trailing red zone as the classic path, immediately
-            // after the class payload; KFree's routed leg verifies it.
-            WriteHeapTrailerCanary(base + kSlabRouteHeaderBytes + kSlabRouteClassBytes[route_class]);
-            ++g_routed_alloc_count;
-            return base + kSlabRouteHeaderBytes;
-        }
-        // Route cache couldn't grow (backing KMalloc OOM) — fall
-        // through to the classic first-fit path rather than failing
-        // a request the freelist might still satisfy.
-    }
-
-    sync::SpinLockRecursiveGuard g_lock(g_kheap_lock);
-    // An empty freelist is NOT out of memory: the size-class bins below may
-    // still hold parked chunks (an exact-size hit, or a drain that refills
-    // the freelist). Only an uninitialised pool bails early -- g_pool_bytes
-    // is 0 until KernelHeapInit, so the size gate below rejects every
-    // request then (deep-pass B24).
-    if (bytes == 0)
-    {
-        return nullptr;
-    }
-    // Reject obviously-insane sizes BEFORE the RoundUp + add below.
-    // Without this gate, `bytes` near u64-max would wrap `needed` to
-    // a tiny value and the chunk-fit loop would happily satisfy the
-    // request from a small free chunk — the caller then writes off
-    // the end. `g_pool_bytes` is the actual ceiling (nothing larger
-    // than the pool itself can ever fit), so use that.
-    if (bytes >= g_pool_bytes)
-    {
-        return nullptr;
-    }
-    // IRQ-disable for the duration of the alloc — bracketing the
-    // freelist + bins mutation matches the rest of the allocator
-    // family (frame allocator, slab). See KheapIrqOff above.
-    KheapIrqOff irq_guard;
-
-    // Round payload up to alignment so a future split also produces an
-    // aligned chunk. Header is already aligned by construction. Add a
-    // trailing red zone so KFree can detect linear overruns past the
-    // user payload — see mm/poison.h.
-    const u64 payload = RoundUp(bytes, kHeapAlignment);
-    const u64 needed = sizeof(ChunkHeader) + payload + kHeapTrailerCanaryBytes;
-
     // ---- Size-class bin fast path ---------------------------------
     // If the requested chunk size lands in a size class AND the bin
     // for that class has a parked chunk, pop it without walking the
@@ -463,7 +422,7 @@ void* KMalloc(u64 bytes)
             --g_bin_count[bin];
             hot->magic = kHeapMagicLive;
             hot->next = nullptr;
-            hot->caller_rip = reinterpret_cast<u64>(__builtin_return_address(0));
+            hot->caller_rip = caller_rip;
             ++g_alloc_count;
             ++g_bin_alloc_hits;
             u8* canary_at = reinterpret_cast<u8*>(hot) + hot->size - kHeapTrailerCanaryBytes;
@@ -491,6 +450,10 @@ void* KMalloc(u64 bytes)
 
             if (cursor->size >= needed)
             {
+                if (g_spare_segment != nullptr && cursor == FirstChunk(g_spare_segment))
+                {
+                    g_spare_segment = nullptr; // about to be used
+                }
                 // Split only if the remainder can hold a complete minimum-sized
                 // allocatable chunk (header + one alignment unit + trailer canary),
                 // matching KFree's minimum-chunk-size floor and avoiding
@@ -529,12 +492,10 @@ void* KMalloc(u64 bytes)
 
                 cursor->magic = kHeapMagicLive;
                 cursor->next = nullptr; // not on freelist anymore
-                // Caller-RIP tagging (plan D6). `__builtin_return_address(0)`
-                // captures the address inside KMalloc's caller right after
-                // its `call kheap+offset`. KMalloc is not inlined (external
-                // linkage in a .cpp), so this attribution is stable. The
-                // shell `heap leaks` command aggregates by this RIP.
-                cursor->caller_rip = reinterpret_cast<u64>(__builtin_return_address(0));
+                // Caller-RIP tagging (plan D6): the address right after the
+                // call to KMalloc. The shell `heap leaks` command aggregates
+                // by this RIP.
+                cursor->caller_rip = caller_rip;
                 ++g_alloc_count;
                 // Stamp the trailing red zone. Sits at chunk_end -
                 // kHeapTrailerCanaryBytes — i.e. immediately after the
@@ -554,6 +515,292 @@ void* KMalloc(u64 bytes)
             continue;
         }
         break;
+    }
+    return nullptr;
+}
+
+// Smallest segment that can hold a chunk of `needed` bytes.
+inline u64 SegmentBytesFor(u64 needed)
+{
+    return RoundUp(needed + sizeof(HeapSegment), kPageSize);
+}
+
+// Decide how much to grow for a chunk of `needed` bytes and count it against
+// the limit, so that CPUs growing at once cannot pass it together. Returns 0 if
+// the limit does not allow it. Caller holds g_kheap_lock.
+u64 ReserveGrowthLocked(u64 needed)
+{
+    const u64 exact = SegmentBytesFor(needed);
+    const u64 room = g_limit_bytes - g_committed_bytes;
+    if (exact > room)
+    {
+        return 0;
+    }
+    u64 bytes = (exact > kKernelHeapStepBytes) ? exact : kKernelHeapStepBytes;
+    if (bytes > room)
+    {
+        bytes = room;
+    }
+    g_committed_bytes += bytes;
+    return bytes;
+}
+
+// Take frames for a new segment: `bytes`, or less if physical memory is too
+// fragmented for that, but always enough for a chunk of `needed` bytes. Returns
+// nullptr if even that fails. Called without g_kheap_lock.
+HeapSegment* NewSegment(u64 bytes, u64 needed)
+{
+    constexpr u64 kFragmentedStepBytes = 256 * 1024;
+    const u64 exact = SegmentBytesFor(needed);
+    for (;;)
+    {
+        // Only the last, smallest size is worth a warning if it fails.
+        const u64 frames = bytes / kPageSize;
+        if (auto phys = (bytes == exact) ? AllocateContiguousFrames(frames) : TryAllocateContiguousFrames(frames); phys)
+        {
+            auto* seg = static_cast<HeapSegment*>(PhysToVirt(phys.value()));
+            *seg = HeapSegment{nullptr, phys.value(), bytes, 0};
+            return seg;
+        }
+        if (bytes == exact)
+        {
+            return nullptr;
+        }
+        bytes = (bytes > kFragmentedStepBytes && exact < kFragmentedStepBytes) ? kFragmentedStepBytes : exact;
+    }
+}
+
+// Add `seg` (nullptr if no frames were found) to the heap as one free chunk and
+// settle the `reserved` bytes ReserveGrowthLocked counted for it. Caller holds
+// g_kheap_lock.
+void AddSegmentLocked(HeapSegment* seg, u64 reserved)
+{
+    g_committed_bytes -= reserved;
+    if (seg == nullptr)
+    {
+        return;
+    }
+    g_committed_bytes += seg->bytes;
+    if (g_segments == nullptr)
+    {
+        g_segments = seg;
+    }
+    else
+    {
+        seg->next = g_segments->next;
+        g_segments->next = seg;
+    }
+    MarkSegmentPages(seg, /*owned=*/true);
+
+    ChunkHeader* chunk = FirstChunk(seg);
+    chunk->size = seg->bytes - sizeof(HeapSegment);
+    chunk->magic = kHeapMagicFree;
+    chunk->caller_rip = 0;
+    g_pool_bytes += chunk->size;
+    (void)FreelistInsertAndCoalesce(chunk);
+}
+
+inline bool WhollyFree(HeapSegment* seg)
+{
+    const ChunkHeader* first = FirstChunk(seg);
+    return first->magic == kHeapMagicFree && first->size == seg->bytes - sizeof(HeapSegment);
+}
+
+// Take the wholly free segment after `prev` out of the heap. Its bins must hold
+// none of its chunks, which "one chunk covers it all" implies. The caller hands
+// it to ReleaseSegment after dropping g_kheap_lock.
+HeapSegment* UnlinkSegmentLocked(HeapSegment* prev)
+{
+    HeapSegment* seg = prev->next;
+    ChunkHeader* chunk = FirstChunk(seg);
+    ChunkHeader** link = &g_freelist;
+    while (*link != chunk)
+    {
+        if (*link == nullptr)
+        {
+            PanicHeapCorrupt("free segment missing from the freelist", chunk);
+        }
+        link = &(*link)->next;
+    }
+    *link = chunk->next;
+    prev->next = seg->next;
+    seg->next = nullptr;
+    if (g_spare_segment == seg)
+    {
+        g_spare_segment = nullptr;
+    }
+    MarkSegmentPages(seg, /*owned=*/false);
+    g_pool_bytes -= chunk->size;
+    g_committed_bytes -= seg->bytes;
+    return seg;
+}
+
+// Called with the free chunk a KFree produced. If it is all of a grown segment,
+// keep the segment as the spare one or unlink and return it. Caller holds
+// g_kheap_lock.
+HeapSegment* TrimAfterFreeLocked(ChunkHeader* chunk)
+{
+    auto* candidate = reinterpret_cast<HeapSegment*>(chunk) - 1;
+    if (reinterpret_cast<u64>(candidate) % kPageSize != 0)
+    {
+        return nullptr; // not the first chunk of any segment
+    }
+    for (HeapSegment* prev = g_segments; prev->next != nullptr; prev = prev->next)
+    {
+        if (prev->next != candidate)
+        {
+            continue;
+        }
+        if (!WhollyFree(candidate))
+        {
+            return nullptr;
+        }
+        if (g_spare_segment == nullptr && candidate->bytes <= kKernelHeapStepBytes)
+        {
+            g_spare_segment = candidate;
+            return nullptr;
+        }
+        return UnlinkSegmentLocked(prev);
+    }
+    return nullptr;
+}
+
+// Give an unlinked segment's frames back (the frame allocator poisons them).
+// Called without g_kheap_lock.
+void ReleaseSegment(HeapSegment* seg)
+{
+    FreeContiguousFrames(seg->phys, seg->bytes / kPageSize);
+}
+
+} // namespace
+
+// ---------------------------------------------------------------------------
+// Public API
+// ---------------------------------------------------------------------------
+void KernelHeapInit()
+{
+    KLOG_TRACE_SCOPE("mm/kheap", "KernelHeapInit");
+    static_assert(kKernelHeapInitialBytes % kPageSize == 0 && kKernelHeapStepBytes % kPageSize == 0,
+                  "Heap sizes must be multiples of the page size");
+
+    g_direct_map = static_cast<const u8*>(PhysToVirt(0));
+    const u64 quarter = TotalFrames() / 4 * kPageSize;
+    g_limit_bytes = (quarter > kKernelHeapMinLimitBytes) ? quarter : kKernelHeapMinLimitBytes;
+    g_alloc_count = 0;
+    g_free_count = 0;
+
+    auto base_phys_r = AllocateContiguousFrames(kKernelHeapInitialBytes / kPageSize);
+    if (!base_phys_r)
+    {
+        PanicHeap("could not allocate contiguous frames for the heap pool");
+    }
+    auto* seg = static_cast<HeapSegment*>(PhysToVirt(base_phys_r.value()));
+    *seg = HeapSegment{nullptr, base_phys_r.value(), kKernelHeapInitialBytes, 0};
+    {
+        sync::SpinLockRecursiveGuard g_lock(g_kheap_lock);
+        AddSegmentLocked(seg, /*reserved=*/0);
+    }
+
+    SerialWrite("[mm] kernel heap online: pool=");
+    SerialWriteHex(g_pool_bytes);
+    SerialWrite(" limit=");
+    SerialWriteHex(g_limit_bytes);
+    SerialWrite(" base_virt=");
+    SerialWriteHex(reinterpret_cast<u64>(seg));
+    SerialWrite(" base_phys=");
+    SerialWriteHex(seg->phys);
+    SerialWrite("\n");
+}
+
+u64 KernelHeapLimitBytes()
+{
+    return g_limit_bytes;
+}
+
+void* KMalloc(u64 bytes)
+{
+    // ---- Small-allocation slab route -------------------------------
+    // BEFORE g_kheap_lock: the route path takes a route-cache spinlock
+    // and, on slab growth, re-enters KMalloc for the 16 KiB backing
+    // block — lock order is route-cache -> kheap. Keeping the route
+    // check outside the kheap lock keeps that order acyclic (the kheap
+    // itself never calls into the slab). No recursion either: both the
+    // grow (16 KiB) and SlabCacheCreate's own allocations are > 512 B,
+    // so re-entrant KMalloc calls always take the classic path below.
+    if (g_route_enabled && bytes != 0 && bytes <= kSlabRouteMaxBytes)
+    {
+        const u32 route_class = SizeToRouteClass(bytes);
+        void* obj = SlabAlloc(g_route_caches[route_class]);
+        if (obj != nullptr)
+        {
+            auto* base = static_cast<u8*>(obj);
+            // 16 B route header: [0..8) the magic+class discriminator
+            // KFree reads at ptr-16; [8..16) caller RIP, mirroring
+            // ChunkHeader::caller_rip for a future routed-leak walker.
+            *reinterpret_cast<u64*>(base) = EncodeRouteHeader(route_class);
+            *reinterpret_cast<u64*>(base + 8) = reinterpret_cast<u64>(__builtin_return_address(0));
+            // Same trailing red zone as the classic path, immediately
+            // after the class payload; KFree's routed leg verifies it.
+            WriteHeapTrailerCanary(base + kSlabRouteHeaderBytes + kSlabRouteClassBytes[route_class]);
+            ++g_routed_alloc_count;
+            return base + kSlabRouteHeaderBytes;
+        }
+        // Route cache couldn't grow (backing KMalloc OOM) — fall
+        // through to the classic first-fit path rather than failing
+        // a request the freelist might still satisfy.
+    }
+
+    if (bytes == 0)
+    {
+        return nullptr;
+    }
+    // Reject obviously-insane sizes BEFORE the RoundUp + add below.
+    // Without this gate, `bytes` near u64-max would wrap `needed` to
+    // a tiny value and the chunk-fit loop would happily satisfy the
+    // request from a small free chunk — the caller then writes off
+    // the end. The limit is 0 until KernelHeapInit, so an uninitialised
+    // heap refuses every request here too (deep-pass B24).
+    if (bytes >= g_limit_bytes)
+    {
+        return nullptr;
+    }
+
+    // Round payload up to alignment so a future split also produces an
+    // aligned chunk. Header is already aligned by construction. Add a
+    // trailing red zone so KFree can detect linear overruns past the
+    // user payload — see mm/poison.h.
+    const u64 payload = RoundUp(bytes, kHeapAlignment);
+    const u64 needed = sizeof(ChunkHeader) + payload + kHeapTrailerCanaryBytes;
+
+    // KMalloc is not inlined (external linkage in a .cpp), so this is the
+    // caller's own address.
+    const u64 caller_rip = reinterpret_cast<u64>(__builtin_return_address(0));
+    u64 reserved = 0;
+    {
+        // IRQ-disable for the duration of the alloc — bracketing the
+        // freelist + bins mutation matches the rest of the allocator
+        // family (frame allocator, slab). See KheapIrqOff above.
+        sync::SpinLockRecursiveGuard g_lock(g_kheap_lock);
+        KheapIrqOff irq_guard;
+        if (void* ptr = AllocChunkLocked(needed, caller_rip); ptr != nullptr)
+        {
+            return ptr;
+        }
+        reserved = ReserveGrowthLocked(needed);
+    }
+    if (reserved != 0)
+    {
+        HeapSegment* seg = NewSegment(reserved, needed);
+        // Add and allocate under one lock hold, so no other CPU can use up the
+        // new segment in between. Without a segment this is a last try: memory
+        // may have been freed meanwhile.
+        sync::SpinLockRecursiveGuard g_lock(g_kheap_lock);
+        KheapIrqOff irq_guard;
+        AddSegmentLocked(seg, reserved);
+        if (void* ptr = AllocChunkLocked(needed, caller_rip); ptr != nullptr)
+        {
+            return ptr;
+        }
     }
 
     // Pool exhausted. Once-per-boot to avoid log floods under sustained
@@ -575,13 +822,102 @@ void* KMalloc(u64 bytes)
     // the offline patch generator wants to insert a nullcheck after.
     // __builtin_return_address(0) from inside this OOM path yields
     // the return address into the immediate caller of KMalloc.
-    const auto upstream = reinterpret_cast<u64>(__builtin_return_address(0));
     (void)::duetos::diag::FixJournalRecordAtCaller(
         ::duetos::diag::FixDetector::SoftFaultRecov, "mm/kheap",
         "kheap OOM: KMalloc returned null; investigate caller's null-handling and pool sizing", bytes,
-        KernelHeapStatsRead().free_bytes, /*severity=*/2, upstream);
+        KernelHeapStatsRead().free_bytes, /*severity=*/2, caller_rip);
     return nullptr;
 }
+
+namespace
+{
+
+// KFree for a classic (not slab-routed) pointer. Returns a segment this free
+// left unused, for the caller to release without the heap lock.
+HeapSegment* FreeChunk(void* ptr)
+{
+    sync::SpinLockRecursiveGuard g_lock(g_kheap_lock);
+    // IRQ-disable for the duration of the free — same rationale
+    // as KMalloc's bracket. The pool-bounds check below doesn't
+    // need locking but the freelist/bin-push paths do.
+    KheapIrqOff irq_guard;
+    if (!InsidePool(ptr))
+    {
+        // Caller-side bug — `ptr` was not handed out by KMalloc.
+        // Debug: panic. Release: log and refuse the free. The
+        // pointer might be from an unrelated arena (frame
+        // allocator, MMIO mapping); freeing it would reach into
+        // memory the heap doesn't own.
+        core::DebugPanicOrWarn("mm/kheap", "KFree pointer outside heap pool");
+        return nullptr;
+    }
+
+    auto* chunk = reinterpret_cast<ChunkHeader*>(static_cast<u8*>(ptr) - sizeof(ChunkHeader));
+    // Documentation-of-invariant: KMalloc lays out every chunk so
+    // that the user pointer sits exactly sizeof(ChunkHeader) past
+    // the header. The arithmetic above is the inverse; if `ptr`
+    // came from KMalloc, `chunk` is now well-formed and the magic
+    // check below should succeed.
+    DEBUG_ASSERT(reinterpret_cast<u64>(chunk) % alignof(ChunkHeader) == 0, "mm/kheap",
+                 "KFree: derived chunk header pointer is misaligned");
+
+    // Magic check first: catches double-free (previous KFree flipped
+    // magic to Free; second KFree sees wrong magic and panics instead
+    // of re-inserting a free chunk into the freelist, which would
+    // eventually hand the same memory out twice) and catches
+    // foreign-KFree on a pointer that isn't from KMalloc.
+    AssertMagic(chunk, kHeapMagicLive, "KFree on chunk without Live magic (double-free / corruption?)");
+
+    // Sanity-check the header. A size below one chunk's worth, above the
+    // whole pool or ending outside heap memory means the magic check passed
+    // by coincidence but the rest of the header is corrupt — safer to halt
+    // than proceed with a bogus size and walk past the end on coalesce.
+    if (chunk->size < sizeof(ChunkHeader) + kHeapAlignment + kHeapTrailerCanaryBytes || chunk->size > g_pool_bytes ||
+        !InsidePool(reinterpret_cast<const u8*>(chunk) + chunk->size - 1))
+    {
+        PanicHeap("KFree on chunk with corrupt size (magic OK, size wild?)");
+    }
+
+    // Trailing red zone — catches linear overruns past the user
+    // payload. Verify before flipping magic so the panic banner
+    // points at a Live chunk (the corruption is the caller's, not
+    // a freelist surprise).
+    const u8* canary_at = reinterpret_cast<const u8*>(chunk) + chunk->size - kHeapTrailerCanaryBytes;
+    if (!CheckHeapTrailerCanary(canary_at))
+    {
+        PanicHeapCorrupt("KFree: trailing red-zone canary corrupt (heap overflow?)", chunk);
+    }
+
+    // Flip to Free BEFORE poisoning so that if poison races with another
+    // thread reading the magic (future SMP concern), the transition is
+    // observable in sensible order.
+    chunk->magic = kHeapMagicFree;
+    PoisonPayload(chunk);
+
+    // ---- Size-class bin fast path ---------------------------------
+    // If this chunk fits a size class AND that class's bin has room,
+    // park it there instead of running the freelist insert + double
+    // coalesce walk. The next KMalloc of the same size pops it
+    // straight back out without any freelist work.
+    {
+        const u32 bin = BinIndexForChunkSize(chunk->size);
+        if (bin != kInvalidBin && g_bin_count[bin] < kBinDepth)
+        {
+            chunk->next = g_bins[bin];
+            chunk->caller_rip = 0;
+            g_bins[bin] = chunk;
+            ++g_bin_count[bin];
+            ++g_free_count;
+            ++g_bin_free_hits;
+            return nullptr;
+        }
+    }
+
+    ++g_free_count;
+    return TrimAfterFreeLocked(FreelistInsertAndCoalesce(chunk));
+}
+
+} // namespace
 
 void KFree(void* ptr)
 {
@@ -651,84 +987,10 @@ void KFree(void* ptr)
         }
     }
 
-    sync::SpinLockRecursiveGuard g_lock(g_kheap_lock);
-    // IRQ-disable for the duration of the free — same rationale
-    // as KMalloc's bracket. The pool-bounds check below doesn't
-    // need locking but the freelist/bin-push paths do.
-    KheapIrqOff irq_guard;
-    if (!InsidePool(ptr))
+    if (HeapSegment* unused = FreeChunk(ptr); unused != nullptr)
     {
-        // Caller-side bug — `ptr` was not handed out by KMalloc.
-        // Debug: panic. Release: log and refuse the free. The
-        // pointer might be from an unrelated arena (frame
-        // allocator, MMIO mapping); freeing it would reach into
-        // memory the heap doesn't own.
-        core::DebugPanicOrWarn("mm/kheap", "KFree pointer outside heap pool");
-        return;
+        ReleaseSegment(unused);
     }
-
-    auto* chunk = reinterpret_cast<ChunkHeader*>(static_cast<u8*>(ptr) - sizeof(ChunkHeader));
-    // Documentation-of-invariant: KMalloc lays out every chunk so
-    // that the user pointer sits exactly sizeof(ChunkHeader) past
-    // the header. The arithmetic above is the inverse; if `ptr`
-    // came from KMalloc, `chunk` is now well-formed and the magic
-    // check below should succeed.
-    DEBUG_ASSERT(reinterpret_cast<u64>(chunk) % alignof(ChunkHeader) == 0, "mm/kheap",
-                 "KFree: derived chunk header pointer is misaligned");
-
-    // Magic check first: catches double-free (previous KFree flipped
-    // magic to Free; second KFree sees wrong magic and panics instead
-    // of re-inserting a free chunk into the freelist, which would
-    // eventually hand the same memory out twice) and catches
-    // foreign-KFree on a pointer that isn't from KMalloc.
-    AssertMagic(chunk, kHeapMagicLive, "KFree on chunk without Live magic (double-free / corruption?)");
-
-    // Sanity-check the header. A size below one chunk's worth or above the
-    // pool means the magic check passed by coincidence but the rest of
-    // the header is corrupt — safer to halt than proceed with a bogus
-    // size and walk past the end of the pool on coalesce.
-    if (chunk->size < sizeof(ChunkHeader) + kHeapAlignment + kHeapTrailerCanaryBytes || chunk->size > g_pool_bytes)
-    {
-        PanicHeap("KFree on chunk with corrupt size (magic OK, size wild?)");
-    }
-
-    // Trailing red zone — catches linear overruns past the user
-    // payload. Verify before flipping magic so the panic banner
-    // points at a Live chunk (the corruption is the caller's, not
-    // a freelist surprise).
-    const u8* canary_at = reinterpret_cast<const u8*>(chunk) + chunk->size - kHeapTrailerCanaryBytes;
-    if (!CheckHeapTrailerCanary(canary_at))
-    {
-        PanicHeapCorrupt("KFree: trailing red-zone canary corrupt (heap overflow?)", chunk);
-    }
-
-    // Flip to Free BEFORE poisoning so that if poison races with another
-    // thread reading the magic (future SMP concern), the transition is
-    // observable in sensible order.
-    chunk->magic = kHeapMagicFree;
-    PoisonPayload(chunk);
-
-    // ---- Size-class bin fast path ---------------------------------
-    // If this chunk fits a size class AND that class's bin has room,
-    // park it there instead of running the freelist insert + double
-    // coalesce walk. The next KMalloc of the same size pops it
-    // straight back out without any freelist work.
-    {
-        const u32 bin = BinIndexForChunkSize(chunk->size);
-        if (bin != kInvalidBin && g_bin_count[bin] < kBinDepth)
-        {
-            chunk->next = g_bins[bin];
-            chunk->caller_rip = 0;
-            g_bins[bin] = chunk;
-            ++g_bin_count[bin];
-            ++g_free_count;
-            ++g_bin_free_hits;
-            return;
-        }
-    }
-
-    FreelistInsertAndCoalesce(chunk);
-    ++g_free_count;
 }
 
 namespace
@@ -741,6 +1003,7 @@ KernelHeapStats CollectHeapStatsLocked(bool include_route_caches)
 {
     KernelHeapStats stats{};
     stats.pool_bytes = g_pool_bytes;
+    stats.limit_bytes = g_limit_bytes;
     stats.alloc_count = g_alloc_count;
     stats.free_count = g_free_count;
     stats.bin_alloc_hits = g_bin_alloc_hits;
@@ -801,7 +1064,10 @@ KernelHeapStats KernelHeapStatsRead()
 SystemMemoryStats SystemMemoryStatsRead()
 {
     const KernelHeapStats heap = KernelHeapStatsRead();
-    return ComputeSystemMemoryStats(TotalFrames(), FreeFramesCount(), HwReservedFrames(), KernelImageFrames(), heap);
+    SystemMemoryStats stats =
+        ComputeSystemMemoryStats(TotalFrames(), FreeFramesCount(), HwReservedFrames(), KernelImageFrames(), heap);
+    stats.installed_bytes = InstalledFrames() * kPageSize;
+    return stats;
 }
 
 bool KernelHeapStatsTryRead(KernelHeapStats* out)
@@ -857,26 +1123,49 @@ void KMallocRouteDrain()
     }
     for (u32 i = 0; i < kSlabRouteClassCount; ++i)
     {
-        (void)SlabCacheDrainAllMagazines(g_route_caches[i]);
+        (void)SlabCacheTrim(g_route_caches[i]);
     }
 }
 
 void KernelHeapDrainBins()
 {
-    // Drain the route caches' magazines across all CPUs first, and BEFORE the
-    // kheap lock (route-cache -> kheap order, same as the alloc path).
+    // Trim the route caches first, and BEFORE the kheap lock (route-cache ->
+    // kheap order, same as the alloc path): empty slabs come back as chunks.
     // Existing memory-pressure call sites (env/autonomic MemReclaim)
     // thereby reclaim both layers with their one existing call.
     KMallocRouteDrain();
 
-    sync::SpinLockRecursiveGuard g_lock(g_kheap_lock);
-    (void)DrainBinsLocked();
+    HeapSegment* released = nullptr;
+    {
+        sync::SpinLockRecursiveGuard g_lock(g_kheap_lock);
+        KheapIrqOff irq_guard;
+        (void)DrainBinsLocked();
+        for (HeapSegment* prev = g_segments; prev != nullptr && prev->next != nullptr;)
+        {
+            if (WhollyFree(prev->next))
+            {
+                HeapSegment* seg = UnlinkSegmentLocked(prev);
+                seg->next = released;
+                released = seg;
+            }
+            else
+            {
+                prev = prev->next;
+            }
+        }
+    }
+    while (released != nullptr)
+    {
+        HeapSegment* next = released->next;
+        ReleaseSegment(released);
+        released = next;
+    }
 }
 
 u32 KernelHeapTopAllocators(HeapLeakEntry* out, u32 out_capacity)
 {
     sync::SpinLockRecursiveGuard g_lock(g_kheap_lock);
-    if (out == nullptr || out_capacity == 0 || g_pool_base == nullptr)
+    if (out == nullptr || out_capacity == 0)
     {
         return 0;
     }
@@ -886,70 +1175,73 @@ u32 KernelHeapTopAllocators(HeapLeakEntry* out, u32 out_capacity)
     }
     u32 distinct = 0;
 
-    // Walk every chunk in the pool (live + free), aggregating live
+    // Walk every chunk of every segment (live + free), aggregating live
     // chunks by their `caller_rip`. The aggregation table is the
     // caller's `out` buffer, used as a fixed-size hash bucket: linear
     // search per chunk, capped at `out_capacity`. Worst case is
     // O(N_chunks * out_capacity), which is fine for the boot-era
     // chunk counts we see today.
-    const u8* pool_end = g_pool_base + g_pool_bytes;
-    const ChunkHeader* c = reinterpret_cast<const ChunkHeader*>(g_pool_base);
-    while (reinterpret_cast<const u8*>(c) < pool_end)
+    for (HeapSegment* seg = g_segments; seg != nullptr; seg = seg->next)
     {
-        if (c->magic != kHeapMagicLive && c->magic != kHeapMagicFree)
+        const u8* segment_end = reinterpret_cast<const u8*>(seg) + seg->bytes;
+        const ChunkHeader* c = FirstChunk(seg);
+        while (reinterpret_cast<const u8*>(c) < segment_end)
         {
-            // Corrupt magic — bail rather than walking off the end.
-            // The runtime checker is the canonical detector for this;
-            // the leak tracker shouldn't double-panic.
-            break;
-        }
-        if (c->size == 0 || c->size > g_pool_bytes)
-        {
-            break;
-        }
-        const auto* next = reinterpret_cast<const ChunkHeader*>(reinterpret_cast<const u8*>(c) + c->size);
-        if (reinterpret_cast<const u8*>(next) < pool_end)
-        {
-            util::PrefetchReadOnce(next);
-        }
-        if (c->magic == kHeapMagicLive)
-        {
-            const u64 rip = c->caller_rip;
-            // Find existing entry for this RIP, or take the first
-            // empty slot.
-            i32 hit = -1;
-            i32 first_empty = -1;
-            for (u32 i = 0; i < out_capacity; ++i)
+            if (c->magic != kHeapMagicLive && c->magic != kHeapMagicFree)
             {
-                if (out[i].count != 0 && out[i].caller_rip == rip)
+                // Corrupt magic — bail rather than walking off the end.
+                // The runtime checker is the canonical detector for this;
+                // the leak tracker shouldn't double-panic.
+                break;
+            }
+            if (c->size == 0 || c->size > g_pool_bytes)
+            {
+                break;
+            }
+            const auto* next = reinterpret_cast<const ChunkHeader*>(reinterpret_cast<const u8*>(c) + c->size);
+            if (reinterpret_cast<const u8*>(next) < segment_end)
+            {
+                util::PrefetchReadOnce(next);
+            }
+            if (c->magic == kHeapMagicLive)
+            {
+                const u64 rip = c->caller_rip;
+                // Find existing entry for this RIP, or take the first
+                // empty slot.
+                i32 hit = -1;
+                i32 first_empty = -1;
+                for (u32 i = 0; i < out_capacity; ++i)
                 {
-                    hit = static_cast<i32>(i);
-                    break;
+                    if (out[i].count != 0 && out[i].caller_rip == rip)
+                    {
+                        hit = static_cast<i32>(i);
+                        break;
+                    }
+                    if (out[i].count == 0 && first_empty < 0)
+                    {
+                        first_empty = static_cast<i32>(i);
+                    }
                 }
-                if (out[i].count == 0 && first_empty < 0)
+                if (hit >= 0)
                 {
-                    first_empty = static_cast<i32>(i);
+                    out[hit].bytes += c->size;
+                    ++out[hit].count;
                 }
+                else if (first_empty >= 0)
+                {
+                    out[first_empty].caller_rip = rip;
+                    out[first_empty].bytes = c->size;
+                    out[first_empty].count = 1;
+                    ++distinct;
+                }
+                // No room for a new RIP and not a match — silently drop.
+                // Leak ranking is best-effort; missing the long tail is
+                // fine, missing the head is what we'd worry about, and
+                // a head-of-distribution RIP would land in the table on
+                // its first allocation.
             }
-            if (hit >= 0)
-            {
-                out[hit].bytes += c->size;
-                ++out[hit].count;
-            }
-            else if (first_empty >= 0)
-            {
-                out[first_empty].caller_rip = rip;
-                out[first_empty].bytes = c->size;
-                out[first_empty].count = 1;
-                ++distinct;
-            }
-            // No room for a new RIP and not a match — silently drop.
-            // Leak ranking is best-effort; missing the long tail is
-            // fine, missing the head is what we'd worry about, and
-            // a head-of-distribution RIP would land in the table on
-            // its first allocation.
+            c = reinterpret_cast<const ChunkHeader*>(reinterpret_cast<const u8*>(c) + c->size);
         }
-        c = reinterpret_cast<const ChunkHeader*>(reinterpret_cast<const u8*>(c) + c->size);
     }
 
     // Selection-sort: small N (out_capacity == 32 in the shell) means
@@ -1195,6 +1487,25 @@ void KernelHeapSelfTest()
     }
     KFree(canary_probe);
     SerialWrite("  red-zone   : trailer canary verified + tamper detection OK\n");
+
+    // Growth: a request larger than the whole pool takes a new segment, and
+    // the drain gives it back.
+    {
+        const u64 pool_before = g_pool_bytes;
+        void* grown = KMalloc(kKernelHeapInitialBytes);
+        if (grown == nullptr || g_pool_bytes <= pool_before)
+        {
+            PanicHeap("self-test: heap did not grow for a large request");
+        }
+        KFree(grown);
+        KernelHeapDrainBins();
+        const KernelHeapStats shrunk = KernelHeapStatsRead();
+        if (shrunk.pool_bytes != pool_before || shrunk.free_bytes != pool_before)
+        {
+            PanicHeap("self-test: heap did not shrink back");
+        }
+        SerialWrite("  growth     : one segment added and given back\n");
+    }
 
     SerialWrite("[mm] kernel heap self-test OK\n");
 }

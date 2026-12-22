@@ -25,11 +25,11 @@ thread with its own 64 KiB stack on the spawning CPU's runqueue. Sleep
 / wait queues / mutexes layer on top.
 
 Cross-CPU work routing: every Task carries a `last_cpu` field updated
-on every `Schedule()` switch-in. `RunqueuePush(t)` enqueues on
-`t->last_cpu`'s runqueue (cache affinity) and fires a reschedule-IPI
-(vector `0xF8`, see `arch::SmpSendReschedIpi`) at the target CPU when
-it's not the current one — wake-to-run latency drops from ~10 ms (next
-tick) to microseconds.
+on every `Schedule()` switch-in. `RunqueuePush(t)` picks a CPU for a
+woken task (see **Wake placement** below), enqueues it there and fires a
+reschedule-IPI (vector `0xF8`, see `arch::SmpSendReschedIpi`) at the
+target CPU when it's not the current one — wake-to-run latency drops
+from ~10 ms (next tick) to microseconds.
 
 Idle CPUs steal: when `RunqueuePopRunnable` finds the local runqueue
 empty, `StealNormalFromPeer` walks peer CPUs round-robin and lifts one
@@ -67,7 +67,7 @@ previous `Schedule()` return address (for a resumed task) or
 The IRQ dispatcher's order is fixed:
 
 ```cpp
-handler();                                  // TimerHandler sets need_resched
+handler();                                  // may set need_resched
 if (vector != 0xFF) LapicEoi();             // ack THIS IRQ first
 if (sched::TakeNeedResched()) Schedule();   // may context-switch
 ```
@@ -75,6 +75,42 @@ if (sched::TakeNeedResched()) Schedule();   // may context-switch
 EOI **must** come before `Schedule()`. Otherwise the LAPIC's in-service
 bit for vector 0x20 stays set across the switch, the next timer tick
 on this CPU is suppressed, and the kernel hangs after a single tick.
+
+## When a Tick Enters the Scheduler
+
+Every CPU ticks at 100 Hz, but a tick asks for a scheduler pass only if
+the pass could change what the CPU runs (`SchedTickRequestPass`, rule in
+`load::TickWantsPass`, `kernel/sched/sched_load_policy.h`):
+
+- a task is queued on this CPU, so tasks that share a CPU still take
+  turns every tick;
+- this CPU is idle and a task is queued on another one, which it may
+  steal;
+- the current task may not go on here: suspended, quiesced for a fork,
+  moved off this CPU by its affinity, or this CPU is parking for S3;
+- `kTickSafetyPeriod` (10) ticks went by without a pass. This bounds the
+  delay if a wake is ever queued without a reschedule request.
+
+MLFQ demotion, SCHED_RR expiry, the RT budget and the CPU-time budget
+request their own pass. A pass that finds nothing queued keeps the
+current task instead of switching to the idle task and back. `SchedYield`
+still lets the idle task in, because kernel code that polls with it
+relies on the CPU resting between two looks. A yielding task is queued on
+the CPU it runs on (`load::YieldStaysOnCpu`), without the idle-CPU search
+of a wake. It goes on when that CPU next enters the scheduler or when
+another idle CPU steals it, mostly at a tick. A lone polling task on four
+CPUs so gets 300 to 500 looks per second, and often changes CPU by such a
+steal.
+
+`IdleMain` is also what drains a CPU's RCU callbacks, so a CPU that one
+task keeps for itself does not drain them. See the limits in
+[Synchronization](Synchronization.md#known-limits--gaps).
+
+The soft-lockup detector counts ticks on which it sees the same task. A
+task alone on a CPU is seen on every tick without being stuck, so the
+count restarts whenever the scheduler ran since the last tick and left
+nothing queued (`load::RunsAloneByChoice`). A task that keeps the
+scheduler out, or keeps the CPU while others wait, is still reported.
 
 ## First-run IF=0 Trap
 
@@ -241,6 +277,23 @@ affinity-pinned to their owning CPU. A residual heavy-churn SMP
 double-run remains — see the Roadmap entry "SMP task double-run
 under heavy scheduler churn".
 
+**Wake placement** (`PickClusterPlacement`): a woken task goes to an
+idle CPU if its affinity allows one. `load::PickIdleCpu`
+(`kernel/sched/sched_load_policy.h`) tries, in this order:
+
+1. the CPU it last ran on, whose caches are warm;
+2. a CPU in the same cluster whose whole physical core is idle;
+3. any idle CPU in the same cluster;
+4. the same two steps outside the cluster.
+
+Within a step P-cores come before E-cores, and the search starts behind
+the last CPU so wakes spread. "Idle" is `g_cpus_idle`: the CPU runs its
+idle task and nothing is queued on it. Queueing a task takes the CPU out
+of the set, so two wakes in a row do not pick the same one. Queue length
+alone is not enough, because a CPU busy with one task has an empty queue.
+When no allowed CPU is idle, the last CPU keeps the task unless a peer in
+its cluster has `kClusterPlacementMargin` (2) less load.
+
 **Work-stealing**: when `RunqueuePopRunnable` finds the local
 runqueue empty, `StealNormalFromPeer` walks peer CPUs round-robin
 (starting from `cpu_id+1`) and lifts the head of the first non-empty
@@ -257,18 +310,25 @@ IDs are assigned at boot.
 
 **Periodic active balancing**: covers the case neither wake
 placement nor work-stealing can — two CPUs both busy with
-long-running tasks, neither going idle, no new wake events. Fired
-from `OnTimerTick` every `kBalancePeriodTicks` (8 ticks ≈ 80 ms at
-100 Hz), phase-shifted by `cpu_id` so different CPUs balance on
-different ticks. Migrates one Ready task from the heaviest
-same-cluster peer when `peer.runq_normal_len ≥ self.runq_normal_len
-+ kBalanceMargin` (margin = 4). After one migration the delta drops
-to 2, which equals `kClusterPlacementMargin` — the wake-side floor
-— so the system settles without oscillation.
+long-running tasks, neither going idle, no new wake events. Every CPU
+runs the pass from its own timer tick (`BalanceOnTick`, called by
+`OnTimerTick` on the boot CPU and by `OnApTimerTick` on the others),
+once per `kBalancePeriodTicks` (8 ticks ≈ 80 ms at 100 Hz), with the
+period shifted by `cpu_id` so CPUs balance on different ticks. The
+pass pulls toward the CPU that runs it, so a CPU without a tick pass
+gets no help from the balancer. `sched_load_policy.h` compares period
+numbers instead of testing for one exact tick, because an AP samples
+the boot CPU's tick count and may see a value twice or miss one. A
+pass asked for by `SchedRequestActiveBalance` runs at the CPU's next
+tick and leaves the period alone.
 
-Cross-cluster active migration is intentionally absent: the cache
-penalty for crossing a NUMA / package boundary dwarfs the imbalance
-cost. Cross-cluster idle peers are handled by work-stealing's pass 1.
+The pass migrates one Ready task from the peer with the highest
+distance-weighted excess load, if that excess reaches
+`TopologyBalanceMarginForDistance(kBalanceMargin, distance)`: 4 within
+a NUMA node, more for a remote node, so work crosses nodes only when
+the imbalance pays for remote memory. After one migration the delta
+drops to 2, which equals `kClusterPlacementMargin` — the wake-side
+floor — so the system settles without oscillation.
 
 **Hard CPU affinity**: each `Task` carries a `u32 affinity_mask`
 (bit `1u << cpu_id` = allowed). The default is the `kAffinityAll`
@@ -291,9 +351,10 @@ mask narrows migrates at its next reschedule, not instantly (no
 cross-CPU preemption kick in v0). `SchedSetAffinity(t, cpu)` remains
 as a one-CPU convenience wrapper over `SchedSetAffinityMask`.
 
-**SMT-aware placement**: `EffectiveLoad(p)` returns `p->runq_normal_len`
-plus `kSmtSiblingPenalty` (2) when an SMT sibling of `p` (a CPU with
-the same `cpu::Topology::core_group`) already has Normal-band work.
+**SMT-aware placement**: `EffectiveLoad(p)` returns the Normal tasks on
+`p`, queued and running, plus `kSmtSiblingPenalty` (2) when an SMT
+sibling of `p` (a CPU with the same `cpu::Topology::core_group`) already
+has Normal-band work, queued or running.
 `PickClusterPlacement` and `PickBalanceVictim` compare effective load
 instead of raw length, so under light load runnable threads spread
 across distinct physical cores before two land on the SMT siblings of
@@ -306,8 +367,7 @@ is going idle), so giving it work can never produce a two-on-one-core
 result, and weighting it would only risk the byte-for-byte non-SMT
 ordering invariant. On non-SMT / undecoded CPUs the penalty is always
 0 (`core_group == kTopologyUnknownCoreGroup` or `smt_sibling_count ==
-0`), so every decision is byte-for-byte identical to the pre-SMT
-scheduler. The default QEMU smoke topology exposes SMT
+0`). The default QEMU smoke topology exposes SMT
 (`-smp 4,sockets=1,cores=2,threads=2`); `DUETOS_SMP=4` reproduces the
 flat non-SMT boot.
 
@@ -327,7 +387,18 @@ real hardware.
 
 Boot self-tests (Phase::Userland): `sched-loadbalance-selftest`
 verifies the balancer decision function — same-cluster scoping, margin
-threshold, UP short-circuit. `smt-placement-selftest` verifies the
+threshold, UP short-circuit. `sched-apbalance-selftest` runs real tasks
+on two APs: every CPU must run a periodic pass and consume a forced one,
+and a busy AP must pull a task from a busier peer.
+`sched-wakeidle-selftest` wakes a task from a busy CPU up to 60 times; of the
+wakes that had an idle CPU to go to, all but one in ten (at least one)
+must take it. It SKIPs below 3 CPUs, or when fewer than 5 wakes had an
+idle CPU.
+`sched-tickpass-selftest` pins one hog to a CPU and expects almost no
+tick passes, then adds a second and expects an even split.
+`sched-yieldrest-selftest` lets one unpinned task poll with `SchedYield`
+on an idle machine and bounds how often it runs. The pure decisions
+are tabled in `tests/host/test_sched_load_policy.cpp`. `smt-placement-selftest` verifies the
 `EffectiveLoad` sibling penalty, that `PickClusterPlacement` prefers a
 fully-idle physical core over an SMT sibling of a busy core, the
 non-SMT identity, and the one-`smt_primary`-per-`core_group`

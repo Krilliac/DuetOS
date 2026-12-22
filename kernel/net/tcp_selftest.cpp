@@ -369,9 +369,8 @@ bool TestSackEmission()
     t.mss_send = kDefaultMss;
 
     // Single-block: one out-of-order segment.
-    t.oo_queue[0].in_use = true;
-    t.oo_queue[0].seq = 1500;
-    t.oo_queue[0].len = 100;
+    t.oo_count = 1;
+    t.oo_ranges[0] = {1500, 1600};
 
     u8 buf[40];
     const u32 opt_len = BuildOptions(t, kFlagAck, buf);
@@ -417,7 +416,7 @@ bool TestSackEmission()
         return false;
 
     // Reset OoO state; no blocks should be emitted when queue is empty.
-    t.oo_queue[0].in_use = false;
+    t.oo_count = 0;
     const u32 opt_len_empty = BuildOptions(t, kFlagAck, buf);
     for (u32 i = 0; i < opt_len_empty;)
     {
@@ -441,9 +440,8 @@ bool TestSackEmission()
 
     // peer_supports_sack=false → never emit SACK even with OoO data.
     t.peer_supports_sack = false;
-    t.oo_queue[0].in_use = true;
-    t.oo_queue[0].seq = 2000;
-    t.oo_queue[0].len = 50;
+    t.oo_count = 1;
+    t.oo_ranges[0] = {2000, 2050};
     const u32 opt_len_decl = BuildOptions(t, kFlagAck, buf);
     for (u32 i = 0; i < opt_len_decl;)
     {

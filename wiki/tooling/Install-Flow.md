@@ -3,10 +3,12 @@
 > **Audience:** anyone who wants to drop a vendored Windows PE
 > (game, tool, library) onto DuetOS without rebuilding the kernel.
 >
-> **Status:** end-to-end pipeline working over HTTP today; HTTPS
-> negotiates TLS 1.3 (X25519, `TLS_AES_128_GCM_SHA256`) or TLS 1.2
-> ECDHE-ECDSA / ECDHE-RSA / RSA with a chain check against the embedded
-> root store — see [TLS Roadmap](../networking/TLS-Roadmap.md).
+> **Status:** single files up to 256 KiB can be fetched and run today;
+> the zip step works only for archives of at most 512 bytes. `wget` over
+> HTTPS speaks TLS 1.2 only (ECDHE-ECDSA / ECDHE-RSA / RSA with
+> AES-128-GCM) with a chain check against the embedded root store; a
+> TLS 1.3-only server is refused. See
+> [TLS Roadmap](../networking/TLS-Roadmap.md).
 
 ## The shape of the flow
 
@@ -19,13 +21,15 @@ vendored binary blob.
 
 ## Commands
 
+`fatmkdir`, `wget`, `unzip` and `peexec` need an administrator session.
+
 | Step | Command | Notes |
 |------|---------|-------|
-| Fetch | `wget http://host/foo.zip /downloads/foo.zip` | HTTP works. HTTPS works (TLS 1.3, or TLS 1.2 ECDHE/RSA). Reports Content-Type / Content-Length, decodes `Transfer-Encoding: chunked`, surfaces `Location:` on 3xx without auto-following. |
-| Verify | `sha256sum /downloads/foo.zip` <br> `crc32 /downloads/foo.zip` | Streams via Fat32ReadFileStream — no scratch-cap. SHA-256 is the canonical published hash; CRC-32 is fast sanity. |
-| Extract | `unzip /downloads/foo.zip` | Lands at `/unzip/<archive>/...` on FAT32 vol 0. Auto-mkdirs intermediate directories so nested zip entries work. |
-| Install | `cp /unzip/foo/foo.dll /lib/foo.dll` <br> (or extract a zip whose entries land directly under `/lib/`) | Any `.dll` under FAT32 `/lib/` is auto-preloaded into every PE process. |
-| Launch | `exec /unzip/foo/foo.exe` <br> or Files-app double-click | Files app picks up `.exe` / `.elf` extensions on Enter and routes to `SpawnPeFile` / `SpawnElfFile`. |
+| Fetch | `wget http://host/myapp.exe /apps/myapp.exe` <br> `wget http://host/some.dll /lib/some.dll` (or put the DLL beside the .exe) | HTTP works. HTTPS works over TLS 1.2 (ECDHE/RSA) only; a TLS 1.3-only server fails. `wget` keeps at most 256 KiB of response, headers included; a larger file is truncated and still reported as saved. Decodes `Transfer-Encoding: chunked`, surfaces `Location:` on 3xx without auto-following. |
+| Verify | `sha256sum /apps/myapp.exe` <br> `crc32 /apps/myapp.exe` | SHA-256 is the canonical published hash; CRC-32 is fast sanity. |
+| Extract | `unzip /fat/downloads/foo.zip` | Entries land at `/unzip/<entry-path>` on FAT32 vol 0; intermediate directories are created. Archive max 512 bytes (a larger one is reported as `NOT A ZIP / OPEN FAILED`), entry max 1 MiB. |
+| Install | (no copy step) | `cp` writes only to `/tmp/<name>`, so fetch DLLs straight into `/lib/`. Any `.dll` under FAT32 `/lib/` is auto-preloaded into every PE process. |
+| Launch | `peexec /apps/myapp.exe` <br> or Files-app double-click | `peexec` is the PE command; `exec` is the ELF loader. The Files app picks up `.exe` / `.elf` extensions on Enter and routes to `SpawnPeFile` / `SpawnElfFile`. |
 
 ## How the DLL pickup works
 
@@ -50,53 +54,46 @@ loader sees it everywhere.
 
 ## Limits the user should know about
 
-- **HTTPS reach** — TLS 1.3 and TLS 1.2 ECDHE/RSA (AES-128-GCM only)
-  are supported; a server that offers no such suite, or a chain that
-  does not validate against the embedded root store, is refused. See
-  the [TLS Roadmap](../networking/TLS-Roadmap.md) for known limits.
-- **No SAN walk yet** — `wget https://...` verifies the leaf
-  cert's CN against the URL hostname. A cert that only carries
-  the hostname in a Subject Alternative Name extension (the
-  modern norm) fails verification. Test with hosts where the
-  CN matches.
-- **DLL chains** — DuetOS's `DllLoad` does not yet walk the
-  loaded DLL's own import table. A DLL with imports of its
-  own loads OK but crashes when its first import is called.
-  Vendoring large frameworks (Unity, Mono, .NET) is gated on
-  this slice landing.
-- **No SAN wildcard** — `*.example.com` in the cert's CN does
-  not match `foo.example.com`. Exact-match only.
+- **HTTPS reach** — `wget` speaks TLS 1.2 only (ECDHE-ECDSA /
+  ECDHE-RSA / RSA with AES-128-GCM). A TLS 1.3-only server, a server
+  that offers no such suite, or a chain that does not validate against
+  the embedded root store is refused. See the
+  [TLS Roadmap](../networking/TLS-Roadmap.md) for known limits.
+- **Host name check** — the URL's host name is checked against the
+  certificate's Subject Alternative Name (a leftmost `*.` wildcard is
+  allowed); the CN is used only when the certificate has no SAN. An IP
+  address matches only an IP entry in the SAN.
+- **Download size** — `wget` keeps at most 256 KiB of response,
+  headers included.
+- **Side-by-side DLLs** — DLLs are also loaded from the .exe's own
+  directory, with their own imports, up to 6 levels deep.
 - **FAT32 `/lib/` is volume 0** — the first mounted FAT32
   volume. Adding multi-volume support is a follow-on.
-- **Kernel-side DLL cache leaks** — disk-loaded DLL bytes are
-  KMalloc'd once and never freed. 16-slot cache, ~64 MiB
-  cap per DLL. Acceptable for v0; a real refcount + LRU is
-  a follow-on.
+- **DLL cache** — disk DLLs are cached in 48 refcounted slots, 80 MiB
+  in total, 64 MiB per DLL; unused entries are evicted
+  least-recently-used.
 
 ## Worked example
 
 ```bash
+# Run in an administrator session: fatmkdir, wget and peexec refuse otherwise.
+
 # Verify network reach first.
 ping 10.0.2.3              # gateway
 nslookup files.example.com # DNS
 ifconfig                   # link / IP / gateway / DNS
 
 # Fetch + verify.
-wget http://files.example.com/myapp-1.0.zip /downloads/myapp.zip
-sha256sum /downloads/myapp.zip   # compare against published hash
-crc32 /downloads/myapp.zip
-
-# Extract.
-unzip /downloads/myapp.zip
-# files now live under /unzip/myapp/...
-
-# Install DLLs into the kernel-visible /lib/.
+fatmkdir /apps
 fatmkdir /lib
-cp /unzip/myapp/some.dll /lib/some.dll
+wget http://files.example.com/myapp.exe /apps/myapp.exe
+wget http://files.example.com/some.dll /lib/some.dll
+sha256sum /apps/myapp.exe      # compare against published hash
+crc32 /apps/myapp.exe
 
 # Launch.
-exec /unzip/myapp/myapp.exe
-# OR open the Files app, navigate to /unzip/myapp/myapp.exe,
+peexec /apps/myapp.exe
+# OR open the Files app, navigate to /apps/myapp.exe,
 # press Enter.
 ```
 

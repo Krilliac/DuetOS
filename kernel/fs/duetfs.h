@@ -32,7 +32,8 @@ Device MakeMemoryDevice(u8* buf, usize len, bool read_only);
 /// (registered in kernel/drivers/storage/block.h). Sector
 /// translation lives inside this adapter — the Rust crate always
 /// sees 4 KiB blocks. `block_handle` must be a valid handle whose
-/// sector_size divides 4096.
+/// sector_size divides 4096. The Device is pinned to the medium behind the
+/// handle now: if the handle is re-registered, its transfers fail.
 Device MakeBlockHandleDevice(u32 block_handle);
 
 /// Generation-checked sibling of `MakeBlockHandleDevice`: routes every 4 KiB

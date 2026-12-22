@@ -4,10 +4,10 @@
 >
 > **Execution context:** Userland — DLLs run in the target process's user-mode context
 >
-> **Maturity:** 44 production DLLs in tree, all preloaded on real
-> hardware; 9 preload entries (7 non-essential production DLLs +
-> 2 `customdll*` fixtures) are skipped under `arch::IsEmulator()`
-> to keep CI runs short
+> **Maturity:** production DLLs are preloaded on real hardware (counts:
+> Project Statistics in [Home](../Home.md)); entries marked
+> `essential=false` are skipped under `arch::IsEmulator()` to keep CI
+> runs short
 
 ## Overview
 
@@ -17,7 +17,7 @@ They are *not* parallel subsystems — there is one TCP stack in the
 kernel, one VFS, one registry, one window manager. The DLLs marshal
 Win32 calls into syscalls and trust the kernel's return.
 
-## DLL Inventory (44 production DLLs)
+## DLL Inventory
 
 | Group | DLLs |
 |-------|------|
@@ -30,18 +30,19 @@ Win32 calls into syscalls and trust the kernel's return.
 | DirectX surface | `d3d9`, `d3d11`, `d3d12`, `dxgi`, `d2d1`, `dwrite`, `dinput8`, `ddraw`, `d3dcompiler` |
 | Vulkan | `vulkan-1` |
 
-Total: ~1100 exports across the 44 production DLLs (plus 2
-`customdll*` test fixtures used by the dev-time export-resolver
-smoke). For per-DLL drilldown, LOC, and per-method REAL / GAP /
+DLL and export counts are in Project Statistics in
+[Home](../Home.md). Two `customdll*` test fixtures serve the dev-time
+export-resolver
+smoke. For per-DLL drilldown, LOC, and per-method REAL / GAP /
 STUB / MISSING status, see
 [`Win32-Surface-Status`](../reference/Win32-Surface-Status.md).
 
 ### PE32 (32-bit) variants
 
-Thirteen DLLs ship a parallel 32-bit (`i386`) build under a `_32`
+Some DLLs ship a parallel 32-bit (`i386`) build under a `_32`
 suffix so a WoW64-shaped PE32 import table resolves against a
-matching PE32 image. These are not counted in the 44 production
-total — they are alternate-arch builds of DLLs already in the list:
+matching PE32 image. They are alternate-arch builds of DLLs already
+in the list. Among them:
 
 `advapi32_32`, `bcrypt_32`, `comctl32_32`, `comdlg32_32`,
 `crypt32_32`, `gdi32_32`, `iphlpapi_32`, `kernel32_32`,
@@ -195,27 +196,27 @@ named export is real. Page-level limits:
 
 | DLL | Exports (approx) | Path |
 |-----|------------------|------|
-| `advapi32_32` | 94 | `userland/libs/advapi32_32/` |
-| `advapi32` | 149 | `userland/libs/advapi32/` |
+| `advapi32` | 154 | `userland/libs/advapi32/` |
+| `advapi32_32` | 99 | `userland/libs/advapi32_32/` |
 | `avrt` | 5 | `userland/libs/avrt/` |
+| `bcrypt` | 13 | `userland/libs/bcrypt/` |
 | `bcrypt_32` | 1 | `userland/libs/bcrypt_32/` |
 | `bcryptprimitives` | 1 | `userland/libs/bcryptprimitives/` |
-| `bcrypt` | 13 | `userland/libs/bcrypt/` |
-| `comctl32_32` | 5 | `userland/libs/comctl32_32/` |
 | `comctl32` | 58 | `userland/libs/comctl32/` |
-| `comdlg32_32` | 1 | `userland/libs/comdlg32_32/` |
+| `comctl32_32` | 5 | `userland/libs/comctl32_32/` |
 | `comdlg32` | 19 | `userland/libs/comdlg32/` |
+| `comdlg32_32` | 1 | `userland/libs/comdlg32_32/` |
 | `comtest` | 2 | `userland/libs/comtest/` |
-| `crypt32_32` | 10 | `userland/libs/crypt32_32/` |
 | `crypt32` | 49 | `userland/libs/crypt32/` |
-| `customdll2` | 4 | `userland/libs/customdll2/` |
+| `crypt32_32` | 10 | `userland/libs/crypt32_32/` |
 | `customdll` | 3 | `userland/libs/customdll/` |
+| `customdll2` | 4 | `userland/libs/customdll2/` |
 | `d2d1` | 1 | `userland/libs/d2d1/` |
 | `d3d11` | 5 | `userland/libs/d3d11/` |
 | `d3d12` | 5 | `userland/libs/d3d12/` |
 | `d3d9` | 3 | `userland/libs/d3d9/` |
-| `d3dcompiler_47` | 4 | `userland/libs/d3dcompiler_47/` |
 | `d3dcompiler` | 0 | `userland/libs/d3dcompiler/` |
+| `d3dcompiler_47` | 4 | `userland/libs/d3dcompiler_47/` |
 | `dbghelp` | 36 | `userland/libs/dbghelp/` |
 | `ddraw` | 4 | `userland/libs/ddraw/` |
 | `dinput8` | 1 | `userland/libs/dinput8/` |
@@ -225,66 +226,66 @@ named export is real. Page-level limits:
 | `dwrite` | 1 | `userland/libs/dwrite/` |
 | `dxgi` | 6 | `userland/libs/dxgi/` |
 | `faultrep` | 3 | `userland/libs/faultrep/` |
-| `gdi32_32` | 80 | `userland/libs/gdi32_32/` |
 | `gdi32` | 127 | `userland/libs/gdi32/` |
+| `gdi32_32` | 80 | `userland/libs/gdi32_32/` |
 | `gdiplus` | 51 | `userland/libs/gdiplus/` |
 | `hid` | 26 | `userland/libs/hid/` |
-| `imm32_32` | 20 | `userland/libs/imm32_32/` |
 | `imm32` | 31 | `userland/libs/imm32/` |
-| `iphlpapi_32` | 4 | `userland/libs/iphlpapi_32/` |
+| `imm32_32` | 20 | `userland/libs/imm32_32/` |
 | `iphlpapi` | 57 | `userland/libs/iphlpapi/` |
-| `kernel32_32` | 253 | `userland/libs/kernel32_32/` |
-| `kernel32` | 626 | `userland/libs/kernel32/` |
+| `iphlpapi_32` | 4 | `userland/libs/iphlpapi_32/` |
+| `kernel32` | 627 | `userland/libs/kernel32/` |
+| `kernel32_32` | 255 | `userland/libs/kernel32_32/` |
 | `kernelbase` | 0 | `userland/libs/kernelbase/` |
 | `mmdevapi` | 3 | `userland/libs/mmdevapi/` |
 | `mpr` | 17 | `userland/libs/mpr/` |
 | `msimg32` | 5 | `userland/libs/msimg32/` |
 | `msvcp140` | 203 | `userland/libs/msvcp140/` |
-| `msvcrt_32` | 152 | `userland/libs/msvcrt_32/` |
 | `msvcrt` | 212 | `userland/libs/msvcrt/` |
-| `ntdll_32` | 83 | `userland/libs/ntdll_32/` |
+| `msvcrt_32` | 152 | `userland/libs/msvcrt_32/` |
 | `ntdll` | 621 | `userland/libs/ntdll/` |
-| `ole32_32` | 28 | `userland/libs/ole32_32/` |
+| `ntdll_32` | 83 | `userland/libs/ntdll_32/` |
 | `ole32` | 52 | `userland/libs/ole32/` |
+| `ole32_32` | 28 | `userland/libs/ole32_32/` |
 | `oleaut32` | 14 | `userland/libs/oleaut32/` |
-| `opengl32_32` | 88 | `userland/libs/opengl32_32/` |
 | `opengl32` | 111 | `userland/libs/opengl32/` |
+| `opengl32_32` | 88 | `userland/libs/opengl32_32/` |
 | `powrprof` | 13 | `userland/libs/powrprof/` |
 | `psapi` | 45 | `userland/libs/psapi/` |
 | `riched32` | 2 | `userland/libs/riched32/` |
-| `rpcrt4_32` | 14 | `userland/libs/rpcrt4_32/` |
 | `rpcrt4` | 35 | `userland/libs/rpcrt4/` |
+| `rpcrt4_32` | 14 | `userland/libs/rpcrt4_32/` |
 | `secur32` | 34 | `userland/libs/secur32/` |
 | `setupapi` | 45 | `userland/libs/setupapi/` |
 | `shcore` | 6 | `userland/libs/shcore/` |
-| `shell32_32` | 4 | `userland/libs/shell32_32/` |
 | `shell32` | 33 | `userland/libs/shell32/` |
-| `shlwapi_32` | 1 | `userland/libs/shlwapi_32/` |
+| `shell32_32` | 4 | `userland/libs/shell32_32/` |
 | `shlwapi` | 48 | `userland/libs/shlwapi/` |
-| `steam_api_32` | 135 | `userland/libs/steam_api_32/` |
+| `shlwapi_32` | 1 | `userland/libs/shlwapi_32/` |
 | `steam_api` | 135 | `userland/libs/steam_api/` |
+| `steam_api_32` | 135 | `userland/libs/steam_api_32/` |
 | `sxslib` | 2 | `userland/libs/sxslib/` |
-| `ucrtbase_32` | 239 | `userland/libs/ucrtbase_32/` |
 | `ucrtbase` | 390 | `userland/libs/ucrtbase/` |
+| `ucrtbase_32` | 239 | `userland/libs/ucrtbase_32/` |
 | `uiautomationcore` | 12 | `userland/libs/uiautomationcore/` |
+| `user32` | 385 | `userland/libs/user32/` |
 | `user32_32` | 177 | `userland/libs/user32_32/` |
-| `user32` | 383 | `userland/libs/user32/` |
 | `userenv` | 27 | `userland/libs/userenv/` |
 | `uxtheme` | 41 | `userland/libs/uxtheme/` |
+| `vcruntime140` | 44 | `userland/libs/vcruntime140/` |
 | `vcruntime140_1` | 0 | `userland/libs/vcruntime140_1/` |
 | `vcruntime140_32` | 26 | `userland/libs/vcruntime140_32/` |
-| `vcruntime140` | 44 | `userland/libs/vcruntime140/` |
-| `version_32` | 10 | `userland/libs/version_32/` |
 | `version` | 16 | `userland/libs/version/` |
+| `version_32` | 10 | `userland/libs/version_32/` |
 | `vulkan_1` | 0 | `userland/libs/vulkan_1/` |
 | `winhttp` | 35 | `userland/libs/winhttp/` |
-| `wininet_32` | 19 | `userland/libs/wininet_32/` |
 | `wininet` | 55 | `userland/libs/wininet/` |
-| `winmm_32` | 20 | `userland/libs/winmm_32/` |
+| `wininet_32` | 19 | `userland/libs/wininet_32/` |
 | `winmm` | 32 | `userland/libs/winmm/` |
+| `winmm_32` | 20 | `userland/libs/winmm_32/` |
 | `wldap32` | 16 | `userland/libs/wldap32/` |
-| `ws2_32_32` | 41 | `userland/libs/ws2_32_32/` |
 | `ws2_32` | 70 | `userland/libs/ws2_32/` |
+| `ws2_32_32` | 41 | `userland/libs/ws2_32_32/` |
 | `wtsapi32` | 20 | `userland/libs/wtsapi32/` |
 | `xaudio2_8` | 3 | `userland/libs/xaudio2_8/` |
 | `xinput1_3` | 11 | `userland/libs/xinput1_3/` |

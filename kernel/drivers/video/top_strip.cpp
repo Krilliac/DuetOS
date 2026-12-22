@@ -5,6 +5,7 @@
 #include "drivers/video/chrome_text.h"
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/shadow.h"
+#include "drivers/video/shell_stats_text.h"
 #include "drivers/video/taskbar.h"
 #include "drivers/video/theme.h"
 #include "drivers/video/wallpaper_aurora.h"
@@ -608,15 +609,10 @@ void TopStripRedraw()
     {
         const TopStripTelemetry tel = ReadEffectiveTelemetry();
 
-        char cpu_buf[12] = {};
-        cpu_buf[0] = 'C';
-        cpu_buf[1] = 'P';
-        cpu_buf[2] = 'U';
-        cpu_buf[3] = ' ';
-        cpu_buf[4] = static_cast<char>('0' + (tel.cpu_pct / 10u));
-        cpu_buf[5] = static_cast<char>('0' + (tel.cpu_pct % 10u));
-        cpu_buf[6] = '%';
-        cpu_buf[7] = '\0';
+        // "CPU 7%", as the dock pill and the Kernel gadget write it; the
+        // value is capped at 99 above, so it always fits the chip.
+        char cpu_buf[12] = {'C', 'P', 'U', ' '};
+        (void)FormatPercent(cpu_buf + 4, sizeof(cpu_buf) - 4u, tel.cpu_pct);
         FramebufferFillRoundRect(lay.telemetry_cpu.x, lay.telemetry_cpu.y + 5u, 5u, 5u, 2u, 0x0034D399u);
         ChromeTextDraw(ChromeTextRole::Caption, lay.telemetry_cpu.x + 8u, lay.telemetry_cpu.y + 2u, cpu_buf,
                        text_primary, bar_bg_rgb);

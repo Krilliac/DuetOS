@@ -263,6 +263,18 @@ int __stdcall _start(void)
         WriteString("[syscall-stress] FAIL GlobalMemoryStatusEx returned FALSE\n");
         ExitProcess(4);
     }
+    {
+        /* The DLL must repeat the kernel's own answer, not a made-up size. */
+        MEMORYSTATUSEX native;
+        long long rv;
+        native.dwLength = sizeof(MEMORYSTATUSEX);
+        __asm__ volatile("int $0x80" : "=a"(rv) : "a"(47LL) /* SYS_MEM_STATUS */, "D"(&native) : "memory");
+        if (rv != 0 || native.ullTotalPhys != ms.ullTotalPhys || ms.ullAvailPhys > ms.ullTotalPhys)
+        {
+            WriteString("[syscall-stress] FAIL GlobalMemoryStatusEx differs from the kernel\n");
+            ExitProcess(4);
+        }
+    }
     WriteString("[syscall-stress] main: ullTotalPhys=\n");
     WriteHex64(ms.ullTotalPhys);
     WriteString("[syscall-stress] main: ullAvailPhys=\n");

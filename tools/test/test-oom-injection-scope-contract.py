@@ -84,11 +84,24 @@ class InjectionIsTaskScoped(unittest.TestCase):
 
     def test_all_three_allocation_paths_are_covered(self) -> None:
         # AllocateFrameNode, AllocateFrame and AllocateContiguousFrames each
-        # consume the counter; the warm-pool fast path also consults it.
-        self.assertGreaterEqual(
-            SRC.count(PREDICATE + "()"), 4,
-            "expected the predicate at each consume site plus the pool skip",
-        )
+        # consume the counter through one helper; the warm-pool fast path
+        # consults the predicate directly.
+        for impl in ("AllocateFrameNodeUnaccounted", "AllocateFrameUnaccounted",
+                     "AllocateContiguousFramesUnaccounted"):
+            body = SRC[SRC.index(f"static core::Result<PhysAddr> {impl}("):]
+            body = body[: body.index("\n}")]
+            self.assertIn("if (OomInjectionFires())", body, impl)
+        pool_path = SRC[SRC.index("static core::Result<PhysAddr> AllocateFrameUnaccounted("):]
+        pool_path = pool_path[: pool_path.index("g_pool_alloc_hits")]
+        self.assertIn("!" + PREDICATE + "()", pool_path)
+
+    def test_the_counter_is_consumed_in_one_gated_place(self) -> None:
+        self.assertEqual(SRC.count("--g_fail_after"), 1)
+        body = SRC[SRC.index("bool OomInjectionFires()"):]
+        body = body[: body.index("\n}")]
+        self.assertIn("--g_fail_after", body)
+        self.assertLess(body.index("!" + PREDICATE + "()"), body.index("--g_fail_after"),
+                        "check who armed the injection before consuming it")
 
     def test_pool_fast_path_uses_the_predicate_not_the_raw_counter(self) -> None:
         self.assertNotRegex(SRC, r"if\s*\(\s*g_fail_after\s*==\s*0\s*\)",

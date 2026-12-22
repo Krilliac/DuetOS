@@ -19,6 +19,10 @@
 //      drains per poll interval; then Control.EventIntEn is cleared and the
 //      handler stops draining until AmdViPollEvents re-arms. Empty IRQs do
 //      not count; a unit disabled while throttled is not re-armed.
+//   8. After an overflow the next poll restarts event logging in the order of
+//      AMD spec 48882 section 2.5.1 (EventLogRun=0, EventLogEn=0, W1C
+//      EventOverflow, EventLogEn=1). The IRQ drain leaves EventOverflow
+//      latched for that poll; a log that still reports running is left alone.
 //
 // Linked production kernel TU (with DUETOS_HOST_TEST=1):
 //   - kernel/drivers/iommu/amdvi.cpp
@@ -346,6 +350,120 @@ void TestThrottleDoesNotArmAnUnarmedUnit()
     EXPECT_EQ(g_sink_count, kAmdViEventIrqBurstPerPoll + 5u);
 }
 
+// The register side effects the restart depends on: Status is RW1C (with a
+// read-only EventLogRun), and an EventLogEn 0 -> 1 edge clears EventOverflow
+// and sets EventLogRun.
+struct LogWrite
+{
+    u32 off;
+    u64 value;
+};
+std::array<LogWrite, 16> g_writes{};
+u32 g_write_count = 0u;
+u64 g_hw_status = 0ULL;
+u64 g_hw_control = 0ULL;
+
+void ModelWrite(void* base, u32 off, u64 value)
+{
+    if (base != g_mmio.data() || (off != kRegControl && off != kRegStatus))
+        return;
+    if (g_write_count < g_writes.size())
+        g_writes[g_write_count] = LogWrite{off, value};
+    ++g_write_count;
+    if (off == kRegStatus)
+    {
+        g_hw_status &= ~(value & kStatusRw1cMask);
+    }
+    else
+    {
+        const bool was_on = (g_hw_control & kCtrlEventLogEn) != 0ULL;
+        const bool is_on = (value & kCtrlEventLogEn) != 0ULL;
+        if (!was_on && is_on)
+            g_hw_status = (g_hw_status & ~kStatusEventOverflow) | kStatusEventLogRun;
+        else if (was_on && !is_on)
+            g_hw_status &= ~kStatusEventLogRun;
+        g_hw_control = value;
+    }
+    Wr64(kRegStatus, g_hw_status);
+}
+
+constexpr u64 kLiveControl = kCtrlIommuEn | kCtrlEventLogEn | kCtrlEventIntEn;
+
+// One unit whose log overflowed with one record still in the ring.
+void SetupOverflowedUnit(u64 status)
+{
+    const AmdViIommuInfo info = Setup();
+    EXPECT_TRUE(AmdViRegisterFakeIommuForHostTest(info));
+    PutEvent(0u, AmdViEventCode::IoPageFault, 0x0010u, 0xDEAD000ULL);
+    Wr64(kRegEventHead, 0u);
+    Wr64(kRegEventTail, 1u * kRingEntryBytes);
+    g_hw_control = kLiveControl;
+    g_hw_status = status;
+    Wr64(kRegControl, g_hw_control);
+    Wr64(kRegStatus, g_hw_status);
+    g_write_count = 0u;
+    AmdViSetHostMmioWriteHookForHostTest(&ModelWrite);
+}
+
+u32 ControlWrites()
+{
+    u32 n = 0u;
+    for (u32 i = 0u; i < g_write_count && i < g_writes.size(); ++i)
+        n += g_writes[i].off == kRegControl ? 1u : 0u;
+    return n;
+}
+
+void TestPollRestartsOverflowedEventLog()
+{
+    SetupOverflowedUnit(kStatusEventOverflow | kStatusEventLogInt);
+
+    EXPECT_EQ(AmdViPollEvents(), 1u);
+
+    // Acknowledge the interrupt, drain, then: stop, clear, start.
+    EXPECT_EQ(g_write_count, 4u);
+    EXPECT_EQ(g_writes[0].off, u32{kRegStatus});
+    EXPECT_EQ(g_writes[0].value, u64{kStatusEventLogInt});
+    EXPECT_EQ(g_writes[1].off, u32{kRegControl});
+    EXPECT_EQ(g_writes[1].value, kLiveControl & ~kCtrlEventLogEn);
+    EXPECT_EQ(g_writes[2].off, u32{kRegStatus});
+    EXPECT_EQ(g_writes[2].value, u64{kStatusEventOverflow});
+    EXPECT_EQ(g_writes[3].off, u32{kRegControl});
+    EXPECT_EQ(g_writes[3].value, kLiveControl);
+    EXPECT_EQ(g_hw_status, u64{kStatusEventLogRun});
+    EXPECT_EQ(AmdViEventStatsSnapshot().overflows, 1ULL);
+
+    // Logging runs again: the next poll has nothing to restart.
+    EXPECT_EQ(AmdViPollEvents(), 0u);
+    EXPECT_EQ(g_write_count, 4u);
+    EXPECT_EQ(AmdViEventStatsSnapshot().overflows, 1ULL);
+}
+
+void TestIrqLeavesOverflowForThePoll()
+{
+    SetupOverflowedUnit(kStatusEventOverflow | kStatusEventLogInt);
+
+    AmdViHandleEventIrq();
+
+    EXPECT_EQ(g_sink_count, 1u);
+    EXPECT_EQ(ControlWrites(), 0u);
+    EXPECT_EQ(g_hw_status, u64{kStatusEventOverflow});
+
+    EXPECT_EQ(AmdViPollEvents(), 0u);
+    EXPECT_EQ(ControlWrites(), 2u);
+    EXPECT_EQ(g_hw_status, u64{kStatusEventLogRun});
+    EXPECT_EQ(AmdViEventStatsSnapshot().overflows, 1ULL);
+}
+
+void TestStillRunningLogIsNotTouched()
+{
+    SetupOverflowedUnit(kStatusEventOverflow | kStatusEventLogRun);
+
+    EXPECT_EQ(AmdViPollEvents(), 1u);
+
+    EXPECT_EQ(ControlWrites(), 0u);
+    EXPECT_EQ(g_hw_status, u64{kStatusEventOverflow | kStatusEventLogRun}); // retried next poll
+}
+
 } // namespace
 
 int main()
@@ -358,5 +476,8 @@ int main()
     TestDuplicateIvhdBlocksAreOneUnit();
     TestIrqStormIsThrottledUntilPoll();
     TestThrottleDoesNotArmAnUnarmedUnit();
+    TestPollRestartsOverflowedEventLog();
+    TestIrqLeavesOverflowForThePoll();
+    TestStillRunningLogIsNotTouched();
     return ::duetos_host_test::finish_main("amdvi_event_irq");
 }

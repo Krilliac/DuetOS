@@ -89,6 +89,11 @@ const char* Ps2KeyboardActiveUpperMap()
 {
     return UpperMap();
 }
+const Keymap& Ps2KeyboardActiveKeymap()
+{
+    static const Keymap map{KeyboardLayout::US, Ps2KeyboardActiveLowerMap(), Ps2KeyboardActiveUpperMap(), nullptr};
+    return map;
+}
 void KeyboardInjectEvent(const KeyEvent& ev)
 {
     g_injected.push_back(ev);

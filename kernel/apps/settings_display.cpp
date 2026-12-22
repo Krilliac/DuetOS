@@ -1,5 +1,7 @@
 #include "apps/settings.h"
 
+#include "apps/settings_saved_mode.h"
+
 #include "accessibility/a11y_compositor.h"
 #include "arch/x86_64/serial.h"
 #include "arch/x86_64/timer.h"
@@ -19,6 +21,7 @@
 #include "i18n/ime_input_bridge.h"
 #include "i18n/live_ui_hooks.h"
 #include "i18n/locale_table.h"
+#include "log/klog.h"
 
 namespace duetos::apps::settings
 {
@@ -320,6 +323,22 @@ constinit u32 g_sel = 0;
 constinit bool g_sel_init = false;
 constinit u32 g_hovered_mode = 0xFFFFFFFFU;
 constinit bool g_hovered_mode_action = false;
+// Set only while the boot self-test clicks the resolution rows. The rows
+// are live only when a modeset backend exists, and the CI smoke boots
+// without a framebuffer, so without this the row click logic would never
+// run there. The self-test never applies a mode.
+constinit bool g_selftest_mode_rows = false;
+
+bool ModeListShown()
+{
+    return g_selftest_mode_rows || duetos::drivers::gpu::DisplayModesetAvailable();
+}
+// Row / action line the left button went down on (kNoModeRow / false when
+// none). A release acts only on the control its own press latched, like
+// every other control in Mouse(): a release alone is not a click.
+constexpr u32 kNoModeRow = 0xFFFFFFFFU;
+constinit u32 g_pressed_mode = kNoModeRow;
+constinit bool g_pressed_mode_action = false;
 
 // Pending-confirm state. While `g_pending`, a revert is armed for
 // `g_revert_deadline_ticks` and the previous geometry is stashed.
@@ -328,10 +347,15 @@ constinit u64 g_revert_deadline_ticks = 0;
 constinit u32 g_prev_w = 0;
 constinit u32 g_prev_h = 0;
 
+// The resolution the user confirmed with Keep, or that SESSION.CFG carried
+// in from the last session (`display.mode=WxH`). An applied but unconfirmed
+// mode never lands here, so a mode nobody could see is never saved. The
+// rules are in settings_saved_mode.h, where the host test runs them.
+constinit SavedDisplayMode g_saved{};
+
 void ApplySelectedResolutionMode()
 {
     using duetos::drivers::gpu::DisplayModeAt;
-    using duetos::drivers::gpu::DisplaySetModeDetailed;
     using duetos::drivers::gpu::DisplaySetModeResult;
 
     const auto fb = duetos::drivers::video::FramebufferGet();
@@ -344,7 +368,8 @@ void ApplySelectedResolutionMode()
     // Stash the live geometry so a lapsed confirm reverts to it, THEN switch.
     g_prev_w = fb.width;
     g_prev_h = fb.height;
-    const DisplaySetModeResult mode_res = DisplaySetModeDetailed(m.width, m.height);
+    // Switches and re-lays the windows out (widget.h).
+    const DisplaySetModeResult mode_res = duetos::drivers::video::DesktopSetResolution(m.width, m.height, nullptr);
     if (mode_res == DisplaySetModeResult::kApplied || mode_res == DisplaySetModeResult::kAppliedDegradedMirrors)
     {
         g_pending = true;
@@ -370,7 +395,64 @@ void KeepPendingResolutionMode()
     g_sel = DisplayCurrentModeIndex();
     if (g_sel >= DisplayModeCount())
         g_sel = 0;
-    duetos::drivers::video::NotifyShow("resolution kept");
+    // Confirmed: this is the mode the next boot comes back to. The 1 Hz
+    // session autosave writes it (no disk I/O under CompositorLock here).
+    const auto fb = duetos::drivers::video::FramebufferGet();
+    SavedModeKeep(g_saved, fb.width, fb.height);
+    // The boot self-test clicks Keep for real; it must not leave a toast
+    // in the notification history of every boot.
+    if (!g_selftest_mode_rows)
+        duetos::drivers::video::NotifyShow("resolution kept");
+}
+
+// The compositor side of the after-boot restore (settings_saved_mode.h).
+struct SavedModeBackend
+{
+    bool geometry_changed = false;
+
+    static bool DesktopOwnsScreen()
+    {
+        return duetos::drivers::video::GetDisplayMode() == duetos::drivers::video::DisplayMode::Desktop;
+    }
+    static void Geometry(u32* width, u32* height)
+    {
+        const auto fb = duetos::drivers::video::FramebufferGet();
+        *width = fb.width;
+        *height = fb.height;
+    }
+    static bool ModesetAvailable() { return duetos::drivers::gpu::DisplayModesetAvailable(); }
+    bool SetMode(u32 width, u32 height)
+    {
+        using duetos::drivers::gpu::DisplaySetModeResult;
+        const DisplaySetModeResult res = duetos::drivers::video::DesktopSetResolution(width, height, &geometry_changed);
+        return res == DisplaySetModeResult::kApplied || res == DisplaySetModeResult::kAppliedDegradedMirrors;
+    }
+};
+
+// Boot: bring back the resolution the last session kept. Runs from the
+// ui-ticker (CompositorLock held, outside a compose), once the desktop is
+// the visible surface. True iff the geometry changed.
+bool RestoreSavedModeTick()
+{
+    SavedModeBackend backend;
+    switch (SavedModeRestoreTick(backend, g_saved, g_pending))
+    {
+    case SavedModeStep::kApplied:
+        g_sel = duetos::drivers::gpu::DisplayCurrentModeIndex();
+        if (g_sel >= duetos::drivers::gpu::DisplayModeCount())
+            g_sel = 0;
+        g_sel_init = true;
+        KLOG_INFO("settings/display", "saved resolution restored");
+        break;
+    case SavedModeStep::kForgotten:
+        KLOG_WARN("settings/display", "saved resolution did not apply; forgetting it");
+        break;
+    case SavedModeStep::kNothingOwed:
+    case SavedModeStep::kWaiting:
+    case SavedModeStep::kSettled:
+        break;
+    }
+    return backend.geometry_changed;
 }
 
 // Seconds remaining until auto-revert, clamped to [0, kRevertSeconds].
@@ -1334,6 +1416,8 @@ bool Mouse(u32 x, u32 y, u32 w, u32 h, u32 cx, u32 cy, bool press_edge, bool rel
             g_pressed_aero_swatch = kAeroSwatchCount;
             g_pressed_aero_toggle = kAeroToggleCount;
             g_pressed_lang_a11y_toggle = kLangA11yToggleCount;
+            g_pressed_mode = kNoModeRow;
+            g_pressed_mode_action = false;
         }
         return false;
     }
@@ -1482,8 +1566,7 @@ bool Mouse(u32 x, u32 y, u32 w, u32 h, u32 cx, u32 cy, bool press_edge, bool rel
     // Resolution mode list click & hover handling (F-029).
     u32 hit_mode = 0xFFFFFFFFU;
     bool hit_mode_action = false;
-    if (duetos::drivers::gpu::DisplayModesetAvailable() && cy >= body_y0 && cy < body_y1 && cx >= x &&
-        cx < x + usable_hdr_w)
+    if (ModeListShown() && cy >= body_y0 && cy < body_y1 && cx >= x && cx < x + usable_hdr_w)
     {
         const u32 mode_cnt = duetos::drivers::gpu::DisplayModeCount();
         const i64 cyi = static_cast<i64>(cy);
@@ -1517,7 +1600,19 @@ bool Mouse(u32 x, u32 y, u32 w, u32 h, u32 cx, u32 cy, bool press_edge, bool rel
         g_hovered_mode_action = hit_mode_action;
         changed = true;
     }
-    if (release_edge && duetos::drivers::gpu::DisplayModesetAvailable())
+    if (press_edge)
+    {
+        g_pressed_mode = hit_mode;
+        g_pressed_mode_action = hit_mode_action;
+    }
+    const u32 was_mode = g_pressed_mode;
+    const bool was_mode_action = g_pressed_mode_action;
+    if (release_edge)
+    {
+        g_pressed_mode = kNoModeRow;
+        g_pressed_mode_action = false;
+    }
+    if (release_edge && ModeListShown())
     {
         if (!g_sel_init)
         {
@@ -1525,7 +1620,10 @@ bool Mouse(u32 x, u32 y, u32 w, u32 h, u32 cx, u32 cy, bool press_edge, bool rel
             g_sel = (ci < duetos::drivers::gpu::DisplayModeCount()) ? ci : 0U;
             g_sel_init = true;
         }
-        if (hit_mode < duetos::drivers::gpu::DisplayModeCount())
+        // A click is a press and a release on the same row. A release the
+        // row did not see the press for (begun on another control or
+        // another window) does nothing.
+        if (hit_mode < duetos::drivers::gpu::DisplayModeCount() && hit_mode == was_mode)
         {
             if (hit_mode == g_sel)
             {
@@ -1537,7 +1635,7 @@ bool Mouse(u32 x, u32 y, u32 w, u32 h, u32 cx, u32 cy, bool press_edge, bool rel
             }
             changed = true;
         }
-        else if (hit_mode_action)
+        else if (hit_mode_action && was_mode_action)
         {
             if (g_pending)
                 KeepPendingResolutionMode();
@@ -1968,6 +2066,96 @@ void SettingsDisplaySelfTest()
         RefreshLocalizedChromeLabels();
     }
 
+    // Resolution rows act on a click, not on a bare release: a release that
+    // no press on the row preceded (a click that began on another window, a
+    // brightness drag let go over the list) must not select a mode, and a
+    // second one must not apply it. No leg here releases twice on one row,
+    // so the self-test never switches the display mode.
+    {
+        g_selftest_mode_rows = true;
+        const u32 saved_sel = g_sel;
+        const bool saved_sel_init = g_sel_init;
+        const u32 mode_cnt = duetos::drivers::gpu::DisplayModeCount();
+        const u32 base_row = 0U;
+        const u32 row_a = 1U % mode_cnt;
+        const u32 row_b = 2U % mode_cnt;
+        SettingsSetPanelScrollY(Panel::Display, kModeListVirtualY);
+        const auto row_y = [&](u32 row) { return body_y0 + 12U + row * 12U + 6U; };
+        const u32 row_x = 40U;
+
+        g_sel_init = true;
+        g_sel = base_row;
+        (void)Mouse(0U, 0U, 264U, 270U, row_x, row_y(row_a), false, true, false);
+        if (g_sel != base_row)
+        {
+            ok = false;
+            SerialWrite("[settings-display-selftest] release without a press selected a mode row\n");
+        }
+
+        g_sel = base_row;
+        (void)Mouse(0U, 0U, 264U, 270U, row_x, row_y(row_a), true, false, true);
+        (void)Mouse(0U, 0U, 264U, 270U, row_x, row_y(row_b), false, true, false);
+        if (g_sel != base_row)
+        {
+            ok = false;
+            SerialWrite("[settings-display-selftest] press on one row, release on another selected a mode\n");
+        }
+
+        g_sel = base_row;
+        (void)Mouse(0U, 0U, 264U, 270U, row_x, row_y(row_b), true, false, true);
+        (void)Mouse(0U, 0U, 264U, 270U, row_x, row_y(row_b), false, true, false);
+        if (g_sel != row_b)
+        {
+            ok = false;
+            SerialWrite("[settings-display-selftest] click on a mode row did not select it\n");
+        }
+
+        // Keep is what saves a resolution for the next boot. The real click
+        // on the action line, with a confirm pending: before it an applied
+        // but unconfirmed mode is not reported as saved; after it the live
+        // mode replaces the older saved one (and with no listed live mode,
+        // as on a boot without a framebuffer, the older one is cleared).
+        {
+            const SavedDisplayMode saved_state = g_saved;
+            const bool saved_pending = g_pending;
+            u32 kept_w = 0U;
+            u32 kept_h = 0U;
+            g_saved = SavedDisplayMode{};
+            g_pending = true;
+            if (SettingsDisplaySavedMode(&kept_w, &kept_h))
+            {
+                ok = false;
+                SerialWrite("[settings-display-selftest] an unconfirmed mode is reported as saved\n");
+            }
+
+            const auto live = duetos::drivers::video::FramebufferGet();
+            const bool live_is_800 = (live.width == 800U && live.height == 600U);
+            SavedModeKeep(g_saved, live_is_800 ? 1024U : 800U, live_is_800 ? 768U : 600U); // an older choice
+            const u32 action_y = body_y0 + (1U + mode_cnt) * 12U + 7U;
+            (void)Mouse(0U, 0U, 264U, 270U, row_x, action_y, true, false, true);
+            (void)Mouse(0U, 0U, 264U, 270U, row_x, action_y, false, true, false);
+            const bool want_saved = SavedModeIsListed(live.width, live.height);
+            const bool got_saved = SettingsDisplaySavedMode(&kept_w, &kept_h);
+            if (g_pending || got_saved != want_saved || (got_saved && (kept_w != live.width || kept_h != live.height)))
+            {
+                ok = false;
+                SerialWrite("[settings-display-selftest] the Keep click did not save the live mode\n");
+            }
+            g_saved = saved_state;
+            g_pending = saved_pending;
+            SerialWrite("[settings-display-selftest] keep-saves-mode leg ran\n");
+        }
+
+        g_sel = saved_sel;
+        g_sel_init = saved_sel_init;
+        g_hovered_mode = 0xFFFFFFFFU;
+        g_hovered_mode_action = false;
+        g_pressed_mode = kNoModeRow;
+        g_pressed_mode_action = false;
+        g_selftest_mode_rows = false;
+        SerialWrite("[settings-display-selftest] mode-row click legs ran\n");
+    }
+
     g_hovered_swatch = kThemeSwatchCount;
     g_pressed_swatch = kThemeSwatchCount;
     g_hovered_bright_btn = BrightnessBtn::None;
@@ -1996,24 +2184,64 @@ bool SettingsDisplaySelfTestPassed()
 
 bool SettingsDisplayRevertTick()
 {
+    bool geometry_changed = RestoreSavedModeTick();
     if (!g_pending)
-        return false;
+        return geometry_changed;
     if (::duetos::arch::TimerTicks() < g_revert_deadline_ticks)
-        return false;
+        return geometry_changed;
     // Confirm window lapsed without a Keep — revert to the previous
     // geometry. The caller guarantees we're OUTSIDE a compose pass +
     // hold the compositor lock, so the FB rebind + compose-buffer
     // drop inside DisplaySetMode are safe.
     g_pending = false;
-    if (duetos::drivers::gpu::DisplaySetMode(g_prev_w, g_prev_h))
+    using duetos::drivers::gpu::DisplaySetModeResult;
+    bool revert_changed = false;
+    const DisplaySetModeResult revert_res =
+        duetos::drivers::video::DesktopSetResolution(g_prev_w, g_prev_h, &revert_changed);
+    geometry_changed = revert_changed || geometry_changed;
+    if (revert_res == DisplaySetModeResult::kApplied || revert_res == DisplaySetModeResult::kAppliedDegradedMirrors)
     {
         g_sel = duetos::drivers::gpu::DisplayCurrentModeIndex();
         if (g_sel >= duetos::drivers::gpu::DisplayModeCount())
             g_sel = 0;
         duetos::drivers::video::NotifyShow("resolution reverted (not confirmed)");
-        return true;
     }
-    return false;
+    else
+    {
+        // The unconfirmed mode is still on screen. Say so: the user must
+        // know the timer is no longer going to undo it.
+        duetos::drivers::video::NotifyShow("could not revert the resolution");
+        KLOG_WARN("settings/display", "resolution revert failed; unconfirmed mode stays live");
+    }
+    return geometry_changed;
+}
+
+bool SettingsDisplaySavedMode(duetos::u32* width, duetos::u32* height)
+{
+    return SavedModeGet(g_saved, width, height);
+}
+
+void SettingsDisplayLoadSavedMode(duetos::u32 width, duetos::u32 height)
+{
+    // Only a mode the list offers: a hand-edited or damaged value is
+    // dropped (and so leaves SESSION.CFG at the next save).
+    (void)SavedModeLoad(g_saved, width, height);
+}
+
+bool SettingsDisplaySavedModeRestorePending()
+{
+    return SavedModeRestorePending(g_saved);
+}
+
+void SettingsDisplaySavedModeSnapshot(SavedDisplayMode* out)
+{
+    if (out != nullptr)
+        *out = g_saved;
+}
+
+void SettingsDisplaySavedModePut(const SavedDisplayMode& state)
+{
+    g_saved = state;
 }
 
 } // namespace duetos::apps::settings

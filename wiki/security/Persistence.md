@@ -2,45 +2,39 @@
 
 > **Audience:** RBAC + auth implementers, installer authors, TPM driver authors
 >
-> **Execution context:** Kernel (read/write) + boot installer (write-only first-boot path)
+> **Execution context:** Kernel
 >
-> **Maturity:** v1 — sealed ChaCha20-Poly1305 + Argon2id envelopes are
-> live for both RBAC (`/system/secrets/rbac.duet`, Wave 10) and accounts
-> (`/system/secrets/auth.duet`, Wave 22, `[auth-persist-selftest] PASS`),
-> with custom persistence backends and fail-closed reload; TPM NV-sealed
-> wrap keys remain pending.
+> **Maturity:** v1 — accounts and roles are sealed to disk on an installed
+> system volume; the TPM path is tested against a fake TPM on the host only
+
+Accounts and roles are saved only on an installed system volume, and only
+when the root key is protected by a TPM or by a boot passphrase chosen with
+`sealpass=set`. A live ISO, or an install without either, keeps them in RAM
+and loses them at reboot. Booting with `no-disk-write` also keeps them in
+RAM.
 
 ## What problem this solves
 
-Historically the kernel seeded two hardcoded accounts (`admin / admin`,
-`guest / ""`) on every `AuthInit()` and rebuilt role/membership tables on
-every `RbacInit()`. Since deep-pass A-S3 (2026-12-12) neither exists: a
-fresh store gets an admin with a random one-time password and a disabled
-guest (see [Auth-and-Login](Auth-and-Login.md#first-boot-credentials)). RBAC (`rbac.cpp`, Wave 10) and account records
-(`auth.cpp`, Wave 22) now persist sealed snapshots automatically on
-mutations and reload fail-closed at boot; TPM-sealed hardware KEK wrapping
-remains a follow-on. Without persistence:
-
-- The first-time-user UX is "log in as `admin / admin`" — which is
-  the canonical default-credential vulnerability every threat model
-  treats as game over.
-- Operators can't add real accounts. Every reboot wipes the table.
-- There's no plausible deployment story past "demo VM."
-
-This page documents the design for the secrets-at-rest layer that
-fixes all of that.
+Without persistence every reboot wipes the account and role tables. The
+secrets-at-rest layer keeps them across reboots without storing them in the
+clear. A fresh store gets an admin with a random one-time password and a
+disabled guest (see
+[Auth-and-Login](Auth-and-Login.md#first-boot-credentials)). Every account
+or role change is saved automatically, and a store that cannot be verified
+at boot is refused, never replaced by a weaker one.
 
 ## Threat model
 
 Adversaries we're defending against:
 
 1. **Offline attacker holding the disk image.** The most common
-   compromise vector. Mitigation: every credential record is
-   stored under an Argon2id-derived KEK; the KEK is wrapped by a
-   TPM-sealed key.
+   compromise vector. Mitigation: the stores are encrypted under keys
+   derived from a random root key. That key is sealed to the TPM, or
+   wrapped under a boot passphrase. In passphrase mode the protection is
+   only as strong as the passphrase.
 2. **Untrusted local user with read access to a system partition.**
-   Defense: same KEK protection + filesystem ACLs that deny
-   non-root read of `/system/secrets`.
+   Defense: the same encryption; the files are useless without the root
+   key.
 3. **Online attacker who has compromised a user-space process.**
    Defense: kernel-mediated capability gating
    (`wiki/security/Capabilities.md`); user-space cannot read raw
@@ -54,16 +48,25 @@ Out of scope:
 
 ## On-disk layout
 
-```
-/system/secrets/
-    accounts.duet      — encrypted account table (auth.cpp records)
-    roles.duet         — encrypted role table (rbac.cpp records)
-    memberships.duet   — encrypted user→role bindings
-    kek.sealed         — TPM-sealed KEK wrap (only when TPM driver lands)
-    header.duet        — format version + KDF params + wrap algorithm
-```
+The durable files are at the root of the system volume named by the install
+record:
 
-Each `*.duet` file has the same envelope:
+| File | Content |
+|------|---------|
+| `SEALKEY.DAT` | the random install root key, TPM-sealed or wrapped under the boot passphrase, plus authenticated metadata |
+| `AUTH.DUE` | the account table |
+| `RBAC.DUE` | roles and memberships |
+
+Each store is encrypted with ChaCha20-Poly1305 under its own subkey,
+derived by HKDF from the root key. Formats, rollback rules and the
+re-provision steps are in [Sealed Auth Store](Sealing.md).
+
+`/system/secrets/auth.duet` and `/system/secrets/rbac.duet` are a
+different thing: a store on the RAM volume, encrypted under a random
+per-boot key. It does not survive a reboot.
+
+The RAM store and other small secrets use the `DSEC` envelope
+(`kernel/security/persistence.h`):
 
 ```
 struct DuetSecretsFile {
@@ -73,46 +76,44 @@ struct DuetSecretsFile {
                             //   version, DAUT v2: see Auth-and-Login)
     u32 record_count;
     u32 record_size;        // bytes per record (locked at write time)
+    u8 kdf_salt[16];        // Argon2id salt (not secret)
+    u32 kdf_memory_kib;     // Argon2id parameters of this envelope
+    u32 kdf_time_cost;
+    u32 kdf_parallelism;
+    u32 reserved;           // zero
     u8 nonce[12];           // ChaCha20-Poly1305 nonce
     u8 ciphertext[record_count * record_size];
     u8 mac[16];             // Poly1305 tag over header + ciphertext
 };
 ```
 
-ChaCha20-Poly1305 (RFC 8439) is the AEAD. The kernel already has
-SHA-256 and HMAC; ChaCha20-Poly1305 is the natural next primitive
-to land for at-rest encryption.
+## Key derivation
 
-## KEK derivation
+**Root key.** A random 32-byte install root key is TPM-sealed to PCRs 0, 2,
+4, 7 and 10. Without a TPM it is wrapped under
+Argon2id(boot passphrase), and only when the operator chose one with
+`sealpass=set`. HKDF subkeys of the root key encrypt `AUTH.DUE` and
+`RBAC.DUE`.
 
-```
-KEK = Argon2id(
-    password=user_password,
-    salt=16_byte_per_install_salt,
-    memory=64_MiB,             # default (65536 KiB); 16 MiB floor under hypervisor/low RAM
-    time_cost=3,
-    parallelism=1,
-    output=32_bytes
-)
-```
+| Protection | TPM mode | Passphrase mode |
+|------------|----------|-----------------|
+| Disk read elsewhere | yes | yes, as strong as the passphrase |
+| Disk moved to another machine | the unseal fails | unlocks with the passphrase |
+| Old store copied back (rollback) | refused through a TPM NV counter, when the TPM let DuetOS define it | not detected; every boot prints a warning |
 
-The salt is generated once at first-boot install, stored in
-`header.duet` (in cleartext — salts are not secret). Default memory is
-64 MiB (`kArgon2idMaxMemKib = 65536`, page-backed 4 KiB frames in
-`argon2id.cpp`); under a boot-self-test hypervisor build or low RAM
-(< 128 MiB free) the floor is 16 MiB (`16384 KiB`), never lower (Owner
-Decision #7). The envelope decoder retains `kPersistenceMaxMemKib = 512`
-as its untrusted-header DoS cap.
+After a failed unseal the boot runs with the accounts RAM-only and the
+store kept, and an admin can replace it. The seal does not cover the kernel
+file itself: PCR 10 holds the build identity the kernel reports about
+itself (see [Sealing](Sealing.md#known-limits)). DuetOS implements the
+sealing half of TPM only: sealing a key is in scope, remote attestation of
+the result never will be.
 
-TPM sealing has landed for the account table (sealing slice 4, see
-[Sealed Auth Store](Sealing.md)): a random 32-byte install root key is
-TPM-sealed to PCRs 0, 2, 4, 7 and 10 (or, without a TPM, wrapped under an
-Argon2id boot passphrase) in `SEALKEY.DAT`, and HKDF subkeys encrypt
-`AUTH.DUE` with a TPM NV counter as the rollback epoch. DuetOS implements
-the sealing half of TPM only: sealing a key is in scope, remote
-attestation of the result never will be. A disk moved to another machine
-(or a changed boot chain) fails the unseal; the boot then runs with the
-accounts RAM-only and the store kept, and an admin can replace it.
+**Argon2id cost.** Password records and the passphrase wrap use 64 MiB,
+t=3, p=1 (page-backed 4 KiB frames in `argon2id.cpp`). Under a
+boot-self-test hypervisor build or low RAM (< 128 MiB free) the floor is
+16 MiB, never lower. The `DSEC` envelope is separate: it accepts at most
+512 KiB (`kPersistenceMaxMemKib`), so a forged header cannot force a large
+allocation.
 
 ## Record format V2 (in-kernel)
 
@@ -172,28 +173,10 @@ re-hashed only on the next successful login) or Argon2id params sealed
 under an older profile verify at a different cost (`// GAP:` in
 `auth.cpp`).
 
-## First-boot installer
-
-When `/system/secrets/header.duet` doesn't exist, the kernel
-boots into installer mode:
-
-1. Prompt for an admin username + password (kernel-trusted prompt,
-   same path as the elevation broker).
-2. Generate the per-install salt and the random session key.
-3. Argon2id-derive the KEK from the password + salt.
-4. Wrap the session key under the KEK; write `header.duet` + the
-   empty account/role/membership files.
-5. Seed the `root` membership for the admin account.
-6. Reboot into normal mode.
-
-The wizard runs in user-mode (`userland/init/installer`) and uses
-the same kernel APIs (`AuthAddUser`, `RbacAddMembership`) the
-shell uses today.
-
 ## System-reserved files are kernel-write-only
 
 The persisted trust files on the system volume are `GUARD.DAT`,
-`TPMBASE.DAT`, and later `SEALKEY.DAT` and `AUTH.DUE` / `AUTH.DUET`. The
+`TPMBASE.DAT`, `SEALKEY.DAT`, `AUTH.DUE` and `RBAC.DUE`. The
 same protection covers the boot chain under `/boot` and `/EFI`. These are
 system-reserved on every writable FAT32 volume: every mutator refuses them
 unless the caller holds
@@ -201,9 +184,14 @@ unless the caller holds
 [FAT32](../filesystem/FAT32.md#system-reserved-paths-enforced-inside-the-mutators).
 
 A process with `kCapFsWrite` can therefore no longer rewrite the guard
-allowlist, the TPM baseline, or the A/B slot record and `grub.cfg`. The
-persistence-drop detector (`security/canary.cpp`) flags the same set through
-the same predicate. In Deny mode it also refuses them on any volume.
+allowlist, the TPM baseline, or the A/B slot record and `grub.cfg`.
+
+The persistence-drop detector (`security/canary.cpp`) watches the same set
+on every volume, plus the autostart paths. Its default mode is Advisory: it
+logs an event and refuses nothing. The Production and Forensic policies set
+Deny. It checks create, truncate, delete, rename, link and mode changes,
+but not an in-place overwrite of an existing file. The FAT32 gate above is
+separate and does refuse such writes.
 
 Guard and the TPM baseline read and write these files only on the system
 volume chosen from the install record (`SYSVOL.DAT`; see
@@ -226,9 +214,8 @@ unlock the auth store (`WrongVolume`, accounts RAM-only).
 | `AuthExportSnapshot` / Import        | REAL — `kernel/security/auth.{h,cpp}`, boot self-test pins the path    |
 | `RbacExportSnapshot` / Import        | REAL — `kernel/security/rbac.{h,cpp}`, boot self-test pins the path    |
 | Lazy V1→V2 (PBKDF2→Argon2id) upgrade | REAL — fires on `AuthVerify` success; boot self-test pins behaviour    |
-| `/system/secrets/` layout (on FS)    | MISSING — no writable system FS yet (next dependent slice)             |
-| Installer flow                       | MISSING — needs the writable FS                                        |
-| TPM sealing (auth store)             | REAL — `SEALKEY.DAT` + `AUTH.DUE`, see [Sealed Auth Store](Sealing.md) |
+| Durable auth and RBAC stores         | REAL — `SEALKEY.DAT` + `AUTH.DUE` + `RBAC.DUE`, see [Sealed Auth Store](Sealing.md) |
+| TPM mode on real hardware            | UNVERIFIED — host tests with a fake TPM only                           |
 | Entropy-readiness gate               | REAL — `PersistenceEncode` fails closed until `core::RandomIsSeeded()` |
 
 AEAD failures are not silent: `EncodeWithMaterial`, `StoreEncodeWithMagic`, and the `SEALKEY.DAT` wrap wipe their partial output and fail. KEKs in `persistence.cpp` are wiped with `crypto::ScopeWipe`. Host tests: `chacha_aead_result`, `aead_caller_contract`.
@@ -241,7 +228,8 @@ TSC-only seed, which makes both modelable, and a repeated
 So the encoder refuses (returns false, one `persistence` WARN per boot)
 until `core::RandomIsSeeded()` is true: at least 32 bytes of hardware
 RNG output (CPU RDSEED/RDRAND at init, or TPM2 GetRandom / virtio-rng
-through `RandomMix`) have been hashed into the DRBG. Decode is not
+through `RandomMix`) or of the health-tested TSC-jitter collector
+(`RandomCollectJitter`) have been hashed into the DRBG. Decode is not
 gated: it uses the salt and nonce stored in the envelope.
 
 Boot order makes this every boot of every non-RDRAND machine at first:
@@ -294,7 +282,8 @@ first-boot admin password is flagged weak on the same predicate
 (`RandomIsSeeded()`, not the CPU tier).
 
 Known limit, operator-visible: with no hardware RNG at all (no
-RDRAND, no TPM, no virtio-rng) the pool never seeds, auth and rbac
+RDRAND, no TPM, no virtio-rng), and when the jitter source also fails its
+health test, the pool never seeds, auth and rbac
 re-seal attempts on every mutation are refused and discarded, and
 password changes, user removals and role changes stay RAM-only. The
 next boot reloads the older sealed store if one is on disk, which can
@@ -308,31 +297,12 @@ the unseeded, weak-flag, deferred re-seal and Take/refuse
 interleaving legs of `tests/host/test_auth_persist_wave22.cpp`. See
 [Util — Randomness](../kernel/Util.md#randomness) for the credit rules.
 
-The cryptographic + serialisation layers are complete and exercised
-at every boot via the security self-test sequence. The remaining
-work is plumbing — pointing the existing `Auth{Export,Import}Snapshot`
-calls at a writable `/system/secrets/accounts.duet` instead of a
-caller-supplied buffer. That requires the writable-FS slice landing
-first; the API contract is already pinned and will not change shape.
-
-## Dependency order
-
-```
-1. Argon2id  (Blake2b foundation already shipping)        — DONE
-2. PasswordHashRecordV2 + Argon2id default                — DONE
-3. ChaCha20-Poly1305 (AEAD for the on-disk envelope)      — DONE
-4. DuetSecretsFile envelope + Auth snapshot API           — DONE
-5. Writable system FS partition + /system/secrets/ mount  — pending
-6. First-boot installer flow                              — pending
-7. TPM driver + install-root-key sealing (auth store)     — DONE (Sealing.md)
-```
-
-Steps 1–4 land in this slice. The remaining steps depend on the
-writable-FS work being scheduled before the secrets directory can
-have a physical home.
+The boot self-tests of these layers run only in self-test builds
+(`DUETOS_BOOT_SELFTESTS=ON`). The host tests cover them in CI.
 
 ## Related pages
 
+- [Sealing](Sealing.md)
 - [RBAC and Elevation](RBAC-and-Elevation.md)
 - [Capabilities](Capabilities.md)
 - [VFS](../filesystem/VFS.md)

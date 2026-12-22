@@ -100,6 +100,23 @@ void ShellHistorySecureWipe()
 }
 } // namespace duetos::core
 
+// The compositor lock. `logout` runs on a shell line with no lock held, and
+// the gate it raises paints the screen and closes the shell overlays, which
+// is compositor-lock work (login.h): CmdLogout takes the lock around
+// LoginReopenGate. Depth, so a missing unlock shows too.
+int g_as_compositor_depth = 0;
+namespace duetos::drivers::video
+{
+void CompositorLock()
+{
+    ++g_as_compositor_depth;
+}
+void CompositorUnlock()
+{
+    --g_as_compositor_depth;
+}
+} // namespace duetos::drivers::video
+
 // The shell gate bodies, compiled in their own namespace with console stubs.
 namespace duetos::core::shell::internal
 {
@@ -178,9 +195,14 @@ class ElevateSlot
 // behaviour only so a RED build of the pre-fix CmdLogout, which called it,
 // still links.
 u32 g_as_login_reopens = 0;
+u32 g_as_login_reopens_locked = 0; // of those, raised with the compositor lock held
 void LoginReopenGate()
 {
     ++g_as_login_reopens;
+    if (g_as_compositor_depth == 1)
+    {
+        ++g_as_login_reopens_locked;
+    }
 }
 void LoginReopen()
 {
@@ -802,6 +824,9 @@ void TestLogoutRequiresSessionOwner()
     EXPECT_EQ(sh::g_as_elevation_clears, clears + 1u);
     EXPECT_EQ(as_fake::g_lease_mask, u64{0});
     EXPECT_EQ(sh::g_as_login_reopens, reopens_at_start + 1u);
+    // The gate went up under the compositor lock, and the lock was let go.
+    EXPECT_EQ(sh::g_as_login_reopens_locked, sh::g_as_login_reopens);
+    EXPECT_EQ(g_as_compositor_depth, 0);
     EXPECT_EQ(g_as_session_saves, saves_at_start + 1u);
     EXPECT_EQ(g_as_history_wipes, wipes_at_start + 1u);
     EXPECT_FALSE(AuthCurrentSession().active);

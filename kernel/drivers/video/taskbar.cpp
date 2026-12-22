@@ -5,18 +5,23 @@
 #include "drivers/net/net.h"
 #include "drivers/power/power.h"
 #include "mm/frame_allocator.h"
+#include "mm/kheap.h"
 #include "net/stack.h"
 #include "sched/sched.h"
 #include "subsystems/audio/audio_backend.h"
 #include "drivers/video/aero_start_menu.h"
 #include "drivers/video/blend_math.h"
 #include "drivers/video/chrome_text.h"
+#include "drivers/video/chrome_text_layout.h"
 #include "drivers/video/cursor.h"
+#include "drivers/video/duet_start_menu.h"
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/menu.h"
 #include "drivers/video/quick_launcher.h"
-#include "drivers/video/render_stats.h"
 #include "drivers/video/shadow.h"
+#include "drivers/video/shell_icons.h"
+#include "drivers/video/shell_stats_text.h"
+#include "drivers/video/taskbar_island.h"
 #include "drivers/video/taskbar_start.h"
 #include "drivers/video/theme.h"
 #include "drivers/video/wallpaper_aurora.h"
@@ -41,11 +46,6 @@ constinit u32 g_h = 0;
 constinit u32 g_bar_x = 0;
 constinit u32 g_bar_w = 0;
 
-// Present-rate window for the CPU/FPS pill. File-scope because the
-// pill is painted from one place on one path; the window has to
-// outlive a single paint or it could never accumulate a measurable
-// interval (RenderFpsSample refuses windows shorter than 1s).
-constinit RenderFpsWindow g_fps_window{};
 // Radius the island body was last painted with; 0 for the classic
 // strip. Cached so the hit-test and the body paint agree.
 constinit u32 g_bar_radius = 0;
@@ -154,7 +154,7 @@ u32 TextRowY()
 }
 
 // Is the active theme a Duet-family palette? Several layout
-// decisions (DuetMark on START, the CPU/FPS pill, the reserve that
+// decisions (DuetMark on START, the CPU/memory pill, the reserve that
 // pays for it) key off this. Single definition so a new Duet
 // variant can't light up in one place and stay dark in another —
 // the whitelist-incompleteness shape CLAUDE.md warns about.
@@ -204,7 +204,7 @@ constexpr u32 kSearchGap = 12;
 // Design §10 pins NINE app buttons. That is a 1920 figure and it does
 // not survive the scale down. Type does not scale below 11 px
 // (IMPLEMENTATION.md §7), so the text-bearing cells on the right —
-// "CPU nn%", "60.0 FPS", the clock and the date — keep their 1920
+// "CPU nn%", "MEM nn%", the clock and the date — keep their 1920
 // widths while everything around them halves; the right-hand reserve is
 // therefore a much larger share of a 1024 island than of a 1920 one.
 // Nine buttons measured 86 % of the framebuffer, which is the
@@ -228,7 +228,7 @@ constexpr u32 kRailW = 4;
 constexpr u32 kRailGap = 4;
 
 // Horizontal room the right-hand cluster needs: time card + tray
-// icons + chevron + (Duet only) the CPU/FPS pill + the show-desktop
+// icons + chevron + (Duet only) the CPU/memory pill + the show-desktop
 // rail + the gaps between them. Sized so tabs never get clipped by
 // the rightmost paint pass.
 //
@@ -244,11 +244,15 @@ u32 RightReserve()
     const bool pill = id == ThemeId::Duet || id == ThemeId::DuetLight || id == ThemeId::DuetBlue ||
                       id == ThemeId::DuetViolet || id == ThemeId::DuetGreen;
     // Under the island the cells pack tighter than on a full-width
-    // strip: stats pill ~110 + tray ~54 + clock ~56 + rail 6 + gaps ~24.
+    // strip: stats pill ~196 + tray ~74 + clock ~56 + rail 6 + gaps.
     // Measuring the strip's looser 400 there is what left a dead gap
-    // between the last app button and the stats pill.
+    // between the last app button and the stats pill; 330 was tuned for
+    // the "60.0 FPS" half, and "MEM 100%" is a few pixels wider, enough
+    // to push the pill against the last app button. The pill's divider
+    // gap (kDividerGap in TaskbarRedraw) is 15 px where two caption
+    // spaces measured about 6, hence 344 + 9.
     if (pill && ThemeCurrent().taskbar_island && ThemeTactilityEffective())
-        return 330u;
+        return 353u;
     return pill ? 460u : 180u;
 }
 
@@ -421,188 +425,13 @@ u32 LightenRgb(u32 rgb, u32 amount)
     return (r << 16) | (g << 8) | b;
 }
 
-// Paint a 10×10 app glyph for a taskbar tab. Each ThemeRole gets
-// a distinctive silhouette assembled from the framebuffer's
-// rect/line primitives — no glyph asset pipeline needed at v0.
-// Untagged windows (handle has no role registered) get a neutral
-// square placeholder so the tab layout stays uniform whether or
-// not the window is a registered native app. The glyph is drawn
-// from origin (gx, gy) in `size` × `size` pixels with `ink` over
-// the tab's fill (`bg`).
-void DrawTaskbarGlyph(u32 gx, u32 gy, u32 size, u32 ink, u32 bg, bool have_role, ThemeRole role)
+// The app glyph for a taskbar button: the window's role icon, or the
+// generic app glyph for an untagged window (a ring-3 PE that never
+// registered a role), so the row stays uniform either way.
+ShellIconId TaskbarIconFor(WindowHandle h)
 {
-    (void)bg;
-    if (!have_role)
-    {
-        FramebufferDrawRect(gx + 1, gy + 1, size - 2, size - 2, ink, 1);
-        FramebufferFillRect(gx + size / 2 - 1, gy + size / 2 - 1, 2, 2, ink);
-        return;
-    }
-    const u32 right = gx + size - 1;
-    const u32 bottom = gy + size - 1;
-    switch (role)
-    {
-    case ThemeRole::Calculator:
-        // Display strip on top + a 2×2 keypad grid.
-        FramebufferFillRect(gx, gy, size, 2, ink);
-        FramebufferDrawRect(gx, gy + 3, size, size - 3, ink, 1);
-        FramebufferFillRect(gx + size / 2, gy + 4, 1, size - 4, ink);
-        FramebufferFillRect(gx + 1, gy + 3 + (size - 3) / 2, size - 2, 1, ink);
-        break;
-    case ThemeRole::Notes:
-        // Page with three ruled rows.
-        FramebufferDrawRect(gx, gy, size, size, ink, 1);
-        FramebufferFillRect(gx + 2, gy + 3, size - 4, 1, ink);
-        FramebufferFillRect(gx + 2, gy + 5, size - 4, 1, ink);
-        FramebufferFillRect(gx + 2, gy + 7, size - 5, 1, ink);
-        break;
-    case ThemeRole::TaskManager:
-        // Bar chart: three ascending columns.
-        FramebufferFillRect(gx + 1, gy + size - 4, 2, 3, ink);
-        FramebufferFillRect(gx + 4, gy + size - 6, 2, 5, ink);
-        FramebufferFillRect(gx + 7, gy + size - 9, 2, 8, ink);
-        break;
-    case ThemeRole::LogView:
-        // Console with three text lines.
-        FramebufferDrawRect(gx, gy, size, size, ink, 1);
-        FramebufferFillRect(gx + 2, gy + 2, 4, 1, ink);
-        FramebufferFillRect(gx + 2, gy + 4, 6, 1, ink);
-        FramebufferFillRect(gx + 2, gy + 6, 5, 1, ink);
-        break;
-    case ThemeRole::Files:
-        // Folder silhouette: tab on top, body below.
-        FramebufferFillRect(gx, gy + 2, 4, 1, ink);
-        FramebufferDrawRect(gx, gy + 3, size, size - 3, ink, 1);
-        break;
-    case ThemeRole::Clock:
-        // Circle with two hands.
-        FramebufferStrokeArc(static_cast<i32>(gx + size / 2), static_cast<i32>(gy + size / 2),
-                             static_cast<i32>(size / 2 - 1), 0, 360, 1U, ink);
-        FramebufferDrawLine(static_cast<i32>(gx + size / 2), static_cast<i32>(gy + size / 2),
-                            static_cast<i32>(gx + size / 2), static_cast<i32>(gy + 2), ink);
-        FramebufferDrawLine(static_cast<i32>(gx + size / 2), static_cast<i32>(gy + size / 2),
-                            static_cast<i32>(gx + size - 2), static_cast<i32>(gy + size / 2), ink);
-        break;
-    case ThemeRole::GfxDemo:
-        // Triangle in a frame — the universal "graphics demo" sign.
-        FramebufferDrawRect(gx, gy, size, size, ink, 1);
-        FramebufferDrawLine(static_cast<i32>(gx + size / 2), static_cast<i32>(gy + 2), static_cast<i32>(gx + 2),
-                            static_cast<i32>(bottom - 2), ink);
-        FramebufferDrawLine(static_cast<i32>(gx + 2), static_cast<i32>(bottom - 2), static_cast<i32>(right - 2),
-                            static_cast<i32>(bottom - 2), ink);
-        FramebufferDrawLine(static_cast<i32>(right - 2), static_cast<i32>(bottom - 2), static_cast<i32>(gx + size / 2),
-                            static_cast<i32>(gy + 2), ink);
-        break;
-    case ThemeRole::Settings:
-        // Gear-suggesting diamond at centre.
-        FramebufferDrawLine(static_cast<i32>(gx + size / 2), static_cast<i32>(gy + 1), static_cast<i32>(right - 1),
-                            static_cast<i32>(gy + size / 2), ink);
-        FramebufferDrawLine(static_cast<i32>(right - 1), static_cast<i32>(gy + size / 2),
-                            static_cast<i32>(gx + size / 2), static_cast<i32>(bottom - 1), ink);
-        FramebufferDrawLine(static_cast<i32>(gx + size / 2), static_cast<i32>(bottom - 1), static_cast<i32>(gx + 1),
-                            static_cast<i32>(gy + size / 2), ink);
-        FramebufferDrawLine(static_cast<i32>(gx + 1), static_cast<i32>(gy + size / 2), static_cast<i32>(gx + size / 2),
-                            static_cast<i32>(gy + 1), ink);
-        FramebufferFillRect(gx + size / 2 - 1, gy + size / 2 - 1, 2, 2, ink);
-        break;
-    case ThemeRole::ImageView:
-        // Frame with a sun-and-mountain silhouette.
-        FramebufferDrawRect(gx, gy, size, size, ink, 1);
-        FramebufferStrokeArc(static_cast<i32>(gx + 3), static_cast<i32>(gy + 3), 1, 0, 360, 1U, ink);
-        FramebufferDrawLine(static_cast<i32>(gx + 1), static_cast<i32>(bottom - 1), static_cast<i32>(gx + 4),
-                            static_cast<i32>(gy + size / 2), ink);
-        FramebufferDrawLine(static_cast<i32>(gx + 4), static_cast<i32>(gy + size / 2), static_cast<i32>(right - 1),
-                            static_cast<i32>(bottom - 1), ink);
-        break;
-    case ThemeRole::About:
-        // Lower-case "i".
-        FramebufferDrawRect(gx + 1, gy + 1, size - 2, size - 2, ink, 1);
-        FramebufferFillRect(gx + size / 2, gy + 2, 1, 1, ink);
-        FramebufferFillRect(gx + size / 2, gy + 4, 1, size - 6, ink);
-        break;
-    case ThemeRole::Help:
-        // Question mark.
-        FramebufferStrokeArc(static_cast<i32>(gx + size / 2), static_cast<i32>(gy + 3), 2, 0, 270, 1U, ink);
-        FramebufferDrawLine(static_cast<i32>(gx + size / 2), static_cast<i32>(gy + 5), static_cast<i32>(gx + size / 2),
-                            static_cast<i32>(bottom - 3), ink);
-        FramebufferFillRect(gx + size / 2, bottom - 1, 1, 1, ink);
-        break;
-    case ThemeRole::Browser:
-        // Globe outline.
-        FramebufferStrokeArc(static_cast<i32>(gx + size / 2), static_cast<i32>(gy + size / 2),
-                             static_cast<i32>(size / 2 - 1), 0, 360, 1U, ink);
-        FramebufferDrawLine(static_cast<i32>(gx + 1), static_cast<i32>(gy + size / 2), static_cast<i32>(right - 1),
-                            static_cast<i32>(gy + size / 2), ink);
-        FramebufferDrawLine(static_cast<i32>(gx + size / 2), static_cast<i32>(gy + 1), static_cast<i32>(gx + size / 2),
-                            static_cast<i32>(bottom - 1), ink);
-        break;
-    case ThemeRole::Calendar:
-        // Grid layout with a header strip.
-        FramebufferDrawRect(gx, gy, size, size, ink, 1);
-        FramebufferFillRect(gx + 1, gy + 1, size - 2, 1, ink);
-        FramebufferFillRect(gx + 1, gy + 5, size - 2, 1, ink);
-        FramebufferFillRect(gx + size / 2, gy + 3, 1, size - 4, ink);
-        break;
-    case ThemeRole::NotifyCenter:
-        // Bell silhouette.
-        FramebufferDrawLine(static_cast<i32>(gx + 2), static_cast<i32>(bottom - 2), static_cast<i32>(right - 2),
-                            static_cast<i32>(bottom - 2), ink);
-        FramebufferDrawLine(static_cast<i32>(gx + 2), static_cast<i32>(bottom - 2), static_cast<i32>(gx + 3),
-                            static_cast<i32>(gy + 3), ink);
-        FramebufferDrawLine(static_cast<i32>(gx + 3), static_cast<i32>(gy + 3), static_cast<i32>(right - 3),
-                            static_cast<i32>(gy + 3), ink);
-        FramebufferDrawLine(static_cast<i32>(right - 3), static_cast<i32>(gy + 3), static_cast<i32>(right - 2),
-                            static_cast<i32>(bottom - 2), ink);
-        FramebufferFillRect(gx + size / 2, bottom - 1, 1, 1, ink);
-        break;
-    case ThemeRole::Sysmon:
-        // EKG-like line graph.
-        FramebufferDrawRect(gx, gy + 1, size, size - 2, ink, 1);
-        FramebufferDrawLine(static_cast<i32>(gx + 1), static_cast<i32>(gy + 6), static_cast<i32>(gx + 3),
-                            static_cast<i32>(gy + 6), ink);
-        FramebufferDrawLine(static_cast<i32>(gx + 3), static_cast<i32>(gy + 6), static_cast<i32>(gx + 4),
-                            static_cast<i32>(gy + 3), ink);
-        FramebufferDrawLine(static_cast<i32>(gx + 4), static_cast<i32>(gy + 3), static_cast<i32>(gx + 5),
-                            static_cast<i32>(gy + 8), ink);
-        FramebufferDrawLine(static_cast<i32>(gx + 5), static_cast<i32>(gy + 8), static_cast<i32>(gx + 6),
-                            static_cast<i32>(gy + 5), ink);
-        FramebufferDrawLine(static_cast<i32>(gx + 6), static_cast<i32>(gy + 5), static_cast<i32>(right - 1),
-                            static_cast<i32>(gy + 5), ink);
-        break;
-    case ThemeRole::HexView:
-        // Two columns of nibble dots.
-        for (u32 r = 0; r < 4; ++r)
-        {
-            FramebufferFillRect(gx + 2, gy + 1 + r * 2, 1, 1, ink);
-            FramebufferFillRect(gx + 4, gy + 1 + r * 2, 1, 1, ink);
-            FramebufferFillRect(gx + 7, gy + 1 + r * 2, 1, 1, ink);
-            FramebufferFillRect(gx + 9, gy + 1 + r * 2, 1, 1, ink);
-        }
-        break;
-    case ThemeRole::CharMap:
-        // Grid of squares (a 3×3 sample of glyph cells).
-        for (u32 r = 0; r < 3; ++r)
-        {
-            for (u32 c = 0; c < 3; ++c)
-            {
-                FramebufferDrawRect(gx + 1 + c * 3, gy + 1 + r * 3, 2, 2, ink, 1);
-            }
-        }
-        break;
-    case ThemeRole::Terminal:
-        // Box with a single ">_" prompt glyph sketched inside.
-        FramebufferDrawRect(gx + 1, gy + 1, size - 2, size - 2, ink, 1);
-        // ">"
-        FramebufferFillRect(gx + 3, gy + 4, 1, 1, ink);
-        FramebufferFillRect(gx + 4, gy + 5, 1, 1, ink);
-        FramebufferFillRect(gx + 3, gy + 6, 1, 1, ink);
-        // "_" cursor
-        FramebufferFillRect(gx + 6, gy + 7, 3, 1, ink);
-        break;
-    default:
-        FramebufferDrawRect(gx + 1, gy + 1, size - 2, size - 2, ink, 1);
-        break;
-    }
+    ThemeRole role{};
+    return ThemeRoleForWindow(h, &role) ? ShellIconForRole(static_cast<u32>(role)) : ShellIconId::App;
 }
 
 ShellAbiKind ResolveWindowAbi(WindowHandle h)
@@ -928,9 +757,7 @@ void DrawAeroHoverPreviewCard(WindowHandle h, const AeroHoverPreviewLayout& lay,
     FramebufferFillRect(lay.frame.x + 6u, lay.frame.y + 5u, 4u, 4u, abi_rgb);
     FramebufferFillRect(lay.frame.x + lay.frame.w - 14u, lay.frame.y + 5u, 8u, 3u, 0x00F87171u);
 
-    ThemeRole role{};
-    const bool have_role = ThemeRoleForWindow(h, &role);
-    DrawTaskbarGlyph(lay.frame.x + 12u, lay.frame.y + 24u, 14u, abi_rgb, frame_bot, have_role, role);
+    ShellIconDraw(TaskbarIconFor(h), lay.frame.x + 12u, lay.frame.y + 24u, 14u, abi_rgb);
 
     const bool vis = WindowIsVisible(h);
     const bool active = vis && (h == WindowActive());
@@ -943,6 +770,18 @@ void DrawAeroHoverPreviewCard(WindowHandle h, const AeroHoverPreviewLayout& lay,
             ? sub
             : (abi == ShellAbiKind::Pe64 ? "Win32 PE64" : (abi == ShellAbiKind::Elf ? "Linux ELF64" : "Duet Native"));
     ChromeTextDraw(ChromeTextRole::Caption, lay.frame.x + 34u, lay.frame.y + 39u, meta, text_muted, frame_bot);
+}
+
+// The taskbar's tactility shadow. (x, y, w, h) is the bar as it is painted
+// and `corner_radius` its corners (0 for a bar that spans the screen): the
+// shadow painter fills only what lies outside the rect it is given, so a
+// strip beside the bar would leave that strip as a band of clean wallpaper.
+// The floating dock casts a wider bloom than a bar that sits on the screen
+// edge, where only the rows on its inner side show.
+void DrawTaskbarShadow(u32 x, u32 y, u32 w, u32 h, u32 corner_radius, u8 opacity)
+{
+    const u32 bloom = (corner_radius > 0u) ? kTaskbarIslandShadowBloom : 8u;
+    RenderSoftShadowRounded(static_cast<i32>(x), static_cast<i32>(y), w, h, bloom, opacity, 0x00000000u, corner_radius);
 }
 
 void DrawAeroTaskbar()
@@ -959,11 +798,10 @@ void DrawAeroTaskbar()
     g_bar_w = bar_w;
     g_bar_radius = 0u;
 
-    // Subtle upward depth lift shadow.
-    if (ThemeTactilityEffective() && g_y >= 6u)
+    // Subtle depth lift shadow, cast by the bar itself.
+    if (ThemeTactilityEffective())
     {
-        const u8 sh = light ? 44u : 84u;
-        RenderSoftShadow(0, static_cast<i32>(g_y) - 6, bar_w, 6u, 8u, sh, 0x00000000u);
+        DrawTaskbarShadow(bar_x, g_y, bar_w, bar_h, 0u, light ? u8{44u} : u8{84u});
     }
 
     // Grounded 44px frosted glass surface: pre-blurred wallpaper -> cobalt gradient -> 1px top specular.
@@ -1015,7 +853,7 @@ void DrawAeroTaskbar()
 
     // 1. Concept D 36px Circular Start Orb.
     const bool orb_hovered = lay.orb.Contains(cur_x, cur_y);
-    const bool orb_open = AeroStartMenuIsOpen() || MenuIsStartMenuOpen();
+    const bool orb_open = AeroStartMenuIsOpen() || DuetStartMenuIsOpen();
     const AeroStartOrbStyle orb_style = ComputeAeroStartOrbStyle(orb_hovered, orb_open, light);
     DrawAeroStartOrb(lay.orb, orb_style);
     g_aero_orb_x = lay.orb.x;
@@ -1081,10 +919,8 @@ void DrawAeroTaskbar()
         FramebufferDrawRoundRect(pr.x, pr.y, pr.w, pr.h, 8u, border_rgb);
 
         // Role glyph + ABI dot + truncated title.
-        ThemeRole role{};
-        const bool have_role = ThemeRoleForWindow(h, &role);
-        DrawTaskbarGlyph(pr.x + 8u, pr.y + (pr.h > 10u ? (pr.h - 10u) / 2u : 2u), 10u,
-                         is_active ? abi_rgb : text_primary, pill_bg, have_role, role);
+        ShellIconDraw(TaskbarIconFor(h), pr.x + 8u, pr.y + (pr.h > 12u ? (pr.h - 12u) / 2u : 2u), 12u,
+                      is_active ? abi_rgb : text_primary);
 
         const char* title = WindowTitle(h);
         if (title != nullptr && pr.w > 28u)
@@ -1476,22 +1312,20 @@ void TaskbarRedraw()
     const u32 bar_pad = kEdgePad + bar_radius;
     const u32 bar_content_right = (bar_w > 2 * bar_pad) ? bar_right - bar_pad : bar_right;
 
-    // Tactility lift: a faint 6-px shadow bleeds upward from the
-    // strip's top edge so the taskbar reads as a piece of chrome
-    // floating above the desktop instead of a coloured stripe
-    // pasted onto the bottom edge. Half the active shadow intensity
-    // — the strip already commands attention via its accent border,
-    // we just want depth, not weight. No-op for tactility=off
-    // themes / runtime override + when the strip is already at the
-    // top edge (g_y < 6).
-    if (ThemeTactilityEffective() && g_y >= 6U)
+    // Tactility lift: a soft shadow around the strip so the taskbar
+    // reads as a piece of chrome floating above the desktop instead
+    // of a coloured stripe pasted onto the bottom edge. The full-width
+    // strip takes half the active shadow intensity: it already
+    // commands attention via its accent border, we just want depth,
+    // not weight. The island floats free of the screen edge and
+    // takes two thirds.
+    // No-op for tactility=off themes / runtime override.
+    if (ThemeTactilityEffective())
     {
-        const u8 base = ThemeIntensityEffective(ThemeCurrent().shadow_intensity_active);
-        const u8 opacity = static_cast<u8>(base / 2U);
-        if (opacity > 0)
-        {
-            RenderSoftShadow(static_cast<i32>(bar_x), static_cast<i32>(g_y) - 6, bar_w, 6U, 8U, opacity, 0x00000000U);
-        }
+        const u32 base = ThemeIntensityEffective(ThemeCurrent().shadow_intensity_active);
+        const u32 opacity =
+            (bar_radius > 0) ? (base * kTaskbarIslandShadowOpacityNum) / kTaskbarIslandShadowOpacityDen : base / 2U;
+        DrawTaskbarShadow(bar_x, g_y, bar_w, g_h, bar_radius, static_cast<u8>(opacity));
     }
 
     // Background strip with a subtle vertical gradient: a slightly
@@ -1520,32 +1354,39 @@ void TaskbarRedraw()
     // Top-edge treatment. The classic strip paints a 1-px accent line
     // ("the taskbar starts here"). The island already reads as a
     // separate surface thanks to its shadow and radius, so it takes
-    // the Aurora specular instead: a white wash decaying across the
-    // upper half with a hard terminator at the midpoint, plus a sheen
-    // hairline along the very top. Both are inset by the radius so
-    // they never spill into a corner that was left unpainted.
+    // the Aurora specular instead: a white wash that decays down the
+    // upper half and fades out just past the midpoint, plus a sheen
+    // hairline under the top border. Every row is clipped to the
+    // island's rounded outline (TaskbarIslandInnerSpan), so the wash
+    // curves with the corners instead of ending in a square block a
+    // radius in from each end.
     if (bar_radius == 0)
     {
         FramebufferFillRect(bar_x, g_y, bar_w, 1, g_accent);
     }
-    else if (bar_w > 2 * bar_radius)
+    else
     {
         const Theme& theme = ThemeCurrent();
-        const u32 wash_x = bar_x + bar_radius;
-        const u32 wash_w = bar_w - 2 * bar_radius;
         const u8 gloss = ThemeIntensityEffective(theme.gloss_alpha);
-        const u32 band_h = g_h / 2;
-        for (u32 row = 0; row < band_h && gloss > 0; ++row)
+        for (u32 row = 1; row < g_h && gloss > 0; ++row)
         {
-            const u32 top = gloss;
-            const u32 bottom = top / 4U;
-            const u32 a = top - ((top - bottom) * row) / band_h;
-            FramebufferBlendFill(wash_x, g_y + row, wash_w, 1U, (a << 24) | 0x00FFFFFFU);
+            const u32 a = TaskbarIslandGlossAlpha(gloss, g_h, row);
+            if (a == 0)
+            {
+                break; // alpha never rises again
+            }
+            const TaskbarIslandSpan span = TaskbarIslandInnerSpan(bar_w, g_h, bar_radius, row);
+            if (span.width != 0)
+            {
+                FramebufferBlendFill(bar_x + span.x_inset, g_y + row, span.width, 1U, (a << 24) | 0x00FFFFFFU);
+            }
         }
         const u8 sheen = ThemeIntensityEffective(theme.sheen_alpha);
-        if (sheen > 0)
+        const TaskbarIslandSpan top = TaskbarIslandInnerSpan(bar_w, g_h, bar_radius, 1U);
+        if (sheen > 0 && top.width != 0)
         {
-            FramebufferBlendFill(wash_x, g_y, wash_w, 1U, (static_cast<u32>(sheen) << 24) | 0x00FFFFFFU);
+            FramebufferBlendFill(bar_x + top.x_inset, g_y + 1U, top.width, 1U,
+                                 (static_cast<u32>(sheen) << 24) | 0x00FFFFFFU);
         }
     }
 
@@ -1571,7 +1412,7 @@ void TaskbarRedraw()
     u32 start_cursor_y = 0;
     CursorPosition(&start_cursor_x, &start_cursor_y);
     const bool start_hovered = start_rect.Contains(start_cursor_x, start_cursor_y);
-    const bool start_menu_open = MenuIsStartMenuOpen();
+    const bool start_menu_open = DuetStartMenuIsOpen();
     const bool is_duet_family = IsDuetFamily(ThemeCurrentId());
     const Theme& start_theme = ThemeCurrent();
     const u8 start_hover_alpha = ThemeTactilityEffective() ? ThemeIntensityEffective(start_theme.hover_lift_alpha) : 0;
@@ -1688,12 +1529,9 @@ void TaskbarRedraw()
             FramebufferFillRect(sx + kSearchRadius, sy + sh - 2, kSearchW - kSearchRadius * 2, 2, g_accent);
         }
 
-        // Magnifier: circle stroke + handle.
-        const i32 lens_cx = static_cast<i32>(sx + 12);
-        const i32 lens_cy = static_cast<i32>(sy + sh / 2);
-        const u32 lens_rgb = launcher_open ? g_accent : g_fg;
-        FramebufferDrawCircle(lens_cx, lens_cy, 4U, lens_rgb);
-        FramebufferDrawLine(lens_cx + 3, lens_cy + 3, lens_cx + 6, lens_cy + 6, lens_rgb);
+        constexpr u32 kLens = 14;
+        ShellIconDraw(ShellIconId::Search, sx + 6, sy + (sh > kLens ? (sh - kLens) / 2 : 0), kLens,
+                      launcher_open ? g_accent : g_fg);
 
         char typed_clipped[kQuickLauncherQueryCap + 2] = {};
         const char* prompt = "Search apps, windows...";
@@ -1731,7 +1569,8 @@ void TaskbarRedraw()
                          : "Search";
         }
         const u32 prompt_fg = (launcher_open || search_hovered) ? g_fg : BlendOver(g_bg, g_fg, 175U);
-        ChromeTextDraw(ChromeTextRole::Caption, sx + 24, text_y, prompt, prompt_fg, prompt_bg);
+        ChromeTextDraw(ChromeTextRole::Caption, sx + 24, ChromeTextCenterY(ChromeTextRole::Caption, sy, sh), prompt,
+                       prompt_fg, prompt_bg);
 
         g_search_x = sx;
         g_search_y = sy;
@@ -1748,7 +1587,7 @@ void TaskbarRedraw()
     const u32 tab_gap = island ? kIconTabGap : kTabGap;
     // Reserve space on the right for the cluster of widgets that
     // sits beyond the tabs — time card + tray icons + chevron +
-    // (Duet only) the CPU/FPS pill. Sized so tabs never get
+    // (Duet only) the CPU/memory pill. Sized so tabs never get
     // clipped by the rightmost paint pass.
     //
     //   Duet family: pill (~180) + tray (~100) + time (~80) +
@@ -1808,12 +1647,10 @@ void TaskbarRedraw()
                     FramebufferDrawRoundRect(tab_x, tab_y, tab_h_eff, tab_h_eff, kIconRadius, g_fg);
                 }
             }
-            ThemeRole role{};
-            const bool have_role = ThemeRoleForWindow(h, &role);
             const u32 glyph_x = tab_x + (tab_h_eff - kIconTabGlyph) / 2;
             const u32 glyph_y = tab_y + (tab_h_eff - kIconTabGlyph) / 2;
             const u32 glyph_ink = is_active ? g_accent : (minimized ? BlendOver(g_bg, g_fg, 165U) : g_fg);
-            DrawTaskbarGlyph(glyph_x, glyph_y, kIconTabGlyph, glyph_ink, tab_bg, have_role, role);
+            ShellIconDraw(TaskbarIconFor(h), glyph_x, glyph_y, kIconTabGlyph, glyph_ink);
 
             // Indicator pill: Active (wide accent + halo), Running (medium
             // high-contrast dot/pill), or Minimized (compact amber/peer dot).
@@ -1913,24 +1750,16 @@ void TaskbarRedraw()
                 }
             }
             // Per-role app glyph in the tab's left gutter, before the
-            // title text. Gives each running app a visual identity beyond
-            // the truncated bitmap title — the same affordance the Win11
-            // taskbar / macOS Dock / GNOME panel have. Glyphs are drawn
-            // with the framebuffer's existing primitives (no SVG / TTF
-            // dependency at boot), 10×10 px so they fit comfortably
-            // inside the 20-px tab height without competing with the
-            // title text's 8×8 cell. Untagged windows (ring-3 PEs that
-            // skip ThemeRegisterWindow) get a neutral square placeholder.
+            // title text, so each running app has a visual identity
+            // beyond its truncated title. 12 px: the smallest size the
+            // shared icon set draws, and it clears the 20-px tab height.
+            constexpr u32 kGlyphSize = 12;
             const u32 glyph_x = tab_x + 6;
-            const u32 glyph_y = g_y + (g_h - 10) / 2;
-            constexpr u32 kGlyphSize = 10;
+            const u32 glyph_y = g_y + (g_h - kGlyphSize) / 2;
             const u32 tab_luma =
                 (299u * ((tab_bg >> 16) & 0xFFu) + 587u * ((tab_bg >> 8) & 0xFFu) + 114u * (tab_bg & 0xFFu)) / 1000u;
             const u32 tab_ink = is_active ? ((tab_luma > 140u) ? 0x00101418u : 0x00FFFFFFu) : g_fg;
-            const u32 glyph_ink = tab_ink;
-            ThemeRole role{};
-            const bool have_role = ThemeRoleForWindow(h, &role);
-            DrawTaskbarGlyph(glyph_x, glyph_y, kGlyphSize, glyph_ink, tab_bg, have_role, role);
+            ShellIconDraw(TaskbarIconFor(h), glyph_x, glyph_y, kGlyphSize, tab_ink);
             const u32 text_x = tab_x + 6 + kGlyphSize + 6;
             const char* title = WindowTitle(h);
             if (title != nullptr)
@@ -2097,49 +1926,25 @@ void TaskbarRedraw()
     g_chevron_x = g_chevron_y = g_chevron_w = g_chevron_h = 0;
 
     // --- Icon-drawing helpers. Each takes the (x, y) origin of
-    // the 14-px glyph area + an ink colour, and strokes the icon
-    // with framebuffer primitives. Sized so the glyph reads at
-    // 14 px. All have a 4-px margin inside the 22-px cell.
-    constexpr u32 kGlyph = 14;
+    // the 16-px glyph area + an ink colour. Network and volume come
+    // from the shared shell icon set (2-px anti-aliased strokes);
+    // battery and the chevron are drawn here. 3-px margin inside the
+    // 22-px cell.
+    constexpr u32 kGlyph = 16;
 
-    // Wi-Fi: three stacked partial arcs above a tiny dot at the
-    // bottom centre. Sweep is 100° centred at -90° so the arc
-    // opens upward (matching standard Wi-Fi glyphs).
-    auto draw_wifi = [&](u32 ox, u32 oy, u32 ink)
-    {
-        const i32 cx = static_cast<i32>(ox + kGlyph / 2);
-        const i32 cy = static_cast<i32>(oy + kGlyph - 2);
-        FramebufferStrokeArc(cx, cy, 6, -140, 100, 1u, ink);
-        FramebufferStrokeArc(cx, cy, 4, -140, 100, 1u, ink);
-        FramebufferStrokeArc(cx, cy, 2, -140, 100, 1u, ink);
-        FramebufferFillRect(static_cast<u32>(cx) - 1, static_cast<u32>(cy) - 1, 2, 2, ink);
-    };
+    auto draw_wifi = [&](u32 ox, u32 oy, u32 ink) { ShellIconDraw(ShellIconId::Network, ox, oy, kGlyph, ink); };
 
-    // Volume: a small speaker (filled trapezoid) on the left + 1-2
-    // sound waves on the right. Drawn with stacked horizontal
-    // rects for the cone + arcs for the waves.
+    // Volume: the speaker glyph; muted adds a slash across it.
     auto draw_volume = [&](u32 ox, u32 oy, u32 ink, bool muted)
     {
-        // Speaker box (square): 4×4 at left. Cone: triangle of
-        // stacked horizontal lines reaching toward the centre.
-        FramebufferFillRect(ox + 1, oy + 5, 3, 4, ink);
-        // Cone — 3 tapered rows.
-        FramebufferFillRect(ox + 4, oy + 4, 1, 6, ink);
-        FramebufferFillRect(ox + 5, oy + 3, 1, 8, ink);
-        FramebufferFillRect(ox + 6, oy + 2, 1, 10, ink);
+        ShellIconDraw(ShellIconId::Speaker, ox, oy, kGlyph, ink);
         if (muted)
         {
-            // Diagonal slash across the speaker — no sound waves.
-            FramebufferDrawLine(static_cast<i32>(ox + 3), static_cast<i32>(oy + 1), static_cast<i32>(ox + kGlyph - 1),
-                                static_cast<i32>(oy + kGlyph - 3), ink);
-        }
-        else
-        {
-            // Two outward sound-wave arcs.
-            const i32 cx = static_cast<i32>(ox + 6);
-            const i32 cy = static_cast<i32>(oy + kGlyph / 2);
-            FramebufferStrokeArc(cx, cy, 3, -50, 100, 1u, ink);
-            FramebufferStrokeArc(cx, cy, 5, -50, 100, 1u, ink);
+            for (i32 t = 0; t < 2; ++t)
+            {
+                FramebufferDrawLine(static_cast<i32>(ox + 2) + t, static_cast<i32>(oy + 2),
+                                    static_cast<i32>(ox + kGlyph - 3) + t, static_cast<i32>(oy + kGlyph - 3), ink);
+            }
         }
     };
 
@@ -2147,8 +1952,8 @@ void TaskbarRedraw()
     // 12×6 outline with a 1×2 contact stub on the right edge.
     auto draw_battery = [&](u32 ox, u32 oy, u32 ink, u32 charge_pct)
     {
-        const u32 bx = ox + 1;
-        const u32 by = oy + 4;
+        const u32 bx = ox + 2;
+        const u32 by = oy + 5;
         constexpr u32 bw = 11;
         constexpr u32 bh = 6;
         FramebufferDrawRect(bx, by, bw, bh, ink, 1);
@@ -2178,7 +1983,7 @@ void TaskbarRedraw()
         const i32 bot_y = static_cast<i32>(oy + kGlyph / 2 + 3 + grow);
         const i32 top_y = static_cast<i32>(oy + kGlyph / 2 - 2 - grow);
         // 3-pixel-thick stroke per side — drawn as three parallel
-        // lines so the chevron has visible weight at the 14-px
+        // lines so the chevron has visible weight at the 16-px
         // glyph size.
         for (i32 dy = 0; dy < 3; ++dy)
         {
@@ -2316,19 +2121,18 @@ void TaskbarRedraw()
         }
     }
 
-    // Widgets pill — sits to the LEFT of the tray cells on Duet-
-    // family themes, mirroring the prototype's "CPU 14% · 60.0 fps"
-    // pill. Compact, recessed (uses `taskbar_tab_inactive` as its
-    // body so it reads as a deeper layer than the strip itself),
-    // outlined with the strip border for the same affordance
-    // language as the START button + tabs. The numbers are live:
-    // task count derived from the window registry's alive slots,
-    // ticks/100 (1 Hz) approximation of compositor pacing. We hand
-    // the user a real "this is the running system" cue rather than
-    // a cosmetic placeholder.
+    // Stats pill — sits to the LEFT of the tray cells on Duet-family
+    // themes: "CPU 14%", a CPU sparkline, a hairline, "MEM 37%".
+    // Compact and recessed (`taskbar_tab_inactive` body, strip-border
+    // outline). Both numbers are live and mean the same thing at any
+    // repaint rate: CPU busy share from the scheduler's sample ring,
+    // memory in use from the frame allocator. The right half used to
+    // show frames per second; the compositor repaints on change, so an
+    // idle desktop honestly read 0.4-7 FPS, which looked like a failing
+    // machine rather than an efficient one.
     //
     // Other themes skip the pill — keeps Classic / Slate10 / Amber
-    // looking exactly as they did before this slice.
+    // looking exactly as they did before it landed.
     {
         const ThemeId tid_pill = ThemeCurrentId();
         const bool show_pill = tid_pill == ThemeId::Duet || tid_pill == ThemeId::DuetLight ||
@@ -2336,96 +2140,37 @@ void TaskbarRedraw()
                                tid_pill == ThemeId::DuetGreen;
         if (show_pill && tray_right > 180)
         {
-            // Real CPU-busy percentage from the scheduler's tick
-            // accounting: 100 - (idle_ticks * 100 / total_ticks).
-            // Previous v0 stand-in mapped alive-window count to a
-            // "0..99" reading — visible to anyone who could count
-            // windows that the number wasn't load, and the
-            // canonical screenshots showed an idle desktop pegged
-            // at 60-64% which is plainly wrong. `cpu_busy_pct` is
-            // already published every heartbeat under the same
-            // arithmetic; reading it here keeps the pill and the
-            // klog telemetry in lockstep.
             ::duetos::sched::SchedStatsSampleSnapshot sched_samples{};
             ::duetos::sched::SchedStatsSampleSnapshotRead(&sched_samples);
             const u32 cpu_pct = LatestCpuPct(sched_samples);
-            // FPS: the compose pump runs at ~1 Hz when idle and
-            // bursts to 60 Hz under cursor activity. Hard-code
-            // 60.0 here so the pill matches the prototype's
-            // headline value without lying about idle-mode
-            // pacing — once a real present-rate counter lands
-            // we swap this for the live read.
-            //
-            // Layout: "CPU NN%" + 1-px divider + "60.0 FPS" — the
-            // two-half pattern + hairline separator are taken
-            // verbatim from the prototype's `WidgetsPill` JSX.
-            // Pass C: the pill text routes through the unified
-            // ChromeTextDraw(Caption) dispatcher; width / offsets
-            // come from ChromeTextMeasure so the pill resizes to
-            // the actual rendered advances under both TTF and
-            // bitmap themes (a fixed cell * 8 would over-reserve
-            // on TTF and clip on wide-bitmap themes).
-            char left[8];
-            left[0] = 'C';
-            left[1] = 'P';
-            left[2] = 'U';
-            left[3] = ' ';
-            left[4] = static_cast<char>('0' + cpu_pct / 10);
-            left[5] = static_cast<char>('0' + cpu_pct % 10);
-            left[6] = '%';
-            left[7] = '\0';
-            const u32 left_w = ChromeTextMeasure(ChromeTextRole::Caption, left);
-            // FPS: a real present-rate read, differenced over a
-            // window that is long enough to carry a rate. The compose
-            // pump idles at ~1 Hz and bursts under cursor activity, so
-            // the figure genuinely moves. Until the window has
-            // accumulated (RenderFpsSample reports !valid for the
-            // first second) the pill shows "--.-" rather than a
-            // fabricated number -- the same honesty contract the
-            // telemetry surface uses, and the reason this replaced a
-            // hard-coded "60.0".
-            char fps_txt[8];
-            {
-                const RenderFps fps = RenderFpsSample(g_fps_window, ::duetos::arch::TimerTicks(),
-                                                      static_cast<u32>(::duetos::arch::kTickFrequencyHz));
-                if (!fps.valid)
-                {
-                    fps_txt[0] = '-';
-                    fps_txt[1] = '-';
-                    fps_txt[2] = '.';
-                    fps_txt[3] = '-';
-                    fps_txt[4] = '\0';
-                }
-                else
-                {
-                    u32 whole = fps.fps_x10 / 10u;
-                    const u32 frac = fps.fps_x10 % 10u;
-                    u32 n = 0;
-                    if (whole >= 100u)
-                    {
-                        fps_txt[n++] = static_cast<char>('0' + whole / 100u);
-                        whole %= 100u;
-                        fps_txt[n++] = static_cast<char>('0' + whole / 10u);
-                    }
-                    else if (whole >= 10u)
-                    {
-                        fps_txt[n++] = static_cast<char>('0' + whole / 10u);
-                    }
-                    fps_txt[n++] = static_cast<char>('0' + whole % 10u);
-                    fps_txt[n++] = '.';
-                    fps_txt[n++] = static_cast<char>('0' + frac);
-                    fps_txt[n] = '\0';
-                }
-            }
-            const u32 sep_w = ChromeTextMeasure(ChromeTextRole::Caption, "  "); // 2-glyph gap around divider
-            // Floor the reservation at the design's "60.0 FPS" width so
-            // the pill keeps a stable size across the common 2-digit
-            // range instead of twitching every second, but still grows
-            // if the value is genuinely wider (3 digits, or "--.-").
-            const u32 fps_measured = ChromeTextMeasure(ChromeTextRole::Caption, fps_txt) +
-                                     ChromeTextMeasure(ChromeTextRole::Caption, " FPS");
-            const u32 fps_design_w = ChromeTextMeasure(ChromeTextRole::Caption, "60.0 FPS");
-            const u32 right_w = (fps_measured > fps_design_w) ? fps_measured : fps_design_w;
+            // "7%", like the memory figure and the Kernel gadget beside it.
+            // A leading zero ("07%") read as a placeholder, and two
+            // hand-placed digits could not show 100.
+            char cpu_txt[8];
+            (void)FormatPercent(cpu_txt, sizeof(cpu_txt), cpu_pct);
+
+            const auto mem = ::duetos::mm::SystemMemoryStatsRead();
+            char mem_txt[8];
+            (void)FormatPercent(mem_txt, sizeof(mem_txt), MemoryUsedPercent(mem.active_used_bytes, mem.total_bytes));
+
+            // Widths come from ChromeTextMeasure so the pill tracks the
+            // rendered advances under both TTF and bitmap themes. Each
+            // value reserves its widest common reading so the pill does
+            // not twitch as digits change.
+            const u32 cpu_label_w = ChromeTextMeasure(ChromeTextRole::Caption, "CPU ");
+            const u32 mem_label_w = ChromeTextMeasure(ChromeTextRole::Caption, "MEM ");
+            const u32 val_floor = ChromeTextMeasure(ChromeTextRole::Caption, "00%");
+            const u32 cpu_val_meas = ChromeTextMeasure(ChromeTextRole::Caption, cpu_txt);
+            const u32 cpu_val_w = (cpu_val_meas > val_floor) ? cpu_val_meas : val_floor;
+            const u32 mem_val_meas = ChromeTextMeasure(ChromeTextRole::Caption, mem_txt);
+            const u32 mem_val_w = (mem_val_meas > val_floor) ? mem_val_meas : val_floor;
+            // Fixed room on each side of the divider hairline. Two caption
+            // spaces split in half left "MEM" 2 px from the line under the
+            // TTF face.
+            constexpr u32 kDividerGap = 7;
+            constexpr u32 sep_w = 2 * kDividerGap + 1;
+            const u32 left_w = cpu_label_w + cpu_val_w;
+            const u32 right_w = mem_label_w + mem_val_w;
             constexpr u32 kSparkW = 52;
             constexpr u32 kSparkH = 12;
             constexpr u32 kSparkGap = 8;
@@ -2440,43 +2185,33 @@ void TaskbarRedraw()
                 const u32 pill_radius = (pill_h > 12) ? 10 : 4;
                 FramebufferFillRoundRect(pill_x, pill_y, pill_w, pill_h, pill_radius, g_tab_inactive);
                 FramebufferDrawRoundRect(pill_x, pill_y, pill_w, pill_h, pill_radius, g_border);
-                // Left half: "CPU NN%". The "CPU" label picks up
-                // the theme accent (teal on slate Duet, blue on
-                // DuetBlue, etc.), the digits pick up the bright
-                // ink so the value reads at the same weight as
-                // the chrome's titles.
-                const u32 cpu_label_w = ChromeTextMeasure(ChromeTextRole::Caption, "CPU ");
-                ChromeTextDraw(ChromeTextRole::Caption, pill_x + pill_pad_x, text_y, "CPU", g_accent, g_tab_inactive);
-                ChromeTextDraw(ChromeTextRole::Caption, pill_x + pill_pad_x + cpu_label_w, text_y, left + 4, g_fg,
+                const u32 pill_text_y = ChromeTextCenterY(ChromeTextRole::Caption, pill_y, pill_h);
+                // Left half: "CPU NN%". The label picks up the theme
+                // accent, the digits the bright ink.
+                ChromeTextDraw(ChromeTextRole::Caption, pill_x + pill_pad_x, pill_text_y, "CPU", g_accent,
+                               g_tab_inactive);
+                ChromeTextDraw(ChromeTextRole::Caption, pill_x + pill_pad_x + cpu_label_w, pill_text_y, cpu_txt, g_fg,
                                g_tab_inactive);
                 const u32 spark_x = pill_x + pill_pad_x + left_w + kSparkGap;
                 const u32 spark_y = pill_y + ((pill_h > kSparkH) ? (pill_h - kSparkH) / 2U : 0U);
                 DrawCpuSparkline(spark_x, spark_y, kSparkW, kSparkH, sched_samples, g_accent, g_border);
-                // Hairline divider (1-px) between the two halves
-                // — matches the prototype's `<span style={{width:1
-                // height:12,background:'var(--line-2)'}}/>` strip.
-                // Anchor the divider at the midpoint of the sep
-                // gap so the spacing reads symmetric on both sides.
-                const u32 div_x = pill_x + pill_pad_x + left_w + kSparkGap + kSparkW + sep_w / 2;
+                // Hairline divider at the midpoint of the gap.
+                const u32 div_x = spark_x + kSparkW + kDividerGap;
                 if (pill_h > 8)
                 {
                     FramebufferFillRect(div_x, pill_y + 4, 1, pill_h - 8, g_border);
                 }
-                // Right half: the live rate in amber, the secondary
-                // accent. Together with the teal "CPU" label the
-                // pill carries the dual-accent duet narrative in
-                // the smallest cell of the chrome too. Adapt to a
-                // crisp deep amber on light taskbar surfaces (e.g.
-                // Aurora Light) so contrast holds cleanly.
+                // Right half: "MEM NN%", label in the secondary (amber)
+                // accent so the pill carries both Duet inks; a deep amber
+                // on light surfaces keeps the contrast.
                 const u32 pill_luma = ((((g_tab_inactive >> 16) & 0xFFu) * 299u) +
                                        (((g_tab_inactive >> 8) & 0xFFu) * 587u) + ((g_tab_inactive & 0xFFu) * 114u)) /
                                       1000u;
                 const u32 amber_ink = (pill_luma > 128u) ? 0x009A5B06u : 0x00F5B73Au;
-                const u32 right_x = pill_x + pill_pad_x + left_w + kSparkGap + kSparkW + sep_w;
-                const u32 num_w = ChromeTextMeasure(ChromeTextRole::Caption, fps_txt) +
-                                  ChromeTextMeasure(ChromeTextRole::Caption, " ");
-                ChromeTextDraw(ChromeTextRole::Caption, right_x, text_y, fps_txt, amber_ink, g_tab_inactive);
-                ChromeTextDraw(ChromeTextRole::Caption, right_x + num_w, text_y, "FPS", g_fg, g_tab_inactive);
+                const u32 right_x = spark_x + kSparkW + sep_w;
+                ChromeTextDraw(ChromeTextRole::Caption, right_x, pill_text_y, "MEM", amber_ink, g_tab_inactive);
+                ChromeTextDraw(ChromeTextRole::Caption, right_x + mem_label_w, pill_text_y, mem_txt, g_fg,
+                               g_tab_inactive);
                 tray_right = (pill_x >= tray_gap) ? pill_x - tray_gap : 0;
             }
         }

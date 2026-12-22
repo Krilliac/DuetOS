@@ -75,7 +75,9 @@ symlink + register pipeline as the remote install — minus the
 signature step (the operator passing a path is the trust gate;
 a loud stderr warning surfaces the choice). The recipe
 `Builder` in `src/build/builder.{hpp,cpp}` parses
-`recipe.toml`, downloads + verifies the source tarball, runs
+`recipe.toml`, downloads the source tarball (verified only when the
+recipe sets `source_sha256`; without it the download is not checked and
+no warning is printed), runs
 the build system (`cmake | make | script`) into a staging
 prefix, packages staging into a `.tar.gz`, and hands the
 result to `InstallLocal`. The CLI's `install-local` and
@@ -225,7 +227,7 @@ Subcommands today:
 | `selftest` | Runs FIPS 180-4 SHA-256 NIST KATs, streaming-update parity, 64-hex pin verify/tamper rejection, live `/bin/duet-pkg-fixture.toml` verification, and atomic local install to `/tmp/duet-pkg-selftest.toml`. Emits `[duet-pkg-selftest] PASS (sha256 vectors + streaming parity + pin verify + tamper reject + file verify + local install)` on success. Run automatically when spawned with no argv. |
 | `hash <string>` | Prints SHA-256 of an argv string. |
 | `verify <path> <sha256-hex>` | Reads a local file (up to 4 MiB, 3-way overflow probe) and verifies its SHA-256 in constant time against an exact 64-hex pin. |
-| `install <src> <sha256-hex> <dest>` | Verifies `<src>` against `<sha256-hex>` before touching `<dest>`, then writes `<dest>.part` and atomically renames it to `<dest>` (unlinking `.part` on error). |
+| `install <src> <sha256-hex> <dest>` | Verifies `<src>` against `<sha256-hex>` before touching `<dest>`, then writes `<dest>.<pid>.part` and atomically renames it over `<dest>` (unlinking the temp on error). A killed install leaves its temp behind; it does not block later installs. |
 | `version` / `--version` / `-V` | Prints version + tagline. |
 | `help` / `--help` / `-h` | Lists subcommands. |
 
@@ -250,12 +252,11 @@ implementation until the on-target port reaches feature parity.
 
 All seven planned host-side phases are complete. Future work:
 
-- Userland libc socket wrappers + HTTP/1.1 client in
-  `userland/native-apps/duet-pkg/` so the on-target binary can
-  fetch packages without TLS.
-- Wire `kernel/crypto/rsa.cpp` to userland via a syscall so
-  on-target signature verification can land without porting
-  bigint to userland.
+- HTTP/1.1 client in `userland/native-apps/duet-pkg/` on top of
+  `<duet/socket.h>`, so the on-target binary can fetch packages
+  without TLS.
+- Expose `kernel/crypto/ed25519.cpp` (`Ed25519Verify`) to userland
+  through a syscall so on-target signature verification can land.
 - A native HLSL-aware build system for DirectX-bearing packages
   (depends on the Win32 graphics track).
 - Mirror lists + per-package signature counts.

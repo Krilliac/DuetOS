@@ -112,11 +112,14 @@ bool VaWalksNotPresent(::duetos::u64 va)
 constexpr ::duetos::u32 kOomSlabObjSize = 64;
 constexpr ::duetos::u32 kOomSlabAlign = 8;
 
-// Per-trigger guardrail for the slab drain. Derived from `kKernelHeapBytes`
-// with 2x headroom so raising the kheap pool never causes a false BadState
+// Per-trigger guardrail for the slab drain. Derived from the most the heap may
+// grow to, with 2x headroom so a larger limit never causes a false BadState
 // before `SlabAlloc` exhausts the heap, while still bounding a
 // misconfigured-slab regression that would loop indefinitely.
-constexpr ::duetos::u64 kOomDrainCap = (::duetos::mm::kKernelHeapBytes / kOomSlabObjSize) * 2;
+::duetos::u64 OomDrainCap()
+{
+    return (::duetos::mm::KernelHeapLimitBytes() / kOomSlabObjSize) * 2;
+}
 
 // Free every object on the intrusive freelist rooted at `head`. Used
 // by both the success and the cap-reached exit so the slab cache is
@@ -144,11 +147,12 @@ Result<void, ErrorCode> TriggerOomSlab()
         return Err{ErrorCode::Unsupported};
     }
 
-    KLOG_DEBUG_V("diag/fault_inject", "OomSlab drain cap", kOomDrainCap);
+    const ::duetos::u64 drain_cap = OomDrainCap();
+    KLOG_DEBUG_V("diag/fault_inject", "OomSlab drain cap", drain_cap);
 
     void* head = nullptr;
     ::duetos::u64 count = 0;
-    while (count < kOomDrainCap)
+    while (count < drain_cap)
     {
         void* obj = ::duetos::mm::SlabAlloc(cache);
         if (obj == nullptr)
@@ -161,7 +165,7 @@ Result<void, ErrorCode> TriggerOomSlab()
         ++count;
     }
 
-    if (count == kOomDrainCap)
+    if (count == drain_cap)
     {
         // Cap reached without an allocation failure: either the
         // kheap is larger than the test was sized for, or the

@@ -45,10 +45,10 @@
  * truth).
  *
  * Tablets (virtio-tablet) advertise EV_ABS axes ABS_X / ABS_Y that
- * carry absolute device coordinates rather than deltas. To keep the
- * one-source-of-truth invariant — `MousePacket` is relative-only,
- * fed by every pointer driver — the decoder converts absolute axes
- * into deltas at the driver boundary: it remembers the last raw
+ * carry absolute device coordinates rather than deltas. `MousePacket`
+ * can carry a position (`absolute`, `abs_x`, `abs_y`; USB tablets use
+ * it), but this decoder still converts absolute axes into deltas at
+ * the driver boundary: it remembers the last raw
  * ABS_X / ABS_Y per device and the next frame's packet carries
  * `dx = curr - last`. The first frame after an EV_ABS axis appears
  * anchors the baseline and emits no movement (so a freshly attached

@@ -383,11 +383,15 @@ bool OnlineCrl(RevState* rs, TlsRevocationInfo* out)
         return true;
     }
     u64 next_update = 0;
-    const RevocationStatus st = x509::VerifyCrlForCertEx(rs->leaf, rs->leaf_len, rs->issuer, rs->issuer_len, crl,
-                                                         crl_len, rs->now, rs->cfg.clock_skew_sec, &next_update);
+    const char* reason = nullptr;
+    const RevocationStatus st =
+        x509::VerifyCrlForCertEx(rs->leaf, rs->leaf_len, rs->issuer, rs->issuer_len, crl, crl_len, rs->now,
+                                 rs->cfg.clock_skew_sec, &next_update, &reason);
     if (st != RevocationStatus::Invalid && rs->have_key)
         CacheStore(rs->key, st, VerdictExpiry(rs->cfg, rs->now, rs->now, next_update != 0, next_update), rs->now);
-    return ApplyStatus(out, st, TlsRevocationSource::Crl, rs->info.must_staple, "CRL invalid, stale or unsigned");
+    KLOG_DEBUG_S("net/tls-rev", "CRL checked", "result",
+                 reason != nullptr ? reason : (st == RevocationStatus::Revoked ? "revoked" : "good"));
+    return ApplyStatus(out, st, TlsRevocationSource::Crl, rs->info.must_staple, reason);
 }
 
 // ---------------------------------------------------------------------------

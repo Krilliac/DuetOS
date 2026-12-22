@@ -99,8 +99,11 @@ typedef long long duet32_intptr;
 #define DUET32_DISPATCH_CONTINUE_EXECUTION 0
 #define DUET32_DISPATCH_UNHANDLED 1
 
-/* Frame / scope traversal bounds */
-#define DUET32_SEH_MAX_FRAMES 64u
+/* Frame / scope traversal bounds. A 1 MiB stack holds at most 64K of the
+ * smallest frames; a damaged chain that loops is noticed as soon as a node
+ * repeats within the last DUET32_SEH_LOOP_WINDOW. */
+#define DUET32_SEH_MAX_FRAMES 0x10000u
+#define DUET32_SEH_LOOP_WINDOW 64u
 #define DUET32_SEH_MAX_SCOPES 256u
 
 #define DUET32_EH3_TRYLEVEL_NONE (-1)
@@ -785,23 +788,28 @@ static inline void duet_seh32_call_cookie_check_fn(void* check_fn, duet32_u32 co
  * Bounded fs:[0] chain dispatcher & RtlUnwind engine
  * ------------------------------------------------------------------ */
 
-    static inline int duet_seh32_dispatch(DUET32_EXCEPTION_RECORD* rec, DUET32_CONTEXT* ctx)
+    /* Was `node` one of the last DUET32_SEH_LOOP_WINDOW nodes? Records it. */
+    static inline int duet_seh32_chain_loops(duet32_uintptr* window, duet32_u32 step, const void* node)
     {
-        if (!rec || !ctx)
-            return DUET32_DISPATCH_UNHANDLED;
-
-        DUET32_SEH_REGISTRATION* cur = duet_seh32_get_chain_head();
-        duet32_uintptr visited[DUET32_SEH_MAX_FRAMES];
-        duet32_u32 steps = 0u;
-
-        while (!duet_seh32_is_end_frame(cur) && steps < DUET32_SEH_MAX_FRAMES)
+        const duet32_u32 known = step < DUET32_SEH_LOOP_WINDOW ? step : DUET32_SEH_LOOP_WINDOW;
+        for (duet32_u32 i = 0u; i < known; ++i)
         {
-            for (duet32_u32 i = 0u; i < steps; ++i)
-            {
-                if (visited[i] == (duet32_uintptr)cur)
-                    return DUET32_DISPATCH_UNHANDLED;
-            }
-            visited[steps++] = (duet32_uintptr)cur;
+            if (window[i] == (duet32_uintptr)node)
+                return 1;
+        }
+        window[step % DUET32_SEH_LOOP_WINDOW] = (duet32_uintptr)node;
+        return 0;
+    }
+
+    static inline int duet_seh32_walk_handlers(DUET32_SEH_REGISTRATION* cur, DUET32_EXCEPTION_RECORD* rec,
+                                               DUET32_CONTEXT* ctx)
+    {
+        duet32_uintptr window[DUET32_SEH_LOOP_WINDOW];
+
+        for (duet32_u32 step = 0u; step < DUET32_SEH_MAX_FRAMES && !duet_seh32_is_end_frame(cur); ++step)
+        {
+            if (duet_seh32_chain_loops(window, step, cur))
+                return DUET32_DISPATCH_UNHANDLED;
 
             if (!cur->Handler)
                 return DUET32_DISPATCH_UNHANDLED;
@@ -833,6 +841,40 @@ static inline void duet_seh32_call_cookie_check_fn(void* check_fn, duet32_u32 co
         return DUET32_DISPATCH_UNHANDLED;
     }
 
+    static inline int duet_seh32_dispatch_guard(DUET32_EXCEPTION_RECORD* rec, void* frame, DUET32_CONTEXT* ctx,
+                                                void* disp)
+    {
+        (void)rec;
+        (void)frame;
+        (void)ctx;
+        (void)disp;
+        return DUET32_DISPOSITION_CONTINUE_SEARCH;
+    }
+
+    static inline int duet_seh32_dispatch(DUET32_EXCEPTION_RECORD* rec, DUET32_CONTEXT* ctx)
+    {
+        if (!rec || !ctx)
+            return DUET32_DISPATCH_UNHANDLED;
+
+        /* Windows calls handlers with a node of the dispatcher's own at fs:[0],
+         * and the C++ runtime linked into /MT programs relies on it: after
+         * RtlUnwind it links that node back in and drops it on the way out
+         * (_UnwindNestedFrames, _JumpToContinuation). Without the node it
+         * takes the catching function's own node for it and ties that node
+         * into a loop. */
+        DUET32_SEH_REGISTRATION guard;
+        guard.Next = duet_seh32_get_chain_head();
+        guard.Handler = &duet_seh32_dispatch_guard;
+        duet_seh32_set_chain_head(&guard);
+
+        const int result = duet_seh32_walk_handlers(guard.Next, rec, ctx);
+
+        /* A handler that unwound has already taken the node off. */
+        if (duet_seh32_get_chain_head() == &guard)
+            duet_seh32_set_chain_head(guard.Next);
+        return result;
+    }
+
     static inline void duet_seh32_unwind(void* target_frame, void* target_ip, DUET32_EXCEPTION_RECORD* rec,
                                          duet32_u32 return_value, DUET32_CONTEXT* caller_ctx)
     {
@@ -862,23 +904,13 @@ static inline void duet_seh32_call_cookie_check_fn(void* check_fn, duet32_u32 co
         }
 
         DUET32_SEH_REGISTRATION* cur = duet_seh32_get_chain_head();
-        duet32_uintptr visited[DUET32_SEH_MAX_FRAMES];
-        duet32_u32 steps = 0u;
+        duet32_uintptr window[DUET32_SEH_LOOP_WINDOW];
 
-        while (!duet_seh32_is_end_frame(cur) && (void*)cur != target_frame && steps < DUET32_SEH_MAX_FRAMES)
+        for (duet32_u32 step = 0u;
+             step < DUET32_SEH_MAX_FRAMES && !duet_seh32_is_end_frame(cur) && (void*)cur != target_frame; ++step)
         {
-            int cyclic = 0;
-            for (duet32_u32 i = 0u; i < steps; ++i)
-            {
-                if (visited[i] == (duet32_uintptr)cur)
-                {
-                    cyclic = 1;
-                    break;
-                }
-            }
-            if (cyclic)
+            if (duet_seh32_chain_loops(window, step, cur))
                 break;
-            visited[steps++] = (duet32_uintptr)cur;
 
             DUET32_SEH_REGISTRATION* next = cur->Next;
             duet_seh32_set_chain_head(next);

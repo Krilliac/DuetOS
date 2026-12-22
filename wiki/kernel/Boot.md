@@ -105,12 +105,13 @@ DuetOS supports redundant A/B kernel images on the ESP so a botched
 kernel update can't brick the box. The installed-disk
 `/boot/grub/grub.cfg` is **generated from the slot state**
 (`boot_slot::GrubCfgGenerate`): one `menuentry` per slot (each with
-the matching `slot=a` / `slot=b` cmdline arg), `set default`
-pointing at the slot the state machine wants booted next
-(`pending` while an install is in flight, else `active`), and
-`set fallback` listing the other slot plus a legacy
-system-partition entry. The state itself lives in
-`/boot/duetos-slot.cfg`, a small key=value file:
+the matching `slot=a` / `slot=b` cmdline arg) plus a legacy
+system-partition entry. The static `set default` is the active
+slot and the static `set fallback` is `"2"`, the legacy entry only.
+While an install is pending with tries left, a grubenv counter
+script switches `default` (and `fallback`) to the pending slot. The
+state itself lives in `/boot/duetos-slot.cfg`, a small key=value
+file:
 
 ```
 active=a
@@ -119,9 +120,9 @@ tries_remaining=3
 last_healthy=a
 ```
 
-At install time `kernel/fs/installer.cpp` stages the embedded
-kernel into the inactive slot (byte-for-byte read-back validation),
-flips `pending` via `BeginInstall`, and persists both files through
+At install time `kernel/fs/installer.cpp` writes the embedded
+kernel to slot A and slot B (byte-for-byte read-back validation),
+makes slot B pending via `BeginInstall`, and persists both files through
 the shared `installer::PersistSlotState` bridge. The running kernel
 learns its slot from the `slot=` cmdline arg
 (`kernel/core/boot_bringup.cpp`). When the heartbeat thread starts
@@ -131,10 +132,12 @@ charges this boot one attempt against a pending install
 — the boot path reached steady state — it confirms the running slot
 healthy against the reloaded record (`UpdaterConfirmBootHealthy`) and
 re-persists, which regenerates the cfg so `set default` follows the
-promotion. A pending kernel that hangs before confirming spends its
-`tries_remaining`; at 0 the cfg defaults to the active slot and that
-boot rolls the install back. GRUB itself never decrements anything
-(see [Boot Slots](../filesystem/Boot-Slots.md) for the limits).
+promotion. A pending kernel that hangs or panics before confirming
+stays halted until someone resets the machine, and each such boot
+costs a try. GRUB also counts tries, in `/boot/grub/grubenv`, before
+the kernel can die. When none are left GRUB boots the active slot and
+that kernel records the rollback (see
+[Boot Slots](../filesystem/Boot-Slots.md) for the limits).
 
 ### Inspecting + administering slots
 
@@ -158,7 +161,7 @@ The kernel shell exposes:
 | `kernel/diag/heartbeat.cpp`   | `BootSlotStep()` drives the boot-path accounting (attempt charge, health confirm) under the FAT32 best-effort lock. |
 | `kernel/fs/updater.cpp`       | `UpdaterBeginBootAttempt` / `UpdaterConfirmBootHealthy`: load the ESP record, reconcile with the running slot, persist. |
 | `kernel/shell/shell_bootslot.cpp` | `slotinfo` + `bootslot` shell commands. |
-| `kernel/fs/installer.cpp`     | Stages the inactive-slot kernel, `FindBootSlotVolume` + `PersistSlotState` (state file + generated `grub.cfg`). |
+| `kernel/fs/installer.cpp`     | Stages the slot A and slot B kernels, `FindBootSlotVolume` + `PersistSlotState` (state file + generated `grub.cfg`). |
 | `boot/grub/grub.cfg`          | Dev-build (ISO) grub.cfg — appended static slot-a / slot-b entries for QEMU exercises. |
 
 ## Verification

@@ -23,11 +23,13 @@ DUETOS_TIMEOUT=30 tools/qemu/run.sh build/x86_64-debug/duetos.iso
 ## Profile Matrix
 
 The smoke harness was redesigned from a monolithic single-job into
-**per-profile parallel jobs** — each profile (BIOS+i440FX, BIOS+q35,
-UEFI+q35, virtio-gpu, e1000-net, etc.) runs in parallel, isolated
-from the others. Each profile reports its result through a
-structural sentinel (`[smoke] profile=<name> complete`) on the
-serial log so CI can grep the stream and assert pass/fail.
+**per-profile parallel jobs** — one job per kernel smoke profile:
+`bringup`, `ring3`, `pe-hello`, `pe-winapi`, `pe-threads`, `pe-winkill`,
+`linux`, `browser` and `cancellation-smp` at 4 vCPUs, plus `bringup` and
+`cancellation-smp` at 2. Each job is isolated from the others and reports
+its result through a structural sentinel (`[smoke] profile=<name>
+complete`) on the serial log so CI can grep the stream and assert
+pass/fail.
 
 `tools/test/verify-boot-verdict.py` matches that sentinel as a whole
 line, so every CI-grepped serial line must be written atomically: wrap
@@ -38,10 +40,11 @@ that shares its line with other output fails as `malformed_completion`
 rather than `missing_completion` (pinned by
 `tools/test/test-serial-sentinel-line-atomicity-contract.py`).
 
-The BIOS and UEFI labels describe the **firmware profile**. Both supported
-profiles boot the hybrid ISO through GRUB + Multiboot2; neither exercises the
-experimental direct `BOOTX64.EFI` loader. Its bounded banner/ELF-header probe
-lives in the separate `duetos-uefi-smoke` test.
+The profile jobs boot the hybrid ISO through GRUB + Multiboot2; none
+exercises the experimental direct `BOOTX64.EFI` loader. The separate
+`duetos-uefi-smoke` test boots `BOOTX64.EFI` under OVMF and checks every
+loader phase and the kernel's `entry_uefi` handoff; it is optional, not a
+required gate.
 
 The CTest entry point is:
 
@@ -74,8 +77,8 @@ only `reason=ExplicitExit` passes, and any other reason (or a
   before snapshotting the framebuffer (used by
   `tools/qemu/screenshot-theme.sh`).
 - `DUETOS_BOOT_WAIT_SECS=N` — `screenshot.sh` polling budget for the
-  boot marker (default 60). Bump under TCG-only hosts where the
-  ~9:1 wall:guest ratio pushes the marker past 60 s.
+  boot marker (default 600). Bump under TCG-only hosts where the
+  ~9:1 wall:guest ratio pushes the marker past that.
 - `DUETOS_BOOT_MARKER="..."` — override the boot-complete marker
   `screenshot.sh` greps for (default `bringup-complete`). The
   default fires once every subsystem including the compositor has
@@ -368,11 +371,11 @@ The two Duet-family screenshots are captured from the
 
 ```bash
 # 06-desktop-duet.png — the README hero
-DUETOS_SETTLE=22 tools/qemu/screenshot-theme.sh 19 docs/screenshots/06-desktop-duet.png
+DUETOS_SETTLE=22 tools/qemu/screenshot-theme.sh 20 docs/screenshots/06-desktop-duet.png
 
 # 09-duet-pixel-render.png — same desktop, later in the GFX demo's
 # auto mode cycle, so it lands on a different pixel renderer
-DUETOS_SETTLE=45 tools/qemu/screenshot-theme.sh 19 docs/screenshots/09-duet-pixel-render.png
+DUETOS_SETTLE=45 tools/qemu/screenshot-theme.sh 20 docs/screenshots/09-duet-pixel-render.png
 ```
 
 Re-derive the index with `grep -n '^menuentry' boot/grub/grub.cfg` if
@@ -420,9 +423,12 @@ end-to-end. PEs with long screenshot-settle sleeps
 (`windowed_hello`, `dx_demo_window`) emit their verdict *before* the
 sleep so the watchdog does not stall on them.
 
-`tools/test/ctest-boot-smoke.sh` (the required CI gate) also requires the
-`[pe-compat-smoke] passed=` summary and fails on `failed>0`, so an Always
-row that hangs and never reports fails the gate.
+`tools/test/ctest-boot-smoke.sh` is the release gate (`release.yml`) and a
+local CTest; pull-request CI does not run it. It also requires the
+`[pe-compat-smoke] passed=` summary and fails on `failed>0`. PR CI runs
+`profile-boot-smoke.sh`, which fails on `] FAIL` but does not check the
+`[pe-compat-smoke]` summary, so a row that never reports is caught only by
+the release gate or `boot-log-analyze.sh`.
 
 `tools/test/boot-log-analyze.sh` parses the summary and exits
 non-zero when `failed > 0`, listing the failing labels; an absent

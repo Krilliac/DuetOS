@@ -37,11 +37,23 @@ constinit bool g_init_called = false;
 constinit FramebufferInfo g_info{};
 constinit FramebufferColorLayout g_color_layout = FramebufferDefaultBgrxLayout();
 constinit bool g_wc_enabled = false;
-// Multiboot2 info physical address captured by the first call to
-// FramebufferInit. Re-used by FramebufferReinit so a driver fault-
-// domain restart can find the framebuffer tag again without
-// thread-ing the address through every call site.
-constinit uptr g_saved_mb_info = 0;
+// The boot surface as the Multiboot2 tag described it, copied when the
+// first FramebufferInit binds it. FramebufferReinit binds from this copy
+// and never reads the Multiboot2 info again: that block is reachable only
+// through the low identity map, which SMP bring-up locks down
+// (arch::LockDownBootLowIdentityMap). Re-reading it from a runtime
+// "framebuffer" domain restart page-faulted the kernel in FramebufferInit.
+struct BootSurface
+{
+    bool valid;
+    u64 phys;
+    u32 width;
+    u32 height;
+    u32 pitch;
+    u8 bpp;
+    FramebufferColorLayout layout;
+};
+constinit BootSurface g_boot_surface = {false, 0, 0, 0, 0, 0, FramebufferDefaultBgrxLayout()};
 // Forward decl — the storage lives further down the TU next to the
 // hook accessor pair, but FramebufferTeardown needs to clear it.
 extern FramebufferPresentFn g_present_hook;
@@ -355,10 +367,6 @@ void FramebufferInit(uptr multiboot_info_phys)
         return; // idempotent
     }
     g_init_called = true;
-    // Stash for FramebufferReinit. Done before any early-return so
-    // a re-init after teardown still has the multiboot pointer
-    // even if the first call ended up disabled (no tag, etc.).
-    g_saved_mb_info = multiboot_info_phys;
 
     if (multiboot_info_phys == 0)
     {
@@ -439,6 +447,7 @@ void FramebufferInit(uptr multiboot_info_phys)
     g_color_layout = layout;
     g_wc_enabled = false;
     g_available = true;
+    g_boot_surface = BootSurface{true, tag->addr, tag->width, tag->height, tag->pitch, tag->bpp, layout};
 
     SerialWrite("[video/fb] online phys=");
     SerialWriteHex(tag->addr);
@@ -549,13 +558,35 @@ void FramebufferDropComposeBuffers()
 
 void FramebufferReinit()
 {
-    // Driver fault-domain init lambdas take no args, so the saved
-    // multiboot info phys (captured on the first FramebufferInit)
-    // gets threaded through here. If the first init never ran
-    // (boot took a path that disabled the framebuffer entirely),
-    // g_saved_mb_info stays 0 and FramebufferInit handles that
-    // case the same way it does at boot — log + leave disabled.
-    FramebufferInit(g_saved_mb_info);
+    // Driver fault-domain init hooks take no arguments, and by the time one
+    // runs the Multiboot2 info may be unreadable (see g_boot_surface), so
+    // the surface comes back from the copy the first FramebufferInit took.
+    if (g_init_called)
+    {
+        return; // idempotent, like FramebufferInit
+    }
+    g_init_called = true;
+    if (!g_boot_surface.valid)
+    {
+        // Boot found no usable framebuffer; a restart cannot conjure one.
+        SerialWrite("[video/fb] reinit: no boot surface recorded -- staying on serial\n");
+        return;
+    }
+    // Shared arena window: this gets the boot mapping back, no new arena.
+    if (!FramebufferRebind(g_boot_surface.phys, g_boot_surface.width, g_boot_surface.height, g_boot_surface.pitch,
+                           g_boot_surface.bpp))
+    {
+        return;
+    }
+    g_color_layout = g_boot_surface.layout;
+    if (core::BootIsSafeMode())
+    {
+        SerialWrite("[video/fb] hw-safe=1 active — keeping framebuffer UC (skipping PAT WC)\n");
+    }
+    else
+    {
+        (void)FramebufferEnableWriteCombining();
+    }
 }
 
 bool FramebufferAvailable()

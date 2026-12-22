@@ -2004,12 +2004,33 @@ __declspec(dllexport) HANDLE OpenThread(DWORD access, BOOL inherit, DWORD tid)
     return (HANDLE)rv;
 }
 
-/* GetPhysicallyInstalledSystemMemory — 8 GB. */
+static long long k32_io_sys_performance_info(void* info, unsigned long long bytes)
+{
+    long long rv;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)184) /* SYS_SYSTEM_PERFORMANCE_INFO */, "D"(info), "S"(bytes)
+                     : "memory");
+    return rv;
+}
+
+/* GetPhysicallyInstalledSystemMemory: all RAM fitted, in KiB. It can be more
+ * than GlobalMemoryStatusEx reports, which is the RAM the kernel can use. */
 __declspec(dllexport) BOOL GetPhysicallyInstalledSystemMemory(unsigned long long* mem_in_kb)
 {
+    /* SystemPerformanceInfoEx: the last of its 14 quadwords is InstalledPages. */
+    unsigned long long info[14];
     if (mem_in_kb == (unsigned long long*)0)
+    {
+        SetLastError(87u /* ERROR_INVALID_PARAMETER */);
         return 0;
-    *mem_in_kb = 8ULL * 1024 * 1024; /* 8 GB in KiB */
+    }
+    if (k32_io_sys_performance_info(info, sizeof(info)) != 0)
+    {
+        SetLastError(13u /* ERROR_INVALID_DATA */);
+        return 0;
+    }
+    *mem_in_kb = info[13] * 4u; /* 4 KiB pages */
     return 1;
 }
 
