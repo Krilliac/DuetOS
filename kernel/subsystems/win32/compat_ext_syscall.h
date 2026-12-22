@@ -102,7 +102,7 @@ inline constexpr u64 kWin32ExtFileIocpComplete = 14;
 /// rsi = file handle, rdx = u32[4] out {FILE_TYPE_* (1 disk, 2 terminal, 3
 /// pipe), kWin32ExtPipe* flags, bytes in the pipe, bytes copied}, r10 = buffer
 /// or 0, r8 = its size. Copies the front of a pipe's data to a read end and
-/// leaves it in the pipe. Never waits for data. rax = 0 or u64(-1).
+/// leaves it in the pipe. Never waits, also not for a transfer in flight. rax = 0 or u64(-1).
 inline constexpr u64 kWin32ExtPipeState = 15;
 inline constexpr u32 kWin32ExtPipeWriteEnd = 1;  // the handle is the write end
 inline constexpr u32 kWin32ExtPipeOtherGone = 2; // nobody is on the other side

@@ -3904,9 +3904,12 @@ void PeexecDeferredTask(void*)
         SerialWrite("[peexec] FAIL: file not found / unreadable on any FAT volume\n");
         return;
     }
-    SerialWrite("[peexec] read bytes=");
-    SerialWriteHex(file_bytes);
-    SerialWrite("\n");
+    {
+        duetos::arch::SerialLineGuard line;
+        SerialWrite("[peexec] read bytes=");
+        SerialWriteHex(file_bytes);
+        SerialWrite("\n");
+    }
     // Pass the on-disk origin so DLLs shipped beside the .exe resolve.
     const char* opt_cmdline = (g_peexec_cmdline[0] != '\0') ? g_peexec_cmdline : nullptr;
     // Unauthenticated volume content: the user-launch profile (caps AND grant

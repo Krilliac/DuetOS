@@ -3636,8 +3636,8 @@ __declspec(dllexport) BOOL WriteFile(HANDLE hFile, const void* buf, DWORD n, DWO
         /* OVERLAPPED Offset = OffsetHigh = 0xFFFFFFFF is
          * FILE_WRITE_TO_END_OF_FILE: append at the current EOF. Resolve it to
          * the file size and write positionally there, so the shared cursor is
-         * left alone. A handle that has no queryable size (a pipe: its offset is
-         * ignored anyway) keeps the cursor write.
+         * left alone. A pipe answers size 0 and then refuses the position; the
+         * loop below goes on without one.
          * The size query + write below is not atomic (see the GAP marker). */
         // GAP: EOF append is size query + write, not atomic; two concurrent appenders can pick the same EOF - revisit with a kernel append-write op
         if (lpOverlapped != (void*)0 && !positional)

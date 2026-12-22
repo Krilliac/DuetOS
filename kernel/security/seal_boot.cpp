@@ -747,9 +747,12 @@ void SealBootAttach()
                               "sealkey=reprovision and type REPROVISION on the local keyboard");
         KLOG_WARN_S("seal", "auth/RBAC stores locked this boot: RAM-only, SEALKEY.DAT / AUTH.DUE / RBAC.DUE kept",
                     "reason", UnlockResultName(ur));
-        arch::SerialWrite("[seal] auth/RBAC stores locked: ");
-        arch::SerialWrite(UnlockResultName(ur));
-        arch::SerialWrite("; accounts and RBAC RAM-only this boot\n");
+        {
+            arch::SerialLineGuard line;
+            arch::SerialWrite("[seal] auth/RBAC stores locked: ");
+            arch::SerialWrite(UnlockResultName(ur));
+            arch::SerialWrite("; accounts and RBAC RAM-only this boot\n");
+        }
         AuthSealedStoreUnavailable();
         RbacSealedStoreUnavailable();
         return;

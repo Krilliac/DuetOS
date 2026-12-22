@@ -1083,25 +1083,28 @@ bool InitOne(const HostControllerInfo& h, ControllerInfo& out)
             arch::SerialWrite("\n");
         }
     }
-    arch::SerialWrite("[xhci] enumeration: addressed=");
-    arch::SerialWriteHex(out.devices_addressed);
-    arch::SerialWrite(" descriptors=");
-    arch::SerialWriteHex(out.descriptors_fetched);
-    arch::SerialWrite(" configs=");
-    arch::SerialWriteHex(out.configs_parsed);
-    arch::SerialWrite(" kbd-found=");
-    arch::SerialWriteHex(out.hid_keyboards_found);
-    arch::SerialWrite(" kbd-bound=");
-    arch::SerialWriteHex(out.hid_keyboards_bound);
-    arch::SerialWrite(" mouse-found=");
-    arch::SerialWriteHex(out.hid_mice_found);
-    arch::SerialWrite(" mouse-bound=");
-    arch::SerialWriteHex(out.hid_mice_bound);
-    arch::SerialWrite(" pad-found=");
-    arch::SerialWriteHex(out.hid_gamepads_found);
-    arch::SerialWrite(" pad-bound=");
-    arch::SerialWriteHex(out.hid_gamepads_bound);
-    arch::SerialWrite("\n");
+    {
+        arch::SerialLineGuard line;
+        arch::SerialWrite("[xhci] enumeration: addressed=");
+        arch::SerialWriteHex(out.devices_addressed);
+        arch::SerialWrite(" descriptors=");
+        arch::SerialWriteHex(out.descriptors_fetched);
+        arch::SerialWrite(" configs=");
+        arch::SerialWriteHex(out.configs_parsed);
+        arch::SerialWrite(" kbd-found=");
+        arch::SerialWriteHex(out.hid_keyboards_found);
+        arch::SerialWrite(" kbd-bound=");
+        arch::SerialWriteHex(out.hid_keyboards_bound);
+        arch::SerialWrite(" mouse-found=");
+        arch::SerialWriteHex(out.hid_mice_found);
+        arch::SerialWrite(" mouse-bound=");
+        arch::SerialWriteHex(out.hid_mice_bound);
+        arch::SerialWrite(" pad-found=");
+        arch::SerialWriteHex(out.hid_gamepads_found);
+        arch::SerialWrite(" pad-bound=");
+        arch::SerialWriteHex(out.hid_gamepads_bound);
+        arch::SerialWrite("\n");
+    }
 
     // Always publish this controller's Runtime into g_poll_rt so
     // that public APIs (XhciControlIn / XhciBulkSubmit) can reach
@@ -1266,9 +1269,12 @@ void XhciInitLocked()
     }
     else
     {
-        arch::SerialWrite("[xhci] controllers brought up: ");
-        arch::SerialWriteHex(brought_up);
-        arch::SerialWrite("\n");
+        {
+            arch::SerialLineGuard line;
+            arch::SerialWrite("[xhci] controllers brought up: ");
+            arch::SerialWriteHex(brought_up);
+            arch::SerialWrite("\n");
+        }
     }
 }
 

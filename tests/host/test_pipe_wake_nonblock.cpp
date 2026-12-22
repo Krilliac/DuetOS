@@ -17,6 +17,9 @@
  * by splice(2) callers); the blocking variant now parks on dst, the Try
  * variant returns kPipeErrWouldBlock.
  *
+ * Named pipes: what is in the ring, and every call in progress, belongs to one
+ * client session; a disconnect ends both.
+ *
  * Every blocking step runs on a worker thread with a deadline: a regression
  * reports a FAIL, cancels the stranded waiters and still exits.
  */
@@ -44,6 +47,18 @@ bool WaitForWaiters(u32 slot, bool readers, u32 want)
 {
     const auto until = std::chrono::steady_clock::now() + kDeadline;
     while (PipePoolHostWaiterCount(slot, readers) < want)
+    {
+        if (std::chrono::steady_clock::now() > until)
+            return false;
+        std::this_thread::yield();
+    }
+    return true;
+}
+
+bool WaitForFlusher(u32 slot)
+{
+    const auto until = std::chrono::steady_clock::now() + kDeadline;
+    while (PipePoolHostFlushWaiterCount(slot) == 0)
     {
         if (std::chrono::steady_clock::now() > until)
             return false;
@@ -831,12 +846,408 @@ void TestTeePassesTheSrcWake()
     }
 }
 
+// ---- A call belongs to the session in which it started ----
+//
+// The server's end has a plain slot number, no session token, so a call that
+// is parked on it has to notice a disconnect by itself.
+
+u64 UserPtr(const void* p)
+{
+    return static_cast<u64>(reinterpret_cast<uptr>(p));
+}
+
+u32 ConnectClient(u32 slot)
+{
+    u32 client = 0;
+    EXPECT_TRUE(PipeConnect(slot, &client) == PipeConnectResult::Connected);
+    return client;
+}
+
+// Runs `call` on a thread until it is parked on `slot`, then `event` here, and
+// returns what `call` returned.
+i64 ResultAcross(u32 slot, bool readers, const std::function<i64()>& call, const std::function<void()>& event)
+{
+    std::atomic<u32> done{0};
+    i64 result = -999;
+    std::thread worker(
+        [&]()
+        {
+            result = call();
+            done.fetch_add(1, std::memory_order_acq_rel);
+        });
+    EXPECT_TRUE(WaitForWaiters(slot, readers, 1));
+    event();
+    EXPECT_TRUE(WaitForDone(done, 1));
+    worker.join();
+    PipePoolHostClearCancel();
+    return result;
+}
+
+// A write (or splice, tee) that is parked on a full ring while the server
+// disconnects fails, and the next client finds an empty ring. The next client
+// comes at once, or only after the writer had time to look at the ring.
+void TestParkedWriteEndsWithTheSession()
+{
+    const u8 text[12] = {'F', 'O', 'R', '-', 'C', 'L', 'I', 'E', 'N', 'T', '-', '1'};
+    for (u32 kind = 0; kind < 4; ++kind)
+    {
+        PipePoolHostReset();
+        const u32 slot = NewPipe();
+        const u32 src = NewPipe();
+        PipeListen(slot, /*server_is_writer=*/true);
+        EXPECT_TRUE(PipeRetainWrite(slot)); // the end that a child inherited
+        const std::function<i64()> calls[4] = {
+            [&]() { return PipeWriteKernel(slot, text, sizeof(text)); },
+            [&]() { return PipeWrite(slot, UserPtr(text), sizeof(text)); },
+            [&]() { return PipeSpliceFromPipe(slot, src, sizeof(text)); },
+            [&]() { return PipeTeeFromPipe(slot, src, sizeof(text)); },
+        };
+        u32 not_broken = 0;
+        u32 leaked = 0;
+        for (u32 round = 0; round < 60; ++round)
+        {
+            const u32 first = ConnectClient(slot);
+            FillPipe(slot);
+            if (kind >= 2 && PipeBytesReady(src) == 0)
+                EXPECT_EQ(PipeWriteKernel(src, text, sizeof(text)), static_cast<i64>(sizeof(text)));
+            u32 second = 0;
+            const i64 wrote = ResultAcross(slot, false, calls[kind],
+                                           [&]()
+                                           {
+                                               PipeDisconnect(slot);
+                                               if (round % 2 != 0)
+                                                   std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                                               second = ConnectClient(slot);
+                                           });
+            not_broken += wrote == kPipeErrBrokenPipe ? 0u : 1u;
+            u8 got[16] = {};
+            leaked += PipeTryReadKernel(second, got, sizeof(got)) == kPipeErrWouldBlock ? 0u : 1u;
+            PipeReleaseRead(first);
+            PipeReleaseRead(second);
+            PipeDisconnect(slot);
+        }
+        EXPECT_EQ(not_broken, 0u);
+        EXPECT_EQ(leaked, 0u);
+        if (kind >= 2)
+            EXPECT_EQ(PipeBytesReady(src), sizeof(text)); // a failed move takes nothing
+        // The end itself still works, for whoever comes next.
+        const u32 last = ConnectClient(slot);
+        EXPECT_EQ(PipeWriteKernel(slot, text, 3), 3);
+        EXPECT_EQ(PipeBytesReady(last), 3u);
+        PipeReleaseRead(last);
+        PipeReleaseWrite(slot);
+        PipeReleaseWrite(slot);
+        PipeUnlisten(slot);
+        ClosePipe(src);
+        EXPECT_EQ(PipePoolHostLiveCount(), 0u);
+    }
+}
+
+// No client has come yet, and more than one writer waits: one byte, and more
+// than the ring holds.
+void TestDisconnectWithoutAClient()
+{
+    PipePoolHostReset();
+    const u32 slot = NewPipe();
+    PipeListen(slot, /*server_is_writer=*/true);
+    const std::vector<u8> big(kPipeBufBytes + 1, 0x66);
+    for (u32 round = 0; round < 50; ++round)
+    {
+        FillPipe(slot);
+        i64 put[2] = {-999, -999};
+        std::atomic<u32> done{0};
+        std::vector<std::thread> writers;
+        for (u32 i = 0; i < 2; ++i)
+            writers.emplace_back(
+                [&, i]()
+                {
+                    put[i] = PipeWriteKernel(slot, big.data(), i == 0 ? 1 : big.size());
+                    done.fetch_add(1, std::memory_order_acq_rel);
+                });
+        EXPECT_TRUE(WaitForWaiters(slot, false, 2));
+        PipeDisconnect(slot);
+        PipeDisconnect(slot);
+        EXPECT_TRUE(WaitForDone(done, 2));
+        for (std::thread& writer : writers)
+            writer.join();
+        PipePoolHostClearCancel();
+        EXPECT_EQ(put[0], kPipeErrBrokenPipe);
+        EXPECT_EQ(put[1], kPipeErrBrokenPipe);
+        EXPECT_EQ(PipeBytesReady(slot), 0u);
+        PipeDisconnect(slot); // what a regression left there would park the next round's fill
+    }
+    PipeReleaseWrite(slot);
+    PipeUnlisten(slot);
+    EXPECT_EQ(PipePoolHostLiveCount(), 0u);
+}
+
+// The other direction: a server read that is parked while the server
+// disconnects sees end of file and leaves the next client's bytes alone.
+void TestParkedReadEndsWithTheSession()
+{
+    const u8 text[12] = {'F', 'R', 'O', 'M', '-', 'C', 'L', 'I', 'E', 'N', 'T', '2'};
+    for (u32 kind = 0; kind < 5; ++kind)
+    {
+        PipePoolHostReset();
+        const u32 slot = NewPipe();
+        const u32 dst = NewPipe();
+        PipeListen(slot, /*server_is_writer=*/false);
+        u8 got[16] = {};
+        const std::function<i64()> calls[5] = {
+            [&]() { return PipeReadKernel(slot, got, sizeof(got)); },
+            [&]() { return PipeRead(slot, UserPtr(got), sizeof(got)); },
+            [&]() { return PipeReadKernelTimeout(slot, got, sizeof(got), 60000); },
+            [&]() { return PipeSpliceFromPipe(dst, slot, sizeof(got)); },
+            [&]() { return PipeTeeFromPipe(dst, slot, sizeof(got)); },
+        };
+        u32 not_ended = 0;
+        u32 missing = 0;
+        for (u32 round = 0; round < 60; ++round)
+        {
+            const u32 first = ConnectClient(slot);
+            const auto next_session = [&]()
+            {
+                PipeDisconnect(slot);
+                if (round % 2 != 0)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                const u32 second = ConnectClient(slot);
+                EXPECT_EQ(PipeWriteKernel(second, text, sizeof(text)), static_cast<i64>(sizeof(text)));
+                PipeReleaseWrite(second);
+            };
+            const i64 n = ResultAcross(slot, true, calls[kind], next_session);
+            not_ended += n == 0 ? 0u : 1u;
+            missing += PipeBytesReady(slot) == sizeof(text) ? 0u : 1u;
+            PipeReleaseWrite(first);
+            PipeDisconnect(slot);
+        }
+        EXPECT_EQ(not_ended, 0u);
+        EXPECT_EQ(missing, 0u);
+        EXPECT_EQ(PipeBytesReady(dst), 0u);
+        PipeReleaseRead(slot);
+        PipeUnlisten(slot);
+        ClosePipe(dst);
+        EXPECT_EQ(PipePoolHostLiveCount(), 0u);
+    }
+}
+
+// A flush whose bytes a disconnect threw away fails, also when the next client
+// has read as many bytes before the flusher runs again. One whose bytes were
+// all read before the disconnect succeeds.
+void TestFlushKnowsWhichBytesWereRead()
+{
+    PipePoolHostReset();
+    const u32 slot = NewPipe();
+    PipeListen(slot, /*server_is_writer=*/true);
+    u8 bytes[64] = {};
+    u32 wrong[2] = {0, 0};
+    for (u32 round = 0; round < 400; ++round)
+    {
+        const bool read_first = round % 2 != 0;
+        const u32 first = ConnectClient(slot);
+        EXPECT_EQ(PipeWriteKernel(slot, bytes, sizeof(bytes)), 64);
+        std::atomic<u32> done{0};
+        i64 result = -999;
+        std::thread flusher(
+            [&]()
+            {
+                result = PipeFlush(slot);
+                done.fetch_add(1, std::memory_order_acq_rel);
+            });
+        const bool parked = WaitForFlusher(slot);
+        EXPECT_TRUE(parked);
+        u8 got[64];
+        if (read_first)
+            EXPECT_EQ(PipeReadKernel(first, got, sizeof(got)), 64);
+        PipeDisconnect(slot);
+        const u32 second = ConnectClient(slot);
+        EXPECT_EQ(PipeWriteKernel(slot, bytes, sizeof(bytes)), 64);
+        EXPECT_EQ(PipeReadKernel(second, got, sizeof(got)), 64);
+        EXPECT_TRUE(WaitForDone(done, 1));
+        flusher.join();
+        PipePoolHostClearCancel();
+        wrong[read_first ? 1 : 0] += result == (read_first ? 0 : kPipeErrBrokenPipe) ? 0u : 1u;
+        PipeReleaseRead(first);
+        PipeReleaseRead(second);
+        PipeDisconnect(slot);
+        if (!parked)
+            break; // the other rounds would only wait for the deadline too
+    }
+    EXPECT_EQ(wrong[0], 0u);
+    EXPECT_EQ(wrong[1], 0u);
+    PipeReleaseWrite(slot);
+    PipeUnlisten(slot);
+    EXPECT_EQ(PipePoolHostLiveCount(), 0u);
+}
+
+// A user write copies its bytes in before it looks at the ring. The copy can
+// sleep, so the session can end there too.
+u32 g_hook_slot = 0;
+u32 g_hook_client = 0;
+
+void NextSessionHook()
+{
+    PipePoolHostSetUserCopyHook(nullptr);
+    PipeDisconnect(g_hook_slot);
+    EXPECT_TRUE(PipeConnect(g_hook_slot, &g_hook_client) == PipeConnectResult::Connected);
+}
+
+void TestSessionEndsInTheUserCopy()
+{
+    for (const bool nonblocking : {false, true})
+    {
+        PipePoolHostReset();
+        const u32 slot = NewPipe();
+        PipeListen(slot, /*server_is_writer=*/true);
+        const u32 first = ConnectClient(slot);
+        g_hook_slot = slot;
+        PipePoolHostSetUserCopyHook(NextSessionHook);
+        const u8 text[4] = {'o', 'l', 'd', '!'};
+        EXPECT_EQ(nonblocking ? PipeTryWrite(slot, UserPtr(text), 4) : PipeWrite(slot, UserPtr(text), 4),
+                  kPipeErrBrokenPipe);
+        EXPECT_EQ(PipeBytesReady(g_hook_client), 0u);
+        PipeReleaseRead(first);
+        PipeReleaseRead(g_hook_client);
+        PipeReleaseWrite(slot);
+        PipeUnlisten(slot);
+        EXPECT_EQ(PipePoolHostLiveCount(), 0u);
+    }
+}
+
+// Every call that takes an index, with the server's slot number, the token of
+// the live session and the token of an ended one. No thread: a call that parks
+// where it must not hangs here.
+void TestEveryCallByKindOfIndex()
+{
+    PipePoolHostReset();
+    const u8 text[4] = {'d', 'a', 't', 'a'};
+    u8 got[8] = {};
+    PipeEndState state{};
+    u64 readable = 0;
+    u64 writable = 0;
+
+    // Reading clients.
+    const u32 out = NewPipe();
+    const u32 other = NewPipe();
+    PipeListen(out, /*server_is_writer=*/true);
+    const u32 old_reader = ConnectClient(out);
+    PipeDisconnect(out);
+    const u32 reader = ConnectClient(out);
+    EXPECT_EQ(PipeTryPeekKernel(reader, 0, got, sizeof(got)), kPipeErrWouldBlock);
+    EXPECT_EQ(PipeTryPeekKernel(out, 0, got, sizeof(got)), kPipeErrWouldBlock);
+    EXPECT_EQ(PipeTryPeekKernel(old_reader, 0, got, sizeof(got)), 0);
+    EXPECT_EQ(PipeWriteKernel(out, text, 4), 4);
+    EXPECT_EQ(PipeTryPeekKernel(reader, 0, got, sizeof(got)), 4);
+    EXPECT_EQ(std::memcmp(got, text, 4), 0);
+    EXPECT_EQ(PipeTryPeekKernel(reader, 3, got, sizeof(got)), 1);
+    EXPECT_EQ(got[0], 'a');
+    EXPECT_EQ(PipeTryPeekKernel(reader, 4, got, sizeof(got)), kPipeErrWouldBlock);
+    EXPECT_EQ(PipeTryPeekKernel(out, 0, got, sizeof(got)), 4);
+    EXPECT_EQ(PipeTryPeekKernel(old_reader, 0, got, sizeof(got)), 0);
+    EXPECT_EQ(PipeReadKernel(old_reader, got, sizeof(got)), 0);
+    EXPECT_EQ(PipeRead(old_reader, UserPtr(got), sizeof(got)), 0);
+    EXPECT_EQ(PipeReadKernelTimeout(old_reader, got, sizeof(got), 60000), 0);
+    EXPECT_EQ(PipeSpliceFromPipe(other, old_reader, 4), 0);
+    EXPECT_EQ(PipeTeeFromPipe(other, old_reader, 4), 0);
+    EXPECT_EQ(PipeTeeFromPipe(other, reader, 4), 4);
+    EXPECT_EQ(PipeSpliceFromPipe(out, reader, 4), kPipeErrInvalid); // one pipe, two names
+    EXPECT_TRUE(PipeReadReady(old_reader) && PipeReadReady(reader) && PipeReadReady(out));
+    EXPECT_TRUE(PipeWritersGone(old_reader) && !PipeWritersGone(reader) && !PipeWritersGone(out));
+    EXPECT_TRUE(PipeBytesReady(old_reader) == 0 && PipeBytesReady(reader) == 4 && PipeBytesReady(out) == 4);
+    EXPECT_TRUE(PipePeek(old_reader, false, got, sizeof(got), &state) && state.other_gone && state.available == 0);
+    EXPECT_TRUE(PipePeek(reader, false, got, sizeof(got), &state) && !state.other_gone && state.available == 4);
+    PipePollTokens(old_reader, &readable, &writable);
+    EXPECT_TRUE(readable != 0 && writable != 0);
+    EXPECT_TRUE(!PipeHasClient(reader) && PipeHasClient(out)); // the server's calls take no token
+    PipeDisconnect(reader);
+    PipeUnlisten(reader);
+    EXPECT_TRUE(PipeConnect(reader, &g_hook_client) == PipeConnectResult::NoServer);
+    EXPECT_EQ(PipeReadKernel(reader, got, sizeof(got)), 4);
+    EXPECT_TRUE(PipeRetainRead(old_reader)); // keeps the slot, is no reader
+    PipeReleaseRead(old_reader);
+    PipeReleaseRead(old_reader);
+    PipeReleaseRead(old_reader); // one too many must not take the live session's reference
+    EXPECT_EQ(PipeTryWriteKernel(out, text, 4), 4);
+    PipeReleaseRead(reader);
+    EXPECT_EQ(PipeTryWriteKernel(out, text, 4), kPipeErrBrokenPipe);
+    PipeReleaseWrite(out);
+    PipeUnlisten(out);
+    ClosePipe(other);
+    EXPECT_EQ(PipePoolHostLiveCount(), 0u);
+
+    // A mark names the pipe, whoever holds it, and is empty for no pipe at all.
+    EXPECT_TRUE(PipeMarkNow(kPipePoolCap).drops == 0 && PipeMarkNow(kPipePoolCap).end == 0);
+    const u32 marked = NewPipe();
+    PipeListen(marked, /*server_is_writer=*/true);
+    const u32 before = ConnectClient(marked);
+    EXPECT_EQ(PipeWriteKernel(marked, text, 4), 4);
+    const PipeMark old_mark = PipeMarkNow(marked);
+    EXPECT_TRUE(old_mark.drops == 0 && old_mark.end == 4 && PipeMarkNow(before).end == 4);
+    PipeDisconnect(marked);
+    const u32 after = ConnectClient(marked);
+    const PipeMark new_mark = PipeMarkNow(after);
+    EXPECT_TRUE(new_mark.drops == 1 && new_mark.end == 0);
+    EXPECT_EQ(PipeWriteKernel(marked, text, 4, old_mark), kPipeErrBrokenPipe);
+    EXPECT_EQ(PipeFlush(marked, old_mark), kPipeErrBrokenPipe);
+    EXPECT_EQ(PipeWriteKernel(marked, text, 4, new_mark), 4);
+    EXPECT_EQ(PipeReadKernel(after, got, sizeof(got), old_mark), 0);
+    EXPECT_EQ(PipeReadKernel(before, got, sizeof(got), new_mark), 0); // the token still counts
+    // A regression has emptied the ring by now, and this read would park for ever.
+    const bool kept = PipeBytesReady(after) == 4;
+    EXPECT_TRUE(kept);
+    if (kept)
+        EXPECT_EQ(PipeReadKernel(after, got, sizeof(got), new_mark), 4);
+    EXPECT_EQ(PipeFlush(marked, new_mark), 0);
+    PipeReleaseRead(before);
+    PipeReleaseRead(after);
+    PipeReleaseWrite(marked);
+    PipeUnlisten(marked);
+
+    // Writing clients.
+    const u32 in = NewPipe();
+    const u32 source = NewPipe();
+    PipeListen(in, /*server_is_writer=*/false);
+    const u32 old_writer = ConnectClient(in);
+    EXPECT_EQ(PipeWriteKernel(old_writer, text, 4), 4);
+    PipeDisconnect(in);
+    EXPECT_EQ(PipeFlush(old_writer), kPipeErrBrokenPipe); // nobody read them
+    const u32 writer = ConnectClient(in);
+    EXPECT_EQ(PipeWriteKernel(source, text, 4), 4);
+    EXPECT_EQ(PipeWriteKernel(old_writer, text, 4), kPipeErrBrokenPipe);
+    EXPECT_EQ(PipeWrite(old_writer, UserPtr(text), 4), kPipeErrBrokenPipe);
+    EXPECT_EQ(PipeTryWriteKernel(old_writer, text, 4), kPipeErrBrokenPipe);
+    EXPECT_EQ(PipeSpliceFromPipe(old_writer, source, 4), kPipeErrBrokenPipe);
+    EXPECT_EQ(PipeTeeFromPipe(old_writer, source, 4), kPipeErrBrokenPipe);
+    EXPECT_EQ(PipeFlush(writer), 0);
+    EXPECT_EQ(PipeSpliceFromPipe(writer, source, 4), 4);
+    EXPECT_TRUE(PipeWriteReady(old_writer) && PipeWriteReady(writer));
+    EXPECT_TRUE(PipePeek(old_writer, true, nullptr, 0, &state) && state.other_gone);
+    EXPECT_TRUE(PipePeek(writer, true, nullptr, 0, &state) && !state.other_gone);
+    EXPECT_TRUE(PipeRetainWrite(old_writer));
+    PipeReleaseWrite(old_writer);
+    PipeReleaseWrite(old_writer);
+    PipeReleaseWrite(old_writer);
+    EXPECT_TRUE(!PipeWritersGone(in));
+    EXPECT_EQ(PipeReadKernel(in, got, sizeof(got)), 4);
+    PipeReleaseWrite(writer);
+    EXPECT_TRUE(PipeWritersGone(in));
+    PipeReleaseRead(in);
+    PipeUnlisten(in);
+    ClosePipe(source);
+    EXPECT_EQ(PipePoolHostLiveCount(), 0u);
+}
+
 int main()
 {
     TestReadersCascade();
     TestListenerReaderSeesClientGo();
     TestFlushWaitsForTheReader();
     TestDisconnectRacesWithReader();
+    TestParkedWriteEndsWithTheSession();
+    TestDisconnectWithoutAClient();
+    TestParkedReadEndsWithTheSession();
+    TestFlushKnowsWhichBytesWereRead();
+    TestSessionEndsInTheUserCopy();
+    TestEveryCallByKindOfIndex();
     TestSessionCounterWraps();
     TestPeekLeavesTheData();
     TestWritersCascade();
