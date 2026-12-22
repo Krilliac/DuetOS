@@ -53,6 +53,7 @@ u32 g_clock_reads = 0u;  // CMOS clock samples
 u32 g_warnings = 0u;     // WARN lines
 u32 g_write_tries = 0u;  // creates of the staging file
 u32 g_wakeups = 0u;      // times the idle task was woken
+bool g_exempt = false;   // the hung-task detector was told about the idle wait
 bool g_disk_ok = true;   // the volume takes writes
 std::string g_quota_dat; // what is on disk
 std::string g_staging;
@@ -79,6 +80,10 @@ void SchedSleepTicks(u64 ticks)
 void CondvarWait(Condvar*, Mutex*)
 {
     throw WentIdle{};
+}
+void SchedExemptCurrentFromHungTask()
+{
+    g_exempt = true;
 }
 u64 CondvarBroadcast(Condvar*)
 {
@@ -273,6 +278,7 @@ void TestIdleWhenNothingIsLeft()
     EXPECT_TRUE(QuotaPolicySave());
     EXPECT_STREQ(g_quota_dat.c_str(), "DQ1\n");
     EXPECT_TRUE(RunTask(3600u));
+    EXPECT_TRUE(g_exempt); // idle for hours is not hung
     EXPECT_TRUE(g_sleeps <= 1u);
     EXPECT_EQ(g_clock_reads, 0u);
     EXPECT_EQ(g_write_tries, 0u);
