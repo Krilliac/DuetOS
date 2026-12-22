@@ -759,12 +759,13 @@ void TestCoreGlobals()
     CHECK_JS(THROWS("Object.prototype.hasOwnProperty.call(null,'x');"), "TypeError");
     TestPercentKeys();
     // Asking for a constructor's static allocates nothing: 1 MiB is enough for any number of queries.
-    // They stand in the loop's condition because what a loop body allocates is released per round.
+    // They stand in the loop's condition because what a loop body allocates is released per round; a
+    // string literal there would allocate too.
     static u8 small[1024 * 1024];
     char con[8] = {};
     EvalConfig cfg;
     cfg.stepBudget = 100ull * 1000 * 1000;
-    const char* loop = "var h=Object.hasOwn,n=0; while(n<60000&&h(Array,'isArray')&&h(Date,'now')) n++; n;";
+    const char* loop = "var h=Object.hasOwn,a='isArray',d='now',n=0; while(n<60000&&h(Array,a)&&h(Date,d)) n++; n;";
     JsValue n = JsValue::Undefined();
     Result<void> r =
         JsEval(loop, static_cast<u32>(core::StrLen(loop)), &n, con, sizeof(con), cfg, small, sizeof(small));

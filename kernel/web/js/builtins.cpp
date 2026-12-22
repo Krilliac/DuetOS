@@ -618,36 +618,40 @@ static Result<JsValue> BoundFnName(Interp& I, const JsFunction* fn)
     return JsValue::Str(js);
 }
 
-// Statics of the native constructors that keep none in `props` (Array, Date,
-// Symbol); undefined when `fn` has no such static.
+// Statics of the native constructors that keep none in `props`. `id` is the
+// function's NativeFn, for Symbol the well-known symbol.
+struct CtorStatic
+{
+    u16 ctor;
+    const char* name;
+    u16 id;
+};
+
+static constexpr CtorStatic kCtorStatics[] = {
+    {kArrCtor, "from", kExtArrFrom},         {kArrCtor, "of", kExtArrOf},
+    {kArrCtor, "isArray", kArrIsArray},      {kDateCtor, "now", kDateNow},
+    {kDateCtor, "parse", kDateParse},        {kDateCtor, "UTC", kDateUTC},
+    {kSymbolCtor, "iterator", kSymIterator}, {kSymbolCtor, "toPrimitive", kSymToPrimitive},
+};
+
+// Compares names only, so a query needs no script memory. Null: no such static.
+static const CtorStatic* FindCtorStatic(const JsFunction* fn, const char* key, u32 keyLen)
+{
+    for (const CtorStatic& st : kCtorStatics)
+        if (st.ctor == fn->nativeId && NameEq(key, keyLen, st.name))
+            return &st;
+    return nullptr;
+}
+
 static JsValue NativeCtorStatic(Interp& I, const JsFunction* fn, const char* key, u32 keyLen)
 {
-    if (fn->nativeId == kArrCtor)
-    {
-        if (NameEq(key, keyLen, "from"))
-            return NativeFnVal(I, kExtArrFrom, "from");
-        if (NameEq(key, keyLen, "of"))
-            return NativeFnVal(I, kExtArrOf, "of");
-        if (NameEq(key, keyLen, "isArray"))
-            return NativeFnVal(I, kArrIsArray, "isArray");
-    }
-    if (fn->nativeId == kDateCtor)
-    {
-        if (NameEq(key, keyLen, "now"))
-            return NativeFnVal(I, kDateNow, "now");
-        if (NameEq(key, keyLen, "parse"))
-            return NativeFnVal(I, kDateParse, "parse");
-        if (NameEq(key, keyLen, "UTC"))
-            return NativeFnVal(I, kDateUTC, "UTC");
-    }
-    if (fn->nativeId == kSymbolCtor)
-    {
-        if (NameEq(key, keyLen, "iterator"))
-            return I.symIterator ? JsValue::Sym(I.symIterator) : JsValue::Undefined();
-        if (NameEq(key, keyLen, "toPrimitive"))
-            return I.symToPrimitive ? JsValue::Sym(I.symToPrimitive) : JsValue::Undefined();
-    }
-    return JsValue::Undefined();
+    const CtorStatic* st = FindCtorStatic(fn, key, keyLen);
+    if (!st)
+        return JsValue::Undefined();
+    if (st->ctor != kSymbolCtor)
+        return NativeFnVal(I, st->id, st->name);
+    JsSymbol* sym = st->id == kSymIterator ? I.symIterator : I.symToPrimitive;
+    return sym ? JsValue::Sym(sym) : JsValue::Undefined();
 }
 
 Result<JsValue> GetMemberImpl(Interp& I, const JsValue& obj, const char* key, u32 keyLen)
@@ -5371,7 +5375,7 @@ static Result<JsValue> HasOwn(Interp& I, const JsValue& target, const JsValue& k
             return JsValue::Bool(true);
         if (NameEq(ks->data, ks->len, "prototype"))
             return JsValue::Bool(FunctionPrototypeObject(I, fn) != nullptr);
-        return JsValue::Bool(NativeCtorStatic(I, fn, ks->data, ks->len).type != JsType::Undefined);
+        return JsValue::Bool(FindCtorStatic(fn, ks->data, ks->len) != nullptr);
     }
     // Strings, arrays and `arguments` have indices and a length.
     u32 len = 0;
