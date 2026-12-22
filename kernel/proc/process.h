@@ -880,7 +880,10 @@ struct Process
     // `sxs_dir[0] == '\0'` means the image had no on-disk origin
     // (embedded blob, ramfs) and no side-by-side search happens.
     // See `loader/sxs_dll.h` for the search + gating rules.
+    // `sxs_mount_incarnation` pins the mount in slot `sxs_volume`: another
+    // disk that takes the slot later is not searched.
     u32 sxs_volume;
+    u64 sxs_mount_incarnation;
     char sxs_dir[40];
 
     // Exploit Guard host identity (A-S13): the normalized leaf of the host

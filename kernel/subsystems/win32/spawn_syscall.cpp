@@ -55,11 +55,15 @@ constexpr u64 kWin32SpawnFrameRequest = 32768;
 
 // Resolve FAT32 origin `(volume, in-volume subpath)` when `path` addresses
 // `/disk/<idx>/<rest>` or the `/fat/<rest>` alias and the mount is visible
-// from `root`. Non-FAT32 paths leave `out_rest = nullptr`.
-void ResolveFat32Origin(const fs::RamfsNode* root, const char* path, u32* out_vol, const char** out_rest)
+// from `root`. Non-FAT32 paths leave `out_rest = nullptr`. `out_incarnation`
+// names the mount in the slot now; call this before the image is read, so that
+// a later mount in the slot is refused rather than searched for DLLs.
+void ResolveFat32Origin(const fs::RamfsNode* root, const char* path, u32* out_vol, const char** out_rest,
+                        u64* out_incarnation)
 {
     *out_vol = 0;
     *out_rest = nullptr;
+    *out_incarnation = 0;
     if (root == nullptr || path == nullptr)
         return;
 
@@ -73,6 +77,7 @@ void ResolveFat32Origin(const fs::RamfsNode* root, const char* path, u32* out_vo
         {
             *out_vol = disk_idx;
             *out_rest = rest;
+            *out_incarnation = fs::fat32::Fat32VolumeMountIncarnation(fs::fat32::Fat32Volume(disk_idx));
         }
         return;
     }
@@ -82,6 +87,7 @@ void ResolveFat32Origin(const fs::RamfsNode* root, const char* path, u32* out_vo
     {
         *out_vol = 0;
         *out_rest = path + 4;
+        *out_incarnation = fs::fat32::Fat32VolumeMountIncarnation(fs::fat32::Fat32Volume(0));
     }
 }
 
@@ -101,7 +107,7 @@ u8* ReadFileToHeap(const fs::RamfsNode* root, const char* path, u64& out_len)
 
 // Probe whether `(origin_vol, origin_rest)` names an oversized (> 64 MiB,
 // <= 512 MiB) FAT32 PE image eligible for `SpawnPeFromFat32` streaming.
-bool ProbeStreamingFat32Pe(u32 origin_vol, const char* origin_rest)
+bool ProbeStreamingFat32Pe(u32 origin_vol, const char* origin_rest, u64 origin_incarnation)
 {
     if (origin_rest == nullptr || origin_rest[0] != '/')
         return false;
@@ -109,7 +115,7 @@ bool ProbeStreamingFat32Pe(u32 origin_vol, const char* origin_rest)
     if (vol == nullptr)
         return false;
     fs::fat32::DirEntry entry{};
-    if (!fs::fat32::Fat32LookupPath(vol, origin_rest, &entry))
+    if (!fs::fat32::Fat32LookupPath(vol, origin_rest, &entry) || entry.mount_incarnation != origin_incarnation)
         return false;
     if ((entry.attributes & 0x10) != 0)
         return false;
@@ -244,8 +250,9 @@ const fs::RamfsNode* SelectLeastPrivilegeChildRoot(u64 flags, const fs::RamfsNod
 u64 SpawnDetectedExecutable(const char* name, const char* raw_path, const u8* bytes, u64 file_len, i32 fmt, u64 flags,
                             const ::duetos::core::CapSet& child_caps, const ::duetos::core::CapSet& child_ceiling,
                             const fs::RamfsNode* root, u64 frame_budget, u64 tick_budget, u32 origin_vol,
-                            const char* origin_rest, ::duetos::core::SpawnPrepareCallback prepare, void* prepare_arg,
-                            const char* opt_cmdline, u64* out_primary_tid)
+                            const char* origin_rest, u64 origin_incarnation,
+                            ::duetos::core::SpawnPrepareCallback prepare, void* prepare_arg, const char* opt_cmdline,
+                            u64* out_primary_tid)
 {
     if (fmt == 1)
     {
@@ -253,7 +260,7 @@ u64 SpawnDetectedExecutable(const char* name, const char* raw_path, const u8* by
             return 0;
         return ::duetos::core::SpawnPeFile(name, bytes, file_len, child_caps, root, frame_budget, tick_budget,
                                            child_ceiling, origin_vol, origin_rest, prepare, prepare_arg, opt_cmdline,
-                                           out_primary_tid);
+                                           out_primary_tid, origin_incarnation);
     }
 
     // DuetOS Native ELFs (`usershell.lds`) link into a single R+X PT_LOAD
@@ -437,7 +444,8 @@ i64 SysProcessSpawn(u64 user_path, u64 flags, u64 user_cmdline)
 
     u32 origin_vol = 0;
     const char* origin_rest = nullptr;
-    ResolveFat32Origin(caller->root, path, &origin_vol, &origin_rest);
+    u64 origin_incarnation = 0;
+    ResolveFat32Origin(caller->root, path, &origin_vol, &origin_rest, &origin_incarnation);
 
     char namebuf[32];
     const char* name = LeafName(path, namebuf);
@@ -449,7 +457,8 @@ i64 SysProcessSpawn(u64 user_path, u64 flags, u64 user_cmdline)
     i32 fmt = 0;
     if (bytes == nullptr)
     {
-        if ((flags & kProcessSpawnFlagLinuxAbi) != 0 || !ProbeStreamingFat32Pe(origin_vol, origin_rest))
+        if ((flags & kProcessSpawnFlagLinuxAbi) != 0 ||
+            !ProbeStreamingFat32Pe(origin_vol, origin_rest, origin_incarnation))
         {
             arch::SerialWrite("[win32/spawn] read failed path=\"");
             arch::SerialWriteUntrusted(path);
@@ -458,7 +467,8 @@ i64 SysProcessSpawn(u64 user_path, u64 flags, u64 user_cmdline)
         }
         fmt = 1;
         pid = core::SpawnPeFromFat32(name, origin_vol, origin_rest, child_caps, child_root, child_frame_budget,
-                                     child_tick_budget, child_ceiling, nullptr, nullptr, opt_cmdline, nullptr);
+                                     child_tick_budget, child_ceiling, nullptr, nullptr, opt_cmdline, nullptr,
+                                     origin_incarnation);
     }
     else
     {
@@ -469,8 +479,8 @@ i64 SysProcessSpawn(u64 user_path, u64 flags, u64 user_cmdline)
             return -1;
         }
         pid = SpawnDetectedExecutable(name, path, bytes, file_len, fmt, flags, child_caps, child_ceiling, child_root,
-                                      child_frame_budget, child_tick_budget, origin_vol, origin_rest, nullptr, nullptr,
-                                      opt_cmdline, nullptr);
+                                      child_frame_budget, child_tick_budget, origin_vol, origin_rest,
+                                      origin_incarnation, nullptr, nullptr, opt_cmdline, nullptr);
         mm::KFree(bytes);
     }
 
@@ -800,7 +810,8 @@ i64 SysProcessSpawnEx(u64 user_path, u64 flags, u64 user_stdio_bundle, u64 user_
 
     u32 origin_vol = 0;
     const char* origin_rest = nullptr;
-    ResolveFat32Origin(caller->root, path, &origin_vol, &origin_rest);
+    u64 origin_incarnation = 0;
+    ResolveFat32Origin(caller->root, path, &origin_vol, &origin_rest, &origin_incarnation);
 
     char namebuf[32];
     const char* name = LeafName(path, namebuf);
@@ -823,7 +834,8 @@ i64 SysProcessSpawnEx(u64 user_path, u64 flags, u64 user_stdio_bundle, u64 user_
     u64 primary_tid = 0;
     if (bytes == nullptr)
     {
-        if ((flags & kProcessSpawnFlagLinuxAbi) != 0 || !ProbeStreamingFat32Pe(origin_vol, origin_rest))
+        if ((flags & kProcessSpawnFlagLinuxAbi) != 0 ||
+            !ProbeStreamingFat32Pe(origin_vol, origin_rest, origin_incarnation))
         {
             arch::SerialWrite("[win32/spawn-ex] read failed path=\"");
             arch::SerialWriteUntrusted(path);
@@ -832,7 +844,7 @@ i64 SysProcessSpawnEx(u64 user_path, u64 flags, u64 user_stdio_bundle, u64 user_
         }
         pid = ::duetos::core::SpawnPeFromFat32(name, origin_vol, origin_rest, child_caps, child_root,
                                                child_frame_budget, child_tick_budget, child_ceiling, prepare,
-                                               prepare_arg, opt_cmdline, &primary_tid);
+                                               prepare_arg, opt_cmdline, &primary_tid, origin_incarnation);
     }
     else
     {
@@ -843,8 +855,8 @@ i64 SysProcessSpawnEx(u64 user_path, u64 flags, u64 user_stdio_bundle, u64 user_
             return -1;
         }
         pid = SpawnDetectedExecutable(name, path, bytes, file_len, fmt, flags, child_caps, child_ceiling, child_root,
-                                      child_frame_budget, child_tick_budget, origin_vol, origin_rest, prepare,
-                                      prepare_arg, opt_cmdline, &primary_tid);
+                                      child_frame_budget, child_tick_budget, origin_vol, origin_rest,
+                                      origin_incarnation, prepare, prepare_arg, opt_cmdline, &primary_tid);
         ::duetos::mm::KFree(bytes);
     }
 

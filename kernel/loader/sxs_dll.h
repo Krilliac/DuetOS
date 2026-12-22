@@ -59,6 +59,9 @@ struct SxsSource
 {
     /// FAT32 volume index (as accepted by `fs::fat32::Fat32Volume`).
     u32 volume;
+    /// The mount in that slot (`fat32::Volume::mount_incarnation`). Only that
+    /// mount is searched; 0 finds nothing.
+    u64 mount_incarnation;
     /// True when `volume` + `dir` describe a real on-disk origin.
     /// A PE spawned from an embedded blob or from ramfs has none.
     bool valid;
@@ -155,7 +158,8 @@ inline constexpr u64 kSxsCacheBudgetBytes = 80ull * 1024 * 1024;
 /// from. `image_path` is a FAT32 path with either shape the
 /// existing callers use: "FOO.EXE" (volume root) or
 /// "/GAMES/FOO.EXE". Returns false — and leaves `out->valid` false
-/// — when the path is absent, too long, or has no basename.
+/// — when the path is absent, too long, or has no basename. The caller sets
+/// `out->mount_incarnation`.
 bool SxsSourceFromPath(u32 volume, const char* image_path, SxsSource* out);
 
 /// Load ONE named DLL from the source directory into `as` and

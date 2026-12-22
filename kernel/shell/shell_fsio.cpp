@@ -172,7 +172,7 @@ u32 ReadFileToBuf(const char* path, char* buf, u32 cap)
     // DuetFS — read sequential chunks until the buffer is full or
     // the file ends.
     namespace df = duetos::fs::duetfs;
-    const df::Device dev = df::DeviceForMountHandle(v.duetfs_block_handle);
+    const df::Device dev = df::DeviceForMountHandleForGeneration(v.duetfs_block_handle, v.expected_block_generation);
     u32 used = 0;
     while (used < cap)
     {

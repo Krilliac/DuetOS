@@ -69,19 +69,11 @@ const Volume* Fat32Volume(u32 index)
 {
     return index == 0 ? reinterpret_cast<const Volume*>(g_volume) : nullptr;
 }
-u64 Fat32VolumeMountIncarnation(const Volume* v)
-{
-    return v != nullptr ? g_incarnation : 0;
-}
-Fat32PinnedVolumeGuard::Fat32PinnedVolumeGuard(const Volume* v, u32, u32, u64 expected)
-    : m_slot(0), m_owns(false), m_valid(v != nullptr && expected == g_incarnation)
-{
-}
-Fat32PinnedVolumeGuard::~Fat32PinnedVolumeGuard() = default;
 bool Fat32LookupPath(const Volume*, const char* path, DirEntry* out)
 {
     *out = DirEntry{};
     out->attributes = 0x20;
+    out->mount_incarnation = g_incarnation;
     out->size_bytes = static_cast<u32>(std::strtoul(path + 1, nullptr, 10)) * 1024u;
     return out->size_bytes != 0;
 }
@@ -107,6 +99,7 @@ constexpr u32 kCacheSlots = 48;
 struct CacheEntry
 {
     u32 volume;
+    u64 mount_incarnation;
     char path[128];
     u8* bytes;
     u64 len;
@@ -133,11 +126,11 @@ u64 g_cache_seq = 0;
 namespace
 {
 
-const u8* Load(const char* path)
+const u8* Load(const char* path, u64 incarnation = g_incarnation)
 {
     const u8* bytes = nullptr;
     u64 len = 0;
-    return loader::ReadCached(0, path, &bytes, &len) ? bytes : nullptr;
+    return loader::ReadCached(0, incarnation, path, &bytes, &len) ? bytes : nullptr;
 }
 
 } // namespace
@@ -179,6 +172,9 @@ int main()
     const u8* new_disk = Load("/10A.DLL");
     EXPECT_TRUE(new_disk != nullptr && new_disk[0] == 'E');
     EXPECT_TRUE(old_disk[0] == 'D'); // a program still has it mapped
+    // A program started from the old disk finds nothing on the new one.
+    EXPECT_TRUE(Load("/11F.DLL", 1) == nullptr);
+    EXPECT_TRUE(Load("/11F.DLL", 0) == nullptr);
     SxsCacheRelease(new_disk);
     SxsCacheRelease(old_disk);
     (void)SxsCacheEvictUnused();

@@ -1,6 +1,7 @@
 #include "loader/sxs_dll.h"
 
 #include "arch/x86_64/serial.h"
+#include "drivers/storage/block.h"
 #include "fs/fat32.h"
 #include "loader/pe_exports.h"
 #include "loader/pe_loader.h"
@@ -110,6 +111,7 @@ constexpr u32 kCacheSlots = 48;
 struct CacheEntry
 {
     u32 volume;
+    u64 mount_incarnation; // slots are reused: the mount the bytes came from
     char path[128];
     u8* bytes;
     u64 len;
@@ -122,11 +124,11 @@ CacheEntry g_cache[kCacheSlots];
 u64 g_cache_bytes = 0;
 u64 g_cache_seq = 0;
 
-CacheEntry* CacheFindLocked(u32 volume, const char* path)
+CacheEntry* CacheFindLocked(u32 volume, u64 incarnation, const char* path)
 {
     for (auto& e : g_cache)
     {
-        if (e.bytes == nullptr || e.volume != volume)
+        if (e.bytes == nullptr || e.volume != volume || e.mount_incarnation != incarnation)
             continue;
         if (NameCiEqual(e.path, path))
             return &e;
@@ -184,7 +186,7 @@ bool CacheDetachRoomLocked(u64 need_bytes, u8* (&to_free)[kCacheSlots], u32& fre
     return true;
 }
 
-bool CachePlaceLocked(u32 volume, const char* path, u8* bytes, u64 len)
+bool CachePlaceLocked(u32 volume, u64 incarnation, const char* path, u8* bytes, u64 len)
 {
     for (auto& e : g_cache)
     {
@@ -198,6 +200,7 @@ bool CachePlaceLocked(u32 volume, const char* path, u8* bytes, u64 len)
         }
         e.path[i] = '\0';
         e.volume = volume;
+        e.mount_incarnation = incarnation;
         e.bytes = bytes;
         e.len = len;
         e.ref_count = 1;
@@ -217,16 +220,19 @@ void FreeDetachedBuffers(u8* const* ptrs, u32 count)
     }
 }
 
-// Read `path` off `volume` into the refcounted LRU file cache.
+// Read `path` off mount `incarnation` of `volume` into the refcounted LRU
+// file cache.
 // On success returns true and holds +1 refcount on the cached entry.
-// Returns false on any of: no such volume, no such file, empty /
+// Returns false on any of: no such mount, no such file, empty /
 // oversize file, cache full, budget exhausted, short read. Every one
 // of those is a fail-closed outcome — the caller drops the DLL.
-bool ReadCached(u32 volume, const char* path, const u8** out_bytes, u64* out_len)
+bool ReadCached(u32 volume, u64 incarnation, const char* path, const u8** out_bytes, u64* out_len)
 {
+    if (incarnation == 0u)
+        return false;
     {
         sync::SpinLockGuard guard(g_sxs_cache_lock);
-        if (auto* hit = CacheFindLocked(volume, path); hit != nullptr)
+        if (auto* hit = CacheFindLocked(volume, incarnation, path); hit != nullptr)
         {
             ++hit->ref_count;
             hit->last_used_seq = ++g_cache_seq;
@@ -242,6 +248,8 @@ bool ReadCached(u32 volume, const char* path, const u8** out_bytes, u64* out_len
     fat::DirEntry entry{};
     if (!fat::Fat32LookupPath(v, path, &entry))
         return false;
+    if (entry.mount_incarnation != incarnation)
+        return false; // another volume took the slot
     if ((entry.attributes & 0x10) != 0)
         return false; // directory
     // Bound the advertised size BEFORE allocating: a corrupt or
@@ -297,7 +305,7 @@ bool ReadCached(u32 volume, const char* path, const u8** out_bytes, u64* out_len
         // Re-check after unlocked FAT32 I/O: if a concurrent loader already
         // populated (volume, path), reuse its entry and free our duplicate
         // buffer after releasing the lock.
-        if (auto* hit = CacheFindLocked(volume, path); hit != nullptr)
+        if (auto* hit = CacheFindLocked(volume, incarnation, path); hit != nullptr)
         {
             ++hit->ref_count;
             hit->last_used_seq = ++g_cache_seq;
@@ -307,7 +315,7 @@ bool ReadCached(u32 volume, const char* path, const u8** out_bytes, u64* out_len
             inserted_or_hit = true;
         }
         else if (CacheDetachRoomLocked(entry.size_bytes, post_free, post_free_count) &&
-                 CachePlaceLocked(volume, path, buf, entry.size_bytes))
+                 CachePlaceLocked(volume, incarnation, path, buf, entry.size_bytes))
         {
             *out_bytes = buf;
             *out_len = entry.size_bytes;
@@ -584,6 +592,7 @@ bool SxsSourceFromPath(u32 volume, const char* image_path, SxsSource* out)
         return false;
     out->valid = false;
     out->volume = volume;
+    out->mount_incarnation = 0;
     out->dir[0] = '\0';
     if (image_path == nullptr || image_path[0] == '\0')
         return false;
@@ -657,7 +666,7 @@ u64 SxsLoadNamed(const SxsSource& src, const char* dll_name, duetos::mm::Address
 
     const u8* bytes = nullptr;
     u64 len = 0;
-    if (!ReadCached(src.volume, path, &bytes, &len))
+    if (!ReadCached(src.volume, src.mount_incarnation, path, &bytes, &len))
     {
         // FAT32 volumes may store either plain 8.3 truncation ("UNITYPLA.DLL")
         // or VFAT tilde-disambiguated short names ("UNITYP~1.DLL", "UNITYP~2.DLL",
@@ -668,7 +677,7 @@ u64 SxsLoadNamed(const SxsSource& src, const char* dll_name, duetos::mm::Address
         char sfn[16];
         SxsShortName83(dll_name, sfn, sizeof(sfn));
         if (sfn[0] != '\0' && !NameCiEqual(sfn, dll_name) && JoinPath(src.dir, sfn, path, sizeof(path)) &&
-            ReadCached(src.volume, path, &bytes, &len))
+            ReadCached(src.volume, src.mount_incarnation, path, &bytes, &len))
         {
             if (CandidateEatMatchesName(bytes, len, dll_name))
                 found_short = true;
@@ -686,7 +695,7 @@ u64 SxsLoadNamed(const SxsSource& src, const char* dll_name, duetos::mm::Address
                     continue;
                 const u8* cand_bytes = nullptr;
                 u64 cand_len = 0;
-                if (!ReadCached(src.volume, path, &cand_bytes, &cand_len))
+                if (!ReadCached(src.volume, src.mount_incarnation, path, &cand_bytes, &cand_len))
                     continue;
                 if (CandidateEatMatchesName(cand_bytes, cand_len, dll_name))
                 {
@@ -813,6 +822,7 @@ u32 SxsLoadDirectory(u32 volume, const char* dir_path, duetos::mm::AddressSpace*
     SxsSource src{};
     if (!SxsSourceFromPath(volume, dir_path, &src))
         return 0;
+    src.mount_incarnation = dir.mount_incarnation;
     // SxsSourceFromPath strips the basename; for a directory path we
     // want the directory itself plus a separator.
     if (!JoinPath(dir_path, "/", src.dir, sizeof(src.dir)))
@@ -832,8 +842,12 @@ u32 SxsLoadDirectory(u32 volume, const char* dir_path, duetos::mm::AddressSpace*
     };
     KidsGuard kids_guard(kids);
     u32 count = 0;
-    if (!fat::Fat32ListDirByClusterChecked(v, dir.first_cluster, kids, kMaxListing, &count))
-        return 0; // never bind an assembly from a partial directory listing
+    {
+        // `dir` is a cluster number: it means nothing on another volume.
+        fat::Fat32PinnedVolumeGuard pin(v, drivers::storage::kBlockHandleInvalid, 0u, dir.mount_incarnation);
+        if (!pin.Valid() || !fat::Fat32ListDirByClusterChecked(v, dir.first_cluster, kids, kMaxListing, &count))
+            return 0; // never bind an assembly from a partial directory listing
+    }
 
     u32 loaded = 0;
     for (u32 i = 0; i < count && *set.count < set.cap && loaded < kSxsMaxLoads; ++i)

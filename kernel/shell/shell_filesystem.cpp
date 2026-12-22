@@ -25,6 +25,7 @@
 #include "shell/shell_internal.h"
 #include "shell/shell_fs_gate.h"
 
+#include "drivers/storage/block.h"
 #include "drivers/video/console.h"
 #include "fs/duetfs.h"
 #include "fs/fat32.h"
@@ -42,6 +43,15 @@ namespace
 using duetos::drivers::video::ConsoleWrite;
 using duetos::drivers::video::ConsoleWriteChar;
 using duetos::drivers::video::ConsoleWriteln;
+
+// List the FAT32 directory at `cluster`. A cluster number means nothing on
+// another volume, so a mount other than `incarnation` in the slot lists empty.
+u32 ListFat32Dir(const duetos::fs::fat32::Volume* v, duetos::u64 incarnation, u32 cluster,
+                 duetos::fs::fat32::DirEntry* out, u32 cap)
+{
+    duetos::fs::fat32::Fat32PinnedVolumeGuard pin(v, duetos::drivers::storage::kBlockHandleInvalid, 0u, incarnation);
+    return pin.Valid() ? duetos::fs::fat32::Fat32ListDirByCluster(v, cluster, out, cap) : 0u;
+}
 
 // Parse an optional `-N` line count at argv[1]. Returns the
 // parsed count (or default_n if no -N flag) and writes the
@@ -280,7 +290,8 @@ bool VfsCatNode(const duetos::fs::VfsNode& n)
     if (n.backend == VfsBackend::DuetFs)
     {
         namespace df = duetos::fs::duetfs;
-        const df::Device dev = df::DeviceForMountHandle(n.duetfs_block_handle);
+        const df::Device dev =
+            df::DeviceForMountHandleForGeneration(n.duetfs_block_handle, n.expected_block_generation);
         u8 scratch[512];
         u32 off = 0;
         u8 last = 0;
@@ -392,7 +403,7 @@ void VfsLsDir(const duetos::fs::VfsNode& n)
             return;
         }
         static fat::DirEntry listing[32];
-        const u32 count = fat::Fat32ListDirByCluster(v, n.fat32_entry.first_cluster, listing, 32);
+        const u32 count = ListFat32Dir(v, n.fat32_entry.mount_incarnation, n.fat32_entry.first_cluster, listing, 32);
         if (count == 0)
         {
             ConsoleWriteln("(EMPTY DIRECTORY)");
@@ -419,7 +430,7 @@ void VfsLsDir(const duetos::fs::VfsNode& n)
     // DuetFS — page through the directory via the crate's
     // duetfs_readdir FFI, 16 entries at a time.
     namespace df = duetos::fs::duetfs;
-    const df::Device dev = df::DeviceForMountHandle(n.duetfs_block_handle);
+    const df::Device dev = df::DeviceForMountHandleForGeneration(n.duetfs_block_handle, n.expected_block_generation);
     df::DirEntry batch[16];
     u32 start = 0;
     bool any = false;
@@ -539,12 +550,12 @@ void FindDuetFs(const duetos::fs::duetfs::Device& dev, u32 node_id, const char* 
 constexpr u32 kFindFatMaxDepth = 6;
 constexpr u32 kFindPathMax = 256;
 
-void FindFat32Dir(const duetos::fs::fat32::Volume* v, u32 cluster, char* path, u32 path_len, const char* needle,
-                  u32 depth)
+void FindFat32Dir(const duetos::fs::fat32::Volume* v, duetos::u64 incarnation, u32 cluster, char* path, u32 path_len,
+                  const char* needle, u32 depth)
 {
     namespace fat = duetos::fs::fat32;
     static fat::DirEntry listing[kFindFatMaxDepth][fat::kMaxDirEntries];
-    const u32 n = fat::Fat32ListDirByCluster(v, cluster, listing[depth], fat::kMaxDirEntries);
+    const u32 n = ListFat32Dir(v, incarnation, cluster, listing[depth], fat::kMaxDirEntries);
     for (u32 i = 0; i < n; ++i)
     {
         const fat::DirEntry& e = listing[depth][i];
@@ -573,11 +584,12 @@ void FindFat32Dir(const duetos::fs::fat32::Volume* v, u32 cluster, char* path, u
         path[path_len] = '/';
         for (u32 k = 0; k < nlen; ++k)
             path[path_len + 1 + k] = e.name[k];
-        FindFat32Dir(v, e.first_cluster, path, path_len + 1 + nlen, needle, depth + 1);
+        FindFat32Dir(v, incarnation, e.first_cluster, path, path_len + 1 + nlen, needle, depth + 1);
     }
 }
 
-void FindFat32Mount(const duetos::fs::fat32::Volume* v, const char* mount_point, const char* needle)
+void FindFat32Mount(const duetos::fs::fat32::Volume* v, duetos::u64 incarnation, const char* mount_point,
+                    const char* needle)
 {
     char path[kFindPathMax];
     u32 len = 0;
@@ -587,7 +599,7 @@ void FindFat32Mount(const duetos::fs::fat32::Volume* v, const char* mount_point,
         ++len;
     }
     path[len] = '\0';
-    FindFat32Dir(v, v->root_cluster, path, len, needle, 0);
+    FindFat32Dir(v, incarnation, v->root_cluster, path, len, needle, 0);
 }
 
 } // namespace
@@ -978,12 +990,17 @@ void CmdFind(u32 argc, char** argv)
                 const auto* v = duetos::fs::fat32::Fat32Volume(e.block_handle);
                 if (v != nullptr)
                 {
-                    FindFat32Mount(v, e.mount_point, nd);
+                    FindFat32Mount(v,
+                                   e.expected_mount_incarnation != 0u
+                                       ? e.expected_mount_incarnation
+                                       : duetos::fs::fat32::Fat32VolumeMountIncarnation(v),
+                                   e.mount_point, nd);
                 }
             }
             else if (e.fs_type == duetos::fs::FsType::DuetFs)
             {
-                const auto dev = duetos::fs::duetfs::DeviceForMountHandle(e.block_handle);
+                const auto dev =
+                    duetos::fs::duetfs::DeviceForMountHandleForGeneration(e.block_handle, e.expected_block_generation);
                 char pbuf[192] = {};
                 u32 plen = 0;
                 for (; e.mount_point[plen] != '\0' && plen + 1 < sizeof(pbuf); ++plen)
