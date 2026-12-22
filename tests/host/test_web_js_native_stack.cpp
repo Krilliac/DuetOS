@@ -270,6 +270,39 @@ void TestRegExpRefusesOnlyWhenLow()
     EXPECT_TRUE(CompileAt(kUsable - kJsStackGuardMargin + 1024u, "a+b[c-e]").ok);
 }
 
+// ---- callbacks re-entered from native code ----
+
+// Each snippet nests one kind of native -> script -> native call. However deep
+// the page goes and however much stack was in use before, the engine must stop
+// it (an error or a caught RangeError), not run off the end.
+void TestNativeReentryStaysOnTheStack()
+{
+    const std::string snippets[] = {
+        "function f(n){ return n ? [n].map(function(){ return f(n-1); })[0] : 0; } f(40);",
+        "function f(n){ return n ? [2,1].sort(function(){ return f(n-1); })[0] : 0; } f(40);",
+        "function f(n){ return n ? 'a'.replace(/a/, function(){ return f(n-1); }) : ''; } f(40);",
+        "function f(n){ return n ? ('' + {toString:function(){ return '' + f(n-1); }}) : ''; } f(40);",
+        "function f(n){ var o={}; Object.defineProperty(o,'x',{get:function(){ return n ? f(n-1) : 0; }});"
+        " return o.x; } f(40);",
+        "function f(n){ return n ? JSON.stringify({toJSON:function(){ return f(n-1); }}) : 0; } f(40);",
+        "var g=function(){ return 0; }; for(var i=0;i<60;i++) g=g.bind(null); [1].map(g)[0];",
+    };
+    for (const std::string& src : snippets)
+        for (u64 used = 8u << 10; used < kUsable - (8u << 10); used += 4u << 10)
+        {
+            const EvalOutcome e = EvalAt(used, src);
+            if (e.spare < 0)
+                std::fprintf(stderr, "  %.60s with %llu KiB in use: %lld bytes past the end\n", src.c_str(),
+                             static_cast<unsigned long long>(used >> 10), static_cast<long long>(-e.spare));
+            EXPECT_TRUE(e.spare >= 0);
+        }
+    // An ordinary amount of nesting works where a page script starts.
+    const EvalOutcome ok =
+        EvalAt(24u << 10, "function f(n){ return n ? [n].map(function(){ return f(n-1) + 1; })[0] : 0; } f(8);");
+    EXPECT_TRUE(ok.ok);
+    EXPECT_EQ(ok.number, 8);
+}
+
 } // namespace
 
 int main()
@@ -278,5 +311,6 @@ int main()
     TestRegExpGroupsStayOnTheStack();
     TestRegExpInsideCallbacksStaysOnTheStack();
     TestRegExpRefusesOnlyWhenLow();
+    TestNativeReentryStaysOnTheStack();
     return duetos_host_test::finish_main("test_web_js_native_stack");
 }
