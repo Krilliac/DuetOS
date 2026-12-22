@@ -92,7 +92,7 @@ static void PutBe32(u8* p, u32 v)
 }
 
 // Index of the run holding the newest out-of-order segment, or oo_count when that data has been delivered since.
-static u32 NewestRange(const Tcb& t)
+DUETOS_NO_SANITIZE_WRAP static u32 NewestRange(const Tcb& t)
 {
     for (u32 i = 0; i < t.oo_count; ++i)
         if (u32(t.oo_newest - t.oo_ranges[i].left) < u32(t.oo_ranges[i].right - t.oo_ranges[i].left))
