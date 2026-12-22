@@ -236,13 +236,14 @@ void TestMemoryAddSub()
     EXPECT_TRUE(g_state.error);
     EXPECT_FALSE(g_state.memory_set);
 
-    // An unreadable display and a sticky ERR are still no-ops.
+    // An entry the calculator cannot hold is ERR and leaves the register alone;
+    // a sticky ERR is a no-op.
     Reset();
     g_display = 7;
     g_display_overflow = true;
     HandleMemAdd();
     EXPECT_FALSE(g_state.memory_set);
-    EXPECT_FALSE(g_state.error);
+    EXPECT_TRUE(g_state.error);
     Reset();
     g_state.error = true;
     g_display = 7;

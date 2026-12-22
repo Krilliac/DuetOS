@@ -667,7 +667,12 @@ void HandleSignToggle()
         return;
     bool ovf = false;
     const i64 cur = ReadDisplayAsFixed(&ovf);
-    if (ovf || cur == 0)
+    if (ovf)
+    {
+        TripErr();
+        return;
+    }
+    if (cur == 0)
         return;
     SetDisplayFixed(-cur);
 }
@@ -744,7 +749,10 @@ void HandleMemStore()
     bool ovf = false;
     const i64 v = ReadDisplayAsFixed(&ovf);
     if (ovf)
+    {
+        TripErr(); // memory keeps its value
         return;
+    }
     g_state.memory = v;
     g_state.memory_set = true;
 }
@@ -762,7 +770,10 @@ void HandleMemAdd()
     bool ovf = false;
     const i64 v = ReadDisplayAsFixed(&ovf);
     if (ovf)
+    {
+        TripErr(); // memory keeps its value
         return;
+    }
     i64 sum = 0;
     if (__builtin_add_overflow(g_state.memory, v, &sum))
     {
@@ -780,7 +791,10 @@ void HandleMemSub()
     bool ovf = false;
     const i64 v = ReadDisplayAsFixed(&ovf);
     if (ovf)
+    {
+        TripErr(); // memory keeps its value
         return;
+    }
     i64 diff = 0;
     if (__builtin_sub_overflow(g_state.memory, v, &diff))
     {

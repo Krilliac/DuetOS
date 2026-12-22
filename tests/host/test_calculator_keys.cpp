@@ -112,6 +112,8 @@ void TestMemoryKeysOnAnOperandTooLarge()
         {"m_plus_of_sixteen_nines_is_err", "9999999999999999a", "ERR"},
         {"m_minus_of_sixteen_nines_is_err", "9999999999999999b", "ERR"},
         {"negated_sixteen_nines_is_err", "9999999999999999n", "ERR"},
+        {"store_of_a_fraction_just_past_the_range_is_err", "9223372036854.8s", "ERR"},
+        {"store_of_the_largest_integer_is_recalled", "9223372036854sCm", "9223372036854"},
         {"memory_is_still_5_after_store_of_sixteen_nines", "5sC9999999999999999sCm", "5"},
         {"memory_is_still_5_after_m_plus_of_sixteen_nines", "5sC9999999999999999aCm", "5"},
         {"memory_is_still_5_after_m_minus_of_sixteen_nines", "5sC9999999999999999bCm", "5"},
