@@ -2,7 +2,10 @@
 // copy take it (review F1, F2, F5, F6 and the two orchestrator findings on
 // 9b4c0f123). The functions under test are the real ones, cut out of
 // kernel/apps/browser.cpp by tests/host/CMakeLists.txt; this file supplies the
-// state they run on and stands in for the fetch worker.
+// state they run on and stands in for the fetch worker. Second review: what a
+// navigation or a new tab that had to wait for a load does to the bar (R2-2,
+// R2-3), BrowserTick's lines that start them (R2-5), and a worker that cannot
+// be started (R2-6).
 
 #include "apps/browser/key_route.h"
 #include "apps/browser/omnibox_classify.h"
@@ -47,6 +50,40 @@ duetos::u32 WindowClipboardGetText(char* buf, duetos::u32 cap)
 }
 } // namespace duetos::drivers::video
 
+namespace
+{
+bool g_workerStartOk = true; // false: the scheduler has no task to give
+duetos::u32 g_fetchStarts = 0;
+std::string g_lastFetch;
+duetos::u32 g_jsContextsDestroyed = 0;
+} // namespace
+
+namespace duetos::sched
+{
+struct TaskCreateResult
+{
+    bool created;
+};
+
+// Starts the navigation worker, or reports that it could not.
+TaskCreateResult SchedCreate(void (*)(void*), void* arg, const char*)
+{
+    if (!g_workerStartOk)
+        return {false};
+    ++g_fetchStarts;
+    g_lastFetch = static_cast<const char*>(arg);
+    return {true};
+}
+} // namespace duetos::sched
+
+namespace duetos::web
+{
+void JsDomContextDestroyForTab(duetos::u32)
+{
+    ++g_jsContextsDestroyed;
+}
+} // namespace duetos::web
+
 namespace duetos::apps::browser
 {
 using duetos::i32;
@@ -69,6 +106,7 @@ constexpr u32 kTabStripH = 30;
 constexpr u32 kToolbarH = 30;
 constexpr u32 kUrlBarH = 0;
 constexpr u32 kStatusRowH = 0;
+constexpr u32 kNoLink = 0xFFFFFFFFu;
 
 enum class Mode : u8
 {
@@ -94,6 +132,13 @@ struct State
     bool stop_requested;
     bool last_fetch_failed;
     i32 scroll_y;
+    // The page on screen, as far as StartFetch's failure leg clears it.
+    bool render_ready;
+    const void* render_dl;
+    const void* page_ctx;
+    const void* page_doc;
+    u32 link_count;
+    u32 focus_link;
 };
 
 void* TestAlloc(u64 bytes)
@@ -111,11 +156,12 @@ TabStrip g_tabs;
 PageStore g_pages(TestAlloc, TestFree);
 duetos::apps::LineEdit g_url_edit{};
 char g_queued_nav[kUrlCap] = {};
+bool g_new_tab_pending = false;
+bool g_logout_teardown_pending = false;
 
 // What the stand-ins saw.
-u32 g_fetchStarts = 0;
-std::string g_lastFetch;
 u32 g_welcomeRenders = 0;
+u32 g_tabRuntimeSaves = 0;
 std::string g_assistantQuestion;
 
 struct FakeAssistantSession
@@ -169,8 +215,22 @@ void SubmitAssistantAction(const char* question)
     g_assistantQuestion = (question != nullptr) ? question : "";
 }
 
+void CompleteDeferredLogoutTeardownLocked() {}
+
+void EnsureActiveTabVisible() {}
+
+void SaveActiveTabRuntime(u32)
+{
+    ++g_tabRuntimeSaves;
+}
+
+void FetchWorker(void*) {}
+
 void StartFetch(const char* url);
 void SyncActiveTabFromState(const char* title_override = nullptr);
+void BrowserNewTab();
+bool OpenPendingNewTabLocked();
+void ResumeUrlEdit(const char* typed, const duetos::apps::LineEdit& was);
 
 #include "ab_active_tab_address.inc"
 #include "ab_set_mode.inc"
@@ -189,11 +249,30 @@ void RenderWelcomePage()
     ++g_welcomeRenders;
 }
 
+// A blank tab: no page, no address, the start page shows.
+void ShowBlankTab()
+{
+    SetMode(Mode::View);
+    g_state.last_fetch_failed = false;
+    g_state.render_ready = false;
+    g_state.render_dl = nullptr;
+    g_state.page_ctx = nullptr;
+    g_state.page_doc = nullptr;
+    g_state.link_count = 0;
+    g_state.focus_link = kNoLink;
+    g_pages.Drop(ActiveTabHandleId());
+    g_state.status[0] = '\0';
+    g_state.url[0] = '\0';
+    g_state.url_len = 0;
+}
+
 #include "ab_sync_active_tab.inc"
 #include "ab_forget_queued.inc"
 #include "ab_navigate_to.inc"
 #include "ab_queue_navigation.inc"
+#include "ab_resume_url_edit.inc"
 #include "ab_start_queued.inc"
+#include "ab_open_pending_new_tab.inc"
 #include "ab_nav_back_forward.inc"
 #include "ab_reload.inc"
 #include "ab_submit_url_bar.inc"
@@ -203,7 +282,7 @@ void RenderWelcomePage()
 #include "ab_run_key_route.inc"
 
 // StartFetch's gate and token as they are, around the lines of the real one
-// that decide what the bar and the tab say.
+// that decide what the bar and the tab say and the real start of the worker.
 void StartFetch(const char* url)
 {
     if (g_state.fetch_in_flight)
@@ -211,8 +290,19 @@ void StartFetch(const char* url)
 #include "ab_start_fetch_span.inc"
     g_state.stop_requested = false;
     g_state.fetch_in_flight = true;
-    ++g_fetchStarts;
-    g_lastFetch = g_state.fetch_url;
+#include "ab_start_fetch_worker_span.inc"
+}
+
+#include "ab_new_tab.inc"
+
+// BrowserTick once the fetch token is free: the real lines that start what
+// was asked for during the load.
+bool Tick()
+{
+    if (g_state.fetch_in_flight)
+        return false;
+#include "ab_tick_span.inc"
+    return false;
 }
 
 // A press on the page body while the bar may have the keyboard.
@@ -235,6 +325,10 @@ void WorkerBegins()
 {
     g_pages.SetUrl(ActiveTabHandleId(), g_state.fetch_url);
     g_state.last_fetch_failed = true;
+    g_state.render_ready = false;
+    g_state.render_dl = nullptr;
+    g_state.page_ctx = nullptr;
+    g_state.page_doc = nullptr;
 }
 
 // DoFetch's publish of a response: the real lines that commit the landed
@@ -251,6 +345,11 @@ void WorkerLands(const char* final_url_in)
     g_state.history_replay = false;
 #include "ab_landing_span.inc"
     g_state.last_fetch_failed = false;
+    static const char kRenderedPage = 0;
+    g_state.render_ready = true;
+    g_state.render_dl = &kRenderedPage;
+    g_state.page_ctx = &kRenderedPage;
+    g_state.page_doc = &kRenderedPage;
     if (!is_history_replay)
         HistoryPush(effective_url);
     g_state.fetch_in_flight = false;
@@ -297,8 +396,12 @@ void ResetBrowser()
     (void)g_tabs.AddTab("", "New Tab", TabAccent::Native);
     g_url_edit = duetos::apps::LineEdit{};
     g_queued_nav[0] = '\0';
+    g_new_tab_pending = false;
+    g_workerStartOk = true;
     g_fetchStarts = 0;
     g_lastFetch.clear();
+    g_jsContextsDestroyed = 0;
+    g_tabRuntimeSaves = 0;
     g_welcomeRenders = 0;
     g_assistantQuestion.clear();
     g_clipText.clear();
@@ -586,6 +689,314 @@ void TestLoggedAddressHasNoPathQueryOrCredentials()
     EXPECT_EQ(tiny[8], 'X');
 }
 
+constexpr char kSlowPage[] = "http://10.255.255.1";
+
+// The first load of a tab: `address` is entered and its worker has begun.
+void BeginLoad(const char* address)
+{
+    EnterUrlEdit();
+    Type(address);
+    Key(kKeyEnter);
+    WorkerBegins();
+}
+
+// R2-2: page A loading, Enter on B, the bar focused again and C half typed,
+// then A's worker ends. B starts in the tab; the bar keeps the text, the caret
+// and the keyboard, through B's start and through its landing.
+void TestQueuedStartKeepsWhatIsBeingTyped()
+{
+    ResetBrowser();
+    BeginLoad(kSlowPage);
+    EnterUrlEdit();
+    Type("https://b.example");
+    Key(kKeyEnter);
+    EnterUrlEdit();
+    Type("github.c");
+    WorkerFailsOrStops();
+
+    EXPECT_TRUE(Tick());
+    EXPECT_EQ(g_fetchStarts, 2u);
+    EXPECT_STREQ(g_lastFetch.c_str(), "https://b.example");
+    EXPECT_STREQ(TabAddress(), "https://b.example");
+    EXPECT_STREQ(g_tabs.tabs[0].url, "https://b.example");
+    EXPECT_TRUE(g_state.mode == Mode::UrlEdit);
+    EXPECT_STREQ(g_state.url, "github.c");
+    EXPECT_EQ(UrlBar().caret, 8u);
+    EXPECT_FALSE(UrlBar().HasSelection());
+
+    Type("om");
+    EXPECT_STREQ(g_state.url, "github.com");
+    WorkerBegins();
+    WorkerLands("https://b.example/");
+    EXPECT_STREQ(g_state.url, "github.com");
+    EXPECT_STREQ(TabAddress(), "https://b.example/");
+    Key(kKeyEsc);
+    EXPECT_STREQ(g_state.url, "https://b.example/");
+}
+
+// The caret and a selection inside the typed text survive the queued start too.
+void TestQueuedStartKeepsCaretAndSelection()
+{
+    using duetos::drivers::input::kKeyArrowLeft;
+    using duetos::drivers::input::kKeyModShift;
+    ResetBrowser();
+    BeginLoad(kSlowPage);
+    EnterUrlEdit();
+    Type("https://b.example");
+    Key(kKeyEnter);
+    EnterUrlEdit();
+    Type("github.cXom");
+    Key(kKeyArrowLeft);
+    Key(kKeyArrowLeft);
+    Key(kKeyArrowLeft, kKeyModShift); // "X" selected
+    WorkerFailsOrStops();
+
+    EXPECT_TRUE(Tick());
+    EXPECT_EQ(g_fetchStarts, 2u);
+    EXPECT_TRUE(g_state.mode == Mode::UrlEdit);
+    EXPECT_EQ(UrlBar().SelStart(), 8u);
+    EXPECT_EQ(UrlBar().SelEnd(), 9u);
+    Key(duetos::drivers::input::kKeyDelete);
+    EXPECT_STREQ(g_state.url, "github.com");
+}
+
+// The bar focused again but nothing typed: it still has the keyboard when the
+// queued address starts, and shows the address that answered, all selected.
+void TestQueuedStartKeepsAFocusedBar()
+{
+    ResetBrowser();
+    BeginLoad(kSlowPage);
+    EnterUrlEdit();
+    Type("https://b.example");
+    Key(kKeyEnter);
+    EnterUrlEdit(); // Ctrl+L
+    WorkerFailsOrStops();
+
+    EXPECT_TRUE(Tick());
+    EXPECT_TRUE(g_state.mode == Mode::UrlEdit);
+    EXPECT_STREQ(g_state.url, "https://b.example");
+    EXPECT_TRUE(WholeBarSelected());
+    WorkerBegins();
+    WorkerLands("https://b.example/");
+    EXPECT_STREQ(g_state.url, "https://b.example/");
+    EXPECT_TRUE(WholeBarSelected());
+}
+
+// R2-5: BrowserTick starts the waiting address only once the token is free.
+void TestTickStartsTheWaitingAddress()
+{
+    ResetBrowser();
+    BeginLoad(kSlowPage);
+    EnterUrlEdit();
+    Type("example.com");
+    Key(kKeyEnter);
+    EXPECT_FALSE(Tick()); // the first load still owns the token
+    EXPECT_EQ(g_fetchStarts, 1u);
+    WorkerFailsOrStops();
+    EXPECT_TRUE(Tick());
+    EXPECT_EQ(g_fetchStarts, 2u);
+    EXPECT_STREQ(g_lastFetch.c_str(), "https://example.com");
+    EXPECT_TRUE(g_state.mode == Mode::View);
+    EXPECT_STREQ(g_state.url, "https://example.com");
+    EXPECT_FALSE(Tick());
+}
+
+// R2-3: Ctrl+T / '+' while a page loads. The load is stopped, the bar is the
+// new tab's at once, and the tab opens with what was typed when the worker
+// has let go.
+void TestNewTabDuringALoadOpensWhenTheLoadEnds()
+{
+    ResetBrowser();
+    Load(kPageA);
+    BeginLoad(kSlowPage);
+    BrowserNewTab();
+    EXPECT_TRUE(g_state.stop_requested);
+    EXPECT_TRUE(g_state.mode == Mode::UrlEdit);
+    EXPECT_STREQ(g_state.url, "");
+    EXPECT_TRUE(g_state.status[0] != '\0');
+    EXPECT_EQ(g_tabs.count, 1u); // the worker still owns the page state
+
+    Type("github.com");
+    EXPECT_STREQ(g_state.url, "github.com");
+    EXPECT_FALSE(Tick());
+    EXPECT_EQ(g_tabs.count, 1u);
+    WorkerFailsOrStops();
+
+    EXPECT_TRUE(Tick());
+    EXPECT_EQ(g_tabs.count, 2u);
+    EXPECT_EQ(g_tabs.active, 1u);
+    EXPECT_TRUE(g_state.mode == Mode::UrlEdit);
+    EXPECT_STREQ(g_state.url, "github.com");
+    EXPECT_EQ(UrlBar().caret, 10u);
+    EXPECT_FALSE(UrlBar().HasSelection());
+    EXPECT_STREQ(TabAddress(), "");
+    EXPECT_STREQ(g_tabs.tabs[0].url, kSlowPage);
+    EXPECT_EQ(g_fetchStarts, 2u);
+    EXPECT_FALSE(Tick()); // opened once
+
+    Key(kKeyEnter);
+    EXPECT_EQ(g_fetchStarts, 3u);
+    EXPECT_STREQ(g_lastFetch.c_str(), "https://github.com");
+    EXPECT_STREQ(g_tabs.tabs[1].url, "https://github.com");
+    EXPECT_STREQ(g_tabs.tabs[0].url, kSlowPage);
+}
+
+// Enter before the tab could open: the address is the new tab's, not the old one's.
+void TestAddressEnteredForATabThatHasNotOpenedYet()
+{
+    ResetBrowser();
+    BeginLoad(kSlowPage);
+    BrowserNewTab();
+    Type("example.com");
+    Key(kKeyEnter);
+    EXPECT_TRUE(g_state.mode == Mode::View);
+    EXPECT_STREQ(g_state.url, "https://example.com");
+    EXPECT_EQ(g_fetchStarts, 1u);
+    WorkerFailsOrStops();
+
+    EXPECT_TRUE(Tick());
+    EXPECT_EQ(g_tabs.count, 2u);
+    EXPECT_EQ(g_fetchStarts, 2u);
+    EXPECT_STREQ(g_lastFetch.c_str(), "https://example.com");
+    EXPECT_STREQ(g_tabs.tabs[1].url, "https://example.com");
+    EXPECT_STREQ(g_tabs.tabs[0].url, kSlowPage);
+    EXPECT_TRUE(g_state.mode == Mode::View);
+    EXPECT_STREQ(g_state.url, "https://example.com");
+
+    // The worker let go before BrowserTick ran, and Enter came first.
+    ResetBrowser();
+    BeginLoad(kSlowPage);
+    BrowserNewTab();
+    Type("example.com");
+    WorkerFailsOrStops();
+    Key(kKeyEnter);
+    EXPECT_EQ(g_tabs.count, 2u);
+    EXPECT_EQ(g_fetchStarts, 2u);
+    EXPECT_STREQ(g_tabs.tabs[1].url, "https://example.com");
+    EXPECT_STREQ(g_tabs.tabs[0].url, kSlowPage);
+    EXPECT_TRUE(g_state.mode == Mode::View);
+    WorkerBegins();
+    WorkerLands("");
+    EXPECT_FALSE(Tick());
+    EXPECT_EQ(g_tabs.count, 2u);
+}
+
+// Asking twice opens one tab and keeps the text; Esc in that bar takes the
+// request back; an address that was waiting in the old tab is dropped, as Stop
+// drops it; a full tab strip says so instead of stopping the load.
+void TestNewTabRequestEdges()
+{
+    ResetBrowser();
+    BeginLoad(kSlowPage);
+    BrowserNewTab();
+    Type("gi");
+    BrowserNewTab(); // Ctrl+T arrives as a key and as its control byte
+    EXPECT_STREQ(g_state.url, "gi");
+    WorkerFailsOrStops();
+    EXPECT_TRUE(Tick());
+    EXPECT_EQ(g_tabs.count, 2u);
+    EXPECT_STREQ(g_state.url, "gi");
+    EXPECT_FALSE(Tick());
+    EXPECT_EQ(g_tabs.count, 2u);
+
+    ResetBrowser();
+    BeginLoad(kSlowPage);
+    BrowserNewTab();
+    Type("gi");
+    Key(kKeyEsc);
+    EXPECT_TRUE(g_state.mode == Mode::View);
+    EXPECT_STREQ(g_state.url, kSlowPage);
+    WorkerFailsOrStops();
+    EXPECT_FALSE(Tick());
+    EXPECT_EQ(g_tabs.count, 1u);
+
+    ResetBrowser();
+    BeginLoad(kSlowPage);
+    EnterUrlEdit();
+    Type("https://b.example");
+    Key(kKeyEnter); // waits for the slow page
+    BrowserNewTab();
+    EXPECT_STREQ(g_state.url, "");
+    WorkerFailsOrStops();
+    EXPECT_TRUE(Tick());
+    EXPECT_EQ(g_tabs.count, 2u);
+    EXPECT_EQ(g_fetchStarts, 1u);
+    EXPECT_STREQ(g_tabs.tabs[0].url, kSlowPage);
+    EXPECT_STREQ(TabAddress(), "");
+    EXPECT_TRUE(g_state.mode == Mode::UrlEdit);
+
+    ResetBrowser();
+    while (g_tabs.count < kMaxTabs)
+        (void)g_tabs.AddTab("", "New Tab", TabAccent::Native);
+    BeginLoad(kSlowPage);
+    BrowserNewTab();
+    EXPECT_STREQ(g_state.status, "tab limit reached (16)");
+    EXPECT_FALSE(g_state.stop_requested);
+    EXPECT_TRUE(g_state.mode == Mode::View);
+    WorkerFailsOrStops();
+    EXPECT_FALSE(Tick());
+    EXPECT_EQ(g_tabs.count, kMaxTabs);
+}
+
+// With no load in the way a new tab opens at once, blank, the bar focused.
+void TestNewTabOpensAtOnceWhenNothingLoads()
+{
+    ResetBrowser();
+    Load(kPageA);
+    BrowserNewTab();
+    EXPECT_EQ(g_tabs.count, 2u);
+    EXPECT_TRUE(g_state.mode == Mode::UrlEdit);
+    EXPECT_STREQ(g_state.url, "");
+    EXPECT_STREQ(g_tabs.tabs[0].url, kPageA);
+    EXPECT_FALSE(Tick());
+}
+
+// R2-6: no worker could be started. The tab is on the new address already, so
+// the old page must not stay on screen under it: it is a failed load of the
+// new address, which Reload retries.
+void TestWorkerThatCannotStartIsAFailedLoad()
+{
+    ResetBrowser();
+    Load(kPageA);
+    EXPECT_TRUE(g_state.render_ready);
+    g_workerStartOk = false;
+    EnterUrlEdit();
+    Type(kPageB);
+    Key(kKeyEnter);
+    EXPECT_FALSE(g_state.fetch_in_flight);
+    EXPECT_STREQ(TabAddress(), kPageB);
+    EXPECT_STREQ(g_state.url, kPageB);
+    EXPECT_TRUE(g_state.last_fetch_failed);
+    EXPECT_FALSE(g_state.render_ready);
+    EXPECT_TRUE(g_state.render_dl == nullptr);
+    EXPECT_TRUE(g_state.page_ctx == nullptr);
+    EXPECT_TRUE(g_state.page_doc == nullptr);
+    EXPECT_EQ(g_jsContextsDestroyed, 1u);
+    EXPECT_TRUE(g_tabRuntimeSaves > 0u);
+    EXPECT_STREQ(g_state.status, "Fetch failed: could not start worker");
+
+    g_workerStartOk = true;
+    Reload();
+    EXPECT_EQ(g_fetchStarts, 2u);
+    EXPECT_STREQ(g_lastFetch.c_str(), kPageB);
+    EXPECT_FALSE(g_state.history_replay);
+
+    // A reload that could not start does not mark the next navigation as one.
+    ResetBrowser();
+    Load(kPageA);
+    g_workerStartOk = false;
+    Reload();
+    EXPECT_FALSE(g_state.history_replay);
+    EXPECT_TRUE(g_state.last_fetch_failed);
+    g_workerStartOk = true;
+    EnterUrlEdit();
+    Type(kPageB);
+    Key(kKeyEnter);
+    WorkerBegins();
+    WorkerLands("");
+    EXPECT_EQ(g_state.history_count, 2u);
+}
+
 } // namespace
 
 int main()
@@ -601,6 +1012,15 @@ int main()
     TestReloadRetriesAFailedLoad();
     TestCopiesArePageAddressAndUntrusted();
     TestLoggedAddressHasNoPathQueryOrCredentials();
+    TestQueuedStartKeepsWhatIsBeingTyped();
+    TestQueuedStartKeepsCaretAndSelection();
+    TestQueuedStartKeepsAFocusedBar();
+    TestTickStartsTheWaitingAddress();
+    TestNewTabDuringALoadOpensWhenTheLoadEnds();
+    TestAddressEnteredForATabThatHasNotOpenedYet();
+    TestNewTabRequestEdges();
+    TestNewTabOpensAtOnceWhenNothingLoads();
+    TestWorkerThatCannotStartIsAFailedLoad();
     g_pages.Clear();
     return ::duetos_host_test::finish_main("browser_address_bar");
 }

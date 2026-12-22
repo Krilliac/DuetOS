@@ -11411,6 +11411,9 @@ host_kernel_function(browser_address_bar apps/browser.cpp "void ForgetQueuedNavi
 host_kernel_function(browser_address_bar apps/browser.cpp "void NavigateTo" ab_navigate_to)
 host_kernel_function(browser_address_bar apps/browser.cpp "void QueueNavigation" ab_queue_navigation)
 host_kernel_function(browser_address_bar apps/browser.cpp "bool StartQueuedNavigationLocked" ab_start_queued)
+host_kernel_function(browser_address_bar apps/browser.cpp "void BrowserNewTab" ab_new_tab)
+host_kernel_function_optional(browser_address_bar apps/browser.cpp "void ResumeUrlEdit" ab_resume_url_edit)
+host_kernel_function_optional(browser_address_bar apps/browser.cpp "bool OpenPendingNewTabLocked" ab_open_pending_new_tab)
 # Reload and SyncActiveTabFromState have forward declarations, so they are cut by span.
 fuvm_extract_span(browser_address_bar apps/browser.cpp
     "void Reload()\n{"
@@ -11427,6 +11430,18 @@ fuvm_extract_span(browser_address_bar apps/browser.cpp
     "    StrCopyCap(g_state.url, kUrlCap, url);"
     "    StrCopyCap(g_state.fetch_url, kUrlCap, url);"
     ab_start_fetch_span
+)
+# StartFetch: the start of the worker and what happens when there is none.
+fuvm_extract_span(browser_address_bar apps/browser.cpp
+    "    if (!sched::SchedCreate(FetchWorker, g_state.fetch_url, \"browser-fetch\").created)"
+    "        StatusSet(\"Fetch failed: could not start worker\");\n    }"
+    ab_start_fetch_worker_span
+)
+# BrowserTick: what it starts once no navigation owns the fetch token.
+fuvm_extract_span(browser_address_bar apps/browser.cpp
+    "    // An address entered while the previous page was loading: go there now."
+    "        return true;"
+    ab_tick_span
 )
 # DoFetch: the lines that commit the address a response landed on.
 fuvm_extract_span(browser_address_bar apps/browser.cpp

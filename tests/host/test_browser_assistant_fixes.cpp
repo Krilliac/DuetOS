@@ -140,6 +140,11 @@ void TestOmniboxRouting()
         "10-20",      "555-1234",    "x86",        "0x80070005",      "rtx 4090",  "c-130 plane",
         "256 KiB",    "ask reddit",  "-5",         "shell commands",  "1920x1080", "1/2/2026",
         "what is 5g", "@ask reddit", "0xc000007b", "+1-800-555-1234",
+        // A temperature needs a unit and nothing after it: these name places and things.
+        "100 f in california", "72 f in chicago", "20 c in france", "50 f to cancel", "100 c to f major",
+        "100 c to fahrenheit scale", "5 c in f sharp",
+        // Two years, the earlier one first, are a range to look up, spaced or not.
+        "2020 - 2024", "1990 - 2024", "1999 -2001",
     };
     for (const char* s : kSearches)
     {
@@ -153,6 +158,10 @@ void TestOmniboxRouting()
         "12*34",       "(16+8)*4",         "12 - 5",     "1 << 8",  "0xFF + 1",    "100 / 4",
         "0xFF in dec", "256 KiB in bytes", "100 C to F", "= 100/4", "? summarize", "ask duetos shortcuts",
         "ask 12*34",   "@ask list links",
+        // The whole line is a temperature conversion.
+        "72 f in c", "100 C to F?", "100 c to fahrenheit", "-40 f to celsius ",
+        // The later year first is a sum (an age), and so are other four-digit numbers.
+        "2024 - 1990", "2020 - 20", "5000 - 6000", "2020 + 2024",
     };
     for (const char* s : kAssistant)
     {
@@ -162,6 +171,17 @@ void TestOmniboxRouting()
             ++::duetos_host_test::failure_count();
         }
     }
+}
+
+// BA-4: a line that only starts like a temperature gets no made-up conversion.
+void TestTemperatureNeedsWholeLine()
+{
+    const AssistantPageContext ctx{};
+    ExpectHas("place", Ask("100 f in california", ctx).c_str(), "37.8", false);
+    ExpectHas("word", Ask("50 f to cancel", ctx).c_str(), "10 C", false);
+    ExpectHas("unit", Ask("100 f in c", ctx).c_str(), "100 F = 37.8 C", true);
+    ExpectHas("name", Ask("100 c to fahrenheit?", ctx).c_str(), "100 C = 212 F", true);
+    ExpectHas("name", Ask("convert -40 f to celsius", ctx).c_str(), "-40 F = -40 C", true);
 }
 
 // BA-5: a cut page is reported as cut, without naming a cap that is not the fetch cap.
@@ -496,6 +516,7 @@ int main()
 {
     TestRawTextElements();
     TestOmniboxRouting();
+    TestTemperatureNeedsWholeLine();
     TestTruncatedSummary();
     TestErrorDiagnosis();
     TestNewestLineReachable();
