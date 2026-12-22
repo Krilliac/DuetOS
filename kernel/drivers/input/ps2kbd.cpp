@@ -1012,10 +1012,10 @@ KeyEvent ReadKeyRings(bool* empty)
         }
         g_inject_served_last = false;
 
-        const u8 sc = g_scan_again != 0  ? g_scan_again
-                      : empty != nullptr ? TryReadScanCode()
-                                         : Ps2KeyboardRead();
+        u8 sc = g_scan_again;
         g_scan_again = 0;
+        if (sc == 0)
+            sc = empty != nullptr ? TryReadScanCode() : Ps2KeyboardRead();
         if (sc == 0)
         {
             if (empty != nullptr)

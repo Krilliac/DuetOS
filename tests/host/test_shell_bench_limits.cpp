@@ -216,6 +216,7 @@ struct BenchResult
 {
     const char* name;
     u64 ns_per_op;
+    bool stopped = false;
 };
 BenchResult Row(u64 iters)
 {

@@ -1,5 +1,7 @@
 #include "accessibility/speech_synth.h"
 
+#include "util/compiler.h"
+
 /*
  * DuetOS - Speech units to sound (see speech_synth.h, stage 2).
  *
@@ -539,6 +541,22 @@ i32 SoftLimit(i32 x) noexcept
     return x < 0 ? -out : out;
 }
 
+// These three wrap around on purpose.
+DUETOS_NO_SANITIZE_UWRAP constexpr u32 NextNoise(u32 noise)
+{
+    return noise * 1664525u + 1013904223u;
+}
+
+DUETOS_NO_SANITIZE_UWRAP constexpr u32 AdvancePhase(u32 phase, u32 step)
+{
+    return phase + step;
+}
+
+DUETOS_NO_SANITIZE_UWRAP constexpr u64 HashSample(u64 hash, i16 sample)
+{
+    return (hash ^ static_cast<u16>(sample)) * 0x100000001B3ull;
+}
+
 i16 NextSample(SpeechSynth& s) noexcept
 {
     // Source levels follow the frame values over about 2 ms, so a step in a
@@ -547,10 +565,10 @@ i16 NextSample(SpeechSynth& s) noexcept
     s.level_breath += ((s.now.breath << 8) - s.level_breath) >> 5;
     s.level_friction += ((s.now.friction << 8) - s.level_friction) >> 4;
 
-    s.noise = s.noise * 1664525u + 1013904223u;
+    s.noise = NextNoise(s.noise);
     const i32 noise = static_cast<i32>(s.noise >> 17) - 16384; // Q15, +-0.5
 
-    s.phase += s.phase_step;
+    s.phase = AdvancePhase(s.phase, s.phase_step);
     const i32 pulse = GlottalPulse(s.phase);
 
     // The filters run with kExtraBits more bits than the output, so rounding
@@ -667,7 +685,7 @@ bool SpeechSynthSelfTest(SpeechSynth* scratch) noexcept
     {
         for (u32 i = 0u; i < n; ++i)
         {
-            hash = (hash ^ static_cast<u16>(pcm[i])) * 0x100000001B3ull;
+            hash = HashSample(hash, pcm[i]);
         }
     }
     return hash == kSpeechSelfTestHash;

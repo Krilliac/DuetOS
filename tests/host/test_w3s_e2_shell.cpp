@@ -43,6 +43,7 @@
 #include "security/login.h"
 #include "shell/shell.h"
 #include "shell/shell_internal.h"
+#include "shell/shell_interrupt.h"
 #include "shell/shell_secret_line.h"
 #include "sync/spinlock.h"
 

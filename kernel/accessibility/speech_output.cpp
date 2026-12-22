@@ -479,8 +479,9 @@ void SpeechSay(const char* text, bool assertive, bool starts_line)
             // Older polite lines give way to any new one, urgent ones only to
             // another urgent one.
             bool urgent_left = g_urgent_playing && !assertive;
-            for (u32 i = g_queued; i-- != 0u;)
+            for (u32 i = g_queued; i != 0u;)
             {
+                --i;
                 if (assertive || !g_queue[i].assertive)
                 {
                     RemoveAtLocked(i);

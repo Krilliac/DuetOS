@@ -188,6 +188,10 @@ bool Begin(char*, u32, u32*)
     return false;
 }
 void End() {}
+bool Full()
+{
+    return false;
+}
 bool CaptureChar(char)
 {
     return false;

@@ -205,7 +205,7 @@ u32 FormatFixed(i64 v, char* out, u32 cap)
 {
     const bool neg = v < 0;
     // Magnitude as u64: negating INT64_MIN as i64 is undefined.
-    const u64 abs_v = neg ? 0 - static_cast<u64>(v) : static_cast<u64>(v);
+    const u64 abs_v = neg ? ~static_cast<u64>(v) + 1 : static_cast<u64>(v);
     const u64 int_part = abs_v / static_cast<u64>(kScale);
     u64 frac_part = abs_v % static_cast<u64>(kScale);
 
