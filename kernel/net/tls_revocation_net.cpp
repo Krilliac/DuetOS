@@ -30,7 +30,7 @@ namespace duetos::net::tls
 namespace
 {
 
-constexpr u64 kDnsPollTicks = 300;        // 3 s at the 100 Hz kernel tick, for all attempts together
+constexpr u64 kDnsPollTicks = 300; // 3 s at the 100 Hz kernel tick, for all attempts together
 constexpr u32 kDnsMaxAttempts = 3;
 constexpr u64 kRecvTimeoutTicks = 500;    // 5 s per blocking read
 constexpr u64 kFetchDeadlineTicks = 1000; // 10 s for the whole response

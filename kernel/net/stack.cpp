@@ -3110,7 +3110,7 @@ constexpr u32 kDnsSlotsPerOwner = 4;
 // Slots that processes may keep busy together. The rest is always there for the kernel's own lookups (certificate
 // revocation among them), so no number of processes can hold those up.
 constexpr u32 kDnsSlotsForProcesses = kDnsSlots - 2;
-constexpr u32 kDnsWaitersMax = 8; // the last place is the kernel's
+constexpr u32 kDnsWaitersMax = 8;                           // the last place is the kernel's
 constexpr u64 kDnsResendTicks = kDnsTicksPerSecond;         // a repeated request sends a lost packet again after this
 constexpr u64 kDnsQueryLifeTicks = 10 * kDnsTicksPerSecond; // longer than any caller waits
 
