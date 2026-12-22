@@ -5806,6 +5806,16 @@ if(NOT MSVC)
         target_link_libraries(test_w2a_${_w2a} PRIVATE Threads::Threads)
         add_test(NAME w2a_${_w2a} COMMAND test_w2a_${_w2a})
     endforeach()
+
+    # shlwapi path helpers, 64-bit and 32-bit, against the shipping sources.
+    add_executable(test_shlwapi_paths test_shlwapi_paths.c)
+    target_compile_options(
+        test_shlwapi_paths
+        PRIVATE -Wno-conversion -Wno-sign-conversion -Wno-shadow -Wno-pedantic -Wno-incompatible-pointer-types
+                -Wno-unused-function -Wno-unused-variable -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast
+                -Wno-cast-function-type
+    )
+    add_test(NAME shlwapi_paths COMMAND test_shlwapi_paths)
 endif()
 
 # Deep-pass wave 2 lane w2c: capability / credential / namespace gates.
