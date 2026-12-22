@@ -255,7 +255,7 @@ route it to `LoginFeedKey()` instead of the `Shell*` API.**
 
 There are exactly two such sources, and both enforce the gate:
 
-- **PS/2 keyboard reader** (`kernel/core/main.cpp`) — the original
+- **PS/2 keyboard reader** (`kernel/core/boot_tasks.cpp`) — the original
   gate; `if (LoginIsActive()) { … LoginFeedKey(ev.code); continue; }`.
 - **Serial-input pump** (`kernel/core/serial_input.cpp`) — mirrors the
   same gate in `HandleByte`. Before this was added, a host on COM1

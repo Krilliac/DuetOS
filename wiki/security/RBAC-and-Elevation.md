@@ -272,7 +272,7 @@ rather than publishing an immediately expired lease.
 
 The CLI prompt is safe by construction because the keyboard reader
 demultiplexes keystrokes at the input ring level
-(`kernel/core/main.cpp` kbd-reader loop). When `LoginIsActive()`
+(`kernel/core/boot_tasks.cpp` kbd-reader loop). When `LoginIsActive()`
 returns true (because the broker called `LoginStartElevate()`), every
 keystroke routes through `LoginFeedKey` directly. No user-mode process
 sees the password — the path is keyboard driver → input ring → reader
