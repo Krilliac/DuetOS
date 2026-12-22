@@ -135,14 +135,12 @@ landed.)
 - **Class I — Bluetooth upper stack.** L2CAP / RFCOMM / SDP
   parser invariants per class C (Wave 19 L2CAP/RFCOMM/SDP/GATT/A2DP are in
   `kernel/net/bluetooth/`, bounds and standalone-link safety checked; keep
-  enforcing on any extension). The `Linux-CVE-Audit` Class I row still reads
-  *Absent* and is stale.
+  enforcing on any extension).
 - **Class L — IPv6 reassembly.** Every fragment length/offset
   comparison uses `len > end - off` form (never `end - len`).
 - **Class K — FS write paths.** Re-audit when ext4 write / NTFS
   directory parsing / any write-remount path lands. (Ownership-gated ext4/NTFS
-  write paths are now live, so this re-audit trigger has fired; the
-  `Linux-CVE-Audit` Class K row still says "ext4/NTFS RO".)
+  write paths are now live, so this re-audit is due.)
 - **Class V — programmable kernel filters.** Do **not** adopt an
   unprivileged-JIT BPF-equivalent; gate any programmable filter
   behind a capability or a formally-verified interpreter.
