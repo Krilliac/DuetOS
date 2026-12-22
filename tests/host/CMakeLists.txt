@@ -11587,3 +11587,19 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/accessibility/speech_synth.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/accessibility/speech_output.cpp"
 )
+# The narrator's worker task over the real audio backend and USB ring; the test
+# plays the scheduler and the device.
+add_host_test(speech_usb_output)
+target_compile_definitions(test_speech_usb_output PRIVATE DUETOS_HOST_TEST=1 DUETOS_SPEECH_WORKER_HOST_TEST=1)
+target_sources(
+    test_speech_usb_output
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/accessibility/speech_text.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/accessibility/speech_synth.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/accessibility/speech_output.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/audio/hda.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/audio/hda_hdmi.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/audio/hda_pcm.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/usb_audio.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/audio/audio_backend.cpp"
+)

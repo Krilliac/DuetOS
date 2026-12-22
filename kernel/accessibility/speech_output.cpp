@@ -4,7 +4,13 @@
 #include "sync/spinlock.h"
 #include "util/utf8.h"
 
-#if !defined(DUETOS_HOST_TEST)
+// The worker is built for the kernel and for the host test that plays the
+// scheduler and the audio device around it.
+#if !defined(DUETOS_HOST_TEST) || defined(DUETOS_SPEECH_WORKER_HOST_TEST)
+#define DUETOS_SPEECH_WORKER 1
+#endif
+
+#if defined(DUETOS_SPEECH_WORKER)
 #include "drivers/audio/hda_pcm.h"
 #include "log/klog.h"
 #include "sched/sched.h"
@@ -172,10 +178,10 @@ u32 SpeechVolume()
 }
 
 // ---------------------------------------------------------------------------
-// The worker (kernel only).
+// The worker.
 // ---------------------------------------------------------------------------
 
-#if !defined(DUETOS_HOST_TEST)
+#if defined(DUETOS_SPEECH_WORKER)
 
 namespace
 {
@@ -419,7 +425,7 @@ void WakeWorker()
 namespace
 {
 
-// The host tests play the worker themselves with SpeechPull.
+// The other host tests play the worker themselves with SpeechPull.
 void EnsureWorker() {}
 void WakeWorker() {}
 
