@@ -452,7 +452,7 @@ extern "C"
     /* Microsoft Learn "SID Strings"; RIDs as in winnt.h. LA / LG sit on the
      * local machine SID S-1-5-21-1-1-1 that the token code reports.
      * GAP: domain-relative groups (DA, DU, DG, DD, DC, CA, SA, EA, PA, RO, CN,
-     * AP, KA, EK) are refused - there is no domain to take a SID from. */
+     * AP, KA, EK, RS) are refused - there is no domain to take a SID from. */
     static const DuetSddlAlias k_duet_sddl_aliases[] = {
         {{'W', 'D'}, 1, 1, {0u}},                      /* Everyone */
         {{'C', 'O'}, 3, 1, {0u}},                      /* CREATOR OWNER */
@@ -479,7 +479,6 @@ extern "C"
         {{'P', 'O'}, 5, 2, {32u, 550u}},               /* BUILTIN Print Operators */
         {{'B', 'O'}, 5, 2, {32u, 551u}},               /* BUILTIN Backup Operators */
         {{'R', 'E'}, 5, 2, {32u, 552u}},               /* BUILTIN Replicator */
-        {{'R', 'S'}, 5, 2, {32u, 553u}},               /* BUILTIN RAS Servers */
         {{'R', 'U'}, 5, 2, {32u, 554u}},               /* BUILTIN Pre-2000 Compatible Access */
         {{'R', 'D'}, 5, 2, {32u, 555u}},               /* BUILTIN Remote Desktop Users */
         {{'N', 'O'}, 5, 2, {32u, 556u}},               /* BUILTIN Network Configuration Operators */

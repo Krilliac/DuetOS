@@ -1367,7 +1367,8 @@ requested UTF-16LE BOM and zero-high-byte heuristics, sampling at most 64 pairs.
 - `ConvertStringSecurityDescriptorToSecurityDescriptorW` / `A` — REAL.
   Parses SDDL through `userland/libs/common/duet_security_acl.h`. SID
   codes with a fixed SID are accepted (`LA` / `LG` on the local machine
-  SID); domain-group codes are refused, as there is no domain.
+  SID); domain-relative codes (the domain groups, and `RS`) are refused,
+  as there is no domain.
 - `SetEntriesInAclW` — REAL. Builds the merged ACL through the same
   header.
 - `RegNotifyChangeKeyValue` — REAL. Wired to `SYS_REGISTRY`
