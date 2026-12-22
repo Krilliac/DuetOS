@@ -190,8 +190,8 @@ are gone:
 
 - **admin** — on a fresh store `AuthInit` installs a random 16-character
   one-time password (32-symbol alphabet, about 80 bits), seals it into
-  the store, and prints it to COM1 only (never klog, never the
-  framebuffer console grid that the Terminal app later renders):
+  the store, and prints this line to COM1 only (never klog); the
+  login screen also shows the password (below):
 
   ```
   [auth] first-boot admin one-time password: <16 chars>

@@ -277,7 +277,7 @@ DORMANT reason change are allowed; READY to DORMANT is refused
 already been granted and the directory has no un-ready edge.
 
 `serviced`, `execd`, and `displayd` initialize their engines and then declare
-DORMANT (`ingress-unavailable`): `SYS_SERVICE_ENDPOINT_OP` (243) exists, but
+DORMANT (`ingress-unavailable`): `SYS_SERVICE_ENDPOINT_OP` (227) exists, but
 the domain-specific kernel surfaces they require to serve real requests
 (authenticated `LifecycleBroker` snapshot/event ingress for `serviced`,
 sealed `SourceImage`/`LoadPlan` KObject kinds in `duet_kobject_type` for
