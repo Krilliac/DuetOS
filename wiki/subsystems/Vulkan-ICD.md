@@ -201,8 +201,8 @@ rasterizer at submit time:
 
 State is per-command-buffer; a secondary cb invoked via
 `vkCmdExecuteCommands` starts with fresh state in its own pass of the
-replay walker. Only a primary can record `vkCmdExecuteCommands`, so
-replay is one level deep.
+replay walker. Only a primary can record `vkCmdExecuteCommands`,
+and the replay skips one found in a secondary, so replay is one level deep.
 
 **Counters** — `vk_triangles_drawn` ticks per dispatched
 triangle (TriangleList: `vertex_count / 3`; strip/fan:
@@ -384,7 +384,9 @@ units; one unit is about a pixel, a copied word or a shader step).
 - When the budget is used up or the task is being killed, the rest of the
   submit is dropped, the fence is signalled and `vkQueueSubmit` returns
   `VK_ERROR_DEVICE_LOST`. The next submit starts with a full budget.
-- Draw counts are cut to the vertices and indices the bound buffers hold.
+- The fixed-function rasterizer cuts draw counts to the vertices and indices
+  the bound buffers hold. A shader draw runs its full count, because a vertex
+  shader need not read a buffer; only the budget limits it.
 
 ## Capability Gates
 

@@ -919,6 +919,39 @@ void TestSubmitWorkIsBounded()
     EXPECT_TRUE(gfx::VkCmdExecuteCommands(sec, 1u, &sec) == gfx::VkResult::ErrorInitializationFailed);
     gfx::VkFreeCommandBuffers(env.dev, env.pool, 1u, &sec);
 
+    // The replay refuses nesting by itself. A buffer that recorded its list as
+    // a primary and is a secondary by the time it is executed (the two are set
+    // under separate lock holds) does not reach a second level.
+    gfx::VkCommandBuffer leaf = 0;
+    gfx::VkCommandBuffer middle = 0;
+    EXPECT_TRUE(gfx::VkAllocateCommandBuffers2(env.dev, env.pool, gfx::VkCommandBufferLevel::Secondary, 1u, &leaf) ==
+                gfx::VkResult::Success);
+    EXPECT_TRUE(gfx::VkAllocateCommandBuffers(env.dev, env.pool, 1u, &middle) == gfx::VkResult::Success);
+    EXPECT_TRUE(gfx::VkBeginCommandBuffer(leaf) == gfx::VkResult::Success);
+    gfx::VkCmdFillBuffer(leaf, small.buf, 0u, 64u, 0x11111111u);
+    EXPECT_TRUE(gfx::VkEndCommandBuffer(leaf) == gfx::VkResult::Success);
+    EXPECT_TRUE(gfx::VkBeginCommandBuffer(middle) == gfx::VkResult::Success);
+    gfx::VkCmdFillBuffer(middle, small.buf, 0u, 64u, 0x22222222u);
+    EXPECT_TRUE(gfx::VkCmdExecuteCommands(middle, 1u, &leaf) == gfx::VkResult::Success);
+    EXPECT_TRUE(gfx::VkEndCommandBuffer(middle) == gfx::VkResult::Success);
+    auto word_after = [&](gfx::VkCommandBuffer executed) -> u32
+    {
+        small.Upload(zero, sizeof(zero));
+        EXPECT_TRUE(SubmitOne(env, 0,
+                              [&](gfx::VkCommandBuffer cb)
+                              {
+                                  EXPECT_TRUE(gfx::VkCmdExecuteCommands(cb, 1u, &executed) == gfx::VkResult::Success);
+                              }) == gfx::VkResult::Success);
+        u32 v = 0;
+        std::memcpy(&v, small.Bytes(), sizeof(v));
+        return v;
+    };
+    EXPECT_EQ(word_after(leaf), 0x11111111u);
+    gfx::internal::g_cmdbuf_data[gfx::internal::SlotOf(middle, gfx::internal::kCmdBufBase)].is_secondary = true;
+    EXPECT_EQ(word_after(middle), 0x22222222u);
+    gfx::VkFreeCommandBuffers(env.dev, env.pool, 1u, &middle);
+    gfx::VkFreeCommandBuffers(env.dev, env.pool, 1u, &leaf);
+
     small.Destroy(env.dev);
     large.Destroy(env.dev);
     ib.Destroy(env.dev);

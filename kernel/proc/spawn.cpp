@@ -788,7 +788,7 @@ u64 SpawnElfFile(const char* name, const u8* elf_bytes, u64 elf_len, CapSet caps
     {
         arch::SerialLineGuard guard;
         SerialWrite("[ring3] elf spawn name=\"");
-        SerialWrite(name);
+        arch::SerialWriteUntrusted(name);
         SerialWrite("\" pid=");
         SerialWriteHex(proc->pid);
         SerialWrite(" entry=");
@@ -952,7 +952,7 @@ u64 SpawnElfLinux(const char* name, const u8* elf_bytes, u64 elf_len, CapSet cap
     {
         arch::SerialLineGuard guard;
         SerialWrite("[ring3] linux elf spawn name=\"");
-        SerialWrite(name);
+        arch::SerialWriteUntrusted(name);
         SerialWrite("\" pid=");
         SerialWriteHex(proc->pid);
         SerialWrite(" entry=");
@@ -1314,7 +1314,7 @@ u64 SpawnPeCommon(const char* name, const u8* pe_bytes, u64 pe_len, const PeByte
         }
         arch::SerialLineGuard line;
         SerialWrite("[ring3] spawn-trace name=\"");
-        SerialWrite(name);
+        arch::SerialWriteUntrusted(name);
         SerialWrite("\" step=");
         SerialWrite(step);
         SerialWrite("\n");
@@ -1333,7 +1333,7 @@ u64 SpawnPeCommon(const char* name, const u8* pe_bytes, u64 pe_len, const PeByte
         {
             arch::SerialLineGuard guard;
             SerialWrite("[ring3] pe report name=\"");
-            SerialWrite(name);
+            arch::SerialWriteUntrusted(name);
             SerialWrite("\"\n");
         }
         PeReport(pe_bytes, pe_len);
@@ -1352,7 +1352,7 @@ u64 SpawnPeCommon(const char* name, const u8* pe_bytes, u64 pe_len, const PeByte
         {
             arch::SerialLineGuard guard;
             SerialWrite("[ring3] pe reject name=\"");
-            SerialWrite(name);
+            arch::SerialWriteUntrusted(name);
             SerialWrite("\" reason=");
             SerialWrite(PeStatusName(vs));
             SerialWrite("\n");
@@ -1559,7 +1559,7 @@ u64 SpawnPeCommon(const char* name, const u8* pe_bytes, u64 pe_len, const PeByte
         {
             arch::SerialLineGuard line;
             SerialWrite("[ring3] spawn-trace name=\"");
-            SerialWrite(name);
+            arch::SerialWriteUntrusted(name);
             SerialWrite("\" step=dll-attempt label=");
             SerialWrite(entry.name);
             SerialWrite("\n");
@@ -1590,7 +1590,7 @@ u64 SpawnPeCommon(const char* name, const u8* pe_bytes, u64 pe_len, const PeByte
             SerialWrite("[ring3] ");
             SerialWrite(entry.name);
             SerialWrite(" DllLoad failed for \"");
-            SerialWrite(name);
+            arch::SerialWriteUntrusted(name);
             SerialWrite("\" status=");
             SerialWrite(DllLoadStatusName(dll.status));
             SerialWrite(" — this DLL's exports won't be resolvable via-DLL\n");
@@ -1734,7 +1734,7 @@ u64 SpawnPeCommon(const char* name, const u8* pe_bytes, u64 pe_len, const PeByte
                         dyn.image.file, dyn.image.file_len, as, dyn.image.base_va, preloaded_dlls, preloaded_count - 1);
                     arch::SerialLineGuard guard;
                     SerialWrite("[ring3] /lib auto-preload ");
-                    SerialWrite(child->name);
+                    arch::SerialWriteUntrusted(child->name);
                     SerialWrite(" base=");
                     SerialWriteHex(dyn.image.base_va);
                     SerialWrite(" (pre-PeLoad — visible to ResolveImports)\n");
@@ -1743,7 +1743,7 @@ u64 SpawnPeCommon(const char* name, const u8* pe_bytes, u64 pe_len, const PeByte
                 {
                     arch::SerialLineGuard guard;
                     SerialWrite("[ring3] /lib skip ");
-                    SerialWrite(child->name);
+                    arch::SerialWriteUntrusted(child->name);
                     SerialWrite(" DllLoad failed: ");
                     SerialWrite(DllLoadStatusName(dyn.status));
                     SerialWrite("\n");
@@ -2095,7 +2095,7 @@ u64 SpawnPeCommon(const char* name, const u8* pe_bytes, u64 pe_len, const PeByte
             {
                 arch::SerialLineGuard guard;
                 SerialWrite("[ring3] win32 heap init failed for \"");
-                SerialWrite(name);
+                arch::SerialWriteUntrusted(name);
                 SerialWrite("\"\n");
             }
             ProcessRelease(proc);
@@ -2115,7 +2115,7 @@ u64 SpawnPeCommon(const char* name, const u8* pe_bytes, u64 pe_len, const PeByte
             {
                 arch::SerialLineGuard guard;
                 SerialWrite("[ring3] DLL register failed for \"");
-                SerialWrite(name);
+                arch::SerialWriteUntrusted(name);
                 SerialWrite("\" (table full?)\n");
                 break;
             }
@@ -2141,7 +2141,7 @@ u64 SpawnPeCommon(const char* name, const u8* pe_bytes, u64 pe_len, const PeByte
         // `pe spawn name="ring3-..."` to remain a single substring.
         arch::SerialLineGuard guard;
         SerialWrite("[ring3] pe spawn name=\"");
-        SerialWrite(name);
+        arch::SerialWriteUntrusted(name);
         SerialWrite("\" pid=");
         SerialWriteHex(proc->pid);
         SerialWrite(" entry=");
@@ -2282,7 +2282,7 @@ u64 SpawnPeFromFat32(const char* name, u32 origin_volume, const char* origin_pat
     {
         arch::SerialLineGuard guard;
         arch::SerialWrite("[ring3] pe stream-spawn name=\"");
-        arch::SerialWrite(name);
+        arch::SerialWriteUntrusted(name);
         arch::SerialWrite("\" file_bytes=");
         arch::SerialWriteHex(file_bytes);
         arch::SerialWrite("\n");

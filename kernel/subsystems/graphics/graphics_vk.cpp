@@ -2917,8 +2917,8 @@ VkResult VkCmdExecuteCommands(VkCommandBuffer cb, u32 count, const VkCommandBuff
     const u64 caller = CurrentOwnerPid();
     {
         const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
-        // Only a primary executes others: replay is one level deep, and no
-        // buffer can reach itself.
+        // Only a primary executes others. The replay enforces the one level
+        // again (`nested`), since is_secondary can change after this check.
         if (!HandleInRange(cb, kCmdBufBase) || !PoolIsLiveForCaller(g_cmdbuf_pool, SlotOf(cb, kCmdBufBase), caller) ||
             g_cmdbuf_data[SlotOf(cb, kCmdBufBase)].is_secondary)
         {
@@ -3509,7 +3509,8 @@ void ReplayResetQueryPool(const CmdRecord& op, u64 owner_pid)
     sync::SpinLockRelease(g_vk_lock, flags);
 }
 
-void ReplayCommandBufferWithOwner(VkCommandBuffer cb, u64 expected_owner_pid, ReplayWork* work);
+// `nested`: the buffer is run by vkCmdExecuteCommands of another one.
+void ReplayCommandBufferWithOwner(VkCommandBuffer cb, u64 expected_owner_pid, ReplayWork* work, bool nested);
 
 void ReplayExecuteCommands(const CmdRecord& op, u64 owner_pid, ReplayWork* work)
 {
@@ -3534,7 +3535,7 @@ void ReplayExecuteCommands(const CmdRecord& op, u64 owner_pid, ReplayWork* work)
         sync::SpinLockRelease(g_vk_lock, flags);
     }
     (void)sec_ops;
-    ReplayCommandBufferWithOwner(op.secondary_cb, owner_pid, work);
+    ReplayCommandBufferWithOwner(op.secondary_cb, owner_pid, work, /*nested=*/true);
 }
 
 void ReplayUpdateBuffer(const CmdRecord& op, u64 owner_pid)
@@ -3716,7 +3717,7 @@ u64 ReplayOpWork(const CmdRecord& op, const RasterState& st, u64 owner_pid)
     }
 }
 
-void ReplayCommandBufferWithOwner(VkCommandBuffer cb, u64 expected_owner_pid, ReplayWork* work)
+void ReplayCommandBufferWithOwner(VkCommandBuffer cb, u64 expected_owner_pid, ReplayWork* work, bool nested)
 {
     if (!HandleInRange(cb, kCmdBufBase))
         return;
@@ -3867,7 +3868,11 @@ void ReplayCommandBufferWithOwner(VkCommandBuffer cb, u64 expected_owner_pid, Re
             ReplayClearAttachments(op, st, owner_pid);
             break;
         case CmdOp::ExecuteCommands:
-            ReplayExecuteCommands(op, owner_pid, st.work);
+            // One level only, whatever was recorded: the check at record time
+            // and the allocation set and read is_secondary under separate lock
+            // holds, and a cycle here would recurse on the kernel stack.
+            if (!nested)
+                ReplayExecuteCommands(op, owner_pid, st.work);
             break;
         case CmdOp::EndRendering:
         case CmdOp::SetLineWidth:
@@ -3996,7 +4001,7 @@ void ReplayCommandBufferWithOwner(VkCommandBuffer cb, u64 expected_owner_pid, Re
 void ReplayCommandBuffer(VkCommandBuffer cb)
 {
     ReplayWork work{};
-    ReplayCommandBufferWithOwner(cb, CurrentOwnerPid(), &work);
+    ReplayCommandBufferWithOwner(cb, CurrentOwnerPid(), &work, /*nested=*/false);
 }
 
 } // namespace internal
@@ -4064,7 +4069,7 @@ VkResult VkQueueSubmit(VkQueue q, u32 cb_count, const VkCommandBuffer* cbs, VkFe
     // the same so that no waiter is left behind.
     ReplayWork work{};
     for (u32 i = 0; i < cb_count && !work.stopped; ++i)
-        ReplayCommandBufferWithOwner(cbs[i], caller, &work);
+        ReplayCommandBufferWithOwner(cbs[i], caller, &work, /*nested=*/false);
 
     // Unpin all slots and drain any deferred teardowns (including memory or
     // shader objects allocated and freed mid-submit while this submit was

@@ -1007,7 +1007,7 @@ Process* ProcessCreate(const char* name, mm::AddressSpace* as, CapSet caps, cons
         arch::SerialWrite("[proc] create pid=");
         arch::SerialWriteHex(p->pid);
         arch::SerialWrite(" name=\"");
-        arch::SerialWrite(name);
+        arch::SerialWriteUntrusted(name);
         arch::SerialWrite("\" caps=");
         arch::SerialWriteHex(caps.bits);
         arch::SerialWrite("(");
@@ -2776,7 +2776,7 @@ void TeardownProcessRuntimeResources(Process* p, bool observable_exit)
         arch::SerialWrite("[proc] destroy pid=");
         arch::SerialWriteHex(p->pid);
         arch::SerialWrite(" name=\"");
-        arch::SerialWrite(p->name);
+        arch::SerialWriteUntrusted(p->name);
         arch::SerialWrite("\"\n");
     }
 
@@ -4055,7 +4055,7 @@ void RecordFsWrite(Process* p, u64 bytes)
     arch::SerialWrite("[fsguard] pid=");
     arch::SerialWriteHex(p->pid);
     arch::SerialWrite(" name=\"");
-    arch::SerialWrite(p->name != nullptr ? p->name : "<null>");
+    arch::SerialWriteUntrusted(p->name != nullptr ? p->name : "<null>");
     arch::SerialWrite("\" tripped ");
     arch::SerialWrite(kFsWriteWindowLabels[lvl]);
     arch::SerialWrite(" cap (window_bytes=");
