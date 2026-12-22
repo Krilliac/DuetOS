@@ -17,6 +17,7 @@
 
 #include "subsystems/linux/cgroup_linux.h"
 #include "subsystems/linux/fs_modify_notify.h"
+#include "subsystems/linux/linux_file_id.h"
 #include "subsystems/linux/linux_file_mmap.h"
 #include "subsystems/linux/linux_mount_gate.h"
 #include "subsystems/linux/linux_stat_times.h"
@@ -701,6 +702,9 @@ i64 RenameCanonical(core::Process* p, const char* old_canon, const char* new_can
     const fs::fat32::Volume* new_v = ResolveFat32ForMutation(p, new_canon, new_leaf, &new_err);
     if (old_v == nullptr || new_v == nullptr)
     {
+        // A name in a part of the tree the caller does not have is ENOENT first.
+        if ((old_v == nullptr && old_err == kENOENT) || (new_v == nullptr && new_err == kENOENT))
+            return kENOENT;
         // Linux compares the mounts before it asks whether they are writable.
         if (!LinuxPathsOnSameMount(p, old_canon, new_canon))
             return kEXDEV;
@@ -892,26 +896,22 @@ u64 StatU64At(const u8* st, u32 off)
 }
 
 // True when the stat answer `st` is FAT32 volume `vol_idx`'s node at `leaf`
-// (volume-relative, no leading '/'): the identity syscall_file.cpp
-// StatFat32Path writes for it. A volume root reports st_dev vol_idx + 1 and
-// st_ino root_cluster; any other entry st_dev 1 and st_ino its first cluster
-// (FillStatFromEntry). LinuxStatCanonicalPath answers the virtual /dev,
-// /proc, /dev/pts and cgroup paths before any mount lookup, with st_dev 0,
-// 2, 5 / 9 or 10, or the fstat of the fd behind a /proc/self/fd/N-style
-// link; this check is what keeps those paths off the FAT32 quiet rule.
+// (volume-relative, no leading '/'), by the identity stat reports for it
+// (linux_file_id.h). LinuxStatCanonicalPath answers the virtual /dev, /proc,
+// /dev/pts and cgroup paths before any mount lookup, with st_dev 0, 2, 5 / 9
+// or 10, or the fstat of the fd behind a /proc/self/fd/N-style link; this
+// check is what keeps those paths off the FAT32 quiet rule.
 bool StatIsFat32Node(const fs::fat32::Volume* v, u32 vol_idx, const char* leaf, const u8* st)
 {
-    constexpr u64 kStatDevFat32Entry = 1;
     if (v == nullptr || leaf == nullptr)
         return false;
-    const u64 dev = StatU64At(st, 0);
-    const u64 ino = StatU64At(st, 8);
-    if (leaf[0] == '\0' || (leaf[0] == '/' && leaf[1] == '\0'))
-        return dev == static_cast<u64>(vol_idx) + 1 && ino == v->root_cluster;
-    if (dev != kStatDevFat32Entry)
-        return false;
+    const bool is_vol_root = leaf[0] == '\0' || (leaf[0] == '/' && leaf[1] == '\0');
     fs::fat32::DirEntry entry{};
-    return fs::fat32::Fat32LookupPath(v, leaf, &entry) && ino == entry.first_cluster;
+    if (!fs::fat32::Fat32LookupPath(v, is_vol_root ? "/" : leaf, &entry))
+        return false;
+    const LinuxFileId id =
+        is_vol_root ? LinuxFat32RootId(vol_idx, entry.first_cluster) : LinuxFat32FileId(vol_idx, entry);
+    return StatU64At(st, 0) == id.dev && StatU64At(st, 8) == id.ino;
 }
 
 // FAT32 and exFAT have no field for a POSIX owner or permission bits, so
@@ -1696,6 +1696,18 @@ i64 DoTruncate(u64 user_path, u64 length)
     // truncate). It is captured under the same volume-lock hold as the
     // truncate, so it always names the file that was actually truncated.
     fs::fat32::DirEntry before{};
+    // Disk quota: growth is charged first and refunded if the truncate fails.
+    // By volume index: the volume lock is not held here (fs/quota_hooks.h).
+    const fs::quota::QuotaHookResize quota_file(
+        true, {fs::quota::QuotaHookBackend::Fat32, Fat32VolumeIndexOf(v), nullptr},
+        [v, &leaf]
+        {
+            fs::fat32::DirEntry now{};
+            return fs::fat32::Fat32LookupPath(v, leaf, &now) ? static_cast<u64>(now.size_bytes) : 0ull;
+        });
+    fs::quota::QuotaHookReservation growth(quota_file.Target(), 0u, quota_file.Old(), quota_file.GrownTo(length));
+    if (!growth.Ok())
+        return -122; // -EDQUOT
     const auto st = fs::fat32::Fat32TruncateChecked(v, leaf, 0, 0, length, &before, nullptr);
     if (st == fs::fat32::Fat32CheckedStatus::Stale)
     {
@@ -1705,6 +1717,8 @@ i64 DoTruncate(u64 user_path, u64 length)
     }
     if (st != fs::fat32::Fat32CheckedStatus::Ok)
         return kEIO;
+    growth.Keep();
+    quota_file.ShrunkTo(length);
     fs::PageCacheNoteBackingTruncate(fs::BackingIdentityFat32(Fat32VolumeIndexOf(v), before), leaf, length);
     PublishFat32Event(v, leaf, fs::FsWatchMask::kModify);
     LinuxFileTimesNoteWrite(p, canon, LinuxNowFiletime());

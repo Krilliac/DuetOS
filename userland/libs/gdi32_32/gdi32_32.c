@@ -2046,11 +2046,9 @@ static HGDIOBJ s_cur_pen = 0;
 static HGDIOBJ s_cur_brush = 0;
 
 /* Background mix mode for window DCs (memory DCs keep theirs in the
- * kernel). Win32's default is OPAQUE over a white background; this
- * port starts TRANSPARENT because its default text colour is white on
- * the dark client area (see s_text_colour), where an opaque white cell
- * would hide every glyph. A program that calls SetBkMode(OPAQUE) gets
- * Win32 behaviour from then on. */
+ * kernel). A program that calls SetBkMode(OPAQUE) gets opaque cells.
+ * GAP: Win32's default is OPAQUE and window DCs here start TRANSPARENT -
+ * revisit together with per-DC state. */
 #define GDI32_BKMODE_TRANSPARENT 1
 #define GDI32_BKMODE_OPAQUE 2
 static int s_bk_mode = GDI32_BKMODE_TRANSPARENT;
@@ -2463,7 +2461,10 @@ static COLORREF gdi32_resolve_brush_colour(HBRUSH brush)
     const unsigned v = gdi32_handle_u32(brush);
     if (v == DUET_GDI32_STOCK_DC_BRUSH)
         return s_dc_brush_colour;
-    return gdi32_object_colour(brush, GDI32_BRUSH_TAG);
+    unsigned value = 0u;
+    if (Duet32ResolveFillBrush(brush, &value) == DUET32_BRUSH_SYSCOLOR)
+        return (COLORREF)(unsigned)duet_syscall1(127 /* SYS_GDI_GET_SYS_COLOR */, value);
+    return (COLORREF)value;
 }
 
 static int gdi32_is_null_brush(HBRUSH brush)
@@ -3131,10 +3132,13 @@ static void gdi32_fill_polygon(const GDI32_TARGET* tg, const Duet32Point* pts, i
     }
 }
 
+static void gdi32_text_fill(HDC dc, unsigned target, INT l, INT t, INT r, INT b, COLORREF colour);
+
 __declspec(dllexport) INT __stdcall FillRect(HDC dc, const void* lprc, HBRUSH brush)
 {
-    HWND hwnd = gdi32_hwnd_from_hdc(dc);
-    if (!hwnd || !lprc)
+    const int is_mem = gdi32_is_memdc(dc);
+    HWND hwnd = is_mem ? (HWND)0 : gdi32_hwnd_from_hdc(dc);
+    if ((!is_mem && !hwnd) || !lprc)
         return 0;
     const RECT* rc = (const RECT*)lprc;
     INT l = rc->left;
@@ -3142,6 +3146,14 @@ __declspec(dllexport) INT __stdcall FillRect(HDC dc, const void* lprc, HBRUSH br
     INT r = rc->right;
     INT b = rc->bottom;
     gdi32_lp_rect_to_dp(dc, &l, &t, &r, &b);
+    if (is_mem)
+    {
+        /* GAP: a hatch or pattern brush fills a memory DC solid - revisit
+         * when the kernel's memory-DC fill takes a brush tile. */
+        if (!gdi32_is_null_brush(brush))
+            gdi32_text_fill(dc, (unsigned)(unsigned long)dc, l, t, r, b, gdi32_resolve_brush_colour(brush));
+        return 1;
+    }
     GDI32_TARGET tg;
     gdi32_target_init(&tg, dc, hwnd);
     return gdi32_fill_brush(&tg, l, t, r, b, brush) ? 1 : 0;
@@ -3149,8 +3161,9 @@ __declspec(dllexport) INT __stdcall FillRect(HDC dc, const void* lprc, HBRUSH br
 
 __declspec(dllexport) INT __stdcall FrameRect(HDC dc, const void* lprc, HBRUSH brush)
 {
-    HWND hwnd = gdi32_hwnd_from_hdc(dc);
-    if (!hwnd || !lprc)
+    const int is_mem = gdi32_is_memdc(dc);
+    HWND hwnd = is_mem ? (HWND)0 : gdi32_hwnd_from_hdc(dc);
+    if ((!is_mem && !hwnd) || !lprc)
         return 0;
     if (gdi32_is_null_brush(brush) || s_rop2 == GDI32_32_R2_NOP)
         return 1;
@@ -3162,6 +3175,16 @@ __declspec(dllexport) INT __stdcall FrameRect(HDC dc, const void* lprc, HBRUSH b
     gdi32_lp_rect_to_dp(dc, &l, &t, &r, &b);
     if (r <= l || b <= t)
         return 1;
+    if (is_mem)
+    {
+        const COLORREF mc = gdi32_resolve_brush_colour(brush);
+        const unsigned target = (unsigned)(unsigned long)dc;
+        gdi32_text_fill(dc, target, l, t, r, t + 1, mc);
+        gdi32_text_fill(dc, target, l, b - 1, r, b, mc);
+        gdi32_text_fill(dc, target, l, t, l + 1, b, mc);
+        gdi32_text_fill(dc, target, r - 1, t, r, b, mc);
+        return 1;
+    }
     const COLORREF col =
         (COLORREF)gdi32_32_rop2_apply(s_rop2, (unsigned)gdi32_resolve_brush_colour(brush), (unsigned)s_bk_colour);
     GDI32_TARGET tg;
@@ -3706,7 +3729,7 @@ __declspec(dllexport) COLORREF __stdcall GetPixel(HDC dc, int x, int y)
 
 /* Text colour is DC state in Win32, so it lives here rather than in
  * a handle. Same single-DC caveat as the pen / brush. */
-static COLORREF s_text_colour = 0x00FFFFFFu; /* white on the dark client */
+static COLORREF s_text_colour = 0u; /* Win32 default: black */
 
 static unsigned gdi32_strnlen(const char* s, int len)
 {

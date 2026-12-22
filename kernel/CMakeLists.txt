@@ -34,13 +34,13 @@
 # CONFIGURE_DEPENDS reruns the glob when a file appears or disappears, so
 # adding a new source file just needs the file itself; no CMakeLists edit.
 # ----------------------------------------------------------------------------
-# Build-info header. The _duetos_git_* / _duetos_build_date vars are
+# Build-info header. The _duetos_git_* vars are
 # computed (and sanitised to valid C string literals) by the top-level
 # CMakeLists.txt before add_subdirectory(kernel), so they are in scope
 # here. configure_file writes them into a FILE on the kernel include
 # path — they never reach the compiler command line / a shell, so a
 # commit subject with shell metacharacters (`;` etc.) can't break the
-# build. util/build_config.h includes the result.
+# build. Only util/build_info.cpp includes the result.
 configure_file(
     "${CMAKE_SOURCE_DIR}/cmake/duetos_build_info.h.in"
     "${CMAKE_CURRENT_BINARY_DIR}/duetos_build_info.h"
@@ -135,6 +135,8 @@ set_source_files_properties(
 # Debug kernel builds (matching tests/host/CMakeLists.txt). Keeps KASAN, UBSan,
 # -fstack-protector-all, KASSERT, and real OD #7 64 MiB / 16 MiB KDF costs active
 # while cutting single-vCPU TCG boot-selftest time back inside CI smoke budgets.
+# acpi/aml_eval.cpp: at -O0 one operand level takes a 12.5 KiB frame (0.8 KiB
+# optimised), so firmware methods a few calls deep would not fit the stack.
 if(CMAKE_BUILD_TYPE STREQUAL "Debug")
     set_property(SOURCE
         security/argon2id.cpp
@@ -142,6 +144,7 @@ if(CMAKE_BUILD_TYPE STREQUAL "Debug")
         crypto/pbkdf2.cpp
         crypto/hmac.cpp
         crypto/sha256.cpp
+        acpi/aml_eval.cpp
         APPEND PROPERTY COMPILE_OPTIONS -O2
     )
 endif()
@@ -582,6 +585,13 @@ duetos_embed_blob(generated_synfull_elf.h
     SRC     "${CMAKE_SOURCE_DIR}/userland/apps/synfull/synfull.c"
     COMMENT "Compiling + embedding /bin/synfull.elf (Linux-ABI exhaustive exerciser)")
 
+# /bin/synproc.elf - process, signal and memory behaviour checked from ring 3
+# (shared memory, brk, handlers that do not return, thread end, SIGCHLD).
+duetos_embed_blob(generated_synproc_elf.h
+    SCRIPT  "${CMAKE_SOURCE_DIR}/tools/build/build-synproc.sh"
+    SRC     "${CMAKE_SOURCE_DIR}/userland/apps/synproc/synproc.c"
+    COMMENT "Compiling + embedding /bin/synproc.elf (Linux-ABI process probes)")
+
 # PE <-> ELF kernel-pipe interop fixtures (Tier 7 differentiator):
 #   - elf_producer + pe_consumer: Linux ELF64 stdout -> KPipe -> Windows PE64 stdin
 #   - pe_producer + elf_consumer: Windows PE64 stdout -> KPipe -> Linux ELF64 stdin
@@ -739,39 +749,18 @@ list(APPEND DUETOS_KERNEL_SHARED_SOURCES "${DUETOS_BOOTX64_HEADER}")
 # disables a feature with a clear status message rather than
 # breaking the kernel build.
 find_program(MINGW_W64_GCC x86_64-w64-mingw32-gcc)
-set(DUETOS_SMOKE_PE_BUILD_SCRIPT "${CMAKE_SOURCE_DIR}/userland/apps/build-smokes.sh")
-set(DUETOS_SMOKE_PE_BUILD_DIR    "${CMAKE_CURRENT_BINARY_DIR}/smoke-pes")
-set(DUETOS_SMOKE_PE_STAMP        "${DUETOS_SMOKE_PE_BUILD_DIR}/.stamp")
-if(MINGW_W64_GCC)
-    file(GLOB_RECURSE DUETOS_SMOKE_PE_SOURCES CONFIGURE_DEPENDS
-        "${CMAKE_SOURCE_DIR}/userland/apps/*.c")
-    add_custom_command(
-        OUTPUT "${DUETOS_SMOKE_PE_STAMP}"
-        COMMAND "${CMAKE_COMMAND}" -E make_directory "${DUETOS_SMOKE_PE_BUILD_DIR}"
-        COMMAND "${DUETOS_SMOKE_PE_BUILD_SCRIPT}" --out-dir "${DUETOS_SMOKE_PE_BUILD_DIR}"
-        COMMAND "${CMAKE_COMMAND}" -E touch "${DUETOS_SMOKE_PE_STAMP}"
-        DEPENDS "${DUETOS_SMOKE_PE_BUILD_SCRIPT}" ${DUETOS_SMOKE_PE_SOURCES}
-                "${CMAKE_SOURCE_DIR}/userland/apps/smoke_common.h"
-                "${CMAKE_SOURCE_DIR}/userland/apps/wait_smoke/wait_tests.h"
-        COMMENT "Compiling source-built Win32 smoke PE fixtures"
-        VERBATIM)
-else()
-    # No mingw cross-compiler: emit an empty stamp so the embed
-    # step still has a dependency it can satisfy, and let each
-    # `duetos_embed_smoke_pe` call route through embed-blob.py
-    # `--empty` (see below).
-    add_custom_command(
-        OUTPUT "${DUETOS_SMOKE_PE_STAMP}"
-        COMMAND "${CMAKE_COMMAND}" -E make_directory "${DUETOS_SMOKE_PE_BUILD_DIR}"
-        COMMAND "${CMAKE_COMMAND}" -E touch "${DUETOS_SMOKE_PE_STAMP}"
-        COMMENT "Skipping Win32 smoke PE compilation (x86_64-w64-mingw32-gcc not found)"
-        VERBATIM)
+include("${CMAKE_SOURCE_DIR}/cmake/DuetOSSmokePes.cmake")
+duetos_add_smoke_pes(
+    SCRIPT   "${CMAKE_SOURCE_DIR}/userland/apps/build-smokes.sh"
+    OUT_DIR  "${CMAKE_CURRENT_BINARY_DIR}/smoke-pes"
+    COMPILER "${MINGW_W64_GCC}")
+if(NOT MINGW_W64_GCC)
+    # Each `duetos_embed_smoke_pe` call routes through embed-blob.py `--empty` (see below).
     message(STATUS "Win32 smoke PE fixtures disabled (x86_64-w64-mingw32-gcc not found).")
     message(STATUS "  Install with: sudo apt-get install -y gcc-mingw-w64-x86-64")
     message(STATUS "  The kernel will still build; smoke PE blobs are emitted as _len=0 stubs.")
     message(STATUS "  After installing, re-run cmake configure (or rebuild with --fresh) to pick it up.")
 endif()
-add_custom_target(duetos-smoke-pes DEPENDS "${DUETOS_SMOKE_PE_STAMP}")
 
 # pe32_wait.exe - the WaitForMultipleObjects checks of wait_smoke, built as
 # i386 so the PE32 kernel32 path is graded by the same assertions. Built with
@@ -824,7 +813,7 @@ add_custom_target(duetos-sxs-fixture ALL DEPENDS "${DUETOS_SXS_FIXTURE_STAMP}")
 # CMake now embeds the build-tree PE produced by build-smokes.sh.
 # (Stubbed to a zero-length blob when MINGW_W64_GCC is missing — see
 # the smoke-PE gate above.)
-set(DUETOS_MINIBROWSER_SRC    "${DUETOS_SMOKE_PE_BUILD_DIR}/mini_browser/browser.exe")
+duetos_smoke_pe_path(DUETOS_MINIBROWSER_SRC mini_browser)
 set(DUETOS_MINIBROWSER_HEADER "${CMAKE_CURRENT_BINARY_DIR}/generated_minibrowser_pe.h")
 if(MINGW_W64_GCC)
     add_custom_command(
@@ -832,7 +821,7 @@ if(MINGW_W64_GCC)
         COMMAND python3 "${DUETOS_EMBED_BLOB_SCRIPT}"
                 "${DUETOS_MINIBROWSER_SRC}" "${DUETOS_MINIBROWSER_HEADER}"
                 kBinMiniBrowserBytes --namespace "duetos::fs::generated"
-        DEPENDS "${DUETOS_SMOKE_PE_STAMP}" "${DUETOS_EMBED_BLOB_SCRIPT}"
+        DEPENDS "${DUETOS_MINIBROWSER_SRC}" "${DUETOS_EMBED_BLOB_SCRIPT}"
         COMMENT "Embedding mini_browser PE /bin/mini_browser.exe"
         VERBATIM)
 else()
@@ -1225,7 +1214,7 @@ list(APPEND DUETOS_KERNEL_SHARED_SOURCES "${DUETOS_PE32_MISS_HEADER}")
 # without the cross-compiler. The kernel's SpawnPeFile checks
 # `pe_len == 0` and skips, so missing fixtures don't break boot.
 function(duetos_embed_smoke_pe app_name symbol)
-    set(_src "${DUETOS_SMOKE_PE_BUILD_DIR}/${app_name}/${app_name}.exe")
+    duetos_smoke_pe_path(_src ${app_name})
     set(_hdr "${CMAKE_CURRENT_BINARY_DIR}/generated_${app_name}_pe.h")
     if(MINGW_W64_GCC)
         add_custom_command(
@@ -1233,7 +1222,7 @@ function(duetos_embed_smoke_pe app_name symbol)
             COMMAND python3 "${DUETOS_EMBED_BLOB_SCRIPT}"
                     "${_src}" "${_hdr}"
                     "${symbol}" --namespace "duetos::fs::generated"
-            DEPENDS "${DUETOS_SMOKE_PE_STAMP}" "${DUETOS_EMBED_BLOB_SCRIPT}"
+            DEPENDS "${_src}" "${DUETOS_EMBED_BLOB_SCRIPT}"
             COMMENT "Embedding ${app_name} PE"
             VERBATIM)
     else()
@@ -1580,6 +1569,8 @@ duetos_embed_blob(generated_msvcrt_32_dll.h
     EXTRA_DEPS
         ${_msvcrt_32_srcs}
         "${CMAKE_SOURCE_DIR}/userland/libs/msvcrt_32/msvcrt_32.def"
+        "${CMAKE_SOURCE_DIR}/userland/libs/common/crt_strftime.h"
+        "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_strtod.h"
         "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_seh32.h"
         "${CMAKE_SOURCE_DIR}/userland/libs/msvcrt_32/chkstk.S"
     COMMENT "Compiling + embedding msvcrt_32.dll (i386 PE32 companion)")
@@ -1620,15 +1611,19 @@ macro(duetos_embed_32bit_stub_dll name base_va symbol)
         list(APPEND _extra_32_deps ${_user32_core_hdrs}
             "${CMAKE_SOURCE_DIR}/userland/libs/kernel32_32/kernel32_32_paths.h"
             "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_gui_send.h"
+            "${CMAKE_SOURCE_DIR}/userland/libs/common/duet32_gdi_abi.h"
             "${CMAKE_SOURCE_DIR}/userland/libs/common/pe_resources.h")
     elseif("${name}" STREQUAL "gdi32")
         list(APPEND _extra_32_deps
+            "${CMAKE_SOURCE_DIR}/userland/libs/common/duet32_gdi_abi.h"
             "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_gdi32_32_helpers.h"
             "${CMAKE_SOURCE_DIR}/userland/libs/gdi32/gdi_ext_abi.h")
     elseif("${name}" STREQUAL "ucrtbase")
         list(APPEND _extra_32_deps
             "${CMAKE_SOURCE_DIR}/userland/libs/kernel32_32/kernel32_32_paths.h"
             "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_math_ieee754.h"
+            "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_strtod.h"
+            "${CMAKE_SOURCE_DIR}/userland/libs/common/crt_strftime.h"
             "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_checked_mul.h")
     elseif("${name}" STREQUAL "winmm")
         list(APPEND _extra_32_deps
@@ -1637,6 +1632,8 @@ macro(duetos_embed_32bit_stub_dll name base_va symbol)
             "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_waveout.h")
     elseif("${name}" STREQUAL "steam_api")
         list(APPEND _extra_32_deps "${CMAKE_SOURCE_DIR}/userland/libs/steam_api/steam_appid_parse.h")
+    elseif("${name}" STREQUAL "opengl32")
+        list(APPEND _extra_32_deps "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_gl_pixels.h")
     elseif("${name}" STREQUAL "ntdll")
         list(APPEND _extra_32_deps
             "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_handle_bands.h"
@@ -1667,6 +1664,7 @@ macro(duetos_embed_32bit_stub_dll name base_va symbol)
                 "${CMAKE_SOURCE_DIR}" "${_hdr}" "${name}" "${base_va}" "${symbol}"
         DEPENDS ${_srcs} "${_def}" ${_extra_32_deps}
                 "${CMAKE_SOURCE_DIR}/userland/libs/common/duet32_syscall.h"
+                "${CMAKE_SOURCE_DIR}/userland/libs/common/duet32_random.h"
                 "${CMAKE_SOURCE_DIR}/tools/build/build-stub-32-dll.sh"
                 "${DUETOS_EMBED_BLOB_SCRIPT}"
         COMMENT "Compiling + embedding ${name}_32.dll (i386 PE32 stub DLL)"
@@ -1849,6 +1847,7 @@ duetos_embed_blob(generated_ucrtbase_dll.h
     SRC     "${CMAKE_SOURCE_DIR}/userland/libs/ucrtbase/ucrtbase.c"
     EXTRA_DEPS
         "${CMAKE_SOURCE_DIR}/userland/libs/common/crt_strftime.h"
+        "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_strtod.h"
         "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_math_ieee754.h"
         "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_process_exit.h"
         "${CMAKE_SOURCE_DIR}/userland/libs/kernel32/kernel32_wpath.h"
@@ -1886,7 +1885,8 @@ macro(duetos_stub_dll name base_va exports)
         list(APPEND _extra_stub_deps
             "${CMAKE_SOURCE_DIR}/userland/libs/dx_shared.h"
             "${CMAKE_SOURCE_DIR}/userland/libs/dx_raster.h"
-            "${CMAKE_SOURCE_DIR}/userland/libs/dx_dxbc_vm.h")
+            "${CMAKE_SOURCE_DIR}/userland/libs/dx_dxbc_vm.h"
+            "${CMAKE_SOURCE_DIR}/userland/libs/dx_vk.h") # d3d11 only; harmless for the rest
     elseif("${name}" STREQUAL "d3dcompiler")
         list(APPEND _extra_stub_deps
             "${CMAKE_SOURCE_DIR}/userland/libs/dx_shared.h"
@@ -1909,6 +1909,8 @@ macro(duetos_stub_dll name base_va exports)
         file(GLOB _user32_hdrs CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/userland/libs/user32/*.h")
         list(APPEND _extra_stub_deps ${_user32_hdrs}
             "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_gui_send.h")
+    elseif("${name}" STREQUAL "opengl32")
+        list(APPEND _extra_stub_deps "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_gl_pixels.h")
     elseif("${name}" STREQUAL "gdi32")
         list(APPEND _extra_stub_deps
             "${CMAKE_SOURCE_DIR}/userland/libs/gdi32/gdi32_fill.h"
@@ -2245,13 +2247,21 @@ add_custom_command(
     COMMENT "Generating stage-1 kernel-blob stub (always empty — stage 2 swaps in the real one)"
     VERBATIM)
 
-add_executable(duetos-kernel-stage1
-    ${DUETOS_KERNEL_SHARED_SOURCES}
-    util/symbols_stub.cpp
-    "${DUETOS_KERNEL_BLOB_STAGE1_S}"
-)
-target_link_libraries(duetos-kernel-stage1 PRIVATE "${DUETOS_KERNEL_RUST_STATIC_LIB}")
-target_include_directories(duetos-kernel-stage1 PRIVATE
+# ----------------------------------------------------------------------------
+# The shared objects. Both stages link the same objects, so each source is
+# compiled once, in this library.
+#
+# Every include directory, definition and option of the kernel goes on
+# duetos-kernel-config: the library and the two stages (for the files of their
+# own) take their flags from there. A flag set on duetos-kernel or
+# duetos-kernel-stage1 would reach two files only; the check at the end of the
+# option blocks and tools/test/test-kernel-compile-once-contract.py refuse it.
+#
+# On the link line the objects come in the order of the source list (KARL
+# shuffles that list), and the files of a stage come after them.
+# ----------------------------------------------------------------------------
+add_library(duetos-kernel-config INTERFACE)
+target_include_directories(duetos-kernel-config INTERFACE
     "${USBCLASS_INCLUDE_DIR}"
     "${USBHID_INCLUDE_DIR}"
     "${DUETFS_INCLUDE_DIR}"
@@ -2277,21 +2287,41 @@ target_include_directories(duetos-kernel-stage1 PRIVATE
     "${IWLWIFI_FW_RUST_INCLUDE_DIR}"
     "${DMAR_RUST_INCLUDE_DIR}"
     "${IVRS_RUST_INCLUDE_DIR}"
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_BINARY_DIR}
 )
+
+add_library(duetos-kernel-objects OBJECT ${DUETOS_KERNEL_SHARED_SOURCES})
+target_link_libraries(duetos-kernel-objects PRIVATE duetos-kernel-config)
+add_dependencies(duetos-kernel-objects ${DUETOS_KERNEL_RUST_TARGET} duetos-service-package-data)
+
+# The build time is the last object to be made; both stages link the same one.
+include("${CMAKE_SOURCE_DIR}/cmake/DuetOSBuildDate.cmake")
+duetos_add_build_date(duetos-kernel-build-date
+    DEPENDS
+        $<TARGET_OBJECTS:duetos-kernel-objects>
+        "${DUETOS_KERNEL_RUST_STATIC_LIB}"
+        "${DUETOS_KERNEL_LINKER_SCRIPT}"
+        "${DUETOS_KERNEL_BLOB_GEN}"
+        "${CMAKE_SOURCE_DIR}/tools/build/gen-symbols.sh"
+        "${CMAKE_CURRENT_SOURCE_DIR}/util/symbols_stub.cpp"
+)
+target_link_libraries(duetos-kernel-build-date PRIVATE duetos-kernel-config)
+add_dependencies(duetos-kernel-build-date ${DUETOS_KERNEL_RUST_TARGET})
+
+add_executable(duetos-kernel-stage1
+    $<TARGET_OBJECTS:duetos-kernel-objects>
+    $<TARGET_OBJECTS:duetos-kernel-build-date>
+    util/symbols_stub.cpp
+    "${DUETOS_KERNEL_BLOB_STAGE1_S}"
+)
+target_link_libraries(duetos-kernel-stage1 PRIVATE duetos-kernel-config "${DUETOS_KERNEL_RUST_STATIC_LIB}")
 add_dependencies(duetos-kernel-stage1 ${DUETOS_KERNEL_RUST_TARGET})
 add_dependencies(duetos-kernel-stage1 duetos-service-package-data)
 set_target_properties(duetos-kernel-stage1 PROPERTIES
     OUTPUT_NAME "duetos-kernel-stage1.elf"
-    C_STANDARD 17
-    CXX_STANDARD 23
-    CXX_STANDARD_REQUIRED YES
-    CXX_EXTENSIONS NO
     # Stage 1 is internal plumbing — don't install or package it.
     EXCLUDE_FROM_ALL FALSE
-)
-target_include_directories(duetos-kernel-stage1 PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}
-    ${CMAKE_CURRENT_BINARY_DIR}
 )
 duetos_apply_kernel_link_flags(duetos-kernel-stage1)
 
@@ -2356,62 +2386,33 @@ else()
 endif()
 
 # ----------------------------------------------------------------------------
-# Stage 2: final kernel. Same source set as stage 1, but the stub is
+# Stage 2: final kernel. Same objects as stage 1, but the stub is
 # replaced by the generated TU. The generated TU defines the same
 # three extern "C" symbols the resolver looks up, now populated with
 # real data.
 # ----------------------------------------------------------------------------
 add_executable(duetos-kernel
-    ${DUETOS_KERNEL_SHARED_SOURCES}
+    $<TARGET_OBJECTS:duetos-kernel-objects>
+    $<TARGET_OBJECTS:duetos-kernel-build-date>
     "${DUETOS_SYMBOLS_GENERATED}"
     "${DUETOS_KERNEL_BLOB_S}"
 )
-target_link_libraries(duetos-kernel PRIVATE "${DUETOS_KERNEL_RUST_STATIC_LIB}")
-target_include_directories(duetos-kernel PRIVATE
-    "${USBCLASS_INCLUDE_DIR}"
-    "${USBHID_INCLUDE_DIR}"
-    "${DUETFS_INCLUDE_DIR}"
-    "${NETPARSERS_INCLUDE_DIR}"
-    "${MSCSCSI_INCLUDE_DIR}"
-    "${IMGMETA_INCLUDE_DIR}"
-    "${EXECMETA_INCLUDE_DIR}"
-    "${NTFS_INCLUDE_DIR}"
-    "${EXFAT_INCLUDE_DIR}"
-    "${EXT4_INCLUDE_DIR}"
-    "${ACPIRUST_INCLUDE_DIR}"
-    "${SMBIOSRUST_INCLUDE_DIR}"
-    "${PCICAPS_INCLUDE_DIR}"
-    "${MULTIBOOT2RUST_INCLUDE_DIR}"
-    "${WIFI80211_INCLUDE_DIR}"
-    "${HCIRUST_INCLUDE_DIR}"
-    "${TLSRUST_INCLUDE_DIR}"
-    "${VTRUST_INCLUDE_DIR}"
-    "${NVIDIA_GSP_FW_RUST_INCLUDE_DIR}"
-    "${AMD_GFX_FW_RUST_INCLUDE_DIR}"
-    "${BCM43XX_FW_RUST_INCLUDE_DIR}"
-    "${RTL88XX_FW_RUST_INCLUDE_DIR}"
-    "${IWLWIFI_FW_RUST_INCLUDE_DIR}"
-    "${DMAR_RUST_INCLUDE_DIR}"
-    "${IVRS_RUST_INCLUDE_DIR}"
-)
+target_link_libraries(duetos-kernel PRIVATE duetos-kernel-config "${DUETOS_KERNEL_RUST_STATIC_LIB}")
 add_dependencies(duetos-kernel ${DUETOS_KERNEL_RUST_TARGET})
 add_dependencies(duetos-kernel duetos-service-package-data)
 
 # util/build_config.h kLabBuild (top-level DUETOS_LAB_BUILD option). Kernel
 # image targets only: userland DLLs built from this file stay freestanding and
 # do not rebuild when the knob flips.
-foreach(_duetos_lab_tgt IN ITEMS duetos-kernel-stage1 duetos-kernel)
-    target_compile_definitions(${_duetos_lab_tgt} PRIVATE DUETOS_LAB_BUILD=$<BOOL:${DUETOS_LAB_BUILD}>)
-    target_compile_definitions(${_duetos_lab_tgt} PRIVATE DUETOS_IMAGE_EPOCH=${DUETOS_IMAGE_EPOCH}ULL)
-endforeach()
+target_compile_definitions(duetos-kernel-config INTERFACE DUETOS_LAB_BUILD=$<BOOL:${DUETOS_LAB_BUILD}>)
+target_compile_definitions(duetos-kernel-config INTERFACE DUETOS_IMAGE_EPOCH=${DUETOS_IMAGE_EPOCH}ULL)
 
 # Deliberate-panic build flag, consumed by kernel_main and triggered
 # by tools/debug/test-panic.sh. OFF for normal builds — the demo panic
 # halts the kernel on purpose and must not ship in a release preset.
 option(DUETOS_PANIC_DEMO "Insert a deliberate Panic() at end of kernel_main (test-panic.sh)" OFF)
 if(DUETOS_PANIC_DEMO)
-    target_compile_definitions(duetos-kernel          PRIVATE DUETOS_PANIC_DEMO=1)
-    target_compile_definitions(duetos-kernel-stage1   PRIVATE DUETOS_PANIC_DEMO=1)
+    target_compile_definitions(duetos-kernel-config INTERFACE DUETOS_PANIC_DEMO=1)
 endif()
 
 # Turn on Intel VT-d translation at boot (RTADDR + GCMD.TE +
@@ -2435,8 +2436,7 @@ endif()
 # exercise it under QEMU's `-device intel-iommu`.
 option(DUETOS_IOMMU_ENABLE "Enable Intel VT-d translation at boot (RTADDR + GCMD.TE)" ON)
 if(DUETOS_IOMMU_ENABLE)
-    target_compile_definitions(duetos-kernel          PRIVATE DUETOS_IOMMU_ENABLE=1)
-    target_compile_definitions(duetos-kernel-stage1   PRIVATE DUETOS_IOMMU_ENABLE=1)
+    target_compile_definitions(duetos-kernel-config INTERFACE DUETOS_IOMMU_ENABLE=1)
 endif()
 
 # Strict-mode companion to DUETOS_IOMMU_ENABLE: when ON, a failed
@@ -2457,8 +2457,7 @@ endif()
 #   ENABLE=ON,  REQUIRE=ON   : try to enable, PANIC on failure (release)
 option(DUETOS_IOMMU_REQUIRE "Panic at boot if IOMMU enable was requested but failed" OFF)
 if(DUETOS_IOMMU_REQUIRE)
-    target_compile_definitions(duetos-kernel          PRIVATE DUETOS_IOMMU_REQUIRE=1)
-    target_compile_definitions(duetos-kernel-stage1   PRIVATE DUETOS_IOMMU_REQUIRE=1)
+    target_compile_definitions(duetos-kernel-config INTERFACE DUETOS_IOMMU_REQUIRE=1)
 endif()
 
 # Deliberate stack-smash build flag. Enables a small in-kernel_main
@@ -2467,8 +2466,7 @@ endif()
 # canary infrastructure works end-to-end; OFF for normal builds.
 option(DUETOS_CANARY_DEMO "Insert a deliberate stack smash at end of kernel_main (verifies stack-canary panic path)" OFF)
 if(DUETOS_CANARY_DEMO)
-    target_compile_definitions(duetos-kernel          PRIVATE DUETOS_CANARY_DEMO=1)
-    target_compile_definitions(duetos-kernel-stage1   PRIVATE DUETOS_CANARY_DEMO=1)
+    target_compile_definitions(duetos-kernel-config INTERFACE DUETOS_CANARY_DEMO=1)
 endif()
 
 # Red-team attack-simulation flag. Runs the AttackSim suite once
@@ -2480,16 +2478,14 @@ endif()
 # subsequent image load / sensitive-LBA write for the session.
 option(DUETOS_ATTACK_SIM "Run the AttackSim red-team suite at end of kernel_main" OFF)
 if(DUETOS_ATTACK_SIM)
-    target_compile_definitions(duetos-kernel          PRIVATE DUETOS_ATTACK_SIM=1)
-    target_compile_definitions(duetos-kernel-stage1   PRIVATE DUETOS_ATTACK_SIM=1)
+    target_compile_definitions(duetos-kernel-config INTERFACE DUETOS_ATTACK_SIM=1)
 endif()
 
 # Test-only DRSH listener used by the host attack harness. Normal builds keep
 # remote access off until an admin sets a password and runs `drshd start`.
 option(DUETOS_DRSH_AUTOSTART "Start DRSH on port 4322 with the test password (attack harness only)" OFF)
 if(DUETOS_DRSH_AUTOSTART)
-    target_compile_definitions(duetos-kernel          PRIVATE DUETOS_DRSH_AUTOSTART=1)
-    target_compile_definitions(duetos-kernel-stage1   PRIVATE DUETOS_DRSH_AUTOSTART=1)
+    target_compile_definitions(duetos-kernel-config INTERFACE DUETOS_DRSH_AUTOSTART=1)
 endif()
 
 # Test-only Bluetooth H:4 UART controller autostart on COM2 (0x2F8) used by
@@ -2501,8 +2497,7 @@ if(DUETOS_BTUART_COM2_AUTOSTART)
     if(DUETOS_GDB_SERVER OR DUETOS_GDB_DEMO)
         message(FATAL_ERROR "DUETOS_BTUART_COM2_AUTOSTART uses COM2 (0x2F8), which conflicts with DUETOS_GDB_SERVER; configure with -DDUETOS_GDB_SERVER=OFF -DDUETOS_GDB_DEMO=OFF")
     endif()
-    target_compile_definitions(duetos-kernel          PRIVATE DUETOS_BTUART_COM2_AUTOSTART=1)
-    target_compile_definitions(duetos-kernel-stage1   PRIVATE DUETOS_BTUART_COM2_AUTOSTART=1)
+    target_compile_definitions(duetos-kernel-config INTERFACE DUETOS_BTUART_COM2_AUTOSTART=1)
 endif()
 
 
@@ -2513,8 +2508,7 @@ endif()
 # normal builds.
 option(DUETOS_TRAP_DEMO "Execute ud2 at end of kernel_main to take #UD (test-trap.sh)" OFF)
 if(DUETOS_TRAP_DEMO)
-    target_compile_definitions(duetos-kernel          PRIVATE DUETOS_TRAP_DEMO=1)
-    target_compile_definitions(duetos-kernel-stage1   PRIVATE DUETOS_TRAP_DEMO=1)
+    target_compile_definitions(duetos-kernel-config INTERFACE DUETOS_TRAP_DEMO=1)
 endif()
 
 # DUETOS_INJECT_DOMAIN_FAULT - compile the synthetic "selftest.inject"
@@ -2526,8 +2520,7 @@ endif()
 # domain-fault leg configures it ON in its own build dir.
 option(DUETOS_INJECT_DOMAIN_FAULT "Build the selftest.inject extable->domain-dump->restart fixture (smoke=domain-fault)" OFF)
 if(DUETOS_INJECT_DOMAIN_FAULT)
-    target_compile_definitions(duetos-kernel          PRIVATE DUETOS_INJECT_DOMAIN_FAULT=1)
-    target_compile_definitions(duetos-kernel-stage1   PRIVATE DUETOS_INJECT_DOMAIN_FAULT=1)
+    target_compile_definitions(duetos-kernel-config INTERFACE DUETOS_INJECT_DOMAIN_FAULT=1)
 endif()
 
 # DUETOS_GDB_SERVER — wire COM2 to the in-kernel GDB Remote
@@ -2546,8 +2539,7 @@ endif()
 # is worth it. Release builds keep it OFF.
 option(DUETOS_GDB_SERVER "Wire COM2 to the in-kernel GDB server (live debug via tcp::1234)" OFF)
 if(DUETOS_GDB_SERVER)
-    target_compile_definitions(duetos-kernel          PRIVATE DUETOS_GDB_SERVER=1)
-    target_compile_definitions(duetos-kernel-stage1   PRIVATE DUETOS_GDB_SERVER=1)
+    target_compile_definitions(duetos-kernel-config INTERFACE DUETOS_GDB_SERVER=1)
 endif()
 
 # DUETOS_GDB_DEMO — fire `int3` at end of kernel_main so an
@@ -2559,8 +2551,7 @@ endif()
 # plumbing" convenience flag.
 option(DUETOS_GDB_DEMO "Fire int3 at end of kernel_main to wait for GDB attach (testing only)" OFF)
 if(DUETOS_GDB_DEMO)
-    target_compile_definitions(duetos-kernel          PRIVATE DUETOS_GDB_DEMO=1 DUETOS_GDB_SERVER=1)
-    target_compile_definitions(duetos-kernel-stage1   PRIVATE DUETOS_GDB_DEMO=1 DUETOS_GDB_SERVER=1)
+    target_compile_definitions(duetos-kernel-config INTERFACE DUETOS_GDB_DEMO=1 DUETOS_GDB_SERVER=1)
 endif()
 
 
@@ -2571,8 +2562,7 @@ endif()
 # for an install / rescue build that prefers text-first UX.
 option(DUETOS_BOOT_TTY "Boot straight into TTY mode instead of the windowed desktop" OFF)
 if(DUETOS_BOOT_TTY)
-    target_compile_definitions(duetos-kernel          PRIVATE DUETOS_BOOT_TTY=1)
-    target_compile_definitions(duetos-kernel-stage1   PRIVATE DUETOS_BOOT_TTY=1)
+    target_compile_definitions(duetos-kernel-config INTERFACE DUETOS_BOOT_TTY=1)
 endif()
 
 # KARL — bake the build seed into both stage targets so the boot-info
@@ -2581,8 +2571,7 @@ endif()
 # The shuffle decision itself was made at configure time (above);
 # these defines are pure metadata for triage.
 if(DUETOS_KARL)
-    target_compile_definitions(duetos-kernel          PRIVATE DUETOS_KARL=1 DUETOS_KARL_BUILD_SEED=${DUETOS_KARL_BUILD_SEED})
-    target_compile_definitions(duetos-kernel-stage1   PRIVATE DUETOS_KARL=1 DUETOS_KARL_BUILD_SEED=${DUETOS_KARL_BUILD_SEED})
+    target_compile_definitions(duetos-kernel-config INTERFACE DUETOS_KARL=1 DUETOS_KARL_BUILD_SEED=${DUETOS_KARL_BUILD_SEED})
 endif()
 
 # Link-time optimization (build-flavor follow-up). When ON, every
@@ -2608,8 +2597,7 @@ endif()
 # default 1M-step constexpr budget. Bump to 20M; cost is purely
 # compile-time. If the table grows past ~3000 entries, swap the
 # sort for an O(N log N) merge sort instead of bumping further.
-target_compile_options(duetos-kernel        PRIVATE -fconstexpr-steps=20000000)
-target_compile_options(duetos-kernel-stage1 PRIVATE -fconstexpr-steps=20000000)
+target_compile_options(duetos-kernel-config INTERFACE -fconstexpr-steps=20000000)
 
 # Stack-protector — wiki/security/Linux-CVE-Audit.md class CC.
 # `-fstack-protector-strong` emits the canary prologue/epilogue on
@@ -2619,15 +2607,12 @@ target_compile_options(duetos-kernel-stage1 PRIVATE -fconstexpr-steps=20000000)
 # from sampling __stack_chk_guard mid-write. Setting this flag here
 # means the compiler default doesn't matter — what the kernel gets
 # is explicit.
-target_compile_options(duetos-kernel        PRIVATE -fstack-protector-strong)
-target_compile_options(duetos-kernel-stage1 PRIVATE -fstack-protector-strong)
+target_compile_options(duetos-kernel-config INTERFACE -fstack-protector-strong)
 
 if(DUETOS_LTO)
     set(DUETOS_LTO_FLAGS -flto=thin)
-    target_compile_options(duetos-kernel        PRIVATE ${DUETOS_LTO_FLAGS})
-    target_compile_options(duetos-kernel-stage1 PRIVATE ${DUETOS_LTO_FLAGS})
-    target_link_options(duetos-kernel        PRIVATE ${DUETOS_LTO_FLAGS})
-    target_link_options(duetos-kernel-stage1 PRIVATE ${DUETOS_LTO_FLAGS})
+    target_compile_options(duetos-kernel-config INTERFACE ${DUETOS_LTO_FLAGS})
+    target_link_options(duetos-kernel-config INTERFACE ${DUETOS_LTO_FLAGS})
     message(STATUS "DUETOS_LTO=ON — building kernel with -flto=thin")
 endif()
 
@@ -2699,15 +2684,12 @@ if(DUETOS_ENABLE_UBSAN)
             list(APPEND DUETOS_UBSAN_FLAGS -fsanitize-trap=integer)
         endif()
     endif()
-    target_compile_options(duetos-kernel        PRIVATE ${DUETOS_UBSAN_FLAGS})
-    target_compile_options(duetos-kernel-stage1 PRIVATE ${DUETOS_UBSAN_FLAGS})
-    target_compile_definitions(duetos-kernel          PRIVATE DUETOS_UBSAN=1)
-    target_compile_definitions(duetos-kernel-stage1   PRIVATE DUETOS_UBSAN=1)
+    target_compile_options(duetos-kernel-config INTERFACE ${DUETOS_UBSAN_FLAGS})
+    target_compile_definitions(duetos-kernel-config INTERFACE DUETOS_UBSAN=1)
     if(DUETOS_UBSAN_TRAP)
         # kernel/diag/ubsan.cpp skips its deliberate-overflow preset smoke in
         # trap mode (the first UB would be a real #UD, not a logged report).
-        target_compile_definitions(duetos-kernel        PRIVATE DUETOS_UBSAN_TRAP=1)
-        target_compile_definitions(duetos-kernel-stage1 PRIVATE DUETOS_UBSAN_TRAP=1)
+        target_compile_definitions(duetos-kernel-config INTERFACE DUETOS_UBSAN_TRAP=1)
     endif()
 endif()
 
@@ -2737,8 +2719,7 @@ if(DUETOS_ENABLE_CONVERSION_AUDIT)
         -Wno-error=sign-conversion
         -Wno-error=shorten-64-to-32
         -Wno-error=implicit-int-conversion)
-    target_compile_options(duetos-kernel        PRIVATE ${DUETOS_CONV_AUDIT_FLAGS})
-    target_compile_options(duetos-kernel-stage1 PRIVATE ${DUETOS_CONV_AUDIT_FLAGS})
+    target_compile_options(duetos-kernel-config INTERFACE ${DUETOS_CONV_AUDIT_FLAGS})
 endif()
 
 # Debug builds upgrade the toolchain's -fstack-protector-strong to
@@ -2751,22 +2732,32 @@ endif()
 # steady-state kernel shouldn't pay). The guard symbol and the
 # __stack_chk_fail → panic path are unchanged.
 if(CMAKE_BUILD_TYPE STREQUAL "Debug")
-    target_compile_options(duetos-kernel        PRIVATE -fstack-protector-all)
-    target_compile_options(duetos-kernel-stage1 PRIVATE -fstack-protector-all)
+    target_compile_options(duetos-kernel-config INTERFACE -fstack-protector-all)
 endif()
 
 set_target_properties(duetos-kernel PROPERTIES
     OUTPUT_NAME "duetos-kernel.elf"
+)
+set_target_properties(duetos-kernel-objects duetos-kernel-build-date duetos-kernel-stage1 duetos-kernel PROPERTIES
     C_STANDARD 17
     CXX_STANDARD 23
     CXX_STANDARD_REQUIRED YES
     CXX_EXTENSIONS NO
 )
 
-target_include_directories(duetos-kernel PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}
-    ${CMAKE_CURRENT_BINARY_DIR}
-)
+# See duetos-kernel-config: a flag on one target would build a different kernel
+# without an error.
+foreach(_duetos_tgt IN ITEMS duetos-kernel-objects duetos-kernel-build-date duetos-kernel-stage1 duetos-kernel)
+    foreach(_duetos_prop IN ITEMS COMPILE_DEFINITIONS COMPILE_OPTIONS INCLUDE_DIRECTORIES)
+        get_target_property(_duetos_own_flags ${_duetos_tgt} ${_duetos_prop})
+        # A new target starts with the options of its directory.
+        get_property(_duetos_dir_flags DIRECTORY PROPERTY ${_duetos_prop})
+        if(_duetos_own_flags AND NOT "${_duetos_own_flags}" STREQUAL "${_duetos_dir_flags}")
+            message(FATAL_ERROR "${_duetos_prop} of ${_duetos_tgt} is set directly (${_duetos_own_flags}); "
+                "set it on duetos-kernel-config, which every kernel source uses")
+        endif()
+    endforeach()
+endforeach()
 
 duetos_apply_kernel_link_flags(duetos-kernel)
 

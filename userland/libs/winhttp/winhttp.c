@@ -109,7 +109,9 @@ typedef struct
     int secure; /* WINHTTP_FLAG_SECURE: needs TLS, which this DLL lacks */
     int sent;
     int received;
-    int send_ms; /* 0 = no timeout */
+    /* 0 = no timeout. Relaxed atomics: one thread may set them while another
+     * opens a child handle, which copies them. */
+    int send_ms;
     int receive_ms;
     int has_chunked_te;
     DWORD total_body_len;
@@ -223,8 +225,8 @@ static int whttp_alloc_slot(void)
         whttp_zero((unsigned char*)slot + sizeof(slot->kind), sizeof(*slot) - sizeof(slot->kind));
         slot->parent_slot = -1;
         slot->sock = WHTTP_INVALID_SOCK;
-        slot->send_ms = WHTTP_DEFAULT_SEND_MS;
-        slot->receive_ms = WHTTP_DEFAULT_RECEIVE_MS;
+        __atomic_store_n(&slot->send_ms, WHTTP_DEFAULT_SEND_MS, __ATOMIC_RELAXED);
+        __atomic_store_n(&slot->receive_ms, WHTTP_DEFAULT_RECEIVE_MS, __ATOMIC_RELAXED);
         return i;
     }
     return -1;
@@ -258,13 +260,20 @@ static void whttp_close_socket(WinHttpSlot* req)
     }
 }
 
+static void whttp_inherit_timeouts(WinHttpSlot* child, const WinHttpSlot* parent)
+{
+    __atomic_store_n(&child->send_ms, __atomic_load_n(&parent->send_ms, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
+    __atomic_store_n(&child->receive_ms, __atomic_load_n(&parent->receive_ms, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
+}
+
 static void whttp_apply_timeouts(const WinHttpSlot* req)
 {
     if (req->sock == WHTTP_INVALID_SOCK)
         return;
-    winhttp_sock_op(19 /* kSockOpSetOpt */, (long long)req->sock, WHTTP_SOL_SOCKET, WHTTP_SO_SNDTIMEO, req->send_ms, 0);
-    winhttp_sock_op(19 /* kSockOpSetOpt */, (long long)req->sock, WHTTP_SOL_SOCKET, WHTTP_SO_RCVTIMEO, req->receive_ms,
-                    0);
+    winhttp_sock_op(19 /* kSockOpSetOpt */, (long long)req->sock, WHTTP_SOL_SOCKET, WHTTP_SO_SNDTIMEO,
+                    __atomic_load_n(&req->send_ms, __ATOMIC_RELAXED), 0);
+    winhttp_sock_op(19 /* kSockOpSetOpt */, (long long)req->sock, WHTTP_SOL_SOCKET, WHTTP_SO_RCVTIMEO,
+                    __atomic_load_n(&req->receive_ms, __ATOMIC_RELAXED), 0);
 }
 
 /* Map a failed socket call (0 = the peer closed early) to a WinHTTP error. */
@@ -362,8 +371,7 @@ __declspec(dllexport) HANDLE WinHttpConnect(HANDLE h, const wchar_t16* server, u
     g_whttp_pool[s].parent_slot = ps;
     if (ps >= 0)
     {
-        g_whttp_pool[s].send_ms = g_whttp_pool[ps].send_ms;
-        g_whttp_pool[s].receive_ms = g_whttp_pool[ps].receive_ms;
+        whttp_inherit_timeouts(&g_whttp_pool[s], &g_whttp_pool[ps]);
     }
     whttp_w2a(g_whttp_pool[s].host, sizeof(g_whttp_pool[s].host), server);
     g_whttp_pool[s].port = port ? port : 80u;
@@ -394,8 +402,7 @@ __declspec(dllexport) HANDLE WinHttpOpenRequest(HANDLE h, const wchar_t16* verb,
         for (unsigned long i = 0; i < sizeof(req->host); ++i)
             req->host[i] = g_whttp_pool[cs].host[i];
         req->port = g_whttp_pool[cs].port;
-        req->send_ms = g_whttp_pool[cs].send_ms;
-        req->receive_ms = g_whttp_pool[cs].receive_ms;
+        whttp_inherit_timeouts(req, &g_whttp_pool[cs]);
     }
     if (verb && verb[0])
         whttp_w2a(req->verb, sizeof(req->verb), verb);
@@ -887,9 +894,9 @@ __declspec(dllexport) BOOL WinHttpSetOption(HANDLE h, DWORD opt, const void* val
     const int clamped = ms == 0xFFFFFFFFu ? 0 : ms > 0x7FFFFFFFu ? 0x7FFFFFFF : (int)ms;
     WinHttpSlot* slot = &g_whttp_pool[s];
     if (opt == WINHTTP_OPTION_SEND_TIMEOUT)
-        slot->send_ms = clamped;
+        __atomic_store_n(&slot->send_ms, clamped, __ATOMIC_RELAXED);
     else
-        slot->receive_ms = clamped;
+        __atomic_store_n(&slot->receive_ms, clamped, __ATOMIC_RELAXED);
     whttp_apply_timeouts(slot);
     return 1;
 }
@@ -914,8 +921,8 @@ __declspec(dllexport) BOOL WinHttpSetTimeouts(HANDLE h, int resolve, int connect
         return whttp_fail((WinHttpSlot*)0, WHTTP_ERROR_INVALID_PARAMETER);
     // GAP: resolve and connect timeouts are accepted but the kernel uses its own fixed limits (3 s / 10 s) - add a per-socket connect timeout when a caller needs a different one
     WinHttpSlot* slot = &g_whttp_pool[s];
-    slot->send_ms = send > 0 ? send : 0;
-    slot->receive_ms = receive > 0 ? receive : 0;
+    __atomic_store_n(&slot->send_ms, send > 0 ? send : 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&slot->receive_ms, receive > 0 ? receive : 0, __ATOMIC_RELAXED);
     whttp_apply_timeouts(slot);
     return 1;
 }

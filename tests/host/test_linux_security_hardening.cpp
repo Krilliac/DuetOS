@@ -4,7 +4,8 @@
  * Covers pure freestanding security invariants in:
  *   - kernel/subsystems/linux/signal_deliver.h (C1 canonical user-VA validation,
  *     clone/clone3 stack overflow checks, sigreturn RIP/RSP validation,
- *     C2 vmsplice iov bounds & byte cap, H2 per-TID signal frame stack isolation)
+ *     C2 vmsplice iov bounds & byte cap; H2 signal frames are in
+ *     test_linux_signal_frame_from_rsp.cpp)
  *   - kernel/sync/rcu.h (H6 per-CPU SMP quiescent-state grace-period tracking)
  */
 
@@ -121,53 +122,6 @@ void TestC2VmspliceBoundsAndCap()
     EXPECT_EQ(LinuxVmspliceClampChunk(kLinuxVmspliceMaxBytes + 100, 1), 0u);
 }
 
-void TestH2PerTidSignalFrameStackIsolation()
-{
-    constexpr u32 kCap = 8;
-    u64 vas[kCap] = {};
-    u64 tids[kCap] = {};
-    u32 depth = 0;
-
-    // Interleaved pushes from sibling CLONE_THREAD tasks (tid 10 and tid 20).
-    EXPECT_TRUE(LinuxSignalFrameSlotPush(vas, tids, &depth, kCap, 10, 0x1000));
-    EXPECT_TRUE(LinuxSignalFrameSlotPush(vas, tids, &depth, kCap, 20, 0x2000));
-    EXPECT_TRUE(LinuxSignalFrameSlotPush(vas, tids, &depth, kCap, 10, 0x1100));
-    EXPECT_EQ(depth, 3u);
-
-    // Unrelated thread 30 cannot pop or hijack thread 10/20's frames.
-    u64 taken = 0;
-    EXPECT_FALSE(LinuxSignalFrameSlotTake(vas, tids, &depth, 30, &taken));
-    EXPECT_EQ(depth, 3u);
-
-    // Thread 10 pops LIFO (0x1100, then 0x1000) without disturbing thread 20.
-    EXPECT_TRUE(LinuxSignalFrameSlotTake(vas, tids, &depth, 10, &taken));
-    EXPECT_EQ(taken, 0x1100ULL);
-    EXPECT_EQ(depth, 2u);
-
-    EXPECT_TRUE(LinuxSignalFrameSlotTake(vas, tids, &depth, 10, &taken));
-    EXPECT_EQ(taken, 0x1000ULL);
-    EXPECT_EQ(depth, 1u);
-
-    // Thread 10 now has no frames left; it MUST NOT steal thread 20's 0x2000.
-    EXPECT_FALSE(LinuxSignalFrameSlotTake(vas, tids, &depth, 10, &taken));
-    EXPECT_EQ(depth, 1u);
-
-    // Thread 20 pops its own frame cleanly.
-    EXPECT_TRUE(LinuxSignalFrameSlotTake(vas, tids, &depth, 20, &taken));
-    EXPECT_EQ(taken, 0x2000ULL);
-    EXPECT_EQ(depth, 0u);
-
-    // Exhaust capacity -> push fails closed at cap without clobbering existing entries.
-    for (u32 i = 0; i < kCap; ++i)
-    {
-        EXPECT_TRUE(LinuxSignalFrameSlotPush(vas, tids, &depth, kCap, 10, 0x3000 + i * 0x100));
-    }
-    EXPECT_FALSE(LinuxSignalFrameSlotPush(vas, tids, &depth, kCap, 10, 0x9999));
-    EXPECT_EQ(depth, kCap);
-    EXPECT_TRUE(LinuxSignalFrameSlotTake(vas, tids, &depth, 10, &taken));
-    EXPECT_EQ(taken, 0x3000ULL + (kCap - 1) * 0x100ULL);
-}
-
 void TestH6RcuPerCpuGracePeriodTracking()
 {
     // 1. Single-CPU UP (mirrors boot RcuSelfTest before SmpStartAps).
@@ -248,7 +202,6 @@ int main()
     TestC1CanonicalAndSigactionValidation();
     TestC1CloneAndClone3StackValidation();
     TestC2VmspliceBoundsAndCap();
-    TestH2PerTidSignalFrameStackIsolation();
     TestH6RcuPerCpuGracePeriodTracking();
     return duetos_host_test::finish_main("linux_security_hardening");
 }

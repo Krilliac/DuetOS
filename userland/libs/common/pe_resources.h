@@ -684,16 +684,45 @@ DUET_RES_INLINE int duet_res_find_string(const DUET_RES_VIEW* view, unsigned int
  * by the XOR colour rows (bottom-up DIB) and then the 1bpp AND mask
  * rows (also bottom-up, DWORD-aligned).
  *
- * RT_GROUP_CURSOR (12) / RT_CURSOR (1) use the same layout but the
- * GRPCURSORDIRENTRY swaps planes/bitCount for xHotspot/yHotspot, and
- * the RT_CURSOR body prepends a 4-byte hotspot header before the
- * BITMAPINFOHEADER.
+ * RT_GROUP_CURSOR (12) / RT_CURSOR (1) entries are also 14 bytes, but
+ * start with u16 width and u16 height (CURSORDIR), and the RT_CURSOR body
+ * prepends a 4-byte hotspot header before the BITMAPINFOHEADER.
  *
  * Provenance: PE/COFF spec section 6.9, MSDN NEWHEADER / RESDIR /
  * CURSORDIR documentation. Added 2026-07-29. */
 
 #define DUET_RES_GRPICON_HEADER_SIZE 6u
 #define DUET_RES_GRPICON_ENTRY_SIZE 14u
+
+/* A cursor group entry's height is normally the doubled XOR+AND height, so
+ * the real size is read from the RT_CURSOR body it names (4 hotspot bytes,
+ * then BITMAPINFOHEADER). Returns 0 for a missing or too short body. */
+DUET_RES_INLINE int duet_res_cursor_body_size(const DUET_RES_VIEW* view, unsigned int cursor_id, unsigned int* out_w,
+                                              unsigned int* out_h)
+{
+    const DUET_RES_KEY type = duet_res_key_id(DUET_RES_TYPE_CURSOR);
+    const DUET_RES_KEY name = duet_res_key_id(cursor_id);
+    unsigned int rva;
+    unsigned int size;
+    const unsigned char* body;
+    unsigned int w;
+    unsigned int h_raw;
+
+    if (!duet_res_find(view, &type, &name, 0, 0, &rva, &size) || size < 4u + 40u)
+        return 0;
+    body = duet_res_at(view, rva, size);
+    if (body == (const unsigned char*)0 || duet_res_u32(body + 4u) < 40u)
+        return 0;
+    w = duet_res_u32(body + 8u);
+    h_raw = duet_res_u32(body + 12u);
+    if ((h_raw & 0x80000000u) != 0u) /* top-down DIB: negative height */
+        h_raw = 0u - h_raw;
+    if (w == 0u || w > 256u || h_raw < 2u || h_raw > 512u)
+        return 0;
+    *out_w = w;
+    *out_h = h_raw / 2u;
+    return 1;
+}
 
 /* Select the best icon size from an RT_GROUP_ICON resource.
  *
@@ -751,6 +780,11 @@ DUET_RES_INLINE int duet_res_pick_icon_key(const DUET_RES_VIEW* view, unsigned i
         unsigned int bits = duet_res_u16(e + 6u);
         unsigned int eid = duet_res_u16(e + 12u);
         int score;
+        if (type_id == DUET_RES_TYPE_GROUP_CURSOR)
+        {
+            if (!duet_res_cursor_body_size(view, eid, &ew, &eh))
+                continue;
+        }
         if (ew == 0u)
             ew = 256u;
         if (eh == 0u)

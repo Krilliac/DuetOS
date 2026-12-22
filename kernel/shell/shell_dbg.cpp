@@ -326,10 +326,10 @@ void DoBp(u32 argc, char** argv)
     {
         if (argc < 4)
             return;
-        u64 id = 0;
-        if (!ParseU64Str(argv[3], &id))
+        u32 id = 0;
+        if (!ParseU32Str(argv[3], &id))
             return;
-        const auto rv = dc::RemoveBp({static_cast<u32>(id)}, /*requester_pid=*/0);
+        const auto rv = dc::RemoveBp({id}, /*requester_pid=*/0);
         ConsoleWriteln(rv == duetos::debug::BpError::None ? "DBG BP RM: OK" : "DBG BP RM: FAIL");
         return;
     }
@@ -337,10 +337,10 @@ void DoBp(u32 argc, char** argv)
     {
         if (argc < 4)
             return;
-        u64 id = 0;
-        if (!ParseU64Str(argv[3], &id))
+        u32 id = 0;
+        if (!ParseU32Str(argv[3], &id))
             return;
-        const auto rv = dc::ResumeBp({static_cast<u32>(id)});
+        const auto rv = dc::ResumeBp({id});
         ConsoleWriteln(rv == duetos::debug::BpError::None ? "DBG BP RESUME: OK" : "DBG BP RESUME: FAIL");
         return;
     }
@@ -348,10 +348,10 @@ void DoBp(u32 argc, char** argv)
     {
         if (argc < 4)
             return;
-        u64 id = 0;
-        if (!ParseU64Str(argv[3], &id))
+        u32 id = 0;
+        if (!ParseU32Str(argv[3], &id))
             return;
-        const auto rv = dc::StepBp({static_cast<u32>(id)});
+        const auto rv = dc::StepBp({id});
         ConsoleWriteln(rv == duetos::debug::BpError::None ? "DBG BP STEP: OK" : "DBG BP STEP: FAIL");
         return;
     }
@@ -364,14 +364,14 @@ void DoRegs(u32 argc, char** argv)
         ConsoleWriteln("DBG REGS: USAGE: DBG REGS <BP_ID>");
         return;
     }
-    u64 id = 0;
-    if (!ParseU64Str(argv[2], &id))
+    u32 id = 0;
+    if (!ParseU32Str(argv[2], &id))
     {
         ConsoleWriteln("DBG REGS: BAD ID");
         return;
     }
     arch::TrapFrame f{};
-    if (!dc::RegsRead({static_cast<u32>(id)}, &f))
+    if (!dc::RegsRead({id}, &f))
     {
         ConsoleWriteln("DBG REGS: NO PARKED TASK");
         return;
@@ -494,10 +494,10 @@ void DoWatch(u32 argc, char** argv)
     {
         if (argc < 4)
             return;
-        u64 slot = 0;
-        if (!ParseU64Str(argv[3], &slot))
+        u32 slot = 0;
+        if (!ParseU32Str(argv[3], &slot))
             return;
-        ConsoleWriteln(dc::WatchRemove(static_cast<u32>(slot)) ? "DBG WATCH RM: OK" : "DBG WATCH RM: FAIL");
+        ConsoleWriteln(dc::WatchRemove(slot) ? "DBG WATCH RM: OK" : "DBG WATCH RM: FAIL");
         return;
     }
 }

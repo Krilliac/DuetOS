@@ -50,6 +50,52 @@ def mkfs_image():
             pass
 
 
+def owned_image():
+    # A small populated volume with the DuetOS UUID prefix and only the
+    # features the kernel writes (no journal, 32-byte descriptors), so the
+    # operation script of fuzz_ext4 reaches the write paths. Hash seed, UUID
+    # and file times are fixed.
+    mkfs = shutil.which("mke2fs") or "/usr/sbin/mke2fs"
+    if not os.path.exists(mkfs):
+        return None
+    with tempfile.TemporaryDirectory() as tmp:
+        src = os.path.join(tmp, "src")
+        os.makedirs(os.path.join(src, "SUB"))
+        for name, data in (("hello.txt", b"hello\n"), ("blocks.bin", b"duet" * 700), ("SUB/inner", b"x" * 1025)):
+            with open(os.path.join(src, name), "wb") as fh:
+                fh.write(data)
+        with open(os.path.join(src, "sparse.bin"), "wb") as fh:
+            for i in range(6):                         # six extents: a depth-1 tree
+                fh.seek(i * 4096)
+                fh.write(b"%d" % i * 1024)
+        os.symlink("hello.txt", os.path.join(src, "link"))
+        os.symlink("t" * 90, os.path.join(src, "longlink"))
+        for base, dirs, files in os.walk(src, topdown=False):
+            for n in dirs + files:
+                os.utime(os.path.join(base, n), (1000000000, 1000000000), follow_symlinks=False)
+        img = os.path.join(tmp, "img")
+        env = dict(os.environ, E2FSPROGS_FAKE_TIME="1000000000", SOURCE_DATE_EPOCH="1000000000")
+        try:
+            subprocess.run([mkfs, "-q", "-F", "-t", "ext4", "-b", "1024", "-N", "32", "-O",
+                            "none,extent,filetype,sparse_super,dir_index", "-E",
+                            "hash_seed=44554554-0000-4000-8000-000000000001,root_owner=0:0", "-d", src, "-U",
+                            "44554554-4f53-4534-8000-000000000001", img, "96k"],
+                           check=True, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            with open(img, "rb") as fh:
+                return fh.read()
+        except (subprocess.CalledProcessError, OSError):
+            return None
+
+
+# Operation scripts (fuzz_ext4.cpp RunScript).
+SCRIPTS = {
+    "plain": b"",
+    "write": bytes([0, 1]) + b"\x00\x00\x00\x09" + bytes([0, 3]) + b"\x00\x20\x00\x04" + bytes([4, 0, 6]),
+    "create": bytes([1, 0, 0]) + bytes([2, 0, 2]) + bytes([1, 0, 1]) + bytes([4, 0]) + bytes([3, 2]) + b"\x10\0",
+    "poke": bytes([5]) + b"\x10\x02\x01\x05" + bytes([6, 3, 1]) + b"\0\x40",
+}
+
+
 def minimal_superblock():
     # Just enough for the Rust parse_superblock to return ok: magic
     # + non-zero blocks/inodes-per-group + sane log_block_size +
@@ -78,6 +124,11 @@ def main():
     if real is not None:
         with open(os.path.join(out, "mkfs.ext4"), "wb") as fh:
             fh.write(real)
+    owned = owned_image()
+    if owned is not None:
+        for label, script in SCRIPTS.items():
+            with open(os.path.join(out, "owned-%s.ext4" % label), "wb") as fh:
+                fh.write(owned + script)
     print(f"seeded {out}: {len(os.listdir(out))} files "
           f"({'mkfs+min' if real is not None else 'min only — mkfs.ext4 absent'})")
 

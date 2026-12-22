@@ -17,7 +17,7 @@
  *   name    = "myapp"
  *   version = "1.0.0"
  *   source  = "https://example.com/myapp-1.0.0.tar.gz"
- *   source_sha256 = "..."
+ *   source_sha256 = "..."   # required, see BuildOptions
  *
  *   [build]
  *   system    = "cmake"   # cmake | make | script
@@ -27,6 +27,9 @@
  *   [deps]
  *   build   = ["cmake", "clang"]
  *   runtime = ["libz"]
+ *
+ * An unknown key is an error, so a misspelled one cannot be mistaken for a
+ * missing one.
  *
  * `Build()` walks the recipe end-to-end: downloads + verifies
  * source, extracts to a scratch dir, runs the build system, lays
@@ -72,6 +75,15 @@ struct Recipe
 [[nodiscard]] Expected<Recipe> ParseRecipeFromString(std::string_view toml, std::string_view source_label);
 [[nodiscard]] Expected<Recipe> ParseRecipeFromFile(const std::filesystem::path& path);
 
+struct BuildOptions
+{
+    /// `--insecure`: no TLS verification. Does not waive the source hash.
+    bool allow_insecure = false;
+    /// `--allow-unverified-source`: build a recipe without `source_sha256`,
+    /// with a warning on stderr. A hash that is present is always checked.
+    bool allow_unverified_source = false;
+};
+
 class Builder
 {
   public:
@@ -81,7 +93,8 @@ class Builder
     /// installed package name on success. Steps:
     ///   1. Download `recipe.source_url` to
     ///      `/var/cache/duet-pkg/sources/`.
-    ///   2. Verify SHA-256 if `recipe.source_sha256` is set.
+    ///   2. Verify its SHA-256. A recipe without `source_sha256` is
+    ///      refused before the download unless `options` waives it.
     ///   3. Extract to a temp scratch dir.
     ///   4. Run the build system in the scratch dir, with
     ///      `--prefix` / `CMAKE_INSTALL_PREFIX` pointing at a
@@ -95,7 +108,7 @@ class Builder
     /// `[deps].build` block is consulted only to error out when
     /// a required tool is missing from PATH. Auto-install of
     /// build deps lands once a workload depends on it.
-    [[nodiscard]] Expected<std::string> Build(const Recipe& recipe, bool allow_insecure = false);
+    [[nodiscard]] Expected<std::string> Build(const Recipe& recipe, const BuildOptions& options = {});
 
   private:
     install::Installer& m_installer;

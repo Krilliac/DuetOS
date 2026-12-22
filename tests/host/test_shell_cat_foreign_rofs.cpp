@@ -67,7 +67,7 @@ bool Fat32ReadFileStream(const Volume*, const DirEntry*, ReadChunkCb, void*)
 } // namespace fat32
 namespace duetfs
 {
-Device DeviceForMountHandle(u32)
+Device DeviceForMountHandleForGeneration(u32, u32)
 {
     return Device{};
 }

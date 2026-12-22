@@ -311,6 +311,7 @@ bool XhciConfigureInterruptOutEndpointByToken(u64 token, u8, u16, u8)
 
 namespace duetos::drivers::usb::xhci::internal
 {
+void HidKeyboardReleaseAll(HidEndpoint&) {}
 constinit ControllerInfo g_controllers[kMaxControllers] = {};
 constinit u32 g_controller_count = 0;
 constinit bool g_init_done = false;

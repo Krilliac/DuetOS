@@ -36,6 +36,57 @@ codes ARE set-1 scancodes). All paths land identical
 press/release/modifier semantics and honour a runtime layout
 switch regardless of which bus carried the key.
 
+USB (boot report and NKRO), Bluetooth and virtio keyboards deliver through one
+step, `HidKeyboardDeliverEvent`: while a kernel-modal prompt captures the
+keyboard, a newly pressed ASCII key goes to the prompt only
+([`hid_console.h`](../../kernel/drivers/input/hid_console.h)); everything else
+goes to `KeyboardInjectEvent`. Remote sessions and the on-screen keyboard inject
+directly and never answer a prompt. Host test: `test_hid_nkro_prompt`; contract:
+`tools/test/test-guard-prompt-hid-wiring.py`.
+
+## Built-in touchpads (HID over I2C)
+
+Unverified on silicon: no emulator models such a device. Host tests
+`i2c_hid` (register-level fake controller and touchpad) and `i2c_hid_acpi`
+(real AML interpreter over a synthetic namespace) cover it.
+
+| File (`kernel/drivers/`) | Job |
+|---|---|
+| `input/i2c_hid_acpi.cpp` | Finds `PNP0C50` / `ACPI0C50` devices: `_STA`, address and controller from `_CRS`, descriptor register from `_DSM` |
+| `pci/smbus_i2c.cpp` (`DwI2cMaster`) | Polled DesignWare I2C master with an address allow-list ([Hardware Safety](../security/Hardware-Safety.md)) |
+| `input/i2c_hid.cpp` | Descriptor, power on, reset, report descriptor, finger-report mode, input reports |
+| `input/touchpad_pointer.cpp` | Gesture actions and the pad's button to mouse packets; not tied to a bus |
+| `input/i2c_hid_task.cpp` | The `i2c-touchpad` task: opens the controller, polls every 10 ms in use and every 40 ms when idle, parks for suspend. The loop itself is `I2cHidTouchpad::Run` |
+
+One finger moves the pointer, a tap is a left click and a two-finger tap a
+right click, two fingers scroll. Pressing the pad holds the left button, or
+the right one with two fingers down.
+
+- `i2ctouchpad=off` on the boot command line (or `hw-safe=1`) turns it off.
+- A machine whose ACPI tables name no such device logs one line. No I2C
+  transfer is made there and no controller register is written; the boot probe
+  (`SmbusI2cProbe`) only reads.
+- A touchpad whose report has fewer finger slots than there are fingers on the
+  pad sends one frame as several reports with the same scan time (hybrid
+  reporting). `PtpFrameAssembler` (`input/touchpad_hid.h`) puts them together;
+  gestures see complete frames only, and a frame that lost a report is dropped.
+- While the pad is in use (until one second after the last report) a pass reads
+  every pending report, up to 10, and waits for the bus with the CPU held:
+  sleeping a tick per report would fall behind a pad that sends 125 frames a
+  second. Cost for a 40-byte report at 400 kHz (0.92 ms per read), scaled from
+  the host test, whose fake moves a byte in 20 us, and not measured on
+  hardware: about 20 % of one CPU with one finger, 31 % with two and 60 % with
+  five fingers on a pad with a single finger slot; a slower bus costs more. An
+  untouched pad costs next to nothing.
+- GAP: from about 1 ms per read a pass crosses a tick and at most about 500
+  reports a second get through. Five fingers on a pad with a single finger slot
+  send 625, so they lag there; one to four fingers keep up.
+- Controllers: Intel and AMD PCI functions, and the memory-mapped `AMDI0010`,
+  `AMD0010`, `INT33C2/3`, `INT3432/3`.
+- Not done: the device's GPIO interrupt, three-finger and pinch gestures, a
+  fallback to plain mouse reports, and laptops whose firmware needs `_INI` or
+  `_OSI` first ([ACPI](../kernel/ACPI.md#known-limits--gaps)).
+
 ## PS/2 Keyboard v0
 
 `kernel/drivers/input/ps2kbd.{h,cpp}` and `ps2mouse.{h,cpp}`.
@@ -109,7 +160,13 @@ NKRO, Bluetooth, virtio-input) remembers it in a `HeldKeys` table
 (`held_keys.h`). A PS/2 or virtio key that repeats as another character
 releases the first one before it presses the next.
 
-Host tests: `test_keyboard_altgr_layouts`, `test_xhci_keyboard_ep0`.
+A keyboard that is unplugged, or whose controller is reset, with keys down
+cannot report their release. Its driver sends it, once per key: USB in the
+device teardown (`HidKeyboardReleaseAll`, after the last report was taken),
+virtio-input after its worker has stopped, Bluetooth when the link drops.
+
+Host tests: `test_keyboard_altgr_layouts`, `test_xhci_keyboard_ep0`,
+`test_virtio_input_unplug`.
 
 ### Caps Lock and keyboard lights
 

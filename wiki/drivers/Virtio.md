@@ -416,7 +416,8 @@ PCI class 18 (Input).
   evdev shape.
 - **Keyboard decode & statusq LED delivery**: `EV_KEY` keyboard codes
   translate to the shared kernel `KeyEvent` via the active PS/2 keymap
-  and feed `KeyboardInjectEvent`. Lock keys (`KEY_CAPSLOCK=58`,
+  and go through `HidKeyboardDeliverEvent` (an open kernel prompt first, then
+  the input queue). Lock keys (`KEY_CAPSLOCK=58`,
   `KEY_NUMLOCK=69`, `KEY_SCROLLLOCK=70`) toggle on initial press edge
   (`value == 1`) and publish `EV_LED` (`LED_NUML`, `LED_CAPSL`,
   `LED_SCROLLL`) + `EV_SYN` records over `statusq` via

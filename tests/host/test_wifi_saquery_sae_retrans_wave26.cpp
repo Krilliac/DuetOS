@@ -84,6 +84,10 @@ void RandomFillBytes(void* buf, u64 len)
             p[i] = static_cast<u8>((r >> (b * 8u)) & 0xFFu);
     }
 }
+bool RandomIsSeeded()
+{
+    return true;
+}
 
 } // namespace duetos::core
 

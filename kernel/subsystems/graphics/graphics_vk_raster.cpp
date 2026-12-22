@@ -675,17 +675,12 @@ bool FetchIndex(const IndexSource& src, u64 index_pos, u32& out)
 
 // `count` elements from `first`, cut to the `available` ones a buffer holds: a
 // primitive that needs a missing element is not drawn, so the rest is no work.
+// The count is the program's number; without the cut a draw of 0xFFFFFFFF
+// vertices would step through all of them.
 u32 ClampDrawCount(u32 first, u32 count, u64 available)
 {
     const u64 rest = (available > first) ? available - first : 0u;
     return (count < rest) ? count : static_cast<u32>(rest);
-}
-
-u32 TriangleCount(u32 topology, u32 element_count)
-{
-    if (element_count < 3u)
-        return 0;
-    return (topology == kTopologyTriangleList) ? element_count / 3u : element_count - 2u;
 }
 
 // Resolve the bound render-target image into a RasterTarget.
@@ -744,6 +739,12 @@ bool ResolveVertexBuffer(const RasterState& st, const u8*& base_out, u64& size_o
 
 void RasterizeDuetDraw(const RasterState& st, u32 first_vertex, u32 vertex_count)
 {
+    const u8* vb_base = nullptr;
+    u64 vb_size = 0;
+    const bool have_vb = ResolveVertexBuffer(st, vb_base, vb_size);
+    if (have_vb)
+        vertex_count =
+            ClampDrawCount(first_vertex, vertex_count, vb_size / ((st.vertex_format == 1) ? kStrideV1 : kStrideV0));
     if (vertex_count == 0)
         return;
 
@@ -790,9 +791,7 @@ void RasterizeDuetDraw(const RasterState& st, u32 first_vertex, u32 vertex_count
     RasterTarget tgt{};
     if (!ResolveRenderTarget(st, tgt))
         return;
-    const u8* vb_base = nullptr;
-    u64 vb_size = 0;
-    if (!ResolveVertexBuffer(st, vb_base, vb_size))
+    if (!have_vb)
         return;
     if (tgt.scanout)
     {
@@ -802,9 +801,6 @@ void RasterizeDuetDraw(const RasterState& st, u32 first_vertex, u32 vertex_count
         if (!di.available)
             return;
     }
-
-    vertex_count =
-        ClampDrawCount(first_vertex, vertex_count, vb_size / ((st.vertex_format == 1) ? kStrideV1 : kStrideV0));
 
     auto fetch = [&](u32 logical_vertex_index, VertexV0& out)
     { return FetchVertex(vb_base, vb_size, logical_vertex_index, st.vertex_format, out); };
@@ -852,7 +848,6 @@ void RasterizeDuetDraw(const RasterState& st, u32 first_vertex, u32 vertex_count
         return;
     }
 
-    tri_count = TriangleCount(st.topology, vertex_count);
     for (u32 t = 0; t < tri_count; ++t)
     {
         if (!ReplayWorkCharge(st.work, kReplayPrimitiveWork))
@@ -903,6 +898,11 @@ void RasterizeDuetDraw(const RasterState& st, u32 first_vertex, u32 vertex_count
 
 void RasterizeDuetDrawIndexed(const RasterState& st, u32 first_index, u32 index_count, i32 vertex_offset)
 {
+    IndexSource indices{};
+    const bool have_indices = ResolveIndexBuffer(st, indices);
+    // Without readable indices the draw only counts its triangles and ends below.
+    if (have_indices)
+        index_count = ClampDrawCount(first_index, index_count, indices.count);
     if (index_count == 0)
         return;
 
@@ -952,10 +952,8 @@ void RasterizeDuetDrawIndexed(const RasterState& st, u32 first_index, u32 index_
             return;
     }
 
-    IndexSource indices{};
-    if (!ResolveIndexBuffer(st, indices))
+    if (!have_indices)
         return;
-    index_count = ClampDrawCount(first_index, index_count, indices.count);
 
     auto fetch_vert_at_index = [&](u32 index_pos, VertexV0& out)
     {
@@ -1009,7 +1007,6 @@ void RasterizeDuetDrawIndexed(const RasterState& st, u32 first_index, u32 index_
         return;
     }
 
-    tri_count = TriangleCount(st.topology, index_count);
     for (u32 t = 0; t < tri_count; ++t)
     {
         if (!ReplayWorkCharge(st.work, kReplayPrimitiveWork))

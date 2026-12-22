@@ -29,12 +29,15 @@
 #include "drivers/usb/xhci.h"
 #include "drivers/usb/xhci_internal.h"
 
+using duetos::u16;
 using duetos::u32;
 using duetos::u8;
 using duetos::drivers::usb::xhci::HidIfaceKind;
 using duetos::drivers::usb::xhci::kMaxHidInterfacesPerPort;
 using duetos::drivers::usb::xhci::PortRecord;
 using duetos::drivers::usb::xhci::internal::ParseConfigForHidBoot;
+using duetos::drivers::usb::xhci::internal::ParseConfigForHubInterruptIn;
+using duetos::drivers::usb::xhci::internal::ParseConfigForMscBulk;
 
 // Host stubs for the two kernel symbols xhci_descparse.cpp reaches
 // for. Both live only on the mismatch leg of the driver's own
@@ -303,6 +306,59 @@ void interfaces_past_cap_are_counted_not_overrun()
     }
 }
 
+// Endpoint number 0 is the default control endpoint: an interrupt or bulk
+// endpoint descriptor that names it (address 0x80) is unusable.
+void in_endpoint_number_zero_is_refused()
+{
+    // clang-format off
+    constexpr u8 kKeyboard[] = {
+        0x09, kConfig, 0x22, 0x00, 0x01, 0x01, 0x00, 0xA0, 0x32,
+        0x09, kInterface, 0x00, 0x00, 0x01, kClassHid, kSubclassBoot, kProtoKeyboard, 0x00,
+        0x09, kHid, 0x11, 0x01, 0x00, 0x01, kReport, 0x41, 0x00,
+        0x07, kEndpoint, 0x80, kInterruptEp, 0x08, 0x00, 0x0A,
+    };
+    // The same keyboard with a usable endpoint behind the bad one.
+    constexpr u8 kKeyboardSecondEndpoint[] = {
+        0x09, kConfig, 0x29, 0x00, 0x01, 0x01, 0x00, 0xA0, 0x32,
+        0x09, kInterface, 0x00, 0x00, 0x02, kClassHid, kSubclassBoot, kProtoKeyboard, 0x00,
+        0x09, kHid, 0x11, 0x01, 0x00, 0x01, kReport, 0x41, 0x00,
+        0x07, kEndpoint, 0x80, kInterruptEp, 0x08, 0x00, 0x0A,
+        0x07, kEndpoint, 0x82, kInterruptEp, 0x08, 0x00, 0x0A,
+    };
+    constexpr u8 kHub[] = {
+        0x09, kConfig, 0x19, 0x00, 0x01, 0x01, 0x00, 0xE0, 0x00,
+        0x09, kInterface, 0x00, 0x00, 0x01, 0x09, 0x00, 0x00, 0x00,
+        0x07, kEndpoint, 0x80, kInterruptEp, 0x01, 0x00, 0x0C,
+    };
+    constexpr u8 kDisk[] = {
+        0x09, kConfig, 0x20, 0x00, 0x01, 0x01, 0x00, 0x80, 0x32,
+        0x09, kInterface, 0x00, 0x00, 0x02, 0x08, 0x06, 0x50, 0x00,
+        0x07, kEndpoint, 0x80, 0x02, 0x00, 0x02, 0x00,
+        0x07, kEndpoint, 0x02, 0x02, 0x00, 0x02, 0x00,
+    };
+    // clang-format on
+    PortRecord keyboard{};
+    EXPECT_FALSE(ParseConfigForHidBoot(kKeyboard, sizeof(kKeyboard), keyboard));
+    EXPECT_EQ(u32(keyboard.hid_iface_count), 0u);
+
+    PortRecord second{};
+    EXPECT_TRUE(ParseConfigForHidBoot(kKeyboardSecondEndpoint, sizeof(kKeyboardSecondEndpoint), second));
+    EXPECT_EQ(u32(second.hid_ifaces[0].ep_addr), 0x82u);
+
+    u8 config = 0;
+    u8 hub_ep = 0xFF;
+    u16 hub_mps = 0xFF;
+    u8 hub_interval = 0xFF;
+    (void)ParseConfigForHubInterruptIn(kHub, sizeof(kHub), &config, &hub_ep, &hub_mps, &hub_interval);
+    EXPECT_EQ(u32(config), 1u);
+    EXPECT_EQ(u32(hub_ep), 0u);
+    EXPECT_EQ(u32(hub_mps), 0u);
+
+    PortRecord disk{};
+    EXPECT_FALSE(ParseConfigForMscBulk(kDisk, sizeof(kDisk), disk));
+    EXPECT_FALSE(disk.msc_present);
+}
+
 void parse_rejects_truncated_and_null_input()
 {
     PortRecord port{};
@@ -324,6 +380,7 @@ int main()
     alternate_setting_does_not_shadow_alt_zero();
     duplicate_interface_number_is_claimed_once();
     interfaces_past_cap_are_counted_not_overrun();
+    in_endpoint_number_zero_is_refused();
     parse_rejects_truncated_and_null_input();
     // Run the driver's own boot self-test against its in-kernel
     // fixtures too. Its mismatch leg calls PanicWithValue, which the

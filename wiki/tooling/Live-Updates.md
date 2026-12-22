@@ -126,11 +126,11 @@ Prints the build identity of the running kernel:
               built       : 2026-05-13T18:37:25Z
 ```
 
-All five fields are baked in at CMake configure time via
-`DUETOS_GIT_HASH`, `DUETOS_GIT_BRANCH`, `DUETOS_GIT_SUBJECT`,
-`DUETOS_GIT_AUTHOR_DATE` and `DUETOS_BUILD_DATE` (see top-level
-[`CMakeLists.txt`](../../CMakeLists.txt)). A trailing `+` on the
-hash means the working tree had uncommitted edits when CMake ran.
+The four git fields are taken when CMake configures (top-level
+[`CMakeLists.txt`](../../CMakeLists.txt)); a trailing `+` on the hash
+means the working tree had uncommitted edits then. `built` is taken
+right before the kernel is linked, see
+[Build System](Build-System.md#what-a-build-compiles).
 
 The same `hash=… branch=…` one-liner is printed as a header at the
 top of `live-update kernel-auto-patch` and `live-update

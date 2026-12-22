@@ -64,53 +64,108 @@
  * (Matches Microsoft d3d11TokenizedProgramFormat.hpp)              *
  * ---------------------------------------------------------------- */
 
-#define DXBC_OP_ADD 0x00u
-#define DXBC_OP_AND 0x01u
-#define DXBC_OP_BREAK 0x02u
-#define DXBC_OP_BREAKC 0x03u
-#define DXBC_OP_CONTINUE 0x06u
-#define DXBC_OP_CONTINUEC 0x07u
-#define DXBC_OP_DISCARD 0x0Cu
-#define DXBC_OP_DIV 0x0Eu
-#define DXBC_OP_DP2 0x0Fu
-#define DXBC_OP_DP3 0x10u
-#define DXBC_OP_DP4 0x11u
-#define DXBC_OP_ELSE 0x12u
-#define DXBC_OP_ENDIF 0x15u
-#define DXBC_OP_ENDLOOP 0x16u
-#define DXBC_OP_EQ 0x18u
-#define DXBC_OP_EXP 0x19u
-#define DXBC_OP_FRC 0x1Au
-#define DXBC_OP_FTOI 0x1Bu
-#define DXBC_OP_FTOU 0x1Cu
-#define DXBC_OP_GE 0x1Du
-#define DXBC_OP_IF 0x1Fu
-#define DXBC_OP_ITOF 0x2Bu
-#define DXBC_OP_LOG 0x2Fu
-#define DXBC_OP_LOOP 0x30u
-#define DXBC_OP_LT 0x31u
-#define DXBC_OP_MAD 0x32u
-#define DXBC_OP_MIN 0x33u
-#define DXBC_OP_MAX 0x34u
-#define DXBC_OP_MOV 0x36u
-#define DXBC_OP_MOVC 0x37u
-#define DXBC_OP_MUL 0x38u
-#define DXBC_OP_NE 0x39u
-#define DXBC_OP_NOP 0x3Au
-#define DXBC_OP_RET 0x3Eu
-#define DXBC_OP_ROUND_NE 0x40u
-#define DXBC_OP_ROUND_NI 0x41u
-#define DXBC_OP_ROUND_PI 0x42u
-#define DXBC_OP_ROUND_Z 0x43u
-#define DXBC_OP_RSQ 0x44u
-#define DXBC_OP_SAMPLE 0x45u
-#define DXBC_OP_SAMPLE_L 0x48u
-#define DXBC_OP_SINCOS 0x4Du
-#define DXBC_OP_SQRT 0x4Fu
-#define DXBC_OP_UTOF 0x55u
-#define DXBC_OP_DCL_FIRST 0x57u
-#define DXBC_OP_DCL_LAST 0x6Cu
-#define DXBC_OP_RCP 0x8Eu
+/* The numbers are the file format: compilers write them into every shader. */
+#define DXBC_OP_ADD 0u
+#define DXBC_OP_AND 1u
+#define DXBC_OP_BREAK 2u
+#define DXBC_OP_BREAKC 3u
+#define DXBC_OP_CONTINUE 7u
+#define DXBC_OP_CONTINUEC 8u
+#define DXBC_OP_DERIV_RTX 11u
+#define DXBC_OP_DERIV_RTY 12u
+#define DXBC_OP_DISCARD 13u
+#define DXBC_OP_DIV 14u
+#define DXBC_OP_DP2 15u
+#define DXBC_OP_DP3 16u
+#define DXBC_OP_DP4 17u
+#define DXBC_OP_ELSE 18u
+#define DXBC_OP_ENDIF 21u
+#define DXBC_OP_ENDLOOP 22u
+#define DXBC_OP_EQ 24u
+#define DXBC_OP_EXP 25u
+#define DXBC_OP_FRC 26u
+#define DXBC_OP_FTOI 27u
+#define DXBC_OP_FTOU 28u
+#define DXBC_OP_GE 29u
+#define DXBC_OP_IADD 30u
+#define DXBC_OP_IF 31u
+#define DXBC_OP_IEQ 32u
+#define DXBC_OP_IGE 33u
+#define DXBC_OP_ILT 34u
+#define DXBC_OP_IMAD 35u
+#define DXBC_OP_IMAX 36u
+#define DXBC_OP_IMIN 37u
+#define DXBC_OP_IMUL 38u
+#define DXBC_OP_INE 39u
+#define DXBC_OP_INEG 40u
+#define DXBC_OP_ISHL 41u
+#define DXBC_OP_ISHR 42u
+#define DXBC_OP_ITOF 43u
+#define DXBC_OP_LOG 47u
+#define DXBC_OP_LOOP 48u
+#define DXBC_OP_LT 49u
+#define DXBC_OP_MAD 50u
+#define DXBC_OP_MIN 51u
+#define DXBC_OP_MAX 52u
+#define DXBC_OP_CUSTOMDATA 53u /* length in the second DWORD */
+#define DXBC_OP_MOV 54u
+#define DXBC_OP_MOVC 55u
+#define DXBC_OP_MUL 56u
+#define DXBC_OP_NE 57u
+#define DXBC_OP_NOP 58u
+#define DXBC_OP_NOT 59u
+#define DXBC_OP_OR 60u
+#define DXBC_OP_RET 62u
+#define DXBC_OP_RETC 63u
+#define DXBC_OP_ROUND_NE 64u
+#define DXBC_OP_ROUND_NI 65u
+#define DXBC_OP_ROUND_PI 66u
+#define DXBC_OP_ROUND_Z 67u
+#define DXBC_OP_RSQ 68u
+#define DXBC_OP_SAMPLE 69u
+#define DXBC_OP_SAMPLE_L 72u
+#define DXBC_OP_SAMPLE_B 74u
+#define DXBC_OP_SQRT 75u
+#define DXBC_OP_SINCOS 77u
+#define DXBC_OP_UDIV 78u
+#define DXBC_OP_ULT 79u
+#define DXBC_OP_UGE 80u
+#define DXBC_OP_UMUL 81u
+#define DXBC_OP_UMAD 82u
+#define DXBC_OP_UMAX 83u
+#define DXBC_OP_UMIN 84u
+#define DXBC_OP_USHR 85u
+#define DXBC_OP_UTOF 86u
+#define DXBC_OP_XOR 87u
+#define DXBC_OP_DCL_FIRST 88u         /* dcl_resource */
+#define DXBC_OP_DCL_LAST 106u         /* dcl_globalFlags */
+#define DXBC_OP_DERIV_RTX_COARSE 122u /* .. RTX_FINE, RTY_COARSE */
+#define DXBC_OP_DERIV_RTY_FINE 125u
+#define DXBC_OP_RCP 129u
+#define DXBC_OP_DCL_SM5_FIRST 143u /* dcl_stream */
+#define DXBC_OP_DCL_SM5_LAST 162u  /* dcl_resource_structured */
+#define DXBC_OP_DCL_GS_INSTANCE_COUNT 206u
+
+/* A typo above still compiles and round-trips through d3dcompiler, so the
+ * numbers that were wrong once are pinned to the published values (DXVK v2.3,
+ * src/dxbc/dxbc_enums.h, enum DxbcOpcode). */
+#ifdef __cplusplus
+#define DXBC_PIN(op, number) static_assert((op) == (number), "DXBC opcode number")
+#else
+#define DXBC_PIN(op, number) _Static_assert((op) == (number), "DXBC opcode number")
+#endif
+DXBC_PIN(DXBC_OP_CONTINUE, 7u);
+DXBC_PIN(DXBC_OP_CONTINUEC, 8u);
+DXBC_PIN(DXBC_OP_DERIV_RTY, 12u);
+DXBC_PIN(DXBC_OP_DISCARD, 13u);
+DXBC_PIN(DXBC_OP_CUSTOMDATA, 53u);
+DXBC_PIN(DXBC_OP_SQRT, 75u);
+DXBC_PIN(DXBC_OP_ULT, 79u);
+DXBC_PIN(DXBC_OP_UTOF, 86u);
+DXBC_PIN(DXBC_OP_XOR, 87u);
+DXBC_PIN(DXBC_OP_DCL_FIRST, 88u);
+DXBC_PIN(DXBC_OP_DCL_LAST, 106u);
+DXBC_PIN(DXBC_OP_RCP, 129u);
 
 #define DXBC_INST_SATURATE (1u << 13)
 #define DXBC_INST_TEST_NZ (1u << 18)
@@ -217,6 +272,9 @@ typedef struct DxbcProgram
     UINT input_count;
     DxbcSigElem outputs[DXBC_MAX_OUTPUTS];
     UINT output_count;
+    /* First instruction dxbc_exec skips because it has no case for it, or 0
+     * (add, which it has). The owner of the shader reports it, once. */
+    UINT unsupported_op;
 } DxbcProgram;
 
 typedef struct DxbcConstBuf
@@ -679,6 +737,65 @@ static DXBC_COLD DXBC_MAYBE_UNUSED void dxbc_parse_sig_chunk(const BYTE* chunk, 
     }
 }
 
+static DXBC_MAYBE_UNUSED inline int dxbc_is_decl(UINT op)
+{
+    return (op >= DXBC_OP_DCL_FIRST && op <= DXBC_OP_DCL_LAST) ||
+           (op >= DXBC_OP_DCL_SM5_FIRST && op <= DXBC_OP_DCL_SM5_LAST) || op == DXBC_OP_DCL_GS_INSTANCE_COUNT;
+}
+
+/* Words of the instruction at `pc`, or 0 when it does not fit the program.
+ * customdata (immediate constant buffers, comments) is longer than the seven
+ * length bits can say and carries its size in the second word. */
+static DXBC_MAYBE_UNUSED inline UINT dxbc_inst_len(const DxbcProgram* prog, UINT pc)
+{
+    const UINT left = prog->word_count - pc;
+    const UINT tok = dxbc_word(prog->shdr_bytes, pc);
+    UINT len = (tok >> 24) & 0x7Fu;
+    if ((tok & 0x7FFu) == DXBC_OP_CUSTOMDATA)
+    {
+        if (left < 2u)
+            return 0u;
+        len = dxbc_word(prog->shdr_bytes, pc + 1u);
+        if (len < 2u)
+            return 0u;
+    }
+    return len <= left ? len : 0u;
+}
+
+/* Has dxbc_exec a case for `op`? Keep next to the switch there. */
+static DXBC_COLD DXBC_MAYBE_UNUSED int dxbc_op_supported(UINT op)
+{
+    if (dxbc_is_decl(op) || (op >= DXBC_OP_FTOI && op <= DXBC_OP_ITOF) || (op >= DXBC_OP_LOG && op <= DXBC_OP_OR) ||
+        (op >= DXBC_OP_RET && op <= DXBC_OP_SAMPLE) || (op >= DXBC_OP_SINCOS && op <= DXBC_OP_XOR) ||
+        (op >= DXBC_OP_DERIV_RTX_COARSE && op <= DXBC_OP_DERIV_RTY_FINE) || op <= DXBC_OP_BREAKC)
+        return 1;
+    switch (op)
+    {
+    case DXBC_OP_CONTINUE:
+    case DXBC_OP_CONTINUEC:
+    case DXBC_OP_DERIV_RTX:
+    case DXBC_OP_DERIV_RTY:
+    case DXBC_OP_DISCARD:
+    case DXBC_OP_DIV:
+    case DXBC_OP_DP2:
+    case DXBC_OP_DP3:
+    case DXBC_OP_DP4:
+    case DXBC_OP_ELSE:
+    case DXBC_OP_ENDIF:
+    case DXBC_OP_ENDLOOP:
+    case DXBC_OP_EQ:
+    case DXBC_OP_EXP:
+    case DXBC_OP_FRC:
+    case DXBC_OP_SAMPLE_L:
+    case DXBC_OP_SAMPLE_B:
+    case DXBC_OP_SQRT:
+    case DXBC_OP_RCP:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
 /* Decode a DXBC container blob into `out`. Returns 1 on valid SM4/SM5 shader,
  * 0 on malformed/truncated/unsupported input (zero UB). */
 static DXBC_COLD DXBC_MAYBE_UNUSED int dxbc_decode(const void* data, SIZE_T size, DxbcProgram* out)
@@ -749,6 +866,44 @@ static DXBC_COLD DXBC_MAYBE_UNUSED int dxbc_decode(const void* data, SIZE_T size
     out->minor_version = min;
     out->shdr_bytes = shdr_ptr;
     out->word_count = word_len;
+    for (UINT pc = 2u; pc < word_len;)
+    {
+        const UINT op = dxbc_word(shdr_ptr, pc) & 0x7FFu;
+        const UINT len = dxbc_inst_len(out, pc);
+        if (len == 0u)
+            break; /* dxbc_exec reports it if it gets there */
+        if (!dxbc_op_supported(op))
+        {
+            out->unsupported_op = op;
+            break;
+        }
+        pc += len;
+    }
+    return 1;
+}
+
+#define DXBC_UNSUPPORTED_TEXT_BYTES 64u
+
+/* Debug line for a shader that uses an instruction the VM skips. Returns 0, and
+ * leaves `out` alone, when there is none. Call it when the shader is created. */
+static DXBC_COLD DXBC_MAYBE_UNUSED int dxbc_unsupported_text(const DxbcProgram* prog,
+                                                             char out[DXBC_UNSUPPORTED_TEXT_BYTES])
+{
+    static const char kText[] = "[dxbc] shader uses unsupported opcode ";
+    if (prog->unsupported_op == 0u)
+        return 0;
+    UINT n = 0u;
+    while (kText[n] != '\0')
+    {
+        out[n] = kText[n];
+        ++n;
+    }
+    UINT div = 1000u; /* opcodes have eleven bits */
+    while (div > 1u && prog->unsupported_op / div == 0u)
+        div /= 10u;
+    for (; div != 0u; div /= 10u)
+        out[n++] = (char)('0' + prog->unsupported_op / div % 10u);
+    out[n] = '\0';
     return 1;
 }
 
@@ -874,7 +1029,8 @@ static DXBC_COLD DXBC_MAYBE_UNUSED int dxbc_decode_operand(const BYTE* shdr_byte
     return 1;
 }
 
-static DXBC_COLD DXBC_MAYBE_UNUSED DxbcVec4 dxbc_read_src(const DxbcState* st, const DxbcDecodedOp* op)
+/* The operand's register, unswizzled and without its modifier. */
+static DXBC_COLD DXBC_MAYBE_UNUSED DxbcVec4 dxbc_read_reg(const DxbcState* st, const DxbcDecodedOp* op)
 {
     DxbcVec4 raw = {{0.0f, 0.0f, 0.0f, 0.0f}};
     if (op->is_imm)
@@ -912,7 +1068,12 @@ static DXBC_COLD DXBC_MAYBE_UNUSED DxbcVec4 dxbc_read_src(const DxbcState* st, c
             }
         }
     }
+    return raw;
+}
 
+static DXBC_COLD DXBC_MAYBE_UNUSED DxbcVec4 dxbc_read_src(const DxbcState* st, const DxbcDecodedOp* op)
+{
+    const DxbcVec4 raw = dxbc_read_reg(st, op);
     DxbcVec4 out;
     for (int k = 0; k < 4; ++k)
     {
@@ -926,6 +1087,122 @@ static DXBC_COLD DXBC_MAYBE_UNUSED DxbcVec4 dxbc_read_src(const DxbcState* st, c
         out.c[k] = v;
     }
     return out;
+}
+
+typedef struct DxbcUVec4
+{
+    UINT c[4];
+} DxbcUVec4;
+
+/* Source of an integer instruction: the same bits, but a modifier means two's
+ * complement negate / absolute value instead of touching the float sign bit. */
+static DXBC_COLD DXBC_MAYBE_UNUSED DxbcUVec4 dxbc_read_src_int(const DxbcState* st, const DxbcDecodedOp* op)
+{
+    const DxbcVec4 raw = dxbc_read_reg(st, op);
+    DxbcUVec4 out;
+    for (int k = 0; k < 4; ++k)
+    {
+        UINT v = dxbc_f2u(raw.c[op->swizzle[k] & 3u]);
+        if ((op->modifier & DXBC_MOD_ABS) != 0u && (v & 0x80000000u) != 0u)
+            v = 0u - v;
+        if ((op->modifier & DXBC_MOD_NEG) != 0u)
+            v = 0u - v;
+        out.c[k] = v;
+    }
+    return out;
+}
+
+/* Float to integer as D3D defines it: truncate, clamp to the range, NaN is 0. */
+static DXBC_MAYBE_UNUSED inline UINT dxbc_ftoi(float x)
+{
+    if (x != x)
+        return 0u;
+    if (x >= 2147483648.0f)
+        return 0x7FFFFFFFu;
+    if (x <= -2147483648.0f)
+        return 0x80000000u;
+    return (UINT)(int)x;
+}
+
+static DXBC_MAYBE_UNUSED inline UINT dxbc_ftou(float x)
+{
+    if (!(x > 0.0f))
+        return 0u;
+    if (x >= 4294967296.0f)
+        return 0xFFFFFFFFu;
+    return (UINT)x;
+}
+
+/* Signed order of two bit patterns, without converting to a signed type. */
+static DXBC_MAYBE_UNUSED inline int dxbc_ilt(UINT a, UINT b)
+{
+    return (a ^ 0x80000000u) < (b ^ 0x80000000u);
+}
+
+/* Two-operand integer instructions with one result. Shifts use the low five bits. */
+static DXBC_COLD DXBC_MAYBE_UNUSED UINT dxbc_int_op2(UINT op, UINT a, UINT b)
+{
+    const UINT sh = b & 31u;
+    switch (op)
+    {
+    case DXBC_OP_AND:
+        return a & b;
+    case DXBC_OP_OR:
+        return a | b;
+    case DXBC_OP_XOR:
+        return a ^ b;
+    case DXBC_OP_IADD:
+        return a + b;
+    case DXBC_OP_IMAX:
+        return dxbc_ilt(a, b) ? b : a;
+    case DXBC_OP_IMIN:
+        return dxbc_ilt(a, b) ? a : b;
+    case DXBC_OP_UMAX:
+        return a < b ? b : a;
+    case DXBC_OP_UMIN:
+        return a < b ? a : b;
+    case DXBC_OP_IEQ:
+        return a == b ? 0xFFFFFFFFu : 0u;
+    case DXBC_OP_INE:
+        return a != b ? 0xFFFFFFFFu : 0u;
+    case DXBC_OP_ILT:
+        return dxbc_ilt(a, b) ? 0xFFFFFFFFu : 0u;
+    case DXBC_OP_IGE:
+        return dxbc_ilt(a, b) ? 0u : 0xFFFFFFFFu;
+    case DXBC_OP_ULT:
+        return a < b ? 0xFFFFFFFFu : 0u;
+    case DXBC_OP_UGE:
+        return a >= b ? 0xFFFFFFFFu : 0u;
+    case DXBC_OP_ISHL:
+        return a << sh;
+    case DXBC_OP_USHR:
+        return a >> sh;
+    default: /* DXBC_OP_ISHR */
+        return (a >> sh) | ((a & 0x80000000u) != 0u ? ~(0xFFFFFFFFu >> sh) : 0u);
+    }
+}
+
+/* imul / umul: high and low half. udiv: quotient and remainder. */
+static DXBC_COLD DXBC_MAYBE_UNUSED void dxbc_int_op_pair(UINT op, UINT a, UINT b, UINT* first, UINT* second)
+{
+    if (op == DXBC_OP_UDIV)
+    {
+        *first = b ? a / b : 0xFFFFFFFFu;
+        *second = b ? a % b : 0xFFFFFFFFu;
+        return;
+    }
+    const unsigned long long p = (unsigned long long)a * b;
+    UINT hi = (UINT)(p >> 32);
+    if (op == DXBC_OP_IMUL)
+    {
+        /* Signed high half from the unsigned one. */
+        if ((a & 0x80000000u) != 0u)
+            hi -= b;
+        if ((b & 0x80000000u) != 0u)
+            hi -= a;
+    }
+    *first = hi;
+    *second = (UINT)p;
 }
 
 static DXBC_COLD DXBC_MAYBE_UNUSED void dxbc_write_dst(DxbcState* st, const DxbcDecodedOp* op, const DxbcVec4* val,
@@ -952,6 +1229,15 @@ static DXBC_COLD DXBC_MAYBE_UNUSED void dxbc_write_dst(DxbcState* st, const Dxbc
     }
 }
 
+/* Integer results keep their bits; saturate means nothing for them. */
+static DXBC_COLD DXBC_MAYBE_UNUSED void dxbc_write_dst_int(DxbcState* st, const DxbcDecodedOp* op, const DxbcUVec4* val)
+{
+    DxbcVec4 f;
+    for (int k = 0; k < 4; ++k)
+        f.c[k] = dxbc_u2f(val->c[k]);
+    dxbc_write_dst(st, op, &f, 0u);
+}
+
 /* Scan forward from `start_pc` (first instruction inside a block) for matching
  * closing opcode(s) at nesting depth 0. Returns word_count if not found. */
 static DXBC_COLD DXBC_MAYBE_UNUSED UINT dxbc_find_block_target(const DxbcProgram* prog, UINT start_pc, UINT match_a,
@@ -963,8 +1249,8 @@ static DXBC_COLD DXBC_MAYBE_UNUSED UINT dxbc_find_block_target(const DxbcProgram
     {
         UINT tok = dxbc_word(prog->shdr_bytes, pc);
         UINT op = tok & 0x7FFu;
-        UINT len = (tok >> 24) & 0x7Fu;
-        if (len == 0u || len > prog->word_count - pc)
+        UINT len = dxbc_inst_len(prog, pc);
+        if (len == 0u)
             return prog->word_count;
         if (depth == 0u && (op == match_a || op == match_b))
             return pc;
@@ -1006,13 +1292,21 @@ static DXBC_COLD DXBC_MAYBE_UNUSED int dxbc_exec(const DxbcProgram* prog, DxbcSt
 
         UINT tok = dxbc_word(shdr, pc);
         UINT op = tok & 0x7FFu;
-        UINT len = (tok >> 24) & 0x7Fu;
+        UINT len = dxbc_inst_len(prog, pc);
         UINT sat = (tok & DXBC_INST_SATURATE) ? 1u : 0u;
         UINT test_nz = (tok & DXBC_INST_TEST_NZ) ? 1u : 0u;
-        if (len == 0u || len > prog->word_count - pc)
+        if (len == 0u)
             return DXBC_EXEC_MALFORMED;
 
         UINT inst_end = pc + len;
+        /* Declarations need nothing here: registers are fixed arrays. customdata
+         * is not code. GAP: its immediate constant buffer reads as zero --
+         * revisit with operand type 9. */
+        if (op == DXBC_OP_CUSTOMDATA || dxbc_is_decl(op))
+        {
+            pc = inst_end;
+            continue;
+        }
         UINT cur = pc + 1u;
         UINT ext = (tok & DXBC_INST_EXTENDED) ? 1u : 0u;
         while (ext)
@@ -1021,12 +1315,6 @@ static DXBC_COLD DXBC_MAYBE_UNUSED int dxbc_exec(const DxbcProgram* prog, DxbcSt
                 return DXBC_EXEC_MALFORMED;
             UINT et = dxbc_word(shdr, cur++);
             ext = (et & DXBC_INST_EXTENDED) ? 1u : 0u;
-        }
-
-        if (op >= DXBC_OP_DCL_FIRST && op <= DXBC_OP_DCL_LAST)
-        {
-            pc = inst_end;
-            continue;
         }
 
         switch (op)
@@ -1038,6 +1326,146 @@ static DXBC_COLD DXBC_MAYBE_UNUSED int dxbc_exec(const DxbcProgram* prog, DxbcSt
 
         case DXBC_OP_RET:
             return DXBC_EXEC_OK;
+
+        case DXBC_OP_RETC:
+        {
+            DxbcDecodedOp cond;
+            if (!dxbc_decode_operand(shdr, &cur, inst_end, &cond))
+                return DXBC_EXEC_MALFORMED;
+            const UINT bits = dxbc_read_src_int(st, &cond).c[0];
+            if (test_nz ? (bits != 0u) : (bits == 0u))
+                return DXBC_EXEC_OK;
+            pc = inst_end;
+            break;
+        }
+
+        case DXBC_OP_NOT:
+        case DXBC_OP_INEG:
+        case DXBC_OP_FTOI:
+        case DXBC_OP_FTOU:
+        {
+            DxbcDecodedOp dst, s0;
+            if (!dxbc_decode_operand(shdr, &cur, inst_end, &dst) || !dxbc_decode_operand(shdr, &cur, inst_end, &s0))
+                return DXBC_EXEC_MALFORMED;
+            const DxbcUVec4 a = dxbc_read_src_int(st, &s0);
+            const DxbcVec4 f = dxbc_read_src(st, &s0);
+            DxbcUVec4 res;
+            for (int k = 0; k < 4; ++k)
+            {
+                if (op == DXBC_OP_NOT)
+                    res.c[k] = ~a.c[k];
+                else if (op == DXBC_OP_INEG)
+                    res.c[k] = 0u - a.c[k];
+                else
+                    res.c[k] = (op == DXBC_OP_FTOI) ? dxbc_ftoi(f.c[k]) : dxbc_ftou(f.c[k]);
+            }
+            dxbc_write_dst_int(st, &dst, &res);
+            pc = inst_end;
+            break;
+        }
+
+        case DXBC_OP_ITOF:
+        case DXBC_OP_UTOF:
+        {
+            DxbcDecodedOp dst, s0;
+            if (!dxbc_decode_operand(shdr, &cur, inst_end, &dst) || !dxbc_decode_operand(shdr, &cur, inst_end, &s0))
+                return DXBC_EXEC_MALFORMED;
+            const DxbcUVec4 a = dxbc_read_src_int(st, &s0);
+            DxbcVec4 res;
+            for (int k = 0; k < 4; ++k)
+                res.c[k] = (op == DXBC_OP_ITOF) ? (float)(int)a.c[k] : (float)a.c[k];
+            dxbc_write_dst(st, &dst, &res, sat);
+            pc = inst_end;
+            break;
+        }
+
+        case DXBC_OP_AND:
+        case DXBC_OP_OR:
+        case DXBC_OP_XOR:
+        case DXBC_OP_IADD:
+        case DXBC_OP_IMAX:
+        case DXBC_OP_IMIN:
+        case DXBC_OP_UMAX:
+        case DXBC_OP_UMIN:
+        case DXBC_OP_IEQ:
+        case DXBC_OP_INE:
+        case DXBC_OP_ILT:
+        case DXBC_OP_IGE:
+        case DXBC_OP_ULT:
+        case DXBC_OP_UGE:
+        case DXBC_OP_ISHL:
+        case DXBC_OP_ISHR:
+        case DXBC_OP_USHR:
+        {
+            DxbcDecodedOp dst, s0, s1;
+            if (!dxbc_decode_operand(shdr, &cur, inst_end, &dst) || !dxbc_decode_operand(shdr, &cur, inst_end, &s0) ||
+                !dxbc_decode_operand(shdr, &cur, inst_end, &s1))
+                return DXBC_EXEC_MALFORMED;
+            const DxbcUVec4 a = dxbc_read_src_int(st, &s0);
+            const DxbcUVec4 b = dxbc_read_src_int(st, &s1);
+            DxbcUVec4 res;
+            for (int k = 0; k < 4; ++k)
+                res.c[k] = dxbc_int_op2(op, a.c[k], b.c[k]);
+            dxbc_write_dst_int(st, &dst, &res);
+            pc = inst_end;
+            break;
+        }
+
+        case DXBC_OP_IMAD:
+        case DXBC_OP_UMAD:
+        {
+            DxbcDecodedOp dst, s0, s1, s2;
+            if (!dxbc_decode_operand(shdr, &cur, inst_end, &dst) || !dxbc_decode_operand(shdr, &cur, inst_end, &s0) ||
+                !dxbc_decode_operand(shdr, &cur, inst_end, &s1) || !dxbc_decode_operand(shdr, &cur, inst_end, &s2))
+                return DXBC_EXEC_MALFORMED;
+            const DxbcUVec4 a = dxbc_read_src_int(st, &s0);
+            const DxbcUVec4 b = dxbc_read_src_int(st, &s1);
+            const DxbcUVec4 c = dxbc_read_src_int(st, &s2);
+            DxbcUVec4 res;
+            for (int k = 0; k < 4; ++k)
+                res.c[k] = a.c[k] * b.c[k] + c.c[k]; /* the low half has no sign */
+            dxbc_write_dst_int(st, &dst, &res);
+            pc = inst_end;
+            break;
+        }
+
+        case DXBC_OP_IMUL:
+        case DXBC_OP_UMUL:
+        case DXBC_OP_UDIV:
+        {
+            DxbcDecodedOp dst0, dst1, s0, s1;
+            if (!dxbc_decode_operand(shdr, &cur, inst_end, &dst0) ||
+                !dxbc_decode_operand(shdr, &cur, inst_end, &dst1) || !dxbc_decode_operand(shdr, &cur, inst_end, &s0) ||
+                !dxbc_decode_operand(shdr, &cur, inst_end, &s1))
+                return DXBC_EXEC_MALFORMED;
+            const DxbcUVec4 a = dxbc_read_src_int(st, &s0);
+            const DxbcUVec4 b = dxbc_read_src_int(st, &s1);
+            DxbcUVec4 r0, r1;
+            for (int k = 0; k < 4; ++k)
+                dxbc_int_op_pair(op, a.c[k], b.c[k], &r0.c[k], &r1.c[k]);
+            dxbc_write_dst_int(st, &dst0, &r0);
+            dxbc_write_dst_int(st, &dst1, &r1);
+            pc = inst_end;
+            break;
+        }
+
+        case DXBC_OP_DERIV_RTX:
+        case DXBC_OP_DERIV_RTY:
+        case DXBC_OP_DERIV_RTX_COARSE:
+        case DXBC_OP_DERIV_RTX_COARSE + 1u:
+        case DXBC_OP_DERIV_RTX_COARSE + 2u:
+        case DXBC_OP_DERIV_RTY_FINE:
+        {
+            /* GAP: pixels run one at a time, so there is no neighbour to subtract
+             * and every derivative is 0 -- revisit with 2x2 quad execution. */
+            DxbcDecodedOp dst;
+            if (!dxbc_decode_operand(shdr, &cur, inst_end, &dst))
+                return DXBC_EXEC_MALFORMED;
+            const DxbcVec4 none = {{0.0f, 0.0f, 0.0f, 0.0f}};
+            dxbc_write_dst(st, &dst, &none, 0u);
+            pc = inst_end;
+            break;
+        }
 
         case DXBC_OP_MOV:
         {
@@ -1207,6 +1635,7 @@ static DXBC_COLD DXBC_MAYBE_UNUSED int dxbc_exec(const DxbcProgram* prog, DxbcSt
         }
 
         case DXBC_OP_SAMPLE:
+        case DXBC_OP_SAMPLE_B: /* only the top level exists, so the bias picks nothing */
         case DXBC_OP_SAMPLE_L:
         {
             DxbcDecodedOp dst, addr, res_op, samp_op, lod_op;
@@ -1369,7 +1798,8 @@ static DXBC_COLD DXBC_MAYBE_UNUSED int dxbc_exec(const DxbcProgram* prog, DxbcSt
         }
 
         default:
-            /* Skip unknown non-control-flow opcodes safely. */
+            /* Skipped; dxbc_decode noted it in unsupported_op. Keep the cases
+             * above and dxbc_op_supported the same. */
             pc = inst_end;
             break;
         }

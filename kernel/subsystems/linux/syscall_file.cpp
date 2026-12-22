@@ -19,7 +19,10 @@
 #include "subsystems/linux/cgroup_linux.h"
 #include "subsystems/linux/devpts_linux.h"
 #include "subsystems/linux/fanotify.h"
+#include "subsystems/linux/fs_modify_notify.h"
 #include "subsystems/linux/inotify.h"
+#include "subsystems/linux/linux_fd_claim.h"
+#include "subsystems/linux/linux_file_id.h"
 #include "subsystems/linux/linux_file_locks.h"
 #include "subsystems/linux/linux_mount_gate.h"
 #include "subsystems/linux/linux_stat_times.h"
@@ -31,6 +34,7 @@
 #include "acpi/acpi.h"
 #include "arch/x86_64/serial.h"
 #include "diag/fix_journal.h"
+#include "drivers/storage/block.h"
 #include "fs/page_cache_identity.h"
 #include "fs/dir_snapshot.h"
 #include "fs/duetfs.h"
@@ -284,18 +288,11 @@ void FillStatRaw(u8* out_144, u64 st_ino, u32 st_mode, u64 st_size, u64 st_rdev 
     PutStatU64(out_144, 64, (st_size + 511ull) / 512ull);
 }
 
-// Stable st_dev for FAT32 volumes: vol 0 -> 1, vol 1 -> 2, vol >= 2 -> 16 + vol
-// so multi-volume FAT32 never collides with RamVol (3)..exFAT (8) and agrees
-// with cgroup_linux.cpp::LinuxCgroupBackingToDev.
-u64 Fat32StDevForVolume(u32 vol_idx)
-{
-    return (vol_idx <= 1u) ? (static_cast<u64>(vol_idx) + 1ULL) : (16ULL + static_cast<u64>(vol_idx));
-}
-
 void FillStatFromEntry(const fs::fat32::DirEntry& e, u8* out_144, u32 vol_idx = 0u)
 {
     const u32 mode = (e.attributes & 0x10) ? 0x41EDu : 0x81A4u;
-    FillStatRaw(out_144, e.first_cluster, mode, e.size_bytes, 0, Fat32StDevForVolume(vol_idx));
+    const LinuxFileId id = LinuxFat32FileId(vol_idx, e);
+    FillStatRaw(out_144, id.ino, mode, e.size_bytes, 0, id.dev);
     // The on-disk write time is the file's mtime (and, as FAT keeps no change
     // time, its ctime and atime).
     // GAP: ctime and atime mirror the FAT write time.
@@ -570,9 +567,30 @@ u64 RenderVirtualProcBytes(const core::Process* p, u8 subkind, char* buf, u64 ca
     }
 }
 
-i64 OpenDirSnapshotFd(core::Process* p, const char* dir_snapshot_path, const char* canonical_dir_path, u64 flags)
+// fstat of a directory snapshot fd (state 11): what stat says about the
+// directory, so both name the same (st_dev, st_ino). False when that path has
+// no directory any more or the caller may not stat it.
+// GAP: judged by the path the fd was opened with (directory snapshot fds
+// carry no backend node, only the number they had at open, for file locks), so
+// after a rename it reports whatever now holds that path -- revisit if
+// directory fds gain a backend tag.
+bool LinuxDirFdStat(core::Process* p, const char* dir_path, u8* out_stat_144)
 {
-    const i32 dslot_res = ::duetos::fs::DirSnapshotOpenFull(p, dir_snapshot_path);
+    // A /proc/self/fd/N path is another descriptor's stat: never recurse.
+    if (p == nullptr || dir_path[0] != '/' || !core::ProcessHasCap(p, core::kCapFsRead) ||
+        MatchProcFdIndex(p, dir_path, nullptr))
+        return false;
+    constexpr u8 kModeTypeByteDir = 0x40; // S_IFDIR in st_mode's second byte
+    return LinuxStatCanonicalPath(p, dir_path, true, out_stat_144) == 0 &&
+           (out_stat_144[25] & 0xF0) == kModeTypeByteDir;
+}
+
+// `resolved` = the directory when the caller has looked it up (it is listed as
+// found, not looked up again); nullptr = resolve `canonical_dir_path`.
+i64 OpenDirSnapshotFd(core::Process* p, const fs::VfsNode* resolved, const char* canonical_dir_path, u64 flags)
+{
+    const i32 dslot_res = (resolved != nullptr) ? ::duetos::fs::DirSnapshotOpenFullNode(p, *resolved)
+                                                : ::duetos::fs::DirSnapshotOpenFull(p, canonical_dir_path);
     if (dslot_res < 0)
         return kENOMEM;
     const u32 dslot = static_cast<u32>(dslot_res);
@@ -588,6 +606,17 @@ i64 OpenDirSnapshotFd(core::Process* p, const char* dir_snapshot_path, const cha
     payload.state = 11;
     payload.first_cluster = dslot;
     CopyCStringBounded(payload.path, sizeof(payload.path), canonical_dir_path);
+    // The directory's (st_dev, st_ino) and volume, for file locks (LockKeyOf).
+    // Taken once: later the path may be gone or name another directory.
+    u8 st[144];
+    if (LinuxDirFdStat(p, payload.path, st))
+    {
+        __builtin_memcpy(&payload.vfs_generation, st, sizeof(u64));
+        __builtin_memcpy(&payload.vfs_object, st + 8, sizeof(u64));
+        fs::VfsBackendTarget target{};
+        if (fs::VfsMapPathForProcess(p, payload.path, sizeof(payload.path), &target))
+            payload.vfs_volume = target.handle;
+    }
 
     core::LinuxFdPrepared prepared{};
     if (!core::LinuxFdPrepare(&prepared, payload, &kfile_result.value()->base, LinuxOpenStatusFlags(flags)))
@@ -618,25 +647,15 @@ i64 BindSimpleRegularFd(core::Process* p, const core::Process::LinuxFd& payload,
     return static_cast<i64>(fd);
 }
 
-void BuildFat32DirSnapshotPath(u8 vol_idx, const char* leaf, char* out, u64 cap)
-{
-    StrBuilder sb{out, cap, 0};
-    sb.PutStr("/disk/");
-    sb.PutU64(vol_idx);
-    sb.PutChar('/');
-    const char* lc = leaf;
-    while (lc != nullptr && *lc == '/')
-        ++lc;
-    if (lc != nullptr)
-        sb.PutStr(lc);
-    (void)sb.Finish();
-}
-
-// One open attempt. Sets `*retry` (and returns 0) when the O_TRUNC
-// identity-checked truncate found that `leaf` no longer names the file looked
-// up at the start of this attempt: nothing was truncated, so the caller can
-// safely re-run the whole lookup.
-i64 OpenOnFat32VolumeOnce(core::Process* p, u8 vol_idx, const char* leaf, const char* canon, u64 flags, bool* retry)
+// One open attempt. Sets `*retry` (and returns 0) when `leaf` changed since
+// the lookup at the start of this attempt: the O_TRUNC identity-checked
+// truncate found another file there, or O_CREAT found that another task had
+// created the name. Nothing was modified, so the caller can safely re-run the
+// whole lookup. `expected_mount` is the mount incarnation the path was mapped
+// to (0 = whatever is in the slot): once another volume took the slot, `leaf`
+// names another file and the open fails.
+i64 OpenOnFat32VolumeOnce(core::Process* p, u8 vol_idx, u64 expected_mount, const char* leaf, const char* canon,
+                          u64 flags, bool* retry)
 {
     *retry = false;
     const fs::fat32::Volume* v = fs::fat32::Fat32Volume(vol_idx);
@@ -645,20 +664,16 @@ i64 OpenOnFat32VolumeOnce(core::Process* p, u8 vol_idx, const char* leaf, const 
 
     fs::fat32::DirEntry entry{};
     const bool is_vol_root = (leaf == nullptr || leaf[0] == '\0' || (leaf[0] == '/' && leaf[1] == '\0'));
-    bool exists = false;
-    if (is_vol_root)
-    {
-        exists = true;
-        entry.attributes = 0x10;
-        entry.first_cluster = v->root_cluster;
-        entry.size_bytes = 0;
-    }
-    else
-    {
-        exists = fs::fat32::Fat32LookupPath(v, leaf, &entry);
-    }
+    const bool exists = fs::fat32::Fat32LookupPath(v, is_vol_root ? "/" : leaf, &entry);
+    if (is_vol_root && !exists)
+        return kENOENT; // unmounted
+    // A found entry says which mount it is from.
+    const u64 mount = exists ? entry.mount_incarnation : fs::fat32::Fat32VolumeMountIncarnation(v);
+    if (expected_mount != 0u && mount != expected_mount)
+        return kENOENT;
 
-    bool pending_create = false;
+    LinuxFdClaim claim;
+    bool created = false;
     if (!exists)
     {
         if ((flags & kO_CREAT) == 0)
@@ -674,8 +689,42 @@ i64 OpenOnFat32VolumeOnce(core::Process* p, u8 vol_idx, const char* leaf, const 
             return kEACCES;
         if (::duetos::security::PersistenceCheck(leaf, "open-O_CREAT"))
             return kEACCES;
-        pending_create = true;
-        entry = {};
+        if ((flags & kO_DIRECTORY) != 0)
+            return kENOTDIR;
+        if (const i64 err = claim.Take(p, core::Process::kLinuxFdBackingFat32, vol_idx, LinuxOpenStatusFlags(flags));
+            err != 0)
+            return err;
+        // On the mount checked above: the volume stays locked over the create.
+        const fs::fat32::Fat32PinnedVolumeGuard pin(v, ::duetos::drivers::storage::kBlockHandleInvalid, 0u, mount);
+        if (!pin.Valid())
+            return kENOENT;
+        switch (fs::fat32::Fat32CreateEmptyAtPath(v, leaf, &entry))
+        {
+        case fs::fat32::Fat32CreateStatus::Created:
+            break;
+        case fs::fat32::Fat32CreateStatus::Exists:
+            if ((flags & kO_EXCL) != 0)
+                return kEEXIST;
+            *retry = true;
+            return 0;
+        case fs::fat32::Fat32CreateStatus::NoParent:
+            return kENOENT;
+        case fs::fat32::Fat32CreateStatus::BadName:
+            return kEINVAL;
+        case fs::fat32::Fat32CreateStatus::NoSpace:
+            return kENOSPC;
+        case fs::fat32::Fat32CreateStatus::OverQuota:
+            return -122; // -EDQUOT
+        case fs::fat32::Fat32CreateStatus::ReadOnly:
+            return kEROFS;
+        case fs::fat32::Fat32CreateStatus::Refused:
+            return kEACCES;
+        case fs::fat32::Fat32CreateStatus::Io:
+            return kEIO;
+        }
+        created = true;
+        LinuxFileTimesNoteCreate(p, canon, LinuxNowFiletime());
+        PublishFat32FileEvent(vol_idx, leaf, fs::FsWatchMask::kCreate);
     }
     else if ((flags & kO_EXCL) != 0 && (flags & kO_CREAT) != 0)
     {
@@ -687,19 +736,28 @@ i64 OpenOnFat32VolumeOnce(core::Process* p, u8 vol_idx, const char* leaf, const 
         const u64 acc = flags & kO_ACCMODE;
         if (acc == kO_WRONLY || acc == kO_RDWR)
             return kEISDIR;
-        if (core::ProcessHasCustomVfsRoot(p) || fs::VfsHasGlobalRootOverride())
-            return OpenDirSnapshotFd(p, canon, canon, flags);
-        char dir_path[256];
-        BuildFat32DirSnapshotPath(vol_idx, is_vol_root ? "" : leaf, dir_path, sizeof(dir_path));
-        return OpenDirSnapshotFd(p, dir_path, canon, flags);
+        fs::VfsNode dir{};
+        dir.backend = fs::VfsBackend::Fat32;
+        dir.fat32_volume_idx = vol_idx;
+        dir.fat32_entry = entry;
+        dir.expected_mount_incarnation = entry.mount_incarnation;
+        if (!fs::VfsJoinSubtreePath("/", is_vol_root ? "/" : leaf, sizeof(dir.backend_path), dir.backend_path,
+                                    sizeof(dir.backend_path)))
+            return kENAMETOOLONG;
+        const i64 fd = OpenDirSnapshotFd(p, &dir, canon, flags);
+        // Say "gone", not "no memory", when the volume left before the listing.
+        if (fd == kENOMEM && fs::fat32::Fat32VolumeMountIncarnation(v) != entry.mount_incarnation)
+            return kENOENT;
+        return fd;
     }
 
     if ((flags & kO_DIRECTORY) != 0)
         return kENOTDIR;
 
-    const bool open_canary = !pending_create && ::duetos::security::CanaryMatchesPath(leaf);
+    const bool open_canary = !created && ::duetos::security::CanaryMatchesPath(leaf);
     // GAP: an O_TRUNC open of an existing file publishes no FsWatchMask::kModify.
-    if (!pending_create && (flags & kO_TRUNC) != 0)
+    const bool truncate = !created && (flags & kO_TRUNC) != 0;
+    if (truncate)
     {
         if (fs::fat32::Fat32VolumeIsReadOnly(v))
             return kEROFS;
@@ -715,6 +773,9 @@ i64 OpenOnFat32VolumeOnce(core::Process* p, u8 vol_idx, const char* leaf, const 
         }
         if (::duetos::security::PersistenceCheck(leaf, "open-O_TRUNC"))
             return kEACCES;
+        if (const i64 err = claim.Take(p, core::Process::kLinuxFdBackingFat32, vol_idx, LinuxOpenStatusFlags(flags));
+            err != 0)
+            return err;
         // Truncate in place: the file keeps its directory slot and identity,
         // so other open descriptions and mappings of it keep working and see
         // size 0 (POSIX O_TRUNC). A clusterless entry grows on the next write
@@ -733,63 +794,60 @@ i64 OpenOnFat32VolumeOnce(core::Process* p, u8 vol_idx, const char* leaf, const 
         }
         if (st != fs::fat32::Fat32CheckedStatus::Ok)
             return kEIO;
+        fs::quota::QuotaHookRelease({fs::quota::QuotaHookBackend::Fat32, vol_idx, nullptr}, fs::quota::kQuotaCallerUid,
+                                    0u, entry.size_bytes, 0u);
         fs::PageCacheNoteBackingTruncate(fs::BackingIdentityFat32(vol_idx, entry), leaf, 0);
         entry = truncated;
     }
 
-    // A newly created file starts with fresh times; O_TRUNC on an existing file
-    // advances mtime and ctime while preserving atime.
-    if (pending_create)
-        LinuxFileTimesNoteCreate(p, canon, LinuxNowFiletime());
-    else if ((flags & kO_TRUNC) != 0)
+    // O_TRUNC on an existing file advances mtime and ctime and keeps atime.
+    if (truncate)
         LinuxFileTimesNoteWrite(p, canon, LinuxNowFiletime());
     core::Process::LinuxFd payload{};
     payload.state = 2;
     payload.vfs_backing = core::Process::kLinuxFdBackingFat32;
     payload.vfs_volume = vol_idx;
-    u8 fd_flags = pending_create ? core::Process::kLinuxFdFlagPendingCreate : 0;
-    if (open_canary)
-        fd_flags |= core::Process::kLinuxFdFlagCanary;
-    payload.flags = fd_flags;
+    payload.flags = open_canary ? core::Process::kLinuxFdFlagCanary : u8{0};
     payload.first_cluster = entry.first_cluster;
     payload.size = entry.size_bytes;
-    // Slot identity (0 while PendingCreate: the first write plants the entry
-    // and commits its identity).
     payload.vfs_object = entry.slot_pos;
     payload.vfs_generation = entry.slot_gen;
     CopyCStringBounded(payload.path, sizeof(payload.path), leaf);
     CopyCStringBounded(payload.times_path, sizeof(payload.times_path), canon);
-    return BindSimpleRegularFd(p, payload, flags);
+    return claim.Bind(p, payload, LinuxOpenStatusFlags(flags), (flags & kO_CLOEXEC) != 0);
 }
 
-i64 OpenOnFat32Volume(core::Process* p, u8 vol_idx, const char* leaf, const char* canon, u64 flags)
+i64 OpenOnFat32Volume(core::Process* p, u8 vol_idx, u64 expected_mount, const char* leaf, const char* canon, u64 flags)
 {
-    // A retry happens only when a concurrent rename / unlink / recreate of
-    // `leaf` raced the O_TRUNC; nothing was modified by the failed attempt.
+    // A retry happens only when a concurrent create / rename / unlink of
+    // `leaf` raced this open; nothing was modified by the failed attempt.
     constexpr u32 kMaxAttempts = 4;
     for (u32 attempt = 0; attempt < kMaxAttempts; ++attempt)
     {
         bool retry = false;
-        const i64 rc = OpenOnFat32VolumeOnce(p, vol_idx, leaf, canon, flags, &retry);
+        const i64 rc = OpenOnFat32VolumeOnce(p, vol_idx, expected_mount, leaf, canon, flags, &retry);
         if (!retry)
             return rc;
     }
     return kEIO;
 }
 
-i64 StatFat32Path(u8 vol_idx, const char* leaf, u8* out_stat_144)
+i64 StatFat32Path(u8 vol_idx, u64 expected_mount, const char* leaf, u8* out_stat_144)
 {
     const fs::fat32::Volume* v = fs::fat32::Fat32Volume(vol_idx);
     if (v == nullptr)
         return kENOENT;
-    if (leaf == nullptr || leaf[0] == '\0' || (leaf[0] == '/' && leaf[1] == '\0'))
+    const bool is_vol_root = (leaf == nullptr || leaf[0] == '\0' || (leaf[0] == '/' && leaf[1] == '\0'));
+    fs::fat32::DirEntry entry{};
+    if (!fs::fat32::Fat32LookupPath(v, is_vol_root ? "/" : leaf, &entry) ||
+        (expected_mount != 0u && entry.mount_incarnation != expected_mount))
+        return kENOENT;
+    if (is_vol_root)
     {
-        FillStatRaw(out_stat_144, v->root_cluster, 0x41EDu, 0, 0, Fat32StDevForVolume(vol_idx));
+        const LinuxFileId id = LinuxFat32RootId(vol_idx, entry.first_cluster);
+        FillStatRaw(out_stat_144, id.ino, 0x41EDu, 0, 0, id.dev);
         return 0;
     }
-    fs::fat32::DirEntry entry{};
-    if (!fs::fat32::Fat32LookupPath(v, leaf, &entry))
-        return kENOENT;
     FillStatFromEntry(entry, out_stat_144, vol_idx);
     return 0;
 }
@@ -1196,33 +1254,6 @@ i64 LinuxWriteVirtualFile(core::Process* p, const core::Process::LinuxFd& snap, 
     }
 }
 
-namespace
-{
-// Permission bits fstat reports for a directory snapshot fd (state 11): a
-// DuetFS directory's stored mode (owner decision 2026-12-13), else 0755.
-// GAP: judged by the path the fd was opened with (directory snapshot fds
-// carry no backend node), so a directory renamed since reports whatever now
-// holds that path -- revisit if directory fds gain a backend tag.
-u32 LinuxDirFdPerm(const core::Process* p, const char* dir_path)
-{
-    constexpr u32 kDirDefault = 0755;
-    if (p == nullptr || dir_path == nullptr || dir_path[0] != '/')
-        return kDirDefault;
-    fs::VfsBackendTarget mapped{};
-    if (!fs::VfsMapPathForProcess(p, dir_path, 256, &mapped) || mapped.backend != fs::VfsBackend::DuetFs)
-        return kDirDefault;
-    const fs::VfsNode vnode = fs::VfsResolveForProcess(p, dir_path, 256);
-    if (vnode.backend != fs::VfsBackend::DuetFs || vnode.duetfs_kind != fs::duetfs::kKindDir)
-        return kDirDefault;
-    // The resolve's lookup carried the mode; ask by node id only when it did not.
-    const u32 perm = vnode.duetfs_mode_known
-                         ? vnode.duetfs_mode
-                         : fs::duetfs::DuetFsNodeModeOr(vnode.duetfs_block_handle, vnode.duetfs_node_id, kDirDefault,
-                                                        vnode.expected_block_generation);
-    return perm & fs::duetfs::kModePermMask;
-}
-} // namespace
-
 static bool FillStatFromSnapshotUntimed(core::Process* p, const core::Process::LinuxFd& snap, u8* out_stat_144)
 {
     if (out_stat_144 == nullptr)
@@ -1252,12 +1283,16 @@ static bool FillStatFromSnapshotUntimed(core::Process* p, const core::Process::L
             u32 perm = fs::RamVolDefaultMode(false, false);
             if (!fs::RamVolStatNode(snap.vfs_object, &live_size, &is_dir, &sealed, &perm))
                 return false;
-            FillStatRaw(out_stat_144, snap.vfs_object, (is_dir ? 0x4000u : 0x8000u) | perm, live_size, 0, 3);
+            const LinuxFileId id = LinuxRamVolFileId(snap.vfs_object);
+            FillStatRaw(out_stat_144, id.ino, (is_dir ? 0x4000u : 0x8000u) | perm, live_size, 0, id.dev);
             return true;
         }
         case core::Process::kLinuxFdBackingRamfs:
-            FillStatRaw(out_stat_144, 0x400ull, 0x816Du /* S_IFREG | 0555 */, snap.size, 0, 4);
+        {
+            const LinuxFileId id = LinuxRamfsFileId(snap.path);
+            FillStatRaw(out_stat_144, id.ino, 0x816Du /* S_IFREG | 0555 */, snap.size, 0, id.dev);
             return true;
+        }
         case core::Process::kLinuxFdBackingDuetFs:
         {
             // The node's stored mode while the fd's node is still that file.
@@ -1293,12 +1328,15 @@ static bool FillStatFromSnapshotUntimed(core::Process* p, const core::Process::L
             fs::fat32::DirEntry e{};
             e.first_cluster = snap.first_cluster;
             e.size_bytes = snap.size;
-            // Live entry (size, chain, and on-disk mtime_date / mtime_time) of
-            // a slot-identified FAT32 file so fstat agrees with path stat.
+            e.slot_pos = snap.vfs_object;
+            e.slot_gen = snap.vfs_generation;
+            // Live entry (size, chain, on-disk mtime_date / mtime_time and the
+            // directory slot it has now) of a slot-identified FAT32 file so
+            // fstat agrees with path stat, also after a rename.
             fs::fat32::DirEntry live{};
             if (snap.vfs_backing == core::Process::kLinuxFdBackingFat32 && snap.vfs_object != 0 &&
-                fs::Fat32LiveEntryFor(fs::fat32::Fat32Volume(snap.vfs_volume), snap.path, snap.vfs_object,
-                                      snap.vfs_generation, &live))
+                fs::fat32::Fat32CurrentEntryAtSlot(fs::fat32::Fat32Volume(snap.vfs_volume), snap.vfs_object,
+                                                   snap.vfs_generation, &live))
             {
                 e = live;
             }
@@ -1314,7 +1352,8 @@ static bool FillStatFromSnapshotUntimed(core::Process* p, const core::Process::L
         FillStatRaw(out_stat_144, 0x6000ull + snap.first_cluster, 0xC1FFu /* S_IFSOCK | 0777 */, 0, 0, 0);
         return true;
     case 11:
-        FillStatRaw(out_stat_144, 0xB000ull + snap.first_cluster, 0x4000u | LinuxDirFdPerm(p, snap.path), 4096, 0, 0);
+        if (!LinuxDirFdStat(p, snap.path, out_stat_144))
+            FillStatRaw(out_stat_144, 0xB000ull + snap.first_cluster, 0x41EDu /* S_IFDIR | 0755 */, 4096, 0, 0);
         return true;
     case 14:
         FillStatRaw(out_stat_144, 0xE000ull + snap.first_cluster, 0x81A4u /* S_IFREG | 0644 */,
@@ -1454,28 +1493,19 @@ static i64 StatCanonicalPathUntimed(core::Process* p, const char* canon, bool fo
             if (fs::routing::IsKernelPrivateRamVolPath(canon) ||
                 fs::routing::IsKernelPrivateRamVolPath(mapped.backend_path))
                 return kEACCES;
-            if (!follow_final_symlink && fs::RamVolIsSymlink(mapped.backend_path))
-            {
-                char target[256];
-                const i64 tlen = fs::RamVolReadlink(mapped.backend_path, target, sizeof(target));
-                FillStatRaw(out_stat_144, 0x310ull, 0xA1FFu /* S_IFLNK | 0777 */, tlen > 0 ? static_cast<u64>(tlen) : 0,
-                            0, 3);
-                return 0;
-            }
-            u64 sz = 0;
-            bool is_dir = false;
-            bool sealed = false;
-            if (!fs::RamVolStat(mapped.backend_path, &sz, &is_dir, &sealed))
+            fs::RamVolNodeInfo info{};
+            if (!fs::RamVolLstat(mapped.backend_path, &info))
                 return kENOENT;
-            u32 perm = fs::RamVolDefaultMode(is_dir, false);
-            (void)fs::RamVolMode(mapped.backend_path, &perm);
-            FillStatRaw(out_stat_144, 0x300ull, (is_dir ? 0x4000u : 0x8000u) | perm, sz, 0, 3);
+            const LinuxFileId id = LinuxRamVolFileId(info.id);
+            const u32 mode = (!follow_final_symlink && info.is_symlink) ? 0xA1FFu /* S_IFLNK | 0777 */
+                                                                        : (info.is_dir ? 0x4000u : 0x8000u) | info.mode;
+            FillStatRaw(out_stat_144, id.ino, mode, info.size, 0, id.dev);
             return 0;
         }
         if (mapped.backend == fs::VfsBackend::Fat32)
         {
             const char* leaf = (mapped.backend_path[0] == '/') ? (mapped.backend_path + 1) : mapped.backend_path;
-            return StatFat32Path(static_cast<u8>(mapped.handle), leaf, out_stat_144);
+            return StatFat32Path(static_cast<u8>(mapped.handle), mapped.expected_mount_incarnation, leaf, out_stat_144);
         }
         if (mapped.backend == fs::VfsBackend::DuetFs)
         {
@@ -1573,12 +1603,8 @@ static i64 StatCanonicalPathUntimed(core::Process* p, const char* canon, bool fo
             return kEACCES;
         }
         const bool is_dir = fs::RamfsIsDir(rn);
-        if (!is_dir || !LinuxFat32MountVisible(p))
-        {
-            FillStatRaw(out_stat_144, 0x400ull, is_dir ? 0x41EDu : 0x816Du, is_dir ? 0 : fs::RamfsFileSize(rn), 0, 4);
-            return 0;
-        }
-        FillStatRaw(out_stat_144, 0x400ull, 0x41EDu, 0, 0, 4);
+        const LinuxFileId id = LinuxRamfsFileId(canon);
+        FillStatRaw(out_stat_144, id.ino, is_dir ? 0x41EDu : 0x816Du, is_dir ? 0 : fs::RamfsFileSize(rn), 0, id.dev);
         return 0;
     }
 
@@ -1586,7 +1612,7 @@ static i64 StatCanonicalPathUntimed(core::Process* p, const char* canon, bool fo
     //    disabled when process has a custom VfsNode root or global root pivot).
     if (const i64 ferr = LinuxFat32FallbackError(p, canon); ferr != 0)
         return ferr;
-    return StatFat32Path(0, StripFatPrefix(canon), out_stat_144);
+    return StatFat32Path(0, 0u, StripFatPrefix(canon), out_stat_144);
 }
 
 // The stat entry points: the untimed fill above, then the timestamp overlay
@@ -1756,6 +1782,25 @@ i64 OpenCanonicalPath(core::Process* p, const char* canon, u64 flags, bool follo
             bool is_dir = false;
             bool sealed = false;
             bool exists = fs::RamVolStatWithNode(mapped.backend_path, &sz, &is_dir, &sealed, &ram_node_id);
+            // Hold the file from here until the descriptor has its own
+            // reference (LinuxFdPrepare). Unlinked since the stat: no such file.
+            struct NodeHold
+            {
+                u64 id = 0;
+                bool Take(u64 node)
+                {
+                    id = fs::RamVolNodeAcquireById(node) ? node : 0;
+                    return id != 0;
+                }
+                ~NodeHold()
+                {
+                    if (id != 0)
+                        fs::RamVolNodeRelease(id);
+                }
+            } hold;
+            if (exists && ram_node_id != 0 && !hold.Take(ram_node_id))
+                exists = false;
+            LinuxFdClaim claim;
             if (!exists)
             {
                 if ((flags & kO_CREAT) == 0)
@@ -1771,6 +1816,9 @@ i64 OpenCanonicalPath(core::Process* p, const char* canon, u64 flags, bool follo
                     return kEACCES;
                 if (::duetos::security::PersistenceCheck(mapped.backend_path, "open-O_CREAT"))
                     return kEACCES;
+                if (const i64 err = claim.Take(p, core::Process::kLinuxFdBackingRamVol, 0, LinuxOpenStatusFlags(flags));
+                    err != 0)
+                    return err;
                 // GAP: RamVol creates ignore the requested mode and umask — revisit when RamVol create takes a mode.
                 if ((flags & kO_EXCL) != 0)
                 {
@@ -1792,6 +1840,8 @@ i64 OpenCanonicalPath(core::Process* p, const char* canon, u64 flags, bool follo
                 sz = 0;
                 is_dir = false;
                 sealed = false;
+                if (!hold.Take(ram_node_id))
+                    return kENOENT; // created, and unlinked by another task already
                 LinuxFileTimesNoteCreate(p, canon, LinuxNowFiletime());
                 fs::FsWatchPublishOnVolume(fs::FsWatchVolume{static_cast<u32>(mapped.backend), mapped.handle},
                                            mapped.backend_path, fs::FsWatchMask::kCreate);
@@ -1806,7 +1856,7 @@ i64 OpenCanonicalPath(core::Process* p, const char* canon, u64 flags, bool follo
                 const u64 acc = flags & kO_ACCMODE;
                 if (acc == kO_WRONLY || acc == kO_RDWR)
                     return kEISDIR;
-                return OpenDirSnapshotFd(p, canon, canon, flags);
+                return OpenDirSnapshotFd(p, nullptr, canon, flags);
             }
             if ((flags & kO_DIRECTORY) != 0)
                 return kENOTDIR;
@@ -1828,6 +1878,9 @@ i64 OpenCanonicalPath(core::Process* p, const char* canon, u64 flags, bool follo
                 }
                 if (::duetos::security::PersistenceCheck(mapped.backend_path, "open-O_TRUNC"))
                     return kEACCES;
+                if (const i64 err = claim.Take(p, core::Process::kLinuxFdBackingRamVol, 0, LinuxOpenStatusFlags(flags));
+                    err != 0)
+                    return err;
                 fs::VfsQuotaWriteGuard q_guard{};
                 if (q_guard.Lock(fs::VfsBackend::RamVol, 0u))
                 {
@@ -1865,7 +1918,7 @@ i64 OpenCanonicalPath(core::Process* p, const char* canon, u64 flags, bool follo
             payload.size = static_cast<u32>(sz);
             CopyCStringBounded(payload.path, sizeof(payload.path), mapped.backend_path);
             CopyCStringBounded(payload.times_path, sizeof(payload.times_path), canon);
-            return BindSimpleRegularFd(p, payload, flags);
+            return claim.Bind(p, payload, LinuxOpenStatusFlags(flags), (flags & kO_CLOEXEC) != 0);
         }
 
         if (mapped.backend == fs::VfsBackend::Fat32)
@@ -1879,10 +1932,12 @@ i64 OpenCanonicalPath(core::Process* p, const char* canon, u64 flags, bool follo
                     return kEROFS;
                 // The create half of O_CREAT: an existing name opens.
                 u8 sbuf[144];
-                if ((flags & kO_CREAT) != 0 && StatFat32Path(static_cast<u8>(mapped.handle), leaf, sbuf) != 0)
+                if ((flags & kO_CREAT) != 0 &&
+                    StatFat32Path(static_cast<u8>(mapped.handle), mapped.expected_mount_incarnation, leaf, sbuf) != 0)
                     return kEROFS;
             }
-            return OpenOnFat32Volume(p, static_cast<u8>(mapped.handle), leaf, canon, flags);
+            return OpenOnFat32Volume(p, static_cast<u8>(mapped.handle), mapped.expected_mount_incarnation, leaf, canon,
+                                     flags);
         }
 
         if (mapped.backend == fs::VfsBackend::DuetFs)
@@ -1894,8 +1949,15 @@ i64 OpenCanonicalPath(core::Process* p, const char* canon, u64 flags, bool follo
             }
             else
             {
+                LinuxFdClaim claim;
+                const auto take_fd = [&] {
+                    return claim.Take(p, core::Process::kLinuxFdBackingDuetFs, mapped.handle,
+                                      LinuxOpenStatusFlags(flags));
+                };
                 if (vnode.backend != fs::VfsBackend::DuetFs)
                 {
+                    if (const i64 err = (flags & kO_CREAT) != 0 ? take_fd() : 0; err != 0)
+                        return err;
                     const i64 crc = LinuxDuetFsOpenCreate(p, mapped, flags, mode, &vnode);
                     if (crc != 0)
                         return crc;
@@ -1918,7 +1980,7 @@ i64 OpenCanonicalPath(core::Process* p, const char* canon, u64 flags, bool follo
                     const u64 acc = flags & kO_ACCMODE;
                     if (acc == kO_WRONLY || acc == kO_RDWR)
                         return kEISDIR;
-                    return OpenDirSnapshotFd(p, canon, canon, flags);
+                    return OpenDirSnapshotFd(p, nullptr, canon, flags);
                 }
                 if ((flags & kO_DIRECTORY) != 0)
                     return kENOTDIR;
@@ -1949,6 +2011,8 @@ i64 OpenCanonicalPath(core::Process* p, const char* canon, u64 flags, bool follo
                         return kEIO;
                     if (dev.read_only != 0)
                         return kEROFS;
+                    if (const i64 err = take_fd(); err != 0)
+                        return err;
                     const u32 tst = fs::duetfs::duetfs_truncate(&dev, vnode.duetfs_node_id, 0);
                     if (tst != fs::duetfs::kStatusOk)
                     {
@@ -1985,7 +2049,7 @@ i64 OpenCanonicalPath(core::Process* p, const char* canon, u64 flags, bool follo
                     fs::duetfs::DuetFsNodeGeneration(vnode.duetfs_block_handle, vnode.duetfs_node_id);
                 payload.size = static_cast<u32>(vnode.duetfs_size_bytes);
                 CopyCStringBounded(payload.path, sizeof(payload.path), canon);
-                return BindSimpleRegularFd(p, payload, flags);
+                return claim.Bind(p, payload, LinuxOpenStatusFlags(flags), (flags & kO_CLOEXEC) != 0);
             }
         }
         else if (mapped.backend == fs::VfsBackend::Ext4 || mapped.backend == fs::VfsBackend::Ntfs ||
@@ -2003,7 +2067,7 @@ i64 OpenCanonicalPath(core::Process* p, const char* canon, u64 flags, bool follo
                 const u64 acc = flags & kO_ACCMODE;
                 if (acc == kO_WRONLY || acc == kO_RDWR)
                     return kEISDIR;
-                return OpenDirSnapshotFd(p, canon, canon, flags);
+                return OpenDirSnapshotFd(p, nullptr, canon, flags);
             }
             if ((flags & kO_DIRECTORY) != 0)
                 return kENOTDIR;
@@ -2042,9 +2106,14 @@ i64 OpenCanonicalPath(core::Process* p, const char* canon, u64 flags, bool follo
                 payload.vfs_backing = core::Process::kLinuxFdBackingExfat;
                 payload.vfs_volume = vnode.exfat_volume_idx;
                 payload.first_cluster = vnode.exfat_entry.first_cluster;
-                // exFAT is path-keyed; the generation is the volume's mount
-                // epoch (a remount or any mutation retires every identity).
-                payload.vfs_generation = fs::exfat::ExfatVolumeEpoch(vnode.exfat_volume_idx);
+                // exFAT is path-keyed; the generation is the mount epoch the
+                // path was resolved under. A mount that came in between the
+                // two resolves is not the one the path below names.
+                if (mapped.backend != fs::VfsBackend::Exfat || mapped.handle != vnode.exfat_volume_idx ||
+                    (mapped.expected_mount_incarnation != 0u &&
+                     mapped.expected_mount_incarnation != vnode.expected_mount_incarnation))
+                    return kEIO;
+                payload.vfs_generation = vnode.expected_mount_incarnation;
             }
             CopyCStringBounded(payload.path, sizeof(payload.path), mapped.backend_path);
             CopyCStringBounded(payload.times_path, sizeof(payload.times_path), canon);
@@ -2062,7 +2131,7 @@ i64 OpenCanonicalPath(core::Process* p, const char* canon, u64 flags, bool follo
                 const u64 acc = flags & kO_ACCMODE;
                 if (acc == kO_WRONLY || acc == kO_RDWR)
                     return kEISDIR;
-                return OpenDirSnapshotFd(p, canon, canon, flags);
+                return OpenDirSnapshotFd(p, nullptr, canon, flags);
             }
             if ((flags & kO_DIRECTORY) != 0)
                 return kENOTDIR;
@@ -2111,19 +2180,19 @@ i64 OpenCanonicalPath(core::Process* p, const char* canon, u64 flags, bool follo
                 fs::fat32::DirEntry probe{};
                 const bool is_root = (leaf[0] == '\0');
                 if (is_root || (fs::fat32::Fat32LookupPath(v0, leaf, &probe) && (probe.attributes & 0x10) != 0))
-                    return OpenOnFat32Volume(p, 0, leaf, canon, flags);
+                    return OpenOnFat32Volume(p, 0, 0u, leaf, canon, flags);
             }
         }
         const u64 acc = flags & kO_ACCMODE;
         if (acc == kO_WRONLY || acc == kO_RDWR)
             return kEISDIR;
-        return OpenDirSnapshotFd(p, canon, canon, flags);
+        return OpenDirSnapshotFd(p, nullptr, canon, flags);
     }
 
     // 7. Fallback: FAT32 volume 0 (handles "/HELLO.TXT", "/fat/...", "/lib64/...").
     if (const i64 ferr = LinuxFat32FallbackError(p, canon); ferr != 0)
         return ferr;
-    return OpenOnFat32Volume(p, 0, StripFatPrefix(canon), canon, flags);
+    return OpenOnFat32Volume(p, 0, 0u, StripFatPrefix(canon), canon, flags);
 }
 
 } // namespace

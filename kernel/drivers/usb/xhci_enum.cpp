@@ -201,6 +201,14 @@ bool DrainAndHoldConsumersImpl(DeviceState& dev, bool allow_quarantined, bool no
         }
         return false;
     };
+    // No report of this incarnation is taken any more, so nobody else will
+    // release the keys it holds. First, because the drain below may give up.
+    if (acquire_bounded(dev.hid_busy))
+    {
+        for (u32 e = 0u; e < kMaxHidInterfacesPerPort; ++e)
+            HidKeyboardReleaseAll(dev.hid_eps[e]);
+        __atomic_store_n(&dev.hid_busy, 0u, __ATOMIC_RELEASE);
+    }
     if (!wait_op_drained())
     {
         MarkDeviceDrainQuarantined(dev, pre_bump_token);
@@ -1011,7 +1019,7 @@ bool FetchHidReportDescriptorRaw(Runtime& rt, DeviceState* dev, const HidInterfa
 // from the primed TRB.
 bool ConfigureHidInterruptIn(Runtime& rt, DeviceState* dev, HidEndpoint* ep, const HidInterfaceRecord& iface)
 {
-    if (dev == nullptr || ep == nullptr || iface.ep_addr == 0)
+    if (dev == nullptr || ep == nullptr || (iface.ep_addr & kEpAddrNumberMask) == 0u)
         return false;
 
     const u16 xfer_mps = XhciSanitizeInterruptMaxPacket(iface.ep_max_packet);
@@ -1457,7 +1465,7 @@ bool ConfigureHubSlotContext(Runtime& rt, DeviceState* hub_dev, u8 int_ep_addr, 
     mm::PhysAddr ring_phys = 0;
     Trb* ring = nullptr;
     u8 dci = 0u;
-    if (int_ep_addr != 0u && int_mps != 0u)
+    if ((int_ep_addr & kEpAddrNumberMask) != 0u && int_mps != 0u)
     {
         void* ring_virt = nullptr;
         if (!AllocZeroPageForAc64(rt.ac64, &ring_phys, &ring_virt))
@@ -1640,6 +1648,8 @@ void EnumerateHubDownstream(Runtime& rt, ControllerInfo& info, PortRecord& hub_p
                               /*wIndex=*/0u, "HUB SET_HUB_DEPTH");
     }
 
+    // It answered its descriptor: an optional request it ignored before does not count.
+    hub_dev->ep0_timeouts = 0u;
     hub_dev->topology.is_hub = true;
     hub_dev->topology.hub_num_ports = hub_info.num_ports;
     hub_dev->topology.hub_ttt = hub_info.tt_think_time;
@@ -1667,12 +1677,18 @@ void EnumerateHubDownstream(Runtime& rt, ControllerInfo& info, PortRecord& hub_p
         (void)DoControlNoData(rt, hub_dev, /*bmRequestType=*/0x23u, kUsbHubReqSetFeature, kUsbHubFeatPortPower,
                               static_cast<u16>(p), "HUB SET_FEATURE(PORT_POWER)");
     }
+    if (Ep0GivenUp(*hub_dev))
+    {
+        KLOG_WARN_AV(::duetos::core::LogArea::USB, "drivers/usb/xhci", "hub stopped answering, ports not scanned; slot",
+                     static_cast<u64>(hub_dev->slot_id));
+        return;
+    }
     XhciBusyWaitMs(hub_info.power_on_good_ms);
 
     // Probe each downstream port, reset connected devices, and bring them up.
     for (u8 p = 1u; p <= hub_info.num_ports; ++p)
     {
-        if (XhciIsControllerGone(rt))
+        if (XhciIsControllerGone(rt) || XhciIsDeviceGone(*hub_dev) || Ep0GivenUp(*hub_dev))
             break;
 
         for (u32 b = 0u; b < 4u; ++b)

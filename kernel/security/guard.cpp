@@ -1069,10 +1069,10 @@ PromptChoice PromptUser(const ImageDescriptor& desc, const Report& r, u64 timeou
     // Only an authenticated admin with the login gate / lock screen down
     // may answer. Everyone else (no session, a non-admin session, the
     // login gate, early boot) gets a default-deny without a prompt: the
-    // prompt reads raw PS/2 + COM1, so otherwise anyone at the console,
+    // prompt reads the raw console keys, so otherwise anyone at the console,
     // or a process timing a spawn while the user types, could approve.
     // Role and console come from ONE auth snapshot, so they name one
-    // session. The prompt reads only PS/2 and COM1, so a drsh (Remote)
+    // session. The prompt reads only local keyboards and COM1, so a drsh (Remote)
     // session cannot answer it and gets no prompt: otherwise a network
     // admin session would let whoever is at the local keyboard approve.
     const duetos::core::AuthSessionSnapshot session = duetos::core::AuthCurrentSession();
@@ -1110,7 +1110,7 @@ PromptChoice PromptUser(const ImageDescriptor& desc, const Report& r, u64 timeou
     {
         ~PromptActiveGuard() { __atomic_store_n(&g_prompt_active, false, __ATOMIC_RELEASE); }
     } prompt_active_guard;
-    // Divert USB / Bluetooth HID keys to the prompt for its lifetime: they reach
+    // Divert USB, Bluetooth and virtio keys to the prompt for its lifetime: they reach
     // it through HidConsoleTryReadChar below and never the shell.
     struct HidCaptureGuard
     {
@@ -1178,7 +1178,7 @@ PromptChoice PromptUser(const ImageDescriptor& desc, const Report& r, u64 timeou
         // at 0x3F8 (LSR reads 0xFF), so a machine without COM1 never
         // yields a phantom serial key.
         const i32 serial = arch::SerialReadByteNonblocking();
-        // PS/2 and USB / Bluetooth HID are both the local console keyboard channel.
+        // PS/2 and the other keyboards (USB, Bluetooth, virtio) are both the local console keyboard channel.
         char keyboard = duetos::drivers::input::Ps2KeyboardTryReadChar();
         if (keyboard == 0)
             keyboard = duetos::drivers::input::HidConsoleTryReadChar();

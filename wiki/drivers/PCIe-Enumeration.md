@@ -236,12 +236,14 @@ mask, severity and Root Error Command registers are never written.
 `pcie_aer_inject_error` and reads the captured serial log;
 `tests/host/test_pci_aer.cpp` covers the decoder, the all-ones read, the burst
 rule and the HEST walk, and `test_pci_aer_poll.cpp` runs the poller itself
-(what `dmesg` prints from the ring, baseline after a rescan, an unusable or firmware-first HEST).
+(what `dmesg` prints from the ring, baseline after a rescan, an unusable or
+firmware-first HEST).
 
-GAPs: `_OSC` is never evaluated (the AML interpreter has no
-`CreateDWordField`); any firmware-first HEST entry disables polling for all
-functions, not only the one it names; functions outside ECAM (legacy
-`0xCF8` only) have no extended config space and are not watched.
+GAPs: `_OSC` is not evaluated, so AER control is not formally requested (the
+AML interpreter has `CreateDWordField` now, so the request can be built); any
+firmware-first HEST entry disables polling for all functions, not only the one
+it names; functions outside ECAM (legacy `0xCF8` only) have no extended config
+space and are not watched.
 
 ## Related Pages
 

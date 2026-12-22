@@ -34,6 +34,88 @@ namespace duetos::subsystems::graphics
 {
 
 using namespace internal;
+
+namespace
+{
+
+// Command tapes are kernel heap that a program pins for as long as it keeps the
+// buffer, so they are charged to the owner before they are allocated. Fixed
+// numbers on purpose: 16 MiB is dozens of full tapes, far more than a frame uses.
+constexpr u64 kMaxTapeBytesPerProcess = 16ull * 1024 * 1024;
+constexpr u64 kMaxTapeBytesGlobal = 48ull * 1024 * 1024;
+
+// One row per owner with a tape or a growth in flight; bytes == 0 marks a free
+// row. Keyed by pid rather than by slot because a buffer can be freed, and its
+// slot reused by another process, while a growth still holds its new tape.
+struct TapeCharge
+{
+    u64 pid;
+    u64 bytes;
+};
+TapeCharge g_tape_charges[kPoolCapacity]; // guarded by g_vk_lock
+
+bool ChargeTapeLocked(u64 pid, u64 bytes)
+{
+    TapeCharge* row = nullptr;
+    u64 total = 0;
+    for (TapeCharge& c : g_tape_charges)
+    {
+        total += c.bytes;
+        if (c.bytes != 0 && c.pid == pid)
+            row = &c;
+        else if (c.bytes == 0 && row == nullptr)
+            row = &c;
+    }
+    if (row == nullptr)
+        return false;
+    if (row->bytes + bytes > kMaxTapeBytesPerProcess || total + bytes > kMaxTapeBytesGlobal)
+        return false;
+    row->pid = pid;
+    row->bytes += bytes;
+    return true;
+}
+
+void RefundTapeLocked(u64 pid, u64 bytes)
+{
+    if (bytes == 0)
+        return;
+    for (TapeCharge& c : g_tape_charges)
+    {
+        if (c.bytes != 0 && c.pid == pid)
+        {
+            c.bytes -= (bytes < c.bytes) ? bytes : c.bytes;
+            return;
+        }
+    }
+}
+
+constexpr u64 TapeBytes(u32 capacity)
+{
+    return static_cast<u64>(capacity) * sizeof(CmdRecord);
+}
+
+} // namespace
+
+namespace internal
+{
+
+CmdRecord* DetachCmdBufferLocked(u32 slot)
+{
+    CmdBufferRecord& rec = g_cmdbuf_data[slot];
+    CmdRecord* const ops = rec.ops;
+    RefundTapeLocked(g_cmdbuf_pool.owner_pid[slot], TapeBytes(rec.op_capacity));
+    rec.state = CbState::Initial;
+    rec.is_secondary = false;
+    rec.record_error = VkResult::Success;
+    rec.op_count = 0;
+    rec.op_capacity = 0;
+    rec.ops = nullptr;
+    ++rec.generation;
+    return ops;
+}
+
+} // namespace internal
+
 // -------------------------------------------------------------------
 // Command pool + command buffer.
 // -------------------------------------------------------------------
@@ -93,13 +175,7 @@ VkResult VkAllocateCommandBuffers(VkDevice dev, VkCommandPool pool, u32 count, V
             for (u32 j = 0; j < i; ++j)
             {
                 const u32 rslot = SlotOf(out[j], kCmdBufBase);
-                auto& rrec = g_cmdbuf_data[rslot];
-                rrec.state = CbState::Initial;
-                rrec.is_secondary = false;
-                rrec.op_count = 0;
-                rrec.op_capacity = 0;
-                rrec.ops = nullptr;
-                ++rrec.generation;
+                (void)DetachCmdBufferLocked(rslot); // no tape yet: never left g_vk_lock
                 (void)PoolFree(g_cmdbuf_pool, rslot);
             }
             sync::SpinLockRelease(g_vk_lock, flags);
@@ -108,6 +184,7 @@ VkResult VkAllocateCommandBuffers(VkDevice dev, VkCommandPool pool, u32 count, V
         auto& rec = g_cmdbuf_data[slot];
         rec.state = CbState::Initial;
         rec.is_secondary = false;
+        rec.record_error = VkResult::Success;
         rec.op_count = 0;
         rec.op_capacity = 0;
         rec.ops = nullptr;
@@ -145,14 +222,7 @@ VkResult VkFreeCommandBuffers(VkDevice dev, VkCommandPool pool, u32 count, const
             const u32 slot = SlotOf(cbs[i], kCmdBufBase);
             if (PoolIsLiveForCaller(g_cmdbuf_pool, slot, caller))
             {
-                auto& rec = g_cmdbuf_data[slot];
-                ops_to_free = rec.ops;
-                rec.state = CbState::Initial;
-                rec.is_secondary = false;
-                rec.op_count = 0;
-                rec.op_capacity = 0;
-                rec.ops = nullptr;
-                ++rec.generation;
+                ops_to_free = DetachCmdBufferLocked(slot);
                 (void)PoolFree(g_cmdbuf_pool, slot);
             }
             sync::SpinLockRelease(g_vk_lock, flags);
@@ -177,6 +247,7 @@ VkResult VkBeginCommandBuffer(VkCommandBuffer cb)
     }
     auto& rec = g_cmdbuf_data[slot];
     rec.state = CbState::Recording;
+    rec.record_error = VkResult::Success;
     rec.op_count = 0;
     sync::SpinLockRelease(g_vk_lock, flags);
     return VkResult::Success;
@@ -194,9 +265,12 @@ VkResult VkEndCommandBuffer(VkCommandBuffer cb)
         sync::SpinLockRelease(g_vk_lock, flags);
         return VkResult::ErrorInitializationFailed;
     }
-    g_cmdbuf_data[slot].state = CbState::Executable;
+    const VkResult recorded = g_cmdbuf_data[slot].record_error;
+    // A buffer that lost a command must not run: the program would see a frame
+    // with holes and no error anywhere.
+    g_cmdbuf_data[slot].state = (recorded == VkResult::Success) ? CbState::Executable : CbState::Initial;
     sync::SpinLockRelease(g_vk_lock, flags);
-    return VkResult::Success;
+    return recorded;
 }
 
 VkResult VkResetCommandBuffer(VkCommandBuffer cb)
@@ -212,6 +286,7 @@ VkResult VkResetCommandBuffer(VkCommandBuffer cb)
         return VkResult::ErrorInitializationFailed;
     }
     g_cmdbuf_data[slot].state = CbState::Initial;
+    g_cmdbuf_data[slot].record_error = VkResult::Success;
     g_cmdbuf_data[slot].op_count = 0;
     sync::SpinLockRelease(g_vk_lock, flags);
     return VkResult::Success;
@@ -235,6 +310,7 @@ VkResult VkResetCommandPool(VkDevice dev, VkCommandPool pool, u32 flags)
         if (!PoolIsLiveForCaller(g_cmdbuf_pool, i, caller))
             continue;
         g_cmdbuf_data[i].state = CbState::Initial;
+        g_cmdbuf_data[i].record_error = VkResult::Success;
         g_cmdbuf_data[i].op_count = 0;
     }
     sync::SpinLockRelease(g_vk_lock, lflags);
@@ -270,6 +346,7 @@ VkResult AppendOp(VkCommandBuffer cb, const CmdRecord& op)
             }
             if (rec.op_count >= kCmdTapeCapacity)
             {
+                rec.record_error = VkResult::ErrorOutOfHostMemory;
                 sync::SpinLockRelease(g_vk_lock, flags);
                 return VkResult::ErrorOutOfHostMemory;
             }
@@ -284,13 +361,29 @@ VkResult AppendOp(VkCommandBuffer cb, const CmdRecord& op)
             if (needed_cap > kCmdTapeCapacity)
                 needed_cap = kCmdTapeCapacity;
             expected_gen = rec.generation;
+            // The old tape stays charged until it is replaced below: both exist
+            // for a moment.
+            if (!ChargeTapeLocked(caller, TapeBytes(needed_cap)))
+            {
+                rec.record_error = VkResult::ErrorOutOfHostMemory;
+                sync::SpinLockRelease(g_vk_lock, flags);
+                return VkResult::ErrorOutOfHostMemory;
+            }
             sync::SpinLockRelease(g_vk_lock, flags);
         }
 
         // Allocate grown command tape strictly outside g_vk_lock.
-        auto* new_ops = static_cast<CmdRecord*>(mm::KMalloc(static_cast<u64>(needed_cap) * sizeof(CmdRecord)));
+        auto* new_ops = static_cast<CmdRecord*>(mm::KMalloc(TapeBytes(needed_cap)));
         if (new_ops == nullptr)
+        {
+            const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+            RefundTapeLocked(caller, TapeBytes(needed_cap));
+            auto& rec = g_cmdbuf_data[slot];
+            if (rec.generation == expected_gen && rec.state == CbState::Recording)
+                rec.record_error = VkResult::ErrorOutOfHostMemory;
+            sync::SpinLockRelease(g_vk_lock, flags);
             return VkResult::ErrorOutOfHostMemory;
+        }
 
         CmdRecord* to_free = nullptr;
         VkResult result = VkResult::Success;
@@ -307,6 +400,7 @@ VkResult AppendOp(VkCommandBuffer cb, const CmdRecord& op)
             else if (rec.op_count >= kCmdTapeCapacity)
             {
                 to_free = new_ops;
+                rec.record_error = VkResult::ErrorOutOfHostMemory;
                 result = VkResult::ErrorOutOfHostMemory;
             }
             else if (rec.ops != nullptr && rec.op_count < rec.op_capacity)
@@ -326,11 +420,14 @@ VkResult AppendOp(VkCommandBuffer cb, const CmdRecord& op)
                 for (u32 i = 0; i < rec.op_count; ++i)
                     new_ops[i] = rec.ops[i];
                 to_free = rec.ops;
+                RefundTapeLocked(caller, TapeBytes(rec.op_capacity));
                 rec.ops = new_ops;
                 rec.op_capacity = needed_cap;
                 rec.ops[rec.op_count++] = op;
                 ++g_command_recorded;
             }
+            if (to_free == new_ops)
+                RefundTapeLocked(caller, TapeBytes(needed_cap));
             sync::SpinLockRelease(g_vk_lock, flags);
         }
 

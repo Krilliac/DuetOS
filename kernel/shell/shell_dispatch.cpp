@@ -666,7 +666,8 @@ void CmdRepeat(u32 argc, char** argv)
             ConsoleWriteln("REPEAT: BAD COUNT");
             return;
         }
-        n = n * 10 + static_cast<u32>(argv[1][i] - '0');
+        if (n <= 100) // past the cap below already: further digits cannot wrap it
+            n = n * 10 + static_cast<u32>(argv[1][i] - '0');
     }
     // Cap at 100 to keep the output bounded until we have
     // proper stdout throttling.
@@ -970,7 +971,11 @@ bool DrainPipeToBufferOrConsole(u32 pipe_idx, char* dst_buf, u32 dst_cap, u32* o
             return false;
         }
 
-        const i64 rc = ::duetos::ipc::PipeReadKernel(pipe_idx, chunk, sizeof(chunk));
+        // Wait one tick at most: a child that prints nothing must not hold off
+        // the interrupt check above until it ends.
+        const i64 rc = ::duetos::ipc::PipeReadKernelTimeout(pipe_idx, chunk, sizeof(chunk), 1);
+        if (rc == ::duetos::ipc::kPipeErrWouldBlock)
+            continue;
         if (rc == 0)
             return true;
         if (rc < 0)
@@ -1390,6 +1395,16 @@ void ExecuteMultiAbiPipeline(const char* line, u32 chain_index)
 
 } // namespace
 
+i32 ShellDrainAndWaitChild(u32 read_pipe, duetos::core::ScopedProcessRef& child, u64 pid)
+{
+    bool interrupted = false;
+    (void)DrainPipeToBufferOrConsole(read_pipe, nullptr, 0, nullptr, /*echo_console=*/true, &child, &pid, 1,
+                                     &interrupted);
+    ::duetos::ipc::PipeReleaseRead(read_pipe);
+    i32 exit_code = 1;
+    WaitForPipelineChildren(&child, &pid, 1, interrupted, &exit_code);
+    return exit_code;
+}
 
 // ============================================================
 // Cross-TU surface.
@@ -2888,6 +2903,11 @@ void Dispatch(char* line)
             CmdMount();
         return;
     }
+    if (StrEq(cmd, "quota"))
+    {
+        CmdQuota(argc, argv);
+        return;
+    }
     if (StrEq(cmd, "lsmod"))
     {
         CmdLsmod();
@@ -3384,6 +3404,11 @@ void Dispatch(char* line)
     if (StrEq(cmd, "beep"))
     {
         CmdBeep(argc, argv);
+        return;
+    }
+    if (StrEq(cmd, "narrator"))
+    {
+        CmdNarrator(argc, argv);
         return;
     }
     if (StrEq(cmd, "mkdir"))

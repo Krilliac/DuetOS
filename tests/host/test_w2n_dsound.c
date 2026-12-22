@@ -12,8 +12,22 @@
 
 #define GUARD 64
 
+/* A format the mixer cannot read is refused and the buffer keeps its own. */
+static void check_bad_format(void)
+{
+    /* WAVEFORMATEX: ADPCM, mono, 22050 Hz, 4 bits. */
+    static const unsigned char adpcm[18] = {2, 0, 1, 0, 0x22, 0x56, 0, 0, 0, 0, 0, 0, 0, 1, 4, 0, 0, 0};
+    DsBufferImpl b;
+    memset(&b, 0, sizeof(b));
+    b.freq = 44100u;
+    b.channels = 2u;
+    W2A_EXPECT(dsb_SetFormat(&b, adpcm) == (HRESULT)0x88780064UL); /* DSERR_BADFORMAT */
+    W2A_EXPECT(b.freq == 44100u && b.channels == 2u);
+}
+
 int main(void)
 {
+    check_bad_format();
     DsBufferImpl buf;
     memset(&buf, 0, sizeof(buf));
     buf.bytes = 4096;

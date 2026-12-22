@@ -227,7 +227,7 @@ void HidKeyboardReportInject(HidEndpoint& ep, const u8* report, u32 len)
 
     if (decoded.modifiers != ep.prev_nkro_mod)
     {
-        KeyboardInjectEvent(HidKeyboardMakeEvent(0u, decoded.modifiers, false));
+        HidKeyboardDeliverEvent(HidKeyboardMakeEvent(0u, decoded.modifiers, false));
     }
 
     for (u8 i = 0u; i < ep.prev_nkro_count; ++i)
@@ -237,7 +237,7 @@ void HidKeyboardReportInject(HidEndpoint& ep, const u8* report, u32 len)
             continue;
         const KeyEvent ev = HidKeyboardKeyEvent(&ep.held_keys, usage, decoded.modifiers, true);
         if (ev.code != kKeyNone)
-            KeyboardInjectEvent(ev);
+            HidKeyboardDeliverEvent(ev);
     }
 
     for (u8 i = 0u; i < decoded.usage_count; ++i)
@@ -247,13 +247,31 @@ void HidKeyboardReportInject(HidEndpoint& ep, const u8* report, u32 len)
             continue;
         const KeyEvent ev = HidKeyboardKeyEvent(&ep.held_keys, usage, decoded.modifiers, false);
         if (ev.code != kKeyNone)
-            KeyboardInjectEvent(ev);
+            HidKeyboardDeliverEvent(ev);
     }
 
     ep.prev_nkro_mod = decoded.modifiers;
     ep.prev_nkro_count = decoded.usage_count;
     for (u8 i = 0u; i < decoded.usage_count; ++i)
         ep.prev_nkro_usages[i] = decoded.usages[i];
+}
+
+void HidKeyboardReleaseAll(HidEndpoint& ep)
+{
+    using namespace duetos::drivers::input;
+    const u8 none_held[8] = {};
+    HidKeyboardBootReportStep(ep.prev, none_held, &ep.held_keys); // no events when nothing was held
+
+    if (ep.prev_nkro_mod != 0u)
+        HidKeyboardDeliverEvent(HidKeyboardMakeEvent(0u, 0u, false));
+    for (u8 i = 0u; i < ep.prev_nkro_count; ++i)
+    {
+        const KeyEvent ev = HidKeyboardKeyEvent(&ep.held_keys, ep.prev_nkro_usages[i], 0u, true);
+        if (ev.code != kKeyNone)
+            HidKeyboardDeliverEvent(ev);
+    }
+    ep.prev_nkro_mod = 0u;
+    ep.prev_nkro_count = 0u;
 }
 
 } // namespace duetos::drivers::usb::xhci::internal

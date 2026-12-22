@@ -18,7 +18,6 @@
 #define DUETPKG_SHA256_BYTES 32u
 #define DUETPKG_SHA256_BLOCK_BYTES 64u
 #define DUETPKG_SHA256_HEX_LEN 64u
-#define DUETPKG_MAX_PACKAGE_BYTES (4u * 1024u * 1024u)
 
 typedef struct DuetPkgSha256Ctx
 {

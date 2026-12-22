@@ -688,9 +688,15 @@ bool FillTargetFromMount(const MountEntry* me, const char* sub, VfsBackendTarget
         {
             return false;
         }
+        if (me->expected_mount_incarnation != 0u &&
+            exfat::ExfatVolumeEpoch(me->block_handle - 1u) != me->expected_mount_incarnation)
+        {
+            return false;
+        }
         out_target->backend = VfsBackend::Exfat;
         out_target->handle = me->block_handle - 1u;
         out_target->read_only = true;
+        out_target->expected_mount_incarnation = me->expected_mount_incarnation;
         return VfsJoinSubtreePath("/", sub, 4096u, out_target->backend_path, sizeof(out_target->backend_path));
     case FsType::Smb2:
         if (me->block_handle == net::smb2::kSmb2InvalidHandle)
@@ -1108,16 +1114,17 @@ i64 VfsQuotaReserveLocked(const core::Process* proc, u64 old_size_bytes, u64 new
     {
         return 0;
     }
+    if (proc == nullptr)
+    {
+        return 0; // a kernel task is never charged (fs/quota_hooks.h)
+    }
     // GAP: RamVol and FAT32 carry no per-file owner UID, so quota charges and
     // releases bill the calling process's fs_uid (uid 0 when unavailable).
     u32 uid = 0u;
-    if (proc != nullptr)
+    core::CredentialSnapshot cred{};
+    if (core::CredentialInspectExact(proc->credentials, &cred))
     {
-        core::CredentialSnapshot cred{};
-        if (core::CredentialInspectExact(proc->credentials, &cred))
-        {
-            uid = cred.security.fs_uid;
-        }
+        uid = cred.security.fs_uid;
     }
     const u64 now_tick = time::TickCount();
     quota::QuotaReservation q_res{};
@@ -1529,9 +1536,20 @@ bool VfsMapPathFromNode(const VfsNode& root_node, const char* path, u64 path_max
                 return false;
             }
         }
-        const char* base = (root_node.backend_path[0] == '/')
-                               ? root_node.backend_path
-                               : ((root_node.fat32_entry.first_cluster == vol->root_cluster) ? "/" : nullptr);
+        const char* base = (root_node.backend_path[0] == '/') ? root_node.backend_path : nullptr;
+        if (base == nullptr)
+        {
+            // The root entry is copied together with its mount, under the
+            // volume lock: an unmount may be rewriting `*vol` right now.
+            fat32::DirEntry vol_root{};
+            if (fat32::Fat32LookupPath(vol, "/", &vol_root) &&
+                vol_root.first_cluster == root_node.fat32_entry.first_cluster &&
+                (root_node.expected_mount_incarnation == 0u ||
+                 vol_root.mount_incarnation == root_node.expected_mount_incarnation))
+            {
+                base = "/";
+            }
+        }
         if (base == nullptr)
         {
             return false;
@@ -1567,20 +1585,22 @@ bool VfsMapPathFromNode(const VfsNode& root_node, const char* path, u64 path_max
     }
     if (root_node.backend == VfsBackend::Exfat)
     {
-        const exfat::Volume* vol = exfat::ExfatVolumeByIndex(root_node.exfat_volume_idx);
-        if (vol == nullptr)
+        exfat::VolumeInfo info{};
+        if (root_node.expected_mount_incarnation == 0u ||
+            !exfat::ExfatVolumeInfo(root_node.exfat_volume_idx, root_node.expected_mount_incarnation, &info))
         {
             return false;
         }
         const char* base = (root_node.backend_path[0] == '/')
                                ? root_node.backend_path
-                               : ((root_node.exfat_entry.first_cluster == vol->first_cluster_of_root) ? "/" : nullptr);
+                               : ((root_node.exfat_entry.first_cluster == info.first_cluster_of_root) ? "/" : nullptr);
         if (base == nullptr)
         {
             return false;
         }
         out_target->handle = root_node.exfat_volume_idx;
         out_target->read_only = true;
+        out_target->expected_mount_incarnation = root_node.expected_mount_incarnation;
         return VfsJoinSubtreePath(base, path, path_max, out_target->backend_path, sizeof(out_target->backend_path));
     }
     if (root_node.backend == VfsBackend::Ext4)

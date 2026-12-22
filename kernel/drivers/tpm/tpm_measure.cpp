@@ -8,17 +8,8 @@
 #include "drivers/tpm/tpm.h"
 #include "drivers/tpm/tpm_seal.h"
 #include "drivers/tpm/tpm_wire.h"
-#if defined(DUETOS_HOST_TEST) || defined(DUETOS_HOSTED_TEST)
-#ifndef DUETOS_GIT_HASH
-#define DUETOS_GIT_HASH "host-test"
-#endif
-#ifndef DUETOS_GIT_BRANCH
-#define DUETOS_GIT_BRANCH "host-branch"
-#endif
-#else
-#include "duetos_build_info.h"
-#endif
 #include "log/klog.h"
+#include "util/build_config.h"
 #include "util/cmdline.h"
 
 namespace duetos::drivers::tpm
@@ -523,7 +514,7 @@ void TpmMeasureBoot(const char* cmdline)
     //    lanes. The build TIMESTAMP is deliberately excluded — it
     //    changes on every rebuild of identical source and would make
     //    the tripwire fire on a no-op recompile.
-    const char* identity = DUETOS_GIT_HASH " " DUETOS_GIT_BRANCH;
+    const char* identity = core::BuildGitHashAndBranch();
     if (!MeasureInto(kPcrKernelIdentity, reinterpret_cast<const u8*>(identity), StringLength(identity, 256)))
     {
         StoreState(BootIntegrity::NotMeasured);

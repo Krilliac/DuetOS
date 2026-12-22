@@ -71,6 +71,12 @@ IrqFlags SpinLockAcquire(SpinLock&)
 void SpinLockRelease(SpinLock&, IrqFlags) {}
 } // namespace duetos::sync
 
+// Ends the thread for user space; this test has no user space.
+namespace duetos::subsystems::linux::internal
+{
+void LinuxOnThreadExitClearTid() {}
+} // namespace duetos::subsystems::linux::internal
+
 namespace duetos::sched
 {
 // The fields the extracted functions read.

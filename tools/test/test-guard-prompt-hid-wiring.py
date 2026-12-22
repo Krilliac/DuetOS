@@ -2,8 +2,10 @@
 """Contract: the Security Guard consent prompt can be answered from a USB HID keyboard.
 
 Pins the call sites a host test cannot reach:
-  - the HID report handler (hid_keyboard.cpp) offers each newly pressed ASCII key to
-    HidConsoleOfferChar before delivering it to the shell;
+  - the one HID delivery step (HidKeyboardDeliverEvent in hid_keyboard.cpp) offers each
+    newly pressed ASCII key to HidConsoleOfferChar before delivering it to the shell;
+  - every local keyboard transport (USB boot + NKRO, Bluetooth, virtio) delivers through
+    that step and never calls KeyboardInjectEvent itself;
   - guard.cpp arms the capture for the prompt's lifetime (HidConsoleCaptureBegin/End),
     drains it in FlushPromptInput, and reads it in the key poll after PS/2;
   - the prompt claims g_prompt_active with an atomic exchange (one prompt at a time);
@@ -29,8 +31,15 @@ def need(cond, msg):
 
 need("HidConsoleOfferChar(" in hid, "hid_keyboard.cpp never offers a key to HidConsoleOfferChar")
 m = re.search(r"HidConsoleOfferChar\(.*?KeyboardInjectEvent\(", hid, re.S)
-need(m is not None, "HidConsoleOfferChar must run before KeyboardInjectEvent in HidKeyboardDiffAndInject")
-need("!evs[i].is_release" in hid, "HID offer must skip release edges")
+need(m is not None, "HidConsoleOfferChar must run before KeyboardInjectEvent in HidKeyboardDeliverEvent")
+need("!ev.is_release" in hid, "HID offer must skip release edges")
+need(len(re.findall(r"\bKeyboardInjectEvent\(", hid)) == 1, "hid_keyboard.cpp must inject in HidKeyboardDeliverEvent only")
+for path in ("kernel/drivers/usb/xhci_input.cpp", "kernel/drivers/virtio/virtio_input.cpp",
+             "kernel/net/bluetooth/hid.cpp"):
+    code = re.sub(r"//[^\n]*|/\*.*?\*/", "", (root / path).read_text(encoding="utf-8"), flags=re.S)
+    need(re.search(r"\b(HidKeyboardDeliverEvent|HidKeyboardBootReportStep|HidKeyboardDiffAndInject)\(", code) is not None,
+         f"{path} does not use the shared HID delivery step")
+    need(re.search(r"\bKeyboardInjectEvent\(", code) is None, f"{path} bypasses the prompt capture")
 need("HidConsoleCaptureBegin()" in guard and "HidConsoleCaptureEnd()" in guard,
      "guard.cpp must arm/disarm the HID capture around the prompt")
 need(guard.count("HidConsoleTryReadChar()") >= 2, "guard.cpp must read AND flush the HID capture queue")

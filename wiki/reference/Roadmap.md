@@ -377,6 +377,20 @@ volumes and native DuetFS v9 are live — see [VFS](../filesystem/VFS.md),
   real-device backends, multi-monitor mode-set.
 - **Owner:** `kernel/drivers/gpu/intel_{gpu,ggtt,gpu_cmds,forcewake,display}.{h,cpp}`.
 
+### I2C-HID touchpads — first laptop run and what follows it
+
+The polled driver is in ([Input](../drivers/Input.md#built-in-touchpads-hid-over-i2c)),
+unverified on silicon. Only a laptop can show that the bus timing fits the
+real input clock, that the controller wakes from D3 and LPSS reset, that the
+pad accepts the mode switch, and that pointer speed feels right. Open:
+
+- **ACPI device initialisation:** run `_INI`, answer `_OSI`, and walk
+  conditional definitions. Many laptops choose the touchpad's `_CRS` branch
+  by a variable set there; until then those touchpads are not found.
+- **GPIO interrupt** instead of polling (needs an Intel and an AMD GPIO
+  controller driver).
+- **Shared-bus semaphores** for `AMDI0019` and `80860F41` controllers.
+
 ### Brightness — per-vendor register backlight
 
 - **Residual:** AMD native backlight (GAP in `power/backlight.h`; the DCN
@@ -840,7 +854,7 @@ and [RBAC and Elevation](../security/RBAC-and-Elevation.md).)
 ### Accessibility — screen reader + on-screen keyboard
 
 - **Landed:** Magnifier, docked 4-layer On-Screen Keyboard (`kernel/drivers/video/osk.{h,cpp}`, `[osk-selftest] PASS`, Wave 19), AT-SPI-equivalent 64-node accessibility tree + screen-reader narrator queue (`kernel/accessibility/screen_reader.{h,cpp}`, `[i18n-ime-a11y-selftest] PASS`, Wave 20), Wave 21 `A11yCompositorBridge` (`kernel/accessibility/a11y_compositor.{h,cpp}`, `[i18n-a11y-bridge-selftest] PASS`), and Wave 22 live widget/window focus hooks + audio-cue narration draining (`kernel/i18n/live_ui_hooks.{h,cpp}`, `kernel/drivers/video/widget.cpp`, `[ime-a11y-hooks-selftest] PASS`, `tests/host/test_ime_a11y_live_hooks_wave22.cpp`).
-- **Residual:** spoken phoneme/TTS synthesis engine over HDA/USB audio beyond tone cues (the engine must not be GPL); until then narrator output is the on-screen caption strip only, with no serial / braille sink. App reports are per app and still thin: Calculator reports its display, Files the selected row, Notes focus entering the find box, Settings its toggle; other apps and other widgets report nothing yet. The OSK is not painted or clickable while the GUI login gate is up.
+- **Residual:** narrator speech ([Narrator Speech](../subsystems/Narrator-Speech.md)) is English only and has no rate / volume control in Settings (only the `narrator` command); no braille sink. App reports are per app and still thin: Calculator reports its display, Files the selected row, Notes focus entering the find box, Settings its toggle; other apps and other widgets report nothing yet. The OSK is not painted or clickable while the GUI login gate is up.
 
 ---
 
@@ -1251,8 +1265,8 @@ and fibers have all landed — see [PE Loader](../subsystems/PE-Loader.md),
 - **Secure Boot chain verification.**
 - **Bluetooth / Touchpad / UVC / Printer / SDHCI / USB4 / Wired NICs / NPU
   (HW bring-up residuals):** freestanding protocol/driver stacks and host
-  tests landed across Waves 19–23; physical radio pairing, I2C/USB PTP
-  hardware binding, live USB isochronous/bulk camera/printer transfers,
+  tests landed across Waves 19–23; physical radio pairing, USB PTP
+  hardware binding, a laptop run of the I2C-HID touchpad driver, live USB isochronous/bulk camera/printer transfers,
   bare-metal NIC/SDHCI/USB4 silicon bring-up, Bluetooth `bt_host` SCO wiring +
   HFP audio bridge, Bluetooth UART ACPI serdev (`BCM2E*`/`OBDA*`/`INT33E*`) +
   LPSS/DesignWare HS-UART + UART vendor patch download + H:5 reliable link
@@ -1276,6 +1290,7 @@ TRIM/discard, multi-namespace NVMe, software RAID, `fs_watch`, SMB2/3 client,
 disk quotas, and NFSv3 client have all landed — see owning pages under
 `wiki/filesystem/` and `wiki/networking/`.)
 
+- **Disk quota coverage.** Quotas work on FAT32 and RamVol, per uid ([VFS](../filesystem/VFS.md#disk-quotas)). Open: per-account limits (today a limit has an effect on uid 0 only, the system services: programs a user starts run as 65534 and see no mounted volume); DuetFS create / unlink hooks; per-file owners so refunds reach the right user and usage can be recounted (`GAP:` in `kernel/fs/quota_policy.h`).
 - **Folder rename through the Linux and Win32 calls on FAT32.** Files renames and moves folders in place (`Fat32RenameDirAtPath`), but `rename(2)` and `MoveFile` on a FAT32 folder are refused: those callers check two paths, not the canary / persistence rules for every entry inside (`trash::DirMove` does). Give them that walk first.
 - **Folder copies lose times and attributes; bounds.** A Files folder copy carries no timestamps or attribute bits (`GAP:` in `trash.cpp` above `TreeWork`), and copy / delete refuse trees deeper than 16 levels or folders with 128 or more entries. ImageView cannot open images from memory (RAM / DuetFS / Trash images open in HexView).
 - **Notes save off the compositor lock.** `notes_persist.cpp` `SaveConfirmed` / `NotesSave` make FAT32 calls under the compositor lock, and those wait for the volume without a bound; while the Files worker holds the volume for a folder-tree copy / move / delete, Ctrl+S in Notes freezes every window until the job ends. Run the save on a worker like the Files job (or take a short bounded volume hold, which needs the save path's serial lines moved out of the hold); a single-file Files copy / move is also screened before the volume hold, not under it (`files.cpp` `TrashJobWorker`).
@@ -1359,7 +1374,7 @@ profiler have landed — see [Live Updates](../tooling/Live-Updates.md) and
   live network RDP transport (needs server-side TLS/CredSSP + certificate
   provisioning first; any listener ships off by default) and on-target
   `duet-pkg` remote HTTP/HTTPS fetch, Ed25519 detached signature verification,
-  and TOML manifest/dep resolution (on-target `duet-pkg` v0.2.0-pinned now ships
+  and TOML manifest/dep resolution (on-target `duet-pkg` v0.3.0-pinned now ships
   SHA-256-pinned `verify` and atomic local `install`; host `tools/pkg/`,
   authenticated RDP server, multi-user session switch, and AT-SPI/IME/locale
   stack landed).
@@ -1392,6 +1407,18 @@ profiler have landed — see [Live Updates](../tooling/Live-Updates.md) and
   the resolve inside `Fat32WriteInPlace` / `Fat32AppendAtSlot`, and the
   trailing `Fat32EntryAtSlot` for the caller's entry. One resolved
   `RecordLoc` passed down the nested calls would remove the repeats.
+
+### FAT32 - an append costs more the longer the file is (open)
+
+- `AppendAtLoc` (`fat32_write.cpp`) finds the tail by walking the chain from the
+  first cluster on every call, one FAT sector read per 128 links, and a native
+  `SYS_FILE_WRITE` appends 4 KiB at a time. With 4 KiB clusters each append to a
+  48 MiB file reads 96 FAT sectors first; `pkg install` of 60 MiB took 360 s and
+  465 s in two QEMU runs (first 14 MiB 40 s, last 14 MiB 105 s). Remember
+  the tail (cluster number and index) with the open file or the slot identity,
+  dropped by truncate, delete, rename and remount.
+- The same walk gives up after 65536 clusters, so a file with 512-byte clusters
+  cannot grow past 32 MiB.
 
 ### FAT32 - leaked-cluster reclamation and Linux write(2) extend (open)
 

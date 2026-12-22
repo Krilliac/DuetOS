@@ -4089,6 +4089,8 @@ void DesktopCompose(u32 desktop_rgb, const char* banner)
         {
             caption_reserve = fb.height - osk_panel.y;
         }
+        // Before the caption, so that this frame already shows the new one.
+        duetos::i18n::UiNoteActiveWindow(WindowValid(g_active_window) ? WindowPublicHandle(g_active_window) : 0u);
         (void)duetos::i18n::UiRenderNarrationCaption(fb.width, fb.height, caption_reserve);
     }
     CaretComposeCheckCovered();

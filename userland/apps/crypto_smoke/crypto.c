@@ -146,6 +146,23 @@ void __cdecl mainCRTStartup(void)
         BCryptCloseAlgorithmProvider(alg2, 0);
     }
 
+    /* Step 2c: the one-shot BCryptHash. While bcrypt.dll does not export it,
+     * the import is bound to the loader's miss stub, which must report
+     * failure: success with an untouched buffer is a digest that was never
+     * computed. */
+    {
+        unsigned char one_shot[32];
+        for (int i = 0; i < 32; ++i)
+            one_shot[i] = 0xA5;
+        /* 0x41 is BCRYPT_SHA256_ALG_HANDLE, which older mingw headers lack. */
+        s = BCryptHash((BCRYPT_ALG_HANDLE)(ULONG_PTR)0x41, NULL, 0, (PUCHAR) "abc", 3, one_shot, sizeof(one_shot));
+        int untouched = 1;
+        for (int i = 0; i < 32; ++i)
+            untouched &= one_shot[i] == 0xA5;
+        SmokeOut("[crypto_smoke] BCryptHash is honest   = ");
+        SmokeExpect(!(BCRYPT_SUCCESS(s) && untouched), "PASS\r\n", "FAIL success without a digest\r\n");
+    }
+
     /* Step 3: legacy advapi32 CryptGenRandom — many older apps still use it. */
     HCRYPTPROV prov = 0;
     BOOL ok = CryptAcquireContextW(&prov, NULL, NULL, PROV_RSA_AES, CRYPT_VERIFYCONTEXT);

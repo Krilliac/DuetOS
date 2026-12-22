@@ -3266,9 +3266,10 @@ bool MaybeLaunchFat32Entry(const duetos::fs::fat32::DirEntry& e)
             duetos::drivers::video::NotifyShow("file too large to launch");
             return true;
         }
-        pid = duetos::core::SpawnPeFromFat32(
-            tag, /*origin_volume=*/0, origin_path, UserLaunchCaps(), duetos::fs::RamfsSandboxRoot(), kUserLaunchFrames,
-            duetos::core::kTickBudgetSandbox, UserLaunchCaps(), nullptr, nullptr, origin_path);
+        pid = duetos::core::SpawnPeFromFat32(tag, /*origin_volume=*/0, origin_path, e.mount_incarnation,
+                                             UserLaunchCaps(), duetos::fs::RamfsSandboxRoot(), kUserLaunchFrames,
+                                             duetos::core::kTickBudgetSandbox, UserLaunchCaps(), nullptr, nullptr,
+                                             origin_path);
     }
     else
     {

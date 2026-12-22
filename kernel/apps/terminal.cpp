@@ -369,14 +369,17 @@ void ScrollUp(SessionState& s)
     if (s.rows == 0)
         return;
     ScrollbackPushRow(s, 0);
+    // Whole rows, not just the visible columns: what a narrowed window hides
+    // moves with its line, or it shows up beside newer text after widening.
     for (u32 y = 0; y + 1 < s.rows; ++y)
     {
-        for (u32 x = 0; x < s.cols; ++x)
+        for (u32 x = 0; x < kMaxCols; ++x)
             At(s, x, y) = At(s, x, y + 1);
     }
-    const u32 last = s.rows - 1;
-    for (u32 x = 0; x < s.cols; ++x)
-        ClearCell(At(s, x, last));
+    // The new bottom row, and the rows a shortened window cut off below it:
+    // once the screen has scrolled they are older than what is above them.
+    for (u32 y = s.rows - 1; y < kMaxRows; ++y)
+        ClearRow(s, y);
 }
 
 // Take a new grid size and keep the cursor inside it. When the window gets
@@ -650,10 +653,10 @@ void DoEraseInDisplay(SessionState& s, const u16* params, u32 nparams)
     }
     if (mode == 0)
     {
-        // From cursor to end of screen.
-        for (u32 x = s.cur_x; x < s.cols; ++x)
+        // From cursor to end of screen, hidden columns and rows included.
+        for (u32 x = s.cur_x; x < kMaxCols; ++x)
             ClearCell(At(s, x, s.cur_y));
-        for (u32 y = s.cur_y + 1; y < s.rows; ++y)
+        for (u32 y = s.cur_y + 1; y < kMaxRows; ++y)
             ClearRow(s, y);
         return;
     }
@@ -673,7 +676,8 @@ void DoEraseInLine(SessionState& s, const u16* params, u32 nparams)
         return;
     if (mode == 0)
     {
-        for (u32 x = s.cur_x; x < s.cols; ++x)
+        // To the end of the line, not only to the window's right edge.
+        for (u32 x = s.cur_x; x < kMaxCols; ++x)
             ClearCell(At(s, x, s.cur_y));
     }
     else if (mode == 1)

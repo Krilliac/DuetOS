@@ -2,6 +2,7 @@
 
 #include "arch/x86_64/serial.h"
 #include "core/boot_cmdline.h"
+#include "fs/quota_hooks.h"
 #include "log/klog.h"
 #include "mm/frame_allocator.h"
 #include "mm/kheap.h"
@@ -745,11 +746,12 @@ struct RamNode
     char* symlink_target; // KMalloc'd NUL-terminated target (Symlink only)
     u64 id;               // never-reused node id (RamVolNodeIdOf); set at creation, kept across rename
     RamNode* id_next;     // next node in the same g_ram_id_index bucket
-    u32 map_refs;         // page-cache mappings holding the id (RamVolNodeAcquire / Release)
-    bool orphan;          // unlinked while mapped: out of the tree, data kept until the last release
+    u32 map_refs;         // mappings and open descriptions holding the id (RamVolNodeAcquireById / Release)
+    bool orphan;          // unlinked while held: out of the tree, data kept until the last release
     u16 mode;             // permission bits (07777 mask); RamVolChmod / RamVolMode
     u32 child_count;      // immediate children count (Dir only)
     u64 charged_bytes;    // node (+ symlink target) quota bytes charged to g_ram_used_bytes
+    u32 quota_uid;        // disk quota: who the inode was charged to (fs/quota_hooks.h)
 };
 
 static_assert(kRamVolNodeQuotaBytes >= sizeof(RamNode), "kRamVolNodeQuotaBytes must cover RamNode");
@@ -894,12 +896,24 @@ RamNode* RamAllocNode(RamKind kind, const char* name, u64 name_len, RamNode* par
             return nullptr;
         }
     }
-    auto* n = static_cast<RamNode*>(mm::KMalloc(sizeof(RamNode)));
-    if (n == nullptr)
+    // The boot skeleton (charge_quota false) belongs to nobody.
+    const quota::QuotaHookTarget quota_vol{quota::QuotaHookBackend::RamVol, 0u, nullptr};
+    u32 quota_uid = quota::kQuotaCallerUid;
+    if (charge_quota && !quota::QuotaHookCharge(quota_vol, 1u, 0u, 0u, &quota_uid))
     {
         return nullptr;
     }
+    auto* n = static_cast<RamNode*>(mm::KMalloc(sizeof(RamNode)));
+    if (n == nullptr)
+    {
+        if (charge_quota)
+        {
+            quota::QuotaHookRelease(quota_vol, quota_uid, 1u, 0u, 0u);
+        }
+        return nullptr;
+    }
     n->kind = kind;
+    n->quota_uid = quota_uid;
     n->sealed = false;
     RamCopyName(n->name, name, name_len);
     n->parent = parent;
@@ -1254,6 +1268,10 @@ void RamDestroyNodeLocked(RamNode* n, RamFramePool& pool)
             break;
         }
     }
+    // Refunded to the creator. The boot skeleton has no inode charge, and only
+    // a file's size is charged blocks (a symlink's is its target length).
+    quota::QuotaHookRelease({quota::QuotaHookBackend::RamVol, 0u, nullptr}, n->quota_uid,
+                            (n->charged_bytes != 0u) ? 1u : 0u, (n->kind == RamKind::File) ? n->size : 0u, 0u);
     RamFreeFrames(n, pool);
     if (n->charged_bytes <= g_ram_used_bytes)
     {
@@ -1271,8 +1289,8 @@ void RamDestroyNodeLocked(RamNode* n, RamFramePool& pool)
 }
 
 // A node left the namespace (unlink, or replaced by a rename; g_ram_lock
-// held, already detached from its parent). POSIX: while a mapping still
-// holds it, its data stays reachable through that mapping -- keep it as an
+// held, already detached from its parent). POSIX: while a mapping or an open
+// descriptor still holds it, its data stays reachable through it -- keep it as an
 // orphan (frames still charged to the quota) until the last
 // RamVolNodeRelease; otherwise free it now.
 void RamDropNodeLocked(RamNode* n, RamFramePool& pool)
@@ -1573,16 +1591,16 @@ u64 RamVolNodeIdOf(const char* path)
     return (n != nullptr && n->kind == RamKind::File) ? n->id : 0;
 }
 
-u64 RamVolNodeAcquire(const char* path)
+bool RamVolNodeAcquireById(u64 node_id)
 {
     sync::SpinLockRecursiveGuard g(g_ram_lock);
-    RamNode* n = RamWalk(path, false, nullptr, nullptr);
-    if (n == nullptr || n->kind != RamKind::File || n->map_refs == ~u32{0})
+    RamNode* n = RamResolveNode(node_id);
+    if (n == nullptr || n->map_refs == ~u32{0})
     {
-        return 0;
+        return false;
     }
     ++n->map_refs;
-    return n->id;
+    return true;
 }
 
 void RamVolNodeRelease(u64 node_id)
@@ -2276,6 +2294,18 @@ bool RamVolStatWithNode(const char* path, u64* size_out, bool* is_dir_out, bool*
     return true;
 }
 
+bool RamVolLstat(const char* path, RamVolNodeInfo* out)
+{
+    sync::SpinLockRecursiveGuard g(g_ram_lock);
+    const RamNode* n = RamWalk(path, false, nullptr, nullptr);
+    if (n == nullptr)
+    {
+        return false;
+    }
+    *out = {n->id, n->size, n->mode, n->kind == RamKind::Dir, n->kind == RamKind::Symlink};
+    return true;
+}
+
 void RamVolReaddir(const char* path, RamVolEnumCb cb, void* cookie)
 {
     sync::SpinLockRecursiveGuard g(g_ram_lock);
@@ -2429,9 +2459,10 @@ void RamVolSelfTest()
     {
         return fail("orphan create");
     }
-    const u64 orphan_id = RamVolNodeAcquire("/run/selftest/o");
-    if (orphan_id == 0 || !RamVolUnlink("/run/selftest/o") || RamVolNodeIdOf("/run/selftest/o") != 0 ||
-        RamVolReadNode(nullptr, orphan_id, 0, node_back, 4) != 4 || node_back[0] != 'e')
+    const u64 orphan_id = RamVolNodeIdOf("/run/selftest/o");
+    if (!RamVolNodeAcquireById(orphan_id) || !RamVolUnlink("/run/selftest/o") ||
+        RamVolNodeIdOf("/run/selftest/o") != 0 || RamVolReadNode(nullptr, orphan_id, 0, node_back, 4) != 4 ||
+        node_back[0] != 'e')
     {
         return fail("orphan not reachable by id");
     }

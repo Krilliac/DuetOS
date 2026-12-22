@@ -596,10 +596,7 @@ struct Process
         // for the non-file states; all non-file callers must
         // ignore size/offset/path.
         u8 state;
-        // Per-fd flag bits. CLOEXEC and Canary are descriptor-local.
-        // PendingCreate is copied here as a compatibility mirror, but for a
-        // regular file the shared OFD is authoritative so dup/fork siblings
-        // observe the first successful create together.
+        // Per-fd flag bits, all descriptor-local.
         u8 flags;
         // Open-file-description (OFD) handle: 1-based index into the
         // kernel-wide refcounted OFD pool (see process.cpp), or 0 for
@@ -667,6 +664,8 @@ struct Process
         // object (FAT32 / exFAT / DuetFS in-memory slot / node generation,
         // ext4 i_generation, NTFS sequence number). Like first_cluster these
         // are compatibility mirrors of the shared OFD for regular files.
+        // Directory descriptors (state 11) keep st_ino / st_dev as of open
+        // here, 0 / 0 when unknown: the key of their file locks.
         u64 vfs_object;
         u64 vfs_generation;
     };
@@ -682,7 +681,6 @@ struct Process
     static constexpr u8 kLinuxFdBackingDevPts = 9;
     static constexpr u8 kLinuxFdBackingCgroup = 10;
     static constexpr u32 kLinuxFdGenerationExhausted = static_cast<u32>(-1);
-    static constexpr u8 kLinuxFdFlagPendingCreate = 0x01;
     // Canary flag: set at open / O_CREAT time when the path
     // matched `security::CanaryMatchesPath`. Read on every
     // sys_write (and copy_file_range / sendfile sinks) so an
@@ -707,6 +705,9 @@ struct Process
     // run only after this lock and every handle-table lock are gone.
     sync::SpinLock linux_fd_lock;
     LinuxFd linux_fds[16];
+    // Free slots (fd >= 3) promised to opens in progress (LinuxFdReserve).
+    // Guarded by linux_fd_lock; every other taker leaves that many free.
+    u32 linux_fd_reserved;
 
     // Linux-ABI brk heap. Meaningful only when abi_flavor ==
     // kAbiLinux; untouched otherwise. `linux_brk_base` is the
@@ -880,7 +881,10 @@ struct Process
     // `sxs_dir[0] == '\0'` means the image had no on-disk origin
     // (embedded blob, ramfs) and no side-by-side search happens.
     // See `loader/sxs_dll.h` for the search + gating rules.
+    // `sxs_mount_incarnation` pins the mount in slot `sxs_volume`: another
+    // disk that takes the slot later is not searched.
     u32 sxs_volume;
+    u64 sxs_mount_incarnation;
     char sxs_dir[40];
 
     // Exploit Guard host identity (A-S13): the normalized leaf of the host
@@ -1777,37 +1781,6 @@ struct Process
     // so raise+claim ABA cannot strand a waiter between its predicate scan and
     // scheduler enqueue. Saturates at UINT64_MAX rather than wrapping.
     u64 linux_signal_event_sequence;
-    // Top-of-frame VA recorded by LinuxSignalDeliver and consumed by
-    // LinuxSignalRestoreFrame (rt_sigreturn). 0 = no delivery in
-    // flight. Per-process (not a global pid-hashed slot table) so a
-    // pid-modular collision can't let one process's signal frame VA
-    // overwrite another's — which on the victim's rt_sigreturn would
-    // restore attacker-controlled registers into its trap frame.
-    // A BOUNDED STACK, not a single slot.
-    //
-    // This was one u64 with the comment "1-deep: no nested signal
-    // delivery in v0". That premise is false: nothing guards delivery
-    // against a handler already running, and LinuxSignalDeliver is
-    // reachable from kill(2), tgkill(2) and pidfd_send_signal(2). A
-    // second signal arriving while the first handler runs OVERWROTE the
-    // saved frame VA, so the outer handler's rt_sigreturn then found an
-    // empty slot — which the restore path treats as "caller invented an
-    // rt_sigreturn" and kills the process.
-    //
-    // That made it a ring-3 denial-of-service: any process permitted to
-    // signal a target could kill it outright simply by signalling twice
-    // while it was mid-handler, and a process can do it to itself by
-    // raising from inside its own handler.
-    //
-    // Depth 8 comfortably covers real nesting (Linux programs rarely go
-    // past 2-3) while staying a fixed, bounded cost per Process. When
-    // the stack is FULL, delivery is REFUSED rather than clobbering an
-    // older frame — losing a signal is recoverable, corrupting a live
-    // handler's return path is not.
-    static constexpr u32 kLinuxSignalFrameDepth = 8;
-    u64 linux_signal_frame_va[kLinuxSignalFrameDepth];
-    u64 linux_signal_frame_tid[kLinuxSignalFrameDepth];
-    u32 linux_signal_frame_depth;
     // Wait queue for signalfd readers. LinuxSignalDeliver wakes
     // every reader after pushing a pending bit so a blocked
     // signalfd read (post-engine) immediately returns.
@@ -3254,6 +3227,9 @@ struct LinuxFdPrepared
     Process::LinuxFd snapshot;
     ipc::KObject* kfile_ref;
     bool owns_ofd_ref;
+    // Non-null: this receipt also owns one linux_fd_reserved count of that
+    // process (LinuxFdReserve). Not a reference: the reserving task runs in it.
+    Process* reserved_in;
 };
 
 struct LinuxFdAcquired
@@ -3303,8 +3279,8 @@ struct LinuxFdIoGuard
     bool held;
 };
 
-/// Retained regular-file OFD commit. Only PendingCreate is a valid flag mask;
-/// CLOEXEC and Canary remain per-slot and are never overwritten. The caller
+/// Retained regular-file OFD commit. The flag bits (CLOEXEC, Canary) are
+/// per-slot and never part of it. The caller
 /// must hold the matching LinuxFdIoGuard so a dup/fork sibling cannot
 /// interleave backing-state changes with the VFS operation. A concurrent
 /// close does not cancel an already-started operation: the authoritative OFD
@@ -3312,8 +3288,6 @@ struct LinuxFdIoGuard
 /// the original generation remains installed.
 struct LinuxFdRegularMetadataCommit
 {
-    u8 flags_mask;
-    u8 flags_value;
     bool update_first_cluster;
     bool update_size;
     u32 first_cluster;
@@ -3331,6 +3305,25 @@ struct LinuxFdRegularMetadataCommit
 bool LinuxFdPrepare(LinuxFdPrepared* prepared, const Process::LinuxFd& payload, ipc::KObject* owned_kfile,
                     u32 status_flags);
 void LinuxFdPreparedRelease(LinuxFdPrepared* prepared);
+
+enum class LinuxFdReserveStatus : u8
+{
+    Ok,
+    NoSlot,        // the process has no free descriptor (EMFILE)
+    NoDescription, // the kernel-wide description pool is full (ENFILE)
+};
+
+/// Claim a descriptor for a regular file that does not exist yet, so an open
+/// that creates or empties a file cannot fail after it did: one free slot at
+/// fd >= 3 stays free for this receipt, whatever sibling threads open, and it
+/// owns a description. Then fill in the file with LinuxFdReservedSetFile and
+/// publish with LinuxFdBindLowest, or give it all back with
+/// LinuxFdPreparedRelease. `backing` and `volume` are final. The slot has no
+/// number and is not visible before the bind.
+LinuxFdReserveStatus LinuxFdReserve(Process* p, LinuxFdPrepared* prepared, u8 backing, u32 volume, u32 status_flags);
+/// Name the file of a reserved receipt, once. False when `payload` has another
+/// backing or volume, or its RamVol node is gone; the receipt stays owned.
+bool LinuxFdReservedSetFile(LinuxFdPrepared* prepared, const Process::LinuxFd& payload);
 
 /// Publish one or two prepared descriptors at the lowest available slots.
 /// Pair publication is all-or-nothing. Success consumes the receipt(s).
@@ -3360,7 +3353,7 @@ bool LinuxFdRefreshAcquired(Process* p, u32 fd, const LinuxFdAcquired* acquired,
 /// guard. The source Process/numeric fd is deliberately not consulted: close
 /// or reuse cannot cancel an operation that already retained the OFD. Starts
 /// from the receipt snapshot and overlays only OFD-authoritative
-/// PendingCreate, first_cluster, size and the backing identity (vfs_object /
+/// first_cluster, size and the backing identity (vfs_object /
 /// vfs_generation); it neither writes a slot mirror nor
 /// refreshes offset/status flags.
 bool LinuxFdRefreshRetainedRegular(const LinuxFdAcquired* acquired, const LinuxFdIoGuard* guard,

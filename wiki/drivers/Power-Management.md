@@ -95,6 +95,7 @@ phase order, then registration order within a phase:
 | Phase | Hook (`PowerShutdownInit`) | Job |
 |---|---|---|
 | `Filesystem` | `session-restore` | `SessionRestoreSave()` (was a per-menu-entry call) |
+| `Filesystem` | `quota-save` | `QuotaPolicyFlush()`: writes the quota limits and usage to `/QUOTA.DAT` |
 | `Filesystem` | `klog-persist` | `KlogPersistFlush()`, retried while another writer holds it |
 | `BlockFlush` | `block-flush` | `BlockDeviceFlush` on every live whole device (partitions and RAM disks skipped) |
 | `ControllerOff` | `fat32-clean` | `Fat32FreezeForShutdown`: every writable FAT32 volume is made durable, marked clean and turned read-only ([FAT32](../filesystem/FAT32.md#crash-consistency-durable-ordering)). In this phase, not `Filesystem`, because S3 runs that one too |

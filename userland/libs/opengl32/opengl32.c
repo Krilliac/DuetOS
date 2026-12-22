@@ -14,6 +14,8 @@
 __attribute__((used)) int _fltused = 0;
 #endif
 
+#include "../common/duet_gl_pixels.h"
+
 typedef unsigned char BYTE;
 typedef unsigned short WORD;
 typedef unsigned int DWORD;
@@ -2782,13 +2784,17 @@ static void glStencilMaskSeparate_impl(GLenum face, GLuint mask)
         g_cur_ctx->stencil_back_write_mask = mask;
 }
 
+/* GAP: GL_*_ROW_LENGTH and GL_*_SKIP_* are accepted and ignored -- revisit with
+ * a program that uploads part of a larger image. */
 __declspec(dllexport) void glPixelStorei(GLenum pname, GLint param)
 {
-    if (!g_cur_ctx)
+    if (!g_cur_ctx || (pname != GL_PACK_ALIGNMENT && pname != GL_UNPACK_ALIGNMENT))
         return;
-    if (pname == GL_PACK_ALIGNMENT && (param == 1 || param == 2 || param == 4 || param == 8))
+    if (param != 1 && param != 2 && param != 4 && param != 8)
+        g_cur_ctx->error_code = GL_INVALID_VALUE;
+    else if (pname == GL_PACK_ALIGNMENT)
         g_cur_ctx->pack_align = param;
-    else if (pname == GL_UNPACK_ALIGNMENT && (param == 1 || param == 2 || param == 4 || param == 8))
+    else
         g_cur_ctx->unpack_align = param;
 }
 
@@ -3415,74 +3421,52 @@ __declspec(dllexport) void glBindTexture(GLenum target, GLuint texture)
     g_cur_ctx->bound_tex2d[g_cur_ctx->active_tex_unit] = texture;
 }
 
-static void gl_upload_tex_rows(GlTexture* tex, int xoff, int yoff, int w, int h, GLenum format, const BYTE* src,
-                               int align)
+/* Layout of client pixels, or raise the GL error and return 0: the caller must
+ * not touch the client buffer then. */
+static int gl_pixel_layout(GLenum format, GLenum type, DuetGlLayout* out)
 {
-    int bpp = 4;
-    if (format == GL_RGB || format == GL_BGR)
-        bpp = 3;
-    else if (format == GL_RED || format == GL_LUMINANCE || format == GL_ALPHA)
-        bpp = 1;
-    else if (format == GL_LUMINANCE_ALPHA || format == GL_RG)
-        bpp = 2;
-    int row_bytes = w * bpp;
-    if (align > 1)
-        row_bytes = (row_bytes + align - 1) & ~(align - 1);
+    const GLenum err = DuetGlPixelLayout(format, type, out);
+    if (err != DUET_GL_NO_ERROR)
+        g_cur_ctx->error_code = err;
+    return err == DUET_GL_NO_ERROR;
+}
+
+/* The same for texture data. GAP: depth texels cannot be uploaded, textures are
+ * 8-bit colour -- revisit with depth textures. */
+static int gl_upload_layout(GLenum format, GLenum type, DuetGlLayout* out)
+{
+    if (!gl_pixel_layout(format, type, out))
+        return 0;
+    if (out->chan[0] != DUET_GL_CH_DEPTH)
+        return 1;
+    g_cur_ctx->error_code = GL_INVALID_OPERATION;
+    return 0;
+}
+
+/* Bytes from one client row to the next. align is 1, 2, 4 or 8. */
+static SIZE_T gl_row_stride(int width, const DuetGlLayout* layout, int align)
+{
+    const SIZE_T a = (SIZE_T)align;
+    return ((SIZE_T)width * layout->texel_size + a - 1u) & ~(a - 1u);
+}
+
+static void gl_upload_tex_rows(GlTexture* tex, int xoff, int yoff, int w, int h, const DuetGlLayout* layout,
+                               const BYTE* src, int align)
+{
+    const SIZE_T row_bytes = gl_row_stride(w, layout, align);
     for (int y = 0; y < h; ++y)
     {
         int dy = yoff + y;
         if (dy < 0 || dy >= tex->height)
             continue;
-        const BYTE* srow = src + (SIZE_T)y * (SIZE_T)row_bytes;
+        const BYTE* srow = src + (SIZE_T)y * row_bytes;
         DWORD* drow = tex->rgba + (SIZE_T)dy * (SIZE_T)tex->width;
         for (int x = 0; x < w; ++x)
         {
             int dx = xoff + x;
             if (dx < 0 || dx >= tex->width)
                 continue;
-            const BYTE* p = srow + (SIZE_T)x * (SIZE_T)bpp;
-            BYTE r = 255, g = 255, b = 255, a = 255;
-            if (format == GL_RGBA)
-            {
-                r = p[0];
-                g = p[1];
-                b = p[2];
-                a = p[3];
-            }
-            else if (format == GL_BGRA)
-            {
-                b = p[0];
-                g = p[1];
-                r = p[2];
-                a = p[3];
-            }
-            else if (format == GL_RGB)
-            {
-                r = p[0];
-                g = p[1];
-                b = p[2];
-            }
-            else if (format == GL_BGR)
-            {
-                b = p[0];
-                g = p[1];
-                r = p[2];
-            }
-            else if (format == GL_ALPHA)
-            {
-                r = g = b = 255;
-                a = p[0];
-            }
-            else if (format == GL_RED || format == GL_LUMINANCE)
-            {
-                r = g = b = p[0];
-            }
-            else if (format == GL_LUMINANCE_ALPHA || format == GL_RG)
-            {
-                r = g = b = p[0];
-                a = p[1];
-            }
-            drow[dx] = ((DWORD)a << 24) | ((DWORD)r << 16) | ((DWORD)g << 8) | (DWORD)b;
+            drow[dx] = DuetGlLoadTexel(srow + (SIZE_T)x * layout->texel_size, layout);
         }
     }
 }
@@ -3493,9 +3477,12 @@ __declspec(dllexport) void glTexImage2D(GLenum target, GLint level, GLint intern
     (void)target;
     (void)internalformat;
     (void)border;
-    (void)type;
     GlContext* ctx = g_cur_ctx;
     if (!ctx || level != 0 || width <= 0 || height <= 0 || width > 2048 || height > 2048)
+        return;
+    /* Without data the pair describes nothing we store, so any is accepted. */
+    DuetGlLayout layout;
+    if (pixels && !gl_upload_layout(format, type, &layout))
         return;
     GLuint tid = ctx->bound_tex2d[ctx->active_tex_unit];
     if (tid == 0 || tid > GL_MAX_TEXTURES)
@@ -3516,7 +3503,7 @@ __declspec(dllexport) void glTexImage2D(GLenum target, GLint level, GLint intern
     tex->height = height;
     if (pixels)
     {
-        gl_upload_tex_rows(tex, 0, 0, width, height, format, (const BYTE*)pixels, ctx->unpack_align);
+        gl_upload_tex_rows(tex, 0, 0, width, height, &layout, (const BYTE*)pixels, ctx->unpack_align);
     }
     else
     {
@@ -3529,9 +3516,11 @@ __declspec(dllexport) void glTexSubImage2D(GLenum target, GLint level, GLint xof
                                            GLsizei height, GLenum format, GLenum type, const GLvoid* pixels)
 {
     (void)target;
-    (void)type;
     GlContext* ctx = g_cur_ctx;
     if (!ctx || level != 0 || !pixels || width <= 0 || height <= 0)
+        return;
+    DuetGlLayout layout;
+    if (!gl_upload_layout(format, type, &layout))
         return;
     GLuint tid = ctx->bound_tex2d[ctx->active_tex_unit];
     if (tid == 0 || tid > GL_MAX_TEXTURES)
@@ -3539,7 +3528,7 @@ __declspec(dllexport) void glTexSubImage2D(GLenum target, GLint level, GLint xof
     GlTexture* tex = &g_textures[tid - 1];
     if (!tex->in_use || !tex->rgba)
         return;
-    gl_upload_tex_rows(tex, xoff, yoff, width, height, format, (const BYTE*)pixels, ctx->unpack_align);
+    gl_upload_tex_rows(tex, xoff, yoff, width, height, &layout, (const BYTE*)pixels, ctx->unpack_align);
 }
 
 static GlTexture* gl_bound_tex2d(void)
@@ -3680,60 +3669,30 @@ __declspec(dllexport) void glTexEnvf(GLenum target, GLenum pname, GLfloat param)
 __declspec(dllexport) void glReadPixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum format, GLenum type,
                                         GLvoid* data)
 {
-    (void)type;
     GlContext* ctx = g_cur_ctx;
     if (!ctx || !ctx->color_buf || !data || width <= 0 || height <= 0)
         return;
-    int bpp = (format == GL_RGB || format == GL_BGR) ? 3 : 4;
-    int row_bytes = width * bpp;
-    int align = ctx->pack_align;
-    if (align > 1)
-        row_bytes = (row_bytes + align - 1) & ~(align - 1);
-    BYTE* dst = (BYTE*)data;
+    DuetGlLayout layout;
+    if (!gl_pixel_layout(format, type, &layout))
+        return;
+    const SIZE_T row_bytes = gl_row_stride(width, &layout, ctx->pack_align);
     for (int ry = 0; ry < height; ++ry)
     {
         int yg = y + ry;
-        BYTE* drow = dst + (SIZE_T)ry * (SIZE_T)row_bytes;
+        BYTE* drow = (BYTE*)data + (SIZE_T)ry * row_bytes;
         for (int rx = 0; rx < width; ++rx)
         {
             int xg = x + rx;
             DWORD px = 0xFF000000u;
+            float depth = 1.0f;
             if (xg >= 0 && xg < ctx->buf_w && yg >= 0 && yg < ctx->buf_h)
             {
-                int py = ctx->buf_h - 1 - yg;
-                px = ctx->color_buf[(SIZE_T)py * (SIZE_T)ctx->buf_w + (SIZE_T)xg];
+                const SIZE_T at = (SIZE_T)(ctx->buf_h - 1 - yg) * (SIZE_T)ctx->buf_w + (SIZE_T)xg;
+                px = ctx->color_buf[at];
+                if (ctx->depth_buf)
+                    depth = ctx->depth_buf[at];
             }
-            BYTE b = (BYTE)(px & 0xFFu);
-            BYTE g = (BYTE)((px >> 8) & 0xFFu);
-            BYTE r = (BYTE)((px >> 16) & 0xFFu);
-            BYTE a = (BYTE)((px >> 24) & 0xFFu);
-            BYTE* p = drow + (SIZE_T)rx * (SIZE_T)bpp;
-            if (format == GL_BGRA)
-            {
-                p[0] = b;
-                p[1] = g;
-                p[2] = r;
-                p[3] = a;
-            }
-            else if (format == GL_BGR)
-            {
-                p[0] = b;
-                p[1] = g;
-                p[2] = r;
-            }
-            else if (format == GL_RGB)
-            {
-                p[0] = r;
-                p[1] = g;
-                p[2] = b;
-            }
-            else
-            {
-                p[0] = r;
-                p[1] = g;
-                p[2] = b;
-                p[3] = a;
-            }
+            DuetGlStoreTexel(drow + (SIZE_T)rx * layout.texel_size, &layout, px, depth);
         }
     }
 }

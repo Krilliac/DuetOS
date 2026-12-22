@@ -345,7 +345,8 @@ bool ReadResolvedVfsFile(const fs::VfsNode& v, u8** out_buf, u64* out_len, u64 m
     }
     else if (v.backend == VfsBackend::DuetFs)
     {
-        const auto dev = fs::duetfs::DeviceForMountHandle(v.duetfs_block_handle);
+        const auto dev =
+            fs::duetfs::DeviceForMountHandleForGeneration(v.duetfs_block_handle, v.expected_block_generation);
         if (dev.read != nullptr)
         {
             usize got = 0;
@@ -381,11 +382,8 @@ bool ReadResolvedVfsFile(const fs::VfsNode& v, u8** out_buf, u64* out_len, u64 m
     }
     else if (v.backend == VfsBackend::Exfat)
     {
-        const fs::exfat::Volume* vol = fs::exfat::ExfatVolumeByIndex(v.exfat_volume_idx);
-        if (vol != nullptr)
-        {
-            ok = (fs::exfat::ExfatReadAt(vol, &v.exfat_entry, 0, buf, sz) == static_cast<i64>(sz));
-        }
+        ok = (fs::exfat::ExfatReadAtPinned(v.exfat_volume_idx, v.expected_mount_incarnation, &v.exfat_entry, 0, buf,
+                                           sz) == static_cast<i64>(sz));
     }
 
     if (!ok)
@@ -1280,8 +1278,8 @@ namespace
 
 u64 SpawnPeCommon(const char* name, const u8* pe_bytes, u64 pe_len, const PeByteSource* stream_src, CapSet caps,
                   const fs::RamfsNode* root, u64 frame_budget, u64 tick_budget, CapSet cap_ceiling, u32 origin_volume,
-                  const char* origin_path, SpawnPrepareCallback prepare, void* prepare_context, const char* cmdline,
-                  u64* out_primary_tid)
+                  const char* origin_path, u64 origin_incarnation, SpawnPrepareCallback prepare, void* prepare_context,
+                  const char* cmdline, u64* out_primary_tid)
 {
     using arch::SerialWrite;
     using arch::SerialWriteHex;
@@ -1373,6 +1371,7 @@ u64 SpawnPeCommon(const char* name, const u8* pe_bytes, u64 pe_len, const PeByte
     // searches the same directory the import binder did.
     ::duetos::loader::SxsSource sxs_src{};
     (void)::duetos::loader::SxsSourceFromPath(origin_volume, origin_path, &sxs_src);
+    sxs_src.mount_incarnation = origin_incarnation;
     auto as_r = AddressSpaceCreate(frame_budget);
     AddressSpace* as = as_r.has_value() ? as_r.value() : nullptr;
     if (as == nullptr)
@@ -2000,6 +1999,7 @@ u64 SpawnPeCommon(const char* name, const u8* pe_bytes, u64 pe_len, const PeByte
     if (sxs_src.valid)
     {
         proc->sxs_volume = sxs_src.volume;
+        proc->sxs_mount_incarnation = sxs_src.mount_incarnation;
         u64 i = 0;
         for (; sxs_src.dir[i] != '\0' && i + 1 < sizeof(proc->sxs_dir); ++i)
             proc->sxs_dir[i] = sxs_src.dir[i];
@@ -2174,18 +2174,20 @@ u64 SpawnPeFile(const char* name, const u8* pe_bytes, u64 pe_len, CapSet caps, c
                 u64 frame_budget, u64 tick_budget, CapSet cap_ceiling)
 {
     return SpawnPeFile(name, pe_bytes, pe_len, caps, root, frame_budget, tick_budget, cap_ceiling,
-                       /*origin_volume=*/0, /*origin_path=*/nullptr);
+                       /*origin_volume=*/0, /*origin_path=*/nullptr, /*origin_incarnation=*/0);
 }
 
 u64 SpawnPeFile(const char* name, const u8* pe_bytes, u64 pe_len, CapSet caps, const fs::RamfsNode* root,
                 u64 frame_budget, u64 tick_budget, CapSet cap_ceiling, u32 origin_volume, const char* origin_path,
-                SpawnPrepareCallback prepare, void* prepare_context, const char* cmdline, u64* out_primary_tid)
+                u64 origin_incarnation, SpawnPrepareCallback prepare, void* prepare_context, const char* cmdline,
+                u64* out_primary_tid)
 {
     return SpawnPeCommon(name, pe_bytes, pe_len, /*stream_src=*/nullptr, caps, root, frame_budget, tick_budget,
-                         cap_ceiling, origin_volume, origin_path, prepare, prepare_context, cmdline, out_primary_tid);
+                         cap_ceiling, origin_volume, origin_path, origin_incarnation, prepare, prepare_context, cmdline,
+                         out_primary_tid);
 }
 
-u64 SpawnPeFromFat32(const char* name, u32 origin_volume, const char* origin_path, CapSet caps,
+u64 SpawnPeFromFat32(const char* name, u32 origin_volume, const char* origin_path, u64 origin_incarnation, CapSet caps,
                      const fs::RamfsNode* root, u64 frame_budget, u64 tick_budget, CapSet cap_ceiling,
                      SpawnPrepareCallback prepare, void* prepare_context, const char* cmdline, u64* out_primary_tid)
 {
@@ -2200,6 +2202,9 @@ u64 SpawnPeFromFat32(const char* name, u32 origin_volume, const char* origin_pat
     fat::DirEntry entry{};
     if (!fat::Fat32LookupPath(vol, origin_path, &entry))
         return 0;
+    // The entry names the mount it was read from, and so do its reads below.
+    if (origin_incarnation != 0u && entry.mount_incarnation != origin_incarnation)
+        return 0; // another volume took the slot
     if ((entry.attributes & 0x10) != 0)
         return 0; // directory
 
@@ -2221,9 +2226,10 @@ u64 SpawnPeFromFat32(const char* name, u32 origin_volume, const char* origin_pat
             const i64 got = fat::Fat32ReadFile(vol, &entry, buf, file_bytes);
             if (got == static_cast<i64>(file_bytes))
             {
-                const u64 pid = SpawnPeCommon(name, buf, file_bytes, /*stream_src=*/nullptr, caps, root, frame_budget,
-                                              tick_budget, cap_ceiling, origin_volume, origin_path, prepare,
-                                              prepare_context, cmdline, out_primary_tid);
+                const u64 pid =
+                    SpawnPeCommon(name, buf, file_bytes, /*stream_src=*/nullptr, caps, root, frame_budget, tick_budget,
+                                  cap_ceiling, origin_volume, origin_path, entry.mount_incarnation, prepare,
+                                  prepare_context, cmdline, out_primary_tid);
                 mm::KFree(buf);
                 return pid;
             }
@@ -2288,8 +2294,9 @@ u64 SpawnPeFromFat32(const char* name, u32 origin_volume, const char* origin_pat
         arch::SerialWrite("\n");
     }
 
-    const u64 pid = SpawnPeCommon(name, hdr_buf, hdr_len, &src, caps, root, frame_budget, tick_budget, cap_ceiling,
-                                  origin_volume, origin_path, prepare, prepare_context, cmdline, out_primary_tid);
+    const u64 pid =
+        SpawnPeCommon(name, hdr_buf, hdr_len, &src, caps, root, frame_budget, tick_budget, cap_ceiling, origin_volume,
+                      origin_path, entry.mount_incarnation, prepare, prepare_context, cmdline, out_primary_tid);
     mm::KFree(hdr_buf);
     return pid;
 }

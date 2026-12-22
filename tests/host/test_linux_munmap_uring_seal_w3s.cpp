@@ -11,7 +11,7 @@
 // munmap returned -EPERM. DoMunmap now owns all three steps.
 //
 // Compiled verbatim from the production source via host_kernel_function:
-//   - DoMunmap, PageUp, ReleaseJitPages (kernel/subsystems/linux/syscall_mm.cpp)
+//   - DoMunmap, PageUp, ReleaseJitPages, UnmapOwnedPages (kernel/subsystems/linux/syscall_mm.cpp)
 // The VM transaction (ScopedProcessRuntimeAccess), the seal table, the
 // io_uring map table and the address space are recording fakes, so the test
 // can observe what runs under the transaction and inject a sibling mseal at
@@ -152,14 +152,10 @@ bool AddressSpaceTrySnapshotUserRegionSummary(const AddressSpace*, AddressSpaceU
     *out = AddressSpaceUserRegionSummary{};
     return true;
 }
-u64 AddressSpaceProbePteRaw(const AddressSpace*, u64)
-{
-    return 0;
-}
-bool AddressSpaceUnmapUserPage(AddressSpace*, u64)
+u64 AddressSpaceUnmapOwnedRange(AddressSpace*, u64, u64, u64*)
 {
     ++g_page_unmaps;
-    return true;
+    return 0; // the ring's frames are borrowed and already gone
 }
 } // namespace duetos::mm
 
@@ -189,6 +185,7 @@ namespace
 {
 #include "lmus_page_up.inc"
 #include "lmus_release_jit_pages.inc"
+#include "lmus_unmap_owned_pages.inc"
 } // namespace
 
 #include "lmus_do_munmap.inc"

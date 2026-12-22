@@ -575,6 +575,25 @@ i64 Fat32TruncateInRoot(const Volume* v, const char* name, u64 new_size);
 // ---------------------------------------------------------------
 
 i64 Fat32CreateAtPath(const Volume* v, const char* path, const void* buf, u64 len);
+
+enum class Fat32CreateStatus : u8
+{
+    Created,
+    Exists,    // the name is taken (by a file or a directory)
+    NoParent,  // the parent directory does not resolve
+    BadName,   // not a name FAT32 can store
+    NoSpace,   // the directory needs a cluster and none is free
+    OverQuota, // the caller's disk quota allows no further file
+    ReadOnly,
+    Refused, // system-reserved path without a SystemFileWriteScope
+    Io,
+};
+
+/// open(O_CREAT): create the empty file `path` unless the name is taken.
+/// The check, the create and the read-back of the new entry (`out`, set on
+/// Created only) are one Fat32VolumeGuard hold, so of two racing creators
+/// exactly one gets Created. Task context; may sleep.
+Fat32CreateStatus Fat32CreateEmptyAtPath(const Volume* v, const char* path, DirEntry* out);
 bool Fat32DeleteAtPath(const Volume* v, const char* path);
 i64 Fat32TruncateAtPath(const Volume* v, const char* path, u64 new_size);
 i64 Fat32AppendAtPath(const Volume* v, const char* path, const void* buf, u64 len);
@@ -624,6 +643,19 @@ bool Fat32RegisterIdentityProbe(Fat32IdentityInUseFn fn);
 /// when the incarnation is gone. Takes the volume lock.
 bool Fat32EntryAtSlot(const Volume* v, u64 slot_pos, u64 slot_gen, DirEntry* out);
 
+/// The same entry, but `out->slot_pos / slot_gen` name the record the file
+/// has NOW, as a path lookup of its present name returns them. An unlinked
+/// file keeps the last ones it had, which no other file ever gets. For
+/// comparing a holder's file with a path (fstat against stat); every
+/// identity-addressed call still wants the identity the holder keeps.
+bool Fat32CurrentEntryAtSlot(const Volume* v, u64 slot_pos, u64 slot_gen, DirEntry* out);
+
+/// True when two identities name one file. Holders that opened it on either
+/// side of a rename have different ones, so comparing the pairs is not enough.
+/// Both are resolved in one volume-lock hold: between two, a rename could make
+/// one file look like two. False when either incarnation is gone. No I/O.
+bool Fat32SameFileAtSlots(const Volume* v, u64 a_pos, u64 a_gen, u64 b_pos, u64 b_gen);
+
 /// Identity-addressed append / resize (no path): the same semantics as
 /// Fat32AppendAtPath / Fat32TruncateAtPath on the file incarnation
 /// (`slot_pos`, `slot_gen`), following renames and orphans like
@@ -651,8 +683,9 @@ enum class Fat32SlotWriteMode : u8
 /// snapshot and the write can never turn into -1 (Fat32WriteInPlace on a
 /// stale snapshot refuses a write past the live size). Returns the bytes
 /// written (a short count only for InPlaceClip or a partial append), -1 when
-/// the incarnation is gone, is a directory, the mode refuses the offset, or
-/// on I/O error. `*out_size_before` (optional) receives the live size seen
+/// the incarnation is gone, is a directory, the mode refuses the offset, the
+/// volume is full, or on I/O error; a failed write past the end takes its
+/// zero-extension back, so the size is as before. `*out_size_before` (optional) receives the live size seen
 /// under the lock before any extension; `*out_after` (optional) the live
 /// entry after the write.
 i64 Fat32WriteAtSlot(const Volume* v, u64 slot_pos, u64 slot_gen, u64 offset, const void* buf, u64 len,
@@ -663,6 +696,11 @@ i64 Fat32WriteAtSlot(const Volume* v, u64 slot_pos, u64 slot_gen, u64 offset, co
 /// FAT32; the next close / unlink / rename on the volume reaps). No-op when
 /// nothing is tracked (one relaxed load). Task context, no spinlock held.
 void Fat32ReapUnreferenced(const Volume* v);
+
+/// Disk space, in `block_bytes` units rounded up per file, of the unlinked but
+/// still open files on `v` that a quota counts against `uid`. 0 when `v` is
+/// null. Takes the volume lock when anything is tracked; task context.
+u64 Fat32OrphanBlocks(const Volume* v, u32 uid, u32 block_bytes);
 
 /// True iff `pred` holds for the live incarnation (`slot_pos`, `slot_gen`)
 /// itself or for an older identity a rename forward maps to it (a holder

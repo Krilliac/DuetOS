@@ -82,9 +82,18 @@ syscall path.
 
 ## Command Buffer Tape
 
-`vkBeginCommandBuffer` allocates a fresh tape; every `vkCmd*` call
-appends an opcode + parameters. `vkEndCommandBuffer` flips the buffer
-state from "recording" to "executable."
+`vkBeginCommandBuffer` rewinds the buffer's tape; every `vkCmd*` call
+appends an opcode + parameters. The tape is kernel heap: it starts at 32
+commands on the first `vkCmd*`, grows to at most 1024, and stays with the
+buffer until that is freed. `vkEndCommandBuffer` flips the buffer state from
+"recording" to "executable."
+
+Tape bytes are charged to the owning process before they are allocated (16 MiB
+per process, 48 MiB for all) and refunded when the tape is replaced or the
+buffer is freed or reaped. `vkCmd*` returns nothing to the program, so a command
+that is refused (tape full, charge or heap exhausted) is remembered in the buffer
+and `vkEndCommandBuffer` returns `VK_ERROR_OUT_OF_HOST_MEMORY`. That buffer does
+not become executable; `vkBeginCommandBuffer` and the resets clear the error.
 
 `vkQueueSubmit` walks the tape. Today's opcodes:
 
@@ -99,6 +108,32 @@ state from "recording" to "executable."
 | `vkCmdCopyBuffer`, `vkCmdCopyImage`, `vkCmdCopyBufferToImage` | Real `memcpy` between mapped backing buffers. |
 | `vkCmdPipelineBarrier`, `vkCmdSetViewport` | No-op (state recorded, not enforced). |
 | `vkCmdSetScissor` | Enforced by the rasterizer. |
+
+### Freeing mapped device memory
+
+`vkFreeMemory` on memory that is mapped into the program unmaps first and
+releases afterwards. The kernel refuses the unmap while a write lease covers
+the range (a GUI send whose packet lies in the mapping holds one). The record
+then stays `retiring`: the handle is dead, but the slot, the quota charge and
+the frames are kept, because the program can still reach them. The owner's next
+`vkAllocateMemory` or submit tries again, and so does `VkReapByOwner` at process
+exit. Nothing is refunded or freed before the mapping is gone
+(`BeginMemoryTeardownLocked` / `FinishMemoryTeardown`).
+
+### Long submits and killed programs
+
+A submit replays on the calling thread, inside the syscall, and cancellation is
+cooperative. The replay looks at `SchedCurrentTaskKillPending()` once per tape
+op, blit row and compute workgroup (`ReplayCancelled`), and after every 65536
+units of the [work budget](#work-budget) in between, which is a few shader runs
+at most. A replay that is killed or out of budget unwinds normally, so shader
+locks, pins and deferred frees are released, and `vkQueueSubmit` returns
+`VK_ERROR_DEVICE_LOST`.
+
+Fixed-function draws walk only the vertices or indices that the bound buffer
+holds past the start index, whatever count the program passes; `g_triangles_drawn`
+counts the clamped number. Only a primary command buffer may record
+`vkCmdExecuteCommands`, so the replay nests one level deep at most.
 
 ## Software triangle rasterizer (v1)
 
@@ -206,7 +241,8 @@ and the replay skips one found in a secondary, so replay is one level deep.
 
 **Counters** — `vk_triangles_drawn` ticks per dispatched
 triangle (TriangleList: `vertex_count / 3`; strip/fan:
-`vertex_count - 2`; same for indexed-draw counts) regardless of
+`vertex_count - 2`; same for indexed-draw counts; the count is first
+cut to what the bound buffer holds) regardless of
 whether the rasterizer actually paints (counter bumps before
 the scanout / host-visible / format gates), so the dispatch
 chain is observable to tests that don't own the live
@@ -380,7 +416,8 @@ units; one unit is about a pixel, a copied word or a shader step).
 - One budget covers all command buffers of a `vkQueueSubmit`, secondaries
   included. Every op, primitive, pixel row, shader run and compute workgroup
   charges it.
-- The replay looks at the task's kill flag every 65536 units.
+- The replay looks at the task's kill flag every 65536 units, and at each tape
+  op, blit row and compute workgroup.
 - When the budget is used up or the task is being killed, the rest of the
   submit is dropped, the fence is signalled and `vkQueueSubmit` returns
   `VK_ERROR_DEVICE_LOST`. The next submit starts with a full budget.

@@ -7,6 +7,7 @@
 #include "arch/x86_64/serial.h"
 #include "security/auth.h"
 #include "security/event_ring.h"
+#include "shell/shell_internal.h"
 #include "sync/spinlock.h"
 #include "time/timekeeper.h"
 

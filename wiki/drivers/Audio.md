@@ -44,7 +44,9 @@ The HDA driver:
   the SD index range.
 - Provides `hda::IssueVerbAndPoll(...)` so future codec
   configuration code (`SET_PIN_WIDGET_CONTROL`,
-  `SET_AMP_GAIN_MUTE`) doesn't re-marshal CORB writes.
+  `SET_AMP_GAIN_MUTE`) doesn't re-marshal CORB writes. The wait for
+  the answer always ends at its deadline, also while unsolicited
+  responses keep arriving.
 - Provides `hda::StreamArm(controller, dir, fmt, bdl_phys,
   buffer_bytes, lvi)` to program a free SD slot's BDL pointer,
   CBL, LVI, FORMAT, and stream tag. `StreamArm` does **not** set
@@ -251,6 +253,7 @@ the clock, so a program that waits for "buffer done" goes on.
 
 - `kernel/drivers/usb/usb_audio_isoch.{h,cpp}` drives the primary USB Audio device's isochronous OUT endpoint over xHCI (`xhci_isoch.cpp`) using three 10 ms batches filled from `UsbAudioIsochFillPacket` (backed by `UsbAudioIsochPacer` for 44.1 / 48 / 96 kHz cadence, emitting zero-padded silence on PCM ring underrun).
 - `UsbAudioHasActiveOutput()` is gated on `isoch_drain_online`, which flips true only after hardware completes its first isochronous OUT batch and flips false on detach, overdue completion (>100 ms), or fatal transfer error so `audio_backend` falls back cleanly to HDA.
+- The device's PCM ring holds 4096 frames (85 ms at 48 kHz). A backend write takes only the frames that fit and returns that number, as on HD Audio, so a producer can pace itself; it no longer throws away sound that was already accepted (`test_speech_usb_output`). Every program and the narrator have their own cursor in the ring, so their sounds are mixed (`test_gwa_usb_mix`). GAP: a device that completes nothing for 100 ms is taken offline until it is plugged in again; an overloaded QEMU host is enough to cause that.
 - Verified on QEMU `-device usb-audio` via `tools/test/usb-audio-isoch-smoke.sh` (both `[usb-audio-isoch] drain online` and `[usb-audio-isoch] drain progress` with advancing packet counts) and host tests `test_usb_audio_isoch_gate`, `test_xhci_isoch`, and `test_xhci_lifecycle_w3sc2`; physical bare-metal UAC1/UAC2 silicon audible output and USB Audio capture (isochronous IN) remain unverified / GAP.
 
 ## Related Pages

@@ -142,5 +142,5 @@ STEP 7 — Save memory:
 | Boot 2× longer than a week ago | self-test explosion | grep "DUETOS_BOOT_SELFTEST" diff against was-passing |
 | Sudden 1s gap in [t=Xms] timestamps mid-boot | busy-spin returned-false | grep for new kPollSpinLimit-shape loops in recent commits |
 | Variance up but mean unchanged | KASLR layout-sensitive | try kaslr=off cmdline |
-| Release build slower than debug | LTO pass exploded on a TU | check link-time of build/x86_64-release/CMakeFiles/duetos-kernel.dir/<your-recent-tu>.cpp.obj |
+| Release build slower than debug | LTO pass exploded on a TU | check link-time of build/x86_64-release/kernel/CMakeFiles/duetos-kernel-objects.dir/<your-recent-tu>.cpp.obj |
 | FAT32 phase doubled | new <BASE>.LOG channel | see klog_persist.cpp area enum, check rotation overhead |

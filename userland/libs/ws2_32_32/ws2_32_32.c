@@ -326,10 +326,15 @@ __declspec(dllexport) INT __stdcall select(INT nfds, void* rfd, void* wfd, void*
             return ready;
         }
         int step = 10;
-        if (timeout_ms >= 0 && timeout_ms - elapsed_ms < step)
-            step = timeout_ms - elapsed_ms;
+        if (timeout_ms >= 0)
+        {
+            /* Counted only against a timeout: a wait without one may last
+             * longer than an int of milliseconds. */
+            if (timeout_ms - elapsed_ms < step)
+                step = timeout_ms - elapsed_ms;
+            elapsed_ms += step;
+        }
         ws2_sleep_ms((unsigned int)step);
-        elapsed_ms += step;
     }
 }
 

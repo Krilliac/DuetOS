@@ -2,17 +2,15 @@
 
 #include "subsystems/win32/win32_page_prot.h"
 
-#include "arch/x86_64/cpu.h"
 #include "arch/x86_64/serial.h"
 #include "arch/x86_64/traps.h"
-#include "cpu/critical.h"
-#include "cpu/percpu.h"
 #include "log/klog.h"
 #include "proc/process.h"
 #include "mm/address_space.h"
 #include "mm/frame_allocator.h"
 #include "mm/paging.h"
 #include "sched/sched.h"
+#include "sched/task_irq_window.h"
 
 namespace duetos::subsystems::win32
 {
@@ -25,53 +23,7 @@ namespace
 // deadlocking. Wrapping multi-page vmap protect/unmap loops once here
 // avoids per-page sti/cli churn and keeps peer IPIs responsive between
 // pages while restoring incoming IF on scope exit.
-class ScopedIrqEnableForVmapShootdown
-{
-  public:
-    ScopedIrqEnableForVmapShootdown()
-    {
-        const bool was_enabled = (arch::ReadRflags() & kRflagsIf) != 0;
-        if (!was_enabled && CanEnableInterrupts())
-        {
-            arch::Sti();
-            m_enabled_here = true;
-        }
-    }
-
-    ~ScopedIrqEnableForVmapShootdown()
-    {
-        if (m_enabled_here)
-        {
-            arch::Cli();
-        }
-    }
-
-    ScopedIrqEnableForVmapShootdown(const ScopedIrqEnableForVmapShootdown&) = delete;
-    ScopedIrqEnableForVmapShootdown& operator=(const ScopedIrqEnableForVmapShootdown&) = delete;
-
-  private:
-    static constexpr u64 kRflagsIf = 1ULL << 9;
-
-    static bool CanEnableInterrupts()
-    {
-        if (!cpu::BspInstalled() || sched::CurrentTask() == nullptr)
-        {
-            return false;
-        }
-        if (cpu::CriticalNesting() != 0 || arch::HardIrqNestDepth() != 0)
-        {
-            return false;
-        }
-        const cpu::PerCpu* self = cpu::CurrentCpu();
-        if (self == nullptr || self->held_locks_count != 0)
-        {
-            return false;
-        }
-        return true;
-    }
-
-    bool m_enabled_here = false;
-};
+using ScopedIrqEnableForVmapShootdown = sched::TaskIrqWindow;
 
 } // namespace
 

@@ -7,7 +7,7 @@
 >
 > **Maturity:** v0 — RSDP/XSDT/MADT/HPET/MCFG/SRAT parsed; namespace
 > walker + field/region index + v0 tree-walking method interpreter;
-> full ACPICA parity (CreateField, Mutex object semantics, GPIO/
+> full ACPICA parity (Mutex object semantics, GPIO/
 > GenericSerialBus regions) still deferred
 
 ## Overview
@@ -32,14 +32,24 @@ ACPI on DuetOS is two things:
    operands (Arg/Local/constants/Buffer/Package), arithmetic / bitwise
    / logical ops, If/Else/While/Return/Break/Continue, Store /
    Index / SizeOf / DerefOf, nested method invocation, Sleep/Stall,
+   method-local names, Create*Field on buffers, ConcatenateResTemplate,
    and FieldUnit read/write through SystemIO / SystemMemory directly
    or a registered handler for EmbeddedControl / SMBus / PCI_Config.
    Entry points: `AmlEvaluate(path, args, argc, &out)` /
    `AmlEvaluateInteger(...)`. A boot self-test
    (`AmlEvalSelfTest`) drives synthetic bytecode and emits
    `[acpi/aml-eval] selftest PASS`.
+   One evaluation is bounded as a whole, across every method call and Name
+   lookup it makes: 64 nested operands, 12 nested calls, 416 nested blocks (32
+   for each method of the longest call chain; every `ElseIf` and `Case` is one),
+   2 million steps (one loop of 100000 passes, 20 steps each), 10 s of `Stall` +
+   `Sleep`, and the stack: 24 KiB stay free above the guard page of a kernel
+   (kstack) stack, and on the 1 MiB boot stack one evaluation may use 640 KiB.
+   Past a bound the evaluation fails with `Unsupported`,
+   stores and notifies nothing more, and logs one WARN. Fuzzed by
+   `tests/fuzz/fuzz_aml.cpp` (`fuzz_aml_eval`), pinned by `aml_eval_bounds`.
 
-Full ACPICA parity (CreateField/CreateByteField, real Mutex object
+Full ACPICA parity (real Mutex object
 semantics, GPIO / GenericSerialBus / IPMI region spaces,
 >256-byte Buffers) is **not** in scope for v0
 — these are the marked `// GAP:` boundaries in `aml_eval.cpp`. The
@@ -226,10 +236,11 @@ EC region read — that is the job of the AML method interpreter
 `AmlEvaluateInteger`), which runs over the index this walker builds.
 
 The interpreter is hardened against malformed firmware tables (a crafted
-DSDT/SSDT delivered via modified firmware or a hostile VM): `EvalTermArg`
-carries a recursion-depth guard (in addition to the existing per-method
-`InvokeMethod` cap) so deeply nested operand expressions can't overflow the
-kernel stack (ML-04, CWE-674), and `Package` element slots are reserved
+DSDT/SSDT delivered via modified firmware or a hostile VM): every recursion
+(`EvalTermArg`, `ExecTermList`, `InvokeMethod`) checks a depth cap and the
+stack that is left (`StackHasRoom`, limits above). Too deep fails the evaluation
+instead of overflowing the kernel stack (ML-04, CWE-674; host test
+`aml_eval_stack`), and `Package` element slots are reserved
 contiguously before evaluation so a nested-`Package` element no longer
 mis-resolves into a neighbour's arena slot (ML-08, CWE-682). Both are
 covered by the `[acpi/aml-eval]` boot self-test (incl. a nested-package
@@ -295,7 +306,15 @@ gates; see [Capabilities](../security/Capabilities.md).
   `AmlMmioPageCache` (64 KiB max MMIO VA footprint, `MePspGuard`
   enforcement, page-straddle pinning, `tests/host/test_acpi_wave7.cpp`).
 - **No ACPICA-style namespace mutation.** Object lookup is read-only.
-  Device `_INI` methods are not run.
+  Device `_INI` methods are not run and `_OSI` is not answered.
+  Firmware that picks its resources by an operating-system variable set in
+  `_INI` therefore takes its oldest branch; some laptops then name no I2C
+  touchpad address, and the touchpad is not used.
+- **Conditional definitions are not in the namespace.** The walker steps
+  over If / Else / While at definition level without looking inside, and goes
+  on with what follows them.
+- **Table sizes.** 8192 names, 256 regions, 4096 field units. A full table
+  logs a warning once per boot and drops the rest.
 
 ## Related Pages
 

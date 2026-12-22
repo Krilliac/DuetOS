@@ -2448,6 +2448,8 @@ bool ShaderRasterizeDraw(const RasterState& st, u32 first_vertex, u32 vertex_cou
 
     for (u32 t = 0; t < tri_count; ++t)
     {
+        // vertex_count is the program's number and a shader need not read a
+        // buffer: only the charge for each run ends this loop early.
         u32 pos[3][4]{};
         for (u32 v = 0; v < 3; ++v)
         {
@@ -2617,7 +2619,7 @@ bool ShaderDispatchCompute(const RasterState& st, u32 group_count_x, u32 group_c
         {
             for (u32 gx = 0; gx < group_count_x; ++gx)
             {
-                if (executed + wg_invocations > cap)
+                if (executed + wg_invocations > cap || ReplayCancelled(st.work))
                 {
                     clear_cs_buffers();
                     return executed > 0;

@@ -9,8 +9,8 @@
  * Missed Service events are dropped before stashing so they never evict live
  * completions of HID/bulk/btusb consumers.
  *
- * Context: task. Lock order: DeviceState::isoch_{in,out}_lock -> cache lock
- * -> Runtime::db_lock. Never acquires Runtime::evt_lock.
+ * Context: task. Lock order: InputContextScope (configure / drop only) ->
+ * DeviceState::isoch_{in,out}_lock -> cache lock -> Runtime::db_lock.
  */
 
 #include "drivers/usb/xhci.h"
@@ -79,6 +79,10 @@ bool ConfigureIsochEndpointForDevice(DeviceState* dev, u8 ep_addr, u16 w_max_pac
     if (out_xhci_interval != nullptr)
         *out_xhci_interval = interval;
 
+    Runtime& rt = g_poll_rt[dev->ctrlr_idx];
+    InputContextScope ctx(*dev, rt);
+    if (!ctx.Held())
+        return false;
     const IsochRef ref = IsochFor(*dev, ep_addr);
     {
         XhciSpinLockGuard guard(*ref.lock);
@@ -92,7 +96,6 @@ bool ConfigureIsochEndpointForDevice(DeviceState* dev, u8 ep_addr, u16 w_max_pac
         }
     }
 
-    Runtime& rt = g_poll_rt[dev->ctrlr_idx];
     if (XhciCheckControllerGone(rt, "configure-isoch") || XhciIsDeviceGone(*dev) || rt.cmd_ring == nullptr ||
         rt.db_base == nullptr)
         return false;
@@ -177,6 +180,10 @@ bool DropIsochEndpointForDevice(DeviceState* dev, u8 ep_addr)
 {
     if (dev == nullptr || dev->ctrlr_idx >= kMaxControllers || dev->input_ctx_virt == nullptr)
         return false;
+    Runtime& rt = g_poll_rt[dev->ctrlr_idx];
+    InputContextScope ctx(*dev, rt);
+    if (!ctx.Held())
+        return false;
     const IsochRef ref = IsochFor(*dev, ep_addr);
     u8 dci = 0u;
     mm::PhysAddr ring_phys = 0u;
@@ -191,7 +198,6 @@ bool DropIsochEndpointForDevice(DeviceState* dev, u8 ep_addr)
         ring_phys = ref.ep->ring_phys;
     }
 
-    Runtime& rt = g_poll_rt[dev->ctrlr_idx];
     if (XhciCheckControllerGone(rt, "drop-isoch"))
         return false;
 

@@ -179,11 +179,27 @@ class DpNetTlsFwContractTests(unittest.TestCase):
         self.assertIn("unix_peer_generation", send_body, "missing generation check in SocketSendUnixDgram")
         self.assertIn("d.is_ipv6 = false;", send_body, "missing d.is_ipv6 = false in SocketSendUnixDgram")
         self.assertIn("d.src_ip6 = {};", send_body, "missing d.src_ip6 = {} in SocketSendUnixDgram")
-        alloc_body = function_body(sock_cpp, "SocketAlloc")
-        self.assertIn("rx[i] = SocketDgram{};", alloc_body, "SocketAlloc must zero-init udp_rx")
+        alloc_body = function_body(sock_cpp, "SocketAllocForOwner")
+        self.assertIn("rx[i] = SocketDgram{};", alloc_body, "SocketAllocForOwner must zero-init udp_rx")
         peer_ref = function_body(sock_cpp, "SocketUnixPeerRef")
         self.assertIn("peer.family != kSocketDomainUnix", peer_ref, "missing family check in SocketUnixPeerRef")
         self.assertIn("unix_peer_generation", peer_ref, "missing generation check in SocketUnixPeerRef")
+
+    def test_userland_socket_entry_points_charge_the_caller(self) -> None:
+        # The host tests drive SocketAllocForOwner; nothing there links the
+        # two syscall files, so pin the pid each entry point passes.
+        native = code_only(read("kernel/syscall/syscall.cpp"))
+        create = native[native.index("case kSockOpCreate:") : native.index("case kSockOpBind:")]
+        self.assertRegex(create, r"SocketAllocForOwner\([^;]*\bcaller_pid\);")
+        linux = read("kernel/subsystems/linux/syscall_socket.cpp")
+        self.assertRegex(function_body(linux, "DoSocket"), r"SocketAllocForOwner\([^;]*p->pid\)")
+        self.assertRegex(function_body(linux, "DoSocketpair"), r"SocketPairUnix\([^;]*p->pid\b")
+        for source in (native, code_only(linux)):
+            self.assertNotRegex(source, r"\bSocketAlloc\(")
+        # The process's own cap is EMFILE to a Linux caller; ENFILE says the
+        # system table is full.
+        for name in ("DoSocket", "DoSocketpair"):
+            self.assertRegex(function_body(linux, name), r"kSocketAllocOwnerLimit\s*\?\s*kEMFILE\s*:\s*kENFILE")
 
 
 if __name__ == "__main__":

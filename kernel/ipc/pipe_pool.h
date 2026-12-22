@@ -54,6 +54,8 @@
  *   satisfies: one reader while bytes remain, one writer while space remains.
  *   That cascade is what lets N parked readers (or writers) all drain a single
  *   larger write (or read); a bare wake-one stranded all but the first.
+ *   A peek, and a tee on its source, take nothing: they hand their wake to the
+ *   next reader and publish no epoch.
  *
  * Non-blocking I/O:
  *   `PipeTry*` decide "would block" under `g_pipe_lock` at the point the
@@ -95,7 +97,7 @@ static_assert(kPipePoolPerOwnerCap <= kPipePoolPerDomainCap &&
 // These match the POSIX/Linux negative-errno encoding consumed directly
 // by Linux syscalls and translated by kernel VFS / Win32 / socket callers.
 inline constexpr i64 kPipeErrInterrupted = -4; // -EINTR (cancellable wait interrupted)
-inline constexpr i64 kPipeErrWouldBlock = -11; // -EAGAIN (PipeTry* only: the op would park)
+inline constexpr i64 kPipeErrWouldBlock = -11; // -EAGAIN (PipeTry*: would park; PipeReadKernelTimeout: timed out)
 inline constexpr i64 kPipeErrFault = -14;      // -EFAULT (user copy fault)
 inline constexpr i64 kPipeErrInvalid = -22;    // -EINVAL (e.g. splice/tee self-pipe)
 inline constexpr i64 kPipeErrBrokenPipe = -32; // -EPIPE (every reader closed)
@@ -142,6 +144,17 @@ i64 PipeTryRead(u32 idx, u64 user_dst, u64 len);
 i64 PipeTryWrite(u32 idx, u64 user_src, u64 len);
 i64 PipeTryReadKernel(u32 idx, u8* dst, u64 len);
 i64 PipeTryWriteKernel(u32 idx, const u8* src, u64 len);
+
+/// PipeReadKernel that waits at most about `ticks` scheduler ticks for the
+/// first byte and returns `kPipeErrWouldBlock` when none came. For a reader
+/// that has something else to check now and then. Data, EOF and cancellation
+/// end the wait at once.
+i64 PipeReadKernelTimeout(u32 idx, u8* dst, u64 len, u64 ticks);
+
+/// Copy bytes to a kernel pointer without consuming them, starting `skip`
+/// bytes past the ring head (MSG_PEEK on a loopback stream socket). With no
+/// byte past `skip` it returns 0 at EOF and `kPipeErrWouldBlock` otherwise.
+i64 PipeTryPeekKernel(u32 idx, u64 skip, u8* dst, u64 len);
 
 /// Release one read-end or write-end reference. Wakes opposite-end waiters
 /// when an end count reaches 0, and frees the ring + slot once both end
@@ -204,13 +217,18 @@ bool PipeWriteReady(u32 idx);
 /// earlier sample if since then bytes arrived, a read left bytes behind or the
 /// last writer closed; `*writable` if a transfer left free space or the last
 /// reader closed. Both change when a named pipe's server disconnects or goes
-/// away. 0 for an invalid index.
+/// away. Looking at the bytes (a peek, or the source of a tee) changes neither.
+/// 0 for an invalid index.
 void PipePollTokens(u32 idx, u64* readable, u64* writable);
 
 /// True once every write end is closed (a read returns EOF after the queued
 /// bytes), for a named-pipe client whose session has ended, and for a slot
 /// that is not live. False on a named pipe that no client has opened yet.
 bool PipeWritersGone(u32 idx);
+
+/// Bytes queued in the ring now (FIONREAD); 0 for a slot that is not live.
+/// An advisory snapshot like the probes above.
+u64 PipeBytesReady(u32 idx);
 
 /// Pipe-to-pipe byte movement inside kernel ring buffers (no user copy).
 ///   PipeSpliceFromPipe: single-iteration consume (moves <= min(len, src_avail, dst_free)).
@@ -237,6 +255,9 @@ u32 PipePoolHostLiveCount();
 /// Tasks currently parked on slot `idx`'s read (readers == true) or write queue.
 u32 PipePoolHostWaiterCount(u32 idx, bool readers);
 u32 PipePoolHostFlushWaiterCount(u32 idx);
+/// The next wake of one reader of slot `idx` reaches nobody, as if it had gone
+/// to a task that takes nothing out of the ring.
+void PipePoolHostLoseNextReadWake(u32 idx);
 /// Pretend that `session` clients have been here, to reach the counter's end.
 void PipePoolHostSetSession(u32 idx, u32 session);
 #endif

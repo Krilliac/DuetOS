@@ -310,6 +310,53 @@ int TestBs1LoopbackListenerNotOnWire()
     return 0;
 }
 
+// A connection accepted from the wire is charged to the listener's process,
+// so a listener at its cap gets no further slot and the kernel still does.
+int TestAcceptedWireChildIsCharged()
+{
+    ResetStack();
+    constexpr duetos::u64 kPid = 77;
+    const i32 srv = SocketAllocForOwner(kSocketDomainInet, kSocketTypeStream, kPid);
+    ASSERT_TRUE(srv >= 0);
+    EXPECT_TRUE(SocketBind(static_cast<u32>(srv), kAnyIp, 9450));
+    EXPECT_TRUE(SocketListen(static_cast<u32>(srv), 4));
+    std::vector<i32> held;
+    for (;;)
+    {
+        const i32 idx = SocketAllocForOwner(kSocketDomainInet, kSocketTypeStream, kPid);
+        if (idx < 0)
+            break;
+        held.push_back(idx);
+    }
+    ASSERT_TRUE(held.size() + 1 == kSocketPerOwnerCap);
+    Peer p;
+    p.port = 50450;
+    p.local_port = 9450;
+    ASSERT_TRUE(Handshake(p, 0x4500));
+    Ipv4Address peer{};
+    u16 port = 0;
+    EXPECT_TRUE(SocketAcceptNonblocking(static_cast<u32>(srv), &peer, &port) < 0);
+    const i32 kernel = SocketAlloc(kSocketDomainInet, kSocketTypeStream);
+    EXPECT_TRUE(kernel >= 0);
+    if (kernel >= 0)
+        SocketRelease(static_cast<u32>(kernel));
+    // With a slot of its own free again, the same listener accepts.
+    SocketRelease(static_cast<u32>(held.back()));
+    held.pop_back();
+    Peer q;
+    q.port = 50451;
+    q.local_port = 9450;
+    ASSERT_TRUE(Handshake(q, 0x4600));
+    const i32 child = SocketAcceptNonblocking(static_cast<u32>(srv), &peer, &port);
+    EXPECT_TRUE(child >= 0);
+    if (child >= 0)
+        SocketRelease(static_cast<u32>(child));
+    for (const i32 idx : held)
+        SocketRelease(static_cast<u32>(idx));
+    SocketRelease(static_cast<u32>(srv));
+    return 0;
+}
+
 // -------------------------------------------------------------------
 // BS12: only an ACK of our FIN (ack == snd_nxt) leaves FinWait1 /
 // Closing / LastAck; an ACK of the last data byte does not.
@@ -798,6 +845,8 @@ int main()
     if (TestBs3FullMssWithTimestampsFitsFrame() != 0)
         return 1;
     if (TestBs4HalfClosedChildIsAcceptable() != 0)
+        return 1;
+    if (TestAcceptedWireChildIsCharged() != 0)
         return 1;
     if (TestBs12OnlyFinAckRetiresFin() != 0)
         return 1;

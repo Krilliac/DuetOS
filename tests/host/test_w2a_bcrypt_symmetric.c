@@ -19,8 +19,13 @@ static long long bcrypt_random_bytes(unsigned char* buf, unsigned long long len)
 {
     return w2a_mock_random_bytes(buf, len);
 }
-static int has_rdrand(void)
+__attribute__((unused)) static int has_rdrand(void)
 {
+    return 0;
+}
+__attribute__((unused)) static int rdrand_u64(unsigned long long* out)
+{
+    (void)out;
     return 0;
 }
 #define __declspec(x)
@@ -197,9 +202,47 @@ static void test_destroy_wipes_and_handles_are_generational(void)
     W2A_EXPECT(BCryptDestroyKey(BCRYPT_ALG_AES) == STATUS_INVALID_HANDLE);
 }
 
+/* BCRYPT_AES_CBC_ALG_HANDLE / BCRYPT_AES_ECB_ALG_HANDLE carry their mode. */
+static void test_pseudo_handles(void)
+{
+    /* FIPS 197 Appendix C.1. */
+    static const unsigned char fips_ct[16] = {0x69, 0xc4, 0xe0, 0xd8, 0x6a, 0x7b, 0x04, 0x30,
+                                              0xd8, 0xcd, 0xb7, 0x80, 0x70, 0xb4, 0xc5, 0x5a};
+    unsigned char secret[16];
+    unsigned char pt[16];
+    unsigned char ct[16];
+    for (int i = 0; i < 16; ++i)
+    {
+        secret[i] = (unsigned char)i;
+        pt[i] = (unsigned char)(i * 0x11);
+    }
+    HANDLE k = 0;
+    ULONG used = 0;
+    W2A_EXPECT(BCryptGenerateSymmetricKey((HANDLE)0x1B1, &k, 0, 0, secret, 16, 0) == STATUS_SUCCESS);
+    W2A_EXPECT(BCryptEncrypt(k, pt, 16, 0, 0, 0, ct, 16, &used, 0) == STATUS_SUCCESS);
+    W2A_EXPECT(memcmp(ct, fips_ct, 16) == 0);
+    W2A_EXPECT(BCryptDestroyKey(k) == STATUS_SUCCESS || k == 0);
+
+    for (int i = 0; i < 16; ++i)
+        secret[i] = kKey[i];
+    k = 0;
+    W2A_EXPECT(BCryptGenerateSymmetricKey((HANDLE)0x1A1, &k, 0, 0, secret, 16, 0) == STATUS_SUCCESS);
+    W2A_EXPECT(enc(k, 0, 0, ct) == STATUS_SUCCESS);
+    W2A_EXPECT(memcmp(ct, kCbcCt, 16) == 0);
+    W2A_EXPECT(BCryptDestroyKey(k) == STATUS_SUCCESS || k == 0);
+
+    /* AES-GCM is not implemented, and a pseudo-handle has no settable property. */
+    W2A_EXPECT(BCryptGenerateSymmetricKey((HANDLE)0x1E1, &k, 0, 0, secret, 16, 0) != STATUS_SUCCESS);
+    static const wchar_t16 prop[] = {'C', 'h', 'a', 'i', 'n', 'i', 'n', 'g', 'M', 'o', 'd', 'e', 0};
+    wchar_t16 mode[32];
+    const ULONG mode_len = to_w("ChainingModeECB", mode, 32);
+    W2A_EXPECT(BCryptSetProperty((HANDLE)0x1A1, prop, (unsigned char*)mode, mode_len, 0) != STATUS_SUCCESS);
+}
+
 int main(void)
 {
     test_chaining_modes_and_flags();
     test_destroy_wipes_and_handles_are_generational();
+    test_pseudo_handles();
     return w2a_finish("bcrypt_symmetric");
 }

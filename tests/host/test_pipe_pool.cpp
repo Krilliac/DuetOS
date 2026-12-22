@@ -43,12 +43,15 @@ void TestBasicKernelAndUserReadWrite()
     const i64 wrote = PipeWriteKernel(slot, reinterpret_cast<const u8*>(msg), sizeof(msg));
     EXPECT_EQ(wrote, static_cast<i64>(sizeof(msg)));
     EXPECT_TRUE(PipeReadReady(slot));
+    EXPECT_EQ(PipeBytesReady(slot), sizeof(msg)); // FIONREAD
+    EXPECT_EQ(PipeBytesReady(kPipePoolCap), 0u);
 
     char out[32] = {};
     const i64 got = PipeReadKernel(slot, reinterpret_cast<u8*>(out), sizeof(out));
     EXPECT_EQ(got, static_cast<i64>(sizeof(msg)));
     EXPECT_STREQ(out, msg);
     EXPECT_FALSE(PipeReadReady(slot));
+    EXPECT_EQ(PipeBytesReady(slot), 0u);
 
     // User-buffer path stages at most 256 bytes per call.
     u8 user_src[400];

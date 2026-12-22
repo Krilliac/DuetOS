@@ -230,7 +230,6 @@ class LinuxFdAsyncPoolsContractTests(unittest.TestCase):
         self.assertIn("LinuxFdIoGuardGetOffset", body)
         self.assertIn("LinuxFdIoGuardSetOffset", body)
         self.assertIn("LinuxFdCommitRegularMetadataAcquired", body)
-        self.assertIn("kLinuxFdFlagPendingCreate", body)
         self.assertLess(body.rfind("LinuxFdIoGuardExit"), body.rfind("LinuxFdAcquiredRelease"))
         self.assertNotRegex(body, r"\blinux_fds\s*\[")
 

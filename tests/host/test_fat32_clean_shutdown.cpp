@@ -14,6 +14,8 @@
 #include "drivers/storage/ahci.h"
 #include "drivers/storage/nvme.h"
 #include "fat32_sparse_disk.h"
+#include "fs/quota_policy.h"
+#include "fs/system_reserved.h"
 #include "fs/system_volume.h"
 #include "host_test_helper.h"
 #include "log/klog_persist.h"
@@ -86,8 +88,8 @@ void RandomFillBytes(void* buf, u64 len)
 {
     std::memset(buf, 0x5A, static_cast<std::size_t>(len));
 }
-// The two writers that run in the Filesystem phase. This one really writes,
-// as the kernel's does.
+// The writers that run in the Filesystem phase. This one and the disk quota
+// save below really write, as the kernel's do.
 void SessionRestoreSave()
 {
     const fs::fat32::Volume* v = fs::fat32::Fat32Volume(0);
@@ -99,6 +101,19 @@ bool KlogPersistFlush()
     return true;
 }
 } // namespace duetos::core
+
+namespace duetos::fs::quota
+{
+bool QuotaPolicyFlush()
+{
+    const fat32::Volume* v = fat32::Fat32Volume(0);
+    if (v == nullptr)
+        return true;
+    SystemFileWriteScope scope(v);
+    return fat32::Fat32CreateAtPath(v, "QUOTA.TMP", "DQ1\n", 4) == 4 &&
+           fat32::Fat32RenameAtPathOverwrite(v, "QUOTA.TMP", "QUOTA.DAT");
+}
+} // namespace duetos::fs::quota
 
 namespace duetos::drivers::storage
 {
@@ -232,6 +247,7 @@ void ShutdownMarksClean()
     const RawCheck state = CheckVolume(g_disk.media);
     EXPECT_TRUE(state.Sound());
     EXPECT_EQ(state.entries.count("/SESSION.CFG"), std::size_t{1}); // later hooks' files are covered
+    EXPECT_EQ(state.entries.count("/QUOTA.DAT"), std::size_t{1});   // usage is saved before the freeze
     // The next boot has nothing to report.
     DropMount();
     v = Mount();

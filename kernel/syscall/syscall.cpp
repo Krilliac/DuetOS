@@ -143,6 +143,7 @@
 #include "proc/ring3_smoke.h"
 #include "proc/spawn.h"
 #include "syscall/audio_syscall.h"
+#include "syscall/random_user.h"
 #include "syscall/time_syscall.h"
 #include "time/tick.h"
 #include "time/timekeeper.h"
@@ -3257,7 +3258,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
                 rv = -97; // -EAFNOSUPPORT
                 break;
             }
-            const i32 idx = ::duetos::net::SocketAlloc(alloc_dom, static_cast<u16>(frame->rdx));
+            const i32 idx = ::duetos::net::SocketAllocForOwner(alloc_dom, static_cast<u16>(frame->rdx), caller_pid);
             if (idx >= 0)
             {
                 // The creation reference becomes this process's native
@@ -5010,7 +5011,8 @@ void SyscallDispatch(arch::TrapFrame* frame)
             }
             else if (vnode.backend == fs::VfsBackend::DuetFs)
             {
-                const auto dev = fs::duetfs::DeviceForMountHandle(vnode.duetfs_block_handle);
+                const auto dev = fs::duetfs::DeviceForMountHandleForGeneration(vnode.duetfs_block_handle,
+                                                                               vnode.expected_block_generation);
                 usize got = 0;
                 if (dev.read != nullptr &&
                     fs::duetfs::duetfs_read_file(&dev, vnode.duetfs_node_id, 0, ktmp, static_cast<usize>(to_copy),
@@ -5203,7 +5205,8 @@ void SyscallDispatch(arch::TrapFrame* frame)
                     }
                     else if (vnode.backend == fs::VfsBackend::DuetFs)
                     {
-                        const auto dev = fs::duetfs::DeviceForMountHandle(vnode.duetfs_block_handle);
+                        const auto dev = fs::duetfs::DeviceForMountHandleForGeneration(vnode.duetfs_block_handle,
+                                                                                       vnode.expected_block_generation);
                         usize got = 0;
                         loaded =
                             (dev.read != nullptr &&
@@ -5491,17 +5494,14 @@ void SyscallDispatch(arch::TrapFrame* frame)
             frame->rax = 0;
             return;
         }
-        u8 bounce[256];
-        u64 done = 0;
-        while (done < len)
+        if (!RandomIsSeeded())
         {
-            const u64 step = (len - done < sizeof(bounce)) ? (len - done) : sizeof(bounce);
-            RandomFillBytes(bounce, step);
-            if (!mm::CopyToUser(reinterpret_cast<void*>(user_buf + done), bounce, step))
-                break; // partial fill on a faulting buffer — report the short count
-            done += step;
+            // GAP: a caller cannot tell that no entropy source was credited yet - revisit when every supported
+            // machine has one; failing here would stop programs that abort without random bytes.
+            KLOG_ONCE_WARN("core/random", "SYS_RANDOM_BYTES served from an unseeded pool");
         }
-        frame->rax = done;
+        // A short count means a faulting buffer or a killed task.
+        frame->rax = RandomFillUser(user_buf, len, sched::SchedCurrentTaskKillPending);
         return;
     }
 
@@ -5728,6 +5728,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
             {
                 ::duetos::loader::SxsSource exe_src{};
                 exe_src.volume = proc->sxs_volume;
+                exe_src.mount_incarnation = proc->sxs_mount_incarnation;
                 exe_src.valid = true;
                 u64 di = 0;
                 for (; proc->sxs_dir[di] != '\0' && di + 1 < sizeof(exe_src.dir); ++di)

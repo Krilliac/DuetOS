@@ -1175,7 +1175,10 @@ void CmdWifi(u32 argc, char** argv)
                     n = 0;
                     break;
                 }
-                n = n * 10u + static_cast<u32>(*p - '0');
+                u64 wide = n;
+                if (!AccumulateDigit(&wide, 10, static_cast<u64>(*p - '0'), 0xFFFFFFFFull))
+                    wide = 0xFFFFFFFFull; // a count: everything there is
+                n = static_cast<u32>(wide);
             }
             max = n;
         }
@@ -1260,7 +1263,7 @@ void CmdFwTrace(u32 argc, char** argv)
     if (argc >= 3 && StrEq(argv[1], "show"))
     {
         const i64 parsed = ParseInt(argv[2]);
-        if (parsed > 0)
+        if (parsed > 0 && parsed < limit)
             limit = static_cast<u32>(parsed);
     }
 
@@ -1344,12 +1347,13 @@ void CmdCrTrace(u32 argc, char** argv)
         u64 a = 0;
         u64 b = 0;
         u64 c = 0;
-        if (argc >= 5)
-            ParseU64Str(argv[4], &a);
-        if (argc >= 6)
-            ParseU64Str(argv[5], &b);
-        if (argc >= 7)
-            ParseU64Str(argv[6], &c);
+        if ((argc >= 5 && !ParseU64Str(argv[4], &a)) || (argc >= 6 && !ParseU64Str(argv[5], &b)) ||
+            (argc >= 7 && !ParseU64Str(argv[6], &c)))
+        {
+            ShellSetExit(1);
+            ConsoleWriteln("CRTRACE: USAGE: CRTRACE MARK <SUBSYS> <EVENT> [A [B [C]]]");
+            return;
+        }
         duetos::core::CleanroomTraceRecord(argv[2], argv[3], a, b, c);
         ConsoleWrite("CRTRACE: marked ");
         ConsoleWrite(argv[2]);
@@ -1362,7 +1366,7 @@ void CmdCrTrace(u32 argc, char** argv)
     if (argc >= 3 && StrEq(argv[1], "show"))
     {
         const i64 parsed = ParseInt(argv[2]);
-        if (parsed > 0)
+        if (parsed > 0 && parsed < limit)
             limit = static_cast<u32>(parsed);
     }
 
@@ -1757,8 +1761,8 @@ bool ParseFwPrefix(const char* s, duetos::net::firewall::Ipv4Prefix* out)
     {
         return false;
     }
-    const i64 mask = ParseInt(s + i + 1);
-    if (mask < 0 || mask > 32)
+    u32 mask = 0;
+    if (!ParseU32Str(s + i + 1, &mask) || mask > 32)
     {
         return false;
     }
@@ -1783,8 +1787,9 @@ bool ParseFwPortRange(const char* s, duetos::net::firewall::PortRange* out)
         ++i;
     }
     buf[i] = '\0';
-    const i64 lo = ParseInt(buf);
-    if (lo < 0 || lo > 0xFFFF)
+    // A low end longer than buf stops at neither '-' nor the end.
+    u32 lo = 0;
+    if ((s[i] != '\0' && s[i] != '-') || !ParseU32Str(buf, &lo) || lo > 0xFFFF)
     {
         return false;
     }
@@ -1794,8 +1799,8 @@ bool ParseFwPortRange(const char* s, duetos::net::firewall::PortRange* out)
         out->hi = static_cast<u16>(lo);
         return true;
     }
-    const i64 hi = ParseInt(s + i + 1);
-    if (hi < lo || hi > 0xFFFF)
+    u32 hi = 0;
+    if (!ParseU32Str(s + i + 1, &hi) || hi < lo || hi > 0xFFFF)
     {
         return false;
     }
@@ -2072,13 +2077,13 @@ void CmdFirewall(u32 argc, char** argv)
             FirewallUsage();
             return;
         }
-        const i64 idx = ParseInt(argv[2]);
-        if (idx < 0 || idx >= static_cast<i64>(duetos::net::firewall::kFwMaxRules))
+        u32 idx = 0;
+        if (!ParseU32Str(argv[2], &idx) || idx >= duetos::net::firewall::kFwMaxRules)
         {
             ConsoleWriteln("FIREWALL: index out of range");
             return;
         }
-        duetos::net::firewall::FwRemove(static_cast<u32>(idx));
+        duetos::net::firewall::FwRemove(idx);
         ConsoleWriteln("FIREWALL: rule removed");
         return;
     }
@@ -2089,13 +2094,13 @@ void CmdFirewall(u32 argc, char** argv)
             FirewallUsage();
             return;
         }
-        const i64 idx = ParseInt(argv[2]);
-        if (idx < 0 || idx >= static_cast<i64>(duetos::net::firewall::kFwMaxRules))
+        u32 idx = 0;
+        if (!ParseU32Str(argv[2], &idx) || idx >= duetos::net::firewall::kFwMaxRules)
         {
             ConsoleWriteln("FIREWALL: index out of range");
             return;
         }
-        duetos::net::firewall::FwToggle(static_cast<u32>(idx));
+        duetos::net::firewall::FwToggle(idx);
         ConsoleWriteln("FIREWALL: rule toggled");
         return;
     }

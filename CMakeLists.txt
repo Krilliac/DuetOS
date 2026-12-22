@@ -305,12 +305,11 @@ if(GIT_FOUND)
         endif()
     endif()
 endif()
-# Build timestamp — UTC ISO-strict, captured at configure time. Pair
-# with the git hash: `(hash, build_date)` together pin down which
-# build artefact is running, even when the same commit was built
-# twice with different flags.
-string(TIMESTAMP _duetos_build_date "%Y-%m-%dT%H:%M:%SZ" UTC)
-# Deliver the git/build strings via a configure_file-generated header
+# The build time is not captured here: it is taken right before the
+# kernel is linked (cmake/DuetOSBuildDate.cmake), so that configuring
+# again leaves an image alone that is up to date.
+#
+# Deliver the git strings via a configure_file-generated header
 # (kernel/CMakeLists.txt does the configure_file) rather than `-D`
 # defines. Free-form text on the compiler command line transits
 # /bin/sh, so a commit subject containing `;` / backtick / `$` / `"`
@@ -320,7 +319,6 @@ message(STATUS "  git hash             : ${_duetos_git_hash}")
 message(STATUS "  git branch           : ${_duetos_git_branch}")
 message(STATUS "  git subject          : ${_duetos_git_subject}")
 message(STATUS "  git author date      : ${_duetos_git_author_date}")
-message(STATUS "  build date           : ${_duetos_build_date}")
 
 # Per-flavor option blocks. Each option's default falls out of the build
 # type; the user can flip them explicitly on the cmake command line or

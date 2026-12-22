@@ -4,11 +4,12 @@
 #include "fs/pkg_vfs_store.h"
 #include "net/rdp_proto.h"
 #include "security/session_switch.h"
+#include "shell/shell_internal.h"
+#include "shell/shell_pkg_tool.h"
 
 #if !defined(DUETOS_HOST_TEST)
 #include "drivers/video/console.h"
 #include "security/auth.h"
-#include "shell/shell_internal.h"
 #endif
 
 namespace duetos::core::shell::internal
@@ -299,7 +300,58 @@ bool RequirePkgMutationGate(const char* verb)
 void PrintPkgUsage()
 {
     OutLn("PKG: USAGE: pkg { list | info <name> | verify <name> | pin <name> | unpin <name> | remove <name> "
-          "[--cascade] | demo-seed }");
+          "[--cascade] | demo-seed |");
+    OutLn("                  install <src> <sha256> <dest> | verify-file <path> <sha256> }");
+}
+
+// True for `install SRC SHA256 DEST` and `verify-file PATH SHA256` in any
+// argument count, so a wrong count gets their usage line. `install demo` is
+// the older spelling of `demo-seed`.
+bool IsPkgToolVerb(u32 ntok, const char* const* toks)
+{
+    if (ntok == 0u)
+    {
+        return false;
+    }
+    if (TokEq(toks[0], "install"))
+    {
+        return !(ntok == 2u && TokEq(toks[1], "demo"));
+    }
+    return TokEq(toks[0], "verify-file");
+}
+
+void CmdPkgTool(u32 ntok, const char* const* toks)
+{
+    const bool install = TokEq(toks[0], "install");
+    if (!RequirePkgMutationGate(install ? "INSTALL" : "VERIFY-FILE"))
+    {
+        return;
+    }
+    if (ntok != (install ? 4u : 3u))
+    {
+        OutLn(install ? "PKG INSTALL: USAGE: pkg install <src> <sha256> <dest>"
+                      : "PKG VERIFY-FILE: USAGE: pkg verify-file <path> <sha256>");
+        SetCmdExit(2);
+        return;
+    }
+    // GAP: no /tmp - programs see the RAM volume there, this shell its own
+    // tmpfs, so the tool would check or leave files that ls, cat and rm here
+    // cannot see; revisit when the shell's /tmp goes through the VFS.
+    if (TmpLeaf(toks[1]) != nullptr || (install && TmpLeaf(toks[3]) != nullptr))
+    {
+        OutStr(install ? "PKG INSTALL" : "PKG VERIFY-FILE");
+        OutLn(": FOR PROGRAMS /tmp IS NOT THE SHELL'S /tmp; USE A PATH ON A DISK (/fat/...)");
+        SetCmdExit(1);
+        return;
+    }
+    // The tool opens files as programs do and does not know this shell's /fat
+    // alias. The alias is three characters shorter than what it stands for.
+    char path_buf[kInputMax + 4];
+    char dest_buf[kInputMax + 4];
+    const char* path = DiskAliasPath(toks[1], path_buf, sizeof(path_buf));
+    const char* dest = install ? DiskAliasPath(toks[3], dest_buf, sizeof(dest_buf)) : nullptr;
+    const char* tool_argv[5] = {"duet-pkg", install ? "install" : "verify", path, toks[2], dest};
+    SetCmdExit(ShellRunDuetPkg(ntok + 1u, tool_argv, /*writes_files=*/install));
 }
 
 void PrintRdpUsage()
@@ -457,6 +509,12 @@ void CmdPkg(const char* args)
     {
         PrintPkgUsage();
         SetCmdExit(2);
+        return;
+    }
+
+    if (IsPkgToolVerb(ntok, toks))
+    {
+        CmdPkgTool(ntok, toks);
         return;
     }
 
@@ -675,7 +733,7 @@ void CmdPkg(const char* args)
         return;
     }
 
-    if (TokEq(sub, "demo-seed") || (TokEq(sub, "install") && ntok >= 2u && TokEq(toks[1], "demo")))
+    if (TokEq(sub, "demo-seed") || TokEq(sub, "install"))
     {
         if (!RequirePkgMutationGate("DEMO-SEED"))
         {
@@ -713,6 +771,13 @@ void CmdPkg(const char* args)
 
 void CmdPkg(u32 argc, char** argv)
 {
+    // Paths go through as the shell split them; joining and splitting again
+    // would break a quoted path that holds a space.
+    if (argv != nullptr && argc > 1u && IsPkgToolVerb(argc - 1u, argv + 1))
+    {
+        CmdPkgTool(argc - 1u, argv + 1);
+        return;
+    }
     char joined[kArgBufCap] = {};
     JoinArgvTail(argc, argv, joined);
     CmdPkg(joined);

@@ -18,4 +18,3 @@
 #define DUETOS_GIT_SUBJECT "@_duetos_git_subject@"
 #define DUETOS_GIT_BRANCH "@_duetos_git_branch@"
 #define DUETOS_GIT_AUTHOR_DATE "@_duetos_git_author_date@"
-#define DUETOS_BUILD_DATE "@_duetos_build_date@"

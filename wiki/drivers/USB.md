@@ -53,18 +53,17 @@
   completion for the address it is about to hand the controller before
   ringing the doorbell, so a late completion of a timed-out earlier
   command or transfer can't satisfy the new waiter.
+- **Hand-over to the controller.** `EnqueueRingTrb` stores the cycle bit
+  (also the one of the Link TRB) and `RingDoorbell` the doorbell with
+  release order (`AtomicStoreReleaseU32`), after everything the controller
+  may read once it sees them. On x86-64 that is the same plain store; it
+  also lets a host test play the controller on a second thread under the
+  thread sanitizer without a suppression. Such a double loads the cycle bit
+  or the doorbell with acquire order before it reads anything else.
 - **Control-IN length.** The Data Stage TRB carries ISP, so a short
   reply posts its residual; `XhciControlInActual` reports the bytes
   received and `XhciControlIn` zero-fills the rest of the caller's
   buffer instead of copying stale scratch bytes.
-- **A failed control transfer does not cost the device its EP0.** The wait
-  (`WaitControlEnd`, `xhci_control.cpp`) takes an error on the Setup, Data or
-  Status TRB as the end of the transfer, so a STALL is seen at once instead
-  of after the poll budget, and it ends early when the device or controller
-  is gone. After any failure `RecoverControlEndpoint` runs Stop Endpoint,
-  Reset Endpoint when the endpoint is halted, and Set TR Dequeue past the old
-  TRBs. If that fails, `DeviceState::ep0_recovery_needed` makes the next
-  transfer try it again first. Host test `test_xhci_keyboard_ep0`.
 - **Timed-out Configure Endpoint** keeps its transfer ring (one page
   leaked): the controller may have accepted the command and own it.
 - **Disable Slot** (`XhciDisableSlot`) zeroes `DCBAA[slot]` only on a
@@ -165,15 +164,30 @@
   escalation. Boot self-test `[xhci-eprecover-selftest]`; host test
   `test_xhci_ep_recover` (real ring / event / xfer / control TUs over a
   fake command and event ring).
-- **Configure-endpoint callers are serialised against teardown.**
-  `XhciConfigureBulkEndpoint` / `InterruptIn` / `InterruptOut` write
-  the input context and store a ring into the record with no EP0 claim
-  and no `gone` re-check after the slot lookup. They are safe only
-  because CDC-ECM, RNDIS and btusb call them under their lifecycle
-  mutex, which their detach callbacks take before `XhciPortDetach`
-  frees the record's pages, and the HID interrupt-OUT path runs on the
-  enumeration / hotplug task itself. A new caller needs the same
-  serialisation (contract in `xhci.h`).
+- **Control transfers (`xhci_control.cpp`) leave EP0 usable.**
+  `WaitControlTd` ends when the Status Stage completes, when an earlier stage
+  fails (the controller then names that stage's TRB and halts EP0), or at once
+  when the device is gone, so a detach is not held up by the caller's
+  device-operation pin. After a failed or unanswered transfer `Ep0Recover` runs
+  the same Stop / Reset Endpoint / Set TR Dequeue sequence on DCI 1 before the
+  call returns. A failed recovery is kept in `ep0_recover_pending`, and the next
+  transfer retries it before it queues anything. While a device is being
+  enumerated `Ep0GivenUp` stops asking it after 3 unanswered transfers, or 1 for
+  a hub, because every one costs a full busy-wait with the xHCI life lock held;
+  refused requests do not count, and a hub that answers its hub descriptor
+  starts from zero. GAP: no `CLEAR_TT_BUFFER` for a full- or low-speed device
+  behind a high-speed hub. Host tests: `test_xhci_ep0_robust`,
+  `test_xhci_keyboard_ep0`.
+- **Configuring an endpoint needs the input context
+  (`InputContextScope`, `xhci_xfer.cpp`).** Every device has one input-context
+  page. The bulk, interrupt-IN, interrupt-OUT and isochronous configure calls
+  and `XhciDropIsochEndpoint` hold `DeviceState::ctx_in_use` from before they
+  build the page until the command has completed and the endpoint is recorded,
+  so class drivers in different tasks cannot rebuild it under a queued
+  command. Waiters sleep, and leave with `false` once the device or controller
+  is gone. The device-operation pin keeps the record and its pages alive for
+  the whole call. Enumeration builds the page without the scope: it is the
+  only user until `XhciEnumerationFinished`. Host test: `test_xhci_isoch`.
 - **Device tokens.** `XhciDeviceToken(slot)` names one device
   incarnation: its `g_devices` index + 1 and that entry's monotonic
   `device_gen` (`XhciMakeDeviceToken`). `ResetDeviceState` advances the
@@ -238,6 +252,11 @@ interface that has the keys, with the report ID, bit and length its descriptor
 declares (`HidExtractKeyboardLayout`); a boot-protocol keyboard gets the fixed
 one-byte report. A keyboard that shows the state already gets nothing, and one
 that refuses the report with a STALL is not asked again.
+
+The configuration parsers for boot HID, mass storage and hubs skip an endpoint
+descriptor whose endpoint number is 0: that is the default control endpoint, and
+configuring it as an interrupt or bulk pipe would take EP0 away from the device.
+Host test: `test_xhci_hid_composite`.
 
 ## USB tablet and other absolute pointers
 

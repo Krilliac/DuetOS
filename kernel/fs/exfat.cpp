@@ -1230,6 +1230,9 @@ bool ChainLast(const Volume& v, u32 first, u32* out_last)
     if (!IsValidCluster(v, first))
         return false;
     u32 cur = first;
+    u32 mark = first;
+    u32 lap = 1;
+    u32 since_mark = 0;
     for (u32 step = 0; step < kMaxChainClusters; ++step)
     {
         u32 next = 0;
@@ -1242,9 +1245,21 @@ bool ChainLast(const Volume& v, u32 first, u32* out_last)
         }
         if (next == kExfatBadCluster || !IsValidCluster(v, next))
             return false; // corrupt chain
+        // Brent's cycle check: `mark` jumps to the current cluster after 1, 2,
+        // 4, ... steps, so a chain that loops comes back to it within a small
+        // multiple of its length instead of running to the step bound (one
+        // sector read per step, under the volume lock).
+        if (next == mark)
+            return false;
+        if (++since_mark == lap)
+        {
+            mark = next;
+            lap *= 2u;
+            since_mark = 0;
+        }
         cur = next;
     }
-    return false; // chain too long / self-loop
+    return false; // chain too long
 }
 
 // Free a cluster chain starting at `first`: clear each FAT entry and
@@ -2758,6 +2773,19 @@ const Volume* ExfatVolumeByIndex(u32 index)
     return &g_volumes[index];
 }
 
+bool ExfatVolumeInfo(u32 index, u64 expected_epoch, VolumeInfo* out)
+{
+    if (index >= kMaxVolumes || out == nullptr)
+        return false;
+    ExfatGuard guard;
+    const u64 epoch = LoadVolumeEpoch(index);
+    if (!g_volume_used[index] || epoch == 0u || (expected_epoch != 0u && epoch != expected_epoch))
+        return false;
+    const Volume& v = g_volumes[index];
+    *out = VolumeInfo{epoch, v.block_handle, v.block_generation, v.first_cluster_of_root, v.read_only};
+    return true;
+}
+
 u64 ExfatVolumeEpoch(u32 index)
 {
     if (index >= kMaxVolumes)
@@ -2840,34 +2868,32 @@ bool ExfatFindByPath(const Volume* v, const char* rel_path, DirEntry* out_entry)
     return FindDirentSetInDir(*v, parent.spec, leaf, nullptr, out_entry);
 }
 
-i32 ExfatListDir(const Volume* v, const char* rel_path, DirEntry* out_entries, u32 max_entries)
+namespace
 {
-    if (v == nullptr || rel_path == nullptr)
-        return -1;
-    if (max_entries > 0 && out_entries == nullptr)
-        return -1;
-    ExfatGuard guard;
 
+// Caller holds ExfatGuard and has checked the arguments.
+i32 ListDirLocked(const Volume& v, const char* rel_path, DirEntry* out_entries, u32 max_entries)
+{
     DirSpec target_spec{};
     const char* p = rel_path;
     if (*p == '/')
         ++p;
     if (*p == '\0')
     {
-        target_spec = RootDirSpec(*v);
+        target_spec = RootDirSpec(v);
     }
     else
     {
         DirTarget parent{};
         char leaf[kMaxUtf8ComponentBytes + 1];
-        if (!ResolveParentDir(*v, rel_path, &parent, leaf, sizeof(leaf), /*allow_utf8=*/true))
+        if (!ResolveParentDir(v, rel_path, &parent, leaf, sizeof(leaf), /*allow_utf8=*/true))
             return -1;
         SlotLoc loc{};
-        if (!FindDirentSetInDir(*v, parent.spec, leaf, &loc))
+        if (!FindDirentSetInDir(v, parent.spec, leaf, &loc))
             return -1;
         if ((loc.attributes & kAttrDirectory) == 0)
             return -1;
-        if (!IsValidCluster(*v, loc.first_cluster) || loc.valid_data_len > loc.size_bytes)
+        if (!IsValidCluster(v, loc.first_cluster) || loc.valid_data_len > loc.size_bytes)
             return -1;
         if (loc.no_fat_chain && loc.size_bytes == 0)
             return -1;
@@ -2875,7 +2901,7 @@ i32 ExfatListDir(const Volume* v, const char* rel_path, DirEntry* out_entries, u
     }
 
     DirCursor cur{};
-    if (!CursorInit(&cur, *v, target_spec))
+    if (!CursorInit(&cur, v, target_spec))
         return -1;
     DirSectorCache cache{};
     u32 count = 0;
@@ -2899,6 +2925,27 @@ i32 ExfatListDir(const Volume* v, const char* rel_path, DirEntry* out_entries, u
     if (cur.io_error || cur.hit_cycle_or_cap)
         return -1;
     return static_cast<i32>(count);
+}
+
+} // namespace
+
+i32 ExfatListDir(const Volume* v, const char* rel_path, DirEntry* out_entries, u32 max_entries)
+{
+    if (v == nullptr || rel_path == nullptr || (max_entries > 0 && out_entries == nullptr))
+        return -1;
+    ExfatGuard guard;
+    return ListDirLocked(*v, rel_path, out_entries, max_entries);
+}
+
+i32 ExfatListDirPinned(u32 index, u64 expected_epoch, const char* rel_path, DirEntry* out_entries, u32 max_entries)
+{
+    if (index >= kMaxVolumes || expected_epoch == 0u || rel_path == nullptr ||
+        (max_entries > 0 && out_entries == nullptr))
+        return -1;
+    ExfatGuard guard;
+    if (!g_volume_used[index] || LoadVolumeEpoch(index) != expected_epoch)
+        return -1;
+    return ListDirLocked(g_volumes[index], rel_path, out_entries, max_entries);
 }
 
 void ExfatRefreshVolume(u32 index)

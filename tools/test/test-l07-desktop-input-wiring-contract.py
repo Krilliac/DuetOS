@@ -477,9 +477,8 @@ class DesktopInputWiring(unittest.TestCase):
         # Who calls KeyboardInjectEvent, and what line its events carry. A new
         # caller fails here until it is added with its tagging.
         hardware = {  # the machine's own keyboards: Local by construction
+            # HidKeyboardDeliverEvent, for USB, Bluetooth and virtio keyboards
             "kernel/drivers/input/hid_keyboard.cpp",
-            "kernel/drivers/usb/xhci_input.cpp",
-            "kernel/drivers/virtio/virtio_input.cpp",
         }
         remote = {  # not a local keyboard: must tag Remote
             "kernel/net/drsh/drsh_desktop.cpp": "MakeRemoteKeyEvent(",

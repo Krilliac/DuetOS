@@ -1,8 +1,9 @@
 // Terminal cell grid versus a concurrent resize. The keyboard thread submits a
 // shell line without the compositor lock, so shell output runs through the
 // session's VT parser while a compose resizes the same grid. Checked with the
-// real terminal.cpp: a resize cannot land inside a feed, and a cell address
-// outside the grid never leaves the array.
+// real terminal.cpp: a resize cannot land inside a feed, a cell address outside
+// the grid never leaves the array, and text that scrolled away or was erased in
+// a smaller window does not come back in a larger one.
 #include "host_test_helper.h"
 
 #include "crypto_host_shims.h"
@@ -21,6 +22,8 @@ void SpinLockRelease(SpinLock&, IrqFlags) {}
 
 #include <atomic>
 #include <chrono>
+#include <cstring>
+#include <string>
 #include <thread>
 
 using namespace duetos;
@@ -75,6 +78,88 @@ bool InGrid(const SessionState& s, const Cell& c)
     const auto at = reinterpret_cast<uintptr_t>(&c);
     const auto lo = reinterpret_cast<uintptr_t>(&s.grid[0]);
     return at >= lo && at < lo + sizeof(s.grid);
+}
+
+void Feed(const char* text)
+{
+    TerminalFeedBytes(reinterpret_cast<const u8*>(text), static_cast<u32>(std::strlen(text)));
+}
+
+// `rows` lines of 79 'A' on a fresh 80x24 grid; the cursor ends on the row below them.
+void FillWide(SessionState& s, u32 rows)
+{
+    TerminalReset();
+    EXPECT_TRUE(TerminalResizeSession(s.session_id, 80, 24, 0, 0));
+    const std::string line(79, 'A');
+    for (u32 i = 0; i < rows; ++i)
+    {
+        Feed(line.c_str());
+        if (i + 1 < rows)
+            Feed("\r\n");
+    }
+}
+
+u32 CountA(const SessionState& s, u32 first_row, u32 rows)
+{
+    u32 n = 0;
+    for (u32 y = first_row; y < first_row + rows; ++y)
+        for (u32 x = 0; x < kMaxCols; ++x)
+            n += (s.grid[y * kMaxCols + x].cp == 'A') ? 1u : 0u;
+    return n;
+}
+
+// Text that scrolled away, or that a program erased, while the window was
+// narrow or short must not come back when the window is made large again.
+void NoOldTextAfterResize(SessionState& s)
+{
+    // Narrow, scroll more than grid + scrollback hold, widen.
+    FillWide(s, 23);
+    Feed("\r\n");
+    EXPECT_TRUE(TerminalResizeSession(s.session_id, 40, 24, 0, 0));
+    for (u32 i = 0; i < 200; ++i)
+        Feed("new\r\n");
+    EXPECT_TRUE(TerminalResizeSession(s.session_id, 80, 24, 0, 0));
+    EXPECT_EQ(CountA(s, 0, 24), 0u);
+    u32 history = 0;
+    for (u32 i = 0; i < s.scrollback_count; ++i)
+        for (u32 x = 0; x < kMaxCols; ++x)
+            history += (ScrollbackRow(s, i)[x].cp == 'A') ? 1u : 0u;
+    EXPECT_EQ(history, 0u);
+
+    // ESC[K and ESC[J erase to the end of the line, also past a narrowed edge.
+    for (const char* erase : {"\x1b[1;1H\x1b[K", "\x1b[1;1H\x1b[J"})
+    {
+        FillWide(s, 1);
+        EXPECT_TRUE(TerminalResizeSession(s.session_id, 40, 24, 0, 0));
+        Feed(erase);
+        EXPECT_TRUE(TerminalResizeSession(s.session_id, 80, 24, 0, 0));
+        EXPECT_EQ(CountA(s, 0, 1), 0u);
+    }
+
+    // Rows cut off by a shorter window (cursor above them) are gone once the
+    // output has scrolled; growing the window again shows blank rows there.
+    FillWide(s, 24);
+    Feed("\x1b[1;1H");
+    EXPECT_TRUE(TerminalResizeSession(s.session_id, 80, 10, 0, 0));
+    for (u32 i = 0; i < 200; ++i)
+        Feed("new\r\n");
+    EXPECT_TRUE(TerminalResizeSession(s.session_id, 80, 24, 0, 0));
+    EXPECT_EQ(CountA(s, 10, 14), 0u);
+
+    // ESC[J from the top erases the cut-off rows too.
+    FillWide(s, 24);
+    Feed("\x1b[1;1H");
+    EXPECT_TRUE(TerminalResizeSession(s.session_id, 80, 10, 0, 0));
+    Feed("\x1b[J");
+    EXPECT_TRUE(TerminalResizeSession(s.session_id, 80, 24, 0, 0));
+    EXPECT_EQ(CountA(s, 0, 24), 0u);
+
+    // Without any output in between, a narrow and short window loses nothing.
+    FillWide(s, 24);
+    Feed("\x1b[1;1H");
+    EXPECT_TRUE(TerminalResizeSession(s.session_id, 40, 10, 0, 0));
+    EXPECT_TRUE(TerminalResizeSession(s.session_id, 80, 24, 0, 0));
+    EXPECT_EQ(CountA(s, 0, 24), 24u * 79u);
 }
 
 } // namespace
@@ -156,6 +241,8 @@ int main()
     stop.store(true);
     writer.join();
     EXPECT_TRUE(s.cur_x < s.cols && s.cur_y < s.rows);
+
+    NoOldTextAfterResize(s);
 
     return duetos_host_test::finish_main("test_terminal_grid_race");
 }

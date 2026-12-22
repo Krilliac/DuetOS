@@ -18,7 +18,7 @@
  *   - `/EFI` and everything below it (the firmware-loaded
  *     /EFI/BOOT/BOOTX64.EFI the installer / updater stage);
  *   - the root files GUARD.DAT, TPMBASE.DAT, SEALKEY.DAT, AUTH.DUE,
- *     AUTH.DUET, RBAC.DUE, RBAC.DUET and SYSVOL.DAT (8.3 and long form), plus
+ *     AUTH.DUET, RBAC.DUE, RBAC.DUET, SYSVOL.DAT and QUOTA.DAT (8.3 and long form), plus
  *     any temp / staging name built from one of them (`GUARD.DAT.tmp`,
  *     `GUARD.DAT~`, ...).
  *
@@ -62,6 +62,7 @@ inline constexpr const char* kSystemReservedRootFiles[] = {
     "UPDFLOOR.DAT", // durable update anti-rollback floor (security/update_floor.h)
     "SYSVOL.DAT",   // install record that selects the system volume / ESP (fs/system_volume.h)
     "AUDIT.LOG",    // security/privilege/audit.cpp privilege audit trail (db:s36:00)
+    "QUOTA.DAT",    // disk quota limits and usage (fs/quota_policy.h)
 };
 
 /// Top-level directories reserved together with everything below them

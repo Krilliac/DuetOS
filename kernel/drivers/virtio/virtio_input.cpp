@@ -5,6 +5,7 @@
 #include "arch/x86_64/traps.h"
 #include "core/panic.h"
 #include "drivers/input/held_keys.h"
+#include "drivers/input/hid_keyboard.h"
 #include "drivers/input/ps2kbd.h"
 #include "drivers/input/ps2mouse.h"
 #include "drivers/irq_poll_gate.h"
@@ -35,8 +36,8 @@
  * design, so the printable path reuses the SAME active PS/2 keymap
  * the PS/2 and USB-HID keyboard decoders use — one source of truth
  * for layout (CLAUDE.md rule 6). Decoded `KeyEvent`s go through
- * `KeyboardInjectEvent`, the same kernel input queue PS/2 / xHCI
- * HID / Bluetooth HID feed.
+ * `HidKeyboardDeliverEvent`, the same delivery step (prompt capture,
+ * then the kernel input queue) xHCI HID / Bluetooth HID use.
  *
  * Pointer devices (virtio-mouse) are decoded too: EV_REL deltas
  * (REL_X / REL_Y / REL_WHEEL) and the mouse-button EV_KEY codes
@@ -73,7 +74,6 @@ namespace duetos::drivers::virtio
 namespace
 {
 
-using duetos::drivers::input::KeyboardInjectEvent;
 using duetos::drivers::input::KeyEvent;
 using duetos::drivers::input::MouseInjectPacket;
 using duetos::drivers::input::MousePacket;
@@ -209,7 +209,7 @@ void EmitEvent(const KeyEvent& ev)
             g_cap_buf[g_cap_count++] = ev;
         return;
     }
-    KeyboardInjectEvent(ev);
+    ::duetos::drivers::input::HidKeyboardDeliverEvent(ev); // offers the key to an open prompt first
 }
 
 void EmitMouse(const MousePacket& p)
@@ -543,6 +543,22 @@ void TranslateRecord(const virtio_input_event& e, InputState& dev = g_inputs[0])
     ev.code = kc;
     ev.modifiers = ModMask(dev);
     EmitEvent(ev);
+}
+
+// The device goes away: nobody reports the release of what is still down.
+// Caller owns the decoder state (its worker is gone).
+void ReleaseHeldInput(InputState& dev)
+{
+    const bool modifiers = dev.shift || dev.ctrl || dev.alt || dev.meta;
+    dev.shift = dev.ctrl = dev.alt = dev.meta = false;
+    KeyEvent ev{};
+    ev.code = u16(input::kKeyNone);
+    ev.modifiers = ModMask(dev);
+    if (modifiers)
+        EmitEvent(ev);
+    ev.is_release = true;
+    while ((ev.code = dev.held_keys.ReleaseAny()) != u16(input::kKeyNone))
+        EmitEvent(ev);
 }
 
 // Release the event/status page: unmapped from the DMA domain it was
@@ -1008,6 +1024,7 @@ void VirtioInputQuiesceSlot(u32 s)
         KLOG_ERROR_V("drivers/virtio/input", "poll worker join timed out; DMA retained for slot", static_cast<u64>(s));
         return;
     }
+    ReleaseHeldInput(dev);
     if (!quiescent)
     {
         KLOG_WARN_V("drivers/virtio/input", "device stop unconfirmed; DMA retained for slot", static_cast<u64>(s));
@@ -1019,8 +1036,6 @@ void VirtioInputQuiesceSlot(u32 s)
     VirtioQueueTeardown(&dev.stsq);
     FreeEvtBuf(dev);
     dev.led_mask = 0;
-    dev.shift = dev.ctrl = dev.alt = dev.meta = false;
-    dev.held_keys = {};
     dev.caps_lock = dev.num_lock = dev.scroll_lock = false;
     dev.ptr_dx = dev.ptr_dy = dev.ptr_dz = 0;
     dev.ptr_buttons = 0;

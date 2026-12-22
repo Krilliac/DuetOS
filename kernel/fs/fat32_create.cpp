@@ -22,7 +22,9 @@
 #include "drivers/storage/block.h"
 #include "fs/fat32_geometry.h"
 #include "fs/fat32_internal.h"
+#include "fs/fat32_write_bounds.h"
 #include "fs/fat32_write_internal.h"
+#include "fs/quota_hooks.h"
 #include "mm/kheap.h"
 #include "util/compiler.h"
 
@@ -31,6 +33,15 @@ namespace duetos::fs::fat32
 
 using namespace internal;
 using namespace internal_write;
+
+namespace
+{
+// Disk quota: the policy resolves the volume pointer to its registry index.
+quota::QuotaHookTarget QuotaTarget(const Volume* v)
+{
+    return {quota::QuotaHookBackend::Fat32, 0u, v};
+}
+} // namespace
 
 namespace
 {
@@ -590,6 +601,9 @@ bool DeleteInDir(const Volume* v, u32 dir_cluster, const char* name, bool moving
     (void)Fat32SlotGenerationBump(*v, slot_pos);
     if (!keep_chain && fc.first_cluster >= 2)
         Fat32ReleaseChain(*v, fc.first_cluster);
+    // An orphan's blocks are refunded when its chain is freed.
+    if (!moving)
+        quota::QuotaHookRelease(QuotaTarget(v), quota::kQuotaCallerUid, 1u, keep_chain ? 0u : fc.size, 0u);
 
     if (dir_cluster == v->root_cluster)
     {
@@ -765,6 +779,30 @@ bool PlantDirEntry(const Volume& v, u32 dir_cluster, const char* name, u32 first
     return VolumeBlockWrite(v, slot_lba, 1, scratch) == 0;
 }
 
+// True when the FAT has no free entry; false when it has one or cannot be
+// read. Reads the whole FAT of a full volume: failure paths only. Caller
+// holds the volume guard; uses the volume scratch.
+bool AllClustersInUse(const Volume& v)
+{
+    if (!ValidateGeometry(v))
+        return false;
+    const u32 cap = internal::CheckedAllocClusterCap(v.bytes_per_sector, v.fat_size_sectors, v.total_sectors,
+                                                     v.data_start_sector, v.sectors_per_cluster);
+    const u32 per_sector = v.bytes_per_sector / 4;
+    u8* const scratch = VolumeScratch(&v);
+    for (u32 cluster = 2; cluster < cap; ++cluster)
+    {
+        const u32 slot = cluster % per_sector;
+        if ((slot == 0 || cluster == 2) &&
+            VolumeBlockRead(v, u64(v.reserved_sectors) + cluster / per_sector, 1, scratch) != 0)
+            return false;
+        // The root's own entry can be clear on tiny images (AllocateFreeCluster).
+        if ((LeU32(scratch + slot * 4) & 0x0FFFFFFFu) == 0 && cluster != v.root_cluster)
+            return false;
+    }
+    return cap > 2;
+}
+
 // True if a directory's cluster chain contains ANY entry beyond
 // the "." / ".." synthetic pair. Used by rmdir to enforce the
 // "must be empty" precondition. False when the walk fails (a sector or
@@ -804,10 +842,16 @@ i64 Fat32CreateInRoot(const Volume* v, const char* name, const void* buf, u64 le
         return -1;
     if (Fat32ReservedPathRefused(*v, name))
         return -1;
+    quota::QuotaHookReservation inode(QuotaTarget(v), 1u, 0u, 0u);
+    if (!inode.Ok())
+        return -1;
     internal::Fat32InvalidatePathCache(v);
     const i64 rc = CreateInDir(v, v->root_cluster, name, buf, len);
     if (rc >= 0)
+    {
+        inode.Keep();
         internal::Fat32InvalidatePathCache(v);
+    }
     return rc;
 }
 
@@ -825,10 +869,53 @@ i64 Fat32CreateAtPath(const Volume* v, const char* path, const void* buf, u64 le
     char basename[128];
     if (!ResolveParentDir(*v, path, &parent_cluster, basename, sizeof(basename)))
         return -1;
+    quota::QuotaHookReservation inode(QuotaTarget(v), 1u, 0u, 0u);
+    if (!inode.Ok())
+        return -1;
     const i64 rc = CreateInDir(v, parent_cluster, basename, buf, len);
     if (rc >= 0)
+    {
+        inode.Keep();
         internal::Fat32InvalidatePathCache(v);
+    }
     return rc;
+}
+
+Fat32CreateStatus Fat32CreateEmptyAtPath(const Volume* v, const char* path, DirEntry* out)
+{
+    if (v == nullptr || path == nullptr || out == nullptr)
+        return Fat32CreateStatus::Io;
+    Fat32VolumeGuard guard(v);
+    if (!VolumeIsLiveLocked(v))
+        return Fat32CreateStatus::Io;
+    if (v->read_only)
+        return Fat32CreateStatus::ReadOnly;
+    if (Fat32ReservedPathRefused(*v, path))
+        return Fat32CreateStatus::Refused;
+    internal::Fat32InvalidatePathCache(v);
+    u32 parent_cluster = 0;
+    char basename[128];
+    if (!ResolveParentDir(*v, path, &parent_cluster, basename, sizeof(basename)))
+        return Fat32CreateStatus::NoParent;
+    if (!IsValidFatName(basename))
+        return Fat32CreateStatus::BadName;
+    const DirFind before = FindInDirByName(*v, parent_cluster, basename, out);
+    if (before != DirFind::Absent)
+        return before == DirFind::Found ? Fat32CreateStatus::Exists : Fat32CreateStatus::Io;
+    quota::QuotaHookReservation inode(QuotaTarget(v), 1u, 0u, 0u);
+    if (!inode.Ok())
+        return Fat32CreateStatus::OverQuota;
+    const bool created = CreateInDir(v, parent_cluster, basename, nullptr, 0) >= 0;
+    internal::Fat32InvalidatePathCache(v);
+    if (created)
+    {
+        inode.Keep();
+        return FindInDirByName(*v, parent_cluster, basename, out) == DirFind::Found ? Fat32CreateStatus::Created
+                                                                                    : Fat32CreateStatus::Io;
+    }
+    // An empty file needs a cluster only to grow its directory: with none
+    // free that is why it failed.
+    return AllClustersInUse(*v) ? Fat32CreateStatus::NoSpace : Fat32CreateStatus::Io;
 }
 
 bool Fat32DeleteInRoot(const Volume* v, const char* name)
@@ -885,6 +972,9 @@ bool Fat32MkdirAtPath(const Volume* v, const char* path)
     char basename[128];
     if (!ResolveParentDir(*v, path, &parent_cluster, basename, sizeof(basename)))
         return false;
+    quota::QuotaHookReservation inode(QuotaTarget(v), 1u, 0u, 0u);
+    if (!inode.Ok())
+        return false;
 
     const u32 new_cluster = AllocateFreeCluster(*v);
     if (new_cluster == 0)
@@ -912,6 +1002,7 @@ bool Fat32MkdirAtPath(const Volume* v, const char* path)
         Volume* vm = const_cast<Volume*>(v);
         WalkRootIntoSnapshot(*vm, vm->root_cluster);
     }
+    inode.Keep();
     internal::Fat32InvalidatePathCache(v);
     (void)Fat32Barrier(*v); // trailing: a failure WARNs and blocks the clean unmount
     return true;
@@ -1430,6 +1521,8 @@ bool Fat32RenameAtPathImpl(const Volume* v, const char* src_path, const char* ds
         Fat32TrackMoved(*v, src_entry.slot_pos, src_entry.slot_gen, dst_probe.slot_pos, new_dst_gen);
         if (!keep_dst_chain && dst_probe.first_cluster >= 2)
             Fat32ReleaseChain(*v, dst_probe.first_cluster);
+        quota::QuotaHookRelease(QuotaTarget(v), quota::kQuotaCallerUid, 1u, keep_dst_chain ? 0u : dst_probe.size_bytes,
+                                0u);
 
         if (dst_parent == v->root_cluster || src_parent == v->root_cluster)
         {

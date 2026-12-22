@@ -281,10 +281,20 @@ u32 FsWatchNewCookie()
     return ++next;
 }
 // PublishLinuxFdModify (DoFtruncate) maps a DuetFS fd path back to its volume;
-// these tests drive no ftruncate, so mapping simply fails.
-bool VfsMapPathForProcess(const core::Process*, const char*, u64, VfsBackendTarget*)
+// these tests drive no such ftruncate. Only FAT32 volume 0 and an exFAT mount
+// are in the fake mount table; /nowhere/ is under no mount.
+bool VfsMapPathForProcess(const core::Process*, const char* path, u64, VfsBackendTarget* out)
 {
-    return false;
+    *out = VfsBackendTarget{};
+    if (std::strncmp(path, "/ex/", 4) == 0)
+        out->backend = VfsBackend::Exfat;
+    else if (std::strncmp(path, "/fa/", 4) == 0)
+        out->backend = VfsBackend::Fat32;
+    else if (std::strncmp(path, "/nowhere/", 9) == 0)
+        out->backend = VfsBackend::Ramfs;
+    else
+        return false;
+    return true;
 }
 bool VfsQuotaIsEnforced(VfsBackend, u32)
 {
@@ -663,7 +673,7 @@ bool ResolveDuetFsForMutation(const core::Process*, const char* canon, u32* out_
 const fs::fat32::Volume* ResolveFat32ForMutation(const core::Process*, const char* canon, char (&out_leaf)[256],
                                                  i64* out_err)
 {
-    *out_err = kENOENT;
+    *out_err = HasPrefix(canon, "/ex/") ? kEROFS : kENOENT;
     if (!HasPrefix(canon, "/fa/") && !HasPrefix(canon, "/fb/"))
         return nullptr;
     CopyOut(out_leaf, canon + 4); // "rest", no leading '/'
@@ -671,9 +681,10 @@ const fs::fat32::Volume* ResolveFat32ForMutation(const core::Process*, const cha
 }
 
 // Mount-gate fakes (the real rules: test_linux_mount_gate_rofs).
-bool LinuxPathsOnSameMount(const core::Process*, const char*, const char*)
+bool LinuxPathsOnSameMount(const core::Process*, const char* a, const char* b)
 {
-    return true;
+    // "/x..." up to the second slash is the mount point here.
+    return std::string(a, std::strcspn(a + 1, "/")) == std::string(b, std::strcspn(b + 1, "/"));
 }
 i64 RefusalAfterLookup(core::Process*, const char*, i64 err, i64, i64)
 {
@@ -991,6 +1002,36 @@ void TestExchangeMissingNameIsEnoent()
     EXPECT_EQ(g_fat[0]["a"].slot, 11ull);
 }
 
+// d-linux-files: two different mounted file systems are EXDEV, the code mv and
+// shutil.move wait for before they copy and delete. It was EINVAL.
+void TestRenameAcrossMountsIsExdev()
+{
+    constexpr i64 kExdev = -18;
+    Reset();
+    PutRam("/tmp/x", "X");
+    g_duet[1]["/x"] = FakeNode{false, 1, 3};
+    g_fat[0]["x"] = FakeNode{false, 11, 0};
+    EXPECT_EQ(Rename("/tmp/x", "/fa/y", 0), kExdev);
+    EXPECT_EQ(Rename("/fa/x", "/tmp/y", 0), kExdev);
+    EXPECT_EQ(Rename("/tmp/x", "/da/y", 0), kExdev);
+    EXPECT_EQ(Rename("/da/x", "/fa/y", 0), kExdev);
+    EXPECT_EQ(Rename("/da/x", "/db/y", 0), kExdev); // two DuetFS volumes
+    EXPECT_EQ(Rename("/fa/x", "/fb/y", 0), kExdev); // two FAT32 volumes
+    EXPECT_EQ(Rename("/fa/x", "/fb/y", kRenameNoreplace), kExdev);
+    EXPECT_EQ(Rename("/fa/x", "/ex/y", 0), kExdev); // a mount rename cannot write to
+    EXPECT_EQ(Rename("/ex/x", "/fa/y", 0), kExdev);
+    EXPECT_EQ(Rename("/fa/x", "/nowhere/y", 0), kENOENT);
+    // Linux compares the mounts before it looks the source up.
+    EXPECT_EQ(Rename("/tmp/missing", "/fa/y", 0), kExdev);
+    // Bad flags are still judged first.
+    EXPECT_EQ(Rename("/tmp/x", "/fa/y", 0x8), kEINVAL);
+    // Nothing moved.
+    EXPECT_EQ(g_duet[1]["/x"].slot, 1ull);
+    EXPECT_EQ(g_fat[0]["x"].slot, 11ull);
+    EXPECT_EQ(g_fat[1].count("y"), static_cast<std::size_t>(0));
+    EXPECT_EQ(UnlinkCanonical(&g_proc, "/tmp/x"), 0);
+}
+
 // FAT32 NOREPLACE: a DIRECTORY created at the target after the pre-check
 // makes the rename fail; that is EEXIST, not EIO.
 void TestFat32NoReplaceLateDirectory()
@@ -1238,6 +1279,7 @@ int main()
     TestRamVolRenameErrnos();
     TestExchangeMissingNameIsEnoent();
     TestFat32NoReplaceLateDirectory();
+    TestRenameAcrossMountsIsExdev();
     TestDuetFsTruncateErrnos();
     TestDoFtruncate();
     TestWatchVolumeScopingDuetFs();

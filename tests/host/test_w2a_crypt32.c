@@ -277,8 +277,43 @@ static void test_hash_shared_core(void)
     }
 }
 
+/* The documented query-then-allocate sequence: the size reported for a NULL
+ * buffer must hold everything the second call writes. The buffer is allocated at
+ * exactly that size, so ASan sees any byte past it. */
+static void test_binary_to_string_size_matches_output(void)
+{
+    static const unsigned int formats[] = {0u /* BASE64HEADER */, 1u /* BASE64 */, 3u /* REQUESTHEADER */, 4u /* HEX */,
+                                           0xcu /* HEXRAW */};
+    static const unsigned int flags[] = {0u, 0x80000000u /* NOCR */, 0x40000000u /* NOCRLF */};
+    unsigned char data[200];
+    for (unsigned int i = 0; i < sizeof(data); ++i)
+        data[i] = (unsigned char)(i * 7u + 1u);
+    for (unsigned int f = 0; f < sizeof(formats) / sizeof(formats[0]); ++f)
+    {
+        for (unsigned int g = 0; g < 3u; ++g)
+        {
+            for (unsigned int len = 1; len <= sizeof(data); ++len)
+            {
+                const unsigned int mode = formats[f] | flags[g];
+                DWORD need = 0;
+                W2A_EXPECT(CryptBinaryToStringA(data, len, mode, (char*)0, &need) == 1);
+                char* out = (char*)malloc(need);
+                DWORD got = need;
+                W2A_EXPECT(out != 0 && CryptBinaryToStringA(data, len, mode, out, &got) == 1);
+                W2A_EXPECT(got + 1u == need);
+                W2A_EXPECT(out != 0 && strlen(out) == got);
+                /* BASE64 text ends with a new line unless NOCRLF asks for none. */
+                if (out != 0 && formats[f] <= 3u && got > 0)
+                    W2A_EXPECT((out[got - 1u] == '\n') == (flags[g] != 0x40000000u));
+                free(out);
+            }
+        }
+    }
+}
+
 int main(void)
 {
+    test_binary_to_string_size_matches_output();
     test_rng_from_kernel();
     test_chain_policy_fails_closed();
     test_signature_verification_fails_closed();

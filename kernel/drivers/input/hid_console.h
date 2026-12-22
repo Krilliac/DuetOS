@@ -3,17 +3,19 @@
 #include "util/types.h"
 
 /*
- * DuetOS - kernel-owned capture queue for USB / Bluetooth HID keyboard
- * keys while a kernel-modal prompt (the Security Guard consent prompt) is up.
+ * DuetOS - kernel-owned capture queue for the keys of every local keyboard
+ * that is not PS/2 (USB boot and NKRO, Bluetooth, virtio-input), while a
+ * kernel-modal prompt (the Security Guard consent prompt) is up.
  *
- * Why: the prompt polls raw device rings (COM1 and the PS/2 ring). A HID
+ * Why: the prompt polls raw device rings (COM1 and the PS/2 ring). Any other
  * keyboard injects decoded KeyEvents into a different ring that only the
  * shell/console consumer reads, so on a machine with no PS/2 controller the
  * local admin could never answer the prompt and it always timed out to deny.
- * While a prompt holds the capture open, the HID report handler offers each
- * newly pressed ASCII key here first; an accepted key is diverted to the
- * prompt and never reaches the shell (the same way the prompt consumes the
- * PS/2 bytes the shell would have read).
+ * While a prompt holds the capture open, HidKeyboardDeliverEvent, which all of
+ * them deliver through, offers each newly pressed ASCII key here first; an
+ * accepted key is diverted to the prompt and never reaches the shell (the same
+ * way the prompt consumes the PS/2 bytes the shell would have read). Remote
+ * input (DRSH, RDP) does not come through there and can never answer a prompt.
  *
  * Locks: g_hid_capture_lock (irqsave) guards the ring and the capture flag.
  * Context: HidConsoleOfferChar runs from the HID report path (IRQ / softirq

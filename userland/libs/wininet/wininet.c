@@ -137,7 +137,9 @@ typedef struct
     int body_len;
     SOCKET sock;
     int request_sent;
-    int send_ms; /* 0 = no timeout */
+    /* 0 = no timeout. Relaxed atomics: one thread may set them while another
+     * opens a child handle, which copies them. */
+    int send_ms;
     int receive_ms;
     int secure;       /* https / INTERNET_FLAG_SECURE: needs TLS, which this DLL lacks */
     DWORD error;      /* sticky ERROR_INTERNET_* once the request has failed */
@@ -315,12 +317,20 @@ static int wininet_has_line_break(const char* p)
     return 0;
 }
 
+static void wininet_inherit_timeouts(WininetSlot* child, const WininetSlot* parent)
+{
+    __atomic_store_n(&child->send_ms, __atomic_load_n(&parent->send_ms, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
+    __atomic_store_n(&child->receive_ms, __atomic_load_n(&parent->receive_ms, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
+}
+
 static void wininet_apply_timeouts(const WininetSlot* s)
 {
     if (s->sock == INVALID_SOCKET)
         return;
-    wininet_op(WSOP_SETOPT, (long long)s->sock, WININET_SOL_SOCKET, WININET_SO_SNDTIMEO, s->send_ms, 0);
-    wininet_op(WSOP_SETOPT, (long long)s->sock, WININET_SOL_SOCKET, WININET_SO_RCVTIMEO, s->receive_ms, 0);
+    wininet_op(WSOP_SETOPT, (long long)s->sock, WININET_SOL_SOCKET, WININET_SO_SNDTIMEO,
+               __atomic_load_n(&s->send_ms, __ATOMIC_RELAXED), 0);
+    wininet_op(WSOP_SETOPT, (long long)s->sock, WININET_SOL_SOCKET, WININET_SO_RCVTIMEO,
+               __atomic_load_n(&s->receive_ms, __ATOMIC_RELAXED), 0);
 }
 
 /* Map a failed socket call (0 = the peer closed early) to a WinINet error. */
@@ -794,8 +804,7 @@ __declspec(dllexport) HANDLE InternetConnectA(HANDLE h, const char* server, unsi
     if (slot < 0)
         return (HANDLE)0;
     g_pool[slot].parent_slot = sess;
-    g_pool[slot].send_ms = g_pool[sess].send_ms;
-    g_pool[slot].receive_ms = g_pool[sess].receive_ms;
+    wininet_inherit_timeouts(&g_pool[slot], &g_pool[sess]);
     g_pool[slot].port = port ? port : 80;
     unsigned long i = 0;
     for (; i + 1 < sizeof(g_pool[slot].host) && server[i] != 0; ++i)
@@ -822,8 +831,7 @@ __declspec(dllexport) HANDLE HttpOpenRequestA(HANDLE h, const char* verb, const 
     if (slot < 0)
         return (HANDLE)0;
     g_pool[slot].parent_slot = conn;
-    g_pool[slot].send_ms = g_pool[conn].send_ms;
-    g_pool[slot].receive_ms = g_pool[conn].receive_ms;
+    wininet_inherit_timeouts(&g_pool[slot], &g_pool[conn]);
     g_pool[slot].secure = (flags & INTERNET_FLAG_SECURE) != 0;
     g_pool[slot].port = g_pool[conn].port;
     unsigned long i = 0;
@@ -977,8 +985,7 @@ static HANDLE wininet_open_url_common(HANDLE session, const char* url, const cha
     if (slot < 0)
         return (HANDLE)0;
     g_pool[slot].parent_slot = sess;
-    g_pool[slot].send_ms = g_pool[sess].send_ms;
-    g_pool[slot].receive_ms = g_pool[sess].receive_ms;
+    wininet_inherit_timeouts(&g_pool[slot], &g_pool[sess]);
     int https = 0;
     if (!wininet_parse_url(url, g_pool[slot].host, sizeof(g_pool[slot].host), &g_pool[slot].port, g_pool[slot].path,
                            sizeof(g_pool[slot].path), &https))
@@ -1169,9 +1176,9 @@ static BOOL wininet_set_option(HANDLE h, DWORD opt, const void* val, DWORD len)
         return 1;
     }
     if (opt == INTERNET_OPTION_SEND_TIMEOUT)
-        g_pool[slot].send_ms = clamped;
+        __atomic_store_n(&g_pool[slot].send_ms, clamped, __ATOMIC_RELAXED);
     else
-        g_pool[slot].receive_ms = clamped;
+        __atomic_store_n(&g_pool[slot].receive_ms, clamped, __ATOMIC_RELAXED);
     wininet_apply_timeouts(&g_pool[slot]);
     return 1;
 }

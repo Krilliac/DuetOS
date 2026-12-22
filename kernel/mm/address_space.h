@@ -597,11 +597,6 @@ struct UserPageFutexInfo
 /// leaf PTE is absent / supervisor-only.
 UserPageFutexInfo AddressSpaceLookupUserFutexPage(const AddressSpace* as, u64 user_va);
 
-/// [any thread, bounded/IRQ-safe] True iff `user_va` resolves to a present
-/// user-accessible borrowed mapping (e.g. a shared section view not recorded
-/// in the AS-owned `regions` ledger).
-bool AddressSpaceIsBorrowedVa(const AddressSpace* as, u64 user_va);
-
 /// [any thread, bounded/IRQ-safe] Resolve an arbitrary user VA to its exact
 /// physical byte address `(frame | (user_va & 0xFFF))`, or `kNullFrame` if
 /// unmapped/non-user. Unpinned snapshot — for keying/diagnostics only.
@@ -621,8 +616,9 @@ bool AddressSpaceUnmapBorrowedRangeExpected(AddressSpace* as, u64 virt, const Ph
 /// when every present PTE still names the corresponding frame in
 /// `expected_frames` and obeys sticky W^X (refuses granting execute on a
 /// currently or previously writable page). Refuses overlapping reservations or
-/// active write leases without partial mutation. Broadcasts TLB shootdown
-/// before returning true.
+/// active write leases without partial mutation. The pages stay borrowed (the
+/// bits of kPageUserSoftPolicyMask are kept). Broadcasts TLB shootdown before
+/// returning true.
 bool AddressSpaceProtectBorrowedRangeExpected(AddressSpace* as, u64 virt, const PhysAddr* expected_frames, u64 count,
                                               u64 new_flags);
 
@@ -756,6 +752,15 @@ bool AddressSpaceFlipJitPage(AddressSpace* as, u64 virt, bool to_exec);
 /// without losing per-page protection. This is an unpinned snapshot;
 /// it does not preserve the frame or permissions after return.
 u64 AddressSpaceProbePteRaw(const AddressSpace* as, u64 virt);
+
+/// First page in [va, hi) with a present PTE, owned or borrowed, or ~0. Holes
+/// are stepped over a table at a time, so the cost follows what is mapped and
+/// not the length of the range. `va` must be page-aligned. Takes regions_lock
+/// for at most 512 probes at a time; any context that may take a spinlock.
+u64 AddressSpaceNextPresentPage(const AddressSpace* as, u64 va, u64 hi);
+
+/// Pages the address space may still take before its frame budget is used up.
+u64 AddressSpaceFrameBudgetFree(const AddressSpace* as);
 
 /// Duplicate `parent`'s user mappings into a fresh AS. Allocates
 /// a new AS via AddressSpaceCreate(parent->frame_budget) and walks
@@ -1055,6 +1060,14 @@ UserFaultResult UserPageFaultTryResolve(u64 cr2, u64 error_code);
 bool AddressSpaceMapFileRange(AddressSpace* as, u64 lo, u64 hi, PageCacheFile* file, u64 pgoff, u64 pte_flags,
                               bool shared, bool may_write);
 
+/// [process context, may sleep] Unmap every AS-owned page in the page-aligned
+/// range `[lo, hi)` with one pass over the ledger, whatever the range's length.
+/// Borrowed pages, reserved pages and pages under a live write lease stay.
+/// Returns the number of pages unmapped (the caller's cgroup charge) and adds
+/// the JIT pages among them to `*jit_pages`, if given. Each page is flushed on
+/// every CPU before its frame is reused.
+u64 AddressSpaceUnmapOwnedRange(AddressSpace* as, u64 lo, u64 hi, u64* jit_pages);
+
 /// Count currently mapped owned user pages in `[lo, hi)` (excluding reserved
 /// pages, borrowed mappings, and pages inside any file VMA). Used by Linux
 /// `MAP_FIXED` / `MREMAP_FIXED` to compute net cgroup `memory.max` admission
@@ -1100,8 +1113,9 @@ bool AddressSpaceProtectFileRange(AddressSpace* as, u64 lo, u64 hi, u64 new_flag
 /// (private COW copies are discarded). Returns pages dropped.
 u64 AddressSpaceDropFileRangePages(AddressSpace* as, u64 lo, u64 hi);
 
-/// True iff `va` lies inside a file VMA of `as`.
-bool AddressSpaceFileRangeCovers(const AddressSpace* as, u64 va);
+/// End (exclusive) of the file VMA of `as` that `va` lies in, or 0 for none.
+/// Searches all VMAs, so a range walk asks once per VMA, not once per page.
+u64 AddressSpaceFileVmaEnd(const AddressSpace* as, u64 va);
 
 /// Highest page in [lo, hi) covered by a file VMA (present or not yet
 /// faulted in), or ~0 when no file VMA overlaps. mmap address selection

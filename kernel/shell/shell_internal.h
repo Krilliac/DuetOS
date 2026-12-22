@@ -24,15 +24,16 @@
 #else
 namespace duetos::core
 {
-enum Cap : u8;
+enum Cap : u32;
 struct Process;
 } // namespace duetos::core
 #endif
 
 namespace duetos::core
 {
+class ScopedProcessRef;
 struct SpawnStdioPipeConfig;
-}
+} // namespace duetos::core
 
 namespace duetos::core::shell::internal
 {
@@ -490,6 +491,20 @@ const char* FatLeaf(const char* path);
 // `buf` (cap bytes) and returns `buf`.
 const char* DiskAliasPath(const char* path, char* buf, u32 cap);
 bool ParseU64Str(const char* s, u64* out);
+
+bool ParseU32Str(const char* s, u32* out);
+
+// *v = *v * base + digit. False, with *v unchanged, when that would exceed
+// `max`, so a digit loop can refuse or cap a long number instead of wrapping it.
+inline bool AccumulateDigit(u64* v, u32 base, u64 digit, u64 max)
+{
+    if (digit > max || *v > (max - digit) / base)
+        return false;
+    *v = *v * base + digit;
+    return true;
+}
+// 0 for anything that is not a number in i64. Only for a count where 0 means
+// "use the default"; where 0 is a value, use ParseU32Str and see its result.
 i64 ParseInt(const char* s);
 bool ParseI64(const char* s, i64* out);
 bool ParseU16Decimal(const char* s, u16* out);
@@ -803,6 +818,13 @@ bool ShellSpawnExternalStage(ShellExternalKind kind, u32 argc, char** argv,
                              const ::duetos::core::SpawnStdioPipeConfig& stdio, u64* out_pid,
                              ::duetos::core::Process** out_retained_proc);
 
+/// Echo what `child` writes to `read_pipe` until its last writer is gone, then
+/// wait for it to exit and return its exit code. The shell interrupt is polled
+/// every tick, also while the child is silent; it kills the child and returns
+/// 130. Consumes the caller's read reference on the pipe. Shell task context;
+/// sleeps (shell_dispatch.cpp).
+i32 ShellDrainAndWaitChild(u32 read_pipe, ::duetos::core::ScopedProcessRef& child, u64 pid);
+
 void CmdLinuxexec(u32 argc, char** argv);
 // Load a Windows PE/.exe from FAT32 and spawn it as a ring-3 Win32
 // process (twin of CmdLinuxexec for the PE path).
@@ -868,6 +890,7 @@ void CmdHexdump(u32 argc, char** argv);
 void CmdStat(u32 argc, char** argv);
 void CmdCal();
 void CmdBeep(u32 argc, char** argv);
+void CmdNarrator(u32 argc, char** argv);
 void CmdSeq(u32 argc, char** argv);
 void CmdDmesg(u32 argc, char** argv);
 void CmdStats();
@@ -908,6 +931,8 @@ void CmdMount();
 // `mount -t ...` / `mount -u ...` (shell_netfs_mount.cpp): foreign FAT32 /
 // exFAT read-only and NFSv3 attach, detach of those mounts only.
 void CmdMountAttach(u32 argc, char** argv);
+// `quota` (shell_fsio.cpp): report, and admin enable / limit of disk quotas.
+void CmdQuota(u32 argc, char** argv);
 void CmdLsblk();
 void CmdLsgpt();
 void CmdLsmod();

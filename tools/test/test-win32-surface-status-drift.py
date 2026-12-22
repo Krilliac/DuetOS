@@ -85,6 +85,7 @@ class Win32SurfaceStatusDrift(unittest.TestCase):
         self.assertEqual(self.gen._offset_status("kOffReturnStatusNotImpl"), "STUB")
         self.assertEqual(self.gen._offset_status("kOffTestOnlyStub"), "STUB")
         self.assertEqual(self.gen._offset_status("kOffMissLogger"), "STUB")
+        self.assertEqual(self.gen._offset_status("kOffMissLoggerStatus"), "STUB")
         noop = [o for o in sorted(self.gen._NOOP_OFFSETS) if not o.endswith("Stub") and "NotImpl" not in o]
         self.assertTrue(noop)
         self.assertEqual(self.gen._offset_status(noop[0]), "NOOP")

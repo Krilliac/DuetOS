@@ -15,6 +15,7 @@
 #include "net/wifi.h"
 #include "net/wireless/test/loopback_driver.h"
 #include "sched/sched.h"
+#include "util/random.h"
 #endif
 
 namespace duetos::net::wireless
@@ -1050,7 +1051,8 @@ void MockIspInit()
 
 void MockIspSelfTest()
 {
-    if (!g_registered)
+    // Without a seeded pool the handshake below is refused by design.
+    if (!g_registered || !::duetos::core::RandomIsSeeded())
         return;
 
     WifiScanResult scan[kWifiMaxScanResults] = {};

@@ -653,9 +653,10 @@ void DispatchMenuAction(duetos::u32 action, duetos::u32 ctx, duetos::u32 window_
                             }
                             cmdline_buf[ci] = '\0';
                             pid = duetos::core::SpawnPeFromFat32(
-                                launch_name, /*origin_volume=*/0, path_buf, duetos::core::CapSetUserLaunch(),
-                                duetos::fs::RamfsSandboxRoot(), kAppsLaunchFrames, duetos::core::kTickBudgetTrusted,
-                                duetos::core::CapSetUserLaunch(), nullptr, nullptr, cmdline_buf);
+                                launch_name, /*origin_volume=*/0, path_buf, ent.mount_incarnation,
+                                duetos::core::CapSetUserLaunch(), duetos::fs::RamfsSandboxRoot(), kAppsLaunchFrames,
+                                duetos::core::kTickBudgetTrusted, duetos::core::CapSetUserLaunch(), nullptr, nullptr,
+                                cmdline_buf);
                         }
                         else
                         {

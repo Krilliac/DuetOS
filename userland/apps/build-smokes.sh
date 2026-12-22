@@ -5,39 +5,49 @@
 # so kernel builds consume generated PEs from the build tree instead
 # of tracked executable artifacts.
 #
+# Usage: build-smokes.sh [--out-dir DIR] [--app NAME]
+#        build-smokes.sh --list
+#
+# Without --app every program is built, several at a time. The CMake build has
+# one step per program: it reads the table with --list (name|source|image) and
+# runs --app for a program that changed (cmake/DuetOSSmokePes.cmake).
+#
 # Required: gcc-mingw-w64-x86-64 (Ubuntu: apt-get install gcc-mingw-w64-x86-64).
 #
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 OUT_DIR=""
-if [[ $# -gt 0 ]]; then
+ONLY_APP=""
+LIST=0
+usage() {
+    echo "usage: $0 [--out-dir DIR] [--app NAME] | --list" >&2
+    exit 64
+}
+while [[ $# -gt 0 ]]; do
     case "$1" in
-        --out-dir)
-            if [[ $# -ne 2 ]]; then
-                echo "usage: $0 [--out-dir DIR]" >&2
-                exit 64
-            fi
-            OUT_DIR="$2"
+        --out-dir | --app)
+            [[ $# -ge 2 && -n "$2" ]] || usage
+            if [[ "$1" == "--app" ]]; then ONLY_APP="$2"; else OUT_DIR="$2"; fi
+            shift 2
             ;;
-        *)
-            echo "usage: $0 [--out-dir DIR]" >&2
-            exit 64
-            ;;
+        --list) LIST=1; shift ;;
+        *) usage ;;
     esac
+done
+if [[ -n "$OUT_DIR" ]]; then
+    mkdir -p "$OUT_DIR"
+    OUT_DIR="$(cd "$OUT_DIR" && pwd)"
 fi
 
 cd "${SCRIPT_DIR}"
 
-CC=${CC:-x86_64-w64-mingw32-gcc}
-if ! command -v "$CC" >/dev/null 2>&1; then
-    echo "error: $CC is required to build smoke PE fixtures" >&2
-    echo "hint: install gcc-mingw-w64-x86-64 or set CC to a compatible cross compiler" >&2
-    exit 127
-fi
+# A PE file carries its link time. Fixed to zero, so that an unchanged program
+# stays byte-identical and nothing that embeds it is built again.
 COMMON_FLAGS=(
     -nostdlib -ffreestanding -fno-stack-protector -mno-stack-arg-probe
     -I"${SCRIPT_DIR}"
     -e mainCRTStartup -Wl,--subsystem,console -Wl,--entry,mainCRTStartup
+    -Wl,--no-insert-timestamp
 )
 
 declare -A APPS=(
@@ -196,27 +206,73 @@ declare -A APPS=(
     [dpi_smoke]="-lkernel32"
 )
 
-for app in "${!APPS[@]}"; do
-    src=$(ls "$app"/*.c | head -1)
-    if [[ -z "$src" ]]; then
-        echo "SKIP: $app (no .c source found)"
-        continue
+# The one source of a program; a row that does not match the sources is an error.
+source_of() {
+    local sources=("$1"/*.c)
+    if [[ -z "${APPS[$1]+set}" ]]; then
+        echo "error: smoke program $1 has no row in the APPS table" >&2
+        return 1
     fi
-    # The kernel CMake embed function looks for <app>/<app>.exe;
-    # mini_browser predates that convention and uses browser.exe.
+    if [[ ${#sources[@]} -ne 1 || ! -f "${sources[0]}" ]]; then
+        echo "error: smoke program $1 needs exactly one source, found: ${sources[*]}" >&2
+        return 1
+    fi
+    echo "${sources[0]}"
+}
+
+# The kernel embeds <app>/<app>.exe; mini_browser predates that convention.
+image_of() {
+    if [[ "$1" == "mini_browser" ]]; then echo "$1/browser.exe"; else echo "$1/$1.exe"; fi
+}
+
+build_app() {
+    local app="$1" src out new
+    src="$(source_of "$app")"
+    out="${OUT_DIR:-$SCRIPT_DIR}/$(image_of "$app")"
+    new="${out%.exe}.new.exe"
+    mkdir -p "${out%/*}"
+    # shellcheck disable=SC2086  # a row holds several words
+    if ! "$CC" "${COMMON_FLAGS[@]}" -MMD -MF "$new.d" -MT "$out" -o "$new" "$src" ${APPS[$app]}; then
+        rm -f -- "$new" "$new.d"
+        echo "error: smoke program $app failed to build" >&2
+        return 1
+    fi
     if [[ -n "$OUT_DIR" ]]; then
-        mkdir -p "$OUT_DIR/$app"
-        out="$OUT_DIR/$app/${app}.exe"
-        if [[ "$app" == "mini_browser" ]]; then
-            out="$OUT_DIR/$app/browser.exe"
-        fi
-    else
-        out="$app/${app}.exe"
-        if [[ "$app" == "mini_browser" ]]; then
-            out="$app/browser.exe"
-        fi
+        # The compiler ran in the source folder: make its relative names absolute.
+        sed -E "s#(^|[^\\]) +([^/ \\])#\\1 ${SCRIPT_DIR}/\\2#g" "$new.d" > "$out.d"
     fi
-    "$CC" "${COMMON_FLAGS[@]}" -o "$out" "$src" ${APPS[$app]}
+    rm -f -- "$new.d"
+    # Keep the old file, and its time, if nothing changed.
+    if cmp -s "$new" "$out"; then rm -f -- "$new"; else mv -f -- "$new" "$out"; fi
     printf '  %-16s %d bytes\n' "$app" "$(stat -c%s "$out")"
-done
+}
+
+mapfile -t NAMES < <(printf '%s\n' "${!APPS[@]}" | sort)
+
+if [[ $LIST -eq 1 ]]; then
+    status=0
+    for app in "${NAMES[@]}"; do
+        if src="$(source_of "$app")"; then echo "$app|$src|$(image_of "$app")"; else status=1; fi
+    done
+    exit $status
+fi
+
+CC=${CC:-x86_64-w64-mingw32-gcc}
+if ! command -v "$CC" >/dev/null 2>&1; then
+    echo "error: $CC is required to build smoke PE fixtures" >&2
+    echo "hint: install gcc-mingw-w64-x86-64 or set CC to a compatible cross compiler" >&2
+    exit 127
+fi
+
+if [[ -n "$ONLY_APP" ]]; then
+    build_app "$ONLY_APP"
+    exit
+fi
+
+export CC
+if ! printf '%s\n' "${NAMES[@]}" |
+    xargs -P "$(nproc)" -I{} bash "${SCRIPT_DIR}/${0##*/}" ${OUT_DIR:+--out-dir "$OUT_DIR"} --app {}; then
+    echo "error: not all smoke PEs were built" >&2
+    exit 1
+fi
 echo "All smoke PEs built."

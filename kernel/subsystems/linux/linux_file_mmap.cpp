@@ -138,7 +138,7 @@ i64 FileCtxRead(void* opaque, u64 offset, void* dst, u64 len, u64 file_size)
     {
         // By node id (set at mmap), so a rename keeps the mapping on its
         // file and a name reused by a new file is never read into it.
-        // The mapping holds a node reference (RamVolNodeAcquire), so an
+        // The mapping holds a node reference (RamVolNodeAcquireById), so an
         // unlinked file is still readable here; "gone" cannot happen while
         // the reference is held and is an I/O error (SIGBUS), never zeros.
         const i64 got = fs::RamVolReadNode(ctx->snap.path, ctx->snap.vfs_object, offset, dst, len);
@@ -269,7 +269,7 @@ u64 LiveSize(const core::Process* p, const core::Process::LinuxFd& snap)
         u64 live = size;
         bool is_dir = false;
         bool sealed = false;
-        if (fs::RamVolStat(snap.path, &live, &is_dir, &sealed))
+        if (fs::RamVolStatNode(snap.vfs_object, &live, &is_dir, &sealed))
             size = live;
     }
     else if (snap.vfs_backing == core::Process::kLinuxFdBackingFat32)
@@ -352,13 +352,12 @@ i64 LinuxMmapFilePageCached(core::Process* p, const core::Process::LinuxFd& snap
     ctx->snap.offset = 0;
     if (ctx->snap.vfs_backing == core::Process::kLinuxFdBackingRamVol)
     {
-        // Pin the mapping to the file incarnation at this path now: its node
-        // id is the page-cache identity and the address of every fill /
-        // writeback (fs/page_cache_identity.h), and the reference keeps the
-        // file's data alive if it is unlinked while mapped. Released by
-        // FileCtxDestroy on every path from here on.
-        ctx->snap.vfs_object = fs::RamVolNodeAcquire(ctx->snap.path);
-        if (ctx->snap.vfs_object == 0)
+        // The file the descriptor was opened on, by node id, never whatever
+        // its path names now. The id is the page-cache identity and the
+        // address of every fill / writeback (fs/page_cache_identity.h), and
+        // the reference keeps the file's data alive if it is unlinked while
+        // mapped. Released by FileCtxDestroy on every path from here on.
+        if (!fs::RamVolNodeAcquireById(ctx->snap.vfs_object))
         {
             mm::KFree(ctx);
             return kENOENT;

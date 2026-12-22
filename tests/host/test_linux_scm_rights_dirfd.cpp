@@ -17,6 +17,14 @@ constexpr ::duetos::net::SocketRef kReceiverRef{kReceiver, 7};
 u32 g_sends = 0;
 } // namespace
 
+namespace duetos::sched
+{
+Task* CurrentTask()
+{
+    return nullptr; // one thread
+}
+} // namespace duetos::sched
+
 namespace duetos::net
 {
 u16 SocketTypeOf(u32)
@@ -35,6 +43,19 @@ SocketRef SocketFindUnixBoundRef(const char*, u32, u16)
 {
     return kInvalidSocketRef;
 }
+SocketRef SocketRefOf(u32 idx)
+{
+    return idx == kReceiver ? kReceiverRef : kInvalidSocketRef;
+}
+bool SocketRefIsLive(SocketRef ref)
+{
+    return ref.idx == kReceiver && ref.generation == kReceiverRef.generation;
+}
+u32 SocketPendingAcceptOf(u32)
+{
+    return ~u32{0};
+}
+void SocketRelease(u32) {}
 i64 SocketSendStream(u32, const u8*, u32 len)
 {
     ++g_sends;
@@ -124,7 +145,7 @@ void TestDirectoryIsRefused()
 
     // The receiver's side ends after the sender, in the order that matters.
     Exit(sender);
-    li::DrainScmRightsForSocket(kReceiverRef);
+    li::SocketFdRelease(kReceiver); // the last descriptor of the receiver closes
     EXPECT_EQ(g_snapshot_closes, 1u);
     EXPECT_EQ(g_snapshot_closes_on_dead, 0u);
     li::g_scm_rights = {};
@@ -144,7 +165,7 @@ void TestOneDirectoryRefusesTheWholeMessage()
     EXPECT_EQ(Queued(), 0u);
     EXPECT_EQ(ipc::KObjectRefcount(event), 1u);
     EXPECT_EQ(ipc::KObjectRefcount(dir), 1u);
-    li::DrainScmRightsForSocket(kReceiverRef);
+    li::SocketFdRelease(kReceiver); // the last descriptor of the receiver closes
     li::g_scm_rights = {};
     Exit(sender);
 }
@@ -163,7 +184,7 @@ void TestEventfdStillPasses()
     EXPECT_EQ(ipc::KObjectRefcount(event), 2u);
     Exit(sender);
     EXPECT_EQ(g_pool_releases, 0u);
-    li::DrainScmRightsForSocket(kReceiverRef);
+    li::SocketFdRelease(kReceiver); // the last descriptor of the receiver closes
     EXPECT_EQ(g_pool_releases, 1u);
     li::g_scm_rights = {};
 }

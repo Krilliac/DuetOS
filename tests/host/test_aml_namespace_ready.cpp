@@ -77,6 +77,8 @@ u32 AmlNamespaceCountByKind(AmlObjectKind)
 namespace
 {
 // File-local state of aml.cpp the extracted functions use.
+inline constexpr u32 kMaxAmlRegions = 256;
+inline constexpr u32 kMaxAmlFields = 4096;
 u32 g_entry_count = 0;
 u32 g_region_count = 0;
 u32 g_field_count = 0;

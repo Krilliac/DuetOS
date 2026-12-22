@@ -130,6 +130,12 @@ void RandomFillBytes(void* buf, u64 len)
         p[i] = static_cast<u8>(x & 0xFFu);
     }
 }
+// false: the boot-clock-only pool that key consumers must refuse.
+static bool g_pool_seeded = true;
+bool RandomIsSeeded()
+{
+    return g_pool_seeded;
+}
 } // namespace duetos::core
 
 namespace duetos::drivers::input
@@ -748,6 +754,116 @@ void TestGmS28EncryptionDropAndFailedKeyRefresh()
     BtHostDetach(t.Make());
 }
 
+std::vector<u8> LeConnected(u16 handle, const u8 peer[6])
+{
+    std::vector<u8> e = {kEvtLeMetaEvent,
+                         19u,
+                         kLeSubEvtConnectionComplete,
+                         0x00u,
+                         static_cast<u8>(handle & 0xFFu),
+                         static_cast<u8>(handle >> 8u),
+                         0x00u,
+                         0x00u};
+    e.insert(e.end(), peer, peer + 6);
+    e.insert(e.end(), {0x18u, 0x00u, 0x00u, 0x00u, 0x64u, 0x00u, 0x00u});
+    return e;
+}
+
+std::vector<u8> ClassicConnected(u16 handle, const u8 peer[6])
+{
+    constexpr u8 kEvtConnectionComplete = 0x03u; // Vol 4 Part E 7.7.3
+    std::vector<u8> e = {kEvtConnectionComplete, 11u, 0x00u, static_cast<u8>(handle & 0xFFu),
+                         static_cast<u8>(handle >> 8u)};
+    e.insert(e.end(), peer, peer + 6);
+    e.insert(e.end(), {0x01u, 0x00u}); // ACL, not encrypted
+    return e;
+}
+
+std::vector<u8> Disconnected(u16 handle)
+{
+    return {kEvtDisconnectionComplete,     4u, 0x00u, static_cast<u8>(handle & 0xFFu), static_cast<u8>(handle >> 8u),
+            kHciReasonRemoteUserTerminated};
+}
+
+std::vector<u8> InformationRequests(u32 count)
+{
+    std::vector<u8> sdu;
+    for (u32 i = 0u; i < count; ++i)
+        sdu.insert(sdu.end(), {0x0Au, static_cast<u8>(i + 1u), 0x02u, 0x00u, 0x02u, 0x00u});
+    return sdu;
+}
+
+// ACL data that arrives after its link has gone must not be answered: the
+// controller never returns the buffers of packets sent to a dead handle.
+void TestDataForADeadLinkUsesNoAclBuffers()
+{
+    FakeTransport t;
+    t.name = "btusb";
+    const u8 bd[6] = {0x41u, 0x42u, 0x43u, 0x44u, 0x45u, 0x46u};
+    const u8 peer1[6] = {0xD1u, 0xD2u, 0xD3u, 0xD4u, 0xD5u, 0x01u};
+    const u8 peer2[6] = {0xD1u, 0xD2u, 0xD3u, 0xD4u, 0xD5u, 0x02u};
+    EXPECT_TRUE(BtHostAttach(t.Make()));
+    const u16 le_buf = HciOpcode(kOgfLeController, kOcfLeReadBufferSize);
+    t.EmitEvent({kEvtCommandComplete, 7u, 1u, static_cast<u8>(le_buf & 0xFFu), static_cast<u8>(le_buf >> 8u), 0x00u,
+                 27u, 0x00u, 4u}); // 4 buffers of 27 bytes
+    const u16 rd_addr = HciOpcode(kOgfInformational, kOcfReadBdAddr);
+    t.EmitEvent({kEvtCommandComplete, 10u, 1u, static_cast<u8>(rd_addr & 0xFFu), static_cast<u8>(rd_addr >> 8u), 0x00u,
+                 bd[0], bd[1], bd[2], bd[3], bd[4], bd[5]});
+    EXPECT_EQ(BtHostStatsRead().acl_credits_free, 4u);
+
+    // LE link: gone, then a late request PDU for it.
+    t.EmitEvent(LeConnected(0x0040u, peer1));
+    EXPECT_EQ(BtHostStatsRead().le_links, 1u);
+    t.EmitEvent(Disconnected(0x0040u));
+    EXPECT_EQ(BtHostStatsRead().le_links, 0u);
+    EXPECT_EQ(BtHostStatsRead().acl_credits_free, 4u);
+    u64 sent = BtHostStatsRead().acl_packets_sent;
+    t.EmitL2cap(0x0040u, kL2capCidSignaling, InformationRequests(40u));
+    EXPECT_EQ(BtHostStatsRead().acl_credits_free, 4u);
+    EXPECT_EQ(BtHostStatsRead().acl_packets_sent, sent);
+
+    // A classic link is answered while it is up, and gives its buffers back.
+    t.EmitEvent(ClassicConnected(0x0080u, peer1));
+    t.EmitL2cap(0x0080u, kL2capCidSignaling, InformationRequests(1u));
+    EXPECT_EQ(BtHostStatsRead().acl_packets_sent, sent + 1u);
+    t.EmitEvent(Disconnected(0x0080u));
+    EXPECT_EQ(BtHostStatsRead().acl_credits_free, 4u);
+    sent = BtHostStatsRead().acl_packets_sent;
+    t.EmitL2cap(0x0080u, kL2capCidSignaling, InformationRequests(40u));
+    EXPECT_EQ(BtHostStatsRead().acl_credits_free, 4u);
+    EXPECT_EQ(BtHostStatsRead().acl_packets_sent, sent);
+
+    // The next link can still start pairing.
+    usize cursor = 0u;
+    {
+        std::lock_guard<std::mutex> lk(t.mu);
+        cursor = t.acls.size();
+    }
+    t.EmitEvent(LeConnected(0x0041u, peer2));
+    const auto pdus = ExtractSmpPdus(t, &cursor);
+    EXPECT_TRUE(!pdus.empty() && pdus[0][0] == kSmpPairingRequest);
+    EXPECT_FALSE(t.SawDisconnect(0x0041u, kHciReasonAuthFailure));
+    BtHostDetach(t.Make());
+}
+
+// The first half of a PDU from a dead link must not be completed by the next
+// link that gets the same handle.
+void TestReassemblyForgetsADeadHandle()
+{
+    BtAclReassembler reasm{};
+    u32 delivered = 0u;
+    auto sink = [](void* ctx, u16, const u8*, u32) { ++*static_cast<u32*>(ctx); };
+    const u8 start[6] = {4u, 0u, 0x04u, 0x00u, 1u, 2u};
+    const u8 rest[2] = {3u, 4u};
+    EXPECT_FALSE(reasm.FeedFragment(0x0040u, 2u, start, sizeof(start), sink, &delivered));
+    EXPECT_FALSE(reasm.FeedFragment(0x0041u, 2u, start, sizeof(start), sink, &delivered));
+    const auto gone = Disconnected(0x0040u);
+    reasm.OnHciEvent(gone.data(), static_cast<u32>(gone.size()));
+    EXPECT_FALSE(reasm.FeedFragment(0x0040u, kBtAclPbContinuation, rest, sizeof(rest), sink, &delivered));
+    EXPECT_TRUE(reasm.FeedFragment(0x0041u, kBtAclPbContinuation, rest, sizeof(rest), sink, &delivered));
+    EXPECT_EQ(delivered, 1u);
+}
+
 void TestConcurrentAttachDetachAndEventsTsan()
 {
     FakeTransport t;
@@ -1054,6 +1170,8 @@ void TestSignallingFloodStaysOnItsLink()
         flood.insert(flood.end(), {0x7Fu, static_cast<u8>(1u + (i % 255u)), 0x00u, 0x00u});
 
     // A classic link gets one Command Reject: signalling MTU exceeded, ours is 48.
+    const u8 classic_peer[6] = {0xB1u, 0xB2u, 0xB3u, 0xB4u, 0xB5u, 0xB6u};
+    t.EmitEvent(ClassicConnected(0x0077u, classic_peer));
     usize cursor = 0u;
     t.EmitL2cap(0x0077u, kL2capCidSignaling, flood);
     auto rejects = ExtractPdus(t, &cursor, kL2capCidSignaling, 0x0077u);
@@ -1845,6 +1963,51 @@ void TestPairingPromptIsComplete()
     BtHostDetach(t.Make());
 }
 
+// No credited entropy: the ECDH key, the nonces and the passkey would come from
+// clock readings, so the link is refused before the first pairing PDU.
+void TestUnseededPoolRefusesPairing()
+{
+    FakeTransport t;
+    t.name = "btusb";
+    const u8 bd[6] = {0x01u, 0x02u, 0x03u, 0x04u, 0x05u, 0x06u};
+    const u16 handle = 0x0046u;
+    EXPECT_TRUE(BtHostAttach(t.Make()));
+    t.AckQueuedCommands(bd);
+    usize cursor = 0u;
+    {
+        std::lock_guard<std::mutex> lk(t.mu);
+        cursor = t.acls.size();
+    }
+    duetos::core::g_pool_seeded = false;
+    // LE Connection Complete: central, public peer address.
+    std::vector<u8> conn = {kEvtLeMetaEvent,
+                            19u,
+                            kLeSubEvtConnectionComplete,
+                            0x00u,
+                            static_cast<u8>(handle & 0xFFu),
+                            static_cast<u8>(handle >> 8u),
+                            0x00u,
+                            0x00u,
+                            0xAAu,
+                            0xBBu,
+                            0xCCu,
+                            0xDDu,
+                            0xEEu,
+                            0x46u,
+                            0x18u,
+                            0x00u,
+                            0x00u,
+                            0x00u,
+                            0x64u,
+                            0x00u,
+                            0x00u};
+    t.EmitEvent(conn);
+    EXPECT_TRUE(ExtractSmpPdus(t, &cursor).empty());
+    EXPECT_TRUE(t.SawDisconnect(handle, kHciReasonAuthFailure));
+    duetos::core::g_pool_seeded = true;
+    BtHostDetach(t.Make());
+}
+
 } // namespace
 
 int main()
@@ -1871,6 +2034,9 @@ int main()
     TestHeldKeyIsReleasedWhenWeDisconnect();
     TestGamepadLeavesWhenWeDisconnect();
     TestPairingPromptIsComplete();
+    TestDataForADeadLinkUsesNoAclBuffers();
+    TestReassemblyForgetsADeadHandle();
     TestConcurrentAttachDetachAndEventsTsan();
+    TestUnseededPoolRefusesPairing();
     return ::duetos_host_test::finish_main("bt_host_security");
 }

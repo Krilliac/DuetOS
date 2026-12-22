@@ -100,7 +100,12 @@ no periodic re-check that would hide the mistake.
 | Lock order | Held while |
 |------------|------------|
 | event / semaphore `inner` mutexes, by address | testing and consuming a wait-all |
+| one `inner` -> `KWaitList::lock` | signalling an event or a semaphore |
 | `KWaitList::lock` -> `g_sched_lock` | linking, unlinking, signalling |
+
+`KEventSet` and `KSemaphoreRelease` do not touch the object after they unlock
+`inner`, so a caller may signal an object whose last reference belongs to the
+waiter. Every other source holds a reference across `KWaitListSignal`.
 
 ## Handle Table
 
@@ -216,8 +221,12 @@ same kernel object.
   task moves only its own request, so a bare wake-one stranded every parked
   reader (or writer) after the first; e.g. two parked 1-byte readers and one
   2-byte write left the second reader parked with a byte in the ring
-  (triage B6, fixed 2026-12-13). Splice and tee signal both pipes. A
-  blocking splice/tee that is woken on one pipe but cannot use the wake
+  (triage B6, fixed 2026-12-13). Splice signals both pipes. A peek, and a
+  tee on its source, take nothing out: they wake the next reader and leave
+  `read_sequence` / `write_sequence` alone (`PipePassReadWakeLocked`), because
+  those are also the change tokens of `EPOLLET` watches (`PipePollTokens`) and
+  a program that peeks at an incomplete message would be woken by its own
+  peek. A blocking splice/tee that is woken on one pipe but cannot use the wake
   (it then parks on the other pipe, or returns EOF / -EPIPE) passes that
   wake on first (`PipePassBatonLocked`), so a plain reader or writer
   queued behind it on the same queue is not stranded. Re-parking on the
@@ -226,7 +235,9 @@ same kernel object.
   `PipeTryWrite` / `PipeTryReadKernel` / `PipeTryWriteKernel` /
   `PipeTrySpliceFromPipe` / `PipeTryTeeFromPipe` return
   `kPipeErrWouldBlock` (-EAGAIN) exactly where the blocking twin would park;
-  EOF and EPIPE still win. Linux O_NONBLOCK `read`/`write`/`sendfile`,
+  EOF and EPIPE still win. `PipeReadKernelTimeout` returns it when no byte came
+  within its tick limit; the kernel shell reads a child's output with it, so
+  that it can look for Ctrl+C in between. Linux O_NONBLOCK `read`/`write`/`sendfile`,
   `splice`/`tee`/`vmsplice` with `SPLICE_F_NONBLOCK`, and non-blocking
   loopback stream sockets use them. `PipeReadReady` / `PipeWriteReady` are
   advisory poll/epoll snapshots only: probing them and then calling a

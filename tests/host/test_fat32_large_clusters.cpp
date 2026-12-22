@@ -412,6 +412,60 @@ void FullDirectoryNeverGrowsPastTheLimit(u32 spc)
     EXPECT_EQ(Fat32CreateAtPath(v, "BIG/ONEMORE.BIN", "x", 1), i64{1});
 }
 
+// A create that needs a cluster to grow its directory reports a full volume as
+// NoSpace, whatever the cluster size: programs see "disk full", not an I/O error.
+void FullVolumeSaysNoSpace(u32 spc)
+{
+    fat32_sparse::ResetDisk(8u * kGiB);
+    REQUIRE(Fat32Format(0, g_disk.sectors));
+    PatchSectorsPerCluster(spc);
+    const Volume* v = Mount();
+    REQUIRE(v != nullptr);
+    REQUIRE(Fat32MkdirAtPath(v, "FULL"));
+    REQUIRE(Fat32CreateAtPath(v, "ONE.BIN", "x", 1) == 1); // owns the cluster freed below
+    DirEntry dir{};
+    REQUIRE(Fat32LookupPath(v, "FULL", &dir));
+    (void)Fat32ForgetVolume(0);
+
+    // Fill the directory's only cluster with empty files, then mark every free
+    // cluster of the volume as used.
+    const RawVolume raw(g_disk.media);
+    u32 serial = 0;
+    u8 b[512];
+    for (u32 s = 0; s < raw.spc; ++s)
+    {
+        fat32_sparse::LoadSector(g_disk.media, raw.ClusterLba(dir.first_cluster) + s, b);
+        for (u32 off = s == 0 ? 64u : 0u; off < 512u; off += 32u)
+        {
+            std::memset(b + off, 0, 32);
+            char name[12];
+            std::snprintf(name, sizeof(name), "F%07uBIN", serial++);
+            std::memcpy(b + off, name, 11);
+            b[off + 11] = 0x20;
+        }
+        fat32_sparse::StoreSector(g_disk.media, raw.ClusterLba(dir.first_cluster) + s, b);
+    }
+    for (u64 lba = 0; lba < u64(raw.num_fats) * raw.fat_size; ++lba)
+    {
+        fat32_sparse::LoadSector(g_disk.media, raw.reserved + lba, b);
+        for (u32 off = 0; off < 512u; off += 4u)
+        {
+            const u8* const p = b + off;
+            if ((p[0] | p[1] | p[2] | (p[3] & 0x0F)) == 0)
+                fat32_sparse::PutLe(b + off, 0x0FFFFFFFu, 4);
+        }
+        fat32_sparse::StoreSector(g_disk.media, raw.reserved + lba, b);
+    }
+
+    v = Mount();
+    REQUIRE(v != nullptr);
+    DirEntry e{};
+    EXPECT_TRUE(Fat32CreateEmptyAtPath(v, "FULL/NEW.TXT", &e) == Fat32CreateStatus::NoSpace);
+    // One free cluster is enough: the full volume was the only reason.
+    EXPECT_TRUE(Fat32DeleteAtPath(v, "ONE.BIN"));
+    EXPECT_TRUE(Fat32CreateEmptyAtPath(v, "FULL/NEW.TXT", &e) == Fat32CreateStatus::Created);
+}
+
 // Whatever Fat32Format accepts, the driver can mount; what it cannot mount is
 // refused before the first write.
 void FormatAcceptsOnlyWhatMounts()
@@ -472,6 +526,8 @@ int main(int argc, char** argv)
     FullDirectoryNeverGrowsPastTheLimit(16);
     FullDirectoryNeverGrowsPastTheLimit(64);
     FullDirectoryNeverGrowsPastTheLimit(128);
+    for (u32 spc : {8u, 16u, 64u, 128u})
+        FullVolumeSaysNoSpace(spc);
     FormatAcceptsOnlyWhatMounts();
     return ::duetos_host_test::finish_main("fat32_large_clusters");
 }

@@ -523,6 +523,13 @@ void duet_park_forever(void)
     }
 }
 
+unsigned long duet_perf_counter(void)
+{
+    long rv;
+    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long)DUET_SYS_PERF_COUNTER) : "memory", "rcx", "r11");
+    return (unsigned long)rv;
+}
+
 long duet_socket_op(long op, long a1, long a2, long a3, long a4, long a5)
 {
     /* Six-arg int 0x80 ABI: arg3/4/5 land in r10/r8/r9 (Linux-shaped).

@@ -144,13 +144,6 @@ bool AclTransportSend(void*, const u8* pkt, u32 len)
     return g_transport.send_acl != nullptr && g_transport.send_acl(g_transport.ctx, pkt, len);
 }
 
-// L2CAP mux TX: LeAclFlow fragments the B-frame to the controller's LE
-// ACL packet length and sends as buffer credits allow (queues the rest).
-bool MuxTx(void*, u16 acl_handle, const u8* pdu, u32 len)
-{
-    return g_acl.Send(acl_handle, pdu, len);
-}
-
 HostLink* LinkFor(u16 handle)
 {
     for (u32 i = 0u; i < kLeMaxConnections; ++i)
@@ -159,6 +152,20 @@ HostLink* LinkFor(u16 handle)
             return &g_links[i];
     }
     return nullptr;
+}
+
+// An LE or classic ACL link that still owns `handle`.
+bool HandleIsLive(u16 handle)
+{
+    return LinkFor(handle) != nullptr || g_ssp.HasLink(handle);
+}
+
+// L2CAP mux TX: LeAclFlow fragments the B-frame to the controller's LE
+// ACL packet length and sends as buffer credits allow (queues the rest).
+// Never for a handle without a link: its credits would not come back.
+bool MuxTx(void*, u16 acl_handle, const u8* pdu, u32 len)
+{
+    return HandleIsLive(acl_handle) && g_acl.Send(acl_handle, pdu, len);
 }
 
 // ---- Scanning and automatic reconnect ----------------------------------------
@@ -588,6 +595,11 @@ void OnConnected(void*, const LeConnection& c)
     local.type = 0u; // public: LE Create Connection uses the public address
     for (u32 i = 0u; i < 6u; ++i)
         local.addr[i] = g_host.local_addr[i];
+    // SmpSession refuses to start pairing without a random source, whichever side asks for it. A bonded peer still
+    // reconnects: that needs only the stored key.
+    g_smp_host.random = core::RandomIsSeeded() ? SmpRandom : nullptr;
+    if (g_smp_host.random == nullptr)
+        KLOG_WARN(kSubsys, "no secure random source, pairing refused");
     l->smp.Init(c.handle, local, BtToSmpAddress(c.peer), SmpDefaultPolicy(), &g_smp_host, &g_smp_store);
     l->smp.Tick(NowMs()); // start the session's clock before its first PDU
     KLOG_INFO_V(kSubsys, "LE connected, handle", c.handle);
@@ -714,8 +726,12 @@ void TrackClassicLink(const u8* evt, u32 len)
     if (::duetos::net::hci_rust::duetos_hci_parse_disconnection_complete(evt, len, &dc) && dc.ok != 0 &&
         dc.status == 0u)
     {
-        // Untracked (LE / SCO) handles are ignored by the manager.
-        g_ssp.OnClassicDisconnected(static_cast<u16>(dc.connection_handle & 0x0FFFu));
+        const u16 handle = static_cast<u16>(dc.connection_handle & 0x0FFFu);
+        if (!g_ssp.HasLink(handle))
+            return; // LE: OnDisconnected; SCO: ScoManager
+        g_ssp.OnClassicDisconnected(handle);
+        g_mux.DropAclConnection(handle);
+        g_acl.OnDisconnect(handle); // the controller flushed this handle's packets
     }
 }
 
@@ -811,11 +827,21 @@ void AclIngress(void*, u16 acl_handle, const u8* pdu, u32 len)
         return;
     }
     TickSessions();
-    // CID 0x0001 is the BR/EDR signalling channel; LE signals on CID 0x0005
-    // (Vol 3 Part A 2.1). Answering it on an LE link only helps a flooder.
-    const bool classic_signalling = pdu != nullptr && len >= 4u && pdu[2] == kL2capCidSignaling && pdu[3] == 0u;
-    if (!classic_signalling || LinkFor(acl_handle) == nullptr)
-        (void)g_mux.HandleRxPdu(acl_handle, pdu, len);
+    // Events and ACL data reach us on different paths, so data can still arrive
+    // after its Disconnection Complete. Answering it would spend controller
+    // buffers on a handle that never reports them completed.
+    if (!HandleIsLive(acl_handle))
+    {
+        KLOG_DEBUG_V(kSubsys, "ACL data without a link dropped, handle", acl_handle);
+    }
+    else
+    {
+        // CID 0x0001 is the BR/EDR signalling channel; LE signals on CID 0x0005
+        // (Vol 3 Part A 2.1). Answering it on an LE link only helps a flooder.
+        const bool classic_signalling = pdu != nullptr && len >= 4u && pdu[2] == kL2capCidSignaling && pdu[3] == 0u;
+        if (!classic_signalling || LinkFor(acl_handle) == nullptr)
+            (void)g_mux.HandleRxPdu(acl_handle, pdu, len);
+    }
     g_cmd.Tick(NowMs());
     Unlock();
 }
@@ -876,7 +902,7 @@ bool BtHostAttach(const BtHciTransport& transport)
     g_smp_host = {};
     g_smp_host.send_pdu = SmpSend;
     g_smp_host.start_encryption = SmpStartEncryption;
-    g_smp_host.random = SmpRandom;
+    g_smp_host.random = nullptr; // set on connect, once the pool is known to be seeded
     g_smp_host.numeric_comparison = SmpNumericComparison;
     g_smp_host.display_passkey = SmpDisplayPasskey;
     g_smp_host.request_passkey = nullptr; // no input UI: refuse "we type" passkey pairing

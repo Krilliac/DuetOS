@@ -44,6 +44,7 @@
 #include "mm/page.h"
 #include "mm/page_cache.h"
 #include "mm/page_ref.h"
+#include "mm/sparse_pte_walk.h"
 #include "mm/uaccess_bounds.h"
 #include "sched/task_irq_window.h"
 #include "util/string.h"
@@ -78,7 +79,7 @@ constexpr u8 kMaxBorrowedRangePageTables =
     static_cast<u8>((kMaxBorrowedRangePages + kEntriesPerTable - 1) / kEntriesPerTable + 1 + 2 + 2);
 
 // Lifetime counters — maintained inside the public release/create
-// paths. Plain globals because v0 has no AS allocator concurrency.
+// paths.
 // Saturating: class BB (wrap-to-zero defense gap). Reported by
 // inspect / health; never used for modular arithmetic.
 // Atomic: no lock spans two address spaces being created, freed or activated.
@@ -1185,16 +1186,11 @@ bool AddressSpaceReserveUserRange(AddressSpace* as, u64 lo, u64 hi, AddressSpace
     // borrowed views intentionally have no region-ledger row, so checking
     // only `regions` would recreate the exact Section-vs-stack hole this
     // token closes. mutation_lock already excludes every page-table writer
-    // and final teardown, so this bounded read-only walk intentionally keeps
-    // interrupts enabled instead of holding regions_lock for up to 2048 PTE
-    // probes.
-    for (u64 va = lo; va < hi; va += kPageSize)
+    // and final teardown, so the answer cannot go stale before the
+    // reservation is recorded below.
+    if (AddressSpaceNextPresentPage(as, lo, hi) != ~u64{0})
     {
-        u64* pte = WalkToPteIn(as->pml4_virt, va, nullptr);
-        if (pte != nullptr && (*pte & kPagePresent) != 0)
-        {
-            return false;
-        }
+        return false;
     }
 
     if (as->reservation_count == as->reservation_capacity)
@@ -2038,7 +2034,7 @@ bool AddressSpaceMapBorrowedRange(AddressSpace* as, u64 virt, const PhysAddr* fr
             u64* pte = WalkToPteIn(as->pml4_virt, page_virt, &reserve);
             KASSERT(pte != nullptr, "mm/as", "prepared borrowed-range transaction produced no leaf PTE");
             KASSERT((*pte & kPagePresent) == 0, "mm/as", "borrowed-range transaction raced an existing PTE");
-            *pte = (frames[page] & kAddrMask) | (UserPteStickyFlagsForMap(flags) | kPagePresent);
+            *pte = (frames[page] & kAddrMask) | (UserPteStickyFlagsForMap(flags) | kPagePresent | kPageUserBorrowed);
         }
     }
     KASSERT(reserve.next == reserve.count, "mm/as", "borrowed-range transaction left prepared tables unused");
@@ -2081,6 +2077,34 @@ u64 AddressSpaceProbePteRaw(const AddressSpace* as, u64 virt)
     return *pte;
 }
 
+u64 AddressSpaceNextPresentPage(const AddressSpace* as, u64 va, u64 hi)
+{
+    if (as == nullptr)
+        return ~u64{0};
+    if ((va & (kPageSize - 1)) != 0)
+        PanicAs("AddressSpaceNextPresentPage: unaligned va", va);
+    while (va < hi)
+    {
+        // regions_lock keeps the tables alive; dropping it every 512 probes
+        // bounds the time interrupts stay off.
+        sync::SpinLockGuard guard(as->regions_lock);
+        const SparseWalkStep step = NextPresentLeaf(as->pml4_virt, va, hi, 512, [](PhysAddr table)
+                                                    { return static_cast<const u64*>(PhysToVirt(table)); });
+        if (step.found)
+            return step.va;
+        va = step.va;
+    }
+    return ~u64{0};
+}
+
+u64 AddressSpaceFrameBudgetFree(const AddressSpace* as)
+{
+    if (as == nullptr)
+        return 0;
+    sync::SpinLockGuard guard(as->regions_lock);
+    return as->region_count < as->frame_budget ? as->frame_budget - as->region_count : 0;
+}
+
 UserPageFutexInfo AddressSpaceLookupUserFutexPage(const AddressSpace* as, u64 user_va)
 {
     UserPageFutexInfo out{};
@@ -2092,25 +2116,10 @@ UserPageFutexInfo AddressSpaceLookupUserFutexPage(const AddressSpace* as, u64 us
     constexpr u64 kReadableUser = kPagePresent | kPageUser;
     if (pte == nullptr || (*pte & kReadableUser) != kReadableUser)
         return out;
-    const PhysAddr frame = *pte & kAddrMask;
-    bool owned = false;
-    for (u16 i = 0; i < as->region_count; ++i)
-    {
-        if (as->regions[i].vaddr == page_va)
-        {
-            owned = true;
-            break;
-        }
-    }
-    out.phys_frame = frame;
+    out.phys_frame = *pte & kAddrMask;
     out.present = true;
-    out.is_borrowed = !owned;
+    out.is_borrowed = (*pte & kPageUserBorrowed) != 0;
     return out;
-}
-
-bool AddressSpaceIsBorrowedVa(const AddressSpace* as, u64 user_va)
-{
-    return AddressSpaceLookupUserFutexPage(as, user_va).is_borrowed;
 }
 
 PhysAddr AddressSpaceWalkUserPhysAddr(const AddressSpace* as, u64 user_va)
@@ -2268,9 +2277,14 @@ bool CopyFileVmasForFork(const AddressSpace* parent, AddressSpace* child)
 
 // Unmap every ledger-owned, untokened page with vaddr in [lo, hi), one page
 // per structural transaction (same shape as ReleaseUserReservation).
-// Returns the number of pages retired.
-u64 UnmapOwnedPagesInRangeMutationLocked(AddressSpace* as, u64 lo, u64 hi)
+// `keep_leased` leaves pages under a live write lease mapped. `jit_pages`, if
+// given, counts the JIT pages among them. Returns the number of pages retired.
+u64 UnmapOwnedPagesInRangeMutationLocked(AddressSpace* as, u64 lo, u64 hi, bool keep_leased = false,
+                                         u64* jit_pages = nullptr)
 {
+    // No lease can appear while the caller holds mutation_lock, so one question
+    // about the whole range usually answers it for every page.
+    const bool ask_per_page = keep_leased && RangeOverlapsWriteLease(as, lo, hi);
     u64 retired_count = 0;
     u16 scan = 0;
     for (;;)
@@ -2286,13 +2300,33 @@ u64 UnmapOwnedPagesInRangeMutationLocked(AddressSpace* as, u64 lo, u64 hi)
             }
             if (scan < as->region_count)
             {
-                retired = DetachUserPageByIndexLocked(as, scan);
                 found = true;
+                retired.virt = as->regions[scan].vaddr;
+                if (!ask_per_page)
+                {
+                    retired = DetachUserPageByIndexLocked(as, scan);
+                }
             }
         }
         if (!found)
         {
             break;
+        }
+        if (ask_per_page)
+        {
+            // Lock order: write_leases_lock comes before regions_lock. The row
+            // stays where it is, because the caller owns mutation_lock.
+            if (RangeOverlapsWriteLease(as, retired.virt, retired.virt + kPageSize))
+            {
+                ++scan;
+                continue;
+            }
+            sync::SpinLockGuard guard(as->regions_lock);
+            retired = DetachUserPageByIndexLocked(as, scan);
+        }
+        if (jit_pages != nullptr && (retired.pte & kPageUserJit) != 0)
+        {
+            ++*jit_pages;
         }
         {
             ScopedTaskIrqEnableForShootdown shootdown_irq;
@@ -2866,6 +2900,16 @@ void RevokeDeferredTruncatedFilePages(AddressSpace* as)
 
 } // namespace
 
+u64 AddressSpaceUnmapOwnedRange(AddressSpace* as, u64 lo, u64 hi, u64* jit_pages)
+{
+    if (as == nullptr || !UserPageRangeValid(lo, hi))
+    {
+        return 0;
+    }
+    AddressSpaceMutationGuard mutation(*as);
+    return UnmapOwnedPagesInRangeMutationLocked(as, lo, hi, /*keep_leased=*/true, jit_pages);
+}
+
 u64 AddressSpaceCountOwnedNonFilePages(const AddressSpace* as, u64 lo, u64 hi)
 {
     if (as == nullptr || !UserPageRangeValid(lo, hi))
@@ -3229,14 +3273,15 @@ u64 AddressSpaceDropFileRangePages(AddressSpace* as, u64 lo, u64 hi)
     return n;
 }
 
-bool AddressSpaceFileRangeCovers(const AddressSpace* as, u64 va)
+u64 AddressSpaceFileVmaEnd(const AddressSpace* as, u64 va)
 {
     if (as == nullptr || va >= kUserVaEnd)
     {
-        return false;
+        return 0;
     }
     AddressSpaceMutationGuard mutation(*as);
-    return FindFileVmaMutationLocked(as, va & ~(kPageSize - 1)) != kNoFileVma;
+    const u16 i = FindFileVmaMutationLocked(as, va & ~(kPageSize - 1));
+    return i != kNoFileVma ? as->file_vmas[i].hi : 0;
 }
 
 u64 AddressSpaceLastFileVmaPage(const AddressSpace* as, u64 lo, u64 hi)
@@ -3646,24 +3691,11 @@ bool ProtectOwnedUserLeaf(AddressSpace* as, u64 virt, u64 new_flags, bool superv
     bool refused_write_to_exec = false;
     {
         sync::SpinLockGuard guard(as->regions_lock);
-        bool owned_mapping = false;
-        for (u16 i = 0; i < as->region_count; ++i)
-        {
-            if (as->regions[i].vaddr == virt)
-            {
-                owned_mapping = true;
-                break;
-            }
-        }
-        if (!owned_mapping)
-        {
-            // A present leaf that is absent from the owned-frame ledger is a
-            // borrowed mapping. Its owner must serialize protection with its
-            // own frame/view lifetime transaction.
-            return false;
-        }
         u64* pte = WalkToPteIn(as->pml4_virt, virt, nullptr);
-        if (pte == nullptr || (*pte & kPagePresent) == 0)
+        // The owner of a borrowed page must serialize protection with its own
+        // frame/view lifetime transaction. The PTE says which pages those are:
+        // mprotect comes here once per page, too often to search the ledger.
+        if (pte == nullptr || (*pte & kPagePresent) == 0 || (*pte & kPageUserBorrowed) != 0)
             return false;
         // SEC-004 + sticky W^X: any page currently writable or ever mapped/protected
         // writable cannot transition to executable (blocks both W->X and RW->RO->RX).
@@ -3756,20 +3788,10 @@ bool AddressSpaceMarkJitPage(AddressSpace* as, u64 virt)
 
     {
         sync::SpinLockGuard guard(as->regions_lock);
-        bool owned_mapping = false;
-        for (u16 i = 0; i < as->region_count; ++i)
-        {
-            if (as->regions[i].vaddr == virt)
-            {
-                owned_mapping = true;
-                break;
-            }
-        }
-        if (!owned_mapping)
-            return false;
         u64* pte = WalkToPteIn(as->pml4_virt, virt, nullptr);
         constexpr u64 kRequiredRwNx = kPagePresent | kPageUser | kPageWritable | kPageNoExecute;
-        if (pte == nullptr || (*pte & kRequiredRwNx) != kRequiredRwNx || (*pte & kPageGlobal) != 0)
+        if (pte == nullptr || (*pte & kRequiredRwNx) != kRequiredRwNx ||
+            (*pte & (kPageGlobal | kPageUserBorrowed)) != 0)
             return false;
         // A JIT page flips between RW and RX in place; its frame must be
         // exclusively this AS's (never COW-shared, page-cache or MAP_SHARED).
@@ -3800,19 +3822,8 @@ bool AddressSpaceFlipJitPage(AddressSpace* as, u64 virt, bool to_exec)
 
     {
         sync::SpinLockGuard guard(as->regions_lock);
-        bool owned_mapping = false;
-        for (u16 i = 0; i < as->region_count; ++i)
-        {
-            if (as->regions[i].vaddr == virt)
-            {
-                owned_mapping = true;
-                break;
-            }
-        }
-        if (!owned_mapping)
-            return false;
         u64* pte = WalkToPteIn(as->pml4_virt, virt, nullptr);
-        if (pte == nullptr || !UserPteIsJit(*pte) || (*pte & kPageGlobal) != 0)
+        if (pte == nullptr || !UserPteIsJit(*pte) || (*pte & (kPageGlobal | kPageUserBorrowed)) != 0)
             return false;
         const u64 frame = *pte & kAddrMask;
         const u64 next_pte = UserPteFlagsForJitFlip(frame, to_exec);
@@ -3964,7 +3975,11 @@ bool AddressSpaceProtectBorrowedRangeExpected(AddressSpace* as, u64 virt, const 
                 for (;;)
                 {
                     const u64 frame = observed & kAddrMask;
-                    const u64 merged = UserPteMergedFlagsForProtect(observed, new_flags);
+                    // The policy bits say whose page this is, which a new
+                    // protection does not change: without kPageUserBorrowed
+                    // madvise and futex would take it for private memory.
+                    const u64 merged = (UserPteMergedFlagsForProtect(observed, new_flags) & ~kPageUserSoftPolicyMask) |
+                                       (observed & kPageUserSoftPolicyMask);
                     const u64 desired = frame | merged | kPagePresent;
                     if (__atomic_compare_exchange_n(pte, &observed, desired, /*weak=*/false, __ATOMIC_ACQ_REL,
                                                     __ATOMIC_ACQUIRE))
@@ -5322,9 +5337,29 @@ void AddressSpaceSelfTest()
     {
         PanicAs("self-test: borrowed-range map refused test transaction", kBorrowedVa);
     }
+    // Who owns a page is answered from its PTE.
+    if (!AddressSpaceLookupUserFutexPage(a, kBorrowedVa + 4).is_borrowed ||
+        AddressSpaceLookupUserFutexPage(a, kTestVa).is_borrowed || !AddressSpaceLookupUserFutexPage(a, kTestVa).present)
+    {
+        PanicAs("self-test: borrowed and owned pages are told apart wrongly", kBorrowedVa);
+    }
+    if (AddressSpaceUnmapOwnedRange(a, kBorrowedVa, kBorrowedVa + 3 * kPageSize, nullptr) != 0)
+    {
+        PanicAs("self-test: owned-range unmap took a borrowed page", kBorrowedVa);
+    }
     if (AddressSpaceProtectUserPage(a, kBorrowedVa, kPagePresent | kPageUser | kPageNoExecute))
     {
         PanicAs("self-test: owned-page protect accepted borrowed mapping", kBorrowedVa);
+    }
+    // Its owner may narrow and widen it; the pages stay borrowed.
+    if (!AddressSpaceProtectBorrowedRangeExpected(a, kBorrowedVa, borrowed_frames, 3,
+                                                  kPagePresent | kPageUser | kPageNoExecute) ||
+        !AddressSpaceProtectBorrowedRangeExpected(a, kBorrowedVa, borrowed_frames, 3,
+                                                  kPagePresent | kPageWritable | kPageUser | kPageNoExecute) ||
+        !AddressSpaceLookupUserFutexPage(a, kBorrowedVa).is_borrowed ||
+        !AddressSpaceLookupUserFutexPage(a, kBorrowedVa + 2 * kPageSize).is_borrowed)
+    {
+        PanicAs("self-test: borrowed-range protect lost the borrowed mark", kBorrowedVa);
     }
     const PhysAddr wrong_frames[3] = {borrowed_frames[1], borrowed_frames[0], borrowed_frames[2]};
     if (AddressSpaceUnmapBorrowedRangeExpected(a, kBorrowedVa, wrong_frames, 3))
@@ -5495,7 +5530,7 @@ void AddressSpaceSelfTest()
             PanicAs("self-test: COW sole-owner reuse failed", kCowVa);
         }
         AddressSpaceRelease(cow_child);
-        if (!AddressSpaceUnmapUserPage(a, kCowVa))
+        if (AddressSpaceUnmapOwnedRange(a, kCowVa, kCowVa + kPageSize, nullptr) != 1)
         {
             PanicAs("self-test: COW page unmap failed", kCowVa);
         }

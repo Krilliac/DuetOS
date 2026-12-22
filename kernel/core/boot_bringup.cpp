@@ -98,6 +98,7 @@
 #include "drivers/gpu/nvidia_gsp_fw.h"
 #include "drivers/input/hid_gamepad.h"
 #include "drivers/input/hid_keyboard.h"
+#include "drivers/input/i2c_hid_task.h"
 #include "drivers/input/ps2kbd.h"
 #include "drivers/input/touchpad.h"
 #include "drivers/input/touchpad_hid.h"
@@ -235,6 +236,7 @@
 #include "fs/page_cache_identity.h"
 #include "fs/quota.h"
 #include "fs/quota_bridge.h"
+#include "fs/quota_policy.h"
 #include "fs/updater.h"
 #include "fs/pkg_manager.h"
 #include "fs/pkg_vfs_store.h"
@@ -2932,6 +2934,9 @@ void BootBringupDevices(bool force_net_smoke)
     DUETOS_BOOT_SELFTEST(duetos::drivers::input::touchpad::TouchpadSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::drivers::input::touchpad::TouchpadHidSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::drivers::input::touchpad::TouchpadPtpSelfTest());
+    // Built-in touchpads on an I2C bus. Unless ACPI names such a device, no I2C
+    // transfer is made and no controller register is written.
+    duetos::drivers::input::I2cHidTouchpadInit(duetos::core::FindBootCmdline(0));
     DUETOS_BOOT_SELFTEST(duetos::drivers::usb::UsbClassDescriptorSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::drivers::usb::BtusbSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::net::bluetooth::uart::BtUartSelfTest());
@@ -3203,12 +3208,12 @@ void BootBringupDevices(bool force_net_smoke)
         DUETOS_BOOT_SELFTEST(duetos::fs::gpt::GptSelfTest());
     }
 
-    // virtio-blk IRQ-completion + multi-in-flight self-test. Runs
-    // AFTER GptProbe so a partitioned virtio disk is recognisably
-    // foreign (the test goes read-only on one); needs the
-    // scheduler (spawns worker lanes) + the virtio-blk probe,
-    // both long since up. Quiet no-op without a virtio-blk device
-    // or in polling mode.
+    // virtio-blk IRQ-completion + multi-in-flight self-test. It
+    // writes only to a disk whose sector 0 carries the scratch
+    // marker (VirtioBlkSelfTestMayWrite); every other disk is only
+    // read. Needs the scheduler (spawns worker lanes) + the
+    // virtio-blk probe, both long since up. Quiet no-op without a
+    // virtio-blk device or in polling mode.
     DUETOS_BOOT_SELFTEST(duetos::drivers::virtio::VirtioBlkSelfTest());
 
     // MSI-X table windows of every routed device must be reusable
@@ -3347,6 +3352,10 @@ void BootBringupDevices(bool force_net_smoke)
         }
         __atomic_store_n(&g_boot_disk_mounts_published, true, __ATOMIC_RELEASE);
     }
+
+    // Disk quotas saved on the system volume apply to what is mounted now and
+    // to later mounts.
+    duetos::fs::quota::QuotaPolicyLoad();
 
     // Now that FAT32 volumes are probed and mounted, load any guard
     // exceptions persisted to GUARD.DAT on the DuetOS-owned volume.
@@ -3843,6 +3852,7 @@ void PeexecDeferredTask(void*)
     // directory a side-by-side DLL has to be looked up in — searching
     // volume 0 unconditionally would look in the wrong place.
     duetos::u32 peexec_volume = 0;
+    duetos::u64 peexec_mount = 0; // and which mount of it
     for (duetos::u32 attempt = 0; attempt < 12 && !found; ++attempt)
     {
         const duetos::u32 vc = fat::Fat32VolumeCount();
@@ -3870,6 +3880,7 @@ void PeexecDeferredTask(void*)
             }
             file_bytes = entry.size_bytes;
             peexec_volume = vi;
+            peexec_mount = entry.mount_incarnation;
             found = true;
             break;
         }
@@ -3914,7 +3925,7 @@ void PeexecDeferredTask(void*)
         duetos::core::CapSetRemove(spawn_caps, duetos::core::kCapJitCode);
     }
     const auto pid =
-        duetos::core::SpawnPeFromFat32(g_peexec_path, peexec_volume, g_peexec_path, spawn_caps,
+        duetos::core::SpawnPeFromFat32(g_peexec_path, peexec_volume, g_peexec_path, peexec_mount, spawn_caps,
                                        duetos::fs::RamfsSandboxRoot(), duetos::mm::kFrameBudgetTrusted,
                                        duetos::core::kTickBudgetTrusted, spawn_caps, prepare_cb, nullptr, opt_cmdline);
     SerialWrite("[peexec] spawn pid=");

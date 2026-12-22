@@ -62,16 +62,24 @@ const OP_VARPACKAGE: u8 = 0x13;
 const OP_METHOD: u8 = 0x14;
 const OP_EXTERNAL: u8 = 0x15;
 const OP_EXT_PREFIX: u8 = 0x5B;
+const OP_CREATE_DWORD_FIELD: u8 = 0x8A;
+const OP_CREATE_BIT_FIELD: u8 = 0x8D;
+const OP_CREATE_QWORD_FIELD: u8 = 0x8F;
+const OP_IF: u8 = 0xA0;
+const OP_WHILE: u8 = 0xA2;
 
 // Extended opcodes (after the 0x5B prefix).
 const EXT_MUTEX: u8 = 0x01;
 const EXT_EVENT: u8 = 0x02;
+const EXT_CREATE_FIELD: u8 = 0x13;
 const EXT_OPREGION: u8 = 0x80;
 const EXT_FIELD: u8 = 0x81;
 const EXT_DEVICE: u8 = 0x82;
 const EXT_PROCESSOR: u8 = 0x83;
 const EXT_POWERRES: u8 = 0x84;
 const EXT_THERMALZONE: u8 = 0x85;
+const EXT_INDEXFIELD: u8 = 0x86;
+const EXT_BANKFIELD: u8 = 0x87;
 
 #[repr(C)]
 pub struct DuetosAmlEntry {
@@ -703,11 +711,62 @@ impl<'a, 'o> Walker<'a, 'o> {
                     pos += consumed + 2;
                     continue;
                 }
+                // A buffer field on a device-level template: not indexed, but
+                // what follows it (often _CID, _CRS) must still be.
+                OP_CREATE_DWORD_FIELD..=OP_CREATE_BIT_FIELD | OP_CREATE_QWORD_FIELD => {
+                    if !self.skip_create_field(pos, end, 2) {
+                        break;
+                    }
+                    pos = self.next_pos;
+                    continue;
+                }
+                // If / Else / While in a device body. The walker cannot
+                // evaluate the condition, so the body is skipped, not indexed.
+                // GAP: objects declared only inside such a body are missing --
+                // revisit when the walk can evaluate conditions.
+                OP_IF..=OP_WHILE => {
+                    if !self.skip_package(pos, end) {
+                        break;
+                    }
+                    pos = self.next_pos;
+                    continue;
+                }
                 _ => break,
             }
         }
 
         self.depth -= 1;
+    }
+
+    // PkgLength-delimited term nothing here indexes.
+    fn skip_package(&mut self, after_op: u32, end: u32) -> bool {
+        match read_pkg_length(self.span(after_op, end)) {
+            Some((pkg_len, consumed)) if pkg_len >= consumed && pkg_len <= end - after_op => {
+                self.next_pos = after_op + pkg_len;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    // Create*Field: `operands` TermArgs (source, index[, bit count]), then the
+    // field's NameString.
+    fn skip_create_field(&mut self, after_op: u32, end: u32, operands: u32) -> bool {
+        let mut q = after_op;
+        for _ in 0..operands {
+            let c = skip_term_arg(self.span(q, end), 0);
+            if c == 0 {
+                return false;
+            }
+            q += c;
+        }
+        match read_name_string(self.span(q, end)) {
+            Some((_, c)) => {
+                self.next_pos = q + c;
+                true
+            }
+            None => false,
+        }
     }
 
     fn handle_ext(&mut self, start: u32, after_op: u32, end: u32, scope: &[u8], ext: u8) -> bool {
@@ -747,6 +806,8 @@ impl<'a, 'o> Walker<'a, 'o> {
                 true
             }
             EXT_FIELD => self.index_field_list(after_op, end, scope),
+            EXT_CREATE_FIELD => self.skip_create_field(after_op, end, 3),
+            EXT_INDEXFIELD | EXT_BANKFIELD => self.skip_package(after_op, end),
             _ => false,
         }
     }
@@ -1157,5 +1218,67 @@ mod tests {
         assert_eq!(&fields[0].region[..5], b"\\REG0");
         assert_eq!(fields[0].bit_offset, 0);
         assert_eq!(fields[0].bit_width, 8);
+    }
+
+    // A device whose body holds buffer-field declarations and an If, the
+    // shape laptop firmware uses for its touchpad:
+    //   Device(TPD0) {
+    //       Name(SBFB, Buffer(2) {0, 0})
+    //       CreateWordField(SBFB, 0, BADR)
+    //       CreateField(SBFB, 0, 8, BITS)
+    //       If (One) { Name(HIDE, One) }
+    //       Name(_CID, One)
+    //   }
+    //   Name(LAST, Zero)
+    #[test]
+    fn device_scope_buffer_fields_and_if_do_not_end_the_walk() {
+        let inner: [u8; 53] = [
+            b'T', b'P', b'D', b'0', // name [0..4)
+            0x08, b'S', b'B', b'F', b'B', 0x11, 0x05, 0x0A, 0x02, 0x00, 0x00, // Name(SBFB, ..) [4..15)
+            0x8B, b'S', b'B', b'F', b'B', 0x00, b'B', b'A', b'D', b'R', // CreateWordField [15..25)
+            0x5B, 0x13, b'S', b'B', b'F', b'B', 0x00, 0x0A, 0x08, b'B', b'I', b'T', b'S', // CreateField [25..38)
+            0xA0, 0x08, 0x01, 0x08, b'H', b'I', b'D', b'E', 0x01, // If (One) { Name(HIDE, One) } [38..47)
+            0x08, b'_', b'C', b'I', b'D', 0x01, // Name(_CID, One) [47..53)
+        ];
+        let mut sdt = [0u8; 36 + 3 + 53 + 6];
+        sdt[36] = 0x5B;
+        sdt[37] = 0x82;
+        sdt[38] = 54; // PkgLength: itself + 53 bytes
+        sdt[39..92].copy_from_slice(&inner);
+        sdt[92..98].copy_from_slice(&[0x08, b'L', b'A', b'S', b'T', 0x00]);
+
+        let mut entries = [
+            empty_entry(),
+            empty_entry(),
+            empty_entry(),
+            empty_entry(),
+            empty_entry(),
+            empty_entry(),
+        ];
+        let mut regions = [empty_region()];
+        let mut fields = [empty_field()];
+        let (mut ec, mut rc, mut fc) = (0u32, 0u32, 0u32);
+        unsafe {
+            duetos_aml_walk_table(
+                sdt.as_ptr(),
+                sdt.len() as u32,
+                0,
+                entries.as_mut_ptr(),
+                entries.len() as u32,
+                &mut ec,
+                regions.as_mut_ptr(),
+                regions.len() as u32,
+                &mut rc,
+                fields.as_mut_ptr(),
+                fields.len() as u32,
+                &mut fc,
+            );
+        }
+        // The If body is skipped, not indexed: nothing here evaluates it.
+        assert_eq!(ec, 4);
+        assert_eq!(&entries[0].path[..6], b"\\TPD0\0");
+        assert_eq!(&entries[1].path[..11], b"\\TPD0.SBFB\0");
+        assert_eq!(&entries[2].path[..11], b"\\TPD0._CID\0");
+        assert_eq!(&entries[3].path[..6], b"\\LAST\0");
     }
 }

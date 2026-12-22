@@ -232,26 +232,42 @@ u32 BluetoothDiagAdapterCount()
     return count;
 }
 
-const BluetoothAdapter& BluetoothDiagAdapter(u32 slot)
+bool BluetoothDiagAdapterCopy(u32 slot, BluetoothAdapter* out)
 {
-    KASSERT(slot < kBluetoothMaxAdapters, "net/bluetooth/diag", "adapter slot out of range");
-    return g_state.adapters[slot];
+    if (!ValidSlot(slot) || out == nullptr)
+        return false;
+    auto flags = duetos::sync::SpinLockAcquire(g_diag_lock);
+    const bool live = g_state.adapters[slot].live;
+    if (live)
+        *out = g_state.adapters[slot];
+    duetos::sync::SpinLockRelease(g_diag_lock, flags);
+    return live;
 }
 
 u32 BluetoothDiagEventRingFill(u32 slot)
 {
     if (!ValidSlot(slot))
         return 0;
-    return g_state.ring_count[slot];
+    auto flags = duetos::sync::SpinLockAcquire(g_diag_lock);
+    const u32 fill = g_state.ring_count[slot];
+    duetos::sync::SpinLockRelease(g_diag_lock, flags);
+    return fill;
 }
 
-const BluetoothEventRecord& BluetoothDiagEventRingAt(u32 slot, u32 index)
+bool BluetoothDiagEventCopy(u32 slot, u32 index, BluetoothEventRecord* out)
 {
-    KASSERT(slot < kBluetoothMaxAdapters, "net/bluetooth/diag", "event slot out of range");
-    KASSERT(index < g_state.ring_count[slot], "net/bluetooth/diag", "event index out of range");
-    const u32 oldest =
-        (g_state.ring_head[slot] + kBluetoothEventRingSize - g_state.ring_count[slot]) % kBluetoothEventRingSize;
-    return g_state.rings[slot][(oldest + index) % kBluetoothEventRingSize];
+    if (!ValidSlot(slot) || out == nullptr)
+        return false;
+    auto flags = duetos::sync::SpinLockAcquire(g_diag_lock);
+    const u32 count = g_state.ring_count[slot];
+    const bool present = g_state.adapters[slot].live && index < count;
+    if (present)
+    {
+        const u32 oldest = (g_state.ring_head[slot] + kBluetoothEventRingSize - count) % kBluetoothEventRingSize;
+        *out = g_state.rings[slot][(oldest + index) % kBluetoothEventRingSize];
+    }
+    duetos::sync::SpinLockRelease(g_diag_lock, flags);
+    return present;
 }
 
 namespace
@@ -317,7 +333,8 @@ void BluetoothDiagSelfTest()
     BluetoothDiagStampBdAddr(slot, addr);
     BluetoothDiagSetName(slot, "selftest");
 
-    const BluetoothAdapter& a = BluetoothDiagAdapter(slot);
+    BluetoothAdapter a{};
+    EqU64(u64(BluetoothDiagAdapterCopy(slot, &a) ? 1 : 0), 1, "adapter copy");
     EqU64(a.manufacturer_id, 0x000F, "adapter manufacturer");
     EqU64(a.hci_version, 0x0C, "adapter hci_version");
     EqU64(u64(a.bd_addr_valid ? 1 : 0), 1, "bd_addr_valid");
@@ -350,15 +367,21 @@ void BluetoothDiagSelfTest()
         BluetoothDiagRecordEvent(slot, h);
     }
 
-    EqU64(BluetoothDiagAdapter(slot).events_seen, 3, "events_seen");
-    EqU64(BluetoothDiagAdapter(slot).cmd_complete_seen, 1, "cmd_complete_seen");
-    EqU64(BluetoothDiagAdapter(slot).disconnection_seen, 1, "disconnection_seen");
-    EqU64(BluetoothDiagAdapter(slot).le_meta_seen, 1, "le_meta_seen");
+    EqU64(u64(BluetoothDiagAdapterCopy(slot, &a) ? 1 : 0), 1, "adapter copy after events");
+    EqU64(a.events_seen, 3, "events_seen");
+    EqU64(a.cmd_complete_seen, 1, "cmd_complete_seen");
+    EqU64(a.disconnection_seen, 1, "disconnection_seen");
+    EqU64(a.le_meta_seen, 1, "le_meta_seen");
     EqU64(BluetoothDiagEventRingFill(slot), 3, "ring fill 3");
-    EqU64(BluetoothDiagEventRingAt(slot, 0).event_code, kEvtDisconnectionComplete, "ring[0] code");
-    EqU64(BluetoothDiagEventRingAt(slot, 1).event_code, kEvtCommandComplete, "ring[1] code");
-    EqU64(BluetoothDiagEventRingAt(slot, 1).command_opcode, HciOpcode(kOgfHostController, kOcfReset), "ring[1] opcode");
-    EqU64(BluetoothDiagEventRingAt(slot, 2).le_subevent, kLeSubEvtAdvertisingReport, "ring[2] le_sub");
+    BluetoothEventRecord rec{};
+    EqU64(u64(BluetoothDiagEventCopy(slot, 0, &rec) ? 1 : 0), 1, "ring[0] copy");
+    EqU64(rec.event_code, kEvtDisconnectionComplete, "ring[0] code");
+    EqU64(u64(BluetoothDiagEventCopy(slot, 1, &rec) ? 1 : 0), 1, "ring[1] copy");
+    EqU64(rec.event_code, kEvtCommandComplete, "ring[1] code");
+    EqU64(rec.command_opcode, HciOpcode(kOgfHostController, kOcfReset), "ring[1] opcode");
+    EqU64(u64(BluetoothDiagEventCopy(slot, 2, &rec) ? 1 : 0), 1, "ring[2] copy");
+    EqU64(rec.le_subevent, kLeSubEvtAdvertisingReport, "ring[2] le_sub");
+    EqU64(u64(BluetoothDiagEventCopy(slot, 3, &rec) ? 1 : 0), 0, "no ring[3]");
 
     // Overflow the ring (push 32+ more events) and assert overflow
     // counter increments without losing the per-event-kind tallies.
@@ -370,12 +393,15 @@ void BluetoothDiagSelfTest()
         BluetoothDiagRecordEvent(slot, h);
     }
     EqU64(BluetoothDiagEventRingFill(slot), kBluetoothEventRingSize, "ring saturated at cap");
-    EqU64(u64(BluetoothDiagAdapter(slot).ring_overflows > 0 ? 1 : 0), 1, "overflow counter bumped");
+    EqU64(u64(BluetoothDiagAdapterCopy(slot, &a) ? 1 : 0), 1, "adapter copy after overflow");
+    EqU64(u64(a.ring_overflows > 0 ? 1 : 0), 1, "overflow counter bumped");
 
     // Adapter-count accessor.
     EqU64(BluetoothDiagAdapterCount(), 1, "adapter count == 1");
     BluetoothDiagUnregisterAdapter(slot);
     EqU64(BluetoothDiagAdapterCount(), 0, "adapter count == 0 after unregister");
+    EqU64(u64(BluetoothDiagAdapterCopy(slot, &a) ? 1 : 0), 0, "no adapter after unregister");
+    EqU64(u64(BluetoothDiagEventCopy(slot, 0, &rec) ? 1 : 0), 0, "no event after unregister");
 
     arch::SerialWrite("[bt-diag] selftest pass\n");
 }

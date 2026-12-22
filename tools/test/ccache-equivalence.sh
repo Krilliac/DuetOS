@@ -31,8 +31,8 @@ CC_DIR="$(mktemp -d)"
 trap 'rm -rf "${CC_DIR}"' EXIT
 export CCACHE_DIR="${CC_DIR}"
 unset CCACHE_BASEDIR   # base_dir rewrites compiler-visible paths; never use it here
-# The top-level CMakeLists embeds string(TIMESTAMP ...) in the kernel build-info
-# header; CMake honours SOURCE_DATE_EPOCH there, so pin it or no two builds of the
+# cmake/DuetOSBuildDate.cmake puts the time of the build into the kernel; CMake
+# honours SOURCE_DATE_EPOCH there, so pin it or no two builds of the
 # same tree are ever byte-identical and the rig is always inconclusive (exit 2).
 export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-1700000000}"
 export CMAKE_C_COMPILER_LAUNCHER=ccache

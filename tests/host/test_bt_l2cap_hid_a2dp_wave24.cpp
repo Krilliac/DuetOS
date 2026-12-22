@@ -291,6 +291,96 @@ void TestL2capLeCreditSegmentationAndOverflow()
     }
 }
 
+// LE credit channels are managed on CID 0x0005. Classic signalling (CID 0x0001)
+// must not reach them, or their shared reassembly slots leak; nor the reverse.
+void TestClassicSignalingCannotTouchLeCreditChannels()
+{
+    struct Peer
+    {
+        L2capMux* other;
+        std::vector<u8> last_sdu;
+    };
+    static L2capMux client{};
+    static L2capMux server{};
+    client.Reset();
+    server.Reset();
+    client.SetLeCreditSegmentationEnabled(true);
+    server.SetLeCreditSegmentationEnabled(true);
+    Peer pc{&server, {}};
+    Peer ps{&client, {}};
+    auto tx = [](void* ctx, u16 acl, const u8* pdu, u32 len) -> bool
+    { return static_cast<Peer*>(ctx)->other->HandleRxPdu(acl, pdu, len); };
+    client.SetTxCallback(tx, &pc);
+    server.SetTxCallback(tx, &ps);
+    EXPECT_TRUE(server.RegisterPsmHandler(
+        0x0088u, [](void* ctx, u16, u16, u16, const u8* sdu, u32 len)
+        { static_cast<Peer*>(ctx)->last_sdu.assign(sdu, sdu + len); }, &ps));
+
+    constexpr u16 kAcl = 0x0030u;
+    u8 sdu[100] = {};
+    for (u32 i = 0u; i < sizeof(sdu); ++i)
+        sdu[i] = static_cast<u8>(i + 1u);
+    u8 pdu[128] = {};
+    u32 plen = 0u;
+    u8 sig[32] = {};
+    u32 slen = 0u;
+
+    for (u32 round = 0u; round < kL2capMaxLeReasmSlots; ++round)
+    {
+        u16 client_cid = 0u;
+        EXPECT_TRUE(client.OpenLeCreditChannel(kAcl, 0x0088u, 256u, 32u, 6u, &client_cid));
+        const L2capChannel* c = client.FindChannel(kAcl, client_cid);
+        EXPECT_TRUE(c != nullptr);
+        if (c == nullptr)
+            return;
+        const u16 server_cid = c->remote_cid;
+        const L2capChannel* before = server.FindChannel(kAcl, server_cid);
+        EXPECT_TRUE(before != nullptr);
+        const u16 mtu_before = before != nullptr ? before->remote_mtu : u16{0};
+        EXPECT_TRUE(mtu_before != 64u);
+
+        // First part of a longer SDU: the server holds a reassembly slot now.
+        EXPECT_TRUE(L2capEncodeLeKFrameFirst(server_cid, 100u, sdu, 30u, 32u, 256u, pdu, sizeof(pdu), &plen));
+        EXPECT_TRUE(server.HandleRxPdu(kAcl, pdu, plen));
+
+        EXPECT_TRUE(
+            L2capEncodeDisconnectionReq(9u, L2capDisconnectionReq{server_cid, client_cid}, sig, sizeof(sig), &slen));
+        EXPECT_TRUE(
+            L2capEncodeBasicFrame(kL2capCidSignaling, sig, static_cast<u16>(slen), 256u, pdu, sizeof(pdu), &plen));
+        (void)server.HandleRxPdu(kAcl, pdu, plen);
+        EXPECT_TRUE(server.FindChannel(kAcl, server_cid) != nullptr);
+
+        EXPECT_TRUE(
+            L2capEncodeDisconnectionRsp(9u, L2capDisconnectionRsp{client_cid, server_cid}, sig, sizeof(sig), &slen));
+        EXPECT_TRUE(
+            L2capEncodeBasicFrame(kL2capCidSignaling, sig, static_cast<u16>(slen), 256u, pdu, sizeof(pdu), &plen));
+        (void)server.HandleRxPdu(kAcl, pdu, plen);
+        EXPECT_TRUE(server.FindChannel(kAcl, server_cid) != nullptr);
+
+        // Configuration is a classic-channel command as well.
+        L2capConfigurationReq cfg{};
+        cfg.dest_cid = server_cid;
+        cfg.has_mtu = true;
+        cfg.mtu = 64u;
+        EXPECT_TRUE(L2capEncodeConfigurationReq(10u, cfg, sig, sizeof(sig), &slen));
+        EXPECT_TRUE(
+            L2capEncodeBasicFrame(kL2capCidSignaling, sig, static_cast<u16>(slen), 256u, pdu, sizeof(pdu), &plen));
+        (void)server.HandleRxPdu(kAcl, pdu, plen);
+        const L2capChannel* sch = server.FindChannel(kAcl, server_cid);
+        EXPECT_TRUE(sch != nullptr && sch->remote_mtu == mtu_before);
+
+        (void)client.CloseChannel(kAcl, client_cid);
+        EXPECT_TRUE(server.FindChannel(kAcl, server_cid) == nullptr);
+    }
+
+    // Every slot is free again: one more channel can still reassemble.
+    u16 cid = 0u;
+    EXPECT_TRUE(client.OpenLeCreditChannel(kAcl, 0x0088u, 256u, 32u, 6u, &cid));
+    EXPECT_TRUE(client.SendSdu(kAcl, cid, sdu, static_cast<u16>(sizeof(sdu))));
+    EXPECT_EQ(ps.last_sdu.size(), sizeof(sdu));
+    EXPECT_TRUE(ps.last_sdu.size() == sizeof(sdu) && BytesEq(ps.last_sdu.data(), sdu, sizeof(sdu)));
+}
+
 // ===========================================================================
 // 2. L2CAP ERTM Framing, 16-Bit FCS, Sliding Window, Retransmit & Reject
 // ===========================================================================
@@ -1092,6 +1182,7 @@ void TestA2dpAvdtpV13AndPacer()
 int main()
 {
     TestL2capLeCreditSegmentationAndOverflow();
+    TestClassicSignalingCannotTouchLeCreditChannels();
     TestL2capErtmProtocol();
     TestBtHidDualChannelAndDecoders();
     TestA2dpAvdtpV13AndPacer();

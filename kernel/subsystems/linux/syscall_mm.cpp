@@ -108,6 +108,9 @@ bool MarkCommittedJitRange(core::Process* p, u64 base, u64 aligned, bool initial
 
 constexpr i64 kMmapNotMemfdSentinel = 1;
 
+// "No such page" of the mm range queries.
+constexpr u64 kNoPage = ~u64{0};
+
 // Page-align `x` up. Our cluster size is 4 KiB, matching FAT32's
 // native page; the mmap / brk paths map 4 KiB frames directly,
 // so all lengths round up to a 4 KiB boundary before allocation.
@@ -122,43 +125,59 @@ bool RangeHasAnyPresentPte(const mm::AddressSpace* as, u64 base, u64 aligned)
 {
     if (as == nullptr || aligned == 0)
         return false;
-    for (u64 off = 0; off < aligned; off += mm::kPageSize)
-    {
-        if ((mm::AddressSpaceProbePteRaw(as, base + off) & mm::kPagePresent) != 0)
-            return true;
-    }
+    if (mm::AddressSpaceNextPresentPage(as, base, base + aligned) != kNoPage)
+        return true;
     // A file VMA occupies its range before any page is faulted in.
-    return mm::AddressSpaceLastFileVmaPage(as, base, base + aligned) != ~u64{0};
+    return mm::AddressSpaceLastFileVmaPage(as, base, base + aligned) != kNoPage;
 }
 
+// Unmap every owned page in [begin, end) and give its JIT quota back. Holes
+// cost nothing and borrowed pages stay. Returns the number of pages unmapped;
+// the caller uncharges them from its cgroup.
+u64 UnmapOwnedPages(core::Process* p, u64 begin, u64 end)
+{
+    u64 jit_pages = 0;
+    const u64 unmapped = mm::AddressSpaceUnmapOwnedRange(p->as, begin, end, &jit_pages);
+    if (jit_pages != 0)
+        ReleaseJitPages(p, static_cast<u32>(jit_pages));
+    return unmapped;
+}
+
+// Does [begin, end) contain a page that belongs to a shared object: MAP_SHARED
+// memory, or a borrowed page (memfd, System V segment)?
+bool RangeHasSharedPages(core::Process* p, u64 begin, u64 end)
+{
+    for (u64 va = mm::AddressSpaceNextPresentPage(p->as, begin, end); va != kNoPage;
+         va = mm::AddressSpaceNextPresentPage(p->as, va + mm::kPageSize, end))
+    {
+        if (mm::UserPteIsSharedObject(mm::AddressSpaceProbePteRaw(p->as, va)))
+            return true;
+    }
+    return false;
+}
+
+// First address at or after the cursor with `aligned` free bytes; also stores
+// it as the new cursor. 0 when the user range is exhausted. The candidate only
+// moves up, past one mapped page or file VMA per round.
 u64 AdvanceMmapCursorPastOccupied(core::Process* p, u64 aligned)
 {
     if (p == nullptr || p->as == nullptr || aligned == 0)
         return 0;
     u64 candidate = p->linux_mmap_cursor;
-    for (u32 hops = 0; hops < 256; ++hops)
+    for (;;)
     {
         if (!mm::IsUserAddressRangeForMode(candidate, aligned, p->user_is_pe32))
             return 0;
-        u64 colliding_page = ~u64{0};
-        for (u64 off = 0; off < aligned; off += mm::kPageSize)
-        {
-            if ((mm::AddressSpaceProbePteRaw(p->as, candidate + off) & mm::kPagePresent) != 0)
-                colliding_page = candidate + off;
-        }
-        const u64 vma_page = mm::AddressSpaceLastFileVmaPage(p->as, candidate, candidate + aligned);
-        if (vma_page != ~u64{0} && (colliding_page == ~u64{0} || vma_page > colliding_page))
-            colliding_page = vma_page;
-        if (colliding_page == ~u64{0})
+        u64 colliding_page = mm::AddressSpaceLastFileVmaPage(p->as, candidate, candidate + aligned);
+        if (colliding_page == kNoPage)
+            colliding_page = mm::AddressSpaceNextPresentPage(p->as, candidate, candidate + aligned);
+        if (colliding_page == kNoPage)
         {
             p->linux_mmap_cursor = candidate;
             return candidate;
         }
-        if (colliding_page > ~u64{0} - mm::kPageSize)
-            return 0;
         candidate = colliding_page + mm::kPageSize;
     }
-    return 0;
 }
 
 bool PrepareFixedTargetRange(core::Process* p, u64 base, u64 aligned, i32* reserved_split_slot = nullptr,
@@ -173,22 +192,12 @@ bool PrepareFixedTargetRange(core::Process* p, u64 base, u64 aligned, i32* reser
     // File VMAs first: their present pages are retired (dirty MAP_SHARED
     // data noted + written back) and the lazily-filled range is released.
     // Fail closed if a partial FileVma split fails (e.g. -ENOMEM) so we never
-    // detach resident FileVma pages via AddressSpaceUnmapUserPage (which would
+    // detach resident FileVma pages via UnmapOwnedPages (which would
     // mis-uncharge them from memory.max and leave surviving FileVma metadata).
     const i64 file_rc = mm::AddressSpaceUnmapFileRange(p->as, base, base + aligned);
     if (file_rc < 0)
         return false;
-    u64 owned_unmapped = 0;
-    for (u64 va = base; va < base + aligned; va += mm::kPageSize)
-    {
-        const bool was_jit = (mm::AddressSpaceProbePteRaw(p->as, va) & mm::kPageUserJit) != 0;
-        if (mm::AddressSpaceUnmapUserPage(p->as, va))
-        {
-            if (was_jit)
-                ReleaseJitPages(p, 1);
-            ++owned_unmapped;
-        }
-    }
+    const u64 owned_unmapped = UnmapOwnedPages(p, base, base + aligned);
     if (owned_unmapped_out != nullptr)
         *owned_unmapped_out = owned_unmapped;
     return true;
@@ -399,7 +408,7 @@ i64 DoMadvise(u64 addr, u64 len, u64 advice)
     constexpr u64 kMadvDofork = 11;
     constexpr u64 kMadvWipeonfork = 18;
     constexpr u64 kMadvKeeponfork = 19;
-    constexpr u64 kMaxMadviseClearBytes = 16384ULL * kPageSize; // 64 MiB
+
     KLOG_TRACE_AV(::duetos::core::LogArea::Linux, "linux/mm", "madvise ENTRY; addr", addr);
     KLOG_TRACE_AV(::duetos::core::LogArea::Linux, "linux/mm", "  len", len);
     KLOG_TRACE_AV(::duetos::core::LogArea::Linux, "linux/mm", "  advice", advice);
@@ -446,44 +455,52 @@ i64 DoMadvise(u64 addr, u64 len, u64 advice)
         if (LinuxIsRangeSealed(p->pid, addr, len))
             return kEPERM;
 
+        const u64 end = addr + len;
+        const u64 page_limit = PageUp(end);
+        if (page_limit == 0)
+            return kENOMEM;
+
+        // A page of a shared object (memfd, System V segment, MAP_SHARED
+        // memory) belongs to every mapping of it. Only MADV_REMOVE may clear
+        // one; MADV_FREE takes private anonymous memory only.
+        // Both refuse before the first page is touched.
+        if (advice == kMadvFree && mm::AddressSpaceLastFileVmaPage(p->as, addr, page_limit) != kNoPage)
+            return kEINVAL;
+        if (advice == kMadvFree && RangeHasSharedPages(p, addr, page_limit))
+            return kEINVAL;
+        if (advice == kMadvRemove)
+        {
+            for (u64 va = mm::AddressSpaceNextPresentPage(p->as, addr, page_limit); va != kNoPage;
+                 va = mm::AddressSpaceNextPresentPage(p->as, va + kPageSize, page_limit))
+            {
+                const u64 pte = mm::AddressSpaceProbePteRaw(p->as, va);
+                if (!mm::UserPteIsSharedObject(pte))
+                    return kEINVAL;
+                if (!mm::UserPteLogicallyWritable(pte))
+                    return kEACCES;
+            }
+        }
+
         // File-backed pages are dropped, not zeroed: the next touch refills
         // from the file (MAP_PRIVATE loses its COW copy, MAP_SHARED keeps
         // the cached data), exactly Linux's MADV_DONTNEED semantics.
-        if (const u64 drop_end = PageUp(addr + len); drop_end > addr)
-            (void)mm::AddressSpaceDropFileRangePages(p->as, addr, drop_end);
+        // GAP: MADV_REMOVE punches no hole into a mapped regular file - revisit with fallocate(PUNCH_HOLE).
+        (void)mm::AddressSpaceDropFileRangePages(p->as, addr, page_limit);
 
-        u64 va = addr;
-        u64 end = addr + len;
-        mm::AddressSpaceUserRegionSummary summary{};
-        if (mm::AddressSpaceTrySnapshotUserRegionSummary(p->as, &summary))
-        {
-            if (summary.page_count == 0 || end <= summary.min_vaddr || va >= summary.max_vaddr_exclusive)
-                return 0;
-            if (summary.min_vaddr > va)
-                va = summary.min_vaddr;
-            if (summary.max_vaddr_exclusive < end)
-                end = summary.max_vaddr_exclusive;
-        }
-        if (va >= end)
-            return 0;
-        if ((end - va) > kMaxMadviseClearBytes)
-        {
-            KLOG_WARN_AV(::duetos::core::LogArea::Linux, "linux/mm", "madvise: clear span exceeds cap -> ENOMEM", addr);
-            return kENOMEM;
-        }
-
-        // Probe owned PTEs per page so sparse gaps and non-writable pages
-        // do not spin CopyToUser across unmapped addresses.
         u8 zeros[256] = {};
-        for (u64 page_va = va & ~(kPageSize - 1); page_va < end; page_va += kPageSize)
+        for (u64 page_va = mm::AddressSpaceNextPresentPage(p->as, addr, page_limit); page_va != kNoPage;
+             page_va = mm::AddressSpaceNextPresentPage(p->as, page_va + kPageSize, page_limit))
         {
             const u64 pte = mm::AddressSpaceProbePteRaw(p->as, page_va);
-            constexpr u64 kUserMask = mm::kPagePresent | mm::kPageUser;
             // Logically writable = W or copy-on-write (the zeroing store
             // below breaks COW through the fault path).
-            if ((pte & kUserMask) != kUserMask || !mm::UserPteLogicallyWritable(pte))
+            if ((pte & mm::kPageUser) == 0 || !mm::UserPteLogicallyWritable(pte))
                 continue;
-            u64 cur = (va > page_va) ? va : page_va;
+            // Dropping one mapping's view of a shared object changes nothing:
+            // the next access must see the object's data again.
+            if (advice == kMadvDontneed && mm::UserPteIsSharedObject(pte))
+                continue;
+            u64 cur = page_va;
             const u64 page_end = (end < page_va + kPageSize) ? end : (page_va + kPageSize);
             while (cur < page_end)
             {
@@ -538,7 +555,9 @@ i64 DoMprotect(u64 addr, u64 len, u64 prot)
     constexpr u64 kProtWrite = 0x2;
     constexpr u64 kProtExec = 0x4;
     constexpr u64 kProtValid = 0x7 | 0x01000000ull | 0x02000000ull;
-    constexpr u64 kMaxMprotectPages = 16384ULL;
+    // Every page of the range must be mapped, so this only stops a file
+    // mapping larger than an address space can hold resident.
+    constexpr u64 kMaxMprotectPages = mm::kMaxUserVmRegionsPerAs;
     KLOG_TRACE_AV(::duetos::core::LogArea::Linux, "linux/mm", "mprotect ENTRY; addr", addr);
     KLOG_TRACE_AV(::duetos::core::LogArea::Linux, "linux/mm", "  len", len);
     KLOG_TRACE_AV(::duetos::core::LogArea::Linux, "linux/mm", "  prot", prot);
@@ -603,6 +622,7 @@ i64 DoMprotect(u64 addr, u64 len, u64 prot)
     // flipping any leaf PTE so a failing range cannot partially mutate state.
     const bool jit_allowed = ProcessAllowsJitWx(p);
     bool has_jit_pages = false;
+    u64 file_vma_end = 0; // pages below it belong to the file mapping found last
     for (u64 i = 0; i < pages; ++i)
     {
         const u64 va = addr + i * kPageSize;
@@ -610,7 +630,9 @@ i64 DoMprotect(u64 addr, u64 len, u64 prot)
         if ((pte & mm::kPagePresent) == 0)
         {
             // A not-yet-faulted page of a file mapping is still mapped.
-            if (!mm::AddressSpaceFileRangeCovers(p->as, va))
+            if (va >= file_vma_end)
+                file_vma_end = mm::AddressSpaceFileVmaEnd(p->as, va);
+            if (file_vma_end == 0)
                 return kENOMEM;
             continue;
         }
@@ -673,10 +695,13 @@ i64 DoMprotect(u64 addr, u64 len, u64 prot)
     return 0;
 }
 
-// Linux: brk(addr). Three cases:
+// Linux: brk(addr). Four cases:
 //   addr == 0 -> return current brk (the `sbrk(0)` query path).
 //   addr < linux_brk_base -> ignore, return current. Linux
 //     doesn't shrink past the initial segment end.
+//   addr < linux_brk_current -> unmap the pages above it and zero the
+//     rest of the last page that stays, so memory the heap grows into
+//     again reads as zeros. An mseal'ed page in the way refuses the call.
 //   addr > linux_brk_current -> map fresh RW+U+NX pages to extend
 //     the heap; return the new brk on success. Allocation failure
 //     partway through is "treat as unchanged", which is what Linux
@@ -756,6 +781,32 @@ i64 DoBrk(u64 new_brk)
                 return static_cast<i64>(p->linux_brk_current);
             }
             ++mapped_pages;
+        }
+    }
+    else if (new_brk < p->linux_brk_current)
+    {
+        const u64 first_page = new_brk & ~(mm::kPageSize - 1);
+        if (LinuxIsRangeSealed(p->pid, first_page, cur_aligned - first_page))
+            return static_cast<i64>(p->linux_brk_current);
+        if (new_aligned < cur_aligned)
+        {
+            u64 owned_unmapped = 0;
+            const bool cleared =
+                PrepareFixedTargetRange(p, new_aligned, cur_aligned - new_aligned, nullptr, &owned_unmapped);
+            const u32 cg_pid = (p->pid > 0 && p->pid <= 0xFFFFFFFFULL) ? static_cast<u32>(p->pid) : 0u;
+            if (owned_unmapped > 0)
+                LinuxCgroupUnchargePidMemoryClamped(cg_pid, owned_unmapped * mm::kPageSize);
+            if (!cleared)
+                return static_cast<i64>(p->linux_brk_current);
+        }
+        u8 zeros[256] = {};
+        const u64 tail_end = p->linux_brk_current < new_aligned ? p->linux_brk_current : new_aligned;
+        for (u64 va = new_brk; va < tail_end;)
+        {
+            const u64 chunk = (tail_end - va < sizeof(zeros)) ? (tail_end - va) : sizeof(zeros);
+            // The program may have unmapped or write-protected its own page.
+            (void)mm::CopyToUser(reinterpret_cast<void*>(va), zeros, chunk);
+            va += chunk;
         }
     }
     p->linux_brk_current = new_brk;
@@ -885,11 +936,22 @@ i64 DoMmap(u64 addr, u64 len, u64 prot, u64 flags, u64 fd, u64 off)
 
     if ((flags & kMapAnonymous) != 0)
     {
+        // fork shares these pages with the child instead of copying them.
+        if (is_shared)
+            pte_flags |= mm::kPageUserShared;
         // Obtain cgroup memory.max net admission BEFORE destructive MAP_FIXED
         // target clear so a cgroup refusal leaves the existing mapping intact.
         const bool fixed_replace = is_fixed && !is_fixed_noreplace;
         const u64 dest_owned_pages =
             fixed_replace ? mm::AddressSpaceCountOwnedNonFilePages(p->as, base, base + aligned) : 0u;
+        // Anonymous memory is committed at once: a mapping that cannot fit
+        // fails here, before anything is charged, unmapped or allocated.
+        if (aligned / mm::kPageSize > mm::AddressSpaceFrameBudgetFree(p->as) + dest_owned_pages)
+        {
+            KLOG_WARN_AV(::duetos::core::LogArea::Linux, "linux/mm", "mmap anon: over the frame budget -> ENOMEM",
+                         aligned);
+            return kENOMEM;
+        }
         const u64 dest_owned_bytes = dest_owned_pages * mm::kPageSize;
         const u64 net_precharge = (aligned > dest_owned_bytes) ? (aligned - dest_owned_bytes) : 0ULL;
         if (net_precharge > 0ULL && LinuxCgroupChargePidMemoryChecked(cg_pid, net_precharge) < 0)
@@ -1167,7 +1229,7 @@ i64 DoMunmap(u64 addr, u64 len)
     // File VMAs: retire present pages (dirty MAP_SHARED data written back)
     // and drop the lazily-filled part of the range. File-VMA pages are not
     // charged to memory.max on mmap, so they are never uncharged below.
-    // Fail closed on VMA-split OOM (< 0) before entering AddressSpaceUnmapUserPage.
+    // Fail closed on VMA-split OOM (< 0) before entering UnmapOwnedPages.
     const i64 file_freed = mm::AddressSpaceUnmapFileRange(p->as, addr, addr + aligned_len);
     if (file_freed < 0)
         return kENOMEM;
@@ -1191,27 +1253,11 @@ i64 DoMunmap(u64 addr, u64 len)
     }
     if (unmap_end <= unmap_begin)
         return 0;
-    constexpr u64 kMaxMunmapSpan = 16384ULL * mm::kPageSize; // 64 MiB
-    if ((unmap_end - unmap_begin) > kMaxMunmapSpan)
-    {
-        KLOG_WARN_AV(::duetos::core::LogArea::Linux, "linux/mm", "munmap: clamped span exceeds limit -> EINVAL", addr);
-        return kEINVAL;
-    }
 
     // Count strictly the charged non-file owned pages THIS munmap retires
     // (borrowed io_uring/memfd and lazy file-VMA pages were already removed
-    // above, and holes return false from AddressSpaceUnmapUserPage).
-    u64 owned_unmapped = 0;
-    for (u64 va = unmap_begin; va < unmap_end; va += mm::kPageSize)
-    {
-        const bool was_jit = (mm::AddressSpaceProbePteRaw(p->as, va) & mm::kPageUserJit) != 0;
-        if (mm::AddressSpaceUnmapUserPage(p->as, va))
-        {
-            if (was_jit)
-                ReleaseJitPages(p, 1);
-            ++owned_unmapped;
-        }
-    }
+    // above, and AddressSpaceUnmapOwnedRange does not count holes).
+    const u64 owned_unmapped = UnmapOwnedPages(p, unmap_begin, unmap_end);
     if (owned_unmapped > 0)
         LinuxCgroupUnchargePidMemoryClamped(cg_pid, owned_unmapped * mm::kPageSize);
     const u64 freed = borrowed_freed + owned_unmapped;
@@ -1310,13 +1356,7 @@ i64 DoMremap(u64 old_addr, u64 old_len, u64 new_len, u64 flags, u64 new_addr)
 
     if (!fixed && new_pages < old_pages)
     {
-        u64 unmapped_pages = 0;
-        const u64 tail_va = old_addr + new_pages * kPageSize;
-        for (u64 i = 0; i < (old_pages - new_pages); ++i)
-        {
-            if (mm::AddressSpaceUnmapUserPage(p->as, tail_va + i * kPageSize))
-                ++unmapped_pages;
-        }
+        const u64 unmapped_pages = UnmapOwnedPages(p, old_addr + new_aligned, old_addr + old_aligned);
         if (unmapped_pages > 0)
             LinuxCgroupUnchargePidMemoryClamped(cg_pid, unmapped_pages * kPageSize);
         return static_cast<i64>(old_addr);
@@ -1325,6 +1365,15 @@ i64 DoMremap(u64 old_addr, u64 old_len, u64 new_len, u64 flags, u64 new_addr)
     // new_pages > old_pages — needs MAYMOVE (MREMAP_FIXED implies it).
     if ((flags & kMremapMaymove) == 0)
         return kENOMEM;
+    // The copy exists next to the source until the move is committed. A fixed
+    // target's own pages are cleared first and only make this stricter.
+    if (!fixed && new_pages > mm::AddressSpaceFrameBudgetFree(p->as))
+        return kENOMEM;
+
+    // Moving copies the pages, and a copy would no longer be shared with the
+    // other mappings of the object.
+    if (RangeHasSharedPages(p, old_addr, old_addr + old_aligned))
+        return kEINVAL;
 
     const u64 base = fixed ? new_addr : p->linux_mmap_cursor;
     const u64 pte_flags = mm::kPagePresent | mm::kPageUser | mm::kPageWritable | mm::kPageNoExecute;

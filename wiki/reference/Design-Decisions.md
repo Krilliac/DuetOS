@@ -19183,9 +19183,9 @@ Rejected:
 - Dropping the signatures whenever the host has no mingw: it describes the host
   running the test, not the kernel under it.
 
-## 2026-12-21 - duet-pkg temp files are named per process (LG-08)
+## 2026-12-21 - duet-pkg temp files are named per task (LG-08)
 
-`duet-pkg install` stages into `<dest>.<pid>.part`, so the leftover of a killed
+`duet-pkg install` stages into `<dest>.<task id>.part` (native `getpid()` returns the task id), so the leftover of a killed
 install cannot make `CREATE_NEW` fail on every retry.
 
 Rejected:
@@ -19453,7 +19453,7 @@ Rejected:
 
 - **Decision:** `PciAerPoll` reads and clears AER status from the heartbeat and only reports (log line, ereport, Device Manager count). AER is left alone when an HEST AER entry asks for firmware-first handling or the HEST cannot be walked. `_OSC` is not evaluated.
 - **Why:** a failing drive, riser or slot shows up as link errors first. Polling needs no vector, no root-port setup and no AML, and writes nothing but the status bits it just reported.
-- **Revisit when:** the AML interpreter gains `CreateDWordField` (then request AER control through `_OSC`), or PCIe hot-plug or AER interrupts are added, which need that request.
+- **Revisit when:** now possible: the AML interpreter has `CreateDWordField` in method bodies since 2026-12-22, so AER control can be requested through `_OSC` (not done yet). Needed at the latest when PCIe hot-plug or AER interrupts are added, which need that request.
 
 Rejected:
 - Treating the presence of an `_OSC` method as "firmware keeps AER": nearly every PCIe machine, QEMU's q35 included, has one, so nothing would ever be reported.
@@ -19495,11 +19495,11 @@ Rejected:
 
 - **Decision:** `DmaAliasResolve` takes the segment's root buses, read once from the ACPI host bridges (`AcpiPciRootBuses`). A bridge whose bus window reaches another root bus is `Untrusted`. When the machine has several host bridges and one bus number is unknown, every id a bridge rewrites is refused; a function that keeps its own id still attaches.
 - **Why:** a type-1 function on root bus 0 that names root bus 0x40 as its secondary is that bus's only claimant and looks like a real bridge in config space, so it received the DMA mappings of every function there.
-- **Revisit when:** the AML namespace table grows past 512 objects or its walker enters `If` blocks; the "one host bridge found" case can then be trusted on large firmware.
+- **Revisit when:** the AML walker can evaluate conditions (since 2026-12-22 the table holds 8192 objects, and `If` bodies are skipped instead of ending the walk); the "one host bridge found" case can then be trusted on large firmware.
 
 Rejected:
 - Dropping the forged claim and letting the victim attach with its own id. The topology is then known to be hostile or misread; every other bad claim is refused as well.
-- `_CRS` before `_BBN` (the Linux order). The v0 interpreter has no `CreateWordField`, so a `_CRS` method that patches its template would report the unpatched range, usually bus 0. `_CRS` is read when `_BBN` is absent, unreadable or 0.
+- `_CRS` before `_BBN` (the Linux order). `_CRS` is often a method that patches a template; when this was decided the interpreter had no `CreateWordField` and would have reported the unpatched range, usually bus 0. It has one since 2026-12-22, but `_BBN` stays first because one integer needs less of the interpreter. `_CRS` is read when `_BBN` is absent, unreadable or 0.
 - Treating a full namespace table as "root buses unknown" on a machine with one host bridge. Real firmware often declares more than 512 objects, and conventional slots on single-root boards would stop working under `iommu=strict`.
 - Root buses from the ECAM sweep (buses no bridge claims). A forged claim removes its victim from exactly that list.
 
@@ -20202,6 +20202,78 @@ Rejected:
   eight entries, and spread, `apply` and `[].slice.call` would each need a
   second path.
 
+## 2026-12-21 - Unreachable in-flight sockets are found on drop, not by a sweeper
+
+Dropping a reference to a socket that is itself in a queue checks whether queued
+`SCM_RIGHTS` messages now hold the only references left, and releases what nobody
+can receive any more (`FindUnreachable`, `scm_rights_queue.h`). No other drop can
+make a queue unreachable, so an unread message does not slow down the sockets of
+other programs. A send that queues a socket checks too, because the last
+descriptor may have been closed before the transfer was queued. References are
+compared with the number of queued transfers under the queue lock, so the
+answer cannot go stale while it is acted on.
+
+Rejected:
+- Refusing to send AF_UNIX sockets at all: passing sockets is a normal use.
+- A periodic sweep: until it runs, `pipe()` and `socket()` fail for everyone.
+- Relying on the nesting limit to bound the release stack: a chain can also be
+  built from its tail, where every single send looks shallow.
+
+## 2026-12-21 - rt_sigreturn finds its frame from the user stack pointer
+
+`LinuxSignalRestoreFrame` reads the frame at the user `rsp`, as Linux does, and
+the per-process list of live signal frames is gone. What protects the kernel is
+the validation of the frame's contents, not who wrote it: a program can only
+load registers it could have set itself.
+
+Rejected:
+- A longer list, or dropping rows below the current stack pointer: handlers can
+  run on several stacks, so no rule can tell a live frame from a dead one.
+- Copying the list at fork: it repairs one symptom and keeps the limit.
+
+## 2026-12-22 - A futex in a shared page is keyed by its physical address
+
+The kind of page decides the key (`FutexKeyFromPte`): physical address for
+shared and borrowed pages, address space plus virtual address for the rest.
+Frames get reused, so a waiter only matches while its own page table still maps
+the frame.
+
+Rejected:
+- The physical address for every word: a copy-on-write break moves a private
+  page and would strand its waiters.
+- Pinning the frame for the length of the wait: `munmap` and exit would then
+  have to wait for, or hand the frame over to, the futex table.
+- Moving a waiter of another process in `FUTEX_REQUEUE`: its address for the
+  second word is unknown, so its key could not be checked later. It is woken.
+
+## 2026-12-22 - SA_RESTART re-executes the syscall instruction
+
+The dispatcher sets `rip` back to the `syscall` instruction and `rax` to the
+number before the signal frame is built, so the handler returns into the call.
+
+Rejected:
+- A loop around the handler inside the kernel: the handler runs in ring 3 and
+  may leave with `siglongjmp`.
+- Restarting every interrupted call: a call that sleeps for a relative time
+  would start its time again. The list holds reads and receives only.
+
+## 2026-12-21 — Untrusted tables and quotas are checked where they are used
+
+- **PE unwind data.** `duet_pe_parse` checks the headers, sections and the
+  `.pdata` range only; `duet_pe_lookup_function` validates the one entry its
+  binary search returns. **Rules out** walking the whole function table at
+  parse time: it ran several times per stack frame, and one odd entry turned
+  off unwinding for the module.
+- **Socket pool quota.** The per-process share is counted by scanning the 256
+  slots under the pool lock. **Rules out** a separate per-process counter,
+  which every teardown path would have to keep in step.
+- **Text to floating point.** `duet_strtod.h` has two paths: one exact double
+  operation for a double of at most 15 digits with a power of ten within 22
+  (only where `FLT_EVAL_METHOD` is 0 and, on i386, doubles are SSE2), and
+  big-integer long division for everything else, including every float.
+  **Rules out** a table-driven Eisel-Lemire path: more code and data to verify
+  for a CRT parser.
+
 ### Counters shared by several CPUs are `SatAtomicU64` (2026-12-22, n-tsan)
 
 - **Decision:** a saturating counter that no single lock or CPU owns is declared `util::SatAtomicU64`; its operators are one relaxed compare-exchange each. `SatU64` stays the plain load, add and store, for counters under one lock.
@@ -20217,3 +20289,332 @@ Rejected:
 - **Why:** they are functions of the subkey H, and the multiplication before ctmul64 wiped its intermediates. A wipe inside `Block` costs speed on the AEAD path (host, GHASH alone, best of many, ns/byte at 16 KiB: 1.39 without a wipe, 2.19 with `VolatileZero` per block, 1.67 with a word-wise volatile wipe per block). The member costs about 3 to 4 % on GHASH alone from 1 KiB up (old and new code interleaved, minima) and nothing clear at 64 bytes. The object is wiped word by word: byte by byte, the larger object cost about 16 % on 64-byte inputs (1.70 against 1.98; word by word 1.75).
 - **Rules out:** a per-block wipe; claiming that nothing of H stays on the stack. Compiler temporaries and the helpers' frames are outside what C++ can wipe, above all under `-O0` with UBSan.
 - **Revisit when:** `Ghash` objects start to live longer than one record, so that the last block's intermediates stay in memory for long.
+
+## 2026-12-21 - Disk quotas: keyed by mount point, charged through a header-only hook table (claude/c-quota)
+
+- **Decision:** quota settings are keyed by mount point and applied by the mount registry; FAT32 and RamVol mutators charge inodes and refund deletes through `fs/quota_hooks.h`; usage persists in the system-reserved `/QUOTA.DAT`.
+- **Why:** a block handle changes across boots; hooking each front end would miss the next one; a header-only table adds no link dependency to the many host tests that compile the mutators.
+- **Rules out:** keying limits by block handle; quotas on a backend whose delete path does not refund (usage would only grow); storing the settings where a limited user can write them.
+- **Revisit when:** a filesystem stores file owners (usage can then be recounted at mount instead of saved).
+
+
+## 2026-12-21 - Disk quotas: per uid, kernel tasks outside them (claude/c-quota review)
+
+- **Decision:** a task with no `Process` is never charged, refused or refunded as a deleter. RamVol refunds the recorded creator; FAT32 refunds the deleting process. Soft-limit grace is saved as a wall-clock end time. Quotas stay keyed on the process `fs_uid` and are documented as such: today that limits uid 0 (system services and what they start), because user-started programs (65534) see no mounted volume.
+- **Why:** blocks are charged by the syscall layer, which kernel writers bypass, so refunding their deletes wore down other users' counts, and holding them to uid 0's limit stopped the session and log writers.
+- **Rules out:** refunding a kernel task's FAT32 delete (nothing says it was ever charged); charging kernel tasks to uid 0; presenting uid quotas as per-account quotas.
+- **Revisit when:** FAT32 charges are recorded per file (persisted), or accounts get their own process uid.
+
+## 2026-12-22 - Disk quotas: a file unlinked while open counts until it closes, but is never saved (claude/c-quota second review)
+
+- **Decision:** FAT32 refunds blocks where the cluster chain is freed, to the uid recorded in the orphan row at unlink. While the file is open its blocks count against the limit; `/QUOTA.DAT` and the usage kept across an unmount leave them out.
+- **Why:** refunding at unlink leaked every later write for good, and saving the open file's blocks would leak them at each restart, because the orphan row is gone after it.
+- **Rules out:** refunding at unlink and not charging writes to an unlinked file (a program could then fill the disk past its limit); passing a volume pointer to the quota hooks without holding that volume's lock.
+
+### One owner word for a USB device's input context (2026-12-22, s-usb-robust)
+
+Configuring an endpoint holds `DeviceState::ctx_in_use` (`InputContextScope`)
+until the command has completed; waiters sleep and give up when the device is
+gone.
+
+Rejected:
+- A `sched::Mutex` in `DeviceState`: a waiter could not leave when the device goes, so it would hold its device-operation pin past the detach drain deadline and get the record quarantined.
+- One input-context page per class driver: `ctx_entries_high_water` would still need one owner, and each device would cost more pages.
+- Holding `Runtime::cmd_lock` across the command: it is a spinlock shared by every device on the controller.
+
+### EP0 is recovered by the transfer that broke it (2026-12-22, s-usb-robust)
+
+A control transfer that fails or is never answered recovers EP0 before it
+returns, with the command sequence the bulk endpoints already use.
+
+Rejected:
+- Recovery left to the callers (as for bulk): most enumeration requests are optional and ignore the result, so each of them would have to remember it.
+- Reset Endpoint alone after a STALL: one sequence driven by completion codes also covers an unanswered transfer, for one extra command.
+- A shorter wait instead of a limit on unanswered transfers: some devices are slow to answer one request, and the limit bounds the total just as well.
+
+## 2026-12-21 - A program's bytes are never read as a DLL's own structure
+
+ole32's `CreateStreamOnHGlobal` / `CreateILockBytesOnHGlobal` treat the block as
+content only: `GlobalSize` bytes, grown to exactly the needed size, freed only
+with `fDeleteOnRelease`. Buffer headers are private and reached only through
+ole32's own objects.
+
+Rejected:
+- Recognising an earlier buffer by a magic value at offset 0 (the old code): a
+  file chose the data pointer and size.
+- A table that shares one buffer between wrappers of the same HGLOBAL: not done.
+  A second wrapper is plain bytes; with fixed handles, growth through one leaves
+  the other stale (GAP until handles are movable).
+- Geometric growth of an HGLOBAL: `GetHGlobalFrom*` + `GlobalSize` is how a
+  program learns the length.
+
+Accepted cost: each write past the block's end is one `SYS_HEAP_REALLOC` and one
+`SYS_HEAP_SIZE`. Only the kernel's block rounding gives slack, and realloc
+extends in place only when the next block is free, so many small writes mixed
+with other allocations copy the payload again and again (quadratic at worst).
+Over-allocating and trimming at `GetHGlobalFrom*` is not enough on its own: the
+program may keep that handle across later writes. Revisit with movable handles.
+
+## 2026-12-21 - Win32 names that cannot be carried are refused, not mapped
+
+Registry names (advapi32, advapi32_32), compound-file paths, shlwapi file
+queries and `SHDeleteKeyW` refuse a unit >= 0x7F or an over-long name. Rejected:
+masking to 8 / 7 bits, `?` substitution and truncation, which all name a
+different object.
+
+### I2C transfers only to addresses ACPI names (2026-12-21, c-i2c-touchpad)
+
+- **Decision:** the kernel's only I2C master refuses every address that its caller did not allow, and the only caller allows one address: the `_CRS` address of a present HID-over-I2C device. The protected SMBus ranges (SPD, PMIC, thermal) cannot be allowed at all, not even by firmware tables.
+- **Why:** one stray write on such a bus can brick a memory module or change a voltage. A wrong or hostile table must cost a touchpad, not the machine.
+- **Unknown input clock:** timing counts come from the firmware (`FMCN` / `SSCN`); without them they are computed for 216 MHz, the fastest clock in use. On a slower clock the bus only runs slower.
+- **Polled:** the device is read every 10 ms in use and every 40 ms when idle. An interrupt needs a GPIO controller driver first. In use, a pass reads all pending reports and spins through each read (about 1 ms); idle, the read sleeps.
+- **Revisit when:** a GPIO driver lands, or a second I2C client needs the master.
+
+Rejected:
+- Scanning the bus for a touchpad: a scan is a series of transfers to unknown devices.
+- A table of known laptop models with their addresses: it ages, and it would be a second source of truth beside ACPI.
+- Using `AMDI0019` and `80860F41` controllers without their semaphore: the firmware uses the same bus, and a collision there hits the security processor or the power controller.
+- Sleeping a scheduler tick per read while the pad is in use: 100 reports a second at most, and a pad sends 125 frames a second, some of them in several reports. The pointer would lag more the longer the finger stays down.
+- Yielding inside a read instead of spinning: beside a busy task each yield can cost a whole time slice, which brings the same lag back.
+- Assuming a typical clock (133 MHz) when the firmware names none: on a 216 MHz part the bus would run beyond its rated speed.
+
+### The narrator speaks with a built-in formant synthesiser (2026-12-21, c-narrator-speech)
+
+- **Decision:** `kernel/accessibility/speech_*` turns narration into sound with our own code: English letter-to-sound rules and a word list, then an integer formant synthesiser at 16 kHz. One worker task mixes it through the audio backend's producer API. A new line cuts off the current one; only an alert is allowed to finish. A robotic English voice is accepted: without it the screen reader is of no use to a blind user.
+- **Why in the kernel:** the narrator, the compositor and the mixer live there, and the engine is pure integer code of a few kilobytes with bounded work per 10 ms, so it needs neither floating point nor allocation.
+- **Revisit when:** another language is wanted (rule tables per locale), or a ring-3 speech service exists that could use recorded or neural voices.
+
+Rejected:
+- Porting an existing engine: the established small ones are GPL or of unclear licence, which the Roadmap ruled out, and the others need floating point and a C library.
+- Opening an HD Audio stream for speech (`HdaPcmSinkOpen`): the audio backend owns the only playback stream, so speech would have silenced applications or failed. A producer slot mixes with them, and the backend also takes it to a USB device (recorded in QEMU; there programs take turns instead of being mixed). HDMI goes the same way as analog HD Audio but has not been tried.
+- Recorded words: larger than the kernel for a useful vocabulary, and useless for file names.
+- Queuing every line: with fast keyboard movement the voice would lag further and further behind what is on the screen.
+- Filling the whole audio ring (85 ms) ahead: each millisecond ahead is a millisecond the old line is heard after a cut.
+
+## 2026-12-21 - An unresolved crypto import reports failure, not 0
+
+A PE32+ function import that nothing resolves is bound to a miss stub that
+returns 0. For NTSTATUS, SECURITY_STATUS and `WinVerifyTrust` 0 is success, so
+a signature check that never ran passed. Every function of `bcrypt.dll` and
+`ncrypt.dll` except `NCryptIsKeyHandle` (a BOOL), `WinVerifyTrust` /
+`WinVerifyTrustEx` / `WTHelperCertCheckValidSignature`, and crypt32.dll's
+`CertVerifyTimeValidity` / `CertVerifyCRLTimeValidity` (0 = "within the
+period") now get a second stub that logs the same line and returns
+`STATUS_NOT_SUPPORTED`.
+
+Rejected:
+- Failing the load: programs that import one of these and never call it, or
+  handle the error, would stop starting.
+- A failure status for every unresolved import: BOOL and pointer functions
+  would then read it as TRUE or use it as a pointer.
+- A list of function names per DLL: the next unlisted name would be success
+  again. Only wintrust.dll and crypt32.dll need names, because their other
+  functions return pointers and BOOLs.
+
+## 2026-12-21 - User-mode DLLs never read RDRAND themselves
+
+`BCryptGenRandom` and `ProcessPrng` take every byte from `SYS_RANDOM_BYTES`.
+The kernel checks the CPU generator and mixes it in; a DLL that executes the
+instruction sees only the carry flag, and a generator stuck at one value sets
+it.
+
+On a pool that is not seeded yet `SYS_RANDOM_BYTES` answers and logs one
+warning, as `getrandom` with flags 0 does: Windows documents no "not ready"
+result, and programs abort when `ProcessPrng` fails.
+
+Rejected:
+- Keeping RDRAND as a fast path: the saved syscall is not worth keys from a
+  source that the kernel already refuses.
+- Repeating the kernel's health checks in each DLL: a second copy that can
+  drift, and it still sees less history than the kernel.
+
+## 2026-12-21 - The RNG lock covers one block per request; ChaCha20 does the rest
+
+`RandomFillBytes` held an interrupt-disabling spinlock for the whole request:
+512 CPU draws for 4 KiB, a length any process can ask for. The lock now covers
+one DRBG block, and a request above 32 bytes expands it with ChaCha20 outside.
+All output passes through the DRBG, and a CPU word equal to the previous one
+drops that source.
+
+Rejected:
+- Dropping the lock every N bytes inside the old loop: still 512 slow draws
+  for each 4 KiB, and other CPUs still queue behind each piece.
+- A DRBG per CPU: another state to seed, reseed and wipe on every CPU, for a
+  lock whose hold no longer grows with the request. Measured only without a
+  CPU generator (`bench rand` in a VM without RDRAND at 4.4 GHz): a whole
+  32-byte read takes 3,705 cycles, and a 4 KiB read went from 1,942,527
+  cycles, all under the lock, to 60,510. With RDSEED or RDRAND the hold also
+  has up to four CPU draws in it, which that figure does not cover.
+- Handing out raw CPU words while nothing external is mixed in (the old
+  shortcut): a generator that sticks after boot then becomes the key.
+
+## 2026-12-21 - A key consumer refuses to run on an unseeded pool
+
+`RandomFillKeyBytes` returns false while no hardware or jitter entropy has been
+credited. TLS, SAE, the 4-way handshake and WireGuard then fail with an error,
+and Bluetooth does not start pairing.
+
+Rejected:
+- Warn and go on: the peer and the user see a normal secure connection whose
+  keys come from a clock reading.
+- Make `RandomFillBytes` itself fail: its other callers (ASLR, port choice,
+  hash secrets) want the best value available and have no error path.
+
+## 2026-12-21 - getrandom(2) follows Linux, except that it never waits
+
+Unknown flags and `GRND_RANDOM | GRND_INSECURE` are EINVAL, `GRND_NONBLOCK` on
+an unseeded pool is EAGAIN, `GRND_INSECURE` always answers, and one call fills
+up to 32 MiB - 1. With flags 0 on an unseeded pool Linux waits; DuetOS answers
+and logs one warning, because a machine with no entropy source would wait for
+ever.
+
+Rejected: EAGAIN for flags 0. getrandom(2) does not allow it there, and
+programs abort on it.
+
+## 2026-12-22 - Random bytes for a program are made with interrupts on
+
+Both system call gates enter with interrupts off, so a loop over a length the
+program chose kept its CPU deaf to the timer and to IPIs: 1.45 s for 1 MiB on
+a debug kernel. `RandomFillUser`, the shared body of `getrandom` and
+`SYS_RANDOM_BYTES`, makes each 256-byte piece inside a `TaskIrqWindow` and
+copies it out with the interrupt state the call came in with.
+
+Rejected:
+- A 4 KiB limit per call: getrandom(2) promises the whole request, and the
+  callers that take a short read as an error were the reason to lift it.
+- Smaller chunks in the DLLs: any program can issue the system call itself.
+- One window around the whole loop: the copy would then be preemptible while
+  it runs with SMAP open, for no shorter masked time worth having.
+
+## 2026-12-21 - An ECDSA certificate signature has one accepted encoding
+
+`VerifyRawSigEc` takes only the DER form of `SEQUENCE { r, s }`: minimal
+lengths, minimal INTEGERs, nothing after `s` and nothing after the SEQUENCE.
+Certificates, CRLs and OCSP answers share it.
+
+Rejected: tolerating the BER forms for old issuers. The Baseline Requirements
+call for DER, and one certificate with many valid byte strings breaks every
+check that compares or hashes certificates.
+
+## 2026-12-21 - RSA certificate keys below 2048 bits are refused everywhere
+
+A leaf, intermediate, OCSP responder or trust anchor with an RSA modulus under
+2048 bits (real bit length) does not verify. The browser names the reason when
+the short key is the leaf's; for the rest of the chain it shows its general
+certificate error. The limit is certificate policy, so it sits in
+`x509_verify.cpp`; `rsa.cpp` still does the arithmetic for any size.
+
+There is no exception for a user-installed anchor: a private CA with an old
+short key has to reissue. A per-anchor exception would be one more setting to
+get wrong, for keys that can be factored.
+
+## 2026-12-21 - open(O_CREAT) on FAT32 creates the file at once
+
+`OpenOnFat32VolumeOnce` calls `Fat32CreateEmptyAtPath` (check, create and
+read-back in one volume-lock hold) and binds a descriptor that has its slot
+identity from the start. The create-on-first-write flag is gone from the
+descriptor, the open file description, `write`, `fallocate`, `copy_file_range`
+and the lock table.
+
+Rejected:
+- Creating the entry on `close` or `fstat` of a descriptor nobody wrote to: two
+  `O_EXCL` openers would still both succeed, and a missing parent or a full
+  volume would still be reported by a later call.
+- Charging a quota inode at this create only: `unlink` releases none on any
+  backend, so a user at the limit could never create a file again. It goes with
+  the unwired `QuotaPreCreate` / `QuotaOnUnlink` hooks (VFS page).
+
+## 2026-12-22 - open(2) reserves its descriptor before it creates or truncates
+
+`LinuxFdReserve` counts a promised slot in the process (`linux_fd_reserved`)
+and takes a description; every other taker of a slot leaves that many free. So
+`EMFILE` and `ENFILE` come before the create or the truncate.
+
+Rejected:
+- Deleting the new file when the bind fails: another program may have opened it
+  by then, and `IN_CREATE` is out. A truncate cannot be undone at all.
+- Only looking for a free slot first: a sibling thread, or for the pool any
+  program, can take the last one while the disk is written.
+- A placeholder in the slot itself, as Linux has: every reader of `linux_fds`
+  would have to know a state that is neither free nor open.
+
+## 2026-12-21 - An open file description owns a reference on its RamVol node
+
+`LinuxFdPrepare` takes it (`RamVolNodeAcquireById`) and the description release
+funnel drops it after the pool lock, so `dup`, `fork`, `SCM_RIGHTS` and an
+in-flight call all count once, and an unlinked `/tmp` file lives until its last
+close.
+
+Rejected:
+- One reference per descriptor slot: every dup, fork and close path would need
+  its own acquire and release.
+- An identity probe like FAT32's (ask the pool on unlink): the RamVol lock would
+  then be held around the pool lock, and the free would still need a second
+  hook at the last close.
+
+## 2026-12-21 - copy_file_range copies inside one FAT32 volume, else EXDEV
+
+Rejected:
+- A generic kernel copy between backends now: `EXDEV` is the answer on which
+  coreutils, Python and Go fall back to read + write, so nothing fails, and
+  the generic path belongs with `sendfile`.
+- `EINVAL` or `EIO` for those pairs: callers treat them as real errors.
+- Comparing the identities two descriptors hold to find overlapping ranges: a
+  file opened on either side of a rename has two. `Fat32SameFileAtSlots` asks
+  where both are now, in one volume-lock hold.
+
+## 2026-12-21 - Linux inode numbers come from the backend's own identity
+
+`linux_file_id.h` builds (st_dev, st_ino) for path stat, `fstat` and
+`StatIsFat32Node`. A FAT32 file is its directory slot together with the slot's
+generation, a directory its first cluster. `fstat` follows a rename to the
+slot the file has now (`Fat32CurrentEntryAtSlot`); an unlinked file keeps its
+last one. So a rename changes a file's number, for path and descriptor alike.
+
+Rejected:
+- The slot alone: a freed slot goes to the next new file, so after a log
+  rotation the new log had the number of the old, still open one, and
+  `tail -F` and Python's `WatchedFileHandler` kept using the old file.
+- The slot the descriptor was opened with: `fstat` and `stat` of a renamed file
+  would disagree.
+- These live numbers as file-lock keys: a rename would change the key of a held
+  lock, and `LOCK_UN` or `close` would miss it. Locks use what the descriptor
+  had at open (`LockKeyOf`).
+- The first cluster for FAT32 files: 0 for every empty file, and it changes on
+  the first write, so `tail -F` and editors would see a new file.
+- A hash of the path for every backend: a rename would change `/tmp` numbers,
+  and a descriptor would stop matching its own file after one.
+
+### Installing with duet-pkg is a kernel-shell verb; the ring-3 shell stays without file write (2026-12-21, g-pkg)
+
+- `/bin/duet-pkg` can be typed in the ring-3 shell, where it runs with that shell's least-privilege set. `pkg install SRC SHA256 DEST` in the kernel shell passes the gate of the other package changes (admin line and `kCapPkgInstall`) and starts the embedded tool with console, file read and file write as both live set and ceiling. `pkg verify-file` takes the same gate, because it reads any file by path, and gets no write.
+- The tool hashes the bytes while it writes the temp file and renames it only on a match, so the tool has no size limit of its own and a source that changes during the copy cannot get unchecked bytes installed.
+
+Rejected:
+- Letting the ring-3 shell pass file write to this one program: it would have to recognise the program by a path or a name that the user controls.
+- Hashing first and copying in a second pass: the file can change between the two.
+- Running `/bin/duet-pkg` through the file system: the shell would trust whatever a mount puts there.
+- Taking `/tmp` paths: programs see the RAM volume there and the kernel shell its own tmpfs, so `verify-file` could check another file than the one `cat` shows, and `rm` could not remove a leftover. Teaching only `ls`, `cat` and `rm` about the second store would leave the other shell commands on the first.
+
+### A resolved node names its mount, not only the slot (2026-12-22, n-audit-fs)
+
+- **An exFAT node carries the mount epoch** in `expected_mount_incarnation`, the field FAT32 uses, and every reader goes through the `*Pinned` calls. The side-by-side DLL loader and its cache carry the FAT32 mount incarnation. See [Mount Registry](../filesystem/Mount-Registry.md).
+
+Rejected:
+- Taking the epoch from the slot after the resolve: the remount can come in between, and then the pin names the wrong disk.
+- Holding the volume from the resolve to the read: `mount -u` would wait for a program that is being loaded, and a directory node (a jail root) lives as long as its process.
+- Dropping the cached DLLs of a volume at unmount: a process started from the old disk would still load DLLs of the new one.
+
+### A build does its work once (2026-12-21, h-build-speed)
+
+- The kernel sources belong to one OBJECT library and their flags to one INTERFACE library; the two link stages share the objects. Every source was compiled twice before.
+- Each Win32 smoke program is one build step. The table stays in `build-smokes.sh`; CMake reads it with `--list`. The programs have a link time of zero.
+- The Rust/C boundary check is a command of the Cargo step instead of a target that runs in every build. New files in a crate are found by a glob that configures again.
+- The git strings are in one source file, and the build time is taken when every other input of the link is ready. Both were in a header that most of the kernel includes, so every configure recompiled about 690 files.
+
+Rejected:
+- A second flag set for one stage: stage 1 only has valid addresses for stage 2 while both links take the same objects.
+- Moving the table of smoke programs into CMake: the script must also work alone, and two tables would drift apart.
+- Keeping the build time of the last configure while commit, branch and options are the same: with uncommitted edits the commit does not move, and a kernel with new code would name an old time.
+- A stamp file for the Rust check: Cargo can run again for a reason that is not an input of the stamp (its output was deleted), and would then start unchecked.
+- Leaving a contract test that fails next to others red: the verdict of the run alone is the one the suite always gave. The `NOTE` line keeps the finding visible.
