@@ -335,6 +335,12 @@ int Duet32HandleIsStream(unsigned h)
     return 0;
 }
 
+__declspec(dllexport) BOOL __stdcall FlushFileBuffers(HANDLE hFile)
+{
+    (void)hFile;
+    return 1;
+}
+
 __declspec(dllexport) BOOL __stdcall PeekNamedPipe(HANDLE hPipe, void* buf, DWORD sz, DWORD* read, DWORD* avail,
                                                    DWORD* left)
 {

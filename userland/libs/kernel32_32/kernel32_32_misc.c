@@ -1626,12 +1626,6 @@ __declspec(dllexport) BOOL __stdcall UnmapViewOfFile(const void* lpBaseAddress)
     return freed;
 }
 
-__declspec(dllexport) BOOL __stdcall FlushFileBuffers(HANDLE hFile)
-{
-    (void)hFile;
-    return 1;
-}
-
 __declspec(dllexport) BOOL __stdcall DuplicateHandle(HANDLE hSrcProc, HANDLE hSrc, HANDLE hDstProc, HANDLE* lpDst,
                                                      DWORD access, BOOL inherit, DWORD opts)
 {
