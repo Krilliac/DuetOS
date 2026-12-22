@@ -288,6 +288,18 @@ bool IsLineTerminatorCp(u32 cp)
     return cp == static_cast<u32>('\n') || cp == static_cast<u32>('\r') || cp == 0x2028u || cp == 0x2029u;
 }
 
+constexpr u32 kNoCp = 0xFFFFFFFFu; // the input is ill-formed here
+
+// Does a CodePoint instruction match? `cp` is the decoded character. Strings
+// keep ill-formed bytes (a page in the wrong encoding), and each counts as one
+// character of its own value; `u` patterns do not match those.
+bool IsCodePoint(const ReProgram* prog, u32 want, u32 cp, char byte)
+{
+    if (cp != kNoCp)
+        return cp == want;
+    return !prog->unicode && static_cast<u8>(byte) == want;
+}
+
 bool IsPrevLineTerminator(const char* in, u32 pos, bool unicode)
 {
     if (pos == 0)
@@ -515,7 +527,8 @@ ReMatch ReExecBudgeted(Arena& arena, ReScratch* scratch, const ReProgram* prog, 
                     {
                         u32 cp = 0;
                         u32 step = 0;
-                        if (DecodeUtf8At(input, len, cur.sp, cp, step) && cp == in.n)
+                        const bool valid = DecodeUtf8At(input, len, cur.sp, cp, step);
+                        if (IsCodePoint(prog, in.n, valid ? cp : kNoCp, input[cur.sp]))
                         {
                             cur.sp += step;
                             cur.pc++;
@@ -532,7 +545,8 @@ ReMatch ReExecBudgeted(Arena& arena, ReScratch* scratch, const ReProgram* prog, 
                     {
                         u32 cp = 0;
                         u32 step = 0;
-                        if (DecodeUtf8Before(input, cur.sp, cp, step) && cp == in.n)
+                        const bool valid = DecodeUtf8Before(input, cur.sp, cp, step);
+                        if (IsCodePoint(prog, in.n, valid ? cp : kNoCp, input[cur.sp - 1]))
                         {
                             cur.sp -= step;
                             cur.pc++;
