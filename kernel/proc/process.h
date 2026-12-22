@@ -3387,9 +3387,8 @@ bool LinuxFdAttachKFile(Process* p, u32 fd, u8 kind, u32 pool_index, void (*rele
 /// Owner-aware variant of `LinuxFdAttachKFile`. Used by dirfd
 /// (kind=11), whose backing storage is a `Process::win32_dirs[]`
 /// slot — the release callback needs the owning Process to free
-/// the slot. The owner is captured at attach time and pinned via
-/// the no-cross-process rule (pidfd_splice refuses state 11; fork
-/// closes the child's dirfd slots immediately). Rolls back the
+/// the slot. The KFile retains the owner until that callback has
+/// run (see `KFile::owner`). Rolls back the
 /// pool slot via the release callback if HandleTable insertion
 /// fails (mirroring `LinuxFdAttachKFile`'s rollback shape).
 bool LinuxFdAttachKFileOwned(Process* p, u32 fd, u8 kind, u32 pool_index, void (*release)(Process*, u32));

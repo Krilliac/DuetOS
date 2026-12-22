@@ -18,6 +18,7 @@
 #include "ipc/kobject.h"
 #include "mm/kheap.h"
 #include "proc/process.h"
+#include "util/string.h"
 
 #include <stddef.h>
 
@@ -53,6 +54,8 @@ void KFileDestroy(KObject* obj)
     // Process while this destructor still needs either object.
     ::duetos::core::Process* retained_process_target = f->retained_process_target;
     f->retained_process_target = nullptr;
+    ::duetos::core::Process* owner = f->owner;
+    f->owner = nullptr;
     // Per-kind pool release callback fires before the storage
     // is freed. For kinds with no pool ref to drop (None / Tty /
     // Fat32File) the callback is nullptr and we just free.
@@ -60,15 +63,16 @@ void KFileDestroy(KObject* obj)
     {
         f->release_pool(f->pool_index);
     }
-    if (f->release_pool_with_owner != nullptr && f->owner != nullptr)
+    if (f->release_pool_with_owner != nullptr && owner != nullptr)
     {
-        f->release_pool_with_owner(f->owner, f->pool_index);
+        f->release_pool_with_owner(owner, f->pool_index);
     }
     duetos::mm::KFree(f);
     // KObjectRelease invokes destroy outside its global spinlock, and
-    // HandleTableRemove detaches before it releases the object. Therefore this
-    // potentially final ProcessRelease runs outside every KObject/table lock.
+    // HandleTableRemove detaches before it releases the object. Therefore these
+    // potentially final ProcessReleases run outside every KObject/table lock.
     ::duetos::core::ProcessRelease(retained_process_target);
+    ::duetos::core::ProcessRelease(owner);
 }
 
 } // namespace
@@ -120,6 +124,9 @@ void KFileDestroy(KObject* obj)
     f->pool_index = pool_index;
     f->release_pool = nullptr;
     f->release_pool_with_owner = release;
+    // The release callback works on the owner, and a KFile reference can be
+    // held outside the owner's own fd table.
+    ::duetos::core::ProcessRetain(owner);
     f->owner = owner;
     f->retained_process_target = nullptr;
     f->vnode = vnode;
@@ -321,23 +328,34 @@ void KFileSelfTest()
     }
 
     // Round 3 — owner-aware release shape (dirfd path).
-    // Build a synthetic owner sentinel (cast of an integer — the
-    // self-test never dereferences it, only round-trips it through
-    // the callback) and assert it lands intact.
+    // The owner is an unpublished zeroed Process with one reference of
+    // ours: assert that the KFile holds a second one until its destroy
+    // callback has run, and that the pointer reaches the callback intact.
     g_selftest_owner_release_calls = 0;
     g_selftest_owner_release_index = 0;
     g_selftest_owner_release_owner = nullptr;
-    auto* owner_sentinel = reinterpret_cast<::duetos::core::Process*>(0xFEEDFACEULL);
-    auto r3 = KFileCreateWithOwner(KFileKind::DirSnapshot, 0xBEEF, &SelfTestOwnerRelease, owner_sentinel,
+    auto* owner_fixture =
+        static_cast<::duetos::core::Process*>(duetos::mm::KMalloc(sizeof(::duetos::core::Process)));
+    if (owner_fixture == nullptr)
+    {
+        core::Panic("ipc/kfile", "self-test: owner fixture allocation failed");
+    }
+    memset(owner_fixture, 0, sizeof(::duetos::core::Process));
+    owner_fixture->refcount = 1;
+    auto r3 = KFileCreateWithOwner(KFileKind::DirSnapshot, 0xBEEF, &SelfTestOwnerRelease, owner_fixture,
                                    /*vnode=*/nullptr, /*flags=*/0);
     if (!r3.has_value())
     {
         core::Panic("ipc/kfile", "self-test: KFileCreateWithOwner failed");
     }
     KFile* f3 = r3.value();
-    if (f3->owner != owner_sentinel)
+    if (f3->owner != owner_fixture)
     {
         core::Panic("ipc/kfile", "self-test: owner round-trip lost");
+    }
+    if (__atomic_load_n(&owner_fixture->refcount, __ATOMIC_ACQUIRE) != 2)
+    {
+        core::Panic("ipc/kfile", "self-test: owner-bound KFile did not retain its owner");
     }
     if (f3->release_pool != nullptr)
     {
@@ -364,10 +382,16 @@ void KFileSelfTest()
     {
         core::Panic("ipc/kfile", "self-test: owner release got wrong pool_index");
     }
-    if (g_selftest_owner_release_owner != owner_sentinel)
+    if (g_selftest_owner_release_owner != owner_fixture)
     {
         core::Panic("ipc/kfile", "self-test: owner release got wrong owner pointer");
     }
+    if (__atomic_load_n(&owner_fixture->refcount, __ATOMIC_ACQUIRE) != 1)
+    {
+        core::Panic("ipc/kfile", "self-test: destroy did not give the owner reference back");
+    }
+    g_selftest_owner_release_owner = nullptr;
+    duetos::mm::KFree(owner_fixture);
 
     auto bad_owner = KFileCreateWithOwner(KFileKind::DirSnapshot, 1, &SelfTestOwnerRelease, nullptr, nullptr, 0);
     if (bad_owner.has_value())
