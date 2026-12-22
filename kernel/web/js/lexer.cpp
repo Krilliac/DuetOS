@@ -485,7 +485,7 @@ bool CookEscape(Scanner& sc, TextSink& out, const char*& err)
         }
         const int hi = HexVal(sc.Adv());
         const int lo = HexVal(sc.Adv());
-        out.Put(static_cast<char>((hi << 4) | lo));
+        out.PutCp(static_cast<u32>((hi << 4) | lo)); // a code unit, not a byte
         break;
     }
     case 'u':
@@ -495,7 +495,24 @@ bool CookEscape(Scanner& sc, TextSink& out, const char*& err)
             return false;
         }
         break;
+    // A line continuation: backslash and line terminator add nothing.
+    case '\r':
+        if (sc.Peek() == '\n')
+            sc.Adv();
+        sc.line++;
+        break;
+    case '\n':
+        sc.line++;
+        break;
     default:
+        if (static_cast<u8>(e) == 0xE2u && static_cast<u8>(sc.Peek()) == 0x80u &&
+            (static_cast<u8>(sc.Peek(1)) == 0xA8u || static_cast<u8>(sc.Peek(1)) == 0xA9u)) // U+2028 / U+2029
+        {
+            sc.Adv();
+            sc.Adv();
+            sc.line++;
+            break;
+        }
         out.Put(e); // quotes, backslash, `$`, unknown escapes: the character itself
         break;
     }
@@ -588,101 +605,125 @@ bool ScanIdentifier(Scanner& sc, const char*& name, u32& nameLen, bool& escaped,
     return true;
 }
 
-// Parse a number starting at sc.pos. Fills the token's numeric fields.
+// Consume a run of digits of `radix`, with single `_` separators between them.
+bool ScanDigits(Scanner& sc, u32 radix, bool& separated, const char*& err)
+{
+    const auto isDigitAt = [&sc, radix](u32 off)
+    { return IsHex(sc.Peek(off)) && static_cast<u32>(HexVal(sc.Peek(off))) < radix; };
+
+    bool afterDigit = false;
+    while (isDigitAt(0) || sc.Peek() == '_')
+    {
+        const bool separator = sc.Peek() == '_';
+        if (separator && (!afterDigit || !isDigitAt(1)))
+        {
+            err = "a numeric separator must stand between two digits";
+            return false;
+        }
+        separated = separated || separator;
+        afterDigit = !separator;
+        sc.Adv();
+    }
+    return true;
+}
+
+// Parse a number starting at sc.pos. Fills the token's numeric fields. An
+// integer below 2^53 is converted here; for anything else the parser hands
+// the token's text to ParseNumberText.
 bool ScanNumber(Scanner& sc, Token& t, const char*& err)
 {
     const u32 start = sc.pos;
-    // hex
-    if (sc.Peek() == '0' && (sc.Peek(1) == 'x' || sc.Peek(1) == 'X'))
-    {
-        sc.Adv();
-        sc.Adv();
-        if (!IsHex(sc.Peek()))
-        {
-            err = "invalid hex literal";
-            return false;
-        }
-        static constexpr u64 kSafeMax = (u64(1) << 53);
-        u64 v = 0;
-        bool overflow = false;
-        while (IsHex(sc.Peek()))
-        {
-            const u32 d = static_cast<u32>(HexVal(sc.Adv()));
-            if (!overflow)
-            {
-                if (v > (kSafeMax - d) / 16u)
-                    overflow = true;
-                else
-                    v = v * 16u + d;
-            }
-        }
-        t.numIsInt = !overflow;
-        t.numI = overflow ? 0 : static_cast<i64>(v);
-        t.start = sc.s + start;
-        t.len = sc.pos - start;
-        return true;
-    }
+    const char prefix = sc.Peek() == '0' ? sc.Peek(1) : '\0';
+    u32 radix = 10;
+    if (prefix == 'x' || prefix == 'X')
+        radix = 16;
+    else if (prefix == 'o' || prefix == 'O')
+        radix = 8;
+    else if (prefix == 'b' || prefix == 'B')
+        radix = 2;
 
+    bool separated = false;
     bool isFloat = false;
-    while (IsDigit(sc.Peek()))
-        sc.Adv();
-    if (sc.Peek() == '.' && IsDigit(sc.Peek(1)))
+    if (radix != 10)
     {
-        isFloat = true;
         sc.Adv();
-        while (IsDigit(sc.Peek()))
-            sc.Adv();
-    }
-    else if (sc.Peek() == '.' && start == sc.pos)
-    {
-        // leading-dot form ".5"
-        isFloat = true;
         sc.Adv();
-        while (IsDigit(sc.Peek()))
-            sc.Adv();
-    }
-    if (sc.Peek() == 'e' || sc.Peek() == 'E')
-    {
-        isFloat = true;
-        sc.Adv();
-        if (sc.Peek() == '+' || sc.Peek() == '-')
-            sc.Adv();
-        if (!IsDigit(sc.Peek()))
+        const u32 digits = sc.pos;
+        if (!ScanDigits(sc, radix, separated, err))
+            return false;
+        if (sc.pos == digits)
         {
-            err = "invalid exponent";
+            err = "a numeric literal has no digits after its prefix";
             return false;
         }
-        while (IsDigit(sc.Peek()))
+    }
+    else
+    {
+        if (!ScanDigits(sc, 10, separated, err))
+            return false;
+        if (sc.Peek() == '.' && (IsDigit(sc.Peek(1)) || sc.pos == start))
+        {
+            isFloat = true;
             sc.Adv();
+            if (!ScanDigits(sc, 10, separated, err))
+                return false;
+        }
+        if (sc.Peek() == 'e' || sc.Peek() == 'E')
+        {
+            isFloat = true;
+            sc.Adv();
+            if (sc.Peek() == '+' || sc.Peek() == '-')
+                sc.Adv();
+            if (!IsDigit(sc.Peek()))
+            {
+                err = "invalid exponent";
+                return false;
+            }
+            if (!ScanDigits(sc, 10, separated, err))
+                return false;
+        }
+    }
+    // ECMA-262 12.9.3: `3in x` and `0b12` are errors, not two tokens.
+    if (IsIdentStart(sc.Peek()) || IsDigit(sc.Peek()) || sc.Peek() == '\\')
+    {
+        err = "an identifier or digit directly after a number";
+        return false;
     }
 
     t.start = sc.s + start;
     t.len = sc.pos - start;
-
-    if (!isFloat)
+    t.numIsInt = false;
+    if (separated && !sc.counting)
     {
-        // decimal integer (bounded to +/-2^53; larger integers route through ParseNumberText)
-        static constexpr u64 kSafeMax = (u64(1) << 53);
-        u64 v = 0;
-        bool overflow = false;
-        for (u32 i = 0; i < t.len; ++i)
+        char* text = static_cast<char*>(sc.arena.Alloc(t.len, 1));
+        if (!text)
         {
-            const u32 d = static_cast<u32>(t.start[i] - '0');
-            if (!overflow)
-            {
-                if (v > (kSafeMax - d) / 10u)
-                    overflow = true;
-                else
-                    v = v * 10u + d;
-            }
+            err = "out of memory in numeric literal";
+            return false;
         }
-        t.numIsInt = !overflow;
-        t.numI = overflow ? 0 : static_cast<i64>(v);
+        u32 len = 0;
+        for (u32 i = 0; i < t.len; ++i)
+            if (t.start[i] != '_')
+                text[len++] = t.start[i];
+        t.start = text;
+        t.len = len;
     }
-    else
+    if (isFloat)
+        return true;
+
+    static constexpr u64 kSafeMax = (u64(1) << 53);
+    u64 v = 0;
+    for (u32 i = radix == 10 ? 0u : 2u; i < t.len; ++i)
     {
-        t.numIsInt = false; // parser converts via ParseNumberText
+        if (t.start[i] == '_') // only in the counting pass
+            continue;
+        const u32 d = static_cast<u32>(HexVal(t.start[i]));
+        if (v > (kSafeMax - d) / radix)
+            return true;
+        v = v * radix + d;
     }
+    t.numIsInt = true;
+    t.numI = static_cast<i64>(v);
     return true;
 }
 

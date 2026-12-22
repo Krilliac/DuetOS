@@ -7,8 +7,10 @@
  *
  * Hand-written scanner producing a flat token stream the Pratt parser
  * consumes. Handles:
- *   - numbers: decimal int/float (1, 3.14, .5, 1e3), hex (0xFF)
- *   - strings: single/double quoted with \n \t \r \\ \' \" \0 \xHH
+ *   - numbers: decimal int/float (1, 3.14, .5, 1e3), 0xFF, 0o17, 0b101,
+ *     `_` separators
+ *   - strings: single/double quoted with \n \t \r \v \f \\ \' \" \0 \xHH
+ *     \uXXXX \u{...} and line continuations
  *   - identifiers + keywords
  *   - operators / punctuation (full set the parser needs)
  *   - // line and /-* block comments *-/
