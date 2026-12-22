@@ -544,10 +544,53 @@ int TestSequenceSpaceWraps()
     return 0;
 }
 
+// The peer chooses its own numbers: a SYN, a stray segment and a FIN at the
+// last one, then our timers probing from number 0.
+int TestPeerChosenWrapsAndProbes()
+{
+    Peer p;
+    tcp::TcbId lid = tcp::kInvalidTcbId;
+    const tcp::TcbId child = OpenChild(p, 9311, 51311, 0xFFFFFFFFu, 65535, &lid);
+    ASSERT_TRUE(child != tcp::kInvalidTcbId);
+    const std::vector<u8> a = Pattern(100, 9);
+
+    // Nobody listens there: the RST acknowledges 0xFFFFFFFF + 1.
+    InjectTcp(kPeerIp, 51399, 9999, 0xFFFFFFFFu, 0, kSyn, 65535, nullptr, 0, nullptr, 0);
+
+    ti::Tcb* t = nullptr;
+    for (ti::Tcb& c : ti::g_tcbs)
+    {
+        if (c.state == tcp::State::Established && c.peer_port == p.port)
+            t = &c;
+    }
+    ASSERT_TRUE(t != nullptr);
+    t->snd_una = 0;
+    t->snd_nxt = 0;
+    t->snd_wl2 = 0;
+    p.host_iss = 0xFFFFFFFFu;
+
+    // A shut window with data queued: the persist probe is at snd_una - 1.
+    p.Send(p.snd_nxt, 0, kAck, 0, nullptr, 0);
+    EXPECT_EQ(tcp::Send(child, a.data(), 100), 100);
+    for (u32 i = 0; i < 200; ++i)
+        AdvanceTicksAndTick(100);
+
+    // The peer's FIN is the last number before the wrap.
+    t->rcv_nxt = 0xFFFFFFFFu;
+    p.Send(0xFFFFFFFFu, 0, kAck | 0x01, 0, nullptr, 0);
+    EXPECT_EQ(t->rcv_nxt, 0u);
+
+    tcp::Abort(child);
+    tcp::Close(lid);
+    return 0;
+}
+
 } // namespace
 
 int main()
 {
+    if (TestPeerChosenWrapsAndProbes() != 0)
+        return 1;
     if (TestSequenceSpaceWraps() != 0)
         return 1;
     if (TestNagleHoldsTailBehindUnackedData() != 0)
