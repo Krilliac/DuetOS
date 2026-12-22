@@ -6,6 +6,8 @@
 //   kernel/drivers/usb/usb_net.h and the route selection of net/stack.cpp:
 //                                         a PCI NIC keeps the default route
 //   kernel/drivers/usb/xhci_admin.cpp     which devices the task is offered
+//   kernel/security/login.cpp             the sign-in screen's flag, whose fall
+//                                         wakes the task
 // The drivers' ProbeDevice calls, the scheduler and the toast are recording
 // fakes.
 
@@ -56,7 +58,6 @@ std::vector<std::string> g_toasts;
 u32 g_tasks = 0;
 u32 g_wakes = 0;
 bool g_refuse_task = false;
-bool g_sign_in_screen = false;
 
 UsbClassBindResult Probe(UsbClassDriver driver, u64 token)
 {
@@ -101,6 +102,17 @@ bool NetStackBindInterfaceOwned(u32 index, MacAddress, Ipv4Address, NetTxContext
 #include "ucm_active_config.inc"
 #include "ucm_target_config.inc"
 } // namespace duetos::net
+
+namespace duetos::core
+{
+struct
+{
+    bool active;
+} g_login;
+#include "ucm_login_active_load.inc"
+#include "ucm_login_active_store.inc"
+#include "ucm_login_is_active.inc"
+} // namespace duetos::core
 
 namespace duetos::drivers::usb
 {
@@ -310,9 +322,9 @@ void Reset()
     g_probes.clear();
     g_toasts.clear();
     g_tasks = 0;
-    g_wakes = 0;
     g_refuse_task = false;
-    g_sign_in_screen = false;
+    core::LoginActiveStore(false);
+    g_wakes = 0;
 }
 
 void BindsOnlyTheMatchingDevice()
@@ -405,14 +417,16 @@ void WaitsForSignIn()
     EXPECT_EQ(g_probes.size(), size_t(1));
 
     // The running adapter stays; a new one waits, for free.
-    g_sign_in_screen = true;
+    core::LoginActiveStore(true);
+    EXPECT_EQ(g_wakes, 0u);
     Plug({{1, UsbClassDriver::Rndis}, {2, UsbClassDriver::CdcEcm}}); // the new one refuses to start
     for (int i = 0; i < 20; ++i)
         (void)pass();
     EXPECT_EQ(g_probes.size(), size_t(1));
     EXPECT_EQ(pass(), u64(0)); // asleep until the sign-in
 
-    g_sign_in_screen = false;
+    core::LoginActiveStore(false);
+    EXPECT_EQ(g_wakes, 1u); // nothing else ends that sleep
     for (int i = 0; i < 20; ++i)
         (void)pass();
     EXPECT_EQ(g_probes.size(), size_t(1 + 5)); // all five attempts were left
@@ -421,10 +435,25 @@ void WaitsForSignIn()
     Plug({{3, UsbClassDriver::CdcEcm}});
     while (g_probes.size() < 1 + 5 + 2)
         (void)pass();
-    g_sign_in_screen = true;
+    core::LoginActiveStore(true);
     for (int i = 0; i < 20; ++i)
         (void)pass();
     EXPECT_EQ(g_probes.size(), size_t(1 + 5 + 2));
+}
+
+// The adapter sits in the last entry of a full device table.
+void FindsTheAdapterBehindOtherDevices()
+{
+    Reset();
+    constexpr u32 last = xhci::internal::kMaxDevicesTotal - 1;
+    std::vector<Dev> devices;
+    for (u32 i = 0; i < last; ++i)
+        devices.push_back({i, UsbClassDriver::None});
+    devices.push_back({last, UsbClassDriver::Rndis});
+    Plug(devices);
+    g_result = {{Tok(last), UsbClassBindResult::Bound}};
+    EXPECT_EQ(UsbClassBindTestScan(1000), u64(0));
+    EXPECT_EQ(g_probes.size(), size_t(1));
 }
 
 void OneTaskOnFirstArrival()
@@ -516,6 +545,28 @@ void PciKeepsTheDefaultRoute()
         EXPECT_TRUE(net::Ipv4ConfigForTargetRead(neighbour, &index, &config));
         EXPECT_EQ(index, 0u);
     }
+    // The DNS server and the gateway of the PCI NIC stay behind it, also when
+    // the USB lease covers their private addresses.
+    g_ifaces[usb.iface_index].config = Lease(3);
+    g_ifaces[usb.iface_index].config.prefix_length = 8;
+    net::Ipv4InterfaceConfig& office = g_ifaces[0].config;
+    office.address = {{192, 168, 1, 50}};
+    office.gateway = {{192, 168, 1, 1}};
+    office.dns = {{10, 1, 1, 5}};
+    const auto route = [&index, &config](net::Ipv4Address target)
+    { return net::Ipv4ConfigForTargetRead(target, &index, &config) ? index : 99u; };
+    EXPECT_TRUE(net::ActiveIpv4ConfigRead(&index, &config, net::Ipv4ConfigRequirement::Dns));
+    EXPECT_EQ(route(config.dns), 0u);
+    EXPECT_EQ(route({{10, 1, 1, 6}}), usb.iface_index); // the limit: any other private neighbour
+    office.gateway = {{10, 1, 1, 1}};                   // off-link, as on a /32 lease
+    EXPECT_EQ(route(office.gateway), 0u);
+    office.prefix_length = 0; // a static address without a mask or a gateway
+    office.gateway = {};
+    EXPECT_EQ(route(office.dns), 0u);
+    office.prefix_length = 24; // it cannot reach that server at all
+    EXPECT_EQ(route(office.dns), usb.iface_index);
+    office = Lease(2);
+    g_ifaces[usb.iface_index].config.address = {{1, 1, 1, 2}};
     // A second PCI NIC keeps its public neighbours.
     g_ifaces[1] = {true, Lease(5)};
     g_ifaces[1].config.address = {{1, 1, 1, 9}};
@@ -542,10 +593,6 @@ SerialLineGuard::~SerialLineGuard() {}
 
 namespace duetos::core
 {
-bool LoginIsActive()
-{
-    return g_sign_in_screen;
-}
 void Log(LogLevel, const char*, const char*, const char*, u32) {}
 void LogWithString(LogLevel, const char*, const char*, const char*, const char*, const char*, u32) {}
 } // namespace duetos::core
@@ -592,6 +639,7 @@ int main()
     FailureBacksOffAndEnds();
     SecondDeviceTakesOverWhenTheFirstLeaves();
     WaitsForSignIn();
+    FindsTheAdapterBehindOtherDevices();
     OneTaskOnFirstArrival();
     PciKeepsTheDefaultRoute();
     return duetos_host_test::finish_main("usb_class_match");
