@@ -118,6 +118,10 @@ bool SameNetwork(const BeaconParsed& a, const BeaconParsed& b)
 // the name is hidden (beacon after a probe response), or WPA3 is suddenly not
 // offered any more, or offered beside PSK. Then only signal and time are taken
 // over.
+// GAP: a stored entry whose name is still hidden is not protected: the first
+// named beacon of its BSSID replaces it, also a forged WPA2-PSK one after a
+// WPA3 one - revisit when a hardware WirelessDevice registers (take over the
+// name, keep the stricter RSN fields).
 bool KeepsStoredEntry(const WirelessDevice& wdev, const BeaconParsed& stored, const BeaconParsed& heard)
 {
     if (heard.hidden_ssid && !stored.hidden_ssid)

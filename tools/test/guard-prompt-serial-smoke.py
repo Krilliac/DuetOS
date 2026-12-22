@@ -86,8 +86,10 @@ class Console:
             self.text += data
 
     def since(self, start: int) -> bytes:
-        """What arrived since `start`, without the log lines other CPUs write into the shell's output."""
-        return re.sub(rb"\[(?:t=[0-9.]+ms|translate-[a-z-]+)\][^\n]*\n", b"", self.text[start:])
+        """What arrived since `start`, without the `[t=...ms]` log lines and the raw `[tag] ...` lines other CPUs
+        write into the shell's output (as serial-paste-smoke.py does). The `[guard]` lines are the prompt's own."""
+        text = re.sub(rb"\[t=[0-9.]+ms\][^\n]*\n", b"", self.text[start:])
+        return re.sub(rb"\[(?!guard\])[a-z0-9-]{2,}\] [^\n]*\n", b"", text)
 
     def wait(self, pattern: bytes, seconds: float, start: int = 0) -> bool:
         end = time.monotonic() + seconds

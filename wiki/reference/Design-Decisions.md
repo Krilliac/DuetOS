@@ -19512,7 +19512,8 @@ Rejected:
 - **Rules out:** a silent fall-back to WPA2-PSK while the scan table holds a WPA3-only element of that network, also
   when a forged beacon copies its BSSID; and letting the last beacon of a BSSID decide.
 - **Limit:** a WPA3 access point that was not heard, or that a flood of stronger beacons pushed out of the table in a
-  scan without `ssid_filter`, cannot block anything.
+  scan without `ssid_filter`, cannot block anything. Nor can one heard only through beacons that hide its name: a
+  named beacon with the same BSSID replaces that entry, whatever it offers.
 - **Revisit when:** saved network profiles exist; a profile can remember that a network was WPA3.
 
 ### Wi-Fi: scan completion and the full scan table (2026-12-21, g-wifi)

@@ -325,8 +325,9 @@ WirelessDevice* WirelessDeviceAt(u32 index);
 
 /// Driver delivers a received beacon / probe response. wdev
 /// stores it in the scan-results table (one entry per BSSID and
-/// name; a hidden name does not make an entry of its own). A full
-/// table gives up its weakest entry (the oldest of equally weak
+/// name). A beacon that hides its name joins the entry of its BSSID;
+/// if there is none it gets one, which the first named beacon of that
+/// BSSID replaces. A full table gives up its weakest entry (the oldest of equally weak
 /// ones) for a stronger one; entries with the SSID the scan asked
 /// for outrank all others. Caller must hold the frame alive only
 /// for the duration of this call — beacon parsed fields are copied

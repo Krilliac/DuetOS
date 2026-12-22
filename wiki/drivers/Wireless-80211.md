@@ -96,8 +96,9 @@ Per-device state:
   EU / JP — see [Wireless Regulatory](Wireless-Regulatory.md)) but is
   **not yet consumed** by the MLME scan / channel-selection / TX path,
   so per-region frequency and EIRP gating is not enforced here yet.
-- Up to 32 scan results, one per BSSID and name (a beacon that hides the
-  name, empty or all NULs, only refreshes the entry it belongs to). A full table
+- Up to 32 scan results, one per BSSID and name. A beacon that hides the
+  name (empty or all NULs) refreshes the entry of its BSSID; if there is none
+  it gets one, which the first named beacon of that BSSID replaces. A full table
   gives up its weakest entry (the oldest of equally weak ones) for a stronger
   one; entries with the SSID named in
   `WirelessScanRequest::ssid_filter` are kept before all others.
@@ -170,7 +171,12 @@ the full sequence:
    Known limit: the rule sees only what the scan table holds. A scan that does
    not name the network in `ssid_filter` (no in-tree caller does yet) can lose
    the WPA3 entry to 32 or more stronger forged beacons, and nothing remembers
-   a WPA3 network that was not heard in this scan.
+   a WPA3 network that was not heard in this scan. A WPA3 network heard only
+   through beacons that hide its name does not count either: a forged WPA2-PSK
+   beacon with its BSSID and the name replaces the entry. On a driver that does
+   SAE, forged entries that offer SAE beside PSK can push the real one out of a
+   directed scan too; the join is then an SAE attempt at a fake, which fails,
+   never a WPA2-PSK handshake.
 2. **Derive PMK** — for WPA2-PSK: PBKDF2-HMAC-SHA1(passphrase, ssid,
    4096, 32) via [`crypto/pbkdf2`](../kernel/Crypto.md). For WPA3-SAE:
    the SAE exchange runs first to produce a PMK.

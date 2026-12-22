@@ -12446,6 +12446,8 @@ host_kernel_function(pci_aer_poll log/klog.cpp "void DumpLogRingToFiltered" aer_
 # The poller decides once per process who owns AER, so each HEST case is a run.
 add_test(NAME pci_aer_poll_hest_unusable COMMAND test_pci_aer_poll hest-unusable)
 add_test(NAME pci_aer_poll_hest_unreadable COMMAND test_pci_aer_poll hest-unreadable)
+add_test(NAME pci_aer_poll_hest_firmware_first COMMAND test_pci_aer_poll hest-firmware-first)
+add_test(NAME pci_aer_poll_hest_os_owned COMMAND test_pci_aer_poll hest-os-owned)
 
 # c-simd: the vector row kernels of the compositor. test_blend runs the
 # kernel's own kernel_simd.S (GNU assembler syntax, SysV calls) against

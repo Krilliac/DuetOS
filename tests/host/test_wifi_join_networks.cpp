@@ -284,6 +284,16 @@ Rsn MakeRsn(u16 capabilities, u8 akm)
     return MakeRsn(capabilities, {akm});
 }
 
+// The same element with six PMKIDs: longer than the copy the station keeps.
+Rsn TooLongToCapture(Rsn r)
+{
+    const u8 pmkids[2] = {6, 0};
+    std::memcpy(r.ie + r.len, pmkids, 2);
+    r.len += 2u + 6u * 16u;
+    r.ie[1] = static_cast<u8>(r.len - 2u);
+    return r;
+}
+
 void DeliverNamed(WirelessDevice* wdev, const char* ssid, u8 bssid_low, const Rsn* rsn, i32 rssi_dbm = 0)
 {
     Bss b{};
@@ -329,11 +339,7 @@ void TestUnusableTwinIsSkipped()
         wep.bssid_low = 1;
         wep.capability = kCapEss | kCapPrivacy;
         DeliverBss(&rig.wdev, wep);
-        Rsn oversized = psk;
-        const u8 pmkids[2] = {6, 0}; // six PMKIDs: more than the copy buffer holds
-        std::memcpy(oversized.ie + oversized.len, pmkids, 2);
-        oversized.len += 2u + 6u * 16u;
-        oversized.ie[1] = static_cast<u8>(oversized.len - 2u);
+        const Rsn oversized = TooLongToCapture(psk);
         DeliverNamed(&rig.wdev, "home", 2, &oversized);
         DeliverNamed(&rig.wdev, "home", 3, &psk);
         EXPECT_TRUE(MlmeConnect(&rig.wdev, JoinRequest("home", kPass)).has_value());
@@ -638,6 +644,8 @@ void TestCopiedBssidDoesNotOpenPsk()
         {false, MakeRsn(pmf_required, kAkmFtSaeExtKey), psk_sae},
         // Lists PSK too, but demands the PMF this driver cannot do.
         {false, MakeRsn(pmf_required, {kAkmPsk, kAkmSae}), psk_sae},
+        // Would allow PSK, but message 3 could not be checked against it.
+        {false, TooLongToCapture(psk_sae), psk_sae},
         {true, MakeRsn(pmf_required, kAkmFtSae), MakeRsn(0, {kAkmPsk, kAkmFtSae})},
         {true, MakeRsn(pmf_required, kAkmSaeExtKey), MakeRsn(0, {kAkmPsk, kAkmSaeExtKey})},
         {true, MakeRsn(pmf_required, kAkmFtSaeExtKey), MakeRsn(kRsnCapMfpc, {kAkmPskSha256, kAkmFtSaeExtKey})},
@@ -759,6 +767,38 @@ void TestDirectedScanKeepsWpa3OnlyEntryInFlood()
                 DeliverNamed(&rig.wdev, "home", 200, &real, -85);
             EXPECT_TRUE(HasBssid(rig.wdev, 200));
             EXPECT_FALSE(MlmeConnect(&rig.wdev, JoinRequest("home", kPass)).has_value());
+            EXPECT_EQ(rig.assoc_calls, 0u);
+        }
+    }
+}
+
+// With a driver that does SAE the forged entries count as much as the real one
+// and can push it out. Still no WPA2-PSK join comes of it: a PSK-only fake does
+// not get into the table, and the station tries SAE.
+void TestFloodOnSaeDriverNeverOpensPsk()
+{
+    const Rsn forged = MakeRsn(0, {kAkmPsk, kAkmSae});
+    const Rsn psk = MakeRsn(0, kAkmPsk);
+    for (const u8 akm : {kAkmSae, kAkmFtSae, kAkmSaeExtKey, kAkmFtSaeExtKey})
+    {
+        for (const bool real_first : {true, false})
+        {
+            Rig& rig = FreshRig();
+            rig.wdev.ops.verifies_mgmt_protection = true;
+            const Rsn real = MakeRsn(kRsnCapMfpr | kRsnCapMfpc, akm);
+            WirelessScanRequest req{};
+            std::strcpy(req.ssid_filter, "home");
+            WirelessScanBegin(&rig.wdev, req);
+            if (real_first)
+                DeliverNamed(&rig.wdev, "home", 200, &real, -85);
+            for (u32 i = 0; i < 2u * kWdevMaxScanResults; ++i)
+                DeliverNamed(&rig.wdev, "home", static_cast<u8>(i), &forged, -30);
+            if (!real_first)
+                DeliverNamed(&rig.wdev, "home", 200, &real, -85);
+            DeliverNamed(&rig.wdev, "home", 201, &psk, -10);
+            EXPECT_FALSE(HasBssid(rig.wdev, 201));
+            EXPECT_TRUE(MlmeConnect(&rig.wdev, JoinRequest("home", kPass)).has_value());
+            EXPECT_EQ(rig.wdev.active_akm, EapolAkmSuite::Sae);
             EXPECT_EQ(rig.assoc_calls, 0u);
         }
     }
@@ -930,6 +970,7 @@ int main()
     TestDirectedScanKeepsWantedNetwork();
     TestDirectedScanKeepsEveryWpa3Akm();
     TestDirectedScanKeepsWpa3OnlyEntryInFlood();
+    TestFloodOnSaeDriverNeverOpensPsk();
     TestScanWaitsForTheWholeScan();
     TestLateCompletionOfAnEarlierScan();
     TestNonAsciiNetworkIsJoined();
