@@ -4,6 +4,7 @@
 #include "arch/x86_64/serial.h"
 #include "arch/x86_64/traps.h"
 #include "core/panic.h"
+#include "drivers/net/net.h"
 #include "drivers/net/wireless_watch.h"
 #include "drivers/pci/pci.h"
 #include "log/klog.h"
@@ -98,12 +99,11 @@ struct NetState
     u32 iface_index;
     VirtioNetActivation activation;
     u8 mac[6];
-    mm::PhysAddr header_phys;
-    u8* header_virt;
-    mm::PhysAddr tx_buffer_phys;
-    u8* tx_buffer_virt;
-    // All RX buffers in one contiguous run: one entry in the DP-20
-    // per-device range table instead of one per frame.
+    // All TX buffers in one contiguous run, and all RX buffers in another: two
+    // entries in the DP-20 per-device range table instead of one per frame.
+    mm::DmaBuffer tx_dma;
+    // Slots the device may still read. tx_lock.
+    u32 tx_posted_mask;
     mm::DmaBuffer rx_dma;
     mm::PhysAddr rx_buffer_phys[contract::kRxSlots];
     u8* rx_buffer_virt[contract::kRxSlots];
@@ -114,6 +114,7 @@ struct NetState
 };
 
 static_assert(contract::kRxSlots <= 32, "rx_posted_mask must cover all RX slots");
+static_assert(contract::kTxSlots <= 32, "tx_posted_mask must cover all TX slots");
 
 constinit NetState g_net = {
     .operations = {},
@@ -141,10 +142,8 @@ constinit NetState g_net = {
     .iface_index = kInvalidInterface,
     .activation = {},
     .mac = {},
-    .header_phys = mm::kNullFrame,
-    .header_virt = nullptr,
-    .tx_buffer_phys = mm::kNullFrame,
-    .tx_buffer_virt = nullptr,
+    .tx_dma = {},
+    .tx_posted_mask = 0,
     .rx_dma = {},
     .rx_buffer_phys = {},
     .rx_buffer_virt = {},
@@ -367,10 +366,8 @@ void ClearRuntimeFields(NetState& state)
     state.activation = {};
     for (u32 i = 0; i < 6; ++i)
         state.mac[i] = 0;
-    state.header_phys = mm::kNullFrame;
-    state.header_virt = nullptr;
-    state.tx_buffer_phys = mm::kNullFrame;
-    state.tx_buffer_virt = nullptr;
+    state.tx_dma = {};
+    state.tx_posted_mask = 0;
     state.rx_dma = {};
     for (u32 i = 0; i < contract::kRxSlots; ++i)
     {
@@ -440,8 +437,7 @@ bool PrepareDevice(NetState& state)
 }
 
 // Every device-visible page is released through its allocator: queue rings by
-// VirtioQueueTeardown, header/TX pages by VirtioDmaFreePage, the RX run by
-// FreeDmaCoherent. Each unmaps from the DP-20 domain first and leaks the
+// VirtioQueueTeardown, the TX and RX runs by FreeDmaCoherent. Each unmaps from the DP-20 domain first and leaks the
 // memory if the unmap fails, so the device can never reach reused frames.
 void FreeDmaStorage(NetState& state)
 {
@@ -451,36 +447,29 @@ void FreeDmaStorage(NetState& state)
 
     VirtioQueueTeardown(&state.txq);
     VirtioQueueTeardown(&state.rxq);
-    VirtioDmaFreePage(&state.layout, state.header_phys);
-    VirtioDmaFreePage(&state.layout, state.tx_buffer_phys);
+    mm::FreeDmaCoherent(state.tx_dma);
     mm::FreeDmaCoherent(state.rx_dma);
-    state.header_phys = mm::kNullFrame;
-    state.header_virt = nullptr;
-    state.tx_buffer_phys = mm::kNullFrame;
-    state.tx_buffer_virt = nullptr;
+    state.tx_dma = {};
     state.rx_dma = {};
     state.dma_armed = false;
 }
 
-// Header page, TX staging page and the contiguous RX run, all mapped in the
-// function's DMA domain (attached by VirtioPciProbe) when it has one.
+// The contiguous TX and RX runs, both mapped in the function's DMA domain
+// (attached by VirtioPciProbe) when it has one.
 bool AllocatePacketBuffers(NetState& state)
 {
-    void* header_virt = nullptr;
-    if (!VirtioDmaAllocPage(&state.layout, &state.header_phys, &header_virt))
+    const auto allocate = [&state](u64 bytes)
+    {
+        return state.layout.dma_device != nullptr
+                   ? mm::AllocDmaCoherent(*state.layout.dma_device, bytes, mm::Zone::Normal)
+                   : mm::AllocDmaCoherent(bytes, mm::Zone::Normal);
+    };
+    auto tx = allocate(u64(contract::kTxSlots) * contract::kTxBufferBytes);
+    if (!tx)
         return false;
-    state.header_virt = static_cast<u8*>(header_virt);
-    *reinterpret_cast<contract::NetHeader*>(state.header_virt) = {};
+    state.tx_dma = tx.value();
 
-    void* tx_virt = nullptr;
-    if (!VirtioDmaAllocPage(&state.layout, &state.tx_buffer_phys, &tx_virt))
-        return false;
-    state.tx_buffer_virt = static_cast<u8*>(tx_virt);
-
-    constexpr u64 kRxBytes = u64(kRxFrames) * mm::kPageSize;
-    auto rx = state.layout.dma_device != nullptr
-                  ? mm::AllocDmaCoherent(*state.layout.dma_device, kRxBytes, mm::Zone::Normal)
-                  : mm::AllocDmaCoherent(kRxBytes, mm::Zone::Normal);
+    auto rx = allocate(u64(kRxFrames) * mm::kPageSize);
     if (!rx)
         return false;
     state.rx_dma = rx.value();
@@ -598,59 +587,84 @@ void ReleaseOperation(NetState& state)
             "operation pin underflow");
 }
 
+// Take back the slots the device has finished with. False when it reported one
+// that is not in flight, or broke the used ring: handing that slot out again
+// would change a frame the device may still be reading. Caller holds tx_lock.
+bool ReclaimTxLocked(NetState& state)
+{
+    u32 head = 0;
+    u32 used_bytes = 0;
+    while (VirtioQueueTryPop(&state.txq, &head, &used_bytes))
+    {
+        const u32 slot_bit = head < contract::kTxSlots ? (1u << head) : 0u;
+        if ((state.tx_posted_mask & slot_bit) == 0u)
+            return false;
+        state.tx_posted_mask &= ~slot_bit;
+    }
+    return !state.txq.faulted;
+}
+
+// Queue one frame and return. The device sends it when it can: a host whose
+// backend is full may keep it for any length of time, which is no fault. False
+// when every slot is still in flight (the caller drops the frame, the link
+// stays up) or when the device is unusable.
 bool SendFrame(NetState& state, const void* frame, u32 len)
 {
     if (frame == nullptr || len == 0 || len > contract::kMaximumFrameBytes ||
         !driver_lifetime::DriverOperationGateTryAcquire(&state.operations))
         return false;
 
+    bool sent = false;
+    bool broken = false;
+    bool gone = false;
     const sync::IrqFlags flags = sync::SpinLockAcquire(state.tx_lock);
-    bool completed = false;
     if (!DeviceFaulted(state) && state.dma_published && state.txq.up)
     {
-        const u8* const source = static_cast<const u8*>(frame);
-        for (u32 i = 0; i < len; ++i)
-            state.tx_buffer_virt[i] = source[i];
-
-        VirtqDesc* const descriptors = const_cast<VirtqDesc*>(state.txq.desc);
-        descriptors[0].addr = state.header_phys;
-        descriptors[0].len = sizeof(contract::NetHeader);
-        descriptors[0].flags = kVirtqDescNext;
-        descriptors[0].next = 1;
-        descriptors[1].addr = state.tx_buffer_phys;
-        descriptors[1].len = len;
-        descriptors[1].flags = 0;
-        descriptors[1].next = 0;
-        VirtioQueuePublish(&state.layout, &state.txq, 0);
-
-        for (u32 spin = 0; spin < 2000000; ++spin)
+        const u32 slots = state.txq.queue_size < contract::kTxSlots ? state.txq.queue_size : contract::kTxSlots;
+        broken = !ReclaimTxLocked(state);
+        u32 slot = 0;
+        while (slot < slots && (state.tx_posted_mask & (1u << slot)) != 0u)
+            ++slot;
+        if (!broken && slot < slots)
         {
-            u32 head = 0;
-            u32 used_bytes = 0;
-            if (VirtioQueueTryPop(&state.txq, &head, &used_bytes))
-            {
-                completed = head == 0;
-                break;
-            }
-            if ((spin & 0xFFu) == 0u && VirtioPciDeviceGone(&state.layout))
-            {
-                completed = false;
-                break;
-            }
-            asm volatile("pause" ::: "memory");
+            const u64 offset = u64(slot) * contract::kTxBufferBytes;
+            u8* const buffer = static_cast<u8*>(state.tx_dma.virt) + offset;
+            // No offload is negotiated: every header field is zero.
+            for (u32 i = 0; i < sizeof(contract::NetHeader); ++i)
+                buffer[i] = 0;
+            const u8* const source = static_cast<const u8*>(frame);
+            for (u32 i = 0; i < len; ++i)
+                buffer[sizeof(contract::NetHeader) + i] = source[i];
+
+            VirtqDesc* const descriptors = const_cast<VirtqDesc*>(state.txq.desc);
+            descriptors[slot].addr = state.tx_dma.phys + offset;
+            descriptors[slot].len = static_cast<u32>(sizeof(contract::NetHeader)) + len;
+            descriptors[slot].flags = 0;
+            descriptors[slot].next = 0;
+            state.tx_posted_mask |= (1u << slot);
+            VirtioQueuePublish(&state.layout, &state.txq, static_cast<u16>(slot));
+            sent = true;
+        }
+        else if (!broken)
+        {
+            // A vanished device completes nothing either.
+            gone = VirtioPciDeviceGone(&state.layout);
         }
     }
-    if (!completed)
+    if (broken || gone)
     {
         MarkDeviceFaulted(state);
         (void)driver_lifetime::DriverOperationGateClose(&state.operations);
     }
     sync::SpinLockRelease(state.tx_lock, flags);
+    if (broken || gone)
+    {
+        driver_lifetime::NetRegistryMarkOffline(state.iface_index);
+        KLOG_WARN("drivers/virtio/net",
+                  gone ? "device vanished; marked offline" : "forged TX completion; device held for explicit quiesce");
+    }
     ReleaseOperation(state);
-
-    if (!completed)
-        KLOG_WARN("drivers/virtio/net", "TX failed; device held for explicit quiesce");
-    return completed;
+    return sent;
 }
 
 bool StackTransmit(void* context, u32 iface_index, const void* frame, u64 len)
@@ -671,7 +685,9 @@ u32 DrainRx(NetState& state, u32 budget)
     {
         MarkDeviceFaulted(state);
         (void)driver_lifetime::DriverOperationGateClose(&state.operations);
+        driver_lifetime::NetRegistryMarkOffline(state.iface_index);
         ReleaseOperation(state);
+        KLOG_WARN("drivers/virtio/net", "device vanished; marked offline");
         return 0;
     }
     for (u32 checked = 0; checked < budget; ++checked)
@@ -1059,7 +1075,7 @@ bool VirtioNetRestart(pci::DeviceAddress expected_address, u32 iface_index, Virt
     g_net.dma_armed = true;
     if (!VirtioQueueSetup(&g_net.layout, &g_net.rxq, 0, contract::kRxSlots) || g_net.rxq.queue_size == 0 ||
         g_net.rxq.queue_size > contract::kRxSlots ||
-        !VirtioQueueSetup(&g_net.layout, &g_net.txq, 1, kVirtqDefaultSize) || g_net.txq.queue_size < 2 ||
+        !VirtioQueueSetup(&g_net.layout, &g_net.txq, 1, contract::kTxSlots) || g_net.txq.queue_size == 0 ||
         !AllocatePacketBuffers(g_net))
     {
         KLOG_WARN("drivers/virtio/net", "queue or packet-buffer allocation failed");
@@ -1286,7 +1302,9 @@ void VirtioNetSuspendResume()
         VirtioNegotiate(&g_net.layout, g_net.negotiated_features) && VirtioQueueReprogram(&g_net.layout, &g_net.rxq) &&
         VirtioQueueReprogram(&g_net.layout, &g_net.txq))
     {
+        // The reset in VirtioNetSuspendPrepare took every buffer back.
         g_net.rx_posted_mask = 0u;
+        g_net.tx_posted_mask = 0u;
         g_net.dma_published = true;
         // The reset dropped the RX queue's MSI-X route; restore it before
         // DRIVER_OK (the device latches it then). A refused route leaves RX on

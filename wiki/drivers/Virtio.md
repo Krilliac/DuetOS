@@ -237,7 +237,12 @@ still miss a runtime resize — revisit if a hot-resize workload appears.
 - **Queues**: `receiveq` + `transmitq` (multi-queue support negotiated
   but only the queue 0/1 pair driven in v0).
 - **Descriptor chains**:
-  - TX: 2 descriptors per packet — 12-byte virtio-net header + frame body.
+  - TX: 1 descriptor per frame, in a 2 KiB slot that holds the 12-byte
+    virtio-net header and the frame. 32 slots. `SendFrame` takes finished
+    slots back, queues the frame and returns; it never waits for the host. A
+    host that is slow to finish only fills the ring: then the frame is refused
+    and the link stays up. A completion for a slot that is not in flight
+    faults the device; a vanished device is marked offline.
   - RX: 1 descriptor per slot, 2 KiB buffer (12-byte virtio-net header +
     up to 2036 bytes of Ethernet frame). 32 slots pre-posted at probe.
   - The header is 12 bytes because `VIRTIO_F_VERSION_1` is always

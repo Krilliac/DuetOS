@@ -57,12 +57,6 @@ namespace duetos::mm
 
 namespace duetos::drivers::virtio
 {
-bool VirtioDmaAllocPage(const VirtioPciLayout*, u64* phys_out, void** virt_out)
-{
-    *virt_out = DmaPages(4096);
-    *phys_out = reinterpret_cast<u64>(*virt_out);
-    return true;
-}
 bool VirtioPciDeviceGone(const VirtioPciLayout* layout)
 {
     return *reinterpret_cast<volatile u8*>(layout->common_cfg + 0x14u) == 0xFFu;
@@ -91,6 +85,7 @@ namespace contract = ::duetos::drivers::virtio::virtio_net_contract;
 #include "nvp_post_rx.inc"
 #include "nvp_release_operation.inc"
 #include "nvp_device_faulted.inc"
+#include "nvp_reclaim_tx.inc"
 #include "nvp_send_frame.inc"
 #include "nvp_drain_rx.inc"
 // clang-format on
@@ -148,6 +143,7 @@ void ResetState(NetState& state)
     state.dma_published = true;
     state.device_faulted = false;
     state.rx_posted_mask = 0;
+    state.tx_posted_mask = 0;
     state.layout = {};
     state.layout.present = true;
     state.layout.common_cfg = g_common_cfg;

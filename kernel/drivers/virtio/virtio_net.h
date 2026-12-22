@@ -11,6 +11,10 @@ namespace virtio_net_contract
 
 inline constexpr u32 kRxSlots = 32;
 inline constexpr u32 kRxBufferBytes = 2048;
+// One descriptor and one buffer per sent frame, the header in front of it. The
+// device may offer a shorter ring; only its first entries are used then.
+inline constexpr u32 kTxSlots = kVirtqDefaultSize;
+inline constexpr u32 kTxBufferBytes = 2048;
 inline constexpr u32 kMinimumFrameBytes = 14;
 // Preserve the existing public virtio-net 1518-byte upper bound. The shared
 // stack independently applies its standard non-FCS Ethernet RX clamp.
@@ -31,6 +35,8 @@ struct NetHeader
 // part of every header, sent or received, whether or not MRG_RXBUF was
 // negotiated (it is not). Only the legacy interface has the ten-byte form.
 static_assert(sizeof(NetHeader) == 12, "virtio-net header must match the VERSION_1 wire layout");
+
+static_assert(sizeof(NetHeader) + kMaximumFrameBytes <= kTxBufferBytes);
 
 enum class RxDisposition : u8
 {

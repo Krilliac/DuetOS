@@ -172,7 +172,7 @@ class VirtioNetRestartContract(unittest.TestCase):
         self.assertIn("AbortBringUp", restart)
         complete = function_body(SOURCE, "CompleteStart")
         ordered(complete, "LifecyclePhase::Starting", "DriverOperationGateIsOpen", "LifecyclePhase::Running")
-        self.assertIn("g_net.txq.queue_size < 2", restart)
+        self.assertIn("g_net.txq.queue_size == 0", restart)
         self.assertIn("descriptor < g_net.rxq.queue_size", restart)
         self.assertNotIn("kNetFeatureMq", SOURCE)
 
@@ -197,12 +197,16 @@ class VirtioNetRestartContract(unittest.TestCase):
             send,
             "DriverOperationGateTryAcquire",
             "SpinLockAcquire(state.tx_lock)",
-            "state.tx_buffer_virt",
+            "ReclaimTxLocked(state)",
+            "state.tx_dma.virt",
             "VirtioQueuePublish",
-            "VirtioQueueTryPop",
             "SpinLockRelease(state.tx_lock",
             "ReleaseOperation",
         )
+        # Finished slots are taken back before the next send. Nothing waits
+        # for the device: a slow host must not hold the CPU or close the link.
+        self.assertNotIn("VirtioQueueTryPop", send)
+        self.assertNotIn("pause", send)
         self.assertIn("MarkDeviceFaulted", send)
         self.assertIn("DriverOperationGateClose", send)
         self.assertNotIn("VirtioNetTxTrampoline", SOURCE)
@@ -272,8 +276,7 @@ class VirtioNetRestartContract(unittest.TestCase):
         self.assertIn("!state.dma_published", free)
         self.assertIn("VirtioQueueTeardown(&state.txq)", free)
         self.assertIn("VirtioQueueTeardown(&state.rxq)", free)
-        self.assertIn("state.header_phys", free)
-        self.assertIn("state.tx_buffer_phys", free)
+        self.assertIn("mm::FreeDmaCoherent(state.tx_dma)", free)
         self.assertIn("mm::FreeDmaCoherent(state.rx_dma)", free)
 
     def test_net_shutdown_attempts_every_restart_safe_backend(self) -> None:
