@@ -227,7 +227,7 @@ bool AheadEnough()
     audio::AudioProducerCursorInfo info{};
     if (UsbOutput() || !audio::GetProducerCursorInfo(g_producer, &info) || !info.anchored)
     {
-        return false; // the USB ring is short and refuses what does not fit
+        return false; // the USB ring is shorter than kAheadFrames and refuses what does not fit
     }
     const u32 play = audio::LpibBytesToFrame(audio::StreamPos());
     const u32 ahead = (info.write_frame + audio::kBufferFrames - play) % audio::kBufferFrames;
@@ -306,10 +306,15 @@ void CloseOutput()
     }
 }
 
-/// The hardware loops over the ring for ever, so the end of a line has to be
+/// HD Audio loops over its ring for ever, so the end of a line has to be
 /// followed by a full ring of silence or it would be heard again and again.
+/// A USB device gets silence by itself once its ring is empty.
 bool WriteSilentRing()
 {
+    if (UsbOutput())
+    {
+        return true;
+    }
     static constexpr i16 kSilence[kChunkOut * audio::kChannels] = {};
     for (u32 done = 0u; done < audio::kBufferFrames + kAheadFrames; done += kChunkOut)
     {
@@ -352,6 +357,9 @@ bool WriteSilentRing()
                 // caption shows it). Drop it instead of reading it out late.
                 KLOG_ONCE_WARN("a11y/speech", "no audio output for the narrator; captions only");
                 SpeechStop();
+                // The fade of the cut line; it would wait for the device again.
+                static_assert(kSpeechCutFrames <= kChunk);
+                (void)SpeechPull(&g_player, mono, kChunk);
                 CloseOutput();
                 ring_dirty = false;
             }

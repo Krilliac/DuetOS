@@ -44,10 +44,10 @@ int g_locks_held = 0;
 sched::TaskEntry g_worker = nullptr;
 u32 g_warnings = 0u;
 
-Pcm g_heard;                           // what the device has played
-std::vector<u32> g_batches{1u};        // batches taken per tick, repeated
-u32 g_ticks = 0u;                      // ticks since StartDevice
-std::function<void(u32)> g_on_tick{};  // what else happens in that tick
+Pcm g_heard;                          // what the device has played
+std::vector<u32> g_batches{1u};       // batches taken per tick, repeated
+u32 g_ticks = 0u;                     // ticks since StartDevice
+std::function<void(u32)> g_on_tick{}; // what else happens in that tick
 
 /// Let `ticks` timer ticks pass.
 void PassTicks(u64 ticks)
@@ -168,17 +168,17 @@ namespace
 // UAC1 speaker: AC header + IT (USB streaming) + OT (speaker); AS alt 1 = PCM,
 // 2 ch, 16-bit, 48 kHz, isoch OUT 0x01, MPS 192.
 constexpr u8 kUac1Speaker[] = {
-    9,    2,    100,  0,    2,    1,    0,    0x80, 50,               // configuration (100 B)
-    9,    4,    0,    0,    0,    1,    1,    0,    0,                // AC interface
-    9,    0x24, 0x01, 0x00, 0x01, 30,   0,    1,    1,                // AC header, AS iface 1
-    12,   0x24, 0x02, 1,    0x01, 0x01, 0,    2,    0x03, 0,    0, 0, // IT USB streaming
-    9,    0x24, 0x03, 2,    0x01, 0x03, 0,    1,    0,                // OT speaker
-    9,    4,    1,    0,    0,    1,    2,    0,    0,                // AS alt 0 (zero bandwidth)
-    9,    4,    1,    1,    1,    1,    2,    0,    0,                // AS alt 1
-    7,    0x24, 0x01, 1,    1,    0x01, 0x00,                         // AS general, PCM
-    11,   0x24, 0x02, 1,    2,    2,    16,   1,    0x80, 0xBB, 0,    // format type I: 48000 Hz
-    9,    5,    0x01, 0x09, 0xC0, 0x00, 1,    0,    0,                // isoch OUT EP 0x01, MPS 192
-    7,    0x25, 0x01, 0x00, 0,    0,    0,                            // CS endpoint
+    9,  2,    100,  0,    2,    1,    0,    0x80, 50,               // configuration (100 B)
+    9,  4,    0,    0,    0,    1,    1,    0,    0,                // AC interface
+    9,  0x24, 0x01, 0x00, 0x01, 30,   0,    1,    1,                // AC header, AS iface 1
+    12, 0x24, 0x02, 1,    0x01, 0x01, 0,    2,    0x03, 0,    0, 0, // IT USB streaming
+    9,  0x24, 0x03, 2,    0x01, 0x03, 0,    1,    0,                // OT speaker
+    9,  4,    1,    0,    0,    1,    2,    0,    0,                // AS alt 0 (zero bandwidth)
+    9,  4,    1,    1,    1,    1,    2,    0,    0,                // AS alt 1
+    7,  0x24, 0x01, 1,    1,    0x01, 0x00,                         // AS general, PCM
+    11, 0x24, 0x02, 1,    2,    2,    16,   1,    0x80, 0xBB, 0,    // format type I: 48000 Hz
+    9,  5,    0x01, 0x09, 0xC0, 0x00, 1,    0,    0,                // isoch OUT EP 0x01, MPS 192
+    7,  0x25, 0x01, 0x00, 0,    0,    0,                            // CS endpoint
 };
 static_assert(sizeof(kUac1Speaker) == 100u);
 
@@ -269,7 +269,9 @@ void TestWholeLineIsHeard()
 // A new line replaces the old one after at most what the ring held.
 void TestNewLineCutsIn()
 {
-    const Pcm next = Reference("Files, window");
+    // Without its first sample, which is blended with the end of the old line.
+    Pcm next = Reference("Files, window");
+    next.erase(next.begin(), next.begin() + 6);
     StartDevice({1u});
     g_on_tick = [](u32 tick)
     {
@@ -298,7 +300,7 @@ void TestStuckDevice()
     const u32 warnings = g_warnings;
     RunWorker();
     EXPECT_EQ(g_warnings, warnings + 1u);
-    EXPECT_TRUE(g_ticks > 10u && g_ticks < 100u);
+    EXPECT_TRUE(g_ticks > 10u && g_ticks < 60u); // once half a second, not again for the fade
     EXPECT_TRUE(g_heard.empty());
     audio::AudioOwnerMixerEntry left{};
     EXPECT_EQ(audio::AudioListOwnerMixers(&left, 1u), 0u); // the mixer slot is given back

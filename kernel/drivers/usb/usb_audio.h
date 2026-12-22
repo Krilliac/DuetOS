@@ -464,6 +464,11 @@ bool UsbAudioIsochStats(u8 slot_id, u64* out_packets_filled, u64* out_underrun_f
 UsbAudioDevice* UsbAudioPrimaryDevice();
 
 /// Convenience wrappers operating on the primary USB Audio output device.
+/// Unlike the per-device calls above, these two take only the frames that fit
+/// into the ring and return how many that were; the caller tries the rest again
+/// once the device has played some.
+/// GAP: producers are not mixed here, their chunks are played one after the
+/// other -- revisit when the ring gets per-producer cursors like HD Audio.
 u32 UsbAudioPrimaryPushPcmS16Stereo(const i16* samples, u32 frame_count);
 u32 UsbAudioPrimaryPushPcmS16StereoScaled(const i16* samples, u32 frame_count, u8 volume_pct, bool muted);
 void UsbAudioPrimarySetVolume(u8 volume_pct);

@@ -632,11 +632,14 @@ bool GetProducerCursorInfo(duetos::u32 producer_id, AudioProducerCursorInfo* out
 /// per-producer write cursor (anchored `kDefaultLeadFrames` ahead of HDA LPIB,
 /// with automatic underrun catch-up, stale-horizon clearing, wrap-around,
 /// master gain, and saturating-add composition across concurrent producers).
+/// Returns the frames taken; fewer than asked when the ring is full, on a USB
+/// device too. The caller sleeps and writes the rest later.
 duetos::u32 WritePcmProducer(duetos::u32 producer_id, const duetos::i16* samples, duetos::u32 frame_count);
 
 /// Mix `frame_count` frames of S16LE-stereo PCM on behalf of `owner_pid`,
 /// reusing that process's producer cursor slot (or acquiring / LRU-evicting
-/// one when the table is full). Used by `SYS_AUDIO_WRITE`.
+/// one when the table is full). Used by `SYS_AUDIO_WRITE`. Returns the frames
+/// taken, like `WritePcmProducer`.
 duetos::u32 WritePcmForOwner(duetos::u64 owner_pid, const duetos::i16* samples, duetos::u32 frame_count);
 
 /// Release every per-process audio resource owned by `owner_pid`: its mixer
