@@ -50,10 +50,27 @@ EXEC_META := $(LOADER)/exec_meta_rust
 
 # rustc is only needed for fuzz_pe (the PE validator delegates its
 # prefix/image gate to the no_std duetos_exec_meta Rust crate).
-RUSTC    := rustc
+#
+# RUST_FUZZ_FLAGS go on every rustc call. Without the sancov pass libFuzzer
+# sees no edge of a Rust crate, so a harness whose parser is Rust (usbclass,
+# usbhid, tls, vt, hci, DNS/DHCP, exFAT, ...) mutates blind: usbhid stood at
+# 9 edges for 92 million executions. These are the flags cargo-fuzz uses.
+# overflow-checks matches the shipped kernel (workspace profiles in
+# /Cargo.toml set overflow-checks = true, panic = "abort"): an overflow there
+# halts the machine, so it has to abort here as well.
+RUST_FUZZ_FLAGS := -C overflow-checks=on -C codegen-units=1 -C passes=sancov-module \
+	-C llvm-args=-sanitizer-coverage-level=4 \
+	-C llvm-args=-sanitizer-coverage-inline-8bit-counters \
+	-C llvm-args=-sanitizer-coverage-pc-table \
+	-C llvm-args=-sanitizer-coverage-trace-compares
+RUSTC    := rustc $(RUST_FUZZ_FLAGS)
 RUST_EDITION := 2021
 
 BIN := build
+
+# On top of RUST_FUZZ_FLAGS: slice and pointer precondition checks, and ASan on
+# raw-pointer reads behind the C ABI (-Z: the nightly in rust-toolchain.toml).
+RUSTC += -C debug-assertions=on -Z sanitizer=address
 FS       := $(KERNEL)/fs
 UTIL     := $(KERNEL)/util
 
@@ -76,6 +93,7 @@ HARNESSES := $(BIN)/fuzz_iwl_fw $(BIN)/fuzz_rtl_fw $(BIN)/fuzz_bcm_fw $(BIN)/fuz
              $(BIN)/fuzz_exfat $(BIN)/fuzz_ntfs $(BIN)/fuzz_ext4 $(BIN)/fuzz_net \
              $(BIN)/fuzz_deflate $(BIN)/fuzz_gzip $(BIN)/fuzz_zip \
              $(BIN)/fuzz_bmp $(BIN)/fuzz_tga $(BIN)/fuzz_jpeg $(BIN)/fuzz_png \
+             $(BIN)/fuzz_webimg $(BIN)/fuzz_fwtables $(BIN)/fuzz_aml_eval \
              $(BIN)/fuzz_asn1 $(BIN)/fuzz_x509 $(BIN)/fuzz_fw_pkg \
              $(BIN)/fuzz_pe_exports $(BIN)/fuzz_vt $(BIN)/fuzz_disasm \
              $(BIN)/fuzz_edid $(BIN)/fuzz_cea861 \
@@ -187,17 +205,17 @@ $(BIN)/fuzz_elf: fuzz_elf.cpp $(LOADER)/elf_loader.cpp \
 # GPT partition-table parser. Serves the fuzz input as a read-only
 # disk via host_shim/drivers/storage/block.h; links the real
 # CRC32 the parser validates headers + entry array against.
-$(BIN)/fuzz_gpt: fuzz_gpt.cpp $(FS)/gpt.cpp $(UTIL)/crc32.cpp | $(BIN)
-	$(CXX) $(CXXFLAGS) $^ -o $@
+# fuzz_gpt.cpp #includes gpt.cpp to empty its disk registry between inputs.
+$(BIN)/fuzz_gpt: fuzz_gpt.cpp $(FS)/gpt.cpp $(UTIL)/crc32.cpp host_shim/fuzz_fixup.h | $(BIN)
+	$(CXX) $(CXXFLAGS) $(filter-out %gpt.cpp %.h,$^) fuzz_gpt.cpp -o $@
 
-# FAT32 volume parser. Same read-only-disk shim as fuzz_gpt; the
-# probe spans fat32.cpp plus the lookup/dir/read companion TUs, and
-# fat32_reserved.cpp (ownership marker + reserved-path registry the
-# mount and selection paths call; freestanding, so the real TU).
+# FAT32 volume: probe / foreign mount, directory and file reads, and the
+# write side on a private copy of the image (host_shim/fuzz_disk.h).
 $(BIN)/fuzz_fat32: fuzz_fat32.cpp $(FS)/fat32.cpp $(FS)/fat32_lookup.cpp \
 		$(FS)/fat32_dir.cpp $(FS)/fat32_read.cpp $(FS)/fat32_reserved.cpp \
-		host_shim/fs_stubs.cpp host_shim/fat32_track_stub.cpp | $(BIN)
-	$(CXX) $(CXXFLAGS) $^ -o $@
+		$(FS)/fat32_write.cpp $(FS)/fat32_create.cpp \
+		host_shim/fs_stubs.cpp host_shim/fuzz_disk.h | $(BIN)
+	$(CXX) $(CXXFLAGS) $(filter-out %.h,$^) -o $@
 
 # exFAT volume parser. Byte parsing is the no_std duetos_exfat
 # Rust crate (rlib + panic=abort staticlib wrapper, same recipe
@@ -213,8 +231,8 @@ $(BIN)/libduetos_exfat_fuzz.a: host_shim/exfat_fuzz_shim.rs \
 		--extern duetos_exfat=$(BIN)/libduetos_exfat.rlib $< -o $@
 
 $(BIN)/fuzz_exfat: fuzz_exfat.cpp $(FS)/exfat.cpp host_shim/fs_stubs.cpp \
-		$(BIN)/libduetos_exfat_fuzz.a | $(BIN)
-	$(CXX) $(CXXFLAGS) -I $(EXFAT_RUST)/include $^ -o $@
+		$(BIN)/libduetos_exfat_fuzz.a host_shim/fuzz_disk.h host_shim/fuzz_fixup.h | $(BIN)
+	$(CXX) $(CXXFLAGS) -I $(EXFAT_RUST)/include $(filter-out %.h,$^) -o $@
 
 # NTFS volume parser. Same recipe as fuzz_exfat — byte parsing is
 # the no_std duetos_ntfs Rust crate.
@@ -227,9 +245,9 @@ $(BIN)/libduetos_ntfs_fuzz.a: host_shim/ntfs_fuzz_shim.rs \
 	$(RUSTC) --edition $(RUST_EDITION) -C panic=abort --crate-type staticlib \
 		--extern duetos_ntfs=$(BIN)/libduetos_ntfs.rlib $< -o $@
 
-$(BIN)/fuzz_ntfs: fuzz_ntfs.cpp $(FS)/ntfs.cpp host_shim/fs_stubs.cpp \
-		$(BIN)/libduetos_ntfs_fuzz.a | $(BIN)
-	$(CXX) $(CXXFLAGS) -I $(NTFS_RUST)/include $^ -o $@
+$(BIN)/fuzz_ntfs: fuzz_ntfs.cpp $(FS)/ntfs.cpp $(FS)/ntfs_write.cpp host_shim/fs_stubs.cpp \
+		$(BIN)/libduetos_ntfs_fuzz.a host_shim/fuzz_disk.h | $(BIN)
+	$(CXX) $(CXXFLAGS) -I $(NTFS_RUST)/include $(filter-out %.h,$^) -o $@
 
 # ext4 volume parser (read-only Linux-interop tier). Same recipe.
 $(BIN)/libduetos_ext4.rlib: $(EXT4_RUST)/src/lib.rs | $(BIN)
@@ -242,8 +260,8 @@ $(BIN)/libduetos_ext4_fuzz.a: host_shim/ext4_fuzz_shim.rs \
 		--extern duetos_ext4=$(BIN)/libduetos_ext4.rlib $< -o $@
 
 $(BIN)/fuzz_ext4: fuzz_ext4.cpp $(FS)/ext4.cpp host_shim/fs_stubs.cpp \
-		$(BIN)/libduetos_ext4_fuzz.a | $(BIN)
-	$(CXX) $(CXXFLAGS) -I $(EXT4_RUST)/include $^ -o $@
+		$(BIN)/libduetos_ext4_fuzz.a host_shim/fuzz_disk.h | $(BIN)
+	$(CXX) $(CXXFLAGS) -I $(EXT4_RUST)/include $(filter-out %.h,$^) -o $@
 
 # Network L2/L3 ingest: NetStackInjectRx -> ARP / IPv4 / ICMP /
 # UDP / TCP byte walkers. The DHCP-option / DNS-name parsing is
@@ -301,22 +319,22 @@ $(BIN)/libduetos_img_meta_fuzz.a: host_shim/img_meta_fuzz_shim.rs \
 		--extern duetos_img_meta=$(BIN)/libduetos_img_meta.rlib $< -o $@
 
 $(BIN)/fuzz_bmp: fuzz_bmp.cpp $(UTIL)/bmp.cpp \
-		$(BIN)/libduetos_img_meta_fuzz.a | $(BIN)
+		host_shim/rust_eh_stub.cpp $(BIN)/libduetos_img_meta_fuzz.a | $(BIN)
 	$(CXX) $(CXXFLAGS) -I $(IMG_META_RUST)/include $^ -o $@
 
 $(BIN)/fuzz_tga: fuzz_tga.cpp $(UTIL)/tga.cpp \
-		$(BIN)/libduetos_img_meta_fuzz.a | $(BIN)
+		host_shim/rust_eh_stub.cpp $(BIN)/libduetos_img_meta_fuzz.a | $(BIN)
 	$(CXX) $(CXXFLAGS) -I $(IMG_META_RUST)/include $^ -o $@
 
 $(BIN)/fuzz_jpeg: fuzz_jpeg.cpp $(UTIL)/jpeg.cpp \
-		$(BIN)/libduetos_img_meta_fuzz.a | $(BIN)
+		host_shim/rust_eh_stub.cpp $(BIN)/libduetos_img_meta_fuzz.a | $(BIN)
 	$(CXX) $(CXXFLAGS) -I $(IMG_META_RUST)/include $^ -o $@
 
 # PNG pulls the real util/gzip + util/deflate + util/crc32 +
 # util/adler32 — the IDAT zlib stream is exercised for free.
 $(BIN)/fuzz_png: fuzz_png.cpp $(UTIL)/png.cpp $(UTIL)/gzip.cpp \
 		$(UTIL)/deflate.cpp $(UTIL)/adler32.cpp $(UTIL)/crc32.cpp \
-		$(BIN)/libduetos_img_meta_fuzz.a | $(BIN)
+		host_shim/rust_eh_stub.cpp $(BIN)/libduetos_img_meta_fuzz.a | $(BIN)
 	$(CXX) $(CXXFLAGS) -I $(IMG_META_RUST)/include $^ -o $@
 
 # --- crypto DER / X.509 ------------------------------------------
@@ -406,7 +424,7 @@ $(BIN)/fuzz_tls: fuzz_tls.cpp $(NET)/tls.cpp $(NET)/ec.cpp $(CRYPTO_SRCS) \
 		$(CRYPTO)/sha384.cpp \
 		$(CRYPTO)/sha1.cpp $(CRYPTO)/bigint.cpp $(CRYPTO)/rsa.cpp \
 		$(CRYPTO)/x509.cpp $(CRYPTO)/asn1.cpp \
-		$(CRYPTO)/x25519.cpp $(CRYPTO)/p256.cpp $(BIN)/libduetos_tls_fuzz.a | $(BIN)
+		$(CRYPTO)/x25519.cpp $(CRYPTO)/p256.cpp host_shim/rust_eh_stub.cpp $(BIN)/libduetos_tls_fuzz.a | $(BIN)
 	$(CXX) $(CXXFLAGS) -I $(TLS_RUST)/include $^ -o $@
 
 # --- USB descriptors (Rust-backed) -------------------------------
@@ -600,6 +618,11 @@ $(BIN)/fuzz_aml: fuzz_aml.cpp $(KERNEL)/acpi/aml.cpp \
 		$(BIN)/libduetos_aml_fuzz.a | $(BIN)
 	$(CXX) $(CXXFLAGS) -DDUETOS_FIX_JOURNAL_OFF $^ -o $@
 
+# The same tables, then every method and name run by the AML interpreter.
+$(BIN)/fuzz_aml_eval: fuzz_aml.cpp $(KERNEL)/acpi/aml.cpp $(KERNEL)/acpi/aml_eval.cpp \
+		$(BIN)/libduetos_aml_fuzz.a | $(BIN)
+	$(CXX) $(CXXFLAGS) -DDUETOS_FIX_JOURNAL_OFF -DDUETOS_FUZZ_AML_EVAL $^ -o $@
+
 # --- EC public-key (SEC1 point) parser ---------------------------
 #
 # ParsePublicKey decodes the uncompressed EC point out of an X.509
@@ -710,6 +733,31 @@ $(BIN)/fuzz_smb2: fuzz_smb2.cpp $(NET)/smb2.cpp $(NET)/smb2_auth.cpp \
 # DRSH desktop-channel wire decoders (header-only, remote-peer input).
 $(BIN)/fuzz_drsh_wire: fuzz_drsh_wire.cpp $(NET)/drsh/drsh_desktop_wire.h | $(BIN)
 	$(CXX) $(CXXFLAGS) $< -o $@
+
+# Browser image decoders (web/png, web/jpeg, favicon ICO/BMP): the bytes come
+# from any page the browser opens. Separate code from util/png and util/jpeg.
+$(BIN)/fuzz_webimg: fuzz_webimg.cpp $(KERNEL)/web/png.cpp $(KERNEL)/web/jpeg.cpp \
+		$(KERNEL)/apps/browser/favicon.cpp $(UTIL)/deflate.cpp $(UTIL)/crc32.cpp \
+		host_shim/fuzz_fixup.h | $(BIN)
+	$(CXX) $(CXXFLAGS) $(filter-out %.h,$^) -o $@
+
+# Boot-time firmware tables: ACPI DMAR + IVRS, SMBIOS, Multiboot2 boot info.
+# Each crate is an rlib; one staticlib carries all four (one panic handler).
+$(BIN)/libduetos_dmar.rlib: $(KERNEL)/drivers/iommu/dmar_rust/src/lib.rs
+$(BIN)/libduetos_ivrs.rlib: $(KERNEL)/drivers/iommu/ivrs_rust/src/lib.rs
+$(BIN)/libduetos_smbios.rlib: $(KERNEL)/arch/x86_64/smbios_rust/src/lib.rs
+$(BIN)/libduetos_multiboot2.rlib: $(KERNEL)/mm/multiboot2_rust/src/lib.rs
+FWTABLE_RLIBS := $(foreach c,dmar ivrs smbios multiboot2,$(BIN)/libduetos_$(c).rlib)
+$(FWTABLE_RLIBS): $(BIN)/lib%.rlib: | $(BIN)
+	$(RUSTC) --edition $(RUST_EDITION) -C panic=abort --crate-type rlib \
+		--crate-name $* -O $< -o $@
+
+$(BIN)/libduetos_fwtables_fuzz.a: host_shim/fwtables_fuzz_shim.rs $(FWTABLE_RLIBS) | $(BIN)
+	$(RUSTC) --edition $(RUST_EDITION) -C panic=abort --crate-type staticlib \
+		$(foreach c,dmar ivrs smbios multiboot2,--extern duetos_$(c)=$(BIN)/libduetos_$(c).rlib) $< -o $@
+
+$(BIN)/fuzz_fwtables: fuzz_fwtables.cpp $(BIN)/libduetos_fwtables_fuzz.a host_shim/fuzz_fixup.h | $(BIN)
+	$(CXX) $(CXXFLAGS) $(filter-out %.h,$^) -o $@
 
 # Each run-* keeps a persistent corpus and stops after 60 s.
 # run-pe seeds the corpus first (see seeds/gen_pe_seeds.py) so the

@@ -153,6 +153,15 @@ def build_srat() -> bytes:
     return bytes(fix_table_checksum(t))
 
 
+def build_ecdt() -> bytes:
+    # EC_CONTROL and EC_DATA generic addresses, UID, GPE bit, device path.
+    def gas(address: int) -> bytes:
+        return bytes([1, 8, 0, 1]) + struct.pack("<Q", address)
+
+    body = gas(0x66) + gas(0x62) + struct.pack("<I", 0) + bytes([0x17]) + b"\\_SB.PCI0.LPCB.EC0\0"
+    return bytes(fix_table_checksum(table_header(b"ECDT", 36 + len(body)) + body))
+
+
 def main() -> None:
     out = sys.argv[1] if len(sys.argv) > 1 else "corpus/acpi"
     os.makedirs(out, exist_ok=True)
@@ -164,6 +173,7 @@ def main() -> None:
         "mcfg.bin": build_mcfg(),
         "hpet.bin": build_hpet(),
         "srat.bin": build_srat(),
+        "ecdt.bin": build_ecdt(),
     }
     for name, data in seeds.items():
         open(os.path.join(out, name), "wb").write(data)

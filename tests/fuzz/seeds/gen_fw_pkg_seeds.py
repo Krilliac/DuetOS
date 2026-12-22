@@ -44,6 +44,12 @@ def fw_package(payload: bytes, flags: int) -> bytes:
     return bytes(pkg)
 
 
+def trailer(sig_len, pubkey_id, version=1, sig_alg=1):
+    # "FWSG" signature trailer: well-formed fields, a signature that is wrong.
+    return (b"FWSG" + struct.pack("<HHHHHH", version, 1, sig_alg, sig_len, pubkey_id, 0)
+            + bytes(range(256)) * (sig_len // 256 + 1))[:16 + sig_len]
+
+
 def main():
     out = sys.argv[1] if len(sys.argv) > 1 else "corpus/fw_pkg"
     os.makedirs(out, exist_ok=True)
@@ -51,6 +57,10 @@ def main():
         fw_package(bytes(range(16)), 0x01 | 0x02 | 0x04 | 0x20))
     open(os.path.join(out, "lab_image.bin"), "wb").write(
         fw_package(b"LAB-PAYLOAD-1234", 0x01 | 0x08 | 0x10))
+    unsigned = fw_package(b"LAB-PAYLOAD-1234", 0x01)
+    for name, tail in (("trailer_bad_sig", trailer(256, 1)), ("trailer_unknown_key", trailer(256, 0x7777)),
+                       ("trailer_short", trailer(256, 1)[:24])):
+        open(os.path.join(out, name + ".bin"), "wb").write(unsigned + tail)
     print(f"seeded {out}: {len(os.listdir(out))} files")
 
 

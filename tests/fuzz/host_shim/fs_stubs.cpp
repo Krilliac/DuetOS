@@ -1,4 +1,4 @@
-// Link stubs for the kernel symbols the FAT32 probe TUs reference
+// Link stubs for the kernel symbols the FAT32 TUs reference
 // (scheduler mutex, initcall registration, driver-domain
 // registration, debug channel, FAT-attr serial pretty-printer)
 // but that the host fuzz harness does not need to be real: the
@@ -33,6 +33,9 @@ bool DbgIsEnabled(DbgChannel)
     return false;
 }
 void DbgEmitS(DbgChannel, const char*, const char*, const char*, const char*) {}
+void DbgEmitV(DbgChannel, const char*, const char*, u64) {}
+void DbgEmit2V(DbgChannel, const char*, const char*, const char*, u64, const char*, u64) {}
+void DbgEmit3V(DbgChannel, const char*, const char*, const char*, u64, const char*, u64, const char*, u64) {}
 void InitcallAutoRegister(Phase, const char*, InitcallFn) {}
 void SerialWriteFatAttr(u64) {}
 void SerialWriteInodeMode(u64) {}

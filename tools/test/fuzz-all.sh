@@ -76,7 +76,7 @@ maxlen_for() {
         fuzz_ext4)  echo 1048576 ;;
         fuzz_pe)    echo 131072  ;;
         fuzz_gpt|fuzz_fat32|fuzz_exfat|fuzz_ntfs) echo 262144 ;;
-        fuzz_aml)   echo 262144  ;;
+        fuzz_aml|fuzz_aml_eval) echo 262144 ;;
         fuzz_net)   echo 2048    ;;
         fuzz_acpi|fuzz_nfs) echo 65536 ;;
         fuzz_ipp|fuzz_rdp)  echo 8192  ;;
@@ -87,6 +87,7 @@ maxlen_for() {
         fuzz_pe_exports)    echo 131072 ;;
         fuzz_iwl_fw|fuzz_rtl_fw|fuzz_bcm_fw) echo 262144 ;;
         fuzz_vmm|fuzz_sdhci|fuzz_usb4) echo 8192 ;;
+        fuzz_webimg)        echo 16384 ;;
         *)          echo 4096    ;;
     esac
 }
