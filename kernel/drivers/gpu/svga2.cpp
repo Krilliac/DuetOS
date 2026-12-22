@@ -303,13 +303,36 @@ void SettleAfterModeSet()
     g_svga.owe_full = true;
 }
 
+// A present dropped because the domain was busy. Written without the domain,
+// so both live outside g_svga and are accessed atomically. The compositor has
+// counted that damage as shown: the next holder sends the whole screen.
+constinit bool g_present_lost = false;
+constinit bool g_present_busy_logged = false;
+
+// Turn a lost present into an owed full update. The caller holds the domain.
+bool TakeLostPresent()
+{
+    if (!__atomic_exchange_n(&g_present_lost, false, __ATOMIC_ACQ_REL))
+        return false;
+    __atomic_store_n(&g_present_busy_logged, false, __ATOMIC_RELEASE);
+    g_svga.owe_full = true;
+    return true;
+}
+
 // Present hook: runs once per damage rectangle under CompositorLock.
 void PresentHook(const ::duetos::drivers::video::DamageRect& damage)
 {
     if (!damage.valid)
         return;
     GpuDomainScope domain;
-    if (!domain.Held() || !Svga2Ready())
+    if (!domain.Held())
+    {
+        __atomic_store_n(&g_present_lost, true, __ATOMIC_RELEASE);
+        if (!GpuDomainInPanic() && !__atomic_exchange_n(&g_present_busy_logged, true, __ATOMIC_ACQ_REL))
+            KLOG_WARN("drivers/gpu/svga2", "present dropped: GPU domain busy past budget; full redraw queued");
+        return;
+    }
+    if (!Svga2Ready())
         return;
     if (!g_svga.enabled)
     {
@@ -319,6 +342,7 @@ void PresentHook(const ::duetos::drivers::video::DamageRect& damage)
     if (damage.x >= g_svga.width || damage.y >= g_svga.height || damage.w == 0 || damage.h == 0)
         return;
     SettleAfterModeSet();
+    (void)TakeLostPresent();
     const u32 room_w = g_svga.width - damage.x;
     const u32 room_h = g_svga.height - damage.y;
     (void)QueueUpdate(damage.x, damage.y, damage.w < room_w ? damage.w : room_w, damage.h < room_h ? damage.h : room_h);
@@ -708,6 +732,9 @@ bool Svga2Poll()
         if (!g_svga.unsettled || !g_svga.probe_queued)
             (void)QueueUpdate(0, 0, g_svga.width, g_svga.height);
     }
+    // An idle desktop presents nothing more, so the tick repairs a lost frame.
+    if (TakeLostPresent())
+        (void)QueueUpdate(0, 0, g_svga.width, g_svga.height);
     if (!g_svga.repaint)
         return false;
     // The VGA half owned the memory while the screen was dark. A compose
