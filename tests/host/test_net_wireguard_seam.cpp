@@ -669,6 +669,36 @@ void TestUdpFromPort()
 
 } // namespace
 
+// No credited entropy: an ephemeral key would come from clock readings.
+void TestUnseededPoolSendsNoHandshake()
+{
+    Setup(false);
+    u8 init[kWgMsgInitiationBytes];
+    g_seeded = false;
+    EXPECT_TRUE(CreateInitiation(kA, 0, 1000, init) != WgStatus::Ok);
+    u8 pkt[64];
+    const u32 n = BuildIpv4(pkt, {{10, 9, 0, 1}}, {{10, 9, 0, 2}}, 17, 8);
+    EXPECT_TRUE(SendInner(kA, pkt, n, 1000, kSink) != WgStatus::Ok);
+    EXPECT_EQ(g_q_count, 0u);
+    g_seeded = true;
+
+    // The responder side, with an initiation that arrived earlier.
+    EXPECT_TRUE(SendInner(kA, pkt, n, 1000, kSink) == WgStatus::NoSession);
+    EXPECT_EQ(g_q_count, 1u);
+    g_seeded = false;
+    EXPECT_TRUE(Pump(1100) != WgStatus::Ok);
+    EXPECT_EQ(g_q_count, 0u);
+    EXPECT_FALSE(AnyPeerActiveSession());
+    g_seeded = true;
+
+    // An explicit key (tests, known answers) does not need the pool.
+    u8 eph[kWgKeyBytes];
+    std::memset(eph, 0x42, sizeof(eph));
+    g_seeded = false;
+    EXPECT_TRUE(CreateInitiation(kA, 0, 9000, init, eph) == WgStatus::Ok);
+    g_seeded = true;
+}
+
 int main()
 {
     TestHandshakeAndData();
@@ -686,6 +716,7 @@ int main()
     TestInnerSourceOutsideAllowedIps();
     TestInnerLengthValidation();
     TestInterfaceGeneration();
+    TestUnseededPoolSendsNoHandshake();
     TestNoActiveSessionAfterSelfTest();
     return duetos_host_test::finish_main("test_net_wireguard_seam");
 }

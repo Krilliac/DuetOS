@@ -131,6 +131,10 @@ u64 RandomU64()
     s = s * 6364136223846793005ull + 1442695040888963407ull;
     return s;
 }
+bool RandomIsSeeded()
+{
+    return true;
+}
 
 // firewall.cpp's FwInit seeds operator exceptions from the
 // `fw-allow=` boot cmdline. There is no Multiboot info page under the
