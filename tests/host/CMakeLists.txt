@@ -11711,5 +11711,6 @@ target_sources(
 host_kernel_function(linux_fat32_create_open subsystems/linux/syscall_file.cpp "void FillStatRaw" lfco_fill_stat_raw)
 host_kernel_function(linux_fat32_create_open subsystems/linux/syscall_file.cpp "void FillStatFromEntry" lfco_fill_stat_entry)
 host_kernel_function(linux_fat32_create_open subsystems/linux/syscall_file.cpp "i64 StatFat32Path" lfco_stat_path)
+host_kernel_function(linux_fat32_create_open subsystems/linux/syscall_file.cpp "static bool FillStatFromSnapshotUntimed" lfco_fstat)
 host_kernel_function(linux_fat32_create_open subsystems/linux/syscall_file.cpp "i64 OpenOnFat32VolumeOnce" lfco_open_once)
 host_kernel_function(linux_fat32_create_open subsystems/linux/syscall_file.cpp "i64 OpenOnFat32Volume" lfco_open)

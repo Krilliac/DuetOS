@@ -13,16 +13,20 @@
 #include "host_test_helper.h"
 
 #include "drivers/storage/block.h"
+#include "fs/duetfs.h"
 #include "fs/fat32.h"
 #include "fs/fat32_internal.h"
 #include "fs/file_times.h"
 #include "fs/fs_watch.h"
 #include "fs/page_cache_identity.h"
+#include "fs/tmpfs.h"
 #include "fs/vfs.h"
 #include "log/klog.h"
 #include "mm/kheap.h"
 #include "proc/process.h"
 #include "security/canary.h"
+#include "subsystems/linux/cgroup_linux.h"
+#include "subsystems/linux/devpts_linux.h"
 #include "subsystems/linux/fs_modify_notify.h"
 #include "subsystems/linux/linux_file_id.h"
 #include "subsystems/linux/syscall_internal.h"
@@ -202,7 +206,47 @@ void FsWatchPublishOnVolume(FsWatchVolume volume, const char* path, u32 mask)
     fat32::DirEntry e{};
     EXPECT_TRUE(fat32::Fat32LookupPath(fat32::Fat32Volume(volume.handle), path, &e));
 }
+
+// Backends the real fstat switch names and this test never opens.
+bool RamVolStatNode(u64, u64*, bool*, bool*, u32*)
+{
+    return false;
+}
+namespace duetfs
+{
+u64 DuetFsNodeGeneration(u32, u32)
+{
+    return 0;
+}
+u32 DuetFsNodeModeOr(u32, u32, u32 fallback, u32)
+{
+    return fallback;
+}
+} // namespace duetfs
 } // namespace duetos::fs
+
+namespace duetos::subsystems::linux
+{
+drivers::tty::DevPtsHandle LinuxDevPtsDecodeHandle(const core::Process::LinuxFd&)
+{
+    return {};
+}
+i64 LinuxDevPtsFstatRaw(u8, drivers::tty::DevPtsHandle, u8*)
+{
+    return -1;
+}
+i64 LinuxCgroupFstatToBuf(const core::Process::LinuxFd&, u8*)
+{
+    return -1;
+}
+namespace internal
+{
+u64 MemfdSize(u32)
+{
+    return 0;
+}
+} // namespace internal
+} // namespace duetos::subsystems::linux
 
 namespace duetos::subsystems::linux::internal
 {
@@ -255,6 +299,16 @@ void LinuxStatPutTimes(u8*, const fs::file_times::FileTimes&) {}
 #include "lfco_fill_stat_raw.inc"
 #include "lfco_fill_stat_entry.inc"
 #include "lfco_stat_path.inc"
+constexpr u8 kDevTty = 5;
+u64 DevRdev(u8)
+{
+    return 0;
+}
+bool LinuxDirFdStat(core::Process*, const char*, u8*)
+{
+    return false;
+}
+#include "lfco_fstat.inc"
 #include "lfco_open_once.inc"
 #include "lfco_open.inc"
 } // namespace
@@ -379,6 +433,104 @@ void TestInodeNumbers()
     EXPECT_EQ(InodeOf("INO1.TXT"), one);
 }
 
+struct FileNumber
+{
+    u64 dev;
+    u64 ino;
+    bool operator==(const FileNumber&) const = default;
+};
+
+FileNumber NumberIn(const u8* st)
+{
+    FileNumber n{};
+    std::memcpy(&n.dev, st, sizeof(n.dev));
+    std::memcpy(&n.ino, st + 8, sizeof(n.ino));
+    EXPECT_TRUE(n.ino != 0);
+    return n;
+}
+
+FileNumber NumberOf(const char* path)
+{
+    u8 st[144] = {};
+    EXPECT_EQ(StatFat32Path(static_cast<u8>(g_vol), path, st), 0);
+    return NumberIn(st);
+}
+
+FileNumber NumberOf(const core::Process::LinuxFd& fd)
+{
+    u8 st[144] = {};
+    EXPECT_TRUE(FillStatFromSnapshotUntimed(&g_proc, fd, st));
+    return NumberIn(st);
+}
+
+// The open descriptions the FAT32 driver asks about: what keeps a renamed or
+// unlinked file reachable.
+std::vector<core::Process::LinuxFd> g_held;
+bool HeldByTest(u64 slot_pos, u64 slot_gen)
+{
+    for (const core::Process::LinuxFd& fd : g_held)
+    {
+        if (fd.vfs_object == slot_pos && fd.vfs_generation == slot_gen)
+            return true;
+    }
+    return false;
+}
+
+core::Process::LinuxFd OpenHeld(const char* leaf, u64 flags)
+{
+    EXPECT_TRUE(Open(leaf, flags) >= 3);
+    g_held.push_back(g_bound);
+    return g_bound;
+}
+
+// A freed directory slot is handed out again at once, so the slot alone names
+// two files: `tail -F` and Python's WatchedFileHandler compare fstat(fd) with
+// stat(path) after a rotation and would keep using the old file.
+void TestInodeFollowsTheOpenFile()
+{
+    constexpr u64 kNew = kO_CREAT | kO_EXCL | kO_RDWR;
+    EXPECT_TRUE(fs::fat32::Fat32RegisterIdentityProbe(&HeldByTest));
+
+    // Rotation: rename, then a new file under the old name.
+    const core::Process::LinuxFd log = OpenHeld("A.LOG", kNew);
+    EXPECT_TRUE(NumberOf(log) == NumberOf("A.LOG"));
+    EXPECT_TRUE(fs::fat32::Fat32RenameAtPath(V(), "A.LOG", "A.OLD"));
+    EXPECT_TRUE(NumberOf(log) == NumberOf("A.OLD"));
+    const core::Process::LinuxFd next = OpenHeld("A.LOG", kNew);
+    EXPECT_FALSE(NumberOf(log) == NumberOf("A.LOG"));
+    EXPECT_TRUE(NumberOf(next) == NumberOf("A.LOG"));
+
+    // A second rename, and a descriptor opened between the two.
+    const core::Process::LinuxFd old = OpenHeld("A.OLD", kO_RDWR);
+    EXPECT_TRUE(fs::fat32::Fat32RenameAtPath(V(), "A.OLD", "A.OLDER"));
+    EXPECT_TRUE(NumberOf(log) == NumberOf("A.OLDER"));
+    EXPECT_TRUE(NumberOf(old) == NumberOf("A.OLDER"));
+
+    // Unlinked: both keep the number it had; nobody else gets it.
+    const FileNumber before = NumberOf("A.OLDER");
+    EXPECT_TRUE(fs::fat32::Fat32DeleteAtPath(V(), "A.OLDER"));
+    EXPECT_TRUE(NumberOf(log) == before);
+    EXPECT_TRUE(NumberOf(old) == before);
+    EXPECT_EQ(fs::fat32::Fat32CreateAtPath(V(), "A.OLDER", "", 0), 0);
+    EXPECT_FALSE(NumberOf(log) == NumberOf("A.OLDER"));
+
+    // Unlink, then a new file under the same name.
+    const core::Process::LinuxFd gone = OpenHeld("B.LOG", kNew);
+    EXPECT_TRUE(fs::fat32::Fat32DeleteAtPath(V(), "B.LOG"));
+    EXPECT_EQ(fs::fat32::Fat32CreateAtPath(V(), "B.LOG", "", 0), 0);
+    EXPECT_FALSE(NumberOf(gone) == NumberOf("B.LOG"));
+
+    // Replaced by a rename over it (how editors save).
+    const core::Process::LinuxFd replaced = OpenHeld("C.TXT", kNew);
+    const core::Process::LinuxFd saved = OpenHeld("C.TMP", kNew);
+    EXPECT_TRUE(fs::fat32::Fat32RenameAtPathOverwrite(V(), "C.TMP", "C.TXT"));
+    EXPECT_FALSE(NumberOf(replaced) == NumberOf("C.TXT"));
+    EXPECT_TRUE(NumberOf(saved) == NumberOf("C.TXT"));
+
+    g_held.clear();
+    fs::fat32::Fat32ReapUnreferenced(V());
+}
+
 // A directory that cannot grow on a full volume is ENOSPC, not EIO.
 void TestFullVolume()
 {
@@ -408,6 +560,7 @@ int main()
     TestErrorsAtOpen();
     TestAnotherTaskCreatesFirst();
     TestInodeNumbers();
+    TestInodeFollowsTheOpenFile();
     TestFullVolume();
     return duetos_host_test::finish_main("linux_fat32_create_open");
 }
