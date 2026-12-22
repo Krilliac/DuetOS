@@ -769,6 +769,11 @@ void GuiRepaint()
 
     // 1. Backdrop — wallpaper pattern continuous from splash, repainted
     //    here to recover pixels on every LoginRepaint / mode flip.
+    //    WallpaperPaint fills the frame only on the Aurora palettes; on the
+    //    flat themes it draws marks over what is there, and that is the
+    //    locked user's desktop. So the ground is laid first, always.
+    const auto& ground = FramebufferGet();
+    FramebufferFillRect(0, 0, ground.width, ground.height, ThemeCurrent().desktop_bg);
     WallpaperPaint(ThemeCurrent().desktop_bg);
 
     // 2. Big clock left — 84-px digit clock (scale=8 on the 8×8 font)
