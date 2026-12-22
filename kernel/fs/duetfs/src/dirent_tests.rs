@@ -24,10 +24,11 @@ use crate::ffi::{
     DuetFsDevice, DuetFsDirEntry, DuetFsFsckReport, DuetFsLookupResult,
 };
 use crate::format::{
-    is_valid_dirent_name, DirentBlock, DiskLayout, Extent, IndirectExtentBlock, Node, BLOCK_SIZE, CRC_ENTRIES_PER_BLOCK,
-    CRC_TABLE_LBA, DIRENT_BLOCK_HEADER_BYTES, DIRENT_BLOCK_MAGIC, DIRENT_SLOTS_PER_BLOCK, DIRENT_SLOT_BYTES,
-    DIR_MAX_CHILDREN, JOURNAL_STATE_COMMITTED, MAX_INLINE_EXTENTS, MAX_TOTAL_EXTENTS, NAME_MAX, NODES_PER_BLOCK,
-    NODE_COUNT, NODE_KIND_DIR, NODE_KIND_FILE, NODE_KIND_SYMLINK, NODE_KIND_UNUSED, NODE_SIZE, ROOT_NODE_ID,
+    is_valid_dirent_name, DirentBlock, DiskLayout, Extent, IndirectExtentBlock, Node, BLOCK_SIZE,
+    CRC_ENTRIES_PER_BLOCK, CRC_TABLE_LBA, DIRENT_BLOCK_HEADER_BYTES, DIRENT_BLOCK_MAGIC, DIRENT_SLOTS_PER_BLOCK,
+    DIRENT_SLOT_BYTES, DIR_MAX_CHILDREN, JOURNAL_STATE_COMMITTED, MAX_INLINE_EXTENTS, MAX_TOTAL_EXTENTS, NAME_MAX,
+    NODES_PER_BLOCK, NODE_COUNT, NODE_KIND_DIR, NODE_KIND_FILE, NODE_KIND_SYMLINK, NODE_KIND_UNUSED, NODE_SIZE,
+    ROOT_NODE_ID,
 };
 use crate::fs::{Fs, FsError};
 use crate::ops_dir::{count_duplicate_dirent_names, DirentDupKey};
@@ -1309,7 +1310,11 @@ fn name_with_crc32(prefix: &[u8], want: u32) -> Vec<u8> {
     };
     let unstep = |mut c: u32| {
         for _ in 0..8 {
-            c = if c >> 31 != 0 { ((c ^ 0xEDB8_8320) << 1) | 1 } else { c << 1 };
+            c = if c >> 31 != 0 {
+                ((c ^ 0xEDB8_8320) << 1) | 1
+            } else {
+                c << 1
+            };
         }
         c
     };
@@ -1368,7 +1373,11 @@ fn duplicate_check_reads_stay_linear_when_all_names_share_one_crc32() {
     let (res, reads) = count_dups(&names);
     // Distinct names, so the directory is valid and must stay readable.
     assert!(matches!(res, Ok(0)));
-    assert!(reads <= 4 * names.len(), "{reads} block reads for {} names", names.len());
+    assert!(
+        reads <= 4 * names.len(),
+        "{reads} block reads for {} names",
+        names.len()
+    );
 }
 
 #[test]
