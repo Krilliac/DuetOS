@@ -19153,7 +19153,9 @@ Rejected:
 - Dropping the lock every N bytes inside the old loop: still 512 slow draws
   for each 4 KiB, and other CPUs still queue behind each piece.
 - A DRBG per CPU: another state to seed, reseed and wipe on every CPU, for a
-  lock that is now held for about a microsecond.
+  lock that is now held for less than a microsecond (`bench rand` in a VM
+  without RDRAND: a whole 32-byte read takes 3,705 cycles at 4.4 GHz, and a
+  4 KiB read went from 1,942,527 cycles, all under the lock, to 60,510).
 - Handing out raw CPU words while nothing external is mixed in (the old
   shortcut): a generator that sticks after boot then becomes the key.
 
