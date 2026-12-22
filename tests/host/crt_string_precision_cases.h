@@ -78,6 +78,9 @@ static void crtp_narrow_cases(CrtpNarrowFn fn, int flags)
         CRTP_NARROW(".tex  |", "%*.*s|", -6, 4, text);
         CRTP_NARROW(".textbss", "%.*ls", 8, wide);
         CRTP_NARROW("abc/7", "%.*s/%d", -1, "abc", 7);
+        /* No signed overflow in the padding of the widest fields. */
+        (void)fn(out, CRTP_CAP, "%.*d", INT_MAX, -5);
+        (void)fn(out, CRTP_CAP, "%*.*x", INT_MIN, INT_MAX, 5u);
     }
     /* An integer's precision is its least number of digits. */
     CRTP_NARROW("005 -005", "%.3d %.3d", 5, -5);
