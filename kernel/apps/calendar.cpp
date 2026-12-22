@@ -647,12 +647,11 @@ void DrawFn(u32 cx, u32 cy, u32 cw, u32 ch, void* /*cookie*/)
             u32 cell_year = 0;
             u32 cell_month = 0;
             u32 day = 0;
-            const bool exists = CellDate(g_state.view_year, g_state.view_month, r * kCols + c, &cell_year, &cell_month,
-                                         &day);
+            const bool exists =
+                CellDate(g_state.view_year, g_state.view_month, r * kCols + c, &cell_year, &cell_month, &day);
             const bool current_month = exists && cell_month == g_state.view_month;
 
-            const bool is_today =
-                exists && (cell_year == today_year && cell_month == today_month && day == today_day);
+            const bool is_today = exists && (cell_year == today_year && cell_month == today_month && day == today_day);
             const bool is_selected = exists && (g_state.sel_year != 0) && (cell_year == g_state.sel_year) &&
                                      (cell_month == g_state.sel_month) && (day == g_state.sel_day);
 

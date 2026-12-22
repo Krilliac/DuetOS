@@ -145,9 +145,9 @@ void TestMulDivAgainstWideArithmetic()
 {
     static constexpr duetos::i64 kMax = INT64_MAX;
     static constexpr duetos::i64 kMin = INT64_MIN;
-    const duetos::i64 edges[] = {0,      1,      -1,       2,        -2,       999999,   1000000,
-                                 -1000000, 1000001, 0xFFFFFFFF, 0x100000000, kMax,     kMax - 1, kMin,
-                                 kMin + 1, kMin / 2, 9223372036854, 100000000};
+    const duetos::i64 edges[] = {
+        0,          1,           -1,   2,        -2,   999999,   1000000,  -1000000,      1000001,
+        0xFFFFFFFF, 0x100000000, kMax, kMax - 1, kMin, kMin + 1, kMin / 2, 9223372036854, 100000000};
     duetos::u64 x = 0x9E3779B97F4A7C15ull;
     auto next = [&x]
     {
@@ -185,9 +185,9 @@ void TestMulDivAgainstWideArithmetic()
 void TestFixedSqrt()
 {
     constexpr duetos::i64 kEdge = INT64_MAX / 1000000;
-    for (const duetos::i64 v : {duetos::i64{0}, duetos::i64{1}, kEdge - 1, kEdge, kEdge + 1, kEdge + 2,
-                                duetos::i64{1} << 50, kEdge * 1000, static_cast<duetos::i64>(INT64_MAX) - 1,
-                                static_cast<duetos::i64>(INT64_MAX)})
+    for (const duetos::i64 v :
+         {duetos::i64{0}, duetos::i64{1}, kEdge - 1, kEdge, kEdge + 1, kEdge + 2, duetos::i64{1} << 50, kEdge * 1000,
+          static_cast<duetos::i64>(INT64_MAX) - 1, static_cast<duetos::i64>(INT64_MAX)})
     {
         const Wide n = static_cast<Wide>(v) * 1000000;
         const Wide r = FixedSqrt(v);
