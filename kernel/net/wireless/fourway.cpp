@@ -526,6 +526,7 @@ void FourWayWipe(FourWayContext& ctx)
                 CopyBytes(ctx.gtk, gtk, gtk_len);
                 ctx.gtk_len = gtk_len;
                 ctx.gtk_index = gtk_idx;
+                CopyBytes(ctx.gtk_rsc, f.key_rsc, kEapolRscBytes);
                 ctx.gtk_valid = true;
                 KLOG_INFO_A2V(::duetos::core::LogArea::Wireless, "net/wireless/fourway", "GTK installed from M3",
                               "gtk_len", static_cast<u64>(gtk_len), "gtk_index", static_cast<u64>(gtk_idx));

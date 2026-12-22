@@ -30,20 +30,6 @@ bool OuiMatches(const u8* oui3, const u8* expect3)
     return oui3[0] == expect3[0] && oui3[1] == expect3[1] && oui3[2] == expect3[2];
 }
 
-void CopySanitizedSsid(char* dst, const u8* src, u8 len)
-{
-    u8 i = 0;
-    for (; i < len && i < kSsidMaxBytes; ++i)
-    {
-        const u8 c = src[i];
-        // Hidden / probe-only beacons sometimes carry NUL bytes;
-        // collapse anything outside printable ASCII to '?' so the
-        // value is safe to forward to a log / picker UI.
-        dst[i] = (c >= 0x20 && c < 0x7F) ? static_cast<char>(c) : '?';
-    }
-    dst[i] = '\0';
-}
-
 void DeriveSecurity(BeaconParsed* p)
 {
     if (!p->rsn_present && !p->wpa1_present)
@@ -53,19 +39,12 @@ void DeriveSecurity(BeaconParsed* p)
     }
     if (p->rsn_present)
     {
-        // WPA3 if ANY AKM is SAE / FT-SAE / OWE; WPA2-Ent if 802.1X
+        // WPA3 if ANY AKM is of the SAE family or OWE; WPA2-Ent if 802.1X
         // family; WPA2 if PSK; otherwise still WPA2.
-        bool has_sae = false;
-        bool has_ent = false;
-        for (u32 i = 0; i < p->rsn_akm_count; ++i)
-        {
-            const u8 type = static_cast<u8>(p->rsn_akm_suites[i] & 0xFFu);
-            if (type == kAkmSae || type == kAkmFtSae || type == kAkmOwe)
-                has_sae = true;
-            else if (type == kAkm8021x || type == kAkm8021xSha256 || type == kAkmFt8021x || type == kAkmFt8021xSha384 ||
-                     type == kAkmFils)
-                has_ent = true;
-        }
+        const bool has_sae = BeaconOffersWpa3Personal(*p) || BeaconOffersAkm(*p, kAkmOwe);
+        const bool has_ent = BeaconOffersAkm(*p, kAkm8021x) || BeaconOffersAkm(*p, kAkm8021xSha256) ||
+                             BeaconOffersAkm(*p, kAkmFt8021x) || BeaconOffersAkm(*p, kAkmFt8021xSha384) ||
+                             BeaconOffersAkm(*p, kAkmFils);
         if (has_sae)
             p->security = has_ent ? WirelessSecurity::Wpa3Ent : WirelessSecurity::Wpa3;
         else if (has_ent)
@@ -137,6 +116,7 @@ void ParseRsnIe(const u8* ie_payload, u8 ie_len, BeaconParsed* p)
     off += 2;
     u8 akm_recorded = 0;
     u32 akm_buf[kBeaconMaxAkmSuites] = {};
+    u32 akm_types = 0;
     for (u16 i = 0; i < akm_count; ++i)
     {
         if (off + 4 > ie_len)
@@ -144,6 +124,8 @@ void ParseRsnIe(const u8* ie_payload, u8 ie_len, BeaconParsed* p)
             ++p->rsn_truncated_ies;
             return;
         }
+        if (OuiMatches(ie_payload + off, kRsnOui) && ie_payload[off + 3] < 32u)
+            akm_types |= 1u << ie_payload[off + 3];
         if (akm_recorded < kBeaconMaxAkmSuites)
         {
             akm_buf[akm_recorded] = PackSuite(ie_payload + off, ie_payload[off + 3]);
@@ -162,6 +144,7 @@ void ParseRsnIe(const u8* ie_payload, u8 ie_len, BeaconParsed* p)
     p->rsn_akm_count = akm_recorded;
     for (u8 i = 0; i < akm_recorded; ++i)
         p->rsn_akm_suites[i] = akm_buf[i];
+    p->rsn_akm_types = akm_types;
     p->rsn_capabilities = (off + 2 <= ie_len) ? ReadLe16(ie_payload, off) : static_cast<u16>(0);
     // Keep the element byte-exact for the 4-way message 3 comparison.
     p->rsn_ie_raw_overflow =
@@ -286,9 +269,16 @@ const char* WirelessSecurityName(WirelessSecurity s)
         switch (id)
         {
         case kIeSsid:
-            CopySanitizedSsid(parsed->ssid, payload, len);
             parsed->ssid_length = (len < kSsidMaxBytes) ? len : kSsidMaxBytes;
-            parsed->hidden_ssid = (len == 0);
+            // An AP hides its name by sending no octets or as many NULs.
+            parsed->hidden_ssid = true;
+            for (u32 i = 0; i < parsed->ssid_length; ++i)
+            {
+                parsed->ssid[i] = static_cast<char>(payload[i]);
+                parsed->hidden_ssid = parsed->hidden_ssid && payload[i] == 0;
+            }
+            parsed->ssid[parsed->ssid_length] = '\0';
+            SsidToDisplay(parsed->ssid, parsed->ssid_length, parsed->ssid_display);
             break;
         case kIeSupportedRates:
         case kIeExtendedSupportedRates:
@@ -333,7 +323,7 @@ const char* WirelessSecurityName(WirelessSecurity s)
 void BeaconLog(const BeaconParsed& parsed)
 {
     arch::SerialWrite("[80211] beacon ssid=\"");
-    arch::SerialWrite(parsed.hidden_ssid ? "<hidden>" : parsed.ssid);
+    arch::SerialWrite(parsed.hidden_ssid ? "<hidden>" : parsed.ssid_display);
     arch::SerialWrite("\" channel=");
     arch::SerialWriteHex(parsed.channel);
     arch::SerialWrite(" sec=");

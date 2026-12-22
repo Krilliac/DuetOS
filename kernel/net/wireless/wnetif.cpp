@@ -41,6 +41,11 @@ bool Equal(const u8* a, const u8* b, u32 n)
 // SNAP header for an IP/ARP MSDU: AA AA 03 00 00 00 then EtherType.
 constexpr u8 kSnapPrefix[6] = {0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00};
 
+bool IsGroupAddress(const u8 mac[6])
+{
+    return (mac[0] & 0x01u) != 0u;
+}
+
 bool CipherValid(WNetifCipher c)
 {
     return c == WNetifCipher::Ccmp128 || c == WNetifCipher::Gcmp128;
@@ -64,9 +69,9 @@ void BuildHeader(u8* h, bool from_ds, const u8 sta[6], const u8 ap[6], const u8 
     h[3] = 0; // Duration
     if (from_ds)
     {
-        Copy(h + 4, sta, 6);      // A1 = DA  (STA)
-        Copy(h + 10, ap, 6);      // A2 = BSSID/TA (AP)
-        Copy(h + 16, eth_src, 6); // A3 = SA
+        Copy(h + 4, IsGroupAddress(eth_dst) ? eth_dst : sta, 6); // A1 = DA (STA or group)
+        Copy(h + 10, ap, 6);                                     // A2 = BSSID/TA (AP)
+        Copy(h + 16, eth_src, 6);                                // A3 = SA
     }
     else
     {
@@ -93,15 +98,13 @@ Result<WNetifCipher> WNetifCipherFromSuite(u32 packed_suite)
     }
 }
 
-Result<void> WNetifEncap(const u8 tk[16], WNetifCipher cipher, const u8 sta_mac[6], const u8 ap_mac[6], bool from_ds,
-                         u64 pn, const u8* eth, u32 eth_len, u8* out, u32 out_cap, u32* out_len)
+namespace
 {
-    if (tk == nullptr || sta_mac == nullptr || ap_mac == nullptr || eth == nullptr || out == nullptr ||
-        out_len == nullptr || eth_len < kWNetifEthHdr)
-        return Err{ErrorCode::InvalidArgument};
-    if (!CipherValid(cipher))
-        return Err{ErrorCode::Unsupported};
 
+// Shared body of WNetifEncap / WNetifEncapGroup; both have checked the arguments.
+Result<void> EncapFrame(const u8 tk[16], u8 key_id, WNetifCipher cipher, const u8 sta_mac[6], const u8 ap_mac[6],
+                        bool from_ds, u64 pn, const u8* eth, u32 eth_len, u8* out, u32 out_cap, u32* out_len)
+{
     const u8* eth_dst = eth;
     const u8* eth_src = eth + 6;
     const u8* ethertype = eth + 12;
@@ -145,19 +148,51 @@ Result<void> WNetifEncap(const u8 tk[16], WNetifCipher cipher, const u8 sta_mac[
     crypto::VolatileZero(msdu, msdu_len);
     if (!pr.has_value())
         return pr;
+    SetExtIvKeyId(out + kWNetif80211Hdr, key_id);
     *out_len = kWNetif80211Hdr + body_len;
     return Result<void>{};
 }
 
+} // namespace
+
+Result<void> WNetifEncap(const u8 tk[16], WNetifCipher cipher, const u8 sta_mac[6], const u8 ap_mac[6], bool from_ds,
+                         u64 pn, const u8* eth, u32 eth_len, u8* out, u32 out_cap, u32* out_len)
+{
+    if (tk == nullptr || sta_mac == nullptr || ap_mac == nullptr || eth == nullptr || out == nullptr ||
+        out_len == nullptr || eth_len < kWNetifEthHdr)
+        return Err{ErrorCode::InvalidArgument};
+    if (!CipherValid(cipher))
+        return Err{ErrorCode::Unsupported};
+    if (from_ds && IsGroupAddress(eth))
+        return Err{ErrorCode::InvalidArgument};
+    return EncapFrame(tk, /*key_id=*/0u, cipher, sta_mac, ap_mac, from_ds, pn, eth, eth_len, out, out_cap, out_len);
+}
+
+Result<void> WNetifEncapGroup(const u8 gtk[16], u8 key_id, WNetifCipher cipher, const u8 ap_mac[6], u64 pn,
+                              const u8* eth, u32 eth_len, u8* out, u32 out_cap, u32* out_len)
+{
+    if (gtk == nullptr || ap_mac == nullptr || eth == nullptr || out == nullptr || out_len == nullptr ||
+        eth_len < kWNetifEthHdr || key_id == 0u || key_id > kWNetifGroupKeySlots || !IsGroupAddress(eth))
+        return Err{ErrorCode::InvalidArgument};
+    if (!CipherValid(cipher))
+        return Err{ErrorCode::Unsupported};
+    return EncapFrame(gtk, key_id, cipher, /*sta_mac=*/eth, ap_mac, /*from_ds=*/true, pn, eth, eth_len, out, out_cap,
+                      out_len);
+}
+
+namespace
+{
+
+// Shared body of WNetifDecap and the RX path; the callers have checked the
+// pointers. `a1` is the receiver address the frame must carry: the station's
+// or the AP's own, or the frame's own group address once the caller has
+// decided that `tk` is the group key for it.
 // GAP: only the 3-address non-QoS data header (no QoS/A4/+HTC; the GCMP branch
 // also feeds the unmasked header as AAD) - revisit with a real hardware QoS
 // WirelessDevice (Roadmap: "Wireless: first hardware WirelessDevice").
-Result<void> WNetifDecap(const u8 tk[16], WNetifCipher cipher, const u8 sta_mac[6], const u8 ap_mac[6], bool from_ds,
-                         const u8* in, u32 in_len, u64* out_pn, u8* eth_out, u32 eth_cap, u32* eth_len)
+Result<void> DecapFrame(const u8 tk[16], WNetifCipher cipher, const u8 a1[6], const u8 a2[6], bool from_ds,
+                        const u8* in, u32 in_len, u64* out_pn, u8* eth_out, u32 eth_cap, u32* eth_len)
 {
-    if (tk == nullptr || sta_mac == nullptr || ap_mac == nullptr || in == nullptr || out_pn == nullptr ||
-        eth_out == nullptr || eth_len == nullptr)
-        return Err{ErrorCode::InvalidArgument};
     if (!CipherValid(cipher))
         return Err{ErrorCode::Unsupported};
     if (in_len < kWNetif80211Hdr + CipherOverhead(cipher))
@@ -174,11 +209,7 @@ Result<void> WNetifDecap(const u8 tk[16], WNetifCipher cipher, const u8 sta_mac[
 
     // Validate the header addresses for the expected direction so a
     // misrouted / spoofed frame is rejected before the AEAD step.
-    // STA->AP (ToDS): A1=AP(BSSID), A2=STA(TA). AP->STA (FromDS):
-    // A1=STA(DA), A2=AP(TA).
-    const u8* expect_a1 = from_ds ? sta_mac : ap_mac;
-    const u8* expect_a2 = from_ds ? ap_mac : sta_mac;
-    if (!Equal(hdr + 4, expect_a1, 6) || !Equal(hdr + 10, expect_a2, 6))
+    if (!Equal(hdr + 4, a1, 6) || !Equal(ta, a2, 6))
         return Err{ErrorCode::Corrupt};
 
     u8 msdu[kWNetifMaxFrame];
@@ -216,7 +247,7 @@ Result<void> WNetifDecap(const u8 tk[16], WNetifCipher cipher, const u8 sta_mac[
     // Recover 802.3 addresses from the 802.11 header per direction.
     if (from_ds)
     {
-        Copy(eth_out, hdr + 4, 6);      // DA = A1 (STA)
+        Copy(eth_out, hdr + 4, 6);      // DA = A1 (STA or group)
         Copy(eth_out + 6, hdr + 16, 6); // SA = A3
     }
     else
@@ -230,6 +261,19 @@ Result<void> WNetifDecap(const u8 tk[16], WNetifCipher cipher, const u8 sta_mac[
     crypto::VolatileZero(msdu, msdu_len);
     *eth_len = kWNetifEthHdr + l3_len;
     return Result<void>{};
+}
+
+} // namespace
+
+Result<void> WNetifDecap(const u8 tk[16], WNetifCipher cipher, const u8 sta_mac[6], const u8 ap_mac[6], bool from_ds,
+                         const u8* in, u32 in_len, u64* out_pn, u8* eth_out, u32 eth_cap, u32* eth_len)
+{
+    if (tk == nullptr || sta_mac == nullptr || ap_mac == nullptr || in == nullptr || out_pn == nullptr ||
+        eth_out == nullptr || eth_len == nullptr)
+        return Err{ErrorCode::InvalidArgument};
+    // STA->AP (ToDS): A1=AP(BSSID), A2=STA(TA). AP->STA (FromDS): A1=STA(DA), A2=AP(TA).
+    return DecapFrame(tk, cipher, from_ds ? sta_mac : ap_mac, from_ds ? ap_mac : sta_mac, from_ds, in, in_len, out_pn,
+                      eth_out, eth_cap, eth_len);
 }
 
 namespace
@@ -277,6 +321,7 @@ WNetifCtx* WNetifBind(WirelessDevice* wdev, u32 iface_index, const u8 sta_mac[6]
         return nullptr;
 
     crypto::VolatileZero(ctx->tk, sizeof(ctx->tk));
+    crypto::VolatileZero(ctx->group_keys, sizeof(ctx->group_keys));
     *ctx = WNetifCtx{};
     ctx->in_use = true;
     ctx->iface_index = iface_index;
@@ -298,30 +343,103 @@ WNetifCtx* WNetifBind(WirelessDevice* wdev, u32 iface_index, const u8 sta_mac[6]
     return ctx;
 }
 
+Result<void> WNetifInstallGroupKey(WNetifCtx* ctx, u8 key_id, const u8 gtk[16], WNetifCipher cipher, const u8 rsc[8])
+{
+    if (ctx == nullptr || gtk == nullptr || rsc == nullptr || key_id == 0u || key_id > kWNetifGroupKeySlots)
+        return Err{ErrorCode::InvalidArgument};
+    if (!CipherValid(cipher))
+        return Err{ErrorCode::Unsupported};
+
+    // CCMP and GCMP use the low 48 bits of the Key RSC, PN0 first.
+    u64 floor = 0;
+    for (u32 i = 0; i < 6; ++i)
+        floor |= static_cast<u64>(rsc[i]) << (8u * i);
+    // A key we already hold keeps its floor, under whichever Key ID it comes
+    // back: otherwise a repeated handshake message would let old frames in.
+    // It is then good for the new Key ID only. The ID is not authenticated, so
+    // two slots with one key would accept every frame twice.
+    for (const WNetifGroupKey& held : ctx->group_keys)
+    {
+        if (held.valid && crypto::ConstTimeEqual(held.key, gtk, sizeof(held.key)) && held.pn_seen > floor)
+            floor = held.pn_seen;
+    }
+
+    WNetifGroupKey& slot = ctx->group_keys[key_id - 1u];
+    Copy(slot.key, gtk, sizeof(slot.key));
+    slot.cipher = cipher;
+    slot.pn_seen = floor;
+    slot.valid = true;
+    for (WNetifGroupKey& other : ctx->group_keys)
+    {
+        if (&other != &slot && other.valid && crypto::ConstTimeEqual(other.key, slot.key, sizeof(slot.key)))
+        {
+            crypto::VolatileZero(&other, sizeof(other));
+        }
+    }
+    return Result<void>{};
+}
+
 Result<void> WNetifInjectDecrypted(WNetifCtx* ctx, const u8* frame, u32 len)
 {
     if (ctx == nullptr || frame == nullptr)
         return Err{ErrorCode::InvalidArgument};
+    if (len < kWNetif80211Hdr + kExtIvHeaderBytes)
+    {
+        ++ctx->rx_auth_fail;
+        return Err{ErrorCode::Corrupt};
+    }
+
+    // The receiver address decides which kind of key a frame may use, the Key
+    // ID only which one of that kind: a member of the network who knows the
+    // GTK must not be able to send us "unicast" frames under it.
+    const u8* a1 = frame + 4;
+    const u8 key_id = ReadExtIvKeyId(frame + kWNetif80211Hdr);
+    const u8* key = ctx->tk;
+    WNetifCipher cipher = ctx->cipher;
+    u64* pn_seen = &ctx->rx_pn_seen;
+    bool have_key = key_id == 0u;
+    if (IsGroupAddress(a1))
+    {
+        have_key = key_id != 0u && ctx->group_keys[key_id - 1u].valid;
+        if (have_key)
+        {
+            WNetifGroupKey& slot = ctx->group_keys[key_id - 1u];
+            key = slot.key;
+            cipher = slot.cipher;
+            pn_seen = &slot.pn_seen;
+        }
+    }
+    else
+    {
+        a1 = ctx->sta_mac;
+    }
+    if (!have_key)
+    {
+        ++ctx->rx_auth_fail;
+        return Err{ErrorCode::Corrupt};
+    }
 
     u8 eth[kWNetifMaxFrame];
     u32 eth_len = 0;
     u64 pn = 0;
-    auto dr = WNetifDecap(ctx->tk, ctx->cipher, ctx->sta_mac, ctx->ap_mac, /*from_ds=*/true, frame, len, &pn, eth,
-                          sizeof(eth), &eth_len);
+    auto dr = DecapFrame(key, cipher, a1, ctx->ap_mac, /*from_ds=*/true, frame, len, &pn, eth, sizeof(eth), &eth_len);
     if (!dr.has_value())
     {
         ++ctx->rx_auth_fail;
         return dr;
     }
-    if (pn <= ctx->rx_pn_seen)
+    if (pn <= *pn_seen)
     {
         crypto::VolatileZero(eth, eth_len);
         ++ctx->rx_replays;
         return Err{ErrorCode::Corrupt};
     }
-    ctx->rx_pn_seen = pn;
+    *pn_seen = pn;
     ++ctx->rx_frames;
-    NetStackInjectRx(ctx->iface_index, eth, eth_len);
+    // The AP relays our own broadcasts to every station, us included; the
+    // stack would take them for a neighbour using our address.
+    if (!Equal(eth + 6, ctx->sta_mac, 6))
+        NetStackInjectRx(ctx->iface_index, eth, eth_len);
     crypto::VolatileZero(eth, eth_len);
     return Result<void>{};
 }

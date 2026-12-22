@@ -19498,3 +19498,33 @@ Rejected:
 Rejected:
 - One vector each for RX, TX and link: TX completions are reclaimed on send and the link is read by the health poll, so two of them would only add wakes.
 - Keeping the vector across a restart: `IrqFreeVector` waits for a running handler, so returning it is safe and leaks nothing.
+
+### Wi-Fi: choosing between access points of one name (2026-12-21, g-wifi)
+
+- **Decision:** `MlmeConnect` judges every scan entry with the wanted SSID, skips the ones this station cannot use
+  and takes the best of the rest (SAE before WPA2-PSK). An entry with any WPA3-Personal AKM (00-0F-AC:8, 9, 24, 25)
+  that cannot be used blocks WPA2-PSK entries of the same name; `desired_bssid` is the explicit way around it.
+  Among beacons with one BSSID and name, the element that leaves this station no WPA2-PSK join is kept
+  (`MlmeWpa3RulesOutPsk`), in any order of arrival; `desired_bssid` does not override that.
+- **Why:** ending the search at the first unusable entry let any access point with a borrowed name block a join.
+  Skipping an unusable WPA3 entry and joining a WPA2-PSK one instead would let the same attacker obtain a handshake
+  for offline passphrase guessing.
+- **Rules out:** a silent fall-back to WPA2-PSK while the scan table holds a WPA3-only element of that network, also
+  when a forged beacon copies its BSSID; and letting the last beacon of a BSSID decide.
+- **Limit:** a WPA3 access point that was not heard, or that a flood of stronger beacons pushed out of the table in a
+  scan without `ssid_filter`, cannot block anything.
+- **Revisit when:** saved network profiles exist; a profile can remember that a network was WPA3.
+
+### Wi-Fi: scan completion and the full scan table (2026-12-21, g-wifi)
+
+- **Decision:** a driver ends its scan with `WirelessDeliverScanComplete`; `MlmeScanAndWait` waits for that or for its
+  timeout. When the 32-entry table is full, a new entry replaces the weakest one if it is stronger; the SSID named in
+  `ssid_filter` outranks all others, and its WPA3 entries outrank its other ones, those that leave no WPA2-PSK join
+  first. An entry is one BSSID with one name. Every scan has a number that the driver returns with its completion; the
+  end of an earlier scan is ignored.
+- **Why:** the first beacon used to end the wait, so networks on later channels were never found, and the first 32
+  beacons kept every later one out.
+- **Rules out:** drivers that never report completion (each scan would take the full timeout), using
+  `scan_completed_tick` as the end-of-scan signal, and telling entries apart by BSSID alone (one forged beacon with
+  another name would remove a network).
+- **Revisit when:** a hardware `WirelessDevice` exists; the wait can then sleep on an event instead of yielding.

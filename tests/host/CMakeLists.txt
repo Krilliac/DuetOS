@@ -12500,3 +12500,52 @@ add_host_test(serial_rx_ring)
 add_host_test(tcp_timer_park)
 target_include_directories(test_tcp_timer_park PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel")
 target_compile_definitions(test_tcp_timer_park PRIVATE DUETOS_HOST_TEST=1)
+
+# g-wifi: scanning for and joining real networks. The real beacon parser (with its Rust frame walker), scan table, MLME
+# and 4-way handshake against software access points.
+if(NOT MSVC)
+    add_host_test(wifi_join_networks)
+    target_compile_definitions(test_wifi_join_networks PRIVATE DUETOS_HOST_TEST=1 DUETOS_FIX_JOURNAL_OFF=1)
+    target_compile_options(test_wifi_join_networks PRIVATE -Wno-conversion -Wno-sign-conversion)
+    target_include_directories(test_wifi_join_networks BEFORE PRIVATE "${CMAKE_SOURCE_DIR}/../fuzz/host_shim")
+    target_include_directories(
+        test_wifi_join_networks PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/net/wifi80211_rust/include"
+    )
+    target_sources(
+        test_wifi_join_networks
+        PRIVATE
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/wireless/beacon.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/wireless/eapol.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/wireless/fourway.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/wireless/wpa3_sae.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/wireless/mlme.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/wireless/wdev.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/wireless/test/fake_ap.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/ec.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes_keywrap.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/crypto/bigint.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hkdf.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hmac.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/crypto/pbkdf2.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/crypto/prf.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha1.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+    )
+    add_dependencies(test_wifi_join_networks duetos_net_security_host_rust)
+    target_link_libraries(test_wifi_join_networks PRIVATE "${DUETOS_NET_SECURITY_HOST_STATICLIB}")
+    set_property(
+        TARGET test_wifi_join_networks APPEND PROPERTY LINK_DEPENDS "${DUETOS_NET_SECURITY_HOST_STATICLIB}"
+    )
+endif()
+
+# g-wifi: PBKDF2 hashes each HMAC key pad once per call. The test compiles sha1.cpp and sha256.cpp itself, behind
+# counters, so they are not listed here.
+add_host_test(pbkdf2_midstates)
+target_compile_definitions(test_pbkdf2_midstates PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_pbkdf2_midstates
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hmac.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/pbkdf2.cpp"
+)

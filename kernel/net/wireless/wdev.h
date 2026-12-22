@@ -83,6 +83,7 @@ struct WirelessScanRequest
     bool active;                         // true = probe-request scan; false = passive
     u32 dwell_ms_per_channel;            // typical 100 ms active, 250 ms passive
     char ssid_filter[kSsidMaxBytes + 1]; // empty = wildcard
+    u32 scan_id;                         // set by MlmeScanAndWait; the driver reports completion with it
 };
 
 struct WirelessAuthRequest
@@ -148,7 +149,11 @@ struct WirelessDeviceOps
     ::duetos::core::Result<void> (*Down)(WirelessDevice* wdev);
 
     /// Issue a scan. Results are delivered asynchronously via
-    /// `WirelessDeliverBeacon` calls back into the wdev surface.
+    /// `WirelessDeliverBeacon` calls back into the wdev surface; once the
+    /// last channel is done the driver calls `WirelessDeliverScanComplete`
+    /// with `req.scan_id` (from inside this op if it works synchronously).
+    /// `req` is only valid during the call. A caller that ran into its timeout
+    /// may ask for the next scan while this one is still running.
     ::duetos::core::Result<void> (*Scan)(WirelessDevice* wdev, const WirelessScanRequest& req);
 
     /// Send an Authenticate frame. The driver returns Ok if the
@@ -228,11 +233,16 @@ struct WirelessDevice
     u8 bss_rsnxe[kRsnxeCaptureMaxBytes];
     u32 bss_rsnxe_len;
 
-    // Most recent scan results (overwritten on each Scan).
+    // Most recent scan results (overwritten on each Scan). Beacons arrive in
+    // interrupt bottom halves, so all of these are written under the
+    // scan-table lock in wdev.cpp; read an entry with WirelessScanResultAt.
     BeaconParsed scan_results[kWdevMaxScanResults];
     u32 scan_result_count;
     u64 scan_started_tick;
     u64 scan_completed_tick;
+    u32 scan_id;                              // number of the last scan; 0 = none yet
+    bool scan_complete;                       // the driver said that scan is over
+    char scan_wanted_ssid[kSsidMaxBytes + 1]; // ssid_filter of the last scan; empty = none
 
     // WPA3-SAE handshake context (valid while sae_active is true; wiped on
     // disconnect or auth failure via SaeWipe / WirelessWipeSecurityState).
@@ -314,11 +324,30 @@ u32 WirelessDeviceCount();
 WirelessDevice* WirelessDeviceAt(u32 index);
 
 /// Driver delivers a received beacon / probe response. wdev
-/// stores it in the scan-results table (deduping by BSSID) and
-/// updates `scan_completed_tick`. Caller must hold the frame
-/// alive only for the duration of this call — beacon parsed
-/// fields are copied into the table.
+/// stores it in the scan-results table (one entry per BSSID and
+/// name; a hidden name does not make an entry of its own). A full
+/// table gives up its weakest entry (the oldest of equally weak
+/// ones) for a stronger one; entries with the SSID the scan asked
+/// for outrank all others. Caller must hold the frame alive only
+/// for the duration of this call — beacon parsed fields are copied
+/// into the table. Takes the scan-table spinlock; IRQ-safe.
 ::duetos::core::Result<void> WirelessDeliverBeacon(WirelessDevice* wdev, const WirelessFrameRx& f);
+
+/// Driver reports that the scan with this `WirelessScanRequest::scan_id` has
+/// covered all its channels. This, or the caller's timeout, ends
+/// `MlmeScanAndWait`; a beacon does not. The end of any but the last scan is
+/// ignored. Takes the scan-table spinlock; IRQ-safe.
+void WirelessDeliverScanComplete(WirelessDevice* wdev, u32 scan_id);
+
+/// MLME side of a scan: empty the table and remember which SSID is wanted
+/// (before `ops.Scan`), then ask whether the driver reported completion.
+/// Returns the number of the new scan, never 0.
+u32 WirelessScanBegin(WirelessDevice* wdev, const WirelessScanRequest& req);
+bool WirelessScanFinished(const WirelessDevice& wdev);
+
+/// Copy scan entry `index` into `*out`; false past the end of the table.
+/// Entries may be replaced between two calls while beacons keep arriving.
+bool WirelessScanResultAt(const WirelessDevice& wdev, u32 index, BeaconParsed* out);
 
 /// Driver delivers a received management frame (auth / assoc
 /// resp / deauth) to the MLME. Returns immediately; MLME
