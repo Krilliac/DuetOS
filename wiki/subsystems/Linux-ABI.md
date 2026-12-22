@@ -263,6 +263,13 @@ entry sweep).
   `munmap` of any length works; it used to stop at 64 MiB with `-ENOMEM`. An
   anonymous `mmap` or a growing `mremap` larger than the free part of the
   frame budget is `-ENOMEM` before a page is allocated.
+- *Shared pages belong to every mapping.* Anonymous `MAP_SHARED` pages carry
+  `kPageUserShared`, so `fork` shares them instead of copying them.
+  `MADV_DONTNEED` leaves a shared page (anonymous, memfd or System V) as it is,
+  `MADV_FREE` on one is `-EINVAL`, and `MADV_REMOVE` clears a writable shared
+  page for all mappings (`-EINVAL` on private memory, `-EACCES` when read-only).
+  GAP: an `mremap` that has to move shared pages is `-EINVAL`, because the move
+  copies; `MADV_REMOVE` punches no hole into a mapped regular file.
 
 Host tests: `test_linux_vm_range_walks`, `test_linux_shared_pages`,
 `test_linux_brk_shrink` (the whole `syscall_mm.cpp` on a model address space,

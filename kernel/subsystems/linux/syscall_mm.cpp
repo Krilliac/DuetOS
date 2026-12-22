@@ -150,6 +150,22 @@ u64 UnmapOwnedPages(core::Process* p, u64 begin, u64 end)
     return unmapped;
 }
 
+// Does [begin, end) contain a page that belongs to a shared object: anonymous
+// MAP_SHARED memory, or a borrowed page (memfd, System V segment), which has
+// no row in the owned-page ledger? The range must hold no file VMA.
+bool RangeHasSharedPages(core::Process* p, u64 begin, u64 end)
+{
+    u64 present = 0;
+    for (u64 va = mm::AddressSpaceNextPresentPage(p->as, begin, end); va != kNoPage;
+         va = mm::AddressSpaceNextPresentPage(p->as, va + mm::kPageSize, end))
+    {
+        if ((mm::AddressSpaceProbePteRaw(p->as, va) & mm::kPageUserShared) != 0)
+            return true;
+        ++present;
+    }
+    return present > mm::AddressSpaceCountOwnedNonFilePages(p->as, begin, end);
+}
+
 // First address at or after the cursor with `aligned` free bytes; also stores
 // it as the new cursor. 0 when the user range is exhausted. The candidate only
 // moves up, past one mapped page or file VMA per round.
@@ -402,7 +418,7 @@ i64 DoMadvise(u64 addr, u64 len, u64 advice)
     constexpr u64 kMadvDofork = 11;
     constexpr u64 kMadvWipeonfork = 18;
     constexpr u64 kMadvKeeponfork = 19;
-    constexpr u64 kMaxMadviseClearBytes = 16384ULL * kPageSize; // 64 MiB
+
     KLOG_TRACE_AV(::duetos::core::LogArea::Linux, "linux/mm", "madvise ENTRY; addr", addr);
     KLOG_TRACE_AV(::duetos::core::LogArea::Linux, "linux/mm", "  len", len);
     KLOG_TRACE_AV(::duetos::core::LogArea::Linux, "linux/mm", "  advice", advice);
@@ -449,44 +465,56 @@ i64 DoMadvise(u64 addr, u64 len, u64 advice)
         if (LinuxIsRangeSealed(p->pid, addr, len))
             return kEPERM;
 
+        const u64 end = addr + len;
+        const u64 page_limit = PageUp(end);
+        if (page_limit == 0)
+            return kENOMEM;
+
+        // A page of a shared object (memfd, System V segment, MAP_SHARED
+        // memory) belongs to every mapping of it. Only MADV_REMOVE may clear
+        // one; MADV_FREE takes private anonymous memory only.
+        // Both refuse before the first page is touched.
+        if (advice == kMadvFree && mm::AddressSpaceLastFileVmaPage(p->as, addr, page_limit) != kNoPage)
+            return kEINVAL;
+        // Asking about one page scans the ledger; a private heap has none.
+        const bool any_shared = RangeHasSharedPages(p, addr, page_limit);
+        const auto is_shared = [&](u64 va, u64 pte)
+        { return any_shared && ((pte & mm::kPageUserShared) != 0 || mm::AddressSpaceIsBorrowedVa(p->as, va)); };
+        if (advice == kMadvFree && any_shared)
+            return kEINVAL;
+        if (advice == kMadvRemove)
+        {
+            for (u64 va = mm::AddressSpaceNextPresentPage(p->as, addr, page_limit); va != kNoPage;
+                 va = mm::AddressSpaceNextPresentPage(p->as, va + kPageSize, page_limit))
+            {
+                const u64 pte = mm::AddressSpaceProbePteRaw(p->as, va);
+                if (!is_shared(va, pte))
+                    return kEINVAL;
+                if (!mm::UserPteLogicallyWritable(pte))
+                    return kEACCES;
+            }
+        }
+
         // File-backed pages are dropped, not zeroed: the next touch refills
         // from the file (MAP_PRIVATE loses its COW copy, MAP_SHARED keeps
         // the cached data), exactly Linux's MADV_DONTNEED semantics.
-        if (const u64 drop_end = PageUp(addr + len); drop_end > addr)
-            (void)mm::AddressSpaceDropFileRangePages(p->as, addr, drop_end);
+        // GAP: MADV_REMOVE punches no hole into a mapped regular file - revisit with fallocate(PUNCH_HOLE).
+        (void)mm::AddressSpaceDropFileRangePages(p->as, addr, page_limit);
 
-        u64 va = addr;
-        u64 end = addr + len;
-        mm::AddressSpaceUserRegionSummary summary{};
-        if (mm::AddressSpaceTrySnapshotUserRegionSummary(p->as, &summary))
-        {
-            if (summary.page_count == 0 || end <= summary.min_vaddr || va >= summary.max_vaddr_exclusive)
-                return 0;
-            if (summary.min_vaddr > va)
-                va = summary.min_vaddr;
-            if (summary.max_vaddr_exclusive < end)
-                end = summary.max_vaddr_exclusive;
-        }
-        if (va >= end)
-            return 0;
-        if ((end - va) > kMaxMadviseClearBytes)
-        {
-            KLOG_WARN_AV(::duetos::core::LogArea::Linux, "linux/mm", "madvise: clear span exceeds cap -> ENOMEM", addr);
-            return kENOMEM;
-        }
-
-        // Probe owned PTEs per page so sparse gaps and non-writable pages
-        // do not spin CopyToUser across unmapped addresses.
         u8 zeros[256] = {};
-        for (u64 page_va = va & ~(kPageSize - 1); page_va < end; page_va += kPageSize)
+        for (u64 page_va = mm::AddressSpaceNextPresentPage(p->as, addr, page_limit); page_va != kNoPage;
+             page_va = mm::AddressSpaceNextPresentPage(p->as, page_va + kPageSize, page_limit))
         {
             const u64 pte = mm::AddressSpaceProbePteRaw(p->as, page_va);
-            constexpr u64 kUserMask = mm::kPagePresent | mm::kPageUser;
             // Logically writable = W or copy-on-write (the zeroing store
             // below breaks COW through the fault path).
-            if ((pte & kUserMask) != kUserMask || !mm::UserPteLogicallyWritable(pte))
+            if ((pte & mm::kPageUser) == 0 || !mm::UserPteLogicallyWritable(pte))
                 continue;
-            u64 cur = (va > page_va) ? va : page_va;
+            // Dropping one mapping's view of a shared object changes nothing:
+            // the next access must see the object's data again.
+            if (advice == kMadvDontneed && is_shared(page_va, pte))
+                continue;
+            u64 cur = page_va;
             const u64 page_end = (end < page_va + kPageSize) ? end : (page_va + kPageSize);
             while (cur < page_end)
             {
@@ -890,6 +918,9 @@ i64 DoMmap(u64 addr, u64 len, u64 prot, u64 flags, u64 fd, u64 off)
 
     if ((flags & kMapAnonymous) != 0)
     {
+        // fork shares these pages with the child instead of copying them.
+        if (is_shared)
+            pte_flags |= mm::kPageUserShared;
         // Obtain cgroup memory.max net admission BEFORE destructive MAP_FIXED
         // target clear so a cgroup refusal leaves the existing mapping intact.
         const bool fixed_replace = is_fixed && !is_fixed_noreplace;
@@ -1316,6 +1347,11 @@ i64 DoMremap(u64 old_addr, u64 old_len, u64 new_len, u64 flags, u64 new_addr)
     // target's own pages are cleared first and only make this stricter.
     if (!fixed && new_pages > mm::AddressSpaceFrameBudgetFree(p->as))
         return kENOMEM;
+
+    // Moving copies the pages, and a copy would no longer be shared with the
+    // other mappings of the object.
+    if (RangeHasSharedPages(p, old_addr, old_addr + old_aligned))
+        return kEINVAL;
 
     const u64 base = fixed ? new_addr : p->linux_mmap_cursor;
     const u64 pte_flags = mm::kPagePresent | mm::kPageUser | mm::kPageWritable | mm::kPageNoExecute;
