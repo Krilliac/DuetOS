@@ -248,6 +248,8 @@ class LeConnManager
     /// never answers, returns the state from Scanning to Idle: call again.
     bool StartScan(bool active, u16 interval, u16 window, bool filter_duplicates);
     bool StopScan();
+    /// Idle after a failed start, but only its answer may have been lost.
+    bool ScanMayRun() const { return scan_enabled_; }
     void ClearScanResults();
 
     /// Stops an active scan first (controllers may reject initiating

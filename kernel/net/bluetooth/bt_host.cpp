@@ -270,7 +270,7 @@ void UpdateScan(u64 now)
         want = ScanMode::Discovery;
     else if (ReconnectWanted())
         want = ScanMode::Background;
-    if (want == have)
+    if (want == have && (want != ScanMode::Off || !g_le.ScanMayRun()))
         return;
     bool started = false;
     if (want == ScanMode::Off)

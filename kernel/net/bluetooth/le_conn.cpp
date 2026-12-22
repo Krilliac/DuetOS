@@ -463,13 +463,15 @@ bool LeConnManager::Connect(const LeAddress& peer, const LeConnParams& p, u64 ti
         return false;
     if (scan_enabled_ && !StopScan())
         return false;
-    if (!Send(cmd, n))
-        return false;
+    // State first: a transport that refuses the command at once ends the
+    // attempt from inside Send.
     pending_peer_ = peer;
     attempt_since_ms_ = now_ms_;
     attempt_timeout_ms_ = timeout_ms;
     state_ = LeManagerState::Connecting;
-    return true;
+    if (!Send(cmd, n))
+        state_ = LeManagerState::Idle;
+    return state_ == LeManagerState::Connecting;
 }
 
 bool LeConnManager::CancelConnect()
