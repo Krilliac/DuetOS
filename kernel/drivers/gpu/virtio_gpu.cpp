@@ -712,6 +712,15 @@ constexpr u64 kControlqSpinCapNoClock = 1'000'000;
 // on any x86_64, so this never ends a wait before the time budget does.
 constexpr u64 kControlqSpinCap = 1ull << 28;
 
+// The device's used index. Acquire: the ring entry and the response bytes that it
+// announces are read after it, never before (virtio 1.0, 2.6.14; the shared queue in
+// virtio_queue.cpp reads it the same way). A volatile read alone gives that order on
+// x86 only.
+u16 UsedIdx()
+{
+    return __atomic_load_n(&g_cq.used_hdr->idx, __ATOMIC_ACQUIRE);
+}
+
 // Wait until the device publishes a used-ring entry. False past the budget.
 bool WaitControlqUsed()
 {
@@ -720,7 +729,7 @@ bool WaitControlqUsed()
     const u64 spin_cap = (start_ns != 0) ? kControlqSpinCap : kControlqSpinCapNoClock;
     for (u64 spins = 0; spins < spin_cap; ++spins)
     {
-        if (g_cq.used_hdr->idx != g_cq.last_used_idx)
+        if (UsedIdx() != g_cq.last_used_idx)
             return true;
         asm volatile("pause" ::: "memory");
         // Read the clock every 64th round: an HPET-backed read is an uncached
@@ -734,7 +743,7 @@ bool WaitControlqUsed()
     }
     // One last look: this CPU may have been preempted past the budget while
     // the reply arrived.
-    return g_cq.used_hdr->idx != g_cq.last_used_idx;
+    return UsedIdx() != g_cq.last_used_idx;
 }
 
 // Poison the queue: the device may still own descriptor 0 and both DMA
@@ -995,7 +1004,7 @@ bool SubmitControlq(u32 req_len, u32 resp_len, u32* resp_bytes_out)
         return false;
     }
     const u16 expected_used_idx = static_cast<u16>(g_cq.last_used_idx + 1);
-    if (g_cq.used_hdr->idx != expected_used_idx)
+    if (UsedIdx() != expected_used_idx)
     {
         arch::SerialWrite("[virtio-gpu] submit: used-ring index jumped; controlq faulted\n");
         MarkControlqFaulted();
