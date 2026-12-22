@@ -266,6 +266,7 @@ struct FakeTransport
     u32 sink_set_calls = 0u;
     u32 sink_clear_calls = 0u;
     bool detach_during_set_rx_sinks = false;
+    bool refuse_cmds = false; // the transport itself turns commands away
     std::vector<std::vector<u8>> cmds;
     std::vector<std::vector<u8>> acls;
 
@@ -273,6 +274,8 @@ struct FakeTransport
     {
         auto* self = static_cast<FakeTransport*>(ctx);
         std::lock_guard<std::mutex> lk(self->mu);
+        if (self->refuse_cmds)
+            return false;
         self->cmds.emplace_back(cmd, cmd + len);
         return true;
     }
@@ -1293,7 +1296,242 @@ void TestConnectionParameterUpdate()
     t.AckQueuedCommands(bd);
     EmitCommandStatus(t, 0x1Au, kOpConnUpdate);
     EXPECT_TRUE(ask(good) == accepted);
+
+    // The transport refuses the command at once: the peer is not told that an
+    // update is coming, and is not locked out either.
+    t.AckQueuedCommands(bd);
+    EmitCommandStatus(t, 0x1Au, kOpConnUpdate);
+    t.refuse_cmds = true;
+    EXPECT_TRUE(ask(good) == refused);
+    t.refuse_cmds = false;
+    EXPECT_TRUE(ask(good) == accepted);
     BtHostDetach(t.Make());
+}
+
+// Answer the commands from index `from` on, once each; a scan start gets
+// `scan_status`, scan parameters get `params_status`.
+void AckFrom(FakeTransport& t, usize from, u8 scan_status = 0u, u8 params_status = 0u)
+{
+    for (usize i = from; i < CmdMark(t); ++i)
+    {
+        std::vector<u8> c;
+        {
+            std::lock_guard<std::mutex> lk(t.mu);
+            c = t.cmds[i];
+        }
+        const u16 op = static_cast<u16>(c[0] | (c[1] << 8u));
+        u8 status = 0u;
+        if (op == kOpScanEnable && c[3] == 1u)
+            status = scan_status;
+        else if (op == kOpScanParams)
+            status = params_status;
+        t.EmitEvent({kEvtCommandComplete, 4u, 1u, c[0], c[1], status});
+    }
+}
+
+// Attach and leave one bonded, disconnected keyboard behind. Returns the index
+// of the first command after its link went away; nothing from there on is answered.
+usize AttachWithSleepingKeyboard(FakeTransport& t, const LeAddress& kbd)
+{
+    const u8 bd[6] = {0x48u, 0x42u, 0x43u, 0x44u, 0x45u, 0x46u};
+    EXPECT_TRUE(BtHostAttach(t.Make()));
+    t.AckQueuedCommands(bd);
+    PairAndAuthorizeLink(t, 0x0060u, bd, kbd.addr);
+    EXPECT_TRUE(BtHidLinkAuthorized(0x0060u));
+    t.AckQueuedCommands(bd);
+    const usize mark = CmdMark(t);
+    EmitDisconnection(t, 0x0060u, 0x13u);
+    Nudge(t);
+    return mark;
+}
+
+// The controller refuses to scan, or its answer is lost. The host must not
+// believe that it scans: without adverts nothing would ever reconnect.
+void TestFailedScanStartIsRetried()
+{
+    const LeAddress kbd{0u, {0x39u, 0x32u, 0x33u, 0x34u, 0x35u, 0x36u}};
+    enum class Failure
+    {
+        EnableRefused,
+        ParamsRefused,
+        EnableLost,
+    };
+    for (const Failure f : {Failure::EnableRefused, Failure::ParamsRefused, Failure::EnableLost})
+    {
+        FakeTransport t;
+        usize mark = AttachWithSleepingKeyboard(t, kbd);
+        if (f == Failure::EnableLost)
+        {
+            t.EmitEvent({kEvtCommandComplete, 4u, 1u, static_cast<u8>(kOpScanParams & 0xFFu),
+                         static_cast<u8>(kOpScanParams >> 8u), 0u});
+            EXPECT_EQ(ScanStarts(t, mark), static_cast<usize>(1u));
+            mark = CmdMark(t);
+            AdvanceMs(2500u); // the command watchdog gives up on it
+            Nudge(t);
+        }
+        else
+        {
+            AckFrom(t, mark, f == Failure::EnableRefused ? 0x0Cu : 0u, f == Failure::ParamsRefused ? 0x0Cu : 0u);
+            EXPECT_EQ(ScanStarts(t, mark), static_cast<usize>(1u));
+            // Refused as "disallowed": an attempt whose cancel was lost may still run.
+            EXPECT_EQ(CmdsWithOpcode(t, kOpCreateConnCancel, mark).size(),
+                      static_cast<usize>(f == Failure::EnableRefused ? 1u : 0u));
+            mark = CmdMark(t);
+        }
+        for (u32 i = 0u; i < 5u; ++i)
+            Nudge(t);
+        EXPECT_EQ(ScanStarts(t, mark), static_cast<usize>(0u)); // not on every event
+        AdvanceMs(3000u);
+        Nudge(t);
+        AckFrom(t, mark);
+        EXPECT_EQ(ScanStarts(t, mark), static_cast<usize>(1u));
+
+        // Now it runs, so it is left alone, and the keyboard comes back.
+        mark = CmdMark(t);
+        AdvanceMs(60000u);
+        Nudge(t);
+        AckFrom(t, mark);
+        EXPECT_EQ(ScanStarts(t, mark), static_cast<usize>(0u));
+        EmitAdvert(t, kLeAdvInd, kbd, kHidAd);
+        AckFrom(t, mark);
+        EXPECT_TRUE(ConnectsTo(t, mark, kbd));
+        BtHostDetach(t.Make());
+    }
+
+    // A controller that never agrees is asked again and again, but slowly.
+    FakeTransport t;
+    const usize start = AttachWithSleepingKeyboard(t, kbd);
+    AckFrom(t, start, 0x0Cu);
+    for (u32 second = 0u; second < 60u; ++second)
+    {
+        const usize mark = CmdMark(t);
+        AdvanceMs(1000u);
+        Nudge(t);
+        AckFrom(t, mark, 0x0Cu);
+    }
+    EXPECT_TRUE(ScanStarts(t, start) >= 10u);
+    EXPECT_TRUE(ScanStarts(t, start) <= 40u);
+    BtHostDetach(t.Make());
+}
+
+// `bt forget` while the stored key is in use: the link may not become trusted
+// any more, and it must end even if the command queue was full at that moment.
+void TestForgottenLinkStaysUntrusted()
+{
+    const LeAddress kbd{0u, {0x38u, 0x32u, 0x33u, 0x34u, 0x35u, 0x36u}};
+    for (const bool queue_full : {false, true})
+    {
+        FakeTransport t;
+        usize mark = AttachWithSleepingKeyboard(t, kbd);
+        AckFrom(t, mark);
+        mark = CmdMark(t);
+        usize cursor = 0u;
+        (void)ExtractPdus(t, &cursor, kL2capCidAtt);
+        EmitConnectionComplete(t, 0x00u, 0x0061u, kbd);
+        if (queue_full)
+        {
+            for (u32 i = 0u; i < 20u; ++i)
+                EXPECT_TRUE(BtHostStartDiscovery());
+        }
+        const u64 dropped = BtHostStatsRead().hci_cmds_dropped;
+        EXPECT_TRUE(BtHostForget(kbd));
+        EXPECT_EQ(BtHostStatsRead().hci_cmds_dropped > dropped, queue_full);
+        t.EmitEvent({kEvtEncryptionChange, 4u, 0x00u, 0x61u, 0x00u, 0x01u});
+        EXPECT_FALSE(BtHidLinkAuthorized(0x0061u));
+        EXPECT_TRUE(ExtractPdus(t, &cursor, kL2capCidAtt).empty()); // no GATT discovery
+        EXPECT_FALSE(BtHostConfirm(0x0061u, true));
+        AckFrom(t, mark);
+        Nudge(t);
+        AckFrom(t, mark);
+        EXPECT_TRUE(t.SawDisconnect(0x0061u, kHciReasonRemoteUserTerminated));
+        EXPECT_EQ(BtHostStatsRead().smp_bonds, static_cast<u32>(0u));
+        BtHostDetach(t.Make());
+    }
+}
+
+// `bt forget` while an automatic reconnect runs, and the link beats the cancel:
+// nobody asked for a new pairing.
+void TestForgetWithdrawsReconnect()
+{
+    const LeAddress kbd{0u, {0x36u, 0x32u, 0x33u, 0x34u, 0x35u, 0x36u}};
+    FakeTransport t;
+    usize mark = AttachWithSleepingKeyboard(t, kbd);
+    AckFrom(t, mark);
+    mark = CmdMark(t);
+    EmitAdvert(t, kLeAdvInd, kbd, kHidAd);
+    AckFrom(t, mark);
+    EXPECT_TRUE(ConnectsTo(t, mark, kbd));
+    EXPECT_TRUE(BtHostForget(kbd));
+    usize cursor = 0u;
+    (void)ExtractPdus(t, &cursor, kL2capCidSmp);
+    mark = CmdMark(t);
+    EmitConnectionComplete(t, 0x00u, 0x0062u, kbd);
+    AckFrom(t, mark);
+    EXPECT_TRUE(ExtractPdus(t, &cursor, kL2capCidSmp).empty());
+    EXPECT_TRUE(t.SawDisconnect(0x0062u, kHciReasonRemoteUserTerminated));
+    BtHostDetach(t.Make());
+}
+
+// Anyone can trigger an automatic attempt with a copied address, so it must not
+// keep the user from connecting.
+void TestUserConnectBeatsReconnect()
+{
+    const LeAddress kbd{0u, {0x35u, 0x32u, 0x33u, 0x34u, 0x35u, 0x36u}};
+    const LeAddress mouse{1u, {0x34u, 0x32u, 0x33u, 0x34u, 0x35u, 0xF6u}};
+    enum class End
+    {
+        Cancelled,
+        CancelLost,
+        LinkWins,
+        WantedLinkWins,
+    };
+    for (const End end : {End::Cancelled, End::CancelLost, End::LinkWins, End::WantedLinkWins})
+    {
+        FakeTransport t;
+        usize mark = AttachWithSleepingKeyboard(t, kbd);
+        AckFrom(t, mark);
+        mark = CmdMark(t);
+        EmitAdvert(t, kLeAdvInd, kbd, kHidAd);
+        AckFrom(t, mark);
+        EXPECT_TRUE(ConnectsTo(t, mark, kbd));
+
+        mark = CmdMark(t);
+        const LeAddress& wanted = (end == End::WantedLinkWins) ? kbd : mouse;
+        EXPECT_TRUE(BtHostConnect(wanted));
+        EXPECT_FALSE(BtHostConnect(mouse)); // one at a time
+        AckFrom(t, mark);
+        EXPECT_EQ(CmdsWithOpcode(t, kOpCreateConnCancel, mark).size(), static_cast<usize>(1u));
+        EXPECT_TRUE(CmdsWithOpcode(t, kOpCreateConn, mark).empty()); // not before the cancel is through
+        if (end == End::Cancelled)
+        {
+            EmitConnectionComplete(t, 0x02u, 0u, kbd);
+        }
+        else if (end == End::CancelLost)
+        {
+            AdvanceMs(3000u);
+            Nudge(t);
+        }
+        else
+        {
+            EmitConnectionComplete(t, 0x00u, 0x0063u, kbd);
+        }
+        AckFrom(t, mark);
+        const usize creates = CmdsWithOpcode(t, kOpCreateConn, mark).size();
+        EXPECT_EQ(creates, static_cast<usize>(end == End::WantedLinkWins ? 0u : 1u));
+        EXPECT_EQ(ConnectsTo(t, mark, mouse), end != End::WantedLinkWins);
+        EXPECT_FALSE(t.SawDisconnect(0x0063u, kHciReasonRemoteUserTerminated));
+
+        // It is the user's attempt now: it gets the longer deadline.
+        if (end == End::Cancelled)
+        {
+            mark = CmdMark(t);
+            AdvanceMs(10000u);
+            Nudge(t);
+            EXPECT_TRUE(CmdsWithOpcode(t, kOpCreateConnCancel, mark).empty());
+            EXPECT_FALSE(BtHostConnect(kbd));
+        }
+        BtHostDetach(t.Make());
+    }
 }
 
 } // namespace
@@ -1311,6 +1549,10 @@ int main()
     TestDiscoveryListsNearbyDevices();
     TestAttRequestsAreAnswered();
     TestConnectionParameterUpdate();
+    TestFailedScanStartIsRetried();
+    TestForgottenLinkStaysUntrusted();
+    TestForgetWithdrawsReconnect();
+    TestUserConnectBeatsReconnect();
     TestConcurrentAttachDetachAndEventsTsan();
     return ::duetos_host_test::finish_main("bt_host_security");
 }

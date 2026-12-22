@@ -454,6 +454,61 @@ void TestMalformed()
     EXPECT_FALSE(m.HandleEvent(nullptr, 0));
 }
 
+// Only the result of the last scan command says whether the controller scans.
+void TestScanResults()
+{
+    g_cmds.clear();
+    g_sink_ok = true;
+    LeConnManager m;
+    m.Reset();
+    m.SetCommandSink(Sink, nullptr);
+    m.Tick(1000u);
+    auto done = [&](u16 ocf, u8 status)
+    {
+        const u16 op = HciOpcode(kOgfLeController, ocf);
+        const auto e = Evt(kEvtCommandComplete, {1, static_cast<u8>(op & 0xFF), static_cast<u8>(op >> 8), status});
+        (void)m.HandleEvent(e.data(), static_cast<u32>(e.size()));
+    };
+    EXPECT_TRUE(m.StartScan(true, 0x60, 0x30, true));
+    EXPECT_TRUE(m.StartScan(false, 0x200, 0x30, false)); // restart: stop, parameters, start
+    REQUIRE(g_cmds.size() == 5u);
+    done(kOcfLeSetScanParameters, 0x0C);
+    done(kOcfLeSetScanEnable, 0x0C);
+    done(kOcfLeSetScanEnable, 0x0C); // the stop
+    EXPECT_TRUE(m.State() == LeManagerState::Scanning);
+    done(kOcfLeSetScanParameters, 0x00);
+    done(kOcfLeSetScanEnable, 0x00);
+    EXPECT_TRUE(m.State() == LeManagerState::Scanning);
+    done(kOcfLeSetScanEnable, 0x00); // answers nothing
+    EXPECT_TRUE(m.State() == LeManagerState::Scanning);
+
+    // The final start is refused: idle, and no new start for a moment.
+    EXPECT_TRUE(m.StartScan(true, 0x60, 0x30, true));
+    done(kOcfLeSetScanEnable, 0x00);
+    done(kOcfLeSetScanParameters, 0x00);
+    done(kOcfLeSetScanEnable, 0x1F);
+    EXPECT_TRUE(m.State() == LeManagerState::Idle);
+    EXPECT_FALSE(m.StartScan(true, 0x60, 0x30, true));
+    m.Tick(1500u);
+    EXPECT_FALSE(m.StartScan(true, 0x60, 0x30, true));
+    // The answer may be the only thing that got lost, so the retry and a
+    // connection attempt both stop the scan first.
+    g_cmds.clear();
+    m.Tick(4000u);
+    EXPECT_TRUE(m.StartScan(true, 0x60, 0x30, true));
+    REQUIRE(g_cmds.size() == 3u);
+    EXPECT_EQ(Op(g_cmds[0]), HciOpcode(kOgfLeController, kOcfLeSetScanEnable));
+    EXPECT_EQ(g_cmds[0][3], 0);
+
+    // A refused stop while idle changes nothing.
+    done(kOcfLeSetScanEnable, 0x00);
+    done(kOcfLeSetScanParameters, 0x00);
+    done(kOcfLeSetScanEnable, 0x00);
+    EXPECT_TRUE(m.StopScan());
+    done(kOcfLeSetScanEnable, 0x0C);
+    EXPECT_TRUE(m.State() == LeManagerState::Idle);
+}
+
 } // namespace
 
 int main()
@@ -463,5 +518,6 @@ int main()
     TestLifecycle();
     TestCancelAndFailures();
     TestMalformed();
+    TestScanResults();
     return duetos_host_test::finish_main("bt_le_conn");
 }
