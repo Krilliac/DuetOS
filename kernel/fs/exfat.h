@@ -91,6 +91,9 @@ inline constexpr u32 kMaxDirentSetSlots = 32;
 /// Hard bound on clusters traversed in any directory cluster stream
 /// (guards against hostile or cyclic FAT tables; strictly <= kMaxChainClusters).
 inline constexpr u32 kMaxDirClusters = 1024;
+/// The format's limit for one directory in bytes (exFAT specification). A
+/// cluster may be 32 MiB, so the cluster limit alone would allow 32 GiB.
+inline constexpr u64 kMaxDirBytes = 256ull << 20;
 /// Backwards-compatible alias for root-directory cluster traversal cap.
 inline constexpr u32 kMaxRootDirClusters = kMaxDirClusters;
 
@@ -521,6 +524,7 @@ struct DirEntry
 struct Volume
 {
     u32 block_handle;
+    u32 block_generation; // BlockDeviceGeneration at mount; every transfer checks it
     u64 partition_offset_bytes;
     u64 volume_length_sectors;
     u32 fat_offset_sectors;

@@ -511,6 +511,8 @@ i64 Fat32CreateInRoot(const Volume* v, const char* name, const void* buf, u64 le
 /// Returns true on success, false if the file is not found or
 /// I/O fails mid-way. On partial failure the on-disk state MAY
 /// be inconsistent — v0 has no journaling.
+/// A directory is refused, as in Fat32DeleteAtPath and Fat32DeleteAtPathIf;
+/// Fat32RmdirAtPath removes one.
 bool Fat32DeleteInRoot(const Volume* v, const char* name);
 
 /// Flush the volume's underlying block device. Routes through

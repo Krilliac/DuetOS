@@ -33,6 +33,18 @@ namespace duetos::fs::ntfs
 namespace
 {
 
+// Every transfer of a volume names the device generation it was probed on: a
+// block handle is a slot number, and after a hot swap it names another disk.
+i32 VolRead(const Volume& v, u64 lba, u32 count, void* buf)
+{
+    return drivers::storage::BlockDeviceReadForGeneration(v.block_handle, v.block_generation, lba, count, buf);
+}
+
+i32 VolWrite(const Volume& v, u64 lba, u32 count, const void* buf)
+{
+    return drivers::storage::BlockDeviceWriteForGeneration(v.block_handle, v.block_generation, lba, count, buf);
+}
+
 using namespace internal;
 using ::duetos::core::Err;
 using ::duetos::core::ErrorCode;
@@ -215,11 +227,11 @@ Result<void> WriteRunStreamBytes(const Volume& v, const DataRun* runs, u32 run_c
             const bool full_aligned = (in_sector == 0 && (avail % bps) == 0);
             if (!full_aligned)
             {
-                if (drivers::storage::BlockDeviceRead(v.block_handle, lba, u32(need_sectors), g_w_io_stage) < 0)
+                if (VolRead(v, lba, u32(need_sectors), g_w_io_stage) < 0)
                     return Err{ErrorCode::IoError};
             }
             ByteCopy(g_w_io_stage + in_sector, src + written, avail);
-            if (drivers::storage::BlockDeviceWrite(v.block_handle, lba, u32(need_sectors), g_w_io_stage) < 0)
+            if (VolWrite(v, lba, u32(need_sectors), g_w_io_stage) < 0)
                 return Err{ErrorCode::IoError};
 
             written += avail;
@@ -306,7 +318,7 @@ Result<void> WriteMftRecordInternal(Volume& v, u64 record_num, const u8* rec)
         return Err{ErrorCode::InvalidArgument};
     if (v.total_sectors != 0 && rec_end_lba > v.total_sectors)
         return Err{ErrorCode::IoError};
-    if (drivers::storage::BlockDeviceWrite(v.block_handle, rec_lba, sectors_per_rec, g_w_stage_rec) < 0)
+    if (VolWrite(v, rec_lba, sectors_per_rec, g_w_stage_rec) < 0)
         return Err{ErrorCode::IoError};
     return {};
 }
@@ -2669,6 +2681,7 @@ Result<void> NtfsFormatOwnedForTest(u32 block_handle, u64 total_sectors, u16 byt
     NtfsGuard guard;
     if (block_handle >= drivers::storage::BlockDeviceCount())
         return Err{ErrorCode::InvalidArgument};
+    const u32 generation = drivers::storage::BlockDeviceGeneration(block_handle);
     if (!drivers::storage::BlockDeviceIsWritable(block_handle))
         return Err{ErrorCode::PermissionDenied};
     const u32 dev_bps = drivers::storage::BlockDeviceSectorSize(block_handle);
@@ -2740,6 +2753,7 @@ Result<void> NtfsFormatOwnedForTest(u32 block_handle, u64 total_sectors, u16 byt
     // Build synthetic Volume handle temporarily for staging `$MFT` / `$LogFile` / `$Bitmap`.
     Volume tmp_vol{};
     tmp_vol.block_handle = block_handle;
+    tmp_vol.block_generation = generation;
     tmp_vol.bytes_per_sector = bytes_per_sector;
     tmp_vol.sectors_per_cluster = sectors_per_cluster;
     tmp_vol.mft_record_size = mft_record_size;

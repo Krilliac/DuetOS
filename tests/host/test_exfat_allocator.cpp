@@ -65,10 +65,6 @@ u32 BlockDeviceSectorSize(u32)
 {
     return kSector;
 }
-u32 BlockDeviceGeneration(u32)
-{
-    return 1;
-}
 u64 BlockDeviceSectorCount(u32)
 {
     return g_disk.size() / kSector;
@@ -102,6 +98,28 @@ i32 BlockDeviceFlush(u32)
     return 0;
 }
 void BlockOwnedRegionAdd(u32, u64, u64, const char*) {}
+u32 BlockDeviceGeneration(u32)
+{
+    return 1;
+}
+i32 BlockDeviceReadForGeneration(u32 handle, u32, u64 lba, u32 count, void* buf)
+{
+    return BlockDeviceRead(handle, lba, count, buf);
+}
+i32 BlockDeviceWriteForGeneration(u32 handle, u32, u64 lba, u32 count, const void* buf)
+{
+    return BlockDeviceWrite(handle, lba, count, buf);
+}
+i32 BlockDeviceFlushForGeneration(u32 handle, u32)
+{
+    return BlockDeviceFlush(handle);
+}
+bool BlockOwnedRegionAddForGeneration(u32 handle, u32, u64 first, u64 count, const char* tag)
+{
+    BlockOwnedRegionAdd(handle, first, count, tag);
+    return true;
+}
+
 } // namespace duetos::drivers::storage
 
 namespace duetos::arch

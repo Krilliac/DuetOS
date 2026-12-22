@@ -12910,3 +12910,23 @@ target_sources(test_gwa_usb_mix PRIVATE
     "${CMAKE_SOURCE_DIR}/../../kernel/drivers/audio/hda_pcm.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/usb_audio.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/audio/audio_backend.cpp")
+
+# s-disk-safety: which disks the virtio-blk boot self-test may write to.
+add_host_test(virtio_blk_selftest_scratch)
+target_compile_definitions(test_virtio_blk_selftest_scratch PRIVATE DUETOS_HOST_TEST=1)
+add_test(NAME vblk_scratch_marker COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-vblk-scratch-marker.py")
+
+# s-disk-safety: the real exfat.cpp against a disk that is swapped under a
+# mount, and against a root directory longer than the format allows.
+foreach(exfat_case exfat_stale_device exfat_dir_bound)
+    add_host_test(${exfat_case})
+    target_compile_definitions(test_${exfat_case} PRIVATE DUETOS_HOST_TEST=1)
+    target_sources(test_${exfat_case} PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/fs/exfat.cpp")
+    add_dependencies(test_${exfat_case} duetos_exfat_host_rust)
+    target_link_libraries(test_${exfat_case} PRIVATE "${DUETOS_EXFAT_HOST_STATICLIB}")
+    set_property(TARGET test_${exfat_case} APPEND PROPERTY LINK_DEPENDS "${DUETOS_EXFAT_HOST_STATICLIB}")
+endforeach()
+host_kernel_function(exfat_stale_device fs/mount.cpp "MountId VfsMountForeignExfatReadOnly" exfat_stale_mount_foreign)
+if(TARGET test_dp_fat32_security)
+    host_kernel_function(dp_fat32_security fs/mount.cpp "MountId VfsMountForeignFat32ReadOnly" dp_fat32_mount_foreign)
+endif()

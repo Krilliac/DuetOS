@@ -97,9 +97,10 @@ inline i32 BlockDeviceRead(u32, u64 lba, u32 count, void* buf)
     return 0;
 }
 
+// Like the real layer, every *ForGeneration call refuses expected generation 0.
 inline i32 BlockDeviceReadForGeneration(u32 handle, u32 expected_generation, u64 lba, u32 count, void* buf)
 {
-    if (expected_generation != 0u && BlockDeviceGeneration(handle) != expected_generation)
+    if (expected_generation == 0u || BlockDeviceGeneration(handle) != expected_generation)
         return -1;
     return BlockDeviceRead(handle, lba, count, buf);
 }
@@ -129,7 +130,7 @@ inline i32 BlockDeviceFlush(u32)
 
 inline i32 BlockDeviceFlushForGeneration(u32 handle, u32 expected_generation)
 {
-    if (expected_generation != 0u && BlockDeviceGeneration(handle) != expected_generation)
+    if (expected_generation == 0u || BlockDeviceGeneration(handle) != expected_generation)
         return -1;
     return BlockDeviceFlush(handle);
 }
@@ -141,7 +142,7 @@ inline i32 BlockDeviceDiscard(u32, u64, u32)
 
 inline i32 BlockDeviceDiscardForGeneration(u32 handle, u32 expected_generation, u64 lba, u32 count)
 {
-    if (expected_generation != 0u && BlockDeviceGeneration(handle) != expected_generation)
+    if (expected_generation == 0u || BlockDeviceGeneration(handle) != expected_generation)
         return -1;
     return BlockDeviceDiscard(handle, lba, count);
 }
@@ -159,7 +160,7 @@ inline u32 PartitionBlockDeviceCreate(const char*, u32, u64, u64)
 inline u32 PartitionBlockDeviceCreateForGeneration(const char* name, u32 parent_handle, u32 expected_parent_generation,
                                                    u64 first_lba, u64 last_lba, u32* out_child_generation = nullptr)
 {
-    if (expected_parent_generation != 0u && BlockDeviceGeneration(parent_handle) != expected_parent_generation)
+    if (expected_parent_generation == 0u || BlockDeviceGeneration(parent_handle) != expected_parent_generation)
         return kBlockHandleInvalid;
     const u32 h = PartitionBlockDeviceCreate(name, parent_handle, first_lba, last_lba);
     if (out_child_generation != nullptr)
@@ -184,7 +185,7 @@ inline void BlockOwnedRegionAdd(u32, u64, u64, const char*) {}
 
 inline bool BlockOwnedRegionAddForGeneration(u32 handle, u32 expected_generation, u64, u64, const char*)
 {
-    return expected_generation == 0u || BlockDeviceGeneration(handle) == expected_generation;
+    return expected_generation != 0u && BlockDeviceGeneration(handle) == expected_generation;
 }
 
 inline ::duetos::core::Result<void> TryBlockDeviceRead(u32 handle, u64 lba, u32 count, void* buf)

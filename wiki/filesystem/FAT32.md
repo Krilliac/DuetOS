@@ -555,6 +555,12 @@ W = write, F = flush:
 | Rename over | delete dst (above) -> rename | as above, never neither |
 | Mkdir / dir growth | zeroed cluster + EOC -> F -> record / link | |
 
+A file delete (`Fat32DeleteAtPath`, `Fat32DeleteAtPathIf`,
+`Fat32DeleteInRoot`) refuses a directory, empty or not; only
+`Fat32RmdirAtPath` removes one, after its empty check under the same guard
+hold. Linux `unlink` then answers `EISDIR` and Win32 `DeleteFile`
+`ERROR_ACCESS_DENIED`.
+
 Measured flushes per operation (host test `TestFlushCountsPerOp`, no discard
 / discard): create 1, append 1, shrink 3/4, truncate-to-0 2/3, rename 2,
 delete 2/3, the volume's first mutation of a mount +1, a privileged

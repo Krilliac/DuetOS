@@ -19851,3 +19851,21 @@ Rejected:
 Rejected:
 - Sizing in the print loop and never printing a function that was not sized at boot. That stops the late sizing but leaves the MSI-X check without data on a release boot.
 - Sizing on demand in `PciValidateMsixBar`. The other devices already have drivers by then.
+
+### The virtio-blk self-test writes only to a marked disk (2026-12-21, s-disk-safety)
+
+- `VirtioBlkSelfTest` writes only when sector 0 starts with the marker that `tools/qemu/make-scratch-disk.sh` puts there; any other disk gets the read-only lanes. This replaces the rule "no partition signature" of the 2026-06-10 IRQ-completion entry. See [Virtio](../drivers/Virtio.md).
+
+Rejected:
+- Recognising foreign content (file system and container signatures): the list is never complete, and a miss costs the user's data.
+- Taking an empty sector 0 as "unused": several file systems leave it empty.
+- Saving and restoring the old sectors: a reset in between still loses them.
+
+### DuetFS compares names that share a CRC32 in passes, not in pairs (2026-12-22, s-disk-safety)
+
+- `count_duplicate_dirent_names` splits all colliding names by their next eight bytes, one pass over the directory at a time. The result stays exact and the work is bounded by the name length. See [DuetFS](../filesystem/DuetFS.md).
+
+Rejected:
+- A limit per hash group with "corrupt" beyond it: such names are valid, and any program that may write to a volume could make a directory unreadable.
+- A second, unkeyed hash: it only moves the collision.
+- Keeping all names in memory: up to 1.8 MiB per listing.

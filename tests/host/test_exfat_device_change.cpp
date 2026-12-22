@@ -10,6 +10,8 @@
 //   2. A directory that grew by a cluster shows the entries in it.
 //   3. A FAT write does not put back the entries from before the change.
 //   4. Without a change the FAT is still read once, not per call.
+//   5. The volume of the old mount reads nothing and writes nothing; mounting
+//      again shows the disk as it is now.
 
 #include "arch/x86_64/serial.h"
 #include "drivers/storage/block.h"
@@ -89,7 +91,23 @@ i32 BlockDeviceFlush(u32)
 {
     return 0;
 }
+i32 BlockDeviceReadForGeneration(u32 handle, u32 expected, u64 lba, u32 count, void* buf)
+{
+    return expected == g_generation ? BlockDeviceRead(handle, lba, count, buf) : -1;
+}
+i32 BlockDeviceWriteForGeneration(u32 handle, u32 expected, u64 lba, u32 count, const void* buf)
+{
+    return expected == g_generation ? BlockDeviceWrite(handle, lba, count, buf) : -1;
+}
+i32 BlockDeviceFlushForGeneration(u32 handle, u32 expected)
+{
+    return expected == g_generation ? BlockDeviceFlush(handle) : -1;
+}
 void BlockOwnedRegionAdd(u32, u64, u64, const char*) {}
+bool BlockOwnedRegionAddForGeneration(u32, u32 expected, u64, u64, const char*)
+{
+    return expected == g_generation;
+}
 } // namespace duetos::drivers::storage
 
 namespace duetos::arch
@@ -256,13 +274,6 @@ bool Mount(Volume* vol)
     return true;
 }
 
-// The disk was unplugged and came back: AHCI and NVMe give it its old handle,
-// and the slot's generation moved once for the detach and once for the attach.
-void Replug()
-{
-    g_generation += 2u;
-}
-
 struct Fixture
 {
     Layout l{};
@@ -270,6 +281,22 @@ struct Fixture
     DirEntry file{};
     u32 c[3] = {}; // the file's clusters
 };
+
+// The disk was unplugged and came back: AHCI and NVMe give it its old handle,
+// and the slot's generation moved once for the detach and once for the attach.
+void Unplug()
+{
+    g_generation += 2u;
+}
+
+// The same, and the volume belongs to the new generation. A real mount would
+// also drop the caches; without that, only the generation they were stored under
+// keeps the old FAT entries out, which is what the cases below look at.
+void Replug(Fixture* f)
+{
+    Unplug();
+    f->vol.block_generation = g_generation;
+}
 
 // A.TXT: three clusters holding '0', '1', '2'.
 bool SetUp(Fixture* f)
@@ -325,7 +352,7 @@ void TestChainChangedWhileUnplugged()
     REQUIRE(SetUp(&f));
     EXPECT_TRUE(ReadHeads(f, 0, 3) == "012");
     MoveTheTail(f);
-    Replug();
+    Replug(&f);
     EXPECT_TRUE(ReadHeads(f, 0, 3) == "0nm");
 }
 
@@ -337,7 +364,7 @@ void TestChainPositionIsForgottenToo()
     REQUIRE(SetUp(&f));
     EXPECT_TRUE(ReadHeads(f, 0, 3) == "012");
     MoveTheTail(f);
-    Replug();
+    Replug(&f);
     EXPECT_TRUE(ReadHeads(f, 2, 1) == "m");
 }
 
@@ -368,7 +395,7 @@ void TestDirectoryGrewWhileUnplugged()
     Store32(FatEntry(f.l, f.l.root), 70u);
     Store32(FatEntry(f.l, 70u), 0xFFFFFFFFu);
     SetUsed(f.l, 70u);
-    Replug();
+    Replug(&f);
     EXPECT_TRUE(ExfatFindByPath(&f.vol, "A.TXT", &e));
 }
 
@@ -378,7 +405,7 @@ void TestFatWriteKeepsTheNewEntries()
     REQUIRE(SetUp(&f));
     EXPECT_TRUE(ReadHeads(f, 0, 3) == "012");
     MoveTheTail(f);
-    Replug();
+    Replug(&f);
     const std::vector<u8> data(2u * kSector, 'c');
     EXPECT_EQ(ExfatCreateInRoot(&f.vol, "C.TXT", data.data(), data.size()), static_cast<i64>(data.size()));
     EXPECT_EQ(Fat(f.l, f.c[0]), 60u);
@@ -391,12 +418,34 @@ void TestUnchangedDiskReadsTheFatOnce()
 {
     Fixture f;
     REQUIRE(SetUp(&f));
-    Replug();
+    Replug(&f);
     EXPECT_TRUE(ReadHeads(f, 0, 3) == "012");
     const u64 before = g_fat_reads;
     for (u32 i = 0; i < 10u; ++i)
         EXPECT_TRUE(ReadHeads(f, 0, 3) == "012");
     EXPECT_EQ(g_fat_reads, before);
+}
+
+void TestOldVolumeIsRefused()
+{
+    Fixture f;
+    REQUIRE(SetUp(&f));
+    EXPECT_TRUE(ReadHeads(f, 0, 3) == "012");
+    MoveTheTail(f);
+    Unplug();
+    const std::vector<u8> before = g_disk;
+    EXPECT_TRUE(ReadHeads(f, 0, 3) == "<failed>");
+    EXPECT_TRUE(ReadHeads(f, 2, 1) == "<failed>");
+    DirEntry e{};
+    EXPECT_FALSE(ExfatFindByPath(&f.vol, "A.TXT", &e));
+    const std::vector<u8> data(2u * kSector, 'c');
+    EXPECT_TRUE(ExfatCreateInRoot(&f.vol, "C.TXT", data.data(), data.size()) < 0);
+    EXPECT_TRUE(ExfatWriteInPlace(&f.vol, &f.file, 0, data.data(), data.size()) < 0);
+    EXPECT_TRUE(g_disk == before);
+
+    REQUIRE(Mount(&f.vol));
+    REQUIRE(ExfatFindByPath(&f.vol, "A.TXT", &f.file));
+    EXPECT_TRUE(ReadHeads(f, 0, 3) == "0nm");
 }
 
 } // namespace
@@ -408,5 +457,6 @@ int main()
     TestDirectoryGrewWhileUnplugged();
     TestFatWriteKeepsTheNewEntries();
     TestUnchangedDiskReadsTheFatOnce();
+    TestOldVolumeIsRefused();
     return ::duetos_host_test::finish_main("exfat_device_change");
 }

@@ -402,7 +402,7 @@ side reads `src/ffi.rs`.
 | `duetfs_mkfs(dev)` | Format the device. Wipes superblock + bitmap + node table; creates the root dir. |
 | `duetfs_lookup(dev, path, path_max, out)` | Resolve a path; fill `LookupResult{kind, node_id, size_bytes, child_count, mode}` (20 bytes; `mode` is `Node::mode()`, 0 on a miss). |
 | `duetfs_read_file(dev, node_id, off, dst, dst_max, out_copied)` | Copy file bytes into `dst`. |
-| `duetfs_readdir(dev, dir_node_id, start_index, out, out_max, out_count)` | Page a directory's children into `DirEntry[]{node_id, kind, size_bytes, name_len, name}`. Advance `start_index` by `out_count` until it returns 0. |
+| `duetfs_readdir(dev, dir_node_id, start_index, out, out_max, out_count)` | Page a directory's children into `DirEntry[]{node_id, kind, size_bytes, name_len, name}`. Advance `start_index` by `out_count` until it returns 0. Two equal names make the directory corrupt; the check (`count_duplicate_dirent_names`) reads each block at most `NAME_MAX / 8` more times, also when many names share a CRC32. |
 | `duetfs_write_at(dev, node_id, off, src, src_max, out_written)` | Write bytes; auto-grow file if needed. |
 | `duetfs_write_at_no_hole(dev, node_id, off, src, src_max, out_written)` | Like `duetfs_write_at`, but checks `off <= node.size_bytes` under the same metadata lock hold and returns `kStatusInvalid` without modifying the file if `off` lies past live EOF (Win32 `SYS_FILE_WRITE_AT` positional write). |
 | `duetfs_write_in_place(dev, node_id, off, src, src_max, out_written)` | Like `duetfs_write_at`, but never extends past live `node.size_bytes` (`*out_written` reports the short count, 0 at/after EOF), checked under the same metadata lock hold (Linux page-cache writeback). |

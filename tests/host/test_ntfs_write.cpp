@@ -56,6 +56,7 @@ struct HostDisk
     u32 flush_count = 0;
     u32 write_calls = 0;
     u32 fail_write_at_call = 0xFFFFFFFFu;
+    u32 generation = 1; // goes up when the disk is replaced
     const char* name = "ram0";
 };
 
@@ -1022,7 +1023,79 @@ void BlockOwnedRegionAdd(u32 handle, u64 first_lba, u64 count, const char* tag)
     g_owned_regions.push_back(OwnedRegionRecord{handle, first_lba, count, tag});
 }
 
+u32 BlockDeviceGeneration(u32 handle)
+{
+    return handle < g_disk_count ? g_disks[handle].generation : 0u;
+}
+
+// As drivers/storage/block.cpp: expected generation 0 is refused, not "any".
+i32 BlockDeviceReadForGeneration(u32 handle, u32 expected, u64 lba, u32 count, void* buf)
+{
+    if (expected == 0u || expected != BlockDeviceGeneration(handle))
+        return -1;
+    return BlockDeviceRead(handle, lba, count, buf);
+}
+
+i32 BlockDeviceWriteForGeneration(u32 handle, u32 expected, u64 lba, u32 count, const void* buf)
+{
+    if (expected == 0u || expected != BlockDeviceGeneration(handle))
+        return -1;
+    return BlockDeviceWrite(handle, lba, count, buf);
+}
+
+i32 BlockDeviceFlushForGeneration(u32 handle, u32 expected)
+{
+    if (expected == 0u || expected != BlockDeviceGeneration(handle))
+        return -1;
+    return BlockDeviceFlush(handle);
+}
+
+bool BlockOwnedRegionAddForGeneration(u32 handle, u32 expected, u64 first_lba, u64 count, const char* tag)
+{
+    if (expected == 0u || expected != BlockDeviceGeneration(handle))
+        return false;
+    BlockOwnedRegionAdd(handle, first_lba, count, tag);
+    return true;
+}
+
 } // namespace duetos::drivers::storage
+
+// A block handle is a slot number: once the disk behind it was replaced, the
+// volume must neither read nor write the new one, whatever is on it.
+void TestVolumeStopsAfterDeviceSwap()
+{
+    ResetHostEnv();
+    auto r = NtfsCreateOwnedVolumeInRam("swap", 1024, 512, 1, 1024, 1024);
+    EXPECT_TRUE(static_cast<bool>(r));
+    Volume* v = NtfsVolumeByHandleMutable(r.value());
+    EXPECT_TRUE(v != nullptr);
+    if (v == nullptr)
+        return;
+    u64 ref = 0;
+    u64 done = 0;
+    std::vector<u8> payload(3000, 0x42);
+    EXPECT_TRUE(static_cast<bool>(NtfsCreateFile(*v, "/one.txt", false, &ref)));
+    EXPECT_TRUE(static_cast<bool>(NtfsWriteFile(*v, ref, 0, payload.data(), payload.size(), &done)));
+    u8 rec[kMaxMftRecordSize] = {};
+    DataLocation data{};
+    EXPECT_TRUE(static_cast<bool>(NtfsReadMftRecord(*v, ref, rec)));
+    EXPECT_TRUE(static_cast<bool>(NtfsResolveData(*v, rec, &data)));
+
+    HostDisk& d = g_disks[r.value()];
+    ++d.generation;
+    const std::vector<u8> new_disk = d.bytes;
+    const u32 writes = d.write_calls;
+    const u32 flushes = d.flush_count;
+    std::vector<u8> back(payload.size());
+    EXPECT_FALSE(static_cast<bool>(NtfsReadFile(*v, rec, data, 0, back.data(), back.size(), &done)));
+    EXPECT_FALSE(static_cast<bool>(NtfsReadMftRecord(*v, ref, rec)));
+    EXPECT_FALSE(static_cast<bool>(NtfsWriteFile(*v, ref, 0, payload.data(), payload.size(), &done)));
+    EXPECT_FALSE(static_cast<bool>(NtfsCreateFile(*v, "/two.txt", false, &ref)));
+    EXPECT_FALSE(static_cast<bool>(NtfsDeleteFile(*v, "/one.txt")));
+    EXPECT_EQ(d.write_calls, writes);
+    EXPECT_EQ(d.flush_count, flushes);
+    EXPECT_TRUE(d.bytes == new_disk);
+}
 
 int main()
 {
@@ -1039,6 +1112,7 @@ int main()
     TestLogFileJournalAndRollbackOnErrors();
     TestWriteFileNoHoleRefusesPastLiveEof();
     TestWriteFileReportsSizeBeforeUnderLock();
+    TestVolumeStopsAfterDeviceSwap();
 
     EXPECT_FALSE(g_dma_on_stack_detected);
     return duetos_host_test::finish_main("ntfs_write");

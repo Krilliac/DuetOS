@@ -13,17 +13,21 @@
  *   - gm:s23:11: Fat32ReplaceAtPathPreservingOld rejects non-canonical path
  *     aliases (./, //, trailing /) without deleting the live file.
  *   - gm:s23:22: Fat32Trim skips v->root_cluster even if FAT[root_cluster] == 0.
+ *   - The file operations (delete, truncate, append, write) refuse a directory;
+ *     only Fat32RmdirAtPath removes one, and only when it is empty.
  */
 
 #include "drivers/storage/block.h"
 #include "fs/fat32.h"
 #include "fs/fat32_internal.h"
+#include "fs/mount.h"
 #include "fs/system_reserved.h"
 #include "host_test_helper.h"
 #include "log/klog.h"
 #include "mm/kheap.h"
 
 #include <atomic>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -305,6 +309,28 @@ void LogAWith2Values(LogLevel, LogArea, const char*, const char*, const char*, u
 {
 }
 } // namespace duetos::core
+
+// VfsMountForeignFat32ReadOnly from kernel/fs/mount.cpp, with a mount table that is
+// full: every backend mount has to be rolled back.
+namespace duetos::fs
+{
+namespace
+{
+bool ValidMountPoint(const char* p)
+{
+    return p != nullptr && p[0] == '/';
+}
+MountId MountPinnedImpl(const char*, FsType, u32, u32, u64, bool)
+{
+    return kInvalidMountId;
+}
+} // namespace
+const MountEntry* VfsMountFind(const char*)
+{
+    return nullptr;
+}
+#include "dp_fat32_mount_foreign.inc"
+} // namespace duetos::fs
 
 namespace
 {
@@ -695,6 +721,118 @@ void TestAuditLogSystemReserved()
     EXPECT_FALSE(Fat32RenameAtPathOverwrite(v, "/AUDIT.LOG", "/STOLEN.LOG"));
 }
 
+u32 RawFatEntry(const Volume* v, u32 cluster)
+{
+    const u64 lba = v->reserved_sectors + static_cast<u64>(cluster) * 4u / kSectorBytes;
+    const u8* p = SectorForWrite(v->block_handle, lba) + (cluster * 4u) % kSectorBytes;
+    return p[0] | (static_cast<u32>(p[1]) << 8) | (static_cast<u32>(p[2]) << 16) |
+           ((static_cast<u32>(p[3]) & 0x0Fu) << 24);
+}
+
+// ---------------------------------------------------------------------------
+// 7. A file operation on a directory is refused and changes nothing
+// ---------------------------------------------------------------------------
+void TestFileOperationsRefuseDirectory()
+{
+    enum class Op
+    {
+        DeleteAtPath,
+        DeleteAtPathIf,
+        DeleteInRoot,
+        TruncateAtPath,
+        TruncateInRoot,
+        AppendAtPath,
+        AppendInRoot,
+        WriteAtPath,
+    };
+    for (const Op op : {Op::DeleteAtPath, Op::DeleteAtPathIf, Op::DeleteInRoot, Op::TruncateAtPath, Op::TruncateInRoot,
+                        Op::AppendAtPath, Op::AppendInRoot, Op::WriteAtPath})
+    {
+        ResetAll();
+        const u32 h = MakeDisk(0u, kBpbSectors);
+        EXPECT_TRUE(Fat32Format(h, kBpbSectors));
+        u32 vol_idx = 0;
+        EXPECT_TRUE(Fat32Probe(h, &vol_idx));
+        const Volume* v = Fat32Volume(vol_idx);
+        EXPECT_TRUE(v != nullptr);
+        if (v == nullptr)
+            return;
+        const char kData[] = "payload";
+        EXPECT_TRUE(Fat32MkdirAtPath(v, "/D"));
+        EXPECT_EQ(Fat32CreateAtPath(v, "/D/F.TXT", kData, 7), static_cast<i64>(7));
+        DirEntry dir{};
+        EXPECT_TRUE(Fat32LookupPath(v, "/D", &dir));
+        EXPECT_TRUE(dir.first_cluster >= 2u && RawFatEntry(v, dir.first_cluster) != 0u);
+
+        const auto allow_all = [](const Volume*, const DirEntry&, void*) -> bool { return true; };
+        bool applied = true;
+        switch (op)
+        {
+        case Op::DeleteAtPath:
+            applied = Fat32DeleteAtPath(v, "/D");
+            break;
+        case Op::DeleteAtPathIf:
+            applied = Fat32DeleteAtPathIf(v, "/D", allow_all, nullptr) == Fat32GuardedStatus::Ok;
+            break;
+        case Op::DeleteInRoot:
+            applied = Fat32DeleteInRoot(v, "D");
+            break;
+        case Op::TruncateAtPath:
+            applied = Fat32TruncateAtPath(v, "/D", 0) >= 0;
+            break;
+        case Op::TruncateInRoot:
+            applied = Fat32TruncateInRoot(v, "D", 0) >= 0;
+            break;
+        case Op::AppendAtPath:
+            applied = Fat32AppendAtPath(v, "/D", kData, 7) >= 0;
+            break;
+        case Op::AppendInRoot:
+            applied = Fat32AppendInRoot(v, "D", kData, 7) >= 0;
+            break;
+        case Op::WriteAtPath:
+            applied = Fat32WriteAtPath(v, "/D", 0, kData, 7) >= 0;
+            break;
+        }
+        if (applied)
+            std::fprintf(stderr, "file operation %d accepted a directory\n", static_cast<int>(op));
+        EXPECT_FALSE(applied);
+        DirEntry after{};
+        DirEntry file{};
+        EXPECT_TRUE(Fat32LookupPath(v, "/D", &after));
+        EXPECT_EQ(after.first_cluster, dir.first_cluster);
+        EXPECT_EQ(after.size_bytes, dir.size_bytes);
+        EXPECT_TRUE(RawFatEntry(v, dir.first_cluster) != 0u);
+        EXPECT_TRUE(Fat32LookupPath(v, "/D/F.TXT", &file));
+
+        // Rmdir still refuses it while it holds a file, and removes it after.
+        EXPECT_FALSE(Fat32RmdirAtPath(v, "/D"));
+        EXPECT_TRUE(Fat32DeleteAtPath(v, "/D/F.TXT"));
+        EXPECT_TRUE(Fat32RmdirAtPath(v, "/D"));
+        EXPECT_FALSE(Fat32LookupPath(v, "/D", &after));
+        EXPECT_EQ(RawFatEntry(v, dir.first_cluster), 0u);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 8. A foreign mount that fails gives back the volume slot it took
+// ---------------------------------------------------------------------------
+void TestFailedForeignMountFreesItsSlot()
+{
+    ResetAll();
+    const u32 h = MakeDisk(0u, kBpbSectors);
+    EXPECT_TRUE(Fat32Format(h, kBpbSectors));
+    u32 idx = 0;
+    EXPECT_TRUE(Fat32MountForeignReadOnly(h, &idx));
+    EXPECT_EQ(duetos::fs::VfsMountForeignFat32ReadOnly("/mnt/x", h), duetos::fs::kInvalidMountId);
+    EXPECT_TRUE(Fat32Volume(idx) != nullptr); // same disk: the volume was not this call's
+
+    // Another disk on the same handle. Its volume belongs to the failed call.
+    g_disks[h].generation += 2u;
+    EXPECT_EQ(duetos::fs::VfsMountForeignFat32ReadOnly("/mnt/x", h), duetos::fs::kInvalidMountId);
+    for (u32 i = 0; i < kMaxVolumes; ++i)
+        EXPECT_TRUE(Fat32Volume(i) == nullptr);
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -714,6 +852,10 @@ int main(int argc, char** argv)
         TestTrimSkipsZeroedRootCluster();
     if (want("audit_log_reserved"))
         TestAuditLogSystemReserved();
+    if (want("file_op_on_directory"))
+        TestFileOperationsRefuseDirectory();
+    if (want("failed_foreign_mount"))
+        TestFailedForeignMountFreesItsSlot();
 
     return duetos_host_test::finish_main("dp_fat32_security");
 }
