@@ -24,7 +24,7 @@ def main() -> int:
 
     runtime_pos = body.index("ScopedProcessRuntimeAccess runtime_access(proc)")
     lookup_pos = body.index("ProcessFindDllBaseByName(proc, kname)")
-    load_pos = body.index("DllLoadResult dl = DllLoad")
+    load_pos = body.index("DllLoadAtFreeBase(bytes, len, proc->as")
     bind_pos = body.index("PeResolveImportsForLoadedImage(dl.image.file")
     publish_pos = body.index("ProcessRegisterDllImage(proc, dl.image)")
     require(runtime_pos < lookup_pos, "runtime admission must precede DLL-table lookup")
@@ -126,7 +126,7 @@ def main() -> int:
     )
     require(lib_guard is not None, "/lib runtime load must ask the host's Exploit Guard rule")
     require(
-        lib_guard is not None and lib_guard.start() < body.index("DllLoadResult dl = DllLoad"),
+        lib_guard is not None and lib_guard.start() < load_pos,
         "/lib Exploit Guard check must precede the map",
     )
     for label_keyed in ("host_image = proc->name", "GuardAdmitDllImage(proc->name"):
@@ -150,6 +150,13 @@ def main() -> int:
         "ExploitGuardHostName(guard_host_name, program_name)" in loader,
         "PeLoad must key the image set on the spawner-supplied Exploit Guard host name",
     )
+
+    # One base picker: a loader that calls DllLoad with a delta of its own is a
+    # second copy of the placement loop.
+    for source in ("kernel/syscall/syscall.cpp", "kernel/proc/spawn.cpp", "kernel/loader/sxs_dll.cpp"):
+        text = (ROOT / source).read_text(encoding="utf-8")
+        require(re.search(r"\bDllLoad\(", text) is None, f"{source} must place DLLs through DllLoadAtFreeBase")
+        require("DllLoadAtFreeBase(" in text, f"{source} lost its DllLoadAtFreeBase call")
 
     print("[runtime-dll-load-contract] PASS (ASLR-aware serialized map -> bind -> publish + lifecycle contract)")
     return 0
