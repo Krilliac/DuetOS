@@ -91,7 +91,7 @@ class AddressSpaceWriteLeaseContract(unittest.TestCase):
             "bool AddressSpaceCommitUserReservationReplacingOwnedRange(",
             "bool AddressSpaceReleaseUserReservation(",
             "bool ProtectOwnedUserLeaf(",
-            "bool UnmapBorrowedRange(",
+            "bool AddressSpaceUnmapBorrowedRangeExpected(",
             "bool UnmapOwnedUserPageInternal(",
         )
         for signature in direct_signatures:
