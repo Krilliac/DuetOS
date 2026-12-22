@@ -97,7 +97,7 @@ from two ABI front-ends (native + Win32). See
 
 `PE.text: call [__imp_send]` ->
 `ws2_32!send` (translator DLL in `userland/libs/ws2_32/`) ->
-`SYS_SOCK_SEND` marshal -> `int 0x80` ->
+`SYS_SOCKET_OP` marshal -> `int 0x80` ->
 kernel syscall dispatch -> kernel net stack -> e1000 TX ring ->
 packet on wire. Same kernel send backend that native sockets use.
 

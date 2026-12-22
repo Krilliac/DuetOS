@@ -52,7 +52,7 @@ our scheduler, and our syscalls.
 ```
 PE .text:  call [__imp_send]
    -> ws2_32!send                     (translator DLL: userland/libs/ws2_32/)
-   -> Win32 calling convention -> SYS_SOCK_SEND marshal
+   -> Win32 calling convention -> SYS_SOCKET_OP marshal
    -> int 0x80
    -> kernel syscall dispatch          kernel/syscall/syscall.cpp
    -> net stack send path              kernel/net/
