@@ -77,6 +77,7 @@ enum class FrameKind : u8
     SuperCall,
     FieldInit,
     Delete,
+    OptChain,
 };
 
 } // namespace
@@ -1387,6 +1388,15 @@ Result<void> PushExpr(Interp& I, const AstNode* n, Env* env, bool& immediate, Js
         f->phase = 0;
         return {};
     }
+    case Ast::OptChain:
+    {
+        JS_TRY_ASSIGN(EvalFrame * f, AllocFrame(I));
+        f->kind = FrameKind::OptChain;
+        f->node = n;
+        f->env = env;
+        f->phase = 0;
+        return {};
+    }
     case Ast::Assign:
     {
         JS_TRY_ASSIGN(EvalFrame * f, AllocFrame(I));
@@ -1934,6 +1944,19 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
             hasResult = true;
         };
 
+        // `link` is a `?.` link and its object (or callee) is missing: drop every
+        // frame of the chain and finish the chain itself. Each frame above it is a
+        // link still waiting for its object, so none holds arguments or a scope.
+        auto endsChain = [&](const AstNode* link, const JsValue& object)
+        {
+            if (link->op != Op::Optional || !IsNullish(object))
+                return false;
+            while (TopFrame(I).kind != FrameKind::OptChain)
+                I.frameTop--;
+            completeWith(TopFrame(I).node->boolVal ? JsValue::Bool(true) : JsValue::Undefined());
+            return true;
+        };
+
         auto pushChildExpr = [&](const AstNode* child, Env* cenv)
         {
             bool imm = false;
@@ -2279,13 +2302,25 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
             }
             break;
 
-        case FrameKind::Member:
+        case FrameKind::OptChain:
             if (f.phase == 0)
             {
                 f.phase = 1;
                 pushChildExpr(n->a, env);
             }
             else
+            {
+                completeWith(result);
+            }
+            break;
+
+        case FrameKind::Member:
+            if (f.phase == 0)
+            {
+                f.phase = 1;
+                pushChildExpr(n->a, env);
+            }
+            else if (!endsChain(n, result))
             {
                 Result<JsValue> mr = GetMember(I, result, n->str, n->strLen);
                 if (!mr)
@@ -2303,6 +2338,8 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
             }
             else if (f.phase == 1)
             {
+                if (endsChain(n, result))
+                    break;
                 f.valA = result;
                 f.phase = 2;
                 pushChildExpr(n->b, env);
@@ -2613,6 +2650,8 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
             }
             else if (f.phase == 1) // Member callee: got obj
             {
+                if (endsChain(ce, result))
+                    break;
                 f.valA = result;
                 Result<JsValue> m = GetMember(I, result, ce->str, ce->strLen);
                 if (!m)
@@ -2633,6 +2672,8 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
             }
             else if (f.phase == 2) // Index callee: got obj
             {
+                if (endsChain(ce, result))
+                    break;
                 f.valA = result;
                 f.phase = 3;
                 pushChildExpr(ce->b, env);
@@ -2667,6 +2708,8 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
             }
             else if (f.phase == 5) // Evaluate args[idx] or dispatch
             {
+                if (f.idx == 0 && endsChain(n, f.valB))
+                    break;
                 if (f.idx < n->kidCount)
                 {
                     const AstNode* arg = n->kids[f.idx];
@@ -3557,6 +3600,8 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
             }
             if (f.phase == 1)
             {
+                if (endsChain(t, result))
+                    break;
                 f.valA = result;
                 if (t->kind == Ast::Index)
                 {

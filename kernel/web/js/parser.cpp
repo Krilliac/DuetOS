@@ -1941,6 +1941,8 @@ AstNode* ParseNewExpr(Parser& p)
             callee = idx;
         }
     }
+    if (p.Is(Tok::QuestionDot))
+        p.Fail("an optional chain cannot be constructed with 'new'");
     if (!p.ok)
         return nullptr;
     AstNode* call = p.Node(Ast::Call);
@@ -2005,33 +2007,24 @@ AstNode* ParsePostfix(Parser& p)
     AstNode* e = p.Is(Tok::KwNew) ? ParseNewExpr(p) : (p.Is(Tok::KwSuper) ? ParseSuper(p) : ParsePrimary(p));
     if (!p.ok)
         return nullptr;
+    bool inChain = false; // a `?.` was seen: the rest of the links belong to its chain
     for (;;)
     {
         if (p.Is(Tok::TemplateStr))
         {
+            if (inChain)
+            {
+                p.Fail("a template cannot follow an optional chain");
+                return nullptr;
+            }
             e = ParseTaggedTemplate(p, e);
             if (!p.ok)
                 return nullptr;
             continue;
         }
-        if (p.Is(Tok::Dot))
-        {
-            p.Adv();
-            if (!IsIdentName(p.Kind()))
-            {
-                p.Fail("expected property name after '.'");
-                return nullptr;
-            }
-            AstNode* m = p.Node(Ast::Member);
-            if (!m)
-                return nullptr;
-            m->a = e;
-            m->str = p.Cur().start;
-            m->strLen = p.Cur().len;
-            p.Adv();
-            e = m;
-        }
-        else if (p.Is(Tok::LBracket))
+        const bool optional = p.Accept(Tok::QuestionDot);
+        inChain = inChain || optional;
+        if (p.Is(Tok::LBracket))
         {
             p.Adv();
             AstNode* idx = p.Node(Ast::Index);
@@ -2053,12 +2046,41 @@ AstNode* ParsePostfix(Parser& p)
             p.Expect(Tok::RParen, "expected ')'");
             e = call;
         }
+        else if (optional || p.Accept(Tok::Dot))
+        {
+            if (!IsIdentName(p.Kind()))
+            {
+                p.Fail("expected property name after '.'");
+                return nullptr;
+            }
+            AstNode* m = p.Node(Ast::Member);
+            if (!m)
+                return nullptr;
+            m->a = e;
+            m->str = p.Cur().start;
+            m->strLen = p.Cur().len;
+            p.Adv();
+            e = m;
+        }
         else
         {
             break;
         }
         if (!p.ok)
             return nullptr;
+        if (optional)
+            e->op = Op::Optional;
+    }
+    if (inChain)
+    {
+        // Not an assignment or `++` target: a chain may have no reference at all.
+        // GAP: `(a?.b)()` calls with `this` undefined instead of `a` -- keep the
+        // parentheses in the tree when a page needs it.
+        AstNode* chain = p.Node(Ast::OptChain);
+        if (!chain)
+            return nullptr;
+        chain->a = e;
+        e = chain;
     }
     // Postfix increment/decrement: x++ / x-- — yields the OLD value.
     // ES2023 §13.4 [no LineTerminator here] ++ / --: if a line terminator
@@ -2136,7 +2158,19 @@ AstNode* ParseUnary(Parser& p)
             return nullptr;
         p.Adv();
         n->a = ParseUnary(p);
-        return p.ok ? n : nullptr;
+        if (!p.ok)
+            return nullptr;
+        if (n->a->kind == Ast::OptChain && !n->a->boolVal)
+        {
+            // Delete the chain's last link, inside the chain: `delete a?.b` is
+            // true without touching anything when `a` is null.
+            AstNode* chain = n->a;
+            n->a = chain->a;
+            chain->a = n;
+            chain->boolVal = true;
+            return chain;
+        }
+        return n;
     }
     default:
         break;
@@ -2174,7 +2208,9 @@ AstNode* ParseBinary(Parser& p, int minBp)
         if (bi.op == Op::None || bi.bp < minBp || (bi.op == Op::In && p.noIn))
             break;
         Op op = bi.op;
-        if (op == Op::Pow && (lhs->kind == Ast::Unary || lhs->kind == Ast::Delete) && lhs != p.parenExpr)
+        const bool bareUnary =
+            lhs->kind == Ast::Unary || lhs->kind == Ast::Delete || (lhs->kind == Ast::OptChain && lhs->boolVal);
+        if (op == Op::Pow && bareUnary && lhs != p.parenExpr)
         {
             p.Fail("a unary operand of '**' needs parentheses");
             return nullptr;

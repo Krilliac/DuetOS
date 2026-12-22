@@ -78,6 +78,10 @@ enum class Ast : u8
     ArrayPat,    // parser-internal destructuring patterns (lowered before the
     ObjectPat,   //   interpreter sees them; never evaluated)
     Delete,      // delete a  (a = Member / Index / other)
+    // A whole `a?.b.c(d)` chain (a = its last link). A Member / Index / Call
+    // link with op == Optional ends the chain when its object is null or
+    // undefined; the result is then undefined, or true for `delete` (boolVal).
+    OptChain,
 };
 
 // Operator tag shared by Unary/Binary/Logical/Assign.
@@ -138,6 +142,7 @@ enum class Op : u8
     AssignAnd, // `&&=`, `||=` and `??=` write only when the
     AssignOr,  // right-hand side is evaluated
     AssignNullish,
+    Optional, // marks a `?.` link inside an OptChain
 };
 
 struct AstNode

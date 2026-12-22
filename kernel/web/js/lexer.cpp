@@ -946,6 +946,11 @@ Tok ScanOperator(Scanner& sc)
     case '?':
         if (eat('?'))
             return eat('=') ? Tok::NullishEq : Tok::Nullish;
+        if (d == '.' && !(sc.Peek(1) >= '0' && sc.Peek(1) <= '9')) // `c?.5:1` is a conditional
+        {
+            sc.Adv();
+            return Tok::QuestionDot;
+        }
         return Tok::Question;
     case '+':
         if (d == '+')

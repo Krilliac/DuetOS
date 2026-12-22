@@ -159,6 +159,8 @@ enum class Tok : u8
     NullishEq, // ??=
     AndAndEq,  // &&=
     OrOrEq,    // ||=
+
+    QuestionDot, // ?.
 };
 
 // Kept to 32 bytes: a script's whole token array sits in the page's small JS
