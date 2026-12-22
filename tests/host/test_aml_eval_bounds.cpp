@@ -18,6 +18,7 @@
 #include "mm/page.h"
 #include "time/timekeeper.h"
 
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -39,6 +40,7 @@ struct Object
 };
 std::map<std::string, Object> g_objects;
 u64 g_counter_reads = 0;
+u64 g_counter_writes = 0;
 constexpr u64 kRunawayReads = 3'000'000;
 
 void Define(const char* path, AmlObjectKind kind, Bytes body)
@@ -50,8 +52,13 @@ void Define(const char* path, AmlObjectKind kind, Bytes body)
     g_objects[path] = std::move(o);
 }
 
-bool CountingRegion(void*, bool, u64, u32, u64* value)
+bool CountingRegion(void*, bool write, u64, u32, u64* value)
 {
+    if (write)
+    {
+        ++g_counter_writes;
+        return true;
+    }
     if (++g_counter_reads > kRunawayReads)
     {
         std::fprintf(stderr, "FAIL: the evaluation does not stop (%llu counter reads)\n",
@@ -92,6 +99,7 @@ void Reset()
 {
     g_objects.clear();
     g_counter_reads = 0;
+    g_counter_writes = 0;
 }
 } // namespace
 
@@ -397,6 +405,76 @@ void TestStoppedOperandIsNotASuccess()
     Define("\\DEEP", AmlObjectKind::Method, Bytes{0x5B, 0x27} + sum);
     EXPECT_FALSE(AmlEvaluate("\\DEEP", nullptr, 0, &g_out).has_value());
 }
+
+// The value 0 of such an operand must not reach the hardware, a Name (it keeps
+// its value until the next boot) or the Notify queue either.
+void TestStoppedOperandHasNoEffect()
+{
+    Reset();
+    Define("\\SPIN", AmlObjectKind::Method, While(Bytes{0x5B, 0x22, 0x0B, 0xFF, 0xFF})); // over the Sleep limit
+    Define("\\KEEP", AmlObjectKind::Name, {0x0A, 7});
+    const Bytes acquire = Bytes{0x5B, 0x23} + Name("SPIN") + Bytes{0xFF, 0xFF};
+    const Bytes release = Bytes{0x5B, 0x27} + Name("SPIN");
+    const Bytes stall = Bytes{0x5B, 0x21} + Name("SPIN");
+    const Bytes sleep = Bytes{0x5B, 0x22} + Name("SPIN");
+    for (const Bytes& op : {acquire, release, stall, sleep, Block(0x12, kOne + release)})
+    {
+        const Bytes programs[] = {Bytes{0x70} + op + Name("CNTR"),  // Store(op, \CNTR)
+                                  Bytes{0x70} + op + Name("KEEP"),  // Store(op, \KEEP)
+                                  Bytes{0x80} + op + Name("CNTR"),  // Not(op, \CNTR)
+                                  Bytes{0x86} + Name("KEEP") + op}; // Notify(\KEEP, op)
+        for (const Bytes& program : programs)
+        {
+            Define("\\LAST", AmlObjectKind::Method, program);
+            EXPECT_FALSE(AmlEvaluate("\\LAST", nullptr, 0, &g_out).has_value());
+        }
+    }
+    EXPECT_EQ(g_counter_writes, 0u);
+    EXPECT_EQ(g_acpi_notify_ring.enqueued, 0u);
+    EXPECT_TRUE(AmlEvaluate("\\KEEP", nullptr, 0, &g_out).has_value());
+    EXPECT_EQ(g_out.integer, 7u);
+
+    // The same three do have an effect when nothing stopped the evaluation.
+    Define("\\SPIN", AmlObjectKind::Method, {0xA4, 0x01});
+    Define("\\GOOD", AmlObjectKind::Method,
+           Bytes{0x70} + release + Name("CNTR") + Bytes{0x70} + release + Name("KEEP") + Bytes{0x86} + Name("KEEP") +
+               release);
+    EXPECT_TRUE(AmlEvaluate("\\GOOD", nullptr, 0, &g_out).has_value());
+    EXPECT_EQ(g_counter_writes, 1u);
+    EXPECT_EQ(g_acpi_notify_ring.enqueued, 1u);
+    EXPECT_TRUE(AmlEvaluate("\\KEEP", nullptr, 0, &g_out).has_value());
+    EXPECT_EQ(g_out.integer, 0u);
+}
+
+// A method that is cut off anywhere is read up to its last byte, no further:
+// each piece sits in a heap block of its own size, for AddressSanitizer.
+void TestTruncatedMethodsStayInBounds()
+{
+    Reset();
+    Define("\\KEEP", AmlObjectKind::Name, {0x0A, 7});
+    const Bytes programs[] = {
+        Bytes{0x5B, 0x12} + Name("KEEP") + Bytes{0x60},                                // CondRefOf(\KEEP, Local0)
+        Bytes{0x86} + Name("KEEP") + Bytes{0x0A, 0x80},                                // Notify(\KEEP, 0x80)
+        Bytes{0x5B, 0x23} + Name("KEEP") + Bytes{0xFF, 0xFF},                          // Acquire(\KEEP, 0xFFFF)
+        Block(0xA0, Bytes{0x00, 0xA3}) + Block(0xA1, Bytes{0xA4, 0x01}),               // If (0) {} Else { Return(1) }
+        Bytes{0x70} + Block(0x11, Bytes{0x0A, 4, 1, 2, 3, 4}) + Bytes{0x60},           // Store(Buffer(4), Local0)
+        Bytes{0x70} + Block(0x13, Bytes{0x0A, 2, 0x0B, 1, 2, 0x01}) + Bytes{0x60},     // Store(VarPackage(2), Local0)
+        Bytes{0x70, 0x0D, 'a', 'b', 0x00, 0x60, 0x70, 0x0C, 1, 2, 3, 4, 0x61},         // String, DWord
+        Bytes{0x78, 0x0E, 1, 2, 3, 4, 5, 6, 7, 8, 0x01, 0x60, 0x61, 0x92, 0x93, 0, 0}, // Divide(QWord), LNotEqual
+        Bytes{0xA4, 0x2F, 2, 'K', 'E', 'E', 'P', 'K', 'E', 'E', 'P'},                  // Return(KEEP.KEEP)
+    };
+    for (const Bytes& program : programs)
+    {
+        for (size_t size = 1; size <= program.size(); ++size)
+        {
+            const Bytes piece(program.begin(), program.begin() + static_cast<std::ptrdiff_t>(size));
+            const bool ran = AmlEvaluateRaw(piece.data(), static_cast<u32>(size), nullptr, 0, &g_out).has_value();
+            EXPECT_TRUE(ran || size < program.size());
+        }
+    }
+    const Bytes cond_ref_of{0x5B, 0x12};
+    EXPECT_FALSE(AmlEvaluateRaw(cond_ref_of.data(), 2, nullptr, 0, &g_out).has_value());
+}
 } // namespace
 
 int main(int argc, char** argv)
@@ -413,7 +491,9 @@ int main(int argc, char** argv)
                                TestSelfReferringNameEnds,
                                TestElseIfLaddersRunAcrossCalls,
                                TestOneLongLoopCompletes,
-                               TestStoppedOperandIsNotASuccess};
+                               TestStoppedOperandIsNotASuccess,
+                               TestStoppedOperandHasNoEffect,
+                               TestTruncatedMethodsStayInBounds};
     constexpr int kCases = static_cast<int>(sizeof(cases) / sizeof(cases[0]));
     for (int i = 0; i < kCases; ++i)
     {
