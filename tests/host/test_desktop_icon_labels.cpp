@@ -361,8 +361,8 @@ int main()
         }
         if (hover_tile.x > wide_bar.x || hover_tile.x + hover_tile.w < wide_bar.x + wide_bar.w)
         {
-            std::fprintf(stderr, "theme %s: name bar %u+%u sticks out of the hover tile %u+%u\n", theme.name, wide_bar.x,
-                         wide_bar.w, hover_tile.x, hover_tile.w);
+            std::fprintf(stderr, "theme %s: name bar %u+%u, hover tile %u+%u\n", theme.name, wide_bar.x, wide_bar.w,
+                         hover_tile.x, hover_tile.w);
         }
         EXPECT_TRUE(wide_bar.w != 0u && hover_tile.x <= wide_bar.x &&
                     hover_tile.x + hover_tile.w >= wide_bar.x + wide_bar.w);
