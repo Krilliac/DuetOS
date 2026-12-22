@@ -105,17 +105,6 @@ constexpr u32 OverlayContrastInk(u32 bg_rgb)
     return (OverlayRgbLuma(bg_rgb) > 140u) ? 0x00111824u : 0x00F4F7FAu;
 }
 
-/// Ink (`0x00RRGGBB`) for text on a filled panel whose colour does not come
-/// from the same place as the ink: `preferred_rgb` when it stands out from
-/// `bg_rgb` (72 of 255 in luma, the rule of Settings' PickContrastingInk),
-/// otherwise the contrast-safe ink for that panel.
-constexpr u32 OverlayReadableInk(u32 bg_rgb, u32 preferred_rgb)
-{
-    const u32 bg = OverlayRgbLuma(bg_rgb);
-    const u32 ink = OverlayRgbLuma(preferred_rgb);
-    return ((bg > ink ? bg - ink : ink - bg) >= 72u) ? (preferred_rgb & 0x00FFFFFFu) : OverlayContrastInk(bg_rgb);
-}
-
 /// Derive an Aurora frosted-glass palette for Dark and Light themes while
 /// cleanly opting flat/Classic themes out (`aurora_glass == false`).
 constexpr OverlayFrostedPalette ComputeOverlayFrostedPalette(const OverlayFrostedThemeInput& in)

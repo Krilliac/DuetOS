@@ -13,6 +13,7 @@
 
 #include "host_test_helper.h"
 
+#include "drivers/video/contrast.h"
 #include "drivers/video/notify.h"
 
 #include <cmath>

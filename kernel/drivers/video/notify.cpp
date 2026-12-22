@@ -5,6 +5,7 @@
 #include "drivers/video/app_widgets/app_panel.h"
 #include "drivers/video/app_widgets/widget_group.h"
 #include "drivers/video/chrome_text.h"
+#include "drivers/video/contrast.h"
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/shadow.h"
 #include "drivers/video/sound_cue.h"
@@ -481,8 +482,10 @@ void NotifyRedraw()
         const u32 panel_rgb = KindPanelRgb(g_toast.kind, th.taskbar_accent);
         // The theme's banner ink is not chosen for this panel: High Contrast
         // has white ink and a yellow accent, and the fixed swatches are dark
-        // under a light theme's dark ink.
-        const u32 ink_rgb = OverlayReadableInk(panel_rgb, th.banner_fg);
+        // under a light theme's dark ink. Kept only where it reaches 4.5:1
+        // on the panel; a luma difference let white on Duet Classic's teal
+        // through at 1.86:1.
+        const u32 ink_rgb = PickReadableInk(th.banner_fg, panel_rgb, panel_rgb);
 
         BindNotifyOnce();
         const u32 text_x = box_x + padding_x;
