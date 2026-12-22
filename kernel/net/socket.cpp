@@ -2955,9 +2955,9 @@ bool SocketConnectUnix(u32 idx, const char* path, u32 path_len)
 
     flags = sync::SpinLockAcquire(g_sock_lock);
     if (!g_pool[idx].in_use || g_pool[idx].closing || StreamSocketBusyLocked(g_pool[idx]) ||
-        !g_pool[target_idx].in_use || g_pool[target_idx].closing ||
-        g_pool[target_idx].family != kSocketDomainUnix || g_pool[target_idx].generation != target_gen ||
-        !g_pool[target_idx].listening || g_pool[target_idx].loopback_pending_accept_idx != -1)
+        !g_pool[target_idx].in_use || g_pool[target_idx].closing || g_pool[target_idx].family != kSocketDomainUnix ||
+        g_pool[target_idx].generation != target_gen || !g_pool[target_idx].listening ||
+        g_pool[target_idx].loopback_pending_accept_idx != -1)
     {
         sync::SpinLockRelease(g_sock_lock, flags);
         ::duetos::ipc::PipeReleaseRead(static_cast<u32>(c2s_pipe));
