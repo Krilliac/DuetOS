@@ -11709,3 +11709,12 @@ host_kernel_function(linux_clear_tid_per_task sched/sched.cpp "[[noreturn]] void
 if(NOT MSVC)
     add_host_test(linux_signal_frame_from_rsp)
 endif()
+# d-linux-proc: SIGCHLD set to SIG_IGN or SA_NOCLDWAIT leaves no zombie row.
+add_host_test(linux_sigchld_ignore)
+host_kernel_function(linux_sigchld_ignore proc/process.cpp "void ClearLinuxChildRelationLocked" lsi_clear_relation)
+host_kernel_function(linux_sigchld_ignore proc/process.cpp "LinuxChildWaitResult ProcessClaimLinuxChild" lsi_claim)
+host_kernel_function(linux_sigchld_ignore proc/process.cpp "void LinuxFinalizeGroupExit" lsi_finalize)
+host_kernel_function(linux_sigchld_ignore proc/process.cpp "LinuxGroupExitStatus ProcessLinuxGroupExitStatus" lsi_group_exit_status)
+host_kernel_function(linux_sigchld_ignore proc/process.cpp "bool ProcessLinuxPublishGroupExit" lsi_publish)
+host_kernel_function(linux_sigchld_ignore proc/process.cpp "Process* QueueLinuxParentExit" lsi_queue_exit)
+host_kernel_function(linux_sigchld_ignore proc/process.cpp "bool ProcessRegisterLinuxChildRelation" lsi_register)
