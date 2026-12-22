@@ -924,6 +924,9 @@ void DrawModal(const ImageDescriptor& desc, const Report& r)
 
     fb::FramebufferDrawString(mx + 16, my + mh - 40, "Wait 1s: once [y Ent] always [a Ent] deny [n]", kHeaderRgb,
                               kBodyRgb);
+    // No compose follows while the prompt is up, so tell an adapter that
+    // shows only presented rectangles (virtio-gpu, SVGA II) itself.
+    fb::FramebufferPresentRect(mx, my, mw, mh);
 }
 
 void DrawModalDecision(const char* what, u32 rgb)
@@ -936,6 +939,7 @@ void DrawModalDecision(const char* what, u32 rgb)
     const u32 mx = (info.width > mw) ? (info.width - mw) / 2 : 0;
     const u32 my = (info.height > mh) ? (info.height - mh) / 2 : 0;
     fb::FramebufferDrawString(mx + 16, my + mh - 20, what, rgb, 0x101418);
+    fb::FramebufferPresentRect(mx, my, mw, mh);
 }
 
 // What the operator chose at the prompt.
