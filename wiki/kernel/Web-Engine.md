@@ -67,6 +67,36 @@ returns `ErrorCode::Overflow` once the frame descends within
 `kJsStackGuardMargin` of the slot's guard page. It measures bytes consumed
 via `__builtin_frame_address`, not a frame count.
 
+The margin must cover everything that runs between one check and the next:
+
+- The regular-expression compiler recurses once per group, so it checks at
+  every `(`. The depth cap (`kReMaxParseDepth`) alone allowed more than the
+  margin.
+- `name` and `length` of a bound function walk the chain of `bind()` calls in
+  a loop, one step of the budget per level.
+- Debug builds compile the engine, the CSS code and the layout with `-O2`
+  (`kernel/CMakeLists.txt`). At `-O0` single engine frames are 16 to 22 KiB
+  and a flex container takes 13 KiB, more than the margins leave.
+
+`tests/host/test_web_js_native_stack.cpp` runs the engine on a real 128 KiB
+stack slot, starting at every depth, and fails when a run passes the end. It
+uses the debug kernel's `-O2 -fstack-protector-all`, but the host compiler's
+frames differ from the kernel's, so its spare bytes are no kernel figure.
+`tools/debug/native-recursion-report.py` lists the call cycles without a check
+and the measured frame sizes of a build.
+
+The step budget also pays for work on text whose size the script chose, one
+step per 64 characters (`Interp::ChargeBulk`; what is left over counts towards
+the next call): searches, comparisons (the bytes compared), the walk to a
+UTF-16 index in non-ASCII text, and parsing (text to number in operators and
+`parseInt`/`parseFloat`, `JSON.parse`, `Date.parse`, `RegExp` patterns,
+`encodeURI`/`decodeURI`), `trim`, `console.log`, `split`, and
+`replace`/`replaceAll` (the replacement once per match, and the result). Plain
+copies are cheaper, one step per 512 bytes: string `+`, and the arena bytes any
+other native or DOM call leaves behind (**The step budget covers work inside a
+call** below). New natives that loop over a string or an array must call
+`Tick()` or `ChargeBulk()` too.
+
 The **parser** recurses on the native kernel stack (the Pratt expression
 chain *and* the statement-brace chain `ParseStatement`→`ParseBlock`,
 whose frame carries a 2 KiB `tmp[256]`). Because per-level byte cost
@@ -460,9 +490,8 @@ painted blank (those tabs get 512 KiB render arenas, the likely cause).
   `CallNative`, `hostGet` and `hostSet` dispatch points charges the arena bytes
   a call leaves behind, which covers every builtin that copies or serialises.
   Scans that allocate nothing charge themselves: array search / reverse / shift
-  / sort, string compare (`===`, `==`, `<`, `Object.is`, `startsWith`,
-  `endsWith`), index into non-ASCII text, trim and number parsing,
-  for-in and spread. A property lookup (get, set, `in`, `hasOwnProperty`,
+  / sort, for-in and spread, and the work on text listed under the stack checks
+  above. A property lookup (get, set, `in`, `hasOwnProperty`,
   `delete`, define) is charged by a `PropMeter` for the slots it saw along the
   whole prototype chain once they pass 256, and for the key bytes it compared
   or copied from 64 on; variable names are charged for their bytes too.

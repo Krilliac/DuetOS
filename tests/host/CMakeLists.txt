@@ -14292,3 +14292,28 @@ mouse_reader_steps(browser_download_dialog)
 add_host_test(pointer_withheld_press)
 target_compile_definitions(test_pointer_withheld_press PRIVATE DUETOS_HOST_TEST=1)
 mouse_reader_steps(pointer_withheld_press)
+
+# s-js-depth: the JS engine on a real 128 KiB kernel stack slot. The thread
+# stack is the thing measured, so AddressSanitizer, which moves locals off it
+# and pads the rest, stays out of these sources; -O2 and
+# -fstack-protector-all are how the debug kernel builds the engine
+# (kernel/CMakeLists.txt), and release frames are smaller. Another compiler
+# still lays out other frames: the kernel's own come from
+# tools/debug/native-recursion-report.py.
+if(UNIX)
+    add_host_test(web_js_native_stack)
+    target_include_directories(test_web_js_native_stack BEFORE PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/kstack_shim")
+    target_sources(test_web_js_native_stack PRIVATE ${DUETOS_HOST_WEB_JS_SOURCES})
+    target_compile_options(
+        test_web_js_native_stack
+        PRIVATE -O2 -fstack-protector-all -fno-sanitize=address,thread -Wno-conversion -Wno-sign-conversion
+    )
+    target_link_libraries(test_web_js_native_stack PRIVATE Threads::Threads)
+endif()
+add_test(NAME js_engine_stack_contract COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/../../tools/test/test-js-engine-stack-contract.py")
+# What indexing a non-ASCII string costs a page script.
+add_host_test(web_js_string_index)
+target_sources(test_web_js_string_index PRIVATE ${DUETOS_HOST_WEB_JS_SOURCES})
+if(NOT MSVC)
+    target_compile_options(test_web_js_string_index PRIVATE -Wno-conversion -Wno-sign-conversion)
+endif()

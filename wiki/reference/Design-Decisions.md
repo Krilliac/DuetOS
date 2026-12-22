@@ -20601,3 +20601,21 @@ Rejected:
 - Putting the focus of the download dialog on Cancel instead of a pause: a stray Enter would then throw the download away without a word, and a stray click on Save would still save.
 - A pause for every dialog: delete and overwrite prompts open under the user's own hand, and an Enter that is ignored there reads as a hang.
 - Treating every `a - b` with `a < b` as a range: `5 - 12` is a sum people type. Only two four-digit years (1000 to 2999) are read as a range.
+
+### Recursive web code is always optimised, and string walks are paid for (2026-12-22, s-js-depth)
+
+- **Debug kernels build `web/js`, the CSS code and the layout with `-O2`.** The stack checks reserve 24 KiB for scripts and 8 KiB for layout; `-O0` frames are larger than that. See [Web Engine](../kernel/Web-Engine.md).
+- **Finding a UTF-16 index in non-ASCII text costs one step per 64 units walked.** Each string remembers the character it looked up last and walks from there, forwards or backwards, or from the start when that is nearer. A loop that stays near one place, in either direction, costs what it costs over ASCII. One that keeps jumping between two distant places of the same text pays for every jump.
+- **Comparing strings costs one step per 64 bytes compared.** This holds for equality, ordering, `startsWith`, `endsWith`, the default sort and array searches. The charge follows the bytes looked at, not the length, so strings that differ early stay cheap.
+- **Turning text into a number costs one step per 64 characters**, wherever a script can do it: operators, loose equality, `isNaN`, `parseInt`, `parseFloat`, `JSON.parse`, `Date.parse`. Digits that can no longer change the result (the value is infinite, or the digit is too far behind the point) are only checked, not calculated, so 64 of them really are as cheap as a step.
+- **Comparisons, conversions, trims and copies share one charge function, `Interp::ChargeBulk`, and it carries the remainder.** Rounding each call down made any number of short comparisons or conversions free. The search loops of `indexOf`, `includes`, `split` and `replace` still count per call: a call costs steps of its own, so many short searches stay bounded.
+- **Joined with the metering of DP-16:** `StrictEquals` takes the `Interp` and charges the bytes it compared, so a caller cannot forget it. Only plain copies and arena growth use the cheaper rate (`kBulkBytesPerItem`, one step per 512 bytes).
+
+Rejected:
+- A larger margin for Debug builds only: it would need about 45 of the 128 KiB, and the two flavours would then stop a page at different depths.
+- A lower limit on nested groups in a pattern: the room left depends on the caller, so any fixed number is wrong for some of them.
+- A limit on the length of a `bind()` chain: the walk is linear and already counted.
+- Charging the walk without remembering the position: a page of ordinary Cyrillic or Chinese text would run out of steps in a plain loop.
+- An index table per string: memory for every string, and most are ASCII or read in order.
+- A second remembered position: 8 bytes in every string, for the few loops that read one long text from both ends.
+- A higher price per digit instead of skipping the arithmetic: a comparison of a long text that is no number at all would pay it too.

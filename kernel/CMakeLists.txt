@@ -147,6 +147,33 @@ if(CMAKE_BUILD_TYPE STREQUAL "Debug")
         acpi/aml_eval.cpp
         APPEND PROPERTY COMPILE_OPTIONS -O2
     )
+    # Web pages recurse through these on a 128 KiB kernel stack. At -O0 the
+    # interpreter loop, the builtin dispatcher and the flex layout take 22, 16
+    # and 13 KiB of stack each, more than the headroom the stack checks leave
+    # (kJsStackGuardMargin, kWebStackGuardMargin).
+    # tools/debug/native-recursion-report.py measures it.
+    set_property(SOURCE
+        web/css.cpp
+        web/css_apply.cpp
+        web/css_parse.cpp
+        web/css_ua.cpp
+        web/css_values.cpp
+        web/js/builtins.cpp
+        web/js/convert.cpp
+        web/js/engine.cpp
+        web/js/interp.cpp
+        web/js/lexer.cpp
+        web/js/object.cpp
+        web/js/parser.cpp
+        web/js/promise.cpp
+        web/js/regexp.cpp
+        web/js/regexp_exec.cpp
+        web/js/value.cpp
+        web/layout.cpp
+        web/layout_flex.cpp
+        web/layout_inline.cpp
+        APPEND PROPERTY COMPILE_OPTIONS -O2
+    )
 endif()
 
 # The browser fetch call chain (DoFetch -> FetchUrl -> HttpCachedPooledRequest ->
