@@ -966,9 +966,12 @@ bool ResolveDuetFsForMutation(core::Process*, const char*, u32*, char*, bool*, u
 {
     return false;
 }
-const fs::fat32::Volume* ResolveFat32ForMutation(core::Process*, const char*, char*)
+const fs::fat32::Volume* ResolveFat32ForMutation(core::Process*, const char* canon, char* leaf)
 {
-    return nullptr;
+    if (std::strncmp(canon, "/disk/0/", 8) != 0)
+        return nullptr;
+    std::strcpy(leaf, canon + 8);
+    return &g_fat_vol;
 }
 i64 RamVolChmodErrno(const char* path, u64 mode)
 {
@@ -1960,6 +1963,16 @@ void TestRamVolQuotaHooks()
     EXPECT_FALSE(fs::RamVolMkdir("/tmp/qh2"));
     EXPECT_FALSE(fs::RamVolCreate("/tmp/c", nullptr));
     EXPECT_FALSE(fs::RamVolStat("/tmp/c", nullptr, nullptr, nullptr));
+
+    // truncate(2) by path on FAT32 is refused over quota before it touches the
+    // volume, and refunds what a shrink frees.
+    ResetQuotaWorld();
+    g_fat_file.assign(10u, 'x');
+    EXPECT_EQ(DoTruncate(reinterpret_cast<u64>("/disk/0/qh"), 8192u), -122);
+    EXPECT_EQ(g_fat_trunc_checked_calls.load(), 0u);
+    g_tally = QuotaTally{};
+    EXPECT_EQ(DoTruncate(reinterpret_cast<u64>("/disk/0/qh"), 0u), 0);
+    EXPECT_EQ(g_tally.freed_bytes, 10);
 
     fs::quota::g_quota_hooks = nullptr;
 }
