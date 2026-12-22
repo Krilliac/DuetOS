@@ -346,11 +346,11 @@ constinit bool g_pending = false;
 constinit u64 g_revert_deadline_ticks = 0;
 constinit u32 g_prev_w = 0;
 constinit u32 g_prev_h = 0;
-// "[Apply Selected]" turns into "KEEP THIS MODE? click here" in place, under
-// the pointer. A click on that line confirms only from this tick on, so the
+// "Apply selected" turns into "Keep this resolution?" in place, under the
+// pointer. A click on that line confirms only from this tick on, so the
 // second half of a double click cannot keep (and save for every boot) a mode
-// the user has not seen yet. The K key is not held back: it is not the key
-// that applied.
+// the user has not seen yet; until then the line does not offer the click.
+// The K key is not held back: it is not the key that applied.
 constinit u64 g_keep_click_from_ticks = 0;
 
 // The double-click time or one second, whichever is longer: a display also
@@ -376,7 +376,7 @@ void ApplySelectedResolutionMode()
     const auto& m = DisplayModeAt(g_sel);
     if (m.width == fb.width && m.height == fb.height)
     {
-        duetos::drivers::video::NotifyShow("already at that resolution");
+        duetos::drivers::video::NotifyShow("Already at that resolution.");
         return;
     }
     // Stash the live geometry so a lapsed confirm reverts to it, THEN switch.
@@ -393,13 +393,21 @@ void ApplySelectedResolutionMode()
     const DisplaySetModeResult mode_res = duetos::drivers::video::DesktopSetResolution(m.width, m.height, nullptr);
     const bool applied =
         mode_res == DisplaySetModeResult::kApplied || mode_res == DisplaySetModeResult::kAppliedDegradedMirrors;
+    if (applied)
+    {
+        // The windows moved and the pointer did not: the row it was last
+        // seen on is one of the old layout. The next mouse packet says
+        // where it is now.
+        g_hovered_mode = 0xFFFFFFFFU;
+        g_hovered_mode_action = false;
+    }
     if (applied && m.width == g_prev_w && m.height == g_prev_h)
     {
         // Applied by hand, during a trial, the mode the trial began on:
         // nothing is left to confirm.
         g_pending = false;
         duetos::drivers::video::DesktopLayoutHoldDrop();
-        duetos::drivers::video::NotifyShow("resolution reverted");
+        duetos::drivers::video::NotifyShow("Went back to the earlier resolution.");
     }
     else if (applied)
     {
@@ -407,14 +415,14 @@ void ApplySelectedResolutionMode()
         g_revert_deadline_ticks = ::duetos::arch::TimerTicks() + kRevertSeconds * ::duetos::arch::kTickFrequencyHz;
         g_keep_click_from_ticks = ::duetos::arch::TimerTicks() + KeepClickGuardTicks();
         duetos::drivers::video::NotifyShow(mode_res == DisplaySetModeResult::kAppliedDegradedMirrors
-                                               ? "resolution applied (mirror degraded) — press K to keep"
-                                               : "resolution applied — press K to keep");
+                                               ? "Resolution applied (mirror degraded). Press K to keep it."
+                                               : "Resolution applied. Press K to keep it.");
     }
     else
     {
         if (!g_pending)
             duetos::drivers::video::DesktopLayoutHoldDrop();
-        duetos::drivers::video::NotifyShow("resolution change failed");
+        duetos::drivers::video::NotifyShow("The resolution could not be changed.");
     }
 }
 
@@ -438,7 +446,7 @@ void KeepPendingResolutionMode()
     // The boot self-test clicks Keep for real; it must not leave a toast
     // in the notification history of every boot.
     if (!g_selftest_mode_rows)
-        duetos::drivers::video::NotifyShow("resolution kept");
+        duetos::drivers::video::NotifyShow("Resolution kept.");
 }
 
 // The compositor side of the after-boot restore (settings_saved_mode.h).
@@ -1133,18 +1141,27 @@ void Draw(u32 x, u32 y, u32 w, u32 h)
         const bool act_vis = (act_sy_i >= static_cast<i64>(body_y0) && act_sy_i + 12 <= static_cast<i64>(body_y1));
         if (g_pending)
         {
+            // Until the click guard has run out a click here does nothing
+            // (g_keep_click_from_ticks): the line then neither offers the
+            // click nor answers the pointer.
+            const bool click_live = ::duetos::arch::TimerTicks() >= g_keep_click_from_ticks;
             o = 0;
-            AppendStr(line, sizeof(line), &o, "KEEP THIS MODE? click here or K (");
+            AppendStr(line, sizeof(line), &o,
+                      click_live ? "Keep this resolution? Click here or press K (" : "Keep this resolution? (");
             AppendDec(line, sizeof(line), &o, RevertSecondsLeft());
-            AppendStr(line, sizeof(line), &o, "s)");
+            AppendStr(line, sizeof(line), &o, " s)");
             line[o] = '\0';
             if (act_vis)
             {
-                const u32 act_bg = g_hovered_mode_action ? BlendOver(bg, surf.warn_fg, 40U) : bg;
-                if (g_hovered_mode_action && mode_row_w > 4U)
+                // The band is the ink over the body, not the warning colour:
+                // the warning text has to stay readable on it.
+                const bool act_hov = click_live && g_hovered_mode_action;
+                const u32 act_bg = act_hov ? BlendOver(bg, fg, 32U) : bg;
+                if (act_hov && mode_row_w > 4U)
                     duetos::drivers::video::FramebufferFillRoundRect(x, static_cast<u32>(act_sy_i), mode_row_w, 12U, 3U,
                                                                      act_bg);
-                ChromeTextDraw(ChromeTextRole::Body, x, static_cast<u32>(act_sy_i), line, surf.warn_fg, act_bg);
+                ChromeTextDraw(ChromeTextRole::Body, x, static_cast<u32>(act_sy_i), line,
+                               click_live ? surf.warn_fg : dim, act_bg);
             }
         }
         else
@@ -1156,7 +1173,7 @@ void Draw(u32 x, u32 y, u32 w, u32 h)
                     duetos::drivers::video::FramebufferFillRoundRect(x, static_cast<u32>(act_sy_i), mode_row_w, 12U, 3U,
                                                                      act_bg);
                 ChromeTextDraw(ChromeTextRole::Caption, x, static_cast<u32>(act_sy_i),
-                               "[Apply Selected]  |  M: APPLY  K: KEEP", g_hovered_mode_action ? fg : dim, act_bg);
+                               "Apply selected  (M: apply, K: keep)", g_hovered_mode_action ? fg : dim, act_bg);
             }
         }
         cur_vy += 14U;
@@ -2173,7 +2190,7 @@ void SettingsDisplaySelfTest()
             SavedModeKeep(g_saved, live_is_800 ? 1024U : 800U, live_is_800 ? 768U : 600U); // an older choice
             const u32 action_y = body_y0 + (1U + mode_cnt) * 12U + 7U;
             // First as the second half of a double click on Apply: the line
-            // already reads "KEEP THIS MODE?", and the click must not keep.
+            // already reads "Keep this resolution?", and the click must not keep.
             const u64 saved_keep_from = g_keep_click_from_ticks;
             g_keep_click_from_ticks = ~0ULL;
             (void)Mouse(0U, 0U, 264U, 270U, row_x, action_y, true, false, true);
@@ -2271,13 +2288,23 @@ bool SettingsDisplayTrialTick()
         g_sel = duetos::drivers::gpu::DisplayCurrentModeIndex();
         if (g_sel >= duetos::drivers::gpu::DisplayModeCount())
             g_sel = 0;
-        duetos::drivers::video::NotifyShow("resolution reverted (not confirmed)");
+        // As in Apply: the windows moved under the pointer.
+        g_hovered_mode = 0xFFFFFFFFU;
+        g_hovered_mode_action = false;
+        // The only thing that says why the screen jumped back, for someone
+        // who looked away: a warning, and for longer than the default (the
+        // time counts compose passes, and the return adds some).
+        duetos::drivers::video::NotifyShowKindFor("Resolution not confirmed. The earlier one is back.",
+                                                  duetos::drivers::video::NotifyKind::Warning,
+                                                  3U * duetos::drivers::video::kNotifyDefaultTtlTicks);
     }
     else
     {
         // The unconfirmed mode is still on screen. Say so: the user must
         // know the timer is no longer going to undo it.
-        duetos::drivers::video::NotifyShow("could not revert the resolution");
+        duetos::drivers::video::NotifyShowKindFor("Could not go back to the earlier resolution.",
+                                                  duetos::drivers::video::NotifyKind::Warning,
+                                                  3U * duetos::drivers::video::kNotifyDefaultTtlTicks);
         KLOG_WARN("settings/display", "resolution revert failed; unconfirmed mode stays live");
     }
     return geometry_changed;

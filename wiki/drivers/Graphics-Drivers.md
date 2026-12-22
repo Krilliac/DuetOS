@@ -286,7 +286,10 @@ makes maximized windows fill the new work area, keeps a snapped window's
 share of it, fits restore bounds, lands running tweens first, re-anchors
 the taskbar, dismisses what was anchored at old-screen coordinates (an
 open menu, the snap popover, both tooltips, the calendar, the network
-panel, the volume flyout) and pulls the pointer back on screen. A Win32
+panel, the volume flyout, the tray flyout and the Control Center) and
+pulls the pointer back on screen. The start menus, the quick launcher
+and the Alt-Tab HUD place themselves from the live screen on every paint
+and stay open. A Win32
 `TrackPopupMenu` popup that is closed this way is answered with
 "cancel": the menu itself reports a close that was not a pick to its
 opener (`MenuSetCancelNotify`, `kernel/drivers/video/menu.h`), so no
@@ -329,9 +332,15 @@ disk must not keep an unreadable mode on screen.
   `SESSION.CFG`. A second Apply during the 10 s keeps the first mode as
   the one to return to.
 - **A double click does not confirm.** The action line turns into
-  "KEEP THIS MODE? click here" under the pointer; a click there counts
-  only once the double-click time or one second, whichever is longer,
-  has passed since Apply. `K` is not held back.
+  "Keep this resolution?" under the pointer; a click there counts only
+  once the double-click time or one second, whichever is longer, has
+  passed since Apply, and until then the line is muted and does not say
+  "Click here". `K` is not held back.
+- **The return says why.** The toast of the automatic return is a
+  warning and stays three times the default; on the bitmap-font themes a
+  toast's ink is checked against its panel (`OverlayReadableInk`,
+  `notify.h`: High Contrast drew white on yellow). The hover Settings
+  latched is forgotten when the windows move.
 - The whole path (apply, keep, return, relayout, popup, autosave,
   double click, the task that carries the return) runs on the host over
   the kernel's own functions: `tests/host/test_display_trial_return.cpp`.

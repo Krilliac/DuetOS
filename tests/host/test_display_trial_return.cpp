@@ -559,8 +559,8 @@ bool RestoreSavedModeTick()
 
 namespace
 {
-// One press and release on the action line ("[Apply Selected]", which turns
-// into "KEEP THIS MODE? click here" in place): the branch Mouse() ends in.
+// One press and release on the action line ("Apply selected", which turns
+// into "Keep this resolution?" in place): the branch Mouse() ends in.
 bool ClickActionLine()
 {
     const bool hit_mode_action = true;
@@ -904,7 +904,7 @@ void TestReturnTiming()
     EXPECT_EQ(g_fb_h, 800u);
     EXPECT_FALSE(st::TrialPending());
     EXPECT_FALSE(st::ModeSaved());
-    EXPECT_STREQ(g_last_toast.c_str(), "resolution reverted (not confirmed)");
+    EXPECT_STREQ(g_last_toast.c_str(), "Resolution not confirmed. The earlier one is back.");
 
     // Nothing more happens later.
     const u32 calls = g_set_mode_calls;
@@ -933,7 +933,7 @@ void TestReturnTiming()
     LetTheTickersRun();
     EXPECT_EQ(g_fb_w, 1024u);
     EXPECT_FALSE(st::TrialPending());
-    EXPECT_STREQ(g_last_toast.c_str(), "could not revert the resolution");
+    EXPECT_STREQ(g_last_toast.c_str(), "Could not go back to the earlier resolution.");
     const u32 failed_calls = g_set_mode_calls;
     Advance(100);
     LetTheTickersRun();
@@ -945,7 +945,7 @@ void TestReturnTiming()
     ApplyMode(kMode1024);
     EXPECT_FALSE(st::TrialPending());
     EXPECT_EQ(g_fb_w, 1280u);
-    EXPECT_STREQ(g_last_toast.c_str(), "resolution change failed");
+    EXPECT_STREQ(g_last_toast.c_str(), "The resolution could not be changed.");
 }
 
 // A second Apply while the first still waits for Keep must not make the
@@ -1156,7 +1156,7 @@ void TestASaveAcrossTheEndOfATrialIsNotMixed()
                                             "win.1.x=524\nwin.1.y=300\nwin.1.w=500\nwin.1.h=300\n");
 }
 
-// display-mode-2: "[Apply Selected]" turns into "KEEP THIS MODE? click here"
+// display-mode-2: "Apply selected" turns into "Keep this resolution?"
 // under the pointer. A double click must apply, not apply and keep.
 void TestDoubleClickDoesNotKeep()
 {
