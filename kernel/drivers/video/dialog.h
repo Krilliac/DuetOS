@@ -21,7 +21,7 @@
  *
  * Modal painting: the active dialog draws a 50% theme-coloured
  * dim over the desktop and a centred panel on top, both painted
- * by `DialogCompose` from inside `DesktopCompose`. Mouse / kbd
+ * by `DialogComposeBox` from inside `DesktopCompose`. Mouse / kbd
  * routing in `kernel/core/main.cpp` skips its usual targets
  * while a dialog is active.
  *
@@ -72,7 +72,7 @@ struct DialogLayout
     DialogRect cancel_btn;
 };
 
-/// Single-source-of-truth dialog geometry used by both `DialogCompose()` and
+/// Single-source-of-truth dialog geometry used by both `DialogComposeBox()` and
 /// `DialogOnPress()` so painted buttons/input wells and hit targets stay exact.
 constexpr DialogLayout DialogComputeLayout(u32 fb_w, u32 fb_h)
 {
@@ -196,7 +196,7 @@ bool DialogFeedChar(char c);
 ///
 /// A dialog that a session change ended (DialogCancelForSessionChange, or
 /// the session differs here) plays no error cue, and the toast its callback
-/// raised is replaced: by "<TITLE>: closed when the screen locked" for the
+/// raised is replaced: by "<Title> was closed when the screen locked" for the
 /// session that opened it or the same account coming back
 /// (DialogOpenerCameBack), by none for anyone else. Takes the compositor
 /// lock for that, after the callback returned.
@@ -217,11 +217,17 @@ bool DialogOnPress(u32 cx, u32 cy);
 /// press there). Any context the framebuffer query runs in.
 bool DialogContains(u32 cx, u32 cy);
 
-/// Render the dialog (dim overlay + panel + buttons + caret)
-/// into the framebuffer. Called by `DesktopCompose` after the
-/// last z-ordered window paints, before the cursor sprite. No-op
-/// if no dialog is active.
-void DialogCompose();
+/// Render the dialog into the framebuffer, in two steps so that
+/// `DesktopCompose` can paint the on-screen keyboard between them: the
+/// keyboard is the one surface beside the box that takes presses while a
+/// dialog is up (overlay_order.h), and what can be pressed is not dimmed.
+/// Both are called after the last z-ordered window paints, before the
+/// cursor sprite, under the compositor lock, and are no-ops if no dialog
+/// is active.
+///   DialogComposeScrim  the Move/Size outline and the full-screen dim layer
+///   DialogComposeBox    panel, title, body, input field, buttons, caret
+void DialogComposeScrim();
+void DialogComposeBox();
 
 /// The session that opened the dialog is going away: the sign-in gate came
 /// up, or the desktop is handed to another session. The dialog closes as

@@ -12188,7 +12188,8 @@ fuvm_extract_span(overlay_input_order core/boot_tasks.cpp
 fuvm_extract_span(overlay_input_order core/boot_tasks.cpp
     "        else if (press_edge && !drag.active && !menu_handled)" "!menu_handled)" oio_chrome_gate)
 host_kernel_span_optional(overlay_input_order core/boot_tasks.cpp
-    "            (void)shell_right_press.Update(" "pe_right_skip);" oio_right_latch_set)
+    "            (void)shell_right_press.Update("
+    "            (void)below_right_press.Update(true, right_down, pe_right_skip);" oio_right_latch_set)
 host_kernel_span_optional(overlay_input_order core/boot_tasks.cpp
     "        const bool shell_right_withheld =" "below_right_press.Update(false, right_down, false);"
     oio_right_latch)
@@ -12198,6 +12199,8 @@ host_kernel_span_optional(overlay_input_order core/boot_tasks.cpp
     "        const bool left_reaches_below =" ";" oio_left_reaches)
 host_kernel_span_optional(overlay_input_order core/boot_tasks.cpp
     "        const bool right_reaches_below =" ";" oio_right_reaches)
+host_kernel_span_optional(overlay_input_order core/boot_tasks.cpp
+    "        const bool moves_reach_below =" ";" oio_moves_reach)
 file(READ "${CMAKE_CURRENT_SOURCE_DIR}/../../kernel/core/boot_tasks.cpp" _oio_reader)
 string(FIND "${_oio_reader}" "        const bool right_reaches_below =" _oio_per_button)
 if(NOT _oio_per_button LESS 0)

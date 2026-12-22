@@ -19384,3 +19384,29 @@ keeps it over an overlay. Ruled out:
   accident. The dialog keeps the reason to itself, skips the error cue, runs
   the callback with Cancel as soon as the gate comes down, and replaces the
   opener's "cancelled" toast with one notice for the user who came back.
+
+Review round 3 (same lane) closed what the first two rounds left to single
+blocks. A left press at a point an overlay covers is decided once, after the
+Quake shell and the keyboard had their turn, and set aside for the flyouts'
+own blocks; the modal dialog is part of `OverlayCoveredAt`, so the right
+button, the wheel and the moves stop at it without a check of their own; the
+right button has the same owner latches as the left. Ruled out:
+
+- A check in each block that runs after the keyboard's (popup menu, Quick
+  Launcher, clock, desktop icons, tray cells, Start, scrollbar, resize,
+  chrome): fifteen places to keep in step, and the next block added there
+  starts wrong. The single gate sits where the flyouts are in the paint
+  order.
+- Closing the flyouts whenever a context menu opens: `TrackPopupMenu` and
+  later openers would each need the same line, and a flyout's body would
+  still pass presses to the window under it.
+- `TrackPopupMenu` closing the Quake shell (round 2 did that). Admission only
+  asks for the active window, which the shell does not change, so any program
+  with the active window could take the shell down and have the rest of a
+  command or password typed into its popup and then its window. The call is
+  refused while the shell is open.
+- One latch for both buttons: the shell holding one button would keep the
+  other one's release from a window that is waiting for it.
+- Painting the keyboard under the dialog's dim layer with a cut-out: the dim
+  fill is one blend over the whole screen, and the box must still win where
+  the two overlap, so the order is dim layer, keyboard, box.

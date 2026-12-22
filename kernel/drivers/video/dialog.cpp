@@ -282,19 +282,26 @@ bool DialogDrainResolved()
         // nothing about a box that was never theirs. "Came back" is the
         // same session (idle lock) or the same account in a new one (the
         // keyboard lock logs out; the gate's admission says so).
+        // The notice is a sentence (titles are written in capitals), and
+        // it stays longer than a default toast: it comes up right behind
+        // the sign-in screen. The notification history keeps it as well.
+        constexpr u32 kClosedNoticeTtlTicks = 8;
         const bool told = item.session_cancelled && (!other_session || item.opener_returned);
         char notice[kDialogInputMax + 40];
         u32 n = 0;
         if (told && item.title != nullptr)
         {
             for (u32 i = 0; item.title[i] != '\0' && n < kDialogInputMax; ++i)
-                notice[n++] = item.title[i];
-            for (const char* tail = ": closed when the screen locked"; *tail != '\0'; ++tail)
+            {
+                const char ch = item.title[i];
+                notice[n++] = (i != 0 && ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch - 'A' + 'a') : ch;
+            }
+            for (const char* tail = " was closed when the screen locked"; *tail != '\0'; ++tail)
                 notice[n++] = *tail;
         }
         notice[n] = '\0';
         CompositorLock();
-        NotifyShow(n != 0 ? notice : nullptr);
+        NotifyShowFor(n != 0 ? notice : nullptr, kClosedNoticeTtlTicks);
         CompositorUnlock();
     }
     return true;
@@ -609,9 +616,23 @@ const char* VisibleInputSlice(u32 max_px, bool use_chrome, u32* text_px_out)
 
 } // namespace
 
-void DialogCompose()
+void DialogComposeScrim()
 {
     ModalInputCompose();
+    if (LoadKind() == DialogKind::None)
+        return;
+    const auto fb = FramebufferGet();
+    if (fb.virt == nullptr || fb.width == 0u || fb.height == 0u)
+        return;
+    // One dim layer for both looks: the glass themes dim less on a light
+    // palette, the flat themes keep the F-014 value.
+    const OverlayFrostedPalette pal = ComputeOverlayFrostedPalette(BuildDialogThemeInput(ThemeCurrent()));
+    const u32 scrim_alpha = (pal.aurora_glass && pal.is_light) ? 0x44U : 0x66U;
+    FramebufferBlendFill(0, 0, fb.width, fb.height, (scrim_alpha << 24) | 0x00080810U);
+}
+
+void DialogComposeBox()
+{
     const DialogKind kind = LoadKind();
     if (kind == DialogKind::None)
         return;
@@ -632,10 +653,6 @@ void DialogCompose()
 
     if (pal.aurora_glass)
     {
-        const u32 scrim_alpha = pal.is_light ? 0x44U : 0x66U;
-        const u32 scrim_argb = (scrim_alpha << 24) | 0x00080810U;
-        FramebufferBlendFill(0, 0, fb.width, fb.height, scrim_argb);
-
         const u8 base = ThemeIntensityEffective(th.shadow_intensity_active);
         const u8 opacity = static_cast<u8>((static_cast<u32>(base) * 3U) / 4U);
         if (opacity > 0u)
@@ -702,9 +719,6 @@ void DialogCompose()
     }
 
     // Flat / Classic theme path — preserves F-014 opaque light panel look.
-    constexpr u32 kDimArgb = (0x66U << 24) | 0x00080810U;
-    FramebufferBlendFill(0, 0, fb.width, fb.height, kDimArgb);
-
     constexpr u32 kPanelBg = 0x00F0F0E8U;
     const u32 panel_bg = kPanelBg;
     const u32 title_bg = th.taskbar_accent;

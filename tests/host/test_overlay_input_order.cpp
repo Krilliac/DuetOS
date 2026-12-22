@@ -1024,6 +1024,7 @@ void Packet(u32 cx, u32 cy, u8 buttons, int wheel = 0)
 #include "oio_below_hidden.inc"
 #include "oio_left_reaches.inc"
 #include "oio_right_reaches.inc"
+#include "oio_moves_reach.inc"
     // The reader's PE block posts each button's messages only when that
     // button's edges are the window's, and the wheel only at a point the
     // window shows. A tree without that rule posts whatever enters the gate.
@@ -1031,7 +1032,9 @@ void Packet(u32 cx, u32 cy, u8 buttons, int wheel = 0)
     const bool left_ok = left_reaches_below;
     const bool right_ok = right_reaches_below;
     const bool wheel_ok = !below_hidden;
+    const bool move_ok = moves_reach_below;
 #else
+    const bool move_ok = true;
     const bool left_ok = true;
     const bool right_ok = true;
     const bool wheel_ok = true;
@@ -1040,7 +1043,7 @@ void Packet(u32 cx, u32 cy, u8 buttons, int wheel = 0)
     {
         if (g.pe_window)
         {
-            g.pe_moves += (p.dx != 0 || p.dy != 0) ? 1u : 0u;
+            g.pe_moves += (move_ok && (p.dx != 0 || p.dy != 0)) ? 1u : 0u;
             g.pe_downs += (press_edge && left_ok) ? 1u : 0u;
             g.pe_ups += (release_edge && left_ok) ? 1u : 0u;
             g.pe_right_downs += (right_press && right_ok) ? 1u : 0u;
@@ -1059,6 +1062,7 @@ void Packet(u32 cx, u32 cy, u8 buttons, int wheel = 0)
     (void)left_ok;
     (void)right_ok;
     (void)wheel_ok;
+    (void)move_ok;
     (void)right_release;
     (void)cc_mouse_action;
     (void)left_down;

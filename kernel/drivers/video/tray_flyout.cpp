@@ -9,6 +9,7 @@
 #include "drivers/video/cursor.h"
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/notify.h"
+#include "drivers/video/overlay_order.h"
 #include "drivers/video/shadow.h"
 #include "drivers/video/theme.h"
 #include "drivers/video/widget.h"
@@ -677,6 +678,14 @@ void ControlCenterRedraw()
     u32 cur_x = 0u;
     u32 cur_y = 0u;
     CursorPosition(&cur_x, &cur_y);
+    // A tile under something painted over the panel (the on-screen keyboard,
+    // the console, a dialog) is not under the pointer: no hover highlight
+    // shows through (overlay_order.h; presses are withheld by the reader).
+    if (OverlayCoveredAt(OverlayLayer::Flyouts, cur_x, cur_y))
+    {
+        cur_x = ~0u;
+        cur_y = ~0u;
+    }
 
     // Header.
     ChromeTextDraw(ChromeTextRole::Body, lay.panel.x + 12u, lay.panel.y + 12u, "Control Center", ink, body_bg,

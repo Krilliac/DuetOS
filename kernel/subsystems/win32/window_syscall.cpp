@@ -3416,19 +3416,31 @@ void DoWinTrackPopup(arch::TrapFrame* frame)
         ay = 0;
     else if (ay > max_ay)
         ay = max_ay;
-    // An open start menu takes the first press and the keys, and the popup
-    // is drawn on its layer (menu.cpp: never open together), so a popup a
-    // program raises over one would be dead. The start menu goes.
-    if (DuetStartMenuIsOpen())
-        DuetStartMenuClose();
-    if (AeroStartMenuIsOpen())
-        AeroStartMenuClose();
-    // The console is drawn over the popup layer and is never left up with
-    // another overlay (boot_tasks.cpp CloseOverlaysForQuickLauncher).
     if (QuakeShellIsOpen())
-        QuakeShellClose();
-    MenuOpen(g_tp_items, req.root_count, static_cast<u32>(ax), static_cast<u32>(ay), kTrackPopupSentinelCtx);
-    DesktopCompose(ThemeCurrent().desktop_bg, nullptr);
+    {
+        // The drop-down console is the kernel shell's own surface: it is
+        // drawn over the popup layer and has the keys, a password prompt's
+        // included. Admission above only asks for the active window, which
+        // opening the console does not change, so a program must not be
+        // able to take the console down, or to put a popup under it, and
+        // collect what the user types next. The popup is refused: the
+        // call returns 0, as for an owner that is not eligible. (A context
+        // menu that the user's own right press opens beside the console
+        // does close it: boot_tasks.cpp.)
+        TrackPopupCompleteFromKernel(0);
+    }
+    else
+    {
+        // An open start menu takes the first press and the keys, and the
+        // popup is drawn on its layer (menu.cpp: never open together), so a
+        // popup a program raises over one would be dead. The start menu goes.
+        if (DuetStartMenuIsOpen())
+            DuetStartMenuClose();
+        if (AeroStartMenuIsOpen())
+            AeroStartMenuClose();
+        MenuOpen(g_tp_items, req.root_count, static_cast<u32>(ax), static_cast<u32>(ay), kTrackPopupSentinelCtx);
+        DesktopCompose(ThemeCurrent().desktop_bg, nullptr);
+    }
     CompositorUnlock();
 
     SerialWrite("[win32/menu] track_popup hwnd=");

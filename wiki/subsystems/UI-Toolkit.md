@@ -143,63 +143,87 @@ paint order is:
 12. Quake shell
 13. Notifications
 14. Magnifier
-15. On-screen keyboard
+15. On-screen keyboard (while a modal dialog is up: between the dialog's dim layer and its box)
 16. Drag-drop preview
 17. Tooltips
 18. Modal dialog
 19. Caret and caption overlays
-
-**Input follows the paint order.** The overlay painted last at a point is
-the one the user sees there, so it is the one that gets the press (left or
-right button), the wheel and the keys, and nothing under it sees the pointer.
-`kernel/drivers/video/overlay_order.h` holds the order of the overlays that
-take input (snap grid, Aero start menu, the popup layer with the Duet start
-menu and the Alt+Tab HUD, the flyouts with the Control Center, Quake shell,
-on-screen keyboard; the modal dialog is above all and asked first), and the
-readers in `boot_tasks.cpp` ask it before a lower overlay acts:
-
-- `OverlayCoveredAt(layer, x, y)`: an overlay painted above `layer` covers the
-  point. The snap-grid, start-menu, Alt+Tab, Control Center and Quake-shell
-  press blocks, the wheel blocks and the hover blocks stand down, so a tap on
-  an on-screen key types that key instead of firing the start-menu tile or
-  the Control Center toggle hidden under it, and it does not dismiss the
-  menu, the panel or the console either. The right-button chain asks it
-  first: a right press on a flyout, the console or the keyboard opens no
-  context menu for the window behind it and dismisses nothing.
-- `OverlayDialogTakesPressAt(x, y)`: the modal dialog takes every press,
-  except one on an on-screen key that the box itself does not cover. That
-  press is the keyboard's, and Ctrl+Alt+O shows the keyboard while a box is
-  open, so an input box can be answered without a hardware keyboard.
-- `OverlayKeyboardTakenAbove(layer)`: the Quake shell has the keyboard when it
-  is down over a start menu.
-- `OverlayHidesPointAt(x, y)`: the one gate for PE windows and native apps. A
-  modal overlay is open (`ShellOverlayIsOpen`), or a flyout, the Quake shell
-  or the on-screen keyboard covers the point.
-- `ShellPressLatch`: a press belongs to whoever took it until the button
-  comes up. The reader keeps two. One for the shell (an overlay, the taskbar,
-  window chrome): apps derive a press from their own previous-button bit, so
-  without it a click that closed a menu read as a press in the window behind
-  it one packet later. One for what lies under the overlays: a PE window or
-  native app that got the press keeps its moves and gets its release
-  (`WM_LBUTTONUP`) while the pointer crosses an overlay, and the on-screen
-  keyboard does not take that release.
-
-The Quake shell and the other overlays are also never left open together:
-`QuakeShellToggleExclusive` (Win+\`, the palette) closes them when the shell
-opens, and `CloseOverlaysForQuickLauncher` (every start menu and launcher
-open path) closes the shell. A context menu that a right press opens beside
-the shell closes it, and `TrackPopupMenu` closes the shell and an open start
-menu before its popup opens. Known limits: a pointer that moves from a
-window onto an overlay leaves that window's hover highlight behind until
-the pointer returns (the app is not told it left), and toasts and dock
-flyouts are not placed clear of the on-screen keyboard.
-Behaviour test: `tests/host/test_overlay_input_order.cpp`,
-which runs the readers' own blocks over stand-in surfaces.
 20. Cursor
 
 The order is **fixed**: changing it requires a corresponding update
 to every documented hit-test assumption. The compositor flushes the
 union of every damage rect at the end of the pass.
+
+**Input follows the paint order.** The overlay painted last at a point is
+the one the user sees there, so it is the one that gets every button edge
+(press and release, left and right), the wheel, the hover and the keys, and
+nothing under it sees the pointer.
+`kernel/drivers/video/overlay_order.h` holds the order (what lies under every
+overlay, snap grid, Aero start menu, the popup layer with the Duet start
+menu, popup menus, Quick Launcher and the Alt+Tab HUD, the flyouts with the
+Control Center, Quake shell, on-screen keyboard; the modal dialog is above
+all), and the readers in `boot_tasks.cpp` ask it before a lower layer acts:
+
+- `OverlayCoveredAt(layer, x, y)`: something painted above `layer` covers the
+  point: the modal dialog (everywhere), the on-screen keyboard, the Quake
+  shell, a flyout, the Aero start menu's panel. The snap-grid, start-menu,
+  Alt+Tab, Control Center and Quake-shell press blocks, the wheel blocks and
+  the hover blocks stand down, so a tap on an on-screen key types that key
+  instead of firing the start-menu tile or the Control Center toggle hidden
+  under it, and it does not dismiss the menu, the panel or the console
+  either. The right-button chain asks it first: a right press while a dialog
+  is up, or on a flyout, the console or the keyboard, opens no context menu
+  for the window behind it and dismisses nothing.
+- One gate for a left press on an overlay: after the Quake shell and the
+  keyboard had their turn, a press at a point that `OverlayCoveredAt(Desktop)`
+  still covers is a flyout's (or the Aero start menu panel's), also where
+  the panel has no control of its own. Only the flyouts' own blocks may act
+  on it. The popup layer under a flyout (a context menu or the Quick Launcher
+  under the calendar), the taskbar, the desktop icons and the window chrome
+  do not see it: a press on a calendar day no longer fires the menu row
+  hidden under it, and the body of the network panel no longer drags or
+  closes the window under it.
+- `OverlayDialogTakesPressAt(x, y)`: the modal dialog takes every press of
+  either button, the wheel and the moves, except a left press on an
+  on-screen key that the box itself does not cover. That press is the
+  keyboard's, and Ctrl+Alt+O shows the keyboard while a box is open, so an
+  input box can be answered without a hardware keyboard. The keyboard is
+  painted the same way: over the dialog's dim layer, under the box.
+- `OverlayKeyboardTakenAbove(layer)`: the Quake shell has the keyboard when it
+  is down over a start menu.
+- `OverlayHidesPointAt(x, y)`: the one gate for PE windows and native apps
+  (moves, button edges, wheel). A modal overlay is open (the dialog or
+  `ShellOverlayIsOpen`), or a flyout, the Quake shell or the on-screen
+  keyboard covers the point.
+- `ShellPressLatch`: a press belongs to whoever took it until that button
+  comes up. The reader keeps a pair per button. One for the shell (an
+  overlay, the taskbar, window chrome): apps derive a press from their own
+  previous-button bit, so without it a click that closed a menu read as a
+  press in the window behind it one packet later, and a right click that
+  only dismissed the start menu posted `WM_RBUTTONUP` and `WM_CONTEXTMENU`
+  to the program behind it. One for what lies under the overlays: a PE
+  window or native app that got the press keeps its moves and gets its
+  release (`WM_LBUTTONUP`, `WM_RBUTTONUP`) while the pointer crosses an
+  overlay, and the on-screen keyboard does not take that release. The
+  buttons are independent, and the wheel is never part of a held gesture.
+
+The Quake shell and the other overlays are also never left open together:
+`QuakeShellToggleExclusive` (Win+\`, the palette) closes them when the shell
+opens, and `CloseOverlaysForQuickLauncher` (every start menu and launcher
+open path) closes the shell. A context menu that the user's own right press
+opens beside the shell closes it. A program cannot: `TrackPopupMenu` is
+refused (returns 0) while the shell is open, because the shell has the keys
+and a popup would collect what is typed next; otherwise it closes an open
+start menu before its popup opens. Known limits: a pointer that moves from
+a window onto an overlay leaves that window's hover highlight behind until
+the pointer returns (the app is not told it left); toasts, popup menus and
+dock flyouts are not placed clear of the on-screen keyboard, so the part of
+a menu or of the calendar that opens under the keyboard cannot be clicked
+until the keyboard is hidden (Ctrl+Alt+O); the snap-grid popover has no
+containment predicate, so only clicks on its cells are its own; the top
+strip's hover is not gated.
+Behaviour test: `tests/host/test_overlay_input_order.cpp`,
+which runs the readers' own blocks over stand-in surfaces.
 
 ## Input Routing
 

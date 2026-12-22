@@ -3775,7 +3775,15 @@ void DesktopCompose(u32 desktop_rgb, const char* banner)
     QuakeShellRedraw();
     NotifyRedraw();
     MagnifierRedraw();
-    OskPaint();
+    // The on-screen keyboard is how a desk without a hardware keyboard
+    // answers a modal dialog, and it takes presses while one is up
+    // (overlay_order.h). What can be pressed is not dimmed: with a dialog
+    // up it is painted over the dialog's dim layer and under the box.
+    const bool osk_over_scrim = DialogIsActive();
+    if (!osk_over_scrim)
+    {
+        OskPaint();
+    }
     // DnD ghost — paints just below the cursor during an
     // active drag. Sits under the tooltip + dialogs so a
     // hovered tooltip / open dialog doesn't get visually
@@ -3787,7 +3795,12 @@ void DesktopCompose(u32 desktop_rgb, const char* banner)
     // other surface so the panel + dim overlay land on top of
     // windows, taskbar, menus, notifications. The cursor is
     // still painted by the mouse reader after this returns.
-    DialogCompose();
+    DialogComposeScrim();
+    if (osk_over_scrim)
+    {
+        OskPaint();
+    }
+    DialogComposeBox();
     // Caret — painted last so it overlays everything, including
     // the taskbar. Blink phase toggles per compose; the ui-
     // ticker's 1 Hz compose produces the blink cadence.
