@@ -264,7 +264,7 @@ the closest existing smoke before adding a new one.
 | `windowed_hello` | `WM_PAINT` with GDI primitives, `WM_TIMER`, registered WndProc |
 | `dx_demo`, `dx_demo_window` | DirectX device + window cycle |
 | `mini_browser` | composite HTTP + UI demo (uses winhttp + windowing) |
-| `windows_kill` | real-world MSVC PE (~80 KB, 52 imports across 6 DLLs, SEH + TLS + resources) |
+| `windows_kill` | real-world MSVC PE (~80 KB, 100 imports in 12 DLLs, SEH + TLS + resources) |
 
 ### virtio-gpu display smokes (own ISO, `-vga virtio`)
 
