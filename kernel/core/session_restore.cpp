@@ -1113,9 +1113,7 @@ bool HeldWindowRectsSelfCheck()
     return failed == nullptr;
 }
 
-} // namespace
-
-void SessionRestoreApply()
+void ApplySavedSession()
 {
     SessionGuard guard;
     namespace fat = fs::fat32;
@@ -1184,6 +1182,31 @@ void SessionRestoreApply()
     {
         KLOG_INFO("session", "applied SESSION.CFG");
     }
+}
+
+} // namespace
+
+void SessionRestoreApply()
+{
+    namespace v = drivers::video;
+    const v::ThemeId boot_theme = v::ThemeCurrentId();
+    ApplySavedSession();
+    if (v::ThemeCurrentId() == boot_theme)
+    {
+        return;
+    }
+    // ThemeSet only switches the id. The taskbar, menus, window frames and
+    // buttons keep the colours BootBringupDesktop published for the boot theme
+    // until they are published again. The next compose (first ui-ticker tick,
+    // or the sign-in screen) then shows them; none is needed here.
+    // Under CompositorLock because the firewall toast worker and a peexec=
+    // process can already run, and only after ApplySavedSession has dropped
+    // the session mutex: the self-checks above take the two locks in the
+    // opposite order.
+    // Not in ApplyOne: the self-test feeds it a theme and only sets the id back.
+    v::CompositorLock();
+    v::ThemeApplyToAll();
+    v::CompositorUnlock();
 }
 
 void SessionRestoreApplyHeldWindows()
