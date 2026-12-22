@@ -629,8 +629,13 @@ bool LinuxFillStatFromSnapshot(core::Process*, const core::Process::LinuxFd& sna
     return false;
 }
 
-// FAT32 stat as StatFat32Path: a volume root reports st_dev vol + 1 and
-// st_ino root_cluster, an entry st_dev 1 and st_ino its first cluster.
+// FAT32 stat as StatFat32Path: st_dev is the volume's (vol 0 -> 1, vol 1 -> 2,
+// then 16 + vol), st_ino the root cluster or the entry's first cluster.
+u64 FatStDev(u32 vol)
+{
+    return vol <= 1 ? vol + 1ull : 16ull + vol;
+}
+
 i64 StatFat32(u32 vol, const char* leaf, u8* st)
 {
     const fs::fat32::Volume* v = fs::fat32::Fat32Volume(vol);
@@ -638,13 +643,13 @@ i64 StatFat32(u32 vol, const char* leaf, u8* st)
         return kENOENT;
     if (leaf[0] == '\0' || (leaf[0] == '/' && leaf[1] == '\0'))
     {
-        PutStat(st, 040755u, vol + 1ull, v->root_cluster);
+        PutStat(st, 040755u, FatStDev(vol), v->root_cluster);
         return 0;
     }
     fs::fat32::DirEntry e{};
     if (!fs::fat32::Fat32LookupPath(v, leaf, &e))
         return kENOENT;
-    PutStat(st, (e.attributes & 0x10) ? 040755u : 0100644u, 1, e.first_cluster);
+    PutStat(st, (e.attributes & 0x10) ? 040755u : 0100644u, FatStDev(vol), e.first_cluster);
     return 0;
 }
 

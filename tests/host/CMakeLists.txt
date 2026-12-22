@@ -11708,5 +11708,9 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_create.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_format.cpp"
 )
+host_kernel_function(linux_fat32_create_open subsystems/linux/syscall_file.cpp "void FillStatRaw" lfco_fill_stat_raw)
+host_kernel_function_optional(linux_fat32_create_open subsystems/linux/syscall_file.cpp "u64 Fat32StDevForVolume" lfco_st_dev)
+host_kernel_function(linux_fat32_create_open subsystems/linux/syscall_file.cpp "void FillStatFromEntry" lfco_fill_stat_entry)
+host_kernel_function(linux_fat32_create_open subsystems/linux/syscall_file.cpp "i64 StatFat32Path" lfco_stat_path)
 host_kernel_function(linux_fat32_create_open subsystems/linux/syscall_file.cpp "i64 OpenOnFat32VolumeOnce" lfco_open_once)
 host_kernel_function(linux_fat32_create_open subsystems/linux/syscall_file.cpp "i64 OpenOnFat32Volume" lfco_open)

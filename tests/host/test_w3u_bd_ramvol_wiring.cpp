@@ -86,6 +86,7 @@ bool g_ramvol_is_dir = false;
 u64 g_ramvol_size = 0;
 u32 g_ramvol_stored_mode = 0644u;
 bool g_ramvol_mode_present = true;
+bool g_ramvol_is_symlink = false;
 
 fs::RamVolCreateStatus g_excl_status = fs::RamVolCreateStatus::Created;
 u64 g_excl_node_id = 0x4242ull;
@@ -115,6 +116,7 @@ void ResetFakes()
     g_ramvol_size = 0;
     g_ramvol_stored_mode = 0644u;
     g_ramvol_mode_present = true;
+    g_ramvol_is_symlink = false;
     g_excl_status = fs::RamVolCreateStatus::Created;
     g_excl_node_id = 0x4242ull;
     g_excl_calls = 0;
@@ -126,6 +128,14 @@ void ResetFakes()
     g_duet_trunc_status = fs::duetfs::kStatusOk;
     g_duet_trunc_calls = 0;
     g_ramvol_write_node_id = 0x4242ull;
+}
+
+u64 ReadStatU64(const u8* stat_144, u32 off)
+{
+    u64 v = 0;
+    for (u32 i = 0; i < 8; ++i)
+        v |= static_cast<u64>(stat_144[off + i]) << (i * 8);
+    return v;
 }
 
 u32 ReadStatMode(const u8* stat_144)
@@ -311,7 +321,7 @@ bool RamVolStatNode(u64 node_id, u64* size_out, bool* is_dir_out, bool* sealed_o
 
 bool RamVolIsSymlink(const char*)
 {
-    return false;
+    return g_ramvol_is_symlink;
 }
 
 i64 RamVolReadlink(const char*, char*, u64)
@@ -359,6 +369,12 @@ VfsNode VfsResolveForProcess(const core::Process*, const char* path, u64)
         n.duetfs_node_id = 7;
         n.duetfs_kind = duetfs::kKindFile;
         n.duetfs_size_bytes = 64;
+    }
+    if (path != nullptr && (std::strcmp(path, "/etc/version") == 0 || std::strcmp(path, "/etc/motd") == 0))
+    {
+        static const RamfsNode node{};
+        n.backend = VfsBackend::Ramfs;
+        n.ramfs = &node;
     }
     return n;
 }
@@ -883,6 +899,71 @@ void TestLinuxStatReportsStoredRamVolMode()
     EXPECT_EQ(ReadStatMode(st), 0x8000u | 0644u);
 }
 
+// d-linux-files: (st_dev, st_ino) names one file, whichever way it is asked.
+// Every /tmp file, directory and built-in file reported one constant, so
+// `cp a b`, `find`, `tar` and `rm -r` took different files for the same one.
+void TestStatInodesNameOneFile()
+{
+    using duetos::subsystems::linux::internal::LinuxFillStatFromSnapshot;
+    using duetos::subsystems::linux::internal::LinuxStatCanonicalPath;
+    core::Process proc{};
+    u8 st[144] = {};
+    u8 st2[144] = {};
+    ResetFakes();
+    g_ramvol_exists = true;
+    g_ramvol_is_dir = false;
+
+    g_excl_node_id = 0x51;
+    EXPECT_EQ(LinuxStatCanonicalPath(&proc, "/tmp/a", true, st), 0);
+    EXPECT_EQ(ReadStatU64(st, 8), 0x51ull);
+    core::Process::LinuxFd snap{};
+    snap.state = 2;
+    snap.vfs_backing = core::Process::kLinuxFdBackingRamVol;
+    snap.vfs_object = 0x51;
+    std::strcpy(snap.path, "/tmp/a");
+    EXPECT_TRUE(LinuxFillStatFromSnapshot(&proc, snap, st2));
+    EXPECT_EQ(ReadStatU64(st2, 8), ReadStatU64(st, 8));
+    EXPECT_EQ(ReadStatU64(st2, 0), ReadStatU64(st, 0));
+
+    // Directories and symlinks have their own node ids too; a directory
+    // descriptor is the directory it was opened on.
+    g_excl_node_id = 0x52;
+    g_ramvol_is_dir = true;
+    EXPECT_EQ(LinuxStatCanonicalPath(&proc, "/tmp/d", true, st), 0);
+    EXPECT_EQ(ReadStatU64(st, 8), 0x52ull);
+    snap = {};
+    snap.state = 11;
+    snap.first_cluster = 3;
+    std::strcpy(snap.path, "/tmp/d");
+    EXPECT_TRUE(LinuxFillStatFromSnapshot(&proc, snap, st2));
+    EXPECT_EQ(ReadStatU64(st2, 8), 0x52ull);
+    EXPECT_EQ(ReadStatU64(st2, 0), ReadStatU64(st, 0));
+    EXPECT_EQ(ReadStatMode(st2), ReadStatMode(st));
+    // Gone since: still a directory, by its snapshot.
+    g_ramvol_exists = false;
+    EXPECT_TRUE(LinuxFillStatFromSnapshot(&proc, snap, st2));
+    EXPECT_EQ(ReadStatMode(st2), 0x4000u | 0755u);
+    g_ramvol_exists = true;
+    g_ramvol_is_dir = false;
+    g_ramvol_is_symlink = true;
+    g_excl_node_id = 0x53;
+    EXPECT_EQ(LinuxStatCanonicalPath(&proc, "/tmp/l", false, st), 0);
+    EXPECT_EQ(ReadStatU64(st, 8), 0x53ull);
+    EXPECT_EQ(ReadStatMode(st), 0xA000u | 0777u);
+
+    // Built-in files: by path, the same from stat and fstat.
+    EXPECT_EQ(LinuxStatCanonicalPath(&proc, "/etc/version", true, st), 0);
+    EXPECT_EQ(LinuxStatCanonicalPath(&proc, "/etc/motd", true, st2), 0);
+    EXPECT_TRUE(ReadStatU64(st, 8) != ReadStatU64(st2, 8));
+    snap = {};
+    snap.state = 2;
+    snap.vfs_backing = core::Process::kLinuxFdBackingRamfs;
+    std::strcpy(snap.path, "/etc/version");
+    EXPECT_TRUE(LinuxFillStatFromSnapshot(&proc, snap, st2));
+    EXPECT_EQ(ReadStatU64(st2, 8), ReadStatU64(st, 8));
+    ResetFakes();
+}
+
 void TestLinuxOpenExclUsesRamVolCreateExclusive()
 {
     core::Process proc{};
@@ -1006,6 +1087,7 @@ void TestLinuxOpenDuetFsTruncateReadOnlyErrnos()
 int main()
 {
     TestLinuxStatReportsStoredRamVolMode();
+    TestStatInodesNameOneFile();
     TestLinuxOpenExclUsesRamVolCreateExclusive();
     TestWin32CreateUsesRamVolCreateExclusive();
     TestLinuxOpenDuetFsTruncateReadOnlyErrnos();

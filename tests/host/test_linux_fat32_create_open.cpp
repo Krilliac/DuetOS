@@ -15,6 +15,7 @@
 #include "drivers/storage/block.h"
 #include "fs/fat32.h"
 #include "fs/fat32_internal.h"
+#include "fs/file_times.h"
 #include "fs/fs_watch.h"
 #include "fs/page_cache_identity.h"
 #include "fs/vfs.h"
@@ -171,6 +172,14 @@ bool PersistenceCheck(const char*, const char*)
 }
 } // namespace duetos::security
 
+namespace duetos::fs::file_times
+{
+u64 FatDateTimeToFiletime(u16, u16)
+{
+    return 0;
+}
+} // namespace duetos::fs::file_times
+
 namespace duetos::fs
 {
 bool VfsHasGlobalRootOverride()
@@ -233,6 +242,19 @@ i64 BindSimpleRegularFd(core::Process*, const core::Process::LinuxFd& payload, u
     g_bound = payload;
     return 3 + static_cast<i64>(g_binds++);
 }
+void PutStatU64(u8* out_144, u64 off, u64 v)
+{
+    std::memcpy(out_144 + off, &v, sizeof(v));
+}
+void PutStatU32(u8* out_144, u64 off, u32 v)
+{
+    std::memcpy(out_144 + off, &v, sizeof(v));
+}
+void LinuxStatPutTimes(u8*, const fs::file_times::FileTimes&) {}
+#include "lfco_fill_stat_raw.inc"
+#include "lfco_st_dev.inc"
+#include "lfco_fill_stat_entry.inc"
+#include "lfco_stat_path.inc"
 #include "lfco_open_once.inc"
 #include "lfco_open.inc"
 } // namespace
@@ -331,6 +353,32 @@ void TestAnotherTaskCreatesFirst()
     EXPECT_TRUE(g_bound.vfs_object != 0);
 }
 
+u64 InodeOf(const char* path)
+{
+    u8 st[144] = {};
+    EXPECT_EQ(StatFat32Path(static_cast<u8>(g_vol), path, st), 0);
+    u64 ino = 0;
+    std::memcpy(&ino, st + 8, sizeof(ino));
+    return ino;
+}
+
+// st_ino was the first cluster: 0 for every empty file, and another number
+// once the file had data.
+void TestInodeNumbers()
+{
+    EXPECT_EQ(fs::fat32::Fat32CreateAtPath(V(), "INO1.TXT", "", 0), 0);
+    EXPECT_EQ(fs::fat32::Fat32CreateAtPath(V(), "INO2.TXT", "", 0), 0);
+    EXPECT_TRUE(fs::fat32::Fat32MkdirAtPath(V(), "INODIR"));
+    const u64 one = InodeOf("INO1.TXT");
+    const u64 two = InodeOf("INO2.TXT");
+    const u64 dir = InodeOf("INODIR");
+    const u64 root = InodeOf("");
+    EXPECT_TRUE(one != 0 && two != 0);
+    EXPECT_TRUE(one != two && one != dir && one != root && two != dir && two != root && dir != root);
+    EXPECT_EQ(fs::fat32::Fat32AppendAtPath(V(), "INO1.TXT", "abc", 3), 3);
+    EXPECT_EQ(InodeOf("INO1.TXT"), one);
+}
+
 // A directory that cannot grow on a full volume is ENOSPC, not EIO.
 void TestFullVolume()
 {
@@ -359,6 +407,7 @@ int main()
     TestCreateExistsAtOnce();
     TestErrorsAtOpen();
     TestAnotherTaskCreatesFirst();
+    TestInodeNumbers();
     TestFullVolume();
     return duetos_host_test::finish_main("linux_fat32_create_open");
 }
