@@ -19,6 +19,7 @@
 #include "ipc/kmutex.h"
 #include "ipc/kobject.h"
 #include "ipc/ksemaphore.h"
+#include "ipc/pipe_pool.h"
 #include "proc/process.h"
 #include "syscall/syscall.h"
 #include "fs/file_route.h"
@@ -462,12 +463,14 @@ void DoFileWrite(arch::TrapFrame* frame)
     if (cap_bytes > kStageBytes)
         cap_bytes = kStageBytes;
     u8 stage[kStageBytes];
+    // The copy can sleep; the write belongs to the pipe session of this moment.
+    const ipc::PipeMark start = fs::routing::PipeCallStart(proc, handle);
     if (!mm::CopyFromUser(stage, reinterpret_cast<const void*>(frame->rsi), cap_bytes))
     {
         frame->rax = static_cast<u64>(-1);
         return;
     }
-    const u64 wrote = fs::routing::WriteForProcessSyscall(proc, handle, stage, cap_bytes);
+    const u64 wrote = fs::routing::WriteForProcessSyscall(proc, handle, stage, cap_bytes, start);
     frame->rax = wrote;
 }
 

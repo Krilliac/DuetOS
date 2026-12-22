@@ -43,6 +43,11 @@ struct FileTimesKey;
 struct FileTimes;
 } // namespace duetos::fs::file_times
 
+namespace duetos::ipc
+{
+struct PipeMark;
+} // namespace duetos::ipc
+
 namespace duetos::fs::routing
 {
 
@@ -137,7 +142,17 @@ u64 WriteForProcess(::duetos::core::Process* proc, u64 handle, const void* src, 
 /// backing, while allowing writes to already-held `Pipe` and `DevPts` stream
 /// handles without `kCapFsWrite` so least-privilege children
 /// (`CapSetUserLaunch`) can write to inherited pipes and pseudo-terminals.
-u64 WriteForProcessSyscall(::duetos::core::Process* proc, u64 handle, const void* src, u64 len);
+/// `start` is PipeCallStart from before the copy-in of the program's bytes.
+u64 WriteForProcessSyscall(::duetos::core::Process* proc, u64 handle, const void* src, u64 len,
+                           const ::duetos::ipc::PipeMark& start);
+
+/// Where the pipe behind `handle` stands now; an empty mark for any other
+/// handle. A call on a pipe belongs to the named-pipe session in which the
+/// program made it, so this comes before everything that can wait: the handle's
+/// operation mutex, a user copy. The row is not held. Only an operation on the
+/// same handle may use the mark: if that finds the row live, its generation says
+/// that it was the same row, which holds its pipe, all the time.
+::duetos::ipc::PipeMark PipeCallStart(::duetos::core::Process* proc, u64 handle);
 
 /// Positional WriteForProcess (SYS_FILE_WRITE_AT): writes at `position`
 /// (which may equal, but not exceed, the current live file size: no holes)
@@ -220,8 +235,10 @@ struct HandleStreamState
 
 /// Fill `out` for a live handle. `peek` is a kernel buffer of `peek_cap` bytes
 /// (null with 0) for the front of a pipe's ring; only the read end gets data.
-/// Never waits for data, but like every operation on the row it waits for one
-/// that is in flight. False for a dead handle.
+/// Never waits, neither for data nor for a transfer in flight on the handle:
+/// the DLLs ask this before their own transfer. The positional calls, SeekForProcess
+/// and FstatForProcess answer for a pipe or terminal without waiting as well.
+/// False for a dead handle.
 [[nodiscard]] bool StreamStateForProcess(::duetos::core::Process* proc, u64 handle, u8* peek, u32 peek_cap,
                                          HandleStreamState* out);
 

@@ -47,7 +47,11 @@
  *     ends the session: the references move to `stale_refs`, which keep the
  *     slot but are no reader and no writer, and every call with the old token
  *     sees end of file or a broken pipe. So a client that keeps its handle can
- *     neither wait for ever nor touch the next session.
+ *     neither wait for ever nor touch the next session. The same holds for a
+ *     call that is in progress on the server's end, which has no token: it
+ *     belongs to the session in which it started (`PipePin::start`). A caller
+ *     that may wait before it gets here, for a lock of its own or for a user
+ *     copy, takes a `PipeMark` first and passes it on.
  *
  * Wakeups:
  *   Every transfer wakes one waiter per direction whose predicate the ring now
@@ -136,7 +140,25 @@ i64 PipeWrite(u32 idx, u64 user_src, u64 len);
 i64 PipeReadKernel(u32 idx, u8* dst, u64 len);
 i64 PipeWriteKernel(u32 idx, const u8* src, u64 len);
 
-/// Non-blocking twins of the four calls above. Identical results, except that
+/// Where a pipe stands: how often its server has disconnected, and how many
+/// bytes will have been read in all once the ring's present ones are.
+struct PipeMark
+{
+    u64 drops = 0;
+    u64 end = 0;
+};
+
+/// The mark of this moment; an empty one for an index that names no pipe.
+PipeMark PipeMarkNow(u32 idx);
+
+/// The same calls for a caller that had to wait before it came here: they belong
+/// to the session at `since`. If the server has disconnected after that, the
+/// read returns 0 and the write `kPipeErrBrokenPipe`. The mark must be of this
+/// same pipe: the caller proves that the pipe was not freed in between.
+i64 PipeReadKernel(u32 idx, u8* dst, u64 len, const PipeMark& since);
+i64 PipeWriteKernel(u32 idx, const u8* src, u64 len, const PipeMark& since);
+
+/// Non-blocking twins of the four calls at the top. Identical results, except that
 /// where the blocking call would park (read: ring empty with writers left;
 /// write: ring full with readers left) they return `kPipeErrWouldBlock`. EOF
 /// (0) and broken pipe (`kPipeErrBrokenPipe`) still win over would-block.
@@ -174,6 +196,9 @@ void PipeReleaseWrite(u32 idx);
 /// `*client_idx`; it is Busy from then until `PipeDisconnect`, also when the
 /// client has gone, because the ring still belongs to it. `PipeDisconnect` ends
 /// the session, throws away what is in the ring and waits for a client again.
+/// Calls that are in progress on either end finish with end of file or
+/// `kPipeErrBrokenPipe`; those that start later belong to the next session.
+/// These calls are the server's and take the slot number, no client token.
 enum class PipeConnectResult : u8
 {
     Connected,
@@ -187,10 +212,12 @@ void PipeUnlisten(u32 idx);
 void PipeDisconnect(u32 idx);
 
 /// Wait until everything that is in the ring now has been read. Returns 0,
-/// `kPipeErrBrokenPipe` when the readers left some of it (or the pipe was
-/// disconnected), or `kPipeErrInterrupted`. A named pipe without a client yet
-/// waits for one.
+/// `kPipeErrBrokenPipe` when the readers left some of it, a disconnect threw
+/// some of it away or the client's session has ended, or `kPipeErrInterrupted`.
+/// A named pipe without a client yet waits for one. With `since`, a disconnect
+/// after that mark counts too, for the bytes that were in the ring at the mark.
 i64 PipeFlush(u32 idx);
+i64 PipeFlush(u32 idx, const PipeMark& since);
 
 /// What one end of a pipe sees at this moment.
 struct PipeEndState
@@ -250,6 +277,8 @@ void PipePoolHostReset();
 void PipePoolHostCancelWaiters();
 void PipePoolHostClearCancel();
 void PipePoolHostSetUserCopyFault(bool fail_from_user, bool fail_to_user);
+/// Called once per user write, before its bytes are copied in; null for none.
+void PipePoolHostSetUserCopyHook(void (*hook)());
 void PipePoolHostSetAllocFail(bool fail_alloc);
 u32 PipePoolHostLiveCount();
 /// Tasks currently parked on slot `idx`'s read (readers == true) or write queue.
