@@ -122,9 +122,10 @@ retrofitted after. See
 verdict matrix. (Classes E, M, N, O, CC, FF, GG, II-scaffolding
 landed.)
 
-- **Class D — COW / `fork()`.** Dirty-bit clear-and-fault must be
-  atomic w.r.t. any region-shrink primitive (`madvise(DONTNEED)`).
-  Mirror Linux's `FOLL_WRITE` gate in the v0 design.
+- **Class D — COW / `fork()`.** `fork`/COW and `MADV_DONTNEED` have landed, so
+  the Class D re-audit is due now. The invariant: dirty-bit clear-and-fault must
+  be atomic w.r.t. any region-shrink primitive (`madvise(DONTNEED)`), mirroring
+  Linux's `FOLL_WRITE` gate.
 - **Class C — zero-copy sendmsg / IPsec.** Every externally-backed
   skb fragment carries an ownership marker; every in-place
   transform refuses to operate on a marked fragment. Bake into

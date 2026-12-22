@@ -82,7 +82,7 @@ Classic EOI-after-Schedule bug in the IRQ dispatcher. The order must
 be: `handler() -> LapicEoi() -> Schedule()`. See
 [Scheduler > EOI-then-Schedule Ordering](../kernel/Scheduler.md#eoi-then-schedule-ordering-critical).
 
-### "JAIL BROKEN" panic
+### `[fs/vfs-selftest] FAIL ...` then panic "VfsSelfTest assertion failed"
 
 The boot-time VFS self-test asserts that a sandbox root cannot
 resolve `/etc/version`. If you see this, a path-walker change broke
