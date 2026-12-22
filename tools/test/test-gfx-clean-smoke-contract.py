@@ -19,6 +19,7 @@ CHECKS
     (e) UiTickerTask counts its passes
     (f) gfx-frames-clean-smoke.sh and desktop-frame-diff.sh use `|| RC=$?`
     (g) the script's verdict() (executed here) passes a healthy run and fails each failure mode
+    (h) both scripts default to the debug preset: a release kernel refuses autologin=1
 """
 
 from __future__ import annotations
@@ -117,6 +118,8 @@ def check(root: Path) -> list[str]:
             errs.append(f"{rel}: heredoc python must be captured with `|| RC=$?`")
         if re.search(r"^RC=\$\?$", text, re.M):
             errs.append(f"{rel}: bare `RC=$?` after a set -e heredoc never runs")
+        if 'PRESET="${DUETOS_PRESET:-x86_64-debug}"' not in text:
+            errs.append(f"{rel}: must default to x86_64-debug (release kernels refuse autologin=1)")
     return errs + check_verdict(script)
 
 
