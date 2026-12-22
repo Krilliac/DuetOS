@@ -374,11 +374,12 @@ void UsbLightsFollowCapsLock()
     namespace x = duetos::drivers::usb::xhci;
     Reset();
     // A boot keyboard, a keyboard with report IDs next to a mouse, a gamepad.
+    // xhci_keyboard_ep0 checks that the bring-up fills these records in.
     xi::DeviceState& boot = xi::g_devices[1];
     boot.in_use = true;
     boot.device_gen = 7;
     boot.hid_eps[0].ready = true;
-    boot.hid_eps[0].iface_num = 0;
+    boot.hid_eps[0].kbd_light = {.present = true, .report_id = 0, .bytes = 1, .caps_bit = 1, .lit = false};
     xi::DeviceState& combo = xi::g_devices[4];
     combo.in_use = true;
     combo.device_gen = 9;
@@ -386,8 +387,8 @@ void UsbLightsFollowCapsLock()
     combo.hid_eps[0].is_mouse = true;
     combo.hid_eps[1].ready = true;
     combo.hid_eps[1].iface_num = 2;
-    combo.hid_eps[1].kbd_has_report_id = true;
-    combo.hid_eps[1].kbd_report_id = 3;
+    combo.hid_eps[1].kbd_light = {.present = true, .report_id = 3, .bytes = 1, .caps_bit = 1, .lit = false};
+    combo.hid_eps[2].ready = true; // types, but has no light
     xi::DeviceState& pad = xi::g_devices[5];
     pad.in_use = true;
     pad.hid_eps[0].ready = true;
@@ -413,7 +414,12 @@ void UsbLightsFollowCapsLock()
     // The PS/2 keyboard shows the same state.
     EXPECT_TRUE((g_sent == std::vector<u8>{0xED, 0x04}));
 
-    // A keyboard that refuses is asked again a few times, not forever.
+    // Both show it now: nothing to say.
+    EXPECT_FALSE(KeyboardCommandsTestPass());
+    EXPECT_EQ(g_usb_reports.size(), size_t(2));
+
+    // A keyboard that does not take it is asked again a few times, not forever.
+    CapsLockSet(false);
     g_usb_refuses = true;
     int passes = 0;
     while (KeyboardCommandsTestPass() && passes < 50)

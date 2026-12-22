@@ -235,6 +235,10 @@ bool HidExtractMouseLayout(const u8*, u32, HidMouseLayout*)
 {
     return false;
 }
+bool HidExtractKeyboardLayout(const u8*, u32, HidKeyboardLayout*)
+{
+    return false;
+}
 } // namespace duetos::drivers::usb::hid
 
 namespace duetos::drivers::input

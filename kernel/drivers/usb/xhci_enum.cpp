@@ -973,6 +973,32 @@ bool FetchHidMouseReportLayout(Runtime& rt, DeviceState* dev, const HidInterface
     return true;
 }
 
+// Take the report IDs and the Caps Lock light from the report descriptor.
+// In boot protocol the light report is one byte without an ID, and only its
+// presence comes from the descriptor; a keyboard that does not show one gets
+// the benefit of the doubt.
+void ApplyHidKeyboardLayout(HidEndpoint* ep, const hid::HidKeyboardLayout& layout, bool report_protocol)
+{
+    ep->is_nkro_kbd = report_protocol;
+    HidKeyboardLight& light = ep->kbd_light;
+    if (!layout.valid || !report_protocol)
+    {
+        light.present = !layout.valid || layout.led_present;
+        light.bytes = 1u;
+        light.caps_bit = 1u;
+        return;
+    }
+    ep->kbd_has_report_id = layout.has_report_ids;
+    ep->kbd_report_id = layout.key_report_id;
+    if (!layout.led_present || layout.led_report_bytes >= kXhciMaxHidOutputReportBytes)
+        return;
+    light.present = true;
+    light.report_id = layout.led_report_id;
+    light.bytes = static_cast<u8>(layout.led_report_bytes);
+    light.caps_bit = layout.caps_lock_bit;
+}
+
+bool FetchHidReportDescriptorRaw(Runtime& rt, DeviceState* dev, const HidInterfaceRecord& iface, u16* out_len);
 
 // Shared tail of every HID interrupt-IN bring-up (keyboard, mouse,
 // gamepad): allocate the transfer ring + report buffer, build +
@@ -1023,6 +1049,7 @@ bool ConfigureHidInterruptIn(Runtime& rt, DeviceState* dev, HidEndpoint* ep, con
     ep->ep_addr = iface.ep_addr;
     ep->ep_xhci_idx = EndpointDci(iface.ep_addr);
     ep->ep_max_packet = xfer_mps;
+    ep->iface_num = iface.interface_num;
     ep->is_mouse = (iface.kind == HidIfaceKind::BootMouse);
 
     // Configure Endpoint command — uses the command ring, not EP0.
@@ -1150,6 +1177,11 @@ bool BringUpHidKeyboard(Runtime& rt, PortRecord& port, HidInterfaceRecord& iface
     }
     else if (iface.kind == HidIfaceKind::BootKeyboard)
     {
+        hid::HidKeyboardLayout layout{};
+        u16 report_len = 0u;
+        if (FetchHidReportDescriptorRaw(rt, dev, iface, &report_len))
+            (void)hid::HidExtractKeyboardLayout(dev->scratch_virt, report_len, &layout);
+        bool report_protocol = true;
         // Large-packet gaming keyboards (NKRO) stay in Report protocol;
         // standard 8-byte boot keyboards request Boot protocol and fall
         // back to Report protocol if the device STALLs Boot mode.
@@ -1157,18 +1189,20 @@ bool BringUpHidKeyboard(Runtime& rt, PortRecord& port, HidInterfaceRecord& iface
         {
             (void)DoControlNoData(rt, dev, /*bmRequestType=*/0x21u, kUsbHidReqSetProtocol, kUsbHidProtocolReport,
                                   u16(iface.interface_num), "HID SET_PROTOCOL(Report,nkro-kbd)");
-            ep->is_nkro_kbd = true;
         }
         else if (!DoControlNoData(rt, dev, /*bmRequestType=*/0x21u, kUsbHidReqSetProtocol, kUsbHidProtocolBoot,
                                   u16(iface.interface_num), "HID SET_PROTOCOL(Boot,kbd)"))
         {
             (void)DoControlNoData(rt, dev, /*bmRequestType=*/0x21u, kUsbHidReqSetProtocol, kUsbHidProtocolReport,
                                   u16(iface.interface_num), "HID SET_PROTOCOL(Report,kbd-fallback)");
-            ep->is_nkro_kbd = true;
         }
+        else
+        {
+            report_protocol = false;
+        }
+        ApplyHidKeyboardLayout(ep, layout, report_protocol);
     }
 
-    ep->iface_num = iface.interface_num;
     if (!ConfigureHidInterruptIn(rt, dev, ep, iface))
     {
         ReleaseHidEndpoint(dev, ep);
@@ -1275,9 +1309,14 @@ bool BringUpHidGamepad(Runtime& rt, PortRecord& port, HidInterfaceRecord& iface)
                 HidEndpoint* ep = AllocHidEndpoint(dev);
                 if (ep == nullptr)
                     return false;
-                ep->is_nkro_kbd = true;
-                ep->kbd_has_report_id = (summary.report_id_count > 0u);
-                ep->kbd_report_id = 0u;
+                hid::HidKeyboardLayout kbd_layout{};
+                if (!hid::HidExtractKeyboardLayout(dev->scratch_virt, reportLen, &kbd_layout))
+                {
+                    // Keys in any report, and no light: nothing declared one.
+                    kbd_layout.valid = true;
+                    kbd_layout.has_report_ids = summary.report_id_count > 0u;
+                }
+                ApplyHidKeyboardLayout(ep, kbd_layout, /*report_protocol=*/true);
                 (void)DoControlNoData(rt, dev, /*bmRequestType=*/0x21u, kUsbHidReqSetProtocol, kUsbHidProtocolReport,
                                       u16(iface.interface_num), "HID SET_PROTOCOL(Report,nkro)");
                 if (!ConfigureHidInterruptIn(rt, dev, ep, iface))

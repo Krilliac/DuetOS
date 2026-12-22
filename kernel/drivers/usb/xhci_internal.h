@@ -400,6 +400,16 @@ struct HidRumbleTransport
     u64 device_token; // globally unique (device_index+1, device_gen) token for multi-controller safety
 };
 
+// The Caps Lock light of a keyboard interface, from its report descriptor.
+struct HidKeyboardLight
+{
+    bool present;
+    u8 report_id; // 0 = the report has no ID byte
+    u8 bytes;     // report length without the ID byte
+    u16 caps_bit; // in those bytes
+    bool lit;     // last state the keyboard took; dark after power-on
+};
+
 // One live HID interrupt-IN endpoint. A composite HID device (a
 // gaming keyboard with a consumer-control interface, a headset with
 // a telephony interface) presents several HID interfaces behind ONE
@@ -427,7 +437,8 @@ struct HidEndpoint
     u8 prev[8];       // keyboard: previous boot report (mouse is stateless on keys)
     bool is_nkro_kbd; // keyboard uses Report Protocol / NKRO bitmap decoding
     bool kbd_has_report_id;
-    u8 kbd_report_id;
+    u8 kbd_report_id; // 0 = keys in any report
+    HidKeyboardLight kbd_light;
     u8 prev_nkro_mod;
     u8 prev_nkro_count;
     u8 prev_nkro_usages[kXhciMaxNkroSimultaneousKeys];
