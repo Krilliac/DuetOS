@@ -238,8 +238,8 @@ static inline unsigned long long duet_strftime_format(char* str, unsigned long l
             }
             if (*p == 'V')
                 ok = duet_strftime_push_uint(str, maxsize, &pos, week, w2, '0');
-            else if (*p == 'g')
-                ok = duet_strftime_push_uint(str, maxsize, &pos, iso_year % 100, w2, '0');
+            else if (*p == 'g') /* the UCRT ignores '#' here */
+                ok = duet_strftime_push_uint(str, maxsize, &pos, iso_year % 100, 2, '0');
             else
                 ok = duet_strftime_push_uint(str, maxsize, &pos, iso_year, w4, '0');
             break;
