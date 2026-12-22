@@ -1333,6 +1333,9 @@ bool Ext4LookupFromInode(u32 block_handle, u32 start_inode, const char* base_pat
     {
         return false;
     }
+    // Before the first read: when another disk comes into the slot meanwhile,
+    // the node keeps the old one's generation and its reader refuses it.
+    const u32 generation = v->block_generation;
 
     constexpr u32 kExt4RootInode = 2u;
     const char* eff_base =
@@ -1359,6 +1362,7 @@ bool Ext4LookupFromInode(u32 block_handle, u32 start_inode, const char* base_pat
         out->backend = VfsBackend::Ext4;
         out->ext4_block_handle = block_handle;
         out->ext4_inode = start_inode;
+        out->expected_block_generation = generation;
         out->ext4_size_bytes = 0;
         out->ext4_is_dir = true;
         StrCopyCapped(out->backend_path, static_cast<u32>(sizeof(out->backend_path)), joined);
@@ -1422,6 +1426,7 @@ bool Ext4LookupFromInode(u32 block_handle, u32 start_inode, const char* base_pat
         out->backend = VfsBackend::Ext4;
         out->ext4_block_handle = block_handle;
         out->ext4_inode = start_inode;
+        out->expected_block_generation = generation;
         out->ext4_size_bytes = 0;
         out->ext4_is_dir = true;
         StrCopyCapped(out->backend_path, static_cast<u32>(sizeof(out->backend_path)), joined);
@@ -1443,6 +1448,7 @@ bool Ext4LookupFromInode(u32 block_handle, u32 start_inode, const char* base_pat
     out->backend = VfsBackend::Ext4;
     out->ext4_block_handle = block_handle;
     out->ext4_inode = entry.inode;
+    out->expected_block_generation = generation;
     out->ext4_size_bytes = size;
     out->ext4_is_dir = is_dir;
     StrCopyCapped(out->backend_path, static_cast<u32>(sizeof(out->backend_path)), joined);
@@ -1488,8 +1494,16 @@ bool Ext4LookupFromNode(const void* root_node_ptr, const char* rel_path, u64 rel
     {
         return false;
     }
-    return Ext4LookupFromInode(root->ext4_block_handle, root->ext4_inode, root->backend_path, rel_path, rel_path_max,
-                               static_cast<VfsNode*>(out_node));
+    const u32 generation = root->expected_block_generation;
+    auto* out = static_cast<VfsNode*>(out_node);
+    if (!Ext4LookupFromInode(root->ext4_block_handle, root->ext4_inode, root->backend_path, rel_path, rel_path_max,
+                             out))
+    {
+        return false;
+    }
+    // The start inode is one of the root's disk, whatever the slot holds now.
+    out->expected_block_generation = generation;
+    return true;
 }
 
 constinit VfsBackendOps g_ext4_ops = {&Ext4Lookup, &Ext4LookupFromNode};
@@ -1542,6 +1556,7 @@ bool NtfsLookup(u32 block_handle, const char* subpath, void* out_node)
         return false;
     }
     auto* out = static_cast<VfsNode*>(out_node);
+    const u32 generation = v->block_generation; // before the first read, as in Ext4LookupFromInode
 
     ntfs::DirEntry entry{};
     if (!ntfs::NtfsLookupPath(*v, subpath, &entry))
@@ -1557,6 +1572,7 @@ bool NtfsLookup(u32 block_handle, const char* subpath, void* out_node)
     out->ntfs_sequence = entry.sequence;
     out->ntfs_size_bytes = size;
     out->ntfs_is_dir = entry.is_directory;
+    out->expected_block_generation = generation;
     SetBackendPathCanonical(out, subpath);
     return true;
 }
@@ -1642,6 +1658,7 @@ bool NtfsLookupFromNode(const void* root_node_ptr, const char* rel_path, u64 rel
     }
 
     const u64 size = cur_is_dir ? 0 : ResolveNtfsNodeSize(*v, cur_ref);
+    const u32 generation = root->expected_block_generation; // the start record is one of that disk
     *out = VfsNode{};
     out->backend = VfsBackend::Ntfs;
     out->ntfs_block_handle = root->ntfs_block_handle;
@@ -1649,6 +1666,7 @@ bool NtfsLookupFromNode(const void* root_node_ptr, const char* rel_path, u64 rel
     out->ntfs_sequence = cur_seq;
     out->ntfs_size_bytes = size;
     out->ntfs_is_dir = cur_is_dir;
+    out->expected_block_generation = generation;
     StrCopyCapped(out->backend_path, static_cast<u32>(sizeof(out->backend_path)), joined);
     return true;
 }

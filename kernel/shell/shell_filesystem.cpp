@@ -375,11 +375,9 @@ bool VfsCatNode(const duetos::fs::VfsNode& n)
     ext4::InodeInfo inode{};
     ntfs::DataLocation data{};
     u8 rec[ntfs::kMaxMftRecordSize];
-    u32 generation = 0; // the disk an ext4 / NTFS slot held at the start
     if (n.backend == VfsBackend::Ext4)
     {
         ext4_vol = ext4::Ext4VolumeByHandle(n.ext4_block_handle);
-        generation = ext4_vol != nullptr ? ext4_vol->block_generation : 0;
         if (ext4_vol == nullptr || !ext4::Ext4ReadInode(*ext4_vol, n.ext4_inode, &inode))
         {
             return false;
@@ -388,7 +386,6 @@ bool VfsCatNode(const duetos::fs::VfsNode& n)
     else if (n.backend == VfsBackend::Ntfs)
     {
         ntfs_vol = ntfs::NtfsVolumeByHandle(n.ntfs_block_handle);
-        generation = ntfs_vol != nullptr ? ntfs_vol->block_generation : 0;
         if (ntfs_vol == nullptr || ntfs_vol->mft_record_size > ntfs::kMaxMftRecordSize ||
             !ntfs::NtfsReadMftRecord(*ntfs_vol, n.ntfs_mft_reference, rec) ||
             !ntfs::NtfsResolveData(*ntfs_vol, rec, &data) || !data.valid)
@@ -414,12 +411,14 @@ bool VfsCatNode(const duetos::fs::VfsNode& n)
         if (ext4_vol != nullptr)
         {
             ok = static_cast<bool>(ext4::Ext4ReadFile(*ext4_vol, inode, off, chunk, sizeof(chunk), &got)) &&
-                 ext4_vol->block_handle == n.ext4_block_handle && ext4_vol->block_generation == generation;
+                 ext4_vol->block_handle == n.ext4_block_handle &&
+                 ext4_vol->block_generation == n.expected_block_generation;
         }
         else if (ntfs_vol != nullptr)
         {
             ok = static_cast<bool>(ntfs::NtfsReadFile(*ntfs_vol, rec, data, off, chunk, sizeof(chunk), &got)) &&
-                 ntfs_vol->block_handle == n.ntfs_block_handle && ntfs_vol->block_generation == generation;
+                 ntfs_vol->block_handle == n.ntfs_block_handle &&
+                 ntfs_vol->block_generation == n.expected_block_generation;
         }
         else
         {
@@ -1470,7 +1469,7 @@ void CmdFatcat(u32 argc, char** argv)
                 s->last_byte = data[len - 1];
                 s->any = true;
             }
-            return true;
+            return !duetos::drivers::video::ConsoleCaptureFull();
         },
         &ctx, &stopped);
     if (!ok)

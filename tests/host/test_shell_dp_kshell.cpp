@@ -149,6 +149,10 @@ void ConsoleWriteChar(char c)
 {
     g_out += c;
 }
+bool ConsoleCaptureFull()
+{
+    return false;
+}
 bool FramebufferAvailable()
 {
     return g_fb_available;

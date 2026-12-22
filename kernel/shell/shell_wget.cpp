@@ -1609,7 +1609,7 @@ bool XxdChunkCb(const u8* data, u64 len, void* ctx)
             s->carry_len = 0;
         }
     }
-    return true;
+    return !duetos::drivers::video::ConsoleCaptureFull();
 }
 
 } // namespace

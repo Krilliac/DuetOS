@@ -213,7 +213,9 @@ struct VfsNode
     char backend_path[256];
     /// Pinned mount identity carried from MountEntry into VfsNode (0 = unpinned):
     /// block generation (FAT32 / DuetFS) and FAT32 Volume::mount_incarnation or
-    /// exFAT mount epoch (a resolved exFAT node always has one).
+    /// exFAT mount epoch (a resolved exFAT node always has one). On ext4 and NTFS
+    /// the generation is Volume::block_generation as the lookup began: a reader
+    /// compares it with the volume's after each read.
     u32 expected_block_generation;
     u64 expected_mount_incarnation;
 };

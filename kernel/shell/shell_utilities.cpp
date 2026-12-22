@@ -1067,7 +1067,7 @@ void CmdDmesg(u32 argc, char** argv)
                     {
                         ConsoleWriteChar(static_cast<char>(data[i]));
                     }
-                    return true;
+                    return !duetos::drivers::video::ConsoleCaptureFull();
                 },
                 nullptr, &stopped);
             return;

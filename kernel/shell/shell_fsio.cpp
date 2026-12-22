@@ -115,15 +115,14 @@ u32 ReadFileToBuf(const char* path, char* buf, u32 cap)
         {
             return static_cast<u32>(-1);
         }
-        const u32 generation = vol->block_generation;
         ext4::InodeInfo info{};
         if (!ext4::Ext4ReadInode(*vol, v.ext4_inode, &info))
         {
             return static_cast<u32>(-1);
         }
         duetos::u64 got = 0;
-        // Another disk in the slot since the inode was read: not this file.
-        if (!ext4::Ext4ReadFile(*vol, info, 0, buf, cap, &got) || vol->block_generation != generation)
+        // Another disk in the slot since the lookup: not this file.
+        if (!ext4::Ext4ReadFile(*vol, info, 0, buf, cap, &got) || vol->block_generation != v.expected_block_generation)
         {
             return static_cast<u32>(-1);
         }
@@ -140,7 +139,6 @@ u32 ReadFileToBuf(const char* path, char* buf, u32 cap)
         {
             return static_cast<u32>(-1);
         }
-        const u32 generation = vol->block_generation;
         duetos::u8 rec[ntfs::kMaxMftRecordSize];
         if (!ntfs::NtfsReadMftRecord(*vol, v.ntfs_mft_reference, rec))
         {
@@ -152,7 +150,8 @@ u32 ReadFileToBuf(const char* path, char* buf, u32 cap)
             return static_cast<u32>(-1);
         }
         duetos::u64 got = 0;
-        if (!ntfs::NtfsReadFile(*vol, rec, data, 0, buf, cap, &got) || vol->block_generation != generation)
+        if (!ntfs::NtfsReadFile(*vol, rec, data, 0, buf, cap, &got) ||
+            vol->block_generation != v.expected_block_generation)
         {
             return static_cast<u32>(-1);
         }

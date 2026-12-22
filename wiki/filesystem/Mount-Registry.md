@@ -134,7 +134,7 @@ backend has to answer that with an error, never with the other disk's data:
 | FAT32   | `mount_incarnation`, in the pins and in every `DirEntry` |
 | exFAT   | the mount epoch, in `expected_mount_incarnation`; read through the `*Pinned` calls |
 | DuetFS  | `expected_block_generation`; read through `DeviceForMountHandleForGeneration` |
-| ext4, NTFS | no unmount: a volume keeps its slot from the boot scan on, and its transfers fail by block generation once the disk changed. A new probe puts another disk into the slot: the shell's readers compare `block_generation` after each read |
+| ext4, NTFS | no unmount: a volume keeps its slot from the boot scan on, and its transfers fail by block generation once the disk changed. A new probe puts another disk into the slot: a node has the generation from the start of its lookup in `expected_block_generation`, and the shell's readers and the program loader compare it with the volume's `block_generation` after each read |
 | SMB2, NFSv3 | the handle carries a generation |
 
 A new reader must use the node's pin. Taking the pin from the slot after the

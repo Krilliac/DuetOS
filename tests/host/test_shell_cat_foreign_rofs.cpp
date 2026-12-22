@@ -230,7 +230,7 @@ bool ParseU64Str(const char* s, u64* out)
 }
 #include "scf_cmd_fatcat.inc"
 #include "scf_xxd_rows.inc"
-    ; // the span ends with the declaration of XxdChunkCb
+; // the span ends with the declaration of XxdChunkCb
 #include "scf_xxd_chunk.inc"
 
 void CheckBackend(fs::VfsBackend backend, const char* name)
