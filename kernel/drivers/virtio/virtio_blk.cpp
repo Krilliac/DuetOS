@@ -1,4 +1,5 @@
 #include "core/boot_safety_policy.h"
+#include "drivers/storage/scratch_disk.h"
 #include "util/types.h"
 
 #ifndef DUETOS_VIRTIO_BLK_PURE_ONLY
@@ -396,7 +397,6 @@ constexpr bool VirtioBlkRegisterWriteOp(bool read_only)
 // made for them. Only the marker that tools/qemu/make-scratch-disk.sh puts at
 // the start of sector 0 says so. A missing partition signature does not: a file
 // system or an encrypted container directly on the device has none either.
-inline constexpr char kStScratchMarker[] = "DUETOS-SCRATCH-DISK-V1";
 inline constexpr u32 kStLanes = 3;
 inline constexpr u64 kStLbaBase = 1024;
 inline constexpr u64 kStLaneStride = 16;
@@ -405,11 +405,8 @@ constexpr bool VirtioBlkSelfTestMayWrite(const u8* sector0, u32 sector_size, u64
 {
     if (sector_size < 512 || sector_count < kStLbaBase + kStLanes * kStLaneStride + 1)
         return false;
-    for (u32 i = 0; i < sizeof(kStScratchMarker); ++i)
-    {
-        if (sector0[i] != static_cast<u8>(kStScratchMarker[i]))
-            return false;
-    }
+    if (!storage::HasScratchDiskMarker(sector0))
+        return false;
     // Partitioned later, with the marker left behind: somebody's data.
     return !(sector0[510] == 0x55 && sector0[511] == 0xAA);
 }

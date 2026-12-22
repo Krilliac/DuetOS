@@ -12,6 +12,7 @@
 #include "arch/x86_64/hypervisor.h"
 #include "arch/x86_64/serial.h"
 #include "arch/x86_64/thermal.h"
+#include "drivers/storage/scratch_disk.h"
 #include "host_test_helper.h"
 #include "log/klog.h"
 

@@ -225,6 +225,7 @@ fails activation (virtio-net MAC / status).
   flowed through the ISR. It writes only to a disk that carries the scratch
   marker in sector 0 (`tools/qemu/make-scratch-disk.sh` makes one,
   `VirtioBlkSelfTestMayWrite` checks it) and only reads from any other.
+  The GPT probe logs the missing 0x55AA of a marked disk at Info, not as a warning.
   Emits `[virtio-blk-selftest] PASS (irq-completion, N requests, read-write)`
   or `... read-only)`; `profile-boot-smoke.sh bringup` requires the read-write
   form on a build with boot self-tests, because `run.sh` attaches a marked disk.
