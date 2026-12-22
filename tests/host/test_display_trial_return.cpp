@@ -1597,7 +1597,25 @@ void TestTheCountdownAsksForItsFrames()
     }
     EXPECT_EQ(g_desktop_composes, 3u); // at 0 s, at 1 s, at 1.5 s
 
+    // A double-click time longer than the trial: a click never counts, the
+    // seconds still get their frames and the screen still goes back.
+    ResetAll();
+    g_double_click_ticks = 2000;
+    ApplyMode(kMode1024);
+    g_desktop_composes = 0;
+    for (u32 pass = 0; pass < 200u; ++pass)
+    {
+        WinTimerPass();
+        Advance(5);
+    }
+    EXPECT_EQ(g_desktop_composes, 10u);
+    WinTimerPass();
+    EXPECT_EQ(g_fb_w, 1280u);
+
     // Kept: nothing counts down any more.
+    ResetAll();
+    ApplyMode(kMode1024);
+    WinTimerPass(); // the frame Apply owed
     st::KeepByKey();
     g_desktop_composes = 0;
     for (u32 pass = 0; pass < 40u; ++pass)
@@ -1645,6 +1663,30 @@ void TestAMouseApplyPaintsAtOnce()
     WinTimerPass();
     EXPECT_EQ(g_fb_w, 1280u);
     EXPECT_EQ(g_black_presents, 2u);
+
+    // A second Apply inside the same second: the line reads the same
+    // ("(10 s)", guard running), but the surface is new again.
+    ResetAll();
+    st::SelectMode(kMode1024);
+    (void)st::ClickAction();
+    core::MouseReaderEndOfPacket();
+    Advance(20);
+    ApplyMode(kMode800);
+    EXPECT_EQ(g_fb_w, 800u);
+    g_desktop_composes = 0;
+    core::MouseReaderEndOfPacket();
+    EXPECT_EQ(g_desktop_composes, 1u);
+
+    // Applying the first mode again by hand ends the trial. Nothing counts
+    // down any more, and the surface still wants its one frame.
+    ApplyMode(kMode1280);
+    EXPECT_FALSE(st::TrialPending());
+    EXPECT_FALSE(g_old_frame_on_screen);
+    g_desktop_composes = 0;
+    WinTimerPass();
+    EXPECT_EQ(g_desktop_composes, 1u);
+    WinTimerPass();
+    EXPECT_EQ(g_desktop_composes, 1u);
 
     // A switch that did not happen leaves the picture alone.
     ResetAll();
