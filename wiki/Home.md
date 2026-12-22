@@ -46,7 +46,10 @@ category.
 ## Live Verification (current state)
 
 The kernel boots end-to-end on QEMU `-vga virtio` and exercises every landed
-subsystem on its way to the desktop. Headline capabilities:
+subsystem on its way to the desktop. The PE fixtures below do not all run
+on a default desktop boot: `windows-kill.exe` needs `smoke=pe-winkill` or
+`pe-smokes=1` (or bare metal), and `windowed_hello` starts by itself only
+on bare metal. Headline capabilities:
 
 - **PE / Win32**: Real-world MSVC PEs (e.g. `windows-kill.exe`, ~80 KB,
   100 imports across 12 DLLs, SEH + TLS + resources) load and exit cleanly.
