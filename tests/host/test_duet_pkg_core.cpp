@@ -9,7 +9,7 @@
 //      digest comparison (`DuetPkgDigestEqual`), and `DuetPkgVerifyPinned`.
 //   3. Live `duet-pkg.c` `verify` and `install` subcommands:
 //      - 64 KiB, 64 KiB + 1 byte, and a 5 MiB file (streamed, one buffer).
-//      - atomic `<dest>.<pid>.part` -> rename install, cleanup on write/rename error,
+//      - atomic `<dest>.<task id>.part` -> rename install, cleanup on write/rename error,
 //        overlong dest path rejection, tamper rejection without touching `<dest>`.
 //      - zero leaked file handles or VM allocations across every path.
 //   4. End-to-end `CmdSelftest()` with `/bin/duet-pkg-fixture.toml`.
@@ -48,6 +48,8 @@ struct FakeVfs
     int vm_alloc_calls = 0;
     int fail_write_after = -1;
     bool fail_rename = false;
+    unsigned long ticks = 0UL;          // the kernel's 100 Hz counter
+    unsigned long ticks_per_read = 0UL; // how long one read of 4 KiB takes
 
     void Reset()
     {
@@ -65,6 +67,8 @@ struct FakeVfs
         vm_alloc_calls = 0;
         fail_write_after = -1;
         fail_rename = false;
+        ticks = 0UL;
+        ticks_per_read = 0UL;
     }
 };
 
@@ -141,6 +145,7 @@ long duet_handle_read(unsigned long h, void* buf, size_t len)
     const auto it = g_vfs.handles.find(h);
     if (it == g_vfs.handles.end() || buf == nullptr)
         return -1L;
+    g_vfs.ticks += g_vfs.ticks_per_read;
     FakeHandle& fh = it->second;
     if (fh.cursor >= fh.data.size())
         return 0L;
@@ -197,6 +202,11 @@ int duet_file_rename(const char* src, const char* dst)
     g_vfs.files[dst] = std::move(it->second);
     g_vfs.files.erase(it);
     return 0;
+}
+
+unsigned long duet_perf_counter(void)
+{
+    return g_vfs.ticks;
 }
 
 int getpid()
@@ -500,6 +510,35 @@ void TestLargePackageIsStreamed()
     EXPECT_EQ(g_vfs.vm_allocs.size(), 0u);
 }
 
+// A slow copy says how far it is and which temp file it writes, so that
+// someone who stops it knows what is left on the disk. A quick one is quiet.
+void TestSlowCopyReportsProgress()
+{
+    g_vfs.Reset();
+    const std::vector<uint8_t> package(4u * 1024u * 1024u, 0x33u);
+    const std::string pin = Sha256HexOf(package.data(), package.size());
+    g_vfs.files["/disk/0/big.pkg"] = package;
+
+    EXPECT_EQ(RunCli({"duet-pkg", "install", "/disk/0/big.pkg", pin, "/disk/0/big.out"}), 0);
+    EXPECT_EQ(g_vfs.stdout_log.find("MiB"), std::string::npos);
+
+    // 1024 reads of 10 ms: 10 s, a line every 5 s.
+    g_vfs.ticks_per_read = 1UL;
+    g_vfs.stdout_log.clear();
+    EXPECT_EQ(RunCli({"duet-pkg", "install", "/disk/0/big.pkg", pin, "/disk/0/big.out"}), 0);
+    const size_t first = g_vfs.stdout_log.find("[duet-pkg] 1 MiB written to /disk/0/big.out.7.part\n");
+    EXPECT_NE(first, std::string::npos);
+    EXPECT_NE(g_vfs.stdout_log.find("[duet-pkg] 3 MiB written to "), std::string::npos);
+    size_t lines = 0u;
+    for (size_t at = 0u; (at = g_vfs.stdout_log.find(" MiB ", at)) != std::string::npos; ++at)
+        ++lines;
+    EXPECT_EQ(lines, 2u);
+
+    g_vfs.stdout_log.clear();
+    EXPECT_EQ(RunCli({"duet-pkg", "verify", "/disk/0/big.pkg", pin}), 0);
+    EXPECT_NE(g_vfs.stdout_log.find("[duet-pkg] 1 MiB read\n"), std::string::npos);
+}
+
 } // namespace
 
 int main()
@@ -508,5 +547,6 @@ int main()
     TestLargePackageIsStreamed();
     TestCliVerifyInstallAndBoundaries();
     TestLeftoverTempDoesNotBlockInstall();
+    TestSlowCopyReportsProgress();
     return duetos_host_test::finish_main("duet_pkg_core");
 }

@@ -14,6 +14,7 @@
 #include "mm/address_space.h"
 #include "proc/process.h"
 #include "proc/spawn.h"
+#include "shell/shell.h"
 #include "shell/shell_internal.h"
 #include "shell/shell_pkg_tool.h"
 
@@ -36,6 +37,7 @@ struct World
     bool pipe_available = true;
     bool spawn_works = true;
     i32 child_exit = 0;
+    bool interrupt = false; // a Ctrl+C nobody has asked about yet
 
     int read_refs = 0;
     int write_refs = 0;
@@ -100,6 +102,12 @@ void PipeReleaseWrite(u32 idx)
 
 namespace duetos::core
 {
+bool ShellInterruptRequested()
+{
+    const bool requested = g_world.interrupt;
+    g_world.interrupt = false;
+    return requested;
+}
 void ProcessRetain(Process* p)
 {
     if (p != nullptr)
@@ -141,7 +149,7 @@ i32 ShellDrainAndWaitChild(u32 read_pipe, ScopedProcessRef& child, u64 pid)
     EXPECT_EQ(pid, 77u);
     ++g_world.waits;
     ipc::PipeReleaseRead(read_pipe);
-    return g_world.child_exit;
+    return ShellInterruptRequested() ? 130 : g_world.child_exit;
 }
 } // namespace duetos::core::shell::internal
 
@@ -190,6 +198,18 @@ void TestVerifyCannotWrite()
     ExpectNothingHeld();
 }
 
+// A Ctrl+C typed at the prompt belongs to the past: it must not cancel the
+// install that is typed after it.
+void TestOldInterruptDoesNotStopTheTool()
+{
+    g_world = World{};
+    g_world.interrupt = true;
+    g_world.child_exit = 3;
+    const char* argv[] = {"duet-pkg", "install", "/a", "00", "/b"};
+    EXPECT_EQ(ShellRunDuetPkg(5u, argv, true), 3);
+    ExpectNothingHeld();
+}
+
 void TestFailuresHoldNothing()
 {
     const char* argv[] = {"duet-pkg", "verify", "/a", "00"};
@@ -213,6 +233,7 @@ int main()
 {
     TestInstallAuthority();
     TestVerifyCannotWrite();
+    TestOldInterruptDoesNotStopTheTool();
     TestFailuresHoldNothing();
     return duetos_host_test::finish_main("shell_pkg_tool");
 }

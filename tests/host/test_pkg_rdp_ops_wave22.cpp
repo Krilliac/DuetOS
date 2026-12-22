@@ -588,6 +588,9 @@ i32 g_tool_exit = 0;
 
 namespace duetos::core::shell::internal
 {
+#include "wave22_fat_leaf.inc"
+#include "wave22_disk_alias_path.inc"
+
 i32 ShellRunDuetPkg(u32 argc, const char* const* argv, bool writes_files)
 {
     g_tool_runs.push_back({std::vector<std::string>(argv, argv + argc), writes_files});
@@ -717,6 +720,22 @@ void TestShellCmdPkgAndRdpOps()
         const std::vector<std::string> want = {"duet-pkg", "verify", "/tmp/src", pin};
         EXPECT_EQ(g_tool_runs.size(), 3u);
         EXPECT_TRUE(!g_tool_runs.empty() && g_tool_runs.back().argv == want && !g_tool_runs.back().writes_files);
+    }
+    // The tool knows only the mount, /disk/0; /fat is a name of this shell.
+    // The longest name still arrives whole.
+    {
+        const std::string leaf(200, 'n');
+        CmdPkg(("install /fat/F.TOML " + pin + " /fat/OUT.BIN").c_str());
+        const std::vector<std::string> install = {"duet-pkg", "install", "/disk/0/F.TOML", pin, "/disk/0/OUT.BIN"};
+        EXPECT_TRUE(g_tool_runs.back().argv == install);
+        std::string verb = "verify-file";
+        std::string path = "/fat/" + leaf;
+        std::string hex = pin;
+        char a0[] = "pkg";
+        char* argv[] = {a0, verb.data(), path.data(), hex.data()};
+        CmdPkg(4u, argv);
+        const std::vector<std::string> verify = {"duet-pkg", "verify", "/disk/0/" + leaf, pin};
+        EXPECT_TRUE(g_tool_runs.back().argv == verify);
     }
 
     cap.output.clear();
