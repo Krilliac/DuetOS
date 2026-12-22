@@ -239,6 +239,132 @@ void LiftedOneOwnsNoTrap()
     EXPECT_TRUE(bps.Owns(kKernelMain));
 }
 
+// DR6 as the CPU leaves it.
+constexpr uint64_t kDr6Step = 0xffff4ff0; // BS
+constexpr uint64_t kDr6Hit0 = 0xffff0ff1; // B0
+
+constexpr uint64_t kTask = 0xffffffff818b3151ull;
+constexpr uint64_t kTaskSp = 0xffffffff802025a0ull;
+constexpr uint64_t kHandler = 0xffffffff80527420ull;
+constexpr uint64_t kHandlerSp = kTaskSp - 0x188;
+
+constexpr DebugExit StepTrap(uint64_t rip, uint64_t rsp)
+{
+    return {.vector = 1, .dr6 = kDr6Step, .rip = rip, .rsp = rsp, .trapFlag = true};
+}
+
+// A step begins at `rip`; the CPU takes an interrupt first and saves TF with
+// the flags, and a breakpoint in the handler is hit.
+void InterruptStep(SingleStep& step, uint64_t rip, uint64_t rsp)
+{
+    step.Begin(rip, rsp);
+    const DebugExit hit{.vector = 3, .rip = kHandler, .rsp = kHandlerSp};
+    EXPECT_TRUE(step.Classify(hit, /*ownBreakpoint=*/true) == DebugTrap::OwnBreakpoint);
+    step.End(hit);
+}
+
+// The debugger's TF comes back when the handler returns. A kernel that is
+// handed that #DB waits in its own debugger for good.
+void LateStepIsNotGivenToTheGuest()
+{
+    FakeGuest g;
+    SingleStep step(g);
+    InterruptStep(step, kTask, kTaskSp);
+    // Run() gets past the breakpoint in the handler with a step of its own.
+    step.Begin(kHandler, kHandlerSp);
+    EXPECT_TRUE(step.Classify(StepTrap(kHandler + 1, kHandlerSp - 8), false) == DebugTrap::OwnStep);
+    EXPECT_TRUE(step.End(StepTrap(kHandler + 1, kHandlerSp - 8)));
+
+    const DebugExit late = StepTrap(kTask + 3, kTaskSp);
+    EXPECT_FALSE(step.Classify(late, false) == DebugTrap::GuestDebug);
+    EXPECT_TRUE(step.End(late)); // the caller clears TF
+    // Once: the guest may step the same code itself.
+    EXPECT_TRUE(step.Classify(late, false) == DebugTrap::GuestDebug);
+}
+
+// The interrupted instruction may be a call or a return.
+void LateStepLandsElsewhere()
+{
+    FakeGuest g;
+    SingleStep step(g);
+    InterruptStep(step, kTask, kTaskSp);
+    EXPECT_FALSE(step.Classify(StepTrap(0xffffffff80300000ull, kTaskSp - 8), false) == DebugTrap::GuestDebug);
+    EXPECT_FALSE(step.Classify(StepTrap(0xffffffff80300000ull, kTaskSp + 8), false) == DebugTrap::GuestDebug);
+}
+
+// The kernel steps too, to put its own breakpoints back.
+void GuestsOwnStepStaysItsOwn()
+{
+    FakeGuest g;
+    SingleStep step(g);
+    InterruptStep(step, kTask, kTaskSp);
+    EXPECT_TRUE(step.Classify(StepTrap(0xffffffff806fd6b1ull, 0xffffffffe001f648ull), false) == DebugTrap::GuestDebug);
+    EXPECT_FALSE(step.Classify(StepTrap(kTask + 3, kTaskSp), false) == DebugTrap::GuestDebug);
+}
+
+// A debug register of the guest fires in the handler that interrupted a step.
+void GuestsDebugRegisterDuringAStep()
+{
+    FakeGuest g;
+    SingleStep step(g);
+    step.Begin(kTask, kTaskSp);
+    EXPECT_TRUE(step.Classify({.vector = 1, .dr6 = kDr6Hit0, .rip = kHandler, .rsp = kHandlerSp}, false) ==
+                DebugTrap::GuestDebug);
+    EXPECT_TRUE(step.Classify(StepTrap(kTask + 3, kTaskSp), false) == DebugTrap::OwnStep);
+}
+
+// Two interrupted steps: TF of the first one ends the second one, whose own
+// TF still comes back.
+void SecondStepInterruptedToo()
+{
+    FakeGuest g;
+    SingleStep step(g);
+    InterruptStep(step, kTask, kTaskSp);
+    constexpr uint64_t kOther = 0xffffffff81000000ull;
+    constexpr uint64_t kOtherSp = 0xffffffffe0020000ull;
+    step.Begin(kOther, kOtherSp);
+    EXPECT_TRUE(step.End(StepTrap(kTask + 3, kTaskSp)));
+    EXPECT_FALSE(step.Classify(StepTrap(kOther + 2, kOtherSp), false) == DebugTrap::GuestDebug);
+}
+
+// Claim() or Release() while the interrupt handler runs.
+void OwnerChangesDuringAStep()
+{
+    FakeGuest g;
+    SingleStep step(g);
+    step.Begin(kTask, kTaskSp);
+    step.End({.rip = kHandler + 9, .rsp = kHandlerSp});
+    EXPECT_FALSE(step.Classify(StepTrap(kTask + 3, kTaskSp), false) == DebugTrap::GuestDebug);
+}
+
+// TF is still in RFLAGS at the stop: it was not saved anywhere, and the caller
+// clears it there.
+void StopBeforeTheStepRan()
+{
+    FakeGuest g;
+    SingleStep step(g);
+    step.Begin(kTask, kTaskSp);
+    EXPECT_TRUE(step.End({.vector = 3, .rip = kTask, .rsp = kTaskSp, .trapFlag = true}));
+    EXPECT_TRUE(step.Classify(StepTrap(kTask + 3, kTaskSp), false) == DebugTrap::GuestDebug);
+}
+
+// Stepping over pushfq (each lock that disables interrupts runs one) must not
+// leave TF in the pushed flags, where a popfq would find it.
+void SteppedPushfSavesNoTrapFlag()
+{
+    FakeGuest g;
+    g.pages[kKernelPage] = 0x7000;
+    g.pages[0xffffffff80202000ull] = 0x2000;
+    g.ram[0x7120] = 0x9C;
+    SingleStep step(g);
+    step.Begin(kKernelMain, kTaskSp);
+    g.ram[0x2598] = 0x97; // RFLAGS 0x397: IF, TF
+    g.ram[0x2599] = 0x03;
+    EXPECT_TRUE(step.End(StepTrap(kKernelMain + 1, kTaskSp - 8)));
+    EXPECT_EQ(int(g.ram[0x2598]), 0x97);
+    EXPECT_EQ(int(g.ram[0x2599]), 0x02);
+}
+
 } // namespace
 
 int main()
@@ -254,5 +380,13 @@ int main()
     TwoAddressesOfOneByte();
     OnlyTheOwnerIsPlanted();
     LiftedOneOwnsNoTrap();
+    LateStepIsNotGivenToTheGuest();
+    LateStepLandsElsewhere();
+    GuestsOwnStepStaysItsOwn();
+    GuestsDebugRegisterDuringAStep();
+    SecondStepInterruptedToo();
+    OwnerChangesDuringAStep();
+    StopBeforeTheStepRan();
+    SteppedPushfSavesNoTrapFlag();
     return ::duetos_host_test::finish_main("vmm_breakpoints");
 }

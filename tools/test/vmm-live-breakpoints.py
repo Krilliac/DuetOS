@@ -11,9 +11,12 @@ itself. Windows only (WHP), so it is run by hand, not by CI.
           and calls vmm_dbg::Claim() and Bp(), as VS's Immediate window would.
           Then Run(), and a second breakpoint, to show that the guest gets past
           the first one.
+  late    bridge: a Step() that a timer interrupt interrupts, with a breakpoint
+          in the interrupt handler. TF then comes back when the handler
+          returns, long after the step is over; the guest must not see it.
 
 Usage:  python tools/test/vmm-live-breakpoints.py --kernel <duetos-kernel.elf>
-            [--vmm tools/vmm/build/Debug/duetos-vmm.exe] [--mode stub|bridge|all]
+            [--vmm tools/vmm/build/Debug/duetos-vmm.exe] [--mode stub|bridge|late|all]
             [--break-at kernel_main] [--then <symbol>] [--secs 180] [--mem 768]
             (a <symbol> late in the boot, such as TpmSelfTest, needs --secs 540)
             [--gdb-port 0]     (bridge: also open the stub, nobody connects)
@@ -109,7 +112,7 @@ def bridge_symbols(vmm: Path) -> dict[str, int]:
         r"VirtualAddress: (0x[0-9A-F]+)",
         subprocess.run(["llvm-readobj", "--sections", str(vmm)], capture_output=True, text=True, check=True).stdout)]
     found = {}
-    for name in ("Claim", "Bp", "Run", "Step", "WriteB", "g_stop_state"):
+    for name in ("Claim", "Bp", "Clr", "Run", "Step", "WriteB", "g_stop_state"):
         m = re.search(rf"`\?{name}@[^`]*`\s*\n\s*flags = \w+, addr = (\d+):(\d+)", dump)
         if not m:
             sys.exit(f"{name} is not in the PDB of {vmm}")
@@ -117,49 +120,87 @@ def bridge_symbols(vmm: Path) -> dict[str, int]:
     return found
 
 
-def check_bridge(opt: argparse.Namespace) -> bool:
-    sym = bridge_symbols(Path(opt.vmm))
-    fn = {name: f"($base + {off:#x})" for name, off in sym.items()}
+class Bridge:
+    """gdb commands that call vmm_dbg:: in a duetos-vmm.exe halted at --break."""
 
-    def state(off: int) -> str:
-        return f"($base + {sym['g_stop_state'] + off:#x})"
+    def __init__(self, vmm: str) -> None:
+        self.sym = bridge_symbols(Path(vmm))
+        self.fn = {name: f"($base + {off:#x})" for name, off in self.sym.items()}
+        self.run = f'call ((void(*)()){self.fn["Run"]})()'
+        self.step = f'call ((void(*)()){self.fn["Step"]})()'
+        self.start = ["set confirm off", "set pagination off", "run",
+                      "set $base = (unsigned long long)$_tlb->process_environment_block->image_base_address",
+                      f'printf "= Claim() -> %s\\n", ((char*(*)()){self.fn["Claim"]})()']
 
-    def bp(name: str) -> list[str]:
-        return [f'set {{char[{len(name) + 1}]}}{state(NAME_BUF)} = "{name}"',
-                f'printf "= Bp({name}) -> %d\\n", ((unsigned char(*)(char*)){fn["Bp"]})((char*){state(NAME_BUF)})']
+    def state(self, off: int) -> str:
+        return f"($base + {self.sym['g_stop_state'] + off:#x})"
 
-    def stop(n: int) -> str:
-        return (f'printf "stop {n}: guest %s reason=%d\\n", (char*){state(RIP_SYM)}, '
-                f'*(unsigned char*){state(REASON)}')
+    def by_name(self, call: str, name: str) -> list[str]:
+        buf = self.state(NAME_BUF)
+        return [f'set {{char[{len(name) + 1}]}}{buf} = "{name}"',
+                f'printf "= {call}({name}) -> %d\\n", ((unsigned char(*)(char*)){self.fn[call]})((char*){buf})']
 
-    resume = f'call ((void(*)()){fn["Run"]})()'
-    cmds = ["set confirm off", "set pagination off", "run",
-            "set $base = (unsigned long long)$_tlb->process_environment_block->image_base_address",
-            f'printf "= Claim() -> %s\\n", ((char*(*)()){fn["Claim"]})()', *bp(opt.break_at), "continue", stop(1)]
-    if opt.step:
-        cmds += [f'call ((void(*)()){fn["Step"]})()', "continue", stop(2)]
-    if opt.then:
-        cmds += [*bp(opt.then), resume, "continue", stop(3)]
-    if opt.guest_traps:
-        # The kernel stands its int3 and debug-register self-tests down when it
-        # is told of a debugger. Clear that flag: they must pass all the same.
-        name = "g_debug_stub"
-        cmds += [f'set {{char[{len(name) + 1}]}}{state(NAME_BUF)} = "{name}"',
-                 f'call ((void(*)(char*, unsigned char)){fn["WriteB"]})((char*){state(NAME_BUF)}, 0)',
-                 "while 1", resume, "continue", stop(4), "end"]
-    cmds.append("kill")
+    def stop(self, n: int) -> str:
+        return (f'printf "stop {n}: guest %s reason=%d\\n", (char*){self.state(RIP_SYM)}, '
+                f'*(unsigned char*){self.state(REASON)}')
+
+
+def run_bridge(opt: argparse.Namespace, cmds: list[str]) -> tuple[str, list[tuple[str, str, str]]]:
     args = ["--args", opt.vmm, "--kernel", opt.kernel, "--mem", str(opt.mem), "--no-window", "--break"]
     if opt.gdb_port:
         args += ["--gdb", str(opt.gdb_port)]
-    out = run_gdb(cmds, opt.secs, args)
+    out = run_gdb([*cmds, "kill"], opt.secs, args)
     if opt.raw:
         print(out)
     show(out)
     stops = re.findall(r"^stop (\d): guest (.*?) reason=(\d)", out, re.M)
     print("    stops:", stops)
+    return out, stops
+
+
+def entry_of(name: str, where: str) -> bool:
+    """`where` is g_stop_state.rip_sym: a mangled name and an offset."""
+    return re.search(rf"(^|\d){name}(Ev|Ey)?\+0x0 ", where) is not None
+
+
+def check_late(opt: argparse.Namespace) -> bool:
+    task, handler = "SchedSleepTicks", "TimerHandler"
+    b = Bridge(opt.vmm)
+    cmds = [*b.start, *b.by_name("Bp", task), "continue", b.stop(1),
+            *b.by_name("Clr", task), b.step, "continue", b.stop(2),
+            # The guest's timer runs on while it is stopped, so the interrupt is
+            # due before the next instruction.
+            *b.by_name("Bp", handler), "shell sleep 1", b.step, "continue", b.stop(3),
+            # The handler returns and TF comes back; then the next tick, and
+            # then a task that runs.
+            b.run, "continue", b.stop(4),
+            *b.by_name("Clr", handler), *b.by_name("Bp", task), b.run, "continue", b.stop(5)]
+    out, stops = run_bridge(opt, cmds)
+    want = [(task, "3"), ("", "1"), (handler, "3"), (handler, "3"), (task, "3")]
+    kernel_stopped = "[gdb-server] stop generation" in out
+    print("    the guest's own debugger was entered:", kernel_stopped)
+    return (not kernel_stopped and len(stops) == len(want)
+            and all(r == reason and (not name or entry_of(name, where)) for (name, reason), (_, where, r) in zip(want, stops)))
+
+
+def check_bridge(opt: argparse.Namespace) -> bool:
+    b = Bridge(opt.vmm)
+    cmds = [*b.start, *b.by_name("Bp", opt.break_at), "continue", b.stop(1)]
+    if opt.step:
+        cmds += [b.step, "continue", b.stop(2)]
+    if opt.then:
+        cmds += [*b.by_name("Bp", opt.then), b.run, "continue", b.stop(3)]
+    if opt.guest_traps:
+        # The kernel stands its int3 and debug-register self-tests down when it
+        # is told of a debugger. Clear that flag: they must pass all the same.
+        name = "g_debug_stub"
+        cmds += [f'set {{char[{len(name) + 1}]}}{b.state(NAME_BUF)} = "{name}"',
+                 f'call ((void(*)(char*, unsigned char)){b.fn["WriteB"]})((char*){b.state(NAME_BUF)}, 0)',
+                 "while 1", b.run, "continue", b.stop(4), "end"]
+    out, stops = run_bridge(opt, cmds)
 
     def at(n: str, name: str) -> bool:
-        return any(s == n and r == "3" and re.search(rf"(^|\d){name}(Ev)?\+0x0 ", where) for s, where, r in stops)
+        return any(s == n and r == "3" and entry_of(name, where) for s, where, r in stops)
 
     ok = at("1", opt.break_at)
     if opt.step:
@@ -178,20 +219,20 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--kernel", required=True)
     ap.add_argument("--vmm", default=str(ROOT / "tools/vmm/build/Debug/duetos-vmm.exe"))
-    ap.add_argument("--mode", choices=("stub", "bridge", "all"), default="all")
+    ap.add_argument("--mode", choices=("stub", "bridge", "late", "all"), default="all")
     ap.add_argument("--break-at", default="kernel_main")
     ap.add_argument("--then", default="")
     ap.add_argument("--step", action="store_true", help="bridge: Step() once between the two breakpoints")
     ap.add_argument("--guest-traps", action="store_true",
                     help="bridge, needs --then TrapsSelfTest: the kernel's own int3 and #DB self-tests must still pass")
     ap.add_argument("--secs", type=int, default=180,
-                    help="limit per mode; starting gdb and the VMM alone can take 45 s on a busy PC")
+                    help="limit per mode; starting gdb and the VMM alone can take 45 s on a busy PC, and `late` needs 600")
     ap.add_argument("--mem", type=int, default=768)
     ap.add_argument("--gdb-port", type=int, default=0)
     ap.add_argument("--raw", action="store_true", help="bridge: print everything")
     opt = ap.parse_args()
     ok = True
-    for mode, check in (("stub", check_stub), ("bridge", check_bridge)):
+    for mode, check in (("stub", check_stub), ("bridge", check_bridge), ("late", check_late)):
         if opt.mode in (mode, "all"):
             print(f"[{mode}]")
             good = check(opt)
