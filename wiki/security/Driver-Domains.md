@@ -2,11 +2,12 @@
 
 > **Audience:** Driver authors, runtime-resilience reviewers
 >
-> **Execution context:** Kernel — domain registry runs at boot; restart
-> happens from the heartbeat thread or from a trap handler
+> **Execution context:** Kernel — domains register at boot; a restart runs
+> on the heartbeat thread or in the caller's context (shell)
 >
-> **Maturity:** v0 — registry + manual restart wired; trap-handler
-> auto-restart on next slice
+> **Maturity:** v0 — registry, manual restart, heartbeat restart, throttle
+> and dependency cascade wired; no production driver has a domain-bound
+> recovery region
 
 ## Overview
 
@@ -33,14 +34,12 @@ Sources:
 - [`broker.h`](../../kernel/security/broker.h) /
   [`grace.h`](../../kernel/security/grace.h) — adjacent topic, lives
   here because elevation grants flow through similar lifecycle hooks
-- [`canary.h`](../../kernel/security/canary.h) /
-  [`persistence.h`](../../kernel/security/persistence.h) — adjacent
-  topic — see below
+- [`canary.h`](../../kernel/security/canary.h) — adjacent topic (canary
+  walls and the persistence-drop detector) — see below
 
 The unifying principle: **graceful restart is a first-class kernel
 operation**, not an "implementation detail of each driver." Every
-driver is restartable through one common API and one common
-event-stream.
+registered driver is restartable through one common API.
 
 ## The Domain Registry
 
@@ -48,21 +47,34 @@ The registry is a fixed-size table of `FaultDomain` entries
 ([`fault_domain.h`](../../kernel/security/fault_domain.h)).
 
 ```cpp
+enum class ModuleState : u8 { Stopped, Running, Crashed };
+
 struct FaultDomain {
-    const char* name;
-    InitFn      init;
-    TeardownFn  teardown;
-    DomainState state;             // Down | Up | Restarting | Stopped
-    u32         restart_count;
-    u64         last_restart_ns;
-    void*       user_data;
+    const char*    name;
+    Result<void> (*init)();
+    Result<void> (*teardown)();
+    util::SatU32   restart_count;
+    u64            last_restart_ticks;
+    bool           alive;
+    bool           restart_pending;     // set by FaultDomainMarkRestart
+    ModuleState    state;
+    u64            restart_history[kRestartHistoryDepth];
+    u32            restart_history_next;
+    u32            restart_throttle_count;
+    u32            restarting;          // atomic transition guard
+    u32            status_seq;          // seqlock for status readers
 };
 
-FaultDomainHandle FaultDomainRegister(FaultDomain spec);
-Result<void>      FaultDomainRestart(FaultDomainHandle);
-void              FaultDomainTick();          // called from heartbeat
-void              FaultDomainMarkRestart(FaultDomainHandle);  // trap-safe
+FaultDomainId FaultDomainRegister(const char* name, Result<void> (*init)(),
+                                  Result<void> (*teardown)());
+Result<void>  FaultDomainRestart(FaultDomainId id);
+void          FaultDomainTick();                          // heartbeat
+void          FaultDomainMarkRestart(FaultDomainId id);   // trap-safe
+bool          FaultDomainAddDependency(FaultDomainId parent,
+                                       FaultDomainId dependent);
 ```
+
+A registered domain starts as `Running`.
 
 Capacity: 48 domains. Each driver class (audio, MEI, virtio,
 wireless, networking, …) registers one or more. The init + teardown
@@ -72,20 +84,17 @@ functions are stable callbacks supplied by the driver at boot.
 
 A driver that immediately faults again after restart isn't restartable
 in any useful sense — restarting it in a tight loop just spins CPU
-on a known-bad path. The registry tracks `restart_count` in a sliding
-window:
+on a known-bad path. The registry keeps the last 5 restart times of each
+domain:
 
-- **Default policy**: 5 restarts within 60 s → transition the domain
-  to `Stopped`. Subsequent `FaultDomainRestart` calls return
-  `ErrorCode::Refused`. The operator must explicitly clear via
-  `driver clear <name>` to re-enable.
-- The window slides — once `last_restart_ns + 60 s` has passed since
-  the earliest restart in the window, the count rolls off.
+- The throttle applies only to the automatic restart in `FaultDomainTick`.
+  With 5 restarts already inside 60 s, the domain is parked in `Stopped`
+  until `module start <name>`.
+- Manual restarts are never refused, but they count toward the history.
+- The window slides: an old restart stops counting 60 s after it ran.
 
-The threshold is per-domain configurable; the default is a sensible
-"we tried, it kept failing, stop trying." A different driver class can
-override (e.g. a network NIC might want a tighter window because
-network failures cascade).
+Both limits are global constants (`kRestartHistoryDepth`,
+`kRestartThrottleWindowTicks`).
 
 ## Driver Wrapper
 
@@ -96,9 +105,8 @@ convenience wrapper drivers use:
 RegisterDriverDomain("audio.hda", &HdaInit, &HdaTeardown);
 ```
 
-Under the hood it forwards to `FaultDomainRegister` with a uniform
-diagnostic tag (`"driver-domain"`) so the shell `domains` command can
-filter to just driver-side entries.
+Under the hood it forwards to `FaultDomainRegister` and counts the
+registration (`DriverDomainCount`).
 
 The driver's responsibilities:
 
@@ -106,27 +114,42 @@ The driver's responsibilities:
   must produce the same end state as calling it once on an unregistered
   domain.
 - `Teardown()` must release every resource the driver acquired during
-  `Init()`. Failure here is logged but does not block restart — the
-  fault domain framework assumes "best effort" teardown.
+  `Init()`. If it returns an error the restart stops there: `Init()` is
+  not called and the domain is left `Stopped`. The one exception is
+  `ErrorCode::Busy`, which means "nothing was touched": the domain keeps
+  its previous state, and a pending automatic restart is tried again on
+  the next heartbeat.
 
 ## Manual vs Automatic Restart
 
-v0 supports **manual** restart through the shell:
+**Manual** restart goes through the shell. Every form needs an admin line:
 
 ```
-driver list                 # list every registered domain
-driver restart audio.hda    # call teardown then init
-driver clear  audio.hda     # un-stop a rate-throttled domain
-driver stop   audio.hda     # take a domain down manually
+module list                 # list every registered domain
+module status  <name>       # state, restart and throttle counts
+module restart <name>       # call teardown then init
+module stop    <name>       # take a domain down
+module start   <name>       # bring it up; also re-enables a throttled domain
 ```
 
-Automatic restart on a trap is the next-slice work. The current trap
-handler already has the hook (`FaultDomainMarkRestart` is **trap-safe**
-— sets a flag in the per-domain entry), but the deferred drain
-(`FaultDomainTick` on the heartbeat) does not yet auto-execute the
-restart for marked entries. Wiring that is the gate to "driver crash
-during boot → kernel keeps running, surfaces a notification, restarts
-on the next heartbeat."
+`domain list` and `domain restart <name>` still work but are deprecated.
+
+**Automatic** restart runs in three steps:
+
+1. A trap inside an exception-table row that is bound to a domain reports
+   through `FaultReactReportFromTrap` and resumes at the row's fixup.
+2. The fault dispatcher calls `FaultDomainMarkRestart`, which only sets
+   `restart_pending` and is safe in a trap handler.
+3. `FaultDomainTick` runs on the heartbeat (every 5 s) and performs the
+   restart.
+
+`FaultDomainAddDependency(parent, dependent)` declares that a restart of
+`parent` also restarts `dependent`. The dependent is marked, and the same
+or the next heartbeat restarts it.
+
+Today no production driver has a domain-bound exception-table row; the
+only such rows are test fixtures. An ordinary driver fault therefore still
+panics. No production dependency edges are registered either.
 
 ## Driver Trust Surfaces
 
@@ -139,29 +162,35 @@ For trust, two adjacent primitives complement domains:
 
 - **`guard.h`** — image loading gate. Inspects native ELF and Windows
   PE images for suspicious patterns (W+X sections, name-denylist,
-  packer-no-imports). Modes: `Advisory` (default, scans and logs),
-  `Enforce` (prompts Warn / Deny).
+  packer-no-imports). Modes: `Enforce` (default: Warn and Deny verdicts
+  open a prompt that denies on timeout) and `Advisory` (only with
+  `guard=advisory` or the admin command; logs and loads). See
+  [Security Exceptions](Security-Exceptions.md).
 - **`canary.h`** — filesystem self-defense walls. Registered canary
   paths + per-boot randomised honeypot file names. Touches fire
   `CanaryTouch` events into the security event ring. The
   ransomware-detection signal.
-- **`persistence.h`** — autostart-path drop detector. Files dropped
-  into known persistence paths (`/Startup/`, registry Run keys) fire
-  `PersistenceDrop` events. Default mode: Advisory.
+- **`canary.h`** (`PersistenceCheck`) — persistence-drop detector.
+  Creating or changing a file under `/etc/init.d/`, `/etc/rc.d/`,
+  `/etc/systemd/`, `/.duetos/autostart/`, `/.duetos/services/` or
+  `/duetos/run/`, or `/init.cfg`, `/boot.ini` or a system-reserved file,
+  fires a `PersistenceDrop` event. Default mode: Advisory. Registry Run
+  keys are not detected today, and neither is an in-place overwrite of an
+  existing file. (`persistence.h` is a different thing: the
+  secrets-at-rest envelope, see [Persistence](Persistence.md).)
 
 All three live in `kernel/security/` and feed the same security event
 ring as auth.
 
 ## Event Stream
 
-Every domain state transition fires a structured event:
+Domain transitions are visible as serial lines and in `module status`.
+Nothing goes to the security event ring.
 
-- `domain.transition` — `(name, from_state, to_state)`
-- `domain.restart` — `(name, restart_count, reason)`
-- `domain.rate_throttled` — `(name, count, window_ns)`
-- `domain.cleared` — `(name)`
-
-The shell's `secevents` command can filter to `domain.*`.
+- `[fault-domain] restart begin` and `[fault-domain] restart ok`
+- `[fault-domain] teardown failed`, `teardown busy` and `init failed`
+- `[fault-domain-tick] draining pending restart`, `THROTTLED` and
+  `restart FAILED`
 
 ## Per-Domain Crash Dump
 
@@ -187,35 +216,34 @@ disambiguate a survivable domain fault from a kernel-dead panic.
 
 ## Boot Self-Test
 
-The fault-domain self-test:
+`FaultDomainSelfTest` uses toy domains and checks:
 
-- Registers a known-good toy domain (init/teardown succeed)
-- Calls `FaultDomainRestart` and asserts the count increments
-- Calls restart 6 times in 60 s, asserts the 6th transitions to
-  `Stopped`
-- Calls `driver clear`, asserts the domain returns to `Up`
-- Registers a domain whose `Init()` returns `Err` — asserts the
-  domain stays `Down`
+- a direct restart: teardown and init run once each and the count goes up
+- lookup by name
+- mark plus tick: the tick performs the marked restart once
+- the dependency cascade from one domain to another
+- the throttle: after 5 restarts the next automatic one parks the domain
+  in `Stopped`
 
-A failure fires `kBootSelftestFail`.
+It panics on a mismatch. A domain whose `init` fails is not covered here.
 
 ## Threading and Locking
 
-- The registry is guarded by a spinlock. Mutations are rare (boot init,
-  manual restart, rate-throttle decision).
-- Restart itself runs on the **heartbeat thread**, not in the trap
-  handler — a trap handler calls `FaultDomainMarkRestart` and returns;
-  the heartbeat picks up the mark on its next tick.
-- Init / teardown callbacks run with the registry lock released — they
-  can do whatever they need (allocate, sleep, IPC) without lockdep
-  complaints from the registry itself.
+- The registry has no lock. An atomic per-domain guard (`restarting`)
+  serialises restart, start and stop: a concurrent restart of the same
+  domain returns `ErrorCode::Busy`. Status readers use a seqlock
+  (`status_seq`, `FaultDomainReadStatus`).
+- A manual restart runs in the caller's context. An automatic restart
+  runs on the **heartbeat thread**, never in the trap handler.
+- Init / teardown callbacks run without any registry lock held, so they
+  can allocate, sleep or use IPC.
 
 ## Known Limits / GAPs
 
-- **Automatic trap-driven restart** is not yet wired — manual only.
-- **No per-domain dependencies.** If `pci` is restarted, dependent
-  drivers (`virtio`, `nvme`, …) don't currently get a notification.
-  Cascade restart is a Roadmap entry.
+- **No production driver is bound to a recovery region**, so the
+  trap-driven restart has no production user yet.
+- **No production dependency edges.** The cascade works, but if `pci` is
+  restarted, dependent drivers (`virtio`, `nvme`, …) are not.
 - **No state reload.** A restarted driver loses any in-memory
   state. For drivers that need to survive restart (e.g. a queued
   packet), the state has to be parked in a structure that outlives
@@ -238,4 +266,4 @@ A failure fires `kBootSelftestFail`.
   rather than restarting it
 - [Driver Overview](../drivers/Driver-Overview.md) — what gets
   registered as a domain
-- [Capabilities](Capabilities.md) — gates on `driver` shell commands
+- [Capabilities](Capabilities.md) — what a process may ask the kernel to do
