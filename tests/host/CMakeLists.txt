@@ -5817,6 +5817,17 @@ if(NOT MSVC)
     )
     add_test(NAME shlwapi_paths COMMAND test_shlwapi_paths)
 
+    # kernel32.dll's duplicate exports of two of those helpers.
+    add_executable(test_k32_paths test_k32_paths.c)
+    target_compile_options(
+        test_k32_paths
+        PRIVATE -Wno-conversion -Wno-sign-conversion -Wno-shadow -Wno-pedantic -Wno-incompatible-pointer-types
+                -Wno-unused-function -Wno-unused-variable -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast
+                -Wno-cast-function-type -ffunction-sections -fdata-sections
+    )
+    target_link_options(test_k32_paths PRIVATE "-Wl,--gc-sections")
+    add_test(NAME k32_paths COMMAND test_k32_paths)
+
     # CommandLineToArgvW in shell32.dll and the i386 shell32.dll.
     foreach(_cmdline shell32_cmdline shell32_32_cmdline)
         add_executable(test_${_cmdline} test_shell32_cmdline.c)
