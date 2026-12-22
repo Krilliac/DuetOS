@@ -63,7 +63,7 @@ hardware.
 | 6 | `tools/vmm/vs-start-vmm.ps1` starter + documented `tasks.vs.json` snippet → one-F5 Visual Studio attach |
 | 7 (Bridge B) | `vmm_dbg::` free functions reachable from VS's Immediate window: `ReadQ`/`WriteQ`/`Sym`/`Dump` resolve kernel symbol names to mapped host bytes via `ElfSymbols` + `GuestMemory`. `ElfSymbols::FindBySuffix` accepts unmangled queries (`"g_ticks"` → `_ZN6duetos4arch12_GLOBAL__N_17g_ticksE`). Volatile keepalive table defeats `/OPT:REF`. |
 | 8 (Bridge A) | `Vmm::kernel` of type `GuestKernelView` — host pointers into mapped GPA, populated/refreshed on every guest exit. VS Watch sees `vmm.kernel.g_ticks` as a live, editable `uint64_t*`. Curated list extends trivially. |
-| 9 (Bridge C) | Host-attach session can halt the guest at a guest symbol: `vmm_dbg::Claim()` flips the WHP exception-exit arbiter, `vmm_dbg::Bp("name")` plants `0xCC`, `HandleHostStop()` snapshots regs into `g_stop_state` and calls `__debugbreak()` (under `IsDebuggerPresent` guard); `vmm_dbg::Step()` / `Run()` resume. Coexists with the GDB stub (default off; Claim/Release transfers ownership). |
+| 9 (Bridge C) | Host-attach session can halt the guest at a guest symbol: `vmm_dbg::Claim()` flips the WHP exception-exit arbiter, `vmm_dbg::Bp("name")` plants `0xCC` (or keeps it pending until the address is mapped), `HandleHostStop()` snapshots regs into `g_stop_state` and calls `__debugbreak()` (under `IsDebuggerPresent` guard); `vmm_dbg::Step()` / `Run()` resume. Coexists with the GDB stub (default off; Claim/Release transfers ownership). |
 | 10 (Bridge D) | `tools/vmm/vmm.natvis` pretty-printers for `GuestKernelView`, `GuestStopState`, `ElfSymbols::Sym`. Embedded via CMake `target_sources` + `VS_TOOL_OVERRIDE "Natvis"`. |
 | 11 | `--break` CLI flag: `__debugbreak()` in `Vmm::Run()` after construction, gated by `IsDebuggerPresent()`, so the GDB listener and host bridge are both live before the vCPU runs. F5 default args include both `--break` and `--gdb 1234`. |
 
@@ -191,11 +191,12 @@ after the guest's `TestExit` halt; that final watchdog line is expected.
 
 Path-specific verification still TBD:
 - Long-running guest stability beyond the self-test battery.
-- Path A's source-level kernel stepping on this host configuration
-  (Windows gdb against tcp:1234).
-- Path B's `vmm_dbg::Claim()` + guest breakpoint flow under VS
-  native attach (manual verification only; the smoke build covers
-  default-off behaviour, the active path needs VS in-hand).
+- Both paths from the Visual Studio UI. With command-line gdb,
+  `tools/test/vmm-live-breakpoints.py` passes on this host (2026-12-21):
+  Path A stops at `kernel_main` with source, Path B stops there through
+  `vmm_dbg::Claim()` / `Bp()` with no client on the gdb port.
+- An Intel host. That a `#BP` exit leaves RIP at the `int3` was measured
+  on AMD.
 
 ## Known GAPs
 
@@ -205,9 +206,9 @@ Path-specific verification still TBD:
   inspection, use Path A (GDB stub) which DOES have full DWARF — see
   [VMM-Debugging.md](VMM-Debugging.md).
 - **GDB stub:** no hardware watchpoints; guest-originated `int3`
-  (kernel `KBP` probes) surface to the client while attached — run
-  kernel probes disarmed under gdb, or use the bridge's `Claim()` to
-  detour them into `HandleHostStop` instead. (Async `^C` / Pause is
+  (kernel `KBP` probes) surface to the client while attached and go to
+  the kernel's handler on resume; a guest-originated `#DB` surfaces and
+  is not passed on. (Async `^C` / Pause is
   implemented — `GdbServer::IrqWatcherLoop`; this entry used to claim
   it wasn't.) The stub's socket is untrusted input, so malformed
   packets are rejected with `E22` by the length-checked decoders in

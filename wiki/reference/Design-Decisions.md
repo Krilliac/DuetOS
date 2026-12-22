@@ -19223,3 +19223,17 @@ Rejected:
 - Checksumming and writing straight from the caller's buffer, which saves one copy: page-cache writeback passes the live page of a shared mapping, so a store between the two would commit a checksum that does not match the block.
 - Caching memory images: they have no generation, their reads are memory copies, and the self-tests edit them directly.
 - A pool of bounce buffers for file data: the metadata lock admits one DuetFS call at a time, so a second buffer would never be used.
+
+### `duetos-vmm` turns its debug exits on when a debugger takes the guest, not at start (2026-12-21, g-vmm)
+
+- `#DB`/`#BP` leave the guest only while the gdb stub is open or `vmm_dbg::Claim()` is in effect. WHP accepts a new `ExceptionExitBitmap` after partition setup, so the choice is made again before every vCPU run (`Vmm::SyncDebugOwner`). `--break` alone does not turn them on: with no `Claim()` nobody would answer the exit.
+- What is decided (which breakpoint is planted, pending or refused, who owns a trap, whether the guest waits for gdb) lives in `tools/vmm/src/debug/breakpoints.h` without Windows types and is proved by `tests/host/test_vmm_breakpoints.cpp`.
+- A breakpoint is in guest memory only while its side has control. It is put back at the physical address it was planted at.
+- Kernel addresses resolve through the loaded ELF segments when the page tables do not map them, so a breakpoint set at the first stop holds before paging is on.
+- The guest's own `int3` is given back as a pending software interrupt, which makes the CPU push the address behind it.
+
+Rejected:
+- Exits always on: a run without a debugger would lose the kernel's own `int3` and `#DB` handling.
+- Only retrying a pending breakpoint after each exit: the first exit after paging comes in `long_mode_entry`, so earlier code would be missed.
+- Debug registers for early breakpoints: there are four, and the kernel uses them itself.
+- Injecting `#BP` as a pending exception: WHP then refuses to run the vCPU (exit reason 5).

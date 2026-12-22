@@ -149,7 +149,8 @@ if(CMAKE_GENERATOR MATCHES "Visual Studio")
     #     Immediate window): guest #BP/#DB fire a host __debugbreak →
     #     instance 1 halts in VMM host code with guest state in
     #     g_stop_state. This is host-side struct-walking, NOT source
-    #     debugging — calling Claim() STARVES the GDB stub.
+    #     debugging — calling Claim() STARVES the GDB stub, and the
+    #     guest then starts without waiting for a gdb client.
     # For source-level kernel debugging, continue past --break and DO
     # NOT call Claim().
     #   --break  : __debugbreak fired from Vmm::Run (after construction)

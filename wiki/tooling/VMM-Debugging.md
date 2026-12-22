@@ -113,7 +113,7 @@ Flags:
 - `-NoWindow` — headless VMM.
 - `-MemMB N` — non-default guest RAM.
 
-**One stop during boot is normal:** the kernel runs a `[traps] self-test` that executes a hardcoded `int3` to exercise its own `#BP` handler. With gdb attached, the host stub catches that `#BP` (the kernel's IDT handler can't run while the host owns exception exits) and reports a one-shot SIGTRAP. Press `c` in gdb and boot proceeds.
+**The kernel's own `int3`:** the VMM adds `debugstub=1` to the kernel command line, so the boot-time `int3` and debug-register self-tests stand down. Any other `int3` in the kernel stops gdb once, at that instruction; press `c` and the kernel's own `#BP` handler runs and returns behind it.
 
 ### How to use — VS editor attach (when launch.vs.json works)
 
@@ -128,7 +128,7 @@ If you want kernel breakpoints in the VS editor UI instead of the gdb TUI, the [
 
 ### After connect (either flow)
 
-1. **Set kernel breakpoints.** In the gdb TUI: `b kernel_main`, `b kernel/sched/sched.cpp:42`. In VS editor: click the gutter. They're real breakpoints — the GDB stub plants `0xCC` at the resolved guest VA.
+1. **Set kernel breakpoints.** In the gdb TUI: `b kernel_main`, `b kernel/sched/sched.cpp:42`. In VS editor: click the gutter. This works at the very first stop, before the guest has run an instruction or turned paging on: the stub finds kernel code through the ELF segments it loaded. An address that is mapped nowhere yet (a user-mode one, say) stays pending: the VMM's console names it, and it is planted after the first guest exit that finds it mapped. An address that can never hold a breakpoint is answered with an error, and gdb says `Cannot insert breakpoint`.
 2. Continue: `c` in gdb, F5 in VS. The guest runs until a breakpoint fires.
 3. When stopped:
    - **Call stack:** `bt` (gdb) or VS's Call Stack window.
@@ -154,8 +154,10 @@ These also work without VS — any gdb client (Eclipse, CLion, command-line gdb)
 ### Caveats
 
 - **Use Windows gdb, not WSL gdb.** WSL2 can't reach the Windows host via `localhost`.
-- **Source-hardcoded `int3` (kernel traps self-test, in-kernel KBP probes)** surface as one-shot SIGTRAPs while gdb is attached — the host stub catches the `#BP` before the guest IDT does, so the kernel's own `#BP` handler can't run under gdb. Press Continue once per stop; the next instruction runs normally. (If you specifically need to validate the in-kernel `#BP` handler path itself, boot without `--gdb`.) Historical note: an earlier unconditional rewind in `OnException` turned these into infinite re-trap loops; that's fixed — see `tools/vmm/src/debug/gdb_server.cpp` `OnException` and `tools/vmm/src/vmm.cpp`'s exception-exit handler.
+- **An `int3` of the kernel itself** (an in-kernel KBP probe) stops gdb once, with the PC at the `int3`. When you resume, it goes to the kernel's own `#BP` handler. A `#DB` that the guest raises itself (its debug registers) stops gdb too and does not reach the kernel; the self-tests that need it stand down under `debugstub=1`. The host bridge (Path B) passes a guest `#DB` on.
 - **No hardware watchpoints** in v0 of the stub. Software breakpoints (`Z0`/`z0`) only.
+- **A pending breakpoint can miss its first pass.** It is planted after a guest exit, so code that is mapped and run between two exits gets past it once. Kernel code is not affected.
+- **When the client goes away** (detach, `kill`, a closed window), the stub takes its breakpoints out of the guest and the guest runs on; the VMM prints `[vmm] gdb: client detached`.
 - **The stub's port is untrusted input.** It binds `INADDR_LOOPBACK` and only opens with `--gdb`, but any process on the host can connect and it speaks to whatever arrives. Every variable-length operand is therefore length-checked before it is decoded — `tools/vmm/src/debug/gdb_packet.{h,cpp}`, unit-tested by `tools/vmm/tests/test_gdb_packet.cpp` and modelled compiler-free by `tools/test/vmm-gdb-packet-vectors.py`. A malformed packet gets `E22`; a packet body over 64 KiB drops the client. Historical note: before that split, a 2-char `$G00#xx` made the stub read ~270 bytes past the end of the received string and write them into the guest's `RAX`..`RIP`.
 - **Async Pause / Break-All works.** A background watcher thread in the stub (`GdbServer::IrqWatcherLoop` in `tools/vmm/src/debug/gdb_server.cpp`) consumes `\x03` from the gdb socket while the guest is running and calls `WHvCancelRunVirtualProcessor` to break the main thread out of the WHP run loop; the main loop sends a proactive `S05` and enters interactive stopped mode. Earlier versions of this stub did NOT implement this — the result was that hitting VS's Pause while the guest was running froze the IDE (UI thread blocked waiting for a stop reply that never came). If you're on an old build and see that symptom, rebuild.
 
@@ -187,7 +189,7 @@ Through the bridge (added by Slices 1–4 of the debugger-bridge work):
 
 2. Open **Debug → Windows → Immediate** (`Ctrl+Alt+I`). The Immediate window evaluates expressions in the debuggee process — this is your control channel for the bridge.
 
-3. Take ownership of guest exception exits (so they route to the bridge, not the GDB stub if it's also enabled):
+3. Take ownership of guest `#BP`/`#DB` exits. This turns them on, also without `--gdb`, and routes them to the bridge. With `--gdb` in the arguments the guest then starts without waiting for a gdb client:
 
    ```
    duetos::vmm::vmm_dbg::Claim()
@@ -198,6 +200,8 @@ Through the bridge (added by Slices 1–4 of the debugger-bridge work):
    ```
    duetos::vmm::vmm_dbg::Bp("kernel_main")
    ```
+
+   It returns `true`. The breakpoint goes into the guest when the guest next runs; the Output window says `is pending` until then.
 
 5. F5 again. The startup `__debugbreak` returns and `Vmm::Run()` enters the
    WHP loop; the kernel boots until it hits the planted `0xCC`. WHP returns an
@@ -211,11 +215,15 @@ Through the bridge (added by Slices 1–4 of the debugger-bridge work):
 
 7. **Resume** from Immediate:
    - `duetos::vmm::vmm_dbg::Step()` — single-step one guest instruction. Re-hits HandleHostStop with `reason=1` (#DB).
-   - `duetos::vmm::vmm_dbg::Run()` — replant all bridge breakpoints and continue until the next hit.
+   - `duetos::vmm::vmm_dbg::Run()` — continue until the next hit. From a breakpoint it gets past that one first.
+
+   Then F5: VS still holds the VMM at its `__debugbreak()`.
+
+`tools/test/vmm-live-breakpoints.py --kernel <elf>` runs this path and Path A by itself, with gdb in the place of VS. Run it after a change to the debugger surfaces.
 
 ### Without `--break` (manual entry)
 
-If you've turned off `--break`, you can still enter the bridge: set a host-side C++ breakpoint anywhere in `vmm.cpp` or `host_stop.cpp` (click VS's gutter), or hit **Debug → Break All** (`Ctrl+Alt+Break`) while the VMM is running. Either gives you a stack frame and a live Immediate window. From there the steps above are identical.
+If you've turned off `--break`, you can still enter the bridge: set a host-side C++ breakpoint anywhere in `vmm.cpp` or `host_stop.cpp` (click VS's gutter), or hit **Debug → Break All** (`Ctrl+Alt+Break`) while the VMM is running. Either gives you a stack frame and a live Immediate window. From there the steps above are identical. Without `--break` the kernel was not told of a debugger, so its boot-time `int3` self-tests run; after `Claim()` they stop the guest too and `Run()` hands them on.
 
 ---
 
@@ -258,7 +266,7 @@ The F5 default args already include `--gdb 1234 --break`. So:
 
 - **The two surfaces don't fight by default.** Slice 3's `g_hostAttachOwns` atomic defaults to `false`, so guest #BP/#DB exits route to the GDB stub (instance #2). The bridge stays passive unless you call `vmm_dbg::Claim()` from instance #1.
 
-- **Claim/Release transfers ownership.** If you call `vmm_dbg::Claim()` from instance #1's Immediate window, subsequent guest exceptions route to `HandleHostStop` instead of the GDB stub. Instance #2's gdb is then *blind* to those traps. Use `vmm_dbg::Release()` to hand back. The intended workflow is **don't Claim** when running Path C — let the GDB stub handle execution control and use the bridge only for inspection / reads / writes.
+- **Claim/Release transfers ownership.** After `vmm_dbg::Claim()` in instance #1, guest exceptions go to `HandleHostStop` instead of the GDB stub, and instance #2's gdb is *blind* to them. The side that does not have control has no breakpoints in guest memory: `Claim()` lifts gdb's and plants the bridge's, `Release()` does the reverse, and neither forgets any. If no gdb client is attached at `Release()` and `--gdb` was given, the guest waits for one where it stands. The change takes effect when the vCPU next runs, so a `Claim()` while gdb has the guest stopped waits for gdb to resume it. The intended workflow is still **don't Claim** when running Path C.
 
 - **Independent breakpoint shadows.** Each surface keeps its own byte-shadow table. A `Bp` planted via `vmm_dbg::Bp` won't be seen by the GDB stub. A `Z0` planted via gdb won't be seen by `vmm_dbg`. Pick one surface for breakpoint planting and stick to it (in Path C, that's the GDB stub).
 
@@ -296,18 +304,18 @@ Namespace: `duetos::vmm::vmm_dbg`. All functions are kept alive by the volatile 
 
 | Function | Behaviour |
 |---|---|
-| `const char* Claim()` | Take ownership of WHP exception exits. GDB stub becomes inert until `Release()`. Returns prior owner: `"host"` or `"gdb-or-none"`. Warns to stderr if no debugger attached (avoids hang). |
-| `const char* Release()` | Hand exception ownership back. Returns prior owner. **Do this before closing the host-attach session** if you've planted bridge breakpoints — leaving them planted while the GDB stub is the owner makes the GDB stub see "unknown" int3s. |
-| `bool Bp(const char* name)` | Plant `0xCC` at the resolved kernel symbol's guest VA. Returns `true` if planted. Logs to `OutputDebugStringA` on symbol-not-found. |
+| `const char* Claim()` | Take ownership of the guest's `#BP`/`#DB` exits and turn them on. GDB stub becomes inert until `Release()`, and the guest does not wait for a gdb client. Returns prior owner: `"host"` or `"gdb-or-none"`. Warns to stderr if no debugger attached (avoids hang). |
+| `const char* Release()` | Hand ownership back. Returns prior owner. Takes the bridge's breakpoints out of the guest and keeps them for the next `Claim()`. |
+| `bool Bp(const char* name)` | Set a breakpoint at the kernel symbol's guest VA. Returns `true` if it is planted or pending (before the guest runs under `Claim()`, or while the address is not mapped); `false` if the symbol is unknown or there is no RAM at its address. Pending and failed ones are noted via `OutputDebugStringA`; stderr says when a pending one is set. |
 | `bool Clr(const char* name)` | Restore the shadowed byte at a previously-planted symbol. Returns `true` if cleared. |
-| `void Step()` | If the guest is stopped (`g_stop_state.stopped == true`), arm RFLAGS.TF, lift the 0xCC under RIP if any, clear `stopped`. vCPU executes one instruction, raises #DB, re-enters `HandleHostStop`. |
-| `void Run()` | If stopped, replant all bridge breakpoints (`ReinsertAllLayerC`), clear `stopped`. vCPU resumes until the next hit. |
+| `void Step()` | If the guest is stopped (`g_stop_state.stopped == true`), run one instruction and stop again with `reason=1` (`#DB`), also from a breakpoint. |
+| `void Run()` | If stopped, run until the next hit. From a breakpoint the vCPU first steps over the instruction under it. |
 
 ### Threading contract
 
 - All `vmm_dbg::*` functions are safe to call from the VS Immediate window thread (which is the host process's main thread when VS pauses you).
-- The vCPU thread is blocked in `HandleHostStop`'s spin-wait while the guest is stopped — so writes to `g_layerCBps`/`g_stop_state` from Immediate happen with no contention.
-- The `g_layerCBps` mutex protects the bridge's breakpoint shadow table from the rare case where the GDB stub thread is also active during a quick Claim/Release sequence.
+- The vCPU thread is blocked in `HandleHostStop`'s spin-wait while the guest is stopped. `Step()` and `Run()` only leave a request; the vCPU thread does the register and breakpoint work.
+- `HostBridge::mutex` protects the bridge's breakpoint set, because `Bp()`/`Clr()` may run while the vCPU thread plants pending ones.
 
 ---
 
@@ -449,11 +457,11 @@ Exactly what it says. Without a debugger, the spin-wait in `HandleHostStop` afte
 
 ### Bridge breakpoints fire while the GDB stub is also attached
 
-This happens if `Claim()` was called and not `Release()`'d before instance #2 (GDB-stub) needed to handle a guest BP. The GDB stub becomes inert under Claim. Fix: from instance #1, type `duetos::vmm::vmm_dbg::Release()` in Immediate. Behaviour returns to "GDB stub owns guest exceptions."
+This happens if `Claim()` was called and not `Release()`'d before instance #2 (GDB-stub) needed to handle a guest BP. The GDB stub is inert under Claim. Fix: from instance #1, type `duetos::vmm::vmm_dbg::Release()` in Immediate. gdb's breakpoints go back into the guest with the next resume.
 
-### GDB stub session can't read kernel memory until paging is up
+### An address cannot be read before paging is up
 
-Both the GDB stub's `m`/`M` packets and the bridge's `Bp`/`ReadQ` use `Partition::TranslateGva` which requires guest paging to be set up. Before the kernel enables paging (which happens in the very first instructions of `boot.S` before `kernel_main`), guest VAs don't resolve. The GDB stub will return `E14`; bridge reads return 0. This is normal. Use addresses, not symbols, during pre-paging boot — or just set your breakpoint after `kernel_main`.
+The kernel image is readable from the first stop on, by its link addresses: the VMM knows where it loaded each segment. Any other guest VA (heap, stacks, user memory) resolves through the guest's page tables, so before `boot.S` turns paging on the GDB stub answers `E14` and bridge reads return 0. This is normal.
 
 ### `gdb.exe` not found / can't attach via Path A
 
@@ -485,7 +493,6 @@ Inherited from the v0 bridge:
 
 - **No DWARF type-aware pretty-printing for guest data.** The bridge surfaces raw bytes (`ReadQ`) or POD-mirror types (currently only `g_ticks`). The natvis decorates host-side structs; for kernel structs you typically want Path A (GDB stub) anyway, which DOES have full DWARF.
 - **Mixed-mode "see the guest inside the GDB-stub session"** isn't a thing — that's the inverse problem and would need a debugger-side extension. The bridge solves the forward direction (see guest from VS native attach).
-- **`Step()` then `Step()` without `Run()`** in between leaves the original BP lifted until the next `Run()` does `ReinsertAllLayerC`. If you really need to step over many instructions, do a `Step()` once then `Run()` with a fresh `Bp` at the next location of interest.
 - **`Bp` planted before the kernel reaches the function will hit when the function is reached.** `Bp` planted *after* the kernel has run past the function does nothing visible until a future call. There's no rewind.
 - **GDB stub: no hardware watchpoints.** Software int3 breakpoints only. (Async `^C` / Pause *does* work — see the Path A caveats above; this line used to claim otherwise.)
 - **GDB stub: malformed packets get `E22`, they don't crash the VMM.** The stub's port is untrusted input (see the Path A caveats), so a short `G`, an `m`/`M` with no `,`, a bare `Z0`/`z0`, or a body that never terminates is rejected rather than parsed. A conforming client never sees this.
@@ -495,6 +502,7 @@ Inherited from the v0 bridge:
 
 - [`tools/vmm/src/debug/vmm_dbg.{h,cpp}`](../../tools/vmm/src/debug/) — `vmm_dbg::` namespace, all Layer B + Layer C functions.
 - [`tools/vmm/src/debug/guest_view.{h,cpp}`](../../tools/vmm/src/debug/) — `GuestKernelView`, `MapSym`, refresh loop.
+- [`tools/vmm/src/debug/breakpoints.h`](../../tools/vmm/src/debug/breakpoints.h) — what both debugger surfaces decide: planted, pending or refused, when exits are on, whose trap it was. No Windows types; proved by `tests/host/test_vmm_breakpoints.cpp`.
 - [`tools/vmm/src/debug/host_stop.{h,cpp}`](../../tools/vmm/src/debug/) — `g_stop_state`, `HandleHostStop`, the bridge arbiter.
 - [`tools/vmm/src/debug/gdb_server.{h,cpp}`](../../tools/vmm/src/debug/) — the GDB remote-serial-protocol stub (Path A).
 - [`tools/vmm/src/debug/gdb_packet.{h,cpp}`](../../tools/vmm/src/debug/) — pure, length-checked decoders for the stub's packet operands (no WHP dependency, so `vmm-tests` covers them).
