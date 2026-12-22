@@ -381,7 +381,19 @@ u64 OpBeginCommandBuffer(arch::TrapFrame* frame)
 
 u64 OpEndCommandBuffer(arch::TrapFrame* frame)
 {
-    return (vk::VkEndCommandBuffer(frame->rdx) == vk::VkResult::Success) ? 1 : 0;
+    // vkCmd* reports nothing, so this is where the program learns that a command
+    // was refused for lack of memory. kVkBadOp takes the value of the real
+    // VkResult (-1), hence the separate code; mirrored in vulkan_1.c.
+    constexpr u64 kEndOutOfHostMemory = 2;
+    switch (vk::VkEndCommandBuffer(frame->rdx))
+    {
+    case vk::VkResult::Success:
+        return 1;
+    case vk::VkResult::ErrorOutOfHostMemory:
+        return kEndOutOfHostMemory;
+    default:
+        return 0;
+    }
 }
 
 u64 OpCmdClearColorImage(arch::TrapFrame* frame)

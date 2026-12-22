@@ -488,11 +488,20 @@ struct CmdBufferRecord
 {
     CbState state;
     bool is_secondary;
+    // First recording failure since Begin / Reset. vkCmd* returns nothing to the
+    // program, so VkEndCommandBuffer reports it and refuses to make the buffer
+    // executable.
+    VkResult record_error;
     u32 op_count;
     u32 op_capacity;
     u64 generation; // bumped on alloc/free/reap so AppendOp unlock/relock detects slot reuse
     CmdRecord* ops; // KMalloc-backed growable tape (kCmdTapeInitialCapacity .. kCmdTapeCapacity)
 };
+
+/// Return a live command buffer slot to its initial, empty state and refund its
+/// tape charge. Caller holds g_vk_lock, calls this before PoolFree (the charge is
+/// keyed by the slot's owner) and KFrees the returned tape after dropping the lock.
+[[nodiscard]] CmdRecord* DetachCmdBufferLocked(u32 slot);
 
 /// Per-pipeline record. Today only tracks the bound shade
 /// handles so the rasterizer can find the SPIR-V Program at
@@ -966,6 +975,13 @@ struct ReplayWork
 /// is used up or the task is being killed; it then stays false. A null `work`
 /// (a rasterizer called outside a replay) is not metered.
 bool ReplayWorkCharge(ReplayWork* work, u64 units);
+
+/// Look at the submitting task's kill flag now, without waiting for the next
+/// kReplayWorkPerKillCheck units: for the steps that cost little budget each but
+/// come in thousands (tape ops, workgroups), or were charged in one sum (a
+/// blit). True when the replay has to end; it then stays true. A null `work`
+/// only reads the flag.
+bool ReplayCancelled(ReplayWork* work);
 
 /// State the replay walker hands the rasterizer for each Draw /
 /// DrawIndexed dispatch. Carries every bound resource the v1

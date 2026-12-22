@@ -150,6 +150,27 @@ static const DxGuid kIID_IUnknown = {0x00000000, 0x0000, 0x0000, {0xC0, 0x00, 0x
  * happens in the inline asm constraint string.                     *
  * ---------------------------------------------------------------- */
 
+/* Window client geometry, as SYS_WIN_GET_RECT fills it. */
+typedef struct DxRect
+{
+    LONG left, top, right, bottom;
+} DxRect;
+
+#ifdef DUETOS_DX_HOST_SYSCALLS
+/* A host test runs the real DLL code and supplies the kernel side itself
+ * (tests/host/dx_host_env.h). Never defined in a DLL build. */
+static void* dx_heap_alloc(SIZE_T n);
+static void dx_heap_free(void* p);
+static void* dx_valloc(SIZE_T n);
+static void dx_vfree(void* p);
+static void dx_dbg(const char* s);
+static void dx_gfx_trace(int kind);
+static int dx_event_set(HANDLE h);
+static void dx_sleep_ms(DWORD ms);
+static int dx_win_get_rect(HWND hwnd, DxRect* out);
+static int dx_gdi_bitblt(HWND hwnd, int dst_x, int dst_y, int w, int h, const void* px);
+#else
+
 /* SYS_HEAP_ALLOC = 11 */
 static inline void* dx_heap_alloc(SIZE_T n)
 {
@@ -245,11 +266,6 @@ static inline void dx_sleep_ms(DWORD ms)
 /* SYS_WIN_GET_RECT = 70 — read window client geometry into a user RECT
  * { i32 left, top, right, bottom }. rdi = hwnd, rsi = selector (1 = client
  * rect), rdx = user RECT*. Returns 1 on success. */
-typedef struct DxRect
-{
-    LONG left, top, right, bottom;
-} DxRect;
-
 static inline int dx_win_get_rect(HWND hwnd, DxRect* out)
 {
     long long rv;
@@ -276,6 +292,8 @@ static inline int dx_gdi_bitblt(HWND hwnd, int dst_x, int dst_y, int w, int h, c
                      : "memory");
     return (int)rv;
 }
+
+#endif /* DUETOS_DX_HOST_SYSCALLS */
 
 /* ---------------------------------------------------------------- *
  * Cold-vtable stubs                                                *
@@ -525,22 +543,19 @@ static inline int dx_bb_present(const DxBackBuffer* bb)
         return 0;
     if (!bb->hwnd)
         return 1;
-    /* If the window has resized, our buffer is the wrong size;
-     * crop to what fits. SYS_GDI_BITBLT will reject anything
-     * larger than kWinBlitMaxPx so we additionally clamp. */
+    /* SYS_GDI_BITBLT reads w * h contiguous pixels: it takes no stride, so the
+     * width must stay the width of our rows. The compositor clips to the client
+     * rectangle. Dropping whole rows at the bottom is safe and saves the copy. */
     DxRect r;
     dx_memzero(&r, sizeof(r));
-    int w = (int)bb->width, h = (int)bb->height;
+    int h = (int)bb->height;
     if (dx_win_get_rect(bb->hwnd, &r))
     {
-        int cw = r.right - r.left;
         int ch = r.bottom - r.top;
-        if (cw > 0 && cw < w)
-            w = cw;
         if (ch > 0 && ch < h)
             h = ch;
     }
-    return dx_gdi_bitblt(bb->hwnd, 0, 0, w, h, bb->pixels);
+    return dx_gdi_bitblt(bb->hwnd, 0, 0, (int)bb->width, h, bb->pixels);
 }
 
 #endif /* DUETOS_DX_SHARED_H */

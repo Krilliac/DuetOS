@@ -13297,3 +13297,16 @@ target_compile_definitions(test_shell_child_wait PRIVATE DUETOS_HOST_TEST=1)
 host_kernel_function(shell_child_wait shell/shell_dispatch.cpp "bool DrainPipeToBufferOrConsole" shell_drain_pipe)
 host_kernel_function(shell_child_wait shell/shell_dispatch.cpp "void WaitForPipelineChildren" shell_wait_children)
 host_kernel_function(shell_child_wait shell/shell_dispatch.cpp "i32 ShellDrainAndWaitChild" shell_drain_and_wait)
+# d-d3d: the shipping DirectX / OpenGL DLL sources compiled as C against dx_host_env.h, which replaces only their int-0x80 wrappers. Off MSVC because the sources use GNU attributes.
+if(NOT MSVC)
+    foreach(_dd3d d3d11_vk_tape gl_pixel_formats32 gl_pixel_formats64 d3d11_texture_storage d3d11_rendered_copy dx_present_crop d3d11_hidden_depth dxbc_opcodes)
+        add_executable(test_${_dd3d} test_${_dd3d}.c)
+        target_compile_options(
+            test_${_dd3d}
+            PRIVATE -Wno-conversion -Wno-sign-conversion -Wno-shadow -Wno-pedantic -Wno-incompatible-pointer-types
+                    -Wno-unused-function -Wno-unused-variable -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast
+                    -Wno-unused-parameter -Wno-missing-field-initializers
+        )
+        add_test(NAME ${_dd3d} COMMAND test_${_dd3d})
+    endforeach()
+endif()

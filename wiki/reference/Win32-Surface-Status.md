@@ -3416,9 +3416,9 @@ CreateRasterizerState, 23 CreateSamplerState, 29 CheckFormatSupport,
 30 CheckMultisampleQualityLevels, 33 CheckFeatureSupport, 37
 GetFeatureLevel, 40 GetImmediateContext.
 
-GAP: 4 CreateTexture1D and 6 CreateTexture3D return `S_OK` but ignore
-the initial data and the format, and clamp width and height to 1024. A
-3D texture keeps one 2D slice; the depth is dropped.
+REAL with a GAP (only subresource 0 is stored, see `// GAP:` in
+`d3d11.c`): 4 CreateTexture1D, 5 CreateTexture2D, 6 CreateTexture3D.
+Host tests: `test_d3d11_texture_storage`, `test_d3d11_rendered_copy`.
 
 STUB that succeeds with a dummy object: 8 CreateUnorderedAccessView,
 13 CreateGeometryShader, 14
@@ -3838,8 +3838,9 @@ caller that asked for `ID3D11ShaderReflection` calls through the wrong
 vtable (STUB); `DuetOS_D3DCompiler_PeekBlobMagic` exposes the magic for
 smoke tests.
 
-The bytecode is executable SM4/SM5 and d3d11/d3d12 run it on the
-userland DXBC VM; the grammar includes `Texture2D` / `SamplerState`,
+The bytecode uses the real SM4/SM5 opcode numbers and d3d11/d3d12 run
+it on the userland DXBC VM (`userland/libs/dx_dxbc_vm.h`, host test
+`test_dxbc_opcodes`); the grammar includes `Texture2D` / `SamplerState`,
 `if` / `else`, `discard` and the common intrinsics. GAP: HLSL
 outside the subset above (no loops), and no optimisation.
 `d3dcompiler_47.dll` is built from the same source and adds
@@ -4864,6 +4865,7 @@ binaries (`vkcube.exe`, `7zFM.exe`, `WinRAR.exe`, `python.exe` 3.12,
 ### New shipped PE64 DLLs
 
 - **`opengl32.dll`** (`0x10400000`, 110 exports + `wglGetProcAddress` GL 1.2..3.3 / WGL ARB/EXT resolver) — **REAL** WGL context lifecycle + software RGBA backbuffer rasterizer presenting via `SYS_VK_CALL` (`VkOp_PresentClient`), wired to `gdi32.dll` (`ChoosePixelFormat`, `DescribePixelFormat`, `GetPixelFormat`, `SetPixelFormat`, `SwapBuffers`).
+  `glReadPixels`, `glTexImage2D` and `glTexSubImage2D` size every texel from (`format`, `type`) through one table shared with the i386 DLL (`userland/libs/common/duet_gl_pixels.h`): the usual colour formats, `GL_DEPTH_COMPONENT` for readback, all component types except half float, and the packed 8/16/32-bit types. Any other pair raises `GL_INVALID_ENUM` or `GL_INVALID_OPERATION` before a byte moves. `glPixelStorei` honours the pack and unpack alignment; GAP: row length and skip. Host tests: `test_gl_pixel_formats32`, `test_gl_pixel_formats64`.
 - **`xinput1_3.dll`** (`0x103A0000`, 11 exports) — **REAL** shared XInput surface with canonical Windows ordinals `@2..@8, @100..@103` (`XInputGetState`, `XInputSetState`, `XInputGetCapabilities`, `XInputEnable`, `XInputGetStateEx`, etc.).
 - **`hid.dll`** (`0x10360000`, 26 exports) — **STUB** HID device/preparsed-data/caps API (`HidD_GetHidGuid` returns canonical HID GUID; device queries fail closed).
 - **`imm32.dll`** (`0x10370000`, 31 exports) — no IME is installed; the one input context keeps the open status, conversion status, composition form and candidate forms an app sets (getters return them; the form getters fail until set), and `ImmSetCompositionString` fails (no IME to carry it out). Host test: `test_w3eg4_imm32`.
