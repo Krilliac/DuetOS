@@ -98,7 +98,9 @@ back) if the controller never reports SHST=10b. Resume needs nothing new:
   on another CPU in between is never slept through. The 1-tick
   timeout is a backstop only (missed interrupt, CSTS and CAP.TO
   checks); completions it had to find are counted and shown by
-  `lsblk` as `MISSED COMPLETION IRQS` (0 on a healthy path). AHCI
+  `lsblk` as `MISSED COMPLETION IRQS` (0 on a healthy path; it rises
+  with every request when NVMe MSI-X had to stay masked because the boot
+  CPU's APIC ID is above 255). AHCI
   and virtio-blk wait the same way. Host test:
   `tests/host/test_storage_wait_lost_wake.cpp`. See
   [Scheduler → Blocking Primitives](../kernel/Scheduler.md#blocking-primitives-sister-doc).
@@ -118,7 +120,9 @@ back) if the controller never reports SHST=10b. Resume needs nothing new:
   after the controller is seen unable to write to it: Abort with the CQE
   consumed, CSTS.RDY=0, the function gone, or PCI bus mastering reading
   back 0 (`NvmeDmaSeenStopped`; `ctrl.faulted` alone is not proof). If
-  none holds, the request sleeps with no lock held until one does. Host
+  none holds, the request sleeps with no lock held until one does, and a
+  driver restart (`NvmeTeardown`) is refused meanwhile. Bus mastering is
+  turned on, at bring-up and at a reattach, only after CSTS.RDY=0. Host
   test: `tests/host/test_storage_nvme_cid_timeout_deep.cpp`.
 - **NVMe Flush (opcode 0x00) wired** — `BlockDeviceFlush`
   routes through `NvmeBlockFlush`, which issues a Flush command
@@ -184,7 +188,8 @@ needed for "files survive a power cut" — that bar is cleared.
 - **Stuck on driver memory.** IDENTIFY, flush, standby and TRIM name only
   the port's scratch page, which is kept while the engine is stuck. They
   cost that one drive, never its siblings, at boot or later. No HBA reset
-  is tried then, so the drive stays offline until a restart.
+  is tried then: the drive stays offline until its engine stops, in
+  practice until a reboot.
 - **Known limit.** A drive that wedges its engine on every read costs its
   HBA a reset each time; nothing locks it out.
 - Proven on a model only: QEMU has no way to wedge the engine. Host tests:

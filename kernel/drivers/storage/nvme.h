@@ -91,7 +91,8 @@ bool NvmeNoDiskWriteEnabled();
 /// `NvmeInit` re-walks PCI cleanly. The MMIO mapping for BAR0
 /// and the block-layer handle leak (same caveat ahci / pci /
 /// framebuffer document for their MMIO mappings + block
-/// handles). Idempotent.
+/// handles). Idempotent. Does nothing while a request keeps its
+/// buffer because a controller will not stop its DMA.
 void NvmeTeardown();
 
 /// S3 suspend hooks. Prepare refuses when any I/O is in flight; otherwise

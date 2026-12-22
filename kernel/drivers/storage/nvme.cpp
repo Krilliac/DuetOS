@@ -250,7 +250,8 @@ struct Controller
     sync::SpinLock cq_irq_lock;
     u64 cq_irq_seq;
     // Completions found by the wait's timeout with no interrupt taken since the
-    // waiter went to sleep (relaxed atomic). 0 on a healthy interrupt path.
+    // waiter went to sleep (relaxed atomic). 0 on a healthy interrupt path; every
+    // completion counts when MSI-X had to stay masked (BSP APIC ID above 0xFF).
     u64 cq_backstop_hits;
     bool io_cq_ready_hint;
     u8 irq_vector;
@@ -269,6 +270,11 @@ struct Controller
     // staging buffer, PRP list and queue pages; they are leaked, never freed.
     bool faulted;
     bool dma_quiesce_failed;
+    // Requests in NvmeDoIo that keep their caller's buffer because this
+    // controller will not stop its DMA. Raised under staging_lock, atomic
+    // access. NvmeTeardown refuses while it is not 0: the requests still read
+    // `mmio`, `pci_addr` and `faulted`.
+    u32 held_buffers;
     // Wave 23 capabilities, quirks, CMB, and SMART telemetry snapshot.
     NvmeControllerCaps id_caps;
     NvmeCmbInfo cmb;
@@ -1274,14 +1280,16 @@ bool SubmitAndWait(Controller& ctrl, Queue& q, SqEntry entry, u32* out_cmd_speci
 
 // --- PCI discovery + controller enable --------------------------------------
 
+// BAR0 decode only. Bus mastering waits for a confirmed reset (CSTS.RDY=0): it
+// may be off because a hung command still names a buffer that was handed back.
+void EnablePciDecode(pci::DeviceAddress addr)
+{
+    pci::PciConfigWrite32(addr, 0x04, pci::PciConfigRead32(addr, 0x04) | kPciCmdMmio);
+}
+
 void EnablePciBusMaster(pci::DeviceAddress addr)
 {
-    const u32 cmd_status = pci::PciConfigRead32(addr, 0x04);
-    const u16 status = static_cast<u16>(cmd_status >> 16u);
-    u16 cmd = static_cast<u16>(cmd_status & 0xFFFFu);
-    cmd = static_cast<u16>(cmd | kPciCmdMmio | kPciCmdBusMaster);
-    const u32 updated = static_cast<u32>(cmd) | (static_cast<u32>(status) << 16u);
-    pci::PciConfigWrite32(addr, 0x04, updated);
+    pci::PciConfigWrite32(addr, 0x04, pci::PciConfigRead32(addr, 0x04) | kPciCmdMmio | kPciCmdBusMaster);
 }
 
 // DP-20: claim the controller's DMA identity. Must run before bus mastering is
@@ -1349,6 +1357,7 @@ bool ResetAndEnable(Controller& ctrl)
     {
         return false;
     }
+    EnablePciBusMaster(ctrl.pci_addr);
 
     if (ctrl.admin_queue_entries < 2u)
     {
@@ -2019,7 +2028,7 @@ enum class NvmeDirectResult : u8
 {
     Done,
     Failed,       // the caller's pages are its own again
-    DmaMayFollow, // failed, and the controller could not be stopped yet
+    DmaMayFollow, // failed, not stopped yet; ctrl.held_buffers was raised
 };
 
 // One command straight from / to caller memory at `phys` (NvmeDirectPhys).
@@ -2044,15 +2053,20 @@ NvmeDirectResult NvmeDoIoDirect(Controller& ctrl, const NvmeNamespaceDesc& ns, b
     {
         return NvmeDirectResult::Failed;
     }
-    // Reset not confirmed: cut bus mastering. ReattachController, which turns
-    // it back on, needs the staging_lock held here.
+    // Reset not confirmed: cut bus mastering. Whatever turns it back on
+    // (ReattachController, ResetAndEnable) first sees CSTS.RDY=0.
     const u32 cmd_status = pci::PciConfigRead32(ctrl.pci_addr, 0x04);
     if (cmd_status != 0xFFFFFFFFu)
     {
         const u16 cmd = static_cast<u16>((cmd_status & 0xFFFFu) & ~static_cast<u32>(kPciCmdBusMaster));
         pci::PciConfigWrite32(ctrl.pci_addr, 0x04, static_cast<u32>(cmd));
     }
-    return NvmeDmaSeenStopped(ctrl) ? NvmeDirectResult::Failed : NvmeDirectResult::DmaMayFollow;
+    if (NvmeDmaSeenStopped(ctrl))
+    {
+        return NvmeDirectResult::Failed;
+    }
+    __atomic_fetch_add(&ctrl.held_buffers, 1u, __ATOMIC_SEQ_CST);
+    return NvmeDirectResult::DmaMayFollow;
 }
 
 // Transfer `count` sectors in as many commands as the limits need: up to 1 MiB
@@ -2114,6 +2128,7 @@ i32 NvmeDoIo(Controller& ctrl, const NvmeNamespaceDesc& ns, bool write, u64 lba,
                 {
                     duetos::sched::SchedSleepTicks(kDmaStopPollTicks);
                 }
+                __atomic_fetch_sub(&ctrl.held_buffers, 1u, __ATOMIC_SEQ_CST);
             }
             if (r != NvmeDirectResult::Done)
             {
@@ -2514,7 +2529,7 @@ bool BringUpControllerBound(const pci::Device& dev, u32 ctrl_idx)
     core::LogWith2Values(core::LogLevel::Info, "drivers/nvme", "controller found", "ctrl", ctrl_idx, "pci_bus",
                          dev.addr.bus);
 
-    EnablePciBusMaster(dev.addr);
+    EnablePciDecode(dev.addr);
     ctrl.pci_addr = dev.addr;
     ctrl.has_pci_addr = true;
     ctrl.pci_vendor_id = dev.vendor_id;
@@ -2915,7 +2930,7 @@ bool ReattachController(Controller& ctrl)
         QueueSubmitScope admin_guard(ctrl.admin.lock);
 
         RestoreCachedBar0(ctrl, cached);
-        EnablePciBusMaster(ctrl.pci_addr);
+        EnablePciDecode(ctrl.pci_addr);
 
         const u32 csts_pre = Reg32(ctrl, kRegCsts);
         if (csts_pre == kMmioGone)
@@ -2961,6 +2976,7 @@ bool ReattachController(Controller& ctrl)
         {
             return false;
         }
+        EnablePciBusMaster(ctrl.pci_addr);
         __atomic_store_n(&ctrl.dma_quiesce_failed, false, __ATOMIC_RELEASE);
         __atomic_store_n(&ctrl.faulted, false, __ATOMIC_RELEASE);
 
@@ -3016,9 +3032,10 @@ bool ReattachController(Controller& ctrl)
         if (ctrl.irq_vector != 0u && ctrl.msix_route.table_base != nullptr)
         {
             // xAPIC-format MSI-X carries an 8-bit destination; LapicCurrentId()
-            // is x2APIC-aware and an ID above 0xFF leaves MSI-X masked (WaitForCqe
-            // polls via 1-tick WaitQueueBlockTimeout while ctrl.irq_vector keeps
-            // IDT vector ownership for TeardownController).
+            // is x2APIC-aware and an ID above 0xFF leaves MSI-X masked: WaitForCqe
+            // then finds each completion when its 1-tick block times out (and
+            // counts it in cq_backstop_hits), while ctrl.irq_vector keeps IDT
+            // vector ownership for TeardownController.
             u8 bsp_id = 0;
             if (arch::ApicIdToDestination8(arch::LapicCurrentId(), &bsp_id))
             {
@@ -3127,6 +3144,7 @@ bool ReattachController(Controller& ctrl)
     return true;
 }
 
+// NvmeTeardown has checked that no request holds on to its buffer.
 void TeardownController(Controller& ctrl)
 {
     QueueSubmitScope lifecycle_guard(ctrl.lifecycle_lock);
@@ -3675,6 +3693,22 @@ void NvmeTeardown()
 {
     KLOG_TRACE_SCOPE("drivers/nvme", "NvmeTeardown");
     const u32 count = (g_ctrl_count <= kMaxNvmeControllers) ? g_ctrl_count : kMaxNvmeControllers;
+    for (u32 c = 0u; c < count; ++c)
+    {
+        // Wait out a command that is still being recovered: it holds the
+        // staging lock until it has either stopped the DMA or raised the count.
+        QueueSubmitScope staging_guard(g_ctrls[c].staging_lock);
+        if (__atomic_load_n(&g_ctrls[c].held_buffers, __ATOMIC_SEQ_CST) != 0u)
+        {
+            // Nothing is torn down, so the other controllers keep working and
+            // the hotplug poll goes on trying to reset this one.
+            // GAP: a command that starts between this loop and the next one and
+            // then cannot be stopped is not seen -- revisit with a restart that
+            // closes admission first.
+            KLOG_ERROR_V("drivers/nvme", "restart refused: controller will not stop DMA to a held buffer; ctrl", c);
+            return;
+        }
+    }
     for (u32 c = 0u; c < count; ++c)
     {
         TeardownController(g_ctrls[c]);

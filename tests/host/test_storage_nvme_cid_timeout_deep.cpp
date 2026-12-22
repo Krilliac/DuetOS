@@ -601,7 +601,7 @@ struct CachedNvmeCtrl
 };
 CachedNvmeCtrl g_cached_ctrls[1];
 void RestoreCachedBar0(Controller&, const CachedNvmeCtrl&) {}
-[[maybe_unused]] void EnablePciDecode(pci::DeviceAddress addr)
+void EnablePciDecode(pci::DeviceAddress addr)
 {
     pci::PciConfigWrite32(addr, 0x04, pci::PciConfigRead32(addr, 0x04) | 0x2u);
 }
