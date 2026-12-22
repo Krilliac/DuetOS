@@ -14,4 +14,10 @@ inline u64 TickCount()
     g_host_ticks += g_host_tick_step;
     return g_host_ticks;
 }
+// Time spent in S3 (time/timekeeper.h). TickCount() stands still meanwhile.
+inline u64 g_host_sleep_ns = 0;
+inline u64 BoottimeOffsetNs()
+{
+    return g_host_sleep_ns;
+}
 } // namespace duetos::time

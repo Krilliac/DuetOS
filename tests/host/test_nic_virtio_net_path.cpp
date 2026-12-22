@@ -356,6 +356,39 @@ void TestVanishedDeviceIsReportedOffline()
     EXPECT_EQ(g_marked_offline, 1u);
 }
 
+// After any of these nothing is received or sent again, so the registry must
+// not go on saying "online".
+void ExpectReceiveFaultIsReported(u32 head, u32 used_bytes, u16 extra_completions)
+{
+    ResetState(g_state);
+    g_rx_ring.Complete(contract::kRxSlots, head, used_bytes);
+    g_rx_ring.used_hdr.idx = static_cast<u16>(g_rx_ring.used_hdr.idx + extra_completions);
+    (void)DrainRx(g_state, 16);
+    EXPECT_EQ(nic_path::g_delivered.size(), 0u);
+    EXPECT_TRUE(g_state.device_faulted);
+    EXPECT_FALSE(driver_lifetime::DriverOperationGateIsOpen(&g_state.operations));
+    EXPECT_EQ(g_marked_offline, 1u);
+    (void)DrainRx(g_state, 16);
+    EXPECT_EQ(g_marked_offline, 1u);
+}
+
+void TestForgedReceiveCompletionIsReportedOffline()
+{
+    ExpectReceiveFaultIsReported(contract::kRxSlots, 72, 0); // no such slot
+    ExpectReceiveFaultIsReported(3, 72, contract::kRxSlots); // more than were posted
+    ResetState(g_state);
+    u8 frame[60];
+    FillFrame(frame, sizeof(frame), 0x21);
+    DeviceReceive(frame, sizeof(frame), true, 1);
+    g_state.rx_posted_mask &= ~(1u << 1);
+    g_rx_ring.Complete(contract::kRxSlots, 1, 72); // a slot the device does not own
+    EXPECT_EQ(DrainRx(g_state, 16), 2u);
+    EXPECT_EQ(nic_path::g_delivered.size(), 1u);
+    EXPECT_TRUE(g_state.device_faulted);
+    EXPECT_FALSE(driver_lifetime::DriverOperationGateIsOpen(&g_state.operations));
+    EXPECT_EQ(g_marked_offline, 1u);
+}
+
 // The host can plug the cable in after bring-up (QEMU: set_link).
 void TestLinkBitIsReadAgain()
 {
@@ -396,6 +429,7 @@ int main()
     TestFullRingRefusesUntilOneSendCompletes();
     TestForgedCompletionFaultsTheDevice();
     TestVanishedDeviceIsReportedOffline();
+    TestForgedReceiveCompletionIsReportedOffline();
     TestLinkBitIsReadAgain();
     FreeDmaPages();
     return ::duetos_host_test::finish_main("nic_virtio_net_path");

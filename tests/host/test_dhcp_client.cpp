@@ -83,6 +83,16 @@ u32 CountOf(u8 type)
     return n;
 }
 
+void PutSeconds(u8* out, u32 seconds)
+{
+    for (u32 i = 0; i < 4; ++i)
+        out[i] = static_cast<u8>(seconds >> (24 - 8 * i));
+}
+
+// Options 58 and 59 of the next replies; both are left out while both are 0.
+u32 g_renewal_seconds = 0;
+u32 g_rebinding_seconds = 0;
+
 // One reply on the wire. lease_seconds 0 leaves option 51 out.
 void Reply(u8 type, u32 xid, Ipv4Address server, Ipv4Address yiaddr, u32 lease_seconds)
 {
@@ -139,9 +149,17 @@ void Reply(u8 type, u32 xid, Ipv4Address server, Ipv4Address yiaddr, u32 lease_s
     }
     if (lease_seconds != 0)
     {
-        const u8 lease[4] = {static_cast<u8>(lease_seconds >> 24), static_cast<u8>(lease_seconds >> 16),
-                             static_cast<u8>(lease_seconds >> 8), static_cast<u8>(lease_seconds)};
+        u8 lease[4];
+        PutSeconds(lease, lease_seconds);
         put(51, 4, lease);
+    }
+    if (g_renewal_seconds != 0 || g_rebinding_seconds != 0)
+    {
+        u8 seconds[4];
+        PutSeconds(seconds, g_renewal_seconds);
+        put(58, 4, seconds);
+        PutSeconds(seconds, g_rebinding_seconds);
+        put(59, 4, seconds);
     }
     d[o] = 255;
     NetStackInjectRx(0, f, sizeof(f));
@@ -317,6 +335,97 @@ void TestAskingAgainDoesNotMakeALeaseEternal()
     EXPECT_TRUE(Same(InterfaceIp(0), kNone));
 }
 
+void LeaseWithTimes(u32 seconds, u32 renewal, u32 rebinding)
+{
+    g_renewal_seconds = renewal;
+    g_rebinding_seconds = rebinding;
+    Lease(seconds);
+    g_renewal_seconds = 0;
+    g_rebinding_seconds = 0;
+}
+
+u32 CountToAll()
+{
+    u32 n = 0;
+    for (const Sent& sent : g_sent)
+        n += sent.to_all ? 1u : 0u;
+    return n;
+}
+
+void TestServerChoosesRenewalAndRebindingTimes()
+{
+    LeaseWithTimes(3600, 600, 1200);
+    Wait(590);
+    EXPECT_TRUE(g_sent.empty());
+    Wait(15);
+    EXPECT_EQ(g_sent.size(), 1u);
+    Wait(590); // 1195 s: still asking only our server
+    EXPECT_EQ(CountToAll(), 0u);
+    Wait(15);
+    EXPECT_EQ(CountToAll(), 1u);
+    EXPECT_TRUE(DhcpLeaseRead(0).valid);
+}
+
+// T1 < T2 < lease, or neither counts: 1/2 and 7/8 of the lease then.
+void TestSenselessTimesAreIgnored()
+{
+    constexpr u32 kTimes[][2] = {{1200, 600}, {600, 600}, {600, 3600}, {600, 7200}, {0, 600}};
+    for (const auto& times : kTimes)
+    {
+        LeaseWithTimes(3600, times[0], times[1]);
+        Wait(1790);
+        EXPECT_TRUE(g_sent.empty());
+        Wait(15);
+        EXPECT_EQ(g_sent.size(), 1u);
+        Wait(1335); // 3140 s; T2 is 3150 s
+        EXPECT_EQ(CountToAll(), 0u);
+        Wait(20);
+        EXPECT_EQ(CountToAll(), 1u);
+    }
+}
+
+// Suspend to RAM: the tick stands still, the server's clock does not.
+void Sleep(u64 seconds)
+{
+    time::g_host_sleep_ns += seconds * 1'000'000'000ull;
+}
+
+void TestLeaseRunsOutDuringSleep()
+{
+    Lease(3600);
+    Wait(600);
+    Sleep(8 * 3600);
+    Wait(1);
+    EXPECT_FALSE(DhcpLeaseRead(0).valid);
+    EXPECT_TRUE(Same(InterfaceIp(0), kNone));
+    EXPECT_EQ(CountOf(1), 1u);
+    if (g_sent.empty())
+        return;
+    // The new lease counts from after the sleep.
+    const u32 xid = g_sent.back().xid;
+    Reply(kOffer, xid, kServerB, kLeased, 3600);
+    Reply(kAck, xid, kServerB, kLeased, 3600);
+    g_sent.clear();
+    Wait(1790);
+    EXPECT_TRUE(g_sent.empty());
+    EXPECT_TRUE(Same(InterfaceIp(0), kLeased));
+}
+
+void TestSleepCountsTowardsRenewal()
+{
+    Lease(3600);
+    Wait(600);
+    Sleep(1250); // 1850 s of 3600: past T1
+    Wait(1);
+    EXPECT_EQ(g_sent.size(), 1u);
+    EXPECT_EQ(CountToAll(), 0u);
+    EXPECT_TRUE(Same(InterfaceIp(0), kLeased));
+    Sleep(1400); // 3251 s: past T2
+    Wait(1);
+    EXPECT_EQ(CountToAll(), 1u);
+    EXPECT_TRUE(Same(InterfaceIp(0), kLeased));
+}
+
 // A full tunnel owns every address, the DHCP server's included. The renewal is
 // about the address of the card underneath and must not go into the tunnel.
 u32 g_tunnel_claims = 0;
@@ -421,6 +530,10 @@ int main()
     TestExpiryDropsTheAddress();
     TestRefusedRenewalDropsTheAddress();
     TestAskingAgainDoesNotMakeALeaseEternal();
+    TestServerChoosesRenewalAndRebindingTimes();
+    TestSenselessTimesAreIgnored();
+    TestLeaseRunsOutDuringSleep();
+    TestSleepCountsTowardsRenewal();
     TestRenewalDoesNotEnterATunnel();
     TestEndlessLeaseIsLeftAlone();
     duetos::drivers::net::TestPluggingInTheCableStartsDhcp();
