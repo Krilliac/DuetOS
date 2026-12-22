@@ -157,20 +157,15 @@ syscall table:
 | io_uring | [`extra_syscalls.cpp`](../../kernel/subsystems/linux/extra_syscalls.cpp) → [`fs/io_uring.cpp`](../../kernel/fs/io_uring.cpp), engine in [`fs/io_uring_engine.h`](../../kernel/fs/io_uring_engine.h) | `io_uring_setup` / `io_uring_enter` / `io_uring_register` (425-427); contract below. |
 | pidfd / splice | [`pidfd_splice.cpp`](../../kernel/subsystems/linux/pidfd_splice.cpp) | `pidfd_open` / `pidfd_send_signal` / `pidfd_getfd` plus `splice` / `tee` / `vmsplice`. |
 
-**A pidfd is a weak, pid-keyed reference.** The fd carries nothing but
-the target pid; no `ProcessRetain` is taken. A strong Process reference
-held by an fd is an unbreakable cycle, because process teardown is what
-drains the fd table — `ipc::HandleTableDrain` runs *inside*
-`ProcessRelease`'s refcount-zero body, so `pidfd_open(getpid())` would
-pin the caller forever (leaking its whole address space, its bound
-sockets, and its exit status, which hangs the parent's `wait4`). Two
-processes `pidfd_open`ing each other cycle the same way, so refusing
-self-pidfds would not fix it. Weak is unambiguous because pids are
-monotonic and never reused. Consumers re-resolve through
-`sched::SchedFindProcessByPid` and take a *transient* retain around
-each use. `SchedFindProcessByPid` walks the global all-tasks registry,
-so a target parked in a blocking syscall resolves — without that,
-`pidfd_send_signal` returned `-ESRCH` to a live process.
+**A pidfd holds the process, not its number.** The fd's `KFile` owns one
+strong `Process` reference; `dup` and `fork` share that open-file
+description, so the reference is counted once. No pidfd operation looks a
+pid up again, so a reused or ended pid cannot redirect a signal. This makes
+no reference cycle: the fd table is drained by
+`TeardownProcessRuntimeResources` when the last task exits, before and
+independent of the final `Process` reference, so `pidfd_open(getpid())` or
+two processes that open each other release their resources normally. What
+stays until the last pidfd closes is the small exited header.
 
 **`pidfd_getfd` copies fds through `core::LinuxFdCopyAcrossProcesses`**,
 the same helper `fork` inheritance uses — never a raw slot copy.

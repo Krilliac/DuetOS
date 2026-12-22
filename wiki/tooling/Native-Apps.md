@@ -6,7 +6,7 @@
 >
 > **Maturity:** pattern + libc + build helper land; four native
 > apps ship and boot every smoke run (`hello_native`, `nat_calc`,
-> `nat_sysinfo`, `duet-pkg`); migration of the in-kernel apps is
+> `nat_sysinfo`, `duet-pkg`; test builds only, `core/boot_optins.h`); migration of the in-kernel apps is
 > multi-slice future work — see "Migration roadmap" at the bottom
 
 ## Why this exists
@@ -41,7 +41,8 @@ userland/libc/src/string.S             ← strlen rax-clobber fix
 userland/native-apps/<name>/<name>.c   ← per-app source root
 ```
 
-Plus four portable native apps that boot every smoke run:
+Plus four portable native apps that boot every smoke run. They are test
+programs: a release boot does not start them (`svc start <name>` does).
 
 | App | Source | Sentinel | Demonstrates |
 |-----|--------|----------|--------------|
@@ -59,7 +60,7 @@ Two more native apps are the terminal pair (service-manager rows in
 
 | App | Source | Sentinel | Demonstrates |
 |-----|--------|----------|--------------|
-| `pty_probe` | `userland/native-apps/pty_probe/pty_probe.c` | `[pty-probe] PASS (open+ioctl+spawn-stdio+shell+grandchild+hangup)` | Autostart oneshot. Opens `/dev/ptmx` and its slave through `SYS_FILE_OPEN`, sets termios and window size with `SYS_PTY_IOCTL`, runs `/bin/usershell.elf` on the slave as stdio, and requires the banner, a builtin, a program started by that shell, and hangup + end of file when the shell exits. A `[pty-probe] FAIL (<step>)` line names the first step that did not hold. |
+| `pty_probe` | `userland/native-apps/pty_probe/pty_probe.c` | `[pty-probe] PASS (open+ioctl+spawn-stdio+shell+grandchild+hangup)` | Test-build autostart oneshot. Opens `/dev/ptmx` and its slave through `SYS_FILE_OPEN`, sets termios and window size with `SYS_PTY_IOCTL`, runs `/bin/usershell.elf` on the slave as stdio, and requires the banner, a builtin, a program started by that shell, and hangup + end of file when the shell exits. A `[pty-probe] FAIL (<step>)` line names the first step that did not hold. |
 | `duet-term` | `userland/native-apps/duet-term/duet-term.c` (+ `vt.h`, `font8x8_data.h`) | `[duet-term] ready cols=80 rows=25 pts=<N>` | The windowed terminal emulator. See the next section. Not started at boot: `svc start duet-term`. |
 
 ## Terminal emulator (`duet-term`)

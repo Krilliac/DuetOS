@@ -25,7 +25,7 @@
  *     1. Read existing KERNEL.THK into the in-RAM "prior boot"
  *        buffer. If the file is absent / invalid / for an
  *        incompatible version, the buffer stays empty.
- *     2. Delete + recreate an empty KERNEL.THK so the periodic
+ *     2. Replace it with an empty KERNEL.THK so the periodic
  *        flush has a fresh canvas.
  *   * Periodic flush (kselfthink wake, post-bringup): rewrite
  *     KERNEL.THK from the live causal ring + a header. Bounded:
@@ -53,6 +53,9 @@ namespace duetos::diag::selfthink::persist
 constexpr u32 kPersistMagic = 0x4B485453; // 'STHK' little-endian
 constexpr u32 kPersistVersion = 1;
 constexpr const char* kPersistPath = "KERNEL.THK";
+/// Verified copy written before KERNEL.THK is replaced; read back only
+/// when a replace was cut off and left no KERNEL.THK.
+constexpr const char* kStagingPath = "KERNEL.THN";
 
 /// Install the FAT32 sink. Reads the existing KERNEL.THK into the
 /// in-RAM prior-boot buffer (best effort), then truncates the file
@@ -64,9 +67,11 @@ constexpr const char* kPersistPath = "KERNEL.THK";
 /// stays empty + the periodic flush becomes a no-op.
 void Install();
 
-/// Rewrite KERNEL.THK from the current in-RAM causal ring. No-op
-/// when the sink isn't installed or no FAT32 volume is mounted.
-/// Safe to call on the kselfthink wake cadence.
+/// Replace KERNEL.THK with the current in-RAM causal ring. No-op
+/// when the sink isn't installed, no FAT32 volume is mounted, or no
+/// causal record was added since the last successful write. The old
+/// file stays until the new bytes are on disk and read back. Called
+/// by kselfthink only (Install runs before that thread starts).
 void Flush();
 
 /// True iff the install path saw a FAT32 volume and the prior

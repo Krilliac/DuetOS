@@ -3,6 +3,7 @@
 #include "acpi/acpi.h"
 #include "acpi/acpi_power.h"
 #include "acpi/ec.h"
+#include "arch/x86_64/hypervisor.h"
 #include "arch/x86_64/serial.h"
 #include "arch/x86_64/smbios.h"
 #include "arch/x86_64/thermal.h"
@@ -317,8 +318,9 @@ void PowerInit()
     }
     arch::SerialWrite("\n");
 
+    // A VM has no power hardware; on a real machine a missing backend is a warning.
     if (g_snapshot.backend_is_stub)
-        core::Log(core::LogLevel::Warn, "drivers/power",
+        core::Log(arch::IsEmulator() ? core::LogLevel::Info : core::LogLevel::Warn, "drivers/power",
                   "no live ACPI power backend on this platform — battery/AC unknown; thermal is real MSR data");
     else
         core::Log(core::LogLevel::Info, "drivers/power", "live ACPI power backend — battery/AC/lid from AML");

@@ -1135,8 +1135,7 @@ and fibers have all landed — see [PE Loader](../subsystems/PE-Loader.md),
 [PE Resources](../subsystems/PE-Resources.md), and
 [Win32 Surface Status](Win32-Surface-Status.md).)
 
-- **C++ EH & PE TLS residuals:** non-trivial copy-constructor catch objects
-  and `ESTypeList` in `__CxxFrameHandler3/4`; `DLL_THREAD_DETACH` /
+- **PE TLS residuals:** `DLL_THREAD_DETACH` /
   `DLL_PROCESS_DETACH` PE TLS callbacks. (unverified 2026-12-19: needs a run/hardware; backlog: `win32-subsystem:tls-backfill-race`)
 - **.NET spike (DEFERRED by owner, 2026-07-29):** see
   [.NET / CLR hosting](#net--clr-hosting--deferred-owner-acknowledged-2026-07-29).
@@ -1457,7 +1456,7 @@ profiler have landed — see [Live Updates](../tooling/Live-Updates.md) and
 
 ### Native service daemons (`displayd`, `execd`, `serviced`) — missing kernel surfaces
 
-`SYS_SERVICE_ENDPOINT_OP` (243) is live, but all three userland system daemons remain intentionally DORMANT (`DUET_SERVICE_READINESS_REASON_DORMANT_INGRESS_UNAVAILABLE`, DP-23) until their domain-specific kernel surfaces land (`// STUB:` in `userland/native-apps/{displayd,execd,serviced}/*.c`):
+`SYS_SERVICE_ENDPOINT_OP` (227) is live, but all three userland system daemons remain intentionally DORMANT (`DUET_SERVICE_READINESS_REASON_DORMANT_INGRESS_UNAVAILABLE`, DP-23) until their domain-specific kernel surfaces land (`// STUB:` in `userland/native-apps/{displayd,execd,serviced}/*.c`):
 
 - **`displayd`:** revocable `DisplayMaster` hardware/compositor lease and transferable surface/input KObject kinds.
 - **`execd`:** sealed `SourceImage` and `LoadPlan` KObject kinds in `duet_kobject_type` plus replay-ledger commit wiring (`kernel/loader/execd_protocol.h` forbids inlining 18 KiB `LoadPlan` payloads over the 4 KiB endpoint frame cap).

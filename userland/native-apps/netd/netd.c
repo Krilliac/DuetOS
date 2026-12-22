@@ -1,7 +1,7 @@
 /*
  * DuetOS — netd, the first resident userland network daemon, v0.
  *
- * A long-running TCP server: bind INADDR_ANY:7777, listen, then loop
+ * A long-running TCP server: bind 127.0.0.1:7777, listen, then loop
  * forever accepting connections and echoing bytes back (with a one-
  * line banner on connect). It is DuetOS's first userland program that
  * is a network *server* rather than a run-once smoke — and the first
@@ -191,6 +191,7 @@ int main(void)
 
     struct duet_sockaddr_in addr;
     duet_sockaddr_in_any(&addr, NETD_PORT);
+    NetdListenAddr(addr.sin_addr);
     if (duet_bind(s, &addr, (int)sizeof(addr)) != 0)
     {
         puts_str("[netd] FAIL bind\n");
@@ -204,7 +205,7 @@ int main(void)
 
     (void)duet_service_mark_ready();
 
-    puts_str("[netd] listening on 0.0.0.0:" NETD_STR(NETD_PORT) " (TCP echo, " NETD_STR(
+    puts_str("[netd] listening on 127.0.0.1:" NETD_STR(NETD_PORT) " (TCP echo, " NETD_STR(
         NETD_MAX_CLIENTS) " concurrent clients)\n");
 
     /* Resident serve loop — never returns on the happy path. */

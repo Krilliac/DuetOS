@@ -119,7 +119,7 @@ struct AccountView
 ///                         refuses it and the login gate forces a password
 ///                         change first (`AuthPasswordChangeRequired`). See
 ///                         `AuthFirstBootAdminPassword`.
-///   guest  (role=Guest) - disabled: a random password nobody is told. An
+///   guest  (role=Guest) - disabled: its record matches no password. An
 ///                         admin enables it with `passwd guest <pw>`.
 /// Boot self-test builds (`kBootSelfTests`) instead seed admin with the
 /// self-test credential `kAuthBootSelfTestPassword` so the in-kernel boot

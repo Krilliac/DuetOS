@@ -59,36 +59,22 @@ explicit in the GAPs list below.
 ## Static Well-Known Keys
 
 The kernel image bakes in the values the common CRTs and PE
-loaders probe at startup. The paths and values are stable enough that
-treating them as code is cheaper than building a persistent tree:
+loaders probe at startup (`kRegKeys` in
+`kernel/subsystems/win32/registry.cpp`):
 
-- `HKLM\Software\Microsoft\Windows NT\CurrentVersion`
-  - `ProductName` — `"DuetOS"` posing as `"Windows 10 Pro"` (the
-    string the userland CRTs check)
-  - `CurrentVersion` — `"10.0"`
-  - `CurrentBuild` — `"19041"`
-  - `BuildLab` — DuetOS build commit hash
-  - `InstallationType` — `"Client"`
-- `HKLM\Hardware\Description\System\CentralProcessor\0`
-  - `ProcessorNameString` — the CPU brand string from `CPUID 0x80000002..4`
-- `HKCU\Volatile Environment`
-  - `USERNAME` — current logged-in account from
-    [Auth](../security/Auth-and-Login.md)
-  - `USERDOMAIN` — hostname
-
-There is one DuetOS-specific key that PE binaries can probe to detect
-they are running on the project:
-
-- `HKLM\Software\DuetOS\Runtime`
-  - `Version` — DuetOS version
-  - `Build` — commit hash
-
-Use cases:
-
-- PE binaries that read `ProductName` to decide which compat path to
-  pick (legacy game launchers).
-- Userland CRTs that read `USERNAME` to populate `getenv("USER")`.
-- Debuggers that probe `CurrentBuild` to format symbols.
+- `HKLM\Software\Microsoft\Windows NT\CurrentVersion` and
+  `HKLM\Software\Microsoft\Windows\CurrentVersion` — the same values:
+  `ProductName` `"DuetOS"`, `CurrentVersion` `"10.0"`, `CurrentBuild`
+  and `CurrentBuildNumber` `"19041"`, `BuildLab` `"19041.duetos"`,
+  `InstallationType` `"Client"`, `ReleaseId` `"2004"`, `EditionID`
+  `"Professional"`, `CurrentMajorVersionNumber` 10
+- `HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings` —
+  `ProxyEnable` 0
+- `HKCU\Volatile Environment` — `USERNAME` `"user"`, `USERDOMAIN`
+  `"DUETOS"` (constants)
+- `HKCU\Software\Valve\Steam` and its `ActiveProcess` subkey — offline
+  Steamworks values
+- three `HKCR\CLSID\{...}\InProcServer32` entries
 
 ## Mutable Sidecar Store
 
@@ -215,11 +201,11 @@ human-readable after the header so an operator can inspect it on
 another OS.
 
 ```
-k|80000001|Software\MyApp|u:alice
-k|80000001|Software\MyApp\Settings|u:alice
-v|80000001|Software\MyApp\Settings|Theme|1|6461726b00|u:alice
-v|80000001|Volatile Environment|USERNAME|1|616c69636500|u:alice
-t|80000002|Software\Foo|Bar|u:alice
+k|80000001|Software\MyApp|uh:616c696365
+k|80000001|Software\MyApp\Settings|uh:616c696365
+v|80000001|Software\MyApp\Settings|Theme|1|6461726b00|uh:616c696365
+v|80000001|Volatile Environment|USERNAME|1|616c69636500|uh:616c696365
+t|80000002|Software\Foo|Bar|uh:616c696365
 ```
 
 Each line:
@@ -228,8 +214,9 @@ Each line:
 - Root sentinel as 8-digit hex (`80000002` = HKLM, `80000001` = HKCU, …)
 - Path
 - For `v` / `t`: name; for `v`: `type|data_hex`
-- Optional trailing `|<owner>` durable quota owner tag (`u:<username>` when an
-  authenticated session is active, `p:<proc_name>` or `anon` when unauthenticated;
+- Optional trailing `|<owner>` durable quota owner tag (`uh:<lowercase-hex
+  username>` when an authenticated session is active (`u:<username>` is still
+  accepted on load), `p:<proc_name>` or `anon` when unauthenticated;
   older v1 records omitting the field load as `legacy`). Restored entries retain
   their durable owner so the 16-key and 128-value per-owner shares continue to
   be enforced across reboots.
@@ -325,19 +312,14 @@ the registry or writes the hive — set / delete value, create / delete
 key, and `FlushKey` — is gated in the kernel handler on `kCapFsWrite`,
 since the hive ultimately reaches the disk (`kCapRegistryWrite` is
 proposed, not implemented). See
-[Capabilities](../security/Capabilities.md). The settings app
-elevates through the broker on first write.
+[Capabilities](../security/Capabilities.md).
 
 ## Boot Self-Test
 
-`RegistrySelfTest()` runs at boot and verifies:
-
-- Static keys read back the expected hard-coded values
-- A round-trip Set → Query → Delete on a test key behaves correctly
-- Hive load survives a corrupted line at end-of-file
-- The throttle path's byte-compare correctly suppresses redundant writes
-
-A failure fires `kBootSelftestFail` with the sub-check index.
+`RegistrySelfTest()` runs at boot and checks static key lookups, the
+path helpers, child counts, maximum lengths and the CLSID entries. It
+panics on failure. `RegistryHiveSelfTest()` in `registry_hive.cpp`
+covers the hive format.
 
 ## Syscall Surface
 
@@ -393,9 +375,9 @@ issue this syscall.
   continue counting against their owner across reboots.
 - **No persistence schema migration.** Format changes need a manual
   hive rewrite tool.
-- **No FAT32 root volume** — the registry is boot-volatile and
-  `FlushKey` returns success with nothing written (`// GAP:` in
-  `DoFlushKey`).
+- **No hive store** — with neither FAT32 volume 0 nor a DuetFS system
+  volume the registry is volatile and `RegFlushKey` fails with
+  `ERROR_REGISTRY_IO_FAILED`.
 
 ## Related Pages
 

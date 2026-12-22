@@ -913,6 +913,89 @@ bool DnsMdnsReplyExpected(u32 iface_index, Ipv4Address src_ip, u16 src_port, u16
 // state machine that used to be here is gone. Keep the forward
 // reference to the public hook for the Ipv4HandleIncoming caller.
 
+bool ArpCacheSelfTest()
+{
+    // Self-test the ARP cache by hand-building ARP replies and feeding them
+    // through ArpHandleIncoming: the path from RX bytes to the cache without
+    // a NIC. The handler only learns from a reply addressed to the bound IP,
+    // so one reply names another target (must be rejected) and one names us
+    // (must be cached).
+    // Layout: 14-byte Ethernet header + 28-byte ARP payload, HTYPE=1,
+    // PTYPE=0x0800, HLEN=6, PLEN=4, OPER=2.
+    struct CacheSelfTestTx
+    {
+        static bool Fn(void*, u32, const void*, u64) { return true; }
+    };
+    const MacAddress cache_test_mac{{0x02, 0x00, 0x00, 0x00, 0x00, 0x03}};
+    const Ipv4Address cache_test_ip{{10, 0, 2, 15}};
+    const MacAddress peer_mac{{0x52, 0x54, 0x00, 0x12, 0x34, 0x56}};
+    const Ipv4Address gateway_ip{{10, 0, 2, 2}};  // QEMU default gateway
+    const Ipv4Address stranger_ip{{10, 0, 2, 3}}; // sender of the rejected reply
+    NetInterfaceBinding cache_test_binding = kInvalidNetInterfaceBinding;
+    KASSERT(NetStackBindInterfaceOwned(/*iface_index=*/2, cache_test_mac, cache_test_ip, &CacheSelfTestTx::Fn, nullptr,
+                                       &cache_test_binding),
+            "net/arp", "cache self-test interface bind failed");
+    const u32 iface = cache_test_binding.iface_index;
+
+    u8 frame[42] = {};
+    const auto build_reply = [&frame, &cache_test_mac, &peer_mac](Ipv4Address sender, Ipv4Address target)
+    {
+        for (u32 i = 0; i < 6; ++i)
+        {
+            frame[i] = cache_test_mac.octets[i];      // Ethernet dst
+            frame[6 + i] = peer_mac.octets[i];        // Ethernet src
+            frame[22 + i] = peer_mac.octets[i];       // SHA
+            frame[32 + i] = cache_test_mac.octets[i]; // THA
+        }
+        frame[12] = 0x08;
+        frame[13] = 0x06; // ether_type = ARP
+        frame[14] = 0x00;
+        frame[15] = 0x01; // HTYPE = Ethernet
+        frame[16] = 0x08;
+        frame[17] = 0x00; // PTYPE = IPv4
+        frame[18] = 6;    // HLEN
+        frame[19] = 4;    // PLEN
+        frame[20] = 0x00;
+        frame[21] = 0x02; // OPER = reply
+        for (u32 i = 0; i < 4; ++i)
+        {
+            frame[28 + i] = sender.octets[i]; // SPA
+            frame[38 + i] = target.octets[i]; // TPA
+        }
+    };
+
+    ArpEntry entry{};
+    build_reply(stranger_ip, Ipv4Address{{10, 0, 2, 99}});
+    const bool rejected = !ArpHandleIncoming(iface, frame, sizeof(frame)) && !ArpLookup(iface, stranger_ip, &entry);
+
+    build_reply(gateway_ip, cache_test_ip);
+    bool cached = ArpHandleIncoming(iface, frame, sizeof(frame)) && ArpLookup(iface, gateway_ip, &entry);
+    for (u32 i = 0; cached && i < 6; ++i)
+        cached = entry.mac.octets[i] == peer_mac.octets[i];
+
+    KASSERT(NetStackUnbindInterface(cache_test_binding, /*drain_timeout_ticks=*/0) == NetInterfaceUnbindResult::Unbound,
+            "net/arp", "cache self-test interface unbind failed");
+
+    const bool passed = rejected && cached;
+    if (!passed)
+    {
+        // "self-test FAILED" is a forbidden line in the boot smokes.
+        arch::SerialWrite(cached ? "[arp] self-test FAILED (accepted a reply for another host)\n"
+                                 : "[arp] self-test FAILED (reply for this host not cached)\n");
+        core::Log(core::LogLevel::Error, "net/arp", "self-test FAILED");
+        return false;
+    }
+    arch::SerialWrite("[arp] self-test OK — cached 10.0.2.2 -> ");
+    for (u64 i = 0; i < 6; ++i)
+    {
+        if (i != 0)
+            arch::SerialWrite(":");
+        arch::SerialWriteHex(entry.mac.octets[i]);
+    }
+    arch::SerialWrite("\n");
+    return true;
+}
+
 void NetStackInit(const char* cmdline)
 {
     KLOG_TRACE_SCOPE("net/stack", "NetStackInit");
@@ -1001,101 +1084,15 @@ void NetStackInit(const char* cmdline)
     core::LogWithValue(core::LogLevel::Info, "net/stack", "NICs enumerated (bind deferred to drivers)", n);
     if (n == 0)
     {
-        core::Log(core::LogLevel::Warn, "net/stack", "no NICs to bind — stack is up but silent");
+        // Expected: drivers bind their interfaces after the stack is up.
+        core::Log(core::LogLevel::Info, "net/stack", "no NICs to bind — stack is up but silent");
     }
     else
     {
         core::Log(core::LogLevel::Warn, "net/stack", "stack bound but no packet I/O yet (skeleton slice)");
     }
 
-    // Self-test the ARP cache by hand-building an ARP reply
-    // and feeding it through ArpHandleIncoming. Proves the
-    // skeleton path is wired end-to-end even before a real
-    // NIC driver feeds us RX'd bytes.
-    // Layout: 14-byte Ethernet header + 28-byte ARP payload.
-    // ARP reply: HTYPE=1, PTYPE=0x0800, HLEN=6, PLEN=4, OPER=2,
-    // SHA = 52:54:00:12:34:56, SPA = 10.0.2.2, THA=zeros, TPA=0.0.0.0.
-    {
-        struct CacheSelfTestTx
-        {
-            static bool Fn(void*, u32, const void*, u64) { return true; }
-        };
-        const MacAddress cache_test_mac{{0x02, 0x00, 0x00, 0x00, 0x00, 0x03}};
-        const Ipv4Address cache_test_ip{{10, 0, 2, 15}};
-        NetInterfaceBinding cache_test_binding = kInvalidNetInterfaceBinding;
-        KASSERT(NetStackBindInterfaceOwned(/*iface_index=*/2, cache_test_mac, cache_test_ip, &CacheSelfTestTx::Fn,
-                                           nullptr, &cache_test_binding),
-                "net/arp", "cache self-test interface bind failed");
-
-        u8 frame[42] = {};
-        // Ethernet header (dst / src / ether_type=ARP 0x0806).
-        frame[0] = 0xFF;
-        frame[1] = 0xFF;
-        frame[2] = 0xFF;
-        frame[3] = 0xFF;
-        frame[4] = 0xFF;
-        frame[5] = 0xFF;
-        frame[6] = 0x52;
-        frame[7] = 0x54;
-        frame[8] = 0x00;
-        frame[9] = 0x12;
-        frame[10] = 0x34;
-        frame[11] = 0x56;
-        frame[12] = 0x08;
-        frame[13] = 0x06;
-        // ARP payload.
-        frame[14] = 0x00;
-        frame[15] = 0x01; // HTYPE = Ethernet
-        frame[16] = 0x08;
-        frame[17] = 0x00; // PTYPE = IPv4
-        frame[18] = 6;    // HLEN
-        frame[19] = 4;    // PLEN
-        frame[20] = 0x00;
-        frame[21] = 0x02; // OPER = reply
-        // SHA
-        frame[22] = 0x52;
-        frame[23] = 0x54;
-        frame[24] = 0x00;
-        frame[25] = 0x12;
-        frame[26] = 0x34;
-        frame[27] = 0x56;
-        // SPA = 10.0.2.2 (QEMU default gateway)
-        frame[28] = 10;
-        frame[29] = 0;
-        frame[30] = 2;
-        frame[31] = 2;
-        // THA + TPA left zero.
-        const u32 iface = cache_test_binding.iface_index;
-        const bool inserted = ArpHandleIncoming(iface, frame, sizeof(frame));
-        if (inserted)
-        {
-            Ipv4Address gw = {{10, 0, 2, 2}};
-            ArpEntry entry{};
-            if (ArpLookup(iface, gw, &entry))
-            {
-                arch::SerialWrite("[arp] self-test OK — cached 10.0.2.2 -> ");
-                for (u64 i = 0; i < 6; ++i)
-                {
-                    if (i != 0)
-                        arch::SerialWrite(":");
-                    arch::SerialWriteHex(entry.mac.octets[i]);
-                }
-                arch::SerialWrite("\n");
-            }
-            else
-            {
-                core::Log(core::LogLevel::Warn, "net/arp", "self-test: insert OK but lookup missed");
-            }
-        }
-        else
-        {
-            core::Log(core::LogLevel::Warn, "net/arp", "self-test: synthetic ARP reply rejected");
-        }
-
-        KASSERT(NetStackUnbindInterface(cache_test_binding, /*drain_timeout_ticks=*/0) ==
-                    NetInterfaceUnbindResult::Unbound,
-                "net/arp", "cache self-test interface unbind failed");
-    }
+    (void)ArpCacheSelfTest();
 
     // IPv4 self-test. Build a minimal Ethernet + IPv4 frame
     // carrying a 0-byte UDP payload and run it through
