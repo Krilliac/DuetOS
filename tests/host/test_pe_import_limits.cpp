@@ -138,7 +138,7 @@ bool DescriptorDigest(const ImageDescriptor&, u8 (&)[32])
     return false;
 }
 #include "pil_guard_apis.inc"
-}
+} // namespace
 #include "pil_gate_bound.inc"
 #include "pil_guard_api_mask.inc"
 } // namespace duetos::security

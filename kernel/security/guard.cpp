@@ -1202,6 +1202,13 @@ PromptChoice PromptUser(const ImageDescriptor& desc, const Report& r, u64 timeou
         {
             SerialWrite("a");
             SerialWrite(channel);
+            if (desc.pe_imports != nullptr)
+            {
+                // A streamed image: GateBoundPeImports stores the exception.
+                SerialWrite("[guard] admin ALLOWED always (stored once the imports are bound)\n");
+                DrawModalDecision("*** ALLOWED ***", 0x66EE66);
+                return PromptChoice::AllowAlways;
+            }
             SerialWrite("[guard] admin ALLOWED and added a persistent exception\n");
             DrawModalDecision("*** ALLOWED - EXCEPTION ADDED ***", 0x66EE66);
             return PromptChoice::AllowAlways;
@@ -1246,7 +1253,6 @@ bool PromptAndApply(const ImageDescriptor& desc, const Report& r, const GateOpti
     if (choice == PromptChoice::AllowAlways && opts.always_out != nullptr)
     {
         *opts.always_out = true;
-        arch::SerialWrite("[guard] the exception is stored once the image's imports are bound\n");
     }
     else if (choice == PromptChoice::AllowAlways)
     {
