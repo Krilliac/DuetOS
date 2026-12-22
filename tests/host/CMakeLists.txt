@@ -11705,10 +11705,11 @@ target_compile_definitions(
 )
 target_link_libraries(test_random_request_key PRIVATE Threads::Threads)
 
-# linux-getrandom-contract: DoGetRandom, compiled verbatim.
+# linux-getrandom-contract: DoGetRandom and the SYS_RANDOM_BYTES case, compiled verbatim.
 add_host_test(linux_getrandom_contract)
 target_compile_definitions(test_linux_getrandom_contract PRIVATE DUETOS_HOST_TEST=1)
 host_kernel_function(linux_getrandom_contract subsystems/linux/syscall_misc.cpp "i64 DoGetRandom" lgr_do_getrandom)
+fuvm_extract_case(linux_getrandom_contract SYS_RANDOM_BYTES lgr_sys_random_bytes)
 
 # cert-ecdsa-der-and-edge-vectors: committed Wycheproof subset (tools/test/gen-wycheproof-header.py).
 add_host_test(wycheproof_ecdsa)

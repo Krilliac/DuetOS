@@ -5,6 +5,10 @@
 // an unseeded pool returned data) and a request stopped at 4096 bytes. Callers
 // that treat a short read as an error, which getrandom(2) allows for requests
 // up to 256 bytes only when a signal arrives, got short key files.
+//
+// Both system call gates enter with interrupts off, so a long request also has
+// to open interrupt windows. The SYS_RANDOM_BYTES case of syscall.cpp, the
+// source of the Win32 generators, is compiled here for the same check.
 
 #include "host_test_helper.h"
 
@@ -34,6 +38,16 @@ u64 g_copies = 0;
 u64 g_fail_copy = 0;       // 1-based CopyToUser call that faults; 0 = none
 u64 g_interrupt_after = 0; // a signal is pending once this many bytes were copied; 0 = never
 bool g_kill = false;
+bool g_if = false;         // RFLAGS.IF of the modelled CPU
+u64 g_masked = 0;          // bytes handled since IF was last 1
+u64 g_masked_longest = 0;
+
+void Work(u64 len)
+{
+    g_masked = g_if ? 0 : g_masked + len;
+    if (g_masked > g_masked_longest)
+        g_masked_longest = g_masked;
+}
 std::vector<u8> g_out;
 } // namespace
 
@@ -51,6 +65,7 @@ bool RandomIsSeeded()
 }
 void RandomFillBytes(void* buf, u64 len)
 {
+    Work(len);
     std::memset(buf, 0xA5, len);
 }
 Process* CurrentProcess()
@@ -69,8 +84,14 @@ bool SchedCurrentTaskKillPending()
 
 namespace duetos::mm
 {
+bool IsUserAddressRange(u64 user_va, u64 len)
+{
+    constexpr u64 kTop = u64{1} << 47;
+    return user_va != 0 && user_va < kTop && len <= kTop - user_va;
+}
 bool CopyToUser(void*, const void* src, u64 len)
 {
+    Work(len);
     if (++g_copies == g_fail_copy)
         return false;
     const auto* p = static_cast<const u8*>(src);
@@ -88,6 +109,18 @@ bool LinuxWaitInterrupted(::duetos::core::Process*)
 }
 #include "lgr_do_getrandom.inc"
 } // namespace duetos::subsystems::linux::internal
+
+namespace duetos::core
+{
+struct RandomFrame
+{
+    u64 rax, rdi, rsi;
+};
+void SysRandomBytes(RandomFrame* frame)
+{
+#include "lgr_sys_random_bytes.inc"
+}
+} // namespace duetos::core
 
 namespace
 {
@@ -166,6 +199,61 @@ void TestFaultAndSignal()
     EXPECT_TRUE(killed >= 256 && killed <= 4096);
     g_kill = false;
 }
+
+u64 SysRandom(u64 user_buf, u64 len)
+{
+    g_out.clear();
+    g_copied = 0;
+    g_copies = 0;
+    duetos::core::RandomFrame frame{~u64{0}, user_buf, len};
+    duetos::core::SysRandomBytes(&frame);
+    return frame.rax;
+}
+
+void TestSysRandomBytes()
+{
+    EXPECT_EQ(SysRandom(0, 16), static_cast<u64>(0));
+    EXPECT_EQ(SysRandom(0x10000, 0), static_cast<u64>(0));
+    EXPECT_EQ(SysRandom(~u64{0} - 8, 16), static_cast<u64>(0));
+    EXPECT_EQ(g_copies, static_cast<u64>(0));
+    EXPECT_EQ(SysRandom(0x10000, 5001), static_cast<u64>(5001));
+    EXPECT_EQ(g_out.size(), static_cast<size_t>(5001));
+    EXPECT_EQ(SysRandom(0x10000, u64{2} << 20), u64{1} << 20); // the per-call cap the DLLs chunk to
+    g_fail_copy = 3;
+    EXPECT_EQ(SysRandom(0x10000, 8192), g_copied);
+    EXPECT_TRUE(g_copied < 8192);
+    g_fail_copy = 0;
+
+    // An unseeded pool still answers, but leaves a trace in the log.
+    g_seeded = false;
+    g_warns = 0;
+    EXPECT_EQ(SysRandom(0x10000, 16), static_cast<u64>(16));
+    EXPECT_EQ(SysRandom(0x10000, 16), static_cast<u64>(16));
+    EXPECT_EQ(g_warns, static_cast<u32>(1));
+    g_seeded = true;
+}
+
+// The caller chooses the length, so it must not choose how long the CPU runs
+// without interrupts.
+void TestInterruptsAreNotMaskedForTheWholeRequest()
+{
+    constexpr u64 kLongestMaskedRun = 4096;
+    g_if = false;
+    g_masked = g_masked_longest = 0;
+    EXPECT_EQ(Get(u64{8} << 20, 0), static_cast<i64>(u64{8} << 20));
+    EXPECT_TRUE(g_masked_longest <= kLongestMaskedRun);
+    EXPECT_FALSE(g_if); // the return path expects IF as it was
+
+    g_masked = g_masked_longest = 0;
+    EXPECT_EQ(SysRandom(0x10000, u64{1} << 20), u64{1} << 20);
+    EXPECT_TRUE(g_masked_longest <= kLongestMaskedRun);
+    EXPECT_FALSE(g_if);
+
+    g_if = true;
+    EXPECT_EQ(Get(8192, 0), static_cast<i64>(8192));
+    EXPECT_TRUE(g_if);
+    g_if = false;
+}
 } // namespace
 
 int main()
@@ -174,5 +262,7 @@ int main()
     TestUnseeded();
     TestLength();
     TestFaultAndSignal();
+    TestSysRandomBytes();
+    TestInterruptsAreNotMaskedForTheWholeRequest();
     return duetos_host_test::finish_main("linux_getrandom_contract");
 }
