@@ -656,8 +656,10 @@ static HRESULT ac_Initialize(AudioClientImpl* self, DWORD share_mode, DWORD stre
     (void)buf_dur;
     (void)periodicity;
     (void)audio_session;
-    if (fmt && duet_audio_parse_waveformat(fmt, &self->format_code, &self->channels, &self->sample_rate, &self->bits,
-                                           &self->block_align) == DUET_AUDIO_PARSE_UNSUPPORTED)
+    if (!fmt)
+        return DX_E_POINTER;
+    if (duet_audio_parse_waveformat(fmt, &self->format_code, &self->channels, &self->sample_rate, &self->bits,
+                                    &self->block_align) == DUET_AUDIO_PARSE_UNSUPPORTED)
         return (HRESULT)0x88890008UL; /* AUDCLNT_E_UNSUPPORTED_FORMAT */
     return DX_S_OK;
 }
