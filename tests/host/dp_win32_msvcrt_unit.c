@@ -102,3 +102,21 @@ unsigned long long dp_msvcrt_fwrite_stdout(const void* p, unsigned long long n)
 {
     return fwrite(p, 1, n, &_iob[1]);
 }
+
+int dp_msvcrt_format(char* out, int cap, const char* fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    const int n = msvcrt_vfmt(out, (size_t)cap, fmt, ap);
+    va_end(ap);
+    return n;
+}
+
+int dp_msvcrt_wformat(unsigned short* out, int cap, const unsigned short* fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    const int n = vswprintf_s(out, (size_t)cap, fmt, ap);
+    va_end(ap);
+    return n;
+}

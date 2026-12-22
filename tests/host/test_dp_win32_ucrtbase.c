@@ -9,6 +9,20 @@
 
 #include "w2a_c_check.h"
 
+#define CRTP_EXPECT(cond, format)                                                                                      \
+    do                                                                                                                 \
+    {                                                                                                                  \
+        if (!(cond))                                                                                                   \
+        {                                                                                                              \
+            printf("FAIL: %s\n", format);                                                                              \
+            ++g_w2a_failures;                                                                                          \
+        }                                                                                                              \
+    } while (0)
+#include "crt_string_precision_cases.h"
+
+extern int dp_ucrt_format(char* out, int cap, const char* fmt, ...);
+extern int dp_ucrt_wformat(unsigned short* out, int cap, const unsigned short* fmt, ...);
+
 #include <stdlib.h>
 
 extern void* dp_ucrt_fopen(const char* path, const char* mode);
@@ -380,6 +394,12 @@ static void test_console_write_is_chunked(void)
     W2A_EXPECT(g_int80_write_bytes == 10001);
 }
 
+static void test_string_precision(void)
+{
+    crtp_narrow_cases(dp_ucrt_format, CRTP_STAR | CRTP_NUL_TEXT);
+    crtp_wide_cases(dp_ucrt_wformat, CRTP_STAR | CRTP_NUL_TEXT);
+}
+
 int main(void)
 {
     test_ucrt_in_place_truncate_and_relative_paths();
@@ -388,5 +408,6 @@ int main(void)
     test_crt_exit_ends_the_process();
     test_crt_invalid_parameter_ends_the_process();
     test_console_write_is_chunked();
+    test_string_precision();
     return w2a_finish("dp_win32_ucrtbase");
 }

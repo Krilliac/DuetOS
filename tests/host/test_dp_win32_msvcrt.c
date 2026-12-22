@@ -10,6 +10,20 @@
 
 #include "w2a_c_check.h"
 
+#define CRTP_EXPECT(cond, format)                                                                                      \
+    do                                                                                                                 \
+    {                                                                                                                  \
+        if (!(cond))                                                                                                   \
+        {                                                                                                              \
+            printf("FAIL: %s\n", format);                                                                              \
+            ++g_w2a_failures;                                                                                          \
+        }                                                                                                              \
+    } while (0)
+#include "crt_string_precision_cases.h"
+
+extern int dp_msvcrt_format(char* out, int cap, const char* fmt, ...);
+extern int dp_msvcrt_wformat(unsigned short* out, int cap, const unsigned short* fmt, ...);
+
 #include <stdlib.h>
 
 extern void* dp_msvcrt_fopen(const char* path, const char* mode);
@@ -402,6 +416,20 @@ static void test_console_write_is_chunked(void)
     W2A_EXPECT(g_int80_write_bytes == 10000);
 }
 
+static void test_string_precision(void)
+{
+    crtp_narrow_cases(dp_msvcrt_format, CRTP_STAR | CRTP_NUL_TEXT);
+    crtp_wide_cases(dp_msvcrt_wformat, CRTP_STAR | CRTP_NUL_TEXT);
+
+    /* The precision counts UTF-16 units; a pair is never read beyond it. */
+    static const unsigned short fmt[] = {'%', '.', '*', 's', 0};
+    static const unsigned short face[] = {0xD83D, 0xDE00, 0xD83D, 0xDE00, 0};
+    unsigned short out[16];
+    W2A_EXPECT(dp_msvcrt_wformat(out, 16, fmt, 4, face) == 4 && memcmp(out, face, sizeof(face)) == 0);
+    W2A_EXPECT(dp_msvcrt_wformat(out, 16, fmt, 2, face) == 2 && memcmp(out, face, 4) == 0 && out[2] == 0);
+    W2A_EXPECT(dp_msvcrt_wformat(out, 16, fmt, 1, face) == 1 && out[0] == 0xFFFD && out[1] == 0);
+}
+
 int main(void)
 {
     setvbuf(stdout, (char*)0, _IONBF, 0);
@@ -413,5 +441,6 @@ int main(void)
     test_wfopen_uses_the_name_of_wopen();
     test_open_flags();
     test_console_write_is_chunked();
+    test_string_precision();
     return w2a_finish("dp_win32_msvcrt");
 }

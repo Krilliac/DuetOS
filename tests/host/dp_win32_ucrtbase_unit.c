@@ -131,3 +131,21 @@ unsigned long long dp_ucrt_fwrite_stdout(const void* p, unsigned long long n)
 {
     return fwrite(p, 1, n, (FILE*)__acrt_iob_func(1));
 }
+
+int dp_ucrt_format(char* out, int cap, const char* fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    const int n = vfmt(out, (size_t)cap, fmt, ap);
+    va_end(ap);
+    return n;
+}
+
+int dp_ucrt_wformat(unsigned short* out, int cap, const unsigned short* fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    const int n = vswprintf_s(out, (size_t)cap, fmt, ap);
+    va_end(ap);
+    return n;
+}

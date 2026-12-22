@@ -4,6 +4,21 @@
 #include "dp_win32_crt32_kernel.h"
 #include "w2a_c_check.h"
 
+#define CRTP_EXPECT(cond, format)                                                                                      \
+    do                                                                                                                 \
+    {                                                                                                                  \
+        if (!(cond))                                                                                                   \
+        {                                                                                                              \
+            printf("FAIL: %s\n", format);                                                                              \
+            ++g_w2a_failures;                                                                                          \
+        }                                                                                                              \
+    } while (0)
+#include "crt_string_precision_cases.h"
+
+extern int dp_m32_format(char* out, int cap, const char* fmt, ...);
+extern int dp_m32_wformat(unsigned short* out, int cap, const unsigned short* fmt, ...);
+extern int (*dp_m32_sprintf_export)(char*, const char*, ...);
+
 #include <stdint.h>
 
 extern int dp_m32_open(const char* path, int oflag);
@@ -168,6 +183,21 @@ static void test_open_flags(void)
     W2A_EXPECT(fd >= 3 && dp_m32_close(fd) == 0);
 }
 
+static void test_string_precision(void)
+{
+    crtp_narrow_cases(dp_m32_format, CRTP_STAR | CRTP_NUL_TEXT);
+    crtp_wide_cases(dp_m32_wformat, CRTP_STAR | CRTP_NUL_TEXT);
+
+    /* sprintf into a buffer that is just large enough, next to a neighbour. */
+    char* name = (char*)malloc(8);
+    char* dst = (char*)malloc(9);
+    memcpy(name, ".textbss", 8);
+    W2A_EXPECT(dp_m32_sprintf_export(dst, "%.*s", 8, name) == 8 && strcmp(dst, ".textbss") == 0);
+    W2A_EXPECT(dp_m32_sprintf_export(dst, "%.8s", name) == 8 && strcmp(dst, ".textbss") == 0);
+    free(dst);
+    free(name);
+}
+
 int main(void)
 {
     test_paths_and_seek();
@@ -175,5 +205,6 @@ int main(void)
     test_read_does_not_wait_after_whole_chunks();
     test_open_flags();
     test_printf_width_of_arguments();
+    test_string_precision();
     return w2a_finish("dp_win32_msvcrt_32");
 }

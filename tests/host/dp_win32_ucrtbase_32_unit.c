@@ -228,3 +228,21 @@ unsigned long dp_u32_strftime(char* dst, unsigned long cap, const char* fmt, con
 {
     return (unsigned long)strftime(dst, cap, fmt, tm);
 }
+
+int dp_u32_format(char* out, int cap, const char* fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    const int n = __stdio_common_vsprintf(0, out, (size_t)cap, fmt, (void*)0, ap);
+    va_end(ap);
+    return n;
+}
+
+int dp_u32_wformat(unsigned short* out, int cap, const unsigned short* fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    const int n = __stdio_common_vswprintf(0, out, (size_t)cap, fmt, (void*)0, ap);
+    va_end(ap);
+    return n;
+}

@@ -209,3 +209,15 @@ int dp_m32_sprintf(char* buf, const char* fmt, ...)
     va_end(ap);
     return n;
 }
+
+int dp_m32_format(char* out, int cap, const char* fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    const int n = _vsnprintf(out, (size_t)cap, fmt, ap);
+    va_end(ap);
+    return n;
+}
+
+/* The shipping sprintf, which has no idea of the buffer's size. */
+int (*dp_m32_sprintf_export)(char*, const char*, ...) = sprintf;

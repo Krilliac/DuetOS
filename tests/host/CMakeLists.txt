@@ -11302,7 +11302,8 @@ if(NOT MSVC)
     target_compile_options(test_dp_win32_ucrtbase_32 PRIVATE ${_dp_win32_c_flags})
     add_test(NAME dp_win32_ucrtbase_32 COMMAND test_dp_win32_ucrtbase_32)
 
-    add_executable(test_dp_win32_msvcrt_32 test_dp_win32_msvcrt_32.c dp_win32_msvcrt_32_unit.c)
+    add_executable(test_dp_win32_msvcrt_32 test_dp_win32_msvcrt_32.c dp_win32_msvcrt_32_unit.c
+                   dp_win32_msvcrt_32_wide_unit.c)
     target_compile_options(test_dp_win32_msvcrt_32 PRIVATE ${_dp_win32_c_flags})
     add_test(NAME dp_win32_msvcrt_32 COMMAND test_dp_win32_msvcrt_32)
 
