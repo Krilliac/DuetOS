@@ -8,6 +8,7 @@
  */
 
 #include "host_test_helper.h"
+#include "net/stream_poll.h"
 #include "util/types.h"
 
 #include <cstdlib>
@@ -240,7 +241,7 @@ bool ShellStopRequested()
         g_exit = 130;
     return g_stop;
 }
-[[maybe_unused]] void ShellSetExit(i32 code) // the fix is its first caller here
+void ShellSetExit(i32 code)
 {
     g_exit = code;
 }
