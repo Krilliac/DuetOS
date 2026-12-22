@@ -365,6 +365,7 @@ jobs:
           python3 tools/test/test-publish-rolling-gate-contract.py
           python3 tools/test/test-diff-boot-gate-contract.py
           python3 tools/test/test-diff-boot-smoke-rc.py
+          python3 tools/test/test-bochs-run-contract.py
           python3 tools/test/test-env-powerbtn-smoke-interleave.py
           python3 tools/test/test-check-ubsan-reports.py
           python3 tools/test/test-check-wiki-links.py

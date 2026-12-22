@@ -70,6 +70,7 @@ profile="$1"; dir="$2"
   echo "[smoke] bringup-complete"
   [[ -n "${STUB_EXTRA_D:-}" ]] && echo "${STUB_EXTRA_D}"
 } > "${dir}/bochs-${profile}.log"
+echo "limit=${DUETOS_TIMEOUT:-none}" > "${STUB_LIMIT_FILE:-/dev/null}"
 exit "${STUB_RC_D:-0}"
 """
 
@@ -166,6 +167,13 @@ def main() -> int:
         if rc != want:
             bad += 1
             print(out[-1500:])
+    # The advisory row cannot pass yet, so it must not use up the job's time: its limit is its own, not the matrix's.
+    with tempfile.TemporaryDirectory() as tmp:
+        limit = Path(tmp) / "limit"
+        run({"STUB_LIMIT_FILE": str(limit), "DUETOS_TIMEOUT": "480"})
+        got = limit.read_text(encoding="utf-8").strip()
+    print(f"{'ok' if got == 'limit=90' else 'FAIL'}: bochs row has its own time limit: {got}")
+    bad += got != "limit=90"
     if bad:
         return 1
     print(f"diff-boot rc contract: {len(CASES)} cases ok")

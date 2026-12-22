@@ -2,8 +2,9 @@
 """Behavioural test of tools/qemu/bochs-run.sh with a stub Bochs (no emulator needed). Pins:
   - the generated config sends sound to Bochs's dummy driver: a host without a sound card (every CI runner) aborts
     Bochs ("buffer overflow detected") before the guest runs otherwise;
+  - Bochs gets a terminal type its text display knows, whatever the caller's TERM is;
   - a Bochs that dies at once ends the script with its status, and leaves no process behind;
-  - once the sentinel is in the serial log Bochs is stopped, also when it ignores SIGTERM.
+  - once the sentinel or a kernel panic is in the serial log Bochs is stopped, also when it ignores SIGTERM.
 """
 
 from __future__ import annotations
@@ -21,10 +22,11 @@ SCRIPT = ROOT / "tools/qemu/bochs-run.sh"
 
 BOCHS = r"""#!/usr/bin/env bash
 while [[ $# -gt 0 ]]; do [[ "$1" == -f ]] && rc="$2"; shift; done
+[[ "${TERM}" == xterm ]] || exit 99  # ncurses exits on "unknown" and on no TERM
 if [[ "${STUB_MODE}" == abort ]]; then exit 134; fi
 trap '' TERM
 serial="$(sed -n 's/^com1:.*dev=//p' "${rc}")"
-echo '[smoke] profile=bringup complete' >> "${serial}"
+if [[ "${STUB_MODE}" == panic ]]; then echo '[panic] CPU halted'; else echo '[smoke] profile=bringup complete'; fi >> "${serial}"
 for _ in $(seq 400); do sleep 0.1; done
 """
 GRUB = '#!/usr/bin/env bash\nwhile [[ $# -gt 0 ]]; do [[ "$1" == -o ]] && : > "$2"; shift; done\n'
@@ -48,6 +50,7 @@ class BochsRun(unittest.TestCase):
             env = os.environ | {
                 "PATH": f"{tools}:{os.environ['PATH']}",
                 "STUB_MODE": mode,
+                "TERM": "unknown",  # as over ssh or in a CI job
                 "DUETOS_BUILD_DIR": str(build),
                 "DUETOS_SMOKE_PROFILE": "bringup",
                 "DUETOS_TIMEOUT": "30",
@@ -72,6 +75,11 @@ class BochsRun(unittest.TestCase):
 
     def test_the_sentinel_stops_a_bochs_that_ignores_sigterm(self) -> None:
         _, took, _, left = self.run_script("ignore-term")
+        self.assertLess(took, 20)
+        self.assertEqual(left, [])
+
+    def test_a_kernel_panic_ends_the_run(self) -> None:
+        _, took, _, left = self.run_script("panic")
         self.assertLess(took, 20)
         self.assertEqual(left, [])
 
