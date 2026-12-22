@@ -776,7 +776,9 @@ elevation prompt fires a structured event into the security event ring
 `secevents kind=AuthLoginFailure` shows one kind. It copies a few events at a
 time under the ring lock and prints them without it, so a slow serial port
 does not hold up a CPU that publishes an event; events overwritten meanwhile
-are reported as `overwritten while printing`.
+are reported as `overwritten while printing`. With `kind=` that number is an
+upper limit: it counts lost events of every kind, because the kind of an
+overwritten event is not known any more.
 
 ## Idle Lock
 

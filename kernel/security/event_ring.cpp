@@ -396,9 +396,11 @@ void EventRingDumpRecent(u64 n, EventKind kind, EventLineSink sink, void* cookie
     if (lost != 0)
     {
         line.len = 0;
+        // The kind of an overwritten event is gone with it.
         line.Str("[secevents] overwritten while printing: ");
+        line.Str(kind == EventKind::Count ? "" : "up to ");
         line.Hex(lost);
-        line.Str("\n");
+        line.Str(kind == EventKind::Count ? "\n" : " (of any kind)\n");
         sink(line.text, cookie);
     }
 }
