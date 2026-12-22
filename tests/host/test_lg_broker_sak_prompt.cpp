@@ -22,8 +22,11 @@
 #include "drivers/video/cursor.h"
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/theme.h"
+#include "security/broker.h"
+#include "security/login.h"
 #include "security/secure_attention.h"
 #include "security/secure_attention_policy.h"
+#include "sync/spinlock.h"
 
 #include <deque>
 #include <initializer_list>
@@ -60,6 +63,12 @@ std::vector<std::string> g_drawn;
 std::string g_console;
 std::string g_serial;
 SecureScreenPainter g_painter{};
+// The sign-in gate: up, or coming up while the prompt waits for the read with
+// this many reads before it. Keys the prompt handed back to the reader.
+bool g_gate_up = false;
+int g_gate_after_reads = -1;
+std::vector<KeyEvent> g_handed_back;
+int g_prompts_run = 0;
 // Sampled each time the prompt asks for the next key.
 std::vector<bool> g_secure_at_read;
 std::vector<std::string> g_mask_at_read; // what a compose would have painted in the field
@@ -94,6 +103,10 @@ void ResetDoubles()
     g_painter = SecureScreenPainter{};
     g_secure_at_read.clear();
     g_mask_at_read.clear();
+    g_gate_up = false;
+    g_gate_after_reads = -1;
+    g_handed_back.clear();
+    g_prompts_run = 0;
 }
 
 } // namespace
@@ -129,6 +142,8 @@ KeyEvent Ps2KeyboardReadEvent()
         }
     }
     g_mask_at_read.push_back(field);
+    if (g_gate_after_reads >= 0 && g_gate_after_reads-- == 0)
+        g_gate_up = true;
 
     if (g_keys.empty())
     {
@@ -139,7 +154,40 @@ KeyEvent Ps2KeyboardReadEvent()
     g_keys.pop_front();
     return ev;
 }
+void KeyboardInjectEvent(const KeyEvent& ev)
+{
+    g_handed_back.push_back(ev);
+}
 } // namespace duetos::drivers::input
+
+namespace duetos::core
+{
+bool LoginIsActive()
+{
+    return g_gate_up;
+}
+} // namespace duetos::core
+
+namespace duetos::sync
+{
+IrqFlags SpinLockAcquire(SpinLock&)
+{
+    return {};
+}
+void SpinLockRelease(SpinLock&, IrqFlags) {}
+} // namespace duetos::sync
+
+namespace duetos::sched
+{
+struct PromptWaiters
+{
+    int woken = 0;
+};
+void WaitQueueWakeOne(PromptWaiters* q)
+{
+    ++q->woken;
+}
+} // namespace duetos::sched
 
 namespace duetos::drivers::video
 {
@@ -245,7 +293,18 @@ bool g_prompt_saw_remote = false;
 #include "lg_bsp_paint_gui_prompt_thunk.inc"
 #include "lg_bsp_default_prompt_gui.inc"
 #include "lg_bsp_default_prompt_cli.inc"
+#include "lg_bsp_deferred.inc"
+#include "lg_bsp_zero_buf.inc"
+#include "lg_bsp_str_copy.inc"
+duetos::sched::PromptWaiters g_deferred_waiters{};
+bool RunPrompt(const char*, const char*, char* out_pw, u32 cap)
+{
+    ++g_prompts_run;
+    StrCopyBounded(out_pw, "pw", cap);
+    return true;
+}
 } // namespace
+#include "lg_bsp_pump.inc"
 } // namespace duetos::security
 
 namespace
@@ -539,10 +598,70 @@ void TestCliPromptSakRestarts()
     EXPECT_TRUE(g_painter.paint == nullptr); // no screen takeover in TTY mode
 }
 
+// sv4-2: the gate comes up (idle lock, a logout on another line) while the
+// prompt reads the keyboard. What is typed from then on is for the gate, which
+// is what the user sees: the prompt ends as cancelled and hands the key back.
+void TestAGateEndsThePrompt()
+{
+    for (const bool cli : {false, true})
+    {
+        ResetDoubles();
+        Type("ab");
+        Type("S"); // the gate is up before this one
+        g_keys.push_back(Press(kKeyEnter));
+        g_gate_after_reads = 2;
+        char pw[64] = {};
+        EXPECT_FALSE(cli ? DefaultPromptCli("FILE WRITE", nullptr, pw, sizeof(pw))
+                         : DefaultPromptGui("FILE WRITE", nullptr, pw, sizeof(pw)));
+        EXPECT_TRUE(AllZero(pw, sizeof(pw)));
+        EXPECT_EQ(g_keys.size(), std::size_t{1}); // the Enter is not read here
+        EXPECT_TRUE(g_handed_back.size() == 1 && g_handed_back[0].code == 'S' &&
+                    g_handed_back[0].source == kKeySourceLocal);
+        EXPECT_EQ(g_lock_depth, 0);
+    }
+    // On the secure screen, which it leaves.
+    ResetDoubles();
+    g_keys.push_back(Press(kKeySecureAttention));
+    Type("S");
+    g_gate_after_reads = 1;
+    char pw[64] = {};
+    EXPECT_FALSE(DefaultPromptGui("FILE WRITE", nullptr, pw, sizeof(pw)));
+    EXPECT_TRUE(g_painter.paint == nullptr && g_handed_back.size() == 1);
+    // Ctrl+Alt+Del is not a key for the gate, and other input does not count.
+    ResetDoubles();
+    g_gate_up = true;
+    g_keys.push_back(Press('r', kKeySourceRemote));
+    g_keys.push_back(Press(kKeySecureAttention));
+    EXPECT_FALSE(DefaultPromptGui("FILE WRITE", nullptr, pw, sizeof(pw)));
+    EXPECT_TRUE(g_handed_back.empty() && g_keys.empty());
+}
+
+// A program asks while the screen is locked: no prompt starts, and the program
+// is told that nobody answered.
+void TestNoPromptUnderAGate()
+{
+    using namespace duetos::security;
+    for (const bool gate : {true, false})
+    {
+        ResetDoubles();
+        g_deferred = {};
+        g_deferred.busy = true;
+        g_deferred_waiters.woken = 0;
+        g_gate_up = gate;
+        EXPECT_TRUE(BrokerKbdReaderPumpDeferred());
+        EXPECT_EQ(g_prompts_run, gate ? 0 : 1);
+        EXPECT_TRUE(g_deferred.completed && g_deferred_waiters.woken == 1);
+        EXPECT_EQ(g_deferred.result_ok, !gate);
+        EXPECT_EQ(g_deferred.password[0] == '\0', gate);
+    }
+}
+
 } // namespace
 
 int main()
 {
+    TestAGateEndsThePrompt();
+    TestNoPromptUnderAGate();
     TestGuiPromptWithoutSak();
     TestGuiPromptSakPromotesAndRestarts();
     TestGuiPromptSakThenCancel();

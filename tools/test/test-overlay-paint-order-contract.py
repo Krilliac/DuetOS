@@ -134,6 +134,16 @@ def main() -> int:
                 "a call that paints nothing goes into NOT_PAINT here"
             )
 
+    # The text caret is a bar whose place and size a program chooses: over an
+    # overlay it could black out the words of a question or a button's label.
+    # It belongs to the window layer, so it is painted before every overlay.
+    caret = compose.find("g_caret.visible")
+    overlays = [m.start() for p in painters[1:] for m in re.finditer(r"\b" + p + r"\(", compose[start:])]
+    if caret < start or not overlays:
+        fails.append("widget.cpp: DesktopCompose paints no caret after the windows (check ran on nothing)")
+    elif caret - start > min(overlays):
+        fails.append("DesktopCompose paints the text caret over an overlay: a program controls where it is")
+
     # Whole-screen surfaces are painted before the windows, instead of them.
     names = [n for n, _ in surfaces]
     first_screen = names.index("Tty") if "Tty" in names else len(names)

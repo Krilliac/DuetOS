@@ -9674,6 +9674,11 @@ host_kernel_function(lg_broker_sak_prompt security/broker.cpp "void PaintGuiProm
 host_kernel_function(lg_broker_sak_prompt security/broker.cpp "void PaintGuiPromptThunk" lg_bsp_paint_gui_prompt_thunk)
 host_kernel_function(lg_broker_sak_prompt security/broker.cpp "bool DefaultPromptGui" lg_bsp_default_prompt_gui)
 host_kernel_function(lg_broker_sak_prompt security/broker.cpp "bool DefaultPromptCli" lg_bsp_default_prompt_cli)
+# sv4-2: no prompt under the sign-in gate, and a gate that comes up ends one.
+fuvm_extract_span(lg_broker_sak_prompt security/broker.cpp "constexpr u32 kDeferredReasonMax" "DeferredSlot g_deferred{};" lg_bsp_deferred)
+host_kernel_function(lg_broker_sak_prompt security/broker.cpp "void ZeroBuf" lg_bsp_zero_buf)
+host_kernel_function(lg_broker_sak_prompt security/broker.cpp "void StrCopyBounded" lg_bsp_str_copy)
+host_kernel_function(lg_broker_sak_prompt security/broker.cpp "bool BrokerKbdReaderPumpDeferred" lg_bsp_pump)
 
 # LG-input-keyboard (RBAC v1 Secure Attention Key, review fix): the on-screen
 # keyboard is pointer-driven (the mouse queue has no provenance), so its
@@ -12191,6 +12196,20 @@ fuvm_extract_span(overlay_input_order core/boot_tasks.cpp
     "\n        if (meta && !alt && !ctrl && (ev.code == '`' || ev.code == '~'))"
     "quake-shell toggle\\n\");\n            continue;\n        }"
     oio_quake_hotkey)
+# Both edges of a key (sv4-1): the reader's release branch and the messages for the active window's program.
+fuvm_extract_span(overlay_input_order core/boot_tasks.cpp
+    "        if (ev.is_release && ev.code != kKeyNone)\n        {\n            last_release_code = ev.code;"
+    "        // Software auto-repeat suppression" oio_key_release)
+fuvm_extract_span(overlay_input_order core/boot_tasks.cpp
+    "        // PE-routed keystrokes. When the active window belongs"
+    "        // App-routed keystrokes. When the active window is an" oio_key_to_window)
+host_kernel_function_optional(overlay_input_order core/boot_tasks.cpp "void PostKeyUpLocked" oio_key_up)
+host_kernel_function_optional(overlay_input_order core/boot_tasks.cpp "void LetGoWindowKeysLocked" oio_keys_let_go)
+# The top strip's drop-down is open only while it is on the screen (rv4-1): the strip's own predicate and press.
+host_kernel_function(overlay_input_order drivers/video/top_strip.cpp "TopStripLayout CurrentTopLayout" oio_strip_layout)
+host_kernel_function(overlay_input_order drivers/video/top_strip.cpp "bool TopStripIsMenuOpen" oio_strip_is_open)
+host_kernel_function(overlay_input_order drivers/video/top_strip.cpp "void TopStripCloseMenu" oio_strip_close)
+host_kernel_function(overlay_input_order drivers/video/top_strip.cpp "bool TopStripHandleClick" oio_strip_click)
 host_kernel_function_optional(overlay_input_order core/boot_tasks.cpp "bool CloseFlyoutsExceptLocked" oio_close_flyouts)
 host_kernel_function(overlay_input_order core/boot_tasks.cpp "void CloseOverlaysForQuickLauncher" oio_close_overlays)
 host_kernel_function_optional(overlay_input_order core/boot_tasks.cpp "void QuakeShellToggleExclusive" oio_quake_toggle_exclusive)

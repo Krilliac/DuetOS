@@ -12,8 +12,9 @@
 // Compiled verbatim from kernel/core/boot_tasks.cpp:
 //   the mouse reader's state and its whole loop body, from the packet's
 //   buttons to the actions it runs after the lock is dropped,
-//   the keyboard reader from the drag-and-drop branch to the app chords,
-//   the Win+` hotkey and the on-screen keyboard chord,
+//   the keyboard reader's release branch, the part from the drag-and-drop
+//   branch to the app chords, the Win+` hotkey, the on-screen keyboard chord
+//   and the messages for the program whose window is active,
 //   CloseOverlaysForQuickLauncher, StartMenuToggleLocked and
 //   QuakeShellToggleExclusive
 // over stand-in surfaces (a rectangle each) that record what reached them,
@@ -93,6 +94,7 @@
 #include "security/secure_attention.h"
 #include "shell/shell.h"
 #include "subsystems/audio/audio_backend.h"
+#include "subsystems/win32/keycode_vk.h"
 #include "util/types.h"
 
 #include <cstring>
@@ -102,6 +104,10 @@
 #include "drivers/video/overlay_order.h"
 #if __has_include("drivers/video/overlay_surfaces.h")
 #define OIO_HAS_SURFACE_LIST 1
+#endif
+#if __has_include("drivers/video/window_held_keys.h")
+#include "drivers/video/window_held_keys.h"
+#define OIO_HAS_HELD_KEYS 1
 #endif
 
 namespace
@@ -139,7 +145,10 @@ constexpr Rect kTaskbar{0, 724, 1024, 44};
 constexpr Rect kPopupPanel{780, 500, 240, 200};
 constexpr Rect kCalPanel{760, 300, 260, 260};
 constexpr Rect kNetPanel{700, 100, 320, 300};
+constexpr Rect kRenew{900, 370, 80, 20};
 constexpr Rect kVolPanel{660, 560, 200, 150};
+constexpr Rect kMute{670, 670, 60, 24};
+constexpr Rect kSlider{670, 600, 180, 20};
 constexpr Rect kTrayPanel{640, 600, 160, 110};
 // The dock's cells: tray chevron, network, volume, clock.
 constexpr Rect kChevronCell{700, 730, 24, 32};
@@ -197,7 +206,13 @@ struct Fake
     bool net_preview = false;
     bool vol_open = false;
     bool tray_open = false;
-    bool strip_menu_open = false;
+    duetos::i32 strip_menu = -1; // top_strip.cpp: g_open_menu_idx
+    bool strip_on = true;        // whether the shell style has a top strip
+    u32 renews = 0;
+    bool muted = false;
+    bool vol_dragging = false;
+    u32 vol_drag_moves = 0;
+    u32 vol_wheels = 0;
 
     // The table test's surfaces, all at one point of the screen.
     bool table = false;
@@ -238,6 +253,20 @@ struct Fake
     u32 pe_right_ups = 0; // WM_RBUTTONUP, and with it WM_CONTEXTMENU
     u32 pe_wheels = 0;
     u32 pe_closes = 0;
+
+    // Key messages a program was posted, the key presses that went on to a
+    // native app or the kernel shell, and the shell's Ctrl+C.
+    struct KeyMsg
+    {
+        u32 window;
+        u32 message;
+        duetos::u64 code;
+    };
+    std::vector<KeyMsg> key_msgs;
+    u32 keys_past = 0;
+    u32 interrupts = 0;
+    u32 active = 1;     // WindowActive
+    u32 gone = ~u32{0}; // a window that has closed
 
     std::string toast;
     u32 toast_ttl = 0;
@@ -740,7 +769,7 @@ bool VolumeFlyoutContains(u32 x, u32 y)
 }
 bool VolumeFlyoutIsDragging()
 {
-    return false;
+    return g.vol_dragging;
 }
 bool TrayFlyoutContains(u32 x, u32 y)
 {
@@ -879,14 +908,38 @@ ControlCenterAction ControlCenterTakePendingAction()
     g.cc_pending = false;
     return act;
 }
-bool TopStripIsMenuOpen()
+// top_strip.cpp, over a shell style that has a strip or not.
+bool FramebufferAvailable()
 {
-    return g.strip_menu_open;
+    return true;
 }
-void TopStripCloseMenu()
+bool ShellTopStripEffective() noexcept
 {
-    g.strip_menu_open = false;
+    return g.strip_on;
 }
+void ShellStyleToggleTilingMode() noexcept {}
+u32 TopStripGlobalMenuItemCount(u32)
+{
+    return 4;
+}
+namespace
+{
+#define g_open_menu_idx g.strip_menu
+TopStripAction g_pending_action{};
+u32 g_active_workspace = 0;
+bool g_tiling_bsp_override = false;
+bool g_has_tiling_override = false;
+#include "oio_strip_layout.inc"
+} // namespace
+#include "oio_strip_is_open.inc"
+#include "oio_strip_close.inc"
+namespace
+{
+#define TopStripHandleClick StripHandleClick
+#include "oio_strip_click.inc"
+#undef TopStripHandleClick
+#undef g_open_menu_idx
+} // namespace
 void DesktopSnapGridHide()
 {
     g.snap_open = false;
@@ -1152,7 +1205,7 @@ bool MenuTrackHoverAt(u32, u32) { return {}; }
 bool ModalInputIsActive() { return {}; }
 void ModalInputOnMotion(u32, u32) {}
 void ModalInputOnPress(u32, u32) {}
-bool NetPanelDoRenew() { return {}; }
+bool NetPanelDoRenew() { ++g.renews; return true; }
 u32 NetPanelHeight() { return {}; }
 u32 ScrollbarDragTo(u32, u32, u32, u32, ScrollbarState) { return {}; }
 u32 ScrollbarThumbH(u32, ScrollbarState) { return {}; }
@@ -1168,12 +1221,12 @@ void TaskbarShowDesktopBounds(u32*, u32*, u32*, u32*) {}
 bool TopStripHandleHover(u32, u32) { return {}; }
 TopStripAction TopStripTakePendingAction() { return {}; }
 void TrayFlyoutSetHover(bool) {}
-void VolumeFlyoutBeginDrag(u32) {}
-void VolumeFlyoutEndDrag() {}
+void VolumeFlyoutBeginDrag(u32) { g.vol_dragging = true; }
+void VolumeFlyoutEndDrag() { g.vol_dragging = false; }
 u32 VolumeFlyoutHeight() { return {}; }
-bool VolumeFlyoutOnWheel(i32) { return {}; }
-bool VolumeFlyoutSliderContains(u32, u32) { return {}; }
-void VolumeFlyoutUpdateDrag(u32) {}
+bool VolumeFlyoutOnWheel(i32) { ++g.vol_wheels; return true; }
+bool VolumeFlyoutSliderContains(u32 x, u32 y) { return g.vol_open && kSlider.Contains(x, y); }
+void VolumeFlyoutUpdateDrag(u32) { ++g.vol_drag_moves; }
 u32 VolumeFlyoutWidth() { return {}; }
 void DesktopSnapGridShowForWindow(WindowHandle, u32, u32, u32, u32) {}
 void DesktopSnapGridUpdateHover(u32, u32) {}
@@ -1206,7 +1259,6 @@ bool WindowPointInMinBox(WindowHandle, u32, u32) { return {}; }
 WindowResizeEdge WindowPointInResizeEdge(WindowHandle, u32, u32) { return {}; }
 bool WindowPointInTitle(WindowHandle, u32, u32) { return {}; }
 void WindowResizeFromEdge(WindowHandle, WindowResizeEdge, u32, u32, u32, u32, i32, i32) {}
-WindowHandle WindowResolvePublicHandle(u64) { return {}; }
 void WindowRestore(WindowHandle) {}
 void WindowSetVisible(WindowHandle, bool) {}
 bool WindowShowDesktopToggle() { return {}; }
@@ -1220,9 +1272,9 @@ void WindowSnapTopRight(WindowHandle) {}
 namespace duetos::subsystems::audio
 {
 duetos::u8 AudioGetMasterVolume() { return {}; }
-bool AudioIsMuted() { return {}; }
+bool AudioIsMuted() { return g.muted; }
 void AudioSetMasterVolume(duetos::u8) {}
-void AudioSetMuted(bool) {}
+void AudioSetMuted(bool muted) { g.muted = muted; }
 } // namespace duetos::subsystems::audio
 namespace duetos::apps::notes
 {
@@ -1261,6 +1313,14 @@ u64 TimerTicks()
 }
 } // namespace duetos::arch
 
+namespace duetos::time
+{
+u64 MonotonicNs()
+{
+    return 1000;
+}
+} // namespace duetos::time
+
 namespace duetos::i18n
 {
 bool UiImeOverlayContains(u32 x, u32 y)
@@ -1292,7 +1352,10 @@ bool GuardPromptActive()
 namespace duetos::core
 {
 void DispatchMenuAction(u32, u32, u32) {}
-void ShellInterruptLine() {}
+void ShellInterruptLine()
+{
+    ++g.interrupts;
+}
 bool LoginIsActive()
 {
     return g_login.active;
@@ -1364,7 +1427,7 @@ WindowHandle WindowTopmostAt(u32, u32)
 }
 WindowHandle WindowActive()
 {
-    return 1;
+    return g.active;
 }
 WindowHandle WindowGetCapture()
 {
@@ -1374,12 +1437,20 @@ u32 WindowPublicHandle(WindowHandle h)
 {
     return h + 100u;
 }
+WindowHandle WindowResolvePublicHandle(u64 hwnd)
+{
+    return (hwnd < 100u || hwnd - 100u == g.gone) ? kWindowInvalid : static_cast<WindowHandle>(hwnd - 100u);
+}
 u64 WindowOwnerPid(WindowHandle)
 {
     return g.pe_window ? 7u : 0u;
 }
-bool WindowPostMessage(WindowHandle, u32 message, u64, u64)
+bool WindowPostMessage(WindowHandle window, u32 message, u64 wparam, u64)
 {
+    if (message >= 0x0100u && message <= 0x0106u)
+    {
+        g.key_msgs.push_back({window, message, wparam});
+    }
     g.pe_moves += (message == 0x0200u) ? 1u : 0u;
     g.pe_downs += (message == 0x0201u || message == 0x0203u) ? 1u : 0u;
     g.pe_ups += (message == 0x0202u) ? 1u : 0u;
@@ -1491,11 +1562,10 @@ bool TopStripContains(u32 x, u32 y)
 {
     return Covers(g.strip_here, Rect{}, x, y);
 }
-bool TopStripHandleClick(u32, u32)
+bool TopStripHandleClick(u32 x, u32 y)
 {
     ++g.strip_presses;
-    g.strip_menu_open = false;
-    return true;
+    return StripHandleClick(x, y);
 }
 
 // ---- the flyouts' openers ---
@@ -1511,16 +1581,16 @@ void NetPanelOpen(u32, u32, NetPanelMode mode)
 bool NetPanelRenewButtonContains(u32 x, u32 y)
 {
     g.net_presses += NetPanelContains(x, y) ? 1u : 0u;
-    return false;
+    return g.net_open && kRenew.Contains(x, y);
 }
 void VolumeFlyoutOpen(u32, u32)
 {
     g.vol_open = true;
 }
-bool VolumeFlyoutMuteContains(u32, u32)
+bool VolumeFlyoutMuteContains(u32 x, u32 y)
 {
     ++g.vol_presses;
-    return false;
+    return g.vol_open && kMute.Contains(x, y);
 }
 void TrayFlyoutOpen(u32, u32)
 {
@@ -1734,6 +1804,63 @@ bool Key(u16 code, bool meta = false, bool ctrl_alt = false)
 {
     return KeyWith(code, static_cast<u8>((meta ? kMeta : 0) | (ctrl_alt ? (kCtrl | kAlt) : 0)));
 }
+
+// The keyboard reader's own state.
+u16 last_release_code = 0;
+duetos::u64 last_release_ns = 0;
+#ifdef OIO_HAS_HELD_KEYS
+video::WindowHeldKeys window_keys{};
+#endif
+#include "oio_key_up.inc"
+#include "oio_keys_let_go.inc"
+
+// One edge of a key through the keyboard reader: from its first look at a
+// release to the message for the program whose window is active.
+void KeyEdge(u16 code, u8 mods, bool release)
+{
+    KeyEvent ev{};
+    ev.code = code;
+    ev.is_release = release;
+    const bool meta = (mods & kMeta) != 0;
+    const bool ctrl = (mods & kCtrl) != 0;
+    const bool alt = (mods & kAlt) != 0;
+    const bool shift = false;
+    ev.modifiers = static_cast<u8>((meta ? kKeyModMeta : 0) | (ctrl ? kKeyModCtrl : 0) | (alt ? kKeyModAlt : 0));
+    const u16 vk = duetos::subsystems::win32::KeyCodeToVk(code);
+    const bool auth_screen_active = LoginIsActive() || duetos::security::SecureAttentionScreenActive();
+    // clang-format off
+    for (int once = 0; once < 1; ++once)
+    {
+#include "oio_key_release.inc"
+        if (LoginIsActive())
+        {
+            break; // the gate's own field gets it
+        }
+#include "oio_key_owner.inc"
+#include "oio_key_chain.inc"
+#include "oio_quake_hotkey.inc"
+#include "oio_osk_chord.inc"
+#include "oio_key_to_window.inc"
+        ++g.keys_past;
+    }
+    // clang-format on
+}
+void Tap(u16 code, u8 mods = kPlain)
+{
+    KeyEdge(code, mods, false);
+    KeyEdge(code, mods, true);
+}
+u32 KeyMsgs(u32 message)
+{
+    u32 n = 0;
+    for (const auto& m : g.key_msgs)
+    {
+        n += (m.message == message) ? 1u : 0u;
+    }
+    return n;
+}
+constexpr u32 kDown = 0x0100u, kUp = 0x0101u, kChar = 0x0102u;
+
 void OskTypes(u16 code)
 {
     (void)Key(code);
@@ -1746,6 +1873,9 @@ void Reset()
     g_last_x = 0;
     g_last_y = 0;
     g_osk_sink = &OskTypes;
+#ifdef OIO_HAS_HELD_KEYS
+    window_keys = {};
+#endif
     line_arbiter = {};
     drag.active = false;
     resize.active = false;
@@ -2653,7 +2783,7 @@ struct Row
 {
     const char* name;
     Kind kind;
-    bool* open;      // null: the modal dialog and the sign-in gate, see SetOpen
+    bool* open;      // null: the modal dialog and the drop-down, see SetOpen
     const u32* took; // presses it was given; null: it has nothing to press
     bool keys;       // the window below gets no key while it is up
 };
@@ -2680,7 +2810,7 @@ Row Row_TaskbarPreview()
 }
 Row Row_TopStripMenu()
 {
-    return {"TopStripMenu", Kind::Menu, &g.strip_menu_open, &g.strip_presses, true};
+    return {"TopStripMenu", Kind::Menu, nullptr, &g.strip_presses, true};
 }
 Row Row_AeroStart()
 {
@@ -2833,6 +2963,11 @@ void SetOpen(const Row& row, bool open)
         }
         return;
     }
+    if (Is(row, "TopStripMenu"))
+    {
+        g.strip_menu = open ? 2 : -1;
+        return;
+    }
     if (row.open != nullptr)
     {
         *row.open = open;
@@ -2840,6 +2975,10 @@ void SetOpen(const Row& row, bool open)
 }
 bool IsOpen(const Row& row)
 {
+    if (Is(row, "TopStripMenu"))
+    {
+        return g.strip_menu >= 0;
+    }
     return Is(row, "Dialog") ? video::DialogIsActive() : (row.open != nullptr && *row.open);
 }
 // Everything the windows, apps and the desktop were given, and what the
@@ -2869,8 +3008,70 @@ u32 OthersTook(const Row& owner)
         EXPECT_TRUE(row_ok);                                                                                           \
     } while (false)
 
+// Both edges of a key. What a program is told of the keyboard is what was
+// typed into its window: nothing of a key that another surface got, and the
+// release of every key whose press it got, once.
+void TestKeysOfOneSurface(const Row& row)
+{
+    // (Text mode is not a panel with a key block, but the console is on the
+    // screen and not the window.)
+    const bool taken = row.keys || Is(row, "Tty");
+
+    TableReset();
+    SetOpen(row, true);
+    Tap('x');
+    EXPECT_ROW(KeyMsgs(kDown) == (taken ? 0u : 1u) && KeyMsgs(kChar) == KeyMsgs(kDown), row,
+               "a letter typed with it up: press");
+    EXPECT_ROW(KeyMsgs(kUp) == (taken ? 0u : 1u), row, "a letter typed with it up: release");
+    EXPECT_ROW(g.keys_past == (Is(row, "Tty") ? 1u : 0u), row, "a letter typed with it up: apps and shell");
+
+    // Pressed in the window, released after it came up.
+    TableReset();
+    KeyEdge('x', kPlain, false);
+    SetOpen(row, true);
+    KeyEdge('x', kPlain, true);
+    KeyEdge('x', kPlain, true);
+    EXPECT_ROW(KeyMsgs(kDown) == 1 && KeyMsgs(kUp) == 1, row, "a key held when it comes up is released once");
+
+    // The same with more typed into it first, the held key included.
+    TableReset();
+    KeyEdge('x', kPlain, false);
+    SetOpen(row, true);
+    Tap('s');
+    Tap('x');
+    KeyEdge('x', kPlain, true);
+    EXPECT_ROW(KeyMsgs(kDown) == (taken ? 1u : 3u) && KeyMsgs(kUp) == KeyMsgs(kDown), row,
+               "a key held when it comes up, and typing: one release per press");
+    for (const auto& m : g.key_msgs)
+    {
+        EXPECT_ROW(!taken || m.code != 'S', row, "the program is not told what was typed into it");
+    }
+
+    // Pressed in it, released after it went.
+    TableReset();
+    SetOpen(row, true);
+    KeyEdge('x', kPlain, false);
+    SetOpen(row, false);
+    KeyEdge('x', kPlain, true);
+    EXPECT_ROW(KeyMsgs(kUp) == KeyMsgs(kDown) && KeyMsgs(kDown) == (taken ? 0u : 1u), row,
+               "a key it got is not released into the window");
+
+    // A shell chord nobody has: not the program's, nor an app's or the shell's.
+    if (row.keys)
+    {
+        for (const u8 mods : {u8{kMeta}, u8{kCtrl | kAlt}})
+        {
+            TableReset();
+            SetOpen(row, true);
+            Tap('q', mods);
+            EXPECT_ROW(g.key_msgs.empty() && g.keys_past == 0, row, "a chord nobody has");
+        }
+    }
+}
+
 void TestOneSurface(const Row& row)
 {
+    TestKeysOfOneSurface(row);
     // Left press and release on it.
     TableReset();
     SetOpen(row, true);
@@ -2969,12 +3170,14 @@ void TestOneSurface(const Row& row)
     TableReset();
     SetOpen(row, true);
     EXPECT_ROW(KeyWith('x', kPlain) == row.keys, row, "a typed letter");
+    // (In text mode a letter is the console's; the chords of an app or a
+    // window nobody sees are nobody's.)
     TableReset();
     SetOpen(row, true);
-    EXPECT_ROW(KeyWith('x', kCtrl) == row.keys, row, "Ctrl+X");
+    EXPECT_ROW(KeyWith('x', kCtrl) == (row.keys || Is(row, "Tty")), row, "Ctrl+X");
     TableReset();
     SetOpen(row, true);
-    EXPECT_ROW(KeyWith(duetos::drivers::input::kKeyF4, kAlt) == row.keys, row, "Alt+F4");
+    EXPECT_ROW(KeyWith(duetos::drivers::input::kKeyF4, kAlt) == (row.keys || Is(row, "Tty")), row, "Alt+F4");
     if (row.kind == Kind::Flyout && row.keys && !Is(row, "QuakeShell")) // the console's own FeedKey has Esc
     {
         TableReset();
@@ -3215,6 +3418,145 @@ void TestAPressIsForTheWindowOnTop()
     }
 }
 
+// The release goes to the window that got the press, whatever happened since.
+void TestAKeyIsReleasedWhereItWasPressed()
+{
+    // The active window changes under a held key.
+    TableReset();
+    KeyEdge('x', kPlain, false);
+    g.active = 2;
+    KeyEdge('x', kPlain, true);
+    EXPECT_TRUE(KeyMsgs(kUp) == 1 && g.key_msgs.back().window == 1);
+    // It repeats there: the first window is told that it is up, once.
+    TableReset();
+    KeyEdge('x', kPlain, false);
+    g.active = 2;
+    KeyEdge('x', kPlain, false);
+    KeyEdge('x', kPlain, false);
+    KeyEdge('x', kPlain, true);
+    u32 ups_1 = 0, ups_2 = 0;
+    for (const auto& m : g.key_msgs)
+    {
+        ups_1 += (m.message == kUp && m.window == 1) ? 1u : 0u;
+        ups_2 += (m.message == kUp && m.window == 2) ? 1u : 0u;
+    }
+    EXPECT_TRUE(ups_1 == 1 && ups_2 == 1);
+    // It closed: nobody is told.
+    TableReset();
+    KeyEdge('x', kPlain, false);
+    g.gone = 1;
+    g.active = 2;
+    KeyEdge('x', kPlain, true);
+    EXPECT_EQ(KeyMsgs(kUp), 0u);
+    // Shift comes up first: '!' was pressed and '1' is released, one key.
+    TableReset();
+    KeyEdge('!', kPlain, false);
+    KeyEdge('1', kPlain, true);
+    EXPECT_TRUE(KeyMsgs(kDown) == 1 && KeyMsgs(kUp) == 1);
+    // The shell's chord: the program heard no press.
+    TableReset();
+    Tap('`', kMeta);
+    EXPECT_TRUE(g.quake_open && g.key_msgs.empty());
+    // More keys at once than anybody has fingers: one release for each press.
+    TableReset();
+    for (u16 c = 'a'; c <= 'z'; ++c)
+    {
+        KeyEdge(c, kPlain, false);
+    }
+    for (u16 c = 'a'; c <= 'z'; ++c)
+    {
+        KeyEdge(c, kPlain, true);
+    }
+    EXPECT_TRUE(KeyMsgs(kDown) == 26 && KeyMsgs(kUp) == 26);
+}
+
+// Text mode: Ctrl+C is the console's own, and what the chords of the windows
+// would do cannot be seen.
+void TestTextModeKeysAreTheConsoles()
+{
+    TableReset();
+    g.tty = true;
+    Tap('c', kCtrl);
+    EXPECT_TRUE(g.interrupts == 1 && g.key_msgs.empty() && g.keys_past == 0);
+    Tap('v', kCtrl);
+    Tap(' ', kAlt);
+    Tap(kKeyF3);
+    EXPECT_TRUE(g.interrupts == 1 && g.key_msgs.empty() && g.keys_past == 0);
+    Tap(kKeyEnter);
+    EXPECT_TRUE(g.key_msgs.empty() && g.keys_past == 1);
+}
+
+// The theme changes to one without a top strip while its drop-down is open:
+// nothing of it is on the screen, so nothing of it takes input.
+void TestTheDropDownGoesWithTheStrip()
+{
+    const auto strip_gone = []()
+    {
+        TableReset();
+        g.strip_menu = 2;
+        g.strip_on = false;
+    };
+    strip_gone();
+#ifdef OIO_HAS_SURFACE_LIST
+    EXPECT_TRUE(video::OverlaySurfaceAt(kBesideX, kBesideY) == video::OverlaySurface::Desktop);
+    EXPECT_TRUE(video::OverlayKeyboardOwner() == video::OverlaySurface::Desktop);
+#endif
+    Packet(kBesideX, kBesideY, 1);
+    Packet(kBesideX, kBesideY, 0);
+    EXPECT_TRUE(g.pe_downs == 1 && g.pe_ups == 1);
+    Packet(kBesideX, kBesideY, 0, 1);
+    EXPECT_EQ(g.pe_wheels, 1u);
+    Tap('x');
+    EXPECT_EQ(KeyMsgs(kDown), 1u);
+    // The Start button.
+    strip_gone();
+    g.table = false;
+    Packet(12, 730, 1);
+    EXPECT_TRUE(g.duet_open);
+}
+
+// The network panel and the volume flyout open on every theme (the Aero dock
+// has no cell for them, the Quick Launcher opens them), and answer there.
+void TestTheFlyoutsAnswerOnEveryTheme()
+{
+    for (const bool aero : {false, true})
+    {
+        const auto reset = [aero]()
+        {
+            TableReset();
+            g.table = false;
+            g.aero_theme = aero;
+        };
+        reset();
+        g.net_open = true;
+        Packet(kRenew.x + 4, kRenew.y + 4, 1);
+        Packet(kRenew.x + 4, kRenew.y + 4, 0);
+        EXPECT_TRUE(g.renews == 1 && g.net_open);
+
+        reset();
+        g.vol_open = true;
+        Packet(kMute.x + 4, kMute.y + 4, 1);
+        Packet(kMute.x + 4, kMute.y + 4, 0);
+        EXPECT_TRUE(g.muted && g.vol_open);
+        Packet(kMute.x + 4, kMute.y + 4, 0, 1);
+        EXPECT_EQ(g.vol_wheels, 1u);
+        // The slider follows the pointer off the panel and lets go there.
+        Packet(kSlider.x + 4, kSlider.y + 4, 1);
+        EXPECT_TRUE(g.vol_dragging);
+        Packet(kBesideX, kBesideY, 1);
+        EXPECT_EQ(g.vol_drag_moves, 1u);
+        Packet(kBesideX, kBesideY, 0);
+        EXPECT_FALSE(g.vol_dragging);
+        EXPECT_EQ(Below(), 0u);
+
+        // A hover preview that is up when the theme changes goes, too.
+        reset();
+        g.net_preview = true;
+        Packet(kBesideX, kBesideY, 0);
+        EXPECT_FALSE(g.net_preview);
+    }
+}
+
 // TrackPopupMenu: a program's popup never takes down, or lies under, what the
 // user has open.
 void TestAProgramPopupNeedsAFreeDesktop()
@@ -3268,5 +3610,9 @@ int main()
     TestTheCloseBoxPressEndsAtTheCloseBox();
     TestAPressIsForTheWindowOnTop();
     TestAProgramPopupNeedsAFreeDesktop();
+    TestAKeyIsReleasedWhereItWasPressed();
+    TestTextModeKeysAreTheConsoles();
+    TestTheDropDownGoesWithTheStrip();
+    TestTheFlyoutsAnswerOnEveryTheme();
     return ::duetos_host_test::finish_main("overlay_input_order");
 }
