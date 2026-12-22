@@ -12068,8 +12068,8 @@ target_compile_definitions(test_virtio_blk_selftest_scratch PRIVATE DUETOS_HOST_
 add_test(NAME vblk_scratch_marker COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-vblk-scratch-marker.py")
 
 # s-disk-safety: the real exfat.cpp against a disk that is swapped under a
-# mount.
-foreach(exfat_case exfat_stale_device)
+# mount, and against a root directory longer than the format allows.
+foreach(exfat_case exfat_stale_device exfat_dir_bound)
     add_host_test(${exfat_case})
     target_compile_definitions(test_${exfat_case} PRIVATE DUETOS_HOST_TEST=1)
     target_sources(test_${exfat_case} PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/fs/exfat.cpp")
