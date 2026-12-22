@@ -252,8 +252,36 @@ struct Fake
     bool app_prev_left = false;
     u32 app_presses = 0;
     u32 app_releases = 0;
+
+    // The window on top at every point: 1 is the PE one.
+    u32 topmost = 1;
+    // The native apps, each with a window that fills the screen.
+    struct NativeApp
+    {
+        u32 presses = 0;
+        u32 releases = 0;
+        u32 hovers = 0;
+        bool prev_left = false;
+        bool prev_right = false;
+    } native[18];
 };
 Fake g;
+
+// As the apps do it: the press is one of their own if it lies in their client
+// rectangle, which a hidden or covered window has too.
+constexpr u32 kNativeWindow = 10;
+void NativeAppInput(u32 index, u32 x, u32 y, u8 mask)
+{
+    Fake::NativeApp& app = g.native[index];
+    const bool inside = x < 1024u && y < 768u;
+    const bool left = (mask & 1u) != 0;
+    const bool right = (mask & 2u) != 0;
+    app.hovers += inside ? 1u : 0u;
+    app.presses += (inside && ((left && !app.prev_left) || (right && !app.prev_right))) ? 1u : 0u;
+    app.releases += (inside && ((!left && app.prev_left) || (!right && app.prev_right))) ? 1u : 0u;
+    app.prev_left = left;
+    app.prev_right = right;
+}
 
 // A surface that is open: its rectangle, or in the table test the point all
 // of them share.
@@ -1003,30 +1031,34 @@ void TtyPrintBanner() {}
 // clang-format off
 namespace duetos::apps::about
 {
-void AboutMouseInput(duetos::u32, duetos::u32, duetos::u8) {}
+void AboutMouseInput(u32 x, u32 y, u8 mask) { NativeAppInput(17, x, y, mask); }
+duetos::drivers::video::WindowHandle AboutWindow() { return kNativeWindow + 17; }
 } // namespace duetos::apps::about
 namespace duetos::apps::browser
 {
-void BrowserMouseInput(duetos::u32, duetos::u32, duetos::u8) {}
+void BrowserMouseInput(u32 x, u32 y, u8 mask) { NativeAppInput(5, x, y, mask); }
 bool BrowserOnDoubleClick(duetos::u32, duetos::u32) { return {}; }
 } // namespace duetos::apps::browser
 namespace duetos::apps::calculator
 {
-void CalculatorMouseInput(u32, u32, u8) {}
+void CalculatorMouseInput(u32 x, u32 y, u8 mask) { NativeAppInput(0, x, y, mask); }
+duetos::drivers::video::WindowHandle CalculatorWindow() { return kNativeWindow + 0; }
 bool CalculatorOnWidgetEvent(u32) { return {}; }
 } // namespace duetos::apps::calculator
 namespace duetos::apps::calendar
 {
-void CalendarMouseInput(duetos::u32, duetos::u32, duetos::u8) {}
+void CalendarMouseInput(u32 x, u32 y, u8 mask) { NativeAppInput(6, x, y, mask); }
 bool CalendarOnClick(duetos::u32, duetos::u32) { return {}; }
 } // namespace duetos::apps::calendar
 namespace duetos::apps::charmap
 {
-void CharMapMouseInput(duetos::u32, duetos::u32, duetos::u8) {}
+void CharMapMouseInput(u32 x, u32 y, u8 mask) { NativeAppInput(11, x, y, mask); }
+duetos::drivers::video::WindowHandle CharMapWindow() { return kNativeWindow + 11; }
 } // namespace duetos::apps::charmap
 namespace duetos::apps::clock
 {
-void ClockMouseInput(duetos::u32, duetos::u32, duetos::u8) {}
+void ClockMouseInput(u32 x, u32 y, u8 mask) { NativeAppInput(8, x, y, mask); }
+duetos::drivers::video::WindowHandle ClockWindow() { return kNativeWindow + 8; }
 } // namespace duetos::apps::clock
 namespace duetos::apps::dbg
 {
@@ -1034,55 +1066,65 @@ bool DbgMouseInput(u32, u32, bool) { return {}; }
 } // namespace duetos::apps::dbg
 namespace duetos::apps::devicemgr
 {
-void DeviceMgrMouseInput(duetos::u32, duetos::u32, duetos::u8) {}
+void DeviceMgrMouseInput(u32 x, u32 y, u8 mask) { NativeAppInput(12, x, y, mask); }
+duetos::drivers::video::WindowHandle DeviceMgrWindow() { return kNativeWindow + 12; }
 } // namespace duetos::apps::devicemgr
 namespace duetos::apps::files
 {
-void FilesMouseInput(duetos::u32, duetos::u32, duetos::u8) {}
+void FilesMouseInput(u32 x, u32 y, u8 mask) { NativeAppInput(2, x, y, mask); }
 bool FilesOnDoubleClick(duetos::u32, duetos::u32) { return {}; }
 bool FilesOnRightClick(duetos::u32, duetos::u32) { return {}; }
 } // namespace duetos::apps::files
 namespace duetos::apps::firewall
 {
-void FirewallMouseInput(duetos::u32, duetos::u32, duetos::u8) {}
+void FirewallMouseInput(u32 x, u32 y, u8 mask) { NativeAppInput(13, x, y, mask); }
+duetos::drivers::video::WindowHandle FirewallWindow() { return kNativeWindow + 13; }
 } // namespace duetos::apps::firewall
 namespace duetos::apps::help
 {
-void HelpMouseInput(duetos::u32, duetos::u32, duetos::u8) {}
+void HelpMouseInput(u32 x, u32 y, u8 mask) { NativeAppInput(14, x, y, mask); }
+duetos::drivers::video::WindowHandle HelpWindow() { return kNativeWindow + 14; }
 } // namespace duetos::apps::help
 namespace duetos::apps::hexview
 {
-void HexViewMouseInput(duetos::u32, duetos::u32, duetos::u8) {}
+void HexViewMouseInput(u32 x, u32 y, u8 mask) { NativeAppInput(9, x, y, mask); }
+duetos::drivers::video::WindowHandle HexViewWindow() { return kNativeWindow + 9; }
 } // namespace duetos::apps::hexview
 namespace duetos::apps::imageview
 {
-void ImageViewMouseInput(duetos::u32, duetos::u32, duetos::u8) {}
+void ImageViewMouseInput(u32 x, u32 y, u8 mask) { NativeAppInput(7, x, y, mask); }
+duetos::drivers::video::WindowHandle ImageViewWindow() { return kNativeWindow + 7; }
 } // namespace duetos::apps::imageview
 namespace duetos::apps::netstatus
 {
-void NetStatusMouseInput(duetos::u32, duetos::u32, duetos::u8) {}
+void NetStatusMouseInput(u32 x, u32 y, u8 mask) { NativeAppInput(15, x, y, mask); }
+duetos::drivers::video::WindowHandle NetStatusWindow() { return kNativeWindow + 15; }
 } // namespace duetos::apps::netstatus
 namespace duetos::apps::notes
 {
-void NotesMouseInput(duetos::u32, duetos::u32, duetos::u8) {}
+void NotesMouseInput(u32 x, u32 y, u8 mask) { NativeAppInput(1, x, y, mask); }
 bool NotesOnDoubleClick(duetos::u32, duetos::u32) { return {}; }
 } // namespace duetos::apps::notes
 namespace duetos::apps::notify_center
 {
-void NotifyCenterMouseInput(duetos::u32, duetos::u32, duetos::u8) {}
+void NotifyCenterMouseInput(u32 x, u32 y, u8 mask) { NativeAppInput(10, x, y, mask); }
+duetos::drivers::video::WindowHandle NotifyCenterWindow() { return kNativeWindow + 10; }
 } // namespace duetos::apps::notify_center
 namespace duetos::apps::settings
 {
-void SettingsMouseInput(duetos::u32, duetos::u32, duetos::u8) {}
+void SettingsMouseInput(u32 x, u32 y, u8 mask) { NativeAppInput(4, x, y, mask); }
+duetos::drivers::video::WindowHandle SettingsWindow() { return kNativeWindow + 4; }
 bool SettingsOnWidgetEvent(u32) { return {}; }
 } // namespace duetos::apps::settings
 namespace duetos::apps::sysmon
 {
-void SysmonMouseInput(duetos::u32, duetos::u32, duetos::u8) {}
+void SysmonMouseInput(u32 x, u32 y, u8 mask) { NativeAppInput(16, x, y, mask); }
+duetos::drivers::video::WindowHandle SysmonWindow() { return kNativeWindow + 16; }
 } // namespace duetos::apps::sysmon
 namespace duetos::apps::taskman
 {
-void TaskmanMouseInput(duetos::u32, duetos::u32, duetos::u8) {}
+void TaskmanMouseInput(u32 x, u32 y, u8 mask) { NativeAppInput(3, x, y, mask); }
+duetos::drivers::video::WindowHandle TaskmanWindow() { return kNativeWindow + 3; }
 } // namespace duetos::apps::taskman
 namespace duetos::core
 {
@@ -1179,19 +1221,19 @@ void AudioSetMuted(bool) {}
 } // namespace duetos::subsystems::audio
 namespace duetos::apps::notes
 {
-duetos::drivers::video::WindowHandle NotesWindow() { return 0xFFFFFFFFu; }
+duetos::drivers::video::WindowHandle NotesWindow() { return kNativeWindow + 1; }
 }
 namespace duetos::apps::browser
 {
-duetos::drivers::video::WindowHandle BrowserWindow() { return 0xFFFFFFFFu; }
+duetos::drivers::video::WindowHandle BrowserWindow() { return kNativeWindow + 5; }
 }
 namespace duetos::apps::files
 {
-duetos::drivers::video::WindowHandle FilesWindow() { return 0xFFFFFFFFu; }
+duetos::drivers::video::WindowHandle FilesWindow() { return kNativeWindow + 2; }
 }
 namespace duetos::apps::calendar
 {
-duetos::drivers::video::WindowHandle CalendarWindow() { return 0xFFFFFFFFu; }
+duetos::drivers::video::WindowHandle CalendarWindow() { return kNativeWindow + 6; }
 }
 namespace duetos::apps::dbg
 {
@@ -1313,7 +1355,7 @@ bool WindowIsSnapped(u32)
 // One window under everything: the PE one, or a native app's.
 WindowHandle WindowTopmostAt(u32, u32)
 {
-    return 1;
+    return g.topmost;
 }
 WindowHandle WindowActive()
 {
@@ -3104,6 +3146,46 @@ void TestTheCloseBoxPressEndsAtTheCloseBox()
     EXPECT_EQ(g.pe_downs + g.pe_ups + g.app_presses + g.pe_moves, 0u);
 }
 
+// A window is in front of another one too. Every native app sees every packet
+// and hit-tests its own rectangle, so the reader gives the point only to the
+// app whose window is on top there, and a gesture to the one it began on.
+void TestAPressIsForTheWindowOnTop()
+{
+    constexpr u32 kApps = sizeof(g.native) / sizeof(g.native[0]);
+    for (u32 on_top = 0; on_top <= kApps + 1u; ++on_top)
+    {
+        // Past the apps: the PE window, and the bare desktop.
+        const u32 window = (on_top < kApps)    ? kNativeWindow + on_top
+                           : (on_top == kApps) ? 1u
+                                               : duetos::drivers::video::kWindowInvalid;
+        for (const u8 button : {u8{1}, u8{2}})
+        {
+            TableReset();
+            g.topmost = window;
+            g.pe_window = window == 1u;
+            Packet(400, 300, 0);
+            Packet(400, 300, button);
+            // The gesture leaves for another window and comes up there.
+            g.topmost = kNativeWindow + (on_top + 1u) % kApps;
+            Packet(410, 300, button);
+            Packet(410, 300, 0);
+            for (u32 i = 0; i < kApps; ++i)
+            {
+                const bool theirs = i == on_top;
+                // (A right press on a native window is the context menu's.)
+                const bool pressed = theirs && button == 1;
+                if (g.native[i].presses != (pressed ? 1u : 0u) || g.native[i].releases != (pressed ? 1u : 0u) ||
+                    (theirs ? g.native[i].hovers == 0u : g.native[i].hovers != 0u))
+                {
+                    std::printf("window %u on top, button %u: app %u got %u presses, %u releases, %u moves\n", on_top,
+                                button, i, g.native[i].presses, g.native[i].releases, g.native[i].hovers);
+                    EXPECT_TRUE(false);
+                }
+            }
+        }
+    }
+}
+
 // TrackPopupMenu: a program's popup never takes down, or lies under, what the
 // user has open.
 void TestAProgramPopupNeedsAFreeDesktop()
@@ -3154,6 +3236,7 @@ int main()
     TestAPressOnTheGateIsNotOneOnTheDesktop();
     TestAKeyHeldWhenAGateComesUpIsLetGo();
     TestTheCloseBoxPressEndsAtTheCloseBox();
+    TestAPressIsForTheWindowOnTop();
     TestAProgramPopupNeedsAFreeDesktop();
     return ::duetos_host_test::finish_main("overlay_input_order");
 }
