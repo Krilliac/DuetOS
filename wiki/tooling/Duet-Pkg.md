@@ -245,13 +245,14 @@ works too. A file installed this way is not a package: it does not appear in
 
 **Stopping it.** The shell polls its interrupt flag every 10 ms while the tool
 runs, also while the tool prints nothing. An interrupt kills the tool, the exit
-code is 130 and `DEST` is untouched, but the temp file stays: progress lines name
-it, `rm` removes it. A Ctrl+C from before the command does not count.
+code is 130 and `DEST` is untouched, but the temp file stays: the progress lines
+name it, `fatrm` (FAT32) or `rm` (`/tmp`) removes it. A Ctrl+C from before the
+command does not count.
 GAP: Ctrl+C typed at the machine does not stop a command that was typed there.
 `ShellSubmit` runs the command on the task that reads the keyboard, so the key is
 read after the command has ended, and the desktop takes no keys until then. The
 same holds for COM1. A command typed on one of the two can be stopped from the
-other.
+other, as long as that one is at its prompt.
 
 **Large files.** The tool has no size limit, the file system has. FAT32
 (`AppendAtLoc`, `kernel/fs/fat32_write.cpp`) refuses to append to a file of more
