@@ -35,6 +35,7 @@ typedef char user32_kbd_layout_size_check[(sizeof(User32KbdLayout) == 264) ? 1 :
 #define USER32_KL_DE 3u
 #define USER32_KL_FR 4u
 #define USER32_KL_COLEMAK 5u
+#define USER32_KL_ES 6u
 #define USER32_KL_ACTIVE 0xFFFFFFFFu
 
 /* Highest PS/2 set-1 scan code a layout table can relocate (main block
