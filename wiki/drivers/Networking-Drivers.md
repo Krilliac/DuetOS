@@ -4,7 +4,7 @@
 >
 > **Execution context:** Kernel — bounded polling workers for current PCI v0 paths; IRQ/worker delivery for USB
 >
-> **Maturity:** v0 Intel e1000/e1000e + AMD PCnet + modern virtio-net + USB CDC-ECM + USB RNDIS; PCI wireless is inventory-only
+> **Maturity:** v0 Intel e1000/e1000e + Realtek RTL8125/RTL8126 + AMD PCnet + modern virtio-net + USB CDC-ECM + USB RNDIS; PCI wireless is inventory-only
 
 ## Overview
 
@@ -13,7 +13,8 @@ Several NIC paths feed the same kernel net stack today:
 | Driver | Path | Maturity |
 |--------|------|----------|
 | Intel e1000 / e1000e (wired) | `kernel/drivers/net/net.cpp` | v0 — packet-I/O profiles enabled only for QEMU identities `8086:100E` and `8086:10D3`; restart QEMU proof pending |
-| Realtek RTL8125 (wired) | `kernel/drivers/net/rtl8125.cpp` | v0 — exact Node1 tuple `10EC:8125`, subsystem `10EC:0123`, revision `05`; polled rings; silicon proof pending |
+| Realtek RTL8125 / Killer E3000 / RTL8126 (wired) | `kernel/drivers/net/rtl8125.cpp` | v0 — vendor `10EC`, any board-vendor subsystem ID and revision; polled rings; not yet proven on real silicon |
+| Intel I219 / I210 / I350 / I225 / I226 (wired) | `kernel/drivers/net/intel_wired.cpp` | detection, MAC and link status only; no TX/RX, so no networking |
 | AMD PCnet (wired) | `kernel/drivers/net/pcnet.cpp` | v0 — exact `1022:2000` profile with restart-safe polled packet I/O; QEMU runtime proof pending |
 | virtio-net (wired) | `kernel/drivers/virtio/virtio_net.cpp` | v0 — modern `1AF4:1041` capability transport with restart-safe polled packet I/O; transitional `1AF4:1000` is inventory-only; QEMU runtime proof pending |
 | USB CDC-ECM | `kernel/drivers/usb/cdc_ecm.cpp` | v0 — control + data plane |
@@ -45,13 +46,15 @@ those pages (plus its firmware unity regions) and nothing else. A failed attach
 refuses the bind (`DMA domain attach failed; controller not bound`). Teardown
 frees every buffer (each is unmapped, or leaked on an unmap failure) before
 `DmaDeviceDetach` destroys the domain, so a stopped NIC is blocked fail-closed.
-The PCI Wi-Fi candidates (class 02/80) are still on the legacy identity
-domain; see [IOMMU](IOMMU.md#dp-20-per-device-dma-domains-in-strict).
+The PCI Wi-Fi candidates (class 02/80) have no DMA identity yet; no driver
+binds them, so they start no DMA. See
+[IOMMU](IOMMU.md#dp-20-per-device-dma-domains-in-strict).
 
-## Realtek RTL8125 (Wired, Exact-Identity v0)
+## Realtek RTL8125 / RTL8126 (Wired, v0)
 
-`kernel/drivers/net/rtl8125.cpp` admits only `10EC:8125` with subsystem
-`10EC:0123` and revision `05`. BAR validation and PCI bus-master disarming
+`kernel/drivers/net/rtl8125.cpp` binds Realtek RTL8125, Killer E3000 and
+RTL8126 (vendor `10EC`) with any board-vendor subsystem ID and revision
+(an all-ones subsystem ID or revision is refused). BAR validation and PCI bus-master disarming
 precede MMIO access; coherent RX/TX rings are prepared before DMA is enabled.
 The worker is polled and uses the generation-owned `NetInterfaceBinding`,
 with descriptor ownership, frame-length, and ring-address bounds checks.
@@ -61,8 +64,8 @@ then frees DMA; failed proofs quarantine and retain the context. The
 implementation intentionally performs no PHY, OCP, or firmware writes. Link
 state is reported only from the primary-sourced `PHYstatus` bit; no carrier
 means no DHCP claim. RTL8125A firmware/link-management behavior
-and live Node1 traffic remain silicon-only gates; the host contract test does
-not claim those gates.
+and live traffic are not yet proven on real silicon; the host contract test
+does not claim those gates.
 
 Address policy remains outside the driver. RTL8125 publishes `0.0.0.0` like
 the other DHCP-capable adapters; `NetStackBindInterfaceOwned` may substitute a
@@ -132,6 +135,9 @@ USB-attached Ethernet adapters present through xHCI. Both path types
 register a netif identical in interface to the PCnet one — the net
 stack does not know whether packets came from PCIe or USB.
 
+USB network adapters are not bound automatically. Run `usbnet probe` after
+plugging one in; it tries CDC-ECM, then RNDIS.
+
 See [USB](USB.md) for the class-driver details.
 
 ## Wireless Driver Shells
@@ -189,13 +195,10 @@ through a hover-preview popup.
   encrypted link) is functional against the fake-AP loopback harness;
   see [Wireless 802.11](Wireless-80211.md).
 - **No NIC bonding / failover**.
-- **RNDIS bulk concurrency**: control plane is fine; bulk RX/TX
-  serialization gap — control is single-threaded but RX can race
-  with class-side teardown if a host hot-plugs mid-poll.
 
 ## Wave 23 Commodity Wired NIC Expansion (`intel_wired`, `rtl8125`)
 
-- **Intel Wired Controllers (`kernel/drivers/net/intel_wired.{h,cpp}`):** Adds controller classification and MMIO bring-up/quiesce/health-poll paths for `I219` (Modern PCH I219-LM/V), `igb` (82575/82576/82580/I350/I210/I211), and `igc` (I220/I221/I225/I226 2.5GbE) distinct from the two QEMU-emulated `e1000` profiles in `net.cpp`, plus expanded PCI ID classification in `nic_ids.h` and `rtl8125.{h,cpp}` depth (`test_nic_hw_wave23`). Real silicon bring-up on physical Intel/Realtek NICs remains unverified pending hardware boot.
+- **Intel Wired Controllers (`kernel/drivers/net/intel_wired.{h,cpp}`):** Adds controller classification and MMIO bring-up/quiesce/health-poll paths for `I219` (Modern PCH I219-LM/V), `igb` (82575/82576/82580/I350/I210/I211), and `igc` (I220/I221/I225/I226 2.5GbE) distinct from the two QEMU-emulated `e1000` profiles in `net.cpp`, plus expanded PCI ID classification in `nic_ids.h` and `rtl8125.{h,cpp}` depth (`test_nic_hw_wave23`). For the Intel parts this is detection, MAC and link status only: `driver_online` stays false and Bus Master stays off, so they send and receive nothing on any hardware. RTL8125/RTL8126 traffic on physical silicon is not yet proven.
 
 ## Related Pages
 
