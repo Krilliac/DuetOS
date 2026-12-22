@@ -11565,3 +11565,6 @@ endif()
 # c-pcie-aer: PCIe AER status decode, read/clear against a fake register
 # block, burst rate limiting and the HEST firmware-first check (header-only).
 add_host_test(pci_aer)
+# The poller TU itself, over a fake PCI table, config space and log ring.
+add_host_test(pci_aer_poll)
+target_sources(test_pci_aer_poll PRIVATE ../../kernel/drivers/pci/pci_aer.cpp)
