@@ -79,6 +79,12 @@ bool g_session_held = false;
 u32 g_lock_order_errors = 0; // compositor lock taken while the session mutex is held
 u32 g_compose_count = 0;
 u32 g_compose_unlocked = 0;
+u32 g_compose_rgb = 0;       // ground colour of the last compose
+u32 g_compose_stale = 0;     // frames drawn before the current theme's palette went out
+u32 g_compose_cursor_up = 0; // desktop frames drawn over a pointer that was not lifted first
+bool g_tty = false;          // text-mode boot (boot=tty)
+bool g_cursor_hidden = false;
+u32 g_cursor_calls = 0;
 
 // The one file on the fake volume. Empty: no saved session.
 std::string g_session_cfg;
@@ -152,17 +158,28 @@ void CompositorUnlock()
 {
     g_compositor_held = false;
 }
-void DesktopCompose(u32, const char*)
+void DesktopCompose(u32 desktop_rgb, const char*)
 {
     ++g_compose_count;
     g_compose_unlocked += g_compositor_held ? 0u : 1u;
+    g_compose_rgb = desktop_rgb;
+    g_compose_stale += (g_pub.taskbar_bg == ThemeCurrent().taskbar_bg) ? 0u : 1u;
+    g_compose_cursor_up += (g_tty || g_cursor_hidden) ? 0u : 1u;
 }
 DisplayMode GetDisplayMode()
 {
-    return DisplayMode::Desktop;
+    return g_tty ? DisplayMode::Tty : DisplayMode::Desktop;
 }
-void CursorHide() {}
-void CursorShow() {}
+void CursorHide()
+{
+    ++g_cursor_calls;
+    g_cursor_hidden = true;
+}
+void CursorShow()
+{
+    ++g_cursor_calls;
+    g_cursor_hidden = false;
+}
 void ConsoleWrite(const char* s)
 {
     g_console += s;
@@ -400,6 +417,10 @@ void ResetCounters()
     g_lock_order_errors = 0;
     g_compose_count = 0;
     g_compose_unlocked = 0;
+    g_compose_rgb = 0;
+    g_compose_stale = 0;
+    g_compose_cursor_up = 0;
+    g_cursor_calls = 0;
     g_console.clear();
 }
 
@@ -453,6 +474,18 @@ void TestDuetBootRestoresDuetLight()
     EXPECT_EQ(g_lock_order_errors, 0u);
     EXPECT_FALSE(g_compositor_held);
     EXPECT_FALSE(g_session_held);
+
+    // And one frame of it, in the same lock hold: the desktop of the boot
+    // theme is already on screen, and the publish alone repaints only the
+    // pointer. Without the frame the two themes stay mixed until the
+    // ui-ticker's first compose, more than a second later.
+    EXPECT_EQ(g_compose_count, 1u);
+    EXPECT_EQ(g_compose_unlocked, 0u);
+    EXPECT_EQ(g_compose_stale, 0u);
+    EXPECT_EQ(g_compose_rgb, 0x00EDEFF2u);
+    EXPECT_EQ(g_compose_rgb, v::ThemeCurrent().desktop_bg);
+    EXPECT_EQ(g_compose_cursor_up, 0u);
+    EXPECT_FALSE(g_cursor_hidden);
 }
 
 void TestEveryThemeIsRestoredWhole()
@@ -465,7 +498,27 @@ void TestEveryThemeIsRestoredWhole()
         g_session_cfg = std::string("theme=") + v::ThemeIdName(id) + "\n";
         duetos::core::SessionRestoreApply();
         ExpectPublished(id);
+        EXPECT_EQ(g_compose_count, 1u);
+        EXPECT_EQ(g_compose_stale, 0u);
+        EXPECT_EQ(g_compose_rgb, v::ThemeCurrent().desktop_bg);
     }
+}
+
+// A text-mode boot has no desktop and no pointer: the frame is the console on
+// black, as every other compose in that mode.
+void TestTextModeBootComposesTheConsole()
+{
+    g_tty = true;
+    BootWithTheme(v::ThemeId::Duet);
+    g_session_cfg = "theme=duetlight\n";
+    duetos::core::SessionRestoreApply();
+    ExpectPublished(v::ThemeId::DuetLight);
+    EXPECT_EQ(g_compose_count, 1u);
+    EXPECT_EQ(g_compose_unlocked, 0u);
+    EXPECT_EQ(g_compose_stale, 0u);
+    EXPECT_EQ(g_compose_rgb, 0u);
+    EXPECT_EQ(g_cursor_calls, 0u);
+    g_tty = false;
 }
 
 void TestNothingToRepublish()
@@ -477,6 +530,7 @@ void TestNothingToRepublish()
         g_session_cfg = cfg;
         duetos::core::SessionRestoreApply();
         EXPECT_EQ(g_publish_count, 0u);
+        EXPECT_EQ(g_compose_count, 0u);
         ExpectPublished(v::ThemeId::Duet);
         EXPECT_FALSE(g_compositor_held);
         EXPECT_FALSE(g_session_held);
@@ -524,6 +578,7 @@ int main()
     v::ThemeRegisterWindow(v::ThemeRole::Settings, kSettingsWindow);
     TestDuetBootRestoresDuetLight();
     TestEveryThemeIsRestoredWhole();
+    TestTextModeBootComposesTheConsole();
     TestNothingToRepublish();
     TestThemeCommandRepairsCurrentTheme();
     return ::duetos_host_test::finish_main(__FILE__);
