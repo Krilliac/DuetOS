@@ -12157,3 +12157,16 @@ add_host_test(bt_diag_unplug)
 target_compile_definitions(test_bt_diag_unplug PRIVATE DUETOS_HOST_TEST=1)
 target_sources(test_bt_diag_unplug PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/net/bluetooth/diag.cpp")
 host_kernel_function(bt_diag_unplug shell/shell_network.cpp "void CmdBt" bdu_cmd_bt)
+
+# s-usb-robust: a prompt that captures the keyboard gets the keys of every USB
+# keyboard, boot report or NKRO.
+add_host_test(hid_nkro_prompt)
+target_compile_definitions(
+    test_hid_nkro_prompt PRIVATE DUETOS_HOST_TEST=1 DUETOS_HOSTED_TEST=1 DUETOS_HOST_HID_CAPTURE=1
+)
+target_sources(
+    test_hid_nkro_prompt
+    PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/input/hid_console.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/input/hid_keyboard.cpp"
+)
+host_kernel_function(hid_nkro_prompt drivers/usb/xhci_input.cpp "void HidKeyboardReportInject" hnp_report_inject)
