@@ -919,6 +919,11 @@ bool Win32ThunksLookupCatchAll(u64* out_va)
     return true;
 }
 
+bool Win32ThunksLookupMiss(const char* /*dll*/, const char* /*func*/, u64* out_va)
+{
+    return Win32ThunksLookupCatchAll(out_va);
+}
+
 bool Win32ThunksLookupDataCatchAll(u64* out_va)
 {
     if (out_va == nullptr)

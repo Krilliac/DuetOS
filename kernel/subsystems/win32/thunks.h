@@ -221,6 +221,10 @@ bool Win32ThunksLookupKind(const char* dll, const char* func, u64* out_va, bool*
 /// the data pattern — see `IsLikelyDataImport`).
 bool Win32ThunksLookupCatchAll(u64* out_va);
 
+/// Miss stub for one unresolved FUNCTION import, chosen by what 0 means to
+/// its caller. This is what the PE loader calls.
+bool Win32ThunksLookupMiss(const char* dll, const char* func, u64* out_va);
+
 /// Catch-all landing pad for any DATA import the table doesn't
 /// know. Returns the VA inside the proc-env page at
 /// `kProcEnvVa + kProcEnvDataMissOff`. Dereferencing the resulting

@@ -2715,7 +2715,7 @@ bool BindImportSymbol(const PeHeaders& h, const char* dll_name, const char* fn_n
         const bool data_named = is_data && win32::Win32ThunksLookupDataNamed(fn_name, &stub_va);
         const bool ok = data_named ? true
                         : is_data  ? win32::Win32ThunksLookupDataCatchAll(&stub_va)
-                                   : win32::Win32ThunksLookupCatchAll(&stub_va);
+                                   : win32::Win32ThunksLookupMiss(dll_name, fn_name, &stub_va);
         if (!ok)
         {
             core::CleanroomTraceRecord("pe-loader", "import-unresolved-fatal", h.image_base, diag_table_rva,

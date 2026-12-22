@@ -11664,3 +11664,15 @@ host_kernel_function(hung_task_watch diag/heartbeat.cpp "[[noreturn]] void HungT
 add_host_test(domain_dump_replay)
 target_sources(test_domain_dump_replay PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/security/domain_dump.cpp")
 target_include_directories(test_domain_dump_replay PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel")
+
+# An unresolved bcrypt / ncrypt / WinVerifyTrust import must report failure.
+add_host_test(win32_miss_fail_closed)
+target_sources(
+    test_win32_miss_fail_closed PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/win32/thunks.cpp"
+)
+target_include_directories(test_win32_miss_fail_closed PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel")
+# The thunk table is hashed and checked at compile time; same limit as the kernel.
+target_compile_options(
+    test_win32_miss_fail_closed
+    PRIVATE $<$<CXX_COMPILER_ID:Clang>:-fconstexpr-steps=20000000>
+)
