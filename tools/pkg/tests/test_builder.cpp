@@ -10,6 +10,7 @@
 // SKIP (77) if python3 / tar are not on PATH.
 
 #include "build/builder.hpp"
+#include "crypto/verifier.hpp"
 #include "install/installer.hpp"
 #include "repo/repo_manager.hpp"
 
@@ -129,6 +130,22 @@ void TestParseRecipeMissingBuild()
     EXPECT_FALSE(r.has_value(), "missing [build] must fail");
 }
 
+// A misspelled key must not silently mean "no hash".
+void TestParseRecipeRejectsUnknownKey()
+{
+    const std::string body = R"(
+        name = "x"
+        version = "1"
+        source = "https://example.org/x.tar.gz"
+        source_sha265 = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        [build]
+        system = "make"
+    )";
+    auto r = duet::build::ParseRecipeFromString(body, "<inline>");
+    EXPECT_FALSE(r.has_value(), "misspelled source_sha256 must fail");
+    EXPECT_TRUE(r.error().message.find("source_sha265") != std::string::npos, "the error names the key");
+}
+
 // ---------- end-to-end script-build test ----------
 
 struct HttpServerProc
@@ -233,6 +250,9 @@ void TestBuildScriptEndToEnd(HttpServerProc& srv, const std::filesystem::path& s
     recipe.name = "scripted";
     recipe.version = "0.1.0";
     recipe.source_url = "http://127.0.0.1:" + std::to_string(srv.port) + "/src.tar.gz";
+    auto pin = duet::crypto::Sha256HexOfFile(serve_dir / "src.tar.gz");
+    EXPECT_TRUE(pin.has_value(), "source tarball hashed");
+    recipe.source_sha256 = *pin;
     recipe.system = duet::build::BuildSystem::Script;
     recipe.configure = {// Single shell command that lays down the staged binary.
                         "mkdir -p \"$DUET_PKG_STAGE/bin\" && cp hello.txt \"$DUET_PKG_STAGE/bin/scripted\" && "
@@ -241,6 +261,16 @@ void TestBuildScriptEndToEnd(HttpServerProc& srv, const std::filesystem::path& s
     duet::repo::RepoManager mgr{MakeTempDir("cfg")};
     duet::install::Installer installer{duet::install::DefaultInstallPaths(), mgr};
     duet::build::Builder builder{installer};
+    const auto installed = pkg_prefix / "scripted" / "0.1.0" / "bin" / "scripted";
+
+    // Without a hash the source must not be built, let alone installed.
+    duet::build::Recipe unpinned = recipe;
+    unpinned.source_sha256.clear();
+    auto refused = builder.Build(unpinned);
+    EXPECT_FALSE(refused.has_value(), "a recipe without source_sha256 must be refused");
+    EXPECT_TRUE(refused.error().message.find("source_sha256") != std::string::npos, "the error names the field");
+    EXPECT_FALSE(std::filesystem::exists(installed), "nothing installed from an unpinned source");
+
     auto rc = builder.Build(recipe);
     EXPECT_TRUE(rc.has_value(), "script build + install round-trip");
     if (rc)
@@ -260,6 +290,7 @@ int main()
     TestParseRecipeHappyPath();
     TestParseRecipeUnknownSystem();
     TestParseRecipeMissingBuild();
+    TestParseRecipeRejectsUnknownKey();
 
     if (std::system("command -v python3 > /dev/null 2>&1") != 0 || std::system("command -v tar > /dev/null 2>&1") != 0)
     {
