@@ -72,6 +72,9 @@ constexpr u64 kPayloadCap = 2048;
 
 constinit char g_last_payload[kPayloadCap] = {};
 constinit u64 g_last_len = 0;
+// 0, or 1 + the Fat32ReplaceStatus the last save failed with: the autosave's
+// streak of equal failures warns once. Under g_session_mutex.
+constinit u8 g_save_failure_said = 0;
 
 // `display.brightness` as read from SESSION.CFG this boot (0..100), or
 // kNoSavedBrightness. BacklightPersistGet only reports a level once one was
@@ -1273,6 +1276,14 @@ void SessionRestoreSave()
     const fat::Fat32ReplaceStatus replace = fat::Fat32ReplaceAtPathPreservingOld(vol, kCfgPath, kStagingPath, buf, len);
     if (replace != fat::Fat32ReplaceStatus::Committed && replace != fat::Fat32ReplaceStatus::CommittedStagingRetained)
     {
+        // The autosave comes back every second. A save that keeps failing
+        // the same way (Safe Mode refuses every write) says so once.
+        const u8 failure = static_cast<u8>(1u + static_cast<u32>(replace));
+        if (failure == g_save_failure_said)
+        {
+            return;
+        }
+        g_save_failure_said = failure;
         if (replace == fat::Fat32ReplaceStatus::OldPreserved)
             KLOG_WARN("session", "SESSION.CFG save not staged; existing config preserved");
         else if (replace == fat::Fat32ReplaceStatus::RecoveryStaged)
@@ -1281,6 +1292,7 @@ void SessionRestoreSave()
             KLOG_WARN("session", "SESSION.CFG replacement rejected");
         return;
     }
+    g_save_failure_said = 0;
     if (replace == fat::Fat32ReplaceStatus::CommittedStagingRetained)
         KLOG_WARN("session", "SESSION.CFG committed; SESSION.TMP cleanup deferred");
     for (u64 i = 0; i < len; ++i)
