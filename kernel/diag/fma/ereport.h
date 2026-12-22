@@ -64,6 +64,7 @@ enum class EreportClass : u16
     KernelIntegrity = 50, // text / IDT / GDT / MSR / PTE drift.
     SoftLockup = 60,      // CPU pinned in a non-progressing loop.
     HungTask = 61,        // Task stuck Blocked past the hung-task threshold.
+    PcieError = 70,       // PCIe AER burst; target_id = bus << 8 | dev << 3 | fn.
     Unknown = 0xFFFF,
 };
 

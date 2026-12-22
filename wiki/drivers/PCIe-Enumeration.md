@@ -182,6 +182,45 @@ chain. Vendor classification (Intel iGPU / AMD GFX / NVIDIA) is by
 PCI vendor-ID bit pattern and used by [Graphics Drivers](Graphics-Drivers.md)
 to dispatch to the per-vendor probe.
 
+## Link Error Reporting (AER)
+
+`kernel/drivers/pci/pci_aer.{h,cpp}` reports PCIe errors. It does not
+recover from them: no link or device reset, no AER interrupts, and the
+mask, severity and Root Error Command registers are never written.
+
+- **Poll.** The heartbeat calls `PciAerPoll` once per beat (5 s). Every
+  function with the AER extended capability has its correctable and
+  uncorrectable status read; unmasked bits are counted and written back to
+  clear them. A clean function costs two config reads. Config space that
+  reads all-ones (a vanished or powered-off device) is neither counted nor
+  written.
+- **Baseline.** The first poll of a function clears what firmware and bus
+  enumeration left behind and counts nothing.
+- **Classes.** Corrected, non-fatal and fatal; the severity register splits
+  the uncorrectable bits.
+- **Bursts.** One `pci-aer` log line and one FMA ereport
+  (`EreportClass::PcieError`) per burst per function and class. A burst
+  ends after 30 s without that class, so a board that floods correctable
+  errors logs once while every error is still counted.
+- **Counts.** `PciAerCountsFor` feeds Device Manager, whose status column
+  shows `N ERR` for a function that has reported errors. A count is one
+  error type seen by one poll: repeats within 5 s count once.
+- **Ownership.** An HEST AER entry with `FIRMWARE_FIRST`, or an HEST that
+  cannot be walked, leaves AER alone entirely.
+
+```text
+[W] pci-aer : corrected error: Bad TLP   dev="01:00.0 8086:10d3"
+```
+
+`tools/test/pcie-aer-smoke.sh` injects errors with QEMU's
+`pcie_aer_inject_error`; `tests/host/test_pci_aer.cpp` covers the decoder,
+the all-ones read, the burst rule and the HEST walk.
+
+GAPs: `_OSC` is never evaluated (the AML interpreter has no
+`CreateDWordField`); any firmware-first HEST entry disables polling for all
+functions, not only the one it names; functions outside ECAM (legacy
+`0xCF8` only) have no extended config space and are not watched.
+
 ## Related Pages
 
 - [Driver Overview](Driver-Overview.md)

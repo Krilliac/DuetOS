@@ -80,8 +80,8 @@ struct FakeAer
 
 void TestDecodeSplitsBySeverityAndMask()
 {
-    const aer::Sample s =
-        aer::DecodeStatus(kDlp | kCompTimeout | kUnsupported, kUnsupported, kDefaultSeverity, kBadTlp | kAdvisory, kAdvisory);
+    const aer::Sample s = aer::DecodeStatus(kDlp | kCompTimeout | kUnsupported, kUnsupported, kDefaultSeverity,
+                                            kBadTlp | kAdvisory, kAdvisory);
     EXPECT_EQ(s.bits[0], kBadTlp);
     EXPECT_EQ(s.bits[1], kCompTimeout);
     EXPECT_EQ(s.bits[2], kDlp);
@@ -192,6 +192,17 @@ void TestMessagesNameTheClassAndType()
     EXPECT_TRUE(std::strcmp(label, "03:1f.7 8086:10d3") == 0);
 }
 
+void TestStatusCell()
+{
+    char cell[duetos::drivers::pci::aer::kStatusBytes] = "keep";
+    EXPECT_FALSE(aer::FormatStatus(cell, {0, 0, 0}));
+    EXPECT_TRUE(std::strcmp(cell, "keep") == 0);
+    EXPECT_TRUE(aer::FormatStatus(cell, {2, 0, 1}));
+    EXPECT_TRUE(std::strcmp(cell, "3 ERR") == 0);
+    EXPECT_TRUE(aer::FormatStatus(cell, {0xFFFFFFFFu, 0xFFFFFFFFu, 0}));
+    EXPECT_TRUE(std::strcmp(cell, "9999 ERR") == 0);
+}
+
 // Minimal HEST writer: header, error source count, then raw entries.
 struct Hest
 {
@@ -215,10 +226,7 @@ struct Hest
         Put(36, Count() + 1u, 4);
     }
 
-    u32 Count() const
-    {
-        return static_cast<u32>(bytes[36]) | (static_cast<u32>(bytes[37]) << 8);
-    }
+    u32 Count() const { return static_cast<u32>(bytes[36]) | (static_cast<u32>(bytes[37]) << 8); }
 
     aer::Owner Owner()
     {
@@ -294,6 +302,7 @@ int main()
     TestOneNoticePerBurstAndEveryErrorCounted();
     TestAWorseClassIsAnnouncedDuringACorrectableFlood();
     TestMessagesNameTheClassAndType();
+    TestStatusCell();
     TestHestOwnership();
     return ::duetos_host_test::finish_main("test_pci_aer");
 }

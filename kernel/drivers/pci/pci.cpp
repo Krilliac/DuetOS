@@ -322,7 +322,7 @@ void PciConfigWrite32LockHeld(DeviceAddress addr, u8 offset, u32 value)
     asm volatile("outl %0, %w1" : : "a"(value), "Nd"(kConfigDataPort));
 }
 
-bool RefuseForbiddenConfigWrite(DeviceAddress addr, u8 offset)
+bool RefuseForbiddenConfigWrite(DeviceAddress addr, u16 offset)
 {
     if (!::duetos::security::MePspGuardIsForbiddenBdf(addr.bus, addr.device, addr.function))
     {
@@ -387,6 +387,31 @@ u32 PciConfigReadExt32(DeviceAddress addr, u16 offset)
 {
     sync::SpinLockGuard guard(g_pci_config_lock);
     return PciConfigReadExt32LockHeld(addr, offset);
+}
+
+void PciConfigWriteExt32(DeviceAddress addr, u16 offset, u32 value)
+{
+    if (offset >= 0x1000u)
+    {
+        return;
+    }
+    if (offset < 0x100u)
+    {
+        PciConfigWrite32(addr, static_cast<u8>(offset), value);
+        return;
+    }
+    if (RefuseForbiddenConfigWrite(addr, offset))
+    {
+        return;
+    }
+    sync::SpinLockGuard guard(g_pci_config_lock);
+    const EcamWindow* win = FindEcamWindow(0u, addr.bus);
+    if (win == nullptr)
+    {
+        return;
+    }
+    const u64 off = detail::EcamByteOffset(win->start_bus, addr, static_cast<u16>(offset & 0xFFCu));
+    *reinterpret_cast<volatile u32*>(win->virt + off) = value;
 }
 
 u16 PciConfigReadExt16(DeviceAddress addr, u16 offset)

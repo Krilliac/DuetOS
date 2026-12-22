@@ -18994,3 +18994,14 @@ Rejected:
 - **Why:** Win32 defines bit 0 of `OVERLAPPED.hEvent` as "do not post a completion packet". With one value per slot, every event in an odd slot looked tagged: its I/O never reached the completion port, and clearing the tag of an even one hit the wrong event.
 - **Rules out:** guessing in user mode whether bit 0 is a tag or part of the handle, and more than 127 event slots in this band (the thread band starts at 0x400).
 - **Revisit when:** `kHandleTableCapacity` grows past 127.
+
+### PCIe errors are polled; HEST firmware-first is the ownership test (2026-12-21, c-pcie-aer)
+
+- **Decision:** `PciAerPoll` reads and clears AER status from the heartbeat and only reports (log line, ereport, Device Manager count). AER is left alone when an HEST AER entry asks for firmware-first handling or the HEST cannot be walked. `_OSC` is not evaluated.
+- **Why:** a failing drive, riser or slot shows up as link errors first. Polling needs no vector, no root-port setup and no AML, and writes nothing but the status bits it just reported.
+- **Revisit when:** the AML interpreter gains `CreateDWordField` (then request AER control through `_OSC`), or PCIe hot-plug or AER interrupts are added, which need that request.
+
+Rejected:
+- Treating the presence of an `_OSC` method as "firmware keeps AER": nearly every PCIe machine, QEMU's q35 included, has one, so nothing would ever be reported.
+- Enabling AER interrupts and error reporting on root ports: it changes device state and needs ownership that has not been negotiated.
+- A log line per error: some boards raise correctable errors continuously.
