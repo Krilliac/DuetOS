@@ -442,8 +442,9 @@ enum class AcpiTableLookup : u8
 /// header). Absent as well if AcpiInit didn't run.
 ///
 /// A caller that protects the machine with the table (DMAR for Intel
-/// VT-d, IVRS for AMD-Vi) must use this form and treat Unusable and
-/// Unreadable as failures, not as "the firmware has no such table".
+/// VT-d, IVRS for AMD-Vi), or learns from it what the firmware owns
+/// (HEST for PCIe AER), must use this form and must not take Unusable
+/// or Unreadable for "the firmware has no such table".
 AcpiTableLookup AcpiLookupTable(const char* sig4, u64* out_phys, u32* out_len);
 
 /// AcpiLookupTable for callers to which a table they cannot use is the

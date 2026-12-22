@@ -18967,7 +18967,7 @@ Rejected:
 
 A null or stale XSDT/RSDT entry, a bad optional table (FADT, HPET, MCFG), a port block outside the 16-bit I/O space and a zero-length AML region are each dropped with a WARN; the machine keeps booting without that feature. Only the RSDP, the root table and the MADT stay fatal.
 
-The exception is a table that protects the machine. `AcpiLookupTable` tells "absent" from "listed but unusable" and "an entry could not be read", and a `DUETOS_IOMMU_REQUIRE` build refuses to boot on the last two for DMAR and IVRS. An unreadable entry counts only while neither table was found: with a good DMAR in use, a stale entry elsewhere must not stop the machine. A null entry points at nothing and never counts.
+The exception is a table that protects the machine. `AcpiLookupTable` tells "absent" from "listed but unusable" and "an entry could not be read", and a `DUETOS_IOMMU_REQUIRE` build refuses to boot on the last two for DMAR and IVRS. An unreadable entry counts only while neither table was found: with a good DMAR in use, a stale entry elsewhere must not stop the machine. A null entry points at nothing and never counts. The PCIe AER poller asks the same way for HEST, which says whether the firmware owns the error records: on either answer it leaves AER alone.
 
 Rejected:
 - Reporting a malformed table as absent to every caller: the IOMMU code then took "no DMAR" for a successful boot.

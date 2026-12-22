@@ -113,7 +113,9 @@ Firmware tables are input, not trusted code (host test
   `Found`, `Unusable` (listed, but the length is bad or it cannot be mapped)
   or `Unreadable` (not seen, but some entry's header could not be read). The
   IOMMU code uses it for DMAR and IVRS, so a `DUETOS_IOMMU_REQUIRE` build
-  refuses to boot on the last two (see [IOMMU](../drivers/IOMMU.md)).
+  refuses to boot on the last two (see [IOMMU](../drivers/IOMMU.md)). The
+  PCIe AER poller uses it for HEST and leaves AER to the firmware on the last
+  two (see [PCIe Enumeration](../drivers/PCIe-Enumeration.md)).
   `AcpiFindTablePhys` is the short form for tables whose loss only turns a
   feature off (TPM2, FACP).
 - FADT port blocks (PM1a/b event and control, PM timer, GPE0/1, `SMI_CMD`,

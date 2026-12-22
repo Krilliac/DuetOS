@@ -231,10 +231,6 @@ AcpiTableLookup AcpiLookupTable(const char*, u64*, u32*)
 {
     return g_hest;
 }
-bool AcpiFindTablePhys(const char* sig4, u64* out_phys, u32* out_len)
-{
-    return AcpiLookupTable(sig4, out_phys, out_len) == AcpiTableLookup::Found;
-}
 const void* AcpiMapTable(u64, u64)
 {
     return nullptr;
