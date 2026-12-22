@@ -1616,6 +1616,8 @@ macro(duetos_embed_32bit_stub_dll name base_va symbol)
             "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_checked_mul.h")
     elseif("${name}" STREQUAL "steam_api")
         list(APPEND _extra_32_deps "${CMAKE_SOURCE_DIR}/userland/libs/steam_api/steam_appid_parse.h")
+    elseif("${name}" STREQUAL "opengl32")
+        list(APPEND _extra_32_deps "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_gl_pixels.h")
     elseif("${name}" STREQUAL "ntdll")
         list(APPEND _extra_32_deps "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_seh32.h")
     elseif("${name}" STREQUAL "vcruntime140")
@@ -1841,7 +1843,8 @@ macro(duetos_stub_dll name base_va exports)
         list(APPEND _extra_stub_deps
             "${CMAKE_SOURCE_DIR}/userland/libs/dx_shared.h"
             "${CMAKE_SOURCE_DIR}/userland/libs/dx_raster.h"
-            "${CMAKE_SOURCE_DIR}/userland/libs/dx_dxbc_vm.h")
+            "${CMAKE_SOURCE_DIR}/userland/libs/dx_dxbc_vm.h"
+            "${CMAKE_SOURCE_DIR}/userland/libs/dx_vk.h") # d3d11 only; harmless for the rest
     elseif("${name}" STREQUAL "d3dcompiler")
         list(APPEND _extra_stub_deps
             "${CMAKE_SOURCE_DIR}/userland/libs/dx_shared.h"
@@ -1854,6 +1857,8 @@ macro(duetos_stub_dll name base_va exports)
         file(GLOB _user32_hdrs CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/userland/libs/user32/*.h")
         list(APPEND _extra_stub_deps ${_user32_hdrs}
             "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_gui_send.h")
+    elseif("${name}" STREQUAL "opengl32")
+        list(APPEND _extra_stub_deps "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_gl_pixels.h")
     elseif("${name}" STREQUAL "gdi32")
         list(APPEND _extra_stub_deps
             "${CMAKE_SOURCE_DIR}/userland/libs/gdi32/gdi32_fill.h"
