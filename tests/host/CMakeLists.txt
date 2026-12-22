@@ -12151,3 +12151,9 @@ if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
     )
     target_link_libraries(test_xhci_ep0_robust PRIVATE Threads::Threads)
 endif()
+
+# s-usb-robust: `bt events` while the adapter is unplugged or replaced.
+add_host_test(bt_diag_unplug)
+target_compile_definitions(test_bt_diag_unplug PRIVATE DUETOS_HOST_TEST=1)
+target_sources(test_bt_diag_unplug PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/net/bluetooth/diag.cpp")
+host_kernel_function(bt_diag_unplug shell/shell_network.cpp "void CmdBt" bdu_cmd_bt)
