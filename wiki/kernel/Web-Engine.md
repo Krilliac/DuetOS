@@ -74,9 +74,9 @@ The margin must cover everything that runs between one check and the next:
   margin.
 - `name` and `length` of a bound function walk the chain of `bind()` calls in
   a loop, one step of the budget per level.
-- Debug builds compile the engine with `-O2` (`kernel/CMakeLists.txt`). At
-  `-O0` single engine frames are 16 to 22 KiB, and two of them exceed the
-  margin.
+- Debug builds compile the engine, the CSS code and the layout with `-O2`
+  (`kernel/CMakeLists.txt`). At `-O0` single engine frames are 16 to 22 KiB
+  and a flex container takes 13 KiB, more than the margins leave.
 
 `tests/host/test_web_js_native_stack.cpp` runs the engine on a real 128 KiB
 stack slot, starting at every depth, and fails when a run passes the end.

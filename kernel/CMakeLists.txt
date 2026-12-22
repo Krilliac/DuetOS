@@ -144,11 +144,17 @@ if(CMAKE_BUILD_TYPE STREQUAL "Debug")
         crypto/sha256.cpp
         APPEND PROPERTY COMPILE_OPTIONS -O2
     )
-    # Page scripts recurse through these on a 128 KiB kernel stack. At -O0 the
-    # interpreter loop and the builtin dispatcher take 22 and 16 KiB of stack
-    # each, more than the headroom the stack checks leave
-    # (kJsStackGuardMargin). tools/debug/native-recursion-report.py measures it.
+    # Web pages recurse through these on a 128 KiB kernel stack. At -O0 the
+    # interpreter loop, the builtin dispatcher and the flex layout take 22, 16
+    # and 13 KiB of stack each, more than the headroom the stack checks leave
+    # (kJsStackGuardMargin, kWebStackGuardMargin).
+    # tools/debug/native-recursion-report.py measures it.
     set_property(SOURCE
+        web/css.cpp
+        web/css_apply.cpp
+        web/css_parse.cpp
+        web/css_ua.cpp
+        web/css_values.cpp
         web/js/builtins.cpp
         web/js/convert.cpp
         web/js/engine.cpp
@@ -160,6 +166,9 @@ if(CMAKE_BUILD_TYPE STREQUAL "Debug")
         web/js/regexp.cpp
         web/js/regexp_exec.cpp
         web/js/value.cpp
+        web/layout.cpp
+        web/layout_flex.cpp
+        web/layout_inline.cpp
         APPEND PROPERTY COMPILE_OPTIONS -O2
     )
 endif()

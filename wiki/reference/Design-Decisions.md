@@ -19324,9 +19324,9 @@ Rejected:
 - A scan over all of user space from a random start: a 64-bit DLL could land terabytes away, and 32-bit relocations in a low image would truncate.
 - Negative relocation deltas to use the space below the preferred base: `DllLoad` takes an unsigned delta and nothing needs that space.
 
-### The JavaScript engine is always optimised, and string walks are paid for (2026-12-22, s-js-depth)
+### Recursive web code is always optimised, and string walks are paid for (2026-12-22, s-js-depth)
 
-- **Debug kernels build `web/js` with `-O2`.** The stack checks reserve 24 KiB; two `-O0` engine frames are larger than that. See [Web Engine](../kernel/Web-Engine.md).
+- **Debug kernels build `web/js`, the CSS code and the layout with `-O2`.** The stack checks reserve 24 KiB for scripts and 8 KiB for layout; `-O0` frames are larger than that. See [Web Engine](../kernel/Web-Engine.md).
 - **Finding a UTF-16 index in non-ASCII text costs one step per 64 units walked.** Each string remembers the character it looked up last, so a loop over text in order costs what it costs over ASCII.
 
 Rejected:
