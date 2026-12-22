@@ -23,6 +23,12 @@
 namespace duetos::drivers::video
 {
 
+// The rect is the object that casts the shadow: the surface the caller
+// paints, never a strip beside it. These functions fill only what lies
+// OUTSIDE the rect, so a rect that is not the object is left as a band of
+// untouched background with a dark outline. For a shadow that falls to one
+// side, use `RenderShadowProfile` with an `offset_y`; do not move the rect.
+//
 // Paint a soft drop-shadow OUTSIDE the rect [(x, y) .. (x+w, y+h)].
 // `radius` is the bloom distance in pixels (clamped to [4, 48] —
 // 0 is a no-op for the "no shadow" case). `opacity` scales the
@@ -60,7 +66,7 @@ void RenderSoftShadowWithRoundStroke(i32 x, i32 y, u32 w, u32 h, u32 radius, u8 
 struct ShadowProfile
 {
     u32 radius;        // bloom distance in px (clamped to [4, 48] at render time)
-    i32 offset_y;      // subtle downward light-source bias in px
+    i32 offset_y;      // subtle downward light-source bias in px (see RenderShadowProfile)
     u8 opacity;        // peak shadow opacity (0..255)
     u32 colour;        // 0x00RRGGBB shadow tint
     u32 corner_radius; // default rounded focus-stroke radius
@@ -107,10 +113,14 @@ inline constexpr ShadowProfile kAeroLightInactiveShadowProfile = {
     return active ? kAeroActiveShadowProfile : kAeroInactiveShadowProfile;
 }
 
-// Render a drop shadow using a `ShadowProfile` (applies `profile.offset_y` to
-// the shadow bloom while anchoring any optional `stroke_colour` outline
-// directly onto `(x, y, w, h)`). `theme_intensity` modulates `profile.opacity`
-// in [0, 255].
+// Render the drop shadow of the object `(x, y, w, h)` using a `ShadowProfile`.
+// `profile.offset_y` (clamped to +-48) makes the shadow reach that many rows
+// further on the side it falls to: the rows next to the object there carry
+// the ring's inner strength and the falloff starts after them, so there is
+// no gap between the object and its shadow. Nothing inside the object's
+// rounded outline is painted. Any optional `stroke_colour` outline is
+// anchored directly onto `(x, y, w, h)`. `theme_intensity` modulates
+// `profile.opacity` in [0, 255].
 void RenderShadowProfile(i32 x, i32 y, u32 w, u32 h, const ShadowProfile& profile, u8 theme_intensity = 255U,
                          u32 stroke_colour = 0U) noexcept;
 

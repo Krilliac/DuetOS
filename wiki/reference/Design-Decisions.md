@@ -19177,3 +19177,12 @@ Rejected:
 - Keeping the fixed folder list and filtering it against the volume: it would still miss every folder the list does not name.
 - Returning an enum from `FilesOpenPath` for each caller to turn into a toast: two callers had already drifted apart on a bool.
 
+
+### A soft shadow's rect is the object that casts it (2026-12-21, fx-bar-shadow)
+
+- **Decision:** `RenderSoftShadow*` take the rect of the surface that is painted on top, with its corner radius. A shadow that falls to one side goes through `RenderShadowProfile` (`offset_y`): the ring is drawn around the object made `offset_y` rows taller on that side, and the rows the object uncovers are filled at the ring's inner strength. The taskbar passes its own rect through `DrawTaskbarShadow`.
+- **Why:** the painter fills only what lies outside its rect. The taskbar passed a 6 px strip above the bar, and the Aero profile moved the window's rect down by the offset; both left rows of clean background with a dark outline around them (the half-transparent bar above the taskbar, a light strip under every Aero window) and blended shadow under glass chrome.
+- **Rules out:** passing a strip beside the object, and adding an offset to the rect by hand at a call site.
+
+Rejected:
+- Moving the whole ring by the offset and filling only the gap: the ring would then start weaker on the far side and the walk outward from the object would not start at the inner strength on all four sides, which is the property `tests/host/test_shadow_no_gap.cpp` pins.

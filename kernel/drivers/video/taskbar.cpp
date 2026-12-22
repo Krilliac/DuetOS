@@ -772,6 +772,18 @@ void DrawAeroHoverPreviewCard(WindowHandle h, const AeroHoverPreviewLayout& lay,
     ChromeTextDraw(ChromeTextRole::Caption, lay.frame.x + 34u, lay.frame.y + 39u, meta, text_muted, frame_bot);
 }
 
+// The taskbar's tactility shadow. (x, y, w, h) is the bar as it is painted
+// and `corner_radius` its corners (0 for a bar that spans the screen): the
+// shadow painter fills only what lies outside the rect it is given, so a
+// strip beside the bar would leave that strip as a band of clean wallpaper.
+// The floating dock casts a wider bloom than a bar that sits on the screen
+// edge, where only the rows on its inner side show.
+void DrawTaskbarShadow(u32 x, u32 y, u32 w, u32 h, u32 corner_radius, u8 opacity)
+{
+    const u32 bloom = (corner_radius > 0u) ? kTaskbarIslandShadowBloom : 8u;
+    RenderSoftShadowRounded(static_cast<i32>(x), static_cast<i32>(y), w, h, bloom, opacity, 0x00000000u, corner_radius);
+}
+
 void DrawAeroTaskbar()
 {
     const auto info = FramebufferGet();
@@ -786,11 +798,10 @@ void DrawAeroTaskbar()
     g_bar_w = bar_w;
     g_bar_radius = 0u;
 
-    // Subtle upward depth lift shadow.
-    if (ThemeTactilityEffective() && g_y >= 6u)
+    // Subtle depth lift shadow, cast by the bar itself.
+    if (ThemeTactilityEffective())
     {
-        const u8 sh = light ? 44u : 84u;
-        RenderSoftShadow(0, static_cast<i32>(g_y) - 6, bar_w, 6u, 8u, sh, 0x00000000u);
+        DrawTaskbarShadow(bar_x, g_y, bar_w, bar_h, 0u, light ? u8{44u} : u8{84u});
     }
 
     // Grounded 44px frosted glass surface: pre-blurred wallpaper -> cobalt gradient -> 1px top specular.
@@ -1301,27 +1312,20 @@ void TaskbarRedraw()
     const u32 bar_pad = kEdgePad + bar_radius;
     const u32 bar_content_right = (bar_w > 2 * bar_pad) ? bar_right - bar_pad : bar_right;
 
-    // Tactility lift. The island is a rounded surface floating over the
-    // wallpaper, so its shadow is a soft bloom around its own outline,
-    // following the corner arcs. The full-width strip keeps the older
-    // treatment: a faint 6-px shadow bleeding upward from its top edge
-    // (it has no sides or underside to shade). No-op for tactility=off
-    // themes and the runtime override.
+    // Tactility lift: a soft shadow around the strip so the taskbar
+    // reads as a piece of chrome floating above the desktop instead
+    // of a coloured stripe pasted onto the bottom edge. The full-width
+    // strip takes half the active shadow intensity: it already
+    // commands attention via its accent border, we just want depth,
+    // not weight. The island floats free of the screen edge and
+    // takes two thirds.
+    // No-op for tactility=off themes / runtime override.
     if (ThemeTactilityEffective())
     {
-        const u8 base = ThemeIntensityEffective(ThemeCurrent().shadow_intensity_active);
-        if (bar_radius > 0)
-        {
-            const u8 opacity =
-                static_cast<u8>((base * kTaskbarIslandShadowOpacityNum) / kTaskbarIslandShadowOpacityDen);
-            RenderSoftShadowRounded(static_cast<i32>(bar_x), static_cast<i32>(g_y), bar_w, g_h,
-                                    kTaskbarIslandShadowBloom, opacity, 0x00000000U, bar_radius);
-        }
-        else if (g_y >= 6U && base / 2U > 0)
-        {
-            RenderSoftShadow(static_cast<i32>(bar_x), static_cast<i32>(g_y) - 6, bar_w, 6U, 8U,
-                             static_cast<u8>(base / 2U), 0x00000000U);
-        }
+        const u32 base = ThemeIntensityEffective(ThemeCurrent().shadow_intensity_active);
+        const u32 opacity =
+            (bar_radius > 0) ? (base * kTaskbarIslandShadowOpacityNum) / kTaskbarIslandShadowOpacityDen : base / 2U;
+        DrawTaskbarShadow(bar_x, g_y, bar_w, g_h, bar_radius, static_cast<u8>(opacity));
     }
 
     // Background strip with a subtle vertical gradient: a slightly

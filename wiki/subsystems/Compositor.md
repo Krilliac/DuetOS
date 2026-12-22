@@ -772,8 +772,13 @@ quadratic-falloff atlas baked at configure time
 and paints a 9-slice soft shadow OUTSIDE the rect.
 `RenderSoftShadow(x, y, w, h, radius, opacity, colour)` for the
 basic case; `RenderSoftShadowWithStroke(...)` adds the 1-px inner
-accent stroke for focus glow. Radius clamps to [8, 48]; opacity
-== 0 is a no-op.
+accent stroke for focus glow. Radius clamps to [4, 48]; opacity
+== 0 is a no-op. The rect is always the object that casts the
+shadow, never a strip beside it: only what lies outside the rect is
+painted. A shadow that falls to one side goes through
+`RenderShadowProfile` (`offset_y`), which fills the rows the offset
+uncovers at the ring's inner strength
+(`tests/host/test_shadow_no_gap.cpp`).
 
 **Framebuffer alpha primitives** in
 `kernel/drivers/video/framebuffer.{h,cpp}` route Porter-Duff blends
@@ -817,9 +822,10 @@ tactility-aware paint path consults.
 - `SnapPreviewCompose` (widget.cpp): accent-coloured 16-px halo
   added under the existing 25% translucent fill so the snap target
   reads as "the window will hover here".
-- `TaskbarRedraw` (taskbar.cpp): 6-px shadow bleeds upward from
-  the strip's top edge (the bar floats above the desktop, not
-  pasted onto it); per-tab hover wash + 8-px soft shadow under
+- `TaskbarRedraw` (taskbar.cpp): the bar casts its own shadow
+  through `DrawTaskbarShadow` (bloom 8 for a full-width bar, bloom
+  14 following the corners for the island; the bar floats above the
+  desktop, not pasted onto it); per-tab hover wash + 8-px soft shadow under
   the hovered tab via `CursorPosition()` hit-test.
 - `MenuRedraw` (menu.cpp): swap from strip-shadow to atlas-shadow
   for the menu panel itself (radius 12 — proportional to the
