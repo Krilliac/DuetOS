@@ -5757,6 +5757,7 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/display_power.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/dpms.cpp"
 )
+target_link_libraries(test_virtio_gpu_scanout_lifetime PRIVATE Threads::Threads)
 
 # w2d (C-S4): virtio-balloon PFN batches the device never acknowledged keep
 # their frames held (no FreeFrame, no reuse of desc 0 / the PFN page) until a
