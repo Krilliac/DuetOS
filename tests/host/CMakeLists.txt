@@ -10801,6 +10801,9 @@ host_kernel_function_optional(dp_pci_msix_mcfg_bounds drivers/pci/pci.cpp "bool 
 host_kernel_function(dp_pci_msix_mcfg_bounds drivers/pci/pci.cpp "bool PciMsixFind" dppci_msix_find)
 host_kernel_function(dp_pci_msix_mcfg_bounds drivers/pci/pci.cpp "::duetos::core::Result<MsixTableMap> MapMsixTable" dppci_map_msix_table)
 host_kernel_function(dp_pci_msix_mcfg_bounds drivers/pci/pci.cpp "void MapMcfgRecord" dppci_map_mcfg_record)
+host_kernel_function(dp_pci_msix_mcfg_bounds drivers/pci/pci.cpp "const Bar* EnumerationBars" dppci_enumeration_bars)
+host_kernel_function(dp_pci_msix_mcfg_bounds drivers/pci/pci.cpp "void EnumerateHoldingCycle" dppci_enumerate)
+host_kernel_function(dp_pci_msix_mcfg_bounds drivers/pci/pci.cpp "void TeardownHoldingCycle" dppci_teardown)
 endif()
 
 add_host_test(dp_psp_bme_fence)
