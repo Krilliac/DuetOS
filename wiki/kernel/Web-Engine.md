@@ -270,10 +270,10 @@ failed, and beside typed or waiting text the bar shows the globe.
   `g_new_tab_pending`: the bar is cleared, focused and the new tab's from that
   moment, and `BrowserTick` opens the tab with whatever was typed when the
   fetch token is free (`OpenPendingNewTabLocked`). Enter before the tab could
-  open queues the address for the new tab. Esc in that bar takes the request
-  back. An address that was waiting in the old tab is dropped, as Stop drops
-  it; the old tab keeps the address it was loading and loads it again when it
-  is selected.
+  open queues the address for the new tab. Stop, or Esc in that bar or on the
+  page, takes the request back (`ForgetQueuedNavigation`). An address that was
+  waiting in the old tab is dropped, as Stop drops it; the old tab keeps the
+  address it was loading and loads it again when it is selected.
 - An address or a new tab that waits belongs to the session it was typed in:
   `BrowserTick` follows a shell `su` / `login` (`LoginDesktopFollowSession`)
   before it starts either, and the reset drops both.
@@ -283,6 +283,14 @@ failed, and beside typed or waiting text the bar shows the globe.
 - While a page loads the body shows "Fetching... please wait." and under it
   the status line: what the load is doing, or what is waiting for it to end
   ("Stopping the page that was loading...").
+- The History / Bookmarks list stays on screen when a load starts under it (F5),
+  because it keeps the keyboard; the load's status line moves into the list's
+  footer. Esc closes the list, a second Esc stops the load. The painter and
+  the double-click share the row geometry (`ListVisibleRows`, `ListFirstRow`),
+  so only a row that is painted can be opened: not one cut off by the window,
+  behind the Library or the Assistant, or under the "Arm access" dialog.
+- Mark (M) says "bookmarked" only when the list is on disk; otherwise the
+  status line keeps the reason `SaveBookmarks` gave.
 - Reload (R, F5, Ctrl+R, the button) after a failed or stopped load retries the
   tab's address: such a load never reached the history.
 - Every copy the browser makes is stored with `WindowClipboardSetTextUntrusted`
@@ -334,8 +342,9 @@ scheme.
 Tests: `test_text_edit_core`, `test_browser_omnibox_keys`,
 `test_browser_address_bar` (the real `SubmitUrlBar`, `CancelUrlBar`,
 `BrowserFeedChar`, `RunKeyRoute`, `Reload`, `NavigateBackForward`, the tab
-switches, `BookmarkCurrent`, the lock and the address lines of `StartFetch` /
-`DoFetch`, cut out of `browser.cpp`),
+switches, `BookmarkCurrent`, `SaveBookmarks`, `DrawList`, `BrowserOnDoubleClick`,
+`DrawFn`'s choice of what fills the body pane, the lock and the address lines of
+`StartFetch` / `DoFetch`, cut out of `browser.cpp`),
 `test_browser_page_canvas`, and check 1 of `OmniboxSelfTest` at boot. Home and
 End reach the bar from a USB keyboard through the HID navigation-key mapping
 ([Input](../drivers/Input.md), `test_hid_keyboard_nav_keys`).

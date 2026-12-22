@@ -358,6 +358,7 @@ constexpr u32 kUrlBarH = kRowH + 4U;
 constexpr u32 kUrlBarPadX = 4U;
 constexpr u32 kStatusRowH = kRowH + 2U;
 constexpr u32 kFooterH = 12U;
+constexpr u32 kListTitleH = 4U + kRowH * 2U; // title band of the History / Bookmarks list
 // Tab strip band above the toolbar (shell redesign Phase 1). The existing
 // toolbar/url/status chrome is anchored kTabStripH lower; the strip is
 // painted in [cy, cy+kTabStripH].
@@ -938,7 +939,7 @@ void RefreshFooterText()
 // Forward declarations.
 void DoFetch(const char* url);
 void RescanBookmarks();
-void SaveBookmarks();
+bool SaveBookmarks();
 bool TryParseDottedQuad(const char* host, net::Ipv4Address* out);
 void ResolveUrl(const char* base, const char* ref, char* out, u32 cap);
 void BuildLinkRects(const char* page_url);
@@ -1041,10 +1042,14 @@ void SetMode(Mode next)
     g_state.mode = next;
 }
 
-// Stop, Esc: forget an address that was waiting for the load in flight to
-// end. The bar had been showing it, so it goes back to the tab's address.
+// Stop, Esc: forget what was waiting for the load in flight to end, a new tab
+// (Ctrl+T) or an address. The bar had been showing the address, so it goes
+// back to the tab's own.
 void ForgetQueuedNavigation()
 {
+    if (g_state.fetch_in_flight && (g_new_tab_pending || g_queued_nav[0] != '\0'))
+        StatusSet("Stopping the page that was loading..."); // no longer "... to open a new tab"
+    g_new_tab_pending = false;
     if (g_queued_nav[0] == '\0')
         return;
     g_queued_nav[0] = '\0';
@@ -1449,10 +1454,15 @@ void HistoryPush(const char* url)
         --g_state.history_count;
         if (g_state.history_idx > 0)
             --g_state.history_idx;
+        // A page can land under the open History list: stay on the same entry.
+        if (g_state.mode == Mode::History && g_state.list_selection > 0)
+            --g_state.list_selection;
     }
     StrCopyCap(g_state.history[g_state.history_count], kUrlCap, url);
     ++g_state.history_count;
     g_state.history_idx = g_state.history_count;
+    if (g_state.mode == Mode::History && g_state.list_selection >= g_state.history_count)
+        g_state.list_selection = g_state.history_count - 1;
 }
 
 // ---------------------------------------------------------------
@@ -1528,18 +1538,23 @@ void RescanBookmarks()
     mm::KFree(tmp);
 }
 
-void SaveBookmarks()
+// Write the list to this user's bookmark file. False when it is not on disk;
+// the status line then says why.
+bool SaveBookmarks()
 {
     namespace fat = fs::fat32;
     const fat::Volume* v = fat::Fat32Volume(0);
     if (v == nullptr)
-        return;
+    {
+        StatusSet("no disk; bookmarks not saved");
+        return false;
+    }
     // A su / login since the list was bound to the session: it is the
     // previous user's (BrowserResetForLogout drops it), so it is not saved.
     if (core::LoginDesktopFollowSession())
     {
         StatusSet("session changed; bookmarks not saved");
-        return;
+        return false;
     }
     char dst[user_scope::kUserScopePathCap];
     char tmp_path[user_scope::kUserScopePathCap];
@@ -1550,24 +1565,27 @@ void SaveBookmarks()
         !user_scope::UserScopedPath(kBookmarkDir, user, true, tmp_path, sizeof(tmp_path)))
     {
         StatusSet("no desktop session; bookmarks not saved");
-        return;
+        return false;
     }
     if (!user_scope::RecoverFatBackup(dst))
     {
         StatusSet("bookmarks backup recovery failed; not saved");
-        return;
+        return false;
     }
     if (!user_scope::CheckExistingDocOwner(dst, user))
     {
         StatusSet("bookmarks owner mismatch; not saved");
-        return;
+        return false;
     }
     // 32 * 260 + owner header — heap-allocate so the kernel stack stays small.
     constexpr u64 kBufBytes =
         static_cast<u64>(kBookmarkCap) * (kUrlCap + 4) + user_scope::kOwnerHeaderPrefixLen + core::kAuthNameMax + 4u;
     char* buf = static_cast<char*>(mm::KMalloc(kBufBytes));
     if (buf == nullptr)
-        return;
+    {
+        StatusSet("out of memory; bookmarks not saved");
+        return false;
+    }
     u32 off = 0;
     for (u32 i = 0; i < user_scope::kOwnerHeaderPrefixLen && off + 1 < kBufBytes; ++i)
         buf[off++] = user_scope::kOwnerHeaderPrefix[i];
@@ -1585,9 +1603,11 @@ void SaveBookmarks()
         if (off + 1 < kBufBytes)
             buf[off++] = '\n';
     }
-    if (!user_scope::EnsureFatDir(kBookmarkDir) || !user_scope::FatWriteAtomic(tmp_path, dst, buf, off))
+    const bool saved = user_scope::EnsureFatDir(kBookmarkDir) && user_scope::FatWriteAtomic(tmp_path, dst, buf, off);
+    if (!saved)
         StatusSet("bookmarks not saved (disk error)");
     mm::KFree(buf);
+    return saved;
 }
 
 bool BookmarkContains(const char* url)
@@ -5155,35 +5175,54 @@ void DrawBody(u32 cx, u32 cy, u32 cw, u32 ch, u32 fg, u32 bg)
     }
 }
 
-void DrawList(u32 cx, u32 cy, u32 cw, u32 ch, const char* title, char list[][kUrlCap], u32 count, u32 fg, u32 dim,
-              u32 bg)
+// The full-pane History / Bookmarks list: how many whole rows fit between its
+// title and the footer of the content pane, and which entry is in the first of
+// them (the selected one stays in view). The painter and the double-click share
+// both, so only a row on screen can be hit.
+u32 ListVisibleRows(const Rect& content)
+{
+    const u32 used = kListTitleH + kFooterH;
+    return (content.h > used) ? (content.h - used) / kRowH : 0;
+}
+
+u32 ListFirstRow(u32 count, u32 visible)
+{
+    if (visible == 0 || count <= visible || g_state.list_selection < visible)
+        return 0;
+    return g_state.list_selection - (visible - 1);
+}
+
+void DrawList(const Rect& content, const char* title, char list[][kUrlCap], u32 count, u32 fg, u32 dim, u32 bg)
 {
     const auto pal = ActiveBrowserPalette();
-    const u32 right = (cw > 8u) ? cx + cw - 4u : cx;
-    const u32 bottom = cy + ch;
-    DrawTextFit(cx + 4, cy + 4, title, right, bottom, fg, bg);
+    const u32 right = (content.w > 8u) ? content.x + content.w - 4u : content.x;
+    const u32 bottom = content.y + ((content.h > kFooterH) ? content.h - kFooterH : 0);
+    const u32 tx = content.x + 4;
+    DrawTextFit(tx, content.y + 4, title, right, bottom, fg, bg);
+    // A page can load under the open list (F5): what the load is doing goes
+    // into the footer, the list stays, because it still takes the keys.
+    if (g_state.fetch_in_flight)
+        DrawTextFit(tx, bottom + 2, g_state.status, right, content.y + content.h, dim, bg);
+    const u32 top = content.y + kListTitleH;
     if (count == 0)
     {
-        DrawTextFit(cx + 4, cy + 4 + kRowH * 2, "(empty)", right, bottom, dim, bg);
+        DrawTextFit(tx, top, "(empty)", right, bottom, dim, bg);
         return;
     }
-    const u32 top = cy + 4 + kRowH * 2;
-    const u32 max_rows = (ch > (top - cy) + kRowH) ? (ch - (top - cy)) / kRowH : 0;
-    u32 first = 0;
-    if (count > max_rows && g_state.list_selection >= max_rows)
-        first = g_state.list_selection - (max_rows - 1);
-    for (u32 i = 0; i < max_rows && first + i < count; ++i)
+    const u32 visible = ListVisibleRows(content);
+    const u32 first = ListFirstRow(count, visible);
+    for (u32 i = 0; i < visible && first + i < count; ++i)
     {
         const u32 idx = first + i;
         const u32 y = top + i * kRowH;
         if (idx == g_state.list_selection)
         {
-            FramebufferFillRect(cx, y, cw, kRowH, pal.row_sel);
-            DrawTextFit(cx + 4, y + 1, list[idx], right, bottom, pal.ink_bright, pal.row_sel);
+            FramebufferFillRect(content.x, y, content.w, kRowH, pal.row_sel);
+            DrawTextFit(tx, y + 1, list[idx], right, bottom, pal.ink_bright, pal.row_sel);
         }
         else
         {
-            DrawTextFit(cx + 4, y + 1, list[idx], right, bottom, fg, bg);
+            DrawTextFit(tx, y + 1, list[idx], right, bottom, fg, bg);
         }
     }
 }
@@ -6592,25 +6631,25 @@ void DrawFn(u32 cx, u32 cy, u32 cw, u32 ch, void* /*cookie*/)
     const Rect body{cx, cy + top_band, cw, (ch > top_band) ? ch - top_band : 0U};
     const Rect contentRect = DockSurface::ReflowContentRect(body, g_assistant, g_library);
 
-    if (g_state.fetch_in_flight)
+    // The lists come first: they take keys and clicks while a page loads too
+    // (F5 with a list open), so they must be what the user sees.
+    if (g_state.mode == Mode::History)
+    {
+        DrawList(contentRect, "HISTORY (Enter:load Esc:back):", g_state.history, g_state.history_count, fg, dim, bg);
+    }
+    else if (g_state.mode == Mode::Bookmarks)
+    {
+        DrawList(contentRect, "BOOKMARKS (Enter:load X:remove Esc:back):", g_state.bookmarks, g_state.bookmark_count,
+                 fg, dim, bg);
+    }
+    else if (g_state.fetch_in_flight)
     {
         const u32 text_right = contentRect.x + contentRect.w;
         const u32 text_bottom = contentRect.y + contentRect.h;
         DrawTextFit(contentRect.x + 4, contentRect.y + 4, "Fetching... please wait.", text_right, text_bottom, dim, bg);
         // What the load is doing, or what waits for it to end (Enter or
-        // Ctrl+T during a load): the status line is not painted anywhere else
-        // while a page loads.
+        // Ctrl+T during a load).
         DrawTextFit(contentRect.x + 4, contentRect.y + 22, g_state.status, text_right, text_bottom, dim, bg);
-    }
-    else if (g_state.mode == Mode::History)
-    {
-        DrawList(contentRect.x, contentRect.y, contentRect.w, (contentRect.h > kFooterH) ? contentRect.h - kFooterH : 0,
-                 "HISTORY (Enter:load Esc:back):", g_state.history, g_state.history_count, fg, dim, bg);
-    }
-    else if (g_state.mode == Mode::Bookmarks)
-    {
-        DrawList(contentRect.x, contentRect.y, contentRect.w, (contentRect.h > kFooterH) ? contentRect.h - kFooterH : 0,
-                 "BOOKMARKS (Enter:load X:remove Esc:back):", g_state.bookmarks, g_state.bookmark_count, fg, dim, bg);
     }
     else if (ShowStartPage())
     {
@@ -7321,8 +7360,8 @@ void BookmarkCurrent()
     }
     StrCopyCap(g_state.bookmarks[g_state.bookmark_count], kUrlCap, address);
     ++g_state.bookmark_count;
-    SaveBookmarks();
-    StatusSet("bookmarked");
+    if (SaveBookmarks())
+        StatusSet("bookmarked");
 }
 
 void BookmarkRemoveSelected()
@@ -7337,7 +7376,7 @@ void BookmarkRemoveSelected()
     --g_state.bookmark_count;
     if (g_state.list_selection >= g_state.bookmark_count && g_state.list_selection > 0)
         --g_state.list_selection;
-    SaveBookmarks();
+    (void)SaveBookmarks(); // a failure is in the status line
 }
 
 // Focus the address bar (a click on it, Ctrl+L, Tab / U, a new tab). The whole
@@ -7583,7 +7622,6 @@ void SubmitUrlBar()
 // new tab that was waiting for it: until it opens, this bar is all of it.
 void CancelUrlBar()
 {
-    g_new_tab_pending = false;
     SetMode(Mode::View);
     if (g_state.fetch_in_flight)
         g_state.stop_requested = true;
@@ -8705,29 +8743,27 @@ bool UrlIsPrivileged(const duetos::web::priv::PrivOriginPolicy& policy, const ch
 
 bool BrowserOnDoubleClick(duetos::u32 sx, duetos::u32 sy)
 {
-    (void)sx;
     // Only meaningful in Bookmarks mode — DC follows the hit row.
     // History mode could mirror this but isn't on the v1 critical
     // path (less common navigation pattern).
-    if (g_state.mode != Mode::Bookmarks || g_state.bookmark_count == 0)
+    if (g_state.mode != Mode::Bookmarks || g_priv_confirm)
         return false;
     duetos::u32 client_x = 0, client_y = 0, client_w = 0, client_h = 0;
     if (!BrowserClientRect(&client_x, &client_y, &client_w, &client_h))
         return false;
+    // The row under the pointer, if one is painted there: inside the pane the
+    // docked panels leave, not under a floating one, not cut off at the end.
     const u32 top_band = kTabStripH + kToolbarH + kUrlBarH + kStatusRowH + PrivRibbonH();
-    const u32 list_y0 = client_y + top_band + 4 + kRowH * 2;
-    if (sy < list_y0)
+    const Rect body{client_x, client_y + top_band, client_w, (client_h > top_band) ? client_h - top_band : 0U};
+    if (g_library.SurfaceRect(body).Contains(sx, sy) || g_assistant.SurfaceRect(body).Contains(sx, sy))
         return false;
-    const u32 row = (sy - list_y0) / kRowH;
-    // Re-derive `first` the same way DrawList does so the hit row
-    // matches what's painted.
-    const u32 list_h = (client_h > top_band + kFooterH) ? (client_h - top_band - kFooterH) : 0U;
-    const u32 max_rows_h = (list_h > 4 + kRowH * 2) ? (list_h - (4 + kRowH * 2)) / kRowH : 0U;
-    u32 first = 0;
-    if (g_state.bookmark_count > max_rows_h && g_state.list_selection >= max_rows_h)
-        first = g_state.list_selection - (max_rows_h - 1);
-    const u32 idx = first + row;
-    if (idx >= g_state.bookmark_count)
+    const Rect content = DockSurface::ReflowContentRect(body, g_assistant, g_library);
+    if (!content.Contains(sx, sy) || sy < content.y + kListTitleH)
+        return false;
+    const u32 visible = ListVisibleRows(content);
+    const u32 row = (sy - content.y - kListTitleH) / kRowH;
+    const u32 idx = ListFirstRow(g_state.bookmark_count, visible) + row;
+    if (row >= visible || idx >= g_state.bookmark_count)
         return false;
     char tmp[kUrlCap];
     StrCopyCap(tmp, kUrlCap, g_state.bookmarks[idx]);

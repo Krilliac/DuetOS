@@ -1033,7 +1033,7 @@ void TestRemainingSourceContracts()
     EXPECT_TRUE(Before(notes_save, "RecoverFatBackup(dst)", "CheckExistingDocOwner(dst, user)"));
 
     const std::string browser_src = ReadSrc("kernel/apps/browser.cpp");
-    const std::string save_bm = FuncBody(browser_src, "void SaveBookmarks()");
+    const std::string save_bm = FuncBody(browser_src, "bool SaveBookmarks()");
     EXPECT_TRUE(!save_bm.empty());
     EXPECT_TRUE(Before(save_bm, "RecoverFatBackup(dst)", "CheckExistingDocOwner(dst, user)"));
 

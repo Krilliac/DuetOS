@@ -239,6 +239,7 @@ constexpr u32 kNoLink = 0xFFFFFFFFu;
 constexpr u32 kBookmarkCap = 32;
 constexpr u32 kRowH = 10;
 constexpr u32 kFooterH = 12;
+constexpr u32 kListTitleH = 4 + kRowH * 2;
 constexpr char kBookmarkDir[] = "BOOKMARK";
 using duetos::drivers::input::kKeyArrowDown;
 using duetos::drivers::input::kKeyArrowUp;
@@ -486,7 +487,6 @@ bool MaybeReflowForDockChange()
 
 void RescanBookmarks() {}
 
-auto
 #include "ab_save_bookmarks.inc"
 
 // Keys BrowserFeedChar hands on that these tests do not press.
