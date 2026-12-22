@@ -10,12 +10,17 @@
 // waits when the tab changes, the bookmark (R3-4, SV-1) and the lock (SV-2).
 // Fourth review: the body pane DrawFn paints against the keys and clicks the
 // History / Bookmarks lists take (R4-1), a bookmark that could not be saved
-// (R4-2), and Stop against a new tab that waits (SV3-2).
+// (R4-2), and Stop against a new tab that waits (SV3-2). Fifth review: a landed
+// page and the lists show what Mark and Remove did (R5-1), and the presses of a
+// double-click, in the order the desktop delivers them, act on one thing (R5-2).
 
 #include "apps/browser/dock_surface.h"
 #include "apps/browser/key_route.h"
 #include "apps/browser/omnibox_classify.h"
 #include "apps/browser/page_source.h"
+#if __has_include("apps/browser/press_guard.h")
+#include "apps/browser/press_guard.h"
+#endif
 #include "apps/browser/tab_strip.h"
 #include "apps/browser/url_origin.h"
 #include "apps/text_edit_core.h"
@@ -32,8 +37,24 @@ std::string g_clipText;
 bool g_clipUntrusted = false;
 } // namespace
 
+namespace
+{
+duetos::u64 g_now = 1000;       // timer ticks, 10 ms each
+duetos::u32 g_topmostWindow = 1; // the window under the pointer; the browser is 1
+} // namespace
+
 namespace duetos::drivers::video
 {
+duetos::u32 WindowDoubleClickTicks()
+{
+    return 50;
+}
+
+duetos::u32 WindowTopmostAt(duetos::u32, duetos::u32)
+{
+    return g_topmostWindow;
+}
+
 void WindowClipboardSetText(const char* text)
 {
     g_clipText = text;
@@ -211,6 +232,10 @@ namespace duetos::arch
 {
 void SerialWrite(const char*) {}
 void SerialWriteHex(duetos::u64) {}
+duetos::u64 TimerTicks()
+{
+    return g_now;
+}
 } // namespace duetos::arch
 
 namespace duetos::apps::browser
@@ -271,6 +296,7 @@ enum class Mode : u8
 
 struct State
 {
+    u32 handle = 1;
     Mode mode;
     char url[kUrlCap];
     u32 url_len;
@@ -343,6 +369,17 @@ bool g_logout_teardown_pending = false;
 TabRuntime g_tab_runtimes[kMaxTabs] = {};
 FakePriv g_priv;
 bool g_priv_confirm = false;
+i32 g_priv_confirm_idx = 0;
+u32 g_armed = 0; // times "Arm access" took effect
+char g_notice[kStatusCap] = {};
+u32 g_page_serial = 0;
+u64 g_history_moved_tick = 0;
+LibrarySection g_library_section = LibrarySection::Bookmarks;
+u32 g_library_scroll = 0;
+DownloadLog g_downloads{};
+#if __has_include("apps/browser/press_guard.h")
+PressGuard g_press_guard;
+#endif
 i32 g_pending_restore_scroll_y = 0;
 DockSurface g_assistant;
 DockSurface g_library;
@@ -369,11 +406,14 @@ u32 ActiveTabHandleId()
 #include "ab_str_len.inc"
 #include "ab_str_eqi.inc"
 #include "ab_str_copy_cap.inc"
+#include "ab_str_append.inc"
 
 void StatusSet(const char* msg)
 {
     StrCopyCap(g_state.status, kStatusCap, msg);
 }
+
+#include "ab_notice_set.inc"
 
 void DeriveTabTitleFromUrl(const char* url, char* out, u32 cap)
 {
@@ -494,6 +534,27 @@ void HandleAssistantEditChar(char) {}
 void BrowserOpenLibraryBookmarks() {}
 #include "ab_bookmark_remove.inc"
 void SaveDownload() {}
+#include "ab_library_item_count.inc"
+#include "ab_priv_dialog_rect.inc"
+#include "ab_priv_yes_rect.inc"
+constexpr u32 kPrivConfirmOriginCap = 128;
+constexpr u32 kPrivConfirmWordsCap = 128;
+bool PrivConfirmDescribe(char*, u32, char*, u32)
+{
+    return true;
+}
+bool PrivArmAffordanceVisible()
+{
+    return true;
+}
+i32 PageMatchPrivilegedOrigin(const char*, bool, bool, const priv::SpkiPin&, const void*)
+{
+    return g_priv_confirm_idx;
+}
+void PrivArm()
+{
+    ++g_armed;
+}
 void FocusCycleLink(bool) {}
 void FollowLink(u32) {}
 bool BrowserFeedArrow(u16)
@@ -526,6 +587,7 @@ void RenderWelcomePage()
     static const char kWelcome = 0;
     g_state.render_ready = true;
     g_state.render_dl = &kWelcome;
+    ++g_page_serial; // RenderPage
     ++g_welcomeRenders;
 }
 
@@ -570,6 +632,8 @@ void StartFetch(const char* url)
 #include "ab_feed_char.inc"
 #include "ab_list_visible_rows.inc"
 #include "ab_list_first_row.inc"
+#include "ab_press_spot_at.inc"
+#include "ab_press_admitted.inc"
 #include "ab_double_click.inc"
 #include "ab_click_reload.inc"
 #include "ab_bar_names_secure_page.inc"
@@ -601,6 +665,7 @@ void BrowserResetForLogout()
     g_queued_nav[0] = '\0';
     g_new_tab_pending = false;
     g_url_edit = duetos::apps::LineEdit{};
+    g_notice[0] = '\0';
 }
 
 // BrowserTick once the fetch token is free: the real lines that start what
@@ -667,6 +732,7 @@ void DrawBody(u32 x, u32 y, u32, u32, u32, u32)
 }
 
 #include "ab_draw_list.inc"
+#include "ab_draw_notice.inc"
 
 // DrawFn's choice of what fills the body pane: the real lines.
 void PaintBody()
@@ -679,6 +745,16 @@ void PaintBody()
     const Rect body{cx, cy + top_band, cw, (ch > top_band) ? ch - top_band : 0U};
     constexpr u32 fg = 3, dim = 4, bg = 5;
 #include "ab_paint_body_span.inc"
+}
+
+bool PartOnScreen(const char* part)
+{
+    for (const PaintedLine& line : g_painted)
+    {
+        if (line.text.find(part) != std::string::npos)
+            return true;
+    }
+    return false;
 }
 
 bool OnScreen(const char* text)
@@ -701,6 +777,72 @@ std::string RowAt(u32 y)
             return line.text;
     }
     return "";
+}
+
+// ---- the mouse --------------------------------------------------------------
+
+#include "ab_library_click.inc"
+
+u32 g_pagePresses = 0; // presses that reached the page or what else is in the pane
+bool g_clickPending = false;
+u32 g_clickX = 0, g_clickY = 0;
+u64 g_clickTick = 0;
+
+// BrowserMouseInput for a press: its real lines up to and including the modal
+// dialog, then the panels in their order. (The bars and the ribbon do nothing
+// here.)
+void Press(u32 cx, u32 cy)
+{
+    u32 client_x = 0, client_y = 0, client_w = 0, client_h = 0;
+    g_windowShown = true;
+    if (!BrowserClientRect(&client_x, &client_y, &client_w, &client_h))
+        return;
+    const u32 client_right = client_x + client_w;
+    const u32 client_bottom = client_y + client_h;
+    const bool press_edge = true;
+#include "ab_inside_window_span.inc"
+#include "ab_press_top_span.inc"
+        if (cy < client_y + kTabStripH + kToolbarH)
+            return;
+        const u32 body_top = client_y + kTabStripH + kToolbarH;
+        if (HandleLibraryClick(Rect{client_x, body_top, client_w, client_bottom - body_top}, cx, cy))
+            return;
+        ++g_pagePresses;
+    }
+}
+
+// The desktop's native-window click path (boot_tasks.cpp): the second press at
+// the same pixel goes to BrowserOnDoubleClick first and to the mouse handler
+// after it.
+void Click(u32 cx, u32 cy)
+{
+    g_now += 10;
+    if (g_clickPending && g_clickX == cx && g_clickY == cy && g_now - g_clickTick <= 50)
+    {
+        (void)BrowserOnDoubleClick(cx, cy);
+        g_clickPending = false;
+    }
+    else
+    {
+        g_clickPending = true;
+        g_clickX = cx;
+        g_clickY = cy;
+        g_clickTick = g_now;
+    }
+    Press(cx, cy);
+}
+
+// The next press belongs to no earlier one.
+void Pause()
+{
+    g_now += 1000;
+}
+
+void DoubleClick(u32 cx, u32 cy)
+{
+    Pause();
+    Click(cx, cy);
+    Click(cx, cy);
 }
 
 // ---- the fetch worker, as far as addresses go ------------------------------
@@ -735,6 +877,7 @@ void WorkerLands(const char* final_url_in)
     g_state.render_dl = &kRenderedPage;
     g_state.page_ctx = &kRenderedPage;
     g_state.page_doc = &kRenderedPage;
+    ++g_page_serial; // RenderPage
     if (!is_history_replay)
         HistoryPush(effective_url);
     g_state.fetch_in_flight = false;
@@ -802,6 +945,13 @@ void ResetBrowser()
     g_assistantQuestion.clear();
     g_clipText.clear();
     g_clipUntrusted = false;
+    g_notice[0] = '\0';
+    g_armed = 0;
+    g_topmostWindow = 1;
+    g_library_section = LibrarySection::Bookmarks;
+    g_library_scroll = 0;
+    g_downloads.Clear();
+    Pause();
 }
 
 const char* TabAddress()
@@ -1504,7 +1654,7 @@ void TestDoubleClickOnABookmarkDuringALoadGoesThereNext()
     Reload();
     WorkerBegins();
     g_windowShown = true;
-    EXPECT_TRUE(BrowserOnDoubleClick(20, kTabStripH + kToolbarH + 4 + kRowH * 2 + 1));
+    DoubleClick(20, kTabStripH + kToolbarH + 4 + kRowH * 2 + 1);
     EXPECT_TRUE(g_state.mode == Mode::View);
     WorkerFailsOrStops();
     EXPECT_TRUE(Tick());
@@ -1629,7 +1779,8 @@ void TestBookmarkIsTheTabsAddress()
     EXPECT_EQ(g_state.bookmark_count, 1u);
     EXPECT_STREQ(g_state.bookmarks[0], kPageA);
     EXPECT_TRUE(g_savedFile == std::string("#duetos-owner:ada\n") + kPageA + "\n");
-    EXPECT_STREQ(g_state.status, "bookmarked");
+    PaintBody();
+    EXPECT_TRUE(OnScreen("bookmarked"));
 
     ResetBrowser();
     Load(kPageA);
@@ -1740,6 +1891,8 @@ void TestAListThatTakesKeysIsOnScreenDuringALoad()
 // the privilege dialog. Checked for every pixel line of a short window.
 void DoubleClickEveryLine(u32 x, bool listVisibleAtX, u32 selection)
 {
+    const DockSurface library = g_library;
+    const bool confirm = g_priv_confirm;
     u32 rowLines = 0;
     for (u32 y = 0; y < g_windowH; ++y)
     {
@@ -1750,7 +1903,10 @@ void DoubleClickEveryLine(u32 x, bool listVisibleAtX, u32 selection)
         PaintBody();
         const std::string row = listVisibleAtX ? RowAt(y) : std::string();
         rowLines += row.empty() ? 0u : 1u;
-        const bool opened = BrowserOnDoubleClick(x, y);
+        DoubleClick(x, y);
+        const bool opened = g_queued_nav[0] != '\0';
+        g_library = library; // a press on it may have closed or moved it
+        g_priv_confirm = confirm;
         if (opened != !row.empty() || row != g_queued_nav)
         {
             std::printf("line %u: painted '%s', opened '%s'\n", y, row.c_str(), g_queued_nav);
@@ -1789,12 +1945,12 @@ void TestDoubleClickOpensTheRowUnderThePointer()
     DoubleClickEveryLine(630, false, 0);
     DoubleClickEveryLine(20, true, 0);
     g_library.mode = DockMode::Floating;
-    g_library.floatRect = Rect{300, 60, 200, 140};
+    g_library.floatRect = Rect{300, 0, 200, 140};
     DoubleClickEveryLine(400, false, 0);
     DoubleClickEveryLine(20, true, 0);
     g_library = DockSurface{};
     g_assistant.mode = DockMode::Floating;
-    g_assistant.floatRect = Rect{300, 60, 200, 140};
+    g_assistant.floatRect = Rect{300, 0, 200, 140};
     DoubleClickEveryLine(400, false, 0);
     g_assistant = DockSurface{};
 
@@ -1854,8 +2010,261 @@ void TestBookmarkThatIsNotSavedSaysSo()
         g_saveFault = fault;
         EXPECT_TRUE(BrowserFeedChar('m'));
         EXPECT_STREQ(g_savedFile.c_str(), "");
-        EXPECT_TRUE(std::strstr(g_state.status, "not saved") != nullptr);
+        PaintBody();
+        EXPECT_TRUE(OnScreen("<page>"));
+        EXPECT_TRUE(PartOnScreen("not saved"));
+        EXPECT_FALSE(PartOnScreen("bookmarked"));
     }
+}
+
+// R5-1: what Mark and Remove did is on screen where the user is: under a page
+// that has landed, under a load, in the list; until the tab goes elsewhere.
+void TestAPageAndTheListsShowWhatMarkAndRemoveDid()
+{
+    ResetBrowser();
+    Load(kPageA);
+    PaintBody();
+    const size_t quiet = g_painted.size();
+    EXPECT_TRUE(BrowserFeedChar('m'));
+    PaintBody();
+    EXPECT_TRUE(OnScreen("<page>"));
+    EXPECT_TRUE(OnScreen("bookmarked"));
+    // In the band under the page, which DrawBody leaves free.
+    EXPECT_TRUE(g_painted.back().y >= g_windowH - kFooterH && g_painted.back().y + 8 <= g_windowH);
+    EXPECT_TRUE(BrowserFeedChar('m'));
+    PaintBody();
+    EXPECT_TRUE(OnScreen("already bookmarked"));
+    EXPECT_FALSE(OnScreen("bookmarked"));
+
+    // In the list, for a removal that is on disk and one that is not.
+    EXPECT_TRUE(BrowserFeedChar('l'));
+    g_saveFault = SaveFault::Write;
+    EXPECT_TRUE(BrowserFeedChar('x'));
+    PaintBody();
+    EXPECT_TRUE(OnScreen("(empty)"));
+    EXPECT_TRUE(PartOnScreen("not saved"));
+    g_saveFault = SaveFault::None;
+    StrCopyCap(g_state.bookmarks[0], kUrlCap, kPageB);
+    g_state.bookmark_count = 1;
+    EXPECT_TRUE(BrowserFeedChar('x'));
+    PaintBody();
+    EXPECT_FALSE(PartOnScreen("not saved"));
+    EXPECT_TRUE(OnScreen("bookmark removed"));
+
+    // Gone with the next page.
+    BeginLoad(kPageB);
+    PaintBody();
+    EXPECT_FALSE(OnScreen("bookmark removed"));
+    // Asked for while a page loads.
+    EXPECT_TRUE(BrowserFeedChar('m'));
+    PaintBody();
+    EXPECT_TRUE(OnScreen("bookmarked"));
+    WorkerLands("");
+    PaintBody();
+    EXPECT_TRUE(OnScreen("bookmarked"));
+
+    // Of this tab only, and of this session only.
+    BrowserNewTab();
+    PaintBody();
+    EXPECT_FALSE(OnScreen("bookmarked"));
+    BrowserCycleTab(false);
+    PaintBody();
+    EXPECT_FALSE(OnScreen("bookmarked"));
+    EXPECT_TRUE(OnScreen("<page>"));
+    EXPECT_TRUE(BrowserFeedChar('m'));
+    BrowserCycleTab(false);
+    PaintBody();
+    EXPECT_FALSE(PartOnScreen("bookmarked"));
+    BrowserCycleTab(false);
+    PaintBody();
+    EXPECT_FALSE(PartOnScreen("bookmarked"));
+    RenderWelcomePage();
+    PaintBody();
+    EXPECT_EQ(g_painted.size(), quiet);
+
+    // The start page has no address to mark; a window too low for the band
+    // paints nothing outside itself.
+    ResetBrowser();
+    EXPECT_TRUE(BrowserFeedChar('m'));
+    PaintBody();
+    EXPECT_TRUE(OnScreen("no URL to bookmark"));
+    for (g_windowH = 0; g_windowH < 90; ++g_windowH)
+    {
+        PaintBody();
+        for (const PaintedLine& line : g_painted)
+            EXPECT_TRUE(line.text[0] == '<' || line.y + 8 <= g_windowH);
+    }
+}
+
+// R5-2: whatever a double-click starts on, it stays with. For every pixel of a
+// small window the row that opens is the one that was painted there before the
+// first press, and the page under a panel gets nothing.
+void TestADoubleClickStaysWithWhatItStartedOn()
+{
+    ResetBrowser();
+    BeginLoad(kSlowPage);
+    for (u32 i = 0; i < kBookmarkCap; ++i)
+        StrCopyCap(g_state.bookmarks[i], kUrlCap, ("https://b.example/" + std::to_string(i)).c_str());
+    g_state.bookmark_count = kBookmarkCap;
+    g_windowH = 260;
+    u32 rows = 0, covered = 0, wrong = 0;
+    for (u32 y = 0; y < g_windowH; ++y)
+    {
+        for (u32 x = 0; x < 640; x += 5)
+        {
+            const Rect body{0, kTabStripH + kToolbarH, 640, g_windowH - kTabStripH - kToolbarH};
+            g_queued_nav[0] = '\0';
+            StrCopyCap(g_state.url, kUrlCap, "");
+            g_state.mode = Mode::Bookmarks;
+            g_state.list_selection = 0;
+            g_library = DockSurface{};
+            g_library_section = LibrarySection::Downloads; // no rows of its own
+            g_library.SummonWithSize(body, 42, 62, 220, 170);
+            const bool under = g_library.SurfaceRect(body).Contains(x, y);
+            PaintBody();
+            const std::string row = under ? "" : RowAt(y);
+            rows += row.empty() ? 0u : 1u;
+            covered += under ? 1u : 0u;
+            DoubleClick(x, y);
+            if (row != g_queued_nav && wrong++ == 0)
+                std::printf("%u,%u: painted '%s', opened '%s'\n", x, y, row.c_str(), g_queued_nav);
+        }
+    }
+    EXPECT_EQ(wrong, 0u);
+    EXPECT_TRUE(rows > 1000 && covered > 1000);
+
+    // The same X over a page: the second press, and a third, do not follow the
+    // link behind it. A later one does, and one beside it.
+    ResetBrowser();
+    Load(kPageA);
+    const Rect body{0, kTabStripH + kToolbarH, 640, 480 - kTabStripH - kToolbarH};
+    g_library.SummonWithSize(body, 42, 62, 220, 170);
+    const Rect x = g_library.CloseBtnRect(body);
+    g_pagePresses = 0;
+    DoubleClick(x.x + 5, x.y + 5);
+    Click(x.x + 6, x.y + 7);
+    Click(x.x + 6, x.y + 7);
+    EXPECT_TRUE(g_library.mode == DockMode::Hidden);
+    EXPECT_EQ(g_pagePresses, 0u);
+    Click(x.x - 40, x.y + 5);
+    EXPECT_EQ(g_pagePresses, 1u);
+    Pause();
+    Click(x.x + 5, x.y + 5);
+    EXPECT_EQ(g_pagePresses, 2u);
+    Click(x.x + 5, x.y + 5); // a double-click in the page is the page's
+    EXPECT_EQ(g_pagePresses, 3u);
+
+    // Undocking moves the panel away from under the pointer.
+    g_library.mode = DockMode::Docked;
+    g_library.edge = DockEdge::Left;
+    const Rect toggle = g_library.DockToggleBtnRect(body);
+    g_pagePresses = 0;
+    DoubleClick(toggle.x + 5, toggle.y + 5);
+    EXPECT_TRUE(g_library.mode == DockMode::Floating);
+    EXPECT_EQ(g_pagePresses, 0u);
+}
+
+// R5-2: the "Arm access" dialog. It is answered by a press that was aimed at
+// it, and its Cancel does not reach what is behind it.
+void TestTheArmDialogTakesOnlyPressesAimedAtIt()
+{
+    const Rect body{0, kTabStripH + kToolbarH, 640, 480 - kTabStripH - kToolbarH};
+    const Rect dialog = PrivConfirmDialogRect(body);
+    const Rect yes = PrivConfirmYesRect(dialog);
+    const u32 cancelX = dialog.x + dialog.w - 60;
+
+    // Cancel, twice, over a page and over the list.
+    ResetBrowser();
+    Load(kPageA);
+    g_priv_confirm = true;
+    g_pagePresses = 0;
+    DoubleClick(cancelX, yes.y + 5);
+    EXPECT_FALSE(g_priv_confirm);
+    EXPECT_EQ(g_pagePresses, 0u);
+    StrCopyCap(g_state.bookmarks[0], kUrlCap, kPageB);
+    g_state.bookmark_count = 1;
+    EXPECT_TRUE(BrowserFeedChar('l'));
+    g_priv_confirm = true;
+    const u32 starts = g_fetchStarts;
+    DoubleClick(dialog.x + 5, body.y + kListTitleH + 2);
+    EXPECT_FALSE(g_priv_confirm);
+    EXPECT_EQ(g_fetchStarts, starts);
+    EXPECT_TRUE(g_state.mode == Mode::Bookmarks);
+
+    // A page the user double-clicks on; the dialog opens between the presses.
+    ResetBrowser();
+    Load(kPageA);
+    Pause();
+    Click(yes.x + 5, yes.y + 5);
+    g_priv_confirm = true;
+    Click(yes.x + 5, yes.y + 5);
+    Click(yes.x + 5, yes.y + 5);
+    EXPECT_EQ(g_armed, 0u);
+    EXPECT_TRUE(g_priv_confirm);
+    Pause();
+    DoubleClick(yes.x + 5, yes.y + 5);
+    EXPECT_EQ(g_armed, 1u);
+    EXPECT_FALSE(g_priv_confirm);
+}
+
+// R5-2, a slow load: what lands under the pointer in the middle of a
+// double-click gets nothing of it, and a history that has just moved by a row
+// opens nothing.
+void TestALandingUnderThePointerIsNotClicked()
+{
+    ResetBrowser();
+    Load(kPageA);
+    g_pagePresses = 0;
+    Pause();
+    Click(200, 200);
+    EXPECT_EQ(g_pagePresses, 1u);
+    Load(kPageB);
+    Click(200, 200);
+    EXPECT_EQ(g_pagePresses, 1u);
+    Pause();
+    Click(200, 200);
+    EXPECT_EQ(g_pagePresses, 2u);
+
+    // The start page's Home tile renders at once.
+    ResetBrowser();
+    g_pagePresses = 0;
+    Pause();
+    Click(200, 200);
+    RenderWelcomePage();
+    Click(200, 200);
+    EXPECT_EQ(g_pagePresses, 1u);
+
+    ResetBrowser();
+    Load(kPageA);
+    Load(kPageB);
+    const Rect body{0, kTabStripH + kToolbarH, 640, 480 - kTabStripH - kToolbarH};
+    g_library.SummonWithSize(body, 42, 62, 220, 170);
+    g_library_section = LibrarySection::History;
+    const Rect second = LibraryRowRect(g_library.SurfaceRect(body), 1);
+    BeginLoad(kSlowPage);
+    Pause();
+    WorkerLands(""); // kPageB was the first row and is the second now
+    const u32 starts = g_fetchStarts;
+    Click(second.x + 5, second.y + 5);
+    EXPECT_EQ(g_fetchStarts, starts);
+    EXPECT_TRUE(g_library.mode == DockMode::Floating);
+    Pause();
+    Click(second.x + 5, second.y + 5);
+    EXPECT_EQ(g_fetchStarts, starts + 1);
+    EXPECT_STREQ(g_lastFetch.c_str(), kPageB);
+}
+
+// A press on a window that lies over the browser is that window's.
+void TestAPressOnAWindowInFrontIsNotTheBrowsers()
+{
+    ResetBrowser();
+    Load(kPageA);
+    g_priv_confirm = true;
+    g_pagePresses = 0;
+    g_topmostWindow = 7;
+    Click(200, 200);
+    EXPECT_TRUE(g_priv_confirm);
+    EXPECT_EQ(g_pagePresses, 0u);
 }
 
 // SV3-2: Stop (Esc on the page, the toolbar's X) takes back a new tab that
@@ -1933,6 +2342,11 @@ int main()
     TestDoubleClickOpensTheRowUnderThePointer();
     TestLandingUnderTheHistoryListKeepsItsSelection();
     TestBookmarkThatIsNotSavedSaysSo();
+    TestAPageAndTheListsShowWhatMarkAndRemoveDid();
+    TestADoubleClickStaysWithWhatItStartedOn();
+    TestTheArmDialogTakesOnlyPressesAimedAtIt();
+    TestALandingUnderThePointerIsNotClicked();
+    TestAPressOnAWindowInFrontIsNotTheBrowsers();
     TestStopTakesBackAWaitingNewTab();
     g_pages.Clear();
     return ::duetos_host_test::finish_main("browser_address_bar");

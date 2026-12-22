@@ -11467,8 +11467,29 @@ host_kernel_function(browser_address_bar apps/browser.cpp "u32 ListVisibleRows" 
 host_kernel_function(browser_address_bar apps/browser.cpp "u32 ListFirstRow" ab_list_first_row)
 fuvm_extract_span(browser_address_bar apps/browser.cpp
     "    const Rect contentRect = DockSurface::ReflowContentRect(body, g_assistant, g_library);"
-    "        DrawBody(contentRect.x, contentRect.y, contentRect.w, contentRect.h, fg, bg);\n    }"
+    "    // Dockable surfaces overlay/dock within `body`."
     ab_paint_body_span
+)
+# Fifth review: what is said under the page, and the presses of a double-click.
+host_kernel_function(browser_address_bar apps/browser.cpp "void StrAppend" ab_str_append)
+host_kernel_function_optional(browser_address_bar apps/browser.cpp "void NoticeSet" ab_notice_set)
+host_kernel_function_optional(browser_address_bar apps/browser.cpp "void DrawNotice" ab_draw_notice)
+host_kernel_function_optional(browser_address_bar apps/browser.cpp "PressSpot PressSpotAt" ab_press_spot_at)
+host_kernel_function_optional(browser_address_bar apps/browser.cpp "bool PressAdmitted" ab_press_admitted)
+host_kernel_function(browser_address_bar apps/browser.cpp "u32 LibraryCurrentItemCount" ab_library_item_count)
+host_kernel_function(browser_address_bar apps/browser.cpp "bool HandleLibraryClick" ab_library_click)
+host_kernel_function(browser_address_bar apps/browser.cpp "Rect PrivConfirmDialogRect" ab_priv_dialog_rect)
+host_kernel_function(browser_address_bar apps/browser.cpp "Rect PrivConfirmYesRect" ab_priv_yes_rect)
+# BrowserMouseInput: whose press it is, and a press up to the modal dialog.
+fuvm_extract_span(browser_address_bar apps/browser.cpp
+    "    const bool inside_window = ("
+    "    // Track in-flight header drag"
+    ab_inside_window_span
+)
+fuvm_extract_span(browser_address_bar apps/browser.cpp
+    "    if (press_edge && inside_window)\n    {"
+    "        // Tab strip band (top)"
+    ab_press_top_span
 )
 # These two have forward declarations, so they are cut by span.
 fuvm_extract_span(browser_address_bar apps/browser.cpp "bool SaveBookmarks()\n{" "\n}" ab_save_bookmarks)
