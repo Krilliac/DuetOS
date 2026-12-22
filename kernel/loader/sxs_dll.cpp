@@ -321,21 +321,33 @@ bool ReadCached(u32 volume, const char* path, const u8** out_bytes, u64* out_len
 // Map `bytes` into `as` at a free base and append it to `set`.
 u64 MapAndAppend(const char* label, const u8* bytes, u64 len, duetos::mm::AddressSpace* as, const DllSet& set)
 {
+    auto report = [&](SxsLoadFailure why)
+    {
+        if (set.failure != nullptr)
+            *set.failure = why;
+    };
     // Refuse cross-bitness SxS loads (e.g. a 64-bit DLL in /LIB while
     // spawning a 32-bit PE32, or vice-versa) using the already-preloaded
     // set's bitness as ground truth.
     if (*set.count > 0 && set.images[0].file != nullptr && set.images[0].file_len > 0)
     {
         if (core::PeIsPe32(bytes, len) != core::PeIsPe32(set.images[0].file, set.images[0].file_len))
+        {
+            report(SxsLoadFailure::BadImage);
             return 0;
+        }
     }
     const core::DllPlacement placed =
         core::DllLoadAtFreeBase(bytes, len, as, set.images, *set.count, set.exe, kDllRollSxs);
     const core::DllLoadResult& loaded = placed.load;
-    if (set.failure != nullptr && loaded.status == core::DllLoadStatus::MapFailed)
-        *set.failure = SxsLoadFailure::NoBase;
     if (loaded.status != core::DllLoadStatus::Ok)
     {
+        auto why = SxsLoadFailure::BadImage;
+        if (placed.no_base)
+            why = SxsLoadFailure::NoBase;
+        else if (loaded.status == core::DllLoadStatus::MapFailed)
+            why = SxsLoadFailure::MapFailed;
+        report(why);
         SerialLineGuard guard;
         SerialWrite("[sxs] DllLoad failed name=\"");
         SerialWrite(label);
@@ -433,7 +445,7 @@ bool CandidateEatMatchesName(const u8* bytes, u64 len, const char* want_name)
     const char* have = core::PeExportsDllName(exp);
     if (have == nullptr || have[0] == '\0')
         return true;
-    auto strip_dll = [](const char* src, char (&dst)[64])
+    auto strip_dll = [](const char* src, char(&dst)[64])
     {
         u32 n = 0;
         while (src[n] != '\0' && n < sizeof(dst) - 1)

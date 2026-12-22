@@ -21,10 +21,16 @@ DllPlacement DllLoadAtFreeBase(const u8* file, u64 file_len, duetos::mm::Address
     {
         const loader::DllBaseRequest request{
             size, preferred, PeIsDynamicBase(file, file_len), PeIsPe32(file, file_len), roll.step, roll.slots};
-        const loader::DllBasePick pick = loader::PickDllBase(
-            request, image_count + 1,
-            [&](u64 i) { return i < image_count ? loader::DllBaseRange{images[i].base_va, images[i].size} : exe; },
-            [] { return RandomU64(); }, [&](u64 lo, u64 hi) { return mm::AddressSpaceUserOccupantEnd(as, lo, hi); });
+        loader::DllBasePick pick{false, 0};
+        // Every candidate for a longer image would read as taken, and the scan
+        // would walk all of user space, under the loader lock, to learn that.
+        if (size <= mm::kMaxOccupantQueryBytes)
+        {
+            auto taken = [&](u64 i)
+            { return i < image_count ? loader::DllBaseRange{images[i].base_va, images[i].size} : exe; };
+            auto busy = [&](u64 lo, u64 hi) { return mm::AddressSpaceUserOccupantEnd(as, lo, hi); };
+            pick = loader::PickDllBase(request, image_count + 1, taken, [] { return RandomU64(); }, busy);
+        }
         if (!pick.found)
         {
             placed.load.status = DllLoadStatus::MapFailed;

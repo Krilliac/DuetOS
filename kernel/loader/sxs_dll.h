@@ -98,7 +98,18 @@ constexpr u32 SxsLoadError(SxsLoadFailure failure)
 {
     constexpr u32 kErrorNotEnoughMemory = 8;
     constexpr u32 kErrorModNotFound = 126;
-    return failure == SxsLoadFailure::NoBase ? kErrorNotEnoughMemory : kErrorModNotFound;
+    constexpr u32 kErrorBadExeFormat = 193;
+    switch (failure)
+    {
+    case SxsLoadFailure::NoBase:
+    case SxsLoadFailure::MapFailed:
+        return kErrorNotEnoughMemory;
+    case SxsLoadFailure::BadImage:
+        return kErrorBadExeFormat;
+    case SxsLoadFailure::None:
+        break;
+    }
+    return kErrorModNotFound;
 }
 
 /// The mutable DLL-resolution set `SpawnPeFile` builds before
@@ -110,7 +121,7 @@ struct DllSet
     u64* count;
     u64 cap;
     DllBaseRange exe{};                // the EXE image, which no DLL may overlap; empty if unknown
-    SxsLoadFailure* failure = nullptr; // written when a DLL was read but not loaded
+    SxsLoadFailure* failure = nullptr; // written when a DLL was read but not loaded; valid after a 0 return
 };
 
 /// How deep a side-by-side dependency chain may go: the .exe is

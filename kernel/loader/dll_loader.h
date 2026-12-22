@@ -155,7 +155,7 @@ struct DllPlacement
 {
     DllLoadResult load; // status MapFailed when no base exists
     u64 delta;          // applied relocation delta
-    bool no_base;       // true: no free range could hold the image, nothing was mapped
+    bool no_base;       // true: no vettable free range could hold the image, nothing was mapped
 };
 
 /// `DllLoad` at a base from `loader::PickDllBase`: clear of `images`, of the

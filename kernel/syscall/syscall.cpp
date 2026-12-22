@@ -3628,8 +3628,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
                 break;
             }
             SocketLeaseInfo info{};
-            const auto pack_be = [](const ::duetos::net::Ipv4Address& a) -> u32
-            {
+            const auto pack_be = [](const ::duetos::net::Ipv4Address& a) -> u32 {
                 return (u32(a.octets[0])) | (u32(a.octets[1]) << 8) | (u32(a.octets[2]) << 16) |
                        (u32(a.octets[3]) << 24);
             };
@@ -5870,6 +5869,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
                 auto* staged = static_cast<DllImage*>(mm::KMalloc(sizeof(DllImage) * Process::kDllImageCap));
                 if (staged == nullptr)
                 {
+                    (void)sched::SetCurrentTaskWin32LastError(8); // ERROR_NOT_ENOUGH_MEMORY
                     frame->rax = 0;
                     return;
                 }
@@ -6019,13 +6019,15 @@ void SyscallDispatch(arch::TrapFrame* frame)
                     frame->rax = base;
                     return;
                 }
-                if (failure == ::duetos::loader::SxsLoadFailure::NoBase)
+                // Found but not loadable: that is not a miss.
+                if (failure != ::duetos::loader::SxsLoadFailure::None)
                 {
-                    arch::SerialWrite("[dll-load] no room in the address space (side-by-side) name=\"");
+                    const bool no_base = failure == ::duetos::loader::SxsLoadFailure::NoBase;
+                    arch::SerialWrite(no_base ? "[dll-load] no room in the address space (side-by-side) name=\""
+                                              : "[dll-load] DllLoad FAIL (side-by-side) name=\"");
                     arch::SerialWrite(has_subdir ? raw_path : kname);
                     arch::SerialWrite("\"\n");
-                    constexpr u32 kErrorNotEnoughMemory = 8;
-                    (void)sched::SetCurrentTaskWin32LastError(kErrorNotEnoughMemory);
+                    (void)sched::SetCurrentTaskWin32LastError(::duetos::loader::SxsLoadError(failure));
                     frame->rax = 0;
                     return;
                 }

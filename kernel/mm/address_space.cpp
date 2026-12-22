@@ -4029,7 +4029,7 @@ u64 AddressSpaceUserOccupantEnd(AddressSpace* as, u64 lo, u64 hi)
     }
     const u64 first = lo & ~(kPageSize - 1);
     const u64 last = (hi + kPageSize - 1) & ~(kPageSize - 1);
-    if (last - first > kMaxUserVmRegionsPerAs * kPageSize)
+    if (last - first > kMaxOccupantQueryBytes)
     {
         return hi;
     }

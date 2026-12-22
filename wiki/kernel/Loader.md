@@ -330,7 +330,9 @@ pages a DLL already holds.
 With no base, runtime `LoadLibrary` returns NULL with
 `ERROR_NOT_ENOUGH_MEMORY` (8) and logs
 `[dll-load] DllLoad FAIL status=MapFailed reason=no free base` (the
-side-by-side path logs `no room in the address space`).
+side-by-side path logs `no room in the address space`). A DLL that was found
+but is malformed or of the wrong bitness gives `ERROR_BAD_EXE_FORMAT` (193)
+on both paths.
 
 ## Threading and Locking
 
@@ -342,6 +344,9 @@ side-by-side path logs `no room in the address space`).
 
 ## Known Limits / GAPs
 
+- **Huge images.** A DLL whose `SizeOfImage` is above 65534 pages (just
+  under 256 MiB) gets no base: the address-space query cannot vet a longer
+  range.
 - **Fixed-base DLLs and `VirtualAlloc` reserves.** A DLL without
   `DYNAMICBASE` may sit in a mapping arena. A `MEM_RESERVE` region with no
   committed page is not visible to the address space, so it is not seen.

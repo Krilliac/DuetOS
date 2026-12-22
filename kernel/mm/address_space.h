@@ -906,11 +906,14 @@ bool AddressSpaceReleaseWriteLease(AddressSpaceWriteLease* lease);
 /// the duration of this call; no pointer or frame receipt escapes it.
 bool AddressSpaceTrySnapshotUserRegionSummary(const AddressSpace* as, AddressSpaceUserRegionSummary* out);
 
+/// Longest range `AddressSpaceUserOccupantEnd` can vet (65534 pages).
+inline constexpr u64 kMaxOccupantQueryBytes = kMaxUserVmRegionsPerAs * kPageSize;
+
 /// [task context, thread-safe] Is anything in [lo, hi) of `as` already taken:
 /// an owned page (PROT_NONE included), a borrowed view, a reservation or a
 /// file VMA? Returns 0 if not, else an address above `lo` at or past the end
 /// of the highest obstacle, so a search can skip it. A range that cannot be
-/// vetted (invalid, or larger than one AS can ever map) reads as taken.
+/// vetted (invalid, or longer than `kMaxOccupantQueryBytes`) reads as taken.
 /// The answer can be stale once it returns; mapping still has to check.
 u64 AddressSpaceUserOccupantEnd(AddressSpace* as, u64 lo, u64 hi);
 
