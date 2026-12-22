@@ -1065,8 +1065,9 @@ across all parser targets under `tests/fuzz/` — see
   `tools/test/fuzz-rust-wifi80211.sh`, `rust-host-tests` job).
 - **Residual (2026-12-19, fleet B1): split smoke verdict writes, ratchet to 0.**
   `build.yml`'s `ci-guards` job runs
-  `tools/test/check-smoke-line-atomicity.py --gate --max-verdict 539`: 536
-  PASS/FAIL verdict lines in 142 `userland/apps` are written in pieces (most as
+  `tools/test/check-smoke-line-atomicity.py --gate --max-verdict N` as a
+  ratchet; run the script without arguments for the current count.
+  PASS/FAIL verdict lines in many `userland/apps` are written in pieces (most as
   `SmokeOut("... = ")` then `SmokeExpect(...)` from `smoke_common.h`), so another
   CPU's klog can land between the writes and split the line a smoke grep
   looks for. Convert apps to
