@@ -1297,7 +1297,7 @@ void SessionRestoreSave()
     {
         const u32 epoch = drivers::video::DesktopLayoutHoldEpoch();
         FormatPayload(buf, kPayloadCap, &len);
-        if (epoch == drivers::video::DesktopLayoutHoldEpoch())
+        if ((epoch & 1u) == 0 && epoch == drivers::video::DesktopLayoutHoldEpoch())
         {
             break;
         }

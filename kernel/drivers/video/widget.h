@@ -1565,10 +1565,11 @@ bool DesktopLayoutHoldActive();
 /// `Bounds`: true, with the rectangle window `h` had when the trial began,
 /// while a hold is active and `h` is a window it remembers; false (outputs
 /// untouched) otherwise, and the live rectangle is then the one to save.
-/// `Epoch` moves whenever a hold begins or ends. A reader takes it before
-/// and after its pass over the windows and throws the pass away when it
-/// moved: only then can it have read one window from before a trial and the
-/// next from during it, or a table that was being rewritten.
+/// `Epoch` moves before and after a hold begins or ends, and is odd between.
+/// A reader takes it before and after its pass over the windows and throws
+/// the pass away when it was odd or moved: only then can it have read one
+/// window from before a trial and the next from during it, or a table that
+/// was being rewritten.
 bool DesktopLayoutHoldBounds(WindowHandle h, u32* x_out, u32* y_out, u32* w_out, u32* h_out);
 u32 DesktopLayoutHoldEpoch();
 

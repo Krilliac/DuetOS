@@ -6676,7 +6676,8 @@ constinit WindowTrialHold g_layout_hold[kMaxWindows] = {};
 constinit u32 g_layout_hold_fb_w = 0;
 constinit u32 g_layout_hold_fb_h = 0;
 constinit u8 g_layout_hold_active = 0;
-// One more for every hold that begins or ends (DesktopLayoutHoldEpoch).
+// Counts like a sequence lock: odd while a hold is beginning or ending, two
+// more once it has (DesktopLayoutHoldEpoch).
 constinit u32 g_layout_hold_epoch = 0;
 // Set by every relayout, taken by the mouse reader (DesktopRelayoutTakeHappened).
 constinit bool g_relayout_happened = false;
@@ -6846,6 +6847,7 @@ void DesktopLayoutHoldBegin()
         return;
     }
     const auto info = FramebufferGet();
+    __atomic_fetch_add(&g_layout_hold_epoch, 1u, __ATOMIC_SEQ_CST); // odd: the table is being written
     g_layout_hold_fb_w = info.width;
     g_layout_hold_fb_h = info.height;
     for (u32 h = 0u; h < kMaxWindows; ++h)
@@ -6867,19 +6869,23 @@ void DesktopLayoutHoldBegin()
         }
         WindowTrialHoldTake(g_layout_hold[h], w.generation, WindowLayoutOf(w));
     }
-    // Epoch before the flag: a reader that sees this epoch sees a whole table.
-    __atomic_fetch_add(&g_layout_hold_epoch, 1u, __ATOMIC_SEQ_CST);
     __atomic_store_n(&g_layout_hold_active, static_cast<u8>(1), __ATOMIC_SEQ_CST);
+    __atomic_fetch_add(&g_layout_hold_epoch, 1u, __ATOMIC_SEQ_CST); // even: whole, and in force
 }
 
 void DesktopLayoutHoldDrop()
 {
-    // Flag before the epoch: the table is not written again until a later
-    // Begin, and a reader that was in it by then sees the epoch move.
-    if (__atomic_exchange_n(&g_layout_hold_active, static_cast<u8>(0), __ATOMIC_SEQ_CST) != 0)
+    // Only the holder of CompositorLock writes the flag.
+    if (!DesktopLayoutHoldActive())
     {
-        __atomic_fetch_add(&g_layout_hold_epoch, 1u, __ATOMIC_SEQ_CST);
+        return;
     }
+    // Odd before the flag goes: a reader that has one window from the hold
+    // and finds the next one no longer in it sees the epoch moved, however
+    // long this task takes to get to the last line.
+    __atomic_fetch_add(&g_layout_hold_epoch, 1u, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&g_layout_hold_active, static_cast<u8>(0), __ATOMIC_SEQ_CST);
+    __atomic_fetch_add(&g_layout_hold_epoch, 1u, __ATOMIC_SEQ_CST);
 }
 
 u32 DesktopLayoutHoldEpoch()
