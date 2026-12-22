@@ -43,7 +43,9 @@ The HDA driver:
   the SD index range.
 - Provides `hda::IssueVerbAndPoll(...)` so future codec
   configuration code (`SET_PIN_WIDGET_CONTROL`,
-  `SET_AMP_GAIN_MUTE`) doesn't re-marshal CORB writes.
+  `SET_AMP_GAIN_MUTE`) doesn't re-marshal CORB writes. The wait for
+  the answer always ends at its deadline, also while unsolicited
+  responses keep arriving.
 - Provides `hda::StreamArm(controller, dir, fmt, bdl_phys,
   buffer_bytes, lvi)` to program a free SD slot's BDL pointer,
   CBL, LVI, FORMAT, and stream tag. `RUN` is **not** set —

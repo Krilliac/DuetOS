@@ -1113,7 +1113,9 @@ u32 DispatchVerbLocked(const AudioControllerInfo& a, u32 verb, bool* timed_out)
             Mmio8Write(ctrl, kHdaRegRirbsts, static_cast<u8>(kHdaRirbstsRintfl | kHdaRirbstsRirbois));
             if (have_solicited)
                 return solicited;
-            continue; // only unsolicited traffic so far; keep waiting
+            // Only unsolicited responses so far. Keep waiting, but still look at
+            // the deadline: a controller that never stops sending them must not
+            // hold g_verb_mutex for good.
         }
         if (time::SpinDeadlineExpired(deadline))
         {
