@@ -6354,13 +6354,19 @@ void RelayoutDesktopForGeometry(u32 fb_w, u32 fb_h, u32 old_fb_w, u32 old_fb_h)
         DesktopApplyBspTiling();
     }
 
-    // Transient surfaces anchored at coordinates of the old screen.
+    // Transient surfaces anchored at coordinates of the old screen. The
+    // flyouts keep the point they were opened at and never clamp: left
+    // open, one could sit outside a smaller screen and still take Esc.
     g_snap_popover = {};
     g_tooltip_widget = kWidgetInvalid;
     if (MenuIsOpen())
     {
         MenuClose();
     }
+    CalendarClose();
+    NetPanelClose();
+    VolumeFlyoutClose();
+    TrayFlyoutClose();
     // A screen that shrank can leave the pointer outside it.
     CursorMove(0, 0);
 }
