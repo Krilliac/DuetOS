@@ -54,4 +54,10 @@ void EpollRelease(u32 idx);
 // EPOLLRDHUP), plus EPOLLERR / EPOLLHUP whenever they hold.
 u32 LinuxFdEpollReady(const core::LinuxFdAcquired& acquired, u32 interest_mask, core::Process* signal_owner);
 
+// How long a poll-style wait may sleep before it looks at this descriptor
+// again: `step` ticks, or less when it is a timerfd that is due earlier. An
+// expiring timerfd wakes nobody, so epoll_wait, poll and select each pass
+// their step through here for every descriptor they watch.
+u64 LinuxFdPollStepTicks(const core::LinuxFdAcquired& acquired, u32 interest_mask, u64 step);
+
 } // namespace duetos::subsystems::linux::internal

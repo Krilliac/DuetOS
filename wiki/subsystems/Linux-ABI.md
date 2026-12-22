@@ -458,6 +458,9 @@ kernel honours `PT_INTERP` and maps the interpreter (see
   clock; one that has passed is readable at once, with every missed period counted. Setting the wall clock
   re-maps armed absolute `CLOCK_REALTIME` timers (`LinuxTimerfdClockWasSet`). `TFD_TIMER_CANCEL_ON_SET` is
   `-EINVAL`. Expiry has the resolution of the 10 ms scheduler tick. Host test: `linux_timerfd_clock`.
+  An expiring timerfd wakes nobody: `epoll_wait`, `poll` and `select` shorten their 100 ms step to the nearest
+  watched timer (`LinuxFdPollStepTicks`), and an io_uring wait with polls looks every tick.
+  Host test: `linux_timerfd_poll_latency`.
 - **openat2 `RESOLVE_NO_XDEV`** (`GAP:` in `syscall_file.cpp` `DoOpenat2`): refused with `-EINVAL`, the answer of a kernel that predates the flag, until the VFS exposes a mount identity per path component. The `RESOLVE_*` walk expands the same symlink set as the VFS resolver (RamVol and DuetFS).
 - Re-derive the live per-handler inventory with
   `git grep -nE "// (STUB|GAP):" kernel/subsystems/linux`.

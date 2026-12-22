@@ -1060,6 +1060,22 @@ void EpollRelease(u32 idx)
         LinuxPollEventWake();
 }
 
+u64 LinuxFdPollStepTicks(const core::LinuxFdAcquired& acquired, u32 interest_mask, u64 step)
+{
+    if (acquired.snapshot.state != 7 || (interest_mask & kEpollIn) == 0)
+        return step;
+    TimerfdPin pin(acquired.snapshot.first_cluster);
+    if (!pin)
+        return step;
+    sync::SpinLockGuard guard(g_async_lock);
+    const u64 due = pin.timer->next_expiry_tick;
+    if (due == 0)
+        return step;
+    const u64 now = sched::SchedNowTicks();
+    const u64 left = due > now ? due - now : 1;
+    return left < step ? left : step;
+}
+
 u32 LinuxFdEpollReady(const core::LinuxFdAcquired& acquired, u32 interest_mask, core::Process* signal_owner)
 {
     const auto& slot = acquired.snapshot;
@@ -1515,6 +1531,7 @@ i64 DoEpollWait(u64 epfd, u64 user_events, u64 maxevents, u64 timeout_ms)
         EpollTaken taken[kEpollWatchCap];
         u32 taken_count = 0;
         bool look_again = false;
+        u64 step = 10; // Preserve the v0 100 ms fallback for fd kinds without hooks.
         bool snapshot_ok = true;
         EpollWatch snap[kEpollWatchCap]{};
         auto lock_flags = sync::SpinLockAcquire(g_async_lock);
@@ -1558,6 +1575,7 @@ i64 DoEpollWait(u64 epfd, u64 user_events, u64 maxevents, u64 timeout_ms)
                     const bool edge = (snap[w].events & kEpollEdge) != 0;
                     const EpollTokens tokens = edge ? LinuxFdPollTokens(snap[w].acquired, p) : EpollTokens{};
                     const u32 ready = LinuxFdEpollReady(snap[w].acquired, snap[w].events, p);
+                    step = LinuxFdPollStepTicks(snap[w].acquired, snap[w].events, step);
                     if (edge || (ready != 0 && (snap[w].events & kEpollOneShot) != 0))
                     {
                         u64 epoch = 0;
@@ -1595,14 +1613,13 @@ i64 DoEpollWait(u64 epfd, u64 user_events, u64 maxevents, u64 timeout_ms)
         // competitor to have made progress, so this cannot spin on its own.
         if (look_again)
             continue;
-        u64 step = 10; // Preserve the v0 100 ms fallback for fd kinds without hooks.
         if (!infinite)
         {
             const u64 now = sched::SchedNowTicks();
             if (now >= deadline_tick)
                 return 0;
             const u64 remaining = deadline_tick - now;
-            step = remaining < 10 ? remaining : 10;
+            step = remaining < step ? remaining : step;
         }
         // Linux epoll_wait ends with -EINTR when a handled signal is pending
         // (poll / select do the same): raise due timers, and keep the step
