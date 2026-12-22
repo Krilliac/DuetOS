@@ -12082,23 +12082,25 @@ endif()
 
 # b1-exfat-duetfs: exFAT cluster allocator cost, bounds and reuse. Same real
 # driver + Rust parser as exfat_multisector (target duetos_exfat_host_rust).
-add_host_test(exfat_allocator)
-target_compile_definitions(test_exfat_allocator PRIVATE DUETOS_HOST_TEST=1)
-target_sources(
-    test_exfat_allocator
-    PRIVATE
-        "${CMAKE_SOURCE_DIR}/../../kernel/fs/exfat.cpp"
-)
-add_dependencies(test_exfat_allocator duetos_exfat_host_rust)
-target_link_libraries(
-    test_exfat_allocator
-    PRIVATE
-        "${DUETOS_EXFAT_HOST_STATICLIB}"
-)
-set_property(
-    TARGET test_exfat_allocator
-    APPEND PROPERTY LINK_DEPENDS "${DUETOS_EXFAT_HOST_STATICLIB}"
-)
+if(NOT MSVC)
+    add_host_test(exfat_allocator)
+    target_compile_definitions(test_exfat_allocator PRIVATE DUETOS_HOST_TEST=1)
+    target_sources(
+        test_exfat_allocator
+        PRIVATE
+            "${CMAKE_SOURCE_DIR}/../../kernel/fs/exfat.cpp"
+    )
+    add_dependencies(test_exfat_allocator duetos_exfat_host_rust)
+    target_link_libraries(
+        test_exfat_allocator
+        PRIVATE
+            "${DUETOS_EXFAT_HOST_STATICLIB}"
+    )
+    set_property(
+        TARGET test_exfat_allocator
+        APPEND PROPERTY LINK_DEPENDS "${DUETOS_EXFAT_HOST_STATICLIB}"
+    )
+endif()
 
 # b1-exfat-duetfs: laying another filesystem over a block device makes DuetFS
 # forget the mount state it keeps.
