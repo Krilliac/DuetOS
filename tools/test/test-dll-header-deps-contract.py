@@ -41,6 +41,36 @@ for name in ("duetos_embed_32bit_stub_dll", "duetos_stub_dll"):
         re.search(rf"DEPENDS[^)]*\$\{{{LIST}\}}", body("macro", name)) is not None,
         f"{name}: its rule does not depend on {LIST}",
     )
+
+
+def commands(name):
+    """Every NAME(...) of the file, up to its own closing bracket."""
+    for m in re.finditer(rf"^ *{name}\(", CMAKE, re.M):
+        depth, quoted, i = 1, False, m.end()
+        while depth:
+            c = CMAKE[i]
+            if c == '"' and CMAKE[i - 1] != "\\":
+                quoted = not quoted
+            elif not quoted:
+                depth += (c == "(") - (c == ")")
+            i += 1
+        yield CMAKE[m.start() : i]
+
+
+# A rule written out by hand counts as well (steam_api64.dll was one), also
+# when it names the sources through a variable of the file. (One that starts
+# with "_" belongs to a macro or function, and those are checked above.)
+names = {s.split("(", 1)[1].split()[0] for s in commands("set") if "/userland/libs/" in s}
+names = {n for n in names if not n.startswith("_")}
+rules = [
+    r
+    for r in commands("add_custom_command")
+    if "/userland/libs/" in r or any(f"${{{n}}}" in r for n in names)
+]
+check(rules, "no rule names userland/libs: this test reads the rules wrongly")
+for rule in rules:
+    check(f"${{{LIST}}}" in rule, "a rule names userland/libs without the list: " + " ".join(rule.split())[:130])
+
 blob = body("function", "duetos_embed_blob")
 check(
     re.search(

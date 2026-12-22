@@ -32,6 +32,8 @@ int g_timeouts = 0;
 int g_exit = 0;
 bool g_stop = false;
 bool g_created = false;
+bool g_create_fails = false;
+bool g_connect_fails = false;
 std::string g_file;
 std::string g_console;
 
@@ -52,7 +54,7 @@ i32 SocketAlloc(u32, u32)
 void SocketSetTcpNodelay(u32, bool) {}
 bool SocketConnect(u32, Ipv4Address, u16)
 {
-    return true;
+    return !g_connect_fails;
 }
 void SocketRelease(u32) {}
 void SocketSetRecvTimeout(u32, u64) {}
@@ -182,6 +184,8 @@ bool Fat32MkdirAtPath(const Volume*, const char*)
 }
 i64 Fat32CreateAtPath(const Volume*, const char*, const void* data, u64 len)
 {
+    if (g_create_fails)
+        return -1;
     g_created = true;
     g_file.assign(static_cast<const char*>(data), len);
     return static_cast<i64>(len);
@@ -271,7 +275,7 @@ std::string Record(u8 type, const std::string& plain)
     return r + plain + std::string(24, '\0');
 }
 
-void Run(bool https, std::deque<Step> script)
+void Run(bool https, std::deque<Step> script, bool save = true)
 {
     g_script.clear();
     for (Step& s : script)
@@ -290,7 +294,7 @@ void Run(bool https, std::deque<Step> script)
     char https_url[] = "https://h/f";
     char dest[] = "/apps/f";
     char* argv[] = {cmd, https ? https_url : http_url, dest};
-    duetos::core::shell::internal::CmdWget(3, argv);
+    duetos::core::shell::internal::CmdWget(save ? 3 : 2, argv);
 }
 
 bool Said(const char* text)
@@ -320,6 +324,17 @@ const std::string kWithLength = "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n";
 const std::string kNoLength = "HTTP/1.1 200 OK\r\n\r\n";
 const std::string kChunked = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
 const Step kClose{"", 0};
+
+std::deque<Step> InPieces(const std::string& head, u32 body)
+{
+    std::deque<Step> script{{head, 0}};
+    for (u32 n; body != 0; body -= n)
+    {
+        n = body < 10000 ? body : 10000;
+        script.push_back({std::string(n, 'a'), 0});
+    }
+    return script;
+}
 
 void TestTransfers(bool https)
 {
@@ -361,16 +376,59 @@ void TestTransfers(bool https)
     Run(https, {{kNoLength + "01234", 0}, kClose});
     EXPECT_SAVED("01234");
 
-    // The 256 KiB cap keeps cutting and saving.
-    const std::string big = "HTTP/1.1 200 OK\r\nContent-Length: 400000\r\n\r\n";
-    std::deque<Step> script{{big, 0}};
-    for (int i = 0; i < 40; ++i)
-        script.push_back({std::string(10000, 'a'), 0});
-    Run(https, script);
-    EXPECT_TRUE(g_created);
-    EXPECT_TRUE(g_file.size() > 200000);
-    EXPECT_EQ(g_exit, 0);
-    EXPECT_TRUE(!Said("decrypt failed"));
+    // A response of exactly the limit fits; one byte more does not, and what
+    // came of it is not a file. The console shows its start all the same.
+    const std::string fits = "HTTP/1.1 200 OK\r\nContent-Length: 262101\r\n\r\n";
+    EXPECT_EQ(fits.size() + 262101, 262144u);
+    Run(https, InPieces(fits, 262101));
+    EXPECT_SAVED(std::string(262101, 'a'));
+    for (const char* head : {"HTTP/1.1 200 OK\r\nContent-Length: 262102\r\n\r\n",
+                             "HTTP/1.1 200 OK\r\nContent-Length: 400000\r\n\r\n", "HTTP/1.1 200 OK\r\n\r\n"})
+    {
+        Run(https, InPieces(head, 400000));
+        EXPECT_FAILED("WGET: LARGER THAN 256 KIB, NOTHING SAVED");
+        EXPECT_TRUE(!Said("decrypt failed"));
+    }
+    Run(https, InPieces("HTTP/1.1 200 OK\r\nContent-Length: 400000\r\n\r\n", 400000), false);
+    EXPECT_TRUE(Said("aaaaaaaa"));
+    EXPECT_TRUE(!g_created);
+
+    // A redirect is shown, never saved, whatever its body looks like.
+    for (const char* rest : {"Content-Length: 0\r\n\r\n", "Transfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+                             "Transfer-Encoding: chunked\r\n\r\n5\r\n01", "Content-Length: 10\r\n\r\n01"})
+    {
+        Run(https, {{std::string("HTTP/1.1 301 Moved\r\nLocation: http://h2/f\r\n") + rest, 0}, kClose});
+        EXPECT_FAILED("http://h2/f");
+        EXPECT_TRUE(!Said("chunked decode failed"));
+    }
+
+    // An empty chunked body is a body.
+    Run(https, {{kChunked + "0\r\n\r\n", 0}, kClose});
+    EXPECT_SAVED("");
+
+    // Framing that this client cannot read says nothing about where the body ends.
+    for (const char* framing : {"Content-Length: 10, 10", "Content-Length: ten", "Transfer-Encoding: gzip, chunked",
+                                "Transfer-Encoding: chunkedx"})
+    {
+        Run(https, {{std::string("HTTP/1.1 200 OK\r\n") + framing + "\r\n\r\n5\r\n01", 0}, kClose});
+        EXPECT_FAILED("WGET: UNKNOWN BODY LENGTH, NOTHING SAVED");
+    }
+
+    // Neither an error page nor something that is no HTTP response is the file.
+    Run(https, {{"HTTP/1.1 404 Not Found\r\nContent-Length: 4\r\n\r\noops", 0}});
+    EXPECT_FAILED("WGET: SERVER REFUSED, NOTHING SAVED");
+    Run(https, {{"220 mail ready\r\n\r\n01234", 0}, kClose});
+    EXPECT_FAILED("WGET: malformed response");
+
+    // The disk is full, the server cannot be reached, the URL is no URL.
+    g_create_fails = true;
+    Run(https, {{kWithLength + "0123456789", 0}});
+    g_create_fails = false;
+    EXPECT_FAILED("WGET: CREATE FAIL");
+    g_connect_fails = true;
+    Run(https, {});
+    g_connect_fails = false;
+    EXPECT_FAILED("connect failed");
 
     // Ctrl+C: nothing saved, the interrupt's own exit code.
     g_stop = true;
@@ -387,6 +445,11 @@ void TestTlsEnds()
     EXPECT_SAVED("01234");
     // A fatal alert is not an end of the body.
     Run(true, {{kNoLength + "01234", 0}, {std::string("\x15\x03\x03\x00\x1a\x02\x28", 7) + std::string(24, '\0'), 0}});
+    EXPECT_FAILED("WGET: TRANSFER FAILED, NOTHING SAVED");
+    // A forged record close to the limit cannot pass for the limit: its length is not authenticated.
+    std::deque<Step> forged = InPieces("HTTP/1.1 200 OK\r\nContent-Length: 250000\r\n\r\n", 246000);
+    forged.push_back({std::string("\x15\x03\x03\x40\x18", 5) + std::string(16408, 'x'), 0});
+    Run(true, forged);
     EXPECT_FAILED("WGET: TRANSFER FAILED, NOTHING SAVED");
     // TCP closed inside a record.
     Run(true, {{kNoLength + "01234", 0}, {"\x15\x03\x03", 0}, kClose});

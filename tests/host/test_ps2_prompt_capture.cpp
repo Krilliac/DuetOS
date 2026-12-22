@@ -483,7 +483,7 @@ void PromptTakesTheReleaseOfAPoppedKey()
     PromptTakesTheRestAfterTheNextPop();
     ReaderGets('1', false, 0);
     ReaderGets('!', true, kKeyModShift); // the prompt could not know the '1'
-    ReaderGets('1', true, 0);
+    ReaderGets('1', true, kKeyModShift); // Shift is still down
     Ps2Irq({k1, static_cast<u8>(k1 | kUp), static_cast<u8>(kLShift | kUp)});
     ReaderGets('!', false, kKeyModShift);
     ReaderGets('!', true, kKeyModShift);
