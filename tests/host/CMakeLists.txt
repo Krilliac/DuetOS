@@ -11968,3 +11968,8 @@ host_kernel_function(keyboard_leds drivers/input/ps2kbd.cpp "bool KbdCommand" le
 host_kernel_function(keyboard_leds drivers/input/ps2kbd.cpp "bool Ps2KeyboardSendTypematic" leds_send_typematic)
 host_kernel_function(keyboard_leds drivers/input/ps2kbd.cpp "bool Ps2KeyboardSendLeds" leds_send_leds)
 host_kernel_function(keyboard_leds drivers/usb/xhci_input.cpp "bool XhciKeyboardsSetLeds" leds_xhci_set)
+
+# c-pe32-cxx: the PE32 (i386) C++ exception personality (duet_cxx_frame32.h)
+# on hand-built FuncInfo / ThrowInfo tables.
+add_host_test(pe32_cxx_frame)
+target_compile_definitions(test_pe32_cxx_frame PRIVATE DUETOS_HOST_TEST=1)

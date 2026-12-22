@@ -17632,7 +17632,7 @@ Rejected:
 
 **Overlapped append (B11).** An `OVERLAPPED` with Offset = OffsetHigh = 0xFFFFFFFF resolves to the file size (`SYS_FILE_FSTAT`) and writes with `SYS_FILE_WRITE_AT`. GAP: the size read and the write are not atomic, so two concurrent appenders can pick the same EOF.
 
-**PE32 `_CxxThrowException` (B34).** It raises 0xE06D7363 through the fs:[0] SEH chain (`duet_cxx_throw32.h`) instead of exiting. The `__CxxFrameHandler3` catch/unwind personality is still absent (GAP in `vcruntime140_32.c`).
+**PE32 `_CxxThrowException` (B34).** It raises 0xE06D7363 through the fs:[0] SEH chain (`duet_cxx_throw32.h`) instead of exiting. The `__CxxFrameHandler3` catch/unwind personality followed on 2026-12-21 (c-pe32-cxx, below).
 
 **HTTP request framing (U24 follow-up).** The POST/PUT body is only sent after a complete header block. wininet measures the request line + headers before any socket exists and fails `HttpSendRequestA/W` (and the lazy send in `InternetReadFile`) with `ERROR_INSUFFICIENT_BUFFER`, not sticky, when they need more than 2048 bytes; caller header blocks in `HttpSendRequestA/W`, `HttpAddRequestHeadersA/W`, `InternetOpenUrlA/W` and the WinHTTP `WinHttpSendRequest` / `WinHttpAddRequestHeaders` copies are taken whole or refused the same way, and an unterminated last header line gets its own CRLF before the blank line.
 
@@ -19257,3 +19257,15 @@ Rejected:
 - A delta against the last absolute position: it drifts at screen edges, under the sensitivity setting and with a second pointer.
 - Falling back to the US glyph for an AltGr key without a third level: types a character the key does not carry.
 - Sending the light command from the keyboard interrupt or the reader: both would wait for the keyboard, and polling for the acknowledgement loses to the interrupt handler on another CPU.
+
+### A running 32-bit catch is a node on the SEH chain (2026-12-21, c-pe32-cxx)
+
+- **Decision:** while a catch body of an i386 program runs, `vcruntime140_32` keeps a `DUET32_CXX_CATCH_GUARD` on the fs:[0] chain, in front of the function's own registration node (`userland/libs/common/duet_cxx_frame32.h`). `throw;`, the ownership of the exception object, `std::current_exception` and `std::uncaught_exceptions` are all answered by walking that chain. The fs:[0] dispatcher (`duet_seh32.h`) now also links a node of its own while it calls handlers, and follows chains of up to 65536 frames.
+- **Why:** on i386 everything about a frame that can catch is already on that chain, per thread and per fiber, and a `longjmp` that leaves a catch body drops the record along with the frames. The C++ runtime linked into /MT programs assumes the dispatcher's node: without it the catching function's node is linked to itself. The old limit of 64 frames ended a program whose recursion was deeper than that, without a message.
+- **Checked against:** Windows 11's 32-bit `vcruntime140.dll`. `pe32_cxxeh` gives the same output there and on DuetOS, built by MSVC 19.44 and by clang.
+- **Revisit when:** a compiler emits the compressed FH4 tables for x86 (today MSVC uses them on x64 only).
+
+Rejected:
+- The x64 design, a table of active catches keyed by thread ID (`cxx_rethrow.h`): it needs a system call per lookup, a limit on threads and a way to reclaim the slots of dead threads, all to recover what the chain gives for free here. x64 has no such chain.
+- Thread-local storage for "the current exception", as Microsoft's runtime does: the DLL has no TLS slot and no thread-detach hook, and fibers would share one value.
+- Forwarding msvcrt's names in `msvcrt_32.def`: lld 18 writes `_vcruntime140.` as the target of an i386 `.def` forwarder, which the loader cannot find. They are `/export:` options in `build-msvcrt-32-dll.sh`.

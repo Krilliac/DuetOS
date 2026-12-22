@@ -1,0 +1,6 @@
+; Import library for pe32_cxxeh. `throw` binds to msvcrt.dll, as in programs
+; built with older compilers, and the frame handler to vcruntime140.dll: both
+; names have to lead to the one C++ runtime.
+LIBRARY msvcrt.dll
+EXPORTS
+    _CxxThrowException@8
