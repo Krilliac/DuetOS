@@ -192,7 +192,17 @@ needed for "files survive a power cut" — that bar is cleared.
   practice until a reboot.
 - **Known limit.** A drive that wedges its engine on every read costs its
   HBA a reset each time; nothing locks it out.
-- Proven on a model only: QEMU has no way to wedge the engine. Host tests:
+- **Signature after a reset.** GHC.HR, a COMRESET and an S3 power loss leave
+  PxSIG at all ones and PxTFD busy until the drive's first register FIS.
+  QEMU's HBA takes that FIS only with PxFB set and PxCMD.FRE on, so
+  `PortStart` sets FRE before it waits for PxTFD, and `StartSataPort` judges
+  the signature after that. The hotplug poll starts an offline port whose
+  signature is missing once per reset or link-up; a drive that stays silent
+  costs one 1 s wait, and later polls only watch PxSIG.
+- The stuck engine itself is proven on a model only: QEMU has no way to wedge
+  it. What follows it ran in QEMU with the cut forced once from the poll:
+  HBA reset, driver restart, COMRESET and suspend/resume (the HBA reset
+  stands in for the power loss) each brought `sata0` back readable. Host tests:
   `tests/host/test_storage_ahci_stuck_engine.cpp` (the whole driver, three
   drives) and `tests/host/test_storage_ahci_slot0_recovery_deep.cpp`.
 
