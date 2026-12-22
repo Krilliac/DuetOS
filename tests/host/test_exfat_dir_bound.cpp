@@ -24,7 +24,7 @@ using namespace duetos::fs::exfat;
 constexpr u32 kFatLba = 24;
 constexpr u32 kFatSectors = 16;
 constexpr u32 kHeapLba = kFatLba + kFatSectors;
-constexpr u64 kMaxDirBytes = 256ull << 20;
+constexpr u64 kSpecDirBytes = 256ull << 20;
 
 u32 g_spc_shift = 0;
 u32 g_clusters = 0; // all of them form the root directory's chain, from cluster 2
@@ -226,7 +226,7 @@ u64 ProbeReads(u32 spc_shift, u32 clusters, u64 limit)
 
 int main()
 {
-    constexpr u64 kWalk = kMaxDirBytes / 512u;
+    constexpr u64 kWalk = kSpecDirBytes / 512u;
     constexpr u64 kExtra = 4096;
 
     // 32 MiB clusters: eight of them are the format's maximum.

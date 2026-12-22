@@ -211,7 +211,9 @@ clear.
   `tests/host/test_exfat_multisector.cpp`). The in-memory `Volume`
   registry still caches the first `kMaxDirEntries = 32` entries for
   quick inspection, while on-disk lookup and write operations traverse
-  the full root FAT chain (capped at `kMaxRootDirClusters = 1024`).
+  the full root FAT chain. Every directory walk ends after
+  `kMaxDirClusters = 1024` clusters or `kMaxDirBytes` (256 MiB, the format's
+  limit for a directory), whichever comes first.
 - **Subdirectory recursion & multi-component VFS landed (Wave 9).**
   `ExfatFindByPath`, `ExfatListDir`, `ExfatMkdir`, and
   `Exfat{Create,Append,Truncate}AtPath` walk and mutate arbitrary nested

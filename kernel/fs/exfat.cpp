@@ -440,7 +440,10 @@ bool CursorInit(DirCursor* c, const Volume& v, const DirSpec& spec)
     if (spec.has_length_limit && spec.valid_data_length > spec.data_length)
         return false;
 
-    const u32 vol_cap = v.cluster_count < kMaxDirClusters ? v.cluster_count : kMaxDirClusters;
+    // At least eight clusters: `cb` is at most 32 MiB.
+    const u64 byte_cap = kMaxDirBytes / cb;
+    const u32 dir_cap = byte_cap < kMaxDirClusters ? static_cast<u32>(byte_cap) : kMaxDirClusters;
+    const u32 vol_cap = v.cluster_count < dir_cap ? v.cluster_count : dir_cap;
     u32 max_clusters = vol_cap;
     bool has_slot_limit = false;
     u64 max_slots = 0;
