@@ -3048,7 +3048,8 @@ void DhcpOnUdp(u32 iface_index, Ipv4Address src_ip, u16 src_port, u16 dst_port, 
         Interface& ifc = g_interfaces[iface_index];
         const bool rebound = ifc.bound && InterfaceGenerationRead(iface_index) == snapshot.binding_generation &&
                              interface_lifetime::IsOpen(ifc.operations) && ifc.ipv4_source != Ipv4ConfigSource::Static;
-        // The lease in use goes on, with nothing about it changed.
+        // The lease in use goes on with the same address, router and DNS server.
+        // A changed subnet mask alone still counts as the same network.
         const bool same_network = extends && ifc.ipv4_source == Ipv4ConfigSource::Dhcp && IpEq(ifc.ip, yiaddr) &&
                                   IpEq(ifc.gateway, lease.router) && IpEq(ifc.dns, lease.dns);
         if (rebound)
