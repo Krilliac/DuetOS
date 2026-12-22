@@ -3642,7 +3642,7 @@ static Result<JsObject*> JsonOwnKeys(Interp& I, const JsObject* o)
         for (u32 i = 0; i < PropChunk::kSlots; ++i)
         {
             const Prop& pr = ch->slots[i];
-            if (!pr.used || pr.symId != 0 || (pr.attrs & kPropNonEnum) || (pr.keyLen && pr.key[0] == '%'))
+            if (!pr.used || pr.symId != 0 || (pr.attrs & kPropNonEnum))
                 continue;
             JsString* ks = MakeString(I.arena, pr.key, pr.keyLen);
             if (!ks || !ArrPush(keys, I.arena, JsValue::Str(ks)))
@@ -5343,11 +5343,12 @@ static Result<JsValue> ReadSlot(Interp& I, const Prop& pr, const JsValue& recv)
     return pr.value;
 }
 
-// Engine-internal keys ('%' prefix, unlexable) never surface to scripts
-// through enumeration / reflection.
-static bool IsHiddenKey(const Prop& pr)
+// The engine's own slots never surface to scripts through reflection. They are
+// marked, not recognised by their key: any key can belong to a page ('%20').
+// Loops that skip kPropNonEnum need no extra test, an internal slot has both.
+static bool IsInternalProp(const Prop& pr)
 {
-    return pr.key && pr.keyLen > 0 && pr.key[0] == '%';
+    return (pr.attrs & kPropInternal) != 0;
 }
 
 // Own-property test behind Object.hasOwn and hasOwnProperty.
@@ -5361,7 +5362,7 @@ static Result<JsValue> HasOwn(Interp& I, const JsValue& target, const JsValue& k
         return JsValue::Bool(ObjHasSym(o, keyArg.as.sym->id));
     JS_TRY_ASSIGN(JsString * ks, ToJsStringResult(I, keyArg));
     const Prop* pr = o ? ObjFindOwn(o, ks->data, ks->len) : nullptr;
-    if (pr && !IsHiddenKey(*pr))
+    if (pr && !IsInternalProp(*pr))
         return JsValue::Bool(true);
     if (fn)
     {
@@ -5583,7 +5584,7 @@ Result<JsObject*> ForInKeys(Interp& I, const JsValue& v)
             for (u32 i = 0; i < PropChunk::kSlots; ++i)
             {
                 const Prop& pr = c->slots[i];
-                if (!pr.used || pr.symId != 0 || IsHiddenKey(pr) || ObjHas(seen, pr.key, pr.keyLen))
+                if (!pr.used || pr.symId != 0 || IsInternalProp(pr) || ObjHas(seen, pr.key, pr.keyLen))
                     continue;
                 if (!ObjSet(seen, I.arena, pr.key, pr.keyLen, JsValue::Bool(true)))
                     return Err{ErrorCode::OutOfMemory};
@@ -5642,7 +5643,7 @@ Result<void> CopyDataProperties(Interp& I, JsObject* target, const JsValue& src,
         for (u32 i = 0; i < PropChunk::kSlots; ++i)
         {
             const Prop& pr = c->slots[i];
-            if (!pr.used || (pr.attrs & kPropNonEnum) || IsHiddenKey(pr))
+            if (!pr.used || (pr.attrs & kPropNonEnum))
                 continue;
             if (pr.symId ? ArrHasSym(excluded, pr.symId) : ArrHasKeyStr(excluded, pr.key, pr.keyLen))
                 continue;
@@ -6078,7 +6079,7 @@ static Result<void> DefinePropertiesFrom(Interp& I, const JsValue& target, const
         for (u32 i = 0; i < PropChunk::kSlots; ++i)
         {
             const Prop& pr = c->slots[i];
-            if (!pr.used || (pr.attrs & kPropNonEnum) || IsHiddenKey(pr))
+            if (!pr.used || (pr.attrs & kPropNonEnum))
                 continue;
             JS_TRY_ASSIGN(JsValue d, ReadSlot(I, pr, props));
             JsValue k{};
@@ -6136,7 +6137,7 @@ static Result<JsValue> GetOwnPropertyDescriptor(Interp& I, const JsValue& target
         }
         pr = ObjFindOwn(o, key.as.str->data, key.as.str->len);
     }
-    if (!pr || IsHiddenKey(*pr))
+    if (!pr || IsInternalProp(*pr))
         return JsValue::Undefined();
     bool ok = true;
     if (pr->attrs & kPropAccessor)
@@ -6190,7 +6191,7 @@ static Result<JsValue> GetOwnPropertyNames(Interp& I, const JsValue& target)
         for (u32 i = 0; i < PropChunk::kSlots; ++i)
         {
             const Prop& pr = c->slots[i];
-            if (!pr.used || pr.symId || IsHiddenKey(pr))
+            if (!pr.used || pr.symId || IsInternalProp(pr))
                 continue;
             JsString* ks = MakeString(I.arena, pr.key, pr.keyLen);
             if (!ks || !ArrPush(out, I.arena, JsValue::Str(ks)))
@@ -6235,7 +6236,7 @@ static bool TestIntegrity(Interp& I, const JsValue& target, int level)
         for (u32 i = 0; i < PropChunk::kSlots; ++i)
         {
             const Prop& pr = c->slots[i];
-            if (!pr.used || IsHiddenKey(pr))
+            if (!pr.used || IsInternalProp(pr))
                 continue;
             if (!(pr.attrs & kPropNonConfig))
                 return false;
@@ -6354,7 +6355,7 @@ static Result<JsValue> ObjectApi(Interp& I, u16 id, const JsValue& recv, const J
         if (o->isArray && ParseCanonicalIndex(key.as.str->data, key.as.str->len, idx))
             return JsValue::Bool(idx < o->length);
         const Prop* pr = ObjFindOwn(o, key.as.str->data, key.as.str->len);
-        return JsValue::Bool(pr && !(pr->attrs & kPropNonEnum) && !IsHiddenKey(*pr));
+        return JsValue::Bool(pr && !(pr->attrs & kPropNonEnum));
     }
     default:
         return Err{ErrorCode::Unsupported};
@@ -7768,7 +7769,7 @@ Result<JsValue> CallNative(Interp& I, u16 id, const JsValue& recv, const JsValue
             for (u32 i = 0; i < PropChunk::kSlots; ++i)
             {
                 const Prop& pr = c->slots[i];
-                if (!pr.used || pr.symId != 0 || (pr.attrs & kPropNonEnum) || IsHiddenKey(pr))
+                if (!pr.used || pr.symId != 0 || (pr.attrs & kPropNonEnum))
                     continue;
                 JsValue val = JsValue::Undefined();
                 if (id != kObjKeys)
@@ -7817,7 +7818,7 @@ Result<JsValue> CallNative(Interp& I, u16 id, const JsValue& recv, const JsValue
                 for (u32 i = 0; i < PropChunk::kSlots; ++i)
                 {
                     const Prop& pr = c->slots[i];
-                    if (!pr.used || (pr.attrs & kPropNonEnum) || IsHiddenKey(pr))
+                    if (!pr.used || (pr.attrs & kPropNonEnum))
                         continue;
                     JS_TRY_ASSIGN(JsValue val, ReadSlot(I, pr, src));
                     if (pr.symId != 0)

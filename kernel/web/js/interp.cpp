@@ -3776,7 +3776,7 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
                     {
                         cprops->proto = FunctionProps(I, f.valB.as.fn);
                         // Object.getPrototypeOf(Derived) === Base (hidden key).
-                        if (!ObjDefine(cprops, I.arena, "%parent", 7, f.valB, kPropNonEnum))
+                        if (!ObjDefine(cprops, I.arena, "%parent", 7, f.valB, kPropNonEnum | kPropInternal))
                         {
                             failWith(ErrorCode::OutOfMemory);
                             break;

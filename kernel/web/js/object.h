@@ -45,6 +45,7 @@ inline constexpr u8 kPropNonEnum = 1u;   // skipped by for-in / Object.keys / JS
 inline constexpr u8 kPropReadOnly = 2u;  // data property: writes are silently ignored (sloppy mode)
 inline constexpr u8 kPropNonConfig = 4u; // defineProperty may not redefine it
 inline constexpr u8 kPropAccessor = 8u;  // getter/setter pair; `value` is unused
+inline constexpr u8 kPropInternal = 16u; // the engine's own slot (a derived class's parent link), not a script property
 
 struct Prop
 {
