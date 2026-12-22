@@ -40,6 +40,7 @@
 #include "subsystems/linux/epoll_trigger.h"
 #include "subsystems/linux/inotify.h"
 #include "subsystems/linux/linux_exit_work.h"
+#include "subsystems/linux/linux_time_rules.h"
 #include "subsystems/linux/signal_deliver.h"
 #include "subsystems/linux/syscall_async_io.h"
 #include "subsystems/linux/syscall_internal.h"
@@ -53,6 +54,7 @@
 #include "proc/process.h"
 #include "sched/sched.h"
 #include "sync/spinlock.h"
+#include "time/timekeeper.h"
 #include "util/nospec.h"
 
 namespace duetos::subsystems::linux::internal
@@ -86,8 +88,9 @@ struct Timerfd
     u64 interval_ticks;   // 0 = one-shot
     u64 expirations;      // accumulated since last read
     u64 expired_total;    // accumulated for ever: the edge-trigger token
-    u32 clock_id;
-    u32 _pad2;
+    u64 abs_realtime_ns;  // wall time of the next expiry; 0 = not tied to the wall clock
+    LinuxClockAxis clock;
+    u8 _pad2[7];
     u64 generation;
     u64 read_sequence;
     sched::WaitQueue read_wq;
@@ -325,7 +328,7 @@ struct SignalfdPin
     explicit operator bool() const { return signalfd != nullptr; }
 };
 
-i32 TimerfdAlloc(u32 clock_id)
+i32 TimerfdAlloc(LinuxClockAxis clock)
 {
     sync::SpinLockGuard guard(g_async_lock);
     for (u32 i = 0; i < kTimerfdPoolCap; ++i)
@@ -342,7 +345,8 @@ i32 TimerfdAlloc(u32 clock_id)
             t.next_expiry_tick = 0;
             t.interval_ticks = 0;
             t.expirations = 0;
-            t.clock_id = clock_id;
+            t.abs_realtime_ns = 0;
+            t.clock = clock;
             return static_cast<i32>(i);
         }
     }
@@ -406,6 +410,7 @@ void TimerfdAccrueExpirationsLocked(Timerfd& t, u64 now_ticks)
         ++t.expirations;
         ++t.expired_total;
         t.next_expiry_tick = 0;
+        t.abs_realtime_ns = 0;
         return;
     }
     // Periodic — count every period that fits in the elapsed window.
@@ -413,6 +418,32 @@ void TimerfdAccrueExpirationsLocked(Timerfd& t, u64 now_ticks)
     t.expirations += missed;
     t.expired_total += missed;
     t.next_expiry_tick += missed * t.interval_ticks;
+    if (t.abs_realtime_ns != 0)
+        t.abs_realtime_ns = LinuxTimerfdAdvanceAbsNs(t.abs_realtime_ns, missed, t.interval_ticks, kTickNs);
+}
+
+// What `clock` reads now, on the axis clock_gettime reports.
+u64 TimerfdClockNowNs(LinuxClockAxis clock)
+{
+    if (clock == LinuxClockAxis::Wall)
+        return LinuxRealtimeNowNs();
+    const u64 mono = time::MonotonicNs();
+    return clock == LinuxClockAxis::Boottime ? mono + time::BoottimeOffsetNs() : mono;
+}
+
+// Arm for the absolute time `abs_ns` of the timer's clock. Times that have
+// passed count as expirations at once. Caller holds g_async_lock, which orders
+// the clock reading against LinuxTimerfdClockWasSet.
+void TimerfdArmAbsoluteLocked(Timerfd& t, u64 abs_ns, u64 now_tick)
+{
+    const LinuxTimerfdSchedule next =
+        LinuxTimerfdScheduleAbs(abs_ns, TimerfdClockNowNs(t.clock), t.interval_ticks, now_tick, kTickNs);
+    t.next_expiry_tick = next.next_tick;
+    t.expirations += next.expirations;
+    t.expired_total += next.expirations;
+    t.abs_realtime_ns = 0;
+    if (t.clock == LinuxClockAxis::Wall && next.next_tick != 0)
+        t.abs_realtime_ns = LinuxTimerfdAdvanceAbsNs(abs_ns, next.expirations, t.interval_ticks, kTickNs);
 }
 
 } // namespace
@@ -526,7 +557,10 @@ i64 DoTimerfdCreate(u64 clockid, u64 flags)
     core::Process* p = core::CurrentProcess();
     if (p == nullptr)
         return kEPERM;
-    const i32 idx = TimerfdAlloc(static_cast<u32>(clockid));
+    LinuxClockAxis clock = LinuxClockAxis::Invalid;
+    if (!LinuxTimerfdClockAxis(clockid, &clock))
+        return kEINVAL;
+    const i32 idx = TimerfdAlloc(clock);
     if (idx < 0)
         return kENFILE;
 
@@ -635,6 +669,7 @@ i64 DoTimerfdSettime(u64 fd, u64 flags, u64 user_new, u64 user_old)
     const u64 first_ticks = ItimerspecToTicks(new_spec.it_value_sec, new_spec.it_value_nsec);
     const u64 interval_ticks = ItimerspecToTicks(new_spec.it_interval_sec, new_spec.it_interval_nsec);
     constexpr u64 kTfdTimerAbstime = 0x1;
+    // GAP: TFD_TIMER_CANCEL_ON_SET (0x2) is -EINVAL -- revisit when a program needs to hear of clock changes.
     if ((flags & ~kTfdTimerAbstime) != 0)
     {
         core::LinuxFdAcquiredRelease(&acquired);
@@ -653,6 +688,8 @@ i64 DoTimerfdSettime(u64 fd, u64 flags, u64 user_new, u64 user_old)
     if (t.next_expiry_tick > now)
         TicksToItimerspec(t.next_expiry_tick - now, old_spec.it_value_sec, old_spec.it_value_nsec);
     TicksToItimerspec(t.interval_ticks, old_spec.it_interval_sec, old_spec.it_interval_nsec);
+    t.expirations = 0;
+    t.abs_realtime_ns = 0;
     if (first_ticks == 0)
     {
         // Disarm.
@@ -661,13 +698,12 @@ i64 DoTimerfdSettime(u64 fd, u64 flags, u64 user_new, u64 user_old)
     }
     else
     {
+        t.interval_ticks = interval_ticks;
         if ((flags & kTfdTimerAbstime) != 0)
-            t.next_expiry_tick = first_ticks; // absolute tick value (caller-side).
+            TimerfdArmAbsoluteLocked(t, LinuxTimespecToNs(new_spec.it_value_sec, new_spec.it_value_nsec), now);
         else
             t.next_expiry_tick = first_ticks > static_cast<u64>(-1) - now ? static_cast<u64>(-1) : now + first_ticks;
-        t.interval_ticks = interval_ticks;
     }
-    t.expirations = 0;
     AdvanceStableSequenceLocked(&t.read_sequence);
     sync::SpinLockRelease(g_async_lock, lock_flags);
     WakeQueuePreservingInterrupts(&t.read_wq);
@@ -679,6 +715,36 @@ i64 DoTimerfdSettime(u64 fd, u64 flags, u64 user_new, u64 user_old)
     }
     core::LinuxFdAcquiredRelease(&acquired);
     return 0;
+}
+
+// The wall clock was set: an absolute CLOCK_REALTIME timer keeps its wall time,
+// so its tick changes and it may be due now. Task context, no lock held.
+void LinuxTimerfdClockWasSet()
+{
+    bool changed = false;
+    for (u32 i = 0; i < kTimerfdPoolCap; ++i)
+    {
+        TimerfdPin pin(i);
+        if (!pin)
+            continue;
+        Timerfd& t = *pin.timer;
+        const auto flags = sync::SpinLockAcquire(g_async_lock);
+        const u64 now = sched::SchedNowTicks();
+        TimerfdAccrueExpirationsLocked(t, now); // due before the change
+        const bool tied = t.abs_realtime_ns != 0;
+        if (tied)
+        {
+            TimerfdArmAbsoluteLocked(t, t.abs_realtime_ns, now);
+            AdvanceStableSequenceLocked(&t.read_sequence);
+        }
+        sync::SpinLockRelease(g_async_lock, flags);
+        if (!tied)
+            continue;
+        WakeQueuePreservingInterrupts(&t.read_wq);
+        changed = true;
+    }
+    if (changed)
+        LinuxPollEventWake();
 }
 
 i64 DoTimerfdGettime(u64 fd, u64 user_curr)

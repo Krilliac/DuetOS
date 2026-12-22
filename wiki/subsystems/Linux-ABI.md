@@ -452,6 +452,12 @@ kernel honours `PT_INTERP` and maps the interpreter (see
   "drained". Of several threads in `epoll_wait` one gets the event. GAP: a pty has no token of its own; any
   poll event in the system lets a ready one report again. An inotify descriptor is pollable.
   Host tests: `linux_epoll_trigger_modes`, `net_socket_w3u_d2`, `net_loopback_pipe_try`.
+- **timerfd clocks** (`LinuxTimerfdScheduleAbs`, `linux_time_rules.h`): `timerfd_create` takes
+  `CLOCK_REALTIME`, `CLOCK_MONOTONIC` and `CLOCK_BOOTTIME`; every other id is `-EINVAL`, also the two alarm
+  clocks (no RTC wake alarm; `timer_create` answers the same). A `TFD_TIMER_ABSTIME` value is a time of that
+  clock; one that has passed is readable at once, with every missed period counted. Setting the wall clock
+  re-maps armed absolute `CLOCK_REALTIME` timers (`LinuxTimerfdClockWasSet`). `TFD_TIMER_CANCEL_ON_SET` is
+  `-EINVAL`. Expiry has the resolution of the 10 ms scheduler tick. Host test: `linux_timerfd_clock`.
 - **openat2 `RESOLVE_NO_XDEV`** (`GAP:` in `syscall_file.cpp` `DoOpenat2`): refused with `-EINVAL`, the answer of a kernel that predates the flag, until the VFS exposes a mount identity per path component. The `RESOLVE_*` walk expands the same symlink set as the VFS resolver (RamVol and DuetFS).
 - Re-derive the live per-handler inventory with
   `git grep -nE "// (STUB|GAP):" kernel/subsystems/linux`.

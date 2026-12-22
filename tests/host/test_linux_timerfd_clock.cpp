@@ -8,21 +8,13 @@
 
 #include "linux_async_io_rig.h"
 
-// The hook that LinuxTimerClockWasSet runs after every change of the wall clock.
-namespace duetos::subsystems::linux::internal
-{
-[[gnu::weak]] void LinuxTimerfdClockWasSet();
-}
-
 namespace
 {
 using namespace linux_async_rig;
 
 void ClockWasSet()
 {
-    EXPECT_TRUE(li::LinuxTimerfdClockWasSet != nullptr);
-    if (li::LinuxTimerfdClockWasSet != nullptr)
-        li::LinuxTimerfdClockWasSet();
+    li::LinuxTimerfdClockWasSet();
 }
 
 constexpr u64 kRealtime = 0;

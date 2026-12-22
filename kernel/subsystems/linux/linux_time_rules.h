@@ -144,6 +144,54 @@ inline u64 LinuxAbsSleepRemainingNs(u64 abs_ns, u64 now_ns)
     return abs_ns > now_ns ? abs_ns - now_ns : 0;
 }
 
+// Clocks timerfd_create takes: REALTIME, MONOTONIC and BOOTTIME. The alarm
+// clocks need an RTC wake alarm; without one they are refused, like
+// timer_create does. Every other id is -EINVAL on Linux too.
+inline bool LinuxTimerfdClockAxis(u64 raw_clockid, LinuxClockAxis* out)
+{
+    const u32 id = static_cast<u32>(raw_clockid);
+    if (id != 0 && id != 1 && id != 7)
+        return false;
+    *out = LinuxClassifyPosixClock(raw_clockid).axis;
+    return true;
+}
+
+// What an absolute timer has to do at `now_tick`, when its clock reads
+// `now_ns`: the periods that have already passed, and the tick of the next
+// expiry (0 = none left). Periods keep the phase of `abs_ns`.
+struct LinuxTimerfdSchedule
+{
+    u64 expirations;
+    u64 next_tick;
+};
+
+inline LinuxTimerfdSchedule LinuxTimerfdScheduleAbs(u64 abs_ns, u64 now_ns, u64 interval_ticks, u64 now_tick,
+                                                    u64 tick_ns)
+{
+    constexpr u64 kMax = ~static_cast<u64>(0);
+    if (abs_ns > now_ns)
+    {
+        const u64 wait = LinuxNsToTicksCeil(abs_ns - now_ns, tick_ns);
+        return {0, wait > kMax - now_tick ? kMax : now_tick + wait};
+    }
+    if (interval_ticks == 0)
+        return {1, 0};
+    const u64 late = (now_ns - abs_ns) / tick_ns;
+    const u64 wait = interval_ticks - late % interval_ticks;
+    return {late / interval_ticks + 1, wait > kMax - now_tick ? kMax : now_tick + wait};
+}
+
+// The wall time of an absolute timer after `periods` more periods (saturating).
+inline u64 LinuxTimerfdAdvanceAbsNs(u64 abs_ns, u64 periods, u64 interval_ticks, u64 tick_ns)
+{
+    u64 step = 0;
+    u64 next = 0;
+    if (__builtin_mul_overflow(periods, interval_ticks, &step) || __builtin_mul_overflow(step, tick_ns, &step) ||
+        __builtin_add_overflow(abs_ns, step, &next))
+        return ~static_cast<u64>(0);
+    return next;
+}
+
 // CPU-clock sleep deadline on the clock's own axis: TIMER_ABSTIME takes the
 // request as is; a relative request starts at the reading `now_ns`
 // (saturating, so a huge request sleeps until a signal instead of wrapping).

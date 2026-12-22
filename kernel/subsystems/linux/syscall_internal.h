@@ -901,6 +901,8 @@ void LinuxTimerOnThreadExit(::duetos::core::Process* p, u64 tid);
 // re-map every armed TIMER_ABSTIME CLOCK_REALTIME POSIX timer (Linux
 // clock_was_set). Call with no lock held.
 void LinuxTimerClockWasSet();
+// Its timerfd half (syscall_async_io.cpp), called by LinuxTimerClockWasSet.
+void LinuxTimerfdClockWasSet();
 
 // SysV SHM exit-time drain (sysv_ipc.cpp) — called from ProcessRelease.
 // Drops the refcount DoShmat took for every attachment the process still

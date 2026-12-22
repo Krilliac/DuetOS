@@ -1000,6 +1000,7 @@ void CollectLinuxPid(const ::duetos::sched::SchedTaskInfo& info, void* cookie)
 // scratch lives on the heap (2 KiB) rather than the kernel stack.
 void LinuxTimerClockWasSet()
 {
+    LinuxTimerfdClockWasSet();
     auto* collector = static_cast<PidCollector*>(mm::KMalloc(sizeof(PidCollector)));
     if (collector == nullptr)
         return;
