@@ -352,8 +352,8 @@ Device Developer Kit.
   (BAR2) and programs the live framebuffer's own size, so nothing
   resizes at boot. Every size and offset the device reports is checked
   against its BARs. If the live framebuffer is not in this adapter's
-  memory or a check fails, the registers go back and the firmware
-  framebuffer stays in use. Safe mode and `nomodeset` skip it.
+  memory or a check fails, the registers go back (a locked scanline
+  length included) and the firmware framebuffer stays in use. Safe mode and `nomodeset` skip it.
 - **Drawing.** The CPU draws into the linear framebuffer (BAR1). The
   present hook queues one `SVGA_CMD_UPDATE` per dirty rectangle. The
   driver keeps its own write position and validates the read position
@@ -362,13 +362,15 @@ Device Developer Kit.
   covers the whole screen.
 - **Mode setting.** `DisplaySetMode` goes through `Svga2ApplyMode`,
   limited by the device's maximum size and its video memory; a refused
-  mode puts the previous one back.
+  mode puts the previous one back. If that fails too, a screen DPMS had
+  switched off stays off.
 - **DPMS.** Off clears `SVGA_REG_ENABLE`, which hands the screen to the
   adapter's VGA half; that half's palette is set to black first, or it
   would decode the desktop's pixels as VGA memory. On programs the mode
   again and sends the whole screen. The next `Svga2Poll` then has the
   compositor blit every pixel again: the VGA half owned the video memory
-  in between, and an idle desktop has no damage of its own. QEMU's adapter
+  in between, and an idle desktop has no damage of its own. A driver
+  restart in between keeps that request. QEMU's adapter
   answers the Bochs VBE ports too, for its VGA half, and
   `display_power.cpp` drives both; the Bochs path asks for the same
   repaint, so only the host test shows whether this one works.

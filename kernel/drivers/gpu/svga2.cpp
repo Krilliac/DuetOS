@@ -509,7 +509,11 @@ bool Svga2BringUp(pci::DeviceAddress addr)
     GpuDomainScope domain;
     if (!domain.Held() || Svga2Ready()) // one adapter per driver, like virtio-gpu
         return false;
+    // After a restart: a repaint nobody has done yet is still due, and a screen
+    // that was dark is switched on below, which is a wake like any other.
+    const bool repaint = g_svga.fifo != nullptr && (g_svga.repaint || !g_svga.enabled);
     g_svga = Svga2State{};
+    g_svga.repaint = repaint;
     if (!DiscoverDevice(addr))
         return false;
 
@@ -526,9 +530,13 @@ bool Svga2BringUp(pci::DeviceAddress addr)
     const u32 old_width = ReadReg(kRegWidth);
     const u32 old_height = ReadReg(kRegHeight);
     const u32 old_bpp = ReadReg(kRegBitsPerPixel);
+    const bool has_pitch_lock = (g_svga.capabilities & kCapPitchLock) != 0;
+    const u32 old_pitch_lock = has_pitch_lock ? ReadReg(kRegPitchLock) : 0;
     WriteReg(kRegConfigDone, 0);
     if (!ProgramMode(fb.width, fb.height) || !BindFramebuffer())
     {
+        if (has_pitch_lock)
+            WriteReg(kRegPitchLock, old_pitch_lock);
         WriteReg(kRegWidth, old_width);
         WriteReg(kRegHeight, old_height);
         WriteReg(kRegBitsPerPixel, old_bpp);
@@ -604,7 +612,8 @@ DisplaySetModeResult Svga2ApplyMode(u32 width, u32 height, bool* out_changed)
         return DisplaySetModeResult::kApplied;
 
     // Queued rectangles belong to the old geometry.
-    if (g_svga.enabled)
+    const bool was_dark = !g_svga.enabled;
+    if (!was_dark)
         (void)FifoDrain();
     if (ProgramMode(width, height) && BindFramebuffer())
     {
@@ -620,6 +629,13 @@ DisplaySetModeResult Svga2ApplyMode(u32 width, u32 height, bool* out_changed)
         // The refused mode may have scribbled over the shared memory: repaint.
         ::duetos::drivers::video::FramebufferDropComposeBuffers();
         return DisplaySetModeResult::kRecoveredPrior;
+    }
+    if (was_dark)
+    {
+        // ProgramMode switched the output on, and nobody replays the DPMS
+        // state for a plain failure.
+        WriteReg(kRegEnable, 0);
+        g_svga.enabled = false;
     }
     return DisplaySetModeResult::kFailed;
 }

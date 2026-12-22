@@ -169,6 +169,7 @@ DuetOS already has:
 - EDID + CEA-861 parsing
 - CVT timing calculation
 - virtio-gpu runtime modeset (`VirtioGpuResetScanout`)
+- VMware SVGA II runtime modeset (`svga2.{h,cpp}`)
 - Bochs VBE runtime modeset (`modeset_bochs.h`)
 - `DisplaySetMode()` coordinator in `modeset.{h,cpp}`
 - Intel display plane reprogram (v0 — keeps firmware timings)

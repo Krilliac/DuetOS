@@ -57,6 +57,7 @@ constexpr u16 kPortBase = 0xC040;
 constexpr u64 kVramPhys = 0xE8000000ull;
 constexpr u64 kFifoPhys = 0xFE000000ull;
 constexpr u32 kIdMagic = 0x90000000u;
+constexpr u32 kCapPitchLock = 0x00020000u;
 
 enum Reg : u32
 {
@@ -81,6 +82,7 @@ enum Reg : u32
     kSync = 21,
     kBusy = 22,
     kMemRegs = 30,
+    kPitchLock = 32,
 };
 
 struct Update
@@ -99,7 +101,8 @@ struct FakeSvga
     u32 fifo_bytes = 64u * 1024u;
     u32 mem_regs = 291u;
     u32 caps = 0u;
-    u32 pitch_pad = 0u; // extra bytes per scanline
+    u32 pitch_pad = 0u;  // extra bytes per scanline
+    u32 pitch_lock = 0u; // SVGA_CAP_PITCHLOCK: a scanline length kept across modes
     u32 fb_offset = 0u;
     u32 red_mask = 0x00FF0000u;
     bool host_stuck = false; // SYNC / BUSY process nothing
@@ -136,6 +139,11 @@ struct FakeSvga
     bool refuse_disable = false;
     bool forgets_on_enable = false; // the VGA half keeps the memory it was given
 
+    u32 PitchBytes() const
+    {
+        return (caps & kCapPitchLock) != 0u && pitch_lock != 0u ? pitch_lock : width * 4u + pitch_pad;
+    }
+
     // One refresh of the host's window.
     void Refresh()
     {
@@ -165,7 +173,7 @@ struct FakeSvga
     }
     void Show(const Update& u)
     {
-        const u64 pitch_px = (width * 4u + pitch_pad) / 4u;
+        const u64 pitch_px = PitchBytes() / 4u;
         bool lit = false;
         for (u64 y = u.y; y < u64{u.y} + u.h; ++y)
             for (u64 x = u.x; x < u64{u.x} + u.w; ++x)
@@ -223,7 +231,6 @@ struct FakeSvga
     {
         if (ports_dead)
             return 0xFFFFFFFFu;
-        const u32 pitch = width * 4u + pitch_pad;
         switch (index)
         {
         case kId:
@@ -249,7 +256,7 @@ struct FakeSvga
         case kBlueMask:
             return 0x000000FFu;
         case kPitch:
-            return pitch;
+            return PitchBytes();
         case kFbOffset:
             return fb_offset;
         case kVramSize:
@@ -267,6 +274,8 @@ struct FakeSvga
             return host_stuck ? 1u : 0u;
         case kMemRegs:
             return mem_regs;
+        case kPitchLock:
+            return pitch_lock;
         default:
             return 0u;
         }
@@ -301,6 +310,9 @@ struct FakeSvga
             break;
         case kConfigDone:
             config = v;
+            break;
+        case kPitchLock:
+            pitch_lock = v;
             break;
         case kSync:
             ++syncs;
@@ -621,6 +633,38 @@ void TestRefusedDevicesKeepTheFirmwareFramebuffer()
     EXPECT_TRUE(g_w.port_ios.empty());
 }
 
+// Firmware may have locked the scanline length of its own mode. The driver
+// drops the lock for its modes, and puts it back when it leaves the screen to
+// the firmware's framebuffer, which is still drawn with that length.
+void TestFirmwarePitchLock()
+{
+    constexpr u32 kLocked = 1280u * 4u + 256u;
+    Reset();
+    g_w.dev.caps = kCapPitchLock;
+    g_w.dev.pitch_lock = kLocked;
+    g_w.fb.pitch = kLocked;
+    Boot();
+    EXPECT_TRUE(gpu::DisplayModesetAvailable());
+    EXPECT_EQ(g_w.dev.pitch_lock, 0u);
+    EXPECT_EQ(g_w.fb.pitch, 1280u * 4u);
+
+    Reset();
+    g_w.dev.caps = kCapPitchLock;
+    g_w.dev.pitch_lock = kLocked;
+    g_w.fb.pitch = kLocked;
+    g_w.dev.red_mask = 0x000000FFu;
+    gpu::GpuInit();
+    EXPECT_FALSE(gpu::DisplayModesetAvailable());
+    EXPECT_EQ(g_w.dev.pitch_lock, kLocked);
+    EXPECT_EQ(g_w.dev.PitchBytes(), g_w.fb.pitch);
+
+    // Without the capability the register does not exist.
+    Reset();
+    g_w.dev.red_mask = 0x000000FFu;
+    gpu::GpuInit();
+    EXPECT_EQ(g_w.dev.Last(kPitchLock), -1);
+}
+
 void TestOtherAdaptersNeverSeeThePorts()
 {
     Reset();
@@ -721,6 +765,34 @@ void TestDpms()
         EXPECT_TRUE((g_w.dev.updates.back() == Update{0u, 0u, 1024u, 768u}));
 }
 
+// The device refuses the new mode and the previous one as well. Programming
+// them switched the output on, which must not light a screen DPMS holds dark.
+void TestDoubleModeFailureKeepsTheScreenState()
+{
+    Reset();
+    Boot();
+    EXPECT_TRUE(gpu::DpmsSetState(gpu::DpmsState::Off));
+    g_w.dev.Refresh();
+    g_w.dev.red_mask = 0x000000FFu;
+    EXPECT_TRUE(gpu::DisplaySetModeDetailed(1024u, 768u) == gpu::DisplaySetModeResult::kFailed);
+    EXPECT_EQ(g_w.dev.enable, 0u);
+    EXPECT_TRUE(gpu::DpmsGet() == gpu::DpmsState::Off);
+    g_w.dev.Refresh();
+    EXPECT_FALSE(g_w.dev.window_lit);
+
+    // The device recovers: the wake brings the old mode back.
+    g_w.dev.red_mask = 0x00FF0000u;
+    EXPECT_TRUE(gpu::DpmsSetState(gpu::DpmsState::On));
+    EXPECT_EQ(g_w.dev.enable, 1u);
+    EXPECT_EQ(g_w.dev.width, 1280u);
+    EXPECT_EQ(g_w.dev.height, 800u);
+
+    // A screen that was on is not switched off by the same failure.
+    g_w.dev.red_mask = 0x000000FFu;
+    EXPECT_TRUE(gpu::DisplaySetModeDetailed(1024u, 768u) == gpu::DisplaySetModeResult::kFailed);
+    EXPECT_EQ(g_w.dev.enable, 1u);
+}
+
 // The window keeps its size across a blank, so the first refresh after the
 // wake loses the update. The picture comes back all the same, idle or not.
 void TestWakeSurvivesTheDroppedUpdate()
@@ -808,6 +880,36 @@ void TestWakeRepaintsLostMemory()
     g_w.dev.Refresh();
     EXPECT_TRUE(g_w.dev.window_lit);
     EXPECT_EQ(g_w.invalidated.size(), std::size_t{1});
+
+    // A drivers/gpu restart between the wake and the next poll keeps the
+    // request.
+    EXPECT_TRUE(gpu::DpmsSetState(gpu::DpmsState::Off));
+    EXPECT_TRUE(gpu::DpmsSetState(gpu::DpmsState::On));
+    g_w.invalidated.clear();
+    EXPECT_TRUE(gpu::GpuShutdown().has_value());
+    gpu::GpuInit();
+    EXPECT_TRUE(gpu::Svga2Poll());
+    EXPECT_EQ(g_w.invalidated.size(), std::size_t{1});
+
+    // A restart in the dark switches the output on, and the device then
+    // refuses to go dark again: that is a wake too.
+    EXPECT_TRUE(gpu::DpmsSetState(gpu::DpmsState::Off));
+    g_w.invalidated.clear();
+    EXPECT_TRUE(gpu::GpuShutdown().has_value());
+    g_w.dev.refuse_disable = true;
+    gpu::GpuInit();
+    (void)gpu::DpmsReapply();
+    EXPECT_TRUE(gpu::DpmsGet() == gpu::DpmsState::On);
+    EXPECT_TRUE(gpu::Svga2Poll());
+    EXPECT_EQ(g_w.invalidated.size(), std::size_t{1});
+    g_w.dev.refuse_disable = false;
+
+    // A restart with the screen on asks for nothing: no memory was lost.
+    g_w.invalidated.clear();
+    EXPECT_TRUE(gpu::GpuShutdown().has_value());
+    gpu::GpuInit();
+    EXPECT_FALSE(gpu::Svga2Poll());
+    EXPECT_TRUE(g_w.invalidated.empty());
 }
 
 void TestDriverRestarts()
@@ -1136,10 +1238,12 @@ int main()
     TestStuckHostIsBoundedAndRepaired();
     TestCorruptStopIsRepaired();
     TestRefusedDevicesKeepTheFirmwareFramebuffer();
+    TestFirmwarePitchLock();
     TestOtherAdaptersNeverSeeThePorts();
     TestIoDecodeIsTurnedOn();
     TestSetModeRefusalsAndRollback();
     TestDpms();
+    TestDoubleModeFailureKeepsTheScreenState();
     TestWakeSurvivesTheDroppedUpdate();
     TestWakeRepaintsLostMemory();
     TestDriverRestarts();

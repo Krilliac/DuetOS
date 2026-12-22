@@ -9,8 +9,9 @@
  * requested DPMS state and offers a single-hook integration seam
  * (`DpmsRegisterHook`) that drivers can wire into. This TU is the
  * canonical hook implementation that actually drives the host-side
- * display controllers — Bochs VBE (QEMU `-vga std`) and virtio-gpu
- * (QEMU `-vga virtio`) — through power transitions.
+ * display controllers — Bochs VBE (QEMU `-vga std`), virtio-gpu
+ * (QEMU `-vga virtio`) and VMware SVGA II (`-vga vmware`) — through
+ * power transitions.
  *
  * On `DpmsSetState(target)` the registered hook:
  *
@@ -19,12 +20,15 @@
  *     * virtio-gpu    : SET_SCANOUT(scanout=0, resource_id=1, rect)
  *                       + push a full-resource flush so the host
  *                       sees current content
+ *     * SVGA II       : program the mode again, SVGA_REG_ENABLE = 1,
+ *                       and send the whole screen
  *   - else (Standby / Suspend / Off) : detach every active backend.
  *     * Bochs VBE     : set ENABLE.ENABLED = 0
  *     * virtio-gpu    : SET_SCANOUT(scanout=0, resource_id=0, rect)
+ *     * SVGA II       : black VGA palette, then SVGA_REG_ENABLE = 0
  *
  *   The three low-power targets all collapse to "detach" because
- *   neither QEMU backend models the spec's H-sync / V-sync power-
+ *   no emulated backend models the spec's H-sync / V-sync power-
  *   level distinction. A future real-hardware driver (Intel DDI,
  *   AMD DCN, panel-power-pin) can register a richer hook that uses
  *   the `from` / `to` arguments to walk the spec ladder.
