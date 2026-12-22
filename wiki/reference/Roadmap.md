@@ -91,14 +91,6 @@ psapi memory calls already repeat the kernel's numbers; use the same source.
 - **Residual:** run the strict multi-vCPU boot gate for the `AdaptiveMutex`
   surface, then delete. (unverified 2026-12-19: needs a run/hardware)
 
-### PS/2 scan-code ring — single-reader & `Cli()` handoff (residual)
-
-The SMP single-producer/single-consumer ring invariant (overflow drops newest)
-is live — see [Input](../drivers/Input.md#ps2-keyboard-v0).
-
-- **Residual:** the raw API (`Ps2KeyboardRead`) remains single-reader, and the
-  blocking reader still uses the `Cli()` check-then-block handoff.
-
 ### Cooperative cancellation of blocked user waits — remaining surfaces
 
 Core cancellable WaitQueue/mutex/condvar detach (KEvent, KSemaphore, KMailbox,

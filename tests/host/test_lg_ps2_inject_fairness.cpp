@@ -54,7 +54,7 @@ struct WaitQueue
 };
 // Both rings empty: the kernel would park the reader. Every test below
 // keeps something queued, so getting here is a failure.
-void WaitQueueBlock(WaitQueue*)
+bool WaitQueueBlockIfSequenceUnchanged(WaitQueue*, const u64*, u64)
 {
     std::fprintf(stderr, "FAIL: the reader would block (both rings empty)\n");
     std::exit(1);

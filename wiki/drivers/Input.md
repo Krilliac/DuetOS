@@ -62,10 +62,12 @@ Ctrl+Alt+Del as the Secure Attention Key for every keyboard that feeds it
 single-consumer SMP invariant: the IRQ writes only `g_ring_head`,
 task-context readers write only `g_ring_tail`, and overflow drops the
 incoming (newest) scan code rather than advancing `g_ring_tail` from
-IRQ context. The IRQ path and `Ps2KeyboardRead` (raw bytes, single-reader
-with `Cli()` check-then-block handoff) remain untouched for any future
-consumer that needs the raw set-1 bytes, a debugger-side view, or an
-alternate keymap.
+IRQ context; a module stop leaves both cursors alone. Every producer (the IRQ
+and `KeyboardInjectEvent`, on any CPU) raises `g_event_seq` before it wakes the
+reader, and `Ps2KeyboardRead` notes it before it looks at the rings, so a key
+that arrives while the reader falls asleep is read at once (host test
+`tests/host/test_ps2_reader_wakeup.cpp`). `Ps2KeyboardRead` (raw set-1 bytes)
+has one reader by design.
 
 ### Auto-repeat suppression is VirtualBox-only (F-002)
 

@@ -107,15 +107,19 @@ constexpr u8 kKbdIsaIrq = 1;
 constexpr u8 kKbdVector = 0x21; // LAPIC vector we route IRQ 1 to
 
 // Power-of-two ring buffer; head moves on push (IRQ context), tail on
-// pop (task context). Single producer, single reader — no locking
-// is needed for cursor ownership on x86_64. The blocking consumer still
-// uses Cli() for the check-then-block handoff; the IRQ never writes the
-// task-owned tail, so peer-CPU delivery cannot race a tail update.
+// pop (task context). Single producer, single reader, usually on two CPUs:
+// each side alone writes its own cursor, stores it with release after the
+// slot, and loads the other one with acquire. No lock is needed.
 constexpr u64 kRingSize = 64;
 constexpr u64 kRingMask = kRingSize - 1;
 static_assert((kRingSize & kRingMask) == 0, "ring size must be power of two");
 
 constinit u8 g_ring[kRingSize] = {};
+// Raised by every producer (IrqHandler, KeyboardInjectEvent) after its event
+// is in a ring and before it wakes g_readers. The reader notes it before it
+// looks at the rings, so an event that comes while it goes to sleep is seen
+// (WaitQueueBlockIfSequenceUnchanged) instead of waiting for the next key.
+constinit u64 g_event_seq = 0;
 constinit u64 g_ring_head = 0; // write cursor (IRQ)
 constinit u64 g_ring_tail = 0; // read cursor (task)
 
@@ -582,7 +586,7 @@ void IrqHandler()
         // neither side writes the other's cursor. Advancing tail here
         // would race a reader on a different CPU even with local IRQs
         // masked.
-        if (g_ring_head - g_ring_tail >= kRingSize)
+        if (g_ring_head - __atomic_load_n(&g_ring_tail, __ATOMIC_ACQUIRE) >= kRingSize)
         {
             // Once-warn: dropping scan codes is a real bug (consumer
             // not draining fast enough). Subsequent drops still bump
@@ -593,12 +597,13 @@ void IrqHandler()
             continue;
         }
         g_ring[g_ring_head & kRingMask] = byte;
-        ++g_ring_head;
+        __atomic_store_n(&g_ring_head, g_ring_head + 1, __ATOMIC_RELEASE);
         ++g_bytes_buffered;
     }
 
     // Wake any reader parked on the queue. WaitQueueWakeOne sets
     // need_resched, so the IRQ dispatcher will Schedule() after EOI.
+    __atomic_fetch_add(&g_event_seq, 1, __ATOMIC_RELEASE);
     duetos::sched::WaitQueueWakeOne(&g_readers);
 }
 
@@ -719,29 +724,29 @@ void Ps2KeyboardInit()
 
 u8 Ps2KeyboardRead()
 {
-    arch::Cli();
     // Block until EITHER the scancode ring or the injection ring
     // has something. Scancode set 1 never encodes a make byte of
     // 0, so we can use 0 as a sentinel meaning "woke up for an
     // injected event; no scancode to return" — ReadEvent handles
     // the sentinel by looping back to the inject-ring drain.
-    while (g_ring_head == g_ring_tail && InjectRingEmpty())
+    for (;;)
     {
-        duetos::sched::WaitQueueBlock(&g_readers);
-        // When we come back, interrupts are still disabled (we never
-        // Sti'd), and a byte MAY be available. Could also have been a
-        // spurious wake once we add broadcast-wake primitives, so
-        // re-check the condition.
+        // Before the look at the rings. Masking interrupts here would only
+        // hold off a producer on this CPU, and most of them run on others.
+        const u64 observed_seq = __atomic_load_n(&g_event_seq, __ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&g_ring_head, __ATOMIC_ACQUIRE) != g_ring_tail)
+        {
+            const u8 byte = g_ring[g_ring_tail & kRingMask];
+            __atomic_store_n(&g_ring_tail, g_ring_tail + 1, __ATOMIC_RELEASE);
+            return byte;
+        }
+        {
+            sync::SpinLockGuard guard{g_inject_lock};
+            if (!InjectRingEmpty())
+                return 0; // sentinel: injection pending, no scancode
+        }
+        (void)duetos::sched::WaitQueueBlockIfSequenceUnchanged(&g_readers, &g_event_seq, observed_seq);
     }
-    if (g_ring_head == g_ring_tail)
-    {
-        arch::Sti();
-        return 0; // sentinel: injection pending, no scancode
-    }
-    const u8 byte = g_ring[g_ring_tail & kRingMask];
-    ++g_ring_tail;
-    arch::Sti();
-    return byte;
 }
 
 char Ps2KeyboardReadChar()
@@ -814,12 +819,12 @@ char Ps2KeyboardTryReadChar()
     // consume it and still return 0 — the caller's next poll will
     // try the following byte. Only a genuine printable keypress
     // returns a non-zero char.
-    if (g_ring_head == g_ring_tail)
+    if (__atomic_load_n(&g_ring_head, __ATOMIC_ACQUIRE) == g_ring_tail)
     {
         return 0;
     }
     const u8 sc = g_ring[g_ring_tail & kRingMask];
-    ++g_ring_tail;
+    __atomic_store_n(&g_ring_tail, g_ring_tail + 1, __ATOMIC_RELEASE);
 
     if (sc == kScanExtendedPrefix)
     {
@@ -853,7 +858,7 @@ char Ps2KeyboardTryReadChar()
 
 bool Ps2KeyboardRawPending()
 {
-    return g_ring_head != g_ring_tail;
+    return __atomic_load_n(&g_ring_head, __ATOMIC_ACQUIRE) != __atomic_load_n(&g_ring_tail, __ATOMIC_ACQUIRE);
 }
 
 namespace
@@ -936,15 +941,12 @@ KeyEvent Ps2KeyboardReadEvent()
         // injectors) and PS/2 scan codes are served in turn: after an
         // injected event, a waiting scan-code byte goes first. Each PS/2
         // byte therefore waits for at most one injected event, however
-        // fast an injector refills its ring. Check under Cli so an
-        // IRQ-time producer doesn't race the head/tail read.
+        // fast an injector refills its ring.
         {
-            arch::Cli();
-            const bool ps2_turn = g_inject_served_last && g_ring_head != g_ring_tail;
+            const bool ps2_turn =
+                g_inject_served_last && __atomic_load_n(&g_ring_head, __ATOMIC_ACQUIRE) != g_ring_tail;
             KeyEvent injected{};
-            const bool got = !ps2_turn && InjectRingPop(&injected);
-            arch::Sti();
-            if (got)
+            if (!ps2_turn && InjectRingPop(&injected))
             {
                 g_inject_served_last = true;
                 return g_sak.Apply(injected);
@@ -1155,6 +1157,7 @@ void KeyboardInjectEvent(const KeyEvent& ev)
     {
         duetos::core::InputActivityStamp();
     }
+    __atomic_fetch_add(&g_event_seq, 1, __ATOMIC_RELEASE);
     duetos::sched::WaitQueueWakeOne(&g_readers);
 }
 
@@ -1278,11 +1281,9 @@ bool Ps2KeyboardSendLeds(u8 mask)
     if (!s_kbd_initialised)
         return {};
     const u32 gsi = acpi::IsaIrqToGsi(kKbdIsaIrq);
+    // The ring stays as it is: the tail belongs to the reader, which may be
+    // about to advance it on another CPU, and what was typed is still read.
     arch::IoApicMask(gsi);
-    arch::Cli();
-    g_ring_head = 0;
-    g_ring_tail = 0;
-    arch::Sti();
     s_kbd_initialised = false;
     return {};
 }
