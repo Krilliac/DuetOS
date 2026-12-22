@@ -763,6 +763,7 @@ Process* ProcessCreate(const char* name, mm::AddressSpace* as, CapSet caps, cons
         p->extra_heaps[slot].pages = 0;
         p->extra_heaps[slot].free_head = 0;
     }
+    p->linux_fd_reserved = 0;
     // Linux fd table: reserve stdin/stdout/stderr, mark rest unused.
     for (u32 i = 0; i < 16; ++i)
     {
@@ -5978,17 +5979,34 @@ void LinuxFdClearSlotLocked(Process::LinuxFd& slot)
     slot.generation = advanced ? next : Process::kLinuxFdGenerationExhausted;
 }
 
-i32 LinuxFdFindLowestLocked(Process* p, u32 lo, i32 excluded = -1)
+// Reservations are for the slots an open can get; 0..2 are never promised.
+constexpr u32 kLinuxFdFirstOpen = 3;
+
+bool LinuxFdSlotFreeLocked(const Process* p, u32 fd)
+{
+    return p->linux_fds[fd].state == 0 && p->linux_fds[fd].generation != Process::kLinuxFdGenerationExhausted;
+}
+
+// May the free slot `fd` below `fd_max` be taken, or would that use one that
+// LinuxFdReserve promised? `excluded` is a free slot the caller takes as well
+// (-1: none).
+bool LinuxFdSlotUnpromisedLocked(const Process* p, u32 fd, u32 fd_max, i32 excluded = -1)
+{
+    if (fd < kLinuxFdFirstOpen || p->linux_fd_reserved == 0)
+        return true;
+    u32 free_slots = 0;
+    for (u32 i = kLinuxFdFirstOpen; i < fd_max; ++i)
+        free_slots += (static_cast<i32>(i) != excluded && LinuxFdSlotFreeLocked(p, i)) ? 1u : 0u;
+    return free_slots > p->linux_fd_reserved;
+}
+
+i32 LinuxFdFindLowestLocked(Process* p, u32 lo, u32 fd_max, i32 excluded = -1)
 {
     sync::SpinLockAssertHeld(p->linux_fd_lock);
-    const u32 fd_max = LinuxFdEffectiveMaxLocal(p);
-    if (lo >= fd_max)
-        return -1;
     for (u32 fd = lo; fd < fd_max; ++fd)
     {
-        if (static_cast<i32>(fd) != excluded && p->linux_fds[fd].state == 0 &&
-            p->linux_fds[fd].generation != Process::kLinuxFdGenerationExhausted)
-            return static_cast<i32>(fd);
+        if (static_cast<i32>(fd) != excluded && LinuxFdSlotFreeLocked(p, fd))
+            return LinuxFdSlotUnpromisedLocked(p, fd, fd_max, excluded) ? static_cast<i32>(fd) : -1;
     }
     return -1;
 }
@@ -6218,6 +6236,19 @@ void LinuxFdConsumePrepared(LinuxFdPrepared* prepared)
     LinuxFdClearSnapshot(&prepared->snapshot);
     prepared->kfile_ref = nullptr;
     prepared->owns_ofd_ref = false;
+    prepared->reserved_in = nullptr;
+}
+
+// Give back the slot a LinuxFdReserve receipt holds, if it holds one.
+void LinuxFdUnreserveLocked(LinuxFdPrepared* prepared)
+{
+    Process* const p = prepared->reserved_in;
+    if (p == nullptr)
+        return;
+    sync::SpinLockAssertHeld(p->linux_fd_lock);
+    KASSERT(p->linux_fd_reserved != 0, "proc/linux-fd", "fd reservation released twice");
+    --p->linux_fd_reserved;
+    prepared->reserved_in = nullptr;
 }
 
 void LinuxFdConsumeTransfer(LinuxFdTransfer* transfer)
@@ -6294,11 +6325,65 @@ void LinuxFdPreparedRelease(LinuxFdPrepared* prepared)
 {
     if (prepared == nullptr)
         return;
+    if (Process* const reserved_in = prepared->reserved_in; reserved_in != nullptr)
+    {
+        sync::SpinLockGuard guard(reserved_in->linux_fd_lock);
+        LinuxFdUnreserveLocked(prepared);
+    }
     ::duetos::ipc::KObject* object = prepared->kfile_ref;
     const u16 ofd = prepared->owns_ofd_ref ? prepared->snapshot.ofd : 0;
     LinuxFdConsumePrepared(prepared);
     ::duetos::ipc::KObjectRelease(object);
     LinuxFdReleaseOfd(ofd);
+}
+
+LinuxFdReserveStatus LinuxFdReserve(Process* p, LinuxFdPrepared* prepared, u8 backing, u32 volume, u32 status_flags)
+{
+    *prepared = {};
+    {
+        sync::SpinLockGuard guard(p->linux_fd_lock);
+        if (LinuxFdFindLowestLocked(p, kLinuxFdFirstOpen, LinuxFdEffectiveMaxLocal(p)) < 0)
+            return LinuxFdReserveStatus::NoSlot;
+        ++p->linux_fd_reserved;
+    }
+    // No file yet: object 0 matches no identity probe and holds no RamVol node.
+    Process::LinuxFd payload{};
+    payload.state = 2;
+    payload.vfs_backing = backing;
+    payload.vfs_volume = volume;
+    const bool described = LinuxFdPrepare(prepared, payload, nullptr, status_flags);
+    prepared->reserved_in = p;
+    if (described)
+        return LinuxFdReserveStatus::Ok;
+    LinuxFdPreparedRelease(prepared);
+    return LinuxFdReserveStatus::NoDescription;
+}
+
+bool LinuxFdReservedSetFile(LinuxFdPrepared* prepared, const Process::LinuxFd& payload)
+{
+    const Process::LinuxFd& claimed = prepared->snapshot;
+    if (prepared->reserved_in == nullptr || !prepared->owns_ofd_ref || claimed.vfs_object != 0 || payload.state != 2 ||
+        payload.ofd != 0 || payload.kf_handle != ::duetos::ipc::kHandleInvalid ||
+        payload.vfs_backing != claimed.vfs_backing || payload.vfs_volume != claimed.vfs_volume)
+        return false;
+    const u64 ram_node = linux_ofd::RamNodeToHold(payload);
+    if (ram_node != 0 && !fs::RamVolNodeAcquireById(ram_node))
+        return false;
+    const u16 ofd = claimed.ofd;
+    {
+        sync::SpinLockGuard guard(g_ofd_lock);
+        OpenFileDescription& description = g_ofd_pool[ofd - 1];
+        description.offset = payload.offset;
+        description.first_cluster = payload.first_cluster;
+        description.size = payload.size;
+        description.vfs_object = payload.vfs_object;
+        description.vfs_generation = payload.vfs_generation;
+        description.ram_node_ref = ram_node;
+    }
+    prepared->snapshot = payload;
+    prepared->snapshot.ofd = ofd;
+    prepared->snapshot.generation = 0;
+    return true;
 }
 
 i32 LinuxFdBindLowest(Process* p, u32 lo, LinuxFdPrepared* prepared, bool cloexec, LinuxFdAcquired* acquired_out)
@@ -6321,7 +6406,12 @@ i32 LinuxFdBindLowest(Process* p, u32 lo, LinuxFdPrepared* prepared, bool cloexe
     i32 result = -1;
     {
         sync::SpinLockGuard guard(p->linux_fd_lock);
-        const i32 fd = LinuxFdFindLowestLocked(p, lo);
+        // A reserved receipt takes its own promised slot, in this lock hold,
+        // also when RLIMIT_NOFILE was lowered since the promise.
+        const bool reserved = prepared->reserved_in == p;
+        if (reserved)
+            LinuxFdUnreserveLocked(prepared);
+        const i32 fd = LinuxFdFindLowestLocked(p, lo, reserved ? kLinuxFdHardCap : LinuxFdEffectiveMaxLocal(p));
         if (fd >= 0)
         {
             ::duetos::ipc::Handle handle = ::duetos::ipc::kHandleInvalid;
@@ -6415,8 +6505,9 @@ bool LinuxFdBindPairLowest(Process* p, u32 lo, LinuxFdPrepared* first, LinuxFdPr
     bool success = false;
     {
         sync::SpinLockGuard guard(p->linux_fd_lock);
-        const i32 fd0 = LinuxFdFindLowestLocked(p, lo);
-        const i32 fd1 = fd0 < 0 ? -1 : LinuxFdFindLowestLocked(p, lo, fd0);
+        const u32 fd_max = LinuxFdEffectiveMaxLocal(p);
+        const i32 fd0 = LinuxFdFindLowestLocked(p, lo, fd_max);
+        const i32 fd1 = fd0 < 0 ? -1 : LinuxFdFindLowestLocked(p, lo, fd_max, fd0);
         if (fd0 >= 0 && fd1 >= 0)
         {
             ::duetos::ipc::Handle handles[2]{::duetos::ipc::kHandleInvalid, ::duetos::ipc::kHandleInvalid};
@@ -6949,7 +7040,7 @@ i32 LinuxFdImportLowest(Process* destination, u32 lo, LinuxFdTransfer* transfer,
     i32 fd = -1;
     {
         sync::SpinLockGuard guard(destination->linux_fd_lock);
-        fd = LinuxFdFindLowestLocked(destination, lo);
+        fd = LinuxFdFindLowestLocked(destination, lo, LinuxFdEffectiveMaxLocal(destination));
         if (fd < 0)
         {
             fd = -1;
@@ -7008,7 +7099,9 @@ bool LinuxFdImportExact(Process* destination, u32 destination_fd, LinuxFdTransfe
         sync::SpinLockGuard guard(destination->linux_fd_lock);
         Process::LinuxFd& slot = destination->linux_fds[destination_fd];
         u32 next_generation = 0;
-        if (!LinuxFdNextGeneration(slot.generation, &next_generation))
+        if (!LinuxFdNextGeneration(slot.generation, &next_generation) ||
+            (slot.state == 0 &&
+             !LinuxFdSlotUnpromisedLocked(destination, destination_fd, LinuxFdEffectiveMaxLocal(destination))))
             success = false;
         else
         {
@@ -7277,7 +7370,7 @@ i32 LinuxFdAllocLowest(Process* p, u32 lo)
     if (p == nullptr)
         return -1;
     sync::SpinLockGuard guard(p->linux_fd_lock);
-    return LinuxFdFindLowestLocked(p, lo);
+    return LinuxFdFindLowestLocked(p, lo, LinuxFdEffectiveMaxLocal(p));
 }
 
 bool LinuxFdAttachKFile(Process* p, u32 fd, u8 kind, u32 pool_index, void (*release)(u32), bool* out_pool_released)
@@ -7967,6 +8060,28 @@ void LinuxFdSelfTest()
     {
         core::Panic("proc/linux-fd", "self-test: saturated fd slot became reusable");
     }
+
+    // A slot promised to an open in progress is nobody else's: with fds 3 and
+    // 4 to give, 3 open and one promised, neither dup nor dup2 onto 4 gets it.
+    LinuxFdClose(p, 3);
+    LinuxFdClose(p, 4);
+    p->linux_rlimit_nofile_cur = 5;
+    Process::LinuxFd promise_payload{};
+    promise_payload.state = 2;
+    promise_payload.vfs_backing = Process::kLinuxFdBackingRamfs;
+    LinuxFdPrepared promise_open{};
+    LinuxFdPrepared promised{};
+    if (!LinuxFdPrepare(&promise_open, promise_payload, nullptr, 0) ||
+        LinuxFdBindLowest(p, 3, &promise_open, false) != 3 ||
+        LinuxFdReserve(p, &promised, Process::kLinuxFdBackingRamfs, 0, 0) != LinuxFdReserveStatus::Ok)
+        core::Panic("proc/linux-fd", "self-test: fd reservation setup failed");
+    if (LinuxFdDuplicateLowest(p, 3, 3, false) >= 0 || LinuxFdDuplicateExact(p, 3, 4, false))
+        core::Panic("proc/linux-fd", "self-test: a promised fd slot was taken");
+    LinuxFdPreparedRelease(&promised);
+    if (p->linux_fd_reserved != 0 || !LinuxFdDuplicateExact(p, 3, 4, false))
+        core::Panic("proc/linux-fd", "self-test: a released fd promise stayed");
+    LinuxFdClose(p, 3);
+    LinuxFdClose(p, 4);
 
     mm::KFree(q);
     mm::KFree(p);

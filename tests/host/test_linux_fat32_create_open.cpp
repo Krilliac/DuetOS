@@ -31,6 +31,7 @@
 #include "subsystems/linux/cgroup_linux.h"
 #include "subsystems/linux/devpts_linux.h"
 #include "subsystems/linux/fs_modify_notify.h"
+#include "subsystems/linux/linux_fd_claim.h"
 #include "subsystems/linux/linux_file_id.h"
 #include "subsystems/linux/syscall_internal.h"
 #include "sync/spinlock.h"
@@ -332,14 +333,20 @@ bool LinuxFdRetainPreparedIdentity(const LinuxFdPrepared*, LinuxFdAcquired*)
 #include "lfco_ofd_alloc.inc"
 #include "lfco_next_generation.inc"
 #include "lfco_clear_snapshot.inc"
+constexpr u32 kLinuxFdFirstOpen = 3;
+#include "lfco_slot_free.inc"
+#include "lfco_slot_unpromised.inc"
 #include "lfco_find_lowest.inc"
 #include "lfco_release_ofd.inc"
 #include "lfco_receipt_valid.inc"
 #include "lfco_consume_prepared.inc"
+#include "lfco_unreserve.inc"
 #include "lfco_publish.inc"
 } // namespace
 #include "lfco_prepare.inc"
 #include "lfco_prepared_release.inc"
+#include "lfco_reserve.inc"
+#include "lfco_reserved_set_file.inc"
 #include "lfco_bind_lowest.inc"
 } // namespace duetos::core
 
@@ -355,10 +362,7 @@ constexpr u64 kO_EXCL = 0x80;
 constexpr u64 kO_TRUNC = 0x200;
 constexpr u64 kO_DIRECTORY = 0x10000;
 constexpr u64 kO_CLOEXEC = 0x80000;
-constexpr u32 LinuxOpenStatusFlags(u64 flags)
-{
-    return static_cast<u32>(flags & kO_ACCMODE);
-}
+#include "lfco_status_flags.inc"
 
 u64 LinuxNowFiletime()
 {
@@ -382,7 +386,6 @@ i64 OpenDirSnapshotFd(core::Process*, const char*, const char*, u64)
 {
     return 77;
 }
-#include "lfco_bind_simple.inc"
 void PutStatU64(u8* out_144, u64 off, u64 v)
 {
     std::memcpy(out_144 + off, &v, sizeof(v));
@@ -717,7 +720,7 @@ u32 DescriptionsInUse()
 // open. Linux takes the descriptor before it looks at the path.
 void TestNoDescriptorLeavesTheDisk()
 {
-    constexpr i64 kNoFile = -24;  // EMFILE
+    constexpr i64 kNoFile = -24;    // EMFILE
     constexpr i64 kTableFull = -23; // ENFILE
     constexpr u64 kLock = kO_CREAT | kO_EXCL | kO_WRONLY;
     EXPECT_EQ(DescriptionsInUse(), 0u);
@@ -744,7 +747,12 @@ void TestNoDescriptorLeavesTheDisk()
     EXPECT_TRUE(g_during_next_write == nullptr);
     if (g_proc.linux_fds[15].state != 0)
         CloseFd(15);
+    // RLIMIT_NOFILE is lowered meanwhile: the descriptor was given already.
+    g_during_next_write = [] { g_proc.linux_rlimit_nofile_cur = 8; };
+    EXPECT_EQ(Open("W.LCK", kLock), 15);
+    g_proc.linux_rlimit_nofile_cur = 16;
     // Nothing stays promised: the slot is there for anyone.
+    EXPECT_EQ(g_proc.linux_fd_reserved, 0u);
     EXPECT_EQ(SiblingOpens(), 15);
     for (u32 fd = 3; fd < 16; ++fd)
         CloseFd(fd);
@@ -764,6 +772,7 @@ void TestNoDescriptorLeavesTheDisk()
     // A failed create gives both back.
     EXPECT_EQ(Open("nodir/x", kLock), -2);
     EXPECT_EQ(DescriptionsInUse(), 0u);
+    EXPECT_EQ(g_proc.linux_fd_reserved, 0u);
 }
 
 // A write past the end that fails, because the gap fits on the disk and the

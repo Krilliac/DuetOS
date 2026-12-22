@@ -19128,6 +19128,20 @@ Rejected:
   backend, so a user at the limit could never create a file again. It goes with
   the unwired `QuotaPreCreate` / `QuotaOnUnlink` hooks (VFS page).
 
+## 2026-12-22 - open(2) reserves its descriptor before it creates or truncates
+
+`LinuxFdReserve` counts a promised slot in the process (`linux_fd_reserved`)
+and takes a description; every other taker of a slot leaves that many free. So
+`EMFILE` and `ENFILE` come before the create or the truncate.
+
+Rejected:
+- Deleting the new file when the bind fails: another program may have opened it
+  by then, and `IN_CREATE` is out. A truncate cannot be undone at all.
+- Only looking for a free slot first: a sibling thread, or for the pool any
+  program, can take the last one while the disk is written.
+- A placeholder in the slot itself, as Linux has: every reader of `linux_fds`
+  would have to know a state that is neither free nor open.
+
 ## 2026-12-21 - An open file description owns a reference on its RamVol node
 
 `LinuxFdPrepare` takes it (`RamVolNodeAcquireById`) and the description release

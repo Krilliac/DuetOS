@@ -33,6 +33,7 @@
 #include "subsystems/linux/devpts_linux.h"
 #include "fs/file_times.h"
 #include "subsystems/linux/linux_stat_times.h"
+#include "subsystems/linux/linux_fd_claim.h"
 #include "subsystems/linux/linux_file_id.h"
 #include "subsystems/linux/syscall_internal.h"
 
@@ -181,6 +182,19 @@ void LinuxFdAcquiredRelease(LinuxFdAcquired*) {}
 i32 LinuxFdDuplicateLowest(Process*, u32, u32, bool)
 {
     return -1;
+}
+LinuxFdReserveStatus LinuxFdReserve(Process*, LinuxFdPrepared*, u8, u32, u32)
+{
+    return g_no_descriptor ? LinuxFdReserveStatus::NoSlot : LinuxFdReserveStatus::Ok;
+}
+bool LinuxFdReservedSetFile(LinuxFdPrepared*, const Process::LinuxFd&)
+{
+    return true;
+}
+void LinuxFdPreparedRelease(LinuxFdPrepared*) {}
+i32 LinuxFdBindLowest(Process*, u32, LinuxFdPrepared*, bool, LinuxFdAcquired*)
+{
+    return 7;
 }
 } // namespace duetos::core
 
@@ -758,6 +772,7 @@ i64 LinuxDuetFsOpenCreate(core::Process*, const fs::VfsBackendTarget& mapped, u6
 #include "w3ubd_wire_fill_stat_snap.inc"
 #include "w3ubd_wire_stat_canon_untimed.inc"
 #include "w3ubd_wire_stat_canon.inc"
+#include "w3ubd_wire_status_flags.inc"
 #include "w3ubd_wire_open_canon.inc"
 
 } // namespace duetos::subsystems::linux::internal

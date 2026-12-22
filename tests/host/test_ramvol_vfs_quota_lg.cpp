@@ -53,6 +53,7 @@
 #include "subsystems/linux/linux_file_mmap.h"
 #include "subsystems/linux/linux_stat_times.h"
 #include "subsystems/linux/linux_tty_gate.h"
+#include "subsystems/linux/linux_fd_claim.h"
 #include "subsystems/linux/linux_file_id.h"
 #include "subsystems/linux/syscall_internal.h"
 #include "time/tick.h"
@@ -380,6 +381,22 @@ bool LinuxFdPrepare(LinuxFdPrepared* prepared, const Process::LinuxFd& payload, 
     return true;
 }
 void LinuxFdPreparedRelease(LinuxFdPrepared*) {}
+LinuxFdReserveStatus LinuxFdReserve(Process*, LinuxFdPrepared* prepared, u8, u32, u32 status_flags)
+{
+    *prepared = LinuxFdPrepared{};
+    g_prepared_status_flags = status_flags;
+    for (u32 fd = 3; fd < 16; ++fd)
+    {
+        if (g_fds[fd].state == 0)
+            return LinuxFdReserveStatus::Ok;
+    }
+    return LinuxFdReserveStatus::NoSlot;
+}
+bool LinuxFdReservedSetFile(LinuxFdPrepared* prepared, const Process::LinuxFd& payload)
+{
+    prepared->snapshot = payload;
+    return true;
+}
 i32 LinuxFdDuplicateLowest(Process*, u32, u32, bool)
 {
     return -1;
@@ -1114,6 +1131,7 @@ i64 LinuxStatCanonicalPath(core::Process*, const char*, bool, u8*)
 }
 #include "rvq_fill_stat_snap.inc"
 #include "rvq_read_backing.inc"
+#include "rvq_status_flags.inc"
 #include "rvq_open_canon.inc"
 #include "rvq_write_regular.inc"
 #include "rvq_do_lseek.inc"

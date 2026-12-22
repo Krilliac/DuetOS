@@ -705,6 +705,9 @@ struct Process
     // run only after this lock and every handle-table lock are gone.
     sync::SpinLock linux_fd_lock;
     LinuxFd linux_fds[16];
+    // Free slots (fd >= 3) promised to opens in progress (LinuxFdReserve).
+    // Guarded by linux_fd_lock; every other taker leaves that many free.
+    u32 linux_fd_reserved;
 
     // Linux-ABI brk heap. Meaningful only when abi_flavor ==
     // kAbiLinux; untouched otherwise. `linux_brk_base` is the
@@ -3209,6 +3212,9 @@ struct LinuxFdPrepared
     Process::LinuxFd snapshot;
     ipc::KObject* kfile_ref;
     bool owns_ofd_ref;
+    // Non-null: this receipt also owns one linux_fd_reserved count of that
+    // process (LinuxFdReserve). Not a reference: the reserving task runs in it.
+    Process* reserved_in;
 };
 
 struct LinuxFdAcquired
@@ -3284,6 +3290,25 @@ struct LinuxFdRegularMetadataCommit
 bool LinuxFdPrepare(LinuxFdPrepared* prepared, const Process::LinuxFd& payload, ipc::KObject* owned_kfile,
                     u32 status_flags);
 void LinuxFdPreparedRelease(LinuxFdPrepared* prepared);
+
+enum class LinuxFdReserveStatus : u8
+{
+    Ok,
+    NoSlot,        // the process has no free descriptor (EMFILE)
+    NoDescription, // the kernel-wide description pool is full (ENFILE)
+};
+
+/// Claim a descriptor for a regular file that does not exist yet, so an open
+/// that creates or empties a file cannot fail after it did: one free slot at
+/// fd >= 3 stays free for this receipt, whatever sibling threads open, and it
+/// owns a description. Then fill in the file with LinuxFdReservedSetFile and
+/// publish with LinuxFdBindLowest, or give it all back with
+/// LinuxFdPreparedRelease. `backing` and `volume` are final. The slot has no
+/// number and is not visible before the bind.
+LinuxFdReserveStatus LinuxFdReserve(Process* p, LinuxFdPrepared* prepared, u8 backing, u32 volume, u32 status_flags);
+/// Name the file of a reserved receipt, once. False when `payload` has another
+/// backing or volume, or its RamVol node is gone; the receipt stays owned.
+bool LinuxFdReservedSetFile(LinuxFdPrepared* prepared, const Process::LinuxFd& payload);
 
 /// Publish one or two prepared descriptors at the lowest available slots.
 /// Pair publication is all-or-nothing. Success consumes the receipt(s).

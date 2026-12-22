@@ -49,6 +49,10 @@ void SerialWrite(const char*) {}
 
 namespace duetos::core
 {
+[[noreturn]] void Panic(const char*, const char*)
+{
+    std::abort();
+}
 const char* FindBootCmdline(uptr)
 {
     return nullptr;
@@ -131,6 +135,7 @@ u64 g_ofd_next_lock_gen = 1;
 #include "lout_ofd_alloc.inc"
 #include "lout_clear_snapshot.inc"
 #include "lout_consume_prepared.inc"
+#include "lout_unreserve.inc"
 #include "lout_release_ofd.inc"
 } // namespace
 #include "lout_prepare.inc"
@@ -152,6 +157,7 @@ core::Result<IrqFlags> SpinLockTryAcquire(SpinLock& lock)
         return core::Err{core::ErrorCode::Deadlock}; // nested on one "CPU"
     return SpinLockAcquire(lock);
 }
+void SpinLockAssertHeld(const SpinLock&) {}
 void SpinLockRelease(SpinLock& lock, IrqFlags)
 {
     --g_spin_depth;

@@ -20,6 +20,7 @@
 #include "subsystems/linux/devpts_linux.h"
 #include "subsystems/linux/fanotify.h"
 #include "subsystems/linux/inotify.h"
+#include "subsystems/linux/linux_fd_claim.h"
 #include "subsystems/linux/linux_file_id.h"
 #include "subsystems/linux/linux_file_locks.h"
 #include "subsystems/linux/fs_modify_notify.h"
@@ -688,6 +689,7 @@ i64 OpenOnFat32VolumeOnce(core::Process* p, u8 vol_idx, const char* leaf, const 
         exists = fs::fat32::Fat32LookupPath(v, leaf, &entry);
     }
 
+    LinuxFdClaim claim;
     bool created = false;
     if (!exists)
     {
@@ -706,6 +708,9 @@ i64 OpenOnFat32VolumeOnce(core::Process* p, u8 vol_idx, const char* leaf, const 
             return kEACCES;
         if ((flags & kO_DIRECTORY) != 0)
             return kENOTDIR;
+        if (const i64 err = claim.Take(p, core::Process::kLinuxFdBackingFat32, vol_idx, LinuxOpenStatusFlags(flags));
+            err != 0)
+            return err;
         switch (fs::fat32::Fat32CreateEmptyAtPath(v, leaf, &entry))
         {
         case fs::fat32::Fat32CreateStatus::Created:
@@ -771,6 +776,9 @@ i64 OpenOnFat32VolumeOnce(core::Process* p, u8 vol_idx, const char* leaf, const 
         }
         if (::duetos::security::PersistenceCheck(leaf, "open-O_TRUNC"))
             return kEACCES;
+        if (const i64 err = claim.Take(p, core::Process::kLinuxFdBackingFat32, vol_idx, LinuxOpenStatusFlags(flags));
+            err != 0)
+            return err;
         // Truncate in place: the file keeps its directory slot and identity,
         // so other open descriptions and mappings of it keep working and see
         // size 0 (POSIX O_TRUNC). A clusterless entry grows on the next write
@@ -807,7 +815,7 @@ i64 OpenOnFat32VolumeOnce(core::Process* p, u8 vol_idx, const char* leaf, const 
     payload.vfs_generation = entry.slot_gen;
     CopyCStringBounded(payload.path, sizeof(payload.path), leaf);
     CopyCStringBounded(payload.times_path, sizeof(payload.times_path), canon);
-    return BindSimpleRegularFd(p, payload, flags);
+    return claim.Bind(p, payload, LinuxOpenStatusFlags(flags), (flags & kO_CLOEXEC) != 0);
 }
 
 i64 OpenOnFat32Volume(core::Process* p, u8 vol_idx, const char* leaf, const char* canon, u64 flags)
@@ -1775,6 +1783,7 @@ i64 OpenCanonicalPath(core::Process* p, const char* canon, u64 flags, bool follo
             } hold;
             if (exists && ram_node_id != 0 && !hold.Take(ram_node_id))
                 exists = false;
+            LinuxFdClaim claim;
             if (!exists)
             {
                 if ((flags & kO_CREAT) == 0)
@@ -1790,6 +1799,9 @@ i64 OpenCanonicalPath(core::Process* p, const char* canon, u64 flags, bool follo
                     return kEACCES;
                 if (::duetos::security::PersistenceCheck(mapped.backend_path, "open-O_CREAT"))
                     return kEACCES;
+                if (const i64 err = claim.Take(p, core::Process::kLinuxFdBackingRamVol, 0, LinuxOpenStatusFlags(flags));
+                    err != 0)
+                    return err;
                 // GAP: RamVol creates ignore the requested mode and umask — revisit when RamVol create takes a mode.
                 if ((flags & kO_EXCL) != 0)
                 {
@@ -1849,6 +1861,9 @@ i64 OpenCanonicalPath(core::Process* p, const char* canon, u64 flags, bool follo
                 }
                 if (::duetos::security::PersistenceCheck(mapped.backend_path, "open-O_TRUNC"))
                     return kEACCES;
+                if (const i64 err = claim.Take(p, core::Process::kLinuxFdBackingRamVol, 0, LinuxOpenStatusFlags(flags));
+                    err != 0)
+                    return err;
                 fs::VfsQuotaWriteGuard q_guard{};
                 if (q_guard.Lock(fs::VfsBackend::RamVol, 0u))
                 {
@@ -1886,7 +1901,7 @@ i64 OpenCanonicalPath(core::Process* p, const char* canon, u64 flags, bool follo
             payload.size = static_cast<u32>(sz);
             CopyCStringBounded(payload.path, sizeof(payload.path), mapped.backend_path);
             CopyCStringBounded(payload.times_path, sizeof(payload.times_path), canon);
-            return BindSimpleRegularFd(p, payload, flags);
+            return claim.Bind(p, payload, LinuxOpenStatusFlags(flags), (flags & kO_CLOEXEC) != 0);
         }
 
         if (mapped.backend == fs::VfsBackend::Fat32)
@@ -1904,8 +1919,15 @@ i64 OpenCanonicalPath(core::Process* p, const char* canon, u64 flags, bool follo
             }
             else
             {
+                LinuxFdClaim claim;
+                const auto take_fd = [&] {
+                    return claim.Take(p, core::Process::kLinuxFdBackingDuetFs, mapped.handle,
+                                      LinuxOpenStatusFlags(flags));
+                };
                 if (vnode.backend != fs::VfsBackend::DuetFs)
                 {
+                    if (const i64 err = (flags & kO_CREAT) != 0 ? take_fd() : 0; err != 0)
+                        return err;
                     const i64 crc = LinuxDuetFsOpenCreate(p, mapped, flags, mode, &vnode);
                     if (crc != 0)
                         return crc;
@@ -1958,6 +1980,8 @@ i64 OpenCanonicalPath(core::Process* p, const char* canon, u64 flags, bool follo
                         return kEIO;
                     if (dev.read_only != 0)
                         return kEROFS;
+                    if (const i64 err = take_fd(); err != 0)
+                        return err;
                     const u32 tst = fs::duetfs::duetfs_truncate(&dev, vnode.duetfs_node_id, 0);
                     if (tst != fs::duetfs::kStatusOk)
                     {
@@ -1994,7 +2018,7 @@ i64 OpenCanonicalPath(core::Process* p, const char* canon, u64 flags, bool follo
                     fs::duetfs::DuetFsNodeGeneration(vnode.duetfs_block_handle, vnode.duetfs_node_id);
                 payload.size = static_cast<u32>(vnode.duetfs_size_bytes);
                 CopyCStringBounded(payload.path, sizeof(payload.path), canon);
-                return BindSimpleRegularFd(p, payload, flags);
+                return claim.Bind(p, payload, LinuxOpenStatusFlags(flags), (flags & kO_CLOEXEC) != 0);
             }
         }
         else if (mapped.backend == fs::VfsBackend::Ext4 || mapped.backend == fs::VfsBackend::Ntfs ||
