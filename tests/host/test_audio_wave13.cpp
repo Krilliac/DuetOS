@@ -475,8 +475,11 @@ void TestUnsupportedFormatsRefused()
     for (const Case& c : kRefused)
     {
         unsigned char wfx[40] = {};
-        const unsigned fields[][3] = {{0, c.tag, 2},  {2, c.channels, 2}, {4, c.rate, 4},
-                                      {14, c.bits, 2}, {16, c.tag == 0xFFFE ? 22u : 0u, 2},
+        const unsigned fields[][3] = {{0, c.tag, 2},
+                                      {2, c.channels, 2},
+                                      {4, c.rate, 4},
+                                      {14, c.bits, 2},
+                                      {16, c.tag == 0xFFFE ? 22u : 0u, 2},
                                       {24, c.subformat, 4}};
         for (const auto& f : fields)
             for (unsigned i = 0; i < f[2]; ++i)

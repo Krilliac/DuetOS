@@ -740,11 +740,9 @@ void test_map_modes()
 void test_fill_brush_resolution()
 {
     unsigned value = 0xAAu;
-    EXPECT_EQ(Duet32ResolveFillBrush(reinterpret_cast<const void*>(uintptr_t{6}), &value),
-              DUET32_BRUSH_SYSCOLOR);
+    EXPECT_EQ(Duet32ResolveFillBrush(reinterpret_cast<const void*>(uintptr_t{6}), &value), DUET32_BRUSH_SYSCOLOR);
     EXPECT_EQ(value, 5u); // COLOR_WINDOW
-    EXPECT_EQ(Duet32ResolveFillBrush(reinterpret_cast<const void*>(uintptr_t{0x00010005u}), &value),
-              DUET32_BRUSH_NONE);
+    EXPECT_EQ(Duet32ResolveFillBrush(reinterpret_cast<const void*>(uintptr_t{0x00010005u}), &value), DUET32_BRUSH_NONE);
     EXPECT_EQ(Duet32ResolveFillBrush(reinterpret_cast<const void*>(uintptr_t{0xB00000FFu}), &value),
               DUET32_BRUSH_SOLID);
     EXPECT_EQ(value, 0x000000FFu);

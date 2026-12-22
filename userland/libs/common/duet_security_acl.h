@@ -454,58 +454,58 @@ extern "C"
      * GAP: domain-relative groups (DA, DU, DG, DD, DC, CA, SA, EA, PA, RO, CN,
      * AP, KA, EK) are refused - there is no domain to take a SID from. */
     static const DuetSddlAlias k_duet_sddl_aliases[] = {
-        {{'W', 'D'}, 1, 1, {0u}}, /* Everyone */
-        {{'C', 'O'}, 3, 1, {0u}}, /* CREATOR OWNER */
-        {{'C', 'G'}, 3, 1, {1u}}, /* CREATOR GROUP */
-        {{'O', 'W'}, 3, 1, {4u}}, /* OWNER RIGHTS */
-        {{'N', 'U'}, 5, 1, {2u}}, /* NETWORK */
-        {{'I', 'U'}, 5, 1, {4u}}, /* INTERACTIVE */
-        {{'S', 'U'}, 5, 1, {6u}}, /* SERVICE */
-        {{'A', 'N'}, 5, 1, {7u}}, /* ANONYMOUS */
-        {{'E', 'D'}, 5, 1, {9u}}, /* Enterprise DCs */
-        {{'P', 'S'}, 5, 1, {10u}}, /* SELF */
-        {{'A', 'U'}, 5, 1, {11u}}, /* Authenticated Users */
-        {{'R', 'C'}, 5, 1, {12u}}, /* Restricted Code */
-        {{'S', 'Y'}, 5, 1, {18u}}, /* LOCAL SYSTEM */
-        {{'L', 'S'}, 5, 1, {19u}}, /* LOCAL SERVICE */
-        {{'N', 'S'}, 5, 1, {20u}}, /* NETWORK SERVICE */
-        {{'W', 'R'}, 5, 1, {33u}}, /* Write Restricted Code */
-        {{'B', 'A'}, 5, 2, {32u, 544u}}, /* BUILTIN Administrators */
-        {{'B', 'U'}, 5, 2, {32u, 545u}}, /* BUILTIN Users */
-        {{'B', 'G'}, 5, 2, {32u, 546u}}, /* BUILTIN Guests */
-        {{'P', 'U'}, 5, 2, {32u, 547u}}, /* BUILTIN Power Users */
-        {{'A', 'O'}, 5, 2, {32u, 548u}}, /* BUILTIN Account Operators */
-        {{'S', 'O'}, 5, 2, {32u, 549u}}, /* BUILTIN Server Operators */
-        {{'P', 'O'}, 5, 2, {32u, 550u}}, /* BUILTIN Print Operators */
-        {{'B', 'O'}, 5, 2, {32u, 551u}}, /* BUILTIN Backup Operators */
-        {{'R', 'E'}, 5, 2, {32u, 552u}}, /* BUILTIN Replicator */
-        {{'R', 'S'}, 5, 2, {32u, 553u}}, /* BUILTIN RAS Servers */
-        {{'R', 'U'}, 5, 2, {32u, 554u}}, /* BUILTIN Pre-2000 Compatible Access */
-        {{'R', 'D'}, 5, 2, {32u, 555u}}, /* BUILTIN Remote Desktop Users */
-        {{'N', 'O'}, 5, 2, {32u, 556u}}, /* BUILTIN Network Configuration Operators */
-        {{'M', 'U'}, 5, 2, {32u, 558u}}, /* BUILTIN Performance Monitor Users */
-        {{'L', 'U'}, 5, 2, {32u, 559u}}, /* BUILTIN Performance Log Users */
-        {{'I', 'S'}, 5, 2, {32u, 568u}}, /* BUILTIN IIS_IUSRS */
-        {{'C', 'Y'}, 5, 2, {32u, 569u}}, /* BUILTIN Cryptographic Operators */
-        {{'E', 'R'}, 5, 2, {32u, 573u}}, /* BUILTIN Event Log Readers */
-        {{'C', 'D'}, 5, 2, {32u, 574u}}, /* BUILTIN Certificate Service DCOM Access */
-        {{'R', 'A'}, 5, 2, {32u, 575u}}, /* BUILTIN RDS Remote Access Servers */
-        {{'E', 'S'}, 5, 2, {32u, 576u}}, /* BUILTIN RDS Endpoint Servers */
-        {{'H', 'A'}, 5, 2, {32u, 578u}}, /* BUILTIN Hyper-V Administrators */
-        {{'A', 'A'}, 5, 2, {32u, 579u}}, /* BUILTIN Access Control Assistance Operators */
-        {{'R', 'M'}, 5, 2, {32u, 580u}}, /* BUILTIN Remote Management Users */
-        {{'H', 'O'}, 5, 2, {32u, 584u}}, /* BUILTIN User Mode Hardware Operators */
-        {{'L', 'A'}, 5, 5, {21u, 1u, 1u, 1u, 500u}}, /* local Administrator */
-        {{'L', 'G'}, 5, 5, {21u, 1u, 1u, 1u, 501u}}, /* local Guest */
+        {{'W', 'D'}, 1, 1, {0u}},                      /* Everyone */
+        {{'C', 'O'}, 3, 1, {0u}},                      /* CREATOR OWNER */
+        {{'C', 'G'}, 3, 1, {1u}},                      /* CREATOR GROUP */
+        {{'O', 'W'}, 3, 1, {4u}},                      /* OWNER RIGHTS */
+        {{'N', 'U'}, 5, 1, {2u}},                      /* NETWORK */
+        {{'I', 'U'}, 5, 1, {4u}},                      /* INTERACTIVE */
+        {{'S', 'U'}, 5, 1, {6u}},                      /* SERVICE */
+        {{'A', 'N'}, 5, 1, {7u}},                      /* ANONYMOUS */
+        {{'E', 'D'}, 5, 1, {9u}},                      /* Enterprise DCs */
+        {{'P', 'S'}, 5, 1, {10u}},                     /* SELF */
+        {{'A', 'U'}, 5, 1, {11u}},                     /* Authenticated Users */
+        {{'R', 'C'}, 5, 1, {12u}},                     /* Restricted Code */
+        {{'S', 'Y'}, 5, 1, {18u}},                     /* LOCAL SYSTEM */
+        {{'L', 'S'}, 5, 1, {19u}},                     /* LOCAL SERVICE */
+        {{'N', 'S'}, 5, 1, {20u}},                     /* NETWORK SERVICE */
+        {{'W', 'R'}, 5, 1, {33u}},                     /* Write Restricted Code */
+        {{'B', 'A'}, 5, 2, {32u, 544u}},               /* BUILTIN Administrators */
+        {{'B', 'U'}, 5, 2, {32u, 545u}},               /* BUILTIN Users */
+        {{'B', 'G'}, 5, 2, {32u, 546u}},               /* BUILTIN Guests */
+        {{'P', 'U'}, 5, 2, {32u, 547u}},               /* BUILTIN Power Users */
+        {{'A', 'O'}, 5, 2, {32u, 548u}},               /* BUILTIN Account Operators */
+        {{'S', 'O'}, 5, 2, {32u, 549u}},               /* BUILTIN Server Operators */
+        {{'P', 'O'}, 5, 2, {32u, 550u}},               /* BUILTIN Print Operators */
+        {{'B', 'O'}, 5, 2, {32u, 551u}},               /* BUILTIN Backup Operators */
+        {{'R', 'E'}, 5, 2, {32u, 552u}},               /* BUILTIN Replicator */
+        {{'R', 'S'}, 5, 2, {32u, 553u}},               /* BUILTIN RAS Servers */
+        {{'R', 'U'}, 5, 2, {32u, 554u}},               /* BUILTIN Pre-2000 Compatible Access */
+        {{'R', 'D'}, 5, 2, {32u, 555u}},               /* BUILTIN Remote Desktop Users */
+        {{'N', 'O'}, 5, 2, {32u, 556u}},               /* BUILTIN Network Configuration Operators */
+        {{'M', 'U'}, 5, 2, {32u, 558u}},               /* BUILTIN Performance Monitor Users */
+        {{'L', 'U'}, 5, 2, {32u, 559u}},               /* BUILTIN Performance Log Users */
+        {{'I', 'S'}, 5, 2, {32u, 568u}},               /* BUILTIN IIS_IUSRS */
+        {{'C', 'Y'}, 5, 2, {32u, 569u}},               /* BUILTIN Cryptographic Operators */
+        {{'E', 'R'}, 5, 2, {32u, 573u}},               /* BUILTIN Event Log Readers */
+        {{'C', 'D'}, 5, 2, {32u, 574u}},               /* BUILTIN Certificate Service DCOM Access */
+        {{'R', 'A'}, 5, 2, {32u, 575u}},               /* BUILTIN RDS Remote Access Servers */
+        {{'E', 'S'}, 5, 2, {32u, 576u}},               /* BUILTIN RDS Endpoint Servers */
+        {{'H', 'A'}, 5, 2, {32u, 578u}},               /* BUILTIN Hyper-V Administrators */
+        {{'A', 'A'}, 5, 2, {32u, 579u}},               /* BUILTIN Access Control Assistance Operators */
+        {{'R', 'M'}, 5, 2, {32u, 580u}},               /* BUILTIN Remote Management Users */
+        {{'H', 'O'}, 5, 2, {32u, 584u}},               /* BUILTIN User Mode Hardware Operators */
+        {{'L', 'A'}, 5, 5, {21u, 1u, 1u, 1u, 500u}},   /* local Administrator */
+        {{'L', 'G'}, 5, 5, {21u, 1u, 1u, 1u, 501u}},   /* local Guest */
         {{'U', 'D'}, 5, 6, {84u, 0u, 0u, 0u, 0u, 0u}}, /* User Mode Drivers */
-        {{'A', 'C'}, 15, 2, {2u, 1u}}, /* All application packages */
-        {{'L', 'W'}, 16, 1, {4096u}}, /* Low integrity */
-        {{'M', 'E'}, 16, 1, {8192u}}, /* Medium integrity */
-        {{'M', 'P'}, 16, 1, {8448u}}, /* Medium Plus integrity */
-        {{'H', 'I'}, 16, 1, {12288u}}, /* High integrity */
-        {{'S', 'I'}, 16, 1, {16384u}}, /* System integrity */
-        {{'A', 'S'}, 18, 1, {1u}}, /* Authentication authority asserted */
-        {{'S', 'S'}, 18, 1, {2u}}, /* Service asserted */
+        {{'A', 'C'}, 15, 2, {2u, 1u}},                 /* All application packages */
+        {{'L', 'W'}, 16, 1, {4096u}},                  /* Low integrity */
+        {{'M', 'E'}, 16, 1, {8192u}},                  /* Medium integrity */
+        {{'M', 'P'}, 16, 1, {8448u}},                  /* Medium Plus integrity */
+        {{'H', 'I'}, 16, 1, {12288u}},                 /* High integrity */
+        {{'S', 'I'}, 16, 1, {16384u}},                 /* System integrity */
+        {{'A', 'S'}, 18, 1, {1u}},                     /* Authentication authority asserted */
+        {{'S', 'S'}, 18, 1, {2u}},                     /* Service asserted */
     };
 
 #define DUET_SDDL_ALIAS_COUNT (sizeof(k_duet_sddl_aliases) / sizeof(k_duet_sddl_aliases[0]))

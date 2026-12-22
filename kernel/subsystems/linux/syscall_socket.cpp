@@ -401,8 +401,7 @@ i64 DoSocket(u64 domain, u64 type, u64 protocol)
     auto* p = ::duetos::core::CurrentProcess();
     if (p == nullptr)
         return kEPERM;
-    const i32 sock =
-        ::duetos::net::SocketAllocForOwner(static_cast<u16>(domain), static_cast<u16>(base_type), p->pid);
+    const i32 sock = ::duetos::net::SocketAllocForOwner(static_cast<u16>(domain), static_cast<u16>(base_type), p->pid);
     if (sock < 0)
         return kENFILE;
     // No SocketSetOwner: the creation reference belongs to the KFile that

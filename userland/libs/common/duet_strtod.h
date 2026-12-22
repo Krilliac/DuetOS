@@ -216,8 +216,8 @@ static inline int duet_strtod_word(const void* s, int wide, int i, const char* w
 
 /* Parse the subject sequence of C17 7.22.1.3 and return the IEEE bit pattern.
  * `*consumed` is the number of characters used, 0 when nothing converts. */
-static inline unsigned long long duet_strtod_bits(const void* s, int wide, int precision, int max_exp,
-                                                  int* consumed, int* range_error)
+static inline unsigned long long duet_strtod_bits(const void* s, int wide, int precision, int max_exp, int* consumed,
+                                                  int* range_error)
 {
     const unsigned long long sign_bit = precision == 53 ? 1ULL << 63 : 1ULL << 31;
     const unsigned long long inf = (unsigned long long)(2 * max_exp + 1) << (precision - 1);
@@ -266,8 +266,8 @@ static inline unsigned long long duet_strtod_bits(const void* s, int wide, int p
     num.n = 0;
     int any = 0;
     int point = 0;
-    int digits = 0;    /* significant digits held in num */
-    int tail = 0;      /* a dropped digit was non-zero */
+    int digits = 0;      /* significant digits held in num */
+    int tail = 0;        /* a dropped digit was non-zero */
     long long exp10 = 0; /* value = num * 10^exp10 */
     for (;; ++i)
     {

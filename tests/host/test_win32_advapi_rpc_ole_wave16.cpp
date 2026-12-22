@@ -1346,16 +1346,36 @@ void test_sddl_fixed_sid_aliases()
         const char* sid;
     };
     static const Alias kAliases[] = {
-        {"AC", "S-1-15-2-1"},       {"AO", "S-1-5-32-548"},     {"SO", "S-1-5-32-549"},
-        {"PO", "S-1-5-32-550"},     {"BO", "S-1-5-32-551"},     {"RE", "S-1-5-32-552"},
-        {"RS", "S-1-5-32-553"},     {"RU", "S-1-5-32-554"},     {"RD", "S-1-5-32-555"},
-        {"NO", "S-1-5-32-556"},     {"MU", "S-1-5-32-558"},     {"LU", "S-1-5-32-559"},
-        {"IS", "S-1-5-32-568"},     {"CY", "S-1-5-32-569"},     {"ER", "S-1-5-32-573"},
-        {"CD", "S-1-5-32-574"},     {"RA", "S-1-5-32-575"},     {"ES", "S-1-5-32-576"},
-        {"HA", "S-1-5-32-578"},     {"AA", "S-1-5-32-579"},     {"RM", "S-1-5-32-580"},
-        {"HO", "S-1-5-32-584"},     {"ED", "S-1-5-9"},          {"WR", "S-1-5-33"},
-        {"AS", "S-1-18-1"},         {"SS", "S-1-18-2"},         {"MP", "S-1-16-8448"},
-        {"UD", "S-1-5-84-0-0-0-0-0"}, {"LA", "S-1-5-21-1-1-1-500"}, {"LG", "S-1-5-21-1-1-1-501"},
+        {"AC", "S-1-15-2-1"},
+        {"AO", "S-1-5-32-548"},
+        {"SO", "S-1-5-32-549"},
+        {"PO", "S-1-5-32-550"},
+        {"BO", "S-1-5-32-551"},
+        {"RE", "S-1-5-32-552"},
+        {"RS", "S-1-5-32-553"},
+        {"RU", "S-1-5-32-554"},
+        {"RD", "S-1-5-32-555"},
+        {"NO", "S-1-5-32-556"},
+        {"MU", "S-1-5-32-558"},
+        {"LU", "S-1-5-32-559"},
+        {"IS", "S-1-5-32-568"},
+        {"CY", "S-1-5-32-569"},
+        {"ER", "S-1-5-32-573"},
+        {"CD", "S-1-5-32-574"},
+        {"RA", "S-1-5-32-575"},
+        {"ES", "S-1-5-32-576"},
+        {"HA", "S-1-5-32-578"},
+        {"AA", "S-1-5-32-579"},
+        {"RM", "S-1-5-32-580"},
+        {"HO", "S-1-5-32-584"},
+        {"ED", "S-1-5-9"},
+        {"WR", "S-1-5-33"},
+        {"AS", "S-1-18-1"},
+        {"SS", "S-1-18-2"},
+        {"MP", "S-1-16-8448"},
+        {"UD", "S-1-5-84-0-0-0-0-0"},
+        {"LA", "S-1-5-21-1-1-1-500"},
+        {"LG", "S-1-5-21-1-1-1-501"},
     };
     uint32_t err = 0;
     void* ace_sd = nullptr;
@@ -1369,11 +1389,11 @@ void test_sddl_fixed_sid_aliases()
         void* sd_sid = nullptr;
         uint32_t code_size = 0;
         uint32_t sid_size = 0;
-        const bool parsed = duet_sec_sddl_to_sd_a(by_code.c_str(), DUET_SDDL_REVISION_1, &sd_code, &code_size,
-                                                  &kHostSecOps, &err) != 0;
+        const bool parsed =
+            duet_sec_sddl_to_sd_a(by_code.c_str(), DUET_SDDL_REVISION_1, &sd_code, &code_size, &kHostSecOps, &err) != 0;
         EXPECT_TRUE(parsed);
-        EXPECT_TRUE(duet_sec_sddl_to_sd_a(by_sid.c_str(), DUET_SDDL_REVISION_1, &sd_sid, &sid_size, &kHostSecOps,
-                                          &err));
+        EXPECT_TRUE(
+            duet_sec_sddl_to_sd_a(by_sid.c_str(), DUET_SDDL_REVISION_1, &sd_sid, &sid_size, &kHostSecOps, &err));
         if (!parsed)
         {
             std::fprintf(stderr, "  alias %s refused\n", a.code);

@@ -41,11 +41,11 @@ bool Matches(const std::string& text)
     char* got_fend = nullptr;
     const float fwant = std::strtof(text.c_str(), &want_fend);
     const float fgot = duet_strtof(text.c_str(), &got_fend, nullptr);
-    const bool ok = Bits(want) == Bits(got) && want_end == got_end && Bits(fwant) == Bits(fgot) &&
-                    want_fend == got_fend;
+    const bool ok =
+        Bits(want) == Bits(got) && want_end == got_end && Bits(fwant) == Bits(fgot) && want_fend == got_fend;
     if (!ok && g_reported++ < 12)
-        std::fprintf(stderr, "  \"%.80s\": want %a/%a, got %a/%a\n", text.c_str(), want,
-                     static_cast<double>(fwant), got, static_cast<double>(fgot));
+        std::fprintf(stderr, "  \"%.80s\": want %a/%a, got %a/%a\n", text.c_str(), want, static_cast<double>(fwant),
+                     got, static_cast<double>(fgot));
     return ok;
 }
 
@@ -64,15 +64,45 @@ void TestTwoDecimalValues()
 void TestEdgeValues()
 {
     const char* const cases[] = {
-        "0", "-0", "0.0e999999", "0.3", "0.7", "0.01", "1e-310", "4.9e-324", "4.9406564584124654e-324",
-        "2.4703282292062327e-324", "2.4703282292062328e-324", "2.2250738585072011e-308", "2.2250738585072014e-308",
-        "1.7976931348623157e308", "1.7976931348623158e308", "1.7976931348623159e308", "1e309", "-1e400",
-        "1e-400", "1e99999999999999999999", "1e-99999999999999999999", "9007199254740993", "9007199254740995",
+        "0",
+        "-0",
+        "0.0e999999",
+        "0.3",
+        "0.7",
+        "0.01",
+        "1e-310",
+        "4.9e-324",
+        "4.9406564584124654e-324",
+        "2.4703282292062327e-324",
+        "2.4703282292062328e-324",
+        "2.2250738585072011e-308",
+        "2.2250738585072014e-308",
+        "1.7976931348623157e308",
+        "1.7976931348623158e308",
+        "1.7976931348623159e308",
+        "1e309",
+        "-1e400",
+        "1e-400",
+        "1e99999999999999999999",
+        "1e-99999999999999999999",
+        "9007199254740993",
+        "9007199254740995",
         "1.00000000000000011102230246251565404236316680908203125",
         "1.00000000000000011102230246251565404236316680908203126",
         // Directly rounded to float differs from rounding through double.
-        "1.000000059604644775390625000001", "7.038531e-26", "3.4028235677973366e38", "1.4e-45", "7e-46",
-        "123456789012345678901234567890e-10", "  \t\n+12.5", ".5", "5.", "1E+05", "inf", "-Infinity", "INFINITE",
+        "1.000000059604644775390625000001",
+        "7.038531e-26",
+        "3.4028235677973366e38",
+        "1.4e-45",
+        "7e-46",
+        "123456789012345678901234567890e-10",
+        "  \t\n+12.5",
+        ".5",
+        "5.",
+        "1E+05",
+        "inf",
+        "-Infinity",
+        "INFINITE",
     };
     for (const char* text : cases)
         EXPECT_TRUE(Matches(text));
