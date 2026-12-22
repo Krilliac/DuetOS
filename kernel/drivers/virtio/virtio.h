@@ -108,15 +108,16 @@ void VirtioInputSelfTest();
 /// Boot-time self-test for the virtio-blk IRQ-driven completion +
 /// multi-in-flight request path. Quiet no-op when no virtio-blk
 /// device attached or it fell back to polling mode. Spawns
-/// concurrent worker tasks doing interleaved patterned
-/// read/write rounds against vblk0 (write-mode only on a disk
-/// with no partition signature), verifies contents + that the
-/// completions flowed through the MSI-X ISR. Emits
-/// `[virtio-blk-selftest] PASS (irq-completion, N requests)`;
-/// on failure fires KBP_PROBE_V(kBootSelftestFail, <sub-check>)
-/// and emits a FAIL line. Needs the scheduler online (spawns
-/// tasks) and runs after GptSelfTest so a partitioned disk is
-/// recognisably foreign.
+/// concurrent worker tasks doing interleaved rounds against
+/// vblk0 and verifies that the completions flowed through the
+/// MSI-X ISR. Writes patterns (and checks them on read-back)
+/// only when sector 0 starts with the scratch marker that
+/// tools/qemu/make-scratch-disk.sh puts there; every other disk,
+/// blank ones included, is only read. Emits
+/// `[virtio-blk-selftest] PASS (irq-completion, N requests, M)`,
+/// where M is `read-write` or `read-only`; on failure fires
+/// KBP_PROBE_V(kBootSelftestFail, <sub-check>) and emits a FAIL
+/// line. Needs the scheduler online (spawns tasks).
 void VirtioBlkSelfTest();
 
 /// Forward a byte buffer over the attached virtio-console TX
