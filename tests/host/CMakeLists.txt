@@ -11664,3 +11664,16 @@ host_kernel_function(hung_task_watch diag/heartbeat.cpp "[[noreturn]] void HungT
 add_host_test(domain_dump_replay)
 target_sources(test_domain_dump_replay PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/security/domain_dump.cpp")
 target_include_directories(test_domain_dump_replay PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel")
+# d-d3d: the shipping DirectX / OpenGL DLL sources compiled as C against dx_host_env.h, which replaces only their int-0x80 wrappers. Off MSVC because the sources use GNU attributes.
+if(NOT MSVC)
+    foreach(_dd3d d3d11_vk_tape)
+        add_executable(test_${_dd3d} test_${_dd3d}.c)
+        target_compile_options(
+            test_${_dd3d}
+            PRIVATE -Wno-conversion -Wno-sign-conversion -Wno-shadow -Wno-pedantic -Wno-incompatible-pointer-types
+                    -Wno-unused-function -Wno-unused-variable -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast
+                    -Wno-unused-parameter -Wno-missing-field-initializers
+        )
+        add_test(NAME ${_dd3d} COMMAND test_${_dd3d})
+    endforeach()
+endif()

@@ -150,6 +150,27 @@ static const DxGuid kIID_IUnknown = {0x00000000, 0x0000, 0x0000, {0xC0, 0x00, 0x
  * happens in the inline asm constraint string.                     *
  * ---------------------------------------------------------------- */
 
+/* Window client geometry, as SYS_WIN_GET_RECT fills it. */
+typedef struct DxRect
+{
+    LONG left, top, right, bottom;
+} DxRect;
+
+#ifdef DUETOS_DX_HOST_SYSCALLS
+/* A host test runs the real DLL code and supplies the kernel side itself
+ * (tests/host/dx_host_env.h). Never defined in a DLL build. */
+static void* dx_heap_alloc(SIZE_T n);
+static void dx_heap_free(void* p);
+static void* dx_valloc(SIZE_T n);
+static void dx_vfree(void* p);
+static void dx_dbg(const char* s);
+static void dx_gfx_trace(int kind);
+static int dx_event_set(HANDLE h);
+static void dx_sleep_ms(DWORD ms);
+static int dx_win_get_rect(HWND hwnd, DxRect* out);
+static int dx_gdi_bitblt(HWND hwnd, int dst_x, int dst_y, int w, int h, const void* px);
+#else
+
 /* SYS_HEAP_ALLOC = 11 */
 static inline void* dx_heap_alloc(SIZE_T n)
 {
@@ -245,11 +266,6 @@ static inline void dx_sleep_ms(DWORD ms)
 /* SYS_WIN_GET_RECT = 70 — read window client geometry into a user RECT
  * { i32 left, top, right, bottom }. rdi = hwnd, rsi = selector (1 = client
  * rect), rdx = user RECT*. Returns 1 on success. */
-typedef struct DxRect
-{
-    LONG left, top, right, bottom;
-} DxRect;
-
 static inline int dx_win_get_rect(HWND hwnd, DxRect* out)
 {
     long long rv;
@@ -276,6 +292,8 @@ static inline int dx_gdi_bitblt(HWND hwnd, int dst_x, int dst_y, int w, int h, c
                      : "memory");
     return (int)rv;
 }
+
+#endif /* DUETOS_DX_HOST_SYSCALLS */
 
 /* ---------------------------------------------------------------- *
  * Cold-vtable stubs                                                *

@@ -45,6 +45,14 @@
  * SYS_VK_CALL thunks (int 0x80, rax = 211)                          *
  * ---------------------------------------------------------------- */
 
+#ifdef DUETOS_DX_HOST_SYSCALLS
+/* Supplied by the host test, like the wrappers in dx_shared.h. */
+static long long vk_syscall2(long long op, long long a1, long long a2);
+static long long vk_syscall3(long long op, long long a1, long long a2, long long a3);
+static long long vk_syscall4(long long op, long long a1, long long a2, long long a3, long long a4);
+static long long vk_syscall5(long long op, long long a1, long long a2, long long a3, long long a4, long long a5);
+#else
+
 static DX_NO_BUILTIN inline long long vk_syscall2(long long op, long long a1, long long a2)
 {
     long long rv;
@@ -85,6 +93,8 @@ static DX_NO_BUILTIN inline long long vk_syscall5(long long op, long long a1, lo
                      : "memory");
     return rv;
 }
+
+#endif /* DUETOS_DX_HOST_SYSCALLS */
 
 /* VkOp subset — values must stay in sync with `enum VkOp` in
  * kernel/syscall/syscall.h (ABI: append-only, never renumber). */
