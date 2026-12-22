@@ -148,6 +148,10 @@ bool Ext4IsWritable(const Volume&)
 
 namespace duetos::fs::exfat
 {
+bool ExfatVolumeInfo(u32, u64, VolumeInfo*)
+{
+    return false;
+}
 const Volume* ExfatVolumeByIndex(u32)
 {
     return nullptr;

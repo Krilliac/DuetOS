@@ -385,7 +385,8 @@ after this step.
 
 After boot, every `VfsResolve("/duetfs/<path>")` call dispatches
 through `mount.cpp`'s `DuetFsLookup`, which builds a fresh `Device`
-from the stored `block_handle` via `DeviceForMountHandle`, calls
+from the stored `block_handle` and the mount's pinned generation via
+`DeviceForMountHandleForGeneration`, calls
 `duetfs_lookup`, and returns a `VfsNode` with `backend ==
 VfsBackend::DuetFs` populated.
 
@@ -548,7 +549,7 @@ router fails the call.
    the table, hands back `(MountEntry{FsType::DuetFs, block_handle},
    subpath="/foo/bar")`.
 2. `VfsResolve` calls `g_duetfs_ops.lookup(block_handle, subpath, &node)`.
-3. `DuetFsLookup` builds a `Device` via `DeviceForMountHandle(block_handle)`, calls `duetfs_lookup`, and stuffs the result into a `VfsNode`.
+3. `DuetFsLookup` builds a `Device` via `DeviceForMountHandleForGeneration(block_handle, generation)`, calls `duetfs_lookup`, and stuffs the result into a `VfsNode`. A reader opens the node the same way, with `expected_block_generation`, so a replaced disk fails the read.
 4. The caller gets a `VfsNode` with `backend == VfsBackend::DuetFs`,
    `duetfs_node_id`, `duetfs_kind`, `duetfs_size_bytes`,
    `duetfs_child_count` populated. `VfsNodeIsDir / VfsNodeIsFile /

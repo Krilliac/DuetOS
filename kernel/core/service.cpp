@@ -385,7 +385,7 @@ ServiceSpawnResult SpawnService(const StartReservation& reservation)
     {
         pid = duetos::core::SpawnPeFile(d.path, bytes, size, launch_caps, duetos::fs::RamfsTrustedRoot(),
                                         launch.frame_budget_pages, launch.tick_budget, launch_caps, 0, nullptr,
-                                        &PrepareServiceProcess, &context);
+                                        /*origin_incarnation=*/0, &PrepareServiceProcess, &context);
     }
     else
     {

@@ -41,7 +41,7 @@ struct MountEntry {
     bool     in_use;
     bool     read_only;         read-only view, whatever the volume allows
     u32      expected_block_generation;    non-zero: pinned generation (FAT32 / DuetFS)
-    u64      expected_mount_incarnation;   non-zero: pinned FAT32 mount incarnation
+    u64      expected_mount_incarnation;   non-zero: pinned FAT32 mount incarnation / exFAT mount epoch
 };
 ```
 
@@ -71,7 +71,7 @@ treating either zero or all-ones as universally absent.
 |-----------------------------------|--------------------------------------------------------------------------------------|
 | `VfsMount(path, fs, handle)`      | Register a new mount. Rejects mounting on top of an existing mount.                  |
 | `VfsMountReadOnly(path, fs, handle)` | As `VfsMount`, with `MountEntry::read_only` set whatever the volume allows (a read-only view of a writable volume). Self-test caller only today (GAP). |
-| `VfsMountPinned(path, fs, handle, gen, incarnation)` | As `VfsMount`, pinned to a block generation and FAT32 mount incarnation; a replaced device fails closed. |
+| `VfsMountPinned(path, fs, handle, gen, incarnation)` | As `VfsMount`, pinned to a block generation and FAT32 mount incarnation or exFAT mount epoch; a replaced device fails closed. |
 | `VfsMountForeignFat32ReadOnly(path, handle)` | Probe a foreign FAT32 device and mount it strictly read-only. |
 | `VfsMountForeignExfatReadOnly(path, handle)` | The same for exFAT. |
 | `VfsMountSmb2Share(path, handle, ro)` | Mount a connected SMB2 share. |
@@ -122,6 +122,27 @@ Today's wiring:
 `VfsBackendForFsType` returns nullptr only for types with no
 registered ops; for those `VfsResolve` falls back to the ramfs root
 instead of returning a misleading "not found."
+
+## When a volume is replaced
+
+A registry slot or block handle in a `VfsNode` can name another disk by the time
+the node is read: `mount -u` frees the slot and the next mount takes it. Each
+backend has to answer that with an error, never with the other disk's data:
+
+| Backend | What ties a node to its mount |
+|---------|-------------------------------|
+| FAT32   | `mount_incarnation`, in the pins and in every `DirEntry` |
+| exFAT   | the mount epoch, in `expected_mount_incarnation`; read through the `*Pinned` calls |
+| DuetFS  | `expected_block_generation`; read through `DeviceForMountHandleForGeneration` |
+| ext4, NTFS | no unmount: a volume keeps its slot from the boot scan on, and its transfers fail by block generation once the disk changed |
+| SMB2, NFSv3 | the handle carries a generation |
+
+A new reader must use the node's pin. Taking the pin from the slot after the
+resolve is too late (`tests/host/test_vfs_remount_read.cpp`). So is handing on
+the path of an entry that was already found or shown: the next function looks it
+up again, on whatever disk is there by then. Hand on the entry, or its
+`mount_incarnation` with the path (`SpawnPeFromFat32`; test
+`tests/host/test_fat32_remount_callers.cpp`).
 
 ## Why no ramfs in the vtable
 

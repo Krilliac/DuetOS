@@ -905,18 +905,12 @@ bool StatIsFat32Node(const fs::fat32::Volume* v, u32 vol_idx, const char* leaf, 
 {
     if (v == nullptr || leaf == nullptr)
         return false;
-    LinuxFileId id{};
-    if (leaf[0] == '\0' || (leaf[0] == '/' && leaf[1] == '\0'))
-    {
-        id = LinuxFat32RootId(vol_idx, v->root_cluster);
-    }
-    else
-    {
-        fs::fat32::DirEntry entry{};
-        if (!fs::fat32::Fat32LookupPath(v, leaf, &entry))
-            return false;
-        id = LinuxFat32FileId(vol_idx, entry);
-    }
+    const bool is_vol_root = leaf[0] == '\0' || (leaf[0] == '/' && leaf[1] == '\0');
+    fs::fat32::DirEntry entry{};
+    if (!fs::fat32::Fat32LookupPath(v, is_vol_root ? "/" : leaf, &entry))
+        return false;
+    const LinuxFileId id =
+        is_vol_root ? LinuxFat32RootId(vol_idx, entry.first_cluster) : LinuxFat32FileId(vol_idx, entry);
     return StatU64At(st, 0) == id.dev && StatU64At(st, 8) == id.ino;
 }
 

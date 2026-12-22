@@ -3852,6 +3852,7 @@ void PeexecDeferredTask(void*)
     // directory a side-by-side DLL has to be looked up in — searching
     // volume 0 unconditionally would look in the wrong place.
     duetos::u32 peexec_volume = 0;
+    duetos::u64 peexec_mount = 0; // and which mount of it
     for (duetos::u32 attempt = 0; attempt < 12 && !found; ++attempt)
     {
         const duetos::u32 vc = fat::Fat32VolumeCount();
@@ -3879,6 +3880,7 @@ void PeexecDeferredTask(void*)
             }
             file_bytes = entry.size_bytes;
             peexec_volume = vi;
+            peexec_mount = entry.mount_incarnation;
             found = true;
             break;
         }
@@ -3923,7 +3925,7 @@ void PeexecDeferredTask(void*)
         duetos::core::CapSetRemove(spawn_caps, duetos::core::kCapJitCode);
     }
     const auto pid =
-        duetos::core::SpawnPeFromFat32(g_peexec_path, peexec_volume, g_peexec_path, spawn_caps,
+        duetos::core::SpawnPeFromFat32(g_peexec_path, peexec_volume, g_peexec_path, peexec_mount, spawn_caps,
                                        duetos::fs::RamfsSandboxRoot(), duetos::mm::kFrameBudgetTrusted,
                                        duetos::core::kTickBudgetTrusted, spawn_caps, prepare_cb, nullptr, opt_cmdline);
     SerialWrite("[peexec] spawn pid=");

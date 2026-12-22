@@ -365,7 +365,9 @@ u64 SpawnPeFile(const char* name, const u8* pe_bytes, u64 pe_len, CapSet caps, c
 ///
 /// `origin_path` is the FAT32 path the bytes were read from — either
 /// a bare basename ("FOO.EXE", meaning the volume root) or a full
-/// path ("/GAMES/FOO.EXE") — on volume `origin_volume`. Callers that
+/// path ("/GAMES/FOO.EXE") — on volume `origin_volume`, mounted as
+/// `origin_incarnation` (`fat32::Volume::mount_incarnation`; with 0 no
+/// side-by-side DLL is found). Callers that
 /// spawn from an embedded blob or from ramfs pass `nullptr` and get
 /// the pre-existing behaviour: no side-by-side search happens.
 ///
@@ -374,8 +376,8 @@ u64 SpawnPeFile(const char* name, const u8* pe_bytes, u64 pe_len, CapSet caps, c
 /// binder did. See `loader/sxs_dll.h`.
 u64 SpawnPeFile(const char* name, const u8* pe_bytes, u64 pe_len, CapSet caps, const fs::RamfsNode* root,
                 u64 frame_budget, u64 tick_budget, CapSet cap_ceiling, u32 origin_volume, const char* origin_path,
-                SpawnPrepareCallback prepare = nullptr, void* prepare_context = nullptr, const char* cmdline = nullptr,
-                u64* out_primary_tid = nullptr);
+                u64 origin_incarnation, SpawnPrepareCallback prepare = nullptr, void* prepare_context = nullptr,
+                const char* cmdline = nullptr, u64* out_primary_tid = nullptr);
 
 /// Upper bound on FAT32 PE file size supported by `SpawnPeFromFat32` (512 MiB).
 /// Covers self-contained game engine binaries (e.g. 150 MiB Godot executables)
@@ -404,8 +406,11 @@ inline constexpr bool ShouldStreamPeFromFat32(u64 file_bytes)
 ///
 /// Records `(origin_volume, origin_path)` onto the child Process for SxS DLL
 /// resolution and `LoadLibraryW`, and enforces the caller's `caps`, `root`,
-/// `frame_budget`, `tick_budget`, and `cap_ceiling` verbatim.
-u64 SpawnPeFromFat32(const char* name, u32 origin_volume, const char* origin_path, CapSet caps,
+/// `frame_budget`, `tick_budget`, and `cap_ceiling` verbatim. A non-zero
+/// `origin_incarnation` refuses a volume that took the slot since the caller
+/// resolved the path: pass `DirEntry::mount_incarnation` of the entry that was
+/// listed or checked, 0 only when there is none.
+u64 SpawnPeFromFat32(const char* name, u32 origin_volume, const char* origin_path, u64 origin_incarnation, CapSet caps,
                      const fs::RamfsNode* root, u64 frame_budget, u64 tick_budget, CapSet cap_ceiling,
                      SpawnPrepareCallback prepare = nullptr, void* prepare_context = nullptr,
                      const char* cmdline = nullptr, u64* out_primary_tid = nullptr);

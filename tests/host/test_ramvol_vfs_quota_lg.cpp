@@ -691,6 +691,12 @@ bool Fat32EntryAtSlot(const Volume*, u64, u64, DirEntry* out)
     out->size_bytes = static_cast<u32>(g_fat_file.size());
     return true;
 }
+u64 Fat32VolumeMountIncarnation(const Volume*)
+{
+    return 1u;
+}
+Fat32PinnedVolumeGuard::Fat32PinnedVolumeGuard(const Volume*, u32, u32, u64) : m_slot(0), m_owns(false), m_valid(true) {}
+Fat32PinnedVolumeGuard::~Fat32PinnedVolumeGuard() {}
 Fat32CreateStatus Fat32CreateEmptyAtPath(const Volume*, const char*, DirEntry*)
 {
     return g_fat_absent ? Fat32CreateStatus::OverQuota : Fat32CreateStatus::Exists;
@@ -939,18 +945,13 @@ u64 LinuxRealtimeVdsoNowNs()
 {
     return 1700000000ULL * 1000000000ULL;
 }
-i64 OpenDirSnapshotFd(core::Process*, const char*, const char*, u64)
+i64 OpenDirSnapshotFd(core::Process*, const fs::VfsNode*, const char*, u64)
 {
     return 12;
 }
-i64 OpenOnFat32Volume(core::Process*, u8, const char*, const char*, u64)
+i64 OpenOnFat32Volume(core::Process*, u8, u64, const char*, const char*, u64)
 {
     return -1;
-}
-void BuildFat32DirSnapshotPath(u8, const char*, char* out, u64 cap)
-{
-    if (cap != 0u)
-        out[0] = '\0';
 }
 i64 LinuxDuetFsOpenCreate(core::Process*, const fs::VfsBackendTarget&, u64, u64, fs::VfsNode*)
 {
@@ -1149,7 +1150,7 @@ i64 LinuxFat32FallbackError(const core::Process*, const char*)
 {
     return kENOENT;
 }
-i64 StatFat32Path(u8, const char*, u8*)
+i64 StatFat32Path(u8, u64, const char*, u8*)
 {
     return kENOENT;
 }
@@ -2146,13 +2147,13 @@ void TestRamVolQuotaHooks()
     g_fat_file.assign(10u, 'x');
     g_tally = QuotaTally{};
     bool retry = false;
-    EXPECT_TRUE(OpenOnFat32VolumeOnce(&g_proc, 0u, "qh", "/disk/0/qh", kO_WRONLY | kO_TRUNC, &retry) >= 0);
+    EXPECT_TRUE(OpenOnFat32VolumeOnce(&g_proc, 0u, 0u, "qh", "/disk/0/qh", kO_WRONLY | kO_TRUNC, &retry) >= 0);
     EXPECT_FALSE(retry);
     EXPECT_EQ(g_tally.freed_bytes, 10);
 
     // open(O_CREAT) says EDQUOT when the driver refuses the new file.
     g_fat_absent = true;
-    EXPECT_EQ(OpenOnFat32VolumeOnce(&g_proc, 0u, "qn", "/disk/0/qn", kO_WRONLY | kO_CREAT, &retry), -122);
+    EXPECT_EQ(OpenOnFat32VolumeOnce(&g_proc, 0u, 0u, "qn", "/disk/0/qn", kO_WRONLY | kO_CREAT, &retry), -122);
     EXPECT_FALSE(retry);
     g_fat_absent = false;
 

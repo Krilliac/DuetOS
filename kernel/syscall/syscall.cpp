@@ -5011,7 +5011,8 @@ void SyscallDispatch(arch::TrapFrame* frame)
             }
             else if (vnode.backend == fs::VfsBackend::DuetFs)
             {
-                const auto dev = fs::duetfs::DeviceForMountHandle(vnode.duetfs_block_handle);
+                const auto dev = fs::duetfs::DeviceForMountHandleForGeneration(vnode.duetfs_block_handle,
+                                                                               vnode.expected_block_generation);
                 usize got = 0;
                 if (dev.read != nullptr &&
                     fs::duetfs::duetfs_read_file(&dev, vnode.duetfs_node_id, 0, ktmp, static_cast<usize>(to_copy),
@@ -5204,7 +5205,8 @@ void SyscallDispatch(arch::TrapFrame* frame)
                     }
                     else if (vnode.backend == fs::VfsBackend::DuetFs)
                     {
-                        const auto dev = fs::duetfs::DeviceForMountHandle(vnode.duetfs_block_handle);
+                        const auto dev = fs::duetfs::DeviceForMountHandleForGeneration(vnode.duetfs_block_handle,
+                                                                                       vnode.expected_block_generation);
                         usize got = 0;
                         loaded =
                             (dev.read != nullptr &&
@@ -5726,6 +5728,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
             {
                 ::duetos::loader::SxsSource exe_src{};
                 exe_src.volume = proc->sxs_volume;
+                exe_src.mount_incarnation = proc->sxs_mount_incarnation;
                 exe_src.valid = true;
                 u64 di = 0;
                 for (; proc->sxs_dir[di] != '\0' && di + 1 < sizeof(exe_src.dir); ++di)

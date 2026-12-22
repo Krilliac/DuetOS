@@ -89,6 +89,7 @@ bool Fat32LookupPath(const Volume*, const char* path, DirEntry* out)
             continue;
         *out = DirEntry{};
         out->attributes = 0x20;
+        out->mount_incarnation = 1;
         out->first_cluster = i;
         out->size_bytes = static_cast<u32>(g_files[i].export_name.size()) + 1;
         return true;
@@ -100,6 +101,8 @@ i64 Fat32ReadFile(const Volume*, const DirEntry* e, void* out, u64 max)
     std::memcpy(out, g_files[e->first_cluster].export_name.c_str(), max);
     return static_cast<i64>(max);
 }
+Fat32PinnedVolumeGuard::Fat32PinnedVolumeGuard(const Volume*, u32, u32, u64) : m_slot(0), m_owns(false), m_valid(true) {}
+Fat32PinnedVolumeGuard::~Fat32PinnedVolumeGuard() {}
 bool Fat32ListDirByClusterChecked(const Volume*, u32, DirEntry*, u32, u32*)
 {
     return false;
@@ -170,6 +173,7 @@ struct Program
     {
         loader::SxsSource src{};
         src.valid = true;
+        src.mount_incarnation = 1;
         src.dir[0] = '/';
         const u64 base =
             loader::SxsLoadNamed(src, name.c_str(), reinterpret_cast<mm::AddressSpace*>(g_volume), {images, &count, 8});

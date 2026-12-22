@@ -346,6 +346,10 @@ core::Process* SchedFindProcessByPidRetained(u64 pid)
 
 namespace duetos::fs
 {
+i32 DirSnapshotOpenFullNode(core::Process*, const VfsNode&)
+{
+    return -1; // the tests open directories by path
+}
 i32 DirSnapshotOpenFull(core::Process*, const char*)
 {
     return static_cast<i32>(g_dir_slots++);
@@ -458,7 +462,7 @@ using namespace duetos::subsystems::linux::internal;
 
 u64 OpenDir(const char* path)
 {
-    const i64 fd = OpenDirSnapshotFd(&g_proc, path, path, 0);
+    const i64 fd = OpenDirSnapshotFd(&g_proc, nullptr, path, 0);
     EXPECT_TRUE(fd >= 12 && fd < 16);
     return static_cast<u64>(fd);
 }

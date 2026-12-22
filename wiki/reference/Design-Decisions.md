@@ -20523,3 +20523,12 @@ Rejected:
 - Hashing first and copying in a second pass: the file can change between the two.
 - Running `/bin/duet-pkg` through the file system: the shell would trust whatever a mount puts there.
 - Taking `/tmp` paths: programs see the RAM volume there and the kernel shell its own tmpfs, so `verify-file` could check another file than the one `cat` shows, and `rm` could not remove a leftover. Teaching only `ls`, `cat` and `rm` about the second store would leave the other shell commands on the first.
+
+### A resolved node names its mount, not only the slot (2026-12-22, n-audit-fs)
+
+- **An exFAT node carries the mount epoch** in `expected_mount_incarnation`, the field FAT32 uses, and every reader goes through the `*Pinned` calls. The side-by-side DLL loader and its cache carry the FAT32 mount incarnation. See [Mount Registry](../filesystem/Mount-Registry.md).
+
+Rejected:
+- Taking the epoch from the slot after the resolve: the remount can come in between, and then the pin names the wrong disk.
+- Holding the volume from the resolve to the read: `mount -u` would wait for a program that is being loaded, and a directory node (a jail root) lives as long as its process.
+- Dropping the cached DLLs of a volume at unmount: a process started from the old disk would still load DLLs of the new one.

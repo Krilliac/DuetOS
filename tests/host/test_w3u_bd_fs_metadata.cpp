@@ -539,6 +539,13 @@ bool Fat32LookupPath(const Volume* v, const char* path, DirEntry* out)
     {
         if (v != &g_fat_volumes[i])
             continue;
+        if (std::strcmp(path, "/") == 0)
+        {
+            *out = DirEntry{};
+            out->attributes = 0x10;
+            out->first_cluster = v->root_cluster;
+            return true;
+        }
         auto it = g_fat_entries.find({i, path});
         if (it == g_fat_entries.end())
             return false;

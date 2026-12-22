@@ -187,10 +187,9 @@ struct VfsNode
     u64 ntfs_size_bytes;
     bool ntfs_is_dir;
     /// exFAT-backed nodes — volume REGISTRY INDEX (mirrors
-    /// `fat32_volume_idx`; indexes `fs::exfat::ExfatVolumeByIndex`) plus
-    /// a snapshotted root-directory `DirEntry`. Multi-component
-    /// subdirectories resolve via `exfat::ExfatFindByPath`. Reads
-    /// re-walk the FAT chain via `exfat::ExfatReadAt`.
+    /// `fat32_volume_idx`) plus a snapshotted `DirEntry`. The slot can hold
+    /// another disk by the time of a read, so readers go through
+    /// `exfat::ExfatReadAtPinned` with `expected_mount_incarnation`.
     u32 exfat_volume_idx;
     exfat::DirEntry exfat_entry;
     /// SMB2/SMB3-backed nodes — mount registry handle (opaque, generation-tagged)
@@ -213,7 +212,8 @@ struct VfsNode
     /// mutations stay strictly confined to this node's subtree.
     char backend_path[256];
     /// Pinned mount identity carried from MountEntry into VfsNode (0 = unpinned):
-    /// block generation (FAT32 / DuetFS) and FAT32 Volume::mount_incarnation.
+    /// block generation (FAT32 / DuetFS) and FAT32 Volume::mount_incarnation or
+    /// exFAT mount epoch (a resolved exFAT node always has one).
     u32 expected_block_generation;
     u64 expected_mount_incarnation;
 };
@@ -727,7 +727,7 @@ struct VfsBackendTarget
     bool read_only;                 ///< true when the matched mount or backend is read-only
     bool custom_root;               ///< true when resolved under a custom per-process VfsNode jail
     u32 expected_block_generation;  ///< non-zero: pinned block generation (FAT32 / DuetFS)
-    u64 expected_mount_incarnation; ///< non-zero: pinned FAT32 Volume::mount_incarnation
+    u64 expected_mount_incarnation; ///< non-zero: pinned FAT32 mount_incarnation / exFAT mount epoch
     char backend_path[256];         ///< Canonical volume-relative path (or full RamVol path)
 };
 

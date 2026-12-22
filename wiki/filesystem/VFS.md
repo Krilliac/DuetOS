@@ -127,10 +127,12 @@ reset), still holds the drained window and still waits at the same cursor
 the same FAT32 volume-lock hold as the walk, so an rmdir'ed directory is never
 listed from reused clusters. Entries created or deleted between windows
 may or may not appear (POSIX readdir permits it). The root directory has no slot,
-so its cursor carries the volume's `block_handle`, checked in that same hold: a
-refill after the volume was forgotten and the index reused fails.
+so its cursor carries the volume's `mount_incarnation`, checked in that same hold:
+a refill after the volume was forgotten and the index reused fails.
 
-Linux dirfds (`OpenDirSnapshotFd`) open through `DirSnapshotOpenFull` instead:
+Linux dirfds (`OpenDirSnapshotFd`) open through `DirSnapshotOpenFull` instead, or
+`DirSnapshotOpenFullNode` when the open has already found the FAT32 directory
+(that entry is listed; its path is not looked up a second time):
 `getdents` / `getdents64` read `win32_dirs[slot].entries` directly with a `d_off`
 of `next_index + 1` and never refill, so they need the whole directory in one
 array. GAP: that path keeps the 4096-entry cap (a larger FAT32 directory fails

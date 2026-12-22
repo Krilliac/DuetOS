@@ -378,11 +378,7 @@ void CopyCStringBounded(char* dst, u64 cap, const char* src)
     std::strncpy(dst, src, static_cast<std::size_t>(cap) - 1);
     dst[cap - 1] = '\0';
 }
-void BuildFat32DirSnapshotPath(u8, const char*, char* out, u64)
-{
-    out[0] = '\0';
-}
-i64 OpenDirSnapshotFd(core::Process*, const char*, const char*, u64)
+i64 OpenDirSnapshotFd(core::Process*, const fs::VfsNode*, const char*, u64)
 {
     return 77;
 }
@@ -441,7 +437,7 @@ void CloseFd(u32 fd)
 i64 Open(const char* leaf, u64 flags)
 {
     g_bound = {};
-    const i64 fd = OpenOnFat32Volume(&g_proc, static_cast<u8>(g_vol), leaf, leaf, flags);
+    const i64 fd = OpenOnFat32Volume(&g_proc, static_cast<u8>(g_vol), 0u, leaf, leaf, flags);
     if (fd >= 3)
     {
         ++g_binds;
@@ -529,7 +525,7 @@ void TestAnotherTaskCreatesFirst()
 u64 InodeOf(const char* path)
 {
     u8 st[144] = {};
-    EXPECT_EQ(StatFat32Path(static_cast<u8>(g_vol), path, st), 0);
+    EXPECT_EQ(StatFat32Path(static_cast<u8>(g_vol), 0u, path, st), 0);
     u64 ino = 0;
     std::memcpy(&ino, st + 8, sizeof(ino));
     return ino;
@@ -571,7 +567,7 @@ FileNumber NumberIn(const u8* st)
 FileNumber NumberOf(const char* path)
 {
     u8 st[144] = {};
-    EXPECT_EQ(StatFat32Path(static_cast<u8>(g_vol), path, st), 0);
+    EXPECT_EQ(StatFat32Path(static_cast<u8>(g_vol), 0u, path, st), 0);
     return NumberIn(st);
 }
 
