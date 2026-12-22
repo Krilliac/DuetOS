@@ -212,10 +212,10 @@ HCI bring-up commands over EP0, and runs two RX pumps — bulk-IN
 ACL into `BtHidDeliverAcl`, and interrupt-IN HCI events into the
 diag layer / connection teardown.
 
-GAPs (documented limits, not stubs): no connection manager (LE
-scan/connect + SMP pairing + GATT-HOGP discovery — an SMP-gated
-frontier), and only the boot keyboard report map is decoded. Once
-a link is up the ACL→keystroke path is live and self-tested.
+`bt scan` and `bt connect` find and pair a BLE keyboard, mouse or gamepad;
+`bt_host` then discovers its HID reports and registers the connection. When a
+link drops, every key and button still held is released. Limits and the pairing
+commands: [Bluetooth](Bluetooth.md).
 
 ## Mouse
 
@@ -280,14 +280,9 @@ Chrome Interactions" for the full chrome-press dispatch.
 - **No USB HID mouse driver yet.**
 - **No raw input** API (`Win32 GetRawInputData`) — the few PEs that
   use it fall back to the message-pump path.
-- **Bluetooth connection manager not yet implemented** — the
-  btusb transport driver (`bt probe`) brings up the controller,
-  pumps ACL into the keyboard stack, and processes HCI events
-  (identity stamping, disconnect teardown). What is missing is LE
-  scan/connect + SMP pairing + GATT-HOGP discovery, so a real BT
-  keyboard can't yet associate on its own — a deliberate SMP-gated
-  frontier. Once a link is up the full ACL→keystroke decode is
-  live and self-tested. See [Bluetooth](Bluetooth.md#hid-keyboard).
+- **Bluetooth is not proven on real hardware**, bonds are lost at reboot, and
+  classic (BR/EDR) devices cannot be searched for. See
+  [Bluetooth](Bluetooth.md#known-limits--gaps).
 - **No IME / non-Latin layouts** — PS/2 + xHCI HID drivers
   hardcode US layout. See
   [Roadmap](../reference/Roadmap.md#ime--non-latin-input).

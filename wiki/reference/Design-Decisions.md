@@ -19111,3 +19111,21 @@ Rejected:
 - W1C of EventOverflow in the drain (the old code): the unit stays stopped and
   nothing records that it needs a restart.
 - Forcing EventLogEn=0 while EventLogRun=1: the spec gives no such step.
+
+## 2026-12-21 - The Bluetooth host scans only for a reason and never re-pairs by itself
+
+Without a trusted bond that waits for its device the radio does not scan. An
+automatic reconnect that fails backs off per bond (2 s to 60 s). A bond whose
+key the device refuses stays until an admin runs `bt forget`.
+
+Rejected:
+- Scanning from attach on: the controller works, and every stranger's advert is
+  parsed, for a machine that has no Bluetooth device.
+- One global back-off: a stranger copying one bonded address could then delay
+  the reconnect of every other device.
+- Pairing again when the stored key is refused: a device with a copied address
+  refuses it just the same, and would take over the bond of a trusted keyboard.
+- Announcing a signalling MTU above 48 octets on classic links: one packet of
+  two-octet commands would earn a reply each and fill the shared send queue.
+- A writable or per-link GATT server: nothing needs it, and a shared read-only
+  table leaves a peer nothing to change.
