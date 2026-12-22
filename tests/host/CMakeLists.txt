@@ -12103,3 +12103,8 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/util/soft_float.cpp"
 )
 target_link_libraries(test_vk_draw_scope PRIVATE Threads::Threads)
+
+# s-draw-scope: the console line of a message box.
+add_host_test(win_msgbox_console)
+target_compile_definitions(test_win_msgbox_console PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(win_msgbox_console subsystems/win32/window_syscall.cpp "void DoWinMsgBox" win_msgbox_console_handler)
