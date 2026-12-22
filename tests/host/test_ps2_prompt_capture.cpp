@@ -471,6 +471,26 @@ void PromptOpensBetweenPopAndDecode()
     ReaderGetsNothing();
 }
 
+// The reader has popped a press; the prompt then takes a Shift change and the
+// release of that key. The release must name the key as its press did, and the
+// next press of the key must stay a press.
+void PromptTakesTheReleaseOfAPoppedKey()
+{
+    constexpr u8 k1 = 0x02;
+    constexpr u8 kLShift = 0x2A;
+    duetos::sched::g_on_block = [] { Inject('#'); };
+    Ps2Irq({k1, kLShift, static_cast<u8>(k1 | kUp)});
+    PromptTakesTheRestAfterTheNextPop();
+    ReaderGets('1', false, 0);
+    ReaderGets('!', true, kKeyModShift); // the prompt could not know the '1'
+    ReaderGets('1', true, 0);
+    Ps2Irq({k1, static_cast<u8>(k1 | kUp), static_cast<u8>(kLShift | kUp)});
+    ReaderGets('!', false, kKeyModShift);
+    ReaderGets('!', true, kKeyModShift);
+    ReaderGets(kKeyNone, true, 0);
+    ReaderGetsNothing();
+}
+
 // The keyboard is reset at the prompt with Shift down: it is up for the prompt
 // and the programs. Shift pressed after the reset stays down for both.
 void ResetAtThePromptWithShiftDown()
@@ -572,6 +592,7 @@ int main()
     ResetWithKeysDown();
     ALookFindsInjectedKeysWhileCaptured();
     PromptOpensBetweenPopAndDecode();
+    PromptTakesTheReleaseOfAPoppedKey();
     ResetAtThePromptWithShiftDown();
     TwoCpusDecode();
     return ::duetos_host_test::finish_main("ps2_prompt_capture");
