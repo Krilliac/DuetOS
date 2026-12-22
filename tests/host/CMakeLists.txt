@@ -6006,7 +6006,7 @@ host_kernel_function(w2j_rename_fswatch subsystems/linux/syscall_io.cpp "bool Li
 # DLL TUs keeps them off MSVC; production code is LLP64 Win32 C, so the strict
 # host conversion/pedantic warnings are relaxed as for the w2a targets.
 if(NOT MSVC)
-    foreach(_w2n dxgi d3d11 d3d9 d3d12 dsound)
+    foreach(_w2n dxgi d3d11 d3d9 d3d12 dsound mmdevapi)
         add_executable(test_w2n_${_w2n} test_w2n_${_w2n}.c)
         target_compile_options(
             test_w2n_${_w2n}
