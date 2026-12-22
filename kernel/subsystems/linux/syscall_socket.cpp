@@ -339,6 +339,14 @@ bool WriteSockaddrUn(u64 user_addr, u64 user_addrlen_ptr, const char* path, u32 
     return true;
 }
 
+// The socket layer says -110 when SO_RCVTIMEO or SO_SNDTIMEO runs out, which
+// Winsock reports as WSAETIMEDOUT; for recv(2) and send(2) it is EAGAIN. A
+// connection that died is -107 there, so no other timeout is hidden.
+i64 SocketTimeoutToEagain(i64 result)
+{
+    return result == -110 ? kEAGAIN : result;
+}
+
 i64 BindSocket(::duetos::core::Process* p, u32 sock_idx, u64 socket_flags,
                ::duetos::core::LinuxFdAcquired* acquired_out = nullptr)
 {
@@ -635,7 +643,7 @@ static i64 SendBufferToSocket(u32 idx, const u8* stage, u32 len, u64 flags, u64 
         return ::duetos::net::SocketSendDgram(idx, dst_ip, dst_port, stage, len);
     }
     return nonblocking ? ::duetos::net::SocketSendStreamNonblocking(idx, stage, len)
-                       : ::duetos::net::SocketSendStream(idx, stage, len);
+                       : SocketTimeoutToEagain(::duetos::net::SocketSendStream(idx, stage, len));
 }
 
 static i64 SendToSocket(u32 idx, u64 user_buf, u64 len, u64 flags, u64 user_dest_addr, u64 addrlen, bool fd_nonblocking)
@@ -695,7 +703,7 @@ static i64 RecvFromSocket(u32 idx, u64 user_buf, u64 len, u64 flags, u64 user_sr
             const i64 got = ::duetos::net::SocketRecvDgramExV6(idx, stage, static_cast<u32>(len), &truth, &src_ip6,
                                                                &src_port, nonblocking);
             if (got < 0)
-                return got;
+                return SocketTimeoutToEagain(got);
             if (got > 0 && !mm::CopyToUser(reinterpret_cast<void*>(user_buf), stage, static_cast<u64>(got)))
                 return kEFAULT;
             if (user_src_addr != 0 && user_addrlen != 0)
@@ -713,7 +721,7 @@ static i64 RecvFromSocket(u32 idx, u64 user_buf, u64 len, u64 flags, u64 user_sr
         const i64 got = ::duetos::net::SocketRecvDgramEx(idx, stage, static_cast<u32>(len), &truth, &src_ip, &src_port,
                                                          src_unix, &src_unix_len, nonblocking);
         if (got < 0)
-            return got;
+            return SocketTimeoutToEagain(got);
         if (got > 0 && !mm::CopyToUser(reinterpret_cast<void*>(user_buf), stage, static_cast<u64>(got)))
             return kEFAULT;
         if (user_src_addr != 0 && user_addrlen != 0)
@@ -730,7 +738,7 @@ static i64 RecvFromSocket(u32 idx, u64 user_buf, u64 len, u64 flags, u64 user_sr
                                 : ::duetos::net::SocketRecvStream(idx, stage, static_cast<u32>(len));
     if (got > 0 && !mm::CopyToUser(reinterpret_cast<void*>(user_buf), stage, static_cast<u64>(got)))
         return kEFAULT;
-    return got;
+    return SocketTimeoutToEagain(got);
 }
 
 i64 DoRecvfrom(u64 fd, u64 user_buf, u64 len, u64 flags, u64 user_src_addr, u64 user_addrlen)
@@ -920,7 +928,7 @@ static i64 RecvMsgSocket(core::Process* p, u32 idx, u64 user_msg, u64 flags, boo
                           : ::duetos::net::SocketRecvStream(idx, stage, static_cast<u32>(total_cap));
     }
     if (got < 0)
-        return got;
+        return SocketTimeoutToEagain(got);
 
     // Scatter received bytes across iovs.
     u64 copied = 0;
@@ -1388,7 +1396,7 @@ i64 SocketFdRead(u32 idx, u64 user_dst, u64 len, bool nonblocking)
         const i64 got = ::duetos::net::SocketRecvDgramEx(idx, stage, static_cast<u32>(len), &truth, nullptr, nullptr,
                                                          nullptr, nullptr, nonblocking);
         if (got < 0)
-            return got;
+            return SocketTimeoutToEagain(got);
         if (got > 0 && !mm::CopyToUser(reinterpret_cast<void*>(user_dst), stage, static_cast<u64>(got)))
             return kEFAULT;
         return got;
@@ -1397,7 +1405,7 @@ i64 SocketFdRead(u32 idx, u64 user_dst, u64 len, bool nonblocking)
                                 : ::duetos::net::SocketRecvStream(idx, stage, static_cast<u32>(len));
     if (got > 0 && !mm::CopyToUser(reinterpret_cast<void*>(user_dst), stage, static_cast<u64>(got)))
         return kEFAULT;
-    return got;
+    return SocketTimeoutToEagain(got);
 }
 
 i64 SocketFdWrite(u32 idx, u64 user_src, u64 len, bool nonblocking)
@@ -1427,7 +1435,7 @@ i64 SocketFdWrite(u32 idx, u64 user_src, u64 len, bool nonblocking)
     if (socket_type == ::duetos::net::kSocketTypeDgram)
         return ::duetos::net::SocketSendDgram(idx, {}, 0, stage, static_cast<u32>(len));
     return nonblocking ? ::duetos::net::SocketSendStreamNonblocking(idx, stage, static_cast<u32>(len))
-                       : ::duetos::net::SocketSendStream(idx, stage, static_cast<u32>(len));
+                       : SocketTimeoutToEagain(::duetos::net::SocketSendStream(idx, stage, static_cast<u32>(len)));
 }
 
 void SocketFdRelease(u32 idx)

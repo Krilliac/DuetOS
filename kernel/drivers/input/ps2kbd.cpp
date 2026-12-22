@@ -1229,6 +1229,7 @@ namespace
         []() -> ::duetos::core::Result<void>
         {
             Ps2KeyboardInit();
+            KeyboardLedsRefresh(); // the device reset turned the light off
             Ps2MouseInit();
             return {};
         },

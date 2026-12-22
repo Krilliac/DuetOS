@@ -385,7 +385,8 @@ them one at a time.
   `kSockOpGetOpt` (20); other options are accepted and ignored. The two
   timeouts are DWORD milliseconds (0 or `0xFFFFFFFF` = none, rounded up to
   scheduler ticks); a blocking send or recv that outlasts one returns
-  `-ETIMEDOUT`.
+  `-ETIMEDOUT`, which the Linux ABI turns into `EAGAIN`
+  (`SocketTimeoutToEagain`).
 
 ## Sender policy (Nagle + silly-window avoidance)
 
