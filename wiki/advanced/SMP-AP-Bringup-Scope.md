@@ -6,8 +6,9 @@ _Last updated: 2026-12-21_
 
 All five staged commits (A–E) plus the per-CPU runqueue refactor and
 work-stealing have landed. APs run kernel tasks; cross-CPU wakes fire
-reschedule-IPIs; idle CPUs steal from busy peers. Runqueues have per-CPU
-locks; the global `g_sched_lock` remains only for the blocking envelope.
+reschedule-IPIs; idle CPUs steal from busy peers. The main
+remaining limitation is lock granularity: every `Schedule()` on every
+CPU still takes the global `g_sched_lock` (limitation 1 below).
 
 ## Why this doc exists (historical)
 
@@ -82,15 +83,21 @@ AP triple fault in one slice.
 
 ## Known limitations / GAPs
 
-1. **AP boot sentinel stack leak.** Each AP keeps the trampoline
+1. **`g_sched_lock` is still global.** Each runqueue has its own lock
+   (`g_runq_locks`), but it is only taken under `g_sched_lock`. Every
+   `Schedule()` on every CPU, including preemption and yield, takes
+   `g_sched_lock` and holds it across `ContextSwitch`, so scheduling
+   serialises across CPUs. See
+   [Scheduler, Known Limits](../kernel/Scheduler.md#known-limits--gaps).
+2. **AP boot sentinel stack leak.** Each AP keeps the trampoline
    allocated 16 KiB stack referenced by its boot sentinel forever
    (the sentinel never re-enqueues, so `Schedule()` never resumes
    it). Bounded at 16 KiB × kMaxAps = 512 KiB worst case.
-2. **Per-package LAPIC frequency variance.** `LapicTimerStartOnCurrent`
+3. **Per-package LAPIC frequency variance.** `LapicTimerStartOnCurrent`
    reuses BSP's calibration assuming a homogeneous package — true
    on every commodity x86 today, but a future heterogeneous
    platform will need per-CPU recalibration.
-3. **Single ring-3 path on APs not yet exercised.** Per-AP TSS +
+4. **Single ring-3 path on APs not yet exercised.** Per-AP TSS +
    IST landed, but no ring-3 task has run on an AP. Ring-3-on-AP
    is a separate validation slice when a workload lands.
 
