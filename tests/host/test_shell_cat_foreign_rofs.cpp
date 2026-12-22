@@ -35,9 +35,9 @@ u64 g_epoch = 7;         // exFAT mount epoch of the slot
 u32 g_polls = 0;         // Ctrl+C checks made
 u32 g_interrupt_at = 0;  // the check that finds Ctrl+C (0 = never pressed)
 i32 g_exit = 0;
-constexpr std::size_t kRunaway = 4u << 20; // printed characters that prove cat does not stop
-u64 g_fail_at = ~u64{0};                   // reads at or past this offset fail
-fs::exfat::Volume g_exfat{};               // only the addresses matter
+std::size_t g_capture_size = ~std::size_t{0}; // a pipe or drsh takes this much
+constexpr std::size_t kRunaway = 4u << 20;    // printed characters that prove cat does not stop
+u64 g_fail_at = ~u64{0};                      // reads at or past this offset fail
 fs::ext4::Volume g_ext4{};
 fs::ntfs::Volume g_ntfs{};
 
@@ -55,11 +55,13 @@ i64 Serve(u64 offset, void* out, u64 len)
 {
     if (offset >= g_swap_at)
         SwapDisk();
-    if (offset >= g_body.size() && offset < g_claimed)
+    if (offset < g_claimed)
     {
-        const u64 zeros = len < g_claimed - offset ? len : g_claimed - offset;
-        std::memset(out, 0, static_cast<std::size_t>(zeros));
-        return g_console.size() > kRunaway ? -1 : static_cast<i64>(zeros);
+        const u64 take = len < g_claimed - offset ? len : g_claimed - offset;
+        std::memset(out, 0, static_cast<std::size_t>(take));
+        if (offset < g_body.size())
+            std::memcpy(out, g_body.data() + offset, g_body.size() - static_cast<std::size_t>(offset));
+        return g_console.size() > kRunaway ? -1 : static_cast<i64>(take);
     }
     if (offset >= g_fail_at)
         return -1;
@@ -75,27 +77,30 @@ void ConsoleWriteChar(char c)
 {
     g_console.push_back(c);
 }
-[[maybe_unused]] void ConsoleWriteln(const char* line)
+void ConsoleWriteln(const char* line)
 {
     g_console += line;
     g_console += '\n';
 }
 } // namespace
 
-namespace duetos::core
+// shell_interrupt.cpp (test_shell_local_interrupt runs the real one).
+bool ShellStopRequested()
 {
-bool ShellInterruptRequested()
-{
-    ++g_polls;
-    return g_interrupt_at != 0 && g_polls >= g_interrupt_at;
+    if (g_interrupt_at == 0 || ++g_polls < g_interrupt_at)
+        return false;
+    ConsoleWriteln("^C");
+    g_exit = 130;
+    return true;
 }
-} // namespace duetos::core
-using duetos::core::ShellInterruptRequested;
 
-void ShellSetExit(i32 code)
+namespace duetos::drivers::video
 {
-    g_exit = code;
+bool ConsoleCaptureFull()
+{
+    return g_console.size() >= g_capture_size;
 }
+} // namespace duetos::drivers::video
 
 namespace duetos::fs
 {
@@ -133,14 +138,6 @@ Device DeviceForMountHandleForGeneration(u32, u32)
 } // namespace duetfs
 namespace exfat
 {
-const Volume* ExfatVolumeByIndex(u32 index)
-{
-    return index == 1u ? &g_exfat : nullptr;
-}
-i64 ExfatReadAt(const Volume*, const DirEntry*, u64 offset, void* out, u64 len)
-{
-    return Serve(offset, out, len);
-}
 i64 ExfatReadAtPinned(u32 index, u64 expected_epoch, const DirEntry*, u64 offset, void* out, u64 len)
 {
     if (offset >= g_swap_at)
@@ -205,6 +202,8 @@ extern "C" u32 duetfs_read_file(const fs::duetfs::Device*, u32, u32 offset, void
 
 namespace
 {
+#include "scf_stream_fat32.inc"
+#include "scf_cat_must_end.inc"
 #include "scf_vfs_cat_node.inc"
 
 void CheckBackend(fs::VfsBackend backend, const char* name)
@@ -282,6 +281,13 @@ void CheckInterrupt(fs::VfsBackend backend, const char* name)
         EXPECT_TRUE(g_console.size() >= 3u && g_console.compare(g_console.size() - 3u, 3u, "^C\n") == 0);
         EXPECT_EQ(g_exit, 130);
     }
+    // Into a pipe, `$(...)` or drsh, where nobody can press it: cat ends when
+    // the buffer takes no more.
+    fs::VfsNode& n = Node(backend);
+    g_capture_size = 5000;
+    EXPECT_TRUE(VfsCatNode(n));
+    EXPECT_TRUE(g_console.size() < 5000u + 4096u + 2u);
+    g_capture_size = ~std::size_t{0};
     g_claimed = 0;
 }
 

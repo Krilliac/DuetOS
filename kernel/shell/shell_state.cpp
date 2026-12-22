@@ -340,8 +340,8 @@ bool HistoryEntryFromSerial(const char* entry)
 // Live input edit buffer. g_input holds the bytes the user has
 // typed since the last submission; g_len is the number of bytes.
 // g_interrupt is the latched Ctrl+C flag — long-running command
-// handlers poll it via the public ShellInterruptRequested wrapper
-// in shell.cpp.
+// handlers poll it via the public ShellInterruptRequested in
+// shell_interrupt.cpp. Accessed atomically (any task).
 constinit char g_input[kInputMax] = {};
 constinit u32 g_len = 0;
 // Leaf lock for g_input / g_len (see shell_internal.h).

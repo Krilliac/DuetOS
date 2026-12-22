@@ -295,6 +295,9 @@ void WriteU64Hex(u64 v, u32)
 {
     g_w3_console += std::to_string(v);
 }
+// shell_interrupt.cpp: test_shell_local_interrupt.
+void ShellInterruptLineBegin() {}
+void ShellInterruptLineEnd() {}
 void Dispatch(char* line)
 {
     ++g_w3_dispatch_calls;

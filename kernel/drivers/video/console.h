@@ -128,6 +128,11 @@ bool ConsoleBeginCapture(char* buf, u32 cap, u32* len_out);
 /// to the enclosing capture, or to the scrollback.
 void ConsoleEndCapture();
 
+/// True when the calling task's innermost capture is full, so that nothing it
+/// prints from here on goes anywhere. A command that streams without a bound
+/// (`cat` of a huge file through a pipe or drsh) ends there.
+bool ConsoleCaptureFull();
+
 /// Toggle COM1 mirroring of the shell console. When on, every
 /// byte the shell writes to its scrollback also goes out the
 /// 16550 — a host terminal connected via QEMU's `-serial stdio`

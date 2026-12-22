@@ -21,10 +21,7 @@
 #include <deque>
 #include <string>
 
-#if __has_include("shell/shell_interrupt.h")
-#define HAVE_READER_POLL 1
 #include "shell/shell_interrupt.h"
-#endif
 
 using namespace duetos;
 
@@ -111,18 +108,11 @@ namespace shell::internal
 constinit bool g_interrupt = false;
 void ShellSetExit(i32) {}
 } // namespace shell::internal
-#ifndef HAVE_READER_POLL
-using shell::internal::g_interrupt;
-#include "sii_interrupt.inc"
-#include "sii_interrupt_requested.inc"
-#endif
 
 // A command that prints for a while and checks for Ctrl+C.
 void ShellSubmit()
 {
-#ifdef HAVE_READER_POLL
     ShellInterruptLineBegin();
-#endif
     g_lines += g_line;
     g_line.clear();
     const std::string arriving = g_type_during;
@@ -138,9 +128,7 @@ void ShellSubmit()
     while (next < arriving.size())
         g_rx.push_back(static_cast<u8>(arriving[next++]));
     g_lines += g_saw_interrupt ? " ^C\n" : "\n";
-#ifdef HAVE_READER_POLL
     ShellInterruptLineEnd();
-#endif
 }
 } // namespace duetos::core
 

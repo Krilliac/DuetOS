@@ -205,6 +205,13 @@ void LsTmpDir()
     }
 }
 
+// Checked before every piece `cat` reads. The end of the file is not a limit:
+// see the foreign volumes below.
+bool CatMustEnd()
+{
+    return ShellStopRequested() || duetos::drivers::video::ConsoleCaptureFull();
+}
+
 // Stream a resolved file's bytes to the console, ending on a fresh
 // row. Handles every `VfsResolve` backend so `cat` works on any
 // mounted volume (ramfs boot image, FAT32 disks, the native DuetFS
@@ -217,6 +224,10 @@ bool VfsCatNode(const duetos::fs::VfsNode& n)
         const auto* node = n.ramfs;
         for (u64 i = 0; i < node->file_size; ++i)
         {
+            if (i % 512 == 0 && CatMustEnd())
+            {
+                return true;
+            }
             ConsoleWriteChar(static_cast<char>(node->file_bytes[i]));
         }
         if (node->file_size == 0 || node->file_bytes[node->file_size - 1] != '\n')
@@ -235,6 +246,10 @@ bool VfsCatNode(const duetos::fs::VfsNode& n)
         bool any = false;
         while (true)
         {
+            if (CatMustEnd())
+            {
+                return true;
+            }
             const duetos::i64 got = duetos::fs::RamVolRead(n.ramvol_path, off, buf, sizeof(buf));
             if (got <= 0)
             {
@@ -268,7 +283,8 @@ bool VfsCatNode(const duetos::fs::VfsNode& n)
             bool any;
         };
         StreamCtx ctx{0, false};
-        const bool ok = fat::Fat32ReadFileStream(
+        bool stopped = false;
+        const bool ok = ShellStreamFat32(
             v, &n.fat32_entry,
             [](const duetos::u8* data, duetos::u64 len, void* cx) -> bool
             {
@@ -282,12 +298,16 @@ bool VfsCatNode(const duetos::fs::VfsNode& n)
                     s->last_byte = data[len - 1];
                     s->any = true;
                 }
-                return true;
+                return !duetos::drivers::video::ConsoleCaptureFull();
             },
-            &ctx);
+            &ctx, &stopped);
         if (!ok)
         {
             return false;
+        }
+        if (stopped)
+        {
+            return true;
         }
         if (!ctx.any || ctx.last_byte != '\n')
         {
@@ -306,6 +326,10 @@ bool VfsCatNode(const duetos::fs::VfsNode& n)
         bool any = false;
         for (;;)
         {
+            if (CatMustEnd())
+            {
+                return true;
+            }
             duetos::usize got = 0;
             const u32 st = df::duetfs_read_file(&dev, n.duetfs_node_id, off, scratch, sizeof(scratch), &got);
             if (st != df::kStatusOk)
@@ -339,35 +363,32 @@ bool VfsCatNode(const duetos::fs::VfsNode& n)
         return false; // network shares have no streaming read here
     }
 
-    // Foreign volumes: find the file once, then read it in small pieces.
+    // Foreign volumes: find the file once, then read it in small pieces. The
+    // size is the one the metadata claims: a small file can claim any size, and
+    // the driver serves the part that was never written as zeros without a
+    // device access, so only the reader's Ctrl+C ends such a file.
     namespace exf = duetos::fs::exfat;
     namespace ext4 = duetos::fs::ext4;
     namespace ntfs = duetos::fs::ntfs;
-    const exf::Volume* exfat_vol = nullptr;
     const ext4::Volume* ext4_vol = nullptr;
     const ntfs::Volume* ntfs_vol = nullptr;
     ext4::InodeInfo inode{};
     ntfs::DataLocation data{};
     u8 rec[ntfs::kMaxMftRecordSize];
-    if (n.backend == VfsBackend::Exfat)
-    {
-        exfat_vol = exf::ExfatVolumeByIndex(n.exfat_volume_idx);
-        if (exfat_vol == nullptr)
-        {
-            return false;
-        }
-    }
-    else if (n.backend == VfsBackend::Ext4)
+    u32 generation = 0; // the disk an ext4 / NTFS slot held at the start
+    if (n.backend == VfsBackend::Ext4)
     {
         ext4_vol = ext4::Ext4VolumeByHandle(n.ext4_block_handle);
+        generation = ext4_vol != nullptr ? ext4_vol->block_generation : 0;
         if (ext4_vol == nullptr || !ext4::Ext4ReadInode(*ext4_vol, n.ext4_inode, &inode))
         {
             return false;
         }
     }
-    else
+    else if (n.backend == VfsBackend::Ntfs)
     {
         ntfs_vol = ntfs::NtfsVolumeByHandle(n.ntfs_block_handle);
+        generation = ntfs_vol != nullptr ? ntfs_vol->block_generation : 0;
         if (ntfs_vol == nullptr || ntfs_vol->mft_record_size > ntfs::kMaxMftRecordSize ||
             !ntfs::NtfsReadMftRecord(*ntfs_vol, n.ntfs_mft_reference, rec) ||
             !ntfs::NtfsResolveData(*ntfs_vol, rec, &data) || !data.valid)
@@ -379,21 +400,33 @@ bool VfsCatNode(const duetos::fs::VfsNode& n)
     u8 last = 0;
     for (u64 off = 0;;)
     {
+        if (CatMustEnd())
+        {
+            return true;
+        }
         u64 got = 0;
         bool ok = false;
-        if (exfat_vol != nullptr)
+        // Another disk may be mounted into the slot meanwhile. The driver
+        // checks a transfer against the disk the slot holds then, not against
+        // the one the file was found on, so that check is made here: by exFAT
+        // under its lock, for the other two after the read and before anything
+        // of it is printed.
+        if (ext4_vol != nullptr)
         {
-            const duetos::i64 n_read = exf::ExfatReadAt(exfat_vol, &n.exfat_entry, off, chunk, sizeof(chunk));
-            ok = n_read >= 0;
-            got = ok ? static_cast<u64>(n_read) : 0;
+            ok = static_cast<bool>(ext4::Ext4ReadFile(*ext4_vol, inode, off, chunk, sizeof(chunk), &got)) &&
+                 ext4_vol->block_handle == n.ext4_block_handle && ext4_vol->block_generation == generation;
         }
-        else if (ext4_vol != nullptr)
+        else if (ntfs_vol != nullptr)
         {
-            ok = static_cast<bool>(ext4::Ext4ReadFile(*ext4_vol, inode, off, chunk, sizeof(chunk), &got));
+            ok = static_cast<bool>(ntfs::NtfsReadFile(*ntfs_vol, rec, data, off, chunk, sizeof(chunk), &got)) &&
+                 ntfs_vol->block_handle == n.ntfs_block_handle && ntfs_vol->block_generation == generation;
         }
         else
         {
-            ok = static_cast<bool>(ntfs::NtfsReadFile(*ntfs_vol, rec, data, off, chunk, sizeof(chunk), &got));
+            const duetos::i64 n_read = exf::ExfatReadAtPinned(n.exfat_volume_idx, n.expected_mount_incarnation,
+                                                              &n.exfat_entry, off, chunk, sizeof(chunk));
+            ok = n_read >= 0;
+            got = ok ? static_cast<u64>(n_read) : 0;
         }
         if (!ok)
         {
@@ -543,6 +576,10 @@ void VfsLsDir(const duetos::fs::VfsNode& n)
         {
             break;
         }
+        if (ShellStopRequested())
+        {
+            return;
+        }
         for (duetos::usize i = 0; i < got; ++i)
         {
             const df::DirEntry& e = batch[i];
@@ -583,12 +620,13 @@ constexpr u32 kFindMaxDepth = 8;
 // Recursive DuetFS name search for `find`. `path_buf[0..path_len)`
 // holds the absolute path of the directory `node_id` (mount point
 // included). Prints every descendant whose leaf contains `needle`.
-void FindDuetFs(const duetos::fs::duetfs::Device& dev, u32 node_id, const char* needle, char* path_buf, u32 path_len,
+// False when Ctrl+C ended it.
+bool FindDuetFs(const duetos::fs::duetfs::Device& dev, u32 node_id, const char* needle, char* path_buf, u32 path_len,
                 u32 path_cap, u32 depth)
 {
     if (depth > kFindMaxDepth)
     {
-        return;
+        return true;
     }
     namespace df = duetos::fs::duetfs;
     df::DirEntry batch[8];
@@ -598,11 +636,15 @@ void FindDuetFs(const duetos::fs::duetfs::Device& dev, u32 node_id, const char* 
         duetos::usize got = 0;
         if (df::duetfs_readdir(&dev, node_id, start, batch, sizeof(batch) / sizeof(batch[0]), &got) != df::kStatusOk)
         {
-            return;
+            return true;
         }
         if (got == 0)
         {
-            break;
+            return true;
+        }
+        if (ShellStopRequested())
+        {
+            return false;
         }
         for (duetos::usize i = 0; i < got; ++i)
         {
@@ -626,9 +668,9 @@ void FindDuetFs(const duetos::fs::duetfs::Device& dev, u32 node_id, const char* 
                 }
                 ConsoleWriteChar('\n');
             }
-            if (e.kind == df::kKindDir)
+            if (e.kind == df::kKindDir && !FindDuetFs(dev, e.node_id, needle, path_buf, path_len, path_cap, depth + 1))
             {
-                FindDuetFs(dev, e.node_id, needle, path_buf, path_len, path_cap, depth + 1);
+                return false;
             }
             path_len = saved;
             path_buf[path_len] = '\0';
@@ -646,11 +688,15 @@ void FindDuetFs(const duetos::fs::duetfs::Device& dev, u32 node_id, const char* 
 constexpr u32 kFindFatMaxDepth = 6;
 constexpr u32 kFindPathMax = 256;
 
-void FindFat32Dir(const duetos::fs::fat32::Volume* v, duetos::u64 incarnation, u32 cluster, char* path, u32 path_len,
+// False when Ctrl+C ended it: a damaged tree can hold every directory many
+// times over.
+bool FindFat32Dir(const duetos::fs::fat32::Volume* v, duetos::u64 incarnation, u32 cluster, char* path, u32 path_len,
                   const char* needle, u32 depth)
 {
     namespace fat = duetos::fs::fat32;
     static fat::DirEntry listing[kFindFatMaxDepth][fat::kMaxDirEntries];
+    if (ShellStopRequested())
+        return false;
     u32 n = 0;
     if (!ListFat32Dir(v, incarnation, cluster, listing[depth], fat::kMaxDirEntries, &n))
     {
@@ -687,11 +733,13 @@ void FindFat32Dir(const duetos::fs::fat32::Volume* v, duetos::u64 incarnation, u
         path[path_len] = '/';
         for (u32 k = 0; k < nlen; ++k)
             path[path_len + 1 + k] = e.name[k];
-        FindFat32Dir(v, incarnation, e.first_cluster, path, path_len + 1 + nlen, needle, depth + 1);
+        if (!FindFat32Dir(v, incarnation, e.first_cluster, path, path_len + 1 + nlen, needle, depth + 1))
+            return false;
     }
+    return true;
 }
 
-void FindFat32Mount(const duetos::fs::fat32::Volume* v, duetos::u64 incarnation, const char* mount_point,
+bool FindFat32Mount(const duetos::fs::fat32::Volume* v, duetos::u64 incarnation, const char* mount_point,
                     const char* needle)
 {
     char path[kFindPathMax];
@@ -708,9 +756,9 @@ void FindFat32Mount(const duetos::fs::fat32::Volume* v, duetos::u64 incarnation,
         ShellSetExit(1);
         ConsoleWrite("FIND: FAT32 NOT MOUNTED: ");
         ConsoleWriteln(path);
-        return;
+        return true;
     }
-    FindFat32Dir(v, incarnation, root.first_cluster, path, len, needle, 0);
+    return FindFat32Dir(v, incarnation, root.first_cluster, path, len, needle, 0);
 }
 
 } // namespace
@@ -1099,10 +1147,11 @@ void CmdFind(u32 argc, char** argv)
             if (e.fs_type == duetos::fs::FsType::Fat32)
             {
                 const auto* v = duetos::fs::fat32::Fat32Volume(e.block_handle);
-                FindFat32Mount(v,
-                               e.expected_mount_incarnation != 0u ? e.expected_mount_incarnation
-                                                                  : duetos::fs::fat32::Fat32VolumeMountIncarnation(v),
-                               e.mount_point, nd);
+                return FindFat32Mount(v,
+                                      e.expected_mount_incarnation != 0u
+                                          ? e.expected_mount_incarnation
+                                          : duetos::fs::fat32::Fat32VolumeMountIncarnation(v),
+                                      e.mount_point, nd);
             }
             else if (e.fs_type == duetos::fs::FsType::DuetFs)
             {
@@ -1114,7 +1163,7 @@ void CmdFind(u32 argc, char** argv)
                 {
                     pbuf[plen] = e.mount_point[plen];
                 }
-                FindDuetFs(dev, duetos::fs::duetfs::kRootNodeId, nd, pbuf, plen, sizeof(pbuf), 0);
+                return FindDuetFs(dev, duetos::fs::duetfs::kRootNodeId, nd, pbuf, plen, sizeof(pbuf), 0);
             }
             return true;
         },
@@ -1405,7 +1454,8 @@ void CmdFatcat(u32 argc, char** argv)
         bool any;
     };
     StreamCtx ctx{0, false};
-    const bool ok = fat::Fat32ReadFileStream(
+    bool stopped = false;
+    const bool ok = ShellStreamFat32(
         v, &e,
         [](const duetos::u8* data, duetos::u64 len, void* cx) -> bool
         {
@@ -1422,10 +1472,14 @@ void CmdFatcat(u32 argc, char** argv)
             }
             return true;
         },
-        &ctx);
+        &ctx, &stopped);
     if (!ok)
     {
         ConsoleWriteln("FATCAT: READ ERROR");
+        return;
+    }
+    if (stopped)
+    {
         return;
     }
     if (!ctx.any || ctx.last_byte != '\n')

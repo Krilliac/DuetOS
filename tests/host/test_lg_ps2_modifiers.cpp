@@ -62,6 +62,7 @@ SakFilter g_sak{};
 bool g_inject_served_last = false;
 KeyEvent g_unread_event{};
 bool g_unread_pending = false;
+#include "lg_ps2_ahead.inc"
 
 constexpr u64 kRingMask = 63;
 u8 g_ring[64] = {};
@@ -128,6 +129,14 @@ namespace
 
 #include "lg_ps2_read_char.inc"
 #include "lg_ps2_try_read_char.inc"
+namespace
+{
+u8 TryReadScanCode()
+{
+    return 0; // only KeyboardLookAhead asks
+}
+#include "lg_ps2_read_key_rings.inc"
+} // namespace
 #include "lg_ps2_read_event.inc"
 
 namespace

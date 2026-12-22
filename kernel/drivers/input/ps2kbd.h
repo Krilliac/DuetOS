@@ -246,6 +246,21 @@ void KeyboardInjectEvent(const KeyEvent& ev);
 /// reads the keyboard: the state has no lock.
 void KeyboardUnreadEvent(const KeyEvent& ev);
 
+/// Look at the waiting keys without waiting for one. For work that runs on the
+/// task that reads the keyboard and so keeps it from reading (a shell command,
+/// core/ctrl_c.h). Each event is shown to `wanted` once. The one it accepts is
+/// taken and the call returns true; the others are kept, in order, for the next
+/// Ps2KeyboardReadEvent.
+///
+/// Ctrl+Alt+Del is never shown to `wanted` and never dropped: the look ends
+/// there, and this call and every later one return true until the reader has
+/// read it, so that the work ends and the secure screen comes up.
+///
+/// Holds 127 events; ordinary keys after that are still shown to `wanted` and
+/// then dropped, as a full scan-code ring drops them. Call only on the task
+/// that reads the keyboard: the state has no lock.
+bool KeyboardLookAhead(bool (*wanted)(const KeyEvent&));
+
 /// Give the reader one internal wake event (kKeyNone, kKeySourceInternal) once
 /// `ticks` (at least 1) scheduler ticks have passed and it is waiting for
 /// input: whatever is queued is read first. A later call replaces an earlier

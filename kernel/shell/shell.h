@@ -161,9 +161,10 @@ void ShellInterruptLine();
 /// Not intended for external callers outside the shell TU family.
 void ShellRedrawRearm();
 
-/// Consume + reset the interrupt flag. Returns true if Ctrl+C
-/// has been pressed since the last call. Long-running loops
-/// (seq, sort, grep, find) check this to allow user abort.
+/// True if Ctrl+C was pressed: a command that can run long checks this
+/// in its loop. Also looks at the input the calling task itself has not
+/// read yet (shell/shell_interrupt.h). Inside a line submitted there it
+/// stays true until the line ends; for any other task one call takes it.
 bool ShellInterruptRequested();
 
 /// Number of entries currently stored in the active session's command

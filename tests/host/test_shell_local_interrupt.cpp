@@ -22,11 +22,10 @@
 #include <initializer_list>
 #include <string>
 
-#if __has_include("shell/shell_interrupt.h")
-#define HAVE_READER_POLL 1
 #include "core/ctrl_c.h"
+#include "shell/shell.h"
+#include "shell/shell_internal.h"
 #include "shell/shell_interrupt.h"
-#endif
 
 namespace duetos::arch
 {
@@ -120,16 +119,12 @@ namespace
 #include "sli_delete_modifiers.inc"
 #include "sli_translate_ext.inc"
 #include "sli_translate_fkey.inc"
-#ifdef HAVE_READER_POLL
 #include "sli_try_read_scan.inc"
 #include "sli_read_key_rings.inc"
-#endif
 } // namespace
 #include "sli_inject_event.inc"
 #include "sli_read_event.inc"
-#ifdef HAVE_READER_POLL
 #include "sli_look_ahead.inc"
-#endif
 } // namespace duetos::drivers::input
 
 namespace duetos::drivers::video
@@ -203,11 +198,6 @@ void ShellSetExit(i32 code)
     g_exit = code;
 }
 } // namespace shell::internal
-#ifndef HAVE_READER_POLL
-using shell::internal::g_interrupt;
-#include "sli_interrupt.inc"
-#include "sli_interrupt_requested.inc"
-#endif
 } // namespace duetos::core
 
 using namespace duetos;
@@ -231,15 +221,11 @@ constexpr u8 Up(u8 code)
 
 void BeginLine()
 {
-#ifdef HAVE_READER_POLL
     core::ShellInterruptLineBegin();
-#endif
 }
 void EndLine()
 {
-#ifdef HAVE_READER_POLL
     core::ShellInterruptLineEnd();
-#endif
 }
 
 // A command that runs on the reader task and checks for Ctrl+C.
@@ -252,11 +238,7 @@ bool KeysWait()
 {
     if (g_ring_head != g_ring_tail || !InjectRingEmpty())
         return true;
-#ifdef HAVE_READER_POLL
     return g_ahead_count != 0;
-#else
-    return false;
-#endif
 }
 
 void Reset()
@@ -375,7 +357,6 @@ void TestSecureAttentionEndsTheCommandAndIsKept()
     }
 }
 
-#ifdef HAVE_READER_POLL
 void TestOtherKeysReachTheReaderInOrder()
 {
     Reset();
@@ -501,7 +482,6 @@ void TestOnePressEndsOneLine()
     EXPECT_TRUE(drivers::video::g_console == "^C\n");
     EXPECT_EQ(core::shell::internal::g_exit, 130);
 }
-#endif
 } // namespace
 
 int main()
@@ -512,16 +492,12 @@ int main()
     g_test_upper[kKeyA] = 'A';
     g_test_upper[kKeyS] = 'S';
     g_test_upper[kKeyC] = 'C';
-#ifdef HAVE_READER_POLL
     EXPECT_TRUE(core::ShellInterruptRegisterReader(&core::KbdReaderInterruptPoll));
-#endif
     TestCtrlCStopsACommandOnTheReader();
     TestCtrlCBehindManyKeys();
     TestSecureAttentionEndsTheCommandAndIsKept();
-#ifdef HAVE_READER_POLL
     TestOtherKeysReachTheReaderInOrder();
     TestCtrlCOfSomeoneElseIsLeftAlone();
     TestOnePressEndsOneLine();
-#endif
     return ::duetos_host_test::finish_main("shell_local_interrupt");
 }

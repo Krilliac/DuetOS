@@ -22,6 +22,7 @@
  */
 
 #include "shell/shell_internal.h"
+#include "shell/shell_interrupt.h"
 #include "shell/shell_tokenize.h"
 
 #include "shell/shell.h"
@@ -518,6 +519,8 @@ void CmdPause()
     {
         duetos::sched::SchedSleepTicks(10);
     }
+    // This press resumes; a script goes on after its `pause`.
+    ShellInterruptTaken();
     ConsoleWriteln("^C");
 }
 

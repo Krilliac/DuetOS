@@ -9839,6 +9839,8 @@ host_kernel_function(lg_ps2_modifiers drivers/input/ps2kbd.cpp "u16 TranslateExt
 host_kernel_function(lg_ps2_modifiers drivers/input/ps2kbd.cpp "u16 TranslateFKey" lg_ps2_translate_fkey)
 host_kernel_function(lg_ps2_modifiers drivers/input/ps2kbd.cpp "char Ps2KeyboardReadChar" lg_ps2_read_char)
 host_kernel_function(lg_ps2_modifiers drivers/input/ps2kbd.cpp "char Ps2KeyboardTryReadChar" lg_ps2_try_read_char)
+fuvm_extract_span(lg_ps2_modifiers drivers/input/ps2kbd.cpp "constexpr u32 kAheadSize = 128;" "constinit u32 g_ahead_count = 0;" lg_ps2_ahead)
+host_kernel_function(lg_ps2_modifiers drivers/input/ps2kbd.cpp "KeyEvent ReadKeyRings" lg_ps2_read_key_rings)
 host_kernel_function(lg_ps2_modifiers drivers/input/ps2kbd.cpp "KeyEvent Ps2KeyboardReadEvent" lg_ps2_read_event)
 
 # LG-input-keyboard (triage-E B3): feeder edits of the shell's live line are
@@ -9913,6 +9915,8 @@ host_kernel_function(lg_ps2_inject_fairness drivers/input/ps2kbd.cpp "u8 Current
 host_kernel_function(lg_ps2_inject_fairness drivers/input/ps2kbd.cpp "u8 DeleteModifiers" lg_fair_delete_modifiers)
 host_kernel_function(lg_ps2_inject_fairness drivers/input/ps2kbd.cpp "u16 TranslateExtendedScan" lg_fair_translate_ext)
 host_kernel_function(lg_ps2_inject_fairness drivers/input/ps2kbd.cpp "u16 TranslateFKey" lg_fair_translate_fkey)
+host_kernel_function(lg_ps2_inject_fairness drivers/input/ps2kbd.cpp "u8 TryReadScanCode" lg_fair_try_read_scan)
+host_kernel_function(lg_ps2_inject_fairness drivers/input/ps2kbd.cpp "KeyEvent ReadKeyRings" lg_fair_read_key_rings)
 host_kernel_function(lg_ps2_inject_fairness drivers/input/ps2kbd.cpp "KeyEvent Ps2KeyboardReadEvent" lg_fair_read_event)
 host_kernel_function(lg_ps2_inject_fairness drivers/input/ps2kbd.cpp "void KeyboardInjectEvent" lg_fair_inject_event)
 host_kernel_function(lg_ps2_inject_fairness drivers/input/ps2kbd.cpp "void KeyboardWakeReaderAfter" lg_fair_wake_after)
@@ -11212,6 +11216,7 @@ host_kernel_function(shell_dp_kshell shell/shell_exec.cpp "bool ShellSpawnExtern
 host_kernel_function(shell_dp_kshell shell/shell_exec.cpp "void CmdPeexec" dp_ks_cmd_peexec)
 host_kernel_function(shell_dp_kshell shell/shell_filesystem.cpp "void CmdCat" dp_ks_cmd_cat)
 host_kernel_function(shell_dp_kshell shell/shell_filesystem.cpp "void CmdFatcat" dp_ks_cmd_fatcat)
+host_kernel_function(shell_dp_kshell shell/shell_fsio.cpp "bool ShellStreamFat32" dp_ks_stream_fat32)
 host_kernel_function(shell_dp_kshell shell/shell_debug.cpp "void CmdTracerDump" dp_ks_cmd_tracer_dump)
 host_kernel_function(shell_dp_kshell shell/shell_debug.cpp "u32 ParseTracerKind" dp_ks_parse_tracer_kind)
 host_kernel_function(shell_dp_kshell shell/shell_debug.cpp "void CmdTracerKind" dp_ks_cmd_tracer_kind)
@@ -11444,7 +11449,9 @@ endif()
 # verbatim from kernel/shell/shell_filesystem.cpp.
 add_host_test(shell_cat_foreign_rofs)
 target_compile_definitions(test_shell_cat_foreign_rofs PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(shell_cat_foreign_rofs shell/shell_filesystem.cpp "bool CatMustEnd" scf_cat_must_end)
 host_kernel_function(shell_cat_foreign_rofs shell/shell_filesystem.cpp "bool VfsCatNode" scf_vfs_cat_node)
+host_kernel_function(shell_cat_foreign_rofs shell/shell_fsio.cpp "bool ShellStreamFat32" scf_stream_fat32)
 
 # FIX-dp-fat32-ntfs-route: file_route read-only mount enforcement (gm:s23:00),
 # canary/persistence + DuetFS inode canary tracking (gm:s23:01), and RamVol
@@ -12667,6 +12674,8 @@ host_kernel_function(keyboard_altgr_layouts drivers/input/ps2kbd.cpp "u8 Current
 host_kernel_function(keyboard_altgr_layouts drivers/input/ps2kbd.cpp "u8 DeleteModifiers" altgr_delete_modifiers)
 host_kernel_function(keyboard_altgr_layouts drivers/input/ps2kbd.cpp "u16 TranslateExtendedScan" altgr_translate_ext)
 host_kernel_function(keyboard_altgr_layouts drivers/input/ps2kbd.cpp "u16 TranslateFKey" altgr_translate_fkey)
+fuvm_extract_span(keyboard_altgr_layouts drivers/input/ps2kbd.cpp "constexpr u32 kAheadSize = 128;" "constinit u32 g_ahead_count = 0;" altgr_ahead)
+host_kernel_function(keyboard_altgr_layouts drivers/input/ps2kbd.cpp "KeyEvent ReadKeyRings" altgr_read_key_rings)
 host_kernel_function(keyboard_altgr_layouts drivers/input/ps2kbd.cpp "KeyEvent Ps2KeyboardReadEvent" altgr_read_event)
 
 # hw-usb-net-bt-autobind: the matcher over configuration descriptors, the bind
@@ -12714,6 +12723,8 @@ host_kernel_function(keyboard_leds drivers/input/ps2kbd.cpp "u8 CurrentModifiers
 host_kernel_function(keyboard_leds drivers/input/ps2kbd.cpp "u8 DeleteModifiers" leds_delete_modifiers)
 host_kernel_function(keyboard_leds drivers/input/ps2kbd.cpp "u16 TranslateExtendedScan" leds_translate_ext)
 host_kernel_function(keyboard_leds drivers/input/ps2kbd.cpp "u16 TranslateFKey" leds_translate_fkey)
+fuvm_extract_span(keyboard_leds drivers/input/ps2kbd.cpp "constexpr u32 kAheadSize = 128;" "constinit u32 g_ahead_count = 0;" leds_ahead)
+host_kernel_function(keyboard_leds drivers/input/ps2kbd.cpp "KeyEvent ReadKeyRings" leds_read_key_rings)
 host_kernel_function(keyboard_leds drivers/input/ps2kbd.cpp "KeyEvent Ps2KeyboardReadEvent" leds_read_event)
 host_kernel_function(keyboard_leds drivers/input/ps2kbd.cpp "bool KbdCommand" leds_kbd_command)
 host_kernel_function(keyboard_leds drivers/input/ps2kbd.cpp "bool Ps2KeyboardSendTypematic" leds_send_typematic)
@@ -14038,8 +14049,8 @@ host_kernel_function(fat32_remount_callers apps/files.cpp "bool EndsWithCi" frc_
 host_kernel_function(fat32_remount_callers apps/files.cpp "bool MaybeLaunchFat32Entry" frc_launch_entry)
 host_kernel_function(fat32_remount_callers shell/shell_filesystem.cpp "bool ListFat32Dir" frc_list_fat32_dir)
 host_kernel_function(fat32_remount_callers shell/shell_filesystem.cpp "void VfsLsDir" frc_vfs_ls_dir)
-host_kernel_function(fat32_remount_callers shell/shell_filesystem.cpp "void FindFat32Dir" frc_find_fat32_dir)
-host_kernel_function(fat32_remount_callers shell/shell_filesystem.cpp "void FindFat32Mount" frc_find_fat32_mount)
+host_kernel_function(fat32_remount_callers shell/shell_filesystem.cpp "bool FindFat32Dir" frc_find_fat32_dir)
+host_kernel_function(fat32_remount_callers shell/shell_filesystem.cpp "bool FindFat32Mount" frc_find_fat32_mount)
 
 # h-build-speed: every build does its work once.
 add_test(NAME kernel_compile_once_contract
@@ -14142,15 +14153,22 @@ host_kernel_function(shell_local_interrupt drivers/input/ps2kbd.cpp "u8 CurrentM
 host_kernel_function(shell_local_interrupt drivers/input/ps2kbd.cpp "u8 DeleteModifiers" sli_delete_modifiers)
 host_kernel_function(shell_local_interrupt drivers/input/ps2kbd.cpp "u16 TranslateExtendedScan" sli_translate_ext)
 host_kernel_function(shell_local_interrupt drivers/input/ps2kbd.cpp "u16 TranslateFKey" sli_translate_fkey)
+host_kernel_function(shell_local_interrupt drivers/input/ps2kbd.cpp "u8 TryReadScanCode" sli_try_read_scan)
+host_kernel_function(shell_local_interrupt drivers/input/ps2kbd.cpp "KeyEvent ReadKeyRings" sli_read_key_rings)
 host_kernel_function(shell_local_interrupt drivers/input/ps2kbd.cpp "KeyEvent Ps2KeyboardReadEvent" sli_read_event)
 host_kernel_function(shell_local_interrupt drivers/input/ps2kbd.cpp "void KeyboardInjectEvent" sli_inject_event)
-host_kernel_function(shell_local_interrupt shell/shell.cpp "void ShellInterrupt" sli_interrupt)
-host_kernel_function(shell_local_interrupt shell/shell.cpp "bool ShellInterruptRequested" sli_interrupt_requested)
+host_kernel_function(shell_local_interrupt drivers/input/ps2kbd.cpp "bool KeyboardLookAhead" sli_look_ahead)
+target_compile_definitions(test_shell_local_interrupt PRIVATE DUETOS_HOST_TEST=1)
+target_sources(test_shell_local_interrupt PRIVATE
+    "${CMAKE_SOURCE_DIR}/../../kernel/shell/shell_interrupt.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/core/ctrl_c.cpp"
+)
 add_host_test(serial_input_interrupt)
 target_compile_definitions(test_serial_input_interrupt PRIVATE DUETOS_HOST_TEST=1)
-target_sources(test_serial_input_interrupt PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/core/serial_input.cpp")
-host_kernel_function(serial_input_interrupt shell/shell.cpp "void ShellInterrupt" sii_interrupt)
-host_kernel_function(serial_input_interrupt shell/shell.cpp "bool ShellInterruptRequested" sii_interrupt_requested)
+target_sources(test_serial_input_interrupt PRIVATE
+    "${CMAKE_SOURCE_DIR}/../../kernel/core/serial_input.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/shell/shell_interrupt.cpp"
+)
 # n-rv-cat: `bench disk` ends at Ctrl+C and in bounded time (shell_bench_disk.cpp whole).
 add_host_test(shell_bench_disk)
 target_compile_definitions(test_shell_bench_disk PRIVATE DUETOS_HOST_TEST=1)

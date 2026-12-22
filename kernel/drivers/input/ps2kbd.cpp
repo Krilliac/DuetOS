@@ -170,6 +170,14 @@ constinit bool g_unread_pending = false;
 // under it too. Leaf lock: nothing else is taken while it is held.
 constinit sync::SpinLock g_inject_lock{};
 
+// KeyboardLookAhead: events it took off the two rings for Ps2KeyboardReadEvent
+// to return, oldest first. The last place is kept for a Ctrl+Alt+Del, which is
+// always the last one in (the look ends there). Reader task only.
+constexpr u32 kAheadSize = 128;
+constinit KeyEvent g_ahead[kAheadSize] = {};
+constinit u32 g_ahead_first = 0;
+constinit u32 g_ahead_count = 0;
+
 bool InjectRingEmpty()
 {
     return g_inject_head == g_inject_tail;
@@ -948,16 +956,24 @@ u16 TranslateFKey(u8 code)
     return kKeyNone;
 }
 
-} // namespace
-
-KeyEvent Ps2KeyboardReadEvent()
+// The next scan code, or 0 when none waits.
+u8 TryReadScanCode()
 {
-    if (g_unread_pending)
+    arch::Cli();
+    u8 byte = 0;
+    if (g_ring_head != g_ring_tail)
     {
-        // As it was read before, so not through the key filter again.
-        g_unread_pending = false;
-        return g_unread_event;
+        byte = g_ring[g_ring_tail & kRingMask];
+        ++g_ring_tail;
     }
+    arch::Sti();
+    return byte;
+}
+
+// The next event of the two rings. Waits for one, unless `empty` is given:
+// then it is set when nothing (or only the first half of a key) waits.
+KeyEvent ReadKeyRings(bool* empty)
+{
     for (;;)
     {
         // Injected events (USB / Bluetooth HID, virtio-input, remote
@@ -980,9 +996,14 @@ KeyEvent Ps2KeyboardReadEvent()
         }
         g_inject_served_last = false;
 
-        const u8 sc = Ps2KeyboardRead();
+        const u8 sc = empty != nullptr ? TryReadScanCode() : Ps2KeyboardRead();
         if (sc == 0)
         {
+            if (empty != nullptr)
+            {
+                *empty = true;
+                return KeyEvent{};
+            }
             // Woke up because an injected event landed after we
             // released the lock above. Loop back to drain it.
             continue;
@@ -1150,6 +1171,52 @@ KeyEvent Ps2KeyboardReadEvent()
         // every edge.
         continue;
     }
+}
+
+} // namespace
+
+KeyEvent Ps2KeyboardReadEvent()
+{
+    // Neither goes through the key filter again: both were read before.
+    if (g_unread_pending)
+    {
+        g_unread_pending = false;
+        return g_unread_event;
+    }
+    if (g_ahead_count != 0)
+    {
+        const KeyEvent ev = g_ahead[g_ahead_first];
+        g_ahead_first = (g_ahead_first + 1) % kAheadSize;
+        --g_ahead_count;
+        return ev;
+    }
+    return ReadKeyRings(nullptr);
+}
+
+bool KeyboardLookAhead(bool (*wanted)(const KeyEvent&))
+{
+    if (g_ahead_count != 0 && g_ahead[(g_ahead_first + g_ahead_count - 1) % kAheadSize].code == kKeySecureAttention)
+        return true;
+    // Two full rings at most, so a client that keeps sending keys cannot hold
+    // the caller here.
+    for (u64 i = 0; i < kRingSize + kInjectRingSize; ++i)
+    {
+        bool empty = false;
+        const KeyEvent ev = ReadKeyRings(&empty);
+        if (empty)
+            return false;
+        const bool secure_attention = ev.code == kKeySecureAttention;
+        if (!secure_attention && wanted(ev))
+            return true;
+        if (g_ahead_count < kAheadSize - (secure_attention ? 0u : 1u))
+        {
+            g_ahead[(g_ahead_first + g_ahead_count) % kAheadSize] = ev;
+            ++g_ahead_count;
+        }
+        if (secure_attention)
+            return true;
+    }
+    return false;
 }
 
 Ps2Stats Ps2KeyboardStats()

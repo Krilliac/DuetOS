@@ -202,6 +202,13 @@ bool SubstringPresent(const char* hay, u32, const char* needle)
 }
 constexpr u32 kFindFatMaxDepth = 6;
 constexpr u32 kFindPathMax = 256;
+bool g_stop = false;
+bool ShellStopRequested()
+{
+    if (g_stop)
+        ShellSetExit(130);
+    return g_stop;
+}
 #include "frc_list_fat32_dir.inc"
 #include "frc_vfs_ls_dir.inc"
 #include "frc_find_fat32_dir.inc"
@@ -313,6 +320,15 @@ void ListInShell()
     core::shell::internal::FindFat32Mount(nullptr, 5, "/disk/0", "X");
     EXPECT_STREQ(g_console.c_str(), "FIND: FAT32 NOT MOUNTED: /disk/0\n");
     EXPECT_EQ(g_exit, 1);
+
+    // Ctrl+C: no directory is read any more and no other mount is searched.
+    g_exit = 0;
+    g_console.clear();
+    core::shell::internal::g_stop = true;
+    EXPECT_FALSE(core::shell::internal::FindFat32Mount(&fs::fat32::g_volume, 5, "/disk/0", "X"));
+    EXPECT_STREQ(g_console.c_str(), "");
+    EXPECT_EQ(g_exit, 130);
+    core::shell::internal::g_stop = false;
 }
 } // namespace
 
