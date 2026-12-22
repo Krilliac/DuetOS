@@ -26,6 +26,7 @@
 #include "fs/fat32.h"
 #include "fs/fat32_geometry.h"
 #include "fs/fat32_internal.h"
+#include "fs/quota_hooks.h"
 #include "host_test_helper.h"
 #include "log/klog.h"
 #include "mm/kheap.h"
@@ -961,6 +962,75 @@ void TestConcurrentVolumeGuardVsForgetShutdownStress()
     EXPECT_EQ(rip, 0u);
 }
 
+// LG-13: the backend mutators report creates and deletes to the quota hooks.
+struct QuotaTally
+{
+    long long files = 0;
+    long long freed_bytes = 0;
+    bool refuse = false;
+};
+QuotaTally g_tally;
+
+bool TallyActive(const duetos::fs::quota::QuotaHookTarget&)
+{
+    return true;
+}
+bool TallyCharge(const duetos::fs::quota::QuotaHookTarget&, duetos::u32 inodes, duetos::u64, duetos::u64, duetos::u32*)
+{
+    if (g_tally.refuse)
+        return false;
+    g_tally.files += inodes;
+    return true;
+}
+void TallyRelease(const duetos::fs::quota::QuotaHookTarget&, duetos::u32, duetos::u32 inodes, duetos::u64 old_bytes,
+                  duetos::u64 new_bytes)
+{
+    g_tally.files -= inodes;
+    g_tally.freed_bytes += static_cast<long long>(old_bytes - new_bytes);
+}
+constexpr duetos::fs::quota::QuotaHookTable kTallyTable = {&TallyActive, &TallyCharge, &TallyRelease};
+
+void TestQuotaHooks()
+{
+    u32 idx0 = 0u;
+    u32 idx1 = 0u;
+    const Volume* v0 = nullptr;
+    const Volume* v1 = nullptr;
+    MountTwoVolumes(&idx0, &idx1, &v0, &v1);
+    g_tally = QuotaTally{};
+    duetos::fs::quota::g_quota_hooks = &kTallyTable;
+    const char body[100] = {};
+
+    EXPECT_EQ(Fat32CreateAtPath(v0, "A.TXT", body, 100u), 100);
+    EXPECT_EQ(Fat32CreateAtPath(v0, "B.TXT", body, 40u), 40);
+    EXPECT_TRUE(Fat32MkdirAtPath(v0, "D"));
+    EXPECT_EQ(g_tally.files, 3);
+    // A create that fails (name taken) charges nothing.
+    EXPECT_TRUE(Fat32CreateAtPath(v0, "A.TXT", body, 1u) < 0);
+    EXPECT_EQ(g_tally.files, 3);
+    // A move keeps the file; a move over another file frees that one.
+    EXPECT_TRUE(Fat32RenameAtPath(v0, "B.TXT", "C.TXT"));
+    EXPECT_EQ(g_tally.files, 3);
+    EXPECT_EQ(g_tally.freed_bytes, 0);
+    EXPECT_TRUE(Fat32RenameAtPathOverwrite(v0, "C.TXT", "A.TXT"));
+    EXPECT_EQ(g_tally.files, 2);
+    EXPECT_EQ(g_tally.freed_bytes, 100);
+    EXPECT_TRUE(Fat32DeleteAtPath(v0, "A.TXT"));
+    EXPECT_TRUE(Fat32RmdirAtPath(v0, "D"));
+    EXPECT_EQ(g_tally.files, 0);
+    EXPECT_EQ(g_tally.freed_bytes, 140);
+    // Over quota: nothing is created.
+    g_tally.refuse = true;
+    EXPECT_TRUE(Fat32CreateAtPath(v0, "E.TXT", body, 1u) < 0);
+    EXPECT_FALSE(Fat32MkdirAtPath(v0, "F"));
+    DirEntry entry{};
+    EXPECT_FALSE(Fat32LookupPath(v0, "E.TXT", &entry));
+    EXPECT_FALSE(Fat32LookupPath(v0, "F", &entry));
+
+    duetos::fs::quota::g_quota_hooks = nullptr;
+    (void)Fat32Shutdown();
+}
+
 } // namespace
 
 int main()
@@ -971,5 +1041,6 @@ int main()
     TestUnmountAndShutdown();
     TestForgetAndShutdownDrainActiveVolumeGuard();
     TestConcurrentVolumeGuardVsForgetShutdownStress();
+    TestQuotaHooks();
     return ::duetos_host_test::finish_main("fat32_concurrency_wave14");
 }

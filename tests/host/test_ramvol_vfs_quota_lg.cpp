@@ -1910,6 +1910,60 @@ void TestDualS22ExfatReadPathPinned()
     EXPECT_EQ(fs::exfat::g_exfat_unpinned_calls, 0u);
 }
 
+// LG-13: the backend mutators report creates and deletes to the quota hooks.
+struct QuotaTally
+{
+    long long files = 0;
+    long long freed_bytes = 0;
+    bool refuse = false;
+};
+QuotaTally g_tally;
+
+bool TallyActive(const duetos::fs::quota::QuotaHookTarget&)
+{
+    return true;
+}
+bool TallyCharge(const duetos::fs::quota::QuotaHookTarget&, duetos::u32 inodes, duetos::u64, duetos::u64, duetos::u32*)
+{
+    if (g_tally.refuse)
+        return false;
+    g_tally.files += inodes;
+    return true;
+}
+void TallyRelease(const duetos::fs::quota::QuotaHookTarget&, duetos::u32, duetos::u32 inodes, duetos::u64 old_bytes,
+                  duetos::u64 new_bytes)
+{
+    g_tally.files -= inodes;
+    g_tally.freed_bytes += static_cast<long long>(old_bytes - new_bytes);
+}
+constexpr duetos::fs::quota::QuotaHookTable kTallyTable = {&TallyActive, &TallyCharge, &TallyRelease};
+
+void TestRamVolQuotaHooks()
+{
+    g_tally = QuotaTally{};
+    fs::quota::g_quota_hooks = &kTallyTable;
+    const char data[100] = {};
+
+    EXPECT_TRUE(fs::RamVolMkdir("/tmp/qh"));
+    EXPECT_EQ(fs::RamVolWrite("/tmp/qh/a", 0, data, 100u), 100);
+    EXPECT_EQ(fs::RamVolWrite("/tmp/qh/b", 0, data, 40u), 40);
+    EXPECT_EQ(g_tally.files, 3);
+    // A rename over a file frees the replaced one.
+    EXPECT_TRUE(fs::RamVolRename("/tmp/qh/b", "/tmp/qh/a"));
+    EXPECT_EQ(g_tally.files, 2);
+    EXPECT_EQ(g_tally.freed_bytes, 100);
+    EXPECT_TRUE(fs::RamVolUnlink("/tmp/qh/a"));
+    EXPECT_TRUE(fs::RamVolRmdir("/tmp/qh"));
+    EXPECT_EQ(g_tally.files, 0);
+    EXPECT_EQ(g_tally.freed_bytes, 140);
+    g_tally.refuse = true;
+    EXPECT_FALSE(fs::RamVolMkdir("/tmp/qh2"));
+    EXPECT_FALSE(fs::RamVolCreate("/tmp/c", nullptr));
+    EXPECT_FALSE(fs::RamVolStat("/tmp/c", nullptr, nullptr, nullptr));
+
+    fs::quota::g_quota_hooks = nullptr;
+}
+
 } // namespace
 
 int main()
@@ -1928,5 +1982,6 @@ int main()
     TestFc2Fat32PendingCreateQuota();
     TestConcurrentRamVolNodeAndQuotaStress();
     TestDualS22ExfatReadPathPinned();
+    TestRamVolQuotaHooks();
     return duetos_host_test::finish_main("ramvol_vfs_quota_lg");
 }
