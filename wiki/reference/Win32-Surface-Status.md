@@ -205,9 +205,8 @@ calls have backing.
 
 **MISSING:** `RtlGetCurrentDirectory_U`.
 
-**GAP:** `NtCreateEvent`, `NtCreateMutant`, `NtOpenEvent` and
-`NtOpenMutant` drop `ObjectAttributes` on create, so a name is never
-registered and a later open by that name fails. `NtSetEvent`,
+**GAP:** `NtCreateEvent` and `NtCreateMutant` drop `ObjectAttributes`,
+so `NtOpenEvent` / `NtOpenMutant` of that name fail. `NtSetEvent`,
 `NtResetEvent` and `NtReleaseMutant` always report a previous state
 of 0. The x64 `NtAllocateVirtualMemory` does not write the
 page-rounded size back, and x64 free and protect write back neither
@@ -1527,7 +1526,9 @@ Additional names in the msvcrt export script (including compatibility entry poin
   (delegate to kernel32 file APIs)
 - Time: `clock`
 - Errno: `_errno`
-- Math wrappers (forwards to ucrtbase math)
+- Math: `abs`, `labs`, `llabs`, `sqrt`, `sqrtf`, `pow`, `powf`,
+  `ceil`; `tan`, `asin`, `acos`, `atan`, `sinh`, `cosh`, `tanh`,
+  `log10`, `_hypot` and `_nextafter` are PE forwarders to ucrtbase
 - `_lock` / `_unlock` — a real lock
 - `std::exception` constructors and `what()`
 
@@ -2046,7 +2047,7 @@ nothing). `SymLoadModuleEx` and the WinDbg client API are MISSING.
 > / dialogs / clipboard real-but-narrow; common controls
 > (comctl32) are mostly stubs.
 
-**Real (PE64 only):**
+**Real (PE64; see the PE32 exceptions):**
 
 On PE32 these names are MISSING, and a 32-bit program that imports one
 exits with `0xDEAD0042` when it calls it: `AdjustWindowRect*`,
@@ -2836,16 +2837,19 @@ canned values for username / domain / station). The rest STUB.
 
 ### psapi.dll
 
-> **Status:** process / module enumeration is STUB. Performance
+> **Status:** process / module enumeration and name queries in
+> psapi.dll are STUB. Performance
 > information is backed by scheduler + frame-allocator counters.
 > Working-set mutation/delta queries are success-no-op facades.
 
 `EnumProcesses`, `EnumProcessModules`, `GetModuleBaseNameW`,
 `GetModuleFileNameExW`, `GetProcessImageFileNameW`,
-`GetProcessMemoryInfo` — STUB: `EnumProcesses` returns one placeholder
-PID (1); module and name queries describe only the caller's EXE; memory
-counters are not real.
-`QueryFullProcessImageNameW` — REAL.
+`GetProcessMemoryInfo`, `QueryFullProcessImageNameA/W` — STUB:
+`EnumProcesses` returns one placeholder PID (1). For any process, the
+name queries return the fixed base name `ring3` and the fixed path
+`C:\bin\ring3.exe` (`X:\bin\ring3.exe` from the A forms). Memory
+counters are not real. Only the kernel32 `K32*` name queries and
+`kernel32!QueryFullProcessImageNameW` return the real image path.
 `GetPerformanceInfo` — GAP (frame totals/free/peak plus process
 + thread counts are kernel-backed; cache, kernel-pool subtotal, and
 global handle totals remain zero until those ledgers exist).
@@ -2898,7 +2902,9 @@ exports per-process residency telemetry).
 `OVERLAPPED` structure (a receive with no data is queued and returns
 `WSA_IO_PENDING`; a send runs at once). `WSARecvFrom` completes the
 `OVERLAPPED` only after its receive has finished. GAP: completion
-routines are ignored.
+routines are ignored; a non-blocking socket with no data gets
+`WSAEWOULDBLOCK` and nothing is queued; a queued receive fills only
+the first buffer.
 
 **STUB:**
 - `WSAIoctl` — STUB: always returns `SOCKET_ERROR` and sets no error
@@ -4131,7 +4137,8 @@ implementations:
   `GetVersionExA` (XP/NT), `Tls{Alloc,Free,GetValue,SetValue}`,
   `GetACP`/`GetOEMCP`/`GetCPInfo`/`IsValidCodePage`,
   `HeapCreate`/`HeapDestroy` (a growable user-mode heap, with the
-  process heap as fallback), `GetEnvironmentVariableA`,
+  process heap as fallback; a heap with a maximum size is a fixed
+  arena of at most 1 MiB), `GetEnvironmentVariableA`,
   `GetModuleFileNameA`, `VirtualQuery` (reports the real mappings),
   `FlushInstructionCache`.
   Same slice fixed `GetModuleHandleA`, which had been wired to
@@ -4215,8 +4222,8 @@ implementations:
   `BitBlt`, `StretchBlt`, and `CreateFont*` (wired onto kernel GDI
   syscalls `106..123`, `214`, `215`, `225` and `SYS_VIRTUAL_*`, with
   `user32_32`'s `DestroyIcon` freeing kernel `kGdiTagBitmap` handles
-  via `SYS_GDI_DELETE_OBJECT`). Custom cursor destruction remains a
-  STUB.
+  via `SYS_GDI_DELETE_OBJECT`). `DestroyCursor` also unregisters
+  custom cursors owned by the process.
 
   Three i386-specific traps this port had to get right, each a
   silent-corruption bug if missed:
