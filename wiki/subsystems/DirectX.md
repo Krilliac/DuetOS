@@ -286,6 +286,8 @@ D3D11 Vulkan back-end limits (v0):
 - **Shaders, textures and depth are software only** — a D3D11 draw
   that needs them flushes the tape and runs on the software
   rasterizer.
+- **No scissor on the tape** — a draw recorded as a VkOp is not
+  clipped to the `RSSetScissorRects` rectangle.
 - **Pixel sync copy** — the kernel-painted image backing is copied
   into the user-heap back buffer at flush, because
   `SYS_GDI_BITBLT` (correctly) rejects kernel-half pointers. One
