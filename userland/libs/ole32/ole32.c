@@ -2885,7 +2885,16 @@ static HRESULT cfb_serialize_doc(CfbDoc* doc)
         ole_wr32(img + 76u + (size_t)i * 4u, (i < fat_sectors) ? (fat_start + i) : CFB_FREESECT);
 
     HRESULT hr = S_OK;
-    if (doc->lock_bytes)
+    if (doc->has_file_path)
+    {
+        /* lock_bytes is then our private copy of the committed file, which Revert reloads:
+         * it changes only once the file did. Growing it first means the copy cannot fail. */
+        if (doc->lock_bytes && !ole_membuf_ensure(doc->lock_bytes->mb, total_bytes))
+            hr = STG_E_INSUFFICIENTMEMORY;
+        if (hr == S_OK)
+            hr = ole_persist_file_atomic(doc->file_path, img, total_bytes);
+    }
+    if (hr == S_OK && doc->lock_bytes)
     {
         ULONG written = 0;
         hr = doc->lock_bytes->lpVtbl->SetSize(doc->lock_bytes, (uint64_t)total_bytes);
@@ -2893,10 +2902,6 @@ static HRESULT cfb_serialize_doc(CfbDoc* doc)
             hr = doc->lock_bytes->lpVtbl->WriteAt(doc->lock_bytes, 0u, img, (ULONG)total_bytes, &written);
         if (hr == S_OK)
             hr = doc->lock_bytes->lpVtbl->Flush(doc->lock_bytes);
-    }
-    if (hr == S_OK && doc->has_file_path)
-    {
-        hr = ole_persist_file_atomic(doc->file_path, img, total_bytes);
     }
 
     CoTaskMemFree(nodes);
