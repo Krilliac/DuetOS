@@ -816,11 +816,8 @@ void TestOnlyOpenEndedLatchWaitsAreIdle()
         bool idle;
     };
     const Case cases[] = {
-        {{never}, kForever, true},
-        {{never, never}, kForever, true},
-        {{never}, u64{5000000}, false},
-        {{Item(e)}, kForever, false},
-        {{never, Item(e)}, kForever, false},
+        {{never}, kForever, true},    {{never, never}, kForever, true},    {{never}, u64{5000000}, false},
+        {{Item(e)}, kForever, false}, {{never, Item(e)}, kForever, false},
     };
     for (const Case& c : cases)
     {
