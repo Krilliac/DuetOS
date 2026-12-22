@@ -12061,3 +12061,18 @@ target_compile_definitions(test_pe32_cxx_frame PRIVATE DUETOS_HOST_TEST=1)
 
 # fx-dll-base: the shared DLL base picker (kernel/loader/dll_base_picker.h).
 add_host_test(dll_base_picker)
+
+# s-js-depth: the JS engine on a real 128 KiB kernel stack slot. The thread
+# stack is the thing measured, so AddressSanitizer, which moves locals off it
+# and pads the rest, stays out of these sources; -O2 is how the debug
+# kernel builds the engine (kernel/CMakeLists.txt), and release frames are smaller.
+if(UNIX)
+    add_host_test(web_js_native_stack)
+    target_include_directories(test_web_js_native_stack BEFORE PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/kstack_shim")
+    target_sources(test_web_js_native_stack PRIVATE ${DUETOS_HOST_WEB_JS_SOURCES})
+    target_compile_options(
+        test_web_js_native_stack
+        PRIVATE -O2 -fno-sanitize=address,thread -Wno-conversion -Wno-sign-conversion
+    )
+    target_link_libraries(test_web_js_native_stack PRIVATE Threads::Threads)
+endif()
