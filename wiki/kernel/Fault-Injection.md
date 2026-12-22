@@ -106,8 +106,9 @@ syscall(SYS_DIAG_FAULT_INJECT /* = 204 */, fc);
 
 `FaultInjectSelfTest()` is registered as the `fault-inject-selftest` initcall in [`kernel/core/boot_bringup.cpp`](../../kernel/core/boot_bringup.cpp), in `Phase::Sched` (alongside `SlabSelfTest()`) — the harness needs the slab subsystem online.
 
-run from a self-test context. No CI gate requires the PASS line today;
-check it by hand:
+Only the recoverable `OomSlab` class is exercised at boot; the other three
+halt the box and cannot run from a self-test context. No CI gate requires
+the PASS line today; check it by hand:
 
 ```bash
 grep -nE "\[fault-inject-selftest\] PASS" /tmp/duetos-*.log
