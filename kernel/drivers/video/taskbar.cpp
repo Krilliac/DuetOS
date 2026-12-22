@@ -945,15 +945,16 @@ void DrawAeroHoverPreviewCard(WindowHandle h, const AeroHoverPreviewLayout& lay,
     ChromeTextDraw(ChromeTextRole::Caption, lay.frame.x + 34u, lay.frame.y + 39u, meta, text_muted, frame_bot);
 }
 
-// The taskbar's tactility shadow. (x, y, w, h) is the bar as it is painted;
-// `corner_radius` is 0 for a bar that spans the screen.
-void DrawTaskbarShadow(u32 x, u32 y, u32 w, [[maybe_unused]] u32 h, [[maybe_unused]] u32 corner_radius, u8 opacity)
+// The taskbar's tactility shadow. (x, y, w, h) is the bar as it is painted
+// and `corner_radius` its corners (0 for a bar that spans the screen): the
+// shadow painter fills only what lies outside the rect it is given, so a
+// strip beside the bar would leave that strip as a band of clean wallpaper.
+// The floating dock casts a wider bloom than a bar that sits on the screen
+// edge, where only the rows above it show.
+void DrawTaskbarShadow(u32 x, u32 y, u32 w, u32 h, u32 corner_radius, u8 opacity)
 {
-    if (opacity == 0u || y < 6u)
-    {
-        return;
-    }
-    RenderSoftShadow(static_cast<i32>(x), static_cast<i32>(y) - 6, w, 6u, 8u, opacity, 0x00000000u);
+    const u32 bloom = (corner_radius > 0u) ? 14u : 8u;
+    RenderSoftShadowRounded(static_cast<i32>(x), static_cast<i32>(y), w, h, bloom, opacity, 0x00000000u, corner_radius);
 }
 
 void DrawAeroTaskbar()
@@ -970,7 +971,7 @@ void DrawAeroTaskbar()
     g_bar_w = bar_w;
     g_bar_radius = 0u;
 
-    // Subtle upward depth lift shadow.
+    // Subtle depth lift shadow, cast by the bar itself.
     if (ThemeTactilityEffective())
     {
         DrawTaskbarShadow(bar_x, g_y, bar_w, bar_h, 0u, light ? u8{44u} : u8{84u});
@@ -1486,18 +1487,19 @@ void TaskbarRedraw()
     const u32 bar_pad = kEdgePad + bar_radius;
     const u32 bar_content_right = (bar_w > 2 * bar_pad) ? bar_right - bar_pad : bar_right;
 
-    // Tactility lift: a faint 6-px shadow bleeds upward from the
-    // strip's top edge so the taskbar reads as a piece of chrome
-    // floating above the desktop instead of a coloured stripe
-    // pasted onto the bottom edge. Half the active shadow intensity
-    // — the strip already commands attention via its accent border,
-    // we just want depth, not weight. No-op for tactility=off
-    // themes / runtime override + when the strip is already at the
-    // top edge (g_y < 6).
+    // Tactility lift: a soft shadow around the strip so the taskbar
+    // reads as a piece of chrome floating above the desktop instead
+    // of a coloured stripe pasted onto the bottom edge. The full-width
+    // strip takes half the active shadow intensity: it already
+    // commands attention via its accent border, we just want depth,
+    // not weight. The island floats free of the screen edge and
+    // takes two thirds.
+    // No-op for tactility=off themes / runtime override.
     if (ThemeTactilityEffective())
     {
-        const u8 base = ThemeIntensityEffective(ThemeCurrent().shadow_intensity_active);
-        DrawTaskbarShadow(bar_x, g_y, bar_w, g_h, bar_radius, static_cast<u8>(base / 2U));
+        const u32 base = ThemeIntensityEffective(ThemeCurrent().shadow_intensity_active);
+        const u32 opacity = (bar_radius > 0) ? (base * 2U) / 3U : base / 2U;
+        DrawTaskbarShadow(bar_x, g_y, bar_w, g_h, bar_radius, static_cast<u8>(opacity));
     }
 
     // Background strip with a subtle vertical gradient: a slightly
