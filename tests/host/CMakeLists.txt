@@ -11844,3 +11844,5 @@ host_kernel_function(duetfs_foreign_format shell/shell_storage.cpp "void CmdMkfs
 # h-build-speed: every build does its work once.
 add_test(NAME kernel_compile_once_contract
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-kernel-compile-once-contract.py")
+add_test(NAME smoke_build_steps_contract
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-smoke-build-steps-contract.py")
