@@ -3,7 +3,7 @@
  * validate the 32-bit Win32 thunks page. SetWindowsHookExA is in
  * user32 but NOT in our v0 user32_32 stubs; the PE32 IAT walker
  * therefore points the slot at kWin32Thunks32UnresolvedVa
- * (= 0x60100000), the i386 stub does SYS_EXIT(0xDEAD0042), and
+ * (= 0x60100000), the i386 stub ends the process with 0xDEAD0042, and
  * the process destroys cleanly with that exit code in the
  * [proc] destroy log line.
  *
@@ -41,8 +41,8 @@ void __cdecl mainCRTStartup(void)
     say("[pe32-miss] starting — about to call unresolved import\r\n");
 
     /* This call lands in the 32-bit unresolved-import stub at
-     * kWin32Thunks32Va (0x60100000). The stub does
-     * SYS_EXIT(0xDEAD0042). We never return here. */
+     * kWin32Thunks32Va (0x60100000). The stub
+     * ends the process with 0xDEAD0042. We never return here. */
     (void)SetWindowsHookExA(0, (void*)0, (HANDLE)0, 0);
 
     /* Unreachable on a working setup. If the kernel didn't wire

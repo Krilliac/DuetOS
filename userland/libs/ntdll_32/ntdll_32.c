@@ -631,11 +631,14 @@ __declspec(dllexport) NTSTATUS __stdcall ZwClose(HANDLE h)
     return NtClose(h);
 }
 
+/* Does not return for the caller's own process. For another one the kernel
+ * returns the number of threads it signalled, or an NTSTATUS error.
+ * GAP: NULL (every thread but the caller) is STATUS_INVALID_HANDLE - revisit
+ * for a program that does not end itself right after that call. */
 __declspec(dllexport) NTSTATUS __stdcall NtTerminateProcess(HANDLE hProcess, NTSTATUS ExitStatus)
 {
-    (void)hProcess;
-    duet_syscall1(0 /* SYS_EXIT */, (ULONG)ExitStatus);
-    return STATUS_SUCCESS;
+    const int rv = duet_syscall2(145 /* SYS_PROCESS_TERMINATE */, (ULONG)(unsigned long)hProcess, (ULONG)ExitStatus);
+    return ((ULONG)rv & 0xC0000000u) == 0xC0000000u ? (NTSTATUS)rv : STATUS_SUCCESS;
 }
 
 __declspec(dllexport) NTSTATUS __stdcall ZwTerminateProcess(HANDLE hProcess, NTSTATUS ExitStatus)

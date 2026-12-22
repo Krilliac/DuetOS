@@ -751,6 +751,16 @@ static unsigned m32_divmod(unsigned long long* value, unsigned base)
     return step % base;
 }
 
+/* A width or precision; a number too large to matter stops growing. */
+static int m32_fmt_number(const char** p)
+{
+    int v = 0;
+    for (; **p >= '0' && **p <= '9'; ++*p)
+        if (v < 100000000)
+            v = v * 10 + (**p - '0');
+    return v;
+}
+
 static int m32_vfmt(char* out, size_t cap, const char* fmt, va_list ap)
 {
     size_t pos = 0;
@@ -795,29 +805,28 @@ static int m32_vfmt(char* out, size_t cap, const char* fmt, va_list ap)
             if (width < 0)
             {
                 left = 1;
-                width = -width;
+                width = (int)(0u - (unsigned)width);
             }
             ++p;
         }
         else
-            while (*p >= '0' && *p <= '9')
-                width = width * 10 + (*p++ - '0');
-        int prec = -1;
+            width = m32_fmt_number(&p);
+        int prec = -1; /* negative, also from '*': none given */
         if (*p == '.')
         {
             ++p;
-            prec = 0;
             if (*p == '*')
             {
                 prec = va_arg(ap, int);
+                if (prec > 100000000)
+                    prec = 100000000; /* more digits than any field holds; the padding below stays in range */
                 ++p;
             }
             else
-                while (*p >= '0' && *p <= '9')
-                    prec = prec * 10 + (*p++ - '0');
+                prec = m32_fmt_number(&p);
         }
         /* Only ll, I64 and j name a 64-bit argument on i386. */
-        int is_64 = 0;
+        int is_64 = 0, is_l = 0, is_h = 0;
         for (;;)
         {
             if ((p[0] == 'l' && p[1] == 'l') || (p[0] == 'I' && p[1] == '6' && p[2] == '4'))
@@ -832,7 +841,13 @@ static int m32_vfmt(char* out, size_t cap, const char* fmt, va_list ap)
                 is_64 = 1;
                 ++p;
             }
-            else if (*p == 'l' || *p == 'h' || *p == 'z' || *p == 't' || *p == 'I' || *p == 'L')
+            else if (*p == 'l' || *p == 'w' || *p == 'h')
+            {
+                is_l |= *p != 'h';
+                is_h |= *p == 'h';
+                ++p;
+            }
+            else if (*p == 'z' || *p == 't' || *p == 'I' || *p == 'L')
                 ++p;
             else
                 break;
@@ -840,17 +855,22 @@ static int m32_vfmt(char* out, size_t cap, const char* fmt, va_list ap)
         char sp = *p;
         if (!sp)
             break;
-        if (sp == 's')
+        if (sp == 's' || sp == 'S')
         {
-            const char* s = va_arg(ap, const char*);
-            if (!s)
-                s = "(null)";
-            size_t len = strlen(s);
+            /* %ls, %ws and %S are UTF-16. The precision bounds the reads too:
+             * the field need not be NUL-terminated. */
+            const void* arg = va_arg(ap, const void*);
+            const int wide = arg && !is_h && (is_l || sp == 'S');
+            const wchar_t16* ws = (const wchar_t16*)arg;
+            const char* s = arg ? (const char*)arg : "(null)";
+            size_t len = 0;
+            while ((prec < 0 || len < (size_t)prec) && (wide ? ws[len] != 0 : s[len] != 0))
+                ++len;
             if (!left)
                 for (int k = (int)len; k < width; ++k)
                     EMIT32(' ');
             for (size_t k = 0; k < len; ++k)
-                EMIT32(s[k]);
+                EMIT32(!wide ? s[k] : ws[k] <= 0x7Fu ? (char)ws[k] : '?');
             if (left)
                 for (int k = (int)len; k < width; ++k)
                     EMIT32(' ');
@@ -877,13 +897,14 @@ static int m32_vfmt(char* out, size_t cap, const char* fmt, va_list ap)
                 uv = is_64 ? va_arg(ap, unsigned long long) : (unsigned long long)va_arg(ap, unsigned);
             char tmp[32];
             int n = 0;
-            if (uv == 0)
+            if (uv == 0 && prec != 0)
                 tmp[n++] = '0';
             else
                 while (uv != 0)
                     tmp[n++] = digs[m32_divmod(&uv, base)];
-            int total = n + (neg ? 1 : 0);
-            char pad = (zero && !left) ? '0' : ' ';
+            const int zeros = prec > n ? prec - n : 0; /* least number of digits */
+            int total = n + zeros + (neg ? 1 : 0);
+            char pad = (zero && !left && prec < 0) ? '0' : ' ';
             if (neg && pad == '0')
                 EMIT32('-');
             if (!left)
@@ -891,6 +912,8 @@ static int m32_vfmt(char* out, size_t cap, const char* fmt, va_list ap)
                     EMIT32(pad);
             if (neg && pad != '0')
                 EMIT32('-');
+            for (int k = 0; k < zeros; ++k)
+                EMIT32('0');
             for (int k = n - 1; k >= 0; --k)
                 EMIT32(tmp[k]);
             if (left)

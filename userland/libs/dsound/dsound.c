@@ -285,15 +285,24 @@ static HRESULT dsb_Play(DsBufferImpl* self, DWORD reserved, DWORD priority, DWOR
 {
     (void)reserved;
     (void)priority;
-    if (!self->holds_engine)
+    duet_ae_lock();
+    const UINT held = self->holds_engine;
+    duet_ae_unlock();
+    if (!held)
     {
         if (!duet_ae_acquire())
             return DSERR_NODRIVER; /* no thread to play it */
         duet_ae_lock();
-        self->holds_engine = 1u;
-        self->next = g_ds_voices;
-        g_ds_voices = self;
+        const UINT raced = self->holds_engine; /* another thread's Play got here first */
+        if (!raced)
+        {
+            self->holds_engine = 1u;
+            self->next = g_ds_voices;
+            g_ds_voices = self;
+        }
         duet_ae_unlock();
+        if (raced)
+            duet_ae_release();
     }
     duet_ae_lock();
     if (self->at_end)

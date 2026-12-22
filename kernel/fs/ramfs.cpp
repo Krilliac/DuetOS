@@ -31,6 +31,7 @@
 // -> int 0x80 SYS_EXIT.
 #include "generated_customdll_test.h"
 #include "generated_hello_winapi.h"
+#include "generated_pe32_exit_pe.h"
 #include "generated_syscall_stress.h"
 #include "generated_thread_stress.h"
 #include "generated_windowed_hello.h"
@@ -606,6 +607,15 @@ constinit RamfsNode k_trusted_bin_thread_stress = {
     .file_size = generated::kBinThreadStressBytes_len,
 };
 
+// 32-bit program that exits with a waveOut stream open; proc3_smoke's child.
+constinit RamfsNode k_trusted_bin_pe32_exit = {
+    .name = "pe32_exit.exe",
+    .type = RamfsNodeType::kFile,
+    .children = nullptr,
+    .file_bytes = generated::kBinPe32ExitBytes,
+    .file_size = generated::kBinPe32ExitBytes_len,
+};
+
 constinit RamfsNode k_trusted_bin_syscall_stress = {
     .name = "syscall_stress.exe",
     .type = RamfsNodeType::kFile,
@@ -728,6 +738,7 @@ constinit const RamfsNode* const k_trusted_bin_children[] = {
     &k_trusted_bin_hello_winapi,
     &k_trusted_bin_thread_stress,
     &k_trusted_bin_syscall_stress,
+    &k_trusted_bin_pe32_exit,
     &k_trusted_bin_customdll_test,
     &k_trusted_bin_windowed_hello,
     &k_trusted_bin_usershell,

@@ -2689,7 +2689,7 @@ bool BindImportSymbol(const PeHeaders& h, const char* dll_name, const char* fn_n
         // because the bytes in the PE32+ thunks page are
         // 64-bit instructions; decoding them in compat
         // mode would trap immediately. The 32-bit stub
-        // does SYS_EXIT(0xDEAD0042) so any call to an
+        // ends the process with 0xDEAD0042, so any call to an
         // unresolved import cleanly terminates the
         // process with a readable signature.
         stub_va = win32::kWin32Thunks32UnresolvedVa;
@@ -5484,7 +5484,7 @@ PeLoadResult PeLoadInternal(const u8* file, u64 file_len, const PeByteSource* st
     else if (h.is_pe32 && has_imports)
     {
         // PE32 IAT walk + 32-bit Win32 thunks page. Unresolved
-        // imports get pointed at the i386 "SYS_EXIT(0xDEAD0042)"
+        // imports get pointed at the i386 "exit(0xDEAD0042)"
         // stub at kWin32Thunks32Va, so calling an unresolved
         // import cleanly terminates the process instead of #PFing
         // at the 64-bit catch-all VA (which isn't mapped for PE32).

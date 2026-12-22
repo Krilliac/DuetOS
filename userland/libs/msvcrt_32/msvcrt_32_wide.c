@@ -368,11 +368,11 @@ __declspec(dllexport) int _vsnwprintf(wchar_t16* buf, size_t cap, const wchar_t1
         /* Length modifiers: l / h / ll / I64 all map onto the single
          * 32-bit integer slot the i386 ABI passes, except ll/I64 which
          * occupy two slots. */
-        int wide_arg = 1; /* the wide printf family defaults %s to wide */
+        int str_size = 0; /* 'l'/'w': %s and %S are wide, 'h': narrow, 0: by letter */
         int longlong = 0;
         for (;;)
         {
-            if (fmt[fi] == 'l')
+            if (fmt[fi] == 'l' || fmt[fi] == 'w')
             {
                 ++fi;
                 if (fmt[fi] == 'l')
@@ -380,12 +380,12 @@ __declspec(dllexport) int _vsnwprintf(wchar_t16* buf, size_t cap, const wchar_t1
                     longlong = 1;
                     ++fi;
                 }
-                wide_arg = 1;
+                str_size = 'l';
             }
             else if (fmt[fi] == 'h')
             {
                 ++fi;
-                wide_arg = 0;
+                str_size = 'h';
             }
             else if (fmt[fi] == 'I' && fmt[fi + 1] == '6' && fmt[fi + 2] == '4')
             {
@@ -420,7 +420,7 @@ __declspec(dllexport) int _vsnwprintf(wchar_t16* buf, size_t cap, const wchar_t1
         {
             /* The wide printf family defaults %s to wide and %S to
              * narrow; an explicit h/l modifier overrides. */
-            const int is_wide = (spec == 'S') ? !wide_arg : wide_arg;
+            const int is_wide = str_size ? str_size == 'l' : spec == 's';
             if (is_wide)
             {
                 wsrc = __builtin_va_arg(ap, const wchar_t16*);
@@ -431,7 +431,7 @@ __declspec(dllexport) int _vsnwprintf(wchar_t16* buf, size_t cap, const wchar_t1
                 else
                 {
                     flen = 0;
-                    while (wsrc[flen] != 0 && (prec < 0 || flen < (size_t)prec))
+                    while ((prec < 0 || flen < (size_t)prec) && wsrc[flen] != 0)
                         ++flen;
                 }
             }
@@ -444,7 +444,7 @@ __declspec(dllexport) int _vsnwprintf(wchar_t16* buf, size_t cap, const wchar_t1
             if (asrc != (const char*)0)
             {
                 flen = 0;
-                while (asrc[flen] != 0 && (prec < 0 || flen < (size_t)prec))
+                while ((prec < 0 || flen < (size_t)prec) && asrc[flen] != 0)
                     ++flen;
             }
             break;

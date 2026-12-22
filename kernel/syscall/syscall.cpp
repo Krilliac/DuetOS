@@ -794,25 +794,6 @@ void SyscallDispatch(arch::TrapFrame* frame)
     {
         const u64 code = frame->rdi;
         LogWithValue(LogLevel::Info, "sys", "exit rc", code);
-        // WoW-climb diagnostic: 0xDEAD0042 is the sentinel the shared 32-bit
-        // unresolved-import stub (win32::kWin32Thunks32UnresolvedVa) passes to
-        // SYS_EXIT when a PE32 calls an import no _32 companion DLL exports.
-        // The stub is bare asm that does not push a frame, so the offending
-        // `call [iat_slot]`'s return address is still on top of the caller's
-        // 32-bit user stack ([esp] == frame->rsp). Logging it lets a climber
-        // map RVA = ret - image_base back to the import call site and name the
-        // missing function. Gated on the sentinel so normal boots stay quiet;
-        // a genuine ExitProcess(0xDEAD0042) collision is vanishingly unlikely
-        // and at worst logs one spurious WARN.
-        if (code == 0xDEAD0042ULL)
-        {
-            u32 ret32 = 0;
-            const void* user_sp = reinterpret_cast<const void*>(frame->rsp & 0xFFFFFFFFULL);
-            if (mm::CopyFromUser(&ret32, user_sp, sizeof(ret32)))
-            {
-                LogWithValue(LogLevel::Warn, "win32-32miss", "ret", ret32);
-            }
-        }
         // The scheduler binds this exact DWORD to the first cancellation
         // reason in one atomic ticket. SchedExit publishes that winner to the
         // Win32 thread row; the last Task also supplies the Process fallback
@@ -1673,7 +1654,8 @@ void SyscallDispatch(arch::TrapFrame* frame)
         const u64 handle = frame->rdi;
         const u32 exit_code = static_cast<u32>(frame->rsi);
         constexpr u64 kCurrentProcess = static_cast<u64>(-1);
-        if (handle == kCurrentProcess)
+        // PE32 code passes the pseudo-handle zero-extended.
+        if (handle == kCurrentProcess || (caller->user_is_pe32 && handle == 0xFFFFFFFFULL))
         {
             // Self-terminate. Whole-process semantics: kill every
             // sibling task in this Process before the calling
@@ -1687,6 +1669,25 @@ void SyscallDispatch(arch::TrapFrame* frame)
             // Same "exit rc" line as SYS_EXIT: ExitProcess and the CRT exit
             // calls arrive here, and boot smokes assert on it.
             LogWithValue(LogLevel::Info, "sys", "exit rc", exit_code);
+            // WoW-climb diagnostic: 0xDEAD0042 is the sentinel the shared 32-bit
+            // unresolved-import stub (win32::kWin32Thunks32UnresolvedVa) passes here
+            // when a PE32 calls an import no _32 companion DLL exports.
+            // The stub is bare asm that does not push a frame, so the offending
+            // `call [iat_slot]`'s return address is still on top of the caller's
+            // 32-bit user stack ([esp] == frame->rsp). Logging it lets a climber
+            // map RVA = ret - image_base back to the import call site and name the
+            // missing function. Gated on the sentinel so normal boots stay quiet;
+            // a genuine ExitProcess(0xDEAD0042) collision is vanishingly unlikely
+            // and at worst logs one spurious WARN.
+            if (exit_code == 0xDEAD0042u)
+            {
+                u32 ret32 = 0;
+                const void* user_sp = reinterpret_cast<const void*>(frame->rsp & 0xFFFFFFFFULL);
+                if (mm::CopyFromUser(&ret32, user_sp, sizeof(ret32)))
+                {
+                    LogWithValue(LogLevel::Warn, "win32-32miss", "ret", ret32);
+                }
+            }
             sched::SchedRequestCurrentExit(sched::KillReason::ExplicitExit, exit_code);
             (void)sched::SchedKillByProcess(caller, exit_code);
             frame->rax = kStatusSuccess;

@@ -867,17 +867,27 @@ static HRESULT ac_Start(AudioClientImpl* self)
         return AUDCLNT_E_NOT_INITIALIZED;
     if ((self->stream_flags & AUDCLNT_STREAMFLAGS_EVENTCALLBACK) != 0u && self->event == NULL)
         return AUDCLNT_E_EVENTHANDLE_NOT_SET;
-    if (self->started)
+    duet_ae_lock();
+    const int started = self->started;
+    const int held = self->holds_engine;
+    duet_ae_unlock();
+    if (started)
         return AUDCLNT_E_NOT_STOPPED;
-    if (!self->holds_engine)
+    if (!held)
     {
         if (!duet_ae_acquire())
             return AUDCLNT_E_SERVICE_NOT_RUNNING; /* no thread to play it */
-        self->holds_engine = 1;
         duet_ae_lock();
-        self->next = g_ac_started;
-        g_ac_started = self;
+        const int raced = self->holds_engine; /* another thread's Start got here first */
+        if (!raced)
+        {
+            self->holds_engine = 1;
+            self->next = g_ac_started;
+            g_ac_started = self;
+        }
         duet_ae_unlock();
+        if (raced)
+            duet_ae_release();
     }
     if (self->data_flow == 1u)
     {
@@ -887,6 +897,11 @@ static HRESULT ac_Start(AudioClientImpl* self)
         (void)mmdev_audio_read(frame, sizeof(frame));
     }
     duet_ae_lock();
+    if (self->started)
+    {
+        duet_ae_unlock();
+        return AUDCLNT_E_NOT_STOPPED;
+    }
     self->started = 1;
     self->signal_ms = duet_ae_sys_now_ms();
     duet_ae_unlock();

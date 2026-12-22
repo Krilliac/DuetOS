@@ -871,38 +871,28 @@ void Win32ThunksPopulate(u8* dst)
 // handler at offset 0. Encoded byte-by-byte so the layout is
 // unambiguous and matches the header's documented offsets.
 //
-// The stub is intentionally compact (13 bytes) so the page is
-// almost entirely zero; future stubs grow into the rest of the
-// page if/when we need different unresolved-import behaviours
-// (per-import-name logging, runtime DLL load attempt, etc.).
+// The stub is intentionally compact so the page is almost entirely zero;
+// future stubs grow into the rest of the page if/when we need different
+// unresolved-import behaviours (per-import-name logging, runtime DLL load
+// attempt, etc.). The layout is in thunks.h.
 //
-//   00: B8 42 00 AD DE   mov eax, 0xDEAD0042  ; syscall number? no — SYS_EXIT is 0,
-//                                                we put the sentinel in eax/ebx so
-//                                                a triple fault dump retains "DEAD0042"
-//   05: B8 00 00 00 00   mov eax, 0           ; SYS_EXIT
-//   0A: BB 42 00 AD DE   mov ebx, 0xDEAD0042  ; exit code = sentinel
-//   0F: CD 80            int 0x80             ; SYS_EXIT
-//   11: F4               hlt                  ; unreachable
-//
-// Note the first mov eax is overwritten on the second line; both
-// land for cleanliness (the immediate value is visible in a hex dump
-// of the page, which makes "is this stub really mapped" debuggable
-// from a panic-rip readback even before the int 0x80 fires).
+// Not SYS_EXIT: that ends only the calling thread, and a thread the program
+// or one of its DLLs started would keep the process.
 constexpr u8 kThunks32Bytes[] = {
-    /* mov eax, 0xDEAD0042 (overwritten — diagnostic-only) */
+    /* mov eax, 145 (SYS_PROCESS_TERMINATE) */
     0xB8,
-    0x42,
-    0x00,
-    0xAD,
-    0xDE,
-    /* mov eax, 0 (SYS_EXIT) */
-    0xB8,
+    0x91,
     0x00,
     0x00,
     0x00,
-    0x00,
-    /* mov ebx, 0xDEAD0042 (exit code sentinel) */
+    /* mov ebx, -1 (the current process) */
     0xBB,
+    0xFF,
+    0xFF,
+    0xFF,
+    0xFF,
+    /* mov ecx, 0xDEAD0042 (exit code sentinel) */
+    0xB9,
     0x42,
     0x00,
     0xAD,

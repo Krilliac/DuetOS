@@ -17,6 +17,7 @@
 #define DUETOS_TESTS_DUET_AUDIO_FAKE_DEVICE_H
 
 #include <pthread.h>
+#include <sched.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -58,6 +59,7 @@ struct Fad
     int stuck;                   /* the DMA position stands still */
     int refuse_writes;           /* an output that takes nothing: HDMI without an open stream */
     int refuse_threads;          /* SYS_THREAD_CREATE fails */
+    int test_threads;            /* the test runs threads of its own: only sched_yield, no lock step */
     short* rec;                  /* every accepted frame, in order */
     unsigned rec_frames;         /* accepted since the last fad_forget */
     unsigned writes;
@@ -201,7 +203,9 @@ FAD_FN void fad_park(unsigned ms, unsigned* addr, unsigned expected)
 }
 FAD_FN void fad_sleep(unsigned ms)
 {
-    if (g_fad_self >= 0)
+    if (g_fad.test_threads)
+        sched_yield();
+    else if (g_fad_self >= 0)
         fad_park(ms, NULL, 0u);
     else
         fad_advance(ms ? ms : 1u);

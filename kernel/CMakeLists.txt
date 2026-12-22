@@ -801,16 +801,28 @@ if(MINGW_W64_GCC)
             "${CMAKE_SOURCE_DIR}/userland/apps/smoke_common.h"
             "${CMAKE_SOURCE_DIR}/userland/apps/wait_smoke/wait_tests.h"
         COMMENT    "Compiling + embedding pe32_wait.exe (i386 WaitForMultipleObjects)")
+    # /bin/pe32_exit.exe - exits with a waveOut stream open; proc3_smoke starts
+    # it and waits for the process to end.
+    duetos_embed_blob(generated_pe32_exit_pe.h
+        SCRIPT     "${CMAKE_SOURCE_DIR}/tools/build/build-pe32-exit.sh"
+        SRC        "${CMAKE_SOURCE_DIR}/userland/apps/pe32_exit/pe32_exit.c"
+        DEFS_DIR   "${CMAKE_SOURCE_DIR}/userland/apps/pe32_exit"
+        EXTRA_DEPS "${CMAKE_SOURCE_DIR}/tools/build/build-pe32-wait.sh"
+        COMMENT    "Compiling + embedding /bin/pe32_exit.exe (i386 exit with sound playing)")
 else()
-    add_custom_command(
-        OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/generated_pe32_wait_pe.h"
-        COMMAND python3 "${DUETOS_EMBED_BLOB_SCRIPT}" --empty
-                "${CMAKE_CURRENT_BINARY_DIR}/generated_pe32_wait_pe.h"
-                kBinPe32WaitBytes --namespace "duetos::fs::generated"
-        DEPENDS "${DUETOS_EMBED_BLOB_SCRIPT}"
-        COMMENT "Emitting pe32_wait PE stub (mingw-w64 headers absent)"
-        VERBATIM)
-    list(APPEND DUETOS_KERNEL_SHARED_SOURCES "${CMAKE_CURRENT_BINARY_DIR}/generated_pe32_wait_pe.h")
+    foreach(_pe32_stub "pe32_wait;kBinPe32WaitBytes" "pe32_exit;kBinPe32ExitBytes")
+        list(GET _pe32_stub 0 _pe32_app)
+        list(GET _pe32_stub 1 _pe32_symbol)
+        set(_pe32_header "${CMAKE_CURRENT_BINARY_DIR}/generated_${_pe32_app}_pe.h")
+        add_custom_command(
+            OUTPUT "${_pe32_header}"
+            COMMAND python3 "${DUETOS_EMBED_BLOB_SCRIPT}" --empty
+                    "${_pe32_header}" ${_pe32_symbol} --namespace "duetos::fs::generated"
+            DEPENDS "${DUETOS_EMBED_BLOB_SCRIPT}"
+            COMMENT "Emitting ${_pe32_app} PE stub (mingw-w64 headers absent)"
+            VERBATIM)
+        list(APPEND DUETOS_KERNEL_SHARED_SOURCES "${_pe32_header}")
+    endforeach()
 endif()
 
 # Side-by-side DLL fixture (SXSTEST.EXE + SXSLIB.DLL). Unlike every
@@ -1195,7 +1207,7 @@ list(APPEND DUETOS_KERNEL_SHARED_SOURCES "${DUETOS_BITMAP_SMOKE_HEADER}")
 # validate the 32-bit Win32 thunks page. The import (user32!
 # SetWindowsHookExA) is NOT in our v0 user32_32 stubs, so the
 # ResolveImports catch-all routes the IAT slot to
-# kWin32Thunks32UnresolvedVa. The stub does SYS_EXIT(0xDEAD0042)
+# kWin32Thunks32UnresolvedVa. The stub ends the process with 0xDEAD0042
 # and the process destroys cleanly.
 set(DUETOS_PE32_MISS_SRC "${CMAKE_SOURCE_DIR}/userland/apps/pe32_miss/pe32_miss.c")
 set(DUETOS_PE32_MISS_EXE "${CMAKE_CURRENT_BINARY_DIR}/pe32_miss.exe")
@@ -1580,6 +1592,7 @@ duetos_embed_blob(generated_kernel32_32_dll.h
         "${CMAKE_SOURCE_DIR}/userland/libs/kernel32_32/kernel32_32.def"
         "${CMAKE_SOURCE_DIR}/userland/libs/kernel32/kernel32_wpath.h"
         "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_handle_bands.h"
+        "${CMAKE_SOURCE_DIR}/userland/libs/common/duet32_process_exit.h"
         "${CMAKE_SOURCE_DIR}/userland/libs/common/duet32_syscall.h"
         "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_seh32.h"
         "${CMAKE_SOURCE_DIR}/userland/libs/user32_32/user32_32_mui_paths.h"
@@ -1596,6 +1609,8 @@ duetos_embed_blob(generated_msvcrt_32_dll.h
     EXTRA_DEPS
         ${_msvcrt_32_srcs}
         "${CMAKE_SOURCE_DIR}/userland/libs/msvcrt_32/msvcrt_32.def"
+        "${CMAKE_SOURCE_DIR}/userland/libs/common/duet32_process_exit.h"
+        "${CMAKE_SOURCE_DIR}/userland/libs/common/duet32_syscall.h"
         "${CMAKE_SOURCE_DIR}/userland/libs/common/crt_strftime.h"
         "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_strtod.h"
         "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_seh32.h"
@@ -1690,6 +1705,7 @@ macro(duetos_embed_32bit_stub_dll name base_va symbol)
         COMMAND "${CMAKE_SOURCE_DIR}/tools/build/build-stub-32-dll.sh"
                 "${CMAKE_SOURCE_DIR}" "${_hdr}" "${name}" "${base_va}" "${symbol}"
         DEPENDS ${_srcs} "${_def}" ${_extra_32_deps}
+                "${CMAKE_SOURCE_DIR}/userland/libs/common/duet32_process_exit.h"
                 "${CMAKE_SOURCE_DIR}/userland/libs/common/duet32_syscall.h"
                 "${CMAKE_SOURCE_DIR}/userland/libs/common/duet32_random.h"
                 "${CMAKE_SOURCE_DIR}/tools/build/build-stub-32-dll.sh"

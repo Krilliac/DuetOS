@@ -6,6 +6,20 @@
 #include "dp_win32_crt32_kernel.h"
 #include "w2a_c_check.h"
 
+#define CRTP_EXPECT(cond, format)                                                                                      \
+    do                                                                                                                 \
+    {                                                                                                                  \
+        if (!(cond))                                                                                                   \
+        {                                                                                                              \
+            printf("FAIL: %s\n", format);                                                                              \
+            ++g_w2a_failures;                                                                                          \
+        }                                                                                                              \
+    } while (0)
+#include "crt_string_precision_cases.h"
+
+extern int dp_u32_format(char* out, int cap, const char* fmt, ...);
+extern int dp_u32_wformat(unsigned short* out, int cap, const unsigned short* fmt, ...);
+
 #include <stdint.h>
 
 extern int dp_u32_install_fd(int fd, unsigned int handle);
@@ -420,6 +434,12 @@ static void test_strftime_uses_format_and_tm(void)
     W2A_EXPECT(n == 4u && buf[0] == '2' && buf[1] == '0' && buf[2] == '2' && buf[3] == '6');
 }
 
+static void test_string_precision(void)
+{
+    crtp_narrow_cases(dp_u32_format, CRTP_STAR | CRTP_NUL_TEXT);
+    crtp_wide_cases(dp_u32_wformat, CRTP_STAR | CRTP_NUL_TEXT);
+}
+
 int main(void)
 {
     /* Unbuffered so failed expectations survive a sanitizer abort. */
@@ -433,5 +453,6 @@ int main(void)
     test_read_does_not_wait_after_whole_chunks();
     test_wide_names_are_not_substituted();
     test_bounded_printf();
+    test_string_precision();
     return w2a_finish("dp_win32_ucrtbase_32");
 }

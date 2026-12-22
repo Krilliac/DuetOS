@@ -471,7 +471,7 @@ syscall table and are not checked against their handlers.
 | 142 | `SYS_SECTION_UNMAP` | `rdi` = process handle or -1; `rsi` = view base | NTSTATUS |
 | 143 | `SYS_FILE_UNLINK` | `rdi` = path; `rsi` = path length | NTSTATUS |
 | 144 | `SYS_FILE_RENAME` | `rdi`, `rsi` = source path and length; `rdx`, `r10` = destination path and length | NTSTATUS |
-| 145 | `SYS_PROCESS_TERMINATE` | `rdi` = process handle (-1 = self); `rsi` = exit status | NTSTATUS (no return for self; a foreign process needs kCapDebug) |
+| 145 | `SYS_PROCESS_TERMINATE` | `rdi` = process handle (-1 = self, `0xFFFFFFFF` from PE32 code); `rsi` = exit status | NTSTATUS (no return for self; a foreign process needs kCapDebug) |
 | 146 | `SYS_THREAD_TERMINATE` | — | — |
 | 147 | `SYS_PROCESS_QUERY_INFO` | `rdi` = Process handle (`-1` = self); `rsi` = information class; `rdx` = user output buffer; `r10` = buffer capacity; `r8` = optional user `u32*` ReturnLength | NTSTATUS. Class 0 writes the 48-byte x64 `PROCESS_BASIC_INFORMATION`; its first field is `STILL_ACTIVE` (`0x103`) until lifecycle `Exited`, then the exact durable Win32 exit code. |
 | 148 | `SYS_VM_ALLOCATE` | `rdi` = ProcessHandle (-1 = self); `rsi` = base_addr (0 = pick any aligned); `rdx` = size in bytes (rounded up to a page); `r10` = AllocationType (MEM_COMMIT or MEM_RESERVE, or both); `r8` = protect flags (PAGE_*; `r9` = user u64* base out (set on success) | — |

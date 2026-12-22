@@ -805,8 +805,12 @@ syscall routing shows up immediately.
   `_invalid_parameter_noinfo_noreturn`, `_purecall`, `__std_terminate`, the
   `/GS` failure exports, `msvcp_terminate`, an unhandled exception in ntdll,
   `NtContinue(NULL)` and `RpcRaiseException`. `ExitThread` / `_endthread` still
-  end one thread. PE32 `ExitProcess`, CRT exits and fatal paths still end only
-  the calling thread.
+  end one thread. PE32 is the same (`common/duet32_process_exit.h`):
+  `ExitProcess`, `TerminateProcess` and `NtTerminateProcess` on self, the
+  msvcrt and ucrtbase exits, the fatal paths and the unresolved-import stub.
+  PE32 `TerminateProcess` on another process passes its handle on, and no
+  longer ends the caller. `NtTerminateProcess(NULL)` is
+  `STATUS_INVALID_HANDLE` (`// GAP:` in `ntdll_32.c`).
 - IPC: anonymous pipes (`CreatePipe`) + named pipes
   (`CreateNamedPipeA/W`, `CreateFileA/W` against `\\.\pipe\NAME`,
   `ConnectNamedPipe`, `DisconnectNamedPipe`, `WaitNamedPipeA/W`)
@@ -4475,6 +4479,10 @@ implementations:
   console. `_open` honours `_O_TRUNC` (with write access), `_O_EXCL` and
   `_O_APPEND` in all four CRTs (GAP: `_O_APPEND` positions once).
   `msvcrt_32` printf consumes `%lld` / `%I64d` as 64-bit arguments.
+  In every printf of the CRT DLLs, `wsprintf` / `wnsprintf` and the
+  FormatMessage inserts, a string's precision (`%.*s`, `%.8ls`) bounds the
+  bytes read as well as those written; an integer's is its least number of
+  digits.
   Guarded by the `dp_win32_ucrtbase_32` / `dp_win32_msvcrt_32` host
   tests and the `SHORT_FILE_SYSCALL` rule in
   `tools/test/check-syscall-arg-contracts.py`; not exercised by an

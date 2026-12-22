@@ -53,6 +53,26 @@ static void mmdev_event_set(void* h)
     fad_event((size_t)h);
 }
 
+
+/* the same race as dsound Play: runs once between a first start's duet_ae_acquire
+ * and what follows it, where a second thread can get in. */
+#define DUET_AE_STREAM DUET_AE_STREAM_WASAPI
+#include "../../userland/libs/common/duet_audio_engine.h"
+static void (*g_in_window)(void);
+static int acquire_with_window(void)
+{
+    const int ok = duet_ae_acquire();
+    void (*const other)(void) = g_in_window;
+    if (other)
+    {
+        g_in_window = NULL;
+        other();
+    }
+    return ok;
+}
+#define duet_ae_acquire acquire_with_window
+#undef DUET_AE_STREAM
+
 #define DUETOS_MMDEVAPI_HOST_TEST 1
 #pragma push_macro("__declspec")
 #undef __declspec
@@ -354,6 +374,31 @@ static void check_names(MMDeviceImpl* dev)
     W2A_EXPECT(ps_Release(ps) == 0u);
 }
 
+static AudioClientImpl* g_raced;
+static HRESULT g_raced_result;
+static void start_raced(void)
+{
+    g_raced_result = ac_Start(g_raced);
+}
+/* Two threads start one client: one is told so, and it is linked once. */
+static void check_first_start_race(MMDeviceImpl* dev)
+{
+    W2A_EXPECT(g_ac_started == NULL && g_duet_ae.users == 0u);
+    g_raced = new_client(dev);
+    W2A_EXPECT(ac_Initialize(g_raced, 0, 0, 0, 0, kFmt48, NULL) == DX_S_OK);
+    g_raced_result = DX_E_POINTER;
+    g_in_window = start_raced;
+    const HRESULT first = ac_Start(g_raced);
+    W2A_EXPECT(first == AUDCLNT_E_NOT_STOPPED && g_raced_result == DX_S_OK);
+    W2A_EXPECT(g_ac_started == g_raced && g_raced->next != g_raced);
+    W2A_EXPECT(g_duet_ae.users == 1u);
+    if (g_ac_started == g_raced && g_raced->next == g_raced)
+        exit(w2a_finish("gwa_wasapi")); /* the engine would walk that list for ever */
+    fad_advance(50);
+    W2A_EXPECT(ac_Stop(g_raced) == DX_S_OK && ac_Release(g_raced) == 0u);
+    W2A_EXPECT(g_ac_started == NULL && g_duet_ae.users == 0u && fad_threads_alive() == 0);
+}
+
 int main(void)
 {
     MMDeviceImpl* dev = dev_alloc();
@@ -368,6 +413,7 @@ int main(void)
     check_states(dev);
     check_capture_events();
     check_names(dev);
+    check_first_start_race(dev);
     dev_Release(dev);
     W2A_EXPECT(fad_threads_alive() == 0);
     return w2a_finish("gwa_wasapi");

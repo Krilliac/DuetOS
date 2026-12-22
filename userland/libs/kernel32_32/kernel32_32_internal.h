@@ -18,6 +18,7 @@
 #ifndef DUETOS_KERNEL32_32_INTERNAL_H
 #define DUETOS_KERNEL32_32_INTERNAL_H
 
+#include "../common/duet32_process_exit.h"
 #include "../common/duet32_syscall.h"
 
 typedef unsigned int DWORD;

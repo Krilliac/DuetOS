@@ -15,6 +15,7 @@
 #ifndef DUETOS_UCRTBASE32_HOST_TEST
 #include "../common/duet32_syscall.h"
 #endif
+#include "../common/duet32_process_exit.h"
 #include "../common/duet_checked_mul.h"
 #include "../common/duet_math_ieee754.h"
 #include "../common/crt_strftime.h"
@@ -927,9 +928,7 @@ __declspec(dllexport) void* _set_invalid_parameter_handler(void* fn)
 __declspec(dllexport) void _invalid_parameter_noinfo(void) {}
 __declspec(dllexport) void _invalid_parameter_noinfo_noreturn(void)
 {
-    duet_syscall1(0 /* SYS_EXIT */, 3u);
-    __asm__ volatile("ud2" ::: "memory");
-    __builtin_unreachable();
+    duet32_process_exit(3u);
 }
 __declspec(dllexport) int _controlfp_s(unsigned* cur, unsigned newv, unsigned mask)
 {
@@ -1250,9 +1249,7 @@ __declspec(dllexport) void _c_exit(void) {}
 
 __declspec(dllexport) void _exit(int code)
 {
-    duet_syscall1(0 /* SYS_EXIT */, (unsigned)code);
-    __asm__ volatile("ud2" ::: "memory");
-    __builtin_unreachable();
+    duet32_process_exit((unsigned)code);
 }
 
 __declspec(dllexport) void exit(int code)
@@ -2005,6 +2002,16 @@ static void u32_put(void* out, size_t at, char ch, int wide_out)
         ((char*)out)[at] = ch;
 }
 
+/* A width or precision; a number too large to matter stops growing. */
+static int u32_fmt_number(const char** p)
+{
+    int v = 0;
+    for (; **p >= '0' && **p <= '9'; ++*p)
+        if (v < 100000000)
+            v = v * 10 + (**p - '0');
+    return v;
+}
+
 static int u32_vfmt(void* out, size_t cap, const char* fmt, va_list ap, int wide_default, int wide_out)
 {
     size_t pos = 0;
@@ -2040,23 +2047,27 @@ static int u32_vfmt(void* out, size_t cap, const char* fmt, va_list ap, int wide
         if (*p == '*')
         {
             width = va_arg(ap, int);
+            if (width < 0)
+            {
+                left = 1;
+                width = (int)(0u - (unsigned)width);
+            }
             ++p;
         }
         else
-            while (*p >= '0' && *p <= '9')
-                width = width * 10 + (*p++ - '0');
+            width = u32_fmt_number(&p);
         if (*p == '.')
         {
             ++p;
-            prec = 0;
             if (*p == '*')
             {
-                prec = va_arg(ap, int);
+                prec = va_arg(ap, int); /* negative: as if none was given */
+                if (prec > 100000000)
+                    prec = 100000000; /* more digits than any field holds; the padding below stays in range */
                 ++p;
             }
             else
-                while (*p >= '0' && *p <= '9')
-                    prec = prec * 10 + (*p++ - '0');
+                prec = u32_fmt_number(&p);
         }
         int is_ll = 0, is_l = 0, is_h = 0;
         if (p[0] == 'l' && p[1] == 'l')
@@ -2069,7 +2080,7 @@ static int u32_vfmt(void* out, size_t cap, const char* fmt, va_list ap, int wide
             is_ll = 1;
             p += 3;
         }
-        else if (*p == 'l')
+        else if (*p == 'l' || *p == 'w')
         {
             is_l = 1;
             ++p;
@@ -2088,16 +2099,18 @@ static int u32_vfmt(void* out, size_t cap, const char* fmt, va_list ap, int wide
             break;
         if (sp == 's' || sp == 'S')
         {
-            int is_w = (sp == 'S') ? !wide_default : (is_l ? 1 : (is_h ? 0 : wide_default));
+            int is_w = is_l ? 1 : is_h ? 0 : (sp == 'S') ? !wide_default : wide_default;
+            /* The precision bounds the reads too: the field need not be
+             * NUL-terminated. */
+            size_t len = 0;
             if (is_w)
             {
                 const wchar_t16* ws = va_arg(ap, const wchar_t16*);
                 static const wchar_t16 kn[] = {'(', 'n', 'u', 'l', 'l', ')', 0};
                 if (!ws)
                     ws = kn;
-                size_t len = wcslen(ws);
-                if (prec >= 0 && (size_t)prec < len)
-                    len = (size_t)prec;
+                while ((prec < 0 || len < (size_t)prec) && ws[len] != 0)
+                    ++len;
                 if (!left)
                     for (int k = (int)len; k < width; ++k)
                         EMIT(' ');
@@ -2112,9 +2125,8 @@ static int u32_vfmt(void* out, size_t cap, const char* fmt, va_list ap, int wide
                 const char* s = va_arg(ap, const char*);
                 if (!s)
                     s = "(null)";
-                size_t len = strlen(s);
-                if (prec >= 0 && (size_t)prec < len)
-                    len = (size_t)prec;
+                while ((prec < 0 || len < (size_t)prec) && s[len] != 0)
+                    ++len;
                 if (!left)
                     for (int k = (int)len; k < width; ++k)
                         EMIT(' ');
@@ -2173,13 +2185,14 @@ static int u32_vfmt(void* out, size_t cap, const char* fmt, va_list ap, int wide
             }
             char tmp[32];
             int n = 0;
-            if (uv == 0)
+            if (uv == 0 && prec != 0)
                 tmp[n++] = '0';
             else
                 while (uv != 0)
                     tmp[n++] = digs[u64_divmod_small(&uv, base)];
-            int total = n + (neg ? 1 : 0);
-            char pad = (zero && !left) ? '0' : ' ';
+            const int zeros = prec > n ? prec - n : 0; /* least number of digits */
+            int total = n + zeros + (neg ? 1 : 0);
+            char pad = (zero && !left && prec < 0) ? '0' : ' ';
             if (neg && pad == '0')
                 EMIT('-');
             if (!left)
@@ -2187,6 +2200,8 @@ static int u32_vfmt(void* out, size_t cap, const char* fmt, va_list ap, int wide
                     EMIT(pad);
             if (neg && pad != '0')
                 EMIT('-');
+            for (int k = 0; k < zeros; ++k)
+                EMIT('0');
             for (int k = n - 1; k >= 0; --k)
                 EMIT(tmp[k]);
             if (left)

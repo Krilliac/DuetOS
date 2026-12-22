@@ -1,5 +1,6 @@
 /* Companion TU isolating userland/libs/ucrtbase_32/ucrtbase_32.c for gm:s63:02. */
 #define DUETOS_UCRTBASE32_HOST_TEST 1
+#define DUETOS_COMMON_DUET32_SYSCALL_H /* the calls below stand in for it */
 
 extern int dp_u32_syscall(unsigned nr, unsigned long long a1, unsigned long long a2, unsigned long long a3,
                           unsigned long long a4);
@@ -226,4 +227,22 @@ int dp_u32_wstat64i32(const unsigned short* path, void* st)
 unsigned long dp_u32_strftime(char* dst, unsigned long cap, const char* fmt, const int* tm)
 {
     return (unsigned long)strftime(dst, cap, fmt, tm);
+}
+
+int dp_u32_format(char* out, int cap, const char* fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    const int n = __stdio_common_vsprintf(0, out, (size_t)cap, fmt, (void*)0, ap);
+    va_end(ap);
+    return n;
+}
+
+int dp_u32_wformat(unsigned short* out, int cap, const unsigned short* fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    const int n = __stdio_common_vswprintf(0, out, (size_t)cap, fmt, (void*)0, ap);
+    va_end(ap);
+    return n;
 }

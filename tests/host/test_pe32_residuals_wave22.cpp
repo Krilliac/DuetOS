@@ -30,6 +30,7 @@
 #include "../../userland/libs/msvcrt_32/msvcrt_32_float_fmt.h"
 #include "../../userland/libs/user32_32/user32_32_wndextra.h"
 
+#include <memory>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -392,6 +393,54 @@ void TestFormatMessagePositionalAndEscapes()
     const unsigned int need_probe = duet_fm_format_w(tmpl_mixed.data(), DUET_FM_FROM_STRING | DUET_FM_ARGUMENT_ARRAY,
                                                      mixed_args, 4u, 0, nullptr, 0u);
     EXPECT_EQ(need_probe, 39u);
+
+    // !printf-spec! precision: a field without a NUL is not read past it, and
+    // '*' takes the insert's own argument, then the ones after it. Exact-size
+    // heap blocks, so AddressSanitizer sees any read beyond the field.
+    std::unique_ptr<char[]> bytes(new char[8]);
+    std::memcpy(bytes.get(), ".textbss", 8);
+    std::unique_ptr<unsigned short[]> units(new unsigned short[8]);
+    for (int i = 0; i < 8; ++i)
+        units[static_cast<std::size_t>(i)] = static_cast<unsigned short>(bytes[static_cast<std::size_t>(i)]);
+    const duet_fm_uptr b = reinterpret_cast<duet_fm_uptr>(bytes.get());
+    const duet_fm_uptr w = reinterpret_cast<duet_fm_uptr>(units.get());
+    const duet_fm_uptr minus1 = static_cast<duet_fm_uptr>(0xFFFFFFFFu);
+    const auto abc = AsciiToWide("abc");
+    const duet_fm_uptr z = reinterpret_cast<duet_fm_uptr>(abc.data());
+    struct PrecisionCase
+    {
+        const char* tmpl;
+        duet_fm_uptr args[4];
+        const char* want;
+    };
+    const PrecisionCase cases[] = {
+        {"%1!.8s!", {w}, ".textbss"},
+        {"[%1!10.8s!]", {w}, "[  .textbss]"},
+        {"[%1!-10.8hs!]", {b}, "[.textbss  ]"},
+        {"%1!.4hS!", {b}, ".tex"},
+        {"%1!.4lS!", {w}, ".tex"},
+        {"%1!.4S!", {b}, ".tex"},
+        {"[%1!.0s!%2!.s!]", {w, w}, "[]"},
+        {"%1!.*s!", {8, w}, ".textbss"},
+        {"%1!.*s!", {0, w}, ""},
+        {"%1!.*s!", {minus1, z}, "abc"},
+        {"%1!*.*s! %4!d!", {6, 4, w, 42}, "  .tex 42"},
+        {"[%1!*.*s!]", {static_cast<duet_fm_uptr>(static_cast<std::uint32_t>(-6)), 4, w}, "[.tex  ]"},
+        {"%1!.4X! %2!5.3d!", {0xBEu, 5}, "00BE   005"},
+        {"%1!.*s!", {0x7FFFFFFFu, z}, "abc"},
+        {"[%1!*s!]", {0x80000000u, z}, "[abc]"},
+        {"[%9!*.*s!]", {w}, "[]"}, // arguments that are not there
+    };
+    for (const PrecisionCase& c : cases)
+    {
+        std::memset(out, 0x23, sizeof(out));
+        const auto t = AsciiToWide(c.tmpl);
+        const unsigned int n =
+            duet_fm_format_w(t.data(), DUET_FM_FROM_STRING | DUET_FM_ARGUMENT_ARRAY, c.args, 4u, 1, out, 256u);
+        const std::string got = WideToAscii(out);
+        EXPECT_STREQ(got.c_str(), c.want);
+        EXPECT_EQ(n, static_cast<unsigned int>(std::strlen(c.want)));
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -1,0 +1,7 @@
+; Import names for pe32_exit.exe, see pe32_wait/kernel32_x86.def.
+LIBRARY WINMM.dll
+EXPORTS
+    waveOutGetNumDevs@0
+    waveOutOpen@24
+    waveOutPrepareHeader@12
+    waveOutWrite@12

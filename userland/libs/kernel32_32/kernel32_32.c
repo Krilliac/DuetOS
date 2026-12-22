@@ -37,28 +37,21 @@
 #include "kernel32_32_internal.h"
 
 /* ------------------------------------------------------------------
- * Noreturn terminators (SYS_EXIT = 0, ebx = exit code)
+ * Process terminators (SYS_PROCESS_TERMINATE, duet32_process_exit.h)
  * ------------------------------------------------------------------ */
 
 __declspec(dllexport) WIN32_NORETURN void __stdcall ExitProcess(UINT uExitCode)
 {
-    /* GAP: ends only the calling thread; a multithreaded PE32 stays alive —
-     * revisit when SYS_PROCESS_TERMINATE accepts the 32-bit self handle. */
-    /* SYS_EXIT does not return; the kernel destroys the task and
-     * never resumes user mode. The ud2 is unreachable but keeps
-     * the compiler from inserting a fallthrough into whatever
-     * follows in .text. */
-    duet_syscall1(0 /* SYS_EXIT */, uExitCode);
-    __asm__ volatile("ud2" ::: "memory");
-    __builtin_unreachable();
+    duet32_process_exit(uExitCode);
 }
 
-__declspec(dllexport) WIN32_NORETURN BOOL __stdcall TerminateProcess(HANDLE hProcess, UINT uExitCode)
+/* The kernel decides what the handle allows. On the caller's own process this
+ * does not return; for another one it returns the number of threads it
+ * signalled, or an NTSTATUS error. */
+__declspec(dllexport) BOOL __stdcall TerminateProcess(HANDLE hProcess, UINT uExitCode)
 {
-    (void)hProcess;
-    duet_syscall1(0 /* SYS_EXIT */, uExitCode);
-    __asm__ volatile("ud2" ::: "memory");
-    __builtin_unreachable();
+    const int rv = duet_syscall2(145 /* SYS_PROCESS_TERMINATE */, (unsigned)(unsigned long)hProcess, uExitCode);
+    return ((unsigned)rv & 0xC0000000u) != 0xC0000000u;
 }
 
 /* ------------------------------------------------------------------
