@@ -185,6 +185,18 @@ class DpNetTlsFwContractTests(unittest.TestCase):
         self.assertIn("peer.family != kSocketDomainUnix", peer_ref, "missing family check in SocketUnixPeerRef")
         self.assertIn("unix_peer_generation", peer_ref, "missing generation check in SocketUnixPeerRef")
 
+    def test_userland_socket_entry_points_charge_the_caller(self) -> None:
+        # The host tests drive SocketAllocForOwner; nothing there links the
+        # two syscall files, so pin the pid each entry point passes.
+        native = code_only(read("kernel/syscall/syscall.cpp"))
+        create = native[native.index("case kSockOpCreate:") : native.index("case kSockOpBind:")]
+        self.assertRegex(create, r"SocketAllocForOwner\([^;]*\bcaller_pid\);")
+        linux = read("kernel/subsystems/linux/syscall_socket.cpp")
+        self.assertRegex(function_body(linux, "DoSocket"), r"SocketAllocForOwner\([^;]*p->pid\)")
+        self.assertRegex(function_body(linux, "DoSocketpair"), r"SocketPairUnix\([^;]*p->pid\b")
+        for source in (native, code_only(linux)):
+            self.assertNotRegex(source, r"\bSocketAlloc\(")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
