@@ -3323,9 +3323,14 @@ __declspec(dllexport) DUETOS_FILE* _wfopen(const wchar_t16* wpath, const wchar_t
 {
     if (!wpath)
         return (DUETOS_FILE*)0;
-    char apath[512];
+    /* The name _wopen would open: one byte per unit, never masked or cut. */
+    char apath[256];
     char amode[32];
-    msvcrt_w_to_utf8(wpath, apath, sizeof(apath));
+    if (Win32WidePathToNarrow(wpath, apath, (int)sizeof(apath)) < 0)
+    {
+        *_errno() = 2; /* ENOENT */
+        return (DUETOS_FILE*)0;
+    }
     msvcrt_w_to_utf8(wmode, amode, sizeof(amode));
     return fopen(apath, amode);
 }

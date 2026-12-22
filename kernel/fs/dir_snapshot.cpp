@@ -847,8 +847,7 @@ void DirSnapshotClose(core::Process* proc, u32 slot)
 
 void DirSnapshotCloseAll(core::Process* proc)
 {
-    // Through the locked close: a descriptor's KFile that another process
-    // still holds for a moment can close its slot at the same time.
+    // Through the locked close, like every other path that empties a slot.
     for (u32 slot = 0; slot < core::Process::kWin32DirCap; ++slot)
         DirSnapshotClose(proc, slot);
 }

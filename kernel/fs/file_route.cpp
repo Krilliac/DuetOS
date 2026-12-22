@@ -2374,10 +2374,10 @@ u64 CloseForProcess(::duetos::core::Process* proc, u64 handle)
             ::duetos::ipc::PipeReleaseWrite(detached.pipe_pool_idx);
         else
             ::duetos::ipc::PipeReleaseRead(detached.pipe_pool_idx);
-        // Server end of a named pipe: remove the exact registry entry and
-        // release its always-owned opposite-end reservation. Any client has a
-        // distinct fresh retain. Client ends and anonymous pipes keep slot ==
-        // -1 and skip this hook.
+        // Server end of a named pipe: remove the exact registry entry and give
+        // back its listener hold, which is neither a reader nor a writer. A
+        // connected client keeps the reference of its own session. Client ends
+        // and anonymous pipes keep slot == -1 and skip this hook.
         if (detached.named_pipe_registry_slot >= 0)
             ::duetos::ipc::NamedPipeOnServerClose(detached.named_pipe_registry_slot, detached.named_pipe_registry_gen);
     }

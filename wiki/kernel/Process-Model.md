@@ -60,7 +60,7 @@ a per-process leak, it is gone for the rest of the boot.
 | kernel sockets | pool slot + bound port | `SocketReleaseByOwner` |
 | `win32_handles[16]` | pipe-pool ref (Pipe slots only; FS slots own nothing) | `fs::routing::CloseForProcess` |
 | `win32_section_handles[8]` | one section-pool ref per open handle | `SectionRelease` |
-| `win32_dirs[8]` | KMalloc'd directory snapshot | `KFree` |
+| `win32_dirs[8]` | KMalloc'd directory snapshot | `fs::DirSnapshotCloseAll` |
 
 `win32_reg_handles[]` (borrowed `RegKey*`) and `win32_foreign_threads[]`
 (an immutable TID) own nothing and need no drain.

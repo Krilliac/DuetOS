@@ -1562,6 +1562,7 @@ duetos_embed_blob(generated_kernel32_32_dll.h
     EXTRA_DEPS
         ${_kernel32_32_srcs}
         "${CMAKE_SOURCE_DIR}/userland/libs/kernel32_32/kernel32_32.def"
+        "${CMAKE_SOURCE_DIR}/userland/libs/kernel32/kernel32_wpath.h"
         "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_handle_bands.h"
         "${CMAKE_SOURCE_DIR}/userland/libs/common/duet32_syscall.h"
         "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_seh32.h"

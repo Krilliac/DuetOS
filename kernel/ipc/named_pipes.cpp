@@ -4,10 +4,10 @@
  * See named_pipes.h for the API contract + lifetime model.
  *
  * The registry maps name → pool_idx; the pipe pool owns the data
- * ring + the read/write refcounts. PipeAlloc's opposite-end reference is
- * owned by the registry until exact server close. Every client takes a fresh
- * reference of its own, so registry teardown releases its reference whether
- * or not a client connected.
+ * ring + the read/write refcounts. The registry has a listener hold on the
+ * slot until exact server close; it is neither a reader nor a writer. Every
+ * client takes a reference for its own session, so registry teardown gives
+ * the hold back whether or not a client connected.
  */
 
 #include "ipc/named_pipes.h"

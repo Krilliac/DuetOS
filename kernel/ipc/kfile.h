@@ -145,8 +145,11 @@ struct KFile
     /// Owning process for `release_pool_with_owner`. nullptr when
     /// the kind has no per-process storage. One strong reference,
     /// taken by `KFileCreateWithOwner` and dropped by the destroy
-    /// callback. No cycle: the owner's fd table is drained when its
-    /// last task exits, not when its last reference goes. Paths that
+    /// callback. No cycle for a published process: its fd table is
+    /// drained when its last task exits, not when its last reference
+    /// goes. A process that never got published drains its table only
+    /// at the last reference, so an owner-bound file must not be put
+    /// into the table of one: `owner` is a running process. Paths that
     /// share or store descriptors still refuse an owner-bound file
     /// (`KFileIsOwnerBound`); this reference covers the short holds
     /// they need to look at it.

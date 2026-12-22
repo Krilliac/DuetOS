@@ -2834,11 +2834,10 @@ __declspec(dllexport) HANDLE CreateNamedPipeW(const wchar_t16* lpName, DWORD dwO
 
 /* ConnectNamedPipe — Win32 contract: block until a client connects
  * (or return immediately with ERROR_PIPE_CONNECTED if one already
- * has). v0's kernel registry doesn't expose an "is connected?"
- * probe, and clients can connect at any time after CreateNamedPipe
- * returns, so we treat ConnectNamedPipe as a non-blocking always-
- * succeed. Server code that relies on the synchronisation gets a
- * GAP — documented in ipc/named_pipes.h. */
+ * has). Here it succeeds at once: clients can connect at any time
+ * after CreateNamedPipe or DisconnectNamedPipe, and a read by the
+ * server waits for the first one. */
+// GAP: does not wait for a client; an outbound server that loops connect, write, disconnect without a flush spins and drops each message - revisit with a kernel wait on the pipe's session (kWin32ExtNamedPipeListed can only be polled)
 __declspec(dllexport) BOOL ConnectNamedPipe(HANDLE h, void* lpOverlapped)
 {
     (void)h;
