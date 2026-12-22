@@ -383,148 +383,121 @@ __declspec(dllexport) BOOL CryptStringToBinaryA(const char* str, DWORD str_len, 
     return 1;
 }
 
+/* CryptBinaryToStringA's text is produced by one emitter run twice: with out == NULL it
+ * only counts, so the size reported and the bytes written cannot differ. The counting
+ * pass never reads the input bytes. */
+static void b2s_put(char* out, unsigned long long* n, char c)
+{
+    if (out)
+        out[*n] = c;
+    ++*n;
+}
+
+static void b2s_text(char* out, unsigned long long* n, const char* text)
+{
+    for (; *text; ++text)
+        b2s_put(out, n, *text);
+}
+
+static void b2s_newline(char* out, unsigned long long* n, DWORD flags)
+{
+    if (flags & CRYPT_STRING_NOCRLF)
+        return;
+    if (!(flags & CRYPT_STRING_NOCR))
+        b2s_put(out, n, '\r');
+    b2s_put(out, n, '\n');
+}
+
+static void b2s_boundary(char* out, unsigned long long* n, const char* verb, DWORD format, DWORD flags)
+{
+    b2s_text(out, n, "-----");
+    b2s_text(out, n, verb);
+    b2s_text(out, n, format == CRYPT_STRING_BASE64REQUESTHEADER ? " CERTIFICATE REQUEST" : " CERTIFICATE");
+    b2s_text(out, n, "-----");
+    b2s_newline(out, n, flags);
+}
+
+/* Returns the number of characters including the terminating NUL. */
+static unsigned long long b2s_emit(const unsigned char* binary, DWORD size, DWORD flags, char* out)
+{
+    const DWORD format = flags & 0x0000FFFFu;
+    unsigned long long n = 0;
+    if (format == CRYPT_STRING_HEX || format == CRYPT_STRING_HEXRAW || format == CRYPT_STRING_HEXASCII)
+    {
+        static const char kHex[] = "0123456789abcdef";
+        for (DWORD i = 0; i < size; ++i)
+        {
+            const unsigned char v = out ? binary[i] : 0;
+            b2s_put(out, &n, kHex[v >> 4]);
+            b2s_put(out, &n, kHex[v & 0xF]);
+            if (i + 1u < size)
+            {
+                if (format != CRYPT_STRING_HEXRAW && (i + 1u) % 16u == 0u && !(flags & CRYPT_STRING_NOCRLF))
+                    b2s_newline(out, &n, flags);
+                else if (format != CRYPT_STRING_HEXRAW)
+                    b2s_put(out, &n, ' ');
+            }
+        }
+    }
+    else
+    {
+        const int armoured = format == CRYPT_STRING_BASE64HEADER || format == CRYPT_STRING_BASE64REQUESTHEADER;
+        if (armoured)
+            b2s_boundary(out, &n, "BEGIN", format, flags);
+        DWORD col = 0;
+        const unsigned long long total = size;
+        for (unsigned long long i = 0; i < total; i += 3u)
+        {
+            unsigned int v = 0;
+            if (out)
+            {
+                v = (unsigned int)binary[i] << 16;
+                if (i + 1u < total)
+                    v |= (unsigned int)binary[i + 1u] << 8;
+                if (i + 2u < total)
+                    v |= (unsigned int)binary[i + 2u];
+            }
+            b2s_put(out, &n, kB64Alphabet[(v >> 18) & 0x3F]);
+            b2s_put(out, &n, kB64Alphabet[(v >> 12) & 0x3F]);
+            b2s_put(out, &n, (i + 1u < total) ? kB64Alphabet[(v >> 6) & 0x3F] : '=');
+            b2s_put(out, &n, (i + 2u < total) ? kB64Alphabet[v & 0x3F] : '=');
+            col += 4u;
+            if (col >= 64u && i + 3u < total)
+            {
+                b2s_newline(out, &n, flags);
+                col = 0;
+            }
+        }
+        if (total != 0u)
+            b2s_newline(out, &n, flags);
+        if (armoured)
+            b2s_boundary(out, &n, "END", format, flags);
+    }
+    b2s_put(out, &n, '\0');
+    return n;
+}
+
 /* CryptBinaryToStringA — encode binary (binary_size bytes) into str.
- * Recognises BASE64 / BASE64HEADER / HEX / HEXASCII / HEXRAW. The
- * caller is expected to query the required size first by passing a
- * NULL str pointer; we return the inclusive-NUL char count via *str_len. */
+ * Recognises BASE64 / BASE64HEADER / HEX / HEXASCII / HEXRAW. A NULL str asks for
+ * the required size, which includes the NUL; on success *str_len excludes it. */
 __declspec(dllexport) BOOL CryptBinaryToStringA(const unsigned char* binary, DWORD binary_size, DWORD flags, char* str,
                                                 DWORD* str_len)
 {
-    if (!str_len)
+    if (!str_len || (!binary && binary_size != 0))
         return 0;
-    DWORD format = flags & 0x0000FFFFu;
-    int suppress_cr = (flags & CRYPT_STRING_NOCR) != 0;
-    int suppress_crlf = (flags & CRYPT_STRING_NOCRLF) != 0;
-    /* HEX / HEXRAW / HEXASCII. */
-    if (format == CRYPT_STRING_HEX || format == CRYPT_STRING_HEXRAW || format == CRYPT_STRING_HEXASCII)
+    const unsigned long long needed = b2s_emit(binary, binary_size, flags, (char*)0);
+    if (needed > 0xFFFFFFFFull)
     {
-        DWORD per_line = (format == CRYPT_STRING_HEXRAW) ? 0xFFFFFFFFu : 16;
-        DWORD needed = 0;
-        for (DWORD i = 0; i < binary_size; ++i)
-        {
-            needed += 2; /* xx */
-            if (i + 1 < binary_size)
-            {
-                if ((i + 1) % per_line == 0 && !suppress_crlf)
-                    needed += suppress_cr ? 1 : 2; /* line break */
-                else if (format != CRYPT_STRING_HEXRAW)
-                    needed += 1; /* space separator */
-            }
-        }
-        ++needed; /* NUL */
-        if (!str || *str_len < needed)
-        {
-            *str_len = needed;
-            return str ? 0 : 1;
-        }
-        DWORD pos = 0;
-        for (DWORD i = 0; i < binary_size; ++i)
-        {
-            const char* h = "0123456789abcdef";
-            str[pos++] = h[(binary[i] >> 4) & 0xF];
-            str[pos++] = h[binary[i] & 0xF];
-            if (i + 1 < binary_size)
-            {
-                if ((i + 1) % per_line == 0 && !suppress_crlf)
-                {
-                    if (!suppress_cr)
-                        str[pos++] = '\r';
-                    str[pos++] = '\n';
-                }
-                else if (format != CRYPT_STRING_HEXRAW)
-                {
-                    str[pos++] = ' ';
-                }
-            }
-        }
-        str[pos++] = 0;
-        *str_len = pos - 1; /* by Win32 contract: chars without NUL */
-        return 1;
+        crypt32_set_last_error(87u /* ERROR_INVALID_PARAMETER */);
+        return 0;
     }
-    /* BASE64 / BASE64HEADER. */
-    DWORD body_groups = (binary_size + 2) / 3;
-    DWORD body_chars = body_groups * 4;
-    DWORD line_breaks = 0;
-    if (!suppress_crlf)
-        line_breaks = (body_chars / 64) * (suppress_cr ? 1 : 2);
-    DWORD header_chars = 0;
-    if (format == CRYPT_STRING_BASE64HEADER || format == CRYPT_STRING_BASE64REQUESTHEADER)
+    if (!str || *str_len < (DWORD)needed)
     {
-        /* "-----BEGIN CERTIFICATE-----\r\n...\r\n-----END CERTIFICATE-----\r\n" */
-        const char* tag = (format == CRYPT_STRING_BASE64REQUESTHEADER) ? "CERTIFICATE REQUEST" : "CERTIFICATE";
-        DWORD tag_len = 0;
-        while (tag[tag_len])
-            ++tag_len;
-        header_chars = (5 + 6 + tag_len + 5 + 2) + (5 + 4 + tag_len + 5 + 2);
-    }
-    DWORD needed = body_chars + line_breaks + header_chars + 1;
-    if (!str || *str_len < needed)
-    {
-        *str_len = needed;
+        *str_len = (DWORD)needed;
         return str ? 0 : 1;
     }
-    DWORD pos = 0;
-    if (format == CRYPT_STRING_BASE64HEADER || format == CRYPT_STRING_BASE64REQUESTHEADER)
-    {
-        const char* tag = (format == CRYPT_STRING_BASE64REQUESTHEADER) ? "CERTIFICATE REQUEST" : "CERTIFICATE";
-        const char* lead = "-----BEGIN ";
-        for (DWORD i = 0; lead[i]; ++i)
-            str[pos++] = lead[i];
-        for (DWORD i = 0; tag[i]; ++i)
-            str[pos++] = tag[i];
-        str[pos++] = '-';
-        str[pos++] = '-';
-        str[pos++] = '-';
-        str[pos++] = '-';
-        str[pos++] = '-';
-        str[pos++] = '\r';
-        str[pos++] = '\n';
-    }
-    DWORD col = 0;
-    for (DWORD i = 0; i < binary_size; i += 3)
-    {
-        unsigned int n = ((unsigned int)binary[i]) << 16;
-        if (i + 1 < binary_size)
-            n |= ((unsigned int)binary[i + 1]) << 8;
-        if (i + 2 < binary_size)
-            n |= (unsigned int)binary[i + 2];
-        str[pos++] = kB64Alphabet[(n >> 18) & 0x3F];
-        str[pos++] = kB64Alphabet[(n >> 12) & 0x3F];
-        str[pos++] = (i + 1 < binary_size) ? kB64Alphabet[(n >> 6) & 0x3F] : '=';
-        str[pos++] = (i + 2 < binary_size) ? kB64Alphabet[n & 0x3F] : '=';
-        col += 4;
-        if (!suppress_crlf && col >= 64 && i + 3 < binary_size)
-        {
-            if (!suppress_cr)
-                str[pos++] = '\r';
-            str[pos++] = '\n';
-            col = 0;
-        }
-    }
-    if (format == CRYPT_STRING_BASE64HEADER || format == CRYPT_STRING_BASE64REQUESTHEADER)
-    {
-        const char* tag = (format == CRYPT_STRING_BASE64REQUESTHEADER) ? "CERTIFICATE REQUEST" : "CERTIFICATE";
-        if (!suppress_crlf)
-        {
-            if (!suppress_cr)
-                str[pos++] = '\r';
-            str[pos++] = '\n';
-        }
-        const char* lead = "-----END ";
-        for (DWORD i = 0; lead[i]; ++i)
-            str[pos++] = lead[i];
-        for (DWORD i = 0; tag[i]; ++i)
-            str[pos++] = tag[i];
-        str[pos++] = '-';
-        str[pos++] = '-';
-        str[pos++] = '-';
-        str[pos++] = '-';
-        str[pos++] = '-';
-        str[pos++] = '\r';
-        str[pos++] = '\n';
-    }
-    str[pos++] = 0;
-    *str_len = pos - 1;
+    (void)b2s_emit(binary, binary_size, flags, str);
+    *str_len = (DWORD)needed - 1u;
     return 1;
 }
 

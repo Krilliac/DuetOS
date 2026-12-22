@@ -2952,6 +2952,8 @@ no synthesized response. Header lengths are honoured; a resend keeps
 > closed. `CryptGenRandom` draws from the kernel CSPRNG
 > (`SYS_RANDOM_BYTES`, chunked to 1 MiB; a short fill fails).
 
+`CryptBinaryToStringA` sizes and writes with one emitter (the size a NULL
+buffer reports is what is written) and honours `NOCR` / `NOCRLF`.
 REAL: `CryptGenRandom`, `CryptStringToBinaryA` / `CryptBinaryToStringA`
 (Base64 + PEM + hex), and the legacy CryptoAPI hash objects
 `CryptCreateHash` / `CryptHashData` / `CryptGetHashParam` /
