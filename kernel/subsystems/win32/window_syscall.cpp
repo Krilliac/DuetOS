@@ -3519,8 +3519,9 @@ void TrackPopupCancelByOwner(u64 pid)
     if (need_close_menu)
     {
         // Close the kernel menu since its owner is gone. Done
-        // outside g_tp_lock to keep lock ordering simple
-        // (compositor lock vs. tp_lock — never both at once).
+        // outside g_tp_lock: the order is CompositorLock, then
+        // g_tp_lock (TrackPopupMenuCancelled takes it under the
+        // compositor lock), never the other way round.
         CompositorLock();
         if (MenuIsOpen() && MenuContext() == kTrackPopupSentinelCtx)
         {
