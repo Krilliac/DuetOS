@@ -74,6 +74,7 @@ u64 g_now = 0;
 u64 g_ns_step = 1000;
 bool g_stall = false;       // HEAD never moves
 bool g_drop_stores = false; // HEAD moves, MI_STORE_DWORD_IMM does nothing
+bool g_drop_2d = false;     // HEAD moves, the 2D commands do nothing
 
 u32 Reg(u64 offset)
 {
@@ -151,6 +152,8 @@ void ExecBatch(u64 addr)
 
 void ExecColorBlt(const u32* c)
 {
+    if (g_drop_2d)
+        return;
     const u32 pitch = c[1] & 0xFFFFu;
     const u64 base = c[4] | (static_cast<u64>(c[5]) << 32);
     for (u32 y = c[2] >> 16; y < c[3] >> 16; ++y)
@@ -215,6 +218,7 @@ void ResetWorld(usize bar_bytes)
     g_ns_step = 1000;
     g_stall = false;
     g_drop_stores = false;
+    g_drop_2d = false;
     g_gpu = {};
     g_gpu.vendor_id = kVendorIntel;
     g_gpu.device_id = 0x1916; // Skylake GT2
@@ -226,8 +230,12 @@ void ResetWorld(usize bar_bytes)
 
 constexpr usize kFullBar = 16u * 1024u * 1024u;
 
-void ExpectForcewakeReleased()
+// Nobody can use the ring any more: it is stopped and the GT may sleep.
+void ExpectRingGivenUp()
 {
+    EXPECT_FALSE(intel::IsBroughtUp());
+    EXPECT_FALSE(intel::IntelBltColorFillVerified());
+    EXPECT_EQ(Reg(kHwCtl) & 1u, 0u);
     EXPECT_EQ(Reg(kHwFwRenderReq), kHwFwRelease);
     EXPECT_EQ(Reg(kHwFwGtReq), kHwFwRelease);
 }
@@ -241,20 +249,30 @@ void TestForcewakeReleasedWhenTheRingIsGivenUp()
     g_stall = true;
     g_ns_step = 60ull * 1000 * 1000;
     EXPECT_FALSE(intel::Bringup(g_gpu).has_value());
-    ExpectForcewakeReleased();
+    ExpectRingGivenUp();
 
-    // A working ring keeps the GT awake.
+    // A ring whose fills work keeps the GT awake. Only Bringup ran here: a
+    // release build has no boot self-test.
     ResetWorld(kFullBar);
     EXPECT_TRUE(intel::Bringup(g_gpu).has_value());
+    EXPECT_TRUE(intel::IsBroughtUp());
+    EXPECT_TRUE(intel::IntelBltColorFillVerified());
     EXPECT_EQ(Reg(kHwFwRenderAck) & 1u, 1u);
     EXPECT_EQ(Reg(kHwFwGtAck) & 1u, 1u);
 
-    // It moves HEAD, but the store never lands: the self-test gives it up.
+    // It moves HEAD, but the store never lands.
+    ResetWorld(kFullBar);
     g_drop_stores = true;
-    intel::IntelRcsRingSelfTest();
-    EXPECT_FALSE(intel::IsBroughtUp());
-    EXPECT_EQ(Reg(kHwCtl) & 1u, 0u);
-    ExpectForcewakeReleased();
+    EXPECT_FALSE(intel::Bringup(g_gpu).has_value());
+    ExpectRingGivenUp();
+
+    // The store lands, but the ring drops 2D commands: no fill can use it.
+    ResetWorld(kFullBar);
+    g_drop_2d = true;
+    EXPECT_FALSE(intel::Bringup(g_gpu).has_value());
+    ExpectRingGivenUp();
+    intel::IntelRcsRingSelfTest(); // it reports, it does not start the ring again
+    ExpectRingGivenUp();
 
     // A later probe times out.
     ResetWorld(kFullBar);
@@ -262,7 +280,41 @@ void TestForcewakeReleasedWhenTheRingIsGivenUp()
     g_stall = true;
     g_ns_step = 60ull * 1000 * 1000;
     EXPECT_EQ(intel::IntelBatchExecProbe(0xBA7C0DE5u), 0xFFFFFFFFu);
-    ExpectForcewakeReleased();
+    ExpectRingGivenUp();
+}
+
+// A drivers/gpu restart runs GpuInit, and so Bringup, again. A ring that was
+// given up stays given up: no register write, no forcewake, no new ring page.
+void TestRingGivenUpStaysGivenUpAfterARestart()
+{
+    for (const bool late : {false, true})
+    {
+        ResetWorld(kFullBar);
+        g_drop_2d = !late;
+        (void)intel::Bringup(g_gpu);
+        if (late)
+        {
+            // Verified at boot, then a submission times out.
+            EXPECT_TRUE(intel::IsBroughtUp());
+            g_stall = true;
+            g_ns_step = 60ull * 1000 * 1000;
+            EXPECT_EQ(intel::IntelBatchExecProbe(0xBA7C0DE5u), 0xFFFFFFFFu);
+        }
+        ExpectRingGivenUp();
+
+        // The GPU works now, so only the driver's own memory can refuse.
+        g_stall = false;
+        g_drop_2d = false;
+        g_ns_step = 1000;
+        const std::vector<u8> bar_before = g_bar;
+        const usize pages_before = g_dma.size();
+        const auto again = intel::Bringup(g_gpu);
+        EXPECT_FALSE(again.has_value());
+        EXPECT_TRUE(!again.has_value() && again.error() == duetos::core::ErrorCode::Unsupported);
+        ExpectRingGivenUp();
+        EXPECT_TRUE(g_bar == bar_before);
+        EXPECT_EQ(g_dma.size(), pages_before);
+    }
 }
 
 // The ring, the store target and the batch are all found through the GGTT.
@@ -441,6 +493,7 @@ void IntelGscFwLog(const IntelGscFwParsed&) {}
 int main()
 {
     TestForcewakeReleasedWhenTheRingIsGivenUp();
+    TestRingGivenUpStaysGivenUpAfterARestart();
     TestRingRunsThroughTheGgtt();
     TestRingIsNotTouchedWithoutTheGgtt();
     TestFillsSurviveTheRingWrapping();
