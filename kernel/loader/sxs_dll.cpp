@@ -47,43 +47,13 @@ u64 FindInSet(const DllSet& set, const char* dll_name)
 {
     if (set.images == nullptr || set.count == nullptr || dll_name == nullptr)
         return 0;
-    // Strip a trailing ".dll" from the wanted name once.
-    char want[64];
-    u32 n = 0;
-    while (dll_name[n] != '\0' && n < sizeof(want) - 1)
-    {
-        want[n] = dll_name[n];
-        ++n;
-    }
-    want[n] = '\0';
-    if (n >= 4 && want[n - 4] == '.' && AsciiLower(want[n - 3]) == 'd' && AsciiLower(want[n - 2]) == 'l' &&
-        AsciiLower(want[n - 1]) == 'l')
-    {
-        want[n - 4] = '\0';
-    }
-
     for (u64 i = 0; i < *set.count; ++i)
     {
         const core::DllImage& img = set.images[i];
         if (!img.has_exports)
             continue;
-        const char* have = core::PeExportsDllName(img.exports);
-        if (have == nullptr)
-            continue;
-        char other[64];
-        u32 m = 0;
-        while (have[m] != '\0' && m < sizeof(other) - 1)
-        {
-            other[m] = have[m];
-            ++m;
-        }
-        other[m] = '\0';
-        if (m >= 4 && other[m - 4] == '.' && AsciiLower(other[m - 3]) == 'd' && AsciiLower(other[m - 2]) == 'l' &&
-            AsciiLower(other[m - 1]) == 'l')
-        {
-            other[m - 4] = '\0';
-        }
-        if (NameCiEqual(want, other))
+        // Compared in place: an import may be 255 characters long.
+        if (core::detail::PeDllStemEqCi(core::PeExportsDllName(img.exports), dll_name))
             return img.base_va;
     }
     return 0;
@@ -451,26 +421,7 @@ bool CandidateEatMatchesName(const u8* bytes, u64 len, const char* want_name)
     const char* have = core::PeExportsDllName(exp);
     if (have == nullptr || have[0] == '\0')
         return true;
-    auto strip_dll = [](const char* src, char(&dst)[64])
-    {
-        u32 n = 0;
-        while (src[n] != '\0' && n < sizeof(dst) - 1)
-        {
-            dst[n] = src[n];
-            ++n;
-        }
-        dst[n] = '\0';
-        if (n >= 4 && dst[n - 4] == '.' && AsciiLower(dst[n - 3]) == 'd' && AsciiLower(dst[n - 2]) == 'l' &&
-            AsciiLower(dst[n - 1]) == 'l')
-        {
-            dst[n - 4] = '\0';
-        }
-    };
-    char a[64];
-    char b[64];
-    strip_dll(have, a);
-    strip_dll(want_name, b);
-    return NameCiEqual(a, b);
+    return core::detail::PeDllStemEqCi(have, want_name);
 }
 
 } // namespace

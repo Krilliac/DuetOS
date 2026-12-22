@@ -627,7 +627,6 @@ void PatchModuleTlsIndex(duetos::mm::AddressSpace*, u64, u64, u64, u32) {}
 
 #include "dlc_ascii_to_lower.inc"
 #include "dlc_dll_name_eq.inc"
-#include "dlc_trim_dll_suffix.inc"
 #include "dlc_tid_matches_owner.inc"
 #include "dlc_is_dll_visible_to_tid.inc"
 #include "dlc_assign_next_module_id.inc"

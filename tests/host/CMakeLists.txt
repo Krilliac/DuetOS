@@ -3068,7 +3068,6 @@ host_kernel_function(
 set(_dlc_proc_funcs
     "inline char AsciiToLower:dlc_ascii_to_lower"
     "bool DllNameEq:dlc_dll_name_eq"
-    "void TrimDllSuffix:dlc_trim_dll_suffix"
     "bool TidMatchesOwner:dlc_tid_matches_owner"
     "bool IsDllVisibleToTid:dlc_is_dll_visible_to_tid"
     "u32 AssignNextModuleIdLocked:dlc_assign_next_module_id"
