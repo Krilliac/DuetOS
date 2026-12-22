@@ -357,7 +357,7 @@ volumes and native DuetFS v9 are live — see [VFS](../filesystem/VFS.md),
   non-destructive proof ladder is in the notes page.
 - **Blocks:** GPU-accelerated GDI paint (Track 4 → T4-03), DirectX
   real-device backends, multi-monitor mode-set.
-- **Owner:** `kernel/drivers/gpu/intel_gpu.{h,cpp}` + a new GGTT/BLT unit.
+- **Owner:** `kernel/drivers/gpu/intel_{gpu,ggtt,gpu_cmds,forcewake,display}.{h,cpp}`.
 
 ### Brightness — per-vendor register backlight
 
@@ -498,8 +498,8 @@ call sites remain in `kernel/`).
   — D3D9/D3D12 not re-checked); remaining is a DXBC->SPIR-V transpiler so
   draws use the now-live in-kernel SPIR-V interpreter (see
   [Vulkan ICD](../subsystems/Vulkan-ICD.md)) plus coverage of unsupported
-  opcodes (backlog: `drivers-gpu-graphics:wait-fences-nonblocking` for the
-  related Vulkan fence residual), geometry/hull/domain/compute shaders,
+  opcodes (related: `VkWaitForFences` is a polled yield loop, GAP in
+  `graphics_vk.cpp`), geometry/hull/domain/compute shaders,
   multi-stream input, D3D9 fixed-function lighting,
   real GPU command-ring submission.
 - **Blocks on:** per-vendor GPU drivers landing real
@@ -520,7 +520,7 @@ call sites remain in `kernel/`).
 ### Windowing — modal dialogs, common controls
 
 - **Landed (Waves 20–22 — kernel controls + ring-3 syscall + DLL thunks):** `kernel/subsystems/win32/win32_controls.{h,cpp}` lands freestanding menubar/accelerator trees (`WinMenuBar`), modal dialog Tab/radio/EndDialog state machine (`ModalDialogState`), scrollbar thumb/drag math (`ScrollBarInfo`), and multi-thread message queue routing + `AttachThreadInput` (`ThreadQueueRouter`, `[win32-controls-selftest] PASS`, `tests/host/test_win32_controls_wave20.cpp`), extended in Wave 21 with `kernel/subsystems/win32/controls_dispatch.{h,cpp}` (`ControlsDispatchRegistry`, PID-isolated menus/dialogs/scrollbars/thread queues, `ControlsCleanupProcess` reap in `process.cpp`, `[controls-dispatch-selftest] PASS`), and wired end-to-end across ring 3 in Wave 22 via `SYS_WIN_CONTROLS_DISPATCH = 236` (`kernel/subsystems/win32/controls_syscall.{h,cpp}`, `userland/libs/user32/user32.c`, `userland/libs/comctl32/comctl32.c`, `[controls-syscall-selftest] PASS`, `tests/host/test_win32_controls_syscall_wave22.cpp`).
-- **Residual:** expand common-control visual rendering richness, and confirm the real-mouse `SYS_WIN_TRACK_POPUP` path honours the `TPM_LEFTBUTTON`/`TPM_RIGHTBUTTON` filter (the filter already exists for `ClickPoint` selection in `controls_syscall.cpp`, and `user32` `TrackPopupMenu` routes through the controls syscall; the `user32.c` comment calling those bits "inert" is stale). See [`Compositor`](../subsystems/Compositor.md) §"Popup Menus" for live state.
+- **Residual:** expand common-control visual rendering richness. `SYS_WIN_TRACK_POPUP` (`window_syscall.cpp`) ignores `TPM_LEFTBUTTON`/`TPM_RIGHTBUTTON` for real mouse clicks; only the `controls_syscall.cpp` `ClickPoint` path filters by button. See [`Compositor`](../subsystems/Compositor.md) §"Popup Menus" for live state.
 
 ### TCP BBR congestion control
 
@@ -569,7 +569,7 @@ managed PE's entry point is a stub that hands control to a runtime. Supporting
 it is not a DLL surface to fill in but a **runtime to host** — metadata and IL
 parsing, a JIT or interpreter, a garbage collector, and the CLR's own threading
 and exception models layered on top of the SEH work already landed. Every other
-open Win32 item (console, fibers, D3D9, DirectWrite; COM and SxS manifests
+open Win32 item (D3D9, DirectWrite; console, fibers, COM and SxS manifests
 have landed) is
 bounded by "implement these functions"; this one is bounded by "implement
 another language runtime", and is a multi-session project of its own.
@@ -627,15 +627,18 @@ fault→fix→re-run loop, `tools/test/run-exe.sh` + `peexec=`, using the
    disk-write self-tests and a wild-LBA FAT read (the known transient
    emulated-block flake) — triage those here, where the FAT image work
    is. (unverified 2026-12-19: needs a run/hardware)
-3. **OpenGL.** `OPENGL32` is a freestanding software GL 1.1
-   (`opengl32.c` / `opengl32_32.c`: WGL, matrix stacks, Z-buffer, textures,
-   blending, `SYS_GDI_BITBLT` present). Remaining: GL > 1.1
-   (shaders/extensions), the in-kernel Vulkan ICD path, and verification
+3. **OpenGL.** 32-bit `OPENGL32` (`opengl32_32.c`) is a software GL 1.1
+   presenting with `SYS_GDI_BITBLT` (the target game's path). 64-bit
+   `OPENGL32` (`opengl32.c`) exposes GL 1.1-3.3 state on a software
+   rasterizer presenting with `VkOp_PresentClient`; `glCompileShader` reports
+   success but GLSL is neither compiled nor run. Remaining: GL > 1.1 for
+   32-bit, GLSL execution, the in-kernel Vulkan ICD path, and verification
    that the target game actually renders.
 4. **WSOCK32 / WININET** (realm/login networking) and **FMOD** audio —
    later rungs once it renders. (`ws2_32` — `wsock32` is aliased to it —
    `wininet` and `winmm` 32-bit DLLs landed; `wsock32`-only exports such as
-   `WSARecvEx` / `AcceptEx` / `TransmitFile` are unverified; FMOD, a
+   `WSARecvEx` / `AcceptEx` / `TransmitFile` are MISSING (no export in
+   `ws2_32`); FMOD, a
    third-party bundled DLL, runs as-is but is untested.)
 
 ### Socket lifetime — concurrent runtime soak (residual)
@@ -651,12 +654,9 @@ and [Win32 PE Subsystem](../subsystems/Win32-PE-Subsystem.md); the remaining
 *Cooperative cancellation of blocked user waits* above.)
 
 - **Residual:** runtime concurrent socket open/close/I/O stress validation
-  under multi-vCPU boot beyond the host contract checks. Also open:
-  `SO_KEEPALIVE` / `TCP_NODELAY` are accepted but not plumbed to TCP
-  (`tcp::SetKeepAlive` has no caller; nothing in TCP reads `opt_tcp_nodelay`;
-  no Nagle or sender SWS avoidance) (backlog: `net-core:so-keepalive-nodelay-unplumbed`,
-  `markers-sweep:tcp-keepalive-seam-unwired`,
-  `linux-subsystem-syscalls:so-keepalive-dropped`).
+  under multi-vCPU boot beyond the host contract checks. `TCP_KEEPIDLE` /
+  `TCP_KEEPINTVL` / `TCP_KEEPCNT` are accepted and dropped (GAP in
+  `syscall_socket.cpp`).
 
 ### Chrome tactility (Pass A) - residual
 
@@ -701,14 +701,12 @@ see [`AppWidgets`](../subsystems/AppWidgets.md).
 
 (Argon2id password hashing and durable per-install sealed persistence for both
 `AUTH.DUE` and `RBAC.DUE` have landed — see [Sealing](../security/Sealing.md)
-and [RBAC and Elevation](../security/RBAC-and-Elevation.md); the wiki's KDF
-  memory claim drifts from the code, backlog:
-  `security-crypto:kdf-memory-cap-and-doc-drift`.)
+and [RBAC and Elevation](../security/RBAC-and-Elevation.md).)
 
 - **v1 — First-boot installer flow.** Replace the per-boot random
-  admin one-time password (deep-pass A-S3; printed to COM1 only, never
-  to the console) with a userland
-  install wizard launched by init when the system volume has no sealed store yet (no `AUTH.DUE`).
+  admin one-time password (deep-pass A-S3; printed to COM1 and shown on
+  the local login screen until it is changed; never written to klog) with a
+  userland install wizard launched by init when the system volume has no sealed store yet (no `AUTH.DUE`).
 
 ### Network Status — real RF scan
 
