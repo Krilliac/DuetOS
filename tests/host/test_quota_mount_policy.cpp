@@ -44,6 +44,7 @@ namespace
 u32 g_uid = 1000u;
 u64 g_now = 100u;         // scheduler ticks, restart at each boot
 u64 g_wall = 1800000000u; // wall-clock seconds, keeps going across boots
+void (*g_after_table_unlock)() = nullptr; // another task running right there, once
 } // namespace
 
 // ----- kernel services the sliced mount code and the policy need -------------
@@ -78,7 +79,14 @@ IrqFlags SpinLockAcquire(SpinLock&)
 {
     return IrqFlags{};
 }
-void SpinLockRelease(SpinLock&, IrqFlags) {}
+void SpinLockRelease(SpinLock&, IrqFlags)
+{
+    if (void (*other)() = g_after_table_unlock)
+    {
+        g_after_table_unlock = nullptr;
+        other();
+    }
+}
 } // namespace duetos::sync
 
 namespace duetos::fs::fat32
@@ -237,6 +245,39 @@ void TestMountAppliesQuota()
     EXPECT_TRUE(Write(QuotaHookBackend::RamVol, 0u, 0u, 65536u));
 }
 
+void MountOtherVolume()
+{
+    EXPECT_TRUE(Mount("/disk/0", dfs::FsType::Fat32, 1u) != dfs::kInvalidMountId);
+}
+void UnmountFirst()
+{
+    EXPECT_TRUE(dfs::VfsUmount(0u));
+}
+
+// A mount point is unmounted and mounted again by two tasks at once: the
+// policy hears of the changes in the wrong order and must still end up on the
+// volume that is mounted.
+void TestRemountRace()
+{
+    Reboot();
+    EXPECT_EQ(QuotaPolicyEnable("/disk/0"), QuotaPolicyStatus::Ok);
+    EXPECT_EQ(QuotaPolicySetLimit("/disk/0", 1000u, 0u, 4096u, 0u, 0u), QuotaPolicyStatus::Ok);
+    const dfs::MountId id = Mount("/disk/0", dfs::FsType::Fat32, 0u);
+    EXPECT_FALSE(Write(QuotaHookBackend::Fat32, 0u, 0u, 4097u));
+    // The new mount is reported before the old mount's removal.
+    g_after_table_unlock = &MountOtherVolume;
+    EXPECT_TRUE(dfs::VfsUmount(id));
+    EXPECT_FALSE(Write(QuotaHookBackend::Fat32, 1u, 0u, 4097u));
+    EXPECT_TRUE(Write(QuotaHookBackend::Fat32, 0u, 0u, 65536u));
+
+    // The removal is reported before the mount it removes.
+    Reboot();
+    EXPECT_EQ(QuotaPolicyEnable("/disk/0"), QuotaPolicyStatus::Ok);
+    g_after_table_unlock = &UnmountFirst;
+    (void)Mount("/disk/0", dfs::FsType::Fat32, 0u);
+    EXPECT_EQ(QuotaBridgeMountCount(), 0u);
+}
+
 void TestDefaultOff()
 {
     Reboot();
@@ -390,6 +431,7 @@ void TestCreateChargeAndRefund()
 int main()
 {
     TestMountAppliesQuota();
+    TestRemountRace();
     TestDefaultOff();
     TestEnableAfterMountAndDisable();
     TestUnsupportedBackendRefused();

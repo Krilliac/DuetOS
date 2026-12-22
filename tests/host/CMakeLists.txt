@@ -11603,3 +11603,24 @@ target_sources(
 
 # c-quota review: open(O_TRUNC) on FAT32 refunds the freed blocks (CQ-7).
 host_kernel_function(ramvol_vfs_quota_lg subsystems/linux/syscall_file.cpp "i64 OpenOnFat32VolumeOnce" rvq_open_fat32_once)
+
+# c-quota second review: the volume lookup and the system-write mark under the
+# unlinked-while-open quota cases are the kernel's own.
+host_kernel_function(fat32_concurrency_wave14 fs/quota_policy_kernel.cpp "u32 QuotaPolicyFat32Index" cq_fat32_index)
+host_kernel_function(fat32_concurrency_wave14 fs/quota_policy_kernel.cpp "bool QuotaPolicySystemWrite" cq_system_write)
+
+# truncate(2) on FAT32 under the real quota policy.
+target_sources(test_ramvol_vfs_quota_lg PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/fs/quota_policy.cpp")
+
+# The /QUOTA.DAT flush task: retry back-off, one warning per failure streak, and
+# idle once there is nothing left to keep.
+add_host_test(quota_flush_task)
+target_compile_definitions(test_quota_flush_task PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_quota_flush_task
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/quota.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/quota_bridge.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/quota_policy.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/quota_policy_kernel.cpp"
+)

@@ -35,6 +35,7 @@
 #include "fs/page_cache_identity.h"
 #include "fs/quota.h"
 #include "fs/quota_bridge.h"
+#include "fs/quota_policy.h"
 #include "fs/tmpfs.h"
 #include "fs/vfs.h"
 #include "log/klog.h"
@@ -837,6 +838,35 @@ constinit sched::Mutex g_vfs_quota_locks[kVfsQuotaLockBuckets] = {};
 
 // Real RamVol (kernel/fs/tmpfs.cpp) verbatim.
 #include "../../kernel/fs/tmpfs.cpp"
+
+// The quota policy's kernel services.
+namespace
+{
+bool g_system_write_active = false; // some task is inside a SystemFileWriteScope
+} // namespace
+namespace duetos::fs::quota
+{
+u32 QuotaPolicyCallerUid()
+{
+    return g_test_uid;
+}
+u64 QuotaPolicyNow()
+{
+    return 100u;
+}
+u64 QuotaPolicyWallSeconds()
+{
+    return 1800000000u;
+}
+u32 QuotaPolicyFat32Index(const void*)
+{
+    return 0u;
+}
+bool QuotaPolicySystemWrite(const void*)
+{
+    return g_system_write_active;
+}
+} // namespace duetos::fs::quota
 
 namespace duetos::subsystems::linux
 {
@@ -1947,6 +1977,36 @@ void TestDualS22ExfatReadPathPinned()
     EXPECT_EQ(fs::exfat::g_exfat_unpinned_calls, 0u);
 }
 
+// truncate(2) on FAT32 while another task is inside a system-file write (the
+// quota file's own flush, say): that write's exemption is not the caller's.
+void TestTruncateDuringSystemWrite()
+{
+    namespace q = fs::quota;
+    ResetQuotaWorld();
+    g_test_uid = 1000u;
+    EXPECT_EQ(q::QuotaPolicyEnable("/disk/0"), q::QuotaPolicyStatus::Ok);
+    q::QuotaPolicyOnMount("/disk/0", fs::FsType::Fat32, 0u);
+    EXPECT_EQ(q::QuotaPolicySetLimit("/disk/0", 1000u, 0u, 8192u, 0u, 0u), q::QuotaPolicyStatus::Ok);
+    const auto used = []() -> u64
+    {
+        q::QuotaPolicyMount m{};
+        EXPECT_TRUE(q::QuotaPolicyGet(0u, &m));
+        return m.users[0].blocks_used;
+    };
+    g_system_write_active = true;
+    const u64 path = reinterpret_cast<u64>("/disk/0/qs");
+    EXPECT_EQ(DoTruncate(path, 8192u), 0);
+    EXPECT_EQ(used(), 2u);
+    EXPECT_EQ(DoTruncate(path, 8193u), -122);
+    EXPECT_EQ(g_fat_file.size(), std::size_t{8192});
+    EXPECT_EQ(DoTruncate(path, 0u), 0);
+    EXPECT_EQ(used(), 0u);
+    g_system_write_active = false;
+    q::QuotaPolicyResetAll();
+    q::g_quota_hooks = nullptr;
+    ResetQuotaWorld();
+}
+
 // LG-13: the backend mutators report creates and deletes to the quota hooks.
 struct QuotaTally
 {
@@ -2043,6 +2103,7 @@ int main()
     TestConcurrentRamVolNodeAndQuotaStress();
     TestDualS22ExfatReadPathPinned();
     TestRamVolQuotaHooks();
+    TestTruncateDuringSystemWrite();
     TestKernelCallerNotCharged();
     return duetos_host_test::finish_main("ramvol_vfs_quota_lg");
 }

@@ -38,6 +38,7 @@
 #include "proc/credentials.h"
 #include "proc/process.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -47,6 +48,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace
@@ -253,9 +255,9 @@ namespace duetos::debug
 void ProbeFire(ProbeId, u64, u64) {}
 } // namespace duetos::debug
 
-// The disk quota policy's kernel services. QuotaPolicyCallerUid is the real
-// one, sliced from fs/quota_policy_kernel.cpp: g_quota_caller stands for the
-// running task's Process (nullptr = a kernel task).
+// The disk quota policy's kernel services: the clock is a stub, the rest is
+// sliced from fs/quota_policy_kernel.cpp. g_quota_caller stands for the running
+// task's Process (nullptr = a kernel task).
 namespace
 {
 duetos::core::Process* g_quota_caller = nullptr;
@@ -287,19 +289,8 @@ u64 QuotaPolicyWallSeconds()
 {
     return 1800000000u;
 }
-u32 QuotaPolicyFat32Index(const void* volume)
-{
-    for (u32 i = 0; i < fat32::Fat32VolumeCount(); ++i)
-    {
-        if (fat32::Fat32Volume(i) == volume)
-            return i;
-    }
-    return ~0u;
-}
-bool QuotaPolicySystemWrite(const void*)
-{
-    return false;
-}
+#include "cq_fat32_index.inc"
+#include "cq_system_write.inc"
 } // namespace duetos::fs::quota
 
 // =========================================================================
@@ -1162,6 +1153,198 @@ void TestQuotaKernelCallers()
     (void)Fat32Shutdown();
 }
 
+// ----- quota of a file that is unlinked while still open ---------------------
+
+std::vector<std::pair<u64, u64>> g_held; // file identities an open handle names
+
+bool HeldProbe(u64 pos, u64 gen)
+{
+    return std::find(g_held.begin(), g_held.end(), std::make_pair(pos, gen)) != g_held.end();
+}
+
+// One FAT32 volume with a quota on uid 0, used by a uid 0 program.
+struct QuotaVolume
+{
+    u32 idx = 0u;
+    const Volume* v = nullptr;
+    duetos::fs::quota::QuotaHookTarget vol{duetos::fs::quota::QuotaHookBackend::Fat32, 0u, nullptr};
+    duetos::core::Process program{};
+    std::vector<char> body = std::vector<char>(8192u, 'q');
+
+    explicit QuotaVolume(u64 hard_bytes)
+    {
+        namespace q = duetos::fs::quota;
+        u32 other_idx = 0u;
+        const Volume* other = nullptr;
+        MountTwoVolumes(&idx, &other_idx, &v, &other);
+        vol.handle = idx;
+        g_held.clear();
+        EXPECT_TRUE(Fat32RegisterIdentityProbe(&HeldProbe));
+        q::QuotaPolicyResetAll();
+        q::QuotaBridgeResetAll();
+        q::QuotaResetAll();
+        EXPECT_EQ(q::QuotaPolicyEnable("/disk/0"), q::QuotaPolicyStatus::Ok);
+        q::QuotaPolicyOnMount("/disk/0", duetos::fs::FsType::Fat32, idx);
+        EXPECT_EQ(q::QuotaPolicySetLimit("/disk/0", 0u, 0u, hard_bytes, 0u, 100u), q::QuotaPolicyStatus::Ok);
+        g_quota_caller = &program;
+    }
+    ~QuotaVolume()
+    {
+        g_held.clear();
+        duetos::fs::quota::QuotaPolicyResetAll();
+        duetos::fs::quota::g_quota_hooks = nullptr;
+        g_quota_caller = nullptr;
+        (void)Fat32Shutdown();
+    }
+    QuotaVolume(const QuotaVolume&) = delete;
+    QuotaVolume& operator=(const QuotaVolume&) = delete;
+
+    // Charge and create, as the write routes do; the file is then held open.
+    DirEntry CreateHeld(const char* path, u64 bytes)
+    {
+        EXPECT_TRUE(duetos::fs::quota::QuotaHookCharge(vol, 0u, 0u, bytes));
+        EXPECT_EQ(Fat32CreateAtPath(v, path, body.data(), bytes), static_cast<i64>(bytes));
+        DirEntry e{};
+        EXPECT_TRUE(Fat32LookupPath(v, path, &e));
+        g_held.emplace_back(e.slot_pos, e.slot_gen);
+        return e;
+    }
+    // The last handles close; the next FAT32 operation of any task reaps.
+    void CloseAllAndReap()
+    {
+        g_held.clear();
+        duetos::core::Process* const caller = g_quota_caller;
+        g_quota_caller = nullptr;
+        Fat32ReapUnreferenced(v);
+        g_quota_caller = caller;
+    }
+    u64 Used(bool files) const
+    {
+        duetos::fs::quota::QuotaPolicyMount m{};
+        EXPECT_TRUE(duetos::fs::quota::QuotaPolicyGet(0u, &m));
+        return files ? m.users[0].inodes_used : m.users[0].blocks_used;
+    }
+};
+
+// The temp-file idiom: create, unlink, write, shrink, close.
+void TestQuotaTempFile()
+{
+    namespace q = duetos::fs::quota;
+    QuotaVolume w(8192u);
+    const DirEntry e = w.CreateHeld("TMP.BIN", 0u);
+    EXPECT_TRUE(Fat32DeleteAtPath(w.v, "TMP.BIN"));
+    EXPECT_EQ(w.Used(true), 0u);
+    EXPECT_TRUE(q::QuotaHookCharge(w.vol, 0u, 0u, 8192u));
+    EXPECT_EQ(Fat32AppendAtSlot(w.v, e.slot_pos, e.slot_gen, w.body.data(), 8192u), 8192);
+    // Open, it takes disk space and counts.
+    EXPECT_EQ(w.Used(false), 2u);
+    EXPECT_FALSE(q::QuotaHookCharge(w.vol, 0u, 0u, 1u));
+    // ftruncate: the freed block comes back once, not again at the close.
+    EXPECT_EQ(Fat32TruncateAtSlot(w.v, e.slot_pos, e.slot_gen, 4096u), 4096);
+    q::QuotaHookRelease(w.vol, q::kQuotaCallerUid, 0u, 8192u, 4096u);
+    EXPECT_EQ(w.Used(false), 1u);
+
+    w.CloseAllAndReap();
+    DirEntry gone{};
+    EXPECT_FALSE(Fat32EntryAtSlot(w.v, e.slot_pos, e.slot_gen, &gone));
+    EXPECT_EQ(w.Used(false), 0u);
+    EXPECT_TRUE(q::QuotaHookCharge(w.vol, 0u, 0u, 8192u));
+}
+
+// Data written before the unlink stays counted until its clusters are freed,
+// also when the task that frees them is inside a system-file write.
+void TestQuotaUnlinkHeldFile()
+{
+    QuotaVolume w(1u << 20);
+    (void)w.CreateHeld("HELD.BIN", 8192u);
+    EXPECT_TRUE(Fat32DeleteAtPath(w.v, "HELD.BIN"));
+    EXPECT_EQ(w.Used(true), 0u);
+    EXPECT_EQ(w.Used(false), 2u);
+
+    bool owns = false;
+    const u32 slot = internal::Fat32ScopeLockVolume(w.v, &owns);
+    internal::Fat32SystemWriteEnter(slot);
+    w.CloseAllAndReap();
+    internal::Fat32SystemWriteLeave(slot);
+    if (owns)
+        internal::Fat32ScopeUnlockVolume(slot);
+    EXPECT_EQ(w.Used(false), 0u);
+}
+
+// A rename over a file that is still open.
+void TestQuotaOverwriteHeldFile()
+{
+    QuotaVolume w(1u << 20);
+    (void)w.CreateHeld("NEW.BIN", 4096u);
+    g_held.clear();
+    (void)w.CreateHeld("OLD.BIN", 8192u);
+    EXPECT_TRUE(Fat32RenameAtPathOverwrite(w.v, "NEW.BIN", "OLD.BIN"));
+    EXPECT_EQ(w.Used(true), 1u);
+    EXPECT_EQ(w.Used(false), 3u);
+    w.CloseAllAndReap();
+    EXPECT_EQ(w.Used(false), 1u);
+}
+
+// More open files unlinked than the orphan table holds: the one without a row
+// is freed, and refunded, at once.
+void TestQuotaOrphanTableFull()
+{
+    constexpr u32 kFiles = 17u; // kTrackOrphanCap (fat32_write.cpp) + 1
+    QuotaVolume w(1u << 20);
+    char name[] = "FA.BIN";
+    for (u32 i = 0; i < kFiles; ++i)
+    {
+        name[1] = static_cast<char>('A' + i);
+        (void)w.CreateHeld(name, 4096u);
+    }
+    for (u32 i = 0; i < kFiles; ++i)
+    {
+        name[1] = static_cast<char>('A' + i);
+        EXPECT_TRUE(Fat32DeleteAtPath(w.v, name));
+    }
+    EXPECT_EQ(w.Used(true), 0u);
+    EXPECT_EQ(w.Used(false), 16u);
+    w.CloseAllAndReap();
+    EXPECT_EQ(w.Used(false), 0u);
+}
+
+// Dropping the volume ends every unlinked file on it, open or not.
+void TestQuotaForgetVolumeWithOrphans()
+{
+    QuotaVolume w(1u << 20);
+    (void)w.CreateHeld("ONE.BIN", 4096u);
+    (void)w.CreateHeld("TWO.BIN", 8192u);
+    EXPECT_TRUE(Fat32DeleteAtPath(w.v, "ONE.BIN"));
+    EXPECT_TRUE(Fat32DeleteAtPath(w.v, "TWO.BIN"));
+    EXPECT_EQ(w.Used(false), 3u);
+    g_held.erase(g_held.begin()); // ONE is closed, TWO is still open
+    EXPECT_TRUE(Fat32ForgetVolume(0u));
+    EXPECT_EQ(w.Used(false), 0u);
+}
+
+// An unlinked file does not outlive the boot, so the saved usage leaves it out
+// however the machine stops; a mount that finds it still open counts it again.
+void TestQuotaSavedUsageLeavesOutOrphans()
+{
+    namespace q = duetos::fs::quota;
+    QuotaVolume w(1u << 20);
+    (void)w.CreateHeld("KEEP.BIN", 4096u);
+    (void)w.CreateHeld("TMP.BIN", 8192u);
+    EXPECT_TRUE(Fat32DeleteAtPath(w.v, "TMP.BIN"));
+    EXPECT_EQ(w.Used(false), 3u);
+    static char text[q::kQuotaPolicyTextCap];
+    const u32 len = q::QuotaPolicySerialize(text, sizeof(text));
+    const std::string saved(text, len);
+    EXPECT_STREQ(saved.c_str(), "DQ1\nv /disk/0\nu 0 0 256 0 100 1 1 0 0\n");
+
+    q::QuotaPolicyOnUmount("/disk/0");
+    EXPECT_EQ(w.Used(false), 1u);
+    q::QuotaPolicyOnMount("/disk/0", duetos::fs::FsType::Fat32, w.idx);
+    EXPECT_EQ(w.Used(false), 3u);
+    w.CloseAllAndReap();
+    EXPECT_EQ(w.Used(false), 1u);
+}
+
 } // namespace
 
 int main()
@@ -1174,5 +1357,11 @@ int main()
     TestConcurrentVolumeGuardVsForgetShutdownStress();
     TestQuotaHooks();
     TestQuotaKernelCallers();
+    TestQuotaTempFile();
+    TestQuotaUnlinkHeldFile();
+    TestQuotaOverwriteHeldFile();
+    TestQuotaOrphanTableFull();
+    TestQuotaForgetVolumeWithOrphans();
+    TestQuotaSavedUsageLeavesOutOrphans();
     return ::duetos_host_test::finish_main("fat32_concurrency_wave14");
 }
