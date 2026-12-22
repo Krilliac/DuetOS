@@ -18,8 +18,8 @@
  * Pure-ASCII strings (the common case) are detected once and cached on
  * the JsString, after which units == bytes and every map is O(1).
  *
- * Cost: a non-ASCII index map walks from the character looked up last, or
- * from the start when the target lies before it (no index table). Ask
+ * Cost: a non-ASCII index map walks from the character looked up last, forwards
+ * or backwards, or from the start when that is nearer (no index table). Ask
  * JsStrSeekUnits / JsStrSeekBytes for that distance BEFORE the map and charge
  * it to the script (ChargeUnitSeek in builtins.cpp); callers that walk a
  * whole string should iterate with Utf16Cursor.
@@ -146,13 +146,40 @@ inline u32 JsStrUnitLen(const JsString* s)
     return s->unitLen;
 }
 
+// Start of the sequence that ends at `i` (i > 0, on a sequence boundary). A
+// byte that is no continuation byte always starts a sequence, so the nearest
+// one before `i` tells: either its sequence ends at `i`, or the byte before `i`
+// is a stray continuation byte, a sequence of its own.
+inline u32 Wtf8PrevStart(const char* s, u32 len, u32 i)
+{
+    for (u32 back = 1; back <= 4u && back <= i; ++back)
+    {
+        const u32 p = i - back;
+        if ((static_cast<u8>(s[p]) & 0xC0u) != 0x80u)
+            return p + Wtf8SeqLen(s, len, p) == i ? p : i - 1u;
+    }
+    return i - 1u;
+}
+
+// Whether a walk to `to` is shorter from the start than back from `from`.
+inline bool JsStrStartIsNearer(u32 from, u32 to)
+{
+    return to < from && to < from - to;
+}
+
+inline u32 JsStrWalkLength(u32 from, u32 to)
+{
+    if (to >= from)
+        return to - from;
+    return JsStrStartIsNearer(from, to) ? to : from - to;
+}
+
 // How many units JsStrUnitToByte(s, u) is about to walk over.
 inline u32 JsStrSeekUnits(const JsString* s, u32 u)
 {
     if (JsStrIsAscii(s))
         return 0;
-    const u32 end = u < s->unitLen ? u : s->unitLen;
-    return end >= s->seekUnit ? end - s->seekUnit : end;
+    return JsStrWalkLength(s->seekUnit, u < s->unitLen ? u : s->unitLen);
 }
 
 // How many bytes JsStrByteToUnit(s, b) is about to walk over.
@@ -160,8 +187,18 @@ inline u32 JsStrSeekBytes(const JsString* s, u32 b)
 {
     if (JsStrIsAscii(s))
         return 0;
-    const u32 end = b < s->len ? b : s->len;
-    return end >= s->seekByte ? end - s->seekByte : end;
+    return JsStrWalkLength(s->seekByte, b < s->len ? b : s->len);
+}
+
+// Remember where a walk ended. The first characters are always cheap to find:
+// a look at them keeps the place of a loop further on.
+inline void JsStrRemember(const JsString* s, u32 unit, u32 byte)
+{
+    constexpr u32 kNearStart = 64;
+    if (unit < kNearStart)
+        return;
+    s->seekUnit = unit;
+    s->seekByte = byte;
 }
 
 // Byte offset of unit index `u` (clamped to the end). When `u` falls on
@@ -175,9 +212,15 @@ inline u32 JsStrUnitToByte(const JsString* s, u32 u, bool* mid = nullptr)
         return 0;
     if (JsStrIsAscii(s))
         return u < s->len ? u : s->len;
-    const bool ahead = u >= s->seekUnit;
-    u32 units = ahead ? s->seekUnit : 0u;
-    u32 i = ahead ? s->seekByte : 0u;
+    const bool fromStart = JsStrStartIsNearer(s->seekUnit, u);
+    u32 units = fromStart ? 0u : s->seekUnit;
+    u32 i = fromStart ? 0u : s->seekByte;
+    while (units > u)
+    {
+        const u32 p = Wtf8PrevStart(s->data, s->len, i);
+        units -= (i - p == 4u) ? 2u : 1u;
+        i = p;
+    }
     while (i < s->len)
     {
         const u32 n = Wtf8SeqLen(s->data, s->len, i);
@@ -191,8 +234,7 @@ inline u32 JsStrUnitToByte(const JsString* s, u32 u, bool* mid = nullptr)
         units += w;
         i += n;
     }
-    s->seekUnit = units;
-    s->seekByte = i;
+    JsStrRemember(s, units, i);
     return i;
 }
 
@@ -203,17 +245,22 @@ inline u32 JsStrByteToUnit(const JsString* s, u32 b)
         return 0;
     if (JsStrIsAscii(s))
         return b < s->len ? b : s->len;
-    const bool ahead = b >= s->seekByte;
-    u32 units = ahead ? s->seekUnit : 0u;
-    u32 i = ahead ? s->seekByte : 0u;
+    const bool fromStart = JsStrStartIsNearer(s->seekByte, b);
+    u32 units = fromStart ? 0u : s->seekUnit;
+    u32 i = fromStart ? 0u : s->seekByte;
+    while (i > b)
+    {
+        const u32 p = Wtf8PrevStart(s->data, s->len, i);
+        units -= (i - p == 4u) ? 2u : 1u;
+        i = p;
+    }
     while (i < s->len && i < b)
     {
         const u32 n = Wtf8SeqLen(s->data, s->len, i);
         units += (n == 4) ? 2u : 1u;
         i += n;
     }
-    s->seekUnit = units;
-    s->seekByte = i;
+    JsStrRemember(s, units, i);
     return units;
 }
 

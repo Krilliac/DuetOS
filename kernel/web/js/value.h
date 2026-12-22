@@ -103,7 +103,7 @@ struct JsSymbol
 // the unit length (state 0 = not yet computed, 1 = pure ASCII so
 // units == bytes, 2 = non-ASCII and unitLen is valid). `seekUnit` /
 // `seekByte` remember the character last looked up in a non-ASCII string (its
-// first unit and first byte), so reading in order does not start over.
+// first unit and first byte), so reading near it does not start over.
 struct JsString
 {
     const char* data; // arena-owned, NUL-terminated

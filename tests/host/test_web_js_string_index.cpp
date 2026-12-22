@@ -79,8 +79,8 @@ Eval Run(const std::string& src, u64 budget, u64 arenaBytes = 8u << 20)
     cfg.stepBudget = budget;
     JsValue v = JsValue::Undefined();
     char console[64] = {};
-    Result<void> r = JsEval(src.c_str(), static_cast<u32>(src.size()), &v, console, sizeof(console), cfg, arena.data(),
-                            arenaBytes);
+    Result<void> r =
+        JsEval(src.c_str(), static_cast<u32>(src.size()), &v, console, sizeof(console), cfg, arena.data(), arenaBytes);
     Eval out;
     out.ok = r.has_value();
     if (!r)
@@ -146,8 +146,8 @@ void TestFarIndexIsCharged()
                          static_cast<long long>(extra));
         EXPECT_TRUE(extra >= 300);
     }
-    // Going back and forth pays for every walk.
-    EXPECT_TRUE(Run(kLong + "for(var i=0;i<8000;i++){ s.charCodeAt(29999); s.charCodeAt(0); }", 500'000).err ==
+    // Jumping between two distant places pays for every walk.
+    EXPECT_TRUE(Run(kLong + "for(var i=0;i<8000;i++){ s.charCodeAt(29999); s.charCodeAt(15000); }", 500'000).err ==
                 ErrorCode::Timeout);
 }
 
@@ -190,9 +190,9 @@ void TestLoopsStayAsCheapAsAscii()
             EXPECT_TRUE(other <= ascii + ascii / 10);
         }
         // What a page has: the default budget and a tab's memory.
-        const Eval page = Run(std::string("var s='\xD0\xB6'.repeat(30000); var n=0; function f(){ ") + loop +
-                                  " } f(); 'done';",
-                              EvalConfig{}.stepBudget, kTabArena);
+        const Eval page =
+            Run(std::string("var s='\xD0\xB6'.repeat(30000); var n=0; function f(){ ") + loop + " } f(); 'done';",
+                EvalConfig{}.stepBudget, kTabArena);
         if (page.text != "done")
             std::fprintf(stderr, "  30,000 letters do not finish (error %u): %s\n", static_cast<unsigned>(page.err),
                          loop);

@@ -1191,6 +1191,11 @@ Result<JsValue> JsStrSliceUnits(Interp& I, const JsString* s, u32 us, u32 ue)
     u32 tailLen = 0;
     ChargeUnitSeek(I, s, us);
     u32 coreS = JsStrUnitToByte(s, us, &midS);
+    if (ue - us == 1u) // s[i]: no second walk
+    {
+        const u32 n = Wtf8SeqLen(s->data, s->len, coreS);
+        return n == 4u ? UnitString(I, JsStrUnitAt(s, us)) : MakeStrVal(I.arena, s->data + coreS, n);
+    }
     if (midS)
     {
         headLen = Wtf8Encode(JsStrUnitAt(s, us), head);
