@@ -164,13 +164,14 @@ For trust, two adjacent primitives complement domains:
   PE images for suspicious patterns (W+X sections, name-denylist,
   injection-family imports, an empty or unreadable import directory).
   Modes: `Enforce` (default: Warn and Deny verdicts open a prompt that
-  denies on timeout), `Advisory` (logs and loads) and `Off`. An operator selects Advisory with `guard=advisory` at boot, the
-  admin commands `guard advisory` or `policy set lab`, or the Control
-  Center toggle in a local admin session. Only the admin command
-  `guard off` selects Off. See
+  denies on timeout), `Advisory` (logs and loads) and `Off`. An operator
+  selects Advisory with `guard=advisory` at boot, the admin commands
+  `guard advisory` or `policy set lab`, or the Control Center toggle in a
+  local admin session. Only the admin command `guard off` selects Off. See
   [Security Exceptions](Security-Exceptions.md).
-  A PE over 16 MiB is loaded with only a 64 KiB prefix in memory; its import and delay-import tables
-  are read from the file (`guard_pe_imports.h`), so an ordinary program is
+  A PE over 16 MiB is loaded with only a 64 KiB prefix in memory; its
+  import and delay-import tables are read from the file
+  (`guard_pe_imports.h`), so an ordinary program is
   judged the same at any size. The walk stops after 16 MiB of reads, 65536
   functions or 4 Mi section-header look-ups and the tables then count as
   unreadable (Warn): it runs before the guard has decided anything, and

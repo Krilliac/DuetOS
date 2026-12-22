@@ -42,6 +42,7 @@ u32 g_generation = 1;
 u64 g_fat_lba = 0;
 u64 g_fat_sectors = 0;
 u64 g_fat_reads = 0;
+u64 g_refused_fat_reads = 0; // asked for by a volume of an earlier mount
 
 } // namespace
 
@@ -93,7 +94,11 @@ i32 BlockDeviceFlush(u32)
 }
 i32 BlockDeviceReadForGeneration(u32 handle, u32 expected, u64 lba, u32 count, void* buf)
 {
-    return expected == g_generation ? BlockDeviceRead(handle, lba, count, buf) : -1;
+    if (expected == g_generation)
+        return BlockDeviceRead(handle, lba, count, buf);
+    if (lba >= g_fat_lba && lba < g_fat_lba + g_fat_sectors)
+        ++g_refused_fat_reads;
+    return -1;
 }
 i32 BlockDeviceWriteForGeneration(u32 handle, u32 expected, u64 lba, u32 count, const void* buf)
 {
@@ -435,7 +440,11 @@ void TestOldVolumeIsRefused()
     Unplug();
     const std::vector<u8> before = g_disk;
     EXPECT_TRUE(ReadHeads(f, 0, 3) == "<failed>");
+    // From memory (the FAT sector, the chain position) it gets nothing either:
+    // the way to the third cluster starts with a read that is refused.
+    g_refused_fat_reads = 0;
     EXPECT_TRUE(ReadHeads(f, 2, 1) == "<failed>");
+    EXPECT_TRUE(g_refused_fat_reads > 0);
     DirEntry e{};
     EXPECT_FALSE(ExfatFindByPath(&f.vol, "A.TXT", &e));
     const std::vector<u8> data(2u * kSector, 'c');

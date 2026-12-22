@@ -713,9 +713,9 @@ constexpr u64 kControlqSpinCapNoClock = 1'000'000;
 constexpr u64 kControlqSpinCap = 1ull << 28;
 
 // The device's used index. Acquire: the ring entry and the response bytes that it
-// announces are read after it, never before (virtio 1.0, 2.6.14; the shared queue in
-// virtio_queue.cpp reads it the same way). A volatile read alone gives that order on
-// x86 only.
+// announces are read after it, never before (virtio spec, "Receiving Used Buffers From
+// The Device"; the shared queue in virtio_queue.cpp reads it the same way). A volatile
+// read alone gives that order on x86 only.
 u16 UsedIdx()
 {
     return __atomic_load_n(&g_cq.used_hdr->idx, __ATOMIC_ACQUIRE);

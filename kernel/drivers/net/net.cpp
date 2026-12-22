@@ -1055,7 +1055,7 @@ bool E1000DisableHardware(E1000Ctx& ctx)
 {
     if (!ctx.pci_command_saved)
         return true;
-    // Before the command word is restored, which may set bus mastering again.
+    // Mask first: no message may be raised while the device is being stopped.
     if (ctx.msix_vector != 0)
         pci::PciMsixFunctionMask(ctx.pci_address);
     if (ctx.mmio == nullptr || E1000IsGone(ctx))

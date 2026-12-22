@@ -113,7 +113,7 @@ properties, pinned by `tests/host/test_nic_ids.cpp` and
   the [shared gate](Virtio.md#idle-sleep-of-the-interrupt-driven-tasks) with a
   1 s safety timeout and goes back to a tick poll if an interrupt is lost.
   `e1000-msix=0` on the cmdline forces the poll, for a board whose MSI-X
-  misbehaves; `100E` has no MSI-X and always polls. The online line ends in
+  misbehaves; `100E` and `100F` have no MSI-X and always poll. The online line ends in
   `mode=msix` or `mode=poll`. Not yet run on a physical 82574L.
 - **Wireless candidate tags identify upstream backends**, not operational
   drivers. Realtek's 33 current PCI candidates split into `rtlwifi`, `rtw88`,
