@@ -144,7 +144,7 @@ In gdb's prompt (VS exposes this as the Watch window via `-exec` prefix, or use 
 monitor help              # list available subcommands
 monitor sym <hexaddr>     # nearest kernel symbol at this guest address
 monitor lookup <name>     # symbol's address + size by exact mangled name
-monitor read <name> [n]   # hex-dump n bytes of a named symbol (guest RAM as it is: a planted breakpoint shows as cc)
+monitor read <name> [n]   # hex-dump n bytes of a named symbol
 monitor rip               # current vCPU RIP, symbolized
 monitor trace             # last ~256 vmexits with reason/aux/rip
 ```
