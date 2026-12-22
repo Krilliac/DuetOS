@@ -11460,6 +11460,19 @@ host_kernel_function(browser_address_bar apps/browser.cpp "bool BrowserFeedChar"
 host_kernel_function(browser_address_bar apps/browser.cpp "bool BrowserOnDoubleClick" ab_double_click)
 host_kernel_function(browser_address_bar apps/browser.cpp "void BrowserCloseTab" ab_close_tab)
 host_kernel_function(browser_address_bar apps/browser.cpp "void BrowserCycleTab" ab_cycle_tab)
+# Fourth review: the body pane DrawFn paints, the list geometry, the bookmark file and the toolbar's stop X.
+host_kernel_function(browser_address_bar apps/browser.cpp "void BookmarkRemoveSelected" ab_bookmark_remove)
+host_kernel_function(browser_address_bar apps/browser.cpp "void DrawList" ab_draw_list)
+host_kernel_function_optional(browser_address_bar apps/browser.cpp "u32 ListVisibleRows" ab_list_visible_rows)
+host_kernel_function_optional(browser_address_bar apps/browser.cpp "u32 ListFirstRow" ab_list_first_row)
+fuvm_extract_span(browser_address_bar apps/browser.cpp
+    "    const Rect contentRect = DockSurface::ReflowContentRect(body, g_assistant, g_library);"
+    "        DrawBody(contentRect.x, contentRect.y, contentRect.w, contentRect.h, fg, bg);\n    }"
+    ab_paint_body_span
+)
+# These two have forward declarations, so they are cut by span; the test supplies SaveBookmarks' return type.
+fuvm_extract_span(browser_address_bar apps/browser.cpp " SaveBookmarks()\n{" "\n}" ab_save_bookmarks)
+fuvm_extract_span(browser_address_bar apps/browser.cpp "void ClickReload()\n{" "\n}" ab_click_reload)
 fuvm_extract_span(browser_address_bar apps/browser.cpp
     "void ActivateTab(u32 idx, bool save_outgoing_scroll)\n{"
     "    StartFetch(tmp);\n}"

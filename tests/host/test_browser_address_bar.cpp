@@ -8,6 +8,9 @@
 // be started (R2-6). Third review: Enter in the History / Bookmarks list during
 // a load (R3-1), a session switch while something waits (R3-2), an address that
 // waits when the tab changes, the bookmark (R3-4, SV-1) and the lock (SV-2).
+// Fourth review: the body pane DrawFn paints against the keys and clicks the
+// History / Bookmarks lists take (R4-1), a bookmark that could not be saved
+// (R4-2), and Stop against a new tab that waits (SV3-2).
 
 #include "apps/browser/dock_surface.h"
 #include "apps/browser/key_route.h"
@@ -21,6 +24,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <vector>
 
 namespace
 {
@@ -111,6 +115,98 @@ bool LoginDesktopFollowSession()
 }
 } // namespace duetos::core
 
+// What SaveBookmarks stands on, each step able to fail.
+namespace
+{
+enum class SaveFault
+{
+    None,
+    NoVolume,
+    NoSession,
+    NoPath,
+    Recovery,
+    Owner,
+    NoMemory,
+    NoDirectory,
+    Write,
+};
+SaveFault g_saveFault = SaveFault::None;
+std::string g_savedFile;
+} // namespace
+
+namespace duetos::core
+{
+constexpr duetos::u32 kAuthNameMax = 32;
+}
+
+namespace duetos::fs::fat32
+{
+struct Volume
+{
+};
+
+const Volume* Fat32Volume(duetos::u32)
+{
+    static const Volume kVolume{};
+    return (g_saveFault == SaveFault::NoVolume) ? nullptr : &kVolume;
+}
+} // namespace duetos::fs::fat32
+
+namespace duetos::mm
+{
+void* KMalloc(duetos::u64 bytes)
+{
+    return (g_saveFault == SaveFault::NoMemory) ? nullptr : std::malloc(bytes);
+}
+
+void KFree(void* p)
+{
+    std::free(p);
+}
+} // namespace duetos::mm
+
+namespace duetos::apps::user_scope
+{
+constexpr duetos::u32 kUserScopePathCap = 80;
+constexpr char kOwnerHeaderPrefix[] = "#duetos-owner:";
+constexpr duetos::u32 kOwnerHeaderPrefixLen = sizeof(kOwnerHeaderPrefix) - 1u;
+
+bool DesktopSessionUserBound(char* out, duetos::u32)
+{
+    std::strcpy(out, "ada");
+    return g_saveFault != SaveFault::NoSession;
+}
+
+bool UserScopedPath(const char*, const char*, bool, char* out, duetos::u32)
+{
+    out[0] = '\0';
+    return g_saveFault != SaveFault::NoPath;
+}
+
+bool RecoverFatBackup(const char*)
+{
+    return g_saveFault != SaveFault::Recovery;
+}
+
+bool CheckExistingDocOwner(const char*, const char*)
+{
+    return g_saveFault != SaveFault::Owner;
+}
+
+bool EnsureFatDir(const char*)
+{
+    return g_saveFault != SaveFault::NoDirectory;
+}
+
+bool FatWriteAtomic(const char*, const char*, const char* data, duetos::u32 len)
+{
+    if (g_saveFault == SaveFault::Write)
+        return false;
+    g_savedFile.assign(data, len);
+    return true;
+}
+} // namespace duetos::apps::user_scope
+
 namespace duetos::arch
 {
 void SerialWrite(const char*) {}
@@ -143,6 +239,7 @@ constexpr u32 kNoLink = 0xFFFFFFFFu;
 constexpr u32 kBookmarkCap = 32;
 constexpr u32 kRowH = 10;
 constexpr u32 kFooterH = 12;
+constexpr char kBookmarkDir[] = "BOOKMARK";
 using duetos::drivers::input::kKeyArrowDown;
 using duetos::drivers::input::kKeyArrowUp;
 
@@ -250,8 +347,8 @@ DockSurface g_assistant;
 DockSurface g_library;
 
 // What the stand-ins saw.
-u32 g_bookmarkSaves = 0;
 bool g_windowShown = false; // BrowserClientRect has a window to report
+u32 g_windowH = 480;
 u32 g_welcomeRenders = 0;
 u32 g_tabRuntimeSaves = 0;
 std::string g_assistantQuestion;
@@ -294,7 +391,7 @@ bool BrowserClientRect(u32* cx, u32* cy, u32* cw, u32* ch)
     *cx = 0;
     *cy = 0;
     *cw = 640;
-    *ch = 480;
+    *ch = g_windowH;
     return true;
 }
 
@@ -389,15 +486,13 @@ bool MaybeReflowForDockChange()
 
 void RescanBookmarks() {}
 
-void SaveBookmarks()
-{
-    ++g_bookmarkSaves;
-}
+auto
+#include "ab_save_bookmarks.inc"
 
 // Keys BrowserFeedChar hands on that these tests do not press.
 void HandleAssistantEditChar(char) {}
 void BrowserOpenLibraryBookmarks() {}
-void BookmarkRemoveSelected() {}
+#include "ab_bookmark_remove.inc"
 void SaveDownload() {}
 void FocusCycleLink(bool) {}
 void FollowLink(u32) {}
@@ -473,7 +568,10 @@ void StartFetch(const char* url)
 #include "ab_show_start_page.inc"
 #include "ab_current_key_state.inc"
 #include "ab_feed_char.inc"
+#include "ab_list_visible_rows.inc"
+#include "ab_list_first_row.inc"
 #include "ab_double_click.inc"
+#include "ab_click_reload.inc"
 #include "ab_bar_names_secure_page.inc"
 
 // The toolbar painter's choice beside the bar's text: a lock (true) or the globe.
@@ -527,6 +625,83 @@ namespace duetos::apps::browser
 {
 
 #include "ab_history_push.inc"
+
+// ---- the painter, as far as the body pane goes ------------------------------
+
+struct PaintedLine
+{
+    u32 x;
+    u32 y;
+    std::string text;
+};
+std::vector<PaintedLine> g_painted;
+
+struct FakePalette
+{
+    u32 row_sel = 1;
+    u32 ink_bright = 2;
+};
+
+FakePalette ActiveBrowserPalette()
+{
+    return {};
+}
+
+void FramebufferFillRect(u32, u32, u32, u32, u32) {}
+
+// The real one draws nothing that would cross `bottom`; glyphs are 8 px high.
+void DrawTextFit(u32 x, u32 y, const char* text, u32, u32 bottom, u32, u32)
+{
+    if (y + 8 <= bottom)
+        g_painted.push_back({x, y, text});
+}
+
+void DrawStartPage(const Rect& content)
+{
+    g_painted.push_back({content.x, content.y, "<start page>"});
+}
+
+void DrawBody(u32 x, u32 y, u32, u32, u32, u32)
+{
+    g_painted.push_back({x, y, "<page>"});
+}
+
+#include "ab_draw_list.inc"
+
+// DrawFn's choice of what fills the body pane: the real lines.
+void PaintBody()
+{
+    g_painted.clear();
+    u32 cx = 0, cy = 0, cw = 0, ch = 0;
+    g_windowShown = true;
+    (void)BrowserClientRect(&cx, &cy, &cw, &ch);
+    const u32 top_band = kTabStripH + kToolbarH + kUrlBarH + kStatusRowH + PrivRibbonH();
+    const Rect body{cx, cy + top_band, cw, (ch > top_band) ? ch - top_band : 0U};
+    constexpr u32 fg = 3, dim = 4, bg = 5;
+#include "ab_paint_body_span.inc"
+}
+
+bool OnScreen(const char* text)
+{
+    for (const PaintedLine& line : g_painted)
+    {
+        if (line.text == text)
+            return true;
+    }
+    return false;
+}
+
+// The address of the list row painted across pixel line `y`, "" for none.
+std::string RowAt(u32 y)
+{
+    for (const PaintedLine& line : g_painted)
+    {
+        // DrawList puts the text one pixel below the top of its kRowH row.
+        if (y + 1 >= line.y && y + 1 < line.y + kRowH && line.text.rfind("https://", 0) == 0)
+            return line.text;
+    }
+    return "";
+}
 
 // ---- the fetch worker, as far as addresses go ------------------------------
 
@@ -616,8 +791,12 @@ void ResetBrowser()
         tr = TabRuntime{};
     g_assistant = DockSurface{};
     g_library = DockSurface{};
-    g_bookmarkSaves = 0;
+    g_saveFault = SaveFault::None;
+    g_savedFile.clear();
+    g_priv_confirm = false;
     g_windowShown = false;
+    g_windowH = 480;
+    g_painted.clear();
     g_sessionSwitched = false;
     g_welcomeRenders = 0;
     g_assistantQuestion.clear();
@@ -1424,14 +1603,15 @@ void TestBookmarkIsTheTabsAddress()
     EXPECT_TRUE(BrowserFeedChar('m'));
     EXPECT_EQ(g_state.bookmark_count, 1u);
     EXPECT_STREQ(g_state.bookmarks[0], kPageA);
-    EXPECT_EQ(g_bookmarkSaves, 1u);
+    EXPECT_TRUE(g_savedFile == std::string("#duetos-owner:ada\n") + kPageA + "\n");
+    EXPECT_STREQ(g_state.status, "bookmarked");
 
     ResetBrowser();
     Load(kPageA);
     g_sessionSwitched = true;
     BookmarkCurrent();
     EXPECT_EQ(g_state.bookmark_count, 0u);
-    EXPECT_EQ(g_bookmarkSaves, 0u);
+    EXPECT_STREQ(g_savedFile.c_str(), "");
 }
 
 // SV-2: the lock says the page on screen came over a verified connection from
@@ -1476,6 +1656,224 @@ void TestLockStandsForALandedPage()
     EXPECT_FALSE(LockShown());
 }
 
+// R4-1: a load that starts under the History / Bookmarks list (F5) leaves the
+// list on screen, with the load's status under it: the list keeps the keyboard,
+// so the user must see what X and Enter act on.
+void TestAListThatTakesKeysIsOnScreenDuringALoad()
+{
+    ResetBrowser();
+    Load(kPageA);
+    BeginLoad(kSlowPage);
+    PaintBody();
+    EXPECT_TRUE(OnScreen("Fetching... please wait.")); // no list: the load has the pane
+    WorkerFailsOrStops();
+    (void)BrowserFeedChar('h');
+    Reload();
+    WorkerBegins();
+    StatusSet("Connecting...");
+    PaintBody();
+    EXPECT_TRUE(g_state.mode == Mode::History);
+    EXPECT_TRUE(OnScreen(g_state.history[g_state.list_selection]));
+    EXPECT_TRUE(OnScreen("Connecting..."));
+    EXPECT_FALSE(OnScreen("Fetching... please wait."));
+    // Esc closes the list and the load has the pane again.
+    (void)BrowserFeedChar(0x1B);
+    PaintBody();
+    EXPECT_TRUE(OnScreen("Fetching... please wait."));
+    EXPECT_FALSE(OnScreen(kPageA));
+
+    ResetBrowser();
+    BeginLoad(kSlowPage);
+    WorkerFailsOrStops();
+    StrCopyCap(g_state.bookmarks[0], kUrlCap, kPageA);
+    StrCopyCap(g_state.bookmarks[1], kUrlCap, kPageB);
+    g_state.bookmark_count = 2;
+    (void)BrowserFeedChar('l');
+    Reload();
+    WorkerBegins();
+    PaintBody();
+    EXPECT_TRUE(OnScreen(kPageA));
+    EXPECT_TRUE(OnScreen(kPageB));
+    (void)BrowserFeedChar('x');
+    PaintBody();
+    EXPECT_FALSE(OnScreen(kPageA));
+    EXPECT_TRUE(OnScreen(kPageB));
+    (void)BrowserFeedChar('x');
+    PaintBody();
+    EXPECT_TRUE(OnScreen("(empty)"));
+
+    // Nothing loads: the list is alone on the pane, without a stale status.
+    WorkerFailsOrStops();
+    StatusSet("old news");
+    PaintBody();
+    EXPECT_TRUE(OnScreen("(empty)"));
+    EXPECT_FALSE(OnScreen("old news"));
+}
+
+// R4-1: a double-click opens the bookmark painted under the pointer and
+// nothing else: not a row cut off by the window, not one behind a panel or
+// the privilege dialog. Checked for every pixel line of a short window.
+void DoubleClickEveryLine(u32 x, bool listVisibleAtX, u32 selection)
+{
+    u32 rowLines = 0;
+    for (u32 y = 0; y < g_windowH; ++y)
+    {
+        StrCopyCap(g_state.url, kUrlCap, "");
+        g_queued_nav[0] = '\0';
+        g_state.mode = Mode::Bookmarks;
+        g_state.list_selection = selection;
+        PaintBody();
+        const std::string row = listVisibleAtX ? RowAt(y) : std::string();
+        rowLines += row.empty() ? 0u : 1u;
+        const bool opened = BrowserOnDoubleClick(x, y);
+        if (opened != !row.empty() || row != g_queued_nav)
+        {
+            std::printf("line %u: painted '%s', opened '%s'\n", y, row.c_str(), g_queued_nav);
+            EXPECT_TRUE(false);
+            return;
+        }
+    }
+    EXPECT_EQ(rowLines != 0, listVisibleAtX);
+}
+
+void TestDoubleClickOpensTheRowUnderThePointer()
+{
+    ResetBrowser();
+    BeginLoad(kSlowPage);
+    for (u32 i = 0; i < kBookmarkCap; ++i)
+    {
+        const std::string address = "https://b.example/" + std::to_string(i);
+        StrCopyCap(g_state.bookmarks[i], kUrlCap, address.c_str());
+    }
+    g_state.bookmark_count = kBookmarkCap;
+    g_windowShown = true;
+    g_windowH = 200;
+    DoubleClickEveryLine(20, true, 0);
+    DoubleClickEveryLine(20, true, kBookmarkCap - 1); // scrolled to the end
+
+    // Heights at which the last row just fits, or just does not; and a pane
+    // too low for any row.
+    for (g_windowH = 100; g_windowH < 130; ++g_windowH)
+        DoubleClickEveryLine(20, g_windowH >= 60 + kFooterH + 4 + kRowH * 3, 0);
+
+    // Behind the Library: docked it takes its strip of the pane, floating it
+    // covers part of the list.
+    g_windowH = 200;
+    g_library.mode = DockMode::Docked;
+    g_library.edge = DockEdge::Right;
+    DoubleClickEveryLine(630, false, 0);
+    DoubleClickEveryLine(20, true, 0);
+    g_library.mode = DockMode::Floating;
+    g_library.floatRect = Rect{300, 60, 200, 140};
+    DoubleClickEveryLine(400, false, 0);
+    DoubleClickEveryLine(20, true, 0);
+    g_library = DockSurface{};
+    g_assistant.mode = DockMode::Floating;
+    g_assistant.floatRect = Rect{300, 60, 200, 140};
+    DoubleClickEveryLine(400, false, 0);
+    g_assistant = DockSurface{};
+
+    // Under the "Arm access" dialog.
+    g_priv_confirm = true;
+    DoubleClickEveryLine(20, false, 0);
+}
+
+// R4-1: a page that lands under the History list changes the list; its
+// selection stays on the entry it was on, or on the last one, never outside.
+void TestLandingUnderTheHistoryListKeepsItsSelection()
+{
+    ResetBrowser();
+    Load(kPageA);
+    Load(kPageB);
+    Load(kPageA);
+    NavigateBackForward(false);
+    WorkerBegins();
+    WorkerLands("");
+    NavigateBackForward(false);
+    WorkerBegins();
+    WorkerLands(""); // on the first of three
+    BeginLoad(kSlowPage);
+    WorkerFailsOrStops();
+    (void)BrowserFeedChar('h'); // selects the third
+    Reload();
+    WorkerBegins();
+    WorkerLands(""); // drops the entries ahead, adds itself
+    EXPECT_EQ(g_state.history_count, 2u);
+    EXPECT_TRUE(g_state.list_selection < g_state.history_count);
+    PaintBody();
+    EXPECT_TRUE(OnScreen(kSlowPage));
+
+    // A full history drops its oldest entry: the rows move up by one.
+    ResetBrowser();
+    for (u32 i = 0; i < kHistoryCap; ++i)
+        Load(("https://h.example/" + std::to_string(i)).c_str());
+    BeginLoad(kSlowPage);
+    WorkerFailsOrStops();
+    (void)BrowserFeedChar('h');
+    g_state.list_selection = 5;
+    Reload();
+    WorkerBegins();
+    WorkerLands("");
+    EXPECT_STREQ(g_state.history[g_state.list_selection], "https://h.example/5");
+}
+
+// R4-2: "bookmarked" is only said about a bookmark that is on disk; otherwise
+// the reason it is not stays in the status line.
+void TestBookmarkThatIsNotSavedSaysSo()
+{
+    for (const SaveFault fault : {SaveFault::NoVolume, SaveFault::NoSession, SaveFault::NoPath, SaveFault::Recovery,
+                                  SaveFault::Owner, SaveFault::NoMemory, SaveFault::NoDirectory, SaveFault::Write})
+    {
+        ResetBrowser();
+        Load(kPageA);
+        g_saveFault = fault;
+        EXPECT_TRUE(BrowserFeedChar('m'));
+        EXPECT_STREQ(g_savedFile.c_str(), "");
+        EXPECT_TRUE(std::strstr(g_state.status, "not saved") != nullptr);
+    }
+}
+
+// SV3-2: Stop (Esc on the page, the toolbar's X) takes back a new tab that
+// waits for the load, as it does an address, and the status line says so.
+void TestStopTakesBackAWaitingNewTab()
+{
+    for (const bool button : {false, true})
+    {
+        // Asked for, then a click on the page.
+        ResetBrowser();
+        BeginLoad(kSlowPage);
+        BrowserNewTab();
+        ClickOnPage();
+        if (button)
+            ClickReload();
+        else
+            Key(kKeyEsc);
+        EXPECT_TRUE(g_state.stop_requested);
+        EXPECT_TRUE(std::strstr(g_state.status, "new tab") == nullptr);
+        WorkerFailsOrStops();
+        EXPECT_FALSE(Tick());
+        EXPECT_EQ(g_tabs.count, 1u);
+        EXPECT_STREQ(g_state.url, kSlowPage);
+        EXPECT_TRUE(g_state.mode == Mode::View);
+
+        // With an address entered for it.
+        ResetBrowser();
+        BeginLoad(kSlowPage);
+        BrowserNewTab();
+        Type("https://b.example");
+        Key(kKeyEnter);
+        if (button)
+            ClickReload();
+        else
+            Key(kKeyEsc);
+        WorkerFailsOrStops();
+        EXPECT_FALSE(Tick());
+        EXPECT_EQ(g_tabs.count, 1u);
+        EXPECT_EQ(g_fetchStarts, 1u);
+        EXPECT_STREQ(g_state.url, kSlowPage);
+    }
+}
+
 } // namespace
 
 int main()
@@ -1506,6 +1904,11 @@ int main()
     TestAWaitingAddressStaysWithItsTab();
     TestBookmarkIsTheTabsAddress();
     TestLockStandsForALandedPage();
+    TestAListThatTakesKeysIsOnScreenDuringALoad();
+    TestDoubleClickOpensTheRowUnderThePointer();
+    TestLandingUnderTheHistoryListKeepsItsSelection();
+    TestBookmarkThatIsNotSavedSaysSo();
+    TestStopTakesBackAWaitingNewTab();
     g_pages.Clear();
     return ::duetos_host_test::finish_main("browser_address_bar");
 }
