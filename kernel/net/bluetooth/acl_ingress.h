@@ -52,6 +52,13 @@ struct BtAclReassembler
             slots[i].active = false;
     }
 
+    /// Show every HCI event to the reassembler of the same transport.
+    void OnHciEvent(const u8* evt, u32 len)
+    {
+        (void)evt;
+        (void)len;
+    }
+
     BtAclReasmSlot* FindSlot(u16 handle, bool create)
     {
         for (u32 i = 0u; i < kBtAclReasmSlots; ++i)
