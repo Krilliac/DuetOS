@@ -52,11 +52,11 @@ bool SocketFdHasReceiveTimeout(::duetos::core::Process* p, u64 fd);
 // Task context, no spinlock held.
 void SocketFdRelease(u32 idx);
 
-// A reference to a socket's KFile was dropped and others may remain. When all
-// that remain are queued in sockets nobody can receive from, the destroy
-// callback would never run; this finds and releases them. Costs one load while
-// no descriptor is in flight anywhere. Task context, no spinlock held.
-void SocketFdHolderDropped();
+// A reference to the KFile of socket `idx` was dropped and others may remain.
+// When all that remain are queued in sockets nobody can receive from, the
+// destroy callback would never run; this finds and releases them. Costs one
+// load unless `idx` itself is in flight. Task context, no spinlock held.
+void SocketFdHolderDropped(u32 idx);
 
 // Non-blocking readiness probes for poll/select/epoll_wait.
 bool SocketFdReadReady(u32 idx);

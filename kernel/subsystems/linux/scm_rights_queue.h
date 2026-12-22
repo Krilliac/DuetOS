@@ -30,6 +30,9 @@
  *   - FindUnreachable reports a queue nobody can ever read again: every
  *     reference to the socket sits in queues that are themselves unreachable
  *     (a socket sent to itself, a cycle), or the incarnation is gone.
+ *   - `carried` counts, per socket, the queued transfers that carry it. A
+ *     socket nobody queued cannot have become unreachable, so dropping one of
+ *     its references needs no search.
  *   - NestedDeeperThan bounds how deep a sender may nest sockets.
  *
  * Generations come from net::Socket::generation: nonzero, unique and
@@ -106,7 +109,16 @@ template <u32 kSlots> struct ScmReleaseScope
     }
 };
 
-template <typename Transfer, u32 kSlots, u32 kPerSocket> struct ScmRightsTable
+/// Default for tables whose transfers never carry a socket.
+struct ScmCarriesNoSocket
+{
+    template <typename Transfer> static u32 SocketOf(const Transfer&) { return ~u32{0}; }
+};
+
+/// `Carried::SocketOf(transfer)` names the slot of the socket a transfer
+/// carries, or any value >= kSlots for none. It must give the same answer for
+/// as long as the transfer is queued.
+template <typename Transfer, u32 kSlots, u32 kPerSocket, typename Carried = ScmCarriesNoSocket> struct ScmRightsTable
 {
     using SlotSet = ScmSlotSet<kSlots>;
     static constexpr u32 kNoSlot = SlotSet::kNone;
@@ -124,7 +136,9 @@ template <typename Transfer, u32 kSlots, u32 kPerSocket> struct ScmRightsTable
     static constexpr u32 kRefusedCap = 2 * kPerSocket;
 
     Slot slots[kSlots];
-    u32 queued_total; // transfers in all slots
+    u32 queued_total;    // transfers in all slots
+    u16 carried[kSlots]; // queued transfers that carry this socket
+    static_assert(kSlots * kPerSocket <= 0xFFFF);
 
     /// Queue up to `count` transfers (at most kPerSocket) for incarnation
     /// `generation` of slot `idx`. Accepted transfers are moved into the
@@ -143,10 +157,7 @@ template <typename Transfer, u32 kSlots, u32 kPerSocket> struct ScmRightsTable
         for (u32 i = 0; i < count; ++i)
         {
             if (accept && slots[idx].count < kPerSocket)
-            {
-                slots[idx].fds[slots[idx].count++] = transfers[i];
-                ++queued_total;
-            }
+                Put(slots[idx], transfers[i]);
             else
                 refused[refused_count++] = transfers[i];
             transfers[i] = Transfer{};
@@ -169,10 +180,7 @@ template <typename Transfer, u32 kSlots, u32 kPerSocket> struct ScmRightsTable
             return 0;
         const u32 n = (slot.count < max_count) ? slot.count : max_count;
         for (u32 i = 0; i < n; ++i)
-        {
-            out[i] = slot.fds[i];
-            slot.fds[i] = Transfer{};
-        }
+            out[i] = Take(slot, i);
         const u32 remain = slot.count - n;
         for (u32 i = 0; i < remain; ++i)
         {
@@ -180,7 +188,6 @@ template <typename Transfer, u32 kSlots, u32 kPerSocket> struct ScmRightsTable
             slot.fds[i + n] = Transfer{};
         }
         slot.count = remain;
-        queued_total -= n;
         return n;
     }
 
@@ -198,11 +205,7 @@ template <typename Transfer, u32 kSlots, u32 kPerSocket> struct ScmRightsTable
         if (!Adopt(slot, generation, out, &drained))
             return 0;
         for (u32 i = 0; i < slot.count; ++i)
-        {
-            out[drained++] = slot.fds[i];
-            slot.fds[i] = Transfer{};
-        }
-        queued_total -= slot.count;
+            out[drained++] = Take(slot, i);
         slot.count = 0;
         slot.closed = true;
         return drained;
@@ -217,18 +220,13 @@ template <typename Transfer, u32 kSlots, u32 kPerSocket> struct ScmRightsTable
         Slot& slot = slots[idx];
         const u32 n = slot.count;
         for (u32 i = 0; i < n; ++i)
-        {
-            out[i] = slot.fds[i];
-            slot.fds[i] = Transfer{};
-        }
-        queued_total -= n;
+            out[i] = Take(slot, i);
         slot.count = 0;
         return n;
     }
 
     /// Find a slot whose queue can never be received, or kNoSlot.
     ///
-    ///   socket_of(transfer)          slot of the socket it carries, or kNoSlot
     ///   references(transfer)         live references to that socket
     ///   alive(slot, generation)      the incarnation still exists
     ///   pending_connection_of(slot)  a listener's connection that has not been
@@ -241,27 +239,17 @@ template <typename Transfer, u32 kSlots, u32 kPerSocket> struct ScmRightsTable
     /// the lock is held. Sockets that are in no queue count as held; the one
     /// exception is a pending connection, which is as reachable as its
     /// listener. Visits each queued transfer a fixed number of times.
-    template <typename SocketOf, typename References, typename Alive, typename PendingConnectionOf>
-    u32 FindUnreachable(SocketOf socket_of, References references, Alive alive,
-                        PendingConnectionOf pending_connection_of) const
+    template <typename References, typename Alive, typename PendingConnectionOf>
+    u32 FindUnreachable(References references, Alive alive, PendingConnectionOf pending_connection_of) const
     {
         if (queued_total == 0)
             return kNoSlot;
-        u16 in_flight[kSlots]{};
-        static_assert(kSlots * kPerSocket <= 0xFFFF);
-        ForEachQueued(
-            [&](const Transfer& t)
-            {
-                if (const u32 s = socket_of(t); s < kSlots)
-                    ++in_flight[s];
-            });
-
         SlotSet suspects{};
         ForEachQueued(
             [&](const Transfer& t)
             {
-                const u32 s = socket_of(t);
-                if (s >= kSlots || suspects.Has(s) || references(t) > in_flight[s])
+                const u32 s = Carried::SocketOf(t);
+                if (s >= kSlots || suspects.Has(s) || references(t) > carried[s])
                     return;
                 suspects.Add(s);
                 if (const u32 pending = pending_connection_of(s); pending < kSlots)
@@ -287,7 +275,7 @@ template <typename Transfer, u32 kSlots, u32 kPerSocket> struct ScmRightsTable
         for (u32 s = work.Pop(); s != kNoSlot; s = work.Pop())
         {
             for (u32 i = 0; i < slots[s].count; ++i)
-                reach(socket_of(slots[s].fds[i]));
+                reach(Carried::SocketOf(slots[s].fds[i]));
             if (suspects.Has(s))
                 reach(pending_connection_of(s));
         }
@@ -301,7 +289,7 @@ template <typename Transfer, u32 kSlots, u32 kPerSocket> struct ScmRightsTable
 
     /// True when the queue of `slot` leads to sockets nested more than
     /// `limit` levels below it. A cycle is deeper than any limit.
-    template <typename SocketOf> bool NestedDeeperThan(u32 slot, u32 limit, SocketOf socket_of) const
+    bool NestedDeeperThan(u32 slot, u32 limit) const
     {
         if (slot >= kSlots)
             return false;
@@ -315,7 +303,7 @@ template <typename Transfer, u32 kSlots, u32 kPerSocket> struct ScmRightsTable
             {
                 for (u32 i = 0; i < slots[s].count; ++i)
                 {
-                    if (const u32 child = socket_of(slots[s].fds[i]); child < kSlots)
+                    if (const u32 child = Carried::SocketOf(slots[s].fds[i]); child < kSlots)
                     {
                         below.Add(child);
                         any = true;
@@ -329,6 +317,11 @@ template <typename Transfer, u32 kSlots, u32 kPerSocket> struct ScmRightsTable
         return true;
     }
 
+    /// Is this socket queued somewhere? Needs no lock: whoever dropped a
+    /// reference to it sees the count of every Put that had counted that
+    /// reference as still held (the reference count's own lock orders them).
+    bool IsCarried(u32 slot) const { return slot < kSlots && __atomic_load_n(&carried[slot], __ATOMIC_RELAXED) != 0; }
+
     /// Number of transfers queued for incarnation `generation` (0 when the
     /// slot holds another incarnation or it is closed).
     u32 QueuedFor(u32 idx, u64 generation) const
@@ -340,6 +333,25 @@ template <typename Transfer, u32 kSlots, u32 kPerSocket> struct ScmRightsTable
     }
 
   private:
+    // The only two ways in and out of a queue, so the counts cannot drift.
+    void Put(Slot& slot, const Transfer& t)
+    {
+        slot.fds[slot.count++] = t;
+        ++queued_total;
+        if (const u32 s = Carried::SocketOf(t); s < kSlots)
+            __atomic_store_n(&carried[s], static_cast<u16>(carried[s] + 1), __ATOMIC_RELAXED);
+    }
+    // The caller closes the gap this leaves or resets the count.
+    Transfer Take(Slot& slot, u32 i)
+    {
+        const Transfer t = slot.fds[i];
+        slot.fds[i] = Transfer{};
+        --queued_total;
+        if (const u32 s = Carried::SocketOf(t); s < kSlots)
+            __atomic_store_n(&carried[s], static_cast<u16>(carried[s] - 1), __ATOMIC_RELAXED);
+        return t;
+    }
+
     template <typename Visit> void ForEachQueued(Visit visit) const
     {
         for (const Slot& slot : slots)
@@ -359,12 +371,8 @@ template <typename Transfer, u32 kSlots, u32 kPerSocket> struct ScmRightsTable
             return false;
         if (generation == slot.generation)
             return true;
-        for (u32 i = 0; i < slot.count && i < kPerSocket; ++i)
-        {
-            evicted[(*evicted_count)++] = slot.fds[i];
-            slot.fds[i] = Transfer{};
-        }
-        queued_total -= slot.count;
+        for (u32 i = 0; i < slot.count; ++i)
+            evicted[(*evicted_count)++] = Take(slot, i);
         slot.generation = generation;
         slot.closed = false;
         slot.count = 0;

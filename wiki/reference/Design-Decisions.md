@@ -19114,9 +19114,12 @@ Rejected:
 
 ## 2026-12-21 - Unreachable in-flight sockets are found on drop, not by a sweeper
 
-Dropping a reference to a socket descriptor checks whether queued `SCM_RIGHTS`
-messages now hold the only references left, and releases what nobody can
-receive any more (`FindUnreachable`, `scm_rights_queue.h`). References are
+Dropping a reference to a socket that is itself in a queue checks whether queued
+`SCM_RIGHTS` messages now hold the only references left, and releases what nobody
+can receive any more (`FindUnreachable`, `scm_rights_queue.h`). No other drop can
+make a queue unreachable, so an unread message does not slow down the sockets of
+other programs. A send that queues a socket checks too, because the last
+descriptor may have been closed before the transfer was queued. References are
 compared with the number of queued transfers under the queue lock, so the
 answer cannot go stale while it is acted on.
 

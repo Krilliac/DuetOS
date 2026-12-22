@@ -142,7 +142,15 @@ struct LinuxCmsghdr
 // (slot + generation) so a transfer can never land in a closed target or in
 // a recycled slot's new socket. See scm_rights_queue.h. Zero-initialized
 // static storage (trivial type): no dynamic initializer.
-using ScmRightsQueue = ScmRightsTable<core::LinuxFdTransfer, ::duetos::net::kSocketPoolCap, kScmMaxFdsPerMsg>;
+struct ScmCarriedSocket
+{
+    static u32 SocketOf(const core::LinuxFdTransfer& t)
+    {
+        return t.snapshot.state == 6 && t.kfile_ref != nullptr ? t.snapshot.first_cluster : ~u32{0};
+    }
+};
+using ScmRightsQueue =
+    ScmRightsTable<core::LinuxFdTransfer, ::duetos::net::kSocketPoolCap, kScmMaxFdsPerMsg, ScmCarriedSocket>;
 ScmRightsQueue g_scm_rights;
 constinit sync::SpinLock g_scm_lock = {
     .next_ticket = 0, .now_serving = 0, .owner_cpu = 0xFFFFFFFFu, .class_id = sync::kLockClassUnclassified};
@@ -156,17 +164,12 @@ void EnsureSocketPollWakeRegistered()
 using ScmRelease = ScmReleaseScope<::duetos::net::kSocketPoolCap>;
 ScmRelease* g_scm_releases = nullptr;
 
-u32 ScmSocketOf(const core::LinuxFdTransfer& t)
-{
-    return t.snapshot.state == 6 && t.kfile_ref != nullptr ? t.snapshot.first_cluster : ScmRightsQueue::kNoSlot;
-}
-
 // g_scm_lock held. The KObject and socket pool locks taken inside are leaves:
 // neither is ever held while entering this file.
 u32 FindUnreachableScmQueueLocked()
 {
     return g_scm_rights.FindUnreachable(
-        &ScmSocketOf, [](const core::LinuxFdTransfer& t) { return ::duetos::ipc::KObjectRefcount(t.kfile_ref); },
+        [](const core::LinuxFdTransfer& t) { return ::duetos::ipc::KObjectRefcount(t.kfile_ref); },
         [](u32 idx, u64 generation) { return ::duetos::net::SocketRefIsLive({idx, generation}); },
         [](u32 idx) { return ::duetos::net::SocketPendingAcceptOf(idx); });
 }
@@ -221,13 +224,25 @@ void RunScmReleases(u32 first_idx)
     }
 }
 
+// Release what nobody can receive any more, if there is anything.
+void CollectUnreachableScm()
+{
+    {
+        sync::SpinLockGuard guard(g_scm_lock);
+        if (ScmRelease::Find(g_scm_releases, sched::CurrentTask()) != nullptr ||
+            FindUnreachableScmQueueLocked() == ScmRightsQueue::kNoSlot)
+            return;
+    }
+    RunScmReleases(ScmRightsQueue::kNoSlot);
+}
+
 // Would sending these descriptors nest sockets too deeply?
 bool ScmNestingTooDeep(const core::LinuxFdTransfer* transfers, u32 count)
 {
     sync::SpinLockGuard guard(g_scm_lock);
     for (u32 i = 0; i < count; ++i)
     {
-        if (g_scm_rights.NestedDeeperThan(ScmSocketOf(transfers[i]), kScmMaxNesting, &ScmSocketOf))
+        if (g_scm_rights.NestedDeeperThan(ScmCarriedSocket::SocketOf(transfers[i]), kScmMaxNesting))
             return true;
     }
     return false;
@@ -245,6 +260,9 @@ bool EnqueueScmRights(::duetos::net::SocketRef target, core::LinuxFdTransfer* tr
     core::LinuxFdTransfer refused[ScmRightsQueue::kRefusedCap]{};
     u32 refused_count = 0;
     bool queued = false;
+    bool sends_socket = false;
+    for (u32 i = 0; i < count; ++i)
+        sends_socket |= ScmCarriedSocket::SocketOf(transfers[i]) != ScmRightsQueue::kNoSlot;
     {
         sync::SpinLockGuard guard(g_scm_lock);
         const u32 before = g_scm_rights.QueuedFor(target.idx, target.generation);
@@ -260,6 +278,10 @@ bool EnqueueScmRights(::duetos::net::SocketRef target, core::LinuxFdTransfer* tr
         for (u32 i = 0; i < count; ++i)
             core::LinuxFdTransferRelease(&transfers[i]);
     }
+    // The last descriptor of a socket sent here may have been closed after it
+    // was exported and before it was queued. That close saw nothing in flight.
+    if (queued && sends_socket)
+        CollectUnreachableScm();
     return queued;
 }
 
@@ -1618,19 +1640,13 @@ void SocketFdRelease(u32 idx)
     RunScmReleases(idx);
 }
 
-void SocketFdHolderDropped()
+void SocketFdHolderDropped(u32 idx)
 {
-    // Racy read, on purpose: a send that queues a descriptor right now still
-    // holds its own socket, and dropping that one runs this check again.
-    if (__atomic_load_n(&g_scm_rights.queued_total, __ATOMIC_RELAXED) == 0)
-        return;
-    {
-        sync::SpinLockGuard guard(g_scm_lock);
-        if (ScmRelease::Find(g_scm_releases, sched::CurrentTask()) != nullptr ||
-            FindUnreachableScmQueueLocked() == ScmRightsQueue::kNoSlot)
-            return;
-    }
-    RunScmReleases(ScmRightsQueue::kNoSlot);
+    // A queue becomes unreachable when a socket that is itself in a queue
+    // loses its last holder, so no other socket has to look. A send that
+    // queues this one right now checks for itself (EnqueueScmRights).
+    if (g_scm_rights.IsCarried(idx))
+        CollectUnreachableScm();
 }
 
 bool SocketFdReadReady(u32 idx)

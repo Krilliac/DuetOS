@@ -6582,7 +6582,7 @@ void LinuxFdAcquiredRelease(LinuxFdAcquired* acquired)
     ::duetos::ipc::KObjectRelease(object);
     LinuxFdReleaseOfd(ofd);
     if (snap.state == 6)
-        ::duetos::subsystems::linux::internal::SocketFdHolderDropped();
+        ::duetos::subsystems::linux::internal::SocketFdHolderDropped(snap.first_cluster);
     if (release_devpts)
         ::duetos::subsystems::linux::LinuxDevPtsOnFdClose(snap);
 }
@@ -6921,7 +6921,7 @@ void LinuxFdDetachedRelease(LinuxFdDetached* detached)
     ::duetos::ipc::KObjectRelease(object);
     LinuxFdReleaseOfd(ofd);
     if (state == 6)
-        ::duetos::subsystems::linux::internal::SocketFdHolderDropped();
+        ::duetos::subsystems::linux::internal::SocketFdHolderDropped(pool_idx);
     if (::duetos::subsystems::linux::LinuxDevPtsIsFd(snap))
         ::duetos::subsystems::linux::LinuxDevPtsOnFdClose(snap);
 }
@@ -6958,7 +6958,7 @@ void LinuxFdTransferRelease(LinuxFdTransfer* transfer)
     ::duetos::ipc::KObjectRelease(object);
     LinuxFdReleaseOfd(ofd);
     if (snap.state == 6)
-        ::duetos::subsystems::linux::internal::SocketFdHolderDropped();
+        ::duetos::subsystems::linux::internal::SocketFdHolderDropped(snap.first_cluster);
     if (release_devpts)
         ::duetos::subsystems::linux::LinuxDevPtsOnFdClose(snap);
 }
@@ -7095,7 +7095,7 @@ bool LinuxFdImportExact(Process* destination, u32 destination_fd, LinuxFdTransfe
     ::duetos::ipc::KObjectRelease(displaced_object);
     LinuxFdReleaseOfd(displaced_ofd);
     if (displaced_snap.state == 6)
-        ::duetos::subsystems::linux::internal::SocketFdHolderDropped();
+        ::duetos::subsystems::linux::internal::SocketFdHolderDropped(displaced_snap.first_cluster);
     if (::duetos::subsystems::linux::LinuxDevPtsIsFd(displaced_snap))
         ::duetos::subsystems::linux::LinuxDevPtsOnFdClose(displaced_snap);
     return true;

@@ -101,7 +101,7 @@ the `/dev/tty` path with and without it.
 
 **Sockets in flight.** A descriptor sent with `SCM_RIGHTS` is owned by the receiving socket's queue (`scm_rights_queue.h`), and it can be a socket with a queue of its own. Three rules keep that bounded (`syscall_socket.cpp`):
 - Release is iterative. The outermost `SocketFdRelease` on a task works nested releases off in a loop, so `close()` uses the same stack for one socket and for a chain of 60.
-- Sockets that only queued messages still refer to, and that no reachable socket leads to, are released (a socket sent to itself, a cycle, a listener queued in its own pending connection). The check runs when a socket descriptor reference is dropped and costs one load while nothing is in flight.
+- Sockets that only queued messages still refer to, and that no reachable socket leads to, are released (a socket sent to itself, a cycle, a listener queued in its own pending connection). The check runs when a reference to a socket is dropped while that socket is itself queued somewhere, and after a send that queues a socket. For every other socket it costs one load.
 - Sending a socket with more than 4 levels of sockets queued below it fails with `-ETOOMANYREFS`, as in Linux. The payload is not sent.
 Host test: `test_linux_scm_rights_lifetime`.
 
@@ -272,7 +272,9 @@ entry sweep).
   step from one present page to the next (`AddressSpaceNextPresentPage`,
   `mm/sparse_pte_walk.h`: an empty page-table subtree is one step). A
   `munmap` of any length works. Owned pages leave in one pass over the page
-  ledger (`AddressSpaceUnmapOwnedRange`). An
+  ledger (`AddressSpaceUnmapOwnedRange`). `mprotect` takes up to 65534 pages
+  per call and does the same work for each, however large the address space is.
+  An
   anonymous `mmap` or a growing `mremap` larger than the free part of the
   frame budget is `-ENOMEM` before a page is allocated.
 - *Shared pages belong to every mapping.* Anonymous `MAP_SHARED` pages carry
@@ -289,8 +291,8 @@ entry sweep).
   heap that grows again reads zeros. A sealed (`mseal`) page in the way leaves
   the break where it was.
 
-Host tests: `test_linux_vm_range_walks`, `test_linux_shared_pages`,
-`test_linux_brk_shrink` (the whole `syscall_mm.cpp` on a model address space,
+Host tests: `test_linux_vm_range_walks`, `test_mm_protect_ledger_cost`,
+`test_linux_shared_pages`, `test_linux_brk_shrink` (the whole `syscall_mm.cpp` on a model address space,
 `linux_mm_rig.h`).
 
 ### Threads, signals and children
