@@ -44,6 +44,8 @@ using namespace duetos;
 constexpr u32 kFileBytes = 1500;
 std::vector<u8> g_disks[2];
 std::function<void()> g_between; // runs once, at the next KMalloc or VfsResolve
+u32 g_duet_generation = 1;       // of the disk behind the DuetFS handle
+bool g_resolve_duet = false;     // VfsResolve finds a DuetFS file, not the exFAT one
 
 void RunBetween()
 {
@@ -286,19 +288,27 @@ core::Result<void> NtfsReadFile(const Volume&, const u8*, const DataLocation&, u
 } // namespace ntfs
 namespace duetfs
 {
+// Every disk that was ever behind the handle holds a 4-byte node 7.
 Device DeviceForMountHandle(u32)
 {
-    return Device{};
+    Device dev{};
+    dev.read = [](void*, u32, u8*) -> i32 { return 0; };
+    return dev;
 }
-Device DeviceForMountHandleForGeneration(u32, u32)
+Device DeviceForMountHandleForGeneration(u32 handle, u32 generation)
 {
-    return Device{};
+    return generation == g_duet_generation ? DeviceForMountHandle(handle) : Device{};
 }
 } // namespace duetfs
 } // namespace duetos::fs
-extern "C" u32 duetos::fs::duetfs::duetfs_read_file(const Device*, u32, u32, void*, usize, usize*)
+extern "C" u32 duetos::fs::duetfs::duetfs_read_file(const Device* dev, u32, u32 offset, void* dst, usize dst_max,
+                                                    usize* out_copied)
 {
-    return 1;
+    if (dev->read == nullptr)
+        return 1;
+    *out_copied = offset < 4u ? (dst_max < 4u - offset ? dst_max : 4u - offset) : 0u;
+    std::memset(dst, 'D', *out_copied);
+    return kStatusOk;
 }
 
 namespace duetos::fs
@@ -358,6 +368,17 @@ namespace
 // The one mount: its entry is copied out of the table first, like
 // VfsMountResolveVisibleCopy does.
 MountId g_mounted = kInvalidMountId;
+VfsNode DuetNode()
+{
+    VfsNode n{};
+    n.backend = VfsBackend::DuetFs;
+    n.duetfs_block_handle = 5;
+    n.duetfs_node_id = 7;
+    n.duetfs_kind = 1;
+    n.duetfs_size_bytes = 4;
+    n.expected_block_generation = 1;
+    return n;
+}
 MountEntry EntryCopy()
 {
     const sync::IrqFlags flags = sync::SpinLockAcquire(g_mount_table_lock);
@@ -367,6 +388,8 @@ MountEntry EntryCopy()
 }
 VfsNode VfsResolve(const RamfsNode*, const char* path, u64)
 {
+    if (g_resolve_duet)
+        return DuetNode();
     VfsNode out{};
     if (!VfsMountLookupEntry(EntryCopy(), path, &out))
         out.backend = VfsBackend::Invalid;
@@ -570,6 +593,25 @@ void StaleMountEntry()
     EXPECT_FALSE(VfsMountLookupEntry(me, "/", &node));
 }
 
+// The disk behind a DuetFS handle was replaced: node 7 of the new one is
+// another file.
+void DuetFsDeviceReplaced()
+{
+    using core::shell::internal::ReadFileToBuf;
+    g_resolve_duet = true;
+    u8* buf = nullptr;
+    u64 len = 0;
+    char text[8] = {};
+    EXPECT_TRUE(core::ReadResolvedVfsFile(DuetNode(), &buf, &len, 64));
+    std::free(buf);
+    EXPECT_EQ(ReadFileToBuf("/F", text, sizeof(text)), 4u);
+    g_duet_generation = 2;
+    EXPECT_FALSE(core::ReadResolvedVfsFile(DuetNode(), &buf, &len, 64));
+    EXPECT_EQ(ReadFileToBuf("/F", text, sizeof(text)), static_cast<u32>(-1));
+    g_duet_generation = 1;
+    g_resolve_duet = false;
+}
+
 // Lookups on one CPU, unmount and mount on another (ThreadSanitizer).
 void LookupDuringRemount()
 {
@@ -617,6 +659,7 @@ int main()
     ShellRead();
     DirectoryNode();
     StaleMountEntry();
+    DuetFsDeviceReplaced();
     LookupDuringRemount();
     return ::duetos_host_test::finish_main("vfs_remount_read");
 }

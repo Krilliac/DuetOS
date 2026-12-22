@@ -3,6 +3,8 @@
 // for the next file. Files no program uses any more stay cached as a warm hit;
 // they must go before a DLL is refused. The extracted functions run against a
 // heap of a fixed size and a volume of files named by their size in KiB.
+// The volume can also be replaced by another one in the same slot: the cached
+// files of the old one must not stand for files of the new one.
 #include "fs/fat32.h"
 #include "host_test_helper.h"
 #include "loader/sxs_dll.h"
@@ -22,6 +24,8 @@ u64 g_heap_limit = 0;
 u64 g_heap_used = 0;
 std::map<void*, u64> g_blocks;
 u32 g_file_reads = 0;
+u64 g_incarnation = 1; // of the mounted volume; its files hold the byte below
+char g_fill = 'D';
 alignas(fs::fat32::Volume) unsigned char g_volume[sizeof(fs::fat32::Volume)] = {};
 } // namespace
 
@@ -65,6 +69,15 @@ const Volume* Fat32Volume(u32 index)
 {
     return index == 0 ? reinterpret_cast<const Volume*>(g_volume) : nullptr;
 }
+u64 Fat32VolumeMountIncarnation(const Volume* v)
+{
+    return v != nullptr ? g_incarnation : 0;
+}
+Fat32PinnedVolumeGuard::Fat32PinnedVolumeGuard(const Volume* v, u32, u32, u64 expected)
+    : m_slot(0), m_owns(false), m_valid(v != nullptr && expected == g_incarnation)
+{
+}
+Fat32PinnedVolumeGuard::~Fat32PinnedVolumeGuard() = default;
 bool Fat32LookupPath(const Volume*, const char* path, DirEntry* out)
 {
     *out = DirEntry{};
@@ -75,7 +88,7 @@ bool Fat32LookupPath(const Volume*, const char* path, DirEntry* out)
 i64 Fat32ReadFile(const Volume*, const DirEntry* e, void* out, u64 max)
 {
     ++g_file_reads;
-    std::memset(out, 'D', max);
+    std::memset(out, g_fill, max);
     return static_cast<i64>(e->size_bytes);
 }
 } // namespace duetos::fs::fat32
@@ -155,6 +168,19 @@ int main()
 
     SxsCacheRelease(c);
     SxsCacheRelease(c);
+    (void)SxsCacheEvictUnused();
+    EXPECT_EQ(g_heap_used, 0u);
+
+    // Another disk takes the slot; it has a DLL of the same name.
+    const u8* old_disk = Load("/10A.DLL");
+    EXPECT_TRUE(old_disk != nullptr);
+    g_incarnation = 2;
+    g_fill = 'E';
+    const u8* new_disk = Load("/10A.DLL");
+    EXPECT_TRUE(new_disk != nullptr && new_disk[0] == 'E');
+    EXPECT_TRUE(old_disk[0] == 'D'); // a program still has it mapped
+    SxsCacheRelease(new_disk);
+    SxsCacheRelease(old_disk);
     (void)SxsCacheEvictUnused();
     EXPECT_EQ(g_heap_used, 0u);
     return ::duetos_host_test::finish_main("sxs_cache_memory");
