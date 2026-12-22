@@ -86,7 +86,6 @@
 #include "drivers/video/window_refit.h"
 #include "drivers/video/window_tabs.h"
 #include "mm/kheap.h"
-#include "security/guard.h"
 #include "security/guard_prompt_screen.h"
 #include "security/login.h"
 #include "security/secure_attention.h"
@@ -2034,7 +2033,7 @@ void WindowRaise(WindowHandle h)
     //   2. the snapshot accurately mirrors the LIVE framebuffer
     //   3. no concurrent direct-FB writer raced the compose pass
     //
-    // Direct-FB writers (cursor restore/draw, guard prompt, login
+    // Direct-FB writers (cursor restore/draw, login
     // repaint, any non-compose paint path) routinely break (2)+(3). When
     // a z-order change lands a window's chrome in a region that the
     // snapshot still believes matches LIVE (because the snapshot was
@@ -3769,7 +3768,7 @@ bool DesktopOwnsScreen()
     {
         return false;
     }
-    return !duetos::security::GuardPromptActive() && !duetos::security::SecureAttentionScreenActive() &&
+    return !duetos::security::GuardPromptOwnsScreen() && !duetos::security::SecureAttentionScreenActive() &&
            g_display_mode != DisplayMode::Tty;
 }
 

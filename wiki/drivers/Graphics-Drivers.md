@@ -368,7 +368,8 @@ Device Developer Kit.
   adapter's VGA half; that half's palette is set to black first, or it
   would decode the desktop's pixels as VGA memory. On programs the mode
   again and sends the whole screen. The next `Svga2Poll` then has the
-  compositor blit every pixel again: the VGA half owned the video memory
+  compositor, or a guard prompt that holds the screen
+  (`FramebufferPixelsLost`), blit every pixel again: the VGA half owned the video memory
   in between, and an idle desktop has no damage of its own. A driver
   restart in between keeps that request. QEMU's adapter
   answers the Bochs VBE ports too, for its VGA half, and
@@ -752,14 +753,23 @@ the idle-frame elision.
 **The writer also presents its own pixels.** Between composes nothing
 else tells a present-hook backend about them, so on virtio-gpu and
 SVGA II the pointer used to move on the host screen only when something
-else on the desktop changed, and the security guard's prompt and the
-boot splash were not shown at all. `FramebufferPresentRect(x, y, w, h)`
+else on the desktop changed, and the boot splash was not shown at all.
+`FramebufferPresentRect(x, y, w, h)`
 hands one live rectangle to the hook; it does nothing without a hook or
 during a compose. `cursor.cpp` calls it once the sprite is complete (one
 rectangle for a normal move, two for a jump, none from `CursorHide`),
-the guard after drawing its prompt; the splash calls
-`FramebufferPresent`. Tests: `test_cursor_present`,
+the splash calls `FramebufferPresent`. Tests: `test_cursor_present`,
 `test_direct_draw_present`.
+
+**The image guard's prompt is not a direct writer.** It is a composed
+frame that then holds the screen (`FramebufferHoldScreen`): until it
+closes, the primitives, composes and invalidations of everyone else do
+nothing. Its paint drops the snapshot first, because the queued rects of
+earlier direct writes are the only record that the live surface differs
+from it. A driver whose video memory was lost calls
+`FramebufferPixelsLost`, which also reaches the holder; the prompt is then
+painted again and does not count as shown until it is. Test:
+`test_desktop_compose_screen`.
 
 The list holds 8 rects between composes (overflow merges into the
 nearest existing rect), is drained by every `EndCompose`, and is

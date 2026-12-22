@@ -9,6 +9,7 @@
 #include "security/guard_prompt_screen.h"
 
 #include "arch/x86_64/timer.h"
+#include "drivers/gpu/dpms.h"
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/theme.h"
 #include "drivers/video/widget.h"
@@ -133,8 +134,15 @@ void GuardPromptScreenDecide(const char* what, u32 rgb)
 
 bool GuardPromptScreenShown()
 {
-    return duetos::drivers::video::FramebufferHoldPainted() &&
+    return duetos::drivers::gpu::DpmsGet() == duetos::drivers::gpu::DpmsState::On &&
+           duetos::drivers::video::FramebufferHoldPainted() &&
            __atomic_load_n(&g_painted_version, __ATOMIC_ACQUIRE) == __atomic_load_n(&g_version, __ATOMIC_ACQUIRE);
+}
+
+bool GuardPromptOwnsScreen()
+{
+    sync::SpinLockGuard guard(g_lock);
+    return g_open && duetos::drivers::video::FramebufferScreenHeld();
 }
 
 bool GuardPromptComposeGate()

@@ -350,6 +350,7 @@ struct World
     u32 rebinds = 0u;
     u32 fail_rebinds = 0u; // the next N rebinds fail
     u32 drops = 0u;
+    u32 lost = 0; // told that the live pixels are gone
     std::vector<Update> invalidated; // snapshot rects the next compose must blit
     std::vector<u32> port_ios;       // every port touched
 };
@@ -856,6 +857,7 @@ void TestWakeRepaintsLostMemory()
     Boot();
     (void)gpu::Svga2Poll();
     g_w.invalidated.clear();
+    g_w.lost = 0;
     EXPECT_FALSE(gpu::Svga2Poll()); // nothing to repaint while it stays on
 
     EXPECT_TRUE(gpu::DpmsSetState(gpu::DpmsState::Off));
@@ -867,7 +869,9 @@ void TestWakeRepaintsLostMemory()
 
     // The ui-ticker composes when the poll says so, and that compose blits
     // the invalidated rectangles whatever the content diff says.
+    EXPECT_EQ(g_w.lost, 0u);
     EXPECT_TRUE(gpu::Svga2Poll());
+    EXPECT_EQ(g_w.lost, 1u); // also reaches a guard prompt that holds the screen
     EXPECT_EQ(g_w.invalidated.size(), std::size_t{1});
     for (const Update& u : g_w.invalidated)
     {
@@ -1087,6 +1091,10 @@ bool FramebufferEnableWriteCombining()
 void FramebufferDropComposeBuffers()
 {
     ++g_w.drops;
+}
+void FramebufferPixelsLost()
+{
+    ++g_w.lost;
 }
 void FramebufferInvalidateSnapshot(u32 x, u32 y, u32 w, u32 h)
 {

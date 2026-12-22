@@ -54,6 +54,7 @@
 #include "sched/sched.h"
 #include "security/auth.h"
 #include "security/guard_boot_policy.h"
+#include "security/guard_prompt_screen.h"
 #include "shell/shell.h"
 #include "time/tick.h"
 #include "util/datetime.h"
@@ -685,10 +686,10 @@ void LoginFormatDate(char* out, u32 cap)
     }
 }
 
-// Layout-rect helpers — mirror the arithmetic chain in GuiRepaint
+// Layout-rect helpers — mirror the arithmetic chain in GuiPaintFrame
 // (card → username row / password field / sign-in button). Shared
-// between GuiRepaint (paint) and the LoginHitTest* mouse helpers.
-// Any change to GuiRepaint's coordinate math MUST update these too.
+// between GuiPaintFrame (paint) and the LoginHitTest* mouse helpers.
+// Any change to GuiPaintFrame's coordinate math MUST update these too.
 
 void ComputeUsernameRowRect(u32 fb_w, u32 fb_h, u32* x, u32* y, u32* w, u32* h)
 {
@@ -738,7 +739,7 @@ void ComputeSignInButtonRect(u32 fb_w, u32 fb_h, u32* x, u32* y, u32* w, u32* h)
         *h = btn_h;
 }
 
-void GuiRepaint()
+void GuiPaintFrame()
 {
     // Pass B corner-card layout. See spec §4.2 / §5.
     //
@@ -996,6 +997,15 @@ void GuiRepaint()
     // Push to the active backend (virtio-gpu TRANSFER_TO_HOST_2D +
     // RESOURCE_FLUSH; no-op for direct firmware-handoff framebuffers).
     drivers::video::FramebufferPresent();
+}
+
+// Every repaint of the gate comes through here, also the ones that do not go
+// through DesktopCompose. An image guard prompt that ended while another task
+// had the compositor may still hold the screen; it goes first.
+void GuiRepaint()
+{
+    (void)duetos::security::GuardPromptComposeGate();
+    GuiPaintFrame();
 }
 
 bool GuiTrySubmit()

@@ -12,8 +12,10 @@
  *   - From its first paint to its end it holds the screen
  *     (FramebufferHoldScreen): nothing else reaches the live surface. The
  *     pointer keeps the place it had. If the framebuffer moves to another
- *     surface (mode change, driver restart), the prompt is painted again.
- *   - GuardPromptScreenShown() says whether the user can see it. The guard
+ *     surface (mode change, driver restart) or its pixels are lost (the
+ *     adapter was off), the prompt is painted again.
+ *   - GuardPromptScreenShown() says whether the user can see it; a display
+ *     that DPMS keeps dark shows nothing. The guard
  *     takes no answer while it is false, and refuses the image if the prompt
  *     never got on the screen.
  * The login gate is the one thing that outranks it: while the gate is up the
@@ -58,14 +60,18 @@ void GuardPromptScreenDecide(const char* what, u32 rgb);
 /// Paint the prompt if it is not on the screen yet. Never blocks. Returns
 /// GuardPromptScreenShown().
 bool GuardPromptScreenPump();
-/// The prompt as it is now is on the screen. Lock-free.
+/// The prompt as it is now is on a display that is on. Lock-free.
 bool GuardPromptScreenShown();
+/// The prompt is open and has the screen: the desktop is not composed. False
+/// again as soon as GuardPromptScreenClose starts the frame that replaces it.
+bool GuardPromptOwnsScreen();
 /// Close the prompt and give the screen back: the next frame repaints every
 /// pixel. Paints that frame itself if it gets the compositor lock in time;
 /// otherwise the next task that composes does.
 void GuardPromptScreenClose();
 
-/// DesktopCompose's first question, compositor lock held: true while the
+/// The first question of DesktopCompose and of the login gate's repaint,
+/// compositor lock held: true while the
 /// prompt owns the screen (it has been painted, compose nothing else). Also
 /// ends the hold of a prompt that is gone.
 bool GuardPromptComposeGate();

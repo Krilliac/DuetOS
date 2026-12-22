@@ -5,6 +5,7 @@
 // session and the clock are fakes, the compositor lock is a std::mutex.
 #include "framebuffer_surface_fixture.h"
 
+#include "arch/x86_64/cpu.h"
 #include "arch/x86_64/timer.h"
 #include "drivers/gpu/dpms.h"
 #include "drivers/input/hid_console.h"
@@ -103,7 +104,7 @@ LoginMode LoginCurrentMode()
 {
     return LoginMode::Gui;
 }
-void LoginRepaint()
+void GuiPaintFrame()
 {
     using namespace duetos::drivers::video;
     ++fbtest::g_login_paints;
@@ -111,6 +112,11 @@ void LoginRepaint()
     FramebufferClear(0x00112233);
     FramebufferEndCompose();
     FramebufferPresent();
+}
+#include "dcf_gui_repaint.inc"
+void LoginRepaint()
+{
+    GuiRepaint();
 }
 } // namespace duetos::core
 
@@ -367,6 +373,7 @@ namespace duetos::security
 namespace
 {
 constinit bool g_prompt_active = false;
+constinit u32 g_prompt_hold_offs = 0;
 constexpr u64 kPromptTimeoutSecs = 10;
 enum class PromptChoice : u8
 {
@@ -377,6 +384,10 @@ enum class PromptChoice : u8
 constexpr u64 kPromptIdleTicks = 100;
 constexpr u64 kPromptDecisionTicks = 40;
 void WriteImageName(const ImageDescriptor&) {}
+bool PromptMayEnableInterrupts()
+{
+    return true;
+}
 #include "dcf_kind_name.inc"
 #include "dcf_verdict_name.inc"
 #include "dcf_finding_name.inc"

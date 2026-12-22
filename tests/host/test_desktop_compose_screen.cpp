@@ -554,6 +554,42 @@ void LoginGateEndsThePrompt()
     EXPECT_EQ(other, 0u);
     ResetInput();
 }
+// The compositor is busy when the screen gets locked: the closing prompt
+// cannot repaint. The gate's own repaints do not go through DesktopCompose.
+void LoginGateRemovesALeftoverPrompt()
+{
+    ResetInput();
+    Surface s(1024, 768, 0, kNative);
+    Composes(2);
+    static std::atomic<bool> up;
+    static std::atomic<bool> busy;
+    up = busy = false;
+    g_on_tick = [](u64 t)
+    {
+        if (t != 50)
+            return;
+        up = true;
+        while (!busy)
+            std::this_thread::yield();
+        g_login_active = true;
+    };
+    std::thread gate([] { (void)RunPrompt("evil.exe", 0); });
+    while (!up)
+        std::this_thread::yield();
+    CompositorLock();
+    busy = true;
+    gate.join(); // it gave up waiting for the lock
+    EXPECT_TRUE(FramebufferScreenHeld());
+    duetos::core::LoginRepaint();
+    CompositorUnlock();
+    u32 other = 0;
+    for (const u32 p : Shot(s).px)
+        other += p != 0x00112233;
+    std::printf("login gate after a busy compositor: %u px are not the gate's\n", other);
+    EXPECT_EQ(other, 0u);
+    EXPECT_FALSE(FramebufferScreenHeld());
+    ResetInput();
+}
 } // namespace
 
 int main()
@@ -579,5 +615,6 @@ int main()
     NameIsBounded();
     AnswerCountsOnlyWhenShown();
     LoginGateEndsThePrompt();
+    LoginGateRemovesALeftoverPrompt();
     return ::duetos_host_test::finish_main("desktop_compose_screen");
 }

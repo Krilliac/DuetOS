@@ -850,8 +850,11 @@ void FramebufferHoldPaintBegin()
 {
     // The holder paints its own rectangle only. Rectangles queued by earlier
     // direct writes would copy the shadow around it as well, and the shadow
-    // may never have held a frame.
+    // may never have held a frame. They are also the only record of where the
+    // live surface differs from the snapshot (a caret blink, the pointer), so
+    // the snapshot goes too: every pixel the holder paints is copied.
     g_invalidation_count = 0;
+    g_presented_valid = false;
     __atomic_store_n(&g_hold_painting, true, __ATOMIC_RELAXED);
 }
 
@@ -864,6 +867,12 @@ void FramebufferHoldPaintEnd()
 bool FramebufferHoldPainted()
 {
     return __atomic_load_n(&g_hold_painted, __ATOMIC_ACQUIRE);
+}
+
+void FramebufferPixelsLost()
+{
+    g_presented_valid = false;
+    __atomic_store_n(&g_hold_painted, false, __ATOMIC_RELEASE); // the holder has to paint again
 }
 
 void FramebufferInvalidateSnapshot(u32 x, u32 y, u32 w, u32 h)
