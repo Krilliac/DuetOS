@@ -20,10 +20,7 @@ namespace
 namespace stack = ::duetos::net;
 namespace contract = ::duetos::drivers::net::pcnet_contract;
 
-// clang-format off
-#include "npp_poll_budget.inc"
 #include "npp_context.inc"
-// clang-format on
 
 void AckRuntimeCauses(PcnetCtx&) {}
 
@@ -121,15 +118,10 @@ void TestDamagedFrameDoesNotCauseASleep()
     const u32 frames = contract::kRxRingSlots;
     for (u32 i = 0; i < frames; ++i)
         fixture->Receive(static_cast<u8>(i + 1), 60, i == 1);
-    // The second look must follow the first at once, so frames that arrive
-    // meanwhile (here: during the ACK at the end of the pass) are not kept
-    // waiting. With a sleep in between, fewer than frames - 1 are delivered.
-    g_fixture = fixture.get();
-    nic_path::g_on_sleep = &RetireOnFirstSleep;
-    u32 passes = 0;
-    while (DrainRx(fixture->context) == kPollBudget)
+    u32 passes = 0; // that the worker follows with another one at once
+    while (DrainRx(fixture->context) == contract::kPollBudget)
         ++passes;
-    EXPECT_EQ(passes, frames / kPollBudget);
+    EXPECT_EQ(passes, frames / contract::kPollBudget);
     EXPECT_EQ(nic_path::g_delivered.size(), static_cast<size_t>(frames - 1));
 }
 

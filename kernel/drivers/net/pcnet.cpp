@@ -42,9 +42,7 @@ constexpr u16 kPciCommandIoSpace = 1u << 0;
 constexpr u16 kPciCommandBusMaster = 1u << 2;
 constexpr u16 kBcr20Ssize32 = 1u << 8;
 constexpr u16 kCsr0RuntimeFaults = 0x7800;
-constexpr u32 kRingLog2 = 3;
 constexpr u32 kContextCount = 4;
-constexpr u32 kPollBudget = contract::kRxRingSlots;
 constexpr u32 kJoinBudgetTicks = 200;
 constexpr u64 kInterruptEnable = 1ULL << 9;
 
@@ -453,13 +451,13 @@ bool AllocateDmaStorage(PcnetCtx& ctx, const NicInfo& nic)
     }
 
     ctx.init_block->mode = 0;
-    ctx.init_block->rx_ring_length = static_cast<u8>(kRingLog2 << 4);
-    ctx.init_block->tx_ring_length = static_cast<u8>(kRingLog2 << 4);
+    ctx.init_block->rx_ring_length = static_cast<u8>(contract::kRingLog2 << 4);
+    ctx.init_block->tx_ring_length = static_cast<u8>(contract::kRingLog2 << 4);
     for (u32 i = 0; i < 6; ++i)
         ctx.init_block->physical_address[i] = nic.mac[i];
     ctx.init_block->reserved = 0;
-    ctx.init_block->logical_filter_low = 0;
-    ctx.init_block->logical_filter_high = 0;
+    ctx.init_block->logical_filter_low = contract::kLogicalFilterAcceptAll;
+    ctx.init_block->logical_filter_high = contract::kLogicalFilterAcceptAll;
     ctx.init_block->rx_ring_address = static_cast<u32>(ctx.rx_ring_dma.phys);
     ctx.init_block->tx_ring_address = static_cast<u32>(ctx.tx_ring_dma.phys);
     ctx.init_block->padding = 0;
@@ -558,13 +556,15 @@ bool StackTransmit(void* context, u32 iface_index, const void* frame, u64 len)
     return SendFrame(*ctx, static_cast<const u8*>(frame), static_cast<u32>(len));
 }
 
+// Returns how many descriptors it took, damaged frames included: a full
+// budget means more may be waiting.
 u32 DrainRx(PcnetCtx& ctx)
 {
     if (PcnetIsGone(ctx) || !AcquireOperation(ctx))
         return 0;
 
-    u32 delivered = 0;
-    for (u32 checked = 0; checked < kPollBudget; ++checked)
+    u32 processed = 0;
+    while (processed < contract::kPollBudget)
     {
         const u32 slot = ctx.rx_cursor;
         const u64 descriptor_offset = u64(slot) * sizeof(contract::PcnetDescriptor);
@@ -574,6 +574,7 @@ u32 DrainRx(PcnetCtx& ctx)
             contract::InspectRx(descriptor.status, descriptor.message, ctx.rx_discard_until_end);
         if (inspection.disposition == contract::RxDisposition::NotReady)
             break;
+        ++processed;
 
         ctx.rx_discard_until_end = inspection.discard_until_end;
         if (inspection.disposition == contract::RxDisposition::Deliver)
@@ -582,7 +583,6 @@ u32 DrainRx(PcnetCtx& ctx)
             mm::DmaSyncForCpu(ctx.rx_buf_dma, buffer_offset, inspection.frame_bytes);
             // No driver spinlock is held across stack ingress.
             stack::NetStackInjectRx(ctx.stack_binding, ctx.rx_buffers + buffer_offset, inspection.frame_bytes);
-            ++delivered;
         }
 
         descriptor.address = static_cast<u32>(ctx.rx_buf_dma.phys + u64(slot) * contract::kBufferBytes);
@@ -598,7 +598,7 @@ u32 DrainRx(PcnetCtx& ctx)
 
     AckRuntimeCauses(ctx);
     ReleaseOperation(ctx);
-    return delivered;
+    return processed;
 }
 
 void RxPollEntry(void* argument)
@@ -614,8 +614,7 @@ void RxPollEntry(void* argument)
     {
         if (PcnetIsGone(*ctx))
             break;
-        const u32 delivered = DrainRx(*ctx);
-        if (delivered == kPollBudget)
+        if (DrainRx(*ctx) == contract::kPollBudget)
             continue;
         if (!DriverWorkerLeaseShouldRun(&ctx->rx_worker, generation))
             break;

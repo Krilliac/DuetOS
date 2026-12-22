@@ -38,7 +38,6 @@ if(NOT MSVC)
 
     add_host_test(nic_pcnet_path)
     target_compile_definitions(test_nic_pcnet_path PRIVATE DUETOS_HOST_TEST=1)
-    fuvm_extract_span(nic_pcnet_path drivers/net/pcnet.cpp "constexpr u32 kPollBudget" ";" npp_poll_budget)
     fuvm_extract_span(nic_pcnet_path drivers/net/pcnet.cpp "struct PcnetCtx\n{" "\n};" npp_context)
     host_kernel_function(nic_pcnet_path drivers/net/pcnet.cpp "bool AcquireOperation" npp_acquire)
     host_kernel_function(nic_pcnet_path drivers/net/pcnet.cpp "void ReleaseOperation" npp_release)

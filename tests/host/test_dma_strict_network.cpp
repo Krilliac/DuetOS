@@ -236,7 +236,6 @@ u16 Bdf(u8 bus, u8 dev, u8 func)
 namespace duetos::drivers::net::pcnet_t
 {
 namespace contract = ::duetos::drivers::net::pcnet_contract;
-constexpr u32 kRingLog2 = 3;
 struct NicInfo
 {
     u8 mac[6];

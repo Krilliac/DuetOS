@@ -124,6 +124,11 @@ properties, pinned by `tests/host/test_nic_ids.cpp` and
   fragment/error/FCS bounds before injecting through its exact-generation
   `NetInterfaceBinding`; CSR0 runtime causes use explicit write-one-to-clear
   values and never echo control/status reads.
+- Both rings have 256 entries (one page of descriptors, 512 KiB of buffers
+  each). The worker takes up to 64 descriptors per pass, goes on at once when it
+  used all of them, and otherwise sleeps one tick.
+- The hash filter accepts every multicast group, like e1000's MPE and with the
+  same GAP: the stack has no group-membership filter.
 - Shutdown closes new operations, retires and joins the exact poll-worker
   generation, drains the stack receipt, proves STOP with RXON/TXON clear,
   disables bus mastering, restores the safe PCI command value, and only then
