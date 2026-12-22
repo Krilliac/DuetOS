@@ -11,10 +11,9 @@
 // Compiled verbatim from kernel/drivers/video/notify.cpp: KindPanelRgb and
 // the lines of NotifyRedraw that hand the box its fill, border and ink.
 //
-// Also the history ring's "take the newest rows back" (sv2-5): a dialog that
-// a session change ended removes the line its Cancel callback pushed, so the
-// next account's Notification Center does not list "rename cancelled" for a
-// box that was never theirs. The ring, HistoryPush and NotifyHistoryDropNewest.
+// Also the history ring, and the mute (sv2-5, sv3-2): a dialog that a session
+// change ended runs its Cancel callback muted, so the next account neither
+// sees nor finds listed "rename cancelled" for a box that was never theirs.
 #include "host_test_helper.h"
 
 #include "drivers/video/notify.h"

@@ -19152,7 +19152,7 @@ Rejected:
 - **No chrome surface shows frames per second.** The dock pill shows `MEM nn%`, the Kernel gadget shows uptime. The compositor repaints on change, so the true idle figure (0.4 to 7) reads as a fault to anyone who is not thinking about damage tracking. `RenderFpsSample` stays in `render_stats` for diagnostics; `gfx stats` in the shell is its caller.
 - **The Aurora wallpaper does not paint the hex-dump band** (design layer 4). At 1024x768 it sat under the second row of desktop icons, in the 8x8 bitmap font, and the owner read it as a rendering glitch.
 - **The island dock's shadow and gloss follow its rounded outline** (`taskbar_island.h`), and dock / tray / start-menu icons come from one 2-px anti-aliased set (`shell_icons`).
-- **"Is a shell overlay up?" has one answer, `ShellOverlayIsOpen()`** (`widget.h`): popup menu, Quick Launcher, Alt+Tab HUD, Duet and Aero start menu. Tooltips and the PE mouse routing ask it. Both kept their own three-name list, and the Duet start menu was on neither, so a dock tooltip painted over the open menu and pointer motion reached the Win32 window under it.
+- **"Is a shell overlay up?" has one answer** (then `ShellOverlayIsOpen()`, since replaced by `OverlaySurfaceAt`, see "One list of surfaces"): popup menu, Quick Launcher, Alt+Tab HUD, Duet and Aero start menu. Tooltips and the PE mouse routing ask it. Both kept their own three-name list, and the Duet start menu was on neither, so a dock tooltip painted over the open menu and pointer motion reached the Win32 window under it.
 - **The search prompt names only what the search finds.** A chosen `/duetfs/...` path walks Files to that folder (`FilesOpenPath`). The prompt said "apps, windows and settings" until the file-name index of the next entry existed; the contract test ties the word "files" to that index.
 
 Rejected:
@@ -19410,3 +19410,35 @@ right button has the same owner latches as the left. Ruled out:
 - Painting the keyboard under the dialog's dim layer with a cut-out: the dim
   fill is one blend over the whole screen, and the box must still win where
   the two overlap, so the order is dim layer, keyboard, box.
+
+### One list of surfaces decides who gets the pointer and the keys (2026-12-22, m-overlays)
+
+Three review rounds each found one more overlay that let a press through to
+what it hid. The layers of the entry above (`OverlayCoveredAt`,
+`OverlayHidesPointAt`, `OverlayDialogTakesPressAt`, `ShellPressLatch`,
+`ShellOverlayIsOpen`) are replaced by one list in paint order,
+`overlay_surfaces.h`, and one answer made from it (`OverlaySurfaceAt`,
+`OverlayKeyboardOwner`), taken once per packet or key before any early
+return. Table and rules: UI-Toolkit.md, "Input follows the paint order".
+
+- An open menu, start menu, launcher or drop-down has the whole screen for
+  the pointer. The press that dismisses it does nothing else, so opening
+  another menu from the bar takes a second click. A flyout is a panel: the
+  press beside it closes it and still does its own work.
+- `TrackPopupMenu` is refused while the user has anything of the shell's
+  open, not only the Quake shell. It used to close an open start menu, which
+  let any active program take the menu down and receive the keys typed next.
+- A dialog that a session change ended runs its callback muted
+  (`NotifyMuteTask`), by task id.
+
+Ruled out:
+
+- Another check in the block that let the press through: that was rounds one
+  to three.
+- A z-order kept at run time by the surfaces themselves: the paint order is
+  fixed in `DesktopCompose`, and a second copy of it can disagree. A contract
+  test compares the list with the painter instead.
+- Drawing the elevation, guard and Secure Attention screens as dialogs: they
+  replace the desktop, so nothing of it may be painted or answer beside them.
+- Counting the callback's history rows and dropping as many afterwards: a push
+  into a full ring does not change the count.

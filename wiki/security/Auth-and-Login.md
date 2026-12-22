@@ -866,8 +866,8 @@ callback still runs, with Cancel, as soon as the gate comes down (the reader
 that admitted the user runs it after it dropped the compositor lock), so its
 own "a dialog of mine is open" state is cleared. A same-user unlock therefore
 finds the dialog gone and has to reopen it; in place of the opener's own
-"cancelled" toast they read one notice, `<TITLE>: closed when the screen
-locked`, and no error cue plays. The same holds for the account that locked
+"cancelled" toast they read one notice, `<Title> was closed when the
+screen locked`, and no error cue plays. The same holds for the account that locked
 from the keyboard (Ctrl+Alt+Del, L logs out, so it returns in a new session):
 `HandDesktopTo` sees the desktop's owner sign in again and tells the dialog
 (`DialogOpenerCameBack`). Another user is shown no notice. Files'

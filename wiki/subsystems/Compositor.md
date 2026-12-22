@@ -315,13 +315,11 @@ calls `WidgetTooltipTrack(cx, cy, now_tick)` every packet,
 and `DesktopCompose` calls `WidgetTooltipRender()` after
 chrome but before modal dialogs.
 
-Neither arms nor paints a tooltip while a shell overlay is up.
-`ShellOverlayIsOpen()` (`widget.h`) is the one answer to that question:
-the popup menu, the Quick Launcher, the Alt+Tab HUD and both start
-menus. The mouse reader's PE routing asks it too, so pointer motion
-inside an open start menu does not reach the Win32 window hidden under
-it. A new overlay goes into that function, not into a list at a call
-site (`tests/host/test_shell_overlay_guard.cpp`).
+Neither arms nor paints a tooltip for a control that is not topmost at the
+pointer (`OverlaySurfaceAt`, see
+[Input follows the paint order](UI-Toolkit.md#input-follows-the-paint-order)).
+`WidgetTooltipTrack` returns true when a tooltip on the screen has lost its
+control, and the reader composes (`tests/host/test_shell_overlay_guard.cpp`).
 
 ## Window Edge + Corner Resize
 
@@ -348,9 +346,10 @@ different-kind push of the same text DOES land so an operator
 sees an Info→Warning→Error transition. The history is exposed
 via `NotifyHistoryCount()` + `NotifyHistoryGet(idx, out, cap)`
 + `NotifyHistoryGetKind(idx)` + `NotifyHistoryClear()`.
-`NotifyHistoryDropNewest(count)` takes the newest rows back: the dialog
-drain uses it when a session change ended a dialog, so the opener's own
-"cancelled" line is not left in the next account's history. On the themes
+`NotifyMuteTask(task)` drops what that task shows until it is called with 0:
+the dialog drain mutes itself around the callback of a dialog that a session
+change ended, so the opener's own "cancelled" toast is neither shown to nor
+listed for the next account. A press on a toast takes it down. On the themes
 without the frosted card the toast's text ink is picked against the
 toast's own fill (`OverlayContrastInk`), not taken from the theme, so a
 plain notice reads on High Contrast's yellow accent.
