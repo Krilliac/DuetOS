@@ -446,12 +446,6 @@ DecodeStatus TouchpadPtpDecode(const u8* report, u32 len, const TouchpadConfig& 
     return DecodePtpReport(report, len, cfg, out_frame);
 }
 
-DecodeStatus TouchpadPtpDecode(const PtpDescriptorLayout& layout, const u8* report, usize len, TouchpadFrame* out_frame,
-                               const TouchpadConfig& cfg) noexcept
-{
-    return DecodeHidPtpReport(layout, report, len, out_frame, cfg);
-}
-
 I2cHidStatus DecodeI2cHidPtpReport(const I2cHidDescriptor& desc, const u8* raw_packet, usize raw_len,
                                    const TouchpadConfig& cfg, TouchpadFrame* out_frame,
                                    DecodeStatus* out_decode_status) noexcept
@@ -485,8 +479,9 @@ I2cHidStatus DecodeI2cHidPtpReport(const I2cHidDescriptor& desc, const u8* raw_p
 }
 
 I2cHidStatus DecodeI2cHidPtpReportHid(const I2cHidDescriptor& desc, const PtpDescriptorLayout& layout,
-                                      const u8* raw_packet, usize raw_len, const TouchpadConfig& cfg,
-                                      TouchpadFrame* out_frame, DecodeStatus* out_decode_status) noexcept
+                                      PtpFrameAssembler& assembler, const u8* raw_packet, usize raw_len,
+                                      const TouchpadConfig& cfg, TouchpadFrame* out_frame,
+                                      DecodeStatus* out_decode_status) noexcept
 {
     if (out_decode_status != nullptr)
     {
@@ -504,10 +499,14 @@ I2cHidStatus DecodeI2cHidPtpReportHid(const I2cHidDescriptor& desc, const PtpDes
         return extract;
     }
 
-    const DecodeStatus dec = TouchpadPtpDecode(layout, slice.payload, slice.payload_len, out_frame, cfg);
+    const DecodeStatus dec = assembler.Ingest(layout, slice.payload, slice.payload_len, cfg, out_frame);
     if (out_decode_status != nullptr)
     {
         *out_decode_status = dec;
+    }
+    if (dec == DecodeStatus::FramePartial)
+    {
+        return I2cHidStatus::FramePartial;
     }
     return (dec == DecodeStatus::Ok) ? I2cHidStatus::Ok : I2cHidStatus::DecodeFailed;
 }
@@ -522,6 +521,7 @@ void I2cHidTouchpadBridge::Reset() noexcept
     m_use_dynamic_layout = false;
     m_desc = I2cHidDescriptor{};
     m_layout = PtpDescriptorLayout{};
+    m_assembler.Reset();
     m_tracker.Reset();
     m_translator.Reset();
     m_stats = I2cHidBridgeStats{};
@@ -617,7 +617,8 @@ I2cHidStatus I2cHidTouchpadBridge::IngestInputPacket(const u8* raw_packet, usize
     DecodeStatus dec_status = DecodeStatus::Ok;
     const I2cHidStatus st =
         m_use_dynamic_layout
-            ? DecodeI2cHidPtpReportHid(m_desc, m_layout, raw_packet, raw_len, m_tracker.Config(), &frame, &dec_status)
+            ? DecodeI2cHidPtpReportHid(m_desc, m_layout, m_assembler, raw_packet, raw_len, m_tracker.Config(), &frame,
+                                       &dec_status)
             : DecodeI2cHidPtpReport(m_desc, raw_packet, raw_len, m_tracker.Config(), &frame, &dec_status);
 
     if (out_decode_status != nullptr)
@@ -628,8 +629,13 @@ I2cHidStatus I2cHidTouchpadBridge::IngestInputPacket(const u8* raw_packet, usize
     if (st == I2cHidStatus::ResetSentinel)
     {
         ++m_stats.reset_sentinels;
+        m_assembler.Reset();
         m_tracker.Reset();
         m_translator.Reset();
+        return st;
+    }
+    if (st == I2cHidStatus::FramePartial)
+    {
         return st;
     }
     if (st == I2cHidStatus::EmptyReport)

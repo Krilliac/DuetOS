@@ -55,8 +55,13 @@ right click, two fingers scroll. Pressing the pad holds the left button, or
 the right one with two fingers down.
 
 - `i2ctouchpad=off` on the boot command line (or `hw-safe=1`) turns it off.
-- A machine whose ACPI tables name no such device logs one line, and no I2C
-  controller is touched.
+- A machine whose ACPI tables name no such device logs one line. No I2C
+  transfer is made there and no controller register is written; the boot probe
+  (`SmbusI2cProbe`) only reads.
+- A touchpad whose report has fewer finger slots than there are fingers on the
+  pad sends one frame as several reports with the same scan time (hybrid
+  reporting). `PtpFrameAssembler` (`input/touchpad_hid.h`) puts them together;
+  gestures see complete frames only, and a frame that lost a report is dropped.
 - Controllers: Intel and AMD PCI functions, and the memory-mapped `AMDI0010`,
   `AMD0010`, `INT33C2/3`, `INT3432/3`.
 - Not done: the device's GPIO interrupt, three-finger and pinch gestures, a

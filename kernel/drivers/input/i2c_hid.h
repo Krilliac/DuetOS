@@ -56,7 +56,7 @@ const char* I2cHidStartResultName(I2cHidStartResult r);
 
 enum class I2cHidPollResult : u8
 {
-    Report = 0, // a report arrived; the packets, if any, are in `out`
+    Report = 0, // something arrived; the packets, if any, are in `out`
     Idle,       // nothing to report
     BusError,   // this read failed
     Lost,       // many reads in a row failed: start the device again
@@ -73,7 +73,8 @@ class I2cHidTouchpad
     /// for up to about six seconds (the time a device may take to reset).
     I2cHidStartResult Start(const I2cHidTransport& bus, u16 descriptor_register, u8* scratch, u32 scratch_len);
 
-    /// Read one input report. `*count` packets are written to `out`.
+    /// Read one touch frame: one input report, or the several that a pad with
+    /// few finger slots needs. `*count` packets are written to `out`.
     I2cHidPollResult Poll(MousePacket (&out)[touchpad::TouchpadPointer::kMaxPackets], u32* count);
 
     /// The device is going away (lost, suspend). True, with a packet, when a

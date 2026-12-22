@@ -162,31 +162,43 @@ I2cHidPollResult I2cHidTouchpad::Poll(MousePacket (&out)[TouchpadPointer::kMaxPa
         *count = 0u;
     if (!m_started || count == nullptr)
         return I2cHidPollResult::Lost;
-    if (!m_bus.transfer(m_bus.ctx, nullptr, 0u, m_scratch, m_desc.max_input_length))
+    // A pad with fewer finger slots than fingers sends one frame as several
+    // reports. They are read in one go: one per tick would fall behind.
+    bool partial = false;
+    for (u8 reads = 0u; reads < kMaxTouchpadContacts; ++reads)
     {
-        if (++m_failures < kLostAfterFailures)
-            return I2cHidPollResult::BusError;
-        m_started = false;
-        return I2cHidPollResult::Lost;
+        if (!m_bus.transfer(m_bus.ctx, nullptr, 0u, m_scratch, m_desc.max_input_length))
+        {
+            if (++m_failures < kLostAfterFailures)
+                return I2cHidPollResult::BusError;
+            m_started = false;
+            return I2cHidPollResult::Lost;
+        }
+        m_failures = 0u;
+
+        // Without the interrupt line, a read with nothing pending is normal: the
+        // device answers with length 0, or leaves the bus at 0xFFFF. Neither may
+        // reach the bridge, which takes a length of 0 for a completed reset and
+        // would drop the touch in progress.
+        const u32 wire = static_cast<u32>(m_scratch[0]) | (static_cast<u32>(m_scratch[1]) << 8u);
+        if (wire == 0u || wire == 0xFFFFu)
+            break;
+
+        TouchpadEvent event{};
+        CompositorGestureAction action{};
+        TouchpadFrame frame{};
+        const I2cHidStatus st =
+            m_bridge.IngestInputPacket(m_scratch, m_desc.max_input_length, &event, &action, nullptr, &frame);
+        if (st == I2cHidStatus::Ok)
+        {
+            *count = m_pointer.Translate(action, frame, out);
+            return I2cHidPollResult::Report;
+        }
+        if (st != I2cHidStatus::FramePartial)
+            break; // another report id, or a damaged report; the bridge counts them
+        partial = true;
     }
-    m_failures = 0u;
-
-    // Without the interrupt line, a read with nothing pending is normal: the
-    // device answers with length 0, or leaves the bus at 0xFFFF. Neither may
-    // reach the bridge, which takes a length of 0 for a completed reset and
-    // would drop the touch in progress.
-    const u32 wire = static_cast<u32>(m_scratch[0]) | (static_cast<u32>(m_scratch[1]) << 8u);
-    if (wire == 0u || wire == 0xFFFFu)
-        return I2cHidPollResult::Idle;
-
-    TouchpadEvent event{};
-    CompositorGestureAction action{};
-    TouchpadFrame frame{};
-    if (m_bridge.IngestInputPacket(m_scratch, m_desc.max_input_length, &event, &action, nullptr, &frame) !=
-        I2cHidStatus::Ok)
-        return I2cHidPollResult::Idle; // another report id, or a damaged report; the bridge counts them
-    *count = m_pointer.Translate(action, frame, out);
-    return I2cHidPollResult::Report;
+    return partial ? I2cHidPollResult::Report : I2cHidPollResult::Idle;
 }
 
 bool I2cHidTouchpad::Stop(MousePacket* out)

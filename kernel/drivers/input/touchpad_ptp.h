@@ -90,6 +90,7 @@ enum class I2cHidStatus : u8
     ReportDescFailed = 11u,
     DecodeFailed = 12u,
     NotInitialized = 13u,
+    FramePartial = 14u, // report taken; its frame needs more reports
 };
 
 struct I2cHidDescriptor
@@ -169,22 +170,18 @@ bool EncodeI2cHidCommand(u8 opcode, u8 report_type_or_power, u8 report_id, u8* o
 /// `DecodePtpReport` for seamless USB/I2C PTP interoperability).
 DecodeStatus TouchpadPtpDecode(const u8* report, u32 len, const TouchpadConfig& cfg, TouchpadFrame* out_frame) noexcept;
 
-/// Dynamic bit-packed HID PTP report decoder entrypoint (delegates directly to
-/// `DecodeHidPtpReport` using a parsed `PtpDescriptorLayout`).
-DecodeStatus TouchpadPtpDecode(const PtpDescriptorLayout& layout, const u8* report, usize len, TouchpadFrame* out_frame,
-                               const TouchpadConfig& cfg = TouchpadConfig{}) noexcept;
-
 /// Extract a length-prefixed I2C-HID `INPUT` report and decode it via fixed-wire
 /// `TouchpadPtpDecode`.
 I2cHidStatus DecodeI2cHidPtpReport(const I2cHidDescriptor& desc, const u8* raw_packet, usize raw_len,
                                    const TouchpadConfig& cfg, TouchpadFrame* out_frame,
                                    DecodeStatus* out_decode_status = nullptr) noexcept;
 
-/// Extract a length-prefixed I2C-HID `INPUT` report and decode it via dynamic
-/// descriptor-driven `TouchpadPtpDecode`.
+/// Extract a length-prefixed I2C-HID `INPUT` report and hand it to `assembler`.
+/// `Ok`: `*out_frame` is a complete frame. `FramePartial`: feed the next report.
 I2cHidStatus DecodeI2cHidPtpReportHid(const I2cHidDescriptor& desc, const PtpDescriptorLayout& layout,
-                                      const u8* raw_packet, usize raw_len, const TouchpadConfig& cfg,
-                                      TouchpadFrame* out_frame, DecodeStatus* out_decode_status = nullptr) noexcept;
+                                      PtpFrameAssembler& assembler, const u8* raw_packet, usize raw_len,
+                                      const TouchpadConfig& cfg, TouchpadFrame* out_frame,
+                                      DecodeStatus* out_decode_status = nullptr) noexcept;
 
 // ---------------------------------------------------------------------------
 // Stateful I2C-HID Precision Touchpad Pipeline Bridge
@@ -214,6 +211,8 @@ class I2cHidTouchpadBridge
     ///   - `0x0000` reset sentinel resets active touch session state cleanly.
     ///   - Valid PTP reports decode through `TouchpadPtpDecode` into `TouchpadEvent`
     ///     and optional `CompositorGestureAction`.
+    ///   - `FramePartial`: the frame goes on in the next report; nothing else is
+    ///     written (dynamic layouts only, see `PtpFrameAssembler`).
     ///   - `out_frame` (optional) receives the decoded frame: the pad's button
     ///     is a state, not an event, so only the frame carries it.
     I2cHidStatus IngestInputPacket(const u8* raw_packet, usize raw_len, TouchpadEvent* out_event,
@@ -233,6 +232,7 @@ class I2cHidTouchpadBridge
     bool m_use_dynamic_layout = false;
     I2cHidDescriptor m_desc{};
     PtpDescriptorLayout m_layout{};
+    PtpFrameAssembler m_assembler{};
     TouchpadTracker m_tracker{};
     CompositorGestureTranslator m_translator{};
     I2cHidBridgeStats m_stats{};
