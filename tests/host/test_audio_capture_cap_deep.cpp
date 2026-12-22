@@ -202,7 +202,8 @@ void TestPlaybackStreams()
     EXPECT_EQ(frame.rax, 1ull + 34ull);
 
     // No such stream: nothing is written, not even to stream 0.
-    for (const u64 bad : {u64{8}, u64{1} << 32})
+    constexpr u64 kBad[] = {8, 1ull << 32};
+    for (const u64 bad : kBad)
     {
         g_write_stream = 99;
         frame.rdi = reinterpret_cast<u64>(pcm);
