@@ -12127,3 +12127,6 @@ add_host_test(cyclic_selftest_wait)
 add_host_test(selfthink_persist_flush)
 target_compile_definitions(test_selfthink_persist_flush PRIVATE DUETOS_HOST_TEST=1)
 target_sources(test_selfthink_persist_flush PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/diag/selfthink_persist.cpp")
+
+# m-usb-input: toasts are raised under the compositor lock, in every kernel file.
+add_test(NAME notify_lock_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-notify-lock-contract.py")

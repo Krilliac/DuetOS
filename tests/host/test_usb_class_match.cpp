@@ -22,6 +22,7 @@
 #include "drivers/usb/xhci.h"
 #include "drivers/usb/xhci_internal.h"
 #include "drivers/video/notify.h"
+#include "drivers/video/widget.h"
 #include "log/klog.h"
 #include "net/ipv4_parse.h"
 #include "net/removable_iface.h"
@@ -58,6 +59,7 @@ std::vector<std::string> g_toasts;
 u32 g_tasks = 0;
 u32 g_wakes = 0;
 bool g_refuse_task = false;
+bool g_compositor_held = false;
 
 UsbClassBindResult Probe(UsbClassDriver driver, u64 token)
 {
@@ -150,8 +152,20 @@ using namespace internal;
 
 namespace duetos::drivers::video
 {
+void CompositorLock()
+{
+    EXPECT_FALSE(g_compositor_held);
+    g_compositor_held = true;
+}
+void CompositorUnlock()
+{
+    EXPECT_TRUE(g_compositor_held);
+    g_compositor_held = false;
+}
+// The toast text and its history are plain data under the compositor lock.
 void NotifyShow(const char* text)
 {
+    EXPECT_TRUE(g_compositor_held);
     g_toasts.emplace_back(text);
 }
 } // namespace duetos::drivers::video
@@ -339,6 +353,7 @@ void BindsOnlyTheMatchingDevice()
     EXPECT_TRUE(g_probes == want);
     EXPECT_EQ(g_toasts.size(), size_t(2));
     EXPECT_TRUE(g_toasts[0] == "USB network adapter ready"); // no lease yet
+    EXPECT_FALSE(g_compositor_held);
     // Bound: later passes leave it alone.
     EXPECT_EQ(UsbClassBindTestScan(due + 5000), u64(0));
     EXPECT_EQ(g_probes.size(), size_t(2));
