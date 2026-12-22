@@ -29,6 +29,11 @@ def main() -> int:
     publish_pos = body.index("ProcessRegisterDllImage(proc, dl.image)")
     require(runtime_pos < lookup_pos, "runtime admission must precede DLL-table lookup")
     require(lookup_pos < load_pos < bind_pos < publish_pos, "runtime DLL must map, bind, then publish")
+    bitness_pos = body.find("PeIsPe32(bytes, len) != proc->user_is_pe32")
+    require(
+        lookup_pos < bitness_pos < load_pos,
+        "a /lib DLL of the wrong bitness must be refused before it is mapped",
+    )
     require("if (!runtime_access)" in body, "runtime admission failure must return cleanly")
     require("[dll-load] import bind FAIL" in body, "runtime import-bind failure must be observable")
     require("[dll-load] runtime-map PASS" in body, "runtime map/publish path lost its VM oracle")

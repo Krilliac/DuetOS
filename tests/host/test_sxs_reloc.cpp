@@ -142,6 +142,14 @@ int main()
     Check({{~0ull - 0xffff, 0x20000}, true, false}, {}, 0, 2);
     Check({{preferred, ~0ull}, true, false}, {}, 0);
     Check({{preferred, 0x10000}, true, false}, {{preferred, ~0ull}}, 0);
+    // ImageBase 0 comes from the file: the image is placed above the unmapped
+    // first 64 KiB, or (no DYNAMICBASE) refused. Nothing is ever mapped at 0.
+    Check({{0, 0x20000}, true, false}, {}, 0x10000);
+    Check({{0, 0x20000}, true, true}, {}, 0x10000);
+    Check({{0, 0x20000}, false, false}, {}, 0);
+    // Headers the PE parser refuses give no extents to vet: DllLoad, with its
+    // own more lenient parser, must not run at the file's ImageBase unchecked.
+    Check({{0, 0}, true, false}, {}, 0);
     // Placement also keeps clear of the EXE image and of other mappings, and
     // says so when it cannot.
     core::DllImage images[2]{};
@@ -188,6 +196,8 @@ int main()
     EXPECT_EQ(duetos::loader::MapAndAppend("test.dll", file, sizeof(file), nullptr, set), u64{0});
     EXPECT_TRUE(failure == SxsLoadFailure::BadImage);
     images[0] = {};
+    EXPECT_TRUE(attempt({{0, 0x20000}, false, false}) == SxsLoadFailure::NoBase);
+    EXPECT_TRUE(attempt({{0, 0}, true, false}) == SxsLoadFailure::BadImage);
 
     EXPECT_EQ(duetos::loader::SxsLoadError(SxsLoadFailure::None), 126u);
     EXPECT_EQ(duetos::loader::SxsLoadError(SxsLoadFailure::NoBase), 8u);

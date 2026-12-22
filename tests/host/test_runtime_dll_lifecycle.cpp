@@ -1501,10 +1501,26 @@ void TestConcurrentTlsSetupVsRuntimeInstallRollback()
     g_tls_desc_hook = nullptr;
 }
 
+// ImageBase is a file field and may be 0. Page 0 is never mapped, whatever
+// delta a caller passes; the same image loads once it is relocated.
+void TestDllLoadRefusesBaseZero()
+{
+    g_vm.Reset();
+    mm::AddressSpace as{};
+    const auto zero_pe = BuildSyntheticDll("zero.dll", 0ULL, 0x1010u, {});
+    const DllLoadResult at_zero = DllLoad(zero_pe.data(), zero_pe.size(), &as, 0ULL);
+    EXPECT_EQ(at_zero.status, DllLoadStatus::MapFailed);
+    EXPECT_EQ(g_vm.MappedPageCount(&as), 0u);
+    const DllLoadResult moved = DllLoad(zero_pe.data(), zero_pe.size(), &as, 0x10000ULL);
+    EXPECT_EQ(moved.status, DllLoadStatus::Ok);
+    EXPECT_EQ(moved.image.base_va, 0x10000ULL);
+}
+
 } // namespace
 
 int main()
 {
+    TestDllLoadRefusesBaseZero();
     TestPendingIsolationAndCommit();
     TestFalseRollbackUnmapsAndRevertsPriorDepRef();
     TestCascadeUnloadAndKeepaliveOrder();

@@ -252,10 +252,26 @@ void HostileSizesAndBases()
     EXPECT_FALSE(Pick(Curated(0x20000, ~0ull - 0xFFFF), {}, rng).found);
     EXPECT_FALSE(Pick(Curated(0x20000, 0x00007FFEFFFF0000ull), {}, rng).found);
     EXPECT_FALSE(Pick(Curated(0x10000, 0x10000000), {{0x10000000, ~0ull}}, rng).found);
-    EXPECT_FALSE(Pick(Curated(0x10000, 0), {}, rng).found);
+    // PE32 with the keep-out ranges between the preferred base and any fit.
+    EXPECT_FALSE(Pick(Curated(0x90000000, 0x30000000, true, true), {}, rng).found);
     DllBaseRequest no_slots = Curated(0x10000, 0x10000000);
     no_slots.roll_slots = 0;
     ExpectValid(no_slots, {}, Pick(no_slots, {}, rng));
+}
+
+// ImageBase 0: a relocatable image goes above the unmapped first 64 KiB, and
+// without DYNAMICBASE there is no base to give.
+void ImageBaseZero()
+{
+    Rng rng{9};
+    for (const bool pe32 : {false, true})
+    {
+        const auto req = Curated(0x10000, 0, true, pe32);
+        const DllBasePick pick = Pick(req, {}, rng);
+        ExpectValid(req, {}, pick);
+        EXPECT_TRUE(pick.base >= 0x10000);
+        EXPECT_FALSE(Pick(Curated(0x10000, 0, false, pe32), {}, rng).found);
+    }
 }
 
 // Random layouts over the real DLL table: map the DLLs one by one through the
@@ -312,6 +328,20 @@ void BothPathsKeepEntropy()
     EXPECT_TRUE(DistinctBases(req, {{0x10530000, 0x100000 + 0x3000}}) > 100); // fallback scan
 }
 
+// A preferred base that the keep-out ranges swallow (older MinGW DLLs use
+// 0x6xxxxxxx) must still give many bases, not the first one past the range.
+void KeptOutPreferredBaseKeepsEntropy()
+{
+    for (const bool pe32 : {false, true})
+    {
+        EXPECT_TRUE(DistinctBases(Curated(0x3000, 0x30000000, true, pe32), {}) > 100);
+        EXPECT_TRUE(DistinctBases(Curated(0x3000, 0x64940000, true, pe32), {}) > 100);
+        // Starts below the arenas but does not fit there.
+        EXPECT_TRUE(DistinctBases(Curated(0x20000, 0x1FFF0000, true, pe32), {}) > 100);
+    }
+    EXPECT_TRUE(DistinctBases(Curated(0x3000, 0x0000020000000000ull), {}) > 100); // high arena
+}
+
 } // namespace
 
 int main()
@@ -327,5 +357,7 @@ int main()
     HostileSizesAndBases();
     RealDllLayouts();
     BothPathsKeepEntropy();
+    ImageBaseZero();
+    KeptOutPreferredBaseKeepsEntropy();
     return duetos_host_test::finish_main("dll_base_picker");
 }
