@@ -145,6 +145,13 @@ enum class Op : u8
     Optional, // marks a `?.` link inside an OptChain
 };
 
+// AstNode::fnUses. Set when the name occurs anywhere in the function outside
+// a nested non-arrow function, as a name or a property: a function that never
+// spells it does not pay for the binding.
+inline constexpr u8 kFnUsesArguments = 1;
+// A function expression that spells its own name (here nested functions count).
+inline constexpr u8 kFnUsesSelfName = 2;
+
 struct AstNode
 {
     Ast kind;
@@ -184,6 +191,9 @@ struct AstNode
     // VarDecl flavour: 0 var, 1 let, 2 const. Function: 3 = method /
     // getter / setter (not constructible). Block: see boolVal.
     u8 declKind;
+
+    // Function: kFnUses* bits.
+    u8 fnUses;
 
     // Loop label (For / While / ForOf / ForIn) for labelled
     // break/continue; Break/Continue carry their target label in str.

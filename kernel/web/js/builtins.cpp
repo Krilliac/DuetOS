@@ -892,6 +892,9 @@ Result<JsValue> GetMemberImpl(Interp& I, const JsValue& obj, const char* key, u3
                 return aIdx < o->length ? o->elems[aIdx] : JsValue::Undefined();
             if (NameEq(key, keyLen, "length"))
                 return JsValue::Int(static_cast<i64>(o->length));
+        }
+        if (o->isArray && !o->isArguments)
+        {
             if (NameEq(key, keyLen, "push"))
                 return NativeFnVal(I, kArrPush, "push");
             if (NameEq(key, keyLen, "pop"))
@@ -968,7 +971,9 @@ Result<JsValue> GetMemberImpl(Interp& I, const JsValue& obj, const char* key, u3
         };
         // Arrays, dates and regexes have no prototype object of their own to hold
         // `constructor`; without this they would all claim to be `Object`.
-        const char* ctorName = o->isArray ? "Array" : (o->isDate ? "Date" : (o->regexp ? "RegExp" : nullptr));
+        const char* ctorName = o->isArguments ? nullptr
+                               : o->isArray   ? "Array"
+                                              : (o->isDate ? "Date" : (o->regexp ? "RegExp" : nullptr));
         if (ctorName && NameEq(key, keyLen, "constructor") && !ObjFindOwn(o, key, keyLen))
         {
             JsValue ctor = JsValue::Undefined();
@@ -2666,7 +2671,7 @@ static Result<JsValue> ArrConcat(Interp& I, const JsValue& recv, const JsValue* 
             return Err{ErrorCode::OutOfMemory};
     for (u32 i = 0; i < argc; ++i)
     {
-        if (args[i].type == JsType::Object && args[i].as.obj && args[i].as.obj->isArray)
+        if (args[i].type == JsType::Object && args[i].as.obj && args[i].as.obj->isArray && !args[i].as.obj->isArguments)
         {
             JsObject* sub = args[i].as.obj;
             for (u32 j = 0; j < sub->length; ++j)
@@ -5698,7 +5703,7 @@ Result<bool> InstanceOfOp(Interp& I, const JsValue& v, const JsValue& ctor)
     switch (fn->nativeId)
     {
     case kArrCtor:
-        return o->isArray;
+        return o->isArray && !o->isArguments;
     case kDateCtor:
         return o->isDate;
     case kRegExpCtor:
@@ -7521,7 +7526,8 @@ Result<JsValue> CallNative(Interp& I, u16 id, const JsValue& recv, const JsValue
     case kArrIsArray:
     {
         JsValue arg = ArgOr(args, argc, 0);
-        return JsValue::Bool(arg.type == JsType::Object && arg.as.obj != nullptr && arg.as.obj->isArray);
+        return JsValue::Bool(arg.type == JsType::Object && arg.as.obj != nullptr && arg.as.obj->isArray &&
+                             !arg.as.obj->isArguments);
     }
     case kArrCtor:
     {

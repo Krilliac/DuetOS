@@ -487,6 +487,8 @@ bool EnvAssign(Env* e, Arena& a, const char* key, u32 keyLen, const JsValue& v)
         Prop* slot = FindSlot(s->head, key, keyLen, found);
         if (found)
         {
+            if (slot->attrs & kPropReadOnly)
+                return true; // a function expression's own name
             if (HoldsPointer(v))
                 a.NoteMutation(slot); // DP-13 write barrier
             slot->value = v;
@@ -494,6 +496,17 @@ bool EnvAssign(Env* e, Arena& a, const char* key, u32 keyLen, const JsValue& v)
         }
     }
     return false;
+}
+
+bool EnvDefineReadOnly(Env* e, Arena& a, const char* key, u32 keyLen, const JsValue& v)
+{
+    if (!EnvDefine(e, a, key, keyLen, v))
+        return false;
+    bool found = false;
+    Prop* slot = FindSlot(e->head, key, keyLen, found);
+    if (found)
+        slot->attrs = kPropReadOnly;
+    return found;
 }
 
 Env* EnvCloneOwn(Arena& a, const Env* src, Env* parent)

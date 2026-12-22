@@ -391,6 +391,21 @@ Result<Env*> BindCallEnv(Interp& I, JsFunction* fn, u32 argc, GetArg getArg, con
         return Err{ErrorCode::OutOfMemory};
     callEnv->isVarScope = true;
     const AstNode* fnode = fn->node;
+    if (fnode->fnUses & kFnUsesArguments)
+    {
+        // First, so that a parameter of the same name replaces it.
+        // GAP: not linked to the parameters: writing `arguments[0]` leaves the
+        // first parameter alone, as in strict mode.
+        JsObject* list = ObjNew(I.arena, true);
+        if (!list)
+            return Err{ErrorCode::OutOfMemory};
+        list->isArguments = true;
+        for (u32 k = 0; k < argc; ++k)
+            if (!ArrPush(list, I.arena, getArg(k)))
+                return Err{ErrorCode::OutOfMemory};
+        if (!EnvDefine(callEnv, I.arena, "arguments", 9, JsValue::Obj(list)))
+            return Err{ErrorCode::OutOfMemory};
+    }
     for (u32 i = 0; i < fnode->kidCount; ++i)
     {
         const AstNode* p = fnode->kids[i];
@@ -504,6 +519,15 @@ JsFunction* MakeClosure(Interp& I, const AstNode* n, Env* env)
     fn->nativeId = 0;
     fn->name = n->str;
     fn->fnKind = (n->kind == Ast::Function && n->declKind == 3) ? kFnMethod : kFnPlain;
+    if (n->fnUses & kFnUsesSelfName)
+    {
+        // A scope of its own between the closure and the call: parameters and
+        // `var`s of the same name shadow it, the code around it never sees it.
+        Env* self = EnvNew(I.arena, env);
+        if (!self || !EnvDefineReadOnly(self, I.arena, n->str, n->strLen, JsValue::Fn(fn)))
+            return nullptr;
+        fn->closure = self;
+    }
     return fn;
 }
 

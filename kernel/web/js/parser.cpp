@@ -69,6 +69,15 @@ inline constexpr u8 kContNone = 0;   // function / program level
 inline constexpr u8 kContLoop = 1;   // innermost breakable is a real loop
 inline constexpr u8 kContSwitch = 2; // innermost breakable is a lowered switch
 
+// A function expression's own name while its body is parsed, innermost first.
+struct SelfName
+{
+    const char* name;
+    u32 len;
+    bool used;
+    SelfName* outer;
+};
+
 struct Parser
 {
     const Token* t;
@@ -90,6 +99,11 @@ struct Parser
     // The expression most recently closed by `)`: `(-2) ** 2` is legal and
     // `-2 ** 2` is not, but both parse to the same node.
     const AstNode* parenExpr = nullptr;
+
+    // See AstNode::fnUses. Noted per consumed token, so every form of a
+    // reference counts (`{arguments}`, a default value, a pattern).
+    bool argumentsUsed = false;
+    SelfName* selfNames = nullptr;
 
     u32 tmpCounter = 0; // uniquifies hidden %t<N> temporaries
     bool noIn = false;  // for-statement init: `in` is not a binary operator
@@ -122,7 +136,29 @@ struct Parser
         }
     }
 
-    const Token& Adv() { return t[pos < n ? pos++ : n - 1]; }
+    const Token& Adv()
+    {
+        const Token& tk = t[pos < n ? pos++ : n - 1];
+        if (tk.kind == Tok::Ident)
+            NoteName(tk);
+        return tk;
+    }
+
+    void NoteName(const Token& tk)
+    {
+        const auto is = [&tk](const char* name, u32 len)
+        {
+            if (tk.len != len)
+                return false;
+            for (u32 i = 0; i < len; ++i)
+                if (tk.start[i] != name[i])
+                    return false;
+            return true;
+        };
+        argumentsUsed = argumentsUsed || is("arguments", 9);
+        for (SelfName* s = selfNames; s; s = s->outer)
+            s->used = s->used || is(s->name, s->len);
+    }
 
     bool Accept(Tok k)
     {
@@ -962,6 +998,13 @@ AstNode* ParseObjectPattern(Parser& p)
     return FinishPattern(p, pat, elems, defs) ? pat : nullptr;
 }
 
+// `undefined` is an ordinary name to ECMA-262: `function (window, undefined)`.
+// GAP: reading it always gives the value undefined, whatever was bound.
+bool IsBindingName(Tok k)
+{
+    return k == Tok::Ident || k == Tok::KwUndefined;
+}
+
 AstNode* ParseBindingTarget(Parser& p)
 {
     ParseRecurseGuard recurseGuard(p);
@@ -971,7 +1014,7 @@ AstNode* ParseBindingTarget(Parser& p)
         return ParseArrayPattern(p);
     if (p.Is(Tok::LBrace))
         return ParseObjectPattern(p);
-    if (p.Is(Tok::Ident))
+    if (IsBindingName(p.Kind()))
     {
         AstNode* id = MkIdent(p, p.Cur().start, p.Cur().len);
         p.Adv();
@@ -1177,6 +1220,8 @@ void ParseFunctionTail(Parser& p, AstNode* fn)
         return;
     NodeVec prologue;
     LabelFrame labels(p);
+    const bool outerArguments = p.argumentsUsed; // an arrow shares its parent's, this does not
+    p.argumentsUsed = false;
     ParseParams(p, fn, prologue);
     if (!p.ok)
         return;
@@ -1187,6 +1232,9 @@ void ParseFunctionTail(Parser& p, AstNode* fn)
         NoInScope noIn(p, false);
         fn->a = ParseBlock(p);
     }
+    if (p.argumentsUsed)
+        fn->fnUses |= kFnUsesArguments;
+    p.argumentsUsed = outerArguments;
     ApplyPrologue(p, fn, prologue);
 }
 
@@ -1354,7 +1402,7 @@ AstNode* ParseObjectLit(Parser& p)
 // ES2023 §15.3 enforces `[no LineTerminator here]` before `=>`.
 bool LooksLikeArrow(Parser& p)
 {
-    if (p.Is(Tok::Ident) && p.Peek(1).kind == Tok::Arrow && !p.Peek(1).newlineBefore)
+    if (IsBindingName(p.Kind()) && p.Peek(1).kind == Tok::Arrow && !p.Peek(1).newlineBefore)
         return true;
     if (!p.Is(Tok::LParen))
         return false;
@@ -1387,7 +1435,7 @@ AstNode* ParseArrow(Parser& p)
         return nullptr;
     NodeVec prologue;
     LabelFrame labels(p);
-    if (p.Is(Tok::Ident))
+    if (IsBindingName(p.Kind()))
     {
         // single param without parens
         fn->kids = p.arena.NewArray<AstNode*>(1);
@@ -1442,6 +1490,13 @@ AstNode* ParseFunctionExpr(Parser& p)
         fn->str = p.Cur().start;
         fn->strLen = p.Cur().len;
         p.Adv();
+        SelfName self{fn->str, fn->strLen, false, p.selfNames};
+        p.selfNames = &self;
+        ParseFunctionTail(p, fn);
+        p.selfNames = self.outer;
+        if (self.used)
+            fn->fnUses |= kFnUsesSelfName;
+        return p.ok ? fn : nullptr;
     }
     ParseFunctionTail(p, fn);
     return p.ok ? fn : nullptr;
@@ -2948,7 +3003,8 @@ AstNode* ParseFunctionDecl(Parser& p)
         p.Fail("function declaration requires a name");
         return nullptr;
     }
-    return fn; // interp treats a top-level/Block Function with a name as a decl
+    fn->fnUses &= static_cast<u8>(~kFnUsesSelfName); // bound in the enclosing scope instead
+    return fn;                                       // interp treats a top-level/Block Function with a name as a decl
 }
 
 AstNode* ParseStatement(Parser& p)

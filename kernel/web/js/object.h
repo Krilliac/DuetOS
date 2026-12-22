@@ -113,6 +113,9 @@ inline constexpr u32 kMaxArrayIndex = 1u << 24;
 struct JsObject
 {
     bool isArray;
+    // A function's `arguments`: array storage (elems / length), but not an
+    // Array to the page -- Array.isArray is false and it has no array methods.
+    bool isArguments = false;
     PropChunk* head; // linked list of property chunks (named props)
     u32 propCount;
 
@@ -233,6 +236,8 @@ bool EnvDefine(Env* e, Arena& a, const char* key, u32 keyLen, const JsValue& v);
 // Assign to an EXISTING binding, walking the parent chain. Returns
 // false if the name is not bound anywhere (caller may auto-global).
 bool EnvAssign(Env* e, Arena& a, const char* key, u32 keyLen, const JsValue& v);
+// Define a binding that EnvAssign leaves alone (sloppy mode: no error).
+bool EnvDefineReadOnly(Env* e, Arena& a, const char* key, u32 keyLen, const JsValue& v);
 // Clone `src`'s own bindings into a fresh lexical Env (parent = `parent`),
 // sharing `src`'s immutable arena-allocated key strings. Used for ES6
 // per-iteration `for (let ...)` environments.
