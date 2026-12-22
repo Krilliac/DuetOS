@@ -2073,7 +2073,8 @@ enum SyscallNumber : u64
     //   rdi = const char* user name      // bare pipe name (no
     //                                    //  "\\.\pipe\" prefix; the
     //                                    //  userland thunk strips it)
-    //   rsi = u64 name_len_cap           // bounds the name copy
+    //   rsi = u64 name_len               // without the terminator, which
+    //                                    //  must follow (0 = up to the cap)
     //   rdx = u64 open_mode              // PIPE_ACCESS_INBOUND (1)
     //                                    //  or PIPE_ACCESS_OUTBOUND (2);
     //                                    //  PIPE_ACCESS_DUPLEX (3) is
@@ -2094,7 +2095,7 @@ enum SyscallNumber : u64
     // recognition in `userland/libs/kernel32`.
     //
     //   rdi = const char* user name      // bare pipe name
-    //   rsi = u64 name_len_cap
+    //   rsi = u64 name_len                 // as for SYS_NAMED_PIPE_CREATE
     // Returns an opaque positive Win32 file handle with low tag 0x100 through
     // 0x10F and non-zero generation in bits 12 through 30 for the client end
     // on success, (u64)-1 on miss (name not registered, server end

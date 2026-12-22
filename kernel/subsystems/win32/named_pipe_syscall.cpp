@@ -46,12 +46,12 @@ void StampPipeHandle(::duetos::core::Process::Win32FileHandle& h, u32 pool_idx, 
     h.named_pipe_registry_gen = registry_gen;
 }
 
-bool CopyUserName(::duetos::core::Process* proc, const void* user_src, u64 cap_in, char* dst, u64 dst_cap)
+bool CopyUserName(::duetos::core::Process* proc, const void* user_src, u64 name_len, char* dst, u64 dst_cap)
 {
     (void)proc;
-    const u64 cap = (cap_in == 0 || cap_in > dst_cap) ? dst_cap : cap_in;
-    if (cap < 2)
-        return false;
+    // The caller passes the length without the terminator, and the copy needs
+    // room for both.
+    const u64 cap = (name_len == 0 || name_len >= dst_cap) ? dst_cap : name_len + 1;
     const auto r = ::duetos::mm::CopyUserCString(dst, cap, user_src);
     if (!r.ok() || dst[0] == '\0')
         return false;
