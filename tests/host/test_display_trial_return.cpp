@@ -829,6 +829,15 @@ using duetos::drivers::video::ChromeTextRole;
 #include "dtr_mode_action_width.inc"
 #include "dtr_hit_mode_list.inc"
 #include "dtr_rehit_mode_hover.inc"
+
+// A packet over the panel, past its hit test.
+bool HoverPacket(u32 hit_mode, bool hit_mode_action)
+{
+    bool changed = false;
+#include "dtr_hover_change.inc"
+}
+return changed;
+}
 } // namespace
 
 // The lines of Draw() that paint the action line under the resolution list,
@@ -2154,6 +2163,22 @@ void TestTheKeepLineSeesARestingPointer()
         Advance(100);
         EXPECT_FALSE(paint().band);
     }
+
+    // The highlight follows the pointer: the packet that moved it onto the
+    // button composes, and so does the one that leaves (seen live: up to
+    // 1.6 s late, whenever something else composed).
+    ResetAll();
+    EXPECT_TRUE(st::HoverPacket(st::kNoModeRow, true));
+    core::MouseReaderEndOfPacket();
+    EXPECT_EQ(g_desktop_composes, 1u);
+    EXPECT_FALSE(st::HoverPacket(st::kNoModeRow, true)); // still on it
+    core::MouseReaderEndOfPacket();
+    EXPECT_EQ(g_desktop_composes, 1u);
+    EXPECT_TRUE(st::HoverPacket(1u, false)); // a row
+    core::MouseReaderEndOfPacket();
+    EXPECT_TRUE(st::HoverPacket(st::kNoModeRow, false));
+    core::MouseReaderEndOfPacket();
+    EXPECT_EQ(g_desktop_composes, 3u);
 
     // The list without a trial: three rows of 12 px, then a button as wide as
     // its label. Its edges, one past them, and points left of and above it.

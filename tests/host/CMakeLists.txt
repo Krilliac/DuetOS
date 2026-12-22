@@ -12191,6 +12191,7 @@ host_kernel_function(display_trial_return apps/settings_display.cpp "u64 RevertS
 fuvm_extract_span(display_trial_return apps/settings_display.cpp "constexpr u32 kModeActionH = " "constexpr u32 kTrialTextInset = 12U;\n" dtr_mode_action_metrics)
 fuvm_extract_span(display_trial_return apps/settings_display.cpp "        const i64 act_sy_i = " "        cur_vy += kModeActionH;\n" dtr_action_line_paint)
 fuvm_extract_span(display_trial_return core/boot_tasks.cpp "        if (!drag.active && !composed_this_iter &&\n" "            composed_this_iter = true;\n        }\n" dtr_mouse_packet_compose)
+fuvm_extract_span(display_trial_return apps/settings_display.cpp "    if (g_hovered_mode != hit_mode)\n" "        g_hovered_mode_action = hit_mode_action;\n        changed = true;\n" dtr_hover_change)
 host_kernel_function(display_trial_return apps/settings_display.cpp "u32 ModeActionWidth" dtr_mode_action_width)
 host_kernel_function(display_trial_return apps/settings_display.cpp "void HitModeList" dtr_hit_mode_list)
 host_kernel_function(display_trial_return apps/settings_display.cpp "void RehitModeHover" dtr_rehit_mode_hover)
