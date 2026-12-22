@@ -190,6 +190,9 @@ struct JsBoundFn
     JsValue thisVal;
     JsValue* args;
     u32 argc;
+    // ECMA-262 20.2.3.2: max(0, target length - bound arguments), computed
+    // once when bind() runs so that reading it never walks the chain.
+    i64 length;
 };
 
 // ---- iteration protocol (builtins.cpp) ----
