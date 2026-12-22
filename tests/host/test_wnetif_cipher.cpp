@@ -33,6 +33,7 @@ using duetos::net::wireless::WNetifCipherFromSuite;
 using duetos::net::wireless::WNetifCtx;
 using duetos::net::wireless::WNetifDecap;
 using duetos::net::wireless::WNetifEncap;
+using duetos::net::wireless::WNetifEncapGroup;
 using duetos::net::wireless::WNetifInjectDecrypted;
 
 u32 g_rx_calls = 0;
@@ -324,15 +325,41 @@ u32 ApFrame(WNetifCipher cipher, const u8 key[16], u8 key_id, const u8 a1[6], co
 
 bool InstallGtk(WNetifCtx* ctx, u8 key_id, const u8 gtk[16], WNetifCipher cipher, const u8 rsc[8])
 {
-    // Dependent call: compiles, and reports false, while the netif has no
-    // way to take a group key.
-    return [&](auto* c)
+    return WNetifInstallGroupKey(ctx, key_id, gtk, cipher, rsc).has_value();
+}
+
+// The AP-side helper the software access point uses produces the same frame.
+void TestEncapGroupMatchesTheWireFormat()
+{
+    const u8 l3[28] = {0x00, 0x01, 0x08, 0x00, 0x06, 0x04, 0x00, 0x01, 0x02, 0x99, 0x98, 0x97, 0x96, 0x95};
+    u8 eth[42] = {};
+    std::memcpy(eth, kBroadcast, 6);
+    std::memcpy(eth + 6, kGrpPeer, 6);
+    eth[12] = 0x08u;
+    eth[13] = 0x06u;
+    std::memcpy(eth + 14, l3, sizeof(l3));
+    for (const WNetifCipher cipher : {WNetifCipher::Ccmp128, WNetifCipher::Gcmp128})
     {
-        if constexpr (requires { WNetifInstallGroupKey(c, key_id, gtk, cipher, rsc); })
-            return WNetifInstallGroupKey(c, key_id, gtk, cipher, rsc).has_value();
-        else
-            return false;
-    }(ctx);
+        u8 want[256] = {};
+        u8 got[256] = {};
+        const u32 want_len = ApFrame(cipher, kGtkA, 2u, kBroadcast, kGrpPeer, 77u, want);
+        u32 got_len = 0;
+        EXPECT_TRUE(
+            WNetifEncapGroup(kGtkA, 2u, cipher, kGrpAp, 77u, eth, sizeof(eth), got, sizeof(got), &got_len).has_value());
+        EXPECT_EQ(got_len, want_len);
+        EXPECT_EQ(std::memcmp(got, want, want_len), 0);
+
+        // Neither helper takes the other one's frames.
+        EXPECT_FALSE(WNetifEncap(kGrpTk, cipher, kGrpSta, kGrpAp, /*from_ds=*/true, 1u, eth, sizeof(eth), got,
+                                 sizeof(got), &got_len)
+                         .has_value());
+        EXPECT_FALSE(
+            WNetifEncapGroup(kGtkA, 0u, cipher, kGrpAp, 1u, eth, sizeof(eth), got, sizeof(got), &got_len).has_value());
+        std::memcpy(eth, kGrpSta, 6);
+        EXPECT_FALSE(
+            WNetifEncapGroup(kGtkA, 1u, cipher, kGrpAp, 1u, eth, sizeof(eth), got, sizeof(got), &got_len).has_value());
+        std::memcpy(eth, kBroadcast, 6);
+    }
 }
 
 void TestGroupFramesFromAp()
@@ -473,6 +500,7 @@ int main()
     TestEncapDecapBothCiphersAndDirections();
     TestBindAndInjectReplay();
     TestTxTrampolineBoundsAndRebind();
+    TestEncapGroupMatchesTheWireFormat();
     TestGroupFramesFromAp();
     TestGroupKeyMisuseRefused();
     return ::duetos_host_test::finish_main("wnetif_cipher");

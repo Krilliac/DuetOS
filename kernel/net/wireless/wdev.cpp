@@ -400,7 +400,20 @@ void WirelessWipeSecurityState(WirelessDevice* wdev, bool preserve_failure_diag)
             KLOG_INFO_A(::duetos::core::LogArea::Wireless, "net/wireless/wdev", "pairwise TK installed");
             diag::RecordOk(diag::Layer::KeyMgmt, "tk-installed", k.key_len, 0, wdev->wdev_id);
         }
-        if (wdev->fw.gtk_valid && wdev->ops.InstallKey != nullptr)
+        // GAP: the GTK comes from message 3 only; the group key handshake that
+        // replaces it later is not handled (FourWayProcessIncoming refuses it),
+        // so group frames stop at the AP's first group rekey - revisit with the
+        // first hardware WirelessDevice.
+        if (wdev->fw.gtk_valid && wdev->fw.gtk_index == 0u)
+        {
+            // Key ID 0 is the pairwise key (InstallKey would replace the TK
+            // with the group key). The link works, group frames do not.
+            KLOG_WARN_A(::duetos::core::LogArea::Wireless, "net/wireless/wdev",
+                        "GTK with key id 0 refused: no broadcast reception on this link");
+            diag::RecordErr(diag::Layer::KeyMgmt, "gtk-key-id-zero",
+                            static_cast<u32>(::duetos::core::ErrorCode::Corrupt), 0, 0, 0);
+        }
+        else if (wdev->fw.gtk_valid && wdev->ops.InstallKey != nullptr)
         {
             WirelessKeyInstallRequest gk{};
             duetos::crypto::ScopeWipe wipe_gk{&gk, sizeof(gk)};
@@ -411,6 +424,7 @@ void WirelessWipeSecurityState(WirelessDevice* wdev, bool preserve_failure_diag)
             gk.key_index = wdev->fw.gtk_index;
             gk.cipher = kPackedSuiteCcmp128;
             gk.tx_capable = false;
+            CopyBytes(gk.rsc, wdev->fw.gtk_rsc, sizeof(gk.rsc));
             auto kr = wdev->ops.InstallKey(wdev, gk);
             if (!kr.has_value())
             {

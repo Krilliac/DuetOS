@@ -258,10 +258,18 @@ cannot scan or connect; elevation is required (see
   `tests/host/test_wifi_ccmp.cpp`, and `tests/host/test_wnetif_cipher.cpp` pin
   the data plane. `ccmp.cpp` supports Management, Data, QoS Data, 4-address,
   and `+HTC` header shapes, while `wnetif.cpp` currently builds 3-address
-  non-QoS frames for the software loopback. **No hardware driver registers a
+  non-QoS frames for the software loopback. Group-addressed frames from the AP
+  (ARP requests, broadcast DHCP replies, multicast) are decrypted with the GTK
+  their Key ID names: `WNetifInstallGroupKey` fills one slot per Key ID 1-3,
+  each with its own replay floor starting at the Key RSC of message 3. Group
+  frames under the pairwise key and unicast frames under a GTK are refused, and
+  our own broadcasts relayed back by the AP are not injected. **No hardware driver registers a
   `WirelessDevice` yet** — `ath9k_htc` HTC/WMI service bring-up and hardware
   `wdev` registration are tracked in
   [Roadmap](../reference/Roadmap.md#ath9k_htc--htc-service-negotiation).
+- **No group key handshake.** The GTK comes from message 3 only. When the AP
+  replaces it later (hostapd: once a day by default) the EAPOL-Key frame is
+  refused and broadcast reception stops until the next association.
 - **Live mock-ISP backend is one WPA2-PSK network.** `mock_isp`
   registers `WifiBackendOps` at boot so `wifi scan` lists
   `DuetOS-ISP` and `wifi connect DuetOS-ISP <psk>` runs the real
