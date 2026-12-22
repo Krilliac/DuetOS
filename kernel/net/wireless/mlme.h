@@ -105,7 +105,7 @@ struct MlmeConnectRequest
     char ssid[kSsidMaxBytes + 1];
     u8 ssid_len;
     char passphrase[64];     // PSK / SAE passphrase; empty = open
-    u8 desired_bssid[6];     // all-zero = pick best from scan results
+    u8 desired_bssid[6];     // all-zero = pick best from scan results; else only this access point is considered
     u8 desired_channel;      // 0 = use scan result's channel
     bool require_wpa3;       // true = refuse Open/WPA/WPA2 downgrade
     SaePweMethod sae_method; // HuntingAndPecking (0, default) or HashToElement (1)
@@ -135,6 +135,11 @@ struct MlmeParsedSaeAuth
 /// User-level "connect to this SSID" request. Handles the entire
 /// flow: pick best BSS from scan results, derive PMK from
 /// passphrase, run auth/assoc, then drive 4-way handshake.
+/// Scan entries this station cannot use (802.1X-only, WEP, Open with a
+/// passphrase, ...) are skipped; SAE is preferred over WPA2-PSK. With none
+/// usable the first refusal is returned (NotFound: no entry has the name).
+/// An unusable entry that offers SAE rules out a WPA2-PSK entry of the same
+/// name (Unsupported) unless `desired_bssid` names that entry.
 ::duetos::core::Result<void> MlmeConnect(WirelessDevice* wdev, const MlmeConnectRequest& req);
 
 /// User-level disconnect. Sends Deauthentication and tears down.

@@ -1245,6 +1245,201 @@ bool MlmeEnsureTimerService()
     return ::duetos::core::Result<void>{};
 }
 
+namespace
+{
+
+// How well a scan entry suits a request; a higher rank wins.
+enum class BssRank : u8
+{
+    Unusable = 0,
+    Legacy = 1, // Open, or WPA without an RSN element
+    Psk = 2,    // WPA2-PSK
+    Sae = 3,    // WPA3-SAE
+};
+
+enum class BssRefusal : u8
+{
+    None = 0,
+    NeedsPassphrase,   // secured (or WEP), but there is no usable credential
+    Wpa3Downgrade,     // the caller insists on WPA3, the entry has no SAE
+    OpenDowngrade,     // passphrase given, the entry is Open
+    NoUsableAkm,       // MlmeSelectRsnAkm found nothing for this station
+    RsnElementMissing, // no complete RSN element copy to check message 3 against
+};
+
+struct BssVerdict
+{
+    BssRank rank;
+    EapolAkmSuite akm; // None without an RSN element
+    BssRefusal refusal;
+    ::duetos::core::ErrorCode error; // meaningful when `refusal` is set
+};
+
+BssVerdict RefuseBss(BssRefusal refusal, ::duetos::core::ErrorCode error)
+{
+    return BssVerdict{BssRank::Unusable, EapolAkmSuite::None, refusal, error};
+}
+
+BssVerdict JudgeBss(const BeaconParsed& bss, const MlmeConnectRequest& req, bool driver_verifies_mgmt_protection)
+{
+    using ::duetos::core::ErrorCode;
+    const bool have_passphrase = req.passphrase[0] != '\0';
+    // require_wpa3 needs a BSS whose RSN AKM list offers SAE (WPA3-only or
+    // transition mode); the label alone is not the AKM list.
+    if (req.require_wpa3 && !BeaconOffersAkm(bss, kAkmSae))
+        return RefuseBss(BssRefusal::Wpa3Downgrade, ErrorCode::PermissionDenied);
+    // With a passphrase an Open twin must not silently replace the secured network.
+    if (bss.security == WirelessSecurity::Open)
+        return have_passphrase ? RefuseBss(BssRefusal::OpenDowngrade, ErrorCode::PermissionDenied)
+                               : BssVerdict{BssRank::Legacy, EapolAkmSuite::None, BssRefusal::None, ErrorCode::Ok};
+    if (!bss.rsn_present)
+    {
+        // No RSN element (WPA-1, or a hand-built scan entry): the legacy label decides.
+        if (have_passphrase && (bss.security == WirelessSecurity::Wpa2 || bss.security == WirelessSecurity::Wpa))
+            return BssVerdict{BssRank::Legacy, EapolAkmSuite::None, BssRefusal::None, ErrorCode::Ok};
+        return RefuseBss(BssRefusal::NeedsPassphrase, ErrorCode::InvalidArgument);
+    }
+
+    // RSN BSS: pick the AKM from its full AKM list, as wpa_supplicant does
+    // (MlmeSelectRsnAkm). WPA3-SAE mandates PMF (the SAE RSN IE carries
+    // MFPR|MFPC); a driver that cannot verify protected management frames
+    // would drop the AP's genuine protected SA Query Response, so it never
+    // does SAE. It joins a transition-mode BSS (SAE + PSK, MFPR=0) with
+    // WPA2-PSK and MFP off instead, and is refused a WPA3-only one.
+    auto akm = MlmeSelectRsnAkm(bss, driver_verifies_mgmt_protection, req.require_wpa3);
+    if (!akm.has_value())
+        return RefuseBss(BssRefusal::NoUsableAkm, akm.error());
+    // Message 3 of the 4-way handshake must repeat these elements byte for
+    // byte; without a complete copy that check cannot be made.
+    if (bss.rsn_ie_raw_len == 0u || bss.rsn_ie_raw_overflow || bss.rsnxe_raw_overflow)
+        return RefuseBss(BssRefusal::RsnElementMissing, ErrorCode::Unsupported);
+    if (!have_passphrase)
+        return RefuseBss(BssRefusal::NeedsPassphrase, ErrorCode::InvalidArgument);
+    return BssVerdict{akm.value() == EapolAkmSuite::Sae ? BssRank::Sae : BssRank::Psk, akm.value(), BssRefusal::None,
+                      ErrorCode::Ok};
+}
+
+struct BssChoice
+{
+    const BeaconParsed* target; // into wdev->scan_results; null = none usable
+    EapolAkmSuite akm;
+    // The refusal to report without a target, and the entry it is about (null
+    // when no entry has the name).
+    BssRefusal refusal;
+    ::duetos::core::ErrorCode error;
+    const BeaconParsed* refused;
+    bool sae_blocks_psk; // a usable PSK entry was turned down beside an SAE one
+};
+
+// The best entry for the request. Entries this station cannot use are skipped,
+// so an access point that merely borrows the name cannot block the join; only
+// when none is usable is the first refusal reported.
+//
+// One refusal does end the search for a PSK network: an entry that offers SAE
+// and cannot be used says that the network is a WPA3 one, and then a PSK entry
+// of the same name may be a fake set up to collect a handshake for guessing the
+// passphrase offline. A caller that wants exactly that access point names it in
+// `desired_bssid`, which leaves the others out of the decision.
+BssChoice ChooseBss(const WirelessDevice& wdev, const MlmeConnectRequest& req)
+{
+    BssChoice c{nullptr, EapolAkmSuite::None, BssRefusal::None, ::duetos::core::ErrorCode::NotFound, nullptr, false};
+    BssRank best = BssRank::Unusable;
+    const BeaconParsed* unusable_sae = nullptr;
+    BssVerdict unusable_sae_verdict{};
+    for (u32 i = 0; i < wdev.scan_result_count; ++i)
+    {
+        const BeaconParsed& bss = wdev.scan_results[i];
+        if (!BeaconMatchesSsid(bss, req.ssid, req.ssid_len))
+            continue;
+        if (!MacIsZero(req.desired_bssid) && !MacEqual(bss.bssid, req.desired_bssid))
+            continue;
+        const BssVerdict v = JudgeBss(bss, req, wdev.ops.verifies_mgmt_protection);
+        if (v.rank == BssRank::Unusable)
+        {
+            // A missing capability says more than "that one was a downgrade".
+            const bool downgrade = v.refusal == BssRefusal::OpenDowngrade || v.refusal == BssRefusal::Wpa3Downgrade;
+            const bool have_downgrade =
+                c.refusal == BssRefusal::OpenDowngrade || c.refusal == BssRefusal::Wpa3Downgrade;
+            if (c.refused == nullptr || (have_downgrade && !downgrade))
+            {
+                c.refusal = v.refusal;
+                c.error = v.error;
+                c.refused = &bss;
+            }
+            if (unusable_sae == nullptr && BeaconOffersAkm(bss, kAkmSae))
+            {
+                unusable_sae = &bss;
+                unusable_sae_verdict = v;
+            }
+            continue;
+        }
+        if (v.rank > best)
+        {
+            best = v.rank;
+            c.target = &bss;
+            c.akm = v.akm;
+        }
+    }
+    const bool psk_credential = req.passphrase[0] != '\0' && best != BssRank::Sae;
+    if (c.target != nullptr && psk_credential && unusable_sae != nullptr)
+    {
+        c.target = nullptr;
+        c.refusal = unusable_sae_verdict.refusal;
+        c.error = unusable_sae_verdict.error;
+        c.refused = unusable_sae;
+        c.sae_blocks_psk = true;
+    }
+    return c;
+}
+
+// Log and record why no entry was chosen.
+void ReportNoBss(const WirelessDevice& wdev, const MlmeConnectRequest& req, const BssChoice& c)
+{
+    [[maybe_unused]] const char* message = "connect: target SSID not in scan results"; // unused without klog
+    const char* tag = "connect-no-bss";
+    if (c.refused != nullptr)
+    {
+        const bool sae_no_pmf = BeaconOffersAkm(*c.refused, kAkmSae) && !wdev.ops.verifies_mgmt_protection;
+        switch (c.refusal)
+        {
+        case BssRefusal::Wpa3Downgrade:
+            message = "connect: refusing Open/WPA2 downgrade when require_wpa3 is set";
+            tag = "connect-wpa3-downgrade";
+            break;
+        case BssRefusal::OpenDowngrade:
+            message = "connect: refusing Open downgrade when passphrase was supplied";
+            tag = "connect-open-downgrade";
+            break;
+        case BssRefusal::NeedsPassphrase:
+            message = "connect: secured network, but no passphrase it can use";
+            tag = "connect-no-psk";
+            break;
+        case BssRefusal::RsnElementMissing:
+            message = "connect: BSS RSN element/RSNXE not captured; cannot verify the 4-way handshake";
+            tag = "connect-rsn-uncaptured";
+            break;
+        case BssRefusal::NoUsableAkm:
+        case BssRefusal::None:
+            message = sae_no_pmf ? "connect: WPA3-only BSS needs PMF; this driver cannot verify protected "
+                                   "management frames"
+                                 : "connect: BSS offers no AKM this STA can use";
+            tag = sae_no_pmf ? "connect-sae-no-pmf" : "connect-akm-unsupported";
+            break;
+        }
+        if (c.sae_blocks_psk)
+        {
+            message = "connect: unusable WPA3 BSS of this name; not falling back to WPA2-PSK";
+            tag = "connect-sae-downgrade";
+        }
+    }
+    KLOG_WARN_AS(::duetos::core::LogArea::Wireless, "net/wireless/mlme", message, "ssid", req.ssid);
+    diag::RecordErr(diag::Layer::Mlme, tag, static_cast<u32>(c.error), req.ssid_len,
+                    c.refused != nullptr ? c.refused->rsn_capabilities : 0u,
+                    c.refused != nullptr ? c.refused->rsn_akm_count : 0u, req.ssid);
+}
+
+} // namespace
+
 ::duetos::core::Result<void> MlmeConnect(WirelessDevice* wdev, const MlmeConnectRequest& req)
 {
     KLOG_TRACE_SCOPE("net/wireless/mlme", "MlmeConnect");
@@ -1266,10 +1461,6 @@ bool MlmeEnsureTimerService()
     KLOG_INFO_AS(::duetos::core::LogArea::Wireless, "net/wireless/mlme", "connect starting", "ssid", req.ssid);
     diag::RecordOk(diag::Layer::Mlme, "connect-start", req.ssid_len, req.desired_channel, wdev->wdev_id, req.ssid);
 
-    // Pick a target BSS. When a passphrase is supplied, refuse Open
-    // networks so an evil-twin AP broadcasting the same SSID without
-    // RSN/WPA cannot silently downgrade a PSK connection. When
-    // `require_wpa3` is set, also refuse WPA/WPA2 downgrades.
     const bool want_psk = req.passphrase[0] != '\0';
     if (req.require_wpa3 && !want_psk)
     {
@@ -1278,97 +1469,22 @@ bool MlmeEnsureTimerService()
         return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
     }
 
-    BeaconParsed* target = nullptr;
-    bool saw_open_downgrade = false;
-    bool saw_wpa3_downgrade = false;
-    for (u32 i = 0; i < wdev->scan_result_count; ++i)
+    const BssChoice choice = ChooseBss(*wdev, req);
+    if (choice.target == nullptr)
     {
-        if (!BeaconMatchesSsid(wdev->scan_results[i], req.ssid, req.ssid_len))
-            continue;
-        if (!MacIsZero(req.desired_bssid) && !MacEqual(wdev->scan_results[i].bssid, req.desired_bssid))
-            continue;
-        // require_wpa3 needs a BSS whose RSN AKM list offers SAE (WPA3-only or
-        // transition mode); the label alone is not the AKM list.
-        if (req.require_wpa3 && !BeaconOffersAkm(wdev->scan_results[i], kAkmSae))
-        {
-            saw_wpa3_downgrade = true;
-            continue;
-        }
-        if (want_psk && wdev->scan_results[i].security == WirelessSecurity::Open)
-        {
-            saw_open_downgrade = true;
-            continue;
-        }
-        target = &wdev->scan_results[i];
-        break;
+        ReportNoBss(*wdev, req, choice);
+        return ::duetos::core::Err{choice.error};
     }
-    if (target == nullptr)
-    {
-        if (saw_wpa3_downgrade)
-        {
-            KLOG_WARN_AS(::duetos::core::LogArea::Wireless, "net/wireless/mlme",
-                         "connect: refusing Open/WPA2 downgrade when require_wpa3 is set", "ssid", req.ssid);
-            diag::RecordErr(diag::Layer::Mlme, "connect-wpa3-downgrade",
-                            static_cast<u32>(::duetos::core::ErrorCode::PermissionDenied), req.ssid_len, 0, 0,
-                            req.ssid);
-            return ::duetos::core::Err{::duetos::core::ErrorCode::PermissionDenied};
-        }
-        if (saw_open_downgrade)
-        {
-            KLOG_WARN_AS(::duetos::core::LogArea::Wireless, "net/wireless/mlme",
-                         "connect: refusing Open downgrade when passphrase was supplied", "ssid", req.ssid);
-            diag::RecordErr(diag::Layer::Mlme, "connect-open-downgrade",
-                            static_cast<u32>(::duetos::core::ErrorCode::PermissionDenied), req.ssid_len, 0, 0,
-                            req.ssid);
-            return ::duetos::core::Err{::duetos::core::ErrorCode::PermissionDenied};
-        }
-        KLOG_WARN_AS(::duetos::core::LogArea::Wireless, "net/wireless/mlme", "connect: target SSID not in scan results",
-                     "ssid", req.ssid);
-        diag::RecordErr(diag::Layer::Mlme, "connect-no-bss", static_cast<u32>(::duetos::core::ErrorCode::NotFound),
-                        req.ssid_len, 0, 0, req.ssid);
-        return ::duetos::core::Err{::duetos::core::ErrorCode::NotFound};
-    }
+    const BeaconParsed* const target = choice.target;
+    const EapolAkmSuite rsn_akm = choice.akm;
 
     // Clear any stale key material before beginning a fresh association.
     WirelessWipeSecurityState(wdev);
     wdev->peer_mfpc = target->rsn_present && (target->rsn_capabilities & kRsnCapMfpc) != 0u;
 
-    // RSN BSS: pick the AKM from its full AKM list, as wpa_supplicant does
-    // (MlmeSelectRsnAkm). WPA3-SAE mandates PMF (the SAE RSN IE carries
-    // MFPR|MFPC); a driver that cannot verify protected management frames
-    // would drop the AP's genuine protected SA Query Response, so it never
-    // does SAE. It joins a transition-mode BSS (SAE + PSK, MFPR=0) with
-    // WPA2-PSK and MFP off instead, and is refused a WPA3-only one.
-    EapolAkmSuite rsn_akm = EapolAkmSuite::None;
     if (target->rsn_present)
     {
-        auto sel = MlmeSelectRsnAkm(*target, wdev->ops.verifies_mgmt_protection, req.require_wpa3);
-        if (!sel.has_value())
-        {
-            const bool sae_no_pmf = BeaconOffersAkm(*target, kAkmSae) && !wdev->ops.verifies_mgmt_protection;
-            KLOG_WARN_AS(::duetos::core::LogArea::Wireless, "net/wireless/mlme",
-                         sae_no_pmf ? "connect: WPA3-only BSS needs PMF; this driver cannot verify protected "
-                                      "management frames"
-                                    : "connect: BSS offers no AKM this STA can use",
-                         "ssid", req.ssid);
-            diag::RecordErr(diag::Layer::Mlme, sae_no_pmf ? "connect-sae-no-pmf" : "connect-akm-unsupported",
-                            static_cast<u32>(sel.error()), req.ssid_len, target->rsn_capabilities,
-                            target->rsn_akm_count, req.ssid);
-            return ::duetos::core::Err{sel.error()};
-        }
-        rsn_akm = sel.value();
-        // Message 3 of the 4-way handshake must repeat these elements byte for
-        // byte; without a complete copy that check cannot be made.
-        if (target->rsn_ie_raw_len == 0u || target->rsn_ie_raw_overflow || target->rsnxe_raw_overflow)
-        {
-            KLOG_WARN_AS(::duetos::core::LogArea::Wireless, "net/wireless/mlme",
-                         "connect: BSS RSN element/RSNXE not captured; cannot verify the 4-way handshake", "ssid",
-                         req.ssid);
-            diag::RecordErr(diag::Layer::Mlme, "connect-rsn-uncaptured",
-                            static_cast<u32>(::duetos::core::ErrorCode::Unsupported), target->rsn_ie_raw_len,
-                            target->rsn_ie_raw_overflow ? 1u : 0u, target->rsnxe_raw_overflow ? 1u : 0u, req.ssid);
-            return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
-        }
+        // Message 3 of the 4-way handshake must repeat these byte for byte.
         CopyBytes(wdev->bss_rsn_ie, target->rsn_ie_raw, target->rsn_ie_raw_len);
         wdev->bss_rsn_ie_len = target->rsn_ie_raw_len;
         CopyBytes(wdev->bss_rsnxe, target->rsnxe_raw, target->rsnxe_raw_len);
@@ -1380,15 +1496,6 @@ bool MlmeEnsureTimerService()
     // WPA3-SAE live path: Commit -> Confirm -> AssocReq (SAE RSN IE) -> AES-128-CMAC 4-way.
     if (rsn_akm == EapolAkmSuite::Sae)
     {
-        if (!want_psk)
-        {
-            KLOG_WARN_A(::duetos::core::LogArea::Wireless, "net/wireless/mlme",
-                        "connect: WPA3-SAE network requires non-empty passphrase");
-            diag::RecordErr(diag::Layer::Mlme, "connect-sae-no-pass",
-                            static_cast<u32>(::duetos::core::ErrorCode::InvalidArgument), 0, 0, 0);
-            return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
-        }
-
         const u32 pass_len = BoundedStrLen(req.passphrase, static_cast<u32>(sizeof(req.passphrase) - 1u));
         CopyBytes(wdev->connected_bssid, target->bssid, 6u);
         wdev->connected_ssid_len = req.ssid_len;
@@ -1450,26 +1557,16 @@ bool MlmeEnsureTimerService()
     // Derive PMK from passphrase + SSID.
     u8 pmk[32] = {};
     duetos::crypto::ScopeWipe wipe_pmk{pmk, sizeof(pmk)};
-    bool psk_mode = false;
-    // RSN BSS: the AKM MlmeSelectRsnAkm chose. No RSN element (WPA-1, or a
-    // hand-built scan entry): the legacy label decides, as before.
+    // ChooseBss only returns an entry this passphrase (or its absence) fits:
+    // everything but Open runs the PSK handshake. No RSN element (WPA-1, or a
+    // hand-built scan entry) means plain PSK.
     const bool rsn_psk = rsn_akm == EapolAkmSuite::Psk || rsn_akm == EapolAkmSuite::PskSha256;
     const EapolAkmSuite psk_akm = (rsn_akm == EapolAkmSuite::PskSha256) ? EapolAkmSuite::PskSha256 : EapolAkmSuite::Psk;
-    if (want_psk && (rsn_psk || (!target->rsn_present && (target->security == WirelessSecurity::Wpa2 ||
-                                                          target->security == WirelessSecurity::Wpa))))
+    const bool psk_mode = target->security != WirelessSecurity::Open;
+    if (psk_mode)
     {
         duetos::crypto::WpaPmkDerive(req.passphrase, req.ssid, req.ssid_len, pmk);
-        psk_mode = true;
         diag::RecordOk(diag::Layer::Mlme, "pmk-derived", req.ssid_len, 0, wdev->wdev_id);
-    }
-    else if (target->security != WirelessSecurity::Open)
-    {
-        KLOG_WARN_AV(::duetos::core::LogArea::Wireless, "net/wireless/mlme",
-                     "connect: secured network with empty passphrase, security=", static_cast<u64>(target->security));
-        diag::RecordErr(diag::Layer::Mlme, "connect-no-psk",
-                        static_cast<u32>(::duetos::core::ErrorCode::InvalidArgument),
-                        static_cast<u64>(target->security), 0, 0);
-        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
     }
 
     // Authenticate.

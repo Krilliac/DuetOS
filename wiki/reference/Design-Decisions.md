@@ -19210,3 +19210,15 @@ Rejected:
 - A user-mode poll loop for timeouts: it would leave `ws2_32` callers, which share the kernel socket, unbounded.
 - Infinite WinINet defaults: a silent server would hang every program that sets no timeout.
 - Reading a timeout value as signed: it refused `INFINITE`.
+
+### Wi-Fi: choosing between access points of one name (2026-12-21, g-wifi)
+
+- **Decision:** `MlmeConnect` judges every scan entry with the wanted SSID, skips the ones this station cannot use
+  and takes the best of the rest (SAE before WPA2-PSK). An entry that offers SAE and cannot be used blocks WPA2-PSK
+  entries of the same name; `desired_bssid` is the explicit way around it.
+- **Why:** ending the search at the first unusable entry let any access point with a borrowed name block a join.
+  Skipping an unusable WPA3 entry and joining a WPA2-PSK one instead would let the same attacker obtain a handshake
+  for offline passphrase guessing.
+- **Rules out:** a silent fall-back from a WPA3-only network to WPA2-PSK on drivers that cannot verify protected
+  management frames.
+- **Revisit when:** saved network profiles exist; a profile can remember that a network was WPA3.

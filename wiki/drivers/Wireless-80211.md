@@ -136,7 +136,12 @@ shows next to each SSID.
 the full sequence:
 
 1. **Pick BSS** — scan results filtered by SSID (and optionally
-   BSSID + channel). Highest RSSI wins.
+   BSSID). Entries this station cannot use (802.1X-only, WEP, Open although a
+   passphrase was given, an RSN element too long to check message 3 against)
+   are skipped; WPA3-SAE is preferred over WPA2-PSK. An entry that offers SAE
+   but cannot be used rules out WPA2-PSK entries of the same name, because
+   such an entry may be a fake that collects handshakes for offline guessing;
+   naming its BSSID overrides that.
 2. **Derive PMK** — for WPA2-PSK: PBKDF2-HMAC-SHA1(passphrase, ssid,
    4096, 32) via [`crypto/pbkdf2`](../kernel/Crypto.md). For WPA3-SAE:
    the SAE exchange runs first to produce a PMK.
