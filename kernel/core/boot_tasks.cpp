@@ -63,6 +63,7 @@
 #include "drivers/video/osk.h"
 #include "drivers/video/quake_shell.h"
 #include "drivers/video/quick_launcher.h"
+#include "drivers/video/render_stats.h"
 #include "drivers/video/scrollbar.h"
 #include "drivers/video/snap_zone_core.h"
 #include "drivers/video/start_menu_apps.h"
@@ -386,6 +387,7 @@ void UiTickerTask(void*)
         const duetos::u64 tick_ms = duetos::time::MonotonicNs() / 1000000ULL;
         const bool heads_changed = duetos::drivers::gpu::VirtioGpuHeadsPoll(tick_ms);
         duetos::drivers::video::TopStripUpdateTelemetry(strip_tel);
+        duetos::drivers::video::RenderStatsOnUiTickerPass();
         // F-029: drive the Display panel's timed resolution changes
         // here — OUTSIDE the compose pass (DesktopCompose below) but
         // under the compositor lock, so the framebuffer rebind +

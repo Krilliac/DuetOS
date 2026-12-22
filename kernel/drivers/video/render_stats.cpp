@@ -44,6 +44,7 @@ constinit u32 g_last_w = 0;
 constinit u32 g_last_h = 0;
 constinit u32 g_last_rect_count = 0;
 constinit bool g_last_valid = false;
+constinit util::SatU64 g_ui_ticker_passes = 0;
 
 } // namespace
 
@@ -70,6 +71,7 @@ RenderStats RenderStatsRead()
         .last_damage_h = g_last_h,
         .last_rect_count = g_last_rect_count,
         .last_damage_valid = g_last_valid,
+        .ui_ticker_passes = g_ui_ticker_passes,
     };
 }
 
@@ -95,6 +97,12 @@ void RenderStatsReset()
     g_last_h = 0;
     g_last_rect_count = 0;
     g_last_valid = false;
+    g_ui_ticker_passes = 0;
+}
+
+void RenderStatsOnUiTickerPass()
+{
+    ++g_ui_ticker_passes;
 }
 
 RenderFps RenderFpsSample(RenderFpsWindow& window, u64 now_ticks, u32 tick_hz)

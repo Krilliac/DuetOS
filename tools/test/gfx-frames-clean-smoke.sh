@@ -4,28 +4,30 @@
 # elision (kernel/drivers/video/framebuffer.cpp).
 #
 # WHAT IT PROVES
-#   On an idle autologin desktop the ui-ticker recomposes the whole
-#   surface ~1/s, but the recompose lands pixel-identical output, so
-#   FramebufferEndCompose's content diff finds an empty delta and
-#   skips the blit/present. That elided frame is counted as
-#   `frames_clean`. So on a healthy idle desktop:
-#       frames_composed keeps climbing   (compositor still alive — NOT frozen)
-#       frames_clean    keeps climbing   (the elision is actually firing)
-#   Both must hold: composed-climbing alone could be a flicker (#286
-#   ungated) and clean-climbing without composed-climbing could be a
-#   freeze (#288). The pair together is the freeze-proof signature.
+#   On an idle autologin desktop (boot=desktop autologin=1 motion=off
+#   theme=classic):
+#     1. The content diff elides a recompose that changes nothing (without it
+#        an idle desktop flickers, #286). The ui-ticker composes only when
+#        something changed, so the smoke asks: `gfx recompose 8` composes 8
+#        times back to back; they must compose, land `clean`, never `full`.
+#     2. The desktop is not frozen (#288): over the idle window the ui-ticker
+#        pass counter climbs AND at least one frame is composed -- the window is
+#        over a minute long, so the top-strip clock alone must redraw.
+#     3. An idle desktop composes at most about once a second: no more composes
+#        than ticker passes (or than seconds elapsed), and no full frame.
+#   What it cannot see: a ticker that composes on EVERY pass instead of only on
+#   changed ones. Under TCG the CPU readout differs on nearly every pass, so the
+#   two look the same from the counters.
 #
 # HOW
-#   Boots a single-entry smoke ISO (boot=desktop smoke=none autologin=1 motion=off
-#   -- motion=off stops the animated wallpaper, which would otherwise make
-#   every idle recompose a partial frame, never a clean one --
-#   -> idle desktop, no PE smokes under an emulator) under QEMU with
-#   `-vga virtio` (the virtio-gpu backend whose host round-trip the
-#   elision removes), COM1 on a bidirectional unix socket. After the
-#   bringup-complete marker it drives the kernel serial shell: `gfx stats`,
-#   idle DUETOS_IDLE_SECS, `gfx stats` again, and diffs the two snapshots.
-#   `gfx stats` (not bare `gfx`) because COM1 is never an admin line and
-#   bare `gfx` is RequireAdmin-gated; the stats arm is ungated read-only.
+#   Boots a single-entry smoke ISO (motion=off stops the animated wallpaper;
+#   theme=classic has no live CPU/FPS/task readouts -- the default theme's
+#   change while 8 composes run under TCG, so none of them is unchanged; no PE
+#   smokes) under QEMU with `-vga virtio` (the virtio-gpu backend whose
+#   host round-trip the elision removes), COM1 on a bidirectional unix socket.
+#   After the bringup-complete marker it drives the kernel serial shell with
+#   `gfx recompose 8` and two `gfx stats`. Both are ungated because COM1 is
+#   never an admin line (bare `gfx` is RequireAdmin-gated).
 #
 # USAGE
 #   tools/test/gfx-frames-clean-smoke.sh
@@ -33,12 +35,13 @@
 # ENV
 #   DUETOS_PRESET     build preset (default x86_64-debug; the boot uses autologin=1,
 #                     which release kernels will not honour)
-#   DUETOS_IDLE_SECS  idle window between the two gfx reads (default 8)
-#   DUETOS_BOOT_TIMEOUT  max secs to wait for bringup-complete (default 180)
+#   DUETOS_IDLE_SECS  idle window between the two gfx reads (default 65, minimum 65)
+#   DUETOS_BOOT_TIMEOUT  max secs to wait for bringup-complete (default 480: the
+#                     debug kernel under TCG on a loaded host takes minutes)
 #   DUETOS_OVMF_CODE / DUETOS_OVMF_VARS  OVMF firmware overrides
 #
-# EXIT 0 = both counters climbed (elision proven). Non-zero otherwise;
-# the serial log path is printed for triage with boot-log-analyze.sh.
+# EXIT 0 = all three proven. Non-zero otherwise, with one FAIL line per failure
+# mode; the serial log path is printed for triage with boot-log-analyze.sh.
 
 set -euo pipefail
 readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -47,8 +50,8 @@ readonly REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 PRESET="${DUETOS_PRESET:-x86_64-debug}"
 BUILD_DIR="${REPO_ROOT}/build/${PRESET}"
 KERNEL_ELF="${BUILD_DIR}/kernel/duetos-kernel.elf"
-IDLE_SECS="${DUETOS_IDLE_SECS:-8}"
-BOOT_TIMEOUT="${DUETOS_BOOT_TIMEOUT:-180}"
+IDLE_SECS="${DUETOS_IDLE_SECS:-65}"
+BOOT_TIMEOUT="${DUETOS_BOOT_TIMEOUT:-480}"
 OVMF_CODE="${DUETOS_OVMF_CODE:-/usr/share/OVMF/OVMF_CODE_4M.fd}"
 OVMF_VARS_TEMPLATE="${DUETOS_OVMF_VARS:-/usr/share/OVMF/OVMF_VARS_4M.fd}"
 
@@ -61,6 +64,8 @@ OVMF_VARS_COPY="${BUILD_DIR}/gfx-clean-ovmf-vars.fd"
 NVME_IMAGE="${BUILD_DIR}/gfx-clean-nvme0.img"
 SATA_IMAGE="${BUILD_DIR}/gfx-clean-sata0.img"
 
+# Shorter than a minute, a quiet desktop may legitimately compose nothing.
+(( IDLE_SECS >= 65 )) || { echo "error: DUETOS_IDLE_SECS must be at least 65" >&2; exit 1; }
 [[ -f "${KERNEL_ELF}" ]] || { echo "error: kernel not built: ${KERNEL_ELF}" >&2; exit 1; }
 command -v grub-mkrescue >/dev/null || { echo "error: grub-mkrescue missing" >&2; exit 1; }
 
@@ -71,7 +76,7 @@ cat > "${STAGE}/boot/grub/grub.cfg" <<'EOF'
 set timeout=0
 set default=0
 menuentry "DuetOS — gfx-clean idle desktop" {
-    multiboot2 /boot/duetos-kernel.elf boot=desktop smoke=none autologin=1 motion=off
+    multiboot2 /boot/duetos-kernel.elf boot=desktop smoke=none autologin=1 motion=off theme=classic
     # GRUB 2.12 EFI heap headroom before boot; see boot/grub/grub.cfg.
     set duetos_heap_pad="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"; for duetos_heap_i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14; do set duetos_heap_pad="${duetos_heap_pad}${duetos_heap_pad}"; done; unset duetos_heap_pad; unset duetos_heap_i
     boot
@@ -151,6 +156,32 @@ def wait_for(substr, timeout):
         time.sleep(0.5)
     return False
 
+# --- verdict begin
+# Pure function of the measured numbers; test-gfx-clean-smoke-contract.py runs it.
+def verdict(burst, re_composed, re_clean, re_full, idle, elapsed, passes, composed, full):
+    fails = []
+    # `gfx recompose`: nothing changed between these composes.
+    if re_composed < burst:
+        fails.append("compositor did not compose on demand (%d of %d) -- frozen (#288)" % (re_composed, burst))
+    # Not all: the first compose repairs the pixels under the pointer, and the
+    # clock minute may turn inside the burst.
+    if re_full > 0 or re_clean < burst - 2:
+        fails.append("content diff is not eliding unchanged recomposes (clean=%d full=%d of %d) -- "
+                     "the idle desktop would flicker (#286)" % (re_clean, re_full, burst))
+    # Idle window.
+    if passes < idle // 4:
+        fails.append("ui-ticker stopped or stalled: %d passes in %d s (#288)" % (passes, idle))
+    if composed < 1:
+        fails.append("desktop frozen: nothing composed in a window that holds a clock-minute change (#288)")
+    if composed > passes + 1:
+        fails.append("needless redraws: %d composes for %d ui-ticker passes" % (composed, passes))
+    if composed > int(elapsed) + 2:
+        fails.append("idle desktop composes more than about once a second: %d in %.0f s" % (composed, elapsed))
+    if full > 0:
+        fails.append("%d full frame(s) on an idle desktop" % full)
+    return fails
+# --- verdict end
+
 # 1. Bringup must complete (compositor online).
 if not wait_for("bringup-complete", boot_to):
     print("FAIL: 'bringup-complete' never appeared within %ds" % boot_to)
@@ -158,53 +189,64 @@ if not wait_for("bringup-complete", boot_to):
 # Let autologin land + the desktop run a few ui-ticker passes.
 time.sleep(8)
 
-CLEAN = re.compile(r"\(clean=(\d+)\s+partial=(\d+)\s+full=(\d+)\)")
-COMP  = re.compile(r"frames composed:\s+(\d+)")
+STATS = re.compile(r"frames composed:\s+(\d+)\s.*?\(clean=(\d+)\s+partial=(\d+)\s+full=(\d+)\)"
+                   r".*?ui-ticker passes:\s+(\d+)\s", re.S)
+RECOMPOSE = re.compile(r"recompose: composed=(\d+) clean=(\d+) partial=(\d+) full=(\d+)\s")
+BURST = 8
+# Kernel log records are written whole, but can land in the middle of a shell
+# reply (even between two digits): "[wall-clock] [t=...] ...newline".
+LOG_RECORD = re.compile(r"(?:\[\d{4}-\d\d-\d\dT[^\]\n]*\] )?\[t[=~]\d[^\n]*\n")
+# kernel/core/boot_bringup.cpp. At the login screen COM1 types into the login
+# form, so no command reaches the shell and nothing would answer.
+LOGIN_GATE = "[boot] login gate up"
 
-def gfx_snapshot(tag):
-    with lock:
-        mark = len(buf)
-    s.sendall(b"\n")
-    time.sleep(0.4)
-    s.sendall(b"gfx stats\n")
-    end = time.time() + 25
-    while time.time() < end:
+def command(line, pattern, tag):
+    """Send one COM1 command; return the pattern's integers. A reply can still be
+    lost among other serial writes, so send it again if it does not parse."""
+    for _ in range(3):
         with lock:
-            chunk = bytes(buf[mark:]).decode("utf-8", "replace")
-        c = CLEAN.search(chunk)
-        fc = COMP.search(chunk)
-        if c and fc:
-            return int(fc.group(1)), int(c.group(1)), int(c.group(2)), int(c.group(3))
-        time.sleep(0.5)
-    print("FAIL: gfx output not parsed for snapshot '%s'" % tag)
+            mark = len(buf)
+        s.sendall(b"\n")
+        time.sleep(0.4)
+        s.sendall(line.encode("ascii") + b"\n")
+        end = time.time() + 20
+        while time.time() < end:
+            with lock:
+                chunk = bytes(buf[mark:]).decode("utf-8", "replace")
+            if LOGIN_GATE in text():
+                print("FAIL: `%s` cannot run: the guest is at the login screen "
+                      "(autologin=1 not honoured; release kernels refuse it)" % line)
+                sys.exit(4)
+            m = pattern.search(LOG_RECORD.sub("", chunk))
+            if m:
+                return [int(g) for g in m.groups()]
+            time.sleep(0.5)
+    print("FAIL: `%s` output not parsed (%s)" % (line, tag))
     print("---- last 1500 chars on COM1 ----")
     print(text()[-1500:])
     sys.exit(4)
 
-comp1, clean1, part1, full1 = gfx_snapshot("t0")
-print("t0: composed=%d clean=%d partial=%d full=%d" % (comp1, clean1, part1, full1))
+re_comp, re_clean, re_part, re_full = command("gfx recompose %d" % BURST, RECOMPOSE, "recompose")
+print("recompose x%d: composed=%d clean=%d partial=%d full=%d" % (BURST, re_comp, re_clean, re_part, re_full))
+
+start = time.time()
+comp1, clean1, part1, full1, pass1 = command("gfx stats", STATS, "t0")
+print("t0: composed=%d clean=%d partial=%d full=%d passes=%d" % (comp1, clean1, part1, full1, pass1))
 time.sleep(idle)
-comp2, clean2, part2, full2 = gfx_snapshot("t1")
-print("t1: composed=%d clean=%d partial=%d full=%d" % (comp2, clean2, part2, full2))
+comp2, clean2, part2, full2, pass2 = command("gfx stats", STATS, "t1")
+elapsed = time.time() - start
+print("t1: composed=%d clean=%d partial=%d full=%d passes=%d" % (comp2, clean2, part2, full2, pass2))
+print("delta over %.0fs idle: composed +%d  clean +%d  partial +%d  full +%d  ui-ticker passes +%d"
+      % (elapsed, comp2 - comp1, clean2 - clean1, part2 - part1, full2 - full1, pass2 - pass1))
 
 stop = True
-dcomp, dclean = comp2 - comp1, clean2 - clean1
-print("delta over %ds idle: composed +%d  clean +%d  partial +%d  full +%d"
-      % (idle, dcomp, dclean, part2 - part1, full2 - full1))
-
-ok = True
-if dcomp <= 0:
-    print("FAIL: frames_composed did NOT climb — compositor is frozen (the #288 failure mode)")
-    ok = False
-if dclean <= 0:
-    print("FAIL: frames_clean did NOT climb — idle recomposes are NOT being elided "
-          "(content-diff not firing -> would flicker, the #286 ungated mode)")
-    ok = False
-if ok:
-    print("PASS: idle desktop composes (+%d) AND elides them as clean (+%d) — "
-          "content-diff frame elision is working, freeze-proof signature confirmed"
-          % (dcomp, dclean))
-sys.exit(0 if ok else 5)
+fails = verdict(BURST, re_comp, re_clean, re_full, idle, elapsed, pass2 - pass1, comp2 - comp1, full2 - full1)
+for msg in fails:
+    print("FAIL: " + msg)
+if not fails:
+    print("PASS: unchanged recomposes are elided, the ui-ticker and compositor are alive, "
+          "and the idle desktop redraws at most once a second")
+sys.exit(5 if fails else 0)
 PY
 echo "[gfx-clean] serial log: ${SERIAL_LOG}"
 exit $RC

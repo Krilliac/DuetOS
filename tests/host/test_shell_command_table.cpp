@@ -172,6 +172,24 @@ void TestOnceUndocumentedCommandsHaveUsage()
     EXPECT_TRUE(mkfs != nullptr && std::strstr(mkfs->summary, "DESTRUCTIVE") != nullptr);
 }
 
+void TestGfxUsageMatchesDispatch()
+{
+    // `gfx stats` and `gfx recompose` are ungated (COM1 is never an admin line);
+    // only bare `gfx` and `gfx reset` are admin, so the row must not mark the
+    // whole command ADMIN.
+    const ShellCommandInfo* gfx = ShellCommandFind("gfx");
+    EXPECT_TRUE(gfx != nullptr);
+    if (gfx == nullptr)
+    {
+        return;
+    }
+    EXPECT_TRUE(std::strstr(gfx->synopsis, "stats") != nullptr);
+    EXPECT_TRUE(std::strstr(gfx->synopsis, "recompose [N]") != nullptr);
+    EXPECT_TRUE(std::strstr(gfx->synopsis, "reset") != nullptr);
+    EXPECT_TRUE(std::strstr(gfx->summary, "(ADMIN)") == nullptr);
+    EXPECT_TRUE(std::strstr(gfx->summary, "ADMIN") != nullptr);
+}
+
 } // namespace
 
 int main()
@@ -181,5 +199,6 @@ int main()
     TestGroups();
     TestFind();
     TestOnceUndocumentedCommandsHaveUsage();
+    TestGfxUsageMatchesDispatch();
     return duetos_host_test::finish_main("shell_command_table");
 }

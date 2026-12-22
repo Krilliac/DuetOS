@@ -48,6 +48,7 @@ using duetos::drivers::video::RenderStats;
 using duetos::drivers::video::RenderStatsOnComposeEnd;
 using duetos::drivers::video::RenderStatsOnComposeTime;
 using duetos::drivers::video::RenderStatsOnPresent;
+using duetos::drivers::video::RenderStatsOnUiTickerPass;
 using duetos::drivers::video::RenderStatsRead;
 using duetos::drivers::video::RenderStatsReset;
 
@@ -321,6 +322,19 @@ int main()
         const RenderFps idle = RenderFpsSample(w, 1200, 100);
         EXPECT_EQ(idle.valid, true);
         EXPECT_EQ(idle.fps_x10, 0u);
+    }
+
+    // The ui-ticker pass counter: the only proof the ticker runs on a desktop
+    // where nothing changes, so it must not depend on a compose or a present.
+    {
+        RenderStatsReset();
+        RenderStatsOnUiTickerPass();
+        RenderStatsOnUiTickerPass();
+        const RenderStats rs = RenderStatsRead();
+        EXPECT_EQ(rs.ui_ticker_passes, 2ull);
+        EXPECT_EQ(rs.frames_composed, 0ull);
+        RenderStatsReset();
+        EXPECT_EQ(RenderStatsRead().ui_ticker_passes, 0ull);
     }
 
     return duetos_host_test::finish_main("render_stats");

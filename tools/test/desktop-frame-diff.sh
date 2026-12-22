@@ -3,29 +3,35 @@
 # desktop-frame-diff.sh — capture two idle-desktop frames N ms apart
 # and render (a) the frame and (b) a change-highlight overlay as PNGs.
 #
-# WHY: the content-diff frame elision (framebuffer.cpp) only elides a
-# recompose that lands pixel-identical. If an "idle" desktop never goes
-# clean (frames_clean flat, flicker persists) something repaints every
-# compose. This rig shows EXACTLY which pixels change between two idle
-# frames so the offending UI element is identifiable by location/shape.
+# WHY: an idle desktop should redraw only what changed. If gfx-frames-clean-
+# smoke.sh reports unchanged recomposes that are not elided, or more composes
+# than expected, this rig shows EXACTLY which pixels change between two idle
+# frames so the UI element is identifiable by location/shape.
 #
-# Boots the same idle autologin ISO as gfx-frames-clean-smoke.sh, uses
-# the QEMU monitor `screendump` (PPM), and a stdlib-only Python PPM->PNG
-# + diff (no ImageMagick / PIL dependency).
+# Boots an idle autologin ISO, uses the QEMU monitor `screendump` (PPM),
+# and a stdlib-only Python PPM->PNG + diff (no ImageMagick / PIL
+# dependency).
+#
+# NOT the smoke's desktop: this boots the default theme with the animated
+# wallpaper on, so the overlay also shows that theme's live CPU/FPS/task
+# readouts. To triage a smoke failure, add `motion=off theme=classic` to
+# the multiboot2 line below.
 #
 # USAGE: tools/test/desktop-frame-diff.sh [out_dir]
-# ENV:   DUETOS_PRESET (x86_64-release) DUETOS_GAP_MS (1500)
-#        DUETOS_BOOT_TIMEOUT (200) DUETOS_SETTLE (12)
+# ENV:   DUETOS_PRESET (x86_64-debug; release kernels refuse autologin=1)
+#        DUETOS_GAP_MS (1500)
+#        DUETOS_BOOT_TIMEOUT (480: the debug kernel under TCG takes minutes)
+#        DUETOS_SETTLE (12)
 
 set -euo pipefail
 readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
-PRESET="${DUETOS_PRESET:-x86_64-release}"
+PRESET="${DUETOS_PRESET:-x86_64-debug}"
 BUILD_DIR="${REPO_ROOT}/build/${PRESET}"
 KERNEL_ELF="${BUILD_DIR}/kernel/duetos-kernel.elf"
 OUT_DIR="${1:-${BUILD_DIR}}"
 GAP_MS="${DUETOS_GAP_MS:-1500}"
-BOOT_TIMEOUT="${DUETOS_BOOT_TIMEOUT:-200}"
+BOOT_TIMEOUT="${DUETOS_BOOT_TIMEOUT:-480}"
 SETTLE="${DUETOS_SETTLE:-12}"
 OVMF_CODE="${DUETOS_OVMF_CODE:-/usr/share/OVMF/OVMF_CODE_4M.fd}"
 OVMF_VARS_TEMPLATE="${DUETOS_OVMF_VARS:-/usr/share/OVMF/OVMF_VARS_4M.fd}"

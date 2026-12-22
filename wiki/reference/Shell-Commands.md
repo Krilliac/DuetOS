@@ -424,8 +424,9 @@ All write-side FAT operations are admin-gated.
 | `autonomic`, `auto` | Autonomic self-tuning controller status and mode control (`mode <arg>`, `shields <arg>`, and `weights reset` are admin-gated; read-only queries stay unprivileged) |
 | `fstrim` | Issue TRIM / discard across mounted block volumes (admin) |
 | `fbdump [scaled]` | Dump 32-bpp framebuffer as base64 PPM over serial in bounded 1020-px strips (admin; ^C aborts) |
-| `gfx` | Graphics-stack overview (ICD counters + display info + render stats) (admin; except `gfx stats`) |
-| `gfx stats` | Frame counters (`frames composed`, `frames presented`, clean/partial/full, `compose time us` average / last / max) and the present rate since the previous reading; ungated, so a COM1 line can read them. Used by `tools/test/gfx-frames-clean-smoke.sh` |
+| `gfx` | Graphics-stack overview (ICD counters + display info + render stats) (admin; except `gfx stats` and `gfx recompose`) |
+| `gfx stats` | Frame counters (`frames composed`, `frames presented`, clean/partial/full, `compose time us` average / last / max), `ui-ticker passes` and the present rate since the previous reading; ungated, so a COM1 line can read them. Used by `tools/test/gfx-frames-clean-smoke.sh` |
+| `gfx recompose [N]` | Compose the unchanged desktop N times (1..16, default 1) and print what those composes counted, then the `gfx stats` block; ungated like `gfx stats`, refused while the login screen is up |
 | `gfx reset` | Reset render-stats counters (frames composed/presented, dirty pixels) (admin) |
 | `vbe [W H [32]]` | Query the Bochs VBE controller, or set W x H x 32 the way Settings > Display does (windows re-laid out; not saved) (admin) |
 | `dpms [on\|standby\|suspend\|off]` | Query / set VESA monitor power state (admin) |

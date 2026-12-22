@@ -233,7 +233,10 @@ inline constexpr ShellCommandInfo kCommandSet[] = {
     {"hardware", ShellHelpGroup::Devices, "hardware [status|activate|capture]", "ALIAS OF HW", nullptr},
     {"gpu", ShellHelpGroup::Display, "gpu", "LIST DISCOVERED GPUS (ADMIN)", nullptr},
     {"lsgpu", ShellHelpGroup::Display, "lsgpu", "ALIAS OF GPU", nullptr},
-    {"gfx", ShellHelpGroup::Display, "gfx [reset]", "RENDER STATISTICS (reset CLEARS THEM) (ADMIN)", nullptr},
+    {"gfx", ShellHelpGroup::Display, "gfx [stats|recompose [N]|reset]", "RENDER STATISTICS (gfx AND gfx reset NEED ADMIN)",
+     "gfx stats           FRAME COUNTERS AND ui-ticker PASSES\n"
+     "gfx recompose [N]   COMPOSE THE UNCHANGED SCREEN N TIMES (1..16)\n"
+     "gfx reset           CLEAR THE COUNTERS"},
     {"nic", ShellHelpGroup::Network, "nic", "LIST NICS + MAC + LINK", nullptr},
     {"lsnic", ShellHelpGroup::Network, "lsnic", "ALIAS OF NIC", nullptr},
     {"ip", ShellHelpGroup::Network, "ip", "ALIAS OF NIC", nullptr},

@@ -61,6 +61,7 @@
 #include "mm/page.h"
 #include "mm/paging.h"
 #include "sched/sched.h"
+#include "security/login.h"
 #include "subsystems/graphics/graphics.h"
 #include "sync/spinlock.h"
 #include "time/tick.h"
@@ -228,8 +229,9 @@ void CmdGfxStats()
 {
     // Frame counters and the present rate: no address, pixel or device
     // content. The one format source for `gfx stats` and the head of
-    // `gfx`; tools/test/gfx-frames-clean-smoke.sh parses the two counter
-    // lines by pattern, so lines may follow them.
+    // `gfx`; tools/test/gfx-frames-clean-smoke.sh parses `frames composed:`,
+    // `(clean= partial= full=)` and `ui-ticker passes:` by pattern: do not
+    // reword those, other lines may follow them.
     const auto rs = duetos::drivers::video::RenderStatsRead();
     ConsoleWriteln("Render stats (since boot)");
     ConsoleWrite("  frames composed:   ");
@@ -244,6 +246,9 @@ void CmdGfxStats()
     ConsoleWrite(" full=");
     WriteU64Dec(rs.frames_full);
     ConsoleWrite(")\n");
+    ConsoleWrite("  ui-ticker passes:  ");
+    WriteU64Dec(rs.ui_ticker_passes);
+    ConsoleWriteChar('\n');
     // BeginCompose to EndCompose: paint, content diff and blit.
     ConsoleWrite("  compose time us:   avg=");
     WriteU64Dec(rs.frames_composed != 0 ? rs.compose_ns_total / rs.frames_composed / 1000 : 0);
@@ -303,6 +308,74 @@ void CmdGfxStats()
     }
 }
 
+namespace
+{
+
+constexpr u64 kGfxRecomposeMax = 16;
+
+// `gfx recompose [N]`: N back-to-back recomposes of a scene nobody changed, so the
+// gfx-clean smoke can see the content diff elide them -- the ui-ticker no longer
+// issues such recomposes itself. COM1 is never an admin line, so this is ungated
+// like `gfx stats`: N is bounded, it is refused while the login gate is up (a
+// compose would paint the desktop over it), and it prints counters only, no
+// pixel, address or device content.
+void GfxRecompose(u32 argc, char** argv)
+{
+    using namespace duetos::drivers::video;
+    u64 n = 1;
+    if (argc >= 3 && (!ParseU64Str(argv[2], &n) || n == 0 || n > kGfxRecomposeMax))
+    {
+        ConsoleWriteln("gfx: recompose count must be 1..16");
+        return;
+    }
+
+    RenderStats before{};
+    RenderStats after{};
+    CompositorLock();
+    const bool refused = duetos::core::LoginIsActive();
+    if (!refused)
+    {
+        // The ui-ticker's own calls. The pointer is lifted once around the whole
+        // run, so only the first compose has to repair the pixels under it.
+        const bool tty = GetDisplayMode() == DisplayMode::Tty;
+        const u32 bg = tty ? 0x00000000U : ThemeCurrent().desktop_bg;
+        before = RenderStatsRead();
+        if (!tty)
+        {
+            CursorHide();
+        }
+        for (u64 i = 0; i < n; ++i)
+        {
+            DesktopCompose(bg, nullptr);
+        }
+        if (!tty)
+        {
+            CursorShow();
+        }
+        after = RenderStatsRead();
+    }
+    CompositorUnlock();
+
+    if (refused)
+    {
+        ConsoleWriteln("gfx: recompose refused while the login screen is up");
+        return;
+    }
+    // Deltas taken under the lock, so no other compose is counted in them.
+    ConsoleWrite("gfx: recompose: composed=");
+    WriteU64Dec(after.frames_composed - before.frames_composed);
+    ConsoleWrite(" clean=");
+    WriteU64Dec(after.frames_clean - before.frames_clean);
+    ConsoleWrite(" partial=");
+    WriteU64Dec(after.frames_partial - before.frames_partial);
+    ConsoleWrite(" full=");
+    WriteU64Dec(after.frames_full - before.frames_full);
+    ConsoleWriteChar('\n');
+    CmdGfxStats();
+}
+
+} // namespace
+
 void CmdGfx(u32 argc, char** argv)
 {
     // Subcommands: `gfx reset` clears the render-stats counters
@@ -324,9 +397,14 @@ void CmdGfx(u32 argc, char** argv)
             CmdGfxStats();
             return;
         }
+        if (StrEq(argv[1], "recompose"))
+        {
+            GfxRecompose(argc, argv);
+            return;
+        }
         ConsoleWrite("gfx: unknown subcommand '");
         ConsoleWrite(argv[1]);
-        ConsoleWriteln("' (try: gfx, gfx stats, gfx reset)");
+        ConsoleWriteln("' (try: gfx, gfx stats, gfx recompose [N], gfx reset)");
         return;
     }
 

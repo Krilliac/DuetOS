@@ -65,6 +65,7 @@ struct RenderStats
     u32 last_rect_count; // number of disjoint rects in the last present
                          // (0 for clean, 1 for coalesced, >1 for banded)
     bool last_damage_valid;
+    u64 ui_ticker_passes; // 1 Hz ui-ticker passes, whether or not the pass composed
 };
 
 /// Snapshot every counter. Returned by value; no reset.
@@ -76,6 +77,10 @@ RenderStats RenderStatsRead();
 /// frame, by design (this is a debug counter, not a coherence-
 /// critical observable).
 void RenderStatsReset();
+
+/// Mark "the ui-ticker ran one 1 Hz pass." On a desktop where nothing changes
+/// the ticker composes nothing, so this is what shows it is still running.
+void RenderStatsOnUiTickerPass();
 
 /// Minimum window before a present rate means anything, in scheduler
 /// ticks. `frames_presented` advances at most once per compose, and

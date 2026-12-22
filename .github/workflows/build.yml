@@ -488,11 +488,11 @@ jobs:
   # Idle-desktop frame-elision smoke: boots the DEBUG kernel under TCG (it
   # relies on autologin=1, which owner decision 2 compiles out of release
   # kernels; see the GAP in kernel/core/boot_bringup.cpp),
-  # reads `gfx stats` over COM1 twice and requires frames_composed AND
-  # frames_clean to climb (compositor alive + content-diff eliding).
-  # `gfx stats` is the ungated read arm; bare `gfx` needs an admin session
-  # and COM1 is never an admin line. Contract:
-  # tools/test/test-gfx-clean-smoke-contract.py.
+  # asks over COM1 for unchanged recomposes (content diff eliding) and reads
+  # the counters around an idle window (compositor and ui-ticker alive, at
+  # most about one compose a second). `gfx stats` / `gfx recompose` are
+  # ungated; bare `gfx` needs an admin session and COM1 is never an admin
+  # line. Contract: tools/test/test-gfx-clean-smoke-contract.py.
   gfx-clean-smoke:
     name: gfx clean-frame smoke
     runs-on: ubuntu-24.04
