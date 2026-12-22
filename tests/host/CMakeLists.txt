@@ -11561,3 +11561,7 @@ if(NOT MSVC)
             -Wno-conversion -Wno-sign-conversion -Wno-shadow -Wno-unused-function)
     endforeach()
 endif()
+
+# c-pcie-aer: PCIe AER status decode, read/clear against a fake register
+# block, burst rate limiting and the HEST firmware-first check (header-only).
+add_host_test(pci_aer)
