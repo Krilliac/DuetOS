@@ -9713,6 +9713,7 @@ host_kernel_function(lg_ps2_modifiers drivers/input/ps2kbd.cpp "u8 DeleteModifie
 host_kernel_function(lg_ps2_modifiers drivers/input/ps2kbd.cpp "u16 TranslateExtendedScan" lg_ps2_translate_ext)
 host_kernel_function(lg_ps2_modifiers drivers/input/ps2kbd.cpp "u16 TranslateFKey" lg_ps2_translate_fkey)
 host_kernel_function(lg_ps2_modifiers drivers/input/ps2kbd.cpp "char Ps2KeyboardReadChar" lg_ps2_read_char)
+host_kernel_function(lg_ps2_modifiers drivers/input/ps2kbd.cpp "char DecodeAtPrompt" lg_ps2_decode_at_prompt)
 host_kernel_function(lg_ps2_modifiers drivers/input/ps2kbd.cpp "char Ps2KeyboardTryReadChar" lg_ps2_try_read_char)
 host_kernel_function(lg_ps2_modifiers drivers/input/ps2kbd.cpp "KeyEvent Ps2KeyboardReadEvent" lg_ps2_read_event)
 
@@ -12996,6 +12997,8 @@ fuvm_extract_span(ps2_prompt_capture drivers/input/ps2kbd.cpp "constinit sync::S
 host_kernel_function(ps2_prompt_capture drivers/input/ps2kbd.cpp "void WakeReader" ppc_wake_reader)
 fuvm_extract_span(ps2_prompt_capture drivers/input/ps2kbd.cpp "constexpr u64 kInjectRingSize = 32;" "    ++g_inject_tail;\n    return true;\n}" ppc_inject_ring)
 host_kernel_function(ps2_prompt_capture drivers/input/ps2kbd.cpp "u8 Ps2KeyboardRead" ppc_ps2_read)
+host_kernel_function(ps2_prompt_capture drivers/input/ps2kbd.cpp "char DecodeAtPrompt" ppc_decode_at_prompt)
+fuvm_extract_span(ps2_prompt_capture drivers/input/ps2kbd.cpp "void LetGoForReader(u8 code, bool extended)\n{" "    KeyboardInjectEvent(ev);\n}" ppc_let_go)
 host_kernel_function(ps2_prompt_capture drivers/input/ps2kbd.cpp "char Ps2KeyboardTryReadChar" ppc_try_read_char)
 host_kernel_function(ps2_prompt_capture drivers/input/ps2kbd.cpp "bool Ps2KeyboardRawPending" ppc_raw_pending)
 host_kernel_function(ps2_prompt_capture drivers/input/ps2kbd.cpp "void Ps2KeyboardCaptureBegin" ppc_capture_begin)

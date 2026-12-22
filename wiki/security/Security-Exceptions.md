@@ -216,7 +216,9 @@ while the prompt is up the HID report handler offers each newly pressed ASCII
 key to `HidConsoleOfferChar` first, and a captured key never reaches the
 shell (`kernel/drivers/input/hid_console.h`). PS/2 scan codes are captured the
 same way (`Ps2KeyboardCaptureBegin`): the keyboard reader task sees none until
-the prompt ends, and what is still queued then is dropped. The pointer does not
+the prompt ends, and what is still queued then is dropped. A key that was down before and goes up at
+the prompt is released for the programs too; nothing else of what is typed there
+reaches them from a PS/2 keyboard. The pointer does not
 answer the prompt and does not work the desktop behind it either: from the
 prompt's start until the desktop is painted again, the queue that all pointer
 devices share (PS/2, USB, touch, tablet, virtio, Bluetooth, remote desktop)

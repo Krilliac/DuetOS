@@ -103,6 +103,13 @@ constexpr u64 kPollSpinLimit = 1'000'000;
 constexpr u8 kKbdIsaIrq = 1;
 constexpr u8 kKbdVector = 0x21; // LAPIC vector we route IRQ 1 to
 
+// Scan code set 1. The rest is further down, with the decoder.
+constexpr u8 kScanExtendedPrefix = 0xE0;
+constexpr u8 kScanBreakBit = 0x80;
+constexpr u8 kScanLShift = 0x2A;
+constexpr u8 kScanRShift = 0x36;
+constexpr u8 kScanCapsLock = 0x3A;
+
 // Power-of-two ring buffer; head moves on push (IRQ context), tail on
 // pop (task context, RingPop). The blocking consumer uses Cli() for the
 // check-then-block handoff; the IRQ never writes the task-owned tail, so
@@ -121,12 +128,33 @@ constinit u64 g_ring_tail = 0; // read cursor (task)
 constinit sync::SpinLock g_ring_pop_lock{};
 constinit bool g_ring_captured = false; // the reader gets nothing (Ps2KeyboardCaptureBegin)
 
-bool RingPop(u8* out, bool reader)
+// The keys that are down as far as the reader knows, one bit per scan code
+// (from 0x80 on: after the 0xE0 prefix). Guarded by g_ring_pop_lock.
+constinit u64 g_reader_keys[4] = {};
+constinit bool g_popped_prefix = false;
+
+// `let_go` tells the prompt that this byte releases such a key.
+bool RingPop(u8* out, bool reader, bool* let_go = nullptr)
 {
     sync::SpinLockGuard guard{g_ring_pop_lock};
     if (g_ring_head == g_ring_tail || (reader && g_ring_captured))
         return false;
-    *out = g_ring[g_ring_tail & kRingMask];
+    const u8 byte = g_ring[g_ring_tail & kRingMask];
+    const u8 key = static_cast<u8>((byte & ~kScanBreakBit) | (g_popped_prefix ? 0x80 : 0));
+    g_popped_prefix = byte == kScanExtendedPrefix;
+    if (!g_popped_prefix)
+    {
+        u64& keys = g_reader_keys[key >> 6];
+        const u64 bit = 1ULL << (key & 63);
+        const bool up = (byte & kScanBreakBit) != 0;
+        if (let_go != nullptr)
+            *let_go = up && (keys & bit) != 0;
+        if (up)
+            keys &= ~bit;
+        else if (reader)
+            keys |= bit;
+    }
+    *out = byte;
     ++g_ring_tail;
     return true;
 }
@@ -214,11 +242,6 @@ bool InjectRingPop(KeyEvent* out)
 //     nothing (blocks) on pure modifier transitions or releases.
 // ---------------------------------------------------------------------------
 
-constexpr u8 kScanExtendedPrefix = 0xE0;
-constexpr u8 kScanBreakBit = 0x80;
-constexpr u8 kScanLShift = 0x2A;
-constexpr u8 kScanRShift = 0x36;
-constexpr u8 kScanCapsLock = 0x3A;
 
 // Active layout (keymaps.h): one pointer, so a layout switch on another CPU
 // is seen whole. Swappable at runtime via Ps2KeyboardSetLayout.
@@ -772,20 +795,11 @@ char Ps2KeyboardReadChar()
     }
 }
 
-char Ps2KeyboardTryReadChar()
+namespace
 {
-    // Non-blocking single-step of the scan-code decoder. If the
-    // ring is empty, return 0 without touching state. If a byte
-    // is pending but it's a modifier / release / unmapped key,
-    // consume it and still return 0 — the caller's next poll will
-    // try the following byte. Only a genuine printable keypress
-    // returns a non-zero char.
-    u8 sc = 0;
-    if (!RingPop(&sc, false))
-    {
-        return 0;
-    }
 
+char DecodeAtPrompt(u8 sc)
+{
     if (sc == kScanExtendedPrefix)
     {
         g_extended_pending = true;
@@ -827,6 +841,31 @@ char Ps2KeyboardTryReadChar()
         return 0;
     }
     return KeymapGlyph(*g_keymap, code, g_mods.Shift(), g_mods.RightAlt(), CapsLockOn());
+}
+
+void LetGoForReader(u8 code, bool extended);
+
+} // namespace
+
+char Ps2KeyboardTryReadChar()
+{
+    // Non-blocking single-step of the scan-code decoder. If the
+    // ring is empty, return 0 without touching state. If a byte
+    // is pending but it's a modifier / release / unmapped key,
+    // consume it and still return 0 — the caller's next poll will
+    // try the following byte. Only a genuine printable keypress
+    // returns a non-zero char.
+    u8 sc = 0;
+    bool let_go = false;
+    if (!RingPop(&sc, false, &let_go))
+    {
+        return 0;
+    }
+    const bool extended = g_extended_pending;
+    const char c = DecodeAtPrompt(sc);
+    if (let_go)
+        LetGoForReader(static_cast<u8>(sc & ~kScanBreakBit), extended);
+    return c;
 }
 
 bool Ps2KeyboardRawPending()
@@ -921,6 +960,33 @@ u16 TranslateFKey(u8 code)
     if (code == kScanF12)
         return kKeyF12;
     return kKeyNone;
+}
+
+// A key that was down when the prompt took the keyboard went up. The programs
+// saw it go down, so they get the release, as they do from a USB keyboard
+// (HidKeyboardDiffAndInject). What was pressed at the prompt stays there. The
+// code is the one that Ps2KeyboardReadEvent gives the key; a modifier has
+// none, the event then carries the modifiers that are left.
+void LetGoForReader(u8 code, bool extended)
+{
+    KeyEvent ev{};
+    ev.is_release = true;
+    ev.modifiers = CurrentModifiers();
+    if (extended)
+        ev.code = TranslateExtendedScan(code);
+    else if (code == kScanEscape)
+        ev.code = kKeyEsc;
+    else if (code == kScanBackspace)
+        ev.code = kKeyBackspace;
+    else if (code == kScanTab)
+        ev.code = kKeyTab;
+    else if (code == kScanEnter)
+        ev.code = kKeyEnter;
+    else if (const u16 fkey = TranslateFKey(code); fkey != kKeyNone)
+        ev.code = fkey;
+    else
+        ev.code = static_cast<u8>(KeymapGlyph(*g_keymap, code, g_mods.Shift(), g_mods.RightAlt(), CapsLockOn()));
+    KeyboardInjectEvent(ev);
 }
 
 } // namespace

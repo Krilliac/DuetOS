@@ -111,6 +111,11 @@ bool g_inject_served_last = false;
 } // namespace
 
 #include "ppc_ps2_read.inc"
+namespace
+{
+#include "ppc_decode_at_prompt.inc"
+void LetGoForReader(u8 code, bool extended);
+} // namespace
 #include "ppc_try_read_char.inc"
 #include "ppc_raw_pending.inc"
 #include "ppc_capture_begin.inc"
@@ -122,6 +127,7 @@ namespace
 #include "ppc_delete_modifiers.inc"
 #include "ppc_translate_ext.inc"
 #include "ppc_translate_fkey.inc"
+#include "ppc_let_go.inc"
 } // namespace
 
 #include "ppc_inject_event.inc"
@@ -242,6 +248,9 @@ void TwoCpusPop()
         }
     }
     EXPECT_EQ(wrong, 0u);
+    // These bytes were presses without a release.
+    for (u64& keys : g_reader_keys)
+        keys = 0;
     g_extended_pending = false;
     g_mods = Ps2ModifierState{};
     CapsLockSet(false);
@@ -261,12 +270,19 @@ void ModifiersReleasedAtThePromptAreUp()
     Ps2Irq({kE0, static_cast<u8>(kLCtrl | kUp)}); // still queued at the end
     Ps2KeyboardCaptureEnd();
     Ps2Irq({kA, static_cast<u8>(kA | kUp)});
+    duetos::sched::g_on_block = [] { Inject('#'); };
+    u32 presses = 0;
     KeyEvent ev = Ps2KeyboardReadEvent();
-    while (ev.code == kKeyNone) // the modifiers going up
-        ev = Ps2KeyboardReadEvent();
-    EXPECT_EQ(ev.code, u16{'a'});
-    EXPECT_EQ(ev.modifiers, 0);
-    EXPECT_TRUE(Ps2KeyboardReadEvent().is_release);
+    for (; ev.code != '#'; ev = Ps2KeyboardReadEvent())
+    {
+        if (ev.code == kKeyNone)
+            continue; // the modifiers going up
+        EXPECT_EQ(ev.code, u16{'a'});
+        EXPECT_EQ(ev.modifiers, 0);
+        presses += !ev.is_release;
+    }
+    EXPECT_EQ(presses, 1u);
+    duetos::sched::g_on_block = nullptr;
 }
 
 constexpr u8 kEnter = 0x1C;

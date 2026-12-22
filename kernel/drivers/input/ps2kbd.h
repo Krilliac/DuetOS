@@ -82,7 +82,9 @@ char Ps2KeyboardReadChar();
 /// is empty. Used by the security guard prompt to poll both COM1
 /// and the keyboard in one loop without taking the lock away from
 /// the shell reader task. Releases / modifier scancodes consume a
-/// byte and return 0 (the release is still swallowed).
+/// byte and return 0. The release of a key that the reader task saw
+/// go down is passed on to it as an injected event, so that the key
+/// does not stay down for the programs.
 char Ps2KeyboardTryReadChar();
 
 /// Non-destructive: true when the raw scan-code ring holds at least one

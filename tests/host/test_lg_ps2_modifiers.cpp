@@ -63,7 +63,7 @@ constexpr u64 kRingMask = 63;
 u8 g_ring[64] = {};
 u64 g_ring_head = 0;
 u64 g_ring_tail = 0;
-bool RingPop(u8* out, bool)
+bool RingPop(u8* out, bool, bool* = nullptr)
 {
     if (g_ring_head == g_ring_tail)
         return false;
@@ -129,6 +129,11 @@ namespace
 } // namespace
 
 #include "lg_ps2_read_char.inc"
+namespace
+{
+#include "lg_ps2_decode_at_prompt.inc"
+void LetGoForReader(u8, bool) {} // test_ps2_prompt_capture.cpp
+} // namespace
 #include "lg_ps2_try_read_char.inc"
 #include "lg_ps2_read_event.inc"
 
