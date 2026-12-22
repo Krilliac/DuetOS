@@ -2840,7 +2840,8 @@ exports per-process residency telemetry).
 - `WSARecv`, `WSASend`, `WSARecvFrom`, `WSASendTo` — STUB
   (no overlapped I/O)
 - `WSAIoctl` — GAP (only SIO_GET_INTERFACE_LIST)
-- IPv6 socket API — GAP (sockets create but bind fails)
+- IPv6: socket and bind work with `sockaddr_in6`; GAP: `getaddrinfo`
+  returns `AF_INET` only
 - GAP: non-blocking recv on a *wire* TCP socket over-reports
   `WSAEWOULDBLOCK` (`SocketPollEvents` has no wire FD_READ
   producer; loopback + UDP are exact)

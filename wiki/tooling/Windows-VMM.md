@@ -121,7 +121,8 @@ duetos-vmm.exe --kernel <duetos-kernel.elf>
 
 Guest COM1 streams to stdout; stdin is fed to COM1 RX. `--gdb` stops
 the guest before the first instruction (like QEMU `-S`) so a client
-can plant boot breakpoints.
+can attach first. GAP: the guest has paging off at that stop, and a
+software breakpoint planted there is dropped while the stub answers `OK`.
 
 `--idle` is **off by default** so an interactive shell parked at a
 prompt is never killed; headless/CI runs pass a positive value to
@@ -154,8 +155,8 @@ The readiness check never connects, because the GDB stub accepts one
 client and a connection probe would consume Visual Studio's slot.
 
 Wire it as a preLaunch task: copy the `tasks.vs.json` snippet
-documented at the top of
-[`tools/vmm/launch.vs.json`](../../tools/vmm/launch.vs.json)
+from the
+repo-root [`launch.vs.json`](../../launch.vs.json)
 into the per-user (git-ignored) `.vs/tasks.vs.json`, add
 `"preLaunchTask": "start-duetos-vmm"` to the **"DuetOS: Attach
 (in-house VMM, tcp:1234)"** config, and F5. Without the task: run

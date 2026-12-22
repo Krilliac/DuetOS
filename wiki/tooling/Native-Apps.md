@@ -6,13 +6,13 @@
 >
 > **Maturity:** pattern + libc + build helper land; four native
 > apps ship and boot every smoke run (`hello_native`, `nat_calc`,
-> `nat_sysinfo`, `duet-pkg`); migration of the 57 in-kernel apps is
+> `nat_sysinfo`, `duet-pkg`); migration of the in-kernel apps is
 > multi-slice future work — see "Migration roadmap" at the bottom
 
 ## Why this exists
 
-Today **57 native DuetOS apps** (~20.5k LOC, see
-`kernel/apps/`) are statically linked into the kernel image.
+Today the native DuetOS apps in `kernel/apps/` are statically
+linked into the kernel image.
 That's an architectural pile-up:
 
 - Every app shares the kernel's address space, capability set,
@@ -50,9 +50,8 @@ Plus four portable native apps that boot every smoke run:
 | `nat_sysinfo` | `userland/native-apps/nat_sysinfo/nat_sysinfo.c` | `[nat-sysinfo] report complete` | Real syscalls (SYS_SYSTEM_INFO=49, SYS_MEM_STATUS=47, SYS_GETTIME_ST=40) reached from portable user code; reports arch + CPU count + memory + UTC time. Pure-CLI peer of the in-kernel `sysmon` widget app. |
 | `duet-pkg` | `userland/native-apps/duet-pkg/{duet-pkg.c,duet_pkg_core.h}` | `[duet-pkg-selftest] PASS (sha256 vectors + streaming parity + pin verify + tamper reject + file verify + local install)` | On-target package manager (`v0.2.0-pinned`, `duetos_native_app(duet-pkg)`, spawned from `/bin/duet-pkg`). Exercises FIPS 180-4 SHA-256 NIST KATs, strict 64-hex pin verification, tamper rejection, live `/bin/duet-pkg-fixture.toml` verification, and atomic `<dest>.<pid>.part` -> rename local install; subcommands `selftest`, `hash`, `verify`, `install`, `version`, `help` work. Remote HTTP/HTTPS fetch, Ed25519 detached signatures, and TOML manifest/dep resolution remain deferred to host `tools/pkg/`. |
 
-All four spawn at boot (the first three from `kernel/core/main.cpp`
-next to `usershell.elf`; `duet-pkg` from `boot_bringup.cpp` via
-`SpawnElfFile("/bin/duet-pkg", ...)`). The smoke harness can grep
+All four are rows in `kManifest` in `kernel/core/service.cpp`, started
+by the service manager. The smoke harness can grep
 for any sentinel to detect a regression in the native-app pipeline.
 
 Two more native apps are the terminal pair (service-manager rows in
@@ -204,9 +203,8 @@ EOF
 # spawn the app at boot. See RamfsHelloNativeBytes for the
 # template.
 
-# 4. Optional: spawn at boot from kernel/core/main.cpp via
-# `core::SpawnElfFile`. See the hello_native + nat_calc spawn
-# block right after the usershell.elf spawn.
+# 4. Optional: start at boot by adding a kManifest row in
+# kernel/core/service.cpp.
 ```
 
 ## libc surface
@@ -230,8 +228,8 @@ is set on the build so no float varargs work even if you ask for them.
 
 ## Stay vs move — verdict (audit of `kernel/apps/`)
 
-Per-file scan of every TU in `kernel/apps/` (33 unique app
-stems, 36 cpp files, 20.5 k LOC) looking for widget-framework
+The table below is an older per-file scan of `kernel/apps/` (the
+directory has grown since). It looked for widget-framework
 references (`widget::`, `drivers::video::`, `Window()`,
 `DrawText`, `FillRect`, `RegisterWindow`, `InvalidateRect`,
 `BeginPaint`, `Framebuffer*`):
@@ -277,7 +275,7 @@ the same kernel state is reachable from portable user code.
    TU-internal helpers (`dbg_core`, `notes_persist`) alongside
    their parents.
 4. **Remove `kernel/apps/`** sources once all apps are out;
-   the kernel image drops by ~20.5 k LOC.
+   the kernel image drops their code.
 5. **Wire duet-pkg** to ship native apps as packages — the
    app embeds today are temporary; once the installer is
    common, apps should be installed, not embedded.
@@ -305,7 +303,7 @@ its own slice.
    -nostdlib -fno-pic -fno-pie -mno-red-zone -fno-stack-protector
    -mgeneral-regs-only -O2 -Wall -Wextra -Wpedantic`.
 2. Links via `lld` against `userland/libc/usershell.lds`
-   (single PT_LOAD at 0x400000 — the v0 ELF loader's contract).
+   (one PT_LOAD at 0x400000).
 3. Runs `tools/build/embed-blob.py` to wrap the bytes into a
    `constexpr u8 array[]` C++ header in
    `${CMAKE_BINARY_DIR}/kernel/generated_<name>_native.h`.
@@ -316,9 +314,6 @@ Pascal-cased symbol convention: `<name>` → `<Name>` →
 
 ## Known limits
 
-- Apps don't yet receive `argc` / `argv` — `main`'s signature is
-  `int main(void)`. The kernel spawn path doesn't push them.
-  Add when a workload depends on it.
 - No userland heap. `print_fmt` and friends use stack-bound
   buffers (`char buf[24]` etc.). A `malloc` lands when something
   needs it — defer. The stack is one 4 KiB page and the image is
@@ -326,10 +321,8 @@ Pascal-cased symbol convention: `<name>` → `<Name>` →
   maps it with `SYS_VM_ALLOCATE` (`netd`, `duet-term`).
 - No SSE / FPU registers. `-mgeneral-regs-only` is enforced
   because the kernel's userland fpu init isn't on by default.
-- ELF loader is single-PT_LOAD only (the v0 contract). Multi-
-  segment ELFs are rejected at spawn. The linker script
-  `userland/libc/usershell.lds` collapses everything into one
-  PT_LOAD.
+- The loader maps every PT_LOAD; native apps use one segment because
+  `userland/libc/usershell.lds` collapses them.
 
 ## Related Pages
 

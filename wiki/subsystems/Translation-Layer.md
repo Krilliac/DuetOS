@@ -16,11 +16,11 @@ at [`kernel/subsystems/translation/`](../../kernel/subsystems/translation/).
 
 Its job:
 
-- When the native syscall surface is missing a primitive the Linux ABI
-  needs (e.g. an older Linux flavour or a syscall that has no native
-  equivalent), `NativeGapFill()` synthesises the right return-shape
-  from neighbouring primitives. The Linux caller sees a successful
-  result; the native ABI table did not have to grow a row.
+- When the core dispatcher does not handle a native syscall number,
+  `NativeGapFill()` fills it from Linux primitives or the Win32 heap,
+  so the native ABI table does not have to grow a row. Linux ELF
+  syscalls do not pass through this layer; `LinuxSyscallDispatch`
+  serves them.
 - When NT thunks reach the kernel (the legacy `int 0x2E` gate is not
   wired: vector 0x2E stays a DPL0 IRQ14 gate, see Design-Decisions "IDT
   vector 0x2E stays DPL0"), `NtTranslateToLinux()` is available as a future bridge for

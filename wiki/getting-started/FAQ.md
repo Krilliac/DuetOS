@@ -12,19 +12,19 @@
 
 No. There is no Linux kernel anywhere in this tree. The kernel under
 `kernel/` is written from scratch. Supported images reach it through GRUB's
-Multiboot2 handoff on BIOS or UEFI firmware. The separate direct
-`BOOTX64.EFI` loader also jumps to the kernel, but it is experimental: its
-smoke test is not a required CI gate.
+Multiboot2 handoff on BIOS or UEFI firmware; the separate direct
+`BOOTX64.EFI` loader hands off to `entry_uefi` but is experimental, not a
+required CI gate and not shipped in the ISO.
 Nothing else runs below it. `kernel/subsystems/linux/` is a
 **guest ABI translator** — the same shape as `kernel/subsystems/win32/`,
 a second entry ABI into our kernel so a Linux ELF binary can call
-`syscall` and hit a DuetOS syscall via the translation unit.
+`syscall` and be served by DuetOS kernel APIs.
 
 ### Is this Wine?
 
 No. Wine is useful prior art and is studied as a reference, but we do
 not vendor it or link against it. The Win32 user-mode DLLs in
-`userland/libs/` (44 production DLLs, ~1100 exports) are
+`userland/libs/` (counts: Project Statistics in [Home](../Home.md)) are
 reimplementations.
 
 ### Is this ReactOS?
@@ -81,8 +81,9 @@ QEMU + OVMF.
 
 ### What about ARM64?
 
-Planned, not started. The kernel is structured to make ARM64 a second
-tier — `kernel/arch/x86_64/` is the only arch directory today.
+An AArch64 bring-up tier exists (`kernel/arch/aarch64`, presets
+`aarch64-debug` and `aarch64-release`) and is built and booted on QEMU
+`virt` in CI. Real ARM64 hardware is not supported yet.
 
 ## Architecture
 
@@ -117,21 +118,24 @@ and [Capabilities](../security/Capabilities.md).
 - MSVC console PEs with CRT, threads, mutexes, events, atomics, printf,
   file I/O, registry queries — current
 - `windows-kill.exe` (a real shipped third-party Windows binary) —
-  end-to-end on every boot
-- Windowed Win32 PEs (`windowed_hello`) — end-to-end on every boot
+  end-to-end. It runs with `smoke=pe-winkill` or `pe-smokes=1`, and on
+  bare metal; the default QEMU desktop boot skips it
+- Windowed Win32 PEs (`windowed_hello`) — end-to-end. It starts by
+  itself only on bare metal; under QEMU start it from the shell with
+  `peexec /bin/windowed_hello.exe` (administrator only)
 - Live Internet (DNS + TCP to a real Internet host) — current
 
 ### What still doesn't work?
 
-- Cross-process COM/RPC, monikers, structured storage, and full native file dialogs
-- DirectX rendering beyond `Clear` + `Present` (D3D vtables exist but
-  real `Draw*` returns `E_NOTIMPL`)
-- Modal dialogs, menus, common controls, scroll bars, outline fonts,
-  multi-threaded message queues
-- Most of `winsock2`'s asynchronous surface (synchronous BSD-socket
-  subset works)
-- Arbitrary file writes through the FS write paths (read paths are live;
-  write is the next FS slice)
+- Cross-process COM/RPC
+- Real file pickers (`IFileOpenDialog::Show` returns `S_FALSE`)
+- GPU-accelerated rendering (D3D and Vulkan run on the CPU)
+- GDI outline fonts, common controls (ListView, TreeView, Toolbar,
+  Rebar)
+- Scroll-bar calls on PE32 (`user32_32` has no `SetScrollInfo`)
+
+Per-export status is in
+[Win32 Surface Status](../reference/Win32-Surface-Status.md).
 
 See [History > Phase 6](History.md#phase-6--windowed-win32--live-network)
 for the latest status and what each missing track requires.

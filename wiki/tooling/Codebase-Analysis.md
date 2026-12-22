@@ -30,8 +30,11 @@ tools/dev/analyze.sh --help     # phase toggles
 | `clippy` | cargo clippy | **yes** | `--workspace -D warnings`, mirrors CI |
 | `dynamic` | ubsan + kasan QEMU boot | **yes** when run | opt-in (`--dynamic`); needs qemu |
 
-The gating split mirrors `.github/workflows/build.yml`: clippy and the
-sanitiser boots are hard gates; clang-tidy on a freestanding kernel is
+The dynamic phase grades each boot only with `ctest-boot-smoke.sh`,
+which does not look for `[ubsan]` reports, and UBSan logs and continues:
+a boot with UBSan reports is still shown as clean. Check the serial log
+with `python3 tools/check-ubsan-reports.py <log>`. Clippy gates here and
+in CI; clang-tidy on a freestanding kernel is
 advisory because a full pass is dominated by false positives. Missing
 optional tools (cppcheck, clang-tidy, qemu) downgrade their phase to a
 skip with an `apt` hint — they never fake a pass and never hard-fail
@@ -52,6 +55,8 @@ Gating invariants:
 2. **No `std::` in kernel code** — `std::` is userland-only.
 3. **Native syscall IDL parity** — `abi/native_syscalls.json`, policy
    tables, and generated ABI headers agree without drift.
+4. **No open-coded LAPIC ID shift** outside `lapic.cpp`.
+5. **Wiki relative links resolve.**
 
 Informational (never gating): the STUB/GAP marker inventory and the
 anti-bloat threshold report.
@@ -106,7 +111,6 @@ with the reason in the file.
 ## Relationship to `check-local.sh` and CI
 
 `tools/dev/check-local.sh --analyze` runs this harness as part of the
-local preflight. The gating phases are the same signals CI enforces;
-running `analyze.sh` locally before pushing keeps local and CI in
-lockstep and front-loads the cppcheck/own-invariant signals that CI's
-advisory clang-tidy job does not gate on.
+local preflight. CI runs clippy, the syscall IDL check and the wiki
+link check. `cppcheck` and `tools/dev/invariant-check.sh`, including the
+userland-include, no-`std::` and LAPIC gates, run only locally.
