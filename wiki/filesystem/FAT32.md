@@ -586,7 +586,8 @@ inside its own slots in one sector write; when the new spelling needs more or
 fewer slots it is an ordinary rename.
 
 Refused before anything is written: the volume root, an existing destination, a
-destination inside the folder (compared by record, not by name), reserved
+destination inside the folder (compared by record, not by name; a folder on the
+destination path that is missing or cannot be read counts as inside), reserved
 paths, a folder in the shared table, and, for a new parent, a folder whose `.`
 or `..` record is damaged. When a write fails the old name is put back. If the
 device fails that as well, both records may stay: the volume then turns
@@ -598,6 +599,11 @@ rename calls, which check only the two paths they are given; moving a prepared
 folder would carry entries past the canary and persistence checks. Files goes
 through `trash::DirMove`, which checks every entry first. GAP: Linux and Win32
 folder renames on FAT32 fail until those callers check the whole tree.
+
+Every call that changes the entry at a path takes at most 255 bytes for the
+folder part (`kParentPathCap`); lookups take any length. `trash::DirMove` and
+`DirCopy` therefore refuse a destination where an entry would end up under a
+longer folder path: it would show, but could not be written or deleted.
 
 Host test: `test_fat32_dir_move` (power cut and device error at every write,
 and again during the repair at the next mount).

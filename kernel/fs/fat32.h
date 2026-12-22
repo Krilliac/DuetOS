@@ -739,6 +739,12 @@ enum class Fat32ReplaceStatus : u8
 Fat32ReplaceStatus Fat32ReplaceAtPathPreservingOld(const Volume* v, const char* final_path, const char* staging_path,
                                                    const void* buf, u64 len);
 
+/// Room for the folder part of a path (its NUL included, leading '/' left out)
+/// in every call that creates, changes, renames or removes the entry at a path;
+/// a longer one fails. Lookups and listings have no such limit, so whatever
+/// moves entries without touching them must check it (trash::DirMove does).
+inline constexpr u32 kParentPathCap = 256;
+
 /// Rename or move the regular file `src_path` to `dst_path` (both
 /// volume-relative, leading '/' tolerated) by moving its directory record:
 /// the cluster chain stays, no data is copied, open descriptions follow.
@@ -758,9 +764,9 @@ bool Fat32RenameAtPath(const Volume* v, const char* src_path, const char* dst_pa
 /// After a power cut the next mount shows the whole folder under the old or
 /// the new name (wiki/filesystem/FAT32.md "Crash consistency").
 ///
-/// It checks these two paths only. A caller that enforces rules on paths
-/// (canary files, protected persistence paths) must check every entry inside
-/// the folder under its old and new path first, as trash::DirMove does.
+/// It checks these two paths only. A caller must check every entry inside the
+/// folder first, as trash::DirMove does: rules on paths (canary files, protected
+/// persistence paths) under the old and new path, and kParentPathCap.
 bool Fat32RenameDirAtPath(const Volume* v, const char* src_path, const char* dst_path);
 
 /// Overwrite-capable rename variant (POSIX rename(2) / atomic-replace

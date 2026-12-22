@@ -1515,7 +1515,7 @@ bool SplitPath(const char* path, char* parent_out, u32 parent_cap, char* base_ou
 
 bool ResolveParentDir(const Volume& v, const char* path, u32* out_parent_cluster, char* base_out, u32 base_cap)
 {
-    char parent_path[256];
+    char parent_path[kParentPathCap];
     if (!SplitPath(path, parent_path, sizeof(parent_path), base_out, base_cap))
         return false;
     DirEntry parent;

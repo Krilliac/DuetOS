@@ -26,13 +26,12 @@
  *     (trash_origin.h); TrashRestore returns the item there while the
  *     record is valid and its folder still exists, else to the root.
  *
- * Why streaming, not Fat32RenameAtPath:
- *   `Fat32RenameAtPath` caps at 64 KiB (kRenameBounceMax) — a
- *   single-buffer copy. A 1024×768 screenshot is ~3 MiB and
- *   exceeds that cap, which would silently make screenshots
- *   un-trashable. The trash path streams via Fat32ReadFileStream
- *   + Fat32AppendAtPath so any size that fits FAT32 fits the
- *   trash.
+ * Rename or copy:
+ *   Files up to 64 KiB move by `Fat32RenameAtPath`: the directory
+ *   record moves, no data is copied. Larger ones, and any file whose
+ *   rename is refused, are streamed (Fat32ReadFileStream +
+ *   Fat32AppendAtPath). That limit is this module's own; the rename
+ *   itself has no size cap.
  *
  * Safety:
  *   - The streamed copy goes through a private bounce buffer (the
@@ -195,11 +194,13 @@ MoveResult DirCopy(const fs::fat32::Volume* v, const char* src_path, const fs::f
 /// Move (or, within one parent, rename) folder `src_path` to `dst_path` in
 /// place (fat32.h Fat32RenameDirAtPath): nothing inside is copied, clusters,
 /// times and attributes stay, and a power cut leaves the old or the new name.
-/// `dst_path` may be the same name in another letter case. With `screen` the
-/// whole tree is checked first: any folder size, up to 128 levels and 2^20
-/// entries (TooBig beyond). A failure leaves the old name; only when the
-/// device fails the way back as well do both show (MoveResult::Partial, and
-/// the volume is read-only until it is mounted again). /TRASH is refused.
+/// `dst_path` may be the same name in another letter case. The whole tree is
+/// checked first: `screen`, up to 128 levels and 2^20 entries (TooBig beyond),
+/// and no entry under a folder path past fat32.h kParentPathCap (Failed), since
+/// it could not be changed or deleted there. A failure leaves the old name;
+/// only when the device fails the way back as well do both show
+/// (MoveResult::Partial, and the volume is read-only until it is mounted
+/// again). /TRASH is refused.
 MoveResult DirMove(const fs::fat32::Volume* v, const char* src_path, const fs::fat32::DirEntry* expect,
                    const char* dst_path, TreeScreenFn screen = nullptr, void* screen_ctx = nullptr);
 

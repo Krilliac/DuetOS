@@ -1163,35 +1163,29 @@ bool PathIEqualTrimmed(const char* a, const char* b)
     return a[ia] == '\0' && b[ib] == '\0';
 }
 
-// Does `path` lead through (or to) the directory whose record is at `slot`?
-// Compares records, not names, so neither letter case nor a short-name alias
-// hides it. True as well for a path too long to check.
+// Does the folder part of `path` lead through (or to) the directory whose
+// record is at `slot`? Compares records, not names, so neither letter case nor a
+// short-name alias hides it. True as well when that cannot be told: a path too
+// long to resolve, a folder on it that is missing or cannot be read.
 bool PathRunsThrough(const Volume& v, const char* path, u64 slot)
 {
-    char prefix[256]; // ResolveParentDir takes no longer parent path
-    u32 n = 0;
-    for (;; ++n)
+    char parent[kParentPathCap];
+    char base[128];
+    if (!SplitPath(path, parent, sizeof(parent), base, sizeof(base)))
+        return true;
+    for (u32 n = 0;; ++n)
     {
-        const bool at_end = path[n] == '\0';
-        if (n > 0 && (path[n] == '/' || at_end))
+        const char c = parent[n];
+        if (n > 0 && (c == '/' || c == '\0'))
         {
-            prefix[n] = '\0';
+            parent[n] = '\0';
             DirEntry e;
-            if (!at_end && Fat32LookupPath(&v, prefix, &e) && e.slot_pos == slot)
+            if (!Fat32LookupPath(&v, parent, &e) || e.slot_pos == slot)
                 return true;
+            parent[n] = c;
         }
-        if (at_end)
+        if (c == '\0')
             return false;
-        if (n + 1 >= sizeof(prefix))
-        {
-            for (; path[n] != '\0'; ++n)
-            {
-                if (path[n] == '/')
-                    return true;
-            }
-            return false; // only the last name is left
-        }
-        prefix[n] = path[n];
     }
 }
 
