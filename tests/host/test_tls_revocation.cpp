@@ -468,8 +468,31 @@ void TestPartitionedCrl()
     EXPECT_EQ(PartCrl(k_leaf_good, k_crl_unknown_field), RevocationStatus::Invalid);
     EXPECT_EQ(PartCrl(k_leaf_good, k_crl_trailing), RevocationStatus::Invalid);
     EXPECT_EQ(PartCrl(k_leaf_good, k_crl_stale), RevocationStatus::Invalid);
-    // A revoked certificate stays refused whatever the CRL's scope says; it is never Good.
-    EXPECT_TRUE(PartCrl(k_leaf_revoked, k_crl_8_user) != RevocationStatus::Good);
+    // A certificate its own issuer lists is revoked whatever the CRL's scope says.
+    EXPECT_EQ(PartCrl(k_leaf_revoked, k_crl_8_user), RevocationStatus::Revoked);
+    EXPECT_EQ(PartCrl(k_leaf_revoked, k_crl_8_soft), RevocationStatus::Revoked);
+    EXPECT_EQ(PartCrl(k_leaf_revoked, k_crl_delta_soft), RevocationStatus::Revoked);
+    EXPECT_EQ(PartCrl(k_leaf_revoked, k_crl_reasons), RevocationStatus::Revoked);
+
+    // Each kind of refusal says why.
+    const auto why = [](const u8* ca, u32 ca_len, const u8* crl, u32 crl_len)
+    {
+        const char* reason = "untouched";
+        x509::VerifyCrlForCertEx(k_leaf_good, L(k_leaf_good), ca, ca_len, crl, crl_len, kNow, 300, nullptr, &reason);
+        return std::string(reason != nullptr ? reason : "none");
+    };
+    EXPECT_EQ(why(k_ca, L(k_ca), k_crl_7_user, L(k_crl_7_user)), std::string("none"));
+    EXPECT_EQ(why(k_ca, L(k_ca), k_crl_8_user, L(k_crl_8_user)), std::string("CRL does not cover this certificate"));
+    EXPECT_EQ(why(k_ca, L(k_ca), k_crl_delta, L(k_crl_delta)),
+              std::string("CRL extension malformed, or critical and not supported"));
+    EXPECT_EQ(why(k_ca, L(k_ca), k_crl_stale, L(k_crl_stale)), std::string("CRL stale or not yet valid"));
+    EXPECT_EQ(why(k_ca, L(k_ca), k_ec_ca_crl, L(k_ec_ca_crl)), std::string("CRL from another issuer"));
+    EXPECT_EQ(why(k_ca, L(k_ca), k_crl_7_user, L(k_crl_7_user) - 1), std::string("CRL malformed"));
+    EXPECT_EQ(why(k_ec_ca, L(k_ec_ca), k_crl_7_user, L(k_crl_7_user)),
+              std::string("CRL issuer certificate not usable"));
+    Bytes forged(k_crl_7_user, k_crl_7_user + sizeof(k_crl_7_user));
+    forged.back() ^= 0x01;
+    EXPECT_EQ(why(k_ca, L(k_ca), forged.data(), L(k_crl_7_user)), std::string("CRL signature invalid"));
 
     // No single changed byte turns the accepted CRL into another accepted one.
     Bytes crl(k_crl_7_user, k_crl_7_user + sizeof(k_crl_7_user));
@@ -682,14 +705,16 @@ struct Run
 
 // One simulated handshake through the checker callbacks, exactly as
 // tls_socket drives them.
-template <size_t A> Run Handshake(const unsigned char (&leaf)[A], const u8* staple, u32 staple_len)
+template <size_t A>
+Run Handshake(const unsigned char (&leaf)[A], const u8* staple, u32 staple_len, const u8* ca = k_ec_ca,
+              u32 ca_len = L(k_ec_ca))
 {
     const TlsRevocationChecker* ck = TlsRevocationGetChecker();
     Bytes st(ck->state_bytes, 0);
     Run r{};
     ck->begin(st.data(), "revoke.test");
-    const u8* chain[1] = {k_ec_ca};
-    const u32 lens[1] = {L(k_ec_ca)};
+    const u8* chain[1] = {ca};
+    const u32 lens[1] = {ca_len};
     ck->on_chain(st.data(), leaf, L(leaf), chain, lens, 1);
     if (staple != nullptr)
         r.staple_ok = ck->on_staple(st.data(), staple, staple_len);
@@ -932,6 +957,28 @@ void TestChecker()
     EXPECT_EQ(r.info.state, TlsRevocationState::Good);
     EXPECT_EQ(r.info.source, TlsRevocationSource::Crl);
     EXPECT_TRUE(g_fetch.last_url == "http://crl.revoke.test/ca.crl");
+    // Another shard proves nothing: the connection goes on as "unavailable" with the reason, and nothing is
+    // cached, so the next handshake asks again and gets the right shard's answer.
+    {
+        namespace f = crl_idp_fixtures;
+        TlsRevocationCacheClear();
+        ResetFetch();
+        g_fetch.get_body = f::k_crl_8_user;
+        g_fetch.get_len = L(f::k_crl_8_user);
+        r = Handshake(f::k_leaf_good, nullptr, 0, f::k_ca, L(f::k_ca));
+        EXPECT_TRUE(r.decide_ok);
+        EXPECT_EQ(r.info.state, TlsRevocationState::Unavailable);
+        EXPECT_EQ(std::string(r.info.reason != nullptr ? r.info.reason : ""),
+                  std::string("CRL does not cover this certificate"));
+        g_fetch.get_body = f::k_crl_7_user;
+        g_fetch.get_len = L(f::k_crl_7_user);
+        r = Handshake(f::k_leaf_good, nullptr, 0, f::k_ca, L(f::k_ca));
+        EXPECT_TRUE(r.decide_ok);
+        EXPECT_EQ(r.info.state, TlsRevocationState::Good);
+        r = Handshake(f::k_leaf_revoked, nullptr, 0, f::k_ca, L(f::k_ca));
+        EXPECT_FALSE(r.decide_ok);
+        EXPECT_EQ(r.info.state, TlsRevocationState::Revoked);
+    }
     // CRL fallback disabled -> soft fail without a fetch.
     TlsRevocationConfig cfg = TlsRevocationDefaultConfig();
     cfg.now_unix = FakeClock;

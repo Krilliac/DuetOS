@@ -18984,3 +18984,13 @@ Rejected:
 - Caching the CNAME target or additional records under their own names: they were not asked for, and accepting them is the classic poisoning path.
 - A second query with a new id for a repeated question: each open id is one more target for a forger.
 - Hooking the auth session-change callback: it has one owner (`security/grace.cpp`); the resolver compares the session generation instead.
+
+### Sharded CRLs count only for their own distribution point (2026-12-21, a-tcp-dns)
+
+- The issuingDistributionPoint must name a distribution point of the certificate before a missing entry means "good". See [TLS Roadmap](../networking/TLS-Roadmap.md).
+
+Rejected:
+- Accepting any CRL the issuer signed: CRLs come over plain HTTP, so an attacker could answer with another genuine shard that does not list the revoked certificate.
+- Checking the CRL against the URL it was fetched from: the signed certificate, not the transfer, says where the entry would be.
+- Ignoring the extension when it is not critical: the scope is the same, only the marking is wrong.
+- Dropping an entry found in a CRL whose scope does not fit: serial numbers are unique per issuer, so that would turn a known revocation into a soft failure.

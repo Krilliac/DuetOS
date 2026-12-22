@@ -320,6 +320,18 @@ Sourced from live `// GAP:` markers — re-derive with
   and constant-time crypto hygiene (`wipe.h` barriers + branchless `aes_gcm`)
   are implemented and verified in `tls_rust` (101/101 tests), `fuzz_tls`, and
   `tests/host/test_tls13.cpp` + `test_tls12_ecdhe.cpp` + `test_crypto_tls_wave12.cpp`.
+- **CRL scope (RFC 5280 §6.3.3).** Large CAs split their CRL into shards,
+  each with a critical issuingDistributionPoint. `VerifyCrlForCertEx` takes
+  such a CRL as proof of "not revoked" only when it names a distribution
+  point (a URI, byte for byte) of the certificate and its user/CA flag fits.
+  The same test applies when the extension is not critical. Delta, indirect
+  and reason-limited CRLs, relative names and unknown critical extensions
+  never prove a certificate good. A certificate its own issuer lists is
+  revoked whatever the scope. Policy is unchanged: revoked stops the
+  handshake, a check that could not be completed lets the connection go on
+  as "unavailable" and is not cached. The reason is logged at debug level
+  (`net/tls-rev`, "CRL checked"). GAP: CRLs over 256 KiB are not read.
+  Pinned by `TestPartitionedCrl` in `tests/host/test_tls_revocation.cpp`.
 - **Record streaming is independent of TCP segmentation.** TLS 1.2
   `ConnectionFeed` reports a record split across reads as *incomplete*
   rather than malformed (only a length over 2^14 + 2048 is fatal,
