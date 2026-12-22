@@ -26,6 +26,31 @@
 namespace duet_pkg_host_under_test
 {
 
+// Names compare as FAT32 looks them up (kernel/fs/fat32_lookup.cpp): ASCII case,
+// repeated and trailing slashes and "." components make no difference.
+struct FatPathLess
+{
+    static std::string Key(const std::string& path)
+    {
+        std::string key;
+        std::string comp;
+        for (size_t i = 0u; i <= path.size(); ++i)
+        {
+            const char c = i < path.size() ? path[i] : '/';
+            if (c != '/')
+            {
+                comp += (c >= 'a' && c <= 'z') ? static_cast<char>(c - 32) : c;
+                continue;
+            }
+            if (!comp.empty() && comp != ".")
+                key += "/" + comp;
+            comp.clear();
+        }
+        return key;
+    }
+    bool operator()(const std::string& a, const std::string& b) const { return Key(a) < Key(b); }
+};
+
 struct FakeHandle
 {
     std::string path;
@@ -36,7 +61,7 @@ struct FakeHandle
 
 struct FakeVfs
 {
-    std::map<std::string, std::vector<uint8_t>> files;
+    std::map<std::string, std::vector<uint8_t>, FatPathLess> files;
     std::map<unsigned long, FakeHandle> handles;
     std::map<void*, unsigned long> vm_allocs;
     unsigned long next_handle = 10UL;
@@ -475,6 +500,49 @@ void TestLeftoverTempDoesNotBlockInstall()
     EXPECT_TRUE(g_vfs.files.count("/tmp/out.7.part") == 0u);
 }
 
+// SRC may carry the name this run gives its temp file: a leftover, or a file
+// made by hand. Unlinking the "dead leftover" would delete the only copy.
+void TestSourceNamedLikeTheTempFileIsKept()
+{
+    const std::string payload = "the only copy";
+    const std::vector<uint8_t> bytes(payload.begin(), payload.end());
+    const std::string pin = Sha256HexOf(payload.data(), payload.size());
+
+    // Every spelling here opens the same file on FAT32.
+    for (const char* src : {"/disk/0/c.out.7.part", "/disk/0/C.OUT.7.PART", "/disk/0//c.out.7.part",
+                            "/disk/0/./c.out.7.part", "/disk/0/c.out.7.part/", "/disk/0/c.out.7.part/."})
+    {
+        g_vfs.Reset();
+        g_vfs.files["/disk/0/c.out.7.part"] = bytes;
+        g_vfs.files["/disk/0/c.out"] = {'o', 'l', 'd'};
+        EXPECT_EQ(RunCli({"duet-pkg", "install", src, pin, "/disk/0/c.out"}), 1);
+        EXPECT_TRUE(g_vfs.files["/disk/0/c.out.7.part"] == bytes);
+        EXPECT_TRUE(g_vfs.files["/disk/0/c.out"] == (std::vector<uint8_t>{'o', 'l', 'd'}));
+        EXPECT_EQ(g_vfs.unlink_calls, 0);
+        EXPECT_EQ(g_vfs.create_calls, 0);
+        EXPECT_NE(g_vfs.stdout_log.find("the source has the name of the temporary file"), std::string::npos);
+        EXPECT_EQ(g_vfs.handles.size(), 0u);
+        EXPECT_EQ(g_vfs.vm_allocs.size(), 0u);
+    }
+
+    // DEST in another spelling gives the temp file that spelling too.
+    g_vfs.Reset();
+    g_vfs.files["/disk/0/c.out.7.part"] = bytes;
+    EXPECT_EQ(RunCli({"duet-pkg", "install", "/disk/0/c.out.7.part", pin, "/disk/0//./C.Out"}), 1);
+    EXPECT_TRUE(g_vfs.files["/disk/0/c.out.7.part"] == bytes);
+
+    // Names that only look alike install, and the source stays.
+    for (const char* src : {"/disk/0/c.out.8.part", "/disk/0/c.out.70.part", "/disk/0/c.out.7.par",
+                            "/disk/0/c.out.7.part2", "/disk/0/d/c.out.7.part", "/disk/0/c.out"})
+    {
+        g_vfs.Reset();
+        g_vfs.files[src] = bytes;
+        EXPECT_EQ(RunCli({"duet-pkg", "install", src, pin, "/disk/0/c.out"}), 0);
+        EXPECT_TRUE(g_vfs.files["/disk/0/c.out"] == bytes);
+        EXPECT_TRUE(g_vfs.files[src] == bytes);
+    }
+}
+
 // Packages are larger than any buffer the tool can hold: the file is hashed
 // while it is copied, and only a matching digest publishes the copy.
 void TestLargePackageIsStreamed()
@@ -559,6 +627,7 @@ int main()
     TestLargePackageIsStreamed();
     TestCliVerifyInstallAndBoundaries();
     TestLeftoverTempDoesNotBlockInstall();
+    TestSourceNamedLikeTheTempFileIsKept();
     TestSlowCopyReportsProgress();
     return duetos_host_test::finish_main("duet_pkg_core");
 }
