@@ -589,6 +589,49 @@ int TestH5PipePoolPerOwnerQuotaAndKernelReserve()
     return 0;
 }
 
+// One program with a child (one spawn tree) must not be able to use up the
+// places of every other program, and one process may hold more than eight.
+int TestH5PipePoolQuotaPerSpawnTree()
+{
+    PipePoolHostReset();
+    std::vector<u32> held;
+    const auto alloc = [&held](u64 process, u32 domain_slot)
+    {
+        const i32 idx = PipeAllocForOwner(PipeOwner{process, domain_slot, 1u});
+        if (idx >= 0)
+            held.push_back(static_cast<u32>(idx));
+        return idx >= 0;
+    };
+    const auto release_all = [&held]()
+    {
+        for (u32 s : held)
+        {
+            PipeReleaseRead(s);
+            PipeReleaseWrite(s);
+        }
+        held.clear();
+    };
+
+    // Five loopback connections of one process take ten pipes.
+    u32 got = 0;
+    for (u32 i = 0; i < 10u; ++i)
+        got += alloc(10u, 1u) ? 1u : 0u;
+    EXPECT_EQ(got, 10u);
+    release_all();
+
+    // Every process of tree 1 allocates until it is refused.
+    for (u64 process = 10u; process < 30u; ++process)
+    {
+        while (alloc(process, 1u))
+        {
+        }
+    }
+    EXPECT_TRUE(alloc(40u, 2u)); // another tree still gets one
+    release_all();
+    EXPECT_EQ(PipePoolHostLiveCount(), 0u);
+    return 0;
+}
+
 void TestH5NamedPipeConcurrentStress()
 {
     NamedPipeHostReset();
@@ -828,6 +871,8 @@ int main()
     if (int rc = TestH5NamedPipeIsolationAndQuotas(); rc != 0)
         return rc;
     if (int rc = TestH5PipePoolPerOwnerQuotaAndKernelReserve(); rc != 0)
+        return rc;
+    if (int rc = TestH5PipePoolQuotaPerSpawnTree(); rc != 0)
         return rc;
     TestH5NamedPipeConcurrentStress();
     TestCursorHotspotClamp();

@@ -73,6 +73,15 @@ inline constexpr i64 kPipeErrFault = -14;      // -EFAULT (user copy fault)
 inline constexpr i64 kPipeErrInvalid = -22;    // -EINVAL (e.g. splice/tee self-pipe)
 inline constexpr i64 kPipeErrBrokenPipe = -32; // -EPIPE (every reader closed)
 
+/// Who a pipe is charged to: the process and its resource domain (spawn tree).
+/// process == 0 is the kernel; domain_generation == 0 means no domain.
+struct PipeOwner
+{
+    u64 process = 0;
+    u32 domain_slot = 0;
+    u64 domain_generation = 0;
+};
+
 /// Claim a fresh pipe pool slot. Initialises both refcounts to 1 (one for
 /// the read end, one for the write end) so callers can hand each end off
 /// without further refcount bumps. Returns the pool index (>= 0) on success,
@@ -83,6 +92,7 @@ inline constexpr i64 kPipeErrBrokenPipe = -32; // -EPIPE (every reader closed)
 /// attribution (owner_id == 0 is kernel/unscoped and may use reserved slots).
 i32 PipeAlloc();
 i32 PipeAllocForOwner(u64 owner_id);
+i32 PipeAllocForOwner(const PipeOwner& owner);
 
 /// User-buffer read / write. Pin live pool entries across cancellable waits
 /// and user copies; pool teardown is deferred until pins drain.

@@ -430,6 +430,11 @@ i32 PipeAllocForOwner(u64 owner_id)
     return detail::PipeAlloc(owner_id);
 }
 
+i32 PipeAllocForOwner(const PipeOwner& owner)
+{
+    return detail::PipeAlloc(owner.process);
+}
+
 i32 PipeAlloc()
 {
 #if defined(DUETOS_HOST_TEST)
