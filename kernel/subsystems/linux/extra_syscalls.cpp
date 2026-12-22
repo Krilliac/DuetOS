@@ -43,7 +43,6 @@
 #include "subsystems/linux/syscall_async_io.h"
 #include "subsystems/linux/syscall_internal.h"
 
-#include "arch/x86_64/serial.h"
 #include "fs/fat32.h"
 #include "fs/io_uring.h"
 #include "fs/page_cache_identity.h"
