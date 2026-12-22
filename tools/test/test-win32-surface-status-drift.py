@@ -3,8 +3,8 @@
 
 Pins: the generated STUB/GAP marker count (AUTO:stub-gap-markers) equals the
 documented git grep; claims the source disproved (LoadImage file loading, file
-IOCP, WSAEventSelect, 10 ms WSA polling) stay gone; gen-wiki-auto --check is
-clean; thunk-row classification (NotImpl/Stub offsets are STUB, a userland DLL
+IOCP, WSAEventSelect, 10 ms WSA polling, unnamed NtCreateEvent / NtCreateMutant)
+stay gone; gen-wiki-auto --check is clean; thunk-row classification (NotImpl/Stub offsets are STUB, a userland DLL
 export is reported as present, never as REAL).
 
 Usage: python3 tools/test/test-win32-surface-status-drift.py
@@ -29,7 +29,8 @@ MARKER_BLOCK_RE = re.compile(
 STALE_STATUS = ("`LR_LOADFROMFILE` not implemented", "**WSAEventSelect** event mode — STUB",
                 "overlapped completion remains DEFERRED",
                 "REAL on PE32 only", "x64 `kernel32` has no file-IOCP binding",
-                "the x64 `kernel32` does not call these ops yet")
+                "the x64 `kernel32` does not call these ops yet",
+                "`NtCreateEvent` and `NtCreateMutant` drop `ObjectAttributes`")
 STALE_NET = ("polls every 10 ms", "IOCP overlapped socket reads are still out of scope",
              "async winsock surface deferred")
 
