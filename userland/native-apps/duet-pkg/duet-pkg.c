@@ -4,7 +4,8 @@
  * `duet-pkg` runs as a ring-3 native ELF from /bin/duet-pkg. The ring-3
  * shell starts it without write authority (hash, verify); `pkg install` in
  * the kernel shell, for an admin, starts it with console + fs read/write.
- * Files are streamed through one buffer, so a package may be of any size:
+ * Files are streamed through one buffer, so the tool sets no size limit; the
+ * file system does (wiki/tooling/Duet-Pkg.md, "Large files"):
  *
  *   subcommands:
  *     selftest                      — NIST SHA-256 KATs, streaming parity,
@@ -14,7 +15,7 @@
  *     hash <string>                 — print SHA-256 of an argv string.
  *     verify <path> <sha256-hex>    — read a local file and verify its
  *                                     SHA-256 against an exact 64-hex pin.
- *     install <src> <sha256> <dest> — copy <src> to <dest>.<pid>.part while
+ *     install <src> <sha256> <dest> — copy <src> to <dest>.<task id>.part while
  *                                     hashing it, and rename that over
  *                                     <dest> only when the digest matches
  *                                     <sha256>. Any failure removes the
@@ -43,6 +44,7 @@
 #define DUETPKG_VERSION "0.3.0-pinned"
 #define DUETPKG_IO_BUF_BYTES (64u * 1024u)
 #define DUETPKG_PATH_BUF_CAP 256u
+#define DUETPKG_PROGRESS_TICKS 500UL /* 5 s of duet_perf_counter() */
 
 /* ----------------------------------------------------------------
  * Helpers.
@@ -73,9 +75,11 @@ static void PrintHex32(const uint8_t d[DUETPKG_SHA256_BYTES])
     puts_str(out);
 }
 
-/* Build "<dest>.<pid>.part" into `out[0..DUETPKG_PATH_BUF_CAP)`. PID-scoped
- * so the leftover of a killed install cannot make CREATE fail, and so one
- * install never deletes or publishes another's half-written file.
+/* Build "<dest>.<task id>.part" into `out[0..DUETPKG_PATH_BUF_CAP)`. The
+ * number is what getpid() returns here: the id of the calling task, not of
+ * the process. It is unique among running tasks, so the leftover of a killed
+ * install cannot make CREATE fail, and one install never deletes or publishes
+ * another's half-written file.
  * GAP: a killed install's temp file stays on disk - remove it here once
  * libc wraps SYS_DIR_OPEN/SYS_DIR_NEXT. */
 static int BuildTempPath(const char* dest_path, char* out)
@@ -83,12 +87,12 @@ static int BuildTempPath(const char* dest_path, char* out)
     const size_t dest_len = StrLenLocal(dest_path);
     char digits[10];
     size_t n_digits = 0u;
-    unsigned int pid = (unsigned int)getpid();
+    unsigned int task_id = (unsigned int)getpid();
     do
     {
-        digits[n_digits++] = (char)('0' + (pid % 10u));
-        pid /= 10u;
-    } while (pid != 0u);
+        digits[n_digits++] = (char)('0' + (task_id % 10u));
+        task_id /= 10u;
+    } while (task_id != 0u);
 
     const char suffix[] = ".part";
     if (dest_len == 0u || dest_len + 1u + n_digits + sizeof(suffix) > DUETPKG_PATH_BUF_CAP)
@@ -130,10 +134,35 @@ static int WriteAll(unsigned long h, const uint8_t* data, size_t len)
     return 0;
 }
 
-/* Hash `path` and, when `out_h` is a handle, write to it exactly the bytes
- * that were hashed: a source that changes meanwhile cannot get unchecked
- * bytes into the copy. `digest` is valid only on PKG_OK. */
-static PkgResult HashAndCopy(const char* path, unsigned long out_h, uint8_t digest[DUETPKG_SHA256_BYTES])
+/* One line about a copy that takes long. It names the temp file (`out_path`,
+ * NULL when nothing is written): that is what stays when the tool is killed. */
+static void PrintProgress(uint64_t bytes, const char* out_path)
+{
+    char digits[21];
+    size_t at = sizeof(digits) - 1u;
+    digits[at] = '\0';
+    uint64_t mib = bytes >> 20;
+    do
+    {
+        digits[--at] = (char)('0' + (mib % 10u));
+        mib /= 10u;
+    } while (mib != 0u);
+    puts_str("[duet-pkg] ");
+    puts_str(digits + at);
+    if (out_path == NULL)
+    {
+        println(" MiB read");
+        return;
+    }
+    puts_str(" MiB written to ");
+    println(out_path);
+}
+
+/* Hash `path` and, when `out_h` is a handle, write to it (the file `out_path`)
+ * exactly the bytes that were hashed: a source that changes meanwhile cannot
+ * get unchecked bytes into the copy. `digest` is valid only on PKG_OK. */
+static PkgResult HashAndCopy(const char* path, unsigned long out_h, const char* out_path,
+                             uint8_t digest[DUETPKG_SHA256_BYTES])
 {
     const unsigned long in_h = duet_file_open(path);
     if (in_h == 0UL)
@@ -148,6 +177,8 @@ static PkgResult HashAndCopy(const char* path, unsigned long out_h, uint8_t dige
     PkgResult result = PKG_OK;
     DuetPkgSha256Ctx sha;
     DuetPkgSha256Init(&sha);
+    uint64_t done = 0u;
+    unsigned long reported_at = duet_perf_counter();
     for (;;)
     {
         const long n = duet_handle_read(in_h, buf, DUETPKG_IO_BUF_BYTES);
@@ -164,6 +195,13 @@ static PkgResult HashAndCopy(const char* path, unsigned long out_h, uint8_t dige
             result = PKG_WRITE_ERROR;
             break;
         }
+        done += (uint64_t)n;
+        const unsigned long now = duet_perf_counter();
+        if (now - reported_at >= DUETPKG_PROGRESS_TICKS)
+        {
+            PrintProgress(done, out_path);
+            reported_at = now;
+        }
     }
     (void)duet_vm_free(buf, (unsigned long)DUETPKG_IO_BUF_BYTES);
     (void)duet_handle_close(in_h);
@@ -177,7 +215,7 @@ static PkgResult VerifyFile(const char* path, const char* pin_hex, uint8_t diges
     uint8_t pin[DUETPKG_SHA256_BYTES];
     if (!DuetPkgParseSha256Hex(pin_hex, pin))
         return PKG_BAD_PIN;
-    const PkgResult rc = HashAndCopy(path, 0UL, digest);
+    const PkgResult rc = HashAndCopy(path, 0UL, NULL, digest);
     if (rc != PKG_OK)
         return rc;
     return DuetPkgDigestEqual(digest, pin) ? PKG_OK : PKG_MISMATCH;
@@ -196,13 +234,13 @@ static PkgResult InstallFile(const char* src, const char* pin_hex, const char* d
     if (BuildTempPath(dest, tmp) != 0)
         return PKG_CREATE_ERROR;
 
-    /* PIDs restart after a reboot: a leftover under our own name is dead. */
+    /* Task ids restart after a reboot: a leftover under our own name is dead. */
     (void)duet_file_unlink(tmp);
     const unsigned long out_h = duet_file_create(tmp);
     if (out_h == 0UL)
         return PKG_CREATE_ERROR;
 
-    PkgResult rc = HashAndCopy(src, out_h, digest);
+    PkgResult rc = HashAndCopy(src, out_h, tmp, digest);
     if (duet_handle_close(out_h) != 0 && rc == PKG_OK)
         rc = PKG_WRITE_ERROR;
     if (rc == PKG_OK && !DuetPkgDigestEqual(digest, pin))
