@@ -509,6 +509,34 @@ void TestAReplacedDiskIsNotReached()
     EXPECT_EQ(li::DoFsetxattr(3, U("user.b"), U("x"), 1, 0), kIo);
 }
 
+// A name the program may not use is judged after the file is found, so that
+// errno still tells "no such file or descriptor" from "no such attribute".
+void TestAMissingFileIsReportedBeforeTheName()
+{
+    Reset();
+    char buf[8] = {};
+    for (const char* name : {"security.capability", "trusted.x", "system.posix_acl_access", "user.", "bogus"})
+    {
+        EXPECT_EQ(li::DoFgetxattr(4, U(name), U(buf), sizeof(buf)), -9);
+        EXPECT_EQ(li::DoFsetxattr(4, U(name), U("x"), 1, 0), -9);
+        EXPECT_EQ(li::DoFremovexattr(4, U(name)), -9);
+        EXPECT_EQ(li::DoGetxattr(U("/duet/none"), U(name), U(buf), sizeof(buf)), -2);
+        EXPECT_EQ(Set("/duet/none", name, "x"), -2);
+        EXPECT_EQ(li::DoRemovexattr(U("/duet/none"), U(name)), -2);
+    }
+    // A name that cannot be copied in is still refused before the lookup.
+    EXPECT_EQ(li::DoFgetxattr(4, U(""), U(buf), sizeof(buf)), -34);
+    EXPECT_EQ(li::DoFgetxattr(4, 0, U(buf), sizeof(buf)), -14);
+    // And the verdicts themselves stand for a file that exists.
+    Add(5, "/f");
+    EXPECT_TRUE(Get("/duet/f", "security.capability") == "errno 61");
+    EXPECT_TRUE(Get("/duet/f", "system.posix_acl_access") == "errno 95");
+    EXPECT_TRUE(Get("/duet/f", "user.") == "errno 22");
+    EXPECT_EQ(Set("/duet/f", "user.", "x"), -22);
+    EXPECT_EQ(li::DoRemovexattr(U("/duet/f"), U("trusted.x")), -1);
+    EXPECT_EQ(li::DoRemovexattr(U("/duet/f"), U("bogus")), -95);
+}
+
 void TestFlagsSizesAndErrors()
 {
     Reset();
@@ -571,6 +599,7 @@ int main()
     TestOneFileManySpellings();
     TestANewFileStartsClean();
     TestAReplacedDiskIsNotReached();
+    TestAMissingFileIsReportedBeforeTheName();
     TestMissingFilesTakeNoSpace();
     TestFlagsSizesAndErrors();
     return duetos_host_test::finish_main("linux_xattr_identity");
