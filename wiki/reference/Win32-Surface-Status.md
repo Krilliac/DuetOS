@@ -1634,7 +1634,7 @@ continuation-index `TargetIp`, and `isCatch` `dispFrame`) via
 `fh4_decode.h` bounded against `pe_unwind_bounds.h`, with
 `[cxxeh-dbg]` logging gated off unless `DUETOS_CXXEH_DBG` is defined
 (verified by `tests/host/test_vcruntime_fh4.cpp`). Copy-ctor catch
-objects and ESTypeList remain explicit gaps.
+objects (FH3/FH4) and FH3 ESTypeList are implemented.
 
 **Rethrow (`throw;`) does not work** — the process dies on the
 unhandled path. The compiler emits it as

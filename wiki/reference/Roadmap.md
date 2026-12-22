@@ -879,8 +879,9 @@ not done.
   auto-base, and exponent number extraction. Pinned by the `msvcp_pe` test PE in
   the pe-winapi smoke and host tests `b1m_msvcp140_istream` /
   `msvcp140_system_error_w4`. Still shims (each carries a `// STUB:` / `// GAP:`
-  marker): `std::locale` and facet data, `fstream`, `wcin`, and `ostream`
-  basefield/precision formatting.
+  marker): `std::locale` and facet data, `wcin`, and `ostream` precision.
+  `fstream` and `ostream` basefield (`std::hex` / `std::oct` output prints
+  decimal) are missing and carry no marker yet.
 - **Scope:** real `std::locale` / `facet` / `codecvt` / `ctype` classic-locale
   data; `basic_ios` / `fstream` over `kernel32` file APIs; `std::string`
   out-of-line members MSVC code imports; `<filesystem>` and `<regex>` error
@@ -959,8 +960,7 @@ not done.
 - **Today:** the Vulkan ICD is **CPU-side**: `vkCmdDispatch` runs the SPIR-V
   interpreter on the CPU (`kernel/subsystems/graphics/graphics_vk.cpp`,
   `ShaderDispatchCompute`) and the ICD "does not route through the Intel ring"
-  (the older line 96 of [Vulkan ICD](../subsystems/Vulkan-ICD.md) is stale on
-  this; see [Graphics Drivers](../drivers/Graphics-Drivers.md) "Known limits").
+  (see [Graphics Drivers](../drivers/Graphics-Drivers.md) "Known limits").
   Intel iGPU submission (forcewake, GGTT, batch/BLT encoders and a
   compositor-fill BLT hook) is in tree but unverified on silicon (the *Intel
   iGPU command submission* entry above; backlog:
@@ -1065,8 +1065,8 @@ across all parser targets under `tests/fuzz/` — see
   `tools/test/fuzz-rust-wifi80211.sh`, `rust-host-tests` job).
 - **Residual (2026-12-19, fleet B1): split smoke verdict writes, ratchet to 0.**
   `build.yml`'s `ci-guards` job runs
-  `tools/test/check-smoke-line-atomicity.py --gate --max-verdict 539`: 539
-  PASS/FAIL verdict lines in 143 `userland/apps` are written in pieces (most as
+  `tools/test/check-smoke-line-atomicity.py --gate --max-verdict 539`: 536
+  PASS/FAIL verdict lines in 142 `userland/apps` are written in pieces (most as
   `SmokeOut("... = ")` then `SmokeExpect(...)` from `smoke_common.h`), so another
   CPU's klog can land between the writes and split the line a smoke grep
   looks for. Convert apps to
@@ -1121,9 +1121,8 @@ and fibers have all landed — see [PE Loader](../subsystems/PE-Loader.md),
 [PE Resources](../subsystems/PE-Resources.md), and
 [Win32 Surface Status](Win32-Surface-Status.md).)
 
-- **C++ EH & PE TLS residuals:** non-trivial copy-constructor catch objects
-  and `ESTypeList` in `__CxxFrameHandler3/4`; `DLL_THREAD_DETACH` /
-  `DLL_PROCESS_DETACH` PE TLS callbacks. (unverified 2026-12-19: needs a run/hardware; backlog: `win32-subsystem:tls-backfill-race`)
+- **PE TLS residuals:** `DLL_THREAD_DETACH` callbacks for every module, and
+  `DLL_PROCESS_DETACH` callbacks of the main image at process exit.
 - **.NET spike (DEFERRED by owner, 2026-07-29):** see
   [.NET / CLR hosting](#net--clr-hosting--deferred-owner-acknowledged-2026-07-29).
   Do NOT write a CLR; determine whether CoreCLR can be hosted as a guest PE.
@@ -1133,14 +1132,14 @@ and fibers have all landed — see [PE Loader](../subsystems/PE-Loader.md),
 ### Tier 2 — graphics and media
 
 - **GDI completeness (residuals):**
-  - Window-DC ROP2 supports all 16 `R2_*` codes on `PatBlt`/`Ellipse`; other
-    display-list window-DC primitives still carry colour without a general
-    ROP2 channel.
+  - The kernel fill/stroke ops accept all 16 `R2_*` codes and PE32 `gdi32`
+    uses them; the x64 `gdi32` still applies a destination-independent colour
+    transform for primitives other than `PatBlt`/`Ellipse`.
   - Clip enforcement for outlines, lines and text is whole-shape / whole-run
     bounding-box reject rather than per-pixel (`FillRect` clips per-piece).
-  - Fixed pools (`GDI_PATH_SLOTS`, `GDI_PATH_MAX_PTS`, `GDI_RGN_SLOTS`,
-    `GDI_RGN_MAX_RECTS`) fail on exhaustion and collapse over-cap `CombineRgn`
-    to the bounding box.
+  - A path holds at most 512 points and 32 subpaths (`GDI_PATH_MAX_PTS` /
+    `GDI_PATH_MAX_SUBPATHS`); a call that would exceed either fails and leaves
+    the path intact.
 - **D3D9:** large back catalogue; simpler than 11/12.
 - **D3D11 completeness** and **D3D12** beyond the current thunk layer.
 - **DirectWrite / Direct2D (residual):** outline TrueType glyph rasterization
@@ -1160,18 +1159,10 @@ and fibers have all landed — see [PE Loader](../subsystems/PE-Loader.md),
   slots. What remains: buffered `GetDeviceData` (`DIPROP_BUFFERSIZE` event
   queue), signalling the `SetEventNotification` handle, the action-map family
   (`BuildActionMap`/`SetActionMap`/`EnumDevicesBySemantics`/`ConfigureDevices`),
-  `.ffe` effect files and device images (all honest `DIERR_UNSUPPORTED` stubs).
-- **Content-diff frame elision smoke is stale.** `tools/test/gfx-frames-clean-smoke.sh`
-  (idle virtio-gpu desktop under OVMF; `frames_composed` and `frames_clean`
-  must both climb) fails on main: the COM1 shell answers its `gfx` with
-  `DENIED: GFX REQUIRES ADMIN` (the smoke never logs in as admin; seen on a
-  local KVM debug boot). Past that, the desktop wallpaper animates by default
-  (History 6.20), so an idle recompose repaints a dirty rect and is likely
-  counted as partial, not clean (not yet measured). Fix: a read-only counter
-  path the smoke can read without admin (or an admin login in the smoke),
-  boot the smoke with `motion=off`, then a CI job. Until then the
-  smoke is the one `PENDING_FIX` entry in `tools/test/test-tool-test-wiring.py`;
-  the change that wires it deletes that entry. PROOF: the smoke passes in CI.
+  `.ffe` effect files and device images. The action-map family, `.ffe` files
+  and device images return `DIERR_UNSUPPORTED`. `GetDeviceData` returns `DI_OK`
+  with zero events, and `SetEventNotification` returns `DI_POLLEDDEVICE` but
+  never signals the handle, so an app that waits on it without a timeout hangs.
 
 ### Tier 3 — hardware needed to be a daily driver
 
@@ -1325,8 +1316,7 @@ profiler have landed — see [Live Updates](../tooling/Live-Updates.md) and
 - An item is done when its **PROOF** artefact runs, not when it compiles.
 - Anything returning a constant carries `// STUB:`; real-but-limited carries
   `// GAP: <what> - <when>`. A present-but-lying export is worse than a
-  missing one — `LoadStringW` is deliberately unexported for exactly this
-  reason.
+  missing one.
 - Prefer extending an existing subsystem over adding one.
 - Re-run `tools/test/pe-compat-survey.py` after Tier 1 items: it measures
   which real binaries each change actually unblocked, turning "what next"
@@ -1426,7 +1416,7 @@ profiler have landed — see [Live Updates](../tooling/Live-Updates.md) and
 
 ### FAT32 trust boundary follow-ups (LG-fat32-trust-boundary)
 
-- S14 boot-time seed: `Fat32OwnedRegistrySetEnforced`, `SetGenerationSource` and `Add` (`kernel/fs/fat32_reserved.cpp`) have no caller outside that file, so a disk that copies a DuetOS volume id and label still mounts as owned and writable. Seed the registry from the volumes DuetOS formatted or installed, turn enforcement on at boot, and add the forged-image-mounts-read-only test. Triage-B S14 stays OPEN until then.
+- S14: the owned registry is seeded and enforced at the first FAT32 probe. Remaining: the seed adopts any non-RAM, non-USB disk present at that probe whose volume id and label look like DuetOS, not only volumes DuetOS formatted or installed; it needs an unforgeable binding (for example a sealed install record).
 - S10 for the other readers: `Fat32ReadAt` and `Fat32ReadFileStream` (`kernel/fs/fat32_read.cpp`) still read a stale snapshot's first cluster and size with no slot identity recheck; both feed process loading (`kernel/proc/spawn.cpp`). Apply the same Fat32TrackResolve/Fat32RecordLoad recheck `Fat32ReadFile` does.
 
 ### Vulkan dynamic state and descriptor copies follow-ups (LG-vulkan-d2d)
@@ -1443,7 +1433,7 @@ profiler have landed — see [Live Updates](../tooling/Live-Updates.md) and
 
 ### Native service daemons (`displayd`, `execd`, `serviced`) — missing kernel surfaces
 
-`SYS_SERVICE_ENDPOINT_OP` (243) is live, but all three userland system daemons remain intentionally DORMANT (`DUET_SERVICE_READINESS_REASON_DORMANT_INGRESS_UNAVAILABLE`, DP-23) until their domain-specific kernel surfaces land (`// STUB:` in `userland/native-apps/{displayd,execd,serviced}/*.c`):
+`SYS_SERVICE_ENDPOINT_OP` (227) is live, but all three userland system daemons remain intentionally DORMANT (`DUET_SERVICE_READINESS_REASON_DORMANT_INGRESS_UNAVAILABLE`, DP-23) until their domain-specific kernel surfaces land (`// STUB:` in `userland/native-apps/{displayd,execd,serviced}/*.c`):
 
 - **`displayd`:** revocable `DisplayMaster` hardware/compositor lease and transferable surface/input KObject kinds.
 - **`execd`:** sealed `SourceImage` and `LoadPlan` KObject kinds in `duet_kobject_type` plus replay-ledger commit wiring (`kernel/loader/execd_protocol.h` forbids inlining 18 KiB `LoadPlan` payloads over the 4 KiB endpoint frame cap).

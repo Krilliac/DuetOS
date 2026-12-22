@@ -409,13 +409,14 @@ false` because it dies by design).
 - **No SEH unwinding by the loader**. SEH tables are mapped (so the
   `__C_specific_handler` finds them) but DuetOS does not unwind on
   exception — exceptions inside a PE produce a process kill.
-- **Main-image TLS callbacks on DETACH**: `DLL_PROCESS_ATTACH` and
+- **TLS callbacks on DETACH**: `DLL_PROCESS_ATTACH` and
   `DLL_THREAD_ATTACH` are both delivered for the executable's TLS callback
   array (see
-  [TLS](#tls-static-data-and-callbacks) below), but neither
-  `DLL_THREAD_DETACH` nor `DLL_PROCESS_DETACH` is — thread and
-  process teardown do not walk the callback array. A CRT that frees
-  per-thread state in its detach callback leaks it.
+  [TLS](#tls-static-data-and-callbacks) below). No module's TLS callbacks
+  run for `DLL_THREAD_DETACH` (thread exit calls only `DllMain`), and the
+  executable's callbacks do not run for `DLL_PROCESS_DETACH`. DLL callbacks
+  do run `DLL_PROCESS_DETACH` on `FreeLibrary` and load rollback. A CRT that
+  frees per-thread state in its detach callback leaks it.
 - **VC6-form delay-load descriptors** (`dlattrRva` clear, fields are
   absolute VAs rather than RVAs) are skipped rather than bound. No
   linker since VC7 emits that form.
