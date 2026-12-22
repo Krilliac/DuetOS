@@ -20017,14 +20017,19 @@ Rejected:
 
 "Allow always" answers the question on the screen, so the exception for a
 streamed image is stored only after `GateBoundPeImports` passed, and the last
-answer is the one that counts. An exception from an earlier start therefore
-covers the bound names as well, and such a start reads no tables.
+answer is the one that counts. An exception covers whatever the file binds, at
+any load address, and a start with one reads no tables. The bound names can
+depend on the load address, so a crafted file can show harmless names on the
+start where the admin answers "always" and bind others later. The same file
+could look those names up with `GetProcAddress`, which the guard does not see
+either.
 
 Rejected:
 - Storing the exception at once and ignoring it for the second question only:
   when the admin refuses that one, the next start would pass without a word.
 - Asking about the bound names in spite of an exception from an earlier start:
-  the admin has already answered with those names on the screen.
+  "always" would then not mean always. It would take storing the judged names
+  with the exception.
 
 ## 2026-12-21 - The canary wall lists only names no ordinary program writes
 
@@ -20046,7 +20051,8 @@ Rejected:
 An elevation request is withdrawn when its program is killed or after two
 minutes. The prompt closes with it, except when it opened or a key was typed in
 the last ten seconds: then it stays until Enter, Esc or ten quiet seconds, and
-uses nothing. Only an internal wake closes it, never a key press.
+uses nothing. After the quiet time an internal wake or a key from a remote
+client closes it, never a local key press.
 
 Rejected:
 - Closing at once in every case: a program could end its own request while the

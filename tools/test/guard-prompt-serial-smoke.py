@@ -91,6 +91,11 @@ class Console:
         text = re.sub(rb"\[t=[0-9.]+ms\][^\n]*\n", b"", self.text[start:])
         return re.sub(rb"\[(?!guard\])[a-z0-9-]{2,}\] [^\n]*\n", b"", text)
 
+    def reached_shell(self, start: int) -> bool:
+        """The shell ran something it does not know since `start`. Asks the raw log as well: `since` drops a log
+        fragment up to the end of its line, and with it a shell message another CPU wrote it in front of."""
+        return any(b"COMMAND NOT FOUND" in text for text in (self.text[start:], self.since(start)))
+
     def wait(self, pattern: bytes, seconds: float, start: int | None = None) -> bool:
         """Wait for `pattern` in the shell's output since `start`, or without `start` anywhere in the raw log."""
         end = time.monotonic() + seconds
@@ -111,7 +116,7 @@ def prompt_round(con: Console, typed_ahead: bytes, answer: bytes, want: bytes) -
     start = con.send(b"peexec /fat/EVIL.EXE\r" + typed_ahead)
     if not con.wait(rb"default-deny\. > |COMMAND NOT FOUND", 60, start):
         return "no guard prompt appeared"
-    if b"COMMAND NOT FOUND" in con.since(start):
+    if con.reached_shell(start):
         return "a key typed at the previous prompt reached the shell"
     con.pump(2.5)  # an allow needs a quiet second first
     con.send(answer)
@@ -122,7 +127,7 @@ def prompt_round(con: Console, typed_ahead: bytes, answer: bytes, want: bytes) -
     if want not in con.since(start):
         return f"{answer.decode()}, Enter did not give '{want.decode()}'"
     con.pump(3)
-    if b"COMMAND NOT FOUND" in con.since(start):
+    if con.reached_shell(start):
         return "the answer was run as a shell command"
     return ""
 

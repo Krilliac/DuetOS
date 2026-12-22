@@ -20,7 +20,9 @@ inline constexpr u32 kPeMaxImportDescriptors = 128;
 inline constexpr u32 kPeMaxImportsPerDll = 16384;
 
 /// From all DLLs. Descriptors can share one name table, so the two limits
-/// above alone would let a small file ask for two million lookups.
+/// above alone would let a small file ask for two million lookups. The binder
+/// counts the import table and the delay-import table apart; the guard's walk
+/// counts both together, so a program between the two gets a prompt.
 inline constexpr u32 kPeMaxImportsTotal = 64 * 1024;
 
 } // namespace duetos::loader

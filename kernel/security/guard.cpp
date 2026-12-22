@@ -2187,6 +2187,8 @@ bool GateStreamedPe(ImageDescriptor& desc, u64 file_len, PeImportReadFn read_at,
 
 bool GateBoundPeImports(const ImageDescriptor& desc, u32 bound_apis, StreamedPeJudgement& j)
 {
+    // GAP: an exception covers whatever the file binds, also names that depend on the load address and were not on the
+    // screen when it was given - revisit if the judged api_mask is stored with the exception.
     if (j.unseen)
         return true;
     if ((bound_apis & ~j.imports.api_mask) != 0)

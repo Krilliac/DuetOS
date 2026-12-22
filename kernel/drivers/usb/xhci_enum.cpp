@@ -1818,7 +1818,7 @@ void XhciEnumerationFinished(u32 ctrlr_idx, u8 port_num)
         __atomic_store_n(&dev.enumerated, true, __ATOMIC_RELEASE);
         bindable = bindable || dev.class_driver != static_cast<u8>(UsbClassDriver::None);
         for (const HidEndpoint& ep : dev.hid_eps)
-            keyboard = keyboard || (ep.ready && !ep.is_mouse && !ep.is_gamepad);
+            keyboard = keyboard || (__atomic_load_n(&ep.ready, __ATOMIC_ACQUIRE) && !ep.is_mouse && !ep.is_gamepad);
     }
     if (bindable)
         UsbClassBindArrived();

@@ -247,7 +247,10 @@ A request always ends, so no program can hold the only slot:
   injected by a remote client, which the prompt ignores; a local key press
   never closes it. The prompt's opening counts as a key: a prompt that has just
   appeared stays for ten seconds as well, or the program could end its request
-  just before the first key and get the whole password.
+  just before the first key and get the whole password. What remains: after ten
+  seconds without a key the prompt closes at once when the request ends, and
+  keys typed from that instant on go to the focused window. The program cannot
+  see when the user starts to type.
 
 ### The login gate owns the keyboard
 
