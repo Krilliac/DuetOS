@@ -10,6 +10,7 @@
 // SKIP (77) if python3 / tar are not on PATH.
 
 #include "build/builder.hpp"
+#include "cli/cli.hpp"
 #include "crypto/verifier.hpp"
 #include "install/installer.hpp"
 #include "repo/repo_manager.hpp"
@@ -146,6 +147,30 @@ void TestParseRecipeRejectsUnknownKey()
     EXPECT_TRUE(r.error().message.find("source_sha265") != std::string::npos, "the error names the key");
 }
 
+// A key in the wrong table is as easy to miss as a misspelled one.
+void TestParseRecipeRejectsMisplacedKey()
+{
+    const std::string body = R"(
+        name = "x"
+        version = "1"
+        [build]
+        system = "make"
+        source_sha256 = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    )";
+    EXPECT_FALSE(duet::build::ParseRecipeFromString(body, "<inline>").has_value(), "misplaced source_sha256 must fail");
+}
+
+// Only the flag of its own opens the opt-out.
+void TestOptOutFlag()
+{
+    const std::vector<std::string_view> plain{"build", "r.toml", "--insecure", "--force"};
+    auto off = duet::cli::ParseArgs(plain);
+    EXPECT_TRUE(off.has_value() && !off->flag_allow_unverified_source, "other flags leave the check on");
+    const std::vector<std::string_view> opted{"build", "r.toml", "--allow-unverified-source"};
+    auto on = duet::cli::ParseArgs(opted);
+    EXPECT_TRUE(on.has_value() && on->flag_allow_unverified_source, "--allow-unverified-source is parsed");
+}
+
 // ---------- end-to-end script-build test ----------
 
 struct HttpServerProc
@@ -270,6 +295,34 @@ void TestBuildScriptEndToEnd(HttpServerProc& srv, const std::filesystem::path& s
     EXPECT_FALSE(refused.has_value(), "a recipe without source_sha256 must be refused");
     EXPECT_TRUE(refused.error().message.find("source_sha256") != std::string::npos, "the error names the field");
     EXPECT_FALSE(std::filesystem::exists(installed), "nothing installed from an unpinned source");
+    // Turning off TLS checks does not turn off the hash.
+    EXPECT_FALSE(builder.Build(unpinned, {.allow_insecure = true}).has_value(), "--insecure must not waive the hash");
+
+    // The opt-out does not turn off a hash that is there.
+    duet::build::Recipe wrong_pin = recipe;
+    wrong_pin.source_sha256 = std::string(64, '0');
+    auto mismatch = builder.Build(wrong_pin, {.allow_unverified_source = true});
+    EXPECT_TRUE(!mismatch.has_value() && mismatch.error().code == duet::ErrorCode::HashMismatch,
+                "a wrong source_sha256 must fail with the opt-out too");
+    EXPECT_FALSE(std::filesystem::exists(installed), "nothing installed from a mismatching source");
+
+    // With the opt-out an unpinned recipe builds, and says so on stderr.
+    const auto log = serve_dir / "stderr.log";
+    std::fflush(stderr);
+    const int saved = ::dup(2);
+    const int fd = ::open(log.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0600);
+    ::dup2(fd, 2);
+    ::close(fd);
+    auto unverified = builder.Build(unpinned, {.allow_unverified_source = true});
+    std::fflush(stderr);
+    ::dup2(saved, 2);
+    ::close(saved);
+    EXPECT_TRUE(unverified.has_value(), "the opt-out builds an unpinned recipe");
+    EXPECT_TRUE(std::filesystem::exists(installed), "the opt-out installs it");
+    std::ifstream in{log};
+    const std::string printed{std::istreambuf_iterator<char>{in}, {}};
+    EXPECT_TRUE(printed.find("warning: recipe 'scripted' has no source_sha256") != std::string::npos,
+                "the opt-out prints a warning");
 
     auto rc = builder.Build(recipe);
     EXPECT_TRUE(rc.has_value(), "script build + install round-trip");
@@ -291,6 +344,8 @@ int main()
     TestParseRecipeUnknownSystem();
     TestParseRecipeMissingBuild();
     TestParseRecipeRejectsUnknownKey();
+    TestParseRecipeRejectsMisplacedKey();
+    TestOptOutFlag();
 
     if (std::system("command -v python3 > /dev/null 2>&1") != 0 || std::system("command -v tar > /dev/null 2>&1") != 0)
     {

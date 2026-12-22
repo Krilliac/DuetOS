@@ -75,11 +75,17 @@ symlink + register pipeline as the remote install — minus the
 signature step (the operator passing a path is the trust gate;
 a loud stderr warning surfaces the choice). The recipe
 `Builder` in `src/build/builder.{hpp,cpp}` parses
-`recipe.toml`, downloads + verifies the source tarball, runs
+`recipe.toml`, downloads the source tarball and checks it
+against the recipe's `source_sha256`, runs
 the build system (`cmake | make | script`) into a staging
 prefix, packages staging into a `.tar.gz`, and hands the
 result to `InstallLocal`. The CLI's `install-local` and
-`build` subcommands wire both.
+`build` subcommands wire both. A recipe without `source_sha256`
+is refused before anything is downloaded;
+`--allow-unverified-source` builds it anyway and prints a
+warning. `--insecure` (no TLS checks) does not waive the hash.
+An unknown key in a recipe is an error that names the key, so
+a misspelled `source_sha256` is not read as "no hash".
 
 Phase 7 added the search surface + the maintainer-side
 packaging tool + the validating CI workflow. The

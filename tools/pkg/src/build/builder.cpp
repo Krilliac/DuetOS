@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <initializer_list>
 #include <random>
 #include <sstream>
 #include <sys/stat.h>
@@ -69,6 +70,23 @@ namespace
         out.emplace_back(s->get());
     }
     return out;
+}
+
+// A misspelled key would otherwise be ignored: `source_sha265 = "..."` would
+// read as a recipe that pins nothing.
+[[nodiscard]] Expected<void> RefuseUnknownKeys(const toml::table& t, std::initializer_list<std::string_view> known,
+                                               std::string_view label)
+{
+    for (const auto& [key, value] : t)
+    {
+        bool is_known = false;
+        for (const auto k : known)
+            is_known = is_known || key.str() == k;
+        if (!is_known)
+            return std::unexpected(MakeError(ErrorCode::ManifestParseFailed,
+                                             std::string{label} + ": unknown key '" + std::string{key.str()} + "'"));
+    }
+    return {};
 }
 
 [[nodiscard]] BuildSystem ParseBuildSystem(std::string_view s) noexcept
@@ -231,6 +249,8 @@ Expected<Recipe> ParseRecipeFromString(std::string_view toml, std::string_view l
         return std::unexpected(MakeError(ErrorCode::ManifestParseFailed, std::string{label} + ": TOML parse failed",
                                          std::string{result.error().description()}));
     const toml::table& root = result.table();
+    if (auto ok = RefuseUnknownKeys(root, {"name", "version", "source", "source_sha256", "build", "deps"}, label); !ok)
+        return std::unexpected(ok.error());
 
     Recipe r;
     auto name = RequireString(root, "name", label);
@@ -255,6 +275,8 @@ Expected<Recipe> ParseRecipeFromString(std::string_view toml, std::string_view l
 
     if (const auto* build_node = root.get_as<toml::table>("build"))
     {
+        if (auto ok = RefuseUnknownKeys(*build_node, {"system", "configure"}, label); !ok)
+            return std::unexpected(ok.error());
         auto sys = RequireString(*build_node, "system", label);
         if (!sys)
             return std::unexpected(sys.error());
@@ -277,6 +299,8 @@ Expected<Recipe> ParseRecipeFromString(std::string_view toml, std::string_view l
 
     if (const auto* deps_node = root.get_as<toml::table>("deps"))
     {
+        if (auto ok = RefuseUnknownKeys(*deps_node, {"build", "runtime"}, label); !ok)
+            return std::unexpected(ok.error());
         auto bdeps = OptionalStringArray(*deps_node, "build", label);
         if (!bdeps)
             return std::unexpected(bdeps.error());
@@ -320,7 +344,7 @@ Expected<Recipe> ParseRecipeFromFile(const std::filesystem::path& path)
     return ParseRecipeFromString(buf.str(), path.string());
 }
 
-Expected<std::string> Builder::Build(const Recipe& recipe, bool allow_insecure)
+Expected<std::string> Builder::Build(const Recipe& recipe, const BuildOptions& options)
 {
     if (!duet::util::IsValidPackageName(recipe.name))
         return std::unexpected(MakeError(ErrorCode::InvalidArgument, "invalid recipe package name"));
@@ -355,11 +379,26 @@ Expected<std::string> Builder::Build(const Recipe& recipe, bool allow_insecure)
         return std::unexpected(MakeError(ErrorCode::InstallFailed, "make not on PATH"));
     }
 
+    // Checked here and not in the parser: only the caller knows whether the
+    // user passed the opt-out.
+    if (recipe.source_sha256.empty())
+    {
+        if (!options.allow_unverified_source)
+        {
+            return std::unexpected(MakeError(ErrorCode::ManifestMissingField,
+                                             "recipe '" + recipe.name + "' has no source_sha256: refusing to build",
+                                             "add source_sha256 = \"<64 hex>\" to the recipe, or pass "
+                                             "--allow-unverified-source"));
+        }
+        std::fprintf(stderr, "warning: recipe '%s' has no source_sha256 - building a source nobody checked: %s\n",
+                     recipe.name.c_str(), recipe.source_url.c_str());
+    }
+
     // 1. Download source.
     auto scratch = MakeTempScratch();
     const auto src_archive = scratch / "source.tar.gz";
     duet::net::FetchOptions opts;
-    opts.allow_insecure = allow_insecure;
+    opts.allow_insecure = options.allow_insecure;
     auto dl = duet::net::Download(recipe.source_url, src_archive, opts, {});
     if (!dl)
     {
