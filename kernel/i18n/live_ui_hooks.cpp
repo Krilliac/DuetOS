@@ -820,6 +820,11 @@ void UiNotifyWindowFocused(u32 window_id, i32 anchor_x, i32 anchor_y, u32 cursor
     }
 }
 
+void UiNoteActiveWindow(u32 window_id)
+{
+    (void)window_id;
+}
+
 void UiNotifyWindowClosed(u32 window_id)
 {
     if (window_id == accessibility::kInvalidWindowId)

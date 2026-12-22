@@ -100,6 +100,14 @@ void UiNotifyWindowTitleChanged(u32 window_id, const char* title);
 void UiNotifyWindowFocused(u32 window_id, i32 anchor_x = 0, i32 anchor_y = 0, u32 cursor_h = 16u, u32 session_id = 0u,
                            bool emit_audio_cue_now = true);
 
+/// Tell the narrator which window is active (0 = none). The compositor calls
+/// this once per composed frame, because a window becomes active on many paths
+/// (raise, close, minimise, workspace change). Only a change does any work: the
+/// window is announced, unless the focus is already on something inside it.
+/// Leaves the IME target alone. Takes only leaf spinlocks, so it is safe under
+/// `CompositorLock()`.
+void UiNoteActiveWindow(u32 window_id);
+
 /// Pure routing helper for `KbdReaderTask` deciding whether an IME key result
 /// should claim `app_consumed = true` (stopping fallthrough to usershell /
 /// kernel shell). Ensures non-consuming windows do not swallow ordinary

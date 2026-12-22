@@ -560,6 +560,46 @@ void TestNarratorSpeaks()
     i18n::UiResetLiveHooks(true, true);
 }
 
+// A native window becomes active by being raised, closed over or restored; the
+// compositor reports the result once per frame.
+void TestActiveWindowIsAnnounced()
+{
+    auto& a11y = accessibility::GlobalA11yCompositor();
+    i18n::UiResetLiveHooks(true, true);
+    ResetSpeech();
+    (void)a11y.RegisterWindow(81u, "Terminal");
+    (void)a11y.RegisterWindow(82u, "Files");
+    (void)i18n::UiDrainNarrationsToCue(false);
+
+    // Off: nothing is said, neither now nor when the narrator comes on.
+    i18n::UiNoteActiveWindow(82u);
+    i18n::UiSetNarratorOutputEnabled(true);
+    i18n::UiNoteActiveWindow(82u);
+    EXPECT_EQ(SpeechPending(), 0u);
+
+    // A change is announced once, however many frames follow.
+    i18n::UiNoteActiveWindow(81u);
+    EXPECT_EQ(SpeechPending(), 1u);
+    EXPECT_TRUE(PullAll() == Say("Terminal, window"));
+    i18n::UiNoteActiveWindow(81u);
+    EXPECT_EQ(SpeechPending(), 0u);
+
+    // The application has already announced something more exact.
+    EXPECT_TRUE(i18n::UiNotifyWidgetFocused(82u, 5u, accessibility::A11yRole::ListItem, "BOOT.LOG"));
+    (void)PullAll();
+    const u32 row = accessibility::GetFocusedNode();
+    i18n::UiNoteActiveWindow(82u);
+    EXPECT_EQ(SpeechPending(), 0u);
+    EXPECT_EQ(accessibility::GetFocusedNode(), row);
+
+    // Minimised to the desktop and brought back.
+    i18n::UiNoteActiveWindow(0u);
+    EXPECT_EQ(SpeechPending(), 0u);
+    i18n::UiNoteActiveWindow(82u);
+    EXPECT_TRUE(PullAll() == Say("Files, window"));
+    i18n::UiResetLiveHooks(true, true);
+}
+
 } // namespace
 
 int main()
@@ -576,5 +616,6 @@ int main()
     TestQueueKeepsAlerts();
     TestOutputSettings();
     TestNarratorSpeaks();
+    TestActiveWindowIsAnnounced();
     return duetos_host_test::finish_main("speech_synth");
 }
