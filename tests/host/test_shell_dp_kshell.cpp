@@ -32,12 +32,7 @@
 #include "proc/process.h"
 #include "proc/spawn.h"
 #include "sched/sched.h"
-// shell_internal.h forward-declares `enum Cap : u8` under DUETOS_HOST_TEST
-// (stale vs proc/process.h's `enum Cap : u32`); temporarily undef around it so
-// it reuses the already-included proc/process.h definition.
-#undef DUETOS_HOST_TEST
 #include "shell/shell_internal.h"
-#define DUETOS_HOST_TEST 1
 #include "util/symbols.h"
 
 #if __has_include("shell/shell_fs_gate.h")

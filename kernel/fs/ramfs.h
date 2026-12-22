@@ -364,9 +364,9 @@ u64 RamfsPtyProbeSize();
 // plus a PTY-attached shell). Started on demand: `svc start duet-term`.
 const u8* RamfsDuetTermBytes();
 u64 RamfsDuetTermSize();
-// `/bin/duet-pkg` — on-target package manager scaffold (slice A of
-// the self-sufficiency bundle). v0 ships a SHA-256 selftest + argv
-// parser; fetch / verify / install land in follow-on slices.
+// `/bin/duet-pkg` — on-target package tool: SHA-256 hash, pinned verify and
+// pinned install of local files. Also a node in /bin; `pkg install` in the
+// kernel shell starts it from these bytes.
 const u8* RamfsDuetPkgBytes();
 u64 RamfsDuetPkgSize();
 

@@ -436,7 +436,7 @@ void TestCliVerifyInstallAndBoundaries()
     // 11. `version`, `help`, `hash` subcommands stay working.
     g_vfs.stdout_log.clear();
     EXPECT_EQ(RunCli({"duet-pkg", "version"}), 0);
-    EXPECT_TRUE(g_vfs.stdout_log.find("0.2.0-pinned") != std::string::npos);
+    EXPECT_TRUE(g_vfs.stdout_log.find("0.3.0-pinned") != std::string::npos);
     g_vfs.stdout_log.clear();
     EXPECT_EQ(RunCli({"duet-pkg", "hash", "abc"}), 0);
     EXPECT_TRUE(g_vfs.stdout_log.find("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") !=

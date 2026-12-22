@@ -1337,7 +1337,7 @@ profiler have landed — see [Live Updates](../tooling/Live-Updates.md) and
   live network RDP transport (needs server-side TLS/CredSSP + certificate
   provisioning first; any listener ships off by default) and on-target
   `duet-pkg` remote HTTP/HTTPS fetch, Ed25519 detached signature verification,
-  and TOML manifest/dep resolution (on-target `duet-pkg` v0.2.0-pinned now ships
+  and TOML manifest/dep resolution (on-target `duet-pkg` v0.3.0-pinned now ships
   SHA-256-pinned `verify` and atomic local `install`; host `tools/pkg/`,
   authenticated RDP server, multi-user session switch, and AT-SPI/IME/locale
   stack landed).

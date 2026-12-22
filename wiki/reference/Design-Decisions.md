@@ -19223,3 +19223,13 @@ Rejected:
 - Checksumming and writing straight from the caller's buffer, which saves one copy: page-cache writeback passes the live page of a shared mapping, so a store between the two would commit a checksum that does not match the block.
 - Caching memory images: they have no generation, their reads are memory copies, and the self-tests edit them directly.
 - A pool of bounce buffers for file data: the metadata lock admits one DuetFS call at a time, so a second buffer would never be used.
+
+### Installing with duet-pkg is a kernel-shell verb; the ring-3 shell stays without file write (2026-12-21, g-pkg)
+
+- `/bin/duet-pkg` can be typed in the ring-3 shell, where it runs with that shell's least-privilege set. `pkg install SRC SHA256 DEST` in the kernel shell passes the gate of the other package changes (admin line and `kCapPkgInstall`) and starts the embedded tool with console, file read and file write as both live set and ceiling. `pkg verify-file` takes the same gate, because it reads any file by path, and gets no write.
+- The tool hashes the bytes while it writes the temp file and renames it only on a match, so there is no size limit and a source that changes during the copy cannot get unchecked bytes installed.
+
+Rejected:
+- Letting the ring-3 shell pass file write to this one program: it would have to recognise the program by a path or a name that the user controls.
+- Hashing first and copying in a second pass: the file can change between the two.
+- Running `/bin/duet-pkg` through the file system: the shell would trust whatever a mount puts there.

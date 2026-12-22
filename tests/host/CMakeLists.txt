@@ -11843,3 +11843,8 @@ host_kernel_function(duetfs_foreign_format shell/shell_storage.cpp "void CmdMkfs
 
 # g-pkg: a program the service manifest names under /bin can be started by name.
 add_test(NAME bin_manifest_nodes_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-bin-manifest-nodes-contract.py")
+
+# g-pkg: the authority and the cleanup of the package tool `pkg install` starts.
+add_host_test(shell_pkg_tool)
+target_compile_definitions(test_shell_pkg_tool PRIVATE DUETOS_HOST_TEST=1)
+target_sources(test_shell_pkg_tool PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/shell/shell_pkg_tool.cpp")

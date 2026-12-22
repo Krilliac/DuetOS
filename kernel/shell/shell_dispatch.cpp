@@ -1387,6 +1387,16 @@ void ExecuteMultiAbiPipeline(const char* line, u32 chain_index)
 
 } // namespace
 
+i32 ShellDrainAndWaitChild(u32 read_pipe, duetos::core::ScopedProcessRef& child, u64 pid)
+{
+    bool interrupted = false;
+    (void)DrainPipeToBufferOrConsole(read_pipe, nullptr, 0, nullptr, /*echo_console=*/true, &child, &pid, 1,
+                                     &interrupted);
+    ::duetos::ipc::PipeReleaseRead(read_pipe);
+    i32 exit_code = 1;
+    WaitForPipelineChildren(&child, &pid, 1, interrupted, &exit_code);
+    return exit_code;
+}
 
 // ============================================================
 // Cross-TU surface.

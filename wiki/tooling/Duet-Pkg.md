@@ -209,7 +209,7 @@ set. Exit codes: 0 on success, 2 for argument / shape errors,
 
 ## On-target binary (`/bin/duet-pkg`)
 
-A ring-3 native ELF named `duet-pkg` (v0.2.0-pinned) ships in the DuetOS
+A ring-3 native ELF named `duet-pkg` (v0.3.0-pinned) ships in the DuetOS
 ramfs at `/bin/duet-pkg` (built from
 `userland/native-apps/duet-pkg/duet-pkg.c` + header-only
 `duet_pkg_core.h` via `duetos_native_app()`). An embedded fixture at
@@ -218,14 +218,30 @@ ramfs at `/bin/duet-pkg` (built from
 SHA-256 pin lets the boot selftest verify real file I/O, tamper
 rejection, and atomic local installation on every boot.
 
+How to start it, and what it may do then:
+
+| Where | Command | Authority of the tool |
+|-------|---------|-----------------------|
+| Ring-3 shell (`svc start duet-term`) | `duet-pkg hash TEXT`, `duet-pkg version`, ... | The shell's least-privilege set and the sandbox root: no file write, no mounted volumes. `install` fails, and `verify` sees only the sandbox's own files. |
+| Kernel shell, admin | `pkg verify-file PATH SHA256` | Console and file read, trusted root. |
+| Kernel shell, admin | `pkg install SRC SHA256 DEST` | Console, file read and file write, trusted root. |
+
+The two kernel-shell verbs pass the same gate as `pkg remove` (an admin on the
+calling line and an unlocked session with `kCapPkgInstall`); anyone else gets
+`DENIED` and nothing is started. `kernel/shell/shell_pkg_tool.cpp` runs the copy
+embedded in the kernel image, never a file from a disk, copies its output to the
+console and returns its exit code; Ctrl+C stops it. `SRC` and `DEST` are full
+paths as programs see them (`/disk/0/...`, `/tmp/...`, `/bin/...`). A file
+installed this way is not a package: it does not appear in `pkg list`.
+
 Subcommands today:
 
 | Subcommand | Behaviour |
 |------------|-----------|
 | `selftest` | Runs FIPS 180-4 SHA-256 NIST KATs, streaming-update parity, 64-hex pin verify/tamper rejection, live `/bin/duet-pkg-fixture.toml` verification, and atomic local install to `/tmp/duet-pkg-selftest.toml`. Emits `[duet-pkg-selftest] PASS (sha256 vectors + streaming parity + pin verify + tamper reject + file verify + local install)` on success. Run automatically when spawned with no argv. |
 | `hash <string>` | Prints SHA-256 of an argv string. |
-| `verify <path> <sha256-hex>` | Reads a local file (up to 4 MiB, 3-way overflow probe) and verifies its SHA-256 in constant time against an exact 64-hex pin. |
-| `install <src> <sha256-hex> <dest>` | Verifies `<src>` against `<sha256-hex>` before touching `<dest>`, then writes `<dest>.<pid>.part` and atomically renames it over `<dest>` (unlinking the temp on error). A killed install leaves its temp behind; it does not block later installs. |
+| `verify <path> <sha256-hex>` | Streams a local file of any size through a 64 KiB buffer and compares its SHA-256 in constant time with an exact 64-hex pin. |
+| `install <src> <sha256-hex> <dest>` | Copies `<src>` to `<dest>.<pid>.part`, hashing the bytes it writes, and renames that over `<dest>` only when the digest matches. On a mismatch or any error the temp is unlinked and `<dest>` is untouched. A killed install leaves its temp behind; it does not block later installs. |
 | `version` / `--version` / `-V` | Prints version + tagline. |
 | `help` / `--help` / `-h` | Lists subcommands. |
 
