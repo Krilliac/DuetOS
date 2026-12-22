@@ -12383,3 +12383,26 @@ add_host_test(aml_namespace_ready)
 host_kernel_function(aml_namespace_ready acpi/aml.cpp "void AmlNamespaceBuild" anr_build)
 host_kernel_function(aml_namespace_ready acpi/aml.cpp "::duetos::core::Result<void> AmlNamespaceShutdown" anr_shutdown)
 host_kernel_function(aml_namespace_ready acpi/aml.cpp "bool AmlNamespaceReady" anr_ready)
+
+# s-dirfd-owner: a directory descriptor's KFile works on the process that
+# opened it (dirfd_owner_rig.h). The syscall tests include the whole
+# production file; gc-sections drops the parts of it they do not reach.
+function(add_dirfd_owner_test name)
+    add_host_test(${name})
+    target_sources(test_${name} PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/ipc/kfile.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/ipc/kobject.cpp")
+    target_compile_options(test_${name} PRIVATE -ffunction-sections -fdata-sections -Wno-conversion
+        -Wno-sign-conversion)
+    target_link_options(test_${name} PRIVATE "-Wl,--gc-sections")
+endfunction()
+if(NOT MSVC)
+    add_dirfd_owner_test(linux_scm_rights_dirfd)
+    add_dirfd_owner_test(linux_epoll_dirfd)
+    add_dirfd_owner_test(kfile_owner_lifetime)
+    add_dirfd_owner_test(dir_snapshot_exit_sweep)
+    host_kernel_function(dir_snapshot_exit_sweep fs/dir_snapshot.cpp "void DirSnapshotFreeEntries" des_free_entries)
+    host_kernel_function(dir_snapshot_exit_sweep fs/dir_snapshot.cpp "void* DirSnapshotDetachLocked" des_detach_locked)
+    host_kernel_function(dir_snapshot_exit_sweep fs/dir_snapshot.cpp "void DirSnapshotClose" des_close)
+    host_kernel_function(dir_snapshot_exit_sweep fs/dir_snapshot.cpp "void DirSnapshotCloseAll" des_close_all)
+endif()

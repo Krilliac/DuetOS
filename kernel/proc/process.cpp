@@ -21,6 +21,7 @@
 #include "drivers/video/cursor.h"
 #include "drivers/video/theme.h"
 #include "drivers/video/widget.h"
+#include "fs/dir_snapshot.h"
 #include "fs/file_route.h"
 #include "fs/io_uring.h"
 #include "fs/locks.h"
@@ -3013,15 +3014,8 @@ void TeardownProcessRuntimeResources(Process* p, bool observable_exit)
     // Free any directory-iteration snapshots the process leaked
     // by exiting without CloseHandle on its FindFirstFile pairs.
     // Idempotent — slots already freed by a dirfd KFile destroy
-    // (above) are skipped via the entries-null guard.
-    for (u64 i = 0; i < Process::kWin32DirCap; ++i)
-    {
-        if (p->win32_dirs[i].entries != nullptr)
-        {
-            mm::KFree(p->win32_dirs[i].entries);
-            p->win32_dirs[i].entries = nullptr;
-        }
-    }
+    // (above) are skipped.
+    fs::DirSnapshotCloseAll(p);
 
     if (observable_exit)
         TraceRelease("[proc] release: post-win32_dirs\n");
@@ -5922,22 +5916,14 @@ bool OfdRetainLocked(u16 ofd)
 
 constexpr u64 kLinuxFdKFileRights =
     ::duetos::ipc::kHandleRightDuplicate | ::duetos::ipc::kHandleRightTransfer | ::duetos::ipc::kHandleRightDestroy;
-// Owner-bound KFiles (e.g. DirSnapshot whose destroy callback touches raw
-// `Process* owner->win32_dirs[]`) MUST NEVER carry kHandleRightTransfer so
-// ServiceEndpointIngress / ObjectTransferExport cannot outlive `owner`.
+// Owner-bound KFiles (e.g. DirSnapshot whose destroy callback works on
+// `owner->win32_dirs[]`) MUST NEVER carry kHandleRightTransfer: no other
+// process can use them through ServiceEndpointIngress / ObjectTransferExport.
 constexpr u64 kLinuxFdOwnerBoundKFileRights = ::duetos::ipc::kHandleRightDuplicate | ::duetos::ipc::kHandleRightDestroy;
-
-bool LinuxFdKFileIsOwnerBound(const ::duetos::ipc::KObject* obj)
-{
-    if (obj == nullptr || obj->type != ::duetos::ipc::KObjectType::File)
-        return false;
-    const auto* kf = reinterpret_cast<const ::duetos::ipc::KFile*>(obj);
-    return kf->owner != nullptr || kf->kind == ::duetos::ipc::KFileKind::DirSnapshot;
-}
 
 u64 LinuxFdRightsForKFile(const ::duetos::ipc::KObject* obj)
 {
-    return LinuxFdKFileIsOwnerBound(obj) ? kLinuxFdOwnerBoundKFileRights : kLinuxFdKFileRights;
+    return ::duetos::ipc::KFileIsOwnerBound(obj) ? kLinuxFdOwnerBoundKFileRights : kLinuxFdKFileRights;
 }
 
 bool LinuxFdKFileAllowedInProcess(const ::duetos::ipc::KObject* obj, const Process* destination)
