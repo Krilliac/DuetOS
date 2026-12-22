@@ -6,15 +6,7 @@
 
 #include <cstdio>
 
-#if !defined(__linux__) || !defined(__clang__)
-
-int main()
-{
-    std::printf("SKIPPED: needs clang and ucontext\n");
-    return 77;
-}
-
-#else
+#if defined(__linux__) && defined(__clang__)
 
 #include "host_test_helper.h"
 
@@ -106,8 +98,11 @@ Product Multiply(u64 xHi, u64 xLo, u64 hHi, u64 hLo)
 
 } // namespace
 
+#endif
+
 int main()
 {
+#if defined(__linux__) && defined(__clang__)
     for (u32 i = 0; i < 16; ++i)
     {
         g_key[i] = static_cast<u8>(0x3D + i * 29);
@@ -140,6 +135,8 @@ int main()
     EXPECT_FALSE(OnStack(block.hh));
     EXPECT_FALSE(OnStack(block.v1));
     return ::duetos_host_test::finish_main("ghash_wipe");
-}
-
+#else
+    std::printf("SKIPPED: needs clang and ucontext\n");
+    return 77;
 #endif
+}

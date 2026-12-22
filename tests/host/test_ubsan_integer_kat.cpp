@@ -10,15 +10,7 @@
 
 #include <cstdio>
 
-#if !defined(__clang__) || !defined(DUETOS_UBSAN)
-
-int main()
-{
-    std::printf("SKIPPED: -fsanitize=integer needs clang on a Unix host\n");
-    return 77;
-}
-
-#else
+#if defined(__clang__) && defined(DUETOS_UBSAN)
 
 #include "crypto_host_shims.h"
 #include "host_test_helper.h"
@@ -350,8 +342,11 @@ void TestCheckRunNotFree()
 
 } // namespace
 
+#endif
+
 int main()
 {
+#if defined(__clang__) && defined(DUETOS_UBSAN)
     TestSanitizerIsLive();
     TestCryptoSelfTests();
     TestNewestRange();
@@ -362,6 +357,8 @@ int main()
     TestCheckRunNotFree();
     std::printf("%u checks\n", g_checks);
     return ::duetos_host_test::finish_main("ubsan_integer_kat");
-}
-
+#else
+    std::printf("SKIPPED: -fsanitize=integer needs clang on a Unix host\n");
+    return 77;
 #endif
+}
