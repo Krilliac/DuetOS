@@ -26,8 +26,6 @@ constexpr u32 kScratchBytes = 4096u; // the longest report descriptor accepted
 constexpr u64 kRegisterBytes = 0x1000u;
 constexpr u32 kShortWaitUs = 5u;
 constexpr u32 kTickUs = 1'000'000u / static_cast<u32>(time::kTickHz);
-constexpr u64 kActiveTicks = time::kTickHz; // keep polling every tick for 1 s after a report
-constexpr u64 kIdlePollTicks = 4u;          // then every 40 ms
 constexpr u32 kStartAttempts = 3u;
 
 // Intel LPSS private registers: RESETS at 0x204, bits 0-1 the I2C block and
@@ -238,29 +236,13 @@ bool OpenBus(const I2cHidAcpiDevice& dev, Bus* bus)
 // Poll until the device is lost or a suspend wants the bus.
 void RunTouchpad(I2cHidTouchpad& pad)
 {
-    u64 last_report = sched::SchedNowTicks();
-    while (!Flag(g_park_wanted))
-    {
-        const u64 now = sched::SchedNowTicks();
-        MousePacket packets[touchpad::TouchpadPointer::kMaxPackets] = {};
-        u32 count = 0;
-        const I2cHidPollResult r = pad.Poll(packets, &count);
-        if (r == I2cHidPollResult::Lost)
-        {
-            KLOG_WARN("drivers/i2c-hid", "touchpad stopped answering");
-            break;
-        }
-        for (u32 i = 0; i < count; ++i)
-            MouseInjectPacket(packets[i]);
-        if (r == I2cHidPollResult::Report)
-            last_report = now;
-        // A transfer that slept has used up this tick already; SleepUntil then
-        // only yields.
-        sched::SchedSleepUntil(now + (now - last_report < kActiveTicks ? 1u : kIdlePollTicks));
-    }
-    MousePacket release{};
-    if (pad.Stop(&release))
-        MouseInjectPacket(release);
+    I2cHidLoopOps ops{};
+    ops.stop_wanted = [](void*) { return Flag(g_park_wanted); };
+    ops.now_ticks = [](void*) { return sched::SchedNowTicks(); };
+    ops.sleep_until = [](void*, u64 tick) { sched::SchedSleepUntil(tick); };
+    ops.emit = [](void*, const MousePacket& p) { MouseInjectPacket(p); };
+    if (pad.Run(ops))
+        KLOG_WARN("drivers/i2c-hid", "touchpad stopped answering");
 }
 
 // Bring up the first ACPI device that turns out to be a touchpad (others are

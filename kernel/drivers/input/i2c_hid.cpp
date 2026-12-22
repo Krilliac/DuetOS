@@ -1,5 +1,7 @@
 #include "drivers/input/i2c_hid.h"
 
+#include "time/tick.h"
+
 namespace duetos::drivers::input
 {
 
@@ -15,6 +17,9 @@ constexpr u32 kResetStepMs = 20u;       // between looks
 constexpr u32 kResetLimitMs = 5000u;    // HID over I2C 1.0, 7.2.1: a reset takes at most 5 s
 constexpr u32 kLostAfterFailures = 50u; // about half a second of failed polls
 constexpr u32 kCommandCap = 3u;         // opcode word plus the extended report id
+
+constexpr u64 kActiveTicks = time::kTickHz; // keep polling every tick for 1 s after a report
+constexpr u64 kIdlePollTicks = 4u;          // then every 40 ms
 
 void PutU16(u8* p, u16 v)
 {
@@ -199,6 +204,32 @@ I2cHidPollResult I2cHidTouchpad::Poll(MousePacket (&out)[TouchpadPointer::kMaxPa
         partial = true;
     }
     return partial ? I2cHidPollResult::Report : I2cHidPollResult::Idle;
+}
+
+bool I2cHidTouchpad::Run(const I2cHidLoopOps& ops)
+{
+    bool lost = false;
+    u64 last_report = ops.now_ticks(ops.ctx);
+    while (!lost && !ops.stop_wanted(ops.ctx))
+    {
+        const u64 now = ops.now_ticks(ops.ctx);
+        MousePacket packets[TouchpadPointer::kMaxPackets] = {};
+        u32 count = 0u;
+        const I2cHidPollResult r = Poll(packets, &count);
+        for (u32 i = 0u; i < count; ++i)
+            ops.emit(ops.ctx, packets[i]);
+        if (r == I2cHidPollResult::Report)
+            last_report = now;
+        lost = r == I2cHidPollResult::Lost;
+        // A transfer that slept has used up this tick already; sleep_until then
+        // only yields.
+        if (!lost)
+            ops.sleep_until(ops.ctx, now + (now - last_report < kActiveTicks ? 1u : kIdlePollTicks));
+    }
+    MousePacket release{};
+    if (Stop(&release))
+        ops.emit(ops.ctx, release);
+    return lost;
 }
 
 bool I2cHidTouchpad::Stop(MousePacket* out)

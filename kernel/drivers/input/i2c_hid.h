@@ -62,6 +62,16 @@ enum class I2cHidPollResult : u8
     Lost,       // many reads in a row failed: start the device again
 };
 
+/// What the polling loop needs from the kernel. All callbacks are needed.
+struct I2cHidLoopOps
+{
+    void* ctx = nullptr;
+    bool (*stop_wanted)(void* ctx) = nullptr;
+    u64 (*now_ticks)(void* ctx) = nullptr;              // scheduler ticks (`time::kTickHz`)
+    void (*sleep_until)(void* ctx, u64 tick) = nullptr; // a tick in the past only yields
+    void (*emit)(void* ctx, const MousePacket& p) = nullptr;
+};
+
 class I2cHidTouchpad
 {
   public:
@@ -76,6 +86,10 @@ class I2cHidTouchpad
     /// Read one touch frame: one input report, or the several that a pad with
     /// few finger slots needs. `*count` packets are written to `out`.
     I2cHidPollResult Poll(MousePacket (&out)[touchpad::TouchpadPointer::kMaxPackets], u32* count);
+
+    /// Poll a started device and emit its packets until it is lost (true) or
+    /// `stop_wanted` (false). A held button is released on return.
+    bool Run(const I2cHidLoopOps& ops);
 
     /// The device is going away (lost, suspend). True, with a packet, when a
     /// held button must be released.
