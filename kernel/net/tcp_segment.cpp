@@ -2227,7 +2227,8 @@ void SetAcceptWakeCallback(AcceptWakeFn fn)
     __atomic_store_n(&g_accept_wake_cb, fn, __ATOMIC_RELEASE);
 }
 
-void OnSegment(u32 iface_index, const MacAddress& peer_mac, Ipv4Address peer_ip, const u8* tcp, u64 tcp_len, u8 ip_ecn)
+void OnSegment(u32 iface_index, const MacAddress& peer_mac, Ipv4Address peer_ip, Ipv4Address dst_ip, const u8* tcp,
+               u64 tcp_len, u8 ip_ecn)
 {
     using namespace internal;
     if (tcp == nullptr || tcp_len < 20)
@@ -2236,6 +2237,9 @@ void OnSegment(u32 iface_index, const MacAddress& peer_mac, Ipv4Address peer_ip,
     if (!interface_guard)
         return;
     const NetInterfaceSnapshot& interface = interface_guard.snapshot();
+    // The firewall judged the segment by the destination it carries, so it may only reach what lives at that address.
+    if (IpZero(interface.ip) || !IpEq(dst_ip, interface.ip))
+        return;
     auto lock_flags = sync::SpinLockAcquire(g_tcb_lock);
     ++g_stats.segs_rx;
     const u16 src_port = (u16(tcp[0]) << 8) | u16(tcp[1]);

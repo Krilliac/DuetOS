@@ -2051,7 +2051,7 @@ static bool Ipv4HandleIncomingImpl(u32 iface_index, const void* frame, u64 len, 
         // (TOS bits 0..1: 00=Not-ECT, 01=ECT(1), 10=ECT(0), 11=CE) through
         // to TCP so AccECN and classic ECN fallback can track marks accurately.
         const u8 ip_ecn = ip[1] & 0x03u;
-        tcp::OnSegment(iface_index, peer_mac, src_ip_hdr, tcp, tcp_len, ip_ecn);
+        tcp::OnSegment(iface_index, peer_mac, src_ip_hdr, dst_ip_hdr, tcp, tcp_len, ip_ecn);
         break;
     }
     case kIpProtoIcmp:

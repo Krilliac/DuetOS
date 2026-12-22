@@ -92,6 +92,15 @@ SYN_SENT ─SYN+ACK──> ESTABLISHED  <──ACK── ┘
 Simultaneous close: `FIN_WAIT_1` + peer FIN → `CLOSING` → `TIME_WAIT`.
 Simultaneous open: `SYN_SENT` + peer SYN → `SYN_RCVD` → `ESTABLISHED`.
 
+### Destination address
+
+TCP answers only for the interface's own address. `OnSegment` gets the
+destination from the IPv4 header and drops a segment for any other address
+(another host, broadcast, multicast, or an interface that has no address yet)
+without a reply. The ingress firewall judges a packet by that same address, so
+a rule for our address covers everything TCP accepts. IPv6 makes the same check
+in `Ipv6WireDstAllowedOnInterface`.
+
 ### Handshake acknowledgements
 
 Our SYN is the only thing in flight in `SYN_SENT` and `SYN_RCVD`, so the
