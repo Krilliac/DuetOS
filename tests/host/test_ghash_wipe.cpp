@@ -1,6 +1,6 @@
-// Covers: kernel/crypto/ghash.h. The intermediates of one block multiplication are functions of the subkey H, so
-// none of them may still be readable once the Ghash object is gone. GHASH runs here on a stack of its own, which is
-// an ordinary array afterwards and is searched for the values. Built without optimisation, so that every named local
+// Covers: kernel/crypto/ghash.h. The intermediates of a block multiplication are functions of the subkey H, so none
+// of them may still be readable once the Ghash object is gone. GHASH runs here over two blocks on a stack of its own,
+// which is an ordinary array afterwards and is searched for all fourteen named words of the last block. Built without optimisation, so that every named local
 // has a stack slot, and without sanitizers, whose checks make the compiler park temporaries on the stack. So this
 // shows that no named storage keeps a value, not that the compiler never made a copy.
 
@@ -25,7 +25,7 @@ using duetos::u8;
 
 alignas(16) u8 g_stack[64 * 1024];
 u8 g_key[16];
-u8 g_data[16];
+u8 g_data[32]; // two blocks: the second one's operands depend on H, the first one's are the data
 u8 g_hash[16];
 constexpr u64 kSentinel = 0x5E17AB1E0DDBA11ULL;
 
@@ -65,25 +65,39 @@ Wide ClMul(u64 a, u64 b)
     return r;
 }
 
+u64 Reverse(u64 x)
+{
+    u64 r = 0;
+    for (u32 i = 0; i < 64; ++i)
+        r |= ((x >> i) & 1u) << (63 - i);
+    return r;
+}
+
+// Every value the kernel's Block names for one multiplication, in the order of its Scratch struct.
+constexpr u32 kIntermediates = 14;
+constexpr const char* kNames[kIntermediates] = {"hi",     "lo",      "hi_rev", "lo_rev", "ll", "hh", "mid",
+                                                "ll_rev", "hh_rev", "mid_rev", "v0",     "v1", "v2", "v3"};
 struct Product
 {
-    u64 ll;
-    u64 hh;
-    u64 v1; // after the first reduction step
+    u64 word[kIntermediates];
     u64 yHi;
     u64 yLo;
 };
 
-// X * H as SP 800-38D defines it, keeping the three words the kernel's version computes on the way.
+// X * H as SP 800-38D defines it, keeping the words the kernel's version computes on the way.
 Product Multiply(u64 xHi, u64 xLo, u64 hHi, u64 hLo)
 {
     const Wide low = ClMul(xLo, hLo);
     const Wide high = ClMul(xHi, hHi);
     const Wide crossA = ClMul(xHi, hLo);
     const Wide crossB = ClMul(xLo, hHi);
+    const u64 mid = crossA.lo ^ crossB.lo;
+    const u64 midHigh = crossA.hi ^ crossB.hi;
+    // The low half of the product of the reversed operands is bits 63..126 of the product, reversed.
+    const auto reversedHigh = [](u64 hi, u64 lo) { return Reverse((hi << 1) | (lo >> 63)); };
     u64 v0 = low.lo;
-    u64 v1 = low.hi ^ crossA.lo ^ crossB.lo;
-    u64 v2 = high.lo ^ crossA.hi ^ crossB.hi;
+    u64 v1 = low.hi ^ mid;
+    u64 v2 = high.lo ^ midHigh;
     u64 v3 = high.hi;
     v3 = (v3 << 1) | (v2 >> 63);
     v2 = (v2 << 1) | (v1 >> 63);
@@ -93,7 +107,10 @@ Product Multiply(u64 xHi, u64 xLo, u64 hHi, u64 hLo)
     v1 ^= (v0 << 63) ^ (v0 << 62) ^ (v0 << 57);
     v3 ^= v1 ^ (v1 >> 1) ^ (v1 >> 2) ^ (v1 >> 7);
     v2 ^= (v1 << 63) ^ (v1 << 62) ^ (v1 << 57);
-    return {low.lo, high.lo, v1, v3, v2};
+    return {{xHi, xLo, Reverse(xHi), Reverse(xLo), low.lo, high.lo, mid, reversedHigh(low.hi, low.lo),
+             reversedHigh(high.hi, high.lo), reversedHigh(midHigh, mid), v0, v1, v2, v3},
+            v3,
+            v2};
 }
 
 } // namespace
@@ -103,18 +120,19 @@ Product Multiply(u64 xHi, u64 xLo, u64 hHi, u64 hLo)
 int main()
 {
 #if defined(__linux__) && defined(__clang__)
-    for (u32 i = 0; i < 16; ++i)
-    {
+    for (u32 i = 0; i < sizeof(g_key); ++i)
         g_key[i] = static_cast<u8>(0x3D + i * 29);
+    for (u32 i = 0; i < sizeof(g_data); ++i)
         g_data[i] = static_cast<u8>(0xC1 + i * 53);
-    }
     using duetos::crypto::ghash_detail::LoadBe64;
     const u64 hHi = LoadBe64(g_key);
     const u64 hLo = LoadBe64(g_key + 8);
-    const Product block = Multiply(LoadBe64(g_data), LoadBe64(g_data + 8), hHi, hLo);
+    const Product first = Multiply(LoadBe64(g_data), LoadBe64(g_data + 8), hHi, hLo);
+    const Product block =
+        Multiply(first.yHi ^ LoadBe64(g_data + 16), first.yLo ^ LoadBe64(g_data + 24), hHi, hLo);
 
     // The reference must agree with the kernel on the result, or the values searched for mean nothing.
-    const Product last = Multiply(block.yHi, block.yLo ^ 128u, hHi, hLo);
+    const Product last = Multiply(block.yHi, block.yLo ^ (sizeof(g_data) * 8), hHi, hLo);
     duetos::crypto::Ghash check{g_key};
     check.Update(g_data, sizeof(g_data));
     check.Finish(0, sizeof(g_data), g_hash);
@@ -131,9 +149,14 @@ int main()
     EXPECT_EQ(swapcontext(&back, &run), 0);
 
     EXPECT_TRUE(OnStack(kSentinel)); // the search sees that stack
-    EXPECT_FALSE(OnStack(block.ll));
-    EXPECT_FALSE(OnStack(block.hh));
-    EXPECT_FALSE(OnStack(block.v1));
+    // What is left of the last block is what a later reader of the stack finds.
+    for (u32 i = 0; i < kIntermediates; ++i)
+    {
+        const bool readable = OnStack(block.word[i]);
+        if (readable)
+            std::printf("still on the stack: %s\n", kNames[i]);
+        EXPECT_FALSE(readable);
+    }
     return ::duetos_host_test::finish_main("ghash_wipe");
 #else
     std::printf("SKIPPED: needs clang and ucontext\n");
