@@ -154,6 +154,7 @@ typedef struct vt
     uint8_t nparams;
     uint8_t string_esc; /* inside OSC / string: the previous byte was ESC */
     uint32_t params[VT_MAX_PARAMS];
+    uint32_t sub_params; /* bit k: params[k] followed a ':', so it belongs to the parameter before it */
 
     uint8_t utf8_need;
     uint32_t utf8_cp;
@@ -679,13 +680,37 @@ static inline uint32_t vt_palette_rgb(uint8_t index)
     return (uint32_t)((level << 16) | (level << 8) | level);
 }
 
-/* Nearest 6x6x6 cube entry for a 24-bit colour. */
+/* Cube level (0..5, channel values 0, 95, 135, .. 255) nearest to `v`. */
+static inline unsigned vti_cube_level(unsigned v)
+{
+    if (v < 48U)
+        return 0U;
+    if (v < 115U)
+        return 1U;
+    return (v - 35U) / 40U;
+}
+
+static inline unsigned vti_distance(uint32_t rgb, unsigned r, unsigned g, unsigned b)
+{
+    const int dr = (int)((rgb >> 16) & 0xFFU) - (int)r;
+    const int dg = (int)((rgb >> 8) & 0xFFU) - (int)g;
+    const int db = (int)(rgb & 0xFFU) - (int)b;
+    return (unsigned)(dr * dr + dg * dg + db * db);
+}
+
+/* Nearest palette entry (6x6x6 cube or grey ramp) for a 24-bit colour. */
 static inline uint8_t vti_rgb_to_index(unsigned r, unsigned g, unsigned b)
 {
-    const unsigned r6 = ((r > 255U ? 255U : r) * 6U) / 256U;
-    const unsigned g6 = ((g > 255U ? 255U : g) * 6U) / 256U;
-    const unsigned b6 = ((b > 255U ? 255U : b) * 6U) / 256U;
-    return (uint8_t)(16U + 36U * r6 + 6U * g6 + b6);
+    r = r > 255U ? 255U : r;
+    g = g > 255U ? 255U : g;
+    b = b > 255U ? 255U : b;
+    const uint8_t cube = (uint8_t)(16U + 36U * vti_cube_level(r) + 6U * vti_cube_level(g) + vti_cube_level(b));
+    /* Grey entry k is the level 8 + 10k; the nearest one is that to the mean. */
+    const unsigned mean = (r + g + b) / 3U;
+    unsigned k = mean < 8U ? 0U : (mean - 3U) / 10U;
+    k = k > 23U ? 23U : k;
+    const uint8_t grey = (uint8_t)(232U + k);
+    return vti_distance(vt_palette_rgb(grey), r, g, b) < vti_distance(vt_palette_rgb(cube), r, g, b) ? grey : cube;
 }
 
 /* ------------------------------------------------------------ CSI handling */
@@ -698,12 +723,53 @@ static inline int vti_param(const vt_t* vt, unsigned i, int def)
     return (int)vt->params[i];
 }
 
+static inline void vti_set_colour(vt_t* vt, unsigned target, uint8_t index)
+{
+    if (target == 38U)
+    {
+        vt->fg = index;
+        vt->attr &= (uint8_t)~VT_ATTR_FG_DEFAULT;
+    }
+    else
+    {
+        vt->bg = index;
+        vt->attr &= (uint8_t)~VT_ATTR_BG_DEFAULT;
+    }
+}
+
+/* 38 / 48 with ':' sub-parameters: 5:n, 2:r:g:b, or ITU-T T.416's
+ * 2:<colour space>:r:g:b[:..] where the space is often left empty. */
+static inline void vti_sgr_sub_colour(vt_t* vt, unsigned target, const uint32_t* sub, unsigned count)
+{
+    if (sub[0] == 5U && count >= 2U)
+        vti_set_colour(vt, target, (uint8_t)(sub[1] & 0xFFU));
+    else if (sub[0] == 2U && count >= 4U)
+    {
+        const uint32_t* rgb = sub + (count >= 5U ? 2U : 1U);
+        vti_set_colour(vt, target, vti_rgb_to_index(rgb[0], rgb[1], rgb[2]));
+    }
+}
+
 static inline void vti_sgr(vt_t* vt)
 {
     const unsigned n = vt->nparams == 0U ? 1U : (unsigned)vt->nparams;
     for (unsigned i = 0; i < n; ++i)
     {
         const unsigned p = (i < (unsigned)vt->nparams) ? vt->params[i] : 0U;
+        unsigned subs = 0;
+        while (i + 1U + subs < (unsigned)vt->nparams && ((vt->sub_params >> (i + 1U + subs)) & 1U) != 0U)
+            ++subs;
+        if (subs != 0U && (p == 38U || p == 48U || p == 4U))
+        {
+            if (p != 4U)
+                vti_sgr_sub_colour(vt, p, &vt->params[i + 1U], subs);
+            else if (vt->params[i + 1U] == 0U) /* 4:0 is off, 4:n an underline style */
+                vt->attr &= (uint8_t)~VT_ATTR_UNDERLINE;
+            else
+                vt->attr |= (uint8_t)VT_ATTR_UNDERLINE;
+            i += subs;
+            continue;
+        }
         if (p == 0U)
         {
             vt->fg = 7;
@@ -764,8 +830,8 @@ static inline void vti_sgr(vt_t* vt)
         }
         else if (p == 38U || p == 48U)
         {
-            /* 38;5;n and 38;2;r;g;b (also with ':' separators). A truncated
-             * form consumes what is there and changes nothing. */
+            /* 38;5;n and 38;2;r;g;b; the ':' forms are handled above. A
+             * truncated form consumes what is there and changes nothing. */
             const unsigned kind = (i + 1U < (unsigned)vt->nparams) ? vt->params[i + 1U] : 0U;
             int have = 0;
             uint8_t index = 0;
@@ -791,18 +857,12 @@ static inline void vti_sgr(vt_t* vt)
             {
                 i = n; /* unknown colour space: stop, later numbers are its payload */
             }
-            if (have && p == 38U)
-            {
-                vt->fg = index;
-                vt->attr &= (uint8_t)~VT_ATTR_FG_DEFAULT;
-            }
-            else if (have)
-            {
-                vt->bg = index;
-                vt->attr &= (uint8_t)~VT_ATTR_BG_DEFAULT;
-            }
+            if (have)
+                vti_set_colour(vt, p, index);
         }
         /* Anything else (blink, fonts, overline, ...) has no rendition here. */
+        /* Sub-parameters of any other code are not codes of their own. */
+        i += subs;
     }
 }
 
@@ -1270,6 +1330,7 @@ static inline void vti_csi_start(vt_t* vt)
     vt->csi_private = 0;
     vt->csi_intermediate = 0;
     vt->nparams = 0;
+    vt->sub_params = 0;
     for (unsigned i = 0; i < (unsigned)VT_MAX_PARAMS; ++i)
         vt->params[i] = 0;
 }
@@ -1394,7 +1455,11 @@ static inline void vti_feed_byte(vt_t* vt, uint8_t c)
             if (vt->nparams == 0U)
                 vt->nparams = 1;
             if (vt->nparams < (uint8_t)VT_MAX_PARAMS)
+            {
+                if (c == ':')
+                    vt->sub_params |= 1U << vt->nparams;
                 ++vt->nparams;
+            }
             else
                 vt->state = VT_ST_CSI_IGNORE; /* too many parameters: discard the sequence */
         }

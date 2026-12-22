@@ -101,7 +101,8 @@ cell grid -> BGRA pixel buffer -> one SYS_GDI_BITBLT per changed frame
 - **What the interpreter handles:** UTF-8; C0 controls; cursor movement,
   erase, insert/delete of characters and lines; scroll regions, origin /
   autowrap / insert modes; tab stops; SGR with 16, 256 and (mapped to the
-  256 palette) 24-bit colours; the alternate screen; cursor save/restore;
+  nearest 256-palette entry) 24-bit colours, in the `;` form and the `:`
+  sub-parameter form (`38:2::r:g:b`, `4:0`); the alternate screen; cursor save/restore;
   DEC special graphics (mapped to ASCII); cursor-position and
   device-attribute replies; OSC 0/2 window title; bracketed paste; a
   1000-line scrollback. Unknown sequences are consumed whole.
