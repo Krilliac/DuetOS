@@ -71,6 +71,8 @@ def check(root: Path) -> list[str]:
 
     if "motion=off" not in script:
         errs.append("gfx-frames-clean-smoke.sh must boot with motion=off (an animated wallpaper composes on its own)")
+    if "theme=classic" not in script:
+        errs.append("gfx-frames-clean-smoke.sh must boot with theme=classic (live readouts change between composes)")
 
     disp = (root / "kernel/shell/shell_dispatch.cpp").read_text(encoding="utf-8")
     start = disp.find('StrEq(cmd, "gfx")')

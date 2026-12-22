@@ -4,7 +4,8 @@
 # elision (kernel/drivers/video/framebuffer.cpp).
 #
 # WHAT IT PROVES
-#   On an idle autologin desktop (boot=desktop autologin=1 motion=off):
+#   On an idle autologin desktop (boot=desktop autologin=1 motion=off
+#   theme=classic):
 #     1. The content diff elides a recompose that changes nothing (without it
 #        an idle desktop flickers, #286). The ui-ticker composes only when
 #        something changed, so the smoke asks: `gfx recompose 8` composes 8
@@ -20,7 +21,9 @@
 #
 # HOW
 #   Boots a single-entry smoke ISO (motion=off stops the animated wallpaper;
-#   no PE smokes) under QEMU with `-vga virtio` (the virtio-gpu backend whose
+#   theme=classic has no live CPU/FPS/task readouts -- the default theme's
+#   change while 8 composes run under TCG, so none of them is unchanged; no PE
+#   smokes) under QEMU with `-vga virtio` (the virtio-gpu backend whose
 #   host round-trip the elision removes), COM1 on a bidirectional unix socket.
 #   After the bringup-complete marker it drives the kernel serial shell with
 #   `gfx recompose 8` and two `gfx stats`. Both are ungated because COM1 is
@@ -72,7 +75,7 @@ cat > "${STAGE}/boot/grub/grub.cfg" <<'EOF'
 set timeout=0
 set default=0
 menuentry "DuetOS — gfx-clean idle desktop" {
-    multiboot2 /boot/duetos-kernel.elf boot=desktop smoke=none autologin=1 motion=off
+    multiboot2 /boot/duetos-kernel.elf boot=desktop smoke=none autologin=1 motion=off theme=classic
     # GRUB 2.12 EFI heap headroom before boot; see boot/grub/grub.cfg.
     set duetos_heap_pad="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"; for duetos_heap_i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14; do set duetos_heap_pad="${duetos_heap_pad}${duetos_heap_pad}"; done; unset duetos_heap_pad; unset duetos_heap_i
     boot
@@ -159,9 +162,9 @@ def verdict(burst, re_composed, re_clean, re_full, idle, elapsed, passes, compos
     # `gfx recompose`: nothing changed between these composes.
     if re_composed < burst:
         fails.append("compositor did not compose on demand (%d of %d) -- frozen (#288)" % (re_composed, burst))
-    # Half, not all: the first compose repairs the pixels under the pointer, and a
-    # 1 s FPS readout window may expire inside the burst.
-    if re_full > 0 or re_clean < burst // 2:
+    # Not all: the first compose repairs the pixels under the pointer, and the
+    # clock minute may turn inside the burst.
+    if re_full > 0 or re_clean < burst - 2:
         fails.append("content diff is not eliding unchanged recomposes (clean=%d full=%d of %d) -- "
                      "the idle desktop would flicker (#286)" % (re_clean, re_full, burst))
     # Idle window.
