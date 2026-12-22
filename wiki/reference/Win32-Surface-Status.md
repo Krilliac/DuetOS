@@ -3102,7 +3102,10 @@ Covered under DirectX peripheral DLLs in §7.
 
 > **Status:** real COM-vtable shapes at canonical Win SDK ABI
 > slots; software rasterizer behind D3D9 / D3D11 / D3D12;
-> no real GPU; no shader execution; no Z-buffer.
+> no real GPU. D3D11 and D3D12 run VS/PS DXBC in a userland VM
+> (`userland/libs/dx_dxbc_vm.h`) with depth test and texture
+> sampling; D3D9 has no app shaders, depth test or texture
+> sampling.
 > See [`wiki/subsystems/DirectX.md`](../subsystems/DirectX.md)
 > for the live narrative.
 
@@ -3132,7 +3135,8 @@ Host test: `test_w3eg4_d3d9`.
 
 STUB: every other slot (Reset, GetSwapChain, GetBackBuffer,
 SetMaterial, lighting, clip planes, vertex shaders 91..99,
-pixel shaders 106..114, queries 118).
+pixel shaders 106..114, queries 118). GAP: no depth test or
+texture sampling; render states are stored, not applied.
 
 **Thunked imports (auto-generated from `kernel/subsystems/win32/thunks_table.inc`):**
 
@@ -3150,7 +3154,8 @@ pixel shaders 106..114, queries 118).
 ### d3d11.dll  (~1 855 LOC) — `D3D11CreateDevice`, `D3D11CreateDeviceAndSwapChain`
 
 **ID3D11Device** vtable slots — REAL: 0..2 IUnknown, 3
-CreateBuffer, 5 CreateTexture2D, 9 CreateRenderTargetView,
+CreateBuffer, 5 CreateTexture2D, 7 CreateShaderResourceView,
+9 CreateRenderTargetView, 10 CreateDepthStencilView,
 11 CreateInputLayout, 12 CreateVertexShader, 15
 CreatePixelShader, 20 CreateBlendState, 21
 CreateDepthStencilState, 22 CreateRasterizerState, 23
@@ -3158,34 +3163,36 @@ CreateSamplerState, 29 CheckFormatSupport, 30
 CheckMultisampleQualityLevels, 33 CheckFeatureSupport, 37
 GetFeatureLevel, 40 GetImmediateContext.
 
-STUB: 4 CreateTexture1D, 6 CreateTexture3D, 7
-CreateShaderResourceView, 8 CreateUnorderedAccessView,
-10 CreateDepthStencilView, 13 CreateGeometryShader,
+STUB: 4 CreateTexture1D, 6 CreateTexture3D,
+8 CreateUnorderedAccessView, 13 CreateGeometryShader,
 14 CreateGeometryShaderWithStreamOutput, 16 CreateHullShader,
 17 CreateDomainShader, 18 CreateComputeShader, 19
 CreateClassLinkage, 24 CreateQuery, 25 CreatePredicate, 26
 CreateCounter, 27 CreateDeferredContext, 28 OpenSharedResource.
 
 **ID3D11DeviceContext** (canonical d3d11.h order) — REAL: 0..2
-IUnknown, 9 PSSetShader, 11 VSSetShader, 12 DrawIndexed, 13
+IUnknown, 7 VSSetConstantBuffers, 8 PSSetShaderResources,
+9 PSSetShader, 10 PSSetSamplers, 11 VSSetShader, 12 DrawIndexed, 13
 Draw, 14 Map (validates `map_type` ∈ {READ, WRITE, READ\_WRITE,
 WRITE\_DISCARD, WRITE\_NO\_OVERWRITE}; routes WRITE\_NO\_OVERWRITE
 on buffers to the same backing storage; rejects
 WRITE\_NO\_OVERWRITE on textures with `E_INVALIDARG`; records
 the last map\_type per buffer for read-back via
-`DuetOS_D3D11_PeekBufferMapType`), 15 Unmap, 17
+`DuetOS_D3D11_PeekBufferMapType`), 15 Unmap,
+16 PSSetConstantBuffers, 17
 IASetInputLayout, 18
 IASetVertexBuffers, 19 IASetIndexBuffer, 20
 DrawIndexedInstanced, 21 DrawInstanced, 24
 IASetPrimitiveTopology, 33 OMSetRenderTargets, 35
-OMSetBlendState (no-op), 36 OMSetDepthStencilState (no-op),
-43 RSSetState (no-op), 44 RSSetViewports, 45
-RSSetScissorRects (no-op), 48 UpdateSubresource, 50
-ClearRenderTargetView, 110 Flush, 113 GetType.
+OMSetBlendState, 36 OMSetDepthStencilState,
+43 RSSetState (cull mode), 44 RSSetViewports, 45
+RSSetScissorRects (stored, not applied), 46
+CopySubresourceRegion, 47 CopyResource, 48 UpdateSubresource, 50
+ClearRenderTargetView, 53 ClearDepthStencilView, the state
+getters in 72..96, 110 Flush, 113 GetType.
 
-STUB: every other slot (constant buffers, shader resource
-views, samplers, predication, geometry/hull/domain stages,
-async queries, indirect draws, dispatch, copy operations,
+STUB: the remaining slots (predication, geometry/hull/domain
+stage setters, async queries, indirect draws, dispatch,
 SOSetTargets, OMSetRenderTargetsAndUnorderedAccessViews,
 ClearUnorderedAccessView*, ClearState, ResolveSubresource).
 
@@ -3209,16 +3216,18 @@ ClearUnorderedAccessView*, ClearState, ResolveSubresource).
 **ID3D12Device** (canonical d3d12.h order) — REAL: 0..2
 IUnknown, 7 GetNodeCount, 8 CreateCommandQueue, 9
 CreateCommandAllocator, 10 CreateGraphicsPipelineState
-(input layout extracted from PSO desc), 11
+(input layout, VS/PS DXBC, depth, blend and cull state taken
+from the PSO desc), 11
 CreateComputePipelineState (topology-undef PSO), 12
 CreateCommandList, 13 CheckFeatureSupport, 14
 CreateDescriptorHeap, 15 GetDescriptorHandleIncrementSize,
-16 CreateRootSignature, 20 CreateRenderTargetView, 27
+16 CreateRootSignature, 18 CreateShaderResourceView,
+20 CreateRenderTargetView, 21 CreateDepthStencilView, 27
 CreateCommittedResource (BUFFER + TEXTURE2D dimensions),
 36 CreateFence, 37 GetDeviceRemovedReason.
 
-STUB: 17..19 CreateConstantBufferView / SRV / UAV, 21
-CreateDepthStencilView, 22 CreateSampler, 23..26
+STUB: 17 CreateConstantBufferView, 19
+CreateUnorderedAccessView, 22 CreateSampler, 23..26
 CopyDescriptors{,Simple} / GetResourceAllocationInfo /
 GetCustomHeapProperties, 28..35 CreateHeap /
 CreatePlacedResource / CreateReservedResource /
@@ -3240,15 +3249,18 @@ emitting one `[d3d12] ResourceBarrier StateBefore mismatch:
 recorded=… declared=… after=…` line via SYS_DEBUG_PRINT for
 the first three mismatches; ALIASING / UAV are no-op
 success), 29 SetComputeRootSignature (no-op),
-30 SetGraphicsRootSignature, 43 IASetIndexBuffer, 44
+30 SetGraphicsRootSignature, 32
+SetGraphicsRootDescriptorTable, 38
+SetGraphicsRootConstantBufferView, 40
+SetGraphicsRootShaderResourceView, 43 IASetIndexBuffer, 44
 IASetVertexBuffers (walks `n` views from `start_slot`,
 populating each of the 32 IA slots independently so the
 PSO's per-element InputSlot can pick the right VB per
 attribute), 46 OMSetRenderTargets, 47
-ClearDepthStencilView (no-op), 48 ClearRenderTargetView.
+ClearDepthStencilView (depth only), 48 ClearRenderTargetView.
 
-STUB: every other slot (all root-table / root-32-bit /
-root-CBV/SRV/UAV setters at slots 31..42, ExecuteBundle,
+STUB: every other slot (compute root setters, root 32-bit
+constants and root UAVs at 31, 33..37, 39, 41, 42, ExecuteBundle,
 SetDescriptorHeaps, every Begin/End-Query and predicate slot,
 ClearUnorderedAccessView*, DiscardResource, SetMarker,
 ExecuteIndirect, OMSetBlendFactor, OMSetStencilRef,
@@ -3531,16 +3543,19 @@ STUB: hardware overlay, video memory paging, palette.
 compiler. REAL: a recursive-descent lexer/parser over a small HLSL
 subset (struct decls, `cbuffer`, function defs, `+ - * /` /
 unary-`-` / parenthesised / field-access / call / type-constructor
-expressions) and a deterministic DXBC-shaped bytecode emitter
+expressions, `if`/`else`, `discard`, `Texture2D` /
+`SamplerState` / `Sample` and a set of math intrinsics) and a
+deterministic DXBC bytecode emitter
 (`DXBC` magic + FNV-1a hash + SHEX/ISGN/OSGN/STAT chunks). Blobs
 are wrapped in canonical `ID3DBlob` COM objects; a second compile
 of identical source is byte-exact; `D3DReflect` round-trips the
 blob; `DuetOS_D3DCompiler_PeekBlobMagic` exposes the magic for
 smoke tests.
 
-GAP: the emitted bytecode is **not executed** by the d3d11/d3d12
-draw path — the rasterizer stays pass-through. STUB: texture /
-sampler grammar, control flow, intrinsic library, optimisation.
+d3d11 and d3d12 run bound VS/PS bytecode in the userland DXBC VM
+(`userland/libs/dx_dxbc_vm.h`) with depth test and texture
+sampling; d3d9 does not. GAP: `for` loops are not parsed.
+STUB: optimisation.
 `d3dcompiler_47.dll` (versioned alias) is not built today. See
 [`wiki/subsystems/DirectX.md`](../subsystems/DirectX.md) for the
 HLSL-subset narrative.
@@ -3777,9 +3792,9 @@ above and are deliberately absent from this list.
 - **HLSL / DXC compiler** — `D3DCompile` / `D3DCompile2` are
   real in `userland/libs/d3dcompiler/`: lex + parse + DXBC-
   shaped blob emission. `D3DCompileFromFile` and the full DXIL
-  toolchain are still missing, and the d3d11/d3d12 draw path
-  still ignores the bytecode (closest the GPU gets is the
-  pass-through rasterizer in `dx_raster.h`).
+  toolchain are still missing. The d3d11/d3d12 draw path runs
+  VS/PS bytecode on the CPU (`dx_dxbc_vm.h`); no shader runs on
+  a GPU.
 - **Real GPU drivers** — DXGK / WDDM, vendor-specific kernel
   miniports (NVIDIA, AMD, Intel). Our "GPU" is a CPU
   rasterizer.
@@ -3801,15 +3816,16 @@ above and are deliberately absent from this list.
 
 ### Graphics specifics
 
-- **Z-buffer** — D3D depth-stencil binding + test.
-- **Texture sampling** — D3D shader resource views,
-  sampler states applied in raster.
+- **Z-buffer in D3D9** — D3D11 and D3D12 bind depth views and
+  test depth in `dx_raster.h`; D3D9 has no depth buffer.
+- **Texture sampling in D3D9** — D3D11 and D3D12 sample shader
+  resource views; D3D9 `SetTexture` is a no-op.
 - **Render-target formats beyond BGRA8** — no R8 / R16F /
   RGBA16F / depth formats.
 - **MSAA / anti-aliasing** — every triangle is integer-pixel
   fill.
-- **Blending** — `OMSetBlendState` is a no-op; alpha blending
-  not honoured by the rasterizer.
+- **Blending in D3D9** — D3D11 and D3D12 blend in `dx_raster.h`;
+  D3D9 stores render states and does not apply them.
 - **Compute** — `Dispatch`, UAVs, structured buffers — STUB.
 - **Indirect draws** — `DrawInstancedIndirect` etc. — STUB.
 - **Multi-stream input layouts** — both D3D11 and D3D12 honour

@@ -85,10 +85,10 @@ Toolchain: Clang 18+, CMake 3.25+ (NASM is reserved, not required today). ISO bu
 | Freestanding PEs (no CRT, direct `int 0x80`) | IPv6 bind, overlapped `WSARecv`/`WSASend` edge cases (STUB, see Win32-Surface-Status ws2_32) |
 | Console PEs with CRT: threads, mutexes, events, atomics, `printf`, file I/O. Client-area GDI paint (`FillRect`/`Rectangle`/`TextOut`/`Line`/`Ellipse`/`Polygon`/`BitBlt`, `GetPixel` readback) | GDI advanced surface: 8x8 bitmap font only, no anti-aliasing, or outline fonts |
 | Registry queries against a real Win32-shaped hive | Scrollbars, DDE (STUB) |
-| Windowing: `CreateWindowExA` / `ShowWindow` / `MessageBoxA` land in the compositor; per-window message queues with a real `GetMessage` / `PeekMessage` pump and keyboard VK codes in `WM_KEYDOWN` / `WM_KEYUP` | Real `Draw*` calls, shaders, fences, cross-DLL DXGI / D3D11/12 swap-chain marriage |
+| Windowing: `CreateWindowExA` / `ShowWindow` / `MessageBoxA` land in the compositor; per-window message queues with a real `GetMessage` / `PeekMessage` pump and keyboard VK codes in `WM_KEYDOWN` / `WM_KEYUP` | D3D9 shaders / depth / textures, geometry and compute shaders, cross-DLL DXGI / D3D11/12 swap-chain marriage |
 | Winsock: synchronous BSD-socket subset (`socket`/`connect`/`send`/`recv`) plus event and IOCP tiers over the kernel TCP stack | `IModalWindow::Show` returns `S_FALSE` (no file-picker UI) |
-| `CoCreateInstance` returns real `IFileOpenDialog` / `IFileSaveDialog` objects | Vulkan ICD |
-| DirectX v0: `D3D11CreateDeviceAndSwapChain`, `ClearRenderTargetView`, `Present` BitBlt | |
+| `CoCreateInstance` returns real `IFileOpenDialog` / `IFileSaveDialog` objects | GPU-accelerated Vulkan / Direct3D |
+| DirectX on the CPU: D3D9/11/12 `Clear` / `Draw*` / `Present`; D3D11/12 run VS/PS DXBC with depth test and texture sampling | |
 | Real third-party PE (`windows-kill.exe`, 52 imports across 6 DLLs) end-to-end | |
 | Production DLLs (counts: wiki/Home.md Project Statistics) | |
 
@@ -104,7 +104,7 @@ Per-DLL, per-function status: [`Win32-Surface-Status`](wiki/reference/Win32-Surf
 | Understand the layering | [Architecture Overview](wiki/getting-started/Architecture-Overview.md) |
 | Trace a Win32 call from PE → DLL → syscall → driver | [Win32 PE Subsystem](wiki/subsystems/Win32-PE-Subsystem.md) |
 | Find a syscall number | [Syscall ABI](wiki/specifications/Syscall-ABI.md) |
-| See all four themes and every gfxdemo mode | [`docs/screenshots/`](docs/screenshots/) |
+| See theme and gfxdemo screenshots | [`docs/screenshots/`](docs/screenshots/) |
 | Read the project's history slice-by-slice | [History](wiki/getting-started/History.md) |
 | Hack the kernel | [Boot](wiki/kernel/Boot.md) → [Memory](wiki/kernel/Memory-Management.md) → [Scheduler](wiki/kernel/Scheduler.md) |
 

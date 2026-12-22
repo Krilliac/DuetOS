@@ -494,8 +494,9 @@ call sites remain in `kernel/`).
 
 - **Still gated:** HLSL bytecode already runs on the userland DXBC SM4/SM5
   register-machine VM (`userland/libs/dx_dxbc_vm.h`, used by d3d11/d3d12/
-  `dx_raster`; on the D3D11 VM path texture sampling and the Z-buffer are live
-  — D3D9/D3D12 not re-checked); remaining is a DXBC->SPIR-V transpiler so
+  `dx_raster`; on the D3D11 and D3D12 VM paths texture sampling and the
+  Z-buffer are live, D3D9 has neither and runs no app shaders); remaining is a
+  DXBC->SPIR-V transpiler so
   draws use the now-live in-kernel SPIR-V interpreter (see
   [Vulkan ICD](../subsystems/Vulkan-ICD.md)) plus coverage of unsupported
   opcodes (backlog: `drivers-gpu-graphics:wait-fences-nonblocking` for the

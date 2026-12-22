@@ -123,8 +123,8 @@ and [Capabilities](../security/Capabilities.md).
 ### What still doesn't work?
 
 - Cross-process COM/RPC, monikers, structured storage, and full native file dialogs
-- DirectX rendering beyond `Clear` + `Present` (D3D vtables exist but
-  real `Draw*` returns `E_NOTIMPL`)
+- GPU-accelerated 3D. D3D9/11/12 draw on the CPU; D3D11/12 run VS/PS
+  shaders, D3D9 runs none; geometry and compute shaders are not run
 - Modal dialogs, menus, common controls, scroll bars, outline fonts,
   multi-threaded message queues
 - Most of `winsock2`'s asynchronous surface (synchronous BSD-socket

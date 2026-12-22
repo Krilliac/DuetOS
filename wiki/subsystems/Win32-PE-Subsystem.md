@@ -293,8 +293,9 @@ See [History](../getting-started/History.md) for the full evolution.
 ## What Doesn't Work (Yet)
 
 - **COM apartments**, real `CoInitialize` / `CoCreateInstance`.
-- **DirectX rendering** beyond Clear + Present (`Draw*` returns
-  `E_NOTIMPL`).
+- **DirectX on a GPU**: `Draw*` rasterizes on the CPU. D3D9 has no app
+  shaders, depth test or texture sampling; no geometry or compute
+  shaders. See [DirectX](DirectX.md).
 - **Common controls, scroll bars, outline fonts, multi-threaded
   message queues**.
 - **Most of `winsock2`'s asynchronous surface** (synchronous BSD

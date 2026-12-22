@@ -93,14 +93,15 @@ HLSL subset is small:
   `Texture2D`/`SamplerState` keyword set, identifiers, decimal
   numbers (with optional `f` / `h` suffix), line + block
   comments, and the punctuation needed for the supported
-  grammar.
+  grammar. `for` is lexed but not parsed: there are no loops.
 - Parser is recursive-descent over a top-level grammar of
   struct declarations, `cbuffer` blocks, and function
   definitions; statements are `return`, local-decl with
-  optional initialiser, and expression-statements; expressions
-  are arithmetic with `+ - * /`, unary `-`, parenthesisation,
-  field access (`.xyzw`), function calls, and type
-  constructors (`float4(x, y, z, w)`).
+  optional initialiser, `if` / `else`, `discard`, and
+  expression-statements; expressions are arithmetic with
+  `+ - * /`, comparisons, unary `-`, parenthesisation, field
+  access (`.xyzw`), function calls (`Sample` and a set of math
+  intrinsics), and type constructors (`float4(x, y, z, w)`).
 - Bytecode emitter produces a deterministic DXBC-shaped blob:
   `DXBC` magic + 16-byte FNV-1a-derived hash + reserved + total
   size + chunk directory pointing at SHEX (executable opcode
@@ -108,10 +109,13 @@ HLSL subset is small:
   and STAT (node + token totals).
 
 The blob is wrapped in an `ID3DBlob` with the canonical COM
-shape (IUnknown + GetBufferPointer + GetBufferSize). v0
-downstream code in `d3d11.dll` still ignores the bytecode at
-draw time — the rasterizer remains pass-through —  but the
-compiler is real enough that:
+shape (IUnknown + GetBufferPointer + GetBufferSize).
+`d3d11.dll` and `d3d12.dll` decode bound VS/PS bytecode and run
+it at draw time in the userland DXBC VM
+(`userland/libs/dx_dxbc_vm.h`), with depth test and texture
+sampling in `dx_raster.h`. `d3d9.dll` runs no app shaders.
+
+The compiler also guarantees that:
 
 - A second compile of identical source produces a byte-exact
   blob (deterministic hash).
@@ -251,6 +255,14 @@ lighting). When VS/PS DXBC is bound, D3D11 and D3D12 run it in the
 userland VM (`userland/libs/dx_dxbc_vm.h`), not on a GPU; the Vulkan
 back end's own pipeline is fixed-function pass-through.
 
+D3D9 limits:
+
+- **No depth test** — there is no Z-buffer; `Clear` ignores its `z`
+  and stencil arguments.
+- **No app shaders** — the vertex and pixel shader slots are stubs.
+- **No texture sampling** — `SetTexture` is a no-op.
+- **Render states are stored, not applied** — so no blending.
+
 D3D11 Vulkan back-end limits (v0):
 
 - **One backend per process** — the first vk-eligible swap chain
@@ -265,10 +277,15 @@ D3D11 Vulkan back-end limits (v0):
   other entry points never reach the D3D11 draw path. Instancing
   replays the draw per instance, as the software path does.
 - **Bounded per-frame capacity** — a 64 KiB vertex staging buffer
-  (~2730 triangles) and the kernel's 32-op command tape. Overflow
-  submits what's recorded and finishes the draw in software (kept
-  ordering-correct by the flush-then-sync step).
-- **No texture sampling / SRVs** on either back end.
+  (~2730 triangles) and the kernel's command tape, which starts at
+  32 ops and grows to 1024. A full vertex buffer submits what's
+  recorded and finishes the draw in software (kept ordering-correct
+  by the flush-then-sync step). A draw the tape cannot take is
+  dropped with one debug line.
+- **No texture sampling on the Vulkan back end** — a draw with app
+  shaders, a VS constant buffer, a depth view, depth/stencil test,
+  blending or an SRV in PS slot 0 goes to the software rasterizer,
+  which does sample.
 - **Pixel sync copy** — the kernel-painted image backing is copied
   into the user-heap back buffer at flush, because
   `SYS_GDI_BITBLT` (correctly) rejects kernel-half pointers. One

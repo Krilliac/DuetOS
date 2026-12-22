@@ -209,7 +209,7 @@ The same kernel send backend is used by native sockets and Win32 sockets.
 | Heap/thread primitives | Kernel process/thread + Win32 syscall surface | Working in live fixtures |
 | Windowing/GDI basic path | Kernel window/compositor + GDI object plumbing | Working for basic paint/pump/tests |
 | Network sync sockets | Kernel TCP/UDP/IP + NIC/USB transports | Working for sync path; async Winsock surface partial |
-| 3D graphics API | Vulkan ICD not landed yet | D3D create paths are stubs/fail-fast |
+| 3D graphics API | D3D DLLs + CPU-only Vulkan ICD | D3D9/11/12 draw in software; D3D11/12 run VS/PS DXBC; no GPU acceleration |
 | COM runtime surface | Not implemented | Returns documented failure paths |
 | Audio | Minimal backend + select APIs | Partial |
 
