@@ -56,6 +56,22 @@ void Write(u16 index, u16 value)
     ::duetos::arch::Outw(kVbeDataPort, value);
 }
 
+// While the controller is off the adapter shows the same memory through its
+// legacy VGA decode, one byte a pixel: the desktop as a screen of coloured
+// stripes, for the moment of a mode switch and for as long as DPMS keeps the
+// display off. That decode goes through the 256-entry palette, which a 32-bpp
+// mode never reads, so all entries at 0 make it black whatever the memory
+// holds. svga2.cpp does the same for its VGA half. Every caller that is about
+// to switch the controller off runs it again: a restart may have reloaded it.
+void BlackenVgaPalette()
+{
+    constexpr u16 kVgaDacWriteIndex = 0x3C8;
+    constexpr u16 kVgaDacData = 0x3C9;
+    ::duetos::arch::Outb(kVgaDacWriteIndex, 0);
+    for (u32 i = 0; i < 256u * 3u; ++i)
+        ::duetos::arch::Outb(kVgaDacData, 0);
+}
+
 bool IdIsBochs(u16 id)
 {
     // Known IDs: 0xB0C0 / 0xB0C1 / 0xB0C2 / 0xB0C3 / 0xB0C4 /
@@ -86,17 +102,18 @@ VbeCaps VbeQuery()
 
     // Query maxes: set ENABLE.GETCAPS=1, read xres/yres/bpp
     // (those registers now return maxima), then restore ENABLE.
-    // Always preserve kVbeEnNoClearMem when re-enabling so QEMU
-    // -vga std / Bochs never wipes live VRAM to black, and drop
-    // the compositor's presented-frame snapshot so diff-elision
-    // cannot assume stale pixels survived a VBE toggle.
+    // A live controller stays on meanwhile, or the screen shows the
+    // legacy VGA decode for that moment. NOCLEARMEM goes with it, in
+    // case a device takes the write for a mode set, and the
+    // compositor's presented-frame snapshot is dropped so diff-elision
+    // cannot assume stale pixels survived one.
     const u16 saved_enable = Read(kVbeIdxEnable);
-    Write(kVbeIdxEnable, kVbeEnGetCaps);
+    const u16 restore_enable =
+        (saved_enable & kVbeEnEnabled) != 0 ? u16(saved_enable | kVbeEnNoClearMem) : saved_enable;
+    Write(kVbeIdxEnable, u16(restore_enable | kVbeEnGetCaps));
     c.max_xres = Read(kVbeIdxXres);
     c.max_yres = Read(kVbeIdxYres);
     c.max_bpp = Read(kVbeIdxBpp);
-    const u16 restore_enable =
-        (saved_enable & kVbeEnEnabled) != 0 ? u16(saved_enable | kVbeEnNoClearMem) : saved_enable;
     Write(kVbeIdxEnable, restore_enable);
 #ifndef DUETOS_HOST_TEST
     if ((saved_enable & kVbeEnEnabled) != 0)
@@ -116,8 +133,10 @@ bool VbeSetMode(u16 width, u16 height, u16 bpp)
     // Disable → program → enable with LFB. NOCLEARMEM stays out of this
     // one: the old picture at the new pitch is a screen of sheared stripes
     // until the next compose, so the device clears its memory with the
-    // switch and black is the first thing the new mode shows. DPMS and the
-    // capability query toggle the same register and keep the picture.
+    // switch and black is the first thing the new mode shows. The palette
+    // covers the moment before that, while the controller is off. DPMS and the
+    // capability query write the same register and keep the picture.
+    BlackenVgaPalette();
     Write(kVbeIdxEnable, 0);
     Write(kVbeIdxXres, width);
     Write(kVbeIdxYres, height);
@@ -178,6 +197,7 @@ bool VbeSetEnabled(bool enable)
         if ((cur & kVbeEnEnabled) == 0)
             return true; // idempotent
         next &= u16(~kVbeEnEnabled);
+        BlackenVgaPalette();
     }
 
     Write(kVbeIdxEnable, next);
