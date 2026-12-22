@@ -15,10 +15,13 @@
 #include "crypto_host_shims.h"
 #include "net/nfs_transport.h"
 
+#include <chrono>
 #include <cstring>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace
@@ -114,6 +117,8 @@ struct ScriptedNetBackend
     u32 connect_counter = 0u; // connects the server accepted
     u32 refused_counter = 0u; // connects it refused
     u64 refuse_until = 0u;    // refuse every connect before this tick
+    u64 silent_until = 0u;    // no answer to a connect before this tick: it waits, then fails
+    std::function<void()> on_refused; // runs inside a refused connect
     u32 eof_recvs = 0u;       // answer this many TCP receives with EOF
     u32 drop_first_n_sends = 0u;
     bool silent_mode = false;
@@ -159,9 +164,21 @@ struct ScriptedNetBackend
         {
             return false;
         }
+        if (self->ticks < self->silent_until)
+        {
+            // Powered off or unreachable: the connect waits for its whole timeout
+            // (10 s for a plain SocketConnect).
+            ++self->refused_counter;
+            self->ticks += 1000u;
+            return false;
+        }
         if (self->ticks < self->refuse_until)
         {
             ++self->refused_counter;
+            if (self->on_refused)
+            {
+                self->on_refused();
+            }
             return false;
         }
         s.peer_port = peer_port;
@@ -1122,6 +1139,100 @@ void TestTcpSessionSurvivesServerRestart()
     }
 }
 
+// 6d. A powered-off or unreachable server does not refuse a connect, it says
+// nothing. One call may cost one timeout window, and callers that keep using the
+// mount must not spend their time inside connects.
+void TestTcpSessionWithASilentServer()
+{
+    const Ipv4Address server_ip{{127u, 0u, 0u, 1u}};
+    u8 req[64] = {};
+    usize req_len = 0u;
+    EXPECT_TRUE(
+        NfsPortmapEncodeGetPort(0x27182818u, kNfsProgram, kNfsVersion3, kPortmapProtoTcp, req, sizeof(req), &req_len));
+    NfsTransportConfig cfg{};
+    cfg.use_tcp = true;
+    cfg.timeout_ticks = 200u;
+    cfg.max_retransmits = 3u;
+
+    ScriptedNetBackend net{};
+    NfsSocketSession sess{};
+    NfsSocketSessionInit(&sess, net.MakeOps(), cfg);
+    EXPECT_TRUE(NfsSocketSessionOpen(&sess, server_ip, kPortmapDefaultPort));
+    EXPECT_TRUE(AdapterCall(&sess, req, req_len));
+
+    net.eof_recvs = 1u;
+    net.silent_until = net.ticks + 1000000u;
+    u64 before = net.ticks;
+    EXPECT_FALSE(AdapterCall(&sess, req, req_len));
+    EXPECT_TRUE(net.ticks - before <= cfg.timeout_ticks + 4u);
+
+    // Calls every 0.1 s for a minute of idle time: each is over within one window,
+    // and together they block for less than a quarter of the time.
+    u64 blocked = 0u;
+    u64 longest = 0u;
+    const u64 start = net.ticks;
+    for (u32 i = 0u; i < 600u; ++i)
+    {
+        net.ticks += 10u;
+        before = net.ticks;
+        EXPECT_FALSE(AdapterCall(&sess, req, req_len));
+        const u64 took = net.ticks - before;
+        blocked += took;
+        longest = (took > longest) ? took : longest;
+    }
+    EXPECT_TRUE(longest <= cfg.timeout_ticks);
+    EXPECT_TRUE(blocked * 4u <= net.ticks - start);
+    EXPECT_TRUE(blocked > 0u); // it did look for the server
+
+    // Back again: the mount recovers within a few seconds.
+    net.silent_until = 0u;
+    net.ticks += 1000u;
+    EXPECT_TRUE(AdapterCall(&sess, req, req_len));
+    NfsSocketSessionClose(&sess);
+}
+
+// 6e. `mount -u` during an outage: the call in flight stops at the connect it is
+// in instead of using up its retries.
+void TestUnregisterEndsTheReconnects()
+{
+    NfsResetMounts();
+    auto srv = std::make_unique<NfsLoopbackServer>();
+    NfsLoopbackInit(srv.get(), "/export", /*use_record_marking=*/true);
+    ScriptedNetBackend net{};
+    net.loopback_srv = srv.get();
+    NfsTransportConfig cfg{};
+    cfg.server_port = 2049u;
+    cfg.mount_port = 20048u;
+    NfsSocketSession sess{};
+    const u32 mh = NfsMountWithSession(&sess, net.MakeOps(), Ipv4Address{{127u, 0u, 0u, 1u}}, "127.0.0.1", "gone",
+                                       "/mnt/gone", "/export", cfg);
+    EXPECT_NE(mh, kNfsInvalidHandle);
+    NfsDirEntry st{};
+    EXPECT_TRUE(NfsStatPath(mh, "/", &st));
+
+    bool unregistered = false;
+    std::thread detacher;
+    net.eof_recvs = 1u;
+    net.refuse_until = net.ticks + 100000u;
+    net.on_refused = [&]
+    {
+        if (!detacher.joinable())
+        {
+            detacher = std::thread([&] { unregistered = NfsUnregisterMount(mh); });
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        }
+    };
+    EXPECT_FALSE(NfsStatPath(mh, "/", &st));
+    EXPECT_TRUE(detacher.joinable());
+    if (detacher.joinable())
+    {
+        detacher.join();
+    }
+    EXPECT_TRUE(unregistered);
+    EXPECT_EQ(net.refused_counter, 1u);
+    NfsSocketSessionClose(&sess);
+}
+
 void TestNfsTransportSelfTest()
 {
     g_crypto_serial.clear();
@@ -1142,6 +1253,8 @@ int main()
     TestTimeoutBoundsAndExhaustion();
     TestLoopbackIntegrationMountReadWriteReaddir();
     TestTcpSessionSurvivesServerRestart();
+    TestTcpSessionWithASilentServer();
+    TestUnregisterEndsTheReconnects();
     TestNfsTransportSelfTest();
     return duetos_host_test::finish_main("nfs_transport_wave21");
 }
