@@ -188,15 +188,14 @@ the audible result is unverified (DuetOS audio is QEMU-smoke-only).
   microphone running until it exits, because there is no capture-close
   syscall yet.
 - **Capture is cap-gated.** `SYS_AUDIO_READ` and the capture ops of
-  `SYS_AUDIO_DEVICE_INFO` require `kCapInput`
+  `SYS_AUDIO_DEVICE_INFO` require `kCapAudioCapture`
   (`kernel/syscall/audio_syscall.cpp`); without it the caller sees no
   capture device and the microphone is never started. The refusal is not
   counted as a sandbox denial, so a polling capless app is not killed.
   Playback is ungated by design: it is an output, each process mixes only
   through its own producer cursor (it cannot read, overwrite or silence
   another producer), and the per-process mixer volume / mute lets the user
-  silence any process. GAP: capture shares `kCapInput` until a dedicated
-  capture cap exists. See [Capabilities](../security/Capabilities.md).
+  silence any process. See [Capabilities](../security/Capabilities.md).
 - **No format conversion / sample-rate conversion.** Producers
   must submit S16LE / 48 kHz / stereo.
 
