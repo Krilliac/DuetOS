@@ -270,6 +270,10 @@ entry sweep).
   page for all mappings (`-EINVAL` on private memory, `-EACCES` when read-only).
   GAP: an `mremap` that has to move shared pages is `-EINVAL`, because the move
   copies; `MADV_REMOVE` punches no hole into a mapped regular file.
+- *`brk` gives memory back.* Lowering the break unmaps the pages above it,
+  returns their cgroup charge and zeroes the rest of the last kept page, so a
+  heap that grows again reads zeros. A sealed (`mseal`) page in the way leaves
+  the break where it was.
 
 Host tests: `test_linux_vm_range_walks`, `test_linux_shared_pages`,
 `test_linux_brk_shrink` (the whole `syscall_mm.cpp` on a model address space,

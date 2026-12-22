@@ -706,10 +706,13 @@ i64 DoMprotect(u64 addr, u64 len, u64 prot)
     return 0;
 }
 
-// Linux: brk(addr). Three cases:
+// Linux: brk(addr). Four cases:
 //   addr == 0 -> return current brk (the `sbrk(0)` query path).
 //   addr < linux_brk_base -> ignore, return current. Linux
 //     doesn't shrink past the initial segment end.
+//   addr < linux_brk_current -> unmap the pages above it and zero the
+//     rest of the last page that stays, so memory the heap grows into
+//     again reads as zeros. An mseal'ed page in the way refuses the call.
 //   addr > linux_brk_current -> map fresh RW+U+NX pages to extend
 //     the heap; return the new brk on success. Allocation failure
 //     partway through is "treat as unchanged", which is what Linux
@@ -789,6 +792,32 @@ i64 DoBrk(u64 new_brk)
                 return static_cast<i64>(p->linux_brk_current);
             }
             ++mapped_pages;
+        }
+    }
+    else if (new_brk < p->linux_brk_current)
+    {
+        const u64 first_page = new_brk & ~(mm::kPageSize - 1);
+        if (LinuxIsRangeSealed(p->pid, first_page, cur_aligned - first_page))
+            return static_cast<i64>(p->linux_brk_current);
+        if (new_aligned < cur_aligned)
+        {
+            u64 owned_unmapped = 0;
+            const bool cleared =
+                PrepareFixedTargetRange(p, new_aligned, cur_aligned - new_aligned, nullptr, &owned_unmapped);
+            const u32 cg_pid = (p->pid > 0 && p->pid <= 0xFFFFFFFFULL) ? static_cast<u32>(p->pid) : 0u;
+            if (owned_unmapped > 0)
+                LinuxCgroupUnchargePidMemoryClamped(cg_pid, owned_unmapped * mm::kPageSize);
+            if (!cleared)
+                return static_cast<i64>(p->linux_brk_current);
+        }
+        u8 zeros[256] = {};
+        const u64 tail_end = p->linux_brk_current < new_aligned ? p->linux_brk_current : new_aligned;
+        for (u64 va = new_brk; va < tail_end;)
+        {
+            const u64 chunk = (tail_end - va < sizeof(zeros)) ? (tail_end - va) : sizeof(zeros);
+            // The program may have unmapped or write-protected its own page.
+            (void)mm::CopyToUser(reinterpret_cast<void*>(va), zeros, chunk);
+            va += chunk;
         }
     }
     p->linux_brk_current = new_brk;
