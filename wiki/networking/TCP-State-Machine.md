@@ -119,6 +119,8 @@ peer MAC, `ts_recent` or the keep-alive state, or delivers data or a FIN. One
 without an ACK flag is dropped in silence. One with an unacceptable ACK is
 answered with our current state, at most ten times in five seconds per
 connection, so two ends that disagree cannot answer each other for ever.
+`tcp::Stats` counts these drops: `dst_not_ours`, `ack_missing`,
+`ack_unacceptable` and `ack_replies_suppressed`.
 
 ### Close, the deferred FIN, and leaving the FIN states
 
@@ -193,8 +195,10 @@ networking, release-lab build): 1.7 MiB/s with one-tick sleeps, about
 NIC RX ──> NetStackInjectRx ──> Ipv4HandleIncoming
                                        │
                                        ▼
-                              tcp::OnSegment(iface, mac, ip, hdr, len, ce)
+                         tcp::OnSegment(iface, mac, src, dst, hdr, len, ecn)
                                        │
+                                       ▼  dst is our address?  ── no ──> drop, no reply
+                                       │ yes
                                        ▼  exact 5-tuple match?
                             ┌──────────┴──────────┐
                           yes                    no

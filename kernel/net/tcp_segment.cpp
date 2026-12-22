@@ -1490,7 +1490,10 @@ static void AnswerUnacceptableAck(Tcb& t)
         t.ack_replies = 0;
     }
     if (t.ack_replies >= kAckRepliesPerRound)
+    {
+        ++g_stats.ack_replies_suppressed;
         return;
+    }
     ++t.ack_replies;
     SendSegment(t, kFlagAck, t.snd_nxt, t.rcv_nxt, nullptr, 0);
 }
@@ -1664,17 +1667,22 @@ void DeliverSegment(u32 idx, const MacAddress& peer_mac, Ipv4Address peer_ip, co
     // it can touch anything. Without this a sender who only hits the receive window could move the peer MAC and
     // TS.Recent, keep a dead peer alive, and feed the reader data or a FIN.
     if ((flags & kFlagAck) == 0)
+    {
+        ++g_stats.ack_missing;
         return;
+    }
     if (t.state == State::SynRcvd)
     {
         if (ack != t.snd_nxt)
         {
+            ++g_stats.ack_unacceptable;
             ResetUnacceptableHandshakeAck(t, ack);
             return;
         }
     }
     else if (!SegmentAckAcceptable(t, ack))
     {
+        ++g_stats.ack_unacceptable;
         AnswerUnacceptableAck(t);
         return;
     }
@@ -2263,11 +2271,15 @@ void OnSegment(u32 iface_index, const MacAddress& peer_mac, Ipv4Address peer_ip,
     if (!interface_guard)
         return;
     const NetInterfaceSnapshot& interface = interface_guard.snapshot();
-    // The firewall judged the segment by the destination it carries, so it may only reach what lives at that address.
-    if (IpZero(interface.ip) || !IpEq(dst_ip, interface.ip))
-        return;
     auto lock_flags = sync::SpinLockAcquire(g_tcb_lock);
     ++g_stats.segs_rx;
+    // The firewall judged the segment by the destination it carries, so it may only reach what lives at that address.
+    if (IpZero(interface.ip) || !IpEq(dst_ip, interface.ip))
+    {
+        ++g_stats.dst_not_ours;
+        sync::SpinLockRelease(g_tcb_lock, lock_flags);
+        return;
+    }
     const u16 src_port = (u16(tcp[0]) << 8) | u16(tcp[1]);
     const u16 dst_port = (u16(tcp[2]) << 8) | u16(tcp[3]);
     const u32 seq = (u32(tcp[4]) << 24) | (u32(tcp[5]) << 16) | (u32(tcp[6]) << 8) | u32(tcp[7]);

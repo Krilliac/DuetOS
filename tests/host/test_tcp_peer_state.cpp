@@ -181,6 +181,7 @@ int TestForeignDestinationIsNotOurs()
     Conn c;
     ASSERT_TRUE(OpenConn(c, 9200, 50200, 0x1000));
     const u32 tcbs = TcbsInUse();
+    const u64 not_ours = tcp::StatsRead().dst_not_ours;
     for (const Ipv4Address& dst : foreign)
     {
         g_frames.clear();
@@ -193,6 +194,8 @@ int TestForeignDestinationIsNotOurs()
         InjectTcp(kPeerIp, 50200, 9200, c.p.snd_nxt, c.p.host_iss + 1, kAck, 65535, nullptr, 0, &byte, 1, dst);
         EXPECT_EQ(tcp::RecvPendingBytes(c.id), 0u);
     }
+
+    EXPECT_EQ(tcp::StatsRead().dst_not_ours - not_ours, 3u * 4u);
 
     // A deny rule for our own address holds, whatever destination the segment carries.
     firewall::Rule deny{};
@@ -218,6 +221,28 @@ int TestForeignDestinationIsNotOurs()
     InjectTcp(kPeerIp, 50204, 9200, 0x4000, 0, kSyn, 65535, nullptr, 0, nullptr, 0);
     EXPECT_EQ(g_frames.size(), 1u);
     CloseConn(c);
+    return 0;
+}
+
+// An interface that has no address yet owns no destination, 0.0.0.0 included.
+int TestInterfaceWithoutAddressTakesNothing()
+{
+    ResetStack();
+    constexpr Ipv4Address kNoIp{};
+    (void)NetStackUnbindInterface(g_binding, 100);
+    g_binding = kInvalidNetInterfaceBinding;
+    ASSERT_TRUE(NetStackBindInterfaceOwned(0, kHostMac, kNoIp, RecordTx, nullptr, &g_binding));
+    ArpInsert(0, kPeerIp, kPeerMac);
+    const tcp::TcbId lid = tcp::Listen(0, kAnyIp, 9250, 4);
+    ASSERT_TRUE(lid != tcp::kInvalidTcbId);
+    const u32 tcbs = TcbsInUse();
+    const u64 not_ours = tcp::StatsRead().dst_not_ours;
+    g_frames.clear();
+    InjectTcp(kPeerIp, 50250, 9250, 0x1000, 0, kSyn, 65535, nullptr, 0, nullptr, 0, kNoIp);
+    EXPECT_EQ(g_frames.size(), 0u);
+    EXPECT_EQ(TcbsInUse(), tcbs);
+    EXPECT_EQ(tcp::StatsRead().dst_not_ours - not_ours, 1u); // it got as far as TCP
+    tcp::Close(lid);
     return 0;
 }
 
@@ -297,12 +322,16 @@ int TestBadAckLeavesPeerStateAlone()
         t.keepalive_on = true;
         t.keepalive_unanswered = 3;
         t.keepalive_deadline = 77;
+        const tcp::Stats before = tcp::StatsRead();
 
         Deliver(c, kOtherMac, r, bad.ack, bad.flags, 1000 + 0x40000000u, nullptr, 0);
         EXPECT_EQ(t.ts_recent, 1000u);
         EXPECT_TRUE(std::memcmp(t.peer_mac.octets, kPeerMac.octets, 6) == 0);
         EXPECT_EQ(t.keepalive_unanswered, 3);
         EXPECT_EQ(t.keepalive_deadline, 77u);
+        const tcp::Stats after = tcp::StatsRead();
+        EXPECT_EQ(after.ack_missing - before.ack_missing, 1u - bad.replies);
+        EXPECT_EQ(after.ack_unacceptable - before.ack_unacceptable, bad.replies);
         EXPECT_EQ(g_frames.size(), bad.replies);
         if (bad.replies == 1 && g_frames.size() == 1)
         {
@@ -400,6 +429,7 @@ int TestBadAckRepliesAreBounded()
     ASSERT_TRUE(OpenConn(c, 9500, 50500, 0x1000));
     PlaceSendWindow(c);
     const u32 r = c.t().rcv_nxt;
+    const u64 held_back = tcp::StatsRead().ack_replies_suppressed;
     for (u32 i = 0; i < 100; ++i)
         Deliver(c, kPeerMac, r, kNxt + 1, kAck, 0, nullptr, 0);
     EXPECT_EQ(g_frames.size(), 10u);
@@ -407,6 +437,7 @@ int TestBadAckRepliesAreBounded()
     for (u32 i = 0; i < 100; ++i)
         Deliver(c, kPeerMac, r, kNxt + 1, kAck, 0, nullptr, 0);
     EXPECT_EQ(g_frames.size(), 20u);
+    EXPECT_EQ(tcp::StatsRead().ack_replies_suppressed - held_back, 180u);
     // Good data is still taken while replies are held back.
     const u8 byte = 'x';
     Deliver(c, kPeerMac, r, kUna, kAck, 0, &byte, 1);
@@ -445,6 +476,8 @@ int main()
     if (TestLastSlotKeepsItsHashChain() != 0)
         return 1;
     if (TestForeignDestinationIsNotOurs() != 0)
+        return 1;
+    if (TestInterfaceWithoutAddressTakesNothing() != 0)
         return 1;
     if (TestBadAckLeavesPeerStateAlone() != 0)
         return 1;
