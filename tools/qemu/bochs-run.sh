@@ -161,8 +161,8 @@ BOCHSRC="${BUILD_DIR}/bochs-${SMOKE_PROFILE}.bxrc"
 #                               a `nogui` mode; `term` is the closest
 #                               equivalent (no X11 / SDL dependency).
 #   * sound: dummy drivers    : the PC speaker opens the host's sound device by
-#                               default; on a host without one (CI runners) Bochs
-#                               2.8 aborts there, before the guest runs.
+#                               default; on a host without one Bochs 2.8 aborts
+#                               there, before the guest runs (2.7 only complains).
 #   * com1 mode=file          : serial COM1 → SERIAL_LOG, mirroring
 #                               QEMU's -serial stdio capture.
 #   * boot: cdrom             : auto-boot the smoke ISO via GRUB's

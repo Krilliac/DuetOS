@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Behavioural test of tools/qemu/bochs-run.sh with a stub Bochs (no emulator needed). Pins:
-  - the generated config sends sound to Bochs's dummy driver: a host without a sound card (every CI runner) aborts
-    Bochs ("buffer overflow detected") before the guest runs otherwise;
-  - Bochs gets a terminal type its text display knows, whatever the caller's TERM is;
+  - the generated config sends sound to Bochs's dummy driver: on a host without a sound card Bochs 2.8 aborts
+    ("buffer overflow detected") before the guest runs otherwise;
+  - Bochs gets a terminal type its text display knows, whatever the caller's TERM is (in CI it exited on "unknown");
   - a Bochs that dies at once ends the script with its status, and leaves no process behind;
   - once the sentinel or a kernel panic is in the serial log Bochs is stopped, also when it ignores SIGTERM.
 """

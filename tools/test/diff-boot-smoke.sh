@@ -258,7 +258,8 @@ run_row() {
             rc=$?
             ;;
         bochs)
-            # Its own limit: the row cannot finish yet (see below), so it must
+            # Its own limit: the row cannot finish yet (see row D at the
+            # top; the time is up before that panic), so it must
             # not spend the matrix's DUETOS_TIMEOUT.
             DUETOS_TIMEOUT="${DUETOS_BOCHS_TIMEOUT:-90}" \
             DUETOS_BOCHS_CPU="${cpu}" \

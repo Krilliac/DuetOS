@@ -95,6 +95,7 @@ def run(case_env: dict[str, str]) -> tuple[int, str]:
         env["PATH"] = str(stubs) + os.pathsep + env.get("PATH", "")
         env["DUETOS_DIFF_PROFILE_SCRIPT"] = str(stubs / "profile.sh")
         env["DUETOS_DIFF_BOCHS_SCRIPT"] = str(stubs / "bochs.sh")
+        env.pop("DUETOS_BOCHS_TIMEOUT", None)
         env.update(case_env)
         p = subprocess.run(
             ["bash", str(SCRIPT), "bringup", str(bindir)],

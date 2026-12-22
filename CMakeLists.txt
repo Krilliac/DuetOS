@@ -654,8 +654,8 @@ add_test(NAME duetos-diff-boot-smoke
 )
 set_tests_properties(duetos-diff-boot-smoke PROPERTIES
     LABELS "smoke;boot;differential"
-    # Generous outer timeout: 4 rows x 480s inner cap each = 32 min
-    # worst case; 2400s gives headroom for the verifier passes too.
+    # Generous outer timeout: 3 QEMU rows x 480s inner cap + 90s for
+    # the Bochs row = 26 min worst case; 2400s gives headroom for the verifier passes too.
     # Real wall clock under KVM is ~30s; under TCG, 5-15 min.
     TIMEOUT 2400
     # Exit 3 from diff-boot-smoke.sh means a prerequisite is

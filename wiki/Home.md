@@ -99,7 +99,7 @@ DuetOS is licensed under the terms in [`LICENSE`](../LICENSE).
 | STUB markers | 38 |
 | GAP markers | 393 |
 | Wiki pages | 145 |
-| *Last synced* | *2026-12-22 16:58* |
+| *Last synced* | *2026-12-22 17:02* |
 <!-- /AUTO:stats -->
 
 _Run `docs/sync-wiki.sh sync` to refresh this block from the live tree._
