@@ -137,7 +137,7 @@ struct FakeSvga
     std::vector<u8> dac = std::vector<u8>(768u, 0x3Fu);
     u32 dac_at = 0u;
     bool refuse_disable = false;
-    u32 refresh_in = 0u; // the host refreshes its window at this ENABLE read
+    u32 refresh_in = 0u;            // the host refreshes its window at this ENABLE read
     bool forgets_on_enable = false; // the VGA half keeps the memory it was given
 
     u32 PitchBytes() const
