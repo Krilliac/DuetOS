@@ -55,7 +55,7 @@ std::mutex g_sched;
 thread_local Task* t_self = nullptr;
 std::atomic<u64> g_next_tid{1};
 std::atomic<int> g_live_objects{0};
-std::atomic<int> g_blocks{0}; // how often any task went to sleep
+std::atomic<int> g_blocks{0}; // how often any task slept on something other than a mutex
 std::mutex g_kobject;
 /// Set by a task whose MutexUnlock must not return before the flag is true:
 /// an interrupt that lands right after the unlock and lasts that long.
@@ -127,7 +127,6 @@ WaitQueueBlockResult BlockLocked(std::unique_lock<std::mutex>& lock, WaitQueue* 
     if (cancellable && self->killed)
         return WaitQueueBlockResult::Cancelled;
     Enqueue(wq, self);
-    ++g_blocks;
     const auto done = [&] { return self->woken || (cancellable && self->killed); };
     // The largest tick counts mean "forever"; keep them inside chrono's range.
     if (!timed || ticks > 1000000)
@@ -138,6 +137,16 @@ WaitQueueBlockResult BlockLocked(std::unique_lock<std::mutex>& lock, WaitQueue* 
         return cancellable && self->killed ? WaitQueueBlockResult::Cancelled : WaitQueueBlockResult::Woken;
     Dequeue(self);
     return cancellable && self->killed ? WaitQueueBlockResult::Cancelled : WaitQueueBlockResult::TimedOut;
+}
+
+/// A sleep a polling waiter would repeat. Sleeping on a mutex is not one: a
+/// woken waiter may find its waker still inside the object's lock.
+WaitQueueBlockResult ParkLocked(std::unique_lock<std::mutex>& lock, WaitQueue* wq, bool timed, u64 ticks,
+                                bool cancellable)
+{
+    if (!(cancellable && t_self->killed))
+        ++g_blocks;
+    return BlockLocked(lock, wq, timed, ticks, cancellable);
 }
 
 void UnlockLocked(sched::Mutex* m)
@@ -237,7 +246,7 @@ bool WaitQueueBlockIfSequenceUnchanged(WaitQueue* wq, const u64* sequence, u64 o
     std::unique_lock<std::mutex> lock(g_sched);
     if (__atomic_load_n(sequence, __ATOMIC_ACQUIRE) != observed)
         return false;
-    return BlockLocked(lock, wq, false, 0, false) == WaitQueueBlockResult::Woken;
+    return ParkLocked(lock, wq, false, 0, false) == WaitQueueBlockResult::Woken;
 }
 WaitQueueBlockResult WaitQueueBlockIfSequenceUnchangedCancellable(WaitQueue* wq, const u64* sequence, u64 observed)
 {
@@ -245,7 +254,7 @@ WaitQueueBlockResult WaitQueueBlockIfSequenceUnchangedCancellable(WaitQueue* wq,
     std::unique_lock<std::mutex> lock(g_sched);
     if (__atomic_load_n(sequence, __ATOMIC_ACQUIRE) != observed)
         return WaitQueueBlockResult::SequenceChanged;
-    return BlockLocked(lock, wq, false, 0, true);
+    return ParkLocked(lock, wq, false, 0, true);
 }
 WaitQueueBlockResult WaitQueueBlockIfSequenceUnchangedTimeoutCancellable(WaitQueue* wq, const u64* sequence,
                                                                          u64 observed, u64 ticks)
@@ -254,7 +263,7 @@ WaitQueueBlockResult WaitQueueBlockIfSequenceUnchangedTimeoutCancellable(WaitQue
     std::unique_lock<std::mutex> lock(g_sched);
     if (__atomic_load_n(sequence, __ATOMIC_ACQUIRE) != observed)
         return WaitQueueBlockResult::SequenceChanged;
-    return BlockLocked(lock, wq, true, ticks, true);
+    return ParkLocked(lock, wq, true, ticks, true);
 }
 void MutexLock(Mutex* m)
 {
@@ -324,7 +333,7 @@ WaitQueueBlockResult CondvarWaitTimeoutCancellable(Condvar* cv, Mutex* m, u64 ti
 {
     std::unique_lock<std::mutex> lock(g_sched);
     UnlockLocked(m);
-    const WaitQueueBlockResult r = BlockLocked(lock, &cv->waiters, true, ticks, true);
+    const WaitQueueBlockResult r = ParkLocked(lock, &cv->waiters, true, ticks, true);
     LockLocked(lock, m);
     return r;
 }
