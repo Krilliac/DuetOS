@@ -1451,8 +1451,9 @@ void DesktopApplyBspTiling();
 ///      mode, or a recovery that landed elsewhere),
 ///      `DesktopRelayoutAfterModeChange` with the geometry on entry.
 /// Returns the coordinator's result. `*out_geometry_changed` (optional) is
-/// true iff the geometry changed: the new surface holds no frame yet, so
-/// the caller must compose (or let the ui-ticker do it).
+/// true iff the geometry changed: the new surface holds no frame yet (it
+/// was filled with black here), so the caller must compose (or let the
+/// ui-ticker do it).
 /// Caller holds CompositorLock, is the only compositor user (true while it
 /// holds the lock) and is outside a compose pass. The compositor's own
 /// buffers are allocated by the next compose, at the new size. On

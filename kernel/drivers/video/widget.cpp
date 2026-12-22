@@ -6758,6 +6758,13 @@ gpu::DisplaySetModeResult DesktopSetResolution(u32 width, u32 height, bool* out_
     const bool changed = after.width != before.width || after.height != before.height;
     if (changed)
     {
+        // The switch keeps the video memory (bochs_vbe.cpp: a mode set must
+        // not flash), and a new virtio-gpu backing holds whatever its frames
+        // held. Until the next compose that is the old picture at the new
+        // pitch. Black instead, whoever paints next and whenever. The compose
+        // buffers are gone, so this goes to the live surface.
+        FramebufferClear(0x00000000u);
+        FramebufferPresent();
         DesktopRelayoutAfterModeChange(before.width, before.height);
     }
     if (out_geometry_changed != nullptr)

@@ -353,6 +353,15 @@ constinit u32 g_prev_h = 0;
 // The K key is not held back: it is not the key that applied.
 constinit u64 g_keep_click_from_ticks = 0;
 
+// The trial asks for the frames nothing else would give it
+// (SettingsDisplayTrialFrameDue). Owed: Settings changed the resolution and
+// the new surface holds no picture. The other two are what the keep line
+// read when a frame was last asked for: the whole seconds left (~0 while no
+// trial is pending) and whether a click counted yet.
+constinit bool g_trial_frame_owed = false;
+constinit u64 g_trial_frame_seconds = ~0ULL;
+constinit bool g_trial_frame_click_live = false;
+
 // The double-click time or one second, whichever is longer: a display also
 // needs a moment to show the new mode.
 u64 KeepClickGuardTicks()
@@ -390,7 +399,12 @@ void ApplySelectedResolutionMode()
     // The windows as they are now come back with the mode (widget.h).
     duetos::drivers::video::DesktopLayoutHoldBegin();
     // Switches and re-lays the windows out (widget.h).
-    const DisplaySetModeResult mode_res = duetos::drivers::video::DesktopSetResolution(m.width, m.height, nullptr);
+    bool geometry_changed = false;
+    const DisplaySetModeResult mode_res =
+        duetos::drivers::video::DesktopSetResolution(m.width, m.height, &geometry_changed);
+    // The new surface is black until somebody composes. The key reader does
+    // after every key; a mouse packet composes only for what it knows about.
+    g_trial_frame_owed = g_trial_frame_owed || geometry_changed;
     const bool applied =
         mode_res == DisplaySetModeResult::kApplied || mode_res == DisplaySetModeResult::kAppliedDegradedMirrors;
     if (applied)
@@ -2309,6 +2323,26 @@ bool SettingsDisplayTrialTick()
         KLOG_WARN("settings/display", "resolution revert failed; unconfirmed mode stays live");
     }
     return geometry_changed;
+}
+
+bool SettingsDisplayTrialFrameDue()
+{
+    const bool owed = g_trial_frame_owed;
+    g_trial_frame_owed = false;
+    if (!g_pending)
+    {
+        g_trial_frame_seconds = ~0ULL;
+        return owed;
+    }
+    // What the keep line shows: the seconds, and a statement until the
+    // click guard has run out, the prompt after it.
+    const u64 seconds = RevertSecondsLeft();
+    const bool click_live = ::duetos::arch::TimerTicks() >= g_keep_click_from_ticks;
+    if (seconds == g_trial_frame_seconds && click_live == g_trial_frame_click_live)
+        return owed;
+    g_trial_frame_seconds = seconds;
+    g_trial_frame_click_live = click_live;
+    return true;
 }
 
 bool SettingsDisplaySavedMode(duetos::u32* width, duetos::u32* height)

@@ -200,6 +200,17 @@ bool SettingsDisplayRevertTick();
 /// the user may be unable to read.
 bool SettingsDisplayTrialTick();
 
+/// True when Settings > Display wants a frame nothing else would give it;
+/// asking takes the request. Once after Settings changed the resolution
+/// (the new surface is black), and while a resolution is on trial each time
+/// its keep line would read differently: a whole second less, or the click
+/// guard ran out and the statement turns into the prompt. Two loads when
+/// nothing is pending. Caller holds CompositorLock, is outside a compose
+/// pass, and composes the desktop if the desktop owns the screen. The
+/// win-timer task asks at 20 Hz; the mouse reader asks at the end of a
+/// packet that composed nothing, so a click on Apply paints at once.
+bool SettingsDisplayTrialFrameDue();
+
 /// The resolution the user confirmed with Keep (or that the session file
 /// carried in), for SessionRestoreSave's `display.mode=WxH` line. False
 /// when there is none; a mode that was applied but not confirmed is never

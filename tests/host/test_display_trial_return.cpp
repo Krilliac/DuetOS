@@ -605,6 +605,9 @@ u64 g_revert_deadline_ticks = 0;
 u32 g_prev_w = 0;
 u32 g_prev_h = 0;
 u64 g_keep_click_from_ticks = 0;
+bool g_trial_frame_owed = false;
+u64 g_trial_frame_seconds = ~0ULL;
+bool g_trial_frame_click_live = false;
 SavedDisplayMode g_saved{};
 // The row and the action line the pointer was last seen on.
 [[maybe_unused]] u32 g_hovered_mode = 0xFFFFFFFFU;
@@ -640,6 +643,7 @@ bool RestoreSavedModeTick()
 
 #include "dtr_revert_tick.inc"
 #include "dtr_trial_tick.inc"
+#include "dtr_trial_frame_due.inc"
 
 namespace
 {
@@ -731,6 +735,9 @@ void ResetSettings()
     g_prev_w = 0;
     g_prev_h = 0;
     g_keep_click_from_ticks = 0;
+    g_trial_frame_owed = false;
+    g_trial_frame_seconds = ~0ULL;
+    g_trial_frame_click_live = false;
     g_saved = SavedDisplayMode{};
 }
 } // namespace duetos::apps::settings

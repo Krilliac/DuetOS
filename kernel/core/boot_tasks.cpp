@@ -6312,10 +6312,13 @@ void MouseReaderTask(void*)
 
         // Single change-gated recompose for open overlays, hover transitions,
         // or deferred non-press updates (wheel volume, outside-flyout close).
+        // Last, and only when nothing else composed: a click in Settings
+        // changed the resolution, and the new surface holds no frame.
         if (!drag.active && !composed_this_iter &&
             (need_compose || alt_tab_hover_changed || quick_hover_changed || aero_start_hover_changed ||
              duet_start_hover_changed || top_strip_hover_changed || snap_grid_hover_changed || osk_hover_changed ||
-             (duetos::drivers::video::MenuIsOpen() && menu_hover_changed) || icon_hover_changed))
+             (duetos::drivers::video::MenuIsOpen() && menu_hover_changed) || icon_hover_changed ||
+             duetos::apps::settings::SettingsDisplayTrialFrameDue()))
         {
             duetos::drivers::video::CursorHide();
             duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);
@@ -6415,6 +6418,9 @@ void WinTimerTickerTask(void*)
         // it reaches the display, this one takes no lock but this one.
         // Outside a compose pass, as the switch requires.
         const bool trial_returned = duetos::apps::settings::SettingsDisplayTrialTick();
+        // The keep line of a trial counts its seconds down. Nothing else
+        // composes while the pointer rests, so it asks for its frames here.
+        const bool trial_frame_due = duetos::apps::settings::SettingsDisplayTrialFrameDue();
         duetos::drivers::video::WindowTimerTick();
         const bool anim_stepped = duetos::drivers::video::WindowAnimateStepAll();
         const duetos::u8 quake_prog = duetos::drivers::video::QuakeShellAnimProgress();
@@ -6449,6 +6455,10 @@ void WinTimerTickerTask(void*)
         else
         {
             next_sleep = kIdlePollTicks;
+            if (trial_frame_due && !gate_active && !is_tty)
+            {
+                duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);
+            }
         }
         duetos::drivers::video::CompositorUnlock();
     }

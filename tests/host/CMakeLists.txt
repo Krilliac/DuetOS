@@ -11759,6 +11759,7 @@ fuvm_extract_span(display_trial_return apps/settings_display.cpp "        const 
 fuvm_extract_span(display_trial_return core/boot_tasks.cpp "        if (!drag.active && !composed_this_iter &&\n" "            composed_this_iter = true;\n        }\n" dtr_mouse_packet_compose)
 host_kernel_function(display_trial_return apps/settings_display.cpp "bool SettingsDisplayRevertTick" dtr_revert_tick)
 host_kernel_function(display_trial_return apps/settings_display.cpp "bool SettingsDisplayTrialTick" dtr_trial_tick)
+host_kernel_function(display_trial_return apps/settings_display.cpp "bool SettingsDisplayTrialFrameDue" dtr_trial_frame_due)
 fuvm_extract_span(display_trial_return apps/settings_display.cpp "        else if (hit_mode_action && was_mode_action)\n" "            changed = true;\n        }\n" dtr_action_click)
 host_kernel_function(display_trial_return drivers/video/widget.cpp "void RelayoutDesktopForGeometry" dtr_relayout_for_geometry)
 host_kernel_function(display_trial_return drivers/video/widget.cpp "WindowLayout WindowLayoutOf" dtr_window_layout_of)
