@@ -523,9 +523,15 @@ class DesktopInputWiring(unittest.TestCase):
             inject_mouse.index("pk.source = input::InputSource::Remote;"),
             inject_mouse.index("input::MouseInjectPacket(pk);"),
         )
-        # The broker's wake is the no-op sentinel, not a key.
+        # The broker's wake is the no-op sentinel, not a key. Its prompt, ended by the login gate, re-queues the event
+        # it read, unchanged (const), like the secure screen above.
         broker = (ROOT / "kernel" / "security" / "broker.cpp").read_text(encoding="utf-8")
-        self.assertEqual(broker.count("KeyboardInjectEvent("), 1)
+        self.assertEqual(broker.count("KeyboardInjectEvent("), 2)
+        self.assertRegex(
+            broker,
+            r"bool PromptYieldsToGate\(const duetos::drivers::input::KeyEvent& ev,[^)]*\)\s*\{[^{}]*"
+            r"duetos::drivers::input::KeyboardInjectEvent\(ev\);",
+        )
         self.assertRegex(
             broker,
             r"wake\.code = duetos::drivers::input::kKeyNone;\s*wake\.is_release = false;\s*"

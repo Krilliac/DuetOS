@@ -291,6 +291,7 @@ bool g_prompt_saw_remote = false;
 #include "lg_bsp_gui_prompt_view.inc"
 #include "lg_bsp_paint_gui_prompt.inc"
 #include "lg_bsp_paint_gui_prompt_thunk.inc"
+#include "lg_bsp_yields_to_gate.inc"
 #include "lg_bsp_default_prompt_gui.inc"
 #include "lg_bsp_default_prompt_cli.inc"
 #include "lg_bsp_deferred.inc"

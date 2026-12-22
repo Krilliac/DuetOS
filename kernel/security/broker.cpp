@@ -26,6 +26,7 @@
 #include "security/broker_cooldown.h"
 #include "security/event_ring.h"
 #include "security/grace.h"
+#include "security/login.h"
 #include "security/rbac.h"
 #include "security/secure_attention.h"
 #include "security/secure_attention_policy.h"
@@ -69,6 +70,22 @@ constexpr u32 kPwBufSize = 64;
 extern u64 g_kbd_reader_tid;
 bool RunPromptDeferred(const char* reason, const char* origin, char* out_pw, u32 buf_size);
 
+// Another task raised the sign-in gate (idle lock, a logout on another line)
+// while a prompt reads the keyboard. The gate is what the user sees, so the key
+// is for it: hand it back to the reader (as the secure screen's menu does) and
+// wipe the entry. The caller ends as cancelled. A Secure Attention press is
+// dropped; the compose that follows repaints the gate.
+bool PromptYieldsToGate(const duetos::drivers::input::KeyEvent& ev, char* out_pw, u32 out_pw_cap)
+{
+    if (!duetos::core::LoginIsActive())
+        return false;
+    duetos::crypto::VolatileZero(out_pw, out_pw_cap);
+    if (ev.code != duetos::drivers::input::kKeySecureAttention)
+        duetos::drivers::input::KeyboardInjectEvent(ev);
+    duetos::arch::SerialWrite("[broker] prompt cancelled: the sign-in gate is up\n");
+    return true;
+}
+
 bool DefaultPromptCli(const char* reason, const char* origin, char* out_pw, u32 out_pw_cap)
 {
     using namespace duetos::drivers::video;
@@ -96,6 +113,8 @@ bool DefaultPromptCli(const char* reason, const char* origin, char* out_pw, u32 
             continue;
         if (ev.is_release)
             continue;
+        if (PromptYieldsToGate(ev, out_pw, out_pw_cap))
+            return false;
         if (ev.code == duetos::drivers::input::kKeySecureAttention)
         {
             // Ctrl+Alt+Del: the console is the kernel's own surface, so there
@@ -257,6 +276,8 @@ bool DefaultPromptGui(const char* reason, const char* origin, char* out_pw, u32 
             continue;
         if (ev.is_release)
             continue;
+        if (PromptYieldsToGate(ev, out_pw, out_pw_cap))
+            break;
         // On the secure screen only local keyboard keys act. A remote
         // injector (drsh desktop channel, virtio-console) or the on-screen
         // keyboard must not cancel, submit or edit the prompt: a remote Esc
@@ -527,9 +548,12 @@ bool BrokerKbdReaderPumpDeferred()
         StrCopyBounded(origin_local, g_deferred.origin, sizeof(origin_local));
     }
 
-    // Run the prompt — we're the legal Ps2KeyboardReadEvent consumer.
+    // Run the prompt — we're the legal Ps2KeyboardReadEvent consumer. Not
+    // while the sign-in gate is up: the gate is on the screen, and what the
+    // user types into it must not answer a request they cannot see. The
+    // request ends as cancelled.
     char pw_local[kPwBufSize] = {};
-    const bool ok = RunPrompt(reason_local, origin_local, pw_local, sizeof(pw_local));
+    const bool ok = !duetos::core::LoginIsActive() && RunPrompt(reason_local, origin_local, pw_local, sizeof(pw_local));
 
     // Hand the result back to the waiter.
     {
