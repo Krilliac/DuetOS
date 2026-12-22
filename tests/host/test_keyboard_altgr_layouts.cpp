@@ -16,6 +16,7 @@
 
 #include <deque>
 #include <initializer_list>
+#include <set>
 #include <string>
 
 namespace duetos::arch
@@ -310,6 +311,57 @@ void TestUsUnchanged()
     EXPECT_EQ(KeymapGlyph(kKeymapDefault, 0x80, false, false, false), 0);
 }
 
+// Reads scan codes to the Esc that ends them; returns the keys still down.
+std::multiset<u16> StillDown(KeyboardLayout layout, std::initializer_list<u8> bytes, int* presses = nullptr)
+{
+    Use(layout);
+    g_script.assign(bytes);
+    g_script.push_back(0x01);
+    g_script.push_back(0x81);
+    std::multiset<u16> down;
+    for (;;)
+    {
+        const KeyEvent ev = Ps2KeyboardReadEvent();
+        if (ev.code == kKeyEsc && ev.is_release)
+            break;
+        if (ev.code == kKeyNone || ev.code == kKeyEsc)
+            continue;
+        // One key for the key-state table, whatever the case.
+        const u16 key = ev.code >= 'A' && ev.code <= 'Z' ? u16(ev.code + 0x20) : ev.code;
+        if (ev.is_release)
+            down.erase(key);
+        else
+            down.insert(key);
+        if (presses != nullptr && !ev.is_release)
+            ++*presses;
+    }
+    return down;
+}
+
+// Shift or AltGr changes between a key's press and its release: the release
+// still names what the press sent.
+void TestReleaseNamesThePressedCode()
+{
+    // W, then AltGr, which has nothing on W.
+    EXPECT_TRUE(StillDown(KeyboardLayout::DE, {0x11, 0xE0, 0x38, 0x91, 0xE0, 0xB8}).empty());
+    // AltGr+Q types @; AltGr goes up first.
+    EXPECT_TRUE(StillDown(KeyboardLayout::DE, {0xE0, 0x38, 0x10, 0xE0, 0xB8, 0x90}).empty());
+    // Shift+2 types @, in both orders.
+    EXPECT_TRUE(StillDown(KeyboardLayout::US, {0x2A, 0x03, 0xAA, 0x83}).empty());
+    EXPECT_TRUE(StillDown(KeyboardLayout::US, {0x03, 0x2A, 0x83, 0xAA}).empty());
+    // The keyboard repeats Q after AltGr went up: @ ends, then q starts.
+    int presses = 0;
+    EXPECT_TRUE(StillDown(KeyboardLayout::DE, {0xE0, 0x38, 0x10, 0xE0, 0xB8, 0x10, 0x10, 0x90}, &presses).empty());
+    EXPECT_EQ(presses, 2);
+    // Repeats that change nothing, or only the case, all arrive.
+    presses = 0;
+    EXPECT_TRUE(StillDown(KeyboardLayout::US, {0x10, 0x10, 0x10, 0x90}, &presses).empty());
+    EXPECT_EQ(presses, 3);
+    presses = 0;
+    EXPECT_TRUE(StillDown(KeyboardLayout::US, {0x2A, 0x10, 0x10, 0xAA, 0x10, 0x90}, &presses).empty());
+    EXPECT_EQ(presses, 3);
+}
+
 } // namespace
 
 int main()
@@ -320,5 +372,6 @@ int main()
     TestSecureAttentionWithAltGr();
     TestHidAltGrAndIsoKeys();
     TestUsUnchanged();
+    TestReleaseNamesThePressedCode();
     return ::duetos_host_test::finish_main("test_keyboard_altgr_layouts");
 }
