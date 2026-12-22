@@ -688,6 +688,15 @@ if [[ " ${DUETOS_EXTRA_CMDLINE:-} " == *" kpti=on "* ]]; then
     fi
 fi
 forbidden+=("[kpti-selftest] FAIL")
+
+# run.sh always attaches a disk made by make-scratch-disk.sh, so the virtio-blk
+# self-test must have run its write lanes. Without the disk's marker it only
+# reads and still says PASS. The end of its PASS line is one serial write, so
+# this part cannot be torn. If it is missing, look at the
+# [virtio-blk-selftest] line and at sector 0 of <build>/vblk-scratch.img.
+if [[ "${KERNEL_PROFILE}" == "bringup" && "${LOCKDEP_BANNER}" == *"+selftests"* ]]; then
+    scenario+=(" requests, read-write)")
+fi
 expected=("${common_expected[@]}" "${scenario[@]}")
 
 # Boot-banner sniff — selftest pass-marker signatures
