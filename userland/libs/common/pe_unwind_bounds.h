@@ -154,6 +154,11 @@ DUET_PE_INLINE int duet_pe_span_executable(const DUET_PE_VIEW* view, unsigned in
     return 0;
 }
 
+/* Test seam: called for every RUNTIME_FUNCTION the parser or lookup reads. */
+#ifndef DUET_PE_ENTRY_VISIT
+#define DUET_PE_ENTRY_VISIT() ((void)0)
+#endif
+
 DUET_PE_INLINE int duet_pe_parse(const void* image_base, DUET_PE_VIEW* out)
 {
     if (image_base == (const void*)0 || out == (DUET_PE_VIEW*)0)
@@ -222,6 +227,7 @@ DUET_PE_INLINE int duet_pe_parse(const void* image_base, DUET_PE_VIEW* out)
     for (unsigned int i = 0; i < function_count; ++i)
     {
         const unsigned char* function = pdata + i * 12u;
+        DUET_PE_ENTRY_VISIT();
         const unsigned int begin = duet_pe_u32(function);
         const unsigned int end = duet_pe_u32(function + 4u);
         const unsigned int unwind = duet_pe_u32(function + 8u);
@@ -244,6 +250,28 @@ DUET_PE_INLINE int duet_pe_runtime_function_fields(const DUET_PE_VIEW* view, con
     const unsigned int unwind = duet_pe_u32(rf + 8u);
     return begin < end && end <= view->size && duet_pe_span_executable(view, begin, end - begin) &&
            (unwind & 3u) == 0u && duet_pe_span_mapped(view, unwind, 4u);
+}
+
+/* The RUNTIME_FUNCTION covering `rva`, or NULL. */
+DUET_PE_INLINE const void* duet_pe_lookup_function(const DUET_PE_VIEW* view, unsigned int rva)
+{
+    if (view == (const DUET_PE_VIEW*)0)
+        return (const void*)0;
+    const unsigned char* pdata = view->base + view->pdata_rva;
+    unsigned int lo = 0, hi = view->pdata_size / 12u;
+    while (lo < hi)
+    {
+        const unsigned int mid = lo + (hi - lo) / 2;
+        const unsigned char* function = pdata + mid * 12u;
+        DUET_PE_ENTRY_VISIT();
+        if (rva < duet_pe_u32(function))
+            hi = mid;
+        else if (rva >= duet_pe_u32(function + 4u))
+            lo = mid + 1;
+        else
+            return function;
+    }
+    return (const void*)0;
 }
 
 DUET_PE_INLINE int duet_pe_runtime_function_pointer(const DUET_PE_VIEW* view, const void* function)
