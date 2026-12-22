@@ -101,6 +101,8 @@ u64 g_ramvol_write_node_id = 0x4242ull;
 // DuetFS-only paths the extracted functions can reach (LinuxDuetFsOpenCreate,
 // DuetFsNodeModeOr). Every RamVol test keeps this 0.
 int g_unexpected_duetfs_calls = 0;
+int g_duet_create_calls = 0;
+bool g_no_descriptor = false;
 bool g_duet_dev_ro = false;
 u32 g_duet_trunc_status = fs::duetfs::kStatusOk;
 int g_duet_trunc_calls = 0;
@@ -128,6 +130,8 @@ void ResetFakes()
     g_duet_dev_ro = false;
     g_duet_trunc_status = fs::duetfs::kStatusOk;
     g_duet_trunc_calls = 0;
+    g_duet_create_calls = 0;
+    g_no_descriptor = false;
     g_ramvol_write_node_id = 0x4242ull;
 }
 
@@ -373,6 +377,8 @@ bool VfsMapPathForProcess(const core::Process*, const char* path, u64, VfsBacken
 VfsNode VfsResolveForProcess(const core::Process*, const char* path, u64)
 {
     VfsNode n{};
+    if (path != nullptr && std::strcmp(path, "/duet/absent") == 0)
+        return n;
     if (path != nullptr && (std::strncmp(path, "/duet/", 6) == 0 || std::strncmp(path, "/duetro/", 8) == 0))
     {
         n.backend = VfsBackend::DuetFs;
@@ -676,7 +682,7 @@ i64 OpenDirSnapshotFd(core::Process*, const char*, const char*, u64)
 }
 i64 BindSimpleRegularFd(core::Process*, const core::Process::LinuxFd&, u64)
 {
-    return 7;
+    return g_no_descriptor ? kEMFILE : 7;
 }
 
 #include "w3ubd_wire_dir_fd_stat.inc"
@@ -731,10 +737,20 @@ i64 LinuxCgroupOpen(core::Process*, const char*, u64)
 
 // OpenCanonicalPath's DuetFS O_CREAT arm (covered by test_w3u_bd_fs_metadata);
 // a RamVol open must never reach it.
-i64 LinuxDuetFsOpenCreate(core::Process*, const fs::VfsBackendTarget&, u64, u64, fs::VfsNode*)
+i64 LinuxDuetFsOpenCreate(core::Process*, const fs::VfsBackendTarget& mapped, u64, u64, fs::VfsNode* vnode)
 {
-    ++g_unexpected_duetfs_calls;
-    return kEIO;
+    if (mapped.backend != fs::VfsBackend::DuetFs)
+    {
+        ++g_unexpected_duetfs_calls;
+        return kEIO;
+    }
+    ++g_duet_create_calls;
+    vnode->backend = fs::VfsBackend::DuetFs;
+    vnode->duetfs_block_handle = 1;
+    vnode->expected_block_generation = 1;
+    vnode->duetfs_node_id = 8;
+    vnode->duetfs_kind = fs::duetfs::kKindFile;
+    return 0;
 }
 
 #include "w3ubd_wire_fill_stat_raw.inc"
@@ -1098,10 +1114,30 @@ void TestLinuxOpenDuetFsTruncateReadOnlyErrnos()
     EXPECT_EQ(g_duet_trunc_calls, 1);
 }
 
+// Out of descriptors, open(2) neither creates nor empties a DuetFS file.
+void TestNoDescriptorLeavesDuetFs()
+{
+    using duetos::subsystems::linux::internal::OpenCanonicalPath;
+    core::Process proc{};
+    constexpr u64 kLock = 0x40u | 0x80u | 0x1u; // O_CREAT | O_EXCL | O_WRONLY
+    ResetFakes();
+    g_no_descriptor = true;
+    EXPECT_EQ(OpenCanonicalPath(&proc, "/duet/absent", kLock, true, 0644),
+              duetos::subsystems::linux::internal::kEMFILE);
+    EXPECT_EQ(g_duet_create_calls, 0);
+    EXPECT_EQ(OpenCanonicalPath(&proc, "/duet/f", 0x200u | 0x1u, true, 0),
+              duetos::subsystems::linux::internal::kEMFILE);
+    EXPECT_EQ(g_duet_trunc_calls, 0);
+    g_no_descriptor = false;
+    EXPECT_EQ(OpenCanonicalPath(&proc, "/duet/absent", kLock, true, 0644), 7);
+    EXPECT_EQ(g_duet_create_calls, 1);
+}
+
 } // namespace
 
 int main()
 {
+    TestNoDescriptorLeavesDuetFs();
     TestLinuxStatReportsStoredRamVolMode();
     TestStatInodesNameOneFile();
     TestLinuxOpenExclUsesRamVolCreateExclusive();

@@ -3,8 +3,9 @@
 // appeared, two O_EXCL opens both succeeded (so lock files did not lock), and
 // a missing parent directory was reported by write(2) instead of open(2).
 //
-// Real code: the FAT32 driver over a RAM disk, and the Linux open path
-// OpenOnFat32Volume / OpenOnFat32VolumeOnce of syscall_file.cpp.
+// Real code: the FAT32 driver over a RAM disk, the Linux open path
+// OpenOnFat32Volume / OpenOnFat32VolumeOnce of syscall_file.cpp, and the
+// descriptor table and description pool of process.cpp.
 
 #ifndef DUETOS_HOST_TEST
 #define DUETOS_HOST_TEST 1
@@ -18,11 +19,13 @@
 #include "fs/fat32_internal.h"
 #include "fs/file_times.h"
 #include "fs/fs_watch.h"
+#include "fs/locks.h"
 #include "fs/page_cache_identity.h"
 #include "fs/tmpfs.h"
 #include "fs/vfs.h"
 #include "log/klog.h"
 #include "mm/kheap.h"
+#include "proc/linux_ofd_pool.h"
 #include "proc/process.h"
 #include "security/canary.h"
 #include "subsystems/linux/cgroup_linux.h"
@@ -30,6 +33,7 @@
 #include "subsystems/linux/fs_modify_notify.h"
 #include "subsystems/linux/linux_file_id.h"
 #include "subsystems/linux/syscall_internal.h"
+#include "sync/spinlock.h"
 
 #include <cstdlib>
 #include <cstring>
@@ -53,6 +57,7 @@ std::string g_create_path;
 u32 g_create_volume = 99;
 u32 g_time_creates = 0;
 void (*g_between_lookup_and_create)() = nullptr;
+void (*g_during_next_write)() = nullptr; // another task, while the driver writes
 } // namespace
 
 namespace duetos::drivers::storage
@@ -95,6 +100,12 @@ i32 BlockDeviceRead(u32, u64 lba, u32 count, void* buf)
 }
 i32 BlockDeviceWrite(u32, u64 lba, u32 count, const void* buf)
 {
+    if (g_during_next_write != nullptr)
+    {
+        void (*const hook)() = g_during_next_write;
+        g_during_next_write = nullptr;
+        hook();
+    }
     if (g_write_fails || lba > kSectors || count > kSectors - lba)
         return -1;
     std::memcpy(&g_disk[static_cast<std::size_t>(lba) * kSectorBytes], buf, std::size_t{count} * kSectorBytes);
@@ -129,6 +140,10 @@ void PageCacheNoteFileTruncate(const PageCacheFileIdentity&, u64) {}
 
 namespace duetos::core
 {
+[[noreturn]] void Panic(const char*, const char*)
+{
+    std::abort();
+}
 void Log(LogLevel, const char*, const char*, const char*, u32) {}
 void LogWithValue(LogLevel, const char*, const char*, u64, const char*, u32) {}
 void LogWithString(LogLevel, const char*, const char*, const char*, const char*, const char*, u32) {}
@@ -207,7 +222,16 @@ void FsWatchPublishOnVolume(FsWatchVolume volume, const char* path, u32 mask)
     EXPECT_TRUE(fat32::Fat32LookupPath(fat32::Fat32Volume(volume.handle), path, &e));
 }
 
-// Backends the real fstat switch names and this test never opens.
+// Backends the real code names and this test never opens.
+bool RamVolNodeAcquireById(u64)
+{
+    return false;
+}
+void RamVolNodeRelease(u64) {}
+namespace locks
+{
+void ReleaseFlockOwner(u64) {}
+} // namespace locks
 bool RamVolStatNode(u64, u64*, bool*, bool*, u32*)
 {
     return false;
@@ -225,8 +249,39 @@ u32 DuetFsNodeModeOr(u32, u32, u32 fallback, u32)
 } // namespace duetfs
 } // namespace duetos::fs
 
+namespace duetos::ipc
+{
+u32 KObjectRefcount(const KObject*)
+{
+    return 1;
+}
+void KObjectRelease(KObject*) {}
+core::Result<Handle> HandleTableInsert(HandleTable&, KObject*, u64)
+{
+    return core::Err{core::ErrorCode::OutOfMemory};
+}
+core::Result<KObject*> HandleTableDetach(HandleTable&, Handle, KObjectType, u64)
+{
+    return core::Err{core::ErrorCode::NotFound};
+}
+} // namespace duetos::ipc
+
+namespace duetos::sync
+{
+IrqFlags SpinLockAcquire(SpinLock&)
+{
+    return IrqFlags{0};
+}
+void SpinLockRelease(SpinLock&, IrqFlags) {}
+void SpinLockAssertHeld(const SpinLock&) {}
+} // namespace duetos::sync
+
 namespace duetos::subsystems::linux
 {
+bool LinuxDevPtsIsFd(const core::Process::LinuxFd&)
+{
+    return false;
+}
 drivers::tty::DevPtsHandle LinuxDevPtsDecodeHandle(const core::Process::LinuxFd&)
 {
     return {};
@@ -248,6 +303,46 @@ u64 MemfdSize(u32)
 } // namespace internal
 } // namespace duetos::subsystems::linux
 
+// The descriptor table and the description pool, as in process.cpp. KFile
+// descriptors never occur here.
+namespace duetos::core
+{
+void LinuxFdAcquiredRelease(LinuxFdAcquired*) {}
+namespace
+{
+constexpr u32 kLinuxFdHardCap = 16;
+constexpr u32 kOfdPoolCap = 20;
+using linux_ofd::OpenFileDescription;
+OpenFileDescription g_ofd_pool[kOfdPoolCap] = {};
+sync::SpinLock g_ofd_lock{};
+u64 g_ofd_next_lock_gen = 1;
+u64 LinuxFdRightsForKFile(const ipc::KObject*)
+{
+    return 0;
+}
+bool LinuxFdKFileAllowedInProcess(const ipc::KObject*, const Process*)
+{
+    return true;
+}
+bool LinuxFdRetainPreparedIdentity(const LinuxFdPrepared*, LinuxFdAcquired*)
+{
+    return false;
+}
+#include "lfco_effective_max.inc"
+#include "lfco_ofd_alloc.inc"
+#include "lfco_next_generation.inc"
+#include "lfco_clear_snapshot.inc"
+#include "lfco_find_lowest.inc"
+#include "lfco_release_ofd.inc"
+#include "lfco_receipt_valid.inc"
+#include "lfco_consume_prepared.inc"
+#include "lfco_publish.inc"
+} // namespace
+#include "lfco_prepare.inc"
+#include "lfco_prepared_release.inc"
+#include "lfco_bind_lowest.inc"
+} // namespace duetos::core
+
 namespace duetos::subsystems::linux::internal
 {
 namespace
@@ -259,6 +354,11 @@ constexpr u64 kO_CREAT = 0x40;
 constexpr u64 kO_EXCL = 0x80;
 constexpr u64 kO_TRUNC = 0x200;
 constexpr u64 kO_DIRECTORY = 0x10000;
+constexpr u64 kO_CLOEXEC = 0x80000;
+constexpr u32 LinuxOpenStatusFlags(u64 flags)
+{
+    return static_cast<u32>(flags & kO_ACCMODE);
+}
 
 u64 LinuxNowFiletime()
 {
@@ -282,11 +382,7 @@ i64 OpenDirSnapshotFd(core::Process*, const char*, const char*, u64)
 {
     return 77;
 }
-i64 BindSimpleRegularFd(core::Process*, const core::Process::LinuxFd& payload, u64)
-{
-    g_bound = payload;
-    return 3 + static_cast<i64>(g_binds++);
-}
+#include "lfco_bind_simple.inc"
 void PutStatU64(u8* out_144, u64 off, u64 v)
 {
     std::memcpy(out_144 + off, &v, sizeof(v));
@@ -320,16 +416,36 @@ using namespace duetos::subsystems::linux::internal;
 using fs::fat32::DirEntry;
 using fs::fat32::Volume;
 
+constexpr u32 kSmallClusters = 128;
 u32 g_vol = 99;
 const Volume* V()
 {
     return fs::fat32::Fat32Volume(g_vol);
 }
 
+void CloseFd(u32 fd)
+{
+    core::Process::LinuxFd& slot = g_proc.linux_fds[fd];
+    const u16 ofd = slot.ofd;
+    const u32 generation = slot.generation;
+    slot = {};
+    slot.kf_handle = ipc::kHandleInvalid;
+    slot.generation = generation;
+    core::LinuxFdReleaseOfd(ofd);
+}
+
+// Open, keep what the descriptor names in g_bound, and close it again.
 i64 Open(const char* leaf, u64 flags)
 {
     g_bound = {};
-    return OpenOnFat32Volume(&g_proc, static_cast<u8>(g_vol), leaf, leaf, flags);
+    const i64 fd = OpenOnFat32Volume(&g_proc, static_cast<u8>(g_vol), leaf, leaf, flags);
+    if (fd >= 3)
+    {
+        ++g_binds;
+        g_bound = g_proc.linux_fds[fd];
+        CloseFd(static_cast<u32>(fd));
+    }
+    return fd;
 }
 
 void ExpectBoundTo(const char* path)
@@ -548,9 +664,144 @@ void TestInodeFollowsTheOpenFile()
     EXPECT_FALSE(SameFile(log, old)); // gone: names no file
 }
 
+// Another task of the same program (same table) or of another one opens a file.
+i32 SiblingOpens()
+{
+    core::Process::LinuxFd payload{};
+    payload.state = 2;
+    payload.vfs_backing = core::Process::kLinuxFdBackingRamfs;
+    core::LinuxFdPrepared prepared{};
+    if (!core::LinuxFdPrepare(&prepared, payload, nullptr, 0))
+        return -1;
+    const i32 fd = core::LinuxFdBindLowest(&g_proc, 3, &prepared, false);
+    if (fd < 0)
+        core::LinuxFdPreparedRelease(&prepared);
+    return fd;
+}
+void SiblingTakesTheLastSlot()
+{
+    (void)SiblingOpens();
+}
+
+bool g_pool_taken[core::kOfdPoolCap] = {};
+void TakeThePool()
+{
+    for (u32 i = 0; i < core::kOfdPoolCap; ++i)
+    {
+        if (core::g_ofd_pool[i].refcount == 0)
+        {
+            core::g_ofd_pool[i].refcount = 1;
+            g_pool_taken[i] = true;
+        }
+    }
+}
+void GiveBackThePool()
+{
+    for (u32 i = 0; i < core::kOfdPoolCap; ++i)
+    {
+        if (g_pool_taken[i])
+            core::g_ofd_pool[i].refcount = 0;
+        g_pool_taken[i] = false;
+    }
+}
+u32 DescriptionsInUse()
+{
+    u32 n = 0;
+    for (const core::linux_ofd::OpenFileDescription& d : core::g_ofd_pool)
+        n += d.refcount != 0 ? 1 : 0;
+    return n;
+}
+
+// An open that fails changes nothing: a program out of descriptors must not
+// leave a lock file behind that no one holds, nor empty the file it could not
+// open. Linux takes the descriptor before it looks at the path.
+void TestNoDescriptorLeavesTheDisk()
+{
+    constexpr i64 kNoFile = -24;  // EMFILE
+    constexpr i64 kTableFull = -23; // ENFILE
+    constexpr u64 kLock = kO_CREAT | kO_EXCL | kO_WRONLY;
+    EXPECT_EQ(DescriptionsInUse(), 0u);
+    EXPECT_EQ(fs::fat32::Fat32CreateAtPath(V(), "KEEP.TXT", "keep", 4), 4);
+    g_create_events = 0;
+    DirEntry e{};
+
+    // The table is full.
+    i32 last = -1;
+    for (i32 fd = SiblingOpens(); fd >= 0; fd = SiblingOpens())
+        last = fd;
+    EXPECT_EQ(last, 15);
+    EXPECT_EQ(Open("X.LCK", kLock), kNoFile);
+    EXPECT_FALSE(fs::fat32::Fat32LookupPath(V(), "X.LCK", &e));
+    EXPECT_EQ(g_create_events, 0u);
+    EXPECT_EQ(Open("KEEP.TXT", kO_WRONLY | kO_TRUNC), kNoFile);
+    EXPECT_TRUE(fs::fat32::Fat32LookupPath(V(), "KEEP.TXT", &e) && e.size_bytes == 4);
+    CloseFd(15);
+    EXPECT_TRUE(Open("X.LCK", kLock) >= 3); // the retry gets the lock
+
+    // One slot is left, and another thread wants it while the file is made.
+    g_during_next_write = SiblingTakesTheLastSlot;
+    EXPECT_TRUE(Open("Y.LCK", kLock) >= 3);
+    EXPECT_TRUE(g_during_next_write == nullptr);
+    if (g_proc.linux_fds[15].state != 0)
+        CloseFd(15);
+    // Nothing stays promised: the slot is there for anyone.
+    EXPECT_EQ(SiblingOpens(), 15);
+    for (u32 fd = 3; fd < 16; ++fd)
+        CloseFd(fd);
+
+    // The kernel-wide pool is full.
+    TakeThePool();
+    EXPECT_EQ(Open("Z.LCK", kLock), kTableFull);
+    EXPECT_FALSE(fs::fat32::Fat32LookupPath(V(), "Z.LCK", &e));
+    EXPECT_EQ(Open("KEEP.TXT", kO_WRONLY | kO_TRUNC), kTableFull);
+    EXPECT_TRUE(fs::fat32::Fat32LookupPath(V(), "KEEP.TXT", &e) && e.size_bytes == 4);
+    GiveBackThePool();
+    g_during_next_write = TakeThePool;
+    EXPECT_TRUE(Open("Z.LCK", kLock) >= 3);
+    EXPECT_TRUE(g_during_next_write == nullptr);
+    GiveBackThePool();
+
+    // A failed create gives both back.
+    EXPECT_EQ(Open("nodir/x", kLock), -2);
+    EXPECT_EQ(DescriptionsInUse(), 0u);
+}
+
+// A write past the end that fails, because the gap fits on the disk and the
+// data does not, leaves the file as it was. So does growing it by too much.
+void TestFailedGrowthLeavesTheFile()
+{
+    using fs::fat32::Fat32SlotWriteMode;
+    constexpr u64 kFree = u64{kSmallClusters} * kSectorBytes; // one sector per cluster
+    EXPECT_TRUE(fs::fat32::Fat32DeleteAtPath(V(), "SMALL.BIN"));
+    EXPECT_EQ(fs::fat32::Fat32CreateAtPath(V(), "HOLE.BIN", "abcde", 5), 5);
+    DirEntry f{};
+    EXPECT_TRUE(fs::fat32::Fat32LookupPath(V(), "HOLE.BIN", &f));
+    const auto size_now = [&]
+    {
+        DirEntry live{};
+        EXPECT_TRUE(fs::fat32::Fat32EntryAtSlot(V(), f.slot_pos, f.slot_gen, &live));
+        return live.size_bytes;
+    };
+    const std::vector<u8> data(kSectorBytes, 0x5A);
+    EXPECT_EQ(fs::fat32::Fat32WriteAtSlot(V(), f.slot_pos, f.slot_gen, kFree, data.data(), data.size(),
+                                          Fat32SlotWriteMode::ExtendWithHole, nullptr, nullptr),
+              -1);
+    EXPECT_EQ(size_now(), 5u);
+    EXPECT_EQ(fs::fat32::Fat32TruncateAtSlot(V(), f.slot_pos, f.slot_gen, kFree + 1), -1);
+    EXPECT_EQ(size_now(), 5u);
+    // The clusters of the gap are free again: the largest write that fits does.
+    EXPECT_EQ(fs::fat32::Fat32WriteAtSlot(V(), f.slot_pos, f.slot_gen, kFree - kSectorBytes, data.data(), data.size(),
+                                          Fat32SlotWriteMode::ExtendWithHole, nullptr, nullptr),
+              static_cast<i64>(kSectorBytes));
+    EXPECT_EQ(size_now(), static_cast<u32>(kFree));
+}
+
 // A directory that cannot grow on a full volume is ENOSPC, not EIO.
 void TestFullVolume()
 {
+    const std::vector<u8> small(kSmallClusters * kSectorBytes, 0x5A);
+    EXPECT_EQ(fs::fat32::Fat32CreateAtPath(V(), "SMALL.BIN", small.data(), small.size()),
+              static_cast<i64>(small.size()));
     std::vector<u8> chunk(4u * 1024 * 1024, 0x5A);
     for (u32 n = 0;; ++n)
     {
@@ -570,6 +821,13 @@ void TestFullVolume()
 
 int main()
 {
+    g_proc.linux_rlimit_nofile_cur = 16;
+    for (u32 fd = 0; fd < 16; ++fd)
+    {
+        g_proc.linux_fds[fd].state = fd < 3 ? 1 : 0;
+        g_proc.linux_fds[fd].generation = 1;
+        g_proc.linux_fds[fd].kf_handle = ipc::kHandleInvalid;
+    }
     g_disk.assign(static_cast<std::size_t>(kSectors) * kSectorBytes, 0);
     EXPECT_TRUE(fs::fat32::Fat32Format(0, kSectors));
     EXPECT_TRUE(fs::fat32::Fat32Probe(0, &g_vol));
@@ -578,6 +836,8 @@ int main()
     TestAnotherTaskCreatesFirst();
     TestInodeNumbers();
     TestInodeFollowsTheOpenFile();
+    TestNoDescriptorLeavesTheDisk();
     TestFullVolume();
+    TestFailedGrowthLeavesTheFile();
     return duetos_host_test::finish_main("linux_fat32_create_open");
 }

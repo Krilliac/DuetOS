@@ -896,7 +896,8 @@ i64 BindSimpleRegularFd(core::Process* p, const core::Process::LinuxFd& payload,
     core::LinuxFdPrepared prep{};
     if (!core::LinuxFdPrepare(&prep, payload, nullptr, static_cast<u32>(flags & 0xFFFFu)))
         return kENOMEM;
-    return core::LinuxFdBindLowest(p, 3, &prep, false, nullptr);
+    const i32 fd = core::LinuxFdBindLowest(p, 3, &prep, false, nullptr);
+    return fd < 0 ? kEMFILE : fd;
 }
 i64 TryFtruncateMemfd(core::Process*, u32, u64)
 {
@@ -1874,6 +1875,29 @@ void TestConcurrentRamVolNodeAndQuotaStress()
     EXPECT_EQ(RamUsed(), base_used);
 }
 
+// Out of descriptors, open(2) neither creates nor empties a /tmp file.
+void TestNoDescriptorLeavesTmp()
+{
+    using namespace subsystems::linux::internal;
+    constexpr u64 kLock = 0x40u | 0x80u | 0x1u; // O_CREAT | O_EXCL | O_WRONLY
+    constexpr i64 kNoFile = -24;
+    ResetFds();
+    EXPECT_EQ(fs::RamVolWrite("/tmp/nofd_keep", 0, "keep", 4), 4);
+    for (u32 fd = 3; fd < 16; ++fd)
+        g_fds[fd].state = 1;
+    u64 size = 0;
+    EXPECT_EQ(OpenCanonicalPath(&g_proc, "/tmp/nofd.lock", kLock, true, 0644), kNoFile);
+    EXPECT_FALSE(fs::RamVolStat("/tmp/nofd.lock", &size, nullptr, nullptr));
+    EXPECT_EQ(OpenCanonicalPath(&g_proc, "/tmp/nofd_keep", 0x200u | 0x1u, true, 0), kNoFile);
+    EXPECT_TRUE(fs::RamVolStat("/tmp/nofd_keep", &size, nullptr, nullptr));
+    EXPECT_EQ(size, 4ull);
+    g_fds[15] = core::Process::LinuxFd{};
+    EXPECT_EQ(OpenCanonicalPath(&g_proc, "/tmp/nofd.lock", kLock, true, 0644), 15);
+    ResetFds();
+    EXPECT_TRUE(fs::RamVolUnlink("/tmp/nofd.lock"));
+    EXPECT_TRUE(fs::RamVolUnlink("/tmp/nofd_keep"));
+}
+
 void TestDualS22ExfatReadPathPinned()
 {
     using namespace subsystems::linux::internal;
@@ -1928,6 +1952,7 @@ int main()
     TestFc1SingleLockStatCreateAndDuetNodeSizeFailClosed();
     TestFc2Fat32EmptyFileQuota();
     TestConcurrentRamVolNodeAndQuotaStress();
+    TestNoDescriptorLeavesTmp();
     TestDualS22ExfatReadPathPinned();
     return duetos_host_test::finish_main("ramvol_vfs_quota_lg");
 }
