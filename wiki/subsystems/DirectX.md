@@ -130,11 +130,13 @@ SM4/SM5 vertex and pixel shaders run on the userland DXBC VM
 
 - **D3D11:** `CreateVertexShader` / `CreatePixelShader` decode the
   bytecode. A draw with a decoded shader bound runs it, with constant
-  buffers, shader resource views, samplers, blend state and a Z-buffer.
-  Bytecode that does not decode leaves that stage without a program.
+  buffers, pixel-shader resource views and samplers (the first four of
+  each), blend state and a Z-buffer. Vertex shaders get no resource
+  views or samplers. Bytecode that does not decode leaves that stage
+  without a program.
 - **D3D12:** the graphics pipeline state carries the VS / PS programs
-  to the same rasterizer, with root CBVs, SRVs and depth state.
-  Samplers are fixed (bilinear, wrap).
+  to the same rasterizer, with root CBVs, pixel-shader SRVs, blend and
+  depth state. Samplers are fixed (bilinear, wrap).
 - **D3D9:** no programmable shaders, texture sampling or Z-buffer.
 
 ## What Returns E_NOTIMPL
