@@ -64,6 +64,12 @@ PAD_RE = re.compile(
 GRUB_TAG_TAIL = "1024x768x32,1024x768,auto"
 VIDEO_MODES = "1280x800x32,1280x720x32," + GRUB_TAG_TAIL
 FUNC_BODY_RE = r"function duetos_heap_headroom \{\n    set gfxpayload=" + re.escape(VIDEO_MODES) + r"\n    " + PAD_RE.pattern + r"\n\}"
+# Safe Mode and Hardware Probe (boot/grub/grub.cfg only) keep the conservative
+# request: on a PC BIOS, GRUB sets a named mode without asking the monitor.
+# Same shape, so the pad is still the last statement before `boot`.
+SAFE_FUNC = "duetos_heap_headroom_safe_video"
+SAFE_FUNC_BODY_RE = r"function " + SAFE_FUNC + r" \{\n    set gfxpayload=" + re.escape(GRUB_TAG_TAIL) + r"\n    " + PAD_RE.pattern + r"\n\}"
+RECOVERY_ARG_RE = re.compile(r" (hw-safe=1|duetos-hw-probe=1)\b")
 BOOT_SLOT = ROOT / "kernel" / "fs" / "boot_slot.cpp"
 _C_ESCAPES = {"n": "\n", '"': '"', "\\": "\\"}
 
@@ -101,8 +107,15 @@ class GrubHeapHeadroomContract(unittest.TestCase):
         lines = text.splitlines()
         entries = [i for i, line in enumerate(lines) if MB_LINE.match(line)]
         self.assertGreater(len(entries), 0)
+        self.assertRegex(text, SAFE_FUNC_BODY_RE)
+        recovery = 0
         for i in entries:
-            self.assertEqual(lines[i + 1].strip(), "duetos_heap_headroom", f"grub.cfg:{i + 1}")
+            is_recovery = RECOVERY_ARG_RE.search(lines[i]) is not None
+            recovery += is_recovery
+            want = SAFE_FUNC if is_recovery else "duetos_heap_headroom"
+            self.assertEqual(lines[i + 1].strip(), want, f"grub.cfg:{i + 1}")
+            self.assertEqual(lines[i + 2].strip(), "boot", f"grub.cfg:{i + 2}")
+        self.assertEqual(recovery, 2, "Safe Mode and Hardware Probe")
 
     def test_generated_grub_cfgs(self) -> None:
         files = generator_files()
@@ -152,8 +165,10 @@ class GrubHeapHeadroomContract(unittest.TestCase):
         for where, text in files.items():
             # A second gfxmode line would make the first one dead text.
             self.assertEqual(self._assignments(text, "gfxmode"), [VIDEO_MODES], where)
-            # The only gfxpayload assignment is the one inside the function.
-            self.assertEqual(self._assignments(text, "gfxpayload"), [VIDEO_MODES], where)
+            # The only gfxpayload assignments are the ones inside the functions
+            # (the recovery variant exists in grub.cfg only).
+            want_payload = [VIDEO_MODES, GRUB_TAG_TAIL] if where == "boot/grub/grub.cfg" else [VIDEO_MODES]
+            self.assertEqual(self._assignments(text, "gfxpayload"), want_payload, where)
             self.assertRegex(text, FUNC_BODY_RE, where)
         self.assertNotIn("gfxpayload", c_literal(src, "kGrubVideoSetup"))
 

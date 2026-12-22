@@ -11776,6 +11776,15 @@ fuvm_extract_span(display_trial_return subsystems/win32/window_syscall.cpp "    
 host_kernel_function(display_trial_return core/session_restore.cpp "void SessionRestoreSave" dtr_session_restore_save)
 host_kernel_function(display_trial_return core/boot_tasks.cpp "void StartMenuToggleLocked" dtr_start_menu_toggle_locked)
 host_kernel_function(display_trial_return core/boot_tasks.cpp "void WinTimerTickerTask" dtr_win_timer_ticker_task)
+fuvm_extract_span(display_trial_return core/boot_tasks.cpp "        if (resize.active)\n        {\n            resize.window = duetos::drivers::video::WindowResolvePublicHandle(resize.window_identity);" "        if (sb_drag.active)\n" dtr_stale_resize)
+
+# m-display (video-core-4): a `framebuffer` driver-domain restart frees the
+# compose shadow and the presented snapshot instead of forgetting them.
+add_host_test(fb_restart_frames)
+target_compile_definitions(test_fb_restart_frames PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(fb_restart_frames drivers/video/framebuffer.cpp "void FramebufferTeardown" fbr_teardown)
+host_kernel_function(fb_restart_frames drivers/video/framebuffer.cpp "void FramebufferDropComposeBuffers" fbr_drop_compose_buffers)
+fuvm_extract_span(fb_restart_frames core/boot_bringup.cpp "            duetos::drivers::video::CompositorLock();\n            duetos::drivers::video::FramebufferTeardown();" "            duetos::drivers::video::CompositorUnlock();\n" fbr_restart_hook)
 
 # LG-02: UI sound cues are raised under the compositor lock, so a caller must
 # never wait out the tone.

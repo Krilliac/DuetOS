@@ -243,6 +243,14 @@ u32 g_context = 0;
 u32 g_window_identity = 0;
 MenuCancelFn g_cancel_notify = nullptr;
 
+// The taskbar tooltip, and three flyouts that store the anchor they were
+// opened at.
+bool g_tooltip_is_taskbar = false;
+char g_tooltip_text[96] = {};
+bool g_calendar_open = false;
+bool g_netpanel_open = false;
+bool g_volume_flyout_open = false;
+
 // widget.cpp's layout hold.
 WindowTrialHold g_layout_hold[kMaxWindows] = {};
 u32 g_layout_hold_fb_w = 0;
@@ -260,6 +268,48 @@ SnapRect WorkAreaRectFor(u32 fb_w, u32 fb_h)
     return SnapRect{0u, 0u, fb_w, fb_h - 40u};
 }
 } // namespace
+
+using WindowHandle = u32;
+inline constexpr u32 kWindowInvalid = 0xFFFFFFFFu;
+enum class WindowResizeEdge : u8
+{
+    None = 0,
+    Right = 2,
+};
+// Every identity still names its window: only the screen changes here.
+WindowHandle WindowResolvePublicHandle(u64 hwnd)
+{
+    return static_cast<WindowHandle>(hwnd);
+}
+enum class NetPanelMode : u8
+{
+    Closed = 0,
+    Preview = 1,
+};
+bool CalendarIsOpen()
+{
+    return g_calendar_open;
+}
+void CalendarClose()
+{
+    g_calendar_open = false;
+}
+NetPanelMode NetPanelCurrentMode()
+{
+    return g_netpanel_open ? NetPanelMode::Preview : NetPanelMode::Closed;
+}
+void NetPanelClose()
+{
+    g_netpanel_open = false;
+}
+bool VolumeFlyoutIsOpen()
+{
+    return g_volume_flyout_open;
+}
+void VolumeFlyoutClose()
+{
+    g_volume_flyout_open = false;
+}
 
 void TaskbarReanchor() {}
 void CursorMove(i32, i32) {}
@@ -589,6 +639,38 @@ namespace
 
 #include "dtr_win_timer_ticker_task.inc"
 
+// The mouse reader's border-resize state and the check it runs on every
+// packet before it acts on one (MouseReaderTask, "stale resize cancelled").
+struct ResizeState
+{
+    duetos::drivers::video::WindowHandle window;
+    u64 window_identity;
+    bool active;
+    duetos::drivers::video::WindowResizeEdge edge;
+};
+ResizeState resize{};
+struct ScrollbarDragStandIn
+{
+    bool active = false;
+};
+ScrollbarDragStandIn sb_drag{};
+
+void MouseReaderStaleChecks()
+{
+    using duetos::arch::SerialWrite;
+#include "dtr_stale_resize.inc"
+    {
+    }
+}
+
+void BeginBorderResize(u32 slot)
+{
+    resize.window = slot;
+    resize.window_identity = slot;
+    resize.active = true;
+    resize.edge = duetos::drivers::video::WindowResizeEdge::Right;
+}
+
 // Ctrl+Esc, or a click on the Start button.
 void PressStartKey()
 {
@@ -646,6 +728,13 @@ void ResetAll()
     g_condvar_signals = 0;
     st::ResetSettings();
     video::DesktopLayoutHoldDrop();
+    video::g_tooltip_is_taskbar = false;
+    video::g_tooltip_text[0] = '\0';
+    video::g_calendar_open = false;
+    video::g_netpanel_open = false;
+    video::g_volume_flyout_open = false;
+    core::MouseReaderStaleChecks(); // takes any "the screen changed" note of an earlier case
+    core::resize = core::ResizeState{};
 }
 
 void Advance(u64 ticks)
@@ -974,6 +1063,57 @@ void TestReturnDoesNotWaitForTheDiskTicker()
     EXPECT_TRUE(st::TrialPending());
 }
 
+// video-core-5: what was anchored at coordinates of the old screen goes
+// away with it: the taskbar tooltip (its own state, not the widget one) and
+// the calendar, network panel and volume flyout, which keep the anchor they
+// were opened at.
+void TestOldScreenSurfacesAreDismissed()
+{
+    ResetAll();
+    video::g_tooltip_is_taskbar = true;
+    std::strcpy(video::g_tooltip_text, "Files (Pinned)");
+    video::g_calendar_open = true;
+    video::g_netpanel_open = true;
+    video::g_volume_flyout_open = true;
+    ApplyMode(kMode1024);
+    EXPECT_FALSE(video::g_tooltip_is_taskbar);
+    EXPECT_EQ(video::g_tooltip_text[0], '\0');
+    EXPECT_FALSE(video::g_calendar_open);
+    EXPECT_FALSE(video::g_netpanel_open);
+    EXPECT_FALSE(video::g_volume_flyout_open);
+}
+
+// video-core-2: a border resize latches the window's rectangle at the press
+// and re-applies it on every packet. A resolution change in between makes
+// that rectangle one of the old screen (re-applied, it put the window back
+// off screen), so the resize ends.
+void TestBorderResizeEndsWhenTheScreenChanges()
+{
+    ResetAll();
+    PutWindow(0, 100, 100, 300, 200);
+    core::BeginBorderResize(0);
+    core::MouseReaderStaleChecks();
+    EXPECT_TRUE(core::resize.active); // nothing changed: the resize goes on
+
+    ApplyMode(kMode1024);
+    core::MouseReaderStaleChecks();
+    EXPECT_FALSE(core::resize.active);
+
+    // A resize that begins after the change is an ordinary one.
+    core::BeginBorderResize(0);
+    core::MouseReaderStaleChecks();
+    EXPECT_TRUE(core::resize.active);
+
+    // The change is noted even when no resize was running, and does not
+    // end the next one.
+    ResetAll();
+    ApplyMode(kMode1024);
+    core::MouseReaderStaleChecks();
+    core::BeginBorderResize(0);
+    core::MouseReaderStaleChecks();
+    EXPECT_TRUE(core::resize.active);
+}
+
 } // namespace
 
 int main()
@@ -987,5 +1127,7 @@ int main()
     TestAutosaveDoesNotRecordTheTrialLayout();
     TestDoubleClickDoesNotKeep();
     TestReturnDoesNotWaitForTheDiskTicker();
+    TestOldScreenSurfacesAreDismissed();
+    TestBorderResizeEndsWhenTheScreenChanges();
     return duetos_host_test::finish_main("display_trial_return");
 }
