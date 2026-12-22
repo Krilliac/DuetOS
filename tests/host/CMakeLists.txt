@@ -6293,6 +6293,11 @@ target_compile_definitions(test_timekeeper_hpet_backwards_w2h2 PRIVATE DUETOS_HO
 target_link_libraries(test_timekeeper_hpet_backwards_w2h2 PRIVATE Threads::Threads)
 # w2h2: the gone test runs the real FileCtxDestroy from linux_file_mmap.cpp.
 host_kernel_function(ramvol_page_cache_gone_w2h subsystems/linux/linux_file_mmap.cpp "void FileCtxDestroy" w2h_file_ctx_destroy)
+host_kernel_function(ramvol_page_cache_gone_w2h subsystems/linux/linux_file_mmap.cpp "bool BackingIsPageCached" w2h_backing_is_cached)
+host_kernel_function(ramvol_page_cache_gone_w2h subsystems/linux/linux_file_mmap.cpp "bool BackingIsWritable" w2h_backing_is_writable)
+host_kernel_function(ramvol_page_cache_gone_w2h subsystems/linux/linux_file_mmap.cpp "mm::PageCacheFileIdentity IdentityOf" w2h_identity_of)
+host_kernel_function(ramvol_page_cache_gone_w2h subsystems/linux/linux_file_mmap.cpp "u64 LiveSize" w2h_live_size)
+host_kernel_function(ramvol_page_cache_gone_w2h subsystems/linux/linux_file_mmap.cpp "i64 LinuxMmapFilePageCached" w2h_linux_mmap_file)
 # w2h2: ...and one forward glitch of the counter never freezes MonotonicNs().
 add_host_test(timekeeper_hpet_glitch_w2h2)
 target_compile_definitions(test_timekeeper_hpet_glitch_w2h2 PRIVATE DUETOS_HOST_TEST=1)
@@ -11678,3 +11683,13 @@ host_kernel_function_optional(linux_ioctl_generic subsystems/linux/syscall_io.cp
 add_host_test(linux_copy_file_range)
 target_compile_definitions(test_linux_copy_file_range PRIVATE DUETOS_HOST_TEST=1)
 host_kernel_function(linux_copy_file_range subsystems/linux/extra_syscalls.cpp "i64 DoCopyFileRange" lcfr_do_copy_file_range)
+
+# d-linux-files: an open descriptor keeps an unlinked /tmp file alive.
+add_host_test(linux_open_unlinked_tmp)
+target_compile_definitions(test_linux_open_unlinked_tmp PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(linux_open_unlinked_tmp proc/process.cpp "u16 OfdAllocLocked" lout_ofd_alloc)
+host_kernel_function(linux_open_unlinked_tmp proc/process.cpp "void LinuxFdClearSnapshot" lout_clear_snapshot)
+host_kernel_function(linux_open_unlinked_tmp proc/process.cpp "void LinuxFdConsumePrepared" lout_consume_prepared)
+host_kernel_function(linux_open_unlinked_tmp proc/process.cpp "void LinuxFdReleaseOfd" lout_release_ofd)
+host_kernel_function(linux_open_unlinked_tmp proc/process.cpp "bool LinuxFdPrepare" lout_prepare)
+host_kernel_function(linux_open_unlinked_tmp proc/process.cpp "void LinuxFdPreparedRelease" lout_prepared_release)

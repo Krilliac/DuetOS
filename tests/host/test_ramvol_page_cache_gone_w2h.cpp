@@ -29,7 +29,17 @@
 
 #include "core/panic.h"
 #include "fs/page_cache_identity.h"
+#include "fs/duetfs.h"
+#include "fs/duetfs/include/duetfs.h"
+#include "fs/fat32.h"
+#include "fs/file_route.h"
 #include "fs/tmpfs.h"
+#include "fs/vfs.h"
+#include "mm/address_space.h"
+#include "mm/paging.h"
+#include "proc/process.h"
+#include "subsystems/linux/linux_file_mmap.h"
+#include "subsystems/linux/syscall_internal.h"
 #include "log/klog.h"
 #include "mm/frame_allocator.h"
 #include "mm/kheap.h"
@@ -337,6 +347,97 @@ void CreateFilled(const char* path, u8 value)
     EXPECT_EQ(fs::RamVolWrite(path, 0, buf, sizeof(buf)), static_cast<i64>(sizeof(buf)));
 }
 
+} // namespace
+
+// The REAL mmap entry point. The address space records the first byte of the
+// file it is asked to map; only the RamVol arms are ever taken.
+namespace
+{
+u8 g_mapped_first_byte = 0;
+} // namespace
+namespace duetos::core
+{
+bool ProcessHasCap(const Process*, Cap)
+{
+    return true;
+}
+u64 RecordSandboxDenial(Cap)
+{
+    return 0;
+}
+void LogAWithValue(LogLevel, LogArea, const char*, const char*, u64, const char*, u32) {}
+} // namespace duetos::core
+namespace duetos::mm
+{
+bool AddressSpaceMapFileRange(AddressSpace*, u64, u64, PageCacheFile* file, u64, u64, bool, bool)
+{
+    bool cached = false;
+    PhysAddr frame = kNullFrame;
+    if (PageCacheGetPage(file, 0, true, &frame, &cached) != PageCacheGetStatus::Ok)
+        return false;
+    g_mapped_first_byte = *static_cast<u8*>(PhysToVirt(frame));
+    PageRefRelease(frame);
+    return true;
+}
+} // namespace duetos::mm
+namespace duetos::fs
+{
+bool VfsMapPathForProcess(const core::Process*, const char*, u64, VfsBackendTarget*)
+{
+    return false;
+}
+} // namespace duetos::fs
+namespace duetos::fs::fat32
+{
+bool Fat32VolumeIsReadOnly(const Volume*)
+{
+    return true;
+}
+bool Fat32EntryAtSlot(const Volume*, u64, u64, DirEntry*)
+{
+    return false;
+}
+bool Fat32LookupPath(const Volume*, const char*, DirEntry*)
+{
+    return false;
+}
+} // namespace duetos::fs::fat32
+namespace duetos::fs::duetfs
+{
+u64 DuetFsNodeGeneration(u32, u32)
+{
+    return 0;
+}
+} // namespace duetos::fs::duetfs
+extern "C" duetos::u32 duetfs_lookup(const duetos::fs::duetfs::Device*, const duetos::u8*, duetos::usize,
+                                     duetos::fs::duetfs::LookupResult*)
+{
+    return 1;
+}
+namespace duetos::subsystems::linux::internal
+{
+namespace
+{
+constexpr u32 kOAccmodeMask = 0x3;
+constexpr u32 kORdonly = 0;
+constexpr u32 kOWronly = 1;
+constexpr u32 kORdwr = 2;
+constexpr mm::PageCacheFileOps kReadOnlyOps = ::kRamOps;
+constexpr mm::PageCacheFileOps kWritableOps = ::kRamOps;
+bool DuetFsDevice(const core::Process::LinuxFd&, fs::duetfs::Device*)
+{
+    return false;
+}
+#include "w2h_backing_is_cached.inc"
+#include "w2h_backing_is_writable.inc"
+#include "w2h_identity_of.inc"
+#include "w2h_live_size.inc"
+} // namespace
+#include "w2h_linux_mmap_file.inc"
+} // namespace duetos::subsystems::linux::internal
+
+namespace
+{
 // mmap(MAP_SHARED) of `path` as LinuxMmapFilePageCached does it. nullptr
 // when the file does not exist (the mmap fails with ENOENT).
 PageCacheFile* OpenMapped(const char* path)
@@ -846,6 +947,44 @@ void TestConcurrentUnlinkRecreateMap()
     EXPECT_EQ(PageCacheStatsRead().retained_files, 0u);
 }
 
+// d-linux-files: mmap(fd) maps the file the descriptor was opened on. It
+// looked the fd's path up again, so after a rename over that path stores
+// through the mapping changed a file nobody opened.
+void TestMmapMapsTheOpenFileNotItsPath()
+{
+    CreateFilled("/tmp/ma", 'A');
+    CreateFilled("/tmp/mb", 'B');
+    core::Process::LinuxFd snap{};
+    snap.state = 2;
+    snap.vfs_backing = core::Process::kLinuxFdBackingRamVol;
+    snap.vfs_object = fs::RamVolNodeIdOf("/tmp/ma");
+    std::strncpy(snap.path, "/tmp/ma", sizeof(snap.path) - 1);
+    // The descriptor's own reference on its file.
+    EXPECT_EQ(fs::RamVolNodeAcquire("/tmp/ma"), snap.vfs_object);
+    EXPECT_TRUE(fs::RamVolRenameEx("/tmp/mb", "/tmp/ma", fs::RamVolRenameMode::Replace) ==
+                fs::RamVolRenameStatus::Ok);
+
+    core::Process proc{};
+    proc.as = reinterpret_cast<mm::AddressSpace*>(0x1000);
+    constexpr u64 kBase = 0x100000;
+    EXPECT_EQ(subsystems::linux::internal::LinuxMmapFilePageCached(&proc, snap, 2, kBase, kPageSize,
+                                                                   mm::kPageWritable, 0, true),
+              static_cast<i64>(kBase));
+    EXPECT_EQ(g_mapped_first_byte, static_cast<u8>('A'));
+
+    // Also once the path is gone; and ENOENT when the file itself is.
+    EXPECT_TRUE(fs::RamVolUnlink("/tmp/ma"));
+    g_mapped_first_byte = 0;
+    EXPECT_EQ(subsystems::linux::internal::LinuxMmapFilePageCached(&proc, snap, 2, kBase, kPageSize,
+                                                                   mm::kPageWritable, 0, true),
+              static_cast<i64>(kBase));
+    EXPECT_EQ(g_mapped_first_byte, static_cast<u8>('A'));
+    fs::RamVolNodeRelease(snap.vfs_object);
+    EXPECT_EQ(subsystems::linux::internal::LinuxMmapFilePageCached(&proc, snap, 2, kBase, kPageSize,
+                                                                   mm::kPageWritable, 0, true),
+              -2);
+}
+
 } // namespace
 
 int main()
@@ -855,6 +994,7 @@ int main()
     TestWindow1MapBetweenUnlinkAndNote();
     TestWindow2WritebackRacesUnlinkRecreate();
     TestRenameKeepsDirtyData();
+    TestMmapMapsTheOpenFileNotItsPath();
     TestExchangeKeepsDirtyData();
     TestDirectoryRenameKeepsDirtyData();
     TestUnlinkedMappingKeepsData();
