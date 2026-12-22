@@ -5,7 +5,7 @@
 > **Execution context:** Kernel — sleeping vs. non-sleeping primitives are
 > distinct; see the table below
 >
-> **Maturity:** Spinlock + RCU + Seqlock active; rwlock + lockdep functional
+> **Maturity:** Spinlock + Seqlock active; RCU built with no production user; rwlock + lockdep functional
 
 ## Overview
 
