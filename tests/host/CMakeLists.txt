@@ -11602,3 +11602,33 @@ endif()
 add_host_test(hid_keyboard_nav_keys)
 target_compile_definitions(test_hid_keyboard_nav_keys PRIVATE DUETOS_HOST_TEST=1 DUETOS_HOSTED_TEST=1)
 target_sources(test_hid_keyboard_nav_keys PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/input/hid_keyboard.cpp")
+
+# The "Save download" dialog opens when a server's answer lands: what was meant for the page does not answer it.
+add_host_test(browser_download_dialog)
+target_compile_definitions(test_browser_download_dialog PRIVATE DUETOS_HOST_TEST=1)
+fuvm_extract_span(browser_download_dialog drivers/video/dialog.cpp
+    "enum class DialogKind : u8\n{" "    return DialogComputeLayout(fb.width, fb.height);\n}" bdd_dialog_state)
+fuvm_extract_span(browser_download_dialog drivers/video/dialog.cpp
+    "void Resolve(DialogResult r)\n{" "    FramebufferDropSnapshot();\n}" bdd_dialog_resolve)
+fuvm_extract_span(browser_download_dialog drivers/video/dialog.cpp
+    "bool MessageBoxOpen(" "    return LoadKind() != DialogKind::None;\n}" bdd_dialog_open)
+host_kernel_function(browser_download_dialog drivers/video/dialog.cpp "bool DialogDrainResolved" bdd_dialog_drain)
+host_kernel_function(browser_download_dialog drivers/video/dialog.cpp "bool DialogFeedKey" bdd_dialog_feed_key)
+host_kernel_function(browser_download_dialog drivers/video/dialog.cpp "bool DialogFeedChar" bdd_dialog_feed_char)
+host_kernel_function(browser_download_dialog drivers/video/dialog.cpp "bool DialogOnPress" bdd_dialog_on_press)
+host_kernel_function(browser_download_dialog drivers/video/dialog.cpp "void DialogDismiss" bdd_dialog_dismiss)
+host_kernel_function(browser_download_dialog apps/browser.cpp "u32 StrLen" bdd_str_len)
+host_kernel_function(browser_download_dialog apps/browser.cpp "void StrAppend" bdd_str_append)
+host_kernel_function(browser_download_dialog apps/browser.cpp "void StrCopyCap" bdd_str_copy_cap)
+fuvm_extract_span(browser_download_dialog apps/browser.cpp
+    "struct PendingDownload\n{" "constinit char g_pending_dl_body[128] = {};" bdd_pending)
+host_kernel_function(browser_download_dialog apps/browser.cpp "void OnDownloadConfirm" bdd_on_confirm)
+host_kernel_function(browser_download_dialog apps/browser.cpp "bool QueueDownloadConfirm" bdd_queue_confirm)
+
+# A press a dialog, a menu or a drag took is not a press of the app behind it (real MouseReaderTask steps).
+add_host_test(pointer_withheld_press)
+target_compile_definitions(test_pointer_withheld_press PRIVATE DUETOS_HOST_TEST=1)
+fuvm_extract_span(pointer_withheld_press core/boot_tasks.cpp
+    "        // Apply primary/secondary button swap if enabled." "        prev_left = left_down;" pwp_mask)
+fuvm_extract_span(pointer_withheld_press core/boot_tasks.cpp
+    "            if (!apps_served && !line_arbiter.apps.NeedsCancel(p.source))" "\n            }\n" pwp_route)
