@@ -114,7 +114,17 @@ unless the call is genuinely about integrity-without-authentication.
 
 | File | Purpose |
 |------|---------|
-| [`random.h`](../../kernel/util/random.h) + `.cpp` | Kernel RNG: RDSEED / RDRAND when the CPU has them, else a forward-secure SHA-256 CTR-DRBG. Spinlock-guarded; `RandomU64` / `RandomFillBytes`. `RandomMix` takes hardware-RNG bytes (TPM2 GetRandom, virtio-rng) and credits them; `RandomIsSeeded()` is the readiness gate for key and nonce consumers. |
+| [`random.h`](../../kernel/util/random.h) + `.cpp` | Kernel RNG: a forward-secure SHA-256 CTR-DRBG that hashes up to four RDSEED / RDRAND words into every request. A raw CPU word never reaches a caller. Spinlock-guarded; `RandomU64` / `RandomFillBytes`. `RandomMix` takes hardware-RNG bytes (TPM2 GetRandom, virtio-rng) and credits them; `RandomIsSeeded()` is the readiness gate for key and nonce consumers. |
+
+**Bounded lock time.** One request takes the RNG spinlock (interrupts off)
+for one DRBG block, whatever its length: at most four CPU words and two
+hashes. Up to 32 bytes are copied from that block; longer requests use it as a
+one-time ChaCha20 key after the lock is released. `bench rand` prints the cost
+of a 4096-byte request and of a 32-byte one, which is about the longest hold.
+
+**A CPU generator that sticks.** Two equal words in a row drop the CPU source
+for good, with one WARN (`CPU RNG repeated a word`). The DRBG keeps its
+credited state and goes on without it.
 
 **Seeding and readiness.** `RandomInit` runs before HPET and the timer
 are up, so on a CPU without RDRAND/RDSEED its seed is effectively one

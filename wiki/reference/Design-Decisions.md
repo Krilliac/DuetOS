@@ -19140,3 +19140,19 @@ Rejected:
   source that the kernel already refuses.
 - Repeating the kernel's health checks in each DLL: a second copy that can
   drift, and it still sees less history than the kernel.
+
+## 2026-12-21 - The RNG lock covers one block per request; ChaCha20 does the rest
+
+`RandomFillBytes` held an interrupt-disabling spinlock for the whole request:
+512 CPU draws for 4 KiB, a length any process can ask for. The lock now covers
+one DRBG block, and a request above 32 bytes expands it with ChaCha20 outside.
+All output passes through the DRBG, and a CPU word equal to the previous one
+drops that source.
+
+Rejected:
+- Dropping the lock every N bytes inside the old loop: still 512 slow draws
+  for each 4 KiB, and other CPUs still queue behind each piece.
+- A DRBG per CPU: another state to seed, reseed and wipe on every CPU, for a
+  lock that is now held for about a microsecond.
+- Handing out raw CPU words while nothing external is mixed in (the old
+  shortcut): a generator that sticks after boot then becomes the key.

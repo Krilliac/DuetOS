@@ -5,25 +5,25 @@
 /*
  * DuetOS — kernel entropy source, v0.
  *
- * Three-stage entropy pool:
+ * All output comes from one SHA-256 CTR-DRBG. It is seeded at init from
+ * RDTSC + HPET + tick count (both 0 that early) + a stack address, every
+ * block hashes a fresh RDTSC, and every request hashes in up to four words
+ * from the CPU generator of the current tier:
  *
- *   1. Hardware RDSEED  (if CpuFeatRdseed) — NIST-grade TRNG. Slow
- *      (100s of cycles per call, can fail on busy cores). Used for
- *      high-stakes consumers: KASLR, stack canaries, per-process
- *      ASLR.
+ *   1. RDSEED  (if CpuFeatRdseed) - the CPU's TRNG. Slow, can fail on
+ *      busy cores; falls back to RDRAND.
+ *   2. RDRAND  (if CpuFeatRdrand) - the CPU's DRBG.
+ *   3. None (tier named Splitmix) - CPUs without RDRAND (pre-Ivy Bridge,
+ *      QEMU `-cpu qemu64`), and CPUs whose generator repeated a word.
  *
- *   2. Hardware RDRAND  (if CpuFeatRdrand) — NIST DRBG reseeded
- *      from RDSEED inside the CPU. Faster, always succeeds. Used
- *      as the workhorse for bulk fills.
+ * A raw CPU word never reaches a caller. The output is only unpredictable
+ * once a hardware RNG (CPU at init, TPM, virtio-rng) or the health-tested
+ * TSC-jitter source (RandomCollectJitter) has been credited - see
+ * RandomIsSeeded.
  *
- *   3. SHA-256 CTR-DRBG — software fallback (tier still named
- *      Splitmix). Seeded at init from RDTSC + HPET + tick count
- *      (both 0 that early) + a stack address, and every output
- *      block hashes a fresh RDTSC. Used on CPUs without RDRAND
- *      (pre-Ivy Bridge, QEMU `-cpu qemu64`). Its output is only
- *      unpredictable once a hardware RNG (TPM, virtio-rng) or the
- *      health-tested TSC-jitter source (RandomCollectJitter) has
- *      been credited through RandomMix — see RandomIsSeeded.
+ * Locking: one IRQ-safe spinlock, held for one block per request (at most
+ * four CPU words and two hashes) whatever the length. Longer requests
+ * expand that block with ChaCha20 after the lock is released.
  *
  * Init logs the tier actually in use so a reader of the boot log
  * can tell at a glance whether ASLR/canaries have hardware
@@ -62,8 +62,8 @@ inline constexpr u64 kRandomSeedCreditBytes = 32;
 /// hardware-RNG bytes have been hashed into the DRBG, drawn from CPU
 /// RDSEED/RDRAND in `RandomInit` or credited from TPM2 GetRandom /
 /// virtio-rng through `RandomMix`. Keyed on the DRBG, not the CPU tier,
-/// so the DRBG fallback taken when RDSEED/RDRAND exhaust their retries
-/// later still runs on a hardware-seeded state.
+/// so a CPU generator that is dropped or runs out of retries later does
+/// not change the answer.
 /// Key and nonce consumers (persistence AEAD envelope) MUST refuse to
 /// run while this is false: a TSC-only seed is modelable and a
 /// repeated salt+nonce pair under one password reuses the
@@ -78,8 +78,8 @@ inline constexpr u64 kRandomSeedCreditBytes = 32;
 /// Multiboot2 defines no entropy tag).
 bool RandomIsSeeded();
 
-/// Fill `buf` with `len` random bytes. Always succeeds — falls back
-/// to the SHA-256 CTR-DRBG on RDRAND/RDSEED retry-exhaustion.
+/// Fill `buf` with `len` random bytes. Any context, any length; always
+/// succeeds. Key material must also check `RandomIsSeeded()`.
 void RandomFillBytes(void* buf, u64 len);
 
 /// 64 bits of randomness.
@@ -93,7 +93,7 @@ struct RandomStats
     u64 rdseed_successes;
     u64 rdrand_calls;
     u64 rdrand_successes;
-    u64 splitmix_calls; // DRBG draws (historical name: the fallback was SplitMix64)
+    u64 splitmix_calls; // requests served with no CPU word (historical name)
     u64 bytes_produced;
 };
 RandomStats RandomStatsRead();

@@ -5,6 +5,7 @@
 #include "arch/x86_64/serial.h"
 #include "arch/x86_64/timer.h"
 #include "core/panic.h"
+#include "crypto/chacha20_poly1305.h"
 #include "crypto/sha256.h"
 #include "crypto/wipe.h"
 #include "log/klog.h"
@@ -45,13 +46,14 @@ struct DrbgState
     u8 key[crypto::kSha256DigestBytes];
     u64 counter;
     bool seeded;
-    bool external_mixed;
+    // The previous word the CPU generator returned, to notice one that sticks.
+    bool have_last_cpu_word;
+    u64 last_cpu_word;
     // Bytes of credited entropy hashed into `key` (saturating): the CPU
     // RDSEED/RDRAND seed drawn in RandomInit plus whatever RandomMix
     // credited (TPM / virtio-rng / health-tested TSC jitter).
-    // Keyed on the DRBG state, not on the CPU tier, so the DRBG fallback
-    // in GenU64Locked (hardware retries exhausted later) is only ever
-    // reported seeded when the DRBG itself holds hardware entropy.
+    // Keyed on the DRBG state, not on the CPU tier: all output comes from
+    // the DRBG, so it is seeded only when the DRBG holds hardware entropy.
     u64 credited_bytes;
     // RandomMix has already logged a health-check rejection this boot.
     // Decided under g_rng_lock (RandomMix runs on several CPUs: TPM init,
@@ -152,10 +154,11 @@ void DrbgEnsureSeededLocked()
 // Each block also hashes a fresh RDTSC reading into both the output and
 // the ratchet, so the state keeps absorbing draw-time (and therefore
 // interrupt / scheduling) jitter after the clock-poor early-boot seed.
-// That input is deliberately uncredited: it never moves RandomIsSeeded.
-// Cost: key(32) + counter(8) + domain(1) + tsc(8) = 49 bytes stays
-// inside one SHA-256 compression per hash, same as without it.
-void DrbgBlockLocked(u8 out[crypto::kSha256DigestBytes])
+// So do the `cpu_len` bytes the caller drew from the CPU generator, if any.
+// Both inputs are deliberately uncredited: they never move RandomIsSeeded.
+// Cost: key(32) + counter(8) + domain(1) + tsc(8) = 49 bytes is one SHA-256
+// compression per hash, and two with CPU words.
+void DrbgBlockLocked(u8 out[crypto::kSha256DigestBytes], const u8* cpu_bytes, u32 cpu_len)
 {
     DrbgEnsureSeededLocked();
     u8 counter_le[8];
@@ -174,6 +177,7 @@ void DrbgBlockLocked(u8 out[crypto::kSha256DigestBytes])
     crypto::Sha256Update(ctx, counter_le, sizeof(counter_le));
     crypto::Sha256Update(ctx, &out_domain, 1);
     crypto::Sha256Update(ctx, tsc_le, sizeof(tsc_le));
+    crypto::Sha256Update(ctx, cpu_bytes, cpu_len);
     crypto::Sha256Final(ctx, out);
 
     const u8 key_domain = 0x02;
@@ -182,22 +186,12 @@ void DrbgBlockLocked(u8 out[crypto::kSha256DigestBytes])
     crypto::Sha256Update(ctx, counter_le, sizeof(counter_le));
     crypto::Sha256Update(ctx, &key_domain, 1);
     crypto::Sha256Update(ctx, tsc_le, sizeof(tsc_le));
+    crypto::Sha256Update(ctx, cpu_bytes, cpu_len);
     crypto::Sha256Final(ctx, next_key);
 
     for (u32 i = 0; i < crypto::kSha256DigestBytes; ++i)
         g_drbg.key[i] = next_key[i];
     ++g_drbg.counter;
-}
-
-u64 DrbgU64Locked()
-{
-    u8 block[crypto::kSha256DigestBytes];
-    crypto::ScopeWipe wipe_block{block, sizeof(block)};
-    DrbgBlockLocked(block);
-    u64 v = 0;
-    for (u32 b = 0; b < 8; ++b)
-        v |= static_cast<u64>(block[b]) << (b * 8);
-    return v;
 }
 
 // RDRAND wrapper — retries up to 10x per the Intel recommendation.
@@ -280,25 +274,66 @@ u64 DrbgU64Locked()
     return ::duetos::core::Err{::duetos::core::ErrorCode::NotReady};
 }
 
-// Pick the best source available under `g_rng_lock`. Updates stats.
-// When TPM/virtio-rng entropy has been mixed via `RandomMix`, XORs the
-// forward-secure DRBG output into hardware RNG draws too (defense in depth).
-// Falls back to the forward-secure SHA-256 CTR-DRBG on non-RDRAND CPUs or
-// repeated hardware-source exhaustion.
-u64 GenU64Locked()
+// One word from the best CPU source of the current tier, or NotReady when
+// there is none or its retries ran out.
+::duetos::core::Result<u64> CpuWordLocked()
 {
     if (g_tier == EntropyTier::Rdseed)
     {
         if (auto r = TryRdseedLocked(); r.has_value())
-            return g_drbg.external_mixed ? (r.value() ^ DrbgU64Locked()) : r.value();
+            return r;
     }
     if (g_tier >= EntropyTier::Rdrand)
+        return TryRdrandLocked();
+    return ::duetos::core::Err{::duetos::core::ErrorCode::NotReady};
+}
+
+// The whole locked part of one request: hash up to four CPU words, one per 8
+// requested bytes, into one DRBG block and ratchet. The work does not depend
+// on `len` beyond that, so neither does the time with interrupts off.
+//
+// A CPU word that equals the one before it (probability 2^-64 for a working
+// generator) means the source is stuck, which RandomInit cannot have seen if
+// it happens later. It is dropped for good and the DRBG carries on alone.
+// Returns true for the request that found this, so the caller can log it
+// after releasing the lock.
+bool RequestBlockLocked(u8 out[crypto::kSha256DigestBytes], u64 len)
+{
+    u8 cpu_bytes[crypto::kSha256DigestBytes];
+    crypto::ScopeWipe wipe_cpu{cpu_bytes, sizeof(cpu_bytes)};
+    const u64 want = (len < sizeof(cpu_bytes)) ? (len + 7) / 8 * 8 : sizeof(cpu_bytes);
+    u32 got = 0;
+    bool stuck = false;
+    while (got < want && !stuck)
     {
-        if (auto r = TryRdrandLocked(); r.has_value())
-            return g_drbg.external_mixed ? (r.value() ^ DrbgU64Locked()) : r.value();
+        const auto word = CpuWordLocked();
+        if (!word.has_value())
+            break;
+        stuck = g_drbg.have_last_cpu_word && word.value() == g_drbg.last_cpu_word;
+        g_drbg.have_last_cpu_word = true;
+        g_drbg.last_cpu_word = word.value();
+        StoreLe64(cpu_bytes + got, word.value());
+        got += 8;
     }
-    ++g_stats.splitmix_calls;
-    return DrbgU64Locked();
+    if (stuck)
+        g_tier = EntropyTier::Splitmix;
+    if (got == 0)
+        ++g_stats.splitmix_calls;
+    DrbgBlockLocked(out, cpu_bytes, got);
+    g_stats.bytes_produced += len;
+    return stuck;
+}
+
+// Takes g_rng_lock for one request. `out` is the DRBG block; the caller wipes it.
+void RequestBlock(u8 out[crypto::kSha256DigestBytes], u64 len)
+{
+    bool stuck = false;
+    {
+        sync::SpinLockGuard guard{g_rng_lock};
+        stuck = RequestBlockLocked(out, len);
+    }
+    if (stuck)
+        KLOG_WARN("core/random", "CPU RNG repeated a word; source dropped, the DRBG continues without it");
 }
 
 // Minimal credit health check, NOT an SP 800-90B entropy estimator:
@@ -335,6 +370,7 @@ bool CreditHealthCheck(const u8* bytes, u64 len)
 // A CPU RNG that reports CF=1 while returning a constant is still hashed in
 // (cannot worsen the state) but earns zero credit and sets
 // `*out_health_failed` so RandomInit demotes the tier to the unseeded DRBG.
+// One that starts to repeat later is caught by RequestBlockLocked.
 u64 SeedDrbgFromCpuLocked(bool has_rdrand, bool* out_health_failed)
 {
     if (out_health_failed != nullptr)
@@ -445,9 +481,9 @@ void RandomInit()
             cpu_seed_bytes = SeedDrbgFromCpuLocked(has_rdrand, &cpu_health_failed);
             if (cpu_health_failed)
             {
-                // Stuck-at CPU RNG (e.g. constant 0xFF with CF=1): demote off
-                // raw CPU RNG draws so GenU64Locked uses the SHA-256 DRBG and
-                // RandomIsSeeded stays false until TPM / virtio-rng credit.
+                // Stuck-at CPU RNG (e.g. constant 0xFF with CF=1): stop
+                // drawing from it. RandomIsSeeded stays false until TPM /
+                // virtio-rng / jitter credit.
                 g_tier = EntropyTier::Splitmix;
             }
         }
@@ -496,32 +532,45 @@ bool RandomIsSeeded()
 
 void RandomFillBytes(void* buf, u64 len)
 {
-    if (buf == nullptr || len == 0)
+    if (buf == nullptr)
         return;
-    sync::SpinLockGuard guard{g_rng_lock};
+    // One key per MiB keeps the ChaCha20 block counter far from its end.
+    constexpr u64 kBytesPerKey = 1u << 20;
     auto* dst = static_cast<u8*>(buf);
-    u64 i = 0;
-    while (i + 8 <= len)
+    while (len > 0)
     {
-        const u64 v = GenU64Locked();
-        for (u64 b = 0; b < 8; ++b)
-            dst[i + b] = u8((v >> (b * 8)) & 0xFF);
-        i += 8;
+        const u64 part = (len < kBytesPerKey) ? len : kBytesPerKey;
+        u8 block[crypto::kSha256DigestBytes];
+        crypto::ScopeWipe wipe_block{block, sizeof(block)};
+        RequestBlock(block, part);
+        if (part <= sizeof(block))
+        {
+            for (u64 i = 0; i < part; ++i)
+                dst[i] = block[i];
+        }
+        else
+        {
+            // Expand the block outside the lock. The key is used once, so a
+            // fixed nonce is fine; the keystream over zeros is the output.
+            static_assert(sizeof(block) == crypto::kChaCha20KeyBytes);
+            const u8 nonce[crypto::kChaCha20NonceBytes] = {};
+            for (u64 i = 0; i < part; ++i)
+                dst[i] = 0;
+            crypto::ChaCha20Xor(block, 0, nonce, dst, dst, part);
+        }
+        dst += part;
+        len -= part;
     }
-    if (i < len)
-    {
-        const u64 v = GenU64Locked();
-        for (u64 b = 0; i < len; ++b, ++i)
-            dst[i] = u8((v >> (b * 8)) & 0xFF);
-    }
-    g_stats.bytes_produced += len;
 }
 
 u64 RandomU64()
 {
-    sync::SpinLockGuard guard{g_rng_lock};
-    const u64 v = GenU64Locked();
-    g_stats.bytes_produced += 8;
+    u8 block[crypto::kSha256DigestBytes];
+    crypto::ScopeWipe wipe_block{block, sizeof(block)};
+    RequestBlock(block, 8);
+    u64 v = 0;
+    for (u32 b = 0; b < 8; ++b)
+        v |= static_cast<u64>(block[b]) << (b * 8);
     return v;
 }
 
@@ -548,7 +597,6 @@ void RandomMix(const void* buf, u64 len)
         // Rejected buffers are still hashed in: mixing cannot make the
         // DRBG key more predictable, it just earns no credit.
         DrbgMixBytesLocked(bytes, len);
-        g_drbg.external_mixed = true;
         CreditLocked(credit);
         credited_total = g_drbg.credited_bytes;
         became_seeded = !was_seeded && IsSeededLocked();
