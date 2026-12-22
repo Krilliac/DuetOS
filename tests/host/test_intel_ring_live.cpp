@@ -50,6 +50,8 @@ constexpr u64 kHwFwRenderReq = 0xA278;
 constexpr u64 kHwFwRenderAck = 0x0D84;
 constexpr u64 kHwFwGtReq = 0xA188;
 constexpr u64 kHwFwGtAck = 0x130044;
+constexpr u64 kHwGgttFlush = 0x101008; // GFX_FLSH_CNTL_GEN6
+constexpr u32 kHwUseGgtt = 1u << 22;   // MI_STORE_DWORD_IMM: the address is a GGTT address
 constexpr u32 kHwFwRelease = 0x00010000; // mask bit 16 set, KERNEL bit 0 clear
 constexpr u32 kStopRing = 1u << 8;
 constexpr u32 kModeIdle = 1u << 9;
@@ -91,10 +93,19 @@ void* DmaVirt(u64 phys)
     return nullptr;
 }
 
-// Address of a dword the engine reaches, or nullptr for a fault.
-u32* GpuDword(u64 addr)
+// Dword at a GGTT address, or nullptr for a fault. The engine never sees a
+// physical address: the page table in the upper half of BAR0 translates it.
+u32* GpuDword(u64 ggtt)
 {
-    return static_cast<u32*>(DmaVirt(addr));
+    const u64 table = g_bar.size() / 2u;
+    const u64 slot = table + (ggtt >> 12) * 8u;
+    if (slot + 8u > g_bar.size())
+        return nullptr;
+    u64 pte = 0;
+    std::memcpy(&pte, g_bar.data() + slot, sizeof(pte));
+    if ((pte & 1u) == 0)
+        return nullptr;
+    return static_cast<u32*>(DmaVirt((pte & 0x00003FFFFFFFF000ull) | (ggtt & 0xFFFu)));
 }
 
 // Masked register: the high half says which low bits the write changes.
@@ -115,7 +126,9 @@ u32 CommandDwords(u32 dw0)
 
 void ExecStore(const u32* c)
 {
-    if (g_drop_stores)
+    // Without the GGTT bit the address goes through a per-process table that
+    // nobody set up.
+    if (g_drop_stores || (c[0] & kHwUseGgtt) == 0)
         return;
     if (u32* dst = GpuDword(c[1] | (static_cast<u64>(c[2]) << 32)); dst != nullptr)
         *dst = c[3];
@@ -246,6 +259,37 @@ void TestForcewakeReleasedWhenTheRingIsGivenUp()
     ExpectForcewakeReleased();
 }
 
+// The ring, the store target and the batch are all found through the GGTT.
+void TestRingRunsThroughTheGgtt()
+{
+    ResetWorld(kFullBar);
+    EXPECT_TRUE(intel::Bringup(g_gpu).has_value());
+    // The engine keeps translations; only this write drops them.
+    EXPECT_EQ(Reg(kHwGgttFlush), 1u);
+    // The firmware picture lives in the low slots.
+    EXPECT_TRUE((Reg(kHwStart) >> 12) >= (kFullBar / 2u / 8u) * 7u / 8u);
+    EXPECT_EQ(intel::IntelRcsStoreImmProbe(0xC0DEFACEu), 0xC0DEFACEu);
+    EXPECT_EQ(intel::IntelBatchExecProbe(0xBA7C0DE5u), 0xBA7C0DE5u);
+    EXPECT_EQ(intel::IntelBltColorFillProbe(0xFF00FF00u), 0xFF00FF00u);
+    EXPECT_TRUE(intel::IntelBltColorFillVerified());
+}
+
+// No page table, no ring: a physical RING_START would make the engine fetch
+// commands from wherever the firmware's table points.
+void TestRingIsNotTouchedWithoutTheGgtt()
+{
+    ResetWorld(2u * 1024u * 1024u); // too small for the page table
+    constexpr u32 kSentinel = 0x5A5A5A5A;
+    for (const u64 reg : {kHwTail, kHwHead, kHwStart, kHwCtl})
+        SetReg(reg, kSentinel);
+    EXPECT_FALSE(intel::Bringup(g_gpu).has_value());
+    EXPECT_FALSE(intel::IsBroughtUp());
+    for (const u64 reg : {kHwTail, kHwHead, kHwStart, kHwCtl})
+        EXPECT_EQ(Reg(reg), kSentinel);
+    EXPECT_EQ((Reg(kHwFwRenderAck) | Reg(kHwFwGtAck)) & 1u, 0u);
+    EXPECT_EQ(g_dma.size(), 0u); // the ring page went back
+}
+
 } // namespace
 
 namespace duetos::core
@@ -360,6 +404,8 @@ void IntelGscFwLog(const IntelGscFwParsed&) {}
 int main()
 {
     TestForcewakeReleasedWhenTheRingIsGivenUp();
+    TestRingRunsThroughTheGgtt();
+    TestRingIsNotTouchedWithoutTheGgtt();
     ResetWorld(0);
     return finish_main("intel_ring_live");
 }
