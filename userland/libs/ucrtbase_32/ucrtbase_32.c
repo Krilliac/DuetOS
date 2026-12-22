@@ -17,6 +17,7 @@
 #endif
 #include "../common/duet_checked_mul.h"
 #include "../common/duet_math_ieee754.h"
+#include "../kernel32_32/kernel32_32_paths.h"
 
 #ifdef DUETOS_UCRTBASE32_HOST_TEST
 typedef unsigned long long ucrt32_uarg_t;
@@ -1344,28 +1345,31 @@ __declspec(dllexport) void* __acrt_iob_func(unsigned idx)
     return (void*)&g_files[idx];
 }
 
-static unsigned ucrt32_norm_path(const char* in, char* out, size_t cap)
+/* Drive letters map to volumes exactly as in kernel32 and msvcrt. Returns the
+ * length the kernel takes with the pointer, 0 for an empty or oversized name. */
+static unsigned ucrt32_norm_path(const char* in, char* out, unsigned cap)
 {
-    if (!in || !out || cap < 2)
-        return 0;
-    const char* s = in;
-    if (((s[0] >= 'A' && s[0] <= 'Z') || (s[0] >= 'a' && s[0] <= 'z')) && s[1] == ':')
-        s += 2;
-    size_t i = 0;
-    if (s[0] == '\\' || s[0] == '/')
-    {
-        const char* pfx = "/disk/0";
-        while (*pfx && i + 1 < cap)
-            out[i++] = *pfx++;
-    }
-    while (*s && i + 1 < cap)
-    {
-        out[i++] = (*s == '\\') ? '/' : *s;
-        ++s;
-    }
-    out[i] = '\0';
-    /* The kernel takes this length with the pointer; a cut name must not resolve. */
-    return *s ? 0u : (unsigned)i;
+    return (unsigned)Duet32NormalizePathA(in, out, (int)cap);
+}
+
+/* The second spelling of a name that is on no volume: the kernel routes no
+ * relative name, and a rooted one means the current drive, so both are retried
+ * under /disk/0. Returns 0 when there is none (already on a volume, too long). */
+static unsigned ucrt32_disk0_path(const char* kpath, char* out, unsigned cap)
+{
+    if (strncmp(kpath, "/disk/", 6) == 0)
+        return 0u;
+    while (kpath[0] == '.' && kpath[1] == '/')
+        kpath += 2;
+    while (kpath[0] == '/')
+        ++kpath;
+    unsigned n = 0;
+    for (const char* prefix = "/disk/0/"; *prefix && n + 1u < cap; ++prefix)
+        out[n++] = *prefix;
+    while (*kpath && n + 1u < cap)
+        out[n++] = *kpath++;
+    out[n] = '\0';
+    return *kpath ? 0u : n;
 }
 
 static long long ucrt32_seek64_handle(ULONG handle, long long offset, int origin)
@@ -1378,6 +1382,20 @@ static long long ucrt32_seek64_handle(ULONG handle, long long offset, int origin
     return rc == 0 ? io : -1LL;
 }
 
+/* Creates (when asked) or opens one spelling of a name. */
+static int ucrt32_open_at(const char* kpath, unsigned len, int create, int* created)
+{
+    int h = -1;
+    if (create)
+    {
+        h = duet_syscall4(44 /* SYS_FILE_CREATE */, (ucrt32_uarg_t)(unsigned long)kpath, len, 0u, 0u);
+        *created = h >= 0;
+    }
+    if (h < 0)
+        h = duet_syscall2(20 /* SYS_FILE_OPEN */, (ucrt32_uarg_t)(unsigned long)kpath, len);
+    return h;
+}
+
 __declspec(dllexport) int _open(const char* path, int oflag, ...)
 {
     char kpath[256];
@@ -1388,26 +1406,24 @@ __declspec(dllexport) int _open(const char* path, int oflag, ...)
         return -1;
     }
     const int create = (oflag & 0x0100) != 0; /* _O_CREAT */
-    int h = -1;
     int created = 0;
-    if (create)
-    {
-        h = duet_syscall4(44 /* SYS_FILE_CREATE */, (ucrt32_uarg_t)(unsigned long)kpath, len, 0u, 0u);
-        created = h >= 0;
-    }
+    int h = ucrt32_open_at(kpath, len, create, &created);
     if (h < 0)
     {
-        h = duet_syscall2(20 /* SYS_FILE_OPEN */, (ucrt32_uarg_t)(unsigned long)kpath, len);
-        if (h >= 0 && create && (oflag & 0x0400) != 0) /* _O_EXCL */
-        {
-            duet_syscall1(22 /* SYS_FILE_CLOSE */, (unsigned)h);
-            g_errno = 17; /* EEXIST */
-            return -1;
-        }
+        char alt[256];
+        const unsigned alt_len = ucrt32_disk0_path(kpath, alt, sizeof(alt));
+        if (alt_len != 0u)
+            h = ucrt32_open_at(alt, alt_len, create, &created);
     }
     if (h < 0)
     {
         g_errno = 2;
+        return -1;
+    }
+    if (!created && create && (oflag & 0x0400) != 0) /* _O_EXCL */
+    {
+        duet_syscall1(22 /* SYS_FILE_CLOSE */, (unsigned)h);
+        g_errno = 17; /* EEXIST */
         return -1;
     }
     /* _O_TRUNC, only with write access. */
@@ -1447,6 +1463,24 @@ __declspec(dllexport) int _wopen(const wchar_t16* path, int oflag, ...)
     return _open(abuf, oflag);
 }
 
+/* The kernel moves at most this many bytes per read or write call. */
+#define UCRT32_IO_CHUNK 4096u
+
+/* SYS_WRITE (2) or SYS_FILE_WRITE (43) until all of `cnt` is taken. */
+static int ucrt32_write_all(unsigned nr, unsigned target, const void* buf, unsigned cnt)
+{
+    unsigned done = 0;
+    while (done < cnt)
+    {
+        const int rv =
+            duet_syscall3(nr, target, (ucrt32_uarg_t)(unsigned long)((const unsigned char*)buf + done), cnt - done);
+        if (rv <= 0)
+            return done > 0 ? (int)done : rv;
+        done += (unsigned)rv;
+    }
+    return (int)done;
+}
+
 __declspec(dllexport) int _read(int fd, void* buf, unsigned cnt)
 {
     if (fd < 0 || fd >= 32 || !buf)
@@ -1455,7 +1489,22 @@ __declspec(dllexport) int _read(int fd, void* buf, unsigned cnt)
         return 0;
     if (g_fd_handles[fd] == 0)
         return -1;
-    return duet_syscall3(21 /* SYS_FILE_READ */, g_fd_handles[fd], (ucrt32_uarg_t)(unsigned long)buf, cnt);
+    unsigned done = 0;
+    while (done < cnt)
+    {
+        const unsigned want = cnt - done < UCRT32_IO_CHUNK ? cnt - done : UCRT32_IO_CHUNK;
+        const int rv = duet_syscall3(21 /* SYS_FILE_READ */, g_fd_handles[fd],
+                                     (ucrt32_uarg_t)(unsigned long)((unsigned char*)buf + done), want);
+        if (rv < 0)
+            return done > 0 ? (int)done : rv;
+        done += (unsigned)rv;
+        /* Short: end of file, or all a stream had.
+         * GAP: a pipe holding an exact multiple of 4096 bytes blocks for more
+         * -- revisit when the CRT can ask a handle's type. */
+        if ((unsigned)rv < want)
+            break;
+    }
+    return (int)done;
 }
 
 __declspec(dllexport) int _write(int fd, const void* buf, unsigned cnt)
@@ -1463,10 +1512,10 @@ __declspec(dllexport) int _write(int fd, const void* buf, unsigned cnt)
     if (fd < 0 || fd >= 32 || !buf)
         return -1;
     if (fd == 1 || fd == 2)
-        return duet_syscall3(2 /* SYS_WRITE */, 1u, (ucrt32_uarg_t)(unsigned long)buf, cnt);
+        return ucrt32_write_all(2 /* SYS_WRITE */, 1u, buf, cnt);
     if (g_fd_handles[fd] == 0)
         return -1;
-    return duet_syscall3(43 /* SYS_FILE_WRITE */, g_fd_handles[fd], (ucrt32_uarg_t)(unsigned long)buf, cnt);
+    return ucrt32_write_all(43 /* SYS_FILE_WRITE */, g_fd_handles[fd], buf, cnt);
 }
 
 __declspec(dllexport) int _close(int fd)
@@ -1590,8 +1639,18 @@ static int ucrt32_query_path(const char* path, unsigned short* mode, unsigned lo
     char kpath[256];
     const unsigned len = ucrt32_norm_path(path, kpath, sizeof(kpath));
     unsigned char info[56]; /* FILE_NETWORK_OPEN_INFORMATION */
-    if (len == 0u || duet_syscall4(151 /* SYS_FILE_QUERY_ATTRIBUTES */, (ucrt32_uarg_t)(unsigned long)kpath, len,
-                                   (ucrt32_uarg_t)(unsigned long)info, (unsigned)sizeof(info)) != 0)
+    int status = -1;
+    if (len != 0u)
+    {
+        status = duet_syscall4(151 /* SYS_FILE_QUERY_ATTRIBUTES */, (ucrt32_uarg_t)(unsigned long)kpath, len,
+                               (ucrt32_uarg_t)(unsigned long)info, (unsigned)sizeof(info));
+        char alt[256];
+        const unsigned alt_len = status != 0 ? ucrt32_disk0_path(kpath, alt, sizeof(alt)) : 0u;
+        if (alt_len != 0u)
+            status = duet_syscall4(151, (ucrt32_uarg_t)(unsigned long)alt, alt_len, (ucrt32_uarg_t)(unsigned long)info,
+                                   (unsigned)sizeof(info));
+    }
+    if (status != 0)
     {
         g_errno = 2; /* ENOENT */
         return -1;
@@ -1916,7 +1975,14 @@ __declspec(dllexport) int remove(const char* path)
         g_errno = 2; /* ENOENT */
         return -1;
     }
-    const int status = duet_syscall2(143 /* SYS_FILE_UNLINK */, (ucrt32_uarg_t)(unsigned long)kpath, len);
+    int status = duet_syscall2(143 /* SYS_FILE_UNLINK */, (ucrt32_uarg_t)(unsigned long)kpath, len);
+    if (status == (int)0xC0000034u) /* STATUS_OBJECT_NAME_NOT_FOUND */
+    {
+        char alt[256];
+        const unsigned alt_len = ucrt32_disk0_path(kpath, alt, sizeof(alt));
+        if (alt_len != 0u)
+            status = duet_syscall2(143, (ucrt32_uarg_t)(unsigned long)alt, alt_len);
+    }
     if (status == 0)
         return 0;
     g_errno = (status == (int)0xC0000034u) ? 2 : 13; /* STATUS_OBJECT_NAME_NOT_FOUND -> ENOENT, else EACCES */
@@ -1935,6 +2001,13 @@ __declspec(dllexport) int rename(const char* oldp, const char* newp)
     }
     if (duet_syscall4(144 /* SYS_FILE_RENAME */, (ucrt32_uarg_t)(unsigned long)ko, olen,
                       (ucrt32_uarg_t)(unsigned long)kn, nlen) == 0)
+        return 0;
+    char ao[256], an[256];
+    const unsigned aolen = ucrt32_disk0_path(ko, ao, sizeof(ao));
+    const unsigned anlen = ucrt32_disk0_path(kn, an, sizeof(an));
+    if ((aolen != 0u || anlen != 0u) &&
+        duet_syscall4(144, (ucrt32_uarg_t)(unsigned long)(aolen != 0u ? ao : ko), aolen != 0u ? aolen : olen,
+                      (ucrt32_uarg_t)(unsigned long)(anlen != 0u ? an : kn), anlen != 0u ? anlen : nlen) == 0)
         return 0;
     /* The kernel reports one status for a missing source and a taken target. */
     unsigned short mode = 0;

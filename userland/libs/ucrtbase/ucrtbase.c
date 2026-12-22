@@ -3131,7 +3131,7 @@ __declspec(dllexport) int _write(int fd, const void* buf, unsigned int count)
         return -1;
     if (fd == 1 || fd == 2)
     {
-        sys_write_bytes((const char*)buf, count);
+        sys_write_chunked((const char*)buf, count);
         return (int)count;
     }
     long long h = ucrt_fd_to_handle(fd);

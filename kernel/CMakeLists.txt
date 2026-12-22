@@ -1587,6 +1587,7 @@ macro(duetos_embed_32bit_stub_dll name base_va symbol)
             "${CMAKE_SOURCE_DIR}/userland/libs/gdi32/gdi_ext_abi.h")
     elseif("${name}" STREQUAL "ucrtbase")
         list(APPEND _extra_32_deps
+            "${CMAKE_SOURCE_DIR}/userland/libs/kernel32_32/kernel32_32_paths.h"
             "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_math_ieee754.h"
             "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_checked_mul.h")
     elseif("${name}" STREQUAL "steam_api")

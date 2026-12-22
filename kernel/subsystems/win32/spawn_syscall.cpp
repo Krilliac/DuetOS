@@ -338,9 +338,8 @@ void ReleaseSpawnThreadRow(::duetos::core::Process* parent, u64 row, u64 tid)
 // claimed before publication. If the copy-out faults the row is released
 // again, so a bad pointer neither leaks a slot nor leaves the caller holding
 // a handle it was never told about; the caller then closes the process handle.
-bool PublishSpawnThreadOut(::duetos::core::Process* caller, u64 primary_tid, u64 user_out,
-                           const u64* process_handle = nullptr,
-                           u64 reserved_row = ::duetos::core::Process::kWin32ForeignThreadCap)
+bool PublishSpawnThreadOut(::duetos::core::Process* caller, u64 primary_tid, u64 user_out, const u64* process_handle,
+                           u64& reserved_row)
 {
     using ::duetos::core::Process;
     struct
@@ -350,6 +349,10 @@ bool PublishSpawnThreadOut(::duetos::core::Process* caller, u64 primary_tid, u64
     } out_info{{0, primary_tid}, process_handle != nullptr ? *process_handle : 0};
     const u64 out_len = process_handle != nullptr ? sizeof(out_info) : sizeof(out_info.thread);
     u64 idx = reserved_row;
+    const bool had_reservation = idx < Process::kWin32ForeignThreadCap;
+    // The reservation is this function's from here on: a row it gives back may
+    // be another spawn's by the time the caller cleans up.
+    reserved_row = Process::kWin32ForeignThreadCap;
     // GAP: a running (not suspended) spawn with a full table reports
     // thread_handle 0 - revisit when thread rows are reclaimed on thread exit.
     if (idx >= Process::kWin32ForeignThreadCap && primary_tid != 0)
@@ -366,6 +369,8 @@ bool PublishSpawnThreadOut(::duetos::core::Process* caller, u64 primary_tid, u64
         }
         ::duetos::sync::SpinLockRelease(caller->win32_thread_lock, lock_flags);
     }
+    if (had_reservation && primary_tid == 0)
+        ReleaseSpawnThreadRow(caller, idx, 0); // nothing to fill it with
     if (::duetos::mm::CopyToUser(reinterpret_cast<void*>(user_out), &out_info, out_len))
         return true;
     if (out_info.thread.thread_handle != 0)
@@ -844,9 +849,10 @@ i64 SysProcessSpawnEx(u64 user_path, u64 flags, u64 user_stdio_bundle, u64 user_
     }
 
     const u64 proc_handle = prepare_context.process_handle;
-    const u64 thread_row = prepare_context.thread_row;
-    // Undoes what prepare installed; the row only while it is still unfilled.
-    const auto release_handles = [caller, proc_handle, thread_row]()
+    u64 thread_row = prepare_context.thread_row;
+    // Undoes what prepare installed; the row only while this function still
+    // holds it (PublishSpawnThreadOut takes it over).
+    const auto release_handles = [caller, proc_handle, &thread_row]()
     {
         if (proc_handle != 0)
             (void)::duetos::core::ProcessCloseWin32ProcessHandle(caller, proc_handle);

@@ -117,6 +117,24 @@ __declspec(dllexport) int _open(const char* path, int oflag, ...)
     return -1;
 }
 
+/* The kernel moves at most this many bytes per read or write call. */
+#define M32_IO_CHUNK 4096u
+
+/* SYS_WRITE (2) or SYS_FILE_WRITE (43) until all of `cnt` is taken. */
+static int m32_write_all(int nr, unsigned target, const void* buf, unsigned cnt)
+{
+    unsigned done = 0;
+    while (done < cnt)
+    {
+        const int rv =
+            duet_syscall3(nr, target, (m32_uarg_t)(unsigned long)((const unsigned char*)buf + done), cnt - done);
+        if (rv <= 0)
+            return done > 0 ? (int)done : rv;
+        done += (unsigned)rv;
+    }
+    return (int)done;
+}
+
 __declspec(dllexport) int _read(int fd, void* buf, unsigned cnt)
 {
     if (fd < 0 || fd >= 32 || !buf)
@@ -125,7 +143,22 @@ __declspec(dllexport) int _read(int fd, void* buf, unsigned cnt)
         return 0;
     if (g_m32_fds[fd] == 0)
         return -1;
-    return duet_syscall3(21 /* SYS_FILE_READ */, g_m32_fds[fd], (m32_uarg_t)(unsigned long)buf, cnt);
+    unsigned done = 0;
+    while (done < cnt)
+    {
+        const unsigned want = cnt - done < M32_IO_CHUNK ? cnt - done : M32_IO_CHUNK;
+        const int rv = duet_syscall3(21 /* SYS_FILE_READ */, g_m32_fds[fd],
+                                     (m32_uarg_t)(unsigned long)((unsigned char*)buf + done), want);
+        if (rv < 0)
+            return done > 0 ? (int)done : rv;
+        done += (unsigned)rv;
+        /* Short: end of file, or all a stream had.
+         * GAP: a pipe holding an exact multiple of 4096 bytes blocks for more
+         * -- revisit when the CRT can ask a handle's type. */
+        if ((unsigned)rv < want)
+            break;
+    }
+    return (int)done;
 }
 
 __declspec(dllexport) int _write(int fd, const void* buf, unsigned cnt)
@@ -133,10 +166,10 @@ __declspec(dllexport) int _write(int fd, const void* buf, unsigned cnt)
     if (fd < 0 || fd >= 32 || !buf)
         return -1;
     if (fd == 1 || fd == 2)
-        return duet_syscall3(2 /* SYS_WRITE */, 1u, (m32_uarg_t)(unsigned long)buf, cnt);
+        return m32_write_all(2 /* SYS_WRITE */, 1u, buf, cnt);
     if (g_m32_fds[fd] == 0)
         return -1;
-    return duet_syscall3(43 /* SYS_FILE_WRITE */, g_m32_fds[fd], (m32_uarg_t)(unsigned long)buf, cnt);
+    return m32_write_all(43 /* SYS_FILE_WRITE */, g_m32_fds[fd], buf, cnt);
 }
 
 __declspec(dllexport) int _close(int fd)

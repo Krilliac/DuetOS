@@ -5,6 +5,7 @@
  * attribute query needs a 56-byte output buffer, rename needs both lengths,
  * SYS_FILE_SEEK sees a 32-bit offset zero-extended, and one read or write
  * moves at most 4096 bytes (kStageBytes; kSyscallWriteMax for SYS_WRITE).
+ * Create and rename refuse a name that is on no volume (ramfs is read-only).
  *
  * Include once, from the test's main TU. Single-threaded. */
 #ifndef DUETOS_DP_WIN32_CRT32_KERNEL_H
@@ -80,6 +81,11 @@ static int fk_add(const char* path, const char* content, int read_only)
 }
 
 /* mm::CopyUserCString(kpath, len + 1, user): fails without a NUL in range. */
+static int fk_on_volume(const char* path)
+{
+    return strncmp(path, "/disk/", 6) == 0;
+}
+
 static const char* fk_path(unsigned long long ptr, unsigned long long len)
 {
     if (len == 0u || len >= 256u || ptr == 0u)
@@ -136,7 +142,7 @@ static int fk_syscall(unsigned nr, unsigned long long a1, unsigned long long a2,
     case 44u: /* SYS_FILE_CREATE: r10 = initial-content length, <= 4096. */
     {
         path = fk_path(a1, a2);
-        if (!path || a4 != 0u || fk_find(path) >= 0)
+        if (!path || a4 != 0u || !fk_on_volume(path) || fk_find(path) >= 0)
             return FK_FAIL;
         const int file = fk_add(path, "", 0);
         return file >= 0 ? fk_open_file(file) : FK_FAIL;
@@ -237,7 +243,7 @@ static int fk_syscall(unsigned nr, unsigned long long a1, unsigned long long a2,
         if (!path || !dst)
             return FK_STATUS_INVALID;
         const int file = fk_find(path);
-        if (file < 0 || fk_find(dst) >= 0)
+        if (file < 0 || !fk_on_volume(dst) || fk_find(dst) >= 0)
             return FK_STATUS_COLLISION;
         memset(g_fk_files[file].path, 0, sizeof(g_fk_files[file].path));
         strncpy(g_fk_files[file].path, dst, sizeof(g_fk_files[file].path) - 1);

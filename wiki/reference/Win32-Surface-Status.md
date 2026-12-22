@@ -4136,6 +4136,13 @@ implementations:
   `_stat64i32` 48, `_stat64` 56 bytes). `ucrtbase_32` `fopen("w")`
   truncates and `"a"` appends (GAP: the position is set once at open),
   and its `_s` printf family honours the buffer and `maxc` bounds.
+  `ucrtbase_32` paths map drive letters to volumes as `kernel32` and
+  `msvcrt` do (D: is `/disk/1`); a name on no volume (relative, or
+  rooted without a drive) is retried under `/disk/0`. The kernel moves
+  at most 4096 bytes per read or write call, so `_read` / `_write` in
+  both DLLs repeat until the count, end of file or an error (GAP: a
+  pipe holding an exact multiple of 4096 bytes makes `_read` wait for
+  more).
   `msvcrt_32` printf consumes `%lld` / `%I64d` as 64-bit arguments.
   Guarded by the `dp_win32_ucrtbase_32` / `dp_win32_msvcrt_32` host
   tests and the `SHORT_FILE_SYSCALL` rule in
