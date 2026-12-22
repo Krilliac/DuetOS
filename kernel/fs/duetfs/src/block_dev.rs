@@ -165,6 +165,9 @@ pub trait BlockDevice {
     fn flush(&mut self) -> BlockResult<()> {
         Ok(())
     }
+    /// A block this device handed out failed its checksum. A device that keeps
+    /// copies must not serve them again: the medium itself may be fine.
+    fn check_failed(&self) {}
 }
 
 /// The LBAs a run of `bytes` bytes from `lba` covers. OutOfRange for a partial
