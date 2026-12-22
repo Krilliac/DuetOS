@@ -170,7 +170,7 @@ The rows, top row first:
 
 | Surface | Shell | Has the pointer | Takes keys |
 |---|---|---|---|
-| Sign-in gate, guard prompt, Secure Attention, elevation prompt, text mode | all | whole screen; the desktop is not painted | yes |
+| Sign-in gate, guard prompt, Secure Attention, elevation prompt, text mode | all | whole screen; the desktop is not repainted | yes |
 | Caption strip, IME box | all | its box | no |
 | Modal dialog | all | whole screen, except a key of the on-screen keyboard that the box does not cover | yes |
 | Drag-and-drop, keyboard Move / Size | all | whole screen: the next left press ends it | yes |
@@ -194,8 +194,9 @@ Every place that takes input asks that list:
 | Input | Where | Rule |
 |---|---|---|
 | Left and right press, release | `MouseReaderTask`: `OverlayPointer::Step`, before any early return | The press belongs to the surface it landed on until that button comes up. The buttons are independent. A window that got the press gets the release, also over an overlay or the dock |
-| A whole-screen surface | `if (OverlayTakesScreen(on))`, the one early return for all of them | Only the sign-in gate acts on the press; a window drag in progress ends; an on-screen key held before is let go |
+| A whole-screen surface | `if (OverlayTakesScreen(on))`, the one early return for all of them | Only the sign-in gate acts on the press; a window drag in progress ends; an on-screen key held before is let go; a tooltip or lit desktop icon goes out |
 | Move, hover | `pointer.BelowSeesMoves()`; painters: `OverlayCursorFor` | Windows and apps see moves only while the desktop is topmost, or while they hold the button |
+| Native apps | `route_to_apps` | Every app sees every packet, but only the one whose window is on top is told where the pointer is (the others get a point outside every rectangle). While a button is held that is the window the press landed on. An app needs no check of its own |
 | Wheel | `on` | To the topmost surface, never part of a held gesture |
 | Pointer shape, tooltip | `on`; `WidgetTooltipTrack` | A window's shapes only where the desktop is topmost; a tooltip only for a control that is |
 | Window drag, resize, scrollbar | begin only on a press of the desktop layer | End with that button's release, wherever it is |

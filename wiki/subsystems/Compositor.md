@@ -618,7 +618,9 @@ Per `README.md` §10 the island's content is different from the strip's:
 
 The right-hand stats pill carries CPU percent, a 52-px sparkline from
 the scheduler sample ring, and memory in use (`MEM nn%`,
-`MemoryUsedPercent` over `mm::SystemMemoryStatsRead`). The scheduler-owned
+`MemoryUsedPercent` over `TopStripTelemetryRead`, the figures
+`UiTickerTask` takes once a second: `mm::SystemMemoryStatsRead` walks the
+whole heap under its lock, so nothing that paints calls it). The scheduler-owned
 ring is shared with the desktop gadget column so the two surfaces report
 the same CPU answer. The pill's right half was the README's "fps" until
 2026-12-21: a true number (`RenderFpsSample`) that reads as a fault on a

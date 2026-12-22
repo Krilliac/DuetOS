@@ -19430,9 +19430,13 @@ return. Table and rules: UI-Toolkit.md, "Input follows the paint order".
   let any active program take the menu down and receive the keys typed next.
 - A dialog that a session change ended runs its callback muted
   (`NotifyMuteTask`), by task id.
+- Windows over windows follow the same rule in one place: `route_to_apps`
+  gives a native app the pointer's position only while its window is on top.
+  A click on one window used to press the control of another one behind it.
 
 Ruled out:
 
+- A `WindowTopmostAt` check in each native app: one of the eighteen had it.
 - Another check in the block that let the press through: that was rounds one
   to three.
 - A z-order kept at run time by the surfaces themselves: the paint order is
