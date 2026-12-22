@@ -2914,9 +2914,10 @@ bool SocketConnectUnix(u32 idx, const char* path, u32 path_len)
         return false;
     }
     const u64 target_gen = g_pool[target_idx].generation;
+    const u64 listener_charge = g_slot_charge[target_idx];
     sync::SpinLockRelease(g_sock_lock, flags);
 
-    const i32 accepted_idx = SocketAlloc(kSocketDomainUnix, kSocketTypeStream);
+    const i32 accepted_idx = SocketAllocForOwner(kSocketDomainUnix, kSocketTypeStream, listener_charge);
     if (accepted_idx < 0)
         return false;
     const i32 c2s_pipe = ::duetos::ipc::PipeAlloc();
@@ -3490,9 +3491,10 @@ bool SocketConnectV6(u32 idx, const Ipv6Address& peer_ip6, u16 peer_port)
             sync::SpinLockRelease(g_sock_lock, flags);
             return false;
         }
+        const u64 listener_charge = g_slot_charge[listener_idx];
         sync::SpinLockRelease(g_sock_lock, flags);
 
-        const i32 accepted_idx = SocketAlloc(kSocketDomainInet6, kSocketTypeStream);
+        const i32 accepted_idx = SocketAllocForOwner(kSocketDomainInet6, kSocketTypeStream, listener_charge);
         if (accepted_idx < 0)
             return false;
         const i32 c2s_pipe = ::duetos::ipc::PipeAlloc();
