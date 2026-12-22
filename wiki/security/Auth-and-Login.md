@@ -761,7 +761,7 @@ console (`ShellLineIsAdmin` / `RequireAdmin`).
 | `unlock <name>` | clear a lockout | admin line |
 | `passwd <old> <new>` | change your own password | own session |
 | `passwd <name> <new> --force` | set another account's password | admin line |
-| `logout` | end current session | open |
+| `logout` | end current session | session owner |
 | `su <user> <pw>` | switch to another account | open (checks the target's password) |
 | `login <user> <pw> [<new>]` | open a session for this line | open (checks the password) |
 | `elevate <cap>` | acquire cap for the grace window | session owner; broker prompt |
