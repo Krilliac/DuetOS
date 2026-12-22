@@ -63,6 +63,7 @@ struct PolicyState
     u8 epp;        // 0 = performance .. 255 = energy
     u8 lowest;
     u8 highest;
+    bool window_unset; // AMD: the request still has its reset maximum of 0
 };
 
 inline constexpr u32 kMsrPmEnable = 0x770;
@@ -106,10 +107,18 @@ constexpr u8 RequestEpp(u64 request)
     return static_cast<u8>((request >> 24) & 0xFFu); // bits 31:24 on both vendors
 }
 
-/// Whether a CPU in this state still holds what PolicyApply set.
+/// AMD: 7:0 maximum, 15:8 minimum. After reset both are 0.
+constexpr bool AmdRequestWindowUnset(u64 request)
+{
+    return (request & 0xFFu) == 0u;
+}
+
+/// Whether a CPU in this state still holds what PolicyApply set. The
+/// preference byte alone does not say so: Performance is 0, and so is an AMD
+/// request after reset, which holds the core at its slowest.
 constexpr bool PolicyHolds(const PolicyState& s, EnergyPolicy policy)
 {
-    return s.enabled && s.readable && s.epp == PolicyEpp(policy);
+    return s.enabled && s.readable && s.epp == PolicyEpp(policy) && !s.window_unset;
 }
 
 /// Read one CPU's state. Never writes.
@@ -139,6 +148,7 @@ template <typename Msr> PolicyState PolicyRead(Msr& msr, const PolicyCpuid& cpui
     s.lowest = intel ? high_byte : low_byte;
     s.highest = intel ? low_byte : high_byte;
     s.epp = RequestEpp(request);
+    s.window_unset = !intel && AmdRequestWindowUnset(request);
     s.readable = true;
     return s;
 }
@@ -204,9 +214,9 @@ template <typename Msr> Outcome PolicyApply(Msr& msr, const PolicyCpuid& cpuid, 
     if (!msr.Read(request_reg, &request))
         return Outcome::ReadFailed;
     u64 want = (request & ~(0xFFull << 24)) | (static_cast<u64>(PolicyEpp(policy)) << 24);
-    // AMD: 7:0 maximum, 15:8 minimum. After reset both are 0, which would hold
-    // the core at its slowest; open the part's own full window, desired 0.
-    if (!intel && (request & 0xFFu) == 0u)
+    // A maximum of 0 would hold the core at its slowest; open the part's own
+    // full window, desired 0.
+    if (!intel && AmdRequestWindowUnset(request))
         want = (want & ~0xFFFFFFull) | highest | (static_cast<u64>(lowest) << 8);
     return detail::WriteChecked(msr, request_reg, request, want);
 }

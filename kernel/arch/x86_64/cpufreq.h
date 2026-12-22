@@ -281,9 +281,10 @@ CpuFreqSetStatus CpuFreqSetEnergyPerfBias(u32 epb);
 //
 // A second, separate boot switch. The hardware picks the frequency (Intel
 // HWP, AMD CPPC) and the kernel sets only its energy preference, from the
-// power policy the environment monitor derives. Without the switch no
-// register is read or written for it. Turning HWP or CPPC on lasts until the
-// next reset. cpufreq_policy.h holds the logic and the register list.
+// power policy the environment monitor derives. Without the switch nothing
+// is written; the state is still read, by the boot-time control probe (on AMD,
+// P-state control does nothing while CPPC is on) and by the bare `cpufreq`
+// command. Turning HWP or CPPC on lasts until the next reset. cpufreq_policy.h holds the logic and the register list.
 
 /// Boot-time switch, called once when the cmdline carries `cpufreq=auto`.
 void CpuFreqAutoEnable();
