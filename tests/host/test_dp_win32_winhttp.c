@@ -16,6 +16,10 @@ static void whttp_set_last_error(unsigned int err)
 {
     g_w2a_last_error = err;
 }
+static unsigned int whttp_get_last_error(void)
+{
+    return g_w2a_last_error;
+}
 static long long winhttp_sock_op(long long op, long long a1, long long a2, long long a3, long long a4, long long a5)
 {
     return w2a_sock_op(op, a1, a2, a3, a4, a5);
@@ -166,6 +170,50 @@ static void expect_read_error(DWORD err)
     g_w2a_last_error = 0;
     W2A_EXPECT(read_all(c.request, body, sizeof(body), &n) == 0);
     W2A_EXPECT(g_w2a_last_error == err);
+    close_chain(&c);
+}
+
+/* WinHttpReadDataEx returns the Win32 error itself, not a yes/no. */
+static void expect_read_ex_result(HANDLE request, DWORD want)
+{
+    char buf[64];
+    DWORD got = 0;
+    DWORD rc = 0;
+    for (int i = 0; i < 16; ++i)
+    {
+        rc = WinHttpReadDataEx(request, buf, sizeof(buf), &got, 0, 0, (const void*)0);
+        if (rc != 0 || got == 0)
+            break;
+    }
+    if (rc != want)
+        printf("  WinHttpReadDataEx %u, want %u\n", rc, want);
+    W2A_EXPECT(rc == want);
+}
+
+static void test_read_data_ex_errors(void)
+{
+    static const struct
+    {
+        long long recv_end;
+        DWORD want;
+    } kCases[] = {{-107, 12030u}, {-110, 12002u}};
+    for (unsigned i = 0; i < 2; ++i)
+    {
+        w2a_sock_reset();
+        w2a_sock_add_segment("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhello");
+        g_w2a_sock.recv_end = kCases[i].recv_end;
+        Chain c = open_get();
+        W2A_EXPECT(send_get(&c) == 1);
+        expect_read_ex_result(c.request, kCases[i].want);
+        close_chain(&c);
+    }
+    expect_read_ex_result((HANDLE)0, 6u); /* ERROR_INVALID_HANDLE */
+
+    w2a_sock_reset();
+    w2a_sock_add_segment("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+    Chain c = open_get();
+    W2A_EXPECT(send_get(&c) == 1);
+    expect_read_ex_result(c.request, 0u);
     close_chain(&c);
 }
 
@@ -426,6 +474,7 @@ int main(void)
     test_split_headers();
     test_truncated_bodies();
     test_chunked_and_complete_bodies();
+    test_read_data_ex_errors();
     test_data_available_after_buffer_drains();
     test_timeouts();
     test_header_limit();
