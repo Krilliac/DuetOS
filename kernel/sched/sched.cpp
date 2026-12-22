@@ -640,6 +640,14 @@ using arch::Halt;
 using arch::SerialWrite;
 using arch::SerialWriteHex;
 
+// A user task is named after its program's file, so the name may hold any byte.
+// Put the call between quotes: the boot-smoke gates parse these lines, and a
+// raw name could end its field or its line and forge the rest.
+void SerialWriteTaskName(const Task* task)
+{
+    arch::SerialWriteUntrusted(task->name != nullptr ? task->name : "<unknown>");
+}
+
 Task* FindTaskByTidLocked(u64 tid);
 
 constexpr u64 kKernelStackBytes = 128 * 1024; // 128 KiB per task. Bumped 16->64 KiB on
@@ -2165,7 +2173,7 @@ inline void RunqueuePoppedSanity(Task* t)
         arch::SerialWrite("  id=");
         arch::SerialWriteHex(t->id);
         arch::SerialWrite("  name=\"");
-        arch::SerialWrite(t->name ? t->name : "<null>");
+        SerialWriteTaskName(t);
         arch::SerialWrite("\"  state=");
         arch::SerialWriteHex(static_cast<u64>(t->state));
         arch::SerialWrite(bad_state ? "  [DEAD]" : "");
@@ -3551,7 +3559,7 @@ extern "C" void SchedTaskTrampolineValidateEntry(void* entry)
             arch::SerialWrite("  id=");
             arch::SerialWriteHex(self->id);
             arch::SerialWrite("  name=\"");
-            arch::SerialWrite(self->name != nullptr ? self->name : "<null>");
+            SerialWriteTaskName(self);
             arch::SerialWrite("\"");
         }
     }
@@ -4810,7 +4818,7 @@ bool PublishKillIntent(Task* task, KillReason reason, u32 exit_code)
         SerialWrite("[sched] finalizing task cancellation id=");
         SerialWriteHex(task->id);
         SerialWrite(" name=\"");
-        SerialWrite(task->name != nullptr ? task->name : "<unknown>");
+        SerialWriteTaskName(task);
         SerialWrite("\" reason=");
         SerialWrite(KillReasonName(PendingKillReason(task)));
         SerialWrite("\n");
@@ -5239,7 +5247,7 @@ void ScheduleLockedHandoff(sync::IrqFlags lock_flags, bool is_yield)
             arch::SerialWrite(" id=");
             arch::SerialWriteHex(next->id);
             arch::SerialWrite(" name=\"");
-            arch::SerialWrite(next->name != nullptr ? next->name : "<unknown>");
+            SerialWriteTaskName(next);
             arch::SerialWrite("\" cpu=");
             cpu::PerCpu* dbg_self = cpu::CurrentCpu();
             arch::SerialWriteHex(dbg_self != nullptr ? static_cast<u64>(dbg_self->cpu_id) : 0xFFu);
@@ -5579,7 +5587,7 @@ void ScheduleLockedHandoff(sync::IrqFlags lock_flags, bool is_yield)
             arch::SerialWrite("  id=");
             arch::SerialWriteHex(next->id);
             arch::SerialWrite("  name=\"");
-            arch::SerialWrite(next->name ? next->name : "<null>");
+            SerialWriteTaskName(next);
             arch::SerialWrite("\"  slot=");
             arch::SerialWriteHex(reinterpret_cast<u64>(trampoline_ra_slot));
             arch::SerialWrite("  tramp_base=");
@@ -5658,7 +5666,7 @@ void ScheduleLockedHandoff(sync::IrqFlags lock_flags, bool is_yield)
                 arch::SerialWrite("  id=");
                 arch::SerialWriteHex(next->id);
                 arch::SerialWrite("  name=\"");
-                arch::SerialWrite(next->name ? next->name : "<null>");
+                SerialWriteTaskName(next);
                 arch::SerialWrite("\"  slot=");
                 arch::SerialWriteHex(reinterpret_cast<u64>(entry_slot));
                 arch::SerialWrite("  text=[");
@@ -5764,7 +5772,7 @@ void ScheduleLockedHandoff(sync::IrqFlags lock_flags, bool is_yield)
                 arch::SerialWrite("\n  next id   = ");
                 arch::SerialWriteHex(next->id);
                 arch::SerialWrite("  name=\"");
-                arch::SerialWrite(next->name ? next->name : "<null>");
+                SerialWriteTaskName(next);
                 arch::SerialWrite("\"  state=");
                 arch::SerialWriteHex(static_cast<::duetos::u64>(next->state));
                 arch::SerialWrite(next->state == TaskState::Dead ? "  [DEAD — reaped task resumed!]" : "");
@@ -5791,7 +5799,7 @@ void ScheduleLockedHandoff(sync::IrqFlags lock_flags, bool is_yield)
                 arch::SerialWrite("  id=");
                 arch::SerialWriteHex(prev->id);
                 arch::SerialWrite("  name=\"");
-                arch::SerialWrite(prev->name ? prev->name : "<null>");
+                SerialWriteTaskName(prev);
                 arch::SerialWrite("\"");
             }
             arch::SerialWrite("\n");
@@ -9944,9 +9952,9 @@ StackHealth SchedCheckTaskStacks()
         if (got != kStackCanary)
         {
             ++out.canary_broken;
-            arch::SerialWrite("[health] STACK OVERFLOW detected task=");
-            arch::SerialWrite(t->name ? t->name : "<anon>");
-            arch::SerialWrite(" id=");
+            arch::SerialWrite("[health] STACK OVERFLOW detected task=\"");
+            SerialWriteTaskName(t);
+            arch::SerialWrite("\" id=");
             arch::SerialWriteHex(t->id);
             arch::SerialWrite(" expected=");
             arch::SerialWriteHex(kStackCanary);
@@ -9965,9 +9973,9 @@ StackHealth SchedCheckTaskStacks()
             if (t->rsp < base || t->rsp >= top)
             {
                 ++out.rsp_out_of_range;
-                arch::SerialWrite("[health] RSP OUT OF RANGE task=");
-                arch::SerialWrite(t->name ? t->name : "<anon>");
-                arch::SerialWrite(" id=");
+                arch::SerialWrite("[health] RSP OUT OF RANGE task=\"");
+                SerialWriteTaskName(t);
+                arch::SerialWrite("\" id=");
                 arch::SerialWriteHex(t->id);
                 arch::SerialWrite(" rsp=");
                 arch::SerialWriteHex(t->rsp);
@@ -11479,7 +11487,7 @@ bool DriveServiceRuntimeMaintenance()
                 arch::SerialWrite("  id=");
                 arch::SerialWriteHex(dead->id);
                 arch::SerialWrite("  name=\"");
-                arch::SerialWrite(dead->name ? dead->name : "<null>");
+                SerialWriteTaskName(dead);
                 arch::SerialWrite("\"  state=");
                 arch::SerialWriteHex(static_cast<::duetos::u64>(dead->state));
                 arch::SerialWrite(on_runq ? "  [STILL ON A RUNQUEUE]" : "");

@@ -12663,7 +12663,7 @@ set_tests_properties(fat32_batched_append PROPERTIES TIMEOUT 300)
 # log (the exit line is what the boot-smoke gates parse).
 add_host_test(sched_task_name_log)
 target_compile_definitions(test_sched_task_name_log PRIVATE DUETOS_HOST_TEST=1)
-host_kernel_function_optional(sched_task_name_log sched/sched.cpp "void SerialWriteTaskName" sched_task_name_write)
+host_kernel_function(sched_task_name_log sched/sched.cpp "void SerialWriteTaskName" sched_task_name_write)
 host_kernel_function(sched_task_name_log sched/sched.cpp "const char* KillReasonName" sched_task_name_reason)
 host_kernel_function(sched_task_name_log sched/sched.cpp "[[noreturn]] void FinalizeCurrentCancellation" sched_task_name_finalize)
 host_kernel_function(sched_task_name_log sched/sched.cpp "StackHealth SchedCheckTaskStacks" sched_task_name_stacks)
