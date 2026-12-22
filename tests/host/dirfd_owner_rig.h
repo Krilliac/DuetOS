@@ -45,6 +45,7 @@ inline core::Process* g_current = nullptr;
 inline u32 g_snapshot_closes = 0;         // the callback ran
 inline u32 g_snapshot_closes_on_dead = 0; // ... on a Process that had ended
 inline u32 g_pool_releases = 0;
+inline bool (*g_free_hook)(void*) = nullptr; // sees each KFree; false: do not free
 
 inline TestProcess* Find(const core::Process* p)
 {
@@ -136,6 +137,7 @@ inline void Reset()
     g_snapshot_closes = 0;
     g_snapshot_closes_on_dead = 0;
     g_pool_releases = 0;
+    g_free_hook = nullptr;
 }
 } // namespace dirfd_rig
 
@@ -172,7 +174,8 @@ void* KMalloc(u64 bytes)
 }
 void KFree(void* ptr)
 {
-    std::free(ptr);
+    if (dirfd_rig::g_free_hook == nullptr || dirfd_rig::g_free_hook(ptr))
+        std::free(ptr);
 }
 bool CopyFromUser(void* dst, const void* src, u64 len)
 {
