@@ -129,14 +129,15 @@ D3D12 run the bytecode in the software VM
 - `DuetOS_D3DCompiler_PeekBlobMagic(blob)` returns the `DXBC`
   magic for smoke tests.
 
-## What Returns E_NOTIMPL
+## What Is Not Implemented
 
 D3D11 and D3D12 execute a DXBC SM4/SM5 subset for vertex and pixel
 shaders in a software VM, with depth testing, blending and texture
 sampling (D3D11 also stencil), within the `DXBC_MAX_*` caps in
 `dx_dxbc_vm.h`. Without:
 
-- Geometry, hull, domain or compute shaders.
+- Geometry, hull, domain or compute shaders. On D3D11 their create
+  calls still return `S_OK`, with an object that is never run.
 - D3D9 shader execution.
 - Cross-DLL DXGI <-> D3D11/12 swap-chain marriage (each DLL's
   swap chain is self-contained today).
@@ -259,7 +260,7 @@ and [Subsystem Isolation](../kernel/Subsystem-Isolation.md).
 
 The DirectX DLLs carry **zero** `// STUB:` / `// GAP:` markers in
 source — this page is the authoritative limit inventory. See
-[What Returns E_NOTIMPL](#what-returns-e_notimpl) above for the
+[What Is Not Implemented](#what-is-not-implemented) above for the
 per-feature list (no geometry/hull/domain/compute shaders, no D3D9
 shader execution, no cross-DLL DXGI marriage, no fixed-function D3D9
 lighting). `d3dcompiler.dll` compiles a small HLSL subset to DXBC,

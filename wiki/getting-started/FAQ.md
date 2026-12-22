@@ -122,13 +122,15 @@ and [Capabilities](../security/Capabilities.md).
 
 ### What still doesn't work?
 
-- Cross-process COM/RPC, monikers, structured storage, and full native file dialogs
-- DirectX rendering beyond `Clear` + `Present` (D3D vtables exist but
-  real `Draw*` returns `E_NOTIMPL`)
-- Modal dialogs, menus, common controls, scroll bars, outline fonts,
-  multi-threaded message queues
-- Most of `winsock2`'s asynchronous surface (synchronous BSD-socket
-  subset works)
+- DCOM, cross-process apartments, OBJREF marshalling, and full native
+  file dialogs
+- Geometry, hull, domain and compute shaders, D3D9 shaders, and
+  GPU-executed rendering (D3D11/D3D12 vertex and pixel shaders run in a
+  software VM)
+- Common controls, selecting an outline font face, multi-threaded
+  message queues
+- Menus and scroll-bar calls in 32-bit programs
+- Winsock: IPv6 bind, and `WSAIoctl` always fails
 - Arbitrary file writes through the FS write paths (read paths are live;
   write is the next FS slice)
 
