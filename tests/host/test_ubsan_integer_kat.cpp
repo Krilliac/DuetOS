@@ -257,10 +257,10 @@ void TestSackOption()
 // The walk's edges: more runs than blocks, a newest segment that has been delivered since, and no room for a block.
 void TestSackOptionLimits()
 {
+    using net::tcp::kReassRangesMax;
     using net::tcp::internal::BuildOptionsWithAccEcn;
     using net::tcp::internal::kFlagAck;
     using net::tcp::internal::Tcb;
-    using net::tcp::kReassRangesMax;
     static Tcb t{};
     t.peer_supports_sack = true;
     t.oo_count = kReassRangesMax;
