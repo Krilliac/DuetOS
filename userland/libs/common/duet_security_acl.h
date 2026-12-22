@@ -496,6 +496,7 @@ extern "C"
         {{'R', 'M'}, 5, 2, {32u, 580u}},               /* BUILTIN Remote Management Users */
         {{'H', 'O'}, 5, 2, {32u, 584u}},               /* BUILTIN User Mode Hardware Operators */
         {{'S', 'H'}, 5, 2, {32u, 585u}},               /* BUILTIN OpenSSH Users */
+        {{'A', 'G'}, 5, 2, {32u, 586u}},               /* BUILTIN Agent Users (Windows 11 26200) */
         {{'L', 'A'}, 5, 5, {21u, 1u, 1u, 1u, 500u}},   /* local Administrator */
         {{'L', 'G'}, 5, 5, {21u, 1u, 1u, 1u, 501u}},   /* local Guest */
         {{'U', 'D'}, 5, 6, {84u, 0u, 0u, 0u, 0u, 0u}}, /* User Mode Drivers */
