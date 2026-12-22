@@ -818,6 +818,177 @@ void TestConnectAttemptTimesOut()
     BtHostDetach(t.Make());
 }
 
+constexpr u16 kOpScanParams = HciOpcode(kOgfLeController, kOcfLeSetScanParameters);
+constexpr u16 kOpScanEnable = HciOpcode(kOgfLeController, kOcfLeSetScanEnable);
+const std::vector<u8> kHidAd = {0x02u, 0x01u, 0x06u, 0x03u, 0x03u, 0x12u, 0x18u}; // flags, HID service UUID
+
+usize CmdMark(FakeTransport& t)
+{
+    std::lock_guard<std::mutex> lk(t.mu);
+    return t.cmds.size();
+}
+
+void EmitAdvert(FakeTransport& t, u8 event_type, const LeAddress& a, const std::vector<u8>& ad)
+{
+    std::vector<u8> e = {kEvtLeMetaEvent, static_cast<u8>(12u + ad.size()), kLeSubEvtAdvertisingReport, 1u, event_type,
+                         a.type};
+    e.insert(e.end(), a.addr, a.addr + 6u);
+    e.push_back(static_cast<u8>(ad.size()));
+    e.insert(e.end(), ad.begin(), ad.end());
+    e.push_back(static_cast<u8>(-50));
+    t.EmitEvent(e);
+}
+
+void EmitDisconnection(FakeTransport& t, u16 handle, u8 reason)
+{
+    t.EmitEvent(
+        {kEvtDisconnectionComplete, 4u, 0x00u, static_cast<u8>(handle & 0xFFu), static_cast<u8>(handle >> 8u), reason});
+}
+
+usize ScanStarts(FakeTransport& t, usize from)
+{
+    usize n = 0u;
+    for (const auto& c : CmdsWithOpcode(t, kOpScanEnable, from))
+        n += (c.size() >= 4u && c[3] == 1u) ? 1u : 0u;
+    return n;
+}
+
+bool ConnectsTo(FakeTransport& t, usize from, const LeAddress& a)
+{
+    for (const auto& c : CmdsWithOpcode(t, kOpCreateConn, from))
+    {
+        if (c.size() >= 15u && c[8] == a.type && std::memcmp(c.data() + 9u, a.addr, 6u) == 0)
+            return true;
+    }
+    return false;
+}
+
+// Losing a bonded keyboard (it sleeps, or walks out of range) must bring the scan
+// back, and its next advert must connect it again.
+void TestBondedDevicesReconnect()
+{
+    FakeTransport t;
+    const u8 bd[6] = {0x61u, 0x62u, 0x63u, 0x64u, 0x65u, 0x66u};
+    const LeAddress kbd{0u, {0xA1u, 0xA2u, 0xA3u, 0xA4u, 0xA5u, 0xA6u}};
+    const LeAddress mouse{0u, {0xB1u, 0xB2u, 0xB3u, 0xB4u, 0xB5u, 0xB6u}};
+    EXPECT_TRUE(BtHostAttach(t.Make()));
+    t.AckQueuedCommands(bd);
+    Nudge(t);
+    t.AckQueuedCommands(bd);
+    // No bond, so nothing could be reconnected: no scan.
+    EXPECT_EQ(ScanStarts(t, 0u), static_cast<usize>(0u));
+
+    EXPECT_TRUE(BtHostConnect(kbd));
+    t.AckQueuedCommands(bd);
+    PairAndAuthorizeLink(t, 0x0043u, bd, kbd.addr);
+    EXPECT_TRUE(BtHidLinkAuthorized(0x0043u));
+    Nudge(t);
+    t.AckQueuedCommands(bd);
+    EXPECT_EQ(ScanStarts(t, 0u), static_cast<usize>(0u)); // the only bonded device is connected
+
+    // The keyboard goes to sleep: scan (passively), and connect on its advert.
+    usize mark = CmdMark(t);
+    EmitDisconnection(t, 0x0043u, 0x13u);
+    Nudge(t);
+    t.AckQueuedCommands(bd);
+    EXPECT_EQ(ScanStarts(t, mark), static_cast<usize>(1u));
+    const auto params = CmdsWithOpcode(t, kOpScanParams, mark);
+    EXPECT_TRUE(!params.empty() && params.back()[3] == kLeScanTypePassive);
+    mark = CmdMark(t);
+    EmitAdvert(t, kLeAdvInd, kbd, kHidAd);
+    t.AckQueuedCommands(bd);
+    EXPECT_TRUE(ConnectsTo(t, mark, kbd));
+
+    // The attempt fails (0x3E): the scan comes back, and the next try waits a little.
+    mark = CmdMark(t);
+    EmitConnectionComplete(t, 0x3Eu, 0u, kbd);
+    Nudge(t);
+    t.AckQueuedCommands(bd);
+    EXPECT_EQ(ScanStarts(t, mark), static_cast<usize>(1u));
+    EmitAdvert(t, kLeAdvInd, kbd, kHidAd);
+    t.AckQueuedCommands(bd);
+    EXPECT_FALSE(ConnectsTo(t, mark, kbd)); // backing off
+
+    // A directed advert has no AD data. It counts for a bonded address that is no
+    // longer in the scan table, and for nobody else.
+    for (u8 i = 0u; i < 20u; ++i)
+        EmitAdvert(t, kLeAdvNonconnInd, LeAddress{0u, {i, 1u, 1u, 1u, 1u, 1u}}, {});
+    AdvanceMs(5000u);
+    Nudge(t);
+    EmitAdvert(t, kLeAdvDirectInd, mouse, {});
+    t.AckQueuedCommands(bd);
+    EXPECT_FALSE(ConnectsTo(t, mark, mouse));
+    EmitAdvert(t, kLeAdvDirectInd, kbd, {});
+    t.AckQueuedCommands(bd);
+    EXPECT_TRUE(ConnectsTo(t, mark, kbd));
+
+    // An automatic attempt is cut short after a few seconds, then scanning goes on.
+    mark = CmdMark(t);
+    EmitCommandStatus(t, 0x00u, kOpCreateConn);
+    AdvanceMs(6000u);
+    Nudge(t);
+    t.AckQueuedCommands(bd);
+    EXPECT_EQ(CmdsWithOpcode(t, kOpCreateConnCancel, mark).size(), static_cast<usize>(1u));
+    EmitConnectionComplete(t, 0x02u, 0u, kbd);
+    Nudge(t);
+    t.AckQueuedCommands(bd);
+    EXPECT_EQ(ScanStarts(t, mark), static_cast<usize>(1u));
+
+    // While the mouse is connected the host still looks for the keyboard.
+    EXPECT_TRUE(BtHostConnect(mouse));
+    t.AckQueuedCommands(bd);
+    mark = CmdMark(t);
+    PairAndAuthorizeLink(t, 0x0044u, bd, mouse.addr);
+    EXPECT_TRUE(BtHidLinkAuthorized(0x0044u));
+    Nudge(t);
+    t.AckQueuedCommands(bd);
+    EXPECT_EQ(ScanStarts(t, mark), static_cast<usize>(1u));
+    AdvanceMs(60000u);
+    EmitAdvert(t, kLeAdvInd, kbd, kHidAd);
+    t.AckQueuedCommands(bd);
+    EXPECT_TRUE(ConnectsTo(t, mark, kbd));
+    BtHostDetach(t.Make());
+}
+
+// Anyone can send an advert with a bonded address. When the peer then fails to
+// encrypt, the host must not reconnect to it in a tight loop.
+void TestSpoofedReconnectBacksOff()
+{
+    FakeTransport t;
+    const u8 bd[6] = {0x71u, 0x72u, 0x73u, 0x74u, 0x75u, 0x76u};
+    const LeAddress kbd{0u, {0xA7u, 0xA2u, 0xA3u, 0xA4u, 0xA5u, 0xA6u}};
+    EXPECT_TRUE(BtHostAttach(t.Make()));
+    t.AckQueuedCommands(bd);
+    EXPECT_TRUE(BtHostConnect(kbd));
+    t.AckQueuedCommands(bd);
+    PairAndAuthorizeLink(t, 0x0045u, bd, kbd.addr);
+    EmitDisconnection(t, 0x0045u, 0x13u);
+    Nudge(t);
+    t.AckQueuedCommands(bd);
+
+    u32 connects = 0u;
+    for (u32 second = 0u; second < 60u; ++second)
+    {
+        const usize mark = CmdMark(t);
+        EmitAdvert(t, kLeAdvInd, kbd, kHidAd);
+        t.AckQueuedCommands(bd);
+        if (ConnectsTo(t, mark, kbd))
+        {
+            ++connects;
+            EmitConnectionComplete(t, 0x00u, 0x0046u, kbd);
+            t.EmitEvent({kEvtEncryptionChange, 4u, 0x06u, 0x46u, 0x00u, 0x00u}); // PIN or Key Missing
+            t.AckQueuedCommands(bd);
+            EmitDisconnection(t, 0x0046u, kHciReasonAuthFailure);
+        }
+        AdvanceMs(1000u);
+        Nudge(t);
+        t.AckQueuedCommands(bd);
+    }
+    EXPECT_TRUE(connects >= 2u);
+    EXPECT_TRUE(connects <= 8u);
+    BtHostDetach(t.Make());
+}
+
 } // namespace
 
 int main()
@@ -825,6 +996,8 @@ int main()
     TestSingleControllerDetachAndDbS17();
     TestGmS28EncryptionDropAndFailedKeyRefresh();
     TestConnectAttemptTimesOut();
+    TestBondedDevicesReconnect();
+    TestSpoofedReconnectBacksOff();
     TestConcurrentAttachDetachAndEventsTsan();
     return ::duetos_host_test::finish_main("bt_host_security");
 }
