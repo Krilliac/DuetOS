@@ -194,6 +194,10 @@ constinit RoundedCornerUnderlay g_blur_corner_scratch = {};
 constinit bool g_screen_held = false;
 constinit bool g_hold_painting = false;
 constinit bool g_hold_painted = false;
+// Counts FramebufferPixelsLost, which a driver calls without the compositor
+// lock; the value at FramebufferHoldPaintBegin.
+constinit u64 g_pixels_lost = 0;
+constinit u64 g_pixels_lost_at_paint = 0;
 
 inline bool HeldByOther()
 {
@@ -855,13 +859,21 @@ void FramebufferHoldPaintBegin()
     // the snapshot goes too: every pixel the holder paints is copied.
     g_invalidation_count = 0;
     g_presented_valid = false;
+    g_pixels_lost_at_paint = FramebufferPixelsLostCount();
     __atomic_store_n(&g_hold_painting, true, __ATOMIC_RELAXED);
 }
 
 void FramebufferHoldPaintEnd()
 {
     __atomic_store_n(&g_hold_painting, false, __ATOMIC_RELAXED);
-    __atomic_store_n(&g_hold_painted, FramebufferScreenHeld() && g_available, __ATOMIC_RELEASE);
+    // Pixels lost during the paint were lost after some of them were written.
+    // The loser counts first and clears the flag second, so one of the two
+    // looks here sees it, or its clear comes last.
+    if (FramebufferPixelsLostCount() != g_pixels_lost_at_paint)
+        return;
+    __atomic_store_n(&g_hold_painted, FramebufferScreenHeld() && g_available, __ATOMIC_SEQ_CST);
+    if (FramebufferPixelsLostCount() != g_pixels_lost_at_paint)
+        __atomic_store_n(&g_hold_painted, false, __ATOMIC_SEQ_CST);
 }
 
 bool FramebufferHoldPainted()
@@ -872,7 +884,13 @@ bool FramebufferHoldPainted()
 void FramebufferPixelsLost()
 {
     g_presented_valid = false;
-    __atomic_store_n(&g_hold_painted, false, __ATOMIC_RELEASE); // the holder has to paint again
+    __atomic_fetch_add(&g_pixels_lost, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&g_hold_painted, false, __ATOMIC_SEQ_CST); // the holder has to paint again
+}
+
+u64 FramebufferPixelsLostCount()
+{
+    return __atomic_load_n(&g_pixels_lost, __ATOMIC_SEQ_CST);
 }
 
 void FramebufferInvalidateSnapshot(u32 x, u32 y, u32 w, u32 h)

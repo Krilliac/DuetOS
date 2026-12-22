@@ -34,6 +34,7 @@
 #include "arch/x86_64/traps.h"
 #include "cpu/critical.h"
 #include "cpu/percpu.h"
+#include "proc/process.h"
 #include "sched/sched.h"
 #include "security/event_ring.h"
 #include "security/exception_id.h"
@@ -99,8 +100,13 @@ constinit bool g_init_done = false;
 // (one prompt at a time) and released by the owning PromptUser's RAII guard.
 // What is on the screen meanwhile is guard_prompt_screen.h's business.
 constinit bool g_prompt_active = false;
-// Other kernel prompts that read the keyboard now (GuardPromptHoldOffBegin).
+// Other kernel prompts that read the keyboard now, or wait for this one to end
+// (GuardPromptHoldOffBegin, GuardPromptHoldOffRaise).
 constinit u32 g_prompt_hold_offs = 0;
+// Until this tick no program raises a prompt (kProgramPromptQuietTicks).
+// Written by the prompt that is up, read by the next one: g_prompt_active
+// orders the two.
+constinit u64 g_program_prompts_quiet_until = 0;
 
 // Operator exception list, keyed by SHA-256 image digest. A digest
 // that landed here — because the user answered "always" at a
@@ -909,6 +915,14 @@ struct GateOptions
 // cannot approve an image. 1 s at kTickHz=100.
 constexpr u64 kPromptIdleTicks = 100;
 
+// A prompt takes the whole console: the screen, the keys and Ctrl+Alt+Del. A
+// program can gate one image after another, so when one that a program raised
+// ends without an allow, no program gets the next for 30 s; its images are
+// refused unseen. For all programs together: a new process or another file is
+// no way around it. What the user starts from the desktop or the kernel shell
+// is gated on a kernel task and always gets its prompt.
+constexpr u64 kProgramPromptQuietTicks = 30 * ::duetos::time::kTickHz;
+
 // How long the decision stays readable before the prompt gives the screen back.
 constexpr u64 kPromptDecisionTicks = 40;
 
@@ -1036,6 +1050,9 @@ PromptChoice PromptUser(const ImageDescriptor& desc, const Report& r, u64 timeou
                 arch::Cli();
         }
     } interrupts_on_guard(interrupts_off); // outlives the prompt's screen, whose close waits on the tick too
+    // From here on the time is the user's: a program whose CPU budget is as
+    // long as the prompt's window must not be killed for it.
+    const duetos::sched::ScopedPromptWait prompt_wait;
 
     // One prompt at a time: two concurrent prompts would paint the same modal
     // rectangle and read the same keyboard, so the key typed for the image on
@@ -1060,14 +1077,27 @@ PromptChoice PromptUser(const ImageDescriptor& desc, const Report& r, u64 timeou
         SerialWrite("\n");
         return PromptChoice::Deny;
     }
+    const bool program_asks = duetos::core::CurrentProcess() != nullptr;
+    if (program_asks && arch::TimerTicks() < g_program_prompts_quiet_until)
+    {
+        __atomic_store_n(&g_prompt_active, false, __ATOMIC_RELEASE);
+        SerialWrite("[guard] a program's image was refused a moment ago, no new prompt yet - default-deny for ");
+        WriteImageName(desc);
+        SerialWrite("\n");
+        return PromptChoice::Deny;
+    }
     struct PromptActiveGuard
     {
+        const bool program_asks;
+        bool allowed = false;
         ~PromptActiveGuard()
         {
             GuardPromptScreenClose();
+            if (program_asks && !allowed)
+                g_program_prompts_quiet_until = arch::TimerTicks() + kProgramPromptQuietTicks;
             __atomic_store_n(&g_prompt_active, false, __ATOMIC_RELEASE);
         }
-    } prompt_active_guard;
+    } prompt_active_guard{program_asks};
     // Divert the local keyboards to the prompt for its lifetime: the keys reach
     // it through the two TryReadChar calls below and never the shell or a
     // window. The keyboard reader is another task when a program loads the image.
@@ -1133,6 +1163,11 @@ PromptChoice PromptUser(const ImageDescriptor& desc, const Report& r, u64 timeou
     // login answers on COM1, everything else on the local keyboard). The
     // other channel is drained and ignored.
     u64 last_try = start_ticks - 1;
+    // The showing (GuardPromptScreenEpoch) that `keys` counts for. An answer
+    // belongs to one uninterrupted showing, so each new one starts it over:
+    // also when the display went off and on while this task did not look.
+    constexpr u64 kNotShown = ~0ULL;
+    u64 keys_epoch = kNotShown;
     for (;;)
     {
         // The login gate or the lock screen came up: the screen is its, and
@@ -1142,12 +1177,15 @@ PromptChoice PromptUser(const ImageDescriptor& desc, const Report& r, u64 timeou
             SerialWrite("\n[guard] admin session gone during prompt: default-deny\n");
             return PromptChoice::Deny;
         }
-        if (needs_screen && !GuardPromptScreenShown())
+        // Read before the look at the screen: a wake after it is seen next time.
+        const u64 epoch = GuardPromptScreenEpoch();
+        if (needs_screen && (!GuardPromptScreenShown() || epoch != keys_epoch))
         {
             // Not on the screen (yet, or not any more: the display changed
-            // its mode). Nothing typed now is an answer to it. One try per
-            // tick; the time to answer keeps running, so a prompt that never
-            // gets on the screen ends in the default deny.
+            // its mode or was dark). Nothing typed until now is an answer to
+            // it. One try per tick; the time to answer keeps running, so a
+            // prompt that never gets on the screen ends in the default deny.
+            keys_epoch = kNotShown;
             const u64 now = arch::TimerTicks();
             const bool shown = now != last_try && GuardPromptScreenPump();
             last_try = now;
@@ -1163,6 +1201,7 @@ PromptChoice PromptUser(const ImageDescriptor& desc, const Report& r, u64 timeou
                 continue;
             }
             keys = GuardPromptKeys{arch::TimerTicks(), kPromptIdleTicks};
+            keys_epoch = epoch;
         }
 
         // Both channels feed the same decision table. `channel` only
@@ -1207,6 +1246,13 @@ PromptChoice PromptUser(const ImageDescriptor& desc, const Report& r, u64 timeou
                 ShowPromptDecision("*** DENIED: NO ADMIN SESSION ***", 0xEE6666);
                 return PromptChoice::Deny;
             }
+            // The same for the screen: it went dark since the look at it above.
+            if (needs_screen && (!GuardPromptScreenShown() || GuardPromptScreenEpoch() != keys_epoch))
+            {
+                keys_epoch = kNotShown;
+                continue;
+            }
+            prompt_active_guard.allowed = true;
         }
         if (step == PromptKeyResult::AllowOnce)
         {
@@ -2269,13 +2315,19 @@ const Report* GuardLastReport()
 
 bool GuardPromptActive()
 {
-    return __atomic_load_n(&g_prompt_active, __ATOMIC_ACQUIRE);
+    // SEQ_CST: after GuardPromptHoldOffRaise a false means that no prompt opens.
+    return __atomic_load_n(&g_prompt_active, __ATOMIC_SEQ_CST);
+}
+
+void GuardPromptHoldOffRaise()
+{
+    __atomic_add_fetch(&g_prompt_hold_offs, 1, __ATOMIC_SEQ_CST);
 }
 
 bool GuardPromptHoldOffBegin()
 {
-    __atomic_add_fetch(&g_prompt_hold_offs, 1, __ATOMIC_SEQ_CST);
-    if (!__atomic_load_n(&g_prompt_active, __ATOMIC_SEQ_CST))
+    GuardPromptHoldOffRaise();
+    if (!GuardPromptActive())
         return true;
     GuardPromptHoldOffEnd();
     return false;

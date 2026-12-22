@@ -328,6 +328,10 @@ bool GuardPromptActive();
 /// is up; each Begin that returned true needs one End. Counts, so the two may
 /// nest. Any task, no locks.
 bool GuardPromptHoldOffBegin();
+/// The same for a caller that waits: from here to End no guard prompt opens,
+/// and the one that may be up now is the last (GuardPromptActive turns false
+/// when it ends).
+void GuardPromptHoldOffRaise();
 void GuardPromptHoldOffEnd();
 
 } // namespace duetos::security

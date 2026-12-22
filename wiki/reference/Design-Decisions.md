@@ -19863,3 +19863,13 @@ Rejected:
 - Only skipping `DesktopCompose` while the prompt is up (the old flag): it does not stop a running compose or a direct painter such as the pointer, the caret or a scanout present.
 - Refusing every gate that is entered with interrupts off: each spawn or DLL load from a program is one (system calls enter that way), so no such image could be allowed any more. The prompt turns interrupts on for its wait where that is legal and refuses only where it is not.
 - Letting the guard's prompt open over the broker's password prompt and restart the password entry afterwards: a program chooses when an image is gated, so it could take the keyboard at any moment. The image is refused instead.
+
+### A guard prompt costs the program nothing, and a refused program does not get the next one (2026-12-22, n-audit-screen)
+
+- **Decision:** ticks that a task spends in the guard's prompt are not charged to its process (`sched::ScopedPromptWait`). After a prompt that a program raised ends without an allow, no program gets another for 30 s; images started by the user on a kernel task are exempt.
+- **Why:** the prompt polls, and its 10 s window is the whole CPU budget of a sandboxed program, so a timeout or a late allow killed it. A program that gates images in a loop kept the screen, the keys and Ctrl+Alt+Del from the user without end.
+
+Rejected:
+- Sleeping in the prompt instead of polling: a gate can run on the boot task, which must not leave its CPU.
+- A limit per process or per digest (the broker's `PromptCooldownTable`): a child process with a changed file is new to both.
+- Ctrl+Alt+Del ending the prompt with a deny: the keys belong to the prompt's task, which cannot raise the secure screen, and the limit already gives the user the console back.

@@ -367,9 +367,10 @@ Device Developer Kit.
 - **DPMS.** Off clears `SVGA_REG_ENABLE`, which hands the screen to the
   adapter's VGA half; that half's palette is set to black first, or it
   would decode the desktop's pixels as VGA memory. On programs the mode
-  again and sends the whole screen. The next `Svga2Poll` then has the
-  compositor, or a guard prompt that holds the screen
-  (`FramebufferPixelsLost`), blit every pixel again: the VGA half owned the video memory
+  again and sends the whole screen. A guard prompt that holds the screen
+  learns at once that its pixels are gone (`FramebufferPixelsLost`, before
+  DPMS reports On); the next `Svga2Poll` has the
+  compositor blit every pixel again: the VGA half owned the video memory
   in between, and an idle desktop has no damage of its own. A driver
   restart in between keeps that request. QEMU's adapter
   answers the Bochs VBE ports too, for its VGA half, and

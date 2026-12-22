@@ -245,11 +245,18 @@ AuthorizationActionResult ProcessChargeExecutionTicks(Process* process, u64 tick
 {
     process->ticks_used += ticks;
     const bool over = process->ticks_used >= process->tick_budget;
-    return AuthorizationActionResult{
-        true, false, false, over ? AuthorizationAction::TickBudgetExceeded : AuthorizationAction::None, 0,
-        process->ticks_used};
+    return AuthorizationActionResult{true,  false,
+                                     false, over ? AuthorizationAction::TickBudgetExceeded : AuthorizationAction::None,
+                                     0,     process->ticks_used};
 }
 } // namespace duetos::core
+namespace duetos::cpu
+{
+bool BspInstalled()
+{
+    return true;
+}
+} // namespace duetos::cpu
 namespace duetos::diag
 {
 constexpr u32 kEventIrq = 1;
@@ -278,6 +285,11 @@ bool PublishKillIntent(Task*, KillReason reason, u32)
     return true;
 }
 void SetNeedResched() {}
+Task* Current()
+{
+    return &g_task;
+}
+#include "gp_task_waits.inc"
 void ChargeTick()
 {
     Task* cur = &g_task;
@@ -293,6 +305,7 @@ void ChargeTick()
     }
 }
 } // namespace
+#include "gp_prompt_wait.inc"
 } // namespace duetos::sched
 namespace duetos::core
 {
@@ -415,8 +428,8 @@ enum class PromptChoice : u8
 
 constexpr u64 kPromptIdleTicks = 100;
 constexpr u64 kPromptDecisionTicks = 40;
-[[maybe_unused]] constexpr u64 kProgramPromptQuietTicks = 3000;
-[[maybe_unused]] constinit u64 g_program_prompts_quiet_until = 0;
+constexpr u64 kProgramPromptQuietTicks = 30 * ::duetos::time::kTickHz;
+constinit u64 g_program_prompts_quiet_until = 0;
 
 const char* KindName(ImageKind)
 {
@@ -466,6 +479,10 @@ bool GuardPromptScreenShown()
 {
     return g_screen_shown;
 }
+u64 GuardPromptScreenEpoch()
+{
+    return 0; // this display never sleeps
+}
 void GuardPromptScreenClose()
 {
     g_screen_open = false;
@@ -504,6 +521,7 @@ namespace duetos::security
 {
 #include "gp_prompt_active.inc"
 #include "gp_hold_off_end.inc"
+#include "gp_hold_off_raise.inc"
 #include "gp_hold_off_begin.inc"
 namespace
 {

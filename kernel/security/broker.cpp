@@ -363,10 +363,12 @@ bool RunPrompt(const char* reason, const char* origin, char* out_pw, u32 cap)
     const u64 kbd_tid = g_kbd_reader_tid;
     if (kbd_tid != 0 && duetos::sched::CurrentTaskId() != kbd_tid)
         return RunPromptDeferred(reason, origin, out_pw, cap);
-    // One kernel prompt at a time: while the image guard's prompt is up (10 s
-    // at most) it holds the screen, and this panel would wait there unseen.
-    // From here to the end of this prompt the guard opens none.
-    while (!GuardPromptHoldOffBegin())
+    // One kernel prompt at a time: while the image guard's prompt is up it holds
+    // the screen, and this panel would wait there unseen. From here to the end
+    // of this prompt the guard opens no other, so the wait is for one prompt
+    // (10 s at most), however many images a program gates meanwhile.
+    GuardPromptHoldOffRaise();
+    while (GuardPromptActive())
         duetos::sched::SchedSleepTicks(5);
     const bool ok = duetos::drivers::video::GetDisplayMode() == duetos::drivers::video::DisplayMode::Tty
                         ? DefaultPromptCli(reason, origin, out_pw, cap)

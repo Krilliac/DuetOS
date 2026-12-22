@@ -229,7 +229,9 @@ it closes (`kernel/security/guard_prompt_screen.h`). A panic screen and the
 login gate outrank it; the gate ends the prompt with a deny. When the display
 changes its mode or the adapter lost the pixels (SVGA II after DPMS), the modal
 is painted again, and keys typed in between do not count. Neither do keys typed
-while DPMS keeps the display dark. If the modal cannot be painted within the 10 s, or a local session has
+while DPMS keeps the display dark or in the second after it wakes up: an answer
+belongs to one uninterrupted showing (`GuardPromptScreenEpoch` counts the DPMS
+changes and the lost pixels), and each new one starts the quiet second over. If the modal cannot be painted within the 10 s, or a local session has
 no framebuffer, the image is refused. The task only tries for the compositor
 lock and never blocks on it, because a gate can run on the boot task.
 
@@ -240,7 +242,26 @@ spinlock is held, an interrupt frame) the image is refused at once with a log
 line. The broker's password prompt and the Ctrl+Alt+Del screen read the same
 keyboard, so while either is up an image that would need a prompt is refused
 (`GuardPromptHoldOffBegin`), and neither opens while the modal is up. A
+password prompt that falls due then is next: it waits for the one modal that is
+up, and no other opens before it (`GuardPromptHoldOffRaise`). A
 password prompt left open therefore refuses every image that is not clean.
+
+The time a program spends in the prompt is the user's, not the program's.
+Programs from Files, the browser and `peexec` have 10 s of CPU time in all
+(`kTickBudgetSandbox`), as long as the prompt's window, so the wait is charged
+neither to the budget nor to the CPU time that the process reads
+(`sched::ScopedPromptWait`).
+
+A program cannot keep the console with prompt after prompt. When one that a
+program raised ends without an allow (`n`, the timeout, a locked session), no
+program gets another for 30 s (`kProgramPromptQuietTicks`): its images are
+refused unseen, with a line in the serial log. That holds for all programs
+together, because a new process or a changed file would get around a limit per
+process or per digest. Images that the user starts from Files, the Start menu or
+the kernel shell are gated on a kernel task and always get their prompt. An
+allow starts no such period. Limits: a refused program also holds off the
+prompt of another program for those 30 s, and while a modal is up Ctrl+Alt+Del
+is still ignored; it works again when the modal ends, after 10 s at most.
 Pinned by
 `tests/host/test_desktop_compose_screen.cpp`,
 `tests/host/test_guard_prompt_gp.cpp` and, under ThreadSanitizer,

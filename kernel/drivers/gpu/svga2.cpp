@@ -691,6 +691,9 @@ bool Svga2SetEnabled(bool enable)
         return false;
     }
     g_svga.repaint = true;
+    // A guard prompt that holds the screen must not count as shown from the
+    // moment DPMS says On until the next poll.
+    ::duetos::drivers::video::FramebufferPixelsLost();
     (void)QueueUpdate(0, 0, g_svga.width, g_svga.height);
     return true;
 }

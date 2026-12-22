@@ -139,6 +139,12 @@ bool GuardPromptScreenShown()
            __atomic_load_n(&g_painted_version, __ATOMIC_ACQUIRE) == __atomic_load_n(&g_version, __ATOMIC_ACQUIRE);
 }
 
+u64 GuardPromptScreenEpoch()
+{
+    // Both only grow, so the sum stands still only if both do.
+    return duetos::drivers::gpu::DpmsTransitionCount() + duetos::drivers::video::FramebufferPixelsLostCount();
+}
+
 bool GuardPromptOwnsScreen()
 {
     sync::SpinLockGuard guard(g_lock);

@@ -1291,8 +1291,12 @@ bool FramebufferHoldPainted();
 /// The live surface no longer shows what was painted (the adapter was off, or
 /// something else owned its memory): the next frame, or the holder of the
 /// screen, paints every pixel again. FramebufferInvalidateSnapshot does
-/// nothing while the screen is held.
+/// nothing while the screen is held. A driver that wakes its adapter calls this
+/// before DPMS reports On. Without the compositor lock it reaches the holder
+/// for sure, but a compose that is running may still finish its snapshot.
 void FramebufferPixelsLost();
+/// How often that happened. Lock-free.
+u64 FramebufferPixelsLostCount();
 
 /// Begin an offscreen compose pass. While compose is active every
 /// pixel-write primitive in this header (`FramebufferPutPixel`,

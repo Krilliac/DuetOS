@@ -62,6 +62,10 @@ void GuardPromptScreenDecide(const char* what, u32 rgb);
 bool GuardPromptScreenPump();
 /// The prompt as it is now is on a display that is on. Lock-free.
 bool GuardPromptScreenShown();
+/// Changes whenever the display goes off or on and whenever its pixels are
+/// lost: two equal values around a true GuardPromptScreenShown() mean that the
+/// prompt was on the screen all the time in between. Lock-free.
+u64 GuardPromptScreenEpoch();
 /// The prompt is open and has the screen: the desktop is not composed. False
 /// again as soon as GuardPromptScreenClose starts the frame that replaces it.
 bool GuardPromptOwnsScreen();

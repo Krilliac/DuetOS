@@ -105,6 +105,11 @@ bool HidConsolePending()
 
 namespace duetos::core
 {
+struct Process;
+Process* CurrentProcess()
+{
+    return nullptr; // a kernel task gates the image
+}
 AuthSessionSnapshot AuthCurrentSession()
 {
     return AuthSessionSnapshot{true, AuthRole::Admin, AuthChannel::Local, 7};
@@ -194,6 +199,11 @@ bool QueueUpdate(u32, u32, u32, u32)
 } // namespace duetos::drivers::gpu
 namespace duetos::sched
 {
+struct ScopedPromptWait // the budget: test_guard_prompt_gp.cpp
+{
+    ScopedPromptWait() {}
+    ~ScopedPromptWait() {}
+};
 u64 SchedNowTicks()
 {
     return 0;
@@ -408,6 +418,8 @@ namespace
 {
 constinit bool g_prompt_active = false;
 constinit u32 g_prompt_hold_offs = 0;
+constinit u64 g_program_prompts_quiet_until = 0;
+constexpr u64 kProgramPromptQuietTicks = 3000;
 constexpr u64 kPromptTimeoutSecs = 10;
 enum class PromptChoice : u8
 {
@@ -431,6 +443,7 @@ bool PromptMayEnableInterrupts()
 } // namespace
 #include "dcf_prompt_active.inc"
 #include "dcf_hold_off_end.inc"
+#include "dcf_hold_off_raise.inc"
 #include "dcf_hold_off_begin.inc"
 
 // One prompt for `name`; `ticks` = 0 is the shipped 10 s window.
