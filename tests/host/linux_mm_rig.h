@@ -182,24 +182,24 @@ i64 AddressSpaceUnmapFileRange(AddressSpace*, u64, u64)
 {
     return 0;
 }
-bool AddressSpaceFileRangeCovers(const AddressSpace*, u64 va)
+u64 AddressSpaceFileVmaEnd(const AddressSpace*, u64 va)
 {
     for (const auto& vma : g_file_vmas)
     {
         Step();
         if (va >= vma[0] && va < vma[1])
-            return true;
+            return vma[1];
     }
-    return false;
+    return 0;
 }
 bool AddressSpaceProtectFileRange(AddressSpace*, u64, u64, u64, bool)
 {
     return true;
 }
-// The cost is the kernel's: see test_mm_protect_ledger_cost.
+// One step, no ledger scan: test_mm_protect_ledger_cost holds the kernel to that.
 bool AddressSpaceProtectUserPage(AddressSpace*, u64 va, u64 flags)
 {
-    StepLedgerScan();
+    Step();
     const auto it = g_pages.find(va);
     if (it == g_pages.end() || it->second.borrowed)
         return false;

@@ -1,5 +1,5 @@
 // Link targets for the parts of syscall_mm.cpp that no test on linux_mm_rig.h
-// reaches (file and memfd mappings, page protection, JIT pages). Weak, so a
+// reaches (creating file and memfd mappings, JIT pages). Weak, so a
 // test can bring its own model of one; calling one of these aborts the test.
 
 #include <cstdio>
@@ -12,10 +12,8 @@
         std::abort();                                                                                                  \
     }
 
-ABSENT(_ZN6duetos10subsystems5linux8internal16MemfdProtectPageEPNS_4core7ProcessEyy)
 ABSENT(_ZN6duetos10subsystems5linux8internal19MemfdAbortMapSharedEPNS2_19MemfdMapReservationE)
 ABSENT(_ZN6duetos10subsystems5linux8internal20MemfdCommitMapSharedEPNS2_19MemfdMapReservationE)
-ABSENT(_ZN6duetos10subsystems5linux8internal21MemfdRangeDeniesWriteEPNS_4core7ProcessEyy)
 ABSENT(_ZN6duetos10subsystems5linux8internal21MemfdReserveMapSharedEPNS_4core7ProcessEjyyyybPNS2_19MemfdMapReservationE)
 ABSENT(_ZN6duetos10subsystems5linux8internal23LinuxMmapFilePageCachedEPNS_4core7ProcessERKNS4_7LinuxFdEjyyyyb)
 ABSENT(_ZN6duetos10subsystems5linux8internal24LinuxReadRegularVfsBytesEPNS_4core7ProcessERKNS4_7LinuxFdEyPvy)
@@ -31,10 +29,7 @@ ABSENT(_ZN6duetos2mm23AddressSpaceMarkJitPageEPNS0_12AddressSpaceEy)
 ABSENT(_ZN6duetos2mm25AddressSpaceSetForkPolicyEPNS0_12AddressSpaceEyyNS0_10ForkPolicyE)
 ABSENT(_ZN6duetos2mm25AddressSpaceSyncFileRangeEPNS0_12AddressSpaceEyy)
 ABSENT(_ZN6duetos2mm26AddressSpaceReadUserMemoryEPNS0_12AddressSpaceEyPvy)
-ABSENT(_ZN6duetos2mm27AddressSpaceFileRangeCoversEPKNS0_12AddressSpaceEy)
-ABSENT(_ZN6duetos2mm27AddressSpaceProtectUserPageEPNS0_12AddressSpaceEyy)
 ABSENT(_ZN6duetos2mm27AddressSpaceWriteUserMemoryEPNS0_12AddressSpaceEyPKvy)
-ABSENT(_ZN6duetos2mm28AddressSpaceProtectFileRangeEPNS0_12AddressSpaceEyyyb)
 ABSENT(
     _ZN6duetos2mm52AddressSpaceCommitUserReservationReplacingOwnedRangeEPNS0_12AddressSpaceERKNS0_28AddressSpaceReservationTokenEyyyy)
 ABSENT(_ZN6duetos4core14LinuxFdAcquireEPNS0_7ProcessEjhPNS0_15LinuxFdAcquiredE)

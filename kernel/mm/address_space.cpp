@@ -3273,14 +3273,15 @@ u64 AddressSpaceDropFileRangePages(AddressSpace* as, u64 lo, u64 hi)
     return n;
 }
 
-bool AddressSpaceFileRangeCovers(const AddressSpace* as, u64 va)
+u64 AddressSpaceFileVmaEnd(const AddressSpace* as, u64 va)
 {
     if (as == nullptr || va >= kUserVaEnd)
     {
-        return false;
+        return 0;
     }
     AddressSpaceMutationGuard mutation(*as);
-    return FindFileVmaMutationLocked(as, va & ~(kPageSize - 1)) != kNoFileVma;
+    const u16 i = FindFileVmaMutationLocked(as, va & ~(kPageSize - 1));
+    return i != kNoFileVma ? as->file_vmas[i].hi : 0;
 }
 
 u64 AddressSpaceLastFileVmaPage(const AddressSpace* as, u64 lo, u64 hi)
@@ -3689,24 +3690,11 @@ bool ProtectOwnedUserLeaf(AddressSpace* as, u64 virt, u64 new_flags, bool superv
     bool refused_write_to_exec = false;
     {
         sync::SpinLockGuard guard(as->regions_lock);
-        bool owned_mapping = false;
-        for (u16 i = 0; i < as->region_count; ++i)
-        {
-            if (as->regions[i].vaddr == virt)
-            {
-                owned_mapping = true;
-                break;
-            }
-        }
-        if (!owned_mapping)
-        {
-            // A present leaf that is absent from the owned-frame ledger is a
-            // borrowed mapping. Its owner must serialize protection with its
-            // own frame/view lifetime transaction.
-            return false;
-        }
         u64* pte = WalkToPteIn(as->pml4_virt, virt, nullptr);
-        if (pte == nullptr || (*pte & kPagePresent) == 0)
+        // The owner of a borrowed page must serialize protection with its own
+        // frame/view lifetime transaction. The PTE says which pages those are:
+        // mprotect comes here once per page, too often to search the ledger.
+        if (pte == nullptr || (*pte & kPagePresent) == 0 || (*pte & kPageUserBorrowed) != 0)
             return false;
         // SEC-004 + sticky W^X: any page currently writable or ever mapped/protected
         // writable cannot transition to executable (blocks both W->X and RW->RO->RX).
@@ -3799,20 +3787,10 @@ bool AddressSpaceMarkJitPage(AddressSpace* as, u64 virt)
 
     {
         sync::SpinLockGuard guard(as->regions_lock);
-        bool owned_mapping = false;
-        for (u16 i = 0; i < as->region_count; ++i)
-        {
-            if (as->regions[i].vaddr == virt)
-            {
-                owned_mapping = true;
-                break;
-            }
-        }
-        if (!owned_mapping)
-            return false;
         u64* pte = WalkToPteIn(as->pml4_virt, virt, nullptr);
         constexpr u64 kRequiredRwNx = kPagePresent | kPageUser | kPageWritable | kPageNoExecute;
-        if (pte == nullptr || (*pte & kRequiredRwNx) != kRequiredRwNx || (*pte & kPageGlobal) != 0)
+        if (pte == nullptr || (*pte & kRequiredRwNx) != kRequiredRwNx ||
+            (*pte & (kPageGlobal | kPageUserBorrowed)) != 0)
             return false;
         // A JIT page flips between RW and RX in place; its frame must be
         // exclusively this AS's (never COW-shared, page-cache or MAP_SHARED).
@@ -3843,19 +3821,8 @@ bool AddressSpaceFlipJitPage(AddressSpace* as, u64 virt, bool to_exec)
 
     {
         sync::SpinLockGuard guard(as->regions_lock);
-        bool owned_mapping = false;
-        for (u16 i = 0; i < as->region_count; ++i)
-        {
-            if (as->regions[i].vaddr == virt)
-            {
-                owned_mapping = true;
-                break;
-            }
-        }
-        if (!owned_mapping)
-            return false;
         u64* pte = WalkToPteIn(as->pml4_virt, virt, nullptr);
-        if (pte == nullptr || !UserPteIsJit(*pte) || (*pte & kPageGlobal) != 0)
+        if (pte == nullptr || !UserPteIsJit(*pte) || (*pte & (kPageGlobal | kPageUserBorrowed)) != 0)
             return false;
         const u64 frame = *pte & kAddrMask;
         const u64 next_pte = UserPteFlagsForJitFlip(frame, to_exec);

@@ -1069,8 +1069,9 @@ bool AddressSpaceProtectFileRange(AddressSpace* as, u64 lo, u64 hi, u64 new_flag
 /// (private COW copies are discarded). Returns pages dropped.
 u64 AddressSpaceDropFileRangePages(AddressSpace* as, u64 lo, u64 hi);
 
-/// True iff `va` lies inside a file VMA of `as`.
-bool AddressSpaceFileRangeCovers(const AddressSpace* as, u64 va);
+/// End (exclusive) of the file VMA of `as` that `va` lies in, or 0 for none.
+/// Searches all VMAs, so a range walk asks once per VMA, not once per page.
+u64 AddressSpaceFileVmaEnd(const AddressSpace* as, u64 va);
 
 /// Highest page in [lo, hi) covered by a file VMA (present or not yet
 /// faulted in), or ~0 when no file VMA overlaps. mmap address selection

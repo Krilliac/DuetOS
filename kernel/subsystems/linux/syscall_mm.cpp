@@ -192,7 +192,7 @@ bool PrepareFixedTargetRange(core::Process* p, u64 base, u64 aligned, i32* reser
     // File VMAs first: their present pages are retired (dirty MAP_SHARED
     // data noted + written back) and the lazily-filled range is released.
     // Fail closed if a partial FileVma split fails (e.g. -ENOMEM) so we never
-    // detach resident FileVma pages via AddressSpaceUnmapUserPage (which would
+    // detach resident FileVma pages via UnmapOwnedPages (which would
     // mis-uncharge them from memory.max and leave surviving FileVma metadata).
     const i64 file_rc = mm::AddressSpaceUnmapFileRange(p->as, base, base + aligned);
     if (file_rc < 0)
@@ -622,6 +622,7 @@ i64 DoMprotect(u64 addr, u64 len, u64 prot)
     // flipping any leaf PTE so a failing range cannot partially mutate state.
     const bool jit_allowed = ProcessAllowsJitWx(p);
     bool has_jit_pages = false;
+    u64 file_vma_end = 0; // pages below it belong to the file mapping found last
     for (u64 i = 0; i < pages; ++i)
     {
         const u64 va = addr + i * kPageSize;
@@ -629,7 +630,9 @@ i64 DoMprotect(u64 addr, u64 len, u64 prot)
         if ((pte & mm::kPagePresent) == 0)
         {
             // A not-yet-faulted page of a file mapping is still mapped.
-            if (!mm::AddressSpaceFileRangeCovers(p->as, va))
+            if (va >= file_vma_end)
+                file_vma_end = mm::AddressSpaceFileVmaEnd(p->as, va);
+            if (file_vma_end == 0)
                 return kENOMEM;
             continue;
         }
@@ -1222,7 +1225,7 @@ i64 DoMunmap(u64 addr, u64 len)
     // File VMAs: retire present pages (dirty MAP_SHARED data written back)
     // and drop the lazily-filled part of the range. File-VMA pages are not
     // charged to memory.max on mmap, so they are never uncharged below.
-    // Fail closed on VMA-split OOM (< 0) before entering AddressSpaceUnmapUserPage.
+    // Fail closed on VMA-split OOM (< 0) before entering UnmapOwnedPages.
     const i64 file_freed = mm::AddressSpaceUnmapFileRange(p->as, addr, addr + aligned_len);
     if (file_freed < 0)
         return kENOMEM;
@@ -1249,7 +1252,7 @@ i64 DoMunmap(u64 addr, u64 len)
 
     // Count strictly the charged non-file owned pages THIS munmap retires
     // (borrowed io_uring/memfd and lazy file-VMA pages were already removed
-    // above, and holes return false from AddressSpaceUnmapUserPage).
+    // above, and AddressSpaceUnmapOwnedRange does not count holes).
     const u64 owned_unmapped = UnmapOwnedPages(p, unmap_begin, unmap_end);
     if (owned_unmapped > 0)
         LinuxCgroupUnchargePidMemoryClamped(cg_pid, owned_unmapped * mm::kPageSize);
