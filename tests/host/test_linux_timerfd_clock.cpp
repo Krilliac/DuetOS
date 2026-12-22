@@ -298,6 +298,25 @@ void TestPeriodsFollowTheClock()
     }
 }
 
+// timerfd_gettime on a periodic timer that has expired and was not read: the
+// time to the next expiry, not 0, which means "disarmed".
+void TestTimeLeftAfterAnExpiry()
+{
+    for (const u64 flags : {u64{0}, kAbstime})
+    {
+        Reset();
+        const i32 fd = Create(kMonotonic);
+        EXPECT_EQ(Arm(fd, flags, flags != 0 ? kMono : 0, 20'000'000, 50'000'000), 0);
+        PassTicks(4);
+        li::Itimerspec left{};
+        EXPECT_EQ(li::DoTimerfdGettime(static_cast<u64>(fd), User(&left)), 0);
+        EXPECT_EQ(left.it_value_nsec, 30'000'000);
+        u64 count = 0;
+        EXPECT_EQ(Read(fd, &count), 8); // still there to read
+        EXPECT_EQ(count, 1u);
+    }
+}
+
 // Without a TSC the wall clock has whole seconds. A timer that finds its clock
 // just short of the time must not wait for one second more.
 void TestWholeSecondClock()
@@ -352,6 +371,7 @@ int main()
     TestTimesAreOnTheClockProgramsRead();
     TestNeverBeforeTheClockGetsThere();
     TestPeriodsFollowTheClock();
+    TestTimeLeftAfterAnExpiry();
     TestWholeSecondClock();
     TestClockSetBackAroundTheTime();
     return duetos_host_test::finish_main("linux_timerfd_clock");
