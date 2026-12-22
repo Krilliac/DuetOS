@@ -11,6 +11,7 @@
 
 #include "host_test_helper.h"
 
+#include "drivers/video/blend_rows.h"
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/theme.h"
 #include "drivers/video/widget.h"

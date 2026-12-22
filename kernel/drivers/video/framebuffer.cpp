@@ -11,6 +11,7 @@
 #include "drivers/video/aa_stroke.h"
 #include "drivers/video/backdrop_blur.h"
 #include "drivers/video/blend_math.h"
+#include "drivers/video/blend_rows.h"
 #include "drivers/video/font8x8.h"
 #include "drivers/video/render_stats.h"
 #include "drivers/video/ttf_raster.h"
@@ -19,6 +20,7 @@
 #include "mm/multiboot2.h"
 #include "mm/page.h"
 #include "mm/paging.h"
+#include "time/timekeeper.h"
 
 namespace duetos::drivers::video
 {
@@ -56,6 +58,7 @@ extern FramebufferPresentFn g_present_hook;
 constinit void* g_shadow_base = nullptr;
 constinit u32 g_shadow_pitch = 0;
 constinit bool g_compose_active = false;
+constinit u64 g_compose_begin_tsc = 0;
 // Contiguous-frame count the shadow + snapshot were each allocated
 // with (they share one geometry). Tracked so `FramebufferDropCompose
 // Buffers` can return the exact run to the allocator after a runtime
@@ -873,11 +876,19 @@ void FramebufferBeginCompose()
             SerialWrite("\n");
         }
     }
+    g_compose_begin_tsc = time::ReadTsc();
     g_compose_active = true;
 }
 
 namespace
 {
+
+// Reports the length of the compose pass on every way out of
+// `FramebufferEndCompose`.
+struct ComposeTimeReport
+{
+    ~ComposeTimeReport() { RenderStatsOnComposeTime(time::TscToNanos(time::ReadTsc() - g_compose_begin_tsc)); }
+};
 
 // Copy the inclusive-exclusive rect [bx, bx_end) x [by, by_end) from
 // the canonical 0x00RRGGBB shadow surface to the live framebuffer,
@@ -933,18 +944,10 @@ inline void BlitShadowRectToLive(u32 bx, u32 by, u32 bx_end, u32 by_end)
 // snapshot stays a faithful mirror of what is on screen.
 inline void SyncShadowRectToSnapshot(u32 bx, u32 by, u32 bx_end, u32 by_end)
 {
-    const auto* src_bytes = reinterpret_cast<const u8*>(g_shadow_base);
-    auto* snap_bytes = reinterpret_cast<u8*>(g_presented_base);
-    for (u32 yi = by; yi < by_end; ++yi)
-    {
-        const u64 off = static_cast<u64>(yi) * g_shadow_pitch;
-        const auto* src_row = reinterpret_cast<const u32*>(src_bytes + off);
-        auto* snap_row = reinterpret_cast<u32*>(snap_bytes + off);
-        for (u32 xi = bx; xi < bx_end; ++xi)
-        {
-            snap_row[xi] = src_row[xi];
-        }
-    }
+    const u64 off = static_cast<u64>(by) * g_shadow_pitch + static_cast<u64>(bx) * 4ULL;
+    SurfaceCopy(reinterpret_cast<u32*>(reinterpret_cast<u8*>(g_presented_base) + off), g_shadow_pitch,
+                reinterpret_cast<const u32*>(reinterpret_cast<const u8*>(g_shadow_base) + off), g_shadow_pitch,
+                bx_end - bx, by_end - by);
 }
 
 } // namespace
@@ -953,6 +956,7 @@ void FramebufferEndCompose()
 {
     if (!g_compose_active)
         return;
+    const ComposeTimeReport compose_time;
 
     // Snapshot-invalidation pass: external direct-FB writers (cursor)
     // accumulate rects via FramebufferInvalidateSnapshot. The diff
@@ -1514,7 +1518,13 @@ void FramebufferBlit(u32 dst_x, u32 dst_y, const u32* src, u32 src_w, u32 src_h,
     // pool is not a published physically-contiguous GPU surface), so this
     // slice deliberately keeps the existing CPU copy here. The fill path
     // above is the only operation with a complete ownership descriptor.
-    if (UsingComposeShadow() || g_color_layout.is_native_bgrx)
+    if (UsingComposeShadow())
+    {
+        const WriteTarget wt = GetWriteTarget();
+        SurfaceCopy(reinterpret_cast<u32*>(wt.base + static_cast<u64>(dst_y) * wt.pitch) + dst_x, wt.pitch, src,
+                    static_cast<u64>(src_pitch_px) * 4ULL, x_end - dst_x, y_end - dst_y);
+    }
+    else if (g_color_layout.is_native_bgrx)
     {
         const WriteTarget wt = GetWriteTarget();
         for (u32 yi = dst_y; yi < y_end; ++yi)
@@ -1799,7 +1809,13 @@ void FramebufferBlendFill(u32 x, u32 y, u32 w, u32 h, u32 argb)
     const u32 x_end = (w > g_info.width - x) ? g_info.width : (x + w);
     const u32 y_end = (h > g_info.height - y) ? g_info.height : (y + h);
 
-    if (UsingComposeShadow() || g_color_layout.is_native_bgrx)
+    if (UsingComposeShadow())
+    {
+        const WriteTarget wt = GetWriteTarget();
+        SurfaceBlendFill(reinterpret_cast<u32*>(wt.base + static_cast<u64>(y) * wt.pitch) + x, wt.pitch, x_end - x,
+                         y_end - y, src_rgb, src_a);
+    }
+    else if (g_color_layout.is_native_bgrx)
     {
         const WriteTarget wt = GetWriteTarget();
         for (u32 yi = y; yi < y_end; ++yi)
@@ -1845,7 +1861,13 @@ usize FramebufferBlendRgba(u32 x, u32 y, u32 w, u32 h, const u32* src_rgba, u32 
     const u32 x_end = (w > g_info.width - x) ? g_info.width : (x + w);
     const u32 y_end = (h > g_info.height - y) ? g_info.height : (y + h);
     usize dirty = 0;
-    if (UsingComposeShadow() || g_color_layout.is_native_bgrx)
+    if (UsingComposeShadow())
+    {
+        const WriteTarget wt = GetWriteTarget();
+        dirty = SurfaceBlendRgba(reinterpret_cast<u32*>(wt.base + static_cast<u64>(y) * wt.pitch) + x, wt.pitch,
+                                 src_rgba, src_pitch_px, x_end - x, y_end - y);
+    }
+    else if (g_color_layout.is_native_bgrx)
     {
         const WriteTarget wt = GetWriteTarget();
         for (u32 yi = y; yi < y_end; ++yi)

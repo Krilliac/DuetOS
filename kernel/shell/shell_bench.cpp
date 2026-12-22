@@ -27,6 +27,10 @@
  *                               row is labelled `wakeup-same-cpu` so
  *                               the operator reads the number
  *                               correctly.
+ *   bench blend   [ITERS]     — compositor row loops over a 256x64 heap
+ *                               surface, scalar reference against the
+ *                               version the compositor uses; ns per 1000
+ *                               pixels and Mpix/s.
  *   bench all     [ITERS]     — runs every benchmark and prints a
  *                               formatted table.
  *
@@ -55,6 +59,7 @@
 #include "arch/x86_64/traps.h"
 #include "core/panic.h"
 #include "cpu/percpu.h"
+#include "drivers/video/blend_rows.h"
 #include "drivers/video/console.h"
 #include "ipc/kevent.h"
 #include "log/klog.h"
@@ -85,6 +90,7 @@ constexpr u64 kDefaultKmallocScanIters = 50'000;
 constexpr u64 kDefaultMutexIters = 100'000;
 constexpr u64 kDefaultSyscallIters = 100'000;
 constexpr u64 kDefaultWakeupIters = 10'000;
+constexpr u64 kDefaultBlendIters = 1'000;
 constexpr u64 kKmallocSize = 64;
 constexpr u64 kKmallocScanLiveSlots = 128;
 constexpr u64 kKmallocScanSize = 256;
@@ -467,6 +473,117 @@ BenchResult RunWakeup(u64 iters)
 }
 
 // ------------------------------------------------------------------
+// blend bench — the compositor's row loops on heap memory, each once as
+// the scalar reference and once as the compositor calls it. The narrow
+// rows show what entering a vector section costs on a small area.
+// ------------------------------------------------------------------
+enum class BlendCase : u8
+{
+    FillScalar,
+    Fill,
+    RgbaScalar,
+    Rgba,
+    CopyScalar,
+    Copy,
+    RowScalar,
+    Row,
+};
+
+struct BlendCaseInfo
+{
+    BlendCase id;
+    const char* name;
+    u32 w;
+    u32 h;
+};
+
+constexpr u32 kBlendBenchW = 256;
+constexpr u32 kBlendBenchH = 64;
+
+constexpr BlendCaseInfo kBlendCases[] = {
+    {BlendCase::FillScalar, "blend-fill-scalar", kBlendBenchW, kBlendBenchH},
+    {BlendCase::Fill, "blend-fill", kBlendBenchW, kBlendBenchH},
+    {BlendCase::RgbaScalar, "blend-rgba-scalar", kBlendBenchW, kBlendBenchH},
+    {BlendCase::Rgba, "blend-rgba", kBlendBenchW, kBlendBenchH},
+    {BlendCase::CopyScalar, "row-copy-scalar", kBlendBenchW, kBlendBenchH},
+    {BlendCase::Copy, "row-copy", kBlendBenchW, kBlendBenchH},
+    {BlendCase::RowScalar, "rgba-64x1-scalar", 64, 1},
+    {BlendCase::Row, "rgba-64x1", 64, 1},
+};
+
+void RunBlendOnce(const BlendCaseInfo& c, u32* dst, const u32* src)
+{
+    namespace video = ::duetos::drivers::video;
+    constexpr u64 kPitch = kBlendBenchW * 4ULL;
+    switch (c.id)
+    {
+    case BlendCase::FillScalar:
+        video::SurfaceBlendFillScalar(dst, kPitch, c.w, c.h, 0x00336699U, 0x60);
+        break;
+    case BlendCase::Fill:
+        video::SurfaceBlendFill(dst, kPitch, c.w, c.h, 0x00336699U, 0x60);
+        break;
+    case BlendCase::RgbaScalar:
+    case BlendCase::RowScalar:
+        (void)video::SurfaceBlendRgbaScalar(dst, kPitch, src, kBlendBenchW, c.w, c.h);
+        break;
+    case BlendCase::Rgba:
+    case BlendCase::Row:
+        (void)video::SurfaceBlendRgba(dst, kPitch, src, kBlendBenchW, c.w, c.h);
+        break;
+    case BlendCase::CopyScalar:
+        video::SurfaceCopyScalar(dst, kPitch, src, kPitch, c.w, c.h);
+        break;
+    case BlendCase::Copy:
+        video::SurfaceCopy(dst, kPitch, src, kPitch, c.w, c.h);
+        break;
+    }
+}
+
+void RunBlend(u64 iters)
+{
+    constexpr u64 kPixels = static_cast<u64>(kBlendBenchW) * kBlendBenchH;
+    auto* dst = static_cast<u32*>(::duetos::mm::KMalloc(kPixels * 4ULL));
+    auto* src = static_cast<u32*>(::duetos::mm::KMalloc(kPixels * 4ULL));
+    if (dst == nullptr || src == nullptr)
+    {
+        ConsoleWriteln("BENCH: blend setup failed — heap exhausted");
+        ::duetos::mm::KFree(dst);
+        ::duetos::mm::KFree(src);
+        return;
+    }
+    for (u64 i = 0; i < kPixels; ++i)
+    {
+        dst[i] = static_cast<u32>(i * 2654435761ULL) & 0x00FFFFFFU;
+        // Alpha 1..254: every pixel takes the full blend path.
+        src[i] = ((static_cast<u32>(i % 254U) + 1U) << 24) | (static_cast<u32>(i * 40503ULL) & 0x00FFFFFFU);
+    }
+    ConsoleWrite("benchmark              pixels     ns/1000px       Mpix/s\n");
+    for (const BlendCaseInfo& c : kBlendCases)
+    {
+        // Small areas repeat more, so every row blends the same pixel count.
+        const u64 repeats = iters * (kPixels / (static_cast<u64>(c.w) * c.h));
+        const u64 pixels = iters * kPixels;
+        const u64 t0 = ::duetos::time::ReadTsc();
+        for (u64 i = 0; i < repeats; ++i)
+        {
+            RunBlendOnce(c, dst, src);
+            g_sink = dst;
+        }
+        const u64 ns = ::duetos::time::TscToNanos(::duetos::time::ReadTsc() - t0);
+        const u64 mpix = (ns != 0) ? (pixels * 1000ULL / ns) : 0;
+        WriteNamePadded(c.name, 18);
+        WriteDecPadded(pixels, 11);
+        WriteDecPadded(ns * 1000ULL / pixels, 14);
+        WriteDecPadded(mpix, 13);
+        ConsoleWriteChar('\n');
+        KLOG_INFO_V("shell/bench", c.name, mpix);
+    }
+    ::duetos::mm::KFree(dst);
+    ::duetos::mm::KFree(src);
+}
+
+// ------------------------------------------------------------------
 // Summary emit — one boot-log greppable line per bench. Uses
 // KLOG_INFO_V so default log levels surface it; CI smoke can grep
 // for "shell/bench" to confirm the harness ran.
@@ -485,6 +602,7 @@ void PrintUsage()
     ConsoleWriteln("  bench mutex   [ITERS]       — uncontended sched::Mutex acq/rel");
     ConsoleWriteln("  bench syscall [ITERS]       — SyscallDispatch(SYS_GETPID)");
     ConsoleWriteln("  bench wakeup  [ITERS]       — KEvent set/wait, worker on peer CPU");
+    ConsoleWriteln("  bench blend   [ITERS]       — compositor blend + copy, Mpix/s");
     ConsoleWriteln("  bench all     [ITERS]       — run every benchmark, print table");
     ConsoleWrite("  defaults: kmalloc/mutex/syscall=");
     WriteDecPadded(kDefaultKmallocIters, 0);
@@ -593,6 +711,17 @@ void CmdBench(u32 argc, char** argv)
         const auto r = RunWakeup(iters);
         PrintRow(r);
         EmitSummary(r);
+        return;
+    }
+    if (StrEq(sub, "blend"))
+    {
+        const u64 iters = resolve_iters(kDefaultBlendIters);
+        // The pixel count is multiplied by 1000 before the division.
+        if (iters == 0 || iters > 1'000'000)
+        {
+            return;
+        }
+        RunBlend(iters);
         return;
     }
     if (StrEq(sub, "all"))

@@ -11561,3 +11561,8 @@ if(NOT MSVC)
             -Wno-conversion -Wno-sign-conversion -Wno-shadow -Wno-unused-function)
     endforeach()
 endif()
+
+# c-simd: the compositor's RAM row loops (drivers/video/blend_rows.cpp). The
+# FramebufferBlit fixture calls them, so it links the real ones.
+target_sources(test_dp_present_overflow PRIVATE
+    "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/blend_rows.cpp")

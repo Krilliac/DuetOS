@@ -34,6 +34,9 @@ constinit util::SatU64 g_bbox_pixels_total = 0;
 constinit util::SatU64 g_surface_pixels_total = 0;
 constinit util::SatU64 g_presents_banded = 0;
 constinit util::SatU64 g_presents_coalesced = 0;
+constinit util::SatU64 g_compose_ns_total = 0;
+constinit u64 g_compose_ns_last = 0;
+constinit u64 g_compose_ns_max = 0;
 constinit u32 g_max_band_count = 0;
 constinit u32 g_last_x = 0;
 constinit u32 g_last_y = 0;
@@ -57,6 +60,9 @@ RenderStats RenderStatsRead()
         .surface_pixels_total = g_surface_pixels_total,
         .presents_banded = g_presents_banded,
         .presents_coalesced = g_presents_coalesced,
+        .compose_ns_total = g_compose_ns_total,
+        .compose_ns_last = g_compose_ns_last,
+        .compose_ns_max = g_compose_ns_max,
         .max_band_count = g_max_band_count,
         .last_damage_x = g_last_x,
         .last_damage_y = g_last_y,
@@ -79,6 +85,9 @@ void RenderStatsReset()
     g_surface_pixels_total = 0;
     g_presents_banded = 0;
     g_presents_coalesced = 0;
+    g_compose_ns_total = 0;
+    g_compose_ns_last = 0;
+    g_compose_ns_max = 0;
     g_max_band_count = 0;
     g_last_x = 0;
     g_last_y = 0;
@@ -132,6 +141,16 @@ RenderFps RenderFpsSample(RenderFpsWindow& window, u64 now_ticks, u32 tick_hz)
 void RenderStatsOnComposeEnd()
 {
     ++g_frames_composed;
+}
+
+void RenderStatsOnComposeTime(u64 ns)
+{
+    g_compose_ns_total += ns;
+    g_compose_ns_last = ns;
+    if (ns > g_compose_ns_max)
+    {
+        g_compose_ns_max = ns;
+    }
 }
 
 void RenderStatsOnPresent(const DamageRect& bbox, u64 dirty_pixels, u32 rect_count, u32 surface_width,
