@@ -99,6 +99,10 @@ inline constexpr u8 kL2capSigLeCreditBasedConnReq = 0x14u;
 inline constexpr u8 kL2capSigLeCreditBasedConnRsp = 0x15u;
 inline constexpr u8 kL2capSigFlowControlCreditInd = 0x16u;
 
+/// Largest signalling packet accepted on CID 0x0001 (MTUsig, §4). 48 octets
+/// is the minimum every BR/EDR device must support, and all we need.
+inline constexpr u16 kL2capSignalingMtu = 48u;
+
 // Command Reject Reasons (§4.1)
 inline constexpr u16 kL2capRejectNotUnderstood = 0x0000u;
 inline constexpr u16 kL2capRejectMtuExceeded = 0x0001u;

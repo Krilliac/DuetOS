@@ -1777,8 +1777,23 @@ bool L2capMux::HandleAclSignaling(u16 acl_handle, const u8* payload, u16 len)
     if (payload == nullptr || len < kL2capSigHeaderBytes)
         return false;
 
+    if (len > kL2capSignalingMtu)
+    {
+        // One Command Reject for the whole packet, carrying the MTU and the
+        // identifier of its first command (section 4 and 4.1).
+        const L2capCommandRejectRsp rej{kL2capRejectMtuExceeded, 2u, kL2capSignalingMtu, 0u, 0u};
+        u8 rej_buf[16];
+        u32 rej_len = 0;
+        if (L2capEncodeCommandRejectRsp(payload[1], rej, rej_buf, sizeof(rej_buf), &rej_len))
+            (void)SendSignaling(acl_handle, kL2capCidSignaling, rej_buf, rej_len);
+        return false;
+    }
+
+    // Once a reply cannot be queued the rest of the packet is dropped: more
+    // commands would only ask for more replies.
+    bool replies_fit = true;
     u32 off = 0;
-    while (off < len)
+    while (off < len && replies_fit)
     {
         L2capSigHeader sh{};
         u32 consumed = 0;
@@ -1850,18 +1865,18 @@ bool L2capMux::HandleAclSignaling(u16 acl_handle, const u8* payload, u16 len)
                     rsp.status = 0u;
 
                     if (L2capEncodeConnectionRsp(sh.identifier, rsp, rsp_buf, sizeof(rsp_buf), &rsp_len))
-                        (void)SendSignaling(acl_handle, kL2capCidSignaling, rsp_buf, rsp_len);
+                        replies_fit = SendSignaling(acl_handle, kL2capCidSignaling, rsp_buf, rsp_len);
 
                     // Immediately initiate our local Configuration Request.
                     const L2capConfigurationReq cfg_req{ch->remote_cid, 0u, true, ch->local_mtu, false, 0u};
                     ch->pending_sig_id = NextSigId();
                     if (L2capEncodeConfigurationReq(ch->pending_sig_id, cfg_req, rsp_buf, sizeof(rsp_buf), &rsp_len))
-                        (void)SendSignaling(acl_handle, kL2capCidSignaling, rsp_buf, rsp_len);
+                        replies_fit = SendSignaling(acl_handle, kL2capCidSignaling, rsp_buf, rsp_len) && replies_fit;
                     break;
                 }
             }
             if (L2capEncodeConnectionRsp(sh.identifier, rsp, rsp_buf, sizeof(rsp_buf), &rsp_len))
-                (void)SendSignaling(acl_handle, kL2capCidSignaling, rsp_buf, rsp_len);
+                replies_fit = SendSignaling(acl_handle, kL2capCidSignaling, rsp_buf, rsp_len);
             break;
         }
         case kL2capSigConnectionRsp:
@@ -1887,7 +1902,7 @@ bool L2capMux::HandleAclSignaling(u16 acl_handle, const u8* payload, u16 len)
             ch->pending_sig_id = NextSigId();
             const L2capConfigurationReq cfg_req{ch->remote_cid, 0u, true, ch->local_mtu, false, 0u};
             if (L2capEncodeConfigurationReq(ch->pending_sig_id, cfg_req, rsp_buf, sizeof(rsp_buf), &rsp_len))
-                (void)SendSignaling(acl_handle, kL2capCidSignaling, rsp_buf, rsp_len);
+                replies_fit = SendSignaling(acl_handle, kL2capCidSignaling, rsp_buf, rsp_len);
             break;
         }
         case kL2capSigConfigurationReq:
@@ -1902,7 +1917,7 @@ bool L2capMux::HandleAclSignaling(u16 acl_handle, const u8* payload, u16 len)
                 const u16 rcid = (ch != nullptr) ? ch->remote_cid : 0u;
                 const L2capCommandRejectRsp rej{kL2capRejectInvalidCid, 4u, 0u, req.dest_cid, rcid};
                 if (L2capEncodeCommandRejectRsp(sh.identifier, rej, rsp_buf, sizeof(rsp_buf), &rsp_len))
-                    (void)SendSignaling(acl_handle, kL2capCidSignaling, rsp_buf, rsp_len);
+                    replies_fit = SendSignaling(acl_handle, kL2capCidSignaling, rsp_buf, rsp_len);
                 break;
             }
             L2capConfigurationRsp rsp{};
@@ -1930,7 +1945,7 @@ bool L2capMux::HandleAclSignaling(u16 acl_handle, const u8* payload, u16 len)
                     ch->state = L2capChannelState::Open;
             }
             if (L2capEncodeConfigurationRsp(sh.identifier, rsp, rsp_buf, sizeof(rsp_buf), &rsp_len))
-                (void)SendSignaling(acl_handle, kL2capCidSignaling, rsp_buf, rsp_len);
+                replies_fit = SendSignaling(acl_handle, kL2capCidSignaling, rsp_buf, rsp_len);
             break;
         }
         case kL2capSigConfigurationRsp:
@@ -1961,14 +1976,14 @@ bool L2capMux::HandleAclSignaling(u16 acl_handle, const u8* payload, u16 len)
             {
                 const L2capDisconnectionRsp rsp{ch->local_cid, ch->remote_cid};
                 if (L2capEncodeDisconnectionRsp(sh.identifier, rsp, rsp_buf, sizeof(rsp_buf), &rsp_len))
-                    (void)SendSignaling(acl_handle, kL2capCidSignaling, rsp_buf, rsp_len);
+                    replies_fit = SendSignaling(acl_handle, kL2capCidSignaling, rsp_buf, rsp_len);
                 *ch = {};
             }
             else
             {
                 const L2capCommandRejectRsp rej{kL2capRejectInvalidCid, 4u, 0u, req.dest_cid, req.source_cid};
                 if (L2capEncodeCommandRejectRsp(sh.identifier, rej, rsp_buf, sizeof(rsp_buf), &rsp_len))
-                    (void)SendSignaling(acl_handle, kL2capCidSignaling, rsp_buf, rsp_len);
+                    replies_fit = SendSignaling(acl_handle, kL2capCidSignaling, rsp_buf, rsp_len);
             }
             break;
         }
@@ -2013,7 +2028,7 @@ bool L2capMux::HandleAclSignaling(u16 acl_handle, const u8* payload, u16 len)
                 rsp.data_len = 0u;
             }
             if (L2capEncodeInformationRsp(sh.identifier, rsp, rsp_buf, sizeof(rsp_buf), &rsp_len))
-                (void)SendSignaling(acl_handle, kL2capCidSignaling, rsp_buf, rsp_len);
+                replies_fit = SendSignaling(acl_handle, kL2capCidSignaling, rsp_buf, rsp_len);
             break;
         }
         case kL2capSigCommandRejectRsp:
@@ -2023,12 +2038,12 @@ bool L2capMux::HandleAclSignaling(u16 acl_handle, const u8* payload, u16 len)
         {
             const L2capCommandRejectRsp rej{kL2capRejectNotUnderstood, 0u, 0u, 0u, 0u};
             if (L2capEncodeCommandRejectRsp(sh.identifier, rej, rsp_buf, sizeof(rsp_buf), &rsp_len))
-                (void)SendSignaling(acl_handle, kL2capCidSignaling, rsp_buf, rsp_len);
+                replies_fit = SendSignaling(acl_handle, kL2capCidSignaling, rsp_buf, rsp_len);
             break;
         }
         }
     }
-    return true;
+    return replies_fit;
 }
 
 bool L2capMux::HandleLeSignaling(u16 acl_handle, const u8* payload, u16 len)

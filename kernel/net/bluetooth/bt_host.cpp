@@ -635,7 +635,11 @@ void AclIngress(void*, u16 acl_handle, const u8* pdu, u32 len)
         return;
     }
     TickSessions();
-    (void)g_mux.HandleRxPdu(acl_handle, pdu, len);
+    // CID 0x0001 is the BR/EDR signalling channel; LE signals on CID 0x0005
+    // (Vol 3 Part A 2.1). Answering it on an LE link only helps a flooder.
+    const bool classic_signalling = pdu != nullptr && len >= 4u && pdu[2] == kL2capCidSignaling && pdu[3] == 0u;
+    if (!classic_signalling || LinkFor(acl_handle) == nullptr)
+        (void)g_mux.HandleRxPdu(acl_handle, pdu, len);
     g_cmd.Tick(NowMs());
     Unlock();
 }

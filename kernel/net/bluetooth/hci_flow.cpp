@@ -351,6 +351,34 @@ bool LeAclFlow::HandleEvent(const u8* evt, u32 len)
     return false;
 }
 
+bool LeAclFlow::QueueHasRoom(u16 handle, u32 nfrag) const
+{
+    // Fragments queued per handle; slot 0 is `handle`.
+    u16 handles[kLeAclMaxLinks] = {handle};
+    u32 queued[kLeAclMaxLinks] = {};
+    u32 known = 1u;
+    for (u32 i = 0u; i < q_count_; ++i)
+    {
+        const u16 h = q_[(q_head_ + i) % kLeAclTxQueueDepth].handle;
+        u32 k = 0u;
+        while (k < known && handles[k] != h)
+            ++k;
+        if (k == kLeAclMaxLinks)
+            return false; // more handles than links: cannot happen, refuse
+        if (k == known)
+            handles[known++] = h;
+        ++queued[k];
+    }
+    u32 reserved = 0u;
+    for (u32 k = 1u; k < kLeAclMaxLinks; ++k)
+    {
+        if (queued[k] < kLeAclReservedPerLink)
+            reserved += kLeAclReservedPerLink - queued[k];
+    }
+    const u32 free_slots = kLeAclTxQueueDepth - q_count_;
+    return nfrag <= free_slots && reserved <= free_slots - nfrag;
+}
+
 bool LeAclFlow::Send(u16 handle, const u8* pdu, u32 len)
 {
     if (!configured_ || pdu == nullptr || len == 0u || len > 0xFFFFu || handle > 0x0EFFu)
@@ -359,7 +387,7 @@ bool LeAclFlow::Send(u16 handle, const u8* pdu, u32 len)
         return false;
     }
     const u32 nfrag = (len + frag_bytes_ - 1u) / frag_bytes_;
-    if (nfrag > kLeAclTxQueueDepth - q_count_ || FindLink(handle, true) == nullptr)
+    if (!QueueHasRoom(handle, nfrag) || FindLink(handle, true) == nullptr)
     {
         ++stats_.pdus_rejected;
         return false;
