@@ -1944,9 +1944,12 @@ void VirtioBlkSelfTest()
         return;
     }
 
-    duetos::arch::SerialWrite("[virtio-blk-selftest] PASS (irq-completion, ");
-    SerialWriteDec(total_reqs);
-    duetos::arch::SerialWrite(write_mode ? " requests, read-write)\n" : " requests, read-only)\n");
+    {
+        duetos::arch::SerialLineGuard line;
+        duetos::arch::SerialWrite("[virtio-blk-selftest] PASS (irq-completion, ");
+        SerialWriteDec(total_reqs);
+        duetos::arch::SerialWrite(write_mode ? " requests, read-write)\n" : " requests, read-only)\n");
+    }
 }
 
 #endif // !DUETOS_VIRTIO_BLK_PURE_ONLY

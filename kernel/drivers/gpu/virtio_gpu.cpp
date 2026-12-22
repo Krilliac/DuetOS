@@ -1117,9 +1117,12 @@ const VirtioDisplayInfo& VirtioGpuGetDisplayInfo()
             g_last_display.active_scanouts++;
     }
 
-    arch::SerialWrite("[virtio-gpu] GET_DISPLAY_INFO: active_scanouts=");
-    arch::SerialWriteHex(g_last_display.active_scanouts);
-    arch::SerialWrite("\n");
+    {
+        arch::SerialLineGuard line;
+        arch::SerialWrite("[virtio-gpu] GET_DISPLAY_INFO: active_scanouts=");
+        arch::SerialWriteHex(g_last_display.active_scanouts);
+        arch::SerialWrite("\n");
+    }
     for (u32 i = 0; i < kVirtioGpuMaxScanouts; ++i)
     {
         if (g_last_display.enabled[i] == 0)
