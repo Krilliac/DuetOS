@@ -218,12 +218,11 @@ calls have backing.
 
 **MISSING:** `RtlGetCurrentDirectory_U`.
 
-**GAP:** `NtCreateEvent` and `NtCreateMutant` drop `ObjectAttributes`,
-so `NtOpenEvent` / `NtOpenMutant` of that name fail. Both opens also
-report `STATUS_OBJECT_NAME_NOT_FOUND` for a name with an embedded NUL, a
-code unit above 0xFF, or more than 63 units. `NtSetEvent`,
-`NtResetEvent` and `NtReleaseMutant` always report a previous state
-of 0. The x64 `NtAllocateVirtualMemory` does not write the
+**GAP:** An object name with an embedded NUL, a code unit above 0xFF, or
+more than 63 units is refused: a create reports
+`STATUS_OBJECT_NAME_INVALID`, an open `STATUS_OBJECT_NAME_NOT_FOUND`.
+`NtSetEvent`, `NtResetEvent` and `NtReleaseMutant` always report a
+previous state of 0. The x64 `NtAllocateVirtualMemory` does not write the
 page-rounded size back, and x64 free and protect write back neither
 base nor size.
 
