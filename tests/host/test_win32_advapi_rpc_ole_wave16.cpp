@@ -92,24 +92,39 @@ static unsigned int current_tid(void)
     return 42u;
 }
 
+// Block sizes, so SYS_HEAP_SIZE answers for a heap block and returns 0 for
+// anything else, as the kernel does.
+static std::unordered_map<void*, size_t> g_mock_heap;
+
 static void* ole_sys_heap_alloc(unsigned long long cb)
 {
-    return std::malloc(static_cast<size_t>(cb ? cb : 1ULL));
+    const size_t n = static_cast<size_t>(cb ? cb : 1ULL);
+    void* p = std::malloc(n);
+    if (p != nullptr)
+        g_mock_heap[p] = n;
+    return p;
 }
 
 static void ole_sys_heap_free(void* pv)
 {
+    g_mock_heap.erase(pv);
     std::free(pv);
 }
 
 static void* ole_sys_heap_realloc(void* pv, unsigned long long cb)
 {
-    return std::realloc(pv, static_cast<size_t>(cb ? cb : 1ULL));
+    const size_t n = static_cast<size_t>(cb ? cb : 1ULL);
+    g_mock_heap.erase(pv);
+    void* p = std::realloc(pv, n);
+    if (p != nullptr)
+        g_mock_heap[p] = n;
+    return p;
 }
 
-static unsigned long long ole_sys_heap_size(void*)
+static unsigned long long ole_sys_heap_size(void* pv)
 {
-    return 0ULL;
+    const auto it = g_mock_heap.find(pv);
+    return it == g_mock_heap.end() ? 0ULL : static_cast<unsigned long long>(it->second);
 }
 
 static long long ole_sys_file_create(const char* path)
@@ -1178,6 +1193,98 @@ void TestOle32MallocCfbAndMonikers()
     static_cast<IUnknownLike*>(pbc)->lpVtbl->Release(static_cast<IUnknownLike*>(pbc));
 }
 
+// An HGLOBAL is the caller's bytes (a picture or document read from a file).
+// Content that looks like ole32's own buffer header must stay plain content.
+void TestOle32HGlobalContentIsNotAHeader()
+{
+    using namespace host_ole32;
+
+    auto* canary = static_cast<uint8_t*>(ole_sys_heap_alloc(16u));
+    std::memset(canary, 0x5C, 16u);
+    uint8_t canary_before[16];
+    std::memcpy(canary_before, canary, 16u);
+
+    auto* block = static_cast<uint8_t*>(ole_sys_heap_alloc(64u));
+    std::memset(block, 0, 64u);
+    const uint32_t magic = 0x4D454D42u; // "BMEM"
+    const uint32_t refs = 1u;
+    const uint64_t len = 16u;
+    std::memcpy(block, &magic, 4u);
+    std::memcpy(block + 4, &refs, 4u);
+    std::memcpy(block + 8, &canary, sizeof(canary));
+    std::memcpy(block + 16, &len, 8u);
+    std::memcpy(block + 24, &len, 8u);
+    uint8_t block_before[64];
+    std::memcpy(block_before, block, 64u);
+
+    uint8_t fill[16];
+    std::memset(fill, 0xEE, sizeof(fill));
+    ULONG n = 0;
+    uint8_t got[16] = {};
+
+    void* raw = nullptr;
+    EXPECT_EQ(CreateStreamOnHGlobal(block, 0, &raw), S_OK);
+    auto* s = static_cast<OleStreamObj*>(raw);
+    DuetStatStg st = {};
+    EXPECT_EQ(s->lpVtbl->Stat(s, &st, 1u), S_OK);
+    EXPECT_EQ(st.cbSize, 64u);
+    EXPECT_EQ(s->lpVtbl->Read(s, got, 16u, &n), S_OK);
+    EXPECT_EQ(std::memcmp(got, block_before, 16u), 0);
+    EXPECT_EQ(s->lpVtbl->Seek(s, 0, 0u, nullptr), S_OK);
+    EXPECT_EQ(s->lpVtbl->Write(s, fill, 16u, &n), S_OK);
+    EXPECT_EQ(std::memcmp(canary, canary_before, 16u), 0);
+    EXPECT_EQ(std::memcmp(block, fill, 16u), 0);
+    void* hg = nullptr;
+    EXPECT_EQ(GetHGlobalFromStream(s, &hg), S_OK);
+    EXPECT_TRUE(hg == block);
+    s->lpVtbl->Release(s);
+    EXPECT_EQ(ole_sys_heap_size(block), 64u); // fDeleteOnRelease = FALSE
+
+    std::memcpy(block, block_before, 64u);
+    void* lkb_raw = nullptr;
+    EXPECT_EQ(CreateILockBytesOnHGlobal(block, 0, &lkb_raw), S_OK);
+    auto* lkb = static_cast<OleLockBytesObj*>(lkb_raw);
+    std::memset(got, 0, sizeof(got));
+    EXPECT_EQ(lkb->lpVtbl->ReadAt(lkb, 0u, got, 16u, &n), S_OK);
+    EXPECT_EQ(std::memcmp(got, block_before, 16u), 0);
+    EXPECT_EQ(lkb->lpVtbl->WriteAt(lkb, 0u, fill, 16u, &n), S_OK);
+    EXPECT_EQ(std::memcmp(canary, canary_before, 16u), 0);
+    hg = nullptr;
+    EXPECT_EQ(GetHGlobalFromILockBytes(lkb, &hg), S_OK);
+    EXPECT_TRUE(hg == block);
+    lkb->lpVtbl->Release(lkb);
+
+    // GetHGlobalFrom* hands back the stream bytes, also after growth.
+    void* own_raw = nullptr;
+    EXPECT_EQ(CreateStreamOnHGlobal(nullptr, 1, &own_raw), S_OK);
+    auto* own = static_cast<OleStreamObj*>(own_raw);
+    std::vector<uint8_t> big(2000u, 0x41u);
+    EXPECT_EQ(own->lpVtbl->Write(own, "hello", 5u, &n), S_OK);
+    EXPECT_EQ(own->lpVtbl->Write(own, big.data(), 2000u, &n), S_OK);
+    hg = nullptr;
+    EXPECT_EQ(GetHGlobalFromStream(own, &hg), S_OK);
+    EXPECT_EQ(ole_sys_heap_size(hg), 2005u);
+    EXPECT_TRUE(ole_sys_heap_size(hg) >= 5u && std::memcmp(hg, "hello", 5u) == 0);
+    own->lpVtbl->Release(own);
+    EXPECT_EQ(ole_sys_heap_size(hg), 0u); // fDeleteOnRelease = TRUE
+
+    // A caller's block handed over with fDeleteOnRelease is freed, not leaked.
+    auto* given = static_cast<uint8_t*>(ole_sys_heap_alloc(32u));
+    std::memset(given, 0x22, 32u);
+    void* gs_raw = nullptr;
+    EXPECT_EQ(CreateStreamOnHGlobal(given, 1, &gs_raw), S_OK);
+    static_cast<OleStreamObj*>(gs_raw)->lpVtbl->Release(static_cast<OleStreamObj*>(gs_raw));
+    EXPECT_EQ(ole_sys_heap_size(given), 0u);
+
+    // Not a heap block: refused rather than read, resized or freed.
+    uint8_t not_a_block[32] = {};
+    void* bad_raw = nullptr;
+    EXPECT_EQ(CreateStreamOnHGlobal(not_a_block + 16, 1, &bad_raw), E_INVALIDARG);
+
+    ole_sys_heap_free(block);
+    ole_sys_heap_free(canary);
+}
+
 // ============================================================================
 // 4. iphlpapi: MIB tables + Longest-Prefix-Match GetBestRoute
 // ============================================================================
@@ -1343,6 +1450,7 @@ int main()
     TestEtwRing();
     TestRpcrt4UuidsBindingsAndNdr();
     TestOle32MallocCfbAndMonikers();
+    TestOle32HGlobalContentIsNotAHeader();
     TestIphlpapiMibAndRoutes();
     return finish_main("test_win32_advapi_rpc_ole_wave16");
 }
