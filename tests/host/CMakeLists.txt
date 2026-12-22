@@ -11672,3 +11672,8 @@ target_compile_definitions(test_linux_ioctl_generic PRIVATE DUETOS_HOST_TEST=1)
 host_kernel_function(linux_ioctl_generic subsystems/linux/syscall_io.cpp "i64 DoIoctl" lioc_do_ioctl)
 host_kernel_function_optional(linux_ioctl_generic subsystems/linux/syscall_io.cpp "i64 IoctlSetNonblock" lioc_fionbio)
 host_kernel_function_optional(linux_ioctl_generic subsystems/linux/syscall_io.cpp "i64 IoctlBytesReady" lioc_fionread)
+
+# d-linux-files: copy_file_range works on the files its descriptors name.
+add_host_test(linux_copy_file_range)
+target_compile_definitions(test_linux_copy_file_range PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(linux_copy_file_range subsystems/linux/extra_syscalls.cpp "i64 DoCopyFileRange" lcfr_do_copy_file_range)
