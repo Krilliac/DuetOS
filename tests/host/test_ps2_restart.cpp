@@ -889,6 +889,33 @@ void TheAttentionChordHeldAcrossAReset()
     ExpectKey(kKeyNone, true, 0);
 }
 
+// The 64-byte ring is full at the reset: all of it is read before the release.
+// An unread prefix is cut off like a read one.
+void AFullRingAndAnUnreadPrefixAcrossAReset()
+{
+    CapsLockSet(false);
+    Scan(kScan5);
+    ExpectKey('5', false, 0);
+    for (int i = 0; i < 32; ++i)
+    {
+        Scan(kScan6);
+        Scan(kScan6 | kScanBreak);
+    }
+    RestartTheModule();
+    for (int i = 0; i < 32; ++i)
+    {
+        ExpectKey('6', false, 0);
+        ExpectKey('6', true, 0);
+    }
+    Scan(0xE0);
+    RestartTheModule();
+    Scan(kScan5);
+    ExpectKey('5', true, 0);
+    ExpectKey('5', false, 0);
+    Scan(kScan5 | kScanBreak);
+    ExpectKey('5', true, 0);
+}
+
 void Run(const char* name, void (*test)())
 {
     try
@@ -944,6 +971,7 @@ int main()
     Run("unread release, S0ix", [] { AnUnreadReleaseAcrossAReset(SleepS0ix); });
     Run("named keys held", NamedAndExtendedKeysHeldAcrossAReset);
     Run("attention chord held", TheAttentionChordHeldAcrossAReset);
+    Run("full ring and unread prefix", AFullRingAndAnUnreadPrefixAcrossAReset);
     g_stop = true;
     duetos::sched::WaitQueueWakeOne(nullptr);
     command_task.join();
