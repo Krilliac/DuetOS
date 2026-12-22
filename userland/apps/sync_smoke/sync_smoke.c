@@ -10,6 +10,7 @@
  *   D. SRWLOCK concurrent shared readers + TryAcquireSRWLock*.
  *   E. SRWLOCK exclusive mutual exclusion across contending writers.
  *   F. SleepConditionVariableSRW with CONDITION_VARIABLE_LOCKMODE_SHARED.
+ *   G. A named event ends with its last handle; the name then makes a new one.
  *
  * All built on the kernel address-keyed wait. Exit 0 = full PASS.
  */
@@ -390,6 +391,27 @@ static int test_srw_condvar_shared(void)
     return 1;
 }
 
+/* ---- G. Named object lifetime ---- */
+static int test_named_lifetime(void)
+{
+    static const WCHAR name[] = L"sync_smoke_ready";
+    HANDLE first = CreateEventW(NULL, TRUE, TRUE, name);
+    HANDLE second = OpenEventW(SYNCHRONIZE, FALSE, name);
+    int ok = first != NULL && second != NULL;
+    if (first)
+        CloseHandle(first);
+    /* One handle is left: still the same, signaled event. */
+    ok = ok && WaitForSingleObject(second, 0) == WAIT_OBJECT_0;
+    if (second)
+        CloseHandle(second);
+    ok = ok && OpenEventW(SYNCHRONIZE, FALSE, name) == NULL;
+    HANDLE fresh = CreateEventW(NULL, TRUE, FALSE, name);
+    ok = ok && fresh != NULL && WaitForSingleObject(fresh, 0) == WAIT_TIMEOUT;
+    if (fresh)
+        CloseHandle(fresh);
+    return SmokeExpect(ok, "[sync_smoke] named_lifetime: PASS\r\n", "[sync_smoke] named_lifetime: FAIL\r\n") ? 0 : 1;
+}
+
 void __cdecl mainCRTStartup(void)
 {
     SmokeOut("[sync_smoke] starting\r\n");
@@ -400,6 +422,7 @@ void __cdecl mainCRTStartup(void)
     fail |= test_srw_shared();
     fail |= test_srw_exclusive();
     fail |= test_srw_condvar_shared();
+    fail |= test_named_lifetime();
     SmokeExpect(!(fail), "[sync_smoke] RESULT PASS\r\n", "[sync_smoke] RESULT FAIL\r\n");
     SmokeOut("[sync_smoke] done\r\n");
     SmokeExit();

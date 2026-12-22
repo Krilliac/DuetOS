@@ -148,26 +148,38 @@ same kernel object.
 
 ### Named kernel objects ([`named_kobjects.h`](../../kernel/ipc/named_kobjects.h), [`named_kobject_policy.h`](../../kernel/ipc/named_kobject_policy.h))
 
-- 32-slot, single-spinlock, scope- and type-aware table mapping
+- 256-slot, single-spinlock, scope- and type-aware table mapping
   `(NamedKObjectScope, KObjectType, canonical_name) → KObject*`.
 - Unprefixed and `Local\` names canonicalize to the caller's
   `ResourceDomainKey` (with `process_identity` fallback) and are bounded
-  to `kNamedKObjectPerDomainCap = 8` active slots per domain; `Global\`
-  names resolve in the shared global scope when `kCapDebug` is held.
-- `NamedKObjectRegister` takes a reference on behalf of the table and
-  refuses to let one domain evict another domain's or `Global\` slots.
-- `NamedKObjectFind` returns a fresh reference the caller is
-  responsible for (typically handed straight to a `HandleTable`).
+  to `kNamedKObjectPerDomainCap = 64` names per domain; `Global\`
+  names resolve in the shared global scope when `kCapDebug` is held, and
+  `kNamedKObjectGlobalReserve = 32` places are kept for them.
+- A name lives as long as its object has open handles. The registry hooks
+  `KObject::last_handle_closed`; `KObjectDropHandle` (every close in
+  `handle_table.cpp`) runs it when `handle_count` reaches 0, and the name goes
+  if the count is still 0 under the registry lock. A closed name never comes
+  back with its old state.
+- Names in use are never evicted. A quota or table that is full refuses the new
+  name; the create call fails.
+- `NamedKObjectFind`, and `NamedKObjectRegister` when the name was taken first,
+  return the object with a reference **and** a handle count, so no close in
+  between can end the name. `HandleTableInsertHeld` adopts both.
+- The DLLs keep no names: a refused create fails in both kernel32 builds (no
+  unnamed object in its place), and every Open returns its own handle.
 - Host coverage: `test_named_kobj_isolation` pins the pure table policy;
   `test_named_kobjects_threads` links the real registry
   (`DUETOS_HOST_TEST` leaves out `NamedKObjectSelfTest`) and pins, under
   concurrency, that Register takes one reference (none for an existing
-  name), Find takes one under the table lock, eviction releases the
-  registry reference outside the lock, a full table fails closed without
+  name), Find takes its reference and handle count under the table lock, the
+  last close releases the registry reference outside the lock, a full table
+  fails closed without
   taking a reference, and a racing open-or-create converges on one object
   with refcount = handles + 1. Its shims count any `KObjectAcquire` made
   without the table lock, any `KObjectRelease` made with it held, and any
   acquire of a destroyed object; all three must stay 0.
+  `test_named_kobj_lifetime` joins the real registry and the real handle table;
+  `test_kernel32_32_named_sync` covers the PE32 DLL.
 
 ### Kernel Pipe Pool ([`pipe_pool.h`](../../kernel/ipc/pipe_pool.h))
 
@@ -309,7 +321,7 @@ KObjectInit(obj, type, destroy)                 refcount = 1, caller owns
 HandleTableInsert(table, obj)                   table takes the +1 (no extra acquire)
 HandleTableDuplicate(src, dst, h)               KObjectAcquire (refcount += 1)
 HandleTableRemove(table, h)                     KObjectRelease (refcount -= 1; destroy if 0)
-NamedKObjectRegister(scope, type, name, obj)    KObjectAcquire on register; release on evict
+NamedKObjectRegister(scope, type, name, obj)    KObjectAcquire on register; release on the last handle close
 HandleTableLookupRef(table, h, type)            KObjectAcquire; caller must KObjectRelease
 ```
 
@@ -404,8 +416,9 @@ time a refactor introduces a regression.
   (0x8000-range handles) — re-routing them onto the kernel ports
   (and the `OVERLAPPED`-completion delivery for real async file
   I/O) is the follow-up consolidation slice.
-- **Named-kobject permission gating** is unimplemented; see
-  [`security/Capabilities.md`](../security/Capabilities.md).
+- **A named object in flight in an object transfer** holds a reference but no
+  handle count: its name ends if the sender closes its last handle before the
+  receiver accepts.
 - **Per-process handle-table capacity is 64.** Workloads that need
   thousands of handles need the `kHandleTableCapacity` bump and a
   matching stress test before it can land.

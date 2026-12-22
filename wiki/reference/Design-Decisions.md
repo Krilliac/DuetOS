@@ -7283,6 +7283,10 @@ doc helps future readers audit the trail.
 
 ## 2026-05-10 — Cross-process named-object namespace (T6-04)
 
+> Superseded in part on 2026-12-21 ("A kernel object's name lives as long as its
+> open handles"): no LRU eviction, no entries kept after the last close, no name
+> cache in the DLLs.
+
 - **Scope:** new `kernel/ipc/named_kobjects.{h,cpp}`,
   new `kernel/subsystems/win32/named_kobj_syscall.{h,cpp}`,
   `kernel/syscall/syscall.{h,cpp}`,
@@ -19111,3 +19115,22 @@ Rejected:
 - W1C of EventOverflow in the drain (the old code): the unit stays stopped and
   nothing records that it needs a restart.
 - Forcing EventLogEn=0 while EventLogRun=1: the spec gives no such step.
+
+## 2026-12-21 - A kernel object's name lives as long as its open handles
+
+The registry takes a name out when `KObject::handle_count` reaches 0, through a
+hook on the object (`last_handle_closed`), and refuses a new name when the quota
+(64 per process tree) or the table (256, 32 of them for `Global\`) is full.
+
+Rejected:
+- Evicting the least recently used name at the cap: the ninth name of a tree
+  dropped a mutex that was still held, and the next create under that name made
+  a second lock. Looking for an unused entry first only makes it rarer.
+- Checking `handle_count` again under the registry lock, but handing out plain
+  references: between Find and the handle-table insert the opener has no count,
+  so a close in that gap would end the name of an object about to be used. Find
+  and Register therefore hand out a count with the reference.
+- A direct call from `handle_table.cpp` into the registry: the handle table
+  would depend on one of its users, and every test that links it as well.
+- An unnamed object when the kernel refuses the name (the PE32 DLL did this): a
+  private lock that both programs believe they share.

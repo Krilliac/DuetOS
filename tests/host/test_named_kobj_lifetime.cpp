@@ -131,19 +131,20 @@ Opened OpenOrCreate(ipc::HandleTable& table, const ipc::NamedKObjectScope& scope
         ipc::KObject* fresh = new ipc::KObject{};
         g_live_objects.fetch_add(1);
         ipc::KObjectInit(fresh, kType, &DestroyTestObject);
-        if (!ipc::NamedKObjectRegister(scope, kType, name, fresh))
+        ipc::KObjectAcquireHandle(fresh);
+        object = ipc::NamedKObjectRegister(scope, kType, name, fresh);
+        if (object != fresh)
         {
+            ipc::KObjectDropHandle(fresh);
             ipc::KObjectRelease(fresh);
-            return {};
         }
-        object = ipc::NamedKObjectFind(scope, kType, name);
-        ipc::KObjectRelease(fresh);
         if (object == nullptr)
             return {};
     }
-    auto inserted = ipc::HandleTableInsert(table, object, kRights);
+    auto inserted = ipc::HandleTableInsertHeld(table, object, kRights);
     if (!inserted.has_value())
     {
+        ipc::KObjectDropHandle(object);
         ipc::KObjectRelease(object);
         return {};
     }
@@ -153,13 +154,9 @@ Opened OpenOrCreate(ipc::HandleTable& table, const ipc::NamedKObjectScope& scope
 // The object `name` refers to now, or nullptr. Only compared, never used.
 const ipc::KObject* Resolve(const ipc::NamedKObjectScope& scope, const char* name)
 {
-    ipc::HandleTable probe{};
     ipc::KObject* hit = ipc::NamedKObjectFind(scope, kType, name);
-    if (hit == nullptr)
-        return nullptr;
-    auto inserted = ipc::HandleTableInsert(probe, hit, kRights);
-    EXPECT_TRUE(inserted.has_value());
-    ipc::HandleTableDrain(probe);
+    ipc::KObjectDropHandle(hit);
+    ipc::KObjectRelease(hit);
     return hit;
 }
 
@@ -205,8 +202,7 @@ void TestGlobalCreateNeverDropsALiveName()
     u32 lost = 0;
     for (u32 d = 0; d < locals.size(); ++d)
     {
-        if (locals[d].object != nullptr &&
-            Resolve(ipc::MakeDomainNamedScope(100u + d, 1u), "app") != locals[d].object)
+        if (locals[d].object != nullptr && Resolve(ipc::MakeDomainNamedScope(100u + d, 1u), "app") != locals[d].object)
             ++lost;
     }
     EXPECT_EQ(lost, 0u);
