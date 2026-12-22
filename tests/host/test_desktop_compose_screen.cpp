@@ -1,0 +1,407 @@
+// tests/host/test_desktop_compose_screen.cpp
+//
+// Who owns the screen: the desktop, the text console, the login gate, or the
+// image guard's prompt. The shipped DesktopCompose, PromptUser and
+// framebuffer.cpp run together over a surface the test can read
+// (desktop_compose_fixture.h).
+//
+//   1. Text mode and the prompt leave nothing behind when the desktop returns.
+//   2. While the prompt is up nothing covers it: not a compose that was already
+//      running when it opened, not a direct painter, not a mode change.
+//   3. An image is allowed only if its prompt was on the screen.
+#include "desktop_compose_fixture.h"
+
+#include <chrono>
+
+using namespace fbtest;
+using namespace duetos::drivers::video;
+using duetos::security::GuardPromptActive;
+using duetos::security::PromptChoice;
+using duetos::security::RunPrompt;
+
+namespace
+{
+constexpr u32 kDesktop = 0x00203040;
+constexpr Mode kNative{32, false, true};
+constexpr u32 kModalW = 600;
+constexpr u32 kModalH = 240;
+
+struct Picture
+{
+    u32 w, h;
+    std::vector<u32> px;
+};
+Picture Shot(const Surface& s)
+{
+    return Picture{s.w, s.h, s.Pixels()};
+}
+u32 Differ(const Picture& a, const Picture& b)
+{
+    u32 n = 0;
+    for (size_t i = 0; i < a.px.size(); ++i)
+        n += a.px[i] != b.px[i];
+    return n;
+}
+// Pixels of the centred prompt in which the two pictures differ, without the
+// line that shows the decision.
+u32 DifferInPrompt(const Picture& a, const Picture& b)
+{
+    const u32 x0 = a.w > kModalW ? (a.w - kModalW) / 2 : 0;
+    const u32 y0 = a.h > kModalH ? (a.h - kModalH) / 2 : 0;
+    u32 n = 0;
+    for (u32 y = y0; y < y0 + kModalH - 24 && y < a.h; ++y)
+        for (u32 x = x0; x < x0 + kModalW && x < a.w; ++x)
+            n += a.px[static_cast<size_t>(y) * a.w + x] != b.px[static_cast<size_t>(y) * a.w + x];
+    return n;
+}
+void Compose()
+{
+    CompositorLock();
+    DesktopCompose(kDesktop, nullptr);
+    CompositorUnlock();
+}
+void Composes(u32 n)
+{
+    for (u32 i = 0; i < n; ++i)
+        Compose();
+}
+void ResetInput()
+{
+    g_ticks = 0;
+    g_clock_held = false;
+    g_on_tick = nullptr;
+    g_login_active = false;
+    g_answer_from = ~0ULL;
+    g_answer_sent = 0;
+}
+
+const Surface* g_surface = nullptr;
+Picture g_up{};
+u64 g_shot_at = 0;
+
+// What the prompt looks like with nothing else going on, on this surface.
+Picture CleanPrompt(u32 w, u32 h, Mode mode)
+{
+    ResetInput();
+    Surface s(w, h, 0, mode);
+    Composes(2);
+    g_surface = &s;
+    g_shot_at = 20;
+    g_on_tick = [](u64 t)
+    {
+        if (t == g_shot_at)
+            g_up = Shot(*g_surface);
+    };
+    (void)RunPrompt("evil.exe", 60);
+    ResetInput();
+    return g_up;
+}
+
+u32 g_presented = 0;
+
+void TextModeLeavesNothing()
+{
+    ResetInput();
+    Surface s(1024, 768, 0, kNative);
+    Composes(2);
+    const Picture want = Shot(s);
+    // Ctrl+Alt+T twice (core/boot_tasks.cpp).
+    CompositorLock();
+    SetDisplayMode(DisplayMode::Tty);
+    DesktopCompose(0x00000000, nullptr);
+    CompositorUnlock();
+    const u32 tty = Differ(want, Shot(s));
+    CompositorLock();
+    SetDisplayMode(DisplayMode::Desktop);
+    CompositorUnlock();
+    Composes(100);
+    const u32 left = Differ(want, Shot(s));
+    std::printf("text mode changed %u px; 100 desktop composes later %u px of it are left\n", tty, left);
+    EXPECT_TRUE(tty > 700000);
+    EXPECT_EQ(left, 0u);
+}
+
+void PromptLeavesNothing(u32 w, u32 h, Mode mode, int fail_allocs)
+{
+    ResetInput();
+    Surface s(w, h, 0, mode);
+    g_fail_allocs = fail_allocs;
+    FramebufferSetPresentHook([](const DamageRect& d) { g_presented += d.valid ? d.w * d.h : 0; });
+    Composes(2);
+    const Picture want = Shot(s);
+    g_presented = 0;
+    g_surface = &s;
+    g_shot_at = 300;
+    g_on_tick = [](u64 t)
+    {
+        Compose();
+        if (t == g_shot_at)
+            g_up = Shot(*g_surface);
+    };
+    EXPECT_TRUE(RunPrompt("evil.exe", 0) == PromptChoice::Deny);
+    g_on_tick = nullptr;
+    const u32 up = Differ(want, g_up);
+    Compose();
+    const u32 left = Differ(want, Shot(s));
+    std::printf("%ux%u bpp %u fail %d: prompt covered %u px, %u px of it are left after it closed\n", w, h, mode.bpp,
+                fail_allocs, up, left);
+    EXPECT_TRUE(up > 30000);
+    EXPECT_TRUE(g_presented > 0); // a present-hook adapter was told while it was up
+    EXPECT_EQ(left, 0u);
+    FramebufferSetPresentHook(nullptr);
+    g_fail_allocs = 0;
+}
+
+// The other CPU opens the prompt while this one is inside DesktopCompose.
+void PromptOverARunningCompose(const Picture& clean)
+{
+    ResetInput();
+    static std::thread gate;
+    Surface s(1024, 768, 0, kNative);
+    g_mid_compose = []
+    {
+        g_mid_compose = nullptr;
+        g_clock_held = true;
+        gate = std::thread([] { (void)RunPrompt("evil.exe", 1000); });
+        while (!GuardPromptActive())
+            std::this_thread::yield();
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    };
+    Compose();
+    u32 covered = ~0u;
+    g_clock_held = false; // time for the prompt to draw itself, then it waits for a key
+    g_on_tick = [](u64 t)
+    {
+        if (t == 200)
+            g_clock_held = true;
+    };
+    while (!g_clock_held)
+        std::this_thread::yield();
+    CompositorLock();
+    covered = DifferInPrompt(clean, Shot(s));
+    CompositorUnlock();
+    std::printf("prompt opened during a compose: %u px of it are covered while it waits\n", covered);
+    EXPECT_EQ(covered, 0u);
+    g_on_tick = nullptr;
+    g_clock_held = false;
+    gate.join();
+}
+
+// A painter that does not go through DesktopCompose, on every tick.
+void DirectPaintersDoNotCoverThePrompt(const Picture& clean)
+{
+    ResetInput();
+    Surface s(1024, 768, 0, kNative);
+    Composes(2);
+    g_surface = &s;
+    g_shot_at = 200;
+    g_on_tick = [](u64 t)
+    {
+        if (t < 100)
+            return;
+        CompositorLock();
+        static const u32 kRow[32] = {};
+        FramebufferFillRect(300, 300, 200, 100, 0x0000FF00);
+        FramebufferFillRectGradient(300, 300, 200, 100, 0x0000FF00, 0x00FF0000);
+        FramebufferPutPixel(400, 330, 0x00FFFFFF);
+        FramebufferBlendPixel(401, 330, 0x80FFFFFF);
+        FramebufferBlendFill(420, 330, 10, 10, 0x80FFFFFF);
+        FramebufferBlit(440, 330, kRow, 32, 1, 32);
+        static const u32 kArgb[4] = {0xFF123456, 0x80123456, 0, 0xFFFFFFFF};
+        (void)FramebufferBlendRgba(480, 330, 4, 1, kArgb, 4);
+        FramebufferDrawString(300, 340, "allowed", 0x00FFFFFF, 0);
+        FramebufferBeginCompose();
+        FramebufferClear(0x00445566);
+        FramebufferEndCompose();
+        FramebufferPresent();
+        CompositorUnlock();
+        if (t == g_shot_at)
+            g_up = Shot(*g_surface);
+    };
+    (void)RunPrompt("evil.exe", 300);
+    g_on_tick = nullptr;
+    const u32 covered = DifferInPrompt(clean, g_up);
+    std::printf("direct painters: %u px of the prompt are covered\n", covered);
+    EXPECT_EQ(covered, 0u);
+}
+
+// The resolution changes under the prompt (a driver restart, a mode switch).
+void PromptSurvivesAModeChange()
+{
+    const Picture clean = CleanPrompt(800, 600, kNative);
+    ResetInput();
+    Surface s(1024, 768, 0, kNative);
+    Composes(2);
+    static u8* small = nullptr;
+    small = static_cast<u8*>(std::calloc(1, 800u * 600u * 4u));
+    g_on_tick = [](u64 t)
+    {
+        if (t == 100)
+        {
+            CompositorLock();
+            g_mmio = small;
+            g_exact_bytes = 800u * 600u * 4u;
+            EXPECT_TRUE(FramebufferRebind(0x2000000, 800, 600, 800 * 4, 32));
+            FramebufferDropComposeBuffers();
+            CompositorUnlock();
+        }
+        if (t == 150)
+        {
+            g_up = Picture{800, 600, std::vector<u32>(800u * 600u)};
+            std::memcpy(g_up.px.data(), small, 800u * 600u * 4u);
+        }
+    };
+    // 'y' already pressed before the switch does not count for the new picture.
+    g_answer_from = 99;
+    g_answer_sent = 0;
+    EXPECT_TRUE(RunPrompt("evil.exe", 300) == PromptChoice::Deny);
+    g_on_tick = nullptr;
+    const u32 lost = DifferInPrompt(clean, g_up);
+    std::printf("after a mode change %u px of the prompt are missing\n", lost);
+    EXPECT_EQ(lost, 0u);
+    FramebufferDropComposeBuffers();
+    std::free(small);
+}
+
+// A program chooses its file name. The name stays inside the prompt.
+void LongNameStaysInside()
+{
+    ResetInput();
+    Surface s(1024, 768, 0, kNative);
+    Composes(2);
+    const Picture before = Shot(s);
+    g_surface = &s;
+    g_shot_at = 20;
+    g_on_tick = [](u64 t)
+    {
+        if (t == g_shot_at)
+            g_up = Shot(*g_surface);
+    };
+    const std::string name = "/" + std::string(600, 'W') + "\n\r\x1b" + ".exe";
+    (void)RunPrompt(name.c_str(), 60);
+    g_on_tick = nullptr;
+    u32 outside = 0;
+    u32 border = 0;
+    for (u32 y = 0; y < 768; ++y)
+        for (u32 x = 0; x < 1024; ++x)
+        {
+            const size_t i = static_cast<size_t>(y) * 1024 + x;
+            if (x < 212 || x >= 812 || y < 264 || y >= 504)
+                outside += before.px[i] != g_up.px[i];
+            else if (x >= 809)
+                border += g_up.px[i] != 0x00CC2222;
+        }
+    std::printf("long name: %u px outside the prompt, %u px of its right border\n", outside, border);
+    EXPECT_EQ(outside, 0u);
+    EXPECT_EQ(border, 0u);
+}
+
+void AnswerCountsOnlyWhenShown()
+{
+    // Shown: 'y', Enter allows.
+    {
+        ResetInput();
+        Surface s(1024, 768, 0, kNative);
+        Composes(2);
+        g_answer_from = 300;
+        EXPECT_TRUE(RunPrompt("evil.exe", 0) == PromptChoice::AllowOnce);
+        EXPECT_FALSE(GuardPromptActive());
+    }
+    // The screen is busy the whole time: the prompt cannot be drawn.
+    {
+        ResetInput();
+        Surface s(1024, 768, 0, kNative);
+        Composes(2);
+        CompositorLock();
+        static PromptChoice choice;
+        choice = PromptChoice::AllowOnce;
+        g_answer_from = 300;
+        std::thread gate([] { choice = RunPrompt("evil.exe", 0); });
+        gate.join();
+        CompositorUnlock();
+        EXPECT_TRUE(choice == PromptChoice::Deny);
+    }
+    // No screen at all.
+    {
+        ResetInput();
+        Surface s(1024, 768, 0, kNative);
+        g_available = false;
+        g_answer_from = 300;
+        EXPECT_TRUE(RunPrompt("evil.exe", 0) == PromptChoice::Deny);
+        g_available = true;
+    }
+    // It could be drawn only after the user had typed the answer.
+    {
+        ResetInput();
+        Surface s(1024, 768, 0, kNative);
+        Composes(2);
+        CompositorLock();
+        static PromptChoice choice;
+        choice = PromptChoice::AllowOnce;
+        static std::atomic<bool> reached;
+        reached = false;
+        g_answer_from = 300;
+        g_on_tick = [](u64 t)
+        {
+            if (t == 301)
+            {
+                g_clock_held = true;
+                reached = true;
+            }
+        };
+        std::thread gate([] { choice = RunPrompt("evil.exe", 0); });
+        while (!reached)
+            std::this_thread::yield();
+        CompositorUnlock();
+        g_clock_held = false;
+        gate.join();
+        EXPECT_TRUE(choice == PromptChoice::Deny);
+    }
+}
+
+// The screen gets locked while the prompt is up: the gate takes the screen.
+void LoginGateEndsThePrompt()
+{
+    ResetInput();
+    Surface s(1024, 768, 0, kNative);
+    Composes(2);
+    g_on_tick = [](u64 t)
+    {
+        if (t == 50)
+            g_login_active = true;
+    };
+    EXPECT_TRUE(RunPrompt("evil.exe", 0) == PromptChoice::Deny);
+    const u64 closed_at = g_ticks;
+    g_on_tick = nullptr;
+    Compose();
+    const Picture after = Shot(s);
+    u32 other = 0;
+    for (const u32 p : after.px)
+        other += p != 0x00112233;
+    std::printf("login gate: prompt closed at tick %llu, %u px are not the gate's\n",
+                static_cast<unsigned long long>(closed_at), other);
+    EXPECT_TRUE(closed_at < 200);
+    EXPECT_EQ(other, 0u);
+    ResetInput();
+}
+} // namespace
+
+int main()
+{
+    duetos_host_test::SimdHostSetLevel(duetos_host_test::SimdHostLevel::Sse2, ~0ULL);
+    TextModeLeavesNothing();
+    PromptLeavesNothing(1024, 768, kNative, 0);
+    PromptLeavesNothing(1024, 768, kNative, 2); // no snapshot
+    PromptLeavesNothing(1024, 768, kNative, 3); // no compose buffers
+    PromptLeavesNothing(1024, 768, Mode{32, true, true}, 0);
+    PromptLeavesNothing(800, 600, Mode{24, false, true}, 0);
+    PromptLeavesNothing(320, 200, kNative, 0); // smaller than the prompt
+    const Picture clean = CleanPrompt(1024, 768, kNative);
+    PromptOverARunningCompose(clean);
+    DirectPaintersDoNotCoverThePrompt(clean);
+    PromptSurvivesAModeChange();
+    LongNameStaysInside();
+    AnswerCountsOnlyWhenShown();
+    LoginGateEndsThePrompt();
+    return ::duetos_host_test::finish_main("desktop_compose_screen");
+}

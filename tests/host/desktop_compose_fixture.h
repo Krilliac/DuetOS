@@ -1,0 +1,347 @@
+#pragma once
+// The shipped DesktopCompose (lifted from widget.cpp) and the shipped image
+// guard prompt over the shipped framebuffer.cpp. What DesktopCompose calls to
+// paint chrome is a stub; the windows are one rectangle. The keyboard, the
+// session and the clock are fakes, the compositor lock is a std::mutex.
+#include "framebuffer_surface_fixture.h"
+
+#include "arch/x86_64/timer.h"
+#include "drivers/input/hid_console.h"
+#include "drivers/input/ps2kbd.h"
+#include "security/auth.h"
+#include "security/guard.h"
+#include "security/guard_boot_policy.h"
+#include "security/login.h"
+#include "time/tick.h"
+
+#include <atomic>
+#include <mutex>
+#include <thread>
+
+namespace fbtest
+{
+inline std::atomic<u64> g_ticks{0};
+inline std::atomic<bool> g_clock_held{false}; // the prompt waits: its time does not pass
+inline void (*g_on_tick)(u64) = nullptr;
+inline std::atomic<bool> g_login_active{false};
+inline std::atomic<u64> g_answer_from{~0ULL}; // 'y' from this tick on, Enter two ticks later
+inline std::atomic<u32> g_answer_sent{0};
+inline std::mutex g_compositor;
+inline u32 g_login_paints = 0;
+} // namespace fbtest
+
+namespace duetos::arch
+{
+i32 SerialReadByteNonblocking()
+{
+    return -1;
+}
+u64 TimerTicks()
+{
+    if (fbtest::g_clock_held)
+    {
+        std::this_thread::yield();
+        return fbtest::g_ticks;
+    }
+    const u64 t = fbtest::g_ticks.fetch_add(1);
+    if (fbtest::g_on_tick != nullptr)
+        fbtest::g_on_tick(t);
+    return t;
+}
+} // namespace duetos::arch
+
+namespace duetos::drivers::input
+{
+char Ps2KeyboardTryReadChar()
+{
+    const u64 now = fbtest::g_ticks;
+    const u64 from = fbtest::g_answer_from;
+    if (fbtest::g_answer_sent == 0 && now >= from)
+    {
+        fbtest::g_answer_sent = 1;
+        return 'y';
+    }
+    if (fbtest::g_answer_sent == 1 && now >= from + 2)
+    {
+        fbtest::g_answer_sent = 2;
+        return '\r';
+    }
+    return 0;
+}
+bool Ps2KeyboardRawPending()
+{
+    return false;
+}
+void HidConsoleCaptureBegin() {}
+void HidConsoleCaptureEnd() {}
+char HidConsoleTryReadChar()
+{
+    return 0;
+}
+bool HidConsolePending()
+{
+    return false;
+}
+} // namespace duetos::drivers::input
+
+namespace duetos::core
+{
+AuthSessionSnapshot AuthCurrentSession()
+{
+    return AuthSessionSnapshot{true, AuthRole::Admin, AuthChannel::Local, 7};
+}
+bool LoginIsActive()
+{
+    return fbtest::g_login_active;
+}
+LoginMode LoginCurrentMode()
+{
+    return LoginMode::Gui;
+}
+void LoginRepaint()
+{
+    using namespace duetos::drivers::video;
+    ++fbtest::g_login_paints;
+    FramebufferBeginCompose();
+    FramebufferClear(0x00112233);
+    FramebufferEndCompose();
+    FramebufferPresent();
+}
+} // namespace duetos::core
+
+namespace duetos::security
+{
+bool SecureAttentionScreenActive()
+{
+    return false;
+}
+void SecureAttentionRepaint() {}
+} // namespace duetos::security
+namespace duetos::sched
+{
+u64 SchedNowTicks()
+{
+    return 0;
+}
+} // namespace duetos::sched
+namespace duetos::i18n
+{
+bool UiRenderCachedImeOverlay(u32, u32)
+{
+    return false;
+}
+bool UiRenderNarrationCaption(u32, u32, u32)
+{
+    return false;
+}
+} // namespace duetos::i18n
+
+namespace duetos::drivers::video
+{
+void CompositorLock()
+{
+    fbtest::g_compositor.lock();
+}
+void CompositorUnlock()
+{
+    fbtest::g_compositor.unlock();
+}
+// Stand-ins for the chrome, found before the real names.
+namespace
+{
+#define DCF_NOP(name)                                                                                                  \
+    template <class... A> void name(A&&...) {}
+DCF_NOP(WallpaperPaint)
+DCF_NOP(DesktopIconsPaint)
+DCF_NOP(DesktopGadgetsPaint)
+DCF_NOP(QuakeShellAdvance)
+DCF_NOP(TopStripSetActiveWorkspace)
+DCF_NOP(TopStripSetTilingMode)
+DCF_NOP(TopStripSetActiveWindow)
+DCF_NOP(PaintButton)
+DCF_NOP(ChromeTextDraw)
+DCF_NOP(SnapPreviewCompose)
+DCF_NOP(SnapGridRenderPopover)
+DCF_NOP(TopStripRedraw)
+DCF_NOP(AeroStartMenuRedraw)
+DCF_NOP(MenuRedraw)
+DCF_NOP(CalendarRedraw)
+DCF_NOP(NetPanelRedraw)
+DCF_NOP(VolumeFlyoutRedraw)
+DCF_NOP(TrayFlyoutRedraw)
+DCF_NOP(QuakeShellRedraw)
+DCF_NOP(NotifyRedraw)
+DCF_NOP(MagnifierRedraw)
+DCF_NOP(OskPaint)
+DCF_NOP(DndCompose)
+DCF_NOP(WidgetTooltipRender)
+DCF_NOP(DialogCompose)
+DCF_NOP(CaretComposePaint)
+DCF_NOP(CaretComposeCheckCovered)
+DCF_NOP(CursorOverlayInCompose)
+DCF_NOP(CadenceKickLocked)
+#undef DCF_NOP
+
+enum class DisplayMode : u8
+{
+    Desktop,
+    Tty
+};
+constinit DisplayMode g_display_mode = DisplayMode::Desktop;
+enum class TaskbarDock
+{
+    Top,
+    Bottom
+};
+TaskbarDock TaskbarGetDock()
+{
+    return TaskbarDock::Bottom;
+}
+u32 TaskbarHeight()
+{
+    return 0;
+}
+struct OskRect
+{
+    u32 x, y, w, h;
+    bool IsEmpty() const { return true; }
+};
+OskRect OskPanelRect()
+{
+    return {};
+}
+bool AeroStartMenuIsOpen()
+{
+    return false;
+}
+enum class ChromeTextRole
+{
+    Title
+};
+enum class ChromeTextWeight
+{
+    Bold
+};
+enum class ShellAbiKind : u8
+{
+    Duet
+};
+struct Bsp
+{
+    u32 ActiveWorkspace() const { return 0; }
+    bool IsAutoBspEnabled() const { return false; }
+} g_bsp_mgr;
+struct Win
+{
+    const char* title;
+} g_windows[1];
+struct Wdg
+{
+    u32 owner;
+} g_widgets[1];
+constexpr u32 kWindowInvalid = 0xFFFFFFFFu;
+u32 g_active_window = kWindowInvalid;
+u32 g_widget_count = 0;
+u32 g_compose_desktop_rgb = 0;
+bool g_cadence_desktop_hidden = false;
+bool WindowValid(u32)
+{
+    return false;
+}
+u8 ClassifyWindowAbiLocked(u32)
+{
+    return 0;
+}
+struct Popover
+{
+    bool open;
+    u32 btn_x, btn_y, btn_w, btn_h, hover_cell;
+} g_snap_popover{};
+struct AeroGlassTokens
+{
+    bool light_surface;
+};
+u32 ThemeCurrentId()
+{
+    return 0;
+}
+AeroGlassTokens AeroGlassTokensForTheme(u32)
+{
+    return {};
+}
+struct ThemeStub
+{
+    bool aurora_wallpaper;
+    u32 desktop_bg;
+};
+ThemeStub ThemeCurrent()
+{
+    return {false, 0x00203040};
+}
+u32 LightenRgb(u32 c, u32)
+{
+    return c + 0x101010;
+}
+u32 DarkenRgb(u32 c, u32)
+{
+    return c;
+}
+
+// The text console, where ConsoleSetOrigin put it.
+void ConsoleRedraw()
+{
+    if (g_display_mode == DisplayMode::Tty)
+        FramebufferDrawString(16, 16, "duetos> _", 0x00FFFFFF, 0);
+}
+void (*g_mid_compose)() = nullptr;
+void WindowDrawAllOrdered()
+{
+    if (g_mid_compose != nullptr)
+        g_mid_compose();
+    FramebufferFillRect(240, 160, 500, 400, 0x00F0F0F0);
+}
+void TaskbarRedraw()
+{
+    FramebufferFillRect(960, 748, 50, 10, 0);
+}
+} // namespace
+
+#include "dcf_desktop_compose.inc"
+#include "dcf_set_display_mode.inc"
+} // namespace duetos::drivers::video
+
+namespace duetos::security
+{
+namespace
+{
+constinit bool g_prompt_active = false;
+constexpr u64 kPromptTimeoutSecs = 10;
+enum class PromptChoice : u8
+{
+    Deny,
+    AllowOnce,
+    AllowAlways,
+};
+constexpr u64 kPromptIdleTicks = 100;
+void WriteImageName(const ImageDescriptor&) {}
+#include "dcf_kind_name.inc"
+#include "dcf_verdict_name.inc"
+#include "dcf_finding_name.inc"
+#include "dcf_draw_modal.inc"
+#include "dcf_draw_modal_decision.inc"
+#include "dcf_flush_prompt_input.inc"
+#include "dcf_prompt_user.inc"
+} // namespace
+#include "dcf_prompt_active.inc"
+
+// One prompt for `name`; `ticks` = 0 is the shipped 10 s window.
+inline PromptChoice RunPrompt(const char* name, u64 ticks)
+{
+    const ImageDescriptor desc{ImageKind::WindowsPE, name, nullptr, 0};
+    Report report{};
+    report.verdict = Verdict::Warn;
+    report.finding_count = 1;
+    report.findings[0] = Finding{kFindingPeNoImports, "test"};
+    return PromptUser(desc, report, ticks);
+}
+} // namespace duetos::security

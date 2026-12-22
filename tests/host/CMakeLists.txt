@@ -12910,3 +12910,37 @@ target_sources(test_gwa_usb_mix PRIVATE
     "${CMAKE_SOURCE_DIR}/../../kernel/drivers/audio/hda_pcm.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/usb_audio.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/audio/audio_backend.cpp")
+
+# n-audit-screen: the whole shipped framebuffer.cpp over exact-size surfaces
+# (framebuffer_surface_fixture.h), with the shipped DesktopCompose and image
+# guard prompt on top (desktop_compose_fixture.h).
+if(NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+    foreach(_nas framebuffer_damage_bounds desktop_compose_screen guard_prompt_race)
+        add_host_test(${_nas})
+        target_include_directories(test_${_nas} BEFORE PRIVATE "${CMAKE_SOURCE_DIR}/../fuzz/host_shim")
+        target_compile_definitions(test_${_nas} PRIVATE DUETOS_HOST_TEST=1 DUETOS_HOST_SIMD_ROWS=1)
+        target_link_libraries(test_${_nas} PRIVATE Threads::Threads)
+        target_sources(test_${_nas} PRIVATE
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/blend_rows.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/render_stats.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/font8x8.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/ttf.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/ttf_raster.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/glyph_cache.cpp"
+            "${CMAKE_CURRENT_SOURCE_DIR}/probe_fire_stub_lg.cpp"
+            "${CMAKE_CURRENT_SOURCE_DIR}/kernel_simd_host.cpp"
+            "${_c_simd_obj}")
+    endforeach()
+    target_sources(test_guard_prompt_race PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/cursor.cpp")
+    target_include_directories(test_guard_prompt_race PRIVATE "${CMAKE_CURRENT_BINARY_DIR}") # the .inc files below
+    host_kernel_function(desktop_compose_screen drivers/video/widget.cpp "void DesktopCompose" dcf_desktop_compose)
+    host_kernel_function(desktop_compose_screen drivers/video/widget.cpp "void SetDisplayMode" dcf_set_display_mode)
+    host_kernel_function(desktop_compose_screen security/guard.cpp "const char* KindName" dcf_kind_name)
+    host_kernel_function(desktop_compose_screen security/guard.cpp "const char* VerdictName" dcf_verdict_name)
+    host_kernel_function(desktop_compose_screen security/guard.cpp "const char* FindingName" dcf_finding_name)
+    host_kernel_function(desktop_compose_screen security/guard.cpp "void DrawModal" dcf_draw_modal)
+    host_kernel_function(desktop_compose_screen security/guard.cpp "void DrawModalDecision" dcf_draw_modal_decision)
+    host_kernel_function(desktop_compose_screen security/guard.cpp "void FlushPromptInput" dcf_flush_prompt_input)
+    host_kernel_function(desktop_compose_screen security/guard.cpp "PromptChoice PromptUser" dcf_prompt_user)
+    host_kernel_function(desktop_compose_screen security/guard.cpp "bool GuardPromptActive" dcf_prompt_active)
+endif()
