@@ -300,6 +300,103 @@ void TestSelfReferringNameEnds()
     u64 v = 0;
     EXPECT_FALSE(AmlEvaluateInteger("\\PING", &v));
 }
+
+// Local0 = 0; If (Local0 == 1) {} ElseIf (Local0 == 2) {} ... Else { last }.
+// iasl nests every ElseIf and Case one block deeper: Else { If {} Else {..} }.
+Bytes Ladder(int arms, const Bytes& last)
+{
+    Bytes b = last;
+    for (int arm = arms; arm > 0; --arm)
+        b = Block(0xA0, Bytes{0x93, 0x60, 0x0A, u8(arm), 0xA3}) + Block(0xA1, b);
+    return Bytes{0x70, 0x00, 0x60} + b;
+}
+
+// `methods` methods with such a ladder each; the last arm of one calls the next.
+bool LadderChainRuns(int methods, int arms)
+{
+    Reset();
+    char seg[5] = "LADA";
+    for (int i = 0; i < methods; ++i)
+    {
+        const std::string self = std::string("\\") + seg;
+        ++seg[3];
+        const Bytes last = i + 1 < methods ? Bytes{0xA4} + Name(seg) : Bytes{0xA4, 0x0A, 7};
+        Define(self.c_str(), AmlObjectKind::Method, Ladder(arms, last));
+    }
+    return AmlEvaluate("\\LADA", nullptr, 0, &g_out).has_value() && g_out.integer == 7u;
+}
+
+void TestElseIfLaddersRunAcrossCalls()
+{
+    EXPECT_TRUE(LadderChainRuns(1, 31));
+    EXPECT_TRUE(LadderChainRuns(2, 20));
+    EXPECT_TRUE(LadderChainRuns(3, 10));
+    EXPECT_TRUE(LadderChainRuns(8, 4));
+    EXPECT_TRUE(LadderChainRuns(13, 31)); // the longest call chain there is
+
+    // The blocks of a whole evaluation still have an end.
+    Reset();
+    Bytes nested{0xA4, 0x0A, 7};
+    for (int i = 0; i < 500; ++i)
+        nested = Block(0xA0, kOne + nested);
+    Define("\\DEEP", AmlObjectKind::Method, nested);
+    EXPECT_FALSE(AmlEvaluate("\\DEEP", nullptr, 0, &g_out).has_value());
+}
+
+// Local0 = Local1 = 0; While (Local0 < 100000) { Local0 += 1; Local1 += 1 }:
+// one loop that uses all the passes the interpreter grants it.
+void TestOneLongLoopCompletes()
+{
+    Reset();
+    const Bytes loop = Bytes{0x70, 0x00, 0x60, 0x70, 0x00, 0x61} +
+                       Block(0xA2, Bytes{0x95, 0x60, 0x0C, 0xA0, 0x86, 0x01, 0x00} + Bytes{0x72, 0x60, 0x01, 0x60} +
+                                       Bytes{0x72, 0x61, 0x01, 0x61}) +
+                       Bytes{0xA4, 0x61};
+    Define("\\LONG", AmlObjectKind::Method, loop);
+    EXPECT_TRUE(AmlEvaluate("\\LONG", nullptr, 0, &g_out).has_value());
+    EXPECT_EQ(g_out.integer, 100000u);
+}
+
+// Acquire, Release, Stall and Sleep do not look at whether their operand could
+// be evaluated. A bound hit in there must not end as a success with value 0.
+void TestStoppedOperandIsNotASuccess()
+{
+    const Bytes ops[] = {Bytes{0x5B, 0x23} + Name("SPIN") + Bytes{0xFF, 0xFF}, // Acquire
+                         Bytes{0x5B, 0x27} + Name("SPIN"),                     // Release
+                         Bytes{0x5B, 0x21} + Name("SPIN"),                     // Stall
+                         Bytes{0x5B, 0x22} + Name("SPIN")};                    // Sleep
+    u64 ints[4] = {};
+    u32 count = 0;
+    for (const Bytes& op : ops)
+    {
+        Reset();
+        Define("\\SPIN", AmlObjectKind::Method, While(While(kReadCounter)));
+        Define("\\LAST", AmlObjectKind::Method, op);
+        EXPECT_FALSE(AmlEvaluate("\\LAST", nullptr, 0, &g_out).has_value());
+        Define("\\RETN", AmlObjectKind::Method, Bytes{0xA4} + op);
+        EXPECT_FALSE(AmlEvaluate("\\RETN", nullptr, 0, &g_out).has_value());
+        const Bytes package = Block(0x12, kOne + op);
+        Define("\\PKGM", AmlObjectKind::Method, Bytes{0xA4} + package);
+        EXPECT_FALSE(AmlEvaluatePackageInts("\\PKGM", ints, 4, &count));
+        Define("\\PKGN", AmlObjectKind::Name, package);
+        EXPECT_FALSE(AmlEvaluatePackageInts("\\PKGN", ints, 4, &count));
+        EXPECT_FALSE(AmlEvaluate("\\PKGN", nullptr, 0, &g_out).has_value());
+        EXPECT_FALSE(AmlEvaluateRaw(op.data(), static_cast<u32>(op.size()), nullptr, 0, &g_out).has_value());
+        u64 base = 0;
+        u64 length = 0;
+        const Bytes bounds = op + kOne; // region offset, region length
+        EXPECT_FALSE(
+            AmlEvaluateComputedRegionBounds(bounds.data(), static_cast<u32>(bounds.size()), "\\", &base, &length));
+    }
+
+    // The same for an operand that is nested too deep.
+    Reset();
+    Bytes sum = kOne;
+    for (int i = 0; i < 80; ++i)
+        sum = Bytes{0x72} + sum + Bytes{0x01, 0x00};
+    Define("\\DEEP", AmlObjectKind::Method, Bytes{0x5B, 0x27} + sum);
+    EXPECT_FALSE(AmlEvaluate("\\DEEP", nullptr, 0, &g_out).has_value());
+}
 } // namespace
 
 int main(int argc, char** argv)
@@ -308,10 +405,17 @@ int main(int argc, char** argv)
     // One case by number, so that a hang or a stack overflow in one does not
     // hide the others.
     const int only = argc > 1 ? std::atoi(argv[1]) : 0;
-    void (*const cases[])() = {TestOrdinaryMethodsStillRun, TestOperandDepthIsSharedAcrossCalls,
-                               TestTotalSleepIsBounded,     TestNestedLoopsEnd,
-                               TestCallFanOutEnds,          TestSelfReferringNameEnds};
-    for (int i = 0; i < 6; ++i)
+    void (*const cases[])() = {TestOrdinaryMethodsStillRun,
+                               TestOperandDepthIsSharedAcrossCalls,
+                               TestTotalSleepIsBounded,
+                               TestNestedLoopsEnd,
+                               TestCallFanOutEnds,
+                               TestSelfReferringNameEnds,
+                               TestElseIfLaddersRunAcrossCalls,
+                               TestOneLongLoopCompletes,
+                               TestStoppedOperandIsNotASuccess};
+    constexpr int kCases = static_cast<int>(sizeof(cases) / sizeof(cases[0]));
+    for (int i = 0; i < kCases; ++i)
     {
         if (only == 0 || only == i + 1)
             cases[i]();

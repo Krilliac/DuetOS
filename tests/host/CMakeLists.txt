@@ -2812,7 +2812,7 @@ add_host_test(aml_eval_bounds)
 target_compile_definitions(test_aml_eval_bounds PRIVATE DUETOS_HOST_TEST=1)
 target_sources(test_aml_eval_bounds PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/acpi/aml_eval.cpp")
 # One run per case as well: a hang or a stack overflow ends the process.
-foreach(case RANGE 1 6)
+foreach(case RANGE 1 9)
     add_test(NAME aml_eval_bounds_case${case} COMMAND test_aml_eval_bounds ${case})
 endforeach()
 
