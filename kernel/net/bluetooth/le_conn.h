@@ -39,6 +39,7 @@ inline constexpr u16 kOcfSetEventMask = 0x0001u;       // OGF 0x03
 inline constexpr u16 kOcfLeSetEventMask = 0x0001u;     // OGF 0x08
 inline constexpr u16 kOcfLeCreateConnection = 0x000Du; // OGF 0x08
 inline constexpr u16 kOcfLeCreateConnectionCancel = 0x000Eu;
+inline constexpr u16 kOcfLeConnectionUpdate = 0x0013u;
 inline constexpr u16 kOcfLeEnableEncryption = 0x0019u;
 inline constexpr u16 kOcfLeLtkRequestNegativeReply = 0x001Bu;
 
@@ -86,6 +87,10 @@ inline constexpr u64 kHciEventMaskDuetOs = 0x00001FFFFFFFFFFFull | (1ull << 47) 
 /// Update Complete, Read Remote Features Complete, LTK Request, Enhanced
 /// Connection Complete (bit 9).
 inline constexpr u64 kLeEventMaskDuetOs = 0x1Full | (1ull << 9);
+
+/// Are these link settings in range (Vol 4 Part E 7.8.12), and is the
+/// supervision timeout longer than two events the peripheral may skip to?
+bool LeConnParamsValid(u16 interval_min, u16 interval_max, u16 latency, u16 timeout);
 
 struct LeAddress
 {
@@ -151,6 +156,8 @@ u32 HciBuildLeSetEventMask(u8* out, u32 cap, u64 mask);
 u32 HciBuildLeCreateConnection(u8* out, u32 cap, u16 scan_interval, u16 scan_window, const LeAddress& peer,
                                u8 own_addr_type, u16 interval_min, u16 interval_max, u16 latency, u16 timeout);
 u32 HciBuildLeCreateConnectionCancel(u8* out, u32 cap);
+u32 HciBuildLeConnectionUpdate(u8* out, u32 cap, u16 handle, u16 interval_min, u16 interval_max, u16 latency,
+                               u16 timeout);
 u32 HciBuildDisconnect(u8* out, u32 cap, u16 handle, u8 reason);
 /// `ltk` / `rand` in HCI order (LSB first).
 u32 HciBuildLeEnableEncryption(u8* out, u32 cap, u16 handle, const u8 rand[8], u16 ediv, const u8 ltk[16]);
@@ -187,6 +194,7 @@ struct LeConnection
     u16 latency;
     u16 supervision_timeout;
     bool encrypted;
+    bool update_pending; // LE Connection Update sent, not completed
 };
 
 struct LeConnParams
@@ -246,6 +254,10 @@ class LeConnManager
     /// clock. Call it periodically and before Connect.
     void Tick(u64 now_ms);
     bool Disconnect(u16 handle, u8 reason);
+    /// Change a link's settings. False if they are invalid, or while an
+    /// earlier update of this link is unfinished: the peer triggers these,
+    /// and must not fill the command queue.
+    bool UpdateConnection(u16 handle, u16 interval_min, u16 interval_max, u16 latency, u16 timeout);
     bool StartEncryption(u16 handle, const u8 ltk[16], u16 ediv, const u8 rand[8]);
 
     /// Feed one full HCI event packet (header + params). Returns true if

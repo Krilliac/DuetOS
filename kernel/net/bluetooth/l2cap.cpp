@@ -1348,6 +1348,8 @@ void L2capMux::Reset()
 {
     tx_cb_ = nullptr;
     tx_ctx_ = nullptr;
+    param_cb_ = nullptr;
+    param_ctx_ = nullptr;
     max_mtu_ = kL2capMaxMtu;
     next_sig_id_ = 1u;
     le_credit_seg_enabled_ = false;
@@ -1367,6 +1369,12 @@ void L2capMux::SetTxCallback(L2capTxCallback cb, void* ctx)
 {
     tx_cb_ = cb;
     tx_ctx_ = ctx;
+}
+
+void L2capMux::SetConnParamCallback(L2capConnParamCallback cb, void* ctx)
+{
+    param_cb_ = cb;
+    param_ctx_ = ctx;
 }
 
 void L2capMux::SetMaxMtu(u16 max_mtu)
@@ -2227,6 +2235,21 @@ bool L2capMux::HandleLeSignaling(u16 acl_handle, const u8* payload, u16 len)
     }
     case kL2capSigCommandRejectRsp:
         return true;
+    case kL2capSigConnParamUpdateReq:
+        if (param_cb_ != nullptr)
+        {
+            if (sh.length != 8u)
+                return false;
+            const L2capConnParamUpdateReq req{ReadLe16(sh.data), ReadLe16(sh.data + 2), ReadLe16(sh.data + 4),
+                                              ReadLe16(sh.data + 6)};
+            u8 result[2];
+            WriteLe16(result, param_cb_(param_ctx_, acl_handle, req) ? 0u : 1u);
+            if (L2capEncodeSigPacket(kL2capSigConnParamUpdateRsp, sh.identifier, result, sizeof(result), rsp_buf,
+                                     sizeof(rsp_buf), &rsp_len))
+                (void)SendSignaling(acl_handle, kL2capCidLeSignaling, rsp_buf, rsp_len);
+            return true;
+        }
+        [[fallthrough]];
     default:
     {
         const L2capCommandRejectRsp rej{kL2capRejectNotUnderstood, 0u, 0u, 0u, 0u};

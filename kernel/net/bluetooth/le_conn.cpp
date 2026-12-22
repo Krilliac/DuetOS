@@ -205,6 +205,17 @@ u32 HciBuildLeSetEventMask(u8* out, u32 cap, u64 mask)
     return BuildCmd(out, cap, kOgfLeController, kOcfLeSetEventMask, p, 8u);
 }
 
+bool LeConnParamsValid(u16 interval_min, u16 interval_max, u16 latency, u16 timeout)
+{
+    if (interval_min < 0x0006u || interval_max > 0x0C80u || interval_min > interval_max)
+        return false;
+    if (latency > 0x01F3u || timeout < 0x000Au || timeout > 0x0C80u)
+        return false;
+    // Supervision timeout must exceed (1 + latency) * interval_max * 2.
+    const u32 min_to_ms = (1u + latency) * static_cast<u32>(interval_max) * 125u * 2u / 100u; // 1.25 ms units
+    return static_cast<u32>(timeout) * 10u > min_to_ms;
+}
+
 u32 HciBuildLeCreateConnection(u8* out, u32 cap, u16 scan_interval, u16 scan_window, const LeAddress& peer,
                                u8 own_addr_type, u16 interval_min, u16 interval_max, u16 latency, u16 timeout)
 {
@@ -213,13 +224,7 @@ u32 HciBuildLeCreateConnection(u8* out, u32 cap, u16 scan_interval, u16 scan_win
         return 0u;
     if (peer.type > 0x03u || own_addr_type > 0x03u)
         return 0u;
-    if (interval_min < 0x0006u || interval_max > 0x0C80u || interval_min > interval_max)
-        return 0u;
-    if (latency > 0x01F3u || timeout < 0x000Au || timeout > 0x0C80u)
-        return 0u;
-    // Supervision timeout must exceed (1 + latency) * interval_max * 2.
-    const u32 min_to_ms = (1u + latency) * static_cast<u32>(interval_max) * 125u * 2u / 100u; // 1.25 ms units
-    if (static_cast<u32>(timeout) * 10u <= min_to_ms)
+    if (!LeConnParamsValid(interval_min, interval_max, latency, timeout))
         return 0u;
     u8 p[25] = {};
     Put16(p + 0, scan_interval);
@@ -241,6 +246,20 @@ u32 HciBuildLeCreateConnection(u8* out, u32 cap, u16 scan_interval, u16 scan_win
 u32 HciBuildLeCreateConnectionCancel(u8* out, u32 cap)
 {
     return BuildCmd(out, cap, kOgfLeController, kOcfLeCreateConnectionCancel, nullptr, 0u);
+}
+
+u32 HciBuildLeConnectionUpdate(u8* out, u32 cap, u16 handle, u16 interval_min, u16 interval_max, u16 latency,
+                               u16 timeout)
+{
+    if (handle > 0x0EFFu || !LeConnParamsValid(interval_min, interval_max, latency, timeout))
+        return 0u;
+    u8 p[14] = {}; // the last four octets: min / max CE length 0, as in Create Connection
+    Put16(p, handle);
+    Put16(p + 2, interval_min);
+    Put16(p + 4, interval_max);
+    Put16(p + 6, latency);
+    Put16(p + 8, timeout);
+    return BuildCmd(out, cap, kOgfLeController, kOcfLeConnectionUpdate, p, sizeof(p));
 }
 
 u32 HciBuildDisconnect(u8* out, u32 cap, u16 handle, u8 reason)
@@ -454,6 +473,18 @@ bool LeConnManager::Disconnect(u16 handle, u8 reason)
     u8 cmd[8];
     const u32 n = HciBuildDisconnect(cmd, sizeof(cmd), handle, reason);
     return Send(cmd, n);
+}
+
+bool LeConnManager::UpdateConnection(u16 handle, u16 interval_min, u16 interval_max, u16 latency, u16 timeout)
+{
+    LeConnection* c = FindMut(handle);
+    if (c == nullptr || c->role != 0u || c->update_pending)
+        return false;
+    u8 cmd[20];
+    if (!Send(cmd, HciBuildLeConnectionUpdate(cmd, sizeof(cmd), handle, interval_min, interval_max, latency, timeout)))
+        return false;
+    c->update_pending = true;
+    return true;
 }
 
 bool LeConnManager::StartEncryption(u16 handle, const u8 ltk[16], u16 ediv, const u8 rand[8])
@@ -675,6 +706,8 @@ bool LeConnManager::HandleLeMeta(const u8* params, u32 len)
             return true;
         }
         LeConnection* c = FindMut(static_cast<u16>(Get16(params + 2) & 0x0FFFu));
+        if (c != nullptr)
+            c->update_pending = false;
         if (c != nullptr && params[1] == 0u)
         {
             c->interval = Get16(params + 4);
@@ -763,6 +796,14 @@ bool LeConnManager::HandleEvent(const u8* evt, u32 len)
         {
             ++malformed_;
             return false;
+        }
+        if (Get16(p + 2) == HciOpcode(kOgfLeController, kOcfLeConnectionUpdate) && p[0] != 0u)
+        {
+            // The event names no handle. Forgetting every pending update only
+            // means that one more may be sent.
+            for (u32 i = 0u; i < kLeMaxConnections; ++i)
+                conns_[i].update_pending = false;
+            return true;
         }
         if (Get16(p + 2) == HciOpcode(kOgfLeController, kOcfLeCreateConnection) && p[0] != 0u &&
             (state_ == LeManagerState::Connecting || state_ == LeManagerState::Cancelling))

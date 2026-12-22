@@ -436,6 +436,12 @@ void SmpRx(void*, u16 acl, u16, u16, const u8* sdu, u32 len)
         (void)l->smp.HandlePdu(sdu, len);
 }
 
+// A peripheral asks for slower, power-saving link settings once it is set up.
+bool ConnParamUpdate(void*, u16 acl, const L2capConnParamUpdateReq& r)
+{
+    return LinkFor(acl) != nullptr && g_le.UpdateConnection(acl, r.interval_min, r.interval_max, r.latency, r.timeout);
+}
+
 // ---- HID sinks (run under g_mu, HID lock already released) ------------------
 
 void PointerSink(void*, u16 acl, const HidMouseInput& m)
@@ -817,6 +823,7 @@ bool BtHostAttach(const BtHciTransport& transport)
     BuildGattServer();
     g_mux.Reset();
     g_mux.SetTxCallback(MuxTx, nullptr);
+    g_mux.SetConnParamCallback(ConnParamUpdate, nullptr);
     (void)g_mux.RegisterFixedHandler(kL2capCidAtt, AttRx, nullptr);
     (void)g_mux.RegisterFixedHandler(kL2capCidSmp, SmpRx, nullptr);
 
