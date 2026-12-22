@@ -7,7 +7,9 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
+#include "debug/breakpoints.h"
 #include "guest_memory.h"
 
 namespace duetos::vmm
@@ -18,6 +20,7 @@ struct LoadedImage
     uint64_t entry = 0;       // ELF e_entry (physical/low for boot.S)
     uint64_t lowPaddr = 0;    // lowest p_paddr loaded
     uint64_t highPaddr = 0;   // highest p_paddr+p_memsz loaded
+    std::vector<debug::ImageSegment> segments; // link -> load address
 };
 
 // Loads `path` (an ELF64 little-endian x86_64 executable) into `mem`.

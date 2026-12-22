@@ -14331,3 +14331,7 @@ target_include_directories(test_shell_bench_limits BEFORE PRIVATE "${CMAKE_SOURC
 target_sources(test_shell_bench_limits PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/shell/shell_bench_net.cpp")
 fuvm_extract_span(shell_bench_limits shell/shell_bench.cpp "constexpr u64 kDefaultKmallocIters" "constexpr u64 kKmallocSize = 64;" sbl_iters)
 host_kernel_function(shell_bench_limits shell/shell_bench.cpp "void CmdBench" sbl_cmd_bench)
+
+# g-vmm: which breakpoints duetos-vmm keeps, plants and refuses, and when its
+# debug exits are on (tools/vmm/src/debug/breakpoints.h, no Windows types).
+add_host_test(vmm_breakpoints)

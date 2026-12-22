@@ -21,6 +21,7 @@ struct LoadSegment
     uint64_t paddr  = 0; // p_paddr  — load address (LMA)
     uint64_t filesz = 0; // p_filesz — bytes to copy from the image
     uint64_t memsz  = 0; // p_memsz  — >= filesz; the tail is .bss
+    uint64_t vaddr  = 0; // p_vaddr  — link address; not validated
 };
 
 struct ParsedElf
