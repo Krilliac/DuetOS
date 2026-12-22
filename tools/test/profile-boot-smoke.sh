@@ -357,6 +357,26 @@ case "${PROFILE}" in
             "[pe32_seh] hw-pf-de PASS"
             "[pe32_seh] RESULT PASS"
             "[ring3-pe32-seh] PASS"
+            # C++ exceptions in a 32-bit program. Failure lines read
+            # "<case>: FAIL", so the PASS lines are named.
+            "[pe32_cxxeh] int-catch: PASS"
+            "[pe32_cxxeh] same-function: PASS"
+            "[pe32_cxxeh] class-ref-catch: PASS"
+            "[pe32_cxxeh] catch-all: PASS"
+            "[pe32_cxxeh] base-class: PASS"
+            "[pe32_cxxeh] virtual-base: PASS"
+            "[pe32_cxxeh] pointer-catch: PASS"
+            "[pe32_cxxeh] destructor-order: PASS"
+            "[pe32_cxxeh] rethrow: PASS"
+            "[pe32_cxxeh] throw-from-catch: PASS"
+            "[pe32_cxxeh] rethrow-inside-catch: PASS"
+            "[pe32_cxxeh] deep-unwind: PASS"
+            "[pe32_cxxeh] registers: PASS"
+            "[pe32_cxxeh] aligned-frame: PASS"
+            "[pe32_cxxeh] queries: PASS"
+            "[pe32_cxxeh] order omnab+BANMh5kK67H-8O"
+            "[pe32_cxxeh] RESULT PASS"
+            "[ring3-pe32-cxxeh] PASS"
             # PAGE_GUARD / PAGE_NOACCESS (T5-01, L09 C5). guard_smoke's
             # failure lines read "<case>: FAIL", which the forbidden
             # "] FAIL" pattern does not match, so the PASS lines are named.

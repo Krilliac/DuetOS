@@ -896,7 +896,8 @@ bool BringUp(u64 device_token)
     return true;
 }
 
-bool ProbeLocked()
+// `only_token` limits the probe to that device; 0 tries every live one.
+bool ProbeLocked(u64 only_token)
 {
     ReapRetiredBuffersLocked(/*allow_net_unbind=*/false);
     if (UsbClassGateIsOpen(g_gate))
@@ -935,15 +936,15 @@ bool ProbeLocked()
     // control / bulk transfers below need no pause of the poll task.
 
     // First try the cheap device-level class match (token-qualified).
-    const u64 class_token = xhci::XhciFindDeviceTokenByClass(kUsbClassCdcComm, kUsbSubclassEcm);
+    const u64 class_token = only_token != 0 ? 0 : xhci::XhciFindDeviceTokenByClass(kUsbClassCdcComm, kUsbSubclassEcm);
     if (class_token != 0 && BringUp(class_token))
         return true;
 
     // Fall back to "walk every live device token, try-parse each". Covers the
     // composite-device case where the device reports class 0x00 or
     // 0xEF (Misc + IAD) and CDC-ECM lives at an interface.
-    u64 tokens[16];
-    const u32 n = xhci::XhciEnumerateDeviceTokens(tokens, 16);
+    u64 tokens[xhci::kMaxDeviceTokens] = {only_token};
+    const u32 n = only_token != 0 ? 1u : xhci::XhciEnumerateDeviceTokens(tokens, xhci::kMaxDeviceTokens);
     for (u32 i = 0; i < n; ++i)
     {
         if (tokens[i] == 0)
@@ -963,9 +964,20 @@ bool CdcEcmProbe()
 {
     KLOG_TRACE_SCOPE("drivers/usb/cdc-ecm", "Probe");
     ::duetos::sched::MutexLock(&g_life_mutex);
-    const bool ok = ProbeLocked();
+    const bool ok = ProbeLocked(/*only_token=*/0);
     ::duetos::sched::MutexUnlock(&g_life_mutex);
     return ok;
+}
+
+UsbClassBindResult CdcEcmProbeDevice(u64 device_token)
+{
+    if (device_token == 0)
+        return UsbClassBindResult::Failed;
+    ::duetos::sched::MutexLock(&g_life_mutex);
+    (void)ProbeLocked(device_token);
+    const UsbClassBindResult result = UsbClassBindOutcome(g_gate, device_token);
+    ::duetos::sched::MutexUnlock(&g_life_mutex);
+    return result;
 }
 
 bool CdcEcmDetachDevice(u64 device_token, bool dma_released)

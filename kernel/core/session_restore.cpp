@@ -252,6 +252,8 @@ const char* KeyboardLayoutName(drivers::input::KeyboardLayout l)
         return "fr";
     case KeyboardLayout::Colemak:
         return "colemak";
+    case KeyboardLayout::ES:
+        return "es";
     }
     return "us";
 }
@@ -287,6 +289,11 @@ bool KeyboardLayoutFromName(const char* name, drivers::input::KeyboardLayout* ou
     if (StrEqual(name, "colemak"))
     {
         *out = KeyboardLayout::Colemak;
+        return true;
+    }
+    if (StrEqual(name, "es"))
+    {
+        *out = KeyboardLayout::ES;
         return true;
     }
     return false;

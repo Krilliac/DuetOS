@@ -1,12 +1,13 @@
 #pragma once
 
+#include "drivers/input/pointer_abs.h"
 #include "util/types.h"
 
 /*
  * Pure, host-testable core for the Aurora Alt+Tab Window Switcher HUD,
  * drag-off-maximized geometry calculation, and mouse-motion coalescing.
  *
- * Zero kernel dependencies beyond util/types.h so ASan+UBSan host unit
+ * No kernel dependencies beyond util/types.h and the pure pointer_abs.h so ASan+UBSan host unit
  * tests exercise the exact math and state transitions shipped in the
  * freestanding kernel.
  */
@@ -509,8 +510,11 @@ u32 CoalesceSameButtonPackets(PacketT& acc, bool& pending_valid, PacketT& pendin
         }
         if (next.buttons == acc.buttons && same_line)
         {
-            acc.dx = SaturatingAddI32(acc.dx, next.dx);
-            acc.dy = SaturatingAddI32(acc.dy, next.dy);
+            if (!input::PointerAbsFold(acc, next))
+            {
+                acc.dx = SaturatingAddI32(acc.dx, next.dx);
+                acc.dy = SaturatingAddI32(acc.dy, next.dy);
+            }
             acc.dz = SaturatingAddI32(acc.dz, next.dz);
             ++merged;
             continue;

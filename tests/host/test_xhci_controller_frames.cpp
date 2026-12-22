@@ -412,6 +412,8 @@ void TestMultiControllerTokenRouting()
     bool cfg = false;
     u8 slot_out = 0;
     EXPECT_FALSE(XhciDeviceHasMassStorage(tok0, &cfg, &slot_out));
+    EXPECT_FALSE(XhciDeviceHasMassStorage(tok1, &cfg, &slot_out)); // enumeration still owns it
+    g_devices[1].enumerated = true;
     EXPECT_TRUE(XhciDeviceHasMassStorage(tok1, &cfg, &slot_out));
     EXPECT_TRUE(cfg);
     EXPECT_EQ(slot_out, 1u);

@@ -9159,6 +9159,8 @@ endpoint.
   `HidPollEntry` and regresses the e1000 DHCP path until the
   TRB-dispatch slice lands. This reuses the existing documented
   decision rather than inventing a second probe-timing model.
+  (Superseded 2026-12-21: adapters bind when enumerated, see
+  "USB class drivers start on arrival".)
 - **Deliberate stop at the connection-manager frontier.** btusb
   brings the controller up, pumps ACL into the HID stack, and
   processes HCI events (diag stamping, Disconnection_Complete →
@@ -17630,7 +17632,7 @@ Rejected:
 
 **Overlapped append (B11).** An `OVERLAPPED` with Offset = OffsetHigh = 0xFFFFFFFF resolves to the file size (`SYS_FILE_FSTAT`) and writes with `SYS_FILE_WRITE_AT`. GAP: the size read and the write are not atomic, so two concurrent appenders can pick the same EOF.
 
-**PE32 `_CxxThrowException` (B34).** It raises 0xE06D7363 through the fs:[0] SEH chain (`duet_cxx_throw32.h`) instead of exiting. The `__CxxFrameHandler3` catch/unwind personality is still absent (GAP in `vcruntime140_32.c`).
+**PE32 `_CxxThrowException` (B34).** It raises 0xE06D7363 through the fs:[0] SEH chain (`duet_cxx_throw32.h`) instead of exiting. The `__CxxFrameHandler3` catch/unwind personality followed on 2026-12-21 (c-pe32-cxx, below).
 
 **HTTP request framing (U24 follow-up).** The POST/PUT body is only sent after a complete header block. wininet measures the request line + headers before any socket exists and fails `HttpSendRequestA/W` (and the lazy send in `InternetReadFile`) with `ERROR_INSUFFICIENT_BUFFER`, not sticky, when they need more than 2048 bytes; caller header blocks in `HttpSendRequestA/W`, `HttpAddRequestHeadersA/W`, `InternetOpenUrlA/W` and the WinHTTP `WinHttpSendRequest` / `WinHttpAddRequestHeaders` copies are taken whole or refused the same way, and an unterminated last header line gets its own CRLF before the blank line.
 
@@ -19271,3 +19273,47 @@ Rejected:
 - Checksumming and writing straight from the caller's buffer, which saves one copy: page-cache writeback passes the live page of a shared mapping, so a store between the two would commit a checksum that does not match the block.
 - Caching memory images: they have no generation, their reads are memory copies, and the self-tests edit them directly.
 - A pool of bounce buffers for file data: the metadata lock admits one DuetFS call at a time, so a second buffer would never be used.
+
+### Scheduler balancing, idle-CPU wakes and tick passes (2026-12-21, a-sched)
+
+- **Balancer on every CPU:** `BalanceOnTick` runs from both tick paths and compares balance period numbers, because an AP samples the boot CPU's tick count and may see a value twice or miss one.
+- **Wakes go to an idle CPU, in any cluster:** `load::PickIdleCpu` prefers the last CPU, then the nearest idle one. A CPU counts as idle by what it runs, not by its queue length.
+- **A yielding task stays on its CPU:** only wakes and preempted tasks look for an idle CPU (`load::YieldStaysOnCpu`).
+- **A tick enters the scheduler only when that could change something:** `load::TickWantsPass`, with a safety pass every 10 ticks.
+
+Rejected:
+- Testing for one exact tick (`(now + cpu_id) % period == 0`) on the APs: with a doubled or skipped sample it runs twice or never.
+- Keeping wakes inside the cluster when another cluster has an idle CPU: that CPU steals the task at its next tick anyway, after letting it wait.
+- Skipping the idle task on `SchedYield` too: polling loops built on it would spin at full speed, and their retry counts would run out far sooner.
+- Placing a yielding task like a woken one: its own CPU still counts as busy, so a lone polling task hopped to another idle CPU on every yield, about 14000 times a second instead of 340.
+- Dropping the safety pass: a lost reschedule request would then stall a task until some unrelated interrupt.
+
+### USB class drivers start on arrival; absolute pointers, AltGr and keyboard lights (2026-12-21, b1-usb-input-net)
+
+- **USB class drivers start on arrival:** enumeration matches the configuration descriptor it already holds and the `usb-bind` task probes only the matching device. The earlier rule (probe by hand, because a probe inside USB init stopped e1000 reception) is retired: events are routed by TRB now, and `usb-net-hotplug-smoke.sh` pins the e1000e in both plug orders.
+- **Route metric is the interface slot:** PCI NICs fill slots from 0 and USB NICs from the top, so a wired PCI lease keeps the default route and DNS. The slot alone does not cover a USB lease that claims a public range as its own subnet, so while a built-in NIC has a gateway a USB NIC only gets private-range neighbours, never the built-in NIC's own gateway or DNS server, and the DHCP client refuses leases wider than /8 (OD-24).
+- **Enumeration owns a device until it says so:** one flag per device, set where enumeration ends, gates the class drivers, the keyboard lights and every public control transfer.
+- **Nothing new starts at the sign-in screen (OD-23):** whoever plugs something into an unattended PC gets no network path. The cost is that a Bluetooth keyboard cannot type the first password.
+- **Absolute pointers carry a position, not a delta:** the packet keeps the 16-bit position and the mouse reader resolves it against the live cursor.
+- **Right Alt is AltGr only on layouts with a third level** (German, French, Spanish): there it picks a glyph and is not reported as Alt, except for a Delete key, so Ctrl+AltGr+Del is still the Secure Attention chord. Left Alt is always Alt (`VK_MENU`).
+- **One Caps Lock latch for local keyboards, one task that talks to them:** decoders toggle the latch; `kbd-cmd` waits for the PS/2 acknowledgement, which the interrupt handler separates from scan codes, and for the USB transfers.
+
+Rejected:
+- A fixed delay between enumeration and the first probe: one stalled transfer behind a hub takes 4 s.
+- Longest-prefix routing: a USB lease inside the LAN's range would beat the LAN.
+- Probing every device from the bind task: control transfers to keyboards, sticks and cameras for nothing, and NCM adapters would match the ECM parser.
+- A delta against the last absolute position: it drifts at screen edges, under the sensitivity setting and with a second pointer.
+- Falling back to the US glyph for an AltGr key without a third level: types a character the key does not carry.
+- Sending the light command from the keyboard interrupt or the reader: both would wait for the keyboard, and polling for the acknowledgement loses to the interrupt handler on another CPU.
+
+### A running 32-bit catch is a node on the SEH chain (2026-12-21, c-pe32-cxx)
+
+- **Decision:** while a catch body of an i386 program runs, `vcruntime140_32` keeps a `DUET32_CXX_CATCH_GUARD` on the fs:[0] chain, in front of the function's own registration node (`userland/libs/common/duet_cxx_frame32.h`). `throw;`, the ownership of the exception object, `std::current_exception` and `std::uncaught_exceptions` are all answered by walking that chain. The fs:[0] dispatcher (`duet_seh32.h`) now also links a node of its own while it calls handlers, and follows chains of up to 65536 frames.
+- **Why:** on i386 everything about a frame that can catch is already on that chain, per thread and per fiber, and a `longjmp` that leaves a catch body drops the record along with the frames. The C++ runtime linked into /MT programs assumes the dispatcher's node: without it the catching function's node is linked to itself. The old limit of 64 frames ended a program whose recursion was deeper than that, without a message.
+- **Checked against:** Windows 11's 32-bit `vcruntime140.dll`. `pe32_cxxeh` gives the same output there and on DuetOS, built by MSVC 19.44 and by clang.
+- **Revisit when:** a compiler emits the compressed FH4 tables for x86 (today MSVC uses them on x64 only).
+
+Rejected:
+- The x64 design, a table of active catches keyed by thread ID (`cxx_rethrow.h`): it needs a system call per lookup, a limit on threads and a way to reclaim the slots of dead threads, all to recover what the chain gives for free here. x64 has no such chain.
+- Thread-local storage for "the current exception", as Microsoft's runtime does: the DLL has no TLS slot and no thread-detach hook, and fibers would share one value.
+- Forwarding msvcrt's names in `msvcrt_32.def`: lld 18 writes `_vcruntime140.` as the target of an i386 `.def` forwarder, which the loader cannot find. They are `/export:` options in `build-msvcrt-32-dll.sh`.

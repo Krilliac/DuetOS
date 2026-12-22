@@ -57,6 +57,7 @@
 #include "sched/pi_policy.h"
 #include "sched/rt_policy.h"
 #include "sched/sched_b2_policy.h"
+#include "sched/sched_load_policy.h"
 #include "sync/rcu.h"
 #include "time/cyclic.h"
 #include "log/klog.h"
@@ -1668,6 +1669,56 @@ void RunqInsertBandLocked(cpu::PerCpu* p, Task* t, u8 band, bool prefer_head)
     RunqBandLenIncLocked(p, band);
 }
 
+// What each CPU is doing right now, one bit per CPU, for placement. Both words
+// are written only under g_sched_lock and read under it too.
+//
+//   g_cpus_running - the CPU runs a Normal task (not its idle task). A queue
+//                    length alone cannot tell a halted CPU from one that has
+//                    been busy with a single task for an hour.
+//   g_cpus_idle    - the CPU runs its idle task and nothing is queued on it, so
+//                    a wake sent there runs at once. Queueing a task on the CPU
+//                    takes the bit away, which keeps a second wake from picking
+//                    the same CPU before the first one got to run. The next
+//                    scheduler pass of that CPU puts it back if the task was
+//                    meanwhile taken by another CPU.
+constinit u32 g_cpus_running = 0;
+constinit u32 g_cpus_idle = 0;
+
+// CPU sets that do not change after bring-up, filled by SchedPlacementInit.
+// Before that every CPU counts as a core of its own in one cluster.
+struct PlacementSets
+{
+    u32 core_mates[acpi::kMaxCpus]; // other CPUs of the same physical core
+    u32 cluster[acpi::kMaxCpus];    // CPUs of the same cluster, 0 = not filled in
+    u32 efficiency;                 // E-cores of a hybrid part
+};
+static_assert(acpi::kMaxCpus <= 32, "placement CPU sets are 32 bits wide");
+constinit PlacementSets g_placement = {};
+
+inline bool CpuRunsNormalTask(u32 cpu_id)
+{
+    return ((g_cpus_running >> cpu_id) & 1u) != 0u;
+}
+
+// Record what `p` runs from here on. Caller holds g_sched_lock and is `p`.
+inline void NoteCpuRuns(const cpu::PerCpu* p, bool normal_task, bool accepts_wakes)
+{
+    const u32 bit = 1u << p->cpu_id;
+    const u32 running = normal_task ? (g_cpus_running | bit) : (g_cpus_running & ~bit);
+    const bool idle_now = !normal_task && accepts_wakes && p->runq_normal_len == 0;
+    const u32 idle = idle_now ? (g_cpus_idle | bit) : (g_cpus_idle & ~bit);
+    // The words are shared by every CPU: leave the line alone when nothing
+    // changed.
+    if (running != g_cpus_running)
+    {
+        g_cpus_running = running;
+    }
+    if (idle != g_cpus_idle)
+    {
+        g_cpus_idle = idle;
+    }
+}
+
 void RunqueuePushOn(cpu::PerCpu* target, Task* t, bool preserve_wait_age = false, bool prefer_head = false)
 {
     // Documented-but-unchecked precondition (see the "Caller holds
@@ -1711,6 +1762,7 @@ void RunqueuePushOn(cpu::PerCpu* target, Task* t, bool preserve_wait_age = false
         // Aggregate AND per-band counters move together so the two
         // always agree (runq_normal_len == Σ runq_band_len).
         ++target->runq_normal_len;
+        g_cpus_idle &= ~(1u << target->cpu_id);
         return;
     }
     Task*& head = RunqHeadIdle(target);
@@ -1733,27 +1785,19 @@ void RunqueuePushOn(cpu::PerCpu* target, Task* t, bool preserve_wait_age = false
     }
 }
 
-// Wake-time placement: prefer the task's `last_cpu` for cache
-// affinity, but if it's loaded relative to its same-cluster peers,
-// route the wake to the least-loaded peer in that cluster. The
-// threshold (`kClusterPlacementMargin`) prevents oscillation —
-// migrating on a one-task delta would ping-pong tasks between
-// equally-loaded CPUs and burn cache for no win. Two is the
-// smallest delta that guarantees the destination's queue length
-// after the push is strictly less than the source's queue length
-// before the push, so an idle peer is always a better landing
-// spot than an already-loaded `last_cpu`.
+// Wake-time placement. An idle CPU always wins: the task's previous one if it
+// is idle, else one found by load::PickIdleCpu, whichever cluster it is in
+// (an idle CPU elsewhere would steal the task at its next tick anyway, after
+// letting it wait).
 //
-// Same-cluster only: cross-cluster routing is handled by the
-// existing work-stealing pass-1 fallback. Wake placement is the
-// hot path; we don't want to import a NUMA / package-cross cost
-// just because a peer happens to be idle.
+// With every allowed CPU busy the previous CPU keeps the task unless it has
+// `kClusterPlacementMargin` more load than a peer of the same cluster. Two is
+// the smallest delta that leaves the destination strictly lighter after the
+// push than the source was before it; migrating on a one-task delta would
+// bounce tasks between equally loaded CPUs and burn cache for no win.
 //
-// Caller holds g_sched_lock — same critical section as the
-// Push that follows, so the snapshot of every peer's
-// runq_normal_len is consistent. No lock-granularity dance is
-// required today; the post-split-per-CPU world will need a
-// try-lock probe instead.
+// Caller holds g_sched_lock - same critical section as the push that follows,
+// so every peer's queue length and the CPU sets above are consistent.
 constexpr u32 kClusterPlacementMargin = 2;
 
 // SMT-spreading penalty. Set equal to kClusterPlacementMargin so a
@@ -1774,7 +1818,14 @@ constexpr u32 kSmtSiblingPenalty = 2;
 // core_class is kCoreClassUnknown), so the path is inert there.
 constexpr u32 kHybridEcorePenalty = 2;
 
-// True iff some online CPU is a P-core with an empty Normal queue.
+// Normal tasks on `p`: queued plus the one it is running. Caller holds
+// g_sched_lock.
+inline u32 NormalLoad(const cpu::PerCpu* p)
+{
+    return p->runq_normal_len + (CpuRunsNormalTask(p->cpu_id) ? 1u : 0u);
+}
+
+// True iff some online CPU is a P-core with no Normal task.
 bool IdlePerfCoreExists()
 {
     const u32 limit = arch::SmpCpuIdLimit();
@@ -1786,7 +1837,7 @@ bool IdlePerfCoreExists()
             continue;
         }
         cpu::PerCpu* pi = arch::SmpGetPercpu(i);
-        if (pi != nullptr && pi->runq_normal_len == 0)
+        if (pi != nullptr && NormalLoad(pi) == 0)
         {
             return true;
         }
@@ -1794,19 +1845,17 @@ bool IdlePerfCoreExists()
     return false;
 }
 
-// Effective Normal-band load for placement/balance decisions: the
-// raw runqueue length plus, independently:
-//   * kSmtSiblingPenalty when an SMT sibling of `p` already has
-//     Normal-band work, and
+// Effective Normal-band load for placement/balance decisions: the tasks on `p`
+// (queued and running) plus, independently:
+//   * kSmtSiblingPenalty when another thread of the same physical core
+//     has a Normal task, and
 //   * kHybridEcorePenalty when `p` is an E-core and an idle P-core
 //     is available.
-// On non-SMT / non-hybrid / undecoded-topology CPUs neither
-// predicate ever fires, the penalty is 0, and this returns
-// p->runq_normal_len verbatim — so every caller stays byte-for-byte
-// identical to the pre-topology scheduler on UMA / legacy boots.
+// On non-SMT / non-hybrid / undecoded-topology CPUs neither predicate ever
+// fires and the result is NormalLoad(p). Caller holds g_sched_lock.
 u32 EffectiveLoad(cpu::PerCpu* p)
 {
-    const u32 base = p->runq_normal_len;
+    const u32 base = NormalLoad(p);
     const cpu::Topology* t = cpu::TopologyForCpu(p->cpu_id);
     if (t == nullptr)
     {
@@ -1814,26 +1863,13 @@ u32 EffectiveLoad(cpu::PerCpu* p)
     }
 
     u32 smt_penalty = 0;
-    if (t->core_group != cpu::kTopologyUnknownCoreGroup && t->smt_sibling_count != 0)
+    for (u32 rest = g_placement.core_mates[p->cpu_id]; rest != 0u; rest &= rest - 1u)
     {
-        const u32 limit = arch::SmpCpuIdLimit();
-        for (u32 i = 0; i < limit; ++i)
+        const cpu::PerCpu* mate = arch::SmpGetPercpu(static_cast<u32>(__builtin_ctz(rest)));
+        if (mate != nullptr && NormalLoad(mate) > 0)
         {
-            if (i == p->cpu_id)
-            {
-                continue;
-            }
-            const cpu::Topology* st = cpu::TopologyForCpu(i);
-            if (st == nullptr || st->core_group != t->core_group)
-            {
-                continue;
-            }
-            cpu::PerCpu* sib = arch::SmpGetPercpu(i);
-            if (sib != nullptr && sib->runq_normal_len > 0)
-            {
-                smt_penalty = kSmtSiblingPenalty; // sibling busy
-                break;
-            }
+            smt_penalty = kSmtSiblingPenalty; // sibling busy
+            break;
         }
     }
 
@@ -1846,6 +1882,63 @@ u32 EffectiveLoad(cpu::PerCpu* p)
     return base + smt_penalty + hybrid_penalty;
 }
 
+} // namespace
+
+void SchedPlacementInit()
+{
+    sync::SpinLockGuard guard(g_sched_lock);
+    PlacementSets sets = {};
+    const u32 limit = arch::SmpCpuIdLimit();
+    for (u32 i = 0; i < limit; ++i)
+    {
+        const cpu::Topology* ti = cpu::TopologyForCpu(i);
+        const cpu::PerCpu* pi = arch::SmpGetPercpu(i);
+        if (pi == nullptr)
+        {
+            continue;
+        }
+        if (ti != nullptr && ti->core_class == cpu::kCoreClassEff)
+        {
+            sets.efficiency |= 1u << i;
+        }
+        for (u32 j = 0; j < limit; ++j)
+        {
+            const cpu::Topology* tj = cpu::TopologyForCpu(j);
+            const cpu::PerCpu* pj = arch::SmpGetPercpu(j);
+            if (pj == nullptr)
+            {
+                continue;
+            }
+            if (pj->cluster_id == pi->cluster_id)
+            {
+                sets.cluster[i] |= 1u << j;
+            }
+            if (j != i && ti != nullptr && tj != nullptr && ti->core_group != cpu::kTopologyUnknownCoreGroup &&
+                ti->core_group == tj->core_group)
+            {
+                sets.core_mates[i] |= 1u << j;
+            }
+        }
+    }
+    g_placement = sets;
+}
+
+namespace
+{
+
+// True when `cur`, running on `self`, has to make room at the next scheduler
+// pass even if nothing else is queued: a boot context that runs only until the
+// first pass, a task suspended or quiesced from another CPU, or one whose
+// affinity no longer includes this CPU. Those fields are written under
+// g_sched_lock; the timer tick reads them without it and catches a missed
+// change one tick later.
+inline bool CurrentMustLeaveCpu(const Task* cur, const cpu::PerCpu* self)
+{
+    return cur->no_requeue || __atomic_load_n(&cur->suspend_count, __ATOMIC_RELAXED) != 0 ||
+           __atomic_load_n(&cur->fork_quiesce_count, __ATOMIC_RELAXED) != 0 ||
+           ((__atomic_load_n(&cur->affinity_mask, __ATOMIC_RELAXED) >> self->cpu_id) & 1u) == 0;
+}
+
 // `t` (when non-null) lets the placement honor a hard affinity
 // mask — peers the task may not run on are skipped. Callers that
 // don't carry a task (e.g. the SMT self-test) pass nullptr and get
@@ -1856,9 +1949,26 @@ cpu::PerCpu* PickClusterPlacement(cpu::PerCpu* preferred, Task* t = nullptr)
     {
         return nullptr;
     }
+    const u32 near = g_placement.cluster[preferred->cpu_id];
+    const u32 idle_cpu = load::PickIdleCpu(load::WakePlacement{
+        .prev_cpu = preferred->cpu_id,
+        .idle = g_cpus_idle,
+        .allowed = (t != nullptr) ? t->affinity_mask : kAffinityAll,
+        .cluster = (near != 0u) ? near : ~0u,
+        .efficiency = g_placement.efficiency,
+        .core_mates = g_placement.core_mates,
+    });
+    if (idle_cpu != load::kNoIdleCpu)
+    {
+        cpu::PerCpu* idle = arch::SmpGetPercpu(idle_cpu);
+        if (idle != nullptr && idle->online)
+        {
+            return idle;
+        }
+    }
     if (preferred->runq_normal_len < kClusterPlacementMargin)
     {
-        return preferred; // preferred CPU is light enough; keep affinity
+        return preferred; // busy, but light enough; keep affinity
     }
     const u16 cluster = preferred->cluster_id;
     const u32 limit = arch::SmpCpuIdLimit();
@@ -1884,7 +1994,7 @@ cpu::PerCpu* PickClusterPlacement(cpu::PerCpu* preferred, Task* t = nullptr)
         }
         if (peer->cluster_id != cluster)
         {
-            continue; // cross-cluster routing handled by work-stealing
+            continue; // both busy: not worth leaving the cluster for
         }
         if (t != nullptr && !TaskAllowedOn(t, peer->cpu_id))
         {
@@ -1906,9 +2016,9 @@ cpu::PerCpu* PickClusterPlacement(cpu::PerCpu* preferred, Task* t = nullptr)
 }
 
 // Convenience wrapper: route to the task's last_cpu (cache
-// affinity), shifting to a less-loaded peer in the same cluster
-// when last_cpu is busier than its neighbours by more than
-// `kClusterPlacementMargin`. Used by every wake-side enqueue.
+// affinity) while it is idle, else to an idle CPU, else to a
+// clearly less-loaded peer (PickClusterPlacement). Used by every
+// wake-side enqueue.
 // When the target CPU is different from the current CPU, fire a
 // reschedule-IPI so the peer notices the wake within microseconds
 // rather than waiting up to one timer tick (10 ms) for its own
@@ -2922,8 +3032,7 @@ constinit u8 g_sched_power_bias = static_cast<u8>(PowerBias::Performance);
 // slice-4 autonomic actuator (`SchedRequestActiveBalance`). Bit N set =
 // CPU N still owes one out-of-band balance pass. Written from task context
 // (the env engine when it decides the box needs an immediate cross-CPU
-// rebalance); each CPU clears ONLY its own bit at the active-balancer gate
-// in OnTimerTick.
+// rebalance); each CPU clears ONLY its own bit, in BalanceOnTick.
 //
 // Per-CPU broadcast, NOT a single global one-shot: the periodic balancer
 // pulls work TOWARD the ticking CPU from a heavier peer, so a forced pass
@@ -2970,6 +3079,11 @@ bool ConsumeForcedActiveBalance(u32 cpu_id)
         return false; // mask is 32 bits wide (acpi::kMaxCpus)
     }
     const u32 bit = 1u << cpu_id;
+    // Every CPU asks on every tick: look before writing the shared line.
+    if ((__atomic_load_n(&g_sched_force_balance_mask, __ATOMIC_RELAXED) & bit) == 0u)
+    {
+        return false;
+    }
     return (__atomic_fetch_and(&g_sched_force_balance_mask, ~bit, __ATOMIC_RELAXED) & bit) != 0u;
 }
 
@@ -2983,7 +3097,7 @@ bool ConsumeForcedActiveBalance(u32 cpu_id)
 //   - Among qualifying peers, selects the highest distance-weighted excess
 //     (`excess / distance`), breaking ties in favor of lower NUMA distance.
 // Returns `kBalanceNoVictim` if no peer qualifies. Caller holds g_sched_lock.
-u32 PickBalanceVictim(u32 self_cpu, u16 self_cluster, u32 self_len)
+u32 PickBalanceVictim(u32 self_cpu, u16 self_cluster, u32 self_load)
 {
     (void)self_cluster;
     const u32 limit = arch::SmpCpuIdLimit();
@@ -3005,17 +3119,24 @@ u32 PickBalanceVictim(u32 self_cpu, u16 self_cluster, u32 self_len)
         {
             continue;
         }
-        // EffectiveLoad (not raw length) so an SMT-paired peer
+        if (peer->runq_normal_len == 0)
+        {
+            continue; // busy, but with nothing that could be pulled
+        }
+        // EffectiveLoad (not NormalLoad) so an SMT-paired peer
         // looks heavier and is drained first — that is the
-        // correct SMT-spreading direction. `self_len` stays raw
-        // (caller passes runq_normal_len); the asymmetry is
-        // deliberate and collapses to identity on non-SMT.
-        const u32 peer_len = EffectiveLoad(peer);
-        if (peer_len <= self_len)
+        // correct SMT-spreading direction. `self_load` carries no
+        // penalty (caller passes NormalLoad); the asymmetry is
+        // deliberate and collapses to identity on non-SMT. With both
+        // cores fully busy it lowers the real margin to 2, and a pull
+        // at a delta of 2 leaves the two CPUs equal, so it cannot
+        // bounce back.
+        const u32 peer_load = EffectiveLoad(peer);
+        if (peer_load <= self_load)
         {
             continue;
         }
-        const u32 excess = peer_len - self_len;
+        const u32 excess = peer_load - self_load;
         const u8 dist = cpu::TopologyDistance(self_cpu, i);
         const u32 req_margin = cpu::TopologyBalanceMarginForDistance(kBalanceMargin, dist);
         if (excess < req_margin)
@@ -3047,7 +3168,7 @@ Task* BalancePullOnce(cpu::PerCpu* self)
     {
         return nullptr;
     }
-    const u32 victim_id = PickBalanceVictim(self->cpu_id, self->cluster_id, self->runq_normal_len);
+    const u32 victim_id = PickBalanceVictim(self->cpu_id, self->cluster_id, NormalLoad(self));
     if (victim_id == kBalanceNoVictim)
     {
         return nullptr;
@@ -3101,11 +3222,12 @@ Task* BalancePullOnce(cpu::PerCpu* self)
         }
     }
     __atomic_add_fetch(&g_b2_try_balance_successes, 1, __ATOMIC_RELAXED);
+    ++self->sched_counters.balance_pulls;
     RunqueuePushOn(self, victim_task, /*preserve_wait_age=*/true);
     return victim_task;
 }
 
-// IRQ-context hook fired from `OnTimerTick`. Phase-shifted per CPU
+// IRQ-context pass fired from `BalanceOnTick`. Phase-shifted per CPU
 // so different CPUs don't all race for the same heaviest peer on
 // the same tick. Pulls at most one task per tick — a heavily
 // overloaded peer drains incrementally over multiple periods,
@@ -3133,6 +3255,7 @@ void PeriodicBalanceTick()
     {
         return;
     }
+    ++self->sched_counters.balance_passes;
     sync::SpinLockGuard guard(g_sched_lock);
     (void)BalancePullOnce(self);
 }
@@ -3538,7 +3661,10 @@ extern "C" void SchedFinishTaskSwitch(u64 resumed_lock_rflags)
             }
             ::duetos::sync::LockdepHeldRestore(restored, restored_depth);
             if (self->fpu_state != nullptr)
+            {
                 ::FpuRestoreXState(self->fpu_state, arch::FpuXFeatureMask());
+                ++pcpu->sched_counters.fpu_restores;
+            }
         }
         if (self != nullptr)
             self->first_run = false;
@@ -4925,6 +5051,11 @@ void ScheduleLockedHandoff(sync::IrqFlags lock_flags, bool is_yield)
     // BSP (CPU 0) and force a switch to this AP's idle task so IdleMain enters
     // SmpApEnterS3ParkLoop (`cli; wbinvd; hlt`) with no live tasks stranded.
     cpu::PerCpu* park_self = cpu::CurrentCpu();
+    if (park_self != nullptr)
+    {
+        ++park_self->sched_counters.entries;
+        park_self->ticks_since_sched_pass = 0;
+    }
     const u32 local_normal_before_pop = (park_self != nullptr) ? park_self->runq_normal_len : 0u;
     const bool is_s3_ap_parking = (park_self != nullptr && park_self->cpu_id != 0 && arch::SmpApShouldParkForS3());
     if (is_s3_ap_parking)
@@ -4949,6 +5080,7 @@ void ScheduleLockedHandoff(sync::IrqFlags lock_flags, bool is_yield)
         Task* idle = park_self->idle_task;
         if (Current() == idle)
         {
+            NoteCpuRuns(park_self, /*normal_task=*/false, /*accepts_wakes=*/false);
             sync::SpinLockRelease(g_sched_lock, lock_flags);
             return;
         }
@@ -4969,6 +5101,24 @@ void ScheduleLockedHandoff(sync::IrqFlags lock_flags, bool is_yield)
             }
             idle->state = TaskState::Ready;
             next = idle;
+        }
+    }
+
+    // Nothing else is queued here and the current task may go on: keep it. The
+    // pop below would hand back this CPU's idle task, and a task alone on a CPU
+    // would then lose every other tick to it. A yield does let the idle task
+    // in, and the requeue below keeps the yielding task on this CPU: callers
+    // that poll with SchedYield count on a rest between two looks.
+    if (next == nullptr && !is_yield && !is_s3_ap_parking && park_self != nullptr && park_self->runq_normal_len == 0)
+    {
+        Task* cur = Current();
+        if (cur->state == TaskState::Running && cur->priority != TaskPriority::Idle &&
+            !CurrentMustLeaveCpu(cur, park_self))
+        {
+            cur->linux_rt_rr_expired = false;
+            NoteCpuRuns(park_self, /*normal_task=*/true, /*accepts_wakes=*/false);
+            sync::SpinLockRelease(g_sched_lock, lock_flags);
+            return;
         }
     }
 
@@ -5051,6 +5201,9 @@ void ScheduleLockedHandoff(sync::IrqFlags lock_flags, bool is_yield)
         else
         {
             Current()->linux_rt_rr_expired = false;
+            // Woken for a task that another CPU took first: open for wakes
+            // again.
+            NoteCpuRuns(cpu::CurrentCpu(), Current()->priority != TaskPriority::Idle, !is_s3_ap_parking);
             sync::SpinLockRelease(g_sched_lock, lock_flags);
             return;
         }
@@ -5190,7 +5343,16 @@ void ScheduleLockedHandoff(sync::IrqFlags lock_flags, bool is_yield)
                                               TaskRtOrderKey(prev, park_self) > 0u && !prev->linux_rt_rr_expired &&
                                               TaskPreemptsRunning(next, prev, park_self));
             prev->linux_rt_rr_expired = false;
-            RunqueueOrSuspendPush(prev, prefer_head_requeue);
+            if (prev->suspend_count == 0 && prev->fork_quiesce_count == 0 && park_self != nullptr &&
+                load::YieldStaysOnCpu(is_yield, is_s3_ap_parking, TaskAllowedOn(prev, park_self->cpu_id)))
+            {
+                prev->state = TaskState::Ready;
+                RunqueuePushOn(park_self, prev, /*preserve_wait_age=*/false, prefer_head_requeue);
+            }
+            else
+            {
+                RunqueueOrSuspendPush(prev, prefer_head_requeue);
+            }
         }
     }
     // Dead tasks are NOT re-enqueued; their Task struct + stack live on
@@ -5199,7 +5361,9 @@ void ScheduleLockedHandoff(sync::IrqFlags lock_flags, bool is_yield)
     next->state = TaskState::Running;
     next->last_cpu = cpu::CurrentCpu()->cpu_id; // pin affinity to this CPU for next wake
     CurrentSlotIrqOff() = next;                 // g_sched_lock held, IF=0
+    NoteCpuRuns(cpu::CurrentCpu(), next->priority != TaskPriority::Idle, !is_s3_ap_parking);
     ++g_context_switches;
+    ++cpu::CurrentCpu()->sched_counters.switches;
 
     // Cross-CPU diagnostic on-CPU handoff. Cleared on the outgoing
     // task BEFORE ContextSwitch (it is about to stop running on this
@@ -5636,7 +5800,10 @@ void ScheduleLockedHandoff(sync::IrqFlags lock_flags, bool is_yield)
     }
 
     if (prev->fpu_state != nullptr && prev->state != TaskState::Dead)
+    {
         ::FpuSaveXState(prev->fpu_state, arch::FpuXFeatureMask());
+        ++cpu::CurrentCpu()->sched_counters.fpu_saves;
+    }
     ContextSwitch(&prev->rsp, next->rsp);
     // When we return here, we're executing on a DIFFERENT task's
     // stack — whichever task got switched in to run us. The local
@@ -6042,6 +6209,68 @@ static inline void ChargeTaskCpuTick(Task* cur)
         __atomic_fetch_or(&cur->user_work_pending, kTaskUserWorkTimers, __ATOMIC_RELAXED);
 }
 
+void SchedTickRequestPass()
+{
+    cpu::PerCpu* self = cpu::CurrentCpu();
+    if (self == nullptr)
+    {
+        SetNeedResched();
+        return;
+    }
+    const Task* cur = self->current_task;
+    load::TickView view = {};
+    view.idle = (cur != nullptr && cur->priority == TaskPriority::Idle);
+    view.must_leave = (cur == nullptr) || CurrentMustLeaveCpu(cur, self) || arch::SmpApShouldParkForS3();
+    view.local_work = (__atomic_load_n(&self->runq_normal_len, __ATOMIC_RELAXED) != 0);
+    if (view.idle && !view.local_work)
+    {
+        const u32 limit = arch::SmpCpuIdLimit();
+        for (u32 i = 0; i < limit && !view.peer_work; ++i)
+        {
+            const cpu::PerCpu* peer = (i == self->cpu_id) ? nullptr : arch::SmpGetPercpu(i);
+            view.peer_work = (peer != nullptr && __atomic_load_n(&peer->runq_normal_len, __ATOMIC_RELAXED) != 0);
+        }
+    }
+    view.ticks_since_pass = ++self->ticks_since_sched_pass;
+    if (load::TickWantsPass(view))
+    {
+        ++self->sched_counters.tick_entries;
+        SetNeedResched();
+    }
+}
+
+// Active-balance step of the timer tick, run by EVERY CPU: from OnTimerTick on
+// the boot CPU and from OnApTimerTick on the others. The pass pulls work toward
+// the CPU it runs on, so a CPU that never ran it never got help from the
+// balancer, and a forced pass asked of it stayed pending for good.
+//
+// Pulls one Ready task from the heaviest qualifying peer every balance period,
+// or at once when SchedRequestActiveBalance asked for it. The forced bit is
+// consumed on every tick, so it never outlives the tick that sees it, and it
+// does not disturb the period.
+//
+// Cost on most ticks: one division and one shared load. g_sched_lock is taken
+// only when a pass runs (PeriodicBalanceTick), and peers' queues are only
+// try-locked under it, so the order stays g_sched_lock -> g_runq_locks[peer].
+// Context: timer IRQ, IF=0, no scheduler lock held.
+static void BalanceOnTick(u64 now_ticks)
+{
+    cpu::PerCpu* self = cpu::CurrentCpu();
+    // A CPU being parked for S3 has just handed its queue away.
+    if (self == nullptr || arch::SmpApShouldParkForS3())
+    {
+        return;
+    }
+    const u64 period = SchedBalancePeriodTicks();
+    const u64 index = load::BalancePeriodIndex(now_ticks, self->cpu_id, period);
+    const bool forced = ConsumeForcedActiveBalance(self->cpu_id);
+    if (load::BalanceDue(index, self->balance_period_index, forced))
+    {
+        self->balance_period_index = index;
+        PeriodicBalanceTick();
+    }
+}
+
 void OnApTimerTick()
 {
     Task* cur = Current();
@@ -6075,8 +6304,11 @@ void OnApTimerTick()
         {
             core::Process* proc = cur->process;
             const core::AuthorizationActionResult charge = core::ProcessChargeExecutionTicks(proc, 1);
-            if (!charge.resolved || charge.action == core::AuthorizationAction::TickBudgetExceeded)
-                (void)PublishKillIntent(cur, KillReason::TickBudget, 1);
+            if ((!charge.resolved || charge.action == core::AuthorizationAction::TickBudgetExceeded) &&
+                PublishKillIntent(cur, KillReason::TickBudget, 1))
+            {
+                SetNeedResched();
+            }
         }
     }
     // Report this AP's quiescent state to per-CPU RCU grace-period tracking.
@@ -6097,10 +6329,10 @@ void OnApTimerTick()
             (void)AgeRunqueueBandsOn(age_cpu, now_ticks);
         }
     }
-    // Request preemption on this CPU. The whole point of the AP tick:
-    // tasks here are now time-sliced instead of running until they
-    // block. The IRQ dispatcher's post-EOI check calls Schedule().
-    SetNeedResched();
+    BalanceOnTick(__atomic_load_n(&g_tick_now, __ATOMIC_RELAXED));
+    // Time-slice this CPU's tasks. The IRQ dispatcher's post-EOI check calls
+    // Schedule() if this asks for a pass.
+    SchedTickRequestPass();
 }
 
 // Boot self-test for OnApTimerTick's per-CPU accounting. Runs the tick
@@ -6138,6 +6370,9 @@ void SchedApTickSelfTest()
     const u64 before_self = self->sched_total_ticks;
     const bool prev_resched = self->need_resched;
     self->need_resched = false; // prove OnApTimerTick sets it
+    // This task may be alone on the CPU, where a tick asks for nothing. Make
+    // the safety pass due so that one has to be requested.
+    self->ticks_since_sched_pass = load::kTickSafetyPeriod;
 
     OnApTimerTick();
 
@@ -6214,7 +6449,13 @@ void OnTimerTick(u64 now_ticks)
     // passing nullptr for the idle slot is harmless even though
     // that path early-returns inside the detector anyway.
     const char* cur_name = (cur != nullptr) ? cur->name : nullptr;
-    diag::SoftLockupTick(now_ticks, (cur != nullptr && !cur_is_idle) ? TaskId(cur) : 0, cur_name);
+    // A task that is alone on this CPU by choice counts as "not stuck" too.
+    const cpu::PerCpu* lockup_cpu = cpu::CurrentCpu();
+    const bool alone_by_choice =
+        (lockup_cpu != nullptr) &&
+        load::RunsAloneByChoice(lockup_cpu->ticks_since_sched_pass == 0,
+                                __atomic_load_n(&lockup_cpu->runq_normal_len, __ATOMIC_RELAXED) != 0);
+    diag::SoftLockupTick(now_ticks, (cur != nullptr && !cur_is_idle && !alone_by_choice) ? TaskId(cur) : 0, cur_name);
     sync::RcuTick();
     // Cyclic subsystem IRQ-tail dispatch (High + Lock levels).
     // Cheap on the common "nothing due" path (one heap-top
@@ -6241,7 +6482,6 @@ void OnTimerTick(u64 now_ticks)
         }
     }
 
-    bool woke_any = false;
     {
         sync::SpinLockGuard guard(g_sched_lock);
         while (g_sleep_head != nullptr && TickReached(now_ticks, g_sleep_head->wake_tick))
@@ -6291,7 +6531,6 @@ void OnTimerTick(u64 now_ticks)
             // interactive boost back to the task's base priority band.
             MlfqBoostOnVoluntaryWakeLocked(woken);
             RunqueueOrSuspendPush(woken);
-            woke_any = true;
         }
         // Bounded per-CPU starvation-aging sweep on the BSP's demotable bands
         // (bands 1..3), reusing this g_sched_lock hold.
@@ -6300,49 +6539,11 @@ void OnTimerTick(u64 now_ticks)
             RunqHasDemotableWorkRelaxed(age_cpu))
         {
             sync::SpinLockGuard rq(RunqLockFor(age_cpu));
-            if (AgeRunqueueBandsOn(age_cpu, now_ticks) != 0)
-            {
-                woke_any = true;
-            }
+            (void)AgeRunqueueBandsOn(age_cpu, now_ticks);
         }
     }
 
-    if (woke_any)
-    {
-        SetNeedResched();
-    }
-
-    // Periodic active load balancer. Runs every `kBalancePeriodTicks`
-    // on each CPU, phase-shifted by `cpu_id` so different CPUs don't
-    // all converge on the same heaviest peer in the same tick. Pulls
-    // one Ready task from the heaviest same-cluster peer when the
-    // local CPU is light by `kBalanceMargin` or more. See the comment
-    // block above `PickBalanceVictim` for the design rationale.
-    //
-    // Cost in the common case: one load (CurrentCpu), one modulo,
-    // one branch. Spinlock + cross-CPU walk only on the firing tick.
-    {
-        cpu::PerCpu* tick_cpu = cpu::CurrentCpu();
-        if (tick_cpu != nullptr)
-        {
-            const u64 phase = static_cast<u64>(tick_cpu->cpu_id);
-            // Effective period stretches under PowerSave (one byte
-            // read + branch; no function call on the hot path).
-            const u64 period = (g_sched_power_bias == static_cast<u8>(PowerBias::PowerSave))
-                                   ? (kBalancePeriodTicks * kPowerSaveBalanceFactor)
-                                   : kBalancePeriodTicks;
-            // Consume THIS CPU's autonomic one-shot every tick
-            // (unconditional read+clear so it never sits armed past the
-            // tick that sees it). A forced pass ADDS an out-of-band balance
-            // on top of the normal cadence — it never changes the period
-            // phase, so the next scheduled pass still lands on time.
-            const bool forced = ConsumeForcedActiveBalance(static_cast<u32>(tick_cpu->cpu_id));
-            if (forced || (now_ticks + phase) % period == 0)
-            {
-                PeriodicBalanceTick();
-            }
-        }
-    }
+    BalanceOnTick(now_ticks);
 
     // Loadavg sample: once every 5 seconds, walk every CPU's
     // Normal runqueue counting nodes (plus the running task if
@@ -7234,6 +7435,30 @@ u32 SchedGetAffinityMask(Task* t)
     return (t->affinity_mask == kAffinityAll) ? OnlineCpuMask() : t->affinity_mask;
 }
 
+void SchedIdleCpuSnapshot(u32* marked, u32* halted)
+{
+    sync::SpinLockGuard guard(g_sched_lock);
+    *marked = g_cpus_idle;
+    *halted = 0;
+    const u32 limit = arch::SmpCpuIdLimit();
+    for (u32 i = 0; i < limit; ++i)
+    {
+        const cpu::PerCpu* p = arch::SmpGetPercpu(i);
+        if (p != nullptr && p->online && p->runq_normal_len == 0 && p->current_task != nullptr &&
+            p->current_task->priority == TaskPriority::Idle)
+        {
+            *halted |= 1u << i;
+        }
+    }
+}
+
+u32 SchedLastCpuByTid(u64 target_tid)
+{
+    sync::SpinLockGuard guard(g_sched_lock);
+    const Task* target = FindTaskByTidLocked(target_tid);
+    return (target == nullptr || target->state == TaskState::Dead) ? ~0u : target->last_cpu;
+}
+
 AffinityResult SchedSetAffinityMaskByTid(u64 target_tid, u32 mask)
 {
     const u32 online_bits = OnlineCpuMask();
@@ -7377,6 +7602,37 @@ void SyscallTrailSelfTest()
     self->trail_count = saved_count;
 }
 
+namespace
+{
+
+// The synthetic placement tests below overwrite queue lengths under
+// g_sched_lock. This does the same for the "what is each CPU running" words,
+// for the lifetime of the object. Destroy it before the lock is released.
+class ScopedSyntheticCpuState
+{
+  public:
+    ScopedSyntheticCpuState() : m_running(g_cpus_running), m_idle(g_cpus_idle)
+    {
+        sync::SpinLockAssertHeld(g_sched_lock);
+        Set(0u, 0u);
+    }
+    ~ScopedSyntheticCpuState() { Set(m_running, m_idle); }
+    ScopedSyntheticCpuState(const ScopedSyntheticCpuState&) = delete;
+    ScopedSyntheticCpuState& operator=(const ScopedSyntheticCpuState&) = delete;
+
+    static void Set(u32 running, u32 idle)
+    {
+        g_cpus_running = running;
+        g_cpus_idle = idle;
+    }
+
+  private:
+    u32 m_running;
+    u32 m_idle;
+};
+
+} // namespace
+
 void LoadBalanceSelfTest()
 {
     // Cap the per-CPU snapshot at the same bound the rest of the
@@ -7396,6 +7652,7 @@ void LoadBalanceSelfTest()
     LoadBalanceOutcome outcome = LoadBalanceOutcome::PassSmp;
     {
         sync::SpinLockGuard guard(g_sched_lock);
+        ScopedSyntheticCpuState cpu_state;
 
         cpu::PerCpu* self = cpu::CurrentCpu();
         if (self == nullptr)
@@ -7495,6 +7752,15 @@ void LoadBalanceSelfTest()
                     KASSERT(picked == peer_id, "sched", "LoadBalanceSelfTest: high-load peer not selected");
                 }
 
+                // 2d — the running task counts: one queued task fewer, but
+                // the peer is also running one.
+                peer->runq_normal_len = kBalanceMargin - 1;
+                ScopedSyntheticCpuState::Set(1u << peer_id, 0u);
+                {
+                    const u32 picked = PickBalanceVictim(self->cpu_id, self->cluster_id, 0);
+                    KASSERT(picked == peer_id, "sched", "LoadBalanceSelfTest: running task not counted");
+                }
+
                 // Restore originals before releasing the lock.
                 for (u32 i = 0; i < limit; ++i)
                 {
@@ -7590,6 +7856,7 @@ void SmtPlacementSelfTest()
     SmtOutcome outcome = SmtOutcome::Pass;
     {
         sync::SpinLockGuard guard(g_sched_lock);
+        ScopedSyntheticCpuState cpu_state;
 
         cpu::PerCpu* self = cpu::CurrentCpu();
         if (self == nullptr)
@@ -7715,6 +7982,22 @@ void SmtPlacementSelfTest()
                         cpu::PerCpu* picked = PickClusterPlacement(a);
                         KASSERT(picked == c, "sched", "SmtPlacementSelfTest: placement did not prefer distinct core");
                     }
+
+                    // Invariant 2b — a CPU with an empty queue that is running a
+                    // task is busy. With every other CPU idle the wake goes to
+                    // an idle core, not to a's own sibling.
+                    a->runq_normal_len = 0;
+                    b->runq_normal_len = 0;
+                    ScopedSyntheticCpuState::Set(1u << a_id, OnlineCpuMask() & ~(1u << a_id));
+                    KASSERT(EffectiveLoad(a) == 1, "sched", "SmtPlacementSelfTest: running task not counted");
+                    KASSERT(EffectiveLoad(b) == kSmtSiblingPenalty, "sched",
+                            "SmtPlacementSelfTest: running sibling not counted");
+                    {
+                        const cpu::PerCpu* picked = PickClusterPlacement(a);
+                        KASSERT(picked != nullptr && picked != a && picked != b, "sched",
+                                "SmtPlacementSelfTest: wake queued behind a running task");
+                    }
+                    ScopedSyntheticCpuState::Set(0u, 0u);
 
                     // Invariant 3 — non-SMT identity: any core_group==unknown CPU
                     // must see EffectiveLoad == raw runq_normal_len (the legacy
@@ -7866,6 +8149,7 @@ void AffinityMaskSelfTest()
     u32 saved_len[kMaxCpus] = {0};
     {
         sync::SpinLockGuard guard(g_sched_lock);
+        ScopedSyntheticCpuState cpu_state;
         KASSERT(limit <= kMaxCpus, "sched", "AffinityMaskSelfTest: SmpCpuIdLimit > kMaxCpus");
         for (u32 i = 0; i < limit; ++i)
         {
@@ -7891,6 +8175,11 @@ void AffinityMaskSelfTest()
         KASSERT(placed != pf, "sched", "AffinityMaskSelfTest: placement chose forbidden CPU");
         KASSERT(placed != nullptr && TaskAllowedOn(&probe, placed->cpu_id), "sched",
                 "AffinityMaskSelfTest: placement result not allowed");
+
+        // An idle CPU outside the mask is no reason to leave it either.
+        ScopedSyntheticCpuState::Set(1u << cpu_a, 1u << cpu_f);
+        KASSERT(PickClusterPlacement(pa, &probe) != pf, "sched", "AffinityMaskSelfTest: woke on a forbidden idle CPU");
+        ScopedSyntheticCpuState::Set(0u, 0u);
 
         // Unrestricted identity: an all-mask task routes exactly as a
         // null-task call (byte-for-byte pre-affinity behavior).
@@ -7944,6 +8233,7 @@ void HybridPlacementSelfTest()
     u32 saved_len[kMaxCpus] = {0};
     {
         sync::SpinLockGuard guard(g_sched_lock);
+        ScopedSyntheticCpuState cpu_state;
         KASSERT(limit <= kMaxCpus, "sched", "HybridPlacementSelfTest: SmpCpuIdLimit > kMaxCpus");
         for (u32 i = 0; i < limit; ++i)
         {
@@ -9034,6 +9324,24 @@ bool SchedStatsReadCpu(u32 cpu_id, u64* total_ticks, u64* idle_ticks)
     return true;
 }
 
+bool SchedCpuCountersRead(u32 cpu_id, cpu::SchedCpuCounters* out)
+{
+    const cpu::PerCpu* p = (cpu_id < arch::SmpCpuIdLimit()) ? arch::SmpGetPercpu(cpu_id) : nullptr;
+    if (p == nullptr || out == nullptr)
+    {
+        return false;
+    }
+    const cpu::SchedCpuCounters& c = p->sched_counters;
+    out->entries = __atomic_load_n(&c.entries, __ATOMIC_RELAXED);
+    out->tick_entries = __atomic_load_n(&c.tick_entries, __ATOMIC_RELAXED);
+    out->switches = __atomic_load_n(&c.switches, __ATOMIC_RELAXED);
+    out->balance_passes = __atomic_load_n(&c.balance_passes, __ATOMIC_RELAXED);
+    out->balance_pulls = __atomic_load_n(&c.balance_pulls, __ATOMIC_RELAXED);
+    out->fpu_saves = __atomic_load_n(&c.fpu_saves, __ATOMIC_RELAXED);
+    out->fpu_restores = __atomic_load_n(&c.fpu_restores, __ATOMIC_RELAXED);
+    return true;
+}
+
 const char* SchedPowerBiasName(PowerBias b)
 {
     switch (b)
@@ -9076,6 +9384,11 @@ void SchedRequestActiveBalance()
     // counter, then the flag self-clears. Safe from any task context;
     // it only sets a relaxed atomic flag — no lock, no allocation.
     ArmForcedActiveBalance();
+}
+
+u32 SchedActiveBalancePending()
+{
+    return __atomic_load_n(&g_sched_force_balance_mask, __ATOMIC_RELAXED);
 }
 
 namespace

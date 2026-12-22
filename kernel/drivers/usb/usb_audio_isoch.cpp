@@ -357,7 +357,7 @@ bool TryBind()
         return false;
     }
     const u64 token = xhci::XhciDeviceToken(slot);
-    if (token == 0u || token == gate_detail::Load(g_failed_token))
+    if (token == 0u || token == gate_detail::Load(g_failed_token) || !xhci::XhciDeviceIsEnumerated(token))
         return false;
 
     UsbAudioIsochEndpointInfo ep{};

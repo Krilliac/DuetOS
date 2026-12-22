@@ -38,6 +38,7 @@
 #include "debug/probes.h"
 #include "drivers/input/ps2kbd.h"
 #include "drivers/video/aero_start_menu.h"
+#include "drivers/usb/usb_class_bind.h"
 #include "drivers/video/chrome_text.h"
 #include "drivers/video/console.h"
 #include "drivers/video/duet_start_menu.h"
@@ -168,6 +169,8 @@ bool LoginActiveLoad()
 void LoginActiveStore(bool v)
 {
     __atomic_store_n(&g_login.active, v, __ATOMIC_RELEASE);
+    if (!v)
+        duetos::drivers::usb::UsbClassBindSignedIn(); // adapters plugged in at the gate waited for this
 }
 
 // Colours for the Pass B corner-card login screen.

@@ -14,6 +14,7 @@
  */
 
 #include "drivers/input/hid_keyboard.h"
+#include "drivers/input/pointer_abs.h"
 #include "drivers/input/ps2kbd.h"
 #include "drivers/input/ps2mouse.h"
 #include "drivers/usb/hid_descriptor.h"
@@ -94,6 +95,17 @@ constexpr XhciMouseFieldSpec ToMouseFieldSpec(const hid::HidMouseField& f)
     return spec;
 }
 
+// Position of an absolute axis, normalised to the screen. False when the
+// report is too short to hold the field or carries the null state: neither is
+// a position, and reading it as 0 would throw the cursor into the corner.
+bool ReadAbsoluteAxis(const hid::HidMouseField& f, i32 value, u32 payload_len, u16* out)
+{
+    if (u64{f.bit_offset} + f.bit_size > u64{payload_len} * 8u)
+        return false;
+    const i64 raw = f.is_signed ? i64{value} : i64{static_cast<u32>(value)};
+    return input::PointerAbsNormalize(raw, f.logical_min, f.logical_max, out);
+}
+
 bool UsageListContains(const u8* list, u8 count, u8 usage)
 {
     for (u8 i = 0u; i < count; ++i)
@@ -133,8 +145,28 @@ void HidMouseInjectWithLayout(const u8* report, u32 len, const void* layout_opaq
         p.buttons |= kMouseButton4;
     if ((decoded.buttons_5bit & 0x10u) != 0u)
         p.buttons |= kMouseButton5;
-    p.dx = decoded.dx;
-    p.dy = decoded.dy;
+    if (layout->x.is_absolute || layout->y.is_absolute)
+    {
+        // Tablet or touch screen. dx / dy stay 0: the reader moves the cursor
+        // to the position. A device with only one absolute axis has no usable
+        // position and keeps its buttons and wheel.
+        const u32 clamped = (len > kXhciMaxHidMouseReportBytes) ? kXhciMaxHidMouseReportBytes : len;
+        const u32 payload = clamped - ((layout->report_id != 0u) ? 1u : 0u);
+        u16 ax = 0;
+        u16 ay = 0;
+        if (layout->x.is_absolute && layout->y.is_absolute && ReadAbsoluteAxis(layout->x, decoded.dx, payload, &ax) &&
+            ReadAbsoluteAxis(layout->y, decoded.dy, payload, &ay))
+        {
+            p.absolute = true;
+            p.abs_x = ax;
+            p.abs_y = ay;
+        }
+    }
+    else
+    {
+        p.dx = decoded.dx;
+        p.dy = decoded.dy;
+    }
     p.dz = decoded.dz;
     // AC Pan (`decoded.ac_pan`) is decoded and validated cleanly by
     // XhciDecodeMouseReport; MousePacket currently carries vertical Z only.
@@ -192,17 +224,9 @@ void HidKeyboardReportInject(HidEndpoint& ep, const u8* report, u32 len)
     if (decoded.rollover_error)
         return;
 
-    const u8 mods = HidKeyboardTranslateModifiers(decoded.modifiers);
-    const bool shift = (mods & kKeyModShift) != 0u;
-
     if (decoded.modifiers != ep.prev_nkro_mod)
     {
-        KeyEvent ev{};
-        ev.code = kKeyNone;
-        ev.modifiers = mods;
-        ev.is_release = false;
-        ev.source = duetos::drivers::input::InputSource::Local;
-        KeyboardInjectEvent(ev);
+        KeyboardInjectEvent(HidKeyboardMakeEvent(0u, decoded.modifiers, false));
     }
 
     for (u8 i = 0u; i < ep.prev_nkro_count; ++i)
@@ -210,15 +234,9 @@ void HidKeyboardReportInject(HidEndpoint& ep, const u8* report, u32 len)
         const u8 usage = ep.prev_nkro_usages[i];
         if (UsageListContains(decoded.usages, decoded.usage_count, usage))
             continue;
-        const u16 code = HidKeyboardTranslateUsage(usage, shift);
-        if (code == kKeyNone)
-            continue;
-        KeyEvent ev{};
-        ev.code = code;
-        ev.modifiers = mods;
-        ev.is_release = true;
-        ev.source = duetos::drivers::input::InputSource::Local;
-        KeyboardInjectEvent(ev);
+        const KeyEvent ev = HidKeyboardMakeEvent(usage, decoded.modifiers, true);
+        if (ev.code != kKeyNone)
+            KeyboardInjectEvent(ev);
     }
 
     for (u8 i = 0u; i < decoded.usage_count; ++i)
@@ -226,15 +244,9 @@ void HidKeyboardReportInject(HidEndpoint& ep, const u8* report, u32 len)
         const u8 usage = decoded.usages[i];
         if (UsageListContains(ep.prev_nkro_usages, ep.prev_nkro_count, usage))
             continue;
-        const u16 code = HidKeyboardTranslateUsage(usage, shift);
-        if (code == kKeyNone)
-            continue;
-        KeyEvent ev{};
-        ev.code = code;
-        ev.modifiers = mods;
-        ev.is_release = false;
-        ev.source = duetos::drivers::input::InputSource::Local;
-        KeyboardInjectEvent(ev);
+        const KeyEvent ev = HidKeyboardMakeEvent(usage, decoded.modifiers, false);
+        if (ev.code != kKeyNone)
+            KeyboardInjectEvent(ev);
     }
 
     ep.prev_nkro_mod = decoded.modifiers;
@@ -244,3 +256,49 @@ void HidKeyboardReportInject(HidEndpoint& ep, const u8* report, u32 len)
 }
 
 } // namespace duetos::drivers::usb::xhci::internal
+
+namespace duetos::drivers::usb::xhci
+{
+
+bool XhciKeyboardsSetLeds(u8 mask)
+{
+    using namespace internal;
+    bool all_ok = true;
+    for (u32 i = 0u; i < kMaxDevicesTotal; ++i)
+    {
+        const u64 token = XhciMakeDeviceToken(i, __atomic_load_n(&g_devices[i].device_gen, __ATOMIC_ACQUIRE));
+        // Copy the targets under the pin; the send takes its own.
+        u8 ifaces[kMaxHidInterfacesPerPort] = {};
+        u8 report_ids[kMaxHidInterfacesPerPort] = {};
+        u32 count = 0u;
+        {
+            DeviceOpScope pin(DeviceOpAcquireByToken(token));
+            const DeviceState* dev = pin.Get();
+            if (dev == nullptr || !XhciIsEnumerated(*dev)) // XhciEnumerationFinished asks again
+                continue;
+            for (const HidEndpoint& ep : dev->hid_eps)
+            {
+                if (!ep.ready || ep.is_mouse || ep.is_gamepad)
+                    continue;
+                ifaces[count] = ep.iface_num;
+                report_ids[count] = ep.kbd_has_report_id ? ep.kbd_report_id : u8(0);
+                ++count;
+            }
+        }
+        for (u32 k = 0u; k < count; ++k)
+        {
+            // Boot protocol: one byte. A keyboard with report IDs carries its
+            // lights under the ID of its key report.
+            // GAP: an LED report under another ID is not looked up - revisit
+            // when hid_rust parses Output items.
+            const u8 report[2] = {report_ids[k], mask};
+            const bool prefixed = report_ids[k] != 0u;
+            all_ok = XhciSendHidOutputReportByToken(token, ifaces[k], /*int_out_ep=*/0u, report_ids[k],
+                                                    prefixed ? report : report + 1, prefixed ? 2u : 1u) &&
+                     all_ok;
+        }
+    }
+    return all_ok;
+}
+
+} // namespace duetos::drivers::usb::xhci
