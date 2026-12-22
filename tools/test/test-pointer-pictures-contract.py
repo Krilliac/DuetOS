@@ -108,7 +108,7 @@ server.listen(1)
 os.write(1, b"[bringup-tail] ui-ticker spawned\n")
 peer = server.accept()[0].makefile("rwb", buffering=0)
 peer.write(b'{"QMP": {}}\n')
-where, moved, moves, still = [0, 0], time.monotonic(), 0, False
+where, moved, moves, still, late = [0, 0], time.monotonic(), 0, False, None
 
 def ticks():
     while not still:
@@ -126,9 +126,13 @@ while True:
             still = True
         elif fault == "crash" and moves > 3:
             os.write(1, b"** PANIC: out of cheese\n")
+        elif fault == "slow" and moves == 4:
+            late = (to, time.monotonic() + 3)  # a lost wake-up that a slow timer makes up for
         elif not (fault == "stuck" and moves > 3):
-            where, moved = to, time.monotonic()
+            where, moved, late = to, time.monotonic(), None
     elif command == "screendump":
+        if late and time.monotonic() >= late[1]:
+            where, late = late[0], None
         pixels = bytearray(b"\x10\x18\x20" * (W * H))
         # "vanish": a repaint one second after the last move takes the pointer off.
         if not (fault == "vanish" and time.monotonic() - moved > 1):
@@ -144,8 +148,12 @@ while True:
 '''
 
 
-def run_smoke(fault: str) -> tuple[int, str, list[bytes]]:
-    """Exit status, output and kept pictures of the real script against the stand-in."""
+def run_smoke(case: tuple[str, str | None]) -> tuple[int, str, list[bytes]]:
+    """Exit status, output and kept pictures of the real script against the stand-in. A limit of None is the default."""
+    fault, limit = case
+    settings = {k: v for k, v in os.environ.items() if not k.startswith("TABLET_")}
+    if limit:
+        settings["TABLET_COME_TIMEOUT"] = limit
     with tempfile.TemporaryDirectory(prefix="pointer-") as tmp:
         tree = Path(tmp)
         for folder in ("tools/test", "tools/qemu", "kernel/drivers/video", "build/x86_64-debug", "tmp"):
@@ -159,8 +167,8 @@ def run_smoke(fault: str) -> tuple[int, str, list[bytes]]:
         run_sh.chmod(0o755)
         done = subprocess.run(
             ["bash", str(tree / "tools/test/usb-tablet-smoke.sh")],
-            env={**os.environ, "TMPDIR": str(tree / "tmp"), "DUETOS_PRESET": "x86_64-debug", "TABLET_SETTLE": "0",
-                 "TABLET_COME_TIMEOUT": "1", "TABLET_STAY": "3", "FAULT": fault, "REAL_TOOLS": str(ROOT / "tools/test"),
+            env={**settings, "TMPDIR": str(tree / "tmp"), "DUETOS_PRESET": "x86_64-debug", "TABLET_SETTLE": "0",
+                 "TABLET_STAY": "3", "FAULT": fault, "REAL_TOOLS": str(ROOT / "tools/test"),
                  "REAL_CURSOR": str(CURSOR), "DUETOS_QMP_SOCK": str(tree / "qmp.sock"), "PYTHONDONTWRITEBYTECODE": "1"},
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=90, check=False)
         return done.returncode, done.stdout.decode("utf-8", "replace"), [p.read_bytes() for p in (tree / "tmp").glob("*.png")]
@@ -169,21 +177,23 @@ def run_smoke(fault: str) -> tuple[int, str, list[bytes]]:
 class Script(unittest.TestCase):
     def test_the_script_names_the_fault_and_keeps_both_pictures(self) -> None:
         cases = {
-            "none": "PASS",
-            "vanish": "nobody moved the pointer from",
-            "stuck": "the pointer never came, it stayed at",
-            "frozen": "the guest stands still",
-            "crash": "the guest crashed: ** PANIC: out of cheese",
+            ("none", "1"): (0, "PASS"),
+            ("vanish", "1"): (1, "nobody moved the pointer from"),
+            ("stuck", "1"): (1, "the pointer never came, it stayed at"),
+            ("frozen", "1"): (1, "the guest stands still"),
+            ("crash", "1"): (1, "the guest crashed: ** PANIC: out of cheese"),
+            ("slow", None): (1, "the pointer was there only after 3."),
+            ("slow", "10"): (0, "PASS"),
         }
         with ThreadPoolExecutor(len(cases)) as pool:
             got = dict(zip(cases, pool.map(run_smoke, cases)))
-        for fault, words in cases.items():
-            with self.subTest(fault=fault):
-                status, output, pictures = got[fault]
+        for case, (expected, words) in cases.items():
+            with self.subTest(case=case):
+                status, output, pictures = got[case]
                 self.assertIn(words, output)
                 self.assertNotIn("Traceback", output)
-                self.assertEqual(status, 0 if fault == "none" else 1, output)
-                self.assertEqual(len(pictures), 0 if fault == "none" else 2, output)
+                self.assertEqual(status, expected, output)
+                self.assertEqual(len(pictures), 2 if expected else 0, output)
                 self.assertTrue(all(p.startswith(b"\x89PNG\r\n\x1a\n") for p in pictures))
 
 
