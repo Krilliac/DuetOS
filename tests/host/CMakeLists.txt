@@ -6130,6 +6130,7 @@ host_kernel_function(w2j_rename_fswatch subsystems/linux/syscall_fs_mut.cpp "i64
 host_kernel_function_optional(w2j_rename_fswatch subsystems/linux/syscall_fs_mut.cpp "bool Fat32NoReplaceAllow" w2j_fat32_noreplace_allow)
 host_kernel_function_optional(w2j_rename_fswatch subsystems/linux/syscall_fs_mut.cpp "i64 RenameFlagsError" w2j_rename_flags_error)
 host_kernel_function(w2j_rename_fswatch subsystems/linux/syscall_fs_mut.cpp "i64 RenameCanonical" w2j_rename_canonical)
+host_kernel_function(w2j_rename_fswatch subsystems/linux/syscall_fs_mut.cpp "bool RenameCrossesMounts" w2j_rename_crosses_mounts)
 host_kernel_function(w2j_rename_fswatch subsystems/linux/syscall_fs_mut.cpp "i64 DoTruncate" w2j_do_truncate)
 host_kernel_function(w2j_rename_fswatch subsystems/linux/syscall_io.cpp "bool LinuxRegularWriteClamp" w2j_regular_write_clamp)
 
@@ -6428,6 +6429,11 @@ target_compile_definitions(test_timekeeper_hpet_backwards_w2h2 PRIVATE DUETOS_HO
 target_link_libraries(test_timekeeper_hpet_backwards_w2h2 PRIVATE Threads::Threads)
 # w2h2: the gone test runs the real FileCtxDestroy from linux_file_mmap.cpp.
 host_kernel_function(ramvol_page_cache_gone_w2h subsystems/linux/linux_file_mmap.cpp "void FileCtxDestroy" w2h_file_ctx_destroy)
+host_kernel_function(ramvol_page_cache_gone_w2h subsystems/linux/linux_file_mmap.cpp "bool BackingIsPageCached" w2h_backing_is_cached)
+host_kernel_function(ramvol_page_cache_gone_w2h subsystems/linux/linux_file_mmap.cpp "bool BackingIsWritable" w2h_backing_is_writable)
+host_kernel_function(ramvol_page_cache_gone_w2h subsystems/linux/linux_file_mmap.cpp "mm::PageCacheFileIdentity IdentityOf" w2h_identity_of)
+host_kernel_function(ramvol_page_cache_gone_w2h subsystems/linux/linux_file_mmap.cpp "u64 LiveSize" w2h_live_size)
+host_kernel_function(ramvol_page_cache_gone_w2h subsystems/linux/linux_file_mmap.cpp "i64 LinuxMmapFilePageCached" w2h_linux_mmap_file)
 # w2h2: ...and one forward glitch of the counter never freezes MonotonicNs().
 add_host_test(timekeeper_hpet_glitch_w2h2)
 target_compile_definitions(test_timekeeper_hpet_glitch_w2h2 PRIVATE DUETOS_HOST_TEST=1)
@@ -7543,6 +7549,7 @@ target_compile_definitions(test_linux_memfd_create_w3sb3 PRIVATE DUETOS_HOST_TES
 host_kernel_function(linux_memfd_create_w3sb3 subsystems/linux/extra_syscalls.cpp "i64 MemfdCreateFlagsError" lmc_memfd_create_flags_error)
 host_kernel_function(linux_memfd_create_w3sb3 subsystems/linux/extra_syscalls.cpp "i64 MemfdCopyUserName" lmc_memfd_copy_user_name)
 host_kernel_function(linux_memfd_create_w3sb3 subsystems/linux/extra_syscalls.cpp "i32 MemfdAlloc" lmc_memfd_alloc)
+host_kernel_function(linux_memfd_create_w3sb3 subsystems/linux/extra_syscalls.cpp "i64 DoMemfdCreate" lmc_do_memfd_create)
 # w3s-c2: xHCI device lifecycle - XhciPortDetach frees every device DMA page once Disable Slot completes and quarantines them otherwise, a failed Address Device parks the record for the caller's Disable Slot, a HID completion in flight (HidConsumerClaim) holds off the page frees, hub status-change ring paths (S12/S24); class drivers get the exact device token + dma_released before the record resets, btusb detach / token re-check / ACL TX / drain timeout on the real live driver (built without DUETOS_HOST_TEST) (S11). GCC/Clang __atomic builtins, so skipped under cl.exe. usbnet_w3c4 above carries the CDC-ECM / RNDIS side of S11 (its drain-timeout case needs Threads).
 if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
     add_host_test(xhci_lifecycle_w3sc2)
@@ -8139,11 +8146,12 @@ add_test(NAME entropy_deferred_seal_contract COMMAND ${Python3_EXECUTABLE} "${CM
 add_host_test(w3u_bd_ramvol_wiring)
 target_compile_definitions(test_w3u_bd_ramvol_wiring PRIVATE DUETOS_HOST_TEST=1)
 host_kernel_function(w3u_bd_ramvol_wiring subsystems/linux/syscall_file.cpp "void FillStatRaw" w3ubd_wire_fill_stat_raw)
-host_kernel_function(w3u_bd_ramvol_wiring subsystems/linux/syscall_file.cpp "u32 LinuxDirFdPerm" w3ubd_wire_dir_fd_perm)
+host_kernel_function(w3u_bd_ramvol_wiring subsystems/linux/syscall_file.cpp "bool LinuxDirFdStat" w3ubd_wire_dir_fd_stat)
 host_kernel_function(w3u_bd_ramvol_wiring subsystems/linux/syscall_file.cpp "static bool FillStatFromSnapshotUntimed" w3ubd_wire_fill_stat_snap_untimed)
 host_kernel_function(w3u_bd_ramvol_wiring subsystems/linux/syscall_file.cpp "bool LinuxFillStatFromSnapshot" w3ubd_wire_fill_stat_snap)
 host_kernel_function(w3u_bd_ramvol_wiring subsystems/linux/syscall_file.cpp "static i64 StatCanonicalPathUntimed" w3ubd_wire_stat_canon_untimed)
 host_kernel_function(w3u_bd_ramvol_wiring subsystems/linux/syscall_file.cpp "i64 LinuxStatCanonicalPath" w3ubd_wire_stat_canon)
+host_kernel_function(w3u_bd_ramvol_wiring subsystems/linux/syscall_file.cpp "constexpr u32 LinuxOpenStatusFlags" w3ubd_wire_status_flags)
 host_kernel_function(w3u_bd_ramvol_wiring subsystems/linux/syscall_file.cpp "i64 OpenCanonicalPath" w3ubd_wire_open_canon)
 host_kernel_function(w3u_bd_ramvol_wiring fs/file_route.cpp "u64 CreateForProcess" w3ubd_wire_create_for_process)
 # w3u-bh held patches: clone B36/B37 (CLONE_VM without CLONE_VFORK -> -EINVAL; no parent-side CLONE_CHILD_SETTID write).
@@ -10463,10 +10471,11 @@ host_kernel_function(ramvol_vfs_quota_lg subsystems/linux/syscall_io.cpp "i64 Wr
 host_kernel_function(ramvol_vfs_quota_lg subsystems/linux/syscall_io.cpp "i64 DoLseek" rvq_do_lseek)
 host_kernel_function(ramvol_vfs_quota_lg subsystems/linux/syscall_io.cpp "i64 DoFallocate" rvq_do_fallocate)
 host_kernel_function(ramvol_vfs_quota_lg subsystems/linux/syscall_file.cpp "void FillStatRaw" rvq_fill_stat_raw)
-host_kernel_function(ramvol_vfs_quota_lg subsystems/linux/syscall_file.cpp "u32 LinuxDirFdPerm" rvq_dir_fd_perm)
+host_kernel_function(ramvol_vfs_quota_lg subsystems/linux/syscall_file.cpp "bool LinuxDirFdStat" rvq_dir_fd_stat)
 host_kernel_function(ramvol_vfs_quota_lg subsystems/linux/syscall_file.cpp "static bool FillStatFromSnapshotUntimed" rvq_fill_stat_snap_untimed)
 host_kernel_function(ramvol_vfs_quota_lg subsystems/linux/syscall_file.cpp "bool LinuxFillStatFromSnapshot" rvq_fill_stat_snap)
 host_kernel_function(ramvol_vfs_quota_lg subsystems/linux/syscall_file.cpp "i64 LinuxReadRegularVfsBytes" rvq_read_backing)
+host_kernel_function(ramvol_vfs_quota_lg subsystems/linux/syscall_file.cpp "constexpr u32 LinuxOpenStatusFlags" rvq_status_flags)
 host_kernel_function(ramvol_vfs_quota_lg subsystems/linux/syscall_file.cpp "i64 OpenCanonicalPath" rvq_open_canon)
 host_kernel_function(ramvol_vfs_quota_lg subsystems/linux/syscall_fs_mut.cpp "i64 DoTruncate" rvq_do_truncate)
 host_kernel_function(ramvol_vfs_quota_lg subsystems/linux/syscall_fs_mut.cpp "i64 DoFtruncate" rvq_do_ftruncate)
@@ -10676,6 +10685,7 @@ target_sources(
 host_kernel_function(linux_file_locks_handlers subsystems/linux/syscall_fd.cpp "i64 FcntlHandleSeals" lfl_fcntl_seals)
 host_kernel_function(linux_file_locks_handlers subsystems/linux/syscall_fd.cpp "i64 DoFcntl" lfl_do_fcntl)
 host_kernel_function(linux_file_locks_handlers subsystems/linux/syscall_misc.cpp "i64 DoFlock" lfl_do_flock)
+host_kernel_function(linux_file_locks_handlers subsystems/linux/syscall_file.cpp "i64 OpenDirSnapshotFd" lfl_open_dir_fd)
 
 # L10b (vfork + membarrier): pure rules + verbatim DoMembarrier and vfork
 # completion-table primitives with TSan stress.
@@ -12861,3 +12871,65 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes_gcm.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes_keywrap.cpp"
 )
+
+# d-linux-files: FIONBIO, FIOCLEX and FIONREAD work on every open file.
+add_host_test(linux_ioctl_generic)
+target_compile_definitions(test_linux_ioctl_generic PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(linux_ioctl_generic subsystems/linux/syscall_io.cpp "i64 DoIoctl" lioc_do_ioctl)
+host_kernel_function_optional(linux_ioctl_generic subsystems/linux/syscall_io.cpp "i64 IoctlSetNonblock" lioc_fionbio)
+host_kernel_function_optional(linux_ioctl_generic subsystems/linux/syscall_io.cpp "i64 IoctlBytesReady" lioc_fionread)
+
+# d-linux-files: copy_file_range works on the files its descriptors name.
+add_host_test(linux_copy_file_range)
+target_compile_definitions(test_linux_copy_file_range PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(linux_copy_file_range subsystems/linux/extra_syscalls.cpp "i64 DoCopyFileRange" lcfr_do_copy_file_range)
+
+# d-linux-files: an open descriptor keeps an unlinked /tmp file alive.
+add_host_test(linux_open_unlinked_tmp)
+target_compile_definitions(test_linux_open_unlinked_tmp PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(linux_open_unlinked_tmp proc/process.cpp "u16 OfdAllocLocked" lout_ofd_alloc)
+host_kernel_function(linux_open_unlinked_tmp proc/process.cpp "void LinuxFdClearSnapshot" lout_clear_snapshot)
+host_kernel_function(linux_open_unlinked_tmp proc/process.cpp "void LinuxFdConsumePrepared" lout_consume_prepared)
+host_kernel_function(linux_open_unlinked_tmp proc/process.cpp "void LinuxFdUnreserveLocked" lout_unreserve)
+host_kernel_function(linux_open_unlinked_tmp proc/process.cpp "void LinuxFdReleaseOfd" lout_release_ofd)
+host_kernel_function(linux_open_unlinked_tmp proc/process.cpp "bool LinuxFdPrepare" lout_prepare)
+host_kernel_function(linux_open_unlinked_tmp proc/process.cpp "void LinuxFdPreparedRelease" lout_prepared_release)
+
+# d-linux-files: open(O_CREAT) on FAT32 creates the file, with its errno, at once.
+add_host_test(linux_fat32_create_open)
+target_compile_definitions(test_linux_fat32_create_open PRIVATE DUETOS_HOST_TEST=1 DUETOS_KDBG_OFF=1)
+target_sources(
+    test_linux_fat32_create_open
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_dir.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_lookup.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_read.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_write.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_create.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_format.cpp"
+)
+host_kernel_function(linux_fat32_create_open subsystems/linux/syscall_file.cpp "void FillStatRaw" lfco_fill_stat_raw)
+host_kernel_function(linux_fat32_create_open subsystems/linux/syscall_file.cpp "void FillStatFromEntry" lfco_fill_stat_entry)
+host_kernel_function(linux_fat32_create_open subsystems/linux/syscall_file.cpp "i64 StatFat32Path" lfco_stat_path)
+host_kernel_function(linux_fat32_create_open subsystems/linux/syscall_file.cpp "static bool FillStatFromSnapshotUntimed" lfco_fstat)
+host_kernel_function(linux_fat32_create_open subsystems/linux/syscall_file.cpp "constexpr u32 LinuxOpenStatusFlags" lfco_status_flags)
+host_kernel_function(linux_fat32_create_open subsystems/linux/syscall_file.cpp "i64 OpenOnFat32VolumeOnce" lfco_open_once)
+host_kernel_function(linux_fat32_create_open subsystems/linux/syscall_file.cpp "i64 OpenOnFat32Volume" lfco_open)
+host_kernel_function(linux_fat32_create_open proc/process.cpp "u32 LinuxFdEffectiveMaxLocal" lfco_effective_max)
+host_kernel_function(linux_fat32_create_open proc/process.cpp "u16 OfdAllocLocked" lfco_ofd_alloc)
+host_kernel_function(linux_fat32_create_open proc/process.cpp "bool LinuxFdNextGeneration" lfco_next_generation)
+host_kernel_function(linux_fat32_create_open proc/process.cpp "void LinuxFdClearSnapshot" lfco_clear_snapshot)
+host_kernel_function(linux_fat32_create_open proc/process.cpp "i32 LinuxFdFindLowestLocked" lfco_find_lowest)
+host_kernel_function(linux_fat32_create_open proc/process.cpp "void LinuxFdReleaseOfd" lfco_release_ofd)
+host_kernel_function(linux_fat32_create_open proc/process.cpp "bool LinuxFdReceiptValid" lfco_receipt_valid)
+host_kernel_function(linux_fat32_create_open proc/process.cpp "void LinuxFdConsumePrepared" lfco_consume_prepared)
+host_kernel_function(linux_fat32_create_open proc/process.cpp "bool LinuxFdPublishLocked" lfco_publish)
+host_kernel_function(linux_fat32_create_open proc/process.cpp "bool LinuxFdPrepare" lfco_prepare)
+host_kernel_function(linux_fat32_create_open proc/process.cpp "void LinuxFdPreparedRelease" lfco_prepared_release)
+host_kernel_function(linux_fat32_create_open proc/process.cpp "i32 LinuxFdBindLowest" lfco_bind_lowest)
+host_kernel_function(linux_fat32_create_open proc/process.cpp "bool LinuxFdSlotFreeLocked" lfco_slot_free)
+host_kernel_function(linux_fat32_create_open proc/process.cpp "bool LinuxFdSlotUnpromisedLocked" lfco_slot_unpromised)
+host_kernel_function(linux_fat32_create_open proc/process.cpp "void LinuxFdUnreserveLocked" lfco_unreserve)
+host_kernel_function(linux_fat32_create_open proc/process.cpp "LinuxFdReserveStatus LinuxFdReserve" lfco_reserve)
+host_kernel_function(linux_fat32_create_open proc/process.cpp "bool LinuxFdReservedSetFile" lfco_reserved_set_file)

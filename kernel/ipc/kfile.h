@@ -167,15 +167,12 @@ struct KFile
 
     /// Bitwise-OR of `KFileFlags`. Tracks the open mode so a
     /// later `read` / `write` syscall can refuse a wrong-mode
-    /// access. Linux-specific per-fd flags
-    /// (kLinuxFdFlagPendingCreate / kLinuxFdFlagCanary) live on
-    /// the `LinuxFd` struct in process.h — they describe FAT32
-    /// backing state, not the unified open-file abstraction.
+    /// access. Linux-specific per-fd flags (kLinuxFdFlagCanary)
+    /// live on the `LinuxFd` struct in process.h, not here.
     u32 flags;
 
     /// For `kFileKindFat32File`: FAT32 first cluster of the
-    /// underlying file. Cached at open time; updated when the
-    /// pending-create path turns into a real cluster chain.
+    /// underlying file, cached at open time (0 while it is empty).
     u32 fat32_first_cluster;
 
     /// For `kFileKindFat32File`: cached file size at open. Hot-

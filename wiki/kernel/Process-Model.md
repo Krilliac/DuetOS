@@ -59,6 +59,7 @@ a per-process leak, it is gone for the rest of the boot.
 |-------|------|--------------|
 | `win32_section_views[8]` | one section-pool ref per mapped view | `SectionUnmap` + `SectionRelease` — **before** `AddressSpaceRelease`, which cannot see views (they are borrowed pages with no AS region entry) |
 | `linux_fds[16]` | one ref on a shared open-file description (64 global OFD slots) | `LinuxFdClose` — **before** `HandleTableDrain`, so KFile teardown stays on its normal path |
+| `linux_fd_reserved` | none: a count of free slots promised to opens in progress (`LinuxFdReserve`) | `LinuxFdBindLowest` or `LinuxFdPreparedRelease` in the opening task |
 | `kobj_handles` | KMutex / KEvent / KSemaphore / IOCP / KFile | `HandleTableDrain` |
 | kernel sockets | pool slot + bound port | `SocketReleaseByOwner` |
 | `win32_handles[16]` | pipe-pool ref (Pipe slots only; FS slots own nothing) | `fs::routing::CloseForProcess` |

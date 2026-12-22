@@ -128,6 +128,10 @@ void PipeReleaseWrite(u32 idx);
 bool PipeReadReady(u32 idx);
 bool PipeWriteReady(u32 idx);
 
+/// Bytes queued in the ring now (FIONREAD); 0 for a slot that is not live.
+/// An advisory snapshot like the probes above.
+u64 PipeBytesReady(u32 idx);
+
 /// Pipe-to-pipe byte movement inside kernel ring buffers (no user copy).
 ///   PipeSpliceFromPipe: single-iteration consume (moves <= min(len, src_avail, dst_free)).
 ///   PipeTeeFromPipe:    single-iteration peek (copies without advancing src tail/count).

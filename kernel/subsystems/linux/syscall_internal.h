@@ -42,6 +42,7 @@ inline constexpr i64 kENFILE = -23;
 inline constexpr i64 kEMFILE = -24;
 inline constexpr i64 kEAGAIN = -11;
 inline constexpr i64 kEEXIST = -17;
+inline constexpr i64 kEXDEV = -18;
 inline constexpr i64 kEFBIG = -27;
 inline constexpr i64 kENOSPC = -28;
 inline constexpr i64 kENOTEMPTY = -39;
@@ -61,6 +62,10 @@ inline constexpr i64 kEIDRM = -43;
 inline constexpr i64 kENOTSOCK = -88;
 inline constexpr i64 kECONNREFUSED = -111;
 inline constexpr i64 kEINPROGRESS = -115;
+
+// The most one read / write style call moves: Linux MAX_RW_COUNT, INT_MAX
+// rounded down to a page.
+inline constexpr u64 kLinuxMaxRwCount = 0x7FFFF000;
 
 // File-mode creation mask (umask(2)). Every Linux process starts with 022;
 // umask(2) exchanges the per-process value (Process::linux_umask_raw), fork

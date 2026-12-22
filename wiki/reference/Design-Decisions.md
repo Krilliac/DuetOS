@@ -19790,3 +19790,80 @@ certificate error. The limit is certificate policy, so it sits in
 There is no exception for a user-installed anchor: a private CA with an old
 short key has to reissue. A per-anchor exception would be one more setting to
 get wrong, for keys that can be factored.
+
+## 2026-12-21 - open(O_CREAT) on FAT32 creates the file at once
+
+`OpenOnFat32VolumeOnce` calls `Fat32CreateEmptyAtPath` (check, create and
+read-back in one volume-lock hold) and binds a descriptor that has its slot
+identity from the start. The create-on-first-write flag is gone from the
+descriptor, the open file description, `write`, `fallocate`, `copy_file_range`
+and the lock table.
+
+Rejected:
+- Creating the entry on `close` or `fstat` of a descriptor nobody wrote to: two
+  `O_EXCL` openers would still both succeed, and a missing parent or a full
+  volume would still be reported by a later call.
+- Charging a quota inode at this create only: `unlink` releases none on any
+  backend, so a user at the limit could never create a file again. It goes with
+  the unwired `QuotaPreCreate` / `QuotaOnUnlink` hooks (VFS page).
+
+## 2026-12-22 - open(2) reserves its descriptor before it creates or truncates
+
+`LinuxFdReserve` counts a promised slot in the process (`linux_fd_reserved`)
+and takes a description; every other taker of a slot leaves that many free. So
+`EMFILE` and `ENFILE` come before the create or the truncate.
+
+Rejected:
+- Deleting the new file when the bind fails: another program may have opened it
+  by then, and `IN_CREATE` is out. A truncate cannot be undone at all.
+- Only looking for a free slot first: a sibling thread, or for the pool any
+  program, can take the last one while the disk is written.
+- A placeholder in the slot itself, as Linux has: every reader of `linux_fds`
+  would have to know a state that is neither free nor open.
+
+## 2026-12-21 - An open file description owns a reference on its RamVol node
+
+`LinuxFdPrepare` takes it (`RamVolNodeAcquireById`) and the description release
+funnel drops it after the pool lock, so `dup`, `fork`, `SCM_RIGHTS` and an
+in-flight call all count once, and an unlinked `/tmp` file lives until its last
+close.
+
+Rejected:
+- One reference per descriptor slot: every dup, fork and close path would need
+  its own acquire and release.
+- An identity probe like FAT32's (ask the pool on unlink): the RamVol lock would
+  then be held around the pool lock, and the free would still need a second
+  hook at the last close.
+
+## 2026-12-21 - copy_file_range copies inside one FAT32 volume, else EXDEV
+
+Rejected:
+- A generic kernel copy between backends now: `EXDEV` is the answer on which
+  coreutils, Python and Go fall back to read + write, so nothing fails, and
+  the generic path belongs with `sendfile`.
+- `EINVAL` or `EIO` for those pairs: callers treat them as real errors.
+- Comparing the identities two descriptors hold to find overlapping ranges: a
+  file opened on either side of a rename has two. `Fat32SameFileAtSlots` asks
+  where both are now, in one volume-lock hold.
+
+## 2026-12-21 - Linux inode numbers come from the backend's own identity
+
+`linux_file_id.h` builds (st_dev, st_ino) for path stat, `fstat` and
+`StatIsFat32Node`. A FAT32 file is its directory slot together with the slot's
+generation, a directory its first cluster. `fstat` follows a rename to the
+slot the file has now (`Fat32CurrentEntryAtSlot`); an unlinked file keeps its
+last one. So a rename changes a file's number, for path and descriptor alike.
+
+Rejected:
+- The slot alone: a freed slot goes to the next new file, so after a log
+  rotation the new log had the number of the old, still open one, and
+  `tail -F` and Python's `WatchedFileHandler` kept using the old file.
+- The slot the descriptor was opened with: `fstat` and `stat` of a renamed file
+  would disagree.
+- These live numbers as file-lock keys: a rename would change the key of a held
+  lock, and `LOCK_UN` or `close` would miss it. Locks use what the descriptor
+  had at open (`LockKeyOf`).
+- The first cluster for FAT32 files: 0 for every empty file, and it changes on
+  the first write, so `tail -F` and editors would see a new file.
+- A hash of the path for every backend: a rename would change `/tmp` numbers,
+  and a descriptor would stop matching its own file after one.

@@ -60,8 +60,4 @@ i64 LinuxFcntlLock(core::Process* p, u64 fd, const core::LinuxFdAcquired& acquir
 /// -- revisit by routing those paths through this hook.
 void LinuxFileLocksOnClose(core::Process* p, const core::LinuxFdAcquired& acquired);
 
-/// Migrate any flock / POSIX locks taken on a deferred FAT32 PendingCreate fd
-/// (keyed by path hash) to the newly materialized (slot_pos, slot_gen) key.
-void LinuxFileLocksRekeyFat32(u32 vol_idx, const char* path, u64 vfs_object, u64 vfs_generation);
-
 } // namespace duetos::subsystems::linux::internal

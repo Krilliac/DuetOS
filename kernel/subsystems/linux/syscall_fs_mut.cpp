@@ -17,6 +17,7 @@
 
 #include "subsystems/linux/cgroup_linux.h"
 #include "subsystems/linux/fs_modify_notify.h"
+#include "subsystems/linux/linux_file_id.h"
 #include "subsystems/linux/linux_file_mmap.h"
 #include "subsystems/linux/linux_stat_times.h"
 #include "subsystems/linux/syscall_internal.h"
@@ -517,6 +518,19 @@ i64 RenameFlagsError(u64 flags)
     return 0;
 }
 
+// True when both paths are inside mounted file systems and these differ. A
+// path under no mount maps to the built-in root (Ramfs); it keeps the FAT32
+// volume 0 rule of ResolveFat32ForMutation.
+bool RenameCrossesMounts(const core::Process* p, const char* old_canon, const char* new_canon)
+{
+    fs::VfsBackendTarget old_target{};
+    fs::VfsBackendTarget new_target{};
+    return fs::VfsMapPathForProcess(p, old_canon, 256, &old_target) &&
+           fs::VfsMapPathForProcess(p, new_canon, 256, &new_target) && old_target.backend != fs::VfsBackend::Ramfs &&
+           new_target.backend != fs::VfsBackend::Ramfs &&
+           (old_target.backend != new_target.backend || old_target.handle != new_target.handle);
+}
+
 i64 RenameCanonical(core::Process* p, const char* old_canon, const char* new_canon, u64 flags)
 {
     if (const i64 frc = RenameFlagsError(flags); frc != 0)
@@ -533,7 +547,7 @@ i64 RenameCanonical(core::Process* p, const char* old_canon, const char* new_can
     if (old_rv || new_rv)
     {
         if (!old_rv || !new_rv)
-            return kEINVAL; // cross-device rename
+            return kEXDEV;
         if (old_denied || new_denied)
             return kEACCES;
         if (::duetos::security::CanaryCheck(old_rv_abs, "rename-src"))
@@ -597,7 +611,7 @@ i64 RenameCanonical(core::Process* p, const char* old_canon, const char* new_can
     if (old_duet || new_duet)
     {
         if (!old_duet || !new_duet || old_duet_h != new_duet_h || old_duet_gen != new_duet_gen)
-            return kEINVAL;
+            return kEXDEV;
         if (::duetos::security::CanaryCheck(old_duet_sub, "rename-src"))
             return kEACCES;
         if (::duetos::security::CanaryCheck(new_duet_sub, "rename-dst"))
@@ -646,10 +660,14 @@ i64 RenameCanonical(core::Process* p, const char* old_canon, const char* new_can
     char new_leaf[256];
     const fs::fat32::Volume* old_v = ResolveFat32ForMutation(p, old_canon, old_leaf);
     const fs::fat32::Volume* new_v = ResolveFat32ForMutation(p, new_canon, new_leaf);
+    if (old_v != nullptr && new_v != nullptr && old_v != new_v)
+        return kEXDEV;
+    // A mount of another kind (exFAT, NTFS, ext4) on one side. Its path would
+    // otherwise resolve to nothing, or to a same-named file on volume 0.
+    if (RenameCrossesMounts(p, old_canon, new_canon))
+        return kEXDEV;
     if (old_v == nullptr || new_v == nullptr)
         return kENOENT;
-    if (old_v != new_v)
-        return kEINVAL;
     if (fs::fat32::Fat32VolumeIsReadOnly(old_v))
         return kEROFS;
     if (::duetos::security::CanaryCheck(old_leaf, "rename-src"))
@@ -834,26 +852,28 @@ u64 StatU64At(const u8* st, u32 off)
 }
 
 // True when the stat answer `st` is FAT32 volume `vol_idx`'s node at `leaf`
-// (volume-relative, no leading '/'): the identity syscall_file.cpp
-// StatFat32Path writes for it. A volume root reports st_dev vol_idx + 1 and
-// st_ino root_cluster; any other entry st_dev 1 and st_ino its first cluster
-// (FillStatFromEntry). LinuxStatCanonicalPath answers the virtual /dev,
-// /proc, /dev/pts and cgroup paths before any mount lookup, with st_dev 0,
-// 2, 5 / 9 or 10, or the fstat of the fd behind a /proc/self/fd/N-style
-// link; this check is what keeps those paths off the FAT32 quiet rule.
+// (volume-relative, no leading '/'), by the identity stat reports for it
+// (linux_file_id.h). LinuxStatCanonicalPath answers the virtual /dev, /proc,
+// /dev/pts and cgroup paths before any mount lookup, with st_dev 0, 2, 5 / 9
+// or 10, or the fstat of the fd behind a /proc/self/fd/N-style link; this
+// check is what keeps those paths off the FAT32 quiet rule.
 bool StatIsFat32Node(const fs::fat32::Volume* v, u32 vol_idx, const char* leaf, const u8* st)
 {
-    constexpr u64 kStatDevFat32Entry = 1;
     if (v == nullptr || leaf == nullptr)
         return false;
-    const u64 dev = StatU64At(st, 0);
-    const u64 ino = StatU64At(st, 8);
+    LinuxFileId id{};
     if (leaf[0] == '\0' || (leaf[0] == '/' && leaf[1] == '\0'))
-        return dev == static_cast<u64>(vol_idx) + 1 && ino == v->root_cluster;
-    if (dev != kStatDevFat32Entry)
-        return false;
-    fs::fat32::DirEntry entry{};
-    return fs::fat32::Fat32LookupPath(v, leaf, &entry) && ino == entry.first_cluster;
+    {
+        id = LinuxFat32RootId(vol_idx, v->root_cluster);
+    }
+    else
+    {
+        fs::fat32::DirEntry entry{};
+        if (!fs::fat32::Fat32LookupPath(v, leaf, &entry))
+            return false;
+        id = LinuxFat32FileId(vol_idx, entry);
+    }
+    return StatU64At(st, 0) == id.dev && StatU64At(st, 8) == id.ino;
 }
 
 // FAT32 and exFAT have no field for a POSIX owner or permission bits, so

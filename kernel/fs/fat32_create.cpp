@@ -22,6 +22,7 @@
 #include "drivers/storage/block.h"
 #include "fs/fat32_geometry.h"
 #include "fs/fat32_internal.h"
+#include "fs/fat32_write_bounds.h"
 #include "fs/fat32_write_internal.h"
 #include "mm/kheap.h"
 #include "util/compiler.h"
@@ -759,6 +760,30 @@ bool PlantDirEntry(const Volume& v, u32 dir_cluster, const char* name, u32 first
     return VolumeBlockWrite(v, slot_lba, 1, scratch) == 0;
 }
 
+// True when the FAT has no free entry; false when it has one or cannot be
+// read. Reads the whole FAT of a full volume: failure paths only. Caller
+// holds the volume guard; uses the volume scratch.
+bool AllClustersInUse(const Volume& v)
+{
+    if (!ValidateGeometry(v))
+        return false;
+    const u32 cap = internal::CheckedAllocClusterCap(v.bytes_per_sector, v.fat_size_sectors, v.total_sectors,
+                                                     v.data_start_sector, v.sectors_per_cluster);
+    const u32 per_sector = v.bytes_per_sector / 4;
+    u8* const scratch = VolumeScratch(&v);
+    for (u32 cluster = 2; cluster < cap; ++cluster)
+    {
+        const u32 slot = cluster % per_sector;
+        if ((slot == 0 || cluster == 2) &&
+            VolumeBlockRead(v, u64(v.reserved_sectors) + cluster / per_sector, 1, scratch) != 0)
+            return false;
+        // The root's own entry can be clear on tiny images (AllocateFreeCluster).
+        if ((LeU32(scratch + slot * 4) & 0x0FFFFFFFu) == 0 && cluster != v.root_cluster)
+            return false;
+    }
+    return cap > 2;
+}
+
 // True if a directory's cluster chain contains ANY entry beyond
 // the "." / ".." synthetic pair. Used by rmdir to enforce the
 // "must be empty" precondition. False when the walk fails (a sector or
@@ -823,6 +848,37 @@ i64 Fat32CreateAtPath(const Volume* v, const char* path, const void* buf, u64 le
     if (rc >= 0)
         internal::Fat32InvalidatePathCache(v);
     return rc;
+}
+
+Fat32CreateStatus Fat32CreateEmptyAtPath(const Volume* v, const char* path, DirEntry* out)
+{
+    if (v == nullptr || path == nullptr || out == nullptr)
+        return Fat32CreateStatus::Io;
+    Fat32VolumeGuard guard(v);
+    if (!VolumeIsLiveLocked(v))
+        return Fat32CreateStatus::Io;
+    if (v->read_only)
+        return Fat32CreateStatus::ReadOnly;
+    if (Fat32ReservedPathRefused(*v, path))
+        return Fat32CreateStatus::Refused;
+    internal::Fat32InvalidatePathCache(v);
+    u32 parent_cluster = 0;
+    char basename[128];
+    if (!ResolveParentDir(*v, path, &parent_cluster, basename, sizeof(basename)))
+        return Fat32CreateStatus::NoParent;
+    if (!IsValidFatName(basename))
+        return Fat32CreateStatus::BadName;
+    const DirFind before = FindInDirByName(*v, parent_cluster, basename, out);
+    if (before != DirFind::Absent)
+        return before == DirFind::Found ? Fat32CreateStatus::Exists : Fat32CreateStatus::Io;
+    const bool created = CreateInDir(v, parent_cluster, basename, nullptr, 0) >= 0;
+    internal::Fat32InvalidatePathCache(v);
+    if (created)
+        return FindInDirByName(*v, parent_cluster, basename, out) == DirFind::Found ? Fat32CreateStatus::Created
+                                                                                    : Fat32CreateStatus::Io;
+    // An empty file needs a cluster only to grow its directory: with none
+    // free that is why it failed.
+    return AllClustersInUse(*v) ? Fat32CreateStatus::NoSpace : Fat32CreateStatus::Io;
 }
 
 bool Fat32DeleteInRoot(const Volume* v, const char* name)
