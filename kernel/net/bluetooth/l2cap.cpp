@@ -1426,6 +1426,12 @@ L2capChannel* L2capMux::FindChannelMut(u16 acl_handle, u16 local_cid)
     return nullptr;
 }
 
+L2capChannel* L2capMux::FindSignaledChannel(u16 acl_handle, u16 local_cid, bool le_signaling)
+{
+    L2capChannel* ch = FindChannelMut(acl_handle, local_cid);
+    return (ch != nullptr && ch->is_le_credit == le_signaling) ? ch : nullptr;
+}
+
 L2capChannel* L2capMux::FindChannelBySigId(u16 acl_handle, u8 sig_id)
 {
     for (u32 i = 0; i < kL2capMaxDynamicChannels; ++i)
@@ -1869,7 +1875,7 @@ bool L2capMux::HandleAclSignaling(u16 acl_handle, const u8* payload, u16 len)
             L2capConnectionRsp rsp{};
             if (!L2capDecodeConnectionRsp(sh.data, sh.length, &rsp))
                 return false;
-            L2capChannel* ch = FindChannelMut(acl_handle, rsp.source_cid);
+            L2capChannel* ch = FindSignaledChannel(acl_handle, rsp.source_cid, /*le_signaling=*/false);
             if (ch == nullptr || ch->state != L2capChannelState::WaitConnectRsp)
                 break;
             if (rsp.result == kL2capConnResultPending)
@@ -1895,9 +1901,8 @@ bool L2capMux::HandleAclSignaling(u16 acl_handle, const u8* payload, u16 len)
             L2capConfigurationReq req{};
             if (!L2capDecodeConfigurationReq(sh.data, sh.length, &req))
                 return false;
-            L2capChannel* ch = FindChannelMut(acl_handle, req.dest_cid);
-            if (ch == nullptr || ch->is_le_credit ||
-                (ch->state != L2capChannelState::Config && ch->state != L2capChannelState::Open))
+            L2capChannel* ch = FindSignaledChannel(acl_handle, req.dest_cid, /*le_signaling=*/false);
+            if (ch == nullptr || (ch->state != L2capChannelState::Config && ch->state != L2capChannelState::Open))
             {
                 const u16 rcid = (ch != nullptr) ? ch->remote_cid : 0u;
                 const L2capCommandRejectRsp rej{kL2capRejectInvalidCid, 4u, 0u, req.dest_cid, rcid};
@@ -1938,7 +1943,7 @@ bool L2capMux::HandleAclSignaling(u16 acl_handle, const u8* payload, u16 len)
             L2capConfigurationRsp rsp{};
             if (!L2capDecodeConfigurationRsp(sh.data, sh.length, &rsp))
                 return false;
-            L2capChannel* ch = FindChannelMut(acl_handle, rsp.source_cid);
+            L2capChannel* ch = FindSignaledChannel(acl_handle, rsp.source_cid, /*le_signaling=*/false);
             if (ch == nullptr || ch->state != L2capChannelState::Config)
                 break;
             if (rsp.result == kL2capConfigResultSuccess)
@@ -1956,7 +1961,7 @@ bool L2capMux::HandleAclSignaling(u16 acl_handle, const u8* payload, u16 len)
             L2capDisconnectionReq req{};
             if (!L2capDecodeDisconnectionReq(sh.data, sh.length, &req))
                 return false;
-            L2capChannel* ch = FindChannelMut(acl_handle, req.dest_cid);
+            L2capChannel* ch = FindSignaledChannel(acl_handle, req.dest_cid, /*le_signaling=*/false);
             if (ch != nullptr && ch->remote_cid == req.source_cid)
             {
                 const L2capDisconnectionRsp rsp{ch->local_cid, ch->remote_cid};
@@ -1977,7 +1982,7 @@ bool L2capMux::HandleAclSignaling(u16 acl_handle, const u8* payload, u16 len)
             L2capDisconnectionRsp rsp{};
             if (!L2capDecodeDisconnectionRsp(sh.data, sh.length, &rsp))
                 return false;
-            L2capChannel* ch = FindChannelMut(acl_handle, rsp.source_cid);
+            L2capChannel* ch = FindSignaledChannel(acl_handle, rsp.source_cid, /*le_signaling=*/false);
             if (ch != nullptr)
                 *ch = {};
             break;
@@ -2180,7 +2185,7 @@ bool L2capMux::HandleLeSignaling(u16 acl_handle, const u8* payload, u16 len)
         L2capDisconnectionReq req{};
         if (!L2capDecodeDisconnectionReq(sh.data, sh.length, &req))
             return false;
-        L2capChannel* ch = FindChannelMut(acl_handle, req.dest_cid);
+        L2capChannel* ch = FindSignaledChannel(acl_handle, req.dest_cid, /*le_signaling=*/true);
         if (ch != nullptr && ch->remote_cid == req.source_cid)
         {
             const L2capDisconnectionRsp rsp{ch->local_cid, ch->remote_cid};
@@ -2202,7 +2207,7 @@ bool L2capMux::HandleLeSignaling(u16 acl_handle, const u8* payload, u16 len)
         L2capDisconnectionRsp rsp{};
         if (!L2capDecodeDisconnectionRsp(sh.data, sh.length, &rsp))
             return false;
-        L2capChannel* ch = FindChannelMut(acl_handle, rsp.source_cid);
+        L2capChannel* ch = FindSignaledChannel(acl_handle, rsp.source_cid, /*le_signaling=*/true);
         if (ch != nullptr)
         {
             ReleaseLeReasmSlot(*ch);

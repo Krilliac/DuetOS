@@ -246,6 +246,12 @@ Both `btusb` and `BtUartHciLink` share
 (`BtAclReassembler`) to reassemble fragmented HCI ACL PB START+CONT packets into
 complete L2CAP B-frames before calling the host ACL sink.
 
+An L2CAP channel is managed only on the signalling channel of its own kind:
+LE credit-based channels on CID 0x0005, all others on CID 0x0001
+(`L2capMux::FindSignaledChannel`). A command on the other one sees no such
+channel, so every close goes through the path that frees the channel's
+reassembly slot. Host test: `test_bt_l2cap_hid_a2dp_wave24`.
+
 - **USB (`btusb`):** `bt probe` brings up an attached USB Bluetooth controller
   and attaches `kBtusbHciTransport`.
 - **UART H:4 (`btuart_link` + `bt_uart16550`):** `BtUartHciLink`
