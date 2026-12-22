@@ -6683,6 +6683,7 @@ static Result<JsValue> MathHypot(Interp& I, const JsValue* args, u32 argc)
     bool exact = true;
     Sf32 largest = Sf32Zero();
     bool nan = false;
+    bool inf = false;
     Sf32* mags = I.arena.NewArray<Sf32>(argc); // each argument is converted once
     if (argc != 0 && !mags)
         return Err{ErrorCode::OutOfMemory};
@@ -6695,12 +6696,13 @@ static Result<JsValue> MathHypot(Interp& I, const JsValue* args, u32 argc)
             sum += static_cast<u64>(n * n);
         const Sf32 mag = Sf32Abs(NumberToSf32(v));
         mags[i] = mag;
-        if (Sf32IsInf(mag))
-            return JsValue::Float(mag); // even beside a NaN
+        inf = inf || Sf32IsInf(mag);
         nan = nan || Sf32IsNaN(mag);
         if (Sf32LessThan(largest, mag))
             largest = mag;
     }
+    if (inf)
+        return JsValue::Float(largest); // even beside a NaN
     if (nan)
         return JsValue::Float(Sf32QNaN());
     if (exact)
