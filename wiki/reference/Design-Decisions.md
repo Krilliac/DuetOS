@@ -19851,3 +19851,13 @@ Rejected:
 Rejected:
 - Sizing in the print loop and never printing a function that was not sized at boot. That stops the late sizing but leaves the MSI-X check without data on a release boot.
 - Sizing on demand in `PciValidateMsixBar`. The other devices already have drivers by then.
+
+### The image guard's prompt is a composed frame that holds the screen (2026-12-22, n-audit-screen)
+
+- **Decision:** the prompt's state is painted by whoever has the compositor lock (`GuardPromptComposeGate`, the first question in `DesktopCompose`). While it is open `FramebufferHoldScreen` makes every framebuffer primitive a no-op for everyone else. `PromptUser` accepts an answer only while `GuardPromptScreenShown()` is true and denies if the prompt never got on the screen.
+- **Why:** the prompt painted without the lock, so a compose that was already running covered it, two CPUs tore the damage rectangle (an out-of-bounds write in `FramebufferEndCompose`), and nothing repainted the desktop afterwards.
+
+Rejected:
+- `CompositorLock` in `PromptUser`: a gate can run on the boot task, which must not block on a scheduler mutex, and on a task that already holds the lock (a Start menu launch).
+- Holding the compositor lock for the whole prompt: every task that touches a window would stop for up to 10 s.
+- Only skipping `DesktopCompose` while the prompt is up (the old flag): it does not stop a running compose or a direct painter such as the pointer, the caret or a scanout present.

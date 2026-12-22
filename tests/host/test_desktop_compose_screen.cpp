@@ -97,7 +97,10 @@ Picture CleanPrompt(u32 w, u32 h, Mode mode)
     return g_up;
 }
 
-u32 g_presented = 0;
+// What an adapter with a present hook (virtio-gpu, VMware SVGA II) shows: only
+// the rectangles it was told about.
+Picture g_host{};
+Picture g_host_up{};
 
 void TextModeLeavesNothing()
 {
@@ -126,17 +129,26 @@ void PromptLeavesNothing(u32 w, u32 h, Mode mode, int fail_allocs)
     ResetInput();
     Surface s(w, h, 0, mode);
     g_fail_allocs = fail_allocs;
-    FramebufferSetPresentHook([](const DamageRect& d) { g_presented += d.valid ? d.w * d.h : 0; });
+    g_surface = &s;
+    g_host = Picture{w, h, std::vector<u32>(static_cast<size_t>(w) * h)};
+    FramebufferSetPresentHook(
+        [](const DamageRect& d)
+        {
+            for (u32 y = d.y; d.valid && y < d.y + d.h; ++y)
+                for (u32 x = d.x; x < d.x + d.w; ++x)
+                    g_host.px[static_cast<size_t>(y) * g_host.w + x] = g_surface->At(x, y);
+        });
     Composes(2);
     const Picture want = Shot(s);
-    g_presented = 0;
-    g_surface = &s;
     g_shot_at = 300;
     g_on_tick = [](u64 t)
     {
         Compose();
         if (t == g_shot_at)
+        {
             g_up = Shot(*g_surface);
+            g_host_up = g_host;
+        }
     };
     EXPECT_TRUE(RunPrompt("evil.exe", 0) == PromptChoice::Deny);
     g_on_tick = nullptr;
@@ -146,8 +158,9 @@ void PromptLeavesNothing(u32 w, u32 h, Mode mode, int fail_allocs)
     std::printf("%ux%u bpp %u fail %d: prompt covered %u px, %u px of it are left after it closed\n", w, h, mode.bpp,
                 fail_allocs, up, left);
     EXPECT_TRUE(up > 30000);
-    EXPECT_TRUE(g_presented > 0); // a present-hook adapter was told while it was up
+    EXPECT_EQ(Differ(g_up, g_host_up), 0u);
     EXPECT_EQ(left, 0u);
+    EXPECT_EQ(Differ(want, g_host), 0u);
     FramebufferSetPresentHook(nullptr);
     g_fail_allocs = 0;
 }
@@ -169,12 +182,13 @@ void PromptOverARunningCompose(const Picture& clean)
     };
     Compose();
     u32 covered = ~0u;
-    g_clock_held = false; // time for the prompt to draw itself, then it waits for a key
+    // Time for the prompt to draw itself, then it waits for a key.
     g_on_tick = [](u64 t)
     {
         if (t == 200)
             g_clock_held = true;
     };
+    g_clock_held = false;
     while (!g_clock_held)
         std::this_thread::yield();
     CompositorLock();
@@ -296,6 +310,28 @@ void LongNameStaysInside()
     EXPECT_EQ(border, 0u);
 }
 
+void NameIsBounded()
+{
+    const auto shown = [](const char* name)
+    {
+        duetos::security::GuardPromptView v{};
+        duetos::security::GuardPromptSetImage(v, name);
+        return std::string(v.image);
+    };
+    EXPECT_TRUE(shown(nullptr) == "<unnamed>");
+    EXPECT_TRUE(shown("") == "");
+    EXPECT_TRUE(shown(std::string(61, 'a').c_str()) == std::string(61, 'a'));
+    const std::string longer = std::string(20, 'h') + "zz" + std::string(38, 't') + "xy";
+    EXPECT_TRUE(shown(longer.c_str()) == std::string(20, 'h') + "..." + std::string(36, 't') + "xy");
+    EXPECT_TRUE(shown("a\nb\x7f\x1b.exe") == "a?b??.exe");
+    // Cut inside multi-byte characters: still no more than one row.
+    std::string wide;
+    for (int i = 0; i < 100; ++i)
+        wide += "\xe2\x82\xac";
+    EXPECT_EQ(shown(wide.c_str()).size(), 61u);
+    EXPECT_EQ(shown(std::string(5000, 'n').c_str()).size(), 61u);
+}
+
 void AnswerCountsOnlyWhenShown()
 {
     // Shown: 'y', Enter allows.
@@ -306,6 +342,19 @@ void AnswerCountsOnlyWhenShown()
         g_answer_from = 300;
         EXPECT_TRUE(RunPrompt("evil.exe", 0) == PromptChoice::AllowOnce);
         EXPECT_FALSE(GuardPromptActive());
+    }
+    // Launched from the Start menu: the gate runs with the compositor lock held.
+    {
+        ResetInput();
+        Surface s(1024, 768, 0, kNative);
+        Composes(2);
+        const Picture want = Shot(s);
+        CompositorLock();
+        g_answer_from = 300;
+        EXPECT_TRUE(RunPrompt("evil.exe", 0) == PromptChoice::AllowOnce);
+        EXPECT_TRUE(CompositorHeldByCurrentTask());
+        CompositorUnlock();
+        EXPECT_EQ(Differ(want, Shot(s)), 0u);
     }
     // The screen is busy the whole time: the prompt cannot be drawn.
     {
@@ -401,6 +450,7 @@ int main()
     DirectPaintersDoNotCoverThePrompt(clean);
     PromptSurvivesAModeChange();
     LongNameStaysInside();
+    NameIsBounded();
     AnswerCountsOnlyWhenShown();
     LoginGateEndsThePrompt();
     return ::duetos_host_test::finish_main("desktop_compose_screen");

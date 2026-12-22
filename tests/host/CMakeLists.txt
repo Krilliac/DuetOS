@@ -7008,6 +7008,7 @@ if(NOT MSVC)
     target_include_directories(test_guard_prompt_gp BEFORE PRIVATE "${_gp_shim}")
     host_kernel_function(guard_prompt_gp security/guard.cpp "void WriteImageName" gp_write_image_name)
     host_kernel_function(guard_prompt_gp security/guard.cpp "void FlushPromptInput" gp_flush_prompt_input)
+    host_kernel_function(guard_prompt_gp security/guard.cpp "void ShowPromptDecision" gp_show_prompt_decision)
     host_kernel_function(guard_prompt_gp security/guard.cpp "PromptChoice PromptUser" gp_prompt_user)
     host_kernel_function(guard_prompt_gp arch/x86_64/serial.cpp "i32 SerialReadByteNonblocking" gp_serial_read_byte)
     host_kernel_function(seal_console_sc arch/x86_64/serial.cpp "i32 SerialReadByteNonblocking" sc_serial_read_byte)
@@ -7015,6 +7016,7 @@ if(NOT MSVC)
     foreach(_gp_mirror
             "constexpr u64 kPromptTimeoutSecs = 10;"
             "constexpr u64 kPromptIdleTicks = 100;"
+            "constexpr u64 kPromptDecisionTicks = 40;"
             "enum class PromptChoice : u8\n{\n    Deny,\n    AllowOnce,\n    AllowAlways,\n};")
         string(FIND "${_gp_guard_src}" "${_gp_mirror}" _gp_at)
         if(_gp_at LESS 0)
@@ -12606,13 +12608,11 @@ endif()
 add_host_test(cursor_present)
 target_sources(test_cursor_present PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/cursor.cpp")
 
-# g-svga2: the guard prompt and the boot splash draw outside the compositor
-# and must tell a present-hook adapter themselves.
+# g-svga2: the boot splash draws outside the compositor and must tell a
+# present-hook adapter itself. (The guard prompt: desktop_compose_screen.)
 add_host_test(direct_draw_present)
 target_compile_definitions(test_direct_draw_present PRIVATE DUETOS_HOST_TEST=1)
 target_sources(test_direct_draw_present PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/splash.cpp")
-host_kernel_function(direct_draw_present security/guard.cpp "void DrawModal" ddp_draw_modal)
-host_kernel_function(direct_draw_present security/guard.cpp "void DrawModalDecision" ddp_draw_modal_decision)
 
 # s-lease-unmap: a refused unmap never frees memory.
 # The production io_uring.cpp over a page-table model that refuses leased pages, and the part of execve that drops the
@@ -12931,6 +12931,11 @@ if(NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
             "${CMAKE_CURRENT_SOURCE_DIR}/kernel_simd_host.cpp"
             "${_c_simd_obj}")
     endforeach()
+    foreach(_nas desktop_compose_screen guard_prompt_race)
+        target_sources(test_${_nas} PRIVATE
+            "${CMAKE_SOURCE_DIR}/../../kernel/security/guard_prompt_screen.cpp"
+            "${CMAKE_CURRENT_SOURCE_DIR}/desktop_compose_theme.cpp")
+    endforeach()
     target_sources(test_guard_prompt_race PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/cursor.cpp")
     target_include_directories(test_guard_prompt_race PRIVATE "${CMAKE_CURRENT_BINARY_DIR}") # the .inc files below
     host_kernel_function(desktop_compose_screen drivers/video/widget.cpp "void DesktopCompose" dcf_desktop_compose)
@@ -12938,8 +12943,7 @@ if(NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
     host_kernel_function(desktop_compose_screen security/guard.cpp "const char* KindName" dcf_kind_name)
     host_kernel_function(desktop_compose_screen security/guard.cpp "const char* VerdictName" dcf_verdict_name)
     host_kernel_function(desktop_compose_screen security/guard.cpp "const char* FindingName" dcf_finding_name)
-    host_kernel_function(desktop_compose_screen security/guard.cpp "void DrawModal" dcf_draw_modal)
-    host_kernel_function(desktop_compose_screen security/guard.cpp "void DrawModalDecision" dcf_draw_modal_decision)
+    host_kernel_function(desktop_compose_screen security/guard.cpp "void ShowPromptDecision" dcf_show_prompt_decision)
     host_kernel_function(desktop_compose_screen security/guard.cpp "void FlushPromptInput" dcf_flush_prompt_input)
     host_kernel_function(desktop_compose_screen security/guard.cpp "PromptChoice PromptUser" dcf_prompt_user)
     host_kernel_function(desktop_compose_screen security/guard.cpp "bool GuardPromptActive" dcf_prompt_active)

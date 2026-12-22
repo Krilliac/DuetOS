@@ -188,6 +188,18 @@ constinit u32 g_damage_rect_count = 0;
 constinit u32 g_blur_line_scratch[kBackdropBlurMaxLine] = {};
 constinit RoundedCornerUnderlay g_blur_corner_scratch = {};
 
+// Screen hold (see FramebufferHoldScreen). The flags change with the
+// compositor lock held; they are atomic because the panic screen, the
+// prompt's task and a painter without the lock read them too.
+constinit bool g_screen_held = false;
+constinit bool g_hold_painting = false;
+constinit bool g_hold_painted = false;
+
+inline bool HeldByOther()
+{
+    return __atomic_load_n(&g_screen_held, __ATOMIC_ACQUIRE) && !__atomic_load_n(&g_hold_painting, __ATOMIC_RELAXED);
+}
+
 // Single source of truth for "where do pixel writes go". Called by
 // every primitive's inner loop; the cost is one dependent load +
 // branch per primitive call (NOT per pixel — primitives hoist the
@@ -486,6 +498,7 @@ void FramebufferTeardown()
     // Mark the surface unavailable first so any draw call racing
     // with the teardown bails out at the !Available() guard.
     g_available = false;
+    __atomic_store_n(&g_hold_painted, false, __ATOMIC_RELEASE);
     // Drop every cached parameter. The mapping itself stays (the MMIO
     // arena never reclaims VA): it is a mm::MapMmioShared window, so
     // the next FramebufferInit of the same surface gets it back.
@@ -631,6 +644,7 @@ bool FramebufferRebind(u64 phys, u32 width, u32 height, u32 pitch, u8 bpp)
     g_color_layout = FramebufferMakeColorLayout(bpp, 16u, 8u, 8u, 8u, 0u, 8u);
     g_wc_enabled = false;
     g_available = true;
+    __atomic_store_n(&g_hold_painted, false, __ATOMIC_RELEASE); // the holder has to paint again
     // Match FramebufferRebindExternal: a fresh live FB target moves
     // the snapshot out of sync with reality, so force the next
     // EndCompose to do a full first-frame blit instead of relying
@@ -675,6 +689,7 @@ bool FramebufferRebindExternal(void* virt, u64 phys, u32 width, u32 height, u32 
     g_color_layout = FramebufferDefaultBgrxLayout();
     g_wc_enabled = false;
     g_available = true;
+    __atomic_store_n(&g_hold_painted, false, __ATOMIC_RELEASE); // the holder has to paint again
     // The new live buffer (e.g. virtio-gpu's host-side scanout backing
     // populated by the driver's boot-proof test pattern) is OUT OF SYNC
     // with both the prior live FB and the EndCompose snapshot. If we
@@ -795,7 +810,7 @@ void FramebufferPresent()
 
 void FramebufferAddDamage(u32 x, u32 y, u32 w, u32 h)
 {
-    if (!g_available || w == 0 || h == 0)
+    if (!g_available || HeldByOther() || w == 0 || h == 0)
         return;
     if (x >= g_info.width || y >= g_info.height)
         return;
@@ -820,9 +835,40 @@ void FramebufferDropSnapshot()
     g_presented_valid = false;
 }
 
+void FramebufferHoldScreen(bool held)
+{
+    __atomic_store_n(&g_hold_painted, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_screen_held, held, __ATOMIC_RELEASE);
+}
+
+bool FramebufferScreenHeld()
+{
+    return __atomic_load_n(&g_screen_held, __ATOMIC_ACQUIRE);
+}
+
+void FramebufferHoldPaintBegin()
+{
+    // The holder paints its own rectangle only. Rectangles queued by earlier
+    // direct writes would copy the shadow around it as well, and the shadow
+    // may never have held a frame.
+    g_invalidation_count = 0;
+    __atomic_store_n(&g_hold_painting, true, __ATOMIC_RELAXED);
+}
+
+void FramebufferHoldPaintEnd()
+{
+    __atomic_store_n(&g_hold_painting, false, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_hold_painted, FramebufferScreenHeld() && g_available, __ATOMIC_RELEASE);
+}
+
+bool FramebufferHoldPainted()
+{
+    return __atomic_load_n(&g_hold_painted, __ATOMIC_ACQUIRE);
+}
+
 void FramebufferInvalidateSnapshot(u32 x, u32 y, u32 w, u32 h)
 {
-    if (!g_available || w == 0 || h == 0)
+    if (!g_available || HeldByOther() || w == 0 || h == 0)
         return;
     if (x >= g_info.width || y >= g_info.height)
         return;
@@ -870,7 +916,7 @@ void FramebufferInvalidateSnapshot(u32 x, u32 y, u32 w, u32 h)
 
 void FramebufferBeginCompose()
 {
-    if (!g_available || g_compose_active)
+    if (!g_available || HeldByOther() || g_compose_active)
         return;
 
     if (g_shadow_base == nullptr)
@@ -1415,7 +1461,7 @@ void FramebufferRestoreCornerUnderlay(const RoundedCornerUnderlay& saved)
 
 void FramebufferPutPixel(u32 x, u32 y, u32 rgb)
 {
-    if (!g_available)
+    if (!g_available || HeldByOther())
     {
         return;
     }
@@ -1438,7 +1484,7 @@ void FramebufferPutPixel(u32 x, u32 y, u32 rgb)
 
 void FramebufferBlendPixel(u32 x, u32 y, u32 argb)
 {
-    if (!g_available)
+    if (!g_available || HeldByOther())
     {
         return;
     }
@@ -1481,7 +1527,7 @@ void FramebufferBlendPixel(u32 x, u32 y, u32 argb)
 
 void FramebufferFillRect(u32 x, u32 y, u32 w, u32 h, u32 rgb)
 {
-    if (!g_available || w == 0 || h == 0)
+    if (!g_available || HeldByOther() || w == 0 || h == 0)
     {
         return;
     }
@@ -1550,7 +1596,7 @@ void FramebufferFillRect(u32 x, u32 y, u32 w, u32 h, u32 rgb)
 void FramebufferBlit(u32 dst_x, u32 dst_y, const u32* src, u32 src_w, u32 src_h, u32 src_pitch_px)
 {
     constexpr u32 kMaxBlitPitchPx = 65536u;
-    if (!g_available || src == nullptr || src_w == 0 || src_h == 0)
+    if (!g_available || HeldByOther() || src == nullptr || src_w == 0 || src_h == 0)
     {
         return;
     }
@@ -1845,7 +1891,7 @@ void FramebufferDrawRect(u32 x, u32 y, u32 w, u32 h, u32 rgb, u32 thickness)
 
 void FramebufferBlendFill(u32 x, u32 y, u32 w, u32 h, u32 argb)
 {
-    if (!g_available || w == 0 || h == 0)
+    if (!g_available || HeldByOther() || w == 0 || h == 0)
     {
         return;
     }
@@ -1908,7 +1954,7 @@ void FramebufferBlendFill(u32 x, u32 y, u32 w, u32 h, u32 argb)
 
 usize FramebufferBlendRgba(u32 x, u32 y, u32 w, u32 h, const u32* src_rgba, u32 src_pitch_px)
 {
-    if (!g_available || src_rgba == nullptr || w == 0 || h == 0)
+    if (!g_available || HeldByOther() || src_rgba == nullptr || w == 0 || h == 0)
     {
         return 0;
     }
@@ -1996,7 +2042,7 @@ usize FramebufferBlendRgba(u32 x, u32 y, u32 w, u32 h, const u32* src_rgba, u32 
 
 void FramebufferFillRectGradient(u32 x, u32 y, u32 w, u32 h, u32 top_rgb, u32 bot_rgb)
 {
-    if (!g_available || w == 0 || h == 0)
+    if (!g_available || HeldByOther() || w == 0 || h == 0)
     {
         return;
     }

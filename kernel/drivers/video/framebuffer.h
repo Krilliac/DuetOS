@@ -1273,6 +1273,22 @@ void FramebufferInvalidateSnapshot(u32 x, u32 y, u32 w, u32 h);
 /// the per-frame damage rect).
 void FramebufferDropSnapshot();
 
+/// Give the screen to one painter (the image guard's prompt,
+/// security/guard_prompt_screen.h). While it is held, every primitive in
+/// this header and every compose pass writes nothing, except between
+/// FramebufferHoldPaintBegin and FramebufferHoldPaintEnd. Everything a
+/// program can reach the screen with goes through these primitives, so
+/// nothing can cover the holder. Caller holds CompositorLock; the panic
+/// screen alone releases the hold without it.
+void FramebufferHoldScreen(bool held);
+bool FramebufferScreenHeld();
+void FramebufferHoldPaintBegin();
+void FramebufferHoldPaintEnd();
+/// True from FramebufferHoldPaintEnd until the hold ends or the framebuffer
+/// moves to another surface: what the holder painted is on the screen.
+/// Lock-free.
+bool FramebufferHoldPainted();
+
 /// Begin an offscreen compose pass. While compose is active every
 /// pixel-write primitive in this header (`FramebufferPutPixel`,
 /// `FillRect`, `Blit`, `FramebufferBlendFill`, `FillRectGradient`

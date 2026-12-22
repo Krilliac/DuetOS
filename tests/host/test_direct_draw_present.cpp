@@ -1,13 +1,12 @@
 // tests/host/test_direct_draw_present.cpp
 //
-// Two screens draw straight into the live framebuffer, outside the
-// compositor: the security guard's prompt and the boot splash. On an adapter
-// with a present hook (virtio-gpu, VMware SVGA II) such pixels stay invisible
-// until the hook is told about them; nobody may answer a prompt they cannot
-// see, and it times out into a denial.
+// The boot splash draws straight into the live framebuffer, outside the
+// compositor. On an adapter with a present hook (virtio-gpu, VMware SVGA II)
+// such pixels stay invisible until the hook is told about them.
 //
-// The guard's two drawing functions are lifted out of security/guard.cpp;
-// drivers/video/splash.cpp is linked whole.
+// drivers/video/splash.cpp is linked whole. The image guard's prompt is a
+// composed frame; test_desktop_compose_screen.cpp checks what such an adapter
+// shows of it.
 
 #include "host_test_helper.h"
 
@@ -17,7 +16,6 @@
 #include "drivers/video/splash.h"
 #include "drivers/video/theme.h"
 #include "drivers/video/wallpaper.h"
-#include "security/guard.h"
 
 using duetos::u32;
 using duetos::u64;
@@ -115,45 +113,6 @@ bool WallpaperTick()
 }
 } // namespace duetos::drivers::video
 
-namespace duetos::security
-{
-namespace
-{
-const char* KindName(ImageKind)
-{
-    return "kind";
-}
-const char* VerdictName(Verdict)
-{
-    return "verdict";
-}
-const char* FindingName(u32)
-{
-    return "finding";
-}
-#include "ddp_draw_modal.inc"
-#include "ddp_draw_modal_decision.inc"
-} // namespace
-
-void TestGuardPromptIsShown()
-{
-    ImageDescriptor desc{};
-    desc.name = "app.exe";
-    Report r{};
-    r.finding_count = 2u;
-    g_draws = 0u;
-    g_unsent = Unsent{};
-    DrawModal(desc, r);
-    EXPECT_TRUE(g_draws != 0u);
-    EXPECT_FALSE(g_unsent.any);
-
-    g_draws = 0u;
-    DrawModalDecision("allowed", 0x00FFFFFFu);
-    EXPECT_TRUE(g_draws != 0u);
-    EXPECT_FALSE(g_unsent.any);
-}
-} // namespace duetos::security
-
 namespace
 {
 void TestSplashPhasesAreShown()
@@ -174,7 +133,6 @@ void TestSplashPhasesAreShown()
 
 int main()
 {
-    duetos::security::TestGuardPromptIsShown();
     TestSplashPhasesAreShown();
     return ::duetos_host_test::finish_main("direct_draw_present");
 }

@@ -218,6 +218,20 @@ shell (`kernel/drivers/input/hid_console.h`). Only one prompt runs at a time; a
 second concurrent gate default-denies, so a key typed for the modal on screen
 cannot answer another image. Input buffered before the prompt (PS/2, COM1 and
 HID) is flushed.
+
+An answer counts only while the prompt can be read. The modal is a composed
+frame, painted under the compositor lock by the prompt's task or by whoever
+composes next, and from then on it holds the screen: no window, direct
+framebuffer write, scanout present or pointer move reaches the display until
+it closes (`kernel/security/guard_prompt_screen.h`). A panic screen and the
+login gate outrank it; the gate ends the prompt with a deny. When the display
+changes its mode the modal is painted again, and keys typed in between do not
+count. If the modal cannot be painted within the 10 s, or a local session has
+no framebuffer, the image is refused. The task only tries for the compositor
+lock and never blocks on it, because a gate can run on the boot task. Pinned by
+`tests/host/test_desktop_compose_screen.cpp` and, under ThreadSanitizer,
+`tests/host/test_guard_prompt_race.cpp`.
+
 Allow needs a sequence ordinary typing cannot produce: at least 1 s with
 no key at all (from the prompt appearing, and from every key since),
 then a lone `y` or `a`, then Enter with no key in between. Any other key

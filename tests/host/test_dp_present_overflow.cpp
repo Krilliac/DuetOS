@@ -134,6 +134,10 @@ struct WriteTarget
     u32 pitch;
 };
 
+static bool HeldByOther()
+{
+    return false;
+}
 static bool UsingComposeShadow()
 {
     return true;

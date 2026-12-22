@@ -38,9 +38,11 @@
 #include "arch/x86_64/timer.h"
 #include "drivers/input/hid_console.h"
 #include "drivers/input/ps2kbd.h"
+#include "drivers/video/framebuffer.h"
 #include "security/auth.h"
 #include "security/guard.h"
 #include "security/guard_boot_policy.h"
+#include "security/guard_prompt_screen.h"
 #include "security/login.h"
 #include "time/tick.h"
 
@@ -83,7 +85,10 @@ std::string g_serial_out;
 AuthSessionSnapshot g_session{};
 bool g_login_active = false;
 u64 g_bump_generation_at = 0; // 0 = never; else the session changes at this tick
-u32 g_modal_draws = 0;
+u32 g_modal_draws = 0;        // prompts that got on the screen
+bool g_have_screen = true;
+bool g_screen_open = false;
+bool g_screen_shown = false;
 bool g_active_during_modal = false;
 std::string g_decision;
 
@@ -122,6 +127,9 @@ void Reset(AuthChannel channel)
     g_login_active = false;
     g_bump_generation_at = 0;
     g_modal_draws = 0;
+    g_have_screen = true;
+    g_screen_open = false;
+    g_screen_shown = false;
     g_active_during_modal = false;
     g_decision.clear();
 }
@@ -255,6 +263,14 @@ bool LoginIsActive()
 }
 } // namespace duetos::core
 
+namespace duetos::drivers::video
+{
+bool FramebufferAvailable()
+{
+    return g_have_screen;
+}
+} // namespace duetos::drivers::video
+
 // The guard.cpp context PromptUser compiles against: the anonymous-namespace
 // names it uses, mirrored here (PromptChoice and kPromptIdleTicks verbatim).
 namespace duetos::security
@@ -273,6 +289,7 @@ enum class PromptChoice : u8
 };
 
 constexpr u64 kPromptIdleTicks = 100;
+constexpr u64 kPromptDecisionTicks = 40;
 
 const char* KindName(ImageKind)
 {
@@ -286,21 +303,43 @@ const char* FindingName(u32)
 {
     return "pe-suspicious";
 }
-void DrawModal(const ImageDescriptor&, const Report&)
-{
-    ++g_modal_draws;
-    g_active_during_modal = g_prompt_active;
-}
-void DrawModalDecision(const char* what, u32)
-{
-    g_decision = what;
-}
-
 #include "gp_write_image_name.inc"
 #include "gp_flush_prompt_input.inc"
+#include "gp_show_prompt_decision.inc"
 #include "gp_prompt_user.inc"
 
 } // namespace
+
+// The prompt's screen (guard_prompt_screen.cpp) with a compositor that is
+// always free. The real one runs in test_desktop_compose_screen.cpp.
+void GuardPromptSetImage(GuardPromptView&, const char*) {}
+void GuardPromptScreenOpen(const GuardPromptView&)
+{
+    g_screen_open = true;
+}
+void GuardPromptScreenDecide(const char* what, u32)
+{
+    g_decision = what;
+}
+bool GuardPromptScreenPump()
+{
+    if (g_screen_open && !g_screen_shown)
+    {
+        ++g_modal_draws;
+        g_active_during_modal = g_prompt_active;
+        g_screen_shown = true;
+    }
+    return g_screen_shown;
+}
+bool GuardPromptScreenShown()
+{
+    return g_screen_shown;
+}
+void GuardPromptScreenClose()
+{
+    g_screen_open = false;
+    g_screen_shown = false;
+}
 
 PromptChoice RunPrompt()
 {
@@ -311,6 +350,7 @@ PromptChoice RunPrompt()
     report.findings[0] = Finding{kFindingPeSuspicious, "test"};
     const PromptChoice choice = PromptUser(desc, report, 0);
     EXPECT_FALSE(g_prompt_active);       // RAII guard cleared on every exit
+    EXPECT_FALSE(g_screen_open);         // and the screen given back
     EXPECT_EQ(g_foreign_port_reads, 0u); // only COM1's ports are ever read
     return choice;
 }
@@ -537,6 +577,20 @@ void TestAuthority()
     g_login_active = true;
     EXPECT_TRUE(RunPrompt() == PromptChoice::Deny);
     EXPECT_TRUE(OutHas("prompt suppressed"));
+
+    // No display: a local session has nothing to read, so it gets no prompt.
+    Reset(AuthChannel::Local);
+    g_have_screen = false;
+    Type(kPs2, "y\r", 300);
+    EXPECT_TRUE(RunPrompt() == PromptChoice::Deny);
+    EXPECT_TRUE(OutHas("no display to show it on"));
+
+    // A COM1 session reads the prompt on COM1 and answers there.
+    Reset(AuthChannel::Serial);
+    g_have_screen = false;
+    Type(kCom1, "y\r", 300);
+    EXPECT_TRUE(RunPrompt() == PromptChoice::AllowOnce);
+    EXPECT_EQ(g_modal_draws, 0u);
 
     // The session changed while the prompt was up: the allow is refused.
     Reset(AuthChannel::Local);

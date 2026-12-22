@@ -416,11 +416,10 @@ Limits:
   entry when full. A drsh desktop client that floods key events can push
   such a keyboard's Ctrl+Alt+Del press out before it is read. The press
   is lost, not forged; pressing the chord again raises the key.
-- GAP: the security-guard modal (`kernel/security/guard.cpp`,
-  `PromptUser`) still paints straight to the live framebuffer and does not
-  drop the compositor's snapshot when it ends, so parts of it can stay on
-  screen until the desktop under them changes. It is not a secure screen
-  and is not raised by the key.
+- The security-guard modal (`kernel/security/guard.cpp`, `PromptUser`) is
+  not a secure screen and is not raised by the key. It holds the screen
+  while it is up (`kernel/security/guard_prompt_screen.h`); a broker
+  prompt that falls due meanwhile waits for it to end.
 - With the Delete release lost and Ctrl+Alt never released, the next one
   Ctrl+Alt+Del is still swallowed as auto-repeat; its own release re-arms
   the filter.

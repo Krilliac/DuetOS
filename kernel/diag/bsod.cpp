@@ -646,6 +646,8 @@ void BsodRender(const char* subsystem, const char* message, duetos::u64 rip, due
     const u32 W = fb.width;
     const u32 H = fb.height;
 
+    // A panic outranks the image guard's prompt, which may hold the screen.
+    drivers::video::FramebufferHoldScreen(false);
     drivers::video::FramebufferFillRect(0, 0, W, H, kBgBlue);
 
     // Title strip.

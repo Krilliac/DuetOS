@@ -11,6 +11,7 @@
 #include "security/auth.h"
 #include "security/guard.h"
 #include "security/guard_boot_policy.h"
+#include "security/guard_prompt_screen.h"
 #include "security/login.h"
 #include "time/tick.h"
 
@@ -22,11 +23,13 @@ namespace fbtest
 {
 inline std::atomic<u64> g_ticks{0};
 inline std::atomic<bool> g_clock_held{false}; // the prompt waits: its time does not pass
-inline void (*g_on_tick)(u64) = nullptr;
+using TickFn = void (*)(u64);
+inline std::atomic<TickFn> g_on_tick{nullptr};
 inline std::atomic<bool> g_login_active{false};
 inline std::atomic<u64> g_answer_from{~0ULL}; // 'y' from this tick on, Enter two ticks later
 inline std::atomic<u32> g_answer_sent{0};
 inline std::mutex g_compositor;
+inline std::atomic<std::thread::id> g_compositor_owner{};
 inline u32 g_login_paints = 0;
 } // namespace fbtest
 
@@ -44,8 +47,8 @@ u64 TimerTicks()
         return fbtest::g_ticks;
     }
     const u64 t = fbtest::g_ticks.fetch_add(1);
-    if (fbtest::g_on_tick != nullptr)
-        fbtest::g_on_tick(t);
+    if (const fbtest::TickFn fn = fbtest::g_on_tick; fn != nullptr)
+        fn(t);
     return t;
 }
 } // namespace duetos::arch
@@ -141,9 +144,22 @@ namespace duetos::drivers::video
 void CompositorLock()
 {
     fbtest::g_compositor.lock();
+    fbtest::g_compositor_owner = std::this_thread::get_id();
+}
+bool CompositorTryLock()
+{
+    if (!fbtest::g_compositor.try_lock())
+        return false;
+    fbtest::g_compositor_owner = std::this_thread::get_id();
+    return true;
+}
+bool CompositorHeldByCurrentTask()
+{
+    return fbtest::g_compositor_owner.load() == std::this_thread::get_id();
 }
 void CompositorUnlock()
 {
+    fbtest::g_compositor_owner = std::thread::id{};
     fbtest::g_compositor.unlock();
 }
 // Stand-ins for the chrome, found before the real names.
@@ -323,13 +339,13 @@ enum class PromptChoice : u8
     AllowAlways,
 };
 constexpr u64 kPromptIdleTicks = 100;
+constexpr u64 kPromptDecisionTicks = 40;
 void WriteImageName(const ImageDescriptor&) {}
 #include "dcf_kind_name.inc"
 #include "dcf_verdict_name.inc"
 #include "dcf_finding_name.inc"
-#include "dcf_draw_modal.inc"
-#include "dcf_draw_modal_decision.inc"
 #include "dcf_flush_prompt_input.inc"
+#include "dcf_show_prompt_decision.inc"
 #include "dcf_prompt_user.inc"
 } // namespace
 #include "dcf_prompt_active.inc"

@@ -315,15 +315,10 @@ bool GuardAdmitDllImage(const ExploitGuardHostId& host, const char* dll_name, co
 /// Prints PASS/FAIL to COM1.
 void GuardSelfTest();
 
-/// True iff a `PromptUser` modal is currently up. The desktop
-/// compositor (`drivers::video::DesktopCompose`) short-circuits
-/// when this returns true so the prompt's directly-painted pixels
-/// (the guard modal bypasses BeginCompose / EndCompose because it
-/// runs synchronously on the kboot/loader thread, not on the ui-
-/// ticker) are not overwritten by an in-flight desktop redraw.
-/// Mirrors the `LoginIsActive()` short-circuit pattern.
+/// True iff a `PromptUser` modal is currently up. The screen side of the
+/// prompt, which DesktopCompose asks first, is guard_prompt_screen.h.
 ///
-/// Safe to call from any context — single-byte read, no locks.
+/// Safe to call from any context - single-byte read, no locks.
 bool GuardPromptActive();
 
 } // namespace duetos::security

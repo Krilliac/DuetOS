@@ -26,6 +26,7 @@
 #include "security/broker_cooldown.h"
 #include "security/event_ring.h"
 #include "security/grace.h"
+#include "security/guard.h"
 #include "security/rbac.h"
 #include "security/secure_attention.h"
 #include "security/secure_attention_policy.h"
@@ -362,6 +363,10 @@ bool RunPrompt(const char* reason, const char* origin, char* out_pw, u32 cap)
     const u64 kbd_tid = g_kbd_reader_tid;
     if (kbd_tid != 0 && duetos::sched::CurrentTaskId() != kbd_tid)
         return RunPromptDeferred(reason, origin, out_pw, cap);
+    // One kernel prompt at a time: while the image guard's prompt is up (10 s
+    // at most) it holds the screen, and this panel would wait there unseen.
+    while (GuardPromptActive())
+        duetos::sched::SchedSleepTicks(5);
     if (duetos::drivers::video::GetDisplayMode() == duetos::drivers::video::DisplayMode::Tty)
         return DefaultPromptCli(reason, origin, out_pw, cap);
     return DefaultPromptGui(reason, origin, out_pw, cap);

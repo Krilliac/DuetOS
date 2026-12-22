@@ -34,6 +34,7 @@
 #include "security/event_ring.h"
 #include "security/exception_id.h"
 #include "security/guard_preauth.h"
+#include "security/guard_prompt_screen.h"
 #include "security/ir_runbook.h"
 #include "core/boot_cmdline.h"
 #include "debug/probes.h"
@@ -90,22 +91,9 @@ constinit Report g_last_report = {};
 constinit bool g_init_done = false;
 
 // True while `PromptUser` is blocked on a user decision. Read by
-// `GuardPromptActive()` (public). The desktop compositor short-
-// circuits while this is set so the prompt's directly-painted
-// pixels (the guard modal does NOT use the compose shadow surface
-// — it runs synchronously on the kboot/loader thread, not on the
-// ui-ticker that owns BeginCompose/EndCompose) are not clobbered
-// by an in-flight `DesktopCompose` shadow->live diff blit. Without
-// this, ui-ticker-driven redraws race the prompt and the user sees
-// terminal / desktop content bleeding through the modal panel.
-//
-// Claimed with an atomic exchange (one prompt at a time) and released by the
-// owning PromptUser's RAII guard; many-reader (DesktopCompose check). The readers
-// tolerate a one-frame stale read either way
-// (a frame painted just before the flag is set is fine — the
-// prompt's next iteration repaints over it; a frame skipped just
-// after the flag is cleared is fine — the next compose paints
-// normally).
+// `GuardPromptActive()` (public), lock-free. Claimed with an atomic exchange
+// (one prompt at a time) and released by the owning PromptUser's RAII guard.
+// What is on the screen meanwhile is guard_prompt_screen.h's business.
 constinit bool g_prompt_active = false;
 
 // Operator exception list, keyed by SHA-256 image digest. A digest
@@ -887,72 +875,6 @@ void SaveAllowlist()
     sync::AdaptiveMutexUnlock(g_persist_mutex);
 }
 
-// ---------------------------------------------------------------
-// GUI modal. Draws a centered dialog on the framebuffer. Poll
-// loop unified with the serial reader so the user can answer
-// from either channel.
-// ---------------------------------------------------------------
-
-void DrawModal(const ImageDescriptor& desc, const Report& r)
-{
-    if (!duetos::drivers::video::FramebufferAvailable())
-        return;
-    const auto info = duetos::drivers::video::FramebufferGet();
-    namespace fb = duetos::drivers::video;
-
-    // Modal dimensions: 600x240, centred. 8x8 font so a 70-char
-    // line fits in ~560 px. Colours: RED border, dark grey body,
-    // white text. Matches the kernel's existing console palette
-    // so users read it as "this is a system dialog", not "this
-    // is an app".
-    constexpr u32 kBorderRgb = 0xCC2222;
-    constexpr u32 kBodyRgb = 0x101418;
-    constexpr u32 kTextRgb = 0xEEEEEE;
-    constexpr u32 kHeaderRgb = 0xFFCC00;
-
-    const u32 mw = 600, mh = 240;
-    const u32 mx = (info.width > mw) ? (info.width - mw) / 2 : 0;
-    const u32 my = (info.height > mh) ? (info.height - mh) / 2 : 0;
-
-    fb::FramebufferFillRect(mx, my, mw, mh, kBodyRgb);
-    fb::FramebufferDrawRect(mx, my, mw, mh, kBorderRgb, 3);
-
-    fb::FramebufferDrawString(mx + 16, my + 12, "!! SECURITY GUARD PROMPT !!", kHeaderRgb, kBodyRgb);
-    fb::FramebufferDrawString(mx + 16, my + 40, "image  :", kTextRgb, kBodyRgb);
-    fb::FramebufferDrawString(mx + 96, my + 40, desc.name, kTextRgb, kBodyRgb);
-    fb::FramebufferDrawString(mx + 16, my + 56, "kind   :", kTextRgb, kBodyRgb);
-    fb::FramebufferDrawString(mx + 96, my + 56, KindName(desc.kind), kTextRgb, kBodyRgb);
-    fb::FramebufferDrawString(mx + 16, my + 72, "verdict:", kTextRgb, kBodyRgb);
-    fb::FramebufferDrawString(mx + 96, my + 72, VerdictName(r.verdict), kBorderRgb, kBodyRgb);
-
-    u32 line_y = my + 100;
-    fb::FramebufferDrawString(mx + 16, line_y, "findings:", kTextRgb, kBodyRgb);
-    for (u32 i = 0; i < r.finding_count && i < 4; ++i)
-    {
-        line_y += 16;
-        fb::FramebufferDrawString(mx + 32, line_y, FindingName(r.findings[i].code), kTextRgb, kBodyRgb);
-    }
-
-    fb::FramebufferDrawString(mx + 16, my + mh - 40, "Wait 1s: once [y Ent] always [a Ent] deny [n]", kHeaderRgb,
-                              kBodyRgb);
-    // No compose follows while the prompt is up, so tell an adapter that
-    // shows only presented rectangles (virtio-gpu, SVGA II) itself.
-    fb::FramebufferPresentRect(mx, my, mw, mh);
-}
-
-void DrawModalDecision(const char* what, u32 rgb)
-{
-    if (!duetos::drivers::video::FramebufferAvailable())
-        return;
-    const auto info = duetos::drivers::video::FramebufferGet();
-    namespace fb = duetos::drivers::video;
-    const u32 mw = 600, mh = 240;
-    const u32 mx = (info.width > mw) ? (info.width - mw) / 2 : 0;
-    const u32 my = (info.height > mh) ? (info.height - mh) / 2 : 0;
-    fb::FramebufferDrawString(mx + 16, my + mh - 20, what, rgb, 0x101418);
-    fb::FramebufferPresentRect(mx, my, mw, mh);
-}
-
 // What the operator chose at the prompt.
 //
 // `AllowOnce` and `AllowAlways` are deliberately separate keys. The
@@ -980,6 +902,9 @@ struct GateOptions
 // keystroke the user was already typing (or one a malicious launcher timed)
 // cannot approve an image. 1 s at kTickHz=100.
 constexpr u64 kPromptIdleTicks = 100;
+
+// How long the decision stays readable before the prompt gives the screen back.
+constexpr u64 kPromptDecisionTicks = 40;
 
 // Drain both prompt channels. Bounded so a stuck RX line cannot wedge us.
 // The PS/2 half asks the ring whether a byte is left rather than trusting
@@ -1011,6 +936,20 @@ void FlushPromptInput()
     }
 }
 
+// Show the decision for a moment. The login gate does not wait for it.
+void ShowPromptDecision(const char* what, u32 rgb)
+{
+    if (!GuardPromptScreenShown())
+        return;
+    GuardPromptScreenDecide(what, rgb);
+    const u64 start = arch::TimerTicks();
+    while (arch::TimerTicks() - start < kPromptDecisionTicks && !duetos::core::LoginIsActive())
+    {
+        (void)GuardPromptScreenPump();
+        asm volatile("pause" ::: "memory");
+    }
+}
+
 PromptChoice PromptUser(const ImageDescriptor& desc, const Report& r, u64 timeout_ticks_override)
 {
     // Unified prompt: draws the modal dialog (if framebuffer is
@@ -1038,14 +977,19 @@ PromptChoice PromptUser(const ImageDescriptor& desc, const Report& r, u64 timeou
         return PromptChoice::Deny;
     }
 
-    // Hold the compositor short-circuit flag for the entire prompt
-    // lifetime — `DesktopCompose` returns immediately while this is
-    // set so the modal's directly-painted pixels aren't clobbered
-    // by an in-flight ui-ticker redraw. RAII so an early return on
-    // any decision path (serial / keyboard / timeout) clears the
-    // flag and the desktop resumes composing. See `g_prompt_active`
-    // declaration for the full rationale.
-    //
+    // The console that may answer has to show the prompt. A COM1 session
+    // reads it there; with a display in the machine it has to be up as well,
+    // so that nobody at the desk misses what is being decided.
+    const bool session_on_serial = session.channel == duetos::core::AuthChannel::Serial;
+    const bool needs_screen = !session_on_serial || duetos::drivers::video::FramebufferAvailable();
+    if (needs_screen && !duetos::drivers::video::FramebufferAvailable())
+    {
+        SerialWrite("[guard] prompt suppressed for ");
+        WriteImageName(desc);
+        SerialWrite(": no display to show it on - default-deny\n");
+        return PromptChoice::Deny;
+    }
+
     // One prompt at a time: two concurrent prompts would paint the same modal
     // rectangle and read the same keyboard, so the key typed for the image on
     // screen could approve the other one, and the first prompt to finish would
@@ -1060,7 +1004,11 @@ PromptChoice PromptUser(const ImageDescriptor& desc, const Report& r, u64 timeou
     }
     struct PromptActiveGuard
     {
-        ~PromptActiveGuard() { __atomic_store_n(&g_prompt_active, false, __ATOMIC_RELEASE); }
+        ~PromptActiveGuard()
+        {
+            GuardPromptScreenClose();
+            __atomic_store_n(&g_prompt_active, false, __ATOMIC_RELEASE);
+        }
     } prompt_active_guard;
     // Divert USB / Bluetooth HID keys to the prompt for its lifetime: they reach
     // it through HidConsoleTryReadChar below and never the shell.
@@ -1089,7 +1037,13 @@ PromptChoice PromptUser(const ImageDescriptor& desc, const Report& r, u64 timeou
 
     // Never honour a keystroke buffered before the prompt existed.
     FlushPromptInput();
-    DrawModal(desc, r);
+    GuardPromptView view{};
+    GuardPromptSetImage(view, desc.name);
+    view.kind = KindName(desc.kind);
+    view.verdict = VerdictName(r.verdict);
+    for (u32 i = 0; i < r.finding_count && i < GuardPromptView::kMaxFindings; ++i)
+        view.findings[view.finding_count++] = FindingName(r.findings[i].code);
+    GuardPromptScreenOpen(view);
 
     // Timeout source: arch::TimerTicks() (scheduler-tick counter),
     // NOT HpetReadCounter(). HPET is OPTIONAL hardware — VirtualBox
@@ -1111,9 +1065,39 @@ PromptChoice PromptUser(const ImageDescriptor& desc, const Report& r, u64 timeou
     // Only the console that owns the admin session may answer (a COM1 gate
     // login answers on COM1, everything else on the local keyboard). The
     // other channel is drained and ignored.
-    const bool session_on_serial = session.channel == duetos::core::AuthChannel::Serial;
+    u64 last_try = start_ticks - 1;
     for (;;)
     {
+        // The login gate or the lock screen came up: the screen is its, and
+        // nobody is signed in to answer.
+        if (duetos::core::LoginIsActive())
+        {
+            SerialWrite("\n[guard] admin session gone during prompt: default-deny\n");
+            return PromptChoice::Deny;
+        }
+        if (needs_screen && !GuardPromptScreenShown())
+        {
+            // Not on the screen (yet, or not any more: the display changed
+            // its mode). Nothing typed now is an answer to it. One try per
+            // tick; the time to answer keeps running, so a prompt that never
+            // gets on the screen ends in the default deny.
+            const u64 now = arch::TimerTicks();
+            const bool shown = now != last_try && GuardPromptScreenPump();
+            last_try = now;
+            FlushPromptInput();
+            if (!shown)
+            {
+                if (now >= deadline_ticks)
+                {
+                    SerialWrite("\n[guard] prompt could not be shown on the display: default-deny\n");
+                    return PromptChoice::Deny;
+                }
+                asm volatile("pause" ::: "memory");
+                continue;
+            }
+            keys = GuardPromptKeys{arch::TimerTicks(), kPromptIdleTicks};
+        }
+
         // Both channels feed the same decision table. `channel` only
         // colours the log line; the mapping from key to choice is
         // identical either way. Every pass takes one byte from each
@@ -1153,7 +1137,7 @@ PromptChoice PromptUser(const ImageDescriptor& desc, const Report& r, u64 timeou
             if (duetos::core::AuthCurrentSession().generation != session.generation || duetos::core::LoginIsActive())
             {
                 SerialWrite("\n[guard] admin session gone during prompt: default-deny\n");
-                DrawModalDecision("*** DENIED: NO ADMIN SESSION ***", 0xEE6666);
+                ShowPromptDecision("*** DENIED: NO ADMIN SESSION ***", 0xEE6666);
                 return PromptChoice::Deny;
             }
         }
@@ -1162,7 +1146,7 @@ PromptChoice PromptUser(const ImageDescriptor& desc, const Report& r, u64 timeou
             SerialWrite("y");
             SerialWrite(channel);
             SerialWrite("[guard] admin ALLOWED once (no exception stored)\n");
-            DrawModalDecision("*** ALLOWED ONCE ***", 0x66EE66);
+            ShowPromptDecision("*** ALLOWED ONCE ***", 0x66EE66);
             return PromptChoice::AllowOnce;
         }
         if (step == PromptKeyResult::AllowAlways)
@@ -1170,7 +1154,7 @@ PromptChoice PromptUser(const ImageDescriptor& desc, const Report& r, u64 timeou
             SerialWrite("a");
             SerialWrite(channel);
             SerialWrite("[guard] admin ALLOWED and added a persistent exception\n");
-            DrawModalDecision("*** ALLOWED - EXCEPTION ADDED ***", 0x66EE66);
+            ShowPromptDecision("*** ALLOWED - EXCEPTION ADDED ***", 0x66EE66);
             return PromptChoice::AllowAlways;
         }
         if (step == PromptKeyResult::Deny)
@@ -1178,7 +1162,7 @@ PromptChoice PromptUser(const ImageDescriptor& desc, const Report& r, u64 timeou
             SerialWrite("n");
             SerialWrite(channel);
             SerialWrite("[guard] user DENIED\n");
-            DrawModalDecision("*** DENIED BY USER ***", 0xEE6666);
+            ShowPromptDecision("*** DENIED BY USER ***", 0xEE6666);
             return PromptChoice::Deny;
         }
         if (arch::TimerTicks() >= deadline_ticks)
@@ -1188,7 +1172,7 @@ PromptChoice PromptUser(const ImageDescriptor& desc, const Report& r, u64 timeou
             // approval nobody gave. Pre-authorisation is explicit
             // (`guard-allow=`), never implicit.
             SerialWrite("\n[guard] prompt timeout: default-deny\n");
-            DrawModalDecision("*** TIMEOUT: DEFAULT-DENY ***", 0xEE6666);
+            ShowPromptDecision("*** TIMEOUT: DEFAULT-DENY ***", 0xEE6666);
             return PromptChoice::Deny;
         }
         // `pause` not SchedYield: this loop runs in kboot context
