@@ -286,6 +286,32 @@ void TestBringUpProgramsReceiveAndTransmit()
     }
 }
 
+void RetireOnFirstSleep()
+{
+    DriverWorkerLease& lease = g_context.worker;
+    (void)DriverWorkerLeaseRequestRetire(&lease, DriverWorkerLeaseActiveGeneration(&lease));
+}
+
+// A ring that is still full after one pass is drained before the worker
+// sleeps. The gate and the CPU are given up between passes.
+void TestFullRingIsDrainedBeforeTheFirstSleep()
+{
+    auto fixture = std::make_unique<Fixture>();
+    constexpr u32 kFrames = 200;
+    for (u32 i = 0; i < kFrames; ++i)
+    {
+        std::memset(fixture->rx_buffers.data() + u64(i) * kBufferStrideBytes, static_cast<int>(i + 1), 60);
+        fixture->context.rx_ring[i].options1 = kDescFirst | kDescLast | (i == 7 ? kRxCrcError : 0u) | 64u;
+    }
+    EXPECT_TRUE(DriverWorkerLeasePrepare(&fixture->context.worker) != 0);
+    nic_path::g_on_sleep = &RetireOnFirstSleep;
+    Poll(&fixture->context);
+    EXPECT_EQ(nic_path::g_sleeps, 1u);
+    EXPECT_EQ(nic_path::g_delivered.size(), kFrames - 1u); // all but the damaged one
+    EXPECT_TRUE(nic_path::g_yields >= 2u);
+    EXPECT_EQ(DriverOperationGatePinCount(&fixture->context.operations), 0u);
+}
+
 } // namespace
 
 } // namespace duetos::drivers::net
@@ -295,5 +321,6 @@ int main()
     using namespace duetos::drivers::net;
     TestSendKicksQueueZero();
     TestBringUpProgramsReceiveAndTransmit();
+    TestFullRingIsDrainedBeforeTheFirstSleep();
     return ::duetos_host_test::finish_main("nic_rtl8125_path");
 }
