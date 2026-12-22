@@ -317,6 +317,39 @@ void TestRelativeMouseUnchanged()
     EXPECT_EQ(cur.y, 4000);
 }
 
+// A position and, in the same frame, the largest motion a 32-bit relative axis
+// can report: the cursor ends at the edge the motion points to.
+void TestPositionThenLargestMotion()
+{
+    constexpr i32 kMax = 0x7FFFFFFF;
+    for (const i32 motion : {kMax, -kMax - 1})
+    {
+        MousePacket acc{};
+        acc.absolute = true;
+        acc.abs_x = motion > 0 ? 0xFFFF : 0;
+        acc.abs_y = acc.abs_x;
+        bool sent = false;
+        bool pending = false;
+        MousePacket parked{};
+        (void)duetos::drivers::video::CoalesceSameButtonPackets(acc, pending, parked,
+                                                                [&](MousePacket* out)
+                                                                {
+                                                                    if (sent)
+                                                                        return false;
+                                                                    sent = true;
+                                                                    *out = MousePacket{};
+                                                                    out->dx = motion;
+                                                                    out->dy = motion;
+                                                                    return true;
+                                                                });
+        EXPECT_FALSE(pending);
+        const MousePacket p = duetos::drivers::input::ResolveAbsolutePacket(acc, motion > 0 ? 0u : 1023u,
+                                                                            motion > 0 ? 0u : 767u, 1024, 768);
+        EXPECT_EQ(p.dx, motion);
+        EXPECT_EQ(p.dy, motion);
+    }
+}
+
 } // namespace
 
 int main()
@@ -328,5 +361,6 @@ int main()
     TestNullStateKeepsPosition();
     TestCoalescedPositions();
     TestRelativeMouseUnchanged();
+    TestPositionThenLargestMotion();
     return ::duetos_host_test::finish_main("test_hid_absolute_pointer");
 }

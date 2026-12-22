@@ -12578,6 +12578,15 @@ foreach(_aml_case name_self name_pair package_self method_self name_method alias
     set_tests_properties(aml_eval_recursion_${_aml_case} PROPERTIES TIMEOUT 60)
 endforeach()
 
+# The pointer events of a virtio-input device, any 32-bit value in them.
+add_host_test(virtio_input_pointer)
+target_compile_definitions(test_virtio_input_pointer PRIVATE DUETOS_HOST_TEST=1)
+if(NOT MSVC)
+    target_compile_options(test_virtio_input_pointer PRIVATE -Wno-unused-const-variable -Wno-unused-variable -Wno-unused-function)
+endif()
+target_sources(test_virtio_input_pointer PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/input/keymaps.cpp")
+fuvm_extract_span(virtio_input_pointer drivers/virtio/virtio_input.cpp "using duetos::drivers::input::KeyboardInjectEvent;" "    ev.modifiers = ModMask(dev);\n    EmitEvent(ev);\n}" virtio_input_decoder)
+
 # c-dma-alias (review SV-2): the namespace counts as ready when its tables have
 # been walked, not when the walk starts.
 add_host_test(aml_namespace_ready)
