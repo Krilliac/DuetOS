@@ -257,9 +257,9 @@ Ring MapRing()
     r.sqe_pages = fs::IoUringSqePageCount(params.sq_entries);
     constexpr u64 kSharedFixed = 0x11;
     constexpr u64 kReadWrite = 0x3;
-    EXPECT_EQ(fs::IoUringTryMmap(Proc(), kRingVa, r.ring_pages * kPage, kReadWrite, kSharedFixed, 3,
-                                 fs::kIoUringOffSqRing),
-              static_cast<i64>(kRingVa));
+    EXPECT_EQ(
+        fs::IoUringTryMmap(Proc(), kRingVa, r.ring_pages * kPage, kReadWrite, kSharedFixed, 3, fs::kIoUringOffSqRing),
+        static_cast<i64>(kRingVa));
     EXPECT_EQ(
         fs::IoUringTryMmap(Proc(), kSqesVa, r.sqe_pages * kPage, kReadWrite, kSharedFixed, 3, fs::kIoUringOffSqes),
         static_cast<i64>(kSqesVa));

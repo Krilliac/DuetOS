@@ -982,8 +982,9 @@ i64 DoLinuxExecve(arch::TrapFrame* frame, i64 dirfd, u64 user_path, u64 user_arg
 
     // Point of no return — close FD_CLOEXEC descriptors, clear any POSIX
     // mq_notify registrations (including on non-O_CLOEXEC mqdes per POSIX),
-    // reset caught signal dispositions and clear_child_tid, tear down memfd
-    // borrowed mappings with confirmed PTE removal, then clear owned AS pages.
+    // reset caught signal dispositions and clear_child_tid, tear down io_uring
+    // and memfd borrowed mappings with confirmed PTE removal, then clear owned
+    // AS pages.
     core::LinuxFdCloseOnExec(caller);
     PosixMqClearNotifyForProcess(caller->pid);
     LinuxMsealReleaseProcess(caller->pid);
@@ -991,10 +992,10 @@ i64 DoLinuxExecve(arch::TrapFrame* frame, i64 dirfd, u64 user_path, u64 user_arg
     LinuxSignalResetForExec(caller);
     sched::SchedDropCurrentOwnedUserStack();
     caller->stack = {};
-    if (!MemfdTeardownProcessMappings(caller))
+    if (fs::IoUringUnmapRange(caller, 0, mm::kUserVaTopExclusive) < 0 || !MemfdTeardownProcessMappings(caller))
     {
-        KLOG_ERROR_V("linux/execve", "MemfdTeardownProcessMappings failed past point of no return — terminating pid",
-                     caller->pid);
+        KLOG_ERROR_V("linux/execve",
+                     "io_uring / memfd mapping teardown failed past point of no return — terminating pid", caller->pid);
         if (interp_buf != nullptr)
             mm::KFree(interp_buf);
         mm::KFree(img_buf);
