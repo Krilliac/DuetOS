@@ -106,8 +106,8 @@ userland. See [Subsystem Isolation](../kernel/Subsystem-Isolation.md).
 | Class | Source files | Path |
 |-------|--------------|------|
 | `audio` | 7 | `kernel/drivers/audio/` |
-| `gpu` | 30 | `kernel/drivers/gpu/` |
-| `input` | 8 | `kernel/drivers/input/` |
+| `gpu` | 33 | `kernel/drivers/gpu/` |
+| `input` | 9 | `kernel/drivers/input/` |
 | `iommu` | 6 | `kernel/drivers/iommu/` |
 | `mei` | 1 | `kernel/drivers/mei/` |
 | `net` | 26 | `kernel/drivers/net/` |
@@ -115,11 +115,12 @@ userland. See [Subsystem Isolation](../kernel/Subsystem-Isolation.md).
 | `pci` | 2 | `kernel/drivers/pci/` |
 | `power` | 2 | `kernel/drivers/power/` |
 | `psp` | 1 | `kernel/drivers/psp/` |
-| `storage` | 6 | `kernel/drivers/storage/` |
+| `serial` | 1 | `kernel/drivers/serial/` |
+| `storage` | 7 | `kernel/drivers/storage/` |
 | `tpm` | 9 | `kernel/drivers/tpm/` |
-| `tty` | 2 | `kernel/drivers/tty/` |
-| `usb` | 26 | `kernel/drivers/usb/` |
-| `video` | 60 | `kernel/drivers/video/` |
+| `tty` | 4 | `kernel/drivers/tty/` |
+| `usb` | 32 | `kernel/drivers/usb/` |
+| `video` | 62 | `kernel/drivers/video/` |
 | `virtio` | 11 | `kernel/drivers/virtio/` |
 <!-- /AUTO:driver_list -->
 
