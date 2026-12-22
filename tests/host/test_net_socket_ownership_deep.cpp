@@ -23,6 +23,7 @@
 #include "net/stack.h"
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -30,6 +31,7 @@
 #include <cstring>
 #include <deque>
 #include <mutex>
+#include <thread>
 
 namespace duetos::net
 {
@@ -47,6 +49,7 @@ struct ModelPipe
     bool write_end = false;
 };
 
+std::mutex g_pipes_mutex; // guards g_pipes: one test connects from two threads
 ModelPipe g_pipes[kModelPipes];
 
 // Test seam: runs inside the next PipeAlloc, which a loopback connect calls
@@ -55,6 +58,7 @@ void (*g_pipe_alloc_hook)() = nullptr;
 
 duetos::u32 LivePipes()
 {
+    const std::lock_guard<std::mutex> guard(g_pipes_mutex);
     duetos::u32 n = 0;
     for (const ModelPipe& p : g_pipes)
         n += (p.read_end || p.write_end) ? 1U : 0U;
@@ -68,6 +72,7 @@ i32 PipeAlloc()
 {
     if (g_pipe_alloc_hook != nullptr)
         g_pipe_alloc_hook();
+    const std::lock_guard<std::mutex> guard(g_pipes_mutex);
     for (u32 i = 0; i < kModelPipes; ++i)
     {
         if (!g_pipes[i].read_end && !g_pipes[i].write_end)
@@ -80,11 +85,13 @@ i32 PipeAlloc()
 }
 void PipeReleaseRead(u32 idx)
 {
+    const std::lock_guard<std::mutex> guard(g_pipes_mutex);
     if (idx < kModelPipes)
         g_pipes[idx].read_end = false;
 }
 void PipeReleaseWrite(u32 idx)
 {
+    const std::lock_guard<std::mutex> guard(g_pipes_mutex);
     if (idx < kModelPipes)
         g_pipes[idx].write_end = false;
 }
@@ -656,6 +663,69 @@ void TestConnectRefusesARivalCommit(Loop kind, void (*rival)())
     CHECK(LivePipes() == before);
 }
 
+void ReleaseAcceptedAndClient(const std::array<i32, 2>& children, u32 client)
+{
+    for (const i32 child : children)
+    {
+        if (child >= 0)
+            SocketRelease(static_cast<u32>(child));
+    }
+    SocketRelease(client);
+}
+
+// Two threads connect one socket while a third accepts: exactly one wins.
+void TestTwoThreadsConnectOneSocket(Loop kind)
+{
+    const u32 before = LivePipes();
+    const i32 listener = SocketAllocForOwner(LoopDomain(kind), kSocketTypeStream, kPidA);
+    CHECK(listener >= 0);
+    if (listener < 0)
+        return;
+    const u32 lis = static_cast<u32>(listener);
+    CHECK(LoopListen(kind, lis));
+    for (u32 round = 0; round < 200 && g_failures == 0; ++round)
+    {
+        const i32 client = SocketAllocForOwner(LoopDomain(kind), kSocketTypeStream, kPidA);
+        CHECK(client >= 0);
+        if (client < 0)
+            break;
+        std::atomic<u32> ready{0};
+        std::atomic<u32> finished{0};
+        std::atomic<u32> wins{0};
+        const auto connect = [&]
+        {
+            ready.fetch_add(1);
+            while (ready.load() < 2)
+                std::this_thread::yield();
+            if (LoopConnect(kind, static_cast<u32>(client)))
+                wins.fetch_add(1);
+            finished.fetch_add(1);
+        };
+        std::thread first(connect);
+        std::thread second(connect);
+        std::array<i32, 2> children{-1, -1};
+        u32 accepted = 0;
+        for (bool last = false; accepted < children.size();)
+        {
+            const i32 child = SocketAcceptNonblocking(lis, nullptr, nullptr);
+            if (child >= 0)
+                children[accepted++] = child;
+            else if (last)
+                break;
+            else
+                last = finished.load() == 2; // one more look after both are done
+        }
+        first.join();
+        second.join();
+        CHECK(wins.load() == 1);
+        CHECK(accepted == 1);
+        CHECK(LivePipes() == before + 2);
+        ReleaseAcceptedAndClient(children, static_cast<u32>(client));
+        CHECK(LivePipes() == before);
+    }
+    SocketRelease(lis);
+}
+
 // A datagram connect() only names the default peer; repeating it is legal.
 void TestDatagramReconnectStaysLegal()
 {
@@ -881,6 +951,7 @@ int main()
         TestSecondConnectIsRefused(kind);
         TestConnectRefusesARivalCommit(kind, ConnectTheSameSocketFirst);
         TestConnectRefusesARivalCommit(kind, ListenOnTheSameSocketFirst);
+        TestTwoThreadsConnectOneSocket(kind);
     }
     TestDatagramReconnectStaysLegal();
     TestRefusalReason();
