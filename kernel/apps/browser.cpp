@@ -2307,9 +2307,13 @@ bool BrowserCertVerify(const u8* leaf_der, u32 leaf_len, const u8* const* chain_
     const u64 now = duetos::time::RealtimeUnixFloored();
     if (!net::x509::Verify(leaf_der, leaf_len, chain_ders, chain_lens, chain_count, hostname, now))
     {
-        const u64 refused_task = net::x509::CertificateRsaKeyTooShort(leaf_der, leaf_len) ? sched::CurrentTaskId() : 0;
+        const bool short_key = net::x509::CertificateRsaKeyTooShort(leaf_der, leaf_len);
+        const u64 refused_task = sched::CurrentTaskId();
         duetos::sync::SpinLockGuard guard(g_tls_verify_lock);
-        g_last_short_key_task = refused_task;
+        if (short_key)
+            g_last_short_key_task = refused_task;
+        else if (g_last_short_key_task == refused_task) // another task's record stays for that task
+            g_last_short_key_task = 0;
         return false;
     }
     priv::SpkiPin pin{};
