@@ -41,6 +41,7 @@
 #include "drivers/usb/usb_class_bind.h"
 #include "drivers/video/chrome_text.h"
 #include "drivers/video/console.h"
+#include "drivers/video/cursor.h"
 #include "drivers/video/duet_start_menu.h"
 #include "drivers/video/field_frame.h"
 #include "drivers/video/framebuffer.h"
@@ -76,6 +77,7 @@ using duetos::drivers::video::ConsoleSetActiveSession;
 using duetos::drivers::video::ConsoleWrite;
 using duetos::drivers::video::ConsoleWriteChar;
 using duetos::drivers::video::ConsoleWriteln;
+using duetos::drivers::video::CursorOverlayInCompose;
 using duetos::drivers::video::FramebufferBeginCompose;
 using duetos::drivers::video::FramebufferDrawCircle;
 using duetos::drivers::video::FramebufferEndCompose;
@@ -989,6 +991,11 @@ void GuiRepaint()
         ChromeTextDraw(ChromeTextRole::Caption, card_x + 14u * fb.width / 1024u, status_y, g_login.status, kWarnInk,
                        ThemeCurrent().desktop_bg, ChromeTextWeight::Bold);
     }
+
+    // The pointer goes into this frame, as in DesktopCompose: the screen repaints
+    // by itself (status area, typed keys), and a frame without the pointer takes
+    // it off the screen until the mouse moves again.
+    CursorOverlayInCompose();
 
     // Flush offscreen shadow → live framebuffer (no-op if BeginCompose
     // fell back to direct mode).

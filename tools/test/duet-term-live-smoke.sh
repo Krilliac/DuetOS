@@ -45,6 +45,7 @@
 # Exit:    0 PASS, 1 FAIL, 2 missing tool / build / boot never came up.
 set -u
 REPO="$(cd "$(dirname "$0")/../.." && pwd)"
+source "${REPO}/tools/test/guest-log.sh"
 BUILD_DIR="${1:-${DUETOS_BUILD_DIR:-${REPO}/build/x86_64-debug}}"
 [[ -d "${BUILD_DIR}" ]] || { echo "[duet-term-live] missing build dir ${BUILD_DIR}"; exit 2; }
 BUILD_DIR="$(cd "${BUILD_DIR}" && pwd)"
@@ -233,7 +234,7 @@ if [[ "${START_MODE}" == "keyboard" ]]; then
     wait_for '[proc] destroy pid=' 30 '\[proc\] destroy pid=0x[0-9a-f]+ name="/bin/usershell\.elf"' \
         || echo "${TAG} note: no exit marker for the console usershell yet"
     sleep 2
-    OTP="$(grep -aF -- '[auth] first-boot admin one-time password: ' "${SERIAL}" | tail -1 | tr -d '\r' \
+    OTP="$(finished_lines "${SERIAL}" | grep -aF -- '[auth] first-boot admin one-time password: ' | tail -1 | tr -d '\r' \
         | sed -n 's/.*one-time password: \([a-z0-9]*\).*/\1/p')"
     [[ -n "${OTP}" ]] || fail "no first-boot admin one-time password on serial: cannot open an admin session"
     NEW_PW="$(python3 -c 'import secrets, string; print("".join(secrets.choice(string.ascii_lowercase + string.digits) for _ in range(12)))')"

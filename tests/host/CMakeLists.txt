@@ -13394,3 +13394,12 @@ host_kernel_function(sched_enumerate sched/sched.cpp "void SchedEnumerate" sched
 
 # A JS String value never wraps a failed allocation (kernel/web).
 add_test(NAME js_string_producer_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-js-string-producer-contract.py")
+
+# n-usb-smokes: the QEMU smokes take values only out of finished log lines.
+add_test(NAME guest_log_reading_contract COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/../../tools/test/test-guest-log-reading-contract.py")
+
+# n-usb-smokes: the sign-in screen's own repaint keeps the mouse pointer.
+add_host_test(login_cursor)
+target_compile_definitions(test_login_cursor PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(login_cursor security/login.cpp "void GuiRepaint" login_cursor_gui_repaint)
+add_test(NAME pointer_pictures_contract COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/../../tools/test/test-pointer-pictures-contract.py")

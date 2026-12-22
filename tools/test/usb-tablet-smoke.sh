@@ -6,17 +6,31 @@
 # where it points:
 #
 #   1. boot tools/qemu/run.sh with a usb-tablet on qemu-xhci;
-#   2. for several points send one absolute position over QMP, take a
-#      screenshot, move away, take another; the pixels that changed around the
-#      expected point are the cursor, and their top-left corner is its tip;
-#   3. fail when any tip is more than 2 pixels from the point, on either axis.
+#   2. for several points send one absolute position over QMP and look at the
+#      screen until the pointer's sprite is within 2 pixels of the point;
+#   3. leave the pointer at the last point for some seconds, in which the
+#      screen repaints by itself: it has to stay in every picture.
 #
 # When positions were added to the cursor as if they were movements, the
-# cursor sat in the bottom-right corner after the first report.
+# cursor sat in the bottom-right corner after the first report. When the
+# sign-in screen repainted without the pointer, it was gone until the mouse
+# moved again (CI, 2026-12-22).
+#
+# A person sees a pointer that hangs for seconds, so one that comes late fails
+# too: a lost wake-up that the next tick makes up for looks like that.
+#
+# On a failure the script says what the guest did (crashed, stood still, the
+# pointer came late, never came, never left, was not drawn) and keeps the
+# picture taken at the point and one taken after the pointer was sent away,
+# next to the log.
 #
 # Usage:   tools/test/usb-tablet-smoke.sh
 # Env:     DUETOS_PRESET        build preset to boot (default x86_64-debug)
 #          TABLET_BOOT_TIMEOUT  secs until the desktop or sign-in screen (default 240)
+#          TABLET_SETTLE        secs for the first screen to settle (default 15)
+#          TABLET_COME_TIMEOUT  secs for the pointer to reach a point (default 2;
+#                               raise it on a slow host without KVM)
+#          TABLET_STAY          secs the pointer has to stay at the last point (default 8)
 #          TABLET_QMP           host:port of a running guest's QMP to measure instead
 #          TABLET_LOG           guest log path (default: mktemp)
 #          PYTHON               Python 3 to use (default python3)
@@ -44,24 +58,34 @@ if [[ -z "${TABLET_QMP:-}" ]]; then
     export TABLET_LOG="${TABLET_LOG:-$(mktemp "${TMPDIR:-/tmp}/usb-tablet-XXXX.log")}"
 fi
 
-exec "${PY}" - "${REPO_ROOT}/tools/qemu/run.sh" "${DUETOS_QMP_RESOLVED_SOCK}" <<'PY'
-import json, os, re, signal, socket, subprocess, sys, tempfile, time
+exec "${PY}" - "${REPO_ROOT}" "${DUETOS_QMP_RESOLVED_SOCK}" <<'PY'
+import json, os, signal, socket, subprocess, sys, tempfile, time
+from pathlib import Path
 
-run_sh, qmp_path = sys.argv[1:3]
+root, qmp_path = Path(sys.argv[1]), sys.argv[2]
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(root / "tools/test"))
+from pointer_pictures import Picture, find_pointer, panic_lines, pointer_near, sprites, verdict
+
 remote = os.environ.get("TABLET_QMP", "")
 boot_timeout = int(os.environ.get("TABLET_BOOT_TIMEOUT", "240"))
+settle = float(os.environ.get("TABLET_SETTLE", "15"))
+come_timeout = float(os.environ.get("TABLET_COME_TIMEOUT", "2"))
+stay = float(os.environ.get("TABLET_STAY", "8"))
+LATE = 5  # secs a failure waits for a pointer that is only late
 TOLERANCE = 2
 POINTS = ((0.20, 0.55), (0.45, 0.80), (0.62, 0.30), (0.33, 0.42))
 AWAY = (0.05, 0.93)
+SHAPES = sprites(root / "kernel/drivers/video/cursor.cpp")
+log_path = None if remote else Path(os.environ["TABLET_LOG"])
 
 
 def say(text):
     print(f"[usb-tablet-smoke] {text}", flush=True)
 
 
-def fail(text):
-    say(f"FAIL: {text}")
-    sys.exit(1)
+class Fail(Exception):
+    pass
 
 
 class Qmp:
@@ -80,72 +104,109 @@ class Qmp:
     def run(self, command, **arguments):
         self.file.write((json.dumps({"execute": command, "arguments": arguments}) + "\n").encode())
         while True:
-            reply = json.loads(self.file.readline())
+            line = self.file.readline()
+            if not line:
+                raise Fail(f"QMP {command}: QEMU closed the connection")
+            reply = json.loads(line)
             if "error" in reply:
-                fail(f"QMP {command}: {reply['error']}")
+                raise Fail(f"QMP {command}: {reply['error']}")
             if "return" in reply:
                 return reply["return"]
 
-    def point(self, x, y):
+    def point(self, place):
         self.run("input-send-event", events=[
-            {"type": "abs", "data": {"axis": axis, "value": round(value * 32767)}} for axis, value in (("x", x), ("y", y))])
+            {"type": "abs", "data": {"axis": axis, "value": round(value * 32767)}} for axis, value in zip("xy", place)])
 
 
-def screenshot(qmp, path):
+def screenshot(qmp, scratch):
+    path = os.path.join(scratch, "screen.ppm")
     qmp.run("screendump", filename=path)
-    data = open(path, "rb").read()
-    header = re.match(rb"P6\s+(\d+)\s+(\d+)\s+255\s", data)
-    if header is None:
-        fail("screendump is not a PPM picture")
-    return int(header.group(1)), int(header.group(2)), data[header.end():]
+    return Picture.from_ppm(Path(path).read_bytes())
 
 
-def cursor_tip(width, height, there, gone, x, y):
-    """Top-left corner of what differs within 40 pixels of (x, y), or None."""
-    changed = [(col, row)
-               for row in range(max(0, y - 40), min(height, y + 40))
-               for col in range(max(0, x - 40), min(width, x + 40))
-               if there[(row * width + col) * 3:][:3] != gone[(row * width + col) * 3:][:3]]
-    return (min(c for c, _ in changed), min(r for _, r in changed)) if changed else None
+def look(qmp, scratch, place, seconds):
+    """Pictures until the pointer is at `place`, or for `seconds`: (its tip or None, the pixel, the last picture)."""
+    end = time.monotonic() + seconds
+    while True:
+        late = time.monotonic() > end
+        picture = screenshot(qmp, scratch)
+        x, y = round(place[0] * (picture.width - 1)), round(place[1] * (picture.height - 1))
+        tip = pointer_near(picture, SHAPES, x, y, TOLERANCE)
+        if tip or late:
+            return tip, (x, y), picture
+        time.sleep(0.1)
+
+
+def explain(qmp, scratch, what, place, pixel, picture, since):
+    """Raise Fail with what the guest did since the pointer was due at `place`, and keep both pictures."""
+    size, began = (log_path.stat().st_size if log_path else 0), time.monotonic()
+    late = time.monotonic() - since if look(qmp, scratch, place, LATE)[0] else None
+    qmp.point(AWAY)
+    time.sleep(3)
+    after = screenshot(qmp, scratch)
+    keep = str(log_path.with_suffix("")) if log_path else os.path.join(tempfile.mkdtemp(prefix="usb-tablet-"), "screen")
+    for name, shown in (("there", picture), ("away", after)):
+        Path(f"{keep}-{name}.png").write_bytes(shown.png())
+    said = verdict(pixel, find_pointer(picture, SHAPES), find_pointer(after, SHAPES),
+                   panics=panic_lines(log_path.read_bytes()) if log_path else [],
+                   run_state=qmp.run("query-status")["status"],
+                   log_growth=log_path.stat().st_size - size if log_path else None, seconds=time.monotonic() - began, late=late)
+    raise Fail(f"{what} ({pixel[0]},{pixel[1]}) on {picture.width}x{picture.height}: {said}; pictures: {keep}-there.png, {keep}-away.png")
 
 
 guest = None
+status = 1
 try:
     if not remote:
-        log_path = os.environ["TABLET_LOG"]
         with open(log_path, "wb") as log:
-            guest = subprocess.Popen([run_sh, "-device", "usb-tablet,bus=xhci.0"], stdout=log, stderr=subprocess.STDOUT,
-                                     env=dict(os.environ, DUETOS_TIMEOUT=str(boot_timeout + 120)), start_new_session=True)
+            guest = subprocess.Popen([str(root / "tools/qemu/run.sh"), "-device", "usb-tablet,bus=xhci.0"], stdout=log,
+                                     stderr=subprocess.STDOUT, env=dict(os.environ, DUETOS_TIMEOUT=str(boot_timeout + 120)),
+                                     start_new_session=True)
         end = time.monotonic() + boot_timeout
-        while b"ui-ticker spawned" not in open(log_path, "rb").read():
+        while b"ui-ticker spawned" not in log_path.read_bytes():
             if guest.poll() is not None or time.monotonic() > end:
-                fail(f"the desktop did not come up, log: {log_path}")
+                raise Fail("the desktop did not come up")
             time.sleep(1)
-        time.sleep(15)  # let the first screen settle
+        time.sleep(settle)  # let the first screen settle
     qmp = Qmp()
     with tempfile.TemporaryDirectory() as scratch:
-        picture = os.path.join(scratch, "screen.ppm")
-        for px, py in POINTS:
-            tip = None
-            for _ in range(3):  # a clock tick may redraw something near the point
-                qmp.point(px, py)
-                time.sleep(0.6)
-                width, height, there = screenshot(qmp, picture)
-                qmp.point(*AWAY)
-                time.sleep(0.6)
-                gone = screenshot(qmp, picture)[2]
-                x, y = round(px * (width - 1)), round(py * (height - 1))
-                tip = cursor_tip(width, height, there, gone, x, y)
-                if tip and abs(tip[0] - x) <= TOLERANCE and abs(tip[1] - y) <= TOLERANCE:
-                    break
-            else:
-                fail(f"pointed at ({x},{y}) on {width}x{height}, cursor tip at {tip}")
-            say(f"pointed at ({x},{y}), cursor tip at {tip}")
+        for place in POINTS:
+            # From elsewhere every time, so an old picture of the pointer cannot pass.
+            began = time.monotonic()
+            qmp.point(AWAY)
+            tip, pixel, picture = look(qmp, scratch, AWAY, come_timeout)
+            if tip is None:
+                explain(qmp, scratch, "away from the points, at", AWAY, pixel, picture, began)
+            began = time.monotonic()
+            qmp.point(place)
+            tip, pixel, picture = look(qmp, scratch, place, come_timeout)
+            if tip is None:
+                explain(qmp, scratch, "pointed at", place, pixel, picture, began)
+            say(f"pointed at ({pixel[0]},{pixel[1]}), cursor tip at {tip} within {time.monotonic() - began:.1f}s")
+        end, seen = time.monotonic() + stay, 0
+        while time.monotonic() < end:
+            # One more look within a second: a desktop repaint takes the pointer off for its own duration.
+            began = time.monotonic()
+            tip, pixel, picture = look(qmp, scratch, POINTS[-1], 1)
+            if tip is None:
+                explain(qmp, scratch, f"after {seen} pictures nobody moved the pointer from", POINTS[-1], pixel, picture, began)
+            seen += 1
+            time.sleep(0.2)
+        say(f"the pointer stayed there in {seen} pictures over {stay:.0f}s")
     say("PASS")
+    status = 0
+except (Fail, OSError, ValueError) as error:
+    say(f"FAIL: {error or type(error).__name__}")
+    if log_path and log_path.exists():
+        log = log_path.read_bytes()
+        for line in (panic_lines(log) or log.splitlines()[-5:])[:5]:
+            print("    " + line.decode("utf-8", "replace")[:200])
+        say(f"log: {log_path}")
 finally:
     if guest is not None and guest.poll() is None:
         os.killpg(guest.pid, signal.SIGTERM)
         time.sleep(1)
         if guest.poll() is None:
             os.killpg(guest.pid, signal.SIGKILL)
+sys.exit(status)
 PY

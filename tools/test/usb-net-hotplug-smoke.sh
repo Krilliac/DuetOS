@@ -107,9 +107,9 @@ def frames(path):
 
 
 def lease_ips(text):
-    """Addresses of every "[dhcp] ACK bound ip=" line (octets are printed in hex)."""
+    """Addresses of every complete "[dhcp] ACK bound ip=" line (octets are printed in hex)."""
     ips = []
-    for raw in re.findall(r"\[dhcp\] ACK bound ip=(\S+)", text):
+    for raw in re.findall(r"\[dhcp\] ACK bound ip=(\S+).*\n", text):
         ips.append(".".join(str(int(part, 16)) for part in raw.split(".")))
     return ips
 
