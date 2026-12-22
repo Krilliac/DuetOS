@@ -322,8 +322,9 @@ A smoke that misses a step is silently never built, never run or never graded.
    asserted against its stub return and the step text ends `(stub-contract)`,
    so implementing the export flips the check deliberately.
 2. **Build.** Add `[<name>_smoke]="-lkernel32 ..."` to the `APPS` table in
-   `userland/apps/build-smokes.sh`. The kernel build re-runs it when
-   `smoke_common.h` or any app source changes.
+   `userland/apps/build-smokes.sh`, one row per line. The kernel build
+   compiles a program again when its source, a header it includes or the
+   script changes; a row without a source stops the configure step.
 3. **Embed.** In `kernel/CMakeLists.txt` add
    `duetos_embed_smoke_pe(<name>_smoke kBin<Name>SmokeBytes)` next to the
    `accel_smoke` line (it generates `generated_<name>_smoke_pe.h`), and

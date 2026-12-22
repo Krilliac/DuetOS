@@ -45,6 +45,10 @@ namespace duetos::core
 {
 void Log(LogLevel, const char*, const char*, const char*, u32) {}
 void LogWithValue(LogLevel, const char*, const char*, u64, const char*, u32) {}
+const char* BuildGitHashAndBranch()
+{
+    return "host-test host-branch";
+}
 } // namespace duetos::core
 
 namespace

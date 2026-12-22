@@ -30,9 +30,9 @@ def main() -> int:
     cm = read("kernel/CMakeLists.txt")
     need(re.search(r"^option\(DUETOS_INJECT_DOMAIN_FAULT\b.*\bOFF\)\s*$", cm, flags=re.M),
          "kernel/CMakeLists.txt: no option(DUETOS_INJECT_DOMAIN_FAULT ... OFF)")
-    for tgt in ("duetos-kernel", "duetos-kernel-stage1"):
-        pat = r"target_compile_definitions\(" + re.escape(tgt) + r"\s+PRIVATE\s+DUETOS_INJECT_DOMAIN_FAULT=1\)"
-        need(re.search(pat, cm), f"kernel/CMakeLists.txt: {tgt} lacks DUETOS_INJECT_DOMAIN_FAULT=1")
+    # duetos-kernel-config carries the flags of every kernel source, both link stages included.
+    need(re.search(r"target_compile_definitions\(duetos-kernel-config\s+INTERFACE\s+DUETOS_INJECT_DOMAIN_FAULT=1\)", cm),
+         "kernel/CMakeLists.txt: duetos-kernel-config lacks DUETOS_INJECT_DOMAIN_FAULT=1")
     presets = read("CMakePresets.json")
     need("DUETOS_INJECT_DOMAIN_FAULT" not in presets,
          "CMakePresets.json: no preset may turn the deliberate-fault fixture on")

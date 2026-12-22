@@ -199,6 +199,49 @@ Output trees:
 - **Rust** via rustup nightly pinned in `rust-toolchain.toml` (see
   [Roadmap > Rust subsystems](../reference/Roadmap.md#rust-subsystems))
 
+### What a build compiles
+
+The kernel is linked twice: stage 1 with an empty symbol table, stage 2 with
+the table read from stage 1. Both links take the same objects.
+
+- `duetos-kernel-objects` (OBJECT library) compiles every kernel source once.
+- `duetos-kernel-config` (INTERFACE library) carries every include directory,
+  definition and option. The object library and both executables use it. Put a
+  new flag there, never on `duetos-kernel` or `duetos-kernel-stage1`: those
+  compile only the two files of their own stage, so the kernel would be built
+  without the flag and without an error. Configuring fails on such a line, and
+  so does `tools/test/test-kernel-compile-once-contract.py`.
+- `util/build_info.cpp` is the only source that sees the git strings, and
+  `duetos-kernel-build-date` (`cmake/DuetOSBuildDate.cmake`) takes the build time
+  when every other input of the link is ready. So a configure without a change
+  leaves the kernel alone, a new commit compiles two small files once CMake
+  configures again, and the build time is never older than the objects.
+  `tools/test/test-build-info-contract.py` checks this; with `--build-dir` it
+  configures and builds a finished tree again and expects no step (CI does that
+  in the debug job). A KARL build is the exception: it draws a new seed whenever
+  CMake configures, unless `DUETOS_KARL_SEED` is set, and every source gets it.
+- On the link line the objects keep the order of the source list (KARL shuffles
+  that list) and the files of a stage come last, which keeps the addresses of
+  stage 1 valid in stage 2.
+
+Each Win32 smoke program is a step of its own (`cmake/DuetOSSmokePes.cmake`).
+CMake reads the `APPS` table with `build-smokes.sh --list` when it configures
+and runs `build-smokes.sh --out-dir DIR --app NAME` for a program whose source
+or included headers (from the compiler's depfile) changed. Any edit of
+`build-smokes.sh`, one row included, configures again and compiles every
+program again (about 150 steps). The programs are linked with a time stamp of
+zero and written only if they differ, so an edit without effect ends there: no
+kernel source is compiled and the kernel is not linked. One exception: the first
+edit in a clean git tree adds the `+` to the commit hash, which links the kernel
+once. A row
+without a source, or an embedded program without a row, stops the configure
+step with its name. A step that a program needs before it compiles belongs in
+`build_app` in the script, for that program only: the steps run side by side.
+
+The Rust/C boundary check (`tools/test/check-rust-ffi.py`) runs when CMake
+configures and again in the Cargo step, right before Cargo. A file that appears
+in a crate configures again. A build without a change runs no step at all.
+
 ### Kernel warning floor
 
 The kernel image builds `-Werror` with a floor that goes well beyond
@@ -331,7 +374,14 @@ checks rather than compiled tests:
 ```bash
 python tools/test/run-contract-tests.py                # all gates
 python tools/test/run-contract-tests.py --pattern arp  # one subsystem
+python tools/test/run-contract-tests.py --jobs 1       # one after another
 ```
+
+The tests run side by side, one per processor and at most 8. A test that does
+not pass next to others runs again alone, and that verdict counts; a `NOTE`
+line names it, because a test that needs to be alone should be fixed. A test
+selected on its own, or run with `--jobs 1`, gets no second run. In the summary
+`WALL` is the time of the run and `SUM` the time of all tests.
 
 The runner defaults to a 420s per-test timeout on purpose:
 `test-parallel-claim-safety.py` drives real git repositories through
@@ -366,7 +416,7 @@ CI is wired in `.github/workflows/`:
   `tools/test/ccache-equivalence.sh` (run by hand, needs ccache) checks that a
   ccache-cold and a ccache-warm kernel are byte-identical to an uncached one
   (run on Node1, `x86_64-release`: identical sha256 for all three, 2026-12-19;
-  it pins `SOURCE_DATE_EPOCH` because the configure-time build date otherwise
+  it pins `SOURCE_DATE_EPOCH` because the build time in the image otherwise
   differs per build). The action takes `enabled` and `ccache` inputs; a job that
   uses it must apt-install ccache or pass `ccache: 'false'`. Pinned by
   `tools/test/test-ci-build-cache-contract.py`.

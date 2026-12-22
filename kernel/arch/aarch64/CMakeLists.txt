@@ -32,8 +32,8 @@ set(DUETOS_KERNEL_DIR "${CMAKE_SOURCE_DIR}/kernel")
 set(DUETOS_AARCH64_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
 set(DUETOS_AARCH64_OUT_DIR "${CMAKE_BINARY_DIR}/kernel")
 
-# util/build_config.h pulls the git/build identity from this generated
-# header (same template the x86_64 kernel uses).
+# util/build_info.cpp takes the git strings from this generated header (same
+# template the x86_64 kernel uses).
 configure_file(
     "${CMAKE_SOURCE_DIR}/cmake/duetos_build_info.h.in"
     "${CMAKE_CURRENT_BINARY_DIR}/duetos_build_info.h"
@@ -94,6 +94,7 @@ set(DUETOS_AARCH64_NEUTRAL_SOURCES
     ${DUETOS_KERNEL_DIR}/time/timezone.cpp
     ${DUETOS_KERNEL_DIR}/util/adler32.cpp
     ${DUETOS_KERNEL_DIR}/util/base64.cpp
+    ${DUETOS_KERNEL_DIR}/util/build_info.cpp
     ${DUETOS_KERNEL_DIR}/util/crc32.cpp
     ${DUETOS_KERNEL_DIR}/util/datetime.cpp
     ${DUETOS_KERNEL_DIR}/util/deflate.cpp

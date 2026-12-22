@@ -14027,3 +14027,15 @@ host_kernel_function(fat32_remount_callers shell/shell_filesystem.cpp "bool List
 host_kernel_function(fat32_remount_callers shell/shell_filesystem.cpp "void VfsLsDir" frc_vfs_ls_dir)
 host_kernel_function(fat32_remount_callers shell/shell_filesystem.cpp "void FindFat32Dir" frc_find_fat32_dir)
 host_kernel_function(fat32_remount_callers shell/shell_filesystem.cpp "void FindFat32Mount" frc_find_fat32_mount)
+
+# h-build-speed: every build does its work once.
+add_test(NAME kernel_compile_once_contract
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-kernel-compile-once-contract.py")
+add_test(NAME smoke_build_steps_contract
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-smoke-build-steps-contract.py")
+add_test(NAME run_contract_tests_runner
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-run-contract-tests.py")
+add_test(NAME rust_check_step_contract
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-rust-check-step-contract.py")
+add_test(NAME build_info_contract
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-build-info-contract.py")

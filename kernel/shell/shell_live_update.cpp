@@ -569,9 +569,8 @@ void SubcmdKernelRevert(u32 argc, char** argv)
 
 // Build-time identity of the currently-running kernel: BuildGitHash,
 // BuildGitSubject, BuildGitBranch, BuildGitAuthorDate, BuildDate.
-// Defined in `util/build_config.h` alongside `BuildFlavorName`; they
-// fall back to `"(undefined)"` when CMake couldn't reach git or the
-// macros were stripped. Pulled into this TU's outer namespace below.
+// Declared in `util/build_config.h`; without git the hash is "unknown"
+// and the other strings are "(unknown)".
 
 // One-line build identity. Cheap enough to print in front of every
 // bulk operation; an operator who runs `kernel-auto-patch` on the
@@ -599,7 +598,7 @@ void WriteBuildIdentityBlock()
     ConsoleWriteln(BuildGitAuthorDate());
     ConsoleWrite("              built       : ");
     ConsoleWriteln(BuildDate());
-    ConsoleWriteln("              (configure-time capture — a trailing '+' on hash means");
+    ConsoleWriteln("              (git strings: configure-time capture — a trailing '+' on hash means");
     ConsoleWriteln("               the working tree had uncommitted edits at CMake configure)");
 }
 

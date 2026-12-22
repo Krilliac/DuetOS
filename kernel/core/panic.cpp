@@ -917,11 +917,11 @@ void BeginCrashDump(const char* subsystem, const char* message, const u64* optio
     // seed, etc.) is a separate slice — these serial lines are
     // the cheap version that needs no format change.
     arch::SerialWrite("  build.commit : ");
-    arch::SerialWrite(DUETOS_GIT_HASH);
+    arch::SerialWrite(BuildGitHash());
     arch::SerialWrite("\n  build.date   : ");
-    arch::SerialWrite(DUETOS_BUILD_DATE);
+    arch::SerialWrite(BuildDate());
     arch::SerialWrite("\n  build.branch : ");
-    arch::SerialWrite(DUETOS_GIT_BRANCH);
+    arch::SerialWrite(BuildGitBranch());
     arch::SerialWrite("\n");
 }
 
