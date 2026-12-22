@@ -11595,3 +11595,11 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/drivers/pci/smbus_i2c.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/probe_fire_stub_lg.cpp"
 )
+
+# c-i2c-touchpad: firmware bytecode decides how deep an AML evaluation nests;
+# the evaluator has to stay inside a kernel stack all the same.
+if(NOT MSVC)
+    add_host_test(aml_eval_stack)
+    target_compile_definitions(test_aml_eval_stack PRIVATE DUETOS_HOST_TEST=1)
+    target_sources(test_aml_eval_stack PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/acpi/aml_eval.cpp")
+endif()

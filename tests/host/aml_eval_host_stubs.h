@@ -32,6 +32,10 @@ struct FakeObject
 // A deque: entries keep their address while more are added.
 inline std::deque<FakeObject> g_objects;
 
+// Lowest stack address seen at a method call, and the number of calls.
+inline u64 g_lowest_stack = ~0ull;
+inline u32 g_method_calls = 0;
+
 inline void Add(const char* path, acpi::AmlObjectKind kind, Bytes body = {}, u8 argc = 0)
 {
     FakeObject o{};
@@ -95,6 +99,11 @@ const AmlFieldInfo* AmlFieldFind(const char*)
 }
 bool AmlMethodBody(const AmlNamespaceEntry* e, const u8** body, u32* len, u8* argc)
 {
+#if !defined(_MSC_VER)
+    const u64 here = reinterpret_cast<u64>(__builtin_frame_address(0));
+    aml_test::g_lowest_stack = here < aml_test::g_lowest_stack ? here : aml_test::g_lowest_stack;
+#endif
+    ++aml_test::g_method_calls;
     for (const auto& o : aml_test::g_objects)
     {
         if (&o.entry == e && e->kind == AmlObjectKind::Method)
