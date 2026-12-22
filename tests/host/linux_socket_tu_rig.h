@@ -18,10 +18,13 @@
 
 #include "util/saturating.h"
 
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
+#include <thread>
 
 namespace linux_socket_rig
 {
@@ -61,7 +64,7 @@ inline u32 OfdsInUse()
 }
 
 inline u32 g_ofd_status[65];
-inline bool g_signal_pending; // a caught signal waits for the calling thread
+inline std::atomic<bool> g_signal_pending; // a caught signal waits for the calling thread
 } // namespace linux_socket_rig
 
 namespace duetos::subsystems::linux
@@ -254,13 +257,60 @@ bool LinuxFdIoGuardGetStatusFlags(const LinuxFdIoGuard* guard, u32* flags_out)
 
 namespace duetos::subsystems::linux::internal
 {
-void LinuxPollEventWake() {}
+inline sched::WaitQueue g_poll_wq;
+inline u64 g_poll_sequence = 0;
+void LinuxPollEventWake()
+{
+    __atomic_fetch_add(&g_poll_sequence, 1, __ATOMIC_RELEASE);
+}
+u64 LinuxPollEventSequenceSnapshot()
+{
+    return __atomic_load_n(&g_poll_sequence, __ATOMIC_ACQUIRE);
+}
+const u64* LinuxPollEventSequenceAddress()
+{
+    return &g_poll_sequence;
+}
+sched::WaitQueue* LinuxPollEventWq()
+{
+    return &g_poll_wq;
+}
+u64 LinuxWaitClampTicks(const core::Process*, u64 deadline_tick, u64 max_step)
+{
+    const u64 now = sched::SchedNowTicks();
+    if (now >= deadline_tick)
+        return 0;
+    return deadline_tick - now < max_step ? deadline_tick - now : max_step;
+}
 bool LinuxWaitInterrupted(::duetos::core::Process*)
 {
     return linux_socket_rig::g_signal_pending;
 }
 void PosixMqClearNotifyForFd(u64, u32, u32) {}
 } // namespace duetos::subsystems::linux::internal
+
+namespace duetos::sched
+{
+// One tick of the model lasts a millisecond.
+u64 SchedNowTicks()
+{
+    return static_cast<u64>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+}
+WaitQueueBlockResult WaitQueueBlockIfSequenceUnchangedTimeoutCancellable(WaitQueue*, const u64* sequence, u64 observed,
+                                                                         u64 ticks)
+{
+    const u64 end = SchedNowTicks() + ticks;
+    while (SchedNowTicks() < end)
+    {
+        if (__atomic_load_n(sequence, __ATOMIC_ACQUIRE) != observed)
+            return WaitQueueBlockResult::SequenceChanged;
+        std::this_thread::yield();
+    }
+    return WaitQueueBlockResult::TimedOut;
+}
+} // namespace duetos::sched
 
 namespace duetos::mm
 {

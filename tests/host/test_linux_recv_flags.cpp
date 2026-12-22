@@ -192,6 +192,61 @@ void TestSignalEndsWaitall()
     Close(sv[1]);
 }
 
+// The signal arrives while the reader sleeps and the peer stays silent. On a
+// kernel that does not notice, the peer hangs up after two seconds, so the
+// test fails instead of hanging.
+i64 ReadUntilSignal(u16 type, u32 queued, i64 (*receive)(i32 fd, u8* out))
+{
+    i32 sv[2];
+    EXPECT_TRUE(Pair(type, sv));
+    const std::vector<u8> sent = Pattern(1000);
+    if (queued != 0)
+        EXPECT_EQ(Send(sv[0], sent.data(), queued), i64{queued});
+    std::vector<u8> got(4000);
+    std::atomic<bool> done{false};
+    i64 result = 0;
+    std::thread reader(
+        [&]
+        {
+            result = receive(sv[1], got.data());
+            done = true;
+        });
+    std::this_thread::sleep_for(std::chrono::milliseconds(30)); // take what is queued, then park
+    EXPECT_FALSE(done.load());
+    g_signal_pending = true;
+    li::LinuxPollEventWake(); // as sending a signal does
+    for (u32 i = 0; i < 2000 && !done.load(); ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    const bool in_time = done.load();
+    EXPECT_TRUE(in_time);
+    if (!in_time)
+        (void)net::SocketShutdown(g_fds[sv[1]].sock, 2);
+    Close(sv[0]);
+    reader.join();
+    g_signal_pending = false;
+    if (queued != 0)
+        EXPECT_EQ(std::memcmp(got.data(), sent.data(), queued), 0);
+    Close(sv[1]);
+    return in_time ? result : i64{0};
+}
+
+void TestSignalEndsASleepingReceive()
+{
+    constexpr i64 kIntr = -4;
+    const auto waitall = [](i32 fd, u8* out) { return Recv(fd, out, 4000, kWaitall); };
+    const auto plain = [](i32 fd, u8* out) { return Recv(fd, out, 4000, 0); };
+    const auto peek = [](i32 fd, u8* out) { return Recv(fd, out, 4000, kPeek); };
+    const auto read = [](i32 fd, u8* out)
+    { return li::SocketFdRead(g_fds[fd].sock, reinterpret_cast<u64>(out), 1500); };
+    EXPECT_EQ(ReadUntilSignal(kStream, 1000, waitall), i64{1000});
+    EXPECT_EQ(ReadUntilSignal(kStream, 0, waitall), kIntr);
+    EXPECT_EQ(ReadUntilSignal(kStream, 0, plain), kIntr);
+    EXPECT_EQ(ReadUntilSignal(kStream, 0, peek), kIntr);
+    EXPECT_EQ(ReadUntilSignal(kStream, 0, read), kIntr);
+    EXPECT_EQ(ReadUntilSignal(kDgram, 0, plain), kIntr);
+    EXPECT_EQ(ReadUntilSignal(kDgram, 0, read), kIntr);
+}
+
 void TestTruncReturnsTheRealLength()
 {
     i32 sv[2];
@@ -498,6 +553,7 @@ int main()
     TestWaitallBlocksUntilFull();
     TestWaitallEndsAtEof();
     TestSignalEndsWaitall();
+    TestSignalEndsASleepingReceive();
     TestTruncReturnsTheRealLength();
     TestRecvmsgReportsTruncation();
     TestRecvmsgDescriptors();
