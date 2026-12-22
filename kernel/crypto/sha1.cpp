@@ -16,10 +16,8 @@ DUETOS_NO_SANITIZE_WRAP u32 RotL(u32 v, u32 n)
     return (v << n) | (v >> (32u - n));
 }
 
-DUETOS_NO_SANITIZE_WRAP void Sha1ProcessBlock(Sha1Ctx& ctx, const u8* block)
+DUETOS_NO_SANITIZE_WRAP void Sha1ProcessBlock(Sha1Ctx& ctx, const u8* block, u32 (&w)[80])
 {
-    u32 w[80];
-    ScopeWipe wipe_w{w, sizeof(w)};
     for (u32 i = 0; i < 16; ++i)
     {
         w[i] = (static_cast<u32>(block[i * 4]) << 24) | (static_cast<u32>(block[i * 4 + 1]) << 16) |
@@ -91,6 +89,11 @@ void Sha1Update(Sha1Ctx& ctx, const u8* data, u32 length)
 {
     if (data == nullptr || length == 0)
         return;
+    // One message schedule for the whole call, wiped once on the way out. It is
+    // left alone when the call only buffers bytes.
+    u32 w[80];
+    const bool hashes_a_block = static_cast<u64>(ctx.buffered_bytes) + length >= kSha1BlockBytes;
+    ScopeWipe wipe_w{w, hashes_a_block ? sizeof(w) : 0};
     ctx.length_bits += static_cast<u64>(length) * 8u;
 
     u32 i = 0;
@@ -105,13 +108,13 @@ void Sha1Update(Sha1Ctx& ctx, const u8* data, u32 length)
         i = take;
         if (ctx.buffered_bytes == kSha1BlockBytes)
         {
-            Sha1ProcessBlock(ctx, ctx.block);
+            Sha1ProcessBlock(ctx, ctx.block, w);
             ctx.buffered_bytes = 0;
         }
     }
     while (HasFullBlock(i, length, kSha1BlockBytes))
     {
-        Sha1ProcessBlock(ctx, data + i);
+        Sha1ProcessBlock(ctx, data + i, w);
         i += kSha1BlockBytes;
     }
     while (i < length)
@@ -125,12 +128,14 @@ void Sha1Final(Sha1Ctx& ctx, u8 out[kSha1DigestBytes])
     if (out == nullptr || ctx.buffered_bytes >= kSha1BlockBytes)
         return;
     // Append 0x80, zeros, then 64-bit big-endian length.
+    u32 w[80];
+    ScopeWipe wipe_w{w, sizeof(w)};
     ctx.block[ctx.buffered_bytes++] = 0x80;
     if (ctx.buffered_bytes > kSha1BlockBytes - 8)
     {
         while (ctx.buffered_bytes < kSha1BlockBytes)
             ctx.block[ctx.buffered_bytes++] = 0;
-        Sha1ProcessBlock(ctx, ctx.block);
+        Sha1ProcessBlock(ctx, ctx.block, w);
         ctx.buffered_bytes = 0;
     }
     while (ctx.buffered_bytes < kSha1BlockBytes - 8)
@@ -139,7 +144,7 @@ void Sha1Final(Sha1Ctx& ctx, u8 out[kSha1DigestBytes])
     {
         ctx.block[ctx.buffered_bytes++] = static_cast<u8>((ctx.length_bits >> (i * 8)) & 0xFFu);
     }
-    Sha1ProcessBlock(ctx, ctx.block);
+    Sha1ProcessBlock(ctx, ctx.block, w);
 
     for (u32 i = 0; i < 5; ++i)
     {
