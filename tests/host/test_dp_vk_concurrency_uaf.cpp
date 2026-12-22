@@ -821,10 +821,7 @@ struct HostProcess
         proc->as = as.get();
         g_host_current_process = proc.get();
     }
-    ~HostProcess()
-    {
-        g_host_current_process = nullptr;
-    }
+    ~HostProcess() { g_host_current_process = nullptr; }
     HostProcess(const HostProcess&) = delete;
     HostProcess& operator=(const HostProcess&) = delete;
 };

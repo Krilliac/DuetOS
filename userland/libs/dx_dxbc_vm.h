@@ -137,13 +137,13 @@
 #define DXBC_OP_USHR 85u
 #define DXBC_OP_UTOF 86u
 #define DXBC_OP_XOR 87u
-#define DXBC_OP_DCL_FIRST 88u /* dcl_resource */
-#define DXBC_OP_DCL_LAST 106u /* dcl_globalFlags */
+#define DXBC_OP_DCL_FIRST 88u         /* dcl_resource */
+#define DXBC_OP_DCL_LAST 106u         /* dcl_globalFlags */
 #define DXBC_OP_DERIV_RTX_COARSE 122u /* .. RTX_FINE, RTY_COARSE */
 #define DXBC_OP_DERIV_RTY_FINE 125u
 #define DXBC_OP_RCP 129u
 #define DXBC_OP_DCL_SM5_FIRST 143u /* dcl_stream */
-#define DXBC_OP_DCL_SM5_LAST 162u /* dcl_resource_structured */
+#define DXBC_OP_DCL_SM5_LAST 162u  /* dcl_resource_structured */
 #define DXBC_OP_DCL_GS_INSTANCE_COUNT 206u
 
 /* A typo above still compiles and round-trips through d3dcompiler, so the

@@ -108,10 +108,9 @@ HLSL subset is small:
   and STAT (node + token totals).
 
 The blob is wrapped in an `ID3DBlob` with the canonical COM
-shape (IUnknown + GetBufferPointer + GetBufferSize). v0
-downstream code in `d3d11.dll` still ignores the bytecode at
-draw time — the rasterizer remains pass-through —  but the
-compiler is real enough that:
+shape (IUnknown + GetBufferPointer + GetBufferSize).
+`d3d11.dll` and `d3d12.dll` run the bytecode in their shader VM
+(see [Known Limits](#known-limits)). Also:
 
 - A second compile of identical source produces a byte-exact
   blob (deterministic hash).

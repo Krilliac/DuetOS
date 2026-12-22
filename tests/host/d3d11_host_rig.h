@@ -101,7 +101,7 @@ static ID3D11BufferImpl* rig_bind_vertices(const RigVertex* v, UINT count)
 static void rig_quad(float z, float r, float g, float b)
 {
     const RigVertex v[6] = {
-        {{-1, 1, z, 1}, {r, g, b, 1}}, {{1, 1, z, 1}, {r, g, b, 1}},   {{1, -1, z, 1}, {r, g, b, 1}},
+        {{-1, 1, z, 1}, {r, g, b, 1}}, {{1, 1, z, 1}, {r, g, b, 1}},  {{1, -1, z, 1}, {r, g, b, 1}},
         {{-1, 1, z, 1}, {r, g, b, 1}}, {{1, -1, z, 1}, {r, g, b, 1}}, {{-1, -1, z, 1}, {r, g, b, 1}},
     };
     ID3D11BufferImpl* vb = rig_bind_vertices(v, 6);

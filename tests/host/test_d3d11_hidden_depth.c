@@ -34,11 +34,11 @@ static void bind_depth_state(int stencil, UINT ref)
 {
     UINT desc[13];
     memset(desc, 0, sizeof(desc));
-    desc[0] = 1;                      /* DepthEnable */
-    desc[1] = 1;                      /* D3D11_DEPTH_WRITE_MASK_ALL */
-    desc[2] = 2;                      /* LESS */
-    desc[3] = (UINT)stencil;          /* StencilEnable */
-    desc[4] = 0x0000FFFFu;            /* read / write masks */
+    desc[0] = 1;             /* DepthEnable */
+    desc[1] = 1;             /* D3D11_DEPTH_WRITE_MASK_ALL */
+    desc[2] = 2;             /* LESS */
+    desc[3] = (UINT)stencil; /* StencilEnable */
+    desc[4] = 0x0000FFFFu;   /* read / write masks */
     for (int f = 5; f < 13; f += 4)
     {
         desc[f] = desc[f + 1] = desc[f + 2] = 1; /* KEEP */

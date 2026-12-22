@@ -76,25 +76,25 @@ static void check_moved_numbers(void)
     W2A_EXPECT(g_st.r[0].c[0] == 3.0f);
 
     /* 7 continue, 8 continuec, 6 case: count to three, then break. */
-    W2A_EXPECT(RUN(OP(48, 1),                                     /* loop */
-                   OP(0, 7), DST(0), SRC(0), IMM(F(1.0f)),        /* add r0, r0, 1.0 */
-                   OP(49, 7), DST(1), SRC(0), IMM(F(3.0f)),       /* lt r1, r0, 3.0 */
-                   OP(8, 3) | TEST_NZ, 0x0010000Au, 1u,           /* continuec_nz r1.x */
-                   OP(2, 1),                                      /* break */
-                   OP(22, 1),                                     /* endloop */
+    W2A_EXPECT(RUN(OP(48, 1),                               /* loop */
+                   OP(0, 7), DST(0), SRC(0), IMM(F(1.0f)),  /* add r0, r0, 1.0 */
+                   OP(49, 7), DST(1), SRC(0), IMM(F(3.0f)), /* lt r1, r0, 3.0 */
+                   OP(8, 3) | TEST_NZ, 0x0010000Au, 1u,     /* continuec_nz r1.x */
+                   OP(2, 1),                                /* break */
+                   OP(22, 1),                               /* endloop */
                    RET) == DXBC_EXEC_OK);
     W2A_EXPECT(g_st.r[0].c[0] == 3.0f);
 }
 
 static void check_integer_ops(void)
 {
-    EXPECT_R0(F(1.0f), OP(1, 7), DST(0), IMM(0xFFFFFFFFu), IMM(F(1.0f))); /* and */
-    EXPECT_R0(0x0FF0u, OP(87, 7), DST(0), IMM(0x0F0Fu), IMM(0x00FFu));    /* xor */
-    EXPECT_R0(0x0FFFu, OP(60, 7), DST(0), IMM(0x0F0Fu), IMM(0x00FFu));    /* or */
-    EXPECT_R0(0xFFFFFF00u, OP(59, 5), DST(0), IMM(0xFFu));                /* not */
-    EXPECT_R0(5u, OP(30, 7), DST(0), IMM(7u), IMM((UINT)-2));             /* iadd */
-    EXPECT_R0(0x80000000u, OP(30, 7), DST(0), IMM(0x7FFFFFFFu), IMM(1u)); /* wraps */
-    EXPECT_R0((UINT)-7, OP(40, 5), DST(0), IMM(7u));                      /* ineg */
+    EXPECT_R0(F(1.0f), OP(1, 7), DST(0), IMM(0xFFFFFFFFu), IMM(F(1.0f)));    /* and */
+    EXPECT_R0(0x0FF0u, OP(87, 7), DST(0), IMM(0x0F0Fu), IMM(0x00FFu));       /* xor */
+    EXPECT_R0(0x0FFFu, OP(60, 7), DST(0), IMM(0x0F0Fu), IMM(0x00FFu));       /* or */
+    EXPECT_R0(0xFFFFFF00u, OP(59, 5), DST(0), IMM(0xFFu));                   /* not */
+    EXPECT_R0(5u, OP(30, 7), DST(0), IMM(7u), IMM((UINT)-2));                /* iadd */
+    EXPECT_R0(0x80000000u, OP(30, 7), DST(0), IMM(0x7FFFFFFFu), IMM(1u));    /* wraps */
+    EXPECT_R0((UINT)-7, OP(40, 5), DST(0), IMM(7u));                         /* ineg */
     EXPECT_R0((UINT)-1, OP(35, 9), DST(0), IMM((UINT)-3), IMM(2u), IMM(5u)); /* imad */
     EXPECT_R0(11u, OP(82, 9), DST(0), IMM(3u), IMM(2u), IMM(5u));            /* umad */
     EXPECT_R0(3u, OP(36, 7), DST(0), IMM((UINT)-3), IMM(3u));                /* imax */
@@ -128,8 +128,8 @@ static void check_integer_ops(void)
     EXPECT_R0(0xFFFFFFFFu, OP(78, 8), DST(0), NUL, IMM(17u), IMM(0u));
 
     /* A minus on an integer operand is an integer negate, not a sign-bit flip. */
-    EXPECT_R0(4u, OP(54, 5), DST(1), IMM(3u),       /* mov r1, 3 */
-              OP(30, 8), DST(0), IMM(7u), NEG(1));  /* iadd r0, 7, -r1 */
+    EXPECT_R0(4u, OP(54, 5), DST(1), IMM(3u),      /* mov r1, 3 */
+              OP(30, 8), DST(0), IMM(7u), NEG(1)); /* iadd r0, 7, -r1 */
 
     /* Integer results are not clamped to 0..1. */
     EXPECT_R0(5u, OP(30, 7) | SATURATE, DST(0), IMM(3u), IMM(2u));

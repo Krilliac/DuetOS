@@ -72,18 +72,18 @@ static unsigned int DuetGlPixelLayout(unsigned int format, unsigned int type, Du
         unsigned char comps;
         unsigned char chan[4];
     } kFormats[] = {
-        {0x1902u, 1, {DUET_GL_CH_DEPTH, 0, 0, 0}},                                  /* GL_DEPTH_COMPONENT */
-        {0x1903u, 1, {DUET_GL_CH_R, 0, 0, 0}},                                      /* GL_RED */
-        {0x1904u, 1, {DUET_GL_CH_G, 0, 0, 0}},                                      /* GL_GREEN */
-        {0x1905u, 1, {DUET_GL_CH_B, 0, 0, 0}},                                      /* GL_BLUE */
-        {0x1906u, 1, {DUET_GL_CH_A, 0, 0, 0}},                                      /* GL_ALPHA */
-        {0x1907u, 3, {DUET_GL_CH_R, DUET_GL_CH_G, DUET_GL_CH_B, 0}},                /* GL_RGB */
-        {0x1908u, 4, {DUET_GL_CH_R, DUET_GL_CH_G, DUET_GL_CH_B, DUET_GL_CH_A}},     /* GL_RGBA */
-        {0x1909u, 1, {DUET_GL_CH_LUM, 0, 0, 0}},                                    /* GL_LUMINANCE */
-        {0x190Au, 2, {DUET_GL_CH_LUM, DUET_GL_CH_A, 0, 0}},                         /* GL_LUMINANCE_ALPHA */
-        {0x80E0u, 3, {DUET_GL_CH_B, DUET_GL_CH_G, DUET_GL_CH_R, 0}},                /* GL_BGR */
-        {0x80E1u, 4, {DUET_GL_CH_B, DUET_GL_CH_G, DUET_GL_CH_R, DUET_GL_CH_A}},     /* GL_BGRA */
-        {0x8227u, 2, {DUET_GL_CH_R, DUET_GL_CH_G, 0, 0}},                           /* GL_RG */
+        {0x1902u, 1, {DUET_GL_CH_DEPTH, 0, 0, 0}},                              /* GL_DEPTH_COMPONENT */
+        {0x1903u, 1, {DUET_GL_CH_R, 0, 0, 0}},                                  /* GL_RED */
+        {0x1904u, 1, {DUET_GL_CH_G, 0, 0, 0}},                                  /* GL_GREEN */
+        {0x1905u, 1, {DUET_GL_CH_B, 0, 0, 0}},                                  /* GL_BLUE */
+        {0x1906u, 1, {DUET_GL_CH_A, 0, 0, 0}},                                  /* GL_ALPHA */
+        {0x1907u, 3, {DUET_GL_CH_R, DUET_GL_CH_G, DUET_GL_CH_B, 0}},            /* GL_RGB */
+        {0x1908u, 4, {DUET_GL_CH_R, DUET_GL_CH_G, DUET_GL_CH_B, DUET_GL_CH_A}}, /* GL_RGBA */
+        {0x1909u, 1, {DUET_GL_CH_LUM, 0, 0, 0}},                                /* GL_LUMINANCE */
+        {0x190Au, 2, {DUET_GL_CH_LUM, DUET_GL_CH_A, 0, 0}},                     /* GL_LUMINANCE_ALPHA */
+        {0x80E0u, 3, {DUET_GL_CH_B, DUET_GL_CH_G, DUET_GL_CH_R, 0}},            /* GL_BGR */
+        {0x80E1u, 4, {DUET_GL_CH_B, DUET_GL_CH_G, DUET_GL_CH_R, DUET_GL_CH_A}}, /* GL_BGRA */
+        {0x8227u, 2, {DUET_GL_CH_R, DUET_GL_CH_G, 0, 0}},                       /* GL_RG */
     };
     static const struct
     {
@@ -93,18 +93,18 @@ static unsigned int DuetGlPixelLayout(unsigned int format, unsigned int type, Du
         unsigned char comps;
         unsigned char bits[4];
     } kPacked[] = {
-        {0x8032u, 1, 0, 3, {3, 3, 2, 0}},     /* GL_UNSIGNED_BYTE_3_3_2 */
-        {0x8362u, 1, 1, 3, {3, 3, 2, 0}},     /* GL_UNSIGNED_BYTE_2_3_3_REV */
-        {0x8363u, 2, 0, 3, {5, 6, 5, 0}},     /* GL_UNSIGNED_SHORT_5_6_5 */
-        {0x8364u, 2, 1, 3, {5, 6, 5, 0}},     /* GL_UNSIGNED_SHORT_5_6_5_REV */
-        {0x8033u, 2, 0, 4, {4, 4, 4, 4}},     /* GL_UNSIGNED_SHORT_4_4_4_4 */
-        {0x8365u, 2, 1, 4, {4, 4, 4, 4}},     /* GL_UNSIGNED_SHORT_4_4_4_4_REV */
-        {0x8034u, 2, 0, 4, {5, 5, 5, 1}},     /* GL_UNSIGNED_SHORT_5_5_5_1 */
-        {0x8366u, 2, 1, 4, {5, 5, 5, 1}},     /* GL_UNSIGNED_SHORT_1_5_5_5_REV */
-        {0x8035u, 4, 0, 4, {8, 8, 8, 8}},     /* GL_UNSIGNED_INT_8_8_8_8 */
-        {0x8367u, 4, 1, 4, {8, 8, 8, 8}},     /* GL_UNSIGNED_INT_8_8_8_8_REV */
-        {0x8036u, 4, 0, 4, {10, 10, 10, 2}},  /* GL_UNSIGNED_INT_10_10_10_2 */
-        {0x8368u, 4, 1, 4, {10, 10, 10, 2}},  /* GL_UNSIGNED_INT_2_10_10_10_REV */
+        {0x8032u, 1, 0, 3, {3, 3, 2, 0}},    /* GL_UNSIGNED_BYTE_3_3_2 */
+        {0x8362u, 1, 1, 3, {3, 3, 2, 0}},    /* GL_UNSIGNED_BYTE_2_3_3_REV */
+        {0x8363u, 2, 0, 3, {5, 6, 5, 0}},    /* GL_UNSIGNED_SHORT_5_6_5 */
+        {0x8364u, 2, 1, 3, {5, 6, 5, 0}},    /* GL_UNSIGNED_SHORT_5_6_5_REV */
+        {0x8033u, 2, 0, 4, {4, 4, 4, 4}},    /* GL_UNSIGNED_SHORT_4_4_4_4 */
+        {0x8365u, 2, 1, 4, {4, 4, 4, 4}},    /* GL_UNSIGNED_SHORT_4_4_4_4_REV */
+        {0x8034u, 2, 0, 4, {5, 5, 5, 1}},    /* GL_UNSIGNED_SHORT_5_5_5_1 */
+        {0x8366u, 2, 1, 4, {5, 5, 5, 1}},    /* GL_UNSIGNED_SHORT_1_5_5_5_REV */
+        {0x8035u, 4, 0, 4, {8, 8, 8, 8}},    /* GL_UNSIGNED_INT_8_8_8_8 */
+        {0x8367u, 4, 1, 4, {8, 8, 8, 8}},    /* GL_UNSIGNED_INT_8_8_8_8_REV */
+        {0x8036u, 4, 0, 4, {10, 10, 10, 2}}, /* GL_UNSIGNED_INT_10_10_10_2 */
+        {0x8368u, 4, 1, 4, {10, 10, 10, 2}}, /* GL_UNSIGNED_INT_2_10_10_10_REV */
     };
     unsigned int f = 0u;
     while (f < sizeof(kFormats) / sizeof(kFormats[0]) && kFormats[f].format != format)

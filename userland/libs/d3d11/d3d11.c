@@ -24,9 +24,9 @@
  *   - Software (driver types NULL / SOFTWARE / WARP, or any vk
  *     setup failure): the shared dx_raster.h path, unchanged.
  *
- * App-supplied HLSL bytecode is still ignored at draw time on both
- * back ends — vertices are pass-through position + per-vertex
- * colour. Unimplemented vtable slots return DX_S_OK via the shared
+ * App-supplied shader bytecode runs in ../dx_dxbc_vm.h on the software
+ * path; the Vulkan path only takes draws that need no shader.
+ * Unimplemented vtable slots return DX_S_OK via the shared
  * dx_stub_hresult so apps proceed past `if (FAILED(hr))` checks
  * and reach the clear/draw/present path that IS wired.
  *

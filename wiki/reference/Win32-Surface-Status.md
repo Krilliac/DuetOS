@@ -3776,9 +3776,8 @@ above and are deliberately absent from this list.
 - **HLSL / DXC compiler** — `D3DCompile` / `D3DCompile2` are
   real in `userland/libs/d3dcompiler/`: lex + parse + DXBC-
   shaped blob emission. `D3DCompileFromFile` and the full DXIL
-  toolchain are still missing, and the d3d11/d3d12 draw path
-  still ignores the bytecode (closest the GPU gets is the
-  pass-through rasterizer in `dx_raster.h`).
+  toolchain are still missing. The bytecode runs on the CPU
+  (`dx_dxbc_vm.h`), not on a GPU.
 - **Real GPU drivers** — DXGK / WDDM, vendor-specific kernel
   miniports (NVIDIA, AMD, Intel). Our "GPU" is a CPU
   rasterizer.
