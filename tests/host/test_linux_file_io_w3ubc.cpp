@@ -890,8 +890,8 @@ void OpenDuetFs(u32 fd, u32 flags, u32 size_mirror)
 // cluster for ones on a FAT32 volume: for exFAT volume 0 the system disk.
 void TestWriteToReadOnlyTierNeverReachesFat32()
 {
-    for (const u8 backing : {core::Process::kLinuxFdBackingExt4, core::Process::kLinuxFdBackingNtfs,
-                             core::Process::kLinuxFdBackingExfat})
+    for (const u8 backing :
+         {core::Process::kLinuxFdBackingExt4, core::Process::kLinuxFdBackingNtfs, core::Process::kLinuxFdBackingExfat})
     {
         for (const u32 mode : {0x1u, 0x2u, 0x3u})
         {

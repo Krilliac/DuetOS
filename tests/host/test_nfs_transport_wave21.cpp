@@ -114,13 +114,13 @@ struct ScriptedNetBackend
     u32 eagain_every_n = 0u; // if > 0, return -11 every Nth recv call
     u32 recv_counter = 0u;
     u32 send_counter = 0u;
-    u32 connect_counter = 0u; // connects the server accepted
-    u32 refused_counter = 0u; // connects it refused
-    u64 refuse_until = 0u;    // refuse every connect before this tick
-    u64 silent_until = 0u;    // no answer to a connect before this tick: it waits, then fails
+    u32 connect_counter = 0u;         // connects the server accepted
+    u32 refused_counter = 0u;         // connects it refused
+    u64 refuse_until = 0u;            // refuse every connect before this tick
+    u64 silent_until = 0u;            // no answer to a connect before this tick: it waits, then fails
     std::function<void()> on_refused; // runs inside a refused connect
     bool killed = false;              // the calling task has a pending kill
-    u32 eof_recvs = 0u;       // answer this many TCP receives with EOF
+    u32 eof_recvs = 0u;               // answer this many TCP receives with EOF
     u32 drop_first_n_sends = 0u;
     bool silent_mode = false;
     bool flood_wrong_xid = false;
