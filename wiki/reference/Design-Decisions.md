@@ -19149,6 +19149,9 @@ Rejected:
   coreutils, Python and Go fall back to read + write, so nothing fails, and
   the generic path belongs with `sendfile`.
 - `EINVAL` or `EIO` for those pairs: callers treat them as real errors.
+- Comparing the identities two descriptors hold to find overlapping ranges: a
+  file opened on either side of a rename has two. `Fat32SameFileAtSlots` asks
+  where both are now, in one volume-lock hold.
 
 ## 2026-12-21 - Linux inode numbers come from the backend's own identity
 
@@ -19164,6 +19167,9 @@ Rejected:
   `tail -F` and Python's `WatchedFileHandler` kept using the old file.
 - The slot the descriptor was opened with: `fstat` and `stat` of a renamed file
   would disagree.
+- These live numbers as file-lock keys: a rename would change the key of a held
+  lock, and `LOCK_UN` or `close` would miss it. Locks use what the descriptor
+  had at open (`LockKeyOf`).
 - The first cluster for FAT32 files: 0 for every empty file, and it changes on
   the first write, so `tail -F` and editors would see a new file.
 - A hash of the path for every backend: a rename would change `/tmp` numbers,

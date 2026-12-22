@@ -334,7 +334,7 @@ kernel honours `PT_INTERP` and maps the interpreter (see
 | `sendfile` | Both descriptors are judged by what they are, not by number: a file `dup2`'d onto fd 0..2 works as input or output. With a NULL offset a seekable input is read at its file position and the position moves by the bytes the output accepted, so a short write to a full pipe loses nothing on the retry. One call moves at most `0x7ffff000` bytes (`kLinuxMaxRwCount`, Linux `MAX_RW_COUNT`). A pending kill or a deliverable signal ends it after the current 4 KiB chunk with the count so far, and it yields the CPU every 16 chunks: a syscall runs with interrupts off, so an endless source (`/dev/zero`) would otherwise hold the CPU. |
 | `st_dev` / `st_ino` | One pair per file, the same from path stat, `fstat` and a directory descriptor (`linux_file_id.h`): RamVol the node id of any kind of node, a FAT32 file its directory slot and the slot's generation (so an empty file has one, the first write keeps it, and a new file that takes a freed slot gets another), a FAT32 directory its first cluster, a built-in file a hash of its path, DuetFS / ext4 / NTFS the node number. `cp`, `tar`, `find` and `rm -r` compare them. For a FAT32 file renamed while open, `fstat` reports the number `stat` gives for the new name; one unlinked while open keeps its number and no new file gets it, so log followers that compare the two see a rotation. GAP: a rename changes a FAT32 file's number, and a remount may; DuetFS frees the node of a file unlinked while open, so a new file can get its number; exFAT reports the first cluster (0 for an empty file); `getdents64` `d_ino` is not the same number. Host tests: `test_w3u_bd_ramvol_wiring`, `test_linux_fat32_create_open`. |
 | `open(O_CREAT)` on FAT32 | The empty file exists when the call returns (`Fat32CreateEmptyAtPath`: check, create and read-back in one volume-lock hold), so `close` without a write leaves it, of two `O_EXCL` openers one gets `-EEXIST`, and a missing parent is `-ENOENT` from `open`, a full volume `-ENOSPC`, a name FAT32 cannot store `-EINVAL`. The descriptor names it by slot identity from the start; `IN_CREATE` is published there. Host test: `test_linux_fat32_create_open`; smoke: `[synfs] creat PASS`. |
-| `copy_file_range` | Copies between two files of one FAT32 volume, any volume, each named by its slot identity (a rename does not redirect it). GAP: every other pair, `/tmp` and DuetFS included, is `-EXDEV`, on which callers fall back to read + write. A write-only input, a read-only output or an `O_APPEND` output is `-EBADF`; an output offset past the end is `-EINVAL` (no holes on FAT32, as for `write`). Overlapping ranges of one file copy tail first. Mappings of the output see the new bytes. Host test: `test_linux_copy_file_range`. |
+| `copy_file_range` | Copies between two files of one FAT32 volume, any volume, each named by its slot identity (a rename does not redirect it). GAP: every other pair, `/tmp` and DuetFS included, is `-EXDEV`, on which callers fall back to read + write. A write-only input, a read-only output or an `O_APPEND` output is `-EBADF`; an output offset past the end is `-EINVAL` (no holes on FAT32, as for `write`). Overlapping ranges of one file copy tail first, also when the two descriptors were opened on either side of a rename (`Fat32SameFileAtSlots`). Mappings of the output see the new bytes. Host test: `test_linux_copy_file_range`. |
 | `ioctl` on any fd | `FIONBIO` sets or clears `O_NONBLOCK` on the open file description, `FIOCLEX` / `FIONCLEX` the close-on-exec flag. `FIONREAD` is the bytes a read could return now: pipe ring count, live file or memfd size minus the position, inotify record sizes. A descriptor without a count (eventfd, timerfd, epoll, directory, `/dev/null`) is `-ENOTTY`. GAP: a socket is `-ENOTTY` too, never a false 0. Host test: `test_linux_ioctl_generic`. |
 | `exit` / `exit_group` | `exit` ends only the calling thread; `exit_group` ends the whole process through the native process-wide kill (`sched::SchedKillByProcess`). The group exit status is write-once: the first group termination fixes it. |
 
@@ -421,11 +421,15 @@ kernel honours `PT_INTERP` and maps the interpreter (see
   `g_all_tasks_head` are treated as dead). Files are keyed by
   `(st_dev, st_ino)` (with volume disambiguation, path hash for Ramfs constant
   inode / `ino == 0` with non-empty path, and OFD key for anonymous objects;
-  a FAT32 file by `(slot_pos, slot_gen)`, which `open(O_CREAT)` already gives
-  an empty file). `F_OFD_*` (36/37/38)
+  a FAT32 file by the `(slot_pos, slot_gen)` its descriptor was opened with,
+  which `open(O_CREAT)` already gives an empty file; a directory by the number
+  and volume it had when the descriptor was opened, so a rename strands no
+  lock). `F_OFD_*` (36/37/38)
   return `-EINVAL` explicitly without warning. A full table returns `-ENOLCK`
   atomically. GAP: waiters poll once per tick, no `EDEADLK`, no adjacent-range
-  coalescing, and `dup2`/`close_range`/exec-cloexec do not drop POSIX locks.
+  coalescing, `dup2`/`close_range`/exec-cloexec do not drop POSIX locks, and
+  locks on a FAT32 file do not exclude between a descriptor opened before a
+  rename of the file and one opened after it.
   Host tests: `test_linux_file_locks`, `test_linux_file_locks_handlers`.
   Smoke: `[synfs] flock PASS`.
 - **vfork and membarrier (L10b)** — `vfork(2)` and `clone(CLONE_VFORK)` create
