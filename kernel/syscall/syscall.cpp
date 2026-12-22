@@ -78,6 +78,7 @@
 #include "util/random.h"
 #include "mm/kheap.h"
 #include "net/dgram_stage.h"
+#include "net/dns_resolve.h"
 #include "fs/vfs.h"
 #include "mm/address_space.h"
 #include "mm/frame_allocator.h"
@@ -3554,48 +3555,17 @@ void SyscallDispatch(arch::TrapFrame* frame)
                 rv = -100;
                 break;
             }
-            // Each query carries a receipt (transaction id + this caller's
-            // PID) and only that receipt's answer is accepted, so a resolver
-            // racing in another process can never hand us its IP. When a
-            // later query supersedes ours, re-query (bounded) instead of
-            // waiting out the timeout for an answer that will never land.
-            constexpr u32 kResolveTickBudget = 300;
-            constexpr u32 kResolveMaxAttempts = 4;
-            ::duetos::net::DnsResult dns{};
-            bool started = false;
-            u32 ticks = 0;
-            for (u32 attempt = 0; attempt < kResolveMaxAttempts && !dns.resolved && ticks < kResolveTickBudget;
-                 ++attempt)
+            constexpr u64 kResolveTickBudget = 300;
+            ::duetos::net::Ipv4Address ip{};
+            const auto resolved =
+                ::duetos::net::NetDnsResolveA(iface_index, config.dns, host, caller_pid, kResolveTickBudget, &ip);
+            if (resolved != ::duetos::net::DnsResolveStatus::Ok)
             {
-                ::duetos::net::DnsQueryReceipt receipt = ::duetos::net::kInvalidDnsQueryReceipt;
-                if (!::duetos::net::NetDnsQueryA(iface_index, config.dns, host, caller_pid, &receipt))
-                {
-                    // Another query is mid-publication; give it a tick.
-                    ::duetos::sched::SchedSleepTicks(1);
-                    ++ticks;
-                    continue;
-                }
-                started = true;
-                while (ticks < kResolveTickBudget)
-                {
-                    dns = ::duetos::net::NetDnsResultWait(receipt, 1);
-                    ++ticks;
-                    if (dns.resolved || dns.superseded)
-                        break;
-                }
-            }
-            if (!started)
-            {
-                rv = -22;
+                rv = (resolved == ::duetos::net::DnsResolveStatus::NotSent) ? -22 : -110;
                 break;
             }
-            if (!dns.resolved)
-            {
-                rv = -110;
-                break;
-            }
-            const u32 be = (u32(dns.ip.octets[0])) | (u32(dns.ip.octets[1]) << 8) | (u32(dns.ip.octets[2]) << 16) |
-                           (u32(dns.ip.octets[3]) << 24);
+            const u32 be = (u32(ip.octets[0])) | (u32(ip.octets[1]) << 8) | (u32(ip.octets[2]) << 16) |
+                           (u32(ip.octets[3]) << 24);
             if (!mm::CopyToUser(reinterpret_cast<void*>(frame->rdx), &be, sizeof(be)))
             {
                 rv = -14;
