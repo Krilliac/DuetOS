@@ -178,6 +178,13 @@ belongs at the call site. `flags` must be zero and the returned
 descriptor is close-on-exec, matching `pidfd_getfd(2)`. States 2
 (regular file), 11 (dirfd) and 14 (memfd) stay unshareable.
 
+**A directory fd stays in its process.** Its snapshot is a slot of the
+process that opened it, so `sendmsg(SCM_RIGHTS)` refuses it with `EINVAL`
+before sending anything (Linux would pass it), and `epoll_ctl` refuses it
+with `EPERM`, as Linux does. The check is `ipc::KFileIsOwnerBound`. The
+`KFile` also holds a reference on its owner, so a short hold elsewhere can
+be the last one to let go.
+
 **SysV shm isolation.** An `IPC_PRIVATE` (`key == 0`) shared-memory segment
 carries no sharing token, so `shmat` refuses attach from any pid other than
 the creator — a co-resident ELF can no longer brute-force `shmid` 1..8 to map

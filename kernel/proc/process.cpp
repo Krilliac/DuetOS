@@ -5907,9 +5907,9 @@ bool OfdRetainLocked(u16 ofd)
 
 constexpr u64 kLinuxFdKFileRights =
     ::duetos::ipc::kHandleRightDuplicate | ::duetos::ipc::kHandleRightTransfer | ::duetos::ipc::kHandleRightDestroy;
-// Owner-bound KFiles (e.g. DirSnapshot whose destroy callback touches raw
-// `Process* owner->win32_dirs[]`) MUST NEVER carry kHandleRightTransfer so
-// ServiceEndpointIngress / ObjectTransferExport cannot outlive `owner`.
+// Owner-bound KFiles (e.g. DirSnapshot whose destroy callback works on
+// `owner->win32_dirs[]`) MUST NEVER carry kHandleRightTransfer: no other
+// process can use them through ServiceEndpointIngress / ObjectTransferExport.
 constexpr u64 kLinuxFdOwnerBoundKFileRights = ::duetos::ipc::kHandleRightDuplicate | ::duetos::ipc::kHandleRightDestroy;
 
 u64 LinuxFdRightsForKFile(const ::duetos::ipc::KObject* obj)

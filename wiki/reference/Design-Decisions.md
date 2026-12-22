@@ -937,11 +937,10 @@ get an inline "superseded by <commit>" note and stay.
   processes — `pidfd_splice.cpp:207` refuses state 11 in
   `pidfd_getfd`, and `syscall_clone.cpp` (DoFork) closes every
   inherited dirfd slot in the child immediately after
-  `LinuxFdInheritFromParent`. The owner pointer is therefore
-  pinned to the same Process for every reference of every
-  KFile. No `ProcessRetain` / refcount bump on the owner is
-  needed; keeping the pointer non-owning avoids the cycle the
-  full retain shape would introduce.
+  `LinuxFdInheritFromParent`. The owner pointer was not counted
+  at first, on the assumption that this pins it; since
+  2026-12-21 the KFile retains its owner (see "A KFile retains
+  the process that owns its storage").
 - **Process-exit ordering:** moved `HandleTableDrain` BEFORE
   the `win32_dirs[]` sweep in `ProcessRelease`. Drain fires
   every live KFile destroy (including dirfd's owner-aware
@@ -19323,3 +19322,14 @@ Rejected:
 - First-fit fallback (what the curated preload did): the address is the same in every process.
 - A scan over all of user space from a random start: a 64-bit DLL could land terabytes away, and 32-bit relocations in a low image would truncate.
 - Negative relocation deltas to use the space below the preferred base: `DllLoad` takes an unsigned delta and nothing needs that space.
+
+### A KFile retains the process that owns its storage (2026-12-21, s-dirfd-owner)
+
+- `KFileCreateWithOwner` takes one strong `Process` reference; `KFileDestroy` drops it after the release callback and after freeing the KFile. Whoever holds the last KFile reference, the callback finds a valid process. There is no cycle, for the reason a pidfd has none: the fd table is drained when the last task exits, not when the last reference goes.
+- Every path that shares or stores descriptors refuses an owner-bound file all the same (`ipc::KFileIsOwnerBound`): `sendmsg(SCM_RIGHTS)` answers `EINVAL` before anything is sent, `epoll_ctl` answers `EPERM`, and `fork`, `pidfd_getfd` and object transfer keep their own checks.
+- The exit sweep (`fs::DirSnapshotCloseAll`) closes each slot under `win32_file_lock`, like every other close.
+
+Rejected:
+- Only the refusals: each new holder of a KFile would have to remember the rule, and two did not.
+- Only the reference: a queued message or a watch would keep an exited process's header for a descriptor nobody else can use.
+- Moving the snapshot into the KFile: the Win32 directory handles use the same `win32_dirs[]` slots, so there would be two storage paths.
