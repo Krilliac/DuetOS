@@ -146,9 +146,10 @@ See [CPU Topology](CPU-Topology.md) for the consumer side.
 
 - **HPET** — the HPET base address feeds the
   [time](Time.md#clocksource-selection) clocksource layer. Without an
-  HPET the clocksource is deferred until the TSC rate is measured
-  (`TimekeeperAdoptLateTscRate`). `MonotonicNs()` reads 0 until then; the
-  boot does not panic.
+  HPET the TSC is the clocksource, with its rate from CPUID, the
+  hypervisor leaf or the ACPI PM timer. Only if none of these gives a rate
+  is the clocksource deferred to `TimekeeperAdoptLateTscRate`, and
+  `MonotonicNs()` reads 0 until then. The boot does not panic.
 - **MCFG** — the PCI Express Enhanced Configuration Access Mechanism
   base. [`kernel/drivers/pci/pci.cpp`](../../kernel/drivers/pci/pci.cpp)
   uses it to do MMIO config-space reads instead of falling back to

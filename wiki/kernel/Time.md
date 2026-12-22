@@ -4,8 +4,8 @@
 >
 > **Execution context:** Kernel — IRQ-safe reads, task-context writes
 >
-> **Maturity:** v0 — HPET monotonic + CMOS wall-clock; TSC opportunistic;
-> timezone editor active
+> **Maturity:** v0 — invariant TSC primary with HPET fallback; CMOS
+> wall-clock; timezone editor active
 
 ## Overview
 
@@ -20,7 +20,7 @@ Wall clock + monotonic + tick count
                 |
         kernel/time/clocksource.{h,cpp}  <-- pluggable monotonic backend
                 |
-        HPET (primary) | TSC (calibrated) | tick (watchdog fallback)
+        TSC (primary when invariant) | HPET | tick (watchdog fallback)
 ```
 
 TSC rate fallback chain (`TimekeeperInit`): bounded HPET calibration, CPUID
@@ -60,7 +60,8 @@ boot and picks the best:
 1. **TSC** (rating 300) — an invariant TSC
    (`CPUID.80000007:EDX[8]`) with a known rate becomes the primary
    clocksource. There is no calibration-tolerance check, and per-CPU TSC
-   skew is not corrected.
+   skew is not corrected. Without an HPET, a TSC with a known rate is
+   used even if it is not invariant.
 2. **HPET** (rating 250) — primary when the TSC cannot be used; one global
    counter that every CPU sees identically.
 3. **No source** — if neither HPET nor a TSC rate is available, no
@@ -165,7 +166,7 @@ after a resume, while monotonic time continues where it stopped.
 ## Timezone
 
 [`timezone.h`](../../kernel/time/timezone.h) keeps a signed UTC offset in
-minutes plus a DST step toggle. It is editable in Settings > Date/Time
+minutes; there is no DST support. It is editable in Settings > Date/Time
 (keys `[` `]` `,` `.` and `Z`;
 [`kernel/apps/settings_datetime.cpp`](../../kernel/apps/settings_datetime.cpp)).
 The kernel logs and RTC writes always use UTC. Only the LOCAL row in
