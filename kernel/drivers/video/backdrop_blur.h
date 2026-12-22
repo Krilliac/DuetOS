@@ -23,6 +23,7 @@
  */
 
 #include "drivers/video/blend_math.h"
+#include "drivers/video/contrast.h"
 #include "util/types.h"
 
 namespace duetos::drivers::video
@@ -509,8 +510,10 @@ constexpr u32 SaturatingLightenRgb(u32 rgb, u32 amount)
 ///     - Hover on Min/Max: sheer glass highlight wash (scaled by
 ///       `hover_lift_alpha`) with high-contrast glyph and top sheen.
 /// - Flat palettes (`aurora_glass == false`):
-///     - Preserves historical opaque `title_rgb` / `close_btn_rgb` fill +
-///       48-step hover lighten + 1-px border + white glyph bit-for-bit.
+///     - Opaque `title_rgb` / `close_btn_rgb` fill + 48-step hover lighten +
+///       1-px border. The glyph is white where that reaches 3:1 on the fill
+///       (WCAG 2.x, 1.4.11), else the readable ink: dark on the yellow of the
+///       high-contrast theme.
 constexpr TitlebarButtonVisual ComputeAuroraTitlebarButtonVisual(TitlebarButtonKind kind, bool aurora_glass,
                                                                  bool hovered, u32 title_rgb, u32 close_btn_rgb,
                                                                  u8 hover_lift_alpha)
@@ -520,7 +523,8 @@ constexpr TitlebarButtonVisual ComputeAuroraTitlebarButtonVisual(TitlebarButtonK
         const u32 base =
             (kind == TitlebarButtonKind::Close) ? (close_btn_rgb & 0x00FFFFFFu) : (title_rgb & 0x00FFFFFFu);
         const u32 fill = hovered ? SaturatingLightenRgb(base, 48u) : base;
-        return {true, false, true, false, fill, 0x00FFFFFFu, 0u};
+        const u32 glyph = PickReadableInk(0x00FFFFFFu, fill, fill, kContrastGraphicMinX1000);
+        return {true, false, true, false, fill, glyph, 0u};
     }
 
     const bool light_glass = ChromeRgbLuma(title_rgb) > 128u;
