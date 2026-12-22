@@ -12061,3 +12061,17 @@ target_compile_definitions(test_pe32_cxx_frame PRIVATE DUETOS_HOST_TEST=1)
 
 # fx-dll-base: the shared DLL base picker (kernel/loader/dll_base_picker.h).
 add_host_test(dll_base_picker)
+
+# s-lease-unmap: a refused unmap never frees memory.
+# The production io_uring.cpp over a page-table model that refuses leased pages, and the part of execve that drops the
+# old image.
+add_host_test(iouring_refused_unmap)
+target_compile_definitions(test_iouring_refused_unmap PRIVATE DUETOS_HOST_TEST=1)
+target_sources(test_iouring_refused_unmap PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/fs/io_uring.cpp")
+fuvm_extract_span(
+    iouring_refused_unmap
+    subsystems/linux/syscall.cpp
+    "    caller->stack = {};"
+    "    mm::AddressSpaceClearUserMappings(caller->as);"
+    iru_exec_drop_old_image
+)
