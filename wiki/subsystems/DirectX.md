@@ -293,6 +293,9 @@ D3D11 Vulkan back-end limits (v0):
   into the user-heap back buffer at flush, because
   `SYS_GDI_BITBLT` (correctly) rejects kernel-half pointers. One
   w*h*4 copy per present.
+- **Window smaller than the back buffer** — the picture is cropped,
+  not scaled. `SYS_GDI_BITBLT` has no stride argument, so the DLL
+  always sends full-width rows and the compositor clips them.
 - **D3D12 next** — d3d12.dll still paints in userland; the DXGI
   factory's own swap chains are also unchanged.
 

@@ -543,22 +543,19 @@ static inline int dx_bb_present(const DxBackBuffer* bb)
         return 0;
     if (!bb->hwnd)
         return 1;
-    /* If the window has resized, our buffer is the wrong size;
-     * crop to what fits. SYS_GDI_BITBLT will reject anything
-     * larger than kWinBlitMaxPx so we additionally clamp. */
+    /* SYS_GDI_BITBLT reads w * h contiguous pixels: it takes no stride, so the
+     * width must stay the width of our rows. The compositor clips to the client
+     * rectangle. Dropping whole rows at the bottom is safe and saves the copy. */
     DxRect r;
     dx_memzero(&r, sizeof(r));
-    int w = (int)bb->width, h = (int)bb->height;
+    int h = (int)bb->height;
     if (dx_win_get_rect(bb->hwnd, &r))
     {
-        int cw = r.right - r.left;
         int ch = r.bottom - r.top;
-        if (cw > 0 && cw < w)
-            w = cw;
         if (ch > 0 && ch < h)
             h = ch;
     }
-    return dx_gdi_bitblt(bb->hwnd, 0, 0, w, h, bb->pixels);
+    return dx_gdi_bitblt(bb->hwnd, 0, 0, (int)bb->width, h, bb->pixels);
 }
 
 #endif /* DUETOS_DX_SHARED_H */
