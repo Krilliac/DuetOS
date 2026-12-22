@@ -510,7 +510,7 @@ operator-facing surface with two trigger points:
   [Shell Commands](../reference/Shell-Commands.md) reference for the
   full subcommand grid.
 - **Process-exit attribution.** `LeakDetectorReportProcessExit()` is
-invoked from `TeardownProcessRuntimeResources()` when the last task of
+  invoked from `TeardownProcessRuntimeResources()` when the last task of
   the process exits. If any per-process resource (kobject handles, Win32
   handle slots, ticks over budget, future GPU residue) is still live
   then, the detector emits one `KLOG_WARN` line and
@@ -540,7 +540,7 @@ slices land.
 - **IRQ-safe `KMalloc` / `KFree` shipped** — every allocator-
   family mutation runs under `KheapIrqOff` / `FramePoolIrqOff` /
   the slab cache's `IrqOff`, which save and restore the local
-CPU's IFLAGS. The frame allocator and kheap are still single-lock;
+  CPU's IFLAGS. The frame allocator and kheap are still single-lock;
   a per-CPU split is the next layer once a profile demands it.
 - **No 2 MiB / 1 GiB PS support for new mappings** — straightforward
   add when the framebuffer driver demands it.
