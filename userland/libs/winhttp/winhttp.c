@@ -69,6 +69,14 @@ static void whttp_set_last_error(DWORD err)
     (void)discard;
 }
 
+/* SYS_GETLASTERROR = 9, for the exports that return the error code itself. */
+static DWORD whttp_get_last_error(void)
+{
+    long long rv;
+    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)9) : "memory");
+    return (DWORD)rv;
+}
+
 static long long winhttp_sock_op(long long op, long long a1, long long a2, long long a3, long long a4, long long a5)
 {
     long long rv;
@@ -1357,7 +1365,8 @@ __declspec(dllexport) DWORD WinHttpReadDataEx(HANDLE h, void* buf, DWORD cb, DWO
     (void)flags;
     (void)prop_buf_size;
     (void)prop_buf;
-    return WinHttpReadData(h, buf, cb, read) ? 0 : 1;
+    /* The result is a Win32 error code, ERROR_SUCCESS (0) included. */
+    return WinHttpReadData(h, buf, cb, read) ? 0 : whttp_get_last_error();
 }
 
 /* WinHttpWriteData — transmit streamed request-body bytes on the live request
