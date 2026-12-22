@@ -53,6 +53,13 @@
   completion for the address it is about to hand the controller before
   ringing the doorbell, so a late completion of a timed-out earlier
   command or transfer can't satisfy the new waiter.
+- **Hand-over to the controller.** `EnqueueRingTrb` stores the cycle bit
+  (also the one of the Link TRB) and `RingDoorbell` the doorbell with
+  release order (`AtomicStoreReleaseU32`), after everything the controller
+  may read once it sees them. On x86-64 that is the same plain store; it
+  also lets a host test play the controller on a second thread under the
+  thread sanitizer without a suppression. Such a double loads the cycle bit
+  or the doorbell with acquire order before it reads anything else.
 - **Control-IN length.** The Data Stage TRB carries ISP, so a short
   reply posts its residual; `XhciControlInActual` reports the bytes
   received and `XhciControlIn` zero-fills the rest of the caller's

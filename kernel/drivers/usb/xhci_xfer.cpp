@@ -57,16 +57,6 @@ u32 AtomicLoadAcquireU32(const volatile u32* ptr)
 #endif
 }
 
-void AtomicStoreReleaseU32(volatile u32* ptr, u32 value)
-{
-#if defined(_MSC_VER)
-    std::atomic_thread_fence(std::memory_order_release);
-    __iso_volatile_store32(reinterpret_cast<volatile int*>(ptr), static_cast<int>(value));
-#else
-    __atomic_store_n(ptr, value, __ATOMIC_RELEASE);
-#endif
-}
-
 u32 AtomicExchangeAcquireU32(volatile u32* ptr, u32 value)
 {
 #if defined(_MSC_VER)

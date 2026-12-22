@@ -321,6 +321,19 @@ inline void WriteMmio64(volatile u8* base, u64 offset, u64 value)
     *reinterpret_cast<volatile u64*>(base + offset) = value;
 }
 
+// One plain mov on x86-64, also for a register. Everything the caller wrote
+// before is visible to whoever sees `value`: a task that takes a flag over, or
+// the controller that finds a cycle bit or a doorbell.
+inline void AtomicStoreReleaseU32(volatile u32* ptr, u32 value)
+{
+#if defined(_MSC_VER) && !defined(__clang__)
+    static_assert(sizeof(long) == sizeof(u32));
+    (void)_InterlockedExchange(reinterpret_cast<volatile long*>(ptr), static_cast<long>(value));
+#else
+    __atomic_store_n(ptr, value, __ATOMIC_RELEASE);
+#endif
+}
+
 inline void StoreFence()
 {
 #if defined(_MSC_VER)
