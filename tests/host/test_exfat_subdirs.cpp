@@ -35,6 +35,7 @@ struct RamDisk
     duetos::u64 sector_count = 0;
     bool writable = true;
     duetos::u32 flush_count = 0;
+    duetos::u32 read_calls = 0;
 };
 
 constexpr duetos::u32 kMaxTestDisks = 4;
@@ -109,7 +110,8 @@ i32 BlockDeviceRead(u32 handle, u64 lba, u32 count, void* buf)
 {
     if (handle >= g_disk_count || buf == nullptr || count == 0)
         return -1;
-    const RamDisk& d = g_disks[handle];
+    RamDisk& d = g_disks[handle];
+    ++d.read_calls;
     if (lba > d.sector_count || count > d.sector_count - lba)
         return -1;
     const std::size_t off = static_cast<std::size_t>(lba * d.sector_size);
@@ -1384,6 +1386,39 @@ void TestForeignForgetLeavesSystemSlot()
     EXPECT_FALSE(ExfatForgetVolumeAt(k));       // already gone
 }
 
+// A FAT chain that runs into itself (a damaged or hostile card; found by
+// fuzz_exfat) must be recognised, not followed to the driver's 65536-step
+// bound: every step reads one sector while the volume lock is held.
+void TestLoopedChainAppendIsCheap()
+{
+    ResetDisks();
+    const ExfatLayout lay = BuildExfatDisk(9, 0, 64);
+    auto p = ExfatProbe(lay.handle);
+    REQUIRE(static_cast<bool>(p));
+    Volume* vol = const_cast<Volume*>(ExfatVolumeByIndex(p.value()));
+    const std::vector<u8> data(3u * 512u, 0x5A);
+    EXPECT_EQ(ExfatCreateAtPath(vol, "/LOOP.BIN", data.data(), data.size()), static_cast<i64>(data.size()));
+    DirEntry e{};
+    REQUIRE(ExfatFindByPath(vol, "/LOOP.BIN", &e));
+    const std::vector<u32> chain = RawFatChain(lay, e.first_cluster);
+    REQUIRE(chain.size() == 3u);
+
+    // Last -> last (length 1), last -> second (a tail before the loop), and
+    // last -> first.
+    for (const u32 target : {chain[2], chain[1], chain[0]})
+    {
+        RawWriteFat(lay, chain[2], target);
+        const std::vector<u8> before = g_disks[lay.handle].bytes;
+        g_disks[lay.handle].read_calls = 0;
+        EXPECT_TRUE(ExfatAppendAtPath(vol, "/LOOP.BIN", "more", 4) < 0);
+        EXPECT_TRUE(g_disks[lay.handle].read_calls < 256u);
+        EXPECT_TRUE(g_disks[lay.handle].bytes == before);
+    }
+
+    RawWriteFat(lay, chain[2], 0xFFFFFFFFu);
+    EXPECT_EQ(ExfatAppendAtPath(vol, "/LOOP.BIN", "more", 4), 4);
+}
+
 } // namespace
 
 int main()
@@ -1396,5 +1431,6 @@ int main()
     TestHostileCasesAndRollback();
     TestForeignReadOnlyAndUpcaseCollation();
     TestForeignForgetLeavesSystemSlot();
+    TestLoopedChainAppendIsCheap();
     return ::duetos_host_test::finish_main("exfat_subdirs");
 }
