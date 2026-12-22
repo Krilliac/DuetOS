@@ -991,6 +991,9 @@ Status InstallWithArtifacts(u32 block_handle, bool use_duetfs_system, const Boot
         gpt_written =
             gpt::GptInitDiskForGeneration(block_handle, validated_generation, disk_sectors, disk_guid, specs, 3);
     }
+    // The GPT write and the formats below may erase a DuetFS volume that was
+    // here, even when they fail: DuetFS must not answer from its kept state.
+    (void)duetfs::duetfs_forget_mounts();
     if (!gpt_written)
     {
         core::Log(core::LogLevel::Error, "fs/installer", "Install: GptInitDisk failed");
@@ -1059,7 +1062,9 @@ Status InstallWithArtifacts(u32 block_handle, bool use_duetfs_system, const Boot
         return Status::PartitionRegisterFailed;
     }
 
-    if (!fat32::Fat32FormatForGeneration(esp_handle, esp_gen, kEspSectors))
+    const bool esp_formatted = fat32::Fat32FormatForGeneration(esp_handle, esp_gen, kEspSectors);
+    (void)duetfs::duetfs_forget_mounts();
+    if (!esp_formatted)
     {
         core::Log(core::LogLevel::Error, "fs/installer", "Install: Fat32Format(ESP) failed");
         return Status::EspFormatFailed;
@@ -1089,7 +1094,9 @@ Status InstallWithArtifacts(u32 block_handle, bool use_duetfs_system, const Boot
     }
     else
     {
-        if (!fat32::Fat32FormatForGeneration(sys_handle, sys_gen, sys_last - sys_first + 1))
+        const bool sys_formatted = fat32::Fat32FormatForGeneration(sys_handle, sys_gen, sys_last - sys_first + 1);
+        (void)duetfs::duetfs_forget_mounts();
+        if (!sys_formatted)
         {
             core::Log(core::LogLevel::Error, "fs/installer", "Install: Fat32Format(system) failed");
             return Status::SystemFormatFailed;

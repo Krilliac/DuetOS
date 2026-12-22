@@ -31,6 +31,18 @@ namespace duetos::fs::duetfs
 namespace
 {
 
+// What a builder returns when it has no device to offer: no blocks and no
+// callbacks, so the crate refuses every call on it.
+constexpr Device kNoDevice = {.cookie = nullptr,
+                              .block_count = 0u,
+                              .read_only = 1u,
+                              .read = nullptr,
+                              .write = nullptr,
+                              .flush = nullptr,
+                              .cache_id = 0u,
+                              .read_many = nullptr,
+                              .write_many = nullptr};
+
 // ---- Memory backend -------------------------------------------------
 
 struct MemCookie
@@ -55,11 +67,7 @@ i32 MemRead(void* cookie, u32 lba, u8* dst)
     {
         return -1;
     }
-    const u8* src = c->buf + static_cast<usize>(lba) * kBlockSize;
-    for (u32 i = 0; i < kBlockSize; ++i)
-    {
-        dst[i] = src[i];
-    }
+    __builtin_memcpy(dst, c->buf + static_cast<usize>(lba) * kBlockSize, kBlockSize);
     return 0;
 }
 
@@ -70,11 +78,7 @@ i32 MemWrite(void* cookie, u32 lba, const u8* src)
     {
         return -1;
     }
-    u8* dst = c->buf + static_cast<usize>(lba) * kBlockSize;
-    for (u32 i = 0; i < kBlockSize; ++i)
-    {
-        dst[i] = src[i];
-    }
+    __builtin_memcpy(c->buf + static_cast<usize>(lba) * kBlockSize, src, kBlockSize);
     return 0;
 }
 
@@ -90,15 +94,14 @@ i32 MemFlush(void* cookie)
 
 // ---- Block-handle backend -------------------------------------------
 //
-// All block-device transfers from Rust pass through a page-aligned static
-// `.bss` DMA bounce buffer (`g_block_io_bounce`) serialized by a sleeping
-// mutex (`g_block_io_mutex`). Rust's block helpers allocate `[u8; 4096]` on
-// the stack (1-byte aligned, potentially straddling two physical pages);
-// handing that stack pointer directly to single-PRDT AHCI DMA caused
-// out-of-frame physical writes and return-address corruption (`RIP=-1`) on
-// emulator/KVM boots. Bouncing through a single 4 KiB-aligned `.bss` frame
-// guarantees VirtToPhys is valid, word/page-aligned, and never crosses a
-// physical page boundary.
+// Transfers go straight between the device and the crate's buffer when that is
+// 4-byte aligned (heap blocks and nearly every caller buffer are); the block
+// layer itself bounces an aligned buffer a backend cannot DMA (block.h,
+// BlockBufferIsDmaDirect). Unaligned buffers, which AHCI cannot address, go
+// one block at a time through a page-aligned static buffer
+// (`g_block_io_bounce`) serialized by a sleeping mutex (`g_block_io_mutex`).
+// One such buffer is enough: the metadata lock already runs one DuetFS call
+// at a time, so a pool would never have a second user.
 
 alignas(kBlockSize) constinit u8 g_block_io_bounce[kBlockSize] = {};
 
@@ -145,29 +148,73 @@ class DuetFsIoGuard
     bool ok_ = false;
 };
 
-i32 BlockHandleRead(void* cookie, u32 lba, u8* dst)
+// The block-handle cookie: `(generation << 32) | handle`, generation 0 = the
+// handle had none and is not checked.
+struct HandleCookie
 {
-    if (dst == nullptr)
-    {
-        return -1;
-    }
+    u32 handle;
+    u32 generation;
+};
+
+HandleCookie UnpackCookie(void* cookie)
+{
     const u64 raw = static_cast<u64>(reinterpret_cast<uptr>(cookie));
-    const u32 handle = static_cast<u32>(raw & 0xFFFFFFFFull);
-    const u32 expected_gen = static_cast<u32>(raw >> 32);
-    if (expected_gen != 0u && (!drivers::storage::BlockDeviceIsAlive(handle) ||
-                               drivers::storage::BlockDeviceGeneration(handle) != expected_gen))
+    return HandleCookie{static_cast<u32>(raw & 0xFFFFFFFFull), static_cast<u32>(raw >> 32)};
+}
+
+bool HandleIsCurrent(HandleCookie c)
+{
+    return c.generation == 0u || (drivers::storage::BlockDeviceIsAlive(c.handle) &&
+                                  drivers::storage::BlockDeviceGeneration(c.handle) == c.generation);
+}
+
+i32 ReadSectors(HandleCookie c, u64 sector, u32 count, u8* dst)
+{
+    return (c.generation != 0u)
+               ? drivers::storage::BlockDeviceReadForGeneration(c.handle, c.generation, sector, count, dst)
+               : drivers::storage::BlockDeviceRead(c.handle, sector, count, dst);
+}
+
+i32 WriteSectors(HandleCookie c, u64 sector, u32 count, const u8* src)
+{
+    return (c.generation != 0u)
+               ? drivers::storage::BlockDeviceWriteForGeneration(c.handle, c.generation, sector, count, src)
+               : drivers::storage::BlockDeviceWrite(c.handle, sector, count, src);
+}
+
+// Move `count` (1..=kMaxRunBlocks) consecutive blocks in one command: into
+// `rd`, or from `wr` (exactly one is non-null). A run at an unaligned buffer is
+// refused, and the crate then asks for its blocks one by one. Process context:
+// may sleep in the backend.
+i32 MoveBlocks(void* cookie, u32 lba, u32 count, u8* rd, const u8* wr)
+{
+    if ((rd == nullptr) == (wr == nullptr) || count == 0u || count > kMaxRunBlocks)
     {
         return -1;
     }
-    const u32 ssz = drivers::storage::BlockDeviceSectorSize(handle);
+    const HandleCookie c = UnpackCookie(cookie);
+    if (!HandleIsCurrent(c))
+    {
+        return -1;
+    }
+    const u32 ssz = drivers::storage::BlockDeviceSectorSize(c.handle);
     if (ssz == 0 || (kBlockSize % ssz) != 0)
     {
         return -1;
     }
     const u32 sectors_per_block = kBlockSize / ssz;
-    const u64 sector_count = drivers::storage::BlockDeviceSectorCount(handle);
-    const u64 sector_lba = static_cast<u64>(lba) * sectors_per_block;
-    if (sector_lba >= sector_count || sectors_per_block > sector_count - sector_lba)
+    const u32 sectors = count * sectors_per_block;
+    const u64 sector_count = drivers::storage::BlockDeviceSectorCount(c.handle);
+    const u64 sector = static_cast<u64>(lba) * sectors_per_block;
+    if (sector >= sector_count || sectors > sector_count - sector)
+    {
+        return -1;
+    }
+    if ((reinterpret_cast<uptr>(rd != nullptr ? rd : wr) & 3u) == 0)
+    {
+        return (rd != nullptr) ? ReadSectors(c, sector, sectors, rd) : WriteSectors(c, sector, sectors, wr);
+    }
+    if (count != 1u)
     {
         return -1;
     }
@@ -176,79 +223,48 @@ i32 BlockHandleRead(void* cookie, u32 lba, u8* dst)
     {
         return -1;
     }
-    const i32 rc = (expected_gen != 0u)
-                       ? drivers::storage::BlockDeviceReadForGeneration(handle, expected_gen, sector_lba,
-                                                                        sectors_per_block, g_block_io_bounce)
-                       : drivers::storage::BlockDeviceRead(handle, sector_lba, sectors_per_block, g_block_io_bounce);
-    if (rc != 0)
+    if (wr != nullptr)
     {
-        return rc;
+        __builtin_memcpy(g_block_io_bounce, wr, kBlockSize);
+        return WriteSectors(c, sector, sectors, g_block_io_bounce);
     }
-    for (u32 i = 0; i < kBlockSize; ++i)
+    const i32 rc = ReadSectors(c, sector, sectors, g_block_io_bounce);
+    if (rc == 0)
     {
-        dst[i] = g_block_io_bounce[i];
+        __builtin_memcpy(rd, g_block_io_bounce, kBlockSize);
     }
-    return 0;
+    return rc;
+}
+
+i32 BlockHandleRead(void* cookie, u32 lba, u8* dst)
+{
+    return MoveBlocks(cookie, lba, 1u, dst, nullptr);
 }
 
 i32 BlockHandleWrite(void* cookie, u32 lba, const u8* src)
 {
-    if (src == nullptr)
-    {
-        return -1;
-    }
-    const u64 raw = static_cast<u64>(reinterpret_cast<uptr>(cookie));
-    const u32 handle = static_cast<u32>(raw & 0xFFFFFFFFull);
-    const u32 expected_gen = static_cast<u32>(raw >> 32);
-    if (expected_gen != 0u && (!drivers::storage::BlockDeviceIsAlive(handle) ||
-                               drivers::storage::BlockDeviceGeneration(handle) != expected_gen))
-    {
-        return -1;
-    }
-    const u32 ssz = drivers::storage::BlockDeviceSectorSize(handle);
-    if (ssz == 0 || (kBlockSize % ssz) != 0)
-    {
-        return -1;
-    }
-    const u32 sectors_per_block = kBlockSize / ssz;
-    const u64 sector_count = drivers::storage::BlockDeviceSectorCount(handle);
-    const u64 sector_lba = static_cast<u64>(lba) * sectors_per_block;
-    if (sector_lba >= sector_count || sectors_per_block > sector_count - sector_lba)
-    {
-        return -1;
-    }
-    DuetFsIoGuard guard;
-    if (!guard.acquired())
-    {
-        return -1;
-    }
-    for (u32 i = 0; i < kBlockSize; ++i)
-    {
-        g_block_io_bounce[i] = src[i];
-    }
-    return (expected_gen != 0u)
-               ? drivers::storage::BlockDeviceWriteForGeneration(handle, expected_gen, sector_lba, sectors_per_block,
-                                                                 g_block_io_bounce)
-               : drivers::storage::BlockDeviceWrite(handle, sector_lba, sectors_per_block, g_block_io_bounce);
+    return MoveBlocks(cookie, lba, 1u, nullptr, src);
+}
+
+i32 BlockHandleReadMany(void* cookie, u32 lba, u32 count, u8* dst)
+{
+    return MoveBlocks(cookie, lba, count, dst, nullptr);
+}
+
+i32 BlockHandleWriteMany(void* cookie, u32 lba, u32 count, const u8* src)
+{
+    return MoveBlocks(cookie, lba, count, nullptr, src);
 }
 
 i32 BlockHandleFlush(void* cookie)
 {
-    const u64 raw = static_cast<u64>(reinterpret_cast<uptr>(cookie));
-    const u32 handle = static_cast<u32>(raw & 0xFFFFFFFFull);
-    const u32 expected_gen = static_cast<u32>(raw >> 32);
-    if (expected_gen != 0u && (!drivers::storage::BlockDeviceIsAlive(handle) ||
-                               drivers::storage::BlockDeviceGeneration(handle) != expected_gen))
+    const HandleCookie c = UnpackCookie(cookie);
+    if (!HandleIsCurrent(c))
     {
         return -1;
     }
-    DuetFsIoGuard guard;
-    if (!guard.acquired())
-    {
-        return -1;
-    }
-    const i32 rc = (expected_gen != 0u) ? drivers::storage::BlockDeviceFlushForGeneration(handle, expected_gen)
-                                        : drivers::storage::BlockDeviceFlush(handle);
+    const i32 rc = (c.generation != 0u) ? drivers::storage::BlockDeviceFlushForGeneration(c.handle, c.generation)
+                                        : drivers::storage::BlockDeviceFlush(c.handle);
     // kBlockFlushUnsupported (> 0) indicates no cache-flush command (e.g.
     // virtio-blk without F_FLUSH); per block.h only negative values are errors.
     return (rc < 0) ? rc : 0;
@@ -313,7 +329,7 @@ Device MakeMemoryDevice(u8* buf, usize len, bool read_only)
     const usize blocks64 = len / kBlockSize;
     if (buf == nullptr || blocks64 == 0 || blocks64 > 0xFFFFFFFFull)
     {
-        return Device{nullptr, 0, 1, nullptr, nullptr, nullptr};
+        return kNoDevice;
     }
     const u32 block_count = static_cast<u32>(blocks64);
 
@@ -340,7 +356,7 @@ Device MakeMemoryDevice(u8* buf, usize len, bool read_only)
     if (slot == nullptr)
     {
         // Out of cookie slots — return a Device the crate will reject.
-        return Device{nullptr, 0, 1, nullptr, nullptr, nullptr};
+        return kNoDevice;
     }
     return Device{
         .cookie = slot,
@@ -349,6 +365,9 @@ Device MakeMemoryDevice(u8* buf, usize len, bool read_only)
         .read = &MemRead,
         .write = &MemWrite,
         .flush = &MemFlush,
+        .cache_id = 0u,
+        .read_many = nullptr,
+        .write_many = nullptr,
     };
 }
 
@@ -358,24 +377,27 @@ Device MakeBlockHandleDeviceImpl(u32 block_handle, bool check_gen, u32 expected_
     if (check_gen && (expected_generation == 0u || !drivers::storage::BlockDeviceIsAlive(block_handle) ||
                       drivers::storage::BlockDeviceGeneration(block_handle) != expected_generation))
     {
-        return Device{nullptr, 0, 1, nullptr, nullptr, nullptr};
+        return kNoDevice;
     }
+    // Sampled before the geometry: if the slot is re-registered in between,
+    // every transfer below fails its generation check.
+    const u32 generation = check_gen ? expected_generation : drivers::storage::BlockDeviceGeneration(block_handle);
     const u32 ssz = drivers::storage::BlockDeviceSectorSize(block_handle);
     const u64 sector_count = drivers::storage::BlockDeviceSectorCount(block_handle);
     if (ssz == 0 || (kBlockSize % ssz) != 0 || sector_count == 0)
     {
-        return Device{nullptr, 0, 1, nullptr, nullptr, nullptr};
+        return kNoDevice;
     }
     const u32 sectors_per_block = kBlockSize / ssz;
     const u64 blocks64 = sector_count / sectors_per_block;
     if (blocks64 == 0)
     {
-        return Device{nullptr, 0, 1, nullptr, nullptr, nullptr};
+        return kNoDevice;
     }
     // Clamp to u32::MAX rather than silently truncating >16 TiB devices.
     const u32 block_count = (blocks64 > 0xFFFFFFFFull) ? 0xFFFFFFFFu : static_cast<u32>(blocks64);
     const bool read_only = !drivers::storage::BlockDeviceIsWritable(block_handle);
-    const u64 cookie_val = (static_cast<u64>(check_gen ? expected_generation : 0u) << 32) | block_handle;
+    const u64 cookie_val = (static_cast<u64>(generation) << 32) | block_handle;
     return Device{
         .cookie = reinterpret_cast<void*>(static_cast<uptr>(cookie_val)),
         .block_count = block_count,
@@ -383,6 +405,11 @@ Device MakeBlockHandleDeviceImpl(u32 block_handle, bool check_gen, u32 expected_
         .read = &BlockHandleRead,
         .write = &BlockHandleWrite,
         .flush = &BlockHandleFlush,
+        // DuetFS keeps mount state under this identity, so the transfers must
+        // be pinned to the same generation (a slot without one is not cached).
+        .cache_id = (generation != 0u) ? cookie_val : 0u,
+        .read_many = &BlockHandleReadMany,
+        .write_many = &BlockHandleWriteMany,
     };
 }
 

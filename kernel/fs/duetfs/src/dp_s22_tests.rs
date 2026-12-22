@@ -625,8 +625,11 @@ fn db_s22_00_journal_apply_and_replay_issue_flush_barriers() {
             read: None,
             write: None,
             flush: None,
+            read_many: None,
+            write_many: None,
         },
         read_only: false,
+        single_only: core::cell::Cell::new(false),
     };
     assert!(
         ext.flush().is_err(),

@@ -11,7 +11,7 @@
 use alloc::vec::Vec;
 
 use crate::alloc_bitmap::BitmapAllocator;
-use crate::block_dev::{BlockBuf, BlockDevice};
+use crate::block_dev::{run_lbas, BlockBuf, BlockDevice};
 use crate::crc32::crc32;
 use crate::crc_table::{CrcTable, CrcTableError};
 use crate::format::{
@@ -23,6 +23,7 @@ use crate::format::{
     SNAPSHOT_RESTORING, SUPERBLOCK_LBA, SYMLINK_TARGET_MAX, VERSION,
 };
 use crate::journal;
+use crate::mount_cache::Mount;
 
 // Invariant relied upon by `commit_node_and_bitmap`: BITMAP_LBA and every
 // node-table block always fall inside CRC-table block 0 (LBAs 0..1023),
@@ -128,7 +129,7 @@ pub struct Fs<'d, D: BlockDevice + ?Sized + 'd> {
     /// bitmap or CRC-table flush, or a txn carrying those blocks) would
     /// persist state that never committed. Every metadata write refuses
     /// with Io while it is set (`refuse_if_meta_stale`); the next mount
-    /// reloads from disk (each FFI call opens a fresh `Fs`).
+    /// reloads from disk (state with this set is never kept between calls).
     pub(crate) meta_stale: bool,
     /// Set when the on-disk allocation bitmap failed its stored CRC entry
     /// (possible only via `Fs::open_for_fsck`; normal `Fs::open` rejects it).
@@ -412,6 +413,34 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
             bitmap_corrupt,
             fold: None,
         })
+    }
+
+    /// Mount from state an earlier `Fs` on this medium left (mount_cache.rs)
+    /// instead of reading it again.
+    pub(crate) fn resume(dev: &'d mut D, mount: Mount) -> Self {
+        Self {
+            dev,
+            sb: mount.sb,
+            layout: mount.layout,
+            bitmap: mount.bitmap,
+            crc_table: mount.crc_table,
+            next_txn_id: mount.next_txn_id,
+            meta_stale: false,
+            bitmap_corrupt: false,
+            fold: None,
+        }
+    }
+
+    /// True when the in-memory metadata is what the device holds, as far as
+    /// memory can tell: nothing dirty, stale or armed, and the bitmap is the
+    /// one its committed CRC describes (an allocation that was refused
+    /// halfway and marked clean would differ).
+    pub(crate) fn matches_device(&self) -> bool {
+        !self.meta_stale
+            && !self.bitmap_corrupt
+            && self.fold.is_none()
+            && self.crc_table.dirty_count() == 0
+            && self.crc_table.get(BITMAP_LBA) == Some(crc32(self.bitmap.as_bytes()))
     }
 
     /// Number of nodes armed to ride in directory `dir_id`'s next commit.
@@ -1270,6 +1299,28 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
             return Err(FsError::Corrupt);
         }
         Ok(())
+    }
+
+    /// `read_data_block` for a run of consecutive data blocks, moved in as
+    /// few device calls as it allows. Every block's CRC is checked; on any
+    /// error `dst` is zeroed, so no unverified byte reaches the caller.
+    pub(crate) fn read_data_run(&self, lba: u32, dst: &mut [u8]) -> FsResult<()> {
+        let run = run_lbas(lba, dst.len()).map_err(|_| FsError::Invalid)?;
+        if run.start < self.sb.data_lba || run.end > self.sb.total_blocks {
+            return Err(FsError::Invalid);
+        }
+        let mut r = self.dev.read_blocks(lba, dst).map_err(|_| FsError::Io);
+        if r.is_ok()
+            && !run
+                .zip(dst.chunks_exact(BLOCK_SIZE))
+                .all(|(i, block)| self.crc_table.get(i) == Some(crc32(block)))
+        {
+            r = Err(FsError::Corrupt);
+        }
+        if r.is_err() {
+            dst.fill(0);
+        }
+        r
     }
 
     /// Write a *data* block (LBA >= data_lba). Updates the CRC

@@ -19210,3 +19210,16 @@ Rejected:
 - A user-mode poll loop for timeouts: it would leave `ws2_32` callers, which share the kernel socket, unbounded.
 - Infinite WinINet defaults: a silent server would hang every program that sets no timeout.
 - Reading a timeout value as signed: it refused `INFINITE`.
+
+### DuetFS mount state is kept between calls, in one slot, and only after a clean finish (2026-12-21, b1-exfat-duetfs)
+
+- Every DuetFS FFI call used to mount the volume again (about 35 reads on a full-size one). `kernel/fs/duetfs/src/mount_cache.rs` keeps the validated state for the medium named by `Device::cache_id` (block handle and generation). A call moves the state out of the slot and moves it back only after a clean finish, so every error path, including one added later, costs a mount and never leaves stale metadata behind.
+- `Device` also gained `read_many` / `write_many`; file data moves in 64 KiB runs, metadata and the journal do not.
+- File writes are staged in a private buffer that both the checksum and the device read (`WriteStage`). Code that formats a block device as something else calls `duetfs_forget_mounts()`.
+
+Rejected:
+- Keeping the state in place and invalidating it on failure: one forgotten error path would write stale bitmaps or checksums to disk.
+- One slot per volume: two handles can name the same medium, and each would then trust its own copy. A second slot needs a medium identity that does not depend on the handle.
+- Checksumming and writing straight from the caller's buffer, which saves one copy: page-cache writeback passes the live page of a shared mapping, so a store between the two would commit a checksum that does not match the block.
+- Caching memory images: they have no generation, their reads are memory copies, and the self-tests edit them directly.
+- A pool of bounce buffers for file data: the metadata lock admits one DuetFS call at a time, so a second buffer would never be used.

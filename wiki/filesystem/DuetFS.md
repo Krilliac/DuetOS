@@ -73,6 +73,7 @@ path.)
   - `src/ops_dir.rs` — directory + extent helpers (`find_in_dir / dir_add_child / dir_remove_child / grow_file`).
   - `src/path.rs` — path iterator (same shape as `kernel/fs/vfs.h`).
   - `src/mkfs.rs` — formats an empty image with a root dir.
+  - `src/mount_cache.rs` — mount state and a few metadata blocks kept between FFI calls.
   - `src/ffi.rs` — C ABI surface (`duetfs_probe / duetfs_mkfs / duetfs_lookup / duetfs_lookup_follow / duetfs_read_file / duetfs_readdir / duetfs_write_at / duetfs_write_at_no_hole / duetfs_write_in_place / duetfs_node_size / duetfs_create_path / duetfs_unlink_path / duetfs_truncate`).
   - `include/duetfs.h` — hand-written C header (mirrored against `ffi.rs`).
 - `kernel/fs/duetfs.{h,cpp}` — kernel-side adapter, `DuetFsBoot`, `DuetFsSelfTest`.
@@ -216,7 +217,9 @@ The superblock carries a CRC32 (zlib / IEEE 802.3 polynomial `0xEDB88320`)
 computed over the SB itself with the `sb_crc32` field zeroed. mkfs and
 fsck-with-repair both write a fresh CRC; `Fs::open` rejects with
 `kStatusCorrupt` on mismatch. CRC matches `kernel/util/crc32.h` so a
-host-side image dumper can verify cross-language.
+host-side image dumper can verify cross-language. `src/crc32.rs` computes it
+eight bytes per step (slicing-by-8): 0.42 ms per MiB on a Ryzen 7 255 at the
+crate's `opt-level = "z"`, against 1.80 ms for the byte-at-a-time loop.
 
 Per-block CRCs live in the single-block CRC table at LBA 2. File,
 symlink-target, directory child-list, and xattr reads recompute the block CRC and
@@ -373,6 +376,7 @@ side reads `src/ffi.rs`.
 
 | Function | Purpose |
 |---|---|
+| `duetfs_forget_mounts()` | Drop the mount state kept between calls, for every device. For code that wrote something else over a block device. |
 | `duetfs_probe(dev)` | Return 1 if the device holds a valid v9 superblock (`Fs::open` requires `version == VERSION`, valid `sb_crc32`, and `owner_guid == DUETOS_OWNER_GUID`). |
 | `duetfs_mkfs(dev)` | Format the device. Wipes superblock + bitmap + node table; creates the root dir. |
 | `duetfs_lookup(dev, path, path_max, out)` | Resolve a path; fill `LookupResult{kind, node_id, size_bytes, child_count, mode}` (20 bytes; `mode` is `Node::mode()`, 0 on a miss). |
@@ -397,21 +401,72 @@ side reads `src/ffi.rs`.
 | `duetfs_rename(dev, old, old_max, new, new_max)` | POSIX `rename`: move a name, replacing an existing target under the POSIX type rules. The kernel calls it through `DuetFsRenameTracked`, which retires a replaced node's generation. |
 | `duetfs_rename_noreplace(dev, old, old_max, new, new_max)` | Linux `RENAME_NOREPLACE`: as `duetfs_rename`, but any existing target (even `old` itself) fails with `kStatusNameExists` and nothing changes. Check and move are one call. |
 
-All ops take a `Device` descriptor with `cookie` + `read` + `write`
-callbacks. The crate constructs an internal `Fs` from the
-descriptor on each call, performs the op, and lets the `Fs` drop —
-no state retained across calls. Bitmap mutations auto-flush, so a
-successful return leaves the device consistent.
+All ops take a `Device` descriptor with `cookie` + `read` + `write` +
+`flush` callbacks, an identity (`cache_id`) and optional multi-block
+callbacks (`read_many`, `write_many`). The crate constructs an internal `Fs` from the
+descriptor on each call, performs the op, and lets the `Fs` drop.
+Bitmap mutations auto-flush, so a successful return leaves the device
+consistent.
+
+**Kept mount state.** A mount reads the superblock, the journal
+descriptor, the bitmap and up to 32 CRC-table blocks. That used to happen
+on every call: 100 stats on a 128 MiB volume took 3,875 device reads. The
+state is now kept between calls (`src/mount_cache.rs`) and the same run
+takes 37, all of them in the first call, which still replays the journal
+and verifies everything.
+
+- The key is `Device::cache_id`: `(generation << 32) | block handle` for a
+  block-handle device, 0 for a memory image, which is never kept. Block
+  count and read-only mode must match too. `MakeBlockHandleDevice` pins its
+  transfers to the generation it saw, so a device built for one medium can
+  never read or write its replacement.
+- Kept: superblock, layout, bitmap, CRC table, and up to 16 node-table and
+  data blocks (directories, mostly), written through. Every use of a block
+  still checks its CRC. At most about 200 KiB of kernel heap.
+- A call takes the state out of the slot and returns it only after a clean
+  finish. A device error, a failed transaction, a read-only mount that
+  needed the journal overlay, or an early return loses it, and the next
+  call mounts normally.
+- Format, fsck, the snapshot calls and the raw journal and block calls
+  never use it and leave the slot empty.
+- There is one slot for all volumes, under the metadata lock. Two handles
+  naming the same medium therefore cannot hold different states. Work that
+  alternates between two disk volumes mounts on every switch, as before.
+- The first write of a call that runs on kept state re-reads the superblock
+  and fails with `kStatusIo` if it changed.
+
+**Multi-block transfers.** File data moves in runs of up to `kMaxRunBlocks`
+(16 blocks, 64 KiB). Reads go from the device straight into the caller's
+buffer. Writes are first copied into a private staging buffer (`WriteStage`,
+up to 64 KiB, one block when memory is short), and both the checksum and the
+device use that copy: page-cache writeback passes the live page of a shared
+mapping, and a store to it between the checksum and the transfer would leave a
+block that no longer reads. A contiguous 256 KiB read is 4 device calls (it was 64) and a
+256 KiB write 12, journal included (it was 72). Every block of a run is
+still checked against its CRC; if one is bad the call fails with
+`kStatusCorrupt` and that run's part of the buffer is zeroed. When a device
+has no such callback, refuses a run (a controller with a smaller limit) or
+fails somewhere inside one, the crate moves single blocks for the rest of
+the call. Metadata and journal writes stay one block per call in the same
+order as before. The adapter hands 4-byte-aligned buffers to the block layer
+directly and bounces only unaligned ones, a block at a time.
+
+Known limit: code that writes a mounted DuetFS volume through the raw block
+API instead of this one is not noticed by reads until the next write or
+until the state is dropped. Code that puts another filesystem or a partition
+table on a block device therefore calls `duetfs_forget_mounts()` afterwards;
+the shell's `mkfs` and the installer do. Detach and re-registration change
+the generation and are noticed at once.
 
 **Metadata lock.** Every call that takes a `Device` holds one global
 DuetFS metadata lock for the whole call (`src/meta_lock.rs`, backed by a
 sleeping `sched::Mutex` in `kernel/fs/duetfs_block_dev.cpp`). Because each
-call opens its own `Fs` and scans the node table and bitmap privately, two
+call builds its own `Fs` and scans the node table and bitmap privately, two
 unlocked creates used to pick the same free inode and publish over each
 other; only single 4 KiB transfers were serialized. With the lock, each
 call (open, allocate, directory update, journal commit) is atomic with
 respect to every other. Lock order: metadata lock, then the block-I/O
-bounce-buffer mutex. Calls may sleep. Two cases take no lock: early
+bounce-buffer mutex. The kept mount state is only touched under it. Calls may sleep. Two cases take no lock: early
 boot with no scheduler task (single-threaded) and a nested call by the
 lock's owner. A call from inside a critical section, which cannot sleep
 on the mutex, is **refused**: the lock reports `kMetaLockRefused`, the

@@ -101,6 +101,32 @@ buffer (`g_write_scratch`) serialised by `g_exfat_mutex` /
 `g_fat32_mutex` / `Fat32Guard` — since exFAT reads are now reachable
 from concurrent VFS callers.
 
+### Transfer and allocation cost
+
+- **File data moves in runs.** `TransferSpan` coalesces consecutive clusters
+  (a `NoFatChain` stream is one run) and `TransferRun` moves up to 64 KiB per
+  command straight to or from the caller's buffer; only a partial first or
+  last sector is read-modify-written through `g_write_scratch`. 64 KiB is what
+  the NVMe staging buffer accepts. A failed command is retried at 4 KiB and
+  then one sector, so a controller with a shorter limit works, and a failed
+  write leaves everything before the bad sector written and the rest
+  untouched. A buffer that is not 4-byte aligned moves 4 KiB per command.
+- **FAT sector cache and chain position.** The FAT sector used last stays in
+  memory (write-through), and the driver remembers where the last transfer
+  stopped in its chain, so a sequential reader does not re-walk it. Both are
+  dropped on mount, forget and `ExfatRefreshVolume`; the position also on
+  every FAT write. Code that changes the media of a mounted volume behind the
+  driver must call `ExfatRefreshVolume`.
+- **Allocator.** `AllocateRun` reads the bitmap up to 4 KiB at a time, scans it
+  by word from a per-device hint (first cluster that may be free; lowered on
+  every free, cleared on mount) and wraps once, over every cluster the bitmap
+  file describes. A free run is taken with one bitmap write and one write per
+  FAT sector.
+
+1 MiB contiguous on 4 KiB clusters costs 19 commands to read or overwrite;
+allocating 8 clusters with 10,000 in use took 80,052 reads and now stays under
+50 (`test_exfat_multisector`, `test_exfat_allocator`).
+
 ### Crash ordering
 
 Writes follow the same durable invariants as FAT32 (see
@@ -208,8 +234,9 @@ sleep across DMA. The read/write paths share three file-static
 scratch buffers: `g_scratch` (boot-sector probe only),
 `g_dir_scratch` (root-directory walk, used by probe and by the
 post-mutation snapshot refresh), and `g_write_scratch` (everything
-else — `ExfatReadAt` and the whole mutation API). `g_write_scratch`
-is serialised by `g_exfat_mutex` / the `ExfatGuard` RAII lock
+else — `ExfatReadAt` and the whole mutation API). `g_write_scratch`, the FAT
+sector cache, the chain position and the allocation hints
+are serialised by `g_exfat_mutex` / the `ExfatGuard` RAII lock
 (`fs/exfat.cpp`) — a direct mirror of `fs/fat32.cpp`'s
 `g_fat32_mutex` / `Fat32Guard`: a sleep-capable `sched::Mutex`
 (class `kLockClassExfat`), recursive re-entry (the write path's

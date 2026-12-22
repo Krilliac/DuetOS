@@ -118,11 +118,51 @@ u32 FindFreeVolumeSlot(u32 min_slot)
 //                     clobber the active directory sector).
 //   g_set_scratch   — 1 KiB contiguous assembly buffer for a single dirent set
 //                     (up to kMaxDirentSetSlots = 32 slots across sectors/clusters).
-//   g_write_scratch - 4 KiB sector buffer for VBR/checksum, FAT, bitmap, file
-//                     data, and slot-granular RMW writes.
+//   g_write_scratch - 4 KiB sector buffer for VBR/checksum, bitmap, partial
+//                     file sectors, and slot-granular RMW writes.
 alignas(16) constinit u8 g_dir_scratch[4096] = {};
 alignas(16) constinit u8 g_set_scratch[kMaxDirentSetSlots * 32] = {};
 alignas(16) constinit u8 g_write_scratch[4096] = {};
+
+// The FAT sector read or written last (write-through), and where the last
+// file transfer stopped in its FAT chain, so a sequential reader does not walk
+// the chain from the start on every call. Both under g_exfat_mutex; both
+// dropped whenever a volume is parsed or forgotten. The position is also
+// dropped by every FAT write on its device, because the chain may have changed.
+struct FatSectorCache
+{
+    u8 data[4096];
+    u64 lba;
+    u32 block_handle;
+    bool valid;
+};
+struct ChainPosition
+{
+    u32 block_handle;
+    u32 first_cluster;
+    u32 index; // ordinal of `cluster` in the chain
+    u32 cluster;
+    bool valid;
+};
+alignas(16) constinit FatSectorCache g_fat_cache = {};
+constinit ChainPosition g_chain_pos = {};
+
+// Per block handle: the cluster AllocateRun starts its scan at (0 = from the
+// start). Every cluster below it is in use, so allocation stays first-fit:
+// allocating moves it past the run, freeing lowers it. Only a starting point:
+// the scan wraps, so a wrong value costs time, never space. Under g_exfat_mutex.
+constinit u32 g_alloc_hint[drivers::storage::kBlockMaxDevices] = {};
+
+void DropFatCaches()
+{
+    g_fat_cache.valid = false;
+    g_chain_pos.valid = false;
+}
+
+// Longest single file-data command. NVMe stages through a 64 KiB buffer and
+// refuses more; a controller with a smaller limit is handled by the fallback
+// in TransferRun.
+inline constexpr u32 kMaxRunCommandBytes = 64u * 1024u;
 
 // Driver-wide mutex protecting g_dir_scratch / g_set_scratch / g_write_scratch
 // and the registry g_volumes. Mirrors fs/fat32.cpp::g_fat32_mutex / Fat32Guard:
@@ -231,47 +271,73 @@ inline void StoreLe16(u8* p, u16 v)
 
 // ---- FAT (4-byte LE per cluster) ----
 
+// Bring the FAT sector holding `cluster`'s entry into g_fat_cache; *in_sec
+// gets the entry's byte offset in it. False on an I/O error or an entry
+// outside the FAT.
+bool LoadFatSector(const Volume& v, u32 cluster, u32* in_sec)
+{
+    const u32 bps = BytesPerSector(v);
+    if (bps < 512u || bps > sizeof(g_fat_cache.data) || v.fat_offset_sectors < 24u || v.fat_length_sectors == 0u)
+        return false;
+    const u64 byte_off = static_cast<u64>(cluster) * 4u;
+    const u64 fat_sec = byte_off / bps;
+    if (fat_sec >= v.fat_length_sectors)
+        return false;
+    const u64 lba = static_cast<u64>(v.fat_offset_sectors) + fat_sec;
+    if (lba >= v.cluster_heap_offset_sectors || lba >= v.volume_length_sectors)
+        return false;
+    *in_sec = static_cast<u32>(byte_off % bps);
+    if (g_fat_cache.valid && g_fat_cache.block_handle == v.block_handle && g_fat_cache.lba == lba)
+        return true;
+    g_fat_cache.valid = false;
+    if (drivers::storage::BlockDeviceRead(v.block_handle, lba, 1, g_fat_cache.data) != 0)
+        return false;
+    g_fat_cache.block_handle = v.block_handle;
+    g_fat_cache.lba = lba;
+    g_fat_cache.valid = true;
+    return true;
+}
+
 // Read FAT[cluster]. Returns false on I/O error; *out gets the raw
 // 32-bit entry (caller interprets EOC / free / data).
 bool ReadFatEntry(const Volume& v, u32 cluster, u32* out)
 {
-    const u32 bps = BytesPerSector(v);
-    if (bps < 512u || bps > sizeof(g_write_scratch) || v.fat_offset_sectors < 24u || v.fat_length_sectors == 0u)
+    u32 in_sec = 0;
+    if (!LoadFatSector(v, cluster, &in_sec))
         return false;
-    const u64 byte_off = static_cast<u64>(cluster) * 4u;
-    const u64 fat_sec = byte_off / bps;
-    if (fat_sec >= v.fat_length_sectors)
-        return false;
-    const u64 lba = static_cast<u64>(v.fat_offset_sectors) + fat_sec;
-    if (lba >= v.cluster_heap_offset_sectors || lba >= v.volume_length_sectors)
-        return false;
-    const u32 in_sec = static_cast<u32>(byte_off % bps);
-    if (drivers::storage::BlockDeviceRead(v.block_handle, lba, 1, g_write_scratch) != 0)
-        return false;
-    *out = LoadLe32(g_write_scratch + in_sec);
+    *out = LoadLe32(g_fat_cache.data + in_sec);
     return true;
 }
 
-// Write FAT[cluster] = value. exFAT keeps the data-region FAT chain
-// in FAT #1 only; FAT #2 (when NumberOfFats == 2) is TexFAT and is
-// not maintained in v0 (see header GAP).
+// Write the FAT entries of the `count` clusters from `first`: entry i links to
+// the next cluster and the last one holds `last_value` (`link`), or every entry
+// holds `last_value`. One write per FAT sector; stops at the first failure.
+// exFAT keeps the data-region FAT chain in FAT #1 only; FAT #2 (when
+// NumberOfFats == 2) is TexFAT and is not maintained in v0 (see header GAP).
+bool WriteFatRange(const Volume& v, u32 first, u32 count, bool link, u32 last_value)
+{
+    if (g_chain_pos.block_handle == v.block_handle)
+        g_chain_pos.valid = false;
+    for (u32 i = 0; i < count;)
+    {
+        u32 in_sec = 0;
+        if (!LoadFatSector(v, first + i, &in_sec))
+            return false;
+        for (; i < count && in_sec < BytesPerSector(v); ++i, in_sec += 4u)
+            StoreLe32(g_fat_cache.data + in_sec, (link && i + 1u < count) ? first + i + 1u : last_value);
+        if (drivers::storage::BlockDeviceWrite(v.block_handle, g_fat_cache.lba, 1, g_fat_cache.data) != 0)
+        {
+            g_fat_cache.valid = false; // the media may hold either version
+            return false;
+        }
+    }
+    return true;
+}
+
+// Write FAT[cluster] = value.
 bool WriteFatEntry(const Volume& v, u32 cluster, u32 value)
 {
-    const u32 bps = BytesPerSector(v);
-    if (bps < 512u || bps > sizeof(g_write_scratch) || v.fat_offset_sectors < 24u || v.fat_length_sectors == 0u)
-        return false;
-    const u64 byte_off = static_cast<u64>(cluster) * 4u;
-    const u64 fat_sec = byte_off / bps;
-    if (fat_sec >= v.fat_length_sectors)
-        return false;
-    const u64 lba = static_cast<u64>(v.fat_offset_sectors) + fat_sec;
-    if (lba >= v.cluster_heap_offset_sectors || lba >= v.volume_length_sectors)
-        return false;
-    const u32 in_sec = static_cast<u32>(byte_off % bps);
-    if (drivers::storage::BlockDeviceRead(v.block_handle, lba, 1, g_write_scratch) != 0)
-        return false;
-    StoreLe32(g_write_scratch + in_sec, value);
-    return drivers::storage::BlockDeviceWrite(v.block_handle, lba, 1, g_write_scratch) == 0;
+    return WriteFatRange(v, cluster, 1u, /*link=*/false, value);
 }
 
 // ---- Multi-cluster directory streaming cursor (root + subdirectories) ----
@@ -986,108 +1052,143 @@ bool SetBitmapBit(const Volume& v, const BitmapInfo& bm, u32 cluster, bool used)
         g_write_scratch[in_sec] |= mask;
     else
         g_write_scratch[in_sec] = static_cast<u8>(g_write_scratch[in_sec] & ~mask);
+    if (!used && v.block_handle < drivers::storage::kBlockMaxDevices && cluster < g_alloc_hint[v.block_handle])
+        g_alloc_hint[v.block_handle] = cluster;
     return drivers::storage::BlockDeviceWrite(v.block_handle, lba, 1, g_write_scratch) == 0;
-}
-
-// Read the bitmap bit for `cluster` into *used. Returns false on I/O
-// error or out-of-range cluster. Mirrors SetBitmapBit's chain walk.
-bool TestBitmapBit(const Volume& v, const BitmapInfo& bm, u32 cluster, bool* used)
-{
-    if (!IsValidCluster(v, cluster) || !IsValidCluster(v, bm.first_cluster))
-        return false;
-    const u64 bit_index = static_cast<u64>(cluster - 2u);
-    if (bit_index / 8u >= bm.length_bytes)
-        return false;
-    const u32 bps = BytesPerSector(v);
-    const u64 byte_off = bit_index / 8u;
-    const u64 cluster_bytes = ClusterBytes(v);
-    if (cluster_bytes == 0 || bps < 512u || bps > sizeof(g_write_scratch))
-        return false;
-    u64 remaining = byte_off;
-    u32 cur = bm.first_cluster;
-    u32 steps = 0;
-    while (remaining >= cluster_bytes)
-    {
-        if (steps++ >= kMaxChainClusters)
-            return false;
-        u32 next = 0;
-        if (!ReadFatEntry(v, cur, &next) || next >= kExfatBadCluster || !IsValidCluster(v, next))
-            return false;
-        cur = next;
-        remaining -= cluster_bytes;
-    }
-    const u32 sec_in_cluster = static_cast<u32>(remaining / bps);
-    const u32 in_sec = static_cast<u32>(remaining % bps);
-    const u64 lba = ClusterToLba(v, cur) + sec_in_cluster;
-    if (drivers::storage::BlockDeviceRead(v.block_handle, lba, 1, g_write_scratch) != 0)
-        return false;
-    *used = (g_write_scratch[in_sec] & static_cast<u8>(1u << (bit_index % 8u))) != 0;
-    return true;
 }
 
 // ---- Cluster allocation / free ----
 
-// Find a free cluster (allocation-bitmap bit clear — the bitmap, not
-// the FAT, is exFAT's authority on free space because contiguous
-// NoFatChain files have FAT entry 0 yet are bitmap-used), mark it
-// used in the bitmap AND as EOC in the FAT, and return it. Returns 0
-// on full-disk / I/O error.
-u32 AllocateCluster(const Volume& v, const BitmapInfo& bm)
+// First clear bit of `bits` in [from, end), or `end`. `bits` holds at least
+// `end` bits rounded up to 64.
+u32 FindClearBit(const u8* bits, u32 from, u32 end)
 {
-    const u32 hard_cap = v.cluster_count < kMaxChainClusters * 16u ? v.cluster_count : kMaxChainClusters * 16u;
-    for (u32 cluster = 2u; cluster < hard_cap + 2u; ++cluster)
+    while (from < end)
     {
-        if (cluster == v.first_cluster_of_root)
-            continue;
-        if (cluster == bm.first_cluster)
-            continue;
-        bool used = true;
-        if (!TestBitmapBit(v, bm, cluster, &used))
-            return 0;
-        if (used)
-            continue;
-        if (!SetBitmapBit(v, bm, cluster, true))
-            return 0;
-        if (!WriteFatEntry(v, cluster, kExfatEoc))
+        u64 word = 0;
+        __builtin_memcpy(&word, bits + static_cast<u64>(from / 64u) * 8u, sizeof(word));
+        const u64 clear = ~word >> (from % 64u);
+        if (clear != 0)
         {
-            (void)SetBitmapBit(v, bm, cluster, false); // best-effort rollback
+            const u32 at = from + static_cast<u32>(__builtin_ctzll(clear));
+            return at < end ? at : end;
+        }
+        from = (from / 64u + 1u) * 64u;
+    }
+    return end;
+}
+
+// Allocate the first free run at or after the volume's hint (wrapping once),
+// at most `want` clusters long: set its bitmap bits with one write and make it
+// a FAT chain ending in EOC. Returns the first cluster and its length in
+// *out_count, or 0 when the volume is full or on an I/O error; then nothing
+// stays allocated (best effort if the rollback write fails too).
+//
+// The bitmap, not the FAT, is exFAT's authority on free space: contiguous
+// NoFatChain files have FAT entry 0 yet are bitmap-used. Only clusters the
+// bitmap file describes are considered. The bitmap is read up to 4 KiB (32768
+// clusters) at a time and scanned by word.
+u32 AllocateRun(const Volume& v, const BitmapInfo& bm, u32 want, u32* out_count)
+{
+    const u32 bps = BytesPerSector(v);
+    const u64 cb = ClusterBytes(v);
+    if (want == 0 || cb == 0 || bps < 512u || bps > sizeof(g_write_scratch) || !IsValidCluster(v, bm.first_cluster))
+        return 0;
+    const u64 described = bm.length_bytes < v.cluster_count / 8u + 1u ? bm.length_bytes * 8u : v.cluster_count;
+    const u32 limit = described < v.cluster_count ? static_cast<u32>(described) : v.cluster_count;
+    // Cluster and window sizes are powers of two, so a window never crosses a
+    // bitmap cluster.
+    const u32 window_bytes = cb < sizeof(g_write_scratch) ? static_cast<u32>(cb) : sizeof(g_write_scratch);
+    const bool hinted = v.block_handle < drivers::storage::kBlockMaxDevices;
+    const u32 hint = hinted ? g_alloc_hint[v.block_handle] : 0u;
+    const u32 start = (hint >= 2u && hint - 2u < limit) ? hint - 2u : 0u;
+
+    for (u32 pass = 0; pass < 2u; ++pass)
+    {
+        const u32 end = pass == 0 ? limit : start;
+        u32 bm_cluster = bm.first_cluster;
+        u64 bm_index = 0;
+        for (u32 bit = pass == 0 ? start : 0u; bit < end;)
+        {
+            const u64 window_byte = (bit / 8u) & ~static_cast<u64>(window_bytes - 1u);
+            for (; bm_index < window_byte / cb; ++bm_index)
+            {
+                u32 next = 0;
+                if (bm_index >= kMaxChainClusters || !ReadFatEntry(v, bm_cluster, &next) || next >= kExfatBadCluster ||
+                    !IsValidCluster(v, next))
+                    return 0;
+                bm_cluster = next;
+            }
+            const u64 lba = ClusterToLba(v, bm_cluster) + (window_byte % cb) / bps;
+            if (drivers::storage::BlockDeviceRead(v.block_handle, lba, window_bytes / bps, g_write_scratch) != 0)
+                return 0;
+            const u32 base = static_cast<u32>(window_byte * 8u);
+            const u32 rel_end = end - base < window_bytes * 8u ? end - base : window_bytes * 8u;
+            // Never hand out the root directory or the bitmap itself, whatever
+            // a corrupt bitmap says about them.
+            auto free_at = [&](u32 rel)
+            {
+                const u32 cluster = base + rel + 2u;
+                return (g_write_scratch[rel / 8u] & (1u << (rel % 8u))) == 0 && cluster != v.first_cluster_of_root &&
+                       cluster != bm.first_cluster;
+            };
+            u32 rel = FindClearBit(g_write_scratch, bit - base, rel_end);
+            while (rel < rel_end && !free_at(rel))
+                rel = FindClearBit(g_write_scratch, rel + 1u, rel_end);
+            if (rel == rel_end)
+            {
+                bit = base + rel_end;
+                continue;
+            }
+
+            u32 count = 0;
+            for (; count < want && rel + count < rel_end && free_at(rel + count); ++count)
+                g_write_scratch[(rel + count) / 8u] |= static_cast<u8>(1u << ((rel + count) % 8u));
+            const u32 first = base + rel + 2u;
+            const u32 sec0 = rel / 8u / bps;
+            const u32 sectors = (rel + count - 1u) / 8u / bps - sec0 + 1u;
+            u8* const touched = g_write_scratch + static_cast<u64>(sec0) * bps;
+            if (drivers::storage::BlockDeviceWrite(v.block_handle, lba + sec0, sectors, touched) == 0)
+            {
+                if (WriteFatRange(v, first, count, /*link=*/true, kExfatEoc))
+                {
+                    if (hinted)
+                        g_alloc_hint[v.block_handle] = first + count;
+                    *out_count = count;
+                    return first;
+                }
+                (void)WriteFatRange(v, first, count, /*link=*/false, 0u);
+            }
+            // Best-effort rollback (g_write_scratch still holds the window:
+            // the FAT has a buffer of its own).
+            for (u32 i = 0; i < count; ++i)
+                g_write_scratch[(rel + i) / 8u] &= static_cast<u8>(~(1u << ((rel + i) % 8u)));
+            (void)drivers::storage::BlockDeviceWrite(v.block_handle, lba + sec0, sectors, touched);
             return 0;
         }
-        return cluster;
     }
     return 0;
 }
 
-// Zero a freshly-allocated cluster so slack bytes don't leak stale
+// Zero a freshly-allocated run of clusters so slack bytes don't leak stale
 // on-disk content (and newly grown directory clusters carry clean
 // 0x00 end-of-dir sentinels).
-bool ZeroCluster(const Volume& v, u32 cluster)
+bool ZeroClusters(const Volume& v, u32 first, u32 count)
 {
-    if (!IsValidCluster(v, cluster))
+    if (count == 0 || !IsValidCluster(v, first) || !IsValidCluster(v, first + count - 1u))
         return false;
-    const u64 cb = ClusterBytes(v);
-    if (cb > sizeof(g_write_scratch))
+    ByteZero(g_write_scratch, sizeof(g_write_scratch));
+    const u32 per_pass = static_cast<u32>(sizeof(g_write_scratch)) / BytesPerSector(v);
+    u64 lba = ClusterToLba(v, first);
+    for (u64 left = static_cast<u64>(count) * SectorsPerCluster(v); left > 0;)
     {
-        const u32 bps = BytesPerSector(v);
-        const u32 sectors_per_pass = static_cast<u32>(sizeof(g_write_scratch) / bps);
-        for (u32 i = 0; i < sizeof(g_write_scratch); ++i)
-            g_write_scratch[i] = 0;
-        u32 done = 0;
-        const u32 total = SectorsPerCluster(v);
-        const u64 base = ClusterToLba(v, cluster);
-        while (done < total)
-        {
-            const u32 run = (total - done) < sectors_per_pass ? (total - done) : sectors_per_pass;
-            if (drivers::storage::BlockDeviceWrite(v.block_handle, base + done, run, g_write_scratch) != 0)
-                return false;
-            done += run;
-        }
-        return true;
+        const u32 run = left < per_pass ? static_cast<u32>(left) : per_pass;
+        if (drivers::storage::BlockDeviceWrite(v.block_handle, lba, run, g_write_scratch) != 0)
+            return false;
+        lba += run;
+        left -= run;
     }
-    for (u32 i = 0; i < cb; ++i)
-        g_write_scratch[i] = 0;
-    return drivers::storage::BlockDeviceWrite(v.block_handle, ClusterToLba(v, cluster), SectorsPerCluster(v),
-                                              g_write_scratch) == 0;
+    return true;
 }
 
 // Walk the FAT chain from `first` to its last cluster. Returns false if
@@ -1171,7 +1272,7 @@ bool FreeChain(const Volume& v, const BitmapInfo& bm, u32 first)
 
 // Grow a FAT cluster chain by `add` clusters, appending to `last` (or
 // starting a fresh chain when last == 0). Newly allocated clusters
-// are zeroed. A failure before the link (full disk, ZeroCluster, FAT write,
+// are zeroed. A failure before the link (full disk, ZeroClusters, FAT write,
 // flush) rolls back every cluster allocated in this call. A failed link is
 // undone durably (EOC + flush) before the rollback, else the run leaks; a
 // failed flush after the link leaks the run (the caller publishes nothing).
@@ -1190,26 +1291,25 @@ bool GrowChain(const Volume& v, const BitmapInfo& bm, u32 first, u32 last, u32 a
     u32 prev = 0;
     u32 first_added = 0;
 
+    // `unlinked` is a run not linked from `prev` yet: a chain of its own.
     auto rollback = [&](u32 unlinked)
     {
         if (unlinked != 0)
-        {
-            (void)WriteFatEntry(v, unlinked, 0);
-            (void)SetBitmapBit(v, bm, unlinked, false);
-        }
+            (void)FreeChain(v, bm, unlinked);
         if (first_added != 0)
             (void)FreeChain(v, bm, first_added);
     };
 
-    for (u32 i = 0; i < add; ++i)
+    for (u32 left = add; left > 0;)
     {
-        const u32 c = AllocateCluster(v, bm);
+        u32 count = 0;
+        const u32 c = AllocateRun(v, bm, left, &count);
         if (c == 0)
         {
             rollback(0);
             return false;
         }
-        if (!ZeroCluster(v, c))
+        if (!ZeroClusters(v, c, count))
         {
             rollback(c);
             return false;
@@ -1221,7 +1321,8 @@ bool GrowChain(const Volume& v, const BitmapInfo& bm, u32 first, u32 last, u32 a
         }
         if (first_added == 0)
             first_added = c;
-        prev = c;
+        prev = c + count - 1u;
+        left -= count;
     }
     if (first_added != 0)
     {
@@ -1268,24 +1369,16 @@ bool MaterializeContiguousChain(const Volume& v, u32 first, u32 num_clusters)
         return false;
     if (static_cast<u64>(first) + num_clusters > static_cast<u64>(v.cluster_count) + 2u)
         return false;
-    for (u32 i = 0; i < num_clusters; ++i)
-    {
-        const u32 cur = first + i;
-        const u32 val = (i + 1u < num_clusters) ? (cur + 1u) : kExfatEoc;
-        if (!WriteFatEntry(v, cur, val))
-        {
-            for (u32 j = 0; j < i; ++j)
-                (void)WriteFatEntry(v, first + j, 0u);
-            return false;
-        }
-    }
-    return true;
+    if (WriteFatRange(v, first, num_clusters, /*link=*/true, kExfatEoc))
+        return true;
+    // Nothing reads these entries while the stream says NoFatChain.
+    (void)WriteFatRange(v, first, num_clusters, /*link=*/false, 0u);
+    return false;
 }
 
 void ClearFatRange(const Volume& v, u32 first, u32 num_clusters)
 {
-    for (u32 i = 0; i < num_clusters; ++i)
-        (void)WriteFatEntry(v, first + i, 0u);
+    (void)WriteFatRange(v, first, num_clusters, /*link=*/false, 0u);
 }
 
 // ---- Dirent-set encoding and slot-granular multi-sector / multi-cluster I/O ----
@@ -2374,6 +2467,9 @@ i64 TruncateLoc(Volume* v, const SlotLoc& loc, bool parent_is_root, u64 new_size
             return Err{ErrorCode::Corrupt};
     }
 
+    DropFatCaches();
+    if (block_handle < drivers::storage::kBlockMaxDevices)
+        g_alloc_hint[block_handle] = 0;
     ByteZero(&v, sizeof(v));
     v.block_handle = block_handle;
     v.partition_offset_bytes = bs.partition_offset;
@@ -2553,6 +2649,7 @@ namespace
 // Caller holds ExfatGuard and has checked that slot `i` is used.
 void ForgetUsedSlotLocked(u32 i)
 {
+    DropFatCaches();
     g_volume_used[i] = false;
     StoreVolumeEpoch(i, 0);
     ByteZero(&g_volumes[i], sizeof(g_volumes[i]));
@@ -2632,6 +2729,7 @@ void ExfatScanAll()
 void ExfatResetRegistry()
 {
     ExfatGuard guard;
+    DropFatCaches();
     ByteZero(g_volumes, sizeof(g_volumes));
     ByteZero(g_volume_used, sizeof(g_volume_used));
     ByteZero(g_upcase_tables, sizeof(g_upcase_tables));
@@ -2749,11 +2847,180 @@ void ExfatRefreshVolume(u32 index)
     ExfatGuard guard;
     if (index >= kMaxVolumes || !g_volume_used[index])
         return;
+    DropFatCaches(); // the caller may have changed the media behind the driver
     RefreshRootSnapshot(g_volumes[index]);
 }
 
 namespace
 {
+
+// The cluster after `cluster` in the stream of `e`. False at the end of the
+// chain, on a corrupt link or on an I/O error.
+bool NextDataCluster(const Volume& v, const DirEntry& e, u32 cluster, u32* out)
+{
+    u32 next = cluster + 1u;
+    if (!e.no_fat_chain && (!ReadFatEntry(v, cluster, &next) || next >= kExfatBadCluster))
+        return false;
+    if (!IsValidCluster(v, next))
+        return false;
+    *out = next;
+    return true;
+}
+
+// The cluster `skip` links into the stream of `e` (bounded by
+// kMaxChainClusters so a self-looping chain cannot hold g_exfat_mutex
+// indefinitely). A chained stream starts from g_chain_pos when that is at or
+// before the target.
+bool SeekDataCluster(const Volume& v, const DirEntry& e, u64 skip, u32* out)
+{
+    if (skip >= kMaxChainClusters)
+        return false;
+    u32 cluster = e.first_cluster;
+    if (e.no_fat_chain)
+    {
+        if (static_cast<u64>(cluster) + skip >= static_cast<u64>(v.cluster_count) + 2u)
+            return false;
+        *out = cluster + static_cast<u32>(skip);
+        return true;
+    }
+    u64 at = 0;
+    if (g_chain_pos.valid && g_chain_pos.block_handle == v.block_handle &&
+        g_chain_pos.first_cluster == e.first_cluster && g_chain_pos.index <= skip)
+    {
+        at = g_chain_pos.index;
+        cluster = g_chain_pos.cluster;
+    }
+    for (; at < skip; ++at)
+    {
+        if (!NextDataCluster(v, e, cluster, &cluster))
+            return false;
+    }
+    *out = cluster;
+    return true;
+}
+
+// Move `bytes` bytes between one contiguous run of sectors, starting `in_sec`
+// bytes into sector `lba`, and the caller's buffer: into `rd`, or from `wr`
+// (exactly one is non-null). Whole sectors go straight to or from that buffer
+// (the block layer bounces what a backend cannot DMA); a partial first or last
+// sector goes through g_write_scratch, read-modify-write for a write. So does
+// everything when the buffer is not 4-byte aligned, which AHCI cannot address.
+//
+// Sectors move in ascending order. A failed command is retried in smaller
+// steps (4 KiB, then one sector) and the first single sector that fails ends
+// the transfer: a controller with a short transfer limit still works, and a
+// failed write leaves everything before the bad sector written and everything
+// after it untouched. A dead device costs at most three failed commands.
+bool TransferRun(const Volume& v, u64 lba, u32 in_sec, u8* rd, const u8* wr, u64 bytes)
+{
+    const u32 bps = BytesPerSector(v);
+    const u32 small_step = static_cast<u32>(sizeof(g_write_scratch)) / bps;
+    u32 step = kMaxRunCommandBytes / bps;
+    u64 done = 0;
+    while (done < bytes)
+    {
+        const u64 left = bytes - done;
+        if (in_sec != 0 || left < bps)
+        {
+            const u64 chunk = (bps - in_sec) < left ? (bps - in_sec) : left;
+            if (drivers::storage::BlockDeviceRead(v.block_handle, lba, 1, g_write_scratch) != 0)
+                return false;
+            if (wr != nullptr)
+            {
+                __builtin_memcpy(g_write_scratch + in_sec, wr + done, chunk);
+                if (drivers::storage::BlockDeviceWrite(v.block_handle, lba, 1, g_write_scratch) != 0)
+                    return false;
+            }
+            else
+            {
+                __builtin_memcpy(rd + done, g_write_scratch + in_sec, chunk);
+            }
+            in_sec = 0;
+            ++lba;
+            done += chunk;
+            continue;
+        }
+
+        const uptr addr = reinterpret_cast<uptr>(wr != nullptr ? wr + done : rd + done);
+        const bool direct = (addr & 3u) == 0;
+        const u32 cap = (direct || step < small_step) ? step : small_step;
+        const u32 count = (left / bps) < cap ? static_cast<u32>(left / bps) : cap;
+        const u64 chunk = static_cast<u64>(count) * bps;
+        i32 rc = 0;
+        if (wr != nullptr)
+        {
+            if (!direct)
+                __builtin_memcpy(g_write_scratch, wr + done, chunk);
+            rc = drivers::storage::BlockDeviceWrite(v.block_handle, lba, count, direct ? wr + done : g_write_scratch);
+        }
+        else
+        {
+            rc = drivers::storage::BlockDeviceRead(v.block_handle, lba, count, direct ? rd + done : g_write_scratch);
+            if (rc == 0 && !direct)
+                __builtin_memcpy(rd + done, g_write_scratch, chunk);
+        }
+        if (rc != 0)
+        {
+            if (count == 1u)
+                return false;
+            step = count > small_step ? small_step : 1u;
+            continue;
+        }
+        lba += count;
+        done += chunk;
+    }
+    return true;
+}
+
+// Move `len` bytes at `offset` of the stream of `e`, one contiguous cluster
+// run at a time (see TransferRun). The caller holds ExfatGuard, has clamped
+// the span to the file size and checked the geometry and the first cluster.
+bool TransferSpan(const Volume& v, const DirEntry& e, u64 offset, u8* rd, const u8* wr, u64 len)
+{
+    const u32 bps = BytesPerSector(v);
+    const u64 cb = ClusterBytes(v);
+    u32 cluster = 0;
+    if (!SeekDataCluster(v, e, offset / cb, &cluster))
+        return false;
+    u64 index = offset / cb;
+    u64 done = 0;
+    while (done < len)
+    {
+        const u64 in_cluster = (offset + done) % cb;
+        const u64 left = len - done;
+        u64 run_bytes = cb - in_cluster;
+        u32 last = cluster;
+        u32 next = 0;
+        bool have_next = false;
+        while (run_bytes < left)
+        {
+            have_next = NextDataCluster(v, e, last, &next);
+            if (!have_next || next != last + 1u)
+                break;
+            last = next;
+            run_bytes += cb;
+        }
+        const u64 take = run_bytes < left ? run_bytes : left;
+        if (!TransferRun(v, ClusterToLba(v, cluster) + in_cluster / bps, static_cast<u32>(in_cluster % bps),
+                         rd != nullptr ? rd + done : nullptr, wr != nullptr ? wr + done : nullptr, take))
+            return false;
+        index += last - cluster;
+        done += take;
+        if (done < len)
+        {
+            // The chain ends (or is corrupt) before the span does: what
+            // precedes the break has moved, the call still fails.
+            if (!have_next)
+                return false;
+            last = next;
+            ++index;
+        }
+        cluster = last;
+    }
+    if (!e.no_fat_chain && index < kMaxChainClusters)
+        g_chain_pos = ChainPosition{v.block_handle, e.first_cluster, static_cast<u32>(index), cluster, true};
+    return true;
+}
 
 // Caller holds ExfatGuard.
 i64 ExfatReadAtLocked(const Volume& v, const DirEntry* e, u64 offset, void* out, u64 len)
@@ -2769,66 +3036,9 @@ i64 ExfatReadAtLocked(const Volume& v, const DirEntry* e, u64 offset, void* out,
         return -1;
 
     const u32 bps = BytesPerSector(v);
-    const u64 cb = ClusterBytes(v);
-    if (bps == 0 || bps > sizeof(g_write_scratch) || cb == 0)
+    if (bps == 0 || bps > sizeof(g_write_scratch) || ClusterBytes(v) == 0)
         return -1;
-    auto* dst = static_cast<u8*>(out);
-
-    u32 cluster = e->first_cluster;
-    const u64 skip = offset / cb;
-    if (skip >= kMaxChainClusters)
-        return -1;
-    if (e->no_fat_chain)
-    {
-        if (static_cast<u64>(cluster) + skip >= static_cast<u64>(v.cluster_count) + 2u)
-            return -1;
-        cluster += static_cast<u32>(skip);
-    }
-    else
-    {
-        for (u64 i = 0; i < skip; ++i)
-        {
-            u32 next = 0;
-            if (!ReadFatEntry(v, cluster, &next) || next >= kExfatBadCluster || !IsValidCluster(v, next))
-                return -1;
-            cluster = next;
-        }
-    }
-
-    u64 got = 0;
-    u64 pos = offset;
-    while (got < len)
-    {
-        const u64 in_cluster = pos % cb;
-        const u32 sec_in_cluster = static_cast<u32>(in_cluster / bps);
-        const u32 in_sec = static_cast<u32>(in_cluster % bps);
-        const u64 lba = ClusterToLba(v, cluster) + sec_in_cluster;
-        const u64 chunk = (bps - in_sec) < (len - got) ? (bps - in_sec) : (len - got);
-        if (drivers::storage::BlockDeviceRead(v.block_handle, lba, 1, g_write_scratch) != 0)
-            return -1;
-        for (u64 i = 0; i < chunk; ++i)
-            dst[got + i] = g_write_scratch[in_sec + i];
-        got += chunk;
-        pos += chunk;
-        if (got < len && (pos % cb) == 0)
-        {
-            if (e->no_fat_chain)
-            {
-                const u32 next = cluster + 1u;
-                if (!IsValidCluster(v, next))
-                    return -1;
-                cluster = next;
-            }
-            else
-            {
-                u32 next = 0;
-                if (!ReadFatEntry(v, cluster, &next) || next >= kExfatBadCluster || !IsValidCluster(v, next))
-                    return -1;
-                cluster = next;
-            }
-        }
-    }
-    return static_cast<i64>(got);
+    return TransferSpan(v, *e, offset, static_cast<u8*>(out), nullptr, len) ? static_cast<i64>(len) : -1;
 }
 
 } // namespace
@@ -2903,75 +3113,12 @@ i64 ExfatWriteInPlace(const Volume* v, const DirEntry* e, u64 offset, const void
         return -1;
 
     const u32 bps = BytesPerSector(*v);
-    const u64 cb = ClusterBytes(*v);
-    if (bps == 0 || bps > sizeof(g_write_scratch) || cb == 0)
+    if (bps == 0 || bps > sizeof(g_write_scratch) || ClusterBytes(*v) == 0)
         return -1;
-    const auto* src = static_cast<const u8*>(buf);
-
-    // Walk to the cluster holding `offset` (bounded by kMaxChainClusters
-    // so a self-looping chain cannot hold g_exfat_mutex indefinitely).
-    u32 cluster = e->first_cluster;
-    const u64 skip = offset / cb;
-    if (skip >= kMaxChainClusters)
+    if (!TransferSpan(*v, *e, offset, nullptr, static_cast<const u8*>(buf), len))
         return -1;
-    if (e->no_fat_chain)
-    {
-        if (static_cast<u64>(cluster) + skip >= static_cast<u64>(v->cluster_count) + 2u)
-            return -1;
-        cluster += static_cast<u32>(skip);
-    }
-    else
-    {
-        for (u64 i = 0; i < skip; ++i)
-        {
-            u32 next = 0;
-            if (!ReadFatEntry(*v, cluster, &next) || next >= kExfatBadCluster || !IsValidCluster(*v, next))
-                return -1;
-            cluster = next;
-        }
-    }
-
-    // Sector-granular read-modify-write so any cluster size works
-    // (a cluster can be far larger than the scratch buffer). Each
-    // touched sector is RMW'd to preserve bytes outside the span.
-    u64 written = 0;
-    u64 pos = offset;
-    while (written < len)
-    {
-        const u64 in_cluster = pos % cb;
-        const u32 sec_in_cluster = static_cast<u32>(in_cluster / bps);
-        const u32 in_sec = static_cast<u32>(in_cluster % bps);
-        const u64 lba = ClusterToLba(*v, cluster) + sec_in_cluster;
-        const u64 chunk = (bps - in_sec) < (len - written) ? (bps - in_sec) : (len - written);
-        if (drivers::storage::BlockDeviceRead(v->block_handle, lba, 1, g_write_scratch) != 0)
-            return -1;
-        for (u64 i = 0; i < chunk; ++i)
-            g_write_scratch[in_sec + i] = src[written + i];
-        if (drivers::storage::BlockDeviceWrite(v->block_handle, lba, 1, g_write_scratch) != 0)
-            return -1;
-        written += chunk;
-        pos += chunk;
-        // Advance to the next cluster only when we've consumed this one.
-        if (written < len && (pos % cb) == 0)
-        {
-            if (e->no_fat_chain)
-            {
-                const u32 next = cluster + 1u;
-                if (!IsValidCluster(*v, next))
-                    return -1;
-                cluster = next;
-            }
-            else
-            {
-                u32 next = 0;
-                if (!ReadFatEntry(*v, cluster, &next) || next >= kExfatBadCluster || !IsValidCluster(*v, next))
-                    return -1;
-                cluster = next;
-            }
-        }
-    }
     TrailingFlush(*v);
-    return static_cast<i64>(written);
+    return static_cast<i64>(len);
 }
 
 i64 ExfatAppendInRoot(Volume* v, const char* name, const void* buf, u64 len)
