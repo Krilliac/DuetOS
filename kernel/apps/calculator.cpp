@@ -203,17 +203,9 @@ void TripErr()
 // characters.
 u32 FormatFixed(i64 v, char* out, u32 cap)
 {
-    bool neg = false;
-    u64 abs_v;
-    if (v < 0)
-    {
-        neg = true;
-        abs_v = static_cast<u64>(-v);
-    }
-    else
-    {
-        abs_v = static_cast<u64>(v);
-    }
+    const bool neg = v < 0;
+    // Magnitude as u64: negating INT64_MIN as i64 is undefined.
+    const u64 abs_v = neg ? 0 - static_cast<u64>(v) : static_cast<u64>(v);
     const u64 int_part = abs_v / static_cast<u64>(kScale);
     u64 frac_part = abs_v % static_cast<u64>(kScale);
 
@@ -952,7 +944,13 @@ void HandleBitwiseNot()
         TripErr();
         return;
     }
-    SetDisplayFixed((~cur) * kScale);
+    i64 scaled = 0;
+    if (__builtin_mul_overflow(~cur, kScale, &scaled))
+    {
+        TripErr();
+        return;
+    }
+    SetDisplayFixed(scaled);
     g_state.fresh_entry = true;
     if (!g_state.error)
         RecordUnaryTape("not", cur * kScale);
