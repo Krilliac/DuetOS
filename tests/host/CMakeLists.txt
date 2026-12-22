@@ -10491,6 +10491,12 @@ host_kernel_function(linux_membarrier_handler_l10b subsystems/linux/syscall_clon
 host_kernel_function(linux_membarrier_handler_l10b subsystems/linux/syscall_clone.cpp "void VforkFree" lmb_vfork_free)
 host_kernel_function(linux_membarrier_handler_l10b subsystems/linux/syscall_clone.cpp "void LinuxVforkRelease" lmb_vfork_release)
 
+# The CRT's one-operation strtod path is compiled out where doubles are x87.
+add_test(
+    NAME crt_strtod_guard_contract
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-crt-strtod-guard-contract.py"
+)
+
 # Deep Pass FIX-dp-net-tls-fw: gm:s29:00 (deferred firewall toasts), gm:s31:00/s38:00
 # (fail-closed TLS 1.2 + wget X.509 verification), gm:s33:00 (no synthetic fixture roots
 # in production X.509 trust store), gm:s31:01 (loopback pipe pin across SocketShutdown),
