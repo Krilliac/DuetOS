@@ -11847,3 +11847,14 @@ if(NOT MSVC)
         TARGET test_wifi_join_networks APPEND PROPERTY LINK_DEPENDS "${DUETOS_NET_SECURITY_HOST_STATICLIB}"
     )
 endif()
+
+# g-wifi: PBKDF2 hashes each HMAC key pad once per call. The test compiles sha1.cpp and sha256.cpp itself, behind
+# counters, so they are not listed here.
+add_host_test(pbkdf2_midstates)
+target_compile_definitions(test_pbkdf2_midstates PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_pbkdf2_midstates
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hmac.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/pbkdf2.cpp"
+)
