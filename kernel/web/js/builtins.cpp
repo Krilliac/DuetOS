@@ -513,6 +513,72 @@ Result<JsValue> GetSymbolMember(Interp& I, const JsValue& obj, u32 symId)
     return JsValue::Undefined();
 }
 
+// `name` and `length` of a bound function come from its target. A page decides
+// how long a chain of bind() calls is, so the chain is walked, not recursed
+// into, and each level costs a step.
+struct BoundChain
+{
+    JsFunction* end = nullptr; // first function not bound, or with its own `key`
+    u32 levels = 0;
+    u64 argc = 0; // arguments bound along the way
+};
+
+static Result<BoundChain> WalkBoundChain(Interp& I, JsFunction* fn, const char* key, u32 keyLen)
+{
+    BoundChain out;
+    out.end = fn; // the caller found no property `key` on `fn` itself
+    for (;;)
+    {
+        const JsBoundFn* bd = static_cast<const JsBoundFn*>(out.end->nativeCtx);
+        out.end = bd->target;
+        out.argc += bd->argc;
+        ++out.levels;
+        if (!I.Tick())
+        {
+            I.hasPendingThrow = false;
+            return Err{ErrorCode::Timeout};
+        }
+        if (out.end->fnKind != kFnBound || !out.end->nativeCtx)
+            return out;
+        for (const JsObject* cur = out.end->props; cur; cur = cur->proto)
+            if (ObjFindOwn(cur, key, keyLen))
+                return out;
+    }
+}
+
+static Result<JsValue> BoundFnLength(Interp& I, JsFunction* fn)
+{
+    JS_TRY_ASSIGN(BoundChain chain, WalkBoundChain(I, fn, "length", 6));
+    JS_TRY_ASSIGN(JsValue len, GetMemberImpl(I, JsValue::Fn(chain.end), "length", 6));
+    const i64 n = (len.IsNumber() && len.as.num.isInt ? len.as.num.ival : 0) - static_cast<i64>(chain.argc);
+    return JsValue::Int(n > 0 ? n : 0);
+}
+
+static Result<JsValue> BoundFnName(Interp& I, JsFunction* fn)
+{
+    JS_TRY_ASSIGN(BoundChain chain, WalkBoundChain(I, fn, "name", 4));
+    JS_TRY_ASSIGN(JsValue nameVal, GetMemberImpl(I, JsValue::Fn(chain.end), "name", 4));
+    JS_TRY_ASSIGN(JsString * name, ToJsStringResult(I, nameVal));
+    static constexpr char kPrefix[] = "bound ";
+    constexpr u32 kPrefixLen = sizeof(kPrefix) - 1u;
+    const u64 total = static_cast<u64>(chain.levels) * kPrefixLen + name->len;
+    if (total > 0x0FFFFFFFu)
+        return Err{ErrorCode::OutOfMemory};
+    JsString* out = I.arena.New<JsString>();
+    char* buf = static_cast<char*>(I.arena.Alloc(total + 1u, 1)); // zero-filled: ends in NUL
+    if (!out || !buf)
+        return Err{ErrorCode::OutOfMemory};
+    u32 o = 0;
+    for (u32 level = 0; level < chain.levels; ++level)
+        for (u32 i = 0; i < kPrefixLen; ++i)
+            buf[o++] = kPrefix[i];
+    for (u32 i = 0; i < name->len; ++i)
+        buf[o++] = name->data[i];
+    out->data = buf;
+    out->len = o;
+    return JsValue::Str(out);
+}
+
 Result<JsValue> GetMemberImpl(Interp& I, const JsValue& obj, const char* key, u32 keyLen)
 {
     if (obj.type == JsType::Null)
@@ -636,22 +702,7 @@ Result<JsValue> GetMemberImpl(Interp& I, const JsValue& obj, const char* key, u3
             if (fn->nativeId == 0 && fn->node)
                 return MakeStrVal(I.arena, fn->node->str ? fn->node->str : "", fn->node->str ? fn->node->strLen : 0);
             if (fn->fnKind == kFnBound && fn->nativeCtx)
-            {
-                const JsBoundFn* bd = static_cast<const JsBoundFn*>(fn->nativeCtx);
-                JS_TRY_ASSIGN(JsValue tn, GetMemberImpl(I, JsValue::Fn(bd->target), "name", 4));
-                JsString* pre = MakeString(I.arena, "bound ", 6);
-                JS_TRY_ASSIGN(JsString * ts, ToJsStringResult(I, tn));
-                if (!pre)
-                    return Err{ErrorCode::OutOfMemory};
-                char* buf = static_cast<char*>(I.arena.Alloc(6u + ts->len + 1u, 1));
-                if (!buf)
-                    return Err{ErrorCode::OutOfMemory};
-                for (u32 i = 0; i < 6; ++i)
-                    buf[i] = pre->data[i];
-                for (u32 i = 0; i < ts->len; ++i)
-                    buf[6 + i] = ts->data[i];
-                return MakeStrVal(I.arena, buf, 6u + ts->len);
-            }
+                return BoundFnName(I, fn);
             return MakeStrVal(I.arena, fn->name ? fn->name : "", fn->name ? StrLenU32(fn->name) : 0);
         }
         if (NameEq(key, keyLen, "length"))
@@ -659,12 +710,7 @@ Result<JsValue> GetMemberImpl(Interp& I, const JsValue& obj, const char* key, u3
             if (fn->nativeId == 0 && fn->node)
                 return JsValue::Int(fn->node->numI);
             if (fn->fnKind == kFnBound && fn->nativeCtx)
-            {
-                const JsBoundFn* bd = static_cast<const JsBoundFn*>(fn->nativeCtx);
-                JS_TRY_ASSIGN(JsValue tl, GetMemberImpl(I, JsValue::Fn(bd->target), "length", 6));
-                const i64 n = (tl.IsNumber() && tl.as.num.isInt ? tl.as.num.ival : 0) - static_cast<i64>(bd->argc);
-                return JsValue::Int(n > 0 ? n : 0);
-            }
+                return BoundFnLength(I, fn);
             return JsValue::Int(0);
         }
         if (NameEq(key, keyLen, "call"))

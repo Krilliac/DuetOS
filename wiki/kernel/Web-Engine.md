@@ -72,6 +72,8 @@ The margin must cover everything that runs between one check and the next:
 - The regular-expression compiler recurses once per group, so it checks at
   every `(`. The depth cap (`kReMaxParseDepth`) alone allowed more than the
   margin.
+- `name` and `length` of a bound function walk the chain of `bind()` calls in
+  a loop, one step of the budget per level.
 - Debug builds compile the engine with `-O2` (`kernel/CMakeLists.txt`). At
   `-O0` single engine frames are 16 to 22 KiB, and two of them exceed the
   margin.
