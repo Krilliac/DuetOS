@@ -725,8 +725,8 @@ void TestFaviconDiscoveryAndDecode()
 
     // An href that does not fit is no href: a cut one names another file.
     const std::string longIcon = "<link rel=icon href=/" + std::string(sizeof(href) - 2, 'i') + ">";
-    EXPECT_TRUE(FaviconExtractLinkHref(longIcon.c_str(), ::duetos_host_test::StrLen32(longIcon.c_str()), href,
-                                       sizeof(href)));
+    EXPECT_TRUE(
+        FaviconExtractLinkHref(longIcon.c_str(), ::duetos_host_test::StrLen32(longIcon.c_str()), href, sizeof(href)));
     const std::string cutIcon = "<link rel=icon href=/" + std::string(sizeof(href) - 1, 'i') + ">";
     EXPECT_FALSE(
         FaviconExtractLinkHref(cutIcon.c_str(), ::duetos_host_test::StrLen32(cutIcon.c_str()), href, sizeof(href)));

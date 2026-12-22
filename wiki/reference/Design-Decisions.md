@@ -18968,10 +18968,13 @@ Rejected:
 - **A prefix is a page, never a file.** Over 384 KiB the browser stops reading and renders the prefix; a download is refused. A body whose `Content-Encoding` could not be undone, checksum included, is refused.
 - **`HttpResultReset`, plus `-Wframe-larger-than=16384` on the call chain.** The debug chain `DoFetch` to `HttpPooledRequest` measured 132,272 bytes against a 131,072-byte stack, because four `HttpResult{}` temporaries were built in frames; it is 42,688 bytes down to `DoOne` now.
 - **DNS pollers share `net/dns_retry.h`.** There is one global query slot, so a superseded caller waits 150 ms before it takes the slot back.
+- **A URL is refused where it would be cut.** `ResolveUrl` returns `UrlRefStatus` and an empty string when the result is over 255 characters; `StartFetch`, `OmniboxBuildSearchUrl` and `FaviconExtractLinkHref` refuse too. Checking only in `ParseUrl` was not enough, because every caller had already cut the URL to the buffer.
+- **The receive timeout also holds on a loopback pair.** `SocketRecvStream` polls the pipe once per tick when a timeout is set, as it does for a TCB, so the fetch guard is asked. Without a timeout it parks as before.
 
 Rejected:
 - A guard pointer in the transport or `TlsSocketState`: pooled connections outlive the fetch that opened them, so the pointer would dangle or have to be re-pointed on every reuse.
 - Draining the rest of an over-cap page (the previous 2 MiB discard sink): it downloads data nobody reads, and pages over the drain limit failed after all of it.
 - Raising `kMaxHeaders`: it moves the limit an attacker has to pad past.
 - Cutting a long host, path or landed URL to the buffer: `http.cpp` connects to the full name, so the page was compared as another site for `SameSite`.
+- Raising the browser's 256-byte URL buffers: history, tabs, bookmarks and link rectangles all carry one, and a limit remains either way.
 - Blocking public pages that redirect to loopback or private addresses is not decided here; mainstream browsers allow the navigation, and local pages need it.

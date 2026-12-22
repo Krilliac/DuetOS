@@ -11390,10 +11390,10 @@ host_kernel_function(dns_retry_callers net/tls_revocation_net.cpp "bool ResolveI
 # fx-net: browser link resolution, compiled verbatim: a URL is whole or refused.
 add_host_test(browser_resolve_url)
 host_kernel_function(browser_resolve_url apps/browser.cpp "void StrCopyCap" fx_net_str_copy_cap)
-host_kernel_function(browser_resolve_url apps/browser.cpp "void StrAppend" fx_net_str_append)
+host_kernel_function(browser_resolve_url apps/browser.cpp "bool StrAppend" fx_net_str_append)
 host_kernel_function(browser_resolve_url apps/browser.cpp "ParsedUrl ParseUrl" fx_net_parse_url)
 host_kernel_function(browser_resolve_url apps/browser.cpp "void NormalizeUrlPath" fx_net_normalize_url_path)
 host_kernel_function(browser_resolve_url apps/browser.cpp "void AppendOrigin" fx_net_append_origin)
-host_kernel_function(browser_resolve_url apps/browser.cpp "void ResolveUrl" fx_net_resolve_url)
+host_kernel_function(browser_resolve_url apps/browser.cpp "UrlRefStatus ResolveUrl" fx_net_resolve_url)
 host_kernel_function(browser_resolve_url apps/browser.cpp "void FollowHref" fx_net_follow_href)
 add_test(NAME browser_fetch_limits_contract COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/../../tools/test/test-browser-fetch-limits-contract.py")

@@ -229,12 +229,20 @@ Limits against a hostile server:
   cut off, over the cap) is neither rendered nor saved.
 - **Time.** `apps/browser/fetch_guard.h` gives each fetch one deadline that covers
   DNS, redirects, handshakes and body: 60 s for a navigation, 20 s for an image
-  or favicon. Socket reads wake every 250 ms (`net/stream_poll.h`) and ask the
-  guard, so Stop and logout also end a fetch that is waiting for data. The TLS
-  layer asks through `TlsSocketSetInterruptCheck`. A TCP connect in progress is
-  not interruptible; it ends at the TCP stack's own timeout.
-- **URLs.** A host, path or landed URL that does not fit its buffer is refused,
-  never cut: a cut host would be compared as another site.
+  or favicon, 180 s for an assistant request. Socket reads wake every 250 ms
+  (`net/stream_poll.h`) and ask the guard, so Stop and logout also end a fetch
+  that is waiting for data. The TLS layer asks through
+  `TlsSocketSetInterruptCheck`. `SocketRecvStream` honours the receive timeout on
+  a loopback pair too: with a timeout it polls the pipe once per tick, without
+  one it parks. Two waits do not ask the guard. A TCP connect in progress ends at
+  its own 10 s limit. A send blocks only while its buffer is full (32 KiB for
+  TCP, 4 KiB for a loopback pair); a request head is at most 4 KiB.
+- **URLs.** The browser holds URLs of up to 255 characters. A longer one is
+  refused, never cut, because a cut URL asks for something else and a cut host is
+  compared as another site. `ResolveUrl` reports `TooLong` and gives no URL: a
+  clicked link shows "Link not opened: URL too long" in a toast and the page
+  stays, and an image is not loaded. `StartFetch`, the address bar, searches,
+  favicon links and redirects refuse in the same way.
 - **Stack.** `HttpResult` is 37 KiB. Reset one with `HttpResultReset`; never
   assign `HttpResult{}`. `kernel/CMakeLists.txt` refuses frames over 16 KiB in
   the files of the fetch call chain.

@@ -66,10 +66,10 @@ int main()
     // A search that does not fit is refused whole, never cut (31 characters go
     // to the engine's address).
     const std::string fits(255 - 31, 'q');
-    OmniboxBuildSearchUrl(fits.c_str(), out, sizeof(out));
+    EXPECT_TRUE(OmniboxBuildSearchUrl(fits.c_str(), out, sizeof(out)));
     const std::string whole = "https://duckduckgo.com/html/?q=" + fits;
     EXPECT_STREQ(out, whole.c_str());
-    OmniboxBuildSearchUrl((fits + "q").c_str(), out, sizeof(out));
+    EXPECT_FALSE(OmniboxBuildSearchUrl((fits + "q").c_str(), out, sizeof(out)));
     EXPECT_STREQ(out, "");
     OmniboxBuildSearchUrl((fits.substr(2) + "&").c_str(), out, sizeof(out)); // "%26" is one too many
     EXPECT_STREQ(out, "");

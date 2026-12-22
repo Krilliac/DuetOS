@@ -327,6 +327,7 @@ constinit u32 g_fetch_cancel_seq = 0;
 constinit u32 g_fetch_start_seq = 0; // counter when StartFetch ran; CompositorLock-protected
 constexpr u64 kNavBudgetTicks = 60U * 100U;
 constexpr u64 kSubresourceBudgetTicks = 20U * 100U;
+constexpr u64 kAssistantBudgetTicks = 180U * 100U; // a model may think for a minute or more
 
 u32 FetchCancelSeq()
 {
@@ -1015,19 +1016,30 @@ void StrCopyCap(char* dst, u32 cap, const char* src)
     dst[i] = '\0';
 }
 
-void StrAppend(char* dst, u32 cap, const char* src)
+// Returns false when `src` had to be cut to fit.
+bool StrAppend(char* dst, u32 cap, const char* src)
 {
     u32 len = StrLen(dst);
-    for (u32 i = 0; src[i] != '\0' && len + 1 < cap; ++i)
+    u32 i = 0;
+    for (; src[i] != '\0' && len + 1 < cap; ++i)
     {
         dst[len++] = src[i];
     }
     dst[len] = '\0';
+    return src[i] == '\0';
 }
 
 void StatusSet(const char* msg)
 {
     StrCopyCap(g_state.status, kStatusCap, msg);
+}
+
+// Why a navigation did not start. The status text is painted only while no page
+// is shown, so say it in a toast too. Caller holds CompositorLock.
+void StatusAlert(const char* msg)
+{
+    StatusSet(msg);
+    duetos::drivers::video::NotifyShowKind(msg, duetos::drivers::video::NotifyKind::Warning);
 }
 
 // ---------------------------------------------------------------
@@ -2610,8 +2622,9 @@ FetchStatus OpenTransport(bool scheme_https, const char* host, u16 port, net::ht
         if (st == nullptr)
             return FetchStatus::Oom;
         // In place: `*st = TlsState{}` builds an 18 KiB temporary on the worker
-        // stack. Every field of TlsState starts as all-zero bytes.
-        static_assert(__is_trivially_copyable(TlsState));
+        // stack. The assert fails when a field gains a default initializer,
+        // which zeroing would skip.
+        static_assert(__is_trivially_copyable(TlsState) && __is_trivially_constructible(TlsState));
         memset(static_cast<void*>(st), 0, sizeof(*st));
         ResetVerifiedSpki();
         const i32 sock = net::tls::TlsSocketConnect(&st->tls, host, ip_be, port);
@@ -3312,9 +3325,11 @@ void NormalizeUrlPath(char* path, u32 cap)
         StrCopyCap(query, sizeof(query), path + pathEnd);
     }
 
-    // Parse path segments between '/' delimiters.
-    u32 segStart[32];
-    u32 segLen[32];
+    // Parse path segments between '/' delimiters. A path is shorter than
+    // kUrlCap, so the table holds every segment it can have.
+    constexpr u32 kMaxSegments = kUrlCap / 2;
+    u16 segStart[kMaxSegments];
+    u16 segLen[kMaxSegments];
     u32 segCount = 0;
     const bool trailingSlash = (pathEnd > 1 && path[pathEnd - 1] == '/');
     bool trailingDotDir = false;
@@ -3344,10 +3359,10 @@ void NormalizeUrlPath(char* path, u32 cap)
                 trailingDotDir = true;
             continue;
         }
-        if (segCount < 32)
+        if (segCount < kMaxSegments)
         {
-            segStart[segCount] = s;
-            segLen[segCount] = len;
+            segStart[segCount] = static_cast<u16>(s);
+            segLen[segCount] = static_cast<u16>(len);
             ++segCount;
         }
         trailingDotDir = false;
@@ -3395,23 +3410,36 @@ void AppendOrigin(const ParsedUrl& bp, char* out, u32 cap)
     }
 }
 
+enum class UrlRefStatus : u8
+{
+    Ok,
+    NotNavigable, // empty, "#fragment" only, or a scheme the browser does not fetch
+    TooLong,      // the resolved URL does not fit
+};
+
 // Resolve a (possibly relative) reference `ref` against `base` into
-// `out`. Handles: absolute http(s)://, scheme-relative (//host/...),
+// `out`. Unless the result is Ok, `out` is empty: a URL that does not fit is
+// refused, because a cut one asks the server for something else. Handles: absolute http(s)://, scheme-relative (//host/...),
 // root-relative (/path), query-relative (?k=v), and same-directory
 // relative (path, ./path, ../path) with RFC-3986 dot-segment collapsing,
 // non-default port preservation, fragment stripping, and non-HTTP scheme
 // rejection (javascript:, mailto:, data:, tel:).
-void ResolveUrl(const char* base, const char* ref, char* out, u32 cap)
+UrlRefStatus ResolveUrl(const char* base, const char* ref, char* out, u32 cap)
 {
     if (out == nullptr || cap == 0)
-        return;
+        return UrlRefStatus::NotNavigable;
     out[0] = '\0';
     if (ref == nullptr)
-        return;
+        return UrlRefStatus::NotNavigable;
     while (*ref == ' ' || *ref == '\t' || *ref == '\r' || *ref == '\n')
         ++ref;
     if (ref[0] == '\0' || ref[0] == '#')
-        return;
+        return UrlRefStatus::NotNavigable;
+    const auto tooLong = [out]
+    {
+        out[0] = '\0';
+        return UrlRefStatus::TooLong;
+    };
 
     // Copy ref with any #fragment stripped and trailing whitespace trimmed.
     char cleanRef[kUrlCap];
@@ -3421,6 +3449,10 @@ void ResolveUrl(const char* base, const char* ref, char* out, u32 cap)
         cleanRef[cl] = ref[cl];
         ++cl;
     }
+    u32 rest = cl;
+    while (ref[rest] == ' ' || ref[rest] == '\t' || ref[rest] == '\r' || ref[rest] == '\n')
+        ++rest;
+    const bool refCut = ref[rest] != '\0' && ref[rest] != '#';
     while (cl > 0 && (cleanRef[cl - 1] == ' ' || cleanRef[cl - 1] == '\t' || cleanRef[cl - 1] == '\r' ||
                       cleanRef[cl - 1] == '\n'))
     {
@@ -3428,7 +3460,7 @@ void ResolveUrl(const char* base, const char* ref, char* out, u32 cap)
     }
     cleanRef[cl] = '\0';
     if (cl == 0)
-        return;
+        return UrlRefStatus::NotNavigable;
 
     // Check for an explicit scheme prefix `scheme:`.
     u32 colon = 0;
@@ -3459,37 +3491,33 @@ void ResolveUrl(const char* base, const char* ref, char* out, u32 cap)
         if (!isHttp && !isHttps)
         {
             // Non-navigable scheme (javascript:, mailto:, data:, tel:, etc.).
-            out[0] = '\0';
-            return;
+            return UrlRefStatus::NotNavigable;
         }
+        if (refCut)
+            return tooLong();
         const auto rp = ParseUrl(cleanRef);
         if (!rp.ok)
-        {
-            StrCopyCap(out, cap, cleanRef);
-            return;
-        }
+            return StrAppend(out, cap, cleanRef) ? UrlRefStatus::Ok : tooLong();
         AppendOrigin(rp, out, cap);
         char normPath[kUrlCap];
         StrCopyCap(normPath, sizeof(normPath), rp.path);
         NormalizeUrlPath(normPath, sizeof(normPath));
-        StrAppend(out, cap, normPath);
-        return;
+        return StrAppend(out, cap, normPath) ? UrlRefStatus::Ok : tooLong();
     }
+    if (refCut)
+        return tooLong();
 
     const auto bp = ParseUrl(base);
     if (!bp.ok)
-    {
-        StrCopyCap(out, cap, cleanRef);
-        return;
-    }
+        return StrAppend(out, cap, cleanRef) ? UrlRefStatus::Ok : tooLong();
     // Scheme-relative: //host/path.
     if (cleanRef[0] == '/' && cleanRef[1] == '/')
     {
         char tmp[kUrlCap];
         StrCopyCap(tmp, sizeof(tmp), bp.scheme_https ? "https:" : "http:");
-        StrAppend(tmp, sizeof(tmp), cleanRef);
-        ResolveUrl(base, tmp, out, cap);
-        return;
+        if (!StrAppend(tmp, sizeof(tmp), cleanRef))
+            return tooLong();
+        return ResolveUrl(base, tmp, out, cap);
     }
 
     AppendOrigin(bp, out, cap);
@@ -3510,7 +3538,8 @@ void ResolveUrl(const char* base, const char* ref, char* out, u32 cap)
                 break;
             }
         }
-        StrAppend(combinedPath, sizeof(combinedPath), cleanRef);
+        if (!StrAppend(combinedPath, sizeof(combinedPath), cleanRef))
+            return tooLong();
     }
     else
     {
@@ -3528,10 +3557,11 @@ void ResolveUrl(const char* base, const char* ref, char* out, u32 cap)
             combinedPath[0] = '/';
             combinedPath[1] = '\0';
         }
-        StrAppend(combinedPath, sizeof(combinedPath), cleanRef);
+        if (!StrAppend(combinedPath, sizeof(combinedPath), cleanRef))
+            return tooLong();
     }
     NormalizeUrlPath(combinedPath, sizeof(combinedPath));
-    StrAppend(out, cap, combinedPath);
+    return StrAppend(out, cap, combinedPath) ? UrlRefStatus::Ok : tooLong();
 }
 
 // Cached decode for an absolute image URL (nullptr = not cached). A hit may be
@@ -6780,6 +6810,11 @@ void StartFetch(const char* url)
     g_nav_initiator_pending = nullptr;
     if (g_state.fetch_in_flight)
         return;
+    if (StrLen(url) >= kUrlCap)
+    {
+        StatusAlert("URL too long"); // never fetch a cut one
+        return;
+    }
     if (g_logout_teardown_pending)
         CompleteDeferredLogoutTeardownLocked();
     // A shell `su` / `login` since the cookie jar was bound to the session:
@@ -6878,7 +6913,13 @@ void FollowHref(const char* raw_href)
     char abs[kUrlCap];
     // Resolve against the rendered page's URL (g_images.page_url is the
     // base BuildLinkRects also resolved against).
-    ResolveUrl(g_images.page_url, raw_href, abs, sizeof(abs));
+    const UrlRefStatus resolved = ResolveUrl(g_images.page_url, raw_href, abs, sizeof(abs));
+    if (resolved != UrlRefStatus::Ok)
+    {
+        StatusAlert(resolved == UrlRefStatus::TooLong ? "Link not opened: URL too long"
+                                                      : "Link not opened: not a web address");
+        return;
+    }
     StrCopyCap(g_state.url, kUrlCap, abs);
     g_state.url_len = StrLen(g_state.url);
     g_state.mode = Mode::View;
@@ -7282,7 +7323,7 @@ void HandleUrlEditChar(char c)
             char normalized[kUrlCap];
             if (!OmniboxNormalizeUrl(g_state.url, normalized, kUrlCap))
             {
-                StatusSet("URL too long");
+                StatusAlert("URL too long");
                 return;
             }
             StartFetch(normalized);
@@ -7290,7 +7331,11 @@ void HandleUrlEditChar(char c)
         else
         {
             char search[kUrlCap];
-            OmniboxBuildSearchUrl(g_state.url, search, kUrlCap);
+            if (!OmniboxBuildSearchUrl(g_state.url, search, kUrlCap))
+            {
+                StatusAlert("Search text too long");
+                return;
+            }
             StartFetch(search);
         }
         return;
@@ -7606,6 +7651,10 @@ bool BrowserRemoteLlmTransport(const RemoteLlmRequest& req, char* respBuf, u32 r
     {
         return false; // RemoteLlm strictly requires HTTPS on port 443
     }
+    // Deadline for the whole request; Stop and logout end it too.
+    const FetchGuardScope fetch_guard(kAssistantBudgetTicks, FetchCancelSeq());
+    if (!fetch_guard.Armed())
+        return false;
 
     // Resolve once and verify the destination IP is publicly routable before
     // transmitting the sealed API key; pin the resolved IP into OpenTransport
@@ -7657,6 +7706,7 @@ bool BrowserRemoteLlmTransport(const RemoteLlmRequest& req, char* respBuf, u32 r
                 break;
             rawGot += static_cast<u32>(r);
         }
+        ok = !BrowserFetchInterrupted(); // half a reply is not a reply
     }
     else
     {

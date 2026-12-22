@@ -33,6 +33,14 @@ struct ParsedUrl
     char path[kUrlCap];
 };
 
+// Mirror of the enum right above ResolveUrl in browser.cpp.
+enum class UrlRefStatus : u8
+{
+    Ok,
+    NotNavigable,
+    TooLong,
+};
+
 #include "fx_net_str_copy_cap.inc"
 
 #include "fx_net_str_append.inc"
@@ -66,7 +74,7 @@ std::string g_status;
 std::string g_started;
 u32 g_starts = 0;
 
-[[maybe_unused]] void StatusSet(const char* msg)
+void StatusAlert(const char* msg)
 {
     g_status = msg;
 }
@@ -107,10 +115,8 @@ void TestLongReferencesAreRefused()
         const char* ref_prefix;
         const char* resolved_prefix;
     } forms[] = {
-        {"/t?pad=", "http://h.test/t?pad="},
-        {"http://h.test/t?pad=", "http://h.test/t?pad="},
-        {"//h.test/t?pad=", "http://h.test/t?pad="},
-        {"?pad=", "http://h.test/dir/page.html?pad="},
+        {"/t?pad=", "http://h.test/t?pad="},         {"http://h.test/t?pad=", "http://h.test/t?pad="},
+        {"//h.test/t?pad=", "http://h.test/t?pad="}, {"?pad=", "http://h.test/dir/page.html?pad="},
         {"t?pad=", "http://h.test/dir/t?pad="},
     };
     for (const auto& f : forms)
@@ -134,7 +140,7 @@ void TestManySegmentsAreKept()
     for (int i = 0; i < 100; ++i)
         path += "/" + std::string(1, static_cast<char>('a' + i % 26));
     ExpectResolved(path, "http://h.test" + path);
-    ExpectResolved(path + "/../z", "http://h.test" + path + "/z");
+    ExpectResolved(path + "/x/../z", "http://h.test" + path + "/z");
 }
 
 // A link that cannot be opened says why and leaves the page alone.

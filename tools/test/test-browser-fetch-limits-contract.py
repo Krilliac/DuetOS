@@ -102,6 +102,10 @@ class BrowserFetchLimits(unittest.TestCase):
             self.assertIn(rel, m.group(1))
         self.assertLessEqual(int(m.group(2)), 16384)
 
+    def test_start_fetch_refuses_before_it_copies(self) -> None:
+        start = body(BROWSER, "void StartFetch(")
+        self.assertLess(start.index("StrLen(url) >= kUrlCap"), start.index("StrCopyCap(g_state.url, kUrlCap, url)"))
+
     def test_landed_url_is_refused_or_hidden(self) -> None:
         self.assertIn("StrLen(result->final_url) >= final_url_cap", body(BROWSER, "FetchStatus FetchUrl("))
         for m in re.finditer(r"KLOG_\w+\([^;]*;", BROWSER):
