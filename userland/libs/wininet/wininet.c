@@ -1565,6 +1565,25 @@ __declspec(dllexport) BOOL HttpSendRequestExW(HANDLE h, void* buffers_in, void* 
     return 0;
 }
 
+/* INTERNET_BUFFERSA / W as a 64-bit caller lays them out; the two differ only
+ * in the type lpcszHeader points at. The PE32 wininet is a separate source. */
+typedef struct WininetBuffers
+{
+    DWORD dwStructSize;
+    struct WininetBuffers* Next;
+    const void* lpcszHeader;
+    DWORD dwHeadersLength;
+    DWORD dwHeadersTotal;
+    void* lpvBuffer;
+    DWORD dwBufferLength;
+    DWORD dwBufferTotal;
+    DWORD dwOffsetLow;
+    DWORD dwOffsetHigh;
+} WininetBuffers;
+_Static_assert(__builtin_offsetof(WininetBuffers, lpvBuffer) == 32, "INTERNET_BUFFERS.lpvBuffer");
+_Static_assert(__builtin_offsetof(WininetBuffers, dwBufferLength) == 40, "INTERNET_BUFFERS.dwBufferLength");
+_Static_assert(sizeof(WininetBuffers) == 56, "sizeof INTERNET_BUFFERS");
+
 /* InternetReadFileExA / W — extended read. Forward to base. */
 __declspec(dllexport) BOOL InternetReadFileExA(HANDLE h, void* buffers, DWORD flags, unsigned long long ctx)
 {
@@ -1572,17 +1591,10 @@ __declspec(dllexport) BOOL InternetReadFileExA(HANDLE h, void* buffers, DWORD fl
     (void)ctx;
     if (buffers == (void*)0)
         return 0;
-    /* INTERNET_BUFFERSA layout: cb, dwReserved (4), lpcszHeader,
-     * dwHeadersLength, dwHeadersTotal, lpvBuffer, dwBufferLength,
-     * dwBufferTotal, dwOffsetLow, dwOffsetHigh. lpvBuffer at +24,
-     * dwBufferLength at +32 (8B for ptr + 8B for length on x64). */
-    unsigned char* b = (unsigned char*)buffers;
-    void* lpv = *(void**)(b + 24);
-    unsigned int* p_len = (unsigned int*)(b + 32);
-    DWORD wanted = *p_len;
+    WininetBuffers* b = (WininetBuffers*)buffers;
     DWORD got = 0;
-    BOOL ok = InternetReadFile(h, lpv, wanted, &got);
-    *p_len = got;
+    BOOL ok = InternetReadFile(h, b->lpvBuffer, b->dwBufferLength, &got);
+    b->dwBufferLength = got;
     return ok;
 }
 
