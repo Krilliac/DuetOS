@@ -47,6 +47,7 @@ using duetos::drivers::video::RenderFpsWindow;
 using duetos::drivers::video::RenderStats;
 using duetos::drivers::video::RenderStatsOnComposeEnd;
 using duetos::drivers::video::RenderStatsOnPresent;
+using duetos::drivers::video::RenderStatsOnUiTickerPass;
 using duetos::drivers::video::RenderStatsRead;
 using duetos::drivers::video::RenderStatsReset;
 
