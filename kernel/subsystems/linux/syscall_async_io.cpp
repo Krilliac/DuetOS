@@ -862,6 +862,7 @@ i64 DoTimerfdGettime(u64 fd, u64 user_curr)
         return kEBADF;
     }
     const u64 now = sched::SchedNowTicks();
+    TimerfdAccrueExpirationsLocked(t, now); // 0 left would mean "disarmed"
     if (t.next_expiry_tick > now)
         TicksToItimerspec(t.next_expiry_tick - now, out.it_value_sec, out.it_value_nsec);
     TicksToItimerspec(t.interval_ticks, out.it_interval_sec, out.it_interval_nsec);
