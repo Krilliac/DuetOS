@@ -18960,3 +18960,12 @@ Rejected:
 - Keeping the H:4 `0x04` prefix inside `hci_rust`: forced `hci.cpp` to duplicate event parsing because `btusb` and `BtUartHciLink` both deliver transport-stripped event buffers.
 - Leaving `BtUartHciLink` without shared PB START+CONT ACL reassembly: fragmented LE L2CAP PDUs (SMP Public Key, GATT Read Blob) over UART would misroute differently from `btusb`.
 - Registering a stubbed `ath9k_htc` `WirelessDevice` whose `Up` op returns `Unsupported`: would advertise a non-functional interface instead of tracking the HTC/WMI slice honestly in the Roadmap.
+
+### The virtio-blk self-test writes only to a marked disk (2026-12-21, s-disk-safety)
+
+- `VirtioBlkSelfTest` writes only when sector 0 starts with the marker that `tools/qemu/make-scratch-disk.sh` puts there; any other disk gets the read-only lanes. This replaces the rule "no partition signature" of the 2026-06-10 IRQ-completion entry. See [Virtio](../drivers/Virtio.md).
+
+Rejected:
+- Recognising foreign content (file system and container signatures): the list is never complete, and a miss costs the user's data.
+- Taking an empty sector 0 as "unused": several file systems leave it empty.
+- Saving and restoring the old sectors: a reset in between still loses them.
