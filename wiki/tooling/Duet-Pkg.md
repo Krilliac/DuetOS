@@ -239,20 +239,28 @@ calling line and an unlocked session with `kCapPkgInstall`); anyone else gets
 `DENIED` and nothing is started. `kernel/shell/shell_pkg_tool.cpp` runs the copy
 embedded in the kernel image, never a file from a disk, copies its output to the
 console and returns its exit code. `SRC` and `DEST` are full paths as programs
-see them (`/disk/0/...`, `/tmp/...`, `/bin/...`); the shell's `/fat/...` alias
-works too. A file installed this way is not a package: it does not appear in
-`pkg list`.
+see them (`/disk/0/...`, `/bin/...`); the shell's `/fat/...` alias works too. A
+file installed this way is not a package: it does not appear in `pkg list`.
+GAP: `/tmp` paths are refused. Programs see the RAM volume there, the kernel
+shell its own small tmpfs, so the shell's `ls`, `cat` and `rm` would not find
+what the tool wrote. This can go once the shell's `/tmp` goes through the VFS.
 
 **Stopping it.** The shell polls its interrupt flag every 10 ms while the tool
 runs, also while the tool prints nothing. An interrupt kills the tool, the exit
-code is 130 and `DEST` is untouched, but the temp file stays: the progress lines
-name it, `fatrm` (FAT32) or `rm` (`/tmp`) removes it. A Ctrl+C from before the
-command does not count.
+code is 130 and `DEST` is untouched, but the temp file stays. The tool names it
+before it copies the first byte (`[duet-pkg] writing /disk/0/big.out.49.part`),
+and `fatrm` removes it when it is on the first FAT32 volume (`/disk/0`, `/fat`).
+GAP: the kernel shell has no command that removes a file from another volume.
+A Ctrl+C from before the command does not count.
 GAP: Ctrl+C typed at the machine does not stop a command that was typed there.
 `ShellSubmit` runs the command on the task that reads the keyboard, so the key is
 read after the command has ended, and the desktop takes no keys until then. The
 same holds for COM1. A command typed on one of the two can be stopped from the
 other, as long as that one is at its prompt.
+GAP: the interrupt does not say where it came from. Once the desktop is past the
+sign-in screen, a Ctrl+C on COM1 stops an install that an admin runs at the
+machine, also when nobody is signed in on COM1. It can only stop it: `DEST` stays
+as it was.
 
 **Large files.** The tool has no size limit, the file system has. FAT32
 (`AppendAtLoc`, `kernel/fs/fat32_write.cpp`) refuses to append to a file of more

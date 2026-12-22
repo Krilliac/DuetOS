@@ -134,8 +134,8 @@ static int WriteAll(unsigned long h, const uint8_t* data, size_t len)
     return 0;
 }
 
-/* One line about a copy that takes long. It names the temp file (`out_path`,
- * NULL when nothing is written): that is what stays when the tool is killed. */
+/* One line about a copy that takes long. `out_path` is the temp file, NULL
+ * when nothing is written. */
 static void PrintProgress(uint64_t bytes, const char* out_path)
 {
     char digits[21];
@@ -239,6 +239,9 @@ static PkgResult InstallFile(const char* src, const char* pin_hex, const char* d
     const unsigned long out_h = duet_file_create(tmp);
     if (out_h == 0UL)
         return PKG_CREATE_ERROR;
+    /* Said before the copy: a tool that is killed cannot name what it leaves. */
+    puts_str("[duet-pkg] writing ");
+    println(tmp);
 
     PkgResult rc = HashAndCopy(src, out_h, tmp, digest);
     if (duet_handle_close(out_h) != 0 && rc == PKG_OK)

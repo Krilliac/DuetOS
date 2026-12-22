@@ -19233,3 +19233,4 @@ Rejected:
 - Letting the ring-3 shell pass file write to this one program: it would have to recognise the program by a path or a name that the user controls.
 - Hashing first and copying in a second pass: the file can change between the two.
 - Running `/bin/duet-pkg` through the file system: the shell would trust whatever a mount puts there.
+- Taking `/tmp` paths: programs see the RAM volume there and the kernel shell its own tmpfs, so `verify-file` could check another file than the one `cat` shows, and `rm` could not remove a leftover. Teaching only `ls`, `cat` and `rm` about the second store would leave the other shell commands on the first.

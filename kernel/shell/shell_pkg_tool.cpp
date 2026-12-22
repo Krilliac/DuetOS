@@ -67,9 +67,10 @@ i32 ShellRunDuetPkg(u32 argc, const char* const* argv, bool writes_files)
     ctx.stdio = &stdio;
 
     // Trusted root: an absolute path names the same file here as in the kernel
-    // shell (the caller has resolved that shell's /fat alias). Trusted tick
-    // budget: the sandbox one kills a program after 10 s of CPU time, which
-    // would cut off a large package half way.
+    // shell, except under /tmp, which the caller refuses (it has also resolved
+    // that shell's /fat alias). Trusted tick budget: the sandbox one kills a
+    // program after 10 s of CPU time, which would cut off a large package half
+    // way.
     const u64 pid = duetos::core::SpawnElfFile(kToolPath, duetos::fs::RamfsDuetPkgBytes(),
                                                duetos::fs::RamfsDuetPkgSize(), caps, duetos::fs::RamfsTrustedRoot(),
                                                duetos::mm::kFrameBudgetTrusted, duetos::core::kTickBudgetTrusted, caps,

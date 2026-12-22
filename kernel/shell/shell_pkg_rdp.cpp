@@ -334,6 +334,16 @@ void CmdPkgTool(u32 ntok, const char* const* toks)
         SetCmdExit(2);
         return;
     }
+    // GAP: no /tmp - programs see the RAM volume there, this shell its own
+    // tmpfs, so the tool would check or leave files that ls, cat and rm here
+    // cannot see; revisit when the shell's /tmp goes through the VFS.
+    if (TmpLeaf(toks[1]) != nullptr || (install && TmpLeaf(toks[3]) != nullptr))
+    {
+        OutStr(install ? "PKG INSTALL" : "PKG VERIFY-FILE");
+        OutLn(": FOR PROGRAMS /tmp IS NOT THE SHELL'S /tmp; USE A PATH ON A DISK (/fat/...)");
+        SetCmdExit(1);
+        return;
+    }
     // The tool opens files as programs do and does not know this shell's /fat
     // alias. The alias is three characters shorter than what it stands for.
     char path_buf[kInputMax + 4];
