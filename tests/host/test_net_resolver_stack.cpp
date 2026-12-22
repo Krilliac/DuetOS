@@ -362,6 +362,39 @@ void TestShellLookupHoldsNoPlace()
     EXPECT_EQ(SentUdp().size(), 1u);
 }
 
+// The resolver answers every query at once with a bare rcode.
+u8 g_rcode = 0;
+void RcodeOnTxFrame(const u8* frame, u64)
+{
+    if (frame[12] != 0x08 || frame[13] != 0x00 || frame[14 + 9] != 17 || Be16(frame + 36) != 53)
+        return;
+    std::vector<u8> reply(frame + 42, frame + 34 + Be16(frame + 38));
+    reply[2] = 0x81;
+    reply[3] = static_cast<u8>(0x80 | g_rcode);
+    Ipv4Address asked{};
+    std::memcpy(asked.octets, frame + 30, 4);
+    WireUdp(kOurMac, asked, kOurIp, 53, Be16(frame + 34), reply);
+}
+
+// `resolver lookup` says why there is no address: a resolver that cannot answer is not a silent one.
+void TestShellLookupSaysWhy()
+{
+    SetShellResolverHostHooks(IsAdmin, Capture, nullptr, &g_exit);
+    EXPECT_EQ(Resolver("lookup", "silent.example"), 1);
+    EXPECT_TRUE(Has(": no answer)"));
+    g_rig.on_tx_frame = &RcodeOnTxFrame;
+    for (const u8 rcode : {u8(2), u8(5)})
+    {
+        g_rcode = rcode;
+        EXPECT_EQ(Resolver("lookup", "failing.example"), 1);
+        EXPECT_TRUE(Has(": the server could not answer)"));
+    }
+    g_rcode = 3;
+    EXPECT_EQ(Resolver("lookup", "missing.example"), 1);
+    EXPECT_TRUE(Has(": no such name)"));
+    g_rig.on_tx_frame = nullptr;
+}
+
 void TestLocalGoesToMdnsOnly()
 {
     const res::ResolverCounters before = res::CountersRead();
@@ -1137,6 +1170,7 @@ int main()
     TestPlainNameGoesToUdp53();
     TestCacheFollowsPolicyAndSession();
     TestShellLookupHoldsNoPlace();
+    TestShellLookupSaysWhy();
     TestLocalGoesToMdnsOnly();
     TestMdnsOffLinkAnswerDropped();
     TestMdnsRoutingOffUsesDns();

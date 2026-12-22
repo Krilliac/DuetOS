@@ -6027,7 +6027,7 @@ add_tcp_wire_test(tcp_stream_wait DUETOS_NET_STUBS_EXTERNAL_SCHED=1 DUETOS_NET_S
 add_tcp_wire_test(tcp_rwin_scale)
 
 # DNS answer cache and parallel lookups, over the same wire harness.
-add_tcp_wire_test(net_dns_cache DUETOS_NET_STUBS_EXTERNAL_SCHED=1 DUETOS_NET_STUBS_EXTERNAL_WAIT=1)
+add_tcp_wire_test(net_dns_cache DUETOS_NET_STUBS_EXTERNAL_SCHED=1 DUETOS_NET_STUBS_EXTERNAL_WAIT=1 DUETOS_HOST_SPIN_RELEASE_HOOK=1)
 target_sources(test_net_dns_cache PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/net/dns_resolve.cpp")
 set_tests_properties(net_dns_cache PROPERTIES TIMEOUT 60)
 endif()
@@ -7633,6 +7633,8 @@ host_kernel_function(w3s_e2_shell shell/shell.cpp "void ShellFeedChar" w3s_e2_fe
 host_kernel_function(w3s_e2_shell shell/shell.cpp "void ShellSerialEditBegin" w3s_e2_serial_edit_begin)
 host_kernel_function(w3s_e2_shell shell/shell.cpp "void ShellSerialEditEnd" w3s_e2_serial_edit_end)
 host_kernel_function(w3s_e2_shell shell/shell.cpp "void ShellInterruptLine" w3s_e2_interrupt_line)
+host_kernel_function(w3s_e2_shell shell/shell.cpp "void ShellInterrupt" w3s_e2_interrupt)
+host_kernel_function(w3s_e2_shell shell/shell.cpp "bool ShellInterruptRequested" w3s_e2_interrupt_requested)
 # L07 fix cycle 5 (smallest addition to this test): the Remote line mark next to the serial mark.
 host_kernel_function(w3s_e2_shell shell/shell.cpp "void ShellBackspace" w3s_e2_backspace)
 host_kernel_function(w3s_e2_shell shell/shell.cpp "bool ShellRemoteEditBegin" w3s_e2_remote_edit_begin)

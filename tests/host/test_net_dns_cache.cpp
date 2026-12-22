@@ -10,9 +10,11 @@
 #include "sched/sched.h"
 #include "tcp_wire_harness.h"
 #include "time/tick.h" // w2i_tick_shim: controllable TickCount()
+#include "util/random.h"
 
 #include <functional>
 #include <string>
+#include <utility>
 
 namespace duetos::net
 {
@@ -168,6 +170,7 @@ void Prepare()
     ArpInsert(0, kOtherResolver, kPeerMac);
     g_frames.clear();
     g_each_tick = nullptr;
+    g_after_tx = nullptr;
 }
 
 // Resolve `name` through one packet; returns the number of packets it took.
@@ -716,6 +719,133 @@ void TestPushedOutByItsOwnProcess()
         EXPECT_EQ(Last(rival), 4u);
 }
 
+// The same while the packet is still being sent: the lookup went out and was pushed out, it was not refused.
+void TestPushedOutWhileItIsSent()
+{
+    Prepare();
+    DnsQueryReceipt rivals[4];
+    const auto push_out = [&]
+    {
+        g_after_tx = nullptr;
+        for (u32 i = 0; i < 4; ++i)
+            rivals[i] = Ask(("rival" + std::to_string(i) + ".example").c_str(), kPidA);
+    };
+    g_after_tx = push_out;
+    DnsQueryReceipt mine = kInvalidDnsQueryReceipt;
+    EXPECT_TRUE(NetDnsQueryA(0, kResolver, "mine.example", kPidA, &mine));
+    EXPECT_TRUE(NetDnsResultRead(mine).superseded);
+
+    // So the blocking lookup waits before it asks again, and pushes none of the others out in turn.
+    Prepare();
+    g_after_tx = push_out;
+    u32 ticks = 0;
+    g_each_tick = [&]
+    {
+        if (++ticks < 5)
+            return;
+        for (const Query& q : TakeQueries())
+            Deliver(q, Reply(q, {{{}, 60, {198, 51, 100, 4}}}));
+    };
+    const Lookup asked = Resolved("mine.example", kPidA);
+    EXPECT_TRUE(asked.status == DnsResolveStatus::Ok);
+    EXPECT_TRUE(asked.ticks < 30);
+    for (const DnsQueryReceipt& rival : rivals)
+        EXPECT_EQ(Last(rival), 4u);
+}
+
+u32 g_routed = 0;
+DnsRouteKind g_route = DnsRouteKind::Udp;
+
+DnsRoute CountingRoute(const char*, u64)
+{
+    ++g_routed;
+    return DnsRoute{.kind = g_route};
+}
+
+// The policy decides once per lookup where it goes: asking again must not count, or start an encrypted exchange, again.
+void TestRouteIsDecidedOncePerLookup()
+{
+    Prepare();
+    NetDnsSetRouteHook(CountingRoute);
+    for (u32 i = 0; i < 6; ++i)
+        (void)Ask(("held" + std::to_string(i) + ".example").c_str(), i % 2 ? kPidA : kPidB);
+    g_routed = 0;
+    EXPECT_TRUE(Resolved("full.example", kPidC).status == DnsResolveStatus::TryAgain);
+    EXPECT_EQ(g_routed, 1u);
+
+    Prepare();
+    g_routed = 0;
+    g_route = DnsRouteKind::Refused;
+    const Lookup refused = Resolved("refused.example", kPidC);
+    EXPECT_TRUE(refused.status == DnsResolveStatus::NotSent);
+    EXPECT_EQ(g_routed, 1u);
+    EXPECT_EQ(TakeQueries().size(), 0u);
+    g_route = DnsRouteKind::Udp;
+    NetDnsSetRouteHook(nullptr);
+}
+
+// The next query draws `port`. The stub generator steps s = s * a + c, and a query draws its id, then its port.
+void NextQueryDraws(u16 port)
+{
+    const auto step = [](u64 s) { return s * 6364136223846793005ull + 1442695040888963407ull; };
+    while (49152 + step(step(duetos::core::RandomU64())) % 16384 != port)
+    {
+    }
+}
+
+u32 g_releases = 0;             // of any spinlock
+u32 g_act_at = 0;               // the release after which ...
+std::function<void()> g_action; // ... this runs once: another CPU between two critical sections
+
+// A lookup may draw the port of one that is just ending. It must not end up with a binding that is about to go.
+void TestPortOfAnEndingLookup()
+{
+    for (const bool answered : {false, true}) // given up, or its port collected by the next lookup
+    {
+        bool acted = true;
+        u32 same_port = 0;
+        u32 other_port = 0;
+        for (u32 at = 1; acted; ++at)
+        {
+            Prepare();
+            DnsQueryReceipt ending = Ask("ending.example", kPidA);
+            const std::vector<Query> q = TakeQueries();
+            REQUIRE(q.size() == 1u);
+            if (answered)
+                Deliver(q[0], Reply(q[0], {{{}, 60, {198, 51, 100, 1}}}));
+            DnsQueryReceipt other = kInvalidDnsQueryReceipt;
+            acted = false;
+            g_action = [&]
+            {
+                acted = true;
+                NextQueryDraws(q[0].port);
+                other = Ask("other.example", kPidB);
+            };
+            g_act_at = g_releases + at;
+            if (answered)
+                (void)Ask("next.example", kPidC);
+            else
+                NetDnsQueryCancel(&ending);
+            g_action = nullptr;
+            if (!acted)
+                break;
+            u32 found = 0;
+            for (const Query& sent : TakeQueries())
+            {
+                if (sent.question[1] != 'o')
+                    continue;
+                ++found;
+                (sent.port == q[0].port ? same_port : other_port) += 1;
+                Deliver(sent, Reply(sent, {{{}, 60, {198, 51, 100, 5}}}));
+            }
+            EXPECT_EQ(found, 1u);
+            EXPECT_EQ(Last(other), 5u);
+        }
+        EXPECT_TRUE(same_port != 0);
+        EXPECT_TRUE(other_port != 0);
+    }
+}
+
 // "I cannot answer" from the resolver we asked ends the wait. It passes the same checks as an answer, says nothing
 // about the name, and is not remembered.
 void TestServerFailureEndsTheWait()
@@ -896,6 +1026,12 @@ void TestManyNames()
 
 } // namespace
 
+void duetos::sync::HostSpinReleased()
+{
+    if (++g_releases == g_act_at && g_action)
+        std::exchange(g_action, nullptr)();
+}
+
 namespace duetos::sched
 {
 TaskCreateResult SchedCreate(TaskEntry, void*, const char*, TaskPriority)
@@ -957,6 +1093,9 @@ int main()
     TestOneThreadGivesUp();
     TestLastOneOutEndsTheQuery();
     TestPushedOutByItsOwnProcess();
+    TestPushedOutWhileItIsSent();
+    TestRouteIsDecidedOncePerLookup();
+    TestPortOfAnEndingLookup();
     TestServerFailureEndsTheWait();
     TestOddFailureReplies();
     TestLimits();

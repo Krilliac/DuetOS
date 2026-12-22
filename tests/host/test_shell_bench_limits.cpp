@@ -16,6 +16,7 @@
 
 #include <cstdlib>
 #include <string>
+#include <utility>
 
 using duetos::i32;
 using duetos::i64;
@@ -178,7 +179,7 @@ namespace duetos::core
 {
 bool ShellInterruptRequested()
 {
-    return g.interrupt;
+    return std::exchange(g.interrupt, false); // a latch: seen once, like the real one
 }
 } // namespace duetos::core
 
@@ -354,7 +355,9 @@ void TestSizesThatRunForMinutesAreRefused()
     g.interrupt = true;
     Bench("aesgcm");
     EXPECT_TRUE(g.records <= 1);
-    g.interrupt = false;
+    g.records = 0;
+    Bench("aesgcm"); // used up by the run that it stopped
+    EXPECT_EQ(g.records, 1024u);
 
     g_blends = 0;
     Bench("blend", "1000000");
