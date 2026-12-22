@@ -1807,8 +1807,6 @@ struct ID3D11ContextImpl
     ID3D11StateImpl* current_dss;
     UINT current_stencil_ref;
     ID3D11StateImpl* current_rs;
-
-    BOOL has_drawn_since_clear;
 };
 
 static D11_COLD void ctx_ClearState(ID3D11ContextImpl* self);
@@ -1851,10 +1849,7 @@ static D11_COLD void ctx_ClearRenderTargetView(ID3D11ContextImpl* self, ID3D11RT
     if (!rtv || !rtv->tex || !rtv->tex->bb || !color)
         return;
     DxBackBuffer* bb = rtv->tex->bb;
-    if (self && !self->current_dsv && self->has_drawn_since_clear && bb->depth)
-        d3d11_bb_clear_depth(bb, 1.0f);
-    if (self)
-        self->has_drawn_since_clear = 0;
+    (void)self;
     if (bb == g_d3d11_vk_bb && g_d3d11_vk.active)
     {
         /* Vulkan path: record CmdClearColorImage into the frame's
@@ -1905,8 +1900,6 @@ static D11_COLD void ctx_ClearDepthStencilView(ID3D11ContextImpl* self, void* ds
         if (dv->lpVtbl == &g_dsv_vtbl && dv->tex && dv->tex->bb)
             target_tex = dv->tex;
     }
-    if (!target_tex && self->current_rtv && self->current_rtv->tex && self->current_rtv->tex->bb)
-        target_tex = self->current_rtv->tex;
 
     if ((flags & 1u) != 0u && target_tex && target_tex->bb)
     {
@@ -1922,7 +1915,6 @@ static D11_COLD void ctx_ClearDepthStencilView(ID3D11ContextImpl* self, void* ds
     {
         d3d11_tex_clear_stencil(target_tex, stencil);
     }
-    self->has_drawn_since_clear = 0;
 }
 
 static D11_COLD void ctx_set_cb_slot(ID3D11BufferImpl** slot_arr, UINT* off_arr, UINT* cnt_arr, UINT start_slot, UINT n,
@@ -3047,31 +3039,44 @@ static D11_COLD int ctx_read_vertex_3d(ID3D11ContextImpl* self, UINT idx, const 
     return 1;
 }
 
-/* Build a stack DxBackBuffer pairing current_rtv's color pixels with
- * current_dsv's depth buffer (if bound with matching pixel count), or
- * falling back to current_rtv's internal depth buffer when no DSV is bound. */
+/* The texture the depth and stencil tests use while drawing into `bb`: the bound
+ * depth-stencil view's, or NULL when there is none or it has another size. Then
+ * both tests are off, whatever the state object asks for, as D3D11 defines for a
+ * NULL view. A private buffer would keep depth the program can neither see nor
+ * clear, and later draws would vanish. */
+static D11_COLD ID3D11Texture2DImpl* ctx_depth_texture(const ID3D11ContextImpl* self, const DxBackBuffer* bb)
+{
+    ID3D11Texture2DImpl* tex = (self && self->current_dsv) ? self->current_dsv->tex : NULL;
+    if (!tex || !tex->bb || !bb)
+        return NULL;
+    if (tex->bb->width != bb->width || tex->bb->height != bb->height)
+    {
+        static int g_logged_size = 0;
+        if (!g_logged_size)
+        {
+            g_logged_size = 1;
+            dx_dbg("[d3d11] depth view and render target differ in size; depth and stencil tests off");
+        }
+        return NULL;
+    }
+    return d3d11_bb_ensure_depth(tex->bb) ? tex : NULL;
+}
+
+/* Build a stack DxBackBuffer pairing current_rtv's color pixels with the depth
+ * buffer of the bound view. depth stays NULL without one (ctx_depth_texture). */
 static D11_COLD int ctx_bind_draw_bb(ID3D11ContextImpl* self, DxBackBuffer* out_bb, BOOL depth_enable)
 {
     if (!self || !self->current_rtv || !self->current_rtv->tex || !self->current_rtv->tex->bb)
         return 0;
     DxBackBuffer* bb = self->current_rtv->tex->bb;
     *out_bb = *bb;
-    if (depth_enable)
+    out_bb->depth = NULL;
+    out_bb->depth_count = 0u;
+    const ID3D11Texture2DImpl* dtex = depth_enable ? ctx_depth_texture(self, bb) : NULL;
+    if (dtex)
     {
-        DxBackBuffer* dsv_bb = (self->current_dsv && self->current_dsv->tex) ? self->current_dsv->tex->bb : NULL;
-        if (dsv_bb && dsv_bb->width == bb->width && dsv_bb->height == bb->height)
-        {
-            if (d3d11_bb_ensure_depth(dsv_bb))
-            {
-                out_bb->depth = dsv_bb->depth;
-                out_bb->depth_count = dsv_bb->depth_count;
-            }
-        }
-        else if (d3d11_bb_ensure_depth(bb))
-        {
-            out_bb->depth = bb->depth;
-            out_bb->depth_count = bb->depth_count;
-        }
+        out_bb->depth = dtex->bb->depth;
+        out_bb->depth_count = dtex->bb->depth_count;
     }
     return 1;
 }
@@ -3082,16 +3087,7 @@ static D11_COLD void ctx_fill_stencil_and_rs(ID3D11ContextImpl* self, DxrPipelin
         return;
     if (self->current_dss && self->current_dss->stencil_enable)
     {
-        ID3D11Texture2DImpl* stex = NULL;
-        if (self->current_dsv && self->current_dsv->tex && self->current_dsv->tex->bb &&
-            self->current_dsv->tex->bb->width == bb->width && self->current_dsv->tex->bb->height == bb->height)
-        {
-            stex = self->current_dsv->tex;
-        }
-        else if (self->current_rtv && self->current_rtv->tex)
-        {
-            stex = self->current_rtv->tex;
-        }
+        ID3D11Texture2DImpl* stex = ctx_depth_texture(self, bb);
         if (stex && d3d11_tex_ensure_stencil(stex))
         {
             pipe->stencil.enable = 1;
@@ -3147,7 +3143,7 @@ static D11_COLD void ctx_emit_tri_3d(ID3D11ContextImpl* self, const D11Draw3DSta
     pipe.vp_y = st->vp_y;
     pipe.vp_w = st->vp_w;
     pipe.vp_h = st->vp_h;
-    pipe.depth.enable = st->depth_enable;
+    pipe.depth.enable = st->depth_enable && draw_bb.depth != NULL;
     pipe.depth.write_enable = st->depth_write;
     pipe.depth.func = self->current_dss ? self->current_dss->depth_func : DXR_CMP_LESS_EQUAL;
     pipe.blend.enable = st->blend_enable;
@@ -3546,6 +3542,8 @@ static D11_COLD void ctx_fill_common_pipe(ID3D11ContextImpl* self, DxrPipelineSt
         pipe->depth.write_enable = 1;
         pipe->depth.func = DXR_CMP_LESS;
     }
+    if (!ctx_depth_texture(self, bb))
+        pipe->depth.enable = 0;
     if (self->current_bs)
     {
         pipe->blend.enable = self->current_bs->blend_enable;
@@ -3590,14 +3588,6 @@ static D11_COLD int ctx_prepare_vm_pipe(ID3D11ContextImpl* self, DxrPipelineStat
         return 0;
 
     ctx_fill_common_pipe(self, pipe, bb);
-    if (pipe->depth.enable)
-    {
-        DxBackBuffer* dsv_bb = (self->current_dsv && self->current_dsv->tex) ? self->current_dsv->tex->bb : NULL;
-        if (dsv_bb && dsv_bb->width == bb->width && dsv_bb->height == bb->height)
-            (void)d3d11_bb_ensure_depth(dsv_bb);
-        else
-            (void)d3d11_bb_ensure_depth(bb);
-    }
     return 1;
 }
 
@@ -3701,7 +3691,6 @@ static D11_COLD void ctx_Draw(ID3D11ContextImpl* self, UINT count, UINT start)
 {
     if (!self || count == 0)
         return;
-    self->has_drawn_since_clear = 1;
     DxrPipelineState vm_pipe;
     if (ctx_prepare_vm_pipe(self, &vm_pipe))
     {
@@ -3790,7 +3779,6 @@ static D11_COLD void ctx_DrawIndexed(ID3D11ContextImpl* self, UINT count, UINT s
 {
     if (!self || count == 0)
         return;
-    self->has_drawn_since_clear = 1;
     DxrPipelineState vm_pipe;
     if (ctx_prepare_vm_pipe(self, &vm_pipe))
     {

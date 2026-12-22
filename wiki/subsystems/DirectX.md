@@ -132,8 +132,6 @@ compiler is real enough that:
 - Cross-DLL DXGI <-> D3D11/12 swap-chain marriage (each DLL's
   swap chain is self-contained today).
 - Fence-driven GPU sync beyond software-immediate completion.
-- Z-buffer / depth test (the rasterizer paints in submission
-  order — no `OMSetDepthStencilState` effect).
 - D3D9 fixed-function lighting / texture stages.
 
 Each of those is its own multi-slice implementation track. The
@@ -254,11 +252,16 @@ The DirectX DLLs carry **zero** `// STUB:` / `// GAP:` markers in
 source — this page is the authoritative limit inventory. See
 [What Returns E_NOTIMPL](#what-returns-e_notimpl) above for the
 per-feature list (no shader execution, no texture sampling, no
-Z-buffer, no cross-DLL DXGI marriage, no fixed-function D3D9
+cross-DLL DXGI marriage, no fixed-function D3D9
 lighting). `d3dcompiler.dll` compiles a small HLSL subset to a
 DXBC-shaped blob, but the d3d11/d3d12 draw path ignores the
 bytecode on BOTH back ends — the Vulkan path is fixed-function
 pass-through too (app HLSL is still not executed).
+
+D3D11 depth and stencil tests run on the software rasteriser against
+the bound depth-stencil view. Without a view, or with one whose size
+differs from the render target (one debug line), both tests are off, as
+on Windows. GAP: d3d12.dll still falls back to a private depth buffer.
 
 D3D11 texture storage: a texture has the width, height (up to 16384),
 format and level count of its descriptor, or `CreateTexture*` fails;
