@@ -2896,10 +2896,16 @@ exports per-process residency telemetry).
   `gethostname`, `gethostbyname`, `getaddrinfo`,
   `freeaddrinfo`, `getnameinfo`
 
+**Overlapped I/O:** `WSARecv` and `WSASend` complete through the
+`OVERLAPPED` structure (a receive with no data is queued and returns
+`WSA_IO_PENDING`; a send runs at once). `WSARecvFrom` completes the
+`OVERLAPPED` only after its receive has finished. GAP: completion
+routines are ignored.
+
 **STUB:**
-- `WSARecv`, `WSASend`, `WSARecvFrom`, `WSASendTo` — STUB
-  (no overlapped I/O)
-- `WSAIoctl` — GAP (only SIO_GET_INTERFACE_LIST)
+- `WSAIoctl` — STUB: always returns `SOCKET_ERROR` and sets no error
+  code
+- `WSASendTo` — MISSING
 - IPv6 socket API — GAP (sockets create but bind fails)
 - GAP: non-blocking recv on a *wire* TCP socket over-reports
   `WSAEWOULDBLOCK` (`SocketPollEvents` has no wire FD_READ
@@ -2926,14 +2932,15 @@ exports per-process residency telemetry).
 
 ### iphlpapi.dll
 
-> **Status:** read-side adapter / TCP / UDP enumeration REAL.
-> ICMP echo REAL via SYS_NET_PING. Modify-side (route / IP
+> **Status:** adapter, interface, address and network-parameter reads
+> are REAL. TCP / UDP tables and ICMP are STUB. Modify-side (route / IP
 > table mutation) STUB.
 
 `GetAdaptersInfo`, `GetAdaptersAddresses`, `GetIfTable`,
-`GetIpAddrTable`, `GetTcpTable`, `GetUdpTable`,
-`GetNetworkParams`, `IcmpSendEcho{,2}`, `IcmpCreateFile`,
-`Icmp6CreateFile`, `IcmpCloseHandle`, `SendARP` — REAL.
+`GetIpAddrTable`, `GetNetworkParams` — REAL.
+
+`GetTcpTable`, `GetUdpTable` — STUB: the tables are always empty.
+`IcmpSendEcho{,2}` and `SendARP` — STUB: they fail.
 
 `AddIPAddress`, `DeleteIPAddress`, `CreateIpForwardEntry`,
 `DeleteIpForwardEntry`, `SetTcpEntry`,
@@ -3055,8 +3062,8 @@ Benign success (nothing of that kind can exist): `CertCloseStore`,
 
 SSPI facade. `AcquireCredentialsHandleA/W`,
 `InitializeSecurityContextA/W`, `EncryptMessage`, `DecryptMessage`
-— STUB returning success but not actually wrapping data.
-`GetUserNameExA/W` — REAL (returns "DUETOS\admin").
+— STUB: SSPI calls fail closed with `SEC_E_UNSUPPORTED_FUNCTION`.
+`GetUserNameExA/W` — GAP (returns "duetos").
 `LsaLogonUser`, `LsaCallAuthenticationPackage` — STUB.
 
 ---
@@ -3079,11 +3086,9 @@ short syscall result fails the request.
 > kernel CSPRNG via **`SYS_RANDOM_BYTES`** (212) — cryptographically
 > strong on every CPU; it returns `STATUS_UNSUCCESSFUL` if the kernel
 > can't fill the buffer rather than degrading to a counter (audit
-> GS-01 / ulibs-net-2, CWE-338, fixed). **Known limit:** the 32-bit
-> `bcrypt_32.dll` `BCryptGenRandom` is still a v0 in-DLL LCG — wiring
-> it to `SYS_RANDOM_BYTES` is gated on verifying the i386 syscall
-> arg-passing ABI (the `_32` DLLs pass args in `ebx/ecx/edx`, which the
-> native dispatch does not yet remap to `rdi/rsi`).
+> GS-01 / ulibs-net-2, CWE-338, fixed). The 32-bit `bcrypt_32.dll`
+> `BCryptGenRandom` uses the kernel CSPRNG through `SYS_RANDOM_BYTES`
+> and fails closed.
 
 `BCryptOpenAlgorithmProvider`, `BCryptCloseAlgorithmProvider`,
 `BCryptCreateHash`, `BCryptHashData`, `BCryptFinishHash`,
@@ -3113,9 +3118,9 @@ require a 16-byte IV in CBC mode. Verified against FIPS 197
 Appendix B (AES-128 KAT) and NIST AES-256 KAT — both match
 on first-block + round-trip.
 
-GAP: `BCryptHashData` slots and the AES key slot are
-single-threaded (one global of each), so concurrent hashing
-or encryption breaks.
+64-bit `bcrypt.dll` holds 16 hash objects and 8 AES keys per process;
+slots are claimed atomically. GAP: only concurrent use of the same
+object is unsafe.
 
 Fail-closed contract (LSEC-sec-crypto): `SetProperty(ChainingMode)`
 accepts only the exact `ChainingModeCBC` / `ChainingModeECB` values;
