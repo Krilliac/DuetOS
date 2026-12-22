@@ -1362,6 +1362,10 @@ jobs:
     #     ui-ticker and verifies clean detach/reclaim without leak or panic.
     #   xhci-restart-smoke.sh: bringup profile + xhci-restart-selftest; one
     #     XhciRestart returns every controller-wide DMA frame and re-enumerates.
+    #   usb-net-hotplug-smoke.sh: a usb-net adapter added after boot binds by
+    #     itself and gets a lease; the e1000e still answers afterwards.
+    #   usb-tablet-smoke.sh: absolute positions put the cursor tip within two
+    #     pixels of each point.
     # installer-uefi-boot-smoke.sh needs a kernel built with
     # DUETOS_INSTALLER_KERNEL_EMBED=ON, so it has its own job below.
     # Every smoke exits 2 when a prerequisite is missing. This job installs
@@ -1399,6 +1403,8 @@ jobs:
           - usb-msc-early-unplug-smoke.sh
           - xhci-restart-smoke.sh
           - usb-audio-isoch-smoke.sh
+          - usb-net-hotplug-smoke.sh
+          - usb-tablet-smoke.sh
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/build-cache

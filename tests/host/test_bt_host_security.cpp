@@ -128,6 +128,11 @@ const char* Ps2KeyboardActiveUpperMap()
 {
     return LowerMap();
 }
+const Keymap& Ps2KeyboardActiveKeymap()
+{
+    static const Keymap map{KeyboardLayout::US, Ps2KeyboardActiveLowerMap(), Ps2KeyboardActiveUpperMap(), nullptr};
+    return map;
+}
 void KeyboardInjectEvent(const KeyEvent&)
 {
     g_kbd_events.fetch_add(1u, std::memory_order_relaxed);

@@ -260,6 +260,7 @@ void TestShortControlInCopiesOnlyReceivedBytes()
     DeviceState& dev = g_devices[0];
     dev = {};
     dev.in_use = true;
+    dev.enumerated = true;
     dev.slot_id = 1;
     dev.ctrlr_idx = 0;
     dev.ep0_ring = ep0.data();
@@ -287,6 +288,15 @@ void TestShortControlInCopiesOnlyReceivedBytes()
     EXPECT_EQ(stale, 0u);
     EXPECT_TRUE((ep0[1].control & kTrbCtlIsp) != 0);                       // Data Stage asks for the short-packet event
     EXPECT_FALSE(TrbEventCacheTake(data_phys, nullptr, nullptr, nullptr)); // consumed, not left behind
+
+    // While enumeration owns EP0 a class driver's transfer is refused before
+    // it writes a TRB.
+    const u32 ring_index = dev.ep0_idx;
+    dev.enumerated = false;
+    EXPECT_FALSE(XhciControlIn(1, 0x80, 0x06, 0x0300, 0, buf.data(), 64));
+    EXPECT_FALSE(XhciControlOut(1, 0x21, 0x09, 0x0200, 0, buf.data(), 1));
+    EXPECT_EQ(dev.ep0_idx, ring_index);
+    dev.enumerated = true;
 
     // Full-length reply: no Data Stage event, actual == requested.
     const u64 status2 = PhysOf(&ep0[5]);
@@ -352,6 +362,7 @@ void TestReusedTransferSlotIgnoresStaleCompletion()
     DeviceState& dev = g_devices[0];
     dev = {};
     dev.in_use = true;
+    dev.enumerated = true;
     dev.slot_id = 1;
     dev.ctrlr_idx = 0;
     dev.ep0_ring = ep0.data();

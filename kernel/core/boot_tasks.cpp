@@ -35,6 +35,7 @@
 #include "diag/fix_journal_persist.h"
 #include "drivers/input/hid_keyboard.h"
 #include "drivers/input/ps2kbd.h"
+#include "drivers/input/pointer_abs.h"
 #include "drivers/input/pointer_line_guard.h"
 #include "drivers/input/ps2mouse.h"
 #include "drivers/iommu/iommu.h"
@@ -4174,6 +4175,7 @@ void FlushTrailingMotionForCompose(PendingMousePacket& pending, const duetos::dr
     tail.source = current.source;
     const duetos::u32 merged = duetos::drivers::video::CoalesceSameButtonPackets(
         tail, pending.valid, pending.pkt, duetos::drivers::input::Ps2MouseTryReadPacket);
+    tail = duetos::drivers::input::ResolvePointerPacket(tail);
     if (merged == 0 || (tail.dx == 0 && tail.dy == 0 && tail.dz == 0))
     {
         return;
@@ -4183,7 +4185,7 @@ void FlushTrailingMotionForCompose(PendingMousePacket& pending, const duetos::dr
     const bool gesture_active = duetos::drivers::video::ModalInputIsActive() || duetos::drivers::video::DndIsActive();
     duetos::i32 edx = tail.dx;
     duetos::i32 edy = tail.dy;
-    if (sens != 128 && !gesture_active)
+    if (sens != 128 && !gesture_active && !tail.absolute)
     {
         edx = static_cast<duetos::i32>((static_cast<duetos::i64>(edx) * sens) / 128);
         edy = static_cast<duetos::i32>((static_cast<duetos::i64>(edy) * sens) / 128);
@@ -4412,7 +4414,7 @@ void MouseReaderTask(void*)
         {
             continue; // Remote packet while the local console holds a button
         }
-        const duetos::drivers::input::MousePacket p = arbitrated;
+        const duetos::drivers::input::MousePacket p = duetos::drivers::input::ResolvePointerPacket(arbitrated);
         // Same rule as the keyboard reader: a drsh-injected packet is a
         // Remote line for its whole dispatch; a failed bind drops it.
         duetos::core::DesktopInputLine input_line(p.source == duetos::drivers::input::InputSource::Remote);
@@ -4508,7 +4510,7 @@ void MouseReaderTask(void*)
             duetos::drivers::video::ModalInputIsActive() || duetos::drivers::video::DndIsActive();
         duetos::i32 mdx = p.dx;
         duetos::i32 mdy = p.dy;
-        if (sens != 128 && !gesture_active)
+        if (sens != 128 && !gesture_active && !p.absolute)
         {
             mdx = static_cast<duetos::i32>((static_cast<duetos::i64>(mdx) * sens) / 128);
             mdy = static_cast<duetos::i32>((static_cast<duetos::i64>(mdy) * sens) / 128);

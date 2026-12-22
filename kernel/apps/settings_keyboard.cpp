@@ -43,7 +43,7 @@ using duetos::drivers::video::app_widgets::Rect;
 // / WindowModifierState / Ps2KeyboardLayout.
 
 constinit char g_kbd_header[16] = "KEYBOARD";
-constinit char g_kbd_footer[64] = "F/S:rate Q/D:delay  1-6:layout";
+constinit char g_kbd_footer[64] = "F/S:rate Q/D:delay  1-7:layout";
 
 constinit auto g_settings_keyboard = MakeWidgetGroup(AppLabel{}, AppLabel{});
 
@@ -247,11 +247,14 @@ void Draw(u32 x, u32 y, u32 w, u32 h)
     case duetos::drivers::input::KeyboardLayout::Colemak:
         AppendStr(line, sizeof(line), &o, "COLEMAK");
         break;
+    case duetos::drivers::input::KeyboardLayout::ES:
+        AppendStr(line, sizeof(line), &o, "ES QWERTY (ASCII subset)");
+        break;
     }
     line[o] = '\0';
     draw_scrolled_line(146U, ChromeTextRole::Body, line, surf.header_fg);
-    draw_scrolled_line(158U, ChromeTextRole::Caption, "1:US  2:UK  3:DVORAK  4:DE  5:FR  6:COLEMAK", dim);
-    draw_scrolled_line(170U, ChromeTextRole::Caption, "(DE/FR diacritics: ASCII fallback for now)", dim);
+    draw_scrolled_line(158U, ChromeTextRole::Caption, "1:US  2:UK  3:DVORAK  4:DE  5:FR  6:COLEMAK  7:ES", dim);
+    draw_scrolled_line(170U, ChromeTextRole::Caption, "(DE/FR/ES: right Alt is AltGr; no accented letters yet)", dim);
 
     if (kKbdTotalH > view_h && view_h > 8U && w >= 8U)
     {
@@ -351,6 +354,12 @@ bool Key(char c)
     {
         Ps2KeyboardSetLayout(KeyboardLayout::Colemak);
         duetos::drivers::video::NotifyShow("layout: Colemak");
+        return true;
+    }
+    if (c == '7')
+    {
+        Ps2KeyboardSetLayout(KeyboardLayout::ES);
+        duetos::drivers::video::NotifyShow("layout: ES QWERTY");
         return true;
     }
     return false;
