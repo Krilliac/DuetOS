@@ -114,35 +114,32 @@ authoritative list.
 ### Pinned-offset convention (subsystem-NOOPs follow-on, 2026-05-11)
 
 The wiki auto-generator (`tools/build/gen-wiki-auto.py`)
-classifies each `thunks_table.inc` row by the kOff* it routes to.
-A row routed to one of the four generic NOOP sinks
-(`kOffReturnZero`, `kOffReturnOne`, `kOffCritSecNop`,
-`kOffGetProcessHeap`) shows up as **NOOP** in the per-DLL tables
-below. A row routed to any other named offset shows up as
-**REAL** — even when the offset's bytecode is the same `xor
-eax,eax; ret`.
+labels each `thunks_table.inc` row from the kOff* offset it routes
+to and, for STUB offsets only, from the DLL's
+`__declspec(dllexport)` names. The label does not say that the
+function works:
 
-The distinction is deliberate. A generic NOOP sink is the
-"haven't decided yet" landing pad. A named offset like
-`kOffPinReturn0`, `kOffPinReturn1`, `kOffPinVoidNop`,
-`kOffPinFiberZero`, `kOffPinFiberVoid`, `kOffPinBadPtrSafe`, or
-`kOffPinLcidEnUs` (declared in `kernel/subsystems/win32/thunks.cpp`,
-implemented as one of those three machine-code patterns in
-`thunks_bytecode.inc`) pins the v0 contract a reviewer
-accepted: "yes, the documented Windows behaviour for this
-import in our v0 environment is exactly this constant return."
+- **NOOP** means one of three offsets: `kOffReturnZero`,
+  `kOffReturnOne`, `kOffCritSecNop`.
+- **STUB** means `kOffMissLogger`, a `*Stub` or a `*NotImpl*`
+  offset. **DLL** means such a row whose name the DLL exports with
+  `__declspec(dllexport)`. The generator does not read `/export:`
+  aliases or `.def` files, so the `ntdll` STUB rows are names that
+  `ntdll.dll` does export as aliases.
+- **REAL** means every other offset. That includes constant returns
+  such as `kOffPinReturn0`, `kOffPinReturn1` and
+  `kOffReturnMinus1`.
 
-The pinned-offset retirement landed 414 previously-flagged
-NOOP rows into the REAL classification without changing
-runtime behaviour. The remaining handful of NOOP rows below
-are genuinely unfilled — they're the ones the next slice
-should grow real implementations for.
+A DLL export wins over its thunk row, so the row's offset matters
+only for a name the DLL does not export. When such a row routes to a
+constant, the program gets the constant and nothing else happens:
+out-parameters stay unwritten and no last error is set.
 
 ---
 
 ## 1. Foundation DLLs
 
-### ntdll.dll  (~6 480 LOC, ~600 exports)
+### ntdll.dll
 
 > **Status:** real backing for every primitive the Win32 NT layer
 > calls, plus a wide layer of `NtReturnNotImpl` aliases for the
@@ -181,7 +178,7 @@ calls have backing.
 - `RtlNtStatusToDosError`, `RtlInitUnicodeString`,
   `RtlEnterCriticalSection`, `RtlLeaveCriticalSection`,
   `RtlInitializeCriticalSection`,
-  `RtlGetVersion`, `RtlGetCurrentDirectory_U`
+  `RtlGetVersion`
 - `NtWriteFile` / `ZwWriteFile` accept zero- or sign-extended stdout (`-11`) and stderr
   (`-12`) handles. Both use `SYS_WRITE` on fd 1. Success, including a zero-length
   write, returns `STATUS_SUCCESS` and fills the optional `IO_STATUS_BLOCK` with
@@ -207,6 +204,16 @@ calls have backing.
   `NtAdjustGroupsToken` fail with `STATUS_NOT_IMPLEMENTED` (STUB) instead
   of reporting a token reduction they never made
   (`tests/host/test_w3s_e1_ntdll_access_check.c`).
+
+**MISSING:** `RtlGetCurrentDirectory_U`.
+
+**GAP:** `NtCreateEvent`, `NtCreateMutant`, `NtOpenEvent` and
+`NtOpenMutant` drop `ObjectAttributes` on create, so a name is never
+registered and a later open by that name fails. `NtSetEvent`,
+`NtResetEvent` and `NtReleaseMutant` always report a previous state
+of 0. The x64 `NtAllocateVirtualMemory` does not write the
+page-rounded size back, and x64 free and protect write back neither
+base nor size.
 
 **Export routing:** The build script still aliases some NT entry points to
 `NtReturnNotImpl`. For create, open, read, write, device control, query
@@ -340,7 +347,7 @@ syscall routing shows up immediately.
 | `ZwYieldExecution` | REAL | `kOffPinVoidNop` |
 <!-- AUTO:thunks-by-dll END -->
 
-### kernel32.dll  (~5 080 LOC, ~320 exports)
+### kernel32.dll
 
 > **Status:** the most mature Win32 DLL. Thread / process /
 > file-handle / memory / timer / synchronization paths are real
@@ -371,10 +378,9 @@ syscall routing shows up immediately.
   `SetFilePointer{,Ex}`, `GetFileSize{,Ex}`, `GetFileAttributes{A,W}`,
   `CloseHandle`, `FindFirstFileA/W`, `FindNextFileA/W`, `FindClose`,
   `GetCurrentDirectoryA/W`, `SetCurrentDirectoryA/W`,
-  `GetFullPathNameA/W`, `GetDiskFreeSpaceA/W`,
-  `GetVolumeInformationA/W`,
-  `DeleteFileW`, `MoveFileExW`, `CopyFileW`,
-  `CreateDirectoryW`, `RemoveDirectoryW`, `GetTempPathW`,
+  `GetFullPathNameA/W`,
+  `DeleteFileW`, `MoveFileExW`,
+  `CreateDirectoryW`, `GetTempPathW`,
   `GetSystemDirectoryA/W`, `GetWindowsDirectoryW`
 - Process: `GetCurrentProcess`, `GetCurrentProcessId`,
   `GetCurrentThread`, `GetCurrentThreadId`, `ExitProcess`, `ExitThread`,
@@ -429,13 +435,17 @@ syscall routing shows up immediately.
   and shared `SleepConditionVariableSRW` wake) and hosted
   ASan+UBSan+TSan stress tests in
   `tests/host/test_win32_srw_and_xinput.cpp`. Named
-  Create with the same name returns the existing handle;
-  Open* succeeds for names registered in this process and
-  fails (NULL) otherwise. Cross-process named-namespace is
-  T6-04 follow-on.
+  objects live in one kernel table. Unprefixed and `Local\`
+  names are shared inside the caller's spawn-tree resource domain;
+  `Global\` names need `kCapDebug`; creating an initially owned
+  mutex needs `kCapSpawnThread`. Create with an existing name
+  returns that object. GAP: it does not set
+  `ERROR_ALREADY_EXISTS`.
 - TLS: `TlsAlloc`, `TlsFree`, `TlsGetValue`, `TlsSetValue`
 - Memory: `VirtualAlloc`, `VirtualFree`, `VirtualProtect`,
-  `VirtualQuery`, `HeapCreate`, `HeapDestroy`, `HeapAlloc`,
+  `HeapCreate`, `HeapDestroy`, `HeapAlloc` (x64 `HeapCreate`
+  GAP: a private heap does not grow; at most 16 heaps of 1 MiB
+  each per process; planned: a user-mode heap),
   <!-- 2026-07-28 -->
   **`VirtualProtect` covers every mapped user page**, not only
   `VirtualAlloc` regions. Until 2026-07-28 it resolved solely through
@@ -460,12 +470,13 @@ syscall routing shows up immediately.
   `STATUS_ACCESS_VIOLATION`, not only a write. Policy table:
   `kernel/subsystems/win32/win32_page_prot.h` (host test
   `win32_page_prot`); smoke: `guard_smoke` read-guard / noaccess cases
-  in the `ring3` profile. `VirtualQuery` reports such a page as
-  `MEM_COMMIT` + `PAGE_NOACCESS`.
+  in the `ring3` profile. `NtQueryVirtualMemory` and the 32-bit
+  `VirtualQuery` report such a page as `MEM_COMMIT` +
+  `PAGE_NOACCESS`.
   GAP: a kernel-mode access (a syscall reading or writing a buffer
   inside an armed guard page) fails the syscall without consuming the
   guard or raising `STATUS_GUARD_PAGE_VIOLATION`; Windows' probe clears
-  the guard. GAP: `VirtualQuery` reports an armed guard page as
+  the guard. GAP: the query reports an armed guard page as
   `PAGE_NOACCESS`, not `<base> | PAGE_GUARD`. GAP: the untracked
   cross-process `NtAllocateVirtualMemory` / `NtProtectVirtualMemory`
   path in `syscall.cpp` still maps `PAGE_NOACCESS` user-readable.
@@ -495,7 +506,8 @@ syscall routing shows up immediately.
   `fResume` succeeds with `ERROR_NOT_SUPPORTED` (no S3 wake). GAP:
   a wall-clock change does not move an armed absolute timer;
   `KiUserApcDispatcher` push delivery of kernel-queued APCs is a
-  separate surface. `CreateWaitableTimerExW` still NOOP.
+  separate surface. `CreateWaitableTimerExW` is REAL;
+  `dwDesiredAccess` is ignored.
 - Module: `LoadLibraryA/W`, `LoadLibraryExW`, `FreeLibrary`,
   `GetProcAddress`, `GetModuleHandleA/W`,
   `GetModuleFileNameA/W`, `GetModuleHandleExA/W`
@@ -577,10 +589,10 @@ syscall routing shows up immediately.
   authored on a Windows volume round-trips unchanged).
 - `FileTimeToLocalFileTime` subtracts the active zone bias and
   `LocalFileTimeToFileTime` adds it back.
-- `SystemTimeToTzSpecificLocalTime` applies `Bias + StandardBias`
-  exactly, over the caller's `TIME_ZONE_INFORMATION` or the active
-  one (GAP: DST transition rules are not evaluated, so the result
-  is always the zone's *standard* time).
+- `SystemTimeToTzSpecificLocalTime` converts with the caller's
+  `TIME_ZONE_INFORMATION` or the active one. DST transition rules
+  of the supplied zone are applied; the active zone is fixed
+  UTC.
 - `CompareStringOrdinal` — code-unit comparison with invariant
   upper-case folding. Ordinal is exactly the contract, so this one
   carries no collation caveat.
@@ -654,8 +666,10 @@ syscall routing shows up immediately.
   `STATUS_INVALID_PARAMETER`, a missing file `STATUS_OBJECT_NAME_NOT_FOUND`).
   `GetFileInformationByHandle` fills the size words from `SYS_FILE_FSTAT` and
   reports size zero if that query fails.
-- `GetCurrentDirectoryW` reports the fixed `X:\` root. `GetFullPathNameA/W` retain
-  drive-qualified input and expand unqualified paths on drive `X:`. A size probe includes
+- `GetCurrentDirectoryW` reports the directory last set (initially the `X:\`
+  root). `GetFullPathNameA/W` retain drive-qualified input and put `X:` or `X:\`
+  in front of anything else. GAP: they ignore the current directory and do not
+  collapse `.` or `..`. A size probe includes
   the terminator. Success returns the length excluding it and sets optional
   `lpFilePart` to the final component, or NULL when there is none. Relative file
   lookups such as `./name` resolve under `/disk/0`. Runtime DLL loading
@@ -680,19 +694,24 @@ syscall routing shows up immediately.
   into a trailing unquarantined free block) within the 80 MiB default heap cap
   (`kWin32MaxDefaultHeapPages = 20480`).
 
-- `GetFileInformationByHandleEx` — `FileStandardInfo` (sizes from
-  the real `GetFileSizeEx`), `FileBasicInfo`, and
-  `FileAttributeTagInfo` (`ReparseTag = 0`). Every other
+- `GetFileInformationByHandleEx` — nine classes: `FileBasicInfo`,
+  `FileStandardInfo` (sizes from the real `GetFileSizeEx`),
+  `FileNameInfo`, `FileStreamInfo`, `FileCompressionInfo`,
+  `FileAttributeTagInfo` (`ReparseTag = 0`), `FileStorageInfo`,
+  `FileAlignmentInfo` and `FileIdInfo`. Every other
   `FILE_INFO_BY_HANDLE_CLASS` fails with
   `ERROR_INVALID_PARAMETER` rather than returning zeroes a caller
-  would consume as data.
+  would consume as data. GAP: `FileBasicInfo` and
+  `FileAttributeTagInfo` always report `FILE_ATTRIBUTE_NORMAL`.
 - `SetFileInformationByHandle` — REAL for `FileAllocationInfo (5)` and
   `FileEndOfFileInfo (6)` via `SYS_FILE_TRUNCATE (232)` (with null,
   buffer-size, negative-length, and handle validation; forwarded from
-  `kernelbase.def`). Unbacked classes (`0..22` other than `5`/`6`,
-  such as set-times, rename-by-handle, and delete-on-close) return
-  FALSE + `ERROR_NOT_SUPPORTED` (`// GAP:`); unknown classes return
-  `ERROR_INVALID_PARAMETER`.
+  `kernelbase.def`). `FileBasicInfo` applies the timestamps only (GAP:
+  `FileAttributes` is ignored and the call still succeeds).
+  `FileDispositionInfo` / `FileDispositionInfoEx` succeed as a no-op when the
+  delete flag is clear and return `ERROR_NOT_SUPPORTED` when it is set.
+  Other classes `0..22` return FALSE + `ERROR_NOT_SUPPORTED`; unknown classes
+  return `ERROR_INVALID_PARAMETER`.
 - `ConvertFiberToThread` / `IsThreadAFiber` — REAL. `IsThreadAFiber`
   reflects live per-thread fiber state, and `ConvertFiberToThread`
   reverts the active fiber via `SYS_FIBER_DELETE (~0ULL)`
@@ -703,9 +722,10 @@ syscall routing shows up immediately.
 **STUB / GAP:**
 - `HeapSetInformation` — GAP. Both documented classes
   (`HeapCompatibilityInformation`,
-  `HeapEnableTerminationOnCorruption`) are accepted and recorded
-  nowhere; the heap has neither an LFH tier nor block-header
-  corruption detection. Unknown classes are refused.
+  `HeapEnableTerminationOnCorruption`) are stored and returned by
+  `HeapQueryInformation`, but change no heap behaviour: the heap has
+  neither an LFH tier nor block-header corruption detection. Unknown
+  classes are refused.
 - `GetProductInfo` — GAP. DuetOS has no edition concept; reports
   `PRODUCT_PROFESSIONAL`, consistent with the version
   `GetVersionExW` already reports.
@@ -717,21 +737,12 @@ syscall routing shows up immediately.
   `SuiteMask` (`VER_AND`/`VER_OR`), and `ProductType`; fails with
   `ERROR_OLD_WIN_VERSION` (`1150`) or `ERROR_INVALID_PARAMETER` (`87`).
   Verified by `tests/host/test_win32_verify_version.cpp`.
-- Deliberately **not** provided (absent is more honest than
-  present): `ResolveDelayLoadedAPI` / `DelayLoadFailureHook` —
-  resolution needs `GetProcAddress`, which lives only in the
-  kernel thunk page and is not linkable from `kernel32.dll`; a
-  version that loaded the library but could not bind the export
-  would hand back a bogus pointer and crash at the call site.
-  This costs nothing in practice: the PE loader binds
+- `ResolveDelayLoadedAPI` and `DelayLoadFailureHook` are not
+  exported. This costs nothing in practice: the PE loader binds
   `IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT` eagerly at load
   ([`PE-Loader.md`](../subsystems/PE-Loader.md#delay-load-imports)),
   so an image's own `__delayLoadHelper2` — the only caller these
   two entry points have — never runs.
-  `RtlUnwind` — the real unwinder is `ntdll!RtlUnwindEx`;
-  `kernel32.dll` links `/nodefaultlib` with no import table, so it
-  cannot forward, and a kernel32-local copy would be a second
-  divergent unwinder.
 - File: `LockFile`, `UnlockFile`, `LockFileEx`, `UnlockFileEx`
   return success without locking (no FS write contention in v0)
 - Process: `CreateProcessA/W` extracts a bounded quoted or unquoted executable
@@ -740,9 +751,10 @@ syscall routing shows up immediately.
   a bounded command line (384-byte buffer). Boot-time
   `peexec_args` uses a 256-byte argument buffer. In `proc_env.cpp` the child gets
   narrow and wide command lines and null-terminated argument vectors, up to 24
-  arguments subject to proc-env page space. Caller-supplied environment, current
-  directory and creation flags remain gaps. `STARTUPINFO` is
-  otherwise mostly ignored. `CreateProcessAsUserW` always fails (no token
+  arguments subject to proc-env page space. Current directory,
+  `CREATE_SUSPENDED` and `STARTF_USESTDHANDLES` redirection work.
+  GAP: `lpEnvironment`, the other creation flags and the rest of
+  `STARTUPINFO` are ignored. `CreateProcessAsUserW` always fails (no token
   impersonation).
 - IPC: anonymous pipes (`CreatePipe`) + named pipes
   (`CreateNamedPipeA/W`, `CreateFileA/W` against `\\.\pipe\NAME`,
@@ -769,13 +781,40 @@ syscall routing shows up immediately.
   accounting (class 8; I/O fields are currently zero). Handles carry a
   generation, and closing the last user handle does not sever live
   membership. Named Jobs, security attributes, `OpenJobObject`,
-  `SetInformationJobObject`, limits/kill-on-close, and nested Jobs remain
-  GAP. Child termination, 33-cycle member-slot reuse, and inherited
+  limits/kill-on-close, and nested Jobs remain GAP.
+  `SetInformationJobObject` is a STUB that returns TRUE and does nothing,
+  so `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` is not enforced. Child termination, 33-cycle member-slot reuse, and inherited
   child/grandchild membership still require the dedicated QEMU runtime
   profile in `userland/apps/jobobj_smoke/JOB_RUNTIME_QEMU_TODO.md`.
 - Fiber API (`CreateFiber`, `SwitchToFiber`, `DeleteFiber`)
-  is GAP: switches but no per-fiber FLS
+  — REAL, with 32 FLS slots per fiber.
 - Profiling (`QueryProcessCycleTime`, etc.) — STUB
+- `GetDiskFreeSpaceA/W` and `GetVolumeInformationA/W` — STUB: they
+  return fixed sizes, label, serial and file-system name; the volume
+  is not queried.
+- `CopyFileA/W/ExW` and `RemoveDirectoryA/W` — STUB: they do nothing,
+  return FALSE and set no last error. The 32-bit `kernel32.dll`
+  does not export them, so a 32-bit program that calls one exits.
+- x64 `VirtualQuery` — STUB: every address, NULL and freed memory
+  included, reads as one committed, private, read/write 4 KiB page.
+- x64 `MultiByteToWideChar` / `WideCharToMultiByte` — GAP: the code
+  page and flags are ignored and each unit is widened or cut to its
+  low byte, so UTF-8 comes out wrong. A short buffer returns a
+  truncated count instead of failing with
+  `ERROR_INSUFFICIENT_BUFFER`.
+- `CreateThread` and the CRT thread starts ignore
+  `CREATE_SUSPENDED`: the thread runs at once.
+- `GetModuleFileNameA/W` ignore `hModule` and return the EXE path.
+- x64 `GetSystemInfo` reports 1 processor (the 32-bit one reports 4).
+  `GetVersionExA/W` leave `szCSDVersion` and the `EX` fields unwritten.
+  `GetVersion` returns `0x4A6100AA`, whose major byte is 170, not 10.
+- x64 names with no `kernel32.dll` export that the thunk table binds
+  to something else: `CreateMutexExW` and `CreateEventExA` run the
+  non-`Ex` code with the arguments in the wrong places;
+  `GetDiskFreeSpaceExA` and `SetSystemTime` return TRUE and do
+  nothing; `VerifyVersionInfoA` always returns TRUE;
+  `GetComputerNameA` writes the UTF-16 name, which overruns a
+  16-byte buffer. `lstrcpynA/W` are MISSING.
 - DPI awareness — REAL as of 2026-12-20 (L09 C6). One kernel-held
   per-process value, `Process::win32_dpi_state`, seeded at spawn from
   the RT_MANIFEST (`dpiAware` / `dpiAwareness`; a non-unaware manifest
@@ -1184,27 +1223,30 @@ syscall routing shows up immediately.
 | `WriteProcessMemory` | REAL | `kOffPinReturn0` |
 <!-- AUTO:thunks-by-dll END -->
 
-### kernelbase.dll  (~17 LOC, single export)
+### kernelbase.dll
 
-Tiny shim — its real exports either forward to kernel32 (via the
-linker) or expose primitives the OS uses internally. Not the
-focus of any current slice.
+A `.def` forwarder to `kernel32.dll` with about 230 exports. It has
+no code of its own.
 
-### advapi32.dll  (~1 650 LOC, ~150 exports)
+### advapi32.dll
 
 `GetFileSecurityW` and `SetFileSecurityW` return FALSE with `ERROR_NOT_SUPPORTED`.
 The getter clears the optional required length. `IsTextUnicode` checks the
 requested UTF-16LE BOM and zero-high-byte heuristics, sampling at most 64 pairs.
 
-> **Status:** real registry, real ACL bookkeeping, real services
-> facade. Auth crypto / LSA are stubs.
+> **Status:** real registry and ACL bookkeeping. Service control,
+> the event log and LSA are stubs.
 
 **Real implementations:**
 - Registry (Reg*): `RegOpenKeyExA/W`, `RegOpenKeyExA`,
   `RegCloseKey`, `RegQueryValueExA/W`, `RegSetValueExA/W`,
   `RegEnumKeyExA/W`, `RegEnumValueA/W`, `RegQueryInfoKeyA/W`,
   `RegCreateKeyExA/W`, `RegDeleteKeyW`, `RegDeleteValueW`,
-  `RegFlushKey`, `RegSaveKeyW`, `RegLoadKeyW`
+  `RegFlushKey`. GAP (x64): `RegQueryValueExW`, `RegEnumValueW` and
+  `RegGetValueW` return the stored bytes unconverted, and built-in
+  strings are stored as ANSI, so a wide caller reads them as garbage;
+  `RegSetValueExW` stores raw UTF-16, which an `A` reader sees as one
+  character. The 32-bit DLL converts both ways.
 - `RegGetValueW` — open + query + `RRF_RT_*` type check in one
   call, and it delivers the three guarantees `RegQueryValueExW`
   does not: an empty `lpSubKey` queries the key itself, returned
@@ -1228,9 +1270,14 @@ requested UTF-16LE BOM and zero-high-byte heuristics, sampling at most 64 pairs.
   `ERROR_ACCESS_DENIED` / `STATUS_ACCESS_DENIED` to a caller without
   `kCapFsWrite`.
 - Token / SID basics: `OpenProcessToken`,
-  `GetTokenInformation` (**TokenUser only** — returns a real
-  `TOKEN_USER` whose `Sid` points at a well-formed
-  `S-1-5-21-1-1-1-1000`; every other class is STUB, see below),
+  `GetTokenInformation` (`TokenUser` with SID `S-1-5-21-1-1-1-1000`,
+  `TokenGroups`, `TokenPrivileges`, `TokenOwner`, `TokenPrimaryGroup`,
+  `TokenDefaultDacl`, `TokenSessionId`, `TokenElevationType`,
+  `TokenElevation`, `TokenIntegrityLevel`; every other class fails
+  `ERROR_NOT_SUPPORTED`. GAP: the values come from a fixed user-mode
+  token, not from the kernel capability set), `SetTokenInformation`
+  (only `TokenSessionId` is stored; a NULL buffer fails
+  `ERROR_INVALID_PARAMETER`, anything else `ERROR_ACCESS_DENIED`),
   `OpenThreadToken` (FALSE + `ERROR_NO_TOKEN` — DuetOS never
   impersonates, which is the correct Win32 answer and puts callers
   on their `OpenProcessToken` fallback), `IsValidSid`, `EqualSid`,
@@ -1238,11 +1285,10 @@ requested UTF-16LE BOM and zero-high-byte heuristics, sampling at most 64 pairs.
   `GetSidLengthRequired`, `GetSidIdentifierAuthority`,
   `GetSidSubAuthority`, `GetSidSubAuthorityCount`, `CopySid`
 - `CreateWellKnownSid` — a well-known SID is a constant defined by
-  the spec, not a fact about the machine, so the 20-entry table
-  emits byte-for-byte the SIDs Windows emits (`S-1-1-0`,
-  `S-1-5-18`, `S-1-5-32-544`, …). GAP: the domain-relative types
-  (`>= WinAccountAdministratorSid`) are refused — DuetOS is not
-  domain-joined.
+  the spec, not a fact about the machine, so the table emits
+  byte-for-byte the SIDs Windows emits (`S-1-1-0`, `S-1-5-18`,
+  `S-1-5-32-544`, …). Domain-relative types are built from the
+  supplied `DomainSid`.
 - `LookupAccountSidW` / `LookupAccountNameW` — resolve the single
   local user and every well-known SID both directions, with the
   canonical `NT AUTHORITY` / `BUILTIN` domain names and
@@ -1278,16 +1324,14 @@ requested UTF-16LE BOM and zero-high-byte heuristics, sampling at most 64 pairs.
 > safe. The corollary is the rule: **if a future slice makes the
 > kernel consult one of these structures, these functions stop
 > being facades and the parsing has to become real first.**
-- Event log facade: `RegisterEventSourceA/W`,
-  `DeregisterEventSource`, `ReportEventA/W` —
-  collect in serial log, no real EVTX.
-- Service control:
-  `OpenSCManagerA/W`, `CloseServiceHandle`,
-  `OpenServiceA/W`, `QueryServiceStatus{,Ex}`,
-  `EnumServicesStatusA/W`,
-  `StartServiceA/W`, `ControlService` —
-  read against the in-kernel service registry; writes log but
-  don't actually start services.
+- Event log — STUB: `RegisterEventSourceA/W`,
+  `DeregisterEventSource`; `ReportEventA/W` ignore every argument
+  and return TRUE, so nothing is logged.
+- Service control — STUB: calls fail closed and nothing reads the
+  kernel service registry. `OpenSCManagerA` returns NULL and
+  `OpenSCManagerW` a placeholder handle; `OpenServiceW` fails
+  `ERROR_FILE_NOT_FOUND`; `StartServiceW`, `ControlService` and
+  `QueryServiceStatusEx` fail `ERROR_INVALID_HANDLE`.
 - BCrypt-equivalents: `CryptAcquireContextA/W`,
   `CryptGenRandom`, `SystemFunction036` (`RtlGenRandom`) — fill from
   the kernel CSPRNG (`SYS_RANDOM_BYTES`, 212) in chunks of at most
@@ -1337,8 +1381,10 @@ requested UTF-16LE BOM and zero-high-byte heuristics, sampling at most 64 pairs.
   strings are refused, and hashing the plaintext through `hHash` is refused.
 
 **STUB / GAP:**
-- LSA: `LsaOpenPolicy`, `LsaQueryInformationPolicy`,
-  `LsaLookupSids`, `LsaLookupNames` — all STUB
+- LSA: `LsaOpenPolicy`, `LsaAddAccountRights` and `LsaClose` — STUB
+  that return success and do nothing (`LsaAddAccountRights` should
+  fail instead). `LsaQueryInformationPolicy`, `LsaLookupSids` and
+  `LsaLookupNames` are MISSING.
 - Security: the DLL's `AccessCheck` walks the DACL with the shared
   engine (`duet_security_acl.h`) against a fixed non-elevated token
   (GAP: not the live CapSet); the DLL exports no `PrivilegeCheck`. The
@@ -1350,35 +1396,26 @@ requested UTF-16LE BOM and zero-high-byte heuristics, sampling at most 64 pairs.
   `SecurityFallbacksFailClosed` (a `static_assert` in `thunks.cpp`) and
   `tests/host/test_thunk_retirement_policy.cpp` forbid success-returning
   fallbacks for access-decision and RNG APIs. The `GetSecurityInfo` /
-  `SetSecurityInfo` fallback rows still return `ERROR_SUCCESS` without
-  writing out-parameters — STUB. kCap* gating in the kernel stays the real
+  `SetSecurityInfo` fallback rows return `ERROR_SUCCESS` without
+  writing out-parameters — STUB. `advapi32.dll` exports neither, so these
+  two rows are what a PE64 program reaches, and it then reads or frees
+  pointers that were never written. kCap* gating in the kernel stays the real
   check.
 - Crypto containers: key containers, key export and signing
   (`CryptGetUserKey`, `CryptSignHashW`; i386 also `CryptExportKey`,
   `CryptEnumProvidersW`, `CryptGetProvParam`) — STUB, fail with
   `ERROR_NOT_SUPPORTED`; hashes beyond MD5/SHA-1/SHA-256 fail
   `NTE_BAD_ALGID`
-- Eventing: `EvtOpenLog`, `EvtNext`, etc. — STUB
-- WMI client: every Wmi* call — STUB
-- `GetTokenInformation` for **every class except TokenUser** —
-  STUB (fail-closed). Groups, privileges, integrity level and
-  elevation state are kernel-owned in DuetOS and have no Win32-token
-  projection; unhandled classes now fail closed with `FALSE` and
-  `ERROR_NOT_SUPPORTED` (`*used = 0`) instead of returning zeroes
-  with `TRUE`.
-- `SetTokenInformation` — STUB (fail-closed). Returns `FALSE` +
-  `ERROR_NOT_SUPPORTED`; process authority is immutable through the
-  Win32 facade.
-- `ConvertStringSecurityDescriptorToSecurityDescriptorW` — STUB
-  (fail-closed). Returns `FALSE` + `ERROR_NOT_SUPPORTED` with
-  `*SecurityDescriptor = NULL` (invalid parameters/revision return
-  `ERROR_INVALID_PARAMETER`) instead of allocating an empty NULL-DACL
-  `SECURITY_DESCRIPTOR`.
-- `SetEntriesInAclW` — STUB. Returns `ERROR_NOT_SUPPORTED` and a
-  NULL ACL. Deliberately the loud answer: a caller that checks the
-  return value learns its ACL was not built, rather than attaching
-  an empty ACL it believes carries its entries.
-- `RegNotifyChangeKeyValue` — REAL. Wired to `SYS_REGISTRY`
+- Eventing (`Evt*`) and the WMI client (`Wmi*`) — MISSING.
+- `RegSaveKeyW` and `RegLoadKeyW` — STUB: return
+  `ERROR_NOT_SUPPORTED`; no hive is saved or loaded.
+
+**Also REAL:**
+- `ConvertStringSecurityDescriptorToSecurityDescriptorW` (parses SDDL)
+  and `SetEntriesInAclW` (builds the ACL). The resulting descriptors
+  do not gate kernel access.
+- `RegNotifyChangeKeyValue` (64-bit only; the 32-bit `advapi32.dll`
+  does not export it) — REAL. Wired to `SYS_REGISTRY`
   `kOpNotifyChangeKey` (`12`), supporting both asynchronous `KEvent`
   signalling (`fAsynchronous = TRUE`) and synchronous waiting
   (`fAsynchronous = FALSE`), `bWatchSubtree`, and
