@@ -19223,3 +19223,14 @@ Rejected:
 - Linux's exact rule (arrivals only): `read` and `write` move at most one staging buffer here, so programs that
   take a short count for "drained" (tokio, mio) would wait for an event that never comes.
 - Accepting `EPOLLEXCLUSIVE` and ignoring it: a program cannot tell; after `-EINVAL` it registers plainly.
+
+### Linux extended attributes live in the file system or nowhere (2026-12-21, g-linux-events)
+
+The Linux xattr calls store in DuetFS and answer `EOPNOTSUPP` on every other backend.
+
+Rejected:
+- A kernel table with a share per process, keyed by backend, volume, object and generation: every unlink and
+  overwriting rename of six backends would have to drop entries, values would vanish at reboot although the call
+  succeeded, and programs already handle `EOPNOTSUPP`.
+- Passing `system.*`, `security.*` and `trusted.*` names through to the disk: nothing here enforces them, but
+  another system that mounts the disk would, so a sandboxed program could plant file capabilities or ACLs.

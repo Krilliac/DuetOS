@@ -57,6 +57,7 @@ std::map<std::pair<u32, u32>, u64> g_generations;
 core::Process::LinuxFd g_fd{}; // descriptor 3
 u32 g_attrib_events = 0;
 int g_locked = 0;
+bool g_unlink_f_on_lock = false; // another program deletes /f in between
 
 // A new file takes the lowest free node id, as the DuetFS crate does.
 u32 Add(u32 volume, const std::string& path, u32 kind = duet::kKindFile, const std::string& link = "")
@@ -244,6 +245,9 @@ namespace duetos::sched
 void MutexLock(Mutex*)
 {
     EXPECT_EQ(g_locked++, 0);
+    if (g_unlink_f_on_lock)
+        Unlink(5, "/f");
+    g_unlink_f_on_lock = false;
 }
 void MutexUnlock(Mutex*)
 {
@@ -505,6 +509,14 @@ void TestFlagsSizesAndErrors()
     EXPECT_EQ(std::memcmp(buf, "user.a\0user.big\0", 16), 0);
     EXPECT_EQ(li::DoRemovexattr(U("/duet/f"), U("user.a")), 0);
     EXPECT_EQ(li::DoRemovexattr(U("/duet/f"), U("user.a")), kNoData);
+
+    // Deleted while the call ran: the file is missing, not the attribute.
+    g_volumes[5].names["/keep"] = g_volumes[5].names["/f"];
+    g_volumes[5].names.erase("/f");
+    Add(5, "/f");
+    g_unlink_f_on_lock = true;
+    EXPECT_EQ(Set("/duet/f", "user.a", "x"), -2);
+    g_volumes[5].names["/f"] = g_volumes[5].names["/keep"];
 
     // A file system that cannot store them says so.
     EXPECT_EQ(Set("/tmp/file", "user.a", "x"), -95);
