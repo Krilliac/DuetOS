@@ -11693,3 +11693,20 @@ host_kernel_function(linux_open_unlinked_tmp proc/process.cpp "void LinuxFdConsu
 host_kernel_function(linux_open_unlinked_tmp proc/process.cpp "void LinuxFdReleaseOfd" lout_release_ofd)
 host_kernel_function(linux_open_unlinked_tmp proc/process.cpp "bool LinuxFdPrepare" lout_prepare)
 host_kernel_function(linux_open_unlinked_tmp proc/process.cpp "void LinuxFdPreparedRelease" lout_prepared_release)
+
+# d-linux-files: open(O_CREAT) on FAT32 creates the file, with its errno, at once.
+add_host_test(linux_fat32_create_open)
+target_compile_definitions(test_linux_fat32_create_open PRIVATE DUETOS_HOST_TEST=1 DUETOS_KDBG_OFF=1)
+target_sources(
+    test_linux_fat32_create_open
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_dir.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_lookup.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_read.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_write.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_create.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_format.cpp"
+)
+host_kernel_function(linux_fat32_create_open subsystems/linux/syscall_file.cpp "i64 OpenOnFat32VolumeOnce" lfco_open_once)
+host_kernel_function(linux_fat32_create_open subsystems/linux/syscall_file.cpp "i64 OpenOnFat32Volume" lfco_open)
