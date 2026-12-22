@@ -570,6 +570,24 @@ u64 RenderVirtualProcBytes(const core::Process* p, u8 subkind, char* buf, u64 ca
     }
 }
 
+// fstat of a directory snapshot fd (state 11): what stat says about the
+// directory, so both name the same (st_dev, st_ino). False when that path has
+// no directory any more or the caller may not stat it.
+// GAP: judged by the path the fd was opened with (directory snapshot fds
+// carry no backend node, only the number they had at open, for file locks), so
+// after a rename it reports whatever now holds that path -- revisit if
+// directory fds gain a backend tag.
+bool LinuxDirFdStat(core::Process* p, const char* dir_path, u8* out_stat_144)
+{
+    // A /proc/self/fd/N path is another descriptor's stat: never recurse.
+    if (p == nullptr || dir_path[0] != '/' || !core::ProcessHasCap(p, core::kCapFsRead) ||
+        MatchProcFdIndex(p, dir_path, nullptr))
+        return false;
+    constexpr u8 kModeTypeByteDir = 0x40; // S_IFDIR in st_mode's second byte
+    return LinuxStatCanonicalPath(p, dir_path, true, out_stat_144) == 0 &&
+           (out_stat_144[25] & 0xF0) == kModeTypeByteDir;
+}
+
 i64 OpenDirSnapshotFd(core::Process* p, const char* dir_snapshot_path, const char* canonical_dir_path, u64 flags)
 {
     const i32 dslot_res = ::duetos::fs::DirSnapshotOpenFull(p, dir_snapshot_path);
@@ -588,6 +606,17 @@ i64 OpenDirSnapshotFd(core::Process* p, const char* dir_snapshot_path, const cha
     payload.state = 11;
     payload.first_cluster = dslot;
     CopyCStringBounded(payload.path, sizeof(payload.path), canonical_dir_path);
+    // The directory's (st_dev, st_ino) and volume, for file locks (LockKeyOf).
+    // Taken once: later the path may be gone or name another directory.
+    u8 st[144];
+    if (LinuxDirFdStat(p, payload.path, st))
+    {
+        __builtin_memcpy(&payload.vfs_generation, st, sizeof(u64));
+        __builtin_memcpy(&payload.vfs_object, st + 8, sizeof(u64));
+        fs::VfsBackendTarget target{};
+        if (fs::VfsMapPathForProcess(p, payload.path, sizeof(payload.path), &target))
+            payload.vfs_volume = target.handle;
+    }
 
     core::LinuxFdPrepared prepared{};
     if (!core::LinuxFdPrepare(&prepared, payload, &kfile_result.value()->base, LinuxOpenStatusFlags(flags)))
@@ -1215,26 +1244,6 @@ i64 LinuxWriteVirtualFile(core::Process* p, const core::Process::LinuxFd& snap, 
         return kEACCES;
     }
 }
-
-namespace
-{
-// fstat of a directory snapshot fd (state 11): what stat says about the
-// directory, so both name the same (st_dev, st_ino). False when that path has
-// no directory any more or the caller may not stat it.
-// GAP: judged by the path the fd was opened with (directory snapshot fds
-// carry no backend node), so after a rename it reports whatever now holds
-// that path -- revisit if directory fds gain a backend tag.
-bool LinuxDirFdStat(core::Process* p, const char* dir_path, u8* out_stat_144)
-{
-    // A /proc/self/fd/N path is another descriptor's stat: never recurse.
-    if (p == nullptr || dir_path[0] != '/' || !core::ProcessHasCap(p, core::kCapFsRead) ||
-        MatchProcFdIndex(p, dir_path, nullptr))
-        return false;
-    constexpr u8 kModeTypeByteDir = 0x40; // S_IFDIR in st_mode's second byte
-    return LinuxStatCanonicalPath(p, dir_path, true, out_stat_144) == 0 &&
-           (out_stat_144[25] & 0xF0) == kModeTypeByteDir;
-}
-} // namespace
 
 static bool FillStatFromSnapshotUntimed(core::Process* p, const core::Process::LinuxFd& snap, u8* out_stat_144)
 {

@@ -664,6 +664,8 @@ struct Process
         // object (FAT32 / exFAT / DuetFS in-memory slot / node generation,
         // ext4 i_generation, NTFS sequence number). Like first_cluster these
         // are compatibility mirrors of the shared OFD for regular files.
+        // Directory descriptors (state 11) keep st_ino / st_dev as of open
+        // here, 0 / 0 when unknown: the key of their file locks.
         u64 vfs_object;
         u64 vfs_generation;
     };
