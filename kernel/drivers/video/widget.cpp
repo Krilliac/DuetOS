@@ -3755,6 +3755,46 @@ void DesktopCompose(u32 desktop_rgb, const char* banner)
         TopStripSetActiveWindow("Desktop", static_cast<u8>(ShellAbiKind::Duet));
     }
     WindowDrawAllOrdered();
+    // Caret - part of its window, so painted before the first overlay:
+    // a program chooses its place and size, and over a dialog it could
+    // black out the question or a button's label. Blink phase toggles
+    // per compose; the ui-ticker's 1 Hz compose produces the cadence.
+    //
+    // The caret is a single Win32-owned global (only the Win32
+    // CreateCaret syscall creates one; native apps draw their own
+    // carets inline). Gate the paint on the owner still being a
+    // live, visible, *active* window. Without this, a Win32 PE that
+    // called CreateCaret/ShowCaret and then exited (or was killed)
+    // without DestroyCaret leaves the global blinking forever at its
+    // last position — a stuck '|' on the bare desktop. Tying it to
+    // the active window also matches Win32 focus semantics: the
+    // caret belongs to whoever currently has focus.
+    const bool caret_owner_live =
+        WindowValid(g_caret.owner) && g_windows[g_caret.owner].visible && g_caret.owner == g_active_window;
+    if (g_caret.visible && g_caret.shown && g_caret.w > 0 && g_caret.h > 0 && caret_owner_live)
+    {
+        const u64 now_ms = arch::TimerTicks() * 10ULL;
+        g_caret_on = CaretBlinkVisibleAt(now_ms, g_caret_phase_start_ms, g_caret_blink_ms);
+        if (g_caret_on)
+        {
+            // Clip the caret strictly to its owning window's client rect so
+            // an active app cannot black out the taskbar, dialogs, or other
+            // windows via oversized/off-window caret geometry.
+            u32 ccx = 0, ccy = 0, ccw = 0, cch = 0;
+            u32 rx = 0, ry = 0, rw = 0, rh = 0;
+            if (WindowGetClientRect(g_caret.owner, &ccx, &ccy, &ccw, &cch) &&
+                ClipRectToBoundsU32(ccx, ccy, ccw, cch, g_caret.x, g_caret.y, g_caret.w, g_caret.h, &rx, &ry, &rw, &rh))
+            {
+                FramebufferFillRect(rx, ry, rw, rh, 0x00000000);
+            }
+        }
+    }
+    else
+    {
+        // Owner gone / not focused: stop the blink phase so the next
+        // full compose's background redraw clears any residual bar.
+        g_caret_on = false;
+    }
     for (u32 i = 0; i < g_widget_count; ++i)
     {
         if (g_widgets[i].owner == kWindowInvalid)
@@ -3832,45 +3872,6 @@ void DesktopCompose(u32 desktop_rgb, const char* banner)
         OskPaint();
     }
     DialogComposeBox();
-    // Caret — painted last so it overlays everything, including
-    // the taskbar. Blink phase toggles per compose; the ui-
-    // ticker's 1 Hz compose produces the blink cadence.
-    //
-    // The caret is a single Win32-owned global (only the Win32
-    // CreateCaret syscall creates one; native apps draw their own
-    // carets inline). Gate the paint on the owner still being a
-    // live, visible, *active* window. Without this, a Win32 PE that
-    // called CreateCaret/ShowCaret and then exited (or was killed)
-    // without DestroyCaret leaves the global blinking forever at its
-    // last position — a stuck '|' on the bare desktop. Tying it to
-    // the active window also matches Win32 focus semantics: the
-    // caret belongs to whoever currently has focus.
-    const bool caret_owner_live =
-        WindowValid(g_caret.owner) && g_windows[g_caret.owner].visible && g_caret.owner == g_active_window;
-    if (g_caret.visible && g_caret.shown && g_caret.w > 0 && g_caret.h > 0 && caret_owner_live)
-    {
-        const u64 now_ms = arch::TimerTicks() * 10ULL;
-        g_caret_on = CaretBlinkVisibleAt(now_ms, g_caret_phase_start_ms, g_caret_blink_ms);
-        if (g_caret_on)
-        {
-            // Clip the caret strictly to its owning window's client rect so
-            // an active app cannot black out the taskbar, dialogs, or other
-            // windows via oversized/off-window caret geometry.
-            u32 ccx = 0, ccy = 0, ccw = 0, cch = 0;
-            u32 rx = 0, ry = 0, rw = 0, rh = 0;
-            if (WindowGetClientRect(g_caret.owner, &ccx, &ccy, &ccw, &cch) &&
-                ClipRectToBoundsU32(ccx, ccy, ccw, cch, g_caret.x, g_caret.y, g_caret.w, g_caret.h, &rx, &ry, &rw, &rh))
-            {
-                FramebufferFillRect(rx, ry, rw, rh, 0x00000000);
-            }
-        }
-    }
-    else
-    {
-        // Owner gone / not focused: stop the blink phase so the next
-        // full compose's background redraw clears any residual bar.
-        g_caret_on = false;
-    }
     {
         const auto fb = FramebufferGet();
         (void)duetos::i18n::UiRenderCachedImeOverlay(fb.width, fb.height);

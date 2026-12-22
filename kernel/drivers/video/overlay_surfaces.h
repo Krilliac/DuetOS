@@ -84,6 +84,6 @@
     X(MagnifierRedraw,          "a lens on the pointer: it shows what is under it")                                    \
     X(WidgetTooltipRender,      "a label beside the pointer")                                                          \
     X(DialogComposeScrim,       "the dim layer: the Dialog row covers the whole screen")                               \
-    X(FramebufferFillRect,      "the text caret, clipped to the active window's client area")                          \
+    X(FramebufferFillRect,      "the text caret: the active window's, under every overlay")                            \
     X(CursorOverlayInCompose,   "the pointer itself")
 // clang-format on
