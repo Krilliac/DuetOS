@@ -11694,3 +11694,8 @@ host_kernel_function_optional(guard_pe_imports security/guard.cpp "void GuardSum
 add_host_test(policy_live_modes)
 target_compile_definitions(test_policy_live_modes PRIVATE DUETOS_HOST_TEST=1)
 target_sources(test_policy_live_modes PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/security/policy.cpp")
+
+# d-security: `secevents` prints outside the event ring's spinlock.
+add_host_test(security_event_dump)
+target_compile_definitions(test_security_event_dump PRIVATE DUETOS_HOST_TEST=1)
+target_sources(test_security_event_dump PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/security/event_ring.cpp")
