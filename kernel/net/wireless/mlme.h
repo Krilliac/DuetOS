@@ -145,10 +145,11 @@ struct MlmeParsedSaeAuth
 /// User-level disconnect. Sends Deauthentication and tears down.
 ::duetos::core::Result<void> MlmeDisconnect(WirelessDevice* wdev, u16 reason);
 
-/// Issue a scan and wait until results arrive (or timeout). The
-/// driver's Scan op delivers beacons asynchronously via
-/// `WirelessDeliverBeacon`; this wrapper wraps that with a
-/// deadline in ticks.
+/// Issue a scan and wait until the driver reports it complete
+/// (`WirelessDeliverScanComplete`) or `timeout_ticks` pass; Ok either way,
+/// with what was heard in `wdev->scan_results`. A scan made to join one
+/// network should name it in `req.ssid_filter`: its entries are then kept
+/// when more access points are in range than the table holds.
 ::duetos::core::Result<void> MlmeScanAndWait(WirelessDevice* wdev, const WirelessScanRequest& req, u32 timeout_ticks);
 
 /// Build a Class-1 Authentication frame body (Auth Algorithm =

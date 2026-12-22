@@ -148,7 +148,9 @@ struct WirelessDeviceOps
     ::duetos::core::Result<void> (*Down)(WirelessDevice* wdev);
 
     /// Issue a scan. Results are delivered asynchronously via
-    /// `WirelessDeliverBeacon` calls back into the wdev surface.
+    /// `WirelessDeliverBeacon` calls back into the wdev surface; once the
+    /// last channel is done the driver calls `WirelessDeliverScanComplete`
+    /// (from inside this op if it works synchronously).
     ::duetos::core::Result<void> (*Scan)(WirelessDevice* wdev, const WirelessScanRequest& req);
 
     /// Send an Authenticate frame. The driver returns Ok if the
@@ -228,11 +230,15 @@ struct WirelessDevice
     u8 bss_rsnxe[kRsnxeCaptureMaxBytes];
     u32 bss_rsnxe_len;
 
-    // Most recent scan results (overwritten on each Scan).
+    // Most recent scan results (overwritten on each Scan). Beacons arrive in
+    // interrupt bottom halves, so all of these are written under the
+    // scan-table lock in wdev.cpp; read an entry with WirelessScanResultAt.
     BeaconParsed scan_results[kWdevMaxScanResults];
     u32 scan_result_count;
     u64 scan_started_tick;
     u64 scan_completed_tick;
+    bool scan_complete;                       // the driver said the running scan is over
+    char scan_wanted_ssid[kSsidMaxBytes + 1]; // ssid_filter of the last scan; empty = none
 
     // WPA3-SAE handshake context (valid while sae_active is true; wiped on
     // disconnect or auth failure via SaeWipe / WirelessWipeSecurityState).
@@ -314,11 +320,27 @@ u32 WirelessDeviceCount();
 WirelessDevice* WirelessDeviceAt(u32 index);
 
 /// Driver delivers a received beacon / probe response. wdev
-/// stores it in the scan-results table (deduping by BSSID) and
-/// updates `scan_completed_tick`. Caller must hold the frame
-/// alive only for the duration of this call — beacon parsed
-/// fields are copied into the table.
+/// stores it in the scan-results table (deduping by BSSID). A full
+/// table gives up its weakest entry (the oldest of equally weak
+/// ones) for a stronger one; entries with the SSID the scan asked
+/// for outrank all others. Caller must hold the frame alive only
+/// for the duration of this call — beacon parsed fields are copied
+/// into the table. Takes the scan-table spinlock; IRQ-safe.
 ::duetos::core::Result<void> WirelessDeliverBeacon(WirelessDevice* wdev, const WirelessFrameRx& f);
+
+/// Driver reports that the scan it was last asked for has covered all its
+/// channels. This, or the caller's timeout, ends `MlmeScanAndWait`; a beacon
+/// does not. Takes the scan-table spinlock; IRQ-safe.
+void WirelessDeliverScanComplete(WirelessDevice* wdev);
+
+/// MLME side of a scan: empty the table and remember which SSID is wanted
+/// (before `ops.Scan`), then ask whether the driver reported completion.
+void WirelessScanBegin(WirelessDevice* wdev, const WirelessScanRequest& req);
+bool WirelessScanFinished(const WirelessDevice& wdev);
+
+/// Copy scan entry `index` into `*out`; false past the end of the table.
+/// Entries may be replaced between two calls while beacons keep arriving.
+bool WirelessScanResultAt(const WirelessDevice& wdev, u32 index, BeaconParsed* out);
 
 /// Driver delivers a received management frame (auth / assoc
 /// resp / deauth) to the MLME. Returns immediately; MLME

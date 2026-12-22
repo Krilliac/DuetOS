@@ -52,7 +52,9 @@ LoopbackDriver* DriverFromCtx(WirelessDevice* wdev)
     rx.frame_len = beacon_len;
     rx.rssi_dbm = -45;
     rx.channel = drv->ap.channel;
-    return WirelessDeliverBeacon(wdev, rx);
+    auto delivered = WirelessDeliverBeacon(wdev, rx);
+    WirelessDeliverScanComplete(wdev);
+    return delivered;
 }
 
 ::duetos::core::Result<void> OpAuthenticate(WirelessDevice* wdev, const WirelessAuthRequest& req)

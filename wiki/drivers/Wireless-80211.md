@@ -89,7 +89,11 @@ Per-device state:
   EU / JP — see [Wireless Regulatory](Wireless-Regulatory.md)) but is
   **not yet consumed** by the MLME scan / channel-selection / TX path,
   so per-region frequency and EIRP gating is not enforced here yet.
-- Up to 32 scan results
+- Up to 32 scan results. A full table gives up its weakest entry (the oldest
+  of equally weak ones) for a stronger one; entries with the SSID named in
+  `WirelessScanRequest::ssid_filter` are kept before all others.
+- A scan lasts until the driver calls `WirelessDeliverScanComplete` or the
+  caller's timeout passes; the first beacon does not end it.
 - Up to 8 cipher suites + 8 AKM suites per BSS
 - State machine: `Down → Idle → Scanning → Authenticating →
   Associating → Handshaking → Connected | Failed | Disconnecting`
@@ -138,7 +142,8 @@ the full sequence:
 1. **Pick BSS** — scan results filtered by SSID (and optionally
    BSSID). Entries this station cannot use (802.1X-only, WEP, Open although a
    passphrase was given, an RSN element too long to check message 3 against)
-   are skipped; WPA3-SAE is preferred over WPA2-PSK. An entry that offers SAE
+   are skipped; WPA3-SAE is preferred over WPA2-PSK, then the
+   stronger signal. An entry that offers SAE
    but cannot be used rules out WPA2-PSK entries of the same name, because
    such an entry may be a fake that collects handshakes for offline guessing;
    naming its BSSID overrides that.

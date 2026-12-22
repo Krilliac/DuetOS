@@ -102,6 +102,11 @@ struct BeaconParsed
     // Derived security taxonomy.
     WirelessSecurity security;
 
+    // Receive metadata, filled by WirelessDeliverBeacon (BeaconParse sees the
+    // frame bytes only and leaves both 0).
+    i32 rssi_dbm;
+    u64 last_seen_tick;
+
     // Bookkeeping.
     u32 ie_count;
     u32 unknown_ies;

@@ -19222,3 +19222,14 @@ Rejected:
 - **Rules out:** a silent fall-back from a WPA3-only network to WPA2-PSK on drivers that cannot verify protected
   management frames.
 - **Revisit when:** saved network profiles exist; a profile can remember that a network was WPA3.
+
+### Wi-Fi: scan completion and the full scan table (2026-12-21, g-wifi)
+
+- **Decision:** a driver ends its scan with `WirelessDeliverScanComplete`; `MlmeScanAndWait` waits for that or for its
+  timeout. When the 32-entry table is full, a new entry replaces the weakest one if it is stronger; the SSID named in
+  `ssid_filter` outranks all others, and its WPA3 entries outrank its other ones.
+- **Why:** the first beacon used to end the wait, so networks on later channels were never found, and the first 32
+  beacons kept every later one out.
+- **Rules out:** drivers that never report completion (each scan would take the full timeout), and using
+  `scan_completed_tick` as the end-of-scan signal.
+- **Revisit when:** a hardware `WirelessDevice` exists; the wait can then sleep on an event instead of yielding.

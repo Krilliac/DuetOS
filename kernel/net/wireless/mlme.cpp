@@ -1211,8 +1211,7 @@ bool MlmeEnsureTimerService()
                   static_cast<u64>(req.channel_count), "dwell_ms", static_cast<u64>(req.dwell_ms_per_channel));
     diag::RecordOk(diag::Layer::Mlme, "scan-start", req.channel_count, req.dwell_ms_per_channel, wdev->wdev_id);
     WirelessSetState(wdev, WirelessOpState::Scanning);
-    wdev->scan_result_count = 0;
-    wdev->scan_started_tick = duetos::time::TickCount();
+    WirelessScanBegin(wdev, req);
     auto sr = wdev->ops.Scan(wdev, req);
     if (!sr.has_value())
     {
@@ -1223,24 +1222,25 @@ bool MlmeEnsureTimerService()
         return sr;
     }
 
-    // Wait for results. v0 polls TickCount; production should wait
-    // on a wakeup event from the driver. Yield each iteration so
-    // the calling task doesn't hog the CPU during the wait window
-    // — without this, the spin keeps the same TID on the runqueue
-    // and the soft-lockup detector eventually trips when other
-    // boot-time work doesn't preempt naturally. The completion
-    // check uses `>=` so a synchronous driver that finishes inside
-    // the same tick as scan_started_tick still breaks the loop.
+    // Wait until the driver says the scan is over. The first beacon is no
+    // sign of that: the wanted network may be on a channel still to come.
+    // v0 polls TickCount; production should wait on a wakeup event from the
+    // driver. Yield each iteration so the calling task doesn't hog the CPU
+    // during the wait window — without this, the spin keeps the same TID on
+    // the runqueue and the soft-lockup detector eventually trips when other
+    // boot-time work doesn't preempt naturally.
     const u64 deadline = duetos::time::TickCount() + timeout_ticks;
-    while (duetos::time::TickCount() < deadline)
+    bool finished = WirelessScanFinished(*wdev);
+    while (!finished && duetos::time::TickCount() < deadline)
     {
-        if (wdev->scan_completed_tick >= wdev->scan_started_tick && wdev->scan_result_count > 0)
-            break;
         duetos::sched::SchedYield();
+        finished = WirelessScanFinished(*wdev);
     }
-    KLOG_INFO_AV(::duetos::core::LogArea::Wireless, "net/wireless/mlme", "scan complete; results",
-                 static_cast<u64>(wdev->scan_result_count));
-    diag::RecordOk(diag::Layer::Mlme, "scan-done", wdev->scan_result_count, 0, wdev->wdev_id);
+    // A timeout is not an error: what was heard so far is usable.
+    KLOG_INFO_A2V(::duetos::core::LogArea::Wireless, "net/wireless/mlme", "scan ended", "results",
+                  static_cast<u64>(wdev->scan_result_count), "timed_out", finished ? 0u : 1u);
+    diag::RecordOk(diag::Layer::Mlme, finished ? "scan-done" : "scan-timeout", wdev->scan_result_count, 0,
+                   wdev->wdev_id);
     WirelessSetState(wdev, WirelessOpState::Idle);
     return ::duetos::core::Result<void>{};
 }
@@ -1319,15 +1319,23 @@ BssVerdict JudgeBss(const BeaconParsed& bss, const MlmeConnectRequest& req, bool
                       ErrorCode::Ok};
 }
 
-struct BssChoice
+// Why an entry was turned down, with what the report needs of the entry.
+struct BssRefused
 {
-    const BeaconParsed* target; // into wdev->scan_results; null = none usable
-    EapolAkmSuite akm;
-    // The refusal to report without a target, and the entry it is about (null
-    // when no entry has the name).
+    bool present;
     BssRefusal refusal;
     ::duetos::core::ErrorCode error;
-    const BeaconParsed* refused;
+    bool offers_sae;
+    u16 rsn_capabilities;
+    u8 rsn_akm_count;
+};
+
+struct BssChoice
+{
+    bool found;
+    BeaconParsed target; // copy: the scan table may change under us
+    EapolAkmSuite akm;
+    BssRefused refused;  // what to report without a target; not present = no entry has the name
     bool sae_blocks_psk; // a usable PSK entry was turned down beside an SAE one
 };
 
@@ -1340,15 +1348,17 @@ struct BssChoice
 // of the same name may be a fake set up to collect a handshake for guessing the
 // passphrase offline. A caller that wants exactly that access point names it in
 // `desired_bssid`, which leaves the others out of the decision.
-BssChoice ChooseBss(const WirelessDevice& wdev, const MlmeConnectRequest& req)
+//
+// Equally good entries are told apart by signal strength.
+void ChooseBss(const WirelessDevice& wdev, const MlmeConnectRequest& req, BssChoice* choice)
 {
-    BssChoice c{nullptr, EapolAkmSuite::None, BssRefusal::None, ::duetos::core::ErrorCode::NotFound, nullptr, false};
+    BssChoice& c = *choice;
+    c = {};
     BssRank best = BssRank::Unusable;
-    const BeaconParsed* unusable_sae = nullptr;
-    BssVerdict unusable_sae_verdict{};
-    for (u32 i = 0; i < wdev.scan_result_count; ++i)
+    BssRefused unusable_sae{};
+    BeaconParsed bss;
+    for (u32 i = 0; WirelessScanResultAt(wdev, i, &bss); ++i)
     {
-        const BeaconParsed& bss = wdev.scan_results[i];
         if (!BeaconMatchesSsid(bss, req.ssid, req.ssid_len))
             continue;
         if (!MacIsZero(req.desired_bssid) && !MacEqual(bss.bssid, req.desired_bssid))
@@ -1356,40 +1366,36 @@ BssChoice ChooseBss(const WirelessDevice& wdev, const MlmeConnectRequest& req)
         const BssVerdict v = JudgeBss(bss, req, wdev.ops.verifies_mgmt_protection);
         if (v.rank == BssRank::Unusable)
         {
+            const BssRefused refused{
+                true, v.refusal, v.error, BeaconOffersAkm(bss, kAkmSae), bss.rsn_capabilities, bss.rsn_akm_count};
             // A missing capability says more than "that one was a downgrade".
-            const bool downgrade = v.refusal == BssRefusal::OpenDowngrade || v.refusal == BssRefusal::Wpa3Downgrade;
-            const bool have_downgrade =
-                c.refusal == BssRefusal::OpenDowngrade || c.refusal == BssRefusal::Wpa3Downgrade;
-            if (c.refused == nullptr || (have_downgrade && !downgrade))
-            {
-                c.refusal = v.refusal;
-                c.error = v.error;
-                c.refused = &bss;
-            }
-            if (unusable_sae == nullptr && BeaconOffersAkm(bss, kAkmSae))
-            {
-                unusable_sae = &bss;
-                unusable_sae_verdict = v;
-            }
+            const auto is_downgrade = [](BssRefusal r)
+            { return r == BssRefusal::OpenDowngrade || r == BssRefusal::Wpa3Downgrade; };
+            if (!c.refused.present || (is_downgrade(c.refused.refusal) && !is_downgrade(v.refusal)))
+                c.refused = refused;
+            if (!unusable_sae.present && refused.offers_sae)
+                unusable_sae = refused;
             continue;
         }
-        if (v.rank > best)
+        if (v.rank > best || (v.rank == best && bss.rssi_dbm > c.target.rssi_dbm))
         {
             best = v.rank;
-            c.target = &bss;
+            c.found = true;
+            c.target = bss;
             c.akm = v.akm;
         }
     }
-    const bool psk_credential = req.passphrase[0] != '\0' && best != BssRank::Sae;
-    if (c.target != nullptr && psk_credential && unusable_sae != nullptr)
+    if (c.found && best != BssRank::Sae && req.passphrase[0] != '\0' && unusable_sae.present)
     {
-        c.target = nullptr;
-        c.refusal = unusable_sae_verdict.refusal;
-        c.error = unusable_sae_verdict.error;
+        c.found = false;
         c.refused = unusable_sae;
         c.sae_blocks_psk = true;
     }
-    return c;
+}
+
+::duetos::core::ErrorCode BssError(const BssChoice& c)
+{
+    return c.refused.present ? c.refused.error : ::duetos::core::ErrorCode::NotFound;
 }
 
 // Log and record why no entry was chosen.
@@ -1397,10 +1403,10 @@ void ReportNoBss(const WirelessDevice& wdev, const MlmeConnectRequest& req, cons
 {
     [[maybe_unused]] const char* message = "connect: target SSID not in scan results"; // unused without klog
     const char* tag = "connect-no-bss";
-    if (c.refused != nullptr)
+    if (c.refused.present)
     {
-        const bool sae_no_pmf = BeaconOffersAkm(*c.refused, kAkmSae) && !wdev.ops.verifies_mgmt_protection;
-        switch (c.refusal)
+        const bool sae_no_pmf = c.refused.offers_sae && !wdev.ops.verifies_mgmt_protection;
+        switch (c.refused.refusal)
         {
         case BssRefusal::Wpa3Downgrade:
             message = "connect: refusing Open/WPA2 downgrade when require_wpa3 is set";
@@ -1433,9 +1439,8 @@ void ReportNoBss(const WirelessDevice& wdev, const MlmeConnectRequest& req, cons
         }
     }
     KLOG_WARN_AS(::duetos::core::LogArea::Wireless, "net/wireless/mlme", message, "ssid", req.ssid);
-    diag::RecordErr(diag::Layer::Mlme, tag, static_cast<u32>(c.error), req.ssid_len,
-                    c.refused != nullptr ? c.refused->rsn_capabilities : 0u,
-                    c.refused != nullptr ? c.refused->rsn_akm_count : 0u, req.ssid);
+    diag::RecordErr(diag::Layer::Mlme, tag, static_cast<u32>(BssError(c)), req.ssid_len, c.refused.rsn_capabilities,
+                    c.refused.rsn_akm_count, req.ssid);
 }
 
 } // namespace
@@ -1469,13 +1474,14 @@ void ReportNoBss(const WirelessDevice& wdev, const MlmeConnectRequest& req, cons
         return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
     }
 
-    const BssChoice choice = ChooseBss(*wdev, req);
-    if (choice.target == nullptr)
+    BssChoice choice;
+    ChooseBss(*wdev, req, &choice);
+    if (!choice.found)
     {
         ReportNoBss(*wdev, req, choice);
-        return ::duetos::core::Err{choice.error};
+        return ::duetos::core::Err{BssError(choice)};
     }
-    const BeaconParsed* const target = choice.target;
+    const BeaconParsed* const target = &choice.target;
     const EapolAkmSuite rsn_akm = choice.akm;
 
     // Clear any stale key material before beginning a fresh association.

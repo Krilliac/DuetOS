@@ -232,7 +232,9 @@ MockSaeAp* SaeApFromCtx(WirelessDevice* wdev)
     rx.frame_len = blen;
     rx.rssi_dbm = -42;
     rx.channel = ap->channel;
-    return WirelessDeliverBeacon(wdev, rx);
+    auto delivered = WirelessDeliverBeacon(wdev, rx);
+    WirelessDeliverScanComplete(wdev);
+    return delivered;
 }
 
 ::duetos::core::Result<void> MockSaeOpSendMgmtFrame(WirelessDevice* wdev, const u8* frame, u32 frame_len,
