@@ -17550,7 +17550,7 @@ Rejected:
 - A new `x86_64-debug-published` preset: `tools/test/test-ci-preset-coverage-contract.py` requires every preset cache flag to be compiled by a `build.yml` job, so it would cost another CI build for a flag that changes one constexpr bool.
 - Making `ON` imply Debug in CMake (`FATAL_ERROR` otherwise): the gate keeps `kIsDebugBuild`, so `-DDUETOS_BOOT_RUNNERS=ON` on a Release build is inert rather than an error.
 
-Fixed: `build.yml` `publish-rolling` publishes `latest-debug` from the `build-debug-publish` job (`x86_64-debug` with `-DDUETOS_BOOT_RUNNERS=OFF`), not the CI `build-debug` artifact that `tool-smokes` (`linux-dyn-smoke.sh`) needs with the runners on; one extra debug build per push to `main`.
+Fixed: `build.yml` `publish-rolling` publishes `latest-debug` from the `build-debug-publish` job (`x86_64-debug` with `-DDUETOS_BOOT_RUNNERS=OFF`), not the CI `build-debug` artifact that `tool-smokes` (`linux-dyn-smoke.sh`) needs with the runners on; one extra debug build per push to `main`. `tools/test/check-pe-compat-disk-row.sh` pins both: the publish job's configure line carries the flag, and `publish-rolling` takes its debug image from that job's artifact.
 
 ## 2026-12-19 - L21b: trap-loop detector counts only nested descents per CPU; software breakpoints are single-CPU only; PMU samples are attributed in the NMI (claude/fl-l21b-diag-debug)
 

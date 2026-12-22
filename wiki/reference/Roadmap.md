@@ -775,12 +775,7 @@ and [RBAC and Elevation](../security/RBAC-and-Elevation.md).)
   DuetFS system partition, GRUB stub, real `BOOTX64.EFI` stamped
   to the spec-mandated removable path, opt-in kernel-ELF embed
   via `DUETOS_INSTALLER_KERNEL_EMBED`) is all in tree and the
-  layout math runs a boot self-test every boot. Known blockers for real
-  hardware: the installed `grub.cfg` (emitted by `boot_slot.cpp`) lacks the
-  GRUB 2.12 EFI heap-headroom line and video setup (backlog:
-  `gap-boot-install-update-power:installed-grubcfg-no-heap-headroom`), and the
-  installer leaks registered partitions on a partial failure (backlog:
-  `gap-error-path-resource-leaks:installer-partial-partition-create`).
+  layout math runs a boot self-test every boot.
 
 ### System updater — production signing ops & bare-metal A/B soak (residual)
 
@@ -807,10 +802,10 @@ and [RBAC and Elevation](../security/RBAC-and-Elevation.md).)
   ESP record is the only guard); with no TPM the floor file is MAC'd but not
   rollback-protected; the floor is raised at stage, not commit; the `update
   apply` raise is serialised only by a bounded wait; slot-state replace is
-  delete-then-create and not power-cut safe; `boot_slot` `g_current` is
-  unlocked (backlog:
-  `gap-boot-install-update-power:slot-state-replace-not-atomic-no-boot-recovery`,
-  `gap-boot-install-update-power:boot-slot-state-unlocked-race`).
+  still delete-then-create; a half-promoted record, `grub.cfg` or `grubenv` is
+  recovered from its `.tmp` the next time DuetOS boots, but a cut can leave
+  GRUB without `grub.cfg` until then. Load/persist pairs are not serialised
+  (GAP in `updater.cpp`).
   Also open (L19 fix cycle 3): `DUETOS_IMAGE_EPOCH` defaults to 1 and no release
   script sets it, and `make-dupk.py --epoch` is not checked against it; the floor
   is raised before the ESP write, so a transient staging failure leaves that
@@ -855,9 +850,9 @@ not done.
   shipped `/usr` tree (DuetFS root layout; `tools/build/`); (2) CPython
   built against musl, running a script that uses `os`, `threading`, `socket`
   and the `ctypes`-free stdlib; (3) only then ship glibc (`ld.so.cache`,
-  locale and NSS data, and the `/proc`/`/sys` surface it probes). Linux `stat` timestamps are boot-session only and FAT32 fd writes, copy_file_range, splice,
+  locale and NSS data, and the `/proc`/`/sys` surface it probes). Linux `stat` timestamps are boot-session only and sendfile, copy_file_range, splice,
   non-RamVol fallocate, io_uring writes and MAP_SHARED writeback do not advance mtime (`GAP:` markers in
-  `syscall_io.cpp` and `extra_syscalls.cpp`; backlog: `linux-subsystem-syscalls:stat-no-timestamps` follow-up).
+  `syscall_io.cpp`, `pidfd_splice.cpp` and `extra_syscalls.cpp`; backlog: `linux-subsystem-syscalls:stat-no-timestamps` follow-up).
 - **Acceptance:** a boot smoke that runs `python3 -c "import sys, json,
   threading; print(...)"` and greps a PASS line; a host test pinning the
   loader fallback tables (`kMuslLdFallbacks` / `kGlibcLdFallbacks`) — the host
@@ -896,11 +891,10 @@ not done.
   Win32-Surface-Status flip from STUB to REAL.
 - **Depends on:** SEH/unwind (landed); nothing else.
 
-### Large registry payloads / durable quotas, and `msi.dll` for real installers
+### Large registry payloads, and `msi.dll` for real installers
 
 - **Status:** sidecar value store grown to 512 slots with per-spawn-tree
-  quota; large payloads, >64 dynamic keys, durable cross-boot quota owners,
-  and MSI remain.
+  quota; large payloads, >64 dynamic keys and MSI remain.
 - **Today:** runtime value writes land in a **bounded growable 512-slot**
   sidecar store (32-slot static inline chunk + up to 15 on-demand `KMalloc`
   chunks, **128-value per-spawn-tree quota** `kSidecarValuesPerProcess`);
@@ -914,8 +908,7 @@ not done.
   `userland/libs/` and no `msiexec`. (backlog: `win32-subsystem:registry-volatile-no-fat`)
 - **Scope:** (1) scale dynamic keys past 64 with hashed path lookup and a
   byte-level quota, raise the 256-byte payload cap (installers write long
-  `REG_MULTI_SZ` / blobs), keep the persisted hive format versioned, and
-  persist durable per-user quota owners in hive records across reboots;
+  `REG_MULTI_SZ` / blobs), and keep the persisted hive format versioned;
   (2) `msi.dll` + `msiexec.exe` implementing the installer-visible
   `MsiOpenDatabase`, `MsiInstallProduct`, `MsiEnumProducts` family over a
   table/cabinet reader, with file writes going through `SYS_FILE_WRITE`
@@ -996,19 +989,6 @@ not done.
 - **Depends on:** Linux dynamic runtime + CPython; IOMMU; the Intel/AMD driver
   entries.
 
-### Rolling `latest-debug` ISO carries no boot runners (fixed)
-
-- **Fixed:** `build.yml` `publish-rolling` no longer re-publishes the CI
-  `build-debug` artifact. The `build-debug-publish` job (same toolchain, cache
-  key and preset as `build-debug`) configures `x86_64-debug` with
-  `-DDUETOS_BOOT_RUNNERS=OFF`, and `publish-rolling` stages that image as
-  `duetos-debug.iso` / `duetos-kernel-debug.elf`. `build-debug` and every
-  smoke keep the runners on, because `tool-smokes` (`linux-dyn-smoke.sh`)
-  needs them. Cost: one extra debug build per push to `main`.
-- **Pinned by:** `tools/test/check-pe-compat-disk-row.sh` (the publish job's
-  configure line must carry the flag, and `publish-rolling` must take its
-  debug image from that job's artifact).
-
 ### `elfexec=` boot runner — confined namespace for dynamic ELFs
 
 - **Today (GAP, deliberate):** `ElfexecDeferredTask`
@@ -1053,8 +1033,9 @@ Argon2id, LZ4, snapshots, and `root=duetfs` boot pivot) is live — see
 
 - **Residual:** a B-tree directory index (only if real workloads exceed
   linear multi-block scan latency) and a direct GRUB DuetFS reader to
-  remove the ESP kernel stage. (backlog: `fs-storage:duetfs-sparse-write-fills-volume`
-  for a related sparse-write gap.)
+  remove the ESP kernel stage. No sparse holes: a write that would leave a hole
+  larger than 4 MiB past EOF is refused (`EFBIG`); holes need an
+  unallocated-extent on-disk format change (GAP in `ffi.rs`).
 
 ---
 
@@ -1096,16 +1077,10 @@ across all parser targets under `tests/fuzz/` — see
 
 ### Host coverage for KSemaphore / KMailbox wait paths
 
-`kernel/ipc/ksemaphore.cpp` (`KSemaphoreAcquire` / `KSemaphoreAcquireTimed`
-cancel and timeout legs, `KSemaphoreRelease` / `KSemaphoreTryRelease`
-broadcast and the max-count clamp) and `kernel/ipc/kmailbox.cpp` run only
-in single-threaded boot self-tests. The named-kobject registry got its
-threaded host test (`test_named_kobjects_threads`, 2026-12-19); these did
-not, because they block in the scheduler. Blocked on a host shim for
-`sched::MutexLock/Unlock`, `CondvarWaitCancellable`,
-`CondvarWaitTimeoutCancellable`, `CondvarBroadcast` and `SchedNowTicks` with a
-cancellation injector, plus guarding `KSemaphoreSelfTest` (HandleTable +
-klog) under `DUETOS_HOST_TEST` the way `NamedKObjectSelfTest` now is.
+KSemaphore runs under host threads in `test_kwait_multi`, whose scheduler shim
+(cancellable waits, kill flag) can be reused. Remaining: `KSemaphoreAcquire`
+cancel-vs-release and timeout-vs-release races, and any host coverage of
+`kernel/ipc/kmailbox.cpp`.
 **Acceptance:** `tests/host/test_ksemaphore_threads.cpp` runs N waiters
 against Release/TryRelease, cancel-vs-release and timeout-vs-release races,
 under TSan.
