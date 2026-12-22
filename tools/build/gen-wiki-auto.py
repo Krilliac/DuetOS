@@ -86,7 +86,7 @@ def _parse_args(arg_blob: str) -> dict[str, str]:
 #   - a generic noop (e.g. `kOffReturnZero`, `kOffCritSecNop`),
 #   - an explicit STUB tagged in the offset name (`*Stub`, or
 #     `*NotImpl*` for STATUS_NOT_IMPLEMENTED) or the last-resort
-#     catch-all (`kOffMissLogger`).
+#     catch-alls (`kOffMissLogger`, `kOffMissLoggerStatus`).
 # The classification below is the heuristic the wiki uses: anything
 # not on the explicit STUB list (or named *NotImpl*, see _offset_status)
 # is treated as REAL even when the
@@ -104,7 +104,7 @@ _NOOP_OFFSETS = {
 # handle"; returning kProcEnvVa satisfies it. Previously flagged
 # as NOOP because the bytecode is a single `mov rax, imm; ret`,
 # but that's the right shape for "return a fixed handle".
-_EXPLICIT_STUB_OFFSETS = {"kOffMissLogger"}
+_EXPLICIT_STUB_OFFSETS = {"kOffMissLogger", "kOffMissLoggerStatus"}
 
 # Cached parse of thunks_table.inc shared across generator calls.
 _THUNKS_CACHE: list[tuple[str, str, str]] | None = None

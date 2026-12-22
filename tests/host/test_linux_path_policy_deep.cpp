@@ -462,7 +462,6 @@ constexpr u64 kValidOpenFlags = 0x7FFFC3;
 constexpr u64 kO_TMPFILE_BIT = 0x400000;
 constexpr u64 kSIallugo = 07777;
 constexpr i64 kE2BIG = -7;
-constexpr i64 kEXDEV = -18;
 constexpr u32 kOpenat2MaxSymlinkHops = 8;
 #include "lpp_openat2_base_dir.inc"
 #include "lpp_openat2_is_virtual_link.inc"

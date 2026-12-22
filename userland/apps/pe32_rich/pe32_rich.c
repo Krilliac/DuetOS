@@ -498,8 +498,10 @@ void __cdecl mainCRTStartup(void)
 
     /* bcrypt: BCryptGenRandom — fills buf with entropy. */
     unsigned char rb[16];
-    (void)BCryptGenRandom((HANDLE)0, rb, sizeof(rb), 0);
-    say("[pe32-rich] bcrypt ok\r\n");
+    if (BCryptGenRandom((HANDLE)0, rb, sizeof(rb), 2 /* BCRYPT_USE_SYSTEM_PREFERRED_RNG */) == 0)
+        say("[pe32-rich] bcrypt ok\r\n");
+    else
+        say("[pe32-rich] bcrypt FAIL\r\n");
 
     /* kernel32: GetTickCount (touch the timer surface) + GetModuleHandleA. */
     DWORD t = GetTickCount();

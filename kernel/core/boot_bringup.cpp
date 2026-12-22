@@ -98,6 +98,7 @@
 #include "drivers/gpu/nvidia_gsp_fw.h"
 #include "drivers/input/hid_gamepad.h"
 #include "drivers/input/hid_keyboard.h"
+#include "drivers/input/i2c_hid_task.h"
 #include "drivers/input/ps2kbd.h"
 #include "drivers/input/touchpad.h"
 #include "drivers/input/touchpad_hid.h"
@@ -2929,6 +2930,9 @@ void BootBringupDevices(bool force_net_smoke)
     DUETOS_BOOT_SELFTEST(duetos::drivers::input::touchpad::TouchpadSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::drivers::input::touchpad::TouchpadHidSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::drivers::input::touchpad::TouchpadPtpSelfTest());
+    // Built-in touchpads on an I2C bus. Unless ACPI names such a device, no I2C
+    // transfer is made and no controller register is written.
+    duetos::drivers::input::I2cHidTouchpadInit(duetos::core::FindBootCmdline(0));
     DUETOS_BOOT_SELFTEST(duetos::drivers::usb::UsbClassDescriptorSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::drivers::usb::BtusbSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::net::bluetooth::uart::BtUartSelfTest());

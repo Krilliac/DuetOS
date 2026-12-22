@@ -22,6 +22,7 @@
 #include "i18n/ime_input_bridge.h"
 #include "i18n/live_ui_hooks.h"
 #include "i18n/locale_table.h"
+#include "security/login.h"
 #include "sync/spinlock.h"
 
 #include <cstring>
@@ -38,6 +39,17 @@ IrqFlags SpinLockAcquire(SpinLock&)
 void SpinLockRelease(SpinLock&, IrqFlags) {}
 
 } // namespace duetos::sync
+
+namespace duetos::core
+{
+
+// The narrator's speech asks whether the login gate is up; it never is here.
+bool LoginIsActive()
+{
+    return false;
+}
+
+} // namespace duetos::core
 
 namespace
 {

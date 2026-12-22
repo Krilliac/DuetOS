@@ -320,7 +320,7 @@ i64 RamVolRead(const char* path, u64 offset, void* buf, u64 len);
 // path-only one.
 #define DUETOS_RAMVOL_NODE_IDS 1
 // ...and RamVolWrite / RamVolTruncate report the node id they reached;
-// mappings hold node references (RamVolNodeAcquire / RamVolNodeRelease).
+// mappings hold node references (RamVolNodeAcquireById / RamVolNodeRelease).
 #define DUETOS_RAMVOL_NODE_REFS 1
 
 /// Node id of the regular file at `path`, 0 if there is none (missing,
@@ -335,17 +335,19 @@ i64 RamVolRead(const char* path, u64 offset, void* buf, u64 len);
 /// (fs/page_cache_identity.h).
 u64 RamVolNodeIdOf(const char* path);
 
-/// Mapping reference on the regular file at `path`: returns its node id
-/// (0 if there is none) with a reference taken under the same lock hold.
-/// While referenced, an unlinked (or replaced) node stays alive as an
-/// orphan -- out of the namespace, frames still charged to the quota -- so
-/// the mapping's unfaulted or evicted pages still read the file's data
-/// (POSIX). Each successful acquire needs exactly one RamVolNodeRelease.
-/// Linux mmap (subsystems/linux/linux_file_mmap.cpp) takes one per
-/// page-cache context and drops it in the context's destroy callback.
-u64 RamVolNodeAcquire(const char* path);
+/// Reference on the regular file with node id `node_id`, wherever it is now
+/// (renamed, or an orphan something else still holds). While referenced, an
+/// unlinked (or replaced) node stays alive as an orphan -- out of the
+/// namespace, frames still charged to the quota -- so its data can still be
+/// read and written (POSIX). False when the id is retired: no reference is
+/// taken. Each successful acquire needs exactly one RamVolNodeRelease.
+/// A Linux open file description holds one for its whole life, and Linux mmap
+/// (subsystems/linux/linux_file_mmap.cpp) one per page-cache context, dropped
+/// in the context's destroy callback. By id only: a path may name another
+/// file by now.
+bool RamVolNodeAcquireById(u64 node_id);
 
-/// Drop a RamVolNodeAcquire reference; the last one frees an orphan.
+/// Drop a RamVolNodeAcquireById reference; the last one frees an orphan.
 void RamVolNodeRelease(u64 node_id);
 
 /// errno-style results of the node-addressed I/O below.
@@ -470,6 +472,19 @@ bool RamVolStat(const char* path, u64* size_out, bool* is_dir_out, bool* sealed_
 /// Single-lock stat returning the regular file's node id in `*node_out`
 /// (0 for directories / symlinks / miss) under the same g_ram_lock hold.
 bool RamVolStatWithNode(const char* path, u64* size_out, bool* is_dir_out, bool* sealed_out, u64* node_out);
+
+/// What lstat(2) reports about any kind of node, under one lock hold. Unlike
+/// `RamVolStatWithNode`, `id` is set for directories and symlinks too; it is
+/// for telling nodes apart, not for the node-addressed calls (regular files).
+struct RamVolNodeInfo
+{
+    u64 id;
+    u64 size; // a symlink's target length
+    u32 mode; // permission bits
+    bool is_dir;
+    bool is_symlink;
+};
+bool RamVolLstat(const char* path, RamVolNodeInfo* out);
 
 using RamVolEnumCb = void (*)(const char* name, u64 size, bool is_dir, bool sealed, void* cookie);
 /// Enumerate the immediate children of a directory.

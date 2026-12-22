@@ -27,6 +27,7 @@
 #include "subsystems/linux/fs_modify_notify.h"
 #include "subsystems/linux/inotify.h"
 #include "subsystems/linux/linux_append_section.h"
+#include "subsystems/linux/linux_exit_work.h"
 #include "subsystems/linux/linux_file_locks.h"
 #include "subsystems/linux/linux_file_mmap.h"
 #include "subsystems/linux/linux_stat_times.h"
@@ -772,7 +773,7 @@ i64 WriteRegularAcquired(core::Process* process, u32 fd, core::LinuxFdAcquired* 
             return FinishRegularIo(&guard, acquired, kEIO);
         size = fat_live.size_bytes;
     }
-    else if (q_guard.Locked() && (snapshot.flags & core::Process::kLinuxFdFlagPendingCreate) == 0)
+    else if (q_guard.Locked())
     {
         fs::fat32::DirEntry live{};
         if (!fs::fat32::Fat32LookupPath(volume, snapshot.path, &live))
@@ -819,7 +820,7 @@ i64 WriteRegularAcquired(core::Process* process, u32 fd, core::LinuxFdAcquired* 
         // holder in between gives EIO (or a short count) instead of the POSIX
         // extend (ledger FL-65) - revisit by converting the identified path to
         // one Fat32WriteAtSlot call (ExtendWithHole / ExtendNoHole), keeping
-        // the pending-create and offset > size handling.
+        // the offset > size handling.
         const i64 count = fs::fat32::Fat32WriteInPlace(volume, &entry, offset, kbuf, in_bounds_len);
         if (count < 0)
         {
@@ -837,36 +838,13 @@ i64 WriteRegularAcquired(core::Process* process, u32 fd, core::LinuxFdAcquired* 
         }
     }
 
-    bool clear_pending_create = false;
     bool update_first_cluster = live_first_cluster != snapshot.first_cluster;
     u32 first_cluster = live_first_cluster;
-    bool update_identity = false;
-    core::Process::LinuxFd noted = snapshot; // identity the write is noted under
     if (written < to_copy)
     {
         const u64 extend_len = to_copy - written;
         i64 count = -1;
-        if ((snapshot.flags & core::Process::kLinuxFdFlagPendingCreate) != 0)
-        {
-            count = fs::fat32::Fat32CreateAtPath(volume, snapshot.path, kbuf + written, extend_len);
-            if (count >= 0)
-            {
-                clear_pending_create = true;
-                fs::fat32::DirEntry created{};
-                if (fs::fat32::Fat32LookupPath(volume, snapshot.path, &created))
-                {
-                    update_first_cluster = true;
-                    first_cluster = created.first_cluster;
-                    // The file exists now: adopt its slot identity and migrate
-                    // any locks taken while the fd was still PendingCreate.
-                    update_identity = true;
-                    noted.vfs_object = created.slot_pos;
-                    noted.vfs_generation = created.slot_gen;
-                    LinuxFileLocksRekeyFat32(snapshot.vfs_volume, snapshot.path, created.slot_pos, created.slot_gen);
-                }
-            }
-        }
-        else if (have_live)
+        if (have_live)
         {
             // By identity, not path: the file may have been renamed (or
             // unlinked while open) since this fd was opened.
@@ -905,22 +883,14 @@ i64 WriteRegularAcquired(core::Process* process, u32 fd, core::LinuxFdAcquired* 
     io_reconciler.actual = written;
     const u64 final_end = offset + written;
     (void)q_guard.Commit((final_end > size) ? final_end : size, size);
-    LinuxPageCacheNoteWrite(noted, offset, kbuf, written); // keep file mmaps coherent
+    LinuxPageCacheNoteWrite(snapshot, offset, kbuf, written); // keep file mmaps coherent
     core::LinuxFdRegularMetadataCommit commit{};
-    if (clear_pending_create)
-    {
-        commit.flags_mask = core::Process::kLinuxFdFlagPendingCreate;
-        commit.flags_value = 0;
-    }
     commit.update_first_cluster = update_first_cluster;
     commit.first_cluster = first_cluster;
     // Mirror the live size too when another description resized the file.
     commit.update_size = final_end > size || size != snapshot.size;
     commit.size = static_cast<u32>(final_end > size ? final_end : size);
-    commit.update_identity = update_identity;
-    commit.vfs_object = noted.vfs_object;
-    commit.vfs_generation = noted.vfs_generation;
-    if ((commit.flags_mask != 0 || commit.update_first_cluster || commit.update_size || commit.update_identity) &&
+    if ((commit.update_first_cluster || commit.update_size) &&
         !core::LinuxFdCommitRegularMetadataAcquired(process, fd, acquired, &guard, &commit))
         return FinishRegularWrite(process, &guard, acquired, written,
                                   written != 0 ? static_cast<i64>(written) : kEBADF);
@@ -1692,7 +1662,77 @@ i64 DoLseek(u64 fd, i64 offset, u64 whence)
     return FinishRegularIo(&guard, &acquired, static_cast<i64>(new_offset));
 }
 
-// Linux: ioctl(fd, cmd, arg). Handle the three ioctls musl's
+namespace
+{
+
+// ioctl(FIONBIO): O_NONBLOCK of the open file description := (*arg != 0).
+// The reserved tty has no description and accepts it, as F_SETFL does.
+i64 IoctlSetNonblock(const core::LinuxFdAcquired& acquired, u64 arg)
+{
+    i32 on = 0;
+    if (!mm::CopyFromUser(&on, reinterpret_cast<const void*>(arg), sizeof(on)))
+        return kEFAULT;
+    if (acquired.snapshot.ofd == 0)
+        return 0;
+    core::LinuxFdIoGuard guard{};
+    if (!core::LinuxFdIoGuardEnter(&acquired, &guard))
+        return kEBADF;
+    u32 status_flags = 0;
+    bool updated = core::LinuxFdIoGuardGetStatusFlags(&guard, &status_flags);
+    if (updated)
+    {
+        const u32 wanted = (on != 0) ? (status_flags | kONonblock) : (status_flags & ~kONonblock);
+        updated = core::LinuxFdIoGuardSetStatusFlags(&guard, wanted);
+    }
+    core::LinuxFdIoGuardExit(&guard);
+    return updated ? 0 : kEBADF;
+}
+
+// ioctl(FIONREAD): how many bytes a read could return now, clamped to an int.
+// ENOTTY for a descriptor without such a count, as on Linux; never a false 0,
+// which a program that sizes its read from the answer takes for "nothing".
+i64 IoctlBytesReady(core::Process* p, const core::LinuxFdAcquired& acquired, u64 arg)
+{
+    const core::Process::LinuxFd& snap = acquired.snapshot;
+    const bool is_dev = snap.state == 2 && snap.vfs_backing == core::Process::kLinuxFdBackingVirtualDev;
+    u64 ready = 0;
+    if (snap.state == 1 || (is_dev && snap.vfs_subkind == kDevTty))
+        ready = 0; // the serial tty has no input: a read is end-of-file
+    else if (snap.state == 3 || snap.state == 4)
+        ready = ::duetos::ipc::PipeBytesReady(snap.first_cluster);
+    else if (snap.state == 10)
+        ready = InotifyBytesReady(snap.first_cluster);
+    else if ((snap.state == 2 && !is_dev) || snap.state == 14)
+    {
+        constexpr u64 kStatSizeOffset = 48; // struct stat st_size, x86_64
+        u8 stat[144] = {};
+        u64 size = 0;
+        u64 offset = 0;
+        core::LinuxFdIoGuard guard{};
+        if (!LinuxFillStatFromSnapshot(p, snap, stat) || !core::LinuxFdIoGuardEnter(&acquired, &guard))
+            return kEBADF;
+        const bool have_offset = core::LinuxFdIoGuardGetOffset(&guard, &offset);
+        core::LinuxFdIoGuardExit(&guard);
+        if (!have_offset)
+            return kEBADF;
+        __builtin_memcpy(&size, stat + kStatSizeOffset, sizeof(size));
+        ready = (size > offset) ? size - offset : 0;
+    }
+    else
+    {
+        // GAP: a socket's queued byte count (SIOCINQ) is not available here --
+        // revisit when syscall_socket.cpp exports one.
+        return kENOTTY;
+    }
+    constexpr u64 kIntMax = 0x7FFFFFFF;
+    const i32 answer = static_cast<i32>((ready < kIntMax) ? ready : kIntMax);
+    return mm::CopyToUser(reinterpret_cast<void*>(arg), &answer, sizeof(answer)) ? 0 : kEFAULT;
+}
+
+} // namespace
+
+// Linux: ioctl(fd, cmd, arg). FIONBIO, FIOCLEX, FIONCLEX and FIONREAD work on
+// every kind of fd; the rest are the ioctls musl's
 // stdio actually reaches under a CRT bring-up:
 //   TCGETS      (0x5401) — "is this a tty?" probe.
 //   TCSETS      (0x5402) — swallow.
@@ -1709,6 +1749,9 @@ i64 DoIoctl(u64 fd, u64 cmd, u64 arg)
     constexpr u64 kTIOCGPGRP = 0x540F;
     constexpr u64 kTIOCSPGRP = 0x5410;
     constexpr u64 kFIONREAD = 0x541B;
+    constexpr u64 kFIONBIO = 0x5421;
+    constexpr u64 kFIONCLEX = 0x5450;
+    constexpr u64 kFIOCLEX = 0x5451;
     KLOG_TRACE_AV(::duetos::core::LogArea::Linux, "linux/io", "ioctl ENTRY; fd", fd);
     KLOG_TRACE_AV(::duetos::core::LogArea::Linux, "linux/io", "  cmd", cmd);
     core::Process* p = core::CurrentProcess();
@@ -1720,6 +1763,18 @@ i64 DoIoctl(u64 fd, u64 cmd, u64 arg)
         KLOG_WARN_AV(::duetos::core::LogArea::Linux, "linux/io", "ioctl: fd not open -> EBADF; fd", fd);
         return kEBADF;
     }
+    if (cmd == kFIONBIO)
+    {
+        const i64 rc = IoctlSetNonblock(acquired, arg);
+        core::LinuxFdAcquiredRelease(&acquired);
+        return rc;
+    }
+    if (cmd == kFIOCLEX || cmd == kFIONCLEX)
+    {
+        const bool done = core::LinuxFdSetCloexecAcquired(p, static_cast<u32>(fd), &acquired, cmd == kFIOCLEX);
+        core::LinuxFdAcquiredRelease(&acquired);
+        return done ? 0 : kEBADF;
+    }
     if (acquired.snapshot.state == 2 && LinuxDevPtsIsFd(acquired.snapshot))
     {
         // Keep `acquired` (and its pinned DevPtsHandle ref) live across ioctl so a
@@ -1730,10 +1785,9 @@ i64 DoIoctl(u64 fd, u64 cmd, u64 arg)
     }
     if (cmd == kFIONREAD)
     {
-        const i32 avail = 0;
-        const bool copied = mm::CopyToUser(reinterpret_cast<void*>(arg), &avail, sizeof(avail));
+        const i64 rc = IoctlBytesReady(p, acquired, arg);
         core::LinuxFdAcquiredRelease(&acquired);
-        return copied ? 0 : kEFAULT;
+        return rc;
     }
     const bool is_tty =
         (acquired.snapshot.state == 1) ||
@@ -2388,7 +2442,12 @@ i64 DoSendfile(u64 out_fd, u64 in_fd, u64 user_offset, u64 count)
     constexpr u64 kChunk = 4096;
     u8 chunk[kChunk];
     i64 transferred = 0;
-    u64 remaining = (count <= static_cast<u64>(kSignedI64Max)) ? count : static_cast<u64>(kSignedI64Max);
+    // One call moves a bounded number of bytes, ends early for a kill or a
+    // signal, and lets other tasks run: /dev/zero to /dev/null never blocks,
+    // and a syscall runs with interrupts off, so nothing else would stop it.
+    constexpr u32 kChunksPerYield = 16;
+    u32 chunks = 0;
+    u64 remaining = (count <= kLinuxMaxRwCount) ? count : kLinuxMaxRwCount;
     while (remaining > 0)
     {
         u64 want = remaining < kChunk ? remaining : kChunk;
@@ -2424,6 +2483,10 @@ i64 DoSendfile(u64 out_fd, u64 in_fd, u64 user_offset, u64 count)
         if (put < got)
             break;
         remaining -= static_cast<u64>(put);
+        if (sched::SchedCurrentTaskKillPending() || LinuxWaitInterrupted(p))
+            break;
+        if (++chunks % kChunksPerYield == 0)
+            sched::SchedYield();
     }
     return transferred;
 }
@@ -2656,81 +2719,41 @@ i64 DoFallocate(u64 fd, u64 mode, u64 offset, u64 len)
             return FinishRegularIo(&guard, &acquired, kEROFS);
         fs::VfsQuotaWriteGuard q_guard{};
         (void)q_guard.Lock(fs::VfsBackend::Fat32, snapshot.vfs_volume);
-        if ((snapshot.flags & core::Process::kLinuxFdFlagPendingCreate) != 0)
+        // Always consult LIVE size (regardless of whether quota is locked)
+        // so a stale snapshot.size can never shrink a concurrently grown
+        // file or skip extending a concurrently shrunk file (gm:s41:00).
+        fs::fat32::DirEntry live{};
+        if (snapshot.vfs_object != 0)
         {
-            old_live_size = 0;
-            if (q_guard.Locked())
-            {
-                if (const i64 q_err = q_guard.Reserve(p, 0u, want_end); q_err < 0)
-                    return FinishRegularIo(&guard, &acquired, q_err);
-            }
-            if (::duetos::fs::fat32::Fat32CreateAtPath(v, snapshot.path, "", 0) < 0)
-            {
-                (void)q_guard.Abort();
-                return FinishRegularIo(&guard, &acquired, kEIO);
-            }
-            if (want_end > 0 && ::duetos::fs::fat32::Fat32TruncateAtPath(v, snapshot.path, want_end) < 0)
-            {
-                (void)q_guard.Abort();
-                return FinishRegularIo(&guard, &acquired, kEIO);
-            }
-            (void)q_guard.Commit(want_end, 0u);
-            commit.flags_mask = core::Process::kLinuxFdFlagPendingCreate;
-            commit.flags_value = 0;
-            fs::fat32::DirEntry created{};
-            if (::duetos::fs::fat32::Fat32LookupPath(v, snapshot.path, &created))
-            {
-                commit.update_first_cluster = true;
-                commit.first_cluster = created.first_cluster;
-                commit.update_identity = true;
-                commit.vfs_object = created.slot_pos;
-                commit.vfs_generation = created.slot_gen;
-                noted.first_cluster = created.first_cluster;
-                noted.vfs_object = created.slot_pos;
-                noted.vfs_generation = created.slot_gen;
-                LinuxFileLocksRekeyFat32(snapshot.vfs_volume, snapshot.path, created.slot_pos, created.slot_gen);
-            }
-            final_size = want_end;
-            did_mutate = true;
-        }
-        else
-        {
-            // Always consult LIVE size (regardless of whether quota is locked)
-            // so a stale snapshot.size can never shrink a concurrently grown
-            // file or skip extending a concurrently shrunk file (gm:s41:00).
-            fs::fat32::DirEntry live{};
-            if (snapshot.vfs_object != 0)
-            {
-                // Pinned fd: never fall back to path lookup on a retired slot.
-                if (!fs::fat32::Fat32EntryAtSlot(v, snapshot.vfs_object, snapshot.vfs_generation, &live))
-                    return FinishRegularIo(&guard, &acquired, kENOENT);
-            }
-            else if (!fs::fat32::Fat32LookupPath(v, snapshot.path, &live))
-            {
+            // Pinned fd: never fall back to path lookup on a retired slot.
+            if (!fs::fat32::Fat32EntryAtSlot(v, snapshot.vfs_object, snapshot.vfs_generation, &live))
                 return FinishRegularIo(&guard, &acquired, kENOENT);
-            }
-            const u64 q_old = live.size_bytes;
-            old_live_size = q_old;
-            if (want_end <= q_old)
-                return FinishRegularIo(&guard, &acquired, 0);
-            if (q_guard.Locked())
-            {
-                if (const i64 q_err = q_guard.Reserve(p, q_old, want_end); q_err < 0)
-                    return FinishRegularIo(&guard, &acquired, q_err);
-            }
-            const i64 rc = (snapshot.vfs_object != 0)
-                               ? ::duetos::fs::fat32::Fat32TruncateAtSlot(v, snapshot.vfs_object,
-                                                                          snapshot.vfs_generation, want_end)
-                               : ::duetos::fs::fat32::Fat32TruncateAtPath(v, snapshot.path, want_end);
-            if (rc < 0)
-            {
-                (void)q_guard.Abort();
-                return FinishRegularIo(&guard, &acquired, kEIO);
-            }
-            (void)q_guard.Commit(want_end, q_old);
-            final_size = want_end;
-            did_mutate = true;
         }
+        else if (!fs::fat32::Fat32LookupPath(v, snapshot.path, &live))
+        {
+            return FinishRegularIo(&guard, &acquired, kENOENT);
+        }
+        const u64 q_old = live.size_bytes;
+        old_live_size = q_old;
+        if (want_end <= q_old)
+            return FinishRegularIo(&guard, &acquired, 0);
+        if (q_guard.Locked())
+        {
+            if (const i64 q_err = q_guard.Reserve(p, q_old, want_end); q_err < 0)
+                return FinishRegularIo(&guard, &acquired, q_err);
+        }
+        const i64 rc =
+            (snapshot.vfs_object != 0)
+                ? ::duetos::fs::fat32::Fat32TruncateAtSlot(v, snapshot.vfs_object, snapshot.vfs_generation, want_end)
+                : ::duetos::fs::fat32::Fat32TruncateAtPath(v, snapshot.path, want_end);
+        if (rc < 0)
+        {
+            (void)q_guard.Abort();
+            return FinishRegularIo(&guard, &acquired, kEIO);
+        }
+        (void)q_guard.Commit(want_end, q_old);
+        final_size = want_end;
+        did_mutate = true;
     }
     if (did_mutate)
         LinuxPageCacheNoteTruncate(noted, final_size); // grown: mapped readers see the zeroed tail

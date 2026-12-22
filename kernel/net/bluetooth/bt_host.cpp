@@ -588,6 +588,11 @@ void OnConnected(void*, const LeConnection& c)
     local.type = 0u; // public: LE Create Connection uses the public address
     for (u32 i = 0u; i < 6u; ++i)
         local.addr[i] = g_host.local_addr[i];
+    // SmpSession refuses to start pairing without a random source, whichever side asks for it. A bonded peer still
+    // reconnects: that needs only the stored key.
+    g_smp_host.random = core::RandomIsSeeded() ? SmpRandom : nullptr;
+    if (g_smp_host.random == nullptr)
+        KLOG_WARN(kSubsys, "no secure random source, pairing refused");
     l->smp.Init(c.handle, local, BtToSmpAddress(c.peer), SmpDefaultPolicy(), &g_smp_host, &g_smp_store);
     l->smp.Tick(NowMs()); // start the session's clock before its first PDU
     KLOG_INFO_V(kSubsys, "LE connected, handle", c.handle);
@@ -876,7 +881,7 @@ bool BtHostAttach(const BtHciTransport& transport)
     g_smp_host = {};
     g_smp_host.send_pdu = SmpSend;
     g_smp_host.start_encryption = SmpStartEncryption;
-    g_smp_host.random = SmpRandom;
+    g_smp_host.random = nullptr; // set on connect, once the pool is known to be seeded
     g_smp_host.numeric_comparison = SmpNumericComparison;
     g_smp_host.display_passkey = SmpDisplayPasskey;
     g_smp_host.request_passkey = nullptr; // no input UI: refuse "we type" passkey pairing

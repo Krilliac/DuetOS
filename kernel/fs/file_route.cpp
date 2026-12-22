@@ -1618,9 +1618,10 @@ static u64 WriteForProcessImpl(::duetos::core::Process* proc, u64 handle, const 
         }
         if (wrote < 0)
         {
-            // The hole-extend truncate may have grown the file before the append
-            // failed (disk full / I/O error): zero cached pages past the old EOF
-            // anyway. Harmless if the file did not grow (those pages are past EOF).
+            // Fat32WriteAtSlot takes the zero gap back when the append fails. The
+            // file is longer only if the disk refused that shrink as well: zero
+            // cached pages past the old EOF anyway. Harmless if it did not grow
+            // (those pages are past EOF).
             if (size_before != kSizeUnknown && h.cursor > size_before)
                 PageCacheNoteBackingTruncate(BackingIdentityFat32(h.fat32_volume_idx, h.fat32_entry), h.fat32_path,
                                              h.cursor);

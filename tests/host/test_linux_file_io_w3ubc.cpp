@@ -37,6 +37,7 @@
 #include "log/klog.h"
 #include "proc/process.h"
 #include "sched/sched.h"
+#include "subsystems/linux/linux_exit_work.h"
 #include "security/canary.h"
 #include "subsystems/linux/cgroup_linux.h"
 #include "subsystems/linux/devpts_linux.h"
@@ -349,6 +350,11 @@ void PageCacheNoteFileWrite(const PageCacheFileIdentity&, u64, const void*, u64)
 
 namespace duetos::sched
 {
+bool SchedCurrentTaskKillPending()
+{
+    return false;
+}
+void SchedYield() {}
 void MutexLock(Mutex* m)
 {
     if (m == &subsystems::linux::internal::g_linux_append_mutex)
@@ -511,10 +517,6 @@ i64 Fat32WriteInPlace(const Volume*, const DirEntry*, u64, const void*, u64)
 {
     return -1;
 }
-i64 Fat32CreateAtPath(const Volume*, const char*, const void*, u64)
-{
-    return -1;
-}
 i64 Fat32AppendAtPath(const Volume*, const char*, const void*, u64)
 {
     return -1;
@@ -626,7 +628,6 @@ bool LinuxTtySerialWriteAllowed(const core::Process*)
     return true;
 }
 void LinuxPageCacheNoteWrite(const core::Process::LinuxFd&, u64, const void*, u64) {}
-void LinuxFileLocksRekeyFat32(u32, const char*, u64, u64) {}
 i64 LinuxWriteVirtualFile(core::Process*, const core::Process::LinuxFd&, const void*, u64 len)
 {
     return static_cast<i64>(len);
@@ -799,6 +800,10 @@ namespace
 } // namespace
 #include "lfio_do_preadv2.inc"
 #include "lfio_do_pwritev2.inc"
+bool LinuxWaitInterrupted(core::Process*)
+{
+    return false;
+}
 #include "lfio_do_sendfile.inc"
 #include "lfio_do_sync_file_range.inc"
 } // namespace duetos::subsystems::linux::internal

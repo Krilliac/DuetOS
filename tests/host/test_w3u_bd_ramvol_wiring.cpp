@@ -33,6 +33,8 @@
 #include "subsystems/linux/devpts_linux.h"
 #include "fs/file_times.h"
 #include "subsystems/linux/linux_stat_times.h"
+#include "subsystems/linux/linux_fd_claim.h"
+#include "subsystems/linux/linux_file_id.h"
 #include "subsystems/linux/syscall_internal.h"
 
 #include <cstring>
@@ -86,6 +88,7 @@ bool g_ramvol_is_dir = false;
 u64 g_ramvol_size = 0;
 u32 g_ramvol_stored_mode = 0644u;
 bool g_ramvol_mode_present = true;
+bool g_ramvol_is_symlink = false;
 
 fs::RamVolCreateStatus g_excl_status = fs::RamVolCreateStatus::Created;
 u64 g_excl_node_id = 0x4242ull;
@@ -93,11 +96,14 @@ int g_excl_calls = 0;
 int g_non_excl_create_calls = 0;
 int g_ramvol_stat_calls = 0;
 int g_ramvol_node_id_of_calls = 0;
+int g_ramvol_node_refs = 0; // back to 0 after every open(): no reference leaks
 int g_ramvol_write_calls = 0;
 u64 g_ramvol_write_node_id = 0x4242ull;
 // DuetFS-only paths the extracted functions can reach (LinuxDuetFsOpenCreate,
 // DuetFsNodeModeOr). Every RamVol test keeps this 0.
 int g_unexpected_duetfs_calls = 0;
+int g_duet_create_calls = 0;
+bool g_no_descriptor = false;
 bool g_duet_dev_ro = false;
 u32 g_duet_trunc_status = fs::duetfs::kStatusOk;
 int g_duet_trunc_calls = 0;
@@ -114,6 +120,7 @@ void ResetFakes()
     g_ramvol_size = 0;
     g_ramvol_stored_mode = 0644u;
     g_ramvol_mode_present = true;
+    g_ramvol_is_symlink = false;
     g_excl_status = fs::RamVolCreateStatus::Created;
     g_excl_node_id = 0x4242ull;
     g_excl_calls = 0;
@@ -124,7 +131,17 @@ void ResetFakes()
     g_duet_dev_ro = false;
     g_duet_trunc_status = fs::duetfs::kStatusOk;
     g_duet_trunc_calls = 0;
+    g_duet_create_calls = 0;
+    g_no_descriptor = false;
     g_ramvol_write_node_id = 0x4242ull;
+}
+
+u64 ReadStatU64(const u8* stat_144, u32 off)
+{
+    u64 v = 0;
+    for (u32 i = 0; i < 8; ++i)
+        v |= static_cast<u64>(stat_144[off + i]) << (i * 8);
+    return v;
 }
 
 u32 ReadStatMode(const u8* stat_144)
@@ -165,6 +182,19 @@ void LinuxFdAcquiredRelease(LinuxFdAcquired*) {}
 i32 LinuxFdDuplicateLowest(Process*, u32, u32, bool)
 {
     return -1;
+}
+LinuxFdReserveStatus LinuxFdReserve(Process*, LinuxFdPrepared*, u8, u32, u32)
+{
+    return g_no_descriptor ? LinuxFdReserveStatus::NoSlot : LinuxFdReserveStatus::Ok;
+}
+bool LinuxFdReservedSetFile(LinuxFdPrepared*, const Process::LinuxFd&)
+{
+    return true;
+}
+void LinuxFdPreparedRelease(LinuxFdPrepared*) {}
+i32 LinuxFdBindLowest(Process*, u32, LinuxFdPrepared*, bool, LinuxFdAcquired*)
+{
+    return 7;
 }
 } // namespace duetos::core
 
@@ -207,6 +237,17 @@ bool RamVolMode(const char*, u32* mode_out)
     if (!g_ramvol_mode_present || mode_out == nullptr)
         return false;
     *mode_out = g_ramvol_stored_mode;
+    return true;
+}
+
+bool RamVolLstat(const char*, RamVolNodeInfo* out)
+{
+    ++g_ramvol_stat_calls;
+    if (!g_ramvol_exists)
+        return false;
+    *out = {g_excl_node_id, g_ramvol_size,
+            g_ramvol_mode_present ? g_ramvol_stored_mode : RamVolDefaultMode(g_ramvol_is_dir, false), g_ramvol_is_dir,
+            g_ramvol_is_symlink};
     return true;
 }
 
@@ -257,6 +298,18 @@ bool RamVolUnlink(const char*)
     return true;
 }
 
+// open() holds the node until the descriptor has its own reference.
+bool RamVolNodeAcquireById(u64)
+{
+    ++g_ramvol_node_refs;
+    return true;
+}
+
+void RamVolNodeRelease(u64)
+{
+    --g_ramvol_node_refs;
+}
+
 i64 RamVolWrite(const char*, u64, const void*, u64 len, u64* node_out)
 {
     ++g_ramvol_write_calls;
@@ -298,7 +351,7 @@ bool RamVolStatNode(u64 node_id, u64* size_out, bool* is_dir_out, bool* sealed_o
 
 bool RamVolIsSymlink(const char*)
 {
-    return false;
+    return g_ramvol_is_symlink;
 }
 
 i64 RamVolReadlink(const char*, char*, u64)
@@ -338,6 +391,8 @@ bool VfsMapPathForProcess(const core::Process*, const char* path, u64, VfsBacken
 VfsNode VfsResolveForProcess(const core::Process*, const char* path, u64)
 {
     VfsNode n{};
+    if (path != nullptr && std::strcmp(path, "/duet/absent") == 0)
+        return n;
     if (path != nullptr && (std::strncmp(path, "/duet/", 6) == 0 || std::strncmp(path, "/duetro/", 8) == 0))
     {
         n.backend = VfsBackend::DuetFs;
@@ -346,6 +401,12 @@ VfsNode VfsResolveForProcess(const core::Process*, const char* path, u64)
         n.duetfs_node_id = 7;
         n.duetfs_kind = duetfs::kKindFile;
         n.duetfs_size_bytes = 64;
+    }
+    if (path != nullptr && (std::strcmp(path, "/etc/version") == 0 || std::strcmp(path, "/etc/motd") == 0))
+    {
+        static const RamfsNode node{};
+        n.backend = VfsBackend::Ramfs;
+        n.ramfs = &node;
     }
     return n;
 }
@@ -397,6 +458,10 @@ const Volume* Fat32Volume(u32)
     return nullptr;
 }
 bool Fat32EntryAtSlot(const Volume*, u64, u64, DirEntry*)
+{
+    return false;
+}
+bool Fat32CurrentEntryAtSlot(const Volume*, u64, u64, DirEntry*)
 {
     return false;
 }
@@ -631,10 +696,10 @@ i64 OpenDirSnapshotFd(core::Process*, const char*, const char*, u64)
 }
 i64 BindSimpleRegularFd(core::Process*, const core::Process::LinuxFd&, u64)
 {
-    return 7;
+    return g_no_descriptor ? kEMFILE : 7;
 }
 
-#include "w3ubd_wire_dir_fd_perm.inc"
+#include "w3ubd_wire_dir_fd_stat.inc"
 
 } // namespace
 
@@ -686,10 +751,20 @@ i64 LinuxCgroupOpen(core::Process*, const char*, u64)
 
 // OpenCanonicalPath's DuetFS O_CREAT arm (covered by test_w3u_bd_fs_metadata);
 // a RamVol open must never reach it.
-i64 LinuxDuetFsOpenCreate(core::Process*, const fs::VfsBackendTarget&, u64, u64, fs::VfsNode*)
+i64 LinuxDuetFsOpenCreate(core::Process*, const fs::VfsBackendTarget& mapped, u64, u64, fs::VfsNode* vnode)
 {
-    ++g_unexpected_duetfs_calls;
-    return kEIO;
+    if (mapped.backend != fs::VfsBackend::DuetFs)
+    {
+        ++g_unexpected_duetfs_calls;
+        return kEIO;
+    }
+    ++g_duet_create_calls;
+    vnode->backend = fs::VfsBackend::DuetFs;
+    vnode->duetfs_block_handle = 1;
+    vnode->expected_block_generation = 1;
+    vnode->duetfs_node_id = 8;
+    vnode->duetfs_kind = fs::duetfs::kKindFile;
+    return 0;
 }
 
 #include "w3ubd_wire_fill_stat_raw.inc"
@@ -697,6 +772,7 @@ i64 LinuxDuetFsOpenCreate(core::Process*, const fs::VfsBackendTarget&, u64, u64,
 #include "w3ubd_wire_fill_stat_snap.inc"
 #include "w3ubd_wire_stat_canon_untimed.inc"
 #include "w3ubd_wire_stat_canon.inc"
+#include "w3ubd_wire_status_flags.inc"
 #include "w3ubd_wire_open_canon.inc"
 
 } // namespace duetos::subsystems::linux::internal
@@ -870,6 +946,71 @@ void TestLinuxStatReportsStoredRamVolMode()
     EXPECT_EQ(ReadStatMode(st), 0x8000u | 0644u);
 }
 
+// d-linux-files: (st_dev, st_ino) names one file, whichever way it is asked.
+// Every /tmp file, directory and built-in file reported one constant, so
+// `cp a b`, `find`, `tar` and `rm -r` took different files for the same one.
+void TestStatInodesNameOneFile()
+{
+    using duetos::subsystems::linux::internal::LinuxFillStatFromSnapshot;
+    using duetos::subsystems::linux::internal::LinuxStatCanonicalPath;
+    core::Process proc{};
+    u8 st[144] = {};
+    u8 st2[144] = {};
+    ResetFakes();
+    g_ramvol_exists = true;
+    g_ramvol_is_dir = false;
+
+    g_excl_node_id = 0x51;
+    EXPECT_EQ(LinuxStatCanonicalPath(&proc, "/tmp/a", true, st), 0);
+    EXPECT_EQ(ReadStatU64(st, 8), 0x51ull);
+    core::Process::LinuxFd snap{};
+    snap.state = 2;
+    snap.vfs_backing = core::Process::kLinuxFdBackingRamVol;
+    snap.vfs_object = 0x51;
+    std::strcpy(snap.path, "/tmp/a");
+    EXPECT_TRUE(LinuxFillStatFromSnapshot(&proc, snap, st2));
+    EXPECT_EQ(ReadStatU64(st2, 8), ReadStatU64(st, 8));
+    EXPECT_EQ(ReadStatU64(st2, 0), ReadStatU64(st, 0));
+
+    // Directories and symlinks have their own node ids too; a directory
+    // descriptor is the directory it was opened on.
+    g_excl_node_id = 0x52;
+    g_ramvol_is_dir = true;
+    EXPECT_EQ(LinuxStatCanonicalPath(&proc, "/tmp/d", true, st), 0);
+    EXPECT_EQ(ReadStatU64(st, 8), 0x52ull);
+    snap = {};
+    snap.state = 11;
+    snap.first_cluster = 3;
+    std::strcpy(snap.path, "/tmp/d");
+    EXPECT_TRUE(LinuxFillStatFromSnapshot(&proc, snap, st2));
+    EXPECT_EQ(ReadStatU64(st2, 8), 0x52ull);
+    EXPECT_EQ(ReadStatU64(st2, 0), ReadStatU64(st, 0));
+    EXPECT_EQ(ReadStatMode(st2), ReadStatMode(st));
+    // Gone since: still a directory, by its snapshot.
+    g_ramvol_exists = false;
+    EXPECT_TRUE(LinuxFillStatFromSnapshot(&proc, snap, st2));
+    EXPECT_EQ(ReadStatMode(st2), 0x4000u | 0755u);
+    g_ramvol_exists = true;
+    g_ramvol_is_dir = false;
+    g_ramvol_is_symlink = true;
+    g_excl_node_id = 0x53;
+    EXPECT_EQ(LinuxStatCanonicalPath(&proc, "/tmp/l", false, st), 0);
+    EXPECT_EQ(ReadStatU64(st, 8), 0x53ull);
+    EXPECT_EQ(ReadStatMode(st), 0xA000u | 0777u);
+
+    // Built-in files: by path, the same from stat and fstat.
+    EXPECT_EQ(LinuxStatCanonicalPath(&proc, "/etc/version", true, st), 0);
+    EXPECT_EQ(LinuxStatCanonicalPath(&proc, "/etc/motd", true, st2), 0);
+    EXPECT_TRUE(ReadStatU64(st, 8) != ReadStatU64(st2, 8));
+    snap = {};
+    snap.state = 2;
+    snap.vfs_backing = core::Process::kLinuxFdBackingRamfs;
+    std::strcpy(snap.path, "/etc/version");
+    EXPECT_TRUE(LinuxFillStatFromSnapshot(&proc, snap, st2));
+    EXPECT_EQ(ReadStatU64(st2, 8), ReadStatU64(st, 8));
+    ResetFakes();
+}
+
 void TestLinuxOpenExclUsesRamVolCreateExclusive()
 {
     core::Process proc{};
@@ -988,14 +1129,36 @@ void TestLinuxOpenDuetFsTruncateReadOnlyErrnos()
     EXPECT_EQ(g_duet_trunc_calls, 1);
 }
 
+// Out of descriptors, open(2) neither creates nor empties a DuetFS file.
+void TestNoDescriptorLeavesDuetFs()
+{
+    using duetos::subsystems::linux::internal::OpenCanonicalPath;
+    core::Process proc{};
+    constexpr u64 kLock = 0x40u | 0x80u | 0x1u; // O_CREAT | O_EXCL | O_WRONLY
+    ResetFakes();
+    g_no_descriptor = true;
+    EXPECT_EQ(OpenCanonicalPath(&proc, "/duet/absent", kLock, true, 0644),
+              duetos::subsystems::linux::internal::kEMFILE);
+    EXPECT_EQ(g_duet_create_calls, 0);
+    EXPECT_EQ(OpenCanonicalPath(&proc, "/duet/f", 0x200u | 0x1u, true, 0),
+              duetos::subsystems::linux::internal::kEMFILE);
+    EXPECT_EQ(g_duet_trunc_calls, 0);
+    g_no_descriptor = false;
+    EXPECT_EQ(OpenCanonicalPath(&proc, "/duet/absent", kLock, true, 0644), 7);
+    EXPECT_EQ(g_duet_create_calls, 1);
+}
+
 } // namespace
 
 int main()
 {
+    TestNoDescriptorLeavesDuetFs();
     TestLinuxStatReportsStoredRamVolMode();
+    TestStatInodesNameOneFile();
     TestLinuxOpenExclUsesRamVolCreateExclusive();
     TestWin32CreateUsesRamVolCreateExclusive();
     TestLinuxOpenDuetFsTruncateReadOnlyErrnos();
     EXPECT_EQ(g_unexpected_duetfs_calls, 0);
+    EXPECT_EQ(g_ramvol_node_refs, 0);
     return duetos_host_test::finish_main("w3u_bd_ramvol_wiring");
 }

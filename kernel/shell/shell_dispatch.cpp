@@ -3383,6 +3383,11 @@ void Dispatch(char* line)
         CmdBeep(argc, argv);
         return;
     }
+    if (StrEq(cmd, "narrator"))
+    {
+        CmdNarrator(argc, argv);
+        return;
+    }
     if (StrEq(cmd, "mkdir"))
     {
         CmdMkdir(argc, argv);

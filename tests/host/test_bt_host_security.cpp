@@ -130,6 +130,12 @@ void RandomFillBytes(void* buf, u64 len)
         p[i] = static_cast<u8>(x & 0xFFu);
     }
 }
+// false: the boot-clock-only pool that key consumers must refuse.
+static bool g_pool_seeded = true;
+bool RandomIsSeeded()
+{
+    return g_pool_seeded;
+}
 } // namespace duetos::core
 
 namespace duetos::drivers::input
@@ -1845,6 +1851,51 @@ void TestPairingPromptIsComplete()
     BtHostDetach(t.Make());
 }
 
+// No credited entropy: the ECDH key, the nonces and the passkey would come from
+// clock readings, so the link is refused before the first pairing PDU.
+void TestUnseededPoolRefusesPairing()
+{
+    FakeTransport t;
+    t.name = "btusb";
+    const u8 bd[6] = {0x01u, 0x02u, 0x03u, 0x04u, 0x05u, 0x06u};
+    const u16 handle = 0x0046u;
+    EXPECT_TRUE(BtHostAttach(t.Make()));
+    t.AckQueuedCommands(bd);
+    usize cursor = 0u;
+    {
+        std::lock_guard<std::mutex> lk(t.mu);
+        cursor = t.acls.size();
+    }
+    duetos::core::g_pool_seeded = false;
+    // LE Connection Complete: central, public peer address.
+    std::vector<u8> conn = {kEvtLeMetaEvent,
+                            19u,
+                            kLeSubEvtConnectionComplete,
+                            0x00u,
+                            static_cast<u8>(handle & 0xFFu),
+                            static_cast<u8>(handle >> 8u),
+                            0x00u,
+                            0x00u,
+                            0xAAu,
+                            0xBBu,
+                            0xCCu,
+                            0xDDu,
+                            0xEEu,
+                            0x46u,
+                            0x18u,
+                            0x00u,
+                            0x00u,
+                            0x00u,
+                            0x64u,
+                            0x00u,
+                            0x00u};
+    t.EmitEvent(conn);
+    EXPECT_TRUE(ExtractSmpPdus(t, &cursor).empty());
+    EXPECT_TRUE(t.SawDisconnect(handle, kHciReasonAuthFailure));
+    duetos::core::g_pool_seeded = true;
+    BtHostDetach(t.Make());
+}
+
 } // namespace
 
 int main()
@@ -1872,5 +1923,6 @@ int main()
     TestGamepadLeavesWhenWeDisconnect();
     TestPairingPromptIsComplete();
     TestConcurrentAttachDetachAndEventsTsan();
+    TestUnseededPoolRefusesPairing();
     return ::duetos_host_test::finish_main("bt_host_security");
 }

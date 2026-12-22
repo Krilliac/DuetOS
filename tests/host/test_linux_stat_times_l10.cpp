@@ -33,6 +33,7 @@
 #include "proc/process.h"
 #include "security/canary.h"
 #include "subsystems/linux/linux_stat_times.h"
+#include "subsystems/linux/linux_file_id.h"
 #include "subsystems/linux/syscall_internal.h"
 #include "util/nospec.h"
 
@@ -304,11 +305,6 @@ static i64 StatCanonicalPathUntimed(core::Process*, const char*, bool, u8* out)
 #include "l10_put_stat_u64.inc"
 #include "l10_put_stat_u32.inc"
 #include "l10_fill_stat_raw.inc"
-u64 Fat32StDevForVolume(u32 vol_idx)
-{
-    return (vol_idx <= 1u) ? (static_cast<u64>(vol_idx) + 1ULL) : (16ULL + static_cast<u64>(vol_idx));
-}
-
 #include "l10_fill_stat_from_entry.inc"
 #include "l10_fill_stat_snapshot.inc"
 #include "l10_stat_canonical.inc"

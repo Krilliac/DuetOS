@@ -10,12 +10,17 @@
  *   - F_SETLK conflict -> -EAGAIN, F_RDLCK/F_WRLCK access-mode EBADF
  *   - blocking flock / F_SETLKW returns -EINTR on handled signal
  *   - close() drops POSIX locks on that file only
+ *   - locks on a directory descriptor (real OpenDirSnapshotFd) survive a
+ *     rename of the directory: LOCK_UN and close() still find them
  *   - F_OFD_* explicitly returns -EINVAL without WARN log
  */
 
 #include "host_test_helper.h"
 
+#include "fs/dir_snapshot.h"
 #include "fs/locks.h"
+#include "fs/vfs.h"
+#include "ipc/kfile.h"
 #include "log/klog.h"
 #include "mm/address_space.h"
 #include "proc/process.h"
@@ -26,6 +31,8 @@
 #include "util/nospec.h"
 
 #include <cstring>
+#include <map>
+#include <string>
 #include <thread>
 
 using duetos::i16;
@@ -79,6 +86,18 @@ u64 g_fd_dev[16]{};
 u64 g_warn_logs = 0;
 u64 g_fake_ticks = 1;
 bool g_interrupt_wait = false;
+
+// The directories that exist, by path.
+struct DirNumber
+{
+    u64 dev;
+    u64 ino;
+    u32 volume;
+};
+std::map<std::string, DirNumber> g_dirs;
+duetos::ipc::KFile g_kfile{};
+u32 g_dir_slots = 0;
+u32 g_bind_fd = 12;
 
 void PutU64(u8* dst, u64 off, u64 v)
 {
@@ -265,6 +284,23 @@ bool LinuxFdSetCloexecAcquired(Process*, u32, const LinuxFdAcquired*, bool)
     return true;
 }
 
+bool LinuxFdPrepare(LinuxFdPrepared* prepared, const Process::LinuxFd& payload, ipc::KObject*, u32)
+{
+    prepared->snapshot = payload;
+    return true;
+}
+void LinuxFdPreparedRelease(LinuxFdPrepared*) {}
+// Binds at g_bind_fd, with a description of its own.
+i32 LinuxFdBindLowest(Process*, u32, LinuxFdPrepared* prepared, bool, LinuxFdAcquired*)
+{
+    const u32 fd = g_bind_fd++;
+    g_fds[fd] = prepared->snapshot;
+    g_fds[fd].ofd = static_cast<duetos::u16>(fd);
+    g_ofd_status[fd] = 0; // O_RDONLY, as every directory descriptor
+    g_ofd_lock_key[fd] = 0x1000 + fd;
+    return static_cast<i32>(fd);
+}
+
 void LogWithValue(LogLevel lvl, const char*, const char*, u64, const char*, u32)
 {
     if (lvl == LogLevel::Warn)
@@ -308,13 +344,75 @@ core::Process* SchedFindProcessByPidRetained(u64 pid)
 }
 } // namespace duetos::sched
 
+namespace duetos::fs
+{
+i32 DirSnapshotOpenFull(core::Process*, const char*)
+{
+    return static_cast<i32>(g_dir_slots++);
+}
+void DirSnapshotClose(core::Process*, u32) {}
+bool VfsMapPathForProcess(const core::Process*, const char* path, u64, VfsBackendTarget* out)
+{
+    const auto it = g_dirs.find(path);
+    if (it == g_dirs.end())
+        return false;
+    out->handle = it->second.volume;
+    return true;
+}
+} // namespace duetos::fs
+
+namespace duetos::ipc
+{
+::duetos::core::Result<KFile*> KFileCreateWithOwner(KFileKind, u32, KFileProcessRelease, core::Process*, void*, u32)
+{
+    return &g_kfile;
+}
+void KObjectRelease(KObject*) {}
+} // namespace duetos::ipc
+
 namespace duetos::subsystems::linux::internal
 {
 
-bool LinuxFillStatFromSnapshot(core::Process*, const core::Process::LinuxFd& snap, u8* out_stat_144)
+namespace
+{
+constexpr u64 kO_CLOEXEC = 0x80000;
+void DirfdReleaseOwnerAware(core::Process*, u32) {}
+u32 LinuxOpenStatusFlags(u64 flags)
+{
+    return static_cast<u32>(flags);
+}
+void CopyCStringBounded(char* dst, u64 cap, const char* src)
+{
+    std::strncpy(dst, src, static_cast<size_t>(cap) - 1);
+    dst[cap - 1] = '\0';
+}
+// By path, as the kernel's: a renamed directory is not found any more.
+bool LinuxDirFdStat(core::Process*, const char* dir_path, u8* out_stat_144)
+{
+    const auto it = g_dirs.find(dir_path);
+    if (it == g_dirs.end())
+        return false;
+    std::memset(out_stat_144, 0, 144);
+    PutU64(out_stat_144, 0, it->second.dev);
+    PutU64(out_stat_144, 8, it->second.ino);
+    return true;
+}
+#include "lfl_open_dir_fd.inc"
+} // namespace
+
+bool LinuxFillStatFromSnapshot(core::Process* p, const core::Process::LinuxFd& snap, u8* out_stat_144)
 {
     if (snap.ofd >= 16)
         return false;
+    if (snap.state == 11)
+    {
+        if (!LinuxDirFdStat(p, snap.path, out_stat_144))
+        {
+            std::memset(out_stat_144, 0, 144);
+            PutU64(out_stat_144, 8, 0xB000ull + snap.first_cluster);
+        }
+        return true;
+    }
     std::memset(out_stat_144, 0, 144);
     PutU64(out_stat_144, 0, g_fd_dev[snap.ofd]);
     PutU64(out_stat_144, 8, g_fd_ino[snap.ofd]);
@@ -353,6 +451,108 @@ constexpr u32 kFSetFlMutableMask = 0x400 | 0x800 | 0x2000 | 0x4000 | 0x40000;
 #include "lfl_do_flock.inc"
 
 } // namespace duetos::subsystems::linux::internal
+
+namespace
+{
+using namespace duetos::subsystems::linux::internal;
+
+u64 OpenDir(const char* path)
+{
+    const i64 fd = OpenDirSnapshotFd(&g_proc, path, path, 0);
+    EXPECT_TRUE(fd >= 12 && fd < 16);
+    return static_cast<u64>(fd);
+}
+
+void RenameDir(const char* from, const char* to)
+{
+    g_dirs[to] = g_dirs[from];
+    g_dirs.erase(from);
+}
+
+void CloseFd(u64 fd)
+{
+    duetos::core::LinuxFdAcquired closing{};
+    EXPECT_TRUE(duetos::core::LinuxFdAcquire(&g_proc, static_cast<u32>(fd), 0, &closing));
+    LinuxFileLocksOnClose(&g_proc, closing);
+    duetos::fs::locks::ReleaseFlockOwner(g_ofd_lock_key[closing.snapshot.ofd]);
+    duetos::core::LinuxFdAcquiredRelease(&closing);
+    g_fds[fd] = {};
+}
+
+// A lock belongs to the directory, not to the name it was opened by.
+void TestDirectoryLocksOutliveARename()
+{
+    g_dirs = {{"/tmp/d", {3, 0x51, 0}}, {"/tmp/other", {3, 0x52, 0}}};
+    g_bind_fd = 12;
+    g_proc.pid = 10;
+    const u64 first = OpenDir("/tmp/d");
+    const u64 early = OpenDir("/tmp/d");
+    const u64 other = OpenDir("/tmp/other");
+    EXPECT_EQ(DoFlock(first, kLockEx | kLockNb), 0);
+    EXPECT_EQ(DoFlock(early, kLockEx | kLockNb), kEAGAIN);
+    EXPECT_EQ(DoFlock(other, kLockEx | kLockNb), 0);
+
+    RenameDir("/tmp/d", "/tmp/e");
+    // Still held, whichever name the other descriptor came by.
+    const u64 late = OpenDir("/tmp/e");
+    EXPECT_EQ(DoFlock(early, kLockEx | kLockNb), kEAGAIN);
+    EXPECT_EQ(DoFlock(late, kLockEx | kLockNb), kEAGAIN);
+    // Converted and released through the first descriptor.
+    EXPECT_EQ(DoFlock(first, kLockSh | kLockNb), 0);
+    EXPECT_EQ(DoFlock(late, kLockSh | kLockNb), 0);
+    EXPECT_EQ(DoFlock(late, kLockUn), 0);
+    EXPECT_EQ(DoFlock(first, kLockUn), 0);
+    EXPECT_EQ(DoFlock(late, kLockEx | kLockNb), 0);
+    CloseFd(late);
+    CloseFd(early);
+    CloseFd(other);
+    CloseFd(first);
+
+    // A record lock goes with close(), also after a rename.
+    g_bind_fd = 12;
+    const u64 holder = OpenDir("/tmp/e");
+    UserFlock fl{kFRdlck, 0, 0, 0, 8, 0, 0};
+    EXPECT_EQ(DoFcntl(holder, kFSetlk, reinterpret_cast<u64>(&fl)), 0);
+    RenameDir("/tmp/e", "/tmp/f");
+    EXPECT_TRUE(duetos::fs::locks::PosixOwnerHoldsAnyGlobal(10));
+    CloseFd(holder);
+    EXPECT_FALSE(duetos::fs::locks::PosixOwnerHoldsAnyGlobal(10));
+}
+
+// What the directory's number does not say on its own.
+void TestDirectoryLocksOfDifferentDirectories()
+{
+    // Two volumes of one kind: st_dev and the node number are the same.
+    g_dirs = {{"/a", {5, 1, 7}}, {"/b", {5, 1, 8}}};
+    g_bind_fd = 12;
+    g_proc.pid = 10;
+    const u64 a = OpenDir("/a");
+    const u64 b = OpenDir("/b");
+    EXPECT_EQ(DoFlock(a, kLockEx | kLockNb), 0);
+    EXPECT_EQ(DoFlock(b, kLockEx | kLockNb), 0);
+    CloseFd(a);
+    CloseFd(b);
+
+    // No number at open (a process that may not stat): each open its own, also
+    // when two processes' snapshots sit in the same slot.
+    g_dirs.clear();
+    g_bind_fd = 12;
+    g_dir_slots = 0;
+    const u64 c = OpenDir("/c");
+    g_dir_slots = 0;
+    const u64 d = OpenDir("/d");
+    EXPECT_EQ(DoFlock(c, kLockEx | kLockNb), 0);
+    EXPECT_EQ(DoFlock(d, kLockEx | kLockNb), 0);
+    // It keeps that key when the path can be asked later.
+    g_dirs = {{"/c", {3, 0x61, 0}}};
+    EXPECT_EQ(DoFlock(c, kLockUn), 0);
+    const u64 again = OpenDir("/c");
+    EXPECT_EQ(DoFlock(again, kLockEx | kLockNb), 0);
+    CloseFd(c);
+    CloseFd(d);
+    CloseFd(again);
+}
+} // namespace
 
 int main()
 {
@@ -476,7 +676,8 @@ int main()
     g_proc.pid = 11;
     EXPECT_EQ(DoFcntl(4, kFSetlk, reinterpret_cast<u64>(&zl2)), 0);
 
-    // 9. FAT32 PendingCreate lock rekeys cleanly when slot identity commits.
+    // 9. A lock on an empty FAT32 file stays on it when its first write gives
+    // it a cluster: the key is the slot identity.
     constexpr u64 kFat32Vol0Dev = 1ull;
     constexpr u64 kSlotPos = 0x55ull;
     constexpr u64 kSlotGen = 0x77ull;
@@ -485,7 +686,8 @@ int main()
     g_fds[10].ofd = 7;
     g_fds[10].vfs_backing = duetos::core::Process::kLinuxFdBackingFat32;
     g_fds[10].vfs_volume = 0;
-    g_fds[10].flags = duetos::core::Process::kLinuxFdFlagPendingCreate;
+    g_fds[10].vfs_object = kSlotPos;
+    g_fds[10].vfs_generation = kSlotGen;
     std::strcpy(g_fds[10].path, "PEND.LCK");
     g_ofd_status[7] = 2;
     g_ofd_lock_key[7] = 0x707;
@@ -495,9 +697,6 @@ int main()
 
     g_fds[11] = g_fds[10];
     g_fds[11].ofd = 8;
-    g_fds[11].flags = 0;
-    g_fds[11].vfs_object = kSlotPos;
-    g_fds[11].vfs_generation = kSlotGen;
     g_ofd_status[8] = 2;
     g_ofd_lock_key[8] = 0x808;
     g_fd_dev[8] = kFat32Vol0Dev;
@@ -509,20 +708,16 @@ int main()
     fl = UserFlock{kFWrlck, 0, 0, 0, 8, 0, 0};
     EXPECT_EQ(DoFcntl(10, kFSetlk, reinterpret_cast<u64>(&fl)), 0);
 
-    // Commit PendingCreate: rekey, then update fd 10 to the materialized slot.
-    LinuxFileLocksRekeyFat32(0u, "PEND.LCK", kSlotPos, kSlotGen);
-    g_fds[10].flags = 0;
-    g_fds[10].vfs_object = kSlotPos;
-    g_fds[10].vfs_generation = kSlotGen;
+    // The first write.
     g_fd_ino[7] = 2;
     g_fd_size[7] = 1;
 
-    // Opener on committed slot must hit both migrated locks.
+    // Another opener of the file hits both locks.
     EXPECT_EQ(DoFlock(11, kLockEx | kLockNb), kEAGAIN);
     g_proc.pid = 11;
     EXPECT_EQ(DoFcntl(11, kFSetlk, reinterpret_cast<u64>(&fl)), kEAGAIN);
 
-    // Unlocking through the original fd releases the migrated rows.
+    // Unlocking through the original fd releases both.
     g_proc.pid = 10;
     EXPECT_EQ(DoFlock(10, kLockUn), 0);
     UserFlock ul{kFUnlck, 0, 0, 0, 8, 0, 0};
@@ -531,20 +726,11 @@ int main()
     g_proc.pid = 11;
     EXPECT_EQ(DoFcntl(11, kFSetlk, reinterpret_cast<u64>(&fl)), 0);
 
-    // Old path-hash key has no stranded lock row.
-    g_fds[12] = g_fds[10];
-    g_fds[12].ofd = 9;
-    g_fds[12].flags = duetos::core::Process::kLinuxFdFlagPendingCreate;
-    g_fds[12].vfs_object = 0;
-    g_fds[12].vfs_generation = 0;
-    g_ofd_status[9] = 2;
-    g_ofd_lock_key[9] = 0x909;
-    g_fd_dev[9] = kFat32Vol0Dev;
-    g_fd_ino[9] = 0;
-    g_fd_size[9] = 0;
-    g_proc.pid = 10;
-    EXPECT_EQ(DoFlock(12, kLockEx | kLockNb), 0);
-    EXPECT_EQ(DoFcntl(12, kFSetlk, reinterpret_cast<u64>(&fl)), 0);
+    // Drop what the cases above still hold.
+    for (const u64 pid : {10ull, 11ull, 20ull, 21ull, 30ull, 31ull})
+        duetos::fs::locks::ReleasePosixOwner(pid);
+    TestDirectoryLocksOutliveARename();
+    TestDirectoryLocksOfDifferentDirectories();
 
     return duetos_host_test::finish_main("linux_file_locks_handlers");
 }

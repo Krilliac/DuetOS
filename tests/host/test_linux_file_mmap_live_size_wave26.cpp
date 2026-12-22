@@ -240,10 +240,6 @@ i64 RamVolReadNode(const char*, u64 node_id, u64 offset, void* buf, u64 len)
     std::memcpy(buf, g_ramvol.data.data() + offset, len);
     return static_cast<i64>(len);
 }
-u64 RamVolNodeAcquire(const char*)
-{
-    return g_ramvol.live ? g_ramvol.node : 0;
-}
 void RamVolNodeRelease(u64 node_id)
 {
     ++g_destroy.ram_releases;

@@ -92,8 +92,17 @@ The two **don't-do-it** rules:
   any new code should reach for it.
 - Do not write a new PRNG. Random comes from
   [`kernel/util/random.h`](../../kernel/util/random.h), seeded by
-  virtio-rng (when present), RDRAND, and entropy mixed in from the
-  HPET reads + driver IRQ timing.
+  RDSEED / RDRAND, a TPM, virtio-rng or timing jitter, whichever the
+  machine has. A key or a nonce uses `RandomFillKeyBytes`, which refuses
+  while none of them has delivered (see [Util](Util.md)).
+
+## Published Vectors in the Host Tests
+
+`tests/host/wycheproof_vectors.h` is a committed subset of Project
+Wycheproof (ECDSA P-256 and P-384 as certificate signatures, X25519,
+AES-128-GCM, AES key wrap), with the upstream commit and each tcId.
+`tools/test/gen-wycheproof-header.py` makes it; nothing is downloaded at
+build time.
 
 ## Known-Answer Tests at Boot
 

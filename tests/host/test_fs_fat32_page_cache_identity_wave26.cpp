@@ -304,6 +304,11 @@ FatLink ReadFatLink(const Volume& v, u32 cluster, u32* out_next)
 // The kernel's FAT32 volume registry (fat32.cpp) is not linked here; the OFD
 // release funnel resolves its volume index through this one.
 const duetos::fs::fat32::Volume* g_registered_volume = nullptr;
+namespace duetos::fs
+{
+void RamVolNodeRelease(u64) {} // FAT32 files only: ram_node_ref stays 0
+} // namespace duetos::fs
+
 namespace duetos::fs::fat32
 {
 const Volume* Fat32Volume(u32 index)
@@ -1045,7 +1050,7 @@ u16 TestOpenDescription(const fat32::DirEntry& e, u8 backing)
     fd.vfs_object = e.slot_pos;
     fd.vfs_generation = e.slot_gen;
     duetos::sync::SpinLockGuard guard(g_test_ofd_lock);
-    return ofdpool::OfdAllocLocked(g_test_ofds, kTestOfdCap, 0, 0, fd.flags, fd.first_cluster, fd.size, fd.vfs_object,
+    return ofdpool::OfdAllocLocked(g_test_ofds, kTestOfdCap, 0, 0, fd.first_cluster, fd.size, fd.vfs_object,
                                    fd.vfs_generation, ofdpool::Fat32VolumeTag(fd));
 }
 

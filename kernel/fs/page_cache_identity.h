@@ -25,9 +25,9 @@
  *              (fat32::DirEntry::slot_pos); NTFS: the full 64-bit MFT
  *              reference (record number | sequence number << 48); ext4:
  *              inode number; DuetFS: node id; RamVol: node id
- *              (fs::RamVolNodeIdOf, as RamVolWrite / RamVolTruncate /
- *              RamVolNodeAcquire report it); 0 = none (path-addressed; for
- *              RamVol: unknown, so a note is dropped)
+ *              (fs::RamVolNodeIdOf, as RamVolWrite / RamVolTruncate report
+ *              it); 0 = none (path-addressed; for RamVol: unknown, so a note
+ *              is dropped)
  *   generation FAT32: in-memory slot generation (DirEntry::slot_gen); NTFS:
  *              MFT sequence number; ext4: i_generation; DuetFS: in-memory
  *              node generation (fs/duetfs.h DuetFsNodeGeneration)

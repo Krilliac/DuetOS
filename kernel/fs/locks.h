@@ -239,35 +239,6 @@ constexpr bool PosixOwnerHoldsAny(const FileLockTable& t, u64 owner)
     return false;
 }
 
-// Rekey all rows (Flock and Posix) from `old_key` to `new_key`, e.g. when a
-// deferred FAT32 PendingCreate materializes its on-disk slot identity on first
-// write. Rows that would conflict with an already-present lock on `new_key`
-// are left unchanged so mutual exclusion is never violated.
-constexpr void LockRekey(FileLockTable& t, const FileLockKey& old_key, const FileLockKey& new_key)
-{
-    if (old_key.dev == new_key.dev && old_key.ino == new_key.ino)
-        return;
-    for (auto& r : t.rows)
-    {
-        if (r.flavor == LockFlavor::Free || r.key.dev != old_key.dev || r.key.ino != old_key.ino)
-            continue;
-        bool conflicts = false;
-        for (const auto& other : t.rows)
-        {
-            if (!LockRowIs(other, r.flavor, new_key) || other.owner == r.owner)
-                continue;
-            const bool overlap = r.flavor == LockFlavor::Flock || (r.start <= other.end && other.start <= r.end);
-            if (overlap && LockTypesConflict(r.type, other.type))
-            {
-                conflicts = true;
-                break;
-            }
-        }
-        if (!conflicts)
-            r.key = new_key;
-    }
-}
-
 // ---- kernel entry points (kernel/fs/locks.cpp; not header-only) ----
 
 /// Global flock(2) operation under the leaf lock. Any context.
@@ -284,9 +255,6 @@ u32 PosixCollectOwnersGlobal(u64* out_owners, u32 cap);
 
 /// Cheap probe for close(): returns true iff `owner` holds any POSIX lock.
 bool PosixOwnerHoldsAnyGlobal(u64 owner);
-
-/// Rekey all locks from `old_key` to `new_key` under the leaf lock.
-void RekeyGlobal(const FileLockKey& old_key, const FileLockKey& new_key);
 
 /// Drop every POSIX lock owned by `owner`.
 void ReleasePosixOwner(u64 owner);

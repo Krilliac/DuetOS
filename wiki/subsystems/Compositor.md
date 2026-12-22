@@ -1520,7 +1520,9 @@ the caller owns. In-kernel native apps are trusted code and call the compositor 
   are wired into UI error/click events and Wave 22's screen-reader
   narration drainer (`kernel/i18n/live_ui_hooks.{h,cpp}`,
   `[ime-a11y-hooks-selftest] PASS`, gated off during pre-HPET boot
-  self-tests); full spoken TTS and HDA PCM system chimes remain pending.
+  self-tests). The narrator speaks through the audio backend
+  ([Narrator Speech](Narrator-Speech.md)); HDA PCM system chimes remain
+  pending.
   A cue never waits for its tone, because toasts raise cues under the
   compositor lock: the call gates the PC speaker on and returns, and a
   1-tick cyclic timer (`SoundCueInit`) steps the notes and gates it off.
@@ -1539,8 +1541,12 @@ the caller owns. In-kernel native apps are trusted code and call the compositor 
     Display, R), each narration drain publishes a caption that
     `DesktopCompose` paints for 5 s (`UiRenderNarrationCaption`) above the
     OSK when it is up, else above the taskbar. Off by default; cleared on
-    lock / logout. Narration text never reaches klog or COM1: the drain
-    logs the utterance's byte count only (Debug level). Apps report through
+    lock / logout. The same drain is read aloud
+    ([Narrator Speech](Narrator-Speech.md)). Narration text never reaches klog or COM1: the drain
+    logs the utterance's byte count only (Debug level). `DesktopCompose`
+    reports the active window once per frame (`UiNoteActiveWindow`), and a
+    change is announced unless the application has already put the focus on
+    something inside that window. Apps report through
     `UiNotifyWidgetFocused` / `UiNotifyWidgetValueChanged`: Settings (the
     toggle), Calculator (the display after every key), Files (the selected
     row, "<name>, i of n", `apps/files_a11y.h`) and Notes (focus entering
@@ -1554,6 +1560,7 @@ the caller owns. In-kernel native apps are trusted code and call the compositor 
     masked. The GUI login gate is not in the a11y tree.
   - *Persistence* (`SESSION.CFG`, `core/session_restore.cpp`):
     `i18n.locale=<tag>`, `a11y.screen_reader=0|1` (narrator output),
+    `a11y.speech_rate=50..300`, `a11y.speech_volume=0..100`,
     `a11y.osk=0|1` (restore shows only), `a11y.magnifier=0|1`.
   - *Text*: strings are UTF-8. The 8x8 path walks code points with
     `Font8x8NextCell` (one cell each), the TTF path looks glyphs up by

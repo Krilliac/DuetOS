@@ -493,8 +493,11 @@ void TestListenerReaderSeesClientGo()
     u32 client = 0;
     EXPECT_TRUE(PipeConnect(slot, &client) == PipeConnectResult::Connected);
     EXPECT_EQ(PipeWriteKernel(client, reinterpret_cast<const u8*>("old"), 3), 3);
+    EXPECT_EQ(PipeBytesReady(slot), 3u);
+    EXPECT_EQ(PipeBytesReady(client), 3u); // a session token is a valid index too
     PipeReleaseWrite(client);
     PipeDisconnect(slot);
+    EXPECT_EQ(PipeBytesReady(client), 0u); // that session has ended
     PipeEndState state{};
     EXPECT_TRUE(PipePeek(slot, false, nullptr, 0, &state));
     EXPECT_EQ(state.available, 0u);

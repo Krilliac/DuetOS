@@ -115,7 +115,28 @@ unless the call is genuinely about integrity-without-authentication.
 
 | File | Purpose |
 |------|---------|
-| [`random.h`](../../kernel/util/random.h) + `.cpp` | Kernel RNG: RDSEED / RDRAND when the CPU has them, else a forward-secure SHA-256 CTR-DRBG. Spinlock-guarded; `RandomU64` / `RandomFillBytes`. `RandomMix` takes hardware-RNG bytes (TPM2 GetRandom, virtio-rng) and credits them; `RandomIsSeeded()` is the readiness gate for key and nonce consumers. |
+| [`random.h`](../../kernel/util/random.h) + `.cpp` | Kernel RNG: a forward-secure SHA-256 CTR-DRBG that hashes up to four RDSEED / RDRAND words into every request. A raw CPU word never reaches a caller. Spinlock-guarded; `RandomU64` / `RandomFillBytes`. `RandomMix` takes hardware-RNG bytes (TPM2 GetRandom, virtio-rng) and credits them; `RandomIsSeeded()` is the readiness gate for key and nonce consumers. |
+
+**Bounded lock time.** One request takes the RNG spinlock (interrupts off)
+for one DRBG block, whatever its length: at most four CPU words and two
+hashes. Up to 32 bytes are copied from that block; longer requests use it as a
+one-time ChaCha20 key after the lock is released. `bench rand` prints the cost
+of a 4096-byte request and of a 32-byte one, which is about the longest hold.
+
+**Requests of a program.** `RandomFillUser` (`kernel/syscall/random_user.cpp`)
+is the body of `getrandom(2)` and `SYS_RANDOM_BYTES`. It makes each 256-byte
+piece with interrupts on (`sched::ScopedTaskIrqEnable`), because both system
+call gates arrive with them off and the program chooses the length.
+
+**A CPU generator that sticks.** Two equal words in a row drop the CPU source
+for good, with one WARN (`CPU RNG repeated a word`). The DRBG keeps its
+credited state and goes on without it.
+
+**Keys and nonces** come from `RandomFillKeyBytes`, which returns false and
+writes nothing while the pool is unseeded. TLS (browser, DoH, `wget`), the
+WPA3-SAE scalars, the WPA2 SNonce and WireGuard's ephemeral keys use it and
+stop with an error; Bluetooth refuses to start pairing (a bonded peer still
+reconnects). `RandomFillBytes` never fails and is for everything else.
 
 **Seeding and readiness.** `RandomInit` runs before HPET and the timer
 are up, so on a CPU without RDRAND/RDSEED its seed is effectively one

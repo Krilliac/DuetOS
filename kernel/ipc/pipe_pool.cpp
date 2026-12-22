@@ -1053,6 +1053,17 @@ bool PipeWriteReady(u32 idx)
     return p.in_use && (SessionEnded(p, session) || (!p.closing && (p.count < kPipeBufBytes || ReadersGone(p))));
 }
 
+u64 PipeBytesReady(u32 idx)
+{
+    u32 slot = 0;
+    u32 session = 0;
+    if (!DecodeIndex(idx, &slot, &session))
+        return 0;
+    PipeLockGuard guard(g_pipe_lock);
+    const Pipe& p = g_pipe_pool[slot];
+    return (p.in_use && !p.closing && !SessionEnded(p, session)) ? p.count : 0;
+}
+
 namespace
 {
 

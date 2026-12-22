@@ -3218,9 +3218,15 @@ struct SpkiPin
 } // namespace priv
 namespace net::x509
 {
+bool g_leaf_key_short = false;
+bool g_refuse = false;
 bool Verify(const u8*, u32, const u8* const*, const u32*, u32, const char*, u64)
 {
-    return true;
+    return !g_leaf_key_short && !g_refuse;
+}
+bool CertificateRsaKeyTooShort(const u8*, u32)
+{
+    return g_leaf_key_short;
 }
 } // namespace net::x509
 namespace sched
@@ -3250,9 +3256,11 @@ bool g_last_verified_spki_valid = false;
 u64 g_last_verified_task = 0;
 char g_last_verified_host[256] = {};
 priv::SpkiPin g_last_verified_spki{};
+u64 g_last_short_key_task = 0;
 #include "w3s_e3_browser_cert_verify.inc"
 #include "w3s_e3_browser_reset_spki.inc"
 #include "w3s_e3_browser_take_spki.inc"
+#include "w3s_e3_browser_take_short_key.inc"
 // FetchUrl's Set-Cookie sink (mirrors browser.cpp's CookieCtx).
 namespace net
 {
@@ -3353,6 +3361,49 @@ void TestSpkiRecordIsPerTask()
     pin = priv::SpkiPin{};
     EXPECT_TRUE(TakeVerifiedSpki("claude.ai", &pin));
     EXPECT_EQ(pin.sha256[0], 0xC3);
+    EXPECT_EQ(g_tls_verify_lock.held, 0);
+}
+
+// rsa-minimum-modulus: "the key is too short" is told only to the task whose
+// chain was refused for it, and once.
+void TestShortKeyReasonIsPerTask()
+{
+    using namespace duetos::apps::browser;
+    const u8 leaf[1] = {0xD4};
+    const auto refused = [&] { return !BrowserCertVerify(leaf, 1, nullptr, nullptr, 0, "claude.ai", nullptr); };
+    sched::g_current_task = 7;
+    ResetVerifiedSpki();
+    net::x509::g_leaf_key_short = true;
+    EXPECT_TRUE(refused());
+    sched::g_current_task = 9;
+    EXPECT_FALSE(TakeShortKeyRefusal());
+    sched::g_current_task = 7;
+    EXPECT_TRUE(TakeShortKeyRefusal());
+    EXPECT_FALSE(TakeShortKeyRefusal());
+
+    // The next handshake starts clean, and another refusal has its own reason.
+    EXPECT_TRUE(refused());
+    ResetVerifiedSpki();
+    EXPECT_FALSE(TakeShortKeyRefusal());
+    EXPECT_TRUE(refused());
+    net::x509::g_leaf_key_short = false;
+    net::x509::g_refuse = true;
+    EXPECT_TRUE(refused());
+    EXPECT_FALSE(TakeShortKeyRefusal());
+
+    // Task 9's refusal for another reason does not take task 7's away.
+    sched::g_current_task = 7;
+    net::x509::g_refuse = false;
+    net::x509::g_leaf_key_short = true;
+    EXPECT_TRUE(refused());
+    net::x509::g_leaf_key_short = false;
+    net::x509::g_refuse = true;
+    sched::g_current_task = 9;
+    EXPECT_TRUE(refused());
+    EXPECT_FALSE(TakeShortKeyRefusal());
+    sched::g_current_task = 7;
+    EXPECT_TRUE(TakeShortKeyRefusal());
+    net::x509::g_refuse = false;
     EXPECT_EQ(g_tls_verify_lock.held, 0);
 }
 } // namespace
@@ -3494,5 +3545,6 @@ int main()
     TestScrubWarnsOnCookieJarSaveFailure();
     TestLateSetCookieIsDropped();
     TestSpkiRecordIsPerTask();
+    TestShortKeyReasonIsPerTask();
     return duetos_host_test::finish_main("w3s_e3_desktop_authz");
 }

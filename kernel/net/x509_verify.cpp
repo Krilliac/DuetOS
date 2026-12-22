@@ -1924,8 +1924,10 @@ bool EcdsaIntField(const Element& integer, const u8** out, u32* out_len)
     u32 n = integer.len;
     if (v[0] & 0x80)
         return false;
-    while (n > 1 && v[0] == 0x00)
+    if (n > 1 && v[0] == 0x00)
     {
+        if ((v[1] & 0x80) == 0)
+            return false; // DER: a pad byte only where the sign bit needs it (X.690 8.3.2)
         ++v;
         --n;
     }
@@ -1962,18 +1964,22 @@ bool VerifyRawSigEc(const u8* tbs, u32 tbs_len, CertSigAlgo sig_algo, const u8* 
         return false;
     }
 
+    // Ecdsa-Sig-Value ::= SEQUENCE { r INTEGER, s INTEGER } (RFC 3279 2.2.3), one DER encoding per signature: the
+    // SEQUENCE fills the BIT STRING, and r and s fill the SEQUENCE.
     using namespace duetos::crypto::asn1;
     Element sig_seq{};
-    if (Read(sig, sig_len, &sig_seq) != Status::Ok || sig_seq.tag != kTagSequence)
+    if (!ReadStrict(sig, sig_len, &sig_seq) || sig_seq.tag != kTagSequence ||
+        sig_seq.header_len + sig_seq.len != sig_len)
         return false;
     Element r_int{};
-    if (Read(sig_seq.value, sig_seq.len, &r_int) != Status::Ok)
+    if (!ReadStrict(sig_seq.value, sig_seq.len, &r_int))
         return false;
     const u32 r_step = r_int.header_len + r_int.len;
     if (r_step >= sig_seq.len)
         return false;
     Element s_int{};
-    if (Read(sig_seq.value + r_step, sig_seq.len - r_step, &s_int) != Status::Ok)
+    if (!ReadStrict(sig_seq.value + r_step, sig_seq.len - r_step, &s_int) ||
+        r_step + s_int.header_len + s_int.len != sig_seq.len)
         return false;
 
     const u8 *r_bytes = nullptr, *s_bytes = nullptr;
@@ -2027,9 +2033,31 @@ bool VerifyRawSignature(const u8* tbs, u32 tbs_len, CertSigAlgo sig_algo, const 
     }
 }
 
+u32 BigIntBitLengthLocal(const crypto::BigInt& x)
+{
+    if (x.used == 0u)
+        return 0u;
+    u32 top = x.limbs[x.used - 1u];
+    u32 bits = (x.used - 1u) * 32u;
+    while (top != 0u)
+    {
+        ++bits;
+        top >>= 1u;
+    }
+    return bits;
+}
+
+// CA/Browser Forum Baseline Requirements 6.1.5: an RSA modulus of at least 2048 bits, leading zeros not counted.
+constexpr u32 kMinRsaModulusBits = 2048;
+
+bool RsaKeyTooShort(const ParsedCert& c)
+{
+    return c.base.subject_rsa_present && BigIntBitLengthLocal(c.base.subject_rsa.n) < kMinRsaModulusBits;
+}
+
 bool HasUsableKey(const ParsedCert& c)
 {
-    return c.base.subject_rsa_present || c.ec_present || c.base.subject_ed25519_present;
+    return (c.base.subject_rsa_present && !RsaKeyTooShort(c)) || c.ec_present || c.base.subject_ed25519_present;
 }
 
 bool DnEquals(const u8* a, u32 alen, const u8* b, u32 blen)
@@ -2064,20 +2092,6 @@ struct VerifyBudgetRecorder
     VerifyBudgetRecorder(const VerifyBudgetRecorder&) = delete;
     VerifyBudgetRecorder& operator=(const VerifyBudgetRecorder&) = delete;
 };
-
-u32 BigIntBitLengthLocal(const crypto::BigInt& x)
-{
-    if (x.used == 0u)
-        return 0u;
-    u32 top = x.limbs[x.used - 1u];
-    u32 bits = (x.used - 1u) * 32u;
-    while (top != 0u)
-    {
-        ++bits;
-        top >>= 1u;
-    }
-    return bits;
-}
 
 bool ChargeSignatureBudget(CertSigAlgo sig_algo, const ParsedCert& issuer, VerifyBudget* budget)
 {
@@ -3161,6 +3175,8 @@ bool VerifyWithOptionalAnchor(const u8* leaf_der, u32 leaf_len, const u8* const*
         return finish(false);
     if (!EkuPermits(leaf, purpose))
         return finish(false);
+    if (RsaKeyTooShort(leaf))
+        return finish(false);
 
     // Path A (depth 1): leaf signed directly by a trusted root.
     if (AnchorVerifiesWithOverride(leaf, leaf, now_unix, 0, explicit_anchor, purpose, &budget))
@@ -3180,6 +3196,12 @@ u64 g_host_test_distrust_after_override = 0;
 #endif
 } // namespace
 
+bool CertificateRsaKeyTooShort(const u8* der, u32 der_len)
+{
+    ParsedCert cert{};
+    return der != nullptr && ParseOne(der, der_len, &cert) && RsaKeyTooShort(cert);
+}
+
 u32 LastVerifySigChecks()
 {
     return __atomic_load_n(&g_last_verify_sig_checks, __ATOMIC_RELAXED);
@@ -3197,6 +3219,18 @@ void SetHostTestLeafSignatureMemo(bool enable)
     g_host_leaf_memo.valid = false;
     HostMemoUnlock();
     __atomic_store_n(&g_host_leaf_memo.enabled, enable, __ATOMIC_RELEASE);
+}
+
+bool HostTestVerifyEcdsaSignature(const u8* point, u32 point_len, const u8* tbs, u32 tbs_len, const u8* sig,
+                                  u32 sig_len)
+{
+    const bool p256 = point_len == 65;
+    const duetos::net::ec::CurveId id = p256 ? duetos::net::ec::CurveId::P256 : duetos::net::ec::CurveId::P384;
+    duetos::net::ec::Curve curve{};
+    duetos::net::ec::Point q{};
+    return duetos::net::ec::GetCurve(id, &curve) && duetos::net::ec::ParsePublicKey(curve, point, point_len, &q) &&
+           VerifyRawSigEc(tbs, tbs_len, p256 ? CertSigAlgo::EcdsaWithSha256 : CertSigAlgo::EcdsaWithSha384, sig,
+                          sig_len, id, q);
 }
 #endif
 

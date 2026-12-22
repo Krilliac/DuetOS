@@ -868,6 +868,7 @@ void CmdHexdump(u32 argc, char** argv);
 void CmdStat(u32 argc, char** argv);
 void CmdCal();
 void CmdBeep(u32 argc, char** argv);
+void CmdNarrator(u32 argc, char** argv);
 void CmdSeq(u32 argc, char** argv);
 void CmdDmesg(u32 argc, char** argv);
 void CmdStats();
