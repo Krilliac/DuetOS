@@ -31,12 +31,18 @@ inline core::Process g_proc;
 inline core::Process::LinuxFd g_fds[16];
 inline u16 g_generation = 1;
 inline u64 g_now_tick = 1000;
-inline u64 g_mono_ns = 0;
+inline u64 g_mono_ns = 0; // time::MonotonicNs, which programs never see
+// clock_gettime(CLOCK_MONOTONIC) minus g_mono_ns: the vDSO page has a rate of
+// its own, so the two drift apart.
+inline i64 g_vdso_ahead_ns = 0;
 inline u64 g_realtime_ns = 0;
-// Wall-clock readings made while g_async_lock was held, which stops every CPU
+inline u64 g_realtime_step_ns = 1; // 1 s = no TSC, the wall clock is the RTC
+// How much of tick g_now_tick has already passed.
+inline u64 g_tick_phase_ns = 0;
+// Clock made while g_async_lock was held, which stops every CPU
 // that needs the lock for as long as a clock reading takes.
 inline u32 g_clock_reads_under_lock = 0;
-// Called once, after a wall-clock reading was taken and before it is returned:
+// Called once, after a clock reading was taken and before it is returned:
 // what another CPU does in between.
 inline void (*g_after_clock_read)() = nullptr;
 inline u64 g_boottime_offset_ns = 0;
@@ -68,13 +74,25 @@ inline FakeSocket g_sockets[4];
 inline bool g_inotify_readable = false;
 inline u64 g_inotify_changes = 0;
 
+// Tick `ticks` tick boundaries further, with every clock.
+inline void PassTicks(u64 ticks)
+{
+    if (ticks == 0)
+        return;
+    const u64 ns = ticks * sched::kSchedTickNs - g_tick_phase_ns;
+    g_tick_phase_ns = 0;
+    g_now_tick += ticks;
+    g_mono_ns += ns;
+    g_realtime_ns += ns;
+}
+
 inline sched::WaitQueueBlockResult Block(const u64* sequence, u64 observed, u64 ticks)
 {
     if (sequence != nullptr && *sequence != observed)
         return sched::WaitQueueBlockResult::SequenceChanged;
     g_waits.push_back(ticks);
     if (ticks != ~u64{0})
-        g_now_tick += ticks;
+        PassTicks(ticks);
     if (g_wait_hook != nullptr ? !g_wait_hook() : g_waits.size() >= 64)
         return sched::WaitQueueBlockResult::Cancelled;
     return sequence != nullptr && *sequence != observed ? sched::WaitQueueBlockResult::Woken
@@ -290,11 +308,10 @@ u32 LinuxDevPtsPollMask(const core::Process::LinuxFd&)
 
 namespace duetos::subsystems::linux::internal
 {
-u64 ReadWallClock(u64 step_ns);
-u64 ReadWallClock(u64 step_ns)
+u64 TakeReading(u64 now);
+u64 TakeReading(u64 now)
 {
     using namespace linux_async_rig;
-    const u64 now = g_realtime_ns - g_realtime_ns % step_ns;
     if (g_async_lock.next_ticket != g_async_lock.now_serving)
     {
         ++g_clock_reads_under_lock;
@@ -306,15 +323,20 @@ u64 ReadWallClock(u64 step_ns)
         hook();
     return now;
 }
-// The RTC: whole seconds.
-u64 LinuxRealtimeNowNs()
-{
-    return ReadWallClock(1'000'000'000);
-}
 // What clock_gettime reports.
 u64 LinuxRealtimeVdsoNowNs()
 {
-    return ReadWallClock(1);
+    using namespace linux_async_rig;
+    return TakeReading(g_realtime_ns - g_realtime_ns % g_realtime_step_ns);
+}
+u64 LinuxClockAxisNowNs(LinuxClockAxis axis);
+u64 LinuxClockAxisNowNs(LinuxClockAxis axis)
+{
+    using namespace linux_async_rig;
+    if (axis == LinuxClockAxis::Wall)
+        return LinuxRealtimeVdsoNowNs();
+    const u64 mono = g_mono_ns + static_cast<u64>(g_vdso_ahead_ns);
+    return TakeReading(axis == LinuxClockAxis::Boottime ? mono + g_boottime_offset_ns : mono);
 }
 void LinuxPollEventWake()
 {
@@ -411,7 +433,10 @@ inline void Reset()
         li::SignalfdRelease(i);
     }
     g_now_tick = 1000;
+    g_tick_phase_ns = 0;
     g_mono_ns = 5'000'000'000ull;
+    g_vdso_ahead_ns = 0;
+    g_realtime_step_ns = 1;
     g_realtime_ns = 1'800'000'000ull * 1'000'000'000ull;
     g_boottime_offset_ns = 0;
     g_clock_reads_under_lock = 0;
