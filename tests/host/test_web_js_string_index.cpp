@@ -206,6 +206,27 @@ void TestComparingIsChargedByLength()
     }
 }
 
+// Work on texts of less than 64 characters adds up to whole steps.
+void TestShortTextsAddUp()
+{
+    const std::string head = "var s='x'.repeat(40)+'y',t='x'.repeat(40)+'y',d='z'.repeat(41),q=' ',w=' '.repeat(41); "
+                             "for(var i=0;i<640;i++) ";
+    const struct
+    {
+        const char* reads;
+        const char* readsLittle;
+    } pairs[] = {{"s===t;", "s===d;"}, {"s<t;", "s<d;"}, {"+w;", "+q;"}, {"w.trim();", "q.trim();"}};
+    for (const auto& p : pairs)
+    {
+        const i64 extra = Cost(head + p.reads) - Cost(head + p.readsLittle);
+        if (extra < 380 || extra > 440)
+            std::fprintf(stderr, "  640 times %s: %lld steps for 26,000 characters\n", p.reads,
+                         static_cast<long long>(extra));
+        EXPECT_TRUE(extra >= 380);
+        EXPECT_TRUE(extra <= 440);
+    }
+}
+
 // Strings that share 30,000 ASCII characters and differ after them.
 void TestLateDifferenceIsCharged()
 {
@@ -666,6 +687,7 @@ int main()
 {
     TestFarIndexIsCharged();
     TestComparingIsChargedByLength();
+    TestShortTextsAddUp();
     TestLateDifferenceIsCharged();
     TestLookedCoversTheSharedBytes();
     TestArraySearchIsChargedByLength();
