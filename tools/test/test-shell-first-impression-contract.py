@@ -227,12 +227,19 @@ def main() -> int:
     hides = function_body(order_h, "inline bool OverlayHidesPointAt(") or ""
     need("ShellOverlayIsOpen()" in hides, "overlay_order.h: OverlayHidesPointAt does not ask ShellOverlayIsOpen()")
     if pe_guard is not None:
+        # The gate asks per button (left_reaches_below / right_reaches_below);
+        # each of those is "not a press the shell took, and not at a point an
+        # overlay hides unless the window holds that button".
         need(
-            "!duetos::drivers::video::OverlayHidesPointAt(cx, cy)" in pe_guard.group(1),
+            "(left_reaches_below || right_reaches_below)" in pe_guard.group(1)
+            and "const bool below_hidden = duetos::drivers::video::OverlayHidesPointAt(cx, cy);" in boot
+            and "(!below_hidden || below_keeps_press)" in boot
+            and "(!below_hidden || below_keeps_right)" in boot,
             "boot_tasks.cpp: pointer motion still reaches a PE window under an open shell overlay",
         )
         need(
-            "!shell_press_withheld" in pe_guard.group(1),
+            "const bool left_reaches_below = !shell_press_withheld &&" in boot
+            and "const bool right_reaches_below = !shell_right_withheld &&" in boot,
             "boot_tasks.cpp: a PE window still gets the buttons of a press the shell took",
         )
     native_guard = re.search(r"else if \(([^{};]*)\)\s*\{\s*if \(!apps_served[^{}]*\{\s*route_to_apps\(p\.buttons, buttons_eff\);", boot, re.S)
@@ -326,12 +333,15 @@ def main() -> int:
     aero_open = case_body(boot, "case AeroStartActionKind::OpenPath:")
     need("NotifyShow(" not in aero_open, "boot_tasks.cpp: the Aero start menu toasts a path whatever Files did with it")
 
-    # The Aero snap grid stands down under any shell overlay.
+    # The Aero snap grid stands down under any shell overlay, and at a point
+    # another overlay covers (hover_hidden_below is OverlayHidesPointAt, which
+    # asks ShellOverlayIsOpen: checked above).
     snap = re.search(r"snap_grid_hover_enabled\s*&&([^{};]*)\)\s*\{", boot)
     need(snap is not None, "boot_tasks.cpp: the snap-grid hover guard was not found (check ran on nothing)")
     if snap is not None:
         need(
-            "!duetos::drivers::video::ShellOverlayIsOpen()" in snap.group(1),
+            "!hover_hidden_below" in snap.group(1)
+            and "const bool hover_hidden_below = duetos::drivers::video::OverlayHidesPointAt(cx, cy);" in boot,
             "boot_tasks.cpp: the snap grid can pop under an open start menu",
         )
 
