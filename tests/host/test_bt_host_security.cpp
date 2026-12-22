@@ -727,12 +727,104 @@ void TestConcurrentAttachDetachAndEventsTsan()
     EXPECT_FALSE(BtHostStatsRead().attached);
 }
 
+// ---- Helpers for the connection-lifecycle tests ------------------------------
+
+// Move the fake clock (100 Hz ticks). The bt-host-timer task never runs in this
+// test, so follow it with Nudge to let the host act on the new time.
+void AdvanceMs(u64 ms)
+{
+    g_ticks.fetch_add(ms / 10u, std::memory_order_relaxed);
+}
+
+// A harmless controller event (Command Complete for the NOP opcode, one credit).
+void Nudge(FakeTransport& t)
+{
+    t.EmitEvent({kEvtCommandComplete, 3u, 1u, 0x00u, 0x00u});
+}
+
+void EmitCommandStatus(FakeTransport& t, u8 status, u16 opcode)
+{
+    t.EmitEvent({kEvtCommandStatus, 4u, status, 1u, static_cast<u8>(opcode & 0xFFu), static_cast<u8>(opcode >> 8u)});
+}
+
+void EmitConnectionComplete(FakeTransport& t, u8 status, u16 handle, const LeAddress& peer)
+{
+    std::vector<u8> e = {kEvtLeMetaEvent,
+                         19u,
+                         kLeSubEvtConnectionComplete,
+                         status,
+                         static_cast<u8>(handle & 0xFFu),
+                         static_cast<u8>(handle >> 8u),
+                         0x00u,
+                         peer.type};
+    e.insert(e.end(), peer.addr, peer.addr + 6u);
+    e.insert(e.end(), {0x0Cu, 0x00u, 0x00u, 0x00u, 0x90u, 0x01u, 0x00u});
+    t.EmitEvent(e);
+}
+
+// Commands with `opcode` seen by the controller, from index `from` on.
+std::vector<std::vector<u8>> CmdsWithOpcode(FakeTransport& t, u16 opcode, usize from = 0u)
+{
+    std::vector<std::vector<u8>> out;
+    std::lock_guard<std::mutex> lk(t.mu);
+    for (usize i = from; i < t.cmds.size(); ++i)
+    {
+        const auto& c = t.cmds[i];
+        if (c.size() >= 3u && c[0] == static_cast<u8>(opcode & 0xFFu) && c[1] == static_cast<u8>(opcode >> 8u))
+            out.push_back(c);
+    }
+    return out;
+}
+
+constexpr u16 kOpCreateConn = HciOpcode(kOgfLeController, kOcfLeCreateConnection);
+constexpr u16 kOpCreateConnCancel = HciOpcode(kOgfLeController, kOcfLeCreateConnectionCancel);
+
+// A peer that never answers (switched off, out of range, or a spoofed advert)
+// must not leave the manager in Connecting for ever.
+void TestConnectAttemptTimesOut()
+{
+    FakeTransport t;
+    const u8 bd[6] = {0x51u, 0x52u, 0x53u, 0x54u, 0x55u, 0x56u};
+    const LeAddress x{0u, {0xD1u, 0xD2u, 0xD3u, 0xD4u, 0xD5u, 0xD6u}};
+    const LeAddress y{0u, {0xE1u, 0xE2u, 0xE3u, 0xE4u, 0xE5u, 0xE6u}};
+    EXPECT_TRUE(BtHostAttach(t.Make()));
+    t.AckQueuedCommands(bd);
+
+    EXPECT_TRUE(BtHostConnect(x));
+    t.AckQueuedCommands(bd);
+    EXPECT_EQ(CmdsWithOpcode(t, kOpCreateConn).size(), static_cast<usize>(1u));
+    EmitCommandStatus(t, 0x00u, kOpCreateConn);
+    AdvanceMs(5000u);
+    Nudge(t);
+    EXPECT_EQ(CmdsWithOpcode(t, kOpCreateConnCancel).size(), static_cast<usize>(0u)); // a user's attempt gets longer
+    AdvanceMs(25000u);
+    Nudge(t);
+    EXPECT_EQ(CmdsWithOpcode(t, kOpCreateConnCancel).size(), static_cast<usize>(1u));
+    // The controller confirms the cancel: the host is usable again.
+    t.EmitEvent({kEvtCommandComplete, 4u, 1u, static_cast<u8>(kOpCreateConnCancel & 0xFFu),
+                 static_cast<u8>(kOpCreateConnCancel >> 8u), 0x00u});
+    EmitConnectionComplete(t, 0x02u, 0u, x);
+    EXPECT_TRUE(BtHostConnect(y));
+
+    // The answer to a cancel is lost: give up after the command timeout.
+    t.AckQueuedCommands(bd);
+    AdvanceMs(30000u);
+    Nudge(t);
+    EXPECT_EQ(CmdsWithOpcode(t, kOpCreateConnCancel).size(), static_cast<usize>(2u));
+    EXPECT_FALSE(BtHostConnect(x));
+    AdvanceMs(3000u);
+    Nudge(t);
+    EXPECT_TRUE(BtHostConnect(x));
+    BtHostDetach(t.Make());
+}
+
 } // namespace
 
 int main()
 {
     TestSingleControllerDetachAndDbS17();
     TestGmS28EncryptionDropAndFailedKeyRefresh();
+    TestConnectAttemptTimesOut();
     TestConcurrentAttachDetachAndEventsTsan();
     return ::duetos_host_test::finish_main("bt_host_security");
 }
