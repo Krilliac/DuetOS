@@ -8301,6 +8301,21 @@ target_compile_definitions(test_installer_partition_rollback_l02 PRIVATE DUETOS_
 if(NOT MSVC)
 add_host_test(tcp_nagle_keepalive)
 target_compile_definitions(test_tcp_nagle_keepalive PRIVATE DUETOS_HOST_TEST=1)
+# Sequence arithmetic wraps by design: fail on any wrap in kernel/net/tcp* that
+# is not marked DUETOS_NO_SANITIZE_WRAP, as the integer-sanitizer kernel flavour
+# would report it. Recoverable, because the host shims wrap without marks.
+if(DUETOS_HOST_TESTS_SANITIZERS AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    target_compile_definitions(test_tcp_nagle_keepalive PRIVATE DUETOS_UBSAN=1)
+    target_compile_options(
+        test_tcp_nagle_keepalive
+        PRIVATE -fsanitize=unsigned-integer-overflow
+    )
+    target_link_options(test_tcp_nagle_keepalive PRIVATE -fsanitize=unsigned-integer-overflow)
+    set_tests_properties(
+        tcp_nagle_keepalive
+        PROPERTIES FAIL_REGULAR_EXPRESSION "kernel/net/tcp[a-z0-9_]*[.](cpp|h):[0-9]+:[0-9]+: runtime error"
+    )
+endif()
 target_compile_options(
     test_tcp_nagle_keepalive
     PRIVATE
