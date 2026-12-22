@@ -39,5 +39,6 @@ int main(void)
     AudioClientImpl client;
     memset(&client, 0, sizeof(client));
     W2A_EXPECT(ac_IsFormatSupported(&client, 0, NULL, NULL) == DX_E_POINTER);
+    W2A_EXPECT(ac_Initialize(&client, 0, 0, 0, 0, NULL, NULL) == DX_E_POINTER);
     return w2a_finish("w2n_mmdevapi");
 }
