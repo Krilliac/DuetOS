@@ -568,7 +568,7 @@ bool RestoreSavedModeTick()
 namespace
 {
 // One press and release on the action line ("Apply selected", which turns
-// into "Keep this resolution?" in place): the branch Mouse() ends in.
+// into "Keep it?" in place): the branch Mouse() ends in.
 bool ClickActionLine()
 {
     const bool hit_mode_action = true;
@@ -1199,7 +1199,7 @@ void TestARefusedSaveIsSaidOnce()
     EXPECT_EQ(g_klog_warns - before, 2u);
 }
 
-// display-mode-2: "Apply selected" turns into "Keep this resolution?"
+// display-mode-2: "Apply selected" turns into "Keep it?"
 // under the pointer. A double click must apply, not apply and keep.
 void TestDoubleClickDoesNotKeep()
 {

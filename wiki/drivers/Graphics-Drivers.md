@@ -332,7 +332,7 @@ disk must not keep an unreadable mode on screen.
   `SESSION.CFG`. A second Apply during the 10 s keeps the first mode as
   the one to return to.
 - **A double click does not confirm.** The action line turns into
-  "Keep this resolution?" under the pointer; a click there counts only
+  "Keep it?" under the pointer; a click there counts only
   once the double-click time or one second, whichever is longer, has
   passed since Apply, and until then the line is muted and does not say
   "Click here". `K` is not held back.

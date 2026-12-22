@@ -346,7 +346,7 @@ constinit bool g_pending = false;
 constinit u64 g_revert_deadline_ticks = 0;
 constinit u32 g_prev_w = 0;
 constinit u32 g_prev_h = 0;
-// "Apply selected" turns into "Keep this resolution?" in place, under the
+// "Apply selected" turns into "Keep it?" in place, under the
 // pointer. A click on that line confirms only from this tick on, so the
 // second half of a double click cannot keep (and save for every boot) a mode
 // the user has not seen yet; until then the line does not offer the click.
@@ -1146,8 +1146,9 @@ void Draw(u32 x, u32 y, u32 w, u32 h)
             // click nor answers the pointer.
             const bool click_live = ::duetos::arch::TimerTicks() >= g_keep_click_from_ticks;
             o = 0;
-            AppendStr(line, sizeof(line), &o,
-                      click_live ? "Keep this resolution? Click here or press K (" : "Keep this resolution? (");
+            // 37 characters at most: the bitmap-font themes (High Contrast)
+            // draw 8 px a character and the column holds 40.
+            AppendStr(line, sizeof(line), &o, click_live ? "Keep it? Click here or press K (" : "Keep it? (");
             AppendDec(line, sizeof(line), &o, RevertSecondsLeft());
             AppendStr(line, sizeof(line), &o, " s)");
             line[o] = '\0';
@@ -2190,7 +2191,7 @@ void SettingsDisplaySelfTest()
             SavedModeKeep(g_saved, live_is_800 ? 1024U : 800U, live_is_800 ? 768U : 600U); // an older choice
             const u32 action_y = body_y0 + (1U + mode_cnt) * 12U + 7U;
             // First as the second half of a double click on Apply: the line
-            // already reads "Keep this resolution?", and the click must not keep.
+            // already reads "Keep it?", and the click must not keep.
             const u64 saved_keep_from = g_keep_click_from_ticks;
             g_keep_click_from_ticks = ~0ULL;
             (void)Mouse(0U, 0U, 264U, 270U, row_x, action_y, true, false, true);
