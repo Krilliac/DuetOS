@@ -5759,6 +5759,17 @@ target_sources(
 )
 target_link_libraries(test_virtio_gpu_scanout_lifetime PRIVATE Threads::Threads)
 
+# d-gpu: with two virtio-gpu functions a drivers/gpu restart must leave the
+# live desktop alone. Real GpuInit / GpuShutdown over the real driver.
+add_host_test(virtio_gpu_second_function)
+target_compile_definitions(test_virtio_gpu_second_function PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_virtio_gpu_second_function
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/gpu.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/virtio_gpu.cpp"
+)
+
 # w2d (C-S4): virtio-balloon PFN batches the device never acknowledged keep
 # their frames held (no FreeFrame, no reuse of desc 0 / the PFN page) until a
 # device reset. Links the real virtio_balloon.cpp against fake transport.
@@ -9779,6 +9790,7 @@ target_link_libraries(test_gpu_domain_lock PRIVATE Threads::Threads)
 # one instance (host branch: thread tokens, steady clock).
 foreach(_l17_domain_user IN ITEMS
         virtio_gpu_scanout_lifetime
+        virtio_gpu_second_function
         display_power_veto
         gpu_safety_wave23
         amd_ip_pm4_sdma_wave24
