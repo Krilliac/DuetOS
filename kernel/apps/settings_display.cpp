@@ -346,6 +346,10 @@ constinit bool g_hovered_mode_action = false;
 // The list moved or changed under a pointer that did not: Draw works the
 // hover out again from where the pointer is (RehitModeHover).
 constinit bool g_mode_hover_stale = false;
+// The scroll offset of the frame before. A wheel packet composes before it
+// hands the pointer to the panel, so Draw notices by itself that the list
+// moved under it.
+constinit u32 g_mode_hover_scroll_y = 0U;
 // Set only while the boot self-test clicks the resolution rows. The rows
 // are live only when a modeset backend exists, and the CI smoke boots
 // without a framebuffer, so without this the row click logic would never
@@ -1067,9 +1071,10 @@ void HitModeList(u32 x, u32 row_w, u32 body_y0, u32 body_y1, u32 scroll_y, u32 c
 // under the pointer that applied until the next mouse packet.
 void RehitModeHover(u32 x, u32 row_w, u32 body_y0, u32 body_y1, u32 scroll_y)
 {
-    if (!g_mode_hover_stale)
+    if (!g_mode_hover_stale && g_mode_hover_scroll_y == scroll_y)
         return;
     g_mode_hover_stale = false;
+    g_mode_hover_scroll_y = scroll_y;
     u32 cx = 0U, cy = 0U;
     duetos::drivers::video::CursorPosition(&cx, &cy);
     if (duetos::drivers::video::WindowTopmostAt(cx, cy) == SettingsWindow())
@@ -1283,9 +1288,13 @@ void Draw(u32 x, u32 y, u32 w, u32 h)
                 const u32 ask_ink = FaceContrastX1000(surf.warn_fg, bg, band) >= kContrastTextMinX1000
                                         ? surf.warn_fg
                                         : PickReadableInk(fg, bg, band);
+                // Muted while it does not ask. Where the muted ink cannot be
+                // read (Amber) it is the body ink, never a stronger one.
+                const u32 wait_ink =
+                    FaceContrastX1000(dim, bg, bg) >= kContrastTextMinX1000 ? dim : PickReadableInk(fg, bg, bg);
                 ChromeTextDraw(ChromeTextRole::Body, x + kTrialTextInset,
                                ChromeTextCenterY(ChromeTextRole::Body, act_sy, kModeActionH), line,
-                               click_live ? ask_ink : PickReadableInk(dim, bg, bg), act_bg);
+                               click_live ? ask_ink : wait_ink, act_bg);
             }
         }
         else if (act_vis)
@@ -1307,16 +1316,22 @@ void Draw(u32 x, u32 y, u32 w, u32 h)
                                                             act_hc ? fg : ThemeCurrent().window_border,
                                                             (act_hc && g_hovered_mode_action) ? 2U : 1U);
             }
+            const u32 label_ink = PickReadableInk(fg, rest, lit);
             ChromeTextDraw(ChromeTextRole::Body, x + kTrialTextInset,
-                           ChromeTextCenterY(ChromeTextRole::Body, act_sy, kModeActionH), kModeApplyLabel,
-                           PickReadableInk(fg, rest, lit), act_bg);
-            // Its key, as a menu shows one: muted, at the right edge. K is
+                           ChromeTextCenterY(ChromeTextRole::Body, act_sy, kModeActionH), kModeApplyLabel, label_ink,
+                           act_bg);
+            // Its key, as a menu shows one: muted, at the right edge, and in
+            // the label's ink where the muted one cannot be read. K is
             // offered by the line of a trial, where there is something to keep.
+            const u32 key_ink = duetos::drivers::video::FaceContrastX1000(dim, rest, lit) >=
+                                        duetos::drivers::video::kContrastTextMinX1000
+                                    ? dim
+                                    : label_ink;
             const u32 key_w = duetos::drivers::video::ChromeTextMeasure(ChromeTextRole::Caption, kModeApplyKey);
             if (act_w > key_w + kTrialTextInset)
                 ChromeTextDraw(ChromeTextRole::Caption, x + act_w - kTrialTextInset - key_w,
-                               ChromeTextCenterY(ChromeTextRole::Caption, act_sy, kModeActionH), kModeApplyKey,
-                               PickReadableInk(dim, rest, lit), act_bg);
+                               ChromeTextCenterY(ChromeTextRole::Caption, act_sy, kModeActionH), kModeApplyKey, key_ink,
+                               act_bg);
         }
         cur_vy += kModeActionH;
         cur_vy += kModeActionGap;

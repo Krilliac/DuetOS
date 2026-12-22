@@ -96,7 +96,7 @@ struct ActionLinePaint
     u32 fill = 0;
     u32 text_y = 0;
     bool body_role = false;
-    std::string key;    // the right-aligned key hint
+    std::string key; // the right-aligned key hint
     u32 key_ink = 0;
     u32 key_right = 0;  // where it ends
     bool band = false;  // a filled shape behind the text
@@ -202,24 +202,12 @@ bool DisplayModesetAvailable()
 {
     return true;
 }
-// The result for "refused, and the picture is gone", where there is one.
-template <class R> constexpr R LostResult(R plain_failure)
-{
-    if constexpr (requires { R::kFailedFrameLost; })
-    {
-        return R::kFailedFrameLost;
-    }
-    else
-    {
-        return plain_failure;
-    }
-}
 DisplaySetModeResult DisplaySetModeDetailed(u32 width, u32 height)
 {
     ++g_set_mode_calls;
     if (g_set_mode_dies)
     {
-        return LostResult(DisplaySetModeResult::kFailed);
+        return DisplaySetModeResult::kFailedFrameLost;
     }
     if (g_set_mode_fails)
     {
@@ -783,6 +771,7 @@ SavedDisplayMode g_saved{};
 [[maybe_unused]] u32 g_hovered_mode = 0xFFFFFFFFU;
 [[maybe_unused]] bool g_hovered_mode_action = false;
 bool g_mode_hover_stale = false;
+u32 g_mode_hover_scroll_y = 0;
 constexpr u32 kNoModeRow = 0xFFFFFFFFu;
 constexpr u32 kModeListVirtualY = 8; // four lines and the gap above the action line at 60
 constexpr const char* kModeApplyLabel = "Apply selected";
@@ -953,6 +942,7 @@ void ResetSettings()
     g_hovered_mode_action = false;
     g_mode_hover_stale = false;
     g_panel_scroll = 0;
+    g_mode_hover_scroll_y = 0;
     g_sel = 0;
     g_pending = false;
     g_revert_deadline_ticks = 0;
