@@ -111,6 +111,9 @@ xHCI interrupt-IN poll (`kernel/drivers/usb/xhci_init.cpp`
 - `KeyboardWakeReaderAfter` gives the reader task one internal wake event
   after a set time without input (same host test). The elevation prompt uses
   it to close by itself.
+- `KeyboardUnreadEvent` puts one event back: one slot, reader task only.
+  `Ps2KeyboardReadEvent` returns it ahead of both rings and does not pass it
+  through the Secure Attention filter again.
 
 ## USB HID Gamepad
 

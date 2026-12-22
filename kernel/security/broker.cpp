@@ -73,7 +73,8 @@ enum class PromptResult : u8
 {
     Answered,
     Cancelled,
-    Busy, // another request holds the one deferred slot; no prompt was shown
+    Busy,   // another request holds the one deferred slot; no prompt was shown
+    GateUp, // the login gate owns the keyboard; no prompt was shown, no key read
 };
 PromptResult RunPromptDeferred(const char* reason, const char* origin, char* out_pw, u32 buf_size);
 bool DeferredRequestLive(u64 request_id);
@@ -94,10 +95,12 @@ enum class PromptRequest : u8
 // until Enter or Esc, or until there was no key for this long.
 constexpr u64 kPromptOrphanQuietNs = 10ull * 1000ull * 1000ull * 1000ull; // 10 s
 
-// `ev` is the event the prompt just read. Only an internal wake closes the
-// prompt: a key that closed it would be lost, and the ones after it would go
-// to the focused window. While the prompt outlives its request it therefore
-// asks for a wake at the end of the quiet time.
+// `ev` is the event the prompt just read. A local key never closes the prompt:
+// it would be lost, and the ones after it would go to the focused window.
+// While the prompt outlives its request it therefore asks for a wake at the
+// end of the quiet time. Any event that is not a local key closes it too: the
+// prompt drops those, and the wake waits for an empty input ring, which a
+// remote client that keeps sending keys can prevent.
 // `request_id` 0: the prompt runs inline for the keyboard reader itself and
 // has no request to lose. `last_key_ns`: MonotonicNs of the last local key
 // press; the prompt's opening counts as one.
@@ -108,7 +111,7 @@ PromptRequest PromptRequestState(const duetos::drivers::input::KeyEvent& ev, u64
     const u64 now = duetos::time::MonotonicNs();
     const u64 idle = now > last_key_ns ? now - last_key_ns : 0;
     const bool quiet = idle >= kPromptOrphanQuietNs;
-    if (quiet && ev.source == duetos::drivers::input::kKeySourceInternal)
+    if (quiet && ev.source != duetos::drivers::input::kKeySourceLocal)
         return PromptRequest::Close;
     const u64 wait_ns = quiet ? 0 : kPromptOrphanQuietNs - idle;
     duetos::drivers::input::KeyboardWakeReaderAfter(wait_ns / duetos::time::TickPeriodNs() + 1);
@@ -474,7 +477,7 @@ PromptResult RunPrompt(const char* reason, const char* origin, char* out_pw, u32
     if (duetos::core::LoginIsActive())
     {
         KLOG_DEBUG("broker", "prompt refused: the login gate is up");
-        return PromptResult::Cancelled;
+        return PromptResult::GateUp;
     }
     // Path selection — see deferred-prompt state below.
     //   * On the kbd-reader thread: Ps2KeyboardReadEvent is safe;
@@ -695,8 +698,8 @@ bool BrokerKbdReaderPumpDeferred()
 
     // Run the prompt — we're the legal Ps2KeyboardReadEvent consumer.
     char pw_local[kPwBufSize] = {};
-    const bool ok =
-        RunPrompt(reason_local, origin_local, pw_local, sizeof(pw_local), request_id) == PromptResult::Answered;
+    const PromptResult result = RunPrompt(reason_local, origin_local, pw_local, sizeof(pw_local), request_id);
+    const bool ok = result == PromptResult::Answered;
 
     // Hand the result back to the waiter, but only to the one the prompt was
     // for: its request may have been withdrawn and another one filed since.
@@ -721,7 +724,9 @@ bool BrokerKbdReaderPumpDeferred()
         WakeKbdReader(); // the old prompt may have read the new request's wake
     else
         duetos::sched::WaitQueueWakeOne(&g_deferred_waiters);
-    return true;
+    // The gate can come up after the check at the top. No prompt was shown
+    // then, and the event the reader holds belongs to the gate.
+    return result != PromptResult::GateUp;
 }
 
 bool BrokerPendingPromptInfo(char* reason, u32 reason_cap, char* origin, u32 origin_cap)

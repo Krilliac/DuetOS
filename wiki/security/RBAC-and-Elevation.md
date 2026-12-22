@@ -241,7 +241,8 @@ A request always ends, so no program can hold the only slot:
   and keeps the keyboard until Enter or Esc, and uses nothing. Closing at once
   would send the rest of the password to the focused window, which can be the
   asking program's. After ten seconds without a key it closes by itself, on a
-  timed wake of the keyboard reader (`KeyboardWakeReaderAfter`); a key press
+  timed wake of the keyboard reader (`KeyboardWakeReaderAfter`) or on a key
+  injected by a remote client, which the prompt ignores; a local key press
   never closes it. The prompt's opening counts as a key: a prompt that has just
   appeared stays for ten seconds as well, or the program could end its request
   just before the first key and get the whole password.
@@ -252,10 +253,12 @@ While `LoginIsActive()` (signed out or locked) every key is input to the
 gate, so no password prompt may read one. Otherwise a program that asks for
 a right on a locked screen would be answered by the unlock password:
 
-- `RunPrompt` refuses a new request (`Cancelled`); nothing is posted.
+- `RunPrompt` refuses a new request (`GateUp`, for the caller `Cancelled`);
+  nothing is posted.
 - `BrokerKbdReaderPumpDeferred` cancels a request that was posted just
   before the gate came up and returns `false`, so the event the reader
-  holds still reaches the gate.
+  holds still reaches the gate. It does the same when the gate comes up
+  between that check and the one in `RunPrompt` (`PromptResult::GateUp`).
 - An open prompt ends as cancelled at its next key event and hands that
   event back (`PromptYieldsToGate`, `KeyboardUnreadEvent`). The gate reads it
   first, ahead of the keys typed after it.
