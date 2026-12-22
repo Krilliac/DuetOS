@@ -98,6 +98,8 @@ u64 g_ramvol_write_node_id = 0x4242ull;
 // DuetFS-only paths the extracted functions can reach (LinuxDuetFsOpenCreate,
 // DuetFsNodeModeOr). Every RamVol test keeps this 0.
 int g_unexpected_duetfs_calls = 0;
+u64 g_volume_mount = 5; // of the volume in FAT32 / exFAT slot 1
+int g_fat_truncates = 0;
 bool g_duet_dev_ro = false;
 u32 g_duet_trunc_status = fs::duetfs::kStatusOk;
 int g_duet_trunc_calls = 0;
@@ -162,6 +164,10 @@ bool LinuxFdAcquire(Process*, u32, u8, LinuxFdAcquired*)
     return false;
 }
 void LinuxFdAcquiredRelease(LinuxFdAcquired*) {}
+bool ProcessHasCustomVfsRoot(const Process*)
+{
+    return false;
+}
 i32 LinuxFdDuplicateLowest(Process*, u32, u32, bool)
 {
     return -1;
@@ -188,6 +194,10 @@ bool PersistenceCheck(const char*, const char*)
 namespace duetos::fs
 {
 
+bool VfsHasGlobalRootOverride()
+{
+    return false;
+}
 bool RamVolStat(const char*, u64* size_out, bool* is_dir_out, bool* sealed_out)
 {
     ++g_ramvol_stat_calls;
@@ -332,12 +342,30 @@ bool VfsMapPathForProcess(const core::Process*, const char* path, u64, VfsBacken
         out->backend_path[sizeof(out->backend_path) - 1] = '\0';
         return true;
     }
+    // Mounted as 5; g_volume_mount says what is in the slot by now.
+    const bool on_fat = path != nullptr && std::strncmp(path, "/mnt/fat/", 9) == 0;
+    if (on_fat || (path != nullptr && std::strncmp(path, "/mnt/exf/", 9) == 0))
+    {
+        out->backend = on_fat ? VfsBackend::Fat32 : VfsBackend::Exfat;
+        out->handle = 1;
+        out->expected_mount_incarnation = 5;
+        std::strncpy(out->backend_path, path + 8, sizeof(out->backend_path) - 1);
+        return true;
+    }
     return false;
 }
 
 VfsNode VfsResolveForProcess(const core::Process*, const char* path, u64)
 {
     VfsNode n{};
+    if (path != nullptr && std::strncmp(path, "/mnt/exf/", 9) == 0)
+    {
+        n.backend = VfsBackend::Exfat;
+        n.exfat_volume_idx = 1;
+        n.exfat_entry.first_cluster = 4;
+        n.expected_mount_incarnation = g_volume_mount;
+        return n;
+    }
     if (path != nullptr && (std::strncmp(path, "/duet/", 6) == 0 || std::strncmp(path, "/duetro/", 8) == 0))
     {
         n.backend = VfsBackend::DuetFs;
@@ -350,9 +378,9 @@ VfsNode VfsResolveForProcess(const core::Process*, const char* path, u64)
     return n;
 }
 
-bool VfsNodeIsValid(const VfsNode&)
+bool VfsNodeIsValid(const VfsNode& n)
 {
-    return false;
+    return n.backend != VfsBackend::Invalid;
 }
 bool VfsNodeIsDir(const VfsNode&)
 {
@@ -392,9 +420,20 @@ u64 RamfsFileSize(const RamfsNode*)
 
 namespace fat32
 {
-const Volume* Fat32Volume(u32)
+alignas(Volume) unsigned char g_volume[sizeof(Volume)] = {};
+const Volume* Fat32Volume(u32 index)
 {
-    return nullptr;
+    return index == 1u ? reinterpret_cast<const Volume*>(g_volume) : nullptr;
+}
+bool Fat32VolumeIsReadOnly(const Volume*)
+{
+    return false;
+}
+Fat32CheckedStatus Fat32TruncateChecked(const Volume*, const char*, u64, u64, u64, DirEntry*, DirEntry* after)
+{
+    ++g_fat_truncates;
+    *after = DirEntry{};
+    return Fat32CheckedStatus::Ok;
 }
 bool Fat32EntryAtSlot(const Volume*, u64, u64, DirEntry*)
 {
@@ -404,9 +443,17 @@ i64 Fat32CreateAtPath(const Volume*, const char*, const void*, u64)
 {
     return -1;
 }
-bool Fat32LookupPath(const Volume*, const char*, DirEntry*)
+// Every disk that was ever in slot 1 has the file F, and no other.
+bool Fat32LookupPath(const Volume*, const char* path, DirEntry* out)
 {
-    return false;
+    *out = DirEntry{};
+    out->attributes = 0x20;
+    out->first_cluster = 9;
+    out->size_bytes = 3;
+    out->slot_pos = 64;
+    out->slot_gen = 2;
+    out->mount_incarnation = g_volume_mount;
+    return std::strcmp(path, "F") == 0;
 }
 bool Fat32DeleteAtPath(const Volume*, const char*)
 {
@@ -414,7 +461,7 @@ bool Fat32DeleteAtPath(const Volume*, const char*)
 }
 u64 Fat32VolumeMountIncarnation(const Volume* v)
 {
-    return (v != nullptr) ? 1u : 0u;
+    return (v != nullptr) ? g_volume_mount : 0u;
 }
 } // namespace fat32
 
@@ -616,21 +663,23 @@ bool LinuxFat32MountVisible(const core::Process*)
 {
     return false;
 }
-i64 StatFat32Path(u8, const char*, u8*)
-{
-    return kENOENT;
-}
 void FillStatFromEntry(const fs::fat32::DirEntry&, u8*, u32 = 0u) {}
-i64 OpenOnFat32Volume(core::Process*, u8, const char*, const char*, u64)
+u64 Fat32StDevForVolume(u32 vol_idx)
 {
-    return kENOENT;
+    return vol_idx + 1u;
+}
+void BuildFat32DirSnapshotPath(u8, const char*, char* out, u64)
+{
+    out[0] = '\0';
 }
 i64 OpenDirSnapshotFd(core::Process*, const char*, const char*, u64)
 {
     return 9;
 }
-i64 BindSimpleRegularFd(core::Process*, const core::Process::LinuxFd&, u64)
+core::Process::LinuxFd g_bound_fd{};
+i64 BindSimpleRegularFd(core::Process*, const core::Process::LinuxFd& payload, u64)
 {
+    g_bound_fd = payload;
     return 7;
 }
 
@@ -693,6 +742,9 @@ i64 LinuxDuetFsOpenCreate(core::Process*, const fs::VfsBackendTarget&, u64, u64,
 }
 
 #include "w3ubd_wire_fill_stat_raw.inc"
+#include "w3ubd_wire_stat_fat32.inc"
+#include "w3ubd_wire_open_fat32_once.inc"
+#include "w3ubd_wire_open_fat32.inc"
 #include "w3ubd_wire_fill_stat_snap_untimed.inc"
 #include "w3ubd_wire_fill_stat_snap.inc"
 #include "w3ubd_wire_stat_canon_untimed.inc"
@@ -990,12 +1042,42 @@ void TestLinuxOpenDuetFsTruncateReadOnlyErrnos()
 
 } // namespace
 
+// The volume a path maps to is replaced before the open / stat reads it.
+void TestLinuxOpenVolumeReplaced()
+{
+    using namespace duetos::subsystems::linux::internal;
+    constexpr u64 kCreateTrunc = 0x40u | 0x200u | 0x1u; // O_CREAT | O_TRUNC | O_WRONLY
+    core::Process proc{};
+    u8 st[144] = {};
+    ResetFakes();
+    g_fat_truncates = 0;
+    g_volume_mount = 5;
+    EXPECT_EQ(LinuxStatCanonicalPath(&proc, "/mnt/fat/F", true, st), 0);
+    EXPECT_EQ(LinuxStatCanonicalPath(&proc, "/mnt/fat/", true, st), 0);
+    EXPECT_EQ(OpenCanonicalPath(&proc, "/mnt/fat/F", 0, true, 0), 7);
+    EXPECT_EQ(OpenCanonicalPath(&proc, "/mnt/fat/F", kCreateTrunc, true, 0), 7);
+    EXPECT_EQ(OpenCanonicalPath(&proc, "/mnt/fat/NEW", kCreateTrunc, true, 0), 7);
+    EXPECT_EQ(OpenCanonicalPath(&proc, "/mnt/exf/F", 0, true, 0), 7);
+    EXPECT_EQ(g_bound_fd.vfs_generation, 5u);
+    EXPECT_EQ(g_fat_truncates, 1);
+
+    g_volume_mount = 6;
+    EXPECT_EQ(LinuxStatCanonicalPath(&proc, "/mnt/fat/F", true, st), kENOENT);
+    EXPECT_EQ(LinuxStatCanonicalPath(&proc, "/mnt/fat/", true, st), kENOENT);
+    EXPECT_EQ(OpenCanonicalPath(&proc, "/mnt/fat/F", 0, true, 0), kENOENT);
+    EXPECT_EQ(OpenCanonicalPath(&proc, "/mnt/fat/F", kCreateTrunc, true, 0), kENOENT);
+    EXPECT_EQ(OpenCanonicalPath(&proc, "/mnt/fat/NEW", kCreateTrunc, true, 0), kENOENT);
+    EXPECT_EQ(OpenCanonicalPath(&proc, "/mnt/exf/F", 0, true, 0), kEIO);
+    EXPECT_EQ(g_fat_truncates, 1);
+}
+
 int main()
 {
     TestLinuxStatReportsStoredRamVolMode();
     TestLinuxOpenExclUsesRamVolCreateExclusive();
     TestWin32CreateUsesRamVolCreateExclusive();
     TestLinuxOpenDuetFsTruncateReadOnlyErrnos();
+    TestLinuxOpenVolumeReplaced();
     EXPECT_EQ(g_unexpected_duetfs_calls, 0);
     return duetos_host_test::finish_main("w3u_bd_ramvol_wiring");
 }

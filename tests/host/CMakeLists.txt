@@ -8131,6 +8131,9 @@ host_kernel_function(w3u_bd_ramvol_wiring subsystems/linux/syscall_file.cpp "boo
 host_kernel_function(w3u_bd_ramvol_wiring subsystems/linux/syscall_file.cpp "static i64 StatCanonicalPathUntimed" w3ubd_wire_stat_canon_untimed)
 host_kernel_function(w3u_bd_ramvol_wiring subsystems/linux/syscall_file.cpp "i64 LinuxStatCanonicalPath" w3ubd_wire_stat_canon)
 host_kernel_function(w3u_bd_ramvol_wiring subsystems/linux/syscall_file.cpp "i64 OpenCanonicalPath" w3ubd_wire_open_canon)
+host_kernel_function(w3u_bd_ramvol_wiring subsystems/linux/syscall_file.cpp "i64 StatFat32Path" w3ubd_wire_stat_fat32)
+host_kernel_function(w3u_bd_ramvol_wiring subsystems/linux/syscall_file.cpp "i64 OpenOnFat32VolumeOnce" w3ubd_wire_open_fat32_once)
+host_kernel_function(w3u_bd_ramvol_wiring subsystems/linux/syscall_file.cpp "i64 OpenOnFat32Volume" w3ubd_wire_open_fat32)
 host_kernel_function(w3u_bd_ramvol_wiring fs/file_route.cpp "u64 CreateForProcess" w3ubd_wire_create_for_process)
 # w3u-bh held patches: clone B36/B37 (CLONE_VM without CLONE_VFORK -> -EINVAL; no parent-side CLONE_CHILD_SETTID write).
 add_host_test(linux_clone_w3ubh)
