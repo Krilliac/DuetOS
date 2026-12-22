@@ -492,13 +492,16 @@ __declspec(dllexport) MMRESULT waveOutOpen(HANDLE* h, UINT id, const void* fmt, 
     (void)id;
     (void)cb;
     (void)user;
-    (void)flags;
     if (winmm_audio_device_info(0) <= 0)
     {
         if (h)
             *h = (HANDLE)0;
         return 0x6; /* MMSYSERR_NODRIVER — caller falls back. */
     }
+    if (duet_audio_parse_waveformat(fmt, 0, 0, 0, 0, 0) == DUET_AUDIO_PARSE_UNSUPPORTED)
+        return 32; /* WAVERR_BADFORMAT */
+    if (flags & 0x0001u /* WAVE_FORMAT_QUERY */)
+        return MMSYSERR_NOERROR; /* a query opens nothing */
     UINT bits = 16u;
     duet_audio_parse_waveformat(fmt, &g_waveout_fmt, &g_waveout_ch, &g_waveout_rate, &bits, &g_waveout_align);
     g_waveout_bytes_written = 0u;
@@ -765,13 +768,16 @@ __declspec(dllexport) MMRESULT waveInOpen(HANDLE* phwi, UINT uDeviceID, const vo
     (void)uDeviceID;
     (void)dwCallback;
     (void)dwInstance;
-    (void)fdwOpen;
     if (winmm_audio_device_info(4) <= 0)
     {
         if (phwi)
             *phwi = (HANDLE)0;
         return 0x6; /* MMSYSERR_NODRIVER */
     }
+    if (duet_audio_parse_waveformat(pwfx, 0, 0, 0, 0, 0) == DUET_AUDIO_PARSE_UNSUPPORTED)
+        return 32; /* WAVERR_BADFORMAT */
+    if (fdwOpen & 0x0001u /* WAVE_FORMAT_QUERY */)
+        return MMSYSERR_NOERROR;
     UINT rate = 48000u;
     UINT bits = 16u;
     duet_audio_parse_waveformat(pwfx, &g_wavein_fmt, &g_wavein_ch, &rate, &bits, (UINT*)0);

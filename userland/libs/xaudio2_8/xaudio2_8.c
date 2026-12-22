@@ -877,6 +877,13 @@ static HRESULT x2_CreateSourceVoice(X2Impl* self, void** voice, const void* fmt,
     (void)effect_chain;
     if (!voice)
         return DX_E_POINTER;
+    /* GAP: MS-ADPCM source voices are refused; XAudio2 decodes them - add a
+     * decoder when a title ships ADPCM banks. */
+    if (duet_audio_parse_waveformat(fmt, 0, 0, 0, 0, 0) == DUET_AUDIO_PARSE_UNSUPPORTED)
+    {
+        *voice = NULL;
+        return (HRESULT)0x88960001UL; /* XAUDIO2_E_INVALID_CALL */
+    }
     VoiceImpl* v = voice_alloc(0);
     if (!v)
     {

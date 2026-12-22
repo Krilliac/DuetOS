@@ -280,8 +280,11 @@ extern "C"
     /* The format is one the mixer cannot read; no output was written. */
 #define DUET_AUDIO_PARSE_UNSUPPORTED (-1)
 
-    /* Parse a Windows WAVEFORMATEX (18 bytes) or WAVEFORMATEXTENSIBLE (40 bytes).
- * Returns 1 if parsed cleanly, 0 if wfx is NULL (outputs set to 48k/2ch/S16). */
+    /* Parse a Windows PCMWAVEFORMAT (16 bytes), WAVEFORMATEX (18) or
+ * WAVEFORMATEXTENSIBLE (40). Returns 1 for a format the mixer reads, 0 if wfx
+ * is NULL (outputs set to 48k/2ch/S16), and DUET_AUDIO_PARSE_UNSUPPORTED,
+ * with no output written, for anything else: only PCM 8/16/24/32 and 32-bit
+ * float, plain or extensible. cbSize is read for the extensible tag only. */
     static inline int duet_audio_parse_waveformat(const void* wfx, unsigned int* out_fmt, unsigned int* out_ch,
                                                   unsigned int* out_rate, unsigned int* out_bits,
                                                   unsigned int* out_block_align)
@@ -296,43 +299,36 @@ extern "C"
         {
             const unsigned char* w = (const unsigned char*)wfx;
             unsigned int tag = (unsigned int)w[0] | ((unsigned int)w[1] << 8);
-            unsigned int w_ch = (unsigned int)w[2] | ((unsigned int)w[3] << 8);
-            unsigned int w_rate = (unsigned int)w[4] | ((unsigned int)w[5] << 8) | ((unsigned int)w[6] << 16) |
-                                  ((unsigned int)w[7] << 24);
-            unsigned int w_bits = (unsigned int)w[14] | ((unsigned int)w[15] << 8);
-            unsigned int cb_size = (unsigned int)w[16] | ((unsigned int)w[17] << 8);
+            ch = (unsigned int)w[2] | ((unsigned int)w[3] << 8);
+            rate = (unsigned int)w[4] | ((unsigned int)w[5] << 8) | ((unsigned int)w[6] << 16) |
+                   ((unsigned int)w[7] << 24);
+            bits = (unsigned int)w[14] | ((unsigned int)w[15] << 8);
 
-            if (w_ch >= 1u && w_ch <= DUET_AUDIO_MAX_CHANNELS)
-                ch = w_ch;
-            if (w_rate >= 4000u && w_rate <= 192000u)
-                rate = w_rate;
-            if (w_bits == 8u || w_bits == 16u || w_bits == 24u || w_bits == 32u)
-                bits = w_bits;
-
-            unsigned int eff_tag = tag;
-            if (tag == 0xFFFEu && cb_size >= 22u)
+            if (tag == 0xFFFEu)
             {
                 /* WAVEFORMATEXTENSIBLE SubFormat Data1 at offset +24:
              * 0x00000001 = KSDATAFORMAT_SUBTYPE_PCM
              * 0x00000003 = KSDATAFORMAT_SUBTYPE_IEEE_FLOAT */
-                unsigned int sub_d1 = (unsigned int)w[24] | ((unsigned int)w[25] << 8) | ((unsigned int)w[26] << 16) |
-                                      ((unsigned int)w[27] << 24);
-                if (sub_d1 == 3u)
-                    eff_tag = 3u;
-                else if (sub_d1 == 1u)
-                    eff_tag = 1u;
+                if (((unsigned int)w[16] | ((unsigned int)w[17] << 8)) < 22u)
+                    return DUET_AUDIO_PARSE_UNSUPPORTED;
+                tag = (unsigned int)w[24] | ((unsigned int)w[25] << 8) | ((unsigned int)w[26] << 16) |
+                      ((unsigned int)w[27] << 24);
             }
 
-            if (eff_tag == 3u && bits == 32u)
+            if (ch < 1u || ch > DUET_AUDIO_MAX_CHANNELS || rate < 4000u || rate > 192000u)
+                return DUET_AUDIO_PARSE_UNSUPPORTED;
+            if (tag == 3u && bits == 32u)
                 fmt = DUET_AUDIO_FMT_F32;
-            else if (bits == 8u)
+            else if (tag == 1u && bits == 8u)
                 fmt = DUET_AUDIO_FMT_U8;
-            else if (bits == 24u)
+            else if (tag == 1u && bits == 16u)
+                fmt = DUET_AUDIO_FMT_S16;
+            else if (tag == 1u && bits == 24u)
                 fmt = DUET_AUDIO_FMT_S24;
-            else if (bits == 32u)
+            else if (tag == 1u && bits == 32u)
                 fmt = DUET_AUDIO_FMT_S32;
             else
-                fmt = DUET_AUDIO_FMT_S16;
+                return DUET_AUDIO_PARSE_UNSUPPORTED;
 
             /* Always enforce canonical tight frame stride matching the
              * mixer/converter loops; ignore untrusted nBlockAlign. */

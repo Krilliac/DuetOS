@@ -92,7 +92,10 @@ __declspec(dllexport) MMRESULT __stdcall waveOutOpen(HWAVEOUT* phwo, UINT uDevic
     (void)uDeviceID;
     (void)dwCallback;
     (void)dwInstance;
-    (void)fdwOpen;
+    if (duet_audio_parse_waveformat(pwfx, 0, 0, 0, 0, 0) == DUET_AUDIO_PARSE_UNSUPPORTED)
+        return 32; /* WAVERR_BADFORMAT */
+    if (fdwOpen & 0x0001u /* WAVE_FORMAT_QUERY */)
+        return MMSYSERR_NOERROR; /* a query opens nothing */
     UINT bits = 16u;
     duet_audio_parse_waveformat(pwfx, &g_wave_fmt, &g_wave_ch, &g_wave_rate, &bits, &g_wave_align);
     if (phwo != (HWAVEOUT*)0)

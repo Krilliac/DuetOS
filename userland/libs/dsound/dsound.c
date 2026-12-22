@@ -299,7 +299,9 @@ static HRESULT dsb_SetFormat(DsBufferImpl* self, const void* fmt)
 {
     if (!self || !fmt)
         return DX_E_POINTER;
-    duet_audio_parse_waveformat(fmt, &self->format_code, &self->channels, &self->freq, &self->bits, &self->block_align);
+    if (duet_audio_parse_waveformat(fmt, &self->format_code, &self->channels, &self->freq, &self->bits,
+                                    &self->block_align) == DUET_AUDIO_PARSE_UNSUPPORTED)
+        return (HRESULT)0x88780064UL; /* DSERR_BADFORMAT */
     return DX_S_OK;
 }
 /* DSBCAPS per dsound.h: five DWORDs, 20 bytes on x86 and x64. */
@@ -494,6 +496,11 @@ static HRESULT ds_CreateSoundBuffer(DsImpl* self, const void* desc, void** buf, 
      *               LPWAVEFORMATEX lpwfxFormat(16) ... */
     UINT bytes = *(const UINT*)((const BYTE*)desc + 8);
     const void* fmt = *(const void* const*)((const BYTE*)desc + 16);
+    if (duet_audio_parse_waveformat(fmt, 0, 0, 0, 0, 0) == DUET_AUDIO_PARSE_UNSUPPORTED)
+    {
+        *buf = NULL;
+        return (HRESULT)0x88780064UL; /* DSERR_BADFORMAT */
+    }
     DsBufferImpl* b = dsb_alloc(bytes, fmt);
     if (!b)
     {
