@@ -954,6 +954,7 @@ static void ws2_sleep_ms(unsigned long ms)
  * kernel32 import. The handle values are the same opaque cookies
  * kernel32 returns; the syscall validates them against the
  * process's win32 handle table. */
+#ifndef DUETOS_WS2_32_HOST_EVENTS /* host tests supply ws2_event_set / ws2_event_wait */
 static void ws2_event_set(void* handle)
 {
     if (handle == (void*)0)
@@ -974,6 +975,7 @@ static long long ws2_event_wait(void* handle, unsigned long timeout_ms)
                      : "memory");
     return rv;
 }
+#endif
 
 /* Query the kernel's FD_* readiness bitmask for a socket. Issues
  * SYS_SOCKET_OP with op=kSockOpPollEvents=14, rsi=sock_idx. */

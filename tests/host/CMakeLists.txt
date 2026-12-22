@@ -11067,8 +11067,9 @@ if(NOT MSVC)
     add_test(NAME dp_win32_ucrtbase_32 COMMAND test_dp_win32_ucrtbase_32)
 
     # DP-02: network byte order, localhost matching and the PE32 Winsock /
-    # IP Helper layouts, on both ws2_32 sources.
-    foreach(_dpn ws2_32_addr ws2_32_32_layout)
+    # IP Helper layouts, on both ws2_32 sources. The third runs the overlapped
+    # calls and their worker against a socket with SO_RCVTIMEO / SO_SNDTIMEO.
+    foreach(_dpn ws2_32_addr ws2_32_32_layout ws2_32_overlapped_timeout)
         add_executable(test_dp_${_dpn} test_dp_${_dpn}.c)
         target_compile_options(test_dp_${_dpn} PRIVATE ${_dp_win32_c_flags})
         add_test(NAME dp_${_dpn} COMMAND test_dp_${_dpn})
