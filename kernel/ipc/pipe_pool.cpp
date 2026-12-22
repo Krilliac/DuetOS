@@ -52,6 +52,8 @@ struct WaitQueue
     // Parked-task count, bumped under `mu` before the cv wait so a host test
     // that observes N waiters knows a later notify reaches all N of them.
     std::atomic<u32> waiters{0};
+    // The next wake-one goes to nobody (PipePoolHostLoseNextReadWake).
+    std::atomic<bool> lose_next_wake{false};
 };
 
 struct PipeLock
@@ -93,6 +95,8 @@ void WaitQueueInit(WaitQueue*) {}
 
 void WaitQueueWakeOne(WaitQueue* wq)
 {
+    if (wq->lose_next_wake.exchange(false, std::memory_order_acq_rel))
+        return;
     std::lock_guard<std::mutex> guard(wq->mu);
     wq->cv.notify_one();
 }
@@ -1367,6 +1371,7 @@ void PipePoolHostReset()
             p.taken = 0;
             p.drops = 0;
             p.buf = nullptr;
+            p.read_wq.lose_next_wake.store(false, std::memory_order_release);
         }
     }
     for (u32 i = 0; i < kPipePoolCap; ++i)
@@ -1411,6 +1416,12 @@ u32 PipePoolHostWaiterCount(u32 idx, bool readers)
 u32 PipePoolHostFlushWaiterCount(u32 idx)
 {
     return idx < kPipePoolCap ? g_pipe_pool[idx].flush_wq.waiters.load(std::memory_order_acquire) : 0;
+}
+
+void PipePoolHostLoseNextReadWake(u32 idx)
+{
+    if (idx < kPipePoolCap)
+        g_pipe_pool[idx].read_wq.lose_next_wake.store(true, std::memory_order_release);
 }
 
 void PipePoolHostSetSession(u32 idx, u32 session)

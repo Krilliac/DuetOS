@@ -252,6 +252,9 @@ u32 PipePoolHostLiveCount();
 /// Tasks currently parked on slot `idx`'s read (readers == true) or write queue.
 u32 PipePoolHostWaiterCount(u32 idx, bool readers);
 u32 PipePoolHostFlushWaiterCount(u32 idx);
+/// The next wake of one reader of slot `idx` reaches nobody, as if it had gone
+/// to a task that takes nothing out of the ring.
+void PipePoolHostLoseNextReadWake(u32 idx);
 /// Pretend that `session` clients have been here, to reach the counter's end.
 void PipePoolHostSetSession(u32 idx, u32 session);
 #endif

@@ -174,6 +174,32 @@ void TestSpaceAfterAFullPipe()
     EXPECT_EQ(Poll(), 0);
 }
 
+// A program that peeks at an incomplete message and goes back to epoll_wait
+// must sleep there until more of it arrives; the writer has no news either.
+void TestLookingAtDataIsNoEvent()
+{
+    Begin();
+    const Pipe pipe = OpenPipe();
+    const Pipe copy = OpenPipe();
+    EXPECT_EQ(Ctl(kAdd, pipe.read_fd, kIn | kEdge), 0);
+    EXPECT_EQ(Ctl(kAdd, pipe.write_fd, kOut | kEdge), 0);
+    Put(pipe, 10);
+    EXPECT_EQ(Poll(), 2);
+    EXPECT_EQ(Poll(), 0);
+    for (u32 round = 0; round < 3; ++round)
+    {
+        u8 seen[16] = {};
+        EXPECT_EQ(ipc::PipeTryPeekKernel(pipe.idx, 0, seen, sizeof(seen)), 10);
+        EXPECT_EQ(Poll(), 0);
+        EXPECT_EQ(ipc::PipeTryTeeFromPipe(copy.idx, pipe.idx, 16), 10);
+        EXPECT_EQ(Poll(), 0);
+    }
+    Put(pipe, 1);
+    u32 mask = 0;
+    EXPECT_TRUE(Poll(&mask) >= 1);
+    EXPECT_EQ(mask, kIn);
+}
+
 void TestReArming()
 {
     Begin();
@@ -322,6 +348,7 @@ int main()
     TestIdleWritableIsReportedOnce();
     TestNewDataIsANewEvent();
     TestSpaceAfterAFullPipe();
+    TestLookingAtDataIsNoEvent();
     TestReArming();
     TestOtherKinds();
     TestSocketChanges();
