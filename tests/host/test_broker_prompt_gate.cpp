@@ -80,7 +80,7 @@ std::function<WaitQueueBlockResult()> g_on_wait;
 u64 g_last_wait_ticks = 0;
 thread_local u64 g_tid = kGuestTid;
 duetos::core::Process g_proc{};
-u64 g_wake_at_tick = 0;           // KeyboardWakeReaderAfter; 0 = none asked for
+u64 g_wake_at_tick = 0;            // KeyboardWakeReaderAfter; 0 = none asked for
 std::function<void()> g_on_verify; // a password is being checked
 
 std::size_t LocalKeysLeft()
