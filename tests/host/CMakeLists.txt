@@ -12529,7 +12529,7 @@ if(UNIX AND NOT MSVC)
         exit_as_shared_ref
         proc/process.cpp
         "    // Drop the AS reference we took at create."
-        "arch::SerialWrite(\"[proc] release: post-AS\\n\");"
+        "TraceRelease(\"[proc] release: post-AS\\n\");"
         eas_teardown_as_step
     )
     host_kernel_function_optional(

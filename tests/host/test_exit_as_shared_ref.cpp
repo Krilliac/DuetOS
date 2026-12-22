@@ -58,6 +58,8 @@ u32 g_completed_exits = 0;
 u32 g_exit_waiter_wakes = 0;
 int g_process_refs = 0; // retains minus releases
 
+void TraceRelease(const char*) {} // a breadcrumb for the serial trace
+
 #undef DUETOS_HOST_TEST // the kernel's own branches, memfd claims included
 void AddressSpaceStep(Process* p)
 {
