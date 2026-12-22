@@ -41,7 +41,10 @@ top), 500 px wide, the same size whether or not a query is typed:
 +--------------------------------------------+
 ```
 
-- **Search.** The field has the keyboard for as long as the menu is open:
+- **Search.** The field has the keyboard for as long as the menu is open
+  (an overlay drawn over the menu comes first: the on-screen keyboard types
+  into the field, and opening the Quake shell closes the menu; see "Input
+  follows the paint order" in [UI-Toolkit](../subsystems/UI-Toolkit.md)):
   typing replaces the home view with up to eight ranked results. Catalog and
   scoring are the Quick Launcher's (`QuickLauncherCoreState`,
   `quick_launcher_index.h`): the 18 role apps, the bespoke viewers, the six
@@ -105,7 +108,9 @@ to the session that produced them. Two things keep them from the next one:
 
 - **The gate closes every overlay when it comes up.** `LoginStart` calls
   `ShellOverlaysCloseForGate` (`boot_tasks.cpp`): popup menu, Alt+Tab HUD,
-  flyouts, both start menus, the Quick Launcher. Every lock, logout,
+  flyouts, both start menus, the Quake shell, the Quick Launcher, and an open
+  input or confirm box (cancelled, see
+  [Auth-and-Login](../security/Auth-and-Login.md)). Every lock, logout,
   switch-user and idle-lock path ends in `LoginStart`. A same-user unlock
   finds the menus closed and the recent list intact.
 - **The desktop handover resets them.** `DuetStartMenuResetForLogout`,

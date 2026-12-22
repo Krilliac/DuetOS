@@ -90,7 +90,7 @@ struct Rect
 // 1024x768, Duet theme: the keyboard's panel lies over the lower part of the
 // start menu, the console over its search field.
 constexpr Rect kDuetPanel{104, 240, 500, 458};
-constexpr Rect kDuetSearch{120, 254, 468, 36}; // a press here keeps the menu open
+// The search field is at (120, 254), 468x36: a press there keeps the menu open.
 constexpr Rect kDuetPower{520, 650, 60, 36};   // "Shut down": a press activates it and closes the menu
 constexpr Rect kAeroPanel{8, 300, 520, 420};
 constexpr Rect kAeroRow{20, 600, 240, 30};

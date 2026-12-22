@@ -118,6 +118,12 @@ void compose_desktop_locked()
     duetos::drivers::video::DesktopCompose(0u, nullptr);
 }
 void SerialWrite(const char*) {}
+// boot_tasks.cpp's exclusive open (it closes the other overlays first): the
+// palette case calls it only while the console is not up, so it opens.
+void QuakeShellToggleExclusive()
+{
+    QuakeShellOpen();
+}
 u32 desktop_bg()
 {
     return 0u;

@@ -19333,3 +19333,36 @@ state. Ruled out: claiming only on success (an unbounded number of attempts
 against a source that keeps failing) and dropping the later call (a machine the
 old, later attempt would have seeded would lose its sealed stores for the whole
 boot). The first-boot password drawn after a refused run stays flagged weak.
+
+### Overlay input follows the paint order; a session change cancels the modal dialog (2026-12-22, m-overlays)
+
+`kernel/drivers/video/overlay_order.h` is the one place that says which shell
+overlay is above which, in the order `DesktopCompose` paints them. A reader
+block of a lower overlay asks it before it acts on a press, the wheel, a hover
+or a key, and PE windows and native apps share one gate
+(`OverlayHidesPointAt`) plus a latch that keeps a press the shell took away
+from them until the button comes up. Ruled out:
+
+- Reordering the reader blocks to match the paint order. It fixes today's
+  pairs and leaves the order implicit in two long functions, where the next
+  overlay is again added wherever it fits.
+- Making every pair of overlays exclusive and nothing else. The on-screen
+  keyboard has to stay up over the start menu and the console (it types into
+  them), so an order is needed anyway. The console and the launchers are
+  exclusive in addition, because the console covers the menu's search field.
+- Letting a press that dismisses a menu fall through to the window below. A
+  click that closes a menu is not a click on what was behind it.
+
+The sign-in gate and the desktop handover cancel an open input or confirm box
+(`DialogCancelForSessionChange`). Ruled out:
+
+- `DialogDismiss` (no callback): the opener's own state stays stuck, and Files
+  then refuses every later rename with "dialog already active".
+- Keeping the dialog for a same-user unlock: the gate does not know who will
+  sign in, and the box would be on screen behind it for the wrong person.
+- Running the Cancel callback inside the gate: the compositor lock is held
+  there and callbacks take locks of their own. It runs on the next input
+  event instead; until then no new dialog can open.
+- Only comparing session generations in each callback: every new dialog
+  would have to remember to, and the text the first user typed would still be
+  shown to the next one.

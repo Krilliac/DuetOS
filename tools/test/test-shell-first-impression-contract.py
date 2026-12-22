@@ -220,10 +220,27 @@ def main() -> int:
         need("ShellOverlayIsOpen()" in (function_body(widget, sig) or ""), f"widget.cpp: {sig[5:-1]} does not stand down under a shell overlay")
     pe_guard = re.search(r"if \(([^{};]*)\)\s*\{\s*const auto captured = duetos::drivers::video::WindowGetCapture\(\);", boot)
     need(pe_guard is not None, "boot_tasks.cpp: the PE mouse-routing guard was not found (check ran on nothing)")
+    # Both gates ask the one rule (overlay_order.h): a shell overlay is open,
+    # or the console or the on-screen keyboard covers the point; and neither
+    # takes a press the shell took. Behaviour: tests/host/test_overlay_input_order.cpp.
+    order_h = code("kernel/drivers/video/overlay_order.h")
+    hides = function_body(order_h, "inline bool OverlayHidesPointAt(") or ""
+    need("ShellOverlayIsOpen()" in hides, "overlay_order.h: OverlayHidesPointAt does not ask ShellOverlayIsOpen()")
     if pe_guard is not None:
         need(
-            "!duetos::drivers::video::ShellOverlayIsOpen()" in pe_guard.group(1),
+            "!duetos::drivers::video::OverlayHidesPointAt(cx, cy)" in pe_guard.group(1),
             "boot_tasks.cpp: pointer motion still reaches a PE window under an open shell overlay",
+        )
+        need(
+            "!shell_press_withheld" in pe_guard.group(1),
+            "boot_tasks.cpp: a PE window still gets the buttons of a press the shell took",
+        )
+    native_guard = re.search(r"else if \(([^{};]*)\)\s*\{\s*if \(!apps_served[^{}]*\{\s*route_to_apps\(p\.buttons, buttons_eff\);", boot, re.S)
+    need(native_guard is not None, "boot_tasks.cpp: the native-app pointer gate was not found (check ran on nothing)")
+    if native_guard is not None:
+        need(
+            "OverlayHidesPointAt(cx, cy)" in native_guard.group(1) and "!shell_press_withheld" in native_guard.group(1),
+            "boot_tasks.cpp: a native app still gets the pointer under an open shell overlay",
         )
 
     # The search field promises only what the catalog finds. It may say

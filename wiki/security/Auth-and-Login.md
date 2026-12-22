@@ -851,6 +851,24 @@ menu row does not wait behind the sign-in screen for the next person's Enter.
 A same-user unlock finds the overlays closed and nothing else changed. See
 [Start-Menu](../kernel/Start-Menu.md), "A user switch".
 
+A modal dialog (input box, confirm box) belongs to the session that opened
+it. Files opens RENAME, NEW TEXT FILE and NEW FOLDER without an admin check
+and checks only in the callback, against the session current at that time, so
+a box one user filled in could be committed by the next user's Enter with
+that user's rights. `DialogCancelForSessionChange` (dialog.cpp) ends it at
+both points where the session changes: the gate calls it through
+`ShellOverlaysCloseForGate`, and the desktop handover has a `dialog` row in
+`kDesktopScrubHooks` for a change that raises no gate (`su`). The dialog
+closes as Cancel, an answer that was already given but whose callback has not
+run yet becomes Cancel (the readers do not run callbacks while the gate is
+up), and the typed text is wiped from the dialog's buffers. The opener's
+callback still runs, with Cancel, on the next input event, so its own "a
+dialog of mine is open" state is cleared. A same-user unlock therefore finds
+the dialog gone and has to reopen it. Known limit: the callbacks themselves
+do not compare session generations (Calendar's does); they rely on the
+dialog having been cancelled. Behaviour test:
+`tests/host/test_overlay_input_order.cpp`.
+
 Calendar events and browser bookmarks are per user on the FAT volume:
 `CALENDAR/<64 hex>.TXT` and `BOOKMARK/<64 hex>.TXT` (SHA-256 of the account
 name; `kernel/apps/user_scope.h`). They are loaded when the

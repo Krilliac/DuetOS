@@ -148,6 +148,37 @@ paint order is:
 17. Tooltips
 18. Modal dialog
 19. Caret and caption overlays
+
+**Input follows the paint order.** The overlay painted last at a point is
+the one the user sees there, so it is the one that gets the press, the wheel
+and the keys, and nothing under it sees the pointer.
+`kernel/drivers/video/overlay_order.h` holds the order of the overlays that
+take input (Aero start menu, the popup layer with the Duet start menu, Quake
+shell, on-screen keyboard; the modal dialog is above all and asked first), and
+the readers in `boot_tasks.cpp` ask it before a lower overlay acts:
+
+- `OverlayCoveredAt(layer, x, y)`: an overlay painted above `layer` covers the
+  point. The start-menu and Quake-shell press, wheel and hover blocks stand
+  down, so a tap on an on-screen key types that key instead of firing the
+  start-menu tile hidden under it, and it does not dismiss the menu or the
+  console either.
+- `OverlayKeyboardTakenAbove(layer)`: the Quake shell has the keyboard when it
+  is down over a start menu.
+- `OverlayHidesPointAt(x, y)`: the one gate for PE windows and native apps. A
+  modal overlay is open (`ShellOverlayIsOpen`), or the Quake shell or the
+  on-screen keyboard covers the point.
+- `ShellPressLatch`: a press the shell took (an overlay, the taskbar, window
+  chrome) stays the shell's until the button comes up. Apps derive a press
+  from their own previous-button bit, so without it a click that closed a menu
+  read as a press in the window behind it one packet later. An app that held
+  a press before an overlay opened still gets its release.
+
+The Quake shell and the other overlays are also never left open together:
+`QuakeShellToggleExclusive` (Win+\`, the palette) closes them when the shell
+opens, and `CloseOverlaysForQuickLauncher` (every start menu and launcher
+open path) closes the shell. `TrackPopupMenu` closes an open start menu before
+its popup opens. Behaviour test: `tests/host/test_overlay_input_order.cpp`,
+which runs the readers' own blocks over stand-in surfaces.
 20. Cursor
 
 The order is **fixed**: changing it requires a corresponding update
