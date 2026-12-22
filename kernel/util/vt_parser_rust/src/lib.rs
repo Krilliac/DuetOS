@@ -716,6 +716,29 @@ mod tests {
     }
 
     #[test]
+    fn osc_number_beyond_u32_saturates() {
+        // The kernel builds with overflow checks and panic = "abort", so an
+        // overflow here would stop the machine on a program's output.
+        let long = [b'9'; MAX_OSC_LEN];
+        let cases: [(&[u8], u32); 4] = [
+            (b"4294967295", u32::MAX),
+            (b"4294967296", u32::MAX),
+            (b"99999999990", u32::MAX),
+            (&long, u32::MAX),
+        ];
+        for (digits, want) in cases {
+            let cap = Capture::new();
+            let mut p = new_parser(&cap);
+            feed(&mut p, b"\x1b]");
+            feed(&mut p, digits);
+            feed(&mut p, b";x\x07");
+            let calls = cap.osc_calls.borrow();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].0, want);
+        }
+    }
+
+    #[test]
     fn osc_truncation_on_oversize() {
         let cap = Capture::new();
         let mut p = new_parser(&cap);
