@@ -285,6 +285,11 @@ sealed `SourceImage`/`LoadPlan` KObject kinds in `duet_kobject_type` for
 `displayd`) do not exist yet. `netd` declares READY only after `listen()`.
 `registryd` still exits 73 without declaring anything.
 
+A parked service costs no timer wake-ups and no engine storage: it frees the
+self-check engine with `duet_vm_free` and calls `duet_park_forever`, an
+infinite `SYS_WAIT_MULTI` on the current-process pseudo-handle. That wait is
+cancellable, so `svc stop` still ends the process.
+
 ### Start order is not serving
 
 A manifest `dependencies` edge is a **start-order** edge. It is satisfied once

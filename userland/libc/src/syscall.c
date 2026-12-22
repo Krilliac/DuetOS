@@ -113,6 +113,7 @@ long duet_spawn_ex(const char* path, unsigned long flags, const duet_spawn_stdio
 #ifdef DUET_LIBC_HOST_TEST
 extern long duet_libc_host_process_query_info(unsigned long proc_handle, unsigned long info_class, void* buf,
                                               unsigned long buf_len, unsigned int* out_retlen);
+extern void duet_libc_host_sleep_ms(unsigned long ms);
 extern long duet_libc_host_wait_handles(unsigned long count, const unsigned long* handles, int wait_all,
                                         unsigned int timeout_ms);
 #endif
@@ -498,9 +499,28 @@ void exit(int code)
 
 void duet_sleep_ms(unsigned long ms)
 {
+#ifdef DUET_LIBC_HOST_TEST
+    duet_libc_host_sleep_ms(ms);
+#else
     long rv;
     __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long)DUET_SYS_SLEEP_MS), "D"(ms) : "memory", "rcx", "r11");
     (void)rv;
+#endif
+}
+
+void duet_park_forever(void)
+{
+    /* The current-process pseudo-handle is never signaled to its own caller,
+     * so an infinite wait on it costs no timer wake-up and still ends when the
+     * process is killed. */
+    const unsigned long self = ~0UL;
+    for (;;)
+    {
+        /* The wait cannot return for this handle. Should a kernel refuse it,
+         * sleep rather than spin. */
+        (void)duet_wait_handles(1, &self, 0, DUET_WAIT_INFINITE);
+        duet_sleep_ms(1000UL);
+    }
 }
 
 long duet_socket_op(long op, long a1, long a2, long a3, long a4, long a5)

@@ -23,6 +23,7 @@
 
 /* Linked from duet_libc_syscall_host (userland/libc/src/syscall.c). */
 int duet_process_wait(unsigned long proc_handle, unsigned int* out_exit_code);
+void duet_park_forever(void);
 
 /* -------------------------------------------------------------------------
  * Mock kernel SYS_PROCESS_QUERY_INFO, SYS_WAIT_MULTI and duet_sleep_ms for
@@ -127,6 +128,8 @@ long duet_libc_host_wait_handles(unsigned long count, const unsigned long* handl
     g_wait.wait_timeout_ms = timeout_ms;
     if (g_wait.wait_result == 0)
         g_wait.polls_seen = g_wait.polls_until_exit; /* the child has ended */
+    if (g_wait.wait_calls >= 3)
+        longjmp(g_wait.hang_jmp, 1); /* only duet_park_forever waits this often */
     return g_wait.wait_result;
 }
 
@@ -252,6 +255,19 @@ static void test_process_wait(void)
     {
         check(0, "class-0 query failure hung");
     }
+}
+
+static void test_park_forever(void)
+{
+    /* One infinite wait on the current-process pseudo-handle; no sleeping
+     * while the wait holds, and no spinning if the kernel were to refuse it. */
+    reset_wait(0UL, 0, 0u);
+    if (setjmp(g_wait.hang_jmp) == 0)
+        duet_park_forever();
+    check(g_wait.wait_calls == 3, "park waits again if a wait ever returns");
+    check(g_wait.wait_handle == ~0UL, "park waits on the current-process pseudo-handle");
+    check(g_wait.wait_timeout_ms == 0xFFFFFFFFu, "park has no timeout");
+    check(g_wait.sleep_calls == 2, "park backs off instead of spinning on a returning wait");
 }
 
 /* -------------------------------------------------------------------------
@@ -431,6 +447,7 @@ static void test_real_crt0_execution(void)
 int main(void)
 {
     test_process_wait();
+    test_park_forever();
 #if defined(__x86_64__) && defined(DUET_CRT0_EXEC_TEST)
     test_real_crt0_execution();
 #endif
