@@ -154,8 +154,8 @@ The readiness check never connects, because the GDB stub accepts one
 client and a connection probe would consume Visual Studio's slot.
 
 Wire it as a preLaunch task: copy the `tasks.vs.json` snippet
-documented at the top of
-[`tools/vmm/launch.vs.json`](../../tools/vmm/launch.vs.json)
+from the
+repo-root [`launch.vs.json`](../../launch.vs.json)
 into the per-user (git-ignored) `.vs/tasks.vs.json`, add
 `"preLaunchTask": "start-duetos-vmm"` to the **"DuetOS: Attach
 (in-house VMM, tcp:1234)"** config, and F5. Without the task: run

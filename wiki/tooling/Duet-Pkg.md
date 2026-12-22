@@ -250,12 +250,11 @@ implementation until the on-target port reaches feature parity.
 
 All seven planned host-side phases are complete. Future work:
 
-- Userland libc socket wrappers + HTTP/1.1 client in
-  `userland/native-apps/duet-pkg/` so the on-target binary can
-  fetch packages without TLS.
-- Wire `kernel/crypto/rsa.cpp` to userland via a syscall so
-  on-target signature verification can land without porting
-  bigint to userland.
+- HTTP/1.1 client in `userland/native-apps/duet-pkg/` on top of
+  `<duet/socket.h>`, so the on-target binary can fetch packages
+  without TLS.
+- Expose `kernel/crypto/ed25519.cpp` (`Ed25519Verify`) to userland
+  through a syscall so on-target signature verification can land.
 - A native HLSL-aware build system for DirectX-bearing packages
   (depends on the Win32 graphics track).
 - Mirror lists + per-package signature counts.

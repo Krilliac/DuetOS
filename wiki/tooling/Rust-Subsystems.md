@@ -264,10 +264,12 @@ The repository now has one shared Rust foundation **and actual Rust subsystem co
   unaligned next-offsets, and the all-zero "no ext caps"
   sentinel are clamped to end-of-list. `kernel/drivers/pci/pci.cpp`
   materialises the device's standard config into a 256-byte
-  buffer and routes `PciFindCapability` through the crate. The
-  new `PciFindExtCapability` entry point is ready for the
-  MMCONFIG-routed read primitive that a future PCIe driver
-  needing AER / SR-IOV / ATS will add.
+  buffer and routes `PciFindCapability` through the crate.
+  `PciFindExtCapability` is a bounded C++ walk over
+  `PciConfigReadExt32`, used for Resizable BAR; the crate's
+  extended-list walker has no kernel caller.
+- `/kernel/drivers/iommu/dmar_rust/` parses the Intel DMAR table.
+- `/kernel/drivers/iommu/ivrs_rust/` parses the AMD IVRS table.
 - `/kernel/mm/multiboot2_rust/` (`duetos_multiboot2`) validates
   the Multiboot2 info-structure header and walks the tag list +
   the mmap entry array. The bootloader-controlled `total_size`

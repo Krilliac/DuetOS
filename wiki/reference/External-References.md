@@ -88,7 +88,7 @@ wiki.
 | [Ext2](https://wiki.osdev.org/Ext2) | [ext4](../filesystem/ext4.md) | Necessary background for ext4 |
 | [NTFS](https://wiki.osdev.org/NTFS) | [NTFS](../filesystem/NTFS.md) | MFT, attribute records, $Bitmap / $LogFile semantics |
 
-### Win32 / PE — `subsystems/win32/`, `kernel/loader/`
+### Win32 / PE — `kernel/subsystems/win32/`, `kernel/loader/`
 
 | OSDev page | DuetOS wiki | What's useful |
 |---|---|---|

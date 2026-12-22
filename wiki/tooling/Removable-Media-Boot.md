@@ -137,11 +137,14 @@ operator-controlled firmware configuration that permits the unsigned loader.
 ## Relationship to the installer
 
 This artifact closes a host-tooling gap: DuetOS can now produce and test a
-removable UEFI image without touching a disk.  It does not make
-`kernel/fs/installer.cpp` self-booting.  The in-OS installer still needs to
-install supported GRUB boot artifacts (or the direct UEFI loader must complete
-its ELF segment load, `ExitBootServices`, versioned `BootInfo`, and kernel
-handoff work).
+removable UEFI image without touching a disk.
+
+The in-OS installer writes a GRUB x86_64-efi image to
+`/EFI/BOOT/BOOTX64.EFI` on the ESP, so an installed disk boots on UEFI
+firmware (`tools/test/installer-uefi-boot-smoke.sh`, CI job
+`installer-uefi-smoke`). It needs a kernel built with
+`DUETOS_INSTALLER_KERNEL_EMBED=ON`. It does not use the experimental
+direct loader.
 
 ## Wave 23 Boot Profiles, Safety Cmdline, & Bare-Metal Recon
 
