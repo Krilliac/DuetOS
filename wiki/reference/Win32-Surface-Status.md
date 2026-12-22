@@ -3153,8 +3153,11 @@ CreateSamplerState, 29 CheckFormatSupport, 30
 CheckMultisampleQualityLevels, 33 CheckFeatureSupport, 37
 GetFeatureLevel, 40 GetImmediateContext.
 
-STUB: 4 CreateTexture1D, 6 CreateTexture3D, 7
-CreateShaderResourceView, 8 CreateUnorderedAccessView,
+REAL with a GAP (only subresource 0 is stored, see `// GAP:` in
+`d3d11.c`): 4 CreateTexture1D, 5 CreateTexture2D, 6 CreateTexture3D.
+Host test: `test_d3d11_texture_storage`.
+
+STUB: 7 CreateShaderResourceView, 8 CreateUnorderedAccessView,
 10 CreateDepthStencilView, 13 CreateGeometryShader,
 14 CreateGeometryShaderWithStreamOutput, 16 CreateHullShader,
 17 CreateDomainShader, 18 CreateComputeShader, 19

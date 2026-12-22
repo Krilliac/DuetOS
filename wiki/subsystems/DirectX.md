@@ -260,6 +260,15 @@ DXBC-shaped blob, but the d3d11/d3d12 draw path ignores the
 bytecode on BOTH back ends — the Vulkan path is fixed-function
 pass-through too (app HLSL is still not executed).
 
+D3D11 texture storage: a texture has the width, height (up to 16384),
+format and level count of its descriptor, or `CreateTexture*` fails;
+nothing is clamped. Formats of four bytes per texel live in the BGRA8
+surface the rasteriser uses. Every other format has a second store at
+its own pitch for `Map`, `UpdateSubresource` and the copies, and samples
+as black. GAP: mip levels, array slices and volume slices above the
+first have no storage: `Map` returns a failure and uploads to them are
+dropped.
+
 D3D11 Vulkan back-end limits (v0):
 
 - **One backend per process** — the first vk-eligible swap chain

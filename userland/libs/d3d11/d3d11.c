@@ -327,7 +327,58 @@ typedef struct ID3D11Texture2DImpl
      * which refuses ResizeBuffers while a bridge lives -- outlasts every
      * view that draws into `bb`. NULL for textures that own `bb`. */
     void* keepalive;
+    /* What the descriptor asked for. Only subresource 0 has storage. */
+    UINT mip_levels;
+    UINT array_size;
+    UINT depth; /* slices of a Texture3D, else 1 */
+    /* Texels of a format that is not four bytes wide, at their own pitch. The
+     * rasteriser reads and paints `bb`, always four bytes per texel, so such a
+     * format cannot live there. NULL for the four-byte formats. */
+    DxBackBuffer* raw;
 } ID3D11Texture2DImpl;
+
+/* Storage unit of a DXGI format: bytes per texel, or per 4 x 4 block for the BC
+ * formats. Returns 0 for formats a texture cannot have here (R1, video). */
+static D11_COLD UINT d11_format_unit(UINT format, UINT* block)
+{
+    static const struct
+    {
+        BYTE last; /* highest DXGI_FORMAT value of the run */
+        BYTE bytes;
+        BYTE block;
+    } kRuns[] = {
+        {4, 16, 1},  /* R32G32B32A32 */
+        {8, 12, 1},  /* R32G32B32 */
+        {22, 8, 1},  /* R16G16B16A16, R32G32, R32G8X24 / D32_FLOAT_S8X24 */
+        {47, 4, 1},  /* R10G10B10A2 .. R24G8 / D24_UNORM_S8, incl. D32_FLOAT */
+        {59, 2, 1},  /* R8G8, R16 / D16 */
+        {65, 1, 1},  /* R8, A8 */
+        {66, 0, 1},  /* R1 */
+        {67, 4, 1},  /* R9G9B9E5 */
+        {69, 2, 1},  /* R8G8_B8G8, G8R8_G8B8 */
+        {72, 8, 4},  /* BC1 */
+        {78, 16, 4}, /* BC2, BC3 */
+        {81, 8, 4},  /* BC4 */
+        {84, 16, 4}, /* BC5 */
+        {86, 2, 1},  /* B5G6R5, B5G5R5A1 */
+        {93, 4, 1},  /* B8G8R8A8, B8G8R8X8, R10G10B10_XR_BIAS_A2 */
+        {99, 16, 4}, /* BC6H, BC7 */
+        {114, 0, 1}, /* video formats */
+        {115, 2, 1}, /* B4G4R4A4 */
+    };
+    *block = 1u;
+    if (format == 0u)
+        return 4u; /* DXGI_FORMAT_UNKNOWN: treated as BGRA8 */
+    for (UINT i = 0u; i < (UINT)(sizeof(kRuns) / sizeof(kRuns[0])); ++i)
+    {
+        if (format <= kRuns[i].last)
+        {
+            *block = kRuns[i].block;
+            return kRuns[i].bytes;
+        }
+    }
+    return 0u;
+}
 
 struct ID3D11Texture2DVtbl
 {
@@ -370,6 +421,7 @@ static ULONG tx_Release(ID3D11Texture2DImpl* self)
             dx_heap_free(self->stencil);
         if (self->owns_bb && self->bb)
             d3d11_bb_destroy(self->bb);
+        d3d11_bb_destroy(self->raw);
         if (self->keepalive)
         {
             typedef ULONG (*PFN_Unk)(void*);
@@ -436,8 +488,8 @@ static D11_COLD void tx_GetDesc(ID3D11Texture2DImpl* self, void* desc)
     UINT h = self->bb ? self->bb->height : 0;
     *(UINT*)(d + 0) = w;
     *(UINT*)(d + 4) = h;
-    *(UINT*)(d + 8) = 1;             /* MipLevels */
-    *(UINT*)(d + 12) = 1;            /* ArraySize */
+    *(UINT*)(d + 8) = self->mip_levels;
+    *(UINT*)(d + 12) = self->array_size;
     *(UINT*)(d + 16) = self->format; /* Format */
     *(UINT*)(d + 20) = 1;            /* SampleCount */
     *(UINT*)(d + 28) = 0;            /* Usage = D3D11_USAGE_DEFAULT */
@@ -469,6 +521,9 @@ static ID3D11Texture2DImpl* tex_wrap(DxBackBuffer* bb, BOOL owns)
     t->bb = bb;
     t->owns_bb = owns;
     t->format = 87; /* DXGI_FORMAT_B8G8R8A8_UNORM */
+    t->mip_levels = 1;
+    t->array_size = 1;
+    t->depth = 1;
     return t;
 }
 
@@ -3885,11 +3940,89 @@ static void ctx_DrawIndexedInstanced(ID3D11ContextImpl* self, UINT icount, UINT 
 #define D3D11_MAP_WRITE_DISCARD 4u
 #define D3D11_MAP_WRITE_NO_OVERWRITE 5u
 
+/* The bytes behind one subresource, in storage units: texels, or 4 x 4 blocks. */
+typedef struct D11TexStore
+{
+    BYTE* bytes;
+    UINT pitch;      /* bytes from one row of units to the next */
+    UINT cols, rows; /* units */
+    UINT unit;       /* bytes per unit */
+    UINT block;      /* texels per unit edge: 1 or 4 */
+} D11TexStore;
+
+/* Find the storage of subresource `sub` of a texture or a dxgi.dll back-buffer
+ * bridge. E_INVALIDARG when the object is neither or has no such subresource.
+ * A recorded Vulkan frame lands first, so the CPU sees it and a CPU write is not
+ * painted over by it later.
+ * GAP: mip levels above 0 and array slices above 0 have no storage (E_NOTIMPL);
+ * the callers without a result drop the data -- revisit when the rasteriser
+ * samples lower levels. */
+static D11_COLD HRESULT ctx_tex_store(void* resource, UINT sub, D11TexStore* out)
+{
+    DxBackBuffer* bb = NULL;
+    DxBackBuffer* raw = NULL;
+    UINT format = 87u, count = 1u;
+    if (*(const void* const*)resource == (const void*)&g_tx_vtbl)
+    {
+        ID3D11Texture2DImpl* t = (ID3D11Texture2DImpl*)resource;
+        bb = t->bb;
+        raw = t->raw;
+        format = t->format;
+        count = t->mip_levels * t->array_size;
+    }
+    else
+    {
+        DxTex2DBridge* br = (DxTex2DBridge*)resource;
+        if (br->magic == DX_TEX2D_BRIDGE_MAGIC && br->bb && br->bb->magic == DX_BB_MAGIC)
+            bb = br->bb;
+    }
+    if (!bb || !bb->pixels || sub >= count)
+        return DX_E_INVALIDARG;
+    if (sub != 0u)
+        return DX_E_NOTIMPL;
+    d3d11_vk_flush_and_sync(bb);
+    out->unit = 4u;
+    out->block = 1u;
+    out->bytes = bb->pixels;
+    out->pitch = bb->pitch_bytes;
+    if (raw)
+    {
+        out->unit = d11_format_unit(format, &out->block);
+        out->bytes = raw->pixels;
+        out->pitch = raw->pitch_bytes;
+    }
+    out->cols = (bb->width + out->block - 1u) / out->block;
+    out->rows = (bb->height + out->block - 1u) / out->block;
+    return DX_S_OK;
+}
+
+/* D3D11_BOX {left, top, front, right, bottom, back} to storage units, or the
+ * whole subresource without one. 0 when it is empty or leaves the texture. */
+static D11_COLD int d11_box_units(const D11TexStore* st, const void* box, UINT* x0, UINT* y0, UINT* x1, UINT* y1)
+{
+    *x0 = 0u;
+    *y0 = 0u;
+    *x1 = st->cols;
+    *y1 = st->rows;
+    if (box)
+    {
+        const UINT* b = (const UINT*)box;
+        if (b[2] != 0u || b[0] % st->block != 0u || b[1] % st->block != 0u)
+            return 0;
+        if (b[3] > st->cols * st->block || b[4] > st->rows * st->block)
+            return 0;
+        *x0 = b[0] / st->block;
+        *y0 = b[1] / st->block;
+        *x1 = (b[3] + st->block - 1u) / st->block;
+        *y1 = (b[4] + st->block - 1u) / st->block;
+    }
+    return *x0 < *x1 && *y0 < *y1;
+}
+
 static D11_COLD HRESULT ctx_Map(ID3D11ContextImpl* self, void* resource, UINT sub, UINT map_type, UINT flags,
                                 void* mapped)
 {
     (void)self;
-    (void)sub;
     (void)flags;
     if (!mapped)
         return DX_E_POINTER;
@@ -3911,40 +4044,23 @@ static D11_COLD HRESULT ctx_Map(ID3D11ContextImpl* self, void* resource, UINT su
         *(UINT*)(m + 12) = b->bytes;
         return DX_S_OK;
     }
-    if (vt == (const void*)&g_tx_vtbl)
-    {
-        /* WRITE_NO_OVERWRITE is buffer-only per D3D11 spec —
-         * texture mappings legitimately need a rename when the GPU
-         * is reading, so the NO_OVERWRITE shortcut doesn't apply. */
-        if (map_type == D3D11_MAP_WRITE_NO_OVERWRITE)
-            return DX_E_INVALIDARG;
-        ID3D11Texture2DImpl* t = (ID3D11Texture2DImpl*)resource;
-        if (!t->bb)
-            return DX_E_INVALIDARG; /* texture is detached from a back-buffer surface */
-        /* Vulkan path: CPU readback must see the recorded frame.
-         * Submit the open tape and sync the kernel-painted backing
-         * into bb->pixels before handing the pointer out (dx_demo
-         * reads the back buffer without ever calling Present). */
-        d3d11_vk_flush_and_sync(t->bb);
-        *(void**)(m + 0) = t->bb->pixels;
-        *(UINT*)(m + 8) = t->bb->pitch_bytes;
-        *(UINT*)(m + 12) = t->bb->buffer_bytes;
-        return DX_S_OK;
-    }
-    {
-        DxTex2DBridge* br = (DxTex2DBridge*)resource;
-        if (br->magic == DX_TEX2D_BRIDGE_MAGIC && br->bb && br->bb->magic == DX_BB_MAGIC)
-        {
-            if (map_type == D3D11_MAP_WRITE_NO_OVERWRITE)
-                return DX_E_INVALIDARG;
-            d3d11_vk_flush_and_sync(br->bb);
-            *(void**)(m + 0) = br->bb->pixels;
-            *(UINT*)(m + 8) = br->bb->pitch_bytes;
-            *(UINT*)(m + 12) = br->bb->buffer_bytes;
-            return DX_S_OK;
-        }
-    }
-    return DX_E_INVALIDARG;
+    /* WRITE_NO_OVERWRITE is buffer-only per D3D11 spec — texture mappings
+     * legitimately need a rename when the GPU is reading, so the NO_OVERWRITE
+     * shortcut doesn't apply. */
+    if (map_type == D3D11_MAP_WRITE_NO_OVERWRITE)
+        return DX_E_INVALIDARG;
+    D11TexStore st;
+    const HRESULT hr = ctx_tex_store(resource, sub, &st);
+    if (hr != DX_S_OK)
+        return hr;
+    /* DepthPitch promises that slice z starts at z * DepthPitch. Only the first
+     * slice exists, so a volume cannot be mapped. */
+    if (vt == (const void*)&g_tx_vtbl && ((ID3D11Texture2DImpl*)resource)->depth > 1u)
+        return DX_E_NOTIMPL;
+    *(void**)(m + 0) = st.bytes;
+    *(UINT*)(m + 8) = st.pitch;
+    *(UINT*)(m + 12) = st.pitch * st.rows;
+    return DX_S_OK;
 }
 static D11_COLD void ctx_Unmap(ID3D11ContextImpl* self, void* resource, UINT sub)
 {
@@ -3960,27 +4076,29 @@ static D11_COLD void ctx_Unmap(ID3D11ContextImpl* self, void* resource, UINT sub
         ((ID3D11BufferImpl*)resource)->last_map_type = 0;
 }
 
-/* Extract DxBackBuffer* from an ID3D11Texture2DImpl or DxTex2DBridge. */
-static DxBackBuffer* ctx_bb_from_res(void* resource, UINT* out_format)
+/* Copy texels between two textures of the same unit size, clipped to dst. */
+static D11_COLD void ctx_copy_texels(void* dst, UINT dst_sub, UINT dst_x, UINT dst_y, void* src, UINT src_sub,
+                                     const void* src_box)
 {
-    if (!resource)
-        return NULL;
-    const void* vt = *(const void* const*)resource;
-    if (vt == (const void*)&g_tx_vtbl)
-    {
-        ID3D11Texture2DImpl* t = (ID3D11Texture2DImpl*)resource;
-        if (out_format)
-            *out_format = t->format;
-        return t->bb;
-    }
-    DxTex2DBridge* br = (DxTex2DBridge*)resource;
-    if (br->magic == DX_TEX2D_BRIDGE_MAGIC && br->bb && br->bb->magic == DX_BB_MAGIC)
-    {
-        if (out_format)
-            *out_format = br->format;
-        return br->bb;
-    }
-    return NULL;
+    D11TexStore d, st;
+    UINT x0, y0, x1, y1;
+    if (ctx_tex_store(dst, dst_sub, &d) != DX_S_OK || ctx_tex_store(src, src_sub, &st) != DX_S_OK)
+        return;
+    if (d.unit != st.unit || d.block != st.block || !d11_box_units(&st, src_box, &x0, &y0, &x1, &y1))
+        return;
+    dst_x /= d.block;
+    dst_y /= d.block;
+    if (dst_x >= d.cols || dst_y >= d.rows)
+        return;
+    UINT cw = x1 - x0;
+    UINT ch = y1 - y0;
+    if (cw > d.cols - dst_x)
+        cw = d.cols - dst_x;
+    if (ch > d.rows - dst_y)
+        ch = d.rows - dst_y;
+    for (UINT y = 0; y < ch; ++y)
+        dx_memcpy(d.bytes + (SIZE_T)(dst_y + y) * d.pitch + (SIZE_T)dst_x * d.unit,
+                  st.bytes + (SIZE_T)(y0 + y) * st.pitch + (SIZE_T)x0 * st.unit, (SIZE_T)cw * st.unit);
 }
 
 /* CopyResource(dst, src) — slot 47. */
@@ -3999,33 +4117,18 @@ static D11_COLD void ctx_CopyResource(ID3D11ContextImpl* self, void* dst, void* 
         dx_memcpy(db->storage, sb->storage, n);
         return;
     }
-    DxBackBuffer* dbb = ctx_bb_from_res(dst, NULL);
-    DxBackBuffer* sbb = ctx_bb_from_res(src, NULL);
-    if (dbb && sbb && dbb->pixels && sbb->pixels)
-    {
-        d3d11_vk_flush_and_sync(sbb);
-        UINT rows = dbb->height < sbb->height ? dbb->height : sbb->height;
-        UINT row_bytes = dbb->pitch_bytes < sbb->pitch_bytes ? dbb->pitch_bytes : sbb->pitch_bytes;
-        for (UINT y = 0; y < rows; ++y)
-            dx_memcpy(dbb->pixels + (SIZE_T)y * dbb->pitch_bytes, sbb->pixels + (SIZE_T)y * sbb->pitch_bytes,
-                      row_bytes);
-    }
+    if (dvt == (const void*)g_buf_vtbl || svt == (const void*)g_buf_vtbl)
+        return;
+    ctx_copy_texels(dst, 0, 0, 0, src, 0, NULL);
 }
 
 /* CopySubresourceRegion — slot 46. */
 static D11_COLD void ctx_CopySubresourceRegion(ID3D11ContextImpl* self, void* dst, UINT dst_sub, UINT dst_x, UINT dst_y,
                                                UINT dst_z, void* src, UINT src_sub, const void* src_box)
 {
-    (void)dst_sub;
-    (void)dst_z;
-    (void)src_sub;
+    (void)self;
     if (!dst || !src)
         return;
-    if (dst_x == 0 && dst_y == 0 && !src_box)
-    {
-        ctx_CopyResource(self, dst, src);
-        return;
-    }
     const void* dvt = *(const void* const*)dst;
     const void* svt = *(const void* const*)src;
     if (dvt == (const void*)g_buf_vtbl && svt == (const void*)g_buf_vtbl)
@@ -4047,33 +4150,9 @@ static D11_COLD void ctx_CopySubresourceRegion(ID3D11ContextImpl* self, void* ds
         }
         return;
     }
-    DxBackBuffer* dbb = ctx_bb_from_res(dst, NULL);
-    DxBackBuffer* sbb = ctx_bb_from_res(src, NULL);
-    if (dbb && sbb && dbb->pixels && sbb->pixels)
-    {
-        d3d11_vk_flush_and_sync(sbb);
-        UINT sx0 = 0, sy0 = 0, sx1 = sbb->width, sy1 = sbb->height;
-        if (src_box)
-        {
-            sx0 = *(const UINT*)((const BYTE*)src_box + 0);
-            sy0 = *(const UINT*)((const BYTE*)src_box + 4);
-            sx1 = *(const UINT*)((const BYTE*)src_box + 12);
-            sy1 = *(const UINT*)((const BYTE*)src_box + 16);
-        }
-        if (sx0 < sx1 && sy0 < sy1 && sx1 <= sbb->width && sy1 <= sbb->height && dst_x < dbb->width &&
-            dst_y < dbb->height)
-        {
-            UINT cw = sx1 - sx0;
-            UINT ch = sy1 - sy0;
-            if (dst_x + cw > dbb->width)
-                cw = dbb->width - dst_x;
-            if (dst_y + ch > dbb->height)
-                ch = dbb->height - dst_y;
-            for (UINT y = 0; y < ch; ++y)
-                dx_memcpy(dbb->pixels + (SIZE_T)(dst_y + y) * dbb->pitch_bytes + (SIZE_T)dst_x * 4u,
-                          sbb->pixels + (SIZE_T)(sy0 + y) * sbb->pitch_bytes + (SIZE_T)sx0 * 4u, (SIZE_T)cw * 4u);
-        }
-    }
+    if (dvt == (const void*)g_buf_vtbl || svt == (const void*)g_buf_vtbl || dst_z != 0u)
+        return;
+    ctx_copy_texels(dst, dst_sub, dst_x, dst_y, src, src_sub, src_box);
 }
 
 /* UpdateSubresource(resource, sub, box, src, srcRowPitch, srcDepthPitch) — slots 48 & 116. */
@@ -4081,7 +4160,6 @@ static D11_COLD void ctx_UpdateSubresource(ID3D11ContextImpl* self, void* resour
                                            const void* src, UINT row_pitch, UINT depth_pitch)
 {
     (void)self;
-    (void)sub;
     (void)depth_pitch;
     if (!resource || !src)
         return;
@@ -4100,30 +4178,15 @@ static D11_COLD void ctx_UpdateSubresource(ID3D11ContextImpl* self, void* resour
         dx_memcpy(b->storage, src, b->bytes);
         return;
     }
-    UINT fmt = 0;
-    DxBackBuffer* bb = ctx_bb_from_res(resource, &fmt);
-    if (bb && bb->pixels && (fmt == 28u || fmt == 29u || fmt == 87u || fmt == 91u))
-    {
-        UINT x0 = 0, y0 = 0, x1 = bb->width, y1 = bb->height;
-        if (box)
-        {
-            x0 = *(const UINT*)((const BYTE*)box + 0);
-            y0 = *(const UINT*)((const BYTE*)box + 4);
-            x1 = *(const UINT*)((const BYTE*)box + 12);
-            y1 = *(const UINT*)((const BYTE*)box + 16);
-        }
-        if (x0 < x1 && y0 < y1 && x1 <= bb->width && y1 <= bb->height)
-        {
-            UINT cw = x1 - x0;
-            UINT ch = y1 - y0;
-            UINT copy_bytes = cw * 4u;
-            UINT src_stride = row_pitch ? row_pitch : copy_bytes;
-            const BYTE* sp = (const BYTE*)src;
-            for (UINT y = 0; y < ch; ++y)
-                dx_memcpy(bb->pixels + (SIZE_T)(y0 + y) * bb->pitch_bytes + (SIZE_T)x0 * 4u,
-                          sp + (SIZE_T)y * src_stride, copy_bytes);
-        }
-    }
+    D11TexStore st;
+    UINT x0, y0, x1, y1;
+    if (ctx_tex_store(resource, sub, &st) != DX_S_OK || !d11_box_units(&st, box, &x0, &y0, &x1, &y1))
+        return;
+    const SIZE_T copy_bytes = (SIZE_T)(x1 - x0) * st.unit;
+    const SIZE_T src_stride = row_pitch ? (SIZE_T)row_pitch : copy_bytes;
+    for (UINT y = y0; y < y1; ++y)
+        dx_memcpy(st.bytes + (SIZE_T)y * st.pitch + (SIZE_T)x0 * st.unit,
+                  (const BYTE*)src + (SIZE_T)(y - y0) * src_stride, copy_bytes);
 }
 
 /* ClearState — slot 110. */
@@ -5025,6 +5088,65 @@ static D11_COLD HRESULT dev_CreateSamplerState(ID3D11DeviceImpl* self, const voi
     return DX_S_OK;
 }
 
+/* D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION */
+#define D11_MAX_TEXTURE_DIM 16384u
+
+/* Shared by the three CreateTexture calls. The texture has the size, format and
+ * level count of the descriptor, or it is not created.
+ * GAP: the rasteriser samples formats that are not four bytes per texel as black
+ * -- revisit with format conversion in dxbc_tex_fetch. */
+static D11_COLD HRESULT d11_create_texture(UINT w, UINT h, UINT depth, UINT mips, UINT array_size, UINT format,
+                                           const void* init, void** out)
+{
+    UINT block = 1u;
+    const UINT unit = d11_format_unit(format, &block);
+    if (w == 0)
+        w = 1;
+    if (h == 0)
+        h = 1;
+    if (array_size == 0)
+        array_size = 1;
+    if (w > D11_MAX_TEXTURE_DIM || h > D11_MAX_TEXTURE_DIM || depth > D11_MAX_TEXTURE_DIM || array_size > 2048u ||
+        unit == 0u)
+        return DX_E_INVALIDARG;
+    UINT full_chain = 1u;
+    for (UINT edge = (w > h ? w : h) | depth; edge > 1u; edge >>= 1)
+        ++full_chain;
+    if (mips > full_chain)
+        return DX_E_INVALIDARG;
+    DxBackBuffer* bb = d3d11_bb_create(NULL, w, h);
+    if (!bb)
+        return DX_E_OUTOFMEMORY;
+    ID3D11Texture2DImpl* t = tex_wrap(bb, /*owns_bb=*/1);
+    if (!t)
+    {
+        d3d11_bb_destroy(bb);
+        return DX_E_OUTOFMEMORY;
+    }
+    if (format != 0)
+        t->format = format;
+    t->mip_levels = mips ? mips : full_chain;
+    t->array_size = array_size;
+    t->depth = depth ? depth : 1u;
+    if (unit != 4u || block != 1u)
+    {
+        /* Rows rounded up to whole DWORDs, the unit d3d11_bb_create counts in. */
+        const UINT row_bytes = (w + block - 1u) / block * unit;
+        t->raw = d3d11_bb_create(NULL, (row_bytes + 3u) / 4u, (h + block - 1u) / block);
+        if (!t->raw)
+        {
+            tx_Release(t);
+            return DX_E_OUTOFMEMORY;
+        }
+    }
+    /* D3D11_SUBRESOURCE_DATA per subresource; the first one is level 0. */
+    const void* const pixels = init ? *(const void* const*)init : NULL;
+    if (pixels)
+        ctx_UpdateSubresource(NULL, t, 0, NULL, pixels, *(const UINT*)((const BYTE*)init + 8), 0);
+    *out = t;
+    return DX_S_OK;
+}
+
 /* CreateTexture2D(desc, initial, ppTexture) — slot 5. */
 static D11_COLD HRESULT dev_CreateTexture2D(ID3D11DeviceImpl* self, const void* desc, const void* init, void** out)
 {
@@ -5034,44 +5156,8 @@ static D11_COLD HRESULT dev_CreateTexture2D(ID3D11DeviceImpl* self, const void* 
     *out = NULL;
     if (!desc)
         return DX_E_INVALIDARG;
-    const BYTE* d = (const BYTE*)desc;
-    UINT w = *(const UINT*)(d + 0);
-    UINT h = *(const UINT*)(d + 4);
-    UINT format = *(const UINT*)(d + 16);
-    if (w == 0)
-        w = 1;
-    if (h == 0)
-        h = 1;
-    if (w > 1024)
-        w = 1024;
-    if (h > 1024)
-        h = 1024;
-    DxBackBuffer* bb = d3d11_bb_create(NULL, w, h);
-    if (!bb)
-        return DX_E_OUTOFMEMORY;
-    if (init && (format == 28 || format == 29 || format == 87 || format == 91))
-    {
-        const BYTE* src = *(const BYTE* const*)init;
-        UINT src_pitch = *(const UINT*)((const BYTE*)init + 8);
-        if (src)
-        {
-            if (src_pitch == 0)
-                src_pitch = w * 4;
-            UINT copy_row = src_pitch < bb->pitch_bytes ? src_pitch : bb->pitch_bytes;
-            for (UINT y = 0; y < h; ++y)
-                dx_memcpy(bb->pixels + (SIZE_T)y * bb->pitch_bytes, src + (SIZE_T)y * src_pitch, copy_row);
-        }
-    }
-    ID3D11Texture2DImpl* t = tex_wrap(bb, /*owns_bb=*/1);
-    if (!t)
-    {
-        d3d11_bb_destroy(bb);
-        return DX_E_OUTOFMEMORY;
-    }
-    if (format != 0)
-        t->format = format;
-    *out = t;
-    return DX_S_OK;
+    const UINT* d = (const UINT*)desc; /* Width, Height, MipLevels, ArraySize, Format */
+    return d11_create_texture(d[0], d[1], 1, d[2], d[3], d[4], init, out);
 }
 
 /* CreateRenderTargetView(resource, desc, ppRTV) — slot 9. */
@@ -5173,74 +5259,35 @@ static D11GenericIUnk* g_iunk_alloc(void)
 }
 
 /* CreateTexture1D(desc, initial, ppTexture) — slot 4.
- * DESC: { UINT Width(0); UINT MipLevels(4); UINT ArraySize(8); ... }
+ * DESC: { UINT Width(0); UINT MipLevels(4); UINT ArraySize(8); Format(12); ... }
  * v0 treats Texture1D as Texture2D with height=1, sharing the
  * tex_wrap COM object so SRV/UAV can attach to it identically. */
 static D11_COLD HRESULT dev_CreateTexture1D(ID3D11DeviceImpl* self, const void* desc, const void* init, void** out)
 {
     (void)self;
-    (void)init;
     if (!out)
         return DX_E_POINTER;
     *out = NULL;
     if (!desc)
         return DX_E_INVALIDARG;
-    const BYTE* d = (const BYTE*)desc;
-    UINT w = *(const UINT*)(d + 0);
-    if (w == 0)
-        w = 1;
-    if (w > 1024)
-        w = 1024;
-    DxBackBuffer* bb = d3d11_bb_create(NULL, w, 1);
-    if (!bb)
-        return DX_E_OUTOFMEMORY;
-    ID3D11Texture2DImpl* t = tex_wrap(bb, /*owns_bb=*/1);
-    if (!t)
-    {
-        d3d11_bb_destroy(bb);
-        return DX_E_OUTOFMEMORY;
-    }
-    *out = t;
-    return DX_S_OK;
+    const UINT* d = (const UINT*)desc;
+    return d11_create_texture(d[0], 1, 1, d[1], d[2], d[3], init, out);
 }
 
 /* CreateTexture3D(desc, initial, ppTexture) — slot 6.
- * DESC: { UINT Width(0); UINT Height(4); UINT Depth(8); ... }
- * v0 collapses to 2D (width × height) — the depth dimension isn't
- * wired into the back-buffer / scanout path. Most callers that
- * create a 3D texture for volumetric effects fall back to 2D
- * rendering when the SRV they bind reports no 3D slice. */
+ * DESC: { UINT Width(0); UINT Height(4); UINT Depth(8); MipLevels(12); Format(16); ... }
+ * GAP: only the first depth slice is stored, uploads to the others are dropped and
+ * Map refuses a volume -- revisit when the rasteriser can sample one. */
 static D11_COLD HRESULT dev_CreateTexture3D(ID3D11DeviceImpl* self, const void* desc, const void* init, void** out)
 {
     (void)self;
-    (void)init;
     if (!out)
         return DX_E_POINTER;
     *out = NULL;
     if (!desc)
         return DX_E_INVALIDARG;
-    const BYTE* d = (const BYTE*)desc;
-    UINT w = *(const UINT*)(d + 0);
-    UINT h = *(const UINT*)(d + 4);
-    if (w == 0)
-        w = 1;
-    if (h == 0)
-        h = 1;
-    if (w > 1024)
-        w = 1024;
-    if (h > 1024)
-        h = 1024;
-    DxBackBuffer* bb = d3d11_bb_create(NULL, w, h);
-    if (!bb)
-        return DX_E_OUTOFMEMORY;
-    ID3D11Texture2DImpl* t = tex_wrap(bb, /*owns_bb=*/1);
-    if (!t)
-    {
-        d3d11_bb_destroy(bb);
-        return DX_E_OUTOFMEMORY;
-    }
-    *out = t;
-    return DX_S_OK;
+    const UINT* d = (const UINT*)desc;
+    return d11_create_texture(d[0], d[1], d[2], d[3], 1, d[4], init, out);
 }
 
 /* CreateShaderResourceView / CreateUnorderedAccessView /
