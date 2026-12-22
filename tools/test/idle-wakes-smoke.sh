@@ -8,9 +8,9 @@
 #     [I] kheartbeat : task_wakes_top   wakes="tcp-timer=100 serial-input=250 ..."
 #
 # Each task in IDLE_TASKS must stay at or under IDLE_MAX wakes per 5 s beat in
-# the quietest of the last IDLE_BEATS beats. The line lists only the busiest
-# eight tasks, so a task that is not on it is judged by the smallest count that
-# is: absent means "at most that many". A boot without the line, or without the
+# the worst of the last IDLE_BEATS beats. The line lists only the busiest tasks
+# (kTopTasks in kernel/diag/wake_rate.h), so a task that is not on it is judged
+# by the smallest count that is: absent means "at most that many". A boot without the line, or without the
 # device's own attach marker, is a failure, never a pass.
 #
 # Run from repo root:

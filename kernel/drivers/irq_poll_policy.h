@@ -16,7 +16,7 @@
  * again AFTER the drain is what keeps an interrupt that is merely late (the
  * event landed just as the timeout fired) from counting as a miss.
  *
- * Pure and host-tested (tests/host/test_irq_poll_policy.cpp). Owned by the one
+ * Pure and host-tested (tests/host/test_irq_poll_gate.cpp). Owned by the one
  * draining task; never touched from interrupt context.
  */
 
