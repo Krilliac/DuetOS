@@ -865,9 +865,14 @@ u32 E1000DrainRx(E1000Ctx& ctx, u32 budget_packets)
     if (E1000IsGone(ctx) || !DriverOperationGateIsOpen(&ctx.operations) || !E1000AcquireOperation(ctx))
         return 0;
     // Forget the cause of the frames this pass is about to take. One that lands
-    // later latches it again, and unmasking then raises the interrupt.
+    // later latches it again, and unmasking then raises the interrupt. The read
+    // pushes the posted write out first: still on its way, it could wipe the
+    // cause of a frame that lands after the ring was seen empty.
     if (ctx.msix_vector != 0)
+    {
         E1000Write(ctx, kE1000RegIcr, kE1000IntRxQ0);
+        (void)E1000Read(ctx, kE1000RegStatus);
+    }
     u32 drained = 0;
     for (u32 checked = 0; checked < kE1000RxRingSlots; ++checked)
     {

@@ -215,6 +215,9 @@ class DriverWorkerLifecycleContractTests(unittest.TestCase):
             "DmaSyncForDevice",
             "kE1000RegRdt",
         )
+        # The cause is cleared, and the posted clear flushed by a read, before
+        # the first look at the ring.
+        ordered(drain, "kE1000RegIcr, kE1000IntRxQ0", "E1000Read(ctx, kE1000RegStatus)", "d.status")
 
     def test_pci_and_dma_teardown_is_fail_closed(self) -> None:
         bring_up = function_body(self.net, "E1000BringUp")
