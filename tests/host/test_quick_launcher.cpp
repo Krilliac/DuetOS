@@ -96,7 +96,7 @@ void TestBuiltInCatalogAndActions()
     // Every ThemeRole app + bespoke viewer + Settings panel + desktop applet present.
     const char* expected_apps[] = {
         "Calculator",
-        "Notepad",
+        "Notes",
         "Task Manager",
         "Kernel Log",
         "Files",
@@ -222,7 +222,7 @@ void TestOpenWindowsAndCapacityBounds()
     CHECK(s.MatchedItem(1)->kind == QuickLaunchKind::Window && StrEq(s.MatchedItem(1)->title, "Browser"));
     CHECK(StrEq(s.MatchedItem(1)->subtitle, "Open Window - Jump"));
     CHECK(s.MatchedItem(2)->kind == QuickLaunchKind::Window && StrEq(s.MatchedItem(2)->title, "Files"));
-    CHECK(StrEq(s.MatchedItem(2)->subtitle, "Minimized - Restore"));
+    CHECK(StrEq(s.MatchedItem(2)->subtitle, "Minimized"));
     CHECK(s.MatchedItem(2)->window_minimized);
 
     // Search jumps directly to minimized PE window.

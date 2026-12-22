@@ -57,7 +57,7 @@ top), 500 px wide, the same size whether or not a query is typed:
   menu and the Quick Launcher copy from when they open. No path is named in
   the catalog itself, so nothing is offered that the drive does not hold.
 - **Windows.** A visible window is listed. A hidden one is listed as
-  "Minimized - Restore" only when the user minimized it (the Alt+Tab
+  "Minimized" only when the user minimized it (the Alt+Tab
   minimized set) or a ring-3 program owns it (`QuickLaunchListsWindow`).
   The kernel's own app windows are registered hidden at boot, with or
   without a ThemeRole; they are apps in the list above, not windows.

@@ -145,7 +145,7 @@ struct QuickLauncherCatalogSpec
 // sub-panels, 4 interactive desktop applets, and the on-screen keyboard).
 inline constexpr QuickLauncherCatalogSpec kQuickLaunchBuiltInApps[] = {
     {"Calculator", "Built-in App", "calc math arithmetic numbers", QuickLaunchCommand::OpenRoleApp, 0U, 100U},
-    {"Notepad", "Built-in App", "notes text editor write memo", QuickLaunchCommand::OpenRoleApp, 1U, 101U},
+    {"Notes", "Built-in App", "notepad text editor write memo", QuickLaunchCommand::OpenRoleApp, 1U, 101U},
     {"Task Manager", "System Tool", "taskman processes cpu kill memory", QuickLaunchCommand::OpenRoleApp, 2U, 102U},
     {"Kernel Log", "System Tool", "klog logview dmesg diagnostics", QuickLaunchCommand::OpenRoleApp, 3U, 103U},
     {"Files", "Built-in App", "file manager explorer disk ramfs trash folder", QuickLaunchCommand::OpenRoleApp, 4U,
@@ -1041,8 +1041,8 @@ struct QuickLauncherLayout
 /// one only when it really is minimized: the user minimized it (the
 /// Alt+Tab minimized set) or a ring-3 program owns it. The kernel registers
 /// its own app windows hidden at boot and hides them again on close; those
-/// are apps the catalog already lists, and offering them as "Minimized -
-/// Restore" put every unopened app in the results twice.
+/// are apps the catalog already lists, and offering them as "Minimized"
+/// put every unopened app in the results twice.
 [[nodiscard]] constexpr bool QuickLaunchListsWindow(bool visible, bool user_minimized, bool ring3_owned) noexcept
 {
     return visible || user_minimized || ring3_owned;
@@ -1112,7 +1112,7 @@ class QuickLauncherCoreState
         }
         else if (!visible)
         {
-            detail::StrCopy(it.subtitle, kQuickLauncherSubtitleCap, "Minimized - Restore");
+            detail::StrCopy(it.subtitle, kQuickLauncherSubtitleCap, "Minimized");
             detail::StrCopy(it.keywords, kQuickLauncherKeywordsCap, "window minimized hidden restore jump");
         }
         else
