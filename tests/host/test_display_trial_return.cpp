@@ -70,6 +70,7 @@ u32 g_set_mode_calls = 0;
 std::string g_last_toast;
 bool g_last_toast_is_warning = false;
 u32 g_last_toast_ttl = 0;
+u32 g_toast_passes_left = 0; // a toast lives for this many compose passes (NotifyRedraw)
 u32 g_condvar_signals = 0;
 u32 g_desktop_composes = 0;
 u32 g_login_repaints = 0;
@@ -259,6 +260,7 @@ void NotifyShowKindFor(const char* text, NotifyKind kind, u32 ttl_ticks)
     g_last_toast = text;
     g_last_toast_is_warning = kind == NotifyKind::Warning;
     g_last_toast_ttl = ttl_ticks;
+    g_toast_passes_left = ttl_ticks;
 }
 void NotifyShow(const char* text)
 {
@@ -453,6 +455,10 @@ void DesktopCompose(u32, void*)
 {
     ++g_desktop_composes;
     g_old_frame_on_screen = false;
+    if (g_toast_passes_left > 0u)
+    {
+        --g_toast_passes_left;
+    }
 }
 const Theme& ThemeCurrent()
 {
@@ -970,6 +976,7 @@ void ResetAll()
     g_set_mode_fails = false;
     g_set_mode_calls = 0;
     g_last_toast.clear();
+    g_toast_passes_left = 0;
     g_desktop_composes = 0;
     g_login_repaints = 0;
     g_double_click_ticks = 50;
@@ -1562,6 +1569,20 @@ void TestTheCountdownAsksForItsFrames()
     WinTimerPass();
     EXPECT_FALSE(st::TrialPending());
     EXPECT_EQ(g_fb_w, 1280u);
+
+    // Those frames must not use up the toast that names the key: a toast
+    // lives for a number of compose passes, the default is three, and the
+    // toast is the only prompt for a user who is not on the Display panel.
+    ResetAll();
+    ApplyMode(kMode1024);
+    for (u32 pass = 0; pass < 199u; ++pass)
+    {
+        WinTimerPass();
+        Advance(5);
+    }
+    EXPECT_TRUE(st::TrialPending());
+    EXPECT_TRUE(g_last_toast.find("Press K") != std::string::npos);
+    EXPECT_TRUE(g_toast_passes_left > 0u);
 
     // A click guard that ends inside a second gets a frame of its own: the
     // line changes there.
