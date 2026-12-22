@@ -41,5 +41,13 @@ class StrictWarnings(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
+class CiRunsIt(unittest.TestCase):
+    def test_the_release_boot_log_ci_captures_is_checked(self):
+        workflow = (ROOT / ".github" / "workflows" / "build.yml").read_text(encoding="utf-8")
+        self.assertIn(
+            "bash tools/test/boot-log-analyze.sh --strict-warnings build/x86_64-release/autologin-gate.log", workflow
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

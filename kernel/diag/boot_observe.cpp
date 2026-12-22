@@ -304,6 +304,11 @@ void BootWatchdogOnWedge()
     }
 }
 
+void BootStepMark(const char* name)
+{
+    (void)name;
+}
+
 void BootMarkFirstCompose()
 {
     if (g_first_compose_tsc == 0)

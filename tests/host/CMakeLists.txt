@@ -7449,8 +7449,21 @@ add_test(NAME grub_heap_headroom_contract COMMAND "${Python3_EXECUTABLE}" "${CMA
 add_test(NAME boot_serial_budget_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-boot-serial-budget.py")
 # boot-07: a boot with no smoke profile still emits one [boot-report].
 add_test(NAME boot_report_normal_boot_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-boot-report-normal-boot-contract.py")
+# boot-07: TSC-based totals and the slowest bring-up steps (real init.cpp + boot_observe.cpp).
+if(NOT MSVC)
+    add_host_test(boot_report_timing)
+endif()
 # boot-13: jitter entropy is collected before AuthInit draws the first-boot password.
 add_test(NAME boot_entropy_before_auth_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-boot-entropy-before-auth-contract.py")
+# boot-02/boot-12: the release-boot gates in TUs no hosted test compiles.
+add_test(NAME boot_release_gating_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-boot-release-gating-contract.py")
+# boot-12: states a VM makes expected log at Info; on real hardware they stay warnings.
+if(NOT MSVC)
+    add_host_test(boot_expected_state_levels)
+    host_kernel_function(boot_expected_state_levels arch/x86_64/thermal.cpp "void ThermalProbe" boot_levels_thermal_probe)
+    host_kernel_function(boot_expected_state_levels arch/x86_64/cpufreq.cpp "void CpuFreqProbe" boot_levels_cpufreq_probe)
+    host_kernel_function(boot_expected_state_levels fs/gpt.cpp "bool ValidateProtectiveMbr" boot_levels_protective_mbr)
+endif()
 # boot-12: boot-log-analyze.sh --strict-warnings (warning allow list).
 if(NOT WIN32)
     add_test(NAME boot_log_warn_allowlist_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-boot-log-warn-allowlist.py")
@@ -8497,7 +8510,7 @@ add_test(
 )
 
 # L20: SP 800-90B TSC-jitter entropy collector (4 modes + wiring contract).
-foreach(_jmode 1 2 3 4)
+foreach(_jmode 1 2 3 4 6)
     set(_jtgt "entropy_jitter_l20_m${_jmode}")
     add_executable("test_${_jtgt}"
         test_entropy_jitter_l20.cpp

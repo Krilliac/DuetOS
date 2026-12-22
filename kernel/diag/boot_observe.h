@@ -97,6 +97,10 @@ core::Phase BootPhaseCurrent();
 /// caller's wedge block is already one-shot).
 void BootWatchdogOnWedge();
 
+/// Start timing one big imperative bring-up step. `name` must be a string
+/// literal. Boot task only.
+void BootStepMark(const char* name);
+
 /// Record that the first frame of the desktop (or TTY console) has been
 /// composed; the report turns it into `first_compose_ms`. Later calls are
 /// ignored. Boot task only.

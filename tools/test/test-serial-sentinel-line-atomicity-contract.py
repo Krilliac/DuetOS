@@ -2136,6 +2136,13 @@ class SerialSentinelLineAtomicityContract(unittest.TestCase):
             ),
         )
 
+    def test_e1000_online_guard_ends_before_the_rest_of_bring_up(self) -> None:
+        # The guard holds the serial lock with interrupts off; the TX self-test
+        # after the line takes the driver's locks and does MMIO.
+        net = (ROOT / "kernel/drivers/net/net.cpp").read_text(encoding="utf-8")
+        after = net.split('arch::SerialWrite(" mode=poll\\n");', 1)[1]
+        self.assertEqual(after.split()[0], "}")
+
     def test_iommu_refusal_lines_go_through_the_guarded_helper(self) -> None:
         """iommu-smoke.sh greps these whole; LogDmaRefusal writes them under one guard."""
         assert_iommu_refusal_contract(self, _parse_file("kernel/drivers/iommu/iommu.cpp"))
