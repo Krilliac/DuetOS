@@ -159,12 +159,11 @@ u64 HandleSize(const core::Process::Win32FileHandle&)
 #include "wps_fstat.inc"
 #include "wps_write_cap_kind.inc"
 
-// Both spans end inside their pipe branch: no other kind of handle gets there here.
+// Both spans end with the pipe branch: no other kind of handle gets past it here.
 static u64 ReadForProcessImpl(core::Process* proc, u64 handle, void* dst, u64 len, void* user_dst, const u64* position)
 {
     using core::Process;
 #include "wps_read.inc"
-    }
     return u64(-1);
 }
 static u64 WriteForProcessImpl(core::Process* proc, u64 handle, const void* src, u64 len, const u64* position,
@@ -172,7 +171,6 @@ static u64 WriteForProcessImpl(core::Process* proc, u64 handle, const void* src,
 {
     using core::Process;
 #include "wps_write.inc"
-    }
     return u64(-1);
 }
 #include "wps_read_to_user.inc"
