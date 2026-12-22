@@ -68,7 +68,11 @@ struct DockSurface
 {
     DockMode mode = DockMode::Hidden;
     DockEdge edge = DockEdge::None;      // valid when mode == Docked
-    Rect floatRect{};                    // valid when mode == Floating (client space)
+    // The floating panel, x / y counted from the client's top-left corner, so
+    // it moves with its window. Not clamped here: SurfaceRect fits it into the
+    // client it is asked about, so a window that shrinks and grows again gives
+    // the panel its size back. w == 0 or h == 0: never floated yet.
+    Rect floatRect{};
     bool dragging = false;               // header drag in progress
     DockEdge hoverEdge = DockEdge::None; // ghost-preview edge while dragging (None = no snap)
     duetos::u32 sidePct = kDockSidePct;
@@ -87,7 +91,8 @@ struct DockSurface
     // If currently Hidden, summons Floating first.
     void ToggleDockFloat(const Rect& client, DockEdge preferredEdge = DockEdge::Right);
 
-    // Header drag lifecycle. `cx,cy` are the cursor in client space.
+    // Header drag lifecycle. `cx,cy` are the cursor, in the same (screen)
+    // coordinates as `client`.
     void DragBegin();
     void DragUpdate(const Rect& client, duetos::u32 cx, duetos::u32 cy);
     void DragEnd(const Rect& client);

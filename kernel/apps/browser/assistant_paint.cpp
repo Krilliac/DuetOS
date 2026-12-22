@@ -174,22 +174,22 @@ void DrawAssistantHeader(const DockSurface& dock, const AssistantSession& sessio
         FramebufferDrawRoundRect(r.x, r.y, r.w, r.h, cornerRad, pal.border);
         if (r.w > 8u)
         {
-            FramebufferFillRect(r.x + 4u, r.y, r.w - 8u, 2u, pal.accent_teal);
+            FramebufferFillRect(r.x + 4u, r.y, r.w - 8u, (r.h < 2u) ? r.h : 2u, pal.accent_teal);
         }
     }
     else
     {
         FramebufferFillRect(r.x, r.y, r.w, r.h, pal.panel);
         FramebufferDrawRect(r.x, r.y, r.w, r.h, pal.border, 1u);
-        FramebufferFillRect(r.x, r.y, r.w, 2u, pal.accent_teal);
+        FramebufferFillRect(r.x, r.y, r.w, (r.h < 2u) ? r.h : 2u, pal.accent_teal);
     }
 
     const Rect hdr = dock.HeaderRect(body);
-    if (hdr.w == 0u || hdr.h == 0u)
+    if (hdr.w < 8u || hdr.h < 12u)
     {
-        return;
+        return; // the glyphs and the title need that much; the frame is all that fits
     }
-    const u32 hdrFillW = (hdr.w > 2u) ? (hdr.w - 2u) : hdr.w;
+    const u32 hdrFillW = hdr.w - 2u;
     if (cornerRad > 0u && hdr.h > 4u)
     {
         FramebufferFillRoundRect(hdr.x + 1u, hdr.y + 1u, hdrFillW, hdr.h - 1u, cornerRad - 1u, pal.panel_hi);
@@ -526,17 +526,20 @@ void PaintStartPage(const StartPage& page, const Rect& content, const tokens::Br
 
     // 1. Wordmark emblem + subtitle.
     const Rect wm = page.WordmarkRect(content);
-    const i32 emblemX = static_cast<i32>(wm.x + 36u);
-    const i32 emblemY = static_cast<i32>(wm.y + 12u);
-    DrawSparkGlyph(emblemX, emblemY, pal.accent_teal);
-    FramebufferDrawString(wm.x + 50u, wm.y + 8u, "DuetOS", pal.ink_bright, pal.canvas);
+    constexpr u32 kWordmarkTextX = 50u;
+    if (wm.w > 0u)
+    {
+        DrawSparkGlyph(static_cast<i32>(wm.x + 36u), static_cast<i32>(wm.y + 12u), pal.accent_teal);
+        const u32 room = content.x + content.w - (wm.x + kWordmarkTextX);
+        DrawClippedText(wm.x + kWordmarkTextX, wm.y + 8u, "DuetOS", room / 8u, pal.ink_bright, pal.canvas);
+    }
     if (content.w >= 300u && content.h >= 280u)
     {
         const char* kSub = AssistantRemoteIsConfigured() ? "Private Browser  *  Remote Assistant"
                                                          : "Private Browser  *  On-Device Assistant";
         const u32 subPx = StrLenLocal(kSub) * 8u;
         const u32 subX = content.x + ((content.w > subPx) ? ((content.w - subPx) / 2u) : 4u);
-        FramebufferDrawString(subX, wm.y + 24u, kSub, pal.ink_dim, pal.canvas);
+        DrawClippedText(subX, wm.y + 24u, kSub, (content.x + content.w - subX) / 8u, pal.ink_dim, pal.canvas);
     }
 
     // 2. Centered Ask / URL Prompt Pill.
@@ -546,6 +549,10 @@ void PaintStartPage(const StartPage& page, const Rect& content, const tokens::Br
     {
         FramebufferBlendRoundRect(pr.x - 2u, pr.y - 2u, pr.w + 4u, pr.h + 4u, tokens::kRadPill + 2u,
                                   pal.focus_halo_argb);
+    }
+    if (pr.w == 0u)
+    {
+        return; // too low or too narrow for the prompt, and so for what is below it
     }
     FramebufferFillRoundRect(pr.x, pr.y, pr.w, pr.h, tokens::kRadPill, pal.prompt_bg);
     FramebufferDrawRoundRect(pr.x, pr.y, pr.w, pr.h, tokens::kRadPill,

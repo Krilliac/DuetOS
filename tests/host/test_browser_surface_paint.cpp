@@ -10,7 +10,6 @@
 #include "drivers/video/scrollbar.h"
 #include "host_test_helper.h"
 
-#include <cstring>
 #include <memory>
 #include <random>
 #include <string>
@@ -84,7 +83,10 @@ void FramebufferDrawLine(i32 x0, i32 y0, i32 x1, i32 y1, u32)
 }
 void FramebufferDrawString(u32 x, u32 y, const char* s, u32, u32)
 {
-    Box(x, y, std::strlen(s) * 8, 8, s);
+    u64 cells = 0; // one per character, not per UTF-8 byte
+    for (const char* p = s; *p != '\0'; ++p)
+        cells += ((static_cast<unsigned char>(*p) & 0xC0) != 0x80) ? 1u : 0u;
+    Box(x, y, cells * 8, 8, s);
 }
 void ScrollbarPaint(u32 x, u32 y, u32 w, u32 h, ScrollbarState)
 {
@@ -178,6 +180,7 @@ void TestDraggedPanelStaysWhereItWasPut()
 void TestStartPageStaysInNarrowAndLowWindows()
 {
     StartPage page;
+    page.InitDefault();
     for (u32 w = 0; w <= 700; ++w)
     {
         for (const u32 h : {0u, 1u, 7u, 20u, 40u, 60u, 100u, 160u, 279u, 280u, 281u, 400u, 800u})

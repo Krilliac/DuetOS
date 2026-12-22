@@ -2473,16 +2473,20 @@ bool TakeVerifiedSpki(const char* host, priv::SpkiPin* out)
     return mine;
 }
 
+// Called before every HTTPS connection, by the page worker and the image worker
+// at once. The flag is set after the setters, so a worker that sees it set has
+// a verifier; two that both see it clear both install the same one, which is
+// harmless (each setter takes its own lock).
 void InstallTlsVerifierOnce()
 {
     static bool installed = false;
-    if (installed)
+    if (__atomic_load_n(&installed, __ATOMIC_ACQUIRE))
         return;
-    installed = true;
     net::tls::TlsSocketSetVerifier(BrowserCertVerify, nullptr);
     // Stapled + online OCSP / CRL revocation checks on every full handshake
     // whose chain BrowserCertVerify accepted (net/tls_revocation.h).
     net::tls::TlsRevocationInstallDefault();
+    __atomic_store_n(&installed, true, __ATOMIC_RELEASE);
 }
 
 // Log + surface the revocation verdict of one HTTPS handshake. Called on
@@ -6215,11 +6219,10 @@ void DrawDockFrameHeader(const DockSurface& s, const char* title, const Rect& bo
     FramebufferFillRect(r.x, r.y, r.w, 1U, pal.accent_teal); // top accent
 
     const Rect hdr = s.HeaderRect(body);
-    if (hdr.w == 0U || hdr.h == 0U)
-        return;
-    FramebufferFillRect(hdr.x + 1U, hdr.y, (hdr.w > 2U) ? (hdr.w - 2U) : hdr.w, hdr.h, pal.panel_hi);
-    if (hdr.h >= 2U)
-        FramebufferFillRect(hdr.x + 1U, hdr.y + hdr.h - 1U, (hdr.w > 2U) ? (hdr.w - 2U) : hdr.w, 1U, pal.border);
+    if (hdr.w < 8U || hdr.h < 12U)
+        return; // no room for the title and the buttons
+    FramebufferFillRect(hdr.x + 1U, hdr.y, hdr.w - 2U, hdr.h, pal.panel_hi);
+    FramebufferFillRect(hdr.x + 1U, hdr.y + hdr.h - 1U, hdr.w - 2U, 1U, pal.border);
 
     const Rect toggleBtn = s.DockToggleBtnRect(body);
     const Rect closeBtn = s.CloseBtnRect(body);

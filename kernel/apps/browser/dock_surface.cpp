@@ -40,6 +40,18 @@ Rect ClampFloatToClient(const Rect& r, const Rect& client)
     return Rect{x, y, w, h};
 }
 
+// Between screen coordinates and DockSurface::floatRect's, which count from
+// the client's top-left corner. `r` lies inside `client` for the first.
+Rect ToClientSpace(const Rect& r, const Rect& client)
+{
+    return Rect{r.x - client.x, r.y - client.y, r.w, r.h};
+}
+
+Rect ToScreenSpace(const Rect& r, const Rect& client)
+{
+    return Rect{r.x + client.x, r.y + client.y, r.w, r.h};
+}
+
 void AppendUint(char* out, u32 cap, u32* pos, u32 val)
 {
     if (out == nullptr || pos == nullptr || *pos + 1u >= cap)
@@ -230,7 +242,7 @@ void DockSurface::ResizeDockedByDelta(const Rect& client, duetos::i32 deltaPx)
 Rect DockSurface::SurfaceRect(const Rect& client) const
 {
     if (mode == DockMode::Floating)
-        return floatRect;
+        return ClampFloatToClient(ToScreenSpace(floatRect, client), client);
 
     if (mode == DockMode::Docked)
         return DockedRectForEdge(client, edge);
@@ -277,7 +289,7 @@ void DockSurface::Summon(const Rect& client)
         const u32 h = client.h * kDockBottomPct / 100;
         const u32 x = (client.w > w + 16) ? client.x + client.w - w - 16 : client.x;
         const u32 y = (client.h > h + 16) ? client.y + client.h - h - 16 : client.y;
-        floatRect = Rect{x, y, w, h};
+        floatRect = ToClientSpace(Rect{x, y, w, h}, client);
     }
     mode = DockMode::Floating;
 }
@@ -300,11 +312,7 @@ void DockSurface::SummonWithSize(const Rect& client, u32 widthPct, u32 heightPct
             h = client.h;
         const u32 x = (client.w > w + 12u) ? (client.x + client.w - w - 12u) : client.x;
         const u32 y = (client.h > h + 12u) ? (client.y + client.h - h - 12u) : client.y;
-        floatRect = ClampFloatToClient(Rect{x, y, w, h}, client);
-    }
-    else
-    {
-        floatRect = ClampFloatToClient(floatRect, client);
+        floatRect = ToClientSpace(ClampFloatToClient(Rect{x, y, w, h}, client), client);
     }
     mode = DockMode::Floating;
 }
@@ -332,16 +340,15 @@ void DockSurface::ToggleDockFloat(const Rect& client, DockEdge preferredEdge)
         mode = DockMode::Docked;
         return;
     }
-    // Docked -> Floating: restore previous floatRect (clamped) or create default.
+    // Docked -> Floating: the previous floatRect, or a default one.
     if (floatRect.w == 0u || floatRect.h == 0u)
     {
         const u32 w = client.w * kDockSidePct / 100u;
         const u32 h = client.h * kDockBottomPct / 100u;
         const u32 x = (client.w > w + 16u) ? (client.x + client.w - w - 16u) : client.x;
         const u32 y = (client.h > h + 16u) ? (client.y + client.h - h - 16u) : client.y;
-        floatRect = Rect{x, y, w, h};
+        floatRect = ToClientSpace(Rect{x, y, w, h}, client);
     }
-    floatRect = ClampFloatToClient(floatRect, client);
     mode = DockMode::Floating;
 }
 
@@ -360,8 +367,11 @@ void DockSurface::DragUpdate(const Rect& client, u32 cx, u32 cy)
     // A floating surface tracks the cursor (grabbed at its header).
     if (mode == DockMode::Floating)
     {
-        const u32 w = floatRect.w ? floatRect.w : client.w * kDockSidePct / 100;
-        const u32 h = floatRect.h ? floatRect.h : client.h * kDockBottomPct / 100;
+        // What is on screen is what the pointer holds: the clamped size.
+        const u32 fullW = floatRect.w ? floatRect.w : client.w * kDockSidePct / 100;
+        const u32 fullH = floatRect.h ? floatRect.h : client.h * kDockBottomPct / 100;
+        const u32 w = (fullW < client.w) ? fullW : client.w;
+        const u32 h = (fullH < client.h) ? fullH : client.h;
         i64 nx = static_cast<i64>(cx) - static_cast<i64>(w) / 2;
         i64 ny = static_cast<i64>(cy) - 8;
         const i64 maxX = static_cast<i64>(client.x) + static_cast<i64>(client.w) - static_cast<i64>(w);
@@ -374,7 +384,7 @@ void DockSurface::DragUpdate(const Rect& client, u32 cx, u32 cy)
             nx = (maxX < static_cast<i64>(client.x)) ? client.x : maxX;
         if (ny > maxY)
             ny = (maxY < static_cast<i64>(client.y)) ? client.y : maxY;
-        floatRect = Rect{static_cast<u32>(nx), static_cast<u32>(ny), w, h};
+        floatRect = ToClientSpace(Rect{static_cast<u32>(nx), static_cast<u32>(ny), fullW, fullH}, client);
     }
 }
 
@@ -391,7 +401,7 @@ void DockSurface::DragEnd(const Rect& client)
         // Released in the middle while docked — pop back to a centred float.
         const u32 w = client.w * kDockSidePct / 100;
         const u32 h = client.h * kDockBottomPct / 100;
-        floatRect = Rect{client.x + (client.w - w) / 2, client.y + (client.h - h) / 2, w, h};
+        floatRect = Rect{(client.w - w) / 2, (client.h - h) / 2, w, h};
         mode = DockMode::Floating;
     }
     hoverEdge = DockEdge::None;

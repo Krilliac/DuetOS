@@ -43,14 +43,20 @@ Rect StartPage::WordmarkRect(const Rect& content) const
 {
     const u32 w = 160;
     const u32 h = 28;
-    return Rect{content.x + (content.w > w ? (content.w - w) / 2 : 0), content.y + content.h * 22 / 100, w, h};
+    const u32 y = content.h * 22 / 100;
+    if (content.w < 64 || y + h > content.h) // no room for the emblem and a letter
+        return Rect{0, 0, 0, 0};
+    return Rect{content.x + (content.w > w ? (content.w - w) / 2 : 0), content.y + y, w, h};
 }
 
 Rect StartPage::PromptRect(const Rect& content) const
 {
     const u32 w = content.w * 62 / 100;
     const u32 h = 38;
-    return Rect{content.x + (content.w - w) / 2, content.y + content.h * 38 / 100, w, h};
+    const u32 y = content.h * 38 / 100;
+    if (w < 40 || y + h > content.h) // the glyph alone needs that much
+        return Rect{0, 0, 0, 0};
+    return Rect{content.x + (content.w - w) / 2, content.y + y, w, h};
 }
 
 Rect StartPage::QuickChipRect(u32 i, const Rect& content) const
