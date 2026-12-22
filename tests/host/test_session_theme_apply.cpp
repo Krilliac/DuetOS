@@ -578,8 +578,8 @@ void TestSpeechSettingsAreRestored()
     {
         BootWithTheme(v::ThemeId::Duet);
         g_speech_rate = g_speech_rate_calls = g_speech_volume = g_speech_volume_calls = 0;
-        g_session_cfg = std::string("theme=duetlight\na11y.speech_rate=") + c.rate +
-                        "\na11y.speech_volume=" + c.volume + "\n";
+        g_session_cfg =
+            std::string("theme=duetlight\na11y.speech_rate=") + c.rate + "\na11y.speech_volume=" + c.volume + "\n";
         duetos::core::SessionRestoreApply();
         EXPECT_EQ(g_speech_rate_calls, c.taken ? 1u : 0u);
         EXPECT_EQ(g_speech_volume_calls, c.taken ? 1u : 0u);
