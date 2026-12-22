@@ -299,6 +299,9 @@ enum DevUse {
     Probe,
 }
 
+// Returned once per call and unpacked by the caller at once: a box would cost an
+// allocation that can fail, to save a copy of one device.
+#[allow(clippy::large_enum_variant)]
 enum DevOpen {
     Ready(FfiDev),
     BadDescriptor,

@@ -789,6 +789,7 @@ mod tests {
     }
 
     // One Input item with X and Y (16 bits each); `flags` is its data byte.
+    #[rustfmt::skip] // one descriptor item per line
     fn xy_pointer(logical_max: [u8; 2], flags: u8) -> [u8; 22] {
         [
             0x05, 0x01, // Usage Page (Generic Desktop)
