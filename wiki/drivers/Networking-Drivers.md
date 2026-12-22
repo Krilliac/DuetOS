@@ -65,6 +65,9 @@ means no DHCP claim. RTL8125A firmware/link-management behavior
 and live Node1 traffic remain silicon-only gates; the host contract test does
 not claim those gates.
 
+The worker takes up to 64 descriptors per pass. When it used all of them it
+yields and goes on; otherwise it sleeps one tick.
+
 Sending rings the 16-bit doorbell at `0x90` with bit 0 (queue 0). Bring-up
 programs the DMA burst, descriptor fetch, interframe gap and multicast hash
 from `rtl8125_contract.h`, in the order and with the values of Linux v6.12

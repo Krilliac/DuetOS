@@ -16,6 +16,8 @@ inline constexpr u8 kRevision = 0x05;
 inline constexpr u64 kMinimumMmioBytes = 0x1A00;
 inline constexpr u8 kInvalidBar = 0xFF;
 inline constexpr u32 kRingSlots = 256;
+// Descriptors one worker pass may take before it lets go of the operation gate.
+inline constexpr u32 kPollBudget = 64;
 inline constexpr u32 kBufferBytes = 16 * 1024 - 1;
 inline constexpr u32 kBufferStrideBytes = 16 * 1024;
 static_assert((kBufferStrideBytes & 0xFu) == 0 && kBufferStrideBytes >= kBufferBytes);

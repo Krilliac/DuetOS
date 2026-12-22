@@ -414,9 +414,10 @@ void Poll(void* opaque)
         }
         if (Rtl8125IsGone(*c))
             break;
+        u32 processed = 0; // damaged frames included
         if (DriverOperationGateTryAcquire(&c->operations))
         {
-            for (u32 count = 0; count < 32; ++count)
+            while (processed < kPollBudget)
             {
                 const u32 slot = c->rx_cursor;
                 const u64 desc_offset = u64(slot) * sizeof(Descriptor);
@@ -427,6 +428,7 @@ void Poll(void* opaque)
                 const RxDisposition disposition = ValidateRx(options, length, kBufferBytes);
                 if (disposition == RxDisposition::NotReady)
                     break;
+                ++processed;
                 const u64 offset = u64(slot) * kBufferStrideBytes;
                 if (disposition == RxDisposition::Deliver)
                 {
@@ -452,7 +454,12 @@ void Poll(void* opaque)
             }
             (void)DriverOperationGateRelease(&c->operations);
         }
-        sched::SchedSleepTicks(1);
+        // A full budget means more frames may be waiting: go on at once, but
+        // let others run first so that a flood cannot hold this CPU.
+        if (processed == kPollBudget)
+            sched::SchedYield();
+        else
+            sched::SchedSleepTicks(1);
     }
     (void)DriverWorkerLeaseAcknowledge(&c->worker, generation);
 }
