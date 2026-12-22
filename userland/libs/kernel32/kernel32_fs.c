@@ -4,6 +4,7 @@
 #include "kernel32_wpath.h"
 #endif
 #include "kernel32_fattr.h"
+#include "../common/duet_path.h"
 
 #ifndef DUETOS_VERIFY_VERSION_IMPL_ONLY
 /* Case-insensitive ASCII DOS wildcard glob matcher for FindFirstFile /
@@ -3079,69 +3080,21 @@ __declspec(dllexport) DWORD GetConsoleProcessList(DWORD* pids, DWORD count)
     return 1;
 }
 
-/* PathCanonicalizeW — collapse "..". */
+/* PathCanonicalizeW and PathRenameExtensionW: the same bounded helpers as shlwapi's,
+ * since the MAX_PATH buffer comes without a size. */
 __declspec(dllexport) BOOL PathCanonicalizeW(wchar_t16* dst, const wchar_t16* src)
 {
     if (dst == (wchar_t16*)0 || src == (const WCHAR_t*)0)
         return 0;
-    /* Simple v0: copy everything, then collapse "\\..\\X" → "\\X". */
-    int j = 0;
-    int i = 0;
-    while (src[i] != 0)
-        dst[j++] = src[i++];
-    dst[j] = 0;
-    /* One pass: search for "\\..\\". When found, back up to the prior '\\'. */
-    int k = 0;
-    while (k + 3 < j)
-    {
-        if (dst[k] == '\\' && dst[k + 1] == '.' && dst[k + 2] == '.' && dst[k + 3] == '\\')
-        {
-            int back = k;
-            while (back > 0 && dst[back - 1] != '\\')
-                --back;
-            if (back > 0)
-                --back; /* Skip the leading '\\' too. */
-            int shift = (k + 3) - back;
-            for (int m = back; m + shift <= j; ++m)
-                dst[m] = dst[m + shift];
-            j -= shift;
-            k = back > 0 ? back - 1 : 0;
-        }
-        else
-            ++k;
-    }
-    dst[j] = 0;
-    return 1;
+    /* Through combine: it bounds the input and allows dst == src. */
+    return duet_path_combine(dst, src, (const wchar_t16*)0);
 }
 
-/* PathRenameExtensionW — replace extension. */
 __declspec(dllexport) BOOL PathRenameExtensionW(wchar_t16* path, const wchar_t16* new_ext)
 {
     if (path == (wchar_t16*)0 || new_ext == (const WCHAR_t*)0)
         return 0;
-    int n = 0;
-    while (path[n] != 0)
-        ++n;
-    int dot = -1;
-    for (int i = n - 1; i >= 0; --i)
-    {
-        if (path[i] == '.')
-        {
-            dot = i;
-            break;
-        }
-        if (path[i] == '\\' || path[i] == '/')
-            break;
-    }
-    int trim = (dot >= 0) ? dot : n;
-    int j = 0;
-    while (new_ext[j] != 0)
-    {
-        path[trim + j] = new_ext[j];
-        ++j;
-    }
-    path[trim + j] = 0;
-    return 1;
+    return duet_path_rename_ext(path, new_ext);
 }
 
 /* GetMaximumProcessorCount — was missing while GetActiveProcessorCount

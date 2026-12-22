@@ -432,8 +432,101 @@ static void TestLargeStreamAndCorruptChainError()
         static_cast<OleStorageObj*>(bad_stg_raw)->lpVtbl->Release(static_cast<OleStorageObj*>(bad_stg_raw));
 }
 
+// CoRegisterClassObject holds its own reference on the factory until revoked.
+namespace
+{
+struct CountingFactory
+{
+    host_ole32_dp::IClassFactoryLike iface;
+    unsigned refs;
+    bool destroyed;
+    uint32_t revoke_in_qi; // cookie revoked from inside QueryInterface, 0 = none
+};
+
+CountingFactory* AsCounting(host_ole32_dp::IClassFactoryLike* p)
+{
+    return reinterpret_cast<CountingFactory*>(p);
+}
+
+host_ole32_dp::ULONG CountingAddRef(host_ole32_dp::IClassFactoryLike* p)
+{
+    return ++AsCounting(p)->refs;
+}
+
+host_ole32_dp::ULONG CountingRelease(host_ole32_dp::IClassFactoryLike* p)
+{
+    CountingFactory* f = AsCounting(p);
+    if (--f->refs == 0)
+        f->destroyed = true;
+    return f->refs;
+}
+
+host_ole32_dp::HRESULT CountingQi(host_ole32_dp::IClassFactoryLike* p, const host_ole32_dp::Guid*, void** ppv)
+{
+    CountingFactory* f = AsCounting(p);
+    if (f->revoke_in_qi != 0)
+    {
+        const uint32_t cookie = f->revoke_in_qi;
+        f->revoke_in_qi = 0;
+        EXPECT_EQ(host_ole32_dp::CoRevokeClassObject(cookie), 0u);
+        EXPECT_TRUE(!f->destroyed); // the activation in flight keeps it alive
+    }
+    ++f->refs;
+    *ppv = p;
+    return 0u;
+}
+} // namespace
+
+static void TestRegisteredFactoryIsReferenced()
+{
+    using namespace host_ole32_dp;
+    static IClassFactoryVtbl vtbl = {};
+    vtbl.QueryInterface = CountingQi;
+    vtbl.AddRef = CountingAddRef;
+    vtbl.Release = CountingRelease;
+    const struct Guid clsid = {0xABCD0001u, 1u, 2u, {1, 2, 3, 4, 5, 6, 7, 8}};
+    CountingFactory f = {};
+    f.iface.lpVtbl = &vtbl;
+    f.refs = 1;
+
+    DWORD cookie = 0;
+    EXPECT_EQ(CoRegisterClassObject(&clsid, &f, 0u, 1u, &cookie), 0u);
+    EXPECT_EQ(f.refs, 2u);
+    CountingRelease(&f.iface); // the registrant lets go
+    EXPECT_TRUE(!f.destroyed);
+
+    void* out = nullptr;
+    EXPECT_EQ(CoGetClassObject(&clsid, 0u, nullptr, &clsid, &out), 0u);
+    EXPECT_TRUE(out == &f);
+    CountingRelease(&f.iface);
+    EXPECT_EQ(f.refs, 1u);
+
+    f.revoke_in_qi = cookie;
+    out = nullptr;
+    EXPECT_EQ(CoGetClassObject(&clsid, 0u, nullptr, &clsid, &out), 0u);
+    EXPECT_TRUE(!f.destroyed);
+    CountingRelease(&f.iface); // the caller's reference was the last one
+    EXPECT_EQ(f.refs, 0u);
+    EXPECT_TRUE(f.destroyed);
+    EXPECT_NE(CoRevokeClassObject(cookie), 0u); // already revoked
+
+    // A full table gives the reference back.
+    CountingFactory g = {};
+    g.iface.lpVtbl = &vtbl;
+    g.refs = 1;
+    std::vector<DWORD> cookies;
+    DWORD c = 0;
+    while (CoRegisterClassObject(&clsid, &g, 0u, 1u, &c) == 0u && cookies.size() < 64u)
+        cookies.push_back(c);
+    EXPECT_EQ(g.refs, 1u + cookies.size());
+    for (DWORD k : cookies)
+        EXPECT_EQ(CoRevokeClassObject(k), 0u);
+    EXPECT_EQ(g.refs, 1u);
+}
+
 int main()
 {
+    TestRegisteredFactoryIsReferenced();
     TestCommitExistingFileAndErrorPropagation();
     TestOver256Nodes();
     TestLargeStreamAndCorruptChainError();

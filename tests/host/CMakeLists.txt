@@ -5853,6 +5853,41 @@ if(NOT MSVC)
         target_link_libraries(test_w2a_${_w2a} PRIVATE Threads::Threads)
         add_test(NAME w2a_${_w2a} COMMAND test_w2a_${_w2a})
     endforeach()
+
+    # shlwapi path helpers, 64-bit and 32-bit, against the shipping sources.
+    add_executable(test_shlwapi_paths test_shlwapi_paths.c)
+    target_compile_options(
+        test_shlwapi_paths
+        PRIVATE -Wno-conversion -Wno-sign-conversion -Wno-shadow -Wno-pedantic -Wno-incompatible-pointer-types
+                -Wno-unused-function -Wno-unused-variable -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast
+                -Wno-cast-function-type
+    )
+    add_test(NAME shlwapi_paths COMMAND test_shlwapi_paths)
+
+    # kernel32.dll's duplicate exports of two of those helpers.
+    add_executable(test_k32_paths test_k32_paths.c)
+    target_compile_options(
+        test_k32_paths
+        PRIVATE -Wno-conversion -Wno-sign-conversion -Wno-shadow -Wno-pedantic -Wno-incompatible-pointer-types
+                -Wno-unused-function -Wno-unused-variable -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast
+                -Wno-cast-function-type -ffunction-sections -fdata-sections
+    )
+    target_link_options(test_k32_paths PRIVATE "-Wl,--gc-sections")
+    add_test(NAME k32_paths COMMAND test_k32_paths)
+
+    # CommandLineToArgvW in shell32.dll and the i386 shell32.dll.
+    foreach(_cmdline shell32_cmdline shell32_32_cmdline)
+        add_executable(test_${_cmdline} test_shell32_cmdline.c)
+        target_compile_options(
+            test_${_cmdline}
+            PRIVATE -Wno-conversion -Wno-sign-conversion -Wno-shadow -Wno-pedantic -Wno-incompatible-pointer-types
+                    -Wno-unused-function -Wno-unused-variable -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast
+                    -Wno-cast-function-type -ffunction-sections -fdata-sections
+        )
+        target_link_options(test_${_cmdline} PRIVATE "-Wl,--gc-sections")
+        add_test(NAME ${_cmdline} COMMAND test_${_cmdline})
+    endforeach()
+    target_compile_definitions(test_shell32_32_cmdline PRIVATE SHELL32_TEST_32=1)
 endif()
 
 # Deep-pass wave 2 lane w2c: capability / credential / namespace gates.

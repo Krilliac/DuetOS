@@ -19615,3 +19615,33 @@ Rejected:
 - Linking the tail in the same write as the new marks: one flush less, but when the marks span FAT sectors a power cut can keep the link and lose a mark, and the file then leads to a free cluster that another file may get.
 - Skipping the flush when only the first new cluster shares the tail's FAT sector: the same fault, for the clusters behind the first.
 - Zeroing every new cluster before the data: doubles the writes; only the part of the last cluster behind the data can show old contents.
+
+## 2026-12-21 - A program's bytes are never read as a DLL's own structure
+
+ole32's `CreateStreamOnHGlobal` / `CreateILockBytesOnHGlobal` treat the block as
+content only: `GlobalSize` bytes, grown to exactly the needed size, freed only
+with `fDeleteOnRelease`. Buffer headers are private and reached only through
+ole32's own objects.
+
+Rejected:
+- Recognising an earlier buffer by a magic value at offset 0 (the old code): a
+  file chose the data pointer and size.
+- A table that shares one buffer between wrappers of the same HGLOBAL: not done.
+  A second wrapper is plain bytes; with fixed handles, growth through one leaves
+  the other stale (GAP until handles are movable).
+- Geometric growth of an HGLOBAL: `GetHGlobalFrom*` + `GlobalSize` is how a
+  program learns the length.
+
+Accepted cost: each write past the block's end is one `SYS_HEAP_REALLOC` and one
+`SYS_HEAP_SIZE`. Only the kernel's block rounding gives slack, and realloc
+extends in place only when the next block is free, so many small writes mixed
+with other allocations copy the payload again and again (quadratic at worst).
+Over-allocating and trimming at `GetHGlobalFrom*` is not enough on its own: the
+program may keep that handle across later writes. Revisit with movable handles.
+
+## 2026-12-21 - Win32 names that cannot be carried are refused, not mapped
+
+Registry names (advapi32, advapi32_32), compound-file paths, shlwapi file
+queries and `SHDeleteKeyW` refuse a unit >= 0x7F or an over-long name. Rejected:
+masking to 8 / 7 bits, `?` substitution and truncation, which all name a
+different object.
