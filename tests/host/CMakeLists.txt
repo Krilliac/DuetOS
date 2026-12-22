@@ -11809,3 +11809,17 @@ if(NOT MSVC)
     target_compile_options(test_shadow_no_gap PRIVATE
         -Wno-conversion -Wno-sign-conversion -Wno-shadow -Wno-unused-function)
 endif()
+
+# g-linux-events: the whole syscall_async_io.cpp (epoll, timerfd, signalfd) over the real pipe and eventfd pools,
+# with a fake fd table and clocks (linux_async_io_rig.h).
+function(add_linux_async_io_test name)
+    add_host_test(${name})
+    target_compile_definitions(test_${name} PRIVATE DUETOS_HOST_TEST=1)
+    target_sources(test_${name} PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/ipc/pipe_pool.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/linux/syscall_pipe.cpp")
+    target_compile_options(test_${name} PRIVATE -Wno-sign-conversion)
+endfunction()
+if(NOT MSVC)
+    add_linux_async_io_test(linux_epoll_trigger_modes)
+endif()
