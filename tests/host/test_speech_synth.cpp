@@ -12,6 +12,7 @@
 #include "accessibility/speech_synth.h"
 #include "crypto_host_shims.h"
 #include "i18n/live_ui_hooks.h"
+#include "security/login.h"
 #include "sync/spinlock.h"
 
 #include <algorithm>
@@ -42,6 +43,19 @@ void SpinLockRelease(SpinLock&, IrqFlags)
 }
 
 } // namespace duetos::sync
+
+namespace duetos::core
+{
+
+// The login gate, as kernel/security/login.cpp reports it.
+bool g_test_login_gate = false;
+
+bool LoginIsActive()
+{
+    return g_test_login_gate;
+}
+
+} // namespace duetos::core
 
 namespace
 {
@@ -508,6 +522,46 @@ void TestOutputSettings()
     ResetSpeech();
 }
 
+// Whoever stands in front of a locked screen must not hear the session behind
+// it. The gate goes up on several paths (menu, idle lock, Quick Launch), and
+// programs go on running behind it.
+void TestLockedScreenIsSilent()
+{
+    ResetSpeech();
+    const Pcm item = Say("a list item");
+
+    // The gate goes up in the middle of a line: only the fade is left.
+    SpeechSay("Files, window", false, true);
+    SpeechSay("a list item", false, false);
+    EXPECT_EQ(Pull(3200).size(), size_t{3200});
+    core::g_test_login_gate = true;
+    EXPECT_EQ(PullAll().size(), size_t{kSpeechCutFrames});
+    EXPECT_EQ(SpeechPending(), 0u);
+    for (const SpeechUnit& unit : g_player.synth.units)
+    {
+        EXPECT_TRUE(unit.phoneme == Phoneme::Pause && !unit.stressed);
+    }
+
+    // Queued just before, and not started: never heard, alert or not.
+    core::g_test_login_gate = false;
+    SpeechSay("Battery low", true, true);
+    core::g_test_login_gate = true;
+    EXPECT_TRUE(PullAll().empty());
+    EXPECT_EQ(SpeechPending(), 0u);
+
+    // Behind the gate nothing is queued, so nothing comes out after sign-in.
+    SpeechSay("Files, window", false, true);
+    SpeechSay("Battery low", true, true);
+    EXPECT_EQ(SpeechPending(), 0u);
+    core::g_test_login_gate = false;
+    EXPECT_TRUE(PullAll().empty());
+
+    // The next line after sign-in is spoken as usual.
+    SpeechSay("a list item", false, true);
+    EXPECT_TRUE(PullAll() == item);
+    ResetSpeech();
+}
+
 // --- what the narrator says ------------------------------------------------
 
 void TestNarratorSpeaks()
@@ -615,6 +669,7 @@ int main()
     TestLineOrder();
     TestQueueKeepsAlerts();
     TestOutputSettings();
+    TestLockedScreenIsSilent();
     TestNarratorSpeaks();
     TestActiveWindowIsAnnounced();
     return duetos_host_test::finish_main("speech_synth");
