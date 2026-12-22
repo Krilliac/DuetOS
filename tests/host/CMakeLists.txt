@@ -9375,6 +9375,18 @@ host_kernel_function(lg_apps_calc apps/calculator.cpp "void ApplyPending" lg_cal
 host_kernel_function(lg_apps_calc apps/calculator.cpp "void HandleMemAdd" lg_calc_mem_add)
 host_kernel_function(lg_apps_calc apps/calculator.cpp "void HandleMemSub" lg_calc_mem_sub)
 host_kernel_function(lg_apps_calc apps/calculator.cpp "i64 IntSqrt" lg_calc_int_sqrt)
+
+# Calculator sums typed key by key: which keys must show which display. The core (parser, arithmetic, formatter,
+# handlers) and the key dispatch are cut verbatim from kernel/apps/calculator.cpp.
+add_host_test(calculator_keys)
+fuvm_extract_span(
+    calculator_keys
+    apps/calculator.cpp
+    "constexpr u32 kDisplayCap = 16;"
+    "// Accessible id of the display line"
+    calc_keys_core
+)
+host_kernel_function(calculator_keys apps/calculator.cpp "void DispatchKeyCore" calc_keys_dispatch)
 # LG-apps-screenshot-calc (E-B43): Settings digit keys go to the active sub-panel first, Tab cycles panels.
 # SettingsFeedChar cut verbatim from kernel/apps/settings.cpp, the Keyboard panel key handler from settings_keyboard.cpp.
 add_host_test(lg_apps_settings_keys)
