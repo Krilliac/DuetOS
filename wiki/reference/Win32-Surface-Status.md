@@ -4167,6 +4167,15 @@ implementations:
      handle ABI in `userland/libs/common/duet32_gdi_abi.h` — one
      definition of the HDC / brush / pen encodings, because both
      sides mint AND consume them.
+     `user32_32` forwards `FillRect`, `FrameRect`, `DrawTextA` and
+     `DrawTextW` to the `gdi32_32` twins when gdi32 is loaded, so the
+     DC's text colour, clip and memory DCs apply; a brush may be
+     `COLOR_x + 1` or `NULL_BRUSH`. The default text colour is black,
+     and `BeginPaint` erases through `WM_ERASEBKGND` with the class
+     `hbrBackground` (a class with none keeps the dark client, where
+     default black text is hard to read). Limits: hatch and pattern
+     brushes fill a memory DC solid, and window DCs start with a
+     TRANSPARENT background mode.
 
   The WndProc callback needs no kernel mechanism, despite what
   `window_syscall.cpp`'s file header used to claim: the kernel stores

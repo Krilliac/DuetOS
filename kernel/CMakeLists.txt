@@ -1605,9 +1605,11 @@ macro(duetos_embed_32bit_stub_dll name base_va symbol)
         list(APPEND _extra_32_deps ${_user32_core_hdrs}
             "${CMAKE_SOURCE_DIR}/userland/libs/kernel32_32/kernel32_32_paths.h"
             "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_gui_send.h"
+            "${CMAKE_SOURCE_DIR}/userland/libs/common/duet32_gdi_abi.h"
             "${CMAKE_SOURCE_DIR}/userland/libs/common/pe_resources.h")
     elseif("${name}" STREQUAL "gdi32")
         list(APPEND _extra_32_deps
+            "${CMAKE_SOURCE_DIR}/userland/libs/common/duet32_gdi_abi.h"
             "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_gdi32_32_helpers.h"
             "${CMAKE_SOURCE_DIR}/userland/libs/gdi32/gdi_ext_abi.h")
     elseif("${name}" STREQUAL "ucrtbase")

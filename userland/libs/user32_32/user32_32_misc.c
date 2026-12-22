@@ -664,10 +664,9 @@ __declspec(dllexport) HDC __stdcall GetWindowDC(HWND h)
     return GetDC(h);
 }
 
-/* gdi32!GdiDuetResetDcClip, found by name in the loaded gdi32.dll's
- * export table (user32 does not import gdi32). NULL while gdi32 is
- * not loaded in the process: no clip region can have been selected
- * then, so there is nothing to reset. */
+/* A gdi32 export, found by name in the loaded gdi32.dll's export table
+ * (user32 does not import gdi32). NULL while gdi32 is not loaded in the
+ * process: the DC then has no state beyond its defaults. */
 typedef BOOL(__stdcall* user32_reset_clip_fn)(HDC);
 
 static unsigned user32_pe_rd32(const unsigned char* p)
@@ -675,23 +674,22 @@ static unsigned user32_pe_rd32(const unsigned char* p)
     return (unsigned)p[0] | ((unsigned)p[1] << 8) | ((unsigned)p[2] << 16) | ((unsigned)p[3] << 24);
 }
 
-static user32_reset_clip_fn user32_find_reset_clip(void)
+static void* user32_find_gdi32_export(const char* name)
 {
     static const char kDll[] = "gdi32.dll";
-    static const char kName[] = "GdiDuetResetDcClip";
     const unsigned char* base = (const unsigned char*)(unsigned long)(unsigned)duet_syscall2(
         172 /* SYS_DLL_BASE_BY_NAME */, (unsigned)(unsigned long)kDll, 9u);
     if (!base || base[0] != 'M' || base[1] != 'Z')
-        return (user32_reset_clip_fn)0;
+        return 0;
     const unsigned lfa = user32_pe_rd32(base + 0x3Cu);
     if (lfa < 0x40u || lfa > 0x1000u)
-        return (user32_reset_clip_fn)0;
+        return 0;
     const unsigned char* opt = base + lfa + 24u;
     if (((unsigned)opt[0] | ((unsigned)opt[1] << 8)) != 0x10Bu) /* PE32 */
-        return (user32_reset_clip_fn)0;
+        return 0;
     const unsigned exp_rva = user32_pe_rd32(opt + 96u);
     if (!exp_rva)
-        return (user32_reset_clip_fn)0;
+        return 0;
     const unsigned char* exp = base + exp_rva;
     const unsigned num = user32_pe_rd32(exp + 24u);
     const unsigned fns = user32_pe_rd32(exp + 28u);
@@ -703,7 +701,7 @@ static user32_reset_clip_fn user32_find_reset_clip(void)
         if (!nr)
             continue;
         const char* a = (const char*)(base + nr);
-        const char* b = kName;
+        const char* b = name;
         while (*a && *a == *b)
         {
             ++a;
@@ -713,10 +711,10 @@ static user32_reset_clip_fn user32_find_reset_clip(void)
         {
             const unsigned char* op = base + ord + i * 2u;
             const unsigned fr = user32_pe_rd32(base + fns + ((unsigned)op[0] | ((unsigned)op[1] << 8)) * 4u);
-            return fr ? (user32_reset_clip_fn)(unsigned long)(base + fr) : (user32_reset_clip_fn)0;
+            return fr ? (void*)(unsigned long)(base + fr) : 0;
         }
     }
-    return (user32_reset_clip_fn)0;
+    return 0;
 }
 
 /* Drop the clip region a paint selected into a window DC, so it does
@@ -727,7 +725,7 @@ static void user32_reset_dc_clip(HDC dc)
     if (!dc)
         return;
     if (!s_reset_clip)
-        s_reset_clip = user32_find_reset_clip();
+        s_reset_clip = (user32_reset_clip_fn)user32_find_gdi32_export("GdiDuetResetDcClip");
     if (s_reset_clip)
         (void)s_reset_clip(dc);
 }
@@ -738,6 +736,28 @@ __declspec(dllexport) INT __stdcall ReleaseDC(HWND h, HDC dc)
      * release is the clip region gdi32 keeps for it. */
     (void)h;
     user32_reset_dc_clip(dc);
+    return 1;
+}
+
+/* The update rectangle of the BeginPaint whose erase is being dispatched,
+ * so the default erase does not wipe what the program will not repaint. */
+static HWND s_erase_hwnd;
+static struct user32_rect s_erase_rect;
+
+__declspec(dllexport) LRESULT __stdcall SendMessageA(HWND h, UINT msg, WPARAM w, LPARAM l);
+__declspec(dllexport) INT __stdcall FillRect(HDC dc, const void* rect, HANDLE brush);
+
+/* DefWindowProc WM_ERASEBKGND: fill with the class background brush.
+ * Returns 0 (not erased) when the class has none. */
+LRESULT user32_default_erase(HWND h, HDC dc)
+{
+    const HANDLE brush = (HANDLE)user32_record_background(h);
+    if (!brush)
+        return 0;
+    struct user32_rect rc = s_erase_rect;
+    if (h != s_erase_hwnd && !user32_get_rect(h, 1 /* client */, &rc))
+        return 0;
+    (void)FillRect(dc, &rc, brush);
     return 1;
 }
 
@@ -770,6 +790,18 @@ __declspec(dllexport) HDC __stdcall BeginPaint(HWND h, void* ps)
     /* Clear tracked dirty rect and kernel dirty bit now that painting starts. */
     (void)user32_32_dirty_validate(&s_dirty_table, (unsigned)(unsigned long)h, (const struct user32_rect*)0);
     (void)duet_syscall1(SYS_WIN_VALIDATE, (unsigned)(unsigned long)h);
+    if (ps)
+    {
+        struct user32_paintstruct32* p = (struct user32_paintstruct32*)ps;
+        if (p->fErase)
+        {
+            s_erase_hwnd = h;
+            s_erase_rect = p->rcPaint;
+            /* fErase stays set when the program did not erase. */
+            p->fErase = SendMessageA(h, 0x0014u /* WM_ERASEBKGND */, (WPARAM)(unsigned long)hdc, 0) ? 0 : 1;
+            s_erase_hwnd = 0;
+        }
+    }
     return hdc;
 }
 
@@ -804,16 +836,44 @@ static BOOL user32_rect_primitive(int nr, HDC dc, const struct user32_rect* rc, 
     return duet_syscall6(nr, hwnd, (unsigned)rc->left, (unsigned)rc->top, (unsigned)w, (unsigned)h, colour) ? 1 : 0;
 }
 
+/* gdi32 holds the DC state (text colour, clip, mapping, memory DCs), so
+ * forward to its twin when it is loaded. */
+typedef INT(__stdcall* user32_fill_fn)(HDC, const void*, HANDLE);
+typedef INT(__stdcall* user32_text_a_fn)(HDC, const char*, int, void*, UINT);
+typedef INT(__stdcall* user32_text_w_fn)(HDC, const wchar_t16*, int, void*, UINT);
+
+static BOOL user32_brush_colour(HANDLE brush, unsigned* colour)
+{
+    const int kind = Duet32ResolveFillBrush(brush, colour);
+    if (kind == DUET32_BRUSH_SYSCOLOR)
+        *colour = (unsigned)duet_syscall1(SYS_GDI_GET_SYS_COLOR, *colour);
+    return kind != DUET32_BRUSH_NONE;
+}
+
 __declspec(dllexport) INT __stdcall FillRect(HDC dc, const void* rect, HANDLE brush)
 {
-    return user32_rect_primitive(SYS_GDI_FILL_RECT, dc, (const struct user32_rect*)rect,
-                                 Duet32GdiObjectColour(brush, DUET32_GDI_BRUSH_TAG));
+    static user32_fill_fn s_fill;
+    if (!s_fill)
+        s_fill = (user32_fill_fn)user32_find_gdi32_export("FillRect");
+    if (s_fill)
+        return s_fill(dc, rect, brush);
+    unsigned colour = 0u;
+    if (!user32_brush_colour(brush, &colour))
+        return 1;
+    return user32_rect_primitive(SYS_GDI_FILL_RECT, dc, (const struct user32_rect*)rect, colour);
 }
 
 __declspec(dllexport) INT __stdcall FrameRect(HDC dc, const void* rect, HANDLE brush)
 {
-    return user32_rect_primitive(SYS_GDI_RECTANGLE, dc, (const struct user32_rect*)rect,
-                                 Duet32GdiObjectColour(brush, DUET32_GDI_BRUSH_TAG));
+    static user32_fill_fn s_frame;
+    if (!s_frame)
+        s_frame = (user32_fill_fn)user32_find_gdi32_export("FrameRect");
+    if (s_frame)
+        return s_frame(dc, rect, brush);
+    unsigned colour = 0u;
+    if (!user32_brush_colour(brush, &colour))
+        return 1;
+    return user32_rect_primitive(SYS_GDI_RECTANGLE, dc, (const struct user32_rect*)rect, colour);
 }
 
 /* DrawText — multi-line word wrapping (DT_WORDBREAK), horizontal and
@@ -822,7 +882,7 @@ __declspec(dllexport) INT __stdcall FrameRect(HDC dc, const void* rect, HANDLE b
 static __attribute__((noinline)) BOOL user32_draw_text_line(unsigned hwnd, int x, int y, const char* text, unsigned len)
 {
     return duet_syscall6(SYS_GDI_TEXT_OUT, hwnd, (unsigned)x, (unsigned)y, (unsigned)(unsigned long)text, len,
-                         0x00FFFFFFu)
+                         0x00000000u /* Win32 default text colour */)
                ? 1
                : 0;
 }
@@ -854,6 +914,11 @@ static INT user32_draw_text_formatted(HDC dc, const char* text, unsigned len, st
 
 __declspec(dllexport) INT __stdcall DrawTextA(HDC dc, const char* text, int len, void* rect, UINT format)
 {
+    static user32_text_a_fn s_draw;
+    if (!s_draw)
+        s_draw = (user32_text_a_fn)user32_find_gdi32_export("DrawTextA");
+    if (s_draw)
+        return s_draw(dc, text, len, rect, format);
     if (!text || !rect)
         return 0;
     unsigned n = 0u;
@@ -871,6 +936,11 @@ __declspec(dllexport) INT __stdcall DrawTextA(HDC dc, const char* text, int len,
 
 __declspec(dllexport) INT __stdcall DrawTextW(HDC dc, const wchar_t16* text, int len, void* rect, UINT format)
 {
+    static user32_text_w_fn s_draw;
+    if (!s_draw)
+        s_draw = (user32_text_w_fn)user32_find_gdi32_export("DrawTextW");
+    if (s_draw)
+        return s_draw(dc, text, len, rect, format);
     if (!text || !rect)
         return 0;
     char flat[512];

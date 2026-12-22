@@ -62,9 +62,25 @@ static inline unsigned Duet32GdiObjectColour(const void* obj, unsigned tag)
 #define DUET32_BRUSH_SYSCOLOR 2 /* *value is a GetSysColor index */
 #define DUET32_BRUSH_FOREIGN 3  /* not a handle of ours; *value is 0 */
 
+/* GetStockObject(NULL_BRUSH), and the largest (COLOR_x + 1) value: every
+ * handle of ours is far above it. */
+#define DUET32_GDI_NULL_BRUSH 0x00010005u
+#define DUET32_GDI_SYSCOLOR_BRUSH_MAX 31u
+
 static inline int Duet32ResolveFillBrush(const void* brush, unsigned* value)
 {
-    *value = Duet32GdiObjectColour(brush, DUET32_GDI_BRUSH_TAG);
+    const unsigned v = (unsigned)((uintptr_t)brush & 0xFFFFFFFFu);
+    *value = 0;
+    if (v == DUET32_GDI_NULL_BRUSH)
+        return DUET32_BRUSH_NONE;
+    if (v >= 1u && v <= DUET32_GDI_SYSCOLOR_BRUSH_MAX)
+    {
+        *value = v - 1u;
+        return DUET32_BRUSH_SYSCOLOR;
+    }
+    if ((v & DUET32_GDI_TYPE_MASK) != DUET32_GDI_BRUSH_TAG)
+        return DUET32_BRUSH_FOREIGN;
+    *value = v & DUET32_GDI_COLOUR_MASK;
     return DUET32_BRUSH_SOLID;
 }
 

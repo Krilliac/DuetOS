@@ -129,6 +129,7 @@ struct user32_wndclass_entry
     char name[USER32_CLASS_NAME_MAX];
     WNDPROC wndproc;
     int cb_wnd_extra;
+    HBRUSH background;
     int in_use;
 };
 static struct user32_wndclass_entry s_classes[USER32_CLASS_CAP];
@@ -148,7 +149,7 @@ void user32_strcpy_ascii(char* dst, unsigned cap, const char* src)
  * as the ATOM (non-zero == success), matching Win32's contract that
  * the atom is an opaque non-zero token that UnregisterClass and the
  * CreateWindowEx class-name argument can both be resolved against. */
-static ATOM user32_class_register(const char* name, WNDPROC proc, int cb_wnd_extra)
+static ATOM user32_class_register(const char* name, WNDPROC proc, int cb_wnd_extra, HBRUSH background)
 {
     if (!name || !name[0] || cb_wnd_extra < 0)
         return 0;
@@ -158,6 +159,7 @@ static ATOM user32_class_register(const char* name, WNDPROC proc, int cb_wnd_ext
         {
             s_classes[i].wndproc = proc;
             s_classes[i].cb_wnd_extra = cb_wnd_extra;
+            s_classes[i].background = background;
             return (ATOM)(i + 1);
         }
     }
@@ -168,6 +170,7 @@ static ATOM user32_class_register(const char* name, WNDPROC proc, int cb_wnd_ext
             user32_strcpy_ascii(s_classes[i].name, USER32_CLASS_NAME_MAX, name);
             s_classes[i].wndproc = proc;
             s_classes[i].cb_wnd_extra = cb_wnd_extra;
+            s_classes[i].background = background;
             s_classes[i].in_use = 1;
             return (ATOM)(i + 1);
         }
@@ -259,7 +262,7 @@ __declspec(dllexport) ATOM __stdcall RegisterClassA(const void* wc)
     if (!wc)
         return 0;
     const struct user32_wndclass32* c = (const struct user32_wndclass32*)wc;
-    return user32_class_register(c->lpszClassName, c->lpfnWndProc, c->cbWndExtra);
+    return user32_class_register(c->lpszClassName, c->lpfnWndProc, c->cbWndExtra, c->hbrBackground);
 }
 
 __declspec(dllexport) ATOM __stdcall RegisterClassW(const void* wc)
@@ -269,7 +272,7 @@ __declspec(dllexport) ATOM __stdcall RegisterClassW(const void* wc)
     const struct user32_wndclass32* c = (const struct user32_wndclass32*)wc;
     char name[USER32_CLASS_NAME_MAX];
     user32_class_name_from_wide((const wchar_t16*)c->lpszClassName, c->lpfnWndProc, name, USER32_CLASS_NAME_MAX);
-    return user32_class_register(name, c->lpfnWndProc, c->cbWndExtra);
+    return user32_class_register(name, c->lpfnWndProc, c->cbWndExtra, c->hbrBackground);
 }
 
 __declspec(dllexport) ATOM __stdcall RegisterClassExA(const void* wcex)
@@ -277,7 +280,7 @@ __declspec(dllexport) ATOM __stdcall RegisterClassExA(const void* wcex)
     if (!wcex)
         return 0;
     const struct user32_wndclassex32* c = (const struct user32_wndclassex32*)wcex;
-    return user32_class_register(c->lpszClassName, c->lpfnWndProc, c->cbWndExtra);
+    return user32_class_register(c->lpszClassName, c->lpfnWndProc, c->cbWndExtra, c->hbrBackground);
 }
 
 __declspec(dllexport) ATOM __stdcall RegisterClassExW(const void* wcex)
@@ -287,7 +290,7 @@ __declspec(dllexport) ATOM __stdcall RegisterClassExW(const void* wcex)
     const struct user32_wndclassex32* c = (const struct user32_wndclassex32*)wcex;
     char name[USER32_CLASS_NAME_MAX];
     user32_class_name_from_wide((const wchar_t16*)c->lpszClassName, c->lpfnWndProc, name, USER32_CLASS_NAME_MAX);
-    return user32_class_register(name, c->lpfnWndProc, c->cbWndExtra);
+    return user32_class_register(name, c->lpfnWndProc, c->cbWndExtra, c->hbrBackground);
 }
 
 static BOOL user32_class_unregister(const char* name)
@@ -456,6 +459,7 @@ static void user32_install_create_state(HWND hwnd, const char* cls, const char* 
     const unsigned cls_raw = (unsigned)(unsigned long)cls;
     const int ctrl_id = (style & WS_CHILD) ? (int)(unsigned)(unsigned long)menu : 0;
     user32_record_create(hwnd, (cls_raw >= 0x10000u) ? cls : "", title, parent, ctrl_id, cb_wnd_extra);
+    user32_record_set_background(hwnd, ce ? (void*)ce->background : 0);
 }
 
 __declspec(dllexport) HWND __stdcall CreateWindowExA(DWORD ex, const char* cls, const char* name, DWORD style, int x,
@@ -800,8 +804,9 @@ __declspec(dllexport) LRESULT __stdcall SendMessageW(HWND h, UINT msg, WPARAM w,
  * handling WM_CLOSE themselves; delegating it destroys the HWND. */
 __declspec(dllexport) LRESULT __stdcall DefWindowProcA(HWND h, UINT msg, WPARAM w, LPARAM l)
 {
-    (void)w;
     (void)l;
+    if (msg == 0x0014u /* WM_ERASEBKGND */ && h)
+        return user32_default_erase(h, (HDC)(unsigned long)w);
     if (msg == WM_CLOSE && h)
         (void)DestroyWindow(h);
     return 0;
