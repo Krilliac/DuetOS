@@ -598,7 +598,6 @@ bool TlsSocketHandshake(TlsSocketState* s, const TlsTransport& transport, const 
     u8 x25519_private[kTls13X25519Bytes];
     u8 p256_private[kP256ScalarBytes];
     u8 session_id[kTls13MaxSessionIdBytes];
-    // The caller's client_random and pms came from the same pool, so this one check covers them too.
     if (!core::RandomFillKeyBytes(x25519_private, sizeof(x25519_private)) ||
         !core::RandomFillKeyBytes(session_id, sizeof(session_id)))
     {
@@ -1503,14 +1502,15 @@ i64 SocketTransportWrite(void* ctx, const u8* buf, u32 len)
 
 // Fill 32-byte client_random + 48-byte pms (first two bytes 0x03 0x03)
 // from the kernel CSPRNG. Shared by TlsSocketConnect and the self-test.
-void SeedHandshakeMaterial(u8 client_random[kClientRandomBytes], u8 pms[kPreMasterSecretBytes])
+// False while the random pool is unseeded: the caller must not connect.
+bool SeedHandshakeMaterial(u8 client_random[kClientRandomBytes], u8 pms[kPreMasterSecretBytes])
 {
-    for (u32 i = 0; i < kClientRandomBytes; ++i)
-        client_random[i] = static_cast<u8>(core::RandomU64() & 0xFF);
+    if (!core::RandomFillKeyBytes(client_random, kClientRandomBytes) ||
+        !core::RandomFillKeyBytes(pms, kPreMasterSecretBytes))
+        return false;
     pms[0] = 0x03;
     pms[1] = 0x03;
-    for (u32 i = 2; i < kPreMasterSecretBytes; ++i)
-        pms[i] = static_cast<u8>(core::RandomU64() & 0xFF);
+    return true;
 }
 
 } // namespace
@@ -1519,6 +1519,17 @@ i32 TlsSocketConnect(TlsSocketState* s, const char* host, u32 ip_be, u16 port)
 {
     if (s == nullptr)
         return -1;
+
+    // Before the TCP connect: nothing leaves the machine when there is no key to use.
+    u8 client_random[kClientRandomBytes];
+    u8 pms[kPreMasterSecretBytes];
+    crypto::ScopeWipe wipe_pms{pms, sizeof(pms)};
+    if (!SeedHandshakeMaterial(client_random, pms))
+    {
+        s->conn.state = State::Failed;
+        s->conn.err = "no secure random source";
+        return -1;
+    }
 
     const i32 idx = SocketAlloc(kSocketDomainInet, kSocketTypeStream);
     if (idx < 0)
@@ -1555,11 +1566,6 @@ i32 TlsSocketConnect(TlsSocketState* s, const char* host, u32 ip_be, u16 port)
     t.read = SocketTransportRead;
     t.write = SocketTransportWrite;
     t.ctx = reinterpret_cast<void*>(static_cast<u64>(static_cast<u32>(idx)));
-
-    u8 client_random[kClientRandomBytes];
-    u8 pms[kPreMasterSecretBytes];
-    crypto::ScopeWipe wipe_pms{pms, sizeof(pms)};
-    SeedHandshakeMaterial(client_random, pms);
 
     if (!TlsSocketHandshake(s, t, host, client_random, pms))
     {
