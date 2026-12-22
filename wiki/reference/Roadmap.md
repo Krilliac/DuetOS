@@ -1059,7 +1059,7 @@ Syscall numbers are ABI — do not reuse retired numbers.
 
 | ID | Scope | Pri | Task | Acceptance |
 | --- | --- | --- | --- | --- |
-| T4-03 | gfx | P2 | Intel iGPU Gen9+/Xe driver basics: GTT setup, command ring, 2D blitter acceleration (PCI probe + register peek + software fallback landed; GGTT, forcewake and BLT encoders landed, silicon-unverified; compose solid fills route through `XY_COLOR_BLT` when the boot self-test verifies it, while copy blits and BitBlt-heavy GDI paths are not accelerated). | BitBlt-heavy paths use the Intel blitter instead of software fills. |
+| T4-03 | gfx | P2 | Intel iGPU Gen9+/Xe driver basics: GTT setup, command ring, 2D blitter acceleration (PCI probe + register peek + software fallback landed; GGTT, forcewake and BLT encoders landed, silicon-unverified; compose solid fills route through `XY_COLOR_BLT` when bring-up verifies it, while copy blits and BitBlt-heavy GDI paths are not accelerated). | BitBlt-heavy paths use the Intel blitter instead of software fills. |
 
 ---
 

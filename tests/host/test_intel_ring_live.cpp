@@ -257,6 +257,8 @@ void TestForcewakeReleasedWhenTheRingIsGivenUp()
     EXPECT_TRUE(intel::Bringup(g_gpu).has_value());
     EXPECT_TRUE(intel::IsBroughtUp());
     EXPECT_TRUE(intel::IntelBltColorFillVerified());
+    EXPECT_EQ(intel::QuarantinedDmaCountForTest(), 0u);
+    EXPECT_EQ(g_dma.size(), 3u); // ring, GGTT filler page, store target; the probes' pages went back
     EXPECT_EQ(Reg(kHwFwRenderAck) & 1u, 1u);
     EXPECT_EQ(Reg(kHwFwGtAck) & 1u, 1u);
 
@@ -271,6 +273,9 @@ void TestForcewakeReleasedWhenTheRingIsGivenUp()
     g_drop_2d = true;
     EXPECT_FALSE(intel::Bringup(g_gpu).has_value());
     ExpectRingGivenUp();
+    // The fill may still land: its page must not go back to the allocator.
+    EXPECT_EQ(intel::QuarantinedDmaCountForTest(), 1u);
+    EXPECT_EQ(g_dma.size(), 4u); // ring, GGTT filler page, store target, fill target
     intel::IntelRcsRingSelfTest(); // it reports, it does not start the ring again
     ExpectRingGivenUp();
 
@@ -287,12 +292,23 @@ void TestForcewakeReleasedWhenTheRingIsGivenUp()
 // given up stays given up: no register write, no forcewake, no new ring page.
 void TestRingGivenUpStaysGivenUpAfterARestart()
 {
-    for (const bool late : {false, true})
+    enum class Failure
+    {
+        NeverAnswers, // HEAD does not reach TAIL during bring-up
+        DropsFills,
+        TimesOutLater,
+    };
+    for (const Failure failure : {Failure::NeverAnswers, Failure::DropsFills, Failure::TimesOutLater})
     {
         ResetWorld(kFullBar);
-        g_drop_2d = !late;
+        g_drop_2d = failure == Failure::DropsFills;
+        if (failure == Failure::NeverAnswers)
+        {
+            g_stall = true;
+            g_ns_step = 60ull * 1000 * 1000;
+        }
         (void)intel::Bringup(g_gpu);
-        if (late)
+        if (failure == Failure::TimesOutLater)
         {
             // Verified at boot, then a submission times out.
             EXPECT_TRUE(intel::IsBroughtUp());

@@ -33,6 +33,9 @@ namespace duetos::drivers::gpu::intel
 namespace
 {
 
+// This flag and the next one are read and written without a common lock, only
+// through FlagIsSet / SetFlag: a fill can time out on one CPU while a restart
+// runs Bringup on another.
 bool g_brought_up = false;
 // Set when the ring is given up. Bringup runs again on every drivers/gpu
 // restart, and a ring that failed once must not be armed again.
@@ -137,6 +140,28 @@ inline void CpuPause()
 #endif
 }
 
+// Whoever sees a flag set by SetFlag also sees everything written before it.
+bool FlagIsSet(const bool& flag)
+{
+#if defined(_MSC_VER) && !defined(__clang__)
+    const bool value = *static_cast<const volatile bool*>(&flag);
+    _ReadWriteBarrier(); // x86 orders the loads itself
+    return value;
+#else
+    return __atomic_load_n(&flag, __ATOMIC_ACQUIRE);
+#endif
+}
+
+void SetFlag(bool& flag, bool value)
+{
+#if defined(_MSC_VER) && !defined(__clang__)
+    _ReadWriteBarrier(); // x86 orders the stores itself
+    *static_cast<volatile bool*>(&flag) = value;
+#else
+    __atomic_store_n(&flag, value, __ATOMIC_RELEASE);
+#endif
+}
+
 bool TryClaimBltSubmission()
 {
 #if defined(_MSC_VER) && !defined(__clang__)
@@ -238,10 +263,10 @@ void RetireRcsRing(const GpuInfo& g)
 {
     // First: a fill can time out while a restart runs Bringup, which must never
     // see the ring gone but not retired.
-    g_ring_retired = true;
+    SetFlag(g_ring_retired, true);
     (void)StopAndQuiesceRcsRing(g);
     ForcewakePutForRing(g);
-    g_brought_up = false;
+    SetFlag(g_brought_up, false);
     g_blt_color_fill_verified = false;
 }
 
@@ -259,7 +284,7 @@ bool VerifyRcsRing(const GpuInfo& g)
     }
     if (g_blt_color_fill_verified)
         return true;
-    if (g_brought_up) // a probe that timed out has retired it already
+    if (FlagIsSet(g_brought_up)) // a probe that timed out has retired it already
         RetireRcsRing(g);
     KLOG_WARN("drivers/gpu/intel", "RCS ring: no verified 2D fill; ring stopped, fills stay on the CPU");
     KLOG_DEBUG_V("drivers/gpu/intel", "RCS verify store readback", g_ring_check.store);
@@ -704,9 +729,9 @@ void Probe(GpuInfo& g)
 ::duetos::core::Result<void> Bringup(GpuInfo& g)
 {
     KLOG_TRACE_SCOPE("drivers/gpu/intel", "Bringup");
-    if (g_brought_up)
+    if (FlagIsSet(g_brought_up))
         return ::duetos::core::Err{::duetos::core::ErrorCode::AlreadyExists};
-    if (g_ring_retired)
+    if (FlagIsSet(g_ring_retired))
     {
         KLOG_INFO("drivers/gpu/intel", "RCS ring was given up earlier this boot; left alone");
         return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
@@ -823,9 +848,11 @@ void Probe(GpuInfo& g)
 
     if (!ring_live)
     {
-        // Bring-up did not converge. Stop the RCS ring and confirm MODE_IDLE +
+        // Bring-up did not converge. The ring is given up like one that fails
+        // later: a restart must not arm it again. Stop the RCS ring and confirm MODE_IDLE +
         // CTL==0 before freeing the DMA ring; if the engine does not confirm
         // quiescence, quarantine the ring pages for the boot to prevent DMA UAF.
+        SetFlag(g_ring_retired, true);
         const bool quiesced = StopAndQuiesceRcsRing(g);
         const u32 final_head = Mmio32(g, kIntelRcsHead);
         const u32 final_tail = Mmio32(g, kIntelRcsTail);
@@ -849,9 +876,9 @@ void Probe(GpuInfo& g)
         return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
     }
 
-    g_brought_up = true;
     g_intel_info_storage = g;
     g_intel_info = &g_intel_info_storage;
+    SetFlag(g_brought_up, true); // after what its readers use
     arch::SerialWrite("[gpu/intel/rcs] ring online head=tail=");
     arch::SerialWriteHex(head);
     arch::SerialWrite(" ctl=");
@@ -866,7 +893,7 @@ void Probe(GpuInfo& g)
 
 u32 IntelRcsStoreImmProbe(u32 value)
 {
-    if (!g_brought_up || g_intel_info == nullptr || g_rcs_ring.virt == nullptr)
+    if (!FlagIsSet(g_brought_up) || g_intel_info == nullptr || g_rcs_ring.virt == nullptr)
         return 0xFFFFFFFFu;
 
     if (!EnsureRcsScratch(*g_intel_info))
@@ -949,7 +976,7 @@ u32 IntelBatchExecProbe(u32 cookie)
     // and dispatch it from the ring via MI_BATCH_BUFFER_START(GGTT).
     // If the engine fetched the batch through the GGTT and ran it, the
     // scratch dword reads back `cookie`.
-    if (!g_brought_up || g_intel_info == nullptr || g_rcs_ring.virt == nullptr || !GgttReady())
+    if (!FlagIsSet(g_brought_up) || g_intel_info == nullptr || g_rcs_ring.virt == nullptr || !GgttReady())
         return 0xFFFFFFFFu;
     const GpuInfo& g = *g_intel_info;
 
@@ -1046,7 +1073,7 @@ u32 IntelBltColorFillProbe(u32 argb)
     // them, and fills then stay on the CPU - revisit with the BCS ring
     // (Roadmap, Intel iGPU command submission, slice 4). 0xFFFFFFFF on
     // not-ready / failure. Gated; real-HW only.
-    if (!g_brought_up || g_intel_info == nullptr || g_rcs_ring.virt == nullptr || !GgttReady())
+    if (!FlagIsSet(g_brought_up) || g_intel_info == nullptr || g_rcs_ring.virt == nullptr || !GgttReady())
         return 0xFFFFFFFFu;
     const GpuInfo& g = *g_intel_info;
 
@@ -1136,8 +1163,14 @@ u32 IntelBltColorFillProbe(u32 argb)
     }
     mm::DmaSyncForCpu(surf, 0, 4u);
     const u32 readback = px[0];
-    if (readback == argb)
-        g_blt_color_fill_verified = true;
+    // HEAD at TAIL is no proof that the fill is over when its colour is not
+    // there: it may still land, so the page must not be handed out again.
+    if (readback != argb)
+    {
+        QuarantineDma(surf);
+        return readback;
+    }
+    g_blt_color_fill_verified = true;
     mm::FreeDmaCoherent(surf); // GGTT slot leaks (one high-window entry) — fine for a one-shot probe
     return readback;
 }
@@ -1149,7 +1182,7 @@ bool IntelBltColorFillVerified()
 
 bool IntelBltColorFill(const BltSurfaceDescriptor& surface, u32 x, u32 y, u32 width, u32 height, u32 argb)
 {
-    if (!g_blt_color_fill_verified || !g_brought_up || g_intel_info == nullptr || g_rcs_ring.virt == nullptr ||
+    if (!g_blt_color_fill_verified || !FlagIsSet(g_brought_up) || g_intel_info == nullptr || g_rcs_ring.virt == nullptr ||
         !GgttReady() || !IsBltSurfaceGeometryValid(surface.geometry) ||
         !IsBltRectValid(surface.geometry, x, y, width, height) || !BltSurfacePhysicalRangeValid(surface))
     {
@@ -1188,7 +1221,7 @@ bool IntelBltColorFill(const BltSurfaceDescriptor& surface, u32 x, u32 y, u32 wi
 
 bool IsBroughtUp()
 {
-    return g_brought_up;
+    return FlagIsSet(g_brought_up);
 }
 
 void IntelRcsRingSelfTest()

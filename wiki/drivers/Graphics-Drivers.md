@@ -75,8 +75,8 @@ primitives). See [Compositor and Window Manager](../subsystems/Compositor.md).
   parks it after 5 restarts in 60 s, after which `domain restart
   drivers/gpu` is manual again. A device that never completes its
   reset fails the teardown (`Timeout`, domain stays Stopped) and keeps
-  every buffer it may still own. Intel / AMD / NVIDIA ring state stays
-  live across a restart (their Bringup is once per boot).
+  every buffer it may still own. A restart leaves Intel / AMD / NVIDIA
+  ring state as it is (their Bringup is once per boot).
 - **Restart serialisation (drivers/gpu domain lock).** One recursive,
   owner-tracked lock (`kernel/drivers/gpu/gpu_domain.{h,cpp}`, core in
   `gpu_domain_lock.h`) covers the whole domain. `GpuShutdown` and
