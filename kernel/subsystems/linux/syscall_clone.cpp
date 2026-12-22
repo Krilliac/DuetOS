@@ -57,8 +57,6 @@
 namespace duetos::subsystems::linux::internal
 {
 
-// Defined in syscall_misc.cpp — avoids modifying shared syscall_internal.h.
-
 namespace
 {
 

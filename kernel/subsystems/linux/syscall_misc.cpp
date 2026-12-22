@@ -89,12 +89,29 @@ void WriteMsr(u32 msr, u64 value)
 // clear `active`, set `woken`, advance `wake_seq` (monotonic forever so
 // recycled slots never ABA), and wake `slot.wq` AFTER releasing g_futex_lock.
 constexpr u64 kFutexMaxWaiters = 128;
+
+// What a futex word is, as futex(2) defines it. A word in memory that several
+// mappings see (MAP_SHARED, memfd, System V) is its physical address, so any
+// process that maps the page reaches it, at any virtual address: `as` is null.
+// Every other word is a virtual address in one address space; a copy-on-write
+// break may move its page without losing the waiters.
+struct FutexKey
+{
+    const mm::AddressSpace* as;
+    u64 addr;
+
+    bool operator==(const FutexKey&) const = default;
+};
+
 struct FutexWaiter
 {
     bool in_use;
     bool active;
     bool woken;
-    u64 pid;
+    FutexKey key;
+    // Where the waiter itself sees the word. The address space outlives the
+    // row: its owner is a thread inside DoFutex.
+    const mm::AddressSpace* as;
     u64 uaddr;
     u32 bitset;
     u64 wake_seq;
@@ -107,6 +124,82 @@ constinit sync::SpinLock g_futex_lock = {
     .owner_cpu = 0xFFFFFFFFu,
     .class_id = sync::kLockClassUnclassified,
 };
+
+// `uaddr` seen through leaf PTE `pte`. An absent page gives the private key.
+FutexKey FutexKeyFromPte(const mm::AddressSpace* as, u64 uaddr, u64 pte)
+{
+    if (!mm::UserPteIsSharedObject(pte))
+        return {as, uaddr};
+    return {nullptr, (pte & mm::kCowPteAddrMask) | (uaddr & (mm::kPageSize - 1))};
+}
+
+// Key of a word of the calling process. FUTEX_PRIVATE_FLAG promises that only
+// threads of this address space use the word, which saves the page-table walk.
+FutexKey FutexKeyOf(const core::Process* self, u64 uaddr, bool is_private)
+{
+    if (is_private)
+        return {self->as, uaddr};
+    const u64 page_va = uaddr & ~(mm::kPageSize - 1);
+    u64 pte = mm::AddressSpaceProbePteRaw(self->as, page_va);
+    if (pte == 0)
+    {
+        // A file page this process has not touched yet: fault it in.
+        u32 word = 0;
+        if (mm::CopyFromUser(&word, reinterpret_cast<const void*>(uaddr), sizeof(word)))
+            pte = mm::AddressSpaceProbePteRaw(self->as, page_va);
+    }
+    return FutexKeyFromPte(self->as, uaddr, pte);
+}
+
+// False once the page behind a shared word was unmapped or replaced under the
+// waiter. Its frame may serve another object by now. Takes the address space's
+// regions_lock (g_futex_lock -> regions_lock, never the other way round).
+bool FutexWaiterKeyHolds(const FutexWaiter& w)
+{
+    if (w.key.as != nullptr)
+        return true;
+    const u64 pte = mm::AddressSpaceProbePteRaw(w.as, w.uaddr & ~(mm::kPageSize - 1));
+    return FutexKeyFromPte(w.as, w.uaddr, pte) == w.key;
+}
+
+// Caller holds g_futex_lock. A waiter with a stale key must not take a wake
+// that is meant for the new user of the frame.
+bool FutexWaiterMatches(const FutexWaiter& w, const FutexKey& key)
+{
+    return w.in_use && w.active && w.key == key && FutexWaiterKeyHolds(w);
+}
+
+// Caller holds g_futex_lock; wakes the row's queue after dropping it.
+void FutexMarkWokenLocked(FutexWaiter& w)
+{
+    w.active = false;
+    w.woken = true;
+    const u64 prev = __atomic_load_n(&w.wake_seq, __ATOMIC_RELAXED);
+    __atomic_store_n(&w.wake_seq, prev + 1, __ATOMIC_RELEASE);
+}
+
+i64 FutexWakeKey(const FutexKey& key, u32 max_wake, u32 bitset)
+{
+    if (max_wake == 0 || bitset == 0)
+        return 0;
+    u32 to_wake[kFutexMaxWaiters];
+    u32 woken = 0;
+
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_futex_lock);
+    for (u64 i = 0; i < kFutexMaxWaiters && woken < max_wake; ++i)
+    {
+        FutexWaiter& w = g_futex_waiters[i];
+        if ((w.bitset & bitset) == 0 || !FutexWaiterMatches(w, key))
+            continue;
+        FutexMarkWokenLocked(w);
+        to_wake[woken++] = static_cast<u32>(i);
+    }
+    sync::SpinLockRelease(g_futex_lock, flags);
+
+    for (u32 i = 0; i < woken; ++i)
+        (void)sched::WaitQueueWakeAll(&g_futex_waiters[to_wake[i]].wq);
+    return static_cast<i64>(woken);
+}
 
 u64 MsToTicksCeil(u64 ms)
 {
@@ -261,33 +354,12 @@ i64 DoReadlink(u64 user_path, u64 user_buf, u64 bufsiz)
     return static_cast<i64>(to_copy);
 }
 
+// FUTEX_WAKE on a word of the calling process `proc`. Not for FUTEX_PRIVATE.
 i64 LinuxFutexWakeAddress(core::Process* proc, u64 uaddr, u32 max_wake, u32 bitset)
 {
     if (proc == nullptr || max_wake == 0 || bitset == 0)
         return 0;
-    const u64 pid = proc->pid;
-    u32 to_wake[kFutexMaxWaiters];
-    u32 woken = 0;
-
-    const sync::IrqFlags flags = sync::SpinLockAcquire(g_futex_lock);
-    for (u64 i = 0; i < kFutexMaxWaiters && woken < max_wake; ++i)
-    {
-        FutexWaiter& w = g_futex_waiters[i];
-        if (!w.in_use || !w.active)
-            continue;
-        if (w.pid != pid || w.uaddr != uaddr || (w.bitset & bitset) == 0)
-            continue;
-        w.active = false;
-        w.woken = true;
-        const u64 prev = __atomic_load_n(&w.wake_seq, __ATOMIC_RELAXED);
-        __atomic_store_n(&w.wake_seq, prev + 1, __ATOMIC_RELEASE);
-        to_wake[woken++] = static_cast<u32>(i);
-    }
-    sync::SpinLockRelease(g_futex_lock, flags);
-
-    for (u32 i = 0; i < woken; ++i)
-        (void)sched::WaitQueueWakeAll(&g_futex_waiters[to_wake[i]].wq);
-    return static_cast<i64>(woken);
+    return FutexWakeKey(FutexKeyOf(proc, uaddr, /*is_private=*/false), max_wake, bitset);
 }
 
 // Linux: futex(uaddr, op, val, timeout/val2, uaddr2, val3).
@@ -304,6 +376,7 @@ i64 DoFutex(u64 uaddr, u64 op, u64 val, u64 timeout, u64 uaddr2, u64 val3)
     constexpr u64 kFutexWaitBitset = 9;
     constexpr u64 kFutexWakeBitset = 10;
     constexpr u64 kFutexOpMask = 0x7F;
+    constexpr u64 kFutexPrivateFlag = 0x80;
     constexpr u64 kFutexClockRealtime = 0x100;
     constexpr u32 kFutexBitsetAny = 0xFFFFFFFFu;
 
@@ -315,6 +388,7 @@ i64 DoFutex(u64 uaddr, u64 op, u64 val, u64 timeout, u64 uaddr2, u64 val3)
         return kEINVAL;
 
     const u64 base_op = op & kFutexOpMask;
+    const bool is_private = (op & kFutexPrivateFlag) != 0;
 
     if (base_op == kFutexWait || base_op == kFutexWaitBitset)
     {
@@ -378,6 +452,7 @@ i64 DoFutex(u64 uaddr, u64 op, u64 val, u64 timeout, u64 uaddr2, u64 val3)
 
         // Claim a waiter slot BEFORE re-reading *uaddr so a concurrent
         // FUTEX_WAKE racing our CopyFromUser cannot be lost.
+        const FutexKey key = FutexKeyOf(p, uaddr, is_private);
         u64 slot_idx = kFutexMaxWaiters;
         u64 observed = 0;
         {
@@ -390,7 +465,8 @@ i64 DoFutex(u64 uaddr, u64 op, u64 val, u64 timeout, u64 uaddr2, u64 val3)
                     w.in_use = true;
                     w.active = true;
                     w.woken = false;
-                    w.pid = p->pid;
+                    w.key = key;
+                    w.as = p->as;
                     w.uaddr = uaddr;
                     w.bitset = bitset;
                     observed = __atomic_load_n(&w.wake_seq, __ATOMIC_ACQUIRE);
@@ -415,7 +491,7 @@ i64 DoFutex(u64 uaddr, u64 op, u64 val, u64 timeout, u64 uaddr2, u64 val3)
                 sync::SpinLockRelease(g_futex_lock, flags);
             }
             if (cascade_wake)
-                (void)LinuxFutexWakeAddress(p, uaddr, 1, bitset);
+                (void)FutexWakeKey(key, 1, bitset);
             return kEFAULT;
         }
         if (cur != static_cast<u32>(val))
@@ -429,7 +505,7 @@ i64 DoFutex(u64 uaddr, u64 op, u64 val, u64 timeout, u64 uaddr2, u64 val3)
                 sync::SpinLockRelease(g_futex_lock, flags);
             }
             if (cascade_wake)
-                (void)LinuxFutexWakeAddress(p, uaddr, 1, bitset);
+                (void)FutexWakeKey(key, 1, bitset);
             return kEAGAIN;
         }
 
@@ -473,6 +549,15 @@ i64 DoFutex(u64 uaddr, u64 op, u64 val, u64 timeout, u64 uaddr2, u64 val3)
                 sync::SpinLockRelease(g_futex_lock, flags);
                 return kEINTR;
             }
+            if (!FutexWaiterKeyHolds(slot))
+            {
+                // Wakes for this word no longer find the row. End the wait like
+                // a spurious wake-up: the program reads the word again.
+                slot.active = false;
+                slot.in_use = false;
+                sync::SpinLockRelease(g_futex_lock, flags);
+                return 0;
+            }
             observed = __atomic_load_n(&slot.wake_seq, __ATOMIC_ACQUIRE);
             sync::SpinLockRelease(g_futex_lock, flags);
         }
@@ -486,7 +571,7 @@ i64 DoFutex(u64 uaddr, u64 op, u64 val, u64 timeout, u64 uaddr2, u64 val3)
         const i32 count_signed = static_cast<i32>(val);
         if (count_signed <= 0)
             return 0;
-        return LinuxFutexWakeAddress(p, uaddr, static_cast<u32>(count_signed), bitset);
+        return FutexWakeKey(FutexKeyOf(p, uaddr, is_private), static_cast<u32>(count_signed), bitset);
     }
 
     if (base_op == kFutexRequeue || base_op == kFutexCmpRequeue)
@@ -504,27 +589,39 @@ i64 DoFutex(u64 uaddr, u64 op, u64 val, u64 timeout, u64 uaddr2, u64 val3)
         const u32 max_wake = static_cast<i32>(val) > 0 ? static_cast<u32>(val) : 0u;
         const u32 max_requeue = static_cast<i32>(timeout) > 0 ? static_cast<u32>(timeout) : 0u;
         u32 to_wake[kFutexMaxWaiters];
+        u32 to_wake_count = 0;
         u32 woken = 0;
         u32 requeued = 0;
-        const u64 pid = p->pid;
+        const FutexKey from = FutexKeyOf(p, uaddr, is_private);
+        const FutexKey to = FutexKeyOf(p, uaddr2, is_private);
 
         const sync::IrqFlags flags = sync::SpinLockAcquire(g_futex_lock);
         for (u64 i = 0; i < kFutexMaxWaiters; ++i)
         {
             FutexWaiter& w = g_futex_waiters[i];
-            if (!w.in_use || !w.active || w.pid != pid || w.uaddr != uaddr)
+            if (!FutexWaiterMatches(w, from))
                 continue;
             if (woken < max_wake)
             {
-                w.active = false;
-                w.woken = true;
-                const u64 prev = __atomic_load_n(&w.wake_seq, __ATOMIC_RELAXED);
-                __atomic_store_n(&w.wake_seq, prev + 1, __ATOMIC_RELEASE);
-                to_wake[woken++] = static_cast<u32>(i);
+                FutexMarkWokenLocked(w);
+                to_wake[to_wake_count++] = static_cast<u32>(i);
+                ++woken;
             }
             else if (requeued < max_requeue)
             {
-                w.uaddr = uaddr2;
+                if (w.as == p->as)
+                {
+                    w.key = to;
+                    w.uaddr = uaddr2;
+                }
+                else
+                {
+                    // Where another process maps the second word is unknown, so
+                    // the row could not be checked later. Wake it instead: a
+                    // futex wait may always end early.
+                    FutexMarkWokenLocked(w);
+                    to_wake[to_wake_count++] = static_cast<u32>(i);
+                }
                 ++requeued;
             }
             else
@@ -534,7 +631,7 @@ i64 DoFutex(u64 uaddr, u64 op, u64 val, u64 timeout, u64 uaddr2, u64 val3)
         }
         sync::SpinLockRelease(g_futex_lock, flags);
 
-        for (u32 i = 0; i < woken; ++i)
+        for (u32 i = 0; i < to_wake_count; ++i)
             (void)sched::WaitQueueWakeAll(&g_futex_waiters[to_wake[i]].wq);
         return static_cast<i64>(base_op == kFutexCmpRequeue ? (woken + requeued) : woken);
     }
@@ -583,7 +680,7 @@ i64 DoFutex(u64 uaddr, u64 op, u64 val, u64 timeout, u64 uaddr2, u64 val3)
 
         const u32 wake1 = static_cast<i32>(val) > 0 ? static_cast<u32>(val) : 0u;
         const u32 wake2 = static_cast<i32>(timeout) > 0 ? static_cast<u32>(timeout) : 0u;
-        i64 total = LinuxFutexWakeAddress(p, uaddr, wake1, kFutexBitsetAny);
+        i64 total = FutexWakeKey(FutexKeyOf(p, uaddr, is_private), wake1, kFutexBitsetAny);
 
         const i32 old_s = static_cast<i32>(oldval);
         bool cmp_ok = false;
@@ -611,7 +708,7 @@ i64 DoFutex(u64 uaddr, u64 op, u64 val, u64 timeout, u64 uaddr2, u64 val3)
             return kENOSYS;
         }
         if (cmp_ok && wake2 > 0)
-            total += LinuxFutexWakeAddress(p, uaddr2, wake2, kFutexBitsetAny);
+            total += FutexWakeKey(FutexKeyOf(p, uaddr2, is_private), wake2, kFutexBitsetAny);
         return total;
     }
 

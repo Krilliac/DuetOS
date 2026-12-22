@@ -225,19 +225,23 @@ void Reset()
     g_words.clear();
 }
 
+void WakeCrossesProcesses(u64 other_va, u64 flags)
+{
+    Reset();
+    Proc parent(1), child(2);
+    parent.Map(kVa, kFrame, flags);
+    child.Map(other_va, kFrame, flags);
+    Waiter waiter(child, other_va + 8);
+    EXPECT_EQ(Futex(parent, kVa + 12, kWake, 1), i64{0}); // another word of the page
+    EXPECT_EQ(Futex(parent, kVa + 8, kWake, 1), i64{1});
+    EXPECT_EQ(waiter.Result(), i64{0});
+}
+
 void TestWakeCrossesProcesses()
 {
-    for (const u64 other_va : {kVa, u64{0x5550000}})
-    {
-        Reset();
-        Proc parent(1), child(2);
-        parent.Map(kVa, kFrame, kSharedRw);
-        child.Map(other_va, kFrame, kSharedRw);
-        Waiter waiter(child, other_va + 8);
-        EXPECT_EQ(Futex(parent, kVa + 12, kWake, 1), i64{0}); // another word of the page
-        EXPECT_EQ(Futex(parent, kVa + 8, kWake, 1), i64{1});
-        EXPECT_EQ(waiter.Result(), i64{0});
-    }
+    WakeCrossesProcesses(kVa, kSharedRw);
+    WakeCrossesProcesses(0x5550000, kSharedRw);
+    WakeCrossesProcesses(0x5550000, kUserRw | mm::kPageUserBorrowed); // memfd, System V
 }
 
 // The lock that made this visible: the child sleeps on a mutex the parent holds.
