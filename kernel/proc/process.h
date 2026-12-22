@@ -596,10 +596,7 @@ struct Process
         // for the non-file states; all non-file callers must
         // ignore size/offset/path.
         u8 state;
-        // Per-fd flag bits. CLOEXEC and Canary are descriptor-local.
-        // PendingCreate is copied here as a compatibility mirror, but for a
-        // regular file the shared OFD is authoritative so dup/fork siblings
-        // observe the first successful create together.
+        // Per-fd flag bits, all descriptor-local.
         u8 flags;
         // Open-file-description (OFD) handle: 1-based index into the
         // kernel-wide refcounted OFD pool (see process.cpp), or 0 for
@@ -682,7 +679,6 @@ struct Process
     static constexpr u8 kLinuxFdBackingDevPts = 9;
     static constexpr u8 kLinuxFdBackingCgroup = 10;
     static constexpr u32 kLinuxFdGenerationExhausted = static_cast<u32>(-1);
-    static constexpr u8 kLinuxFdFlagPendingCreate = 0x01;
     // Canary flag: set at open / O_CREAT time when the path
     // matched `security::CanaryMatchesPath`. Read on every
     // sys_write (and copy_file_range / sendfile sinks) so an
@@ -3260,8 +3256,8 @@ struct LinuxFdIoGuard
     bool held;
 };
 
-/// Retained regular-file OFD commit. Only PendingCreate is a valid flag mask;
-/// CLOEXEC and Canary remain per-slot and are never overwritten. The caller
+/// Retained regular-file OFD commit. The flag bits (CLOEXEC, Canary) are
+/// per-slot and never part of it. The caller
 /// must hold the matching LinuxFdIoGuard so a dup/fork sibling cannot
 /// interleave backing-state changes with the VFS operation. A concurrent
 /// close does not cancel an already-started operation: the authoritative OFD
@@ -3269,8 +3265,6 @@ struct LinuxFdIoGuard
 /// the original generation remains installed.
 struct LinuxFdRegularMetadataCommit
 {
-    u8 flags_mask;
-    u8 flags_value;
     bool update_first_cluster;
     bool update_size;
     u32 first_cluster;
@@ -3317,7 +3311,7 @@ bool LinuxFdRefreshAcquired(Process* p, u32 fd, const LinuxFdAcquired* acquired,
 /// guard. The source Process/numeric fd is deliberately not consulted: close
 /// or reuse cannot cancel an operation that already retained the OFD. Starts
 /// from the receipt snapshot and overlays only OFD-authoritative
-/// PendingCreate, first_cluster, size and the backing identity (vfs_object /
+/// first_cluster, size and the backing identity (vfs_object /
 /// vfs_generation); it neither writes a slot mirror nor
 /// refreshes offset/status flags.
 bool LinuxFdRefreshRetainedRegular(const LinuxFdAcquired* acquired, const LinuxFdIoGuard* guard,

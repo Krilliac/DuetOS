@@ -569,6 +569,24 @@ i64 Fat32TruncateInRoot(const Volume* v, const char* name, u64 new_size);
 // ---------------------------------------------------------------
 
 i64 Fat32CreateAtPath(const Volume* v, const char* path, const void* buf, u64 len);
+
+enum class Fat32CreateStatus : u8
+{
+    Created,
+    Exists,   // the name is taken (by a file or a directory)
+    NoParent, // the parent directory does not resolve
+    BadName,  // not a name FAT32 can store
+    NoSpace,  // the directory needs a cluster and none is free
+    ReadOnly,
+    Refused, // system-reserved path without a SystemFileWriteScope
+    Io,
+};
+
+/// open(O_CREAT): create the empty file `path` unless the name is taken.
+/// The check, the create and the read-back of the new entry (`out`, set on
+/// Created only) are one Fat32VolumeGuard hold, so of two racing creators
+/// exactly one gets Created. Task context; may sleep.
+Fat32CreateStatus Fat32CreateEmptyAtPath(const Volume* v, const char* path, DirEntry* out);
 bool Fat32DeleteAtPath(const Volume* v, const char* path);
 i64 Fat32TruncateAtPath(const Volume* v, const char* path, u64 new_size);
 i64 Fat32AppendAtPath(const Volume* v, const char* path, const void* buf, u64 len);

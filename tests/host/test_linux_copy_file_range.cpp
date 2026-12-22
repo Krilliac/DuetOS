@@ -22,6 +22,7 @@
 #include "util/nospec.h"
 
 #include <cstdlib>
+#include <cstdio>
 #include <cstring>
 #include <map>
 #include <string>
@@ -52,7 +53,7 @@ LinuxFd g_fds[16] = {};
 u32 g_status[16] = {};
 u64 g_offset[16] = {};
 u32 g_live_refs = 0;
-bool g_disk0_visible = true;
+const char* g_hidden_mount = ""; // a mount point the namespace does not show
 u32 g_kill_after_writes = 0;
 u32 g_noted_volume = 99; // volume of the last page-cache note
 u64 g_noted_bytes = 0;
@@ -207,9 +208,13 @@ bool PersistenceCheck(const char*, const char*)
 
 namespace duetos::fs
 {
-bool VfsMountVisibleFromRoot(const RamfsNode*, const char*)
+bool VfsFormatDiskMountPoint(u32 idx, char* dst, u64 dst_cap)
 {
-    return g_disk0_visible;
+    return std::snprintf(dst, static_cast<std::size_t>(dst_cap), "/disk/%u", idx) > 0;
+}
+bool VfsMountVisibleFromRoot(const RamfsNode*, const char* mount_point)
+{
+    return std::strcmp(mount_point, g_hidden_mount) != 0;
 }
 bool VfsQuotaLockForWrite(VfsBackend, u32 handle, VfsQuotaWriteState* out_state)
 {
@@ -278,13 +283,6 @@ i64 Fat32WriteAtSlot(const Volume* v, u64 slot_pos, u64, u64 offset, const void*
         Describe(*f, out_after);
     return put;
 }
-i64 Fat32CreateAtPath(const Volume* v, const char* path, const void* buf, u64 len)
-{
-    const u32 vol = IndexOf(v);
-    ++g_writes[vol];
-    g_disk[vol][path] = FakeFile{900, std::string(static_cast<const char*>(buf), static_cast<std::size_t>(len))};
-    return static_cast<i64>(len);
-}
 } // namespace duetos::fs::fat32
 
 namespace duetos::subsystems::linux::internal
@@ -293,7 +291,6 @@ bool LinuxWaitInterrupted(core::Process*)
 {
     return false;
 }
-void LinuxFileLocksRekeyFat32(u32, const char*, u64, u64) {}
 void LinuxPageCacheNoteWrite(const core::Process::LinuxFd& snap, u64, const void*, u64 len)
 {
     g_noted_volume = snap.vfs_volume;
@@ -322,7 +319,7 @@ void Reset()
         g_status[i] = kRdwr;
         g_offset[i] = 0;
     }
-    g_disk0_visible = true;
+    g_hidden_mount = "";
     g_kill_after_writes = 0;
     g_noted_volume = 99;
     g_noted_bytes = 0;
@@ -382,13 +379,11 @@ void TestOutputOnAnotherVolume()
     Reset();
     g_disk[0]["IN"] = FakeFile{11, "abc"};
     Open(3, kFat, 0, "IN", kRdonly);
-    Open(4, kFat, 1, "NEW", kWronly).flags = core::Process::kLinuxFdFlagPendingCreate;
-    EXPECT_EQ(DoCopyFileRange(3, 0, 4, 0, 3, 0), kExdev);
-    EXPECT_EQ(g_disk[0].count("NEW"), static_cast<std::size_t>(0));
-    EXPECT_EQ(g_writes[0] + g_writes[1], 0u);
     g_disk[1]["NEW"] = FakeFile{21, ""};
     Open(4, kFat, 1, "NEW", kWronly);
     EXPECT_EQ(DoCopyFileRange(3, 0, 4, 0, 3, 0), kExdev);
+    EXPECT_EQ(g_disk[0].count("NEW"), static_cast<std::size_t>(0));
+    EXPECT_EQ(g_writes[0] + g_writes[1], 0u);
     EXPECT_EQ(g_live_refs, 0u);
 }
 
@@ -396,7 +391,7 @@ void TestOutputOnAnotherVolume()
 void TestSecondVolume()
 {
     Reset();
-    g_disk0_visible = false;
+    g_hidden_mount = "/disk/0";
     g_disk[0]["IN"] = FakeFile{11, "wrong"};
     g_disk[0]["OUT"] = FakeFile{12, "keep"};
     g_disk[1]["IN"] = FakeFile{21, "right"};
@@ -408,6 +403,12 @@ void TestSecondVolume()
     EXPECT_EQ(g_disk[0]["OUT"].data, std::string("keep"));
     EXPECT_EQ(g_offset[3], 5ull);
     EXPECT_EQ(g_offset[4], 5ull);
+
+    // The gate is on the volume the files are on.
+    g_hidden_mount = "/disk/1";
+    g_offset[3] = 0;
+    EXPECT_EQ(DoCopyFileRange(3, 0, 4, 0, 100, 0), -13);
+    EXPECT_EQ(g_offset[3], 0ull);
     EXPECT_EQ(g_fds[4].size, 5u);
     EXPECT_EQ(g_quota_volume, 1u);
     // Mappings of the output see the new bytes, as after write(2).

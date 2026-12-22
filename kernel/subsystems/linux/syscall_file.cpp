@@ -21,6 +21,7 @@
 #include "subsystems/linux/fanotify.h"
 #include "subsystems/linux/inotify.h"
 #include "subsystems/linux/linux_file_locks.h"
+#include "subsystems/linux/fs_modify_notify.h"
 #include "subsystems/linux/linux_stat_times.h"
 #include "subsystems/linux/linux_tty_gate.h"
 #include "subsystems/linux/syscall_async_io.h"
@@ -637,10 +638,11 @@ void BuildFat32DirSnapshotPath(u8 vol_idx, const char* leaf, char* out, u64 cap)
     (void)sb.Finish();
 }
 
-// One open attempt. Sets `*retry` (and returns 0) when the O_TRUNC
-// identity-checked truncate found that `leaf` no longer names the file looked
-// up at the start of this attempt: nothing was truncated, so the caller can
-// safely re-run the whole lookup.
+// One open attempt. Sets `*retry` (and returns 0) when `leaf` changed since
+// the lookup at the start of this attempt: the O_TRUNC identity-checked
+// truncate found another file there, or O_CREAT found that another task had
+// created the name. Nothing was modified, so the caller can safely re-run the
+// whole lookup.
 i64 OpenOnFat32VolumeOnce(core::Process* p, u8 vol_idx, const char* leaf, const char* canon, u64 flags, bool* retry)
 {
     *retry = false;
@@ -663,7 +665,7 @@ i64 OpenOnFat32VolumeOnce(core::Process* p, u8 vol_idx, const char* leaf, const 
         exists = fs::fat32::Fat32LookupPath(v, leaf, &entry);
     }
 
-    bool pending_create = false;
+    bool created = false;
     if (!exists)
     {
         if ((flags & kO_CREAT) == 0)
@@ -679,8 +681,33 @@ i64 OpenOnFat32VolumeOnce(core::Process* p, u8 vol_idx, const char* leaf, const 
             return kEACCES;
         if (::duetos::security::PersistenceCheck(leaf, "open-O_CREAT"))
             return kEACCES;
-        pending_create = true;
-        entry = {};
+        if ((flags & kO_DIRECTORY) != 0)
+            return kENOTDIR;
+        switch (fs::fat32::Fat32CreateEmptyAtPath(v, leaf, &entry))
+        {
+        case fs::fat32::Fat32CreateStatus::Created:
+            break;
+        case fs::fat32::Fat32CreateStatus::Exists:
+            if ((flags & kO_EXCL) != 0)
+                return kEEXIST;
+            *retry = true;
+            return 0;
+        case fs::fat32::Fat32CreateStatus::NoParent:
+            return kENOENT;
+        case fs::fat32::Fat32CreateStatus::BadName:
+            return kEINVAL;
+        case fs::fat32::Fat32CreateStatus::NoSpace:
+            return kENOSPC;
+        case fs::fat32::Fat32CreateStatus::ReadOnly:
+            return kEROFS;
+        case fs::fat32::Fat32CreateStatus::Refused:
+            return kEACCES;
+        case fs::fat32::Fat32CreateStatus::Io:
+            return kEIO;
+        }
+        created = true;
+        LinuxFileTimesNoteCreate(p, canon, LinuxNowFiletime());
+        PublishFat32FileEvent(vol_idx, leaf, fs::FsWatchMask::kCreate);
     }
     else if ((flags & kO_EXCL) != 0 && (flags & kO_CREAT) != 0)
     {
@@ -702,9 +729,10 @@ i64 OpenOnFat32VolumeOnce(core::Process* p, u8 vol_idx, const char* leaf, const 
     if ((flags & kO_DIRECTORY) != 0)
         return kENOTDIR;
 
-    const bool open_canary = !pending_create && ::duetos::security::CanaryMatchesPath(leaf);
+    const bool open_canary = !created && ::duetos::security::CanaryMatchesPath(leaf);
     // GAP: an O_TRUNC open of an existing file publishes no FsWatchMask::kModify.
-    if (!pending_create && (flags & kO_TRUNC) != 0)
+    const bool truncate = !created && (flags & kO_TRUNC) != 0;
+    if (truncate)
     {
         if (fs::fat32::Fat32VolumeIsReadOnly(v))
             return kEROFS;
@@ -742,24 +770,16 @@ i64 OpenOnFat32VolumeOnce(core::Process* p, u8 vol_idx, const char* leaf, const 
         entry = truncated;
     }
 
-    // A newly created file starts with fresh times; O_TRUNC on an existing file
-    // advances mtime and ctime while preserving atime.
-    if (pending_create)
-        LinuxFileTimesNoteCreate(p, canon, LinuxNowFiletime());
-    else if ((flags & kO_TRUNC) != 0)
+    // O_TRUNC on an existing file advances mtime and ctime and keeps atime.
+    if (truncate)
         LinuxFileTimesNoteWrite(p, canon, LinuxNowFiletime());
     core::Process::LinuxFd payload{};
     payload.state = 2;
     payload.vfs_backing = core::Process::kLinuxFdBackingFat32;
     payload.vfs_volume = vol_idx;
-    u8 fd_flags = pending_create ? core::Process::kLinuxFdFlagPendingCreate : 0;
-    if (open_canary)
-        fd_flags |= core::Process::kLinuxFdFlagCanary;
-    payload.flags = fd_flags;
+    payload.flags = open_canary ? core::Process::kLinuxFdFlagCanary : u8{0};
     payload.first_cluster = entry.first_cluster;
     payload.size = entry.size_bytes;
-    // Slot identity (0 while PendingCreate: the first write plants the entry
-    // and commits its identity).
     payload.vfs_object = entry.slot_pos;
     payload.vfs_generation = entry.slot_gen;
     CopyCStringBounded(payload.path, sizeof(payload.path), leaf);
@@ -769,8 +789,8 @@ i64 OpenOnFat32VolumeOnce(core::Process* p, u8 vol_idx, const char* leaf, const 
 
 i64 OpenOnFat32Volume(core::Process* p, u8 vol_idx, const char* leaf, const char* canon, u64 flags)
 {
-    // A retry happens only when a concurrent rename / unlink / recreate of
-    // `leaf` raced the O_TRUNC; nothing was modified by the failed attempt.
+    // A retry happens only when a concurrent create / rename / unlink of
+    // `leaf` raced this open; nothing was modified by the failed attempt.
     constexpr u32 kMaxAttempts = 4;
     for (u32 attempt = 0; attempt < kMaxAttempts; ++attempt)
     {

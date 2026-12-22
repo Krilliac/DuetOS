@@ -151,7 +151,7 @@ void TestOfdFinalReleaseHookAndRecycledSlot()
     g_release_calls = 0;
 
     // Allocate OFD slot 1 with lock_gen=101, take a flock lock, dup (retain).
-    const u16 ofd1 = OfdAllocLocked(pool, kCap, 0, 2, 0, 0, 0, 0, 0, 0, 101);
+    const u16 ofd1 = OfdAllocLocked(pool, kCap, 0, 2, 0, 0, 0, 0, 0, 101);
     EXPECT_EQ(ofd1, 1u);
     EXPECT_TRUE(OfdRetainLocked(pool, kCap, ofd1));
     EXPECT_TRUE(FlockApplyGlobal(kFile, 101, kLockWrite) == LockResult::Ok);
@@ -169,7 +169,7 @@ void TestOfdFinalReleaseHookAndRecycledSlot()
     EXPECT_TRUE(FlockApplyGlobal(kFile, 999, kLockWrite) == LockResult::Ok);
 
     // Recycled slot gets a fresh lock_gen=102 and does not alias 101.
-    const u16 ofd_reused = OfdAllocLocked(pool, kCap, 0, 2, 0, 0, 0, 0, 0, 0, 102);
+    const u16 ofd_reused = OfdAllocLocked(pool, kCap, 0, 2, 0, 0, 0, 0, 0, 102);
     EXPECT_EQ(ofd_reused, ofd1);
     EXPECT_TRUE(FlockApplyGlobal(kFile, 102, kLockWrite) == LockResult::Conflict);
     ReleaseFlockOwner(999);
@@ -254,35 +254,6 @@ const Volume* Fat32Volume(u32)
 void Fat32ReapUnreferenced(const Volume*) {}
 } // namespace duetos::fs::fat32
 
-void TestLockRekey()
-{
-    g_t = FileLockTable{};
-    constexpr FileLockKey kPending{1ull << 32, 0x8000'0000'0000'1234ull};
-    constexpr FileLockKey kCommitted{1ull << 32, 0x0000'0077'0000'0055ull};
-    EXPECT_TRUE(Flock(kPending, kOfdA, kLockWrite, LockResult::Ok));
-    u64 holder = 0;
-    EXPECT_TRUE(PosixSet(g_t, kPending, kPidA, kLockWrite, 0, 9, &holder) == LockResult::Ok);
-    EXPECT_TRUE(Flock(kOther, kOfdB, kLockWrite, LockResult::Ok));
-    // Rekey to self is a no-op.
-    LockRekey(g_t, kPending, kPending);
-    EXPECT_TRUE(Flock(kPending, kOfdB, kLockWrite, LockResult::Conflict));
-    // Rekey moves both flock and POSIX rows and leaves unrelated keys intact.
-    LockRekey(g_t, kPending, kCommitted);
-    EXPECT_TRUE(Flock(kPending, kOfdB, kLockWrite, LockResult::Ok));
-    EXPECT_TRUE(Flock(kPending, kOfdB, kLockUnlock, LockResult::Ok));
-    EXPECT_TRUE(Flock(kCommitted, kOfdB, kLockWrite, LockResult::Conflict));
-    EXPECT_TRUE(Flock(kCommitted, kOfdA, kLockUnlock, LockResult::Ok));
-    EXPECT_TRUE(Flock(kCommitted, kOfdB, kLockWrite, LockResult::Ok));
-    EXPECT_TRUE(PosixFindConflict(g_t, kCommitted, kPidB, kLockWrite, 5, 5) != nullptr);
-    EXPECT_TRUE(PosixFindConflict(g_t, kPending, kPidB, kLockWrite, 5, 5) == nullptr);
-    EXPECT_TRUE(Flock(kOther, kOfdA, kLockWrite, LockResult::Conflict));
-    // Conflicting pre-existing row on new_key blocks overwriting exclusion.
-    EXPECT_TRUE(Flock(kPending, kOfdA, kLockWrite, LockResult::Ok));
-    LockRekey(g_t, kPending, kCommitted);
-    EXPECT_TRUE(Flock(kPending, kOfdB, kLockWrite, LockResult::Conflict));
-    EXPECT_TRUE(Flock(kCommitted, kOfdA, kLockWrite, LockResult::Conflict));
-}
-
 int main()
 {
     TestFlockTwoOfds();
@@ -291,7 +262,6 @@ int main()
     TestPosixRanges();
     TestPosixNoSpaceIsAtomic();
     TestPosixLockRange();
-    TestLockRekey();
     TestOfdFinalReleaseHookAndRecycledSlot();
     TestGlobalLockTableTsanStress();
     return duetos_host_test::finish_main("linux_file_locks");

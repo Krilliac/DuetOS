@@ -1987,6 +1987,11 @@ i64 DoCopyFileRange(u64 fd_in, u64 user_off_in, u64 fd_out, u64 user_off_out, u6
             output_snapshot.vfs_backing != core::Process::kLinuxFdBackingFat32 ||
             input_snapshot.vfs_volume != output_snapshot.vfs_volume)
             return kEXDEV;
+        // The namespace gate is on the volume the files are on.
+        char mount_point[16];
+        if (!fs::VfsFormatDiskMountPoint(output_snapshot.vfs_volume, mount_point, sizeof(mount_point)) ||
+            !fs::VfsMountVisibleFromRoot(p->root, mount_point))
+            return kEACCES;
         if ((output_snapshot.flags & core::Process::kLinuxFdFlagCanary) != 0)
         {
             ::duetos::security::CanaryTrip(output_snapshot.path, "copy_file_range-existing");
@@ -2020,10 +2025,9 @@ i64 DoCopyFileRange(u64 fd_in, u64 user_off_in, u64 fd_out, u64 user_off_out, u6
                        ? fs::Fat32LiveEntryFor(vol, snap.path, snap.vfs_object, snap.vfs_generation, out)
                        : fs::fat32::Fat32LookupPath(vol, snap.path, out);
         };
-        const bool output_pending = (output_snapshot.flags & core::Process::kLinuxFdFlagPendingCreate) != 0;
         fs::fat32::DirEntry src_e{};
         fs::fat32::DirEntry dst_e{};
-        if (!live_entry(input_snapshot, &src_e) || (!output_pending && !live_entry(output_snapshot, &dst_e)))
+        if (!live_entry(input_snapshot, &src_e) || !live_entry(output_snapshot, &dst_e))
         {
             mm::KFree(stage);
             return kEIO;
@@ -2035,22 +2039,17 @@ i64 DoCopyFileRange(u64 fd_in, u64 user_off_in, u64 fd_out, u64 user_off_out, u6
             return kEINVAL;
         }
         const u64 src_size = src_e.size_bytes;
-        u8 output_flags = output_snapshot.flags;
         u32 output_first_cluster = output_snapshot.first_cluster;
         u32 output_size = dst_e.size_bytes;
         bool output_metadata_dirty = false;
         bool output_cluster_dirty = false;
-        bool output_identity_dirty = false;
-        u64 output_object = output_snapshot.vfs_object;
-        u64 output_generation = output_snapshot.vfs_generation;
         if (src_off > src_size)
         {
             mm::KFree(stage);
             return 0;
         }
 
-        const bool same_file =
-            same_ofd || (!output_pending && src_e.slot_pos == dst_e.slot_pos && src_e.slot_gen == dst_e.slot_gen);
+        const bool same_file = same_ofd || (src_e.slot_pos == dst_e.slot_pos && src_e.slot_gen == dst_e.slot_gen);
         const u64 src_base = src_off;
         const u64 dst_base = dst_off;
         const u64 avail_total = src_size - src_base;
@@ -2069,16 +2068,13 @@ i64 DoCopyFileRange(u64 fd_in, u64 user_off_in, u64 fd_out, u64 user_off_out, u6
         if (to_copy > 0 && q_guard.Lock(fs::VfsBackend::Fat32, volume_index))
         {
             // Re-read under the quota lock: the reservation is a delta.
-            if (!output_pending)
+            if (!live_entry(output_snapshot, &dst_e))
             {
-                if (!live_entry(output_snapshot, &dst_e))
-                {
-                    mm::KFree(stage);
-                    return kEIO;
-                }
-                output_size = dst_e.size_bytes;
-                q_old = output_size;
+                mm::KFree(stage);
+                return kEIO;
             }
+            output_size = dst_e.size_bytes;
+            q_old = output_size;
             u64 q_want_end = q_old;
             if (dst_base <= 0xFFFFFFFFull)
             {
@@ -2093,16 +2089,15 @@ i64 DoCopyFileRange(u64 fd_in, u64 user_off_in, u64 fd_out, u64 user_off_out, u6
                 return q_err;
             }
         }
-        // Mappings of the output must see the new bytes, as after write(2).
-        core::Process::LinuxFd noted = output_snapshot;
-        // Write one chunk to the existing output file, growing it as needed.
+        // Write one chunk to the output file, growing it as needed.
         auto write_chunk = [&](u64 dst, u64 want, fs::fat32::Fat32SlotWriteMode mode) -> i64
         {
             fs::fat32::DirEntry after{};
-            const bool by_slot = noted.vfs_object != 0;
-            const i64 wr = by_slot ? fs::fat32::Fat32WriteAtSlot(vol, noted.vfs_object, noted.vfs_generation, dst,
-                                                                 stage, want, mode, nullptr, &after)
-                                   : fs::fat32::Fat32WriteAtPath(vol, output_snapshot.path, dst, stage, want);
+            const bool by_slot = output_snapshot.vfs_object != 0;
+            const i64 wr =
+                by_slot ? fs::fat32::Fat32WriteAtSlot(vol, output_snapshot.vfs_object, output_snapshot.vfs_generation,
+                                                      dst, stage, want, mode, nullptr, &after)
+                        : fs::fat32::Fat32WriteAtPath(vol, output_snapshot.path, dst, stage, want);
             if (wr < 0)
                 return wr;
             const u32 end = static_cast<u32>(dst + static_cast<u64>(wr));
@@ -2114,7 +2109,8 @@ i64 DoCopyFileRange(u64 fd_in, u64 user_off_in, u64 fd_out, u64 user_off_out, u6
                 output_cluster_dirty = true;
             }
             output_metadata_dirty = true;
-            LinuxPageCacheNoteWrite(noted, dst, stage, static_cast<u64>(wr));
+            // Mappings of the output see the new bytes, as after write(2).
+            LinuxPageCacheNoteWrite(output_snapshot, dst, stage, static_cast<u64>(wr));
             return wr;
         };
         if (copy_backward)
@@ -2179,40 +2175,7 @@ i64 DoCopyFileRange(u64 fd_in, u64 user_off_in, u64 fd_out, u64 user_off_out, u6
                     break;
                 }
                 // Write at the destination OFD's exact serialized offset.
-                i64 wr = -1;
-                if ((output_flags & core::Process::kLinuxFdFlagPendingCreate) != 0)
-                {
-                    if (cur_dst != 0)
-                    {
-                        transfer_error = kEINVAL;
-                        break;
-                    }
-                    wr = fs::fat32::Fat32CreateAtPath(vol, output_snapshot.path, stage, to_write);
-                    if (wr >= 0)
-                    {
-                        output_flags = static_cast<u8>(output_flags & ~core::Process::kLinuxFdFlagPendingCreate);
-                        fs::fat32::DirEntry de;
-                        if (fs::fat32::Fat32LookupPath(vol, output_snapshot.path, &de))
-                        {
-                            output_first_cluster = de.first_cluster;
-                            output_size = de.size_bytes;
-                            output_cluster_dirty = true;
-                            // The output file exists now: adopt its slot
-                            // identity and migrate any PendingCreate locks.
-                            output_object = de.slot_pos;
-                            output_generation = de.slot_gen;
-                            output_identity_dirty = true;
-                            noted.vfs_object = de.slot_pos;
-                            noted.vfs_generation = de.slot_gen;
-                            LinuxFileLocksRekeyFat32(volume_index, output_snapshot.path, de.slot_pos, de.slot_gen);
-                        }
-                        output_metadata_dirty = true;
-                    }
-                }
-                else
-                {
-                    wr = write_chunk(cur_dst, to_write, fs::fat32::Fat32SlotWriteMode::ExtendNoHole);
-                }
+                const i64 wr = write_chunk(cur_dst, to_write, fs::fat32::Fat32SlotWriteMode::ExtendNoHole);
                 if (wr < 0)
                 {
                     transfer_error = kEIO;
@@ -2274,15 +2237,10 @@ i64 DoCopyFileRange(u64 fd_in, u64 user_off_in, u64 fd_out, u64 user_off_out, u6
         if (output_metadata_dirty)
         {
             core::LinuxFdRegularMetadataCommit commit{};
-            commit.flags_mask = core::Process::kLinuxFdFlagPendingCreate;
-            commit.flags_value = static_cast<u8>(output_flags & core::Process::kLinuxFdFlagPendingCreate);
             commit.update_first_cluster = output_cluster_dirty;
             commit.update_size = true;
             commit.first_cluster = output_first_cluster;
             commit.size = output_size;
-            commit.update_identity = output_identity_dirty;
-            commit.vfs_object = output_object;
-            commit.vfs_generation = output_generation;
             if (!core::LinuxFdCommitRegularMetadataAcquired(p, static_cast<u32>(fd_out), &output, out_guard, &commit))
             {
                 return total > 0 ? static_cast<i64>(total) : kEBADF;

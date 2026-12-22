@@ -64,13 +64,6 @@ u64 FnvHashPath(const char* path, u64 cap)
     return h | (1ull << 63);
 }
 
-// Matches syscall_file.cpp::Fat32StDevForVolume.
-u64 Fat32LockDev(u32 vol_idx)
-{
-    const u64 st_dev = (vol_idx <= 1u) ? (static_cast<u64>(vol_idx) + 1ull) : (16ull + static_cast<u64>(vol_idx));
-    return (st_dev << 32) | static_cast<u64>(vol_idx);
-}
-
 // Key a descriptor by (st_dev, st_ino) from its own stat.
 // - Regular files on Ramfs always report constant st_ino 0x400, and empty
 //   FAT32 files report st_ino 0: hash snap.path (with vfs_volume mixed into
@@ -295,16 +288,6 @@ void LinuxFileLocksOnClose(core::Process* p, const core::LinuxFdAcquired& acquir
     if (!LockKeyOf(p, acquired.snapshot, ofd_key, &key, nullptr))
         return;
     fs::locks::ReleasePosixOwnerFile(key, p->pid);
-}
-
-void LinuxFileLocksRekeyFat32(u32 vol_idx, const char* path, u64 vfs_object, u64 vfs_generation)
-{
-    if (path == nullptr || path[0] == '\0' || vfs_object == 0)
-        return;
-    const u64 dev = Fat32LockDev(vol_idx);
-    const fs::locks::FileLockKey old_key{dev, FnvHashPath(path, sizeof(core::Process::LinuxFd::path))};
-    const fs::locks::FileLockKey new_key{dev, vfs_object ^ (vfs_generation << 32)};
-    fs::locks::RekeyGlobal(old_key, new_key);
 }
 
 } // namespace duetos::subsystems::linux::internal

@@ -155,11 +155,9 @@ class LinuxFdReceiptExtensionContractTests(unittest.TestCase):
         # the pool storage and forwards to them.
         ofd = type_body(self.ofd_pool_h, r"struct\s+OpenFileDescription")
         self.assertRegex(ofd, r"sched::Mutex\s+position_lock\s*;")
-        self.assertRegex(ofd, r"u8\s+regular_flags\s*;")
         self.assertRegex(ofd, r"u32\s+first_cluster\s*;")
         self.assertRegex(ofd, r"u32\s+size\s*;")
         allocate = function_body(self.ofd_pool_h, r"inline\s+u16\s+OfdAllocLocked")
-        self.assertIn("regular_flags & Process::kLinuxFdFlagPendingCreate", allocate)
         self.assertIn("pool[i].first_cluster = first_cluster", allocate)
         self.assertIn("pool[i].size = size", allocate)
         self.assertIn("using linux_ofd::OpenFileDescription;", self.process_cpp)
@@ -293,26 +291,24 @@ class LinuxFdReceiptExtensionContractTests(unittest.TestCase):
         self.assertNotIn("first_cluster", body)
         self.assertNotIn("size", body)
 
-    def test_regular_commit_is_masked_exact_and_shared(self) -> None:
+    def test_regular_commit_is_exact_and_shared(self) -> None:
         body = function_body(self.process_cpp, r"bool\s+LinuxFdCommitRegularMetadataAcquired")
         ordered(
             self,
             body,
             "LinuxFdGuardMatchesAcquired",
-            "commit->flags_mask & ~Process::kLinuxFdFlagPendingCreate",
             "LinuxFdGuardDescriptionLocked",
-            "description->regular_flags =",
             "description->first_cluster = commit->first_cluster",
             "description->size = commit->size",
             "LinuxFdMatchesAcquiredLocked",
-            "slot.flags =",
+            "slot.first_cluster =",
         )
-        self.assertIn("slot.flags & ~Process::kLinuxFdFlagPendingCreate", body)
-        self.assertNotIn("slot.flags = commit->flags_value", body)
+        # CLOEXEC and Canary are per descriptor: a commit never touches them.
+        self.assertNotIn("slot.flags", body)
 
     def test_post_vfs_commit_survives_close_without_touching_replacement(self) -> None:
         body = function_body(self.process_cpp, r"bool\s+LinuxFdCommitRegularMetadataAcquired")
-        shared_commit = body.find("description->regular_flags =")
+        shared_commit = body.find("description->first_cluster =")
         conditional_mirror = body.find("if (LinuxFdMatchesAcquiredLocked")
         self.assertGreaterEqual(shared_commit, 0)
         self.assertGreater(conditional_mirror, shared_commit)

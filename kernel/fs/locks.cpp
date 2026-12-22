@@ -84,12 +84,6 @@ bool PosixOwnerHoldsAnyGlobal(u64 owner)
     return PosixOwnerHoldsAny(g_file_locks, owner);
 }
 
-void RekeyGlobal(const FileLockKey& old_key, const FileLockKey& new_key)
-{
-    sync::SpinLockGuard guard(g_file_lock_lock);
-    LockRekey(g_file_locks, old_key, new_key);
-}
-
 void ReleasePosixOwner(u64 owner)
 {
     sync::SpinLockGuard guard(g_file_lock_lock);

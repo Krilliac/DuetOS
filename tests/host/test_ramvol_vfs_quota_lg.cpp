@@ -109,9 +109,7 @@ fs::fat32::Volume g_fat_vol{};
 std::string g_fat_file;
 bool g_fat_fail_append = false;
 bool g_fat_retire_slot = false;
-bool g_fat_pending_missing = false;
 std::atomic<u32> g_fat_lookup_calls{0};
-std::atomic<u32> g_fat_create_calls{0};
 std::atomic<u32> g_fat_trunc_path_calls{0};
 std::atomic<u32> g_fat_trunc_slot_calls{0};
 std::atomic<u32> g_fat_trunc_checked_calls{0};
@@ -139,9 +137,7 @@ void ResetQuotaWorld()
     g_fat_file.clear();
     g_fat_fail_append = false;
     g_fat_retire_slot = false;
-    g_fat_pending_missing = false;
     g_fat_lookup_calls.store(0);
-    g_fat_create_calls.store(0);
     g_fat_trunc_path_calls.store(0);
     g_fat_trunc_slot_calls.store(0);
     g_fat_trunc_checked_calls.store(0);
@@ -649,7 +645,7 @@ bool Fat32VolumeIsReadOnly(const Volume*)
 bool Fat32LookupPath(const Volume*, const char*, DirEntry* out)
 {
     g_fat_lookup_calls.fetch_add(1u);
-    if (g_fat_pending_missing || out == nullptr)
+    if (out == nullptr)
         return false;
     *out = DirEntry{};
     out->first_cluster = 5u;
@@ -670,15 +666,6 @@ bool Fat32EntryAtSlot(const Volume*, u64, u64, DirEntry* out)
 i64 Fat32WriteInPlace(const Volume*, const DirEntry*, u64 offset, const void* src, u64 len)
 {
     WriteStrAt(&g_fat_file, offset, src, len);
-    return static_cast<i64>(len);
-}
-i64 Fat32CreateAtPath(const Volume*, const char*, const void* src, u64 len)
-{
-    g_fat_create_calls.fetch_add(1u);
-    if (g_fat_fail_append)
-        return -1;
-    g_fat_pending_missing = false;
-    WriteStrAt(&g_fat_file, 0, src, len);
     return static_cast<i64>(len);
 }
 i64 Fat32AppendAtPath(const Volume*, const char*, const void* src, u64 len)
@@ -854,7 +841,6 @@ bool LinuxTtySerialWriteAllowed(const core::Process*)
     return true;
 }
 void LinuxPageCacheNoteWrite(const core::Process::LinuxFd&, u64, const void*, u64) {}
-void LinuxFileLocksRekeyFat32(u32, const char*, u64, u64) {}
 void LinuxPageCacheNoteTruncate(const core::Process::LinuxFd&, u64) {}
 i64 LinuxCgroupReadKernel(const core::Process::LinuxFd&, u64, void*, u64)
 {
@@ -1796,7 +1782,7 @@ void TestFc1SingleLockStatCreateAndDuetNodeSizeFailClosed()
     ResetQuotaWorld();
 }
 
-void TestFc2Fat32PendingCreateQuota()
+void TestFc2Fat32EmptyFileQuota()
 {
     ResetFds();
     ResetQuotaWorld();
@@ -1807,37 +1793,32 @@ void TestFc2Fat32PendingCreateQuota()
     EXPECT_EQ(fs::quota::QuotaBridgeRegisterMount(fs::VfsBackend::Fat32, 0u, 103u, 4096u, true, "/disk/0"),
               fs::quota::QuotaStatus::Ok);
 
-    g_fat_pending_missing = true;
-    g_fat_create_calls.store(0);
+    g_fat_file.clear();
     g_fat_lookup_calls.store(0);
     g_fds[6] = core::Process::LinuxFd{};
     g_fds[6].state = 2;
     g_fds[6].vfs_backing = core::Process::kLinuxFdBackingFat32;
     g_fds[6].vfs_volume = 0u;
-    g_fds[6].vfs_object = 0u;
-    g_fds[6].flags = core::Process::kLinuxFdFlagPendingCreate;
+    g_fds[6].vfs_object = 0x40u; // the slot open(O_CREAT) made
+    g_fds[6].vfs_generation = 1u;
     g_fds[6].size = 0u;
     CopyStr(g_fds[6].path, sizeof(g_fds[6].path), "/NEW.TXT");
     g_fd_status_flags[6] = 2u;
 
     // Over-quota first write (1 block already used on a 1-block hard limit) must
-    // reject with -EDQUOT without looking up or creating the file.
+    // reject with -EDQUOT and leave the file empty.
     EXPECT_EQ(fs::quota::QuotaCharge(103u, 1000u, 1u, 0u, g_now_tick), fs::quota::QuotaStatus::Ok);
     std::vector<u8> page(4096u, 0x66u);
     EXPECT_EQ(WriteFd(6, page.data(), page.size()), -122);
-    EXPECT_EQ(g_fat_create_calls.load(), 0u);
-    EXPECT_EQ(g_fat_lookup_calls.load(), 0u);
-    EXPECT_TRUE(g_fat_pending_missing);
+    EXPECT_TRUE(g_fat_file.empty());
     fs::quota::QuotaEntry e{};
     EXPECT_EQ(fs::quota::QuotaQuery(103u, 1000u, &e), fs::quota::QuotaStatus::Ok);
     EXPECT_EQ(e.blocks_used, 1ull);
 
-    // Release the occupied block: within-quota first write must create the file
+    // Release the occupied block: within-quota first write must fill the file
     // and charge exact blocks (1 block).
     EXPECT_EQ(fs::quota::QuotaRelease(103u, 1000u, 1u, 0u), fs::quota::QuotaStatus::Ok);
     EXPECT_EQ(WriteFd(6, page.data(), page.size()), 4096);
-    EXPECT_EQ(g_fat_create_calls.load(), 1u);
-    EXPECT_FALSE(g_fat_pending_missing);
     EXPECT_EQ(g_fat_file.size(), 4096u);
     EXPECT_EQ(fs::quota::QuotaQuery(103u, 1000u, &e), fs::quota::QuotaStatus::Ok);
     EXPECT_EQ(e.blocks_used, 1ull);
@@ -1939,7 +1920,7 @@ int main()
     TestFc1CommitErrorLoggedAndReturned();
     TestFc1Fat32RetiredPinnedSlotFailsClosed();
     TestFc1SingleLockStatCreateAndDuetNodeSizeFailClosed();
-    TestFc2Fat32PendingCreateQuota();
+    TestFc2Fat32EmptyFileQuota();
     TestConcurrentRamVolNodeAndQuotaStress();
     TestDualS22ExfatReadPathPinned();
     return duetos_host_test::finish_main("ramvol_vfs_quota_lg");

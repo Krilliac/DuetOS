@@ -517,10 +517,6 @@ i64 Fat32WriteInPlace(const Volume*, const DirEntry*, u64, const void*, u64)
 {
     return -1;
 }
-i64 Fat32CreateAtPath(const Volume*, const char*, const void*, u64)
-{
-    return -1;
-}
 i64 Fat32AppendAtPath(const Volume*, const char*, const void*, u64)
 {
     return -1;
@@ -632,7 +628,6 @@ bool LinuxTtySerialWriteAllowed(const core::Process*)
     return true;
 }
 void LinuxPageCacheNoteWrite(const core::Process::LinuxFd&, u64, const void*, u64) {}
-void LinuxFileLocksRekeyFat32(u32, const char*, u64, u64) {}
 i64 LinuxWriteVirtualFile(core::Process*, const core::Process::LinuxFd&, const void*, u64 len)
 {
     return static_cast<i64>(len);

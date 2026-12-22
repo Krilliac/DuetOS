@@ -476,7 +476,8 @@ int main()
     g_proc.pid = 11;
     EXPECT_EQ(DoFcntl(4, kFSetlk, reinterpret_cast<u64>(&zl2)), 0);
 
-    // 9. FAT32 PendingCreate lock rekeys cleanly when slot identity commits.
+    // 9. A lock on an empty FAT32 file stays on it when its first write gives
+    // it a cluster: the key is the slot identity.
     constexpr u64 kFat32Vol0Dev = 1ull;
     constexpr u64 kSlotPos = 0x55ull;
     constexpr u64 kSlotGen = 0x77ull;
@@ -485,7 +486,8 @@ int main()
     g_fds[10].ofd = 7;
     g_fds[10].vfs_backing = duetos::core::Process::kLinuxFdBackingFat32;
     g_fds[10].vfs_volume = 0;
-    g_fds[10].flags = duetos::core::Process::kLinuxFdFlagPendingCreate;
+    g_fds[10].vfs_object = kSlotPos;
+    g_fds[10].vfs_generation = kSlotGen;
     std::strcpy(g_fds[10].path, "PEND.LCK");
     g_ofd_status[7] = 2;
     g_ofd_lock_key[7] = 0x707;
@@ -495,9 +497,6 @@ int main()
 
     g_fds[11] = g_fds[10];
     g_fds[11].ofd = 8;
-    g_fds[11].flags = 0;
-    g_fds[11].vfs_object = kSlotPos;
-    g_fds[11].vfs_generation = kSlotGen;
     g_ofd_status[8] = 2;
     g_ofd_lock_key[8] = 0x808;
     g_fd_dev[8] = kFat32Vol0Dev;
@@ -509,20 +508,16 @@ int main()
     fl = UserFlock{kFWrlck, 0, 0, 0, 8, 0, 0};
     EXPECT_EQ(DoFcntl(10, kFSetlk, reinterpret_cast<u64>(&fl)), 0);
 
-    // Commit PendingCreate: rekey, then update fd 10 to the materialized slot.
-    LinuxFileLocksRekeyFat32(0u, "PEND.LCK", kSlotPos, kSlotGen);
-    g_fds[10].flags = 0;
-    g_fds[10].vfs_object = kSlotPos;
-    g_fds[10].vfs_generation = kSlotGen;
+    // The first write.
     g_fd_ino[7] = 2;
     g_fd_size[7] = 1;
 
-    // Opener on committed slot must hit both migrated locks.
+    // Another opener of the file hits both locks.
     EXPECT_EQ(DoFlock(11, kLockEx | kLockNb), kEAGAIN);
     g_proc.pid = 11;
     EXPECT_EQ(DoFcntl(11, kFSetlk, reinterpret_cast<u64>(&fl)), kEAGAIN);
 
-    // Unlocking through the original fd releases the migrated rows.
+    // Unlocking through the original fd releases both.
     g_proc.pid = 10;
     EXPECT_EQ(DoFlock(10, kLockUn), 0);
     UserFlock ul{kFUnlck, 0, 0, 0, 8, 0, 0};
@@ -530,21 +525,6 @@ int main()
     EXPECT_EQ(DoFlock(11, kLockEx | kLockNb), 0);
     g_proc.pid = 11;
     EXPECT_EQ(DoFcntl(11, kFSetlk, reinterpret_cast<u64>(&fl)), 0);
-
-    // Old path-hash key has no stranded lock row.
-    g_fds[12] = g_fds[10];
-    g_fds[12].ofd = 9;
-    g_fds[12].flags = duetos::core::Process::kLinuxFdFlagPendingCreate;
-    g_fds[12].vfs_object = 0;
-    g_fds[12].vfs_generation = 0;
-    g_ofd_status[9] = 2;
-    g_ofd_lock_key[9] = 0x909;
-    g_fd_dev[9] = kFat32Vol0Dev;
-    g_fd_ino[9] = 0;
-    g_fd_size[9] = 0;
-    g_proc.pid = 10;
-    EXPECT_EQ(DoFlock(12, kLockEx | kLockNb), 0);
-    EXPECT_EQ(DoFcntl(12, kFSetlk, reinterpret_cast<u64>(&fl)), 0);
 
     return duetos_host_test::finish_main("linux_file_locks_handlers");
 }

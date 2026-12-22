@@ -1057,7 +1057,7 @@ u16 TestOpenDescription(const fat32::DirEntry& e, u8 backing)
     fd.vfs_object = e.slot_pos;
     fd.vfs_generation = e.slot_gen;
     duetos::sync::SpinLockGuard guard(g_test_ofd_lock);
-    return ofdpool::OfdAllocLocked(g_test_ofds, kTestOfdCap, 0, 0, fd.flags, fd.first_cluster, fd.size, fd.vfs_object,
+    return ofdpool::OfdAllocLocked(g_test_ofds, kTestOfdCap, 0, 0, fd.first_cluster, fd.size, fd.vfs_object,
                                    fd.vfs_generation, ofdpool::Fat32VolumeTag(fd));
 }
 

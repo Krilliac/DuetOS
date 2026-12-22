@@ -5890,12 +5890,11 @@ u64 g_ofd_next_lock_gen = 1;
 // Allocate a fresh description with refcount 1. Returns the
 // 1-based pool index, or 0 if the pool is exhausted. Caller holds
 // g_ofd_lock. `fat32_volume_tag`: linux_ofd::Fat32VolumeTag of the payload.
-u16 OfdAllocLocked(u64 offset, u32 status_flags, u8 regular_flags, u32 first_cluster, u32 size, u64 vfs_object,
-                   u64 vfs_generation, u32 fat32_volume_tag)
+u16 OfdAllocLocked(u64 offset, u32 status_flags, u32 first_cluster, u32 size, u64 vfs_object, u64 vfs_generation,
+                   u32 fat32_volume_tag)
 {
-    const u16 idx =
-        linux_ofd::OfdAllocLocked(g_ofd_pool, kOfdPoolCap, offset, status_flags, regular_flags, first_cluster, size,
-                                  vfs_object, vfs_generation, fat32_volume_tag, g_ofd_next_lock_gen);
+    const u16 idx = linux_ofd::OfdAllocLocked(g_ofd_pool, kOfdPoolCap, offset, status_flags, first_cluster, size,
+                                              vfs_object, vfs_generation, fat32_volume_tag, g_ofd_next_lock_gen);
     if (idx != 0)
     {
         ++g_ofd_next_lock_gen;
@@ -6020,8 +6019,6 @@ void LinuxFdOverlayOfdSnapshotLocked(const OpenFileDescription& description, Pro
     snapshot->offset = description.offset;
     if (snapshot->state != 2)
         return;
-    snapshot->flags =
-        static_cast<u8>((snapshot->flags & ~Process::kLinuxFdFlagPendingCreate) | description.regular_flags);
     snapshot->first_cluster = description.first_cluster;
     snapshot->size = description.size;
     snapshot->vfs_object = description.vfs_object;
@@ -6149,7 +6146,7 @@ bool LinuxFdRetainSlotLocked(Process* p, u32 fd, u8 expected_state, LinuxFdAcqui
                 *acquired = candidate;
                 return false;
             }
-            const u16 ofd = OfdAllocLocked(slot.offset, /*status_flags=*/0, slot.flags, slot.first_cluster, slot.size,
+            const u16 ofd = OfdAllocLocked(slot.offset, /*status_flags=*/0, slot.first_cluster, slot.size,
                                            slot.vfs_object, slot.vfs_generation, linux_ofd::Fat32VolumeTag(slot));
             if (ofd != 0)
             {
@@ -6271,8 +6268,8 @@ bool LinuxFdPrepare(LinuxFdPrepared* prepared, const Process::LinuxFd& payload, 
     {
         {
             sync::SpinLockGuard guard(g_ofd_lock);
-            ofd = OfdAllocLocked(payload.offset, status_flags, payload.flags, payload.first_cluster, payload.size,
-                                 payload.vfs_object, payload.vfs_generation, linux_ofd::Fat32VolumeTag(payload));
+            ofd = OfdAllocLocked(payload.offset, status_flags, payload.first_cluster, payload.size, payload.vfs_object,
+                                 payload.vfs_generation, linux_ofd::Fat32VolumeTag(payload));
             if (ofd != 0)
                 g_ofd_pool[ofd - 1].ram_node_ref = ram_node;
         }
@@ -6738,8 +6735,6 @@ bool LinuxFdRefreshRetainedRegular(const LinuxFdAcquired* acquired, const LinuxF
         OpenFileDescription* description = LinuxFdGuardDescriptionLocked(guard);
         if (description == nullptr || candidate.ofd != guard->ofd)
             return false;
-        candidate.flags =
-            static_cast<u8>((candidate.flags & ~Process::kLinuxFdFlagPendingCreate) | description->regular_flags);
         candidate.first_cluster = description->first_cluster;
         candidate.size = description->size;
         candidate.vfs_object = description->vfs_object;
@@ -6793,12 +6788,9 @@ bool LinuxFdSetCloexecAcquired(Process* p, u32 fd, const LinuxFdAcquired* acquir
 bool LinuxFdCommitRegularMetadataAcquired(Process* p, u32 fd, const LinuxFdAcquired* acquired,
                                           const LinuxFdIoGuard* guard, const LinuxFdRegularMetadataCommit* commit)
 {
-    if (commit == nullptr || !LinuxFdGuardMatchesAcquired(acquired, guard) || acquired->snapshot.state != 2 ||
-        (commit->flags_mask & ~Process::kLinuxFdFlagPendingCreate) != 0 ||
-        (commit->flags_value & ~commit->flags_mask) != 0)
+    if (commit == nullptr || !LinuxFdGuardMatchesAcquired(acquired, guard) || acquired->snapshot.state != 2)
         return false;
 
-    u8 regular_flags = 0;
     u32 first_cluster = 0;
     u32 size = 0;
     u64 vfs_object = 0;
@@ -6808,8 +6800,6 @@ bool LinuxFdCommitRegularMetadataAcquired(Process* p, u32 fd, const LinuxFdAcqui
         OpenFileDescription* description = LinuxFdGuardDescriptionLocked(guard);
         if (description == nullptr)
             return false;
-        description->regular_flags = static_cast<u8>((description->regular_flags & ~commit->flags_mask) |
-                                                     (commit->flags_value & commit->flags_mask));
         if (commit->update_first_cluster)
             description->first_cluster = commit->first_cluster;
         if (commit->update_size)
@@ -6819,7 +6809,6 @@ bool LinuxFdCommitRegularMetadataAcquired(Process* p, u32 fd, const LinuxFdAcqui
             description->vfs_object = commit->vfs_object;
             description->vfs_generation = commit->vfs_generation;
         }
-        regular_flags = description->regular_flags;
         first_cluster = description->first_cluster;
         size = description->size;
         vfs_object = description->vfs_object;
@@ -6836,7 +6825,6 @@ bool LinuxFdCommitRegularMetadataAcquired(Process* p, u32 fd, const LinuxFdAcqui
         if (LinuxFdMatchesAcquiredLocked(p, fd, acquired))
         {
             Process::LinuxFd& slot = p->linux_fds[fd];
-            slot.flags = static_cast<u8>((slot.flags & ~Process::kLinuxFdFlagPendingCreate) | regular_flags);
             slot.first_cluster = first_cluster;
             slot.size = size;
             slot.vfs_object = vfs_object;
@@ -7452,7 +7440,7 @@ bool LinuxFdOpenDescription(Process* p, u32 fd, u64 initial_offset, u32 status_f
         u32 next_generation = 0;
         if (!LinuxFdNextGeneration(lf.generation, &next_generation))
             return false;
-        const u16 ofd = OfdAllocLocked(initial_offset, status_flags, lf.flags, lf.first_cluster, lf.size, lf.vfs_object,
+        const u16 ofd = OfdAllocLocked(initial_offset, status_flags, lf.first_cluster, lf.size, lf.vfs_object,
                                        lf.vfs_generation, linux_ofd::Fat32VolumeTag(lf));
         if (ofd == 0)
         {

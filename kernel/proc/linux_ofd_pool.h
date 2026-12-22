@@ -48,7 +48,6 @@ struct OpenFileDescription
     // Authoritative mutable backing metadata for regular files. Descriptor
     // slots retain compatibility mirrors, but dup/fork siblings observe and
     // commit these fields through the one shared OFD.
-    u8 regular_flags; // shared subset: kLinuxFdFlagPendingCreate only
     u8 _regular_pad[3];
     u32 first_cluster;
     u32 size;
@@ -91,9 +90,8 @@ inline u64 RamNodeToHold(const Process::LinuxFd& fd)
 
 /// Allocate a fresh description with refcount 1. Returns the 1-based pool
 /// index, or 0 if the pool is exhausted. Caller holds the pool lock.
-inline u16 OfdAllocLocked(OpenFileDescription* pool, u32 cap, u64 offset, u32 status_flags, u8 regular_flags,
-                          u32 first_cluster, u32 size, u64 vfs_object, u64 vfs_generation, u32 fat32_volume_tag,
-                          u64 lock_gen = 0)
+inline u16 OfdAllocLocked(OpenFileDescription* pool, u32 cap, u64 offset, u32 status_flags, u32 first_cluster, u32 size,
+                          u64 vfs_object, u64 vfs_generation, u32 fat32_volume_tag, u64 lock_gen = 0)
 {
     for (u32 i = 0; i < cap; ++i)
     {
@@ -102,7 +100,6 @@ inline u16 OfdAllocLocked(OpenFileDescription* pool, u32 cap, u64 offset, u32 st
             pool[i].refcount = 1;
             pool[i].offset = offset;
             pool[i].status_flags = status_flags;
-            pool[i].regular_flags = static_cast<u8>(regular_flags & Process::kLinuxFdFlagPendingCreate);
             pool[i].first_cluster = first_cluster;
             pool[i].size = size;
             pool[i].vfs_object = vfs_object;
@@ -160,7 +157,6 @@ inline u32 OfdReleaseLockedWithLockKey(OpenFileDescription* pool, u32 cap, u16 o
         *out_ram_node = d.ram_node_ref;
     d.offset = 0;
     d.status_flags = 0;
-    d.regular_flags = 0;
     d.first_cluster = 0;
     d.size = 0;
     d.vfs_object = 0;

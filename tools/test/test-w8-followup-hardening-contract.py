@@ -127,14 +127,11 @@ def check_linux_followups() -> None:
     cfr = extract_function(read_text("kernel/subsystems/linux/extra_syscalls.cpp"), "i64 DoCopyFileRange(")
     lock_pos = cfr.find("q_guard.Lock(fs::VfsBackend::Fat32, volume_index)")
     res_pos = cfr.find("q_guard.Reserve(")
-    create_pos = cfr.find("Fat32CreateAtPath(")
-    write_pos = cfr.find("Fat32WriteAtPath(")
+    write_pos = cfr.find("Fat32WriteAtSlot(")
     commit_pos = cfr.find("q_guard.Commit(")
     abort_pos = cfr.find("q_guard.Abort()")
     assert 0 <= lock_pos < res_pos < write_pos < commit_pos, "DoCopyFileRange must lock+reserve quota before writes"
-    assert res_pos < create_pos < commit_pos and abort_pos > write_pos, (
-        "DoCopyFileRange must guard Fat32CreateAtPath and commit/abort quota"
-    )
+    assert abort_pos > write_pos, "DoCopyFileRange must commit or abort the quota reservation after the writes"
 
     # 4c: DoClose uses LinuxFdUnbindAcquired on both fd < 3 and fd >= 3.
     close_fn = extract_function(read_text("kernel/subsystems/linux/syscall_file.cpp"), "i64 DoClose(")
