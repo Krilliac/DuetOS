@@ -1364,12 +1364,16 @@ jobs:
     #     ui-ticker starts) retires it via MscDetachDevice.
     #   usb-msc-early-unplug-smoke.sh: unplugs a usb-storage stick early before
     #     ui-ticker and verifies clean detach/reclaim without leak or panic.
+    #   kernel-simd-smoke.sh: simd_probe=1; on every CPU a ring-3 task checks
+    #     its xmm/ymm registers while a kernel task blends in vector sections.
     #   xhci-restart-smoke.sh: bringup profile + xhci-restart-selftest; one
     #     XhciRestart returns every controller-wide DMA frame and re-enumerates.
     #   usb-net-hotplug-smoke.sh: a usb-net adapter added after boot binds by
     #     itself and gets a lease; the e1000e still answers afterwards.
     #   usb-tablet-smoke.sh: absolute positions put the cursor tip within two
     #     pixels of each point.
+    #   pcie-aer-smoke.sh: errors injected into an e1000e behind a root port
+    #     are logged once per burst with the device and class, then cleared.
     # installer-uefi-boot-smoke.sh needs a kernel built with
     # DUETOS_INSTALLER_KERNEL_EMBED=ON, so it has its own job below.
     # Every smoke exits 2 when a prerequisite is missing. This job installs
@@ -1406,9 +1410,11 @@ jobs:
           - usb-msc-smoke.sh
           - usb-msc-early-unplug-smoke.sh
           - xhci-restart-smoke.sh
+          - kernel-simd-smoke.sh
           - usb-audio-isoch-smoke.sh
           - usb-net-hotplug-smoke.sh
           - usb-tablet-smoke.sh
+          - pcie-aer-smoke.sh
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/build-cache

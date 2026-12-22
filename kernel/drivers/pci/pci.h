@@ -127,6 +127,11 @@ const Device& PciDevice(u64 index);
 /// fail closed). Lock-free; any context.
 bool PciDeviceSnapshot(u64 index, Device* out);
 
+/// Moves with every PCI cycle (enumerate, teardown, rescan) and is odd while
+/// one is rewriting the table. A changed value means config space has been
+/// walked again since the last look. Lock-free; any context.
+u64 PciTableGeneration();
+
 // -----------------------------------------------------------------
 // Raw config-space access. Useful for drivers that need to read
 // vendor-specific registers past the standard header fields.
@@ -143,6 +148,11 @@ void PciConfigWrite32(DeviceAddress addr, u8 offset, u32 value);
 u32 PciConfigReadExt32(DeviceAddress addr, u16 offset);
 u16 PciConfigReadExt16(DeviceAddress addr, u16 offset);
 u8 PciConfigReadExt8(DeviceAddress addr, u16 offset);
+
+/// Extended configuration write (`offset` in `0x000..0xFFC`, dword aligned).
+/// Offsets `>= 0x100` are dropped without an active ECAM mapping. Refused
+/// for a fenced ME/PSP function, like `PciConfigWrite32`.
+void PciConfigWriteExt32(DeviceAddress addr, u16 offset, u32 value);
 
 // -----------------------------------------------------------------
 // BAR (Base Address Register) inspection.

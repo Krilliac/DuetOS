@@ -283,9 +283,10 @@ Sourced from live `// GAP:` markers — re-derive with
   Unimplemented structured forms (`otherName [0]`, `x400Address [3]`,
   `ediPartyName [5]`) still fail closed rather than waving unvalidated entries through.
 - **No AES-NI path.** AES runs a bitsliced constant-time S-box in
-  software (`kernel/crypto/aes.cpp`); the kernel builds with `-mno-sse` and
-  has no kernel-mode SIMD save/restore section yet, so AES-NI waits for that
-  facility.
+  software (`kernel/crypto/aes.cpp`); the kernel builds with `-mno-sse`,
+  so AES-NI has to be assembly inside a kernel vector section
+  (`KernelSimdSection`, see [Scheduler](../kernel/Scheduler.md#kernel-vector-sections)).
+  Nobody has written that yet.
 - **RSA public exponent capped at 32 bytes + per-call signature-work budgets**
   (`kernel/crypto/x509.cpp`, `kernel/net/x509_verify.cpp`) — exponents past the
   CA/B Baseline Requirements ceiling ($2^{256}-1$, 32 bytes) or $\ge n$ fail closed.

@@ -17552,7 +17552,7 @@ Rejected:
 - A new `x86_64-debug-published` preset: `tools/test/test-ci-preset-coverage-contract.py` requires every preset cache flag to be compiled by a `build.yml` job, so it would cost another CI build for a flag that changes one constexpr bool.
 - Making `ON` imply Debug in CMake (`FATAL_ERROR` otherwise): the gate keeps `kIsDebugBuild`, so `-DDUETOS_BOOT_RUNNERS=ON` on a Release build is inert rather than an error.
 
-Fixed: `build.yml` `publish-rolling` publishes `latest-debug` from the `build-debug-publish` job (`x86_64-debug` with `-DDUETOS_BOOT_RUNNERS=OFF`), not the CI `build-debug` artifact that `tool-smokes` (`linux-dyn-smoke.sh`) needs with the runners on; one extra debug build per push to `main`.
+Fixed: `build.yml` `publish-rolling` publishes `latest-debug` from the `build-debug-publish` job (`x86_64-debug` with `-DDUETOS_BOOT_RUNNERS=OFF`), not the CI `build-debug` artifact that `tool-smokes` (`linux-dyn-smoke.sh`) needs with the runners on; one extra debug build per push to `main`. `tools/test/check-pe-compat-disk-row.sh` pins both: the publish job's configure line carries the flag, and `publish-rolling` takes its debug image from that job's artifact.
 
 ## 2026-12-19 - L21b: trap-loop detector counts only nested descents per CPU; software breakpoints are single-CPU only; PMU samples are attributed in the NMI (claude/fl-l21b-diag-debug)
 
@@ -18851,7 +18851,7 @@ Rejected:
 
 ### Keeping `displayd`, `execd`, and `serviced` DORMANT while documenting real missing kernel surfaces (2026-12-21, L24-userland-native)
 
-Although `SYS_SERVICE_ENDPOINT_OP` (243) is now wired in the kernel and native libc, `displayd`, `execd`, and `serviced` remain explicitly DORMANT (`duet_service_mark_dormant(DUET_SERVICE_READINESS_REASON_DORMANT_INGRESS_UNAVAILABLE)` + `ParkWithoutEndpoint()`), preserving DP-23's contract (`test-service-dormant-readiness-contract.py` and `test-displayd-engine-contract.py`). Their stale `STUB` comments and stderr diagnostics are updated from claiming `ServiceEndpoint` does not exist to naming the concrete missing kernel surfaces: revocable `DisplayMaster` lease + surface/input KObjects (`displayd`), sealed `SourceImage`/`LoadPlan` KObject kinds in `duet_kobject_type` (`execd`, where `execd_protocol.h` forbids inlining 18 KiB `LoadPlan` payloads in 4 KiB frames), and authenticated `LifecycleBroker` snapshot/event ingress (`serviced`).
+Although `SYS_SERVICE_ENDPOINT_OP` (227) is now wired in the kernel and native libc, `displayd`, `execd`, and `serviced` remain explicitly DORMANT (`duet_service_mark_dormant(DUET_SERVICE_READINESS_REASON_DORMANT_INGRESS_UNAVAILABLE)` + `ParkWithoutEndpoint()`), preserving DP-23's contract (`test-service-dormant-readiness-contract.py` and `test-displayd-engine-contract.py`). Their stale `STUB` comments and stderr diagnostics are updated from claiming `ServiceEndpoint` does not exist to naming the concrete missing kernel surfaces: revocable `DisplayMaster` lease + surface/input KObjects (`displayd`), sealed `SourceImage`/`LoadPlan` KObject kinds in `duet_kobject_type` (`execd`, where `execd_protocol.h` forbids inlining 18 KiB `LoadPlan` payloads in 4 KiB frames), and authenticated `LifecycleBroker` snapshot/event ingress (`serviced`).
 
 Rejected:
 - Marking `displayd`, `execd`, or `serviced` READY over `SYS_SERVICE_ENDPOINT_OP` without those kernel surfaces (violates DP-23 by advertising Connect admission for services that cannot actually serve requests).
@@ -19381,3 +19381,47 @@ state. Ruled out: claiming only on success (an unbounded number of attempts
 against a source that keeps failing) and dropping the later call (a machine the
 old, later attempt would have seeded would lose its sealed stores for the whole
 boot). The first-boot password drawn after a refused run stays flagged weak.
+
+### Browser fetches: bounded in time, size and stack; nothing cut silently (2026-12-21, fx-net)
+
+- **One deadline per fetch, keyed by task.** `FetchGuardTable` (`apps/browser/fetch_guard.h`) holds the deadline and the cancel counter of the fetch each task runs. DNS polling, the plain and TLS socket reads and the revocation fetch ask it every 250 ms, so a server that trickles bytes, the Stop button and a logout all end the fetch. Before, the 30 s receive timeout restarted on every byte and `stop_requested` was read only after the fetch.
+- **Critical headers fail closed or displace.** `Content-Type`, `Content-Disposition` and `Content-Encoding` join `Location` and `Connection`: oversized ones fail the response, late ones take a non-critical slot. A response with any dropped header evicts the cached entry for its URL.
+- **A prefix is a page, never a file.** Over 384 KiB the browser stops reading and renders the prefix; a download is refused. A body whose `Content-Encoding` could not be undone, checksum included, is refused.
+- **`HttpResultReset`, plus `-Wframe-larger-than=16384` on the call chain.** The debug chain `DoFetch` to `HttpPooledRequest` measured 132,272 bytes against a 131,072-byte stack, because four `HttpResult{}` temporaries were built in frames; it is 42,688 bytes down to `DoOne` now.
+- **DNS pollers share `net/dns_retry.h`.** A caller whose lookup was pushed out waits 150 ms before it asks again, so the lookup that displaced it can finish. The revocation fetcher reads the network configuration again for every attempt.
+- **A URL is refused where it would be cut.** `ResolveUrl` returns `UrlRefStatus` and an empty string when the result is over 255 characters; `StartFetch`, `OmniboxBuildSearchUrl` and `FaviconExtractLinkHref` refuse too. Checking only in `ParseUrl` was not enough, because every caller had already cut the URL to the buffer. A redirect whose host `ParseUrl` cannot hold is refused as well, and a relative reference to a base that does not parse gives no URL: returned as it was, `img/a.png` named the host `img`.
+- **The silence limit belongs to the fetch, not to the connection.** Only an assistant request sets one (`FetchGuardTable::AllowSilence`, its whole 180 s, and only after the request was sent), and the TLS layer asks for it per read; everything else keeps 30 s, handshakes included. A longer wait makes "is the reply whole?" matter, so `AssistantHttpReplyEnd` decides it from the framing: a cut one is dropped, a whole one is taken without waiting for a close, which many servers send late or never.
+- **The receive timeout also holds on a loopback pair.** `SocketRecvStream` polls the pipe once per tick when a timeout is set (a TCB parks until data or the deadline), so the fetch guard is asked. Without a timeout it parks as before.
+
+Rejected:
+- A guard pointer in the transport or `TlsSocketState`: pooled connections outlive the fetch that opened them, so the pointer would dangle or have to be re-pointed on every reuse.
+- Draining the rest of an over-cap page (the previous 2 MiB discard sink): it downloads data nobody reads, and pages over the drain limit failed after all of it.
+- Raising `kMaxHeaders`: it moves the limit an attacker has to pad past.
+- Cutting a long host, path or landed URL to the buffer: `http.cpp` connects to the full name, so the page was compared as another site for `SameSite`.
+- Raising the browser's 256-byte URL buffers: history, tabs, bookmarks and link rectangles all carry one, and a limit remains either way.
+- Blocking public pages that redirect to loopback or private addresses is not decided here; mainstream browsers allow the navigation, and local pages need it.
+
+### PCIe errors are polled; HEST firmware-first is the ownership test (2026-12-21, c-pcie-aer)
+
+- **Decision:** `PciAerPoll` reads and clears AER status from the heartbeat and only reports (log line, ereport, Device Manager count). AER is left alone when an HEST AER entry asks for firmware-first handling or the HEST cannot be walked. `_OSC` is not evaluated.
+- **Why:** a failing drive, riser or slot shows up as link errors first. Polling needs no vector, no root-port setup and no AML, and writes nothing but the status bits it just reported.
+- **Revisit when:** the AML interpreter gains `CreateDWordField` (then request AER control through `_OSC`), or PCIe hot-plug or AER interrupts are added, which need that request.
+
+Rejected:
+- Treating the presence of an `_OSC` method as "firmware keeps AER": nearly every PCIe machine, QEMU's q35 included, has one, so nothing would ever be reported.
+- Enabling AER interrupts and error reporting on root ports: it changes device state and needs ownership that has not been negotiated.
+- A log line per error: some boards raise correctable errors continuously.
+- Making the klog ring copy string values so the device could stay in `dev=`: it grows every entry of every subsystem for one caller. The poller keeps its few distinct lines in its own table instead.
+
+### Kernel vector code runs in short sections, only from assembly (2026-12-21, c-simd)
+
+- **Decision:** the kernel may use SSE2 / AVX2 only between `KernelSimdBegin` and `KernelSimdEnd` (`kernel/arch/x86_64/fpu.h`), and only through the routines in `kernel_simd.S`. Begin saves the live registers into a per-CPU buffer and turns preemption off; End restores them. Interrupt, NMI and nested use is refused, and every caller keeps a scalar path with the same result. First user: the compositor's blend, copy and blur rows (`kernel/drivers/video/blend_rows.cpp`).
+- **Why:** blending was the largest avoidable cost of a compose. On a release kernel under KVM with AVX2, 1000 pixels of constant-colour blend went from 4.1 us to 0.23 us and of per-pixel alpha from 5.9 us to 0.43 us; with SSE2 alone the gain is 5 to 6 times.
+- **Cost:** a section takes about 0.6 us, so blends under 256 pixels and copies under 4096 stay scalar, and a section holds off preemption for at most 32768 blended or copied pixels, or 8192 blurred ones (one row if a row is longer). A section that blurs columns stops after the block of 8 columns that reaches 8192, so it can take 8192 pixels plus one such block.
+- **Revisit when:** something needs vectors in interrupt context, or the scheduler stops saving FPU state eagerly (Begin could then skip the save for a kernel thread).
+
+Rejected:
+- Dropping `-mgeneral-regs-only` for some files: the compiler may then use vector registers anywhere in them, also outside a section and in code inlined from headers.
+- Saving into the Task instead of a per-CPU buffer: the scheduler writes that area on a switch, and a section must not be visible there.
+- Allowing nesting or interrupt use with a stack of buffers: no caller needs it, and an XSAVE per interrupt would cost more than the short loops there.
+- 32-byte or VEX stores to the live framebuffer: a hypervisor that traps the access has to emulate the instruction, and an emulator may not know VEX encodings.

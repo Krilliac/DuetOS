@@ -298,7 +298,9 @@ See [History](../getting-started/History.md) for the full evolution.
 - **Cross-process COM**: DCOM, cross-process apartments, OBJREF
   marshalling.
 - **Real file pickers** (`IFileOpenDialog::Show` returns `S_FALSE`).
-- **GPU-executed rendering** (D3D and Vulkan run on the CPU).
+- **GPU-executed rendering** (D3D and Vulkan run on the CPU). D3D9 has no
+  app shaders, depth test or texture sampling; D3D geometry and compute
+  shaders never run. See [DirectX](DirectX.md).
 - **Common controls** (ListView, TreeView, Toolbar, Rebar), **selecting an
   outline font face**, **multi-threaded message queues**.
 - **Menus and scroll-bar calls in 32-bit programs** (`user32_32` has no

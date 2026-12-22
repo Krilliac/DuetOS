@@ -8,8 +8,8 @@
 >
 > **Maturity:** v0 — host-side MMIO fence + AMT network blocks online;
 > with an active Strict [IOMMU](../drivers/IOMMU.md) (the default policy) the
-> fenced PCI functions can reach only firmware unity regions. AMD-Vi is
-> implemented but unverified on hardware
+> fenced PCI functions can reach only firmware unity regions. Not validated
+> on bare metal; AMD-Vi is implemented but unverified on hardware
 
 ## What this is
 
@@ -259,6 +259,10 @@ the fence.
 
 These are real gaps.
 
+- **Dedicated deny-all IOMMU domain.** The default domain still maps the
+  firmware unity regions (RMRR / IVMD) for the fenced BDFs. No domain
+  denies them everything, and the confinement has not been validated on
+  bare metal.
 - **`dma_quarantine` for the MEI devices.** No driver attaches to the
   fenced functions, so under an active Strict IOMMU they stay in the
   unity-only default domain. The PSP probe records that state in

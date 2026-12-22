@@ -18,10 +18,11 @@ cleanup debt: move the residual up and delete the rest.
 
 ## Verified backlog (2026-12-19)
 
-The item-level list of open work is
 [`docs/handoff/backlog-2026-12-19.md`](../../docs/handoff/backlog-2026-12-19.md)
-(added in the same PR). It was made by a 63-agent sweep of the tree plus an
-adversarial verification pass of every item against `main` at `f2cd14315`;
+is a dated snapshot of `main` at `f2cd14315`, not the current open list. Its
+Status fields are not updated: check each id against the tree and the deep-pass
+ledger before picking it up. It was made by a 63-agent sweep of the tree plus an
+adversarial verification pass of every item;
 entries below carry `(backlog: <id>)` pointers where one maps, and
 `(unverified 2026-12-19: needs a run/hardware)` where only a run or hardware can
 decide the state, and `(not decidable from the repo, 2026-12-19)` for counts,
@@ -38,9 +39,11 @@ per-CPU lockdep/event-trace/soft-lockup arrays, and MLFQ aging have landed (see
 [Scheduler](../kernel/Scheduler.md) and [Synchronization](../kernel/Synchronization.md)).
 Remaining scalability/portability follow-ons:
 
-- **Allocator fast paths:** buddy coalescing + per-CPU lock-free allocator fast
-  paths (frame warm-pool / slab magazine) — correctness is already in place under
-  one global allocator lock (see [Memory Management](../kernel/Memory-Management.md)).
+- **Allocator fast paths:** per-CPU slab magazines (`KMalloc` up to 512 B) and a
+  per-CPU frame pool are live (see [Memory Management](../kernel/Memory-Management.md)).
+  Remaining: take the frame pool path out from under `g_frame_lock`, buddy
+  coalescing in the frame allocator, and per-CPU scaling for `KMalloc` above
+  512 B (still `g_kheap_lock`).
 - **Timer frequency abstraction:** move LAPIC-divider + tick-frequency programming
   out of `arch::TimerInit` into `time::TimerConfigure(hz)` once an ARM64 /
   generic-timer backend justifies the abstraction.
@@ -314,7 +317,10 @@ volumes and native DuetFS v9 are live — see [VFS](../filesystem/VFS.md),
 ### Intel iGPU command submission (GGTT batch + 2D BLT)
 
 - **Today (re-derived 2026-12-19):** the RCS ring at MMIO 0x2000 is
-  programmed and the boot self-test verifies `MI_STORE_DWORD_IMM` read-back.
+  programmed and a boot self-test issues `MI_STORE_DWORD_IMM` with a
+  read-back. The Intel and AMD ring paths have never run on a real GPU;
+  under QEMU the tests skip, and real Intel or AMD graphics use the
+  firmware framebuffer with CPU drawing.
   Forcewake (`intel_forcewake`), the GGTT manager (`intel_ggtt`, `GgttMap*`),
   batch/PIPE_CONTROL and `XY_COLOR_BLT`/`XY_SRC_COPY_BLT` encoders
   (`intel_gpu_cmds`) and GMBUS EDID (`intel_display`) are in tree, all
@@ -334,7 +340,9 @@ volumes and native DuetFS v9 are live — see [VFS](../filesystem/VFS.md),
      `RING_MI_MODE`.
   2. **GGTT manager** — encode 64-bit PTEs (`phys | present`, LM=0),
      write through the BAR0 GTTMMADR upper-half alias, scratch-fill
-     all slots, allocate GPU-VA above the GMADR aperture.
+     only the driver's own window (the top 1/8 of the GGTT, never the
+     low slots that hold the firmware framebuffer), allocate GPU-VA
+     from that window.
   3. **Batch submission + breadcrumb** — `MI_BATCH_BUFFER_START`
      (full 48-bit lo/hi addr) from a GGTT batch, `wmb` before the
      `RING_TAIL` doorbell, PIPE_CONTROL post-sync seqno + poll.
@@ -352,7 +360,7 @@ volumes and native DuetFS v9 are live — see [VFS](../filesystem/VFS.md),
   non-destructive proof ladder is in the notes page.
 - **Blocks:** GPU-accelerated GDI paint (Track 4 → T4-03), DirectX
   real-device backends, multi-monitor mode-set.
-- **Owner:** `kernel/drivers/gpu/intel_gpu.{h,cpp}` + a new GGTT/BLT unit.
+- **Owner:** `kernel/drivers/gpu/intel_{gpu,ggtt,gpu_cmds,forcewake,display}.{h,cpp}`.
 
 ### Brightness — per-vendor register backlight
 
@@ -390,13 +398,13 @@ call sites remain in `kernel/`).
 ### IOMMU — AMD-Vi enable + DMAR fault-IRQ handler (residual)
 
 - **Landed 2026-06-06:** Intel VT-d is now **enforcing by default**
-  (`DUETOS_IOMMU_ENABLE` defaults ON). It builds a full identity map
-  (IOVA==phys, 0..512 GiB) + programs GCMD.TE when a DMAR is present;
-  every existing driver's physical-address DMA keeps working while a
-  rogue device is confined. No-ops without a DMAR; `iommu=off` cmdline
-  escape hatch; verified under `DUETOS_IOMMU_DEVICE=1 tools/qemu/run.sh`
-  (translation ENABLED, all device I/O works, 0 faults).
-- **Residual:** (1) **AMD-Vi driver landed (Wave 18, unverified on real AMD silicon):** `kernel/drivers/iommu/amdvi.{h,cpp}` and `amdvi_regs.h` implement MMIO/EFR decode, 256-bit DTEs, 3/4-level identity paging + IVMD ranges, 4 KiB command/event rings, and `AmdViSelfTest` wired into `IommuInit`/`IommuEnableAtBoot` (`iommu.cpp`); bare-metal AMD boot remains pending hardware access. (2) **DMAR fault reporting & MSI IRQ `0x58` landed (Wave 15).** (3) Interrupt remapping is live on both vendors for IOAPIC pins (VT-d through the DRHD-scoped IOAPIC hook, AMD through the IVRS special-device IRT). MSI/MSI-X still go unremapped (PciMsixRouteSimple does not call IommuAllocIntrRemapEntry), so VT-d keeps GCMD.CFI. (4) Per-device domains landed (DP-20) for AHCI, NVMe, e1000, Intel wired (igb/igc/I219), rtl8125, pcnet, HDA and the virtio drivers. The legacy identity domain remains for xHCI (0C/03), GPU/display (03/xx) and Wi-Fi (02/80) until those drivers attach per device (delete each case from `IommuLegacyIdentityCandidate` when its driver converts). Under QEMU < 10.2.0 AMD isolation blocks DMA but no AMD fault event is logged (QEMU limit); iommu-smoke.sh accepts the probe's BLOCKED verdict there with a GAP line and needs PASS again once CI runs QEMU >= 10.2.0. (5) The AMD-Vi event-log interrupt is armed for segment-0 units with a compatibility-format MSI only; other units stay heartbeat-polled and nothing re-arms it after S3. (6) Two functions behind one PCIe-to-PCI bridge share its requester-id alias: the second converted driver to attach is refused (no iommu groups), and IVRS alias entries are not consulted on AMD.
+  (`DUETOS_IOMMU_ENABLE` defaults ON). It programs GCMD.TE when a DMAR
+  is present. Under the default strict policy an unclaimed device gets a
+  unity-only domain and drivers get per-device domains; the 512 GiB
+  identity tree is used only at xHCI's explicit request or with
+  `iommu=passthrough`. No-ops without a DMAR; `iommu=off` cmdline escape
+  hatch; CI boots it under QEMU `intel-iommu` (`iommu-smoke.sh`, strict).
+- **Residual:** (1) **AMD-Vi driver landed (Wave 18, unverified on real AMD silicon):** `kernel/drivers/iommu/amdvi.{h,cpp}` and `amdvi_regs.h` implement MMIO/EFR decode, 256-bit DTEs, 3/4-level identity paging + IVMD ranges, 4 KiB command/event rings, and `AmdViSelfTest` wired into `IommuInit`/`IommuEnableAtBoot` (`iommu.cpp`); bare-metal AMD boot remains pending hardware access. (2) **DMAR fault reporting & MSI IRQ `0x58` landed (Wave 15).** (3) Interrupt remapping is implemented for IOAPIC pins on both vendors (VT-d through the DRHD-scoped IOAPIC hook, AMD through the IVRS special-device IRT), only when booted with `iommu=intremap`; it is off on a default boot. MSI/MSI-X are not remapped (PciMsixRouteSimple does not call IommuAllocIntrRemapEntry), so VT-d keeps compatibility-format interrupts allowed (GCMD.CFI). Remaining: default-on and silicon validation. (4) Per-device domains landed (DP-20) for AHCI, NVMe, SDHCI, e1000, Intel wired (igb/igc/I219), rtl8125, pcnet, HDA and virtio except virtio-gpu. The legacy identity domain remains for xHCI (0C/03), the only driver that asks for it; GPU/display (03/xx, virtio-gpu included), Wi-Fi (02/80) and USB4 (0C/03/40) are on its allow-list but neither ask nor attach, so their DMA is blocked under Strict until those drivers attach per device (delete each case from `IommuLegacyIdentityCandidate` when its driver converts). Under QEMU < 10.2.0 AMD isolation blocks DMA but no AMD fault event is logged (QEMU limit); iommu-smoke.sh accepts the probe's BLOCKED verdict there with a GAP line and needs PASS again once CI runs QEMU >= 10.2.0. (5) The AMD-Vi event-log interrupt is armed for segment-0 units with a compatibility-format MSI only; other units stay heartbeat-polled and nothing re-arms it after S3. (6) Two functions behind one PCIe-to-PCI bridge share its requester-id alias: the second converted driver to attach is refused (no iommu groups), and IVRS alias entries are not consulted on AMD.
 - **Precondition for every new bus-master driver:** map only
   driver-owned buffers into device address space; validate descriptor
   targets. (Hardware-Safety pre-landing row "DMA without IOMMU".)
@@ -488,13 +496,14 @@ call sites remain in `kernel/`).
 
 - **Still gated:** HLSL bytecode already runs on the userland DXBC SM4/SM5
   register-machine VM (`userland/libs/dx_dxbc_vm.h`, used by d3d11/d3d12/
-  `dx_raster`; on the D3D11 VM path texture sampling and the Z-buffer are live
-  — D3D9/D3D12 not re-checked); remaining is a DXBC->SPIR-V transpiler so
+  `dx_raster`; on the D3D11 and D3D12 VM paths texture sampling and the
+  Z-buffer are live, D3D9 has neither and runs no app shaders); remaining is a
+  DXBC->SPIR-V transpiler so
   draws use the now-live in-kernel SPIR-V interpreter (see
   [Vulkan ICD](../subsystems/Vulkan-ICD.md)) plus coverage of unsupported
-  opcodes (backlog: `drivers-gpu-graphics:wait-fences-nonblocking` for the
-  related Vulkan fence residual), geometry/hull/domain/compute shaders,
-  multi-stream input, D3D9 fixed-function lighting,
+  opcodes (related: `VkWaitForFences` is a polled yield loop, GAP in
+  `graphics_vk.cpp`), geometry/hull/domain/compute shaders,
+  D3D9 multi-stream input and fixed-function lighting,
   real GPU command-ring submission.
 - **Blocks on:** per-vendor GPU drivers landing real
   command-ring submission; DXBC→SPIR-V transpile for app HLSL.
@@ -514,7 +523,7 @@ call sites remain in `kernel/`).
 ### Windowing — modal dialogs, common controls
 
 - **Landed (Waves 20–22 — kernel controls + ring-3 syscall + DLL thunks):** `kernel/subsystems/win32/win32_controls.{h,cpp}` lands freestanding menubar/accelerator trees (`WinMenuBar`), modal dialog Tab/radio/EndDialog state machine (`ModalDialogState`), scrollbar thumb/drag math (`ScrollBarInfo`), and multi-thread message queue routing + `AttachThreadInput` (`ThreadQueueRouter`, `[win32-controls-selftest] PASS`, `tests/host/test_win32_controls_wave20.cpp`), extended in Wave 21 with `kernel/subsystems/win32/controls_dispatch.{h,cpp}` (`ControlsDispatchRegistry`, PID-isolated menus/dialogs/scrollbars/thread queues, `ControlsCleanupProcess` reap in `process.cpp`, `[controls-dispatch-selftest] PASS`), and wired end-to-end across ring 3 in Wave 22 via `SYS_WIN_CONTROLS_DISPATCH = 236` (`kernel/subsystems/win32/controls_syscall.{h,cpp}`, `userland/libs/user32/user32.c`, `userland/libs/comctl32/comctl32.c`, `[controls-syscall-selftest] PASS`, `tests/host/test_win32_controls_syscall_wave22.cpp`).
-- **Residual:** expand common-control visual rendering richness, and confirm the real-mouse `SYS_WIN_TRACK_POPUP` path honours the `TPM_LEFTBUTTON`/`TPM_RIGHTBUTTON` filter (the filter already exists for `ClickPoint` selection in `controls_syscall.cpp`, and `user32` `TrackPopupMenu` routes through the controls syscall; the `user32.c` comment calling those bits "inert" is stale). See [`Compositor`](../subsystems/Compositor.md) §"Popup Menus" for live state.
+- **Residual:** expand common-control visual rendering richness. `SYS_WIN_TRACK_POPUP` (`window_syscall.cpp`) ignores `TPM_LEFTBUTTON`/`TPM_RIGHTBUTTON` for real mouse clicks; only the `controls_syscall.cpp` `ClickPoint` path filters by button. See [`Compositor`](../subsystems/Compositor.md) §"Popup Menus" for live state.
 
 ### TCP BBR congestion control
 
@@ -563,7 +572,7 @@ managed PE's entry point is a stub that hands control to a runtime. Supporting
 it is not a DLL surface to fill in but a **runtime to host** — metadata and IL
 parsing, a JIT or interpreter, a garbage collector, and the CLR's own threading
 and exception models layered on top of the SEH work already landed. Every other
-open Win32 item (console, fibers, D3D9, DirectWrite; COM and SxS manifests
+open Win32 item (D3D9, DirectWrite; console, fibers, COM and SxS manifests
 have landed) is
 bounded by "implement these functions"; this one is bounded by "implement
 another language runtime", and is a multi-session project of its own.
@@ -621,15 +630,18 @@ fault→fix→re-run loop, `tools/test/run-exe.sh` + `peexec=`, using the
    disk-write self-tests and a wild-LBA FAT read (the known transient
    emulated-block flake) — triage those here, where the FAT image work
    is. (unverified 2026-12-19: needs a run/hardware)
-3. **OpenGL.** `OPENGL32` is a freestanding software GL 1.1
-   (`opengl32.c` / `opengl32_32.c`: WGL, matrix stacks, Z-buffer, textures,
-   blending, `SYS_GDI_BITBLT` present). Remaining: GL > 1.1
-   (shaders/extensions), the in-kernel Vulkan ICD path, and verification
+3. **OpenGL.** 32-bit `OPENGL32` (`opengl32_32.c`) is a software GL 1.1
+   presenting with `SYS_GDI_BITBLT` (the target game's path). 64-bit
+   `OPENGL32` (`opengl32.c`) exposes GL 1.1-3.3 state on a software
+   rasterizer presenting with `VkOp_PresentClient`; `glCompileShader` reports
+   success but GLSL is neither compiled nor run. Remaining: GL > 1.1 for
+   32-bit, GLSL execution, the in-kernel Vulkan ICD path, and verification
    that the target game actually renders.
 4. **WSOCK32 / WININET** (realm/login networking) and **FMOD** audio —
    later rungs once it renders. (`ws2_32` — `wsock32` is aliased to it —
    `wininet` and `winmm` 32-bit DLLs landed; `wsock32`-only exports such as
-   `WSARecvEx` / `AcceptEx` / `TransmitFile` are unverified; FMOD, a
+   `WSARecvEx` / `AcceptEx` / `TransmitFile` are MISSING (no export in
+   `ws2_32`); FMOD, a
    third-party bundled DLL, runs as-is but is untested.)
 
 ### Socket lifetime — concurrent runtime soak (residual)
@@ -645,7 +657,9 @@ and [Win32 PE Subsystem](../subsystems/Win32-PE-Subsystem.md); the remaining
 *Cooperative cancellation of blocked user waits* above.)
 
 - **Residual:** runtime concurrent socket open/close/I/O stress validation
-  under multi-vCPU boot beyond the host contract checks.
+  under multi-vCPU boot beyond the host contract checks. `TCP_KEEPIDLE` /
+  `TCP_KEEPINTVL` / `TCP_KEEPCNT` are accepted and dropped (GAP in
+  `syscall_socket.cpp`).
 
 ### Chrome tactility (Pass A) - residual
 
@@ -690,14 +704,12 @@ see [`AppWidgets`](../subsystems/AppWidgets.md).
 
 (Argon2id password hashing and durable per-install sealed persistence for both
 `AUTH.DUE` and `RBAC.DUE` have landed — see [Sealing](../security/Sealing.md)
-and [RBAC and Elevation](../security/RBAC-and-Elevation.md); the wiki's KDF
-  memory claim drifts from the code, backlog:
-  `security-crypto:kdf-memory-cap-and-doc-drift`.)
+and [RBAC and Elevation](../security/RBAC-and-Elevation.md).)
 
 - **v1 — First-boot installer flow.** Replace the per-boot random
-  admin one-time password (deep-pass A-S3; printed to COM1 only, never
-  to the console) with a userland
-  install wizard launched by init when the system volume has no sealed store yet (no `AUTH.DUE`).
+  admin one-time password (deep-pass A-S3; printed to COM1 and shown on
+  the local login screen until it is changed; never written to klog) with a
+  userland install wizard launched by init when the system volume has no sealed store yet (no `AUTH.DUE`).
 
 ### Network Status — real RF scan
 
@@ -796,10 +808,10 @@ and [RBAC and Elevation](../security/RBAC-and-Elevation.md); the wiki's KDF
   ESP record is the only guard); with no TPM the floor file is MAC'd but not
   rollback-protected; the floor is raised at stage, not commit; the `update
   apply` raise is serialised only by a bounded wait; slot-state replace is
-  delete-then-create and not power-cut safe; `boot_slot` `g_current` is
-  unlocked (backlog:
-  `gap-boot-install-update-power:slot-state-replace-not-atomic-no-boot-recovery`,
-  `gap-boot-install-update-power:boot-slot-state-unlocked-race`).
+  still delete-then-create; a half-promoted record, `grub.cfg` or `grubenv` is
+  recovered from its `.tmp` the next time DuetOS boots, but a cut can leave
+  GRUB without `grub.cfg` until then. Load/persist pairs are not serialised
+  (GAP in `updater.cpp`).
   Also open (L19 fix cycle 3): `DUETOS_IMAGE_EPOCH` defaults to 1 and no release
   script sets it, and `make-dupk.py --epoch` is not checked against it; the floor
   is raised before the ESP write, so a transient staging failure leaves that
@@ -844,9 +856,9 @@ not done.
   shipped `/usr` tree (DuetFS root layout; `tools/build/`); (2) CPython
   built against musl, running a script that uses `os`, `threading`, `socket`
   and the `ctypes`-free stdlib; (3) only then ship glibc (`ld.so.cache`,
-  locale and NSS data, and the `/proc`/`/sys` surface it probes). Linux `stat` timestamps are boot-session only and FAT32 fd writes, copy_file_range, splice,
+  locale and NSS data, and the `/proc`/`/sys` surface it probes). Linux `stat` timestamps are boot-session only and sendfile, copy_file_range, splice,
   non-RamVol fallocate, io_uring writes and MAP_SHARED writeback do not advance mtime (`GAP:` markers in
-  `syscall_io.cpp` and `extra_syscalls.cpp`; backlog: `linux-subsystem-syscalls:stat-no-timestamps` follow-up).
+  `syscall_io.cpp`, `pidfd_splice.cpp` and `extra_syscalls.cpp`; backlog: `linux-subsystem-syscalls:stat-no-timestamps` follow-up).
 - **Acceptance:** a boot smoke that runs `python3 -c "import sys, json,
   threading; print(...)"` and greps a PASS line; a host test pinning the
   loader fallback tables (`kMuslLdFallbacks` / `kGlibcLdFallbacks`) — the host
@@ -873,8 +885,9 @@ not done.
   auto-base, and exponent number extraction. Pinned by the `msvcp_pe` test PE in
   the pe-winapi smoke and host tests `b1m_msvcp140_istream` /
   `msvcp140_system_error_w4`. Still shims (each carries a `// STUB:` / `// GAP:`
-  marker): `std::locale` and facet data, `fstream`, `wcin`, and `ostream`
-  basefield/precision formatting.
+  marker): `std::locale` and facet data, `wcin`, and `ostream` precision.
+  `fstream` and `ostream` basefield (`std::hex` / `std::oct` output prints
+  decimal) are missing and carry no marker yet.
 - **Scope:** real `std::locale` / `facet` / `codecvt` / `ctype` classic-locale
   data; `basic_ios` / `fstream` over `kernel32` file APIs; `std::string`
   out-of-line members MSVC code imports; `<filesystem>` and `<regex>` error
@@ -885,11 +898,10 @@ not done.
   Win32-Surface-Status flip from STUB to REAL.
 - **Depends on:** SEH/unwind (landed); nothing else.
 
-### Large registry payloads / durable quotas, and `msi.dll` for real installers
+### Large registry payloads, and `msi.dll` for real installers
 
 - **Status:** sidecar value store grown to 512 slots with per-spawn-tree
-  quota; large payloads, >64 dynamic keys, durable cross-boot quota owners,
-  and MSI remain.
+  quota; large payloads, >64 dynamic keys and MSI remain.
 - **Today:** runtime value writes land in a **bounded growable 512-slot**
   sidecar store (32-slot static inline chunk + up to 15 on-demand `KMalloc`
   chunks, **128-value per-spawn-tree quota** `kSidecarValuesPerProcess`);
@@ -903,8 +915,7 @@ not done.
   `userland/libs/` and no `msiexec`. (backlog: `win32-subsystem:registry-volatile-no-fat`)
 - **Scope:** (1) scale dynamic keys past 64 with hashed path lookup and a
   byte-level quota, raise the 256-byte payload cap (installers write long
-  `REG_MULTI_SZ` / blobs), keep the persisted hive format versioned, and
-  persist durable per-user quota owners in hive records across reboots;
+  `REG_MULTI_SZ` / blobs), and keep the persisted hive format versioned;
   (2) `msi.dll` + `msiexec.exe` implementing the installer-visible
   `MsiOpenDatabase`, `MsiInstallProduct`, `MsiEnumProducts` family over a
   table/cabinet reader, with file writes going through `SYS_FILE_WRITE`
@@ -955,8 +966,7 @@ not done.
 - **Today:** the Vulkan ICD is **CPU-side**: `vkCmdDispatch` runs the SPIR-V
   interpreter on the CPU (`kernel/subsystems/graphics/graphics_vk.cpp`,
   `ShaderDispatchCompute`) and the ICD "does not route through the Intel ring"
-  (the older line 96 of [Vulkan ICD](../subsystems/Vulkan-ICD.md) is stale on
-  this; see [Graphics Drivers](../drivers/Graphics-Drivers.md) "Known limits").
+  (see [Graphics Drivers](../drivers/Graphics-Drivers.md) "Known limits").
   Intel iGPU submission (forcewake, GGTT, batch/BLT encoders and a
   compositor-fill BLT hook) is in tree but unverified on silicon (the *Intel
   iGPU command submission* entry above; backlog:
@@ -984,19 +994,6 @@ not done.
   model, so this needs the real-hardware bench named in the Intel entry).
 - **Depends on:** Linux dynamic runtime + CPython; IOMMU; the Intel/AMD driver
   entries.
-
-### Rolling `latest-debug` ISO carries no boot runners (fixed)
-
-- **Fixed:** `build.yml` `publish-rolling` no longer re-publishes the CI
-  `build-debug` artifact. The `build-debug-publish` job (same toolchain, cache
-  key and preset as `build-debug`) configures `x86_64-debug` with
-  `-DDUETOS_BOOT_RUNNERS=OFF`, and `publish-rolling` stages that image as
-  `duetos-debug.iso` / `duetos-kernel-debug.elf`. `build-debug` and every
-  smoke keep the runners on, because `tool-smokes` (`linux-dyn-smoke.sh`)
-  needs them. Cost: one extra debug build per push to `main`.
-- **Pinned by:** `tools/test/check-pe-compat-disk-row.sh` (the publish job's
-  configure line must carry the flag, and `publish-rolling` must take its
-  debug image from that job's artifact).
 
 ### `elfexec=` boot runner — confined namespace for dynamic ELFs
 
@@ -1042,8 +1039,9 @@ Argon2id, LZ4, snapshots, and `root=duetfs` boot pivot) is live — see
 
 - **Residual:** a B-tree directory index (only if real workloads exceed
   linear multi-block scan latency) and a direct GRUB DuetFS reader to
-  remove the ESP kernel stage. (backlog: `fs-storage:duetfs-sparse-write-fills-volume`
-  for a related sparse-write gap.)
+  remove the ESP kernel stage. No sparse holes: a write that would leave a hole
+  larger than 4 MiB past EOF is refused (`EFBIG`); holes need an
+  unallocated-extent on-disk format change (GAP in `ffi.rs`).
 
 ---
 
@@ -1073,8 +1071,9 @@ across all parser targets under `tests/fuzz/` — see
   `tools/test/fuzz-rust-wifi80211.sh`, `rust-host-tests` job).
 - **Residual (2026-12-19, fleet B1): split smoke verdict writes, ratchet to 0.**
   `build.yml`'s `ci-guards` job runs
-  `tools/test/check-smoke-line-atomicity.py --gate --max-verdict 539`: 539
-  PASS/FAIL verdict lines in 143 `userland/apps` are written in pieces (most as
+  `tools/test/check-smoke-line-atomicity.py --gate --max-verdict N` as a
+  ratchet; run the script without arguments for the current count.
+  PASS/FAIL verdict lines in many `userland/apps` are written in pieces (most as
   `SmokeOut("... = ")` then `SmokeExpect(...)` from `smoke_common.h`), so another
   CPU's klog can land between the writes and split the line a smoke grep
   looks for. Convert apps to
@@ -1085,16 +1084,10 @@ across all parser targets under `tests/fuzz/` — see
 
 ### Host coverage for KSemaphore / KMailbox wait paths
 
-`kernel/ipc/ksemaphore.cpp` (`KSemaphoreAcquire` / `KSemaphoreAcquireTimed`
-cancel and timeout legs, `KSemaphoreRelease` / `KSemaphoreTryRelease`
-broadcast and the max-count clamp) and `kernel/ipc/kmailbox.cpp` run only
-in single-threaded boot self-tests. The named-kobject registry got its
-threaded host test (`test_named_kobjects_threads`, 2026-12-19); these did
-not, because they block in the scheduler. Blocked on a host shim for
-`sched::MutexLock/Unlock`, `CondvarWaitCancellable`,
-`CondvarWaitTimeoutCancellable`, `CondvarBroadcast` and `SchedNowTicks` with a
-cancellation injector, plus guarding `KSemaphoreSelfTest` (HandleTable +
-klog) under `DUETOS_HOST_TEST` the way `NamedKObjectSelfTest` now is.
+KSemaphore runs under host threads in `test_kwait_multi`, whose scheduler shim
+(cancellable waits, kill flag) can be reused. Remaining: `KSemaphoreAcquire`
+cancel-vs-release and timeout-vs-release races, and any host coverage of
+`kernel/ipc/kmailbox.cpp`.
 **Acceptance:** `tests/host/test_ksemaphore_threads.cpp` runs N waiters
 against Release/TryRelease, cancel-vs-release and timeout-vs-release races,
 under TSan.
@@ -1135,8 +1128,8 @@ and fibers have all landed — see [PE Loader](../subsystems/PE-Loader.md),
 [PE Resources](../subsystems/PE-Resources.md), and
 [Win32 Surface Status](Win32-Surface-Status.md).)
 
-- **PE TLS residuals:** `DLL_THREAD_DETACH` /
-  `DLL_PROCESS_DETACH` PE TLS callbacks. (unverified 2026-12-19: needs a run/hardware; backlog: `win32-subsystem:tls-backfill-race`)
+- **PE TLS residuals:** `DLL_THREAD_DETACH` callbacks for every module, and
+  `DLL_PROCESS_DETACH` callbacks of the main image at process exit.
 - **.NET spike (DEFERRED by owner, 2026-07-29):** see
   [.NET / CLR hosting](#net--clr-hosting--deferred-owner-acknowledged-2026-07-29).
   Do NOT write a CLR; determine whether CoreCLR can be hosted as a guest PE.
@@ -1146,14 +1139,15 @@ and fibers have all landed — see [PE Loader](../subsystems/PE-Loader.md),
 ### Tier 2 — graphics and media
 
 - **GDI completeness (residuals):**
-  - Window-DC ROP2 supports all 16 `R2_*` codes on `PatBlt`/`Ellipse`; other
-    display-list window-DC primitives still carry colour without a general
-    ROP2 channel.
+  - The kernel fill/stroke ops accept all 16 `R2_*` codes and PE32 `gdi32`
+    uses them; the x64 `gdi32` still applies a destination-independent colour
+    transform for its line, rectangle, ellipse and pixel calls (`PatBlt`
+    applies all 16).
   - Clip enforcement for outlines, lines and text is whole-shape / whole-run
     bounding-box reject rather than per-pixel (`FillRect` clips per-piece).
-  - Fixed pools (`GDI_PATH_SLOTS`, `GDI_PATH_MAX_PTS`, `GDI_RGN_SLOTS`,
-    `GDI_RGN_MAX_RECTS`) fail on exhaustion and collapse over-cap `CombineRgn`
-    to the bounding box.
+  - A path holds at most 512 points and 32 subpaths (`GDI_PATH_MAX_PTS` /
+    `GDI_PATH_MAX_SUBPATHS`); a call that would exceed either fails and leaves
+    the path intact.
 - **D3D9:** large back catalogue; simpler than 11/12.
 - **D3D11 completeness** and **D3D12** beyond the current thunk layer.
 - **DirectWrite / Direct2D (residual):** outline TrueType glyph rasterization
@@ -1173,18 +1167,10 @@ and fibers have all landed — see [PE Loader](../subsystems/PE-Loader.md),
   slots. What remains: buffered `GetDeviceData` (`DIPROP_BUFFERSIZE` event
   queue), signalling the `SetEventNotification` handle, the action-map family
   (`BuildActionMap`/`SetActionMap`/`EnumDevicesBySemantics`/`ConfigureDevices`),
-  `.ffe` effect files and device images (all honest `DIERR_UNSUPPORTED` stubs).
-- **Content-diff frame elision smoke is stale.** `tools/test/gfx-frames-clean-smoke.sh`
-  (idle virtio-gpu desktop under OVMF; `frames_composed` and `frames_clean`
-  must both climb) fails on main: the COM1 shell answers its `gfx` with
-  `DENIED: GFX REQUIRES ADMIN` (the smoke never logs in as admin; seen on a
-  local KVM debug boot). Past that, the desktop wallpaper animates by default
-  (History 6.20), so an idle recompose repaints a dirty rect and is likely
-  counted as partial, not clean (not yet measured). Fix: a read-only counter
-  path the smoke can read without admin (or an admin login in the smoke),
-  boot the smoke with `motion=off`, then a CI job. Until then the
-  smoke is the one `PENDING_FIX` entry in `tools/test/test-tool-test-wiring.py`;
-  the change that wires it deletes that entry. PROOF: the smoke passes in CI.
+  `.ffe` effect files and device images. The action-map family, `.ffe` files
+  and device images return `DIERR_UNSUPPORTED`. `GetDeviceData` returns `DI_OK`
+  with zero events, and `SetEventNotification` returns `DI_POLLEDDEVICE` but
+  never signals the handle, so an app that waits on it without a timeout hangs.
 
 ### Tier 3 — hardware needed to be a daily driver
 
@@ -1322,8 +1308,9 @@ profiler have landed — see [Live Updates](../tooling/Live-Updates.md) and
 (PE/ELF `|` interop pipelines over kernel `KPipe` landed.)
 
 - **Hypervisor & AArch64 core (residual):** live `VMXON`/`VMRUN` ring-0
-  execution and ARM64 boot bring-up (freestanding VT-x/AMD-V/EPT/NPT/VMM
-  and AArch64 GICv3/MMU/Timer/PL011/PSCI landed).
+  execution; ARM64 on real hardware and the port of the rest of the kernel (a
+  QEMU `virt` kernel with SMP, EL0, virtio and PCIe boots in CI; freestanding
+  VT-x/AMD-V/EPT/NPT/VMM pieces landed).
 - **Package manager & RDP (residual):** (backlog: `net-core:rdp-server-no-listener`)
   live network RDP transport (needs server-side TLS/CredSSP + certificate
   provisioning first; any listener ships off by default) and on-target
@@ -1338,8 +1325,7 @@ profiler have landed — see [Live Updates](../tooling/Live-Updates.md) and
 - An item is done when its **PROOF** artefact runs, not when it compiles.
 - Anything returning a constant carries `// STUB:`; real-but-limited carries
   `// GAP: <what> - <when>`. A present-but-lying export is worse than a
-  missing one — `LoadStringW` is deliberately unexported for exactly this
-  reason.
+  missing one.
 - Prefer extending an existing subsystem over adding one.
 - Re-run `tools/test/pe-compat-survey.py` after Tier 1 items: it measures
   which real binaries each change actually unblocked, turning "what next"
@@ -1393,7 +1379,7 @@ profiler have landed — see [Live Updates](../tooling/Live-Updates.md) and
 
 ### Integer-UBSan: latent `i-- > 0` loops (added 2026-12-19)
 
-- `for (u32 i = n; i-- > 0;)` wraps `i` once when the loop finishes, which the `-fsanitize=integer` family reports. The bringup boot of `x86_64-debug-san` is clean (gated by `tools/check-ubsan-reports.py`); these sites run only in other profiles or on rare paths and are not yet rewritten as `for (u32 r = n; r > 0; --r) { const u32 i = r - 1; ... }`: `kernel/crypto/bigint.cpp` (lines 168, 185, 292, 402, 418, 482), `kernel/crypto/p256.cpp` (166, 326), `kernel/fs/fat32_write.cpp` (1184), `kernel/fs/gpt.cpp` (83), `kernel/fs/installer_rollback.h` (56, 69), `kernel/fs/system_volume.cpp` (182), `kernel/mm/slab.cpp` (245), `kernel/net/bluetooth/smp_crypto.cpp` (237, 402), `kernel/subsystems/win32/registry.cpp` (2299), and the `ipc`/`sysv_ipc`/`sock_iocp`/`thread_syscall` deadline helpers that still spell `static_cast<i64>(now - deadline) >= 0` (use `util::CounterReached` from `kernel/util/wrap_arith.h`). Exit: a multi-profile `x86_64-debug-san` sweep reports zero. Delete this item.
+- `for (u32 i = n; i-- > 0;)` wraps `i` once when the loop finishes, which the `-fsanitize=integer` family reports. The bringup boot of `x86_64-debug-san` is clean (gated by `tools/check-ubsan-reports.py`); these sites run only in other profiles or on rare paths and are not yet rewritten as `for (u32 r = n; r > 0; --r) { const u32 i = r - 1; ... }`: `kernel/crypto/bigint.cpp`, `kernel/fs/fat32_write.cpp`, `kernel/fs/installer_rollback.h`, `kernel/fs/system_volume.cpp`, `kernel/mm/slab.cpp`, `kernel/net/bluetooth/smp_crypto.cpp`, `kernel/subsystems/win32/registry.cpp` (find them with `git grep -nE '[a-z]+-- > 0u?;' -- kernel`), and the `ipc`/`sysv_ipc`/`sock_iocp`/`thread_syscall` deadline helpers that still spell `static_cast<i64>(now - deadline) >= 0` (use `util::CounterReached` from `kernel/util/wrap_arith.h`). Exit: a multi-profile `x86_64-debug-san` sweep reports zero. Delete this item.
 
 ### AArch64 early-memory follow-ups
 
@@ -1405,17 +1391,14 @@ profiler have landed — see [Live Updates](../tooling/Live-Updates.md) and
 
 - Authenticated time: SNTP is unauthenticated, so a forged step within `kNtpMaxStepSecs` (48 h) of a plausible RTC still lands (`// GAP:` in `kernel/apps/settings_datetime.cpp`). Fix: NTS (RFC 8915) over the in-tree TLS stack, or agreement across at least three SNTP servers. The release floor (`kernel/time/realtime_floor.h`) is a hand-bumped constant; bump it at every release, never backwards.
 - bcrypt AES-GCM / CCM (`BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO`) and `BCRYPT_BLOCK_PADDING` (PKCS#7): currently refused with `STATUS_NOT_SUPPORTED` (`// GAP:` in `userland/libs/bcrypt/bcrypt.c`).
-- Password KDF memory: resolved by L20-crypto-auth-hardening (OD #7) — `kArgon2idMaxMemKib = 65536`, page-backed 4 KiB frame matrix in `argon2id.cpp`, default 64 MiB / t=3 with a 16 MiB / t=2 floor under boot-self-test hypervisors or `< 128 MiB` free RAM (never lower).
 - KDF cheap profile gate: `kBootSelfTests && IsEmulator()`. The published `duetos-debug.iso`, `duetos-debug-fast.iso` and `duetos-release-audit.iso` all build with `DUETOS_BOOT_SELFTESTS=ON`, so installing one under KVM, VMware or Hyper-V persists the 16 MiB / t=2 Argon2id floor and 1000-iteration PBKDF2 records (GAP). They are re-hashed on the first login under a production image (`PasswordHashBelowDefaults`). Fix: narrow the gate to TCG only or to the auth self-test window.
 - NTP residuals (LSEC-sec-crypto): the era pivot plus `NtpStepAllowed` runs when the time is applied, not in `NtpOnUdp`, so an on-path responder can win the race with a far-future reply and the genuine answer to that query is lost (one-shot, fail-closed denial of service). When the RTC is below the release floor `NtpStepAllowed` accepts anything up to floor+2^32 s (about year 2162); later SNTP steps are then outside 48 h, so the clock stays wrong and certificates read as expired until an admin sets it by hand. Neither is a trust bypass.
-- DRSH authentication: resolved by L20-crypto-auth-hardening (OD #8) — DRSH v3 (`0x0003`) uses RFC 9383 `SPAKE2+-P256-SHA256-HKDF-SHA256-HMAC-SHA256` with `kDrshPbkdfIters = 100000`, per-peer lockout, and legacy v2 disabled by default.
 
 ### Win32 userland follow-ups (LG-win32-userland-libs, added 2026-12-19)
 
 - **CreateProcess hProcess is a raw PID (triage-E B10).** `CreateProcessA/W` (`userland/libs/kernel32/kernel32_fs.c`) store the child PID in `PROCESS_INFORMATION.hProcess`, so `WaitForSingleObject`, `GetExitCodeProcess`, `TerminateProcess` and `CloseHandle` act on a number, not a handle. Fix: `kernel/subsystems/win32/spawn_syscall.cpp` already returns a process handle alone (`kProcessSpawnFlagOutProcess`, `spawn_syscall.h`) or a thread handle alone, but CreateProcess needs both together and it rejects `OutThread | OutProcess` (`spawn_syscall.cpp` around line 616), and the kernel32 wait/exit-code paths need a process-handle branch. Exit: a host or QEMU test that waits on `hProcess` and reads the child exit code. **Owner:** kernel Win32 subsystem (`spawn_syscall.cpp`) plus kernel32 (`kernel32_fs.c`, L23's file); no 2026-12-19 lane owns it.
-- **32-bit C++ runtime leftovers (c-pe32-cxx).** Catching works (`duet_cxx_frame32.h`); still missing around it: `vcruntime140_32` exports no `__RTDynamicCast` / `__RTtypeid`, so a program using `dynamic_cast` or `typeid` binds them to a no-op stub; `terminate` handlers are never called (`__std_terminate` exits with code 3); an uncaught C++ exception ends the process without asking `SetUnhandledExceptionFilter`; `kernel32_32` lacks what the static CRT of a /MT program calls at start-up (`FlsAlloc`, `FlsFree`, `FlsGetValue`, `FlsSetValue`, `InitializeSListHead`, `EncodePointer`, `DecodePointer`, `FindFirstFileExW`, `FindNextFileW`, `GetConsoleOutputCP`). With those ten supplied by a shim, an MSVC /MT build of `pe32_cxxeh` passes on DuetOS. Exit: that build passes without the shim, and a `dynamic_cast` case is added to the fixture.
-- **Remaining `& 0xFF` name narrowing.** These still mask UTF-16 code units, so distinct names can alias: `kernel32_fs.c` `NormalizePathW` (FindFirstFileW and friends), `GetFileAttributesW` and `GetTempFileNameW` (L23's file); `kernel32_32_sync.c` (named PE32 sync objects); `kernel32_32.c` (two path/module-name copies). Route them through `Win32WidePathToNarrow` / `Duet32WideToAscii` and fail on a code unit above 0xFF.
-- **WinHTTP upload body.** `WinHttpWriteData` reports bytes as written without sending them, and `WinHttpSendRequest` sends `lpOptional` without a Content-Length unless the caller supplies one (`dwTotalLength` is ignored). A `lpOptional` body above 1500 bytes used to be cut short silently by the kernel stream-send clamp (`kDgramStageInline`); the body and wire block are now looped out whole, but the Content-Length gap stays.
+- **32-bit C++ runtime leftovers (c-pe32-cxx).** Catching works (`duet_cxx_frame32.h`); still missing around it: `vcruntime140_32` exports no `__RTDynamicCast` / `__RTtypeid`, so a program using `dynamic_cast` or `typeid` binds them to the unresolved-import stub, which ends the process with `0xDEAD0042`; `terminate` handlers are never called (`__std_terminate` exits with code 3); an uncaught C++ exception ends the process without asking `SetUnhandledExceptionFilter`; `kernel32_32` lacks what the static CRT of a /MT program calls at start-up (`FlsAlloc`, `FlsFree`, `FlsGetValue`, `FlsSetValue`, `InitializeSListHead`, `EncodePointer`, `DecodePointer`, `FindFirstFileExW`, `FindNextFileW`, `GetConsoleOutputCP`). With those ten supplied by a shim, an MSVC /MT build of `pe32_cxxeh` passes on DuetOS. Exit: that build passes without the shim, and a `dynamic_cast` case is added to the fixture.
+- **Remaining `& 0xFF` name narrowing.** These still mask UTF-16 code units, so distinct names can alias. Known name and path sites: `kernel32_32_sync.c` (named PE32 sync objects), `kernel32_32.c` (`GetModuleHandleW`), `advapi32.c` (`reg_w_to_a`, registry subkey and value names), `user32.c` (the `LoadImageW` `LR_LOADFROMFILE` path and `RegisterClassW`), `msvcrt.c` / `ucrtbase.c` (`_wopen` and siblings), `ws2_32.c` (`ws2_w2a`), `wininet.c` (`wininet_w2a`), `shlwapi.c` (`PathFileExistsW`) and `vcruntime140.c` (`__vcrt_GetModuleHandleW`). The list is not exhaustive; `git grep -nE '\(char\) ?\(.*& ?0x[Ff][Ff]u?\)' -- userland/libs` shows the candidates. Route them through `Win32WidePathToNarrow` / `Duet32WideToAscii` and fail on a code unit above 0xFF.
 
 ### ResourceDomain frame + tick charging
 
@@ -1432,14 +1415,14 @@ profiler have landed — see [Live Updates](../tooling/Live-Updates.md) and
 - `ProcessCreate` mints the one-shot foreground grant for every spawn by a kernel task and every child of a `kCapInput` holder, so a process (re)spawned while the user is idle can take the foreground once. Carry a launch-context token on user-action spawns (Files, desktop, shell, launcher) and mint from it; the same token gives the child of a foreground untrusted parent its grant. `// GAP:` in `ProcessCreate` (`kernel/proc/process.cpp`).
 - Crypto KDF result checks (LG-crypto-kat-ct): `Pbkdf2HmacSha1/256` and `HkdfSha256Extract` return `bool` but are not `[[nodiscard]]`, and these callers ignore it: security/password_hash.cpp (create/verify/migrate paths), net/drsh/drsh_auth.cpp, net/tls13.cpp, net/wireless/wpa3_sae.cpp, and `WpaPmkDerive` (void cast). Today the verify paths pre-check iterations and nulls so nothing is exploitable; add `[[nodiscard]]` and make each caller fail closed (a dropped pre-check would otherwise compare an uninitialised buffer). Once callers check results, latch a failed HKDF boot KAT like `RsaPrimitiveTrusted` in rsa.cpp (HkdfSha256Extract/Expand return false) with a forced-failure host test (`GAP` in hkdf.cpp).
 - tls13.cpp HKDF-Expand fallback (L12): `kernel/net/tls13.cpp` (about lines 193-223) keeps a hand-rolled HKDF-Expand for info > 256 and a stale comment about `HkdfSha256Expand`'s 256-byte cap. `HkdfSha256Expand` now has no info limit, so delete the fallback and call it directly.
-- Table-based AES on secret keys: `kernel/net/wireless/eapol.cpp` (about lines 50-88, KCK S-box lookups, L12) and `userland/libs/bcrypt/bcrypt.c` (about lines 219-282, LSEC-sec-crypto) still index an S-box by secret data (cache-timing). Move eapol.cpp onto `crypto/aes.cpp` + `aes_cmac.cpp` (host targets and fuzz Makefile need the sources added); bcrypt.c is userland C and needs its own constant-time AES. Also tracked in `docs/handoff/deep-pass-2026-12-10-ledger.md`.
+- Table-based AES on secret keys: `kernel/net/wireless/eapol.cpp` (about lines 50-88, KCK S-box lookups, L12) and `userland/libs/common/duet_aes.h` (used by bcrypt.dll and the CryptoAPI core, LSEC-sec-crypto) still index an S-box by secret data (cache-timing). Move eapol.cpp onto `crypto/aes.cpp` + `aes_cmac.cpp` (host targets and fuzz Makefile need the sources added); duet_aes.h is userland C and needs its own constant-time AES. Also tracked in `docs/handoff/deep-pass-2026-12-10-ledger.md`.
 - IOMMU REQUIRE bypass (LG-iommu-hardening): under DUETOS_IOMMU_REQUIRE, `iommu=off` or the `hw-safe=1` default still takes the skip branch in boot_bringup.cpp before the firmware-table verdict, and an absent or checksum-hidden DMAR leaves the vendor None (unprotected boot). Fix: make the skip branch fail closed under REQUIRE and checksum-validate the DMAR in AcpiFindTablePhys consumers. Also: AMD strict + FAULT_PROBE iommu-smoke fails at base and HEAD (untracked until now).
 - Job-terminate recheck (S22 residual): `SysJobTerminate` and `sched::SchedTerminateJob` kill foreign members without re-checking `kCapDebug`, so membership acquired while a (time-limited) `kCapDebug` lease was live outlives revocation, and job inheritance extends it to the target's future children. Record foreign members at assign time and recheck at terminate. Also update the `SYS_JOB_ASSIGN` row in `abi/native_syscalls.json` (it still declares no capabilities and no handle argument) and regenerate.
 - int 0x2E NT gate (S29 residual): `nt_dispatch.cpp` is not installed in the IDT and passes the raw NT-ABI frame to `SYS_NT_INVOKE`, which expects the NT number in rdi and arguments in rsi/rdx/r10/r8, so the gate would dispatch with shifted arguments. The `thunks_table.inc` Nt/ZwSetInformationThread rows still map to `kOffReturnStatusNotImpl` (the ntdll facade is the live path).
 
 ### FAT32 trust boundary follow-ups (LG-fat32-trust-boundary)
 
-- S14 boot-time seed: `Fat32OwnedRegistrySetEnforced`, `SetGenerationSource` and `Add` (`kernel/fs/fat32_reserved.cpp`) have no caller outside that file, so a disk that copies a DuetOS volume id and label still mounts as owned and writable. Seed the registry from the volumes DuetOS formatted or installed, turn enforcement on at boot, and add the forged-image-mounts-read-only test. Triage-B S14 stays OPEN until then.
+- S14: the owned registry is seeded and enforced at the first FAT32 probe. Remaining: the seed adopts any non-RAM, non-USB disk present at that probe whose volume id and label look like DuetOS, not only volumes DuetOS formatted or installed; it needs an unforgeable binding (for example a sealed install record).
 - S10 for the other readers: `Fat32ReadAt` and `Fat32ReadFileStream` (`kernel/fs/fat32_read.cpp`) still read a stale snapshot's first cluster and size with no slot identity recheck; both feed process loading (`kernel/proc/spawn.cpp`). Apply the same Fat32TrackResolve/Fat32RecordLoad recheck `Fat32ReadFile` does.
 
 ### Vulkan dynamic state and descriptor copies follow-ups (LG-vulkan-d2d)

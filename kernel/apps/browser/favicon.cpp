@@ -474,11 +474,12 @@ bool FaviconExtractLinkHref(const char* html, u32 htmlLen, char* outHref, u32 ou
 
     if (bestPriority == 0u || bestLen == 0u)
         return false;
-    u32 copyLen = (bestLen < outCap - 1u) ? bestLen : (outCap - 1u);
-    for (u32 k = 0u; k < copyLen; ++k)
+    if (bestLen >= outCap)
+        return false; // a cut href names another file
+    for (u32 k = 0u; k < bestLen; ++k)
         outHref[k] = html[bestStart + k];
-    outHref[copyLen] = '\0';
-    return copyLen > 0u;
+    outHref[bestLen] = '\0';
+    return true;
 }
 
 bool FaviconDefaultUrl(const char* pageUrl, char* outUrl, u32 outCap)

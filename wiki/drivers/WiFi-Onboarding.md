@@ -4,7 +4,15 @@
 >
 > **Execution context:** release build host, installer media, first boot
 >
-> **Maturity:** release workflow contract; real-hardware Wi-Fi verification still follows the wireless roadmap
+> **Maturity:** planned workflow; only the kit build tool exists
+
+**No Wi-Fi adapter works in DuetOS today.** Intel, Realtek, Broadcom and
+MediaTek cards are listed by `wifi info` but not driven. The AR9271/AR7010
+USB driver uploads firmware but cannot connect yet. Use wired Ethernet.
+
+**Planned, not implemented.** Today firmware can only be built into the
+image with `-DDUETOS_FIRMWARE_STAGING_DIR`; the installer and second-USB
+flow and the two release ISOs described below do not exist.
 
 ## Goal
 
@@ -63,6 +71,15 @@ Every `.duetfw` file is a `DUETFWPK` package. The payload bytes are not changed;
 the package adds metadata and SHA-256 verification. At runtime, `FwLoad()`
 unwraps the package and gives the driver the original vendor/open firmware
 payload.
+
+The kit tool does not sign. Release images refuse unsigned packages. Sign them with
+`tools/build/fw-sign.py` and build with `DUETOS_FW_TRUST_ROOT_HEADER`, or
+stage the raw vendor blob instead. Do not leave an unsigned `.duetfw` in
+place: a refused package stops the lookup.
+
+The kit flattens Realtek names, but the driver looks under
+`realtek-rtl88xx/rtlwifi/` and `realtek-rtl88xx/rtw89/`; keep those
+subfolders when staging by hand.
 
 ## Building the kit
 

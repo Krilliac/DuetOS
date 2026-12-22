@@ -129,9 +129,9 @@ and [Capabilities](../security/Capabilities.md).
 
 - DCOM, cross-process apartments and OBJREF marshalling
 - Real file pickers (`IFileOpenDialog::Show` returns `S_FALSE`)
-- Geometry, hull, domain and compute shaders, D3D9 shaders, and
-  GPU-executed rendering (D3D11/D3D12 vertex and pixel shaders run in a
-  software VM)
+- Direct3D geometry, hull, domain and compute shaders; D3D9 shaders,
+  depth test and textures; GPU-executed rendering (D3D11/D3D12 vertex and pixel
+  shaders run in a software VM)
 - Common controls (ListView, TreeView, Toolbar, Rebar), selecting an
   outline font face, multi-threaded message queues
 - Menus and scroll-bar calls in 32-bit programs

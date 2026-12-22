@@ -1912,11 +1912,16 @@ foreach(_s IN LISTS _tlsrev_shards)
 endforeach()
 set_tests_properties(tls_revocation ${_tlsrev_tests} PROPERTIES TIMEOUT 300 COST 100)
 
-# The kernel's fetcher for revocation data: how it looks a host name up.
+# The kernel's fetcher for revocation data: how it looks a host name up, and that Stop ends it.
 add_host_test(tls_revocation_fetch)
 target_compile_definitions(test_tls_revocation_fetch PRIVATE DUETOS_HOST_TEST=1)
 target_include_directories(test_tls_revocation_fetch BEFORE PRIVATE "${CMAKE_SOURCE_DIR}/../fuzz/host_shim")
-target_sources(test_tls_revocation_fetch PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/net/tls_revocation_net.cpp")
+target_sources(
+    test_tls_revocation_fetch
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/http.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/tls_revocation_net.cpp"
+)
 
 # Guard: the shard list above must equal k_shards in test_tls_revocation.cpp
 # (binary's `list` argument), so a shard added on one side only fails here
@@ -7253,7 +7258,7 @@ if(NOT MSVC)
 add_host_test(net_loopback_pipe_try)
 # A lost socket deadline must fail the test, not hang the suite.
 set_tests_properties(net_loopback_pipe_try PROPERTIES TIMEOUT 60)
-target_compile_definitions(test_net_loopback_pipe_try PRIVATE DUETOS_HOST_TEST=1 DUETOS_NET_STUBS_EXTERNAL_PIPES=1)
+target_compile_definitions(test_net_loopback_pipe_try PRIVATE DUETOS_HOST_TEST=1 DUETOS_NET_STUBS_EXTERNAL_PIPES=1 DUETOS_NET_STUBS_EXTERNAL_SCHED=1 DUETOS_HOST_TICKS_EXTERNAL=1)
 target_compile_options(test_net_loopback_pipe_try PRIVATE -Wno-conversion -Wno-sign-conversion -Wno-unused-variable -Wno-unused-parameter)
 target_include_directories(test_net_loopback_pipe_try BEFORE PRIVATE "${CMAKE_SOURCE_DIR}/../fuzz/host_shim")
 target_include_directories(test_net_loopback_pipe_try PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/net/parsers_rust/include")
@@ -10514,6 +10519,11 @@ fuvm_extract_span(
     "FetchAndStoreActiveTabFavicon(epoch, effective_url);"
     browser_fetch_publish_span
 )
+fuvm_extract_span(
+    browser_fetch_publish apps/browser.cpp "constexpr u32 kHtmlFetchCap" ";" browser_fetch_publish_cap
+)
+fuvm_extract_span(browser_fetch_publish apps/browser.cpp "struct ParsedUrl" "};" browser_fetch_publish_parsed_url)
+host_kernel_function(browser_fetch_publish apps/browser.cpp "ParsedUrl ParseUrl" browser_fetch_publish_parse_url)
 host_kernel_function(browser_fetch_publish apps/browser.cpp "void FetchWorker" browser_fetch_worker)
 
 # AssistantWorker commits its reply only under CompositorLock after the logout
@@ -12223,3 +12233,82 @@ add_host_test(cyclic_selftest_wait)
 add_host_test(selfthink_persist_flush)
 target_compile_definitions(test_selfthink_persist_flush PRIVATE DUETOS_HOST_TEST=1)
 target_sources(test_selfthink_persist_flush PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/diag/selfthink_persist.cpp")
+
+# fx-net: browser fetch path against a hostile server (critical headers, 304 /
+# 200 cache eviction, body checksums, render-or-save decision, fetch deadline).
+add_host_test(http_fetch_hardening)
+target_compile_definitions(test_http_fetch_hardening PRIVATE DUETOS_HOST_TEST=1)
+target_include_directories(test_http_fetch_hardening BEFORE PRIVATE "${CMAKE_SOURCE_DIR}/../fuzz/host_shim")
+target_sources(
+    test_http_fetch_hardening
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/http.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/http_pool.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/http_content.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/util/adler32.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/util/crc32.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/util/deflate.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/util/gzip.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/util/string.cpp"
+)
+target_link_libraries(test_http_fetch_hardening PRIVATE Threads::Threads)
+
+# fx-net: browser ResolveHost and revocation ResolveIpv4, compiled verbatim,
+# against a model with one DNS query slot, the worst case of the real table.
+add_host_test(dns_retry_callers)
+target_compile_definitions(test_dns_retry_callers PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(dns_retry_callers apps/browser.cpp "bool ResolveHost" fx_net_resolve_host)
+host_kernel_function(dns_retry_callers net/tls_revocation_net.cpp "bool ResolveIpv4" fx_net_resolve_ipv4)
+# fx-net: browser link resolution, compiled verbatim: a URL is whole or refused.
+add_host_test(browser_resolve_url)
+host_kernel_function(browser_resolve_url apps/browser.cpp "void StrCopyCap" fx_net_str_copy_cap)
+host_kernel_function(browser_resolve_url apps/browser.cpp "bool StrAppend" fx_net_str_append)
+host_kernel_function(browser_resolve_url apps/browser.cpp "ParsedUrl ParseUrl" fx_net_parse_url)
+host_kernel_function(browser_resolve_url apps/browser.cpp "void NormalizeUrlPath" fx_net_normalize_url_path)
+host_kernel_function(browser_resolve_url apps/browser.cpp "void AppendOrigin" fx_net_append_origin)
+host_kernel_function(browser_resolve_url apps/browser.cpp "UrlRefStatus ResolveUrl" fx_net_resolve_url)
+host_kernel_function(browser_resolve_url apps/browser.cpp "void FollowHref" fx_net_follow_href)
+host_kernel_function(browser_resolve_url apps/browser.cpp "bool LandedUrlUsable" fx_net_landed_url_usable)
+# fx-net: the assistant's HTTPS request against a slow, silent or cut-off peer.
+add_host_test(browser_assistant_fetch)
+target_compile_definitions(test_browser_assistant_fetch PRIVATE DUETOS_HOST_TEST=1)
+target_sources(test_browser_assistant_fetch PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/apps/browser/assistant_remote.cpp")
+fuvm_extract_span(browser_assistant_fetch apps/browser.cpp "bool IsDisallowedRemoteLlmIp(" "    return parsed;\n}" fx_net_remote_llm_transport)
+host_kernel_function(browser_assistant_fetch net/tls_socket.cpp "i64 SocketTransportRead" fx_net_tls_socket_read)
+add_test(NAME browser_fetch_limits_contract COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/../../tools/test/test-browser-fetch-limits-contract.py")
+
+# c-pcie-aer: PCIe AER status decode, read/clear against a fake register
+# block, burst rate limiting and the HEST firmware-first check (header-only).
+add_host_test(pci_aer)
+# The poller TU itself, over a fake PCI table, config space and log ring.
+add_host_test(pci_aer_poll)
+target_sources(test_pci_aer_poll PRIVATE ../../kernel/drivers/pci/pci_aer.cpp)
+# klog's own ring and `dmesg` renderer, so the test reads what the shell prints.
+fuvm_extract_span(pci_aer_poll log/klog.cpp "struct LogEntry\n{" "\n};" aer_log_entry)
+host_kernel_function(pci_aer_poll log/klog.cpp "inline void PushEntry" aer_push_entry)
+host_kernel_function(pci_aer_poll log/klog.cpp "inline const char* LevelTag" aer_level_tag)
+host_kernel_function(pci_aer_poll log/klog.cpp "void DumpLogRingToFiltered" aer_dmesg)
+
+# c-simd: the vector row kernels of the compositor. test_blend runs the
+# kernel's own kernel_simd.S (GNU assembler syntax, SysV calls) against
+# BlendOver; kernel_simd_host.cpp stands in for the vector sections of
+# arch/x86_64/fpu.cpp.
+if(NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+    set(_c_simd_obj "${CMAKE_CURRENT_BINARY_DIR}/c_simd_kernel_simd.o")
+    add_custom_command(
+        OUTPUT "${_c_simd_obj}"
+        COMMAND "${CMAKE_C_COMPILER}" -c "${CMAKE_SOURCE_DIR}/../../kernel/arch/x86_64/kernel_simd.S" -o "${_c_simd_obj}"
+        DEPENDS "${CMAKE_SOURCE_DIR}/../../kernel/arch/x86_64/kernel_simd.S"
+        COMMENT "Assembling kernel/arch/x86_64/kernel_simd.S for the host tests"
+        VERBATIM
+    )
+    # test_dp_present_overflow includes the FramebufferBlit body, which calls
+    # SurfaceCopy (drivers/video/blend_rows.cpp).
+    foreach(_c_simd_target test_blend test_dp_present_overflow)
+        target_sources(${_c_simd_target} PRIVATE
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/blend_rows.cpp"
+            "${CMAKE_CURRENT_SOURCE_DIR}/kernel_simd_host.cpp"
+            "${_c_simd_obj}")
+        target_compile_definitions(${_c_simd_target} PRIVATE DUETOS_HOST_SIMD_ROWS=1)
+    endforeach()
+endif()

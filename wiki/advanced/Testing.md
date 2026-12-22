@@ -16,8 +16,9 @@ DuetOS testing has two halves:
 2. **On-target self-tests**. Compiled into the kernel; run during
    the boot smoke. Each subsystem ships its own self-test (`mm`
    self-test, paging self-test, scheduler self-test, vfs self-test,
-   etc.). A failure panics the kernel, which the smoke harness
-   detects.
+   etc.). A failure either panics or prints a `selftest] FAIL` line and
+   fires the `kBootSelftestFail` probe. Run `tools/test/boot-log-analyze.sh`
+   on the log; a boot that did not panic is not a pass.
 
 ## Hosted Unit Tests
 
@@ -43,7 +44,8 @@ Each subsystem owns its own self-test. The pattern is:
 - Self-test runs once during init.
 - Output is `[<subsys>] self-test ...` lines on the serial console.
 - A pass ends with `[<subsys>] self-test OK`.
-- A fail ends with a `[panic] <subsys>: <invariant>` line.
+- A fail either ends in a `[panic] <subsys>: <invariant>` line or prints a
+  `selftest] FAIL` line and keeps booting.
 
 Examples seen on every healthy boot:
 
@@ -98,7 +100,8 @@ CI do not exercise them. See [Attack Simulation](../security/Attack-Simulation.m
   that overruns the image end inside its last page hits ASan's redzone.
   `fuzz_http` also asserts that a successful framed response never carries both
   `Content-Length` and `Transfer-Encoding`, that no stored trailer is forbidden, and
-  feeds `ParseKeepAliveHeader` / `ParseCacheControl` (`http_pool.cpp` is linked).
+  feeds `ParseKeepAliveHeader` / `ParseCacheControl` (`http_pool.cpp` is linked). Flag
+  bit 4 turns on `stop_at_cap`, and buffered bodies go through `DecompressHttpBody`.
   Seeds must sit one step past each bound, not on it: `fuzz_mdns` carries `chain16`
   (exactly `kMdnsMaxCompressionJumps`, accepted) and `chain17` (one more, refused), and
   only `chain17` reaches the code past the jump cap, so only it kills a mutant that drops
@@ -134,8 +137,8 @@ sanitizers; line coverage is a follow-up item.
 
 ## Adding a Test
 
-- **Hosted unit test**: drop a `.cpp` in `tests/<subsys>/` and a
-  `CMakeLists.txt` rule that calls `add_executable` + `add_test`.
+- **Hosted unit test**: add `tests/host/test_<name>.cpp` and an
+  `add_host_test(<name>)` entry in `tests/host/CMakeLists.txt`.
 - **On-target self-test**: add a `<subsys>SelfTest()` function
   called from the subsystem's `Init()`. Keep output terse — every
   line costs serial bandwidth on every boot.

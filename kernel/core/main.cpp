@@ -77,6 +77,7 @@
 #include "arch/x86_64/serial.h"
 #include "arch/x86_64/smp.h"
 #include "arch/x86_64/timer.h"
+#include "arch/x86_64/kernel_simd_probe.h"
 #include "arch/x86_64/va_ceiling_probe.h"
 #include "cpu/ipi_call.h"
 #include "cpu/percpu.h"
@@ -1068,6 +1069,8 @@ extern "C" void kernel_main(duetos::u32 multiboot_magic, duetos::uptr multiboot_
     // before a smoke profile may print its completion sentinel. No-op by
     // default; graded by tools/test/top-page-syscall-smoke.sh.
     duetos::arch::VaCeilingProbeRunIfRequested();
+    // Opt-in (`simd_probe=1`) stress run of the kernel vector sections.
+    duetos::arch::KernelSimdProbeRunIfRequested();
 
     SerialWrite("[boot] >>> SmokeProfileSleepAndExit\n");
     duetos::test::SmokeProfileSleepAndExit();

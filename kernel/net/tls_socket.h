@@ -83,6 +83,27 @@ using CertVerifyFn = bool (*)(const u8* leaf_der, u32 leaf_len, const u8* const*
 /// old pair or the new one, never a mix.
 void TlsSocketSetVerifier(CertVerifyFn fn, void* ctx);
 
+/// Install the process-wide "should this read be called off?" hook (nullptr
+/// removes it). Reads on sockets opened by TlsSocketConnect, and the
+/// revocation fetch inside a handshake, ask it every kStreamRecvPollTicks on
+/// the task that is reading; true fails the read, which retires the
+/// connection. It must be cheap, must not block, and must return false for
+/// tasks it does not know: DoH shares these sockets.
+using TlsInterruptFn = bool (*)();
+void TlsSocketSetInterruptCheck(TlsInterruptFn fn);
+
+/// Install the process-wide "how long may the peer stay silent?" hook (nullptr
+/// removes it), asked once per read on the reading task under the same rules.
+/// It answers in ticks; 0 keeps the default, kStreamRecvIdleTicks.
+using TlsIdleLimitFn = u64 (*)();
+void TlsSocketSetIdleLimit(TlsIdleLimitFn fn);
+
+/// Ask the hook for the calling task. False with no hook installed.
+bool TlsSocketInterrupted();
+
+/// The silence limit for the calling task's next read, never 0.
+u64 TlsSocketIdleTicks();
+
 // ---------------------------------------------------------------------------
 // Certificate revocation (RFC 6960 OCSP stapling + online fallback, RFC 5280
 // CRL, RFC 7633 must-staple).

@@ -20,20 +20,25 @@
 #include "fs/system_reserved.h"
 #include "mm/kheap.h"
 #include "net/cookies.h"
+#include "net/dns_retry.h"
 #include "net/http.h"
+#include "net/http_content.h"
 #include "net/http_pool.h"
 #include "net/socket.h"
 #include "net/stack.h"
+#include "net/stream_poll.h"
 #include "net/tls_revocation.h"
 #include "net/tls_socket.h"
 #include "net/x509_verify.h"
 #include "sched/sched.h"
+#include "time/tick.h"
 #include "time/timekeeper.h"
-#include "util/deflate.h"
 #include "util/string.h"
 #include "apps/browser/assistant_backend.h"
 #include "apps/browser/dock_surface.h"
 #include "apps/browser/favicon.h"
+#include "apps/browser/fetch_guard.h"
+#include "apps/browser/fetch_policy.h"
 #include "apps/browser/omnibox.h"
 #include "apps/browser/omnibox_classify.h"
 #include "apps/browser/priv_exec.h"
@@ -311,6 +316,85 @@ constinit ImageCache g_images = {};
 // being written into the next user's browser. Both are CompositorLock-protected.
 constinit u32 g_reset_epoch = 0;
 constinit u32 g_fetch_epoch = 0;
+
+// Overall deadline and cancellation of running fetches (apps/browser/fetch_guard.h).
+// g_fetch_guards is guarded by g_fetch_guard_lock, a leaf lock. The cancel
+// counter is atomic: Stop and logout bump it under CompositorLock while the
+// transport callbacks read it with no lock held.
+duetos::sync::SpinLock g_fetch_guard_lock;
+constinit FetchGuardTable g_fetch_guards = {};
+constinit u32 g_fetch_cancel_seq = 0;
+constinit u32 g_fetch_start_seq = 0; // counter when StartFetch ran; CompositorLock-protected
+constexpr u64 kNavBudgetTicks = 60U * 100U;
+constexpr u64 kSubresourceBudgetTicks = 20U * 100U;
+constexpr u64 kAssistantBudgetTicks = 180U * 100U; // a model may think for a minute or more
+
+u32 FetchCancelSeq()
+{
+    return __atomic_load_n(&g_fetch_cancel_seq, __ATOMIC_ACQUIRE);
+}
+
+// Caller holds CompositorLock. Every fetch running now ends at its next wait.
+void FetchCancelAllLocked()
+{
+    __atomic_add_fetch(&g_fetch_cancel_seq, 1u, __ATOMIC_RELEASE);
+}
+
+FetchStop FetchStopReason()
+{
+    const u64 task = sched::CurrentTaskId();
+    const u64 now = duetos::time::TickCount();
+    const u32 seq = FetchCancelSeq();
+    duetos::sync::SpinLockGuard guard(g_fetch_guard_lock);
+    return g_fetch_guards.Check(task, now, seq);
+}
+
+// Must the calling task's fetch end now? Also the TLS layer's interrupt hook,
+// so it answers false for tasks that are not fetching for the browser.
+bool BrowserFetchInterrupted()
+{
+    return FetchStopReason() != FetchStop::None;
+}
+
+// The TLS layer's silence-limit hook: 0 unless the task's fetch set its own.
+u64 BrowserFetchIdleTicks()
+{
+    const u64 task = sched::CurrentTaskId();
+    duetos::sync::SpinLockGuard guard(g_fetch_guard_lock);
+    return g_fetch_guards.IdleTicks(task);
+}
+
+// Arms the calling task's guard for its lifetime. Stack-only, single task.
+class FetchGuardScope
+{
+  public:
+    FetchGuardScope(u64 budget_ticks, u32 cancel_seq)
+    {
+        const u64 task = sched::CurrentTaskId();
+        const u64 now = duetos::time::TickCount();
+        duetos::sync::SpinLockGuard guard(g_fetch_guard_lock);
+        m_armed = g_fetch_guards.Enter(task, now, budget_ticks, cancel_seq);
+    }
+    ~FetchGuardScope()
+    {
+        duetos::sync::SpinLockGuard guard(g_fetch_guard_lock);
+        g_fetch_guards.Leave(m_armed);
+    }
+    FetchGuardScope(const FetchGuardScope&) = delete;
+    FetchGuardScope& operator=(const FetchGuardScope&) = delete;
+    bool Armed() const { return m_armed.slot != FetchGuardTable::kNoSlot; }
+    // The server may be silent this long from now on (TLS reads only).
+    void AllowSilence(u64 idle_ticks)
+    {
+        const u64 task = sched::CurrentTaskId();
+        duetos::sync::SpinLockGuard guard(g_fetch_guard_lock);
+        g_fetch_guards.AllowSilence(task, idle_ticks);
+    }
+
+  private:
+    FetchGuardTable::Armed m_armed{};
+};
+
 // Caller holds CompositorLock.
 bool FetchEpochCurrentLocked(u32 epoch)
 {
@@ -909,7 +993,6 @@ void DoFetch(const char* url);
 void RescanBookmarks();
 void SaveBookmarks();
 bool TryParseDottedQuad(const char* host, net::Ipv4Address* out);
-void ResolveUrl(const char* base, const char* ref, char* out, u32 cap);
 void BuildLinkRects(const char* page_url);
 void StartFetch(const char* url);
 void StartFetchFromPage(const char* url, const char* initiator_url);
@@ -948,19 +1031,30 @@ void StrCopyCap(char* dst, u32 cap, const char* src)
     dst[i] = '\0';
 }
 
-void StrAppend(char* dst, u32 cap, const char* src)
+// Returns false when `src` had to be cut to fit.
+bool StrAppend(char* dst, u32 cap, const char* src)
 {
     u32 len = StrLen(dst);
-    for (u32 i = 0; src[i] != '\0' && len + 1 < cap; ++i)
+    u32 i = 0;
+    for (; src[i] != '\0' && len + 1 < cap; ++i)
     {
         dst[len++] = src[i];
     }
     dst[len] = '\0';
+    return src[i] == '\0';
 }
 
 void StatusSet(const char* msg)
 {
     StrCopyCap(g_state.status, kStatusCap, msg);
+}
+
+// Why a navigation did not start. The status text is painted only while no page
+// is shown, so say it in a toast too. Caller holds CompositorLock.
+void StatusAlert(const char* msg)
+{
+    StatusSet(msg);
+    duetos::drivers::video::NotifyShowKind(msg, duetos::drivers::video::NotifyKind::Warning);
 }
 
 // ---------------------------------------------------------------
@@ -983,7 +1077,7 @@ struct ParsedUrl
     bool scheme_https;
     char host[128];
     u16 port;
-    char path[160];
+    char path[kUrlCap];
 };
 
 ParsedUrl ParseUrl(const char* url)
@@ -1021,6 +1115,10 @@ ParsedUrl ParseUrl(const char* url)
         out.host[hi++] = *p++;
     }
     out.host[hi] = '\0';
+    // Refuse a host that does not fit, never cut it: http.cpp connects to the
+    // whole name, and a cut one would count as another site (SameSite).
+    if (*p != '\0' && *p != '/' && *p != '?' && *p != '#')
+        return out;
     // Trim and parse :port. Default depends on scheme: 443 for
     // https, 80 otherwise. An explicit ":port" below overrides.
     out.port = out.scheme_https ? 443 : 80;
@@ -1077,6 +1175,8 @@ ParsedUrl ParseUrl(const char* url)
             out.path[pi++] = *p++;
         }
         out.path[pi] = '\0';
+        if (*p != '\0' && *p != '#')
+            return out; // does not fit: a cut path asks for another resource
     }
 
     out.ok = true;
@@ -2145,34 +2245,33 @@ bool ResolveHost(const char* host, net::Ipv4Address* out)
     // Receipt-bearing query (D-S7): the receipt-less pair read whichever DNS
     // query was latest, so a concurrent resolver (a ring-3 kSockOpResolveA,
     // the shell, TLS revocation) could hand this fetch its answer. A
-    // superseded receipt never completes; re-issue it, at most
-    // kMaxDnsAttempts times, inside the same 5-second budget.
-    constexpr u32 kMaxDnsAttempts = 3;
-    constexpr u32 kDnsBudgetTicks = 500;
-    constexpr u32 kDnsRetryIntervalTicks = 120;
+    // superseded receipt never completes; net/dns_retry.h decides when to
+    // re-issue it, when to re-send a lost datagram and when to give up.
     net::DnsQueryReceipt receipt = net::kInvalidDnsQueryReceipt;
     if (!net::NetDnsQueryA(iface_index, config.dns, host, &receipt))
         return false;
-    u32 attempts = 1;
-    u32 ticks_since_send = 0;
-    for (u32 i = 0; i < kDnsBudgetTicks; ++i)
+    net::DnsRetryState retry{};
+    for (;;)
     {
+        if (BrowserFetchInterrupted())
+            return false;
+        // Wakes as soon as the lookup is decided, at the latest after one tick.
         const net::DnsResult r = net::NetDnsResultWait(receipt, 1);
-        ++ticks_since_send;
         if (r.resolved)
         {
             *out = r.ip;
             return true;
         }
-        if (r.superseded || (ticks_since_send >= kDnsRetryIntervalTicks && attempts < kMaxDnsAttempts))
-        {
-            if (attempts >= kMaxDnsAttempts || !net::NetDnsQueryA(iface_index, config.dns, host, &receipt))
-                return false;
-            ++attempts;
-            ticks_since_send = 0;
-        }
+        if (r.no_such_name)
+            return false; // the resolver answered: asking again cannot help
+        if (r.superseded)
+            sched::SchedSleepTicks(1); // a decided lookup returns at once, but the retry policy counts ticks
+        const net::DnsRetryStep step = net::DnsRetryTick(net::kDnsRetryBrowser, retry, r.superseded);
+        if (step == net::DnsRetryStep::GiveUp)
+            return false;
+        if (step == net::DnsRetryStep::Resend && !net::NetDnsQueryA(iface_index, config.dns, host, &receipt))
+            return false;
     }
-    return false;
 }
 
 // ---------------------------------------------------------------
@@ -2356,6 +2455,8 @@ void InstallTlsVerifierOnce()
         return;
     installed = true;
     net::tls::TlsSocketSetVerifier(BrowserCertVerify, nullptr);
+    net::tls::TlsSocketSetInterruptCheck(BrowserFetchInterrupted);
+    net::tls::TlsSocketSetIdleLimit(BrowserFetchIdleTicks);
     // Stapled + online OCSP / CRL revocation checks on every full handshake
     // whose chain BrowserCertVerify accepted (net/tls_revocation.h).
     net::tls::TlsRevocationInstallDefault();
@@ -2413,7 +2514,8 @@ void ReportTlsRevocation(const char* host, const net::tls::TlsRevocationInfo& in
 
 i64 PlainTransportRead(void* ctx, u8* buf, u32 len)
 {
-    return net::SocketRecvStream(static_cast<u32>(reinterpret_cast<u64>(ctx)), buf, len);
+    const u32 idx = static_cast<u32>(reinterpret_cast<u64>(ctx));
+    return net::StreamRecvPolled([&] { return net::SocketRecvStream(idx, buf, len); }, BrowserFetchInterrupted);
 }
 
 i64 PlainTransportWrite(void* ctx, const u8* buf, u32 len)
@@ -2513,6 +2615,8 @@ FetchStatus OpenTransport(bool scheme_https, const char* host, u16 port, net::ht
     *out_tls = nullptr;
     if (out_has_spki != nullptr)
         *out_has_spki = false;
+    if (BrowserFetchInterrupted())
+        return FetchStatus::ConnectFailed; // no new connection for a fetch that is over
 
     net::Ipv4Address ip{};
     if (pinned_ip != nullptr)
@@ -2537,7 +2641,11 @@ FetchStatus OpenTransport(bool scheme_https, const char* host, u16 port, net::ht
         TlsState* st = static_cast<TlsState*>(mm::KMalloc(sizeof(TlsState)));
         if (st == nullptr)
             return FetchStatus::Oom;
-        *st = TlsState{};
+        // In place: `*st = TlsState{}` builds an 18 KiB temporary on the worker
+        // stack. The assert fails when a field gains a default initializer,
+        // which zeroing would skip.
+        static_assert(__is_trivially_copyable(TlsState) && __is_trivially_constructible(TlsState));
+        memset(static_cast<void*>(st), 0, sizeof(*st));
         ResetVerifiedSpki();
         const i32 sock = net::tls::TlsSocketConnect(&st->tls, host, ip_be, port);
         // st->tls.revocation is valid on both outcomes (a revoked leaf is a
@@ -2616,8 +2724,9 @@ FetchStatus OpenTransport(bool scheme_https, const char* host, u16 port, net::ht
         return FetchStatus::ConnectFailed;
     }
     // Bound blocking recv so a silent-but-established peer can't hang the
-    // fetch worker forever (the TLS path sets the same bound internally).
-    net::SocketSetRecvTimeout(static_cast<u32>(sock), 30U * 100U);
+    // fetch worker forever: PlainTransportRead gives up after 30 s of silence
+    // and polls the fetch guard in between (the TLS path does the same).
+    net::SocketSetRecvTimeout(static_cast<u32>(sock), net::kStreamRecvPollTicks);
     out->read = PlainTransportRead;
     out->write = PlainTransportWrite;
     out->ctx = reinterpret_cast<void*>(static_cast<u64>(static_cast<u32>(sock)));
@@ -2771,113 +2880,6 @@ bool RedirectConnect(bool scheme_https, const char* host, u16 port, net::http::H
     return true;
 }
 
-// Bounded discarding sink for top-level page fetches: when a modern page
-// exceeds our buffered fetch cap, drain the rest cleanly (up to 2 MiB) so
-// the browser renders the captured prefix with a "(truncated)" notice
-// instead of failing with HttpError::BodyOverflow.
-struct DiscardSinkCtx
-{
-    static constexpr u64 kMaxDiscardBytes = 2u * 1024u * 1024u;
-    u64 discarded = 0u;
-};
-
-bool BrowserDiscardOverflowSink(const u8*, u32 len, void* ctx)
-{
-    auto* ds = static_cast<DiscardSinkCtx*>(ctx);
-    if (ds == nullptr)
-        return false;
-    ds->discarded += static_cast<u64>(len);
-    return ds->discarded <= DiscardSinkCtx::kMaxDiscardBytes;
-}
-
-// Decompress a gzip (RFC 1952) or deflate (RFC 1950/1951) HTTP response body
-// into dst[0..dst_cap) using util::DeflateInflate. Returns true on success.
-bool DecompressHttpBody(const char* content_encoding, const u8* src, u32 src_len, u8* dst, u32 dst_cap, u32* out_len)
-{
-    if (content_encoding == nullptr || src == nullptr || dst == nullptr || out_len == nullptr || src_len == 0u ||
-        dst_cap == 0u)
-        return false;
-    *out_len = 0u;
-
-    if (StrEqI(content_encoding, "gzip") || StrEqI(content_encoding, "x-gzip"))
-    {
-        // RFC 1952: 10-byte header + deflate stream + 8-byte trailer (CRC32 + ISIZE).
-        if (src_len < 18u || src[0] != 0x1Fu || src[1] != 0x8Bu || src[2] != 0x08u)
-            return false;
-        const u8 flg = src[3];
-        if ((flg & 0xE0u) != 0u)
-            return false; // reserved flags set
-        u32 off = 10u;
-        const u32 body_end = src_len - 8u;
-        if ((flg & 0x04u) != 0u) // FEXTRA
-        {
-            if (off + 2u > body_end)
-                return false;
-            const u32 xlen = static_cast<u32>(src[off]) | (static_cast<u32>(src[off + 1u]) << 8);
-            off += 2u;
-            if (xlen > body_end - off)
-                return false;
-            off += xlen;
-        }
-        if ((flg & 0x08u) != 0u) // FNAME (NUL-terminated)
-        {
-            while (off < body_end && src[off] != 0u)
-                ++off;
-            if (off >= body_end)
-                return false;
-            ++off;
-        }
-        if ((flg & 0x10u) != 0u) // FCOMMENT (NUL-terminated)
-        {
-            while (off < body_end && src[off] != 0u)
-                ++off;
-            if (off >= body_end)
-                return false;
-            ++off;
-        }
-        if ((flg & 0x02u) != 0u) // FHCRC
-        {
-            if (off + 2u > body_end)
-                return false;
-            off += 2u;
-        }
-        if (off > body_end)
-            return false;
-        const auto res = duetos::util::DeflateInflate(src + off, body_end - off, dst, dst_cap);
-        if (!res.has_value())
-            return false;
-        *out_len = res.value();
-        return true;
-    }
-
-    if (StrEqI(content_encoding, "deflate"))
-    {
-        // RFC 1950 zlib wrapper (2-byte header + optional 4-byte FDICT + 4-byte Adler32)
-        // when valid, falling back to raw RFC 1951 DEFLATE for servers that omit zlib.
-        if (src_len >= 6u && (src[0] & 0x0Fu) == 8u && ((src[0] >> 4) & 0x0Fu) <= 7u &&
-            (((static_cast<u32>(src[0]) << 8) | src[1]) % 31u) == 0u)
-        {
-            const u32 off = ((src[1] & 0x20u) != 0u) ? 6u : 2u;
-            if (off + 4u <= src_len)
-            {
-                const auto zres = duetos::util::DeflateInflate(src + off, src_len - off - 4u, dst, dst_cap);
-                if (zres.has_value())
-                {
-                    *out_len = zres.value();
-                    return true;
-                }
-            }
-        }
-        const auto raw_res = duetos::util::DeflateInflate(src, src_len, dst, dst_cap);
-        if (!raw_res.has_value())
-            return false;
-        *out_len = raw_res.value();
-        return true;
-    }
-
-    return false;
-}
-
 // Set-Cookie hook: feed every response header value into the jar,
 // keyed by the target of the hop that produced it, with that hop's
 // transport security and the redirect chain's SameSite context (D-S4,
@@ -2988,6 +2990,14 @@ bool FetchIsSameSite(const FetchSite& site, const ParsedUrl& target)
     return init.ok && net::CookieIsSameSite(init.scheme_https, init.host, target.scheme_https, target.host);
 }
 
+// May the page take its address from the landed URL? One that does not fit is
+// refused, never cut; so is one whose host is too long for a ParsedUrl, or no
+// link on the page would resolve.
+bool LandedUrlUsable(const char* landed, u32 cap)
+{
+    return StrLen(landed) < cap && ParseUrl(landed).ok;
+}
+
 // ---------------------------------------------------------------
 // FetchUrl — UI-decoupled fetch over an HttpTransport.
 //
@@ -3032,6 +3042,12 @@ FetchStatus FetchUrl(const char* url, const FetchSite& site, u8* raw_buf, u32 ra
     if (!p.ok)
         return FetchStatus::BadUrl;
 
+    // One deadline for the whole fetch: DNS, every redirect hop, handshakes and
+    // body. Inside a navigation (DoFetch) its deadline and cancel point hold too.
+    const FetchGuardScope fetch_guard(site.top_level_nav ? kNavBudgetTicks : kSubresourceBudgetTicks, FetchCancelSeq());
+    if (!fetch_guard.Armed())
+        return FetchStatus::Oom;
+
     const i64 now = NowUnix();
     const u64 now_sec = (now > 0) ? static_cast<u64>(now) : 0u;
     const u64 session_generation = core::AuthCurrentSession().generation;
@@ -3063,7 +3079,7 @@ FetchStatus FetchUrl(const char* url, const FetchSite& site, u8* raw_buf, u32 ra
         }
     } free_http{spec, result};
     *spec = net::http::HttpRequestSpec{};
-    *result = net::http::HttpResult{};
+    net::http::HttpResultReset(result);
 
     // The Cookie request header is built from the jar per hop by
     // BuildHopCookies. Secure cookies ride only over TLS; Strict/Lax
@@ -3073,7 +3089,6 @@ FetchStatus FetchUrl(const char* url, const FetchSite& site, u8* raw_buf, u32 ra
     CookieCtx cookie_ctx{p.host, p.path, now, p.scheme_https, same_site, site.top_level_nav, session_generation};
     cookie_ctx.jar_epoch = jar_epoch;
     RedirectTracker redirects{};
-    DiscardSinkCtx discard_ctx{};
 
     spec->method = net::http::HttpMethod::Get;
     spec->scheme_https = p.scheme_https;
@@ -3090,11 +3105,9 @@ FetchStatus FetchUrl(const char* url, const FetchSite& site, u8* raw_buf, u32 ra
     spec->connect_ctx = (injected_connect != nullptr) ? injected_connect_ctx : &redirects;
     spec->body_buf = raw_buf;
     spec->body_cap = raw_cap;
-    if (allow_truncate)
-    {
-        spec->body_sink = BrowserDiscardOverflowSink;
-        spec->sink_ctx = &discard_ctx;
-    }
+    // A page longer than the buffer is shown as a "(truncated)" prefix; the
+    // rest is not downloaded.
+    spec->stop_at_cap = allow_truncate;
     spec->on_set_cookie = OnSetCookie;
     // BuildHopCookies tracks the redirect chain's SameSite context, so the
     // jar may follow an SSO / OAuth bounce to another origin (http.h).
@@ -3182,6 +3195,17 @@ FetchStatus FetchUrl(const char* url, const FetchSite& site, u8* raw_buf, u32 ra
             err_out->http_error = result->error;
         }
         KLOG_WARN_S("apps/browser", "HTTP request failed", "reason", HttpErrorReason(result->error));
+        return FetchStatus::HttpError;
+    }
+
+    // The page takes its origin and SameSite identity from the landed URL.
+    if (final_url_out != nullptr && !LandedUrlUsable(result->final_url, final_url_cap))
+    {
+        if (err_out != nullptr)
+        {
+            StrCopyCap(err_out->host, sizeof(err_out->host), p.host);
+            StrCopyCap(err_out->reason, sizeof(err_out->reason), "redirected to a URL that is too long");
+        }
         return FetchStatus::HttpError;
     }
 
@@ -3328,9 +3352,11 @@ void NormalizeUrlPath(char* path, u32 cap)
         StrCopyCap(query, sizeof(query), path + pathEnd);
     }
 
-    // Parse path segments between '/' delimiters.
-    u32 segStart[32];
-    u32 segLen[32];
+    // Parse path segments between '/' delimiters. A path is shorter than
+    // kUrlCap, so the table holds every segment it can have.
+    constexpr u32 kMaxSegments = kUrlCap / 2;
+    u16 segStart[kMaxSegments];
+    u16 segLen[kMaxSegments];
     u32 segCount = 0;
     const bool trailingSlash = (pathEnd > 1 && path[pathEnd - 1] == '/');
     bool trailingDotDir = false;
@@ -3360,10 +3386,10 @@ void NormalizeUrlPath(char* path, u32 cap)
                 trailingDotDir = true;
             continue;
         }
-        if (segCount < 32)
+        if (segCount < kMaxSegments)
         {
-            segStart[segCount] = s;
-            segLen[segCount] = len;
+            segStart[segCount] = static_cast<u16>(s);
+            segLen[segCount] = static_cast<u16>(len);
             ++segCount;
         }
         trailingDotDir = false;
@@ -3411,23 +3437,39 @@ void AppendOrigin(const ParsedUrl& bp, char* out, u32 cap)
     }
 }
 
-// Resolve a (possibly relative) reference `ref` against `base` into
-// `out`. Handles: absolute http(s)://, scheme-relative (//host/...),
-// root-relative (/path), query-relative (?k=v), and same-directory
-// relative (path, ./path, ../path) with RFC-3986 dot-segment collapsing,
-// non-default port preservation, fragment stripping, and non-HTTP scheme
-// rejection (javascript:, mailto:, data:, tel:).
-void ResolveUrl(const char* base, const char* ref, char* out, u32 cap)
+enum class UrlRefStatus : u8
+{
+    Ok,
+    NotNavigable, // empty, a scheme the browser does not fetch, or relative to a base that does not parse
+    TooLong,      // the resolved URL does not fit
+    SamePage,     // "#fragment" only
+};
+
+// Resolve a (possibly relative) reference `ref` against `base` into `out`.
+// Unless the result is Ok, `out` is empty: a URL that does not fit is refused,
+// because a cut one asks the server for something else. Handles: absolute
+// http(s)://, scheme-relative (//host/...), root-relative (/path),
+// query-relative (?k=v), and same-directory relative (path, ./path, ../path)
+// with RFC-3986 dot-segment collapsing, non-default port preservation, fragment
+// stripping, and non-HTTP scheme rejection (javascript:, mailto:, data:, tel:).
+UrlRefStatus ResolveUrl(const char* base, const char* ref, char* out, u32 cap)
 {
     if (out == nullptr || cap == 0)
-        return;
+        return UrlRefStatus::NotNavigable;
     out[0] = '\0';
     if (ref == nullptr)
-        return;
+        return UrlRefStatus::NotNavigable;
     while (*ref == ' ' || *ref == '\t' || *ref == '\r' || *ref == '\n')
         ++ref;
-    if (ref[0] == '\0' || ref[0] == '#')
-        return;
+    if (ref[0] == '\0')
+        return UrlRefStatus::NotNavigable;
+    if (ref[0] == '#')
+        return UrlRefStatus::SamePage;
+    const auto tooLong = [out]
+    {
+        out[0] = '\0';
+        return UrlRefStatus::TooLong;
+    };
 
     // Copy ref with any #fragment stripped and trailing whitespace trimmed.
     char cleanRef[kUrlCap];
@@ -3437,6 +3479,10 @@ void ResolveUrl(const char* base, const char* ref, char* out, u32 cap)
         cleanRef[cl] = ref[cl];
         ++cl;
     }
+    u32 rest = cl;
+    while (ref[rest] == ' ' || ref[rest] == '\t' || ref[rest] == '\r' || ref[rest] == '\n')
+        ++rest;
+    const bool refCut = ref[rest] != '\0' && ref[rest] != '#';
     while (cl > 0 && (cleanRef[cl - 1] == ' ' || cleanRef[cl - 1] == '\t' || cleanRef[cl - 1] == '\r' ||
                       cleanRef[cl - 1] == '\n'))
     {
@@ -3444,7 +3490,7 @@ void ResolveUrl(const char* base, const char* ref, char* out, u32 cap)
     }
     cleanRef[cl] = '\0';
     if (cl == 0)
-        return;
+        return UrlRefStatus::NotNavigable;
 
     // Check for an explicit scheme prefix `scheme:`.
     u32 colon = 0;
@@ -3475,37 +3521,34 @@ void ResolveUrl(const char* base, const char* ref, char* out, u32 cap)
         if (!isHttp && !isHttps)
         {
             // Non-navigable scheme (javascript:, mailto:, data:, tel:, etc.).
-            out[0] = '\0';
-            return;
+            return UrlRefStatus::NotNavigable;
         }
+        if (refCut)
+            return tooLong();
         const auto rp = ParseUrl(cleanRef);
         if (!rp.ok)
-        {
-            StrCopyCap(out, cap, cleanRef);
-            return;
-        }
+            return StrAppend(out, cap, cleanRef) ? UrlRefStatus::Ok : tooLong();
         AppendOrigin(rp, out, cap);
         char normPath[kUrlCap];
         StrCopyCap(normPath, sizeof(normPath), rp.path);
         NormalizeUrlPath(normPath, sizeof(normPath));
-        StrAppend(out, cap, normPath);
-        return;
+        return StrAppend(out, cap, normPath) ? UrlRefStatus::Ok : tooLong();
     }
+    if (refCut)
+        return tooLong();
 
+    // Without a base there is no URL: "img/a.png" alone would name the host "img".
     const auto bp = ParseUrl(base);
     if (!bp.ok)
-    {
-        StrCopyCap(out, cap, cleanRef);
-        return;
-    }
+        return UrlRefStatus::NotNavigable;
     // Scheme-relative: //host/path.
     if (cleanRef[0] == '/' && cleanRef[1] == '/')
     {
         char tmp[kUrlCap];
         StrCopyCap(tmp, sizeof(tmp), bp.scheme_https ? "https:" : "http:");
-        StrAppend(tmp, sizeof(tmp), cleanRef);
-        ResolveUrl(base, tmp, out, cap);
-        return;
+        if (!StrAppend(tmp, sizeof(tmp), cleanRef))
+            return tooLong();
+        return ResolveUrl(base, tmp, out, cap);
     }
 
     AppendOrigin(bp, out, cap);
@@ -3526,7 +3569,8 @@ void ResolveUrl(const char* base, const char* ref, char* out, u32 cap)
                 break;
             }
         }
-        StrAppend(combinedPath, sizeof(combinedPath), cleanRef);
+        if (!StrAppend(combinedPath, sizeof(combinedPath), cleanRef))
+            return tooLong();
     }
     else
     {
@@ -3544,10 +3588,11 @@ void ResolveUrl(const char* base, const char* ref, char* out, u32 cap)
             combinedPath[0] = '/';
             combinedPath[1] = '\0';
         }
-        StrAppend(combinedPath, sizeof(combinedPath), cleanRef);
+        if (!StrAppend(combinedPath, sizeof(combinedPath), cleanRef))
+            return tooLong();
     }
     NormalizeUrlPath(combinedPath, sizeof(combinedPath));
-    StrAppend(out, cap, combinedPath);
+    return StrAppend(out, cap, combinedPath) ? UrlRefStatus::Ok : tooLong();
 }
 
 // Cached decode for an absolute image URL (nullptr = not cached). A hit may be
@@ -4450,6 +4495,51 @@ bool FetchPublishLanded(u32 epoch, u32 tab_id, const char* effective_url, const 
     return current;
 }
 
+// Fetch worker: publish why a navigation produced no page. A Stop click or the
+// overall deadline is the cause of whatever transport error it surfaced as, so
+// it is named instead. Runs while DoFetch's guard is still armed.
+bool FetchPublishFailure(u32 epoch, u32 tab_id, const char* msg, const char* detail)
+{
+    switch (FetchStopReason())
+    {
+    case FetchStop::Cancelled:
+        return FetchPublishStatus(epoch, tab_id, "Stopped", nullptr);
+    case FetchStop::TimedOut:
+        return FetchPublishStatus(epoch, tab_id, "Timed out: the server is too slow", nullptr);
+    case FetchStop::None:
+        break;
+    }
+    return FetchPublishStatus(epoch, tab_id, msg, detail);
+}
+
+// Undo the response's Content-Encoding. On success *raw / *got are the plain
+// body (the old buffer is freed when it was replaced). Returns false, with the
+// buffer untouched, when the body is still encoded: an unsupported coding, a
+// damaged or cut-off stream, or output over `cap`.
+bool DecodeFetchedBody(const char* content_enc, bool truncated, u32 cap, u8** raw, u32* got)
+{
+    if (*got == 0u || content_enc[0] == '\0' || StrEqI(content_enc, "identity"))
+        return true;
+    if (truncated)
+        return false;
+    u8* inflated = static_cast<u8*>(mm::KMalloc(cap));
+    if (inflated == nullptr)
+    {
+        KLOG_WARN("apps/browser", "no memory to decode a compressed page");
+        return false;
+    }
+    u32 inflated_len = 0u;
+    if (!net::http::DecompressHttpBody(content_enc, *raw, *got, inflated, cap, &inflated_len))
+    {
+        mm::KFree(inflated);
+        return false;
+    }
+    mm::KFree(*raw);
+    *raw = inflated;
+    *got = inflated_len;
+    return true;
+}
+
 void DoFetch(const char* url_arg)
 {
     // First browser use: latch the signed privileged-origin policy (DP-22)
@@ -4468,6 +4558,7 @@ void DoFetch(const char* url_arg)
     char url[kUrlCap];
     duetos::drivers::video::CompositorLock();
     const u32 epoch = g_fetch_epoch;
+    const u32 cancel_seq = g_fetch_start_seq;
     if (!FetchEpochCurrentLocked(epoch))
     {
         duetos::drivers::video::CompositorUnlock();
@@ -4513,6 +4604,8 @@ void DoFetch(const char* url_arg)
         tr->link_count = 0;
     }
     duetos::drivers::video::CompositorUnlock();
+
+    const FetchGuardScope nav_guard(kNavBudgetTicks, cancel_seq);
 
     const auto p = ParseUrl(url);
     if (!p.ok)
@@ -4591,31 +4684,12 @@ void DoFetch(const char* url_arg)
             break;
         }
         mm::KFree(raw);
-        (void)FetchPublishStatus(epoch, active_tab_id, fail_msg, fail_detail);
+        (void)FetchPublishFailure(epoch, active_tab_id, fail_msg, fail_detail);
         return;
     }
 
-    // Fallback decompression if a server sent gzip/deflate despite our
-    // Accept-Encoding: identity request header.
-    if (!truncated && content_enc[0] != '\0' &&
-        (StrEqI(content_enc, "gzip") || StrEqI(content_enc, "x-gzip") || StrEqI(content_enc, "deflate")))
-    {
-        u8* inflated = static_cast<u8*>(mm::KMalloc(fetch_cap));
-        if (inflated != nullptr)
-        {
-            u32 inflated_len = 0u;
-            if (DecompressHttpBody(content_enc, raw, got, inflated, fetch_cap, &inflated_len))
-            {
-                mm::KFree(raw);
-                raw = inflated;
-                got = inflated_len;
-            }
-            else
-            {
-                mm::KFree(inflated);
-            }
-        }
-    }
+    // A server may send a compressed body despite Accept-Encoding: identity.
+    const bool decoded = DecodeFetchedBody(content_enc, truncated, fetch_cap, &raw, &got);
 
     // Everything the worker writes from here to the end of the navigation is
     // written under CompositorLock after re-checking the logout epoch (and the
@@ -4670,12 +4744,29 @@ void DoFetch(const char* url_arg)
     // Download path: an attachment-marked or non-text response is
     // SAVED to disk (raw bytes) instead of rendered. GAP: no resume,
     // no progress UI, no body-byte MIME sniffing — the decision is
-    // header-driven only, and the body is capped at kHttpResponseCap.
-    if (ShouldDownload(content_type, content_disp))
+    // header-driven only, and a file over kHtmlFetchCap is refused.
+    const FetchBodyAction action = DecideFetchBody(FetchBodyFacts{
+        ShouldDownload(content_type, content_disp), code >= 200u && code < 300u, truncated, /*undecodable=*/!decoded});
+    if (action != FetchBodyAction::Render)
     {
-        if (!(code >= 200u && code < 300u))
+        if (action == FetchBodyAction::SkipDownloadStatus)
         {
             StatusSet("download skipped (non-2xx response)");
+        }
+        else if (action == FetchBodyAction::RefuseUndecodable)
+        {
+            StatusSet("Unsupported or damaged compressed page");
+        }
+        else if (action == FetchBodyAction::RefuseTruncatedDownload)
+        {
+            StatusSet(fetch_cap == kHtmlFetchCap ? "Download too large (limit 384 KiB)"
+                                                 : "Download too large (limit 64 KiB)");
+        }
+        if (action != FetchBodyAction::Download)
+        {
+            // The status text is drawn on the failure page only, so without
+            // this a refusal would look like nothing happened.
+            g_state.last_fetch_failed = true;
             SaveActiveTabRuntime(active_tab_id);
             duetos::drivers::video::CompositorUnlock();
             mm::KFree(raw);
@@ -4687,6 +4778,7 @@ void DoFetch(const char* url_arg)
         char filename[68]; // room for long filenames (stem 52 + '.' + ext 12 + NUL)
         DeriveDownloadFilename(effective_url, content_type, content_disp, dl_index, filename, sizeof(filename));
         const bool queued = QueueDownloadConfirm(raw, got, filename, epoch, effective_url);
+        g_state.last_fetch_failed = !queued; // shows why the save was refused
         if (!is_history_replay)
             HistoryPush(effective_url);
         SaveActiveTabRuntime(active_tab_id);
@@ -4739,7 +4831,9 @@ void DoFetch(const char* url_arg)
             g_state.last_fetch_failed = true;
             StatusSet("Page too complex or large to render");
             SaveActiveTabRuntime(active_tab_id);
-            KLOG_WARN_S("apps/browser", "RenderPage produced no display list", "url", effective_url);
+            // Host only: a landed URL can carry tokens in its query string.
+            const ParsedUrl landed = ParseUrl(effective_url);
+            KLOG_WARN_S("apps/browser", "RenderPage produced no display list", "host", landed.host);
         }
     }
     duetos::drivers::video::CompositorUnlock();
@@ -6747,6 +6841,11 @@ void StartFetch(const char* url)
     g_nav_initiator_pending = nullptr;
     if (g_state.fetch_in_flight)
         return;
+    if (StrLen(url) >= kUrlCap)
+    {
+        StatusAlert("URL too long"); // never fetch a cut one
+        return;
+    }
     if (g_logout_teardown_pending)
         CompleteDeferredLogoutTeardownLocked();
     // A shell `su` / `login` since the cookie jar was bound to the session:
@@ -6792,6 +6891,7 @@ void StartFetch(const char* url)
     ImageFetchCancelLocked();
     g_state.stop_requested = false;
     g_fetch_epoch = g_reset_epoch;
+    g_fetch_start_seq = FetchCancelSeq();
     g_state.fetch_in_flight = true;
     if (!sched::SchedCreate(FetchWorker, g_state.fetch_url, "browser-fetch").created)
     {
@@ -6844,7 +6944,16 @@ void FollowHref(const char* raw_href)
     char abs[kUrlCap];
     // Resolve against the rendered page's URL (g_images.page_url is the
     // base BuildLinkRects also resolved against).
-    ResolveUrl(g_images.page_url, raw_href, abs, sizeof(abs));
+    const UrlRefStatus resolved = ResolveUrl(g_images.page_url, raw_href, abs, sizeof(abs));
+    // GAP: a link into this page does not scroll to its anchor -- revisit when layout records element ids.
+    if (resolved == UrlRefStatus::SamePage)
+        return;
+    if (resolved != UrlRefStatus::Ok)
+    {
+        StatusAlert(resolved == UrlRefStatus::TooLong ? "Link not opened: URL too long"
+                                                      : "Link not opened: not a web address");
+        return;
+    }
     StrCopyCap(g_state.url, kUrlCap, abs);
     g_state.url_len = StrLen(g_state.url);
     g_state.mode = Mode::View;
@@ -7142,12 +7251,13 @@ void ClickForward()
 
 void ClickReload()
 {
-    // While a navigation is in flight the button is the stop X: a click asks
-    // the fetch worker to discard the response instead of committing it (it
-    // checks under CompositorLock, which this click handler holds).
+    // While a navigation is in flight the button is the stop X: a click ends
+    // the worker's network wait and asks it to discard the response instead of
+    // committing it (it checks under CompositorLock, which this handler holds).
     if (g_state.fetch_in_flight)
     {
         g_state.stop_requested = true;
+        FetchCancelAllLocked();
         return;
     }
     Reload();
@@ -7247,7 +7357,7 @@ void HandleUrlEditChar(char c)
             char normalized[kUrlCap];
             if (!OmniboxNormalizeUrl(g_state.url, normalized, kUrlCap))
             {
-                StatusSet("URL too long");
+                StatusAlert("URL too long");
                 return;
             }
             StartFetch(normalized);
@@ -7255,7 +7365,11 @@ void HandleUrlEditChar(char c)
         else
         {
             char search[kUrlCap];
-            OmniboxBuildSearchUrl(g_state.url, search, kUrlCap);
+            if (!OmniboxBuildSearchUrl(g_state.url, search, kUrlCap))
+            {
+                StatusAlert("Search text too long");
+                return;
+            }
             StartFetch(search);
         }
         return;
@@ -7571,6 +7685,10 @@ bool BrowserRemoteLlmTransport(const RemoteLlmRequest& req, char* respBuf, u32 r
     {
         return false; // RemoteLlm strictly requires HTTPS on port 443
     }
+    // Deadline for the whole request; Stop and logout end it too.
+    FetchGuardScope fetch_guard(kAssistantBudgetTicks, FetchCancelSeq());
+    if (!fetch_guard.Armed())
+        return false;
 
     // Resolve once and verify the destination IP is publicly routable before
     // transmitting the sealed API key; pin the resolved IP into OpenTransport
@@ -7610,18 +7728,30 @@ bool BrowserRemoteLlmTransport(const RemoteLlmRequest& req, char* respBuf, u32 r
         sent += static_cast<u32>(w);
     }
 
+    // The server says nothing while the model thinks. Only from here on: a
+    // handshake keeps the usual 30 s limit.
+    fetch_guard.AllowSilence(kAssistantBudgetTicks);
+
     u32 rawGot = 0u;
     char* rawBuf = static_cast<char*>(mm::KMalloc(respCap + 1024u));
     if (ok && rawBuf != nullptr)
     {
-        while (rawGot < respCap + 1024u)
+        // Half a reply is not a reply. A whole one is taken at once: a server
+        // may keep the connection open, or drop it without close_notify.
+        bool whole = false;
+        while (!whole && rawGot < respCap + 1024u)
         {
             const i64 r =
                 transport.read(transport.ctx, reinterpret_cast<u8*>(rawBuf + rawGot), (respCap + 1024u) - rawGot);
             if (r <= 0)
+            {
+                whole = r == 0 && AssistantHttpReplyEnd(rawBuf, rawGot) == AssistantReplyEnd::AtClose;
                 break;
+            }
             rawGot += static_cast<u32>(r);
+            whole = AssistantHttpReplyEnd(rawBuf, rawGot) == AssistantReplyEnd::Complete;
         }
+        ok = whole && !BrowserFetchInterrupted();
     }
     else
     {
@@ -7705,10 +7835,23 @@ bool PrivFetchUnparkLocked(const PrivFetchPark& p)
 bool PrivFetchTransport(const duetos::web::priv::FetchReq& req, bool https, const char* host, u16 port,
                         const char* path, duetos::web::priv::FetchRes* out)
 {
+    // The caller parks the page on fetch_in_flight for this whole call, so a
+    // slow server must not be able to stretch it.
+    const FetchGuardScope fetch_guard(kNavBudgetTicks, FetchCancelSeq());
+    auto* result = static_cast<net::http::HttpResult*>(mm::KMalloc(sizeof(net::http::HttpResult)));
+    if (result == nullptr)
+        return false;
+    net::http::HttpResultReset(result);
+    struct FreeResult
+    {
+        net::http::HttpResult* p;
+        ~FreeResult() { mm::KFree(p); }
+    } free_result{result};
+
     net::http::HttpTransport transport{};
     i32 sock = -1;
     TlsState* tls = nullptr;
-    if (OpenTransport(https, host, port, &transport, &sock, &tls) != FetchStatus::Ok)
+    if (!fetch_guard.Armed() || OpenTransport(https, host, port, &transport, &sock, &tls) != FetchStatus::Ok)
         return false;
 
     RedirectTracker redirects{};
@@ -7732,16 +7875,15 @@ bool PrivFetchTransport(const duetos::web::priv::FetchReq& req, bool https, cons
     spec.body_buf = reinterpret_cast<u8*>(out->body);
     spec.body_cap = out->bodyCap;
 
-    net::http::HttpResult result{};
-    const bool ok = net::http::HttpRequest(spec, &transport, &result);
+    const bool ok = net::http::HttpRequest(spec, &transport, result);
 
     CloseTransport(sock, tls);
     for (u32 i = 0; i < redirects.count; ++i)
         CloseTransport(redirects.socks[i], redirects.tlss[i]);
 
-    out->status = result.status_code;
-    out->bodyLen = result.body_len;
-    out->ok = ok && result.error == net::http::HttpError::None;
+    out->status = result->status_code;
+    out->bodyLen = result->body_len;
+    out->ok = ok && result->error == net::http::HttpError::None;
     return out->ok;
 }
 
@@ -10244,6 +10386,7 @@ void BrowserResetForLogout()
     if (g_state.fetch_in_flight)
         g_state.stop_requested = true;
     ++g_reset_epoch;
+    FetchCancelAllLocked();
     ImageFetchCancelLocked();
     CancelPendingDownloadLocked();
 

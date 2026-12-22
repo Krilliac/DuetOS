@@ -290,6 +290,80 @@ inline bool RestoreRoundedCornerUnderlay(u32* surface, u32 surf_w, u32 surf_h, u
     return idx > 0u;
 }
 
+/// One pass of the box blur along a line of `n` pixels that are `step` apart,
+/// in place. `line_scratch` holds the output until the line is done.
+/// 1 <= r <= kBackdropBlurMaxRadius, n >= 1.
+inline void BackdropBlurLineScalar(u32* line, u64 step, u32 n, u32 r, u32* line_scratch)
+{
+    const u32 d = 2u * r + 1u;
+    const u32 half = d / 2u;
+    const u64 recip = ((1ULL << 24) + static_cast<u64>(d) - 1ULL) / static_cast<u64>(d);
+    const u32 p0 = line[0];
+    u32 sr = ((p0 >> 16) & 0xFFu) * (r + 1u);
+    u32 sg = ((p0 >> 8) & 0xFFu) * (r + 1u);
+    u32 sb = (p0 & 0xFFu) * (r + 1u);
+    for (u32 k = 1u; k <= r; ++k)
+    {
+        const u32 pk = line[static_cast<u64>((k < n) ? k : (n - 1u)) * step];
+        sr += (pk >> 16) & 0xFFu;
+        sg += (pk >> 8) & 0xFFu;
+        sb += pk & 0xFFu;
+    }
+    for (u32 i = 0u; i < n; ++i)
+    {
+        const u32 out_r = static_cast<u32>((static_cast<u64>(sr + half) * recip) >> 24);
+        const u32 out_g = static_cast<u32>((static_cast<u64>(sg + half) * recip) >> 24);
+        const u32 out_b = static_cast<u32>((static_cast<u64>(sb + half) * recip) >> 24);
+        line_scratch[i] = (out_r << 16) | (out_g << 8) | out_b;
+
+        const u32 rem_idx = (i >= r) ? (i - r) : 0u;
+        const u32 add_idx = (i + r + 1u < n) ? (i + r + 1u) : (n - 1u);
+        const u32 p_rem = line[static_cast<u64>(rem_idx) * step];
+        const u32 p_add = line[static_cast<u64>(add_idx) * step];
+        sr = sr + ((p_add >> 16) & 0xFFu) - ((p_rem >> 16) & 0xFFu);
+        sg = sg + ((p_add >> 8) & 0xFFu) - ((p_rem >> 8) & 0xFFu);
+        sb = sb + (p_add & 0xFFu) - (p_rem & 0xFFu);
+    }
+    for (u32 i = 0u; i < n; ++i)
+    {
+        line[static_cast<u64>(i) * step] = line_scratch[i];
+    }
+}
+
+/// The pixel loops of `BackdropBlurAndTintRect`, one pixel at a time. `roi` is
+/// the clipped area on a surface with `stride` pixels per row. The kernel
+/// compositor passes `SurfaceBlurEngine` (blend_rows.h) instead, which must
+/// produce the same pixels.
+struct BackdropBlurScalarEngine
+{
+    static void Blur(u32* roi, u64 stride, u32 w, u32 h, u32 r, u32 passes, u32* line_scratch)
+    {
+        for (u32 pass = 0u; pass < passes; ++pass)
+        {
+            for (u32 y = 0u; y < h; ++y)
+            {
+                BackdropBlurLineScalar(roi + static_cast<u64>(y) * stride, 1u, w, r, line_scratch);
+            }
+            for (u32 x = 0u; x < w; ++x)
+            {
+                BackdropBlurLineScalar(roi + x, stride, h, r, line_scratch);
+            }
+        }
+    }
+
+    static void Tint(u32* roi, u64 stride, u32 w, u32 h, u32 tint_rgb, u8 tint_a)
+    {
+        for (u32 y = 0u; y < h; ++y)
+        {
+            u32* row = roi + static_cast<u64>(y) * stride;
+            for (u32 x = 0u; x < w; ++x)
+            {
+                row[x] = BlendOver(row[x], tint_rgb, tint_a);
+            }
+        }
+    }
+};
+
 /// Apply a bounded, overflow-safe, zero-allocation separable integer box blur
 /// plus optional Porter-Duff glass tint (`tint_argb`) to `[x, x+w) x [y, y+h)`
 /// in-place on `surface` (0x00RRGGBB pixels, stride `pitch_px`).
@@ -300,7 +374,9 @@ inline bool RestoreRoundedCornerUnderlay(u32* surface, u32 surf_w, u32 surf_h, u
 /// - When `corner_radius > 0` and `corner_scratch != nullptr`, snapshots the
 ///   pre-blur pixels outside the four rounded corners and restores them after
 ///   the blur+tint completes so the frosted surface stays cleanly rounded.
+/// - `Engine` supplies the pixel loops, see `BackdropBlurScalarEngine`.
 /// - Returns `{applied, clipped_x, clipped_y, clipped_w, clipped_h}`.
+template <typename Engine = BackdropBlurScalarEngine>
 inline BackdropBlurRectResult BackdropBlurAndTintRect(u32* surface, u32 surf_w, u32 surf_h, u32 pitch_px, u32 x, u32 y,
                                                       u32 w, u32 h, u32 radius, u32 passes, u32 tint_argb,
                                                       u32* line_scratch, usize scratch_len, u32 corner_radius = 0u,
@@ -348,107 +424,14 @@ inline BackdropBlurRectResult BackdropBlurAndTintRect(u32* surface, u32 surf_w, 
     }
 
     const u64 stride = static_cast<u64>(pitch_px);
-
+    u32* roi = surface + static_cast<u64>(cy) * stride + cx;
     if (do_blur)
     {
-        const u32 d = 2u * r + 1u;
-        const u32 half = d / 2u;
-        const u64 recip = ((1ULL << 24) + static_cast<u64>(d) - 1ULL) / static_cast<u64>(d);
-
-        for (u32 pass = 0u; pass < p_count; ++pass)
-        {
-            const bool final_pass = (pass + 1u == p_count);
-
-            // 1. Horizontal 1-D sliding-window box blur over each scanline.
-            for (u32 ry = 0u; ry < ch; ++ry)
-            {
-                u32* row = surface + (static_cast<u64>(cy + ry) * stride) + cx;
-                const u32 p0 = row[0];
-                u32 sr = ((p0 >> 16) & 0xFFu) * (r + 1u);
-                u32 sg = ((p0 >> 8) & 0xFFu) * (r + 1u);
-                u32 sb = (p0 & 0xFFu) * (r + 1u);
-                for (u32 k = 1u; k <= r; ++k)
-                {
-                    const u32 pk = row[(k < cw) ? k : (cw - 1u)];
-                    sr += (pk >> 16) & 0xFFu;
-                    sg += (pk >> 8) & 0xFFu;
-                    sb += pk & 0xFFu;
-                }
-                for (u32 rx = 0u; rx < cw; ++rx)
-                {
-                    const u32 out_r = static_cast<u32>((static_cast<u64>(sr + half) * recip) >> 24);
-                    const u32 out_g = static_cast<u32>((static_cast<u64>(sg + half) * recip) >> 24);
-                    const u32 out_b = static_cast<u32>((static_cast<u64>(sb + half) * recip) >> 24);
-                    line_scratch[rx] = (out_r << 16) | (out_g << 8) | out_b;
-
-                    const u32 rem_idx = (rx >= r) ? (rx - r) : 0u;
-                    const u32 add_idx = (rx + r + 1u < cw) ? (rx + r + 1u) : (cw - 1u);
-                    const u32 p_rem = row[rem_idx];
-                    const u32 p_add = row[add_idx];
-                    sr = sr + ((p_add >> 16) & 0xFFu) - ((p_rem >> 16) & 0xFFu);
-                    sg = sg + ((p_add >> 8) & 0xFFu) - ((p_rem >> 8) & 0xFFu);
-                    sb = sb + (p_add & 0xFFu) - (p_rem & 0xFFu);
-                }
-                for (u32 rx = 0u; rx < cw; ++rx)
-                {
-                    row[rx] = line_scratch[rx];
-                }
-            }
-
-            // 2. Vertical 1-D sliding-window box blur over each column,
-            //    fusing the glass tint blend into the final pass write-back.
-            for (u32 rx = 0u; rx < cw; ++rx)
-            {
-                const u64 col_base = static_cast<u64>(cy) * stride + static_cast<u64>(cx + rx);
-                const u32 p0 = surface[col_base];
-                u32 sr = ((p0 >> 16) & 0xFFu) * (r + 1u);
-                u32 sg = ((p0 >> 8) & 0xFFu) * (r + 1u);
-                u32 sb = (p0 & 0xFFu) * (r + 1u);
-                for (u32 k = 1u; k <= r; ++k)
-                {
-                    const u32 idx_y = (k < ch) ? k : (ch - 1u);
-                    const u32 pk = surface[col_base + static_cast<u64>(idx_y) * stride];
-                    sr += (pk >> 16) & 0xFFu;
-                    sg += (pk >> 8) & 0xFFu;
-                    sb += pk & 0xFFu;
-                }
-                for (u32 ry = 0u; ry < ch; ++ry)
-                {
-                    const u32 out_r = static_cast<u32>((static_cast<u64>(sr + half) * recip) >> 24);
-                    const u32 out_g = static_cast<u32>((static_cast<u64>(sg + half) * recip) >> 24);
-                    const u32 out_b = static_cast<u32>((static_cast<u64>(sb + half) * recip) >> 24);
-                    u32 px = (out_r << 16) | (out_g << 8) | out_b;
-                    if (final_pass && tint_a != 0u)
-                    {
-                        px = BlendOver(px, tint_rgb, tint_a);
-                    }
-                    line_scratch[ry] = px;
-
-                    const u32 rem_idx = (ry >= r) ? (ry - r) : 0u;
-                    const u32 add_idx = (ry + r + 1u < ch) ? (ry + r + 1u) : (ch - 1u);
-                    const u32 p_rem = surface[col_base + static_cast<u64>(rem_idx) * stride];
-                    const u32 p_add = surface[col_base + static_cast<u64>(add_idx) * stride];
-                    sr = sr + ((p_add >> 16) & 0xFFu) - ((p_rem >> 16) & 0xFFu);
-                    sg = sg + ((p_add >> 8) & 0xFFu) - ((p_rem >> 8) & 0xFFu);
-                    sb = sb + (p_add & 0xFFu) - (p_rem & 0xFFu);
-                }
-                for (u32 ry = 0u; ry < ch; ++ry)
-                {
-                    surface[col_base + static_cast<u64>(ry) * stride] = line_scratch[ry];
-                }
-            }
-        }
+        Engine::Blur(roi, stride, cw, ch, r, p_count, line_scratch);
     }
-    else if (tint_a != 0u)
+    if (tint_a != 0u)
     {
-        for (u32 ry = 0u; ry < ch; ++ry)
-        {
-            u32* row = surface + (static_cast<u64>(cy + ry) * stride) + cx;
-            for (u32 rx = 0u; rx < cw; ++rx)
-            {
-                row[rx] = BlendOver(row[rx], tint_rgb, tint_a);
-            }
-        }
+        Engine::Tint(roi, stride, cw, ch, tint_rgb, tint_a);
     }
 
     if (corners_saved)

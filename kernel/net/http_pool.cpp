@@ -400,9 +400,14 @@ bool HeadersFitInCache(const HttpResult& res)
 }
 
 // Verify merging res_304's headers into `e` neither drops a header nor
-// truncates a value.
+// truncates a value. A header http.cpp had to drop may have been the
+// `Cache-Control: no-store` that forbids keeping the entry.
 bool Merged304HeadersFitInCache(const HttpCacheEntry& e, const HttpResult& res_304)
 {
+    if (res_304.had_truncated_header)
+    {
+        return false;
+    }
     u32 total = e.header_count;
     for (u32 h = 0u; h < res_304.header_count && h < kMaxHeaders; ++h)
     {
@@ -1376,7 +1381,7 @@ bool HttpPooledRequest(HttpConnectionPool* pool, const HttpRequestSpec& spec, Ht
     {
         return false;
     }
-    *out = HttpResult{};
+    HttpResultReset(out);
     if (on_connect == nullptr)
     {
         out->error = HttpError::TransportConnect;
@@ -1718,7 +1723,8 @@ bool HttpResponseCache::Store(HttpMethod method, const char* canonical_url, cons
         }
         CacheControlDirectives cc{};
         ParseResultCacheControl(res, &cc);
-        if (cc.no_store || cc.is_private || res.has_set_cookie || res.request_had_cookie ||
+        // had_truncated_header: the dropped header may have been the no-store.
+        if (cc.no_store || cc.is_private || res.has_set_cookie || res.request_had_cookie || res.had_truncated_header ||
             res.FindHeader("Set-Cookie") != nullptr)
         {
             ++stats.bypassed_no_store;
@@ -2068,7 +2074,7 @@ bool HttpCachedPooledRequest(HttpConnectionPool* pool, HttpResponseCache* cache,
     {
         return false;
     }
-    *out = HttpResult{};
+    HttpResultReset(out);
 
     bool https = false;
     char host[kMaxHostLen] = {};
@@ -2295,6 +2301,12 @@ void EmitPoolFail(const char* reason)
     KBP_PROBE_V(duetos::debug::ProbeId::kBootSelftestFail, 0xF09Bu);
 }
 
+// Boot self-test only: it runs on the 1 MiB boot stack, never on a worker, so
+// it is exempt from the 16 KiB frame limit (kernel/CMakeLists.txt).
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wframe-larger-than"
+#endif
 HTTP_POOL_NOINLINE bool RunPoolAndCacheSelfTest()
 {
     g_selftest_harness = SelfTestHarness{};
@@ -2367,6 +2379,9 @@ HTTP_POOL_NOINLINE bool RunPoolAndCacheSelfTest()
     g_selftest_pool.CloseAll();
     return true;
 }
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#endif
 
 } // namespace
 

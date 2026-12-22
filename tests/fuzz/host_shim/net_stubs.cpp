@@ -46,18 +46,23 @@ TaskCreateResult SchedCreate(TaskEntry, void*, const char*, TaskPriority)
 void SchedSleepTicks(u64) {}
 #endif // !DUETOS_NET_STUBS_EXTERNAL_SCHED
 void WaitQueueBlock(WaitQueue*) {}
-bool WaitQueueBlockTimeout(WaitQueue*, u64)
+// Nobody wakes a queue here, so a timed wait runs out. Its time has to pass on the clock of a test that has one:
+// a caller that loops until its own deadline would otherwise never return.
+bool WaitQueueBlockTimeout(WaitQueue*, u64 ticks)
 {
+    SchedSleepTicks(ticks);
     return false;
 }
 // Sequence-checked park (tcp.cpp / socket.cpp stream waits). A test that models the check-to-park window
 // (test_tcp_stream_wait) defines DUETOS_NET_STUBS_EXTERNAL_WAIT and supplies its own.
 #if !defined(DUETOS_NET_STUBS_EXTERNAL_WAIT)
 WaitQueueBlockResult WaitQueueBlockIfSequenceUnchangedTimeoutCancellable(WaitQueue*, const u64* sequence, u64 observed,
-                                                                         u64)
+                                                                         u64 ticks)
 {
-    return __atomic_load_n(sequence, __ATOMIC_ACQUIRE) != observed ? WaitQueueBlockResult::SequenceChanged
-                                                                   : WaitQueueBlockResult::TimedOut;
+    if (__atomic_load_n(sequence, __ATOMIC_ACQUIRE) != observed)
+        return WaitQueueBlockResult::SequenceChanged;
+    SchedSleepTicks(ticks);
+    return WaitQueueBlockResult::TimedOut;
 }
 #endif // !DUETOS_NET_STUBS_EXTERNAL_WAIT
 Task* WaitQueueWakeOne(WaitQueue*)

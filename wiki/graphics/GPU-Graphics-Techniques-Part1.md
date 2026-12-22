@@ -169,6 +169,7 @@ DuetOS already has:
 - EDID + CEA-861 parsing
 - CVT timing calculation
 - virtio-gpu runtime modeset (`VirtioGpuResetScanout`)
+- Bochs VBE runtime modeset (`modeset_bochs.h`)
 - `DisplaySetMode()` coordinator in `modeset.{h,cpp}`
 - Intel display plane reprogram (v0 — keeps firmware timings)
 
@@ -385,8 +386,9 @@ Still needed:
 - **BCn format decode** — for the CPU software path, a simple
   BC1-BC7 block decoder; for GPU paths, just set the format enum.
 - **LOD computation** — screen-space derivative based mip level
-  selection in the SPIR-V interpreter (currently `OpDPdx`/`OpDPdy`
-  return zero, blocking automatic LOD).
+  selection in the SPIR-V interpreter. `OpDPdx`/`OpDPdy` already
+  evaluate across a 2x2 quad; nothing picks a mip level from them,
+  because images have no mip chain.
 
 ---
 
@@ -714,29 +716,23 @@ The driver provides:
 2. **Compute shader dispatch** — `vkCmdDispatch` for HBAO+/GTAO.
    The SPIR-V interpreter already handles basic compute dispatch.
 3. **Shared memory** for compute shaders (`OpVariable` with
-   `Workgroup` storage class). Currently a gap in the SPIR-V
-   interpreter.
+   `Workgroup` storage class). The SPIR-V interpreter implements it.
 4. **Screen-space derivatives** — `dFdx`/`dFdy` for normal
-   reconstruction from depth. Currently returns zero in the SPIR-V
-   interpreter (noted in GPU Implementation Notes).
+   reconstruction from depth. The SPIR-V interpreter evaluates them
+   across a 2x2 pixel quad.
 5. **Noise/random textures** — just standard texture creation and
    sampling; no special driver support.
 
 ### What DuetOS needs
 
-AO techniques are post-process shaders. They will work once the
-Vulkan ICD supports:
-- Render-to-texture (binding a rendered depth buffer as a
-  sampled image).
-- Compute shaders with shared memory (`Workgroup` storage class
-  in SPIR-V).
-- Screen-space derivatives (`OpDPdx`/`OpDPdy` — requires 2x2
-  quad fragment execution in the SPIR-V interpreter).
+AO techniques are post-process shaders. The SPIR-V interpreter
+already runs compute shaders with shared memory (`Workgroup` storage
+class) and screen-space derivatives (`OpDPdx`/`OpDPdy`). They also
+need render-to-texture: binding a rendered depth buffer as a sampled
+image.
 
-None of these are AO-specific — they are general Vulkan features
-that many techniques depend on. The priority order is render-to-
-texture first (unblocks shadows + AO + reflections + bloom + every
-other post-process), then compute shared memory, then derivatives.
+That is not AO-specific: shadows, reflections, bloom and every other
+post-process depend on it too.
 
 ---
 
