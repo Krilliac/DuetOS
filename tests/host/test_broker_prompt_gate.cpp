@@ -72,6 +72,8 @@ int g_gate_after_reads = -1;       // raise the gate just before this read retur
 int g_gate_after_checks = -1;      // raise the gate just after this LoginIsActive() returned
 std::function<void()> g_on_no_key; // the reader is about to sleep on an empty ring
 int g_paints = 0;
+bool g_guard_panel_left = false; // the guard's closed panel still holds the screen
+int g_paints_over_guard_panel = 0;
 int g_composes = 0; // DesktopCompose: the desktop takes the screen back
 std::string g_console;
 std::string g_console_shown; // what the last TextConsolePaint put on the screen
@@ -249,9 +251,14 @@ void CompositorLock() {}
 void CompositorUnlock() {}
 void CursorHide() {}
 void CursorShow() {}
+bool FramebufferScreenHeld()
+{
+    return g_guard_panel_left;
+}
 void DesktopCompose(u32, const char*)
 {
     ++g_composes;
+    g_guard_panel_left = false;
     EXPECT_FALSE(duetos::security::BrokerPromptActive()); // else the kernel's leaves the panel up
 }
 DisplayMode GetDisplayMode()
@@ -356,6 +363,7 @@ void SecureAttentionRepaint() {}
 void SecureScreenPaintComposed(void (*paint)(void*), void* ctx)
 {
     ++g_paints;
+    g_paints_over_guard_panel += g_guard_panel_left;
     paint(ctx);
 }
 void SecureScreenForceFullRepaint() {}
@@ -649,6 +657,20 @@ void TestGateRaisedWhileTheGuardPromptIsUp()
         EXPECT_EQ(g_verify_calls, gate ? 0 : 1);
         EXPECT_EQ(g_guard_hold_offs, 0);
     }
+}
+
+// The guard's prompt closed while the compositor was busy, so its panel is
+// still on the screen. It is larger than this prompt's and shows other keys.
+void TestLeftoverGuardPanelGoesFirst()
+{
+    Reset();
+    g_guard_panel_left = true;
+    g_paints_over_guard_panel = 0;
+    UserAnswersWith("secret\n");
+    EXPECT_TRUE(RequestAsGuest() == BrokerOutcome::Granted);
+    std::printf("%d of %d paints were over the guard's closed panel\n", g_paints_over_guard_panel, g_paints);
+    EXPECT_TRUE(g_paints != 0);
+    EXPECT_EQ(g_paints_over_guard_panel, 0);
 }
 
 // The gate comes up after two keys: the prompt ends, what was typed is not
@@ -1100,6 +1122,7 @@ int main()
     TestPumpLeavesKeysToTheGate();
     TestGateRaisedInsideThePump();
     TestGateRaisedWhileTheGuardPromptIsUp();
+    TestLeftoverGuardPanelGoesFirst();
     TestGateRaisedDuringThePrompt();
     TestGateRaisedBeforeVerify();
     TestKilledRequesterFreesTheSlot();
