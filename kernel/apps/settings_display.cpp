@@ -136,7 +136,8 @@ constexpr u32 kModeListVirtualY = kBrightnessVirtualY + kBrightnessSectionH + 8U
 // Twice a row's 12 px: it is the one control of the list, and for ten seconds
 // the one that keeps the screen the user sees.
 constexpr u32 kModeActionH = 24U;
-// Clear of the last row, whose 13 px text reaches below its 12 px.
+// Above it, clear of the last row, whose 13 px text reaches below its 12 px;
+// and below it, clear of the bitmap font's next line, which starts at its top.
 constexpr u32 kModeActionGap = 4U;
 // The line of a trial has a bar in the warning colour on its leading edge.
 // Both lines start their text here, clear of it, so that the text does not
@@ -230,7 +231,7 @@ u32 AeroStudioVirtualY()
     // The list, or the one line that says there is none; then the DPMS line
     // and a gap.
     const u32 list_h =
-        DisplayModesetAvailable() ? (1U + DisplayModeCount()) * 12U + kModeActionGap + kModeActionH : 14U;
+        DisplayModesetAvailable() ? (1U + DisplayModeCount()) * 12U + 2U * kModeActionGap + kModeActionH : 14U;
     return kModeListVirtualY + list_h + 14U + 12U + DisplayHeadListHeight();
 }
 
@@ -375,9 +376,10 @@ constinit u32 g_prev_h = 0;
 // The K key is not held back: it is not the key that applied.
 constinit u64 g_keep_click_from_ticks = 0;
 
-// The trial asks for the frames nothing else would give it
+// The frames nothing else would give the resolution list and its trial
 // (SettingsDisplayTrialFrameDue). Owed: Settings changed the resolution and
-// the new surface holds no picture. The other two are what the keep line
+// the new surface holds no picture, or the pointer went to another row or
+// off the action line. The other two are what the keep line
 // read when a frame was last asked for: the whole seconds left (~0 while no
 // trial is pending) and whether a click counted yet.
 constinit bool g_trial_frame_owed = false;
@@ -1317,6 +1319,7 @@ void Draw(u32 x, u32 y, u32 w, u32 h)
                                PickReadableInk(dim, rest, lit), act_bg);
         }
         cur_vy += kModeActionH;
+        cur_vy += kModeActionGap;
     }
     else
     {
@@ -1764,11 +1767,13 @@ bool Mouse(u32 x, u32 y, u32 w, u32 h, u32 cx, u32 cy, bool press_edge, bool rel
     g_mode_hover_stale = false;
     if (g_hovered_mode != hit_mode)
     {
+        g_trial_frame_owed = true; // the packet composes for this at its end
         g_hovered_mode = hit_mode;
         changed = true;
     }
     if (g_hovered_mode_action != hit_mode_action)
     {
+        g_trial_frame_owed = true;
         g_hovered_mode_action = hit_mode_action;
         changed = true;
     }
@@ -2343,6 +2348,7 @@ void SettingsDisplaySelfTest()
         g_hovered_mode_action = false;
         g_pressed_mode = kNoModeRow;
         g_pressed_mode_action = false;
+        g_trial_frame_owed = false;
         g_selftest_mode_rows = false;
         SerialWrite("[settings-display-selftest] mode-row click legs ran\n");
     }

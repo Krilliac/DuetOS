@@ -208,7 +208,9 @@ bool SettingsDisplayTrialTick();
 /// asking takes the request. Once after Settings changed the resolution
 /// (the new surface is black), and while a resolution is on trial each time
 /// its keep line would read differently: a whole second less, or the click
-/// guard ran out and the statement turns into the prompt. Two loads when
+/// guard ran out and the statement turns into the prompt. Also when the
+/// pointer went to another row of the list or onto or off its action line: a
+/// mouse packet composes only for hovers the reader knows of. Two loads when
 /// nothing is pending. Caller holds CompositorLock, is outside a compose
 /// pass, and composes the desktop if the desktop owns the screen. The
 /// win-timer task asks on every pass; the mouse reader asks at the end of a
