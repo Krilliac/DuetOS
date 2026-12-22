@@ -34,7 +34,7 @@ Source: `kernel/diag/fix_journal.h` — the on-disk record format. These values 
 | 1 | `StubMarker` | `// STUB:` site reached; behaviour known incomplete |
 | 2 | `GapMarker` | `// GAP:` site reached; happy path ok, edge missing |
 | 3 | `UnknownSyscall` | syscall.cpp default arm fired with no GapFill match |
-| 4 | `UnmappedThunk` | Win32ThunksLookupCatchAll hit (kOffMissLogger) |
+| 4 | `UnmappedThunk` | Win32ThunksLookupMiss hit (kOffMissLogger*) |
 | 5 | `SoftFaultRecov` | RetryWithBackoff success after >=1 retry, page-fault |
 | 6 | `LoaderReject` | PE/ELF loader rejected an image |
 | 7 | `CapDenial` | SyscallGate cap-set check denied a syscall. |
@@ -157,7 +157,7 @@ For each unique record:
 
 | Detector | Auto-patch? | Action shape |
 |----------|-------------|--------------|
-| `unmapped_thunk` (not in `thunks_table.inc`) | YES | Inserts a row pointing at `kOffMissLogger` (safe catch-all) so the next boot logs each call site instead of silently returning 0 |
+| `unmapped_thunk` (not in `thunks_table.inc`) | YES | Inserts a row pointing at `kOffMissLogger` (safe catch-all; `kOffMissLoggerStatus` for bcrypt, ncrypt, `WinVerifyTrust` and crypt32's two time-validity checks, where 0 means success) so the next boot logs each call site instead of silently returning 0 |
 | `unmapped_thunk` (in table at `kOffReturnZero/One/CritSecNop/GetProcessHeap`) | YES | Emits a named-equivalent bytecode patch at a fresh `kOff*` offset and rewrites the row, suppressing repeat journal noise for accepted placeholders while preserving a reviewable diff |
 | `unknown_syscall` | Brief + YES (additive) | Emits the implementation brief AND a `syscall-stub-0xNN.patch` that inserts a `case 0xNNu:` arm before the catch-all `default:` in `kernel/syscall/syscall.cpp`. The arm calls `FIX_NOTE_STUB("syscall:0xNN", ...)` and returns the same `-ENOSYS` the catch-all already returned (no semantic delta). The next boot then records `StubMarker:syscall:0xNN` (acknowledged) instead of `UnknownSyscall:syscall#NN` (catch-all) — the reviewer flips the body to real semantics later. Suppress with `--no-syscall-stub`. |
 | `stub` / `gap` (`repeat >= --marker-log-threshold`, default 10) | Brief + YES (additive) | Emits the marker-hit brief AND a `marker-log-<pin>.patch` that inserts a `KLOG_ONCE_WARN("<subsys>", "fix-journal hot: <hint>")` line right after the existing `FIX_NOTE_*` call. The next boot then surfaces the gap at serial level (one fire per call site per boot, gated by the existing klog level system) without operators needing to dfix-poll. Suppress with `--no-marker-log` or by raising the threshold. |
@@ -257,7 +257,7 @@ git push -u origin <branch>
 | Recurring `KASSERT` in a `Result<>`-returning fn | `if (!(cond)) { return Err{InvalidState}; }` replacing the assert | Confirm the invariant can be relaxed, flip the `#if 0` |
 | Unknown syscall `0xNN` | `case 0xNNu:` arm with `FixJournalRecord(StubMarker, ...)` + `-ENOSYS` | Implement the real syscall body (the patch lands the arm; the body is yours) |
 | Hot stub/gap marker | `KLOG_ONCE_WARN("subsys", "fix-journal hot: <hint>");` next to the FIX_NOTE_* | Already active; no second-step flip needed (additive observability only) |
-| Unmapped Win32 thunk | `thunks_table.inc` row pointing at `kOffMissLogger` | Either accept the noop or write real x86-64 bytecode |
+| Unmapped Win32 thunk | `thunks_table.inc` row pointing at the import's miss stub | Either accept the noop or write real x86-64 bytecode |
 
 ## Reviewer workflow (manual triage path)
 

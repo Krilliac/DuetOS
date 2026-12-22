@@ -101,6 +101,12 @@ void RandomFillBytes(void* buf, u64 len)
             p[i] = static_cast<u8>((r >> (b * 8u)) & 0xFFu);
     }
 }
+// false: the boot-clock-only pool that key consumers must refuse.
+static bool g_pool_seeded = true;
+bool RandomIsSeeded()
+{
+    return g_pool_seeded;
+}
 } // namespace duetos::core
 
 namespace duetos::mm
@@ -767,6 +773,11 @@ void TestWpa3SaeNegativeSecurity()
 
     u8 commit[128] = {};
     u32 commit_len = 0;
+    // No credited entropy: the secret scalars would come from clock readings.
+    duetos::core::g_pool_seeded = false;
+    EXPECT_FALSE(SaeBuildCommit(sta, nullptr, nullptr, commit, sizeof(commit), &commit_len).has_value());
+    EXPECT_EQ(commit_len, 0u);
+    duetos::core::g_pool_seeded = true;
     EXPECT_TRUE(SaeBuildCommit(sta, nullptr, nullptr, commit, sizeof(commit), &commit_len).has_value());
     EXPECT_EQ(sta.state, SaeState::Committed);
 

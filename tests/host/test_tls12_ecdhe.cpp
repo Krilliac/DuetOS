@@ -74,6 +74,16 @@ u64 RandomU64()
     s = s * 6364136223846793005ull + 1442695040888963407ull;
     return s;
 }
+void RandomFillBytes(void* buf, u64 len)
+{
+    auto* p = static_cast<u8*>(buf);
+    for (u64 i = 0; i < len; ++i)
+        p[i] = static_cast<u8>(RandomU64() >> 56);
+}
+bool RandomIsSeeded()
+{
+    return true;
+}
 } // namespace duetos::core
 
 namespace duetos::net

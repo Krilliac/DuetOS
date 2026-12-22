@@ -119,7 +119,7 @@
  *      |        no  -> IsLikelyDataImport(func) ?
  *      |               yes -> Win32ThunksLookupDataCatchAll
  *      |                       (proc-env data-miss page)
- *      |               no  -> Win32ThunksLookupCatchAll
+ *      |               no  -> Win32ThunksLookupMiss
  *      |                       (miss-logger thunk)
  *      v
  *   IAT slot is written with `va`. Subsequent
@@ -220,6 +220,13 @@ bool Win32ThunksLookupKind(const char* dll, const char* func, u64* out_va, bool*
 /// imports whose names look like functions (no heuristic match for
 /// the data pattern — see `IsLikelyDataImport`).
 bool Win32ThunksLookupCatchAll(u64* out_va);
+
+/// Miss stub for one unresolved FUNCTION import, chosen by what 0 means to
+/// its caller. This is what the PE loader calls. Where 0 means success
+/// (bcrypt.dll, ncrypt.dll, WinVerifyTrust) the stub logs the same line but
+/// returns STATUS_NOT_SUPPORTED, so a check that never ran cannot pass.
+/// Everything else gets `Win32ThunksLookupCatchAll`.
+bool Win32ThunksLookupMiss(const char* dll, const char* func, u64* out_va);
 
 /// Catch-all landing pad for any DATA import the table doesn't
 /// know. Returns the VA inside the proc-env page at

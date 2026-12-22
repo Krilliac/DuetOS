@@ -8,7 +8,7 @@ candidate patches for human review.
 For each unique journal record:
 
   * UnmappedThunk where (dll, fn) is NOT in thunks_table.inc -> emit
-    a unified diff that adds a row pointing at kOffMissLogger (safe
+    a unified diff that adds a row pointing at its miss stub (safe
     default: returns 0, emits a per-call miss log so the reviewer
     can see whether the call actually matters).
 
@@ -487,12 +487,28 @@ def parse_syscall_pin(pin: str) -> int | None:
 # ---------------------------------------------------------------- patch synthesis
 
 
+def _miss_stub(dll: str, fn: str) -> str:
+    """The miss stub the PE loader binds this import to: ZeroMeansSuccess in thunks.cpp.
+
+    `dll` comes from parse_thunk_pin, so it always ends in `.dll`.
+    """
+    dll = dll.lower()
+    verdicts = {
+        "wintrust.dll": ("WinVerifyTrust", "WinVerifyTrustEx"),
+        "crypt32.dll": ("CertVerifyTimeValidity", "CertVerifyCRLTimeValidity"),
+    }
+    if dll in ("bcrypt.dll", "ncrypt.dll") or fn in verdicts.get(dll, ()):
+        return "kOffMissLoggerStatus"
+    return "kOffMissLogger"
+
+
 def synth_thunk_patch(dll: str, fn: str, seq: int, repo_root: Path) -> str | None:
     """Generate a unified diff that appends a thunks_table.inc row.
 
-    The new row points at kOffMissLogger (safe catch-all: returns 0 +
-    emits one [win32-miss] log per call), so the reviewer can decide
-    later whether to upgrade to a real thunk or accept the noop.
+    The new row points at the import's miss stub (logs one [win32-miss]
+    line per call; returns 0, or a failure status where 0 means success),
+    so the reviewer can decide later whether to upgrade to a real thunk or
+    accept the noop.
 
     Returns None if we can't read the existing file.
     """
@@ -516,7 +532,7 @@ def synth_thunk_patch(dll: str, fn: str, seq: int, repo_root: Path) -> str | Non
         insert_at = len(lines)
 
     new_line = (
-        f'    {{"{dll}", "{fn}", kOffMissLogger}}, '
+        f'    {{"{dll}", "{fn}", {_miss_stub(dll, fn)}}}, '
         f"// GAP: auto-added from fix journal seq={seq} — implement thunk\n"
     )
 

@@ -35,6 +35,8 @@ typedef unsigned short wchar_t16;
 
 /* BCryptOpenAlgorithmProvider dwFlags (bcrypt.h). */
 #define BCRYPT_ALG_HANDLE_HMAC_FLAG 0x00000008UL
+/* BCryptGenRandom dwFlags (bcrypt.h). */
+#define BCRYPT_USE_SYSTEM_PREFERRED_RNG 0x00000002UL
 /* BCryptCreateHash dwFlags (bcrypt.h): the object restarts after Finish. */
 #define BCRYPT_HASH_REUSABLE_FLAG 0x00000020UL
 
@@ -318,8 +320,7 @@ typedef enum
 #define BCRYPT_ALG_SHA384 ((HANDLE)0x2004)
 #define BCRYPT_ALG_SHA512 ((HANDLE)0x2005)
 #define BCRYPT_ALG_AES ((HANDLE)0x2006)
-/* BCRYPT_RNG_ALGORITHM: only meaningful as the BCryptGenRandom provider,
- * which draws from the kernel CSPRNG whatever handle it is given. */
+/* BCRYPT_RNG_ALGORITHM: only meaningful as the BCryptGenRandom provider. */
 #define BCRYPT_ALG_RNG ((HANDLE)0x2007)
 
 /* HMAC variants of the hash providers: BCryptOpenAlgorithmProvider with
@@ -437,6 +438,48 @@ static int alg_is_hmac(HANDLE alg)
 static HANDLE alg_base(HANDLE alg)
 {
     return alg_is_hmac(alg) ? (HANDLE)((ULONG_PTR)alg & ~BCRYPT_ALG_HMAC_BIT) : alg;
+}
+
+/* CNG algorithm pseudo-handles (bcrypt.h, Windows 10): constants that are
+ * valid wherever an algorithm handle is. They map to this DLL's own provider
+ * values; every other value, including the constants of algorithms that are
+ * not implemented here, comes back unchanged and is refused by the caller.
+ * The two AES constants name a chaining mode, which only
+ * BCryptGenerateSymmetricKey reads. */
+#define BCRYPT_AES_ECB_ALG_HANDLE ((HANDLE)0x1B1)
+
+static HANDLE alg_from_pseudo(HANDLE h)
+{
+    switch ((ULONG_PTR)h)
+    {
+    case 0x21:
+        return BCRYPT_ALG_MD5;
+    case 0x31:
+        return BCRYPT_ALG_SHA1;
+    case 0x41:
+        return BCRYPT_ALG_SHA256;
+    case 0x51:
+        return BCRYPT_ALG_SHA384;
+    case 0x61:
+        return BCRYPT_ALG_SHA512;
+    case 0x81:
+        return BCRYPT_ALG_RNG;
+    case 0x91:
+        return (HANDLE)((ULONG_PTR)BCRYPT_ALG_MD5 | BCRYPT_ALG_HMAC_BIT);
+    case 0xA1:
+        return (HANDLE)((ULONG_PTR)BCRYPT_ALG_SHA1 | BCRYPT_ALG_HMAC_BIT);
+    case 0xB1:
+        return (HANDLE)((ULONG_PTR)BCRYPT_ALG_SHA256 | BCRYPT_ALG_HMAC_BIT);
+    case 0xC1:
+        return (HANDLE)((ULONG_PTR)BCRYPT_ALG_SHA384 | BCRYPT_ALG_HMAC_BIT);
+    case 0xD1:
+        return (HANDLE)((ULONG_PTR)BCRYPT_ALG_SHA512 | BCRYPT_ALG_HMAC_BIT);
+    case 0x1A1:
+    case 0x1B1:
+        return BCRYPT_ALG_AES;
+    default:
+        return h;
+    }
 }
 
 static unsigned int hash_size_for_alg(HANDLE alg)
@@ -701,6 +744,7 @@ __declspec(dllexport) NTSTATUS BCryptCreateHash(HANDLE alg, HANDLE* hash, unsign
     if ((flags & ~BCRYPT_HASH_REUSABLE_FLAG) != 0)
         return STATUS_INVALID_PARAMETER;
 
+    alg = alg_from_pseudo(alg);
     const int hmac = alg_is_hmac(alg);
     /* A secret is only meaningful for an HMAC provider. Accepting one on a
      * plain hash would hand back an unkeyed digest the caller believes is
@@ -851,7 +895,8 @@ __declspec(dllexport) NTSTATUS BCryptGenerateSymmetricKey(HANDLE alg, HANDLE* ou
     (void)flags;
     if (out_key == 0 || secret == 0)
         return STATUS_INVALID_PARAMETER;
-    if (alg != BCRYPT_ALG_AES)
+    const unsigned int chain_mode = alg == BCRYPT_AES_ECB_ALG_HANDLE ? BCRYPT_CHAIN_ECB : BCRYPT_CHAIN_CBC;
+    if (alg_from_pseudo(alg) != BCRYPT_ALG_AES)
         return STATUS_INVALID_PARAMETER;
     if (secret_len != 16 && secret_len != 32)
         return STATUS_INVALID_PARAMETER;
@@ -865,7 +910,7 @@ __declspec(dllexport) NTSTATUS BCryptGenerateSymmetricKey(HANDLE alg, HANDLE* ou
         {
             AesKeySlot* slot = &g_aes_keys[i];
             slot->rounds = aes_key_expansion(secret, (unsigned int)secret_len, slot->round_keys);
-            slot->chain_mode = BCRYPT_CHAIN_CBC;
+            slot->chain_mode = chain_mode;
             *out_key = make_key_handle(i);
             __sync_synchronize();
             slot->in_use = 1;
@@ -1046,8 +1091,9 @@ __declspec(dllexport) NTSTATUS BCryptGetProperty(HANDLE h, const wchar_t16* prop
     (void)flags;
     if (!prop)
         return STATUS_INVALID_PARAMETER;
+    h = alg_from_pseudo(h);
     unsigned int sz = hash_size_for_alg(h);
-    unsigned int hash_block_len = 64;
+    unsigned int block_len = 64;
     unsigned int object_len = (unsigned int)sizeof(HashSlot);
     HashKind handle_kind = HK_NONE;
     /* A hash handle is only honoured while its slot generation matches:
@@ -1075,7 +1121,9 @@ __declspec(dllexport) NTSTATUS BCryptGetProperty(HANDLE h, const wchar_t16* prop
     const int is_sha512_family = (base_alg == BCRYPT_ALG_SHA384 || base_alg == BCRYPT_ALG_SHA512 ||
                                   handle_kind == HK_SHA384 || handle_kind == HK_SHA512);
     if (is_sha512_family)
-        hash_block_len = 128;
+        block_len = 128;
+    else if (base_alg == BCRYPT_ALG_AES)
+        block_len = 16;
     /* Only live handles answer: a hash algorithm or hash object (sz set),
      * or the AES / RNG providers. Anything else - including a stale hash
      * handle - is refused rather than described with zero lengths. */
@@ -1101,7 +1149,7 @@ __declspec(dllexport) NTSTATUS BCryptGetProperty(HANDLE h, const wchar_t16* prop
     {
         unsigned int v;
         if (wstr_eq(prop, "BlockLength"))
-            v = hash_block_len;
+            v = block_len;
         else
             v = object_len;
         if (result_len)
@@ -1121,14 +1169,12 @@ __declspec(dllexport) NTSTATUS BCryptGetProperty(HANDLE h, const wchar_t16* prop
     return STATUS_NOT_FOUND;
 }
 
-/* BCryptGenRandom — RDRAND-backed when the host CPU supports it;
- * otherwise drawn from the kernel CSPRNG via SYS_RANDOM_BYTES (212).
- * GS-01 (CWE-338): the previous RDRAND-absent fallback was a
- * non-cryptographic in-DLL SPLITMIX64/LCG; it is replaced by the
- * kernel's RDSEED/RDRAND-seeded generator so the output is
- * cryptographically strong on every CPU. If the kernel can't fill the
- * buffer the call now FAILS (STATUS_UNSUCCESSFUL) rather than silently
- * degrading to a deterministic counter. */
+/* BCryptGenRandom draws every byte from the kernel CSPRNG through
+ * SYS_RANDOM_BYTES (212). It never executes RDRAND itself: the kernel mixes
+ * that source in while its health checks pass, and a CPU generator that is
+ * stuck at one value with the carry flag set looks healthy from here. If the
+ * kernel cannot fill the buffer the call FAILS (STATUS_UNSUCCESSFUL); there
+ * is no fallback generator. */
 #define SYS_RANDOM_BYTES 212
 /* The kernel caps one SYS_RANDOM_BYTES call at 1 MiB (kRandomBytesMax). */
 #define BCRYPT_RANDOM_CHUNK_MAX (1ULL << 20)
@@ -1136,7 +1182,7 @@ __declspec(dllexport) NTSTATUS BCryptGetProperty(HANDLE h, const wchar_t16* prop
 #ifndef DUETOS_BCRYPT_HOST_TEST
 /* Returns the byte count written; a short count means the kernel refused
  * the buffer or faulted part-way. Host tests supply their own definitions
- * of this and has_rdrand (DUETOS_BCRYPT_HOST_TEST). */
+ * (DUETOS_BCRYPT_HOST_TEST). */
 static long long bcrypt_random_bytes(unsigned char* buf, unsigned long long len)
 {
     long long got;
@@ -1146,66 +1192,20 @@ static long long bcrypt_random_bytes(unsigned char* buf, unsigned long long len)
                      : "memory");
     return got;
 }
-
-static int has_rdrand(void)
-{
-    static int probed = 0;
-    static int cached = 0;
-    if (probed)
-        return cached;
-    unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
-    __asm__ volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(1));
-    cached = (ecx & (1u << 30)) != 0;
-    probed = 1;
-    return cached;
-}
 #endif /* DUETOS_BCRYPT_HOST_TEST */
-
-static int rdrand_u64(unsigned long long* out)
-{
-    unsigned char ok = 0;
-    unsigned long long val = 0;
-    /* Up to 10 retries — Intel guidance for RDRAND under contention. */
-    for (int i = 0; i < 10; ++i)
-    {
-        __asm__ volatile("rdrand %0; setc %1" : "=r"(val), "=qm"(ok));
-        if (ok)
-        {
-            *out = val;
-            return 1;
-        }
-    }
-    return 0;
-}
 
 __declspec(dllexport) NTSTATUS BCryptGenRandom(HANDLE alg, unsigned char* buf, ULONG len, ULONG flags)
 {
-    (void)alg;
-    (void)flags;
-    if (!buf || len == 0)
+    /* A NULL handle asks for the system generator and needs the flag. */
+    alg = alg_from_pseudo(alg);
+    if (alg == (HANDLE)0 ? (flags & BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0 : alg != BCRYPT_ALG_RNG)
+        return STATUS_INVALID_HANDLE;
+    if (len == 0)
         return STATUS_SUCCESS;
+    if (!buf)
+        return STATUS_INVALID_PARAMETER;
 
     ULONG i = 0;
-    if (has_rdrand())
-    {
-        while (i < len)
-        {
-            unsigned long long bits = 0;
-            if (!rdrand_u64(&bits))
-                break; /* RDRAND stalled — finish the remainder from the kernel */
-            const ULONG room = len - i;
-            const ULONG take = (room < 8) ? room : 8;
-            for (ULONG j = 0; j < take; ++j)
-                buf[i + j] = (unsigned char)(bits >> (j * 8));
-            i += take;
-        }
-        if (i == len)
-            return STATUS_SUCCESS;
-    }
-
-    /* GS-01: no RDRAND (or it stalled) — fill the rest from the kernel CSPRNG.
-     * SYS_RANDOM_BYTES returns the count written; a short count means the
-     * kernel rejected the buffer, in which case we fail rather than degrade. */
     while (i < len)
     {
         const unsigned long long room = (unsigned long long)(len - i);

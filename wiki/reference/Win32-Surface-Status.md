@@ -2678,7 +2678,7 @@ FALSE. `DrawThemeBackground` / `DrawThemeText` — STUB no-op.
 > `PathMatchSpecW` has limited glob support. The 32-bit
 > `shlwapi.dll` exports `PathAppendA` alone.
 
-  `Path*`, `Str*`, `PathMatchSpecW` — REAL on PE64. The joins (`PathCombineW`, `PathAppendW`,
+`Path*`, `Str*`, `PathMatchSpecW` — REAL on PE64. The joins (`PathCombineW`, `PathAppendW`,
 `PathCanonicalizeW`, `PathAddBackslash*`, `PathRenameExtensionW`,
 `PathQuoteSpacesW`, i386 `PathAppendA`; shared `common/duet_path.h`) never
 write past `MAX_PATH` and fail instead, as do kernel32's duplicate `PathCanonicalizeW` /
@@ -3123,7 +3123,9 @@ STUB (fail closed: FALSE or NULL with `SetLastError`, never a fake success):
 queries. `CertVerifyCertificateChainPolicy` reports `CERT_E_UNTRUSTEDROOT` in
 the policy status and returns FALSE with `NTE_NOT_SUPPORTED`; it never reports
 a chain as trusted. `CryptVerifyCertificateSignature{,Ex}` fail closed the same
-way. GAP: real chain building and signature verification; revisit with an
+way. `CertVerifyTimeValidity` and `CertVerifyCRLTimeValidity` are not exported;
+a PE32+ import of them returns a negative status, never 0 ("valid"). GAP: real
+chain building and signature verification; revisit with an
 ASN.1/RSA/ECDSA verifier.
 
 STUB: `CryptProtectData` / `CryptUnprotectData` (DPAPI) return FALSE with
@@ -3151,22 +3153,23 @@ SSPI facade. `AcquireCredentialsHandleA/W`,
 ### bcryptprimitives.dll
 
 `ProcessPrng` succeeds for zero bytes (including a NULL buffer) and fails for a
-NULL buffer with a nonzero length. It tries RDRAND when available, then fills
-any remaining bytes with `SYS_RANDOM_BYTES` in chunks of at most 1 MiB. A
-short syscall result fails the request.
+NULL buffer with a nonzero length. Every byte comes from `SYS_RANDOM_BYTES`,
+in chunks of at most 1 MiB; a short syscall result fails the request. The DLL
+does not execute RDRAND: only the kernel can tell a healthy CPU generator from
+a stuck one.
 
 ### bcrypt.dll
 
 > **Status:** REAL for the algorithm set most callers want.
 > Backed by the in-tree SHA-256 / SHA-384 / SHA-512 / SHA-1 / MD5 /
-> AES hash + cipher cores. `BCryptGenRandom` (64-bit `bcrypt.dll`)
-> draws from **RDRAND** when the CPU advertises it, otherwise from the
-> kernel CSPRNG via **`SYS_RANDOM_BYTES`** (212) — cryptographically
-> strong on every CPU; it returns `STATUS_UNSUCCESSFUL` if the kernel
-> can't fill the buffer rather than degrading to a counter (audit
-> GS-01 / ulibs-net-2, CWE-338, fixed). The 32-bit `bcrypt_32.dll`
-> `BCryptGenRandom` uses the kernel CSPRNG through `SYS_RANDOM_BYTES`
-> and fails closed.
+> AES hash + cipher cores. `BCryptGenRandom` in both the 64-bit
+> `bcrypt.dll` and `bcrypt_32.dll` draws every byte from the kernel
+> CSPRNG via **`SYS_RANDOM_BYTES`** (212), in chunks of at most 1 MiB,
+> and returns `STATUS_UNSUCCESSFUL` if the kernel cannot fill the
+> buffer (CWE-338). A NULL handle needs
+> `BCRYPT_USE_SYSTEM_PREFERRED_RNG`; any other handle must be the RNG
+> provider (`STATUS_INVALID_HANDLE`). A NULL buffer with a length is
+> `STATUS_INVALID_PARAMETER`.
 
 `BCryptOpenAlgorithmProvider`, `BCryptCloseAlgorithmProvider`,
 `BCryptCreateHash`, `BCryptHashData`, `BCryptFinishHash`,
@@ -3196,9 +3199,16 @@ require a 16-byte IV in CBC mode. Verified against FIPS 197
 Appendix B (AES-128 KAT) and NIST AES-256 KAT — both match
 on first-block + round-trip.
 
-64-bit `bcrypt.dll` holds 16 hash objects and 8 AES keys per process;
-slots are claimed atomically. GAP: only concurrent use of the same
-object is unsafe.
+The Windows 10 algorithm pseudo-handles work wherever an algorithm
+handle does, with no `BCryptOpenAlgorithmProvider` call: MD5 `0x21`,
+SHA-1 `0x31`, SHA-256 `0x41`, SHA-384 `0x51`, SHA-512 `0x61`, RNG `0x81`,
+their HMAC forms `0x91` to `0xD1`, AES-CBC `0x1A1` and AES-ECB `0x1B1`.
+`BCryptSetProperty` on one fails, as on Windows. The constants of
+algorithms that are not implemented stay refused.
+
+GAP: a process has 16 hash objects and 8 AES keys at a time; the next
+create call fails. Slots are claimed atomically; only concurrent use of
+the same object is unsafe.
 
 Fail-closed contract (LSEC-sec-crypto): `SetProperty(ChainingMode)`
 accepts only the exact `ChainingModeCBC` / `ChainingModeECB` values;
@@ -3967,6 +3977,11 @@ above and are deliberately absent from this list.
 - **cabinet.dll** — CAB compression.
 - **cryptui.dll**, **wintrust.dll** — Authenticode UI / cert
   trust verification (without wintrust, no signed-PE check).
+  A PE32+ program that imports `WinVerifyTrust` or
+  `WinVerifyTrustEx` still loads; the call returns
+  `STATUS_NOT_SUPPORTED`, so nothing is ever reported as trusted.
+- **ncrypt.dll** — CNG key storage. Every import returns
+  `STATUS_NOT_SUPPORTED`, never 0, which means success there.
 - **mscoree.dll** — .NET Framework runtime entry. Without it
   no managed (CLR) executables run.
 - **clr.dll**, **mscorlib.dll**, **System.dll** — .NET BCL
@@ -4624,10 +4639,11 @@ implementations:
   `kernel32_32_sync.c` is a 32-bit `int`. This is the same class as
   the `MSG` (28 vs 32) and `WNDCLASSEX` offset traps recorded for
   `user32_32` above.
-  - `shlwapi_32` exports `PathAppendA` alone: the bounded, canonicalising join
-    shared with the x64 DLL.
-- `advapi32_32::SystemFunction036` and `bcrypt_32::BCryptGenRandom`
-  use the kernel CSPRNG through `SYS_RANDOM_BYTES` and fail closed.
+- `shlwapi_32` exports `PathAppendA` alone: the bounded, canonicalising join
+  shared with the x64 DLL.
+- `advapi32_32::SystemFunction036` / `CryptGenRandom` and
+  `bcrypt_32::BCryptGenRandom` share one chunked fill from the kernel
+  CSPRNG (`common/duet32_random.h`) and fail on a short count.
 
 Live verification: `userland/apps/pe32_rich/pe32_rich.c` imports
 one or two functions from each i386 DLL and prints a per-DLL

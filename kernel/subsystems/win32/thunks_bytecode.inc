@@ -732,12 +732,19 @@
     0x5F,                         // 0x259 pop rdi ; restore callee-saved
     0x31, 0xC0,                   // 0x25A xor eax, eax ; unresolved import returns 0
     0xC3,                         // 0x25C ret
-    // Pad 0x25D..0x272 with int3 so every later stub offset is
-    // unchanged. Unreachable by construction; if control ever does
-    // arrive here it traps loudly instead of sliding into the next
-    // stub's bytes.
-    0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, // 0x25D..0x267
-    0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, // 0x268..0x272
+
+    // --- status-returning miss logger (offset 0x25D, 22 bytes) ---
+    // The same report, for imports whose callers read 0 as success
+    // (NTSTATUS, SECURITY_STATUS, WinVerifyTrust). It fills exactly
+    // the space up to 0x272, so every later stub offset is unchanged.
+    0x48, 0x8B, 0x04, 0x24,       // 0x25D mov rax, [rsp] ; return address
+    0x57,                         // 0x261 push rdi ; RDI is non-volatile in Win64
+    0x48, 0x89, 0xC7,             // 0x262 mov rdi, rax ; arg0 = return address
+    0xB8, 0x10, 0x00, 0x00, 0x00, // 0x265 mov eax, 16 (SYS_WIN32_MISS_LOG)
+    0xCD, 0x80,                   // 0x26A int 0x80
+    0x5F,                         // 0x26C pop rdi ; restore callee-saved
+    0xB8, 0xBB, 0x00, 0x00, 0xC0, // 0x26D mov eax, 0xC00000BB (STATUS_NOT_SUPPORTED)
+    0xC3,                         // 0x272 ret
 
     // === CRT argc / argv accessors ==================
     //

@@ -7800,6 +7800,7 @@ host_kernel_function(w3s_e3_desktop_authz apps/browser.cpp "void StrCopyCap" w3s
 host_kernel_function(w3s_e3_desktop_authz apps/browser.cpp "bool BrowserCertVerify" w3s_e3_browser_cert_verify)
 host_kernel_function(w3s_e3_desktop_authz apps/browser.cpp "void ResetVerifiedSpki" w3s_e3_browser_reset_spki)
 host_kernel_function(w3s_e3_desktop_authz apps/browser.cpp "bool TakeVerifiedSpki" w3s_e3_browser_take_spki)
+host_kernel_function(w3s_e3_desktop_authz apps/browser.cpp "bool TakeShortKeyRefusal" w3s_e3_browser_take_short_key)
 host_kernel_function(w3s_e3_desktop_authz apps/browser.cpp "void OnSetCookie" w3s_e3_browser_on_set_cookie)
 host_kernel_function(w3s_e3_desktop_authz core/menu_dispatch.cpp "void MenuReboot" w3s_e3_menu_reboot)
 host_kernel_function(w3s_e3_desktop_authz core/menu_dispatch.cpp "void MenuShutdown" w3s_e3_menu_shutdown)
@@ -8686,6 +8687,7 @@ foreach(_jmode 1 2 3 4 6)
         "${CMAKE_SOURCE_DIR}/../../kernel/util/random.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/util/random_jitter.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/chacha20_poly1305.cpp"
     )
     target_compile_definitions("test_${_jtgt}" PRIVATE
         DUETOS_HOST_TEST=1
@@ -12782,4 +12784,80 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/drivers/audio/hda_pcm.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/usb_audio.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/audio/audio_backend.cpp"
+)
+
+# An unresolved bcrypt / ncrypt / WinVerifyTrust import must report failure.
+add_host_test(win32_miss_fail_closed)
+target_sources(
+    test_win32_miss_fail_closed PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/win32/thunks.cpp"
+)
+target_include_directories(test_win32_miss_fail_closed PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel")
+# The thunk table is hashed and checked at compile time; same limit as the kernel.
+target_compile_options(
+    test_win32_miss_fail_closed
+    PRIVATE $<$<CXX_COMPILER_ID:Clang>:-fconstexpr-steps=20000000>
+)
+
+# win32-rng-one-kernel-source: the freestanding RNG DLLs, included by the test.
+foreach(_rng_dll bcryptprimitives_prng bcrypt32_genrandom)
+    add_executable(test_${_rng_dll} test_${_rng_dll}.c)
+    target_compile_options(
+        test_${_rng_dll}
+        PRIVATE -Wno-pedantic -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast
+    )
+    add_test(NAME ${_rng_dll} COMMAND test_${_rng_dll})
+endforeach()
+
+# rng-request-key-outside-lock: RandomFillBytes with a scripted CPU RNG.
+add_host_test(random_request_key)
+target_sources(
+    test_random_request_key
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/util/random.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/chacha20_poly1305.cpp"
+)
+target_include_directories(test_random_request_key PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel")
+target_compile_definitions(
+    test_random_request_key
+    PRIVATE DUETOS_HOST_TEST=1 DUETOS_FIX_JOURNAL_OFF=1 DUETOS_RANDOM_HOST_CPU_STUB=1
+)
+target_link_libraries(test_random_request_key PRIVATE Threads::Threads)
+
+# linux-getrandom-contract: DoGetRandom and the SYS_RANDOM_BYTES case, compiled verbatim.
+add_host_test(linux_getrandom_contract)
+target_compile_definitions(test_linux_getrandom_contract PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(linux_getrandom_contract subsystems/linux/syscall_misc.cpp "i64 DoGetRandom" lgr_do_getrandom)
+fuvm_extract_case(linux_getrandom_contract SYS_RANDOM_BYTES lgr_sys_random_bytes)
+host_kernel_function(linux_getrandom_contract syscall/random_user.cpp "u64 RandomFillUser" lgr_random_fill_user)
+
+# cert-ecdsa-der-and-edge-vectors: committed Wycheproof subset (tools/test/gen-wycheproof-header.py).
+add_host_test(wycheproof_ecdsa)
+target_compile_definitions(test_wycheproof_ecdsa PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_wycheproof_ecdsa
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/x509_verify.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/ec.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/bigint.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/rsa.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/asn1.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/x509.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha384.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha512.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/ed25519.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/util/datetime.cpp"
+)
+if(NOT MSVC)
+    target_compile_options(test_wycheproof_ecdsa PRIVATE -Wno-comment)
+endif()
+add_host_test(wycheproof_primitives)
+target_sources(
+    test_wycheproof_primitives
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/x25519.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes_gcm.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes_keywrap.cpp"
 )
