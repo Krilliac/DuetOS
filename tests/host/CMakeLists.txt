@@ -11813,7 +11813,7 @@ endif()
 # g-win-audio: the Win32 audio DLLs (winmm, winmm_32, xaudio2_8, mmdevapi, dsound) against a model of the kernel's
 # playback ring and a fake clock (duet_audio_fake_device.h). Each test compiles the shipping DLL source.
 if(NOT MSVC)
-    foreach(_gwa resampler winmm winmm_32 xaudio2 wasapi dsound)
+    foreach(_gwa resampler winmm winmm_32 xaudio2 wasapi dsound two_dlls)
         add_executable(test_gwa_${_gwa} test_gwa_${_gwa}.c)
         target_compile_options(test_gwa_${_gwa} PRIVATE
             -Wno-conversion -Wno-sign-conversion -Wno-shadow -Wno-pedantic -Wno-incompatible-pointer-types
@@ -11823,4 +11823,14 @@ if(NOT MSVC)
         add_test(NAME gwa_${_gwa} COMMAND test_gwa_${_gwa})
         set_tests_properties(gwa_${_gwa} PROPERTIES TIMEOUT 60)
     endforeach()
+    # Two DLLs in one process: each has its own copy of the engine, so each is a source file of its own.
+    target_sources(test_gwa_two_dlls PRIVATE test_gwa_two_dlls_dsound.c)
 endif()
+add_host_test(gwa_usb_mix)
+target_compile_definitions(test_gwa_usb_mix PRIVATE DUETOS_HOST_TEST=1)
+target_sources(test_gwa_usb_mix PRIVATE
+    "${CMAKE_SOURCE_DIR}/../../kernel/drivers/audio/hda.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/drivers/audio/hda_hdmi.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/drivers/audio/hda_pcm.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/usb_audio.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/audio/audio_backend.cpp")

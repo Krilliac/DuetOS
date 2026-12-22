@@ -1,14 +1,18 @@
 /* tests/host/duet_audio_fake_device.h -- the kernel side of playback for the
  * Win32 audio DLL tests: SYS_AUDIO_WRITE / SYS_AUDIO_DEVICE_INFO on a model of
- * the 4096-frame ring (128 frames of lead, short writes, 48 frames played per
- * millisecond), a fake clock, and threads that run in lock step with it.
+ * the 4096-frame ring (128 frames of lead, short writes, one write position
+ * per stream, 48 frames played per millisecond), a fake clock, and threads
+ * that run in lock step with it.
  *
  * Threads started by the DLL are real pthreads, but only one thing runs at a
  * time: the test thread, or (inside fad_advance / fad_settle) one DLL thread
  * until it sleeps. So every test is deterministic and needs no real time.
  *
  * Include it before the DLL source. It defines the duet_ae_sys_* set of
- * duet_audio_engine.h; the test adds what its DLL needs besides. */
+ * duet_audio_engine.h; the test adds what its DLL needs besides.
+ *
+ * Two DLLs in one process are two source files: both define FAD_SHARED before
+ * this header, the second one FAD_CLIENT too. */
 #ifndef DUETOS_TESTS_DUET_AUDIO_FAKE_DEVICE_H
 #define DUETOS_TESTS_DUET_AUDIO_FAKE_DEVICE_H
 
@@ -23,6 +27,13 @@
 #define FAD_REC_MAX (48000u * 8u)
 #define FAD_THREADS 32
 #define FAD_EVENTS 4096
+#define FAD_STREAMS 8u
+
+#if defined(FAD_SHARED)
+#define FAD_FN
+#else
+#define FAD_FN static
+#endif
 
 typedef struct FadThread
 {
@@ -35,19 +46,20 @@ typedef struct FadThread
     void* arg;
 } FadThread;
 
-static struct
+struct Fad
 {
     pthread_mutex_t mu;
     pthread_cond_t cv;
     unsigned now_ms;
-    unsigned level;      /* frames between the DMA position and the write position */
-    unsigned dma_bytes;  /* position in the ring, wraps */
-    int no_device;       /* no playback backend */
-    int stuck;           /* the DMA position stands still */
-    int refuse_writes;   /* an output that takes nothing: HDMI without an open stream */
-    int refuse_threads;  /* SYS_THREAD_CREATE fails */
-    short* rec;          /* every accepted frame, in order */
-    unsigned rec_frames; /* accepted since the last fad_forget */
+    unsigned level[FAD_STREAMS]; /* frames between the DMA position and the stream's write position */
+    int uneven;                  /* play 47 to 49 frames per millisecond, as a real clock does */
+    unsigned dma_bytes;          /* position in the ring, wraps */
+    int no_device;               /* no playback backend */
+    int stuck;                   /* the DMA position stands still */
+    int refuse_writes;           /* an output that takes nothing: HDMI without an open stream */
+    int refuse_threads;          /* SYS_THREAD_CREATE fails */
+    short* rec;                  /* every accepted frame, in order */
+    unsigned rec_frames;         /* accepted since the last fad_forget */
     unsigned writes;
     FadThread th[FAD_THREADS];
     unsigned event_ms[FAD_EVENTS]; /* event sets: when, and which */
@@ -55,31 +67,44 @@ static struct
     unsigned events;
     unsigned long long post[FAD_EVENTS][4]; /* posted messages */
     unsigned posts;
-} g_fad = {.mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER};
+};
 
-static _Thread_local int g_fad_self = -1; /* index of a DLL thread, -1 = test thread */
+#if defined(FAD_CLIENT)
+extern struct Fad g_fad;
+extern _Thread_local int g_fad_self;
+long long fad_stream_write(const void* pcm, unsigned bytes, unsigned stream);
+long long fad_stream_info(unsigned long long op, unsigned stream);
+void fad_park(unsigned ms, unsigned* addr, unsigned expected);
+void fad_sleep(unsigned ms);
+long long fad_thread_create(unsigned (*fn)(void*), void* arg);
+void fad_thread_join(long long handle);
+void fad_event(unsigned long long h);
+#else
+FAD_FN struct Fad g_fad = {.mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER};
+FAD_FN _Thread_local int g_fad_self = -1; /* index of a DLL thread, -1 = test thread */
 
-static long long fad_write(const void* pcm, unsigned bytes)
+FAD_FN long long fad_stream_write(const void* pcm, unsigned bytes, unsigned stream)
 {
-    if (g_fad.no_device || g_fad.refuse_writes || !pcm || bytes < 4u)
+    if (stream >= FAD_STREAMS || g_fad.no_device || g_fad.refuse_writes || !pcm || bytes < 4u)
         return 0;
     ++g_fad.writes;
-    if (g_fad.level < FAD_LEAD)
-        g_fad.level = FAD_LEAD; /* the cursor is anchored ahead of the DMA position */
+    unsigned* const level = &g_fad.level[stream];
+    if (*level < FAD_LEAD)
+        *level = FAD_LEAD; /* the cursor is anchored ahead of the DMA position */
     unsigned n = (bytes > FAD_RING * 4u ? FAD_RING * 4u : bytes) / 4u;
-    if (n > FAD_RING - g_fad.level)
-        n = FAD_RING - g_fad.level;
+    if (n > FAD_RING - *level)
+        n = FAD_RING - *level;
     if (!g_fad.rec)
         g_fad.rec = (short*)calloc(FAD_REC_MAX, 4u);
     if (g_fad.rec_frames + n <= FAD_REC_MAX)
         memcpy(g_fad.rec + g_fad.rec_frames * 2u, pcm, n * 4u);
     g_fad.rec_frames += n;
-    g_fad.level += n;
+    *level += n;
     return n;
 }
-static long long fad_info(unsigned long long op)
+FAD_FN long long fad_stream_info(unsigned long long op, unsigned stream)
 {
-    if (g_fad.no_device)
+    if (g_fad.no_device || stream >= FAD_STREAMS)
         return 0;
     switch (op)
     {
@@ -94,10 +119,18 @@ static long long fad_info(unsigned long long op)
     case 8:
         return g_fad.dma_bytes;
     case 10:
-        return 1 + (long long)g_fad.level;
+        return 1 + (long long)g_fad.level[stream];
     default:
         return 0;
     }
+}
+static long long fad_write(const void* pcm, unsigned bytes)
+{
+    return fad_stream_write(pcm, bytes, 0u);
+}
+static long long fad_info(unsigned long long op)
+{
+    return fad_stream_info(op, 0u);
 }
 
 /* Let every DLL thread that has something to do run until all sleep. */
@@ -133,8 +166,10 @@ static void fad_advance(unsigned ms)
         ++g_fad.now_ms;
         if (!g_fad.stuck)
         {
-            g_fad.level = g_fad.level > 48u ? g_fad.level - 48u : 0u;
-            g_fad.dma_bytes = (g_fad.dma_bytes + 48u * 4u) % (FAD_RING * 4u);
+            const unsigned played = g_fad.uneven ? 47u + g_fad.now_ms * 7u % 3u : 48u;
+            for (unsigned s = 0; s < FAD_STREAMS; ++s)
+                g_fad.level[s] = g_fad.level[s] > played ? g_fad.level[s] - played : 0u;
+            g_fad.dma_bytes = (g_fad.dma_bytes + played * 4u) % (FAD_RING * 4u);
         }
         fad_settle();
     }
@@ -149,7 +184,7 @@ static void fad_forget(void)
 }
 
 /* Called on a DLL thread: give the turn back and sleep. */
-static void fad_park(unsigned ms, unsigned* addr, unsigned expected)
+FAD_FN void fad_park(unsigned ms, unsigned* addr, unsigned expected)
 {
     FadThread* t = &g_fad.th[g_fad_self];
     pthread_mutex_lock(&g_fad.mu);
@@ -164,7 +199,7 @@ static void fad_park(unsigned ms, unsigned* addr, unsigned expected)
     t->asleep = 0;
     pthread_mutex_unlock(&g_fad.mu);
 }
-static void fad_sleep(unsigned ms)
+FAD_FN void fad_sleep(unsigned ms)
 {
     if (g_fad_self >= 0)
         fad_park(ms, NULL, 0u);
@@ -187,7 +222,7 @@ static void* fad_thread_main(void* arg)
     pthread_mutex_unlock(&g_fad.mu);
     return NULL;
 }
-static long long fad_thread_create(unsigned (*fn)(void*), void* arg)
+FAD_FN long long fad_thread_create(unsigned (*fn)(void*), void* arg)
 {
     if (g_fad.refuse_threads)
         return -1;
@@ -205,7 +240,7 @@ static long long fad_thread_create(unsigned (*fn)(void*), void* arg)
     }
     return -1;
 }
-static void fad_thread_join(long long handle)
+FAD_FN void fad_thread_join(long long handle)
 {
     FadThread* t = &g_fad.th[handle - 0x400];
     for (int i = 0; i < 10000 && !t->dead; ++i)
@@ -226,7 +261,7 @@ static int fad_threads_alive(void)
         n += g_fad.th[i].used && !g_fad.th[i].dead;
     return n;
 }
-static void fad_event(unsigned long long h)
+FAD_FN void fad_event(unsigned long long h)
 {
     if (g_fad.events < FAD_EVENTS)
     {
@@ -235,14 +270,16 @@ static void fad_event(unsigned long long h)
     }
 }
 
+#endif /* !FAD_CLIENT */
+
 /* The engine's system calls. */
 static long long duet_ae_sys_info(unsigned op)
 {
-    return fad_info(op);
+    return fad_stream_info(op, 0u);
 }
 static long long duet_ae_sys_write(const void* pcm, unsigned bytes)
 {
-    return fad_write(pcm, bytes);
+    return fad_stream_write(pcm, bytes, 0u);
 }
 static unsigned duet_ae_sys_now_ms(void)
 {
