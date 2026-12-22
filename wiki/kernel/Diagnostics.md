@@ -5,7 +5,7 @@
 > **Execution context:** Kernel — most APIs are IRQ-safe; a few self-tests
 > run from process context during boot
 >
-> **Maturity:** v0 stable — 33 passive + 12 active modules; UBSAN off by default
+> **Maturity:** v0 stable — 33 passive + 12 active modules; UBSAN is a build option
 
 ## Overview
 
