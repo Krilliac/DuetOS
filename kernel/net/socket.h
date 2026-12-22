@@ -503,7 +503,8 @@ i64 SocketRecvStream(u32 idx, u8* out, u32 cap);
 /// ticks. 0 (the default) blocks forever. A non-zero value bounds how
 /// long a blocking stream recv waits for an established-but-silent peer
 /// before returning -ETIMEDOUT, so a network client cannot hang
-/// indefinitely on a stalled connection. No-op on an invalid index.
+/// indefinitely on a stalled connection. Holds for loopback pairs too.
+/// No-op on an invalid index.
 void SocketSetRecvTimeout(u32 idx, u64 ticks);
 
 /// shutdown(2) half-close. how: 0 = SHUT_RD, 1 = SHUT_WR, 2 = SHUT_RDWR.

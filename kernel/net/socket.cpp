@@ -2287,7 +2287,31 @@ i64 SocketRecvStream(u32 idx, u8* out, u32 cap)
         // Kernel-buffer variant: `out` is the syscall handler's kernel
         // staging buffer (the handler CopyToUser's it afterwards), so the
         // user-pointer PipeRead would CopyToUser it and fail (-EFAULT).
-        const i64 got = ::duetos::ipc::PipeReadKernel(recv_pipe.pipe_idx(), out, cap);
+        i64 got = 0;
+        if (state.recv_timeout_ticks == 0)
+        {
+            got = ::duetos::ipc::PipeReadKernel(recv_pipe.pipe_idx(), out, cap);
+        }
+        else
+        {
+            // The pipe wait has no timed form, so poll like the TCB path below.
+            const u64 pipe_deadline = ::duetos::time::TickCount() + state.recv_timeout_ticks;
+            while ((got = ::duetos::ipc::PipeTryReadKernel(recv_pipe.pipe_idx(), out, cap)) ==
+                   ::duetos::ipc::kPipeErrWouldBlock)
+            {
+                if (::duetos::time::TickCount() >= pipe_deadline)
+                {
+                    got = -110; // -ETIMEDOUT
+                    break;
+                }
+                sched::SchedSleepTicks(1);
+                if (!SocketAlive(idx) || SocketReadShutdown(idx))
+                {
+                    got = 0;
+                    break;
+                }
+            }
+        }
         recv_pipe.Release();
         if (got > 0)
         {
