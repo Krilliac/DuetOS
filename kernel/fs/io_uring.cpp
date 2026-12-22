@@ -30,6 +30,7 @@
 
 #include "arch/x86_64/serial.h"
 #include "core/panic.h"
+#include "log/klog.h"
 #include "mm/address_space.h"
 #include "mm/frame_allocator.h"
 #include "mm/page.h"
@@ -250,6 +251,98 @@ void IoUringReapExitedOwners()
     for (u32 i = 0; i < item_count; ++i)
     {
         core::ProcessRelease(items[i].owner);
+    }
+}
+
+// One mapping row being torn down. The row stays in the table, marked
+// `publishing`, and keeps its map_refs and Process reference until the PTEs are
+// proven gone: the ring frames must never be freed under a live PTE.
+struct RingMapClaim
+{
+    u32 map_idx = kIoUringMapCap;
+    IoUringSharedMap map{};
+    mm::PhysAddr frames[kIoUringMaxSqePages]{};
+    u32 frame_count = 0;
+};
+static_assert(kIoUringMaxSqePages >= kIoUringMaxRingPages, "RingMapClaim::frames holds either area");
+
+// Caller holds g_io_uring_lock and has checked that the row is in use and not
+// already claimed.
+RingMapClaim ClaimRingMapLocked(u32 map_idx)
+{
+    IoUringSharedMap& entry = g_ring_maps[map_idx];
+    entry.publishing = true;
+    RingMapClaim claim{};
+    claim.map_idx = map_idx;
+    claim.map = entry;
+    if (entry.ring_idx < kIoUringPoolCap && g_rings[entry.ring_idx].in_use)
+    {
+        const IoUringSlot& s = g_rings[entry.ring_idx];
+        const u32 avail = entry.is_sqes ? s.sqe_page_count : s.ring_page_count;
+        claim.frame_count = (entry.page_count < avail) ? entry.page_count : avail;
+        for (u32 pg = 0; pg < claim.frame_count; ++pg)
+        {
+            claim.frames[pg] = entry.is_sqes ? s.sqe_frames[pg] : s.ring_frames[pg];
+        }
+    }
+    return claim;
+}
+
+// Claims the first free row at or after `first` that `wanted` accepts. One lock
+// hold per call: every munmap and every exit scan the table, most without a ring.
+template <typename Wanted> bool ClaimNextRingMap(u32 first, Wanted wanted, RingMapClaim* out)
+{
+    sync::SpinLockGuard guard(g_io_uring_lock);
+    for (u32 i = first; i < kIoUringMapCap; ++i)
+    {
+        const IoUringSharedMap& entry = g_ring_maps[i];
+        if (entry.in_use && !entry.publishing && wanted(entry))
+        {
+            *out = ClaimRingMapLocked(i);
+            return true;
+        }
+    }
+    return false;
+}
+
+// [task context, sleeps; no spinlock held] Remove the claimed PTEs, all or
+// none. The address space refuses while a kernel write lease covers one of the
+// pages; the row then goes back to normal and the mapping stays as it was.
+bool UnmapClaimedRingMap(const RingMapClaim& claim)
+{
+    if (claim.frame_count == claim.map.page_count && claim.frame_count > 0 &&
+        mm::AddressSpaceUnmapBorrowedRangeExpected(claim.map.owner->as, claim.map.base_va, claim.frames,
+                                                   claim.frame_count))
+    {
+        return true;
+    }
+    sync::SpinLockGuard guard(g_io_uring_lock);
+    g_ring_maps[claim.map_idx].publishing = false;
+    return false;
+}
+
+// The claimed PTEs are gone: drop the row, its map_refs (which may free the
+// ring) and its Process reference.
+void FinishRingMapUnmap(const RingMapClaim& claim)
+{
+    ReclaimFrames rf{};
+    {
+        sync::SpinLockGuard guard(g_io_uring_lock);
+        g_ring_maps[claim.map_idx] = IoUringSharedMap{};
+        if (claim.map.ring_idx < kIoUringPoolCap)
+        {
+            IoUringSlot& s = g_rings[claim.map.ring_idx];
+            if (s.map_refs > 0)
+            {
+                --s.map_refs;
+            }
+            ClaimReclaimableLocked(s, &rf);
+        }
+    }
+    FreeReclaimedFrames(rf);
+    if (claim.map.owner != nullptr)
+    {
+        core::ProcessRelease(claim.map.owner);
     }
 }
 
@@ -682,82 +775,21 @@ void IoUringDetachProcess(u64 pid)
     }
 
     // Step 1: Unmap and release any borrowed shared mappings owned by `pid`.
-    for (;;)
+    // A row whose unmap is refused stays: IoUringReapExitedOwners drops it once
+    // the address space, and with it the PTEs, is gone.
+    const auto owned = [pid](const IoUringSharedMap& entry) { return entry.owner_pid == pid; };
+    RingMapClaim claim{};
+    for (u32 next = 0; ClaimNextRingMap(next, owned, &claim); next = claim.map_idx + 1)
     {
-        IoUringSharedMap claimed{};
-        mm::PhysAddr frames_copy[kIoUringMaxSqePages]{};
-        u32 frame_count = 0;
-        bool found = false;
+        const core::Process* owner = claim.map.owner;
+        const bool as_live = owner != nullptr && owner->as != nullptr &&
+                             core::ProcessLifecycleLoad(owner) != core::ProcessLifecycleState::Exited;
+        if (as_live && !UnmapClaimedRingMap(claim))
         {
-            sync::SpinLockGuard guard(g_io_uring_lock);
-            for (u32 i = 0; i < kIoUringMapCap; ++i)
-            {
-                IoUringSharedMap& entry = g_ring_maps[i];
-                if (!entry.in_use || entry.publishing || entry.owner_pid != pid)
-                {
-                    continue;
-                }
-                claimed = entry;
-                entry = IoUringSharedMap{};
-                if (claimed.ring_idx < kIoUringPoolCap)
-                {
-                    const IoUringSlot& s = g_rings[claimed.ring_idx];
-                    if (s.in_use)
-                    {
-                        const u32 avail = claimed.is_sqes ? s.sqe_page_count : s.ring_page_count;
-                        frame_count = (claimed.page_count < avail) ? claimed.page_count : avail;
-                        for (u32 p = 0; p < frame_count; ++p)
-                        {
-                            frames_copy[p] = claimed.is_sqes ? s.sqe_frames[p] : s.ring_frames[p];
-                        }
-                    }
-                }
-                found = true;
-                break;
-            }
+            KLOG_WARN_V("fs/io_uring", "detach: ring mapping kept until its address space is gone; pid", pid);
+            continue;
         }
-        if (!found)
-        {
-            break;
-        }
-
-        if (claimed.owner != nullptr && claimed.owner->as != nullptr &&
-            core::ProcessLifecycleLoad(claimed.owner) != core::ProcessLifecycleState::Exited)
-        {
-            bool unmapped = false;
-            if (frame_count == claimed.page_count && frame_count > 0)
-            {
-                unmapped = mm::AddressSpaceUnmapBorrowedRangeExpected(claimed.owner->as, claimed.base_va, frames_copy,
-                                                                      frame_count);
-            }
-            if (!unmapped)
-            {
-                for (u32 pg = 0; pg < claimed.page_count; ++pg)
-                {
-                    (void)mm::AddressSpaceUnmapBorrowedPage(claimed.owner->as,
-                                                            claimed.base_va + static_cast<u64>(pg) * mm::kPageSize);
-                }
-            }
-        }
-
-        ReclaimFrames rf{};
-        {
-            sync::SpinLockGuard guard(g_io_uring_lock);
-            if (claimed.ring_idx < kIoUringPoolCap)
-            {
-                IoUringSlot& s = g_rings[claimed.ring_idx];
-                if (s.map_refs > 0)
-                {
-                    --s.map_refs;
-                }
-                ClaimReclaimableLocked(s, &rf);
-            }
-        }
-        FreeReclaimedFrames(rf);
-        if (claimed.owner != nullptr)
-        {
-            core::ProcessRelease(claimed.owner);
-        }
+        FinishRingMapUnmap(claim);
     }
 
     // Step 2: Mark any rings owned by `pid` closing, wake waiters, and reclaim
@@ -1242,7 +1274,7 @@ i64 IoUringTryMmap(core::Process* p, u64 addr, u64 len, u64 prot, u64 flags, u64
     return static_cast<i64>(base);
 }
 
-u64 IoUringUnmapRange(core::Process* p, u64 addr, u64 len)
+i64 IoUringUnmapRange(core::Process* p, u64 addr, u64 len)
 {
     IoUringReapExitedOwners();
     if (p == nullptr || p->as == nullptr || len == 0 || (addr & (mm::kPageSize - 1ULL)) != 0)
@@ -1255,80 +1287,22 @@ u64 IoUringUnmapRange(core::Process* p, u64 addr, u64 len)
         return 0;
     }
     const u64 req_end = addr + aligned_len;
-    u64 unmapped_pages = 0;
+    i64 unmapped_pages = 0;
 
-    for (;;)
+    const auto inside = [p, addr, req_end](const IoUringSharedMap& entry)
     {
-        IoUringSharedMap claimed{};
-        mm::PhysAddr frames_copy[kIoUringMaxSqePages]{};
-        u32 frame_count = 0;
-        bool found = false;
+        const u64 entry_end = entry.base_va + static_cast<u64>(entry.page_count) * mm::kPageSize;
+        return entry.owner == p && entry.base_va >= addr && entry_end <= req_end;
+    };
+    RingMapClaim claim{};
+    for (u32 next = 0; ClaimNextRingMap(next, inside, &claim); next = claim.map_idx + 1)
+    {
+        if (!UnmapClaimedRingMap(claim))
         {
-            sync::SpinLockGuard guard(g_io_uring_lock);
-            for (u32 i = 0; i < kIoUringMapCap; ++i)
-            {
-                IoUringSharedMap& entry = g_ring_maps[i];
-                if (!entry.in_use || entry.publishing || entry.owner != p)
-                {
-                    continue;
-                }
-                const u64 entry_end = entry.base_va + static_cast<u64>(entry.page_count) * mm::kPageSize;
-                if (entry.base_va >= addr && entry_end <= req_end)
-                {
-                    claimed = entry;
-                    entry = IoUringSharedMap{};
-                    if (claimed.ring_idx < kIoUringPoolCap)
-                    {
-                        const IoUringSlot& s = g_rings[claimed.ring_idx];
-                        if (s.in_use)
-                        {
-                            const u32 avail = claimed.is_sqes ? s.sqe_page_count : s.ring_page_count;
-                            frame_count = (claimed.page_count < avail) ? claimed.page_count : avail;
-                            for (u32 pg = 0; pg < frame_count; ++pg)
-                            {
-                                frames_copy[pg] = claimed.is_sqes ? s.sqe_frames[pg] : s.ring_frames[pg];
-                            }
-                        }
-                    }
-                    found = true;
-                    break;
-                }
-            }
+            return kIoUringErrBusy;
         }
-        if (!found)
-        {
-            break;
-        }
-
-        bool unmapped = false;
-        if (frame_count == claimed.page_count && frame_count > 0)
-        {
-            unmapped = mm::AddressSpaceUnmapBorrowedRangeExpected(p->as, claimed.base_va, frames_copy, frame_count);
-        }
-        if (!unmapped)
-        {
-            for (u32 pg = 0; pg < claimed.page_count; ++pg)
-            {
-                (void)mm::AddressSpaceUnmapBorrowedPage(p->as, claimed.base_va + static_cast<u64>(pg) * mm::kPageSize);
-            }
-        }
-        unmapped_pages += claimed.page_count;
-
-        ReclaimFrames rf{};
-        {
-            sync::SpinLockGuard guard(g_io_uring_lock);
-            if (claimed.ring_idx < kIoUringPoolCap)
-            {
-                IoUringSlot& s = g_rings[claimed.ring_idx];
-                if (s.map_refs > 0)
-                {
-                    --s.map_refs;
-                }
-                ClaimReclaimableLocked(s, &rf);
-            }
-        }
-        FreeReclaimedFrames(rf);
-        core::ProcessRelease(claimed.owner);
+        unmapped_pages += claim.map.page_count;
+        FinishRingMapUnmap(claim);
     }
 
     return unmapped_pages;

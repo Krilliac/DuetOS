@@ -1155,7 +1155,11 @@ i64 DoMunmap(u64 addr, u64 len)
     // the ring unmapped behind an -EPERM. Lock order: vm_transaction_lock ->
     // g_io_uring_lock (spin, dropped before every AS edit) -> AS mutation_lock;
     // IoUringUnmapRange never takes vm_transaction_lock.
-    u64 borrowed_freed = fs::IoUringUnmapRange(p, addr, aligned_len);
+    // A refused ring unmap (-EBUSY) leaves the ring mapped and its frames alive.
+    const i64 uring_freed = fs::IoUringUnmapRange(p, addr, aligned_len);
+    if (uring_freed < 0)
+        return uring_freed;
+    u64 borrowed_freed = static_cast<u64>(uring_freed);
     const i64 memfd_freed = MemfdUnmapRange(p, addr, aligned_len);
     if (memfd_freed < 0)
         return memfd_freed;

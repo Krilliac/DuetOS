@@ -67,6 +67,7 @@
 #include "fs/duetfs.h"
 #include "fs/fat32.h"
 #include "fs/file_route.h"
+#include "fs/io_uring.h"
 #include "fs/tmpfs.h"
 #include "ipc/handle_table.h"
 #include "ipc/kevent.h"
@@ -2988,6 +2989,19 @@ void SyscallDispatch(arch::TrapFrame* frame)
         // Native/ELF Tasks have no token, so the operation is a no-op.
         sched::SchedDropCurrentOwnedUserStack();
         caller->stack = {};
+
+        // Ring pages are borrowed, so the clear below would leave them mapped
+        // in the new image. Refused only while a kernel write lease covers one.
+        if (fs::IoUringUnmapRange(caller, 0, mm::kUserVaTopExclusive) < 0)
+        {
+            KLOG_ERROR_V("syscall/execve", "io_uring unmap failed past point of no return, terminating task (pid)",
+                         caller->pid);
+            mm::KFree(buf);
+            vm_transaction.Unlock();
+            frame->rax = static_cast<u64>(-1);
+            sched::SchedRequestCurrentExit(sched::KillReason::ProtocolViolation);
+            return;
+        }
 
         // Tear down the remaining AS user mappings, then ElfLoad into the
         // same AS. Past this point any failure is fatal — the caller's
