@@ -235,8 +235,7 @@ void TestFasterThanReference()
     for (u32 i = 0; i < 5; ++i)
     {
         KeepBestSeconds(gcm,
-                        [&]
-                        {
+                        [&] {
                             (void)AesGcm128Encrypt(k.key, iv, nullptr, 0, data.data(), static_cast<u32>(data.size()),
                                                    out.data(), tag.data());
                         });
