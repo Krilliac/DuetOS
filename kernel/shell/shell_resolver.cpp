@@ -269,7 +269,7 @@ void CmdLookup(const char* name)
         SetExit(1);
         return;
     }
-    bool no_such_name = false;
+    const char* why = ": no answer)";
     for (u32 i = 0; i <= kLookupWaitTicks; ++i)
     {
         const net::DnsResult r = net::NetDnsResultWait(receipt, 1);
@@ -287,7 +287,10 @@ void CmdLookup(const char* name)
         }
         if (r.superseded)
         {
-            no_such_name = r.no_such_name;
+            if (r.no_such_name)
+                why = ": no such name)";
+            else if (r.server_failed)
+                why = ": the server could not answer)";
             break;
         }
     }
@@ -295,7 +298,7 @@ void CmdLookup(const char* name)
     Out(name);
     Out(" (via ");
     Out(RouteName(route));
-    OutLn(no_such_name ? ": no such name)" : ": no answer)");
+    OutLn(why);
     SetExit(1);
 }
 
