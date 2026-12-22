@@ -173,14 +173,19 @@ void TimerHandler()
     {
         core::LogWithValue(core::LogLevel::Debug, "arch/timer", "tick", g_ticks);
     }
-    // ALSO emit an unfiltered direct-serial heartbeat so a CI
-    // failure log shows whether the timer kept firing during a
-    // wedge. The kheartbeat scheduler thread depends on the
-    // scheduler being healthy; this depends only on timer IRQs
-    // being delivered. If the smoke task hangs but [tick-irq]
-    // keeps printing, the timer is alive and the wedge is in
-    // task wakeup. If [tick-irq] also stops, IRQs themselves
-    // were disabled or the LAPIC stopped.
+    // ALSO emit a direct-serial heartbeat so a CI failure log
+    // shows whether the timer kept firing during a wedge. The
+    // kheartbeat scheduler thread depends on the scheduler being
+    // healthy; this depends only on timer IRQs being delivered. If
+    // the smoke task hangs but [tick-irq] keeps printing, the timer
+    // is alive and the wedge is in task wakeup. If [tick-irq] also
+    // stops, IRQs themselves were disabled or the LAPIC stopped.
+    //
+    // With the serial trace on (Debug level or below) the line comes
+    // every 5 s. Without it, the release default, it comes at 5 s and
+    // then every 60 s (BootTickHeartbeatDue): up to a minute without
+    // one proves nothing there. The [init-wedge] check below still
+    // samples every 5 s until init is complete, at every log level.
     //
     // Period is 5 s rather than 1 s. The UART is the dominant
     // slow path under QEMU TCG (~50 us per character), and 30+

@@ -1272,11 +1272,13 @@ void AcpiInit(uptr multiboot_info_phys)
     KLOG_TRACE_SCOPE("acpi", "AcpiInit");
     KASSERT(multiboot_info_phys != 0, "acpi", "AcpiInit null multiboot info");
 
-    // Structural step sentinels. Raw SerialWrite so they emit even
-    // in a fault-loop context (klog could deadlock on the spinlock
-    // we already hold, or its formatting could re-page-fault). A
-    // clean boot adds ~13 short lines; a fault loop pins the last
-    // line printed to the failing step.
+    // Structural step sentinels. Written straight to serial, not
+    // through klog, so they work even in a fault-loop context (klog
+    // could deadlock on the spinlock we already hold, or its
+    // formatting could re-page-fault): the last line printed names
+    // the failing step. They appear only at Debug level or below
+    // (TraceStep). A release boot prints none of them, so to localise
+    // a wedge here boot it with `loglevel=d` first.
     TraceStep("[acpi] step=enter\n");
 
     TraceStep("[acpi] step=find-rsdp\n");
