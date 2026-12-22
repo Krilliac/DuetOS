@@ -412,6 +412,7 @@ static int ntdll_object_name(void* object_attributes, char name[64], unsigned lo
     return 1;
 }
 
+#ifndef DUETOS_NTDLL_HOST_TEST
 static long long ntdll_sys_named_kobj(unsigned int type, const char* name, unsigned long long init, int open_only)
 {
     long long rv;
@@ -424,6 +425,7 @@ static long long ntdll_sys_named_kobj(unsigned int type, const char* name, unsig
                      : "memory");
     return rv;
 }
+#endif
 
 /* type: 0=mutex, 1=event, 2=semaphore. The handle, or 0 (the caller reports
  * STATUS_OBJECT_NAME_NOT_FOUND) on a miss or a bad name. */

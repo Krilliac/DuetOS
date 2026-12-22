@@ -3,6 +3,7 @@
  * SYS_REGISTRY (130) register and buffer-width ABI in
  * kernel/subsystems/win32/registry.cpp. */
 #include "w2a_c_check.h"
+#include "nt_object_path_cases.h"
 
 #include <stdint.h>
 #include <stdlib.h>
@@ -165,13 +166,15 @@ static unsigned long long g_named_kind = 0u;
 static int g_named_rv = 0;
 static int g_named_calls = 0;
 static int g_closes = 0;
+static char g_named_name[64];
 
-static int fake_named(unsigned nr, unsigned long long kind)
+static int fake_named(unsigned nr, unsigned long long kind, unsigned long long name)
 {
     if (nr != 185u)
         return 0;
     ++g_named_calls;
     g_named_kind = kind;
+    memcpy(g_named_name, (const void*)name, sizeof(g_named_name));
     return g_named_rv;
 }
 
@@ -210,14 +213,14 @@ static int duet_syscall5(unsigned nr, unsigned long long a1, unsigned long long 
 {
     if (nr == 130u)
         return mock_sys_registry(5, a1, a2, a3, a4, a5, 0);
-    return fake_named(nr, a1);
+    return fake_named(nr, a1, a2);
 }
 static int duet_syscall6(unsigned nr, unsigned long long a1, unsigned long long a2, unsigned long long a3,
                          unsigned long long a4, unsigned long long a5, unsigned long long a6)
 {
     if (nr == 130u)
         return mock_sys_registry(6, a1, a2, a3, a4, a5, a6);
-    return fake_named(nr, a1);
+    return fake_named(nr, a1, a2);
 }
 
 #define __declspec(x)
@@ -404,9 +407,39 @@ static void test_ntdll32_named_objects(void)
     }
 }
 
+/* An absolute NT path meets the Win32 name of the same object. */
+static void test_ntdll32_nt_paths(void)
+{
+    for (unsigned int i = 0; i < sizeof(kNtPaths) / sizeof(kNtPaths[0]); ++i)
+    {
+        const struct NtPathCase* c = &kNtPaths[i];
+        WCHAR text[160];
+        UNICODE_STRING32 us;
+        us.Length = (unsigned short)(2u * nt_path_widen(c->path, text));
+        us.MaximumLength = us.Length;
+        us.Buffer = text;
+        OBJECT_ATTRIBUTES32 oa;
+        memset(&oa, 0, sizeof(oa));
+        oa.Length = sizeof(oa);
+        oa.ObjectName = &us;
+        for (int kind = 0; kind < 3; ++kind)
+        {
+            HANDLE h = (HANDLE)0;
+            g_named_rv = 0x1201;
+            g_named_calls = 0;
+            const NTSTATUS status = create_object(kind, &h, &oa);
+            W2A_EXPECT((unsigned int)status == c->status);
+            W2A_EXPECT(g_named_calls == (c->name != 0));
+            if (c->name != 0 && g_named_calls != 0)
+                W2A_EXPECT(strcmp(g_named_name, c->name) == 0);
+        }
+    }
+}
+
 int main(void)
 {
     test_ntdll32_registry_abi();
     test_ntdll32_named_objects();
+    test_ntdll32_nt_paths();
     return w2a_finish("dp_win32_ntdll_32");
 }

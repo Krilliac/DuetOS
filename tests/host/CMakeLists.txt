@@ -10936,6 +10936,10 @@ if(NOT MSVC)
     target_compile_options(test_dp_win32_ntdll PRIVATE ${_dp_win32_c_flags})
     add_test(NAME dp_win32_ntdll COMMAND test_dp_win32_ntdll)
 
+    add_executable(test_ntdll_object_names test_ntdll_object_names.c)
+    target_compile_options(test_ntdll_object_names PRIVATE ${_dp_win32_c_flags})
+    add_test(NAME ntdll_object_names COMMAND test_ntdll_object_names)
+
     add_executable(test_dp_win32_msvcrt test_dp_win32_msvcrt.c dp_win32_msvcrt_unit.c)
     target_compile_options(test_dp_win32_msvcrt PRIVATE ${_dp_win32_c_flags})
     add_test(NAME dp_win32_msvcrt COMMAND test_dp_win32_msvcrt)

@@ -948,8 +948,8 @@ static int ntdll32_create_named(ULONG kind, const OBJECT_ATTRIBUTES32* oa, ULONG
     }
     /* 0x100: bit 31 of the handle reports an object that was already there. No
      * handle is 0x7FFFFFFF, so -1 stays the failure value. */
-    const int rv = duet_syscall6(185 /* SYS_NAMED_KOBJ_OPEN_OR_CREATE */, kind | 0x100u, (ULONG)name, sizeof(name),
-                                 init, 0u, maximum);
+    const int rv = duet_syscall6(185 /* SYS_NAMED_KOBJ_OPEN_OR_CREATE */, kind | 0x100u,
+                                 (ntdll32_uarg_t)(unsigned long)name, sizeof(name), init, 0u, maximum);
     if (rv == -1 || rv == 0)
     {
         *status = (NTSTATUS)0xC0000022; /* STATUS_ACCESS_DENIED */
