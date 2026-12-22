@@ -9237,6 +9237,13 @@ endif()
 add_host_test(klog_mirror)
 target_compile_definitions(test_klog_mirror PRIVATE DUETOS_HOST_TEST=1 DUETOS_KERNEL_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../../kernel")
 host_kernel_function(klog_mirror log/klog.cpp "void EmitTeeLine" klm_emit_tee_line)
+# A text value chosen by a program (a DLL or file name) can neither end its record nor its field, on any sink.
+add_host_test(klog_value_text)
+target_compile_definitions(test_klog_value_text PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(klog_value_text log/klog.cpp "void EmitTeeLine" kvt_emit_tee_line)
+host_kernel_function(klog_value_text log/klog.cpp "template <u64 N> void EmitTeeLine" kvt_emit_tee_line_n)
+host_kernel_function(klog_value_text log/klog.cpp "void LogWithString" kvt_log_with_string)
+host_kernel_function(klog_value_text log/klog.cpp "void LogAWithString" kvt_log_a_with_string)
 # L18 (drivers-misc:virtio-console-klog): the klog mirror FIFO (whole lines or
 # counted drops, peek/commit drain, not-ready is not a failure, kill switch)
 # under four producer threads and one consumer.
@@ -12533,9 +12540,9 @@ if(UNIX AND NOT MSVC)
         "TraceRelease(\"[proc] release: post-AS\\n\");"
         eas_teardown_as_step
     )
-    host_kernel_function_optional(
+    host_kernel_function(
         exit_as_shared_ref proc/process.cpp "bool ProcessDeferExitFromReaper" eas_defer_exit)
-    host_kernel_function_optional(
+    host_kernel_function(
         exit_as_shared_ref proc/process.cpp "bool ProcessRetryDeferredExitsFromReaper" eas_retry_exits)
     fuvm_extract_span(
         exit_as_shared_ref

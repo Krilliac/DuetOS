@@ -289,8 +289,10 @@ void LogWithValue(LogLevel level, const char* subsystem, const char* message, u6
 /// Variant that takes a labelled NUL-terminated string. Renders as
 ///     [I] subsys : message   <label>="<value>"
 /// Handy for device names, PCI vendors, file paths — anything the
-/// reader wants to see literally, not as hex. `value_str` must
-/// outlive the log call; it's stored by pointer in the ring buffer.
+/// reader wants to see literally, not as hex. The value may be text a
+/// program or a disk chose: every sink gets it as SerialWriteUntrusted
+/// writes it (non-ASCII and control bytes as '?', a double quote as a
+/// single one). The ring buffer keeps the message without the value.
 void LogWithString(LogLevel level, const char* subsystem, const char* message, const char* label, const char* value_str,
                    const char* file = nullptr, u32 line = 0);
 
