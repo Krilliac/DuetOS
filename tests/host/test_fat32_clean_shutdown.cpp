@@ -286,6 +286,16 @@ void DirtyMountStaysDirty()
     EXPECT_TRUE(Put(v, "MORE.TXT", "more"));
     RunPhases(true);
     EXPECT_FALSE(RawVolume(g_disk.media).CleanBit());
+    // It cannot be marked clean, but what it wrote is made durable all the same.
+    DropMount();
+    v = Mount();
+    REQUIRE(v != nullptr);
+    DirEntry e{};
+    REQUIRE(Fat32LookupPath(v, "MORE.TXT", &e));
+    EXPECT_EQ(Fat32WriteInPlace(v, &e, 0, "last", 4), i64{4});
+    const u32 epoch = g_disk.epoch;
+    EXPECT_EQ(Fat32FreezeForShutdown().dirty, 1u);
+    EXPECT_TRUE(g_disk.epoch > epoch);
 }
 
 void FailedFlushStaysDirty()

@@ -28,7 +28,8 @@ namespace duetos::fs::fat32::internal_write
 // freshly allocated cluster's data sectors. FreeClusterChain zeroes
 // a chain's FAT entries with no flush and no discard: it is ONLY the
 // rollback free for clusters this operation allocated and never
-// published (no record or published chain ever pointed at them).
+// published (no record or published chain ever pointed at them). On false
+// (I/O error) the clusters it could not free were reported leaked.
 bool WriteFatEntry(const Volume& v, u32 cluster, u32 value);
 u32 AllocateFreeCluster(const Volume& v);
 bool ZeroCluster(const Volume& v, u32 cluster);
@@ -94,10 +95,12 @@ bool Fat32ChainShared(const Volume& v, u32 first_cluster);
 // frees for the mount. It repairs torn renames only and never certifies the
 // volume: a volume found dirty stays dirty until an fsck clears the bit.
 void Fat32ReconcileSharedChains(const Volume& v);
-// Make everything written so far durable, then set the FAT[1] clean bit and
-// flush it. Refused (false, the volume stays dirty) when the mount found the
-// volume dirty, leaked clusters, has shared chains or inhibited frees, or when
-// a write or flush fails. A later mutation clears the bit again first.
+// Make everything written so far durable (file data overwritten in place too),
+// then set the FAT[1] clean bit and flush it. Refused (false, the volume stays
+// dirty) when the mount found the volume dirty, leaked clusters, has shared
+// chains or inhibited frees, or when a write or flush fails. Only a mount that
+// wrote no metadata leaves the bit set on false: the file system is sound, but
+// file data may be lost. A later mutation clears the bit again first.
 bool Fat32MarkClean(const Volume& v);
 // End of this mount's life: free the chains of files unlinked while open
 // whose holders are gone, then Fat32MarkClean. A chain still held is freed too

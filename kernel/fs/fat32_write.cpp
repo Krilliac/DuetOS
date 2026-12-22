@@ -613,8 +613,8 @@ bool FindFreeSlotInDir(const Volume& v, u32 first_cluster, u64* out_lba, u32* ou
 }
 
 // Zero the FAT entries of a chain starting at `first_cluster` (in both
-// mirrors). Bounded by the volume's data cluster count so a corrupted
-// self-loop fails loudly instead of spinning.
+// mirrors), a batch of runs at a time. Bounded by the volume's data cluster
+// count, so it reaches the end of every chain that can exist.
 //
 // No flush and no discard: this is the ROLLBACK free for clusters the
 // calling operation allocated and never published (I1 kept every record and
@@ -622,34 +622,52 @@ bool FindFreeSlotInDir(const Volume& v, u32 first_cluster, u64* out_lba, u32* ou
 // published chain goes back to the pool only through Fat32ReleaseChain,
 // which orders the release behind a flush (I2). Rollback frees therefore
 // lose the trim hint; Fat32Trim recovers it.
+//
+// On false the clusters that may still be allocated were reported leaked.
 bool FreeClusterChain(const Volume& v, u32 first_cluster)
 {
-    const u32 data_clusters = (v.sectors_per_cluster != 0 && v.total_sectors > v.data_start_sector)
-                                  ? (v.total_sectors - v.data_start_sector) / v.sectors_per_cluster
-                                  : 0;
-    const u32 hop_bound = (data_clusters != 0 && data_clusters < 65536u) ? data_clusters : 65536u;
-    u32 cluster = first_cluster;
-    for (u32 step = 0; step < hop_bound; ++step)
+    if (first_cluster < 2 || first_cluster >= 0x0FFFFFF8u)
+        return true;
+    ClusterExtent ext[kExtentBatch];
+    u32 n = 0;
+    const auto free_batch = [&]()
     {
-        if (cluster < 2 || cluster >= 0x0FFFFFF8u)
-            return true;
-        u32 next = 0x0FFFFFFFu;
-        const FatLink link = ReadFatLink(v, cluster, &next);
+        const bool ok = n == 0 || WriteFatExtents(v, ext, n, FatFill::Free, 0);
+        if (!ok)
+            Fat32LeakUnpublished(v, ext[0].first, "rollback free: FAT write failed");
+        n = 0;
+        return ok;
+    };
+    u32 left = internal::VolumeDataClusterCount(v.total_sectors, v.data_start_sector, v.sectors_per_cluster);
+    for (u32 cluster = first_cluster;; --left)
+    {
+        u32 next = 0;
+        const FatLink link = left != 0 ? ReadFatLink(v, cluster, &next) : FatLink::Error;
         if (link == FatLink::Error)
         {
             // The rest of the chain is unknown: leak it from here rather than
             // free a cluster on a link nobody could read.
+            (void)free_batch();
             Fat32LeakUnpublished(v, cluster, "rollback free: FAT link read failed");
             return false;
         }
-        if (!WriteFatEntry(v, cluster, 0))
+        if (n != 0 && ext[n - 1u].first + ext[n - 1u].count == cluster)
         {
-            Fat32LeakUnpublished(v, cluster, "rollback free: FAT write failed");
-            return false;
+            ++ext[n - 1u].count;
         }
-        cluster = (link == FatLink::Next) ? next : 0x0FFFFFFFu;
+        else
+        {
+            if (n == kExtentBatch && !free_batch())
+            {
+                Fat32LeakUnpublished(v, cluster, "rollback free: stopped after a failed FAT write");
+                return false;
+            }
+            ext[n++] = ClusterExtent{cluster, 1u};
+        }
+        if (link == FatLink::End)
+            return free_batch();
+        cluster = next;
     }
-    return cluster < 2 || cluster >= 0x0FFFFFF8u;
 }
 
 // Stamp the SFN record at (lba, off) and its preceding LFN fragments (same
@@ -893,14 +911,17 @@ void Fat32ReleaseChain(const Volume& v, u32 first_cluster)
 bool Fat32MarkClean(const Volume& v)
 {
     DurabilityState& d = DurabilityFor(v);
-    if (v.read_only || d.frees_inhibited || d.keep_dirty || d.shared_count != 0)
+    if (v.read_only)
         return false;
-    if (!d.dirty_marked)
-        return true; // found clean, nothing written since: the bit is still set
     // Everything this mount wrote is durable before the volume claims to be
-    // clean; a failed write or flush leaves it dirty (the next mount scans).
-    if (!Fat32Barrier(v))
+    // clean, and also when it cannot; a failed write or flush leaves it dirty
+    // (the next mount scans).
+    if (!Fat32Barrier(v) || d.frees_inhibited || d.keep_dirty || d.shared_count != 0)
         return false;
+    // Found clean and no metadata written since: the bit is still set. The
+    // flush above was for file data overwritten in place.
+    if (!d.dirty_marked)
+        return true;
     // From here on the bit may be set on disk: any later mutation has to clear
     // it again first.
     d.dirty_marked = false;
