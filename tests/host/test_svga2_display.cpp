@@ -120,14 +120,19 @@ struct FakeSvga
     // Video memory, and whether the host's window shows anything but black.
     // The window follows the updates, not the memory. With ENABLE at 0 it
     // shows the VGA half, which decodes the same memory as nonsense unless
-    // the attribute controller blanks it. Both seen live under QEMU.
+    // its palette is black. The attribute controller can blank it too, but
+    // QEMU paints that only when the bit changes between two of the VGA
+    // half's own refreshes, so a second blank left the desktop on screen.
     std::vector<u32> memory = std::vector<u32>(4u * 1024u * 1024u, 0x00336699u);
     bool window_lit = true;
     u32 window_w = 1280u, window_h = 800u;
     std::vector<Update> read; // since the last refresh
     bool invalidated = false; // a mode register was written since then
     bool vga_on = true;
+    bool vga_on_seen = true;
     bool attribute_index = false; // the next write to 0x3C0 is an index
+    std::vector<u8> dac = std::vector<u8>(768u, 0x3Fu);
+    u32 dac_at = 0u;
     bool refuse_disable = false;
 
     // One refresh of the host's window.
@@ -135,7 +140,11 @@ struct FakeSvga
     {
         if (enable == 0u)
         {
-            window_lit = vga_on;
+            if (vga_on)
+                window_lit = std::any_of(dac.begin(), dac.end(), [](u8 v) { return v != 0u; });
+            else if (vga_on_seen)
+                window_lit = false;
+            vga_on_seen = vga_on;
             return;
         }
         Process();
@@ -702,7 +711,6 @@ void TestDpms()
     EXPECT_TRUE(gpu::DpmsSetState(gpu::DpmsState::On));
     EXPECT_EQ(g_w.dev.enable, 1u);
     EXPECT_EQ(g_w.dev.width, 1024u);
-    EXPECT_TRUE(g_w.dev.vga_on);
     g_w.dev.Refresh();
     EXPECT_FALSE(g_w.dev.updates.empty()); // sent without waiting for damage
     if (!g_w.dev.updates.empty())
@@ -742,12 +750,24 @@ void TestWakeSurvivesTheDroppedUpdate()
         EXPECT_TRUE(g_w.dev.updates.empty());
     }
 
+    // Blanking works every time, not only the first.
+    for (u32 i = 0u; i < 3u; ++i)
+    {
+        EXPECT_TRUE(gpu::DpmsSetState(gpu::DpmsState::Off));
+        g_w.dev.Refresh();
+        EXPECT_FALSE(g_w.dev.window_lit);
+        EXPECT_TRUE(gpu::DpmsSetState(gpu::DpmsState::On));
+        g_w.dev.Refresh();
+        gpu::Svga2Poll();
+        g_w.dev.Refresh();
+        EXPECT_TRUE(g_w.dev.window_lit);
+    }
+
     // A device that will not switch off keeps showing the desktop, and the
     // bookkeeper says so.
     g_w.dev.refuse_disable = true;
     EXPECT_FALSE(gpu::DpmsSetState(gpu::DpmsState::Off));
     EXPECT_TRUE(gpu::DpmsGet() == gpu::DpmsState::On);
-    EXPECT_TRUE(g_w.dev.vga_on);
 }
 
 void TestDriverRestarts()
@@ -932,23 +952,21 @@ u8 Svga2HostIn8(u16 port)
 }
 void Svga2HostOut8(u16 port, u8 value)
 {
-    EXPECT_EQ(static_cast<u32>(port), 0x3C0u);
-    if (g_w.dev.attribute_index)
-        g_w.dev.vga_on = (value & 0x20u) != 0u;
-    g_w.dev.attribute_index = !g_w.dev.attribute_index;
-}
-u32 Svga2HostIn32(u16 port)
-{
-    g_w.port_ios.push_back(port);
-    return port == kPortBase + 1u ? g_w.dev.Read() : 0xFFFFFFFFu;
-}
-void Svga2HostOut32(u16 port, u32 value)
-{
-    g_w.port_ios.push_back(port);
-    if (port == kPortBase)
-        g_w.dev.index = value;
-    else if (port == kPortBase + 1u)
-        g_w.dev.Write(value);
+    if (port == 0x3C0u)
+    {
+        if (g_w.dev.attribute_index)
+            g_w.dev.vga_on = (value & 0x20u) != 0u;
+        g_w.dev.attribute_index = !g_w.dev.attribute_index;
+        return;
+    }
+    if (port == 0x3C8u)
+    {
+        g_w.dev.dac_at = value * 3u;
+        return;
+    }
+    EXPECT_EQ(static_cast<u32>(port), 0x3C9u);
+    g_w.dev.dac[g_w.dev.dac_at] = value;
+    g_w.dev.dac_at = (g_w.dev.dac_at + 1u) % 768u;
 }
 
 void VbeSelfTest() {}
