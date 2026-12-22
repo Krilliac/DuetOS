@@ -1196,6 +1196,53 @@ void TestDiscoveryListsNearbyDevices()
     BtHostDetach(t.Make());
 }
 
+// ATT is symmetric: a peripheral may ask us, and stops all traffic (key reports
+// too) when a request is not answered within 30 s.
+void TestAttRequestsAreAnswered()
+{
+    FakeTransport t;
+    const u8 bd[6] = {0x41u, 0x42u, 0x43u, 0x44u, 0x45u, 0x46u};
+    const LeAddress peer{0u, {0x31u, 0x32u, 0x33u, 0x34u, 0x35u, 0x36u}};
+    EXPECT_TRUE(BtHostAttach(t.Make()));
+    t.AckQueuedCommands(bd);
+    usize cursor = 0u;
+    const u16 h = 0x004Bu;
+    auto ask = [&](const std::vector<u8>& req)
+    {
+        (void)ExtractPdus(t, &cursor, kL2capCidAtt);
+        t.EmitL2cap(h, kL2capCidAtt, req);
+        t.EmitEvent({kEvtNumberOfCompletedPackets, 5u, 1u, static_cast<u8>(h), 0x00u, 0x10u, 0x00u});
+        return ExtractPdus(t, &cursor, kL2capCidAtt, h);
+    };
+    auto expect_reply = [&](const std::vector<u8>& req, const std::vector<u8>& want)
+    {
+        const auto got = ask(req);
+        EXPECT_EQ(got.size(), static_cast<usize>(1u));
+        EXPECT_TRUE(got.size() == 1u && got[0] == want);
+    };
+
+    // Before encryption already.
+    EmitConnectionComplete(t, 0x00u, h, peer);
+    expect_reply({0x02u, 0xF7u, 0x00u}, {0x03u, 0x17u, 0x00u});
+    EmitDisconnection(t, h, 0x13u);
+
+    PairAndAuthorizeLink(t, h, bd, peer.addr);
+    expect_reply({0x02u, 0xF7u, 0x00u}, {0x03u, 0x17u, 0x00u});               // MTU stays 23
+    expect_reply({0x0Au, 0x99u, 0x00u}, {0x01u, 0x0Au, 0x99u, 0x00u, 0x01u}); // no such handle
+    expect_reply({0x0Eu, 0x01u, 0x00u, 0x02u, 0x00u}, {0x01u, 0x0Eu, 0x00u, 0x00u, 0x06u});
+    // Read By Type, Device Name (0x2A00).
+    auto name = ask({0x08u, 0x01u, 0x00u, 0xFFu, 0xFFu, 0x00u, 0x2Au});
+    EXPECT_EQ(name.size(), static_cast<usize>(1u));
+    EXPECT_TRUE(name.size() == 1u && name[0].size() > 4u && name[0][0] == 0x09u &&
+                std::string(name[0].begin() + 4, name[0].end()) == "DuetOS");
+    // Nothing can be written, and a command never gets an answer.
+    const auto write = ask({0x12u, 0x03u, 0x00u, 0x41u});
+    EXPECT_TRUE(write.size() == 1u && write[0].size() == 5u && write[0][0] == 0x01u && write[0][4] == 0x03u);
+    EXPECT_TRUE(ask({0x52u, 0x03u, 0x00u, 0x41u}).empty());
+    EXPECT_TRUE(ask({0x1Eu}).empty());
+    BtHostDetach(t.Make());
+}
+
 } // namespace
 
 int main()
@@ -1209,6 +1256,7 @@ int main()
     TestHeldMouseButtonIsReleased();
     TestForgetAllowsPairingAgain();
     TestDiscoveryListsNearbyDevices();
+    TestAttRequestsAreAnswered();
     TestConcurrentAttachDetachAndEventsTsan();
     return ::duetos_host_test::finish_main("bt_host_security");
 }
