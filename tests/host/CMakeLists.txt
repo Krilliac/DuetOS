@@ -5744,6 +5744,20 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/intel_guc.cpp"
 )
 
+# d-gpu: the Intel render ring, forcewake and GGTT together, against a fake GT.
+if(NOT MSVC)
+add_host_test(intel_ring_live)
+target_compile_definitions(test_intel_ring_live PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_intel_ring_live
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/intel_gpu.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/intel_guc.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/intel_ggtt.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/intel_forcewake.cpp"
+)
+endif()
+
 # w2d (C-S5): virtio-gpu mode reset must not free the scanout backing the CPU
 # framebuffer still maps. Links the real virtio_gpu.cpp against a fake
 # controlq (VirtioGpuInstallTestControlq seam) and a never-reusing fake frame

@@ -1,0 +1,365 @@
+// test_intel_ring_live.cpp -- the Intel render ring against a fake Gen9 GT.
+//
+// Links the real intel_gpu.cpp, intel_forcewake.cpp, intel_ggtt.cpp and
+// intel_guc.cpp. The fake GT is a 16 MiB BAR0 in host memory. It is
+// single-threaded: every MonotonicNs call (the driver makes one per poll) runs
+// one step of the hardware. A step answers the forcewake requests, parks the
+// ring when STOP_RING is set, and executes the ring from HEAD to TAIL.
+//
+// The fake follows the register rules of the Linux v6.12 i915 headers. It is
+// not a proof that a real GPU runs these commands.
+
+#include "host_test_helper.h"
+
+#include "crypto_host_shims.h"
+#include "core/boot_cmdline.h"
+#include "drivers/gpu/gpu.h"
+#include "drivers/gpu/intel_display.h"
+#include "drivers/gpu/intel_ggtt.h"
+#include "drivers/gpu/intel_gpu.h"
+#include "drivers/gpu/intel_gpu_cmds.h"
+#include "drivers/gpu/intel_gsc_fw.h"
+#include "loader/firmware_loader.h"
+#include "log/klog.h"
+#include "mm/dma.h"
+#include "time/timekeeper.h"
+
+#include <cstdlib>
+#include <cstring>
+#include <vector>
+
+using namespace duetos_host_test;
+using duetos::u16;
+using duetos::u32;
+using duetos::u64;
+using duetos::u8;
+using duetos::uptr;
+using duetos::usize;
+using namespace duetos::drivers::gpu;
+
+namespace
+{
+
+// Register offsets as the hardware has them, not as the driver spells them.
+constexpr u64 kHwTail = 0x2030;
+constexpr u64 kHwHead = 0x2034;
+constexpr u64 kHwStart = 0x2038;
+constexpr u64 kHwCtl = 0x203C;
+constexpr u64 kHwMiMode = 0x209C;
+constexpr u64 kHwFwRenderReq = 0xA278;
+constexpr u64 kHwFwRenderAck = 0x0D84;
+constexpr u64 kHwFwGtReq = 0xA188;
+constexpr u64 kHwFwGtAck = 0x130044;
+constexpr u32 kHwFwRelease = 0x00010000; // mask bit 16 set, KERNEL bit 0 clear
+constexpr u32 kStopRing = 1u << 8;
+constexpr u32 kModeIdle = 1u << 9;
+constexpr u32 kRingBytes = 4096;
+
+struct FakeDma
+{
+    u64 phys;
+    void* virt;
+    u64 bytes;
+};
+
+std::vector<FakeDma> g_dma;
+u64 g_next_phys = 0x10000000ull;
+std::vector<u8> g_bar;
+GpuInfo g_gpu{};
+u64 g_now = 0;
+u64 g_ns_step = 1000;
+bool g_stall = false;       // HEAD never moves
+bool g_drop_stores = false; // HEAD moves, MI_STORE_DWORD_IMM does nothing
+
+u32 Reg(u64 offset)
+{
+    u32 v = 0;
+    std::memcpy(&v, g_bar.data() + offset, sizeof(v));
+    return v;
+}
+
+void SetReg(u64 offset, u32 v)
+{
+    std::memcpy(g_bar.data() + offset, &v, sizeof(v));
+}
+
+void* DmaVirt(u64 phys)
+{
+    for (const FakeDma& d : g_dma)
+        if (phys >= d.phys && phys < d.phys + d.bytes)
+            return static_cast<u8*>(d.virt) + (phys - d.phys);
+    return nullptr;
+}
+
+// Address of a dword the engine reaches, or nullptr for a fault.
+u32* GpuDword(u64 addr)
+{
+    return static_cast<u32*>(DmaVirt(addr));
+}
+
+// Masked register: the high half says which low bits the write changes.
+void ApplyMasked(u64 request, u64 ack)
+{
+    const u32 req = Reg(request);
+    const u32 mask = req >> 16;
+    SetReg(ack, (Reg(ack) & ~mask) | (req & mask));
+}
+
+u32 CommandDwords(u32 dw0)
+{
+    if ((dw0 >> 29) == 2u) // 2D client
+        return (dw0 & 0xFFu) + 2u;
+    const u32 op = (dw0 >> 23) & 0x3Fu;
+    return op < 0x10u ? 1u : (dw0 & 0x3Fu) + 2u;
+}
+
+void ExecStore(const u32* c)
+{
+    if (g_drop_stores)
+        return;
+    if (u32* dst = GpuDword(c[1] | (static_cast<u64>(c[2]) << 32)); dst != nullptr)
+        *dst = c[3];
+}
+
+void ExecBatch(u64 addr)
+{
+    for (u32 guard = 0; guard < 64u; ++guard)
+    {
+        const u32* c = GpuDword(addr);
+        if (c == nullptr || ((c[0] >> 23) & 0x3Fu) == 0x0Au) // MI_BATCH_BUFFER_END
+            return;
+        if (((c[0] >> 23) & 0x3Fu) == 0x20u)
+            ExecStore(c);
+        addr += CommandDwords(c[0]) * 4ull;
+    }
+}
+
+void ExecColorBlt(const u32* c)
+{
+    const u32 pitch = c[1] & 0xFFFFu;
+    const u64 base = c[4] | (static_cast<u64>(c[5]) << 32);
+    for (u32 y = c[2] >> 16; y < c[3] >> 16; ++y)
+        for (u32 x = c[2] & 0xFFFFu; x < (c[3] & 0xFFFFu); ++x)
+            if (u32* px = GpuDword(base + static_cast<u64>(y) * pitch + x * 4ull); px != nullptr)
+                *px = c[6];
+}
+
+void RunRing()
+{
+    const u32 tail = Reg(kHwTail);
+    u32 head = Reg(kHwHead);
+    if (g_stall || (Reg(kHwCtl) & 1u) == 0 || head == tail)
+        return;
+    const u32* ring = GpuDword(Reg(kHwStart));
+    if (ring == nullptr)
+        return;
+    u32 dw = (head / 4u) % (kRingBytes / 4u);
+    while (dw != tail / 4u)
+    {
+        const u32* c = ring + dw;
+        const u32 op = (c[0] >> 23) & 0x3Fu;
+        if ((c[0] >> 29) == 2u)
+            ExecColorBlt(c);
+        else if (op == 0x20u)
+            ExecStore(c);
+        else if (op == 0x31u)
+            ExecBatch(c[1] | (static_cast<u64>(c[2]) << 32));
+        dw += CommandDwords(c[0]);
+        if (dw >= kRingBytes / 4u)
+            dw = 0;
+    }
+    SetReg(kHwHead, tail);
+}
+
+void HardwareStep()
+{
+    if (g_bar.empty())
+        return;
+    ApplyMasked(kHwFwRenderReq, kHwFwRenderAck);
+    ApplyMasked(kHwFwGtReq, kHwFwGtAck);
+    const u32 mode = Reg(kHwMiMode);
+    if ((mode & kStopRing) != 0)
+        SetReg(kHwMiMode, mode | kModeIdle);
+    else
+        RunRing();
+}
+
+// A powered-up Gen9 GT with nothing programmed, and a driver that never ran.
+void ResetWorld(usize bar_bytes)
+{
+    intel::ResetStateForTest();
+    intel::GgttResetForTest();
+    for (const FakeDma& d : g_dma)
+        std::free(d.virt);
+    g_dma.clear();
+    g_bar.assign(bar_bytes, 0);
+    g_ns_step = 1000;
+    g_stall = false;
+    g_drop_stores = false;
+    g_gpu = {};
+    g_gpu.vendor_id = kVendorIntel;
+    g_gpu.device_id = 0x1916; // Skylake GT2
+    g_gpu.mmio_phys = 0xF0000000ull;
+    g_gpu.mmio_size = bar_bytes;
+    g_gpu.mmio_virt = g_bar.data();
+    g_gpu.mmio_live = true;
+}
+
+constexpr usize kFullBar = 16u * 1024u * 1024u;
+
+void ExpectForcewakeReleased()
+{
+    EXPECT_EQ(Reg(kHwFwRenderReq), kHwFwRelease);
+    EXPECT_EQ(Reg(kHwFwGtReq), kHwFwRelease);
+}
+
+// A GT held awake with a dead ring never enters RC6: a warm laptop with an
+// idle GPU. Every path that gives the ring up has to let go.
+void TestForcewakeReleasedWhenTheRingIsGivenUp()
+{
+    // The bring-up itself fails.
+    ResetWorld(kFullBar);
+    g_stall = true;
+    g_ns_step = 60ull * 1000 * 1000;
+    EXPECT_FALSE(intel::Bringup(g_gpu).has_value());
+    ExpectForcewakeReleased();
+
+    // A working ring keeps the GT awake.
+    ResetWorld(kFullBar);
+    EXPECT_TRUE(intel::Bringup(g_gpu).has_value());
+    EXPECT_EQ(Reg(kHwFwRenderAck) & 1u, 1u);
+    EXPECT_EQ(Reg(kHwFwGtAck) & 1u, 1u);
+
+    // It moves HEAD, but the store never lands: the self-test gives it up.
+    g_drop_stores = true;
+    intel::IntelRcsRingSelfTest();
+    EXPECT_FALSE(intel::IsBroughtUp());
+    EXPECT_EQ(Reg(kHwCtl) & 1u, 0u);
+    ExpectForcewakeReleased();
+
+    // A later probe times out.
+    ResetWorld(kFullBar);
+    EXPECT_TRUE(intel::Bringup(g_gpu).has_value());
+    g_stall = true;
+    g_ns_step = 60ull * 1000 * 1000;
+    EXPECT_EQ(intel::IntelBatchExecProbe(0xBA7C0DE5u), 0xFFFFFFFFu);
+    ExpectForcewakeReleased();
+}
+
+} // namespace
+
+namespace duetos::core
+{
+
+const char* FindBootCmdline(uptr)
+{
+    return "";
+}
+
+bool CmdlineMatches(const char*, const char*, const char*)
+{
+    return false;
+}
+
+void Log(LogLevel, const char*, const char*, const char*, u32) {}
+void LogWithValue(LogLevel, const char*, const char*, u64, const char*, u32) {}
+void LogWith2Values(LogLevel, const char*, const char*, const char*, u64, const char*, u64, const char*, u32) {}
+
+Result<FwBlob> FwLoad(const FwLoadRequest&)
+{
+    return Err{ErrorCode::NotFound};
+}
+
+void FwRelease(const FwBlob&) {}
+
+} // namespace duetos::core
+
+namespace duetos::mm
+{
+
+::duetos::core::Result<DmaBuffer> AllocDmaCoherent(u64 bytes, Zone zone)
+{
+    void* v = std::calloc(1, static_cast<usize>(bytes));
+    if (v == nullptr)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::OutOfMemory};
+    DmaBuffer b{};
+    b.virt = v;
+    b.phys = g_next_phys;
+    b.bytes = bytes;
+    b.zone = zone;
+    g_dma.push_back(FakeDma{g_next_phys, v, bytes});
+    g_next_phys += (bytes + 0xFFFull) & ~0xFFFull;
+    return b;
+}
+
+void FreeDmaCoherent(const DmaBuffer& b)
+{
+    for (usize i = 0; i < g_dma.size(); ++i)
+    {
+        if (g_dma[i].phys == b.phys)
+        {
+            std::free(g_dma[i].virt);
+            g_dma.erase(g_dma.begin() + static_cast<std::ptrdiff_t>(i));
+            return;
+        }
+    }
+}
+
+void DmaSyncForDevice(const DmaBuffer&, u64, u64) {}
+void DmaSyncForCpu(const DmaBuffer&, u64, u64) {}
+
+} // namespace duetos::mm
+
+namespace duetos::time
+{
+
+u64 MonotonicNs()
+{
+    HardwareStep();
+    g_now += g_ns_step;
+    return g_now;
+}
+
+} // namespace duetos::time
+
+namespace duetos::drivers::gpu
+{
+
+u64 GpuCount()
+{
+    return 1;
+}
+
+bool GpuSnapshot(u64 index, GpuInfo* out, u64* count_out)
+{
+    if (count_out != nullptr)
+        *count_out = GpuCount();
+    if (out == nullptr || index >= GpuCount())
+        return false;
+    *out = g_gpu;
+    return true;
+}
+
+void ProbeFirmwareBlob(const char*, const char*, const char*) {}
+
+namespace intel
+{
+
+void IntelDisplayProbe(const GpuInfo&) {}
+
+::duetos::core::Result<void> IntelGscFwParse(const u8*, u32, IntelGscFwParsed*)
+{
+    return ::duetos::core::Err{::duetos::core::ErrorCode::NotFound};
+}
+
+void IntelGscFwLog(const IntelGscFwParsed&) {}
+
+} // namespace intel
+} // namespace duetos::drivers::gpu
+
+int main()
+{
+    TestForcewakeReleasedWhenTheRingIsGivenUp();
+    ResetWorld(0);
+    return finish_main("intel_ring_live");
+}
