@@ -1,5 +1,8 @@
 #include "ntdll_internal.h"
 
+#include "../common/duet_handle_bands.h"
+#include "../common/duet_process_exit.h"
+
 /*
  * userland/libs/ntdll/ntdll.c
  *
@@ -71,7 +74,7 @@ __declspec(dllexport) NTSTATUS NtReturnNotImpl(void)
  *
  * Native syscall bindings (same as kernel32.dll's Win32 calls —
  * Nt* is just the NT ABI underneath):
- *   SYS_EXIT         = 0  — NtTerminateProcess / Thread / NtContinue
+ *   SYS_EXIT         = 0  — NtTerminateThread on self
  *   SYS_YIELD        = 3  — NtYieldExecution
  *   SYS_FILE_CLOSE   = 22 — NtClose
  *   SYS_VM_ALLOCATE  = 148 — NtAllocateVirtualMemory
@@ -201,9 +204,8 @@ __declspec(dllexport) NTDLL_NORETURN NTSTATUS NtContinue(void* context, BOOL bTe
     (void)bTestAlert;
     if (context != (void*)0)
         RtlRestoreContext(context, (void*)0); /* noreturn */
-    /* Null context: nothing to resume — terminate. */
-    __asm__ volatile("int $0x80" : : "a"((long long)0), "D"((long long)0));
-    DUET_USER_TRAP_UNREACHABLE();
+    /* Null context: nothing to resume — terminate the process. */
+    duet_process_fatal_exit(0);
 }
 
 /* NtAllocateVirtualMemory — honours hProcess (NtCurrentProcess()
@@ -494,7 +496,7 @@ __declspec(dllexport) NTSTATUS NtWaitForSingleObject(HANDLE h, BOOL bAlertable, 
     const unsigned long long low_tag = handle & 0xFFFULL;
     const int opaque_kobj = handle <= 0x7FFFFFFFULL && (handle >> 12) != 0;
     long long syscall_num;
-    const int process_handle = opaque_kobj && low_tag >= 0x700ULL && low_tag < 0x720ULL;
+    const int process_handle = duet_is_process_handle(handle);
     /* Mutex / event / semaphore handles carry a non-zero generation in
      * bits 12..30 and a type+identity tag in the low 12 bits. Preserve the
      * full value for the syscall; classify only valid positive opaque tokens. */

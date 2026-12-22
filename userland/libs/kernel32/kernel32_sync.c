@@ -1,3 +1,4 @@
+#include "../common/duet_handle_bands.h"
 #include "../common/duet_srwlock.h"
 #include "kernel32_internal.h"
 #include "kernel32_wpath.h"
@@ -846,14 +847,6 @@ static int duet_is_kobject_handle(unsigned long long handle, unsigned tag_base)
     low_tag = (unsigned)handle & DUET_KOBJECT_TAG_MASK;
     generation = (unsigned)handle >> 12;
     return generation != 0 && low_tag > tag_base && low_tag < tag_base + WIN32_HANDLE_CAP_PER_TYPE;
-}
-
-/* Process handle: (generation << 12) | (0x700 + slot), from CreateProcess or
- * OpenProcess. */
-static int duet_is_process_handle(unsigned long long handle)
-{
-    const unsigned low_tag = (unsigned)handle & DUET_KOBJECT_TAG_MASK;
-    return handle <= DUET_KOBJECT_POSITIVE_MAX && (handle >> 12) != 0 && low_tag >= 0x700u && low_tag < 0x720u;
 }
 
 #ifndef DUETOS_K32_SYNC_HOST_TEST
@@ -1921,7 +1914,7 @@ __declspec(dllexport) DWORD ResumeThread(HANDLE hThread)
     const unsigned long long handle = (unsigned long long)hThread;
     /* The 0x800 band holds threads of other processes, including the primary
      * thread CreateProcess(CREATE_SUSPENDED) returns. */
-    if (handle >= 0x800ULL && handle < 0x820ULL)
+    if (duet_is_foreign_thread_handle(handle))
     {
         const long long previous = k32_sync_sys_thread_resume(handle);
         if (previous < 0)

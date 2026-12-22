@@ -120,12 +120,13 @@ __declspec(dllexport) void _aligned_free(void* ptr)
  * ------------------------------------------------------------------ */
 
 #ifndef DUETOS_UCRTBASE_HOST_TEST
+#include "../common/duet_process_exit.h"
+
 /* SYS_PROCESS_TERMINATE on the current process: ends every thread and makes
  * `code` the process exit code. SYS_EXIT would end only the calling thread. */
 static UCRT_NORETURN void ucrt_sys_process_exit(unsigned int code)
 {
-    __asm__ volatile("int $0x80" : : "a"((long long)145), "D"((long long)-1), "S"((long long)code) : "memory");
-    DUET_USER_TRAP_UNREACHABLE();
+    duet_process_fatal_exit(code);
 }
 #endif /* !DUETOS_UCRTBASE_HOST_TEST */
 
@@ -502,7 +503,7 @@ __declspec(dllexport) atoi_ulong strtoul(const char* s, char** endptr, int base)
  * C++ runtime helpers
  *
  * terminate() / _invalid_parameter_noinfo_noreturn() — the
- * C++ runtime's abort paths. Both map to SYS_EXIT with a
+ * C++ runtime's abort paths. Both end the whole process with a
  * distinguishing exit code.
  * ------------------------------------------------------------------ */
 
@@ -514,10 +515,7 @@ __declspec(dllexport) UCRT_NORETURN void terminate(void)
 
 __declspec(dllexport) UCRT_NORETURN void _invalid_parameter_noinfo_noreturn(void)
 {
-    __asm__ volatile("int $0x80"
-                     :
-                     : "a"((long long)0) /* SYS_EXIT */, "D"((long long)0xC000000D)); /* STATUS_INVALID_PARAMETER */
-    DUET_USER_TRAP_UNREACHABLE();
+    ucrt_sys_process_exit(0xC000000Du); /* STATUS_INVALID_PARAMETER */
 }
 
 /* ------------------------------------------------------------------

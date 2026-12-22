@@ -1,4 +1,5 @@
 #if !defined(DUETOS_VERIFY_VERSION_IMPL_ONLY) && !defined(DUETOS_WAVE25_HOST_TEST)
+#include "../common/duet_handle_bands.h"
 #include "kernel32_internal.h"
 #include "createprocess_cmdline.h"
 #include "kernel32_wpath.h"
@@ -3010,7 +3011,7 @@ __declspec(dllexport) DWORD GetProcessId(HANDLE p)
     /* A process handle is (generation << 12) | (0x700 + slot): report the
      * pid it refers to. Anything else reports the caller's own pid. */
     const unsigned long long h = (unsigned long long)p;
-    if (h <= 0x7FFFFFFFULL && (h >> 12) != 0 && (h & 0xFFFULL) >= 0x700ULL && (h & 0xFFFULL) < 0x720ULL)
+    if (duet_is_process_handle(h))
     {
         unsigned long long info[6]; /* PROCESS_BASIC_INFORMATION; [4] = UniqueProcessId */
         ULONG got = 0;

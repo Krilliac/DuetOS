@@ -1,5 +1,6 @@
 #include "ntdll_internal.h"
 
+#include "../common/duet_process_exit.h"
 #include "../common/pe_unwind_bounds.h"
 
 /* ------------------------------------------------------------------
@@ -291,14 +292,9 @@ __attribute__((noreturn)) void KiUserExceptionDispatcherImpl(void* ExceptionReco
             break;
     }
 
-    /* Unhandled exception: terminate the process. SYS_EXIT(code).
-     * Use the exception code's low byte as the exit status so a
-     * crashing PE still reports failure. */
-    {
-        long long code = (long long)(*er_code(ExceptionRecord));
-        __asm__ volatile("int $0x80" : : "a"((long long)0), "D"(code) : "memory");
-    }
-    DUET_USER_TRAP_UNREACHABLE();
+    /* Unhandled exception: terminate the process, with the exception code
+     * as its exit status. */
+    duet_process_fatal_exit(*er_code(ExceptionRecord));
 }
 
 /* KiUserExceptionDispatcher lives in seh_trampolines.S. The
@@ -376,9 +372,7 @@ __declspec(dllexport) void RtlUnwindEx(void* TargetFrame, void* TargetIp, void* 
      * destructors run). A null continuation fails closed. */
     if (TargetIp == (void*)0)
     {
-        long long code = (long long)(*er_code(ExceptionRecord));
-        __asm__ volatile("int $0x80" : : "a"((long long)0), "D"(code) : "memory");
-        DUET_USER_TRAP_UNREACHABLE();
+        duet_process_fatal_exit(*er_code(ExceptionRecord));
     }
 
     /* Resume in the target frame at TargetIp. `c` is the fully
@@ -516,9 +510,5 @@ __declspec(dllexport) NTSTATUS NtRaiseException(void* ExceptionRecord, void* Con
 {
     if (HandleException && ExceptionRecord != (void*)0 && ContextRecord != (void*)0)
         KiUserExceptionDispatcherImpl(ExceptionRecord, ContextRecord); /* noreturn */
-    {
-        long long code = ExceptionRecord ? (long long)(*er_code(ExceptionRecord)) : 0;
-        __asm__ volatile("int $0x80" : : "a"((long long)0), "D"(code) : "memory");
-    }
-    DUET_USER_TRAP_UNREACHABLE();
+    duet_process_fatal_exit(ExceptionRecord ? *er_code(ExceptionRecord) : 0);
 }

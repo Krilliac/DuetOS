@@ -20,6 +20,7 @@ PROCESS_H = ROOT / "kernel" / "proc" / "process.h"
 PROCESS_CPP = ROOT / "kernel" / "proc" / "process.cpp"
 FILE_SYSCALL_CPP = ROOT / "kernel" / "subsystems" / "win32" / "file_syscall.cpp"
 NTDLL_INFO_C = ROOT / "userland" / "libs" / "ntdll" / "ntdll_info.c"
+HANDLE_BANDS_H = ROOT / "userland/libs/common/duet_handle_bands.h"
 
 
 def code_only(source: str) -> str:
@@ -223,6 +224,7 @@ class ProcessHandleGenerationContractTests(unittest.TestCase):
         cls.process_cpp = PROCESS_CPP.read_text(encoding="utf-8")
         cls.file_syscall_cpp = FILE_SYSCALL_CPP.read_text(encoding="utf-8")
         cls.ntdll_info_c = NTDLL_INFO_C.read_text(encoding="utf-8")
+        cls.handle_bands_h = HANDLE_BANDS_H.read_text(encoding="utf-8")
         cls.process_h_code = code_only(cls.process_h)
 
     def test_header_declares_positive_generation_tagged_process_identity(self) -> None:
@@ -461,9 +463,14 @@ class ProcessHandleGenerationContractTests(unittest.TestCase):
         classifier = function_body(self.ntdll_info_c, r"static\s+const\s+wchar_t16\s*\*\s*HandleRangeToTypeName")
         require_pattern(
             classifier,
-            r"opaque_kobj\s*&&\s*low_tag\s*>=?\s*0x700(?:ULL)?\s*&&\s*"
-            r"low_tag\s*<\s*0x708(?:ULL)?",
+            r"duet_is_process_handle\s*\(\s*handle\s*\)",
             "NtQueryObject does not classify generation-tagged Process low tags",
+        )
+        predicate = function_body(self.handle_bands_h, r"static\s+inline\s+int\s+duet_is_process_handle")
+        require_pattern(
+            predicate,
+            r"\(\s*handle\s*>>\s*12\s*\)\s*!=\s*0",
+            "the shared Process-handle predicate accepts a slot-only value",
         )
         reject_pattern(
             classifier,
