@@ -417,7 +417,9 @@ bool g_pending = false;
 u64 g_revert_deadline_ticks = 0;
 u32 g_prev_w = 0;
 u32 g_prev_h = 0;
+u64 g_keep_click_from_ticks = 0;
 SavedDisplayMode g_saved{};
+#include "dtr_keep_click_guard_ticks.inc"
 } // namespace
 
 bool SettingsDisplayTrialTick();
@@ -487,6 +489,7 @@ void ResetSettings()
     g_revert_deadline_ticks = 0;
     g_prev_w = 0;
     g_prev_h = 0;
+    g_keep_click_from_ticks = 0;
     g_saved = SavedDisplayMode{};
 }
 } // namespace duetos::apps::settings

@@ -346,6 +346,20 @@ constinit bool g_pending = false;
 constinit u64 g_revert_deadline_ticks = 0;
 constinit u32 g_prev_w = 0;
 constinit u32 g_prev_h = 0;
+// "[Apply Selected]" turns into "KEEP THIS MODE? click here" in place, under
+// the pointer. A click on that line confirms only from this tick on, so the
+// second half of a double click cannot keep (and save for every boot) a mode
+// the user has not seen yet. The K key is not held back: it is not the key
+// that applied.
+constinit u64 g_keep_click_from_ticks = 0;
+
+// The double-click time or one second, whichever is longer: a display also
+// needs a moment to show the new mode.
+u64 KeepClickGuardTicks()
+{
+    const u64 double_click = duetos::drivers::video::WindowDoubleClickTicks();
+    return double_click > ::duetos::arch::kTickFrequencyHz ? double_click : ::duetos::arch::kTickFrequencyHz;
+}
 
 // The resolution the user confirmed with Keep, or that SESSION.CFG carried
 // in from the last session (`display.mode=WxH`). An applied but unconfirmed
@@ -391,6 +405,7 @@ void ApplySelectedResolutionMode()
     {
         g_pending = true;
         g_revert_deadline_ticks = ::duetos::arch::TimerTicks() + kRevertSeconds * ::duetos::arch::kTickFrequencyHz;
+        g_keep_click_from_ticks = ::duetos::arch::TimerTicks() + KeepClickGuardTicks();
         duetos::drivers::video::NotifyShow(mode_res == DisplaySetModeResult::kAppliedDegradedMirrors
                                                ? "resolution applied (mirror degraded) — press K to keep"
                                                : "resolution applied — press K to keep");
@@ -1659,7 +1674,11 @@ bool Mouse(u32 x, u32 y, u32 w, u32 h, u32 cx, u32 cy, bool press_edge, bool rel
         else if (hit_mode_action && was_mode_action)
         {
             if (g_pending)
-                KeepPendingResolutionMode();
+            {
+                // Not the second half of the double click that applied it.
+                if (::duetos::arch::TimerTicks() >= g_keep_click_from_ticks)
+                    KeepPendingResolutionMode();
+            }
             else
                 ApplySelectedResolutionMode();
             changed = true;
@@ -2153,6 +2172,20 @@ void SettingsDisplaySelfTest()
             const bool live_is_800 = (live.width == 800U && live.height == 600U);
             SavedModeKeep(g_saved, live_is_800 ? 1024U : 800U, live_is_800 ? 768U : 600U); // an older choice
             const u32 action_y = body_y0 + (1U + mode_cnt) * 12U + 7U;
+            // First as the second half of a double click on Apply: the line
+            // already reads "KEEP THIS MODE?", and the click must not keep.
+            const u64 saved_keep_from = g_keep_click_from_ticks;
+            g_keep_click_from_ticks = ~0ULL;
+            (void)Mouse(0U, 0U, 264U, 270U, row_x, action_y, true, false, true);
+            (void)Mouse(0U, 0U, 264U, 270U, row_x, action_y, false, true, false);
+            if (!g_pending)
+            {
+                ok = false;
+                SerialWrite("[settings-display-selftest] a click right after Apply kept the mode\n");
+                g_pending = true;
+            }
+            // Then a click the user had time to mean.
+            g_keep_click_from_ticks = 0;
             (void)Mouse(0U, 0U, 264U, 270U, row_x, action_y, true, false, true);
             (void)Mouse(0U, 0U, 264U, 270U, row_x, action_y, false, true, false);
             const bool want_saved = SavedModeIsListed(live.width, live.height);
@@ -2164,6 +2197,7 @@ void SettingsDisplaySelfTest()
             }
             g_saved = saved_state;
             g_pending = saved_pending;
+            g_keep_click_from_ticks = saved_keep_from;
             SerialWrite("[settings-display-selftest] keep-saves-mode leg ran\n");
         }
 
