@@ -331,7 +331,10 @@ i64 UnlinkCanonical(core::Process* p, const char* canon)
     if (::duetos::security::PersistenceCheck(leaf, "unlink"))
         return kEACCES;
     if (!fs::fat32::Fat32DeleteAtPath(v, leaf))
-        return kENOENT;
+    {
+        fs::fat32::DirEntry e{};
+        return (fs::fat32::Fat32LookupPath(v, leaf, &e) && (e.attributes & 0x10) != 0) ? kEISDIR : kENOENT;
+    }
     PublishFat32Event(v, leaf, fs::FsWatchMask::kDelete);
     return 0;
 }

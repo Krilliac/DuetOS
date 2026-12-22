@@ -578,7 +578,11 @@ i64 CreateInDir(const Volume* v, u32 dir_cluster, const char* name, const void* 
 // Otherwise a file still referenced by an open description / mapping becomes
 // an orphan (record removed, chain kept until the last holder is gone; see
 // Fat32TrackDeleteKeepsChain) -- POSIX unlink-while-open semantics.
-bool DeleteInDir(const Volume* v, u32 dir_cluster, const char* name, bool moving = false)
+// A directory is refused unless `empty_dir` says that the caller found it empty
+// under the same guard hold: freeing one that holds files leaks their clusters,
+// and open files would keep naming record slots inside a cluster that the next
+// allocation hands to file data.
+bool DeleteInDir(const Volume* v, u32 dir_cluster, const char* name, bool moving = false, bool empty_dir = false)
 {
     if (v == nullptr || v->read_only || name == nullptr)
         return false;
@@ -615,6 +619,8 @@ bool DeleteInDir(const Volume* v, u32 dir_cluster, const char* name, bool moving
         },
         &fc);
     if (!fc.found)
+        return false;
+    if ((fc.attributes & 0x10) != 0 && !moving && !empty_dir)
         return false;
 
     // Durable order (fat32_write_internal.h I2): W record 0xE5 -> F -> zero
@@ -968,7 +974,7 @@ bool Fat32RmdirAtPath(const Volume* v, const char* path)
         return false; // not a directory
     if (!DirHasOnlyDots(*v, target.first_cluster))
         return false; // not empty, or its chain could not be read
-    if (!DeleteInDir(v, parent_cluster, basename))
+    if (!DeleteInDir(v, parent_cluster, basename, /*moving=*/false, /*empty_dir=*/true))
         return false;
     internal::Fat32InvalidatePathCache(v);
     (void)Fat32Barrier(*v); // trailing: a failure WARNs and blocks the clean unmount
