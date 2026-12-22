@@ -41,8 +41,8 @@ Windows Kill 1.1.4 | Windows Kill Library 3.1.3
 Not enough argument. Use -h for help.
 ```
 
-That is `windows-kill.exe` — a real third-party 80 KB MSVC PE with 52
-imports across 6 DLLs (SEH + TLS + resources) — printing through our
+That is `windows-kill.exe` — a real third-party 80 KB MSVC PE with 100
+imports across 12 DLLs (SEH + TLS + resources) — printing through our
 PE loader, our 44 production userland DLLs (all preloaded on real
 hardware; 37 production DLLs preloaded under the emulator skip-list),
 our scheduler, and our syscalls.

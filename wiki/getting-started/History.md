@@ -63,7 +63,7 @@ blocks, counts TLS callbacks. It is called for every PE spawn —
 including ones the loader will reject.
 
 We then pointed it at `windows-kill.exe`: a real 80 KiB MSVC console
-utility with 8 sections, 52 imports across 6 DLLs, SEH, TLS, and a
+utility with 8 sections, 100 imports across 12 DLLs, SEH, TLS, and a
 resource directory. The report told us exactly what "run Windows
 binaries natively" would require:
 

@@ -30,8 +30,11 @@ crypto, etc. The smokes share three properties:
   fails on `failed>0`, and `ctest-boot-smoke.sh` / `bochs-smoke.sh` forbid
   both `] FAIL` and `[pe-compat-smoke] fail name=` (a row that reported
   FAIL or never printed a verdict). `ctest-boot-smoke.sh` also requires the
-  `[pe-compat-smoke] passed=` summary line and fails on `failed>0`, so an
-  Always row that hangs and never reports now fails the required gate.
+  `[pe-compat-smoke] passed=` summary line and fails on `failed>0`. It is
+  the release gate (`release.yml`) and a local CTest; pull-request CI does
+  not run it. PR CI runs `profile-boot-smoke.sh`, which fails on `] FAIL`
+  but does not check the summary, so a row that never reports is caught
+  only by the release gate or `boot-log-analyze.sh`.
 - **No internal deps.** Smokes don't link against each other; each
   binary stands alone.
 
@@ -56,16 +59,18 @@ exec /APPS/console_smoke.exe
 ```
 
 From CI, the boot dispatcher launches the smoke that matches the
-profile selected by the `smoke=` cmdline:
+profile selected by the `smoke=` cmdline. The kernel is Multiboot2 only,
+so `qemu -kernel` does not boot it. Run a profile with its verdict:
 
 ```
-qemu -kernel … -append "smoke=pe-hello"           # spawns hello_pe.exe
-qemu -kernel … -append "smoke=pe-winapi"          # spawns hello_winapi.exe
-qemu -kernel … -append "smoke=pe-winkill"         # spawns windows_kill.exe
-qemu -kernel … -append "smoke=linux"              # spawns the Linux smoke
-qemu -kernel … -append "smoke=browser"           # spawns browser_pe.exe + mini_browser.exe
-qemu -kernel … -append "smoke=cancellation-smp"  # runs the four SMP cancellation races
-qemu -kernel … -append "smoke=bringup"           # boots to desktop, runs nothing
+tools/test/profile-boot-smoke.sh <profile> build/x86_64-debug
+```
+
+where `<profile>` is `pe-hello`, `pe-winapi`, `pe-winkill`, `linux`,
+`browser`, `cancellation-smp` or `bringup`. To boot without the verdict:
+
+```
+DUETOS_SMOKE_PROFILE=<profile> tools/qemu/run.sh build/x86_64-debug/duetos.iso
 ```
 
 `smoke=browser` is the emulator-friendly path for the two browser PEs (they
@@ -264,7 +269,7 @@ the closest existing smoke before adding a new one.
 | `windowed_hello` | `WM_PAINT` with GDI primitives, `WM_TIMER`, registered WndProc |
 | `dx_demo`, `dx_demo_window` | DirectX device + window cycle |
 | `mini_browser` | composite HTTP + UI demo (uses winhttp + windowing) |
-| `windows_kill` | real-world MSVC PE (~80 KB, 52 imports across 6 DLLs, SEH + TLS + resources) |
+| `windows_kill` | real-world MSVC PE (~80 KB, 100 imports across 12 DLLs, SEH + TLS + resources) |
 
 ### virtio-gpu display smokes (own ISO, `-vga virtio`)
 
@@ -383,7 +388,7 @@ reaches `boot : metrics bringup-complete` in ~45 s of guest time instead
 of ~520 s. A full on-target verification run passes `selftests=full` —
 e.g. `DUETOS_EXTRA_CMDLINE="selftests=full" tools/qemu/run.sh`, or with
 the bringup profile via `DUETOS_EXTRA_CMDLINE="selftests=full"
-tools/test/profile-boot-smoke.sh bringup`.
+tools/test/profile-boot-smoke.sh bringup build/x86_64-debug`.
 
 **Where the per-PR crypto coverage actually lives: hosted ctest.** The
 heavy crypto verification is pure computation over embedded byte

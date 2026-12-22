@@ -49,7 +49,7 @@ The kernel boots end-to-end on QEMU `-vga virtio` and exercises every landed
 subsystem on its way to the desktop. Headline capabilities:
 
 - **PE / Win32**: Real-world MSVC PEs (e.g. `windows-kill.exe`, ~80 KB,
-  52 imports across 6 DLLs, SEH + TLS + resources) load and exit cleanly.
+  100 imports across 12 DLLs, SEH + TLS + resources) load and exit cleanly.
 - **Win32 windowing**: `windowed_hello` paints with GDI primitives, dispatches
   `WM_PAINT` / `WM_TIMER` through a user-registered WndProc, exits cleanly.
 - **Storage / FS**: NVMe + GPT + FAT32 + scoped NTFS/exFAT/ext4 writes (foreign NTFS/ext4 strictly read-only).
