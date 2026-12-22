@@ -1077,6 +1077,56 @@ void TestHeldMouseButtonIsReleased()
     BtHostDetach(t.Make());
 }
 
+// A device that was reset has lost its key. The host never replaces the bond by
+// itself; after the user forgot it, pairing starts from scratch.
+void TestForgetAllowsPairingAgain()
+{
+    FakeTransport t;
+    const u8 bd[6] = {0x4Au, 0x42u, 0x43u, 0x44u, 0x45u, 0x46u};
+    const LeAddress peer{0u, {0x3Au, 0x32u, 0x33u, 0x34u, 0x35u, 0x36u}};
+    const LeAddress other{0u, {0x3Bu, 0x32u, 0x33u, 0x34u, 0x35u, 0x36u}};
+    constexpr u16 kOpEncrypt = HciOpcode(kOgfLeController, kOcfLeEnableEncryption);
+    EXPECT_TRUE(BtHostAttach(t.Make()));
+    t.AckQueuedCommands(bd);
+    PairAndAuthorizeLink(t, 0x0050u, bd, peer.addr);
+    EXPECT_EQ(BtHostStatsRead().smp_bonds, static_cast<u32>(1u));
+    EmitDisconnection(t, 0x0050u, 0x13u);
+
+    // Reconnect: the stored key is offered, the device refuses it (PIN or Key Missing).
+    usize mark = CmdMark(t);
+    EmitConnectionComplete(t, 0x00u, 0x0051u, peer);
+    t.AckQueuedCommands(bd);
+    EXPECT_EQ(CmdsWithOpcode(t, kOpEncrypt, mark).size(), static_cast<usize>(1u));
+    t.EmitEvent({kEvtEncryptionChange, 4u, 0x06u, 0x51u, 0x00u, 0x00u});
+    t.AckQueuedCommands(bd);
+    EXPECT_TRUE(t.SawDisconnect(0x0051u, kHciReasonAuthFailure));
+    EmitDisconnection(t, 0x0051u, 0x16u);
+    EXPECT_EQ(BtHostStatsRead().smp_bonds, static_cast<u32>(1u)); // kept: this could be a spoofed device
+
+    EXPECT_FALSE(BtHostForget(other));
+    EXPECT_TRUE(BtHostForget(peer));
+    EXPECT_FALSE(BtHostForget(peer));
+    EXPECT_EQ(BtHostStatsRead().smp_bonds, static_cast<u32>(0u));
+
+    mark = CmdMark(t);
+    usize cursor = 0u;
+    (void)ExtractPdus(t, &cursor, kL2capCidSmp);
+    EmitConnectionComplete(t, 0x00u, 0x0052u, peer);
+    t.AckQueuedCommands(bd);
+    const auto smp = ExtractPdus(t, &cursor, kL2capCidSmp, 0x0052u);
+    EXPECT_TRUE(!smp.empty() && smp[0][0] == kSmpPairingRequest);
+    EXPECT_TRUE(CmdsWithOpcode(t, kOpEncrypt, mark).empty());
+    EmitDisconnection(t, 0x0052u, 0x13u);
+
+    // Forgetting a device that is connected also ends its link.
+    PairAndAuthorizeLink(t, 0x0053u, bd, peer.addr);
+    EXPECT_TRUE(BtHostForget(peer));
+    t.AckQueuedCommands(bd);
+    EXPECT_TRUE(t.SawDisconnect(0x0053u, kHciReasonRemoteUserTerminated));
+    EXPECT_FALSE(BtHidLinkAuthorized(0x0053u));
+    BtHostDetach(t.Make());
+}
+
 } // namespace
 
 int main()
@@ -1088,6 +1138,7 @@ int main()
     TestSpoofedReconnectBacksOff();
     TestSignallingFloodStaysOnItsLink();
     TestHeldMouseButtonIsReleased();
+    TestForgetAllowsPairingAgain();
     TestConcurrentAttachDetachAndEventsTsan();
     return ::duetos_host_test::finish_main("bt_host_security");
 }
