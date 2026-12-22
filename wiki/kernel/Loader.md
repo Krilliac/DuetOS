@@ -313,9 +313,16 @@ asks `loader::PickDllBase` for a base and then calls `DllLoad` there.
 
 | Image | Where it goes |
 |-------|---------------|
-| `DYNAMICBASE` | 32 random rolls above the preferred base: 4 KiB steps within 1 MiB for curated and `/lib` DLLs, 64 KiB steps within 64 MiB for side-by-side DLLs |
-| `DYNAMICBASE`, all rolls collide | 64 KiB steps from a random slot between the preferred base and `0x20000000` (or preferred + 256 MiB for images based higher), wrapping; then on upwards through user space |
+| `DYNAMICBASE` | 32 random rolls above the origin: 4 KiB steps within 1 MiB for curated and `/lib` DLLs, 64 KiB steps within 64 MiB for side-by-side DLLs |
+| `DYNAMICBASE`, all rolls collide | 64 KiB steps from a random slot between the origin and `0x20000000` (or origin + 256 MiB for an origin higher up), wrapping; then on upwards through user space |
 | no `DYNAMICBASE` | the preferred base, or nothing |
+
+The origin is the preferred base. If the image does not fit between it and the
+next keep-out range (below), the origin is the end of that range instead, so a
+DLL linked at `0x30000000` or `0x6xxxxxxx` still gets a random base (from
+`0x80000000`) and not the first one past the range. ImageBase 0 counts as
+`0x10000`: the first 64 KiB are never used, and without `DYNAMICBASE` such a
+DLL is refused. An image whose headers the PE parser cannot read is not mapped.
 
 A base is never below the preferred one (the relocation delta is unsigned),
 never in the Win32 subsystem block `[0x50000000, 0x80000000)`, and below

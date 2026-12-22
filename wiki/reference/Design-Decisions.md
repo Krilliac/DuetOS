@@ -18965,6 +18965,7 @@ Rejected:
 
 - **One picker.** Four loops chose a DLL's base; two gave up once 32 rolls in a 1 MiB window had collided, so a runtime `LoadLibrary("shcore.dll")` failed in about 1 process in 23. All loaders now use `core::DllLoadAtFreeBase` (`loader/dll_base_picker.h` + `mm::AddressSpaceUserOccupantEnd`).
 - **The fallback starts at a random slot and wraps**, inside a near window above the preferred base, so a crowded window does not turn every late DLL into a fixed, predictable address.
+- **A preferred base that the keep-out ranges swallow is moved past them before anything random happens.** Otherwise every try misses and the scan returns the first address after the range in every process. ImageBase 0 is treated as `0x10000` rather than refused, because `DYNAMICBASE` images with it loaded before.
 
 Rejected:
 - Widening the roll window: it only lowers the failure rate, and any window can fill.

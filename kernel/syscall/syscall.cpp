@@ -6106,6 +6106,17 @@ void SyscallDispatch(arch::TrapFrame* frame)
             frame->rax = 0;
             return;
         }
+        // /lib holds 64-bit DLLs: none of them can run in a PE32 process.
+        if (PeIsPe32(bytes, len) != proc->user_is_pe32)
+        {
+            arch::SerialWrite("[dll-load] wrong bitness path=\"");
+            arch::SerialWrite(kpath);
+            arch::SerialWrite("\"\n");
+            constexpr u32 kErrorBadExeFormat = 193;
+            (void)sched::SetCurrentTaskWin32LastError(kErrorBadExeFormat);
+            frame->rax = 0;
+            return;
+        }
         // dll_images[] is stable here: loads and unloads hold dll_load_lock.
         DllPlacement placed =
             DllLoadAtFreeBase(bytes, len, proc->as, proc->dll_images, proc->dll_image_count,

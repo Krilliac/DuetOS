@@ -7,12 +7,13 @@
  * core::DllLoadAtFreeBase for LoadLibrary, the spawn-time preload, the /lib
  * auto-preload and the side-by-side loader.
  *
- * A DYNAMICBASE image gets 32 random rolls just above its preferred base.
- * If all collide, a scan in 64 KiB steps starts at a RANDOM slot of the near
- * window (up to 0x20000000 for low-area images, else 256 MiB), wraps, and only
- * then goes on to the rest of user space. Any other image gets its preferred
- * base or nothing. No base is ever below the preferred one, because DllLoad
- * takes an unsigned relocation delta.
+ * A DYNAMICBASE image gets 32 random rolls just above its origin: the
+ * preferred base, or the end of the keep-out ranges it does not fit in front
+ * of. If all collide, a scan in 64 KiB steps starts at a RANDOM slot of the
+ * near window (up to 0x20000000 for a low-area origin, else 256 MiB), wraps,
+ * and only then goes on to the rest of user space. Any other image gets its
+ * preferred base or nothing. No base is ever below the preferred one, because
+ * DllLoad takes an unsigned relocation delta.
  *
  * Context: pure, freestanding, any context, no allocation, no global state.
  * Also compiled by hosted tests (tests/host/test_dll_base_picker.cpp).
@@ -41,6 +42,9 @@ inline constexpr u64 kDllBasePe64Limit = 0x00007FFF00000000ull;
 inline constexpr u64 kDllBaseNearSpan = 0x10000000ull;
 inline constexpr u64 kDllBaseScanStep = 0x10000ull;
 inline constexpr u64 kDllBaseRolls = 32;
+// A relocatable image with ImageBase 0 is placed from here: page 0 and the rest
+// of the first 64 KiB stay unmapped.
+inline constexpr u64 kDllBaseFloor = 0x10000ull;
 
 struct DllRollShape
 {
@@ -78,7 +82,7 @@ DllBasePick PickDllBase(const DllBaseRequest& req, u64 occupied_count, RangeAt&&
     constexpr DllBasePick kNone{false, 0};
     const u64 limit = req.pe32 ? kDllBasePe32Limit : kDllBasePe64Limit;
     const u64 size = req.image_size;
-    const u64 preferred = req.preferred_base;
+    const u64 preferred = req.preferred_base != 0 || !req.dynamic_base ? req.preferred_base : kDllBaseFloor;
     if (size == 0 || preferred == 0 || preferred >= limit || size > limit - preferred)
         return kNone;
     const u64 highest = limit - size; // highest base that still fits
@@ -110,20 +114,34 @@ DllBasePick PickDllBase(const DllBaseRequest& req, u64 occupied_count, RangeAt&&
     if (!req.dynamic_base)
         return blocked_until(preferred) == 0 ? DllBasePick{true, preferred} : kNone;
 
+    // Randomise from where the image can first go. From a preferred base inside
+    // a keep-out range every try would miss and the scan would hand out the
+    // first address past the range each time. In ascending order, so that
+    // adjacent ranges chain.
+    u64 origin = preferred;
+    constexpr DllBaseRange kKeepOut[] = {kDllBaseLowArenas, kDllBaseSubsystemBlock, kDllBaseHighArena};
+    for (const DllBaseRange& r : kKeepOut)
+    {
+        if (origin < r.base + r.size && r.base < origin + size)
+            origin = r.base + r.size;
+    }
+    if (origin > highest)
+        return kNone;
+
     for (u64 attempt = 0; attempt < kDllBaseRolls; ++attempt)
     {
         const u64 offset = req.roll_slots != 0 ? (random() % req.roll_slots) * req.roll_step : 0;
-        if (offset <= highest - preferred && blocked_until(preferred + offset) == 0)
-            return DllBasePick{true, preferred + offset};
+        if (offset <= highest - origin && blocked_until(origin + offset) == 0)
+            return DllBasePick{true, origin + offset};
     }
 
     DllBasePick pick = kNone;
-    // First free slot in [first, last), slot n being preferred + n * 64 KiB.
+    // First free slot in [first, last), slot n being origin + n * 64 KiB.
     auto scan = [&](u64 first, u64 last) -> bool
     {
         for (u64 slot = first; slot < last;)
         {
-            const u64 base = preferred + slot * kDllBaseScanStep;
+            const u64 base = origin + slot * kDllBaseScanStep;
             const u64 until = blocked_until(base);
             if (until == 0)
             {
@@ -132,19 +150,19 @@ DllBasePick PickDllBase(const DllBaseRequest& req, u64 occupied_count, RangeAt&&
             }
             if (until > highest)
                 return false; // everything from here up overlaps the obstacle or does not fit
-            const u64 next = (until - preferred + kDllBaseScanStep - 1) / kDllBaseScanStep;
+            const u64 next = (until - origin + kDllBaseScanStep - 1) / kDllBaseScanStep;
             slot = next > slot ? next : slot + 1;
         }
         return false;
     };
 
-    const u64 total_slots = (highest - preferred) / kDllBaseScanStep + 1;
+    const u64 total_slots = (highest - origin) / kDllBaseScanStep + 1;
     u64 near_end = limit;
-    if (preferred < kDllBaseLowArenas.base)
+    if (origin < kDllBaseLowArenas.base)
         near_end = kDllBaseLowArenas.base;
-    else if (limit - preferred > kDllBaseNearSpan)
-        near_end = preferred + kDllBaseNearSpan;
-    const u64 near_slots = size <= near_end - preferred ? (near_end - size - preferred) / kDllBaseScanStep + 1 : 0;
+    else if (limit - origin > kDllBaseNearSpan)
+        near_end = origin + kDllBaseNearSpan;
+    const u64 near_slots = size <= near_end - origin ? (near_end - size - origin) / kDllBaseScanStep + 1 : 0;
     const u64 start = near_slots != 0 ? random() % near_slots : 0;
     if (!scan(start, near_slots) && !scan(0, start))
         (void)scan(near_slots, total_slots);

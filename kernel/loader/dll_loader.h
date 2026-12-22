@@ -153,7 +153,7 @@ DllLoadResult DllLoad(const u8* file, u64 file_len, duetos::mm::AddressSpace* as
 
 struct DllPlacement
 {
-    DllLoadResult load; // status MapFailed when no base exists
+    DllLoadResult load; // MapFailed: no base exists; HeaderParseFailed: no readable extents
     u64 delta;          // applied relocation delta
     bool no_base;       // true: no vettable free range could hold the image, nothing was mapped
 };
