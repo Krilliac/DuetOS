@@ -158,7 +158,7 @@ void KernelSimdSelfTest()
     for (u32 i = 0; i < kSelfTestPixels; ++i)
     {
         g_selftest_dst[i] = (i * 0x00123457U) & 0x00FFFFFFU;
-        g_selftest_src[i] = i * 0x04A3B1C7U;
+        g_selftest_src[i] = static_cast<u32>(i * 0x04A3B1C7ULL); // low half, without a u32 wrap
         const u8 a = static_cast<u8>(g_selftest_src[i] >> 24);
         g_selftest_want[i] = BlendOver(g_selftest_dst[i], g_selftest_src[i] & 0x00FFFFFFU, a);
         want_dirty += (a != 0) ? 1U : 0U;
@@ -438,8 +438,8 @@ bool StartBlender(StressPair& pair)
     u32* want = start + kBlendPixels;
     for (u32 i = 0; i < kBlendPixels; ++i)
     {
-        start[i] = (i * 0x9E3779B1U) & 0x00FFFFFFU;
-        src[i] = i * 0x85EBCA77U + pair.cpu;
+        start[i] = static_cast<u32>(i * 0x9E3779B1ULL) & 0x00FFFFFFU;
+        src[i] = static_cast<u32>(i * 0x85EBCA77ULL + pair.cpu);
         want[i] = BlendOver(start[i], src[i] & 0x00FFFFFFU, static_cast<u8>(src[i] >> 24));
     }
     return sched::SchedCreatePrepared(&BlenderEntry, &pair, "simd-blend", &PinToPairCpu, &pair).created;
