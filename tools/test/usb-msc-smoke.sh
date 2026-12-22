@@ -37,6 +37,7 @@
 set -uo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+source "${REPO_ROOT}/tools/test/guest-log.sh"
 PRESET="${DUETOS_PRESET:-x86_64-debug}"
 BUILD_DIR="${REPO_ROOT}/build/${PRESET}"
 ISO="${BUILD_DIR}/duetos.iso"
@@ -124,12 +125,15 @@ paniced() { grep -qE 'PANIC|TRIPLE|kernel oops|KASSERT' "${LOG}" 2>/dev/null; }
 
 # 1. Boot until the stick is online. In early-unplug mode, poll tightly (200 ms)
 #    so QMP device_del lands during early boot (before ui-ticker spawns) while
-#    sysvol-settle / GPT / FAT32 are actively probing usbmsc0.
+#    sysvol-settle / GPT / FAT32 are actively probing usbmsc0. The line counts
+#    once it is complete: its last field is the one that is checked.
+online() { line="$(finished_line "${LOG}" "[usb-msc] online")"; }
+line=""
 waited=0
 if [[ "${EARLY_UNPLUG}" == "1" ]]; then
     max_polls=$((BOOT_TIMEOUT * 5))
     polls=0
-    until has "[usb-msc] online"; do
+    until online; do
         paniced && fail "panic / triple fault during boot"
         alive || fail "guest exited before the stick came online"
         ((polls >= max_polls)) && fail "no '[usb-msc] online' line within ${BOOT_TIMEOUT}s"
@@ -138,7 +142,7 @@ if [[ "${EARLY_UNPLUG}" == "1" ]]; then
     done
     waited=$((polls / 5))
 else
-    until has "[usb-msc] online"; do
+    until online; do
         paniced && fail "panic / triple fault during boot"
         alive || fail "guest exited before the stick came online"
         ((waited >= BOOT_TIMEOUT)) && fail "no '[usb-msc] online' line within ${BOOT_TIMEOUT}s"
@@ -146,7 +150,6 @@ else
         waited=$((waited + 1))
     done
 fi
-line=$(grep -m1 -F '[usb-msc] online' "${LOG}")
 say "online after ~${waited}s: ${line}"
 
 # 2. LBA 0 read through the block layer matches the image.

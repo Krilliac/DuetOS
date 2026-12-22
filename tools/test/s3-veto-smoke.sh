@@ -36,6 +36,7 @@
 set -uo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+source "${REPO_ROOT}/tools/test/guest-log.sh"
 PRESET="${DUETOS_PRESET:-x86_64-debug}"
 BUILD_DIR="${REPO_ROOT}/build/${PRESET}"
 BOOT_TIMEOUT="${S3V_BOOT_TIMEOUT:-180}"
@@ -95,7 +96,7 @@ has() { grep -aqF -- "$1" "${LOG}" 2>/dev/null; }
 paniced() { grep -aqE 'PANIC|TRIPLE|kernel oops' "${LOG}" 2>/dev/null; }
 
 waited=0
-until has "[suspend-selftest] post-veto outcome="; do
+until result="$(finished_line "${LOG}" "[suspend-selftest] post-veto outcome=")"; do
     paniced && fail "panic / triple fault before the post-veto S3 attempt"
     has "[suspend] entering S3" && fail "the guest entered S3 with unmanaged controllers present"
     kill -0 "${GUEST_PID}" 2>/dev/null || fail "guest exited before the post-veto S3 attempt"
@@ -114,7 +115,7 @@ for name in xhci display; do
     [[ "${n}" == "1" ]] || fail "expected exactly one '[suspend] S3 veto: ${name}' line, got ${n}"
 done
 
-result="$(grep -m1 -aoE '\[suspend-selftest\] post-veto outcome=[a-z0-9-]+ refuser=[A-Za-z0-9_-]+' "${LOG}")"
+result="$(grep -aoE '\[suspend-selftest\] post-veto outcome=[a-z0-9-]+ refuser=[A-Za-z0-9_-]+' <<<"${result}")"
 [[ -n "${result}" ]] || fail "malformed post-veto result line"
 outcome="$(sed -nE 's/.*outcome=([a-z0-9-]+).*/\1/p' <<<"${result}")"
 refuser="$(sed -nE 's/.*refuser=([A-Za-z0-9_-]+).*/\1/p' <<<"${result}")"

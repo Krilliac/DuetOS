@@ -46,6 +46,7 @@
 
 set -u
 REPO="$(cd "$(dirname "$0")/../.." && pwd)"
+source "${REPO}/tools/test/guest-log.sh"
 BUILD_DIR="${1:-${DUETOS_BUILD_DIR:-${REPO}/build/x86_64-debug}}"
 BUILD_DIR="$(cd "${BUILD_DIR}" && pwd)"
 KERNEL="${BUILD_DIR}/kernel/duetos-kernel.elf"
@@ -146,7 +147,7 @@ if ! wait_for "${S1}" "All subsystems online" "${TIMEOUT}"; then
     DUETOS_KEEP_WORK=1
     exit 1
 fi
-OTP="$(tr -d '\r' < "${S1}" | sed -n 's/^.*\[auth\] first-boot admin one-time password: \([a-z0-9][a-z0-9]*\).*$/\1/p' | tail -1)"
+OTP="$(finished_lines "${S1}" | tr -d '\r' | sed -n 's/^.*\[auth\] first-boot admin one-time password: \([a-z0-9][a-z0-9]*\).*$/\1/p' | tail -1)"
 [[ -n "${OTP}" ]] || { echo "${TAG} FAIL: no first-boot admin one-time password on serial"; DUETOS_KEEP_WORK=1; exit 1; }
 # The boot self-tests open and close sessions too: wait for a NEW one.
 sessions_before="$(tr -d '\r' < "${S1}" | grep -ac "auth : session begin")"
@@ -162,7 +163,7 @@ if (( left <= 0 )); then
     exit 1
 fi
 echo "${TAG} logged in as admin"
-HANDLE="$(tr -d '\r' < "${S1}" | sed -n 's/^.*\[block\] registered name=nvme0n1 handle=0x0*\([0-9a-fA-F][0-9a-fA-F]*\) .*$/\1/p' | head -1)"
+HANDLE="$(finished_lines "${S1}" | tr -d '\r' | sed -n 's/^.*\[block\] registered name=nvme0n1 handle=0x0*\([0-9a-fA-F][0-9a-fA-F]*\) .*$/\1/p' | head -1)"
 [[ -n "${HANDLE}" ]] || { echo "${TAG} FAIL: blank disk handle not in the boot log"; DUETOS_KEEP_WORK=1; exit 1; }
 echo "${TAG} blank disk nvme0n1 handle=0x${HANDLE}; typing: install 0x${HANDLE} INSTALL"
 printf "install 0x%s INSTALL\r" "${HANDLE}" > "${WORK}/com1.in"
@@ -191,8 +192,9 @@ while (( left > 0 )); do
     # A log line from another task can split the shell's text mid-word on COM1
     # ("i[t=...]\nl: failed"), so also match the installer's own error line.
     # "(continuing)" lines are non-fatal Warns (sentinel writes); the install
-    # still completes after them, so they must not count as a failure.
-    if tr -d '\r' < "${S1}" | grep -aE "(stall|nstall|install): failed|fs/installer : Install: .* failed" \
+    # still completes after them, so they must not count as a failure; an
+    # unfinished line may yet end in one.
+    if finished_lines "${S1}" | tr -d '\r' | grep -aE "(stall|nstall|install): failed|fs/installer : Install: .* failed" \
         | grep -qav "(continuing)"; then
         echo "${TAG} FAIL: the installer reported failure"
         break
