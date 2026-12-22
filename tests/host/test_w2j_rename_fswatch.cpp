@@ -281,10 +281,20 @@ u32 FsWatchNewCookie()
     return ++next;
 }
 // PublishLinuxFdModify (DoFtruncate) maps a DuetFS fd path back to its volume;
-// these tests drive no ftruncate, so mapping simply fails.
-bool VfsMapPathForProcess(const core::Process*, const char*, u64, VfsBackendTarget*)
+// these tests drive no such ftruncate. Only FAT32 volume 0 and an exFAT mount
+// are in the fake mount table; /nowhere/ is under no mount.
+bool VfsMapPathForProcess(const core::Process*, const char* path, u64, VfsBackendTarget* out)
 {
-    return false;
+    *out = VfsBackendTarget{};
+    if (std::strncmp(path, "/ex/", 4) == 0)
+        out->backend = VfsBackend::Exfat;
+    else if (std::strncmp(path, "/fa/", 4) == 0)
+        out->backend = VfsBackend::Fat32;
+    else if (std::strncmp(path, "/nowhere/", 9) == 0)
+        out->backend = VfsBackend::Ramfs;
+    else
+        return false;
+    return true;
 }
 bool VfsQuotaIsEnforced(VfsBackend, u32)
 {
@@ -677,6 +687,7 @@ const fs::fat32::Volume* ResolveFat32ForMutation(const core::Process*, const cha
 #include "w2j_rmdir_canonical.inc"
 #include "w2j_fat32_noreplace_allow.inc"
 #include "w2j_rename_flags_error.inc"
+#include "w2j_rename_crosses_mounts.inc"
 #include "w2j_rename_canonical.inc"
 #include "w2j_regular_write_clamp.inc"
 } // namespace
@@ -990,6 +1001,9 @@ void TestRenameAcrossMountsIsExdev()
     EXPECT_EQ(Rename("/da/x", "/db/y", 0), kExdev); // two DuetFS volumes
     EXPECT_EQ(Rename("/fa/x", "/fb/y", 0), kExdev); // two FAT32 volumes
     EXPECT_EQ(Rename("/fa/x", "/fb/y", kRenameNoreplace), kExdev);
+    EXPECT_EQ(Rename("/fa/x", "/ex/y", 0), kExdev); // a mount rename cannot write to
+    EXPECT_EQ(Rename("/ex/x", "/fa/y", 0), kExdev);
+    EXPECT_EQ(Rename("/fa/x", "/nowhere/y", 0), kENOENT);
     // Linux compares the mounts before it looks the source up.
     EXPECT_EQ(Rename("/tmp/missing", "/fa/y", 0), kExdev);
     // Bad flags are still judged first.
