@@ -611,8 +611,101 @@ void test_hostile_name_strings_fail_closed()
 
 } // namespace
 
+// ------------------------------------------------------------------
+// Cursor groups. CURSORDIR (Microsoft Learn: RESDIR) starts with WORD
+// width and WORD height, not the byte fields of an icon entry.
+// ------------------------------------------------------------------
+
+constexpr uint16_t kCursorMemberId = 55;
+constexpr uint32_t kCursorOrdinal = 3;
+
+// One 1-bpp cursor of `dim` x `dim`, hotspot (5, 7), in a group whose
+// directory entry says height `dir_height`. `body_bytes` of 0 means the
+// whole body; anything else truncates it.
+std::vector<uint8_t> build_cursor_tree(uint32_t dim, uint16_t dir_height, uint32_t body_bytes = 0)
+{
+    std::vector<uint8_t> image = make_image();
+    constexpr uint32_t kGroup = kRsrcRva + 0x200;
+    constexpr uint32_t kBody = kRsrcRva + 0x240;
+
+    put16(image, kGroup + 2, 2); // idType == cursor
+    put16(image, kGroup + 4, 1); // idCount
+    put16(image, kGroup + 6, static_cast<uint16_t>(dim));
+    put16(image, kGroup + 8, dir_height);
+    put16(image, kGroup + 10, 1); // wPlanes
+    put16(image, kGroup + 12, 1); // wBitCount
+    put16(image, kGroup + 18, kCursorMemberId);
+
+    const uint32_t stride = ((dim + 31u) / 32u) * 4u;
+    put16(image, kBody + 0, 5);
+    put16(image, kBody + 2, 7);
+    put32(image, kBody + 4, 40);
+    put32(image, kBody + 8, dim);
+    put32(image, kBody + 12, dim * 2u);
+    put16(image, kBody + 16, 1);
+    put16(image, kBody + 18, 1); // 1 bpp; the 2-entry colour table follows
+    put32(image, kBody + 4 + 40 + 4, 0x00FFFFFFu);
+    const uint32_t full = 4u + 40u + 8u + stride * dim * 2u;
+
+    write_dir_header(image, kRootDir, 0, 2);
+    write_dir_entry(image, kRootDir, 0, DUET_RES_TYPE_CURSOR, kMemberNameDir, true);
+    write_dir_entry(image, kRootDir, 1, DUET_RES_TYPE_GROUP_CURSOR, kIconNameDir, true);
+    write_dir_header(image, kIconNameDir, 0, 1);
+    write_dir_entry(image, kIconNameDir, 0, kCursorOrdinal, kIconLangDir, true);
+    write_dir_header(image, kIconLangDir, 0, 1);
+    write_dir_entry(image, kIconLangDir, 0, 0, kIconData, false);
+    write_data_entry(image, kIconData, kGroup, 20);
+    write_dir_header(image, kMemberNameDir, 0, 1);
+    write_dir_entry(image, kMemberNameDir, 0, kCursorMemberId, kMemberLangDir, true);
+    write_dir_header(image, kMemberLangDir, 0, 1);
+    write_dir_entry(image, kMemberLangDir, 0, 0, kMemberData, false);
+    write_data_entry(image, kMemberData, kBody, body_bytes != 0 ? body_bytes : full);
+    return image;
+}
+
+void expect_cursor(uint32_t dim, uint16_t dir_height)
+{
+    const std::vector<uint8_t> image = build_cursor_tree(dim, dir_height);
+    DUET_RES_VIEW view;
+    REQUIRE(duet_res_init(image.data(), &view) == 1);
+    unsigned int id = 0;
+    unsigned int w = 0;
+    unsigned int h = 0;
+    REQUIRE(duet_res_pick_icon(&view, DUET_RES_TYPE_GROUP_CURSOR, kCursorOrdinal, 32, 32, &id, &w, &h) == 1);
+    EXPECT_TRUE(id == kCursorMemberId);
+    EXPECT_TRUE(w == dim);
+    EXPECT_TRUE(h == dim);
+    std::vector<uint8_t> bgra(static_cast<size_t>(dim) * dim * 4u);
+    unsigned int x_hot = 0;
+    unsigned int y_hot = 0;
+    EXPECT_TRUE(duet_res_decode_icon(&view, DUET_RES_TYPE_CURSOR, id, w, h, bgra.data(), dim * dim, &x_hot, &y_hot) ==
+                1);
+    EXPECT_TRUE(x_hot == 5);
+    EXPECT_TRUE(y_hot == 7);
+}
+
+void test_group_cursor_sizes()
+{
+    expect_cursor(32, 64);
+    expect_cursor(48, 96);
+    expect_cursor(32, 32); // a directory height that is not doubled
+}
+
+void test_truncated_cursor_body_is_refused()
+{
+    // Too short to hold the hotspot and the BITMAPINFOHEADER.
+    const std::vector<uint8_t> image = build_cursor_tree(32, 64, 20);
+    DUET_RES_VIEW view;
+    REQUIRE(duet_res_init(image.data(), &view) == 1);
+    unsigned int id = 0;
+    EXPECT_TRUE(duet_res_pick_icon(&view, DUET_RES_TYPE_GROUP_CURSOR, kCursorOrdinal, 32, 32, &id, nullptr, nullptr) ==
+                0);
+}
+
 int main()
 {
+    test_group_cursor_sizes();
+    test_truncated_cursor_body_is_refused();
     test_key_constructors();
     test_named_icon_lookup();
     test_ordinals_still_resolve_alongside_names();
