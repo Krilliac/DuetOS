@@ -12491,6 +12491,11 @@ if(NOT MSVC)
         -Wno-conversion -Wno-sign-conversion -Wno-shadow -Wno-unused-function -Wno-unused-const-variable)
 endif()
 
+# Bold text on the 8x8 themes: ChromeTextDraw's second pass must not erase the
+# first. The function is lifted out of chrome_text.cpp and paints into a buffer.
+add_host_test(chrome_text_bold)
+host_kernel_function(chrome_text_bold drivers/video/chrome_text.cpp "void ChromeTextDraw" ctb_draw)
+
 # fx-toolbar-launcher: an app's window is titled as the launcher lists the app
 # (one program, one name). Static scan of the catalog and the WindowRegister
 # calls; runs without a build.

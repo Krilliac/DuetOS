@@ -345,6 +345,37 @@ static void check_44100_and_loops(void)
     W2A_EXPECT(waveOutClose(h) == 0);
 }
 
+/* 5.1 sound with the voice on the front centre: it must reach both speakers
+ * (0.7071 of it, the default downmix), and the volume of each side applies. */
+static void check_surround_centre(void)
+{
+    static short six[480 * 6];
+    for (unsigned i = 0; i < 480; ++i)
+        six[i * 6 + 2] = 10000;
+    unsigned char fmt[40];
+    make_fmt(fmt, 1, 6, 48000, 16);
+    for (int left_off = 0; left_off < 2; ++left_off)
+    {
+        HANDLE h = NULL;
+        Hdr hdr;
+        fad_forget();
+        W2A_EXPECT(waveOutOpen(&h, 0, fmt, NULL, 0, 0) == 0);
+        W2A_EXPECT(waveOutSetVolume(h, left_off ? 0xFFFF0000u : 0xFFFFFFFFu) == 0);
+        make_hdr(&hdr, six, sizeof(six));
+        (void)waveOutPrepareHeader(h, &hdr, sizeof(hdr));
+        W2A_EXPECT(waveOutWrite(h, &hdr, sizeof(hdr)) == 0);
+        fad_advance(100);
+        const int l = g_fad.rec_frames == 480u ? g_fad.rec[200] : -1;
+        const int r = g_fad.rec_frames == 480u ? g_fad.rec[201] : -1;
+        printf("5.1 centre 10000, left %s: L=%d R=%d\n", left_off ? "off" : "on", l, r);
+        W2A_EXPECT(left_off ? l == 0 : (l >= 7060 && l <= 7080));
+        W2A_EXPECT(r >= 7060 && r <= 7080);
+        W2A_EXPECT(waveOutSetVolume(h, 0xFFFFFFFFu) == 0);
+        W2A_EXPECT(waveOutClose(h) == 0);
+        fad_advance(100);
+    }
+}
+
 /* No device: refused at open. Lost or dead device: the program goes on. */
 static void check_no_device(void)
 {
@@ -415,6 +446,7 @@ int main(void)
     check_two_handles_are_mixed();
     check_reset_and_states();
     check_44100_and_loops();
+    check_surround_centre();
     check_no_device();
     W2A_EXPECT(fad_threads_alive() == 0); /* the last close ends the thread */
     return w2a_finish("gwa_winmm");

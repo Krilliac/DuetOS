@@ -172,6 +172,26 @@ int main(void)
     fad_advance(100);
     W2A_EXPECT(g_fad.rec_frames == 480u && g_fad.rec[0] == 3000 && g_fad.rec[959] == 3000);
 
+    /* 5.1 sound with the voice on the front centre: both speakers get 0.7071
+     * of it, and a pan to the right takes the left one away. */
+    DsBufferImpl* six = new_buffer(ds, 48000, 6, 480u * 12u);
+    for (int i = 0; i < 480 * 6; ++i)
+        ((short*)six->mem)[i] = (short)((i % 6 == 2) ? 10000 : 0);
+    for (int panned = 0; panned < 2; ++panned)
+    {
+        W2A_EXPECT(dsb_SetPan(six, panned ? 10000 : 0) == DX_S_OK);
+        fad_advance(100);
+        fad_forget();
+        W2A_EXPECT(dsb_Play(six, 0, 0, 0) == DX_S_OK);
+        fad_advance(100);
+        const int l = g_fad.rec_frames == 480u ? g_fad.rec[200] : -1;
+        const int r = g_fad.rec_frames == 480u ? g_fad.rec[201] : -1;
+        printf("5.1 centre 10000, panned %d: L=%d R=%d\n", panned, l, r);
+        W2A_EXPECT(panned ? l == 0 : (l >= 7060 && l <= 7080));
+        W2A_EXPECT(r >= 7060 && r <= 7080);
+    }
+    W2A_EXPECT(dsb_Release(six) == 0u);
+
     static const DxGuid kBuffer8 = {0x6825a449, 0x7524, 0x4d82, {0x92, 0x0f, 0x50, 0xe3, 0x6a, 0xb3, 0xab, 0x1e}};
     void* b8 = NULL;
     W2A_EXPECT(dsb_QueryInterface(a, &kBuffer8, &b8) == DX_S_OK && b8 == a);

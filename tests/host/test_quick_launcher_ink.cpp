@@ -578,6 +578,21 @@ void CheckTheme(ThemeId id)
     // Enter does nothing here, so the footer does not promise anything.
     EXPECT_TRUE(AnyTextContains("No matching"));
     EXPECT_TRUE(!AnyTextContains("Enter"));
+    // Nor is there an empty footer: no rule under the message, and the panel
+    // ends right below it.
+    const QuickLauncherLayout none = ComputeCommandPaletteLayout(kScreenW, kScreenH, 0u, IsDuetAeroTheme(id));
+    const TextDraw* message = FindText(nullptr, none.list_y, kScreenH);
+    EXPECT_TRUE(message != nullptr);
+    if (message != nullptr)
+    {
+        EXPECT_TRUE(none.panel_y + none.panel_h - message->y <= 48u);
+        u32 rules_below = 0;
+        for (const Box& f : g_fills)
+        {
+            rules_below += (f.h == 1u && f.y > message->y) ? 1u : 0u;
+        }
+        EXPECT_EQ(rules_below, 0u);
+    }
 
     if (bitmap)
     {

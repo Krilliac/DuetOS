@@ -348,6 +348,25 @@ int main()
             }
         }
         EXPECT_EQ(hovered_draws, 1u);
+        // The hover tile holds the name bar of the longest name too.
+        Paint(id, 0);
+        Box wide_bar{};
+        Box hover_tile{};
+        for (const Box& o : g_opaque)
+        {
+            if (Overlaps(o, LabelRect(0, tile_side)))
+            {
+                (o.h <= 12u ? wide_bar : hover_tile) = o;
+            }
+        }
+        if (hover_tile.x > wide_bar.x || hover_tile.x + hover_tile.w < wide_bar.x + wide_bar.w)
+        {
+            std::fprintf(stderr, "theme %s: name bar %u+%u sticks out of the hover tile %u+%u\n", theme.name, wide_bar.x,
+                         wide_bar.w, hover_tile.x, hover_tile.w);
+        }
+        EXPECT_TRUE(wide_bar.w != 0u && hover_tile.x <= wide_bar.x &&
+                    hover_tile.x + hover_tile.w >= wide_bar.x + wide_bar.w);
+        Paint(id, 1);
         const Box other = LabelRect(0, tile_side);
         for (const Box& o : g_opaque)
         {
