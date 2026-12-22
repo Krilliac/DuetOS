@@ -1355,6 +1355,8 @@ jobs:
     #     restarts raced against scanout flush, modeset and DPMS (-smp 4).
     #   virtio-gpu-multihead-smoke.sh: virtio-vga,max_outputs=2; both scanouts
     #     reach the display-connector topology.
+    #   svga2-smoke.sh: -vga vmware; the SVGA II driver comes up, the host reads
+    #     its command FIFO, and restart / modeset / DPMS stress passes on it.
     #   usb-msc-smoke.sh: a usb-storage stick on qemu-xhci binds as usbmsc0, its
     #     LBA 0 CRC32 matches the image, and QMP device_del (after the
     #     ui-ticker starts) retires it via MscDetachDevice.
@@ -1395,6 +1397,7 @@ jobs:
           - sak-smoke.sh
           - gpu-restart-stress-smoke.sh
           - virtio-gpu-multihead-smoke.sh
+          - svga2-smoke.sh
           - usb-msc-smoke.sh
           - usb-msc-early-unplug-smoke.sh
           - xhci-restart-smoke.sh
