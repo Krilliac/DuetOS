@@ -137,9 +137,10 @@ to disk. No filesystem, here or on Windows, has a file by those names.
 `tools/qemu/make-gpt-image.py` writes 8.3 short names only, so an import
 naming `UnityPlayer.dll` will not match a directory entry literally. The
 resolver retries against the truncated uppercase form
-(`UNITYPLA.DLL`). **GAP**: no `~1` tilde disambiguation — that needs
-on-demand directory enumeration to count collisions, which the FAT32
-layer does not expose yet.
+(`UNITYPLA.DLL`), then against the VFAT forms `UNITYP~1.DLL` to
+`UNITYP~4.DLL`. A short name can belong to another file with the same
+stem, so a file found this way is used only if the DLL name in its export
+directory matches (a file without an export directory is accepted).
 
 ## Load Sequence
 

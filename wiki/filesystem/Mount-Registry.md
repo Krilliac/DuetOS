@@ -138,7 +138,11 @@ backend has to answer that with an error, never with the other disk's data:
 | SMB2, NFSv3 | the handle carries a generation |
 
 A new reader must use the node's pin. Taking the pin from the slot after the
-resolve is too late (`tests/host/test_vfs_remount_read.cpp`).
+resolve is too late (`tests/host/test_vfs_remount_read.cpp`). So is handing on
+the path of an entry that was already found or shown: the next function looks it
+up again, on whatever disk is there by then. Hand on the entry, or its
+`mount_incarnation` with the path (`SpawnPeFromFat32`; test
+`tests/host/test_fat32_remount_callers.cpp`).
 
 ## Why no ramfs in the vtable
 
