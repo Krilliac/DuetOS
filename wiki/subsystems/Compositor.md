@@ -447,6 +447,13 @@ chrome for the debug / screenshot workflow.
   window behind between the widgets. `WindowSetOpacity` still blends the
   finished window toward the desktop colour once.
   `tests/host/test_window_solid_body.cpp` pins all three.
+- **Button label ink.** `PaintButton` keeps the theme's label colour
+  when it reads at 4.5:1 (WCAG AA) on both ends of the button face as
+  painted; otherwise `PickReadableInk` (`contrast.h`, the contrast ratio
+  in integer maths) takes the better of dark slate and white, or black
+  on a mid-tone accent where neither reaches it.
+  `tests/host/test_button_ink_contrast.cpp` checks every theme in the
+  normal, hovered and pressed state.
 - **Rounded corners are punched, not painted.** The chrome rounds the
   body, then the display list and `content_fn` fill the client rect
   square and square the corners straight back off. After all content

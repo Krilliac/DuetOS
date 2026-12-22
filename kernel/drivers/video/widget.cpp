@@ -51,6 +51,7 @@
 #include "drivers/video/calendar.h"
 #include "drivers/video/chrome_text.h"
 #include "drivers/video/console.h"
+#include "drivers/video/contrast.h"
 #include "drivers/video/cursor.h"
 #include "drivers/video/desktop_gadgets.h"
 #include "drivers/video/desktop_icons.h"
@@ -206,6 +207,8 @@ void PaintButton(const ButtonWidget& b)
     const bool light_btn = (ChromeRgbLuma(b.colour_normal) > 128U);
     const u32 hover_fill = light_btn ? DarkenRgb(b.colour_normal, 14) : LightenRgb(b.colour_normal, 18);
     const u32 fill = b.pressed ? b.colour_pressed : (hovered ? hover_fill : b.colour_normal);
+    // Top of the face: the lifted end of the gradient where one is painted.
+    const u32 fill_top = (rounded_modern || b.pressed) ? fill : LightenRgb(fill, 22);
 
     if (rounded_modern)
     {
@@ -228,7 +231,7 @@ void PaintButton(const ButtonWidget& b)
         }
         else
         {
-            FramebufferFillRectGradient(bx, by, b.w, b.h, LightenRgb(fill, 22), fill);
+            FramebufferFillRectGradient(bx, by, b.w, b.h, fill_top, fill);
         }
         FramebufferDrawRect(bx, by, b.w, b.h, b.colour_border, 2);
         // 1-px ridge highlight along the inside of the top edge —
@@ -244,14 +247,10 @@ void PaintButton(const ButtonWidget& b)
         // from the chrome-text dispatcher so the centring math is
         // correct under both TTF and bitmap themes; the per-role
         // height keeps the vertical anchor stable across themes.
-        u32 ink = b.colour_label;
-        const u32 luma_fill = ChromeRgbLuma(fill);
-        const u32 luma_ink = ChromeRgbLuma(ink);
-        const u32 diff = (luma_fill >= luma_ink) ? (luma_fill - luma_ink) : (luma_ink - luma_fill);
-        if (diff < 64U)
-        {
-            ink = (luma_fill > 128U) ? 0x000F172AU : 0x00FFFFFFU;
-        }
+        // The theme's label colour stays when it reads at 4.5:1 on both
+        // ends of the face as painted. A luma difference let white on
+        // light grey through (85 luma apart, 2.3:1).
+        const u32 ink = PickReadableInk(b.colour_label, fill_top, fill);
         const u32 text_w = ChromeTextMeasure(ChromeTextRole::Body, b.label);
         const u32 text_h = ChromeTextRoleHeight(ChromeTextRole::Body);
         const u32 cx = (text_w < b.w) ? bx + (b.w - text_w) / 2 : bx + 4;

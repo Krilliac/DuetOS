@@ -290,8 +290,7 @@ struct FbGdiSink
     u32 oy;
 };
 
-template <typename Sink, typename Prim>
-void ReplayGdiPrim(Sink&, const RegisteredWindow&, const Prim&, u32, u32, u64*)
+template <typename Sink, typename Prim> void ReplayGdiPrim(Sink&, const RegisteredWindow&, const Prim&, u32, u32, u64*)
 {
 }
 
