@@ -1059,8 +1059,14 @@ u64 OpClearFramebufferRgba(arch::TrapFrame* frame)
     if (!di.available || di.width == 0 || di.height == 0)
         return 0;
     // Straight to the live surface: under the compositor's lock, and the next
-    // desktop frame has to repaint every pixel.
+    // desktop frame has to repaint every pixel. Not over the login gate, a
+    // security prompt, the secure screen or the text console.
     ::duetos::drivers::video::CompositorLock();
+    if (!::duetos::drivers::video::DesktopOwnsScreen())
+    {
+        ::duetos::drivers::video::CompositorUnlock();
+        return 0;
+    }
     ::duetos::drivers::video::FramebufferFillRect(0, 0, di.width, di.height, argb);
     ::duetos::drivers::video::FramebufferAddDamage(0, 0, di.width, di.height);
     ::duetos::drivers::video::FramebufferDropSnapshot();

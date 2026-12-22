@@ -4,6 +4,7 @@
 
 #include "core/ctrl_c.h"
 
+#include "apps/browser.h"
 #include "apps/files.h"
 #include "apps/notes.h"
 #include "apps/terminal.h"
@@ -27,6 +28,8 @@ CtrlCTarget CtrlCTargetNow()
         return CtrlCTarget::Notes;
     if (active == apps::files::FilesWindow())
         return CtrlCTarget::Files;
+    if (active == apps::browser::BrowserWindow())
+        return CtrlCTarget::Browser;
     return drivers::video::WindowOwnerPid(active) > 0 ? CtrlCTarget::Process : CtrlCTarget::Shell;
 }
 

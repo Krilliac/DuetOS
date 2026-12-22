@@ -332,10 +332,10 @@ Ctrl+Alt+Del (see *Secure Attention Key* below).
 The GUI elevation modal is drawn by the broker under the compositor
 lock, same discipline as the boot login screen, and the keyboard reader
 task reads its keys straight from `Ps2KeyboardReadEvent`, so no window
-receives them. The modal is a panel painted once per keypress over the
-desktop. There is no overlay z-layer: a later compose can paint over it,
-and a full-screen surface can cover or imitate it. Its last line says
-`CTRL+ALT+DEL: VERIFY THIS PROMPT`.
+receives them. The modal is a panel over the desktop. While it is up
+`DesktopCompose` paints it again instead of the desktop, so no window or
+full-screen surface covers it, but a window can imitate it. Its last line
+says `CTRL+ALT+DEL: VERIFY THIS PROMPT`.
 
 ## Secure Attention Key (Ctrl+Alt+Del)
 
@@ -417,7 +417,11 @@ the live framebuffer is invisible to it and would stay on screen wherever
 the desktop did not change. When the owner hands the framebuffer back (to
 the desktop, the login gate or the menu) it calls
 `SecureScreenForceFullRepaint` first, so the next compose repaints every
-pixel it draws. After the user leaves the secure screen none of it,
+pixel it draws. An image guard prompt that closed while another task had the
+compositor still holds the framebuffer, and every write would be dropped while
+the screen reads keys: `SecureScreenPaintComposed` takes that hold off first
+(`GuardPromptComposeGate`), and the elevation prompt has the desktop composed
+over the old panel before it draws its own. After the user leaves the secure screen none of it,
 including the `DUETOS SECURE SCREEN` title bar, is on the display.
 
 Serial markers: `[sak] secure screen up pending=0|1`,

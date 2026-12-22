@@ -17,6 +17,11 @@
 
 #include <chrono>
 
+namespace duetos::security
+{
+#include "dcf_secure_paint.inc"
+} // namespace duetos::security
+
 using namespace fbtest;
 using namespace duetos::drivers::video;
 using duetos::security::GuardPromptActive;
@@ -963,6 +968,36 @@ void LoginGateRemovesALeftoverPrompt()
     EXPECT_FALSE(FramebufferScreenHeld());
     ResetInput();
 }
+
+// The same for the secure screen and the elevation prompt's panel, which are
+// painted through SecureScreenPaintComposed: neither may take keys unseen.
+void SecureScreenRemovesALeftoverPrompt()
+{
+    ResetInput();
+    Surface s(1024, 768, 0, kNative);
+    Composes(2);
+    const auto paint = [](void*) { FramebufferFillRect(0, 0, 1024, 768, 0x00101820); };
+    CompositorLock();
+    duetos::security::GuardPromptScreenOpen(duetos::security::GuardPromptView{});
+    EXPECT_TRUE(duetos::security::GuardPromptComposeGate());
+    // While the guard's prompt is open it stays on top.
+    const Picture prompt = Shot(s);
+    duetos::security::SecureScreenPaintComposed(paint, nullptr);
+    EXPECT_EQ(Differ(prompt, Shot(s)), 0u);
+    std::thread close([] { duetos::security::GuardPromptScreenClose(); });
+    close.join(); // it gave up waiting for the lock
+    EXPECT_TRUE(FramebufferScreenHeld());
+    duetos::security::SecureScreenPaintComposed(paint, nullptr);
+    CompositorUnlock();
+    u32 other = 0;
+    for (const u32 p : Shot(s).px)
+        other += p != 0x00101820;
+    std::printf("secure screen after a busy compositor: %u px are not its own\n", other);
+    EXPECT_EQ(other, 0u);
+    EXPECT_FALSE(FramebufferScreenHeld());
+    Composes(1); // leaves no hold behind for the next case
+    ResetInput();
+}
 } // namespace
 
 int main()
@@ -1008,5 +1043,6 @@ int main()
     AnswerCountsOnlyWhenShown();
     LoginGateEndsThePrompt();
     LoginGateRemovesALeftoverPrompt();
+    SecureScreenRemovesALeftoverPrompt();
     return ::duetos_host_test::finish_main("desktop_compose_screen");
 }

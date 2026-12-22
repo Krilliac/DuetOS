@@ -107,8 +107,6 @@ char g_test_upper[kKeymapSize] = {};
 Keymap g_test_keymap{KeyboardLayout::US, g_test_lower, g_test_upper, nullptr};
 const Keymap* g_keymap = &g_test_keymap;
 
-bool g_extended_pending = false;
-Ps2ModifierState g_mods{};
 HeldKeys g_held_keys{};
 u64 g_reset_done = 0;
 u8 g_scan_again = 0;
@@ -121,7 +119,7 @@ void ResetAll()
     g_ring_head = g_ring_tail = 0;
     g_inject_head = g_inject_tail = 0;
     CapsLockSet(false);
-    g_extended_pending = false;
+    g_popped_prefix = false;
     g_mods = Ps2ModifierState{};
     g_held_keys = HeldKeys{};
     g_sak = SakFilter{};

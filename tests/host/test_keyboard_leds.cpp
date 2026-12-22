@@ -120,10 +120,8 @@ u64 g_bytes_buffered = 0;
 u64 g_bytes_dropped = 0;
 int g_readers = 0;
 const Keymap* g_keymap = &kKeymapDefault;
-bool g_extended_pending = false;
 bool s_kbd_initialised = true;
 sched::Mutex g_controller_mutex{};
-Ps2ModifierState g_mods{};
 HeldKeys g_held_keys{};
 u64 g_reset_done = 0;
 u8 g_scan_again = 0;
@@ -164,8 +162,7 @@ namespace
 
 u8 Ps2KeyboardRead()
 {
-    u8 byte = 0;
-    return RingPop(&byte, true) ? byte : u8(0); // the kernel blocks here
+    return RingPop(&g_read, true) ? g_read.byte : u8(0); // the kernel blocks here
 }
 const Keymap& Ps2KeyboardActiveKeymap()
 {

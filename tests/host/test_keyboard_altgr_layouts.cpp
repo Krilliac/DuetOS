@@ -16,7 +16,6 @@
 #include "drivers/input/secure_attention_key.h"
 #include "sync/spinlock.h"
 
-#include <deque>
 #include <initializer_list>
 #include <set>
 #include <string>
@@ -54,10 +53,7 @@ namespace
 #include "altgr_scan_consts_a.inc"
 #include "altgr_scan_consts_b.inc"
 
-std::deque<u8> g_script;
 const Keymap* g_keymap = &kKeymapDefault;
-bool g_extended_pending = false;
-Ps2ModifierState g_mods{};
 HeldKeys g_held_keys{};
 u64 g_reset_done = 0;
 u8 g_scan_again = 0;
@@ -78,14 +74,12 @@ bool InjectRingPop(KeyEvent*)
 
 u8 Ps2KeyboardRead()
 {
-    if (g_script.empty())
+    if (!RingPop(&g_read, true))
     {
         std::fprintf(stderr, "FAIL: scan-code script ran dry\n");
         std::exit(1);
     }
-    const u8 b = g_script.front();
-    g_script.pop_front();
-    return b;
+    return g_read.byte;
 }
 
 const Keymap& Ps2KeyboardActiveKeymap()
@@ -132,11 +126,11 @@ void Use(KeyboardLayout layout)
         EXPECT_TRUE(g_keymap != nullptr);
         g_keymap = &kKeymapDefault;
     }
-    g_script.clear();
+    g_ring_tail = g_ring_head;
     g_mods = Ps2ModifierState{};
     g_held_keys = HeldKeys{};
     CapsLockSet(false);
-    g_extended_pending = false;
+    g_popped_prefix = false;
     g_sak = SakFilter{};
 }
 
@@ -242,10 +236,15 @@ void TestEveryLayoutTypesAllOfAscii()
     EXPECT_TRUE(KeymapForLayout(static_cast<KeyboardLayout>(6)) != nullptr); // Spanish
 }
 
-KeyEvent Ps2(std::initializer_list<u8> bytes, int events)
+void Script(std::initializer_list<u8> bytes)
 {
     for (u8 b : bytes)
-        g_script.push_back(b);
+        g_ring[g_ring_head++ & kRingMask] = b;
+}
+
+KeyEvent Ps2(std::initializer_list<u8> bytes, int events)
+{
+    Script(bytes);
     KeyEvent ev{};
     for (int i = 0; i < events; ++i)
         ev = Ps2KeyboardReadEvent();
@@ -339,9 +338,8 @@ void TestUsUnchanged()
 std::multiset<u16> StillDown(KeyboardLayout layout, std::initializer_list<u8> bytes, int* presses = nullptr)
 {
     Use(layout);
-    g_script.assign(bytes);
-    g_script.push_back(0x01);
-    g_script.push_back(0x81);
+    Script(bytes);
+    Script({0x01, 0x81});
     std::multiset<u16> down;
     for (;;)
     {

@@ -106,8 +106,6 @@ char g_test_upper[kKeymapSize] = {};
 Keymap g_test_keymap{KeyboardLayout::US, g_test_lower, g_test_upper, nullptr};
 const Keymap* g_keymap = &g_test_keymap;
 
-bool g_extended_pending = false;
-Ps2ModifierState g_mods{};
 HeldKeys g_held_keys{};
 u64 g_reset_done = 0;
 u8 g_scan_again = 0;
@@ -147,7 +145,7 @@ namespace
 namespace duetos::drivers::video
 {
 using WindowHandle = u32;
-constexpr WindowHandle kTerminal = 1, kNotes = 2, kFiles = 3, kProgram = 4, kNone = 0xFFFFFFFFu;
+constexpr WindowHandle kTerminal = 1, kNotes = 2, kFiles = 3, kProgram = 4, kBrowser = 5, kNone = 0xFFFFFFFFu;
 WindowHandle g_active = kTerminal;
 WindowHandle WindowActive()
 {
@@ -186,6 +184,13 @@ drivers::video::WindowHandle FilesWindow()
     return drivers::video::kFiles;
 }
 } // namespace files
+namespace browser
+{
+drivers::video::WindowHandle BrowserWindow()
+{
+    return drivers::video::kBrowser;
+}
+} // namespace browser
 namespace terminal
 {
 drivers::video::WindowHandle TerminalWindow()
@@ -271,7 +276,7 @@ void Reset()
     g_mods = Ps2ModifierState{};
     g_held_keys = HeldKeys{};
     g_sak = SakFilter{};
-    g_extended_pending = false;
+    g_popped_prefix = false;
     CapsLockSet(false);
     sched::g_task = sched::kReader;
     drivers::video::g_active = drivers::video::kTerminal;
@@ -477,7 +482,7 @@ void TestOtherKeysReachTheReaderInOrder()
 void TestCtrlCOfSomeoneElseIsLeftAlone()
 {
     namespace video = drivers::video;
-    for (const u32 window : {video::kNotes, video::kFiles, video::kProgram})
+    for (const u32 window : {video::kNotes, video::kFiles, video::kBrowser, video::kProgram})
     {
         Reset();
         video::g_active = window;

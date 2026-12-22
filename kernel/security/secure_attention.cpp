@@ -20,6 +20,7 @@
 #include "security/auth.h"
 #include "security/broker.h"
 #include "security/guard.h"
+#include "security/guard_prompt_screen.h"
 #include "security/login.h"
 #include "security/secure_attention_policy.h"
 
@@ -176,6 +177,12 @@ bool SecureAttentionScreenActive()
 void SecureScreenPaintComposed(void (*paint)(void* ctx), void* ctx)
 {
     using namespace duetos::drivers::video;
+    // An image guard prompt that ended while another task had the compositor
+    // may still hold the screen, and every write below would be dropped while
+    // the caller reads keys. The gate takes the hold off, and the whole frame
+    // is then new.
+    if (GuardPromptComposeGate())
+        return; // one is open: it is on the screen instead
     // Into the shadow surface, not the live framebuffer: EndCompose then
     // blits what changed and keeps the presented snapshot equal to the
     // screen, which is what lets the next DesktopCompose take these pixels

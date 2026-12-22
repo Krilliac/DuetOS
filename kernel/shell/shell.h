@@ -148,8 +148,8 @@ void ShellTabComplete();
 /// ShellInterruptRequested. ShellSubmit drops one that is still
 /// latched, so it never stops a command started after it.
 /// GAP: one flag for all consoles, so an Enter on another console also drops
-/// a Ctrl+C that the running command has not polled yet; it then has to be pressed again -- needs a flag per
-/// running command.
+/// a Ctrl+C that the running command has not polled yet; it then has to be
+/// pressed again -- needs a flag per running command.
 void ShellInterrupt();
 
 /// Cancel the current input line (readline-style Ctrl+C): prints

@@ -257,6 +257,10 @@ void CompositorUnlock()
 }
 void CursorHide() {}
 void CursorShow() {}
+bool FramebufferScreenHeld()
+{
+    return false; // test_broker_prompt_gate.cpp
+}
 // As the kernel's: the secure screen's owner, if there is one, repaints.
 void DesktopCompose(u32, const char*)
 {
@@ -365,7 +369,6 @@ constinit GuiPromptView* g_gui_prompt_view = nullptr;
 #include "lg_bsp_default_prompt_gui.inc"
 #include "lg_bsp_default_prompt_cli.inc"
 #include "lg_bsp_deferred.inc"
-#include "lg_bsp_zero_buf.inc"
 #include "lg_bsp_str_copy.inc"
 duetos::sched::PromptWaiters g_deferred_waiters{};
 PromptResult RunPromptDeferred(const char*, const char*, char*, u32)

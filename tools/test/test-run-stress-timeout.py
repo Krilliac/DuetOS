@@ -46,13 +46,17 @@ def bench_secs(secs: int) -> int:
 
 
 class RunStressTimeout(unittest.TestCase):
-    def run_script(self, *args: str, limit: str | None = None) -> int:
+    def run_raw(
+        self, *args: str, limit: str | None = None, sched_line: str = "[sched-bench] done"
+    ) -> subprocess.CompletedProcess[str]:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "tools/qemu").mkdir(parents=True)
             shutil.copy(SCRIPT, root / "tools/qemu/run-stress.sh")
             fake_run = root / "tools/qemu/run.sh"
-            fake_run.write_text('#!/bin/sh\necho "limit=${DUETOS_TIMEOUT}"\necho "[sched-bench] done"\necho "[stress] done"\n', newline="\n")
+            fake_run.write_text(
+                f'#!/bin/sh\necho "limit=${{DUETOS_TIMEOUT}}"\necho "{sched_line}"\necho "[stress] done"\n', newline="\n"
+            )
             fake_run.chmod(0o755)
             fake_bin = root / "bin"
             fake_bin.mkdir()
@@ -68,14 +72,23 @@ class RunStressTimeout(unittest.TestCase):
             env["PATH"] = f"{fake_bin}{os.pathsep}{env['PATH']}"
             if limit is not None:
                 env["DUETOS_TIMEOUT"] = limit
-            r = subprocess.run(
+            return subprocess.run(
                 ["bash", str(root / "tools/qemu/run-stress.sh"), *args],
                 env=env, capture_output=True, text=True, check=False,
             )
-            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-            m = re.search(r"^limit=(\d+)$", r.stdout, re.M)
-            self.assertIsNotNone(m, r.stdout + r.stderr)
-            return int(m.group(1))
+
+    def run_script(self, *args: str, limit: str | None = None) -> int:
+        r = self.run_raw(*args, limit=limit)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        m = re.search(r"^limit=(\d+)$", r.stdout, re.M)
+        self.assertIsNotNone(m, r.stdout + r.stderr)
+        return int(m.group(1))
+
+    def test_an_unfinished_sched_benchmark_fails_the_run(self) -> None:
+        r = self.run_raw("sched", "10", sched_line="[sched-bench] INCOMPLETE")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("did not finish", r.stderr)
+        self.assertEqual(self.run_raw("cpu", "10", sched_line="").returncode, 0)
 
     def test_sched_limit_covers_the_longest_healthy_run(self) -> None:
         for secs in (1, 10, 13, 60):

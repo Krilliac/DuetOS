@@ -19,6 +19,7 @@ enum class CtrlCTarget : u8
     Terminal, // the Terminal window: the kernel shell too
     Notes,    // copy
     Files,    // copy the selected file, when the disk view is up
+    Browser,  // copy the address, or what is selected of it
     Process,  // a window of a ring-3 program
 };
 
