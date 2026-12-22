@@ -92,8 +92,17 @@ void TlsSocketSetVerifier(CertVerifyFn fn, void* ctx);
 using TlsInterruptFn = bool (*)();
 void TlsSocketSetInterruptCheck(TlsInterruptFn fn);
 
+/// Install the process-wide "how long may the peer stay silent?" hook (nullptr
+/// removes it), asked once per read on the reading task under the same rules.
+/// It answers in ticks; 0 keeps the default, kStreamRecvIdleTicks.
+using TlsIdleLimitFn = u64 (*)();
+void TlsSocketSetIdleLimit(TlsIdleLimitFn fn);
+
 /// Ask the hook for the calling task. False with no hook installed.
 bool TlsSocketInterrupted();
+
+/// The silence limit for the calling task's next read, never 0.
+u64 TlsSocketIdleTicks();
 
 // ---------------------------------------------------------------------------
 // Certificate revocation (RFC 6960 OCSP stapling + online fallback, RFC 5280

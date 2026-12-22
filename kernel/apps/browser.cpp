@@ -356,6 +356,14 @@ bool BrowserFetchInterrupted()
     return FetchStopReason() != FetchStop::None;
 }
 
+// The TLS layer's silence-limit hook: 0 unless the task's fetch set its own.
+u64 BrowserFetchIdleTicks()
+{
+    const u64 task = sched::CurrentTaskId();
+    duetos::sync::SpinLockGuard guard(g_fetch_guard_lock);
+    return g_fetch_guards.IdleTicks(task);
+}
+
 // Arms the calling task's guard for its lifetime. Stack-only, single task.
 class FetchGuardScope
 {
@@ -375,6 +383,13 @@ class FetchGuardScope
     FetchGuardScope(const FetchGuardScope&) = delete;
     FetchGuardScope& operator=(const FetchGuardScope&) = delete;
     bool Armed() const { return m_armed.slot != FetchGuardTable::kNoSlot; }
+    // The server may be silent this long from now on (TLS reads only).
+    void AllowSilence(u64 idle_ticks)
+    {
+        const u64 task = sched::CurrentTaskId();
+        duetos::sync::SpinLockGuard guard(g_fetch_guard_lock);
+        g_fetch_guards.AllowSilence(task, idle_ticks);
+    }
 
   private:
     FetchGuardTable::Armed m_armed{};
@@ -2437,6 +2452,7 @@ void InstallTlsVerifierOnce()
     installed = true;
     net::tls::TlsSocketSetVerifier(BrowserCertVerify, nullptr);
     net::tls::TlsSocketSetInterruptCheck(BrowserFetchInterrupted);
+    net::tls::TlsSocketSetIdleLimit(BrowserFetchIdleTicks);
     // Stapled + online OCSP / CRL revocation checks on every full handshake
     // whose chain BrowserCertVerify accepted (net/tls_revocation.h).
     net::tls::TlsRevocationInstallDefault();
@@ -2970,6 +2986,13 @@ bool FetchIsSameSite(const FetchSite& site, const ParsedUrl& target)
     return init.ok && net::CookieIsSameSite(init.scheme_https, init.host, target.scheme_https, target.host);
 }
 
+// May the page take its address from the landed URL? One that does not fit is
+// refused, never cut.
+bool LandedUrlUsable(const char* landed, u32 cap)
+{
+    return StrLen(landed) < cap;
+}
+
 // ---------------------------------------------------------------
 // FetchUrl — UI-decoupled fetch over an HttpTransport.
 //
@@ -3170,9 +3193,8 @@ FetchStatus FetchUrl(const char* url, const FetchSite& site, u8* raw_buf, u32 ra
         return FetchStatus::HttpError;
     }
 
-    // The page takes its origin and SameSite identity from the landed URL, so
-    // one that does not fit is refused, never cut.
-    if (final_url_out != nullptr && StrLen(result->final_url) >= final_url_cap)
+    // The page takes its origin and SameSite identity from the landed URL.
+    if (final_url_out != nullptr && !LandedUrlUsable(result->final_url, final_url_cap))
     {
         if (err_out != nullptr)
         {

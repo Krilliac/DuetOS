@@ -50,6 +50,7 @@ void* g_cert_verify_ctx = nullptr;
 const TlsRevocationChecker* g_revocation_checker = nullptr;
 // Read-interrupt hook; atomic because every poll of every TLS read loads it.
 TlsInterruptFn g_interrupt_fn = nullptr;
+TlsIdleLimitFn g_idle_limit_fn = nullptr; // likewise atomic
 
 // Hosts already reported at WARN for a revocation soft-fail.
 constinit sync::SpinLock g_soft_fail_lock = {
@@ -580,6 +581,18 @@ bool TlsSocketInterrupted()
 {
     const TlsInterruptFn fn = __atomic_load_n(&g_interrupt_fn, __ATOMIC_ACQUIRE);
     return fn != nullptr && fn();
+}
+
+void TlsSocketSetIdleLimit(TlsIdleLimitFn fn)
+{
+    __atomic_store_n(&g_idle_limit_fn, fn, __ATOMIC_RELEASE);
+}
+
+u64 TlsSocketIdleTicks()
+{
+    const TlsIdleLimitFn fn = __atomic_load_n(&g_idle_limit_fn, __ATOMIC_ACQUIRE);
+    const u64 ticks = (fn != nullptr) ? fn() : 0;
+    return (ticks != 0) ? ticks : kStreamRecvIdleTicks;
 }
 
 bool TlsSocketSetRevocationChecker(const TlsRevocationChecker* checker)
@@ -1519,7 +1532,8 @@ namespace
 i64 SocketTransportRead(void* ctx, u8* buf, u32 len)
 {
     const u32 idx = static_cast<u32>(reinterpret_cast<u64>(ctx));
-    return StreamRecvPolled([&] { return SocketRecvStream(idx, buf, len); }, TlsSocketInterrupted);
+    return StreamRecvPolled([&] { return SocketRecvStream(idx, buf, len); }, TlsSocketInterrupted,
+                            TlsSocketIdleTicks());
 }
 
 i64 SocketTransportWrite(void* ctx, const u8* buf, u32 len)
@@ -1581,8 +1595,9 @@ i32 TlsSocketConnect(TlsSocketState* s, const char* host, u32 ip_be, u16 port)
     // Bound every blocking recv on this socket — the handshake below AND
     // later record reads — so an established-but-silent peer (common when
     // reaching a real host through a VM's NAT) can't hang the caller
-    // forever: SocketTransportRead gives up after kStreamRecvIdleTicks
-    // (30 s) of silence and asks the interrupt hook at every short wake-up.
+    // forever: SocketTransportRead gives up after TlsSocketIdleTicks()
+    // (30 s by default) of silence and asks the interrupt hook at every short
+    // wake-up.
     SocketSetRecvTimeout(static_cast<u32>(idx), kStreamRecvPollTicks);
 
     TlsTransport t{};

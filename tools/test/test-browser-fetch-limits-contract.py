@@ -74,6 +74,7 @@ class BrowserFetchLimits(unittest.TestCase):
         self.assertIn("BrowserFetchInterrupted()", body(BROWSER, "bool ResolveHost("))
         self.assertIn("BrowserFetchInterrupted()", body(BROWSER, "FetchStatus OpenTransport("))
         self.assertIn("TlsSocketSetInterruptCheck(BrowserFetchInterrupted)", body(BROWSER, "void InstallTlsVerifierOnce("))
+        self.assertIn("TlsSocketSetIdleLimit(BrowserFetchIdleTicks)", body(BROWSER, "void InstallTlsVerifierOnce("))
         self.assertIn("TlsSocketInterrupted", body(TLS, "i64 SocketTransportRead("))
         self.assertIn("TlsSocketInterrupted()", body(REVOCATION, "bool ResolveIpv4("))
         self.assertIn("TlsSocketInterrupted()", body(REVOCATION, "i64 SockRead("))
@@ -107,7 +108,7 @@ class BrowserFetchLimits(unittest.TestCase):
         self.assertLess(start.index("StrLen(url) >= kUrlCap"), start.index("StrCopyCap(g_state.url, kUrlCap, url)"))
 
     def test_landed_url_is_refused_or_hidden(self) -> None:
-        self.assertIn("StrLen(result->final_url) >= final_url_cap", body(BROWSER, "FetchStatus FetchUrl("))
+        self.assertIn("!LandedUrlUsable(result->final_url, final_url_cap)", body(BROWSER, "FetchStatus FetchUrl("))
         for m in re.finditer(r"KLOG_\w+\([^;]*;", BROWSER):
             self.assertNotRegex(m.group(0), r"effective_url|final_url|[^_]url\)", m.group(0))
 

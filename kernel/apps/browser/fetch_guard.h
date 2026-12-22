@@ -36,6 +36,7 @@ class FetchGuardTable
         u64 task;
         u64 deadline;
         u32 cancel_seq; // cancel counter when the fetch began
+        u64 idle_ticks; // longest silence of the peer; 0 = the transport's own limit
     };
 
     /// What Leave needs to restore. slot == kNoSlot: table full, not armed.
@@ -61,7 +62,7 @@ class FetchGuardTable
         {
             if (m_entries[i].used)
                 continue;
-            m_entries[i] = Entry{true, task, now + budget_ticks, cancel_seq};
+            m_entries[i] = Entry{true, task, now + budget_ticks, cancel_seq, 0};
             return Armed{i, Entry{}};
         }
         return Armed{kNoSlot, Entry{}};
@@ -81,6 +82,22 @@ class FetchGuardTable
         if (m_entries[slot].cancel_seq != cancel_seq)
             return FetchStop::Cancelled;
         return (now >= m_entries[slot].deadline) ? FetchStop::TimedOut : FetchStop::None;
+    }
+
+    /// Let the peer of the task's running fetch stay silent for `idle_ticks`.
+    /// The deadline still holds. Ends with the scope that armed the entry.
+    constexpr void AllowSilence(u64 task, u64 idle_ticks)
+    {
+        const u32 slot = Find(task);
+        if (slot != kNoSlot)
+            m_entries[slot].idle_ticks = idle_ticks;
+    }
+
+    /// 0: the task has no limit of its own.
+    constexpr u64 IdleTicks(u64 task) const
+    {
+        const u32 slot = Find(task);
+        return (slot != kNoSlot) ? m_entries[slot].idle_ticks : 0;
     }
 
   private:
