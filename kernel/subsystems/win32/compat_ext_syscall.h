@@ -99,6 +99,19 @@ inline constexpr u64 kWin32ExtFileIocpAssociate = 13;
 /// rax = 0 posted, 1 handle not associated (or its port closed),
 /// 0xC000009A ring full, u64(-1) dead / foreign file handle.
 inline constexpr u64 kWin32ExtFileIocpComplete = 14;
+/// rsi = file handle, rdx = u32[4] out {FILE_TYPE_* (1 disk, 2 terminal, 3
+/// pipe), kWin32ExtPipe* flags, bytes in the pipe, bytes copied}, r10 = buffer
+/// or 0, r8 = its size. Copies the front of a pipe's data to a read end and
+/// leaves it in the pipe. Never waits for data. rax = 0 or u64(-1).
+inline constexpr u64 kWin32ExtPipeState = 15;
+inline constexpr u32 kWin32ExtPipeWriteEnd = 1;  // the handle is the write end
+inline constexpr u32 kWin32ExtPipeOtherGone = 2; // nobody is on the other side
+/// rsi = server handle of a named pipe. Drops unread data and waits for a new
+/// client again. rax = 0 or u64(-1).
+inline constexpr u64 kWin32ExtNamedPipeDisconnect = 16;
+/// rsi = pipe name without the "\\.\pipe\" part, rdx = its length. rax = 0 when a
+/// server has the name open, else u64(-1). This does not count as a client.
+inline constexpr u64 kWin32ExtNamedPipeListed = 17;
 
 inline constexpr u64 kWin32ExtKbdLayoutActive = 0xFFFFFFFFu;
 

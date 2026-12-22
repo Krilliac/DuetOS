@@ -264,13 +264,22 @@ same kernel object.
   syscall boundary (would need two pool slots).
 - Server-side close clears the registry entry so future
   `CreateFile` opens on the same name miss cleanly.
+- **The registry's hold on the slot is no end of the pipe.** It keeps the slot
+  for the next client, but it is neither reader nor writer: until the first
+  client connects a server's read or write waits, and once the last client has
+  gone the server gets end of file or a broken pipe (`WritersGone` /
+  `ReadersGone` in `pipe_pool.cpp`). `DisconnectNamedPipe` drops unread data and
+  makes the server wait for a client again. GAP: a client that keeps its handle
+  over a disconnect still reaches the pipe; that needs pipe instances.
+- `WaitNamedPipe` asks whether the name is listed and does not connect, so it
+  cannot look like a client that came and went.
 - **Registry ownership is per-handle and non-transferable.** Only
   the `Win32FileHandle` that `CreateNamedPipe` stamped carries a
   `named_pipe_registry_slot`; every other reference to the same
   pipe (a client open, a handle inherited across `CreateProcess`)
   is an ordinary pipe-pool end. A second owner would run the whole
   teardown — unregistering a name whose server is still serving,
-  and dropping the opposite-end reservation the server still needs.
+  and giving back the listener hold that the server still needs.
 - **Closes are identity-checked, not index-checked.** The registry
   hands back a `(slot, generation)` pair; `FindFreeSlot` returns
   the lowest free index, so a torn-down slot is recycled by the

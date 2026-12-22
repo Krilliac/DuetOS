@@ -37,6 +37,11 @@
  *     blocked readers (EOF -> 0).
  *   - When `read_refs == 0 && write_refs == 0 && pins == 0`, the ring buffer
  *     is freed outside the lock and the slot returns to the pool.
+ *   - A named pipe also has a listener hold (`PipeListen`), owned by the name
+ *     registry. It keeps the slot but is no reader and no writer. Until the
+ *     first client connects, the server's end behaves as if the other side
+ *     were there; after the last client has gone it sees end of file or a
+ *     broken pipe, until `PipeDisconnect` or the next client.
  *
  * Wakeups:
  *   Every transfer wakes one waiter per direction whose predicate the ring now
@@ -132,6 +137,27 @@ void PipeReleaseWrite(u32 idx);
 /// closing, or refcount-saturated.
 [[nodiscard]] bool PipeRetainRead(u32 idx);
 [[nodiscard]] bool PipeRetainWrite(u32 idx);
+
+/// Named pipes. `PipeListen` turns the client-side reference that PipeAlloc made
+/// into the listener hold; `PipeUnlisten` gives the hold back. `PipeConnect`
+/// takes a client reference (false when the server has gone). `PipeDisconnect`
+/// throws away what is in the ring and waits for a new client again.
+void PipeListen(u32 idx, bool server_is_writer);
+void PipeUnlisten(u32 idx);
+[[nodiscard]] bool PipeConnect(u32 idx, bool client_is_writer);
+void PipeDisconnect(u32 idx);
+
+/// What one end of a pipe sees at this moment.
+struct PipeEndState
+{
+    u32 available;   // bytes in the ring
+    u32 copied;      // bytes put into the caller's buffer
+    bool other_gone; // no writer (seen from the read end) or no reader is left
+};
+
+/// Look at a pipe without taking anything out: up to `cap` bytes from the front
+/// of the ring go to the kernel buffer `dst` (null with cap 0). Never waits.
+[[nodiscard]] bool PipePeek(u32 idx, bool write_end, u8* dst, u32 cap, PipeEndState* out);
 
 /// Non-blocking readiness probes: an advisory snapshot for poll/select/epoll.
 /// Never gate a blocking transfer on them; use the `PipeTry*` calls instead.

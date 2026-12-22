@@ -153,11 +153,10 @@ void DoNamedPipeCreate(arch::TrapFrame* frame)
         return;
     }
 
-    // Plant the server-end handle. The server keeps ONE end's ref
-    // (the matching one from PipeAlloc). The opposite end's ref
-    // stays at 1 as the "registry reservation." Every client acquires
-    // a fresh ref on top; NamedPipeOnServerClose always drops the
-    // registry-owned ref after removing this exact registration.
+    // Plant the server-end handle. The server keeps ONE end's ref (the
+    // matching one from PipeAlloc); the registration turned the other one
+    // into the listener hold, which NamedPipeOnServerClose gives back. Every
+    // client acquires its own ref.
     Process::Win32FileHandle candidate{};
     StampPipeHandle(candidate, static_cast<u32>(pool_idx), /*is_write_end=*/server_is_writer,
                     static_cast<i8>(registry_slot), registry_gen);
@@ -242,6 +241,17 @@ void DoNamedPipeOpen(arch::TrapFrame* frame)
     }
 
     frame->rax = handle;
+}
+
+bool NamedPipeIsListedForProcess(::duetos::core::Process* proc, u64 user_name, u64 name_len)
+{
+    using namespace ::duetos::ipc;
+    char name[kNamedPipeMaxNameLen] = {};
+    NamedKObjectAuthDecision auth{};
+    return proc != nullptr &&
+           CopyUserName(proc, reinterpret_cast<const void*>(user_name), name_len, name, sizeof(name)) &&
+           AuthorizeNamedPipeName(proc, name, /*open_only=*/true, &auth) &&
+           NamedPipeIsListedScoped(auth.effective_scope, auth.canonical_name);
 }
 
 } // namespace duetos::subsystems::win32

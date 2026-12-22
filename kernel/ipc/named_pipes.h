@@ -31,7 +31,8 @@
  *     PIPE_TYPE_BYTE (no message framing — sub-GAP).
  *   - ConnectNamedPipe is a synchronous no-op that succeeds; the
  *     client can connect at any time after CreateNamedPipe
- *     returns (no overlapped wait — sub-GAP).
+ *     returns (no overlapped wait — sub-GAP). Reads and writes of the
+ *     server wait for the first client.
  *   - No security descriptor / ACL enforcement; any process can
  *     open any registered name.
  *
@@ -39,11 +40,12 @@
  * pool's read_refs / write_refs track end lifetime. When the
  * server-side handle closes, the kernel calls
  * NamedPipeOnServerClose(slot, generation) which:
- *   - releases the registry-owned opposite-end reservation exactly once
+ *   - gives the registry's listener hold on the pool slot back exactly once
  *   - clears the registry entry so future clients can't find it
- * Every client takes a fresh opposite-end retain. Client handles do not own
- * the registry reservation; they are ordinary pipe-pool ends managed by
- * CloseForProcess.
+ * Every client takes a fresh opposite-end reference; client handles are
+ * ordinary pipe-pool ends managed by CloseForProcess. The listener hold is no
+ * reader and no writer, so the server sees end of file (or a broken pipe)
+ * once its last client has gone, and waits again after NamedPipeDisconnect.
  */
 
 namespace duetos::ipc
@@ -71,9 +73,9 @@ bool NamedPipeConnectClient(const char* name, u32* out_pool_idx, bool* out_serve
 
 /// Server-side close hook. Called from the file-close path when a
 /// Win32FileHandle with `named_pipe_registry_slot >= 0` is closed.
-/// Clears the registry entry so future clients cannot find it, then drops the
-/// registry-owned opposite-end reservation exactly once. A connected client's
-/// independently retained reference remains live.
+/// Clears the registry entry so future clients cannot find it, then gives the
+/// listener hold back exactly once. A connected client's own reference remains
+/// live.
 ///
 /// `generation` is the value NamedPipeRegisterServer handed back for
 /// THIS registration; the call is a no-op unless the slot still
@@ -85,6 +87,14 @@ bool NamedPipeConnectClient(const char* name, u32* out_pool_idx, bool* out_serve
 /// No-op when `slot >= kNamedPipeSlots`, when the slot is free, or
 /// when the slot's generation has moved on.
 void NamedPipeOnServerClose(i32 slot, u32 generation);
+
+/// True when a server has `name` open. Unlike a connect, this is no client: the
+/// server's end does not notice it.
+bool NamedPipeIsListedScoped(const NamedKObjectScope& scope, const char* name);
+
+/// Server-side disconnect: drops unread data and waits for a new client again.
+/// False when (slot, generation) is not a live registration.
+bool NamedPipeDisconnect(i32 slot, u32 generation);
 
 /// Boot-time self-test — register / lookup / lifecycle drift checks.
 void NamedPipeSelfTest();

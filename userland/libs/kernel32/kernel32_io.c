@@ -2684,8 +2684,19 @@ __declspec(dllexport) BOOL CreatePipe(HANDLE* rd, HANDLE* wr, void* sa, DWORD sz
  * rejected at the syscall layer; callers see INVALID_HANDLE_VALUE.
  * ConnectNamedPipe is a no-op that returns TRUE (clients may
  * already have connected by the time the server calls it; v0 has
- * no overlapped-wait surface). WaitNamedPipe is a one-shot
- * "is the name registered?" probe. */
+ * no overlapped-wait surface). WaitNamedPipe asks once whether a
+ * server has the name open. */
+
+/* SYS_WIN32_EXT_OP (240) with two arguments; 0 on success. */
+static long long kernel32_pipe_ext_op(unsigned long long op, unsigned long long a, unsigned long long b)
+{
+    long long rv;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)240), "D"((long long)op), "S"((long long)a), "d"((long long)b)
+                     : "memory");
+    return rv;
+}
 
 #define DUETOS_PIPE_ACCESS_INBOUND 0x00000001UL
 #define DUETOS_PIPE_ACCESS_OUTBOUND 0x00000002UL
@@ -2773,45 +2784,29 @@ __declspec(dllexport) BOOL ConnectNamedPipe(HANDLE h, void* lpOverlapped)
     return 1;
 }
 
-/* DisconnectNamedPipe — server-side disconnect. The Win32 contract
- * lets the server keep the handle and re-issue ConnectNamedPipe;
- * v0 just no-ops and returns TRUE. The caller's eventual CloseHandle
- * tears down the pipe pool slot and registry entry. */
+/* DisconnectNamedPipe — the server is done with this client: unread data goes,
+ * and the server's end waits for the next client again. */
 __declspec(dllexport) BOOL DisconnectNamedPipe(HANDLE h)
 {
-    (void)h;
-    return 1;
+    if (kernel32_pipe_ext_op(16 /* kWin32ExtNamedPipeDisconnect */, (unsigned long long)(UINT_PTR)h, 0) == 0)
+        return 1;
+    SetLastError(ERROR_INVALID_HANDLE);
+    return 0;
 }
 
-/* WaitNamedPipe — caller wants to know if a server is listening on
- * NAME before calling CreateFile. v0 tries an OPEN, and if it
- * succeeds, immediately closes the new handle and returns TRUE.
- * Caller should still CreateFile to obtain the real client handle.
+/* WaitNamedPipe — is a server listening on NAME? This must not open the pipe:
+ * the server would take the open and close for a client that came and went.
  * dwTimeout is ignored — the registry is non-blocking. */
 __declspec(dllexport) BOOL WaitNamedPipeA(const char* lpName, DWORD dwTimeout)
 {
     (void)dwTimeout;
     char bare[96];
     const int name_len = duetos_named_pipe_strip_prefix_a(lpName, bare, sizeof(bare));
-    if (name_len <= 0)
-        return 0;
-    long long rv;
-    __asm__ volatile("int $0x80"
-                     : "=a"(rv)
-                     : "a"((long long)203), /* SYS_NAMED_PIPE_OPEN */
-                       "D"((long long)bare), "S"((long long)name_len)
-                     : "memory");
-    if (!kernel32_is_file_handle((unsigned long long)rv))
-        return 0;
-    /* Close the test-open handle so the caller's real CreateFileW
-     * can take its place — single-instance pipes have only one
-     * client slot. */
-    __asm__ volatile("int $0x80"
-                     :
-                     : "a"((long long)22), /* SYS_FILE_CLOSE */
-                       "D"(rv)
-                     : "memory");
-    return 1;
+    if (name_len > 0 && kernel32_pipe_ext_op(17 /* kWin32ExtNamedPipeListed */, (unsigned long long)(UINT_PTR)bare,
+                                             (unsigned long long)name_len) == 0)
+        return 1;
+    SetLastError(ERROR_FILE_NOT_FOUND);
+    return 0;
 }
 
 __declspec(dllexport) BOOL WaitNamedPipeW(const wchar_t16* lpName, DWORD dwTimeout)

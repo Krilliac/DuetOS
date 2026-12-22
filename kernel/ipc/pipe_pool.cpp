@@ -222,7 +222,10 @@ struct Pipe
     // are still counted and stay in the ring until the copy-out succeeds
     // (triage S14). Every consumer waits while it is set; see PipeReadTake.
     bool read_busy;
-    u8 _pad[1];
+    // Named pipe: the registry's hold on the slot, and whether a client has
+    // been here since the server last waited for one.
+    bool listener;
+    bool connected;
     u32 read_refs;
     u32 write_refs;
     u32 pins;
@@ -271,15 +274,36 @@ void WaitSequencePublishLocked(u64* sequence)
 #endif
 }
 
+// The other side has gone for good, as seen from a reader / a writer. A named
+// pipe that no client has opened yet still waits for one.
+bool WritersGone(const Pipe& p)
+{
+    return p.write_refs == 0 && (!p.listener || p.connected);
+}
+
+bool ReadersGone(const Pipe& p)
+{
+    return p.read_refs == 0 && (!p.listener || p.connected);
+}
+
+void WakeAllLocked(Pipe& p)
+{
+    WaitSequencePublishLocked(&p.read_sequence);
+    WaitQueueWakeAll(&p.read_wq);
+    WaitSequencePublishLocked(&p.write_sequence);
+    WaitQueueWakeAll(&p.write_wq);
+}
+
 u8* TakePipeFreeLocked(Pipe& p)
 {
     // Caller holds g_pipe_lock.
-    if (p.read_refs != 0 || p.write_refs != 0 || p.pins != 0 || !p.in_use)
+    if (p.read_refs != 0 || p.write_refs != 0 || p.listener || p.pins != 0 || !p.in_use)
         return nullptr;
     u8* b = p.buf;
     p.in_use = false;
     p.closing = false;
     p.read_busy = false;
+    p.connected = false;
     p.buf = nullptr;
     p.head = 0;
     p.tail = 0;
@@ -407,6 +431,8 @@ i32 PipeAlloc(const PipeOwner& owner)
     p.buf = b;
     p.closing = false;
     p.read_busy = false;
+    p.listener = false;
+    p.connected = false;
     p.read_refs = 1;
     p.write_refs = 1;
     p.pins = 0;
@@ -517,6 +543,75 @@ void PipeReleaseWrite(u32 idx)
     FinishPipeFree(buf);
 }
 
+void PipeListen(u32 idx, bool server_is_writer)
+{
+    if (idx >= kPipePoolCap)
+        return;
+    PipeLockGuard guard(g_pipe_lock);
+    Pipe& p = g_pipe_pool[idx];
+    u32& client_refs = server_is_writer ? p.read_refs : p.write_refs;
+    if (!p.in_use || p.closing || p.listener || client_refs == 0)
+        return;
+    p.listener = true;
+    p.connected = false;
+    --client_refs;
+}
+
+void PipeUnlisten(u32 idx)
+{
+    if (idx >= kPipePoolCap)
+        return;
+    auto flags = LockAcquire(g_pipe_lock);
+    Pipe& p = g_pipe_pool[idx];
+    if (!p.in_use || !p.listener)
+    {
+        LockRelease(g_pipe_lock, flags);
+        return;
+    }
+    p.listener = false;
+    // Nobody can connect any more: a side that still waits must look again.
+    WakeAllLocked(p);
+    if (p.read_refs == 0 && p.write_refs == 0)
+        p.closing = true;
+    u8* buf = TakePipeFreeLocked(p);
+    LockRelease(g_pipe_lock, flags);
+    FinishPipeFree(buf);
+}
+
+bool PipeConnect(u32 idx, bool client_is_writer)
+{
+    if (idx >= kPipePoolCap)
+        return false;
+    PipeLockGuard guard(g_pipe_lock);
+    Pipe& p = g_pipe_pool[idx];
+    u32& client_refs = client_is_writer ? p.write_refs : p.read_refs;
+    const u32 server_refs = client_is_writer ? p.read_refs : p.write_refs;
+    if (!p.in_use || p.closing || !p.listener || server_refs == 0 || client_refs == ~0U)
+        return false;
+    ++client_refs;
+    p.connected = true;
+    return true;
+}
+
+// GAP: a client that is still open keeps its end and can reach the next client's session - revisit with pipe instances
+void PipeDisconnect(u32 idx)
+{
+    if (idx >= kPipePoolCap)
+        return;
+    PipeLockGuard guard(g_pipe_lock);
+    Pipe& p = g_pipe_pool[idx];
+    if (!p.in_use || p.closing || !p.listener)
+        return;
+    p.connected = false;
+    if (!p.read_busy) // a read in progress owns the head of the ring and takes it out itself
+    {
+        p.head = 0;
+        p.tail = 0;
+        p.count = 0;
+    }
+    WakeAllLocked(p);
+}
+
 namespace
 {
 
@@ -577,7 +672,7 @@ i64 PipeReadTake(Pipe& p, u8* dst, u64 len, bool nonblocking, bool reserve)
         }
         if (p.count == 0 || p.read_busy)
         {
-            if (p.count == 0 && p.write_refs == 0)
+            if (p.count == 0 && WritersGone(p))
             {
                 LockRelease(g_pipe_lock, flags);
                 return 0;
@@ -634,7 +729,7 @@ void PipeReadFinish(Pipe& p, u64 n, bool commit)
         p.count -= static_cast<u32>(n);
     }
     PipeSignalLocked(p);
-    if (p.count == 0 && p.write_refs == 0)
+    if (p.count == 0 && WritersGone(p))
     {
         WaitSequencePublishLocked(&p.read_sequence);
         WaitQueueWakeAll(&p.read_wq);
@@ -663,7 +758,7 @@ i64 PipeWriteKernelImpl(u32 idx, const u8* src, u64 len, bool nonblocking)
     {
         auto flags = LockAcquire(g_pipe_lock);
         Pipe& p = *pin.pipe;
-        if (!p.in_use || p.read_refs == 0)
+        if (!p.in_use || ReadersGone(p))
         {
             LockRelease(g_pipe_lock, flags);
             return kEpipe;
@@ -771,13 +866,29 @@ i64 PipeTryWriteKernel(u32 idx, const u8* src, u64 len)
     return PipeWriteKernelImpl(idx, src, len, true);
 }
 
+bool PipePeek(u32 idx, bool write_end, u8* dst, u32 cap, PipeEndState* out)
+{
+    if (idx >= kPipePoolCap || out == nullptr || (dst == nullptr && cap != 0))
+        return false;
+    PipeLockGuard guard(g_pipe_lock);
+    const Pipe& p = g_pipe_pool[idx];
+    if (!p.in_use || p.closing)
+        return false;
+    out->available = p.count;
+    out->copied = cap < p.count ? cap : p.count;
+    out->other_gone = write_end ? ReadersGone(p) : WritersGone(p);
+    for (u32 i = 0; i < out->copied; ++i) // at most one 4 KiB ring
+        dst[i] = p.buf[(p.tail + i) % kPipeBufBytes];
+    return true;
+}
+
 bool PipeReadReady(u32 idx)
 {
     if (idx >= kPipePoolCap)
         return false;
     PipeLockGuard guard(g_pipe_lock);
     const Pipe& p = g_pipe_pool[idx];
-    return p.in_use && !p.closing && (p.count > 0 || p.write_refs == 0);
+    return p.in_use && !p.closing && (p.count > 0 || WritersGone(p));
 }
 
 bool PipeWriteReady(u32 idx)
@@ -786,7 +897,7 @@ bool PipeWriteReady(u32 idx)
         return false;
     PipeLockGuard guard(g_pipe_lock);
     const Pipe& p = g_pipe_pool[idx];
-    return p.in_use && !p.closing && (p.count < kPipeBufBytes || p.read_refs == 0);
+    return p.in_use && !p.closing && (p.count < kPipeBufBytes || ReadersGone(p));
 }
 
 namespace
@@ -831,7 +942,7 @@ i64 PipeMoveImpl(u32 dst_idx, u32 src_idx, u64 len, bool consume, bool nonblocki
         auto flags = LockAcquire(g_pipe_lock);
         Pipe& dst = *dst_pin.pipe;
         Pipe& src = *src_pin.pipe;
-        if (!src.in_use || !dst.in_use || dst.read_refs == 0)
+        if (!src.in_use || !dst.in_use || ReadersGone(dst))
         {
             const bool src_live = src.in_use;
             PipePassBatonLocked(baton, nullptr);
@@ -840,7 +951,7 @@ i64 PipeMoveImpl(u32 dst_idx, u32 src_idx, u64 len, bool consume, bool nonblocki
         }
         if (src.count == 0)
         {
-            if (src.write_refs == 0)
+            if (WritersGone(src))
             {
                 PipePassBatonLocked(baton, nullptr);
                 LockRelease(g_pipe_lock, flags);
@@ -963,6 +1074,8 @@ void PipePoolHostReset()
             p.in_use = false;
             p.closing = false;
             p.read_busy = false;
+            p.listener = false;
+            p.connected = false;
             p.read_refs = 0;
             p.write_refs = 0;
             p.pins = 0;
