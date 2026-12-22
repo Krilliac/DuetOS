@@ -827,6 +827,7 @@ void TestDisconnectWithoutAClient()
         EXPECT_EQ(put[0], kPipeErrBrokenPipe);
         EXPECT_EQ(put[1], kPipeErrBrokenPipe);
         EXPECT_EQ(PipeBytesReady(slot), 0u);
+        PipeDisconnect(slot); // what a regression left there would park the next round's fill
     }
     PipeReleaseWrite(slot);
     PipeUnlisten(slot);
