@@ -743,7 +743,7 @@ struct RamNode
     char* symlink_target; // KMalloc'd NUL-terminated target (Symlink only)
     u64 id;               // never-reused node id (RamVolNodeIdOf); set at creation, kept across rename
     RamNode* id_next;     // next node in the same g_ram_id_index bucket
-    u32 map_refs;         // mappings and open descriptions holding the id (RamVolNodeAcquire* / Release)
+    u32 map_refs;         // mappings and open descriptions holding the id (RamVolNodeAcquireById / Release)
     bool orphan;          // unlinked while held: out of the tree, data kept until the last release
     u16 mode;             // permission bits (07777 mask); RamVolChmod / RamVolMode
     u32 child_count;      // immediate children count (Dir only)
@@ -1445,18 +1445,6 @@ u64 RamVolNodeIdOf(const char* path)
     sync::SpinLockRecursiveGuard g(g_ram_lock);
     const RamNode* n = RamWalk(path, false, nullptr, nullptr);
     return (n != nullptr && n->kind == RamKind::File) ? n->id : 0;
-}
-
-u64 RamVolNodeAcquire(const char* path)
-{
-    sync::SpinLockRecursiveGuard g(g_ram_lock);
-    RamNode* n = RamWalk(path, false, nullptr, nullptr);
-    if (n == nullptr || n->kind != RamKind::File || n->map_refs == ~u32{0})
-    {
-        return 0;
-    }
-    ++n->map_refs;
-    return n->id;
 }
 
 bool RamVolNodeAcquireById(u64 node_id)
@@ -2267,9 +2255,10 @@ void RamVolSelfTest()
     {
         return fail("orphan create");
     }
-    const u64 orphan_id = RamVolNodeAcquire("/run/selftest/o");
-    if (orphan_id == 0 || !RamVolUnlink("/run/selftest/o") || RamVolNodeIdOf("/run/selftest/o") != 0 ||
-        RamVolReadNode(nullptr, orphan_id, 0, node_back, 4) != 4 || node_back[0] != 'e')
+    const u64 orphan_id = RamVolNodeIdOf("/run/selftest/o");
+    if (!RamVolNodeAcquireById(orphan_id) || !RamVolUnlink("/run/selftest/o") ||
+        RamVolNodeIdOf("/run/selftest/o") != 0 || RamVolReadNode(nullptr, orphan_id, 0, node_back, 4) != 4 ||
+        node_back[0] != 'e')
     {
         return fail("orphan not reachable by id");
     }

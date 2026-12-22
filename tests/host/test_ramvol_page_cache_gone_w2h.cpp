@@ -448,8 +448,8 @@ PageCacheFile* OpenMapped(const char* path)
     if (!fs::RamVolStat(path, &size, &is_dir, &sealed) || is_dir)
         return nullptr;
 #if defined(DUETOS_RAMVOL_NODE_REFS)
-    const u64 node = fs::RamVolNodeAcquire(path);
-    if (node == 0)
+    const u64 node = fs::RamVolNodeIdOf(path);
+    if (!fs::RamVolNodeAcquireById(node))
         return nullptr;
     const PageCacheFileIdentity id =
         fs::PageCacheIdentityFor(fs::BackingIdentityOf(core::Process::kLinuxFdBackingRamVol, 0, node, 0), path);
@@ -960,7 +960,7 @@ void TestMmapMapsTheOpenFileNotItsPath()
     snap.vfs_object = fs::RamVolNodeIdOf("/tmp/ma");
     std::strncpy(snap.path, "/tmp/ma", sizeof(snap.path) - 1);
     // The descriptor's own reference on its file.
-    EXPECT_EQ(fs::RamVolNodeAcquire("/tmp/ma"), snap.vfs_object);
+    EXPECT_TRUE(fs::RamVolNodeAcquireById(snap.vfs_object));
     EXPECT_TRUE(fs::RamVolRenameEx("/tmp/mb", "/tmp/ma", fs::RamVolRenameMode::Replace) == fs::RamVolRenameStatus::Ok);
 
     core::Process proc{};

@@ -320,7 +320,7 @@ i64 RamVolRead(const char* path, u64 offset, void* buf, u64 len);
 // path-only one.
 #define DUETOS_RAMVOL_NODE_IDS 1
 // ...and RamVolWrite / RamVolTruncate report the node id they reached;
-// mappings hold node references (RamVolNodeAcquire / RamVolNodeRelease).
+// mappings hold node references (RamVolNodeAcquireById / RamVolNodeRelease).
 #define DUETOS_RAMVOL_NODE_REFS 1
 
 /// Node id of the regular file at `path`, 0 if there is none (missing,
@@ -335,25 +335,19 @@ i64 RamVolRead(const char* path, u64 offset, void* buf, u64 len);
 /// (fs/page_cache_identity.h).
 u64 RamVolNodeIdOf(const char* path);
 
-/// Mapping reference on the regular file at `path`: returns its node id
-/// (0 if there is none) with a reference taken under the same lock hold.
-/// While referenced, an unlinked (or replaced) node stays alive as an
-/// orphan -- out of the namespace, frames still charged to the quota -- so
-/// the mapping's unfaulted or evicted pages still read the file's data
-/// (POSIX). Each successful acquire needs exactly one RamVolNodeRelease.
-/// Linux mmap (subsystems/linux/linux_file_mmap.cpp) takes one per
-/// page-cache context and drops it in the context's destroy callback.
-u64 RamVolNodeAcquire(const char* path);
-
-/// The same reference on the regular file with node id `node_id`, wherever it
-/// is now (renamed, or an orphan something else still holds). False when the
-/// id is retired: no reference is taken. A Linux open file description holds
-/// one for its whole life, so a file unlinked while open keeps its data until
-/// the last close (POSIX), and a mapping of the descriptor maps its file.
+/// Reference on the regular file with node id `node_id`, wherever it is now
+/// (renamed, or an orphan something else still holds). While referenced, an
+/// unlinked (or replaced) node stays alive as an orphan -- out of the
+/// namespace, frames still charged to the quota -- so its data can still be
+/// read and written (POSIX). False when the id is retired: no reference is
+/// taken. Each successful acquire needs exactly one RamVolNodeRelease.
+/// A Linux open file description holds one for its whole life, and Linux mmap
+/// (subsystems/linux/linux_file_mmap.cpp) one per page-cache context, dropped
+/// in the context's destroy callback. By id only: a path may name another
+/// file by now.
 bool RamVolNodeAcquireById(u64 node_id);
 
-/// Drop a RamVolNodeAcquire / RamVolNodeAcquireById reference; the last one
-/// frees an orphan.
+/// Drop a RamVolNodeAcquireById reference; the last one frees an orphan.
 void RamVolNodeRelease(u64 node_id);
 
 /// errno-style results of the node-addressed I/O below.
