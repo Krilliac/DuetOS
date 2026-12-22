@@ -209,8 +209,13 @@ static long long ole_sys_file_unlink(const char* path)
     return 0;
 }
 
+// Set to make the next renames fail, as a full or refusing volume would.
+static bool g_mock_rename_fails = false;
+
 static long long ole_sys_file_rename(const char* src, const char* dst)
 {
+    if (g_mock_rename_fails)
+        return -1;
     auto it = g_mock_vfs.find(src);
     if (it == g_mock_vfs.end())
         return -1;
@@ -1605,6 +1610,28 @@ void TestOle32CopyToReportsRefusals()
     docfile::Close(src);
 }
 
+// A Commit that could not write the file must not become the "committed" state.
+void TestOle32RevertAfterFailedCommit()
+{
+    using namespace host_ole32;
+    const char* path = "/tmp/failed-commit.ole";
+    auto* stg = docfile::Create(path, 0x1012u);
+    docfile::AddStream(stg, "A");
+    docfile::Close(stg);
+    const std::vector<uint8_t> original = g_mock_vfs[path];
+
+    stg = docfile::Open(path, 0x10012u);
+    docfile::AddStream(stg, "B");
+    host_ole32::g_mock_rename_fails = true;
+    EXPECT_TRUE(stg->lpVtbl->Commit(stg, 0u) != S_OK);
+    host_ole32::g_mock_rename_fails = false;
+    EXPECT_TRUE(g_mock_vfs[path] == original);
+    EXPECT_EQ(stg->lpVtbl->Revert(stg), S_OK);
+    EXPECT_TRUE(!docfile::HasStream(stg, "B"));
+    EXPECT_TRUE(docfile::HasStream(stg, "A"));
+    docfile::Close(stg);
+}
+
 // Objects opened on an element stay callable after it is destroyed, and fail.
 void TestOle32DestroyedElementsAreReverted()
 {
@@ -1838,6 +1865,7 @@ int main()
     TestOle32DocfileModes();
     TestOle32TransactedCreateDefersTheOverwrite();
     TestOle32CopyToReportsRefusals();
+    TestOle32RevertAfterFailedCommit();
     TestOle32DestroyedElementsAreReverted();
     TestIphlpapiMibAndRoutes();
     return finish_main("test_win32_advapi_rpc_ole_wave16");
