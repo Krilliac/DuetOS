@@ -261,6 +261,7 @@ void TestScriptSize()
         Expect(static_cast<bool>(RunText(ctx, script->firstChild->text)), "script that edits its own element");
         Expect(script->firstChild->text[0] == 'x', "the element's text changed in place");
         Expect(JsDomContextRunTimers(ctx, 1010) == 1, "its timer fires");
+        Expect(static_cast<bool>(RunText(ctx, "0;")), "a script run copies the console out");
         Expect(duetos::core::StrEqual(g_console, "seen 42\n"), "callback keeps its variable names", g_console);
         JsDomContextDestroy(ctx);
     }
