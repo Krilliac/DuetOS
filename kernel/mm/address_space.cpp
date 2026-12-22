@@ -37,6 +37,7 @@
 #include "cpu/critical.h"
 #include "cpu/ipi_call.h"
 #include "cpu/percpu.h"
+#include "debug/probes.h"
 #include "mm/frame_allocator.h"
 #include "mm/kheap.h"
 #include "mm/kpti_roots.h"
@@ -931,13 +932,18 @@ u16 FindReservationIndex(const AddressSpace* as, u64 token_value)
     }
     for (u16 i = 0; i < as->reservation_count; ++i)
     {
-        if (as->reservations[i].token_value == token_value)
+        // A closing row was already given back by its owner: the token is dead.
+        if (as->reservations[i].token_value == token_value && !as->reservations[i].closing)
         {
             return i;
         }
     }
     return kNoReservation;
 }
+
+// Finish every reservation release a write lease has held up and that no lease
+// overlaps any more. Caller holds mutation_lock (task context, no spinlock).
+void FinishClosingReservationsMutationLocked(AddressSpace* as);
 
 bool RangeOverlapsReservation(const AddressSpace* as, u64 lo, u64 hi)
 {
@@ -946,6 +952,19 @@ bool RangeOverlapsReservation(const AddressSpace* as, u64 lo, u64 hi)
     {
         const AddressSpaceUserReservation& reservation = as->reservations[i];
         if (lo < reservation.hi && hi > reservation.lo)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool RangeOverlapsClosingReservation(const AddressSpace* as, u64 lo, u64 hi)
+{
+    for (u16 i = 0; i < as->reservation_count; ++i)
+    {
+        const AddressSpaceUserReservation& reservation = as->reservations[i];
+        if (reservation.closing && lo < reservation.hi && hi > reservation.lo)
         {
             return true;
         }
@@ -994,7 +1013,11 @@ u16 FindWriteLeaseRowLocked(const AddressSpace& as, u64 token_value)
     return kAddressSpaceWriteLeaseCapacity;
 }
 
-bool RangeOverlapsWriteLease(AddressSpace* as, u64 lo, u64 hi)
+// Corrupt rows count as an overlap: they fail closed against mutation. With a
+// `latch`, an overlap also sets that deferred-work flag of `as` under
+// write_leases_lock, so AddressSpaceReleaseWriteLease cannot miss the work the
+// caller now leaves to it.
+bool RangeOverlapsWriteLeaseLatch(AddressSpace* as, u64 lo, u64 hi, u8* latch)
 {
     KASSERT(as != nullptr && lo < hi, "mm/as", "invalid write-lease overlap query");
     sync::SpinLockGuard guard(as->write_leases_lock);
@@ -1004,57 +1027,29 @@ bool RangeOverlapsWriteLease(AddressSpace* as, u64 lo, u64 hi)
     {
         if (row.token_value == 0)
         {
-            if (row.lo != 0 || row.hi != 0)
-            {
-                return true; // corrupt rows fail closed against mutation
-            }
+            overlap = overlap || row.lo != 0 || row.hi != 0;
             continue;
         }
         ++live;
-        if (row.lo >= row.hi)
-        {
-            return true;
-        }
-        overlap = overlap || (lo < row.hi && hi > row.lo);
+        overlap = overlap || row.lo >= row.hi || (lo < row.hi && hi > row.lo);
     }
-    return live != as->write_lease_count ? true : overlap;
+    overlap = overlap || live != as->write_lease_count;
+    if (overlap && latch != nullptr)
+    {
+        __atomic_store_n(latch, u8{1}, __ATOMIC_RELEASE);
+    }
+    return overlap;
 }
 
-// Same check as RangeOverlapsWriteLease, also latching
-// `as->deferred_truncate_revoke` under `write_leases_lock` whenever an
-// overlapping lease forces truncate revocation to skip a past-EOF page, so
-// AddressSpaceReleaseWriteLease cannot miss the deferred pass.
+bool RangeOverlapsWriteLease(AddressSpace* as, u64 lo, u64 hi)
+{
+    return RangeOverlapsWriteLeaseLatch(as, lo, hi, nullptr);
+}
+
+// For truncate revocation, which skips a leased past-EOF page.
 bool RangeOverlapsWriteLeaseMarkDeferred(AddressSpace* as, u64 lo, u64 hi)
 {
-    KASSERT(as != nullptr && lo < hi, "mm/as", "invalid write-lease overlap query");
-    sync::SpinLockGuard guard(as->write_leases_lock);
-    u16 live = 0;
-    bool overlap = false;
-    for (const AddressSpaceWriteLeaseRow& row : as->write_leases)
-    {
-        if (row.token_value == 0)
-        {
-            if (row.lo != 0 || row.hi != 0)
-            {
-                __atomic_store_n(&as->deferred_truncate_revoke, u8{1}, __ATOMIC_RELEASE);
-                return true;
-            }
-            continue;
-        }
-        ++live;
-        if (row.lo >= row.hi)
-        {
-            __atomic_store_n(&as->deferred_truncate_revoke, u8{1}, __ATOMIC_RELEASE);
-            return true;
-        }
-        overlap = overlap || (lo < row.hi && hi > row.lo);
-    }
-    const bool hit = (live != as->write_lease_count) ? true : overlap;
-    if (hit)
-    {
-        __atomic_store_n(&as->deferred_truncate_revoke, u8{1}, __ATOMIC_RELEASE);
-    }
-    return hit;
+    return RangeOverlapsWriteLeaseLatch(as, lo, hi, &as->deferred_truncate_revoke);
 }
 
 bool AddressSpaceHasWriteLeases(AddressSpace* as)
@@ -1109,8 +1104,8 @@ core::Result<AddressSpace*> AddressSpaceCreate(u64 frame_budget)
     // Heap-allocate the user-VM region table (grown on demand later in
     // AddressSpaceMapUserPage). Clamp the initial capacity down for
     // tiny-budget sandbox ASes. This replaces the old 128 KiB inline
-    // array — a fresh AS now costs the struct + 480 bytes of ledgers
-    // (384-byte region table + 96-byte reservation table), not 128 KiB.
+    // array — a fresh AS now costs the struct + 512 bytes of ledgers
+    // (384-byte region table + 128-byte reservation table), not 128 KiB.
     const u16 init_cap =
         (frame_budget < kInitialRegionCapacity) ? static_cast<u16>(frame_budget) : kInitialRegionCapacity;
     auto* regions = static_cast<AddressSpaceUserRegion*>(KMalloc(sizeof(AddressSpaceUserRegion) * init_cap));
@@ -1223,6 +1218,8 @@ bool AddressSpaceReserveUserRange(AddressSpace* as, u64 lo, u64 hi, AddressSpace
     }
 
     AddressSpaceMutationGuard mutation(*as);
+    // Normally done by the last lease holder; one that could not sleep left it.
+    FinishClosingReservationsMutationLocked(as);
     if (as->reservation_count >= kMaxUserVmReservationsPerAs || RangeOverlapsReservation(as, lo, hi))
     {
         return false;
@@ -1903,21 +1900,14 @@ bool AddressSpaceUnmapUserPageIfFrame(AddressSpace* as, u64 virt, PhysAddr expec
     return UnmapOwnedUserPageInternal(as, virt, expected_frame, true);
 }
 
-bool AddressSpaceReleaseUserReservation(AddressSpace* as, const AddressSpaceReservationToken& token, u64 expected_lo,
-                                        u64 expected_hi)
+namespace
 {
-    if (as == nullptr || !token.IsValid() || token.owner_ != as || !UserReservationRangeValid(expected_lo, expected_hi))
-    {
-        return false;
-    }
 
-    AddressSpaceMutationGuard mutation(*as);
-    u16 reservation_index = FindReservationIndex(as, token.value_);
-    if (reservation_index == kNoReservation || as->reservations[reservation_index].lo != expected_lo ||
-        as->reservations[reservation_index].hi != expected_hi || RangeOverlapsWriteLease(as, expected_lo, expected_hi))
-    {
-        return false;
-    }
+// Take the row's pages out of the address space, then the row itself. Caller
+// holds mutation_lock and has checked that no write lease overlaps the range.
+void RetireReservationMutationLocked(AddressSpace* as, u16 reservation_index)
+{
+    const AddressSpaceUserReservation reservation = as->reservations[reservation_index];
 
     // Token-tagged rows are the exact owned-page set. Keep the reservation
     // live while each page is structurally detached and its TLB/frame/table
@@ -1931,13 +1921,13 @@ bool AddressSpaceReleaseUserReservation(AddressSpace* as, const AddressSpaceRese
         bool found = false;
         {
             sync::SpinLockGuard guard(as->regions_lock);
-            while (scan < as->region_count && as->regions[scan].reservation_token != token.value_)
+            while (scan < as->region_count && as->regions[scan].reservation_token != reservation.token_value)
             {
                 ++scan;
             }
             if (scan < as->region_count)
             {
-                KASSERT(as->regions[scan].vaddr >= expected_lo && as->regions[scan].vaddr < expected_hi, "mm/as",
+                KASSERT(as->regions[scan].vaddr >= reservation.lo && as->regions[scan].vaddr < reservation.hi, "mm/as",
                         "reservation-tagged page escaped its VA window");
                 retired = DetachUserPageByIndexLocked(as, scan);
                 found = true;
@@ -1961,20 +1951,61 @@ bool AddressSpaceReleaseUserReservation(AddressSpace* as, const AddressSpaceRese
     // recoverable conflict. The outer mutation transaction excludes every
     // PTE writer and teardown; keep interrupts enabled during this bounded
     // verification walk just as reservation creation does.
-    for (u64 va = expected_lo; va < expected_hi; va += kPageSize)
+    for (u64 va = reservation.lo; va < reservation.hi; va += kPageSize)
     {
         u64* pte = WalkToPteIn(as->pml4_virt, va, nullptr);
         KASSERT(pte == nullptr || (*pte & kPagePresent) == 0, "mm/as", "foreign PTE survived reservation release");
     }
 
-    reservation_index = FindReservationIndex(as, token.value_);
-    KASSERT(reservation_index != kNoReservation, "mm/as", "reservation disappeared during exclusive release");
     const u16 last = static_cast<u16>(as->reservation_count - 1);
     if (reservation_index != last)
     {
         as->reservations[reservation_index] = as->reservations[last];
     }
     --as->reservation_count;
+}
+
+void FinishClosingReservationsMutationLocked(AddressSpace* as)
+{
+    for (u16 i = 0; i < as->reservation_count;)
+    {
+        const AddressSpaceUserReservation& row = as->reservations[i];
+        if (!row.closing || RangeOverlapsWriteLeaseLatch(as, row.lo, row.hi, &as->deferred_reservation_release))
+        {
+            ++i;
+            continue;
+        }
+        RetireReservationMutationLocked(as, i); // swap-removal: look at this index again
+    }
+}
+
+} // namespace
+
+bool AddressSpaceReleaseUserReservation(AddressSpace* as, const AddressSpaceReservationToken& token, u64 expected_lo,
+                                        u64 expected_hi)
+{
+    if (as == nullptr || !token.IsValid() || token.owner_ != as || !UserReservationRangeValid(expected_lo, expected_hi))
+    {
+        return false;
+    }
+
+    AddressSpaceMutationGuard mutation(*as);
+    const u16 reservation_index = FindReservationIndex(as, token.value_);
+    if (reservation_index == kNoReservation || as->reservations[reservation_index].lo != expected_lo ||
+        as->reservations[reservation_index].hi != expected_hi)
+    {
+        return false;
+    }
+    if (RangeOverlapsWriteLeaseLatch(as, expected_lo, expected_hi, &as->deferred_reservation_release))
+    {
+        // A sibling thread is inside a syscall that will still store through
+        // this range. Do not wait for it: the caller can be the reaper, and a
+        // lease holder may be waiting for the reaper. The row keeps the range
+        // closed to everybody and the last lease holder finishes the release.
+        as->reservations[reservation_index].closing = true;
+        return true;
+    }
+    RetireReservationMutationLocked(as, reservation_index);
     return true;
 }
 
@@ -3599,6 +3630,7 @@ void AddressSpaceClearUserMappings(AddressSpace* as)
             pinned = AddressSpaceHasWriteLeases(as);
             if (!pinned)
             {
+                FinishClosingReservationsMutationLocked(as);
                 KASSERT(as->reservation_count == 0, "mm/as",
                         "AddressSpaceClearUserMappings with live user-VA reservation token");
                 for (;;)
@@ -4397,6 +4429,12 @@ AddressSpaceWriteLeaseStatus AddressSpaceAcquireWriteLease(AddressSpace* as, u64
     }
 
     AddressSpaceMutationGuard mutation(*as);
+    // The range is already given back and only waits for older leases. A live
+    // reservation is fine: every thread stack is one.
+    if (RangeOverlapsClosingReservation(as, user_va, hi))
+    {
+        return AddressSpaceWriteLeaseStatus::Unmapped;
+    }
     sync::SpinLockGuard lease_guard(as->write_leases_lock);
     if (as->write_lease_count > kAddressSpaceWriteLeaseCapacity ||
         as->next_write_lease_hint >= kAddressSpaceWriteLeaseCapacity)
@@ -4555,6 +4593,7 @@ bool AddressSpaceReleaseWriteLease(AddressSpaceWriteLease* lease)
     AddressSpace* const as = lease->owner_;
     const u64 token_value = lease->token_value_;
     bool run_deferred_revoke = false;
+    bool run_deferred_release = false;
     {
         sync::SpinLockGuard guard(as->write_leases_lock);
         const u16 slot = FindWriteLeaseRowLocked(*as, token_value);
@@ -4575,24 +4614,44 @@ bool AddressSpaceReleaseWriteLease(AddressSpaceWriteLease* lease)
             __atomic_store_n(&as->deferred_truncate_revoke, u8{0}, __ATOMIC_RELEASE);
             run_deferred_revoke = true;
         }
+        if (__atomic_load_n(&as->deferred_reservation_release, __ATOMIC_ACQUIRE) != 0)
+        {
+            __atomic_store_n(&as->deferred_reservation_release, u8{0}, __ATOMIC_RELEASE);
+            run_deferred_release = true;
+        }
     }
     lease->owner_ = nullptr;
     lease->token_value_ = 0;
     lease->lo_ = 0;
     lease->hi_ = 0;
-    if (run_deferred_revoke)
+    if (run_deferred_revoke || run_deferred_release)
     {
         const cpu::PerCpu* self = cpu::BspInstalled() ? cpu::CurrentCpu() : nullptr;
         const bool can_sleep = (self != nullptr && self->held_locks_count == 0 && cpu::CriticalNesting() == 0 &&
                                 arch::HardIrqNestDepth() == 0 && arch::NmiIstNestDepth() == 0 &&
                                 sched::CurrentTask() != nullptr && as->mutation_lock.owner != sched::CurrentTask());
-        if (can_sleep)
+        if (run_deferred_revoke)
         {
-            RevokeDeferredTruncatedFilePages(as);
+            if (can_sleep)
+            {
+                RevokeDeferredTruncatedFilePages(as);
+            }
+            else
+            {
+                __atomic_store_n(&as->deferred_truncate_revoke, u8{1}, __ATOMIC_RELEASE);
+            }
         }
-        else
+        if (run_deferred_release)
         {
-            __atomic_store_n(&as->deferred_truncate_revoke, u8{1}, __ATOMIC_RELEASE);
+            if (can_sleep)
+            {
+                AddressSpaceMutationGuard mutation(*as);
+                FinishClosingReservationsMutationLocked(as);
+            }
+            else
+            {
+                __atomic_store_n(&as->deferred_reservation_release, u8{1}, __ATOMIC_RELEASE);
+            }
         }
     }
     AddressSpaceRelease(as);
@@ -4639,17 +4698,76 @@ bool AddressSpaceTryRetain(AddressSpace* as)
     while (true)
     {
         u64 cur = __atomic_load_n(&as->refcount.value, __ATOMIC_ACQUIRE);
-        if (cur == 0 || cur == ~u64{0})
+        if (cur == 0 || cur == ~u64{0} || __atomic_load_n(&as->retiring, __ATOMIC_ACQUIRE) != 0)
         {
             return false;
         }
         const u64 next = cur + 1;
-        if (__atomic_compare_exchange_n(&as->refcount.value, &cur, next, /*weak=*/false, __ATOMIC_ACQ_REL,
+        if (__atomic_compare_exchange_n(&as->refcount.value, &cur, next, /*weak=*/false, __ATOMIC_SEQ_CST,
                                         __ATOMIC_ACQUIRE))
         {
-            return true;
+            // The last owner stores `retiring`, then reads the count; this
+            // raises the count, then reads `retiring`. One of the two sees the
+            // other, so the owner never misses a reference that lasts.
+            if (__atomic_load_n(&as->retiring, __ATOMIC_SEQ_CST) == 0)
+            {
+                return true;
+            }
+            // Cannot reach zero: the owner claims its reference only at 1.
+            __atomic_sub_fetch(&as->refcount.value, 1, __ATOMIC_ACQ_REL);
+            return false;
         }
     }
+}
+
+namespace
+{
+// Tear down `as`. The caller moved its refcount from 1 to 0.
+void DestroyAddressSpace(AddressSpace* as);
+} // namespace
+
+bool AddressSpaceBeginLastRelease(AddressSpace* as)
+{
+    if (as == nullptr)
+    {
+        return true;
+    }
+    __atomic_store_n(&as->retiring, u8{1}, __ATOMIC_SEQ_CST);
+    return __atomic_load_n(&as->refcount.value, __ATOMIC_SEQ_CST) == 1;
+}
+
+void AddressSpaceReleaseAsLastOwner(AddressSpace* as)
+{
+    if (as == nullptr)
+    {
+        return;
+    }
+    (void)AddressSpaceBeginLastRelease(as);
+    u64 next_report = kAddressSpaceRefStallTicks;
+    for (u64 waited = 0;; ++waited)
+    {
+        // Claim 1 -> 0 in one step: a TryRetain that passed the `retiring`
+        // check before the store above either raised the count already (and is
+        // waited for) or finds zero.
+        u64 refs = 1;
+        if (__atomic_compare_exchange_n(&as->refcount.value, &refs, u64{0}, /*weak=*/false, __ATOMIC_ACQ_REL,
+                                        __ATOMIC_ACQUIRE))
+        {
+            break;
+        }
+        if (refs == 0)
+        {
+            PanicAs("AddressSpaceReleaseAsLastOwner on AS with refcount==0", reinterpret_cast<u64>(as));
+        }
+        if (waited == next_report)
+        {
+            KLOG_WARN_V("mm/as", "release waits for an address-space reference that stays; refcount", refs);
+            KBP_PROBE_V(::duetos::debug::ProbeId::kAsReleaseStalled, refs);
+            next_report += kAddressSpaceRefStallRepeatTicks;
+        }
+        sched::SchedSleepTicks(1);
+    }
+    DestroyAddressSpace(as);
 }
 
 void AddressSpaceRelease(AddressSpace* as)
@@ -4677,11 +4795,16 @@ void AddressSpaceRelease(AddressSpace* as)
             break;
         }
     }
-    if (new_count != 0)
+    if (new_count == 0)
     {
-        return;
+        DestroyAddressSpace(as);
     }
+}
 
+namespace
+{
+void DestroyAddressSpace(AddressSpace* as)
+{
     // Last reference dropped. CRITICAL: if this AS is the currently-
     // active one on this CPU, switch back to the kernel AS BEFORE
     // freeing its tables — otherwise the next memory access would
@@ -4796,6 +4919,7 @@ void AddressSpaceRelease(AddressSpace* as)
     ++g_destroyed;
     TraceAs("[as] release done\n");
 }
+} // namespace
 
 AddressSpaceStats AddressSpaceStatsRead()
 {

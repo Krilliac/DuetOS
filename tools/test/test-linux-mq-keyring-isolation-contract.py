@@ -226,7 +226,7 @@ class LinuxMqKeyringIsolationContract(unittest.TestCase):
             teardown,
             "LinuxShmDrainProcess(p);",
             "LinuxKeyringReleaseProcess(p->pid);",
-            "AddressSpaceRelease(p->as);",
+            "AddressSpaceReleaseAsLastOwner(p->as);",
         )
 
     def test_keyrings_reject_null_payload_with_nonzero_length(self) -> None:

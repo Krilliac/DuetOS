@@ -19527,3 +19527,25 @@ Rejected:
 - Blanking by painting the framebuffer black: composes keep drawing into it, and a host window that is redrawn shows them.
 - Changing resolution at bring-up: `GpuInit` runs without the compositor lock, and the compose buffers have the firmware mode's size.
 - A hardware pointer in this driver alone: it needs the backend hook the virtio-gpu cursor queue also needs, and QEMU cannot test it.
+
+### A reservation release under a write lease is deferred (2026-12-22, s-lease-unmap)
+
+- `AddressSpaceReleaseUserReservation` succeeds while a kernel write lease covers part of the range; the last such lease takes the pages out. One change in `mm/address_space.cpp` covers thread stacks, DLL rollback and `SYS_VM_ALLOCATE`. See [Memory Management](../kernel/Memory-Management.md).
+
+Rejected:
+- Refusing leases on reserved ranges: every thread stack is one, and `SendMessage` passes packets on it.
+- Waiting for the lease inside the release: the caller can be the reaper, and a lease holder may sleep on a lock whose owner needs the reaper.
+- Letting each caller retry: the callers have nothing left to do but stop, and a new caller would forget.
+
+### Process exit waits for short address-space references (2026-12-22, s-lease-unmap)
+
+- `AddressSpaceReleaseAsLastOwner` refuses new `AddressSpaceTryRetain` calls, waits until the exiting process holds the only reference, then claims 1 -> 0 in one step. The assertion that the count is already 1 is gone. See [Memory Management](../kernel/Memory-Management.md).
+- The reaper does not do that waiting. It checks before the teardown starts (`AddressSpaceBeginLastRelease`) and retries the whole exit on a later pass while a reference is left. A wait of over a second is logged with the count, on either path.
+
+Rejected:
+- Moving the deferred section and memfd releases to whoever drops the last reference: they would run inside a truncate, under locks chosen by its caller.
+- Only dropping the page-cache subscriptions before the check: a debugger read holds a reference too, and a truncate that already has one is not affected.
+- Waiting without refusing new references: a program that keeps truncating could hold up the reaper.
+- Waiting in the reaper: `SchedSuspendByTid` can park a thread inside the kernel while it holds such a reference, and then no process in the system would be reaped.
+- Putting aside only the address-space step: the section, memfd and io_uring releases and the Exited state all depend on it, so the exit would have to be cut in two.
+- Not parking a task that holds a reference: suspension acts at the next schedule, and every holder would need its own marking.

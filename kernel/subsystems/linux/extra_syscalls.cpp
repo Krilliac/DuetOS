@@ -1319,8 +1319,9 @@ bool MemfdTeardownProcessMappings(core::Process* p)
 }
 
 // Belt-and-braces claim reclamation invoked by TeardownProcessRuntimeResources
-// only AFTER AddressSpaceRelease(p->as) has destroyed the sole-owned
-// AddressSpace inline, releasing any non-publishing claims whose explicit
+// only AFTER AddressSpaceReleaseAsLastOwner(p->as) has destroyed the
+// AddressSpace (a plain AddressSpaceRelease does not promise that; the fork
+// rollback uses one after checking that it is the only owner), releasing any non-publishing claims whose explicit
 // pre-AS-destroy unmap failed.
 void MemfdDropProcessClaimsAfterAsDestroy(core::Process* p)
 {

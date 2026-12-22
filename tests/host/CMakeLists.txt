@@ -12494,3 +12494,60 @@ target_compile_definitions(test_direct_draw_present PRIVATE DUETOS_HOST_TEST=1)
 target_sources(test_direct_draw_present PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/splash.cpp")
 host_kernel_function(direct_draw_present security/guard.cpp "void DrawModal" ddp_draw_modal)
 host_kernel_function(direct_draw_present security/guard.cpp "void DrawModalDecision" ddp_draw_modal_decision)
+
+# s-lease-unmap: a refused unmap never frees memory.
+# The production io_uring.cpp over a page-table model that refuses leased pages, and the part of execve that drops the
+# old image, in both exec system calls.
+add_host_test(iouring_refused_unmap)
+target_compile_definitions(test_iouring_refused_unmap PRIVATE DUETOS_HOST_TEST=1)
+target_sources(test_iouring_refused_unmap PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/fs/io_uring.cpp")
+fuvm_extract_span(
+    iouring_refused_unmap
+    subsystems/linux/syscall.cpp
+    "    caller->stack = {};"
+    "    mm::AddressSpaceClearUserMappings(caller->as);"
+    iru_exec_drop_old_image
+)
+fuvm_extract_span(
+    iouring_refused_unmap
+    syscall/syscall.cpp
+    "        caller->stack = {};"
+    "        mm::AddressSpaceClearUserMappings(caller->as);"
+    iru_native_exec_drop_old_image
+)
+# The production address_space.cpp on the hosted frame allocator and heap (host_mm_world above).
+function(host_as_world name)
+    host_mm_world(${name} frame_allocator.cpp kheap.cpp slab.cpp address_space.cpp)
+    target_compile_options(test_${name} PRIVATE "SHELL:-include ${CMAKE_CURRENT_SOURCE_DIR}/mm_as_cpu_shim.h")
+endfunction()
+if(UNIX AND NOT MSVC)
+    # A reservation given back while a kernel write lease covers part of it.
+    host_as_world(as_reservation_lease)
+    # Process exit while a truncate holds a reference on the address space, and the reaper's steps around it.
+    host_as_world(exit_as_shared_ref)
+    fuvm_extract_span(
+        exit_as_shared_ref
+        proc/process.cpp
+        "    // Drop the AS reference we took at create."
+        "arch::SerialWrite(\"[proc] release: post-AS\\n\");"
+        eas_teardown_as_step
+    )
+    host_kernel_function_optional(
+        exit_as_shared_ref proc/process.cpp "bool ProcessDeferExitFromReaper" eas_defer_exit)
+    host_kernel_function_optional(
+        exit_as_shared_ref proc/process.cpp "bool ProcessRetryDeferredExitsFromReaper" eas_retry_exits)
+    fuvm_extract_span(
+        exit_as_shared_ref
+        sched/sched.cpp
+        "        const bool service_runtime_work_pending = DriveServiceRuntimeMaintenance();"
+        "            ScheduleLockedHandoff(wait_flags);\n            continue;\n        }"
+        eas_reaper_pass
+    )
+    fuvm_extract_span(
+        exit_as_shared_ref
+        sched/sched.cpp
+        "                if (dead_was_last_process_task)\n                {"
+        "                core::ProcessRelease(dead_process);"
+        eas_reaper_completion
+    )
+endif()

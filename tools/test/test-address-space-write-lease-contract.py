@@ -126,8 +126,10 @@ class AddressSpaceWriteLeaseContract(unittest.TestCase):
         clear = function_body(SOURCE, "void AddressSpaceClearUserMappings(")
         self.assertIn("AddressSpaceHasWriteLeases", clear)
         self.assertIn("SchedYield", clear)
-        release = function_body(SOURCE, "void AddressSpaceRelease(AddressSpace* as)")
-        self.assertIn("AddressSpaceRelease with live write lease", release)
+        for entry in ("void AddressSpaceRelease(AddressSpace* as)", "void AddressSpaceReleaseAsLastOwner(AddressSpace* as)"):
+            self.assertIn("DestroyAddressSpace(as)", function_body(SOURCE, entry))
+        destroy = function_body(SOURCE, "void DestroyAddressSpace(AddressSpace* as)\n{")
+        self.assertIn("AddressSpaceRelease with live write lease", destroy)
 
 
 if __name__ == "__main__":

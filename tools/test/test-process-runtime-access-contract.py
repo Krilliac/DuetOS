@@ -230,7 +230,7 @@ case SYS_VM_FREE: { return; }
             "ProcessDropOwnedProcessHandles(p)",
             "JobDrainOwned(process_key)",
             "DetachAllWin32SectionRows(p, &section_drain)",
-            "AddressSpaceRelease(p->as)",
+            "AddressSpaceReleaseAsLastOwner(p->as)",
             "p->as = nullptr",
             "HandleTableDrain(p->kobj_handles)",
             "StdinFocusClearIf(p)",

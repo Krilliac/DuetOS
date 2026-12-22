@@ -161,7 +161,7 @@ class ServiceProcessEndpointTeardownContract(unittest.TestCase):
             "const ProcessKey process_key = ProcessKeySnapshot(p)",
             "ServiceEndpointIngressCancelProcessKernel(process_key)",
             "TransferAcceptedServiceEndpointOwners(process_key)",
-            "mm::AddressSpaceRelease(p->as)",
+            "mm::AddressSpaceReleaseAsLastOwner(p->as)",
             "HandleTableDrain(p->kobj_handles)",
         )
         self.assertEqual(teardown.count("HandleTableDrain(p->kobj_handles)"), 1)
@@ -195,7 +195,7 @@ class ServiceProcessEndpointTeardownContract(unittest.TestCase):
             "arch::Sti()",
             "DriveServiceRuntimeMaintenance()",
             "SpinLockAcquire(g_sched_lock)",
-            "if (service_runtime_work_pending)",
+            "if (service_runtime_work_pending || exits_deferred)",
             "SpinLockRelease(g_sched_lock, wait_flags)",
             "SchedSleepTicks(1)",
             "WaitQueueBlockCurrentLocked(&g_reaper_wq)",

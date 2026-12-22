@@ -1939,6 +1939,10 @@ struct Process
     };
     Process* linux_parent;
     u64 linux_parent_pid;
+    // Link and next report time while the exit waits for an address-space
+    // reference (ProcessDeferExitFromReaper). Reaper only.
+    Process* exit_deferred_next;
+    u64 exit_deferred_report_tick;
     // Linux group exit status, write-once, as ONE atomic word so a reader
     // never sees "published" without the status: bit 31 published, bit 30
     // killed by a signal, bits 8..14 the signal, bits 0..7 the exit code.
@@ -2457,6 +2461,18 @@ bool ProcessRunPublicationGateAtSchedulerPublication(Process* process);
 /// The reaper keeps a strong reference for the entire call and holds no
 /// scheduler or Process runtime-admission lock while invoking it.
 void ProcessCompleteExitFromReaper(Process* process);
+
+/// Reaper only, before ProcessCompleteExitFromReaper. If somebody still holds a
+/// short reference on the address space (a truncate, a debugger read), keep the
+/// process for later and return true: the holder may be suspended, and waiting
+/// for it here would stop every other exit. Takes its own Process reference.
+/// The process stays Exiting with its resources until the retry completes it.
+bool ProcessDeferExitFromReaper(Process* process);
+
+/// Reaper only, once per pass. Complete the deferred exits whose address space
+/// is free by now and signal their exit waiters. Returns true while any is
+/// left; the reaper then polls instead of blocking.
+bool ProcessRetryDeferredExitsFromReaper();
 
 /// Drop a strong identity reference. Exited references retain only the inert
 /// Process header; their last release frees that header without re-running

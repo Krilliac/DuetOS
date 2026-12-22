@@ -79,6 +79,7 @@ constexpr ProbeRow kProbeTable[] = {
     {ProbeId::kSmpApRefused, "arch.smp_ap_refused", ProbeArm::ArmedLog},
     {ProbeId::kBootSlotEspUnselected, "fs.boot_slot_esp_unselected", ProbeArm::ArmedLog},
     {ProbeId::kIommuDmaFault, "iommu.dma_fault", ProbeArm::ArmedLog},
+    {ProbeId::kAsReleaseStalled, "mm.as_release_stalled", ProbeArm::ArmedLog},
 };
 static_assert(sizeof(kProbeTable) / sizeof(kProbeTable[0]) == static_cast<u64>(ProbeId::kCount),
               "kProbeTable size must match ProbeId::kCount — add a row for every enum entry");
