@@ -1,8 +1,9 @@
 /*
  * DuetOS — TCP v1 periodic timer.
  *
- * Spawned as a kernel task by tcp::Init. Sleeps kTimerTickMs ms,
- * grabs the global net-stack lock, walks every TCB, and fires:
+ * Spawned as a kernel task by tcp::Init. While any connection exists it
+ * sleeps kTimerTickMs ms at a time, grabs g_tcb_lock, walks every TCB, and
+ * fires (with no connection it parks, see TcpTimerEntry):
  *   - retransmits when rtx_deadline expired
  *   - the delayed-ACK timer
  *   - TIME_WAIT expiry → DropTcb
@@ -275,10 +276,40 @@ void TimerTick()
 namespace
 {
 
+// Parked tcp-timer task. `g_timer_seq` moves before every wake (atomic).
+constinit sched::WaitQueue g_timer_wait = {};
+constinit u64 g_timer_seq = 0;
+
+// Backstop for a slot that went live without MarkTcbLive (the in-kernel
+// self-tests build theirs by hand).
+constexpr u64 kTimerParkMs = 1000;
+
+// True when some connection may need a deadline served. A listener has none.
+bool AnyConnectionLive()
+{
+    using namespace internal;
+    const auto flags = sync::SpinLockAcquire(g_tcb_lock);
+    bool live = false;
+    for (u32 i = 0; i < kTcbCap && !live; ++i)
+        live = g_tcbs[i].in_use && !g_tcbs[i].is_listener;
+    sync::SpinLockRelease(g_tcb_lock, flags);
+    return live;
+}
+
 void TcpTimerEntry(void*)
 {
     while (true)
     {
+        // Sampled before the table is read: a connection made after the scan
+        // moves the sequence, so the park below returns at once.
+        const u64 observed = __atomic_load_n(&g_timer_seq, __ATOMIC_ACQUIRE);
+        if (!AnyConnectionLive())
+        {
+            const auto woke = sched::WaitQueueBlockIfSequenceUnchangedTimeoutCancellable(
+                &g_timer_wait, &g_timer_seq, observed, internal::MsToTicks(kTimerParkMs));
+            if (woke == sched::WaitQueueBlockResult::TimedOut)
+                continue;
+        }
         sched::SchedSleepTicks(internal::MsToTicks(kTimerTickMs));
         TimerTick();
     }
@@ -288,6 +319,13 @@ void TcpTimerEntry(void*)
 
 namespace internal
 {
+
+void MarkTcbLive(Tcb& t)
+{
+    t.in_use = true;
+    (void)__atomic_add_fetch(&g_timer_seq, 1ULL, __ATOMIC_RELEASE);
+    (void)sched::WaitQueueWakeAll(&g_timer_wait);
+}
 
 void StartTimerTask()
 {

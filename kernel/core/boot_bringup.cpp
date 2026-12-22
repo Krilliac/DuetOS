@@ -2875,6 +2875,9 @@ void BootBringupDevices(bool force_net_smoke)
     SerialWrite("[boot] Detecting NICs.\n");
     if (!duetos::drivers::net::NetInit())
         SerialWrite("[boot] NIC registry unavailable (transition or quarantined teardown).\n");
+    // Stop and start the network drivers twice (tools/test/e1000e-msix-smoke.py).
+    if (duetos::core::CmdlineContains(duetos::core::FindBootCmdline(0), "nic-restart-selftest"))
+        duetos::drivers::net::NetRestartSelfTest();
     // drivers/net fault domain self-registers via
     // KERNEL_INITCALL(Drivers, "drivers/net.module", ...) in
     // `kernel/drivers/net/net.cpp`.

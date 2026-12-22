@@ -1376,6 +1376,11 @@ jobs:
     #     pixels of each point.
     #   pcie-aer-smoke.sh: errors injected into an e1000e behind a root port
     #     are logged once per burst with the device and class, then cleared.
+    #   idle-wakes-smoke.sh: interrupt-capable driver tasks sleep on an idle
+    #     desktop (wakes per 5 s beat); its leg also runs serial-paste-smoke.py
+    #     (COM1 paste + echo latency, also after S3), guard-prompt-serial-smoke.py (a COM1
+    #     admin answers the image guard) and e1000e-msix-smoke.py (ARP latency,
+    #     two NIC restarts, the polling switch).
     # installer-uefi-boot-smoke.sh needs a kernel built with
     # DUETOS_INSTALLER_KERNEL_EMBED=ON, so it has its own job below.
     # Every smoke exits 2 when a prerequisite is missing. This job installs
@@ -1418,6 +1423,7 @@ jobs:
           - usb-net-hotplug-smoke.sh
           - usb-tablet-smoke.sh
           - pcie-aer-smoke.sh
+          - idle-wakes-smoke.sh
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/build-cache
@@ -1504,6 +1510,17 @@ jobs:
             echo "::error::${{ matrix.smoke }} exited $rc (2 = environment skip; this job provisions everything, so a skip is a failure)"
           fi
           exit "$rc"
+      - name: Serial and NIC receive paths
+        if: matrix.smoke == 'idle-wakes-smoke.sh'
+        env:
+          DUETOS_PRESET: x86_64-debug
+          DUETOS_TIMEOUT: '600'
+        run: |
+          python3 tools/test/serial-paste-smoke.py
+          SERIAL_AFTER_S3=1 python3 tools/test/serial-paste-smoke.py
+          python3 tools/test/guard-prompt-serial-smoke.py
+          NIC_RESTART=1 python3 tools/test/e1000e-msix-smoke.py
+          NIC_MODE=poll python3 tools/test/e1000e-msix-smoke.py
       - name: Upload smoke logs
         if: always()
         uses: actions/upload-artifact@v4
@@ -1518,6 +1535,11 @@ jobs:
             build/x86_64-debug/iommu-smoke-*.log
             build/x86_64-debug/smoke-top-page.log
             build/x86_64-debug/mmio-restart-smoke.log
+            build/x86_64-debug/idle-wakes-smoke.log
+            build/x86_64-debug/serial-paste-smoke.log
+            build/x86_64-debug/serial-paste-s3-smoke.log
+            build/x86_64-debug/guard-prompt-serial-smoke.log
+            build/x86_64-debug/e1000e-msix-smoke.log
             ${{ runner.temp }}/smoke-work/**/*.log
             ${{ runner.temp }}/smoke-work/**/*.txt
           retention-days: 7

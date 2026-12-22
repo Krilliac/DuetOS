@@ -124,6 +124,12 @@ struct NicInfo
 /// Stable MMIO mappings remain owned by the bounded BDF/BAR cache.
 ::duetos::core::Result<void> NetShutdown();
 
+/// Boot smoke only (`nic-restart-selftest` on the cmdline): stop and start the
+/// network drivers twice and check that every NIC comes back and no interrupt
+/// vector leaks. Prints one PASS / FAIL line. Boot thread, before other
+/// drivers bind vectors concurrently.
+void NetRestartSelfTest();
+
 /// S3 suspend hooks across all live NIC backends (e1000, PCnet, virtio-net).
 /// Refuses cleanly if any NIC operation/TX is in flight or an online backend
 /// lacks an S3 restore path. Resume re-initializes controllers over existing

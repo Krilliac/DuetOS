@@ -2140,7 +2140,7 @@ class SerialSentinelLineAtomicityContract(unittest.TestCase):
         # The guard holds the serial lock with interrupts off; the TX self-test
         # after the line takes the driver's locks and does MMIO.
         net = (ROOT / "kernel/drivers/net/net.cpp").read_text(encoding="utf-8")
-        after = net.split('arch::SerialWrite(" mode=poll\\n");', 1)[1]
+        after = net.split('arch::SerialWrite(ctx->msix_vector != 0 ? " mode=msix\\n" : " mode=poll\\n");', 1)[1]
         self.assertEqual(after.split()[0], "}")
 
     def test_iommu_refusal_lines_go_through_the_guarded_helper(self) -> None:

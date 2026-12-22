@@ -3,9 +3,9 @@
 // real functions extracted from the TU and compiled over faked port I/O.
 //
 // Covers kernel TU: kernel/security/guard.cpp (FlushPromptInput,
-// PromptUser), kernel/arch/x86_64/serial.cpp (SerialReadByteNonblocking) and
+// PromptUser), kernel/arch/x86_64/serial.cpp (the COM1 receive path) and
 // kernel/arch/x86_64/serial.h (SerialLsrRxReady). The CMake block extracts
-// the three functions with host_kernel_function and generates a shim
+// the functions with host_kernel_function and generates a shim
 // arch/x86_64/cpu.h that declares Inb out of line, so the test owns every
 // port read: a 16550 at 0x3F8 with a receive queue, or no UART at all (every
 // COM1 port reads 0xFF, the floating ISA bus). The PS/2 keyboard is a faked
@@ -30,11 +30,16 @@
 //      does not arm; release bytes between keys do not disturb an answer.
 //   5. No session / non-admin / drsh admin / login gate up: suppressed
 //      without a prompt. A session change during the prompt denies.
+//   6. With the receive interrupt armed and the shell pump live, a COM1
+//      session still answers, whichever task prompts, and no byte typed at
+//      the prompt reaches the shell. RED while the prompt read the UART
+//      directly: the interrupt had already moved the answer into the ring.
 
 #include "host_test_helper.h"
 
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/serial.h"
+#include "arch/x86_64/serial_rx_ring.h"
 #include "arch/x86_64/timer.h"
 #include "drivers/input/hid_console.h"
 #include "drivers/input/ps2kbd.h"
@@ -42,6 +47,7 @@
 #include "security/guard.h"
 #include "security/guard_boot_policy.h"
 #include "security/login.h"
+#include "sync/spinlock.h"
 #include "time/tick.h"
 
 #include <algorithm>
@@ -86,6 +92,9 @@ u64 g_bump_generation_at = 0; // 0 = never; else the session changes at this tic
 u32 g_modal_draws = 0;
 bool g_active_during_modal = false;
 std::string g_decision;
+bool g_rx_irq_armed = false;   // the COM1 receive interrupt moves bytes into the ring at once
+bool g_pump_task_runs = false; // the shell pump is another task than the prompting one
+std::string g_shell;           // every byte the shell pump took
 
 void Release()
 {
@@ -106,8 +115,19 @@ void Release()
     }
 }
 
+} // namespace
+
+namespace duetos::security
+{
+void ResetRx(); // the receive path's state, defined with it below
+}
+
+namespace
+{
+
 void Reset(AuthChannel channel)
 {
+    duetos::security::ResetRx();
     g_script.clear();
     g_next = 0;
     g_com1.clear();
@@ -161,6 +181,23 @@ static_assert(duetos::arch::SerialLsrRxReady(0x01));
 
 } // namespace
 
+namespace duetos::sync
+{
+// One thread: the fake only proves that no path takes the lock twice.
+bool g_lock_held = false;
+IrqFlags SpinLockAcquire(SpinLock&)
+{
+    EXPECT_FALSE(g_lock_held);
+    g_lock_held = true;
+    return {0};
+}
+void SpinLockRelease(SpinLock&, IrqFlags)
+{
+    EXPECT_TRUE(g_lock_held);
+    g_lock_held = false;
+}
+} // namespace duetos::sync
+
 namespace duetos::arch
 {
 u8 Inb(u16 port)
@@ -190,21 +227,40 @@ void SerialWrite(const char* s)
 {
     g_serial_out += s;
 }
+
+// serial.cpp's receive state and register offsets, which the extracted functions use.
+constexpr u16 kRegData = 0;
+constexpr u16 kRegLineStatus = 5;
+constexpr u32 kRxPumpBudget = 64;
+duetos::sync::SpinLock g_rx_lock{};
+SerialRxRing g_rx_ring{};
+bool g_rx_captured = false;
+
+#include "gp_rx_fill.inc"
+#include "gp_rx_next.inc"
+#include "gp_rx_pump.inc"
+#include "gp_serial_rx_take.inc"
+#include "gp_serial_read_byte.inc"
+#include "gp_serial_capture_begin.inc"
+#include "gp_serial_capture_end.inc"
+
+// serial_input.cpp's drain loop, with the shell replaced by a string.
+void RunShellPump()
+{
+    for (i32 b = SerialRxTake(); b >= 0; b = SerialRxTake())
+        g_shell += static_cast<char>(b);
+}
+
 u64 TimerTicks()
 {
     const u64 now = g_now++;
     Release();
+    if (g_rx_irq_armed)
+        RxPump();
+    if (g_pump_task_runs)
+        RunShellPump();
     return now;
 }
-
-namespace
-{
-// serial.cpp's register offsets, which SerialReadByteNonblocking uses.
-constexpr u16 kRegData = 0;
-constexpr u16 kRegLineStatus = 5;
-} // namespace
-
-#include "gp_serial_read_byte.inc"
 } // namespace duetos::arch
 
 namespace duetos::drivers::input
@@ -301,6 +357,15 @@ void DrawModalDecision(const char* what, u32)
 
 } // namespace
 
+void ResetRx()
+{
+    arch::g_rx_ring = arch::SerialRxRing{};
+    arch::g_rx_captured = false;
+    g_rx_irq_armed = false;
+    g_pump_task_runs = false;
+    g_shell.clear();
+}
+
 PromptChoice RunPrompt()
 {
     const ImageDescriptor desc{ImageKind::WindowsPE, "evil.exe", nullptr, 0};
@@ -310,6 +375,7 @@ PromptChoice RunPrompt()
     report.findings[0] = Finding{kFindingPeSuspicious, "test"};
     const PromptChoice choice = PromptUser(desc, report, 0);
     EXPECT_FALSE(g_prompt_active);       // RAII guard cleared on every exit
+    EXPECT_FALSE(arch::g_rx_captured);   // COM1 belongs to the shell again
     EXPECT_EQ(g_foreign_port_reads, 0u); // only COM1's ports are ever read
     return choice;
 }
@@ -323,9 +389,12 @@ PromptChoice RunPromptWhileAnotherIsUp()
     report.finding_count = 1;
     report.findings[0] = Finding{kFindingPeSuspicious, "test"};
     g_prompt_active = true; // the other prompt
+    arch::g_rx_captured = true;
     const PromptChoice choice = PromptUser(desc, report, 0);
     EXPECT_TRUE(g_prompt_active); // still the other prompt's
+    EXPECT_TRUE(arch::g_rx_captured);
     g_prompt_active = false;
+    arch::g_rx_captured = false;
     return choice;
 }
 
@@ -546,6 +615,62 @@ void TestAuthority()
     EXPECT_TRUE(g_decision == "*** DENIED: NO ADMIN SESSION ***");
 }
 
+// The state every boot is in once somebody can be logged in: the interrupt fills
+// the ring and the shell pump is its other reader.
+void TestComPromptWithReceiveInterrupt()
+{
+    using duetos::arch::RunShellPump;
+    for (const bool other_task : {false, true}) // `peexec` on the pump task, then a loader thread
+    {
+        const auto arm = [other_task](AuthChannel channel)
+        {
+            Reset(channel);
+            g_rx_irq_armed = true;
+            g_pump_task_runs = other_task;
+        };
+
+        arm(AuthChannel::Serial);
+        Type(kCom1, "y\r", 300);
+        EXPECT_TRUE(RunPrompt() == PromptChoice::AllowOnce);
+        EXPECT_TRUE(OutHas("y (serial)\n[guard] admin ALLOWED once"));
+        RunShellPump();
+        EXPECT_TRUE(g_shell.empty());
+
+        // Typed ahead: neither an answer nor a command.
+        arm(AuthChannel::Serial);
+        g_com1.push_back('n');
+        duetos::arch::RxPump();
+        g_com1.push_back('n');
+        EXPECT_TRUE(RunPrompt() == PromptChoice::Deny);
+        EXPECT_TRUE(OutHas("[guard] prompt timeout: default-deny"));
+        RunShellPump();
+        EXPECT_TRUE(g_shell.empty());
+
+        // The Enter that arrives with the `n` belongs to the prompt too.
+        arm(AuthChannel::Serial);
+        Type(kCom1, "n\r", 300, 0);
+        EXPECT_TRUE(RunPrompt() == PromptChoice::Deny);
+        EXPECT_TRUE(OutHas("n (serial)\n[guard] user DENIED"));
+        RunShellPump();
+        EXPECT_TRUE(g_shell.empty());
+
+        // A local session's prompt still drains COM1 and ignores it.
+        arm(AuthChannel::Local);
+        Type(kCom1, "y\r", 300);
+        EXPECT_TRUE(RunPrompt() == PromptChoice::Deny);
+        EXPECT_TRUE(OutHas("[guard] prompt timeout: default-deny"));
+        RunShellPump();
+        EXPECT_TRUE(g_shell.empty());
+
+        // Afterwards COM1 types into the shell again.
+        g_com1.push_back('l');
+        duetos::arch::RxPump();
+        g_com1.push_back('s'); // its interrupt was lost
+        RunShellPump();
+        EXPECT_TRUE(g_shell == "ls");
+    }
+}
+
 } // namespace
 
 int main()
@@ -557,5 +682,6 @@ int main()
     TestChannelAttribution();
     TestFlushAndQuietPeriod();
     TestAuthority();
+    TestComPromptWithReceiveInterrupt();
     return duetos_host_test::finish_main("guard_prompt_gp");
 }

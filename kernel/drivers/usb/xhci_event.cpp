@@ -435,6 +435,17 @@ EventRouteResult EventRingPopRouted(Runtime& rt, EventClaimFn claim, void* ctx, 
     return EventRouteResult::Dropped;
 }
 
+bool XhciRearmEventInterrupt(Runtime& rt)
+{
+    XhciSpinLockGuard evt_guard(rt.evt_lock);
+    if (XhciIsControllerGone(rt) || rt.intr0 == nullptr || rt.evt_ring == nullptr || rt.evt_idx >= rt.evt_slots)
+        return false;
+    // Same dequeue pointer, EHB (bit 3) written as 1 to clear it.
+    WriteMmio64(rt.intr0, /*kIntrErdpLo=*/0x18, (rt.evt_phys + u64(rt.evt_idx) * sizeof(Trb)) | (1ull << 3));
+    const volatile u32* const control = &rt.evt_ring[rt.evt_idx].control;
+    return (*control & 1u) == (rt.evt_cycle & 1u);
+}
+
 bool WaitEvent(Runtime& rt, u64 expect_phys, u32 expect_type, Trb* out, u64 iters)
 {
     if (XhciIsControllerGone(rt) || rt.evt_ring == nullptr || rt.evt_slots == 0)

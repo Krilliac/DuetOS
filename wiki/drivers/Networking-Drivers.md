@@ -12,7 +12,7 @@ Several NIC paths feed the same kernel net stack today:
 
 | Driver | Path | Maturity |
 |--------|------|----------|
-| Intel e1000 / e1000e (wired) | `kernel/drivers/net/net.cpp` | v0 — packet-I/O profiles enabled only for QEMU identities `8086:100E` and `8086:10D3`; restart QEMU proof pending |
+| Intel e1000 / e1000e (wired) | `kernel/drivers/net/net.cpp` | v0 — packet-I/O profiles enabled only for QEMU identities `8086:100E` and `8086:10D3`; restart proven in QEMU (`tools/test/e1000e-msix-smoke.py`, `NIC_RESTART=1`); 10D3 receives by MSI-X, 100E polls |
 | Realtek RTL8125 / Killer E3000 / RTL8126 (wired) | `kernel/drivers/net/rtl8125.cpp` | v0 — vendor `10EC`, any board-vendor subsystem ID and revision; polled rings; not yet proven on real silicon |
 | Intel I219 / I210 / I350 / I225 / I226 (wired) | `kernel/drivers/net/intel_wired.cpp` | detection, MAC and link status only; no TX/RX, so no networking |
 | AMD PCnet (wired) | `kernel/drivers/net/pcnet.cpp` | v0 — exact `1022:2000` profile with restart-safe polled packet I/O; QEMU runtime proof pending |
@@ -96,6 +96,12 @@ properties, pinned by `tests/host/test_nic_ids.cpp` and
   writes. They classify to their own inventory-only family tags. Unknown
   Intel IDs also stay inventory-only — the safe failure mode is "no
   driver", never "wrong-register writes".
+- **Receive on `10D3`:** MSI-X entry 0 wakes `e1000-rx-poll`, which sleeps on
+  the [shared gate](Virtio.md#idle-sleep-of-the-interrupt-driven-tasks) with a
+  1 s safety timeout and goes back to a tick poll if an interrupt is lost.
+  `e1000-msix=0` on the cmdline forces the poll, for a board whose MSI-X
+  misbehaves; `100E` has no MSI-X and always polls. The online line ends in
+  `mode=msix` or `mode=poll`. Not yet run on a physical 82574L.
 - **Wireless candidate tags identify upstream backends**, not operational
   drivers. Realtek's 33 current PCI candidates split into `rtlwifi`, `rtw88`,
   and `rtw89`; rtl8192se uses BAR1 while the other current Realtek PCI modules

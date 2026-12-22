@@ -1177,6 +1177,15 @@ and fibers have all landed — see [PE Loader](../subsystems/PE-Loader.md),
 - **Power management (residuals):** SeaBIOS S3 (including NVMe/AHCI/NIC
   quiesce+resume and SMP AP park/resume) is live; UEFI/OVMF S3 resume is
   unproven (OVMF never re-enters the waking vector) and S0ix is untouched.
+- **PCI config space is not restored after S3 (found 2026-12-21, a-pollers):**
+  under SeaBIOS the wake resets the chipset, so the ECAM window is gone and
+  every config read returns 0, vendor IDs included; the BARs are cleared too.
+  The e1000 stays down after the wake (`S3 resume: controller did not come
+  back`), which contradicts "NIC resume is live" above, and NVMe / AHCI
+  config access runs into the same reads. Needs a PCI core save/restore
+  (host bridge PCIEXBAR through 0xCF8, then BARs, command, MSI-X control)
+  before the device participants resume. PROOF: `NIC_AFTER_S3=1 python3
+  tools/test/e1000e-msix-smoke.py` passes (it fails today, in poll mode too).
 - **S3 resume participants for xHCI, HDA, display, virtio-blk, SDHCI,
   USB4, the IOMMU and the TPM:** each now vetoes S3 (`VetoScope::S3Only`,
   `kernel/power/suspend_vetoes.cpp`), so UI Sleep refuses by name on any

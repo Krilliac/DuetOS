@@ -6944,7 +6944,7 @@ endif()
 target_link_libraries(test_auth_snapshot_as PRIVATE Threads::Threads)
 
 # gp (guard prompt): kernel/security/guard.cpp FlushPromptInput + PromptUser and
-# kernel/arch/x86_64/serial.cpp SerialReadByteNonblocking extracted from their TUs and
+# kernel/arch/x86_64/serial.cpp's COM1 receive path extracted from their TUs and
 # compiled over faked port I/O (a generated arch/x86_64/cpu.h declares Inb out of line)
 # and a faked PS/2 scan-code ring: with no UART (LSR reads 0xFF) a local admin answers
 # from the keyboard and COM1's data register is never read; channel attribution, the
@@ -6965,7 +6965,15 @@ if(NOT MSVC)
     target_include_directories(test_guard_prompt_gp BEFORE PRIVATE "${_gp_shim}")
     host_kernel_function(guard_prompt_gp security/guard.cpp "void FlushPromptInput" gp_flush_prompt_input)
     host_kernel_function(guard_prompt_gp security/guard.cpp "PromptChoice PromptUser" gp_prompt_user)
+    host_kernel_function(guard_prompt_gp arch/x86_64/serial.cpp "void RxFill" gp_rx_fill)
+    host_kernel_function(guard_prompt_gp arch/x86_64/serial.cpp "i32 RxNext" gp_rx_next)
+    host_kernel_function(guard_prompt_gp arch/x86_64/serial.cpp "void RxPump" gp_rx_pump)
+    host_kernel_function(guard_prompt_gp arch/x86_64/serial.cpp "i32 SerialRxTake" gp_serial_rx_take)
     host_kernel_function(guard_prompt_gp arch/x86_64/serial.cpp "i32 SerialReadByteNonblocking" gp_serial_read_byte)
+    host_kernel_function(guard_prompt_gp arch/x86_64/serial.cpp "void SerialRxCaptureBegin" gp_serial_capture_begin)
+    host_kernel_function(guard_prompt_gp arch/x86_64/serial.cpp "void SerialRxCaptureEnd" gp_serial_capture_end)
+    host_kernel_function(seal_console_sc arch/x86_64/serial.cpp "void RxFill" sc_rx_fill)
+    host_kernel_function(seal_console_sc arch/x86_64/serial.cpp "i32 RxNext" sc_rx_next)
     host_kernel_function(seal_console_sc arch/x86_64/serial.cpp "i32 SerialReadByteNonblocking" sc_serial_read_byte)
     file(READ "${CMAKE_CURRENT_SOURCE_DIR}/../../kernel/security/guard.cpp" _gp_guard_src)
     foreach(_gp_mirror
@@ -12482,3 +12490,13 @@ add_host_test(aml_namespace_ready)
 host_kernel_function(aml_namespace_ready acpi/aml.cpp "void AmlNamespaceBuild" anr_build)
 host_kernel_function(aml_namespace_ready acpi/aml.cpp "::duetos::core::Result<void> AmlNamespaceShutdown" anr_shutdown)
 host_kernel_function(aml_namespace_ready acpi/aml.cpp "bool AmlNamespaceReady" anr_ready)
+# a-pollers: per-task wake-up rate table behind the heartbeat's task_wakes_top line (kernel/diag/wake_rate.h).
+add_host_test(wake_rate)
+# a-pollers: sleep gate of the interrupt-driven driver tasks (kernel/drivers/irq_poll_gate.h + irq_poll_policy.h).
+add_host_test(irq_poll_gate)
+# a-pollers: COM1 receive ring between the UART interrupt and the serial-input task.
+add_host_test(serial_rx_ring)
+# a-pollers: tcp-timer parks without connections and still serves a deadline armed while parked. Includes the real tcp_timer.cpp.
+add_host_test(tcp_timer_park)
+target_include_directories(test_tcp_timer_park PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel")
+target_compile_definitions(test_tcp_timer_park PRIVATE DUETOS_HOST_TEST=1)

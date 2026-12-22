@@ -4,6 +4,7 @@
 #include "arch/x86_64/serial.h"
 #include "arch/x86_64/traps.h"
 #include "core/panic.h"
+#include "drivers/irq_poll_gate.h"
 #include "drivers/net/wireless_watch.h"
 #include "drivers/pci/pci.h"
 #include "log/klog.h"
@@ -55,7 +56,6 @@ constexpr u32 kRxBuffersPerFrame = static_cast<u32>(mm::kPageSize / contract::kR
 static_assert(kRxBuffersPerFrame != 0);
 static_assert(contract::kRxSlots % kRxBuffersPerFrame == 0);
 constexpr u32 kRxFrames = contract::kRxSlots / kRxBuffersPerFrame;
-constexpr u32 kRxPollSleepTicks = 1;
 constexpr u32 kRxPollBudget = 16;
 constexpr u64 kInterruptEnable = 1ULL << 9;
 
@@ -108,7 +108,7 @@ struct NetState
     mm::PhysAddr rx_buffer_phys[contract::kRxSlots];
     u8* rx_buffer_virt[contract::kRxSlots];
     u32 rx_posted_mask;
-    sched::WaitQueue rx_wait;
+    irq_poll::Gate rx_gate; // RX worker sleep; signalled by the MSI-X handler
     u8 irq_vector;
     u64 irq_notifications;
 };
@@ -149,7 +149,7 @@ constinit NetState g_net = {
     .rx_buffer_phys = {},
     .rx_buffer_virt = {},
     .rx_posted_mask = 0,
-    .rx_wait = {},
+    .rx_gate = {},
     .irq_vector = 0,
     .irq_notifications = 0,
 };
@@ -728,7 +728,7 @@ u32 DrainRx(NetState& state, u32 budget)
 void VirtioNetIrqHandler()
 {
     __atomic_fetch_add(&g_net.irq_notifications, 1ULL, __ATOMIC_RELAXED);
-    sched::WaitQueueWakeAll(&g_net.rx_wait);
+    irq_poll::GateSignalIrq(g_net.rx_gate);
 }
 
 void RxPollEntry(void* context)
@@ -740,24 +740,23 @@ void RxPollEntry(void* context)
     if (generation == 0)
         return;
 
+    irq_poll::GateOpen(state->rx_gate, state->irq_vector != 0);
     while (driver_lifetime::DriverWorkerLeaseShouldRun(&state->rx_worker, generation))
     {
+        irq_poll::GateBeginPass(state->rx_gate);
         const u32 processed = DrainRx(*state, kRxPollBudget);
         if (processed == kRxPollBudget)
             continue;
         if (!driver_lifetime::DriverWorkerLeaseShouldRun(&state->rx_worker, generation))
             break;
-        if (state->irq_vector != 0)
-            (void)sched::WaitQueueBlockTimeout(&state->rx_wait, kRxPollSleepTicks);
-        else
-            sched::SchedSleepTicks(kRxPollSleepTicks);
+        irq_poll::GateSleep(state->rx_gate, processed != 0, "drivers/virtio/net");
     }
     (void)driver_lifetime::DriverWorkerLeaseAcknowledge(&state->rx_worker, generation);
 }
 
 bool WaitForJoins(NetState& state, u64 worker_generation)
 {
-    sched::WaitQueueWakeAll(&state.rx_wait);
+    irq_poll::GateSignal(state.rx_gate);
     bool worker_joined = worker_generation == 0;
     bool operations_drained = false;
     for (u32 waited = 0; waited <= contract::kJoinBudgetTicks; ++waited)
@@ -767,7 +766,7 @@ bool WaitForJoins(NetState& state, u64 worker_generation)
         operations_drained = driver_lifetime::DriverOperationGatePinCount(&state.operations) == 0;
         if (worker_joined && operations_drained)
             return true;
-        sched::WaitQueueWakeAll(&state.rx_wait);
+        irq_poll::GateSignal(state.rx_gate);
         if (waited != contract::kJoinBudgetTicks)
             sched::SchedSleepTicks(1);
     }
@@ -803,7 +802,7 @@ bool RetireUnstartedWorker(NetState& state, u64 generation)
 // MSI-X messages are bus-master writes, so the vector goes back to the pool
 // only once BME is off (or the function is gone). If BME could not be
 // verified off, the vector stays allocated with its handler (which only bumps
-// a counter and wakes rx_wait) so a late message can never reach a new owner.
+// a counter and signals rx_gate) so a late message can never reach a new owner.
 void ReleaseIrqVector(NetState& state, bool device_cannot_signal)
 {
     if (state.irq_vector == 0)
@@ -1290,7 +1289,7 @@ void VirtioNetSuspendResume()
         g_net.dma_published = true;
         // The reset dropped the RX queue's MSI-X route; restore it before
         // DRIVER_OK (the device latches it then). A refused route leaves RX on
-        // the worker's timed poll (it already wakes every kRxPollSleepTicks).
+        // the worker's safety timeout, which notices and polls every tick.
         if (g_net.irq_vector != 0u && !VirtioQueueMsixVectorSet(&g_net.layout, &g_net.rxq, /*msix_entry=*/0u))
             KLOG_WARN_V("drivers/virtio/net", "resume: RX MSI-X route refused; polling, vector",
                         static_cast<u64>(g_net.irq_vector));

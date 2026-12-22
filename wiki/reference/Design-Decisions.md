@@ -19468,3 +19468,33 @@ Rejected:
 - `_CRS` before `_BBN` (the Linux order). The v0 interpreter has no `CreateWordField`, so a `_CRS` method that patches its template would report the unpatched range, usually bus 0. `_CRS` is read when `_BBN` is absent, unreadable or 0.
 - Treating a full namespace table as "root buses unknown" on a machine with one host bridge. Real firmware often declares more than 512 objects, and conventional slots on single-root boards would stop working under `iommu=strict`.
 - Root buses from the ECAM sweep (buses no bridge claims). A forged claim removes its victim from exactly that list.
+
+### Interrupt-driven driver tasks sleep on a shared gate with a 1 s safety timeout (2026-12-21, a-pollers)
+
+- **Decision:** xHCI, virtio-net, virtio-input and virtio-console tasks block through `kernel/drivers/irq_poll_gate.h`: the interrupt handler bumps a sequence before it wakes, and the scheduler re-reads that sequence under its own lock before it blocks. The timeout is 1 s; work found by it with no interrupt counted puts that device on a 1-tick poll until 16 announced passes in a row prove the line again.
+- **Why:** the old waits had to time out every tick because a wake could land between the ring check and the enqueue, so every MSI-X device still woke its task 100 times a second.
+
+Rejected:
+- An untimed block once the race is closed: a controller that drops one interrupt would silence USB input or the network for good.
+- Staying on the 1-tick poll for good after one miss: a single late message would cost the idle machine 100 wakes a second until reboot.
+- Letting klog producers wake the virtio-console worker: they run under arbitrary locks, the scheduler's included. A timer callback looks at the queue instead.
+
+### COM1 input, the klog drain and the TCP timer sleep until there is work (2026-12-21, a-pollers)
+
+- **Decision:** COM1 receive uses ISA IRQ 4 with a ring; the serial-input task keeps a 1 s safety look. The klog doorbell is watched by a cyclic timer callback that wakes `klog-drain`. The TCP timer keeps its 50 ms period while any non-listening TCB is in use and parks otherwise.
+- **Why:** they woke an idle machine 50, 50 and 20 times a second. Serial echo latency fell from about 10 ms to 1 ms.
+
+Rejected:
+- Waking `klog-drain` from the producer: `klog` runs under the scheduler lock too.
+- A next-deadline sleep for the TCP timer: every place that arms a deadline would have to wake the task, and one missed place stalls a connection. A wake at connection creation has four call sites, all through `MarkTcbLive`.
+- Dropping the serial safety look: COM1 is the CI control channel.
+- A prompt that reads the UART itself while the interrupt is on: the interrupt takes the answer first and the shell runs it as a command. Every COM1 read goes through the one ring, and the image guard prompt captures it (`SerialRxCaptureBegin` / `End`) for as long as it is up.
+
+### e1000e (82574L) receives through one MSI-X vector and keeps the poll as fallback (2026-12-21, a-pollers)
+
+- **Decision:** `8086:10D3` binds MSI-X entry 0, maps RX queue 0, TX queue 0 and other causes to it and unmasks only RX queue 0. The handler masks the cause and wakes the worker; the worker clears the cause, drains, unmasks and sleeps on the shared gate. The vector is freed after bus mastering is off and taken again on restart. `e1000-msix=0` forces the old 10 ms poll; `8086:100E` has no MSI-X and always polls.
+- **Why:** an idle NIC cost 100 wakes a second and every received frame waited up to 10 ms (ARP round trip 6.6 ms median, 0.4 ms now).
+
+Rejected:
+- One vector each for RX, TX and link: TX completions are reclaimed on send and the link is read by the health poll, so two of them would only add wakes.
+- Keeping the vector across a restart: `IrqFreeVector` waits for a running handler, so returning it is safe and leaks nothing.

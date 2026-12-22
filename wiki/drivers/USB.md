@@ -116,6 +116,11 @@
   loop (`PollTaskArg::running`), and a task that does not leave keeps its
   controller's frames, per-device pages, and `g_poll_rt[c]` slot
   quarantined (skipped on re-init so the stuck poller cannot UAF).
+  With MSI-X bound the task sleeps until the interrupt, with a 1 s safety
+  timeout ([shared gate](Virtio.md#idle-sleep-of-the-interrupt-driven-tasks)).
+  A pass that popped nothing writes ERDP back with Event Handler Busy set
+  (`XhciRearmEventInterrupt`): the controller raises no further interrupt
+  until that bit is cleared, and another consumer may have popped the event.
   `xhci-restart-selftest` on the cmdline restarts once after bring-up and
   checks every recorded frame came back and the frame-allocator delta
   matches (`[xhci-restart-selftest] PASS freed=N`;
