@@ -179,6 +179,9 @@ struct NfsTransport
     i64 (*read)(void* ctx, u8* buf, u32 len);
     i64 (*write)(void* ctx, const u8* buf, u32 len);
     void* ctx;
+    /// Clock behind the listing time limit (100 Hz ticks). Optional: without it
+    /// a listing has no time limit (loopback and test transports).
+    u64 (*monotonic_ticks)(void* ctx) = nullptr;
 };
 
 // ---------------------------------------------------------------------------
@@ -475,7 +478,9 @@ struct NfsMountInfo
 u32 NfsRegisterMount(const char* name, const char* mount_point, const char* server, const char* export_path,
                      const NfsClient& client, bool read_only = false);
 
-/// Unregister an NFS mount slot.
+/// Unregister an NFS mount slot. Waits for the call in flight on it (a
+/// directory listing stops after its current RPC); later calls on the handle
+/// fail. False for a stale handle. Task context (may sleep).
 bool NfsUnregisterMount(u32 handle);
 
 const NfsMountInfo* NfsGetMount(u32 handle);

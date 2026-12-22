@@ -1712,9 +1712,16 @@ bool NfsSocketSessionTransact(NfsSocketSession* session, const u8* req, usize re
     return true;
 }
 
+static u64 SessionTransportTicks(void* ctx)
+{
+    const auto* s = static_cast<const NfsSocketSession*>(ctx);
+    return (s != nullptr && s->ops.monotonic_ticks != nullptr) ? s->ops.monotonic_ticks(s->ops.ctx) : 0u;
+}
+
 NfsTransport MakeNfsSocketTransport(NfsSocketSession* session)
 {
-    return NfsTransport{&SessionTransportRead, &SessionTransportWrite, session};
+    // An open session has a clock (its ops were checked), see NfsListDirStream.
+    return NfsTransport{&SessionTransportRead, &SessionTransportWrite, session, &SessionTransportTicks};
 }
 
 // ===========================================================================

@@ -153,6 +153,9 @@ struct Smb2Transport
     i64 (*read)(void* ctx, u8* buf, u32 len);
     i64 (*write)(void* ctx, const u8* buf, u32 len);
     void* ctx;
+    /// Clock behind the listing time limit (100 Hz ticks). Optional: without it
+    /// a listing has no time limit (loopback and test transports).
+    u64 (*monotonic_ticks)(void* ctx) = nullptr;
 };
 
 // ---------------------------------------------------------------------------

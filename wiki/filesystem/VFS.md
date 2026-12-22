@@ -167,8 +167,14 @@ and `kernel/net/nfs.cpp`. Both follow the same rules:
   `committed` is `FILE_SYNC` (RFC 1813 3.3.7 requires it); an `UNSTABLE` or
   `DATA_SYNC` reply ends the write there.
 - Directory streams page until the server's end marker (`STATUS_NO_MORE_FILES`,
-  READDIRPLUS `eof`). A reply that makes no progress, or 65536 pages
-  without an end, returns -1 instead of a truncated listing.
+  READDIRPLUS `eof`). A listing the server does not end returns -1 instead
+  of a truncated listing (`kernel/net/netfs_list_guard.h`): a third reply that
+  holds only `.` / `..`, a READDIRPLUS cookie that comes round again, 60 s in
+  total, 65536 pages, a pending kill of the caller, or an unregister.
+- An unregister (`mount -u`) marks the slot as going away, waits for the call
+  in flight and removes it. New calls fail at once and a running listing stops
+  after its current RPC. GAP: a file read or write in flight finishes all its
+  chunks first.
 - Each mount slot has a sleeping lock held across the whole call. A second
   call on a busy mount waits; it fails only if the mount is gone or is
   read-only for a mutation. Calls on different mounts run in parallel,

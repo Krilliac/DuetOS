@@ -1,6 +1,7 @@
 #include "net/nfs.h"
 
 #include "arch/x86_64/serial.h"
+#include "net/netfs_list_guard.h"
 #include "net/netfs_sleep_lock.h"
 #include "debug/probes.h"
 #include "util/compiler.h"
@@ -40,6 +41,9 @@ constexpr u32 kNfsMaxDirPages = 65536u;
 // keeps all stack frames < 2048 B and prevents cross-mount data races).
 u8 g_nfs_mount_io_bufs[kNfsMaxMounts][kDefaultIoBufBytes] = {};
 bool g_nfs_mount_busy[kNfsMaxMounts] = {};
+// Set while NfsUnregisterMount waits for the slot: new calls fail and a running
+// listing stops at its next page. Guarded by g_nfs_mount_lock.
+bool g_nfs_mount_going_away[kNfsMaxMounts] = {};
 // One sleeping lock per mount slot, held by MountSnapshotGuard for the whole
 // operation (transport I/O included). A second caller on a busy slot waits on
 // it instead of failing (BS25). Lock order: slot lock, then g_nfs_mount_lock.
@@ -752,7 +756,8 @@ class MountSnapshotGuard
             // mutation, or marked busy by a reset path: fail, do not wait.
             // A stale handle (an earlier generation of this slot) is unusable.
             const bool usable = g_nfs_mounts[idx].in_use && g_nfs_mount_handles[idx] == handle &&
-                                !g_nfs_mount_busy[idx] && !(require_writable && g_nfs_mounts[idx].read_only);
+                                !g_nfs_mount_busy[idx] && !g_nfs_mount_going_away[idx] &&
+                                !(require_writable && g_nfs_mounts[idx].read_only);
             if (usable)
             {
                 g_nfs_mount_busy[idx] = true;
@@ -3707,19 +3712,36 @@ bool NfsUnregisterMount(u32 handle)
     {
         return false;
     }
-    NfsLockGuard guard(g_nfs_mount_lock);
-    // A stale handle (an earlier generation of this slot) unregisters nothing.
-    if (!g_nfs_mounts[idx].in_use || g_nfs_mount_handles[idx] != handle || g_nfs_mount_busy[idx])
     {
-        return false;
+        NfsLockGuard guard(g_nfs_mount_lock);
+        // A stale handle (an earlier generation of this slot) unregisters nothing.
+        if (!g_nfs_mounts[idx].in_use || g_nfs_mount_handles[idx] != handle)
+        {
+            return false;
+        }
+        g_nfs_mount_going_away[idx] = true;
     }
-    g_nfs_mounts[idx] = NfsMountInfo{};
-    g_nfs_mount_handles[idx] = 0u;
-    if (g_nfs_mount_count > 0u)
+    // The call in flight still uses the slot's wire buffer and the caller's
+    // socket session, which the caller closes after this returns.
+    duetos::net::NetfsSleepLockAcquire(g_nfs_mount_io_locks[idx]);
+    bool removed = false;
     {
-        --g_nfs_mount_count;
+        NfsLockGuard guard(g_nfs_mount_lock);
+        // A second unregister of the same handle may have won while we waited.
+        if (g_nfs_mounts[idx].in_use && g_nfs_mount_handles[idx] == handle)
+        {
+            g_nfs_mounts[idx] = NfsMountInfo{};
+            g_nfs_mount_handles[idx] = 0u;
+            g_nfs_mount_going_away[idx] = false;
+            if (g_nfs_mount_count > 0u)
+            {
+                --g_nfs_mount_count;
+            }
+            removed = true;
+        }
     }
-    return true;
+    duetos::net::NetfsSleepLockRelease(g_nfs_mount_io_locks[idx]);
+    return removed;
 }
 
 const NfsMountInfo* NfsGetMount(u32 handle)
@@ -3768,6 +3790,7 @@ void NfsResetMounts()
         g_nfs_mounts[i] = NfsMountInfo{};
         g_nfs_mount_handles[i] = 0u;
         g_nfs_mount_busy[i] = false;
+        g_nfs_mount_going_away[i] = false;
     }
     g_nfs_fallback_io_busy = false;
     g_nfs_mount_count = 0u;
@@ -3993,6 +4016,13 @@ bool NfsRemoveFile(u32 handle, const char* subpath)
     return NfsRemove(&lease.snap.client, parent_fh, leaf);
 }
 
+// True once NfsUnregisterMount waits for `slot`.
+static bool NfsSlotGoingAway(u32 slot)
+{
+    NfsLockGuard guard(g_nfs_mount_lock);
+    return g_nfs_mount_going_away[slot];
+}
+
 i32 NfsListDirStream(u32 handle, const char* subpath, NfsDirEntryCallback cb, void* cookie)
 {
     MountSnapshotGuard lease{};
@@ -4037,9 +4067,17 @@ i32 NfsListDirStream(u32 handle, const char* subpath, NfsDirEntryCallback cb, vo
     bool ok = true;
     bool complete = false;
     // Page until the server reports eof (BS27). A reply that makes no
-    // progress without eof, or a server that never ends within
-    // kNfsMaxDirPages, yields an incomplete listing: report -1 rather than a
-    // silently truncated success count.
+    // progress without eof, a server that never ends (cookies that come round
+    // again, NetfsListGuard, kNfsMaxDirPages) or an unregister yields an
+    // incomplete listing: report -1 rather than a silently truncated success
+    // count.
+    const NfsTransport& tr = lease.snap.client.transport;
+    duetos::net::NetfsListGuard list_guard(tr.monotonic_ticks, tr.ctx);
+    // Cookies are opaque and need not grow. One earlier cookie, moved forward at
+    // page 1, 2, 4, 8, ..., meets any cycle within a few of its rounds.
+    u64 cycle_cookie = 0u;
+    u32 cycle_pages = 0u;
+    u32 cycle_limit = 1u;
     for (u32 page = 0u; page < kNfsMaxDirPages && !fctx.stopped; ++page)
     {
         u64 next_cookie = dir_cookie;
@@ -4056,9 +4094,16 @@ i32 NfsListDirStream(u32 handle, const char* subpath, NfsDirEntryCallback cb, vo
             complete = true;
             break;
         }
-        if (parsed == 0u || next_cookie == dir_cookie)
+        if (parsed == 0u || next_cookie == dir_cookie || next_cookie == cycle_cookie ||
+            !list_guard.MayContinue(fctx.delivered) || NfsSlotGoingAway(lease.snap.slot_idx))
         {
             break;
+        }
+        if (++cycle_pages == cycle_limit)
+        {
+            cycle_cookie = next_cookie;
+            cycle_pages = 0u;
+            cycle_limit *= 2u;
         }
         dir_cookie = next_cookie;
     }

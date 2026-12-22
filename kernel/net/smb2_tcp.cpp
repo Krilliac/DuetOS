@@ -204,9 +204,15 @@ void Smb2TcpClose(Smb2TcpSession* session)
     session->failed = false;
 }
 
+static u64 TcpTicks(void* ctx)
+{
+    const auto* s = static_cast<const Smb2TcpSession*>(ctx);
+    return (s != nullptr && s->ops.monotonic_ticks != nullptr) ? s->ops.monotonic_ticks(s->ops.ctx) : 0u;
+}
+
 Smb2Transport Smb2TcpTransport(Smb2TcpSession* session)
 {
-    return Smb2Transport{&TcpRead, &TcpWrite, session};
+    return Smb2Transport{&TcpRead, &TcpWrite, session, &TcpTicks};
 }
 
 u32 Smb2TcpMount(Smb2TcpSession* session, const Smb2NetOps& ops, const Smb2TcpMountParams& params,
