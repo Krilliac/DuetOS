@@ -123,7 +123,8 @@ WNetifCtx* WNetifBind(WirelessDevice* wdev, u32 iface_index, const u8 sta_mac[6]
 /// WNetifInjectDecrypted uses for group-addressed frames. `rsc` is the Key RSC
 /// from the EAPOL-Key frame (PN0 first): frames up to it are replays. A key
 /// that is already installed keeps the higher of its floor and `rsc`, so a
-/// repeated handshake message cannot reopen the replay window.
+/// repeated handshake message cannot reopen the replay window; under a new
+/// Key ID it moves there and the old ID stops working.
 /// InvalidArgument for a null pointer or a Key ID outside 1..3.
 ::duetos::core::Result<void> WNetifInstallGroupKey(WNetifCtx* ctx, u8 key_id, const u8 gtk[16], WNetifCipher cipher,
                                                    const u8 rsc[8]);

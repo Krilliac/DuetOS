@@ -275,7 +275,8 @@ cannot scan or connect; elevation is required (see
   non-QoS frames for the software loopback. Group-addressed frames from the AP
   (ARP requests, broadcast DHCP replies, multicast) are decrypted with the GTK
   their Key ID names: `WNetifInstallGroupKey` fills one slot per Key ID 1-3,
-  each with its own replay floor starting at the Key RSC of message 3. Group
+  each with its own replay floor starting at the Key RSC of message 3; a GTK
+  installed again under another Key ID moves there with its floor. Group
   frames under the pairwise key and unicast frames under a GTK are refused, and
   our own broadcasts relayed back by the AP are not injected. **No hardware driver registers a
   `WirelessDevice` yet** — `ath9k_htc` HTC/WMI service bring-up and hardware

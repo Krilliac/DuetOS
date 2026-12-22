@@ -356,6 +356,8 @@ Result<void> WNetifInstallGroupKey(WNetifCtx* ctx, u8 key_id, const u8 gtk[16], 
         floor |= static_cast<u64>(rsc[i]) << (8u * i);
     // A key we already hold keeps its floor, under whichever Key ID it comes
     // back: otherwise a repeated handshake message would let old frames in.
+    // It is then good for the new Key ID only. The ID is not authenticated, so
+    // two slots with one key would accept every frame twice.
     for (const WNetifGroupKey& held : ctx->group_keys)
     {
         if (held.valid && crypto::ConstTimeEqual(held.key, gtk, sizeof(held.key)) && held.pn_seen > floor)
@@ -367,6 +369,13 @@ Result<void> WNetifInstallGroupKey(WNetifCtx* ctx, u8 key_id, const u8 gtk[16], 
     slot.cipher = cipher;
     slot.pn_seen = floor;
     slot.valid = true;
+    for (WNetifGroupKey& other : ctx->group_keys)
+    {
+        if (&other != &slot && other.valid && crypto::ConstTimeEqual(other.key, slot.key, sizeof(slot.key)))
+        {
+            crypto::VolatileZero(&other, sizeof(other));
+        }
+    }
     return Result<void>{};
 }
 
