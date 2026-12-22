@@ -99,8 +99,6 @@ namespace duetos::subsystems::linux
 
 namespace internal
 {
-void LinuxOnThreadExitClearTid();
-void LinuxClearChildTidForExec(u64 tid);
 void LinuxSignalResetForExec(core::Process* p);
 void PosixMqClearNotifyForProcess(u64 owner_pid);
 } // namespace internal
@@ -987,7 +985,7 @@ i64 DoLinuxExecve(arch::TrapFrame* frame, i64 dirfd, u64 user_path, u64 user_arg
     core::LinuxFdCloseOnExec(caller);
     PosixMqClearNotifyForProcess(caller->pid);
     LinuxMsealReleaseProcess(caller->pid);
-    LinuxClearChildTidForExec(sched::CurrentTaskId());
+    sched::SchedLinuxClearChildTidStore(sched::CurrentTask(), 0);
     LinuxSignalResetForExec(caller);
     sched::SchedDropCurrentOwnedUserStack();
     caller->stack = {};
@@ -2472,15 +2470,14 @@ extern "C" void LinuxSyscallDispatch(arch::TrapFrame* frame)
     frame->rax = static_cast<u64>(rv);
 
     // Thread/process exit hooks placed post-switch so `case kSysExit` /
-    // `case kSysExitGroup` keep their exact cooperative-unwind shape:
-    //   1. Clear *clear_child_tid and futex-wake 1 waiter (pthread_join).
-    //   2. The sole remaining task detaches io_uring early.
+    // `case kSysExitGroup` keep their exact cooperative-unwind shape. The sole
+    // remaining task detaches io_uring early. *clear_child_tid is zeroed at the cancellation boundary (sched.cpp
+    // FinalizeCurrentCancellation), which a killed thread passes too.
     // SIGCHLD is not raised here: the kernel's final reap
     // (core::ProcessCompleteExitFromReaper) raises it once every thread of
     // the group is gone, for voluntary exits and signal kills alike.
     if (nr == kSysExit || nr == kSysExitGroup)
     {
-        LinuxOnThreadExitClearTid();
         LinuxSchedOnTaskExit(sched::CurrentTaskId());
         // Only the sole remaining task may tear down process-wide state
         // early. exit_group's siblings are flagged but may still be running

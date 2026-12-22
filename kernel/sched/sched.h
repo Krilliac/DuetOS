@@ -288,6 +288,10 @@ bool SchedCurrentTaskKillPending();
 /// Per-thread Linux blocked signal mask accessors (atomic acquire/release).
 u64 SchedLinuxSigBlocked(const Task* task);
 void SchedLinuxSigBlockedStore(Task* task, u64 mask);
+/// Per-thread clear_child_tid user pointer (set_tid_address,
+/// CLONE_CHILD_CLEARTID; 0 = none). Only the owning thread touches it.
+u64 SchedLinuxClearChildTid(const Task* task);
+void SchedLinuxClearChildTidStore(Task* task, u64 user_ptr);
 /// Per-thread saved blocked mask for rt_sigsuspend / ppoll / pselect6 / epoll_pwait.
 u64 SchedLinuxSigSavedBlocked(const Task* task);
 void SchedLinuxSigSavedBlockedStore(Task* task, u64 mask);

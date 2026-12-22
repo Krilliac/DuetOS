@@ -279,6 +279,16 @@ Host tests: `test_linux_vm_range_walks`, `test_linux_shared_pages`,
 `test_linux_brk_shrink` (the whole `syscall_mm.cpp` on a model address space,
 `linux_mm_rig.h`).
 
+### Threads, signals and children
+
+- *Thread end.* The `clear_child_tid` pointer lives in the `Task`. The
+  cancellation boundary every ring-3 exit and kill passes
+  (`FinalizeCurrentCancellation`) zeroes the word, wakes one futex waiter and
+  drops the thread's `sigaltstack` row (`LinuxOnThreadExitClearTid`), so a
+  killed thread can be joined. The last thread of a process writes nothing.
+
+Host test: `test_linux_clear_tid_per_task`.
+
 ## vDSO
 
 Every Linux ELF process gets a one-page vDSO blob mapped at a

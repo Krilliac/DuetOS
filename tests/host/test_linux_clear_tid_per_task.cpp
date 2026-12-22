@@ -112,21 +112,6 @@ u64 SchedLinuxClearChildTid(const Task* task);
 void SchedLinuxClearChildTidStore(Task* task, u64 user_ptr);
 } // namespace duetos::sched
 
-namespace duetos::sync
-{
-struct SpinLock
-{
-};
-struct IrqFlags
-{
-};
-IrqFlags SpinLockAcquire(SpinLock&)
-{
-    return {};
-}
-void SpinLockRelease(SpinLock&, IrqFlags) {}
-} // namespace duetos::sync
-
 namespace duetos::subsystems::linux::internal
 {
 constexpr u64 kMiscUserHalfMaxExclusive = ::duetos::mm::kUserCanonicalTopExclusive;
@@ -139,18 +124,6 @@ void LinuxSignalReleaseThread(u64, u64 tid)
 {
     g_altstack_released.push_back(tid);
 }
-// The table the fix deletes; the extracted functions name it before the fix.
-constexpr u64 kClearTidCap = 64;
-struct ClearTidSlot
-{
-    bool in_use;
-    u64 tid;
-    u64 pid;
-    u64 user_tid_ptr;
-};
-ClearTidSlot g_clear_tid_slots[kClearTidCap]{};
-sync::SpinLock g_clear_tid_lock;
-#include "lct_register.inc"
 #include "lct_on_thread_exit.inc"
 #include "lct_set_tid_address.inc"
 } // namespace duetos::subsystems::linux::internal

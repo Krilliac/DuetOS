@@ -84,24 +84,6 @@ void WriteMsr(u32 msr, u64 value)
     asm volatile("wrmsr" : : "c"(msr), "a"(lo), "d"(hi));
 }
 
-// Per-TID clear_child_tid ledger (CLONE_CHILD_CLEARTID + set_tid_address).
-// Written to 0 and futex-woken on thread exit so pthread_join unblocks.
-constexpr u64 kClearTidCap = 64;
-struct ClearTidSlot
-{
-    bool in_use;
-    u64 tid;
-    u64 pid;
-    u64 user_tid_ptr;
-};
-ClearTidSlot g_clear_tid_slots[kClearTidCap]{};
-constinit sync::SpinLock g_clear_tid_lock = {
-    .next_ticket = 0,
-    .now_serving = 0,
-    .owner_cpu = 0xFFFFFFFFu,
-    .class_id = sync::kLockClassUnclassified,
-};
-
 // Futex waiter pool. Every blocked waiter owns a slot (`in_use == true`)
 // until it leaves DoFutex; wakers only match `in_use && active` slots,
 // clear `active`, set `woken`, advance `wake_seq` (monotonic forever so
@@ -196,96 +178,35 @@ i32 SignExtend12(u32 v)
 
 } // namespace
 
-void LinuxRegisterClearChildTid(u64 tid, core::Process* proc, u64 user_tid_ptr)
-{
-    if (tid == 0 || proc == nullptr)
-        return;
-    const u64 pid = proc->pid;
-    const sync::IrqFlags flags = sync::SpinLockAcquire(g_clear_tid_lock);
-    u64 free_idx = kClearTidCap;
-    for (u64 i = 0; i < kClearTidCap; ++i)
-    {
-        if (g_clear_tid_slots[i].in_use && g_clear_tid_slots[i].tid == tid)
-        {
-            if (user_tid_ptr == 0)
-            {
-                g_clear_tid_slots[i] = ClearTidSlot{};
-            }
-            else
-            {
-                g_clear_tid_slots[i].pid = pid;
-                g_clear_tid_slots[i].user_tid_ptr = user_tid_ptr;
-            }
-            sync::SpinLockRelease(g_clear_tid_lock, flags);
-            return;
-        }
-        if (!g_clear_tid_slots[i].in_use && free_idx == kClearTidCap)
-            free_idx = i;
-    }
-    if (user_tid_ptr != 0 && free_idx < kClearTidCap)
-    {
-        g_clear_tid_slots[free_idx].in_use = true;
-        g_clear_tid_slots[free_idx].tid = tid;
-        g_clear_tid_slots[free_idx].pid = pid;
-        g_clear_tid_slots[free_idx].user_tid_ptr = user_tid_ptr;
-    }
-    sync::SpinLockRelease(g_clear_tid_lock, flags);
-}
-
-void LinuxClearChildTidForExec(u64 tid)
-{
-    if (tid == 0)
-        return;
-    const sync::IrqFlags flags = sync::SpinLockAcquire(g_clear_tid_lock);
-    for (u64 i = 0; i < kClearTidCap; ++i)
-    {
-        if (g_clear_tid_slots[i].in_use && g_clear_tid_slots[i].tid == tid)
-        {
-            g_clear_tid_slots[i] = ClearTidSlot{};
-            break;
-        }
-    }
-    sync::SpinLockRelease(g_clear_tid_lock, flags);
-}
-
+// The user-visible end of a thread: zero *clear_child_tid and wake one futex
+// waiter (pthread_join), and give back the thread's sigaltstack row. Runs once
+// per thread, on the thread itself, for exit(2) and for every kind of kill
+// (sched.cpp FinalizeCurrentCancellation). May sleep: the user page can be
+// copy-on-write.
 void LinuxOnThreadExitClearTid()
 {
-    const u64 tid = sched::CurrentTaskId();
+    sched::Task* self = sched::CurrentTask();
     core::Process* proc = core::CurrentProcess();
-    u64 ctid_va = 0;
-    const sync::IrqFlags flags = sync::SpinLockAcquire(g_clear_tid_lock);
-    for (u64 i = 0; i < kClearTidCap; ++i)
-    {
-        if (g_clear_tid_slots[i].in_use && g_clear_tid_slots[i].tid == tid)
-        {
-            if (proc != nullptr && g_clear_tid_slots[i].pid == proc->pid)
-                ctid_va = g_clear_tid_slots[i].user_tid_ptr;
-            g_clear_tid_slots[i] = ClearTidSlot{};
-            break;
-        }
-    }
-    sync::SpinLockRelease(g_clear_tid_lock, flags);
+    if (proc == nullptr)
+        return;
+    // The process's fork-inherited sigaltstack and sibling rows are untouched.
+    LinuxSignalReleaseThread(proc->pid, sched::CurrentTaskId());
 
-    // The exiting thread's own sigaltstack slot dies with it; the process's
-    // fork-inherited entry and sibling slots are untouched.
-    if (proc != nullptr)
-        LinuxSignalReleaseThread(proc->pid, tid);
-
-    if (ctid_va != 0 && proc != nullptr && ctid_va < kMiscUserHalfMaxExclusive && (ctid_va & 3u) == 0)
-    {
-        const u32 zero = 0;
-        (void)mm::CopyToUser(reinterpret_cast<void*>(ctid_va), &zero, sizeof(zero));
-        (void)LinuxFutexWakeAddress(proc, ctid_va, 1);
-    }
+    const u64 ctid_va = sched::SchedLinuxClearChildTid(self);
+    sched::SchedLinuxClearChildTidStore(self, 0);
+    // Linux mm_release(): nobody is left to join the last thread.
+    if (ctid_va == 0 || ctid_va >= kMiscUserHalfMaxExclusive || (ctid_va & 3u) != 0 ||
+        sched::SchedProcessReadyForExec(proc))
+        return;
+    const u32 zero = 0;
+    (void)mm::CopyToUser(reinterpret_cast<void*>(ctid_va), &zero, sizeof(zero));
+    (void)LinuxFutexWakeAddress(proc, ctid_va, 1);
 }
 
 i64 DoSetTidAddress(u64 user_tid_ptr)
 {
-    const u64 tid = sched::CurrentTaskId();
-    core::Process* p = core::CurrentProcess();
-    if (p != nullptr)
-        LinuxRegisterClearChildTid(tid, p, user_tid_ptr);
-    return static_cast<i64>(tid);
+    sched::SchedLinuxClearChildTidStore(sched::CurrentTask(), user_tid_ptr);
+    return static_cast<i64>(sched::CurrentTaskId());
 }
 
 // Linux: readlink(path, buf, bufsiz). Handles /proc/self/exe and

@@ -506,7 +506,6 @@ bool LinuxSignalInheritForFork(const core::Process*, core::Process*)
 {
     return g_signal_inherit_result;
 }
-void LinuxRegisterClearChildTid(u64, core::Process*, u64) {}
 bool MemfdInheritClaimsForFork(core::Process*, core::Process* child)
 {
     ++g_memfd_inherit_calls;
