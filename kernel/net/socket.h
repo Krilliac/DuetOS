@@ -521,8 +521,7 @@ inline constexpr u64 kSocketOptRcvTimeo = 0x1006;
 
 /// setsockopt / getsockopt for the two timeout options. `ms` is the DWORD
 /// the caller passed (ignored on get). Returns 0 on set, the timeout in
-/// milliseconds on get (0 = none), or -errno. The caller holds the socket's
-/// pin.
+/// milliseconds on get (0 = none). The caller holds the socket's pin.
 i64 SocketTimeoutOption(u32 idx, bool set, u64 name, u32 ms);
 
 /// shutdown(2) half-close. how: 0 = SHUT_RD, 1 = SHUT_WR, 2 = SHUT_RDWR.

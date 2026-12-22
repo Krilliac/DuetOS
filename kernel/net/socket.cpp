@@ -2243,6 +2243,7 @@ i64 SocketSendStream(u32 idx, const u8* data, u32 len)
         else
         {
             // The blocking pipe write has no timeout: poll the ring instead.
+            // GAP: a full ring costs up to one tick (10 ms) per refill, not a wake from the reader - add a timed pipe wait that close/shutdown also wake when localhost throughput matters
             SocketDeadline wait{state.send_timeout_ticks};
             while ((wrote = ::duetos::ipc::PipeTryWriteKernel(send_pipe.pipe_idx(), data, len)) ==
                    ::duetos::ipc::kPipeErrWouldBlock)
@@ -2351,6 +2352,7 @@ i64 SocketRecvStream(u32 idx, u8* out, u32 cap)
         else
         {
             // The blocking pipe read has no timeout: poll the ring instead.
+            // GAP: a dry ring costs up to one tick (10 ms) per refill, not a wake from the writer - add a timed pipe wait that close/shutdown also wake when localhost throughput matters
             SocketDeadline wait{state.recv_timeout_ticks};
             while ((got = ::duetos::ipc::PipeTryReadKernel(recv_pipe.pipe_idx(), out, cap)) ==
                    ::duetos::ipc::kPipeErrWouldBlock)

@@ -121,6 +121,7 @@ static WinHttpSlot g_whttp_pool[WHTTP_POOL_SIZE];
 /* Bumped when a slot is freed. A call that was blocked in recv compares it to
  * learn that another thread closed its handle, and then leaves the slot (free,
  * or already another handle's) alone. */
+// GAP: covers the recv return path only - a recv copy into a reused slot, a close between the check and the slot writes, and failed connects/sends stay open; reference-count slots before relying on cross-thread close
 static unsigned int g_whttp_generation[WHTTP_POOL_SIZE];
 
 static unsigned int whttp_generation(const WinHttpSlot* slot)
