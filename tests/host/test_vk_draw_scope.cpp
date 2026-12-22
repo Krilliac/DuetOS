@@ -742,6 +742,8 @@ void TestProgramNeverDrawsIntoTheScreen()
         st.vertex_buffer = vb.buf;
         st.bound_pipeline = pipe.pipe;
         st.topology = 3u;
+        st.fb_w = 64u;
+        st.fb_h = 64u;
         g_screen_writes = 0;
         EXPECT_EQ(gfx::internal::ShaderRasterizeDraw(st, 0u, 3u), kernel_owner);
         EXPECT_EQ(g_screen_writes > 0u, kernel_owner);
