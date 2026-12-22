@@ -3923,6 +3923,9 @@ void DesktopCompose(u32 desktop_rgb, const char* banner)
         // or similar) before switching modes.
         FramebufferClear(0x00000000);
         ConsoleRedraw();
+        // Both went straight to the live surface: the first desktop frame
+        // after text mode has to repaint every pixel.
+        FramebufferDropSnapshot();
         // Push the freshly-painted console to the active backend
         // (virtio-gpu flush). Without this the host display stays
         // at whatever the GPU init painted and the user never
