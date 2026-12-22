@@ -101,8 +101,9 @@ static inline unsigned long long duet_strftime_format(char* str, unsigned long l
             continue;
         }
         ++p;
-        /* Microsoft's '#': no leading zero or space on numeric codes, the
-         * long forms of %c and %x, ignored elsewhere. */
+        /* Microsoft's '#': no leading zero or space on numeric codes (every
+         * field of the composite ones), the long forms of %c and %x, ignored
+         * elsewhere. */
         int alt = 0;
         if (*p == '#')
         {
@@ -115,6 +116,9 @@ static inline unsigned long long duet_strftime_format(char* str, unsigned long l
             break;
 
         int ok = 1;
+        const int w2 = alt ? 0 : 2;        /* a two-digit field */
+        const int w4 = alt ? 0 : 4;        /* a four-digit year */
+        const int wx = *p == 'X' ? 2 : w2; /* %X shares %T's body but ignores '#' */
         switch (*p)
         {
         case '%':
@@ -181,31 +185,33 @@ static inline unsigned long long duet_strftime_format(char* str, unsigned long l
             ok = duet_strftime_push_uint(str, maxsize, &pos, wd == 0 ? 7 : wd, alt ? 0 : 1, '0');
             break;
         case 'F':
-            ok = duet_strftime_push_uint(str, maxsize, &pos, full_year, 4, '0') &&
+            ok = duet_strftime_push_uint(str, maxsize, &pos, full_year, w4, '0') &&
                  duet_strftime_push(str, maxsize, &pos, '-') &&
-                 duet_strftime_push_uint(str, maxsize, &pos, month_1, 2, '0') &&
+                 duet_strftime_push_uint(str, maxsize, &pos, month_1, w2, '0') &&
                  duet_strftime_push(str, maxsize, &pos, '-') &&
-                 duet_strftime_push_uint(str, maxsize, &pos, day_1, 2, '0');
+                 duet_strftime_push_uint(str, maxsize, &pos, day_1, w2, '0');
             break;
         case 'T':
         case 'X':
-            ok = duet_strftime_push_uint(str, maxsize, &pos, hr, 2, '0') &&
+            ok = duet_strftime_push_uint(str, maxsize, &pos, hr, wx, '0') &&
                  duet_strftime_push(str, maxsize, &pos, ':') &&
-                 duet_strftime_push_uint(str, maxsize, &pos, mi, 2, '0') &&
-                 duet_strftime_push(str, maxsize, &pos, ':') && duet_strftime_push_uint(str, maxsize, &pos, sc, 2, '0');
+                 duet_strftime_push_uint(str, maxsize, &pos, mi, wx, '0') &&
+                 duet_strftime_push(str, maxsize, &pos, ':') &&
+                 duet_strftime_push_uint(str, maxsize, &pos, sc, wx, '0');
             break;
         case 'R':
-            ok = duet_strftime_push_uint(str, maxsize, &pos, hr, 2, '0') &&
-                 duet_strftime_push(str, maxsize, &pos, ':') && duet_strftime_push_uint(str, maxsize, &pos, mi, 2, '0');
+            ok = duet_strftime_push_uint(str, maxsize, &pos, hr, w2, '0') &&
+                 duet_strftime_push(str, maxsize, &pos, ':') &&
+                 duet_strftime_push_uint(str, maxsize, &pos, mi, w2, '0');
             break;
         case 'r':
         {
             const int h12 = hr % 12 == 0 ? 12 : hr % 12;
-            ok = duet_strftime_push_uint(str, maxsize, &pos, h12, 2, '0') &&
+            ok = duet_strftime_push_uint(str, maxsize, &pos, h12, w2, '0') &&
                  duet_strftime_push(str, maxsize, &pos, ':') &&
-                 duet_strftime_push_uint(str, maxsize, &pos, mi, 2, '0') &&
+                 duet_strftime_push_uint(str, maxsize, &pos, mi, w2, '0') &&
                  duet_strftime_push(str, maxsize, &pos, ':') &&
-                 duet_strftime_push_uint(str, maxsize, &pos, sc, 2, '0') &&
+                 duet_strftime_push_uint(str, maxsize, &pos, sc, w2, '0') &&
                  duet_strftime_push(str, maxsize, &pos, ' ') &&
                  duet_strftime_push_str(str, maxsize, &pos, hr < 12 ? "AM" : "PM");
             break;
@@ -231,11 +237,11 @@ static inline unsigned long long duet_strftime_format(char* str, unsigned long l
                 ++iso_year;
             }
             if (*p == 'V')
-                ok = duet_strftime_push_uint(str, maxsize, &pos, week, 2, '0');
+                ok = duet_strftime_push_uint(str, maxsize, &pos, week, w2, '0');
             else if (*p == 'g')
-                ok = duet_strftime_push_uint(str, maxsize, &pos, iso_year % 100, 2, '0');
+                ok = duet_strftime_push_uint(str, maxsize, &pos, iso_year % 100, w2, '0');
             else
-                ok = duet_strftime_push_uint(str, maxsize, &pos, iso_year, 4, '0');
+                ok = duet_strftime_push_uint(str, maxsize, &pos, iso_year, w4, '0');
             break;
         }
         case 'D':
@@ -251,11 +257,11 @@ static inline unsigned long long duet_strftime_format(char* str, unsigned long l
                      duet_strftime_push_uint(str, maxsize, &pos, full_year, 4, '0');
                 break;
             }
-            ok = duet_strftime_push_uint(str, maxsize, &pos, month_1, 2, '0') &&
+            ok = duet_strftime_push_uint(str, maxsize, &pos, month_1, w2, '0') &&
                  duet_strftime_push(str, maxsize, &pos, '/') &&
-                 duet_strftime_push_uint(str, maxsize, &pos, day_1, 2, '0') &&
+                 duet_strftime_push_uint(str, maxsize, &pos, day_1, w2, '0') &&
                  duet_strftime_push(str, maxsize, &pos, '/') &&
-                 duet_strftime_push_uint(str, maxsize, &pos, full_year % 100, 2, '0');
+                 duet_strftime_push_uint(str, maxsize, &pos, full_year % 100, w2, '0');
             break;
         case 'c':
             if (alt)
