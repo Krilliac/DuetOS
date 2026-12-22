@@ -11951,6 +11951,25 @@ set_property(
     APPEND PROPERTY LINK_DEPENDS "${DUETOS_EXFAT_HOST_STATICLIB}"
 )
 
+# What the exFAT driver remembers of the FAT ends with the block generation.
+add_host_test(exfat_device_change)
+target_compile_definitions(test_exfat_device_change PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_exfat_device_change
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/exfat.cpp"
+)
+add_dependencies(test_exfat_device_change duetos_exfat_host_rust)
+target_link_libraries(
+    test_exfat_device_change
+    PRIVATE
+        "${DUETOS_EXFAT_HOST_STATICLIB}"
+)
+set_property(
+    TARGET test_exfat_device_change
+    APPEND PROPERTY LINK_DEPENDS "${DUETOS_EXFAT_HOST_STATICLIB}"
+)
+
 # b1-exfat-duetfs: laying another filesystem over a block device makes DuetFS
 # forget the mount state it keeps.
 add_host_test(duetfs_foreign_format)

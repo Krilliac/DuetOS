@@ -91,6 +91,10 @@ u32 BlockDeviceSectorSize(u32 handle)
     return g_disks[handle].sector_size;
 }
 
+u32 BlockDeviceGeneration(u32)
+{
+    return 1;
+}
 u64 BlockDeviceSectorCount(u32 handle)
 {
     if (handle >= g_disk_count)
