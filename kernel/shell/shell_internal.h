@@ -786,7 +786,7 @@ void CmdFaultInject(u32 argc, char** argv);
 bool RequireAdmin(const char* cmd);
 
 /// Gate of `reboot` and `shutdown`: the line may end the machine
-/// (security/auth.h AuthLineMayPower), otherwise RequireAdmin's refusal.
+/// (security/auth.h AuthLineMayPower). Otherwise prints why not, returns false.
 bool RequirePowerRight(const char* cmd);
 
 /// Physical-presence gate for owner-authority commands (`tpm baseline reseal

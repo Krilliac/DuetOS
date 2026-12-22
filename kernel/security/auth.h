@@ -268,7 +268,8 @@ constexpr bool AuthSnapshotMayPowerOnLine(const AuthSessionSnapshot& snapshot, A
 bool AuthLineMayPower(AuthChannel line);
 
 /// AuthLineMayPower for desktop actions, on the line AuthLocalConsoleIsAdmin
-/// uses (Remote while a drsh desktop event is dispatched).
+/// uses (Remote while a drsh desktop event is dispatched). A locked session is
+/// still active: call it only from input that the login gate holds back.
 bool AuthLocalConsoleMayPower();
 
 /// Boot: `autologin=1` opened the desktop without a session. No-op unless this

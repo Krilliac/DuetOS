@@ -245,7 +245,7 @@ void PowerSuspendSetStorageFlush(SuspendStorageFlushFn fn);
 
 /// Name of the veto or driver that refused the most recent S3 / S0ix
 /// attempt, or nullptr when the last attempt was not refused by a device.
-/// For the UI ("device-refused: xhci").
+/// For the UI ("Refused by: xhci").
 const char* PowerSuspendLastRefuser();
 
 /// Whether an S3 attempt could succeed right now, without attempting

@@ -359,7 +359,7 @@ AuthChannel g_menu_exec_line = AuthChannel::Local;
 
 // Stand-in for boot_tasks.cpp DispatchBootMenuAction: the TrackPopupMenu
 // branch as the real one has it, then record the line the action runs on.
-// Action 41 (SHUT DOWN) models MenuShutdown: AuthLocalConsoleIsAdmin passes
+// Action 41 (SHUT DOWN) models MenuShutdown: AuthLocalConsoleMayPower passes
 // only on the Local line.
 void DispatchBootMenuAction(duetos::u32 action, duetos::u32 ctx, duetos::u32 window_identity)
 {

@@ -220,9 +220,9 @@ void SleepFromUi()
     }
     else if (refuser != nullptr)
     {
-        append("This computer can't sleep: the ");
+        // A veto (no support) and a busy device both end up here.
+        append("This computer can't sleep right now. Refused by: ");
         append(refuser);
-        append(" driver doesn't support it.");
     }
     else
     {

@@ -808,6 +808,9 @@ class AuthChannelBindingContract(unittest.TestCase):
         mark = body(AUTH, "void AuthMarkAutologinDesktop()")
         self.assertIn("if constexpr (kLabBuild)", mark)
         self.assertIn("g_autologin_desktop = false;", body(AUTH, "void SessionChangedLocked()"))
+        login = (KERNEL_DIR / "security/login.cpp").read_text(encoding="utf-8")
+        start = body(login, "void LoginStart(LoginMode mode)")
+        self.assertLess(start.index("AuthEndAutologinDesktop();"), start.index("LoginActiveStore(true);"))
 
     def test_devicemgr_eject_and_rescan_are_local_admin_gated(self) -> None:
         # Device Manager has two privileged entry points, the RSCN and EJECT

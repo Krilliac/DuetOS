@@ -517,7 +517,14 @@ void TestPowerRights()
                 const bool want = line == session && (admin || line == AuthChannel::Local);
                 SetLine(line);
                 EXPECT_EQ(AuthLineMayPower(line), want);
+                shp::g_as_console.clear();
+                shp::g_as_last_exit = 0;
                 EXPECT_EQ(shp::RequirePowerRight("AS-POWER"), want);
+                EXPECT_EQ(shp::g_as_last_exit, want ? 0 : 1);
+                // The refusal names what is missing on this line.
+                const char* why = line == AuthChannel::Local ? "DENIED: AS-POWER IS FOR SOMEONE SIGNED IN"
+                                                             : "DENIED: AS-POWER REQUIRES ADMIN";
+                EXPECT_EQ(shp::g_as_console.find(why) != std::string::npos, !want);
             }
             EXPECT_EQ(AuthLocalConsoleMayPower(), session == AuthChannel::Local);
         }

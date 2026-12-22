@@ -219,6 +219,7 @@ void ShellOverlaysCloseForGate() {}
 void ShellConfigSealBootSeeds() {}
 void ShellHistorySecureWipe() {}
 void AuthEndBootSelfTestWindow() {}
+void AuthEndAutologinDesktop() {}
 bool AuthPersistenceBlocked()
 {
     return false;

@@ -554,8 +554,8 @@ opt out with `PowerSuspendVeto(name, reason, scope)`. `scope` is
 `VetoScope::AllModes` (the default; blocks S3 and S0ix) or
 `VetoScope::S3Only` (a controller that loses its state in S3 but keeps it
 in S0ix, where the device stays powered). `PowerSuspendLastRefuser()`
-names whoever refused the last attempt, and the UI Sleep notice says it in
-words ("the xhci driver doesn't support it").
+names whoever refused the last attempt, and the UI Sleep notice shows it
+("This computer can't sleep right now. Refused by: xhci").
 
 Before any participant prepares, S3 and S0ix run the storage flush
 (`PowerFlushStorage`: the shutdown `Filesystem` and `BlockFlush` hooks,

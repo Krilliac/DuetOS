@@ -316,9 +316,20 @@ bool RequireAdmin(const char* cmd)
 
 bool RequirePowerRight(const char* cmd)
 {
-    if (duetos::core::AuthLineMayPower(ShellLineChannel()))
+    const duetos::core::AuthChannel line = ShellLineChannel();
+    if (duetos::core::AuthLineMayPower(line))
         return true;
-    return RequireAdmin(cmd);
+    if (line != duetos::core::AuthChannel::Local)
+        return RequireAdmin(cmd);
+
+    ShellSetExit(1);
+    ConsoleWrite("DENIED: ");
+    ConsoleWrite(cmd);
+    ConsoleWriteln(" IS FOR SOMEONE SIGNED IN AT THIS COMPUTER");
+    duetos::arch::SerialWrite("[shell] denied (not signed in here): ");
+    duetos::arch::SerialWrite(cmd);
+    duetos::arch::SerialWrite("\n");
+    return false;
 }
 
 void CmdUsers()

@@ -256,7 +256,7 @@ void ClearLoginFieldsPaced()
 
     // Whoever is signed in at the machine may restart it or shut it down;
     // random clicks and keys must not.
-    AuthRestrictPowerToAdmin();
+    duetos::core::AuthRestrictPowerToAdmin();
 
     // Wait for the login session to open. Pair with autologin=1 so
     // this resolves in the first second; bail loud after ~30s (safe
