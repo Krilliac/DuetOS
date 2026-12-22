@@ -84,7 +84,7 @@ Process* CurrentProcess()
 {
     return &g_proc;
 }
-void LogWith2Values(LogLevel, const char*, const char* message, const char*, u64, const char*, u64)
+void LogWithValue(LogLevel, const char*, const char* message, u64, const char*, u32)
 {
     g_log += message;
 }
@@ -206,14 +206,7 @@ void MemfdRelease(u32 idx)
     g_memfd_pool[idx].in_use = false;
 }
 void MemfdAllowSealing(u32) {}
-#if defined(__clang__) || defined(__GNUC__)
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wsign-conversion" // the hosted build is stricter than the kernel's
-#endif
 #include "lmc_do_memfd_create.inc"
-#if defined(__clang__) || defined(__GNUC__)
-#pragma GCC diagnostic pop
-#endif
 } // namespace duetos::subsystems::linux::internal
 
 namespace

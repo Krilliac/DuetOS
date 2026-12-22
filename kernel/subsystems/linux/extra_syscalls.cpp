@@ -49,6 +49,7 @@
 #include "ipc/kfile.h"
 #include "mm/address_space.h"
 #include "mm/frame_allocator.h"
+#include "log/klog.h"
 #include "mm/kheap.h"
 #include "mm/page.h"
 #include "mm/paging.h"
@@ -1594,13 +1595,9 @@ i64 DoMemfdCreate(u64 user_name, u64 flags)
         core::LinuxFdPreparedRelease(&prepared);
         return kEMFILE;
     }
-    arch::SerialWrite("[linux/memfd] create fd=");
-    arch::SerialWriteHex(fd);
-    arch::SerialWrite(" idx=");
-    arch::SerialWriteHex(static_cast<u64>(idx));
-    arch::SerialWrite(" name=\"");
-    arch::SerialWrite(name);
-    arch::SerialWrite("\"\n");
+    // Never the name: it is the caller's bytes, and COM1 takes those only from
+    // a holder of kCapSerialConsole (LinuxTtySerialWriteAllowed).
+    KLOG_DEBUG_V("linux/memfd", "create; fd", static_cast<u64>(fd));
     return static_cast<i64>(fd);
 }
 
