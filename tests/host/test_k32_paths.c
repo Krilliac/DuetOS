@@ -72,6 +72,11 @@ int main(void)
     W2A_EXPECT(PathCanonicalizeW(b.dst, wide("C:\\a\\..\\b")) == 1);
     W2A_EXPECT(same(b.dst, "C:\\b"));
 
+    /* A trailing separator after the last dot segment belongs to the answer. */
+    arm(&b, "");
+    W2A_EXPECT(PathCanonicalizeW(b.dst, wide("C:\\a\\b\\..\\")) == 1);
+    W2A_EXPECT(same(b.dst, "C:\\a\\"));
+
     arm(&b, "C:\\a.txt");
     tail[259] = 0;
     W2A_EXPECT(PathRenameExtensionW(b.dst, wide(tail)) == 0);

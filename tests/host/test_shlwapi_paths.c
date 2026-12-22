@@ -192,6 +192,9 @@ static void test_joins_stay_inside_max_path(void)
     strcpy(n.dst, "C:\\dir");
     W2A_EXPECT(PathAppendA(n.dst, "file.txt") == 1);
     W2A_EXPECT(strcmp(n.dst, "C:\\dir\\file.txt") == 0);
+    strcpy(n.dst, "C:\\dir\\sub");
+    W2A_EXPECT(PathAppendA(n.dst, "..\\") == 1);
+    W2A_EXPECT(strcmp(n.dst, "C:\\dir\\") == 0);
 
     /* The other writers into a MAX_PATH buffer have the same limit. */
     tail[258] = 0;
@@ -224,6 +227,11 @@ static void test_join_answers(void)
         {"a", "b", "a\\b"},
         {"C:\\a", "", "C:\\a"},
         {"C:", "x", "C:\\x"},
+        {"C:\\a\\b", "..\\", "C:\\a\\"},
+        {"C:\\a\\b", ".\\", "C:\\a\\b\\"},
+        {"C:\\a\\b", "sub\\..\\", "C:\\a\\b\\"},
+        {"C:\\a\\b\\c", "..\\..\\", "C:\\a\\"},
+        {"C:\\a", "..\\..\\", "C:\\"},
     };
     static const char* const kAppend[][3] = {
         {"C:\\a", "\\b", "C:\\a\\b"},
@@ -231,6 +239,8 @@ static void test_join_answers(void)
         {"", "b", "b"},
         {"C:\\a", "..\\b", "C:\\b"},
         {"C:\\a", "\\\\srv\\sh", "\\\\srv\\sh"},
+        {"C:\\a\\b", "..\\", "C:\\a\\"},
+        {"C:\\a\\b", ".\\", "C:\\a\\b\\"},
     };
     static const char* const kCanon[][2] = {
         {"C:\\a\\..", "C:\\"},
@@ -243,6 +253,14 @@ static void test_join_answers(void)
         {"", "\\"},
         {".", "\\"},
         {"C:\\a\\", "C:\\a\\"},
+        /* Only a final dot segment without a separator takes one with it. */
+        {"C:\\a\\b\\..\\", "C:\\a\\"},
+        {"C:\\a\\b\\.\\", "C:\\a\\b\\"},
+        {"a\\b\\..\\", "a\\"},
+        {"C:\\a\\b\\..\\.", "C:\\a"},
+        {"C:\\a\\b\\.\\..", "C:\\a"},
+        {"C:\\..\\", "C:\\"},
+        {"..\\", "\\"},
     };
     WideBuf b;
     for (unsigned i = 0; i < sizeof(kCombine) / sizeof(kCombine[0]); ++i)
