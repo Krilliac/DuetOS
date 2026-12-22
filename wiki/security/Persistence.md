@@ -232,11 +232,14 @@ through `RandomMix`) or of the health-tested TSC-jitter collector
 (`RandomCollectJitter`) have been hashed into the DRBG. Decode is not
 gated: it uses the salt and nonce stored in the envelope.
 
-Boot order makes this every boot of every non-RDRAND machine at first:
-`AuthInit` and the three seal self-tests run in `BootBringupDesktop`,
-the RamVol auth flush in `BootBringupKernelServices` before `TpmInit`,
-and virtio-rng is probed in `BootBringupDevices`. So the boot-time seals
-are refused, `PersistenceSelfTest` asserts the refusal and round-trips a
+On a machine without RDRAND/RDSEED this rests on the jitter run that
+`BootBringupDesktop` makes right before `AuthInit`. If it is credited, the
+pool is seeded and the boot-time seals below work. If its health tests
+refuse it, boot order leaves the pool unseeded at first: `AuthInit` and
+the three seal self-tests run in `BootBringupDesktop`, the RamVol auth
+flush in `BootBringupKernelServices` before `TpmInit`, and virtio-rng is
+probed in `BootBringupDevices`. On such a boot the boot-time seals are
+refused, `PersistenceSelfTest` asserts the refusal and round-trips a
 fixed test salt/nonce instead, and `AuthPersistSelfTest`,
 `AuthSnapshotSelfTest` and `RbacSnapshotSelfTest` print
 `SKIP (entropy pool not seeded; sealing fails closed)`: their seal
@@ -274,7 +277,7 @@ auth store (`AuthPersistenceBlocked`) and never writes past a locked
 sealed store, and `RbacSavePersisted` writes the live roles, which is
 what `RbacInit` itself already does when the rbac store fails to load
 (it reseeds defaults and saves them; the refused save is the only
-difference on a non-RDRAND boot). `SealBootAttach` runs later in
+difference on a boot that is still unseeded there). `SealBootAttach` runs later in
 `BootBringupDevices` and supersedes the public-key auth store exactly
 as it does after any earlier mutation. `PersistenceSelfTest`'s
 unseeded leg also arms the flag through the public encoder; on such a

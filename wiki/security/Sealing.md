@@ -260,8 +260,9 @@ counter-bound stores, where a power cut that loses the unflushed
 closed, RAM-only until an admin replace), never on an older store.
 
 Entropy: the install root key, the passphrase salt and wrap nonce, and every
-`AUTH.DUE` nonce come only from a kernel pool a hardware RNG has seeded
-(`core::RandomIsSeeded`: CPU RDSEED/RDRAND, TPM2 GetRandom or virtio-rng;
+`AUTH.DUE` nonce come only from a kernel pool that is seeded
+(`core::RandomIsSeeded`: CPU RDSEED/RDRAND, TPM2 GetRandom, virtio-rng or
+the health-tested TSC-jitter collector;
 the TSC-seeded DRBG alone is modelable). `SealPlatform::random` returns
 false otherwise and the core refuses with `NoEntropy`, the same rule as
 `PersistenceEncode`. Provisioning draws everything before the TPM counter

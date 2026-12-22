@@ -40,15 +40,14 @@
  *      trusting a vendor BIOS screen.
  *
  * Out of scope (tracked in wiki/security/ME-PSP-Mitigation.md):
- *   - IOMMU (VT-d / AMD-Vi) DMA fencing. No IOMMU code exists
- *     in the tree yet; once it does, this module grows a
- *     "deny-DMA-from-ME/PSP-BDF" hook.
- *   - HAP (Intel "High Assurance Platform") bit detection. That
- *     bit lives in the ME firmware region on the SPI flash; it
- *     is set with external tools (me_cleaner, flashrom) and the
- *     OS only observes whether the ME completed its bring-up.
- *     We can probe its absence indirectly (HFS register), which
- *     a future slice can add.
+ *   - A deny-all IOMMU domain for the fenced functions. Under a
+ *     strict IOMMU they stay in the default domain, which maps
+ *     only the firmware unity regions.
+ *   - Setting the HAP (Intel "High Assurance Platform") bit. It
+ *     lives in the ME firmware region on the SPI flash and is set
+ *     with external tools (me_cleaner, flashrom). Whether the ME
+ *     honoured it is read from HFS1 by the MEI driver
+ *     (drivers/mei/mei.cpp, mode DISABLED-HAP).
  *   - PSP fuses / fTPM disable. AMD's fuses are platform-final
  *     and set by AGESA before the OS ever runs.
  *
