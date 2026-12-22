@@ -3953,7 +3953,7 @@ __declspec(dllexport) HRESULT StgCreateDocfile(const wchar_t16* pwcsName, DWORD 
     /* A transacted overwrite takes place at root Commit, so learn whether there is a file
      * to overwrite. One that does not exist yet is created at once, in either mode. */
     int created = 0;   /* this call created the file */
-    int keep_file = 0;  /* leave the existing file alone until Commit */
+    int keep_file = 0; /* leave the existing file alone until Commit */
     if (has_path && ((grfMode & STGM_CREATE) == 0u || (grfMode & STGM_TRANSACTED) != 0u))
     {
         const HRESULT claim = ole_reserve_new_file(path, grfMode);
