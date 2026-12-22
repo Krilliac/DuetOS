@@ -8,6 +8,7 @@
 
 #include "apps/calendar.h"
 #include "apps/user_scope.h"
+#include "crypto/sha256.h"
 #include "drivers/video/notify.h"
 #include "fs/fat32.h"
 #include "security/auth.h"
@@ -212,9 +213,10 @@ struct
 StoredEvent g_events[kMaxEvents] = {};
 u32 g_event_count = 0;
 bool g_table_from_file = false;
+u8 g_document_digest[duetos::crypto::kSha256DigestBytes] = {};
 char g_kept_aside = 0;
 bool g_aside_full = false;
-char g_missing_kept = 0;
+duetos::u16 g_missing_kept = 0;
 char g_footer_text[96] = {};
 
 #include "calendar_persist_valid_date.inc"

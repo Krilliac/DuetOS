@@ -18981,13 +18981,14 @@ synchronous by contract.
 ## 2026-12-21 - A calendar save never replaces a file the table does not hold (LG-03)
 
 `CalendarSave` overwrites `CALENDAR/<hash>.TXT` only when the in-memory table
-was read whole from it (or written to it) and it still parses whole. Anything
-else is renamed to a `.BD0`..`.BD9` sibling first; with no free name, or a
+was read whole from it (or written to it), it still parses whole and its SHA-256
+is still the one read or written, so an edit made in Files or Notes is kept.
+Anything else is renamed to a `.BD0`..`.BD9` sibling first; with no free name, or a
 failed rename, the save is refused. An orphaned `.TMP` from an interrupted
 first save is set aside the same way, so it cannot block later saves.
 
 A power cut or a failed write after the rename leaves neither `.TXT` nor `.BAK`.
-A load that finds no document names the newest `.BDn` in the window footer.
+A load that finds no document lists every kept `.BDn` in the window footer.
 
 Rejected:
 - Setting the file aside at load time: a transient read error would move a good
@@ -18999,6 +19000,10 @@ Rejected:
 - Staging the new document before setting the old one aside: it needs a hook
   inside `FatWriteAtomic` and still has a moment with no document.
 - A toast from the load: the welcome toast replaces it at the first sign-in.
+- Naming one "newest" `.BDn` in the footer: a deleted name is reused, so the
+  digit records no order, and a write-time comparison would rest on the RTC.
+- Keeping the loaded document to compare byte for byte: a 4 KiB copy of the
+  user's events that logout would also have to scrub.
 
 ## 2026-12-21 - The hung-task detector has its own task, off the heartbeat (LG-05)
 

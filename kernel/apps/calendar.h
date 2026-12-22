@@ -150,8 +150,9 @@ void CalendarResetForLogout();
 /// Persist the in-RAM event table to the desktop session user's own
 /// `CALENDAR/<64 hex>.TXT` on the FAT32 root volume (apps/user_scope.h),
 /// atomic via a .TMP + rename. An existing file the table was not read
-/// whole from (unreadable, damaged, or never loaded) is first renamed to a
-/// ".BD0".."BD9" sibling, never overwritten. One line per event in
+/// whole from (unreadable, damaged, never loaded, or changed since it was
+/// last read or written) is first renamed to a ".BD0".."BD9" sibling, never
+/// overwritten. One line per event in
 /// `YYYY-MM-DD\tEVENT TEXT\n` form. Refuses (false) with no Local
 /// session, or when the session changed since the table was bound (the
 /// table is the previous user's and is dropped). Also false when no FAT32
@@ -164,8 +165,8 @@ void CalendarAnnounceSave(bool ok);
 
 /// Replace the in-RAM event table with the contents of the session user's
 /// `CALENDAR/<64 hex>.TXT`, restoring the .BAK of an interrupted save
-/// first. When there is no document but a ".BDn" sibling is kept, the
-/// window footer names the newest one. Lines that fail to parse are skipped; the live
+/// first. When there is no document but ".BDn" siblings are kept, the
+/// window footer lists them all. Lines that fail to parse are skipped; the live
 /// table is untouched on total I/O failure or with no Local session. The
 /// legacy shared root `CALENDAR.TXT` is ignored (its owner is unknown).
 /// Caller MUST hold the compositor lock.

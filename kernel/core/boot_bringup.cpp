@@ -3364,7 +3364,7 @@ void BootBringupDevices(bool force_net_smoke)
     // still toggle back with M (memory).
     duetos::apps::files::FilesPromoteToDisk();
 
-    // The Calendar table is per user (CALENDAR/<8 hex>.TXT): there is no
+    // The Calendar table is per user (CALENDAR/<64 hex>.TXT): there is no
     // desktop session yet, so it is loaded when the login gate hands the
     // desktop to a session (login.cpp HandDesktopTo), not here.
 

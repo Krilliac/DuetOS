@@ -181,7 +181,7 @@ static int LoadVerified(const char* path, const char* expected_hex, uint8_t** ou
  * so the leftover of a killed install cannot make CREATE fail, and so one
  * install never deletes or publishes another's half-written file.
  * GAP: a killed install's temp file stays on disk - remove it here once
- * native apps can list a directory. */
+ * libc wraps SYS_DIR_OPEN/SYS_DIR_NEXT. */
 static int BuildTempPath(const char* dest_path, char* out)
 {
     const size_t dest_len = StrLenLocal(dest_path);
