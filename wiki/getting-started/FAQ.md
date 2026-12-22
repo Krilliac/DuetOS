@@ -122,7 +122,7 @@ and [Capabilities](../security/Capabilities.md).
   bare metal; the default QEMU desktop boot skips it
 - Windowed Win32 PEs (`windowed_hello`) — end-to-end. It starts by
   itself only on bare metal; under QEMU start it from the shell with
-  `peexec /bin/windowed_hello.exe`
+  `peexec /bin/windowed_hello.exe` (administrator only)
 - Live Internet (DNS + TCP to a real Internet host) — current
 
 ### What still doesn't work?

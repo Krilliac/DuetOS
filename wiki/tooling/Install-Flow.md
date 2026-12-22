@@ -20,13 +20,15 @@ vendored binary blob.
 
 ## Commands
 
+`fatmkdir`, `wget`, `unzip` and `peexec` need an administrator session.
+
 | Step | Command | Notes |
 |------|---------|-------|
 | Fetch | `wget http://host/myapp.exe /apps/myapp.exe` <br> `wget http://host/some.dll /lib/some.dll` (or put the DLL beside the .exe) | HTTP works. HTTPS works (TLS 1.3, or TLS 1.2 ECDHE/RSA). `wget` keeps at most 256 KiB of response, headers included; a larger file is truncated and still reported as saved. Decodes `Transfer-Encoding: chunked`, surfaces `Location:` on 3xx without auto-following. |
 | Verify | `sha256sum /apps/myapp.exe` <br> `crc32 /apps/myapp.exe` | SHA-256 is the canonical published hash; CRC-32 is fast sanity. |
 | Extract | `unzip /fat/downloads/foo.zip` | Entries land at `/unzip/<entry-path>` on FAT32 vol 0; intermediate directories are created. Archive max 512 bytes (a larger one is reported as `NOT A ZIP / OPEN FAILED`), entry max 1 MiB. |
 | Install | (no copy step) | `cp` writes only to `/tmp/<name>`, so fetch DLLs straight into `/lib/`. Any `.dll` under FAT32 `/lib/` is auto-preloaded into every PE process. |
-| Launch | `peexec /apps/myapp.exe` <br> or Files-app double-click | `peexec` is the PE command (administrator only); `exec` is the ELF loader. The Files app picks up `.exe` / `.elf` extensions on Enter and routes to `SpawnPeFile` / `SpawnElfFile`. |
+| Launch | `peexec /apps/myapp.exe` <br> or Files-app double-click | `peexec` is the PE command; `exec` is the ELF loader. The Files app picks up `.exe` / `.elf` extensions on Enter and routes to `SpawnPeFile` / `SpawnElfFile`. |
 
 ## How the DLL pickup works
 
@@ -68,6 +70,8 @@ loader sees it everywhere.
 ## Worked example
 
 ```bash
+# Run in an administrator session: fatmkdir, wget and peexec refuse otherwise.
+
 # Verify network reach first.
 ping 10.0.2.3              # gateway
 nslookup files.example.com # DNS
@@ -81,7 +85,7 @@ wget http://files.example.com/some.dll /lib/some.dll
 sha256sum /apps/myapp.exe      # compare against published hash
 crc32 /apps/myapp.exe
 
-# Launch (administrator only).
+# Launch.
 peexec /apps/myapp.exe
 # OR open the Files app, navigate to /apps/myapp.exe,
 # press Enter.

@@ -30,7 +30,7 @@ The default QEMU desktop boot does not print this. It ends at the login screen. 
 
 The "Windows Kill" line is **not ours**. It's `windows-kill.exe` — a third-party 80 KB MSVC-built PE with **100 imports across 12 DLLs**, downloaded as-shipped from its release page. Our PE loader maps it, our import resolver binds every call against the preloaded DLLs' export tables, and the program runs to a clean exit through our `ucrtbase` / `kernel32` / `ntdll` / `advapi32` surface. No source patches, no relinking, no recompile.
 
-Windows binaries that open windows work too. `/bin/windowed_hello.exe` imports `CreateWindowExA`, `ShowWindow`, and `MessageBoxA` from our `user32.dll`, then issues `int 0x80` with `SYS_WIN_CREATE` (58) / `SYS_WIN_SHOW` (60) / `SYS_WIN_MSGBOX` (61); the kernel handlers land a real window in the compositor next to Calculator and Notepad. It starts by itself only on bare metal; under QEMU start it from the shell with `peexec /bin/windowed_hello.exe`. See [`docs/screenshots/07-windowed-hello.png`](docs/screenshots/07-windowed-hello.png).
+Windows binaries that open windows work too. `/bin/windowed_hello.exe` imports `CreateWindowExA`, `ShowWindow`, and `MessageBoxA` from our `user32.dll`, then issues `int 0x80` with `SYS_WIN_CREATE` (58) / `SYS_WIN_SHOW` (60) / `SYS_WIN_MSGBOX` (61); the kernel handlers land a real window in the compositor next to Calculator and Notepad. It starts by itself only on bare metal; under QEMU start it from the shell with `peexec /bin/windowed_hello.exe` (administrator only). See [`docs/screenshots/07-windowed-hello.png`](docs/screenshots/07-windowed-hello.png).
 
 ---
 
