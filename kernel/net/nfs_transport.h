@@ -48,6 +48,9 @@ inline constexpr i64 kNfsNetTimeout = -110;   // -ETIMEDOUT
 inline constexpr u64 kNfsDefaultTimeoutTicks = 200u; // 2.0 s at 100 Hz
 inline constexpr u32 kNfsDefaultMaxRetransmits = 3u;
 inline constexpr u32 kNfsMaxRetransmitsLimit = 16u;
+/// After a refused reconnect, calls fail without another attempt for this long
+/// (1 s), so a caller that walks a tree does not wait for a dead server per file.
+inline constexpr u64 kNfsReconnectHoldoffTicks = 100u;
 inline constexpr u32 kNfsTransportMaxPollIters = 4096u;
 inline constexpr u32 kNfsTransportBufBytes = kRpcMaxRecordBytes + kRpcRecordMarkBytes;
 inline constexpr u32 kNfsStreamChunkBytes = 1024u;
@@ -90,6 +93,7 @@ struct NfsNetOps
 
     /// Poll whether `handle` is readable (or closed/errored), optionally
     /// sleeping up to `wait_ticks`. Returns true when `recv` should run.
+    /// With no socket (`handle < 0`) it only waits and returns false.
     bool (*poll_readable)(void* ctx, i32 handle, u64 wait_ticks) = nullptr;
 
     /// Close/release socket handle.
@@ -183,6 +187,12 @@ struct NfsSocketSession
     u16 active_port = 0u;
     i32 sock_handle = -1;
     bool connected = false;
+    /// Set by a successful `NfsSocketSessionOpen`, cleared by
+    /// `NfsSocketSessionClose`: only while set may a lost TCP connection be
+    /// opened again.
+    bool owner_open = false;
+    bool reconnect_refused = false; // the last reconnect failed, at the tick below
+    u64 reconnect_refused_tick = 0u;
     bool client_rm_mode = false;
     bool tx_pending = false;
     bool has_buffered_rx = false;

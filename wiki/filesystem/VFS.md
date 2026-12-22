@@ -166,6 +166,11 @@ and `kernel/net/nfs.cpp`. Both follow the same rules:
 - NFS writes ask for `FILE_SYNC` and count a chunk only when the reply's
   `committed` is `FILE_SYNC` (RFC 1813 3.3.7 requires it); an `UNSTABLE` or
   `DATA_SYNC` reply ends the write there.
+- A TCP NFS mount recovers by itself (`nfs_transport.cpp`). A call that loses
+  its connection connects again, spreading its retries over one timeout window
+  (2 s). If the server is still away the call fails, and a later call connects
+  again; for 1 s after a refused connect, calls fail at once. A session its
+  owner closed (`mount -u`) is never opened again.
 - Directory streams page until the server's end marker (`STATUS_NO_MORE_FILES`,
   READDIRPLUS `eof`). A listing the server does not end returns -1 instead
   of a truncated listing (`kernel/net/netfs_list_guard.h`): a third reply that
