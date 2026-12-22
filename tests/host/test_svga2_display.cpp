@@ -969,6 +969,20 @@ void Svga2HostOut8(u16 port, u8 value)
     g_w.dev.dac_at = (g_w.dev.dac_at + 1u) % 768u;
 }
 
+u32 Svga2HostIn32(u16 port)
+{
+    g_w.port_ios.push_back(port);
+    return port == kPortBase + 1u ? g_w.dev.Read() : 0xFFFFFFFFu;
+}
+void Svga2HostOut32(u16 port, u32 value)
+{
+    g_w.port_ios.push_back(port);
+    if (port == kPortBase)
+        g_w.dev.index = value;
+    else if (port == kPortBase + 1u)
+        g_w.dev.Write(value);
+}
+
 void VbeSelfTest() {}
 VbeCaps VbeQuery()
 {
