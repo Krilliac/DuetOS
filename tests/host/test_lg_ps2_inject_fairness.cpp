@@ -53,7 +53,7 @@ struct WaitQueue
 };
 // Both rings empty: the kernel would park the reader. Every test below
 // keeps something queued, so getting here is a failure.
-void WaitQueueBlock(WaitQueue*)
+bool WaitQueueBlockIfSequenceUnchanged(WaitQueue*, const u64*, u64)
 {
     std::fprintf(stderr, "FAIL: the reader would block (both rings empty)\n");
     std::exit(1);
@@ -73,6 +73,8 @@ namespace
 #include "lg_fair_ring_pop.inc"
 
 constinit duetos::sched::WaitQueue g_readers{};
+constinit u64 g_reader_events = 0;
+#include "lg_fair_wake_reader.inc"
 
 #include "lg_fair_inject_ring.inc"
 

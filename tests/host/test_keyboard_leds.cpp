@@ -106,6 +106,7 @@ u64 g_irqs_seen = 0;
 u64 g_bytes_buffered = 0;
 u64 g_bytes_dropped = 0;
 int g_readers = 0;
+u64 g_reader_events = 0;
 const Keymap* g_keymap = &kKeymapDefault;
 bool g_extended_pending = false;
 bool s_kbd_initialised = true;
@@ -135,8 +136,9 @@ namespace duetos::drivers::input
 {
 namespace
 {
+#include "leds_wake_reader.inc"
 #include "leds_irq_handler.inc"
-}
+} // namespace
 
 u8 Ps2KeyboardRead()
 {

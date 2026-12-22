@@ -132,6 +132,15 @@ bool RingPop(u8* out, bool reader)
 }
 
 constinit duetos::sched::WaitQueue g_readers{};
+// Changes with everything the reader waits for, so that a wake between its look
+// at the rings and its sleep is not lost.
+constinit u64 g_reader_events = 0;
+
+void WakeReader()
+{
+    __atomic_fetch_add(&g_reader_events, 1, __ATOMIC_RELEASE);
+    duetos::sched::WaitQueueWakeOne(&g_readers);
+}
 
 // Lifetime stats — saturating per class BB. Note g_ring_head and
 // g_ring_tail above STAY plain u64: they're indexed with
@@ -572,10 +581,10 @@ void IrqHandler()
 
         // Ring is full iff (head - tail) == size. In that case the
         // Drop the incoming byte rather than advancing tail: the IRQ is
-        // the sole producer and the reader is the sole consumer, so
-        // neither side writes the other's cursor. Advancing tail here
-        // would race a reader on a different CPU even with local IRQs
-        // masked.
+        // the sole producer and writes only the head. The tail belongs to
+        // the consumers (the reader task and the image guard's prompt),
+        // which g_ring_pop_lock serialises; this handler does not take
+        // that lock, so advancing the tail here would race them.
         if (g_ring_head - g_ring_tail >= kRingSize)
         {
             // Once-warn: dropping scan codes is a real bug (consumer
@@ -593,7 +602,7 @@ void IrqHandler()
 
     // Wake any reader parked on the queue. WaitQueueWakeOne sets
     // need_resched, so the IRQ dispatcher will Schedule() after EOI.
-    duetos::sched::WaitQueueWakeOne(&g_readers);
+    WakeReader();
 }
 
 } // namespace
@@ -677,14 +686,21 @@ u8 Ps2KeyboardRead()
     // injected event; no scancode to return" — ReadEvent handles
     // the sentinel by looping back to the inject-ring drain.
     u8 byte = 0;
-    while (!RingPop(&byte, true))
+    for (;;)
     {
+        const u64 seen = __atomic_load_n(&g_reader_events, __ATOMIC_ACQUIRE);
+        if (RingPop(&byte, true))
+        {
+            break;
+        }
         if (!InjectRingEmpty())
         {
             arch::Sti();
             return 0; // sentinel: injection pending, no scancode
         }
-        duetos::sched::WaitQueueBlock(&g_readers);
+        // Another CPU may have filled a ring or ended the prompt's capture
+        // since: then this returns at once.
+        (void)duetos::sched::WaitQueueBlockIfSequenceUnchanged(&g_readers, &g_reader_events, seen);
         // When we come back, interrupts are still disabled (we never
         // Sti'd), and a byte MAY be available. Could also have been a
         // spurious wake once we add broadcast-wake primitives, so
@@ -830,9 +846,11 @@ void Ps2KeyboardCaptureEnd()
     // stays down, and drop it.
     while (Ps2KeyboardRawPending())
         (void)Ps2KeyboardTryReadChar();
-    sync::SpinLockGuard guard{g_ring_pop_lock};
-    g_ring_captured = false;
-    duetos::sched::WaitQueueWakeOne(&g_readers); // a byte may have come in since
+    {
+        sync::SpinLockGuard guard{g_ring_pop_lock};
+        g_ring_captured = false;
+    }
+    WakeReader(); // a byte may have come in since
 }
 
 namespace
@@ -1119,7 +1137,7 @@ void KeyboardInjectEvent(const KeyEvent& ev)
     {
         duetos::core::InputActivityStamp();
     }
-    duetos::sched::WaitQueueWakeOne(&g_readers);
+    WakeReader();
 }
 
 bool Ps2KeyboardSetLayout(KeyboardLayout layout)

@@ -67,7 +67,7 @@ void WaitQueueBlock(WaitQueue*)
     }
     g_on_block();
 }
-[[maybe_unused]] bool WaitQueueBlockIfSequenceUnchanged(WaitQueue* wq, const u64* sequence, u64 observed)
+bool WaitQueueBlockIfSequenceUnchanged(WaitQueue* wq, const u64* sequence, u64 observed)
 {
     if (g_before_enqueue != nullptr)
         std::exchange(g_before_enqueue, nullptr)();
@@ -92,6 +92,8 @@ namespace
 #include "ppc_ring_pop.inc"
 
 constinit duetos::sched::WaitQueue g_readers{};
+constinit u64 g_reader_events = 0;
+#include "ppc_wake_reader.inc"
 
 #include "ppc_inject_ring.inc"
 
