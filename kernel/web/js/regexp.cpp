@@ -1,5 +1,8 @@
 #include "web/js/regexp.h"
 
+#include "web/js/engine.h"
+#include "web/stack_guard.h"
+
 /*
  * DuetOS — kernel/web/js: bounded regex COMPILER (the matcher VM is in
  * regexp_exec.cpp).
@@ -11,8 +14,9 @@
  * fragment can be copied to a new base and rebased trivially (add the new
  * base to every internal target). Quantifiers and alternation wrap an
  * atom fragment in fresh scaffolding without any in-place rewriting —
- * the source of the earlier bug-class. Parser recursion is a host-side
- * compile step bounded by the program-instruction cap (kReMaxProgram).
+ * the source of the earlier bug-class. The parse recurses once per group,
+ * on the caller's kernel stack: bounded by kReMaxParseDepth and by the stack
+ * that is left (kJsStackGuardMargin).
  *
  * Matcher (ReExec): a flat loop over the bytecode with an EXPLICIT
  * arena-allocated backtracking stack and a step budget — never C++
@@ -993,7 +997,9 @@ Frag BuildAtom(ReCompiler& c, bool& isAssertion, bool& isLookbehind)
     {
     case '(':
     {
-        if (c.depth >= kReMaxParseDepth)
+        // A callback may compile a pattern with little stack left, and 64
+        // levels need more than the margin the caller checked for.
+        if (c.depth >= kReMaxParseDepth || duetos::web::WebStackExhausted(kJsStackGuardMargin))
         {
             c.Fail(ErrorCode::Overflow);
             return Frag{nullptr, 0};
