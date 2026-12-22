@@ -8,7 +8,7 @@
 // The LiveResolver body includes vmm.h (which drags in WHP headers).
 // Gate it so the test binary (VMM_DBG_NO_LIVE) compiles without WHP.
 #ifndef VMM_DBG_NO_LIVE
-#include <map>
+#include <memory>
 #include <mutex>
 #include <windows.h>
 #include "debug/host_stop.h"
@@ -289,87 +289,19 @@ void SetTestResolver(Resolver* r)
 namespace
 {
 
-// Layer-C breakpoint table: guestVA -> original byte.
-// Independent of GdbServer::m_bps — the two tables coexist and never share
-// entries.  Protected by g_layerCBpsMutex.
-std::map<uint64_t, uint8_t> g_layerCBps;
-std::mutex                  g_layerCBpsMutex;
+// Layer-C breakpoints. Independent of GdbServer's set -- the two never
+// share entries. Made on first use, once a Vmm exists.
+std::unique_ptr<debug::BreakpointSet> g_layerCBps;
+std::mutex                            g_layerCBpsMutex;
 
-// Plant a single 0xCC at gva, shadowing the original byte in g_layerCBps.
-// Must be called with g_layerCBpsMutex held (or during single-threaded
-// guest-paused context — the mutex is still taken for correctness).
-void PlantBpAtGva(uint64_t gva)
+// Caller must hold g_layerCBpsMutex. nullptr before a Vmm exists.
+debug::BreakpointSet* LayerCBps()
 {
-    Vmm* v = Vmm::Active();
-    if (!v)
+    if (!g_layerCBps && Vmm::Active())
     {
-        return;
+        g_layerCBps = std::make_unique<debug::BreakpointSet>(Vmm::Active()->DbgGuestCode());
     }
-    // Already planted — don't clobber the shadow.
-    if (g_layerCBps.count(gva))
-    {
-        return;
-    }
-    uint64_t gpa = 0;
-    if (!v->DbgResolveGpa(gva, gpa))
-    {
-        return;
-    }
-    uint8_t* p = static_cast<uint8_t*>(v->DbgHostPtr(gpa, 1));
-    if (!p)
-    {
-        return;
-    }
-    g_layerCBps[gva] = *p;
-    *p = 0xCC;
-}
-
-// Restore the original byte at gva and remove it from the table.
-// Caller must hold g_layerCBpsMutex.
-void ClearBpAtGva(uint64_t gva)
-{
-    auto it = g_layerCBps.find(gva);
-    if (it == g_layerCBps.end())
-    {
-        return;
-    }
-    Vmm* v = Vmm::Active();
-    if (v)
-    {
-        uint64_t gpa = 0;
-        if (v->DbgResolveGpa(gva, gpa))
-        {
-            uint8_t* p = static_cast<uint8_t*>(v->DbgHostPtr(gpa, 1));
-            if (p)
-            {
-                *p = it->second;
-            }
-        }
-    }
-    g_layerCBps.erase(it);
-}
-
-// Re-plant 0xCC for every entry in the table (used by Run()).
-// Caller must hold g_layerCBpsMutex.
-void ReinsertAllLayerC()
-{
-    Vmm* v = Vmm::Active();
-    if (!v)
-    {
-        return;
-    }
-    for (auto& kv : g_layerCBps)
-    {
-        uint64_t gpa = 0;
-        if (v->DbgResolveGpa(kv.first, gpa))
-        {
-            uint8_t* p = static_cast<uint8_t*>(v->DbgHostPtr(gpa, 1));
-            if (p)
-            {
-                *p = 0xCC;
-            }
-        }
-    }
+    return g_layerCBps.get();
 }
 
 } // namespace
@@ -415,8 +347,8 @@ bool Bp(const char* name)
         return false;
     }
     std::lock_guard<std::mutex> lk(g_layerCBpsMutex);
-    PlantBpAtGva(va);
-    return g_layerCBps.count(va) != 0;
+    debug::BreakpointSet* bps = LayerCBps();
+    return bps && bps->Insert(va) != debug::BpState::Refused;
 }
 
 bool Clr(const char* name)
@@ -432,12 +364,8 @@ bool Clr(const char* name)
         return false;
     }
     std::lock_guard<std::mutex> lk(g_layerCBpsMutex);
-    if (!g_layerCBps.count(va))
-    {
-        return false;
-    }
-    ClearBpAtGva(va);
-    return true;
+    debug::BreakpointSet* bps = LayerCBps();
+    return bps && bps->Remove(va);
 }
 
 void Step()
@@ -458,20 +386,9 @@ void Step()
     // via ReinsertAllLayerC() called from Run().
     {
         std::lock_guard<std::mutex> lk(g_layerCBpsMutex);
-        uint64_t rip = g_stop_state.rip;
-        auto     it  = g_layerCBps.find(rip);
-        if (it != g_layerCBps.end())
+        if (debug::BreakpointSet* bps = LayerCBps())
         {
-            uint64_t gpa = 0;
-            if (v->DbgResolveGpa(rip, gpa))
-            {
-                uint8_t* p =
-                    static_cast<uint8_t*>(v->DbgHostPtr(gpa, 1));
-                if (p)
-                {
-                    *p = it->second; // restore; keep shadow
-                }
-            }
+            bps->Lift(g_stop_state.rip);
         }
     }
 
@@ -501,7 +418,10 @@ void Run()
     // them on future passes.
     {
         std::lock_guard<std::mutex> lk(g_layerCBpsMutex);
-        ReinsertAllLayerC();
+        if (debug::BreakpointSet* bps = LayerCBps())
+        {
+            bps->Replant();
+        }
     }
 
     // Unblock the vCPU.

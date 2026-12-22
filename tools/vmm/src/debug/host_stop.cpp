@@ -43,7 +43,7 @@ bool HandleHostStop(Vmm& vmm, const WHV_RUN_VP_EXIT_CONTEXT& exit)
     // #BP: WHP leaves RIP pointing one byte past the int3.  Rewind so
     // that the next continue re-executes from the breakpoint address
     // (the byte will have been restored before resume).
-    if (et == 3)
+    if (debug::ClassifyDebugTrap(et, true, true) == debug::DebugTrap::OwnBreakpoint)
     {
         part.SetRip(0, exit.VpContext.Rip - 1);
     }

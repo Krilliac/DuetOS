@@ -38,12 +38,11 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
-#include <map>
 #include <mutex>
 #include <string>
 #include <thread>
 
-#include "guest_memory.h"
+#include "debug/breakpoints.h"
 #include "whp.h"
 
 namespace duetos::vmm
@@ -52,7 +51,7 @@ namespace duetos::vmm
 class GdbServer
 {
 public:
-    GdbServer(Partition& part, GuestMemory& mem, uint16_t port);
+    GdbServer(Partition& part, const debug::GuestCode& code, uint16_t port);
     ~GdbServer();
 
     enum class Resume
@@ -132,20 +131,15 @@ private:
     std::string ReadMem(uint64_t gva, uint64_t len);
     bool WriteMem(uint64_t gva, const std::string& hexData);
 
-    void InsertBreakpoint(uint64_t gva);
-    void RemoveBreakpoint(uint64_t gva);
-    void ReinsertAll();
-
     Partition&   m_part;
-    GuestMemory& m_mem;
+    const debug::GuestCode& m_code;
     uint16_t     m_port;
     SOCKET       m_listen = INVALID_SOCKET;
     SOCKET       m_conn   = INVALID_SOCKET;
 
     MonitorFn m_monitor;
-    std::map<uint64_t, uint8_t> m_bps;   // gva -> shadowed orig byte
-    uint64_t m_stepOverBp = 0;           // bp lifted for step-off
-    bool     m_haveStepOver = false;
+    debug::BreakpointSet m_bps;
+    bool m_haveStepOver = false; // one breakpoint is lifted for a step
 
     // Async-interrupt state. The watcher reads m_conn while the
     // guest is running; ServeStopped owns m_conn while it doesn't.

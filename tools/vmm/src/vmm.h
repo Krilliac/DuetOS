@@ -12,6 +12,7 @@
 #include "debug/elf_symbols.h"
 #include "debug/exit_trace.h"
 #include "debug/gdb_server.h"
+#include "debug/guest_code.h"
 #include "debug/guest_view.h"
 #include "debug/record.h"
 #include "devices/ioapic.h"
@@ -92,6 +93,7 @@ public:
     void* DbgHostPtr(uint64_t gpa, uint64_t len) const;
     const ElfSymbols::Sym* DbgFindSym(const char* name) const;
     const ElfSymbols& DbgSymbols() const;
+    const debug::GuestCode& DbgGuestCode() const { return *m_code; }
     Partition& DbgPartition() { return m_part; }
 
     // Typed live view of curated guest kernel globals. Populated
@@ -123,6 +125,7 @@ private:
     VmConfig                       m_cfg;
     Partition                      m_part;
     std::unique_ptr<GuestMemory>   m_mem;
+    std::unique_ptr<LiveGuestCode> m_code;
     FbWindow                       m_window;
     Serial16550                    m_com1;
     Pit8254                        m_pit;

@@ -60,7 +60,7 @@ Vmm* Vmm::Active()
 
 bool Vmm::DbgResolveGpa(uint64_t gva, uint64_t& gpa) const
 {
-    return m_part.TranslateGva(0, gva, gpa);
+    return m_code->Translate(gva, gpa);
 }
 
 void* Vmm::DbgHostPtr(uint64_t gpa, uint64_t len) const
@@ -78,7 +78,7 @@ const ElfSymbols& Vmm::DbgSymbols() const
     return m_symbols;
 }
 
-Vmm::Vmm(VmConfig cfg) : m_cfg(std::move(cfg)), m_part(/*cpuCount=*/1, /*debugExits=*/m_cfg.gdbPort != 0)
+Vmm::Vmm(VmConfig cfg) : m_cfg(std::move(cfg)), m_part(/*cpuCount=*/1, /*debugExits=*/debug::WantDebugExits(m_cfg.gdbPort != 0, HostAttachOwnsDebug()))
 {
     // Route B evidence: report whether this host's WinHvPlatform.dll exports
     // the vPCI (device-assignment) API. Diagnostic only; see the GAP in
@@ -93,6 +93,7 @@ Vmm::Vmm(VmConfig cfg) : m_cfg(std::move(cfg)), m_part(/*cpuCount=*/1, /*debugEx
                 vpci.Complete() ? "api present; device assignment not implemented (GAP)" : "api absent on this host");
 
     m_mem = std::make_unique<GuestMemory>(m_part, m_cfg.ramBytes);
+    m_code = std::make_unique<LiveGuestCode>(m_part, *m_mem);
 
     LoadedImage img = LoadElf64(m_cfg.kernelPath, *m_mem);
     std::printf("[vmm] kernel: entry=0x%llx load=[0x%llx,0x%llx)\n", (unsigned long long)img.entry,
@@ -178,7 +179,7 @@ Vmm::Vmm(VmConfig cfg) : m_cfg(std::move(cfg)), m_part(/*cpuCount=*/1, /*debugEx
 
     if (m_cfg.gdbPort != 0)
     {
-        m_gdb = std::make_unique<GdbServer>(m_part, *m_mem, m_cfg.gdbPort);
+        m_gdb = std::make_unique<GdbServer>(m_part, *m_code, m_cfg.gdbPort);
         m_gdb->SetMonitor([this](const std::string& c) { return Monitor(c); });
         // Wire VS Pause / Break-All to a WHP cancellation. The
         // GdbServer watcher thread (started in WaitForConnection)
@@ -600,7 +601,7 @@ int Vmm::Run()
         }
     }
 
-    if (m_gdb)
+    if (debug::HoldForGdbClient(m_gdb != nullptr, m_gdb && m_gdb->attached(), HostAttachOwnsDebug()))
     {
         // Stop before the first instruction so the client can plant
         // boot breakpoints (matches the QEMU `-S` flow VS expects).

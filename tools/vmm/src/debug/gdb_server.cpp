@@ -55,8 +55,8 @@ constexpr WHV_REGISTER_NAME kRegs[] = {
 
 } // namespace
 
-GdbServer::GdbServer(Partition& part, GuestMemory& mem, uint16_t port)
-    : m_part(part), m_mem(mem), m_port(port)
+GdbServer::GdbServer(Partition& part, const debug::GuestCode& code, uint16_t port)
+    : m_part(part), m_code(code), m_port(port), m_bps(code)
 {
     WSADATA wsa;
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0)
@@ -306,14 +306,11 @@ std::string GdbServer::ReadMem(uint64_t gva, uint64_t len)
     for (uint64_t i = 0; i < len; ++i)
     {
         uint64_t gpa = 0;
-        if (!m_part.TranslateGva(0, gva + i, gpa)) return "E14";
-        uint8_t* p = static_cast<uint8_t*>(m_mem.HostPtr(gpa, 1));
+        if (!m_code.Translate(gva + i, gpa)) return "E14";
+        const uint8_t* p = m_code.Byte(gpa);
         if (!p) return "E14";
-        uint8_t b = *p;
         // Show the shadowed original byte, not the planted 0xCC.
-        auto it = m_bps.find(gva + i);
-        if (it != m_bps.end()) b = it->second;
-        HexByte(out, b);
+        HexByte(out, m_bps.Original(gva + i, *p));
     }
     return out;
 }
@@ -323,50 +320,12 @@ bool GdbServer::WriteMem(uint64_t gva, const std::string& hexData)
     for (size_t i = 0; i + 1 < hexData.size(); i += 2)
     {
         uint64_t gpa = 0;
-        if (!m_part.TranslateGva(0, gva + i / 2, gpa)) return false;
-        uint8_t* p = static_cast<uint8_t*>(m_mem.HostPtr(gpa, 1));
+        if (!m_code.Translate(gva + i / 2, gpa)) return false;
+        uint8_t* p = m_code.Byte(gpa);
         if (!p) return false;
         *p = (Unhex(hexData[i]) << 4) | Unhex(hexData[i + 1]);
     }
     return true;
-}
-
-void GdbServer::InsertBreakpoint(uint64_t gva)
-{
-    if (m_bps.count(gva)) return;
-    uint64_t gpa = 0;
-    if (!m_part.TranslateGva(0, gva, gpa)) return;
-    uint8_t* p = static_cast<uint8_t*>(m_mem.HostPtr(gpa, 1));
-    if (!p) return;
-    m_bps[gva] = *p;
-    *p = 0xCC;
-}
-
-void GdbServer::RemoveBreakpoint(uint64_t gva)
-{
-    auto it = m_bps.find(gva);
-    if (it == m_bps.end()) return;
-    uint64_t gpa = 0;
-    if (m_part.TranslateGva(0, gva, gpa))
-    {
-        uint8_t* p = static_cast<uint8_t*>(m_mem.HostPtr(gpa, 1));
-        if (p) *p = it->second;
-    }
-    m_bps.erase(it);
-}
-
-void GdbServer::ReinsertAll()
-{
-    for (auto& kv : m_bps)
-    {
-        uint64_t gpa = 0;
-        if (m_part.TranslateGva(0, kv.first, gpa))
-        {
-            uint8_t* p =
-                static_cast<uint8_t*>(m_mem.HostPtr(gpa, 1));
-            if (p) *p = 0xCC;
-        }
-    }
 }
 
 int GdbServer::OnException(uint32_t vp, uint8_t exceptionType)
@@ -397,7 +356,7 @@ int GdbServer::OnException(uint32_t vp, uint8_t exceptionType)
         // Distinguish by membership in m_bps. If rip-1 is one we
         // planted, it's ours; otherwise hands off.
         const uint64_t rip = m_part.GetRip(vp);
-        if (m_bps.count(rip - 1) != 0)
+        if (m_bps.Owns(rip - 1))
         {
             m_part.SetRip(vp, rip - 1);
         }
@@ -407,33 +366,20 @@ int GdbServer::OnException(uint32_t vp, uint8_t exceptionType)
 
 bool GdbServer::RipAtBreakpoint(uint32_t vp) const
 {
-    return m_bps.count(m_part.GetRip(vp)) != 0;
+    return m_bps.Owns(m_part.GetRip(vp));
 }
 
 void GdbServer::StepOffBegin(uint32_t vp)
 {
     const uint64_t rip = m_part.GetRip(vp);
-    auto it = m_bps.find(rip);
-    if (it == m_bps.end()) return;
-    uint64_t gpa = 0;
-    if (m_part.TranslateGva(0, rip, gpa))
-    {
-        uint8_t* p = static_cast<uint8_t*>(m_mem.HostPtr(gpa, 1));
-        if (p) *p = it->second; // restore original; keep shadow
-    }
-    m_stepOverBp = rip;
+    if (!m_bps.Lift(rip)) return;
     m_haveStepOver = true;
 }
 
 void GdbServer::StepOffEnd()
 {
     if (!m_haveStepOver) return;
-    uint64_t gpa = 0;
-    if (m_part.TranslateGva(0, m_stepOverBp, gpa))
-    {
-        uint8_t* p = static_cast<uint8_t*>(m_mem.HostPtr(gpa, 1));
-        if (p) *p = 0xCC;
-    }
+    m_bps.Replant();
     m_haveStepOver = false;
 }
 
@@ -534,8 +480,7 @@ GdbServer::Resume GdbServer::ServeStopped(int sig)
                 SendPacket("E22");
                 continue;
             }
-            InsertBreakpoint(a);
-            SendPacket("OK");
+            SendPacket(debug::InsertReply(m_bps.Insert(a)));
         }
         else if (cmd == 'z' && pkt[1] == '0')
         {
@@ -545,17 +490,17 @@ GdbServer::Resume GdbServer::ServeStopped(int sig)
                 SendPacket("E22");
                 continue;
             }
-            RemoveBreakpoint(a);
+            m_bps.Remove(a);
             SendPacket("OK");
         }
         else if (cmd == 'c')
         {
-            ReinsertAll();
+            m_bps.Replant();
             return Resume::Continue;
         }
         else if (cmd == 's')
         {
-            ReinsertAll();
+            m_bps.Replant();
             return Resume::Step;
         }
         else if (cmd == 'D' || cmd == 'k')
