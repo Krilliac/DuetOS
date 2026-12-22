@@ -646,12 +646,7 @@ and [Win32 PE Subsystem](../subsystems/Win32-PE-Subsystem.md); the remaining
 *Cooperative cancellation of blocked user waits* above.)
 
 - **Residual:** runtime concurrent socket open/close/I/O stress validation
-  under multi-vCPU boot beyond the host contract checks. Also open:
-  `SO_KEEPALIVE` / `TCP_NODELAY` are accepted but not plumbed to TCP
-  (`tcp::SetKeepAlive` has no caller; nothing in TCP reads `opt_tcp_nodelay`;
-  no Nagle or sender SWS avoidance) (backlog: `net-core:so-keepalive-nodelay-unplumbed`,
-  `markers-sweep:tcp-keepalive-seam-unwired`,
-  `linux-subsystem-syscalls:so-keepalive-dropped`).
+  under multi-vCPU boot beyond the host contract checks.
 
 ### Chrome tactility (Pass A) - residual
 
@@ -772,12 +767,10 @@ and [RBAC and Elevation](../security/RBAC-and-Elevation.md); the wiki's KDF
   DuetFS system partition, GRUB stub, real `BOOTX64.EFI` stamped
   to the spec-mandated removable path, opt-in kernel-ELF embed
   via `DUETOS_INSTALLER_KERNEL_EMBED`) is all in tree and the
-  layout math runs a boot self-test every boot. Known blockers for real
-  hardware: the installed `grub.cfg` (emitted by `boot_slot.cpp`) lacks the
-  GRUB 2.12 EFI heap-headroom line and video setup (backlog:
-  `gap-boot-install-update-power:installed-grubcfg-no-heap-headroom`), and the
-  installer leaks registered partitions on a partial failure (backlog:
-  `gap-error-path-resource-leaks:installer-partial-partition-create`).
+  layout math runs a boot self-test every boot. The installed `grub.cfg`
+  carries the GRUB 2.12 EFI heap-headroom line and the video setup, and a
+  failed partition step rolls its partitions back
+  ([Boot Slots](../filesystem/Boot-Slots.md)).
 
 ### System updater — production signing ops & bare-metal A/B soak (residual)
 
@@ -1270,7 +1263,7 @@ disk quotas, and NFSv3 client have all landed — see owning pages under
 
 ### Tier 5 — networking
 
-(TLS 1.3 + mTLS/PSK/OCSP, dual-stack IPv6 + NDP/SLAAC, and `http_pool` have landed; WireGuard is wired to a UDP transport (`wg up`, off by default; live interop against a reference peer and a two-node QEMU smoke are PROOF pending); DoQ, DoH, and mDNS are wired into name resolution (`resolver`: `.local` via one-shot mDNS, opt-in strict DoQ over real QUIC v1 / TLS 1.3 / X.509 (`resolver doq`), opt-in strict DoH, opt-in mDNS responder; AAAA in `NetDnsQueryA`, a boot-time TLS verifier for DoH, and live internet DoQ interop remain open); the RDP TCP listener exists, off by default, behind an access-key pre-handshake (server-side TLS/CredSSP and stock-client interop remain open) — see [Network Stack](../networking/Network-Stack.md) and [WireGuard](../networking/WireGuard.md).)
+(TLS 1.3 + PSK/OCSP (mTLS is in `tls13.cpp` with host tests only; no kernel caller uses it), dual-stack IPv6 + NDP/SLAAC, and `http_pool` have landed; WireGuard is wired to a UDP transport (`wg up`, off by default; live interop against a reference peer and a two-node QEMU smoke are PROOF pending); DoQ, DoH, and mDNS are wired into name resolution (`resolver`: `.local` via one-shot mDNS, opt-in strict DoQ over real QUIC v1 / TLS 1.3 / X.509 (`resolver doq`), opt-in strict DoH, opt-in mDNS responder; AAAA in `NetDnsQueryA`, a boot-time TLS verifier for DoH, and live internet DoQ interop remain open); the RDP TCP listener exists, off by default, behind an access-key pre-handshake (server-side TLS/CredSSP and stock-client interop remain open) — see [Network Stack](../networking/Network-Stack.md) and [WireGuard](../networking/WireGuard.md).)
 
 - **IPv6 deferred items:** MLD multicast and IPv6 fragment reassembly.
 - **NAT + bridging.** (The firewall / packet filter and WPA3-SAE

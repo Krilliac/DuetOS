@@ -172,11 +172,11 @@ the cap table.
 
 ## Known Limits / GAPs
 
-- **P-521 / Ed448 not yet implemented.** RSA (PKCS#1 v1.5 + RSASSA-PSS
+- **Ed448 is not implemented.** RSA (PKCS#1 v1.5 + RSASSA-PSS
   over SHA-256/384/512), Ed25519 (`crypto/ed25519.h`, RFC 8032), X25519
-  (`crypto/x25519.h`), and NIST P-256/P-384 ECDSA (`net/ec.h`,
-  uncompressed + compressed SEC1 points) are live; P-521 and Ed448 fail
-  closed.
+  (`crypto/x25519.h`), and NIST P-256/P-384/P-521 ECDSA verify
+  (`net/ec.h`, uncompressed + compressed SEC1 points) are live; Ed448
+  fails closed.
 - **PBKDF2 is locked to 4096 iters in the WPA2 path.** That is the
   spec; if you want stronger stretch for password storage, use
   Argon2id (V2 password hash) instead.

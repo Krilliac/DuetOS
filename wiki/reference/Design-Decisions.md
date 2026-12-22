@@ -19269,3 +19269,9 @@ Rejected:
 - The x64 design, a table of active catches keyed by thread ID (`cxx_rethrow.h`): it needs a system call per lookup, a limit on threads and a way to reclaim the slots of dead threads, all to recover what the chain gives for free here. x64 has no such chain.
 - Thread-local storage for "the current exception", as Microsoft's runtime does: the DLL has no TLS slot and no thread-detach hook, and fibers would share one value.
 - Forwarding msvcrt's names in `msvcrt_32.def`: lld 18 writes `_vcruntime140.` as the target of an i386 `.def` forwarder, which the loader cannot find. They are `/export:` options in `build-msvcrt-32-dll.sh`.
+
+### CUBIC with a NewReno floor is the default TCP congestion control (2026-12-21, e-docs-fs-net)
+
+CUBIC replaced Reno as the default; each TCB keeps a NewReno floor and a kill
+switch (`t.cubic.enabled`, `kernel/net/tcp.cpp`). This supersedes the CUBIC
+and SACK deferrals in the TCP v1 entry: SACK recovery (RFC 6675) is also live.
