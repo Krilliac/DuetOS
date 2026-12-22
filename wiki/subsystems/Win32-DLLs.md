@@ -150,10 +150,9 @@ do. See
 
 ## Known Limits / GAPs / STUBs
 
-The userland DLLs carry **zero** `// STUB:` / `// GAP:` markers in
-source today — this wiki and
-[`Win32-Surface-Status`](../reference/Win32-Surface-Status.md) are
-the authoritative stub inventory. The per-method REAL / GAP /
+[`Win32-Surface-Status`](../reference/Win32-Surface-Status.md) is the
+stub inventory; the sources mark single limits where they are
+(`git grep -nE "(STUB|GAP):" userland/libs`). The per-method REAL / GAP /
 STUB / MISSING breakdown lives there; consult it before assuming a
 named export is real. Page-level limits:
 
