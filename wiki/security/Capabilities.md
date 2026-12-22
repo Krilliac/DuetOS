@@ -136,7 +136,7 @@ syscalls stay **dynamic** rows in `abi/native_syscalls.json` (no
   (`kernel/subsystems/audio/audio_capture_readers.h`), so one recorder
   cannot drain another; the cursor is released, and the microphone
   stopped with the last recorder, at process exit. Playback is ungated
-  by design: each process mixes only through its own producer cursor and
+  by design: each process mixes only through its own producer cursors and
   the per-process mixer volume / mute can silence it. No built-in role
   except `root` holds `kCapAudioCapture` (`developer`/`auditor` do not).
 - **Linux tty / COM1 output -> `kCapSerialConsole`.** Linux writes that
