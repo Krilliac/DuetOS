@@ -335,6 +335,31 @@ void TestLateWake()
     EXPECT_FALSE(IdleWakeWasLate(retired, 1ull << 40, kTscPerUs));
 }
 
+// Without a hold the answer can beat the other CPU to its wait: a loaded guest
+// showed 262 wakes by store in 10,000 rounds, where 1,000 are asked for. The
+// rounds that hold must give enough of them on their own, with room to spare.
+void TestSelfTestHolds()
+{
+    constexpr u64 kRounds = 10000;
+    for (const bool mwait : {false, true})
+    {
+        u64 holds = 0;
+        for (u64 round = 0; round < kRounds; ++round)
+            holds += IdleWakeTestHolds(mwait, round) ? 1u : 0u;
+        IdleWakeTestResult r{};
+        r.rounds = r.rounds_wanted = kRounds;
+        r.consumed = r.timed = true;
+        r.mwait = mwait;
+        r.store_wakes = holds / 2u; // one of the four waits of two such rounds
+        EXPECT_TRUE(IdleWakeTestPassed(r));
+        // A guest that never waits by the line must still fail.
+        r.store_wakes = 0;
+        EXPECT_FALSE(IdleWakeTestPassed(r));
+        // 40 us a round: boot must not pay for more than it needs.
+        EXPECT_TRUE(mwait || holds <= kRounds / 4u);
+    }
+}
+
 void TestSelfTestVerdict()
 {
     // A good run on a CPU that waits in MWAIT.
@@ -400,6 +425,7 @@ int main()
     TestAsksForPass();
     TestNoLostWake();
     TestLateWake();
+    TestSelfTestHolds();
     TestSelfTestVerdict();
     return finish_main("cpu_idle_policy");
 }

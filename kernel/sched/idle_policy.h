@@ -269,6 +269,17 @@ constexpr u64 IdleLateWakesAllowed(u64 late_polls)
     return 2u + 4u * late_polls;
 }
 
+/// Rounds of the self-test come in blocks of this many.
+constexpr u64 kIdleWakeTestBlockRounds = 50;
+
+/// Whether each side holds the ball for a moment in this round (0-based), so
+/// that the other CPU has reached its wait before the answer comes.
+constexpr bool IdleWakeTestHolds(bool mwait, u64 round)
+{
+    (void)round;
+    return mwait;
+}
+
 /// Boot work shares both CPUs, so some hand-offs meet a busy CPU and use the
 /// interrupt. A tenth by store proves the path carried real wakes.
 constexpr bool IdleWakeTestPassed(const IdleWakeTestResult& r)

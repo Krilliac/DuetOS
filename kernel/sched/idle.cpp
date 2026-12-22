@@ -270,10 +270,10 @@ namespace
 constexpr u64 kPingPongRounds = 10000;
 constexpr u64 kPingPongDeadlineTicks = 2000; // 20 s; a lost wake costs a 10 ms tick
 constexpr u64 kPingPongRecheckTicks = 100;
-constexpr u64 kPingPongBlockRounds = 50; // MWAIT and polling take turns
-static_assert(kPingPongRounds % (2 * kPingPongBlockRounds) == 0);
-// With MWAIT under test each side holds the ball this long. An immediate
-// answer mostly arrives before the other CPU reaches its MWAIT.
+// With MWAIT under test, blocks of MWAIT and polling take turns.
+static_assert(kPingPongRounds % (2 * kIdleWakeTestBlockRounds) == 0);
+// How long a side holds the ball in the rounds of IdleWakeTestHolds. An
+// immediate answer mostly arrives before the other CPU reaches its wait.
 constexpr u64 kPingPongHoldUs = 20;
 
 // Static: a side that outlives the deadline must not touch a dead stack.
@@ -284,6 +284,7 @@ struct PingPong
     u64 rounds_done;
     u64 slow_rounds;
     u64 hold_tsc;
+    bool mwait;
     u32 sides_done;
     bool stop;
 };
@@ -320,9 +321,10 @@ void PingPongSide(void* arg)
                 ++pp.slow_rounds;
             last = now;
             __atomic_store_n(&pp.rounds_done, round, __ATOMIC_RELEASE);
-            __atomic_store_n(&g_poll_phase, (round / kPingPongBlockRounds) % 2u != 0u, __ATOMIC_RELAXED);
+            __atomic_store_n(&g_poll_phase, (round / kIdleWakeTestBlockRounds) % 2u != 0u, __ATOMIC_RELAXED);
         }
-        for (const u64 begin = time::ReadTsc(); time::ReadTsc() - begin < pp.hold_tsc;)
+        const u64 hold = IdleWakeTestHolds(pp.mwait, round - 1) ? pp.hold_tsc : 0u;
+        for (const u64 begin = time::ReadTsc(); time::ReadTsc() - begin < hold;)
             asm volatile("pause" : : : "memory");
         PingPongPost(side ^ 1u);
     }
@@ -379,7 +381,8 @@ void IdleWakeSelfTest()
     r.timed = g_idle_cpus[0].tsc_per_us != 0u && g_idle_cpus[peer].tsc_per_us != 0u;
 
     PingPong& pp = g_ping_pong;
-    pp.hold_tsc = r.mwait ? kPingPongHoldUs * g_idle_cpus[0].tsc_per_us : 0u;
+    pp.mwait = r.mwait;
+    pp.hold_tsc = kPingPongHoldUs * g_idle_cpus[0].tsc_per_us;
     const TaskCreateResult a = SchedCreate(&PingPongSide, reinterpret_cast<void*>(uptr{0}), "idle-wake-a");
     const TaskCreateResult b = SchedCreate(&PingPongSide, reinterpret_cast<void*>(uptr{1}), "idle-wake-b");
     const bool pinned = a.created && b.created && SchedSetAffinityByTid(a.tid, 0) == AffinityResult::Success &&
