@@ -2635,8 +2635,7 @@ void KbdReaderTask(void*)
         if (ctrl && !alt && !shift && (ev.code == 'c' || ev.code == 'C'))
         {
             duetos::drivers::video::CompositorLock();
-            const auto active = duetos::drivers::video::WindowActive();
-            if (active != duetos::drivers::video::kWindowInvalid && active == duetos::apps::browser::BrowserWindow())
+            if (duetos::core::CtrlCTargetNow() == duetos::core::CtrlCTarget::Browser)
             {
                 duetos::apps::browser::BrowserFeedKey(static_cast<duetos::u16>(ev.code), ev.modifiers);
                 duetos::drivers::video::CompositorUnlock();
