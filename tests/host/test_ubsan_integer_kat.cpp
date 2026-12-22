@@ -52,6 +52,7 @@ int main()
 #include "net/x509_verify.h"
 #include "security/blake2b.h"
 #include "security/chacha20_poly1305.h"
+#include "util/compiler.h"
 
 #include <sys/wait.h>
 #include <unistd.h>
