@@ -363,7 +363,8 @@ Device Developer Kit.
   compositor blit every pixel again: the VGA half owned the video memory
   in between, and an idle desktop has no damage of its own. QEMU's adapter
   answers the Bochs VBE ports too, for its VGA half, and
-  `display_power.cpp` drives both.
+  `display_power.cpp` drives both; the Bochs path asks for the same
+  repaint, so only the host test shows whether this one works.
 - **After a mode write** QEMU drops the updates it read before its first
   refresh. The driver sends the whole screen once more when the host has
   refreshed, from the next present or from `Svga2Poll` on the ui-ticker.
