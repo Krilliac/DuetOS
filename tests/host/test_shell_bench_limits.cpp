@@ -380,6 +380,8 @@ void TestSizesThatRunForMinutesAreRefused()
     EXPECT_TRUE(g_wakeups <= 200001u);
     EXPECT_TRUE(g_blends <= 20000u && g_blends != 0);
     Bench("sched", "61");
+    EXPECT_EQ(duetos::core::diag::g_sched_secs, 0u);
+    Bench("sched", "60");
     EXPECT_EQ(duetos::core::diag::g_sched_secs, 60u);
 }
 

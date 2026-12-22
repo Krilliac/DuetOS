@@ -99,8 +99,9 @@ constexpr u64 kDefaultMutexIters = 100'000;
 constexpr u64 kDefaultSyscallIters = 100'000;
 constexpr u64 kDefaultWakeupIters = 10'000;
 constexpr u64 kDefaultBlendIters = 1'000;
-// The pixel count is multiplied by 1000 before the division.
-constexpr u64 kMaxBlendIters = 1'000'000;
+// Nothing can stop these loops, and one typed at the desktop holds the keyboard reader until it ends.
+constexpr u64 kMaxItersFactor = 20; // times the default
+constexpr u64 kMaxBlendIters = kMaxItersFactor * kDefaultBlendIters;
 constexpr u64 kKmallocSize = 64;
 constexpr u64 kKmallocScanLiveSlots = 128;
 constexpr u64 kKmallocScanSize = 256;
@@ -537,7 +538,10 @@ void PrintUsage()
     ConsoleWrite(", wakeup=");
     WriteDecPadded(kDefaultWakeupIters, 0);
     ConsoleWriteChar('\n');
-    ConsoleWriteln("  reports cycles/op, ns/op, ops/sec; ^C is not honoured (loops are short)");
+    ConsoleWriteln("  reports cycles/op, ns/op, ops/sec");
+    ConsoleWriteln("  every run ends by itself: ITERS at most 20x the default, sched 60 s,");
+    ConsoleWriteln("  tcp 30 s or 256 MiB, aesgcm 65536 KiB. ^C typed at the desktop has no");
+    ConsoleWriteln("  effect before that; from COM1 it stops tcp and aesgcm");
 }
 
 } // namespace
@@ -571,6 +575,13 @@ void CmdBench(u32 argc, char** argv)
         if (!ParseU64Str(argv[2], &v) || v == 0)
         {
             ConsoleWriteln("BENCH: bad ITERS");
+            return 0;
+        }
+        if (v > fallback * kMaxItersFactor)
+        {
+            ConsoleWrite("BENCH: too many, the most is ");
+            WriteU64Dec(fallback * kMaxItersFactor);
+            ConsoleWriteln("");
             return 0;
         }
         return v;
@@ -670,11 +681,6 @@ void CmdBench(u32 argc, char** argv)
         const u64 iters = resolve_iters(kDefaultBlendIters);
         if (iters == 0)
         {
-            return;
-        }
-        if (iters > kMaxBlendIters)
-        {
-            ConsoleWriteln("BENCH: bad ITERS");
             return;
         }
         RunBlend(iters);
