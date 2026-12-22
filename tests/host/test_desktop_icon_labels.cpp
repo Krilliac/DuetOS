@@ -8,9 +8,12 @@
 // DesktopIconsPaint and its layout are lifted out of desktop_icons.cpp and
 // run against a recorder over theme.cpp's own palettes. Properties:
 //   - bitmap theme, icon not hovered: nothing opaque is painted in the
-//     label's rectangle; the name is drawn transparently, a one-pixel shadow
-//     first and the ink on top,
-//   - bitmap theme, hovered icon: the name stands in a bar of the accent, in
+//     label's rectangle; the name is drawn transparently, once, over an
+//     outline of the opposite pole on all eight neighbours, so it reads on
+//     whatever the wallpaper painted there (white on Duet Classic's teal
+//     was 3.97:1 with only a shadow below and right),
+//   - bitmap theme, hovered icon: the name stands, drawn once, in a bar of
+//     the accent 12 px high (the 8 px text plus 4) with 4 px at each end, in
 //     an ink that reaches 4.5:1 on it,
 //   - glass theme: the name goes through ChromeTextDraw exactly as before.
 
@@ -21,6 +24,7 @@
 #include "drivers/video/chrome_text_layout.h"
 #include "drivers/video/desktop_icons.h"
 #include "drivers/video/framebuffer.h"
+#include "drivers/video/quick_launcher_ink.h"
 #include "drivers/video/theme.h"
 
 #include <cmath>
@@ -249,34 +253,54 @@ int main()
                 }
                 EXPECT_TRUE(!Overlaps(o, label));
             }
-            // The name itself: a shadow one pixel down and right, then the ink.
-            const TextDraw* shadow = nullptr;
-            const TextDraw* ink = nullptr;
+            // The name itself: an outline on all eight neighbours first,
+            // then the ink, once (a second pass one pixel right closed the
+            // counters of M and n).
+            bool neighbour[3][3] = {};
+            std::vector<TextDraw> draws; // every draw of this name, in paint order
             for (const TextDraw& d : g_text)
             {
-                if (d.text != kLabels[i])
+                if (d.text == kLabels[i])
                 {
-                    continue;
-                }
-                EXPECT_TRUE(d.transparent);
-                if (d.y == label.y + 1u && shadow == nullptr)
-                {
-                    shadow = &d;
-                }
-                if (d.y == label.y)
-                {
-                    ink = &d;                       // the last pass at the label's own row
-                    EXPECT_TRUE(shadow != nullptr); // drawn after the shadow
+                    EXPECT_TRUE(d.transparent);
+                    draws.push_back(d);
                 }
             }
-            EXPECT_TRUE(shadow != nullptr && ink != nullptr);
-            if (shadow != nullptr && ink != nullptr)
+            if (draws.size() != 9u)
             {
-                EXPECT_EQ(shadow->fg, 0x00000000u);
-                EXPECT_EQ(ink->fg, 0x00FFFFFFu);
-                EXPECT_TRUE(shadow->x > ink->x - 1u && shadow->x <= ink->x + 1u);
-                EXPECT_TRUE(ink->x >= label.x && ink->x + 8u * std::strlen(kLabels[i]) <= label.x + label.w);
+                std::fprintf(stderr, "theme %s: '%s' takes %u draws, not 8 outline passes and the ink\n", theme.name,
+                             kLabels[i], static_cast<u32>(draws.size()));
             }
+            EXPECT_EQ(static_cast<u32>(draws.size()), 9u);
+            if (draws.empty())
+            {
+                continue;
+            }
+            // The ink is the last pass, on the label's own row.
+            const u32 ink_x = draws.back().x;
+            const u32 ink_fg = draws.back().fg;
+            EXPECT_EQ(draws.back().y, label.y);
+            for (size_t k = 0; k + 1u < draws.size(); ++k)
+            {
+                const u32 dx = draws[k].x + 1u - ink_x; // 0..2 for the eight neighbours
+                const u32 dy = draws[k].y + 1u - label.y;
+                EXPECT_TRUE(dx <= 2u && dy <= 2u && !(dx == 1u && dy == 1u));
+                if (dx <= 2u && dy <= 2u)
+                {
+                    neighbour[dy][dx] = true;
+                }
+                // The opposite pole of the ink: the name never depends on the wallpaper.
+                EXPECT_TRUE(Ratio100(draws[k].fg, ink_fg) >= 1500);
+            }
+            for (u32 dy = 0; dy < 3u; ++dy)
+            {
+                for (u32 dx = 0; dx < 3u; ++dx)
+                {
+                    EXPECT_TRUE(neighbour[dy][dx] == !(dx == 1u && dy == 1u));
+                }
+            }
+            EXPECT_TRUE(Ratio100(ink_fg, theme.desktop_bg & 0x00FFFFFFu) >= 450);
+            EXPECT_TRUE(ink_x >= label.x && ink_x + 8u * std::strlen(kLabels[i]) <= label.x + label.w);
         }
 
         // Hovered icon: the accent bar under its name, readable ink on it;
@@ -284,21 +308,36 @@ int main()
         Paint(id, 1);
         const Box hovered = LabelRect(1, tile_side);
         const u32 accent = theme.taskbar_accent & 0x00FFFFFFu;
+        Box bar{};
         bool bar_found = false;
         for (const Box& o : g_opaque)
         {
             if (Overlaps(o, hovered) && o.rgb == accent && o.h <= 12u)
             {
                 bar_found = true;
+                bar = o;
             }
         }
         EXPECT_TRUE(bar_found);
-        bool hovered_ink_found = false;
+        u32 hovered_draws = 0;
         for (const TextDraw& d : g_text)
         {
-            if (d.text == kLabels[1] && d.y == hovered.y)
+            if (d.text == kLabels[1])
             {
-                hovered_ink_found = true;
+                // On the bar the name is drawn once and needs no outline.
+                ++hovered_draws;
+                EXPECT_EQ(d.y, hovered.y);
+                // The band is the 8 px text plus 4, with 4 px at each end.
+                if (bar.h != 12u || bar.y + 2u != d.y || bar.x + 4u != d.x ||
+                    bar.x + bar.w != d.x + 8u * static_cast<u32>(std::strlen(kLabels[1])) + 4u)
+                {
+                    std::fprintf(stderr, "theme %s: hover bar %u,%u %ux%u around text at %u,%u\n", theme.name, bar.x,
+                                 bar.y, bar.w, bar.h, d.x, d.y);
+                }
+                EXPECT_EQ(bar.h, 12u);
+                EXPECT_EQ(bar.y + 2u, d.y);
+                EXPECT_EQ(bar.x + 4u, d.x);
+                EXPECT_EQ(bar.x + bar.w, d.x + 8u * static_cast<u32>(std::strlen(kLabels[1])) + 4u);
                 const long r = Ratio100(d.fg, accent);
                 if (r < 450)
                 {
@@ -308,7 +347,7 @@ int main()
                 EXPECT_TRUE(r >= 450);
             }
         }
-        EXPECT_TRUE(hovered_ink_found);
+        EXPECT_EQ(hovered_draws, 1u);
         const Box other = LabelRect(0, tile_side);
         for (const Box& o : g_opaque)
         {
