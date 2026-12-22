@@ -90,6 +90,7 @@ constexpr u32 kCaptionBorderRgb = 0x00FFD400u;
 constexpr u32 kCaptionFgRgb = 0x00FFFFFFu;
 #endif
 constinit bool g_narrator_output_enabled = false;
+constinit u32 g_noted_active_window = accessibility::kInvalidWindowId;
 // IME narration may quote the composed text only while the focused text
 // target has been declared non-secret (see UiSetImeTextNarrationAllowed).
 constinit bool g_ime_text_narration_allowed = false;
@@ -822,7 +823,29 @@ void UiNotifyWindowFocused(u32 window_id, i32 anchor_x, i32 anchor_y, u32 cursor
 
 void UiNoteActiveWindow(u32 window_id)
 {
-    (void)window_id;
+    {
+        sync::SpinLockGuard guard(g_live_hooks_lock);
+        if (g_noted_active_window == window_id)
+        {
+            return;
+        }
+        g_noted_active_window = window_id;
+        if (!g_narrator_output_enabled)
+        {
+            return;
+        }
+    }
+    auto& comp = accessibility::GlobalA11yCompositor();
+    if (window_id == accessibility::kInvalidWindowId)
+    {
+        (void)comp.ClearFocus();
+        return;
+    }
+    if (comp.FocusIsInWindow(window_id) || !comp.FocusWindow(window_id))
+    {
+        return;
+    }
+    (void)UiDrainNarrationsDeferred();
 }
 
 void UiNotifyWindowClosed(u32 window_id)
@@ -1341,6 +1364,7 @@ void UiResetLiveHooks(bool reset_bridges, bool screen_reader_enabled)
         g_last_narration[0] = '\0';
         g_last_narration_assertive = false;
         g_narrator_output_enabled = false;
+        g_noted_active_window = accessibility::kInvalidWindowId;
         g_ime_text_narration_allowed = false;
         g_caption_text[0] = '\0';
         g_caption_deadline = 0u;
