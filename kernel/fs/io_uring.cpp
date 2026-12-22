@@ -288,6 +288,23 @@ RingMapClaim ClaimRingMapLocked(u32 map_idx)
     return claim;
 }
 
+// Claims the first free row at or after `first` that `wanted` accepts. One lock
+// hold per call: every munmap and every exit scan the table, most without a ring.
+template <typename Wanted> bool ClaimNextRingMap(u32 first, Wanted wanted, RingMapClaim* out)
+{
+    sync::SpinLockGuard guard(g_io_uring_lock);
+    for (u32 i = first; i < kIoUringMapCap; ++i)
+    {
+        const IoUringSharedMap& entry = g_ring_maps[i];
+        if (entry.in_use && !entry.publishing && wanted(entry))
+        {
+            *out = ClaimRingMapLocked(i);
+            return true;
+        }
+    }
+    return false;
+}
+
 // [task context, sleeps; no spinlock held] Remove the claimed PTEs, all or
 // none. The address space refuses while a kernel write lease covers one of the
 // pages; the row then goes back to normal and the mapping stays as it was.
@@ -760,18 +777,10 @@ void IoUringDetachProcess(u64 pid)
     // Step 1: Unmap and release any borrowed shared mappings owned by `pid`.
     // A row whose unmap is refused stays: IoUringReapExitedOwners drops it once
     // the address space, and with it the PTEs, is gone.
-    for (u32 i = 0; i < kIoUringMapCap; ++i)
+    const auto owned = [pid](const IoUringSharedMap& entry) { return entry.owner_pid == pid; };
+    RingMapClaim claim{};
+    for (u32 next = 0; ClaimNextRingMap(next, owned, &claim); next = claim.map_idx + 1)
     {
-        RingMapClaim claim{};
-        {
-            sync::SpinLockGuard guard(g_io_uring_lock);
-            const IoUringSharedMap& entry = g_ring_maps[i];
-            if (!entry.in_use || entry.publishing || entry.owner_pid != pid)
-            {
-                continue;
-            }
-            claim = ClaimRingMapLocked(i);
-        }
         const core::Process* owner = claim.map.owner;
         const bool as_live = owner != nullptr && owner->as != nullptr &&
                              core::ProcessLifecycleLoad(owner) != core::ProcessLifecycleState::Exited;
@@ -1280,23 +1289,14 @@ i64 IoUringUnmapRange(core::Process* p, u64 addr, u64 len)
     const u64 req_end = addr + aligned_len;
     i64 unmapped_pages = 0;
 
-    for (u32 i = 0; i < kIoUringMapCap; ++i)
+    const auto inside = [p, addr, req_end](const IoUringSharedMap& entry)
     {
-        RingMapClaim claim{};
-        {
-            sync::SpinLockGuard guard(g_io_uring_lock);
-            const IoUringSharedMap& entry = g_ring_maps[i];
-            if (!entry.in_use || entry.publishing || entry.owner != p)
-            {
-                continue;
-            }
-            const u64 entry_end = entry.base_va + static_cast<u64>(entry.page_count) * mm::kPageSize;
-            if (entry.base_va < addr || entry_end > req_end)
-            {
-                continue;
-            }
-            claim = ClaimRingMapLocked(i);
-        }
+        const u64 entry_end = entry.base_va + static_cast<u64>(entry.page_count) * mm::kPageSize;
+        return entry.owner == p && entry.base_va >= addr && entry_end <= req_end;
+    };
+    RingMapClaim claim{};
+    for (u32 next = 0; ClaimNextRingMap(next, inside, &claim); next = claim.map_idx + 1)
+    {
         if (!UnmapClaimedRingMap(claim))
         {
             return kIoUringErrBusy;
