@@ -18994,3 +18994,16 @@ Rejected:
 - **Why:** Win32 defines bit 0 of `OVERLAPPED.hEvent` as "do not post a completion packet". With one value per slot, every event in an odd slot looked tagged: its I/O never reached the completion port, and clearing the tag of an even one hit the wrong event.
 - **Rules out:** guessing in user mode whether bit 0 is a tag or part of the handle, and more than 127 event slots in this band (the thread band starts at 0x400).
 - **Revisit when:** `kHandleTableCapacity` grows past 127.
+
+### The narrator speaks with a built-in formant synthesiser (2026-12-21, c-narrator-speech)
+
+- **Decision:** `kernel/accessibility/speech_*` turns narration into sound with our own code: English letter-to-sound rules and a word list, then an integer formant synthesiser at 16 kHz. One worker task mixes it through the audio backend's producer API. A new line cuts off the current one; only an alert is allowed to finish. A robotic English voice is accepted: without it the screen reader is of no use to a blind user.
+- **Why in the kernel:** the narrator, the compositor and the mixer live there, and the engine is pure integer code of a few kilobytes with bounded work per 10 ms, so it needs neither floating point nor allocation.
+- **Revisit when:** another language is wanted (rule tables per locale), or a ring-3 speech service exists that could use recorded or neural voices.
+
+Rejected:
+- Porting an existing engine: the established small ones are GPL or of unclear licence, which the Roadmap ruled out, and the others need floating point and a C library.
+- Opening an HD Audio stream for speech (`HdaPcmSinkOpen`): the audio backend owns the only playback stream, so speech would have silenced applications or failed. A producer slot mixes with them and also reaches USB and HDMI outputs.
+- Recorded words: larger than the kernel for a useful vocabulary, and useless for file names.
+- Queuing every line: with fast keyboard movement the voice would lag further and further behind what is on the screen.
+- Filling the whole audio ring (85 ms) ahead: each millisecond ahead is a millisecond the old line is heard after a cut.

@@ -1,0 +1,85 @@
+# Narrator Speech
+
+The screen reader reads its captions aloud. This page covers the speech
+synthesiser and the task that plays it. What the narrator says, and when, is
+on [Compositor and Window Manager](Compositor.md) (accessibility output).
+
+| File | Role |
+|---|---|
+| `kernel/accessibility/speech_text.cpp`, `speech_rules.h` | Text to phonemes: a word list, letter-to-sound rules, spelling, numbers, symbols |
+| `kernel/accessibility/speech_synth.{h,cpp}` | Phonemes to 16 kHz mono PCM: an integer formant synthesiser |
+| `kernel/accessibility/speech_output.{h,cpp}` | Which line is spoken, and the worker task that plays it |
+| `kernel/i18n/live_ui_hooks.cpp` | Hands each drained utterance to `SpeechSay` |
+
+The rules, the word list and the engine are our own code; nothing comes from
+another speech engine.
+
+## Using it
+
+Turn the screen reader on in Settings > Display (R), or in the shell:
+
+```
+narrator on
+narrator rate 150        # 50..300 percent
+narrator volume 60       # 0..100; 0 keeps the captions and is silent
+narrator test
+```
+
+Rate and volume are saved in `SESSION.CFG` (`a11y.speech_rate`,
+`a11y.speech_volume`). The narrator also has its own row in the taskbar's
+volume mixer while it is speaking.
+
+## What is spoken, and what cuts it off
+
+- A drain with an audio cue is spoken. A drain without one (a toggle's own
+  bookkeeping, self-tests) is not.
+- A new line cuts off the current one with a 5 ms fade. Speech is mixed at
+  most 60 ms ahead of the hardware on HD Audio, so that is how long the old
+  line is still heard.
+- An ordinary line does not cut off an alert (assertive): it waits, and only
+  the newest one is kept. An alert cuts off everything, another alert too.
+- `UiClearNarrationCaption` (lock, logout) and turning the narrator off stop
+  the voice, empty the queue and wipe the text.
+- A window that comes to the front is announced, unless the application has
+  already named something more exact in it (the selected row in Files).
+- Secret text never gets here: the narrator masks it before it is queued.
+
+## The worker
+
+`SpeechSay` copies the text into a queue of 8 lines under a leaf spinlock and
+returns, so it is safe under `CompositorLock()`. The first line creates the
+`narrator-speech` task. The task synthesises 10 ms at a time, up-samples to
+48 kHz stereo and mixes through its own producer slot
+(`WritePcmProducer`, see [Audio](../drivers/Audio.md)).
+
+The hardware loops over the audio ring for ever, so each line is followed by
+one ring of silence. Two seconds later the task releases its slot, stops the
+stream if no other producer is left, and sleeps on its wait queue. With the
+narrator off there is no task, no DMA and no interrupt.
+
+Without an audio device, or when the device takes nothing for half a second,
+the line is dropped and the captions go on.
+
+## Known limits
+
+- English only. Other languages are read with English rules; text outside the
+  Latin alphabet is announced as "unreadable text".
+- The voice is plainly synthetic. As a yardstick, the speech recogniser built
+  into Windows picks the right one of 60 interface phrases every time, and
+  transcribes 23 of the 60 word for word without being given the list.
+- No braille and no serial output.
+- Rate and volume have no control in Settings yet.
+
+## Tests
+
+- `tests/host/test_speech_synth.cpp`: pronunciation, length, no clipping, the
+  spectrum of each class of sound, cut-offs, which line is spoken, and the
+  connection to the live hooks.
+- `[ime-a11y-hooks-selftest]` renders one phrase in the kernel and compares it
+  with the hash the host test pins (`kSpeechSelfTestHash`). A deliberate change
+  to the rules or the engine changes the hash; the host test prints the new one.
+- To hear it in QEMU, record with `-audiodev wav,id=snd,path=<file>,out.frequency=48000`.
+  The file grows only while the stream runs, so pauses are shorter in it. On a
+  busy host QEMU's codec now and then drops its whole 8192-byte buffer, and a
+  piece of 42.7 ms is missing from the recording. That is not the narrator: when
+  the worker itself is late, it logs "speech fell behind the hardware" (Debug).
