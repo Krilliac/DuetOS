@@ -1901,6 +1901,13 @@ foreach(_s IN LISTS _tlsrev_shards)
     list(APPEND _tlsrev_tests tls_revocation_${_s})
 endforeach()
 set_tests_properties(tls_revocation ${_tlsrev_tests} PROPERTIES TIMEOUT 300 COST 100)
+
+# The kernel's fetcher for revocation data: how it looks a host name up.
+add_host_test(tls_revocation_fetch)
+target_compile_definitions(test_tls_revocation_fetch PRIVATE DUETOS_HOST_TEST=1)
+target_include_directories(test_tls_revocation_fetch BEFORE PRIVATE "${CMAKE_SOURCE_DIR}/../fuzz/host_shim")
+target_sources(test_tls_revocation_fetch PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/net/tls_revocation_net.cpp")
+
 # Guard: the shard list above must equal k_shards in test_tls_revocation.cpp
 # (binary's `list` argument), so a shard added on one side only fails here
 # instead of being silently unrun or an unknown-case error.

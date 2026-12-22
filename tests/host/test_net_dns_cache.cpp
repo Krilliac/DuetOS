@@ -2,7 +2,7 @@
 //   - an answer is reused until its TTL ends, and only for the same name, resolver and interface binding;
 //   - several lookups run at once, identical ones share a packet, and each receipt reads only its own answer;
 //   - nothing that fails the transaction checks (source, port, id, question) can complete a lookup or be cached;
-//   - one process cannot push another one's lookup out.
+//   - one process cannot push another one's lookup out, not even one it shares, and cannot lock the kernel out.
 
 #include "tcp_wire_harness.h"
 #include "time/tick.h" // w2i_tick_shim: controllable TickCount()
@@ -22,6 +22,7 @@ using namespace tcp_wire;
 
 constexpr u64 kPidA = 41;
 constexpr u64 kPidB = 42;
+constexpr u64 kPidC = 43;
 constexpr u64 kSecond = 100; // ticks
 const Ipv4Address kResolver = kPeerIp;
 const Ipv4Address kOtherResolver{{10, 0, 0, 21}};
@@ -123,6 +124,19 @@ DnsQueryReceipt Ask(const char* name, u64 owner = kDnsOwnerKernel, Ipv4Address r
     EXPECT_TRUE(NetDnsQueryA(0, resolver, name, owner, &r));
     EXPECT_EQ(r.owner, owner);
     return r;
+}
+
+bool Refused(const char* name, u64 owner)
+{
+    DnsQueryReceipt r = kInvalidDnsQueryReceipt;
+    const bool asked = NetDnsQueryA(0, kResolver, name, owner, &r);
+    return !asked && !DnsQueryReceiptIsValid(r);
+}
+
+bool Waiting(DnsQueryReceipt r)
+{
+    const DnsResult d = NetDnsResultRead(r);
+    return !d.resolved && !d.superseded;
 }
 
 u32 Last(DnsQueryReceipt r)
@@ -339,6 +353,150 @@ void TestOneProcessCannotEvictAnother()
     EXPECT_EQ(Last(last), 40u);
 }
 
+// The flooder joins or starts the very lookup that the other principal waits for.
+void TestSharedLookupSurvivesAFlood()
+{
+    for (const u64 victim : {kPidB, kDnsOwnerKernel})
+    {
+        Prepare();
+        const DnsQueryReceipt first = Ask("shared.example", kPidA);
+        const DnsQueryReceipt mine = Ask("shared.example", victim);
+        const std::vector<Query> q = TakeQueries();
+        REQUIRE(q.size() == 1u);
+        for (u32 i = 0; i < 40; ++i)
+            (void)Ask(("flood" + std::to_string(i) + ".example").c_str(), kPidA);
+        EXPECT_EQ(TakeQueries().size(), 40u);
+        EXPECT_TRUE(Waiting(mine));
+        EXPECT_TRUE(Waiting(first)); // the flood used up lookups that nobody else waits for
+        Deliver(q[0], Reply(q[0], {{{}, 60, {198, 51, 100, 77}}}));
+        EXPECT_EQ(Last(mine), 77u);
+    }
+}
+
+// Somebody else waits for every one of a process's lookups: a new name makes the process leave its oldest one, which
+// stays on the wire for the other.
+void TestProcessLeavesASharedLookup()
+{
+    Prepare();
+    DnsQueryReceipt a[4];
+    DnsQueryReceipt b[4];
+    for (u32 i = 0; i < 4; ++i)
+    {
+        const std::string name = "both" + std::to_string(i) + ".example";
+        a[i] = Ask(name.c_str(), kPidA);
+        b[i] = Ask(name.c_str(), kPidB);
+    }
+    const std::vector<Query> q = TakeQueries();
+    REQUIRE(q.size() == 4u);
+    const DnsQueryReceipt fifth = Ask("fifth.example", kPidA);
+    const std::vector<Query> q5 = TakeQueries();
+    REQUIRE(q5.size() == 1u);
+    EXPECT_TRUE(NetDnsResultRead(a[0]).superseded);
+    for (u32 i = 0; i < 4; ++i)
+    {
+        EXPECT_TRUE(i == 0 || Waiting(a[i]));
+        EXPECT_TRUE(Waiting(b[i]));
+        Deliver(q[i], Reply(q[i], {{{}, 60, {198, 51, 100, u8(10 + i)}}}));
+        EXPECT_EQ(Last(b[i]), 10u + i);
+    }
+    Deliver(q5[0], Reply(q5[0], {{{}, 60, {198, 51, 100, 5}}}));
+    EXPECT_EQ(Last(fifth), 5u);
+}
+
+// Processes fill their share of the slots: the next one is refused, nobody loses a lookup, and the kernel's own
+// lookups (revocation checks among them) still run.
+void TestFullTableRefusesInsteadOfEvicting()
+{
+    Prepare();
+    std::vector<DnsQueryReceipt> held;
+    for (u32 i = 0; i < 4; ++i)
+        held.push_back(Ask(("a" + std::to_string(i) + ".example").c_str(), kPidA));
+    held.push_back(Ask("b0.example", kPidB));
+    held.push_back(Ask("b1.example", kPidB));
+    std::vector<Query> q = TakeQueries();
+    REQUIRE(q.size() == 6u);
+    EXPECT_TRUE(Refused("b2.example", kPidB));
+    EXPECT_TRUE(Refused("c.example", kPidC));
+    EXPECT_EQ(TakeQueries().size(), 0u);
+
+    const DnsQueryReceipt crl = Ask("crl.example");
+    const DnsQueryReceipt ocsp = Ask("ocsp.example");
+    const std::vector<Query> kq = TakeQueries();
+    REQUIRE(kq.size() == 2u);
+    // A process may share a lookup that a process waits for already, but not turn a kernel lookup into its own.
+    EXPECT_TRUE(Refused("crl.example", kPidC));
+    held.push_back(Ask("a0.example", kPidC));
+    // Out of slots the kernel replaces its own oldest lookup, never a process's.
+    const DnsQueryReceipt third = Ask("third.example");
+    EXPECT_EQ(TakeQueries().size(), 1u);
+    EXPECT_TRUE(NetDnsResultRead(crl).superseded);
+    EXPECT_TRUE(Waiting(ocsp));
+    EXPECT_TRUE(Waiting(third));
+    for (const DnsQueryReceipt& r : held)
+        EXPECT_TRUE(Waiting(r));
+
+    // An answer makes room.
+    Deliver(q[1], Reply(q[1], {{{}, 60, {198, 51, 100, 21}}}));
+    EXPECT_EQ(Last(held[1]), 21u);
+    EXPECT_TRUE(Waiting(Ask("c.example", kPidC)));
+    EXPECT_EQ(TakeQueries().size(), 1u);
+}
+
+// A process with four shared lookups in a full table: refused, and it keeps what it has.
+void TestRefusalCostsNothing()
+{
+    Prepare();
+    DnsQueryReceipt a[4];
+    for (u32 i = 0; i < 4; ++i)
+    {
+        const std::string name = "both" + std::to_string(i) + ".example";
+        a[i] = Ask(name.c_str(), kPidA);
+        (void)Ask(name.c_str(), kPidB);
+    }
+    (void)Ask("c0.example", kPidC);
+    (void)Ask("c1.example", kPidC);
+    EXPECT_TRUE(Refused("fifth.example", kPidA));
+    for (const DnsQueryReceipt& r : a)
+        EXPECT_TRUE(Waiting(r));
+}
+
+// Many principals on one name: the list has an end, but nobody on it is dropped and the kernel always gets a place.
+void TestManyPrincipalsOnOneName()
+{
+    Prepare();
+    std::vector<DnsQueryReceipt> held;
+    for (u64 pid = 100; pid < 107; ++pid)
+        held.push_back(Ask("popular.example", pid));
+    EXPECT_TRUE(Refused("popular.example", 107));
+    held.push_back(Ask("popular.example"));
+    held.push_back(Ask("popular.example", 100)); // already on it
+    const std::vector<Query> q = TakeQueries();
+    REQUIRE(q.size() == 1u);
+    Deliver(q[0], Reply(q[0], {{{}, 60, {198, 51, 100, 88}}}));
+    for (const DnsQueryReceipt& r : held)
+        EXPECT_EQ(Last(r), 88u);
+}
+
+// An answer nobody has read yet is not the first to go, even when its lookup started before all others.
+void TestFreshAnswerOutlivesOlderOnes()
+{
+    Prepare();
+    const DnsQueryReceipt mine = Ask("mine.example", kPidB);
+    for (u32 i = 0; i < 4; ++i)
+        (void)Ask(("a" + std::to_string(i) + ".example").c_str(), kPidA);
+    for (u32 i = 0; i < 3; ++i)
+        (void)Ask(("k" + std::to_string(i) + ".example").c_str());
+    const std::vector<Query> q = TakeQueries();
+    REQUIRE(q.size() == 8u);
+    for (u32 i = 1; i <= 4; ++i)
+        Deliver(q[i], Reply(q[i], {{{}, 60, {198, 51, 100, 1}}}));
+    Deliver(q[0], Reply(q[0], {{{}, 60, {198, 51, 100, 77}}}));
+    for (u32 i = 0; i < 4; ++i)
+        (void)Ask(("next" + std::to_string(i) + ".example").c_str(), kPidA);
+    EXPECT_EQ(TakeQueries().size(), 4u);
+    EXPECT_EQ(Last(mine), 77u);
+}
+
 void TestManyNames()
 {
     Prepare();
@@ -363,6 +521,12 @@ int main()
     TestNoSuchNameIsRememberedBriefly();
     TestCacheBelongsToOneNetwork();
     TestOneProcessCannotEvictAnother();
+    TestSharedLookupSurvivesAFlood();
+    TestProcessLeavesASharedLookup();
+    TestFullTableRefusesInsteadOfEvicting();
+    TestRefusalCostsNothing();
+    TestManyPrincipalsOnOneName();
+    TestFreshAnswerOutlivesOlderOnes();
     TestManyNames();
     return ::duetos_host_test::finish_main("net_dns_cache");
 }

@@ -350,6 +350,55 @@ int TestOneLossCostsOneRetransmit()
     return 0;
 }
 
+// Growth happens under the TCB lock: it moves the bytes in use, which includes out-of-order runs behind a hole, and
+// not the rest of the old ring.
+int TestGrowthMovesOnlyTheBytesInUse()
+{
+    Prepare();
+    Download d;
+    ASSERT_TRUE(d.Open(8104, true));
+    constexpr u32 kHole = 24u * 1024u;
+    constexpr u32 kRunEnd = 28u * 1024u;
+    for (u32 off = 0; off < kHole; off += 1024)
+        d.SendAt(off, 1024);
+    for (u32 off = kHole + 2048; off < kRunEnd; off += 1024)
+        d.SendAt(off, 1024);
+
+    // A reader that takes 20000 bytes in one round trip.
+    u8 buf[20000];
+    const auto read = [&](u32 want)
+    {
+        const i32 n = tcp::RecvNonblocking(d.id, buf, want);
+        for (i32 i = 0; i < n; ++i)
+            d.corrupt |= buf[i] != StreamByte(d.read_total + u32(i));
+        d.read_total += n > 0 ? u32(n) : 0u;
+    };
+    duetos::time::g_w2i_test_ticks += 5;
+    read(1);
+    read(20000);
+    duetos::time::g_w2i_test_ticks += 5;
+    ti::Tcb* const t = ti::TcbFromId(d.id);
+    ASSERT_TRUE(t != nullptr && t->rcvbuf_cap == tcp::kRcvBufBytes);
+    constexpr u8 kUnused = 0x5A;
+    const u32 used = kRunEnd - d.read_total;
+    for (u32 i = used; i < t->rcvbuf_cap; ++i)
+        t->rcvbuf[(t->rcvbuf_tail + i) % t->rcvbuf_cap] = kUnused;
+    read(1);
+    ASSERT_TRUE(t->rcvbuf_cap == 2 * tcp::kRcvBufBytes);
+    u32 copied = 0;
+    for (u32 i = used; i < tcp::kRcvBufBytes; ++i)
+        copied += t->rcvbuf[i] == kUnused ? 1u : 0u;
+    EXPECT_TRUE(copied < (tcp::kRcvBufBytes - used) / 2);
+
+    d.SendAt(kHole, 1024);
+    d.SendAt(kHole + 1024, 1024);
+    d.Drain();
+    EXPECT_EQ(d.read_total, kRunEnd);
+    EXPECT_FALSE(d.corrupt);
+    tcp::Abort(d.id);
+    return 0;
+}
+
 // RFC 2018 4: the first block names the segment that triggered this ACK.
 int TestFirstSackBlockIsTheNewest()
 {
@@ -460,6 +509,8 @@ int main()
     if (TestOneLossCostsOneRetransmit() != 0)
         return 1;
     if (TestFirstSackBlockIsTheNewest() != 0)
+        return 1;
+    if (TestGrowthMovesOnlyTheBytesInUse() != 0)
         return 1;
     if (TestGrowthBudget() != 0)
         return 1;
