@@ -1,13 +1,15 @@
-// The narrator's worker task on a USB audio device.
+// The narrator's worker task on a USB audio device and on HD Audio.
 //
-// The shipped worker, audio backend and USB ring are compiled as they are. The
-// test plays the scheduler and the device: time only passes when the worker
-// sleeps, and then the device takes sound from its ring in 10 ms batches, as
-// the drain task in usb_audio_isoch.cpp does.
+// The shipped worker, audio backend and output drivers are compiled as they
+// are. The test plays the scheduler and the device: time only passes when the
+// worker sleeps. A USB device then takes sound from its ring in 10 ms batches,
+// as the drain task in usb_audio_isoch.cpp does; an HD Audio controller plays
+// 10 ms of its ring, for ever in a loop, while its RUN bit is set.
 
 #include "host_test_helper.h"
 
 #include "accessibility/speech_output.h"
+#include "drivers/audio/hda.h"
 #include "drivers/audio/hda_pcm.h"
 #include "drivers/usb/usb_audio.h"
 #include "log/klog.h"
@@ -18,6 +20,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <functional>
 #include <vector>
 
@@ -49,12 +52,43 @@ std::vector<u32> g_batches{1u};       // batches taken per tick, repeated
 u32 g_ticks = 0u;                     // ticks since StartDevice
 std::function<void(u32)> g_on_tick{}; // what else happens in that tick
 
+// Registers of the simulated HD Audio controller: one output stream, number 0.
+constexpr u32 kHdaSdCtl = 0x80u;
+constexpr u32 kHdaSdLpib = 0x84u;
+constexpr u8 kHdaRun = 0x02u;
+alignas(8) u8 g_hda_regs[4096] = {};
+bool g_hda_online = false;
+
+/// Play 10 ms of the HD Audio ring, as long as the stream runs.
+void HdaPlayTick()
+{
+    if (!g_hda_online || (g_hda_regs[kHdaSdCtl] & kHdaRun) == 0u)
+    {
+        return;
+    }
+    const auto play = [](void*, u8* ring, u32 ring_bytes)
+    {
+        u32 pos = 0u;
+        std::memcpy(&pos, g_hda_regs + kHdaSdLpib, sizeof(pos));
+        for (u32 i = 0; i < kFramesPerTick * 2u; ++i)
+        {
+            i16 sample = 0;
+            std::memcpy(&sample, ring + pos, sizeof(sample));
+            g_heard.push_back(sample);
+            pos = (pos + 2u) % ring_bytes;
+        }
+        std::memcpy(g_hda_regs + kHdaSdLpib, &pos, sizeof(pos));
+    };
+    EXPECT_TRUE(hda::HdaPcmWithRingLocked(0u, true, false, play, nullptr));
+}
+
 /// Let `ticks` timer ticks pass.
 void PassTicks(u64 ticks)
 {
     EXPECT_EQ(g_locks_held, 0);
     for (u64 t = 0; t < ticks; ++t)
     {
+        HdaPlayTick();
         const u32 packets = g_batches[g_ticks % g_batches.size()] * 10u;
         for (u32 p = 0; p < packets; ++p)
         {
@@ -196,6 +230,40 @@ void StartDevice(std::vector<u32> batches)
     g_heard.clear();
 }
 
+/// HD Audio is the only output of this machine.
+void StartHda()
+{
+    usb::UsbAudioResetAll();
+    hda::HdaPcmHostTestReset();
+    hda::HdaHostTestReset();
+    audio::AudioHostTestReset(/*activate_hda_ring=*/false);
+    std::memset(g_hda_regs, 0, sizeof(g_hda_regs));
+    g_hda_regs[1] = 0x10u; // GCAP: no input stream, one output stream
+    drivers::audio::AudioControllerInfo ctrl{};
+    ctrl.vendor_id = 0x8086u;
+    ctrl.device_id = 0x2668u;
+    ctrl.device = 0x1Bu;
+    ctrl.kind = drivers::audio::AudioKind::Hda;
+    ctrl.mmio_phys = 0xFEBF0000ULL;
+    ctrl.mmio_size = sizeof(g_hda_regs);
+    ctrl.mmio_virt = g_hda_regs;
+    hda::HdaHostTestEnableMockDma(true);
+    EXPECT_TRUE(hda::BringUp(ctrl).has_value());
+    EXPECT_TRUE(audio::Init().has_value());
+    EXPECT_TRUE(audio::AudioGetOutputBackend() == audio::AudioOutputBackend::Hda);
+    g_hda_online = true;
+    g_ticks = 0u;
+    g_on_tick = nullptr;
+    g_heard.clear();
+}
+
+void StopHda()
+{
+    g_hda_online = false;
+    EXPECT_TRUE(audio::Shutdown().has_value());
+    hda::Teardown();
+}
+
 /// Run the worker until it has nothing left to do.
 void RunWorker()
 {
@@ -329,6 +397,64 @@ void TestFullRingRefuses()
     EXPECT_TRUE(audio::ReleaseProducer(producer));
 }
 
+// HD Audio plays its ring in a loop, so all of the old speech has to be
+// overwritten once the narrator falls silent. Also when a line comes in while
+// that is going on and turns out to make no sound itself.
+void TestHdaRingFallsSilent()
+{
+    constexpr u32 kStopTick = 20u;
+    // What was mixed ahead, 70 ms, is heard once after a cut, and the fade.
+    constexpr u32 kSilentTick = kStopTick + 10u;
+    for (const u32 blank_after : {0u, 1u, 3u, 5u, 7u, 12u}) // 0: no such line
+    {
+        StartHda();
+        g_on_tick = [blank_after](u32 tick)
+        {
+            if (tick == kStopTick)
+            {
+                SpeechStop();
+            }
+            if (blank_after != 0u && tick == kStopTick + blank_after)
+            {
+                SpeechSay(" ", false, true);
+            }
+        };
+        SpeechSay("A long line that nobody wants to hear to its end.", false, true);
+        RunWorker();
+        EXPECT_TRUE(g_heard.size() > kSilentTick * kFramesPerTick * 2u);
+        EXPECT_FALSE(Silent(g_heard, (kStopTick - 5u) * kFramesPerTick * 2u));
+        u32 loud = 0u;
+        for (size_t at = kSilentTick * kFramesPerTick * 2u; at < g_heard.size(); at += kFramesPerTick * 2u)
+        {
+            const auto from = g_heard.begin() + static_cast<std::ptrdiff_t>(at);
+            loud += std::any_of(from, from + kFramesPerTick * 2u, [](i16 v) { return v != 0; }) ? 1u : 0u;
+        }
+        if (loud != 0u)
+        {
+            std::printf("blank line after %u ticks: old speech in %u ticks\n", blank_after, loud);
+        }
+        EXPECT_EQ(loud, 0u);
+        EXPECT_EQ(g_hda_regs[kHdaSdCtl] & kHdaRun, 0); // an idle narrator stops the stream
+        StopHda();
+    }
+}
+
+// The whole line is heard once and in order, then nothing.
+void TestHdaWholeLineIsHeard()
+{
+    const char* const text = "This is the narrator speaking.";
+    const Pcm want = Reference(text);
+    StartHda();
+    SpeechSay(text, false, true);
+    RunWorker();
+    const size_t start = audio::kDefaultLeadFrames * audio::kChannels;
+    EXPECT_TRUE(g_heard.size() > start + want.size());
+    EXPECT_TRUE(g_heard.size() > start + want.size() &&
+                std::equal(want.begin(), want.end(), g_heard.begin() + static_cast<std::ptrdiff_t>(start)));
+    EXPECT_TRUE(Silent(g_heard, start + want.size()));
+    StopHda();
+}
+
 } // namespace
 
 int main()
@@ -337,5 +463,7 @@ int main()
     TestNewLineCutsIn();
     TestStuckDevice();
     TestFullRingRefuses();
+    TestHdaWholeLineIsHeard();
+    TestHdaRingFallsSilent();
     return duetos_host_test::finish_main("speech_usb_output");
 }
