@@ -1211,8 +1211,9 @@ bool MlmeEnsureTimerService()
                   static_cast<u64>(req.channel_count), "dwell_ms", static_cast<u64>(req.dwell_ms_per_channel));
     diag::RecordOk(diag::Layer::Mlme, "scan-start", req.channel_count, req.dwell_ms_per_channel, wdev->wdev_id);
     WirelessSetState(wdev, WirelessOpState::Scanning);
-    WirelessScanBegin(wdev, req);
-    auto sr = wdev->ops.Scan(wdev, req);
+    WirelessScanRequest numbered = req;
+    numbered.scan_id = WirelessScanBegin(wdev, req);
+    auto sr = wdev->ops.Scan(wdev, numbered);
     if (!sr.has_value())
     {
         KLOG_ERROR_AV(::duetos::core::LogArea::Wireless, "net/wireless/mlme", "scan: driver Scan op returned error",

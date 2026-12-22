@@ -389,26 +389,31 @@ void WirelessWipeSecurityState(WirelessDevice* wdev, bool preserve_failure_diag)
     return ::duetos::core::Result<void>{};
 }
 
-void WirelessDeliverScanComplete(WirelessDevice* wdev)
+void WirelessDeliverScanComplete(WirelessDevice* wdev, u32 scan_id)
 {
     if (wdev == nullptr)
         return;
     const u64 now = duetos::time::TickCount();
     sync::SpinLockGuard guard(g_scan_lock);
+    if (scan_id != wdev->scan_id)
+        return; // an earlier scan, given up on after its timeout
     wdev->scan_completed_tick = now;
     wdev->scan_complete = true;
 }
 
-void WirelessScanBegin(WirelessDevice* wdev, const WirelessScanRequest& req)
+u32 WirelessScanBegin(WirelessDevice* wdev, const WirelessScanRequest& req)
 {
     const u64 now = duetos::time::TickCount();
     sync::SpinLockGuard guard(g_scan_lock);
     wdev->scan_result_count = 0;
     wdev->scan_started_tick = now;
     wdev->scan_complete = false;
+    if (++wdev->scan_id == 0)
+        wdev->scan_id = 1; // 0 is a request that never went through here
     for (u32 i = 0; i < kSsidMaxBytes; ++i)
         wdev->scan_wanted_ssid[i] = req.ssid_filter[i];
     wdev->scan_wanted_ssid[kSsidMaxBytes] = '\0';
+    return wdev->scan_id;
 }
 
 bool WirelessScanFinished(const WirelessDevice& wdev)

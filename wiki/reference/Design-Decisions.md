@@ -19228,6 +19228,7 @@ Rejected:
 - **Decision:** a driver ends its scan with `WirelessDeliverScanComplete`; `MlmeScanAndWait` waits for that or for its
   timeout. When the 32-entry table is full, a new entry replaces the weakest one if it is stronger; the SSID named in
   `ssid_filter` outranks all others, and its WPA3 entries outrank its other ones. An entry is one BSSID with one name.
+  Every scan has a number that the driver returns with its completion; the end of an earlier scan is ignored.
 - **Why:** the first beacon used to end the wait, so networks on later channels were never found, and the first 32
   beacons kept every later one out.
 - **Rules out:** drivers that never report completion (each scan would take the full timeout), using

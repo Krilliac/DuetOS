@@ -97,8 +97,9 @@ Per-device state:
   and is what matching, the PMK, SAE and the association request use;
   `ssid_display` replaces everything outside printable ASCII with `?` and is
   for logs and menus only.
-- A scan lasts until the driver calls `WirelessDeliverScanComplete` or the
-  caller's timeout passes; the first beacon does not end it.
+- A scan lasts until the driver calls `WirelessDeliverScanComplete` with the
+  request's `scan_id` or the caller's timeout passes; the first beacon does
+  not end it, nor does the late end of an earlier scan.
 - Up to 4 cipher suites + 4 AKM suites listed per BSS; `BeaconOffersAkm` also
   knows the AKMs further down a longer list
 - State machine: `Down → Idle → Scanning → Authenticating →

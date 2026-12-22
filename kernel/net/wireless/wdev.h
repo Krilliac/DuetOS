@@ -83,6 +83,7 @@ struct WirelessScanRequest
     bool active;                         // true = probe-request scan; false = passive
     u32 dwell_ms_per_channel;            // typical 100 ms active, 250 ms passive
     char ssid_filter[kSsidMaxBytes + 1]; // empty = wildcard
+    u32 scan_id;                         // set by MlmeScanAndWait; the driver reports completion with it
 };
 
 struct WirelessAuthRequest
@@ -150,7 +151,9 @@ struct WirelessDeviceOps
     /// Issue a scan. Results are delivered asynchronously via
     /// `WirelessDeliverBeacon` calls back into the wdev surface; once the
     /// last channel is done the driver calls `WirelessDeliverScanComplete`
-    /// (from inside this op if it works synchronously).
+    /// with `req.scan_id` (from inside this op if it works synchronously).
+    /// `req` is only valid during the call. A caller that ran into its timeout
+    /// may ask for the next scan while this one is still running.
     ::duetos::core::Result<void> (*Scan)(WirelessDevice* wdev, const WirelessScanRequest& req);
 
     /// Send an Authenticate frame. The driver returns Ok if the
@@ -237,7 +240,8 @@ struct WirelessDevice
     u32 scan_result_count;
     u64 scan_started_tick;
     u64 scan_completed_tick;
-    bool scan_complete;                       // the driver said the running scan is over
+    u32 scan_id;                              // number of the last scan; 0 = none yet
+    bool scan_complete;                       // the driver said that scan is over
     char scan_wanted_ssid[kSsidMaxBytes + 1]; // ssid_filter of the last scan; empty = none
 
     // WPA3-SAE handshake context (valid while sae_active is true; wiped on
@@ -329,14 +333,16 @@ WirelessDevice* WirelessDeviceAt(u32 index);
 /// into the table. Takes the scan-table spinlock; IRQ-safe.
 ::duetos::core::Result<void> WirelessDeliverBeacon(WirelessDevice* wdev, const WirelessFrameRx& f);
 
-/// Driver reports that the scan it was last asked for has covered all its
-/// channels. This, or the caller's timeout, ends `MlmeScanAndWait`; a beacon
-/// does not. Takes the scan-table spinlock; IRQ-safe.
-void WirelessDeliverScanComplete(WirelessDevice* wdev);
+/// Driver reports that the scan with this `WirelessScanRequest::scan_id` has
+/// covered all its channels. This, or the caller's timeout, ends
+/// `MlmeScanAndWait`; a beacon does not. The end of any but the last scan is
+/// ignored. Takes the scan-table spinlock; IRQ-safe.
+void WirelessDeliverScanComplete(WirelessDevice* wdev, u32 scan_id);
 
 /// MLME side of a scan: empty the table and remember which SSID is wanted
 /// (before `ops.Scan`), then ask whether the driver reported completion.
-void WirelessScanBegin(WirelessDevice* wdev, const WirelessScanRequest& req);
+/// Returns the number of the new scan, never 0.
+u32 WirelessScanBegin(WirelessDevice* wdev, const WirelessScanRequest& req);
 bool WirelessScanFinished(const WirelessDevice& wdev);
 
 /// Copy scan entry `index` into `*out`; false past the end of the table.

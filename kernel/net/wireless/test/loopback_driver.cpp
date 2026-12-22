@@ -53,7 +53,7 @@ LoopbackDriver* DriverFromCtx(WirelessDevice* wdev)
     rx.rssi_dbm = -45;
     rx.channel = drv->ap.channel;
     auto delivered = WirelessDeliverBeacon(wdev, rx);
-    WirelessDeliverScanComplete(wdev);
+    WirelessDeliverScanComplete(wdev, req.scan_id);
     return delivered;
 }
 

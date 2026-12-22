@@ -413,9 +413,6 @@ void TestNoPskFallbackBesideWpa3OnlyAp()
 
 // The other WPA3-Personal AKMs, and SAE behind a long AKM list, name a WPA3
 // network just as well, also for a driver that could do plain SAE.
-constexpr u8 kSaeExtKey = 24;
-constexpr u8 kFtSaeExtKey = 25;
-
 void TestNoPskFallbackBesideOtherWpa3Akms()
 {
     const u16 caps = kRsnCapMfpr | kRsnCapMfpc;
@@ -427,8 +424,8 @@ void TestNoPskFallbackBesideOtherWpa3Akms()
     };
     const Case kCases[] = {
         {MakeRsn(caps, kAkmFtSae), false},
-        {MakeRsn(caps, kSaeExtKey), false},
-        {MakeRsn(caps, kFtSaeExtKey), false},
+        {MakeRsn(caps, kAkmSaeExtKey), false},
+        {MakeRsn(caps, kAkmFtSaeExtKey), false},
         {MakeRsn(caps, {kAkm8021x, kAkmFt8021x, kAkm8021xSha256, kAkmFt8021xSha384, kAkmFtSae}), false},
         {MakeRsn(caps, {kAkm8021x, kAkmFt8021x, kAkm8021xSha256, kAkmFt8021xSha384, kAkmSae}), true},
     };
@@ -602,25 +599,7 @@ u32 g_scan_id;
 // What a driver keeps of a scan request to report its end later.
 void RememberScan(const WirelessScanRequest& req)
 {
-    // Dependent access: 0 while a scan has no number.
-    g_scan_id = [](const auto& r) -> u32
-    {
-        if constexpr (requires { r.scan_id; })
-            return r.scan_id;
-        else
-            return 0;
-    }(req);
-}
-
-void ScanComplete(WirelessDevice* wdev, u32 scan_id)
-{
-    [](auto* w, u32 id)
-    {
-        if constexpr (requires { WirelessDeliverScanComplete(w, id); })
-            WirelessDeliverScanComplete(w, id);
-        else
-            WirelessDeliverScanComplete(w);
-    }(wdev, scan_id);
+    g_scan_id = req.scan_id;
 }
 
 // A scan for one network: its entry survives any number of stronger strangers
@@ -644,7 +623,7 @@ void TestDirectedScanKeepsWantedNetwork()
                 DeliverNamed(w, "home", 200, &g_scan_rsn, -85);
             // The same AP's beacon that hides the name adds nothing.
             DeliverNamed(w, "", 200, &g_scan_rsn, -85);
-            ScanComplete(w, g_scan_id);
+            WirelessDeliverScanComplete(w, g_scan_id);
             return {};
         };
         WirelessScanRequest req{};
@@ -661,7 +640,7 @@ void TestDirectedScanKeepsWantedNetwork()
 // holds stronger WPA2 entries of the same name: it is what rules those out.
 void TestDirectedScanKeepsEveryWpa3Akm()
 {
-    for (const u8 akm : {kAkmSae, kAkmFtSae, kSaeExtKey, kFtSaeExtKey})
+    for (const u8 akm : {kAkmSae, kAkmFtSae, kAkmSaeExtKey, kAkmFtSaeExtKey})
     {
         Rig& rig = FreshRig();
         const Rsn psk = MakeRsn(0, kAkmPsk);
@@ -703,7 +682,7 @@ void TestScanWaitsForTheWholeScan()
             if (g_yields == 5u)
                 DeliverNamed(&g_rig.wdev, "second", 2, &g_scan_rsn, -50);
             if (g_yields == 8u && s_completes)
-                ScanComplete(&g_rig.wdev, g_scan_id);
+                WirelessDeliverScanComplete(&g_rig.wdev, g_scan_id);
         };
         time::g_host_tick_step = 1;
         EXPECT_TRUE(MlmeScanAndWait(&rig.wdev, WirelessScanRequest{}, 50).has_value());
@@ -740,11 +719,11 @@ void TestLateCompletionOfAnEarlierScan()
     {
         ++g_yields;
         if (g_yields == 1u)
-            ScanComplete(&g_rig.wdev, s_first_scan);
+            WirelessDeliverScanComplete(&g_rig.wdev, s_first_scan);
         if (g_yields == 5u)
             DeliverNamed(&g_rig.wdev, "home", 1, &g_scan_rsn, -50);
         if (g_yields == 8u)
-            ScanComplete(&g_rig.wdev, g_scan_id);
+            WirelessDeliverScanComplete(&g_rig.wdev, g_scan_id);
     };
     EXPECT_TRUE(MlmeScanAndWait(&rig.wdev, WirelessScanRequest{}, 50).has_value());
     time::g_host_tick_step = 0;
