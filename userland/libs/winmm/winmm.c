@@ -439,6 +439,7 @@ static UINT g_wavein_ch = 2u;
 static int g_wavein_open = 0;
 static int g_wavein_started = 0;
 
+#ifndef DUETOS_WINMM_HOST_TEST
 static long long winmm_audio_device_info(long long op)
 {
     long long rv;
@@ -477,6 +478,8 @@ static long long winmm_audio_read(void* dst, unsigned long bytes)
                      : "memory");
     return rv;
 }
+
+#endif /* !DUETOS_WINMM_HOST_TEST */
 
 __declspec(dllexport) UINT waveOutGetNumDevs(void)
 {

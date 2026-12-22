@@ -64,6 +64,25 @@ static unsigned int winmm_current_tid(void)
     return g_tid;
 }
 
+/* The audio half of winmm.c is not used here (test_gwa_winmm covers it). */
+static long long winmm_audio_device_info(long long op)
+{
+    (void)op;
+    return 0;
+}
+static long long winmm_audio_write(const void* pcm, unsigned long bytes)
+{
+    (void)pcm;
+    (void)bytes;
+    return 0;
+}
+static long long winmm_audio_read(void* dst, unsigned long bytes)
+{
+    (void)dst;
+    (void)bytes;
+    return 0;
+}
+
 #define DUETOS_WINMM_HOST_TEST 1
 #define __declspec(x)
 #include "../../userland/libs/winmm/winmm.c"
