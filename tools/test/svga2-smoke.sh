@@ -17,7 +17,9 @@
 #
 # HOW
 #   Same harness as gpu-restart-stress-smoke.sh (own single-entry ISO, q35,
-#   COM1 to a file); only the display device and the expected lines differ.
+#   COM1 to a file) with another display device and other expected lines. It
+#   boots through SeaBIOS: Debian's and Ubuntu's OVMF have no driver for this
+#   adapter, so the kernel would get no framebuffer to take over.
 #
 # USAGE
 #   tools/test/svga2-smoke.sh
@@ -31,6 +33,7 @@ set -euo pipefail
 readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 export DUETOS_SMOKE_TAG="svga2"
+export DUETOS_FIRMWARE="${DUETOS_FIRMWARE:-bios}"
 export DUETOS_QEMU_DISPLAY_ARGS="${DUETOS_QEMU_DISPLAY_ARGS:--vga vmware}"
 export DUETOS_EXPECT="${DUETOS_EXPECT:-first-update=done
 [modeset] svga2 resolution changed to
