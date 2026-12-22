@@ -1040,7 +1040,8 @@ struct Process
         static constexpr u64 kRamVolPathCap = 256;
         char ramvol_path[kRamVolPathCap];
         // Pipe-backed handle. `pipe_pool_idx` indexes the kernel
-        // pipe pool (kernel/subsystems/linux/syscall_pipe.cpp);
+        // pipe pool (kernel/ipc/pipe_pool.h), for a named-pipe client
+        // through a token that is good for one session;
         // `pipe_is_write_end` distinguishes the write side from
         // the read side. Both ends of a single CreatePipe call
         // share the same pool index.
@@ -1274,14 +1275,14 @@ struct Process
     // semantics: NtTerminateProcess on a still-open handle
     // succeeds, observers can still read the exit-code, etc.
     //
-    // The public handle keeps 0x700..0x707 as its low tag and carries a
+    // The public handle keeps 0x700..0x71F as its low tag and carries a
     // non-zero row generation in bits 12..30. Decoding rejects bit 31 and
     // all upper bits so the value stays positive in PE32 and PE32+.
     //
-    // 8 slots is plenty for v0 — typical malware-style "open
-    // every PID, look for one with a matching name" probes
-    // close handles as soon as they're checked, so the table
-    // turns over fast. Grow when a real workload pins more.
+    // 32 slots: CreateProcess returns one of these per child and
+    // fails when the table is full, so a launcher that keeps its
+    // child handles open needs room. "Open every PID and check the
+    // name" probes close as they go. Grow when a workload pins more.
     enum class Win32ProcessHandleState : u8
     {
         Free = 0,
@@ -1293,7 +1294,11 @@ struct Process
     {
         u32 generation;
         Win32ProcessHandleState state;
-        u8 _pad[3];
+        // Set only for the handle the spawn syscall returns for the caller's
+        // own new child. It lets that caller query and terminate the child
+        // without kCapDebug; handles from SYS_PROCESS_OPEN never carry it.
+        bool creator;
+        u8 _pad[2];
         Process* target; // borrowed pointer; one refcount is owned while Live
     };
 
@@ -1302,7 +1307,7 @@ struct Process
         u32 slot;
         u32 generation;
     };
-    static constexpr u64 kWin32ProcessCap = 8;
+    static constexpr u64 kWin32ProcessCap = 32;
     static constexpr u64 kWin32ProcessBase = 0x700;
     static constexpr u64 kWin32ProcessHandleTagMask = 0xFFF;
     static constexpr u64 kWin32ProcessHandleGenerationShift = 12;
@@ -1328,9 +1333,9 @@ struct Process
     // and DoFileClose can pick the right table by handle
     // value alone.
     //
-    // 8 slots — same sizing rationale as win32_proc_handles:
-    // typical "scan every thread, keep one" patterns close
-    // handles immediately; the table turns over fast.
+    // 32 slots — same sizing rationale as win32_proc_handles:
+    // CreateProcess takes one per child until hThread is
+    // closed, and CREATE_SUSPENDED needs that handle to resume.
     //
     // v0 SCOPE: this table holds FOREIGN thread handles
     // (target Task is in a different Process). LOCAL thread
@@ -1344,10 +1349,13 @@ struct Process
     struct Win32ForeignThreadHandle
     {
         bool in_use;
-        u8 _pad[7];
+        // Primary thread of a child this process spawned: the creator may
+        // resume it (CREATE_SUSPENDED + ResumeThread) without kCapDebug.
+        bool spawned_child;
+        u8 _pad[6];
         u64 tid; // monotonic scheduler identity; never reused
     };
-    static constexpr u64 kWin32ForeignThreadCap = 8;
+    static constexpr u64 kWin32ForeignThreadCap = 32;
     static constexpr u64 kWin32ForeignThreadBase = 0x800;
     Win32ForeignThreadHandle win32_foreign_threads[kWin32ForeignThreadCap];
 
@@ -2252,6 +2260,11 @@ bool ProcessHasCap(const Process* process, Cap cap);
 /// or the scheduler lock.
 bool ProcessMayDebug(const Process* caller, const Process* target);
 
+/// ProcessMayDebug without the kCapDebug requirement, for the handles the
+/// spawn syscall gave a creator for its own child: allowed while the child's
+/// authority stays a subset of the caller's. Same locking rules.
+bool ProcessMayControlChild(const Process* caller, const Process* target);
+
 /// Atomically spend the process's one-shot foreground grant. True only for
 /// the call that consumed it AND only if no user input arrived since the
 /// grant was minted (the grant is spent either way).
@@ -2744,13 +2757,16 @@ bool IsWin32ProcessHandle(u64 handle);
 /// process-handle table. On success the table adopts that reference and
 /// returns an opaque handle; on failure returns 0 and ownership remains
 /// with the caller. Slot publication is serialized by win32_handle_lock.
-u64 ProcessInstallWin32ProcessHandle(Process* owner, Process* target);
+/// `creator` is true only for the handle SysProcessSpawnEx returns for the
+/// owner's own new child (see Win32ProcessHandle::creator).
+u64 ProcessInstallWin32ProcessHandle(Process* owner, Process* target, bool creator = false);
 
 /// Resolve an opaque Win32 process handle and take a reference while the
 /// owning slot is still locked. The returned pointer remains alive across
 /// blocking operations and must be paired with ProcessRelease. Returns
-/// nullptr for an invalid, closed, or empty handle.
-Process* ProcessLookupWin32ProcessHandleRetained(Process* owner, u64 handle);
+/// nullptr for an invalid, closed, or empty handle. `creator_out`, when
+/// non-null, receives the row's creator bit (false on failure).
+Process* ProcessLookupWin32ProcessHandleRetained(Process* owner, u64 handle, bool* creator_out = nullptr);
 
 /// Atomically remove a Win32 process-handle slot, then drop its target
 /// reference after releasing win32_handle_lock. Returns false for an
@@ -3135,10 +3151,13 @@ void ProcessHandleLifetimeSelfTest();
 
 /// Drain up to `cap` bytes from `proc`'s stdin ring into `dst_user`
 /// (a ring-3 VA). Blocks via the ring's waitqueue until at least
-/// one byte is available. Returns the number of bytes copied, or
-/// the kernel-side -1 on a bad user pointer. Caller-side ABI
+/// one byte is available. Returns the number of bytes copied,
+/// the kernel-side -1 on a bad user pointer, or kStdinReadInterrupted
+/// when the task was cancelled while it waited (nothing is consumed;
+/// the caller unwinds to its cancellation boundary). Caller-side ABI
 /// matches POSIX read(): a partial copy is fine — never blocks for
 /// "fill the buffer," always returns as soon as any data is ready.
+inline constexpr i64 kStdinReadInterrupted = -4;
 i64 ProcessReadStdinBlocking(Process* proc, void* dst_user, u64 cap);
 
 /// Route console keys to `process` if no process has the focus yet. A
@@ -3403,9 +3422,8 @@ bool LinuxFdAttachKFile(Process* p, u32 fd, u8 kind, u32 pool_index, void (*rele
 /// Owner-aware variant of `LinuxFdAttachKFile`. Used by dirfd
 /// (kind=11), whose backing storage is a `Process::win32_dirs[]`
 /// slot — the release callback needs the owning Process to free
-/// the slot. The owner is captured at attach time and pinned via
-/// the no-cross-process rule (pidfd_splice refuses state 11; fork
-/// closes the child's dirfd slots immediately). Rolls back the
+/// the slot. The KFile retains the owner until that callback has
+/// run (see `KFile::owner`). Rolls back the
 /// pool slot via the release callback if HandleTable insertion
 /// fails (mirroring `LinuxFdAttachKFile`'s rollback shape).
 bool LinuxFdAttachKFileOwned(Process* p, u32 fd, u8 kind, u32 pool_index, void (*release)(Process*, u32));

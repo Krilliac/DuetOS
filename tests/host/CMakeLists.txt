@@ -7085,6 +7085,11 @@ target_sources(
             "${CMAKE_SOURCE_DIR}/../../kernel/ipc/ksemaphore.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/ipc/kmutex.cpp"
 )
 target_link_libraries(test_kwait_multi PRIVATE Threads::Threads)
+# a-win32-crt: SYS_WAIT_MULTI on a foreign-thread row that a suspended spawn has reserved but not filled.
+add_host_test(wait_reserved_thread_row)
+target_compile_definitions(test_wait_reserved_thread_row PRIVATE DUETOS_HOST_TEST=1)
+target_sources(test_wait_reserved_thread_row
+               PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/win32/wait_syscall.cpp")
 if(NOT MSVC)
     add_executable(test_w2a_advapi32_ignore_etw test_w2a_advapi32_ignore_etw.c)
     target_compile_options(
@@ -8456,6 +8461,15 @@ add_host_test(named_kobjects_threads)
 target_compile_definitions(test_named_kobjects_threads PRIVATE DUETOS_HOST_TEST=1)
 target_sources(test_named_kobjects_threads PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/ipc/named_kobjects.cpp")
 target_link_libraries(test_named_kobjects_threads PRIVATE Threads::Threads)
+
+# A named object lives as long as its open handles: the real registry and the
+# real handle table together.
+add_host_test(named_kobj_lifetime)
+target_compile_definitions(test_named_kobj_lifetime PRIVATE DUETOS_HOST_TEST=1)
+target_sources(test_named_kobj_lifetime PRIVATE
+    "${CMAKE_SOURCE_DIR}/../../kernel/ipc/named_kobjects.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/ipc/handle_table.cpp")
+target_link_libraries(test_named_kobj_lifetime PRIVATE Threads::Threads)
 # Allocation-failure sweep over the virtio probe unwind ladders: the real
 # driver TUs over a ledger-fake transport (each queue setup / DMA page is a
 # numbered allocation, every position is failed in turn, nothing may stay
@@ -9069,6 +9083,11 @@ host_kernel_function(lg_job_assign_debug_recheck subsystems/win32/job_syscall.cp
 # foreign-thread row (verbatim spawn_syscall.cpp helper against a real Process).
 add_host_test(lg_spawn_thread_out)
 host_kernel_function(lg_spawn_thread_out subsystems/win32/spawn_syscall.cpp "bool PublishSpawnThreadOut" lg_publish_spawn_thread_out)
+host_kernel_function(lg_spawn_thread_out subsystems/win32/spawn_syscall.cpp "bool PrepareChildStdio" lg_prepare_child_stdio)
+host_kernel_function_optional(lg_spawn_thread_out subsystems/win32/spawn_syscall.cpp "u64 ReserveSpawnThreadRow"
+                              lg_reserve_spawn_thread_row)
+host_kernel_function_optional(lg_spawn_thread_out subsystems/win32/spawn_syscall.cpp "void ReleaseSpawnThreadRow"
+                              lg_release_spawn_thread_row)
 
 # NT translator syscall numbers must agree with the generated NT table, and the
 # ntdll NtSetInformationThread facade must reach NtDoSetInformationThread.
@@ -11069,20 +11088,33 @@ if(NOT MSVC)
         list(APPEND _dp_win32_c_flags -Wno-builtin-declaration-mismatch)
     endif()
     foreach(_dpw advapi32 advapi32_32 ntdll_32 winhttp wininet kernel32_32 steam steam_32
-                 kernel32_sync kernel32_locale kernel32_io kernel32_fs kernel32_core kernel32_mod)
+                 kernel32_sync kernel32_locale kernel32_io kernel32_fs kernel32_core kernel32_mod shlwapi)
         add_executable(test_dp_win32_${_dpw} test_dp_win32_${_dpw}.c)
         target_compile_options(test_dp_win32_${_dpw} PRIVATE ${_dp_win32_c_flags})
         add_test(NAME dp_win32_${_dpw} COMMAND test_dp_win32_${_dpw})
     endforeach()
+
+    add_executable(test_kernel32_32_named_sync test_kernel32_32_named_sync.c)
+    target_compile_options(test_kernel32_32_named_sync PRIVATE ${_dp_win32_c_flags})
+    add_test(NAME kernel32_32_named_sync COMMAND test_kernel32_32_named_sync)
+
+    add_executable(test_kernel32_32_pipe test_kernel32_32_pipe.c)
+    target_compile_options(test_kernel32_32_pipe PRIVATE ${_dp_win32_c_flags})
+    add_test(NAME kernel32_32_pipe COMMAND test_kernel32_32_pipe)
 
     add_executable(
         test_dp_win32_ntdll
         test_dp_win32_ntdll.c
         dp_win32_ntdll_info_unit.c
         dp_win32_ntdll_facades_unit.c
+        dp_win32_ntdll_token_unit.c
     )
     target_compile_options(test_dp_win32_ntdll PRIVATE ${_dp_win32_c_flags})
     add_test(NAME dp_win32_ntdll COMMAND test_dp_win32_ntdll)
+
+    add_executable(test_ntdll_object_names test_ntdll_object_names.c)
+    target_compile_options(test_ntdll_object_names PRIVATE ${_dp_win32_c_flags})
+    add_test(NAME ntdll_object_names COMMAND test_ntdll_object_names)
 
     add_executable(test_dp_win32_msvcrt test_dp_win32_msvcrt.c dp_win32_msvcrt_unit.c)
     target_compile_options(test_dp_win32_msvcrt PRIVATE ${_dp_win32_c_flags})
@@ -11095,6 +11127,26 @@ if(NOT MSVC)
     add_executable(test_dp_win32_ucrtbase_32 test_dp_win32_ucrtbase_32.c dp_win32_ucrtbase_32_unit.c)
     target_compile_options(test_dp_win32_ucrtbase_32 PRIVATE ${_dp_win32_c_flags})
     add_test(NAME dp_win32_ucrtbase_32 COMMAND test_dp_win32_ucrtbase_32)
+
+    add_executable(test_dp_win32_msvcrt_32 test_dp_win32_msvcrt_32.c dp_win32_msvcrt_32_unit.c)
+    target_compile_options(test_dp_win32_msvcrt_32 PRIVATE ${_dp_win32_c_flags})
+    add_test(NAME dp_win32_msvcrt_32 COMMAND test_dp_win32_msvcrt_32)
+
+    # x64 process-fatal paths, observed as the syscalls they really issue
+    # (dp_win32_int80_trap.h: seccomp on the i386 entry, x86-64 Linux only).
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+        add_executable(
+            test_dp_win32_fatal_exit
+            test_dp_win32_fatal_exit.c
+            dp_win32_fatal_vcruntime_unit.c
+            dp_win32_fatal_msvcp140_unit.c
+            dp_win32_fatal_ntdll_unit.c
+            dp_win32_fatal_rpcrt4_unit.c
+        )
+        target_compile_options(test_dp_win32_fatal_exit PRIVATE ${_dp_win32_c_flags} -ffunction-sections -fdata-sections)
+        target_link_options(test_dp_win32_fatal_exit PRIVATE -Wl,--gc-sections)
+        add_test(NAME dp_win32_fatal_exit COMMAND test_dp_win32_fatal_exit)
+    endif()
 
     # DP-02: network byte order, localhost matching and the PE32 Winsock /
     # IP Helper layouts, on both ws2_32 sources.
@@ -12657,3 +12709,26 @@ target_sources(
 )
 target_link_libraries(test_fat32_batched_append PRIVATE Threads::Threads)
 set_tests_properties(fat32_batched_append PROPERTIES TIMEOUT 300)
+
+# s-dirfd-owner: a directory descriptor's KFile works on the process that
+# opened it (dirfd_owner_rig.h). The syscall tests include the whole
+# production file; gc-sections drops the parts of it they do not reach.
+function(add_dirfd_owner_test name)
+    add_host_test(${name})
+    target_sources(test_${name} PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/ipc/kfile.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/ipc/kobject.cpp")
+    target_compile_options(test_${name} PRIVATE -ffunction-sections -fdata-sections -Wno-conversion
+        -Wno-sign-conversion)
+    target_link_options(test_${name} PRIVATE "-Wl,--gc-sections")
+endfunction()
+if(NOT MSVC)
+    add_dirfd_owner_test(linux_scm_rights_dirfd)
+    add_dirfd_owner_test(linux_epoll_dirfd)
+    add_dirfd_owner_test(kfile_owner_lifetime)
+    add_dirfd_owner_test(dir_snapshot_exit_sweep)
+    host_kernel_function(dir_snapshot_exit_sweep fs/dir_snapshot.cpp "void DirSnapshotFreeEntries" des_free_entries)
+    host_kernel_function(dir_snapshot_exit_sweep fs/dir_snapshot.cpp "void* DirSnapshotDetachLocked" des_detach_locked)
+    host_kernel_function(dir_snapshot_exit_sweep fs/dir_snapshot.cpp "void DirSnapshotClose" des_close)
+    host_kernel_function(dir_snapshot_exit_sweep fs/dir_snapshot.cpp "void DirSnapshotCloseAll" des_close_all)
+endif()

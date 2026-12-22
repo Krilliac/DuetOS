@@ -283,11 +283,11 @@ class LinuxFdTransactionContractTests(unittest.TestCase):
             "KObjectRefcount(replacement)",
             "KObjectAcquireHandle(replacement)",
             "slot.state = HandleSlotState::Closing",
-            "KObjectReleaseHandle(replacement)",
+            "KObjectDropHandle(replacement)",
             "slot.acquisition_pins == 0",
             "++slot.generation",
             "slot.obj = replacement",
-            "KObjectReleaseHandle(displaced)",
+            "KObjectDropHandle(displaced)",
         )
         self.assertNotRegex(body, r"\bKObjectAcquire\s*\(")
         self.assertNotRegex(body, r"\bKObjectRelease\s*\(")

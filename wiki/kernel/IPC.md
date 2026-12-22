@@ -145,30 +145,49 @@ same kernel object.
 
 ### Named kernel objects ([`named_kobjects.h`](../../kernel/ipc/named_kobjects.h), [`named_kobject_policy.h`](../../kernel/ipc/named_kobject_policy.h))
 
-- 32-slot, single-spinlock, scope- and type-aware table mapping
+- 256-slot, single-spinlock, scope- and type-aware table mapping
   `(NamedKObjectScope, KObjectType, canonical_name) → KObject*`.
 - Unprefixed and `Local\` names canonicalize to the caller's
   `ResourceDomainKey` (with `process_identity` fallback) and are bounded
-  to `kNamedKObjectPerDomainCap = 8` active slots per domain; `Global\`
-  names resolve in the shared global scope when `kCapDebug` is held.
-- `NamedKObjectRegister` takes a reference on behalf of the table and
-  refuses to let one domain evict another domain's or `Global\` slots.
-- `NamedKObjectFind` returns a fresh reference the caller is
-  responsible for (typically handed straight to a `HandleTable`).
+  to `kNamedKObjectPerDomainCap = 64` names per domain; `Global\`
+  names resolve in the shared global scope when `kCapDebug` is held, and
+  `kNamedKObjectGlobalReserve = 32` places are kept for them.
+- A name lives as long as its object has open handles. The registry hooks
+  `KObject::last_handle_closed`; `KObjectDropHandle` (every close in
+  `handle_table.cpp`) runs it when `handle_count` reaches 0, and the name goes
+  if the count is still 0 under the registry lock. A closed name never comes
+  back with its old state.
+- Names in use are never evicted. A quota or table that is full refuses the new
+  name; the create call fails.
+- `NamedKObjectFind`, and `NamedKObjectRegister` when the name was taken first,
+  return the object with a reference **and** a handle count, so no close in
+  between can end the name. `HandleTableInsertHeld` adopts both.
+- The DLLs keep no names: a refused create fails in both kernel32 builds (no
+  unnamed object in its place), and every Open returns its own handle.
 - Host coverage: `test_named_kobj_isolation` pins the pure table policy;
   `test_named_kobjects_threads` links the real registry
   (`DUETOS_HOST_TEST` leaves out `NamedKObjectSelfTest`) and pins, under
   concurrency, that Register takes one reference (none for an existing
-  name), Find takes one under the table lock, eviction releases the
-  registry reference outside the lock, a full table fails closed without
+  name), Find takes its reference and handle count under the table lock, the
+  last close releases the registry reference outside the lock, a full table
+  fails closed without
   taking a reference, and a racing open-or-create converges on one object
   with refcount = handles + 1. Its shims count any `KObjectAcquire` made
   without the table lock, any `KObjectRelease` made with it held, and any
   acquire of a destroyed object; all three must stay 0.
+  `test_named_kobj_lifetime` joins the real registry and the real handle table;
+  `test_kernel32_32_named_sync` covers the PE32 DLL.
+
+- **"Was it there already?"** A create that passes type flag `0x100` gets bit 31
+  of the handle set when the name existed; the DLLs turn that into
+  `ERROR_ALREADY_EXISTS` / `STATUS_OBJECT_NAME_EXISTS`. Every successful Win32
+  create sets the last error (0 for a new object), because programs use it to
+  find out whether they are the first instance. Unprefixed names belong to one
+  spawn tree, so two programs started separately do not see each other.
 
 ### Kernel Pipe Pool ([`pipe_pool.h`](../../kernel/ipc/pipe_pool.h))
 
-- Kernel-owned 16-slot pool of 4 KiB byte-stream ring buffers under
+- Kernel-owned 256-slot pool of 4 KiB byte-stream ring buffers under
   `namespace duetos::ipc` (`kernel/ipc/pipe_pool.{h,cpp}`), shared by
   Linux `pipe(2)` / `pipe2(2)` / `splice(2)` / `tee(2)` / `vmsplice(2)`,
   Win32 `CreatePipe` / `CreateNamedPipe`, kernel VFS pipe routing
@@ -182,6 +201,10 @@ same kernel object.
   `sync::kLockClassPipePool`). Canonical lock order:
   `named_pipes::g_table_lock → kLockClassPipePool → kLockClassSched`;
   never held across heap allocation/free, user copies, or blocking waits.
+- Quotas: 32 pipes per process, 64 per spawn tree (resource domain), 8 slots
+  kept for the kernel. The slot is reserved before the ring is allocated, so a
+  refused caller never reaches the heap; the scan of 256 small records runs only
+  when a pipe is made. A loopback TCP connection takes two pipes.
 - `PipeAlloc` initialises `read_refs = 1` and `write_refs = 1`. Blocking
   and copy paths acquire an internal `PipePin` so slot teardown waits
   until in-flight operations unwind; waits use monotonic predicate epochs
@@ -241,17 +264,39 @@ same kernel object.
 - Translates `\\.\pipe\<name>` registrations to a slot in the
   kernel-owned pipe pool ([`pipe_pool.h`](../../kernel/ipc/pipe_pool.h)),
   reusing the shared pipe primitive for the data path.
-- One instance per name in v0; duplex access rejected at the
-  syscall boundary (would need two pool slots).
+- One instance per name in v0, so one client at a time; duplex access
+  rejected at the syscall boundary (would need two pool slots).
 - Server-side close clears the registry entry so future
   `CreateFile` opens on the same name miss cleanly.
+- **The registry's hold on the slot is no end of the pipe.** It keeps the slot
+  for the next client, but it is neither reader nor writer: until the first
+  client connects a server's read or write waits, and once the client has
+  gone the server gets end of file or a broken pipe (`WritersGone` /
+  `ReadersGone` in `pipe_pool.cpp`).
+- **What is in the ring belongs to one session.** `PipeConnect` starts a session
+  and gives the client a token for it instead of the bare slot number. Until the
+  server calls `DisconnectNamedPipe`, another open gets `ERROR_PIPE_BUSY`, also
+  when the client has already closed. A disconnect empties the ring and ends the
+  session: a client that is still open sees end of file or a broken pipe, and can
+  neither wait for ever nor touch the next session. Its handles count in
+  `stale_refs`, which only keep the slot.
+- **`FlushFileBuffers` on the write end waits** until the other side has read what
+  was in the pipe at the call (`PipeFlush`, `SYS_WIN32_EXT_OP` op 18), so that
+  write, flush, disconnect does not lose the reply. It fails with
+  `ERROR_BROKEN_PIPE` when the reader leaves some of it, and a kill ends the wait.
+- `WaitNamedPipe` asks for the state of the name (op 17) and does not connect, so
+  it cannot look like a client that came and went. While the server is busy the
+  DLL asks again every 10 ms until the timeout (`ERROR_SEM_TIMEOUT`).
+- On target: `userland/apps/pipe_smoke` in the `pe-hello` smoke profile checks
+  anonymous and named pipes from a PE (peek, partial read, peer close, a flushed
+  reply before a disconnect, a busy pipe).
 - **Registry ownership is per-handle and non-transferable.** Only
   the `Win32FileHandle` that `CreateNamedPipe` stamped carries a
   `named_pipe_registry_slot`; every other reference to the same
   pipe (a client open, a handle inherited across `CreateProcess`)
   is an ordinary pipe-pool end. A second owner would run the whole
   teardown — unregistering a name whose server is still serving,
-  and dropping the opposite-end reservation the server still needs.
+  and giving back the listener hold that the server still needs.
 - **Closes are identity-checked, not index-checked.** The registry
   hands back a `(slot, generation)` pair; `FindFreeSlot` returns
   the lowest free index, so a torn-down slot is recycled by the
@@ -307,7 +352,7 @@ KObjectInit(obj, type, destroy)                 refcount = 1, caller owns
 HandleTableInsert(table, obj, rights)           table takes the +1 (no extra acquire)
 HandleTableDuplicate(src, dst, h)               KObjectAcquire (refcount += 1)
 HandleTableRemove(table, h)                     KObjectRelease (refcount -= 1; destroy if 0)
-NamedKObjectRegister(scope, type, name, obj)    KObjectAcquire on register; release on evict
+NamedKObjectRegister(scope, type, name, obj)    KObjectAcquire on register; release on the last handle close
 HandleTableLookupRef(table, h, type)            KObjectAcquire; caller must KObjectRelease
 ```
 
@@ -328,7 +373,7 @@ fault-domain helper, not recurse.
   it, then inserts under the destination lock; the two locks are never
   held together.
 - **Pipe-pool lock**: `g_pipe_lock` (`kernel/ipc/pipe_pool.cpp`,
-  `sync::kLockClassPipePool`) serialises the 16-slot shared pipe pool.
+  `sync::kLockClassPipePool`) serialises the 256-slot shared pipe pool.
   `named_pipes::g_table_lock → kLockClassPipePool → kLockClassSched` is
   the only legal nesting order.
 - **Object-internal locks**: each primitive owns its own mutex /
@@ -404,6 +449,9 @@ time a refactor introduces a regression.
 - **No per-object ACLs.** Named objects are gated by scope and
   capability in `named_kobj_syscall.cpp` (see
   [`security/Capabilities.md`](../security/Capabilities.md)).
+- **A named object in flight in an object transfer** holds a reference but no
+  handle count: its name ends if the sender closes its last handle before the
+  receiver accepts.
 - **Per-process handle-table capacity is 64.** Workloads that need
   thousands of handles need the `kHandleTableCapacity` bump and a
   matching stress test before it can land.

@@ -3373,6 +3373,10 @@ void StartRing3SmokeTask()
         // real threads. Prints [sync_smoke] RESULT PASS on success.
         SpawnPeFile("ring3-sync-smoke", fs::generated::kBinSyncSmokeBytes, fs::generated::kBinSyncSmokeBytes_len,
                     CapSetTrusted(), fs::RamfsTrustedRoot(), mm::kFrameBudgetTrusted, kTickBudgetTrusted);
+        // The battery runs pipe_smoke on bare metal only. Anonymous and named
+        // pipes must be checked under QEMU too.
+        SpawnPeFile("ring3-pipe-smoke", fs::generated::kBinPipeSmokeBytes, fs::generated::kBinPipeSmokeBytes_len,
+                    CapSetTrusted(), fs::RamfsTrustedRoot(), mm::kFrameBudgetTrusted, kTickBudgetTrusted);
     }
     // First Win32 PE that gets RESOLVED (not just reported)
     // by the kernel. Imports kernel32.dll!ExitProcess, hits

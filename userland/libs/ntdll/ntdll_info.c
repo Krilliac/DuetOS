@@ -1,5 +1,7 @@
 #include "ntdll_internal.h"
 
+#include "../common/duet_handle_bands.h"
+
 /* ------------------------------------------------------------------
  * NtQueryObject — derive object metadata from a kernel handle.
  *
@@ -17,7 +19,7 @@
  * generation-tagged KObject handles are classified by their low 12-bit tag
  * (0x201..0x23f = Mutant, 0x302..0x37e = Event, 0x501..0x53f =
  *  Semaphore), while 0x400..0x417 = Thread, 0x600..0x608 = Key,
- *  0x700..0x708 low tag = Process, 0x800..0x808 = Thread (foreign),
+ *  0x700..0x71F low tag = Process, 0x800..0x81F = Thread (foreign),
  *  0x900..0x908 low tag = Section). Process and Section handles additionally
  *  carry a non-zero generation in bits 12..30, so they use exact opaque-
  *  handle predicates rather than raw range matching.
@@ -49,9 +51,9 @@ static const wchar_t16* HandleRangeToTypeName(unsigned long long handle)
         return thread;
     if (handle >= 0x600 && handle < 0x608)
         return key;
-    if (opaque_kobj && low_tag >= 0x700ULL && low_tag < 0x708ULL)
+    if (duet_is_process_handle(handle))
         return process;
-    if (handle >= 0x800 && handle < 0x808)
+    if (duet_is_foreign_thread_handle(handle))
         return thread; /* foreign-thread handles are still threads */
     if (opaque_kobj && low_tag >= 0x900ULL && low_tag < 0x908ULL)
         return section;

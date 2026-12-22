@@ -937,11 +937,10 @@ get an inline "superseded by <commit>" note and stay.
   processes — `pidfd_splice.cpp:207` refuses state 11 in
   `pidfd_getfd`, and `syscall_clone.cpp` (DoFork) closes every
   inherited dirfd slot in the child immediately after
-  `LinuxFdInheritFromParent`. The owner pointer is therefore
-  pinned to the same Process for every reference of every
-  KFile. No `ProcessRetain` / refcount bump on the owner is
-  needed; keeping the pointer non-owning avoids the cycle the
-  full retain shape would introduce.
+  `LinuxFdInheritFromParent`. The owner pointer was not counted
+  at first, on the assumption that this pins it; since
+  2026-12-21 the KFile retains its owner (see "A KFile retains
+  the process that owns its storage").
 - **Process-exit ordering:** moved `HandleTableDrain` BEFORE
   the `win32_dirs[]` sweep in `ProcessRelease`. Drain fires
   every live KFile destroy (including dirfd's owner-aware
@@ -7282,6 +7281,10 @@ doc helps future readers audit the trail.
 ---
 
 ## 2026-05-10 — Cross-process named-object namespace (T6-04)
+
+> Superseded in part on 2026-12-21 ("A kernel object's name lives as long as its
+> open handles"): no LRU eviction, no entries kept after the last close, no name
+> cache in the DLLs.
 
 - **Scope:** new `kernel/ipc/named_kobjects.{h,cpp}`,
   new `kernel/subsystems/win32/named_kobj_syscall.{h,cpp}`,
@@ -17872,7 +17875,9 @@ Rejected:
 
 ### Foreign job assignment needs kCapDebug, including the caller's own child (2026-12-19, LG-win32-kernel-syscalls)
 
-`SysJobAssign` treats every process other than the caller as foreign and re-checks `kCapDebug` live, the same policy `SYS_PROCESS_TERMINATE` applies to children. So `CreateProcess(CREATE_SUSPENDED)` followed by `AssignProcessToJobObject(child)` fails for a process without `kCapDebug`. When the spawn `OutThread` copy-out faults, spawn returns -1 although the child already runs (possibly suspended) and the caller holds no handle to resume it; this matches the `OutProcess` branch and gives a sandboxed caller no new capability.
+Superseded in part (2026-12-21, a-win32-crt): `SYS_PROCESS_TERMINATE` now lets a creator terminate its own child without `kCapDebug` (see "Child process handles carry creator rights"). Job assignment keeps the debug gate, so it is deliberately stricter than terminate.
+
+`SysJobAssign` treats every process other than the caller as foreign and re-checks `kCapDebug` live, the same policy `SYS_PROCESS_TERMINATE` applied to children at the time. So `CreateProcess(CREATE_SUSPENDED)` followed by `AssignProcessToJobObject(child)` fails for a process without `kCapDebug`. When the spawn `OutThread` copy-out faults, spawn returns -1 although the child already runs (possibly suspended) and the caller holds no handle to resume it; this matches the `OutProcess` branch and gives a sandboxed caller no new capability.
 
 Rejected:
 - Exempting the caller's own children from the recheck: the job-terminate reach it would give over a child the caller can no longer manage diverges from the process-terminate policy.
@@ -18977,6 +18982,31 @@ Rejected:
 - A full compose per caret flip: two software frames a second for a 2-pixel bar.
 - A list of live windows in `ui-ticker`: Settings, About and the Display countdown were missing from it. The window now asks (`WindowSetRepaintPeriod`).
 
+### Child process handles carry creator rights (2026-12-21, a-win32-crt)
+
+`SYS_PROCESS_SPAWN_EX` returns the thread and process handles together and marks
+both table rows as belonging to the creator. That mark lets the creator terminate
+and resume its own child without `kCapDebug`, as long as the child's effective
+capabilities and ceiling are still a subset of the creator's
+(`ProcessMayControlChild`). Waiting and querying exit status, times and pids
+(information classes 0 and 4) need neither a capability nor the subset rule:
+they reveal only how the child ran, and the PEB address stays hidden. Handles
+from `SYS_PROCESS_OPEN` / `SYS_THREAD_OPEN` never carry the mark, and memory
+access, thread context and job assignment keep the debug gate.
+
+Rejected:
+- Requiring `kCapDebug` to use one's own child handle: ordinary launchers and
+  installers do not hold it, so `CreateProcess` + wait + exit code would fail.
+- Letting the creator mark bypass the subset rule for control: a child elevated
+  through the broker after spawn would stay killable by a weaker parent.
+- Applying the subset rule to exit status too: a launcher whose child was
+  elevated could wait for it but never learn how it ended.
+- Returning success when the handle table is full: the caller would get a
+  running process it can never wait on, so the spawn fails before publication.
+- Failing `WaitForSingleObject` for every handle kind without a wait object:
+  only `NULL` fails now; file, console, pipe, job and IOCP handles keep the old
+  immediate success until they gain wait objects.
+
 ### Glyph coverage cache, distance-based anti-aliased strokes, static wallpaper arcs (2026-12-21, fx-aa-glyph)
 
 - **Glyph cache (`glyph_cache.{h,cpp}`):** finished coverage bitmaps are kept in a fixed 1 MiB ring arena with 2048 entry records, keyed by font bytes (address and length), pixel height and glyph index, and evicted first in, first out. `ttf_raster.cpp` owns the one instance; a draw claims it with a single atomic exchange and falls back to the uncached rasteriser when it cannot. The cache is dropped whenever `TtfChromeFontGeneration()` moves. On the idle desktop this takes glyph rasterisations from 261 to 0.12 per compose.
@@ -19615,3 +19645,62 @@ Rejected:
 - Linking the tail in the same write as the new marks: one flush less, but when the marks span FAT sectors a power cut can keep the link and lose a mark, and the file then leads to a free cluster that another file may get.
 - Skipping the flush when only the first new cluster shares the tail's FAT sector: the same fault, for the clusters behind the first.
 - Zeroing every new cluster before the data: doubles the writes; only the part of the last cluster behind the data can show old contents.
+
+### A KFile retains the process that owns its storage (2026-12-21, s-dirfd-owner)
+
+- `KFileCreateWithOwner` takes one strong `Process` reference; `KFileDestroy` drops it after the release callback and after freeing the KFile. Whoever holds the last KFile reference, the callback finds a valid process. There is no cycle, for the reason a pidfd has none: the fd table is drained when the last task exits, not when the last reference goes.
+- Every path that shares or stores descriptors refuses an owner-bound file all the same (`ipc::KFileIsOwnerBound`): `sendmsg(SCM_RIGHTS)` answers `EINVAL` before anything is sent, `epoll_ctl` answers `EPERM`, and `fork`, `pidfd_getfd` and object transfer keep their own checks.
+- The exit sweep (`fs::DirSnapshotCloseAll`) closes each slot under `win32_file_lock`, like every other close.
+
+Rejected:
+- Only the refusals: each new holder of a KFile would have to remember the rule, and two did not.
+- Only the reference: a queued message or a watch would keep an exited process's header for a descriptor nobody else can use.
+- Moving the snapshot into the KFile: the Win32 directory handles use the same `win32_dirs[]` slots, so there would be two storage paths.
+
+## 2026-12-21 - A kernel object's name lives as long as its open handles
+
+The registry takes a name out when `KObject::handle_count` reaches 0, through a
+hook on the object (`last_handle_closed`), and refuses a new name when the quota
+(64 per process tree) or the table (256, 32 of them for `Global\`) is full.
+
+Rejected:
+- Evicting the least recently used name at the cap: the ninth name of a tree
+  dropped a mutex that was still held, and the next create under that name made
+  a second lock. Looking for an unused entry first only makes it rarer.
+- Checking `handle_count` again under the registry lock, but handing out plain
+  references: between Find and the handle-table insert the opener has no count,
+  so a close in that gap would end the name of an object about to be used. Find
+  and Register therefore hand out a count with the reference.
+- A direct call from `handle_table.cpp` into the registry: the handle table
+  would depend on one of its users, and every test that links it as well.
+- An unnamed object when the kernel refuses the name (the PE32 DLL did this): a
+  private lock that both programs believe they share.
+
+## 2026-12-21 - Pipes are charged to the process and to its spawn tree
+
+`PipeOwner` carries both identities; a pipe is refused when the process holds 32
+or its resource domain 64 of the 256 slots.
+
+Rejected: a cap per process only (a program with one child took every user slot
+of the old 16) and one integer mixed from PID and domain (it can only count one
+of the two). Live counters per owner were not worth it: every path that frees a
+slot would have to keep them right, to save a short scan when a pipe is made.
+
+## 2026-12-21 - A named-pipe client holds a token for its session, not the slot
+
+`PipeConnect` hands out `kPipeClientBit | session << 8 | slot`, takes one client
+at a time and stays busy until the server disconnects. A disconnect moves the
+client's references to `stale_refs`; every later call with the old token sees end
+of file or a broken pipe.
+
+Rejected:
+- Emptying the ring on disconnect and nothing else: a client that was still open
+  waited for ever, or read what the server wrote for the next one, and a client
+  that connected before the disconnect lost a request it had written with success.
+- Marking the bytes in the ring with their session: the ring would need records,
+  and Linux pipes, sockets and splice share it.
+- A new pool slot per session: a server's handle would have to move to another
+  slot while its other threads use it, and a connect could then fail for the quota.
+- `FlushFileBuffers` that returns at once, with a disconnect that lets the client
+  drain the ring first: Windows drops unread data there, and the next client could
+  not connect until the old one had read everything.

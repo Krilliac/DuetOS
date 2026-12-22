@@ -27,6 +27,8 @@ namespace
 {
 
 constexpr u64 kBadHandle = static_cast<u64>(-1);
+constexpr u64 kNamedKObjReportExisting = 0x100; // flag in rdi
+constexpr u64 kNamedKObjExisted = 0x80000000;   // flag in the returned handle
 
 u64 HandleBaseFor(::duetos::ipc::KObjectType type)
 {
@@ -93,11 +95,15 @@ bool EncodePublicHandle(::duetos::ipc::KObjectType type, ::duetos::ipc::Handle h
     }
 }
 
+// Give back what a failed or superseded create owns: the initial mutex
+// ownership, the handle count (which also ends the name if it was the last
+// one) and the reference.
 void ReleaseFreshAfterFailure(::duetos::ipc::KObjectType type, ::duetos::ipc::KObject* object, u64 init_state_or_owner)
 {
     using namespace ::duetos::ipc;
     if (type == KObjectType::Mutex && init_state_or_owner != 0)
         KMutexRelease(reinterpret_cast<KMutex*>(object));
+    KObjectDropHandle(object);
     KObjectRelease(object);
 }
 
@@ -119,9 +125,13 @@ void DoNamedKObjOpenOrCreate(arch::TrapFrame* frame)
     // zero-extends every argument register): r10 = initial count, r9 =
     // maximum count. It normalises to type 2's packed init word below.
     KObjectType type;
+    // Callers that ask with this flag learn from bit 31 of the handle that the
+    // object was already there; public handles never use that bit.
+    const bool report_existing = (frame->rdi & kNamedKObjReportExisting) != 0;
+    const u64 kind = frame->rdi & ~kNamedKObjReportExisting;
     u64 split_sem_init = 0;
     bool split_sem = false;
-    if (frame->rdi == 3)
+    if (kind == 3)
     {
         const u64 initial = frame->r10;
         const u64 maximum = frame->r9;
@@ -133,7 +143,7 @@ void DoNamedKObjOpenOrCreate(arch::TrapFrame* frame)
         split_sem_init = initial | (maximum << 32);
         split_sem = true;
     }
-    switch (split_sem ? 2 : frame->rdi)
+    switch (split_sem ? 2 : kind)
     {
     case 0:
         type = KObjectType::Mutex;
@@ -208,107 +218,57 @@ void DoNamedKObjOpenOrCreate(arch::TrapFrame* frame)
         return;
     }
 
-    // Hot path: lookup within the caller's effective namespace scope.
-    KObject* existing = NamedKObjectFind(auth.effective_scope, type, auth.canonical_name);
-    if (existing != nullptr)
+    // `object` always carries a reference and a handle count that belong to
+    // this call, so its name cannot end before the handle is in the table.
+    KObject* object = NamedKObjectFind(auth.effective_scope, type, auth.canonical_name);
+    bool created = false;
+    if (object == nullptr)
     {
-        const u64 rights = HandleRightsForProcess(type, caps);
-        auto insert_r = HandleTableInsert(proc->kobj_handles, existing, rights);
-        if (!insert_r.has_value())
+        if (open_only)
         {
-            // Drop the Find-time refcount on insert failure.
-            KObjectRelease(existing);
             frame->rax = kBadHandle;
             return;
         }
-        // Insert adopts the Find-time reference on success.
-        u64 public_handle = 0;
-        if (!EncodePublicHandle(type, insert_r.value(), &public_handle))
+        KObject* fresh = CreateKObjectByType(type, init_state_or_owner);
+        if (fresh == nullptr)
         {
-            (void)HandleTableRemove(proc->kobj_handles, insert_r.value());
             frame->rax = kBadHandle;
             return;
         }
-        frame->rax = public_handle;
-        return;
+        KObjectAcquireHandle(fresh);
+        // A concurrent creator may have taken the name first; then Register
+        // hands out that object. nullptr: no room for another name.
+        object = NamedKObjectRegister(auth.effective_scope, type, auth.canonical_name, fresh);
+        created = object == fresh;
+        if (!created)
+            ReleaseFreshAfterFailure(type, fresh, init_state_or_owner);
+        if (object == nullptr)
+        {
+            KLOG_DEBUG_S("win32/named-kobj", "name refused: quota or table full", "name", auth.canonical_name);
+            frame->rax = kBadHandle;
+            return;
+        }
     }
 
-    // Miss path. Open-only callers fail here.
-    if (open_only)
-    {
-        frame->rax = kBadHandle;
-        return;
-    }
-
-    // Create a fresh kobject of the requested type and register
-    // it under the scoped canonical name. The kobject's create-time
-    // refcount is held by us until we hand it off to the handle table.
-    KObject* fresh = CreateKObjectByType(type, init_state_or_owner);
-    if (fresh == nullptr)
-    {
-        frame->rax = kBadHandle;
-        return;
-    }
-    if (!NamedKObjectRegister(auth.effective_scope, type, auth.canonical_name, fresh))
-    {
-        ReleaseFreshAfterFailure(type, fresh, init_state_or_owner);
-        frame->rax = kBadHandle;
-        return;
-    }
-
-    // Register is deliberately idempotent: a concurrent creator may
-    // have installed the same (scope,type,name) first. Resolve the
-    // registry winner after registration so this caller never publishes
-    // its private loser object under a name that resolves elsewhere.
-    KObject* registered = NamedKObjectFind(auth.effective_scope, type, auth.canonical_name);
-    if (registered == nullptr)
-    {
-        // The bounded LRU registry can evict between Register and
-        // Find. Fail closed instead of minting an unregistered name.
-        ReleaseFreshAfterFailure(type, fresh, init_state_or_owner);
-        frame->rax = kBadHandle;
-        return;
-    }
-    const bool registry_used_fresh = (registered == fresh);
-    if (registry_used_fresh)
-    {
-        // Keep the create-time ref for the handle table and discard
-        // the verification lookup ref.
-        KObjectRelease(registered);
-    }
-    else
-    {
-        // Initial-owner state applies only to a newly-created mutex.
-        // Unwind the losing object and use the winner's Find ref.
-        ReleaseFreshAfterFailure(type, fresh, init_state_or_owner);
-        fresh = registered;
-    }
-
-    const u64 rights = HandleRightsForProcess(type, caps);
-    auto insert_r = HandleTableInsert(proc->kobj_handles, fresh, rights);
+    // Insert adopts the reference and the handle count on success. Initial
+    // ownership belongs to a newly created mutex only.
+    auto insert_r = HandleTableInsertHeld(proc->kobj_handles, object, HandleRightsForProcess(type, caps));
     if (!insert_r.has_value())
     {
-        // Drop the selected reference. Only a genuine fresh initial-
-        // owner mutex also carries a separate holder reference.
-        if (registry_used_fresh)
-            ReleaseFreshAfterFailure(type, fresh, init_state_or_owner);
-        else
-            KObjectRelease(fresh);
+        ReleaseFreshAfterFailure(type, object, created ? init_state_or_owner : 0);
         frame->rax = kBadHandle;
         return;
     }
-    // Insert adopts the create-time reference. NamedKObjectRegister
-    // independently owns the registry reference.
     u64 public_handle = 0;
     if (!EncodePublicHandle(type, insert_r.value(), &public_handle))
     {
-        if (registry_used_fresh && type == KObjectType::Mutex && init_state_or_owner != 0)
-            KMutexRelease(reinterpret_cast<KMutex*>(fresh));
+        if (created && type == KObjectType::Mutex && init_state_or_owner != 0)
+            KMutexRelease(reinterpret_cast<KMutex*>(object));
         (void)HandleTableRemove(proc->kobj_handles, insert_r.value());
         frame->rax = kBadHandle;
         return;
     }
-    frame->rax = public_handle;
+    frame->rax = public_handle | (report_existing && !created ? kNamedKObjExisted : 0);
 }
 
 } // namespace duetos::subsystems::win32

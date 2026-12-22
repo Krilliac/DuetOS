@@ -54,6 +54,7 @@ EXPORTS
     FlsGetValue2                    = kernel32.FlsGetValue2
     FlsSetValue                     = kernel32.FlsSetValue
     FlushFileBuffers                = kernel32.FlushFileBuffers
+    FlushViewOfFile                 = kernel32.FlushViewOfFile
     FormatMessageW                  = kernel32.FormatMessageW
     FreeEnvironmentStringsW         = kernel32.FreeEnvironmentStringsW
     FreeLibrary                     = kernel32.FreeLibrary

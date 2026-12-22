@@ -1,3 +1,4 @@
+#include "../common/duet_handle_bands.h"
 #include "../common/duet_srwlock.h"
 #include "kernel32_internal.h"
 #include "kernel32_wpath.h"
@@ -500,6 +501,24 @@ static long long k32_sync_sys_sem_create(long initial, long maximum)
 }
 #endif /* !DUETOS_K32_SYNC_HOST_TEST */
 
+/* Type flag of syscall 185: bit 31 of the handle marks an object that was
+ * already there. */
+#define WIN32_NAMED_REPORT_EXISTING 0x100u
+
+/* What every successful Create* leaves behind: the handle, and a last error of
+ * ERROR_ALREADY_EXISTS or 0. Programs use it as "am I the first instance", so
+ * an old value must not stay. */
+static HANDLE win32_created_handle(long long rv, DWORD refused)
+{
+    if (rv <= 0)
+    {
+        SetLastError(refused);
+        return (HANDLE)0;
+    }
+    SetLastError((rv & 0x80000000LL) != 0 ? 183u /* ERROR_ALREADY_EXISTS */ : 0u);
+    return (HANDLE)(rv & 0x7FFFFFFFLL);
+}
+
 __declspec(dllexport) HANDLE CreateMutexW(void* sec, BOOL bInitialOwner, const WCHAR_t* name)
 {
     (void)sec;
@@ -511,21 +530,11 @@ __declspec(dllexport) HANDLE CreateMutexW(void* sec, BOOL bInitialOwner, const W
     {
         /* Named — route through the kernel-resident namespace. Never fall back
          * to an unnamed mutex on denial or table exhaustion. */
-        long long rv = win32_named_kobj_call(0 /*mutex*/, a_name, (unsigned long long)bInitialOwner, 0);
-        if (rv <= 0)
-        {
-            SetLastError(5u /* ERROR_ACCESS_DENIED */);
-            return (HANDLE)0;
-        }
-        return (HANDLE)rv;
+        return win32_created_handle(win32_named_kobj_call(0u /*mutex*/ | WIN32_NAMED_REPORT_EXISTING, a_name,
+                                                          (unsigned long long)bInitialOwner, 0),
+                                    5u /* ERROR_ACCESS_DENIED */);
     }
-    long long rv = k32_sync_sys_mutex_create(bInitialOwner);
-    if (rv <= 0)
-    {
-        SetLastError(8u /* ERROR_NOT_ENOUGH_MEMORY */);
-        return (HANDLE)0;
-    }
-    return (HANDLE)rv;
+    return win32_created_handle(k32_sync_sys_mutex_create(bInitialOwner), 8u /* ERROR_NOT_ENOUGH_MEMORY */);
 }
 
 __declspec(dllexport) HANDLE CreateMutexA(void* sec, BOOL bInitialOwner, const char* name)
@@ -533,21 +542,11 @@ __declspec(dllexport) HANDLE CreateMutexA(void* sec, BOOL bInitialOwner, const c
     (void)sec;
     if (name && name[0] != 0)
     {
-        long long rv = win32_named_kobj_call(0 /*mutex*/, name, (unsigned long long)bInitialOwner, 0);
-        if (rv <= 0)
-        {
-            SetLastError(5u /* ERROR_ACCESS_DENIED */);
-            return (HANDLE)0;
-        }
-        return (HANDLE)rv;
+        return win32_created_handle(win32_named_kobj_call(0u /*mutex*/ | WIN32_NAMED_REPORT_EXISTING, name,
+                                                          (unsigned long long)bInitialOwner, 0),
+                                    5u /* ERROR_ACCESS_DENIED */);
     }
-    long long rv = k32_sync_sys_mutex_create(bInitialOwner);
-    if (rv <= 0)
-    {
-        SetLastError(8u /* ERROR_NOT_ENOUGH_MEMORY */);
-        return (HANDLE)0;
-    }
-    return (HANDLE)rv;
+    return win32_created_handle(k32_sync_sys_mutex_create(bInitialOwner), 8u /* ERROR_NOT_ENOUGH_MEMORY */);
 }
 
 /* OpenMutexA/W — query the kernel-resident named-object namespace directly. */
@@ -607,21 +606,11 @@ __declspec(dllexport) HANDLE CreateEventW(void* sec, BOOL bManualReset, BOOL bIn
     if (nlen > 0)
     {
         unsigned long long init = (unsigned long long)((bManualReset ? 1 : 0) | (bInitialState ? 2 : 0));
-        long long rv = win32_named_kobj_call(1 /*event*/, a_name, init, 0);
-        if (rv <= 0)
-        {
-            SetLastError(5u /* ERROR_ACCESS_DENIED */);
-            return (HANDLE)0;
-        }
-        return (HANDLE)rv;
+        return win32_created_handle(win32_named_kobj_call(1u /*event*/ | WIN32_NAMED_REPORT_EXISTING, a_name, init, 0),
+                                    5u /* ERROR_ACCESS_DENIED */);
     }
-    long long rv = k32_sync_sys_event_create(bManualReset, bInitialState);
-    if (rv <= 0)
-    {
-        SetLastError(8u /* ERROR_NOT_ENOUGH_MEMORY */);
-        return (HANDLE)0;
-    }
-    return (HANDLE)rv;
+    return win32_created_handle(k32_sync_sys_event_create(bManualReset, bInitialState),
+                                8u /* ERROR_NOT_ENOUGH_MEMORY */);
 }
 
 __declspec(dllexport) HANDLE CreateEventA(void* sec, BOOL bManualReset, BOOL bInitialState, const char* name)
@@ -630,21 +619,11 @@ __declspec(dllexport) HANDLE CreateEventA(void* sec, BOOL bManualReset, BOOL bIn
     if (name && name[0] != 0)
     {
         unsigned long long init = (unsigned long long)((bManualReset ? 1 : 0) | (bInitialState ? 2 : 0));
-        long long rv = win32_named_kobj_call(1 /*event*/, name, init, 0);
-        if (rv <= 0)
-        {
-            SetLastError(5u /* ERROR_ACCESS_DENIED */);
-            return (HANDLE)0;
-        }
-        return (HANDLE)rv;
+        return win32_created_handle(win32_named_kobj_call(1u /*event*/ | WIN32_NAMED_REPORT_EXISTING, name, init, 0),
+                                    5u /* ERROR_ACCESS_DENIED */);
     }
-    long long rv = k32_sync_sys_event_create(bManualReset, bInitialState);
-    if (rv <= 0)
-    {
-        SetLastError(8u /* ERROR_NOT_ENOUGH_MEMORY */);
-        return (HANDLE)0;
-    }
-    return (HANDLE)rv;
+    return win32_created_handle(k32_sync_sys_event_create(bManualReset, bInitialState),
+                                8u /* ERROR_NOT_ENOUGH_MEMORY */);
 }
 
 __declspec(dllexport) HANDLE OpenEventA(DWORD dwDesiredAccess, BOOL bInheritHandle, const char* name)
@@ -711,21 +690,10 @@ __declspec(dllexport) HANDLE CreateSemaphoreW(void* sec, long initial, long maxi
     {
         unsigned long long init =
             ((unsigned long long)(unsigned long)initial) | (((unsigned long long)(unsigned long)maximum) << 32);
-        long long rv = win32_named_kobj_call(2 /*sem*/, a_name, init, 0);
-        if (rv <= 0)
-        {
-            SetLastError(5u /* ERROR_ACCESS_DENIED */);
-            return (HANDLE)0;
-        }
-        return (HANDLE)rv;
+        return win32_created_handle(win32_named_kobj_call(2u /*sem*/ | WIN32_NAMED_REPORT_EXISTING, a_name, init, 0),
+                                    5u /* ERROR_ACCESS_DENIED */);
     }
-    long long rv = k32_sync_sys_sem_create(initial, maximum);
-    if (rv <= 0)
-    {
-        SetLastError(8u /* ERROR_NOT_ENOUGH_MEMORY */);
-        return (HANDLE)0;
-    }
-    return (HANDLE)rv;
+    return win32_created_handle(k32_sync_sys_sem_create(initial, maximum), 8u /* ERROR_NOT_ENOUGH_MEMORY */);
 }
 
 __declspec(dllexport) HANDLE CreateSemaphoreA(void* sec, long initial, long maximum, const char* name)
@@ -735,21 +703,10 @@ __declspec(dllexport) HANDLE CreateSemaphoreA(void* sec, long initial, long maxi
     {
         unsigned long long init =
             ((unsigned long long)(unsigned long)initial) | (((unsigned long long)(unsigned long)maximum) << 32);
-        long long rv = win32_named_kobj_call(2 /*sem*/, name, init, 0);
-        if (rv <= 0)
-        {
-            SetLastError(5u /* ERROR_ACCESS_DENIED */);
-            return (HANDLE)0;
-        }
-        return (HANDLE)rv;
+        return win32_created_handle(win32_named_kobj_call(2u /*sem*/ | WIN32_NAMED_REPORT_EXISTING, name, init, 0),
+                                    5u /* ERROR_ACCESS_DENIED */);
     }
-    long long rv = k32_sync_sys_sem_create(initial, maximum);
-    if (rv <= 0)
-    {
-        SetLastError(8u /* ERROR_NOT_ENOUGH_MEMORY */);
-        return (HANDLE)0;
-    }
-    return (HANDLE)rv;
+    return win32_created_handle(k32_sync_sys_sem_create(initial, maximum), 8u /* ERROR_NOT_ENOUGH_MEMORY */);
 }
 
 __declspec(dllexport) HANDLE OpenSemaphoreA(DWORD dwDesiredAccess, BOOL bInheritHandle, const char* name)
@@ -858,6 +815,7 @@ static int duet_is_kobject_handle(unsigned long long handle, unsigned tag_base)
 
 /* SYS_WAIT_MULTI (48). `mode` is 0 (any), 1 (all) or WAIT_MODE_ALERTABLE_
  * with bit 0 for all. */
+#ifndef DUETOS_K32_SYNC_HOST_TEST
 static DWORD k32_sys_wait_multi(DWORD count, const HANDLE* handles, unsigned mode, DWORD timeout_ms)
 {
     long long rv;
@@ -869,18 +827,15 @@ static DWORD k32_sys_wait_multi(DWORD count, const HANDLE* handles, unsigned mod
                      : "memory");
     return (DWORD)rv;
 }
+#endif
 
 /* Process handles (0x700 band, generation-tagged), handles to threads of
  * other processes (0x800 band) and the GetCurrentProcess / GetCurrentThread
  * pseudo-handles have no single-object wait syscall. */
 static int duet_is_multi_only_handle(unsigned long long handle)
 {
-    if (handle == ~0ULL || handle == ~1ULL)
-        return 1;
-    const unsigned low_tag = (unsigned)handle & DUET_KOBJECT_TAG_MASK;
-    if (handle > DUET_KOBJECT_POSITIVE_MAX)
-        return 0;
-    return ((handle >> 12) != 0 && low_tag >= 0x700u && low_tag < 0x708u) || (handle >= 0x800u && handle < 0x808u);
+    return handle == ~0ULL || handle == ~1ULL || duet_is_process_handle(handle) ||
+           duet_is_foreign_thread_handle(handle);
 }
 
 /* True when WaitForSingleObject really waits on `handle` and does not
@@ -897,6 +852,11 @@ __declspec(dllexport) DWORD WaitForSingleObject(HANDLE h, DWORD timeout_ms)
     unsigned long long handle = (unsigned long long)h;
     long long rv;
     long long syscall_num;
+    if (handle == 0)
+    {
+        SetLastError((DWORD)ERROR_INVALID_HANDLE_);
+        return WAIT_FAILED_;
+    }
     if (duet_is_kobject_handle(handle, 0x200u))
         syscall_num = 26; /* SYS_MUTEX_WAIT */
     else if (duet_is_kobject_handle(handle, 0x300u))
@@ -913,7 +873,10 @@ __declspec(dllexport) DWORD WaitForSingleObject(HANDLE h, DWORD timeout_ms)
         return multi_rv;
     }
     else
-        return WAIT_OBJECT_0; /* Unknown handle — pseudo-signal. */
+        /* GAP: file, console, pipe, job and IOCP handles report signaled at
+         * once without asking the kernel — revisit when each gains a wait
+         * object. */
+        return WAIT_OBJECT_0;
     __asm__ volatile("int $0x80"
                      : "=a"(rv)
                      : "a"(syscall_num), "D"((long long)h), "S"((long long)timeout_ms)
@@ -1761,9 +1724,8 @@ __declspec(dllexport) BOOL InitOnceComplete(void* InitOnce, unsigned long dwFlag
  * SYS_THREAD_EXIT_CODE = 55 (rdi=handle) -> exit code
  * SYS_EXIT = 0 (rdi=code, [[noreturn]])
  *
- * ResumeThread is registered as kOffReturnZero in the flat
- * stubs (we don't pause threads at create time today, so
- * Resume is a no-op). Same here.
+ * CreateThread never creates a suspended thread, so ResumeThread only
+ * reaches the kernel for the 0x800 band (spawned children).
  * ------------------------------------------------------------------ */
 
 typedef DWORD (*ThreadStartFn)(void*);
@@ -1864,12 +1826,36 @@ __declspec(dllexport) HANDLE CreateThread(void* lpThreadAttributes, SIZE_T dwSta
     return (HANDLE)rv;
 }
 
+#ifndef DUETOS_K32_SYNC_HOST_TEST
+static long long k32_sync_sys_thread_resume(unsigned long long handle)
+{
+    long long rv;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)136), /* SYS_THREAD_RESUME */
+                       "D"((long long)handle)
+                     : "memory");
+    return rv;
+}
+#endif
+
 __declspec(dllexport) DWORD ResumeThread(HANDLE hThread)
 {
-    (void)hThread;
-    /* No suspended-thread state in v0 — every CreateThread runs
-     * immediately. Return 0 (= "thread was not previously
-     * suspended"), matching the flat stub's behaviour. */
+    const unsigned long long handle = (unsigned long long)hThread;
+    /* The 0x800 band holds threads of other processes, including the primary
+     * thread CreateProcess(CREATE_SUSPENDED) returns. */
+    if (duet_is_foreign_thread_handle(handle))
+    {
+        const long long previous = k32_sync_sys_thread_resume(handle);
+        if (previous < 0)
+        {
+            SetLastError(5u /* ERROR_ACCESS_DENIED */);
+            return 0xFFFFFFFFu;
+        }
+        return (DWORD)previous;
+    }
+    /* Local threads are never created suspended in v0, so there is nothing to
+     * resume: report "was not suspended". */
     return 0;
 }
 

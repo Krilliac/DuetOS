@@ -97,6 +97,10 @@ struct KObject
     /// such as `HandleTableLookupRef` while a consumer is parked in a wait).
     u32 handle_count = 0;
     KObjectDestroyFn destroy;
+    /// Called after the last live handle is closed (handle_count reached 0).
+    /// The caller still holds a reference and no lock. nullptr for most
+    /// objects; the named-object registry sets it to take the name out.
+    void (*last_handle_closed)(KObject* obj) = nullptr;
 };
 
 /// Initialise a newly-allocated KObject. Sets `refcount = 1`. The
@@ -166,6 +170,33 @@ void KObjectAcquireHandle(KObject* obj);
 u32 KObjectReleaseHandle(KObject* obj);
 u32 KObjectHandleCount(const KObject* obj);
 #endif
+
+/// Set or clear `last_handle_closed`. The setter must own a handle count, so
+/// the last close cannot have happened yet.
+inline void KObjectSetLastHandleClosed(KObject* obj, void (*hook)(KObject*))
+{
+#if defined(DUETOS_HOST_TEST)
+    std::atomic_ref<void (*)(KObject*)>(obj->last_handle_closed).store(hook, std::memory_order_release);
+#else
+    __atomic_store_n(&obj->last_handle_closed, hook, __ATOMIC_RELEASE);
+#endif
+}
+
+/// Give back one handle count and run `last_handle_closed` when it was the
+/// last one. Every handle close goes through here. The caller must own a
+/// reference to `obj` and hold no handle-table lock.
+inline void KObjectDropHandle(KObject* obj)
+{
+    if (obj == nullptr || KObjectReleaseHandle(obj) != 0)
+        return;
+#if defined(DUETOS_HOST_TEST)
+    auto* hook = std::atomic_ref<void (*)(KObject*)>(obj->last_handle_closed).load(std::memory_order_acquire);
+#else
+    auto* hook = __atomic_load_n(&obj->last_handle_closed, __ATOMIC_ACQUIRE);
+#endif
+    if (hook != nullptr)
+        hook(obj);
+}
 
 /// Stable human-readable type name. Returns "?" for out-of-range.
 /// Used by panic dumps + the future `inspect ipc` command.

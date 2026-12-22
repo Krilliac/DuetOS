@@ -22,10 +22,19 @@ inline constexpr u64 kProcessSpawnFlagHasCmdline = 1ULL << 0;
 inline constexpr u64 kProcessSpawnFlagSuspended = 1ULL << 1;
 inline constexpr u64 kProcessSpawnFlagHasCwd = 1ULL << 2;
 inline constexpr u64 kProcessSpawnFlagOutThread = 1ULL << 3;
-// Install a pre-publication retained Win32ProcessHandle into the caller and
-// write the encoded u64 handle to `user_out_thread` (mutually exclusive with
-// `kProcessSpawnFlagOutThread`). Closes the SMP fast-exit race where a short-
-// lived child reaps before a post-spawn `SYS_PROCESS_OPEN(pid)`.
+// Install a retained Win32ProcessHandle for the child into the caller before
+// the child is published (closing the race where a short-lived child is reaped
+// before a post-spawn `SYS_PROCESS_OPEN(pid)`); a full handle table aborts the
+// spawn. So does a full foreign-thread table for Suspended | OutThread, since
+// only hThread can start such a child (a running spawn then reports
+// thread_handle 0). The flags select the layout written to `user_out_thread`:
+//   OutThread               {u64 thread_handle, u64 thread_id}
+//   OutProcess              {u64 process_handle}
+//   OutThread | OutProcess  {u64 thread_handle, u64 thread_id, u64 process_handle}
+// The pointer is zero-filled before the spawn, so a bad pointer creates no
+// child; a later copy-out fault closes the process handle and thread row.
+// The process handle may query and terminate the child, and the thread handle
+// may resume it, without kCapDebug.
 inline constexpr u64 kProcessSpawnFlagOutProcess = 1ULL << 4;
 // SEC-008 least-privilege launch: intersect inherited capabilities and ceiling
 // with `core::CapSetUserLaunch()` (`{kCapSerialConsole, kCapFsRead,

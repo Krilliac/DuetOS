@@ -12,6 +12,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "../kernel32/kernel32_wpath.h"
+
 #if defined(__clang__)
 #pragma clang attribute push(__attribute__((minsize)), apply_to = function)
 #endif
@@ -3564,6 +3566,16 @@ __declspec(dllexport) HRESULT StgCreateDocfile(const wchar_t16* pwcsName, DWORD 
     if (!ppstg)
         return STG_E_INVALIDPOINTER;
     *ppstg = (void*)0;
+    /* A commit renames a new file over this name, so a masked or cut name
+     * would replace another file. */
+    char path[256];
+    int path_len = 0;
+    if (pwcsName)
+    {
+        path_len = Win32WidePathToNarrow(pwcsName, path, (int)sizeof(path));
+        if (path_len < 0)
+            return STG_E_INVALIDNAME;
+    }
     void* lkb = (void*)0;
     HRESULT hr = CreateILockBytesOnHGlobal((void*)0, 1, &lkb);
     if (hr != S_OK)
@@ -3572,15 +3584,9 @@ __declspec(dllexport) HRESULT StgCreateDocfile(const wchar_t16* pwcsName, DWORD 
     ((OleLockBytesObj*)lkb)->lpVtbl->Release((OleLockBytesObj*)lkb);
     if (!doc)
         return E_OUTOFMEMORY;
-    if (pwcsName && pwcsName[0] != 0)
+    if (path_len > 0)
     {
-        size_t i = 0;
-        while (pwcsName[i] && i + 1u < sizeof(doc->file_path))
-        {
-            doc->file_path[i] = (char)(pwcsName[i] & 0x7Fu);
-            ++i;
-        }
-        doc->file_path[i] = '\0';
+        ole_copy(doc->file_path, path, (size_t)path_len + 1u);
         doc->has_file_path = 1;
     }
     doc->dirty = 1;
@@ -3602,13 +3608,9 @@ __declspec(dllexport) HRESULT StgOpenStorage(const wchar_t16* pwcsName, void* ps
         return STG_E_INVALIDPOINTER;
     *ppstg = (void*)0;
     char path[256];
-    size_t pi = 0;
-    while (pwcsName[pi] && pi + 1u < sizeof(path))
-    {
-        path[pi] = (char)(pwcsName[pi] & 0x7Fu);
-        ++pi;
-    }
-    path[pi] = '\0';
+    const int path_len = Win32WidePathToNarrow(pwcsName, path, (int)sizeof(path));
+    if (path_len < 0)
+        return STG_E_INVALIDNAME;
     long long fd = ole_sys_file_open(path);
     if (fd < 0)
         return STG_E_FILENOTFOUND;
@@ -3636,7 +3638,7 @@ __declspec(dllexport) HRESULT StgOpenStorage(const wchar_t16* pwcsName, void* ps
     if (hr == S_OK && *ppstg)
     {
         OleStorageObj* stg = (OleStorageObj*)(*ppstg);
-        ole_copy(stg->doc->file_path, path, pi + 1u);
+        ole_copy(stg->doc->file_path, path, (size_t)path_len + 1u);
         stg->doc->has_file_path = 1;
     }
     return hr;

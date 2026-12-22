@@ -68,7 +68,7 @@ void ProcessRelease(Process*)
 {
     --g_retains;
 }
-Process* ProcessLookupWin32ProcessHandleRetained(Process*, u64)
+Process* ProcessLookupWin32ProcessHandleRetained(Process*, u64, bool*)
 {
     if (g_lookup_result != nullptr)
         ++g_retains;
