@@ -805,8 +805,9 @@ bool ShellSpawnExternalStage(ShellExternalKind kind, u32 argc, char** argv,
                              ::duetos::core::Process** out_retained_proc);
 
 /// Echo what `child` writes to `read_pipe` until its last writer is gone, then
-/// wait for it to exit and return its exit code (130 after Ctrl+C, which kills
-/// it). Consumes the caller's read reference on the pipe. Shell task context;
+/// wait for it to exit and return its exit code. The shell interrupt is polled
+/// every tick, also while the child is silent; it kills the child and returns
+/// 130. Consumes the caller's read reference on the pipe. Shell task context;
 /// sleeps (shell_dispatch.cpp).
 i32 ShellDrainAndWaitChild(u32 read_pipe, ::duetos::core::ScopedProcessRef& child, u64 pid);
 

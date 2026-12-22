@@ -231,14 +231,36 @@ How to start it, and what it may do then:
 | Ring-3 shell (`svc start duet-term`) | `duet-pkg hash TEXT`, `duet-pkg version`, ... | The shell's least-privilege set and the sandbox root: no file write, no mounted volumes. `install` fails, and `verify` sees only the sandbox's own files. |
 | Kernel shell, admin | `pkg verify-file PATH SHA256` | Console and file read, trusted root. |
 | Kernel shell, admin | `pkg install SRC SHA256 DEST` | Console, file read and file write, trusted root. |
+| Service manager, at boot | (row `duet-pkg` in `kernel/core/service.cpp`) | The full trusted set and the trusted root; no arguments, so it runs `selftest` only. |
+| Kernel shell, admin | `live-update reload /bin/duet-pkg` | As for every `/bin` program: the full trusted set and the trusted root; no arguments, so `selftest` only. |
 
 The two kernel-shell verbs pass the same gate as `pkg remove` (an admin on the
 calling line and an unlocked session with `kCapPkgInstall`); anyone else gets
 `DENIED` and nothing is started. `kernel/shell/shell_pkg_tool.cpp` runs the copy
 embedded in the kernel image, never a file from a disk, copies its output to the
-console and returns its exit code; Ctrl+C stops it. `SRC` and `DEST` are full
-paths as programs see them (`/disk/0/...`, `/tmp/...`, `/bin/...`). A file
-installed this way is not a package: it does not appear in `pkg list`.
+console and returns its exit code. `SRC` and `DEST` are full paths as programs
+see them (`/disk/0/...`, `/tmp/...`, `/bin/...`); the shell's `/fat/...` alias
+works too. A file installed this way is not a package: it does not appear in
+`pkg list`.
+
+**Stopping it.** The shell polls its interrupt flag every 10 ms while the tool
+runs, also while the tool prints nothing. An interrupt kills the tool, the exit
+code is 130 and `DEST` is untouched, but the temp file stays: progress lines name
+it, `rm` removes it. A Ctrl+C from before the command does not count.
+GAP: Ctrl+C typed at the machine does not stop a command that was typed there.
+`ShellSubmit` runs the command on the task that reads the keyboard, so the key is
+read after the command has ended, and the desktop takes no keys until then. The
+same holds for COM1. A command typed on one of the two can be stopped from the
+other.
+
+**Large files.** The tool has no size limit, the file system has. FAT32
+(`AppendAtLoc`, `kernel/fs/fat32_write.cpp`) refuses to append to a file of more
+than 65536 clusters (256 MiB with 4 KiB clusters, 32 MiB with 512-byte ones):
+`cannot write the temporary file`. Every append also walks the file's cluster
+chain from the start, so a copy gets slower as it grows. Measured in QEMU with 4
+KiB clusters: 60 MiB took about 465 s, the first 39 MiB 260 s, and near 48 MiB
+the rate was about 3 MiB per minute. While it takes long the tool prints a line
+every 5 s: `[duet-pkg] 12 MiB written to /disk/0/big.out.49.part`.
 
 Subcommands today:
 
@@ -246,8 +268,8 @@ Subcommands today:
 |------------|-----------|
 | `selftest` | Runs FIPS 180-4 SHA-256 NIST KATs, streaming-update parity, 64-hex pin verify/tamper rejection, live `/bin/duet-pkg-fixture.toml` verification, and atomic local install to `/tmp/duet-pkg-selftest.toml`. Emits `[duet-pkg-selftest] PASS (sha256 vectors + streaming parity + pin verify + tamper reject + file verify + local install)` on success. Run automatically when spawned with no argv. |
 | `hash <string>` | Prints SHA-256 of an argv string. |
-| `verify <path> <sha256-hex>` | Streams a local file of any size through a 64 KiB buffer and compares its SHA-256 in constant time with an exact 64-hex pin. |
-| `install <src> <sha256-hex> <dest>` | Copies `<src>` to `<dest>.<pid>.part`, hashing the bytes it writes, and renames that over `<dest>` only when the digest matches. On a mismatch or any error the temp is unlinked and `<dest>` is untouched. A killed install leaves its temp behind; it does not block later installs. |
+| `verify <path> <sha256-hex>` | Streams a local file through a 64 KiB buffer and compares its SHA-256 in constant time with an exact 64-hex pin. |
+| `install <src> <sha256-hex> <dest>` | Copies `<src>` to `<dest>.<task id>.part`, hashing the bytes it writes, and renames that over `<dest>` only when the digest matches. On a mismatch or any error the temp is unlinked and `<dest>` is untouched. A killed install leaves its temp behind; it does not block later installs. |
 | `version` / `--version` / `-V` | Prints version + tagline. |
 | `help` / `--help` / `-h` | Lists subcommands. |
 

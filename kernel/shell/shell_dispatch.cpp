@@ -967,7 +967,14 @@ bool DrainPipeToBufferOrConsole(u32 pipe_idx, char* dst_buf, u32 dst_cap, u32* o
             return false;
         }
 
-        const i64 rc = ::duetos::ipc::PipeReadKernel(pipe_idx, chunk, sizeof(chunk));
+        // Never park in the read: a child that prints nothing would then hold
+        // off the interrupt check above until it ends.
+        const i64 rc = ::duetos::ipc::PipeTryReadKernel(pipe_idx, chunk, sizeof(chunk));
+        if (rc == ::duetos::ipc::kPipeErrWouldBlock)
+        {
+            duetos::sched::SchedSleepTicks(1);
+            continue;
+        }
         if (rc == 0)
             return true;
         if (rc < 0)

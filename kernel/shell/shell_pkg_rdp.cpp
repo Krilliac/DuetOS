@@ -4,12 +4,12 @@
 #include "fs/pkg_vfs_store.h"
 #include "net/rdp_proto.h"
 #include "security/session_switch.h"
+#include "shell/shell_internal.h"
 #include "shell/shell_pkg_tool.h"
 
 #if !defined(DUETOS_HOST_TEST)
 #include "drivers/video/console.h"
 #include "security/auth.h"
-#include "shell/shell_internal.h"
 #endif
 
 namespace duetos::core::shell::internal
@@ -334,8 +334,13 @@ void CmdPkgTool(u32 ntok, const char* const* toks)
         SetCmdExit(2);
         return;
     }
-    const char* tool_argv[5] = {"duet-pkg", install ? "install" : "verify", toks[1], toks[2],
-                                install ? toks[3] : nullptr};
+    // The tool opens files as programs do and does not know this shell's /fat
+    // alias. The alias is three characters shorter than what it stands for.
+    char path_buf[kInputMax + 4];
+    char dest_buf[kInputMax + 4];
+    const char* path = DiskAliasPath(toks[1], path_buf, sizeof(path_buf));
+    const char* dest = install ? DiskAliasPath(toks[3], dest_buf, sizeof(dest_buf)) : nullptr;
+    const char* tool_argv[5] = {"duet-pkg", install ? "install" : "verify", path, toks[2], dest};
     SetCmdExit(ShellRunDuetPkg(ntok + 1u, tool_argv, /*writes_files=*/install));
 }
 

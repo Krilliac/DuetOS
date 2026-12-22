@@ -17,9 +17,13 @@ namespace duetos::core::shell::internal
 {
 
 /// Start the tool with `argv` (argv[0] = "duet-pkg"), copy its output to the
-/// console, wait for it (Ctrl+C kills it) and return its exit code; 1 when it
-/// cannot be started, 130 after Ctrl+C. Shell task context, may sleep; hold
+/// console, wait for it and return its exit code; 1 when it cannot be started.
+/// An interrupt raised while it runs (ShellInterrupt) kills it, with 130; one
+/// left from before the call is dropped. Shell task context, may sleep; hold
 /// no lock.
+/// GAP: the desktop's Ctrl+C is not raised while the tool runs - the task that
+/// reads the keyboard is the one waiting here; revisit when ShellSubmit runs
+/// commands on a task of their own.
 i32 ShellRunDuetPkg(u32 argc, const char* const* argv, bool writes_files);
 
 } // namespace duetos::core::shell::internal

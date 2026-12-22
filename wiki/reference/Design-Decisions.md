@@ -19087,9 +19087,9 @@ Rejected:
 - Dropping the signatures whenever the host has no mingw: it describes the host
   running the test, not the kernel under it.
 
-## 2026-12-21 - duet-pkg temp files are named per process (LG-08)
+## 2026-12-21 - duet-pkg temp files are named per task (LG-08)
 
-`duet-pkg install` stages into `<dest>.<pid>.part`, so the leftover of a killed
+`duet-pkg install` stages into `<dest>.<task id>.part` (native `getpid()` returns the task id), so the leftover of a killed
 install cannot make `CREATE_NEW` fail on every retry.
 
 Rejected:
@@ -19227,7 +19227,7 @@ Rejected:
 ### Installing with duet-pkg is a kernel-shell verb; the ring-3 shell stays without file write (2026-12-21, g-pkg)
 
 - `/bin/duet-pkg` can be typed in the ring-3 shell, where it runs with that shell's least-privilege set. `pkg install SRC SHA256 DEST` in the kernel shell passes the gate of the other package changes (admin line and `kCapPkgInstall`) and starts the embedded tool with console, file read and file write as both live set and ceiling. `pkg verify-file` takes the same gate, because it reads any file by path, and gets no write.
-- The tool hashes the bytes while it writes the temp file and renames it only on a match, so there is no size limit and a source that changes during the copy cannot get unchecked bytes installed.
+- The tool hashes the bytes while it writes the temp file and renames it only on a match, so the tool has no size limit of its own and a source that changes during the copy cannot get unchecked bytes installed.
 
 Rejected:
 - Letting the ring-3 shell pass file write to this one program: it would have to recognise the program by a path or a name that the user controls.

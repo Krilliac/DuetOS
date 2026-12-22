@@ -6,6 +6,7 @@
 #include "mm/address_space.h"
 #include "proc/process.h"
 #include "proc/spawn.h"
+#include "shell/shell.h"
 #include "shell/shell_internal.h"
 
 namespace duetos::core::shell::internal
@@ -48,6 +49,11 @@ i32 ShellRunDuetPkg(u32 argc, const char* const* argv, bool writes_files)
         duetos::core::CapSetAdd(caps, duetos::core::kCapFsWrite);
     }
 
+    // A Ctrl+C nobody has taken yet is older than this command (typed at an
+    // idle prompt, or while the last command was ending): drop it, or the
+    // drain below takes it for its own and kills the tool at once.
+    (void)duetos::core::ShellInterruptRequested();
+
     const i32 pipe = duetos::ipc::PipeAlloc();
     if (pipe < 0)
     {
@@ -60,9 +66,10 @@ i32 ShellRunDuetPkg(u32 argc, const char* const* argv, bool writes_files)
     PkgToolPrepareContext ctx;
     ctx.stdio = &stdio;
 
-    // Trusted root: the paths the admin typed name the same files here as in
-    // the kernel shell. Trusted tick budget: the sandbox one kills a program
-    // after 10 s of CPU time, which would cut off a large package half way.
+    // Trusted root: an absolute path names the same file here as in the kernel
+    // shell (the caller has resolved that shell's /fat alias). Trusted tick
+    // budget: the sandbox one kills a program after 10 s of CPU time, which
+    // would cut off a large package half way.
     const u64 pid = duetos::core::SpawnElfFile(kToolPath, duetos::fs::RamfsDuetPkgBytes(),
                                                duetos::fs::RamfsDuetPkgSize(), caps, duetos::fs::RamfsTrustedRoot(),
                                                duetos::mm::kFrameBudgetTrusted, duetos::core::kTickBudgetTrusted, caps,

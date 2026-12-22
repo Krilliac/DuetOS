@@ -1372,6 +1372,18 @@ profiler have landed — see [Live Updates](../tooling/Live-Updates.md) and
   trailing `Fat32EntryAtSlot` for the caller's entry. One resolved
   `RecordLoc` passed down the nested calls would remove the repeats.
 
+### FAT32 - an append costs more the longer the file is (open)
+
+- `AppendAtLoc` (`fat32_write.cpp`) finds the tail by walking the chain from the
+  first cluster on every call, one FAT sector read per 128 links, and a native
+  `SYS_FILE_WRITE` appends 4 KiB at a time. With 4 KiB clusters each append to a
+  48 MiB file reads 96 FAT sectors first; `pkg install` of 60 MiB took about
+  465 s in QEMU (first 39 MiB: 260 s; near 48 MiB: 1.6 MiB in 30 s). Remember
+  the tail (cluster number and index) with the open file or the slot identity,
+  dropped by truncate, delete, rename and remount.
+- The same walk gives up after 65536 clusters, so a file with 512-byte clusters
+  cannot grow past 32 MiB.
+
 ### FAT32 - leaked-cluster reclamation and Linux write(2) extend (open)
 
 - `Fat32LeakUnpublished` (`fat32_write.cpp`): clusters leaked after an
