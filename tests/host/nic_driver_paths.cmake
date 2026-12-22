@@ -73,7 +73,7 @@ if(NOT MSVC)
     )
     target_include_directories(test_dhcp_client BEFORE PRIVATE "${CMAKE_SOURCE_DIR}/../fuzz/host_shim")
     target_include_directories(test_dhcp_client PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/net/parsers_rust/include")
-    foreach(source stack firewall socket tcp tcp_segment tcp_timer tcp_cubic tcp_bbr tcp_sack ipv6)
+    foreach(source stack dns_cache firewall socket tcp tcp_segment tcp_timer tcp_cubic tcp_bbr tcp_sack ipv6)
         target_sources(test_dhcp_client PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/net/${source}.cpp")
     endforeach()
     target_sources(
