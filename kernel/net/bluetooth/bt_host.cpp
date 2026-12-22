@@ -80,6 +80,7 @@ constinit SmpBondStore g_smp_store{};
 constinit SspManager g_ssp{};
 constinit ScoManager g_sco{};
 constinit BtReconnectBackoff g_backoff{};
+constinit GattServerTable g_gatt_server{}; // what peers may read about us; same for every link
 constinit HostLink g_links[kLeMaxConnections] = {};
 constinit SmpHost g_smp_host{};
 
@@ -360,11 +361,71 @@ void SmpComplete(void*, u16 handle, u8 status, const SmpBond* bond)
 
 // ---- L2CAP fixed channels (run under g_mu) ----------------------------------
 
+// GAP (name, appearance) and GATT services. Public, read-only, no CCCD: a
+// request can neither change anything nor learn more than our adverts would say.
+void BuildGattServer()
+{
+    static constexpr u8 kName[] = {'D', 'u', 'e', 't', 'O', 'S'};
+    static constexpr u8 kAppearanceComputer[] = {0x80u, 0x00u};
+    u16 decl = 0u;
+    u16 value = 0u;
+    g_gatt_server.Clear();
+    // ATT_MTU is per bearer and our client side uses 23 on it.
+    g_gatt_server.SetMtu(kAttDefaultMtu);
+    const bool ok =
+        g_gatt_server.AddPrimaryService16(kGattUuidGenericAccess, &decl) &&
+        g_gatt_server.AddCharacteristic16(kGattPropRead, kGattUuidDeviceName, kGattPermRead, kName, sizeof(kName),
+                                          &decl, &value) &&
+        g_gatt_server.AddCharacteristic16(kGattPropRead, kGattUuidAppearance, kGattPermRead, kAppearanceComputer,
+                                          sizeof(kAppearanceComputer), &decl, &value) &&
+        g_gatt_server.AddPrimaryService16(kGattUuidGenericAttribute, &decl);
+    if (!ok)
+        KLOG_WARN(kSubsys, "GATT server table incomplete");
+}
+
+// Every ATT request opcode (Vol 3 Part F 3.4.8), also those the server table
+// only answers with Request Not Supported. Commands, responses, notifications
+// and confirmations are not requests and get no reply.
+bool IsAttRequest(u8 opcode)
+{
+    switch (opcode)
+    {
+    case kAttOpExchangeMtuReq:
+    case kAttOpFindInfoReq:
+    case 0x06u: // Find By Type Value
+    case kAttOpReadByTypeReq:
+    case kAttOpReadReq:
+    case kAttOpReadBlobReq:
+    case 0x0Eu: // Read Multiple
+    case kAttOpReadByGroupTypeReq:
+    case kAttOpWriteReq:
+    case 0x16u: // Prepare Write
+    case 0x18u: // Execute Write
+    case 0x20u: // Read Multiple Variable Length
+        return true;
+    default:
+        return false;
+    }
+}
+
 void AttRx(void*, u16 acl, u16, u16, const u8* sdu, u32 len)
 {
     HostLink* l = LinkFor(acl);
-    // ATT is only served once the link is encrypted (GATT started then).
-    if (l != nullptr && l->gatt_started)
+    if (l == nullptr || sdu == nullptr || len == 0u)
+        return;
+    if (IsAttRequest(sdu[0]))
+    {
+        // Answer at any time, also before encryption: a peer whose request
+        // stays open for 30 s sends nothing more, key reports included
+        // (Vol 3 Part F 3.3.3).
+        u8 rsp[kAttDefaultMtu];
+        u32 rsp_len = 0u;
+        if (g_gatt_server.HandleAttRequest(sdu, len, rsp, sizeof(rsp), &rsp_len) && rsp_len > 0u)
+            (void)GattTx(nullptr, acl, rsp, rsp_len);
+        return;
+    }
+    // Our own client only runs once the link is encrypted (GATT started then).
+    if (l->gatt_started)
         (void)l->gatt.HandleAttPdu(sdu, len);
 }
 
@@ -753,6 +814,7 @@ bool BtHostAttach(const BtHciTransport& transport)
     g_smp_host.approve_just_works = SmpApproveJustWorks;
     g_smp_host.complete = SmpComplete;
 
+    BuildGattServer();
     g_mux.Reset();
     g_mux.SetTxCallback(MuxTx, nullptr);
     (void)g_mux.RegisterFixedHandler(kL2capCidAtt, AttRx, nullptr);

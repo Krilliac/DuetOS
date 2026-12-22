@@ -13,7 +13,8 @@
  *   HCI events  -> LeConnManager (scan, connect, encryption), SspManager
  *                  (classic pairing answers), ScoManager (sync links)
  *   ACL (LE)    -> L2capMux -> CID 0x0006 SmpSession (pairing / bonding)
- *                           -> CID 0x0004 GattClientSession (HOGP)
+ *                           -> CID 0x0004 GattClientSession (HOGP), and a
+ *                              read-only GattServerTable for the peer's requests
  *   HID reports -> keyboard: HID layer boot diff path; mouse:
  *                  drivers::input::MouseInjectPacket; gamepad:
  *                  drivers::input::GamepadConnect / GamepadInjectReport
