@@ -358,10 +358,10 @@ void TestNumberParsingIsChargedByLength()
                 ErrorCode::Timeout);
     // One call that parses many long strings ends when the steps do: it does
     // not get as far as the argument that is no code point.
-    EXPECT_TRUE(Run("var s='0'.repeat(30000),a=[]; for(var i=0;i<200;i++) a.push(s); a.push(-1); "
-                    "String.fromCodePoint(...a);",
-                    50'000)
-                    .err == ErrorCode::Timeout);
+    const std::string many = "var s='0'.repeat(30000),a=[]; for(var i=0;i<50;i++) a.push(s); a.push(-1); "
+                             "String.fromCodePoint(...a);";
+    EXPECT_TRUE(Run(many, 15'000).err == ErrorCode::Timeout);
+    EXPECT_TRUE(Run(many, 50'000).err == ErrorCode::InvalidArgument);
 }
 
 void TestNumbersFromLongText()

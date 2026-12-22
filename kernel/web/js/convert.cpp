@@ -559,7 +559,7 @@ int CompareStringsCharged(Interp& I, const JsString* a, const JsString* b)
     return order;
 }
 
-static JsValue StringToNumberValue(const char* s, u32 len);
+static JsValue StringToNumberValue(Interp& I, const JsString* str);
 
 // Loose == with full ToPrimitive / StringToNumber / Symbol semantics and
 // exception propagation.
@@ -580,7 +580,7 @@ Result<bool> LooseEqualsResult(Interp& I, const JsValue& a, const JsValue& b)
     // number vs string
     if (a.type == JsType::Number && b.type == JsType::String)
     {
-        const JsValue bn = StringToNumberValue(b.as.str ? b.as.str->data : "", b.as.str ? b.as.str->len : 0);
+        const JsValue bn = StringToNumberValue(I, b.as.str);
         return NumCompare(a, bn) == 0;
     }
     if (a.type == JsType::String && b.type == JsType::Number)
@@ -716,7 +716,7 @@ static bool ParseRadixInt(const char* s, u32 start, u32 end, u32 radix, bool& is
                 v = v * radix + d;
             }
         }
-        else
+        else if (!Sf32IsInf(sf)) // stays infinite: no soft-float work for the rest of a long text
         {
             sf = Sf32Add(Sf32Mul(sf, radF), Sf32FromU32(d));
         }
@@ -806,6 +806,8 @@ bool ParseNumberText(const char* s, u32 len, bool& isInt, i64& iv, Sf32& fv)
             else if (sawDot)
             {
                 sawMantissaDigit = true;
+                if (Sf32IsZero(fracScale)) // too far behind the point to count
+                    continue;
                 fracScale = Sf32Div(fracScale, ten);
                 if (d != 0)
                 {
@@ -829,7 +831,7 @@ bool ParseNumberText(const char* s, u32 len, bool& isInt, i64& iv, Sf32& fv)
                         intPart = intPart * 10u + d;
                     }
                 }
-                else
+                else if (!Sf32IsInf(intFloat))
                 {
                     intFloat = Sf32Add(Sf32Mul(intFloat, ten), Sf32FromU32(d));
                 }
@@ -886,10 +888,13 @@ bool ParseNumberText(const char* s, u32 len, bool& isInt, i64& iv, Sf32& fv)
     return true;
 }
 
-static JsValue StringToNumberValue(const char* s, u32 len)
+static JsValue StringToNumberValue(Interp& I, const JsString* str)
 {
-    if (!s)
+    if (!str || !str->data)
         return JsValue::Int(0);
+    const char* s = str->data;
+    const u32 len = str->len;
+    I.Charge(len);
     u32 i = 0;
     u32 e = len;
     TrimJsSpace(s, len, i, e);
@@ -918,7 +923,7 @@ Result<JsValue> ToNumber(Interp& I, const JsValue& v)
     case JsType::Boolean:
         return JsValue::Int(v.as.boolean ? 1 : 0);
     case JsType::String:
-        return StringToNumberValue(v.as.str ? v.as.str->data : "", v.as.str ? v.as.str->len : 0);
+        return StringToNumberValue(I, v.as.str);
     case JsType::Symbol:
         return ThrowTypeError(I, "Cannot convert a Symbol value to a number");
     case JsType::Object:

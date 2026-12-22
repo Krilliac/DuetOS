@@ -147,6 +147,7 @@ static u32 ReAdvanceIndex(const char* data, u32 len, u32 index, bool unicode)
 
 static i64 ToInt(const JsValue& v);
 static bool NameEq(const char* a, u32 an, const char* lit);
+static bool TickArraySearch(Interp& I, u32 i);
 
 static u32 CoerceLastIndex(const JsValue& v)
 {
@@ -210,6 +211,7 @@ static void RegExpSetLastIndex(Interp& I, JsObject* o, u32 li)
 // via JsObject::regexp; test/exec/match/etc. dispatch on that tag.
 Result<JsValue> MakeRegExp(Interp& I, const char* src, u32 srcLen, const char* flags, u32 flagsLen)
 {
+    I.Charge(srcLen);
     Result<ReProgram*> pr = ReCompile(I.arena, src, srcLen, flags, flagsLen);
     if (!pr)
         return Err{pr.error()};
@@ -1007,9 +1009,10 @@ static int DigitVal(char c)
 // 16 when the text begins with a 0x/0X prefix, else 10. A radix of 16
 // also tolerates (and skips) a leading 0x/0X. Returns false (NaN) only
 // when no valid leading digit is present or the radix is out of range.
-static bool ParseIntPrefix(const char* s, u32 len, int radix, i64& out)
+// `i` receives how much of the text was read.
+static bool ParseIntPrefix(const char* s, u32 len, int radix, i64& out, u32& i)
 {
-    u32 i = 0;
+    i = 0;
     while (i < len && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n'))
         ++i;
     bool neg = false;
@@ -1056,8 +1059,8 @@ static bool ParseIntPrefix(const char* s, u32 len, int radix, i64& out)
 // Lenient leading-number prefix parse for parseFloat: consume the
 // longest leading numeric run (digits, one dot, optional exponent),
 // ignore trailing garbage. Delegates the numeric conversion to
-// ParseNumberText on the trimmed prefix.
-static bool ParseFloatPrefix(const char* s, u32 len, bool& isInt, i64& iv, Sf32& fv)
+// ParseNumberText on the trimmed prefix, after charging for it.
+static bool ParseFloatPrefix(Interp& I, const char* s, u32 len, bool& isInt, i64& iv, Sf32& fv)
 {
     u32 i = 0;
     while (i < len && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n'))
@@ -1091,6 +1094,7 @@ static bool ParseFloatPrefix(const char* s, u32 len, bool& isInt, i64& iv, Sf32&
             break;
         }
     }
+    I.Charge(i);
     if (!sawDigit)
         return false;
     return ParseNumberText(s + start, i - start, isInt, iv, fv);
@@ -1796,6 +1800,8 @@ static Result<JsValue> StrFromCodePoint(Interp& I, const JsValue* args, u32 argc
     u32 prevHigh = 0;
     for (u32 i = 0; i < argc; ++i)
     {
+        if (!TickArraySearch(I, i)) // each argument can be a long text
+            return Err{ErrorCode::Timeout};
         JS_TRY_ASSIGN(JsValue nv, ToNumber(I, args[i]));
         if (!nv.as.num.isInt || nv.as.num.ival < 0 || nv.as.num.ival > 0x10FFFF)
             return ThrowRangeError(I, "Invalid code point", ErrorCode::InvalidArgument);
@@ -2554,8 +2560,8 @@ static Result<JsValue> ArrJoin(Interp& I, const JsValue& recv, const JsValue* ar
     return JsValue::Str(joined);
 }
 
-// One step of a search through an array, before element `i`: false when the
-// budget is gone, also when a comparison before this one used it up.
+// One step of a search through an array (or an argument list), before element
+// `i`: false when the budget is gone, also when the element before used it up.
 static bool TickArraySearch(Interp& I, u32 i)
 {
     if (I.stepBudget != 0 && ((i & 63u) != 0u || I.Tick()))
@@ -4265,6 +4271,7 @@ static Result<JsValue> JsonInternalize(Interp& I, JsFunction* reviver, const JsV
 static Result<JsValue> JsonParse(Interp& I, const JsValue* args, u32 argc)
 {
     JS_TRY_ASSIGN(JsString * text, ToJsStringResult(I, ArgOr(args, argc, 0)));
+    I.Charge(text->len);
     JsonReader r{I, text->data, text->len, 0, 0, true, false, false, false};
     JsValue result = JsonReadValue(r);
     if (r.ok)
@@ -5015,6 +5022,7 @@ static Result<JsValue> DateConstruct(Interp& I, const JsValue* args, u32 argc)
         else if (a0.type == JsType::String && a0.as.str)
         {
             i64 parsed = 0;
+            I.Charge(a0.as.str->len);
             o->dateMs = ParseDateString(a0.as.str->data, a0.as.str->len, parsed) ? parsed : 0;
         }
         else
@@ -6592,14 +6600,18 @@ Result<JsValue> CallNative(Interp& I, u16 id, const JsValue& recv, const JsValue
             char buf[32];
             u32 n = ValueToChars(v, buf, static_cast<u32>(sizeof(buf)));
             i64 iv = 0;
-            if (ParseIntPrefix(buf, n, radix, iv))
+            u32 looked = 0;
+            if (ParseIntPrefix(buf, n, radix, iv, looked))
                 return JsValue::Int(iv);
             return JsValue::Float(Sf32QNaN());
         }
         if (v.type == JsType::String)
         {
             i64 iv = 0;
-            if (ParseIntPrefix(v.as.str->data, v.as.str->len, radix, iv))
+            u32 looked = 0;
+            const bool parsed = ParseIntPrefix(v.as.str->data, v.as.str->len, radix, iv, looked);
+            I.Charge(looked);
+            if (parsed)
                 return JsValue::Int(iv);
         }
         return JsValue::Float(Sf32QNaN());
@@ -6614,7 +6626,7 @@ Result<JsValue> CallNative(Interp& I, u16 id, const JsValue& recv, const JsValue
             bool isInt = false;
             i64 iv = 0;
             Sf32 fv = Sf32Zero();
-            if (ParseFloatPrefix(v.as.str->data, v.as.str->len, isInt, iv, fv))
+            if (ParseFloatPrefix(I, v.as.str->data, v.as.str->len, isInt, iv, fv))
                 return isInt ? JsValue::Int(iv) : JsValue::Float(fv);
         }
         return JsValue::Float(Sf32QNaN());
@@ -6756,6 +6768,7 @@ Result<JsValue> CallNative(Interp& I, u16 id, const JsValue& recv, const JsValue
         if (a0.type == JsType::String && a0.as.str)
         {
             i64 ms = 0;
+            I.Charge(a0.as.str->len);
             if (ParseDateString(a0.as.str->data, a0.as.str->len, ms))
                 return JsValue::Int(ms);
         }

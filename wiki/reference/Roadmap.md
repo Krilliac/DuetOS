@@ -1471,5 +1471,7 @@ profiler have landed — see [Live Updates](../tooling/Live-Updates.md) and
 
 ### Web scripts: steps for copies and property lookups (s-js-depth)
 
-- **Natives that copy text or arrays** (`slice`, `trim`, `repeat`, case mapping, `join`, `concat`, string `+`, `JSON.stringify`, `Object.keys` in `kernel/web/js/`) cost a fixed number of steps whatever the size. Charge the arena bytes a call allocates, with `Interp::Charge`.
+- **Natives that copy text or arrays** (`slice` and its relatives, `repeat`, `padStart`/`padEnd`, case mapping, `join`, `concat`, string `+`, `String.raw`, `Error(text)`, `JSON.stringify`, `Object.keys`/`values`/`entries`/`fromEntries`, spread in `kernel/web/js/`) cost a fixed number of steps whatever the size. Charge the arena bytes a call allocates, with `Interp::Charge`.
+- **Natives that read text without keeping it**: `trim` (long white space) and `console.log` (goes through the whole text even when the console buffer is full). Charge the characters read.
+- **DOM calls that take or return text** (`setAttribute`, `textContent`, `innerHTML`, `createTextNode` and others in `kernel/web/js_dom.cpp`, `js_dom_cssom.cpp`) count selector matching only, not the text they copy or parse.
 - **Property lookup** (`FindSlot` in `kernel/web/js/object.cpp`) scans every slot and compares whole keys uncounted, so filling one object with many properties takes quadratic time. Give large objects a hash index, or count the slots looked at.
