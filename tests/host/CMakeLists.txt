@@ -11847,3 +11847,21 @@ if(NOT MSVC)
     target_compile_options(test_quick_launcher_ink PRIVATE
         -Wno-conversion -Wno-sign-conversion -Wno-shadow -Wno-unused-function)
 endif()
+
+# fx-toolbar-launcher: desktop icon names stand on the wallpaper, not in bars.
+# DesktopIconsPaint with its icon table and grid lifted out of
+# desktop_icons.cpp, run against a recorder over theme.cpp's own palettes.
+add_host_test(desktop_icon_labels)
+fuvm_extract_span(desktop_icon_labels drivers/video/theme.cpp
+    "constexpr Theme kClassic = {" "constinit ThemeId g_current = ThemeId::Duet;" dil_theme_tables)
+fuvm_extract_span(desktop_icon_labels drivers/video/desktop_icons.cpp
+    "struct Icon\n{" "int g_hover = -1;" dil_icon_table)
+fuvm_extract_span(desktop_icon_labels drivers/video/desktop_icons.cpp
+    "constexpr u32 kTopY = 24;" "constexpr u32 kAuroraRadius = 10;" dil_grid)
+host_kernel_function(desktop_icon_labels drivers/video/desktop_icons.cpp "u32 Rec601Luma" dil_luma)
+host_kernel_function(desktop_icon_labels drivers/video/desktop_icons.cpp "void IconCell" dil_icon_cell)
+host_kernel_function(desktop_icon_labels drivers/video/desktop_icons.cpp "void DesktopIconsPaint" dil_paint)
+if(NOT MSVC)
+    target_compile_options(test_desktop_icon_labels PRIVATE
+        -Wno-conversion -Wno-sign-conversion -Wno-shadow -Wno-unused-function -Wno-unused-const-variable)
+endif()
