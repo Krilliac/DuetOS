@@ -676,8 +676,9 @@ enum class Fat32SlotWriteMode : u8
 /// snapshot and the write can never turn into -1 (Fat32WriteInPlace on a
 /// stale snapshot refuses a write past the live size). Returns the bytes
 /// written (a short count only for InPlaceClip or a partial append), -1 when
-/// the incarnation is gone, is a directory, the mode refuses the offset, or
-/// on I/O error. `*out_size_before` (optional) receives the live size seen
+/// the incarnation is gone, is a directory, the mode refuses the offset, the
+/// volume is full, or on I/O error; a failed write past the end takes its
+/// zero-extension back, so the size is as before. `*out_size_before` (optional) receives the live size seen
 /// under the lock before any extension; `*out_after` (optional) the live
 /// entry after the write.
 i64 Fat32WriteAtSlot(const Volume* v, u64 slot_pos, u64 slot_gen, u64 offset, const void* buf, u64 len,

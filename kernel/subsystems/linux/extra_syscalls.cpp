@@ -2135,7 +2135,8 @@ i64 DoCopyFileRange(u64 fd_in, u64 user_off_in, u64 fd_out, u64 user_off_out, u6
                     break;
                 }
                 // The tail goes first, so a copy past the end starts with a
-                // gap that the next chunks fill.
+                // gap that the next chunks fill. When that chunk fails the
+                // driver takes the gap back: there is no growth to charge.
                 const i64 wr = write_chunk(chunk_dst, want, fs::fat32::Fat32SlotWriteMode::ExtendWithHole);
                 if (wr < 0 || static_cast<u64>(wr) < want)
                 {

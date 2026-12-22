@@ -2051,7 +2051,11 @@ i64 TruncateAtLoc(const Volume* v, const RecordLoc& loc, u64 new_size)
             const u64 chunk = (remain < sizeof(kZeros)) ? remain : sizeof(kZeros);
             const i64 a = AppendAtLoc(v, loc, kZeros, chunk);
             if (a != static_cast<i64>(chunk))
+            {
+                // Out of space part way: a grow that fails changes nothing.
+                (void)TruncateAtLoc(v, loc, old_size);
                 return -1;
+            }
             remain -= chunk;
         }
         return static_cast<i64>(new_size);
@@ -2748,7 +2752,13 @@ i64 Fat32WriteAtSlot(const Volume* v, u64 slot_pos, u64 slot_gen, u64 offset, co
     {
         const i64 a = Fat32AppendAtSlot(v, slot_pos, slot_gen, static_cast<const u8*>(buf) + done, len - done);
         if (a < 0 && done == 0)
+        {
+            // The gap fitted and the data did not. -1 means nothing changed,
+            // so the caller has no longer file to account for.
+            if (size != live.size_bytes)
+                (void)Fat32TruncateAtSlot(v, slot_pos, slot_gen, live.size_bytes);
             return -1;
+        }
         if (a > 0)
             done += static_cast<u64>(a);
     }
