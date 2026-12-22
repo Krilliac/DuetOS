@@ -215,9 +215,10 @@ With policy `Strict` and translation active there are three domain kinds:
 3. **Legacy identity (DID 2): transition only.** The old 512 GiB identity
    tree. It is granted only when a driver asks for it with
    `IommuRequestLegacyIdentity`; today only xHCI does. The boot scan grants
-   nothing (`[iommu] legacy-identity devices=0`). GPU drivers and virtio-gpu
-   do not ask, so under the default strict policy they stay in the unity-only
-   domain. A request is checked against the driver-tag / ID allow-list
+   nothing (`[iommu] legacy-identity devices=0`). virtio-gpu and the
+   Intel/AMD/NVIDIA GPU, Wi-Fi and USB4 drivers neither attach nor ask, so
+   under the default strict policy they stay in the unity-only domain and their
+   DMA is blocked. A request is checked against the driver-tag / ID allow-list
    (`IommuLegacyIdentityDriverAllowed`; GAP in `iommu.h`: keyed on the IDs the
    device itself reports), then prints an `[iommu] legacy-identity bdf=..`
    WARN line and an updated `devices=<n>` summary (`iommu-smoke.sh` strict
@@ -263,8 +264,8 @@ Passthrough and Off are unchanged; with no IOMMU or translation inactive every
 - **Converted network drivers.** e1000 / e1000e, `intel_wired` (I219 / igb /
   igc), `rtl8125`, `pcnet` and virtio-net attach at bind, allocate their rings
   and packet buffers in their own domain, refuse the bind on a failed attach,
-  and detach only after every buffer is freed. Wi-Fi (02/80) has no DMA
-  identity yet. Details: [Networking Drivers](Networking-Drivers.md).
+  and detach only after every buffer is freed. The Wi-Fi drivers (02/80)
+  neither attach nor request legacy identity. Details: [Networking Drivers](Networking-Drivers.md).
 - **Domain ids.** Round robin below the CAP.ND limit (VT-d) / 16-bit space
   (AMD), 64 isolated domains per vendor, and an id whose destroy flush failed
   is quarantined (never reused).
@@ -557,26 +558,26 @@ resolved over the device table by `pci::PciDmaAlias`).
   that continues non-strict.
 - **VT-d keeps Compatibility Format Interrupts allowed** (GCMD.CFI) until
   MSI / MSI-X are routed through the IRT (`PciMsixRouteSimple` does not call
-  `IommuAllocIntrRemapEntry` yet). "Interrupt remapping live" therefore covers
-  IOAPIC pins only: a device can still inject an arbitrary interrupt with a
+  `IommuAllocIntrRemapEntry` yet). Interrupt remapping is off on a default
+  boot; with `iommu=intremap` it covers IOAPIC pins only: a device can still inject an arbitrary interrupt with a
   compatibility-format MSI write.
 - **One legacy-identity user remains**: xHCI, which opts in via
-  `IommuRequestLegacyIdentity`. GPU drivers and virtio-gpu have no DMA
-  identity beyond the unity-only domain, and Wi-Fi drivers have none yet
-  (they bind nothing today); see DP-20 in the deep-pass ledger.
+  `IommuRequestLegacyIdentity`. GPU drivers, virtio-gpu, Wi-Fi drivers (they
+  bind nothing today) and USB4 do not, and have no DMA identity beyond the
+  unity-only domain; see DP-20 in the deep-pass ledger.
 - **No bare-metal validation** of either vendor's enable path.
 
 ## Wave 24 Per-Device DMA Isolation Domains & Interrupt Remapping (`intremap`)
 
 - **Unified per-device isolation domains (`iommu.{h,cpp}`, `vtd_paging.{h,cpp}`, `amdvi.{h,cpp}`):** Adds `IommuCreateDeviceDomain`, `IommuMapDeviceRange`, `IommuUnmapDeviceRange`, `IommuDestroyDeviceDomain`, and `IommuGetDeviceDomainInfo` enforcing `IommuPolicyMode::{Strict,Passthrough,Off}`, pinning critical unity/RMRR/IVMD regions before context/DTE switch, refusing unity-region unmaps/overwrites (`PermissionDenied`), and flushing context/DTE + domain IOTLB before freeing page-table frames.
-- **VT-d & AMD-Vi `intremap` managers (`vtd.{h,cpp}`, `amdvi.{h,cpp}`, `iommu.{h,cpp}`):** Adds `VtdIntrRemapTable`, remappable MSI/IOAPIC/QI-IEC encoders, `AmdViIntrRemapTable` (4B legacy & 16B GA/x2APIC), DTE IR field codecs, `INVALIDATE_INTERRUPT_TABLE` command encoding, and read-only `IommuProbeIntrRemap()` boot summary (`test_iommu_intremap_domains_wave24`). Live activation is off unless `iommu=intremap` is on the command line; it is implemented, not validated on bare metal.
+- **VT-d & AMD-Vi `intremap` managers (`vtd.{h,cpp}`, `amdvi.{h,cpp}`, `iommu.{h,cpp}`):** Adds `VtdIntrRemapTable`, remappable MSI/IOAPIC/QI-IEC encoders, `AmdViIntrRemapTable` (4B legacy & 16B GA/x2APIC), DTE IR field codecs, `INVALIDATE_INTERRUPT_TABLE` command encoding, and read-only `IommuProbeIntrRemap()` boot summary (`test_iommu_intremap_domains_wave24`). Live `IRTA`/`GCMD.IRE` activation runs only with `iommu=intremap` on the command line; default-on and physical AMD-Vi/VT-d silicon validation remain `[HW-GATED]`.
 
 ## Troubleshooting
 
 | Symptom | Likely cause / fix |
 |---------|--------------------|
 | `[dmar] present=0` / `[ivrs] present=0` under QEMU | No IOMMU emulated. Launch with `-device intel-iommu` (Intel) to exercise the VT-d path. |
-| Device DMA breaks after enabling `DUETOS_IOMMU_ENABLE` | Under strict, its driver attached no domain and requested no legacy identity, so it reaches only firmware regions (look for its `[iommu] domain` line). Otherwise an RMRR/IVMD region the firmware requires wasn't mapped; check the `[vtd]`/`[dmar]` boot lines for the RMRR list. |
+| Device DMA breaks after enabling `DUETOS_IOMMU_ENABLE` | Under strict, its driver attached no domain and requested no legacy identity, so it reaches only firmware regions (look for its `[iommu] domain` line). Otherwise an RMRR/IVMD region the firmware requires wasn't mapped; check the `[vtd]`/`[dmar]` boot lines for the RMRR list. `iommu=off` confirms the IOMMU is the cause. |
 | Boot panics in `boot/iommu` with "DMAR/IVRS table was rejected" | `DUETOS_IOMMU_REQUIRE` is set and firmware handed over a malformed or truncated DMAR/IVRS; the `[dmar] present=no (parse rejected the table)` line precedes it. Fix the firmware table (BIOS update) or boot a non-REQUIRE kernel. |
 | Boot panics in `boot/iommu` | `DUETOS_IOMMU_REQUIRE` is set but `IommuEnableAtBoot` failed — read the preceding `[iommu]`/`[vtd]` lines for the failing step (map failed, `RTPS`/`TES` timeout, paging not built). |
 | `VtdProgramAndEnable` returns `Timeout` | `GSTS.RTPS` or `GSTS.TES` didn't flip within the hardware bound — usually a wrong RTADDR or a register window mapped at the wrong offset. |

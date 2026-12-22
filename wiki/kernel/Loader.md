@@ -364,7 +364,8 @@ on both paths.
   low-canonical top (`0x7FFFF000`) rather than in a per-process stack
   arena; stacks do not grow.
 - **Static TLS** works for the EXE, spawn-time DLLs and runtime-loaded
-  64-bit DLLs, including callbacks. Runtime-loaded DLLs in a PE32
+  64-bit DLLs, including attach callbacks; some detach callbacks never run
+  (see [PE Loader](../subsystems/PE-Loader.md)). Runtime-loaded DLLs in a PE32
   process get no static TLS slot.
 - **No relocation streaming.** Whole-image relocation runs in one pass
   before the image is handed back. Lazy relocation is not planned.

@@ -234,7 +234,8 @@ entries legitimately call one another, e.g.
 each into a `*Locked` worker). Slab is SMP-safe through its per-cache
 lock. Slab caches have per-CPU magazines. The per-CPU frame pool exists
 but still runs under `g_frame_lock`, so it does not reduce lock
-contention yet.
+contention yet. Still open too: buddy coalescing in the frame allocator, and
+per-CPU scaling for `KMalloc` above 512 B (still `g_kheap_lock`).
 
 ### Allocator family — context contract
 

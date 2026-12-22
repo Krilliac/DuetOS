@@ -17552,7 +17552,7 @@ Rejected:
 - A new `x86_64-debug-published` preset: `tools/test/test-ci-preset-coverage-contract.py` requires every preset cache flag to be compiled by a `build.yml` job, so it would cost another CI build for a flag that changes one constexpr bool.
 - Making `ON` imply Debug in CMake (`FATAL_ERROR` otherwise): the gate keeps `kIsDebugBuild`, so `-DDUETOS_BOOT_RUNNERS=ON` on a Release build is inert rather than an error.
 
-Fixed: `build.yml` `publish-rolling` publishes `latest-debug` from the `build-debug-publish` job (`x86_64-debug` with `-DDUETOS_BOOT_RUNNERS=OFF`), not the CI `build-debug` artifact that `tool-smokes` (`linux-dyn-smoke.sh`) needs with the runners on; one extra debug build per push to `main`.
+Fixed: `build.yml` `publish-rolling` publishes `latest-debug` from the `build-debug-publish` job (`x86_64-debug` with `-DDUETOS_BOOT_RUNNERS=OFF`), not the CI `build-debug` artifact that `tool-smokes` (`linux-dyn-smoke.sh`) needs with the runners on; one extra debug build per push to `main`. `tools/test/check-pe-compat-disk-row.sh` pins both: the publish job's configure line carries the flag, and `publish-rolling` takes its debug image from that job's artifact.
 
 ## 2026-12-19 - L21b: trap-loop detector counts only nested descents per CPU; software breakpoints are single-CPU only; PMU samples are attributed in the NMI (claude/fl-l21b-diag-debug)
 
@@ -18851,7 +18851,7 @@ Rejected:
 
 ### Keeping `displayd`, `execd`, and `serviced` DORMANT while documenting real missing kernel surfaces (2026-12-21, L24-userland-native)
 
-Although `SYS_SERVICE_ENDPOINT_OP` (243) is now wired in the kernel and native libc, `displayd`, `execd`, and `serviced` remain explicitly DORMANT (`duet_service_mark_dormant(DUET_SERVICE_READINESS_REASON_DORMANT_INGRESS_UNAVAILABLE)` + `ParkWithoutEndpoint()`), preserving DP-23's contract (`test-service-dormant-readiness-contract.py` and `test-displayd-engine-contract.py`). Their stale `STUB` comments and stderr diagnostics are updated from claiming `ServiceEndpoint` does not exist to naming the concrete missing kernel surfaces: revocable `DisplayMaster` lease + surface/input KObjects (`displayd`), sealed `SourceImage`/`LoadPlan` KObject kinds in `duet_kobject_type` (`execd`, where `execd_protocol.h` forbids inlining 18 KiB `LoadPlan` payloads in 4 KiB frames), and authenticated `LifecycleBroker` snapshot/event ingress (`serviced`).
+Although `SYS_SERVICE_ENDPOINT_OP` (227) is now wired in the kernel and native libc, `displayd`, `execd`, and `serviced` remain explicitly DORMANT (`duet_service_mark_dormant(DUET_SERVICE_READINESS_REASON_DORMANT_INGRESS_UNAVAILABLE)` + `ParkWithoutEndpoint()`), preserving DP-23's contract (`test-service-dormant-readiness-contract.py` and `test-displayd-engine-contract.py`). Their stale `STUB` comments and stderr diagnostics are updated from claiming `ServiceEndpoint` does not exist to naming the concrete missing kernel surfaces: revocable `DisplayMaster` lease + surface/input KObjects (`displayd`), sealed `SourceImage`/`LoadPlan` KObject kinds in `duet_kobject_type` (`execd`, where `execd_protocol.h` forbids inlining 18 KiB `LoadPlan` payloads in 4 KiB frames), and authenticated `LifecycleBroker` snapshot/event ingress (`serviced`).
 
 Rejected:
 - Marking `displayd`, `execd`, or `serviced` READY over `SYS_SERVICE_ENDPOINT_OP` without those kernel surfaces (violates DP-23 by advertising Connect admission for services that cannot actually serve requests).

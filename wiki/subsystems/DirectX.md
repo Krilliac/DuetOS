@@ -4,7 +4,7 @@
 >
 > **Execution context:** Userland (D3D DLLs) -> kernel Vulkan ICD (D3D11) or shared software rasterizer (D3D9/12) -> SYS_GDI_BITBLT -> compositor
 >
-> **Maturity:** v0.2 — `D3D{9,11,12}CreateDevice` -> `Clear` + `Draw*` -> `Present` works on the canonical Win SDK ABI. D3D11 swap chains record Clear/Draw as real VkOps replayed by the kernel ICD; D3D9/D3D12 stay on the userland software rasterizer. No real GPU. D3D11 and D3D12 vertex and pixel shaders run in a software VM; D3D9 has no app shaders, depth test or texture sampling.
+> **Maturity:** v0.2 — `D3D{9,11,12}CreateDevice` -> `Clear` + `Draw*` -> `Present` works on the canonical Win SDK ABI. D3D11 swap chains record Clear/Draw as real VkOps replayed by the kernel ICD; D3D9/D3D12 stay on the userland software rasterizer. D3D11 and D3D12 run app vertex/pixel shaders on a userland DXBC VM with texture sampling and a Z-buffer; D3D9 has neither shader execution nor a Z-buffer. No real GPU.
 
 ## Overview
 
@@ -28,7 +28,10 @@ and triangle `Draw*` record real VkOps into the kernel command tape;
 `Present` submits it and the **kernel** rasterizer
 (`kernel/subsystems/graphics/graphics_vk_raster.cpp`) paints the
 pixels, which are then synced into the user-heap back buffer for the
-existing BitBlt present. Driver types NULL / SOFTWARE / WARP — and
+existing BitBlt present. A draw with an app vertex or pixel shader
+bound does not go on the tape: the DLL flushes the tape and runs the
+shader on the userland DXBC VM (see
+[Shader execution](#shader-execution)). Driver types NULL / SOFTWARE / WARP — and
 any vk-setup failure (one `[d3d11] vk backend unavailable; software
 fallback` debug line) — keep the software path. The
 `DuetOS_D3D11_PeekBackendKind(swapchain)` export reports which back
@@ -129,6 +132,22 @@ D3D12 run the bytecode in the software VM
 - `DuetOS_D3DCompiler_PeekBlobMagic(blob)` returns the `DXBC`
   magic for smoke tests.
 
+## Shader execution
+
+SM4/SM5 vertex and pixel shaders run on the userland DXBC VM
+(`userland/libs/dx_dxbc_vm.h`, driven by `dx_raster.h`).
+
+- **D3D11:** `CreateVertexShader` / `CreatePixelShader` decode the
+  bytecode. A draw with a decoded shader bound runs it, with constant
+  buffers, pixel-shader resource views and samplers (the first four of
+  each), blend state and a Z-buffer. Vertex shaders get no resource
+  views or samplers. Bytecode that does not decode leaves that stage
+  without a program.
+- **D3D12:** the graphics pipeline state carries the VS / PS programs
+  to the same rasterizer, with root CBVs, pixel-shader SRVs, blend and
+  depth state. Samplers are fixed (bilinear, wrap).
+- **D3D9:** no programmable shaders, texture sampling or Z-buffer.
+
 ## What Is Not Implemented
 
 D3D11 and D3D12 execute a DXBC SM4/SM5 subset for vertex and pixel
@@ -138,10 +157,12 @@ sampling (D3D11 also stencil), within the `DXBC_MAX_*` caps in
 
 - Geometry, hull, domain or compute shaders. On D3D11 their create
   calls still return `S_OK`, with an object that is never run.
-- D3D9 app shaders, depth test and texture sampling.
+- D3D9 app shaders and texture sampling.
 - D3D12 on a DXGI swap chain. With D3D11 it works: `GetBuffer` hands out
   a bridge object that D3D11 accepts as a render target and as a texture.
+- D3D9 multi-stream input (streams 1..15 are accepted and ignored).
 - Fence-driven GPU sync beyond software-immediate completion.
+- D3D9 depth test (triangles paint in submission order).
 - D3D9 fixed-function lighting / texture stages.
 
 Each of those is its own multi-slice implementation track. The
@@ -261,8 +282,10 @@ and [Subsystem Isolation](../kernel/Subsystem-Isolation.md).
 The D3D and DXGI DLL sources carry only a few `// STUB:` /
 `// GAP:` markers — this page is the fuller limit inventory. See
 [What Is Not Implemented](#what-is-not-implemented) above for the
-per-feature list. `d3dcompiler.dll` compiles a small HLSL subset to
-DXBC, which the D3D11/D3D12 software VM runs; the Vulkan path itself is
+per-feature list (no geometry/hull/domain/compute shaders, no D3D9
+shaders, texture sampling or Z-buffer, no D3D12 on a DXGI swap chain, no fixed-function D3D9
+lighting). `d3dcompiler.dll` compiles a small HLSL subset to DXBC,
+which the D3D11/D3D12 software VM runs; the Vulkan path itself is
 fixed-function pass-through.
 
 D3D9 limits:

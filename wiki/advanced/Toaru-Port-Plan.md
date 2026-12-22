@@ -167,10 +167,11 @@ StreamArm path on QEMU; codec walker on emulator returns 0
 function groups so output is blocked there, but on real hardware
 the path completes.
 
-Out of scope (still): mixer (multi-producer summing), `SYS_AUDIO_*`
-syscalls for ring-3 producers, `winmm!waveOutWrite` thunking,
-IRQ-driven refill (IOC + interrupt path), format / sample-rate
-conversion, microphone / capture path.
+Out of scope for this slice (landed later: mixer, `SYS_AUDIO_WRITE` /
+`SYS_AUDIO_READ`, `winmm` output, capture): mixer (multi-producer
+summing), `SYS_AUDIO_*` syscalls for ring-3 producers,
+`winmm!waveOutWrite` thunking, IRQ-driven refill (IOC + interrupt
+path), format / sample-rate conversion, microphone / capture path.
 
 ### Slice 3a — Console hide + terminal-shell merge (landed)
 
@@ -235,8 +236,10 @@ decoder, NN-downsamples to the window. Selftest embeds a real
 161-byte 16×16 grayscale Baseline JPEG (ImageMagick-generated)
 and decodes it end-to-end.
 
-Out of scope (still): progressive JPEG (SOF2 — rejected),
-arithmetic-coded JPEG (SOF9..SOFE — rejected), 12/16-bit
+ImageView now uses `kernel/web/jpeg.cpp`, which also decodes
+progressive JPEG (SOF2).
+
+Out of scope (still): arithmetic-coded JPEG (SOF9..SOFE — rejected), 12/16-bit
 precision, bilinear chroma upsample, EXIF orientation.
 
 ## Related Pages

@@ -190,8 +190,8 @@ are gone:
 
 - **admin** — on a fresh store `AuthInit` installs a random 16-character
   one-time password (32-symbol alphabet, about 80 bits), seals it into
-  the store, and prints it to COM1 only (never klog, never the
-  framebuffer console grid that the Terminal app later renders):
+  the store, and prints this line to COM1 only (never klog); the
+  login screen also shows the password (below):
 
   ```
   [auth] first-boot admin one-time password: <16 chars>
@@ -206,9 +206,10 @@ are gone:
   `login admin <one-time> <new>`. The change retires and wipes the
   one-time password, and the TTY gate clears the console grid and its
   scrollback once the session opens.
-  If the kernel RNG has no hardware backing (no RDRAND/RDSEED), the
-  password is drawn anyway (no other entropy source exists at that
-  point), a `[W]` line says so, and the login screen marks it
+  On a CPU without RDRAND/RDSEED, boot runs the health-tested TSC-jitter
+  collector (`RandomCollectJitter`) just before `AuthInit`. If that run is
+  refused too, the password is drawn anyway (TPM and virtio-rng come up
+  later), a `[W]` line says so, and the login screen marks it
   `WEAK RNG`. The forced change replaces it at first login.
 - **guest** — still exists (RBAC binds it to the `guest` role), but is
   seeded disabled: its record has a random salt and a random tag, so no

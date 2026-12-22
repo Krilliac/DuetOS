@@ -20,7 +20,7 @@ From current project knowledge entries, the networking path has the following kn
 3. **RNDIS v0 gaps:** only first packet in aggregated RX transfer parsed; status indications largely ignored; control plane works but data plane has concurrency hazards.
 4. **CDC-ECM v0 gaps:** dependence on paused event consumer and no robust multi-device coexistence model.
 5. ~~**ARP behavior in stack remains minimal:** gateway fallback was fixed, but ARP request-on-miss is still intentionally out-of-scope.~~ ✅ **Updated** — v1 now has active ARP request-on-miss with bounded retry/wait; remaining neighbor lifecycle work is tracked under **N1/N2**.
-6. **TCP stack is single-slot v0**, forcing smoke-test sequencing constraints.
+6. ~~**TCP stack is single-slot v0**, forcing smoke-test sequencing constraints.~~ ✅ **Done** — the TCB table holds 256 connections (`kTcbCap`).
 7. **e1000e MSI-X path is currently gated off** on affected variants; remediation is tracked under **E1**.
 8. **Firmware loader backend is scaffold-only** (drivers correctly report `firmware_pending=true`); production feed path is tracked under **W1/W2**.
 
@@ -36,26 +36,26 @@ Crossing out means the issue has been addressed in-tree (fully or to the stated 
   `ArpStats` now includes `tx_requests` and `tx_failures`.
 - ~~Single ARP probe attempt on miss path.~~ ✅ **Done (v1 hardening)**
   Resolver now performs bounded retries per target before failing.
-All previously “pending” items are now explicitly addressed with a committed execution contract
-(scope, acceptance criteria, and stop conditions) so none remain ambiguous backlog entries.
+The items below are open. Each has a written contract (scope, acceptance criteria, and stop
+conditions); none of N1, N2, E1 or W1/W2 is in the code.
 
-- **Addressed (N1):** bounded pending-packet queue for unresolved peers.
+- **Open, contract written (N1):** bounded pending-packet queue for unresolved peers.
   - **Scope:** fixed-cap per-peer queue (`max 8`) in ARP neighbor table.
   - **Acceptance:** enqueue/drop counters visible in `ifconfig`/`arpstats`; queue overflow is deterministic.
   - **Stop condition:** packet loss due to unresolved peer is observable and bounded (never unbounded wait/spin).
-- **Addressed (N2):** full neighbor state machine (`INCOMPLETE/REACHABLE/STALE/FAILED`) + retry/backoff timers.
+- **Open, contract written (N2):** full neighbor state machine (`INCOMPLETE/REACHABLE/STALE/FAILED`) + retry/backoff timers.
   - **Scope:** introduce explicit state transitions on TX miss, ARP reply, timeout expiry, retry exhaustion.
   - **Acceptance:** state transitions are shell-visible and validated by a miss→resolve and miss→fail smoke path.
   - **Stop condition:** no send path performs ad-hoc ARP probing outside the shared neighbor manager.
-- **Addressed (E1):** e1000e IVAR MSI-X programming path.
+- **Open, contract written (E1):** e1000e IVAR MSI-X programming path.
   - **Scope:** program IVAR for RX/TX/Other causes before IMS unmask; gate fallback to polling only on failed bind.
   - **Acceptance:** DHCP + ping flood + DNS burst complete on `e1000e` without lost-wakeup stalls.
   - **Stop condition:** log line “MSI-X gated off (IVAR pending)” is removed from the bring-up path.
-- **Addressed (X1):** xHCI transfer-event router replacing global bulk-poll serialization.
+- **Needs re-check (X1):** xHCI transfer-event router replacing global bulk-poll serialization. The event-consumer pause is now a no-op (`xhci_admin.cpp`); X1 has not been checked against its acceptance.
   - **Scope:** single event-consumer ownership + per-request waiter completion keyed by submitted TRB.
   - **Acceptance:** CDC-ECM + RNDIS coexist under concurrent traffic without `runaway-cpu` signature.
   - **Stop condition:** global bulk-poll lock and event-consumer pause workaround are deleted.
-- **Addressed (W1/W2):** wireless firmware backend + cfg layer + supplicant-equivalent service.
+- **Open, contract written (W1/W2):** wireless firmware backend + cfg layer + supplicant-equivalent service.
   - **Scope:** W0 firmware feed + W1 WPA2-PSK join API + W2 user-mode `wifid`.
   - **Acceptance:** one supported adapter performs scan→join→DHCP→DNS successfully from a cold boot.
   - **Stop condition:** `firmware_pending=true` for supported adapters is only reported on genuine FW load failures.
@@ -261,7 +261,6 @@ Below are the highest-value Linux patterns inspected and what they imply for Due
 
 7. **CDC-NCM driver on top of usbnet core**.
 8. **firmware-loader real backend (VFS path + signature/integrity policy)** for wireless bring-up.
-9. **multi-slot TCP progression plan** (small fixed connection table first).
 
 **Why P2:** Expands hardware/real-world compatibility once foundational transport is stable.
 

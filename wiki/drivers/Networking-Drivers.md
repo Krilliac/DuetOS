@@ -46,8 +46,9 @@ those pages (plus its firmware unity regions) and nothing else. A failed attach
 refuses the bind (`DMA domain attach failed; controller not bound`). Teardown
 frees every buffer (each is unmapped, or leaked on an unmap failure) before
 `DmaDeviceDetach` destroys the domain, so a stopped NIC is blocked fail-closed.
-The PCI Wi-Fi candidates (class 02/80) have no DMA identity yet; no driver
-binds them, so they start no DMA. See
+The PCI Wi-Fi drivers (class 02/80) neither attach a DMA domain nor request
+legacy identity, so under `iommu=strict`, the default, their DMA would be
+blocked. Today none of them binds a device, so they start no DMA. See
 [IOMMU](IOMMU.md#dp-20-per-device-dma-domains-in-strict).
 
 ## Realtek RTL8125 / RTL8126 (Wired, v0)

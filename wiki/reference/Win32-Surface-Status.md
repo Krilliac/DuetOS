@@ -2463,21 +2463,20 @@ Only glyph foreground pixels are drawn, preserving the window contents between s
   destination-independent codes (`R2_BLACK`, `R2_NOTCOPYPEN`,
   `R2_COPYPEN`, `R2_WHITE`) fill flat instead of
   read-modify-writing, and `R2_NOP` short-circuits to no store at
-  all. GAP: window DCs still honour only `R2_BLACK` / `R2_WHITE`,
-  applied as a colour transform rather than a read-modify-write
-  against the framebuffer — the compositor display list carries a
-  colour but no raster-op channel (`// GAP:` markers on the
-  window-DC `PatBlt` and `Ellipse` arms of `gdi_objects.cpp`).
+  all. On window DCs, `PatBlt` reads the framebuffer back and
+  applies all 16 codes, and the kernel fill / stroke ops take a
+  raster op that PE32 gdi32 fills from the DC. GAP: the x64 gdi32
+  only applies a destination-independent colour transform for its
+  line, rectangle, ellipse and pixel calls.
 - Region API (rect-list): `CreateRectRgn`, `CreateRectRgnIndirect`,
   `CombineRgn`, `SetRectRgn`, `GetRgnBox`, `PtInRegion`,
   `RectInRegion`, `OffsetRgn`, `EqualRgn` — REAL. `CombineRgn` runs
   exact rect-list set algebra for `RGN_AND` / `RGN_OR` / `RGN_XOR` /
-  `RGN_DIFF` on multi-rect inputs, collapsing to the bounding box
-  only when the exact result exceeds the 8-rect per-region cap; the
+  `RGN_DIFF` on multi-rect inputs, with no rect cap and no
+  bounding-box fallback (up to 10000 live region handles); the
   geometry is host-tested (`tests/host/test_gdi32_region.cpp`,
   `tests/host/test_gdi32_region_combine.cpp`). `CreateEllipticRgn`
-  is REAL as a scan-line band approximation (bounded to the same
-  8-rect cap).
+  is REAL as a scan-line approximation of at most 8 bands.
 - Clip-region selection: `SelectClipRgn`, `ExtSelectClipRgn`,
   `GetClipRgn`, `OffsetClipRgn`, `IntersectClipRect`,
   `ExcludeClipRect`, `GetClipBox`, `PtVisible`, `RectVisible` —
@@ -2536,9 +2535,11 @@ Only glyph foreground pixels are drawn, preserving the window contents between s
   freestanding geometry in `userland/libs/gdi32/gdi32_path_geom.h`
   (host-tested by `tests/host/test_gdi32_path_geom.cpp` and live in
   `gdi_smoke`; `StrokePath`/`FillPath`/`StrokeAndFillPath`/`PathToRegion`
-  implicitly flatten recorded curves). GAP: fixed pools
-  (`GDI_PATH_SLOTS` open paths, `GDI_PATH_MAX_PTS` points) fail the
-  call on exhaustion.
+  implicitly flatten recorded curves). Open paths are not limited to
+  a fixed pool: slots past `GDI_PATH_SLOTS` come from the module
+  heap. GAP: a path holds at most 512 points and 32 subpaths
+  (`GDI_PATH_MAX_PTS` / `GDI_PATH_MAX_SUBPATHS`); a call that would
+  exceed either fails and leaves the path intact.
 - Shape regions: `CreatePolygonRgn` returns the bounding rectangle — GAP;
   `CreateRoundRectRgn` is MISSING (`CreateEllipticRgn` is REAL, see above).
 - Metafiles: `CreateMetaFile`, `PlayMetaFile` — MISSING
@@ -3388,10 +3389,11 @@ from the PSO desc), 11
 CreateComputePipelineState (topology-undef PSO), 12
 CreateCommandList, 13 CheckFeatureSupport, 14
 CreateDescriptorHeap, 15 GetDescriptorHandleIncrementSize,
-16 CreateRootSignature, 18 CreateShaderResourceView, 20
-CreateRenderTargetView, 21 CreateDepthStencilView, 27
-CreateCommittedResource (BUFFER + TEXTURE2D dimensions),
-36 CreateFence, 37 GetDeviceRemovedReason.
+16 CreateRootSignature, 18 CreateShaderResourceView,
+20 CreateRenderTargetView, 21 CreateDepthStencilView (18, 20
+and 21 store the resource in the descriptor and ignore the view
+desc), 27 CreateCommittedResource (BUFFER + TEXTURE2D
+dimensions), 36 CreateFence, 37 GetDeviceRemovedReason.
 
 STUB: 17 CreateConstantBufferView, 19
 CreateUnorderedAccessView, 22 CreateSampler, 23..26
@@ -3725,9 +3727,13 @@ caller that asked for `ID3D11ShaderReflection` calls through the wrong
 vtable (STUB); `DuetOS_D3DCompiler_PeekBlobMagic` exposes the magic for
 smoke tests.
 
-The d3d11/d3d12 draw paths execute the emitted vertex and pixel
-shaders (see the §7 status). GAP: HLSL outside the subset above, and
-no optimisation. `d3dcompiler_47.dll` is preloaded too. See
+The bytecode is executable SM4/SM5 and d3d11/d3d12 run it on the
+userland DXBC VM; the grammar includes `Texture2D` / `SamplerState`,
+`if` / `else`, `discard` and the common intrinsics. GAP: HLSL
+outside the subset above (no loops), and no optimisation.
+`d3dcompiler_47.dll` is built from the same source and adds
+`D3DCompileFromFile`. Its `D3DPreprocess` and `D3DStripShader`
+copy their input unchanged, and `D3DGetBlobPart` fails. See
 [`wiki/subsystems/DirectX.md`](../subsystems/DirectX.md) for the
 HLSL-subset narrative.
 
@@ -3957,8 +3963,9 @@ above and are deliberately absent from this list.
 - **HLSL / DXC compiler** — `D3DCompile` / `D3DCompile2` are
   real in `userland/libs/d3dcompiler/`: lex + parse + DXBC
   emission for an HLSL subset, which the d3d11/d3d12 software VM
-  executes; no shader runs on a GPU. `D3DCompileFromFile` and the
-  full DXIL toolchain are still missing.
+  (`dx_dxbc_vm.h`) executes on the CPU; no shader runs on a GPU.
+  `d3dcompiler_47.dll` adds `D3DCompileFromFile`. The full DXIL
+  toolchain is still missing.
 - **Real GPU drivers** — DXGK / WDDM, vendor-specific kernel
   miniports (NVIDIA, AMD, Intel). Our "GPU" is a CPU
   rasterizer.
@@ -3980,12 +3987,18 @@ above and are deliberately absent from this list.
 
 ### Graphics specifics
 
-- **Z-buffer in D3D9** — D3D11 and D3D12 bind depth views and
-  test depth in `dx_raster.h`; D3D9 has no depth buffer.
-- **Texture sampling in D3D9** — D3D11 and D3D12 sample shader
-  resource views; D3D9 `SetTexture` is a no-op.
+- **Z-buffer, texture sampling, blending** — D3D11 and D3D12
+  have them in the CPU rasterizer. Missing:
+  - D3D9 has no Z-buffer, texture sampling, blending or
+    programmable shaders.
+  - D3D12 samplers are fixed (bilinear, wrap), and
+    `OMSetBlendFactor` / `OMSetStencilRef` are stubs.
+  - Vertex shaders get no resource views or samplers
+    (D3D11 `VSSetShaderResources` / `VSSetSamplers` are no-ops).
+  - Shaders see at most 4 textures and 4 samplers.
 - **Render-target formats beyond BGRA8** — no R8 / R16F /
-  RGBA16F / depth formats.
+  RGBA16F. Depth is a 32-bit float buffer whatever depth format
+  the app asked for.
 - **MSAA / anti-aliasing** — every triangle is integer-pixel
   fill.
 - **Blending in D3D9** — D3D11 and D3D12 blend in `dx_raster.h`;
