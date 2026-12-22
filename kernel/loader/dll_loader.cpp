@@ -666,7 +666,8 @@ DllLoadResult DllLoad(const u8* file, u64 file_len, duetos::mm::AddressSpace* as
         return r;
     }
     const u64 base_va = h.image_base + aslr_delta;
-    if (u64(h.image_size) > kDllUserTopExclusive - base_va ||
+    // ImageBase comes from the file and may be 0; page 0 is never mapped.
+    if (base_va == 0 || u64(h.image_size) > kDllUserTopExclusive - base_va ||
         !loader::ImageRangeInBounds(0, h.sizeof_headers, h.image_size))
     {
         r.status = DllLoadStatus::MapFailed;

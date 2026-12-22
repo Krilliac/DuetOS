@@ -229,7 +229,8 @@ walls**:
 2. **Capability-gated syscalls** — the locked effective Process
    capability snapshot is checked at every privileged surface.
 3. **VFS namespace jail** — `Process::root` rooted at a per-process
-   subtree. `..` is rejected outright.
+   subtree. The VFS walker rejects `..`; the Linux ABI resolves it
+   inside the root before calling the walker.
 4. **W^X enforcement** — `AddressSpaceMapUserPage` panics on
    write+execute combinations. `kPageGlobal` is also refused on user
    pages.

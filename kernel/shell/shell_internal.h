@@ -976,6 +976,9 @@ void StressDriverSpin(u32 secs);
 // stress vs measure. Admin-gated inside the handler.
 // ---------------------------------------------------------------
 void CmdBench(u32 argc, char** argv);
+// `bench tcp` / `bench aesgcm` rows (shell_bench_net.cpp); called by CmdBench behind its admin gate.
+void CmdBenchTcp(u32 argc, char** argv);
+void CmdBenchAesGcm(u32 argc, char** argv);
 
 // ---------------------------------------------------------------
 // Scripting language v0 (shell_script.cpp).

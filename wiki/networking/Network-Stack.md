@@ -2,7 +2,7 @@
 
 > **Audience:** Net stack hackers, driver authors
 >
-> **Execution context:** Kernel — IRQ for RX/TX completions, softirq for stack
+> **Execution context:** Kernel — RX in per-NIC polling tasks, TX in the sender's context
 >
 > **Maturity:** v1 TCP (multi-connection, sliding-window, retransmit)
 > + v0 of every other protocol; Winsock async (`WSAEventSelect`,
@@ -42,7 +42,8 @@ RTL8125 target, USB CDC-ECM, and USB RNDIS. See
 ## Protocols Live Today
 
 - **Ethernet** + ARP
-- **IPv4** with proper TTL / fragmentation handling
+- **IPv4** with TTL handling and TX fragmentation; inbound fragments
+  are dropped (no reassembly)
 - **ICMP** (ping)
 - **UDP**
 - **TCP v1** — full RFC-793 state machine, sliding window,
@@ -60,16 +61,15 @@ RTL8125 target, USB CDC-ECM, and USB RNDIS. See
   immediate first retransmit + hole filling while
   `cwnd − pipe ≥ SMSS`, partial-ACK handling to `RecoveryPoint`
   (§5.1), and a full scoreboard flush on RTO (RFC 2018 §8).
-- **TCP ECN (RFC 3168, negotiation + data plane)** — the initial
-  SYN carries ECE+CWR; an ECN-capable peer replies SYN+ACK with
-  ECE=1, CWR=0, and the connection records `ecn_ok = true`. On
-  `ecn_ok` connections the data plane is live: outbound data
-  segments carry ECT(0) in the IP TOS ECN field; an inbound
-  CE-marked segment schedules the ECE echo on every outgoing ACK
-  until the peer's CWR retires it; an inbound ECE halves cwnd
-  through the same CA hooks as loss (once per window of data) and
-  the next data segment announces CWR. IPv4 only; AccECN
-  (RFC 9768) deliberately omitted.
+- **TCP ECN (AccECN + RFC 3168)** — the SYN offers AccECN
+  (AE+CWR+ECE). An AccECN peer gets RFC 9768 feedback; an RFC 3168 peer
+  answers ECE only and the connection uses classic ECN; a peer that
+  clears the bits gets none. On classic-ECN connections outbound data
+  segments carry ECT(0); an inbound CE-marked segment schedules the ECE
+  echo on every outgoing ACK until the peer's CWR retires it; an inbound
+  ECE halves cwnd through the same CA hooks as loss (once per window of
+  data) and the next data segment announces CWR. ECN works over IPv4 and
+  IPv6.
 - **IPv4 configuration** — per-interface DHCP plus strict boot-configured
   static address, prefix, gateway, and DNS state
 - **DNS resolver** — `getaddrinfo`-equivalent
@@ -150,7 +150,7 @@ releases it. Process teardown (`SocketReleaseByOwner`) drops only the
 exiting process's own native-handle reference, so a socket a forked child
 still holds survives its parent's exit. `kSockOpResolveA` starts its query
 with a `DnsQueryReceipt` owned by the caller's PID and reads only that
-receipt's answer; a superseded query is retried (bounded) instead of
+receipt's answer; a dropped query is retried (bounded) instead of
 returning another caller's IP. Host tests:
 `tests/host/test_net_socket_ownership_deep.cpp`; source contract:
 `tools/test/test-socket-ownership-dns-receipt-contract.py`.
@@ -272,7 +272,8 @@ The kernel shell exposes:
 - `dhcp` — kick the DHCP client
 - `route` — route table
 - `netscan` — local scan
-- `net <addr>` — quick reach test
+- `net <up|status|test|ipv6|nfs|print>` (admin) — `net test` is the
+  end-to-end check; to reach one address use `ping <addr>`
 
 See [Shell Commands](../reference/Shell-Commands.md) for the full list.
 
@@ -285,10 +286,12 @@ See [Shell Commands](../reference/Shell-Commands.md) for the full list.
   synchronously before `VirtioInit` or `drivers::net::NetInit` may publish an
   interface, start an RX worker, or begin DHCP. It cannot move ahead of the
   scheduler because `tcp::Init` creates the timer task.
-- **RX** runs from the netif driver's IRQ tail via `NetStackInjectRx`,
-  which copies the frame and hands it to the protocol demux. ARP / IPv4
-  / IPv6 dispatch, TCP reassembly, and UDP delivery all complete in this
-  context, so no sleeping primitive may be taken on the RX path.
+- **RX:** each NIC driver has a kernel task that polls its RX ring and
+  calls `NetStackInjectRx`, which copies the frame and hands it to the
+  protocol demux. ARP / IPv4 / IPv6 dispatch, TCP reassembly, and UDP
+  delivery all run in that task, not in an interrupt. RX code still must
+  not sleep, as a rule, because it takes IRQ-save spinlocks and would
+  stall the ring.
 - **Socket syscalls** (`SYS_SOCKET_OP`) run in the calling process's
   context. Blocking ops (`kSockOpConnect`, `kSockOpAccept`,
   `kSockOpRecvfrom`, `kSockOpResolveA`) park the thread on a wait queue;
@@ -351,8 +354,10 @@ See [Shell Commands](../reference/Shell-Commands.md) for the full list.
   Concurrent/restartable callers use `DnsQueryReceipt` and the exact-result
   overload: the receipt carries both interface generation and monotonic query
   transaction, so a later answer can never satisfy an older caller. It also
-  carries the owner (a PID, or `kDnsOwnerKernel`), and a superseded receipt
-  reads back `superseded = true` so its caller stops waiting at once.
+  carries the owner (a PID, or `kDnsOwnerKernel`), and a receipt that can
+  no longer get an answer reads back `superseded = true` so its caller stops
+  waiting at once. Parallel lookups and the answer cache are described under
+  [DNS lookups and cache](#dns-lookups-and-cache-netstackcpp-netdns_cachecpp).
   Every caller, including the browser's `ResolveHost` (which re-issues a
   superseded query at most 3 times inside its 5 s budget), uses the receipt
   API; the receipt-less `NetDnsQueryA(iface, ip, name)` / `NetDnsResultRead()`
@@ -497,21 +502,18 @@ throughput display.
   the `connect` hook with the real error in the high word.
   `WSAAsyncSelect` / `FIONBIO` also put the socket in DLL-emulated
   non-blocking mode: `recv` / `send` / `accept` consult the poll
-  bitmask first and fail fast with `WSAEWOULDBLOCK` (GAP: wire-TCP
-  sockets have no FD_READ producer in `SocketPollEvents`, so a
-  non-blocking *wire* recv over-reports would-block; loopback +
-  UDP are exact). **IOCP overlapped socket readiness/completion
+  bitmask first and fail fast with `WSAEWOULDBLOCK` (readiness is exact
+  for wire TCP, loopback and UDP). **IOCP overlapped socket readiness/completion
   shipped** through `kernel/subsystems/win32/sock_iocp.{h,cpp}`;
   zero-copy `AcceptEx` / `TransmitFile` / RIO remain out of scope.
 - **TCP congestion control: CUBIC (Reno-floored) + full SACK
-  recovery + classic ECN; no BBR.** CUBIC (RFC 9438) is the
-  default CA with a NewReno floor and per-TCB kill switch; RFC 6675
-  SACK fast recovery and the RFC 3168 ECN data plane both route
-  reductions through the same CA hooks. BBR needs a pacer +
-  delivery-rate estimator and is deferred. AccECN (RFC 9768) is
-  deliberately omitted — classic ECN feedback only. See
-  [TCP State Machine](TCP-State-Machine.md#known-limits--gaps-v1)
-  for the full v1 GAP list.
+  recovery + ECN.** CUBIC (RFC 9438) is the default CA with a NewReno
+  floor and per-TCB kill switch; RFC 6675 SACK fast recovery and the ECN
+  data plane both route reductions through the same CA hooks. A BBR v1
+  state machine exists but cannot be selected and has no pacer; every
+  connection uses CUBIC. See the [Roadmap](../reference/Roadmap.md) and
+  [TCP State Machine](TCP-State-Machine.md#known-limits--gaps-v1) for the
+  v1 GAP list.
 - **No TCP Fast Open (RFC 7413).** Middlebox interference (~6%
   of paths drop SYN-data) plus disabled-by-default at major
   CDNs (Cloudflare, Fastly, Google Frontends) means the
@@ -533,10 +535,11 @@ throughput display.
 - **DNS resolves but TCP connect hangs** — confirm a route exists
   (`route`) and that no firewall Deny rule is shadowing the egress;
   `firewall log` lists recent denials with the matched rule index.
-- **HTTPS fails where HTTP works** — a non-browser TLS caller that never
-  installed a cert verifier skips chain validation (`tls_socket.cpp:174`);
-  cert-chain rejects for unsupported algorithms fail closed (see the TLS
-  Client Known Limits).
+- **HTTPS fails where HTTP works** — a handshake refused with "no cert
+  verifier installed" means the `tls_socket` caller did not call
+  `TlsSocketSetVerifier` first; only the browser installs one today, on
+  its first HTTPS use. Cert-chain rejects for unsupported algorithms fail
+  closed (see the TLS Client Known Limits).
 - **A socket reports readable but recv returns 0** — that is a peer FIN /
   `FD_CLOSE`; re-check `kSockOpPollEvents` (op 14) for the `FD_CLOSE` bit.
 
@@ -614,6 +617,42 @@ not probe or announce and sends with the default IP TTL instead of 255. DoQ uses
 QUIC v1 connection per query (`DOQ_NO_ERROR` close on completion) with no 0-RTT, Retry, key-phase
 rotation, or connection migration; live internet DoQ interop against a public resolver is PROOF
 pending (see Design Decisions).
+
+## DNS lookups and cache (`net/stack.cpp`, `net/dns_cache.cpp`)
+
+Plain DNS lookups (step 5 above) run in `kDnsSlots = 8` query slots, each with its own random port
+and transaction id.
+
+- **Identical lookups share a query.** Every principal gets its own receipt, and only its owner can
+  read it. This also keeps one id and port per question, so asking repeatedly gives a forger no more
+  chances (RFC 5452 5). A lookup repeated after 1 s without an answer sends the same packet again.
+- **Fairness.** No process can end another principal's lookup. A process waits for at most 4 names;
+  the fifth replaces its oldest lookup that nobody else waits for. If others wait for all four, the
+  process leaves the oldest and that query stays on the wire for them. Processes keep at most 6
+  slots busy together and hold 7 of the 8 places on one query, so the kernel's own lookups
+  (certificate revocation among them) always get in. When that share is used up, a further process
+  lookup is refused instead of pushing one out. Several processes together can
+  therefore still make other processes' lookups fail while theirs stay unanswered (at most 10 s per
+  name), but not the kernel's.
+- **Waiting.** `NetDnsResultWait` parks until the lookup is decided instead of polling every tick.
+- **"No such name"** (RCODE 3, or no A record, with AA or RA set) ends the wait at once:
+  `superseded` with `no_such_name`. A server failure is not an answer about the name.
+
+`DnsCache` keeps 128 names with up to 4 addresses that take turns. An entry belongs to a lower-case
+name, a resolver, and one generation of one interface. It is filled only by `DnsOnUdp`, after the
+source, port, id and question checks, with the addresses of the asked name or its CNAME chain; other
+records in the message are ignored. The TTL is the shortest of the chain, clamped to 5 s to 1 h; 0
+is not cached; "no such name" lasts 5 s. mDNS, DoH and DoQ answers are never cached, and the cache
+is consulted only after the policy chose plain DNS, so it cannot answer around strict DoH.
+
+It is emptied by a DHCP lease, an interface unbind, any `resolver` policy change, a change of login
+session (checked at the next lookup), and `resolver flush`. A query on the wire at that moment still
+reaches its caller but is not cached. `resolver cache` lists the names; both commands need the admin
+role, because the names tell which sites other users visited. Processes share the cache, so a
+process with network access can tell by timing that a name was looked up recently, not by whom.
+
+A successful forgery now lasts up to the TTL cap instead of one lookup. The checks a forger must
+pass are unchanged; `net_dns_cache` covers wrong source, port, id, question and late replies.
 
 ## RDP listener (`net/rdp_listener.cpp`, `net/rdp_listener_service.cpp`)
 

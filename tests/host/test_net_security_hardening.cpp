@@ -128,6 +128,12 @@ Task* WaitQueueWakeOne(WaitQueue*)
 {
     return nullptr;
 }
+WaitQueueBlockResult WaitQueueBlockIfSequenceUnchangedTimeoutCancellable(WaitQueue*, const u64* sequence, u64 observed,
+                                                                         u64)
+{
+    return __atomic_load_n(sequence, __ATOMIC_ACQUIRE) != observed ? WaitQueueBlockResult::SequenceChanged
+                                                                   : WaitQueueBlockResult::TimedOut;
+}
 u64 WaitQueueWakeAll(WaitQueue*)
 {
     return 0;
@@ -622,10 +628,9 @@ void TestC1TcpOptionsSackOverflow()
     t.ts_recent = 0x12345678u;
     for (u32 i = 0; i < 4; ++i)
     {
-        t.oo_queue[i].in_use = true;
-        t.oo_queue[i].seq = 1000u + i * 200u;
-        t.oo_queue[i].len = 100u;
+        t.oo_ranges[i] = {1000u + i * 200u, 1100u + i * 200u};
     }
+    t.oo_count = 4;
     u8 opts[40] = {};
     const u32 opt_len = tcp::internal::BuildOptions(t, 0x10u /*ACK*/, opts);
     EXPECT_TRUE(opt_len <= 40u);

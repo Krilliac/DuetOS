@@ -116,6 +116,16 @@ InputSource CurrentDesktopInputSource()
 }
 } // namespace duetos::drivers::input
 
+// LoginActiveStore starts the USB adapters that waited at the sign-in screen.
+namespace duetos::drivers::usb
+{
+u32 g_signed_in_wakes = 0;
+void UsbClassBindSignedIn()
+{
+    ++g_signed_in_wakes;
+}
+} // namespace duetos::drivers::usb
+
 // The other desktop apps' logout hooks (login.cpp kDesktopScrubHooks).
 namespace duetos::apps
 {
@@ -617,6 +627,11 @@ void TestTheGateClosesTheOverlays()
     video::DuetStartMenuOpen();
     core::LoginStart(core::LoginMode::Tty);
     EXPECT_FALSE(video::DuetStartMenuIsOpen());
+
+    // USB adapters plugged in at the gate start when it comes down, never when it goes up.
+    EXPECT_EQ(duetos::drivers::usb::g_signed_in_wakes, 0u);
+    core::LoginActiveStore(false);
+    EXPECT_EQ(duetos::drivers::usb::g_signed_in_wakes, 1u);
 }
 
 // ---- which windows a search catalog offers -------------------------------

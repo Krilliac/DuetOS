@@ -224,8 +224,10 @@ the password masking.
 - No Kerberos, no multichannel, no compounding, no credits beyond 1.
 - The direct TCP transport is IPv4 only, and the shell mount takes a dotted
   address (no name resolution, no NetBIOS-over-TCP on port 139).
-- A password containing a space or `|` cannot be typed as one shell word
-  until the shell tokenizer understands quotes.
+- Quote a password that contains a space, tab, `|`, `>` or `;`. Use single
+  quotes if it contains `$` or a double quote. A password with both quote
+  characters is typed as adjacent spans, for example `'a"b'"c'd"` (see
+  [Shell Commands](../reference/Shell-Commands.md)).
 
 ## Related Pages
 

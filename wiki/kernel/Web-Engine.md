@@ -428,10 +428,11 @@ live path.
   issuer must prove it is a CA (basicConstraints cA:TRUE + keyUsage
   keyCertSign — see [TLS Roadmap](../networking/TLS-Roadmap.md)), and a
   certificate carrying an unrecognised **critical** extension is rejected
-  outright rather than having that constraint ignored. GAP: no CRL/OCSP
-  revocation, name constraints are not implemented (so a chain that marks
-  them critical fails closed instead of being honoured), and the root set
-  is a curated subset (sites chaining to any other root fail closed).
+  outright rather than having that constraint ignored. Revocation is
+  checked by OCSP staple, online OCSP or CRL: a revoked certificate stops
+  the page load; when the check cannot be completed the page loads and the
+  status bar says "certificate revocation status unknown" (see
+  [TLS Roadmap](../networking/TLS-Roadmap.md)).
 
 Re-derive the live inventory with `git grep -nE "// (STUB|GAP):"
 kernel/web`.

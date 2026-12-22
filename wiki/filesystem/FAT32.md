@@ -31,14 +31,14 @@ single-volume write-heavy profile warrants it.
 
 ## Capability / Privilege Surface
 
-FAT32 writes are gated by `kCapFsWrite` and reads by `kCapFsRead`.
-The gate is enforced in the **syscall layer**, not in `kernel/fs/`:
-the Linux ABI checks it in
-`kernel/subsystems/linux/syscall_io.cpp`,
-`kernel/subsystems/linux/syscall_fs_mut.cpp`, and
-`kernel/subsystems/linux/syscall_file.cpp`; the Win32 ABI gates it
-centrally through `SyscallGate` (`cap_table.def`). The FS backend
-trusts that the gate already ran. See
+FAT32 access is gated in the **syscall layer**, not in `kernel/fs/`; the
+FS backend trusts that the gate already ran. The Linux ABI checks it in
+`kernel/subsystems/linux/syscall_io.cpp`, `syscall_fs_mut.cpp` and
+`syscall_file.cpp`. For Win32, `SYS_FILE_OPEN` checks `kCapFsRead` and
+`SYS_FILE_UNLINK` checks `kCapFsWrite` in the handler, `SYS_FILE_WRITE`
+checks `kCapFsWrite` in the file router, `SYS_FILE_READ` has no
+capability check (the open handle is the authority), and the other file
+calls are rows in `cap_table.def` checked by `SyscallGate`. See
 [`security/Capabilities.md`](../security/Capabilities.md).
 
 ### System-reserved paths (enforced inside the mutators)
@@ -78,8 +78,8 @@ identity in a reserved root file, `SYSVOL.DAT` (64 bytes: magic, roles
 System / Esp, identity kind, partition GUID, a random install id shared by
 the ESP and system volume of one install, CRC32). The system volume is the
 one writable owned non-RAM volume whose record names its own GPT partition
-GUID. Probe order and removable vs fixed play no part: DuetOS may run from
-USB.
+GUID. Probe order plays no part. Only fixed, non-USB disks present at boot
+can hold the system volume; a volume on USB is treated as foreign.
 
 A selection, from the records or by legacy adoption, is only made at the
 end of a probe-all pass, which sees every registered block device. A single
@@ -117,11 +117,12 @@ selection (`SystemVolumeFreezeSelection`) and becomes the hotplug watcher
 - Every second (`kSystemVolumeHotplugPollTicks`) the watcher compares the
   non-RAM block registry fingerprint (handles plus generations) and, when it
   moved, runs `SystemVolumeLateStoragePass` under the storage-pass mutex: a
-  GPT probe of new whole disks, then `Fat32ProbeNewBlockDevices`. A
-  re-attached NVMe / AHCI disk or a USB stick gets its partition views and
-  FAT32 volumes.
-- GAP: those volumes are not mounted under `/disk/N`; the VFS mount table has
-  no lock, so a background mount would race boot-time readers.
+  GPT probe of new whole disks, then `Fat32ProbeNewBlockDevices`. A disk or
+  stick attached later gets its partition views, but its FAT32 volumes are
+  refused as foreign, even on a re-attached DuetOS disk. Mount them
+  read-only with `mount -t fat32`.
+- GAP: those volumes are not mounted under `/disk/N`; the hot-plug
+  auto-mount policy (including `/disk/N` slot naming) is not wired.
 
 Host tests: `TestFrozenSelectionAfterSettle` in
 `tests/host/test_system_volume_w2r.cpp` and the
@@ -393,9 +394,8 @@ other mount point uses it (`kernel/shell/shell_netfs_mount.cpp`). Both helpers:
   `test_w3u_bd_fs_metadata` (`TestFatChmodChownQuiet`, `TestQuietIsFatOnly`).
 - **No FAT16 / FAT12 fallback.** FAT32 only.
 - **exFAT lives in [`kernel/fs/exfat.{h,cpp}`](../../kernel/fs/exfat.h)**
-  as a sibling backend — probe + root-directory walk are wired
-  today. See the [exFAT page](exFAT.md) for that backend's scope
-  and limits.
+  as a sibling backend, mounted read-only with subdirectory lookup.
+  See the [exFAT page](exFAT.md) for that backend's scope and limits.
 - **Cross-volume rename rejected** by `Fat32RenameAtPath` and the
   file-route layer — the operation has no atomic primitive within
   one volume's FAT, so cross-volume rename would require copy +

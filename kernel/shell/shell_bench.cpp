@@ -29,6 +29,9 @@
  *                               correctly.
  *   bench all     [ITERS]     — runs every benchmark and prints a
  *                               formatted table.
+ *   bench tcp IP PORT [PATH]  — HTTP download over one TCP connection
+ *   bench aesgcm [KIB]        — AES-128-GCM throughput; both live in
+ *                               shell_bench_net.cpp
  *
  * Defaults are tuned so each microbench completes in well under one
  * second on a modern CPU. Numbers come from `time::ReadTsc()` deltas
@@ -488,6 +491,8 @@ void PrintUsage()
     ConsoleWriteln("  bench wakeup  [ITERS]       — KEvent set/wait, worker on peer CPU");
     ConsoleWriteln("  bench sched   [SECS]        — idle switches/s, wake latency, 4-task load");
     ConsoleWriteln("  bench all     [ITERS]       — run every benchmark, print table");
+    ConsoleWriteln("  bench tcp IP PORT [PATH]    — HTTP download over one connection, KiB/s");
+    ConsoleWriteln("  bench aesgcm [KIB]          — AES-128-GCM, 16 KiB records, KiB/s");
     ConsoleWrite("  defaults: kmalloc/mutex/syscall=");
     WriteDecPadded(kDefaultKmallocIters, 0);
     ConsoleWrite(", wakeup=");
@@ -609,6 +614,16 @@ void CmdBench(u32 argc, char** argv)
         {
             ConsoleWriteln("BENCH: sched benchmark did not complete");
         }
+        return;
+    }
+    if (StrEq(sub, "tcp"))
+    {
+        CmdBenchTcp(argc, argv);
+        return;
+    }
+    if (StrEq(sub, "aesgcm"))
+    {
+        CmdBenchAesGcm(argc, argv);
         return;
     }
     if (StrEq(sub, "all"))

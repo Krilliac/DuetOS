@@ -56,9 +56,11 @@ elif [ -z "$send_line" ]; then
 elif [ "$hook_line" -ge "$send_line" ]; then
     fail "NetDnsQueryA sends before it consults the route hook"
 fi
-printf '%s\n' "$body" | grep -q 'DnsRouteKind::Refused' || fail "NetDnsQueryA does not honour a Refused route"
-printf '%s\n' "$body" | grep -q 'DnsRouteKind::Mdns' || fail "NetDnsQueryA does not honour an Mdns route"
-printf '%s\n' "$body" | grep -q 'DnsRouteKind::Answered' || fail "NetDnsQueryA does not honour an Answered route"
+# Search a string, not a pipe: with pipefail, `printf ... | grep -q` fails when grep finds its match early and
+# printf is still writing (seen under load, 2026-12-21).
+grep -q 'DnsRouteKind::Refused' <<<"$body" || fail "NetDnsQueryA does not honour a Refused route"
+grep -q 'DnsRouteKind::Mdns' <<<"$body" || fail "NetDnsQueryA does not honour an Mdns route"
+grep -q 'DnsRouteKind::Answered' <<<"$body" || fail "NetDnsQueryA does not honour an Answered route"
 
 # 2. Boot installs it.
 need kernel/core/boot_bringup.cpp 'net::resolver::ResolverInit\(\)' "boot does not call ResolverInit"
