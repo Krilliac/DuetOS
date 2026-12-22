@@ -11561,3 +11561,18 @@ if(NOT MSVC)
             -Wno-conversion -Wno-sign-conversion -Wno-shadow -Wno-unused-function)
     endforeach()
 endif()
+
+# fx-bar-shadow: no gap between an object and its soft shadow. Real
+# shadow.cpp against the baked atlas (shared with shadow_edge_join), and the
+# taskbar's own shadow call lifted out of taskbar.cpp.
+add_host_test(shadow_no_gap)
+target_sources(test_shadow_no_gap PRIVATE
+    "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/shadow.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/probe_fire_stub_lg.cpp"
+)
+target_include_directories(test_shadow_no_gap PRIVATE "${_fx_aa_shadow_atlas_dir}")
+host_kernel_function(shadow_no_gap drivers/video/taskbar.cpp "void DrawTaskbarShadow" taskbar_shadow)
+if(NOT MSVC)
+    target_compile_options(test_shadow_no_gap PRIVATE
+        -Wno-conversion -Wno-sign-conversion -Wno-shadow -Wno-unused-function)
+endif()

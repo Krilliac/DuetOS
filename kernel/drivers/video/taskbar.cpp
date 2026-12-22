@@ -945,6 +945,17 @@ void DrawAeroHoverPreviewCard(WindowHandle h, const AeroHoverPreviewLayout& lay,
     ChromeTextDraw(ChromeTextRole::Caption, lay.frame.x + 34u, lay.frame.y + 39u, meta, text_muted, frame_bot);
 }
 
+// The taskbar's tactility shadow. (x, y, w, h) is the bar as it is painted;
+// `corner_radius` is 0 for a bar that spans the screen.
+void DrawTaskbarShadow(u32 x, u32 y, u32 w, [[maybe_unused]] u32 h, [[maybe_unused]] u32 corner_radius, u8 opacity)
+{
+    if (opacity == 0u || y < 6u)
+    {
+        return;
+    }
+    RenderSoftShadow(static_cast<i32>(x), static_cast<i32>(y) - 6, w, 6u, 8u, opacity, 0x00000000u);
+}
+
 void DrawAeroTaskbar()
 {
     const auto info = FramebufferGet();
@@ -960,10 +971,9 @@ void DrawAeroTaskbar()
     g_bar_radius = 0u;
 
     // Subtle upward depth lift shadow.
-    if (ThemeTactilityEffective() && g_y >= 6u)
+    if (ThemeTactilityEffective())
     {
-        const u8 sh = light ? 44u : 84u;
-        RenderSoftShadow(0, static_cast<i32>(g_y) - 6, bar_w, 6u, 8u, sh, 0x00000000u);
+        DrawTaskbarShadow(bar_x, g_y, bar_w, bar_h, 0u, light ? u8{44u} : u8{84u});
     }
 
     // Grounded 44px frosted glass surface: pre-blurred wallpaper -> cobalt gradient -> 1px top specular.
@@ -1484,14 +1494,10 @@ void TaskbarRedraw()
     // we just want depth, not weight. No-op for tactility=off
     // themes / runtime override + when the strip is already at the
     // top edge (g_y < 6).
-    if (ThemeTactilityEffective() && g_y >= 6U)
+    if (ThemeTactilityEffective())
     {
         const u8 base = ThemeIntensityEffective(ThemeCurrent().shadow_intensity_active);
-        const u8 opacity = static_cast<u8>(base / 2U);
-        if (opacity > 0)
-        {
-            RenderSoftShadow(static_cast<i32>(bar_x), static_cast<i32>(g_y) - 6, bar_w, 6U, 8U, opacity, 0x00000000U);
-        }
+        DrawTaskbarShadow(bar_x, g_y, bar_w, g_h, bar_radius, static_cast<u8>(base / 2U));
     }
 
     // Background strip with a subtle vertical gradient: a slightly
