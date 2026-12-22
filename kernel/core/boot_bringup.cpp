@@ -2636,9 +2636,10 @@ void BootBringupDevices(bool force_net_smoke)
     DUETOS_BOOT_SELFTEST(duetos::drivers::virtio::VirtioInputSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::drivers::virtio::VirtioSelfTest());
 
-    // No CPU RNG, TPM or virtio-rng credit yet (pre-RDRAND CPU): try the
-    // health-tested TSC-jitter source so deferred seals below and
-    // SealBootAttach can seal this boot. No-op once the pool is seeded.
+    // No CPU RNG, TPM or virtio-rng credit yet (pre-RDRAND CPU): if the
+    // health-tested TSC-jitter source was refused before AuthInit, this is its
+    // one retry, so the deferred seals below and SealBootAttach can still seal
+    // this boot. No-op once the pool is seeded.
     (void)::duetos::core::RandomCollectJitter();
 
     // On a CPU without RDRAND the entropy pool is first seeded by TPM credit

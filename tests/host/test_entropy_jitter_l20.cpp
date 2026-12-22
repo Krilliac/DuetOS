@@ -1,7 +1,7 @@
 // test_entropy_jitter_l20.cpp — hosted unit test for the SP 800-90B TSC-jitter
 // entropy collector (kernel/util/random_jitter.cpp).
 //
-// Modes (selected at compile time because RandomCollectJitter is once-per-boot):
+// Modes (selected at compile time because RandomCollectJitter keeps per-boot state):
 //   L20_JITTER_MODE=1 : healthy variable delta stream -> seeded, >= 1024 samples
 //   L20_JITTER_MODE=2 : constant delta (stuck) -> not seeded, WARNs once
 //   L20_JITTER_MODE=3 : RCT trip (kRandomJitterRctCutoff identical deltas) -> not seeded

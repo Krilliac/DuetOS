@@ -18960,3 +18960,13 @@ Rejected:
 - Keeping the H:4 `0x04` prefix inside `hci_rust`: forced `hci.cpp` to duplicate event parsing because `btusb` and `BtUartHciLink` both deliver transport-stripped event buffers.
 - Leaving `BtUartHciLink` without shared PB START+CONT ACL reassembly: fragmented LE L2CAP PDUs (SMP Public Key, GATT Read Blob) over UART would misroute differently from `btusb`.
 - Registering a stubbed `ath9k_htc` `WirelessDevice` whose `Up` op returns `Unsupported`: would advertise a non-functional interface instead of tracking the HTC/WMI slice honestly in the Roadmap.
+
+### A refused jitter run is retried once (2026-12-21, a-boot-logs)
+
+`RandomCollectJitter` now runs ahead of `AuthInit`, before the timer and
+scheduler are up. A run the SP 800-90B tests refuse there is retried once, at
+the old call site after `VirtioInit`, with a fresh conditioner and health-test
+state. Ruled out: claiming only on success (an unbounded number of attempts
+against a source that keeps failing) and dropping the later call (a machine the
+old, later attempt would have seeded would lose its sealed stores for the whole
+boot). The first-boot password drawn after a refused run stays flagged weak.

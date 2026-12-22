@@ -268,8 +268,9 @@ marker for retry. Boot calls `PersistenceFlushDeferredSeals()` right
 after `VirtioInit` in `BootBringupDevices`, so TPM or virtio-rng credit
 brings the on-disk stores up to date in the same boot. The only `RandomMix` callers are `SeedKernelEntropy` (from `TpmInit`, called once
 in `BootBringupKernelServices`), `PullEntropy` (from `VirtioRngProbe`
-in `VirtioInit`), and `RandomCollectJitter` (called after `VirtioInit`
-in `BootBringupDevices`, only while unseeded). `VirtioInit` has two call sites: `BootBringupDevices`
+in `VirtioInit`), and `RandomCollectJitter` (called in
+`BootBringupDesktop` before `AuthInit`, and once more after `VirtioInit`
+in `BootBringupDevices` if that run was refused). `VirtioInit` has two call sites: `BootBringupDevices`
 and the `drivers/virtio` fault-domain restart callback in
 `kernel/drivers/virtio/virtio.cpp`; both call
 `PersistenceFlushDeferredSeals()`, so if the boot-time virtio-rng pull

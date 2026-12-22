@@ -5,7 +5,7 @@ On a CPU without RDRAND/RDSEED nothing has seeded the pool when AuthInit
 draws the one-time admin password, so it came from a TSC-only seed. The
 health-tested TSC-jitter collector (a no-op once the pool is seeded) has to
 run first. The later call, ahead of the deferred secret seals, stays: it is
-harmless and covers a boot path that never reaches the desktop bring-up.
+the one retry after a first run the health tests refused.
 """
 import pathlib
 import re
