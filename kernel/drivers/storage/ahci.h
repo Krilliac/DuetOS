@@ -110,12 +110,20 @@ constexpr bool AhciSigIsSata(u32 sig)
     return sig == 0x00000101u;
 }
 
+/// PxSIG after a COMRESET, an HBA reset or a power loss, until the drive's
+/// first register FIS arrived. An emulated HBA (QEMU) takes that FIS only once
+/// PxFB is set and PxCMD.FRE is on, so an idle port shows this value for ever.
+constexpr bool AhciSigPending(u32 sig)
+{
+    return sig == 0xFFFFFFFFu;
+}
+
 /// Pure transition classifier for AHCI hot-unplug / hot-reattach polling.
 constexpr AhciHotplugAction AhciEvaluateHotplugTransition(bool was_online, u32 ssts, u32 sig)
 {
     if (was_online && !AhciSstsLinkUp(ssts))
         return AhciHotplugAction::Detach;
-    if (!was_online && AhciSstsLinkUp(ssts) && AhciSigIsSata(sig))
+    if (!was_online && AhciSstsLinkUp(ssts) && (AhciSigIsSata(sig) || AhciSigPending(sig)))
         return AhciHotplugAction::Reattach;
     return AhciHotplugAction::None;
 }
@@ -127,10 +135,11 @@ constexpr AhciHotplugAction AhciEvaluateHotplugTransition(bool was_online, u32 s
 /// detached.
 bool AhciHandlePortDetach(u32 port_idx);
 
-/// Re-attach SATA port `port_idx`: verify PxSSTS link-up + SATA signature,
-/// reuse or allocate per-port DMA scratch tables, program PxCLB/PxFB,
-/// re-start PxCMD.FRE/ST, re-run ATA IDENTIFY, and re-register a live block
-/// handle via `BlockDeviceReattach`. Safe to call while offline -> online.
+/// Re-attach SATA port `port_idx`: verify PxSSTS link-up, reuse or allocate
+/// per-port DMA scratch tables, program PxCLB/PxFB, re-start PxCMD.FRE/ST,
+/// verify the SATA signature (which may only arrive once FRE is on), re-run
+/// ATA IDENTIFY, and re-register a live block handle via
+/// `BlockDeviceReattach`. Safe to call while offline -> online.
 bool AhciReattachPort(u32 port_idx);
 
 /// Live hotplug poll: detaches vanished ports and re-attaches detached or

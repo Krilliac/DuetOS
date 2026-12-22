@@ -208,6 +208,9 @@ void TestAhciNvmeXhciHotplugPredicates()
               static_cast<u8>(AhciHotplugAction::Reattach));
     EXPECT_EQ(static_cast<u8>(AhciEvaluateHotplugTransition(false, 0x00000133u, 0xEB140101u)),
               static_cast<u8>(AhciHotplugAction::None));
+    // Reset done, signature not received yet: only a started port receives it.
+    EXPECT_EQ(static_cast<u8>(AhciEvaluateHotplugTransition(false, 0x00000133u, 0xFFFFFFFFu)),
+              static_cast<u8>(AhciHotplugAction::Reattach));
     EXPECT_EQ(static_cast<u8>(AhciEvaluateHotplugTransition(false, 0x00000000u, 0x00000101u)),
               static_cast<u8>(AhciHotplugAction::None));
 

@@ -259,6 +259,9 @@ struct CachedCtrl
     // address of memory that went back to its caller. Set under
     // g_ahci_bme_lock, atomic access; outlives AhciTeardown.
     bool dma_cut;
+    // Ports (bit = port index) whose drive did not send its signature within
+    // StartSataPort's wait. The poll does not repeat that wait. Lifecycle lock.
+    u32 silent_ports;
 };
 
 Port g_ports[kMaxPorts];
@@ -742,14 +745,18 @@ void SpinUpPortIfNeeded(volatile u8* port, u32 hba_cap)
     }
 }
 
+// PxCLB/PxFB must be programmed and PxCMD.CR/FR clear. FRE goes on before the
+// wait: after a reset PxTFD reads busy until the drive's first register FIS
+// arrives, and QEMU's HBA takes no FIS while FRE is off. On failure FRE stays
+// on, so the received-FIS area must stay mapped until PortStop.
 bool PortStart(volatile u8* port)
 {
     ClearPortSerrRw1c(port);
+    Reg(port, kPortRegCmd) |= kCmdFre;
     if (!AhciPollMmio(port, kPortRegTfd, kTfdBsy | kTfdDrq, 0, /*budget_ms=*/1000, /*max_pause_iters=*/10000))
     {
         return false;
     }
-    Reg(port, kPortRegCmd) |= kCmdFre;
     Reg(port, kPortRegCmd) |= kCmdSt;
     return true;
 }
@@ -1424,6 +1431,55 @@ const char* SignatureName(u32 sig)
     }
 }
 
+// PortStart for a port that may only now get its signature (COMRESET, HBA
+// reset, power loss): the FIS that ends PxTFD.BSY carries it. False if the
+// drive stays busy or is no SATA disk. Caller holds the lifecycle lock, and
+// has programmed PxCLB/PxFB with bus mastering on.
+bool StartSataPort(const Port& p)
+{
+    u32& silent = g_ctrls[p.ctrl_idx].silent_ports;
+    const bool started = PortStart(p.regs);
+    const u32 sig = Reg(p.regs, kPortRegSig);
+    if (AhciSigPending(sig))
+    {
+        silent |= 1u << p.port_idx;
+    }
+    else
+    {
+        silent &= ~(1u << p.port_idx);
+    }
+    if (!started)
+    {
+        core::LogWith2Values(core::LogLevel::Error, "drivers/ahci", "port start: drive stays busy", "port_idx",
+                             p.port_idx, "PxTFD", Reg(p.regs, kPortRegTfd));
+        return false;
+    }
+    if (!AhciSigIsSata(sig))
+    {
+        core::LogWithString(core::LogLevel::Info, "drivers/ahci", "  skipping non-SATA port", "kind",
+                            SignatureName(sig));
+        (void)PortStop(p.regs);
+        return false;
+    }
+    return true;
+}
+
+// Should the poll start an offline port? Yes for a SATA signature, and once
+// for a missing one: the wait in StartSataPort would otherwise cost the
+// heartbeat up to 1 s per pass for a dead drive. A real HBA takes the first FIS
+// even with FRE off (AHCI 1.3.1 sec 3.3.7), so a late drive still shows up in
+// PxSIG. Link loss or an HBA reset allows the next wait. Lifecycle lock held.
+bool SignatureWorthWaiting(u32 ctrl_idx, u32 port_idx, u32 ssts, u32 sig)
+{
+    u32& silent = g_ctrls[ctrl_idx].silent_ports;
+    if (!AhciSstsLinkUp(ssts) || !AhciSigPending(sig))
+    {
+        silent &= ~(1u << port_idx);
+        return AhciSstsLinkUp(ssts) && AhciSigIsSata(sig);
+    }
+    return (silent & (1u << port_idx)) == 0u;
+}
+
 // Issue a validated transfer as READ/WRITE DMA EXT commands of at most
 // AhciMaxSectorsPerXfer sectors (1 MiB) on slot 0 (C-B18): the per-command cap
 // is a driver limit the block layer does not know, so a longer request must
@@ -1752,7 +1808,7 @@ bool BringUpPort(volatile u8* hba_base, u32 port_idx, u32 ctrl_idx)
     {
         return false;
     }
-    if (sig != kAhciSigSata)
+    if (!AhciSigIsSata(sig) && !AhciSigPending(sig))
     {
         core::LogWithString(core::LogLevel::Info, "drivers/ahci", "  skipping non-SATA port", "kind",
                             SignatureName(sig));
@@ -1833,9 +1889,8 @@ bool BringUpPort(volatile u8* hba_base, u32 port_idx, u32 ctrl_idx)
     Reg(port_regs, kPortRegSerr) = 0xFFFFFFFFu;
     Reg(port_regs, kPortRegIs) = 0xFFFFFFFFu;
 
-    if (!PortStart(port_regs))
+    if (!StartSataPort(p))
     {
-        core::LogWithValue(core::LogLevel::Error, "drivers/ahci", "port start (BSY/DRQ stuck) idx", port_idx);
         if (PortStop(port_regs))
             mm::FreeDmaCoherent(p.scratch_dma);
         p.scratch_dma = {};
@@ -1951,6 +2006,7 @@ bool EnableBusMasterUnlessStuck(u32 ctrl_idx)
 // engines stopped with interrupts off, so every port of the HBA must be
 // offline and idle. False if GHC.HR does not clear within the 1 s the spec
 // allows: then nothing is known about the engines. Polls MMIO for up to 1 s.
+// PxSIG reads all ones afterwards, until StartSataPort receives the signature.
 bool ResetHba(CachedCtrl& cc)
 {
     volatile u8* hba = cc.mmio;
@@ -1975,6 +2031,7 @@ bool ResetHba(CachedCtrl& cc)
         Reg(hba, kHbaRegPi) = cc.pi;
     }
     Reg(hba, kHbaRegIs) = 0xFFFFFFFFu;
+    cc.silent_ports = 0u;
     return true;
 }
 
@@ -2099,6 +2156,7 @@ void BringUpController(const pci::Device& dev, u32 ctrl_idx)
     cc.cap = cap;
     cc.pi = pi;
     cc.num_ports = num_ports;
+    cc.silent_ports = 0u;
     cc.supports_64bit_dma = (cap & kAhciCapS64a) != 0u;
 
     core::LogWith2Values(core::LogLevel::Info, "drivers/ahci", "controller", "bar5_phys",
@@ -2696,6 +2754,7 @@ void AhciSuspendResume()
             Reg(cc.mmio, kHbaRegGhc) = (Reg(cc.mmio, kHbaRegGhc) | kGhcAe) & ~kGhcIe;
             Reg(cc.mmio, kHbaRegIs) = 0xFFFFFFFFu;
         }
+        cc.silent_ports = 0u;
     }
 
     for (u32 i = 0u; i < g_port_count; ++i)
@@ -2960,7 +3019,7 @@ bool ReattachPortLocked(Port& p)
     }
     const u32 ssts = Reg(p.regs, kPortRegSsts);
     const u32 sig = Reg(p.regs, kPortRegSig);
-    if (!AhciSstsLinkUp(ssts) || !AhciSigIsSata(sig))
+    if (!AhciSstsLinkUp(ssts) || (!AhciSigIsSata(sig) && !AhciSigPending(sig)))
         return false;
 
     mm::DmaDevice* const dma = (p.ctrl_idx < kMaxControllers) ? g_ctrls[p.ctrl_idx].dma : nullptr;
@@ -3011,9 +3070,8 @@ bool ReattachPortLocked(Port& p)
     Reg(p.regs, kPortRegSerr) = 0xFFFFFFFFu;
     Reg(p.regs, kPortRegIs) = 0xFFFFFFFFu;
 
-    if (!PortStart(p.regs))
+    if (!StartSataPort(p))
     {
-        core::LogWithValue(core::LogLevel::Error, "drivers/ahci", "reattach: PortStart failed idx", port_idx);
         return false;
     }
     if (!IdentifyDevice(p))
@@ -3230,6 +3288,10 @@ void AhciHotplugPoll()
             {
                 const u32 sig = (ssts == kMmioGone) ? kMmioGone : Reg(p.regs, kPortRegSig);
                 action = AhciEvaluateHotplugTransition(was_online, ssts, sig);
+                if (!was_online && !SignatureWorthWaiting(p.ctrl_idx, p.port_idx, ssts, sig))
+                {
+                    action = AhciHotplugAction::None;
+                }
             }
         }
         if (need_recover)
@@ -3273,9 +3335,7 @@ void AhciHotplugPoll()
                 continue;
             volatile u8* port_regs = g_ctrls[c].mmio + kHbaPortsBase + static_cast<u64>(pi_idx) * kHbaPortStride;
             const u32 ssts = Reg(port_regs, kPortRegSsts);
-            if (!AhciSstsLinkUp(ssts))
-                continue;
-            if (AhciSigIsSata(Reg(port_regs, kPortRegSig)))
+            if (SignatureWorthWaiting(c, pi_idx, ssts, Reg(port_regs, kPortRegSig)))
                 (void)BringUpPort(g_ctrls[c].mmio, pi_idx, c);
         }
     }

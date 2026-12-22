@@ -334,6 +334,7 @@ struct CachedCtrl
     mm::DmaDevice* dma;
     bool panic_bounce_mapped;
     bool dma_cut;
+    u32 silent_ports;
 };
 
 Port g_ports[kMaxPorts];
@@ -448,9 +449,13 @@ const char* SignatureName(u32)
 {
     return "other";
 }
-bool PortStart(volatile u8*)
+bool StartSataPort(const Port&)
 {
     return true;
+}
+bool SignatureWorthWaiting(u32, u32, u32, u32 sig)
+{
+    return AhciSigIsSata(sig);
 }
 bool IdentifyDevice(Port& p)
 {
