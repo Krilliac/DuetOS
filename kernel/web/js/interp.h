@@ -317,6 +317,9 @@ JsString* ToJsString(Interp& I, const JsValue& v);
 u32 ValueToChars(const JsValue& v, char* out, u32 cap);
 // Allocate an arena JsString from raw chars.
 JsString* MakeString(Arena& a, const char* s, u32 n);
+// The same as a String value, or OutOfMemory. Use this wherever the result
+// becomes a JsValue: consumers rely on a String value having a string.
+Result<JsValue> MakeStrVal(Arena& a, const char* s, u32 n);
 
 // Strict (===) and loose (==) equality.
 bool StrictEquals(const JsValue& a, const JsValue& b);

@@ -1152,7 +1152,7 @@ Result<JsValue> MGetAttribute(Interp& I, const JsValue& recv, const JsValue* arg
     const char* v = nb->node->GetAttr(name->data);
     if (!v)
         return JsValue::Null();
-    return JsValue::Str(js::MakeString(I.arena, v, Slen(v)));
+    return js::MakeStrVal(I.arena, v, Slen(v));
 }
 
 Result<JsValue> MSetAttribute(Interp& I, const JsValue& recv, const JsValue* args, u32 argc, void* nctx)
@@ -1829,7 +1829,7 @@ Result<JsValue> MClassListItem(Interp& I, const JsValue& recv, const JsValue* ar
         if (wl == 0)
             continue;
         if (curIdx == targetIdx)
-            return JsValue::Str(js::MakeString(I.arena, cur + s, wl));
+            return js::MakeStrVal(I.arena, cur + s, wl);
         ++curIdx;
     }
     return JsValue::Null();
@@ -1988,7 +1988,7 @@ Result<JsValue> EventHostGet(Interp& I, JsObject* self, const char* key, u32 key
     if (!ev)
         return JsValue::Undefined();
     if (KeyIs(key, keyLen, "type"))
-        return JsValue::Str(js::MakeString(I.arena, ev->type ? ev->type : "", Slen(ev->type)));
+        return js::MakeStrVal(I.arena, ev->type ? ev->type : "", Slen(ev->type));
     if (KeyIs(key, keyLen, "target"))
         return WrapNode(*ev->ctx, ev->target);
     if (KeyIs(key, keyLen, "currentTarget"))
@@ -1998,7 +1998,7 @@ Result<JsValue> EventHostGet(Interp& I, JsObject* self, const char* key, u32 key
     if (KeyIs(key, keyLen, "bubbles"))
         return JsValue::Bool(ev->bubbles);
     if (KeyIs(key, keyLen, "key"))
-        return JsValue::Str(js::MakeString(I.arena, ev->key ? ev->key : "", Slen(ev->key)));
+        return js::MakeStrVal(I.arena, ev->key ? ev->key : "", Slen(ev->key));
     if (KeyIs(key, keyLen, "keyCode"))
         return JsValue::Int(static_cast<i64>(ev->keyCode));
     if (KeyIs(key, keyLen, "preventDefault"))
@@ -2929,17 +2929,17 @@ Result<JsValue> ElemHostGet(Interp& I, JsObject* self, const char* key, u32 keyL
             const char* up = CaseFoldCopy(ctx, upBuf, sizeof(upBuf), node->tag, tl, true);
             if (!up)
                 return Err{ErrorCode::OutOfMemory};
-            return JsValue::Str(js::MakeString(I.arena, up, tl));
+            return js::MakeStrVal(I.arena, up, tl);
         }
         if (KeyIs(key, keyLen, "id"))
         {
             const char* v = node->GetAttr("id");
-            return JsValue::Str(js::MakeString(I.arena, v ? v : "", Slen(v)));
+            return js::MakeStrVal(I.arena, v ? v : "", Slen(v));
         }
         if (KeyIs(key, keyLen, "className"))
         {
             const char* v = node->GetAttr("class");
-            return JsValue::Str(js::MakeString(I.arena, v ? v : "", Slen(v)));
+            return js::MakeStrVal(I.arena, v ? v : "", Slen(v));
         }
         if (KeyIs(key, keyLen, "children"))
         {

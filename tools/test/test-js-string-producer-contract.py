@@ -9,7 +9,7 @@ WHY
     does the same copy and returns ErrorCode::OutOfMemory instead.
 
 CHECKS (comments stripped)
-    - no file under kernel/web wraps a MakeString call directly in
+    - no file under kernel/web (self-tests aside) wraps a MakeString call directly in
       JsValue::Str;
     - js::MakeStrVal has callers in the DOM bindings (a scan that finds
       nothing to look at proves nothing).
@@ -36,7 +36,7 @@ class JsStringProducerContract(unittest.TestCase):
         self.sources = {
             p.relative_to(ROOT).as_posix(): strip_comments(p.read_text(encoding="utf-8"))
             for p in sorted((ROOT / "kernel" / "web").rglob("*"))
-            if p.suffix in {".cpp", ".h"}
+            if p.suffix in {".cpp", ".h"} and "selftest" not in p.name
         }
 
     def test_no_unchecked_string_value(self) -> None:

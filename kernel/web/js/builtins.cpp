@@ -85,8 +85,7 @@ static constexpr u16 kExtStrSubstr = 0x8063u;
 static constexpr u16 kExtSyntaxErrorCtor = 0x8070u;
 static constexpr u16 kExtFnToString = 0x8071u;
 
-// Helper: allocate a JsString and wrap it in JsValue, surfacing OutOfMemory on null.
-static Result<JsValue> MakeStrVal(Arena& a, const char* s, u32 n)
+Result<JsValue> MakeStrVal(Arena& a, const char* s, u32 n)
 {
     JsString* js = MakeString(a, s, n);
     if (!js)
@@ -6541,7 +6540,7 @@ Result<JsValue> CallNative(Interp& I, u16 id, const JsValue& recv, const JsValue
                 return JsValue::Int(iv);
             return JsValue::Float(Sf32QNaN());
         }
-        if (v.type == JsType::String)
+        if (v.type == JsType::String && v.as.str)
         {
             i64 iv = 0;
             if (ParseIntPrefix(v.as.str->data, v.as.str->len, radix, iv))
@@ -6554,7 +6553,7 @@ Result<JsValue> CallNative(Interp& I, u16 id, const JsValue& recv, const JsValue
         JsValue v = ArgOr(args, argc, 0);
         if (v.type == JsType::Number)
             return v;
-        if (v.type == JsType::String)
+        if (v.type == JsType::String && v.as.str)
         {
             bool isInt = false;
             i64 iv = 0;
