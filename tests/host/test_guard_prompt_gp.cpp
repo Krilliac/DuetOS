@@ -95,9 +95,9 @@ u32 g_modal_draws = 0;
 bool g_active_during_modal = false;
 std::string g_decision;
 const char* g_image_name = "evil.exe"; // the image RunPrompt asks about
-bool g_rx_irq_armed = false;   // the COM1 receive interrupt moves bytes into the ring at once
-bool g_pump_task_runs = false; // the shell pump is another task than the prompting one
-std::string g_shell;           // every byte the shell pump took
+bool g_rx_irq_armed = false;           // the COM1 receive interrupt moves bytes into the ring at once
+bool g_pump_task_runs = false;         // the shell pump is another task than the prompting one
+std::string g_shell;                   // every byte the shell pump took
 
 void Release()
 {
