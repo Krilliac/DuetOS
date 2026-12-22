@@ -1768,6 +1768,10 @@ void TerminalResetForLogout()
             params[b] = 0;
         ResetSessionState(s);
     }
+    // The copy of the screen last painted. The caller holds the compositor lock, which guards it.
+    volatile u8* view = reinterpret_cast<volatile u8*>(&g_viewport);
+    for (u32 b = 0; b < sizeof(g_viewport); ++b)
+        view[b] = 0;
 }
 
 // --- Self-test --------------------------------------------------
