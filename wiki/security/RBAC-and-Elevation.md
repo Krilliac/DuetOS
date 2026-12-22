@@ -419,7 +419,9 @@ Limits:
 - The security-guard modal (`kernel/security/guard.cpp`, `PromptUser`) is
   not a secure screen and is not raised by the key. It holds the screen
   while it is up (`kernel/security/guard_prompt_screen.h`); a broker
-  prompt that falls due meanwhile waits for it to end.
+  prompt that falls due meanwhile waits for it to end. The other way
+  round, while the broker's prompt or the secure screen is up the guard
+  opens no modal and refuses an image that would need one.
 - With the Delete release lost and Ctrl+Alt never released, the next one
   Ctrl+Alt+Del is still swallowed as auto-repeat; its own release re-arms
   the filter.

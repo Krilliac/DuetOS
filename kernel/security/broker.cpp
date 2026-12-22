@@ -365,11 +365,14 @@ bool RunPrompt(const char* reason, const char* origin, char* out_pw, u32 cap)
         return RunPromptDeferred(reason, origin, out_pw, cap);
     // One kernel prompt at a time: while the image guard's prompt is up (10 s
     // at most) it holds the screen, and this panel would wait there unseen.
-    while (GuardPromptActive())
+    // From here to the end of this prompt the guard opens none.
+    while (!GuardPromptHoldOffBegin())
         duetos::sched::SchedSleepTicks(5);
-    if (duetos::drivers::video::GetDisplayMode() == duetos::drivers::video::DisplayMode::Tty)
-        return DefaultPromptCli(reason, origin, out_pw, cap);
-    return DefaultPromptGui(reason, origin, out_pw, cap);
+    const bool ok = duetos::drivers::video::GetDisplayMode() == duetos::drivers::video::DisplayMode::Tty
+                        ? DefaultPromptCli(reason, origin, out_pw, cap)
+                        : DefaultPromptGui(reason, origin, out_pw, cap);
+    GuardPromptHoldOffEnd();
+    return ok;
 }
 
 void ZeroBuf(char* buf, u32 n)

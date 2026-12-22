@@ -321,4 +321,13 @@ void GuardSelfTest();
 /// Safe to call from any context - single-byte read, no locks.
 bool GuardPromptActive();
 
+/// One kernel prompt at a time. The broker's password prompt and the
+/// Ctrl+Alt+Del screen read the same keyboard as the guard's prompt, so while
+/// either has it no guard prompt opens: an image that would need one is
+/// refused. Begin returns false, and holds nothing off, while a guard prompt
+/// is up; each Begin that returned true needs one End. Counts, so the two may
+/// nest. Any task, no locks.
+bool GuardPromptHoldOffBegin();
+void GuardPromptHoldOffEnd();
+
 } // namespace duetos::security

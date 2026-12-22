@@ -91,8 +91,8 @@ AuthSessionSnapshot g_session{};
 bool g_login_active = false;
 u64 g_bump_generation_at = 0; // 0 = never; else the session changes at this tick
 u32 g_modal_draws = 0;        // prompts that got on the screen
-bool g_interrupts = true; // IF of the CPU that runs the prompt and counts the ticks
-bool g_may_enable = true; // no spinlock, no interrupt frame below the gate
+bool g_interrupts = true;     // IF of the CPU that runs the prompt and counts the ticks
+bool g_may_enable = true;     // no spinlock, no interrupt frame below the gate
 u32 g_frozen_reads = 0;
 bool g_have_screen = true;
 bool g_screen_open = false;
@@ -311,6 +311,7 @@ namespace
 {
 
 constinit bool g_prompt_active = false;
+constinit u32 g_prompt_hold_offs = 0;
 constexpr u64 kPromptTimeoutSecs = 10;
 
 enum class PromptChoice : u8
@@ -334,6 +335,10 @@ const char* VerdictName(Verdict)
 const char* FindingName(u32)
 {
     return "pe-suspicious";
+}
+bool PromptMayEnableInterrupts()
+{
+    return g_may_enable;
 }
 #include "gp_write_image_name.inc"
 #include "gp_flush_prompt_input.inc"
@@ -404,6 +409,8 @@ void SchedSleepTicks(u64)
 namespace duetos::security
 {
 #include "gp_prompt_active.inc"
+#include "gp_hold_off_end.inc"
+#include "gp_hold_off_begin.inc"
 namespace
 {
 using BrokerPromptHook = bool (*)(const char*, char*, u32);

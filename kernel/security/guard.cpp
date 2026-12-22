@@ -31,6 +31,10 @@
 #include "security/guard_image_digest.h"
 
 #include "arch/x86_64/cpu.h"
+#include "arch/x86_64/traps.h"
+#include "cpu/critical.h"
+#include "cpu/percpu.h"
+#include "sched/sched.h"
 #include "security/event_ring.h"
 #include "security/exception_id.h"
 #include "security/guard_preauth.h"
@@ -95,6 +99,8 @@ constinit bool g_init_done = false;
 // (one prompt at a time) and released by the owning PromptUser's RAII guard.
 // What is on the screen meanwhile is guard_prompt_screen.h's business.
 constinit bool g_prompt_active = false;
+// Other kernel prompts that read the keyboard now (GuardPromptHoldOffBegin).
+constinit u32 g_prompt_hold_offs = 0;
 
 // Operator exception list, keyed by SHA-256 image digest. A digest
 // that landed here — because the user answered "always" at a
@@ -950,6 +956,20 @@ void ShowPromptDecision(const char* what, u32 rgb)
     }
 }
 
+// With interrupts off: may this context turn them on? Yes in a system call,
+// which only entered that way (int 0x80, SYSCALL) and may sleep; no with a
+// spinlock held, in a critical section or in an interrupt or NMI frame.
+bool PromptMayEnableInterrupts()
+{
+    if (!cpu::BspInstalled() || sched::CurrentTask() == nullptr || cpu::CriticalNesting() != 0 ||
+        arch::HardIrqNestDepth() != 0 || arch::NmiIstNestDepth() != 0)
+    {
+        return false;
+    }
+    const cpu::PerCpu* self = cpu::CurrentCpu();
+    return self != nullptr && self->held_locks_count == 0;
+}
+
 PromptChoice PromptUser(const ImageDescriptor& desc, const Report& r, u64 timeout_ticks_override)
 {
     // Unified prompt: draws the modal dialog (if framebuffer is
@@ -990,14 +1010,52 @@ PromptChoice PromptUser(const ImageDescriptor& desc, const Report& r, u64 timeou
         return PromptChoice::Deny;
     }
 
+    // The prompt waits on the tick counter, which the boot CPU's timer
+    // interrupt advances. A program's spawn or DLL load gets here from a
+    // system call with interrupts off: on that CPU the wait would never end.
+    constexpr u64 kRflagsIf = 1ULL << 9;
+    const bool interrupts_off = (arch::ReadRflags() & kRflagsIf) == 0;
+    if (interrupts_off && !PromptMayEnableInterrupts())
+    {
+        SerialWrite("[guard] prompt suppressed for ");
+        WriteImageName(desc);
+        SerialWrite(": interrupts are off, the prompt could not time out - default-deny\n");
+        return PromptChoice::Deny;
+    }
+    struct InterruptsOnGuard
+    {
+        const bool enabled_here;
+        explicit InterruptsOnGuard(bool enable) : enabled_here(enable)
+        {
+            if (enabled_here)
+                arch::Sti();
+        }
+        ~InterruptsOnGuard()
+        {
+            if (enabled_here)
+                arch::Cli();
+        }
+    } interrupts_on_guard(interrupts_off); // outlives the prompt's screen, whose close waits on the tick too
+
     // One prompt at a time: two concurrent prompts would paint the same modal
     // rectangle and read the same keyboard, so the key typed for the image on
     // screen could approve the other one, and the first prompt to finish would
     // clear the flag under the still-live second. The second gate default-denies
     // (fail-safe: the loader reports a refusal).
-    if (__atomic_exchange_n(&g_prompt_active, true, __ATOMIC_ACQ_REL))
+    if (__atomic_exchange_n(&g_prompt_active, true, __ATOMIC_SEQ_CST))
     {
         SerialWrite("[guard] prompt already up for another image - default-deny for ");
+        WriteImageName(desc);
+        SerialWrite("\n");
+        return PromptChoice::Deny;
+    }
+    // The same for the broker's password prompt and the Ctrl+Alt+Del screen:
+    // this one would hide them while they still read the keyboard. Each side
+    // raises its own mark before it looks at the other's.
+    if (__atomic_load_n(&g_prompt_hold_offs, __ATOMIC_SEQ_CST) != 0)
+    {
+        __atomic_store_n(&g_prompt_active, false, __ATOMIC_RELEASE);
+        SerialWrite("[guard] another kernel prompt has the keyboard - default-deny for ");
         WriteImageName(desc);
         SerialWrite("\n");
         return PromptChoice::Deny;
@@ -2203,6 +2261,20 @@ const Report* GuardLastReport()
 bool GuardPromptActive()
 {
     return __atomic_load_n(&g_prompt_active, __ATOMIC_ACQUIRE);
+}
+
+bool GuardPromptHoldOffBegin()
+{
+    __atomic_add_fetch(&g_prompt_hold_offs, 1, __ATOMIC_SEQ_CST);
+    if (!__atomic_load_n(&g_prompt_active, __ATOMIC_SEQ_CST))
+        return true;
+    GuardPromptHoldOffEnd();
+    return false;
+}
+
+void GuardPromptHoldOffEnd()
+{
+    __atomic_sub_fetch(&g_prompt_hold_offs, 1, __ATOMIC_SEQ_CST);
 }
 
 namespace

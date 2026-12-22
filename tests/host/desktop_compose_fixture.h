@@ -396,6 +396,8 @@ bool PromptMayEnableInterrupts()
 #include "dcf_prompt_user.inc"
 } // namespace
 #include "dcf_prompt_active.inc"
+#include "dcf_hold_off_end.inc"
+#include "dcf_hold_off_begin.inc"
 
 // One prompt for `name`; `ticks` = 0 is the shipped 10 s window.
 inline PromptChoice RunPrompt(const char* name, u64 ticks)

@@ -225,11 +225,23 @@ composes next, and from then on it holds the screen: no window, direct
 framebuffer write, scanout present or pointer move reaches the display until
 it closes (`kernel/security/guard_prompt_screen.h`). A panic screen and the
 login gate outrank it; the gate ends the prompt with a deny. When the display
-changes its mode the modal is painted again, and keys typed in between do not
-count. If the modal cannot be painted within the 10 s, or a local session has
+changes its mode or the adapter lost the pixels (SVGA II after DPMS), the modal
+is painted again, and keys typed in between do not count. Neither do keys typed
+while DPMS keeps the display dark. If the modal cannot be painted within the 10 s, or a local session has
 no framebuffer, the image is refused. The task only tries for the compositor
-lock and never blocks on it, because a gate can run on the boot task. Pinned by
-`tests/host/test_desktop_compose_screen.cpp` and, under ThreadSanitizer,
+lock and never blocks on it, because a gate can run on the boot task.
+
+A program's spawn or DLL load reaches the gate from a system call, which runs
+with interrupts off. The prompt turns them on for its wait: on the CPU that
+counts the ticks its 10 s would otherwise never pass. Where it must not (a
+spinlock is held, an interrupt frame) the image is refused at once with a log
+line. The broker's password prompt and the Ctrl+Alt+Del screen read the same
+keyboard, so while either is up an image that would need a prompt is refused
+(`GuardPromptHoldOffBegin`), and neither opens while the modal is up. A
+password prompt left open therefore refuses every image that is not clean.
+Pinned by
+`tests/host/test_desktop_compose_screen.cpp`,
+`tests/host/test_guard_prompt_gp.cpp` and, under ThreadSanitizer,
 `tests/host/test_guard_prompt_race.cpp`.
 
 Allow needs a sequence ordinary typing cannot produce: at least 1 s with

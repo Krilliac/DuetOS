@@ -19861,3 +19861,5 @@ Rejected:
 - `CompositorLock` in `PromptUser`: a gate can run on the boot task, which must not block on a scheduler mutex, and on a task that already holds the lock (a Start menu launch).
 - Holding the compositor lock for the whole prompt: every task that touches a window would stop for up to 10 s.
 - Only skipping `DesktopCompose` while the prompt is up (the old flag): it does not stop a running compose or a direct painter such as the pointer, the caret or a scanout present.
+- Refusing every gate that is entered with interrupts off: each spawn or DLL load from a program is one (system calls enter that way), so no such image could be allowed any more. The prompt turns interrupts on for its wait where that is legal and refuses only where it is not.
+- Letting the guard's prompt open over the broker's password prompt and restart the password entry afterwards: a program chooses when an image is gated, so it could take the keyboard at any moment. The image is refused instead.
