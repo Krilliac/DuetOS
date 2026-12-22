@@ -1454,8 +1454,11 @@ void DesktopApplyBspTiling();
 /// true iff the geometry changed: the new surface holds no frame yet, so
 /// the caller must compose (or let the ui-ticker do it).
 /// Caller holds CompositorLock, is the only compositor user (true while it
-/// holds the lock) and is outside a compose pass. No allocation here; the
-/// next compose allocates its buffers at the new size.
+/// holds the lock) and is outside a compose pass. The compositor's own
+/// buffers are allocated by the next compose, at the new size. On
+/// virtio-gpu the switch itself allocates the new contiguous scanout
+/// backing here, under the lock (`VirtioGpuResetScanout`); Bochs does not
+/// allocate.
 gpu::DisplaySetModeResult DesktopSetResolution(u32 width, u32 height, bool* out_geometry_changed);
 
 /// Lay the desktop out again after the framebuffer geometry changed.

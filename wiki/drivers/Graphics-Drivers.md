@@ -244,11 +244,20 @@ aperture at the new geometry, with PAT write-combining re-enabled.
   the low identity map, which SMP bring-up locks down, and re-reading it
   made a runtime `domain restart framebuffer` page-fault the kernel.
 
-GAP (virtio-gpu, not Bochs): after a runtime modeset a `framebuffer`
-domain restart leaves the framebuffer on the boot geometry while the
-scanout shows the new one, until the `drivers/gpu` domain restarts too
-(`BindFramebufferToScanout` refuses a geometry change) — revisit with
-the GPU-domain restart work.
+A restart frees the compose shadow and the presented snapshot
+(`FramebufferTeardown` calls `FramebufferDropComposeBuffers` when no
+compose is in flight); until 2026-12-22 each restart forgot both, about
+8 MiB of contiguous frames at 1280x800
+(`tests/host/test_fb_restart_frames.cpp`).
+
+GAP (virtio-gpu, not Bochs): every `framebuffer` domain restart freezes
+the picture until the `drivers/gpu` domain is restarted too. The
+teardown clears the present hook, the re-init binds the firmware
+surface, and `DisplayResyncFramebufferAfterRestart` returns early while
+a virtio scanout is ready; only the GPU init path binds the scanout and
+installs the hook again. After a runtime modeset the framebuffer is also
+left on the boot geometry (`BindFramebufferToScanout` refuses a geometry
+change) — revisit with the GPU-domain restart work.
 
 **Coordinator.** `DisplaySetMode(w, h)`
 (`kernel/drivers/gpu/modeset.{h,cpp}`) picks the backend, re-binds the
@@ -275,9 +284,16 @@ The relayout moves windows that would be off screen or have their title
 bar outside the work area (and shrinks one larger than the work area),
 makes maximized windows fill the new work area, keeps a snapped window's
 share of it, fits restore bounds, lands running tweens first, re-anchors
-the taskbar, dismisses an open menu and pulls the pointer back on
-screen. Gadgets and desktop icons place themselves from the framebuffer
-on every paint. The geometry rules are pure (`window_refit.h`,
+the taskbar, dismisses what was anchored at old-screen coordinates (an
+open menu, the snap popover, both tooltips, the calendar, the network
+panel, the volume flyout) and pulls the pointer back on screen. A Win32
+`TrackPopupMenu` popup that is closed this way is answered with
+"cancel": the menu itself reports a close that was not a pick to its
+opener (`MenuSetCancelNotify`, `kernel/drivers/video/menu.h`), so no
+closer can leave the waiting call hung. A border resize in progress ends
+(`DesktopRelayoutTakeHappened`): the rectangle it latched at its press is
+for the old screen. Gadgets and desktop icons place themselves from the
+framebuffer on every paint. The geometry rules are pure (`window_refit.h`,
 `tests/host/test_window_refit.cpp`); `DesktopRelayoutSelfTest` runs the
 whole function at boot on three scratch windows (normal with a running
 tween, maximized, snapped) and prints `[desktop-relayout-selftest] PASS`.
@@ -294,11 +310,29 @@ relayout.
 **Settings ▸ Display.** `,`/`.` select, `M` apply, `K` keep; with the
 mouse, click a row to select it, click the selected row (or the action
 line) to apply. A mandatory **revert-timeout** auto-reverts an applied
-mode after 10 s unless confirmed; the revert runs from
-`SettingsDisplayRevertTick()` in the `UiTickerTask` outside the compose
-pass (rebinding the FB mid-compose would corrupt the frame), and the
-ticker repaints whatever owns the screen (desktop, login panel or
-console) on the tick the geometry changed.
+mode after 10 s unless confirmed. The return runs from
+`SettingsDisplayTrialTick()` on the win-timer task (20 Hz, compositor
+lock only), outside the compose pass (rebinding the FB mid-compose would
+corrupt the frame), and that task repaints whatever owns the screen
+(desktop, login panel or console) on the pass the geometry changed. The
+1 Hz `UiTickerTask` calls the same check after its disk work (log flush,
+session save, drive walk) and is no longer the only caller: a stalled
+disk must not keep an unreadable mode on screen.
+- **The windows come back with the mode.** Apply takes a layout hold
+  (`DesktopLayoutHoldBegin`, rule in `window_refit.h`): the relayout that
+  lands back on the old geometry gives every window its old rectangle
+  and restore bounds, unless the user moved or resized it during the
+  trial. Keep drops the hold. While it is active the session autosave
+  writes nothing, so the trial layout never reaches `SESSION.CFG`. A
+  second Apply during the 10 s keeps the first mode as the one to return
+  to.
+- **A double click does not confirm.** The action line turns into
+  "KEEP THIS MODE? click here" under the pointer; a click there counts
+  only once the double-click time or one second, whichever is longer,
+  has passed since Apply. `K` is not held back.
+- The whole path (apply, keep, return, relayout, popup, autosave,
+  double click, the task that carries the return) runs on the host over
+  the kernel's own functions: `tests/host/test_display_trial_return.cpp`.
 - A row acts on a click: the press latches the row and the release must
   land on the same row. Settings takes pointer input only while it is
   the visible, topmost window under the cursor (`SettingsMouseInput`); a

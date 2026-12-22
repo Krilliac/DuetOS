@@ -19333,3 +19333,23 @@ state. Ruled out: claiming only on success (an unbounded number of attempts
 against a source that keeps failing) and dropping the later call (a machine the
 old, later attempt would have seeded would lose its sealed stores for the whole
 boot). The first-boot password drawn after a refused run stays flagged weak.
+
+### Resolution on trial: the menu answers its popup, the layout is held, the return has its own task (2026-12-22, m-display)
+
+- **A menu reports its own end.** `DoWinTrackPopup` waits without a timeout, and "complete the popup before you close its menu" was a habit of each closer; the mode-change relayout and the start key on the Aero themes did not have it, which hung the program and refused every later popup. The opener now names a cancel callback (`MenuSetCancelNotify`), `MenuClose` from any caller and a replacing `MenuOpen` report once, and the two reader branches that deliver a pick close with `MenuCloseAfterPick`.
+- **An unconfirmed mode gives the windows back.** The fit to a new screen is one way, so the return used to leave windows where the trial put them. Apply takes a layout hold (`DesktopLayoutHoldBegin`, `window_refit.h`); the relayout that lands on the old geometry restores every window the user did not touch meanwhile. The session autosave writes nothing while the hold is active.
+- **The return runs on the win-timer task** (`SettingsDisplayTrialTick`), which takes the compositor lock and nothing else; the UI ticker reaches the display only after its disk work.
+- **A click on the action line confirms only after the double-click time or one second**, whichever is longer; the line turns from Apply into Keep under the pointer.
+- **Safe Mode and Hardware Probe keep the 1024x768 request** through a second GRUB function with the same heap pad.
+
+Rejected:
+- A shared "cancel and close" helper that every closer must call: it is the rule that was already forgotten twice. With the callback a new `MenuClose` caller is right by default.
+- A watchdog that cancels a waiting popup whose menu is gone: it would fix the hang up to a poll period late and leave the cause in place.
+- Calling `TrackPopupCompleteFromKernel` from the relayout: `drivers/video` does not call into `subsystems/win32`.
+- Scaling windows back, or making the fit reversible: the old rectangle cannot be computed from the fitted one (a window moved from x=700 to x=524 and one that was at 524 look the same).
+- Snapshot and restore in Settings: `vbe W H` and any later caller of `DesktopSetResolution` go through the relayout, so the hold lives there.
+- Holding only the `win.*` lines during a trial, as the after-boot restore does: the trial lasts 10 s, and skipping the save needs no second copy of the rectangles.
+- A task of its own for the return, as the hung-task detector has: the win-timer task already runs at 20 Hz under the compositor lock without disk work. Moving the check ahead of the disk work in the UI ticker still leaves it behind a disk call that is already blocked.
+- Drawing Keep somewhere else: the panel has one action line, and the key hint would move with it.
+- A parameter or variable for `duetos_heap_headroom`: the function is byte-identical in `boot_slot.cpp` for installed disks, which have no recovery entries; a second function in `grub.cfg` leaves that one alone.
+- Moving the return rule into a device-free header, as was done for the saved mode: the bugs were in the wiring (relayout, menu, autosave, the task), not in the rule, so the host test compiles the kernel's own functions instead (`tests/host/test_display_trial_return.cpp`).
