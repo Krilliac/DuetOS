@@ -7,7 +7,7 @@
  * as cheap as over ASCII text, also when it looks at the neighbours of a
  * character or runs backwards, or ordinary pages in other scripts than Latin
  * run out of budget. Comparing two long strings counts by the length compared,
- * and so does turning a long text into a number.
+ * and so do turning a long text into a number and replacing text.
  *
  * Cost(src) is the smallest step budget under which `src` finishes.
  */
@@ -383,6 +383,78 @@ void TestReadingIsChargedByLength()
     }
 }
 
+// replace and replaceAll read the replacement once per match and copy the
+// result; '@' stands for a long text.
+void TestReplacingIsChargedByLength()
+{
+    const std::string head = "var s='x'.repeat(30000),q='x'; ";
+    for (const std::string use : {
+             "'x'.replace('x',@);",
+             "'x'.replaceAll('x',@);",
+             "'\xC3\xA9'.replace('\xC3\xA9',@);",
+             "'x'.replace(/x/,@);",
+             "'x'.replaceAll(/x/g,@);",
+             "'x'.replace('x',function(){return @;});",
+             "'\xC3\xA9'.replace('\xC3\xA9',function(){return @;});",
+             "'x'.replace(/x/,function(){return @;});",
+             // The text around a match found at once.
+             "@.replace('','y');",
+             "@.replace(/^/,'y');",
+             // What was copied before a replacer throws.
+             "try{'xx'.replaceAll('x',function(m,i){if(i)throw 1; return @;});}catch(e){}",
+             "try{'xx'.replace(/x/g,function(m,i){if(i)throw 1; return @;});}catch(e){}",
+         })
+    {
+        const size_t at = use.find('@');
+        const i64 extra = Cost(head + use.substr(0, at) + "s" + use.substr(at + 1)) -
+                          Cost(head + use.substr(0, at) + "q" + use.substr(at + 1));
+        if (extra < 300 || extra > 2000)
+            std::fprintf(stderr, "  %s: %lld steps more than for a short text\n", use.c_str(),
+                         static_cast<long long>(extra));
+        EXPECT_TRUE(extra >= 300);
+        EXPECT_TRUE(extra <= 2000);
+    }
+    // Every match pays, also when the replacement adds nothing to the result.
+    const struct
+    {
+        const char* one;
+        const char* eight;
+    } matches[] = {
+        {"'x'.replaceAll('x',s);", "'xxxxxxxx'.replaceAll('x',s);"},
+        {"'x'.replace(/x/g,s);", "'xxxxxxxx'.replace(/x/g,s);"},
+        {"'x'.replace(/x()/g,e);", "'xxxxxxxx'.replace(/x()/g,e);"},
+        {"'x'.replace(/(?<n>)x/g,m);", "'xxxxxxxx'.replace(/(?<n>)x/g,m);"},
+    };
+    for (const auto& m : matches)
+    {
+        const std::string texts = head + "var e='$1'.repeat(15000),m='$<n>'.repeat(7500); ";
+        const i64 extra = Cost(texts + m.eight) - Cost(texts + m.one);
+        if (extra < 7 * 400)
+            std::fprintf(stderr, "  %s: seven more matches cost %lld steps\n", m.eight, static_cast<long long>(extra));
+        EXPECT_TRUE(extra >= 7 * 400);
+    }
+}
+
+// A text without a match is returned as it is and a replacer gets the text
+// itself, so neither takes memory for a copy.
+void TestReplacingKeepsNoSpareCopies()
+{
+    const std::string head = "var s=('x'.repeat(299)+' ').repeat(100),a=[],n=0; ";
+    for (const char* use : {
+             "for(var i=0;i<100;i++) a.push(s.replace('q','')); a[99]===s;",
+             "for(var i=0;i<100;i++) a.push(s.replace('\xC3\xA9','')); a[99]===s;",
+             "for(var i=0;i<100;i++) a.push(s.replace(/q/,'')); a[99]===s;",
+             "var r=/ /y; for(var i=0;i<100;i++){ r.lastIndex=99999; a.push(s.replace(r,'')); } a[99]===s;",
+             "s.replace(/ /g,function(m,i,t){ if(t===s) n++; return m; })===s && n===100;",
+         })
+    {
+        const Eval e = Run(head + use, kMaxBudget, kTabArena);
+        if (e.text != "true")
+            std::fprintf(stderr, "  error %u, \"%s\": %s\n", static_cast<unsigned>(e.err), e.text.c_str(), use);
+        EXPECT_TRUE(e.text == "true");
+    }
+}
+
 void TestNumbersFromLongText()
 {
     const struct
@@ -535,6 +607,13 @@ void TestResultsFromScripts()
          "o.join();",
          "1,4,6"},
         {"'\xC3\xA9\xF0\x9F\x98\x80x'.search(/x/);", "3"},
+        {"['aXbX'.replace('X','[$&$$$1]'), 'aXbX'.replaceAll('X','$'), 'ab'.replaceAll('','-')].join();",
+         "a[X$$1]bX,a$b$,-a-b-"},
+        {"['abab'.replace(/(b)(z)?/g,'<$1$2$&$$>'), 'ab'.replace(/z/,'q'), 'ab'.replace(/$/,'c')].join();",
+         "a<bb$>a<bb$>,ab,abc"},
+        // `$<` without a `>` after it is plain text, also after a closed one.
+        {"['x'.replace(/(?<n>x)/,'$<$<n>'), 'x'.replace(/(?<n>x)/,'$<n>$<$<n'), 'x'.replace(/x/,'$<n>')].join();",
+         ",x$<$<n,$<n>"},
     };
     for (const auto& c : cases)
     {
@@ -557,6 +636,8 @@ int main()
     TestSplitIsChargedByLength();
     TestNumberParsingIsChargedByLength();
     TestReadingIsChargedByLength();
+    TestReplacingIsChargedByLength();
+    TestReplacingKeepsNoSpareCopies();
     TestNumbersFromLongText();
     TestLoopsStayAsCheapAsAscii();
     TestAnyOrderGivesTheSameAnswer();
