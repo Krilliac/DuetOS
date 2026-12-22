@@ -1980,8 +1980,8 @@ void TestNoDmaAfterTimeoutReturns()
 void TestReattachWaitsForTheResetBeforeDma()
 {
     SetupBig(512);
-    Reg32(C(), 0x00) = 63u;  // CAP.MQES
-    Reg32(C(), 0x04) = 0u;   // CAP: DSTRD 0, 4 KiB pages
+    Reg32(C(), 0x00) = 63u; // CAP.MQES
+    Reg32(C(), 0x04) = 0u;  // CAP: DSTRD 0, 4 KiB pages
     g_m.io_mode = Mode::Hold;
     g_m.honor_abort = false;
     g_m.ready_drops = false;
