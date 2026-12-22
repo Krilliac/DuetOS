@@ -727,39 +727,18 @@ list(APPEND DUETOS_KERNEL_SHARED_SOURCES "${DUETOS_BOOTX64_HEADER}")
 # disables a feature with a clear status message rather than
 # breaking the kernel build.
 find_program(MINGW_W64_GCC x86_64-w64-mingw32-gcc)
-set(DUETOS_SMOKE_PE_BUILD_SCRIPT "${CMAKE_SOURCE_DIR}/userland/apps/build-smokes.sh")
-set(DUETOS_SMOKE_PE_BUILD_DIR    "${CMAKE_CURRENT_BINARY_DIR}/smoke-pes")
-set(DUETOS_SMOKE_PE_STAMP        "${DUETOS_SMOKE_PE_BUILD_DIR}/.stamp")
-if(MINGW_W64_GCC)
-    file(GLOB_RECURSE DUETOS_SMOKE_PE_SOURCES CONFIGURE_DEPENDS
-        "${CMAKE_SOURCE_DIR}/userland/apps/*.c")
-    add_custom_command(
-        OUTPUT "${DUETOS_SMOKE_PE_STAMP}"
-        COMMAND "${CMAKE_COMMAND}" -E make_directory "${DUETOS_SMOKE_PE_BUILD_DIR}"
-        COMMAND "${DUETOS_SMOKE_PE_BUILD_SCRIPT}" --out-dir "${DUETOS_SMOKE_PE_BUILD_DIR}"
-        COMMAND "${CMAKE_COMMAND}" -E touch "${DUETOS_SMOKE_PE_STAMP}"
-        DEPENDS "${DUETOS_SMOKE_PE_BUILD_SCRIPT}" ${DUETOS_SMOKE_PE_SOURCES}
-                "${CMAKE_SOURCE_DIR}/userland/apps/smoke_common.h"
-                "${CMAKE_SOURCE_DIR}/userland/apps/wait_smoke/wait_tests.h"
-        COMMENT "Compiling source-built Win32 smoke PE fixtures"
-        VERBATIM)
-else()
-    # No mingw cross-compiler: emit an empty stamp so the embed
-    # step still has a dependency it can satisfy, and let each
-    # `duetos_embed_smoke_pe` call route through embed-blob.py
-    # `--empty` (see below).
-    add_custom_command(
-        OUTPUT "${DUETOS_SMOKE_PE_STAMP}"
-        COMMAND "${CMAKE_COMMAND}" -E make_directory "${DUETOS_SMOKE_PE_BUILD_DIR}"
-        COMMAND "${CMAKE_COMMAND}" -E touch "${DUETOS_SMOKE_PE_STAMP}"
-        COMMENT "Skipping Win32 smoke PE compilation (x86_64-w64-mingw32-gcc not found)"
-        VERBATIM)
+include("${CMAKE_SOURCE_DIR}/cmake/DuetOSSmokePes.cmake")
+duetos_add_smoke_pes(
+    SCRIPT   "${CMAKE_SOURCE_DIR}/userland/apps/build-smokes.sh"
+    OUT_DIR  "${CMAKE_CURRENT_BINARY_DIR}/smoke-pes"
+    COMPILER "${MINGW_W64_GCC}")
+if(NOT MINGW_W64_GCC)
+    # Each `duetos_embed_smoke_pe` call routes through embed-blob.py `--empty` (see below).
     message(STATUS "Win32 smoke PE fixtures disabled (x86_64-w64-mingw32-gcc not found).")
     message(STATUS "  Install with: sudo apt-get install -y gcc-mingw-w64-x86-64")
     message(STATUS "  The kernel will still build; smoke PE blobs are emitted as _len=0 stubs.")
     message(STATUS "  After installing, re-run cmake configure (or rebuild with --fresh) to pick it up.")
 endif()
-add_custom_target(duetos-smoke-pes DEPENDS "${DUETOS_SMOKE_PE_STAMP}")
 
 # pe32_wait.exe - the WaitForMultipleObjects checks of wait_smoke, built as
 # i386 so the PE32 kernel32 path is graded by the same assertions. Built with
@@ -812,7 +791,7 @@ add_custom_target(duetos-sxs-fixture ALL DEPENDS "${DUETOS_SXS_FIXTURE_STAMP}")
 # CMake now embeds the build-tree PE produced by build-smokes.sh.
 # (Stubbed to a zero-length blob when MINGW_W64_GCC is missing — see
 # the smoke-PE gate above.)
-set(DUETOS_MINIBROWSER_SRC    "${DUETOS_SMOKE_PE_BUILD_DIR}/mini_browser/browser.exe")
+duetos_smoke_pe_path(DUETOS_MINIBROWSER_SRC mini_browser)
 set(DUETOS_MINIBROWSER_HEADER "${CMAKE_CURRENT_BINARY_DIR}/generated_minibrowser_pe.h")
 if(MINGW_W64_GCC)
     add_custom_command(
@@ -820,7 +799,7 @@ if(MINGW_W64_GCC)
         COMMAND python3 "${DUETOS_EMBED_BLOB_SCRIPT}"
                 "${DUETOS_MINIBROWSER_SRC}" "${DUETOS_MINIBROWSER_HEADER}"
                 kBinMiniBrowserBytes --namespace "duetos::fs::generated"
-        DEPENDS "${DUETOS_SMOKE_PE_STAMP}" "${DUETOS_EMBED_BLOB_SCRIPT}"
+        DEPENDS "${DUETOS_MINIBROWSER_SRC}" "${DUETOS_EMBED_BLOB_SCRIPT}"
         COMMENT "Embedding mini_browser PE /bin/mini_browser.exe"
         VERBATIM)
 else()
@@ -1213,7 +1192,7 @@ list(APPEND DUETOS_KERNEL_SHARED_SOURCES "${DUETOS_PE32_MISS_HEADER}")
 # without the cross-compiler. The kernel's SpawnPeFile checks
 # `pe_len == 0` and skips, so missing fixtures don't break boot.
 function(duetos_embed_smoke_pe app_name symbol)
-    set(_src "${DUETOS_SMOKE_PE_BUILD_DIR}/${app_name}/${app_name}.exe")
+    duetos_smoke_pe_path(_src ${app_name})
     set(_hdr "${CMAKE_CURRENT_BINARY_DIR}/generated_${app_name}_pe.h")
     if(MINGW_W64_GCC)
         add_custom_command(
@@ -1221,7 +1200,7 @@ function(duetos_embed_smoke_pe app_name symbol)
             COMMAND python3 "${DUETOS_EMBED_BLOB_SCRIPT}"
                     "${_src}" "${_hdr}"
                     "${symbol}" --namespace "duetos::fs::generated"
-            DEPENDS "${DUETOS_SMOKE_PE_STAMP}" "${DUETOS_EMBED_BLOB_SCRIPT}"
+            DEPENDS "${_src}" "${DUETOS_EMBED_BLOB_SCRIPT}"
             COMMENT "Embedding ${app_name} PE"
             VERBATIM)
     else()

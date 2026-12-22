@@ -2,8 +2,8 @@
 """One changed smoke program rebuilds that program and nothing else.
 
 Runs the real userland/apps/build-smokes.sh and cmake/DuetOSSmokePes.cmake in a
-small CMake project with three programs: which steps does ninja see as dirty
-after a change, and does a table that does not match the sources stop the build
+small CMake project with three programs: which steps does a build run after a
+change, and does a table that does not match the sources stop the build
 with the name of the program? A stand-in compiler is enough for that. Where the
 mingw compiler is installed, one real program is also linked twice, in different
 seconds, and must come out byte-identical.
@@ -96,36 +96,37 @@ class SmokeBuildSteps(unittest.TestCase):
         return run("cmake", "-G", "Ninja", "-S", ".", "-B", "build", cwd=self.tmp)
 
     def build(self) -> list[str]:
-        """Build everything; the sources that were compiled."""
+        """Build everything; the sources that were compiled. self.steps: what ninja ran."""
         self.log.write_text("")
         done = run("ninja", "-C", "build", cwd=self.tmp, env={"COMPILE_LOG": str(self.log)})
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        steps = re.findall(r"^\[\d+/\d+\] (.*)$", done.stdout, re.MULTILINE)
+        self.steps = [step for step in steps if not step.startswith("Re-checking globbed")]
         return sorted(self.log.read_text().split())
 
-    def dirty(self) -> str:
-        return run("ninja", "-C", "build", "-n", cwd=self.tmp).stdout
+    def settled(self, note: str = "") -> None:
+        self.assertEqual(self.build(), [], note)
+        self.assertEqual(self.steps, [], note)
 
     def built_once(self) -> None:
         done = self.configure()
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         self.assertEqual(self.build(), ["alpha/alpha.c", "beta/beta.c", "gamma/gamma.c"])
-        self.assertIn("no work to do", self.dirty())
+        self.settled()
         time.sleep(0.05)
 
-    def test_a_changed_source_makes_one_program_step_dirty(self) -> None:
+    def test_a_changed_source_runs_one_program_step(self) -> None:
         self.built_once()
         (self.apps / "beta" / "beta.c").write_text('#include "smoke_common.h"\nint beta2;\n')
-        steps = re.findall(r"^\[\d+/\d+\] (.*)$", self.dirty(), re.MULTILINE)
-        self.assertEqual([s for s in steps if "beta" in s], steps)
-        self.assertEqual(len(steps), 1)
         self.assertEqual(self.build(), ["beta/beta.c"])
-        self.assertIn("no work to do", self.dirty())
+        self.assertEqual(self.steps, ["Compiling smoke program beta"])
+        self.settled()
 
     def test_a_header_reaches_every_program_that_includes_it(self) -> None:
         self.built_once()
         (self.apps / "smoke_common.h").write_text("int common2;\n")
         self.assertEqual(len(self.build()), 3)
-        self.assertIn("no work to do", self.dirty())
+        self.settled()
 
     def test_an_edit_without_effect_does_not_reach_the_embed_step_and_settles(self) -> None:
         self.built_once()
@@ -134,7 +135,7 @@ class SmokeBuildSteps(unittest.TestCase):
             with edited.open("a") as handle:
                 handle.write("// only a comment\n" if edited.suffix != ".sh" else "# only a comment\n")
             self.assertIn("alpha/alpha.c", self.build(), edited.name)
-            self.assertIn("no work to do", self.dirty(), edited.name)
+            self.settled(edited.name)
             time.sleep(0.05)
         self.assertEqual((self.tmp / "build" / "embed-alpha").stat().st_mtime_ns, embedded)
 
