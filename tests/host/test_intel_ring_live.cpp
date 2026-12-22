@@ -52,6 +52,8 @@ constexpr u64 kHwFwGtReq = 0xA188;
 constexpr u64 kHwFwGtAck = 0x130044;
 constexpr u64 kHwGgttFlush = 0x101008; // GFX_FLSH_CNTL_GEN6
 constexpr u32 kHwUseGgtt = 1u << 22;   // MI_STORE_DWORD_IMM: the address is a GGTT address
+constexpr u32 kHwHeadWrapOne = 0x00200000; // RING_HEAD bits 31:21 count the wraps
+constexpr u32 kHwHeadAddr = 0x001FFFFC;
 constexpr u32 kHwFwRelease = 0x00010000; // mask bit 16 set, KERNEL bit 0 clear
 constexpr u32 kStopRing = 1u << 8;
 constexpr u32 kModeIdle = 1u << 9;
@@ -160,13 +162,14 @@ void ExecColorBlt(const u32* c)
 void RunRing()
 {
     const u32 tail = Reg(kHwTail);
-    u32 head = Reg(kHwHead);
-    if (g_stall || (Reg(kHwCtl) & 1u) == 0 || head == tail)
+    const u32 head = Reg(kHwHead);
+    u32 wraps = head & ~(kHwHeadAddr | 3u);
+    if (g_stall || (Reg(kHwCtl) & 1u) == 0 || (head & kHwHeadAddr) == tail)
         return;
     const u32* ring = GpuDword(Reg(kHwStart));
     if (ring == nullptr)
         return;
-    u32 dw = (head / 4u) % (kRingBytes / 4u);
+    u32 dw = (head & kHwHeadAddr) / 4u;
     while (dw != tail / 4u)
     {
         const u32* c = ring + dw;
@@ -179,9 +182,12 @@ void RunRing()
             ExecBatch(c[1] | (static_cast<u64>(c[2]) << 32));
         dw += CommandDwords(c[0]);
         if (dw >= kRingBytes / 4u)
+        {
             dw = 0;
+            wraps += kHwHeadWrapOne;
+        }
     }
-    SetReg(kHwHead, tail);
+    SetReg(kHwHead, wraps | tail);
 }
 
 void HardwareStep()
@@ -272,6 +278,37 @@ void TestRingRunsThroughTheGgtt()
     EXPECT_EQ(intel::IntelBatchExecProbe(0xBA7C0DE5u), 0xBA7C0DE5u);
     EXPECT_EQ(intel::IntelBltColorFillProbe(0xFF00FF00u), 0xFF00FF00u);
     EXPECT_TRUE(intel::IntelBltColorFillVerified());
+}
+
+// RING_HEAD carries a wrap count above the offset, so it stops being equal to
+// RING_TAIL after the first trip around the ring. A fill takes 40 bytes of a
+// 4 KiB ring: the 200 fills wrap it once or more.
+void TestFillsSurviveTheRingWrapping()
+{
+    ResetWorld(kFullBar);
+    EXPECT_TRUE(intel::Bringup(g_gpu).has_value());
+    EXPECT_EQ(intel::IntelBltColorFillProbe(0xFF00FF00u), 0xFF00FF00u);
+
+    auto surface = duetos::mm::AllocDmaCoherent(4096, duetos::mm::Zone::Normal);
+    EXPECT_TRUE(surface.has_value());
+    const intel::BltSurfaceDescriptor desc{surface.value().phys, surface.value().virt, {4096, 32, 32, 128, 32}};
+    const auto* pixels = static_cast<const u32*>(surface.value().virt);
+    u32 failed = 0;
+    for (u32 i = 0; i < 200u; ++i)
+        if (!intel::IntelBltColorFill(desc, 0, 0, 32, 32, 0xFF000000u | i) || pixels[1023] != (0xFF000000u | i))
+            ++failed;
+    EXPECT_EQ(failed, 0u);
+    EXPECT_TRUE((Reg(kHwHead) & ~(kHwHeadAddr | 3u)) != 0); // it did wrap
+    EXPECT_TRUE(intel::IntelBltColorFillVerified());
+    // The other submitters read the same register.
+    EXPECT_EQ(intel::IntelRcsStoreImmProbe(0xC0DEFACEu), 0xC0DEFACEu);
+    EXPECT_EQ(intel::IntelBatchExecProbe(0xBA7C0DE5u), 0xBA7C0DE5u);
+    EXPECT_EQ(intel::IntelBltColorFillProbe(0xFF00FF00u), 0xFF00FF00u);
+
+    // A GPU that fell off the bus reads all ones, which is not an idle ring.
+    SetReg(kHwHead, 0xFFFFFFFFu);
+    SetReg(kHwTail, 0xFFFFFFFFu);
+    EXPECT_FALSE(intel::IntelBltColorFill(desc, 0, 0, 32, 32, 0xFF123456u));
 }
 
 // No page table, no ring: a physical RING_START would make the engine fetch
@@ -406,6 +443,7 @@ int main()
     TestForcewakeReleasedWhenTheRingIsGivenUp();
     TestRingRunsThroughTheGgtt();
     TestRingIsNotTouchedWithoutTheGgtt();
+    TestFillsSurviveTheRingWrapping();
     ResetWorld(0);
     return finish_main("intel_ring_live");
 }
