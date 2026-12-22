@@ -12061,3 +12061,9 @@ target_compile_definitions(test_pe32_cxx_frame PRIVATE DUETOS_HOST_TEST=1)
 
 # fx-dll-base: the shared DLL base picker (kernel/loader/dll_base_picker.h).
 add_host_test(dll_base_picker)
+
+# s-tcp-peer: what a remote peer can do to a connection it does not own (ids, hash chains, destination address, ACK
+# acceptability), over the wire harness. add_tcp_wire_test exists only off MSVC.
+if(NOT MSVC)
+    add_tcp_wire_test(tcp_peer_state)
+endif()
