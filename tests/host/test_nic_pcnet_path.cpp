@@ -125,6 +125,21 @@ void TestDamagedFrameDoesNotCauseASleep()
     EXPECT_EQ(nic_path::g_delivered.size(), static_cast<size_t>(frames - 1));
 }
 
+// The chip vanished before anybody asked the worker to stop. Shutdown asks
+// later, and must then get its answer.
+void TestWorkerOfAVanishedChipCanStillBeJoined()
+{
+    auto fixture = std::make_unique<Fixture>();
+    fixture->context.gone = true;
+    g_fixture = fixture.get();
+    nic_path::g_on_sleep = &RetireOnFirstSleep;
+    DriverWorkerLease& lease = fixture->context.rx_worker;
+    const u64 generation = DriverWorkerLeaseActiveGeneration(&lease);
+    RxPollEntry(&fixture->context);
+    EXPECT_TRUE(DriverWorkerLeaseIsAcknowledged(&lease, generation));
+    EXPECT_TRUE(DriverWorkerLeaseRelease(&lease, generation));
+}
+
 } // namespace
 } // namespace duetos::drivers::net
 
@@ -133,5 +148,6 @@ int main()
     using namespace duetos::drivers::net;
     TestBurstBetweenTwoLooksSurvives();
     TestDamagedFrameDoesNotCauseASleep();
+    TestWorkerOfAVanishedChipCanStillBeJoined();
     return ::duetos_host_test::finish_main("nic_pcnet_path");
 }

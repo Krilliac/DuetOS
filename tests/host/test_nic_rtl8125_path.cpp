@@ -13,6 +13,10 @@
 #include "drivers/pci/pci.h"
 #include "nic_path_stubs.h"
 
+#if __has_include("drivers/net/nic_absent.h")
+#include "drivers/net/nic_absent.h"
+#endif
+
 #include <cstring>
 #include <memory>
 
@@ -43,6 +47,8 @@ struct Access
 std::vector<Access> g_writes;
 u8 g_registers[kMinimumMmioBytes];
 u16 g_pci_command = 0;
+bool g_function_absent = false; // config space reads all ones
+bool g_bus_master_stuck = false;
 bool g_bind_succeeds = true;
 u32 g_dhcp_starts = 0;
 
@@ -118,11 +124,20 @@ namespace duetos::drivers::pci
 {
 u8 PciConfigRead8(DeviceAddress, u8)
 {
-    return 0;
+    return ::duetos::drivers::net::g_function_absent ? u8{0xFF} : u8{0};
 }
 u16 PciConfigRead16(DeviceAddress, u8 offset)
 {
-    return offset == 0x04 ? ::duetos::drivers::net::g_pci_command : u16{0};
+    if (::duetos::drivers::net::g_function_absent)
+        return 0xFFFF;
+    const u16 stuck = ::duetos::drivers::net::g_bus_master_stuck ? u16{0x0004} : u16{0};
+    return offset == 0x04 ? static_cast<u16>(::duetos::drivers::net::g_pci_command | stuck) : u16{0};
+}
+u32 PciConfigRead32(DeviceAddress, u8 offset)
+{
+    if (::duetos::drivers::net::g_function_absent)
+        return 0xFFFFFFFFu;
+    return offset == 0x00 ? 0x812510ECu : 0u;
 }
 void PciConfigWrite32(DeviceAddress, u8 offset, u32 value)
 {
@@ -224,6 +239,8 @@ bool BringUp(u32 xid, bool link_up, NicInfo& nic)
     g_bind_succeeds = true;
     g_dhcp_starts = 0;
     g_pci_command = 0;
+    g_function_absent = false;
+    g_bus_master_stuck = false;
     std::memset(g_registers, 0, sizeof(g_registers));
     const u32 tx_config = xid << 20;
     std::memcpy(g_registers + kRegTxConfig, &tx_config, sizeof(tx_config));
@@ -312,6 +329,88 @@ void TestFullRingIsDrainedBeforeTheFirstSleep()
     EXPECT_EQ(DriverOperationGatePinCount(&fixture->context.operations), 0u);
 }
 
+void TestWorkerOfAVanishedCardCanStillBeJoined()
+{
+    auto fixture = std::make_unique<Fixture>();
+    DriverWorkerLease& lease = fixture->context.worker;
+    const u64 generation = DriverWorkerLeasePrepare(&lease);
+    EXPECT_TRUE(generation != 0);
+    fixture->context.gone = true;
+    nic_path::g_on_sleep = &RetireOnFirstSleep; // shutdown asks only now
+    Poll(&fixture->context);
+    EXPECT_TRUE(DriverWorkerLeaseIsAcknowledged(&lease, generation));
+    EXPECT_TRUE(DriverWorkerLeaseRelease(&lease, generation));
+}
+
+// Stands in for the worker thread: it answers once it is asked to stop.
+void AcknowledgeWhenAsked()
+{
+    DriverWorkerLease& lease = g_context.worker;
+    (void)DriverWorkerLeaseAcknowledge(&lease, DriverWorkerLeaseActiveGeneration(&lease));
+}
+
+void TestVanishedCardIsTornDownAndCanComeBack()
+{
+    NicInfo nic{};
+    EXPECT_TRUE(BringUp(0x641, true, nic));
+    nic_path::g_on_sleep = &AcknowledgeWhenAsked;
+    std::memset(g_registers, 0xFF, sizeof(g_registers));
+    g_function_absent = true;
+    Rtl8125MarkGone(g_context, kMmioGone, "test");
+    EXPECT_TRUE(Rtl8125QuiesceAll());
+    EXPECT_FALSE(g_context.quarantined);
+    EXPECT_TRUE(BringUp(0x641, true, nic));
+}
+
+// All ones from the registers alone can be a card that lost its link for a
+// moment. While its config space answers, it may still write to memory.
+void TestSilentRegistersAloneProveNothing()
+{
+    NicInfo nic{};
+    EXPECT_TRUE(BringUp(0x641, true, nic));
+    nic_path::g_on_sleep = &AcknowledgeWhenAsked;
+    Rtl8125MarkGone(g_context, kMmioGone, "test");
+    EXPECT_FALSE(Rtl8125QuiesceAll());
+    EXPECT_TRUE(g_context.quarantined);
+
+    EXPECT_TRUE(BringUp(0x641, true, nic));
+    nic_path::g_on_sleep = &AcknowledgeWhenAsked;
+    g_bus_master_stuck = true;
+    EXPECT_FALSE(Rtl8125QuiesceAll());
+    EXPECT_TRUE(g_context.quarantined);
+}
+
+void ReleasePinOnSecondSleep()
+{
+    AcknowledgeWhenAsked();
+    if (nic_path::g_sleeps == 2)
+        EXPECT_TRUE(DriverOperationGateRelease(&g_context.operations));
+}
+
+// A send that is still inside the driver finishes within microseconds.
+void TestShutdownWaitsForASendInProgress()
+{
+    NicInfo nic{};
+    EXPECT_TRUE(BringUp(0x641, true, nic));
+    EXPECT_TRUE(DriverOperationGateTryAcquire(&g_context.operations));
+    nic_path::g_sleeps = 0;
+    nic_path::g_on_sleep = &ReleasePinOnSecondSleep;
+    EXPECT_TRUE(Rtl8125QuiesceAll());
+}
+
+void TestFailedStackBindCanBeRetried()
+{
+    NicInfo nic{};
+    EXPECT_TRUE(BringUp(0x641, true, nic));
+    nic_path::g_on_sleep = &AcknowledgeWhenAsked;
+    EXPECT_TRUE(Rtl8125QuiesceAll());
+    g_bind_succeeds = false;
+    g_registers[kRegTxConfig + 3] = 0x64; // the quiesced card reads as an 8125B again
+    EXPECT_FALSE(Rtl8125BringUp(nic, 1));
+    g_bind_succeeds = true;
+    EXPECT_TRUE(Rtl8125BringUp(nic, 1));
+}
+
 } // namespace
 
 } // namespace duetos::drivers::net
@@ -322,5 +421,10 @@ int main()
     TestSendKicksQueueZero();
     TestBringUpProgramsReceiveAndTransmit();
     TestFullRingIsDrainedBeforeTheFirstSleep();
+    TestWorkerOfAVanishedCardCanStillBeJoined();
+    TestVanishedCardIsTornDownAndCanComeBack();
+    TestSilentRegistersAloneProveNothing();
+    TestShutdownWaitsForASendInProgress();
+    TestFailedStackBindCanBeRetried();
     return ::duetos_host_test::finish_main("nic_rtl8125_path");
 }
