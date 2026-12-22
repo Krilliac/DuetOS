@@ -691,6 +691,31 @@ void TestLastOneOutEndsTheQuery()
     EXPECT_EQ(TakeQueries().size(), 1u);
 }
 
+// Four more names from other threads of the process push a lookup out. It comes back once they had time to finish,
+// instead of pushing the oldest of them out in turn.
+void TestPushedOutByItsOwnProcess()
+{
+    Prepare();
+    DnsQueryReceipt rivals[4];
+    u32 ticks = 0;
+    g_each_tick = [&]
+    {
+        ++ticks;
+        if (ticks == 3)
+            for (u32 i = 0; i < 4; ++i)
+                rivals[i] = Ask(("rival" + std::to_string(i) + ".example").c_str(), kPidA);
+        if (ticks < 10)
+            return;
+        for (const Query& q : TakeQueries())
+            Deliver(q, Reply(q, {{{}, 60, {198, 51, 100, 4}}}));
+    };
+    const Lookup mine = Resolved("mine.example", kPidA);
+    EXPECT_TRUE(mine.status == DnsResolveStatus::Ok);
+    EXPECT_TRUE(mine.ticks < 30);
+    for (const DnsQueryReceipt& rival : rivals)
+        EXPECT_EQ(Last(rival), 4u);
+}
+
 // "I cannot answer" from the resolver we asked ends the wait. It passes the same checks as an answer, says nothing
 // about the name, and is not remembered.
 void TestServerFailureEndsTheWait()
@@ -931,6 +956,7 @@ int main()
     TestKilledCallersHoldNoPlace();
     TestOneThreadGivesUp();
     TestLastOneOutEndsTheQuery();
+    TestPushedOutByItsOwnProcess();
     TestServerFailureEndsTheWait();
     TestOddFailureReplies();
     TestLimits();
