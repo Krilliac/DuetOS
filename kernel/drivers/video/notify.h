@@ -289,6 +289,12 @@ NotifyKind NotifyHistoryGetKind(u32 idx);
 /// returns 0.
 void NotifyHistoryClear();
 
+/// Take the `count` newest rows back out of the history ring (all of them
+/// if it holds fewer). For a caller that replaces toasts it caused itself:
+/// dialog.cpp, when a session change ended a dialog and its Cancel callback
+/// spoke for a user who did not cancel. Caller holds the compositor lock.
+void NotifyHistoryDropNewest(u32 count);
+
 /// Desktop handover scrub: drop the history ring AND the live toast, and
 /// zero every text byte (NotifyHistoryClear only empties the entries).
 /// Caller holds the compositor lock.

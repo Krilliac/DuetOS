@@ -88,9 +88,9 @@ bool HistoryPush(const char* text, u32 len, NotifyKind kind)
     return true;
 }
 
-// RGB swatches for each severity. Picked to read against
-// `theme.banner_fg` (which is light in every shipped theme) and
-// to match the "panel + 1px dark border" chrome the live toast
+// RGB swatches for each severity. The three fixed ones are dark;
+// the text ink is picked against the fill actually used (see
+// NotifyRedraw), not taken from the theme. Picked to match the "panel + 1px dark border" chrome the live toast
 // uses. Info falls through to the theme's accent so each
 // theme's palette still drives the neutral case.
 u32 KindPanelRgb(NotifyKind kind, u32 theme_accent)
@@ -365,6 +365,24 @@ void NotifyHistoryClear()
     g_history_count = 0;
 }
 
+void NotifyHistoryDropNewest(u32 count)
+{
+    if (count > g_history_count)
+        count = g_history_count;
+    if (count == 0)
+        return;
+    // Index 0 is the newest: close the gap, then empty the vacated tail.
+    for (u32 i = count; i < g_history_count; ++i)
+        g_history[i - count] = g_history[i];
+    for (u32 i = g_history_count - count; i < g_history_count; ++i)
+    {
+        g_history[i].text[0] = '\0';
+        g_history[i].len = 0;
+        g_history[i].kind = NotifyKind::Info;
+    }
+    g_history_count -= count;
+}
+
 void NotifyScrubAll()
 {
     // Volatile byte stores over every slot and the live toast: the text of a
@@ -483,8 +501,11 @@ void NotifyRedraw()
         BindNotifyOnce();
         const u32 text_x = box_x + padding_x;
         const u32 text_y = box_y + padding_y;
+        // Ink by contrast against this toast's own fill: the theme's banner
+        // ink is light, and Info's fill is the theme accent, which is
+        // yellow on High Contrast (white on it measured 1.07:1).
         RebindNotifyBounds(box_x, box_y, box_w, box_h, text_x, text_y, text_w, box_h - 2 * padding_y, panel_rgb,
-                           th.window_border, th.banner_fg);
+                           th.window_border, OverlayContrastInk(panel_rgb));
 
         Compose compose_ctx{};
         g_notify.PaintAll(compose_ctx);

@@ -266,6 +266,15 @@ bool DialogDrainResolved()
     const bool ended_by_session = other_session || item.session_cancelled;
     if (item.kind == DialogKind::Message && item.result == DialogResult::Cancel && !ended_by_session)
         SoundCueError();
+    // What the callback itself adds to the notification history is taken
+    // back below when the session ended the dialog.
+    u32 history_before = 0;
+    if (ended_by_session)
+    {
+        CompositorLock();
+        history_before = NotifyHistoryCount();
+        CompositorUnlock();
+    }
     if (item.cb != nullptr)
     {
         const char* text =
@@ -301,6 +310,15 @@ bool DialogDrainResolved()
         }
         notice[n] = '\0';
         CompositorLock();
+        // The callback's line goes from the history as well as from the
+        // screen: the handover scrub ran before it, so the next account's
+        // Notification Center would list it.
+        // GAP: with a full history ring the callback's row stays (its push
+        // does not change the count) -- revisit if a callback's text ever
+        // carries user data; they are fixed literals today.
+        const u32 history_now = NotifyHistoryCount();
+        if (history_now > history_before)
+            NotifyHistoryDropNewest(history_now - history_before);
         NotifyShowFor(n != 0 ? notice : nullptr, kClosedNoticeTtlTicks);
         CompositorUnlock();
     }

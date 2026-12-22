@@ -169,7 +169,7 @@ struct Fake
     std::string toast;
     u32 toast_ttl = 0;
     std::vector<std::string> history; // notify.cpp: every toast is also a history row, newest last here
-    std::vector<std::string> paint; // the tail of DesktopCompose, in order
+    std::vector<std::string> paint;   // the tail of DesktopCompose, in order
     u32 error_cues = 0;
 
     // What the windows and widgets below were given, and what an app that
