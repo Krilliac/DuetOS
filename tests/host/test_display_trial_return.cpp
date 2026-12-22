@@ -418,7 +418,12 @@ u64 g_revert_deadline_ticks = 0;
 u32 g_prev_w = 0;
 u32 g_prev_h = 0;
 SavedDisplayMode g_saved{};
+} // namespace
 
+bool SettingsDisplayTrialTick();
+
+namespace
+{
 // The after-boot restore has its own test (test_settings_saved_mode.cpp).
 bool RestoreSavedModeTick()
 {
@@ -430,6 +435,7 @@ bool RestoreSavedModeTick()
 } // namespace
 
 #include "dtr_revert_tick.inc"
+#include "dtr_trial_tick.inc"
 
 namespace
 {

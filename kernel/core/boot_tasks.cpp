@@ -6398,6 +6398,11 @@ void WinTimerTickerTask(void*)
     {
         duetos::sched::SchedSleepTicks(next_sleep);
         duetos::drivers::video::CompositorLock();
+        // A resolution on trial goes back from here when nobody confirmed
+        // it. Not from the UI ticker alone: that task does disk work before
+        // it reaches the display, this one takes no lock but this one.
+        // Outside a compose pass, as the switch requires.
+        const bool trial_returned = duetos::apps::settings::SettingsDisplayTrialTick();
         duetos::drivers::video::WindowTimerTick();
         const bool anim_stepped = duetos::drivers::video::WindowAnimateStepAll();
         const duetos::u8 quake_prog = duetos::drivers::video::QuakeShellAnimProgress();
@@ -6408,6 +6413,19 @@ void WinTimerTickerTask(void*)
             duetos::core::LoginIsActive() && duetos::core::LoginCurrentMode() == duetos::core::LoginMode::Gui;
         const bool is_tty = duetos::drivers::video::GetDisplayMode() == duetos::drivers::video::DisplayMode::Tty;
 
+        if (trial_returned)
+        {
+            // The new surface holds no frame yet: whoever owns the screen
+            // paints it now.
+            if (gate_active)
+            {
+                duetos::core::LoginRepaint();
+            }
+            else
+            {
+                duetos::drivers::video::DesktopCompose(is_tty ? 0x00000000u : desktop_bg(), nullptr);
+            }
+        }
         if (anim_stepped || quake_animating)
         {
             next_sleep = 1; // 100 Hz while actively animating

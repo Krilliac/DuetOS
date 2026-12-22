@@ -190,6 +190,16 @@ bool SettingsDisplaySelfTestPassed();
 /// screen (desktop, login panel, console).
 bool SettingsDisplayRevertTick();
 
+/// Only the first half of `SettingsDisplayRevertTick`: the return of a
+/// resolution that was applied and not confirmed within its 10 s. One load
+/// and a compare when nothing is pending. Same contract (CompositorLock,
+/// outside a compose pass, true iff the geometry changed and the caller
+/// must repaint). The win-timer task calls it at 20 Hz, because the UI
+/// ticker reaches the display only after its disk work (log flush, session
+/// save, drive walk) and a stalled disk must not keep a mode on screen that
+/// the user may be unable to read.
+bool SettingsDisplayTrialTick();
+
 /// The resolution the user confirmed with Keep (or that the session file
 /// carried in), for SessionRestoreSave's `display.mode=WxH` line. False
 /// when there is none; a mode that was applied but not confirmed is never

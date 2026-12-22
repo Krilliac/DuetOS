@@ -2205,7 +2205,16 @@ bool SettingsDisplaySelfTestPassed()
 
 bool SettingsDisplayRevertTick()
 {
-    bool geometry_changed = RestoreSavedModeTick();
+    // The resolution owed after boot, then the trial's return (which the
+    // win-timer task normally got to first).
+    const bool restored = RestoreSavedModeTick();
+    const bool returned = SettingsDisplayTrialTick();
+    return restored || returned;
+}
+
+bool SettingsDisplayTrialTick()
+{
+    bool geometry_changed = false;
     if (!g_pending)
         return geometry_changed;
     if (::duetos::arch::TimerTicks() < g_revert_deadline_ticks)
