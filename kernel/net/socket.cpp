@@ -1478,20 +1478,21 @@ bool SocketListen(u32 idx, u32 backlog)
         sync::SpinLockRelease(g_sock_lock, flags);
         return true;
     }
+    if (StreamSocketBusyLocked(s))
+    {
+        // Connected, or still holding a TCB: the listener TCBs would
+        // overwrite s.tcb / s.tcb6 and leak the old reference. A connected
+        // AF_UNIX socket must not take clients either.
+        // Both listen() callers map false to EINVAL, which is what POSIX
+        // and Linux return for listen() on a connected socket.
+        sync::SpinLockRelease(g_sock_lock, flags);
+        return false;
+    }
     if (s.family == kSocketDomainUnix)
     {
         s.listening = true;
         sync::SpinLockRelease(g_sock_lock, flags);
         return true;
-    }
-    if (StreamSocketBusyLocked(s))
-    {
-        // Connected, or still holding a TCB: the listener TCBs would
-        // overwrite s.tcb / s.tcb6 and leak the old reference.
-        // Both listen() callers map false to EINVAL, which is what POSIX
-        // and Linux return for listen() on a connected socket.
-        sync::SpinLockRelease(g_sock_lock, flags);
-        return false;
     }
     const bool is_v6 = s.is_ipv6;
     const bool v6_only = s.ipv6_v6only;

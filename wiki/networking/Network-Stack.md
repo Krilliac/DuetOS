@@ -558,7 +558,7 @@ throughput display.
   another IPv4-reachable listener already serves the port, and a wire
   listener cannot take a port a TCB-less listener serves. A stream socket that listens, is
   connected or holds a TCB refuses a further `connect()` / `listen()`, so no
-  TCB is ever overwritten and leaked; an `AF_UNIX` stream `connect()` refuses
+  TCB is ever overwritten and leaked; an `AF_UNIX` stream socket refuses both
   the same way, so no pipe pair is lost either. `listen()` reports EINVAL as
   POSIX does, but the bool `SocketConnect{,V6,Unix}` result makes `connect()`
   report ENETDOWN / ECONNREFUSED instead of EISCONN (GAP). `SocketConnectV6` runs

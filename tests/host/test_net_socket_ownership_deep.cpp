@@ -607,6 +607,33 @@ void TestSecondConnectIsRefused(Loop kind)
     CHECK(LivePipes() == before);
 }
 
+// listen() on a connected AF_UNIX stream socket is EINVAL, as on Linux; before
+// connect() and on a listener it succeeds.
+void TestConnectedUnixSocketCannotListen()
+{
+    constexpr char kClientPath[] = "/tmp/client";
+    const i32 listener = SocketAllocForOwner(kSocketDomainUnix, kSocketTypeStream, kPidA);
+    const i32 client = SocketAllocForOwner(kSocketDomainUnix, kSocketTypeStream, kPidA);
+    CHECK(listener >= 0 && client >= 0);
+    if (listener < 0 || client < 0)
+        return;
+    const u32 lis = static_cast<u32>(listener);
+    const u32 cli = static_cast<u32>(client);
+    CHECK(LoopListen(Loop::Unix, lis));
+    CHECK(SocketListen(lis, 1));
+    CHECK(SocketBindUnix(cli, kClientPath, sizeof(kClientPath) - 1));
+    CHECK(LoopConnect(Loop::Unix, cli));
+    CHECK(!SocketListen(cli, 4));
+    const i32 child = SocketAcceptNonblocking(lis, nullptr, nullptr);
+    CHECK(child >= 0);
+    CHECK(!SocketListen(cli, 4));
+    const i32 third = SocketAllocForOwner(kSocketDomainUnix, kSocketTypeStream, kPidA);
+    CHECK(third >= 0 && !SocketConnectUnix(static_cast<u32>(third), kClientPath, sizeof(kClientPath) - 1));
+    for (const i32 idx : {third, child, client, listener})
+        if (idx >= 0)
+            SocketRelease(static_cast<u32>(idx));
+}
+
 // The same with the pool lock dropped inside the connect: another thread
 // connects the same socket, or makes it a listener, before the commit.
 Loop g_rival_kind = Loop::V4;
@@ -957,6 +984,7 @@ int main()
         TestConnectRefusesARivalCommit(kind, ListenOnTheSameSocketFirst);
         TestTwoThreadsConnectOneSocket(kind);
     }
+    TestConnectedUnixSocketCannotListen();
     TestDatagramReconnectStaysLegal();
     TestRefusalReason();
     TestDnsReceiptIsolation();
