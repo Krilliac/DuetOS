@@ -712,7 +712,7 @@ u32 DrainRx(NetState& state, u32 budget)
             // No checksum/GSO/mergeable-buffer feature is negotiated. Treat
             // nonzero offload metadata as a hostile device completion rather
             // than handing an incomplete frame to the shared stack.
-            if (contract::HeaderIsSupported(header))
+            if (contract::ReceivedHeaderIsSupported(header))
             {
                 // No driver lock is held across stack ingress.
                 stack::NetStackInjectRx(state.stack_binding, state.rx_buffer_virt[head] + sizeof(contract::NetHeader),

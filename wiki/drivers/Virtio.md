@@ -240,6 +240,10 @@ still miss a runtime resize — revisit if a hot-resize workload appears.
   - TX: 2 descriptors per packet — 12-byte virtio-net header + frame body.
   - RX: 1 descriptor per slot, 2 KiB buffer (12-byte virtio-net header +
     up to 2036 bytes of Ethernet frame). 32 slots pre-posted at probe.
+  - The header is 12 bytes because `VIRTIO_F_VERSION_1` is always
+    negotiated: `num_buffers` is then present even without `MRG_RXBUF`.
+    Sent frames carry 0. Received frames must carry 0 or 1: the
+    specification asks for 1, QEMU before 10.0 does not write the field.
 - **Features negotiated**: `MAC` (use device-cfg MAC), `STATUS` (read
   link state), `MQ` (advertised; v0 still uses one queue pair).
 - **TX**: live via `VirtioNetTransmit` + the kernel net stack's owned

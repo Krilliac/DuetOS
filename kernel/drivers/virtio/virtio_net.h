@@ -25,11 +25,12 @@ struct NetHeader
     u16 gso_size;
     u16 checksum_start;
     u16 checksum_offset;
+    u16 num_buffers;
 };
-// VIRTIO_NET_F_MRG_RXBUF is deliberately not negotiated. Its num_buffers
-// field would extend this otherwise ten-byte header to twelve bytes and would
-// require a multi-descriptor reassembly path.
-static_assert(sizeof(NetHeader) == 10, "virtio-net header must match the non-MRG_RXBUF wire layout");
+// The driver always negotiates VIRTIO_F_VERSION_1, and with it num_buffers is
+// part of every header, sent or received, whether or not MRG_RXBUF was
+// negotiated (it is not). Only the legacy interface has the ten-byte form.
+static_assert(sizeof(NetHeader) == 12, "virtio-net header must match the VERSION_1 wire layout");
 
 enum class RxDisposition : u8
 {
@@ -103,6 +104,15 @@ constexpr bool HeaderIsSupported(const NetHeader& header)
 {
     return header.flags == 0 && header.gso_type == 0 && header.header_length == 0 && header.gso_size == 0 &&
            header.checksum_start == 0 && header.checksum_offset == 0;
+}
+
+// Without MRG_RXBUF a frame always fits one buffer. The specification has the
+// device store 1 in num_buffers; QEMU before 10.0 does not write the field and
+// leaves the zero the buffer was allocated with. Anything else claims a frame
+// this driver could only deliver in part.
+constexpr bool ReceivedHeaderIsSupported(const NetHeader& header)
+{
+    return HeaderIsSupported(header) && header.num_buffers <= 1;
 }
 
 constexpr bool SameTransport(const TransportFingerprint& lhs, const TransportFingerprint& rhs)
