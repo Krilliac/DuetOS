@@ -309,6 +309,12 @@ TaskCreateResult SchedCreate(TaskEntry entry, void* arg, const char*, TaskPriori
     return TaskCreateResult{true, 1};
 }
 
+// Replay and rasteriser loops poll this; nothing kills a host test's task.
+bool SchedCurrentTaskKillPending()
+{
+    return false;
+}
+
 } // namespace duetos::sched
 
 namespace duetos::drivers::gpu

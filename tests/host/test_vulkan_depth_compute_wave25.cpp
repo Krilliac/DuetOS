@@ -277,6 +277,12 @@ void SchedYield()
     std::this_thread::yield();
 }
 
+// Replay and rasteriser loops poll this; nothing kills a host test's task.
+bool SchedCurrentTaskKillPending()
+{
+    return false;
+}
+
 } // namespace duetos::sched
 
 namespace duetos::drivers::gpu
@@ -2152,10 +2158,62 @@ void TestComputeDispatchGroupCountSaturates()
     CheckZeroLeaks(live_before);
 }
 
+// vk-submit-unbounded-unkillable: a draw may only walk the vertices or indices its
+// bound buffer holds, whatever count the program passed.
+void TestDrawCountsClampToBoundBuffers()
+{
+    const int64_t live_before = g_live_kmallocs.load(std::memory_order_relaxed);
+    VkTestEnv env;
+    env.Init();
+    OffscreenTarget rt;
+    rt.Create(env.dev, 8u, 8u, gfx::internal::kVkFormatR8G8B8A8Unorm);
+
+    HostBuffer vb;
+    vb.Create(env.dev, 3u * 12u);
+    u8 vdata[3u * 12u]{};
+    WriteV1Vertex(vdata + 0, 0, 0, 0, 0xFFE0A040u);
+    WriteV1Vertex(vdata + 12, 8, 0, 0, 0xFFE0A040u);
+    WriteV1Vertex(vdata + 24, 0, 8, 0, 0xFFE0A040u);
+    vb.Upload(env.dev, vdata, sizeof(vdata));
+    HostBuffer ib;
+    ib.Create(env.dev, 8u);
+    const u8 idata[8] = {0u, 0u, 1u, 0u, 2u, 0u, 0u, 0u}; // four u16 indices, one triangle
+    ib.Upload(env.dev, idata, sizeof(idata));
+
+    gfx::internal::RasterState st{};
+    st.rt_image = rt.img;
+    st.vertex_buffer = vb.buf;
+    st.topology = 3u;
+    st.vertex_format = 1u;
+    st.index_buffer = ib.buf;
+    st.index_type = gfx::VkIndexType::Uint16;
+    st.has_index_buffer = true;
+
+    // g_triangles_drawn counts the triangles the rasteriser walks.
+    u32 before = gfx::internal::TrianglesDrawnCount();
+    gfx::internal::RasterizeDuetDraw(st, 0u, 3000000u);
+    EXPECT_EQ(gfx::internal::TrianglesDrawnCount() - before, 1u);
+    before = gfx::internal::TrianglesDrawnCount();
+    gfx::internal::RasterizeDuetDrawIndexed(st, 0u, 3000000u, 0);
+    EXPECT_EQ(gfx::internal::TrianglesDrawnCount() - before, 1u);
+    // A start past the end draws nothing and must not wrap round to vertex 0.
+    before = gfx::internal::TrianglesDrawnCount();
+    gfx::internal::RasterizeDuetDraw(st, 0xFFFFFFFFu, 3000000u);
+    gfx::internal::RasterizeDuetDrawIndexed(st, 0xFFFFFFFFu, 3000000u, 0);
+    EXPECT_EQ(gfx::internal::TrianglesDrawnCount() - before, 0u);
+
+    ib.Destroy(env.dev);
+    vb.Destroy(env.dev);
+    rt.Destroy(env.dev);
+    env.Destroy();
+    EXPECT_EQ(g_live_kmallocs.load(std::memory_order_relaxed), live_before);
+}
+
 } // namespace
 
 int main()
 {
+    TestDrawCountsClampToBoundBuffers();
     TestAllEightDepthCompareOpsAndWriteEnable();
     TestStencilOpsMaskingAndDepthInteraction();
     TestColorBlendOpsAndFactors();

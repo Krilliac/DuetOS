@@ -221,6 +221,12 @@ void SchedYield()
     std::this_thread::yield();
 }
 
+// Replay and rasteriser loops poll this; nothing kills a host test's task.
+bool SchedCurrentTaskKillPending()
+{
+    return false;
+}
+
 } // namespace duetos::sched
 
 namespace duetos::drivers::gpu

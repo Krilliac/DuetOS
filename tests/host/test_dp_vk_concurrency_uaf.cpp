@@ -900,6 +900,66 @@ void TestVkFreeWithRefusedUnmapIsRetried()
     }
 }
 
+// vk-submit-unbounded-unkillable: a submit replays on the calling thread inside
+// the syscall, so it has to notice that its task is being killed.
+void TestVkSubmitStopsForPendingKill()
+{
+    VkFixture fx{};
+    fx.Init();
+
+    gfx::VkCommandBuffer cb = 0;
+    EXPECT_EQ(gfx::VkAllocateCommandBuffers(fx.dev, fx.cpool, 1u, &cb), gfx::VkResult::Success);
+    EXPECT_EQ(gfx::VkBeginCommandBuffer(cb), gfx::VkResult::Success);
+    for (u32 i = 0u; i < 1024u; ++i)
+        EXPECT_EQ(gfx::VkCmdDraw(cb, 3u, 1u, 0u, 0u), gfx::VkResult::Success);
+    EXPECT_EQ(gfx::VkEndCommandBuffer(cb), gfx::VkResult::Success);
+
+    const u32 replayed_before = gfx::internal::CommandReplayedCount();
+    g_kill_polls.store(0u, std::memory_order_relaxed);
+    g_kill_from_call.store(3u, std::memory_order_relaxed);
+    EXPECT_NE(gfx::VkQueueSubmit(fx.queue, 1u, &cb, 0u), gfx::VkResult::Success);
+    g_kill_from_call.store(0u, std::memory_order_relaxed);
+    EXPECT_TRUE(g_kill_polls.load(std::memory_order_relaxed) >= 3u);
+    EXPECT_TRUE(gfx::internal::CommandReplayedCount() - replayed_before < 10u);
+
+    // Not killed: the same buffer still replays in full.
+    const u32 replayed_full = gfx::internal::CommandReplayedCount();
+    EXPECT_EQ(gfx::VkQueueSubmit(fx.queue, 1u, &cb, 0u), gfx::VkResult::Success);
+    EXPECT_EQ(gfx::internal::CommandReplayedCount() - replayed_full, 1024u);
+
+    // A dispatch is one tape op with up to 65536 invocations: polled per workgroup.
+    const std::vector<u32> cs_words = BuildSsboWriteComputeShader();
+    gfx::VkShaderModule cs = 0;
+    gfx::VkPipeline cpipe = 0;
+    EXPECT_EQ(gfx::VkCreateShaderModule(fx.dev, cs_words.data(), cs_words.size() * 4u, &cs), gfx::VkResult::Success);
+    EXPECT_EQ(gfx::VkCreateComputePipeline(fx.dev, fx.layout, cs, &cpipe), gfx::VkResult::Success);
+    EXPECT_EQ(gfx::VkBeginCommandBuffer(cb), gfx::VkResult::Success);
+    EXPECT_EQ(gfx::VkCmdBindPipeline(cb, gfx::VkPipelineBindPoint::Compute, cpipe), gfx::VkResult::Success);
+    EXPECT_EQ(gfx::VkCmdDispatch(cb, 1024u, 1u, 1u), gfx::VkResult::Success);
+    EXPECT_EQ(gfx::VkEndCommandBuffer(cb), gfx::VkResult::Success);
+    g_kill_polls.store(0u, std::memory_order_relaxed);
+    g_kill_from_call.store(20u, std::memory_order_relaxed);
+    EXPECT_NE(gfx::VkQueueSubmit(fx.queue, 1u, &cb, 0u), gfx::VkResult::Success);
+    g_kill_from_call.store(0u, std::memory_order_relaxed);
+    EXPECT_TRUE(g_kill_polls.load(std::memory_order_relaxed) >= 20u);
+    EXPECT_TRUE(g_kill_polls.load(std::memory_order_relaxed) < 40u);
+
+    // A secondary may not execute command buffers: one that names itself would
+    // recurse in the replay until the kernel stack runs out.
+    gfx::VkCommandBuffer sec = 0;
+    EXPECT_EQ(gfx::VkAllocateCommandBuffers2(fx.dev, fx.cpool, gfx::VkCommandBufferLevel::Secondary, 1u, &sec),
+              gfx::VkResult::Success);
+    EXPECT_EQ(gfx::VkBeginCommandBuffer(sec), gfx::VkResult::Success);
+    EXPECT_NE(gfx::VkCmdExecuteCommands(sec, 1u, &sec), gfx::VkResult::Success);
+
+    // The aborted submits released every pin: teardown leaves nothing behind.
+    const gfx::VkCommandBuffer both[2] = {cb, sec};
+    EXPECT_EQ(gfx::VkFreeCommandBuffers(fx.dev, fx.cpool, 2u, both), gfx::VkResult::Success);
+    gfx::VkDestroyPipeline(fx.dev, cpipe);
+    gfx::VkDestroyShaderModule(fx.dev, cs);
+    fx.Teardown();
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -917,6 +977,8 @@ int main(int argc, char** argv)
         TestVkCrossProcessRetiringMemoryIsolation();
     if (want("free_refused_unmap"))
         TestVkFreeWithRefusedUnmapIsRetried();
+    if (want("submit_kill"))
+        TestVkSubmitStopsForPendingKill();
 
     return duetos_host_test::finish_main("dp_vk_concurrency_uaf");
 }
