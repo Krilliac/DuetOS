@@ -141,6 +141,105 @@ void TestEveryThemeEveryState()
     EXPECT_TRUE(gradient_faces > 0);
 }
 
+// Minimize, maximize and close on the flat themes: a graphic needs 3:1 on its
+// own box (WCAG 2.x, 1.4.11). White stays wherever it reaches that.
+void TestFlatTitlebarGlyphs()
+{
+    constexpr double kMinGraphic = 3.0;
+    u32 flat_themes = 0;
+    for (u32 i = 0; i < static_cast<u32>(ThemeId::kCount); ++i)
+    {
+        FixSetTheme(static_cast<ThemeId>(i));
+        const Theme& t = ThemeCurrent();
+        if (ThemeTactilityEffective() && t.glass_alpha != 0 && t.glass_alpha != 255)
+        {
+            continue;
+        }
+        ++flat_themes;
+        for (const u32 title : t.role_title)
+        {
+            for (const auto kind :
+                 {TitlebarButtonKind::Minimize, TitlebarButtonKind::Maximize, TitlebarButtonKind::Close})
+            {
+                for (const bool hovered : {false, true})
+                {
+                    const TitlebarButtonVisual v =
+                        ComputeAuroraTitlebarButtonVisual(kind, false, hovered, title, t.window_close, 0);
+                    EXPECT_TRUE(v.paint_fill);
+                    EXPECT_FALSE(v.alpha_blend_fill);
+                    const double ratio = FixContrast(v.glyph_rgb, v.fill_color);
+                    if (ratio < kMinGraphic)
+                    {
+                        std::fprintf(stderr,
+                                     "unreadable title bar button: theme %s, kind %u%s: %06X on %06X is %.2f:1\n",
+                                     FixThemeName(i), static_cast<u32>(kind), hovered ? ", hovered" : "",
+                                     v.glyph_rgb & 0x00FFFFFFU, v.fill_color & 0x00FFFFFFU, ratio);
+                    }
+                    EXPECT_TRUE(ratio >= kMinGraphic);
+                    if (FixContrast(0x00FFFFFF, v.fill_color) >= kMinGraphic + 0.01)
+                    {
+                        EXPECT_TRUE((v.glyph_rgb & 0x00FFFFFFU) == 0x00FFFFFFU);
+                    }
+                }
+            }
+        }
+    }
+    EXPECT_TRUE(flat_themes >= 4);
+}
+
+// The small text beside a window title (Kernel Log: "/syslog | live") on the
+// title bars of the flat themes.
+void TestFlatSubtitle()
+{
+    u32 seen = 0;
+    for (u32 i = 0; i < static_cast<u32>(ThemeId::kCount); ++i)
+    {
+        FixSetTheme(static_cast<ThemeId>(i));
+        const Theme& t = ThemeCurrent();
+        if (ThemeTactilityEffective() && t.glass_alpha != 0 && t.glass_alpha != 255)
+        {
+            continue;
+        }
+        for (const u32 title : t.role_title)
+        {
+            g_windows[0] = {};
+            g_windows[0].chrome =
+                WindowChrome{20, 20, 360, 200, t.window_border, title, t.role_client[0], t.window_close, 0};
+            g_windows[0].title = "Log";
+            g_windows[0].mut_subtitle[0] = 's';
+            g_windows[0].alive = true;
+            g_windows[0].visible = true;
+            g_windows[0].opacity = 255;
+            g_z_order[0] = 0;
+            g_z_order_count = 1;
+            g_active_window = 0;
+            g_widget_count = 0;
+            FixStripes();
+            WindowDrawAllOrdered();
+            u32 texts = 0;
+            u32 ink = 0;
+            for (const PaintCall& c : g_calls)
+            {
+                if (c.kind == PaintKind::Text)
+                {
+                    ++texts;
+                    ink = c.c0; // the subtitle comes after the title
+                }
+            }
+            EXPECT_TRUE(texts == 2);
+            const double ratio = FixContrast(ink, title);
+            if (ratio < kMinRatio)
+            {
+                std::fprintf(stderr, "unreadable subtitle: theme %s: %06X on %06X is %.2f:1\n", FixThemeName(i),
+                             ink & 0x00FFFFFFU, title & 0x00FFFFFFU, ratio);
+            }
+            EXPECT_TRUE(ratio >= kMinRatio);
+            ++seen;
+        }
+    }
+    EXPECT_TRUE(seen > 0);
+}
+
 // contrast.h (ContrastRatioX1000, PickReadableInk) against the floating-point oracle.
 static_assert(ContrastRatioX1000(0x00000000, 0x00FFFFFF) == 21000);
 static_assert(ContrastRatioX1000(0x00FFFFFF, 0x00000000) == 21000);
@@ -243,6 +342,8 @@ void TestContrastHelper()
 int main()
 {
     TestEveryThemeEveryState();
+    TestFlatTitlebarGlyphs();
+    TestFlatSubtitle();
     TestContrastHelper();
     return ::duetos_host_test::finish_main("button_ink_contrast");
 }
