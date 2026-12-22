@@ -1056,7 +1056,11 @@ void TestEveryCallByKindOfIndex()
     EXPECT_EQ(PipeWriteKernel(marked, text, 4, new_mark), 4);
     EXPECT_EQ(PipeReadKernel(after, got, sizeof(got), old_mark), 0);
     EXPECT_EQ(PipeReadKernel(before, got, sizeof(got), new_mark), 0); // the token still counts
-    EXPECT_EQ(PipeReadKernel(after, got, sizeof(got), new_mark), 4);
+    // A regression has emptied the ring by now, and this read would park for ever.
+    const bool kept = PipeBytesReady(after) == 4;
+    EXPECT_TRUE(kept);
+    if (kept)
+        EXPECT_EQ(PipeReadKernel(after, got, sizeof(got), new_mark), 4);
     EXPECT_EQ(PipeFlush(marked, new_mark), 0);
     PipeReleaseRead(before);
     PipeReleaseRead(after);
