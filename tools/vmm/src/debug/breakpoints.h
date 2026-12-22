@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <iterator>
 #include <map>
+#include <vector>
 
 namespace duetos::vmm::debug
 {
@@ -23,6 +24,27 @@ struct GuestCode
     // Host byte behind `gpa`; nullptr when no guest RAM is there.
     virtual uint8_t* Byte(uint64_t gpa) const = 0;
 };
+
+// One loaded segment of the kernel image: linked at `gva`, loaded at `gpa`.
+struct ImageSegment
+{
+    uint64_t gva = 0;
+    uint64_t gpa = 0;
+    uint64_t bytes = 0;
+};
+
+// Guest virtual -> guest physical. `walk(gva, gpa)` asks the guest's page
+// tables and is not used while paging is off.
+template <typename Walk>
+bool ResolveGva(bool pagingOn, const std::vector<ImageSegment>& /*image*/, uint64_t gva, uint64_t& gpa, Walk&& walk)
+{
+    if (!pagingOn)
+    {
+        gpa = gva;
+        return gva < (1ull << 32);
+    }
+    return walk(gva, gpa);
+}
 
 enum class BpState
 {

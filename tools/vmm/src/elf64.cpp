@@ -83,6 +83,10 @@ LoadedImage LoadElf64(const std::string& path, GuestMemory& mem)
     img.entry     = pe.entry;
     img.lowPaddr  = pe.lowPaddr;
     img.highPaddr = pe.highPaddr;
+    for (const LoadSegment& seg : pe.segments)
+    {
+        img.segments.push_back({seg.vaddr, seg.paddr, seg.memsz});
+    }
     return img;
 }
 

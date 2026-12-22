@@ -75,10 +75,10 @@ Vmm::Vmm(VmConfig cfg) : m_cfg(std::move(cfg)), m_part(/*cpuCount=*/1)
                 vpci.Complete() ? "api present; device assignment not implemented (GAP)" : "api absent on this host");
 
     m_mem = std::make_unique<GuestMemory>(m_part, m_cfg.ramBytes);
-    m_code = std::make_unique<LiveGuestCode>(m_part, *m_mem);
-    m_hostBridge = std::make_unique<HostBridge>(*m_code);
 
     LoadedImage img = LoadElf64(m_cfg.kernelPath, *m_mem);
+    m_code = std::make_unique<LiveGuestCode>(m_part, *m_mem, img.segments);
+    m_hostBridge = std::make_unique<HostBridge>(*m_code);
     std::printf("[vmm] kernel: entry=0x%llx load=[0x%llx,0x%llx)\n", (unsigned long long)img.entry,
                 (unsigned long long)img.lowPaddr, (unsigned long long)img.highPaddr);
 

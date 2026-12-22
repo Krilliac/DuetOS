@@ -124,7 +124,7 @@ bool ParseElf64(const uint8_t* buf, size_t size, ParsedElf& out,
             return false;
         }
 
-        out.segments.push_back({ph.offset, ph.paddr, ph.filesz, ph.memsz});
+        out.segments.push_back({ph.offset, ph.paddr, ph.filesz, ph.memsz, ph.vaddr});
         if (ph.paddr < out.lowPaddr)
         {
             out.lowPaddr = ph.paddr;
