@@ -169,6 +169,13 @@ def main() -> None:
 
     seeds["eval.bin"] = eval_tables()
 
+    # A method behind 20 names. fuzz_aml_eval runs 16 objects per input and
+    # byte 9 (the checksum) picks them: 1 = from the 17th on.
+    late = b"".join(name_byte(f"N{i:03d}", i) for i in range(20))
+    late = bytearray(build(late + method("LATE", 0, b"\xa4\x72\x0a\x05\x0a\x03\x00")))
+    late[9] = 1
+    seeds["late_method.bin"] = bytes(late)
+
     for name, data in seeds.items():
         open(os.path.join(out, name), "wb").write(data)
     print(f"seeded {out}: {len(os.listdir(out))} files")

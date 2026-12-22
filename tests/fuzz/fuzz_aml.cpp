@@ -125,7 +125,8 @@ bool RegionIo(void*, bool write, duetos::u64 address, duetos::u32, duetos::u64* 
     return true;
 }
 
-void EvaluateAll(duetos::u32 entries)
+// Runs 16 objects, one slow table must not eat the run. `window` says which 16.
+void EvaluateSome(duetos::u32 entries, duetos::u32 window)
 {
     using namespace duetos::acpi;
     static const bool ready = []
@@ -142,7 +143,7 @@ void EvaluateAll(duetos::u32 entries)
     duetos::u32 count = 0;
     for (duetos::u32 i = 0; i < entries && i < 16; ++i)
     {
-        const AmlNamespaceEntry* const e = AmlNamespaceEntryAt(i);
+        const AmlNamespaceEntry* const e = AmlNamespaceEntryAt((window * 16 + i) % entries);
         if (e == nullptr)
             continue;
         (void)AmlEvaluate(e->path, args, 2, &out);
@@ -196,7 +197,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
         (void)AmlNameValue(e, &nval, &nval_len);
     }
 #ifdef DUETOS_FUZZ_AML_EVAL
-    EvaluateAll(n);
+    EvaluateSome(n, data[9]); // the header checksum, which nothing here reads
 #endif
     (void)AmlRegionCount();
     (void)AmlFieldCount();

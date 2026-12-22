@@ -619,10 +619,12 @@ $(BIN)/fuzz_aml: fuzz_aml.cpp $(KERNEL)/acpi/aml.cpp \
 		$(BIN)/libduetos_aml_fuzz.a | $(BIN)
 	$(CXX) $(CXXFLAGS) -DDUETOS_FIX_JOURNAL_OFF $^ -o $@
 
-# The same tables, then every method and name run by the AML interpreter.
+# The same tables, then 16 of their objects run by the AML interpreter, with an
+# eighth of the step limit: a table of endless loops takes 10 s otherwise.
 $(BIN)/fuzz_aml_eval: fuzz_aml.cpp $(KERNEL)/acpi/aml.cpp $(KERNEL)/acpi/aml_eval.cpp \
 		$(BIN)/libduetos_aml_fuzz.a | $(BIN)
-	$(CXX) $(CXXFLAGS) -DDUETOS_FIX_JOURNAL_OFF -DDUETOS_FUZZ_AML_EVAL $^ -o $@
+	$(CXX) $(CXXFLAGS) -DDUETOS_FIX_JOURNAL_OFF -DDUETOS_FUZZ_AML_EVAL \
+		-DDUETOS_AML_MAX_EVAL_STEPS=250000u $^ -o $@
 
 # --- EC public-key (SEC1 point) parser ---------------------------
 #
