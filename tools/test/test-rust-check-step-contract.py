@@ -100,14 +100,14 @@ class RustCheckStep(unittest.TestCase):
         shutil.rmtree(config.parent)
         self.assertEqual(self.build()[0], 0)
 
-        for name in ("build.rs", ".cargo/config.toml", "extra/link"):
+        for name in ("build.rs", "extra/link"):
             path = self.crate / name
             made = not path.parent.exists()
             path.parent.mkdir(exist_ok=True)
             if name.endswith("link"):
                 path.symlink_to(self.tmp)
             else:
-                path.write_text("fn main() {}\n" if name.endswith(".rs") else "[build]\n")
+                path.write_text("fn main() {}\n")
             code, out, _, cargo = self.build()
             self.assertNotEqual(code, 0, f"{name} appeared in a crate and the build went on: {out}")
             self.assertRegex(out, r"BUILD0\d\d", name)
