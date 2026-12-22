@@ -463,6 +463,31 @@ void TestNoPskFallbackBesideOtherWpa3Akms()
     EXPECT_TRUE(JoinedBssid(rig.wdev, 1));
 }
 
+// The security label looks at the whole AKM list, and only at suites with the
+// standard's OUI.
+void TestSecurityLabelOfLongAkmLists()
+{
+    struct Case
+    {
+        Rsn rsn;
+        WirelessSecurity label;
+    };
+    Case cases[] = {
+        {MakeRsn(0, {kAkmPsk, kAkmFtPsk, kAkmPskSha256, kAkmTdls, kAkmOwe}), WirelessSecurity::Wpa3},
+        {MakeRsn(0, {kAkmPsk, kAkmFtPsk, kAkmPskSha256, kAkmTdls, kAkm8021x}), WirelessSecurity::Wpa2Ent},
+        {MakeRsn(0, {kAkmPsk, kAkmFtPsk, kAkmPskSha256, kAkmSae, kAkmFils}), WirelessSecurity::Wpa3Ent},
+        {MakeRsn(0, {kAkmPsk, kAkmFtPsk, kAkmPskSha256, kAkmTdls, kAkmApPeerKey}), WirelessSecurity::Wpa2},
+        {MakeRsn(0, {kAkmPsk, kAkm8021x}), WirelessSecurity::Wpa2},
+    };
+    cases[4].rsn.ie[20] = 0x50; // the second suite becomes a vendor's 00-50-AC:1
+    for (const Case& c : cases)
+    {
+        Rig& rig = FreshRig();
+        DeliverNamed(&rig.wdev, "home", 1, &c.rsn);
+        EXPECT_EQ(rig.wdev.scan_results[0].security, c.label);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The scan table and the end of a scan
 // ---------------------------------------------------------------------------
@@ -593,6 +618,61 @@ void TestStoredEntryIsNotWeakened()
     }
 }
 
+// A forged beacon can copy the address and the name of the real access point.
+// One that offers PSK beside WPA3 must not take the place of a WPA3 element
+// that leaves no PSK to join with, whichever is heard last.
+void TestCopiedBssidDoesNotOpenPsk()
+{
+    const u16 pmf_required = kRsnCapMfpr | kRsnCapMfpc;
+    struct Case
+    {
+        bool driver_verifies_pmf;
+        Rsn real;
+        Rsn forged;
+    };
+    const Rsn psk_sae = MakeRsn(0, {kAkmPsk, kAkmSae});
+    const Case kCases[] = {
+        {false, MakeRsn(pmf_required, kAkmSae), psk_sae},
+        {false, MakeRsn(pmf_required, kAkmFtSae), psk_sae},
+        {false, MakeRsn(pmf_required, kAkmSaeExtKey), psk_sae},
+        {false, MakeRsn(pmf_required, kAkmFtSaeExtKey), psk_sae},
+        // Lists PSK too, but demands the PMF this driver cannot do.
+        {false, MakeRsn(pmf_required, {kAkmPsk, kAkmSae}), psk_sae},
+        {true, MakeRsn(pmf_required, kAkmFtSae), MakeRsn(0, {kAkmPsk, kAkmFtSae})},
+        {true, MakeRsn(pmf_required, kAkmSaeExtKey), MakeRsn(0, {kAkmPsk, kAkmSaeExtKey})},
+        {true, MakeRsn(pmf_required, kAkmFtSaeExtKey), MakeRsn(kRsnCapMfpc, {kAkmPskSha256, kAkmFtSaeExtKey})},
+    };
+    for (const Case& c : kCases)
+    {
+        for (const bool forged_first : {false, true})
+        {
+            for (const bool name_the_bssid : {false, true})
+            {
+                Rig& rig = FreshRig();
+                rig.wdev.ops.verifies_mgmt_protection = c.driver_verifies_pmf;
+                DeliverNamed(&rig.wdev, "home", 2, forged_first ? &c.forged : &c.real);
+                DeliverNamed(&rig.wdev, "home", 2, forged_first ? &c.real : &c.forged);
+                MlmeConnectRequest req = JoinRequest("home", kPass);
+                if (name_the_bssid)
+                    std::memcpy(req.desired_bssid, rig.wdev.scan_results[0].bssid, 6);
+                auto r = MlmeConnect(&rig.wdev, req);
+                EXPECT_FALSE(r.has_value());
+                if (!r.has_value())
+                    EXPECT_EQ(r.error(), ErrorCode::Unsupported);
+                EXPECT_EQ(rig.assoc_calls, 0u);
+            }
+        }
+    }
+
+    // A real network in transition mode is still joined with WPA2-PSK by a
+    // driver without SAE.
+    Rig& rig = FreshRig();
+    DeliverNamed(&rig.wdev, "home", 2, &psk_sae);
+    DeliverNamed(&rig.wdev, "home", 2, &psk_sae);
+    EXPECT_TRUE(MlmeConnect(&rig.wdev, JoinRequest("home", kPass)).has_value());
+    EXPECT_EQ(rig.wdev.active_akm, EapolAkmSuite::Psk);
+}
+
 Rsn g_scan_rsn;
 u32 g_scan_id;
 
@@ -654,6 +734,33 @@ void TestDirectedScanKeepsEveryWpa3Akm()
         EXPECT_TRUE(HasBssid(rig.wdev, 200));
         EXPECT_FALSE(MlmeConnect(&rig.wdev, JoinRequest("home", kPass)).has_value());
         EXPECT_EQ(rig.assoc_calls, 0u);
+    }
+}
+
+// A flood of strong forged entries that offer PSK beside SAE must not push the
+// one entry out that says the wanted network is WPA3 only.
+void TestDirectedScanKeepsWpa3OnlyEntryInFlood()
+{
+    const Rsn forged = MakeRsn(0, {kAkmPsk, kAkmSae});
+    for (const u8 akm : {kAkmSae, kAkmFtSae, kAkmSaeExtKey, kAkmFtSaeExtKey})
+    {
+        for (const bool real_first : {true, false})
+        {
+            Rig& rig = FreshRig();
+            const Rsn real = MakeRsn(kRsnCapMfpr | kRsnCapMfpc, akm);
+            WirelessScanRequest req{};
+            std::strcpy(req.ssid_filter, "home");
+            WirelessScanBegin(&rig.wdev, req);
+            if (real_first)
+                DeliverNamed(&rig.wdev, "home", 200, &real, -85);
+            for (u32 i = 0; i < 2u * kWdevMaxScanResults; ++i)
+                DeliverNamed(&rig.wdev, "home", static_cast<u8>(i), &forged, -30);
+            if (!real_first)
+                DeliverNamed(&rig.wdev, "home", 200, &real, -85);
+            EXPECT_TRUE(HasBssid(rig.wdev, 200));
+            EXPECT_FALSE(MlmeConnect(&rig.wdev, JoinRequest("home", kPass)).has_value());
+            EXPECT_EQ(rig.assoc_calls, 0u);
+        }
     }
 }
 
@@ -815,11 +922,14 @@ int main()
     TestSaePreferredOverPsk();
     TestNoPskFallbackBesideWpa3OnlyAp();
     TestNoPskFallbackBesideOtherWpa3Akms();
+    TestSecurityLabelOfLongAkmLists();
     TestStrongNetworkReplacesWeakest();
     TestStrongerApOfSameNetworkIsJoined();
     TestStoredEntryIsNotWeakened();
+    TestCopiedBssidDoesNotOpenPsk();
     TestDirectedScanKeepsWantedNetwork();
     TestDirectedScanKeepsEveryWpa3Akm();
+    TestDirectedScanKeepsWpa3OnlyEntryInFlood();
     TestScanWaitsForTheWholeScan();
     TestLateCompletionOfAnEarlierScan();
     TestNonAsciiNetworkIsJoined();
