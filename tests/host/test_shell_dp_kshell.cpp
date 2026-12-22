@@ -101,6 +101,7 @@ struct SpawnRecord
     std::string kind;
     duetos::core::CapSet caps{0};
     duetos::core::CapSet ceiling{0};
+    duetos::u64 mount = 0; // incarnation of the volume the program is on
 };
 std::vector<SpawnRecord> g_spawns;
 duetos::core::Process g_fake_child{};
@@ -357,9 +358,9 @@ u64 SpawnElfLinux(const char*, const u8*, u64, CapSet caps, const fs::RamfsNode*
     return 101;
 }
 u64 SpawnPeFromFat32(const char*, u32, const char*, CapSet caps, const fs::RamfsNode*, u64, u64, CapSet cap_ceiling,
-                     SpawnPrepareCallback prepare, void* prepare_context, const char*, u64*, u64)
+                     SpawnPrepareCallback prepare, void* prepare_context, const char*, u64*, u64 origin_incarnation)
 {
-    g_spawns.push_back({"pe-fat32", caps, cap_ceiling});
+    g_spawns.push_back({"pe-fat32", caps, cap_ceiling, origin_incarnation});
     if (prepare != nullptr && !prepare(&g_fake_child, prepare_context))
         return 0;
     return 202;
@@ -511,6 +512,7 @@ bool Fat32LookupPath(const Volume*, const char* path, DirEntry* out)
     std::strncpy(out->name, "APP.EXE", sizeof(out->name) - 1);
     out->attributes = 0x20;
     out->size_bytes = static_cast<u32>(g_fat_pe_bytes.size());
+    out->mount_incarnation = 7;
     return true;
 }
 i64 Fat32ReadAt(const Volume*, const DirEntry*, u64 off, void* out, u64 len)
@@ -668,6 +670,7 @@ bool LoadShellElfBytes(const char*, u8** out_buf, u64* out_len)
 #include "dp_ks_strip_fat_prefix.inc"
 #include "dp_ks_format_pe_cmdline.inc"
 #include "dp_ks_spawn_external_stage.inc"
+#include "dp_ks_cmd_peexec.inc"
 
 // --- shell_filesystem.cpp ---
 #include "dp_ks_cmd_cat.inc"
@@ -828,7 +831,15 @@ void TestPipedPeexecCaps()
         EXPECT_FALSE(duetos::core::CapSetHas(g_spawns[0].ceiling, duetos::core::kCapFsWrite));
         EXPECT_EQ(g_spawns[0].caps.bits, duetos::core::CapSetUserLaunch().bits);
         EXPECT_EQ(g_spawns[0].ceiling.bits, duetos::core::CapSetUserLaunch().bits);
+        EXPECT_EQ(g_spawns[0].mount, 7u); // the volume whose header was checked
     }
+
+    // PEEXEC on its own
+    g_spawns.clear();
+    sh::CmdPeexec(2, argv_fat);
+    EXPECT_EQ(g_spawns.size(), 1u);
+    if (!g_spawns.empty())
+        EXPECT_EQ(g_spawns[0].mount, 7u);
 
     // Ramfs PE pipeline stage
     g_fat_pe_present = false;
