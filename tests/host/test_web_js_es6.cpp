@@ -23,6 +23,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 #include "arch/x86_64/serial.h"
 #include "debug/probes.h"
@@ -579,6 +580,29 @@ void TestLiteralForms()
     ExpectParseError("3in [];", __LINE__);
 }
 
+// A fractional literal is one correctly rounded division: `.5` used to read
+// back as 0.499999 because a quotient below 1 lost its last bit.
+void TestDecimals()
+{
+    CHECK_JS(".5+','+0.5+','+0.1+','+0.25+','+(1/10)+','+(5/8)+','+1.5e-1;", "0.5,0.5,0.1,0.25,0.1,0.625,0.15");
+    CHECK_JS("(.5===1/2)+','+(0.1===1/10)+','+(2.7===27/10)+','+(0.3===3/10);", "true,true,true,true");
+    u32 wrong = 0;
+    for (u32 a = 1; a <= 300; ++a)
+        for (u32 b = 1; b <= 300; ++b)
+        {
+            const float want = static_cast<float>(a) / static_cast<float>(b);
+            u32 wantBits = 0;
+            std::memcpy(&wantBits, &want, sizeof(wantBits));
+            if (core::Sf32Div(core::Sf32FromU32(a), core::Sf32FromU32(b)).bits != wantBits)
+                ++wrong;
+        }
+    if (wrong != 0)
+    {
+        std::fprintf(stderr, "FAIL: %u of 90000 soft-float quotients differ from IEEE-754 division\n", wrong);
+        ++g_failures;
+    }
+}
+
 } // namespace
 
 int main()
@@ -604,6 +628,7 @@ int main()
     TestNullish();
     TestOptionalChain();
     TestLiteralForms();
+    TestDecimals();
 
     if (g_failures != 0)
     {
