@@ -649,11 +649,50 @@ void TestNoPromptUnderAGate()
         g_deferred.busy = true;
         g_deferred_waiters.woken = 0;
         g_gate_up = gate;
-        EXPECT_TRUE(BrokerKbdReaderPumpDeferred());
+        // True only for a prompt: the reader drops the event it has in hand then.
+        EXPECT_EQ(BrokerKbdReaderPumpDeferred(), !gate);
         EXPECT_EQ(g_prompts_run, gate ? 0 : 1);
         EXPECT_TRUE(g_deferred.completed && g_deferred_waiters.woken == 1);
         EXPECT_EQ(g_deferred.result_ok, !gate);
         EXPECT_EQ(g_deferred.password[0] == '\0', gate);
+    }
+}
+
+// The keyboard reader around that pump. True when the event goes on.
+bool ReaderPasses(const KeyEvent& ev)
+{
+    struct
+    {
+    } window_keys;
+    const auto LetGoWindowKeys = [](auto&) {};
+    (void)ev;
+    // clang-format off
+    for (int once = 0; once < 1; ++once)
+    {
+#include "lg_bsp_reader_pump.inc"
+        (void)LetGoWindowKeys;
+        return true;
+    }
+    // clang-format on
+    return false;
+}
+
+// The request may be noticed on a key the user has just typed, before its own
+// wake-up event. At the gate that key is a character of the password.
+void TestTheGateKeepsTheKeyThatFoundARequest()
+{
+    using namespace duetos::security;
+    for (const bool gate : {true, false})
+    {
+        ResetDoubles();
+        g_gate_up = gate;
+        g_deferred = {};
+        EXPECT_TRUE(ReaderPasses(Press('p'))); // nothing asked
+        g_deferred.busy = true;
+        EXPECT_EQ(ReaderPasses(Press('p')), gate);
+        EXPECT_TRUE(g_deferred.completed);
+        EXPECT_TRUE(ReaderPasses(Press('w'))); // the request is answered
+        EXPECT_EQ(g_prompts_run, gate ? 0 : 1);
     }
 }
 
@@ -663,6 +702,7 @@ int main()
 {
     TestAGateEndsThePrompt();
     TestNoPromptUnderAGate();
+    TestTheGateKeepsTheKeyThatFoundARequest();
     TestGuiPromptWithoutSak();
     TestGuiPromptSakPromotesAndRestarts();
     TestGuiPromptSakThenCancel();

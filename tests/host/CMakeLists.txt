@@ -9680,6 +9680,8 @@ fuvm_extract_span(lg_broker_sak_prompt security/broker.cpp "constexpr u32 kDefer
 host_kernel_function(lg_broker_sak_prompt security/broker.cpp "void ZeroBuf" lg_bsp_zero_buf)
 host_kernel_function(lg_broker_sak_prompt security/broker.cpp "void StrCopyBounded" lg_bsp_str_copy)
 host_kernel_function(lg_broker_sak_prompt security/broker.cpp "bool BrokerKbdReaderPumpDeferred" lg_bsp_pump)
+fuvm_extract_span(lg_broker_sak_prompt core/boot_tasks.cpp
+    "        if (duetos::security::BrokerKbdReaderPumpDeferred())" "            continue;\n        }" lg_bsp_reader_pump)
 
 # LG-input-keyboard (RBAC v1 Secure Attention Key, review fix): the on-screen
 # keyboard is pointer-driven (the mouse queue has no provenance), so its
@@ -12206,6 +12208,8 @@ fuvm_extract_span(overlay_input_order core/boot_tasks.cpp
 fuvm_extract_span(overlay_input_order core/boot_tasks.cpp
     "        // PE-routed keystrokes. When the active window belongs"
     "        // App-routed keystrokes. When the active window is an" oio_key_to_window)
+fuvm_extract_span(overlay_input_order core/boot_tasks.cpp
+    "        if (!ctrl && !alt && ev.code == kKeyF1)" "            continue;\n        }" oio_f1)
 host_kernel_function_optional(overlay_input_order core/boot_tasks.cpp "void PostKeyUpLocked" oio_key_up)
 host_kernel_function_optional(overlay_input_order core/boot_tasks.cpp "void LetGoWindowKeysLocked" oio_keys_let_go)
 host_kernel_function(overlay_input_order drivers/video/widget.cpp "void SetDisplayMode" oio_set_display_mode)
@@ -12263,6 +12267,38 @@ fuvm_extract_span(track_popup_align subsystems/win32/window_syscall.cpp
 add_host_test(login_gate_opaque)
 fuvm_extract_span(login_gate_opaque security/login.cpp
     "    FramebufferBeginCompose();\n\n    // 1. Backdrop" "    WallpaperPaint(ThemeCurrent().desktop_bg);" lgo_backdrop)
+# The gate in text mode hides the session's console and is painted itself; the console belongs to the session. The
+# gate's own code over the real console.
+add_host_test(login_text_mode_gate)
+target_compile_definitions(test_login_text_mode_gate PRIVATE DUETOS_HOST_TEST=1)
+target_compile_options(test_login_text_mode_gate PRIVATE -Wno-unused-function)
+target_sources(
+    test_login_text_mode_gate
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/console.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/console_capture.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/console_mux.cpp"
+)
+target_link_libraries(test_login_text_mode_gate PRIVATE Threads::Threads)
+fuvm_extract_span(login_text_mode_gate security/login.cpp "struct State\n{" "\n};" ltm_state)
+host_kernel_function(login_text_mode_gate security/login.cpp "void LoginActiveStore" ltm_active_store)
+host_kernel_function(login_text_mode_gate security/login.cpp "void ClearField" ltm_clear_field)
+host_kernel_function(login_text_mode_gate security/login.cpp "void ScrubText" ltm_scrub_text)
+fuvm_extract_span(login_text_mode_gate security/login.cpp
+    "void ScrubConsoleOtp()\n{" "// GUI login UI" ltm_console_to_text_form)
+host_kernel_function(login_text_mode_gate security/login.cpp "bool GuiTrySubmit" ltm_gui_try_submit)
+host_kernel_function(login_text_mode_gate security/login.cpp "bool GuiFeedKey" ltm_gui_feed_key)
+host_kernel_function(login_text_mode_gate security/login.cpp "void LoginStart" ltm_login_start)
+host_kernel_function(login_text_mode_gate security/login.cpp "void LoginRepaint" ltm_login_repaint)
+host_kernel_function(login_text_mode_gate security/login.cpp "bool FeedKeyImpl" ltm_feed_key)
+host_kernel_function(login_text_mode_gate security/login.cpp "LoginMode GateModeForDisplay" ltm_gate_mode)
+host_kernel_function(login_text_mode_gate security/login.cpp "void ReopenGateIn" ltm_reopen_in)
+host_kernel_function(login_text_mode_gate security/login.cpp "void LoginLock" ltm_login_lock)
+host_kernel_function(login_text_mode_gate security/login.cpp "void LoginReopenGate" ltm_reopen)
+# The same ink rule for the Quick Launcher's selected row on the flat themes.
+add_host_test(quick_launcher_row_ink)
+fuvm_extract_span(quick_launcher_row_ink drivers/video/quick_launcher.cpp
+    "            u32 row_bg = resolved_bg;" "            if (row_radius > 0U)" qri_row)
 # UX2-3: the flat toast's text is drawn in an ink that reads on the toast's own fill (white on High Contrast's
 # yellow measured 1.07:1). KindPanelRgb and the lines of NotifyRedraw that bind fill, border and ink.
 add_host_test(notify_toast_ink)

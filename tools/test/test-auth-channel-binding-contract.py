@@ -644,12 +644,14 @@ class AuthChannelBindingContract(unittest.TestCase):
         reopen = body(LOGIN, "void LoginReopenGate()")
         self.assertIn("ReopenGateIn(GateModeForDisplay());", reopen)
         self.assertNotIn("g_login.mode", reopen)
-        # LoginLock: the display's mode, never the stored one.
+        # LoginLock: the same choice, never the stored mode.
         lock = body(LOGIN, "void LoginLock()")
         self.assertIn("const LoginMode mode = GateModeForDisplay();", lock)
         self.assertNotIn("g_login.mode", lock)
         display = body(LOGIN, "LoginMode GateModeForDisplay()")
-        self.assertIn("GetDisplayMode() == duetos::drivers::video::DisplayMode::Desktop ? LoginMode::Gui", display)
+        # On every screen the GUI gate: the text one shows the session's console.
+        self.assertRegex(display, r"DisplayMode::Desktop\s*\|\|\s*duetos::drivers::video::FramebufferAvailable\(\)")
+        self.assertRegex(display, r"\?\s*LoginMode::Gui\s*:\s*LoginMode::Tty;")
         # The COM1 gate login opens the session as Local and re-marks it
         # Serial afterwards; a desktop logout (always under the compositor
         # lock) must not land between the two, so the serial pump feeds the

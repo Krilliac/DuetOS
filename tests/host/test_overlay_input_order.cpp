@@ -265,6 +265,7 @@ struct Fake
     };
     std::vector<KeyMsg> key_msgs;
     u32 keys_past = 0;
+    u32 help_prints = 0; // F1's text on the console
     u32 interrupts = 0;
     bool stdin_owner = false;
     std::string stdin_line;
@@ -1381,6 +1382,10 @@ bool ProcessFeedStdinFocusChar(char c)
     return g.stdin_owner;
 }
 void ShellInterrupt() {}
+void PrintShortcutHelp()
+{
+    ++g.help_prints;
+}
 void ShellInterruptLine()
 {
     ++g.interrupts;
@@ -1505,6 +1510,10 @@ bool WindowPointInCloseBox(WindowHandle, u32 x, u32 y)
 void WindowRaise(WindowHandle)
 {
     ++g.chrome_presses;
+}
+WindowHandle ThemeRoleWindow(ThemeRole)
+{
+    return kNativeWindow;
 }
 u32 ScrollbarHitTest(u32, u32, u32, u32, u32, u32, ScrollbarState)
 {
@@ -1867,6 +1876,7 @@ void KeyEdge(u16 code, u8 mods, bool release)
         }
 #include "oio_key_owner.inc"
 #include "oio_key_chain.inc"
+#include "oio_f1.inc"
 #include "oio_quake_hotkey.inc"
 #include "oio_osk_chord.inc"
 #include "oio_key_to_window.inc"
@@ -3515,6 +3525,38 @@ void TestTextModeKeysAreTheConsoles()
     EXPECT_TRUE(g.interrupts == 1 && g.key_msgs.empty() && g.keys_past == 0);
     Tap(kKeyEnter);
     EXPECT_TRUE(g.key_msgs.empty() && g.keys_past == 1);
+    // Nothing on the hidden desktop moves: F1 prints its text and raises no
+    // window, and the chords of windows, panels and workspaces end here.
+    TableReset();
+    g.tty = true;
+    Tap(kKeyF1);
+    EXPECT_TRUE(g.help_prints == 1 && g.chrome_presses == 0 && g.keys_past == 0);
+    Tap('`', kMeta);
+    EXPECT_FALSE(g.quake_open);
+    Tap('o', kCtrl | kAlt);
+    EXPECT_FALSE(g.osk_visible);
+    for (const u16 code : {u16{'t'}, u16{'2'}, u16{'x'}, u16{kKeyArrowLeft}})
+    {
+        Tap(code, kMeta);
+    }
+    for (const u16 code : {u16{'c'}, u16{'b'}, u16{'l'}, u16{'m'}, u16{','}, u16{kKeyArrowUp}, u16{'q'}})
+    {
+        Tap(code, kCtrl | kAlt);
+    }
+    EXPECT_TRUE(g.key_msgs.empty() && g.keys_past == 0);
+    // What shows or matters there goes on: leave, lock, pick the console,
+    // brightness, a picture, the theme.
+    for (const u16 code : {u16{'t'}, u16{'k'}, u16{kKeyF1}, u16{kKeyF2}, u16{kKeyF5}, u16{kKeyF6}, u16{'p'}, u16{'y'},
+                           u16{'1'}, u16{'9'}})
+    {
+        g.keys_past = 0;
+        Tap(code, kCtrl | kAlt);
+        EXPECT_EQ(g.keys_past, 1u);
+    }
+    // On the desktop F1 raises the Help window as well.
+    TableReset();
+    Tap(kKeyF1);
+    EXPECT_TRUE(g.help_prints == 1 && g.chrome_presses == 1);
     // The user's shell has the console: Ctrl+C is for the line typed there.
     TableReset();
     g.tty = true;

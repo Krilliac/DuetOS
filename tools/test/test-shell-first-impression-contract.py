@@ -277,6 +277,7 @@ def main() -> int:
         ("quick-launcher", "QuickLauncherResetForLogout"),
         ("aero-start", "AeroStartMenuResetForLogout"),
         ("dialog", "DialogCancelForSessionChange"),
+        ("console", "ConsoleResetForLogout"),
     ):
         need(
             table is not None and f'"{row}"' in table.group(1) and hook in table.group(1),
