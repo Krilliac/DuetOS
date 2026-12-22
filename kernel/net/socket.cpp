@@ -40,6 +40,9 @@ Socket g_pool[kSocketPoolCap] = {};
 // same slot. Reservations are file-local, never exposed as live socket
 // handles, and are committed or rolled back under g_sock_lock.
 bool g_slot_reserved[kSocketPoolCap] = {};
+// Process each live or reserved slot is charged to (0 = kernel). Written when a
+// slot is claimed, meaningless while it is free. Guarded by g_sock_lock.
+u64 g_slot_charge[kSocketPoolCap] = {};
 SocketStats g_stats = {};
 // Source of Socket::generation. Guarded by g_sock_lock; bumped once per
 // publication so every incarnation of every slot gets a distinct, nonzero
@@ -294,10 +297,11 @@ bool ListenerBacklogPending(tcp::TcbId tcb, tcp::TcbId tcb6)
 
 // Caller holds g_sock_lock. A stream socket that already listens, is
 // connected (wire or loopback pair) or holds a TCB must not start a new
-// connect or listen: committing a second TCB would overwrite the first
-// without tcp::Release, pinning its port and table slot forever (EISCONN /
-// EINVAL in POSIX terms). Checked before the TCP call and again before the
-// commit, because the pool lock is dropped across the TCP call.
+// connect or listen: committing a second TCB (or loopback pipe pair) would
+// overwrite the first without releasing it, pinning its port and table slot
+// (or pipes) forever (EISCONN / EINVAL in POSIX terms). Checked before the TCP
+// or pipe call and again before the commit, because the pool lock is dropped
+// across that call.
 bool StreamSocketBusyLocked(const Socket& s)
 {
     return s.listening || s.connected || s.loopback_paired || s.tcb != tcp::kInvalidTcbId ||
@@ -871,6 +875,28 @@ u32 FindFreeSocketSlotLocked()
     return kSocketPoolCap;
 }
 
+// Caller holds g_sock_lock. Why `owner` may not take another slot, or 0 if it
+// may. Counted by scan so there is no counter to get out of step with the
+// teardown paths. Reservations in flight count.
+i32 SocketOwnerRefusalLocked(u64 owner)
+{
+    if (owner == 0)
+        return 0;
+    u32 total = 0;
+    u32 mine = 0;
+    for (u32 i = 0; i < kSocketPoolCap; ++i)
+    {
+        if (!g_pool[i].in_use && !g_slot_reserved[i])
+            continue;
+        ++total;
+        if (g_slot_charge[i] == owner)
+            ++mine;
+    }
+    if (mine >= kSocketPerOwnerCap)
+        return kSocketAllocOwnerLimit;
+    return total >= kSocketPoolCap - kSocketKernelReserve ? kSocketAllocFailed : 0;
+}
+
 // Caller holds g_sock_lock and owns either the free stream slot or the
 // matching UDP reservation. No allocation, scheduling point, or external
 // subsystem call is allowed here: publication is one lock transaction.
@@ -1018,7 +1044,7 @@ void SocketNotifyActivity()
     NotifySocketPollWake();
 }
 
-i32 SocketAlloc(u16 domain, u16 type)
+i32 SocketAllocForOwner(u16 domain, u16 type, u64 owner)
 {
     if (domain != kSocketDomainInet && domain != kSocketDomainInet6 && domain != kSocketDomainUnix)
     {
@@ -1033,11 +1059,13 @@ i32 SocketAlloc(u16 domain, u16 type)
 
     auto flags = sync::SpinLockAcquire(g_sock_lock);
     const u32 slot = FindFreeSocketSlotLocked();
-    if (slot == kSocketPoolCap)
+    const i32 refusal = SocketOwnerRefusalLocked(owner);
+    if (slot == kSocketPoolCap || refusal != 0)
     {
         sync::SpinLockRelease(g_sock_lock, flags);
-        return -1;
+        return refusal != 0 ? refusal : kSocketAllocFailed;
     }
+    g_slot_charge[slot] = owner;
 
     if (type == kSocketTypeStream)
     {
@@ -1078,6 +1106,11 @@ i32 SocketAlloc(u16 domain, u16 type)
     ++g_stats.allocs;
     sync::SpinLockRelease(g_sock_lock, flags);
     return static_cast<i32>(slot);
+}
+
+i32 SocketAlloc(u16 domain, u16 type)
+{
+    return SocketAllocForOwner(domain, type, 0);
 }
 
 void SocketRetain(u32 idx)
@@ -1669,10 +1702,12 @@ bool SocketConnect(u32 idx, Ipv4Address peer_ip, u16 peer_port)
             return false;
         }
         const u16 listener_family = g_pool[listener_idx].family;
+        const u64 listener_charge = g_slot_charge[listener_idx];
+        const u64 listener_gen = g_pool[listener_idx].generation;
         // SocketAlloc / PipeAlloc both allocate, so the lock has to go
         // before either; the pairing below re-validates both ends.
         sync::SpinLockRelease(g_sock_lock, flags);
-        const i32 accepted_idx = SocketAlloc(listener_family, kSocketTypeStream);
+        const i32 accepted_idx = SocketAllocForOwner(listener_family, kSocketTypeStream, listener_charge);
         if (accepted_idx < 0)
             return false;
         const i32 c2s_pipe = ::duetos::ipc::PipeAlloc();
@@ -1692,6 +1727,7 @@ bool SocketConnect(u32 idx, Ipv4Address peer_ip, u16 peer_port)
         flags = sync::SpinLockAcquire(g_sock_lock);
         if (!g_pool[idx].in_use || g_pool[idx].closing || StreamSocketBusyLocked(g_pool[idx]) ||
             !g_pool[listener_idx].in_use || g_pool[listener_idx].closing ||
+            g_pool[listener_idx].generation != listener_gen || !g_pool[listener_idx].listening ||
             g_pool[listener_idx].loopback_pending_accept_idx != -1)
         {
             // Either end went away, the connector connected or listened
@@ -1855,6 +1891,7 @@ i32 SocketAcceptNonblocking(u32 listener_idx, Ipv4Address* out_peer_ip, u16* out
     // Accepted children inherit the listener's options (Linux / Winsock semantics).
     const bool listener_nodelay = l.opt_tcp_nodelay;
     const bool listener_keepalive = l.opt_keepalive;
+    const u64 listener_charge = g_slot_charge[listener_idx];
     sync::SpinLockRelease(g_sock_lock, flags);
     Ipv4Address peer_ip{};
     Ipv6Address peer_ip6{};
@@ -1883,7 +1920,7 @@ i32 SocketAcceptNonblocking(u32 listener_idx, Ipv4Address* out_peer_ip, u16* out
         return -11; // EAGAIN
     }
 
-    const i32 new_idx = SocketAlloc(listener_family, kSocketTypeStream);
+    const i32 new_idx = SocketAllocForOwner(listener_family, kSocketTypeStream, listener_charge);
     if (new_idx < 0)
     {
         tcp::Abort(child);
@@ -2922,19 +2959,27 @@ u32 SocketPendingAcceptOf(u32 idx)
     return static_cast<u32>(s.loopback_pending_accept_idx);
 }
 
-bool SocketPairUnix(u16 type, i32* out_a, i32* out_b)
+bool SocketPairUnix(u16 type, i32* out_a, i32* out_b, u64 owner, i32* out_error)
 {
+    if (out_error != nullptr)
+        *out_error = kSocketAllocFailed;
     if (out_a == nullptr || out_b == nullptr)
         return false;
     if (type != kSocketTypeStream && type != kSocketTypeDgram)
         return false;
 
-    const i32 a = SocketAlloc(kSocketDomainUnix, type);
+    const i32 a = SocketAllocForOwner(kSocketDomainUnix, type, owner);
     if (a < 0)
+    {
+        if (out_error != nullptr)
+            *out_error = a;
         return false;
-    const i32 b = SocketAlloc(kSocketDomainUnix, type);
+    }
+    const i32 b = SocketAllocForOwner(kSocketDomainUnix, type, owner);
     if (b < 0)
     {
+        if (out_error != nullptr)
+            *out_error = b;
         SocketRelease(static_cast<u32>(a));
         return false;
     }
@@ -3049,15 +3094,19 @@ bool SocketConnectUnix(u32 idx, const char* path, u32 path_len)
         sync::SpinLockRelease(g_sock_lock, flags);
         return true;
     }
-    if (!g_pool[target_idx].listening || g_pool[target_idx].loopback_pending_accept_idx != -1)
+    // A second pair would overwrite the pipe indices of the first and strand
+    // its ends in the pipe pool (EISCONN / EINVAL, see StreamSocketBusyLocked).
+    if (StreamSocketBusyLocked(s) || !g_pool[target_idx].listening ||
+        g_pool[target_idx].loopback_pending_accept_idx != -1)
     {
         sync::SpinLockRelease(g_sock_lock, flags);
         return false;
     }
     const u64 target_gen = g_pool[target_idx].generation;
+    const u64 listener_charge = g_slot_charge[target_idx];
     sync::SpinLockRelease(g_sock_lock, flags);
 
-    const i32 accepted_idx = SocketAlloc(kSocketDomainUnix, kSocketTypeStream);
+    const i32 accepted_idx = SocketAllocForOwner(kSocketDomainUnix, kSocketTypeStream, listener_charge);
     if (accepted_idx < 0)
         return false;
     const i32 c2s_pipe = ::duetos::ipc::PipeAlloc();
@@ -3076,9 +3125,10 @@ bool SocketConnectUnix(u32 idx, const char* path, u32 path_len)
     }
 
     flags = sync::SpinLockAcquire(g_sock_lock);
-    if (!g_pool[idx].in_use || g_pool[idx].closing || !g_pool[target_idx].in_use || g_pool[target_idx].closing ||
-        g_pool[target_idx].family != kSocketDomainUnix || g_pool[target_idx].generation != target_gen ||
-        !g_pool[target_idx].listening || g_pool[target_idx].loopback_pending_accept_idx != -1)
+    if (!g_pool[idx].in_use || g_pool[idx].closing || StreamSocketBusyLocked(g_pool[idx]) ||
+        !g_pool[target_idx].in_use || g_pool[target_idx].closing || g_pool[target_idx].family != kSocketDomainUnix ||
+        g_pool[target_idx].generation != target_gen || !g_pool[target_idx].listening ||
+        g_pool[target_idx].loopback_pending_accept_idx != -1)
     {
         sync::SpinLockRelease(g_sock_lock, flags);
         ::duetos::ipc::PipeReleaseRead(static_cast<u32>(c2s_pipe));
@@ -3635,9 +3685,11 @@ bool SocketConnectV6(u32 idx, const Ipv6Address& peer_ip6, u16 peer_port)
             sync::SpinLockRelease(g_sock_lock, flags);
             return false;
         }
+        const u64 listener_charge = g_slot_charge[listener_idx];
+        const u64 listener_gen = g_pool[listener_idx].generation;
         sync::SpinLockRelease(g_sock_lock, flags);
 
-        const i32 accepted_idx = SocketAlloc(kSocketDomainInet6, kSocketTypeStream);
+        const i32 accepted_idx = SocketAllocForOwner(kSocketDomainInet6, kSocketTypeStream, listener_charge);
         if (accepted_idx < 0)
             return false;
         const i32 c2s_pipe = ::duetos::ipc::PipeAlloc();
@@ -3658,6 +3710,7 @@ bool SocketConnectV6(u32 idx, const Ipv6Address& peer_ip6, u16 peer_port)
         flags = sync::SpinLockAcquire(g_sock_lock);
         if (!g_pool[idx].in_use || g_pool[idx].closing || StreamSocketBusyLocked(g_pool[idx]) ||
             !g_pool[listener_idx].in_use || g_pool[listener_idx].closing ||
+            g_pool[listener_idx].generation != listener_gen || !g_pool[listener_idx].listening ||
             g_pool[listener_idx].loopback_pending_accept_idx != -1)
         {
             sync::SpinLockRelease(g_sock_lock, flags);

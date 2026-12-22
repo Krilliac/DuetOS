@@ -222,3 +222,8 @@ int dp_u32_wstat64i32(const unsigned short* path, void* st)
 {
     return _wstat64i32(path, st);
 }
+
+unsigned long dp_u32_strftime(char* dst, unsigned long cap, const char* fmt, const int* tm)
+{
+    return (unsigned long)strftime(dst, cap, fmt, tm);
+}

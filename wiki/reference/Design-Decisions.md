@@ -19932,3 +19932,20 @@ Rejected:
   may leave with `siglongjmp`.
 - Restarting every interrupted call: a call that sleeps for a relative time
   would start its time again. The list holds reads and receives only.
+
+## 2026-12-21 — Untrusted tables and quotas are checked where they are used
+
+- **PE unwind data.** `duet_pe_parse` checks the headers, sections and the
+  `.pdata` range only; `duet_pe_lookup_function` validates the one entry its
+  binary search returns. **Rules out** walking the whole function table at
+  parse time: it ran several times per stack frame, and one odd entry turned
+  off unwinding for the module.
+- **Socket pool quota.** The per-process share is counted by scanning the 256
+  slots under the pool lock. **Rules out** a separate per-process counter,
+  which every teardown path would have to keep in step.
+- **Text to floating point.** `duet_strtod.h` has two paths: one exact double
+  operation for a double of at most 15 digits with a power of ten within 22
+  (only where `FLT_EVAL_METHOD` is 0 and, on i386, doubles are SSE2), and
+  big-integer long division for everything else, including every float.
+  **Rules out** a table-driven Eisel-Lemire path: more code and data to verify
+  for a CRT parser.

@@ -2187,6 +2187,9 @@ target_sources(test_createprocess_cmdline PRIVATE "../../kernel/subsystems/win32
 add_host_test(crt_strftime)
 target_include_directories(test_crt_strftime PRIVATE "../..")
 
+add_host_test(crt_strtod)
+target_include_directories(test_crt_strtod PRIVATE "../..")
+
 # These kernel TUs mix pure decisions with hardware, the scheduler, and VM.
 # Compile the named production functions in hosted fixtures with controlled
 # dependencies. A top-level closing brace is flush left in the kernel style.
@@ -5684,7 +5687,7 @@ host_kernel_function(diag_minidump_emit_serialise diag/minidump.cpp "void EmitMi
 # (GNU builtins / inline asm), so like net_stack_restart it is Unix/Clang only.
 if(NOT MSVC)
 add_host_test(net_socket_ownership_deep)
-target_compile_definitions(test_net_socket_ownership_deep PRIVATE DUETOS_HOST_TEST=1)
+target_compile_definitions(test_net_socket_ownership_deep PRIVATE DUETOS_HOST_TEST=1 DUETOS_NET_STUBS_EXTERNAL_PIPES=1)
 target_compile_options(
     test_net_socket_ownership_deep
     PRIVATE
@@ -6121,7 +6124,7 @@ host_kernel_function(w2j_rename_fswatch subsystems/linux/syscall_io.cpp "bool Li
 # DLL TUs keeps them off MSVC; production code is LLP64 Win32 C, so the strict
 # host conversion/pedantic warnings are relaxed as for the w2a targets.
 if(NOT MSVC)
-    foreach(_w2n dxgi d3d11 d3d9 d3d12 dsound)
+    foreach(_w2n dxgi d3d11 d3d9 d3d12 dsound mmdevapi)
         add_executable(test_w2n_${_w2n} test_w2n_${_w2n}.c)
         target_compile_options(
             test_w2n_${_w2n}
@@ -10689,6 +10692,12 @@ host_kernel_function(linux_membarrier_handler_l10b subsystems/linux/syscall_clon
 host_kernel_function(linux_membarrier_handler_l10b subsystems/linux/syscall_clone.cpp "bool VforkReleased" lmb_vfork_released)
 host_kernel_function(linux_membarrier_handler_l10b subsystems/linux/syscall_clone.cpp "void VforkFree" lmb_vfork_free)
 host_kernel_function(linux_membarrier_handler_l10b subsystems/linux/syscall_clone.cpp "void LinuxVforkRelease" lmb_vfork_release)
+
+# The CRT's one-operation strtod path is compiled out where doubles are x87.
+add_test(
+    NAME crt_strtod_guard_contract
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-crt-strtod-guard-contract.py"
+)
 
 # Deep Pass FIX-dp-net-tls-fw: gm:s29:00 (deferred firewall toasts), gm:s31:00/s38:00
 # (fail-closed TLS 1.2 + wget X.509 verification), gm:s33:00 (no synthetic fixture roots

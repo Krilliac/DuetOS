@@ -17,6 +17,8 @@
 #endif
 #include "../common/duet_checked_mul.h"
 #include "../common/duet_math_ieee754.h"
+#include "../common/crt_strftime.h"
+#include "../common/duet_strtod.h"
 #include "../kernel32_32/kernel32_32_paths.h"
 
 #ifdef DUETOS_UCRTBASE32_HOST_TEST
@@ -677,66 +679,25 @@ __declspec(dllexport) long strtol(const char* s, char** endp, int base)
     return (long)strtoull(s, endp, base);
 }
 
+/* Correctly rounded conversion lives in common/duet_strtod.h. */
+__declspec(dllexport) int* _errno(void);
+
 __declspec(dllexport) double strtod(const char* s, char** endp)
 {
-    const char* p = s;
-    while (isspace((unsigned char)*p))
-        ++p;
-    int neg = 0;
-    if (*p == '-')
-    {
-        neg = 1;
-        ++p;
-    }
-    else if (*p == '+')
-        ++p;
-    double val = 0.0;
-    while (*p >= '0' && *p <= '9')
-    {
-        val = val * 10.0 + (double)(*p - '0');
-        ++p;
-    }
-    if (*p == '.')
-    {
-        ++p;
-        double scale = 0.1;
-        while (*p >= '0' && *p <= '9')
-        {
-            val += (double)(*p - '0') * scale;
-            scale *= 0.1;
-            ++p;
-        }
-    }
-    if (*p == 'e' || *p == 'E')
-    {
-        ++p;
-        int eneg = 0;
-        if (*p == '-')
-        {
-            eneg = 1;
-            ++p;
-        }
-        else if (*p == '+')
-            ++p;
-        int exp = 0;
-        while (*p >= '0' && *p <= '9')
-        {
-            exp = exp * 10 + (*p - '0');
-            ++p;
-        }
-        double mul = 1.0;
-        for (int i = 0; i < exp && i < 308; ++i)
-            mul *= 10.0;
-        val = eneg ? (val / mul) : (val * mul);
-    }
-    if (endp)
-        *endp = (char*)p;
-    return neg ? -val : val;
+    int range = 0;
+    const double r = duet_strtod(s, endp, &range);
+    if (range)
+        *_errno() = 34; /* ERANGE */
+    return r;
 }
 
 __declspec(dllexport) float strtof(const char* s, char** endp)
 {
-    return (float)strtod(s, endp);
+    int range = 0;
+    const float r = duet_strtof(s, endp, &range);
+    if (range)
+        *_errno() = 34; /* ERANGE */
+    return r;
 }
 
 __declspec(dllexport) int atoi(const char* s)
@@ -790,18 +751,10 @@ __declspec(dllexport) long wcstol(const wchar_t16* s, wchar_t16** endp, int base
 
 __declspec(dllexport) double wcstod(const wchar_t16* s, wchar_t16** endp)
 {
-    char buf[128];
-    size_t i = 0;
-    while (i < 127 && s[i] != 0)
-    {
-        buf[i] = (char)(s[i] <= 0x7Fu ? s[i] : '?');
-        ++i;
-    }
-    buf[i] = '\0';
-    char* ep = (char*)0;
-    double v = strtod(buf, &ep);
-    if (endp)
-        *endp = (wchar_t16*)(s + (size_t)(ep - buf));
+    int range = 0;
+    const double v = duet_wcstod((const unsigned short*)s, (unsigned short**)endp, &range);
+    if (range)
+        *_errno() = 34; /* ERANGE */
     return v;
 }
 
@@ -2463,6 +2416,7 @@ __declspec(dllexport) __time64_t _time64(__time64_t* t)
     return now;
 }
 
+/* STUB: fills one fixed date whatever the time_t. */
 __declspec(dllexport) int _gmtime64_s(void* out_tm, const __time64_t* t)
 {
     if (!out_tm || !t)
@@ -2480,6 +2434,7 @@ __declspec(dllexport) int _localtime64_s(void* out_tm, const __time64_t* t)
     return _gmtime64_s(out_tm, t);
 }
 
+/* STUB: _mktime64 does not convert the struct tm. */
 __declspec(dllexport) __time64_t _mktime64(void* tm)
 {
     (void)tm;
@@ -2488,17 +2443,10 @@ __declspec(dllexport) __time64_t _mktime64(void* tm)
 
 __declspec(dllexport) size_t strftime(char* s, size_t maxn, const char* fmt, const void* tm)
 {
-    (void)fmt;
-    (void)tm;
-    if (!s || maxn == 0)
+    if (!tm)
         return 0;
-    const char* d = "2025-01-01 00:00:00";
-    size_t n = strlen(d);
-    if (n >= maxn)
-        n = maxn - 1u;
-    memcpy(s, d, n);
-    s[n] = '\0';
-    return n;
+    const int* t = (const int*)tm; /* struct tm: nine ints */
+    return (size_t)duet_strftime_format(s, maxn, fmt, t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7]);
 }
 
 __declspec(dllexport) long clock(void)

@@ -685,7 +685,7 @@ void TestLoopbackPipePinnedAcrossShutdown()
     {
         i32 a = -1;
         i32 b = -1;
-        EXPECT_TRUE(SocketPairUnix(kSocketTypeStream, &a, &b));
+        EXPECT_TRUE(SocketPairUnix(kSocketTypeStream, &a, &b, 0));
         if (a < 0 || b < 0)
             return;
 
@@ -728,7 +728,7 @@ void TestLoopbackPipePinnedAcrossShutdown()
     {
         i32 a = -1;
         i32 b = -1;
-        EXPECT_TRUE(SocketPairUnix(kSocketTypeStream, &a, &b));
+        EXPECT_TRUE(SocketPairUnix(kSocketTypeStream, &a, &b, 0));
         if (a < 0 || b < 0)
             break;
 
@@ -859,7 +859,7 @@ void TestUnixDgramPeerGenAndCleanMeta()
 
         i32 a = -1;
         i32 b = -1;
-        EXPECT_TRUE(SocketPairUnix(kSocketTypeDgram, &a, &b));
+        EXPECT_TRUE(SocketPairUnix(kSocketTypeDgram, &a, &b, 0));
         const u8 msg[3] = {'a', 'b', 'c'};
         EXPECT_EQ(SocketSendUnixDgram(static_cast<u32>(a), nullptr, 0, msg, sizeof(msg)), 3);
 

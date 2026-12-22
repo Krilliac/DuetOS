@@ -70,6 +70,7 @@ __declspec(dllimport) HANDLE __stdcall CreateDIBSection(HANDLE, const void*, UIN
 __declspec(dllimport) INT __stdcall SetDIBits(HANDLE, HANDLE, UINT, UINT, const void*, const void*, UINT);
 __declspec(dllimport) HANDLE __stdcall SelectObject(HANDLE, HANDLE);
 __declspec(dllimport) INT __stdcall FillRect(HANDLE, const void*, HANDLE);
+__declspec(dllimport) INT __stdcall DrawTextA(HANDLE, const char*, int, void*, UINT);
 __declspec(dllimport) BOOL __stdcall TextOutA(HANDLE, int, int, const char*, int);
 __declspec(dllimport) BOOL __stdcall TextOutW(HANDLE, int, int, const unsigned short*, int);
 __declspec(dllimport) BOOL __stdcall Rectangle(HANDLE, int, int, int, int);
@@ -274,6 +275,84 @@ typedef struct
     unsigned char rgbReserved[32];
 } PAINTSTRUCT32;
 
+static void fail(int step);
+
+/* COLOR_WINDOW + 1, the system-colour form of an HBRUSH. */
+#define SYSCOLOR_WINDOW_BRUSH ((HANDLE)6)
+#define RGB_RED 0x000000FFUL
+#define RGB_WHITE 0x00FFFFFFUL
+
+/* 1 when any pixel of the first glyph cell at (x, y) has `colour`. */
+static int cell_has_colour(HANDLE hdc, int x, int y, unsigned long colour)
+{
+    for (int dy = 0; dy < 16; ++dy)
+        for (int dx = 0; dx < 8; ++dx)
+            if (GetPixel(hdc, x + dx, y + dy) == colour)
+                return 1;
+    return 0;
+}
+
+/* FillRect takes a system colour, and DrawText uses the DC's text colour
+ * (black until SetTextColor). `step` is the first failure step to report. */
+static void verify_fill_and_text_colour(HANDLE hdc, int step)
+{
+    RECT box = {16, 16, 48, 32};
+    if (!FillRect(hdc, &box, SYSCOLOR_WINDOW_BRUSH) || GetPixel(hdc, 20, 20) != RGB_WHITE)
+        fail(step);
+    if (!DrawTextA(hdc, "M", 1, &box, 0) || !cell_has_colour(hdc, 16, 16, 0x00000000UL))
+        fail(step + 1);
+    (void)SetTextColor(hdc, RGB_RED);
+    if (!FillRect(hdc, &box, SYSCOLOR_WINDOW_BRUSH) || !DrawTextA(hdc, "M", 1, &box, 0) ||
+        !cell_has_colour(hdc, 16, 16, RGB_RED))
+        fail(step + 2);
+    (void)SetTextColor(hdc, 0x00000000UL);
+}
+
+/* The same two calls on a memory DC. */
+static void verify_memdc_fill_and_text_colour(void)
+{
+    HANDLE memdc = CreateCompatibleDC(0);
+    HANDLE bmp = CreateCompatibleBitmap(memdc, 64, 64);
+    if (!memdc || !bmp)
+        fail(86);
+    (void)SelectObject(memdc, bmp);
+    verify_fill_and_text_colour(memdc, 87);
+    (void)DeleteDC(memdc);
+    (void)DeleteObject(bmp);
+}
+
+/* BeginPaint erases with the class background brush. */
+static LRESULT __stdcall BrushClassProc(HANDLE hwnd, UINT msg, WPARAM w, LPARAM l)
+{
+    if (msg == WM_PAINT)
+    {
+        PAINTSTRUCT32 ps;
+        HANDLE hdc = BeginPaint(hwnd, &ps);
+        if (!hdc || GetPixel(hdc, 2, 2) != RGB_WHITE)
+            fail(83);
+        (void)EndPaint(hwnd, &ps);
+        return 0;
+    }
+    return DefWindowProcA(hwnd, msg, w, l);
+}
+
+static void verify_class_background(void)
+{
+    WNDCLASS32 wc = {0};
+    wc.lpfnWndProc = (void*)BrushClassProc;
+    wc.hbrBackground = SYSCOLOR_WINDOW_BRUSH;
+    wc.lpszClassName = "DuetPE32BrushClass";
+    if (!RegisterClassA(&wc))
+        fail(84);
+    HANDLE hwnd = CreateWindowExA(0, "DuetPE32BrushClass", "brush", WS_OVERLAPPEDWINDOW, 60, 60, 160, 120, 0, 0, 0, 0);
+    if (!hwnd)
+        fail(85);
+    MSG32 paint_msg = {hwnd, WM_PAINT, 0, 0, 0, 0, 0};
+    (void)DispatchMessageA(&paint_msg);
+    (void)DestroyWindow(hwnd);
+    say("[pe32-window] class background ok\r\n");
+}
+
 static void paint_window(HANDLE hwnd)
 {
     PAINTSTRUCT32 ps;
@@ -291,6 +370,7 @@ static void paint_window(HANDLE hwnd)
      * and outside the inset Rectangle/Arc, so it reads the brush colour. */
     if (GetPixel(hdc, 0, 0) != 0x00404060UL)
         return;
+    verify_fill_and_text_colour(hdc, 80);
     (void)TextOutA(hdc, 8, 8, "DuetOS PE32 window", 18);
     (void)DeleteObject(brush);
     (void)EndPaint(hwnd, &ps);
@@ -743,6 +823,9 @@ void mainCRTStartup(void)
     if (DestroyWindow(hwnd))
         fail(27);
     say("[pe32-window] close lifecycle ok\r\n");
+
+    verify_memdc_fill_and_text_colour();
+    verify_class_background();
 
     say("[pe32-window] all checks passed — exit rc=0x42\r\n");
     say("[ring3-pe32-window] PASS\r\n");

@@ -4,7 +4,11 @@
 // kernel32 before either mirror forms a .pdata/.xdata/handler pointer.
 
 #include "host_test_helper.h"
+static unsigned long long g_entry_visits = 0;
+#define DUET_PE_ENTRY_VISIT() (++g_entry_visits)
 #include "../../userland/libs/common/pe_unwind_bounds.h"
+
+#include <vector>
 
 namespace
 {
@@ -98,8 +102,63 @@ void make_chained(Fixture& f)
 
 } // namespace
 
+// A bad entry elsewhere in the table must not disable a good one.
+static void test_lookup_survives_an_unrelated_bad_entry()
+{
+    Fixture f;
+    put32(f.image + 0x80 + 24 + 0x8C, 24);
+    put32(f.image + 0x200C, 0x1200);
+    put32(f.image + 0x2010, 0x9000); // end past SizeOfImage
+    put32(f.image + 0x2014, 0x2100);
+    DUET_PE_VIEW view{};
+    EXPECT_TRUE(duet_pe_parse(f.image, &view));
+    if (!view.base)
+        return;
+    EXPECT_TRUE(duet_pe_lookup_function(&view, 0x1010) == f.image + 0x2000);
+    EXPECT_TRUE(duet_pe_lookup_function(&view, 0x1210) == nullptr);
+}
+
+// One parse plus one lookup is logarithmic in the table size.
+static void test_lookup_cost_is_logarithmic()
+{
+    constexpr unsigned int kEntries = 65536;
+    constexpr unsigned int kText = 0x1000;
+    constexpr unsigned int kTextSize = kEntries * 4u;
+    constexpr unsigned int kData = kText + kTextSize;
+    constexpr unsigned int kDataSize = 0x1000u + kEntries * 12u;
+    constexpr unsigned int kImage = kData + kDataSize;
+    Fixture proto;
+    std::vector<unsigned char> image(kImage, 0);
+    for (unsigned int i = 0; i < 0x200u; ++i)
+        image[i] = proto.image[i];
+    unsigned char* optional = image.data() + 0x80 + 24;
+    put32(optional + 0x38, kImage);
+    put32(optional + 0x88, kData + 0x1000u);
+    put32(optional + 0x8C, kEntries * 12u);
+    unsigned char* text = optional + 0xF0;
+    put32(text + 8, kTextSize);
+    put32(text + 40 + 8, kDataSize);
+    put32(text + 40 + 12, kData);
+    image[kData] = 1; // one empty UNWIND_INFO shared by every entry
+    for (unsigned int i = 0; i < kEntries; ++i)
+    {
+        unsigned char* rf = image.data() + kData + 0x1000u + i * 12u;
+        put32(rf, kText + i * 4u);
+        put32(rf + 4, kText + i * 4u + 4u);
+        put32(rf + 8, kData);
+    }
+    g_entry_visits = 0;
+    DUET_PE_VIEW view{};
+    EXPECT_TRUE(duet_pe_parse(image.data(), &view));
+    const void* found = duet_pe_lookup_function(&view, kText + 40000u * 4u + 1u);
+    EXPECT_TRUE(found == image.data() + kData + 0x1000u + 40000u * 12u);
+    EXPECT_TRUE(g_entry_visits <= 64);
+}
+
 int main()
 {
+    test_lookup_survives_an_unrelated_bad_entry();
+    test_lookup_cost_is_logarithmic();
     {
         // A FAR unwind operand begins in the slot after its opcode.  For an
         // opcode in an even slot this address is only two-byte aligned, so
@@ -159,7 +218,8 @@ int main()
         Fixture f;
         put32(f.image + 0x2004, 0x3001);
         DUET_PE_VIEW view{};
-        EXPECT_FALSE(duet_pe_parse(f.image, &view)); // function end past SizeOfImage
+        EXPECT_TRUE(duet_pe_parse(f.image, &view));
+        EXPECT_TRUE(duet_pe_lookup_function(&view, 0x1010) == nullptr); // function end past SizeOfImage
     }
     {
         Fixture f;
@@ -168,7 +228,10 @@ int main()
         put32(f.image + 0x2010, 0x1200);
         put32(f.image + 0x2014, 0x2100);
         DUET_PE_VIEW view{};
-        EXPECT_FALSE(duet_pe_parse(f.image, &view)); // overlapping runtime-function ranges
+        EXPECT_TRUE(duet_pe_parse(f.image, &view));
+        // Overlapping ranges: a valid entry or none, never a read outside the table.
+        const void* hit = duet_pe_lookup_function(&view, 0x1090);
+        EXPECT_TRUE(hit == nullptr || duet_pe_runtime_function_pointer(&view, hit));
     }
     {
         Fixture f;
@@ -181,13 +244,15 @@ int main()
         Fixture f;
         put32(f.image + 0x2008, 0x2FFE);
         DUET_PE_VIEW view{};
-        EXPECT_FALSE(duet_pe_parse(f.image, &view)); // UNWIND_INFO header straddles image end
+        EXPECT_TRUE(duet_pe_parse(f.image, &view));
+        EXPECT_TRUE(duet_pe_lookup_function(&view, 0x1010) == nullptr); // UNWIND_INFO header straddles image end
     }
     {
         Fixture f;
         put32(f.image + 0x2008, 0x1800);
         DUET_PE_VIEW view{};
-        EXPECT_FALSE(duet_pe_parse(f.image, &view)); // UNWIND_INFO points into an unmapped image gap
+        EXPECT_TRUE(duet_pe_parse(f.image, &view));
+        EXPECT_TRUE(duet_pe_lookup_function(&view, 0x1010) == nullptr); // UNWIND_INFO points into an unmapped image gap
     }
     {
         Fixture f;

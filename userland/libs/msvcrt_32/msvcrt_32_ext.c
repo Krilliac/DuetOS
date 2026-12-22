@@ -11,6 +11,8 @@
 #include <stdarg.h>
 
 #include "../common/duet32_syscall.h"
+#include "../common/crt_strftime.h"
+#include "../common/duet_strtod.h"
 #include "msvcrt_32_float_fmt.h"
 #include "msvcrt_32_stdio.h"
 
@@ -668,35 +670,14 @@ __declspec(dllexport) long strtol(const char* s, char** endp, int base)
     return (long)strtoul(s, endp, base);
 }
 
+/* Correctly rounded conversion lives in common/duet_strtod.h. */
 __declspec(dllexport) double strtod(const char* s, char** endp)
 {
-    const char* p = s;
-    while (isspace((unsigned char)*p))
-        ++p;
-    int neg = 0;
-    if (*p == '-')
-    {
-        neg = 1;
-        ++p;
-    }
-    else if (*p == '+')
-        ++p;
-    double v = 0.0;
-    while (*p >= '0' && *p <= '9')
-        v = v * 10.0 + (double)(*p++ - '0');
-    if (*p == '.')
-    {
-        ++p;
-        double sc = 0.1;
-        while (*p >= '0' && *p <= '9')
-        {
-            v += (double)(*p++ - '0') * sc;
-            sc *= 0.1;
-        }
-    }
-    if (endp)
-        *endp = (char*)p;
-    return neg ? -v : v;
+    int range = 0;
+    const double r = duet_strtod(s, endp, &range);
+    if (range)
+        *_errno() = 34; /* ERANGE */
+    return r;
 }
 
 /* ------------------------------------------------------------------
@@ -713,6 +694,7 @@ __declspec(dllexport) time_t32 time(time_t32* t)
     return now;
 }
 
+/* STUB: localtime returns one fixed date whatever the time_t. */
 __declspec(dllexport) void* localtime(const time_t32* t)
 {
     (void)t;
@@ -725,6 +707,7 @@ __declspec(dllexport) void* gmtime(const time_t32* t)
     return (void*)g_m32_tm;
 }
 
+/* STUB: mktime does not convert the struct tm. */
 __declspec(dllexport) time_t32 mktime(void* tm)
 {
     (void)tm;
@@ -733,17 +716,10 @@ __declspec(dllexport) time_t32 mktime(void* tm)
 
 __declspec(dllexport) size_t strftime(char* s, size_t maxn, const char* fmt, const void* tm)
 {
-    (void)fmt;
-    (void)tm;
-    if (!s || maxn == 0)
+    if (!tm)
         return 0;
-    const char* d = "2025-01-01 00:00:00";
-    size_t n = strlen(d);
-    if (n >= maxn)
-        n = maxn - 1u;
-    memcpy(s, d, n);
-    s[n] = '\0';
-    return n;
+    const int* t = (const int*)tm; /* struct tm: nine ints */
+    return (size_t)duet_strftime_format(s, maxn, fmt, t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7]);
 }
 
 typedef void(__cdecl* sig_handler_t)(int);
