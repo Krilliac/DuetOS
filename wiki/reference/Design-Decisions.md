@@ -19111,3 +19111,19 @@ Rejected:
 - W1C of EventOverflow in the drain (the old code): the unit stays stopped and
   nothing records that it needs a restart.
 - Forcing EventLogEn=0 while EventLogRun=1: the spec gives no such step.
+
+## 2026-12-21 — Untrusted tables and quotas are checked where they are used
+
+- **PE unwind data.** `duet_pe_parse` checks the headers, sections and the
+  `.pdata` range only; `duet_pe_lookup_function` validates the one entry its
+  binary search returns. **Rules out** walking the whole function table at
+  parse time: it ran several times per stack frame, and one odd entry turned
+  off unwinding for the module.
+- **Socket pool quota.** The per-process share is counted by scanning the 256
+  slots under the pool lock. **Rules out** a separate per-process counter,
+  which every teardown path would have to keep in step.
+- **Text to floating point.** One big-integer long-division path
+  (`duet_strtod.h`) for every input. **Rules out** a table-driven
+  Eisel-Lemire path: more code and data to verify for a CRT parser that is
+  not a hot path.
+

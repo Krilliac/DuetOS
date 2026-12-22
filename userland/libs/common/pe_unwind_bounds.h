@@ -218,26 +218,9 @@ DUET_PE_INLINE int duet_pe_parse(const void* image_base, DUET_PE_VIEW* out)
     out->pdata_size = pdata_size;
     out->sections_rva = sections_rva;
     out->section_count = section_count;
-    if (!duet_pe_span_mapped(out, pdata_rva, pdata_size))
-        return 0;
-
-    const unsigned char* pdata = image + pdata_rva;
-    const unsigned int function_count = pdata_size / 12u;
-    unsigned int previous_end = 0u;
-    for (unsigned int i = 0; i < function_count; ++i)
-    {
-        const unsigned char* function = pdata + i * 12u;
-        DUET_PE_ENTRY_VISIT();
-        const unsigned int begin = duet_pe_u32(function);
-        const unsigned int end = duet_pe_u32(function + 4u);
-        const unsigned int unwind = duet_pe_u32(function + 8u);
-        if (begin >= end || end > image_size || !duet_pe_span_executable(out, begin, end - begin) ||
-            (unwind & 3u) != 0u || !duet_pe_span_mapped(out, unwind, 4u) || (i != 0u && begin < previous_end))
-            return 0;
-        previous_end = end;
-    }
-
-    return 1;
+    /* The entries are not walked here: that would cost the whole table on
+     * every lookup. duet_pe_lookup_function checks the entry it returns. */
+    return duet_pe_span_mapped(out, pdata_rva, pdata_size);
 }
 
 DUET_PE_INLINE int duet_pe_runtime_function_fields(const DUET_PE_VIEW* view, const void* function)
@@ -252,7 +235,9 @@ DUET_PE_INLINE int duet_pe_runtime_function_fields(const DUET_PE_VIEW* view, con
            (unwind & 3u) == 0u && duet_pe_span_mapped(view, unwind, 4u);
 }
 
-/* The RUNTIME_FUNCTION covering `rva`, or NULL. */
+/* The RUNTIME_FUNCTION covering `rva`, or NULL. Logarithmic. The table is
+ * untrusted: an unsorted one can only make the search miss, the index stays
+ * inside it, and a hit is validated before it is returned. */
 DUET_PE_INLINE const void* duet_pe_lookup_function(const DUET_PE_VIEW* view, unsigned int rva)
 {
     if (view == (const DUET_PE_VIEW*)0)
@@ -269,7 +254,7 @@ DUET_PE_INLINE const void* duet_pe_lookup_function(const DUET_PE_VIEW* view, uns
         else if (rva >= duet_pe_u32(function + 4u))
             lo = mid + 1;
         else
-            return function;
+            return duet_pe_runtime_function_fields(view, function) ? function : (const void*)0;
     }
     return (const void*)0;
 }

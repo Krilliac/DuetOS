@@ -218,7 +218,8 @@ int main()
         Fixture f;
         put32(f.image + 0x2004, 0x3001);
         DUET_PE_VIEW view{};
-        EXPECT_FALSE(duet_pe_parse(f.image, &view)); // function end past SizeOfImage
+        EXPECT_TRUE(duet_pe_parse(f.image, &view));
+        EXPECT_TRUE(duet_pe_lookup_function(&view, 0x1010) == nullptr); // function end past SizeOfImage
     }
     {
         Fixture f;
@@ -227,7 +228,10 @@ int main()
         put32(f.image + 0x2010, 0x1200);
         put32(f.image + 0x2014, 0x2100);
         DUET_PE_VIEW view{};
-        EXPECT_FALSE(duet_pe_parse(f.image, &view)); // overlapping runtime-function ranges
+        EXPECT_TRUE(duet_pe_parse(f.image, &view));
+        // Overlapping ranges: a valid entry or none, never a read outside the table.
+        const void* hit = duet_pe_lookup_function(&view, 0x1090);
+        EXPECT_TRUE(hit == nullptr || duet_pe_runtime_function_pointer(&view, hit));
     }
     {
         Fixture f;
@@ -240,13 +244,15 @@ int main()
         Fixture f;
         put32(f.image + 0x2008, 0x2FFE);
         DUET_PE_VIEW view{};
-        EXPECT_FALSE(duet_pe_parse(f.image, &view)); // UNWIND_INFO header straddles image end
+        EXPECT_TRUE(duet_pe_parse(f.image, &view));
+        EXPECT_TRUE(duet_pe_lookup_function(&view, 0x1010) == nullptr); // UNWIND_INFO header straddles image end
     }
     {
         Fixture f;
         put32(f.image + 0x2008, 0x1800);
         DUET_PE_VIEW view{};
-        EXPECT_FALSE(duet_pe_parse(f.image, &view)); // UNWIND_INFO points into an unmapped image gap
+        EXPECT_TRUE(duet_pe_parse(f.image, &view));
+        EXPECT_TRUE(duet_pe_lookup_function(&view, 0x1010) == nullptr); // UNWIND_INFO points into an unmapped image gap
     }
     {
         Fixture f;
