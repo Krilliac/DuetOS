@@ -19210,3 +19210,14 @@ Rejected:
 - A user-mode poll loop for timeouts: it would leave `ws2_32` callers, which share the kernel socket, unbounded.
 - Infinite WinINet defaults: a silent server would hang every program that sets no timeout.
 - Reading a timeout value as signed: it refused `INFINITE`.
+
+### Bars inside a window cast no shadow; launcher inks are chosen by contrast (2026-12-21, fx-toolbar-launcher)
+
+- **Decision:** `AppToolbar` paints only inside its bounds and ends in a 1 px hairline (the app palette's `line` on Aurora themes, `window_border` on bitmap themes). The Quick Launcher resolves every colour against the fill it lands on (`quick_launcher_ink.h`): on-accent ink on a solid accent row, muted ink stepped from alpha 166 to 200 where 166 misses 4.5:1, the accent as a field outline only when it has 3:1. A result row starts with an icon, not a text tag. On the 8x8 path a desktop icon's name is drawn transparently with a one-pixel shadow; only the hovered icon gets a bar.
+- **Why:** the picture review of 2026-12-21 found a dark band above and below every app toolbar on ten themes, white on a yellow selected row (1.07:1) on High Contrast, tag text at 1.02:1, and icon names in black bars on the five bitmap themes.
+- **Rules out:** a shadow on a control or bar that is flush with its window; a fixed white (or any fixed ink) on an accent fill; a row tag that is text in the tag's own colour; a hard drop shadow as the bitmap themes' stand-in for elevation; an opaque text cell over a wallpaper.
+
+Rejected:
+- Keeping the toolbar shadow and clipping it to the client area: it still darkens the body under the bar, and a bar flush with its window has no height to cast from.
+- `OverlayContrastInk` (notify.h) for the selected row: its inks are the toast's, not the design's on-accent pair. The file-local rule here is the one `UiOnAccent` (lane b1-type-chrome) implements and is to be replaced by it once both are on one branch.
+- Floating-point WCAG math in the painter: a 256-entry sRGB table gives the same ratios to within 0.01.

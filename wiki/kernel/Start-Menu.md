@@ -86,6 +86,34 @@ top), 500 px wide, the same size whether or not a query is typed:
   centred on the font's cap height (`ChromeTextCenterY`); icons are the
   shared set in `shell_icons.{h,cpp}`.
 
+### Quick Launcher colours
+
+The Quick Launcher (Ctrl+Space, Alt+Space, the dock's search pill) paints
+the same catalog as a centred palette. Its colours are resolved once per
+paint by `QuickLauncherInkResolve` (`quick_launcher_ink.h`, pure and
+constexpr), each against the fill it lands on:
+
+- **Selected row.** Glass themes wash the row with the accent and keep
+  the ink; the right-hand text is promoted from muted to ink. Bitmap
+  themes fill the row with the accent and write title, right-hand text,
+  icon and marker in the on-accent ink (near-black when the accent's
+  Rec. 601 luma is above 140, else white). Never a fixed white.
+- **Muted ink** on bitmap themes is ink at alpha 166, or 200 where 166
+  misses 4.5:1 on the panel or in the search field (Amber).
+- **Search field.** Outline, magnifier and caret use the accent when it
+  has 3:1 on the field, else ink at alpha 128. The hint is the start
+  menu's wording, the longest of three that fits, 5 px right of the caret.
+- **Rows** start with the 16 px shell icon of their kind
+  (`DuetStartIconFor`) in the row's ink; there is no text tag.
+- **Footer.** "Enter to open", and the range ("1-8 of 60") only when the
+  list overflows. The count is not shown anywhere else.
+- **Shadow.** None on bitmap themes. Glass themes cast the popup shadow
+  (blur 16, 4 px down, opacity 112, 44 on a light panel) from the panel's
+  own rect and radius through `RenderShadowProfile`.
+
+Contrast is WCAG 2.x in integers (`QuickInkContrast100`, a 256-entry
+sRGB table; 450 is 4.50:1), so the paint path needs no floating point.
+
 ### One executor, one line rule
 
 Every activation, from either view, is a `QuickLaunchAction`. The readers
@@ -135,6 +163,10 @@ the screen, and the next account to sign in ran it with one Enter.
 - `tests/host/test_l07_overlay_line.cpp` — the kernel wrapper lifted
   verbatim: Remote-typed / Local-Enter, Remote hover, Remote wheel, bind
   failure, recents.
+- `tests/host/test_quick_launcher_ink.cpp` — `QuickLauncherRender` lifted
+  and run against a recorder on all twelve palettes: every text reaches
+  4.5:1 on its fill, field outline and marker 3:1, an icon per row, a whole
+  hint right of the caret, one count, the shadow rule.
 - `tools/test/test-shell-first-impression-contract.py` — the readers still
   route Start and Ctrl+Esc here and still run the action on its line.
 
@@ -186,6 +218,8 @@ power section here. The dispatch handler is `DispatchMenuAction` in
   input-line mark.
 - `kernel/drivers/video/quick_launcher_index.h` — the search catalog and
   scoring both launchers share.
+- `kernel/drivers/video/quick_launcher_ink.h` — the Quick Launcher's
+  colours and the integer contrast they are chosen with.
 - `kernel/drivers/video/drive_index.{h,cpp}` — the main-drive name index
   behind the file search.
 - `kernel/drivers/video/shell_icons.{h,cpp}` — app and action glyphs.
