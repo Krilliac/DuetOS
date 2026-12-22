@@ -350,6 +350,7 @@ void CmdHttp(u32 argc, char** argv)
         ConsoleWriteln("HTTP: connect failed");
         return;
     }
+    duetos::net::SocketSetRecvTimeout(static_cast<u32>(sock), kShellRecvPollTicks);
     ConsoleWrite("HTTP: connecting to ");
     ConsoleWrite(argv[1]);
     ConsoleWriteln(" ...");
@@ -371,7 +372,14 @@ void CmdHttp(u32 argc, char** argv)
     u32 total = 0;
     for (u32 round = 0; round < 400 && total < sizeof(buf); ++round)
     {
+        if (ShellStopRequested())
+        {
+            duetos::net::SocketRelease(static_cast<u32>(sock));
+            return;
+        }
         const i64 n = duetos::net::SocketRecvStream(static_cast<u32>(sock), buf + total, sizeof(buf) - total);
+        if (n == kShellRecvTimedOut)
+            continue; // look for Ctrl+C again; 400 rounds are 40 s of silence
         if (n == 0)
             break; // peer FIN
         if (n < 0)

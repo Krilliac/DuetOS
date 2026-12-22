@@ -34,7 +34,7 @@ using duetos::drivers::video::ConsoleWrite;
 using duetos::drivers::video::ConsoleWriteln;
 
 constexpr u32 kTcpReadBytes = 16u * 1024u;
-constexpr u64 kTcpRecvTimeoutTicks = 1000; // 10 s of silence ends the run
+constexpr u32 kTcpSilentPolls = 100; // 10 s of silence ends the run
 constexpr u32 kGcmRecordBytes = 16u * 1024u;
 constexpr u64 kDefaultGcmKib = 16u * 1024u;
 constexpr u64 kMaxGcmKib = 1024u * 1024u;
@@ -131,13 +131,21 @@ void CmdBenchTcp(u32 argc, char** argv)
         ConsoleWriteln("BENCH: connect failed");
         return;
     }
-    ::duetos::net::SocketSetRecvTimeout(ref.idx, kTcpRecvTimeoutTicks);
+    ::duetos::net::SocketSetRecvTimeout(ref.idx, kShellRecvPollTicks);
     u64 bytes = 0;
     u64 reads = 0;
     u64 t_first = 0;
     i64 n = 0;
-    while ((n = ::duetos::net::SocketRecvStream(ref.idx, buf.p, kTcpReadBytes)) > 0)
+    for (u32 silent = 0;;)
     {
+        if (ShellStopRequested())
+            return;
+        n = ::duetos::net::SocketRecvStream(ref.idx, buf.p, kTcpReadBytes);
+        if (n == kShellRecvTimedOut && ++silent < kTcpSilentPolls)
+            continue;
+        if (n <= 0)
+            break;
+        silent = 0;
         if (reads == 0)
             t_first = ::duetos::time::MonotonicNs();
         bytes += static_cast<u64>(n);
@@ -179,6 +187,8 @@ void CmdBenchAesGcm(u32 argc, char** argv)
     const u64 t0 = ::duetos::time::MonotonicNs();
     for (u64 r = 0; r < records; ++r)
     {
+        if (r % 64 == 0 && ShellStopRequested())
+            return;
         iv[0] = static_cast<u8>(r);
         iv[1] = static_cast<u8>(r >> 8);
         if (!::duetos::crypto::AesGcm128Encrypt(key, iv, nullptr, 0, pt.p, kGcmRecordBytes, ct.p, tag))

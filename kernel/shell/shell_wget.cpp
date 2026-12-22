@@ -536,6 +536,12 @@ bool TlsHandshakeOverSocket(u32 sock, duetos::net::tls::Connection* c, const u8 
     u32 idle_ticks = 0;
     while (c->state != duetos::net::tls::State::Established && c->state != duetos::net::tls::State::Failed)
     {
+        if (ShellStopRequested())
+        {
+            c->state = duetos::net::tls::State::Failed;
+            c->err = "interrupted";
+            break;
+        }
         const i64 n = duetos::net::SocketRecvStream(sock, flight + flight_len, kFlightCap - flight_len);
         if (n > 0)
         {
@@ -626,6 +632,7 @@ void DoHttpsFetch(const ParsedUrl& url, const char* dest)
         ConsoleWriteln("WGET: TCP connect failed");
         return;
     }
+    duetos::net::SocketSetRecvTimeout(static_cast<u32>(sock), kShellRecvPollTicks);
 
     // Seed the client_random + pre_master_secret from the
     // kernel CSPRNG. PMS first two bytes are the offered TLS
@@ -718,8 +725,12 @@ void DoHttpsFetch(const ParsedUrl& url, const char* dest)
     u32 enc_in_len = 0;
     u32 plain_len = 0;
     u32 idle_ticks = 0;
+    bool stopped = false;
     while (plain_len < kBodyCapBytes && idle_ticks < 300)
     {
+        stopped = ShellStopRequested();
+        if (stopped)
+            break;
         const i64 n =
             duetos::net::SocketRecvStream(static_cast<u32>(sock), enc_in + enc_in_len, kBodyCapBytes - enc_in_len);
         if (n > 0)
@@ -777,6 +788,11 @@ done:
     duetos::net::tls::ConnectionWipeSecrets(c);
     duetos::mm::KFree(c);
     duetos::mm::KFree(enc_in);
+    if (stopped)
+    {
+        duetos::mm::KFree(plain);
+        return;
+    }
 
     // Same HTTP-response handling as the HTTP path. Surface
     // status, headers, then write/print body.
@@ -949,6 +965,7 @@ void CmdWget(u32 argc, char** argv)
         ConsoleWriteln("WGET: TCP connect failed (no route, firewall, server down)");
         return;
     }
+    duetos::net::SocketSetRecvTimeout(static_cast<u32>(sock), kShellRecvPollTicks);
 
     char req[768];
     const u32 req_len = BuildHttpRequest(url, req, sizeof(req));
@@ -981,8 +998,12 @@ void CmdWget(u32 argc, char** argv)
     // Read until connection close, EOB cap, or 30s idle timeout
     // (300 ticks × 100 ms = ~30s).
     u32 idle_ticks = 0;
+    bool stopped = false;
     while (got < kBodyCapBytes && idle_ticks < 300)
     {
+        stopped = ShellStopRequested();
+        if (stopped)
+            break;
         const i64 n = duetos::net::SocketRecvStream(static_cast<u32>(sock), buf + got, kBodyCapBytes - got);
         if (n > 0)
         {
@@ -997,6 +1018,11 @@ void CmdWget(u32 argc, char** argv)
         ++idle_ticks;
     }
     duetos::net::SocketRelease(static_cast<u32>(sock));
+    if (stopped)
+    {
+        duetos::mm::KFree(buf);
+        return;
+    }
 
     const u32 status = ParseStatusCode(buf, got);
     const u32 body_off = FindBodyStart(buf, got);
@@ -1205,12 +1231,15 @@ void CmdSha256Sum(u32 argc, char** argv)
                 ConsoleWriteln(path);
                 continue;
             }
-            if (!duetos::fs::fat32::Fat32ReadFileStream(vol, &ent, &Sha256ChunkCb, &sctx))
+            bool stopped = false;
+            if (!ShellStreamFat32(vol, &ent, &Sha256ChunkCb, &sctx, &stopped))
             {
                 ConsoleWrite("SHA256SUM: I/O ERROR: ");
                 ConsoleWriteln(path);
                 continue;
             }
+            if (stopped)
+                return;
             used_fat32 = true;
         }
         else
@@ -1600,12 +1629,15 @@ void CmdXxd(u32 argc, char** argv)
     duetos::fs::fat32::DirEntry ent;
     if (vol != nullptr && duetos::fs::fat32::Fat32LookupPath(vol, path, &ent) && (ent.attributes & 0x10) == 0)
     {
-        if (!duetos::fs::fat32::Fat32ReadFileStream(vol, &ent, &XxdChunkCb, &s))
+        bool stopped = false;
+        if (!ShellStreamFat32(vol, &ent, &XxdChunkCb, &s, &stopped))
         {
             ConsoleWrite("XXD: I/O ERROR: ");
             ConsoleWriteln(path);
             return;
         }
+        if (stopped)
+            return;
         used_fat32 = true;
     }
     else
@@ -1723,12 +1755,15 @@ void CmdWc(u32 argc, char** argv)
         duetos::fs::fat32::DirEntry ent;
         if (vol != nullptr && duetos::fs::fat32::Fat32LookupPath(vol, argv[a], &ent) && (ent.attributes & 0x10) == 0)
         {
-            if (!duetos::fs::fat32::Fat32ReadFileStream(vol, &ent, &WcChunkCb, &w))
+            bool stopped = false;
+            if (!ShellStreamFat32(vol, &ent, &WcChunkCb, &w, &stopped))
             {
                 ConsoleWrite("WC: I/O ERROR: ");
                 ConsoleWriteln(argv[a]);
                 continue;
             }
+            if (stopped)
+                return;
         }
         else
         {
@@ -2118,7 +2153,13 @@ void CmdCrc32(u32 argc, char** argv)
         bool ok = false;
         if (vol != nullptr && duetos::fs::fat32::Fat32LookupPath(vol, path, &ent) && (ent.attributes & 0x10) == 0)
         {
-            ok = duetos::fs::fat32::Fat32ReadFileStream(vol, &ent, &CrcChunkCb, &s);
+            bool stopped = false;
+            ok = ShellStreamFat32(vol, &ent, &CrcChunkCb, &s, &stopped);
+            if (stopped)
+            {
+                duetos::mm::KFree(buf);
+                return;
+            }
         }
         if (!ok)
         {

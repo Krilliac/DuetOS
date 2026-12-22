@@ -22,8 +22,10 @@ inline constexpr u32 kBlendBenchRows = 8;
 
 /// Run every case over `iters` x 16384 pixels. Returns false when the heap
 /// cannot supply the two 64 KiB bitmaps. Context: a task; busy for the whole
-/// run, no lock held.
-bool BlendBenchRun(u64 iters, BlendBenchRow (&out)[kBlendBenchRows]);
+/// run, no lock held. `stop`, when given, is asked before every iteration and
+/// ends the run by returning true; the rows that did not finish keep their
+/// value.
+bool BlendBenchRun(u64 iters, BlendBenchRow (&out)[kBlendBenchRows], bool (*stop)() = nullptr);
 
 constexpr u64 BlendBenchNsPer1000Px(const BlendBenchRow& row)
 {

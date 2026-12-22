@@ -1058,7 +1058,8 @@ void CmdDmesg(u32 argc, char** argv)
                 return;
             }
             ConsoleWriteln("-- KERNEL.LOG (FAT32, general bucket; per-area logs in <AREA>.LOG) --");
-            fat::Fat32ReadFileStream(
+            bool stopped = false;
+            (void)ShellStreamFat32(
                 v, &e,
                 [](const u8* data, u64 len, void*)
                 {
@@ -1068,7 +1069,7 @@ void CmdDmesg(u32 argc, char** argv)
                     }
                     return true;
                 },
-                nullptr);
+                nullptr, &stopped);
             return;
         }
         switch (c)

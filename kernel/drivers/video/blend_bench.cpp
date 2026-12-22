@@ -61,7 +61,7 @@ constexpr BenchCase kCases[kBlendBenchRows] = {
 
 } // namespace
 
-bool BlendBenchRun(u64 iters, BlendBenchRow (&out)[kBlendBenchRows])
+bool BlendBenchRun(u64 iters, BlendBenchRow (&out)[kBlendBenchRows], bool (*stop)())
 {
     auto* dst = static_cast<u32*>(mm::KMalloc(kAreaPixels * 4ULL));
     auto* src = static_cast<u32*>(mm::KMalloc(kAreaPixels * 4ULL));
@@ -77,16 +77,25 @@ bool BlendBenchRun(u64 iters, BlendBenchRow (&out)[kBlendBenchRows])
         // Alpha 1..254: every pixel takes the full blend path.
         src[i] = ((static_cast<u32>(i % 254U) + 1U) << 24) | (static_cast<u32>(i * 40503ULL) & 0x00FFFFFFU);
     }
-    for (u32 c = 0; c < kBlendBenchRows; ++c)
+    bool stopped = false;
+    for (u32 c = 0; c < kBlendBenchRows && !stopped; ++c)
     {
         const BenchCase& bench = kCases[c];
         // Small areas repeat more, so every case covers the same pixels.
-        const u64 repeats = iters * (kAreaPixels / (static_cast<u64>(bench.w) * bench.h));
+        const u64 per_iter = kAreaPixels / (static_cast<u64>(bench.w) * bench.h);
+        const u64 repeats = iters * per_iter;
         const u64 start = time::MonotonicNs();
         for (u64 i = 0; i < repeats; ++i)
         {
+            if (stop != nullptr && i % per_iter == 0 && stop())
+            {
+                stopped = true;
+                break;
+            }
             bench.run(dst, src, bench.w, bench.h);
         }
+        if (stopped)
+            break;
         out[c] = {bench.name, iters * kAreaPixels, time::MonotonicNs() - start};
     }
     mm::KFree(dst);
