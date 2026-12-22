@@ -2391,21 +2391,20 @@ Only glyph foreground pixels are drawn, preserving the window contents between s
   destination-independent codes (`R2_BLACK`, `R2_NOTCOPYPEN`,
   `R2_COPYPEN`, `R2_WHITE`) fill flat instead of
   read-modify-writing, and `R2_NOP` short-circuits to no store at
-  all. GAP: window DCs still honour only `R2_BLACK` / `R2_WHITE`,
-  applied as a colour transform rather than a read-modify-write
-  against the framebuffer — the compositor display list carries a
-  colour but no raster-op channel (`// GAP:` markers on the
-  window-DC `PatBlt` and `Ellipse` arms of `gdi_objects.cpp`).
+  all. On window DCs, `PatBlt` reads the framebuffer back and
+  applies all 16 codes, and the kernel fill / stroke ops take a
+  raster op that PE32 gdi32 fills from the DC. GAP: the x64 gdi32
+  only applies a destination-independent colour transform for its
+  line, rectangle, ellipse and pixel calls.
 - Region API (rect-list): `CreateRectRgn`, `CreateRectRgnIndirect`,
   `CombineRgn`, `SetRectRgn`, `GetRgnBox`, `PtInRegion`,
   `RectInRegion`, `OffsetRgn`, `EqualRgn` — REAL. `CombineRgn` runs
   exact rect-list set algebra for `RGN_AND` / `RGN_OR` / `RGN_XOR` /
-  `RGN_DIFF` on multi-rect inputs, collapsing to the bounding box
-  only when the exact result exceeds the 8-rect per-region cap; the
+  `RGN_DIFF` on multi-rect inputs, with no rect cap and no
+  bounding-box fallback (up to 10000 live region handles); the
   geometry is host-tested (`tests/host/test_gdi32_region.cpp`,
   `tests/host/test_gdi32_region_combine.cpp`). `CreateEllipticRgn`
-  is REAL as a scan-line band approximation (bounded to the same
-  8-rect cap).
+  is REAL as a scan-line approximation of at most 8 bands.
 - Clip-region selection: `SelectClipRgn`, `ExtSelectClipRgn`,
   `GetClipRgn`, `OffsetClipRgn`, `IntersectClipRect`,
   `ExcludeClipRect`, `GetClipBox`, `PtVisible`, `RectVisible` —
@@ -2455,9 +2454,11 @@ Only glyph foreground pixels are drawn, preserving the window contents between s
   freestanding geometry in `userland/libs/gdi32/gdi32_path_geom.h`
   (host-tested by `tests/host/test_gdi32_path_geom.cpp` and live in
   `gdi_smoke`; `StrokePath`/`FillPath`/`StrokeAndFillPath`/`PathToRegion`
-  implicitly flatten recorded curves). GAP: fixed pools
-  (`GDI_PATH_SLOTS` open paths, `GDI_PATH_MAX_PTS` points) fail the
-  call on exhaustion.
+  implicitly flatten recorded curves). Open paths are not limited to
+  a fixed pool: slots past `GDI_PATH_SLOTS` come from the module
+  heap. GAP: a path holds at most 512 points and 32 subpaths
+  (`GDI_PATH_MAX_PTS` / `GDI_PATH_MAX_SUBPATHS`); a call that would
+  exceed either fails and leaves the path intact.
 - Shape regions: `CreateRoundRectRgn`, `CreatePolygonRgn` — STUB
   (`CreateEllipticRgn` is REAL, see above).
 - Metafiles: `CreateMetaFile`, `PlayMetaFile` — STUB
@@ -3102,7 +3103,9 @@ Covered under DirectX peripheral DLLs in §7.
 
 > **Status:** real COM-vtable shapes at canonical Win SDK ABI
 > slots; software rasterizer behind D3D9 / D3D11 / D3D12;
-> no real GPU; no shader execution; no Z-buffer.
+> no real GPU. D3D11 and D3D12 run SM4/SM5 vertex and pixel
+> shaders on a userland DXBC VM with texture sampling and a
+> Z-buffer; D3D9 has neither.
 > See [`wiki/subsystems/DirectX.md`](../subsystems/DirectX.md)
 > for the live narrative.
 
@@ -3150,7 +3153,8 @@ pixel shaders 106..114, queries 118).
 ### d3d11.dll  (~1 855 LOC) — `D3D11CreateDevice`, `D3D11CreateDeviceAndSwapChain`
 
 **ID3D11Device** vtable slots — REAL: 0..2 IUnknown, 3
-CreateBuffer, 5 CreateTexture2D, 9 CreateRenderTargetView,
+CreateBuffer, 5 CreateTexture2D, 7 CreateShaderResourceView,
+9 CreateRenderTargetView, 10 CreateDepthStencilView,
 11 CreateInputLayout, 12 CreateVertexShader, 15
 CreatePixelShader, 20 CreateBlendState, 21
 CreateDepthStencilState, 22 CreateRasterizerState, 23
@@ -3158,36 +3162,36 @@ CreateSamplerState, 29 CheckFormatSupport, 30
 CheckMultisampleQualityLevels, 33 CheckFeatureSupport, 37
 GetFeatureLevel, 40 GetImmediateContext.
 
-STUB: 4 CreateTexture1D, 6 CreateTexture3D, 7
-CreateShaderResourceView, 8 CreateUnorderedAccessView,
-10 CreateDepthStencilView, 13 CreateGeometryShader,
+STUB: 4 CreateTexture1D, 6 CreateTexture3D,
+8 CreateUnorderedAccessView, 13 CreateGeometryShader,
 14 CreateGeometryShaderWithStreamOutput, 16 CreateHullShader,
 17 CreateDomainShader, 18 CreateComputeShader, 19
 CreateClassLinkage, 24 CreateQuery, 25 CreatePredicate, 26
 CreateCounter, 27 CreateDeferredContext, 28 OpenSharedResource.
 
 **ID3D11DeviceContext** (canonical d3d11.h order) — REAL: 0..2
-IUnknown, 9 PSSetShader, 11 VSSetShader, 12 DrawIndexed, 13
+IUnknown, 7 VSSetConstantBuffers, 8 PSSetShaderResources,
+9 PSSetShader, 10 PSSetSamplers, 11 VSSetShader, 12 DrawIndexed, 13
 Draw, 14 Map (validates `map_type` ∈ {READ, WRITE, READ\_WRITE,
 WRITE\_DISCARD, WRITE\_NO\_OVERWRITE}; routes WRITE\_NO\_OVERWRITE
 on buffers to the same backing storage; rejects
 WRITE\_NO\_OVERWRITE on textures with `E_INVALIDARG`; records
 the last map\_type per buffer for read-back via
-`DuetOS_D3D11_PeekBufferMapType`), 15 Unmap, 17
-IASetInputLayout, 18
+`DuetOS_D3D11_PeekBufferMapType`), 15 Unmap, 16
+PSSetConstantBuffers, 17 IASetInputLayout, 18
 IASetVertexBuffers, 19 IASetIndexBuffer, 20
 DrawIndexedInstanced, 21 DrawInstanced, 24
 IASetPrimitiveTopology, 33 OMSetRenderTargets, 35
-OMSetBlendState (no-op), 36 OMSetDepthStencilState (no-op),
-43 RSSetState (no-op), 44 RSSetViewports, 45
-RSSetScissorRects (no-op), 48 UpdateSubresource, 50
-ClearRenderTargetView, 110 Flush, 113 GetType.
+OMSetBlendState, 36 OMSetDepthStencilState, 43 RSSetState,
+44 RSSetViewports, 45 RSSetScissorRects, 46
+CopySubresourceRegion, 47 CopyResource, 48 UpdateSubresource,
+50 ClearRenderTargetView, 53 ClearDepthStencilView, 110
+ClearState, 111 Flush, 112 GetType.
 
-STUB: every other slot (constant buffers, shader resource
-views, samplers, predication, geometry/hull/domain stages,
-async queries, indirect draws, dispatch, copy operations,
-SOSetTargets, OMSetRenderTargetsAndUnorderedAccessViews,
-ClearUnorderedAccessView*, ClearState, ResolveSubresource).
+STUB: predication, geometry/hull/domain stages, async queries,
+indirect draws, dispatch, SOSetTargets,
+OMSetRenderTargetsAndUnorderedAccessViews,
+ClearUnorderedAccessView*, ResolveSubresource.
 
 **Thunked imports (auto-generated from `kernel/subsystems/win32/thunks_table.inc`):**
 
@@ -3240,15 +3244,17 @@ emitting one `[d3d12] ResourceBarrier StateBefore mismatch:
 recorded=… declared=… after=…` line via SYS_DEBUG_PRINT for
 the first three mismatches; ALIASING / UAV are no-op
 success), 29 SetComputeRootSignature (no-op),
-30 SetGraphicsRootSignature, 43 IASetIndexBuffer, 44
+30 SetGraphicsRootSignature, 32 SetGraphicsRootDescriptorTable,
+38 SetGraphicsRootConstantBufferView, 40
+SetGraphicsRootShaderResourceView, 43 IASetIndexBuffer, 44
 IASetVertexBuffers (walks `n` views from `start_slot`,
 populating each of the 32 IA slots independently so the
 PSO's per-element InputSlot can pick the right VB per
 attribute), 46 OMSetRenderTargets, 47
-ClearDepthStencilView (no-op), 48 ClearRenderTargetView.
+ClearDepthStencilView (depth only), 48 ClearRenderTargetView.
 
-STUB: every other slot (all root-table / root-32-bit /
-root-CBV/SRV/UAV setters at slots 31..42, ExecuteBundle,
+STUB: every other slot (the compute, root-32-bit and root-UAV
+setters, ExecuteBundle,
 SetDescriptorHeaps, every Begin/End-Query and predicate slot,
 ClearUnorderedAccessView*, DiscardResource, SetMarker,
 ExecuteIndirect, OMSetBlendFactor, OMSetStencilRef,
@@ -3538,9 +3544,10 @@ of identical source is byte-exact; `D3DReflect` round-trips the
 blob; `DuetOS_D3DCompiler_PeekBlobMagic` exposes the magic for
 smoke tests.
 
-GAP: the emitted bytecode is **not executed** by the d3d11/d3d12
-draw path — the rasterizer stays pass-through. STUB: texture /
-sampler grammar, control flow, intrinsic library, optimisation.
+The bytecode is executable SM4/SM5 and d3d11/d3d12 run it on the
+userland DXBC VM; the grammar includes `Texture2D` / `SamplerState`,
+`if` / `else`, `discard` and the common intrinsics. STUB: loops,
+optimisation.
 `d3dcompiler_47.dll` (versioned alias) is not built today. See
 [`wiki/subsystems/DirectX.md`](../subsystems/DirectX.md) for the
 HLSL-subset narrative.
@@ -3777,9 +3784,9 @@ above and are deliberately absent from this list.
 - **HLSL / DXC compiler** — `D3DCompile` / `D3DCompile2` are
   real in `userland/libs/d3dcompiler/`: lex + parse + DXBC-
   shaped blob emission. `D3DCompileFromFile` and the full DXIL
-  toolchain are still missing, and the d3d11/d3d12 draw path
-  still ignores the bytecode (closest the GPU gets is the
-  pass-through rasterizer in `dx_raster.h`).
+  toolchain are still missing. The d3d11/d3d12 draw path runs
+  the bytecode on the CPU (`dx_dxbc_vm.h`); nothing runs it on
+  a GPU.
 - **Real GPU drivers** — DXGK / WDDM, vendor-specific kernel
   miniports (NVIDIA, AMD, Intel). Our "GPU" is a CPU
   rasterizer.
