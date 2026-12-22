@@ -20957,13 +20957,18 @@ Ruled out:
 
 ## wget saves nothing when a transfer does not finish (2026-12-22, rv2-wget)
 
-A download that stalls, breaks, or closes before its `Content-Length` or last
-chunk is reported, sets `$?` to 1 and leaves the destination untouched.
+A download that stalls, breaks, closes before its `Content-Length` or last
+chunk, or does not fit the 256 KiB limit is reported, sets `$?` to 1 and leaves
+the destination untouched. HTTP and HTTPS end in one `WgetFinishResponse`, and
+`$?` is 1 until that says otherwise.
 
 Ruled out:
 
 - Saving the partial body with a warning: a truncated program at the install
   path looks installed, and it would replace a good older copy.
+- Judging a TLS record by its length before it is decrypted ("no longer fits, so
+  it is the limit"): the length is not authenticated, and a forged record near
+  the limit made a cut download pass. The buffer has room for one more record.
 - Failing every close that lacks TLS `close_notify`: responses framed only by
   the close download today from servers that never send it.
 

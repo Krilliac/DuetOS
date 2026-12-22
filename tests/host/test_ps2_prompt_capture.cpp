@@ -128,6 +128,7 @@ u64 g_reset_done = 0;
 u8 g_scan_again = 0;
 SakFilter g_sak{};
 bool g_inject_served_last = false;
+#include "ppc_current_modifiers.inc"
 #include "ppc_held.inc"
 } // namespace
 
@@ -144,7 +145,6 @@ void LetGoForReader(const ScanCode& sc);
 
 namespace
 {
-#include "ppc_current_modifiers.inc"
 #include "ppc_delete_modifiers.inc"
 #include "ppc_translate_ext.inc"
 #include "ppc_translate_fkey.inc"

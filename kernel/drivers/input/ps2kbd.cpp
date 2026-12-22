@@ -1080,12 +1080,14 @@ u8 TryReadScanCode()
 // g_held_keys under its lock.
 u16 HeldPress(u8 key, u16 code)
 {
+    Ps2ModifierState mods{};
     {
         sync::SpinLockGuard guard{g_ring_pop_lock};
         // Still down, or let go by a keyboard reset, which releases every key
         // that is remembered here.
         if ((g_reader_keys[key >> 6] & (1ULL << (key & 63))) != 0 || g_keys_reset >= g_read.end)
             return g_held_keys.Press(key, code);
+        mods = g_mods;
     }
     // A prompt has taken the release since the pop. It could not know this
     // code, and no other release follows. Remembering the key now would turn
@@ -1093,6 +1095,7 @@ u16 HeldPress(u8 key, u16 code)
     KeyEvent up{};
     up.code = code;
     up.is_release = true;
+    up.modifiers = CurrentModifiers(mods);
     KeyboardInjectEvent(up);
     return kKeyNone;
 }

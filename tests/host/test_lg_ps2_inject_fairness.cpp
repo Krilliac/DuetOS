@@ -112,6 +112,7 @@ u64 g_reset_done = 0;
 u8 g_scan_again = 0;
 SakFilter g_sak{};
 bool g_inject_served_last = false;
+#include "lg_fair_current_modifiers.inc"
 #include "lg_fair_held.inc"
 
 void ResetAll()
@@ -151,7 +152,6 @@ u64 InjectDepth()
 
 namespace
 {
-#include "lg_fair_current_modifiers.inc"
 #include "lg_fair_delete_modifiers.inc"
 #include "lg_fair_translate_ext.inc"
 #include "lg_fair_translate_fkey.inc"

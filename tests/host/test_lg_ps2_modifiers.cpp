@@ -74,6 +74,7 @@ bool g_unread_pending = false;
 
 #include "lg_ps2_ring.inc"
 #include "lg_ps2_ring_pop.inc"
+#include "lg_ps2_current_modifiers.inc"
 #include "lg_ps2_held.inc"
 
 std::deque<KeyEvent> g_inject;
@@ -130,7 +131,6 @@ u8 Ps2KeyboardRead()
 
 namespace
 {
-#include "lg_ps2_current_modifiers.inc"
 #include "lg_ps2_delete_modifiers.inc"
 #include "lg_ps2_translate_ext.inc"
 #include "lg_ps2_translate_fkey.inc"

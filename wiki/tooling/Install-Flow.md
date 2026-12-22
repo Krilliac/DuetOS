@@ -25,7 +25,7 @@ vendored binary blob.
 
 | Step | Command | Notes |
 |------|---------|-------|
-| Fetch | `wget http://host/myapp.exe /apps/myapp.exe` <br> `wget http://host/some.dll /lib/some.dll` (or put the DLL beside the .exe) | HTTP works. HTTPS works over TLS 1.2 (ECDHE/RSA) only; a TLS 1.3-only server fails. `wget` keeps at most 256 KiB of response, headers included; a larger file is truncated and still reported as saved. A transfer that goes silent for about 33 s, breaks, or closes before `Content-Length` (or the last chunk) saves nothing and sets `$?` to 1; an existing destination file is left as it was. Decodes `Transfer-Encoding: chunked`, surfaces `Location:` on 3xx without auto-following. |
+| Fetch | `wget http://host/myapp.exe /apps/myapp.exe` <br> `wget http://host/some.dll /lib/some.dll` (or put the DLL beside the .exe) | HTTP works. HTTPS works over TLS 1.2 (ECDHE/RSA) only; a TLS 1.3-only server fails. `wget` takes at most 256 KiB of response, headers included. A larger file, a transfer that goes silent for about 33 s, breaks, or closes before `Content-Length` (or the last chunk), and any answer other than 2xx save nothing and set `$?` to 1; an existing destination file is left as it was. Decodes `Transfer-Encoding: chunked`, shows `Location:` on 3xx without following it. |
 | Verify | `sha256sum /apps/myapp.exe` <br> `crc32 /apps/myapp.exe` | SHA-256 is the canonical published hash; CRC-32 is fast sanity. |
 | Extract | `unzip /fat/downloads/foo.zip` | Entries land at `/unzip/<entry-path>` on FAT32 vol 0; intermediate directories are created. Archive max 512 bytes (a larger one is reported as `NOT A ZIP / OPEN FAILED`), entry max 1 MiB. |
 | Install | (no copy step) | `cp` writes only to `/tmp/<name>`, so fetch DLLs straight into `/lib/`. Any `.dll` under FAT32 `/lib/` is auto-preloaded into every PE process. |
@@ -63,8 +63,8 @@ loader sees it everywhere.
   certificate's Subject Alternative Name (a leftmost `*.` wildcard is
   allowed); the CN is used only when the certificate has no SAN. An IP
   address matches only an IP entry in the SAN.
-- **Download size** — `wget` keeps at most 256 KiB of response,
-  headers included.
+- **Download size** — `wget` takes at most 256 KiB of response,
+  headers included, and refuses to save a larger one.
 - **Side-by-side DLLs** — DLLs are also loaded from the .exe's own
   directory, with their own imports, up to 6 levels deep.
 - **FAT32 `/lib/` is volume 0** — the first mounted FAT32

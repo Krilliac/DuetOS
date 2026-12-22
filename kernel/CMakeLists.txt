@@ -855,6 +855,7 @@ add_custom_command(
     DEPENDS "${DUETOS_SXS_FIXTURE_SCRIPT}"
             "${CMAKE_SOURCE_DIR}/userland/libs/sxslib/sxslib.c"
             "${CMAKE_SOURCE_DIR}/userland/apps/sxs_test/sxs_test.c"
+            ${DUETOS_DLL_HEADERS}
     COMMENT "Compiling side-by-side DLL fixture (SXSTEST.EXE + SXSLIB.DLL)"
     VERBATIM)
 add_custom_target(duetos-sxs-fixture ALL DEPENDS "${DUETOS_SXS_FIXTURE_STAMP}")
@@ -2080,8 +2081,8 @@ add_custom_command(
     DEPENDS
         "${CMAKE_SOURCE_DIR}/userland/libs/steam_api/steam_api.c"
         "${CMAKE_SOURCE_DIR}/userland/libs/steam_api/steam_api.def"
-        "${CMAKE_SOURCE_DIR}/userland/libs/steam_api/steam_appid_parse.h"
         "${CMAKE_SOURCE_DIR}/userland/libs/steam_api/build.sh"
+        ${DUETOS_DLL_HEADERS}
         "${DUETOS_EMBED_BLOB_SCRIPT}"
     COMMENT "Compiling + embedding steam_api64.dll (clean-room offline Steamworks PE64)"
     VERBATIM)

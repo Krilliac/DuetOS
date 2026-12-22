@@ -1,17 +1,9 @@
 /*
  * DuetOS — shell `wget` / `curl` commands.
  *
- * Unix-style file downloader for the kernel shell. v0 speaks
- * plain HTTP/1.1 over the kernel net stack (TCP + DNS already
- * working — see `wiki/networking/Live-Internet.md` for the
- * proof-of-concept that reaches www.google.com over QEMU SLIRP).
- *
- * HTTPS is gated on the TLS 1.2 Connection state machine; every
- * primitive it needs is already in `kernel/net/tls.h` (see
- * `wiki/networking/TLS-Roadmap.md`). When that wiring lands,
- * this same command parses the `https://` scheme, hands the
- * socket to TlsClient*, and the rest of the body-read loop is
- * unchanged.
+ * Unix-style file downloader for the kernel shell: HTTP/1.1 over the
+ * kernel net stack, and HTTPS over TLS 1.2 (`kernel/net/tls.h`, limits in
+ * `wiki/networking/TLS-Roadmap.md`).
  *
  * Syntax:
  *
@@ -23,9 +15,8 @@
  *   wget -O <dest> <url>    Same as above, GNU-wget compat form.
  *
  * Limits:
- *   - HTTP only (HTTPS pending TLS state machine).
- *   - Body capped at 256 KiB to keep the heap allocation
- *     bounded — typical for an installer / config file fetch.
+ *   - A response of at most 256 KiB, headers included, to keep the heap
+ *     allocation bounded. A larger one is shown up to there, never saved.
  *   - No redirects (3xx). Reports the Location header and
  *     exits 1 so the user can re-run with the new URL.
  *   - No conditional requests (If-Modified-Since etc.).
@@ -301,11 +292,9 @@ u32 FindHeader(const u8* buf, u32 header_len, const char* name, char* out, u32 o
 
 // Decode an HTTP chunked-transfer-encoding stream IN-PLACE.
 // `src` points at the body bytes, `src_len` is the chunked-encoded
-// length. On success returns the decoded payload length and writes
-// the bytes to `dst` (which can alias src). Returns 0 on any
-// malformed input — caller falls back to "treat body as already-
-// decoded" since most plain-static servers reply Content-Length.
-u32 DecodeChunked(const u8* src, u32 src_len, u8* dst, u32 dst_cap)
+// length, and `dst` can alias `src`. False on malformed input; true with
+// the payload length, which may be 0, in `*out_len`.
+bool DecodeChunked(const u8* src, u32 src_len, u8* dst, u32 dst_cap, u32* out_len)
 {
     u32 in = 0;
     u32 out = 0;
@@ -325,34 +314,37 @@ u32 DecodeChunked(const u8* src, u32 src_len, u8* dst, u32 dst_cap)
             else if (c >= 'A' && c <= 'F')
                 d = c - 'A' + 10;
             else
-                return 0;
+                return false;
             chunk_len = (chunk_len << 4) | d;
             digit_seen = true;
             if (chunk_len > 16u * 1024u * 1024u)
-                return 0;
+                return false;
         }
         if (!digit_seen)
-            return 0;
+            return false;
         // Skip optional chunk-extension (";name=value") + CRLF.
         while (in < src_len && src[in] != '\n')
             ++in;
         if (in >= src_len)
-            return 0;
-        ++in; // past '\n'
-        if (chunk_len == 0)
-            return out; // last chunk; ignore trailers
+            return false;
+        ++in;               // past '\n'
+        if (chunk_len == 0) // last chunk; ignore trailers
+        {
+            *out_len = out;
+            return true;
+        }
         if (in + chunk_len > src_len || out + chunk_len > dst_cap)
-            return 0;
+            return false;
         for (u32 k = 0; k < chunk_len; ++k)
             dst[out + k] = src[in + k];
         in += chunk_len;
         out += chunk_len;
         // Trailing CRLF after the chunk data.
         if (in + 2 > src_len || src[in] != '\r' || src[in + 1] != '\n')
-            return 0;
+            return false;
         in += 2;
     }
-    return out;
+    return false; // no last chunk
 }
 
 u32 ParseStatusCode(const u8* buf, u32 len);
@@ -364,6 +356,7 @@ struct WgetFraming
     bool headers; // the blank line after the headers has arrived
     bool chunked;
     bool has_length; // Content-Length, ignored when chunked
+    bool unreadable; // one of the two is there and not understood
     u64 length;
 };
 
@@ -376,20 +369,29 @@ WgetFraming ParseFraming(const u8* buf, u32 len)
     if (!f.headers)
         return f;
     char value[32];
-    if (FindHeader(buf, f.body_off, "Transfer-Encoding", value, sizeof(value)) > 0 && StrCaseEqN(value, "chunked", 7))
+    const auto ends = [&value](u32 at)
     {
-        f.chunked = true;
+        while (value[at] == ' ' || value[at] == '\t')
+            ++at;
+        return value[at] == '\0';
+    };
+    if (FindHeader(buf, f.body_off, "Transfer-Encoding", value, sizeof(value)) > 0)
+    {
+        f.chunked = StrCaseEqN(value, "chunked", 7) && ends(7);
+        f.unreadable = !f.chunked;
         return f;
     }
-    const u32 n = FindHeader(buf, f.body_off, "Content-Length", value, sizeof(value));
+    if (FindHeader(buf, f.body_off, "Content-Length", value, sizeof(value)) == 0)
+        return f;
     u32 i = 0;
-    for (; i < n && value[i] >= '0' && value[i] <= '9'; ++i)
+    for (; value[i] >= '0' && value[i] <= '9'; ++i)
     {
         // Saturate: anything this large is far past the body cap anyway.
         if (f.length < (u64{1} << 40))
             f.length = f.length * 10 + u64(value[i] - '0');
     }
-    f.has_length = i > 0 && (i == n || value[i] == ' ' || value[i] == '\t');
+    f.has_length = i > 0 && ends(i);
+    f.unreadable = !f.has_length;
     return f;
 }
 
@@ -427,8 +429,8 @@ bool ChunkedBodyEnded(const u8* src, u32 len)
     return false;
 }
 
-// True when nothing more of this response can be coming, so the receive
-// loop need not wait for a server that keeps the connection open.
+// True when nothing more of this response can be coming or is of use, so the
+// receive loop need not wait for a server that keeps the connection open.
 bool ResponseComplete(const u8* buf, u32 len)
 {
     const WgetFraming f = ParseFraming(buf, len);
@@ -436,6 +438,8 @@ bool ResponseComplete(const u8* buf, u32 len)
         return false;
     const u32 status = ParseStatusCode(buf, len);
     if (status == 204 || status == 304) // never carry a body
+        return true;
+    if (f.unreadable)
         return true;
     if (f.chunked)
         return ChunkedBodyEnded(buf + f.body_off, len - f.body_off);
@@ -451,34 +455,27 @@ enum class WgetRecvEnd
     Broken,    // a receive or record-layer error
 };
 
-// The one verdict for both receive loops. False: the download failed, has
-// been reported and `$?` set, and nothing may be written. True: *body_len is
-// trimmed to Content-Length. `capped` = the kBodyCapBytes limit cut the body.
+// Why this response is not the whole of what was asked for; nullptr when it is.
 // GAP: with neither Content-Length nor chunked coding, a close that cuts the body (also a TCP reset,
 // which the socket reports as a close, or TLS without close_notify) passes as complete - revisit when
 // the socket tells a reset from a FIN.
-bool WgetAcceptResponse(const u8* buf, u32 len, WgetRecvEnd end, bool capped, u32* body_len)
+const char* WgetTransferProblem(const u8* buf, u32 len, WgetRecvEnd end)
 {
     const WgetFraming f = ParseFraming(buf, len);
-    if (!capped && !ResponseComplete(buf, len))
-    {
-        const char* why = nullptr;
-        if (end == WgetRecvEnd::Stalled)
-            why = "WGET: TRANSFER STALLED, NOTHING SAVED";
-        else if (end == WgetRecvEnd::Broken)
-            why = "WGET: TRANSFER FAILED, NOTHING SAVED";
-        else if (end == WgetRecvEnd::Truncated || !f.headers || f.chunked || f.has_length)
-            why = "WGET: TRANSFER INCOMPLETE, NOTHING SAVED";
-        if (why != nullptr)
-        {
-            ConsoleWriteln(why);
-            ShellSetExit(1);
-            return false;
-        }
-    }
-    if (f.has_length && u64(*body_len) > f.length)
-        *body_len = static_cast<u32>(f.length);
-    return true;
+    if (f.unreadable)
+        return "WGET: UNKNOWN BODY LENGTH, NOTHING SAVED";
+    const bool complete = ResponseComplete(buf, len);
+    if (len > kBodyCapBytes || (len == kBodyCapBytes && !complete))
+        return "WGET: LARGER THAN 256 KIB, NOTHING SAVED";
+    if (complete)
+        return nullptr;
+    if (end == WgetRecvEnd::Stalled)
+        return "WGET: TRANSFER STALLED, NOTHING SAVED";
+    if (end == WgetRecvEnd::Broken)
+        return "WGET: TRANSFER FAILED, NOTHING SAVED";
+    if (end == WgetRecvEnd::Truncated || !f.headers || f.chunked || f.has_length)
+        return "WGET: TRANSFER INCOMPLETE, NOTHING SAVED";
+    return nullptr;
 }
 
 // Parse the "HTTP/1.x XXX ..." status line; returns the 3-digit
@@ -542,6 +539,149 @@ void MkdirParents(const duetos::fs::fat32::Volume* vol, const char* path)
             tmp[j] = '/';
         }
     }
+}
+
+// The value of `Location:`, at any length.
+void WriteLocation(const u8* buf, u32 header_len)
+{
+    for (u32 i = 0; i + 9 < header_len; ++i)
+    {
+        const bool at_line_start = (i == 0) || (buf[i - 1] == '\n');
+        if (!at_line_start || !StrCaseEqN(reinterpret_cast<const char*>(buf + i), "Location:", 9))
+            continue;
+        u32 k = i + 9;
+        while (k < header_len && (buf[k] == ' ' || buf[k] == '\t'))
+            ++k;
+        ConsoleWrite("        ");
+        while (k < header_len && buf[k] != '\r' && buf[k] != '\n')
+            ConsoleWriteChar(static_cast<char>(buf[k++]));
+        ConsoleWriteln("");
+        return;
+    }
+}
+
+void WgetPrintBody(const u8* body, u32 body_len)
+{
+    // Capped to avoid blowing out the framebuffer console buffer.
+    constexpr u32 kPrintCap = 4096;
+    const u32 print_len = body_len > kPrintCap ? kPrintCap : body_len;
+    for (u32 i = 0; i < print_len; ++i)
+        ConsoleWriteChar(static_cast<char>(body[i]));
+    if (body_len > kPrintCap)
+    {
+        ConsoleWrite("\n[... ");
+        WriteU64Dec(body_len - kPrintCap);
+        ConsoleWriteln(" more bytes elided; pass a dest path to save full body]");
+    }
+    else
+    {
+        ConsoleWriteln("");
+    }
+}
+
+// All that follows the receive loop, for HTTP and HTTPS alike: report the
+// response, then print the body or save it to `dest`. Sets `$?` to 0 on
+// success; the caller has set it to 1. The chunked body is decoded in `buf`.
+void WgetFinishResponse(const char* label, u8* buf, u32 got, WgetRecvEnd end, const char* dest)
+{
+    const WgetFraming framing = ParseFraming(buf, got);
+    const u32 status = ParseStatusCode(buf, got);
+    const u32 body_off = framing.body_off;
+    u32 body_len = got - body_off;
+
+    // What it is comes before the body prints or is written.
+    char value[96];
+    ConsoleWrite(label);
+    WriteU64Dec(status);
+    if (FindHeader(buf, body_off, "Content-Type", value, sizeof(value)) > 0)
+    {
+        ConsoleWrite("  type=");
+        ConsoleWrite(value);
+    }
+    if (FindHeader(buf, body_off, "Content-Length", value, sizeof(value)) > 0)
+    {
+        ConsoleWrite("  length=");
+        ConsoleWrite(value);
+    }
+    ConsoleWriteln("");
+
+    // Its body is never used, so only the headers have to be whole. Not
+    // followed: that keeps the command predictable and avoids loops.
+    if (status >= 300 && status < 400 && framing.headers)
+    {
+        ConsoleWriteln("WGET: redirect — Location header (re-run wget with this URL):");
+        WriteLocation(buf, body_off);
+        return;
+    }
+    const char* problem = WgetTransferProblem(buf, got, end);
+    // The console shows the start of a response that is too large.
+    const bool only_start = problem != nullptr && got >= kBodyCapBytes && dest == nullptr && framing.headers &&
+                            !framing.unreadable && !framing.chunked;
+    if (problem != nullptr && !only_start)
+    {
+        ConsoleWriteln(problem);
+        return;
+    }
+    if (status == 0)
+    {
+        ConsoleWriteln("WGET: malformed response (no HTTP status line)");
+        return;
+    }
+    const bool success = status >= 200 && status < 300;
+    if (!success && dest != nullptr)
+    {
+        ConsoleWriteln("WGET: SERVER REFUSED, NOTHING SAVED");
+        return;
+    }
+
+    if (framing.has_length && body_len > framing.length)
+        body_len = static_cast<u32>(framing.length);
+    if (framing.chunked && status != 204)
+    {
+        const u32 coded_len = body_len;
+        if (!DecodeChunked(buf + body_off, coded_len, buf + body_off, coded_len, &body_len))
+        {
+            ConsoleWriteln("WGET: chunked decode failed (malformed Transfer-Encoding)");
+            return;
+        }
+        ConsoleWrite("WGET: chunked-decoded ");
+        WriteU64Dec(coded_len);
+        ConsoleWrite(" -> ");
+        WriteU64Dec(body_len);
+        ConsoleWriteln(" bytes");
+    }
+    ConsoleWrite("WGET: total wire=");
+    WriteU64Dec(got);
+    ConsoleWrite("  body=");
+    WriteU64Dec(body_len);
+    ConsoleWriteln("");
+
+    if (dest == nullptr)
+    {
+        WgetPrintBody(buf + body_off, body_len);
+        if (success)
+            ShellSetExit(0);
+        return;
+    }
+    // Save to FAT32. Auto-mkdir intermediate directories.
+    const auto* vol = duetos::fs::fat32::Fat32Volume(0);
+    if (vol == nullptr)
+    {
+        ConsoleWriteln("WGET: NO FAT32 VOLUME MOUNTED");
+        return;
+    }
+    MkdirParents(vol, dest);
+    if (duetos::fs::fat32::Fat32CreateAtPath(vol, dest, buf + body_off, body_len) != static_cast<i64>(body_len))
+    {
+        ConsoleWrite("WGET: CREATE FAIL ");
+        ConsoleWriteln(dest);
+        return;
+    }
+    ConsoleWrite("WGET: saved ");
+    WriteU64Dec(body_len);
+    ConsoleWrite(" bytes to ");
+    ConsoleWriteln(dest);
+    ShellSetExit(0);
 }
 
 // Verify a TLS 1.2 Certificate handshake body (RFC 5246 7.4.2) against the
@@ -837,7 +977,11 @@ void DoHttpsFetch(const ParsedUrl& url, const char* dest)
 
     // Read encrypted records, decrypt, accumulate plaintext.
     auto* enc_in = static_cast<u8*>(duetos::mm::KMalloc(kBodyCapBytes));
-    auto* plain = static_cast<u8*>(duetos::mm::KMalloc(kBodyCapBytes));
+    // Room for one whole record past the limit (RFC 5246 6.2.1), so that the one
+    // that crosses it is authenticated like any other: nothing in front of that
+    // check, its length least of all, may end a download as complete.
+    constexpr u32 kPlainCap = kBodyCapBytes + 16384;
+    auto* plain = static_cast<u8*>(duetos::mm::KMalloc(kPlainCap));
     if (enc_in == nullptr || plain == nullptr)
     {
         if (enc_in != nullptr)
@@ -854,7 +998,6 @@ void DoHttpsFetch(const ParsedUrl& url, const char* dest)
     u32 plain_len = 0;
     u32 idle_ticks = 0;
     bool stopped = false;
-    bool capped = false;
     WgetRecvEnd end = WgetRecvEnd::Closed;
     while (plain_len < kBodyCapBytes && idle_ticks < 300)
     {
@@ -869,7 +1012,7 @@ void DoHttpsFetch(const ParsedUrl& url, const char* dest)
             idle_ticks = 0;
             // Peel off as many complete TLS records as we can.
             u32 off = 0;
-            while (off + 5 < enc_in_len)
+            while (off + 5 < enc_in_len && plain_len < kBodyCapBytes)
             {
                 duetos::net::tls::RecordView rv{};
                 if (!duetos::net::tls::TlsPeekRecord(enc_in + off, enc_in_len - off, &rv))
@@ -879,18 +1022,10 @@ void DoHttpsFetch(const ParsedUrl& url, const char* dest)
                     break; // partial; wait for more
                 if (rv.type == duetos::net::tls::kContentApplicationData || rv.type == duetos::net::tls::kContentAlert)
                 {
-                    // A record of legal size (RFC 5246 6.2.1) that no longer fits is the body cap.
-                    constexpr u32 kGcmOverhead = 8u + 16u; // explicit nonce + tag
-                    const u32 pt_len = rv.length > kGcmOverhead ? rv.length - kGcmOverhead : 0;
-                    if (pt_len <= 16384u && pt_len > kBodyCapBytes - plain_len)
-                    {
-                        capped = true;
-                        goto done;
-                    }
                     u32 pt_chunk = 0;
                     bool peer_closed = false; // set only by an authenticated close_notify
                     if (!duetos::net::tls::ConnectionDecryptApp(c, enc_in + off, record_total, plain + plain_len,
-                                                                kBodyCapBytes - plain_len, &pt_chunk, &peer_closed))
+                                                                kPlainCap - plain_len, &pt_chunk, &peer_closed))
                     {
                         ConsoleWriteln("WGET: TLS record decrypt failed");
                         end = WgetRecvEnd::Broken;
@@ -939,93 +1074,7 @@ done:
         return;
     }
 
-    // Same HTTP-response handling as the HTTP path. Surface
-    // status, headers, then write/print body.
-    const u32 status = ParseStatusCode(plain, plain_len);
-    const u32 body_off = FindBodyStart(plain, plain_len);
-    u32 body_len = plain_len - body_off;
-    char ctype[96];
-    char clen[32];
-    char xfer[32];
-    const u32 ctype_n = FindHeader(plain, body_off, "Content-Type", ctype, sizeof(ctype));
-    const u32 clen_n = FindHeader(plain, body_off, "Content-Length", clen, sizeof(clen));
-    const u32 xfer_n = FindHeader(plain, body_off, "Transfer-Encoding", xfer, sizeof(xfer));
-    ConsoleWrite("WGET: HTTPS ");
-    WriteU64Dec(status);
-    if (ctype_n > 0)
-    {
-        ConsoleWrite("  type=");
-        ConsoleWrite(ctype);
-    }
-    if (clen_n > 0)
-    {
-        ConsoleWrite("  length=");
-        ConsoleWrite(clen);
-    }
-    ConsoleWriteln("");
-    if (!WgetAcceptResponse(plain, plain_len, end, capped || plain_len >= kBodyCapBytes, &body_len))
-    {
-        duetos::mm::KFree(plain);
-        return;
-    }
-    if (xfer_n > 0 && StrCaseEqN(xfer, "chunked", 7))
-    {
-        const u32 decoded = DecodeChunked(plain + body_off, body_len, plain + body_off, kBodyCapBytes - body_off);
-        if (decoded == 0)
-        {
-            ConsoleWriteln("WGET: chunked decode failed");
-            ShellSetExit(1);
-            duetos::mm::KFree(plain);
-            return;
-        }
-        body_len = decoded;
-    }
-    ConsoleWrite("WGET: total wire=");
-    WriteU64Dec(plain_len);
-    ConsoleWrite("  body=");
-    WriteU64Dec(body_len);
-    ConsoleWriteln("");
-
-    if (dest == nullptr)
-    {
-        constexpr u32 kPrintCap = 4096;
-        const u32 print_len = body_len > kPrintCap ? kPrintCap : body_len;
-        for (u32 i = 0; i < print_len; ++i)
-            ConsoleWriteChar(static_cast<char>(plain[body_off + i]));
-        if (body_len > kPrintCap)
-        {
-            ConsoleWrite("\n[... ");
-            WriteU64Dec(body_len - kPrintCap);
-            ConsoleWriteln(" more bytes elided]");
-        }
-        else
-        {
-            ConsoleWriteln("");
-        }
-        duetos::mm::KFree(plain);
-        return;
-    }
-    const auto* vol = duetos::fs::fat32::Fat32Volume(0);
-    if (vol == nullptr)
-    {
-        ConsoleWriteln("WGET: NO FAT32 VOLUME for dst");
-        duetos::mm::KFree(plain);
-        return;
-    }
-    MkdirParents(vol, dest);
-    const auto written = duetos::fs::fat32::Fat32CreateAtPath(vol, dest, plain + body_off, body_len);
-    if (written != static_cast<duetos::i64>(body_len))
-    {
-        ConsoleWrite("WGET: CREATE FAIL ");
-        ConsoleWriteln(dest);
-    }
-    else
-    {
-        ConsoleWrite("WGET: saved ");
-        WriteU64Dec(body_len);
-        ConsoleWrite(" bytes to ");
-        ConsoleWriteln(dest);
-    }
+    WgetFinishResponse("WGET: HTTPS ", plain, plain_len, end, dest);
     duetos::mm::KFree(plain);
 }
 
@@ -1033,14 +1082,15 @@ done:
 
 void CmdWget(u32 argc, char** argv)
 {
+    // Failed until WgetFinishResponse says otherwise. Ctrl+C sets its own code.
+    ShellSetExit(1);
     if (argc < 2)
     {
         ConsoleWriteln("WGET: usage: wget [-O <dest>] <url>");
         ConsoleWriteln("       wget <url>                 print body to console");
         ConsoleWriteln("       wget <url> <dest>          save body to FAT32 path");
         ConsoleWriteln("       wget -O <dest> <url>       same as above (GNU-wget)");
-        ConsoleWriteln("       HTTPS pending TLS state machine — see");
-        ConsoleWriteln("       wiki/networking/TLS-Roadmap.md");
+        ConsoleWriteln("       A response over 256 KiB, a redirect or an error page is not saved.");
         return;
     }
 
@@ -1184,147 +1234,7 @@ void CmdWget(u32 argc, char** argv)
         return;
     }
 
-    const u32 status = ParseStatusCode(buf, got);
-    const u32 body_off = FindBodyStart(buf, got);
-    u32 body_len = got - body_off;
-
-    // Surface Content-Type / Content-Length so the user sees
-    // what they're getting BEFORE the body prints / writes.
-    char ctype[96];
-    char clen[32];
-    char xfer[32];
-    const u32 ctype_n = FindHeader(buf, body_off, "Content-Type", ctype, sizeof(ctype));
-    const u32 clen_n = FindHeader(buf, body_off, "Content-Length", clen, sizeof(clen));
-    const u32 xfer_n = FindHeader(buf, body_off, "Transfer-Encoding", xfer, sizeof(xfer));
-
-    ConsoleWrite("WGET: HTTP ");
-    WriteU64Dec(status);
-    if (ctype_n > 0)
-    {
-        ConsoleWrite("  type=");
-        ConsoleWrite(ctype);
-    }
-    if (clen_n > 0)
-    {
-        ConsoleWrite("  length=");
-        ConsoleWrite(clen);
-    }
-    ConsoleWriteln("");
-
-    // A redirect's body is never used, so only its headers have to be whole.
-    const bool redirect = status >= 300 && status < 400 && ParseFraming(buf, got).headers;
-    if (!redirect && !WgetAcceptResponse(buf, got, end, got >= kBodyCapBytes, &body_len))
-    {
-        duetos::mm::KFree(buf);
-        return;
-    }
-
-    // Chunked transfer-encoding: decode the body in place. Most
-    // static-file servers reply with Content-Length when given
-    // Connection: close (we send that), but some (esp. dynamic
-    // content / load balancers) still send chunked even so.
-    if (xfer_n > 0 && StrCaseEqN(xfer, "chunked", 7))
-    {
-        const u32 decoded = DecodeChunked(buf + body_off, body_len, buf + body_off, kBodyCapBytes - body_off);
-        if (decoded == 0)
-        {
-            ConsoleWriteln("WGET: chunked decode failed (malformed Transfer-Encoding)");
-            ShellSetExit(1);
-            duetos::mm::KFree(buf);
-            return;
-        }
-        ConsoleWrite("WGET: chunked-decoded ");
-        WriteU64Dec(body_len);
-        ConsoleWrite(" -> ");
-        WriteU64Dec(decoded);
-        ConsoleWriteln(" bytes");
-        body_len = decoded;
-    }
-
-    ConsoleWrite("WGET: total wire=");
-    WriteU64Dec(got);
-    ConsoleWrite("  body=");
-    WriteU64Dec(body_len);
-    ConsoleWriteln("");
-
-    if (status == 0)
-    {
-        ConsoleWriteln("WGET: malformed response (no HTTP status line)");
-        duetos::mm::KFree(buf);
-        return;
-    }
-    if (status >= 300 && status < 400)
-    {
-        // Surface the Location header so the user can redirect
-        // manually. Not auto-following keeps the command
-        // predictable and avoids amplification loops.
-        ConsoleWriteln("WGET: redirect — Location header (re-run wget with this URL):");
-        // Walk the headers looking for "Location:".
-        u32 i = 0;
-        while (i + 9 < body_off)
-        {
-            // Line start: i==0 or previous "\r\n".
-            const bool at_line_start = (i == 0) || (buf[i - 1] == '\n');
-            if (at_line_start && StrCaseEqN(reinterpret_cast<const char*>(buf + i), "Location:", 9))
-            {
-                u32 k = i + 9;
-                while (k < body_off && (buf[k] == ' ' || buf[k] == '\t'))
-                    ++k;
-                ConsoleWrite("        ");
-                while (k < body_off && buf[k] != '\r' && buf[k] != '\n')
-                    ConsoleWriteChar(static_cast<char>(buf[k++]));
-                ConsoleWriteln("");
-                break;
-            }
-            ++i;
-        }
-        duetos::mm::KFree(buf);
-        return;
-    }
-
-    if (dest == nullptr)
-    {
-        // Print body to console. Cap at 4 KiB to avoid blowing
-        // out the framebuffer console buffer.
-        constexpr u32 kPrintCap = 4096;
-        const u32 print_len = body_len > kPrintCap ? kPrintCap : body_len;
-        for (u32 i = 0; i < print_len; ++i)
-            ConsoleWriteChar(static_cast<char>(buf[body_off + i]));
-        if (body_len > kPrintCap)
-        {
-            ConsoleWrite("\n[... ");
-            WriteU64Dec(body_len - kPrintCap);
-            ConsoleWriteln(" more bytes elided; pass a dest path to save full body]");
-        }
-        else
-        {
-            ConsoleWriteln("");
-        }
-        duetos::mm::KFree(buf);
-        return;
-    }
-
-    // Save to FAT32. Auto-mkdir intermediate directories.
-    const auto* vol = duetos::fs::fat32::Fat32Volume(0);
-    if (vol == nullptr)
-    {
-        ConsoleWriteln("WGET: NO FAT32 VOLUME MOUNTED");
-        duetos::mm::KFree(buf);
-        return;
-    }
-    MkdirParents(vol, dest);
-    const auto written = duetos::fs::fat32::Fat32CreateAtPath(vol, dest, buf + body_off, body_len);
-    if (written != static_cast<duetos::i64>(body_len))
-    {
-        ConsoleWrite("WGET: CREATE FAIL ");
-        ConsoleWriteln(dest);
-        duetos::mm::KFree(buf);
-        return;
-    }
-    ConsoleWrite("WGET: saved ");
-    WriteU64Dec(body_len);
-    ConsoleWrite(" bytes to ");
-    ConsoleWriteln(dest);
+    WgetFinishResponse("WGET: HTTP ", buf, got, end, dest);
     duetos::mm::KFree(buf);
 }
 

@@ -257,6 +257,7 @@ bool TlsHandshakeOverSocket(u32, duetos::net::tls::Connection*, u8*, u8*, const 
 #include "wget_xfer_url.inc"
 #include "wget_xfer_http_helpers.inc"
 #include "wget_xfer_mkdir.inc"
+#include "wget_xfer_finish.inc"
 #include "wget_xfer_https.inc"
 
 } // namespace

@@ -291,6 +291,7 @@ jobs:
           python3 tools/test/test-address-space-write-lease-contract.py
           python3 tools/test/test-ap-trampoline-frame-contract.py
           python3 tools/test/test-arp-copyout-consumers-contract.py
+          python3 tools/test/test-dll-header-deps-contract.py
           python3 tools/test/test-createprocess-command-line-contract.py
           python3 tools/test/test-crypto-rng-csprng-contract.py
           python3 tools/test/test-elf-unwind-selftest-smp-contract.py
