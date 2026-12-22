@@ -10,7 +10,7 @@
 
 Panic-path bugs and slab-exhaustion bugs are some of the cheapest to introduce and the most expensive to find in the wild. The fault-injection harness gives DuetOS a deliberate, cap-gated way to exercise those paths from inside the running kernel, so a regression surfaces on a developer machine instead of in the field.
 
-The harness lives in [`kernel/diag/fault_inject.{h,cpp}`](../../kernel/diag/fault_inject.h). The control flow is a single `switch` over three enum values; no registry, no plugin surface, no runtime configuration.
+The harness lives in [`kernel/diag/fault_inject.{h,cpp}`](../../kernel/diag/fault_inject.h). The control flow is a single `switch` over four enum values; no registry, no plugin surface, no runtime configuration.
 
 ## What it is — and isn't
 
@@ -28,12 +28,12 @@ It **isn't**:
 
 | Class | Numeric | Returns? | What it does | Path exercised |
 |-------|---------|----------|--------------|----------------|
-| `NullDeref` | 1 | No | Volatile load from `0xFFFFFFFFEDEAD000` — a kernel VA the paging layout reserves for future use ([`kernel/mm/paging.h`](../../kernel/mm/paging.h)). | Kernel `#PF` trap dispatcher in [`kernel/arch/x86_64/traps.cpp`](../../kernel/arch/x86_64/traps.cpp). |
+| `NullDeref` | 1 | No | Volatile load from a kernel VA that a page-table walk shows is unmapped: `0xFFFFFFFFEDEAD000`, or another page of the reserved zone if that one is mapped. Refuses with `BadState` if none is. | Kernel `#PF` trap dispatcher in [`kernel/arch/x86_64/traps.cpp`](../../kernel/arch/x86_64/traps.cpp). |
 | `Panic` | 2 | No | Calls `core::Panic("diag/fault_inject", "[fault-inject] forced panic")`. | Full panic banner + diagnostic dump + halt in [`kernel/core/panic.cpp`](../../kernel/core/panic.cpp). |
 | `OomSlab` | 3 | `Result<void, ErrorCode>` | Creates a private 64 B slab cache and drains it via an intrusive freelist until `SlabAlloc` returns `nullptr`, then frees every object and destroys the cache. | Recoverable OOM path in [`kernel/mm/slab.cpp`](../../kernel/mm/slab.cpp). |
 | `MachineCheck` | 4 | No | Raises vector 18 (`int $18`). Software-raised, so the `MCi_STATUS` banks are clean and the decode reports the `NO BANK VALID` verdict before the dispatcher panics. Proves the #MC path routes → decodes → halts without itself triple-faulting. | #MC trap wiring in [`kernel/arch/x86_64/traps.cpp`](../../kernel/arch/x86_64/traps.cpp) → MCA bank decode in [`kernel/arch/x86_64/machine_check.cpp`](../../kernel/arch/x86_64/machine_check.cpp). |
 
-`OomSlab` is capped at `1 << 20` allocations (~64 MiB of kheap-backed storage) as a safety net against runaway loops. On a host whose kheap is bigger than the cap, the trigger returns `Err{ErrorCode::BadState}` — the cap was reached without observing exhaustion.
+The `OomSlab` cap is twice the number of 64-byte objects that fit in the kernel heap limit (`OomDrainCap()`), a safety net against runaway loops. If the cap is reached without observing exhaustion, the trigger returns `Err{ErrorCode::BadState}`.
 
 The `Panic` class's message intentionally starts with the literal substring `[fault-inject]` so post-mortem `grep` distinguishes intentional from real panics.
 
@@ -104,9 +104,10 @@ syscall(SYS_DIAG_FAULT_INJECT /* = 204 */, fc);
 
 ## Self-test contract
 
-`FaultInjectSelfTest()` is registered as the `fault-inject-selftest` initcall in [`kernel/core/main.cpp`](../../kernel/core/main.cpp), in `Phase::Sched` (alongside `SlabSelfTest()`) — the harness needs the slab subsystem online.
+`FaultInjectSelfTest()` is registered as the `fault-inject-selftest` initcall in [`kernel/core/boot_bringup.cpp`](../../kernel/core/boot_bringup.cpp), in `Phase::Sched` (alongside `SlabSelfTest()`) — the harness needs the slab subsystem online.
 
-Only the recoverable `OomSlab` class is exercised at boot; the other three halt the box and cannot run from a self-test context. CI greps for the PASS line:
+run from a self-test context. No CI gate requires the PASS line today;
+check it by hand:
 
 ```bash
 grep -nE "\[fault-inject-selftest\] PASS" /tmp/duetos-*.log
@@ -116,8 +117,6 @@ Exactly one match means the harness ran and the OOM path is alive.
 
 ## Known limits
 
-- `GAP:` the `0xFFFFFFFFEDEAD000` VA assumes the reserved zone above the kernel MMIO arena stays unmapped. A future slice that carves the region (e.g. an upper-half NUMA arena) must update `kUnmappedKernelVa` in [`fault_inject.cpp`](../../kernel/diag/fault_inject.cpp) accordingly.
-- The OomSlab safety cap (`1 << 20` objects) is unreachable on small kheap configurations but can mask a real slab regression on a host with > 64 MiB free kheap. The contract surfaces this as `Err{ErrorCode::BadState}` rather than silently passing.
 - IRQ-context callers are out of scope — `OomSlab` walks `mm::SlabAlloc`, which takes a sleeping mutex on the slow path.
 
 ## See also
