@@ -376,8 +376,8 @@ u64 SpawnPeFile(const char* name, const u8* pe_bytes, u64 pe_len, CapSet caps, c
 /// binder did. See `loader/sxs_dll.h`.
 u64 SpawnPeFile(const char* name, const u8* pe_bytes, u64 pe_len, CapSet caps, const fs::RamfsNode* root,
                 u64 frame_budget, u64 tick_budget, CapSet cap_ceiling, u32 origin_volume, const char* origin_path,
-                SpawnPrepareCallback prepare = nullptr, void* prepare_context = nullptr, const char* cmdline = nullptr,
-                u64* out_primary_tid = nullptr, u64 origin_incarnation = 0);
+                u64 origin_incarnation, SpawnPrepareCallback prepare = nullptr, void* prepare_context = nullptr,
+                const char* cmdline = nullptr, u64* out_primary_tid = nullptr);
 
 /// Upper bound on FAT32 PE file size supported by `SpawnPeFromFat32` (512 MiB).
 /// Covers self-contained game engine binaries (e.g. 150 MiB Godot executables)

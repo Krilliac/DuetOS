@@ -2741,9 +2741,9 @@ void PeCompatDiskTask(void* arg)
     __atomic_store_n(&g_pe_compat_armed, true, __ATOMIC_RELEASE);
     // Least privilege: bytes read off a volume get the user-launch profile,
     // never trusted authority. Budgets are resource limits, not authority.
-    const u64 pid =
-        SpawnPeFile(entry.label, buf, static_cast<u64>(got), CapSetUserLaunch(), fs::RamfsSandboxRoot(),
-                    mm::kFrameBudgetTrusted, kTickBudgetTrusted, CapSetUserLaunch(), found_index, entry.fat_path);
+    const u64 pid = SpawnPeFile(entry.label, buf, static_cast<u64>(got), CapSetUserLaunch(), fs::RamfsSandboxRoot(),
+                                mm::kFrameBudgetTrusted, kTickBudgetTrusted, CapSetUserLaunch(), found_index,
+                                entry.fat_path, found_entry.mount_incarnation);
     mm::KFree(buf); // SpawnPeFile copied the image into the child's AS
     __atomic_store_n(&g_pe_compat_pid[index], pid, __ATOMIC_RELEASE);
     u8 expected = static_cast<u8>(PeCompatState::Pending);
@@ -2955,7 +2955,7 @@ void StartPeElfInteropDirection(bool linux_to_win32, InteropDirectionRecord* out
         cons_pid = SpawnPeFile("interop-pe-consumer", fs::generated::kBinInteropPeConsumerBytes,
                                fs::generated::kBinInteropPeConsumerBytes_len, caps, root, mm::kFrameBudgetTrusted,
                                kTickBudgetTrusted, caps, /*origin_volume=*/0, /*origin_path=*/nullptr,
-                               &InteropPrepareChild, &cons_ctx);
+                               /*origin_incarnation=*/0, &InteropPrepareChild, &cons_ctx);
         prod_pid = SpawnElfLinux("interop-elf-producer", fs::generated::kBinInteropElfProducerBytes,
                                  fs::generated::kBinInteropElfProducerBytes_len, caps, root, mm::kFrameBudgetTrusted,
                                  kTickBudgetTrusted, caps, &InteropPrepareChild, &prod_ctx);
@@ -2968,7 +2968,7 @@ void StartPeElfInteropDirection(bool linux_to_win32, InteropDirectionRecord* out
         prod_pid = SpawnPeFile("interop-pe-producer", fs::generated::kBinInteropPeProducerBytes,
                                fs::generated::kBinInteropPeProducerBytes_len, caps, root, mm::kFrameBudgetTrusted,
                                kTickBudgetTrusted, caps, /*origin_volume=*/0, /*origin_path=*/nullptr,
-                               &InteropPrepareChild, &prod_ctx);
+                               /*origin_incarnation=*/0, &InteropPrepareChild, &prod_ctx);
     }
 
     // Release both parent pipe ends immediately so EOF (write_refs -> 0) and

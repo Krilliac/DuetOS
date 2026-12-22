@@ -449,10 +449,10 @@ bool ShellSpawnExternalStage(ShellExternalKind kind, u32 argc, char** argv,
         }
         char ram_cmdline[384] = {};
         FormatShellPeCmdline(argc, argv, raw_path, ram_cmdline);
-        const u64 pid = duetos::core::SpawnPeFile(raw_path, pe_buf, copied, caps, duetos::fs::RamfsSandboxRoot(),
-                                                  duetos::mm::kFrameBudgetTrusted, duetos::core::kTickBudgetSandbox,
-                                                  caps, /*origin_volume=*/0, /*origin_path=*/nullptr,
-                                                  &ShellPreparePipeChild, &prep_ctx, ram_cmdline, nullptr);
+        const u64 pid = duetos::core::SpawnPeFile(
+            raw_path, pe_buf, copied, caps, duetos::fs::RamfsSandboxRoot(), duetos::mm::kFrameBudgetTrusted,
+            duetos::core::kTickBudgetSandbox, caps, /*origin_volume=*/0, /*origin_path=*/nullptr,
+            /*origin_incarnation=*/0, &ShellPreparePipeChild, &prep_ctx, ram_cmdline, nullptr);
         duetos::mm::KFree(pe_buf);
         if (pid == 0 || !prep_ctx.retained_proc)
         {
@@ -569,8 +569,8 @@ void CmdPeexec(u32 argc, char** argv)
             FormatShellPeCmdline(argc, argv, raw_path, ram_cmdline);
             const u64 pid = duetos::core::SpawnPeFile(raw_path, pe_buf, copied, caps, duetos::fs::RamfsSandboxRoot(),
                                                       duetos::mm::kFrameBudgetTrusted, duetos::core::kTickBudgetSandbox,
-                                                      caps, /*origin_volume=*/0, /*origin_path=*/nullptr, nullptr,
-                                                      nullptr, ram_cmdline, nullptr);
+                                                      caps, /*origin_volume=*/0, /*origin_path=*/nullptr,
+                                                      /*origin_incarnation=*/0, nullptr, nullptr, ram_cmdline, nullptr);
             duetos::mm::KFree(pe_buf);
             if (pid == 0)
             {

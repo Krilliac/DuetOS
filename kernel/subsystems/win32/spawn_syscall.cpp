@@ -259,8 +259,8 @@ u64 SpawnDetectedExecutable(const char* name, const char* raw_path, const u8* by
         if ((flags & kProcessSpawnFlagLinuxAbi) != 0)
             return 0;
         return ::duetos::core::SpawnPeFile(name, bytes, file_len, child_caps, root, frame_budget, tick_budget,
-                                           child_ceiling, origin_vol, origin_rest, prepare, prepare_arg, opt_cmdline,
-                                           out_primary_tid, origin_incarnation);
+                                           child_ceiling, origin_vol, origin_rest, origin_incarnation, prepare,
+                                           prepare_arg, opt_cmdline, out_primary_tid);
     }
 
     // DuetOS Native ELFs (`usershell.lds`) link into a single R+X PT_LOAD

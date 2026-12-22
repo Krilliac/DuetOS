@@ -2174,13 +2174,13 @@ u64 SpawnPeFile(const char* name, const u8* pe_bytes, u64 pe_len, CapSet caps, c
                 u64 frame_budget, u64 tick_budget, CapSet cap_ceiling)
 {
     return SpawnPeFile(name, pe_bytes, pe_len, caps, root, frame_budget, tick_budget, cap_ceiling,
-                       /*origin_volume=*/0, /*origin_path=*/nullptr);
+                       /*origin_volume=*/0, /*origin_path=*/nullptr, /*origin_incarnation=*/0);
 }
 
 u64 SpawnPeFile(const char* name, const u8* pe_bytes, u64 pe_len, CapSet caps, const fs::RamfsNode* root,
                 u64 frame_budget, u64 tick_budget, CapSet cap_ceiling, u32 origin_volume, const char* origin_path,
-                SpawnPrepareCallback prepare, void* prepare_context, const char* cmdline, u64* out_primary_tid,
-                u64 origin_incarnation)
+                u64 origin_incarnation, SpawnPrepareCallback prepare, void* prepare_context, const char* cmdline,
+                u64* out_primary_tid)
 {
     return SpawnPeCommon(name, pe_bytes, pe_len, /*stream_src=*/nullptr, caps, root, frame_budget, tick_budget,
                          cap_ceiling, origin_volume, origin_path, origin_incarnation, prepare, prepare_context, cmdline,
