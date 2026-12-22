@@ -303,6 +303,9 @@ void LeConnManager::Reset()
     state_ = LeManagerState::Idle;
     scan_enabled_ = false;
     pending_peer_ = {};
+    now_ms_ = 0u;
+    attempt_since_ms_ = 0u;
+    attempt_timeout_ms_ = 0u;
     malformed_ = 0u;
     scan_seq_ = 0u;
     for (u32 i = 0u; i < kLeMaxScanResults; ++i)
@@ -380,7 +383,7 @@ void LeConnManager::ClearScanResults()
         results_[i] = {};
 }
 
-bool LeConnManager::Connect(const LeAddress& peer, const LeConnParams& p)
+bool LeConnManager::Connect(const LeAddress& peer, const LeConnParams& p, u64 timeout_ms)
 {
     if (state_ == LeManagerState::Connecting || state_ == LeManagerState::Cancelling)
         return false;
@@ -397,6 +400,8 @@ bool LeConnManager::Connect(const LeAddress& peer, const LeConnParams& p)
     if (!Send(cmd, n))
         return false;
     pending_peer_ = peer;
+    attempt_since_ms_ = now_ms_;
+    attempt_timeout_ms_ = timeout_ms;
     state_ = LeManagerState::Connecting;
     return true;
 }
@@ -412,7 +417,34 @@ bool LeConnManager::CancelConnect()
     // The controller answers with LE Connection Complete (status 0x02)
     // or, if the link won the race, a successful one.
     state_ = LeManagerState::Cancelling;
+    attempt_since_ms_ = now_ms_;
     return true;
+}
+
+void LeConnManager::AttemptFailed(u8 status)
+{
+    state_ = LeManagerState::Idle;
+    if (listener_.on_connect_failed != nullptr)
+        listener_.on_connect_failed(listener_.ctx, status);
+}
+
+void LeConnManager::Tick(u64 now_ms)
+{
+    now_ms_ = now_ms;
+    if (now_ms < attempt_since_ms_)
+        return;
+    const u64 elapsed = now_ms - attempt_since_ms_;
+    if (state_ == LeManagerState::Connecting && elapsed >= attempt_timeout_ms_)
+    {
+        // False when the command queue is full: still Connecting, so the
+        // next Tick tries again.
+        (void)CancelConnect();
+    }
+    else if (state_ == LeManagerState::Cancelling && elapsed >= kLeCancelTimeoutMs)
+    {
+        // The answer to the cancel was lost. Report what it would have said.
+        AttemptFailed(kHciStatusUnknownConnectionId);
+    }
 }
 
 bool LeConnManager::Disconnect(u16 handle, u8 reason)
@@ -733,11 +765,15 @@ bool LeConnManager::HandleEvent(const u8* evt, u32 len)
             return false;
         }
         if (Get16(p + 2) == HciOpcode(kOgfLeController, kOcfLeCreateConnection) && p[0] != 0u &&
-            state_ == LeManagerState::Connecting)
+            (state_ == LeManagerState::Connecting || state_ == LeManagerState::Cancelling))
         {
-            state_ = LeManagerState::Idle;
-            if (listener_.on_connect_failed != nullptr)
-                listener_.on_connect_failed(listener_.ctx, p[0]);
+            // Command Disallowed: the controller may still be busy with an
+            // attempt whose cancel was lost. Stop that one, or every later
+            // connect would be refused the same way.
+            u8 cmd[8];
+            if (p[0] == kHciStatusCommandDisallowed)
+                (void)Send(cmd, HciBuildLeCreateConnectionCancel(cmd, sizeof(cmd)));
+            AttemptFailed(p[0]);
             return true;
         }
         return false;

@@ -50,6 +50,7 @@ inline constexpr u8 kLeSubEvtEnhancedConnectionComplete = 0x0Au;
 
 // HCI status / disconnect reasons used here.
 inline constexpr u8 kHciStatusUnknownConnectionId = 0x02u;
+inline constexpr u8 kHciStatusCommandDisallowed = 0x0Cu;
 inline constexpr u8 kHciReasonRemoteUserTerminated = 0x13u;
 inline constexpr u8 kHciReasonAuthFailure = 0x05u;
 
@@ -212,6 +213,14 @@ struct LeConnListener
     void (*on_encryption)(void* ctx, u16 handle, u8 status, bool enabled); // may be null
 };
 
+/// LE Create Connection runs in the controller until a link forms or the host
+/// cancels it, so every attempt has a deadline. A user may still be reaching
+/// for the device; an automatic attempt answers an advert just received.
+inline constexpr u64 kLeUserConnectTimeoutMs = 20000u;
+inline constexpr u64 kLeAutoConnectTimeoutMs = 5000u;
+/// How long to wait for the LE Connection Complete that answers a cancel.
+inline constexpr u64 kLeCancelTimeoutMs = 2000u;
+
 using LeCommandSink = bool (*)(void* ctx, const u8* cmd, u32 len);
 
 class LeConnManager
@@ -229,9 +238,13 @@ class LeConnManager
     void ClearScanResults();
 
     /// Stops an active scan first (controllers may reject initiating
-    /// while scanning), then issues LE Create Connection.
-    bool Connect(const LeAddress& peer, const LeConnParams& p);
+    /// while scanning), then issues LE Create Connection. The attempt is
+    /// cancelled `timeout_ms` after the last Tick time; Tick first.
+    bool Connect(const LeAddress& peer, const LeConnParams& p, u64 timeout_ms = kLeUserConnectTimeoutMs);
     bool CancelConnect();
+    /// Enforce the connection-attempt deadline. `now_ms` is a monotonic
+    /// clock. Call it periodically and before Connect.
+    void Tick(u64 now_ms);
     bool Disconnect(u16 handle, u8 reason);
     bool StartEncryption(u16 handle, const u8 ltk[16], u16 ediv, const u8 rand[8]);
 
@@ -255,6 +268,7 @@ class LeConnManager
     static void AdvTrampoline(void* ctx, const LeAdvReport& r);
     bool HandleLeMeta(const u8* params, u32 len);
     void ConnectionComplete(const LeConnectionCompleteEvt& e);
+    void AttemptFailed(u8 status);
     LeConnection* FindMut(u16 handle);
 
     LeCommandSink sink_ = nullptr;
@@ -263,6 +277,9 @@ class LeConnManager
     LeManagerState state_ = LeManagerState::Idle;
     bool scan_enabled_ = false;
     LeAddress pending_peer_{};
+    u64 now_ms_ = 0u;
+    u64 attempt_since_ms_ = 0u; // start of the attempt, then of its cancel
+    u64 attempt_timeout_ms_ = 0u;
     u64 malformed_ = 0u;
     u32 scan_seq_ = 0u;
     LeScanResult results_[kLeMaxScanResults] = {};

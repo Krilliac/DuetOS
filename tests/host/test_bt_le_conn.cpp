@@ -341,13 +341,40 @@ void TestCancelAndFailures()
     EXPECT_TRUE(m.State() == LeManagerState::Idle);
     EXPECT_EQ(m.ConnectionCount(), 0u);
 
-    // Command Status error for Create Connection.
+    // Command Status error for Create Connection (0x0D: limited resources).
     EXPECT_TRUE(m.Connect(peer, LeDefaultConnParams()));
     const u16 op = HciOpcode(kOgfLeController, kOcfLeCreateConnection);
-    auto cs = Evt(kEvtCommandStatus, {0x0C, 1, static_cast<u8>(op & 0xFF), static_cast<u8>(op >> 8)});
+    auto cs = Evt(kEvtCommandStatus, {0x0D, 1, static_cast<u8>(op & 0xFF), static_cast<u8>(op >> 8)});
     EXPECT_TRUE(m.HandleEvent(cs.data(), static_cast<u32>(cs.size())));
     EXPECT_EQ(g_seen.failed, 2);
     EXPECT_TRUE(m.State() == LeManagerState::Idle);
+
+    // Command Disallowed: a forgotten attempt is stopped so the next one can start.
+    EXPECT_TRUE(m.Connect(peer, LeDefaultConnParams()));
+    g_cmds.clear();
+    auto busy = Evt(kEvtCommandStatus, {0x0C, 1, static_cast<u8>(op & 0xFF), static_cast<u8>(op >> 8)});
+    EXPECT_TRUE(m.HandleEvent(busy.data(), static_cast<u32>(busy.size())));
+    REQUIRE(g_cmds.size() == 1u);
+    EXPECT_EQ(Op(g_cmds[0]), HciOpcode(kOgfLeController, kOcfLeCreateConnectionCancel));
+
+    // Deadline: a refused cancel (queue full) is tried again on the next tick.
+    m.Tick(1000);
+    EXPECT_TRUE(m.Connect(peer, LeDefaultConnParams(), 500));
+    m.Tick(1499);
+    EXPECT_TRUE(m.State() == LeManagerState::Connecting);
+    g_sink_ok = false;
+    m.Tick(1500);
+    EXPECT_TRUE(m.State() == LeManagerState::Connecting);
+    g_sink_ok = true;
+    m.Tick(1600);
+    EXPECT_TRUE(m.State() == LeManagerState::Cancelling);
+    // The link won the race against the cancel: it counts.
+    auto won = ConnEvt(0, 0x0021, peer.addr);
+    EXPECT_TRUE(m.HandleEvent(won.data(), static_cast<u32>(won.size())));
+    EXPECT_TRUE(m.State() == LeManagerState::Idle);
+    EXPECT_EQ(m.ConnectionCount(), 1u);
+    auto gone = Evt(kEvtDisconnectionComplete, {0x00, 0x21, 0x00, 0x13});
+    EXPECT_TRUE(m.HandleEvent(gone.data(), static_cast<u32>(gone.size())));
 
     // Transport refusal propagates.
     g_sink_ok = false;

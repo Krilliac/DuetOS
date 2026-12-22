@@ -309,7 +309,7 @@ void OnAdv(void*, const LeScanResult& r)
         return;
     if (g_le.FindByPeer(r.addr) != nullptr || g_le.ConnectionCount() >= kLeMaxConnections)
         return;
-    if (g_le.Connect(r.addr, LeDefaultConnParams()))
+    if (g_le.Connect(r.addr, LeDefaultConnParams(), kLeAutoConnectTimeoutMs))
         KLOG_INFO(kSubsys, "connecting to HID advertiser");
 }
 
@@ -497,6 +497,7 @@ void TickSessions()
         if (g_links[i].live)
             g_links[i].smp.Tick(now);
     }
+    g_le.Tick(now);
 }
 
 void HandleCommandFlow(const u8* evt, u32 len, u64 now)
@@ -556,9 +557,9 @@ void AclIngress(void*, u16 acl_handle, const u8* pdu, u32 len)
     Unlock();
 }
 
-// Drives the SMP 30 s transaction timer (Core Vol 3 Part H 3.4) and the
-// HCI command watchdog even when the controller is silent -- exactly the
-// case both timers exist for.
+// Drives the SMP 30 s transaction timer (Core Vol 3 Part H 3.4), the LE
+// connection-attempt deadline and the HCI command watchdog even when the
+// controller is silent -- exactly the case these timers exist for.
 void HostTimerEntry(void*)
 {
     for (;;)
@@ -745,6 +746,7 @@ bool BtHostStopScan()
 bool BtHostConnect(const LeAddress& peer)
 {
     Lock();
+    TickSessions(); // the attempt's deadline counts from now
     const bool ok = g_host.attached && g_le.Connect(peer, LeDefaultConnParams());
     Unlock();
     return ok;
