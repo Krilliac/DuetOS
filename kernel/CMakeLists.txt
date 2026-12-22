@@ -1617,7 +1617,9 @@ macro(duetos_embed_32bit_stub_dll name base_va symbol)
     elseif("${name}" STREQUAL "steam_api")
         list(APPEND _extra_32_deps "${CMAKE_SOURCE_DIR}/userland/libs/steam_api/steam_appid_parse.h")
     elseif("${name}" STREQUAL "ntdll")
-        list(APPEND _extra_32_deps "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_seh32.h")
+        list(APPEND _extra_32_deps
+            "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_seh32.h"
+            "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_nt_object_name.h")
     elseif("${name}" STREQUAL "vcruntime140")
         list(APPEND _extra_32_deps
             "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_seh32.h"
@@ -1704,6 +1706,7 @@ duetos_embed_blob(generated_ntdll_dll.h
         "${CMAKE_SOURCE_DIR}/userland/libs/ntdll/ntdll_facades.c"
         "${CMAKE_SOURCE_DIR}/userland/libs/ntdll/ntdll_token.c"
         "${CMAKE_SOURCE_DIR}/userland/libs/ntdll/ntdll_bulk.c"
+        "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_nt_object_name.h"
         "${CMAKE_SOURCE_DIR}/userland/libs/common/pe_unwind_bounds.h"
         "${CMAKE_SOURCE_DIR}/userland/libs/ntdll/chkstk.S"
         "${CMAKE_SOURCE_DIR}/userland/libs/ntdll/seh_trampolines.S"

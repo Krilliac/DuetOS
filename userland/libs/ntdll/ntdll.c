@@ -1,4 +1,5 @@
 #include "ntdll_internal.h"
+#include "../common/duet_nt_object_name.h"
 
 /*
  * userland/libs/ntdll/ntdll.c
@@ -364,18 +365,19 @@ __declspec(dllexport) NTSTATUS NtReleaseMutant(HANDLE h, long* previous_count)
  * it and NtOpenMutant go to SYS_NAMED_KOBJ_OPEN_OR_CREATE (185), the
  * same table that kernel32 CreateMutexW uses.
  * OBJECT_ATTRIBUTES->ObjectName carries the UNICODE_STRING; ASCII
- * subset only (matches kernel32 CreateMutexW path).
+ * subset only (matches kernel32 CreateMutexW path). An absolute path
+ * ("\Sessions\1\BaseNamedObjects\X") names the Win32 object "X".
  * ------------------------------------------------------------------ */
 
-/* The object name as ASCII: 1 = copied, 0 = no name, -1 = a name the kernel
- * cannot hold. It is refused, not cut or masked: that could be the name of
- * another object. *attributes gets the OBJ_* flags.
+/* The object name as kernel32 would pass it: 1 = copied, 0 = no name, -1 = a
+ * name that is refused, with the reason in *status. *attributes gets the OBJ_*
+ * flags.
  *
  * UNICODE_STRING / OBJECT_ATTRIBUTES layouts are inlined here so
  * this helper can live above the full typedefs further down in the
  * TU; field order matches the Win32 ABI exactly. */
-// GAP: an NT path ("\BaseNamedObjects\X") is taken as it is and does not meet the Win32 name "X" - revisit with an object directory
-static int ntdll_object_name(void* object_attributes, char name[64], unsigned long* attributes)
+static int ntdll_object_name(void* object_attributes, char name[DUET_NT_OBJECT_NAME_CAP], unsigned long* attributes,
+                             NTSTATUS* status)
 {
     typedef struct
     {
@@ -397,17 +399,9 @@ static int ntdll_object_name(void* object_attributes, char name[64], unsigned lo
     const _OA_View* oa = (const _OA_View*)object_attributes;
     if (oa->ObjectName == (_OA_UniStr*)0 || oa->ObjectName->Buffer == (unsigned short*)0 || oa->ObjectName->Length == 0)
         return 0;
-    const unsigned int chars = oa->ObjectName->Length / 2u;
-    if (chars == 0u || chars > 63u)
+    *status = duet_nt_object_name(oa->ObjectName->Buffer, oa->ObjectName->Length / 2u, name);
+    if (*status != NTSTATUS_SUCCESS)
         return -1;
-    for (unsigned int i = 0; i < chars; ++i)
-    {
-        const unsigned short c = oa->ObjectName->Buffer[i];
-        if (c == 0u || c >= 0x7Fu)
-            return -1;
-        name[i] = (char)c;
-    }
-    name[chars] = 0;
     *attributes = oa->Attributes;
     return 1;
 }
@@ -431,9 +425,10 @@ static long long ntdll_sys_named_kobj(unsigned int type, const char* name, unsig
  * STATUS_OBJECT_NAME_NOT_FOUND) on a miss or a bad name. */
 static long long ntdll_named_kobj_open(unsigned int type, void* object_attributes)
 {
-    char name[64];
+    char name[DUET_NT_OBJECT_NAME_CAP];
     unsigned long attributes = 0;
-    if (ntdll_object_name(object_attributes, name, &attributes) <= 0)
+    NTSTATUS status;
+    if (ntdll_object_name(object_attributes, name, &attributes, &status) <= 0)
         return 0;
     return ntdll_sys_named_kobj(type, name, 0, 1);
 }
@@ -441,16 +436,13 @@ static long long ntdll_named_kobj_open(unsigned int type, void* object_attribute
 int ntdll_create_named(unsigned int kind, void* object_attributes, unsigned long long init, HANDLE* out,
                        NTSTATUS* status)
 {
-    char name[64];
+    char name[DUET_NT_OBJECT_NAME_CAP];
     unsigned long attributes = 0;
-    const int named = ntdll_object_name(object_attributes, name, &attributes);
+    const int named = ntdll_object_name(object_attributes, name, &attributes, status);
     if (named == 0)
         return 0;
     if (named < 0)
-    {
-        *status = (NTSTATUS)0xC0000033; /* STATUS_OBJECT_NAME_INVALID */
         return 1;
-    }
     /* 0x100: bit 31 of the handle reports an object that was already there. */
     const long long rv = ntdll_sys_named_kobj(kind | 0x100u, name, init, 0);
     if (rv <= 0)

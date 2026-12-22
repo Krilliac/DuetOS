@@ -6,6 +6,8 @@
  * and unwinding live in ntdll_32_seh.c).
  */
 
+#include "../common/duet_nt_object_name.h"
+
 #ifndef DUETOS_NTDLL32_HOST_TEST
 #include "../common/duet32_syscall.h"
 #endif
@@ -940,10 +942,17 @@ static int ntdll32_create_named(ULONG kind, const OBJECT_ATTRIBUTES32* oa, ULONG
 {
     if (oa == (const OBJECT_ATTRIBUTES32*)0 || oa->ObjectName == (UNICODE_STRING32*)0 || oa->ObjectName->Length == 0u)
         return 0;
-    char name[64];
-    if (!ntdll32_wstr_to_ascii_strict(oa->ObjectName, name, sizeof(name), (ULONG*)0))
+    char name[DUET_NT_OBJECT_NAME_CAP];
+    const UNICODE_STRING32* text = oa->ObjectName;
+    if (text->Buffer == (const WCHAR*)0 || (text->Length & 1u) != 0u)
     {
         *status = (NTSTATUS)0xC0000033; /* STATUS_OBJECT_NAME_INVALID */
+        return 1;
+    }
+    const ULONG refused = duet_nt_object_name(text->Buffer, text->Length / 2u, name);
+    if (refused != 0u)
+    {
+        *status = (NTSTATUS)refused;
         return 1;
     }
     /* 0x100: bit 31 of the handle reports an object that was already there. No

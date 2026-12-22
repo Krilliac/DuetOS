@@ -85,7 +85,7 @@ When a slice ADDS a new DLL or new method:
 | `kernel/subsystems/win32/vmap_syscall.cpp` | 0 | 3 |
 | `userland/libs/advapi32` | 0 | 1 |
 | `userland/libs/advapi32_32` | 5 | 1 |
-| `userland/libs/common` | 0 | 5 |
+| `userland/libs/common` | 0 | 6 |
 | `userland/libs/d3d12` | 0 | 1 |
 | `userland/libs/d3d9` | 1 | 1 |
 | `userland/libs/dinput8` | 12 | 2 |
@@ -96,7 +96,7 @@ When a slice ADDS a new DLL or new method:
 | `userland/libs/kernel32` | 0 | 8 |
 | `userland/libs/kernel32_32` | 0 | 1 |
 | `userland/libs/msvcp140` | 2 | 10 |
-| `userland/libs/ntdll` | 3 | 2 |
+| `userland/libs/ntdll` | 3 | 1 |
 | `userland/libs/vcruntime140_32` | 0 | 1 |
 | `userland/libs/wininet` | 3 | 1 |
 | `userland/libs/xaudio2_8` | 0 | 1 |
@@ -178,8 +178,12 @@ calls have backing.
   `NtCreateMutant` / `NtCreateEvent` / `NtCreateSemaphore` use the kernel's name
   table (both ntdll DLLs) and report an object that was already there:
   `STATUS_OBJECT_NAME_EXISTS` with `OBJ_OPENIF`, else
-  `STATUS_OBJECT_NAME_COLLISION`. An NT path such as `\BaseNamedObjects\X` is
-  taken as it is and does not meet the Win32 name `X`.
+  `STATUS_OBJECT_NAME_COLLISION`. The absolute
+  paths `\BaseNamedObjects\X` and `\Sessions\<n>\BaseNamedObjects\X` (with
+  `Global\` or `Local\` before `X` or without) are the Win32 name `X`, for create
+  and open. GAP: any other directory is refused with
+  `STATUS_OBJECT_PATH_NOT_FOUND`, and `\BaseNamedObjects\X` stays in the
+  program's own scope, where Windows makes it global.
 - `NtOpenKey` / `NtOpenKeyEx` / `NtQueryValueKey` /
   `NtEnumerateKey` / `NtEnumerateValueKey`
 - `NtOpenProcess`, `NtOpenThread`

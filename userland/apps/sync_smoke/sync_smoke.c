@@ -433,6 +433,7 @@ typedef LONG(NTAPI* NtCreateMutantFn)(HANDLE*, ULONG, SmokeObjectAttributes*, BO
 static int test_first_instance(void)
 {
     static WCHAR name[] = L"sync_smoke_first";
+    static WCHAR path[] = L"\\Sessions\\1\\BaseNamedObjects\\sync_smoke_first";
     SetLastError(ERROR_ALREADY_EXISTS);
     HANDLE first = CreateMutexW(NULL, FALSE, name);
     int ok = first != NULL && GetLastError() == 0;
@@ -446,6 +447,11 @@ static int test_first_instance(void)
     const NtCreateMutantFn create =
         (NtCreateMutantFn)(void*)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtCreateMutant");
     ok = ok && create != NULL && create(&third, 0x1F0001, &attributes, FALSE) == 0x40000000 && third != NULL;
+    /* So does the absolute path that native programs pass. */
+    SmokeUnicodeString path_text = {sizeof(path) - sizeof(WCHAR), sizeof(path), path};
+    HANDLE fourth = NULL;
+    attributes.ObjectName = &path_text;
+    ok = ok && create(&fourth, 0x1F0001, &attributes, FALSE) == 0x40000000 && fourth != NULL && CloseHandle(fourth);
     attributes.Attributes = 0;
     ok = ok && (ULONG)create(&third, 0x1F0001, &attributes, FALSE) == 0xC0000035u;
 
