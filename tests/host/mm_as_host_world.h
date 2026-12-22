@@ -57,6 +57,15 @@ inline void TaskWaits()
 }
 } // namespace as_world
 
+namespace duetos::core
+{
+// The serial trace is on, as in a debug kernel: the breadcrumbs run too.
+LogLevel GetLogThreshold()
+{
+    return LogLevel::Debug;
+}
+} // namespace duetos::core
+
 namespace duetos::sched
 {
 Task* CurrentTask()
