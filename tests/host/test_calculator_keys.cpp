@@ -122,6 +122,20 @@ template <class Flag> void ExpectIntegerReadReportsOverflow(Flag* overflow)
     }
 }
 
+// The two ends of the i64 range, where negating or re-scaling overflows. The
+// sanitizer stops the test on the undefined operation.
+void TestSignedLimits()
+{
+    const Sum sums[] = {
+        {"not_9223372036853_is_minus_9223372036854", "9223372036853~", "-9223372036854"},
+        {"not_minus_9223372036854_is_9223372036853", "9223372036854n~", "9223372036853"},
+        {"a_difference_of_exactly_int64_min_is_too_long_to_show", "9223372036854.7n-0.075808=", "ERR"},
+        {"recalling_a_memory_of_int64_min_is_too_long_to_show", "9223372036854.7ns0.075808bm", "ERR"},
+        {"not_9223372036854_does_not_fit", "9223372036854~", "ERR"},
+    };
+    Check(sums);
+}
+
 #if defined(__SIZEOF_INT128__)
 __extension__ typedef __int128 Wide;
 
@@ -190,6 +204,7 @@ int main()
     TestOperandTooLargeForTheCalculator();
     bool overflow = false;
     ExpectIntegerReadReportsOverflow(&overflow);
+    TestSignedLimits();
 #if defined(__SIZEOF_INT128__)
     TestMulDivAgainstWideArithmetic();
     TestFixedSqrt();
