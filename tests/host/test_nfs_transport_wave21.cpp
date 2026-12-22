@@ -111,7 +111,10 @@ struct ScriptedNetBackend
     u32 eagain_every_n = 0u; // if > 0, return -11 every Nth recv call
     u32 recv_counter = 0u;
     u32 send_counter = 0u;
-    u32 connect_counter = 0u;
+    u32 connect_counter = 0u; // connects the server accepted
+    u32 refused_counter = 0u; // connects it refused
+    u64 refuse_until = 0u;    // refuse every connect before this tick
+    u32 eof_recvs = 0u;       // answer this many TCP receives with EOF
     u32 drop_first_n_sends = 0u;
     bool silent_mode = false;
     bool flood_wrong_xid = false;
@@ -154,6 +157,11 @@ struct ScriptedNetBackend
         auto& s = self->socks[static_cast<std::size_t>(handle)];
         if (!s.open)
         {
+            return false;
+        }
+        if (self->ticks < self->refuse_until)
+        {
+            ++self->refused_counter;
             return false;
         }
         s.peer_port = peer_port;
@@ -329,6 +337,11 @@ struct ScriptedNetBackend
 
         if (s.use_tcp)
         {
+            if (self->eof_recvs > 0u)
+            {
+                --self->eof_recvs;
+                return 0;
+            }
             if (s.tcp_rx_pos >= s.tcp_rx.size())
             {
                 if (self->flood_wrong_xid)
@@ -1009,6 +1022,106 @@ void TestLoopbackIntegrationMountReadWriteReaddir()
 // 6. Boot Self-Test `NfsTransportSelfTest()` Verification
 // ===========================================================================
 
+// ===========================================================================
+// 6. A TCP mount survives a server restart (lane d-rofs)
+// ===========================================================================
+
+// One call through the adapter `NfsClient` uses. True when a reply came back.
+bool AdapterCall(NfsSocketSession* sess, const u8* req, usize req_len)
+{
+    const NfsTransport tr = MakeNfsSocketTransport(sess);
+    if (tr.write(tr.ctx, req, static_cast<u32>(req_len)) != static_cast<i64>(req_len))
+    {
+        return false;
+    }
+    u8 resp[128] = {};
+    return tr.read(tr.ctx, resp, sizeof(resp)) > 0 && ReadBe32(resp) == ReadBe32(req);
+}
+
+void TestTcpSessionSurvivesServerRestart()
+{
+    const Ipv4Address server_ip{{127u, 0u, 0u, 1u}};
+    u8 req[64] = {};
+    usize req_len = 0u;
+    EXPECT_TRUE(
+        NfsPortmapEncodeGetPort(0x31415926u, kNfsProgram, kNfsVersion3, kPortmapProtoTcp, req, sizeof(req), &req_len));
+    NfsTransportConfig cfg{};
+    cfg.use_tcp = true;
+    cfg.timeout_ticks = 200u;
+    cfg.max_retransmits = 3u;
+
+    // 6a. Down for longer than one call: that call fails, a later one works.
+    {
+        ScriptedNetBackend net{};
+        NfsSocketSession sess{};
+        NfsSocketSessionInit(&sess, net.MakeOps(), cfg);
+        EXPECT_FALSE(AdapterCall(&sess, req, req_len)); // never opened: nothing to connect to
+        EXPECT_EQ(net.connect_counter, 0u);
+        EXPECT_TRUE(NfsSocketSessionOpen(&sess, server_ip, kPortmapDefaultPort));
+        EXPECT_TRUE(AdapterCall(&sess, req, req_len));
+        EXPECT_EQ(net.connect_counter, 1u);
+
+        net.eof_recvs = 1u;
+        net.refuse_until = net.ticks + 100000u;
+        EXPECT_FALSE(AdapterCall(&sess, req, req_len));
+        EXPECT_FALSE(sess.connected);
+
+        // Right after a refused connect the next call fails at once.
+        const u32 refused = net.refused_counter;
+        const u64 before = net.ticks;
+        EXPECT_FALSE(AdapterCall(&sess, req, req_len));
+        EXPECT_EQ(net.refused_counter, refused);
+        EXPECT_EQ(net.ticks, before);
+
+        // Later calls try again, once each while the server is still down.
+        net.ticks += 1000u;
+        EXPECT_FALSE(AdapterCall(&sess, req, req_len));
+        EXPECT_EQ(net.refused_counter, refused + 1u);
+
+        net.ticks = net.refuse_until + 1u;
+        EXPECT_TRUE(AdapterCall(&sess, req, req_len));
+        EXPECT_EQ(net.connect_counter, 2u);
+
+        // The owner closed it: no call may open a new connection.
+        NfsSocketSessionClose(&sess);
+        net.ticks += 1000u;
+        EXPECT_FALSE(AdapterCall(&sess, req, req_len));
+        EXPECT_EQ(net.connect_counter, 2u);
+    }
+
+    // 6b. Back within the timeout window: the same call gets its reply.
+    {
+        ScriptedNetBackend net{};
+        NfsSocketSessionScratch scratch{};
+        NfsSocketSession sess{};
+        NfsSocketSessionInit(&sess, net.MakeOps(), cfg, &scratch);
+        EXPECT_TRUE(NfsSocketSessionOpen(&sess, server_ip, kPortmapDefaultPort));
+        net.eof_recvs = 1u;
+        net.refuse_until = net.ticks + 120u;
+        const u64 before = net.ticks;
+        EXPECT_TRUE(AdapterCall(&sess, req, req_len));
+        EXPECT_EQ(net.connect_counter, 2u);
+        EXPECT_TRUE(net.ticks - before <= cfg.timeout_ticks + 4u);
+        // Caller-owned scratch outlives the close: still no reconnect after it.
+        NfsSocketSessionClose(&sess);
+        EXPECT_FALSE(AdapterCall(&sess, req, req_len));
+        EXPECT_EQ(net.connect_counter, 2u);
+    }
+
+    // 6c. A clock that never advances still ends the wait.
+    {
+        ScriptedNetBackend net{};
+        NfsSocketSession sess{};
+        NfsSocketSessionInit(&sess, net.MakeOps(), cfg);
+        EXPECT_TRUE(NfsSocketSessionOpen(&sess, server_ip, kPortmapDefaultPort));
+        net.freeze_clock = true;
+        net.eof_recvs = 1u;
+        net.refuse_until = net.ticks + 1u;
+        EXPECT_FALSE(AdapterCall(&sess, req, req_len));
+        NfsSocketSessionClose(&sess);
+    }
+}
+
 void TestNfsTransportSelfTest()
 {
     g_crypto_serial.clear();
@@ -1028,6 +1141,7 @@ int main()
     TestXidMismatchEagainAndRetransmitRecovery();
     TestTimeoutBoundsAndExhaustion();
     TestLoopbackIntegrationMountReadWriteReaddir();
+    TestTcpSessionSurvivesServerRestart();
     TestNfsTransportSelfTest();
     return duetos_host_test::finish_main("nfs_transport_wave21");
 }
