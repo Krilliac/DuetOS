@@ -42,6 +42,10 @@ std::atomic<u64> g_ticks{100u};
 std::atomic<u32> g_kbd_events{0u};
 duetos::drivers::input::MousePacket g_mouse_last{};
 u32 g_mouse_packets = 0u;
+constexpr u32 kTestGamepadSlot = 2u;
+u32 g_gamepad_connects = 0u;
+u32 g_gamepad_reports = 0u;
+u32 g_gamepad_disconnects = 0u; // of kTestGamepadSlot
 std::atomic<u32> g_bdaddr_sentinel_logs{0u};
 std::string g_bdaddr_sentinel_transport;
 std::string g_pairing_prompt; // the last log line that shows a code
@@ -154,10 +158,17 @@ void MouseInjectPacket(const MousePacket& p)
 }
 u32 GamepadConnect(const HidGamepadLayout*)
 {
-    return 0xFFFFFFFFu;
+    ++g_gamepad_connects;
+    return kTestGamepadSlot;
 }
-void GamepadDisconnect(u32) {}
-void GamepadInjectReport(u32, const u8*, u32) {}
+void GamepadDisconnect(u32 slot)
+{
+    g_gamepad_disconnects += slot == kTestGamepadSlot ? 1u : 0u;
+}
+void GamepadInjectReport(u32 slot, const u8*, u32)
+{
+    g_gamepad_reports += slot == kTestGamepadSlot ? 1u : 0u;
+}
 } // namespace duetos::drivers::input
 
 // Host-side C++ mirror of kernel/net/hci_rust (tested directly by cargo-host-test.sh
@@ -1783,6 +1794,40 @@ void TestHeldKeyIsReleasedWhenWeDisconnect()
     BtHostDetach(t.Make());
 }
 
+// The buttons a gamepad holds go up with its slot, when we end the link and not
+// when the link is gone.
+void TestGamepadLeavesWhenWeDisconnect()
+{
+    const u8 bd[6] = {0x4Fu, 0x42u, 0x43u, 0x44u, 0x45u, 0x46u};
+    const LeAddress peer{0u, {0x44u, 0x32u, 0x33u, 0x34u, 0x35u, 0x36u}};
+    // 16 buttons, a hat and four 8-bit axes, no report ID.
+    const u8 map[] = {0x05, 0x01, 0x09, 0x05, 0xA1, 0x01, 0x05, 0x09, 0x19, 0x01, 0x29, 0x10, 0x15,
+                      0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x10, 0x81, 0x02, 0x05, 0x01, 0x09, 0x39,
+                      0x15, 0x00, 0x25, 0x07, 0x75, 0x04, 0x95, 0x01, 0x81, 0x42, 0x75, 0x04, 0x95,
+                      0x01, 0x81, 0x03, 0x09, 0x30, 0x09, 0x31, 0x09, 0x32, 0x09, 0x35, 0x15, 0x00,
+                      0x26, 0xFF, 0x00, 0x75, 0x08, 0x95, 0x04, 0x81, 0x02, 0xC0};
+    const u8 held[10] = {kAttHandleValueNotification, 0x11u, 0x00u, 0x01u, 0x00u, 0x08u, 0x80u, 0x80u, 0x80u, 0x80u};
+    FakeTransport t;
+    EXPECT_TRUE(BtHostAttach(t.Make()));
+    t.AckQueuedCommands(bd);
+    PairAndAuthorizeLink(t, 0x0074u, bd, peer.addr);
+    t.EmitEvent({kEvtNumberOfCompletedPackets, 5u, 1u, 0x74u, 0x00u, 0x10u, 0x00u});
+    EXPECT_TRUE(BtHidRegisterLeKeyboard(0x0074u, 0x0010u).has_value());
+    EXPECT_TRUE(BtHidAttachReportMap(0x0074u, map, sizeof(map)));
+    EXPECT_TRUE(BtHidMapReportHandle(0x0074u, 0x0011u, 0u));
+    (void)BtHidDeliverAttSdu(0x0074u, held, sizeof(held), false);
+    EXPECT_EQ(g_gamepad_connects, static_cast<u32>(1u));
+    EXPECT_EQ(g_gamepad_reports, static_cast<u32>(1u));
+    EXPECT_EQ(g_gamepad_disconnects, static_cast<u32>(0u));
+    EXPECT_TRUE(BtHostDisconnect(0x0074u));
+    EXPECT_EQ(g_gamepad_disconnects, static_cast<u32>(1u));
+    (void)BtHidDeliverAttSdu(0x0074u, held, sizeof(held), false); // no longer taken
+    EmitDisconnection(t, 0x0074u, 0x16u);
+    EXPECT_EQ(g_gamepad_connects, static_cast<u32>(1u));
+    EXPECT_EQ(g_gamepad_disconnects, static_cast<u32>(1u));
+    BtHostDetach(t.Make());
+}
+
 // The user compares the logged code with the one on the device.
 void TestPairingPromptIsComplete()
 {
@@ -1825,6 +1870,7 @@ int main()
     TestFailedDisconnectIsSentAgain();
     TestFailedScanStopIsSentAgain();
     TestHeldKeyIsReleasedWhenWeDisconnect();
+    TestGamepadLeavesWhenWeDisconnect();
     TestPairingPromptIsComplete();
     TestConcurrentAttachDetachAndEventsTsan();
     return ::duetos_host_test::finish_main("bt_host_security");

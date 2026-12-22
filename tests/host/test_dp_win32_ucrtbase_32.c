@@ -294,6 +294,43 @@ static void test_transfers_larger_than_one_syscall(void)
     g_use_fs = 0;
 }
 
+/* A pipe gives what it holds. Asking again when it holds nothing would wait for
+ * the writer, also after a whole number of 4096-byte chunks. */
+static void test_read_does_not_wait_after_whole_chunks(void)
+{
+    static unsigned char in[12000];
+    static const struct
+    {
+        int size;
+        int stream;
+        unsigned want;
+        int got;
+    } kCases[] = {
+        {4096, 1, sizeof(in), 4096}, /* one full chunk */
+        {8192, 1, sizeof(in), 8192}, /* the writer filled it again */
+        {5000, 1, sizeof(in), 5000}, /* a short chunk ends it, as before */
+        {8192, 1, 8192u, 8192},      /* all that was asked for */
+        {4096, 0, sizeof(in), 4096}, /* a file of the same size: end of file */
+        {12288, 0, sizeof(in), 12000},
+    };
+    for (unsigned i = 0; i < sizeof(kCases) / sizeof(kCases[0]); ++i)
+    {
+        fk_reset();
+        g_use_fs = 1;
+        const int f = fk_add("/disk/0/pipe", "", 0);
+        memset(g_fk_files[f].data, 'p', (size_t)kCases[i].size);
+        g_fk_files[f].size = kCases[i].size;
+        g_fk_files[f].stream = kCases[i].stream;
+        const int fd = dp_u32_open("C:\\pipe", 0);
+        W2A_EXPECT(fd >= 3);
+        W2A_EXPECT(dp_u32_read(fd, in, kCases[i].want) == kCases[i].got);
+        W2A_EXPECT(g_fk_waits == 0);
+        W2A_EXPECT(kCases[i].stream || g_fk_state_queries <= 1); /* a file is asked for once */
+        W2A_EXPECT(dp_u32_close(fd) == 0);
+    }
+    g_use_fs = 0;
+}
+
 /* A wide name that has no byte form, or does not fit, names no file: it must
  * never be opened under a substituted or a cut name. */
 static void test_wide_names_are_not_substituted(void)
@@ -381,6 +418,7 @@ int main(void)
     test_drive_letters_pick_the_volume();
     test_relative_and_volume_paths();
     test_transfers_larger_than_one_syscall();
+    test_read_does_not_wait_after_whole_chunks();
     test_wide_names_are_not_substituted();
     test_bounded_printf();
     return w2a_finish("dp_win32_ucrtbase_32");

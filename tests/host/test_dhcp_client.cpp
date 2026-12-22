@@ -15,6 +15,12 @@
 #include <cstring>
 #include <vector>
 
+namespace duetos::net
+{
+// Defined in stack.cpp; the IPv4 RX path is its only kernel caller.
+void NetUdpDispatch(u32 iface_index, Ipv4Address src_ip, u16 src_port, u16 dst_port, const void* payload, u64 len);
+} // namespace duetos::net
+
 namespace
 {
 using namespace duetos;
@@ -47,6 +53,7 @@ struct Sent
 };
 std::vector<Sent> g_sent;
 bool g_link_accepts = true;
+std::vector<u8> g_dns_query; // the last one sent, from its UDP header on
 NetInterfaceBinding g_binding = kInvalidNetInterfaceBinding;
 
 bool RecordTx(void*, u32, const void* frame, u64 length)
@@ -54,6 +61,8 @@ bool RecordTx(void*, u32, const void* frame, u64 length)
     const auto* const f = static_cast<const u8*>(frame);
     if (!g_link_accepts)
         return false;
+    if (length > 14 + 20 + 8 + 12 && f[12] == 0x08 && f[13] == 0x00 && f[23] == 17 && f[36] == 0 && f[37] == 53)
+        g_dns_query.assign(f + 34, f + 34 + ((u32(f[38]) << 8) | f[39]));
     if (length < 14 + 20 + 8 + 244 || f[12] != 0x08 || f[13] != 0x00 || f[23] != 17 || f[37] != 67)
         return true;
     const u8* const d = f + 42;
@@ -93,6 +102,9 @@ void PutSeconds(u8* out, u32 seconds)
 constexpr u32 kLeftOut = 0xFFFFFFFFu;
 u32 g_renewal_seconds = kLeftOut;
 u32 g_rebinding_seconds = kLeftOut;
+// Options 3 and 6.
+Ipv4Address g_router = kServerB;
+Ipv4Address g_dns = kServerB;
 
 // One reply on the wire. lease_seconds 0 leaves option 51 out.
 void Reply(u8 type, u32 xid, Ipv4Address server, Ipv4Address yiaddr, u32 lease_seconds)
@@ -145,8 +157,8 @@ void Reply(u8 type, u32 xid, Ipv4Address server, Ipv4Address yiaddr, u32 lease_s
     if (type != kNak)
     {
         put(1, 4, mask);
-        put(3, 4, kServerB.octets);
-        put(6, 4, kServerB.octets);
+        put(3, 4, g_router.octets);
+        put(6, 4, g_dns.octets);
     }
     if (lease_seconds != 0)
     {
@@ -434,6 +446,111 @@ void TestAckDuringExpiryKeepsTheAddress()
     EXPECT_TRUE(arrived_inside >= 3u);
 }
 
+void AskDns(const char* name)
+{
+    g_dns_query.clear();
+    DnsQueryReceipt receipt = kInvalidDnsQueryReceipt;
+    ArpInsert(0, kServerB, kServerMac); // the clock may have moved past the last one
+    EXPECT_TRUE(NetDnsQueryA(0, kServerB, name, &receipt));
+    EXPECT_FALSE(g_dns_query.empty());
+}
+
+void AnswerDns()
+{
+    if (g_dns_query.size() < 20)
+        return;
+    std::vector<u8> m(g_dns_query.begin() + 8, g_dns_query.end());
+    m[2] = 0x81;
+    m[3] = 0x80;
+    m[7] = 1; // one answer: the name of the question, type A, an hour, 198.51.100.7
+    const u8 answer[] = {0xC0, 12, 0, 1, 0, 1, 0, 0, 0x0E, 0x10, 0, 4, 198, 51, 100, 7};
+    m.insert(m.end(), answer, answer + sizeof(answer));
+    NetUdpDispatch(0, kServerB, 53, static_cast<u16>((g_dns_query[0] << 8) | g_dns_query[1]), m.data(), m.size());
+}
+
+u32 CachedNames()
+{
+    u32 slots = 0;
+    u32 live = 0;
+    DnsCacheView view{};
+    (void)NetDnsCacheRead(0, &view, &slots);
+    for (u32 i = 0; i < slots; ++i)
+        live += NetDnsCacheRead(i, &view, nullptr) ? 1u : 0u;
+    return live;
+}
+
+// A lease with one cached name and a second query on the wire.
+void LeaseWithCachedName(u32 seconds)
+{
+    Lease(seconds);
+    EXPECT_EQ(CachedNames(), 0u); // a new lease can mean another network
+    AskDns("one.example");
+    AnswerDns();
+    EXPECT_EQ(CachedNames(), 1u);
+}
+
+void TestRenewalKeepsTheDnsCache()
+{
+    LeaseWithCachedName(600);
+    Wait(305);
+    EXPECT_EQ(g_sent.size(), 1u);
+    if (g_sent.empty())
+        return;
+    AskDns("two.example"); // under way while the lease is renewed
+    Reply(kAck, g_sent.back().xid, kServerB, kLeased, 600);
+    EXPECT_TRUE(Same(InterfaceIp(0), kLeased));
+    EXPECT_EQ(CachedNames(), 1u);
+    AnswerDns();
+    EXPECT_EQ(CachedNames(), 2u);
+}
+
+void TestAnotherConfigurationEmptiesTheDnsCache()
+{
+    const Ipv4Address other{{10, 7, 0, 9}};
+    for (Ipv4Address* changed : {&g_router, &g_dns})
+    {
+        LeaseWithCachedName(600);
+        Wait(305);
+        EXPECT_EQ(g_sent.size(), 1u);
+        AskDns("two.example");
+        *changed = other;
+        if (!g_sent.empty())
+            Reply(kAck, g_sent.back().xid, kServerB, kLeased, 600);
+        *changed = kServerB;
+        EXPECT_EQ(CachedNames(), 0u);
+        AnswerDns();
+        EXPECT_EQ(CachedNames(), 0u);
+    }
+    // Asked from scratch, the same values can come from another network.
+    LeaseWithCachedName(600);
+    EXPECT_TRUE(DhcpStart(0));
+    const u32 xid = g_sent.back().xid;
+    Reply(kOffer, xid, kServerB, kLeased, 600);
+    EXPECT_EQ(CachedNames(), 1u);
+    Reply(kAck, xid, kServerB, kLeased, 600);
+    EXPECT_EQ(CachedNames(), 0u);
+}
+
+void TestDroppedAddressEmptiesTheDnsCache()
+{
+    LeaseWithCachedName(600);
+    Wait(598);
+    EXPECT_EQ(CachedNames(), 1u);
+    AskDns("two.example");
+    Wait(3); // the lease ran out
+    EXPECT_TRUE(Same(InterfaceIp(0), kNone));
+    EXPECT_EQ(CachedNames(), 0u);
+    AnswerDns();
+    EXPECT_EQ(CachedNames(), 0u);
+
+    LeaseWithCachedName(600);
+    Wait(305);
+    if (!g_sent.empty())
+        Reply(kNak, g_sent.back().xid, kServerB, kNone, 0);
+    EXPECT_TRUE(Same(InterfaceIp(0), kNone));
+    EXPECT_EQ(CachedNames(), 0u);
+}
+
 // T1 < T2 < lease, or neither counts: 1/2 and 7/8 of the lease then.
 void TestSenselessTimesAreIgnored()
 {
@@ -602,6 +719,9 @@ int main()
     TestEachTimeCountsByItself();
     TestAckDuringExpiryKeepsTheAddress();
     TestSenselessTimesAreIgnored();
+    TestRenewalKeepsTheDnsCache();
+    TestAnotherConfigurationEmptiesTheDnsCache();
+    TestDroppedAddressEmptiesTheDnsCache();
     TestLeaseRunsOutDuringSleep();
     TestSleepCountsTowardsRenewal();
     TestRenewalDoesNotEnterATunnel();

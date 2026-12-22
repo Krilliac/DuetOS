@@ -104,6 +104,41 @@ static void test_transfers_larger_than_one_syscall(void)
     W2A_EXPECT(g_fk_stdout_bytes == sizeof(out));
 }
 
+/* A pipe gives what it holds. Asking again when it holds nothing would wait for
+ * the writer, also after a whole number of 4096-byte chunks. */
+static void test_read_does_not_wait_after_whole_chunks(void)
+{
+    static unsigned char in[12000];
+    static const struct
+    {
+        int size;
+        int stream;
+        unsigned want;
+        int got;
+    } kCases[] = {
+        {4096, 1, sizeof(in), 4096}, /* one full chunk */
+        {8192, 1, sizeof(in), 8192}, /* the writer filled it again */
+        {5000, 1, sizeof(in), 5000}, /* a short chunk ends it, as before */
+        {8192, 1, 8192u, 8192},      /* all that was asked for */
+        {4096, 0, sizeof(in), 4096}, /* a file of the same size: end of file */
+        {12288, 0, sizeof(in), 12000},
+    };
+    for (unsigned i = 0; i < sizeof(kCases) / sizeof(kCases[0]); ++i)
+    {
+        fk_reset();
+        const int f = fk_add("/disk/0/pipe", "", 0);
+        memset(g_fk_files[f].data, 'p', (size_t)kCases[i].size);
+        g_fk_files[f].size = kCases[i].size;
+        g_fk_files[f].stream = kCases[i].stream;
+        const int fd = dp_m32_open("C:\\pipe", 0);
+        W2A_EXPECT(fd >= 3);
+        W2A_EXPECT(dp_m32_read(fd, in, kCases[i].want) == kCases[i].got);
+        W2A_EXPECT(g_fk_waits == 0);
+        W2A_EXPECT(kCases[i].stream || g_fk_state_queries <= 1); /* a file is asked for once */
+        W2A_EXPECT(dp_m32_close(fd) == 0);
+    }
+}
+
 /* _O_TRUNC, _O_EXCL and _O_APPEND, for drive-qualified and relative names. */
 static void test_open_flags(void)
 {
@@ -137,6 +172,7 @@ int main(void)
 {
     test_paths_and_seek();
     test_transfers_larger_than_one_syscall();
+    test_read_does_not_wait_after_whole_chunks();
     test_open_flags();
     test_printf_width_of_arguments();
     return w2a_finish("dp_win32_msvcrt_32");

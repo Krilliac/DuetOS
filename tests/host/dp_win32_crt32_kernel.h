@@ -6,6 +6,8 @@
  * SYS_FILE_SEEK sees a 32-bit offset zero-extended, and one read or write
  * moves at most 4096 bytes (kStageBytes; kSyscallWriteMax for SYS_WRITE).
  * Create and rename refuse a name that is on no volume (ramfs is read-only).
+ * A file marked `stream` stands for a pipe: what is read is gone, and a read
+ * that finds nothing would wait for the writer (counted in g_fk_waits).
  *
  * Include once, from the test's main TU. Single-threaded. */
 #ifndef DUETOS_DP_WIN32_CRT32_KERNEL_H
@@ -30,6 +32,7 @@ struct fk_file
     unsigned char data[FK_CAP];
     int64_t size;
     int read_only;
+    int stream;
     int used;
 };
 
@@ -42,11 +45,15 @@ struct fk_handle
 static struct fk_file g_fk_files[FK_FILES];
 static struct fk_handle g_fk_handles[FK_HANDLES];
 static uint64_t g_fk_stdout_bytes;
+static int g_fk_waits;
+static int g_fk_state_queries;
 
 static void fk_reset(void)
 {
     memset(g_fk_files, 0, sizeof(g_fk_files));
     g_fk_stdout_bytes = 0;
+    g_fk_waits = 0;
+    g_fk_state_queries = 0;
     for (int i = 0; i < FK_HANDLES; ++i)
     {
         g_fk_handles[i].file = -1;
@@ -155,7 +162,10 @@ static int fk_syscall(unsigned nr, unsigned long long a1, unsigned long long a2,
         const struct fk_file* f = &g_fk_files[h->file];
         int64_t n = f->size - h->pos;
         if (n <= 0)
+        {
+            g_fk_waits += f->stream;
             return 0;
+        }
         if ((uint64_t)n > a3)
             n = (int64_t)a3;
         if (n > (int64_t)FK_CHUNK)
@@ -211,9 +221,19 @@ static int fk_syscall(unsigned nr, unsigned long long a1, unsigned long long a2,
         g_fk_files[h->file].size = (int64_t)a2;
         return 0;
     }
-    case 240u: /* SYS_WIN32_EXT_OP, op 1 = FileSeek64 */
+    case 240u: /* SYS_WIN32_EXT_OP, op 1 = FileSeek64, op 15 = PipeState */
     {
         h = fk_handle(a2);
+        if (a1 == 15u)
+        {
+            if (!h || a3 == 0u || a4 != 0u)
+                return FK_FAIL;
+            ++g_fk_state_queries;
+            const struct fk_file* f = &g_fk_files[h->file];
+            const uint32_t state[4] = {f->stream ? 3u : 1u, 0u, f->stream ? (uint32_t)(f->size - h->pos) : 0u, 0u};
+            memcpy((void*)(uintptr_t)a3, state, sizeof(state));
+            return 0;
+        }
         if (a1 != 1u || !h || a3 == 0u || a4 > 2u)
             return FK_FAIL;
         int64_t dist = 0;
