@@ -77,6 +77,32 @@ void TestPeekUnix()
     }
 }
 
+// What an EPOLLET watch compares, for both ends of a connection.
+void TestPeekIsNoPollEvent()
+{
+    i32 sv[2];
+    EXPECT_TRUE(Pair(kStream, sv));
+    EXPECT_EQ(Send(sv[0], "hello", 5), i64{5});
+    net::SocketPollState before[2];
+    net::SocketPollState after[2];
+    char buf[16];
+    for (u32 end = 0; end < 2; ++end)
+        EXPECT_TRUE(net::SocketPollStateRead(g_fds[sv[end]].sock, &before[end]));
+    for (u32 round = 0; round < 3; ++round)
+        EXPECT_EQ(Recv(sv[1], buf, sizeof(buf), kPeek), i64{5});
+    for (u32 end = 0; end < 2; ++end)
+    {
+        EXPECT_TRUE(net::SocketPollStateRead(g_fds[sv[end]].sock, &after[end]));
+        EXPECT_EQ(after[end].in, before[end].in);
+        EXPECT_EQ(after[end].out, before[end].out);
+    }
+    EXPECT_EQ(Send(sv[0], "!", 1), i64{1});
+    EXPECT_TRUE(net::SocketPollStateRead(g_fds[sv[1]].sock, &after[1]));
+    EXPECT_TRUE(after[1].in != before[1].in);
+    Close(sv[0]);
+    Close(sv[1]);
+}
+
 // The usual protocol sniff: one byte, blocking, then the whole message.
 void TestBlockingPeekOfOneByte()
 {
@@ -608,6 +634,7 @@ int main()
 {
     g_proc.pid = 7;
     TestPeekUnix();
+    TestPeekIsNoPollEvent();
     TestBlockingPeekOfOneByte();
     TestPeekSeesMoreThanOneStage();
     TestWaitallBlocksUntilFull();

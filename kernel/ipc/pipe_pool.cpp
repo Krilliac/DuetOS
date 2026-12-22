@@ -52,6 +52,8 @@ struct WaitQueue
     // Parked-task count, bumped under `mu` before the cv wait so a host test
     // that observes N waiters knows a later notify reaches all N of them.
     std::atomic<u32> waiters{0};
+    // The next wake-one goes to nobody (PipePoolHostLoseNextReadWake).
+    std::atomic<bool> lose_next_wake{false};
 };
 
 struct PipeLock
@@ -93,6 +95,8 @@ void WaitQueueInit(WaitQueue*) {}
 
 void WaitQueueWakeOne(WaitQueue* wq)
 {
+    if (wq->lose_next_wake.exchange(false, std::memory_order_acq_rel))
+        return;
     std::lock_guard<std::mutex> guard(wq->mu);
     wq->cv.notify_one();
 }
@@ -757,6 +761,19 @@ void PipeSignalLocked(Pipe& p)
     }
 }
 
+// Hand the wake on from a call that copied bytes and left them in the ring
+// (peek, and tee on its source): the task it woke may have been the only one the
+// write woke. Caller holds g_pipe_lock and has seen the bytes.
+//
+// No new epoch: read_sequence is also the token of edge-triggered watches
+// (PipePollTokens), and nothing arrived. Without one no reader is missed: each
+// waits with an epoch it read while there was nothing for it, and what changed
+// that has published a newer one. Writers are left alone, no space was freed.
+void PipePassReadWakeLocked(Pipe& p)
+{
+    WaitQueueWakeOne(&p.read_wq);
+}
+
 // Take `n` bytes from the front of the ring. Caller holds g_pipe_lock.
 void PipeConsumeLocked(Pipe& p, u64 n)
 {
@@ -838,9 +855,7 @@ i64 PipeReadTake(Pipe& p, u32 session, u8* dst, u64 len, bool nonblocking, PipeR
         }
         if (mode == PipeReadMode::Peek)
         {
-            // The write that woke this task woke no other reader, and its
-            // bytes are still here: pass the wake on.
-            PipeSignalLocked(p);
+            PipePassReadWakeLocked(p);
             LockRelease(g_pipe_lock, flags);
             return static_cast<i64>(to_read);
         }
@@ -1293,15 +1308,20 @@ i64 PipeMoveImpl(u32 dst_idx, u32 src_idx, u64 len, bool consume, bool nonblocki
             ++dst.count;
             src_cursor = (src_cursor + 1) % kPipeBufBytes;
         }
+        // to_move > 0 here: bytes went into dst. Waking both pipes also
+        // discharges any baton this call was holding: only src's read wake or
+        // dst's write wake can be one. Tee leaves src unchanged and hands its
+        // bytes to the next src reader.
+        PipeSignalLocked(dst);
         if (consume)
         {
             PipeConsumeLocked(src, to_move);
+            PipeSignalLocked(src);
         }
-        // to_move > 0 here: src is non-empty and dst has space. Tee leaves src
-        // unchanged, so the src cascade hands its bytes to the next src reader.
-        // These two signals also discharge any baton this call was holding.
-        PipeSignalLocked(dst);
-        PipeSignalLocked(src);
+        else
+        {
+            PipePassReadWakeLocked(src);
+        }
         LockRelease(g_pipe_lock, flags);
         return static_cast<i64>(to_move);
     }
@@ -1367,6 +1387,7 @@ void PipePoolHostReset()
             p.taken = 0;
             p.drops = 0;
             p.buf = nullptr;
+            p.read_wq.lose_next_wake.store(false, std::memory_order_release);
         }
     }
     for (u32 i = 0; i < kPipePoolCap; ++i)
@@ -1411,6 +1432,12 @@ u32 PipePoolHostWaiterCount(u32 idx, bool readers)
 u32 PipePoolHostFlushWaiterCount(u32 idx)
 {
     return idx < kPipePoolCap ? g_pipe_pool[idx].flush_wq.waiters.load(std::memory_order_acquire) : 0;
+}
+
+void PipePoolHostLoseNextReadWake(u32 idx)
+{
+    if (idx < kPipePoolCap)
+        g_pipe_pool[idx].read_wq.lose_next_wake.store(true, std::memory_order_release);
 }
 
 void PipePoolHostSetSession(u32 idx, u32 session)

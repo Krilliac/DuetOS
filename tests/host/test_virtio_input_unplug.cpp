@@ -8,6 +8,7 @@
 
 #include "drivers/input/held_keys.h"
 #include "drivers/input/ps2kbd.h"
+#include "drivers/irq_poll_gate.h"
 #include "drivers/net/wireless_watch.h"
 #include "drivers/virtio/virtio_pci.h"
 
@@ -22,13 +23,24 @@ namespace
 {
 std::vector<duetos::drivers::input::KeyEvent> g_events;
 bool g_stop_confirmed = true;
+duetos::u32 g_gate_wakes = 0;
 } // namespace
+
+namespace duetos::sched
+{
+u64 WaitQueueWakeAll(WaitQueue*)
+{
+    ++g_gate_wakes;
+    return 0;
+}
+} // namespace duetos::sched
 
 namespace duetos::input_unplug_test
 {
 namespace input = ::duetos::drivers::input;
 namespace virtio_irq_contract = ::duetos::drivers::virtio::virtio_irq_contract;
 namespace driver_lifetime = ::duetos::drivers::net;
+namespace irq_poll = ::duetos::drivers::irq_poll;
 using input::KeyEvent;
 
 namespace sync
@@ -53,14 +65,6 @@ namespace arch
 void IrqFreeVector(u8) {}
 } // namespace arch
 } // namespace duetos
-
-namespace irq_poll
-{
-struct Gate
-{
-};
-void GateSignal(Gate&) {}
-} // namespace irq_poll
 
 // The members the extracted functions use.
 struct InputState
@@ -151,8 +155,14 @@ void TestAWorkerThatStaysKeepsItsState()
     g_stop_confirmed = true;
     HoldShiftAndQ();
     EXPECT_TRUE(driver_lifetime::DriverWorkerLeasePrepare(&g_inputs[0].poll_worker) != 0u);
+    irq_poll::GateOpen(g_inputs[0].poll_gate, /*irq_bound=*/true);
+    const u64 observed = g_inputs[0].poll_gate.observed_seq;
+    g_gate_wakes = 0;
     VirtioInputQuiesceSlot(0);
     EXPECT_TRUE(g_events.empty());
+    // It was asked to look again, also if it was just about to sleep.
+    EXPECT_TRUE(g_gate_wakes != 0u);
+    EXPECT_TRUE(irq_poll::LoadCount(g_inputs[0].poll_gate.seq) != observed);
 }
 } // namespace duetos::input_unplug_test
 

@@ -54,6 +54,8 @@
  *   satisfies: one reader while bytes remain, one writer while space remains.
  *   That cascade is what lets N parked readers (or writers) all drain a single
  *   larger write (or read); a bare wake-one stranded all but the first.
+ *   A peek, and a tee on its source, take nothing: they hand their wake to the
+ *   next reader and publish no epoch.
  *
  * Non-blocking I/O:
  *   `PipeTry*` decide "would block" under `g_pipe_lock` at the point the
@@ -215,7 +217,8 @@ bool PipeWriteReady(u32 idx);
 /// earlier sample if since then bytes arrived, a read left bytes behind or the
 /// last writer closed; `*writable` if a transfer left free space or the last
 /// reader closed. Both change when a named pipe's server disconnects or goes
-/// away. 0 for an invalid index.
+/// away. Looking at the bytes (a peek, or the source of a tee) changes neither.
+/// 0 for an invalid index.
 void PipePollTokens(u32 idx, u64* readable, u64* writable);
 
 /// True once every write end is closed (a read returns EOF after the queued
@@ -252,6 +255,9 @@ u32 PipePoolHostLiveCount();
 /// Tasks currently parked on slot `idx`'s read (readers == true) or write queue.
 u32 PipePoolHostWaiterCount(u32 idx, bool readers);
 u32 PipePoolHostFlushWaiterCount(u32 idx);
+/// The next wake of one reader of slot `idx` reaches nobody, as if it had gone
+/// to a task that takes nothing out of the ring.
+void PipePoolHostLoseNextReadWake(u32 idx);
 /// Pretend that `session` clients have been here, to reach the counter's end.
 void PipePoolHostSetSession(u32 idx, u32 session);
 #endif

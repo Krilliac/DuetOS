@@ -696,6 +696,141 @@ void TestPeekLeavesTheData()
     EXPECT_EQ(PipePoolHostLiveCount(), 0u);
 }
 
+struct Tokens
+{
+    u64 in;
+    u64 out;
+    bool operator==(const Tokens&) const = default;
+};
+
+Tokens TokensOf(u32 slot)
+{
+    Tokens t{};
+    PipePollTokens(slot, &t.in, &t.out);
+    return t;
+}
+
+// Looking at the bytes is no news for an edge-triggered watch on either end.
+void TestLookingKeepsThePollTokens()
+{
+    PipePoolHostReset();
+    const u32 slot = NewPipe();
+    const u32 copy = NewPipe();
+    u8 seen[8] = {};
+    const Tokens empty = TokensOf(slot);
+    EXPECT_EQ(PipeTryPeekKernel(slot, 0, seen, sizeof(seen)), kPipeErrWouldBlock);
+    EXPECT_TRUE(TokensOf(slot) == empty);
+
+    EXPECT_EQ(PipeWriteKernel(slot, reinterpret_cast<const u8*>("abc"), 3), 3);
+    const Tokens three = TokensOf(slot);
+    EXPECT_TRUE(three.in != empty.in);
+    for (u64 skip = 0; skip < 5; ++skip)
+    {
+        for (u64 len : {u64{1}, u64{2}, u64{8}})
+        {
+            const i64 left = skip < 3 ? static_cast<i64>(3 - skip) : i64{0};
+            const i64 want = left == 0 ? kPipeErrWouldBlock : (left < static_cast<i64>(len) ? left : i64(len));
+            EXPECT_EQ(PipeTryPeekKernel(slot, skip, seen, len), want);
+            EXPECT_TRUE(left == 0 || seen[0] == "abc"[skip]);
+        }
+    }
+    EXPECT_TRUE(TokensOf(slot) == three);
+
+    // tee copies as well: news for the pipe it writes to only.
+    const Tokens copy_empty = TokensOf(copy);
+    EXPECT_EQ(PipeTryTeeFromPipe(copy, slot, 8), 3);
+    EXPECT_TRUE(TokensOf(slot) == three);
+    EXPECT_TRUE(TokensOf(copy).in != copy_empty.in);
+
+    // A full ring, and the end of the stream.
+    std::vector<u8> bulk(kPipeBufBytes, 0x22);
+    EXPECT_EQ(PipeWriteKernel(slot, bulk.data(), bulk.size()), static_cast<i64>(kPipeBufBytes - 3));
+    const Tokens full = TokensOf(slot);
+    EXPECT_TRUE(full.in != three.in);
+    EXPECT_EQ(PipeTryPeekKernel(slot, 0, bulk.data(), bulk.size()), static_cast<i64>(kPipeBufBytes));
+    PipeReleaseWrite(slot);
+    const Tokens ended = TokensOf(slot);
+    EXPECT_TRUE(ended.in != full.in);
+    EXPECT_EQ(PipeTryPeekKernel(slot, 0, seen, sizeof(seen)), 8);
+    EXPECT_EQ(PipeTryPeekKernel(slot, kPipeBufBytes, seen, sizeof(seen)), 0);
+    EXPECT_TRUE(TokensOf(slot) == ended);
+
+    PipeReleaseRead(slot);
+    ClosePipe(copy);
+    EXPECT_EQ(PipePoolHostLiveCount(), 0u);
+}
+
+// The wake of a write went to a task that only looks. Its peek hands the wake
+// to the reader that is still parked, although the ring does not change.
+void TestPeekPassesTheWake()
+{
+    PipePoolHostReset();
+    const u32 slot = NewPipe();
+    std::atomic<u32> done{0};
+    i64 got = -999;
+    u8 byte = 0;
+    std::thread reader(
+        [&]()
+        {
+            got = PipeReadKernel(slot, &byte, 1);
+            done.fetch_add(1, std::memory_order_acq_rel);
+        });
+    EXPECT_TRUE(WaitForWaiters(slot, true, 1));
+    PipePoolHostLoseNextReadWake(slot);
+    EXPECT_EQ(PipeWriteKernel(slot, reinterpret_cast<const u8*>("x"), 1), 1);
+    u8 seen = 0;
+    EXPECT_EQ(PipeTryPeekKernel(slot, 0, &seen, 1), 1);
+    EXPECT_EQ(seen, 'x');
+    EXPECT_TRUE(WaitForDone(done, 1));
+    reader.join();
+    PipePoolHostClearCancel();
+    EXPECT_EQ(got, 1);
+    EXPECT_EQ(byte, 'x');
+    ClosePipe(slot);
+    EXPECT_EQ(PipePoolHostLiveCount(), 0u);
+}
+
+// The same for a tee that is woken on its source in front of a reader.
+void TestTeePassesTheSrcWake()
+{
+    for (int order = 0; order < 2; ++order)
+    {
+        PipePoolHostReset();
+        const u32 src = NewPipe();
+        const u32 dst = NewPipe();
+        std::atomic<u32> reader_done{0};
+        i64 got = -999;
+        u8 byte = 0;
+        i64 teed = -999;
+        const std::function<void()> reader = [&]()
+        {
+            got = PipeReadKernel(src, &byte, 1);
+            reader_done.fetch_add(1, std::memory_order_acq_rel);
+        };
+        const std::function<void()> teer = [&]() { teed = PipeTeeFromPipe(dst, src, 8); };
+        std::thread t0;
+        std::thread t1;
+        if (order == 0)
+            ParkInOrder(t0, t1, teer, reader, src, true);
+        else
+            ParkInOrder(t0, t1, reader, teer, src, true);
+
+        const u8 x = 'x';
+        EXPECT_EQ(PipeWriteKernel(src, &x, 1), 1);
+        EXPECT_TRUE(WaitForDone(reader_done, 1));
+        PipePoolHostCancelWaiters(); // a tee that came second has nothing to copy
+        t0.join();
+        t1.join();
+        PipePoolHostClearCancel();
+        EXPECT_EQ(got, 1);
+        EXPECT_EQ(byte, 'x');
+        EXPECT_TRUE(teed == 1 || teed == kPipeErrInterrupted);
+        ClosePipe(src);
+        ClosePipe(dst);
+        EXPECT_EQ(PipePoolHostLiveCount(), 0u);
+    }
+}
+
 int main()
 {
     TestReadersCascade();
@@ -712,6 +847,9 @@ int main()
     TestSpliceParkOnDstPassesSrcWake();
     TestSpliceParkOnSrcPassesDstWake();
     TestSpliceEpipePassesSrcWake();
+    TestLookingKeepsThePollTokens();
+    TestPeekPassesTheWake();
+    TestTeePassesTheSrcWake();
     PipePoolHostReset();
     return duetos_host_test::finish_main("pipe_wake_nonblock");
 }
