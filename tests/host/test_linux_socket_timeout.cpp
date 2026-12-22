@@ -57,9 +57,9 @@ namespace duetos::subsystems::linux::internal
 int main()
 {
     using duetos::subsystems::linux::internal::SocketFdRead;
-    for (const duetos::u16 type : {duetos::net::kSocketTypeDgram, duetos::net::kSocketTypeStream})
+    for (const duetos::u32 type : {duetos::net::kSocketTypeDgram, duetos::net::kSocketTypeStream})
     {
-        g_type = type;
+        g_type = static_cast<duetos::u16>(type);
         g_result = -110;
         EXPECT_EQ(SocketFdRead(1, 0x1000, 64, false), duetos::i64(-11));
         for (const duetos::i64 other : {-11, -107, 0, 5})
