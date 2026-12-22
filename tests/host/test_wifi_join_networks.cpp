@@ -205,11 +205,216 @@ void TestGroupKeyIdZeroKeepsPairwiseKey()
     EXPECT_EQ(std::memcmp(rig.pairwise.key, test::FakeApInstalledTk(&rig.ap), 16), 0);
 }
 
+// ---------------------------------------------------------------------------
+// Choosing an access point when several share the network name
+// ---------------------------------------------------------------------------
+
+struct Bss
+{
+    const u8* ssid;
+    u8 ssid_len;
+    u8 bssid_low;     // BSSID 02:BB:00:00:00:<low>
+    const u8* rsn_ie; // null = no RSN element
+    u32 rsn_ie_len;
+    u16 capability;
+    i32 rssi_dbm;
+};
+
+void DeliverBss(WirelessDevice* wdev, const Bss& bss)
+{
+    u8 f[512] = {0x80, 0x00};
+    std::memset(f + 4, 0xFF, 6);
+    const u8 mac[6] = {0x02, 0xBB, 0, 0, 0, bss.bssid_low};
+    std::memcpy(f + 10, mac, 6);
+    std::memcpy(f + 16, mac, 6);
+    f[32] = 100; // beacon interval
+    f[34] = static_cast<u8>(bss.capability & 0xFFu);
+    f[35] = static_cast<u8>(bss.capability >> 8u);
+    u32 o = 36;
+    f[o++] = kIeSsid;
+    f[o++] = bss.ssid_len;
+    std::memcpy(f + o, bss.ssid, bss.ssid_len);
+    o += bss.ssid_len;
+    f[o++] = kIeDsParamSet;
+    f[o++] = 1;
+    f[o++] = 6;
+    if (bss.rsn_ie != nullptr)
+    {
+        std::memcpy(f + o, bss.rsn_ie, bss.rsn_ie_len);
+        o += bss.rsn_ie_len;
+    }
+    WirelessFrameRx rx{};
+    rx.frame = f;
+    rx.frame_len = o;
+    rx.rssi_dbm = bss.rssi_dbm;
+    rx.channel = 6;
+    EXPECT_TRUE(WirelessDeliverBeacon(wdev, rx).has_value());
+}
+
+// CCMP-128 RSN element with one or two AKMs.
+struct Rsn
+{
+    u8 ie[128];
+    u32 len;
+};
+
+Rsn MakeRsn(u16 capabilities, u8 akm, u8 akm2 = 0)
+{
+    Rsn r{};
+    const u8 head[] = {kIeRsn, 0, 1, 0, 0, 0x0F, 0xAC, kCipherCcmp128, 1, 0, 0, 0x0F, 0xAC, kCipherCcmp128};
+    std::memcpy(r.ie, head, sizeof(head));
+    r.len = sizeof(head);
+    r.ie[r.len++] = akm2 != 0 ? 2 : 1;
+    r.ie[r.len++] = 0;
+    for (const u8 a : {akm, akm2})
+    {
+        if (a == 0)
+            continue;
+        const u8 suite[4] = {0, 0x0F, 0xAC, a};
+        std::memcpy(r.ie + r.len, suite, 4);
+        r.len += 4;
+    }
+    r.ie[r.len++] = static_cast<u8>(capabilities & 0xFFu);
+    r.ie[r.len++] = static_cast<u8>(capabilities >> 8u);
+    r.ie[1] = static_cast<u8>(r.len - 2u);
+    return r;
+}
+
+void DeliverNamed(WirelessDevice* wdev, const char* ssid, u8 bssid_low, const Rsn* rsn, i32 rssi_dbm = 0)
+{
+    Bss b{};
+    b.ssid = reinterpret_cast<const u8*>(ssid);
+    b.ssid_len = static_cast<u8>(std::strlen(ssid));
+    b.bssid_low = bssid_low;
+    b.rsn_ie = rsn != nullptr ? rsn->ie : nullptr;
+    b.rsn_ie_len = rsn != nullptr ? rsn->len : 0u;
+    b.capability = static_cast<u16>(kCapEss | (rsn != nullptr ? kCapPrivacy : 0u));
+    b.rssi_dbm = rssi_dbm;
+    DeliverBss(wdev, b);
+}
+
+bool JoinedBssid(const WirelessDevice& wdev, u8 bssid_low)
+{
+    const u8 mac[6] = {0x02, 0xBB, 0, 0, 0, bssid_low};
+    return std::memcmp(wdev.connected_bssid, mac, 6) == 0;
+}
+
+// An entry this station cannot use must not end the search: enterprise-only,
+// WEP, and an RSN element too long to check message 3 against.
+void TestUnusableTwinIsSkipped()
+{
+    const Rsn enterprise = MakeRsn(0, kAkm8021x);
+    const Rsn psk = MakeRsn(0, kAkmPsk);
+    {
+        Rig& rig = FreshRig();
+        DeliverNamed(&rig.wdev, "home", 1, &enterprise);
+        DeliverNamed(&rig.wdev, "home", 2, &psk);
+        EXPECT_TRUE(MlmeConnect(&rig.wdev, JoinRequest("home", kPass)).has_value());
+        EXPECT_EQ(rig.wdev.op_state, WirelessOpState::Handshaking);
+        EXPECT_EQ(rig.assoc_calls, 1u);
+        EXPECT_TRUE(JoinedBssid(rig.wdev, 2));
+        // Message 3 is checked against the chosen AP's element, not the twin's.
+        EXPECT_EQ(rig.wdev.bss_rsn_ie_len, psk.len);
+        EXPECT_EQ(std::memcmp(rig.wdev.bss_rsn_ie, psk.ie, psk.len), 0);
+    }
+    {
+        Rig& rig = FreshRig();
+        Bss wep{};
+        wep.ssid = reinterpret_cast<const u8*>("home");
+        wep.ssid_len = 4;
+        wep.bssid_low = 1;
+        wep.capability = kCapEss | kCapPrivacy;
+        DeliverBss(&rig.wdev, wep);
+        Rsn oversized = psk;
+        const u8 pmkids[2] = {6, 0}; // six PMKIDs: more than the copy buffer holds
+        std::memcpy(oversized.ie + oversized.len, pmkids, 2);
+        oversized.len += 2u + 6u * 16u;
+        oversized.ie[1] = static_cast<u8>(oversized.len - 2u);
+        DeliverNamed(&rig.wdev, "home", 2, &oversized);
+        DeliverNamed(&rig.wdev, "home", 3, &psk);
+        EXPECT_TRUE(MlmeConnect(&rig.wdev, JoinRequest("home", kPass)).has_value());
+        EXPECT_TRUE(JoinedBssid(rig.wdev, 3));
+    }
+    {
+        // An open network asked for without a passphrase: a secured twin is
+        // no reason to refuse it.
+        Rig& rig = FreshRig();
+        DeliverNamed(&rig.wdev, "cafe", 1, &psk);
+        DeliverNamed(&rig.wdev, "cafe", 2, nullptr);
+        EXPECT_TRUE(MlmeConnect(&rig.wdev, JoinRequest("cafe", "")).has_value());
+        EXPECT_EQ(rig.wdev.op_state, WirelessOpState::Connected);
+        EXPECT_TRUE(JoinedBssid(rig.wdev, 2));
+    }
+    {
+        // Only unusable entries: the reason of the first one is reported.
+        Rig& rig = FreshRig();
+        DeliverNamed(&rig.wdev, "work", 1, &enterprise);
+        DeliverNamed(&rig.wdev, "work", 2, nullptr);
+        auto r = MlmeConnect(&rig.wdev, JoinRequest("work", kPass));
+        EXPECT_FALSE(r.has_value());
+        if (!r.has_value())
+            EXPECT_EQ(r.error(), ErrorCode::Unsupported);
+        EXPECT_EQ(rig.assoc_calls, 0u);
+    }
+}
+
+// Among usable entries SAE wins, whatever was heard first.
+void TestSaePreferredOverPsk()
+{
+    const Rsn psk = MakeRsn(0, kAkmPsk);
+    const Rsn sae = MakeRsn(kRsnCapMfpr | kRsnCapMfpc, kAkmSae);
+    Rig& rig = FreshRig();
+    rig.wdev.ops.verifies_mgmt_protection = true;
+    DeliverNamed(&rig.wdev, "home", 1, &psk);
+    DeliverNamed(&rig.wdev, "home", 2, &sae);
+    EXPECT_TRUE(MlmeConnect(&rig.wdev, JoinRequest("home", kPass)).has_value());
+    EXPECT_EQ(rig.wdev.active_akm, EapolAkmSuite::Sae);
+    EXPECT_TRUE(JoinedBssid(rig.wdev, 2));
+}
+
+// A driver without SAE next to a WPA3-only AP must not fall back to a PSK
+// entry of the same name: a fake AP could collect a handshake there and guess
+// the passphrase offline.
+void TestNoPskFallbackBesideWpa3OnlyAp()
+{
+    const Rsn psk = MakeRsn(0, kAkmPsk);
+    const Rsn sae = MakeRsn(kRsnCapMfpr | kRsnCapMfpc, kAkmSae);
+    const Rsn transition_mfpr = MakeRsn(kRsnCapMfpr | kRsnCapMfpc, kAkmPsk, kAkmSae);
+    const Rsn* const kWpa3Only[] = {&sae, &transition_mfpr};
+    for (const Rsn* wpa3 : kWpa3Only)
+    {
+        for (const bool psk_first : {false, true})
+        {
+            Rig& rig = FreshRig();
+            if (psk_first)
+                DeliverNamed(&rig.wdev, "home", 1, &psk);
+            DeliverNamed(&rig.wdev, "home", 2, wpa3);
+            if (!psk_first)
+                DeliverNamed(&rig.wdev, "home", 1, &psk);
+            auto r = MlmeConnect(&rig.wdev, JoinRequest("home", kPass));
+            EXPECT_FALSE(r.has_value());
+            if (!r.has_value())
+                EXPECT_EQ(r.error(), ErrorCode::Unsupported);
+            EXPECT_EQ(rig.assoc_calls, 0u);
+        }
+    }
+
+    // A WPA3 network of another name has no say.
+    Rig& rig = FreshRig();
+    DeliverNamed(&rig.wdev, "neighbour", 2, &sae);
+    DeliverNamed(&rig.wdev, "home", 1, &psk);
+    EXPECT_TRUE(MlmeConnect(&rig.wdev, JoinRequest("home", kPass)).has_value());
+    EXPECT_TRUE(JoinedBssid(rig.wdev, 1));
+}
+
 } // namespace
 
 int main()
 {
     TestGroupKeyInstalledWithItsCounter();
     TestGroupKeyIdZeroKeepsPairwiseKey();
+    TestUnusableTwinIsSkipped();
+    TestSaePreferredOverPsk();
+    TestNoPskFallbackBesideWpa3OnlyAp();
     return ::duetos_host_test::finish_main("wifi_join_networks");
 }
