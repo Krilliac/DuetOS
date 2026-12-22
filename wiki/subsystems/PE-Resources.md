@@ -1,15 +1,13 @@
 # PE Resources (`.rsrc`)
 
-> **Status:** REAL as of 2026-07-28 for strings and binary resources on
-> both bitnesses. Icons, cursors, bitmaps and accelerators are parsed by
-> nothing yet — deliberately, see [Not implemented, and
-> why](#not-implemented-and-why).
+> **Status:** REAL for strings, binary resources, icons, cursors,
+> bitmaps, accelerators, menus (PE64) and dialog templates.
 
 The `.rsrc` walker is how a guest PE reaches its own embedded resources:
 string tables, manifests, version blocks, `RCDATA` payloads, and
 eventually dialog templates. It backs `kernel32!FindResource*` /
 `LoadResource` / `LockResource` / `SizeofResource` / `FreeResource` /
-`EnumResource*` and `user32!LoadStringW` / `LoadStringA`.
+`EnumResourceTypesW` / `EnumResourceNamesW` and `user32!LoadStringW` / `LoadStringA`.
 
 ## Why there is no kernel involvement
 
