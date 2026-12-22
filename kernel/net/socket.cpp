@@ -39,6 +39,9 @@ Socket g_pool[kSocketPoolCap] = {};
 // same slot. Reservations are file-local, never exposed as live socket
 // handles, and are committed or rolled back under g_sock_lock.
 bool g_slot_reserved[kSocketPoolCap] = {};
+// Process each live or reserved slot is charged to (0 = kernel). Written when a
+// slot is claimed, meaningless while it is free. Guarded by g_sock_lock.
+u64 g_slot_charge[kSocketPoolCap] = {};
 SocketStats g_stats = {};
 // Source of Socket::generation. Guarded by g_sock_lock; bumped once per
 // publication so every incarnation of every slot gets a distinct, nonzero
@@ -824,6 +827,25 @@ u32 FindFreeSocketSlotLocked()
     return kSocketPoolCap;
 }
 
+// Caller holds g_sock_lock. Counted by scan so there is no counter to get out
+// of step with the teardown paths. Reservations in flight count.
+bool SocketOwnerAtLimitLocked(u64 owner)
+{
+    if (owner == 0)
+        return false;
+    u32 total = 0;
+    u32 mine = 0;
+    for (u32 i = 0; i < kSocketPoolCap; ++i)
+    {
+        if (!g_pool[i].in_use && !g_slot_reserved[i])
+            continue;
+        ++total;
+        if (g_slot_charge[i] == owner)
+            ++mine;
+    }
+    return mine >= kSocketPerOwnerCap || total >= kSocketPoolCap - kSocketKernelReserve;
+}
+
 // Caller holds g_sock_lock and owns either the free stream slot or the
 // matching UDP reservation. No allocation, scheduling point, or external
 // subsystem call is allowed here: publication is one lock transaction.
@@ -970,7 +992,7 @@ void SocketNotifyActivity()
     NotifySocketPollWake();
 }
 
-i32 SocketAlloc(u16 domain, u16 type)
+i32 SocketAllocForOwner(u16 domain, u16 type, u64 owner)
 {
     if (domain != kSocketDomainInet && domain != kSocketDomainInet6 && domain != kSocketDomainUnix)
     {
@@ -985,11 +1007,12 @@ i32 SocketAlloc(u16 domain, u16 type)
 
     auto flags = sync::SpinLockAcquire(g_sock_lock);
     const u32 slot = FindFreeSocketSlotLocked();
-    if (slot == kSocketPoolCap)
+    if (slot == kSocketPoolCap || SocketOwnerAtLimitLocked(owner))
     {
         sync::SpinLockRelease(g_sock_lock, flags);
         return -1;
     }
+    g_slot_charge[slot] = owner;
 
     if (type == kSocketTypeStream)
     {
@@ -1032,10 +1055,9 @@ i32 SocketAlloc(u16 domain, u16 type)
     return static_cast<i32>(slot);
 }
 
-i32 SocketAllocForOwner(u16 domain, u16 type, u64 owner)
+i32 SocketAlloc(u16 domain, u16 type)
 {
-    (void)owner;
-    return SocketAlloc(domain, type);
+    return SocketAllocForOwner(domain, type, 0);
 }
 
 void SocketRetain(u32 idx)
@@ -1624,10 +1646,11 @@ bool SocketConnect(u32 idx, Ipv4Address peer_ip, u16 peer_port)
             return false;
         }
         const u16 listener_family = g_pool[listener_idx].family;
+        const u64 listener_charge = g_slot_charge[listener_idx];
         // SocketAlloc / PipeAlloc both allocate, so the lock has to go
         // before either; the pairing below re-validates both ends.
         sync::SpinLockRelease(g_sock_lock, flags);
-        const i32 accepted_idx = SocketAlloc(listener_family, kSocketTypeStream);
+        const i32 accepted_idx = SocketAllocForOwner(listener_family, kSocketTypeStream, listener_charge);
         if (accepted_idx < 0)
             return false;
         const i32 c2s_pipe = ::duetos::ipc::PipeAlloc();
@@ -1810,6 +1833,7 @@ i32 SocketAcceptNonblocking(u32 listener_idx, Ipv4Address* out_peer_ip, u16* out
     // Accepted children inherit the listener's options (Linux / Winsock semantics).
     const bool listener_nodelay = l.opt_tcp_nodelay;
     const bool listener_keepalive = l.opt_keepalive;
+    const u64 listener_charge = g_slot_charge[listener_idx];
     sync::SpinLockRelease(g_sock_lock, flags);
     Ipv4Address peer_ip{};
     Ipv6Address peer_ip6{};
@@ -1838,7 +1862,7 @@ i32 SocketAcceptNonblocking(u32 listener_idx, Ipv4Address* out_peer_ip, u16* out
         return -11; // EAGAIN
     }
 
-    const i32 new_idx = SocketAlloc(listener_family, kSocketTypeStream);
+    const i32 new_idx = SocketAllocForOwner(listener_family, kSocketTypeStream, listener_charge);
     if (new_idx < 0)
     {
         tcp::Abort(child);
@@ -2757,17 +2781,17 @@ SocketRef SocketFindUnixBoundRef(const char* path, u32 path_len, u16 type)
     return SocketRef{found, s.generation};
 }
 
-bool SocketPairUnix(u16 type, i32* out_a, i32* out_b)
+bool SocketPairUnix(u16 type, i32* out_a, i32* out_b, u64 owner)
 {
     if (out_a == nullptr || out_b == nullptr)
         return false;
     if (type != kSocketTypeStream && type != kSocketTypeDgram)
         return false;
 
-    const i32 a = SocketAlloc(kSocketDomainUnix, type);
+    const i32 a = SocketAllocForOwner(kSocketDomainUnix, type, owner);
     if (a < 0)
         return false;
-    const i32 b = SocketAlloc(kSocketDomainUnix, type);
+    const i32 b = SocketAllocForOwner(kSocketDomainUnix, type, owner);
     if (b < 0)
     {
         SocketRelease(static_cast<u32>(a));

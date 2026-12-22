@@ -3207,7 +3207,8 @@ void SyscallDispatch(arch::TrapFrame* frame)
                 rv = -97; // -EAFNOSUPPORT
                 break;
             }
-            const i32 idx = ::duetos::net::SocketAlloc(alloc_dom, static_cast<u16>(frame->rdx));
+            const i32 idx =
+                ::duetos::net::SocketAllocForOwner(alloc_dom, static_cast<u16>(frame->rdx), caller_pid);
             if (idx >= 0)
             {
                 // The creation reference becomes this process's native

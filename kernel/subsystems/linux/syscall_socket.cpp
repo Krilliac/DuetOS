@@ -401,7 +401,8 @@ i64 DoSocket(u64 domain, u64 type, u64 protocol)
     auto* p = ::duetos::core::CurrentProcess();
     if (p == nullptr)
         return kEPERM;
-    const i32 sock = ::duetos::net::SocketAlloc(static_cast<u16>(domain), static_cast<u16>(base_type));
+    const i32 sock =
+        ::duetos::net::SocketAllocForOwner(static_cast<u16>(domain), static_cast<u16>(base_type), p->pid);
     if (sock < 0)
         return kENFILE;
     // No SocketSetOwner: the creation reference belongs to the KFile that
@@ -1290,7 +1291,7 @@ i64 DoSocketpair(u64 domain, u64 type, u64 protocol, u64 user_sv)
 
     i32 sock_a = -1;
     i32 sock_b = -1;
-    if (!::duetos::net::SocketPairUnix(static_cast<u16>(base_type), &sock_a, &sock_b))
+    if (!::duetos::net::SocketPairUnix(static_cast<u16>(base_type), &sock_a, &sock_b, p->pid))
         return kENFILE;
     // Both ends are held by their KFiles (see DoSocket); no native owner.
 

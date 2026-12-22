@@ -299,6 +299,13 @@ See [Shell Commands](../reference/Shell-Commands.md) for the full list.
   it. It covers the pool array and the stats counters; it is never held
   across a scheduling point, so a blocking recv drops it, parks on the
   socket's wait queue with a bounded timeout, and re-tests.
+- **Pool quota.** Every slot is charged to the process that asked for it
+  (`SocketAllocForOwner`; accepted children are charged to the listener's
+  process). One process may hold at most `kSocketPerOwnerCap` (128) of the
+  256 slots, and the last `kSocketKernelReserve` (32) go only to kernel
+  callers, so a program with `kCapNet` cannot stop drsh, RDP or DoQ from
+  opening a socket. Known limit: several cooperating processes can still
+  fill the non-reserved share between them.
 - The protocol-global **ARP cache**, **IPv4 / ICMP / IPv6 counters and ping
   transaction**, kernel **UDP binding table + stats**, **DHCP / DNS / NTP
   transaction records**, and **firewall state** use separate IRQ-save ticket
