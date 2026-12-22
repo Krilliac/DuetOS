@@ -11562,7 +11562,24 @@ if(NOT MSVC)
     endforeach()
 endif()
 
-# c-simd: the compositor's RAM row loops (drivers/video/blend_rows.cpp). The
-# FramebufferBlit fixture calls them, so it links the real ones.
+# c-simd: the vector row kernels of the compositor. test_blend runs the
+# kernel's own kernel_simd.S (GNU assembler syntax, SysV calls) against
+# BlendOver; kernel_simd_host.cpp stands in for the vector sections of
+# arch/x86_64/fpu.cpp.
+if(NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+    set(_c_simd_obj "${CMAKE_CURRENT_BINARY_DIR}/c_simd_kernel_simd.o")
+    add_custom_command(
+        OUTPUT "${_c_simd_obj}"
+        COMMAND "${CMAKE_C_COMPILER}" -c "${CMAKE_SOURCE_DIR}/../../kernel/arch/x86_64/kernel_simd.S" -o "${_c_simd_obj}"
+        DEPENDS "${CMAKE_SOURCE_DIR}/../../kernel/arch/x86_64/kernel_simd.S"
+        COMMENT "Assembling kernel/arch/x86_64/kernel_simd.S for the host tests"
+        VERBATIM
+    )
+    target_sources(test_blend PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/kernel_simd_host.cpp" "${_c_simd_obj}")
+    target_compile_definitions(test_blend PRIVATE DUETOS_HOST_SIMD_ROWS=1)
+endif()
+
+# The FramebufferBlit fixture calls the compositor's RAM row loops
+# (drivers/video/blend_rows.cpp), so it links the real ones.
 target_sources(test_dp_present_overflow PRIVATE
     "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/blend_rows.cpp")

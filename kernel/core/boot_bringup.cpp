@@ -31,6 +31,7 @@
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/cet.h"
 #include "arch/x86_64/cpu_info.h"
+#include "arch/x86_64/kernel_simd_probe.h"
 #include "arch/x86_64/fpu.h"
 #include "arch/x86_64/cpu_mitigations.h"
 #include "arch/x86_64/hypervisor.h"
@@ -1976,6 +1977,7 @@ void BootBringupKernelServices(const char* cmdline, duetos::uptr multiboot_info)
     // Schedule()), and runs after PerCpuInitBsp so critnest /
     // deferred_preempt slots are live.
     duetos::cpu::CriticalSelfTest();
+    DUETOS_BOOT_SELFTEST(duetos::arch::KernelSimdSelfTest());
 
     // Architectural LBR — start the per-CPU branch trace ring as
     // early as practical so a panic during late init still has
