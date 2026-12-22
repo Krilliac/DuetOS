@@ -48,6 +48,10 @@ inline constexpr u16 kSrgbToLinear16[256] = {
 /// Smallest contrast ratio for normal-size text (WCAG 2.x AA), times 1000.
 inline constexpr u32 kContrastTextMinX1000 = 4500;
 
+/// Smallest contrast ratio for a graphic that must be recognised, such as a
+/// button symbol (WCAG 2.x, 1.4.11), times 1000.
+inline constexpr u32 kContrastGraphicMinX1000 = 3000;
+
 /// Fallback inks of PickReadableInk.
 inline constexpr u32 kReadableInkDark = 0x000F172A;
 inline constexpr u32 kReadableInkLight = 0x00FFFFFF;
