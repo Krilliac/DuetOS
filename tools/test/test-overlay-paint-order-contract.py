@@ -144,6 +144,15 @@ def main() -> int:
     elif caret - start > min(overlays):
         fails.append("DesktopCompose paints the text caret over an overlay: a program controls where it is")
 
+    # Text mode is a composed frame. Painted straight onto the screen, the next
+    # desktop frame does not know that its pixels are gone and leaves the
+    # console wherever the desktop has not changed since.
+    tty = calls(compose[compose.find("DisplayMode::Tty") : compose.find("return;", compose.find("DisplayMode::Tty"))])
+    if not {"FramebufferBeginCompose", "ConsoleRedraw", "FramebufferEndCompose"} <= set(tty) or not (
+        tty.index("FramebufferBeginCompose") < tty.index("ConsoleRedraw") < tty.index("FramebufferEndCompose")
+    ):
+        fails.append("DesktopCompose paints text mode outside a composed frame: the desktop does not come back whole")
+
     # Whole-screen surfaces are painted before the windows, instead of them.
     names = [n for n, _ in surfaces]
     first_screen = names.index("Tty") if "Tty" in names else len(names)
