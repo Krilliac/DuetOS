@@ -15016,3 +15016,11 @@ fuvm_extract_span(notify_toast_ink drivers/video/notify.cpp
     "struct HistorySlot\n{" "        ++g_history_count;\n    return true;\n}" nti_history)
 host_kernel_function(notify_toast_ink drivers/video/notify.cpp "void NotifyMuteTask" nti_mute)
 host_kernel_function(notify_toast_ink drivers/video/notify.cpp "void NotifyShowKindFor" nti_show)
+# rv2-wget: a stalled, broken or short-closed wget download is not saved (both body loops, lifted).
+add_host_test(shell_wget_transfer)
+target_compile_definitions(test_shell_wget_transfer PRIVATE DUETOS_HOST_TEST=1)
+fuvm_extract_span(shell_wget_transfer shell/shell_wget.cpp "bool StrCaseEqN(const char* a" "// Resolve `host` via the kernel DNS path." wget_xfer_url)
+fuvm_extract_span(shell_wget_transfer shell/shell_wget.cpp "void AppendString" "    return code;\n}" wget_xfer_http_helpers)
+host_kernel_function(shell_wget_transfer shell/shell_wget.cpp "void MkdirParents" wget_xfer_mkdir)
+host_kernel_function(shell_wget_transfer shell/shell_wget.cpp "void DoHttpsFetch" wget_xfer_https)
+host_kernel_function(shell_wget_transfer shell/shell_wget.cpp "void CmdWget" wget_xfer_cmd)
