@@ -108,7 +108,11 @@ class DesktopInputWiring(unittest.TestCase):
         lam = reader[reader.index("auto route_to_apps = [&]") :]
         lam = lam[: lam.index("\n        };\n")]
         outside = reader.replace(lam, "")
-        self.assertEqual(lam.count("MouseInput(cx, cy, raw_mask);"), 18)
+        # Each app with its window, and only the one on top is told where the pointer is.
+        rows = re.findall(r"\{&(duetos::apps::\w+::\w+)Window,\s*&(duetos::apps::\w+::\w+)MouseInput\}", lam)
+        self.assertEqual(len(rows), 18)
+        self.assertTrue(all(window == mouse for window, mouse in rows), rows)
+        self.assertEqual(lam.count("app.mouse_input(on_top ? cx : ~0u, on_top ? cy : ~0u, raw_mask);"), 1)
         self.assertEqual(lam.count("WidgetRouteMouse(cx, cy, eff_mask)"), 1)
         # (DbgMouseInput(cx, cy, true) is a press-edge call with no held state.)
         self.assertFalse("MouseInput(cx, cy, p.buttons" in outside, "an app handler is fed outside route_to_apps")

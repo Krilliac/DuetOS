@@ -4409,6 +4409,8 @@ void MouseReaderTask(void*)
     // Whose each button's press is, and what the pointer is on
     // (overlay_order.h). Decided once per packet, before any block below.
     static duetos::drivers::video::OverlayPointer pointer;
+    // The window whose native app has the pointer (route_to_apps).
+    static duetos::drivers::video::WindowHandle apps_window = duetos::drivers::video::kWindowInvalid;
     auto desktop_bg = []() { return duetos::drivers::video::ThemeCurrent().desktop_bg; };
 
     // The title drag, edge resize and scrollbar drag end without their release
@@ -4980,29 +4982,45 @@ void MouseReaderTask(void*)
                 duetos::apps::calculator::CalculatorOnWidgetEvent(hit);
                 duetos::apps::settings::SettingsOnWidgetEvent(hit);
             }
-            // Pass D: migrated apps own their own hit-testing and
-            // need to see every motion packet so AppButton hover
-            // state can track the cursor across tactility themes.
-            // Each call is internal-edge-detecting so press / release
-            // events still fire exactly once per click.
-            duetos::apps::calculator::CalculatorMouseInput(cx, cy, raw_mask);
-            duetos::apps::notes::NotesMouseInput(cx, cy, raw_mask);
-            duetos::apps::files::FilesMouseInput(cx, cy, raw_mask);
-            duetos::apps::taskman::TaskmanMouseInput(cx, cy, raw_mask);
-            duetos::apps::settings::SettingsMouseInput(cx, cy, raw_mask);
-            duetos::apps::browser::BrowserMouseInput(cx, cy, raw_mask);
-            duetos::apps::calendar::CalendarMouseInput(cx, cy, raw_mask);
-            duetos::apps::imageview::ImageViewMouseInput(cx, cy, raw_mask);
-            duetos::apps::clock::ClockMouseInput(cx, cy, raw_mask);
-            duetos::apps::hexview::HexViewMouseInput(cx, cy, raw_mask);
-            duetos::apps::notify_center::NotifyCenterMouseInput(cx, cy, raw_mask);
-            duetos::apps::charmap::CharMapMouseInput(cx, cy, raw_mask);
-            duetos::apps::devicemgr::DeviceMgrMouseInput(cx, cy, raw_mask);
-            duetos::apps::firewall::FirewallMouseInput(cx, cy, raw_mask);
-            duetos::apps::help::HelpMouseInput(cx, cy, raw_mask);
-            duetos::apps::netstatus::NetStatusMouseInput(cx, cy, raw_mask);
-            duetos::apps::sysmon::SysmonMouseInput(cx, cy, raw_mask);
-            duetos::apps::about::AboutMouseInput(cx, cy, raw_mask);
+            // The native apps do their own hit-testing against their client
+            // rectangle, which a covered or closed window has too. So each of
+            // them sees every packet (a pressed or hovered control must learn
+            // that the pointer left), but only the one whose window is on top
+            // is told where the pointer is; the rest get a point that is in
+            // no rectangle. While they hold a button that is the window the
+            // press landed on, wherever the pointer is by then.
+            struct NativeApp
+            {
+                duetos::drivers::video::WindowHandle (*window)();
+                void (*mouse_input)(duetos::u32, duetos::u32, duetos::u8);
+            };
+            static constexpr NativeApp kNativeApps[] = {
+                {&duetos::apps::calculator::CalculatorWindow, &duetos::apps::calculator::CalculatorMouseInput},
+                {&duetos::apps::notes::NotesWindow, &duetos::apps::notes::NotesMouseInput},
+                {&duetos::apps::files::FilesWindow, &duetos::apps::files::FilesMouseInput},
+                {&duetos::apps::taskman::TaskmanWindow, &duetos::apps::taskman::TaskmanMouseInput},
+                {&duetos::apps::settings::SettingsWindow, &duetos::apps::settings::SettingsMouseInput},
+                {&duetos::apps::browser::BrowserWindow, &duetos::apps::browser::BrowserMouseInput},
+                {&duetos::apps::calendar::CalendarWindow, &duetos::apps::calendar::CalendarMouseInput},
+                {&duetos::apps::imageview::ImageViewWindow, &duetos::apps::imageview::ImageViewMouseInput},
+                {&duetos::apps::clock::ClockWindow, &duetos::apps::clock::ClockMouseInput},
+                {&duetos::apps::hexview::HexViewWindow, &duetos::apps::hexview::HexViewMouseInput},
+                {&duetos::apps::notify_center::NotifyCenterWindow, &duetos::apps::notify_center::NotifyCenterMouseInput},
+                {&duetos::apps::charmap::CharMapWindow, &duetos::apps::charmap::CharMapMouseInput},
+                {&duetos::apps::devicemgr::DeviceMgrWindow, &duetos::apps::devicemgr::DeviceMgrMouseInput},
+                {&duetos::apps::firewall::FirewallWindow, &duetos::apps::firewall::FirewallMouseInput},
+                {&duetos::apps::help::HelpWindow, &duetos::apps::help::HelpMouseInput},
+                {&duetos::apps::netstatus::NetStatusWindow, &duetos::apps::netstatus::NetStatusMouseInput},
+                {&duetos::apps::sysmon::SysmonWindow, &duetos::apps::sysmon::SysmonMouseInput},
+                {&duetos::apps::about::AboutWindow, &duetos::apps::about::AboutMouseInput},
+            };
+            if (!line_arbiter.apps.Held())
+                apps_window = cached_topmost_under_cursor;
+            for (const NativeApp& app : kNativeApps)
+            {
+                const bool on_top = app.window() == apps_window;
+                app.mouse_input(on_top ? cx : ~0u, on_top ? cy : ~0u, raw_mask);
+            }
         };
         // Cancel packet: these consumers get the release now, on the Remote
         // line this iteration is bound to, even when a drag or an overlay
