@@ -24,12 +24,13 @@ use crate::ffi::{
     DuetFsDevice, DuetFsDirEntry, DuetFsFsckReport, DuetFsLookupResult,
 };
 use crate::format::{
-    DirentBlock, DiskLayout, Extent, IndirectExtentBlock, Node, BLOCK_SIZE, CRC_ENTRIES_PER_BLOCK, CRC_TABLE_LBA,
-    DIRENT_BLOCK_HEADER_BYTES, DIRENT_BLOCK_MAGIC, DIRENT_SLOTS_PER_BLOCK, DIRENT_SLOT_BYTES, DIR_MAX_CHILDREN,
-    JOURNAL_STATE_COMMITTED, MAX_INLINE_EXTENTS, MAX_TOTAL_EXTENTS, NAME_MAX, NODES_PER_BLOCK, NODE_COUNT,
-    NODE_KIND_DIR, NODE_KIND_FILE, NODE_KIND_SYMLINK, NODE_KIND_UNUSED, NODE_SIZE, ROOT_NODE_ID,
+    is_valid_dirent_name, DirentBlock, DiskLayout, Extent, IndirectExtentBlock, Node, BLOCK_SIZE, CRC_ENTRIES_PER_BLOCK,
+    CRC_TABLE_LBA, DIRENT_BLOCK_HEADER_BYTES, DIRENT_BLOCK_MAGIC, DIRENT_SLOTS_PER_BLOCK, DIRENT_SLOT_BYTES,
+    DIR_MAX_CHILDREN, JOURNAL_STATE_COMMITTED, MAX_INLINE_EXTENTS, MAX_TOTAL_EXTENTS, NAME_MAX, NODES_PER_BLOCK,
+    NODE_COUNT, NODE_KIND_DIR, NODE_KIND_FILE, NODE_KIND_SYMLINK, NODE_KIND_UNUSED, NODE_SIZE, ROOT_NODE_ID,
 };
 use crate::fs::{Fs, FsError};
+use crate::ops_dir::{count_duplicate_dirent_names, DirentDupKey};
 use crate::test_support::VecBlockDev;
 
 fn assert_clean(report: &crate::fsck::FsckReport) {
@@ -1295,4 +1296,96 @@ fn ddir_format_constants_match_contract() {
     assert_eq!(DIR_MAX_CHILDREN, 29_008);
     assert_eq!(MAX_INLINE_EXTENTS, 8);
     assert_eq!(NODE_KIND_SYMLINK, 3);
+}
+
+/// `prefix` followed by the four bytes that give the whole name the CRC32
+/// `want`: run the register backwards through one step per byte.
+fn name_with_crc32(prefix: &[u8], want: u32) -> Vec<u8> {
+    let step = |mut c: u32| {
+        for _ in 0..8 {
+            c = if c & 1 != 0 { (c >> 1) ^ 0xEDB8_8320 } else { c >> 1 };
+        }
+        c
+    };
+    let unstep = |mut c: u32| {
+        for _ in 0..8 {
+            c = if c >> 31 != 0 { ((c ^ 0xEDB8_8320) << 1) | 1 } else { c << 1 };
+        }
+        c
+    };
+    let mut reg = 0xFFFF_FFFFu32;
+    for &b in prefix {
+        reg = (reg >> 8) ^ step((reg ^ b as u32) & 0xFF);
+    }
+    // Four bytes shift the whole register out, so they are the XOR of the
+    // register now and the register that ends in `want` after four zeros.
+    let mut back = want ^ 0xFFFF_FFFF;
+    for _ in 0..4 {
+        back = unstep(back);
+    }
+    let mut name = prefix.to_vec();
+    name.extend_from_slice(&(reg ^ back).to_le_bytes());
+    name
+}
+
+/// Lay `names` out as `DDIR` blocks and count the duplicates. Returns the
+/// result and the number of blocks read.
+fn count_dups(names: &[Vec<u8>]) -> (Result<u32, FsError>, usize) {
+    let mut blocks = vec![[0u8; BLOCK_SIZE]; names.len().div_ceil(DIRENT_SLOTS_PER_BLOCK)];
+    let mut keys = Vec::new();
+    for (i, name) in names.iter().enumerate() {
+        let (blk, slot) = (i / DIRENT_SLOTS_PER_BLOCK, i % DIRENT_SLOTS_PER_BLOCK);
+        assert!(DirentBlock::write_slot(&mut blocks[blk], slot, 1, name));
+        keys.push(DirentDupKey {
+            hash: crc32(name),
+            blk_idx: blk as u16,
+            slot_idx: slot as u8,
+            name_len: name.len() as u8,
+        });
+    }
+    let mut reads = 0usize;
+    let res = count_duplicate_dirent_names(&mut keys, |b, dst| {
+        reads += 1;
+        dst.copy_from_slice(&blocks[b as usize]);
+        Ok(())
+    });
+    (res, reads)
+}
+
+/// `n` distinct valid 32-byte names with one CRC32.
+fn colliding_names(n: usize) -> Vec<Vec<u8>> {
+    (0u32..)
+        .map(|i| name_with_crc32(format!("collision-{i:018}").as_bytes(), 0x1234_5678))
+        .filter(|name| is_valid_dirent_name(name))
+        .take(n)
+        .collect()
+}
+
+#[test]
+fn duplicate_check_reads_stay_linear_when_all_names_share_one_crc32() {
+    let names = colliding_names(2000);
+    assert!(names.iter().all(|n| n.len() == 32 && crc32(n) == 0x1234_5678));
+    let (res, reads) = count_dups(&names);
+    // Distinct names, so the directory is valid and must stay readable.
+    assert!(matches!(res, Ok(0)));
+    assert!(reads <= 4 * names.len(), "{reads} block reads for {} names", names.len());
+}
+
+#[test]
+fn duplicate_check_is_exact_when_crc32_collides() {
+    let mut names = colliding_names(200);
+    let pair = vec![names[0].clone(), names[199].clone()];
+    assert!(matches!(count_dups(&pair).0, Ok(0)));
+
+    // One name three times, far apart: two of them are duplicates.
+    names[60] = names[3].clone();
+    names[180] = names[3].clone();
+    assert!(matches!(count_dups(&names).0, Ok(2)));
+
+    // Equal names without any other collision, in one block and in two.
+    let mut plain: Vec<Vec<u8>> = (0..120).map(|i| format!("file-{i}").into_bytes()).collect();
+    assert!(matches!(count_dups(&plain).0, Ok(0)));
+    plain[1] = plain[0].clone();
+    plain[119] = plain[50].clone();
+    assert!(matches!(count_dups(&plain).0, Ok(2)));
 }
