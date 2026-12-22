@@ -1364,7 +1364,7 @@ jobs:
     #     XhciRestart returns every controller-wide DMA frame and re-enumerates.
     #   idle-wakes-smoke.sh: interrupt-capable driver tasks sleep on an idle
     #     desktop (wakes per 5 s beat); its leg also runs serial-paste-smoke.py
-    #     (COM1 paste + echo latency), guard-prompt-serial-smoke.py (a COM1
+    #     (COM1 paste + echo latency, also after S3), guard-prompt-serial-smoke.py (a COM1
     #     admin answers the image guard) and e1000e-msix-smoke.py (ARP latency,
     #     two NIC restarts, the polling switch).
     # installer-uefi-boot-smoke.sh needs a kernel built with
@@ -1498,6 +1498,7 @@ jobs:
           DUETOS_TIMEOUT: '600'
         run: |
           python3 tools/test/serial-paste-smoke.py
+          SERIAL_AFTER_S3=1 python3 tools/test/serial-paste-smoke.py
           python3 tools/test/guard-prompt-serial-smoke.py
           NIC_RESTART=1 python3 tools/test/e1000e-msix-smoke.py
           NIC_MODE=poll python3 tools/test/e1000e-msix-smoke.py
@@ -1517,6 +1518,7 @@ jobs:
             build/x86_64-debug/mmio-restart-smoke.log
             build/x86_64-debug/idle-wakes-smoke.log
             build/x86_64-debug/serial-paste-smoke.log
+            build/x86_64-debug/serial-paste-s3-smoke.log
             build/x86_64-debug/guard-prompt-serial-smoke.log
             build/x86_64-debug/e1000e-msix-smoke.log
             ${{ runner.temp }}/smoke-work/**/*.log

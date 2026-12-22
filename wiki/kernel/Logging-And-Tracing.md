@@ -45,7 +45,8 @@ shell can adjust at runtime (`klog scope mm trace`, etc.).
   for itself once a second, and polls every tick if interrupts are lost or
   could not be routed. Without a UART the task is not started. `SerialInit`
   re-arms the interrupt after S3. `tools/test/serial-paste-smoke.py` pastes 200
-  characters and measures the echo (`SERIAL_AFTER_S3=1`: after a resume).
+  characters and measures the echo (`SERIAL_AFTER_S3=1`: after a resume); it
+  fails when a receive interrupt is reported lost or the echo is as slow as a poll.
   A kernel prompt takes COM1 over with `arch::SerialRxCaptureBegin` / `End`;
   until it gives it back the task gets no bytes.
 - **Ring buffer sink** — fixed-size lock-free in-RAM ring. Crash dump

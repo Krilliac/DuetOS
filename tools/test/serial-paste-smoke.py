@@ -10,13 +10,17 @@ autologin desktop with COM1 on a unix socket, then
      to come back, i.e. interrupt or poll, task wake-up and shell echo.
 
 Prints `serial-paste: PASS|FAIL ... median echo N ms`. A shell that never
-answers is a failure. With SERIAL_AFTER_S3=1 the machine first goes through one
-S3 suspend and resume, which clears the UART and the interrupt routing.
+answers is a failure, and so is input that arrives by polling: the receive
+interrupt must be armed, none may be reported lost, and the median must be below
+what a 10 ms poll can reach. With SERIAL_AFTER_S3=1 the machine first goes
+through one S3 suspend and resume, which clears the UART and the interrupt
+routing.
 
 Usage: python3 tools/test/serial-paste-smoke.py
 Env:   DUETOS_PRESET (x86_64-debug), DUETOS_TIMEOUT (300 s),
-       SERIAL_MAX_MEDIAN_MS (fail above this median, default 25),
+       SERIAL_MAX_MEDIAN_MS (fail above this median, default 3),
        SERIAL_AFTER_S3 (0)
+Log:   build/<preset>/serial-paste-smoke.log (serial-paste-s3-smoke.log)
 Exit:  0 pass, 1 fail, 2 missing prerequisite.
 """
 
@@ -37,7 +41,7 @@ BUILD = ROOT / "build" / os.environ.get("DUETOS_PRESET", "x86_64-debug")
 KERNEL = BUILD / "kernel" / "duetos-kernel.elf"
 CODE = Path(os.environ.get("OVMF_CODE", "/usr/share/OVMF/OVMF_CODE_4M.fd"))
 LIMIT = float(os.environ.get("DUETOS_TIMEOUT", "300"))
-MAX_MEDIAN_MS = float(os.environ.get("SERIAL_MAX_MEDIAN_MS", "25"))
+MAX_MEDIAN_MS = float(os.environ.get("SERIAL_MAX_MEDIAN_MS", "3"))
 AFTER_S3 = os.environ.get("SERIAL_AFTER_S3", "0") == "1"
 GRUB_CFG = """insmod all_video
 set gfxmode=1024x768x32
@@ -51,6 +55,12 @@ menuentry "DuetOS -- serial paste smoke" {
     boot
 }
 """
+
+
+def shell_text(raw: bytes) -> bytes:
+    """`raw` without the `[t=...ms]` log lines and the raw `[tag] ...` lines other CPUs print into it."""
+    raw = re.sub(rb"\[t=[0-9.]+ms\][^\n]*\n", b"", raw)
+    return re.sub(rb"\[[a-z0-9-]{2,}\] [^\n]*\n", b"", raw)
 
 
 def qmp(path: Path, command: str) -> dict:
@@ -117,7 +127,7 @@ def run(work: Path) -> int:
             if sock.exists():
                 break
             time.sleep(0.1)
-        con = Console(sock, BUILD / "serial-paste-smoke.log")
+        con = Console(sock, BUILD / ("serial-paste-s3-smoke.log" if AFTER_S3 else "serial-paste-smoke.log"))
         if not con.wait(rb'created task .*name="serial-input"', LIMIT):
             print("serial-paste: FAIL -- the input pump never started")
             return 1
@@ -136,21 +146,24 @@ def run(work: Path) -> int:
             if not con.wait(rb"\[suspend\] resumed from S3", 60):
                 print("serial-paste: FAIL -- the machine never resumed")
                 return 1
-        # Let the boot chatter finish; two heartbeats is well past it.
+        # Let the boot chatter finish; two heartbeats is well past it. A beat
+        # prints dozens of lines, so step clear of the last one too.
         con.wait(rb"(?s)(heartbeat_beat_ticks.*){3}", 60)
+        end = time.monotonic() + 2
+        while time.monotonic() < end:
+            con.pump(0.2)
 
         payload = "".join(chr(ord("a") + i % 26) for i in range(200))
         start = len(con.text)
         con.sock.sendall(b"echo " + payload.encode() + b"\r")
         # On its own line: the shell's output, not the echo of the typed
-        # command. Other CPUs log into the middle of it, so their lines are
-        # taken out first.
+        # command. Other CPUs log into the middle of it (shell_text).
         want = re.compile(rb"[\r\n]" + payload.encode() + rb"[\r\n]")
         end = time.monotonic() + 20
         pasted = False
         while not pasted and time.monotonic() < end:
             con.pump(0.2)
-            pasted = want.search(re.sub(rb"\[t=[0-9.]+ms\][^\n]*\n", b"", con.text[start:])) is not None
+            pasted = want.search(shell_text(con.text[start:])) is not None
 
         samples = []
         for i in range(40):
@@ -168,10 +181,21 @@ def run(work: Path) -> int:
             print(f"serial-paste: FAIL -- only {len(samples)}/40 typed characters came back")
             return 1
         median = statistics.median(samples)
-        ok = pasted and median <= MAX_MEDIAN_MS
-        print(f"serial-paste: {'PASS' if ok else 'FAIL'} -- 200-character paste {'complete' if pasted else 'BROKEN'}, "
-              f"median echo {median:.1f} ms, worst {max(samples):.1f} ms, {len(samples)}/40 answered")
-        return 0 if ok else 1
+        bad = []
+        if not pasted:
+            bad.append("the paste did not come back whole")
+        if median > MAX_MEDIAN_MS:
+            bad.append(f"median above {MAX_MEDIAN_MS:g} ms")
+        if b"COM1 receive interrupt armed" not in con.text:
+            bad.append("the receive interrupt was never armed")
+        if re.search(rb"core/serial-input[^\n]*interrupt lost", con.text):
+            bad.append("a receive interrupt was lost")
+        print(f"serial-paste: {'FAIL' if bad else 'PASS'} -- 200-character paste {'complete' if pasted else 'BROKEN'}, "
+              f"median echo {median:.1f} ms, worst {max(samples):.1f} ms, {len(samples)}/40 answered"
+              f"{': ' + '; '.join(bad) if bad else ''}")
+        if not pasted:
+            print("  after the paste:", shell_text(con.text[start:])[:2000])
+        return 1 if bad else 0
     finally:
         qemu.kill()
         qemu.wait()
