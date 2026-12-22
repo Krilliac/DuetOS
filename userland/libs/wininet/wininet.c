@@ -233,7 +233,7 @@ static int wininet_decode_handle(HANDLE h, int expected_kind)
         return -1;
     int kind = (int)((v >> 8) & 0xFu);
     int slot = (int)(v & 0xFFu);
-    if (slot < 0 || slot >= WININET_POOL_SIZE)
+    if (kind == 0 /* what a free slot holds */ || slot < 0 || slot >= WININET_POOL_SIZE)
         return -1;
     /* Acquire: pairs with wininet_slot_publish, so the fields it set are visible. */
     if (__atomic_load_n(&g_pool[slot].kind, __ATOMIC_ACQUIRE) != kind)

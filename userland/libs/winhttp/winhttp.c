@@ -199,6 +199,8 @@ static int whttp_decode_handle(HANDLE h, int want_kind)
         return -1;
     int kind = (int)((v >> 8) & 0xFu);
     int slot = (int)(v & 0xFFu);
+    if (kind == 0) /* what a free slot holds */
+        return -1;
     /* Acquire: pairs with whttp_publish_slot, so the fields it set are visible. */
     if (slot < 0 || slot >= WHTTP_POOL_SIZE || __atomic_load_n(&g_whttp_pool[slot].kind, __ATOMIC_ACQUIRE) != kind)
         return -1;
