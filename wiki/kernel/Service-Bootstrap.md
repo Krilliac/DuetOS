@@ -9,7 +9,7 @@
 ## Purpose
 
 The boot service package is the trust seam between build-owned service
-artifacts and future user-mode service activation. It does not reopen paths from
+artifacts and user-mode service activation. It does not reopen paths from
 the manifest and it does not treat a manifest hash, transfer reference, or
 `LoadPlan` handle as authority.
 

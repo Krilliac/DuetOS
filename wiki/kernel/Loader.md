@@ -66,8 +66,9 @@ ElfLoadResult ElfLoadEx(const u8* file, u64 file_len, mm::AddressSpace* as, cons
 walks each PT_LOAD segment, allocates one frame per 4 KiB page, copies
 the file slice in (zero-padding the `memsz - filesz` tail), and installs
 the mapping into `as` with R/W/X flags derived from `p_flags`. It also
-maps the requested number of stack pages below `0x7FFFF000` (default 1,
-Linux images 128) and returns the entry RIP, stack VA, and stack top in
+maps the requested number of stack pages below `0x7FFFF000` (API default
+1; the spawn paths pick the count from the frame budget, up to 128 for
+Linux images) and returns the entry RIP, stack VA, and stack top in
 `ElfLoadResult`. The stack does not grow.
 
 Allocation is fully unwound on failure: an internal
