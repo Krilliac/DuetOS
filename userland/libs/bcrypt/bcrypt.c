@@ -320,8 +320,7 @@ typedef enum
 #define BCRYPT_ALG_SHA384 ((HANDLE)0x2004)
 #define BCRYPT_ALG_SHA512 ((HANDLE)0x2005)
 #define BCRYPT_ALG_AES ((HANDLE)0x2006)
-/* BCRYPT_RNG_ALGORITHM: only meaningful as the BCryptGenRandom provider,
- * which draws from the kernel CSPRNG whatever handle it is given. */
+/* BCRYPT_RNG_ALGORITHM: only meaningful as the BCryptGenRandom provider. */
 #define BCRYPT_ALG_RNG ((HANDLE)0x2007)
 
 /* HMAC variants of the hash providers: BCryptOpenAlgorithmProvider with
@@ -439,6 +438,48 @@ static int alg_is_hmac(HANDLE alg)
 static HANDLE alg_base(HANDLE alg)
 {
     return alg_is_hmac(alg) ? (HANDLE)((ULONG_PTR)alg & ~BCRYPT_ALG_HMAC_BIT) : alg;
+}
+
+/* CNG algorithm pseudo-handles (bcrypt.h, Windows 10): constants that are
+ * valid wherever an algorithm handle is. They map to this DLL's own provider
+ * values; every other value, including the constants of algorithms that are
+ * not implemented here, comes back unchanged and is refused by the caller.
+ * The two AES constants name a chaining mode, which only
+ * BCryptGenerateSymmetricKey reads. */
+#define BCRYPT_AES_ECB_ALG_HANDLE ((HANDLE)0x1B1)
+
+static HANDLE alg_from_pseudo(HANDLE h)
+{
+    switch ((ULONG_PTR)h)
+    {
+    case 0x21:
+        return BCRYPT_ALG_MD5;
+    case 0x31:
+        return BCRYPT_ALG_SHA1;
+    case 0x41:
+        return BCRYPT_ALG_SHA256;
+    case 0x51:
+        return BCRYPT_ALG_SHA384;
+    case 0x61:
+        return BCRYPT_ALG_SHA512;
+    case 0x81:
+        return BCRYPT_ALG_RNG;
+    case 0x91:
+        return (HANDLE)((ULONG_PTR)BCRYPT_ALG_MD5 | BCRYPT_ALG_HMAC_BIT);
+    case 0xA1:
+        return (HANDLE)((ULONG_PTR)BCRYPT_ALG_SHA1 | BCRYPT_ALG_HMAC_BIT);
+    case 0xB1:
+        return (HANDLE)((ULONG_PTR)BCRYPT_ALG_SHA256 | BCRYPT_ALG_HMAC_BIT);
+    case 0xC1:
+        return (HANDLE)((ULONG_PTR)BCRYPT_ALG_SHA384 | BCRYPT_ALG_HMAC_BIT);
+    case 0xD1:
+        return (HANDLE)((ULONG_PTR)BCRYPT_ALG_SHA512 | BCRYPT_ALG_HMAC_BIT);
+    case 0x1A1:
+    case 0x1B1:
+        return BCRYPT_ALG_AES;
+    default:
+        return h;
+    }
 }
 
 static unsigned int hash_size_for_alg(HANDLE alg)
@@ -703,6 +744,7 @@ __declspec(dllexport) NTSTATUS BCryptCreateHash(HANDLE alg, HANDLE* hash, unsign
     if ((flags & ~BCRYPT_HASH_REUSABLE_FLAG) != 0)
         return STATUS_INVALID_PARAMETER;
 
+    alg = alg_from_pseudo(alg);
     const int hmac = alg_is_hmac(alg);
     /* A secret is only meaningful for an HMAC provider. Accepting one on a
      * plain hash would hand back an unkeyed digest the caller believes is
@@ -853,7 +895,8 @@ __declspec(dllexport) NTSTATUS BCryptGenerateSymmetricKey(HANDLE alg, HANDLE* ou
     (void)flags;
     if (out_key == 0 || secret == 0)
         return STATUS_INVALID_PARAMETER;
-    if (alg != BCRYPT_ALG_AES)
+    const unsigned int chain_mode = alg == BCRYPT_AES_ECB_ALG_HANDLE ? BCRYPT_CHAIN_ECB : BCRYPT_CHAIN_CBC;
+    if (alg_from_pseudo(alg) != BCRYPT_ALG_AES)
         return STATUS_INVALID_PARAMETER;
     if (secret_len != 16 && secret_len != 32)
         return STATUS_INVALID_PARAMETER;
@@ -867,7 +910,7 @@ __declspec(dllexport) NTSTATUS BCryptGenerateSymmetricKey(HANDLE alg, HANDLE* ou
         {
             AesKeySlot* slot = &g_aes_keys[i];
             slot->rounds = aes_key_expansion(secret, (unsigned int)secret_len, slot->round_keys);
-            slot->chain_mode = BCRYPT_CHAIN_CBC;
+            slot->chain_mode = chain_mode;
             *out_key = make_key_handle(i);
             __sync_synchronize();
             slot->in_use = 1;
@@ -1048,8 +1091,9 @@ __declspec(dllexport) NTSTATUS BCryptGetProperty(HANDLE h, const wchar_t16* prop
     (void)flags;
     if (!prop)
         return STATUS_INVALID_PARAMETER;
+    h = alg_from_pseudo(h);
     unsigned int sz = hash_size_for_alg(h);
-    unsigned int hash_block_len = 64;
+    unsigned int block_len = 64;
     unsigned int object_len = (unsigned int)sizeof(HashSlot);
     HashKind handle_kind = HK_NONE;
     /* A hash handle is only honoured while its slot generation matches:
@@ -1077,7 +1121,9 @@ __declspec(dllexport) NTSTATUS BCryptGetProperty(HANDLE h, const wchar_t16* prop
     const int is_sha512_family = (base_alg == BCRYPT_ALG_SHA384 || base_alg == BCRYPT_ALG_SHA512 ||
                                   handle_kind == HK_SHA384 || handle_kind == HK_SHA512);
     if (is_sha512_family)
-        hash_block_len = 128;
+        block_len = 128;
+    else if (base_alg == BCRYPT_ALG_AES)
+        block_len = 16;
     /* Only live handles answer: a hash algorithm or hash object (sz set),
      * or the AES / RNG providers. Anything else - including a stale hash
      * handle - is refused rather than described with zero lengths. */
@@ -1103,7 +1149,7 @@ __declspec(dllexport) NTSTATUS BCryptGetProperty(HANDLE h, const wchar_t16* prop
     {
         unsigned int v;
         if (wstr_eq(prop, "BlockLength"))
-            v = hash_block_len;
+            v = block_len;
         else
             v = object_len;
         if (result_len)
@@ -1151,6 +1197,7 @@ static long long bcrypt_random_bytes(unsigned char* buf, unsigned long long len)
 __declspec(dllexport) NTSTATUS BCryptGenRandom(HANDLE alg, unsigned char* buf, ULONG len, ULONG flags)
 {
     /* A NULL handle asks for the system generator and needs the flag. */
+    alg = alg_from_pseudo(alg);
     if (alg == (HANDLE)0 ? (flags & BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0 : alg != BCRYPT_ALG_RNG)
         return STATUS_INVALID_HANDLE;
     if (len == 0)

@@ -3040,9 +3040,15 @@ require a 16-byte IV in CBC mode. Verified against FIPS 197
 Appendix B (AES-128 KAT) and NIST AES-256 KAT — both match
 on first-block + round-trip.
 
-GAP: `BCryptHashData` slots and the AES key slot are
-single-threaded (one global of each), so concurrent hashing
-or encryption breaks.
+The Windows 10 algorithm pseudo-handles work wherever an algorithm
+handle does, with no `BCryptOpenAlgorithmProvider` call: MD5 `0x21`,
+SHA-1 `0x31`, SHA-256 `0x41`, SHA-384 `0x51`, SHA-512 `0x61`, RNG `0x81`,
+their HMAC forms `0x91` to `0xD1`, AES-CBC `0x1A1` and AES-ECB `0x1B1`.
+`BCryptSetProperty` on one fails, as on Windows. The constants of
+algorithms that are not implemented stay refused.
+
+GAP: a process has 16 hash objects and 8 AES keys at a time; the next
+create call fails.
 
 Fail-closed contract (LSEC-sec-crypto): `SetProperty(ChainingMode)`
 accepts only the exact `ChainingModeCBC` / `ChainingModeECB` values;
