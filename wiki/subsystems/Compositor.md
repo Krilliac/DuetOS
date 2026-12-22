@@ -65,7 +65,9 @@ and the present hook flushes per compose. See
 
 - `SYS_WIN_CREATE` — `user32!CreateWindowExA/W`
 - `SYS_WIN_SHOW` — `user32!ShowWindow`
-- `SYS_WIN_MSGBOX` — `user32!MessageBoxA/W`
+- `SYS_WIN_MSGBOX` — `user32!MessageBoxA/W`: a `[msgbox]` trace line on the
+  serial console, written only when the caller holds `kCapSerialConsole`. The
+  box itself is an ordinary window that `user32` draws.
 - `SYS_WIN_DESTROY` — `user32!DestroyWindow`
 
 The kernel-side handlers route into the compositor in
