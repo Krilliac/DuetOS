@@ -1162,6 +1162,11 @@ bool PciDeviceSnapshot(u64 index, Device* out)
     return true;
 }
 
+u64 PciTableGeneration()
+{
+    return detail::PciTableReadBegin(g_pci_table_seq);
+}
+
 const char* PciClassName(u8 class_code)
 {
     // Subset of the PCI SIG base-class codes. Extend as we grow drivers

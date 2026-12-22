@@ -19005,3 +19005,4 @@ Rejected:
 - Treating the presence of an `_OSC` method as "firmware keeps AER": nearly every PCIe machine, QEMU's q35 included, has one, so nothing would ever be reported.
 - Enabling AER interrupts and error reporting on root ports: it changes device state and needs ownership that has not been negotiated.
 - A log line per error: some boards raise correctable errors continuously.
+- Making the klog ring copy string values so the device could stay in `dev=`: it grows every entry of every subsystem for one caller. The poller keeps its few distinct lines in its own table instead.

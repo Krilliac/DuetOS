@@ -125,7 +125,7 @@ void TestVanishedDeviceIsNeitherCountedNorWritten()
 
     aer::Tracker t{};
     const aer::Notice n = aer::Note(t, s);
-    EXPECT_FALSE(n.burst_start[0] || n.burst_start[1] || n.burst_start[2]);
+    EXPECT_EQ(n.announce[0] | n.announce[1] | n.announce[2], 0u);
     EXPECT_EQ(t.totals[0] + t.totals[1] + t.totals[2], 0u);
 }
 
@@ -136,21 +136,21 @@ void TestOneNoticePerBurstAndEveryErrorCounted()
     hit.bits[0] = kBadTlp;
     const aer::Sample clean{};
 
-    EXPECT_TRUE(aer::Note(t, hit).burst_start[0]);
+    EXPECT_EQ(aer::Note(t, hit).announce[0], kBadTlp);
     // A board that floods correctable errors: counted, not announced again.
     for (u32 i = 0; i < 50; ++i)
-        EXPECT_FALSE(aer::Note(t, hit).burst_start[0]);
+        EXPECT_EQ(aer::Note(t, hit).announce[0], 0u);
     EXPECT_EQ(t.totals[0], 51u);
 
     // A pause shorter than the quiet window stays in the same burst.
     for (u32 i = 0; i + 1 < aer::kQuietPolls; ++i)
         (void)aer::Note(t, clean);
-    EXPECT_FALSE(aer::Note(t, hit).burst_start[0]);
+    EXPECT_EQ(aer::Note(t, hit).announce[0], 0u);
 
     // A full quiet window ends it; the next error is announced and counted.
     for (u32 i = 0; i < aer::kQuietPolls; ++i)
         (void)aer::Note(t, clean);
-    EXPECT_TRUE(aer::Note(t, hit).burst_start[0]);
+    EXPECT_EQ(aer::Note(t, hit).announce[0], kBadTlp);
     EXPECT_EQ(t.totals[0], 53u);
 }
 
@@ -164,8 +164,8 @@ void TestAWorseClassIsAnnouncedDuringACorrectableFlood()
     aer::Sample both = corr;
     both.bits[2] = kDlp;
     const aer::Notice n = aer::Note(t, both);
-    EXPECT_FALSE(n.burst_start[0]);
-    EXPECT_TRUE(n.burst_start[2]);
+    EXPECT_EQ(n.announce[0], 0u);
+    EXPECT_EQ(n.announce[2], kDlp);
     EXPECT_EQ(t.totals[0], 2u);
     EXPECT_EQ(t.totals[2], 1u);
 
@@ -174,6 +174,36 @@ void TestAWorseClassIsAnnouncedDuringACorrectableFlood()
     two.bits[1] = kCompTimeout | kUnsupported;
     (void)aer::Note(t, two);
     EXPECT_EQ(t.totals[1], 2u);
+}
+
+void TestANewUncorrectableTypeIsAnnouncedInsideABurst()
+{
+    aer::Tracker t{};
+    aer::Sample hit{};
+    hit.bits[1] = kCompTimeout;
+    hit.bits[0] = kBadTlp;
+    (void)aer::Note(t, hit);
+    hit.bits[1] = kCompTimeout | kUnsupported;
+    hit.bits[0] = kBadTlp | kRcvr;
+    const aer::Notice n = aer::Note(t, hit);
+    EXPECT_EQ(n.announce[1], kUnsupported);
+    EXPECT_EQ(n.announce[0], 0u); // a correctable flood stays quiet
+}
+
+void TestEveryTypeFitsItsLine()
+{
+    char label[aer::kLabelBytes];
+    aer::FormatLabel(label, 0xff, 0x1f, 0x7, 0xffff, 0xffff);
+    for (u32 sev = 0; sev < aer::kSeverityCount; ++sev)
+    {
+        for (u32 bit = 0; bit < 32; ++bit)
+        {
+            const char* what = aer::ErrorMessage(static_cast<aer::Severity>(sev), 1u << bit);
+            char line[aer::kLineBytes];
+            aer::FormatLine(line, what, label);
+            EXPECT_TRUE(std::strlen(line) == std::strlen(what) + 1 + std::strlen(label));
+        }
+    }
 }
 
 void TestMessagesNameTheClassAndType()
@@ -301,6 +331,8 @@ int main()
     TestVanishedDeviceIsNeitherCountedNorWritten();
     TestOneNoticePerBurstAndEveryErrorCounted();
     TestAWorseClassIsAnnouncedDuringACorrectableFlood();
+    TestANewUncorrectableTypeIsAnnouncedInsideABurst();
+    TestEveryTypeFitsItsLine();
     TestMessagesNameTheClassAndType();
     TestStatusCell();
     TestHestOwnership();

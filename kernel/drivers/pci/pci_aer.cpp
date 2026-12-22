@@ -14,7 +14,8 @@ namespace
 // One function the poller has seen. `addr` never changes after the slot is
 // published through g_slot_count, and `published` is read lock-free by
 // PciAerCountsFor; everything else belongs to the heartbeat thread. `label`
-// has static storage because the log ring keeps the pointer.
+// is rewritten when another function appears at this address, so the log
+// ring is never handed a pointer to it (see g_lines).
 struct Slot
 {
     DeviceAddress addr;
@@ -37,6 +38,43 @@ enum class Mode : u8
 constinit Slot g_slots[kMaxDevices] = {};
 constinit u32 g_slot_count = 0;
 constinit Mode g_mode = Mode::Unchecked;
+constinit u64 g_generation = 0; // PciTableGeneration() the baselines belong to
+
+// Report lines, device included. The log ring keeps a line's message pointer
+// and no string value, so each distinct line is stored here once and never
+// changed or freed. Heartbeat thread only.
+// GAP: 64 distinct (function, error type) lines per boot; a later one reaches
+// serial with its dev= but the ring without it -- revisit if a machine gets there.
+constexpr u32 kLineCount = 64;
+constinit char g_lines[kLineCount][aer::kLineBytes] = {};
+constinit u32 g_line_count = 0;
+
+// The stored copy of `text`. Null when the table is full.
+const char* InternLine(const char (&text)[aer::kLineBytes])
+{
+    for (u32 i = 0; i < g_line_count; ++i)
+    {
+        u32 at = 0;
+        while (text[at] != '\0' && g_lines[i][at] == text[at])
+        {
+            ++at;
+        }
+        if (g_lines[i][at] == text[at])
+        {
+            return g_lines[i];
+        }
+    }
+    if (g_line_count >= kLineCount)
+    {
+        return nullptr;
+    }
+    char* line = g_lines[g_line_count++];
+    for (u32 i = 0; i < aer::kLineBytes; ++i)
+    {
+        line[i] = text[i];
+    }
+    return line;
+}
 
 struct ConfigIo
 {
@@ -113,26 +151,53 @@ Slot* SlotFor(const Device& d)
     return slot;
 }
 
-// The one announcement of a burst: a log line and an ereport naming the
-// function.
-void ReportBurst(const Slot& slot, aer::Severity severity, u32 bits)
+// One log line naming the error type and the function.
+void LogError(const Slot& slot, aer::Severity severity, u32 bits)
 {
-    namespace fma = ::duetos::diag::fma;
     const char* message = aer::ErrorMessage(severity, bits);
-    const u32 total = slot.tracker.totals[static_cast<u32>(severity)];
-    fma::EreportSeverity weight = fma::EreportSeverity::Recoverable;
+    char text[aer::kLineBytes];
+    aer::FormatLine(text, message, slot.label);
+    const char* line = InternLine(text);
     if (severity == aer::Severity::Fatal)
     {
-        weight = fma::EreportSeverity::Critical;
-        KLOG_ERROR_S("pci-aer", message, "dev", slot.label);
+        if (line != nullptr)
+        {
+            KLOG_ERROR("pci-aer", line);
+        }
+        else
+        {
+            KLOG_ERROR_S("pci-aer", message, "dev", slot.label);
+        }
+    }
+    else if (line != nullptr)
+    {
+        KLOG_WARN("pci-aer", line);
     }
     else
     {
-        if (severity == aer::Severity::NonFatal)
-        {
-            weight = fma::EreportSeverity::Degraded;
-        }
         KLOG_WARN_S("pci-aer", message, "dev", slot.label);
+    }
+}
+
+// Announce `bits` of one class: log lines and one ereport naming the function.
+// Corrected errors get one line (the lowest bit names it); each uncorrectable
+// type gets its own.
+void ReportErrors(const Slot& slot, aer::Severity severity, u32 bits)
+{
+    namespace fma = ::duetos::diag::fma;
+    const u32 total = slot.tracker.totals[static_cast<u32>(severity)];
+    fma::EreportSeverity weight = fma::EreportSeverity::Recoverable;
+    if (severity == aer::Severity::Corrected)
+    {
+        LogError(slot, severity, bits);
+    }
+    else
+    {
+        weight = severity == aer::Severity::Fatal ? fma::EreportSeverity::Critical : fma::EreportSeverity::Degraded;
+        for (u32 rest = bits; rest != 0; rest &= rest - 1)
+        {
+            LogError(slot, severity, rest & (0u - rest));
+        }
     }
     KLOG_DEBUG_V("pci-aer", "error status bits", bits);
     KLOG_DEBUG_V("pci-aer", "errors of this class on the function since boot", total);
@@ -162,14 +227,23 @@ void PollSlot(Slot& slot)
         return;
     }
     slot.vanished = false;
-    if (!slot.baselined)
+    // Firmware and bus enumeration leave bits behind (Unsupported Request
+    // above all): they are cleared, not counted. The generation check covers
+    // a PCI cycle that started under this read; the next poll re-baselines.
+    if (!slot.baselined || PciTableGeneration() != g_generation)
     {
-        // Firmware and bus enumeration leave bits behind (Unsupported
-        // Request above all): they are cleared, not counted.
         slot.baselined = true;
-        if ((sample.bits[0] | sample.bits[1] | sample.bits[2]) != 0)
+        const u32 corrected = sample.bits[static_cast<u32>(aer::Severity::Corrected)];
+        const u32 nonfatal = sample.bits[static_cast<u32>(aer::Severity::NonFatal)];
+        const u32 fatal = sample.bits[static_cast<u32>(aer::Severity::Fatal)];
+        if ((corrected | nonfatal | fatal) != 0)
         {
-            KLOG_INFO_S("pci-aer", "cleared status left from before the first poll", "dev", slot.label);
+            // A real error from boot time would be among these, so say what
+            // they were.
+            KLOG_INFO_S("pci-aer", "cleared status left from before the baseline", "dev", slot.label);
+            KLOG_DEBUG_V("pci-aer", "discarded corrected status bits", corrected);
+            KLOG_DEBUG_V("pci-aer", "discarded non-fatal status bits", nonfatal);
+            KLOG_DEBUG_V("pci-aer", "discarded fatal status bits", fatal);
         }
         return;
     }
@@ -178,9 +252,9 @@ void PollSlot(Slot& slot)
     for (u32 sev = 0; sev < aer::kSeverityCount; ++sev)
     {
         __atomic_store_n(&slot.published[sev], slot.tracker.totals[sev], __ATOMIC_RELAXED);
-        if (notice.burst_start[sev])
+        if (notice.announce[sev] != 0)
         {
-            ReportBurst(slot, static_cast<aer::Severity>(sev), sample.bits[sev]);
+            ReportErrors(slot, static_cast<aer::Severity>(sev), notice.announce[sev]);
         }
     }
 }
@@ -189,6 +263,13 @@ void PollSlot(Slot& slot)
 
 void PciAerPoll()
 {
+    // While a PCI cycle is rewriting the table, wait for the next beat.
+    const u64 generation = PciTableGeneration();
+    if ((generation & 1u) != 0)
+    {
+        return;
+    }
+
     const bool first = g_mode == Mode::Unchecked;
     if (first)
     {
@@ -206,6 +287,18 @@ void PciAerPoll()
     if (g_mode != Mode::Polling)
     {
         return;
+    }
+
+    // A PCI cycle (boot, Device Manager rescan, "pci" domain restart) re-probes
+    // the bus and leaves status behind: take a new baseline after one, keeping
+    // the totals.
+    if (generation != g_generation)
+    {
+        g_generation = generation;
+        for (u32 i = 0; i < g_slot_count; ++i)
+        {
+            g_slots[i].baselined = false;
+        }
     }
 
     u32 watched = 0;

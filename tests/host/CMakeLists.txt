@@ -11568,3 +11568,8 @@ add_host_test(pci_aer)
 # The poller TU itself, over a fake PCI table, config space and log ring.
 add_host_test(pci_aer_poll)
 target_sources(test_pci_aer_poll PRIVATE ../../kernel/drivers/pci/pci_aer.cpp)
+# klog's own ring and `dmesg` renderer, so the test reads what the shell prints.
+fuvm_extract_span(pci_aer_poll log/klog.cpp "struct LogEntry\n{" "\n};" aer_log_entry)
+host_kernel_function(pci_aer_poll log/klog.cpp "inline void PushEntry" aer_push_entry)
+host_kernel_function(pci_aer_poll log/klog.cpp "inline const char* LevelTag" aer_level_tag)
+host_kernel_function(pci_aer_poll log/klog.cpp "void DumpLogRingToFiltered" aer_dmesg)

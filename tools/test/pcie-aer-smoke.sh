@@ -6,9 +6,7 @@
 # injects errors with QEMU's HMP `pcie_aer_inject_error`:
 #
 #   1. a correctable Bad TLP must give one "[W] pci-aer ... corrected error:
-#      Bad TLP" line naming the endpoint, and the guest's own `dmesg` (typed
-#      into the serial shell) must name the endpoint too -- the log ring keeps
-#      less of a line than serial prints;
+#      Bad TLP" line naming the endpoint;
 #   2. after the burst's quiet window, a second Bad TLP must give a second
 #      line -- which also shows the status bit was cleared (a bit left set is
 #      seen on every poll, so the first burst would never end);
@@ -18,8 +16,7 @@
 # Before pci_aer existed an injected error left no trace: step 1 FAILs.
 #
 # Usage:   tools/test/pcie-aer-smoke.sh
-# Env:     DUETOS_PRESET     build preset to boot (default x86_64-debug; the boot
-#                            uses autologin, which needs a lab build)
+# Env:     DUETOS_PRESET     build preset to boot (default x86_64-debug)
 #          AER_BOOT_TIMEOUT  secs to reach the second heartbeat (default 240)
 #          AER_LINE_TIMEOUT  secs from injection to its line (default 30)
 #          AER_QUIET_SECS    secs to wait out a burst (default 45; the kernel
@@ -39,12 +36,10 @@ LINE_TIMEOUT="${AER_LINE_TIMEOUT:-30}"
 QUIET_SECS="${AER_QUIET_SECS:-45}"
 LOG="${AER_LOG:-$(mktemp "${TMPDIR:-/tmp}/pcie-aer-XXXX.log")}"
 
-WORK="$(mktemp -d "${TMPDIR:-/tmp}/pcie-aer-work-XXXX")" || exit 2
 MY_PGID="$(ps -o pgid= "$$" 2>/dev/null | tr -d ' ')"
 GUEST_PID=""
 cleanup()
 {
-    rm -rf -- "${WORK}"
     [[ -n "${GUEST_PID}" ]] || return 0
     local pgid
     pgid="$(ps -o pgid= "${GUEST_PID}" 2>/dev/null | tr -d ' ')"
@@ -79,19 +74,13 @@ command -v python3 >/dev/null 2>&1 || {
     exit 2
 }
 
-# COM1 input for the serial shell. Held open read-write so QEMU never sees EOF.
-mkfifo "${WORK}/com1.in" && exec 3<>"${WORK}/com1.in" || {
-    echo "[pcie-aer-smoke] error: cannot create the COM1 input pipe" >&2
-    exit 2
-}
-
 say "booting ${PRESET} with an e1000e behind a root port (log: ${LOG})"
-setsid env DUETOS_PRESET="${PRESET}" DUETOS_QMP=1 DUETOS_AUTOLOGIN=1 \
+setsid env DUETOS_PRESET="${PRESET}" DUETOS_QMP=1 \
     DUETOS_TIMEOUT="$((BOOT_TIMEOUT + 2 * QUIET_SECS + 5 * LINE_TIMEOUT))" \
     "${REPO_ROOT}/tools/qemu/run.sh" \
     -device "pcie-root-port,id=aerport,chassis=7,slot=7" \
     -netdev "user,id=aernet" \
-    -device "e1000e,netdev=aernet,bus=aerport,id=aernic,mac=52:54:00:12:34:77" <&3 >"${LOG}" 2>&1 &
+    -device "e1000e,netdev=aernet,bus=aerport,id=aernic,mac=52:54:00:12:34:77" >"${LOG}" 2>&1 &
 GUEST_PID=$!
 
 alive() { kill -0 "${GUEST_PID}" 2>/dev/null; }
@@ -141,10 +130,10 @@ sys.exit(0 if "error" not in r and out.startswith("OK") else 1)
 PY
 }
 
-# A line: level W or E, the class and type, and the endpoint's BDF and ids. A
-# live line has a timestamp in front of the level; a `dmesg` line starts with it.
-NIC='0[1-9a-f]:00\.0 8086:10d3'
-line_for() { echo "^\[.+\[[WE]\].*pci-aer : $1 .*${NIC}"; }
+# A line: level W or E, then the class and type, then the endpoint's BDF and ids
+# inside the message. What `dmesg` makes of it is tests/host/test_pci_aer_poll.cpp's
+# job: the guest's 64-line ring turns over too fast to ask it from here.
+line_for() { echo "\[[WE]\].*pci-aer : $1 0[1-9a-f]:00\.0 8086:10d3"; }
 CORR="$(line_for 'corrected error: Bad TLP')"
 FATAL="$(line_for 'fatal error: Data Link Protocol')"
 NONFATAL="$(line_for 'non-fatal error: Completion Timeout')"
@@ -152,17 +141,6 @@ NONFATAL="$(line_for 'non-fatal error: Completion Timeout')"
 inject BAD_TLP
 wait_count "${CORR}" 1 "${LINE_TIMEOUT}" || fail "injected Bad TLP left no trace within ${LINE_TIMEOUT}s"
 say "correctable error reported: $(grep -m1 -E "${CORR}" "${LOG}")"
-
-# The ring holds 64 lines, so ask before the next heartbeat pushes this one out.
-dmesg_from=$(($(wc -l <"${LOG}") + 1))
-printf '\ndmesg w\n' >&3
-waited=0
-until tail -n "+${dmesg_from}" "${LOG}" | grep -qE "^\[W\] +pci-aer : corrected error: Bad TLP .*${NIC}"; do
-    ((waited < LINE_TIMEOUT)) || fail "dmesg does not name the device of the corrected error"
-    sleep 1
-    waited=$((waited + 1))
-done
-say "dmesg names the device"
 
 say "waiting ${QUIET_SECS}s for the burst to end"
 sleep "${QUIET_SECS}"

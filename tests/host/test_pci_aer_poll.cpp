@@ -1,8 +1,9 @@
 // Hosted test of the PCIe AER poller (kernel/drivers/pci/pci_aer.cpp), the
-// real TU compiled against a fake PCI table, fake config space and a fake log
-// ring. The ring keeps what kernel/log/klog.cpp keeps of a line: the level,
-// the message POINTER and, for the _V form, the value -- so `Dmesg` here says
-// what the shell's `dmesg` can say, not what serial printed.
+// real TU compiled against a fake PCI table and config space. Its Warn and
+// Error lines go into klog's own ring and come back out through klog's own
+// `dmesg` renderer (both extracted from kernel/log/klog.cpp), so `Dmesg` here
+// says what the shell can say, not what serial printed: the ring keeps a
+// line's message POINTER and no string value.
 //
 //   - a report line in the ring names the function, and keeps naming it;
 //   - status a PCI rescan left behind is cleared, not counted;
@@ -19,7 +20,9 @@
 #include "drivers/pci/pci_aer.h"
 #include "log/klog.h"
 #include "security/me_psp_guard.h"
+#include "util/saturating.h"
 
+#include <algorithm>
 #include <map>
 #include <string>
 #include <vector>
@@ -29,6 +32,32 @@ using duetos::u32;
 using duetos::u64;
 using duetos::u8;
 using duetos::drivers::pci::DeviceAddress;
+
+// The ring's saturating write cursor reports a clamp here; it never clamps.
+namespace duetos::util
+{
+void SatLogClamp(const char*, u64, u64, void*) {}
+} // namespace duetos::util
+
+// klog.cpp's ring, around the extracted bodies.
+namespace duetos::core::klog_ring
+{
+u64 ElapsedMicros()
+{
+    return 0;
+}
+void WriteAtLocationVia(LogTee, const char*, u32) {}
+
+#include "aer_log_entry.inc"
+
+LogEntry g_log_ring[kLogRingCapacity] = {};
+util::SatU64 g_log_ring_next = 0;
+u64 g_log_ring_count = 0;
+
+#include "aer_level_tag.inc"
+#include "aer_push_entry.inc"
+#include "aer_dmesg.inc"
+} // namespace duetos::core::klog_ring
 
 namespace
 {
@@ -55,43 +84,50 @@ u64 g_generation = 2; // as after the boot enumeration
 u32 g_config_reads = 0;
 bool g_cycle_starts_under_next_read = false;
 
-struct RingEntry
+std::vector<u64> g_debug_values; // the values of the DEBUG lines
+std::string g_dmesg;
+
+// The ring holds 64 lines; keeping it to Warn and above (`loglevel w`) lets
+// one run hold every report.
+void Record(duetos::core::LogLevel level, const char* subsystem, const char* message, u64 value)
 {
-    duetos::core::LogLevel level;
-    const char* message; // the pointer, as klog's PushEntry stores it
-    u64 value;
-};
-std::vector<RingEntry> g_ring;
+    if (level == duetos::core::LogLevel::Debug)
+    {
+        g_debug_values.push_back(value);
+    }
+    if (level >= duetos::core::LogLevel::Warn)
+    {
+        duetos::core::klog_ring::PushEntry(level, subsystem, message, value, false, nullptr, 0);
+    }
+}
 
 void Poll()
 {
     duetos::drivers::pci::PciAerPoll();
 }
 
-// Ring lines at `level` or above that contain `text`.
-u32 Dmesg(const std::string& text, duetos::core::LogLevel level = duetos::core::LogLevel::Warn)
+// `dmesg` lines that contain `text`.
+u32 Dmesg(const std::string& text)
 {
+    g_dmesg.clear();
+    duetos::core::klog_ring::DumpLogRingToFiltered([](const char* part) { g_dmesg += part; },
+                                                   duetos::core::LogLevel::Warn);
     u32 n = 0;
-    for (const RingEntry& e : g_ring)
+    for (size_t from = 0; from < g_dmesg.size();)
     {
-        if (e.level >= level && std::string(e.message).find(text) != std::string::npos)
+        const size_t end = g_dmesg.find('\n', from);
+        if (g_dmesg.substr(from, end - from).find(text) != std::string::npos)
         {
             ++n;
         }
+        from = end + 1;
     }
     return n;
 }
 
-bool RingHasDebugValue(u64 value)
+bool HasDebugValue(u64 value)
 {
-    for (const RingEntry& e : g_ring)
-    {
-        if (e.level == duetos::core::LogLevel::Debug && e.value == value)
-        {
-            return true;
-        }
-    }
-    return false;
+    return std::find(g_debug_values.begin(), g_debug_values.end(), value) != g_debug_values.end();
 }
 
 duetos::drivers::pci::AerCounts Counts(u8 bus)
@@ -105,17 +141,18 @@ duetos::drivers::pci::AerCounts Counts(u8 bus)
 
 namespace duetos::core
 {
-void Log(LogLevel level, const char*, const char* message, const char*, u32)
+void Log(LogLevel level, const char* subsystem, const char* message, const char*, u32)
 {
-    g_ring.push_back({level, message, 0});
+    Record(level, subsystem, message, 0);
 }
-void LogWithValue(LogLevel level, const char*, const char* message, u64 value, const char*, u32)
+void LogWithValue(LogLevel level, const char* subsystem, const char* message, u64 value, const char*, u32)
 {
-    g_ring.push_back({level, message, value});
+    Record(level, subsystem, message, value);
 }
-void LogWithString(LogLevel level, const char*, const char* message, const char*, const char*, const char*, u32)
+void LogWithString(LogLevel level, const char* subsystem, const char* message, const char*, const char*, const char*,
+                   u32)
 {
-    g_ring.push_back({level, message, 0}); // the string is not kept
+    Record(level, subsystem, message, 0); // as klog does, the string is not kept
 }
 } // namespace duetos::core
 
@@ -231,8 +268,8 @@ void TestBootStatusIsDiscardedButShownAtDebug()
     EXPECT_EQ(Dmesg("error:"), 0u);
     EXPECT_EQ(Counts(1).nonfatal + Counts(1).corrected, 0u);
     EXPECT_EQ(g_functions[1].uncor | g_functions[1].cor, 0u);
-    EXPECT_TRUE(RingHasDebugValue(kUnsupported));
-    EXPECT_TRUE(RingHasDebugValue(kBadTlp));
+    EXPECT_TRUE(HasDebugValue(kUnsupported));
+    EXPECT_TRUE(HasDebugValue(kBadTlp));
 }
 
 void TestTheRingLineNamesTheFunctionAndKeepsNamingIt()

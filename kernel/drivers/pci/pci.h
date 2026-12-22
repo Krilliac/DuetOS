@@ -127,6 +127,11 @@ const Device& PciDevice(u64 index);
 /// fail closed). Lock-free; any context.
 bool PciDeviceSnapshot(u64 index, Device* out);
 
+/// Moves with every PCI cycle (enumerate, teardown, rescan) and is odd while
+/// one is rewriting the table. A changed value means config space has been
+/// walked again since the last look. Lock-free; any context.
+u64 PciTableGeneration();
+
 // -----------------------------------------------------------------
 // Raw config-space access. Useful for drivers that need to read
 // vendor-specific registers past the standard header fields.

@@ -8,9 +8,10 @@
  *
  * `PciAerPoll` reads every function's AER status registers once per
  * heartbeat, clears what it saw, counts it per function and class, and
- * announces each burst with one log line and one FMA ereport. No link
- * reset, no recovery, no interrupts: the Root Error Command, the mask and
- * the severity registers are never written.
+ * announces each burst with a log line naming the function and one FMA
+ * ereport. An uncorrectable type not yet seen in a burst is announced too.
+ * No link reset, no recovery, no interrupts: the Root Error Command, the
+ * mask and the severity registers are never written.
  *
  * Ownership: firmware that handles AER itself says so with FIRMWARE_FIRST
  * in an HEST AER entry; then nothing here is read or written. A HEST that
@@ -36,7 +37,8 @@ struct AerCounts
 };
 
 /// Sample every AER-capable function, clear what was set, count and report.
-/// The first call only discards status left over from before it.
+/// The first call, and the first after any PCI cycle (see
+/// PciTableGeneration), only discards the status it finds.
 void PciAerPoll();
 
 /// Counts for `addr`. False if the poller has never seen it; `*out` is then
@@ -68,6 +70,10 @@ inline constexpr u8 kQuietPolls = 6;
 
 /// "bb:dd.f vvvv:dddd" plus NUL.
 inline constexpr u32 kLabelBytes = 18;
+
+/// "<class> error: <type> bb:dd.f vvvv:dddd" plus NUL; the longest type name
+/// needs 64.
+inline constexpr u32 kLineBytes = 80;
 
 /// Device Manager's status cell, "N ERR" plus NUL.
 inline constexpr u32 kStatusBytes = 9;
@@ -156,13 +162,15 @@ template <typename Io> Sample SampleAndClear(Io& io)
 struct Tracker
 {
     u32 totals[kSeverityCount];
+    u32 burst_types[kSeverityCount];     // status bits seen in the current burst
     u8 burst_polls_left[kSeverityCount]; // 0 = no burst of this class
 };
 
-/// Which classes started a new burst with this sample.
+/// Bits of this sample to announce now, by class: all of them when a burst
+/// starts, and later in an uncorrectable burst only types not seen in it.
 struct Notice
 {
-    bool burst_start[kSeverityCount];
+    u32 announce[kSeverityCount];
 };
 
 constexpr Notice Note(Tracker& t, const Sample& s)
@@ -179,7 +187,16 @@ constexpr Notice Note(Tracker& t, const Sample& s)
             }
             continue;
         }
-        n.burst_start[sev] = t.burst_polls_left[sev] == 0;
+        if (t.burst_polls_left[sev] == 0)
+        {
+            t.burst_types[sev] = 0;
+            n.announce[sev] = bits;
+        }
+        else if (sev != static_cast<u32>(Severity::Corrected))
+        {
+            n.announce[sev] = bits & ~t.burst_types[sev];
+        }
+        t.burst_types[sev] |= bits;
         t.burst_polls_left[sev] = kQuietPolls;
         for (; bits != 0; bits &= bits - 1)
         {
@@ -189,8 +206,7 @@ constexpr Notice Note(Tracker& t, const Sample& s)
     return n;
 }
 
-/// Static-storage message ("<class> error: <type>") for the lowest set bit,
-/// so the log ring may keep the pointer.
+/// Static-storage message ("<class> error: <type>") for the lowest set bit.
 constexpr const char* ErrorMessage(Severity severity, u32 bits)
 {
     u32 bit = 0;
@@ -266,6 +282,25 @@ constexpr void FormatLabel(char (&out)[kLabelBytes], u8 bus, u8 device, u8 funct
     hex(vendor, 4);
     out[o++] = ':';
     hex(device_id, 4);
+    out[o] = '\0';
+}
+
+/// "<what> <label>", cut at the buffer's end.
+constexpr void FormatLine(char (&out)[kLineBytes], const char* what, const char (&label)[kLabelBytes])
+{
+    u32 o = 0;
+    for (const char* p = what; *p != '\0' && o + 1 < kLineBytes; ++p)
+    {
+        out[o++] = *p;
+    }
+    if (o + 1 < kLineBytes)
+    {
+        out[o++] = ' ';
+    }
+    for (u32 i = 0; i < kLabelBytes && label[i] != '\0' && o + 1 < kLineBytes; ++i)
+    {
+        out[o++] = label[i];
+    }
     out[o] = '\0';
 }
 
