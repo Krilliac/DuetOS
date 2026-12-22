@@ -70,6 +70,7 @@
 #include "mm/kheap.h"
 #include "mm/page.h"
 #include "mm/paging.h"
+#include "sched/idle.h"
 #include "sched/sched.h"
 #include "subsystems/graphics/graphics.h"
 #include "time/tick.h"
@@ -1671,6 +1672,40 @@ static void PrintCpuFreqCaps(const duetos::arch::CpuFreqControlCaps& caps)
     }
 }
 
+// Idle half of `cpufreq`: how CPU 0 waits, and what all CPUs did so far.
+static void PrintIdleStates()
+{
+    namespace sched = duetos::sched;
+    sched::IdleCpuStats first{};
+    if (!sched::IdleStatsRead(0, &first))
+        return;
+    u64 entries[sched::kIdleStateCount] = {};
+    u64 store_wakes = 0;
+    for (u32 cpu = 0; cpu < duetos::arch::SmpCpuIdLimit(); ++cpu)
+    {
+        sched::IdleCpuStats one{};
+        if (!sched::IdleStatsRead(cpu, &one))
+            continue;
+        for (u32 s = 0; s < sched::kIdleStateCount; ++s)
+            entries[s] += one.entries[s];
+        store_wakes += one.store_wakes;
+    }
+    ConsoleWrite("IDLE:         ");
+    ConsoleWrite(first.mwait ? "MWAIT" : "HLT");
+    ConsoleWrite(first.store_wake ? ", woken by a store, deepest " : ", woken by interrupts, deepest ");
+    ConsoleWrite(first.deepest == sched::IdleState::C6 ? "C6" : first.deepest == sched::IdleState::C1E ? "C1E" : "C1");
+    ConsoleWriteln(sched::IdleC1Forced() ? " (booted with idle=c1)" : "");
+    ConsoleWrite("IDLE ENTRIES: C1=");
+    WriteU64Dec(entries[0]);
+    ConsoleWrite(" C1E=");
+    WriteU64Dec(entries[1]);
+    ConsoleWrite(" C6=");
+    WriteU64Dec(entries[2]);
+    ConsoleWrite("  STORE WAKES: ");
+    WriteU64Dec(store_wakes);
+    ConsoleWriteln("");
+}
+
 // `cpufreq` — show the P-state control window; `cpufreq set <n>`
 // selects an operating point.
 //
@@ -1688,6 +1723,8 @@ void CmdCpuFreq(u32 argc, char** argv)
     ConsoleWrite("TUNE MODE:    ");
     ConsoleWriteln(duetos::arch::CpuFreqTuneEnabled() ? "on (booted with cpufreq=tune)"
                                                       : "off (boot with cpufreq=tune to unlock writes)");
+
+    PrintIdleStates();
 
     // EPB is independent of the P-state window (it also exists where no
     // ratio control does), so it is shown and dispatched first.

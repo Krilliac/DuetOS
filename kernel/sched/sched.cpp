@@ -52,6 +52,7 @@
 #include "diag/kpath.h"
 #include "diag/soft_lockup.h"
 #include "sched/exited_task_cpu_table.h"
+#include "sched/idle.h"
 #include "sched/loadavg.h"
 #include "sched/mlfq_policy.h"
 #include "sched/pi_policy.h"
@@ -11330,7 +11331,10 @@ u32 SchedAbandonOwnedByTask(Task* task)
 namespace
 {
 
-// Low-power idle. MONITOR/MWAIT lets the core drop into an
+// Low-power wait of an AP's boot sentinel, between joining the scheduler
+// and its first tick. The idle task itself waits in idle.cpp.
+//
+// MONITOR/MWAIT lets the core drop into an
 // MWAIT-C1 power state that is at least as deep as a bare HLT
 // (and lower-power on most parts) while keeping identical wake
 // semantics: `Sti()` is issued before this, so a normal unmasked
@@ -11379,8 +11383,7 @@ inline void CpuIdleLowPower(volatile u8* monitor_cell, bool use_mwait)
 
 [[noreturn]] void IdleMain(void*)
 {
-    const bool use_mwait = MwaitUsable();
-    volatile u8 monitor_cell = 0; // per-idle-task (per-CPU) MONITOR line
+    IdleInitThisCpu();
     for (;;)
     {
         if (arch::SmpApShouldParkForS3())
@@ -11400,8 +11403,7 @@ inline void CpuIdleLowPower(volatile u8* monitor_cell, bool use_mwait)
         // own copy of this loop, so reclamation parallelises
         // across the box at zero scheduling cost.
         sync::RcuReclaimLocal();
-        arch::Sti();
-        CpuIdleLowPower(&monitor_cell, use_mwait);
+        IdleEnter();
     }
 }
 

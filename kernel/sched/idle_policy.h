@@ -60,27 +60,83 @@ struct IdlePolicy
 /// line prefetcher of a busy neighbour cannot end an MWAIT either.
 inline constexpr u32 kIdleWakeLineBytes = 128;
 
+/// Parts whose MONITOR cannot be trusted with a plain store: Goldmont and Lunar
+/// Lake miss some stores (Linux X86_BUG_MONITOR); Dunnington, Nehalem-EX and
+/// Westmere-EX need a CLFLUSH before MONITOR (X86_BUG_CLFLUSH_MONITOR).
+constexpr bool IdleMonitorErratum(u32 family, u32 model)
+{
+    if (family != 6u)
+        return false;
+    return model == 0x5Cu || model == 0xBDu || model == 0x1Du || model == 0x2Eu || model == 0x2Fu;
+}
+
 /// Decide what this CPU may use. `force_c1` is the `idle=c1` boot switch.
+/// Every "no" falls back to the loop DuetOS always had: HLT or MWAIT hint 0
+/// with interrupts on, woken by interrupts only.
 constexpr IdlePolicy IdlePolicyFromCpuid(const IdleCpuid& c, bool force_c1)
 {
     IdlePolicy p{};
     p.mwait = c.monitor && c.max_basic_leaf >= 5u;
     p.deepest = IdleState::C1;
-    (void)force_c1;
+    if (!p.mwait || force_c1 || c.hypervisor)
+        return p;
+
+    // The wake line needs the CPU to wait with IF=0, or an interrupt could
+    // schedule a task while the line still says "waiting" and the next wake
+    // would be stored to a CPU that is not looking. MWAIT ECX[0] makes a
+    // masked interrupt end the wait; without leaf 5 ECX[1:0] it faults.
+    const u32 largest_line = c.leaf5_ebx & 0xFFFFu;
+    if ((c.leaf5_ecx & 0x3u) != 0x3u || largest_line == 0u || largest_line > kIdleWakeLineBytes)
+        return p;
+    if (c.intel && IdleMonitorErratum(c.family, c.model))
+        return p;
+    p.store_wake = true;
+
+    // Below C1 the local APIC timer stops without ARAT, and the clock is lost
+    // without an invariant TSC. The hint numbers are Intel's.
+    // GAP: AMD reaches states below C1 through the ACPI _CST I/O port, not
+    // MWAIT -- revisit when _CST is evaluated.
+    const bool arat = c.max_basic_leaf >= 6u && (c.leaf6_eax & (1u << 2)) != 0u;
+    if (!c.intel || !arat || !c.invariant_tsc)
+        return p;
+    const u32 c1_substates = (c.leaf5_edx >> 4) & 0xFu;
+    const u32 c6_substates = (c.leaf5_edx >> 12) & 0xFu; // MWAIT "C3" column = hint 0x2n
+    if (c1_substates >= 2u)
+        p.deepest = IdleState::C1E;
+    if (c6_substates != 0u && c.known_deep_model)
+        p.deepest = IdleState::C6;
     return p;
 }
+
+/// Break-even idle lengths. C1E pays from about 20 us. Core C6 needs 200 us
+/// (Skylake) to 800 us (Sapphire Rapids) to pay back its entry and wakes in
+/// 85 to 290 us; the largest figure keeps short idles, and the wakes that end
+/// them, out of it. Package C8 and deeper wake in up to 0.9 ms: never asked for.
+inline constexpr u32 kIdleC1eMinUs = 20;
+inline constexpr u32 kIdleC6MinUs = 800;
 
 /// Pick the state for a predicted idle length.
 constexpr IdleState IdlePickState(const IdlePolicy& p, u32 predicted_us)
 {
-    (void)p;
-    (void)predicted_us;
-    return IdleState::C1;
+    IdleState s = IdleState::C1;
+    if (predicted_us >= kIdleC6MinUs)
+        s = IdleState::C6;
+    else if (predicted_us >= kIdleC1eMinUs)
+        s = IdleState::C1E;
+    return (s > p.deepest) ? p.deepest : s;
 }
 
 constexpr u32 IdleMwaitHint(IdleState s)
 {
-    (void)s;
+    switch (s)
+    {
+    case IdleState::C6:
+        return 0x20u;
+    case IdleState::C1E:
+        return 0x01u;
+    case IdleState::C1:
+        break;
+    }
     return 0x00u;
 }
 
@@ -131,11 +187,15 @@ inline bool IdleLineRetire(u32* line)
 }
 
 /// Waker, any CPU, after its work is visible under the scheduler lock. True
-/// when the target will notice without an interrupt.
+/// when the target will notice without an interrupt: it is waiting and this
+/// store ends the MWAIT, or an earlier waker's store has not been consumed yet
+/// (the scheduler pass that follows takes the lock and sees this work too).
 inline bool IdleLineRequestWake(u32* line)
 {
-    (void)line;
-    return false;
+    u32 expected = kIdleLineWaiting;
+    return __atomic_compare_exchange_n(line, &expected, kIdleLineWakeRequested, false, __ATOMIC_SEQ_CST,
+                                       __ATOMIC_SEQ_CST) ||
+           expected == kIdleLineWakeRequested;
 }
 
 } // namespace duetos::sched
