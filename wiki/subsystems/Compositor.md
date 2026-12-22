@@ -874,6 +874,10 @@ tick; the arithmetic is in `kernel/drivers/video/ui_cadence.h`.
   reached and moves it on by whole periods: no drift from late passes, one
   message after a stall. `GuiMessagePostTimer` keeps at most one
   `WM_TIMER` per timer in the queue, as on Windows.
+- **Toasts and captions.** Both ask whether the frame on screen still
+  shows something that is over (`NotifyNeedsCompose`,
+  `UiNarrationCaptionNeedsCompose`), so a pass that was held up for longer
+  than a toast lives still erases it.
 - **Wake-up.** Arming a timer, tween, tooltip or caret under the
   compositor lock records a kick; `CompositorUnlock` wakes `win-timer`
   after dropping the lock. An idle desktop costs one wake-up a second.

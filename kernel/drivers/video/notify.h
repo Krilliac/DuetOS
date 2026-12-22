@@ -9,10 +9,10 @@
  * A single transient banner painted at the bottom-right of the
  * desktop, above the taskbar and below the cursor. Other kernel
  * code calls `NotifyShow(text)` to surface a one-line message;
- * the toast decays after `kDefaultTtlSec` seconds of compose
- * ticks and then disappears. Mirrors the behaviour an end user
- * expects from a system tray ("file saved", "battery low", "no
- * network"), without coupling any caller to a window.
+ * the toast disappears `kNotifyDefaultTtlTicks` seconds later,
+ * however often the desktop composes. Mirrors the behaviour an
+ * end user expects from a system tray ("file saved", "battery
+ * low", "no network"), without coupling any caller to a window.
  *
  * Storage: single global slot. A second `NotifyShow` while a
  * toast is live overwrites it and resets the TTL — the user
@@ -243,6 +243,13 @@ void NotifyShowKindFor(const char* text, NotifyKind kind, u32 ttl_ticks);
 
 /// True iff a toast is currently visible.
 bool NotifyIsActive();
+
+/// True while a toast is live, and after that until a compose has run
+/// without it: the frame on screen still shows a toast that expired or was
+/// taken back. The ui-ticker composes for this; comparing two samples of
+/// NotifyIsActive would miss a toast that came and went between two passes.
+/// Caller holds the compositor lock.
+bool NotifyNeedsCompose();
 
 /// Paint the active toast at the bottom-right of the desktop.
 /// Called by DesktopCompose between NetPanelRedraw and the

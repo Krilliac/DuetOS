@@ -263,7 +263,6 @@ void UiTickerTask(void*)
     bool prev_vtd = false;
     bool prev_wg0 = false;
     bool prev_guard = false;
-    bool prev_notify_active = false;
     // The 1 Hz housekeeping pass is split into sub-slices so Browser JS
     // timers (setTimeout / setInterval) fire at ~50 ms resolution when the
     // Browser window is visible. A hidden Browser is throttled to one tick
@@ -410,17 +409,15 @@ void UiTickerTask(void*)
         }
         else
         {
-            const bool notify_active = duetos::drivers::video::NotifyIsActive();
-            const bool notify_dirty = notify_active || prev_notify_active;
-            prev_notify_active = notify_active;
             // Windows whose content follows the clock ask for their repaint
             // (WindowSetRepaintPeriod); the tray flyout shows a live uptime,
             // the network panel link and lease state.
             const bool repaint_due = duetos::drivers::video::WindowRepaintDue(duetos::sched::SchedNowTicks()) ||
                                      duetos::drivers::video::TrayFlyoutIsOpen() ||
                                      duetos::drivers::video::NetPanelIsOpen() ||
+                                     duetos::drivers::video::NotifyNeedsCompose() ||
                                      duetos::i18n::UiNarrationCaptionNeedsCompose();
-            if (telemetry_changed || heads_changed || pty_pumped > 0u || repaint_due || notify_dirty)
+            if (telemetry_changed || heads_changed || pty_pumped > 0u || repaint_due)
             {
                 duetos::drivers::video::CursorHide();
                 duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);

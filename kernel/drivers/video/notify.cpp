@@ -29,6 +29,9 @@ struct ToastState
 
 constinit ToastState g_toast = {};
 
+// The last compose left a toast in the frame.
+constinit bool g_toast_painted = false;
+
 // History ring. Front-loaded: index 0 is the most recent
 // displayed toast, index `count - 1` is the oldest. Pushed on
 // every NotifyShowFor that has non-empty text. Duplicate
@@ -393,8 +396,14 @@ bool NotifyIsActive()
     return g_toast.ttl > 0 && g_toast.len > 0 && arch::TimerTicks() < g_toast.expire_tick;
 }
 
+bool NotifyNeedsCompose()
+{
+    return g_toast_painted || NotifyIsActive();
+}
+
 void NotifyRedraw()
 {
+    g_toast_painted = false;
     if (g_toast.ttl == 0 || g_toast.len == 0)
     {
         return;
@@ -465,6 +474,7 @@ void NotifyRedraw()
         BindNotifyOnce();
         RebindNotifyBounds(layout.box_x, layout.box_y, layout.box_w, layout.box_h, layout.text_x, layout.text_y,
                            layout.text_w, layout.text_h, pal.surface_rgb, pal.border_rgb, pal.ink_rgb);
+        g_toast_painted = true;
     }
     else
     {
@@ -495,6 +505,7 @@ void NotifyRedraw()
 
         Compose compose_ctx{};
         g_notify.PaintAll(compose_ctx);
+        g_toast_painted = true;
     }
 }
 
