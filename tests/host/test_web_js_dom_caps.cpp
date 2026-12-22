@@ -158,8 +158,11 @@ const Case kChargedJs[] = {
     {"endsWith with a long suffix",
      "var s='x'.repeat(60000); var t='x'.repeat(59999); for(var i=0;i<1500;i++) s.endsWith(t); console.log('ran');",
      ""},
-    {"charCodeAt deep in non-ASCII text",
-     "var s='\u00e9'.repeat(60000); for(var i=0;i<1500;i++) s.charCodeAt(59999); console.log('ran');", ""},
+    // A string remembers the character it looked up last, so only a jump walks.
+    {"charCodeAt far apart in non-ASCII text",
+     "var s='\u00e9'.repeat(60000); for(var i=0;i<1500;i++){ s.charCodeAt(59999); s.charCodeAt(30000); } "
+     "console.log('ran');",
+     ""},
     {"trim of blank text", "var s=' '.repeat(60000); for(var i=0;i<1500;i++) s.trim(); console.log('ran');", ""},
     {"Number() of blank text", "var s=' '.repeat(60000); for(var i=0;i<1500;i++) +s; console.log('ran');", ""},
     {"missing key on a wide object",
