@@ -248,6 +248,10 @@ BenchResult RunWakeup(u64 iters)
     g_wakeups = iters;
     return Row(iters);
 }
+BenchResult RunRand(const char*, u64 iters, u64)
+{
+    return Row(iters);
+}
 u64 g_blends = 0;
 void RunBlend(u64 iters)
 {
@@ -272,6 +276,7 @@ bool SchedBenchRun(u32 secs, void (*)(const char*))
 
 namespace duetos::core::shell::internal
 {
+void BenchDisk(u32, char**) {} // has its own limit
 #include "sbl_cmd_bench.inc"
 } // namespace duetos::core::shell::internal
 
@@ -400,6 +405,12 @@ void TestSizesThatRunForMinutesAreRefused()
         g_blends = 0;
         Bench("blend", e.kib);
         EXPECT_EQ(g_blends, e.records);
+    }
+    for (const Edge& e : {Edge{"40000", 40000}, Edge{"40001", 0}})
+    {
+        g.iters = 0;
+        Bench("rand", e.kib);
+        EXPECT_EQ(g.iters, e.records);
     }
     Bench("sched", "61");
     EXPECT_EQ(duetos::core::diag::g_sched_secs, 0u);
