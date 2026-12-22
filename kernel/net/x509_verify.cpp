@@ -13,6 +13,7 @@
 #include "net/x509_ext_vectors.h"
 #include "net/x509_root_store_generated.h"
 #include "net/x509_wave3_vectors.h"
+#include "util/compiler.h"
 #include "util/datetime.h"
 
 /*
@@ -3693,8 +3694,9 @@ void OcspSha1Hash(const u8* data, u32 len, u8 out[20])
     u32 h3 = 0x10325476u;
     u32 h4 = 0xC3D2E1F0u;
 
-    auto rotl = [](u32 x, u32 n) -> u32 { return (x << n) | (x >> (32u - n)); };
-    auto process_block = [&](const u8 block[64])
+    // SHA-1 rotates and adds modulo 2^32. A mark on this function would not reach into the lambdas.
+    auto rotl = [](u32 x, u32 n) DUETOS_NO_SANITIZE_WRAP -> u32 { return (x << n) | (x >> (32u - n)); };
+    auto process_block = [&](const u8 block[64]) DUETOS_NO_SANITIZE_WRAP
     {
         u32 w[80];
         for (u32 i = 0; i < 16; ++i)

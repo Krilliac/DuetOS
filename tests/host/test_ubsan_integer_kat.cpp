@@ -364,8 +364,8 @@ void TestOcsp()
           []
           {
               u8 out[sizeof(k_req_ec_leaf_sha1)];
-              const u32 n = net::x509::BuildOcspRequest(k_ec_leaf, sizeof(k_ec_leaf), k_ec_ca, sizeof(k_ec_ca),
-                                                        nullptr, 0, out, sizeof(out));
+              const u32 n = net::x509::BuildOcspRequest(k_ec_leaf, sizeof(k_ec_leaf), k_ec_ca, sizeof(k_ec_ca), nullptr,
+                                                        0, out, sizeof(out));
               return n == sizeof(out) && std::memcmp(out, k_req_ec_leaf_sha1, n) == 0;
           });
     Check("ocsp response",

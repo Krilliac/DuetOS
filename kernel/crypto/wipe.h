@@ -67,7 +67,8 @@ inline u8 ConstTimeByteEqMask(u8 a, u8 b)
     x = static_cast<u8>(x | static_cast<u8>(x >> 2));
     x = static_cast<u8>(x | static_cast<u8>(x >> 1));
     const u8 is_neq = static_cast<u8>(x & 1u);
-    return ConstTimeBarrierU8(static_cast<u8>(is_neq - 1u));
+    // is_neq - 1 modulo 256, written without a subtraction that wraps.
+    return ConstTimeBarrierU8(static_cast<u8>(is_neq + 0xFFu));
 }
 
 /// Constant-time select: returns `a` when `mask == 0xFF`, `b` when `mask == 0x00`.
