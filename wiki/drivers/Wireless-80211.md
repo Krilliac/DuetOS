@@ -255,10 +255,11 @@ exists in the Wi-Fi layer. See
   Disassoc and SA Query frames are dropped. It is negotiated only for
   drivers that set `verifies_mgmt_protection`, which so far is only the
   test device.
-- **Live driver RX path varies.** ath9k_htc / iwlwifi / rtl88xx
-  driver-side RX completeness is per-driver; the test harness covers
-  the control tier *and* the post-association data plane end-to-end
-  on a software loopback (fake AP + fake gateway).
+- **No hardware driver delivers RX today.** Only software test code
+  (the loopback driver, the mock AP and self-tests) calls the
+  `WirelessDeliver*` entry points. The test harness covers the
+  control tier *and* the post-association data plane end-to-end on
+  the software loopback (fake AP + fake gateway).
 - **Data plane supports CCMP-128 (default) and GCMP-128, 3-address non-QoS frames.**
   `WNetifCipherFromSuite` binds the data plane to the installed pairwise suite
   (`00-0F-AC:4` CCMP-128 default for WPA2/WPA3-Personal, `00-0F-AC:8` GCMP-128,
