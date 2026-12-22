@@ -393,6 +393,12 @@ void TestTransfers(bool https)
     Run(https, InPieces("HTTP/1.1 200 OK\r\nContent-Length: 400000\r\n\r\n", 400000), false);
     EXPECT_TRUE(Said("aaaaaaaa"));
     EXPECT_TRUE(!g_created);
+    EXPECT_TRUE(Said("WGET: LARGER THAN 256 KIB, ONLY THE START IS SHOWN"));
+    EXPECT_TRUE(!Said("pass a dest path")); // which would be refused
+    EXPECT_TRUE(g_exit != 0);
+    Run(https, InPieces("HTTP/1.1 200 OK\r\nContent-Length: 9000\r\n\r\n", 9000), false);
+    EXPECT_TRUE(Said("pass a dest path"));
+    EXPECT_EQ(g_exit, 0);
 
     // A redirect is shown, never saved, whatever its body looks like.
     for (const char* rest : {"Content-Length: 0\r\n\r\n", "Transfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
@@ -408,8 +414,10 @@ void TestTransfers(bool https)
     EXPECT_SAVED("");
 
     // Framing that this client cannot read says nothing about where the body ends.
-    for (const char* framing : {"Content-Length: 10, 10", "Content-Length: ten", "Transfer-Encoding: gzip, chunked",
-                                "Transfer-Encoding: chunkedx"})
+    for (const char* framing :
+         {"Content-Length: 10, 10", "Content-Length: ten", "Content-Length:", "Content-Length: 5\r\nContent-Length: 10",
+          "Content-Length: 000000000000000000000000000000000010", "Transfer-Encoding: gzip, chunked",
+          "Transfer-Encoding: chunkedx"})
     {
         Run(https, {{std::string("HTTP/1.1 200 OK\r\n") + framing + "\r\n\r\n5\r\n01", 0}, kClose});
         EXPECT_FAILED("WGET: UNKNOWN BODY LENGTH, NOTHING SAVED");
