@@ -10,6 +10,7 @@
 
 #include "debug/probes.h"
 #include "drivers/input/i2c_hid.h"
+#include "drivers/input/touchpad_hid.h"
 #include "drivers/input/touchpad_pointer.h"
 #include "drivers/pci/smbus_i2c.h"
 #include "fake_i2c_touchpad.h"
@@ -383,6 +384,207 @@ void TestTapButtonAndScroll()
     rig->ExpectNoFaults();
 }
 
+// -- hybrid reporting: one frame in several reports ------------------------------
+
+struct HybridRig : Rig
+{
+    u32 slots;
+    u32 t = 100;
+    u32 clicks = 0; // button presses
+    u8 pressed = 0; // every button seen down
+    u8 buttons = 0;
+    i32 dx = 0;
+    i32 dz = 0;
+    u32 moves = 0;
+
+    explicit HybridRig(u32 slot_count) : slots(slot_count)
+    {
+        dev.report_desc = TouchpadReportDescriptor(slots);
+        dev.BuildHidDescriptor();
+        EXPECT_TRUE(Start() == I2cHidStartResult::Ok);
+    }
+    I2cHidPollResult PollOnce()
+    {
+        MousePacket out[2] = {};
+        u32 n = 0;
+        const I2cHidPollResult r = pad.Poll(out, &n);
+        for (u32 i = 0; i < n; ++i)
+        {
+            clicks += (out[i].buttons & ~buttons) != 0 ? 1u : 0u;
+            pressed = static_cast<u8>(pressed | out[i].buttons);
+            buttons = out[i].buttons;
+            dx += out[i].dx;
+            dz += out[i].dz;
+            moves += out[i].dx != 0 || out[i].dy != 0 ? 1u : 0u;
+        }
+        return r;
+    }
+    // One frame, 8 ms after the last; `lost` names a report that never arrives.
+    void Frame(const std::vector<Finger>& f, bool button = false, int lost = -1)
+    {
+        const std::vector<Bytes> reports = HybridFrame(f, t, button, slots);
+        t += 80;
+        for (usize i = 0; i < reports.size(); ++i)
+            if (static_cast<int>(i) != lost)
+                dev.input.push_back(reports[i]);
+        for (int i = 0; i < 100 && !dev.input.empty(); ++i)
+            (void)PollOnce();
+        (void)PollOnce(); // and once with nothing waiting
+    }
+};
+
+std::vector<Finger> TwoAt(u32 y)
+{
+    return {{true, 1, 1500, y}, {true, 2, 2300, y}};
+}
+
+void TestHybridScroll()
+{
+    auto rig = std::make_unique<HybridRig>(1u);
+    rig->Frame({{true, 1, 1500, 600}});
+    for (u32 i = 0; i <= 30u; ++i)
+        rig->Frame(TwoAt(600u + i * 40u));
+    EXPECT_EQ(rig->clicks, 0u);
+    EXPECT_TRUE(rig->dz >= 8 && rig->dz <= 10); // as on a pad that reports both at once
+    EXPECT_EQ(rig->moves, 0u);
+    rig->Frame({{false, 1, 1500, 1800}, {false, 2, 2300, 1800}});
+    EXPECT_EQ(rig->clicks, 0u);
+    rig->ExpectNoFaults();
+}
+
+void TestHybridTapAndButton()
+{
+    auto rig = std::make_unique<HybridRig>(1u);
+    rig->Frame(TwoAt(1200));
+    rig->Frame({{false, 1, 1500, 1200}, {false, 2, 2300, 1200}});
+    EXPECT_EQ(rig->clicks, 1u);
+    EXPECT_EQ(rig->pressed, drivers::input::kMouseButtonRight);
+    EXPECT_EQ(rig->buttons, 0u);
+
+    // The button stays down through frames that take two reports each.
+    rig->clicks = 0;
+    for (u32 i = 0; i < 5u; ++i)
+    {
+        rig->Frame(TwoAt(1200), true);
+        EXPECT_EQ(rig->buttons, drivers::input::kMouseButtonRight);
+    }
+    EXPECT_EQ(rig->clicks, 1u);
+    rig->Frame({{false, 1, 1500, 1200}, {false, 2, 2300, 1200}});
+    EXPECT_EQ(rig->buttons, 0u);
+
+    // The second report comes only after a poll that found nothing.
+    rig = std::make_unique<HybridRig>(1u);
+    for (const bool down : {true, false})
+    {
+        for (const Bytes& r : HybridFrame({{down, 1, 1500, 1200}, {down, 2, 2300, 1200}}, rig->t, false, 1u))
+        {
+            EXPECT_EQ(rig->clicks, 0u);
+            rig->dev.input.push_back(r);
+            EXPECT_TRUE(rig->PollOnce() == I2cHidPollResult::Report);
+            EXPECT_TRUE(rig->PollOnce() == I2cHidPollResult::Idle);
+        }
+        rig->t += 80;
+    }
+    EXPECT_EQ(rig->clicks, 1u);
+    EXPECT_EQ(rig->pressed, drivers::input::kMouseButtonRight);
+}
+
+void TestHybridOneFingerLiftsFirst()
+{
+    auto rig = std::make_unique<HybridRig>(1u);
+    for (u32 i = 0; i <= 30u; ++i)
+        rig->Frame(TwoAt(600u + i * 40u));
+    rig->Frame({{false, 1, 1500, 1800}, {true, 2, 2300, 1800}});
+    EXPECT_EQ(rig->moves, 0u);
+    const i32 wheel = rig->dz;
+    // The finger that stayed moves the pointer from where it is, without a jump.
+    for (u32 i = 0; i <= 10u; ++i)
+        rig->Frame({{true, 2, 2300u + i * 30u, 1800}});
+    EXPECT_TRUE(rig->dx >= 50 && rig->dx <= 210);
+    EXPECT_EQ(rig->dz, wheel);
+    rig->Frame({{false, 2, 2600, 1800}});
+    EXPECT_EQ(rig->clicks, 0u);
+}
+
+void TestHybridLostReports()
+{
+    // Any report of a two-finger frame can go missing, the first frame's too.
+    // The frame is dropped, the fingers stay down, the next frame catches up.
+    auto rig = std::make_unique<HybridRig>(1u);
+    rig->Frame({{true, 1, 1500, 600}});
+    for (u32 i = 0; i <= 30u; ++i)
+        rig->Frame(TwoAt(600u + i * 40u), false, i == 0u || i == 10u || i == 11u ? 1 : (i == 3u || i == 20u ? 0 : -1));
+    EXPECT_EQ(rig->clicks, 0u);
+    EXPECT_TRUE(rig->dz >= 8 && rig->dz <= 10);
+    EXPECT_EQ(rig->moves, 0u);
+
+    // The middle report of three is damaged (X beyond its range): what is left
+    // of that frame must not pass for "no fingers".
+    rig = std::make_unique<HybridRig>(1u);
+    rig->Frame({{true, 1, 1500, 1200}});
+    rig->Frame({{true, 1, 1500, 1200}, {true, 2, 0x7000, 1200}, {false, 3, 2300, 1200}});
+    EXPECT_EQ(rig->clicks, 0u);
+    rig->Frame({{false, 1, 1500, 1200}}); // the finger was down all along: a tap
+    EXPECT_EQ(rig->clicks, 1u);
+    EXPECT_EQ(rig->pressed, drivers::input::kMouseButtonLeft);
+
+    // More fingers than a frame may have: the whole frame is dropped, its last
+    // report too, although the finger in that one is up.
+    rig = std::make_unique<HybridRig>(1u);
+    rig->Frame({{true, 1, 1500, 1200}});
+    std::vector<Finger> six;
+    for (u32 i = 1; i <= 6u; ++i)
+        six.push_back({i < 6u, i, 1000u + i * 300u, 1200});
+    rig->Frame(six);
+    EXPECT_EQ(rig->clicks, 0u);
+}
+
+void TestHybridThreeFingersOnTwoSlots()
+{
+    auto rig = std::make_unique<HybridRig>(2u);
+    rig->Frame(TwoAt(1200));
+    for (u32 i = 0; i < 5u; ++i)
+        rig->Frame({{true, 1, 1500, 1200}, {true, 2, 2000, 1200}, {true, 3, 2500, 1200}});
+    EXPECT_EQ(rig->clicks, 0u);
+    EXPECT_EQ(rig->moves, 0u);
+    // Without a frame in progress a count of 0 still means that all are up.
+    rig = std::make_unique<HybridRig>(2u);
+    rig->Frame({{true, 1, 1500, 1200}});
+    rig->Frame({});
+    EXPECT_EQ(rig->clicks, 1u);
+}
+
+// The registry other buses use takes the same reports.
+void TestHybridThroughTheManager()
+{
+    using namespace drivers::input::touchpad;
+    TouchpadHidManager& mgr = GlobalTouchpadHidManager();
+    mgr.Reset();
+    const Bytes desc = TouchpadReportDescriptor(1);
+    u32 id = kInvalidTouchpadDeviceId;
+    EXPECT_TRUE(mgr.RegisterDevice(desc.data(), desc.size(), &id) == PtpParseStatus::Ok);
+    std::vector<CompositorActionKind> seen;
+    u32 t = 100;
+    for (const bool down : {true, false})
+    {
+        for (const Bytes& r : HybridFrame({{down, 1, 1500, 1200}, {down, 2, 2300, 1200}}, t, false, 1u))
+        {
+            CompositorGestureAction a{};
+            (void)mgr.IngestReport(id, r.data() + 2, r.size() - 2u, &a);
+            seen.push_back(a.kind);
+        }
+        t += 80;
+    }
+    EXPECT_EQ(seen.size(), static_cast<usize>(4));
+    EXPECT_TRUE(seen.back() == CompositorActionKind::ClickRight);
+    EXPECT_TRUE(seen[2] == CompositorActionKind::None);
+    TouchpadHidDeviceSnapshot snap{};
+    EXPECT_TRUE(mgr.GetDeviceSnapshot(id, &snap));
+    EXPECT_EQ(snap.reports_ingested, 4u);
+    EXPECT_EQ(snap.reports_rejected, 0u);
+    mgr.Reset();
+}
+
 void TestDamagedReportsAndLoss()
 {
     auto rig = std::make_unique<Rig>();
@@ -452,6 +654,12 @@ int main()
     TestBringUpFailures();
     TestOneFingerMovesThePointer();
     TestTapButtonAndScroll();
+    TestHybridScroll();
+    TestHybridTapAndButton();
+    TestHybridOneFingerLiftsFirst();
+    TestHybridLostReports();
+    TestHybridThreeFingersOnTwoSlots();
+    TestHybridThroughTheManager();
     TestDamagedReportsAndLoss();
     TestInputModeFeature();
     return ::duetos_host_test::finish_main("test_i2c_hid");

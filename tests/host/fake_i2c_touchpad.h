@@ -25,12 +25,13 @@ inline void Bits(Bytes& b, u32 at, u32 n, u32 v)
             b[(at + i) / 8u] = static_cast<u8>(b[(at + i) / 8u] | (1u << ((at + i) % 8u)));
 }
 
-// Report descriptor: touchpad collection (report id 1, two fingers), then the
-// configuration collection with the Input Mode feature (report id 3).
-inline Bytes TouchpadReportDescriptor()
+// Report descriptor: touchpad collection (report id 1) with `slots` finger
+// collections, then the configuration collection with the Input Mode feature
+// (report id 3).
+inline Bytes TouchpadReportDescriptor(u32 slots = 2)
 {
     Bytes d{0x05, 0x0D, 0x09, 0x05, 0xA1, 0x01, 0x85, 0x01};
-    for (int finger = 0; finger < 2; ++finger)
+    for (u32 finger = 0; finger < slots; ++finger)
     {
         const Bytes f{0x05, 0x0D, 0x09, 0x22, 0xA1, 0x02, 0x15, 0x00, 0x25, 0x01, 0x09, 0x47, 0x09,
                       0x42, 0x75, 0x01, 0x95, 0x02, 0x81, 0x02, 0x09, 0x51, 0x25, 0x3F, 0x75, 0x06,
@@ -57,11 +58,11 @@ struct Finger
 };
 
 // The input report as it goes over the wire: length, report id, payload.
-inline Bytes TouchReport(const std::vector<Finger>& fingers, u32 scan_time, bool button)
+inline Bytes TouchReport(const std::vector<Finger>& fingers, u32 scan_time, bool button, u32 slots, u32 contact_count)
 {
-    Bytes p(13, 0);
+    Bytes p(slots * 5u + 3u, 0);
     u32 at = 0;
-    for (u32 i = 0; i < 2u; ++i, at += 40u)
+    for (u32 i = 0; i < slots; ++i, at += 40u)
     {
         if (i >= fingers.size())
             continue;
@@ -72,11 +73,32 @@ inline Bytes TouchReport(const std::vector<Finger>& fingers, u32 scan_time, bool
         Bits(p, at + 8u, 16, f.x);
         Bits(p, at + 24u, 16, f.y);
     }
-    Bits(p, 80, 16, scan_time);
-    Bits(p, 96, 4, static_cast<u32>(fingers.size()));
-    Bits(p, 100, 1, button ? 1u : 0u);
+    Bits(p, at, 16, scan_time);
+    Bits(p, at + 16u, 4, contact_count);
+    Bits(p, at + 20u, 1, button ? 1u : 0u);
     Bytes out{static_cast<u8>(p.size() + 3u), 0x00, 0x01};
     out.insert(out.end(), p.begin(), p.end());
+    return out;
+}
+inline Bytes TouchReport(const std::vector<Finger>& fingers, u32 scan_time, bool button)
+{
+    return TouchReport(fingers, scan_time, button, 2u, static_cast<u32>(fingers.size()));
+}
+
+// Hybrid reporting: a frame with more fingers than one report has slots goes
+// out as several reports with one scan time. The first holds the number of
+// fingers in the whole frame, the others 0.
+inline std::vector<Bytes> HybridFrame(const std::vector<Finger>& fingers, u32 scan_time, bool button, u32 slots)
+{
+    std::vector<Bytes> out;
+    usize i = 0;
+    do
+    {
+        std::vector<Finger> part;
+        for (; i < fingers.size() && part.size() < slots; ++i)
+            part.push_back(fingers[i]);
+        out.push_back(TouchReport(part, scan_time, button, slots, out.empty() ? static_cast<u32>(fingers.size()) : 0u));
+    } while (i < fingers.size());
     return out;
 }
 
