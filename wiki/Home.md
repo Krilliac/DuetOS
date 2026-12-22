@@ -95,7 +95,7 @@ DuetOS is licensed under the terms in [`LICENSE`](../LICENSE).
 | Kernel drivers | 17 |
 | Userland DLLs | 94 |
 | DLL exports (approx) | 5649 |
-| Test files | 1072 |
+| Test files | 1073 |
 | STUB markers | 37 |
 | GAP markers | 333 |
 | Wiki pages | 144 |
