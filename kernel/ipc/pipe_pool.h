@@ -128,6 +128,16 @@ void PipeReleaseWrite(u32 idx);
 bool PipeReadReady(u32 idx);
 bool PipeWriteReady(u32 idx);
 
+/// Change tokens for edge-triggered polling. `*readable` differs from an
+/// earlier sample if since then bytes arrived, a read left bytes behind or the
+/// last writer closed; `*writable` if a transfer left free space or the last
+/// reader closed. Nothing else changes them. 0 for an invalid slot.
+void PipePollTokens(u32 idx, u64* readable, u64* writable);
+
+/// True once every write end is closed (a read returns EOF after the queued
+/// bytes), and for a slot that is not live.
+bool PipeWritersGone(u32 idx);
+
 /// Pipe-to-pipe byte movement inside kernel ring buffers (no user copy).
 ///   PipeSpliceFromPipe: single-iteration consume (moves <= min(len, src_avail, dst_free)).
 ///   PipeTeeFromPipe:    single-iteration peek (copies without advancing src tail/count).

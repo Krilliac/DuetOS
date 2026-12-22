@@ -789,6 +789,26 @@ bool PipeWriteReady(u32 idx)
     return p.in_use && !p.closing && (p.count < kPipeBufBytes || p.read_refs == 0);
 }
 
+void PipePollTokens(u32 idx, u64* readable, u64* writable)
+{
+    *readable = 0;
+    *writable = 0;
+    if (idx >= kPipePoolCap)
+        return;
+    PipeLockGuard guard(g_pipe_lock);
+    *readable = WaitSequenceSnapshotLocked(&g_pipe_pool[idx].read_sequence);
+    *writable = WaitSequenceSnapshotLocked(&g_pipe_pool[idx].write_sequence);
+}
+
+bool PipeWritersGone(u32 idx)
+{
+    if (idx >= kPipePoolCap)
+        return true;
+    PipeLockGuard guard(g_pipe_lock);
+    const Pipe& p = g_pipe_pool[idx];
+    return !p.in_use || p.write_refs == 0;
+}
+
 namespace
 {
 

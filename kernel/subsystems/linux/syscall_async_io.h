@@ -49,7 +49,9 @@ void EpollRelease(u32 idx);
 //   - regular file: always readable (cursor can advance)
 //   - timerfd: expirations > 0
 //   - signalfd: matching process-pending signal bits
-// Returns the EPOLLIN bit (0x1) when readable; 0 otherwise.
+//   - inotify: events queued
+// Returns the ready subset of `interest_mask` (EPOLLIN / EPOLLOUT /
+// EPOLLRDHUP), plus EPOLLERR / EPOLLHUP whenever they hold.
 u32 LinuxFdEpollReady(const core::LinuxFdAcquired& acquired, u32 interest_mask, core::Process* signal_owner);
 
 } // namespace duetos::subsystems::linux::internal

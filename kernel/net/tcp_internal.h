@@ -136,6 +136,7 @@ struct Tcb
     u32 backlog_head;
     u32 backlog_tail;
     u32 backlog_ring[kListenBacklogMax];
+    u32 backlog_arrivals; // children ever queued: the poll token (PollTokensRead)
     sched::WaitQueue accept_wq;
 
     // Child connections track their parent listener so the state

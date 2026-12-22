@@ -1454,6 +1454,20 @@ bool SocketFdHangup(u32 idx)
     return ::duetos::net::SocketPeerClosed(idx);
 }
 
+void SocketFdPollTokens(u32 idx, u64* in, u64* out)
+{
+    ::duetos::net::SocketPollState state{};
+    (void)::duetos::net::SocketPollStateRead(idx, &state);
+    *in = state.in;
+    *out = state.out;
+}
+
+bool SocketFdPeerFinished(u32 idx)
+{
+    ::duetos::net::SocketPollState state{};
+    return !::duetos::net::SocketPollStateRead(idx, &state) || state.peer_finished;
+}
+
 // =============================================================
 // recvmmsg / sendmmsg — vector forms over the scalar helpers.
 // =============================================================

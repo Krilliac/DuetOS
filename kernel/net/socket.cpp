@@ -270,6 +270,7 @@ bool PushIpDgramLocked(Socket& target, Ipv4Address src_ip, const Ipv6Address& sr
     SocketDgram& d = target.udp_rx[target.udp_head];
     target.udp_head = (target.udp_head + 1) % kSocketUdpRxQueueCap;
     ++target.udp_count;
+    ++target.poll_arrivals;
     d.src_ip = src_ip;
     d.src_ip6 = src_ip6;
     d.is_ipv6 = is_ipv6;
@@ -1707,6 +1708,7 @@ bool SocketConnect(u32 idx, Ipv4Address peer_ip, u16 peer_port)
         as.loopback_pipe_send_idx = s2c_pipe;
         as.loopback_pipe_recv_idx = c2s_pipe;
         g_pool[listener_idx].loopback_pending_accept_idx = accepted_idx;
+        ++g_pool[listener_idx].poll_arrivals;
         sched::WaitQueueWakeAll(&g_pool[listener_idx].accept_wq);
         ++g_stats.connects;
         sync::SpinLockRelease(g_sock_lock, flags);
@@ -2817,6 +2819,58 @@ bool SocketPeerClosed(u32 idx)
     return false;
 }
 
+bool SocketPollStateRead(u32 idx, SocketPollState* out)
+{
+    *out = {};
+    SocketOperationPin pin(idx);
+    if (!pin)
+        return false;
+    LoopbackPipeOpGuard recv_pipe;
+    LoopbackPipeOpGuard send_pipe;
+    SocketSnapshot state;
+    {
+        sync::SpinLockGuard guard(g_sock_lock);
+        Socket& s = pin.mutable_socket();
+        if (!s.in_use || s.closing)
+            return false;
+        state = SnapshotSocketLocked(s);
+        out->in = u64(s.poll_arrivals) << 32;
+        if (s.type == kSocketTypeStream && !s.listening && s.loopback_paired)
+        {
+            (void)recv_pipe.AcquireLocked(s, LoopbackPipeDir::Recv);
+            (void)send_pipe.AcquireLocked(s, LoopbackPipeDir::Send);
+        }
+    }
+    if (state.type != kSocketTypeStream)
+        return true;
+    if (state.listening)
+    {
+        out->in += tcp::PollTokensRead(state.tcb).in + tcp::PollTokensRead(state.tcb6).in;
+        return true;
+    }
+    // Our own SHUT_RD, or a retired TCB that ReconcileRetiredStreamTcb has already taken off the socket.
+    out->peer_finished = (state.shutdown_flags & 0x1) != 0;
+    if (state.loopback_paired)
+    {
+        u64 unused = 0;
+        if (recv_pipe)
+        {
+            ::duetos::ipc::PipePollTokens(recv_pipe.pipe_idx(), &out->in, &unused);
+            out->peer_finished = ::duetos::ipc::PipeWritersGone(recv_pipe.pipe_idx());
+        }
+        if (send_pipe)
+            ::duetos::ipc::PipePollTokens(send_pipe.pipe_idx(), &unused, &out->out);
+    }
+    else if (state.connected && state.tcb != tcp::kInvalidTcbId)
+    {
+        const tcp::PollTokens tokens = tcp::PollTokensRead(state.tcb);
+        out->in = tokens.in;
+        out->out = tokens.out;
+        out->peer_finished |= tokens.peer_finished;
+    }
+    return true;
+}
+
 i32 SocketUnixPeerOf(u32 idx)
 {
     if (idx >= kSocketPoolCap)
@@ -3053,6 +3107,7 @@ bool SocketConnectUnix(u32 idx, const char* path, u32 path_len)
     for (u32 i = 0; i < ls.unix_path_len && i < kSocketUnixPathCap; ++i)
         as.unix_path[i] = ls.unix_path[i];
     ls.loopback_pending_accept_idx = accepted_idx;
+    ++ls.poll_arrivals;
     sched::WaitQueueWakeAll(&ls.accept_wq);
     ++g_stats.connects;
     sync::SpinLockRelease(g_sock_lock, flags);
@@ -3118,6 +3173,7 @@ i64 SocketSendUnixDgram(u32 idx, const char* dst_path, u32 dst_path_len, const u
         SocketDgram& d = target.udp_rx[target.udp_head];
         target.udp_head = (target.udp_head + 1) % kSocketUdpRxQueueCap;
         ++target.udp_count;
+        ++target.poll_arrivals;
         d.src_ip = {};
         d.src_ip6 = {};
         d.src_port = 0;
@@ -3629,6 +3685,7 @@ bool SocketConnectV6(u32 idx, const Ipv6Address& peer_ip6, u16 peer_port)
         as.loopback_pipe_recv_idx = c2s_pipe;
 
         g_pool[listener_idx].loopback_pending_accept_idx = accepted_idx;
+        ++g_pool[listener_idx].poll_arrivals;
         sched::WaitQueueWakeAll(&g_pool[listener_idx].accept_wq);
         ++g_stats.connects;
         sync::SpinLockRelease(g_sock_lock, flags);

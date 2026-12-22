@@ -982,6 +982,7 @@ bool NotifyParentAccept(Tcb& child)
     parent->backlog_ring[parent->backlog_head] = MakeId(u32(&child - &g_tcbs[0]), child.generation);
     parent->backlog_head = (parent->backlog_head + 1) % kListenBacklogMax;
     ++parent->backlog_count;
+    ++parent->backlog_arrivals;
     // The child graduates from half-open to accept-queued, so it stops
     // counting against the SYN backlog. The full-queue path above drops
     // the child, and DropTcb releases the half-open accounting there.

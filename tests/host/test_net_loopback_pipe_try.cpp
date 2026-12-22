@@ -37,6 +37,9 @@ constexpr u32 kFakeRingCap = 16;
 struct FakePipe
 {
     bool live = false;
+    bool writers_gone = false;
+    u64 wrote = 0; // successful transfers, standing in for the pool's change tokens
+    u64 read = 0;
     std::string ring;
 };
 
@@ -93,6 +96,7 @@ i64 FakeReadKernel(u32 idx, u8* dst, u64 len, bool nonblocking)
     const u64 n = (len < p->ring.size()) ? len : p->ring.size();
     std::memcpy(dst, p->ring.data(), static_cast<std::size_t>(n));
     p->ring.erase(0, static_cast<std::size_t>(n));
+    ++p->read;
     return static_cast<i64>(n);
 }
 i64 FakeWriteKernel(u32 idx, const u8* src, u64 len, bool nonblocking)
@@ -112,6 +116,7 @@ i64 FakeWriteKernel(u32 idx, const u8* src, u64 len, bool nonblocking)
     const u64 room = kFakeRingCap - p->ring.size();
     const u64 n = (len < room) ? len : room;
     p->ring.append(reinterpret_cast<const char*>(src), static_cast<std::size_t>(n));
+    ++p->wrote;
     return static_cast<i64>(n);
 }
 } // namespace
@@ -139,7 +144,10 @@ void PipeReleaseRead(u32 idx)
 void PipeReleaseWrite(u32 idx)
 {
     if (idx < kFakePipes)
+    {
         g_pipes[idx].live = false;
+        g_pipes[idx].writers_gone = true;
+    }
 }
 // The probe sees the ring as it is; a competitor then drains it.
 bool PipeReadReady(u32 idx)
@@ -162,6 +170,15 @@ bool PipeWriteReady(u32 idx)
     if (g_competitor)
         p->ring.resize(kFakeRingCap, 'C');
     return ready;
+}
+void PipePollTokens(u32 idx, u64* readable, u64* writable)
+{
+    *readable = g_pipes[idx].wrote;
+    *writable = g_pipes[idx].read;
+}
+bool PipeWritersGone(u32 idx)
+{
+    return g_pipes[idx].writers_gone;
 }
 } // namespace duetos::ipc
 
@@ -289,6 +306,47 @@ void TestRecvNeverParks()
     ClosePair(pr);
 }
 
+SocketPollState PollState(i32 idx)
+{
+    SocketPollState state{};
+    CHECK(SocketPollStateRead(static_cast<u32>(idx), &state));
+    return state;
+}
+
+// g-linux-events: each side's tokens come from its own two pipes, a waiting
+// connection changes the listener's, and the peer's SHUT_WR is reported.
+void TestPollStateOfAPair()
+{
+    const i32 idle = SocketAlloc(kSocketDomainInet, kSocketTypeStream);
+    CHECK(SocketBind(static_cast<u32>(idle), Ipv4Address{{127, 0, 0, 1}}, 40605));
+    CHECK(SocketListen(static_cast<u32>(idle), 1));
+    const u64 before_connect = PollState(idle).in;
+    const i32 caller = SocketAlloc(kSocketDomainInet, kSocketTypeStream);
+    CHECK(!PollState(caller).peer_finished);
+    CHECK(SocketConnect(static_cast<u32>(caller), Ipv4Address{{127, 0, 0, 1}}, 40605));
+    CHECK(PollState(idle).in != before_connect);
+    SocketRelease(static_cast<u32>(caller));
+    SocketRelease(static_cast<u32>(idle));
+
+    const Pair pr = MakePair(40606);
+    if (pr.server < 0)
+        return;
+    Reset();
+    const SocketPollState server = PollState(pr.server);
+    const SocketPollState client = PollState(pr.client);
+    CHECK(!server.peer_finished && !client.peer_finished);
+    const u8 msg[2] = {'h', 'i'};
+    CHECK(SocketSendStreamNonblocking(static_cast<u32>(pr.client), msg, sizeof(msg)) == 2);
+    CHECK(PollState(pr.server).in != server.in && PollState(pr.server).out == server.out);
+    CHECK(PollState(pr.client).in == client.in && PollState(pr.client).out == client.out);
+    u8 buf[4] = {};
+    CHECK(SocketRecvStreamNonblocking(static_cast<u32>(pr.server), buf, sizeof(buf)) == 2);
+    CHECK(PollState(pr.client).out != client.out && PollState(pr.client).in == client.in);
+    CHECK(SocketShutdown(static_cast<u32>(pr.client), 1));
+    CHECK(PollState(pr.server).peer_finished && !PollState(pr.client).peer_finished);
+    ClosePair(pr);
+}
+
 // DP-03: SO_RCVTIMEO bounds a loopback recv too (it parked in the blocking
 // pipe read and never came back).
 void TestRecvTimeoutBoundsLoopback()
@@ -389,6 +447,7 @@ int main()
     NetStackInit();
     TestSendNeverParks();
     TestRecvNeverParks();
+    TestPollStateOfAPair();
     TestRecvTimeoutBoundsLoopback();
     TestSendTimeoutBoundsLoopback();
     TestRecvTimeoutBoundsDatagram();

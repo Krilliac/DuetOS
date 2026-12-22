@@ -19210,3 +19210,16 @@ Rejected:
 - A user-mode poll loop for timeouts: it would leave `ws2_32` callers, which share the kernel socket, unbounded.
 - Infinite WinINet defaults: a silent server would hang every program that sets no timeout.
 - Reading a timeout value as signed: it refused `INFINITE`.
+
+### epoll edges come from per-object change tokens (2026-12-21, g-linux-events)
+
+`EPOLLET` compares two tokens per object (readable side, writable side) that change with every arrival and every
+transfer that leaves the object ready. A watch keeps the tokens of its last report under the epoll table lock.
+
+Rejected:
+- Reporting only a 0 to 1 change of the ready bits: data that arrives before the old data is read, or between a
+  program's draining read and its next `epoll_wait`, would never be reported and the program would hang.
+- Treating every wake of the shared poll queue as an edge: one busy descriptor would make every idle one report.
+- Linux's exact rule (arrivals only): `read` and `write` move at most one staging buffer here, so programs that
+  take a short count for "drained" (tokio, mio) would wait for an event that never comes.
+- Accepting `EPOLLEXCLUSIVE` and ignoring it: a program cannot tell; after `-EINVAL` it registers plainly.

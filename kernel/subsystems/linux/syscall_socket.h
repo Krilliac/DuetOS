@@ -48,5 +48,9 @@ void SocketFdRelease(u32 idx);
 bool SocketFdReadReady(u32 idx);
 bool SocketFdWriteReady(u32 idx);
 bool SocketFdHangup(u32 idx);
+// Edge-trigger tokens (epoll_trigger.h) and EPOLLRDHUP: the peer has stopped
+// sending, even if its last bytes are still unread.
+void SocketFdPollTokens(u32 idx, u64* in, u64* out);
+bool SocketFdPeerFinished(u32 idx);
 
 } // namespace duetos::subsystems::linux::internal
