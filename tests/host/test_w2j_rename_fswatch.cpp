@@ -528,7 +528,12 @@ bool Fat32LookupPath(const Volume* v, const char* path, DirEntry* out)
 }
 bool Fat32DeleteAtPath(const Volume* v, const char* path)
 {
-    return FatTree(v).erase(path) != 0;
+    FakeTree& t = FatTree(v);
+    auto it = t.find(path);
+    if (it == t.end() || it->second.dir)
+        return false; // a file delete never removes a directory
+    t.erase(it);
+    return true;
 }
 bool Fat32MkdirAtPath(const Volume* v, const char* path)
 {
@@ -1181,6 +1186,10 @@ void TestWatchVolumeScopingFat32()
     EXPECT_EQ(MkdirCanonical(&g_proc, "/fa/d", 0777), 0);
     ExpectScoped(va, vb, "/d");
     g_events.clear();
+    // unlink(2) refuses a directory by name and says why.
+    EXPECT_EQ(UnlinkCanonical(&g_proc, "/fa/d"), kEISDIR);
+    EXPECT_EQ(UnlinkCanonical(&g_proc, "/fa/none"), kENOENT);
+    EXPECT_EQ(g_events.size(), 0u);
     EXPECT_EQ(RmdirCanonical(&g_proc, "/fa/d"), 0);
     ExpectScoped(va, vb, "/d");
 
