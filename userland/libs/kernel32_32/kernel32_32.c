@@ -42,6 +42,8 @@
 
 __declspec(dllexport) WIN32_NORETURN void __stdcall ExitProcess(UINT uExitCode)
 {
+    /* GAP: ends only the calling thread; a multithreaded PE32 stays alive —
+     * revisit when SYS_PROCESS_TERMINATE accepts the 32-bit self handle. */
     /* SYS_EXIT does not return; the kernel destroys the task and
      * never resumes user mode. The ud2 is unreachable but keeps
      * the compiler from inserting a fallthrough into whatever

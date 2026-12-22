@@ -11,6 +11,7 @@
 #ifndef DUETOS_NTDLL32_HOST_TEST
 #include "../common/duet32_syscall.h"
 #endif
+#include "../common/duet_handle_bands.h"
 
 typedef unsigned char BYTE;
 typedef unsigned short WORD;
@@ -895,10 +896,8 @@ __declspec(dllexport) NTSTATUS __stdcall NtWaitForSingleObject(HANDLE h, BOOLEAN
         nr = 54; /* SYS_THREAD_WAIT */
     else if (low > 0x500u && low < 0x540u)
         nr = 53; /* SYS_SEM_WAIT */
-    else if ((raw >> 12) != 0u && low >= 0x700u && low < 0x708u)
-        nr = 48; /* process: SYS_WAIT_MULTI */
-    else if ((raw >= 0x800u && raw < 0x808u) || raw >= 0xFFFFFFFEu)
-        nr = 48; /* thread of another process; current process / thread */
+    else if (duet_is_process_handle(raw) || duet_is_foreign_thread_handle(raw) || raw >= 0xFFFFFFFEu)
+        nr = 48; /* process, thread of another process, current process / thread: SYS_WAIT_MULTI */
     int rv = nr == 48 ? duet_syscall4(48, 1u, (ULONG)&h, 0u, ms) : duet_syscall2(nr, (ULONG)h, ms);
     if (rv < 0)
         return STATUS_INVALID_HANDLE;

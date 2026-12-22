@@ -157,7 +157,7 @@ bool ProcessMayDebug(const Process* caller, const Process* target)
     return DebugAccessAllowed(c, c, t, t, 1ULL << static_cast<u32>(kCapDebug));
 }
 
-Process* ProcessLookupWin32ProcessHandleRetained(Process*, u64 handle)
+Process* ProcessLookupWin32ProcessHandleRetained(Process*, u64 handle, bool*)
 {
     return handle == kForeignHandle ? g_m.foreign : nullptr;
 }

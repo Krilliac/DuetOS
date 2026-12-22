@@ -313,6 +313,24 @@ u64 LookupThreadHandleTid(Process* caller, u64 handle)
     return 0;
 }
 
+// TID behind a foreign-thread handle that the spawn syscall minted for the
+// caller's own child; 0 for any other handle. Reads the row and its flag under
+// one lock hold so a concurrent close/reopen cannot mix the two.
+u64 SpawnedChildThreadTid(Process* caller, u64 handle)
+{
+    if (caller == nullptr || handle < Process::kWin32ForeignThreadBase ||
+        handle >= Process::kWin32ForeignThreadBase + Process::kWin32ForeignThreadCap)
+    {
+        return 0;
+    }
+    const u64 idx = util::MaskedIndex(handle - Process::kWin32ForeignThreadBase, Process::kWin32ForeignThreadCap);
+    const sync::IrqFlags flags = sync::SpinLockAcquire(caller->win32_thread_lock);
+    const auto& row = caller->win32_foreign_threads[idx];
+    const u64 tid = (row.in_use && row.spawned_child) ? row.tid : 0;
+    sync::SpinLockRelease(caller->win32_thread_lock, flags);
+    return tid;
+}
+
 // Result of re-checking debug authority over the Process that owns a TID.
 //   Allowed - owner is the caller, or ProcessMayDebug(caller, owner) holds.
 //   Denied  - owner is live but the subset rule refuses, or the owner is
@@ -338,7 +356,8 @@ enum class ThreadOwnerAccess : u8
 // when the TID has no live user owner so an exited thread behind a valid
 // handle surfaces as STATUS_INVALID_HANDLE / already-dead rather than as an
 // authority denial.
-ThreadOwnerAccess ThreadOwnerMayBeDebugged(Process* caller, u64 tid, Process** out_owner = nullptr)
+ThreadOwnerAccess ThreadOwnerMayBeDebugged(Process* caller, u64 tid, Process** out_owner = nullptr,
+                                           bool own_child = false)
 {
     if (out_owner != nullptr)
         *out_owner = nullptr;
@@ -355,7 +374,8 @@ ThreadOwnerAccess ThreadOwnerMayBeDebugged(Process* caller, u64 tid, Process** o
     ScopedProcessRuntimeAccess owner_runtime(owner);
     if (!owner_runtime)
         return ThreadOwnerAccess::Denied;
-    if (!ProcessMayDebug(caller, owner))
+    // A creator resuming its own child needs the subset rule, not kCapDebug.
+    if (!(own_child ? ProcessMayControlChild(caller, owner) : ProcessMayDebug(caller, owner)))
         return ThreadOwnerAccess::Denied;
     if (out_owner != nullptr)
         *out_owner = owner_ref.Detach();
@@ -1666,18 +1686,24 @@ void SyscallDispatch(arch::TrapFrame* frame)
             // dropped: the outer cancellation boundary exits this task, and
             // any error path through "failed to kill a sibling"
             // would have no caller left to receive it.
+            // Same "exit rc" line as SYS_EXIT: ExitProcess and the CRT exit
+            // calls arrive here, and boot smokes assert on it.
+            LogWithValue(LogLevel::Info, "sys", "exit rc", exit_code);
             sched::SchedRequestCurrentExit(sched::KillReason::ExplicitExit, exit_code);
             (void)sched::SchedKillByProcess(caller, exit_code);
             frame->rax = kStatusSuccess;
             return;
         }
-        if (!ProcessHasCap(caller, kCapDebug))
+        // The handle CreateProcess returned for the caller's own child needs no
+        // debug capability; every other handle does.
+        bool creator = false;
+        ScopedProcessRef target_ref(ProcessLookupWin32ProcessHandleRetained(caller, handle, &creator));
+        if (!creator && !ProcessHasCap(caller, kCapDebug))
         {
             RecordSandboxDenial(kCapDebug);
             frame->rax = kStatusAccessDenied;
             return;
         }
-        ScopedProcessRef target_ref(ProcessLookupWin32ProcessHandleRetained(caller, handle));
         Process* target = target_ref.Get();
         if (target == nullptr)
         {
@@ -1685,7 +1711,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
             return;
         }
         // Killing a more-privileged process is a privileged effect.
-        if (!ProcessMayDebug(caller, target))
+        if (!(creator ? ProcessMayControlChild(caller, target) : ProcessMayDebug(caller, target)))
         {
             frame->rax = kStatusAccessDenied;
             return;
@@ -1807,28 +1833,40 @@ void SyscallDispatch(arch::TrapFrame* frame)
         const u64 user_retlen = frame->r8;
         constexpr u64 kCurrentProcess = static_cast<u64>(-1);
         constexpr u64 kProcessBasicInformation = 0;
+        constexpr u64 kProcessTimesClass = 4;
         ScopedProcessRef target_ref;
         Process* target = caller;
+        bool expose_peb = true;
         if (handle != kCurrentProcess)
         {
-            if (!ProcessHasCap(caller, kCapDebug))
+            bool creator = false;
+            target_ref.Reset(ProcessLookupWin32ProcessHandleRetained(caller, handle, &creator));
+            target = target_ref.Get();
+            // A creator may always read its child's exit status and times,
+            // like the wait: no kCapDebug and no subset rule, so a child
+            // elevated after spawn still reports how it ended (the PEB address
+            // stays hidden). Every other class and handle keeps the debug gate.
+            const bool creator_class =
+                creator && (info_class == kProcessBasicInformation || info_class == kProcessTimesClass);
+            const bool has_debug = ProcessHasCap(caller, kCapDebug);
+            if (!has_debug && !creator_class)
             {
                 RecordSandboxDenial(kCapDebug);
                 frame->rax = kStatusAccessDenied;
                 return;
             }
-            target_ref.Reset(ProcessLookupWin32ProcessHandleRetained(caller, handle));
-            target = target_ref.Get();
             if (target == nullptr)
             {
                 frame->rax = kStatusInvalidHandle;
                 return;
             }
-            if (!ProcessMayDebug(caller, target))
+            const bool may_debug = has_debug && ProcessMayDebug(caller, target);
+            if (!may_debug && !creator_class)
             {
                 frame->rax = kStatusAccessDenied;
                 return;
             }
+            expose_peb = may_debug;
         }
         // NT ProcessInformationClass constants.
         constexpr u64 kProcessTimes = 4;
@@ -1918,7 +1956,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
             };
             ProcessBasicInfo info{};
             info.exit_status = core::ProcessWin32ExitCodeSnapshot(target);
-            info.peb_base = target->user_gs_base;
+            info.peb_base = expose_peb ? target->user_gs_base : 0;
             info.affinity_mask = 1; // single-CPU v0
             info.base_priority = 8; // NORMAL_PRIORITY_CLASS midpoint
             info.unique_pid = target->pid;
@@ -4313,6 +4351,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
                 {
                     idx = i;
                     caller->win32_foreign_threads[idx].in_use = true;
+                    caller->win32_foreign_threads[idx].spawned_child = false;
                     caller->win32_foreign_threads[idx].tid = target_tid;
                     break;
                 }
@@ -4340,8 +4379,11 @@ void SyscallDispatch(arch::TrapFrame* frame)
         // foreign-thread path is the dangerous one, but gating on
         // the local-only path is harmless (a process can already
         // self-DoS by other means).
+        // Exception: resuming the primary thread of a child the caller spawned
+        // (CreateProcess CREATE_SUSPENDED + ResumeThread) needs no kCapDebug.
         Process* caller = CurrentProcess();
-        if (caller == nullptr || !ProcessHasCap(caller, kCapDebug))
+        const u64 child_tid = num == SYS_THREAD_RESUME ? SpawnedChildThreadTid(caller, frame->rdi) : 0;
+        if (caller == nullptr || (child_tid == 0 && !ProcessHasCap(caller, kCapDebug)))
         {
             if (caller != nullptr)
             {
@@ -4350,13 +4392,13 @@ void SyscallDispatch(arch::TrapFrame* frame)
             frame->rax = static_cast<u64>(-1);
             return;
         }
-        const u64 target_tid = LookupThreadHandleTid(caller, frame->rdi);
+        const u64 target_tid = child_tid != 0 ? child_tid : LookupThreadHandleTid(caller, frame->rdi);
         if (target_tid == 0)
         {
             frame->rax = static_cast<u64>(-1);
             return;
         }
-        if (ThreadOwnerMayBeDebugged(caller, target_tid) != ThreadOwnerAccess::Allowed)
+        if (ThreadOwnerMayBeDebugged(caller, target_tid, nullptr, child_tid != 0) != ThreadOwnerAccess::Allowed)
         {
             frame->rax = static_cast<u64>(-1);
             return;

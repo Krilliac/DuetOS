@@ -28,6 +28,7 @@
  *     SRWLOCK:          [lock+0] owner TID (0 = unheld)
  */
 
+#include "../common/duet_handle_bands.h"
 #include "kernel32_32_internal.h"
 #include "../kernel32/kernel32_wpath.h"
 
@@ -337,11 +338,7 @@ __declspec(dllexport) DWORD __stdcall GetTickCount(void);
  * pseudo-handles have no single-object wait syscall. */
 static int duet32_is_multi_only_handle(unsigned handle)
 {
-    if (handle >= 0xFFFFFFFEu)
-        return 1;
-    const unsigned low_tag = handle & DUET_KOBJECT_TAG_MASK;
-    return (handle <= DUET_KOBJECT_POSITIVE_MAX && (handle >> 12) != 0 && low_tag >= 0x700u && low_tag < 0x708u) ||
-           (handle >= 0x800u && handle < 0x808u);
+    return handle >= 0xFFFFFFFEu || duet_is_process_handle(handle) || duet_is_foreign_thread_handle(handle);
 }
 
 /* SYS_WAIT_MULTI reads a PE32 caller's array as 4-byte handles. `mode` is 0

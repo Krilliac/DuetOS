@@ -1,5 +1,8 @@
 #include "ntdll_internal.h"
+
+#include "../common/duet_handle_bands.h"
 #include "../common/duet_nt_object_name.h"
+#include "../common/duet_process_exit.h"
 
 /*
  * userland/libs/ntdll/ntdll.c
@@ -72,7 +75,7 @@ __declspec(dllexport) NTSTATUS NtReturnNotImpl(void)
  *
  * Native syscall bindings (same as kernel32.dll's Win32 calls —
  * Nt* is just the NT ABI underneath):
- *   SYS_EXIT         = 0  — NtTerminateProcess / Thread / NtContinue
+ *   SYS_EXIT         = 0  — NtTerminateThread on self
  *   SYS_YIELD        = 3  — NtYieldExecution
  *   SYS_FILE_CLOSE   = 22 — NtClose
  *   SYS_VM_ALLOCATE  = 148 — NtAllocateVirtualMemory
@@ -232,9 +235,8 @@ __declspec(dllexport) NTDLL_NORETURN NTSTATUS NtContinue(void* context, BOOL bTe
     (void)bTestAlert;
     if (context != (void*)0)
         RtlRestoreContext(context, (void*)0); /* noreturn */
-    /* Null context: nothing to resume — terminate. */
-    __asm__ volatile("int $0x80" : : "a"((long long)0), "D"((long long)0));
-    DUET_USER_TRAP_UNREACHABLE();
+    /* Null context: nothing to resume — terminate the process. */
+    duet_process_fatal_exit(0);
 }
 
 /* NtAllocateVirtualMemory — honours hProcess (NtCurrentProcess()
@@ -364,8 +366,8 @@ __declspec(dllexport) NTSTATUS NtReleaseMutant(HANDLE h, long* previous_count)
  * Without a name NtCreateMutant forwards to SYS_MUTEX_CREATE. With one,
  * it and NtOpenMutant go to SYS_NAMED_KOBJ_OPEN_OR_CREATE (185), the
  * same table that kernel32 CreateMutexW uses.
- * OBJECT_ATTRIBUTES->ObjectName carries the UNICODE_STRING; ASCII
- * subset only (matches kernel32 CreateMutexW path). An absolute path
+ * OBJECT_ATTRIBUTES->ObjectName carries the UNICODE_STRING; units
+ * up to 0xFF are bytes, as in kernel32 CreateMutexW. An absolute path
  * ("\Sessions\1\BaseNamedObjects\X") names the Win32 object "X".
  * ------------------------------------------------------------------ */
 
@@ -583,8 +585,7 @@ __declspec(dllexport) NTSTATUS NtWaitForSingleObject(HANDLE h, BOOL bAlertable, 
         syscall_num = 53; /* SYS_SEM_WAIT */
     else if (handle >= 0x400 && handle < 0x440)
         syscall_num = 54; /* SYS_THREAD_WAIT */
-    else if ((opaque_kobj && low_tag >= 0x700ULL && low_tag < 0x708ULL) || (handle >= 0x800 && handle < 0x808) ||
-             handle >= ~1ULL)
+    else if (duet_is_process_handle(handle) || duet_is_foreign_thread_handle(handle) || handle >= ~1ULL)
         syscall_num = 48; /* process, foreign thread, current process / thread: SYS_WAIT_MULTI only */
     else
         return NTSTATUS_SUCCESS; /* Unknown — pseudo-signal. */

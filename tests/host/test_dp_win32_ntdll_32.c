@@ -201,9 +201,12 @@ static int duet_syscall3(unsigned nr, unsigned long long a1, unsigned long long 
         return mock_sys_registry(3, a1, a2, a3, 0, 0, 0);
     return 0;
 }
+static int g_wait_multi_calls = 0;
 static int duet_syscall4(unsigned nr, unsigned long long a1, unsigned long long a2, unsigned long long a3,
                          unsigned long long a4)
 {
+    if (nr == 48u) /* SYS_WAIT_MULTI */
+        ++g_wait_multi_calls;
     if (nr == 130u)
         return mock_sys_registry(4, a1, a2, a3, a4, 0, 0);
     return 0;
@@ -228,6 +231,23 @@ static int duet_syscall6(unsigned nr, unsigned long long a1, unsigned long long 
 #include "../../userland/libs/ntdll_32/ntdll_32.c"
 #undef __stdcall
 #undef __declspec
+
+/* Every row of the process and foreign-thread tables waits in the kernel; a
+ * slot-only process value and the value after each band do not. */
+static void test_ntdll32_wait_covers_whole_handle_bands(void)
+{
+    const long long poll = 0;
+    g_wait_multi_calls = 0;
+    W2A_EXPECT(NtWaitForSingleObject((HANDLE)0x1700ULL, 0, &poll) == STATUS_SUCCESS);
+    W2A_EXPECT(NtWaitForSingleObject((HANDLE)0x171FULL, 0, &poll) == STATUS_SUCCESS);
+    W2A_EXPECT(NtWaitForSingleObject((HANDLE)0x800ULL, 0, &poll) == STATUS_SUCCESS);
+    W2A_EXPECT(NtWaitForSingleObject((HANDLE)0x81FULL, 0, &poll) == STATUS_SUCCESS);
+    W2A_EXPECT(g_wait_multi_calls == 4);
+    (void)NtWaitForSingleObject((HANDLE)0x700ULL, 0, &poll);
+    (void)NtWaitForSingleObject((HANDLE)0x1720ULL, 0, &poll);
+    (void)NtWaitForSingleObject((HANDLE)0x820ULL, 0, &poll);
+    W2A_EXPECT(g_wait_multi_calls == 4);
+}
 
 static void test_ntdll32_registry_abi(void)
 {
@@ -438,6 +458,7 @@ static void test_ntdll32_nt_paths(void)
 
 int main(void)
 {
+    test_ntdll32_wait_covers_whole_handle_bands();
     test_ntdll32_registry_abi();
     test_ntdll32_named_objects();
     test_ntdll32_nt_paths();

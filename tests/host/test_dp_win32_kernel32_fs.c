@@ -18,6 +18,7 @@ static int g_setmode_calls = 0;
 static int g_spawn_calls = 0;
 static int g_qattr_truncated_hits = 0;
 static char g_allow_dir_kpath[256];
+static long long g_spawn_flags_seen = 0;
 
 static long long DirOpenSyscall(const char* path)
 {
@@ -92,7 +93,6 @@ static long long k32_fs_sys_spawn(const char* path, long long spawn_flags, int h
                                   long long want_thread, struct ProcessSpawnThreadOut_t* thread_out)
 {
     (void)path;
-    (void)spawn_flags;
     (void)have_bundle;
     (void)bundle;
     (void)has_cmdline;
@@ -101,8 +101,18 @@ static long long k32_fs_sys_spawn(const char* path, long long spawn_flags, int h
     (void)has_cwd;
     (void)cwd_ptr;
     (void)want_thread;
-    (void)thread_out;
     ++g_spawn_calls;
+    g_spawn_flags_seen = spawn_flags;
+    if (thread_out)
+    {
+        /* The kernel's out layout: {thread_handle, tid}, followed by the
+         * process handle when OutThread and OutProcess are both set. */
+        unsigned long long* out = (unsigned long long*)thread_out;
+        out[0] = 0x800ULL;
+        out[1] = 101ULL;
+        if ((spawn_flags & 8) != 0 && (spawn_flags & 16) != 0)
+            out[2] = 0x1700ULL;
+    }
     return 100LL;
 }
 
@@ -140,6 +150,17 @@ long long kernel32_pipe_ext_op(unsigned long long op, unsigned long long a, unsi
 long long syscall_get_tid(void)
 {
     return 1LL;
+}
+/* GetProcessId queries a process handle; this test only spawns. */
+unsigned long NtQueryInformationProcess(void* handle, unsigned long info_class, void* info, unsigned long len,
+                                        unsigned long* got)
+{
+    (void)handle;
+    (void)info_class;
+    (void)info;
+    (void)len;
+    (void)got;
+    return 0xC0000008ul;
 }
 DWORD GetEnvironmentVariableW(const wchar_t16* n, wchar_t16* b, DWORD s)
 {
@@ -398,9 +419,34 @@ static void test_flush_waits_for_the_reader(void)
     W2A_EXPECT(g_w2a_last_error == 109u /* ERROR_BROKEN_PIPE */);
 }
 
+/* CreateProcess must hand back a process handle, not the child's PID: a PID
+ * is not waitable, so a launcher that waits on it continues at once. */
+static void test_createprocess_returns_process_handle(void)
+{
+    struct
+    {
+        void* hProcess;
+        void* hThread;
+        unsigned int dwProcessId;
+        unsigned int dwThreadId;
+    } pi = {0, 0, 0u, 0u};
+
+    reset_fs_mock();
+    W2A_EXPECT(CreateProcessA("C:\\app.exe", (char*)0, (void*)0, (void*)0, 0, 0u, (void*)0, (const char*)0, (void*)0,
+                              &pi) == 1);
+    W2A_EXPECT(g_spawn_calls == 1);
+    W2A_EXPECT((g_spawn_flags_seen & 8) != 0);  /* OutThread */
+    W2A_EXPECT((g_spawn_flags_seen & 16) != 0); /* OutProcess */
+    W2A_EXPECT(pi.hProcess == (void*)0x1700);
+    W2A_EXPECT(pi.hThread == (void*)0x800);
+    W2A_EXPECT(pi.dwProcessId == 100u);
+    W2A_EXPECT(pi.dwThreadId == 101u);
+}
+
 int main(void)
 {
     test_flush_waits_for_the_reader();
+    test_createprocess_returns_process_handle();
     test_overlong_a_paths_fail_closed();
     test_wide_paths_reject_non_latin1_and_overflow();
     test_createprocess_w_and_long_cwd_query();

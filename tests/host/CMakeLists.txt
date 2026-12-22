@@ -7059,6 +7059,11 @@ target_sources(
             "${CMAKE_SOURCE_DIR}/../../kernel/ipc/ksemaphore.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/ipc/kmutex.cpp"
 )
 target_link_libraries(test_kwait_multi PRIVATE Threads::Threads)
+# a-win32-crt: SYS_WAIT_MULTI on a foreign-thread row that a suspended spawn has reserved but not filled.
+add_host_test(wait_reserved_thread_row)
+target_compile_definitions(test_wait_reserved_thread_row PRIVATE DUETOS_HOST_TEST=1)
+target_sources(test_wait_reserved_thread_row
+               PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/win32/wait_syscall.cpp")
 if(NOT MSVC)
     add_executable(test_w2a_advapi32_ignore_etw test_w2a_advapi32_ignore_etw.c)
     target_compile_options(
@@ -9052,6 +9057,11 @@ host_kernel_function(lg_job_assign_debug_recheck subsystems/win32/job_syscall.cp
 # foreign-thread row (verbatim spawn_syscall.cpp helper against a real Process).
 add_host_test(lg_spawn_thread_out)
 host_kernel_function(lg_spawn_thread_out subsystems/win32/spawn_syscall.cpp "bool PublishSpawnThreadOut" lg_publish_spawn_thread_out)
+host_kernel_function(lg_spawn_thread_out subsystems/win32/spawn_syscall.cpp "bool PrepareChildStdio" lg_prepare_child_stdio)
+host_kernel_function_optional(lg_spawn_thread_out subsystems/win32/spawn_syscall.cpp "u64 ReserveSpawnThreadRow"
+                              lg_reserve_spawn_thread_row)
+host_kernel_function_optional(lg_spawn_thread_out subsystems/win32/spawn_syscall.cpp "void ReleaseSpawnThreadRow"
+                              lg_release_spawn_thread_row)
 
 # NT translator syscall numbers must agree with the generated NT table, and the
 # ntdll NtSetInformationThread facade must reach NtDoSetInformationThread.
@@ -11051,7 +11061,7 @@ if(NOT MSVC)
         list(APPEND _dp_win32_c_flags -Wno-builtin-declaration-mismatch)
     endif()
     foreach(_dpw advapi32 advapi32_32 ntdll_32 winhttp wininet kernel32_32 steam steam_32
-                 kernel32_sync kernel32_locale kernel32_io kernel32_fs kernel32_core kernel32_mod)
+                 kernel32_sync kernel32_locale kernel32_io kernel32_fs kernel32_core kernel32_mod shlwapi)
         add_executable(test_dp_win32_${_dpw} test_dp_win32_${_dpw}.c)
         target_compile_options(test_dp_win32_${_dpw} PRIVATE ${_dp_win32_c_flags})
         add_test(NAME dp_win32_${_dpw} COMMAND test_dp_win32_${_dpw})
@@ -11070,6 +11080,7 @@ if(NOT MSVC)
         test_dp_win32_ntdll.c
         dp_win32_ntdll_info_unit.c
         dp_win32_ntdll_facades_unit.c
+        dp_win32_ntdll_token_unit.c
     )
     target_compile_options(test_dp_win32_ntdll PRIVATE ${_dp_win32_c_flags})
     add_test(NAME dp_win32_ntdll COMMAND test_dp_win32_ntdll)
@@ -11089,6 +11100,26 @@ if(NOT MSVC)
     add_executable(test_dp_win32_ucrtbase_32 test_dp_win32_ucrtbase_32.c dp_win32_ucrtbase_32_unit.c)
     target_compile_options(test_dp_win32_ucrtbase_32 PRIVATE ${_dp_win32_c_flags})
     add_test(NAME dp_win32_ucrtbase_32 COMMAND test_dp_win32_ucrtbase_32)
+
+    add_executable(test_dp_win32_msvcrt_32 test_dp_win32_msvcrt_32.c dp_win32_msvcrt_32_unit.c)
+    target_compile_options(test_dp_win32_msvcrt_32 PRIVATE ${_dp_win32_c_flags})
+    add_test(NAME dp_win32_msvcrt_32 COMMAND test_dp_win32_msvcrt_32)
+
+    # x64 process-fatal paths, observed as the syscalls they really issue
+    # (dp_win32_int80_trap.h: seccomp on the i386 entry, x86-64 Linux only).
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+        add_executable(
+            test_dp_win32_fatal_exit
+            test_dp_win32_fatal_exit.c
+            dp_win32_fatal_vcruntime_unit.c
+            dp_win32_fatal_msvcp140_unit.c
+            dp_win32_fatal_ntdll_unit.c
+            dp_win32_fatal_rpcrt4_unit.c
+        )
+        target_compile_options(test_dp_win32_fatal_exit PRIVATE ${_dp_win32_c_flags} -ffunction-sections -fdata-sections)
+        target_link_options(test_dp_win32_fatal_exit PRIVATE -Wl,--gc-sections)
+        add_test(NAME dp_win32_fatal_exit COMMAND test_dp_win32_fatal_exit)
+    endif()
 
     # DP-02: network byte order, localhost matching and the PE32 Winsock /
     # IP Helper layouts, on both ws2_32 sources.

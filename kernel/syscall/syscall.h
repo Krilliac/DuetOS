@@ -1361,7 +1361,8 @@ enum SyscallNumber : u64
     //         (handle not in caller's table, target dead, etc.).
     //
     // Cap-gated on kCapDebug because the same operation accepts a
-    // foreign handle. The scheduler resolves the row's immutable
+    // foreign handle (a creator may still RESUME its own child, see
+    // SYS_THREAD_RESUME). The scheduler resolves the row's immutable
     // TID under its lifetime lock; no Task pointer escapes into
     // the process handle table.
     SYS_THREAD_SUSPEND = 135,
@@ -1373,6 +1374,9 @@ enum SyscallNumber : u64
     // pushes it onto the runqueue Ready); a resume that hits
     // count == 0 is a no-op returning 0. Resume on a thread
     // with prior count > 1 just decrements without unparking.
+    // The thread handle a spawn returned for the caller's own child
+    // needs no kCapDebug while the child's authority stays within
+    // the caller's (ProcessMayControlChild).
     SYS_THREAD_RESUME = 136,
 
     // SYS_THREAD_GET_CONTEXT — read the suspended target's
@@ -1497,7 +1501,10 @@ enum SyscallNumber : u64
     //                           proc handle → walk every Task whose
     //                           process == target and signal each
     //                           for termination; cap-gated on
-    //                           kCapDebug for the foreign case).
+    //                           kCapDebug for the foreign case, except
+    //                           through the handle a spawn returned for
+    //                           the caller's own child, which needs only
+    //                           ProcessMayControlChild).
     //                           rsi = exit status (passed through to
     //                           SchedExit on the self path).
     //                           rax = number of tasks signalled, or

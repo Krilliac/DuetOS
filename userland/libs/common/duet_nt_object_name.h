@@ -37,8 +37,10 @@ static inline unsigned int duet_nt_path_prefix(const unsigned short* s, unsigned
  *   0xC000003A STATUS_OBJECT_PATH_NOT_FOUND: a path into a directory that the
  *              kernel's name table does not have
  *   0xC0000033 STATUS_OBJECT_NAME_INVALID: empty, longer than the kernel's
- *              limit, or not ASCII. Such a name is refused, not cut or masked:
- *              that could be the name of another object. */
+ *              limit, or with a NUL or a unit above 0xFF. Such a name is
+ *              refused, not cut or masked: that could be the name of another
+ *              object. Units up to 0xFF are bytes, as in kernel32's
+ *              Win32WidePathToNarrow, so both reach the same object. */
 // GAP: "\BaseNamedObjects\X" is the program's own name X, not "Global\X" as from session 1 on Windows; other directories are refused - revisit with an object directory
 static inline unsigned int duet_nt_object_name(const unsigned short* s, unsigned int chars,
                                                char out[DUET_NT_OBJECT_NAME_CAP])
@@ -70,11 +72,11 @@ static inline unsigned int duet_nt_object_name(const unsigned short* s, unsigned
     for (unsigned int i = 0; i < length; ++i)
     {
         const unsigned short c = s[at + i];
-        if (c == 0u || c >= 0x7Fu)
+        if (c == 0u || c > 0xFFu)
             return 0xC0000033u;
         if (c == '\\' && i >= leaf)
             return 0xC000003Au;
-        out[i] = (char)c;
+        out[i] = (char)(unsigned char)c;
     }
     out[length] = 0;
     return 0u;

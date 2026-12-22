@@ -1059,13 +1059,13 @@ void _start(void)
     DWORD mtx_w3 = WaitForSingleObject(mtx_m, 100); // re-acquire
     BOOL mtx_r4 = ReleaseMutex(mtx_m);
     BOOL mtx_close = CloseHandle(mtx_m);
-    DWORD mtx_pseudo = WaitForSingleObject(0, 100); // non-mutex handle
+    DWORD mtx_pseudo = WaitForSingleObject(0, 100); // NULL is not a handle
 
     const char mtx_ok[] = "[mutex] CreateMutexW + Wait + Release recursion OK\n";
     const char mtx_bad[] = "[mutex] mutex semantics FAILED invariants\n";
     BOOL mtx_pass = mtx_m != 0 && mtx_w1 == WAIT_OBJECT_0 && mtx_w2 == WAIT_OBJECT_0 && mtx_r1 != 0 && mtx_r2 != 0 &&
                     mtx_r3 != 0 && mtx_w3 == WAIT_OBJECT_0 && mtx_r4 != 0 && mtx_close != 0 &&
-                    mtx_pseudo == WAIT_OBJECT_0;
+                    mtx_pseudo == 0xFFFFFFFF; // WAIT_FAILED
     DWORD mtx_written = 0;
     if (mtx_pass)
         WriteFile(out, mtx_ok, sizeof(mtx_ok) - 1, &mtx_written, 0);
