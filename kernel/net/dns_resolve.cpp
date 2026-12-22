@@ -16,6 +16,7 @@ DnsResolveStatus NetDnsResolveA(u32 iface_index, Ipv4Address resolver_ip, const 
     // Asked again when its own process pushed the lookup out, its interface was bound anew, or it could not be sent.
     // Waiting for a free place is not an attempt: that may take the whole budget.
     constexpr u32 kMaxAttempts = 4;
+    constexpr u64 kFirstPauseTicks = 10;
     const u64 start = time::TickCount();
     const auto left = [&]
     {
@@ -51,6 +52,12 @@ DnsResolveStatus NetDnsResolveA(u32 iface_index, Ipv4Address resolver_ip, const 
         if (!dns.superseded)
             return DnsResolveStatus::TimedOut; // or killed
         status = DnsResolveStatus::TryAgain;
+        // Asking again at once would push out the next thread of this process, and that one the next. Let them finish:
+        // 100 ms, then 400 ms, then 1.6 s. In single ticks, so that a kill is seen.
+        const u64 pause = kFirstPauseTicks << (2 * (attempt - 1));
+        for (u64 i = 0; attempt < kMaxAttempts && i < pause && left() != 0 && !sched::SchedCurrentTaskKillPending();
+             ++i)
+            sched::SchedSleepTicks(1);
     }
     return status;
 }

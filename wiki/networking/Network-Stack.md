@@ -683,7 +683,8 @@ and transaction id.
   `kSockOpResolveA`) then tries again every tick for the rest of its 3 s and returns -EAGAIN after
   that. What is left: two processes that keep six threads between them asking for names nobody
   answers can hold all six places and so delay or fail other processes' lookups for as long as they
-  go on, but not the kernel's. One process alone holds at most four.
+  go on, but not the kernel's. One process alone holds at most four;
+  a fifth name pushes out its own oldest lookup, which asks again after 100 ms, 400 ms and 1.6 s.
 - **A lookup ends with its last waiter.** Receipts are counted per principal. `NetDnsQueryCancel`
   gives one back, and when nobody else waits, the query leaves the wire and its place is free at
   once. `DnsQueryHold` does that on every way out of a wait; a killed thread unwinds its system call
