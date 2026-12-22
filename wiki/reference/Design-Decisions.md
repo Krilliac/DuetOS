@@ -19311,3 +19311,15 @@ Rejected:
 - Checking the CRL against the URL it was fetched from: the signed certificate, not the transfer, says where the entry would be.
 - Ignoring the extension when it is not critical: the scope is the same, only the marking is wrong.
 - Dropping an entry found in a CRL whose scope does not fit: serial numbers are unique per issuer, so that would turn a known revocation into a soft failure.
+
+### One DLL base picker, random scan start (2026-12-21, fx-dll-base)
+
+- **One picker.** Four loops chose a DLL's base; two gave up once 32 rolls in a 1 MiB window had collided, so a runtime `LoadLibrary("shcore.dll")` failed in about 1 process in 23. All loaders now use `core::DllLoadAtFreeBase` (`loader/dll_base_picker.h` + `mm::AddressSpaceUserOccupantEnd`).
+- **The fallback starts at a random slot and wraps**, inside a near window above the preferred base, so a crowded window does not turn every late DLL into a fixed, predictable address.
+- **A preferred base that the keep-out ranges swallow is moved past them before anything random happens.** Otherwise every try misses and the scan returns the first address after the range in every process. ImageBase 0 is treated as `0x10000` rather than refused, because `DYNAMICBASE` images with it loaded before.
+
+Rejected:
+- Widening the roll window: it only lowers the failure rate, and any window can fill.
+- First-fit fallback (what the curated preload did): the address is the same in every process.
+- A scan over all of user space from a random start: a 64-bit DLL could land terabytes away, and 32-bit relocations in a low image would truncate.
+- Negative relocation deltas to use the space below the preferred base: `DllLoad` takes an unsigned delta and nothing needs that space.

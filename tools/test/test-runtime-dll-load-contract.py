@@ -24,11 +24,16 @@ def main() -> int:
 
     runtime_pos = body.index("ScopedProcessRuntimeAccess runtime_access(proc)")
     lookup_pos = body.index("ProcessFindDllBaseByName(proc, kname)")
-    load_pos = body.index("DllLoadResult dl = DllLoad")
+    load_pos = body.index("DllLoadAtFreeBase(bytes, len, proc->as")
     bind_pos = body.index("PeResolveImportsForLoadedImage(dl.image.file")
     publish_pos = body.index("ProcessRegisterDllImage(proc, dl.image)")
     require(runtime_pos < lookup_pos, "runtime admission must precede DLL-table lookup")
     require(lookup_pos < load_pos < bind_pos < publish_pos, "runtime DLL must map, bind, then publish")
+    bitness_pos = body.find("PeIsPe32(bytes, len) != proc->user_is_pe32")
+    require(
+        lookup_pos < bitness_pos < load_pos,
+        "a /lib DLL of the wrong bitness must be refused before it is mapped",
+    )
     require("if (!runtime_access)" in body, "runtime admission failure must return cleanly")
     require("[dll-load] import bind FAIL" in body, "runtime import-bind failure must be observable")
     require("[dll-load] runtime-map PASS" in body, "runtime map/publish path lost its VM oracle")
@@ -41,6 +46,12 @@ def main() -> int:
     sxs_rebind_pos = body.index("PeResolveImportsForLoadedImage(image.file", sxs_recurse_pos)
     require(sxs_load_pos < sxs_recurse_pos < sxs_rebind_pos, "side-by-side dependencies must load then cross-bind")
     require("proc->dll_image_count = first_new_image" in body, "failed side-by-side bind must hide tentative rows")
+
+    require(
+        re.search(r"staged == nullptr\)\s*\{[^}]*SetCurrentTaskWin32LastError", body) is not None,
+        "a failed side-by-side staging allocation must set a last error",
+    )
+    require("SxsLoadError(failure)" in body, "a found but unloadable side-by-side DLL must report why")
 
     base_start = syscall.index("case SYS_DLL_BASE_BY_NAME:")
     base_end = syscall.index("case SYS_MODULE_BASE_BY_VA:", base_start)
@@ -126,7 +137,7 @@ def main() -> int:
     )
     require(lib_guard is not None, "/lib runtime load must ask the host's Exploit Guard rule")
     require(
-        lib_guard is not None and lib_guard.start() < body.index("DllLoadResult dl = DllLoad"),
+        lib_guard is not None and lib_guard.start() < load_pos,
         "/lib Exploit Guard check must precede the map",
     )
     for label_keyed in ("host_image = proc->name", "GuardAdmitDllImage(proc->name"):
@@ -150,6 +161,13 @@ def main() -> int:
         "ExploitGuardHostName(guard_host_name, program_name)" in loader,
         "PeLoad must key the image set on the spawner-supplied Exploit Guard host name",
     )
+
+    # One base picker: a loader that calls DllLoad with a delta of its own is a
+    # second copy of the placement loop.
+    for source in ("kernel/syscall/syscall.cpp", "kernel/proc/spawn.cpp", "kernel/loader/sxs_dll.cpp"):
+        text = (ROOT / source).read_text(encoding="utf-8")
+        require(re.search(r"\bDllLoad\(", text) is None, f"{source} must place DLLs through DllLoadAtFreeBase")
+        require("DllLoadAtFreeBase(" in text, f"{source} lost its DllLoadAtFreeBase call")
 
     print("[runtime-dll-load-contract] PASS (ASLR-aware serialized map -> bind -> publish + lifecycle contract)")
     return 0
