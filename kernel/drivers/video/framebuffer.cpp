@@ -58,7 +58,7 @@ extern FramebufferPresentFn g_present_hook;
 constinit void* g_shadow_base = nullptr;
 constinit u32 g_shadow_pitch = 0;
 constinit bool g_compose_active = false;
-constinit u64 g_compose_begin_tsc = 0;
+constinit u64 g_compose_begin_ns = 0;
 // Contiguous-frame count the shadow + snapshot were each allocated
 // with (they share one geometry). Tracked so `FramebufferDropCompose
 // Buffers` can return the exact run to the allocator after a runtime
@@ -876,7 +876,7 @@ void FramebufferBeginCompose()
             SerialWrite("\n");
         }
     }
-    g_compose_begin_tsc = time::ReadTsc();
+    g_compose_begin_ns = time::MonotonicNs();
     g_compose_active = true;
 }
 
@@ -887,7 +887,7 @@ namespace
 // `FramebufferEndCompose`.
 struct ComposeTimeReport
 {
-    ~ComposeTimeReport() { RenderStatsOnComposeTime(time::TscToNanos(time::ReadTsc() - g_compose_begin_tsc)); }
+    ~ComposeTimeReport() { RenderStatsOnComposeTime(time::MonotonicNs() - g_compose_begin_ns); }
 };
 
 // Copy the inclusive-exclusive rect [bx, bx_end) x [by, by_end) from

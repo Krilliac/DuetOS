@@ -59,7 +59,7 @@
 #include "arch/x86_64/traps.h"
 #include "core/panic.h"
 #include "cpu/percpu.h"
-#include "drivers/video/blend_rows.h"
+#include "drivers/video/blend_bench.h"
 #include "drivers/video/console.h"
 #include "ipc/kevent.h"
 #include "log/klog.h"
@@ -473,114 +473,29 @@ BenchResult RunWakeup(u64 iters)
 }
 
 // ------------------------------------------------------------------
-// blend bench — the compositor's row loops on heap memory, each once as
-// the scalar reference and once as the compositor calls it. The narrow
-// rows show what entering a vector section costs on a small area.
+// blend bench — the compositor's row loops on heap memory (see
+// drivers/video/blend_bench.h). The narrow rows show what entering a
+// vector section costs on a small area.
 // ------------------------------------------------------------------
-enum class BlendCase : u8
-{
-    FillScalar,
-    Fill,
-    RgbaScalar,
-    Rgba,
-    CopyScalar,
-    Copy,
-    RowScalar,
-    Row,
-};
-
-struct BlendCaseInfo
-{
-    BlendCase id;
-    const char* name;
-    u32 w;
-    u32 h;
-};
-
-constexpr u32 kBlendBenchW = 256;
-constexpr u32 kBlendBenchH = 64;
-
-constexpr BlendCaseInfo kBlendCases[] = {
-    {BlendCase::FillScalar, "blend-fill-scalar", kBlendBenchW, kBlendBenchH},
-    {BlendCase::Fill, "blend-fill", kBlendBenchW, kBlendBenchH},
-    {BlendCase::RgbaScalar, "blend-rgba-scalar", kBlendBenchW, kBlendBenchH},
-    {BlendCase::Rgba, "blend-rgba", kBlendBenchW, kBlendBenchH},
-    {BlendCase::CopyScalar, "row-copy-scalar", kBlendBenchW, kBlendBenchH},
-    {BlendCase::Copy, "row-copy", kBlendBenchW, kBlendBenchH},
-    {BlendCase::RowScalar, "rgba-64x1-scalar", 64, 1},
-    {BlendCase::Row, "rgba-64x1", 64, 1},
-};
-
-void RunBlendOnce(const BlendCaseInfo& c, u32* dst, const u32* src)
-{
-    namespace video = ::duetos::drivers::video;
-    constexpr u64 kPitch = kBlendBenchW * 4ULL;
-    switch (c.id)
-    {
-    case BlendCase::FillScalar:
-        video::SurfaceBlendFillScalar(dst, kPitch, c.w, c.h, 0x00336699U, 0x60);
-        break;
-    case BlendCase::Fill:
-        video::SurfaceBlendFill(dst, kPitch, c.w, c.h, 0x00336699U, 0x60);
-        break;
-    case BlendCase::RgbaScalar:
-    case BlendCase::RowScalar:
-        (void)video::SurfaceBlendRgbaScalar(dst, kPitch, src, kBlendBenchW, c.w, c.h);
-        break;
-    case BlendCase::Rgba:
-    case BlendCase::Row:
-        (void)video::SurfaceBlendRgba(dst, kPitch, src, kBlendBenchW, c.w, c.h);
-        break;
-    case BlendCase::CopyScalar:
-        video::SurfaceCopyScalar(dst, kPitch, src, kPitch, c.w, c.h);
-        break;
-    case BlendCase::Copy:
-        video::SurfaceCopy(dst, kPitch, src, kPitch, c.w, c.h);
-        break;
-    }
-}
-
 void RunBlend(u64 iters)
 {
-    constexpr u64 kPixels = static_cast<u64>(kBlendBenchW) * kBlendBenchH;
-    auto* dst = static_cast<u32*>(::duetos::mm::KMalloc(kPixels * 4ULL));
-    auto* src = static_cast<u32*>(::duetos::mm::KMalloc(kPixels * 4ULL));
-    if (dst == nullptr || src == nullptr)
+    namespace video = ::duetos::drivers::video;
+    video::BlendBenchRow rows[video::kBlendBenchRows] = {};
+    if (!video::BlendBenchRun(iters, rows))
     {
         ConsoleWriteln("BENCH: blend setup failed — heap exhausted");
-        ::duetos::mm::KFree(dst);
-        ::duetos::mm::KFree(src);
         return;
     }
-    for (u64 i = 0; i < kPixels; ++i)
-    {
-        dst[i] = static_cast<u32>(i * 2654435761ULL) & 0x00FFFFFFU;
-        // Alpha 1..254: every pixel takes the full blend path.
-        src[i] = ((static_cast<u32>(i % 254U) + 1U) << 24) | (static_cast<u32>(i * 40503ULL) & 0x00FFFFFFU);
-    }
     ConsoleWrite("benchmark              pixels     ns/1000px       Mpix/s\n");
-    for (const BlendCaseInfo& c : kBlendCases)
+    for (const video::BlendBenchRow& row : rows)
     {
-        // Small areas repeat more, so every row blends the same pixel count.
-        const u64 repeats = iters * (kPixels / (static_cast<u64>(c.w) * c.h));
-        const u64 pixels = iters * kPixels;
-        const u64 t0 = ::duetos::time::ReadTsc();
-        for (u64 i = 0; i < repeats; ++i)
-        {
-            RunBlendOnce(c, dst, src);
-            g_sink = dst;
-        }
-        const u64 ns = ::duetos::time::TscToNanos(::duetos::time::ReadTsc() - t0);
-        const u64 mpix = (ns != 0) ? (pixels * 1000ULL / ns) : 0;
-        WriteNamePadded(c.name, 18);
-        WriteDecPadded(pixels, 11);
-        WriteDecPadded(ns * 1000ULL / pixels, 14);
-        WriteDecPadded(mpix, 13);
+        WriteNamePadded(row.name, 18);
+        WriteDecPadded(row.pixels, 11);
+        WriteDecPadded(video::BlendBenchNsPer1000Px(row), 14);
+        WriteDecPadded(video::BlendBenchMpixPerSec(row), 13);
         ConsoleWriteChar('\n');
-        KLOG_INFO_V("shell/bench", c.name, mpix);
+        KLOG_INFO_V("shell/bench", row.name, video::BlendBenchMpixPerSec(row));
     }
-    ::duetos::mm::KFree(dst);
-    ::duetos::mm::KFree(src);
 }
 
 // ------------------------------------------------------------------
