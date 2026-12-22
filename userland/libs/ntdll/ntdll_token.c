@@ -1357,8 +1357,10 @@ static int ExtractAsciiPathFromObjectAttributes(void* ObjectAttributes, char* ou
     for (unsigned i = start; i < chars; ++i)
     {
         unsigned short w = name->Buffer[i];
-        char c = (w <= 0x7F) ? (char)w : '?';
-        out[out_i++] = (c == '\\') ? '/' : c;
+        /* No byte form: '?' in its place would name another file. */
+        if (w == 0 || w > 0xFFu)
+            return 0;
+        out[out_i++] = (w == '\\') ? '/' : (char)(unsigned char)w;
     }
     if (out_i > 7 && out[out_i - 1] == '/' && out[0] == '/' && out[1] == 'd')
         --out_i;

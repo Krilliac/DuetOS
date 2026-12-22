@@ -24,6 +24,8 @@
 typedef unsigned int UINT;
 typedef unsigned long long size_t;
 
+#include "../kernel32/kernel32_wpath.h"
+
 #define UCRT_NORETURN __attribute__((noreturn))
 #define DUET_USER_TRAP_UNREACHABLE()                                                                                   \
     do                                                                                                                 \
@@ -1249,7 +1251,7 @@ __declspec(dllexport) int puts(const char* s)
     size_t n = 0;
     while (s[n])
         ++n;
-    sys_write_bytes(s, n);
+    sys_write_chunked(s, n);
     sys_write_bytes("\n", 1);
     return (int)n + 1;
 }
@@ -1524,7 +1526,12 @@ static long long ucrt_norm_path(const char* in, char* out, int cap, int* is_rel_
     return (long long)o;
 }
 
-static long long ucrt_open_or_create_path(const char* path, int want_create, int want_trunc, int want_append)
+#define UCRT_OPEN_EXISTS (-2LL)
+
+/* want_excl (_O_CREAT | _O_EXCL) refuses a name that exists already with
+ * UCRT_OPEN_EXISTS; any other failure is -1. */
+static long long ucrt_open_or_create_path(const char* path, int want_create, int want_trunc, int want_append,
+                                          int want_excl)
 {
     char norm[256];
     int rel = 0;
@@ -1546,10 +1553,13 @@ static long long ucrt_open_or_create_path(const char* path, int want_create, int
     long long h = ucrt_sys_open_raw(norm, n);
     if (h < 0 && has_disk_path)
         h = ucrt_sys_open_raw(disk_path, n + 8);
-    if (!want_create)
-        return h;
     if (h >= 0)
     {
+        if (want_excl)
+        {
+            (void)ucrt_sys_close_raw(h);
+            return UCRT_OPEN_EXISTS;
+        }
         if (want_trunc)
         {
             /* Truncate in place on the already-resolved handle without unlinking. */
@@ -1565,6 +1575,8 @@ static long long ucrt_open_or_create_path(const char* path, int want_create, int
             (void)ucrt_sys_seek_raw(h, 0, 2);
         return h;
     }
+    if (!want_create)
+        return -1;
     long long created = ucrt_sys_create_raw(norm, n);
     if (!duetos_is_file_handle(created) && has_disk_path)
         created = ucrt_sys_create_raw(disk_path, n + 8);
@@ -1595,7 +1607,7 @@ __declspec(dllexport) FILE* fopen(const char* path, const char* mode)
             }
         }
     }
-    long long rv = ucrt_open_or_create_path(path, want_create, want_trunc, want_append);
+    long long rv = ucrt_open_or_create_path(path, want_create, want_trunc, want_append, 0);
     if (!duetos_is_file_handle(rv))
     {
         ucrt_set_errno(2 /* ENOENT */, 2u /* ERROR_FILE_NOT_FOUND */);
@@ -1605,6 +1617,18 @@ __declspec(dllexport) FILE* fopen(const char* path, const char* mode)
 }
 
 typedef unsigned short _ucrt_wchar_t;
+
+/* Narrows a wide name with kernel32's rule. A name with no byte form, or one
+ * that does not fit, is refused with ENOENT: a masked or cut name would open,
+ * and with "w" empty, another file. */
+static int ucrt_narrow_path(const _ucrt_wchar_t* path, char* out, int cap)
+{
+    if (Win32WidePathToNarrow(path, out, cap) >= 0)
+        return 1;
+    ucrt_set_errno(2 /* ENOENT */, 123u /* ERROR_INVALID_NAME */);
+    return 0;
+}
+
 __declspec(dllexport) FILE* _wfopen(const _ucrt_wchar_t* path, const _ucrt_wchar_t* mode)
 {
     if (!path)
@@ -1614,13 +1638,8 @@ __declspec(dllexport) FILE* _wfopen(const _ucrt_wchar_t* path, const _ucrt_wchar
     }
     char ascii[512];
     char amode[16];
-    long long n = 0;
-    while (n < 511 && path[n])
-    {
-        ascii[n] = (char)(path[n] & 0xFF);
-        ++n;
-    }
-    ascii[n] = 0;
+    if (!ucrt_narrow_path(path, ascii, (int)sizeof(ascii)))
+        return (FILE*)0;
     int m = 0;
     if (mode)
     {
@@ -1685,7 +1704,7 @@ __declspec(dllexport) size_t fwrite(const void* ptr, size_t sz, size_t nmemb, FI
      * which the kernel sinks at the serial console. */
     if (ucrt_is_std_out(f->handle) || ucrt_is_std_err(f->handle))
     {
-        sys_write_bytes((const char*)ptr, total);
+        sys_write_chunked((const char*)ptr, total);
         return nmemb;
     }
     /* Real opaque file handle — route to
@@ -3067,9 +3086,16 @@ __declspec(dllexport) int _open(const char* path, int oflag, ...)
         return -1;
     }
     int want_create = (oflag & 0x0100) != 0; /* _O_CREAT */
-    int want_trunc = (oflag & 0x0200) != 0;  /* _O_TRUNC */
-    int want_append = (oflag & 0x0008) != 0; /* _O_APPEND */
-    long long h = ucrt_open_or_create_path(path, want_create, want_trunc, want_append);
+    /* _O_TRUNC, only with write access. */
+    int want_trunc = (oflag & 0x0200) != 0 && (oflag & 0x0003) != 0;
+    int want_append = (oflag & 0x0008) != 0;              /* _O_APPEND */
+    int want_excl = want_create && (oflag & 0x0400) != 0; /* _O_EXCL */
+    long long h = ucrt_open_or_create_path(path, want_create, want_trunc, want_append, want_excl);
+    if (h == UCRT_OPEN_EXISTS)
+    {
+        ucrt_set_errno(17 /* EEXIST */, 80u /* ERROR_FILE_EXISTS */);
+        return -1;
+    }
     if (!duetos_is_file_handle(h))
     {
         ucrt_set_errno(2 /* ENOENT */, 2u /* ERROR_FILE_NOT_FOUND */);
@@ -3086,13 +3112,8 @@ __declspec(dllexport) int _wopen(const _ucrt_wchar_t* path, int oflag, ...)
         return -1;
     }
     char ascii[512];
-    int i = 0;
-    while (i < 511 && path[i])
-    {
-        ascii[i] = (char)(path[i] & 0xFF);
-        ++i;
-    }
-    ascii[i] = 0;
+    if (!ucrt_narrow_path(path, ascii, (int)sizeof(ascii)))
+        return -1;
     return _open(ascii, oflag);
 }
 
@@ -4684,13 +4705,8 @@ __declspec(dllexport) int _wstat64i32(const _ucrt_wchar_t* path, struct ucrt_sta
         return -1;
     }
     char ascii[512];
-    int i = 0;
-    while (i < 511 && path[i])
-    {
-        ascii[i] = (char)(path[i] & 0xFFu);
-        ++i;
-    }
-    ascii[i] = 0;
+    if (!ucrt_narrow_path(path, ascii, (int)sizeof(ascii)))
+        return -1;
     return _stat64i32(ascii, st);
 }
 
@@ -5960,13 +5976,8 @@ __declspec(dllexport) int _wstat64(const _ucrt_wchar_t* path, struct ucrt_stat64
         return -1;
     }
     char ascii[512];
-    int i = 0;
-    while (i < 511 && path[i])
-    {
-        ascii[i] = (char)(path[i] & 0xFFu);
-        ++i;
-    }
-    ascii[i] = 0;
+    if (!ucrt_narrow_path(path, ascii, (int)sizeof(ascii)))
+        return -1;
     return _stat64(ascii, st);
 }
 

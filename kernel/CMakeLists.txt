@@ -1666,6 +1666,7 @@ duetos_embed_blob(generated_msvcrt_dll.h
     SRC     "${CMAKE_SOURCE_DIR}/userland/libs/msvcrt/msvcrt.c"
     EXTRA_DEPS
         "${CMAKE_SOURCE_DIR}/userland/libs/msvcrt/msvcrt_exc.h"
+        "${CMAKE_SOURCE_DIR}/userland/libs/kernel32/kernel32_wpath.h"
     COMMENT "Compiling + embedding msvcrt.dll (string intrinsics, CRT locks, std::exception)")
 
 duetos_embed_blob(generated_ntdll_dll.h
@@ -1788,6 +1789,7 @@ duetos_embed_blob(generated_ucrtbase_dll.h
         "${CMAKE_SOURCE_DIR}/userland/libs/common/crt_strftime.h"
         "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_math_ieee754.h"
         "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_process_exit.h"
+        "${CMAKE_SOURCE_DIR}/userland/libs/kernel32/kernel32_wpath.h"
     COMMENT "Compiling + embedding ucrtbase.dll (heap + exit + CRT startup + IEEE-754 math)")
 
 # ----------------------------------------------------------------------------
@@ -1847,6 +1849,8 @@ macro(duetos_stub_dll name base_va exports)
             "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_hash.h")
     elseif("${name}" STREQUAL "rpcrt4")
         list(APPEND _extra_stub_deps "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_process_exit.h")
+    elseif("${name}" STREQUAL "shlwapi")
+        list(APPEND _extra_stub_deps "${CMAKE_SOURCE_DIR}/userland/libs/kernel32/kernel32_wpath.h")
     elseif("${name}" STREQUAL "bcrypt")
         # MD5 / SHA-1 / SHA-256 cores shared with advapi32.dll; AES shared with the CryptoAPI core.
         list(APPEND _extra_stub_deps

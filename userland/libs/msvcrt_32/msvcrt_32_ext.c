@@ -41,6 +41,7 @@ size_t fwrite(const void* buf, size_t sz, size_t n, void* fp);
 int fputc(int c, void* fp);
 int fgetc(void* fp);
 void* __iob_func(void);
+int* _errno(void);
 
 /* ------------------------------------------------------------------
  * Low-level POSIX fd table (_open / _read / _write / _close / _lseeki64)
@@ -79,41 +80,83 @@ static size_t m32_build_disk0_fallback(const char* kpath, char* out, size_t cap)
     return j;
 }
 
+static long long m32_seek64_handle(unsigned handle, long long offset, int origin)
+{
+    if (origin < 0 || origin > 2)
+        return -1LL;
+    long long io = offset;
+    const int rc = duet_syscall4(240 /* SYS_WIN32_EXT_OP */, 1u /* FileSeek64 */, handle,
+                                 (m32_uarg_t)(unsigned long)&io, (ULONG)origin);
+    return rc == 0 ? io : -1LL;
+}
+
+/* Creates (when asked) or opens one spelling of a name. */
+static int m32_open_at(const char* kpath, size_t len, int create, int* created)
+{
+    int h = -1;
+    if (create)
+    {
+        h = duet_syscall4(44 /* SYS_FILE_CREATE */, (m32_uarg_t)(unsigned long)kpath, (ULONG)len, 0u, 0u);
+        *created = h >= 0;
+    }
+    if (h < 0)
+        h = duet_syscall2(20 /* SYS_FILE_OPEN */, (m32_uarg_t)(unsigned long)kpath, (ULONG)len);
+    return h;
+}
+
 __declspec(dllexport) int _open(const char* path, int oflag, ...)
 {
     char kpath[256];
-    int klen = msvcrt32_normalize_path(path, kpath, (int)sizeof(kpath));
+    const int klen = msvcrt32_normalize_path(path, kpath, (int)sizeof(kpath));
     if (klen <= 0)
+    {
+        *_errno() = 2; /* ENOENT */
         return -1;
+    }
 
-    int create = (oflag & 0x0100) != 0; /* _O_CREAT */
-    int h = create ? duet_syscall4(44 /* SYS_FILE_CREATE */, (m32_uarg_t)(unsigned long)kpath, (ULONG)klen, 0u, 0u)
-                   : duet_syscall2(20 /* SYS_FILE_OPEN */, (m32_uarg_t)(unsigned long)kpath, (ULONG)klen);
-    if (h < 0 && create)
-        h = duet_syscall2(20 /* SYS_FILE_OPEN */, (m32_uarg_t)(unsigned long)kpath, (ULONG)klen);
+    const int create = (oflag & 0x0100) != 0; /* _O_CREAT */
+    int created = 0;
+    int h = m32_open_at(kpath, (size_t)klen, create, &created);
     if (h < 0 && !m32_has_disk_prefix(kpath))
     {
         char full[264];
-        size_t flen = m32_build_disk0_fallback(kpath, full, sizeof(full));
+        const size_t flen = m32_build_disk0_fallback(kpath, full, sizeof(full));
         if (flen > 0u)
-        {
-            h = create ? duet_syscall4(44 /* SYS_FILE_CREATE */, (m32_uarg_t)(unsigned long)full, (ULONG)flen, 0u, 0u)
-                       : duet_syscall2(20 /* SYS_FILE_OPEN */, (m32_uarg_t)(unsigned long)full, (ULONG)flen);
-            if (h < 0 && create)
-                h = duet_syscall2(20 /* SYS_FILE_OPEN */, (m32_uarg_t)(unsigned long)full, (ULONG)flen);
-        }
+            h = m32_open_at(full, flen, create, &created);
     }
     if (h < 0)
+    {
+        *_errno() = 2;
         return -1;
+    }
+    if (!created && create && (oflag & 0x0400) != 0) /* _O_EXCL */
+    {
+        duet_syscall1(22 /* SYS_FILE_CLOSE */, (unsigned)h);
+        *_errno() = 17; /* EEXIST */
+        return -1;
+    }
+    /* _O_TRUNC, only with write access. */
+    if (!created && (oflag & 0x0200) != 0 && (oflag & 0x0003) != 0 &&
+        duet_syscall2(232 /* SYS_FILE_TRUNCATE */, (unsigned)h, 0u) != 0)
+    {
+        duet_syscall1(22 /* SYS_FILE_CLOSE */, (unsigned)h);
+        *_errno() = 13; /* EACCES */
+        return -1;
+    }
     for (int fd = 3; fd < 32; ++fd)
     {
         if (g_m32_fds[fd] == 0)
         {
             g_m32_fds[fd] = (unsigned)h;
+            /* GAP: _O_APPEND positions at end-of-file once, not before every write
+             * -- revisit when the kernel has an append mode for a handle. */
+            if ((oflag & 0x0008) != 0)
+                (void)m32_seek64_handle((unsigned)h, 0, 2);
             return fd;
         }
     }
     duet_syscall1(22 /* SYS_FILE_CLOSE */, (unsigned)h);
+    *_errno() = 24; /* EMFILE */
     return -1;
 }
 
@@ -185,13 +228,9 @@ __declspec(dllexport) int _close(int fd)
  * every seek goes through the 64-bit operation. */
 __declspec(dllexport) long long _lseeki64(int fd, long long offset, int origin)
 {
-    if (fd < 3 || fd >= 32 || g_m32_fds[fd] == 0 || origin < 0 || origin > 2)
+    if (fd < 3 || fd >= 32 || g_m32_fds[fd] == 0)
         return -1LL;
-    long long io = offset;
-    if (duet_syscall4(240 /* SYS_WIN32_EXT_OP */, 1u /* FileSeek64 */, g_m32_fds[fd], (m32_uarg_t)(unsigned long)&io,
-                      (ULONG)origin) != 0)
-        return -1LL;
-    return io;
+    return m32_seek64_handle(g_m32_fds[fd], offset, origin);
 }
 
 __declspec(dllexport) long _lseek(int fd, long offset, int origin)

@@ -748,9 +748,9 @@ __declspec(dllexport) NTSTATUS ZwCreateProcessEx(HANDLE* ProcessHandle, ULONG De
  *
  * Strips up to one "\??\" or "\\?\" extended-length prefix, maps
  * a drive letter ("C:") to "/disk/N" (C → /disk/0, D → /disk/1,
- * ...), and converts "\" to "/" for the rest. Non-ASCII codepoints
- * become '?'. Returns 1 on success, 0 on capacity overrun / no
- * recognisable shape. */
+ * ...), and converts "\" to "/" for the rest. Returns 1 on success, 0
+ * on capacity overrun / no recognisable shape / a code unit with no byte
+ * form (above U+00FF), which would otherwise name another program. */
 static int ntdll_translate_image_path(const wchar_t16* buf, unsigned chars, char* out, unsigned cap)
 {
     if (out == (char*)0 || cap == 0)
@@ -810,10 +810,10 @@ static int ntdll_translate_image_path(const wchar_t16* buf, unsigned chars, char
         char c;
         if (w == L'\\')
             c = '/';
-        else if (w <= 0x7F)
-            c = (char)w;
+        else if (w != 0 && w <= 0xFFu)
+            c = (char)(unsigned char)w;
         else
-            c = '?';
+            return 0;
         if (oi + 1 >= cap)
             return 0;
         out[oi++] = c;
@@ -823,8 +823,9 @@ static int ntdll_translate_image_path(const wchar_t16* buf, unsigned chars, char
 }
 
 /* Narrow the UNICODE_STRING at `us` (x64 layout: USHORT Length at +0,
- * PWSTR Buffer at +8) into `out` as NUL-terminated ASCII ('?' above
- * 0x7F). Returns 1 when a non-empty string fit, else 0 with out[0] = 0. */
+ * PWSTR Buffer at +8) into `out` as NUL-terminated bytes. Returns 1 when a
+ * non-empty string fit, 0 when it is absent or oversized and -1 when a code
+ * unit has no byte form; out[0] = 0 unless 1. */
 static int ntdll_narrow_unicode_string(const unsigned char* us, char* out, unsigned cap)
 {
     out[0] = '\0';
@@ -834,7 +835,14 @@ static int ntdll_narrow_unicode_string(const unsigned char* us, char* out, unsig
     if (buf == (const unsigned short*)0 || chars == 0 || chars >= cap)
         return 0;
     for (unsigned i = 0; i < chars; ++i)
-        out[i] = (char)(buf[i] <= 0x7Fu ? buf[i] : '?');
+    {
+        if (buf[i] > 0xFFu)
+        {
+            out[0] = '\0';
+            return -1;
+        }
+        out[i] = (char)(unsigned char)buf[i];
+    }
     out[chars] = '\0';
     return 1;
 }
@@ -884,13 +892,16 @@ __declspec(dllexport) NTSTATUS NtCreateUserProcess(HANDLE* ProcessHandle, HANDLE
         return NTSTATUS_INVALID_PARAMETER;
 
     /* CommandLine (+0x70) and CurrentDirectory.DosPath (+0x38), narrowed
-     * to ASCII ('?' above 0x7F) into buffers sized for the kernel's
-     * 384-byte cmdline / 128-byte cwd copies. An absent or oversized
-     * string is simply not passed, so the child gets the defaults. */
+     * to bytes into buffers sized for the kernel's 384-byte cmdline /
+     * 128-byte cwd copies. An absent or oversized string is simply not
+     * passed, so the child gets the defaults; one with no byte form fails
+     * the call, as in CreateProcessW. */
     char cmdline[384];
     char cwd[128];
     const int have_cmdline = ntdll_narrow_unicode_string(pp + 0x70, cmdline, sizeof(cmdline));
     const int have_cwd = ntdll_narrow_unicode_string(pp + 0x38, cwd, sizeof(cwd));
+    if (have_cmdline < 0 || have_cwd < 0)
+        return NTSTATUS_INVALID_PARAMETER;
 
     struct
     {

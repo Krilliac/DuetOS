@@ -4142,12 +4142,21 @@ implementations:
   at most 4096 bytes per read or write call, so `_read` / `_write` in
   both DLLs repeat until the count, end of file or an error (GAP: a
   pipe holding an exact multiple of 4096 bytes makes `_read` wait for
-  more).
+  more). The x64 CRTs' `fwrite`, `puts` and `_cputs` do the same for the
+  console. `_open` honours `_O_TRUNC` (with write access), `_O_EXCL` and
+  `_O_APPEND` in all four CRTs (GAP: `_O_APPEND` positions once).
   `msvcrt_32` printf consumes `%lld` / `%I64d` as 64-bit arguments.
   Guarded by the `dp_win32_ucrtbase_32` / `dp_win32_msvcrt_32` host
   tests and the `SHORT_FILE_SYSCALL` rule in
   `tools/test/check-syscall-arg-contracts.py`; not exercised by an
   on-target PE32 image.
+- **Wide file names in the CRTs and ntdll** follow `kernel32`'s rule: units
+  up to U+00FF pass as one byte; a name with a higher unit, or one that
+  does not fit, is refused (`ENOENT`; `STATUS_INVALID_PARAMETER` from
+  `NtCreateFile` / `NtOpenFile` / `NtQuery*AttributesFile` /
+  `NtCreateUserProcess`) instead of being opened under a substituted or
+  cut name. `msvcrt` `_wfopen` is the exception: it passes UTF-8. Guarded
+  by the `dp_win32_{ucrtbase,ucrtbase_32,msvcrt,ntdll,shlwapi}` tests.
 - `user32_32` and `gdi32_32` are **REAL** as of 2026-07-28 — the
   USER32 rung of the PE32 ladder. Before that slice, every export in
   both files returned a constant and **neither file issued a single

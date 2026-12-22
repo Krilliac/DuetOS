@@ -1382,7 +1382,7 @@ profiler have landed — see [Live Updates](../tooling/Live-Updates.md) and
 ### Win32 userland follow-ups (LG-win32-userland-libs, added 2026-12-19)
 
 - **PE32 C++ catch (B34 rest).** `__CxxFrameHandler3` in `userland/libs/vcruntime140_32/vcruntime140_32.c` returns ExceptionContinueSearch (`// GAP:`), so a 0xE06D7363 throw is never caught and `__scrt_common_main_seh`'s `_seh_filter_exe` exits the app. Exit: an MSVC-built PE32 fixture with try/catch that returns from its catch block.
-- **Remaining `& 0xFF` name narrowing.** These still mask UTF-16 code units, so distinct names can alias: `kernel32_fs.c` `NormalizePathW` (FindFirstFileW and friends), `GetFileAttributesW` and `GetTempFileNameW` (L23's file); `kernel32_32_sync.c` (named PE32 sync objects); `kernel32_32.c` (two path/module-name copies). Route them through `Win32WidePathToNarrow` / `Duet32WideToAscii` and fail on a code unit above 0xFF.
+- **Remaining `& 0xFF` name narrowing.** These still mask UTF-16 code units, so distinct names can alias: `kernel32_32_sync.c` (named PE32 sync objects); `kernel32_32.c` (two path/module-name copies). Route them through `Win32WidePathToNarrow` / `Duet32WideToAscii` and fail on a code unit above 0xFF.
 - **WinHTTP upload body.** `WinHttpWriteData` reports bytes as written without sending them, and `WinHttpSendRequest` sends `lpOptional` without a Content-Length unless the caller supplies one (`dwTotalLength` is ignored). A `lpOptional` body above 1500 bytes used to be cut short silently by the kernel stream-send clamp (`kDgramStageInline`); the body and wire block are now looped out whole, but the Content-Length gap stays.
 
 ### ResourceDomain frame + tick charging

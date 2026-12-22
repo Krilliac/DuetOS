@@ -1450,17 +1450,21 @@ __declspec(dllexport) int _open(const char* path, int oflag, ...)
     return -1;
 }
 
+/* Narrows a wide name as kernel32 does. A name with no byte form, or one that
+ * does not fit, is refused with ENOENT: a substituted or cut name would open,
+ * and with "w" empty, another file. */
+static int ucrt32_narrow_path(const wchar_t16* path, char* out, unsigned cap)
+{
+    if (Duet32WideToAscii(path, out, (int)cap) > 0)
+        return 1;
+    g_errno = 2; /* ENOENT */
+    return 0;
+}
+
 __declspec(dllexport) int _wopen(const wchar_t16* path, int oflag, ...)
 {
     char abuf[256];
-    size_t i = 0;
-    while (i < 255 && path && path[i])
-    {
-        abuf[i] = (char)(path[i] <= 0x7Fu ? path[i] : '?');
-        ++i;
-    }
-    abuf[i] = '\0';
-    return _open(abuf, oflag);
+    return ucrt32_narrow_path(path, abuf, sizeof(abuf)) ? _open(abuf, oflag) : -1;
 }
 
 /* The kernel moves at most this many bytes per read or write call. */
@@ -1614,18 +1618,6 @@ __declspec(dllexport) int _open_osfhandle(long osf, int flags)
     return -1;
 }
 
-static unsigned ucrt32_narrow_path(const wchar_t16* path, char* out, unsigned cap)
-{
-    unsigned i = 0;
-    while (i + 1u < cap && path && path[i])
-    {
-        out[i] = (char)(path[i] <= 0x7Fu ? path[i] : '?');
-        ++i;
-    }
-    out[i] = '\0';
-    return i;
-}
-
 /* st_mode as the UCRT derives it from file attributes. */
 static unsigned short ucrt32_mode_from_attrs(unsigned attrs)
 {
@@ -1752,15 +1744,13 @@ __declspec(dllexport) int _stat64i32(const char* path, void* st)
 __declspec(dllexport) int _wstat64(const wchar_t16* path, void* st)
 {
     char abuf[256];
-    (void)ucrt32_narrow_path(path, abuf, sizeof(abuf));
-    return _stat64(abuf, st);
+    return ucrt32_narrow_path(path, abuf, sizeof(abuf)) ? _stat64(abuf, st) : -1;
 }
 
 __declspec(dllexport) int _wstat64i32(const wchar_t16* path, void* st)
 {
     char abuf[256];
-    (void)ucrt32_narrow_path(path, abuf, sizeof(abuf));
-    return _stat64i32(abuf, st);
+    return ucrt32_narrow_path(path, abuf, sizeof(abuf)) ? _stat64i32(abuf, st) : -1;
 }
 
 __declspec(dllexport) void* fopen(const char* path, const char* mode)
@@ -1792,14 +1782,9 @@ __declspec(dllexport) void* fopen(const char* path, const char* mode)
 __declspec(dllexport) void* _wfopen(const wchar_t16* path, const wchar_t16* mode)
 {
     char pbuf[256], mbuf[16];
+    if (!ucrt32_narrow_path(path, pbuf, sizeof(pbuf)))
+        return (void*)0;
     size_t i = 0;
-    while (i < 255 && path && path[i])
-    {
-        pbuf[i] = (char)(path[i] <= 0x7Fu ? path[i] : '?');
-        ++i;
-    }
-    pbuf[i] = '\0';
-    i = 0;
     while (i < 15 && mode && mode[i])
     {
         mbuf[i] = (char)(mode[i] <= 0x7Fu ? mode[i] : '?');
