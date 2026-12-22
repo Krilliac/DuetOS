@@ -12078,6 +12078,23 @@ host_kernel_function(keyboard_leds drivers/input/ps2kbd.cpp "bool Ps2KeyboardSen
 host_kernel_function(keyboard_leds drivers/input/ps2kbd.cpp "bool Ps2KeyboardSendLeds" leds_send_leds)
 host_kernel_function(keyboard_leds drivers/usb/xhci_input.cpp "bool XhciKeyboardsSetLeds" leds_xhci_set)
 
+# m-usb-input: a restart of the "drivers/input" domain and a wake from sleep
+# while the kbd-cmd task has a command for the keyboard (whole drivers).
+add_host_test(ps2_restart)
+target_compile_definitions(test_ps2_restart PRIVATE DUETOS_HOST_TEST=1)
+target_include_directories(test_ps2_restart BEFORE PRIVATE "${CMAKE_SOURCE_DIR}/ps2_restart_shim")
+target_sources(
+    test_ps2_restart
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/input/keymaps.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/input/keyboard_leds.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/input/ps2kbd.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/input/ps2mouse.cpp"
+)
+target_link_libraries(test_ps2_restart PRIVATE Threads::Threads)
+fuvm_extract_span(ps2_restart power/suspend.cpp "void ResumeSerial()" "// Re-establish the interrupt controllers" ps2r_participants)
+host_kernel_function(ps2_restart power/suspend.cpp "void PowerSuspendInit" ps2r_suspend_init)
+
 # c-pe32-cxx: the PE32 (i386) C++ exception personality (duet_cxx_frame32.h)
 # on hand-built FuncInfo / ThrowInfo tables.
 add_host_test(pe32_cxx_frame)
