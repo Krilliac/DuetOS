@@ -3,7 +3,7 @@
 > **Audience:** Kernel hackers, UI / shell contributors
 >
 > **Execution context:** Kernel — built and dispatched from the input
-> readers in `kernel/core/boot_tasks.cpp`, runs in process context
+> readers in `kernel/core/main.cpp`, runs in process context
 >
 > **Maturity:** active — root + submenus + `/APPS` manifest shortcuts
 > shipped; per-open rebuild keeps dynamic content fresh
@@ -14,28 +14,18 @@ anchored to the START button on the taskbar and built fresh each
 time the menu opens, so freshly-dropped `/APPS/*.MNF` shortcuts
 appear without a reboot.
 
-In the DuetAero and DuetAeroLight themes START opens a different,
-two-column menu
-([`aero_start_menu.cpp`](../../kernel/drivers/video/aero_start_menu.cpp)).
-The tree and limits below apply to the other themes. The `Lock` button of
-the Aero menu currently **ends the session** (it calls
-`LoginDesktopLogout`), so unsaved desktop state is lost; on a session
-opened over COM1 it is refused and the screen stays unlocked.
-
 ## Layout
 
-The root has eight entries; each panel fits inside the menu renderer's
-twelve-item-per-panel cap (`kMaxItems` in
-`kernel/drivers/video/menu.cpp`).
+The root has six rows; submenus are at most ten rows so each
+panel fits inside the menu renderer's twelve-item-per-panel cap
+(`kMaxItems` in `kernel/drivers/video/menu.cpp`).
 
 ```
 START
 ├── APPS ▸          CALCULATOR, NOTEPAD, FILES, CLOCK, CALENDAR,
 │                   BROWSER, IMAGE VIEWER, GFX DEMO, ABOUT, HELP
-├── UTILITIES ▸     HEX VIEWER, CHARACTER MAP, TERMINAL
-├── SYSTEM ▸        SETTINGS, TASK MANAGER, SYSTEM MONITOR,
-│                   KERNEL LOG, NOTIFICATIONS, NETWORK STATUS,
-│                   DEVICE MANAGER, FIREWALL, DEBUGGER,
+├── SYSTEM ▸        SETTINGS, TASK MANAGER, KERNEL LOG,
+│                   NETWORK STATUS, DEVICE MANAGER, FIREWALL,
 │                   ───, CYCLE WINDOWS, SWITCH TO TTY
 ├── USER APPS ▸     /APPS/*.MNF shortcuts (≤ 12, disabled when empty)
 ├── ───
@@ -85,14 +75,12 @@ The dispatch handler is `DispatchMenuAction` in
 
 ## Relevant files
 
-- `kernel/core/boot_tasks.cpp` — root + submenu tables, input readers.
-- `kernel/core/menu_dispatch.cpp` — action dispatch (`DispatchMenuAction`).
+- `kernel/core/main.cpp` — root + submenu tables, dispatch.
 - `kernel/drivers/video/menu.{h,cpp}` — renderer + hit-test.
 - `kernel/drivers/video/start_menu_apps.{h,cpp}` — `/APPS`
   manifest scanner.
 - `kernel/apps/{netstatus,devicemgr,firewall}.{h,cpp}` — the
   bespoke viewers backing actions 60/61/62.
-- `kernel/drivers/video/aero_start_menu.{h,cpp}` — the DuetAero menu.
 - `kernel/security/login.{h,cpp}` — `LoginLock` (action 42)
   and `LoginDesktopLogout` (action 43; ends only a session
   opened at the local console — see
@@ -100,3 +88,12 @@ The dispatch handler is `DispatchMenuAction` in
 - `kernel/power/reboot.{h,cpp}` — `KernelReboot` (action 40)
   and `KernelHalt` (action 41), gated by `AuthLocalConsoleIsAdmin`
   in `kernel/core/menu_dispatch.cpp` (`MenuReboot` / `MenuShutdown`).
+
+## The Aero menu's `Lock` button
+
+In the Duet Aero and Duet Aero Light themes START opens
+[`aero_start_menu.cpp`](../../kernel/drivers/video/aero_start_menu.cpp).
+Its `Lock` button does not lock: it calls `LoginDesktopLogout`, so the
+session **ends** and unsaved desktop state is lost. A session that was
+not opened at the local console (COM1, drsh) is not ended: the call is
+refused and the screen stays unlocked.
