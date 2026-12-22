@@ -1,3 +1,4 @@
+#include "../common/duet_handle_bands.h"
 #include "kernel32_internal.h"
 #include "kernel32_wpath.h"
 
@@ -18,6 +19,8 @@ typedef unsigned long NTSTATUS;
 #define ERROR_FILE_NOT_FOUND 2UL
 #define ERROR_PATH_NOT_FOUND 3UL
 #define ERROR_ACCESS_DENIED 5UL
+#define ERROR_BROKEN_PIPE 109UL
+#define DUET_STATUS_PIPE_BROKEN 0xC000014BUL
 #define ERROR_INVALID_HANDLE 6UL
 #define ERROR_GEN_FAILURE 31UL
 #define ERROR_SHARING_VIOLATION 32UL
@@ -65,6 +68,9 @@ static BOOL kernel32_is_dir_handle(unsigned long long raw)
     return raw >= 0xA00ULL && raw < 0xA08ULL;
 }
 
+/* File syscalls of this TU. The host test (DUETOS_K32_IO_HOST_TEST) supplies
+ * its own bodies over an in-memory file table. */
+#ifndef DUETOS_K32_IO_HOST_TEST
 static long long kernel32_raw_sys_file_fstat(unsigned long long raw, long long* size_out)
 {
     long long status;
@@ -75,6 +81,114 @@ static long long kernel32_raw_sys_file_fstat(unsigned long long raw, long long* 
                      : "memory");
     return status;
 }
+
+static long long k32_io_sys_file_seek(unsigned long long h, long long offset, long long whence)
+{
+    long long rv;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)23) /* SYS_FILE_SEEK */, "D"((long long)h), "S"(offset), "d"(whence)
+                     : "memory");
+    return rv;
+}
+
+static long long k32_io_sys_file_read(unsigned long long h, void* buf, unsigned long long n)
+{
+    long long rv;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)21) /* SYS_FILE_READ */, "D"((long long)h), "S"((long long)(UINT_PTR)buf),
+                       "d"((long long)n)
+                     : "memory");
+    return rv;
+}
+
+static long long k32_io_sys_file_write(unsigned long long h, const void* buf, unsigned long long n)
+{
+    long long rv;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)43) /* SYS_FILE_WRITE */, "D"((long long)h), "S"((long long)(UINT_PTR)buf),
+                       "d"((long long)n)
+                     : "memory");
+    return rv;
+}
+
+/* SYS_FILE_READ_AT (242) / SYS_FILE_WRITE_AT (243): positional transfer
+ * at `off` that neither uses nor moves the handle cursor. The offset
+ * travels as two 32-bit halves (r10 = low, r8 = high), the shape PE32
+ * callers can also produce. Returns the byte count or a negative value. */
+static long long win32_file_xfer_at(long long nr, unsigned long long h, const void* buf, unsigned long long n,
+                                    unsigned long long off)
+{
+    long long rv;
+    register long long r10_lo __asm__("r10") = (long long)(off & 0xFFFFFFFFULL);
+    register long long r8_hi __asm__("r8") = (long long)(off >> 32);
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"(nr), "D"((long long)h), "S"((long long)(UINT_PTR)buf), "d"((long long)n), "r"(r10_lo),
+                       "r"(r8_hi)
+                     : "memory");
+    return rv;
+}
+
+static long long k32_io_sys_create_pipe(unsigned long long* read_h, unsigned long long* write_h)
+{
+    long long rv;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)186) /* SYS_WIN32_CREATE_PIPE */, "D"((long long)read_h), "S"((long long)write_h)
+                     : "memory");
+    return rv;
+}
+
+static long long k32_io_sys_file_truncate(long long h, long long sz)
+{
+    long long trunc_rv;
+    __asm__ volatile("int $0x80"
+                     : "=a"(trunc_rv)
+                     : "a"((long long)232), /* SYS_FILE_TRUNCATE */
+                       "D"(h), "S"(sz)
+                     : "memory");
+    return trunc_rv;
+}
+
+/* kWin32ExtPipeState: see kernel32_internal.h. */
+long long kernel32_pipe_state(HANDLE h, void* buf, DWORD cap, unsigned int out[4])
+{
+    long long rv;
+    register long long r10_buf __asm__("r10") = (long long)(UINT_PTR)buf;
+    register long long r8_cap __asm__("r8") = (long long)cap;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)240) /* SYS_WIN32_EXT_OP */, "D"((long long)15), "S"((long long)(UINT_PTR)h),
+                       "d"((long long)(UINT_PTR)out), "r"(r10_buf), "r"(r8_cap)
+                     : "memory");
+    return rv;
+}
+
+/* See kernel32_internal.h. */
+long long kernel32_pipe_ext_op(unsigned long long op, unsigned long long a, unsigned long long b)
+{
+    long long rv;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)240) /* SYS_WIN32_EXT_OP */, "D"((long long)op), "S"((long long)a),
+                       "d"((long long)b)
+                     : "memory");
+    return rv;
+}
+
+static long long k32_io_sys_named_pipe_open(const char* name, int name_len)
+{
+    long long rv;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)203) /* SYS_NAMED_PIPE_OPEN */, "D"((long long)name), "S"((long long)name_len)
+                     : "memory");
+    return rv;
+}
+#endif /* !DUETOS_K32_IO_HOST_TEST */
 
 static BOOL kernel32_is_live_file_handle(HANDLE handle)
 {
@@ -143,6 +257,37 @@ static void file_meta_record(HANDLE h, DWORD desired_access)
     }
 }
 
+/* A process handle is one kernel row and DuplicateHandle hands the same value
+ * back, so kernel32 counts the extra aliases and CloseHandle drops one of them
+ * before it closes the row. Word per slot: (handle << 32) | extra aliases, so
+ * a later handle in the same slot starts from zero. */
+static unsigned long long g_process_aliases[DUET_PROCESS_HANDLE_ROWS];
+
+static void process_alias_add(unsigned long long handle)
+{
+    unsigned long long* word = &g_process_aliases[(handle & 0xFFFULL) - DUET_PROCESS_HANDLE_TAG];
+    unsigned long long seen = __atomic_load_n(word, __ATOMIC_ACQUIRE);
+    unsigned long long next;
+    do
+    {
+        const unsigned long long extra = (seen >> 32) == handle ? (seen & 0xFFFFFFFFULL) : 0ULL;
+        next = (handle << 32) | (extra + 1ULL);
+    } while (!__atomic_compare_exchange_n(word, &seen, next, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE));
+}
+
+/* 1 if an alias was dropped and the handle must stay open. */
+static int process_alias_drop(unsigned long long handle)
+{
+    unsigned long long* word = &g_process_aliases[(handle & 0xFFFULL) - DUET_PROCESS_HANDLE_TAG];
+    unsigned long long seen = __atomic_load_n(word, __ATOMIC_ACQUIRE);
+    while ((seen >> 32) == handle && (seen & 0xFFFFFFFFULL) != 0)
+    {
+        if (__atomic_compare_exchange_n(word, &seen, seen - 1ULL, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            return 1;
+    }
+    return 0;
+}
+
 /* CreateFileMappingW / OpenFileMappingW / MapViewOfFile / UnmapViewOfFile:
  * Back each mapping with its own page-aligned VirtualAlloc allocation so
  * VirtualProtect(..., PAGE_READONLY) on a mapped view never shares a 4 KiB
@@ -157,11 +302,105 @@ typedef struct
     unsigned long long alloc_size;
     DWORD protect;
     void* base;
+    /* Set only for a PAGE_READWRITE mapping of a file: the handle its changes
+     * are written through (one g_file_meta reference is held on it, so the
+     * program may close its own), and one hash per page of the bytes the file
+     * is known to hold. */
+    HANDLE file;
+    unsigned long long* page_hash;
     char name[260]; /* MAX_PATH, including the NUL */
 } DUETOS_FILEMAPPING;
 
 #define DUETOS_FILEMAPPING_MAX 32
 static DUETOS_FILEMAPPING g_filemappings[DUETOS_FILEMAPPING_MAX];
+
+/* FILE_MAP_COPY views. All other views of a mapping share its one buffer; a
+ * copy view has its own, so its changes stay private. */
+typedef struct
+{
+    int slot; /* mapping index + 1; 0 = free entry */
+    void* base;
+    unsigned long long size;
+} DUETOS_COPY_VIEW;
+
+#define DUETOS_COPY_VIEW_MAX 32
+static DUETOS_COPY_VIEW g_copy_views[DUETOS_COPY_VIEW_MAX];
+
+#define DFM_PAGE_BYTES 4096ULL
+
+static unsigned long long dfm_hash(const unsigned char* p, unsigned long long n)
+{
+    unsigned long long h = n;
+    while (n != 0)
+    {
+        unsigned long long word = 0;
+        const unsigned int take = n < sizeof(word) ? (unsigned int)n : (unsigned int)sizeof(word);
+        for (unsigned int i = 0; i < take; ++i)
+            word |= (unsigned long long)p[i] << (8u * i);
+        /* The shift spreads a change of the top bit; multiplying alone would
+         * let two sign flips in a row cancel out. */
+        h = (h ^ word) * 0x9E3779B97F4A7C15ULL;
+        h ^= h >> 32;
+        p += take;
+        n -= take;
+    }
+    return h;
+}
+
+/* Bytes of page `page` that belong to the file (the last page may be short). */
+static unsigned long long dfm_page_bytes(const DUETOS_FILEMAPPING* m, unsigned long long page)
+{
+    const unsigned long long left = m->size - page * DFM_PAGE_BYTES;
+    return left < DFM_PAGE_BYTES ? left : DFM_PAGE_BYTES;
+}
+
+/* Write the changed pages of [begin, end) back to the file. Unchanged pages
+ * are left alone, so a WriteFile to another part of the file is not undone.
+ * Returns 0 if a page could not be written; that page is tried again by the
+ * next flush. */
+static int dfm_write_back(DUETOS_FILEMAPPING* m, unsigned long long begin, unsigned long long end)
+{
+    if (m->file == (HANDLE)0)
+        return 1;
+    if (end > m->size)
+        end = m->size;
+    int ok = 1;
+    for (unsigned long long page = begin / DFM_PAGE_BYTES; page * DFM_PAGE_BYTES < end; ++page)
+    {
+        const unsigned long long off = page * DFM_PAGE_BYTES;
+        const unsigned long long len = dfm_page_bytes(m, page);
+        const unsigned char* src = (const unsigned char*)m->base + off;
+        /* Hashed before the write: a store that lands in between is seen as a
+         * change by the next flush. */
+        const unsigned long long now = dfm_hash(src, len);
+        if (now == m->page_hash[page])
+            continue;
+        unsigned long long done = 0;
+        while (done < len)
+        {
+            const long long put = win32_file_xfer_at(243 /* SYS_FILE_WRITE_AT */, (unsigned long long)(UINT_PTR)m->file,
+                                                     src + done, len - done, off + done);
+            if (put <= 0)
+                break;
+            done += (unsigned long long)put;
+        }
+        if (done == len)
+            m->page_hash[page] = now;
+        else
+            ok = 0;
+    }
+    return ok;
+}
+
+/* ExitProcess: changes in views that are still mapped reach their files. */
+void kernel32_flush_mapped_views(void)
+{
+    for (int i = 0; i < DUETOS_FILEMAPPING_MAX; ++i)
+    {
+        if (g_filemappings[i].in_use && g_filemappings[i].view_refs > 0)
+            (void)dfm_write_back(&g_filemappings[i], 0, g_filemappings[i].size);
+    }
+}
 
 static int dfm_name_eq(const char* a, const char* b)
 {
@@ -175,6 +414,8 @@ static int dfm_name_eq(const char* a, const char* b)
     return a[i] == 0 && b[i] == 0;
 }
 
+__declspec(dllexport) BOOL CloseHandle(HANDLE h);
+
 static void dfm_maybe_release(int slot)
 {
     if (slot < 0 || slot >= DUETOS_FILEMAPPING_MAX || !g_filemappings[slot].in_use)
@@ -183,6 +424,12 @@ static void dfm_maybe_release(int slot)
     {
         if (g_filemappings[slot].base != (void*)0)
             (void)VirtualFree(g_filemappings[slot].base, 0, 0x8000u /* MEM_RELEASE */);
+        if (g_filemappings[slot].page_hash != (unsigned long long*)0)
+            (void)VirtualFree(g_filemappings[slot].page_hash, 0, 0x8000u /* MEM_RELEASE */);
+        if (g_filemappings[slot].file != (HANDLE)0)
+            (void)CloseHandle(g_filemappings[slot].file);
+        g_filemappings[slot].page_hash = (unsigned long long*)0;
+        g_filemappings[slot].file = (HANDLE)0;
         g_filemappings[slot].base = (void*)0;
         g_filemappings[slot].size = 0;
         g_filemappings[slot].alloc_size = 0;
@@ -259,12 +506,7 @@ __declspec(dllexport) HANDLE CreateFileMappingW(HANDLE hFile, void* sec, DWORD p
             }
         }
         long long fsize = 0;
-        long long fstat_rv;
-        __asm__ volatile("int $0x80"
-                         : "=a"(fstat_rv)
-                         : "a"((long long)24) /* SYS_FILE_FSTAT */, "D"((long long)fh_raw), "S"((long long)&fsize)
-                         : "memory");
-        if (fstat_rv != 0 || fsize < 0)
+        if (kernel32_raw_sys_file_fstat(fh_raw, &fsize) != 0 || fsize < 0)
         {
             SetLastError(ERROR_INVALID_HANDLE);
             return (HANDLE)0;
@@ -302,20 +544,33 @@ __declspec(dllexport) HANDLE CreateFileMappingW(HANDLE hFile, void* sec, DWORD p
         return (HANDLE)0;
     }
 
+    const int writes_back = is_file_backed && base_prot == 0x04u /* PAGE_READWRITE */;
+    unsigned long long* page_hash = (unsigned long long*)0;
+    if (writes_back)
+    {
+        const unsigned long long pages = alloc_size / DFM_PAGE_BYTES;
+        page_hash = (unsigned long long*)VirtualAlloc((void*)0, pages * sizeof(*page_hash), 0x3000u, 0x04u);
+        if (page_hash == (unsigned long long*)0)
+        {
+            (void)VirtualFree(mem, 0, 0x8000u /* MEM_RELEASE */);
+            SetLastError(8 /* ERROR_NOT_ENOUGH_MEMORY */);
+            return (HANDLE)0;
+        }
+        /* The file takes the size of the mapping at once: a positional write
+         * may not start past its end. */
+        if (total > file_bytes && k32_io_sys_file_truncate((long long)fh_raw, (long long)total) != 0)
+        {
+            (void)VirtualFree(page_hash, 0, 0x8000u);
+            (void)VirtualFree(mem, 0, 0x8000u);
+            SetLastError(112 /* ERROR_DISK_FULL */);
+            return (HANDLE)0;
+        }
+    }
+
     if (is_file_backed && file_bytes > 0)
     {
-        long long saved_pos = 0;
-        __asm__ volatile("int $0x80"
-                         : "=a"(saved_pos)
-                         : "a"((long long)23) /* SYS_FILE_SEEK */, "D"((long long)fh_raw), "S"((long long)0),
-                           "d"((long long)1) /* SEEK_CUR */
-                         : "memory");
-        long long seek0 = 0;
-        __asm__ volatile("int $0x80"
-                         : "=a"(seek0)
-                         : "a"((long long)23) /* SYS_FILE_SEEK */, "D"((long long)fh_raw), "S"((long long)0),
-                           "d"((long long)0) /* SEEK_SET */
-                         : "memory");
+        const long long saved_pos = k32_io_sys_file_seek(fh_raw, 0, 1 /* SEEK_CUR */);
+        (void)k32_io_sys_file_seek(fh_raw, 0, 0 /* SEEK_SET */);
         unsigned long long want = (file_bytes < total) ? file_bytes : total;
         unsigned long long got = 0;
         unsigned char* dst = (unsigned char*)mem;
@@ -324,27 +579,22 @@ __declspec(dllexport) HANDLE CreateFileMappingW(HANDLE hFile, void* sec, DWORD p
             unsigned long long chunk = want - got;
             if (chunk > 0x10000ULL)
                 chunk = 0x10000ULL;
-            long long rrv = 0;
-            __asm__ volatile("int $0x80"
-                             : "=a"(rrv)
-                             : "a"((long long)21) /* SYS_FILE_READ */, "D"((long long)fh_raw),
-                               "S"((long long)(dst + got)), "d"((long long)chunk)
-                             : "memory");
+            const long long rrv = k32_io_sys_file_read(fh_raw, dst + got, chunk);
             if (rrv <= 0)
                 break;
             got += (unsigned long long)rrv;
         }
         if (saved_pos >= 0)
+            (void)k32_io_sys_file_seek(fh_raw, saved_pos, 0 /* SEEK_SET */);
+        if (writes_back && got < want)
         {
-            long long restore_rv = 0;
-            __asm__ volatile("int $0x80"
-                             : "=a"(restore_rv)
-                             : "a"((long long)23) /* SYS_FILE_SEEK */, "D"((long long)fh_raw), "S"(saved_pos),
-                               "d"((long long)0) /* SEEK_SET */
-                             : "memory");
-            (void)restore_rv;
+            /* Zeros stand where the file could not be read; they must never
+             * be written over it. */
+            (void)VirtualFree(page_hash, 0, 0x8000u);
+            (void)VirtualFree(mem, 0, 0x8000u);
+            SetLastError(30 /* ERROR_READ_FAULT */);
+            return (HANDLE)0;
         }
-        (void)seek0;
     }
 
     if ((protect & 0xFFu) == 0x02u /* PAGE_READONLY */)
@@ -360,6 +610,21 @@ __declspec(dllexport) HANDLE CreateFileMappingW(HANDLE hFile, void* sec, DWORD p
     g_filemappings[slot].alloc_size = alloc_size;
     g_filemappings[slot].protect = protect;
     g_filemappings[slot].base = mem;
+    g_filemappings[slot].page_hash = page_hash;
+    g_filemappings[slot].file = (HANDLE)0;
+    if (writes_back)
+    {
+        for (unsigned long long page = 0; page * DFM_PAGE_BYTES < total; ++page)
+            page_hash[page] = dfm_hash((const unsigned char*)mem + page * DFM_PAGE_BYTES,
+                                       dfm_page_bytes(&g_filemappings[slot], page));
+        /* Windows keeps the file open until the mapping is gone. */
+        if (file_meta_find(hFile) < 0)
+            file_meta_record(hFile, 0xC0000000u /* GENERIC_READ | GENERIC_WRITE */);
+        const int midx = file_meta_find(hFile);
+        if (midx >= 0)
+            g_file_meta[midx].refs += 1;
+        g_filemappings[slot].file = hFile;
+    }
     for (int ni = 0; ni < (int)sizeof(nbuf); ++ni)
         g_filemappings[slot].name[ni] = nbuf[ni];
     /* Sentinel handle: 0x6000 + slot. */
@@ -397,8 +662,6 @@ __declspec(dllexport) HANDLE OpenFileMappingW(DWORD desired, BOOL inherit, const
 __declspec(dllexport) void* MapViewOfFile(HANDLE h, DWORD desired, DWORD offHigh, DWORD offLow,
                                           unsigned long long bytes)
 {
-    (void)desired;
-    (void)bytes;
     unsigned long long handle_v = (unsigned long long)h;
     if (handle_v < 0x6000 || handle_v >= 0x6000 + DUETOS_FILEMAPPING_MAX)
         return (void*)0;
@@ -406,30 +669,113 @@ __declspec(dllexport) void* MapViewOfFile(HANDLE h, DWORD desired, DWORD offHigh
     if (!g_filemappings[slot].in_use || g_filemappings[slot].base == (void*)0)
         return (void*)0;
     unsigned long long offset = ((unsigned long long)offHigh << 32) | offLow;
-    if (offset > g_filemappings[slot].alloc_size)
+    if (offset >= g_filemappings[slot].alloc_size)
         return (void*)0;
+    unsigned char* src = (unsigned char*)g_filemappings[slot].base + offset;
+    const int wants_write = (desired & 0x2u /* FILE_MAP_WRITE */) != 0;
+    if (wants_write && (g_filemappings[slot].protect & 0xFFu) != 0x04u /* PAGE_READWRITE */)
+    {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return (void*)0;
+    }
+    if (!wants_write && (desired & 0x1u /* FILE_MAP_COPY */) != 0)
+    {
+        const unsigned long long rest = g_filemappings[slot].alloc_size - offset;
+        const unsigned long long size = bytes != 0 && bytes < rest ? bytes : rest;
+        for (int i = 0; i < DUETOS_COPY_VIEW_MAX; ++i)
+        {
+            if (g_copy_views[i].slot != 0)
+                continue;
+            unsigned char* copy = (unsigned char*)VirtualAlloc((void*)0, size, 0x3000u, 0x04u);
+            if (copy == (unsigned char*)0)
+                break;
+            for (unsigned long long b = 0; b < size; ++b)
+                copy[b] = src[b];
+            g_copy_views[i].slot = slot + 1;
+            g_copy_views[i].base = copy;
+            g_copy_views[i].size = size;
+            g_filemappings[slot].view_refs += 1;
+            return copy;
+        }
+        SetLastError(8 /* ERROR_NOT_ENOUGH_MEMORY */);
+        return (void*)0;
+    }
     g_filemappings[slot].view_refs += 1;
-    return (void*)((unsigned char*)g_filemappings[slot].base + offset);
+    return src;
+}
+
+/* Index of the mapping whose shared buffer holds `base`, or -1. */
+static int dfm_slot_of_view(const void* base)
+{
+    const unsigned long long addr = (unsigned long long)(UINT_PTR)base;
+    for (int s = 0; s < DUETOS_FILEMAPPING_MAX; ++s)
+    {
+        if (!g_filemappings[s].in_use || g_filemappings[s].base == (void*)0)
+            continue;
+        const unsigned long long lo = (unsigned long long)(UINT_PTR)g_filemappings[s].base;
+        if (addr >= lo && addr < lo + g_filemappings[s].alloc_size)
+            return s;
+    }
+    return -1;
+}
+
+static int dfm_copy_view_of(const void* base)
+{
+    const unsigned long long addr = (unsigned long long)(UINT_PTR)base;
+    for (int i = 0; i < DUETOS_COPY_VIEW_MAX; ++i)
+    {
+        const unsigned long long lo = (unsigned long long)(UINT_PTR)g_copy_views[i].base;
+        if (g_copy_views[i].slot != 0 && addr >= lo && addr < lo + g_copy_views[i].size)
+            return i;
+    }
+    return -1;
+}
+
+__declspec(dllexport) BOOL FlushViewOfFile(const void* base, SIZE_T bytes)
+{
+    if (dfm_copy_view_of(base) >= 0)
+        return 1; /* private data: nothing goes to the file */
+    const int s = dfm_slot_of_view(base);
+    if (s < 0)
+    {
+        SetLastError(487 /* ERROR_INVALID_ADDRESS */);
+        return 0;
+    }
+    const unsigned long long begin =
+        (unsigned long long)(UINT_PTR)base - (unsigned long long)(UINT_PTR)g_filemappings[s].base;
+    const unsigned long long rest = g_filemappings[s].alloc_size - begin;
+    const unsigned long long len = bytes != 0 && (unsigned long long)bytes < rest ? (unsigned long long)bytes : rest;
+    if (!dfm_write_back(&g_filemappings[s], begin, begin + len))
+    {
+        SetLastError(29 /* ERROR_WRITE_FAULT */);
+        return 0;
+    }
+    return 1;
 }
 
 __declspec(dllexport) BOOL UnmapViewOfFile(const void* base)
 {
     if (base == (const void*)0)
         return 0;
-    unsigned long long addr = (unsigned long long)(UINT_PTR)base;
-    for (int s = 0; s < DUETOS_FILEMAPPING_MAX; ++s)
+    const int copy = dfm_copy_view_of(base);
+    const int s = copy >= 0 ? g_copy_views[copy].slot - 1 : dfm_slot_of_view(base);
+    if (s < 0)
+        return 1;
+    if (copy >= 0)
     {
-        if (!g_filemappings[s].in_use || g_filemappings[s].base == (void*)0)
-            continue;
-        unsigned long long lo = (unsigned long long)(UINT_PTR)g_filemappings[s].base;
-        unsigned long long hi = lo + g_filemappings[s].alloc_size;
-        if (addr >= lo && addr < hi)
-        {
-            if (g_filemappings[s].view_refs > 0)
-                g_filemappings[s].view_refs -= 1;
-            dfm_maybe_release(s);
-            return 1;
-        }
+        (void)VirtualFree(g_copy_views[copy].base, 0, 0x8000u /* MEM_RELEASE */);
+        g_copy_views[copy].slot = 0;
+        g_copy_views[copy].base = (void*)0;
+        g_copy_views[copy].size = 0;
+    }
+    if (g_filemappings[s].view_refs > 0)
+        g_filemappings[s].view_refs -= 1;
+    const int saved = g_filemappings[s].view_refs > 0 || dfm_write_back(&g_filemappings[s], 0, g_filemappings[s].size);
+    dfm_maybe_release(s);
+    if (!saved)
+    {
+        SetLastError(29 /* ERROR_WRITE_FAULT */);
+        return 0;
     }
     return 1;
 }
@@ -1036,24 +1382,6 @@ static unsigned long long win32_overlapped_offset(const void* ov)
     __builtin_memcpy(&lo, p + OVERLAPPED_OFF_OFFSET_LO, sizeof(lo));
     __builtin_memcpy(&hi, p + OVERLAPPED_OFF_OFFSET_HI, sizeof(hi));
     return ((unsigned long long)hi << 32) | lo;
-}
-
-/* SYS_FILE_READ_AT (242) / SYS_FILE_WRITE_AT (243): positional transfer
- * at `off` that neither uses nor moves the handle cursor. The offset
- * travels as two 32-bit halves (r10 = low, r8 = high), the shape PE32
- * callers can also produce. Returns the byte count or a negative value. */
-static long long win32_file_xfer_at(long long nr, unsigned long long h, const void* buf, unsigned long long n,
-                                    unsigned long long off)
-{
-    long long rv;
-    register long long r10_lo __asm__("r10") = (long long)(off & 0xFFFFFFFFULL);
-    register long long r8_hi __asm__("r8") = (long long)(off >> 32);
-    __asm__ volatile("int $0x80"
-                     : "=a"(rv)
-                     : "a"(nr), "D"((long long)h), "S"((long long)(UINT_PTR)buf), "d"((long long)n), "r"(r10_lo),
-                       "r"(r8_hi)
-                     : "memory");
-    return rv;
 }
 
 static void win32_overlapped_complete(void* ov, unsigned long long status, unsigned long long bytes)
@@ -2097,8 +2425,8 @@ __declspec(dllexport) BOOL HeapQueryInformation(HANDLE heap, int info_class, voi
     return 0;
 }
 
-/* DuplicateHandle — refcount intra-process duplicates of tracked file
- * handles and file-mapping handles so closing one alias does not close
+/* DuplicateHandle — refcount intra-process duplicates of tracked file,
+ * file-mapping, IOCP and process handles so closing one alias does not close
  * the underlying kernel handle while another owner still holds it. */
 __declspec(dllexport) BOOL DuplicateHandle(HANDLE src_proc, HANDLE src, HANDLE dst_proc, HANDLE* dst, DWORD access,
                                            BOOL inherit, DWORD opts)
@@ -2135,6 +2463,10 @@ __declspec(dllexport) BOOL DuplicateHandle(HANDLE src_proc, HANDLE src, HANDLE d
                 return 0;
             }
             g_iocp[slot].refs += 1;
+        }
+        else if (duet_is_process_handle(src_raw))
+        {
+            process_alias_add(src_raw);
         }
         else if (kernel32_is_file_handle(src_raw))
         {
@@ -2385,23 +2717,8 @@ __declspec(dllexport) HANDLE OpenProcess(DWORD access, BOOL inherit, DWORD pid)
  * handles dispatch by FsBackingKind through the file-route
  * layer to PipeRead / PipeWrite / PipeReleaseRead / PipeReleaseWrite.
  *
- * The legacy in-process ring (DUETOS_PIPE_RD / DUETOS_PIPE_WR
- * sentinels) is kept as a fallback for callers that hit the
- * kernel-side OOM path — the kernel's pipe pool is fixed at
- * 16 slots, and a workload that allocates 17 pipes still gets
- * a (process-local, non-cross-process) ring rather than a
- * NULL handle. */
-typedef struct
-{
-    unsigned char buf[4096];
-    unsigned int head, tail;
-    int in_use;
-} DUETOS_PIPE_RING;
-static DUETOS_PIPE_RING g_pipe;
-
-#define DUETOS_PIPE_RD ((HANDLE)(unsigned long long)0xA0010001ULL)
-#define DUETOS_PIPE_WR ((HANDLE)(unsigned long long)0xA0010002ULL)
-
+ * When the kernel has no pipe or no handle left, the call fails; a private
+ * ring inside this DLL would lose what a child process writes. */
 __declspec(dllexport) BOOL CreatePipe(HANDLE* rd, HANDLE* wr, void* sa, DWORD sz)
 {
     (void)sa;
@@ -2413,27 +2730,15 @@ __declspec(dllexport) BOOL CreatePipe(HANDLE* rd, HANDLE* wr, void* sa, DWORD sz
      * pool / table full. */
     unsigned long long read_h = 0;
     unsigned long long write_h = 0;
-    long long rv;
-    __asm__ volatile("int $0x80"
-                     : "=a"(rv)
-                     : "a"((long long)186) /* SYS_WIN32_CREATE_PIPE */, "D"((long long)&read_h),
-                       "S"((long long)&write_h)
-                     : "memory");
+    const long long rv = k32_io_sys_create_pipe(&read_h, &write_h);
     if (rv == 0 && read_h != 0 && write_h != 0)
     {
         *rd = (HANDLE)(UINT_PTR)read_h;
         *wr = (HANDLE)(UINT_PTR)write_h;
         return 1;
     }
-    /* Kernel-side allocation failed — fall back to the in-process
-     * ring. Loses cross-process semantics but keeps existing
-     * single-process callers working. */
-    g_pipe.head = 0;
-    g_pipe.tail = 0;
-    g_pipe.in_use = 1;
-    *rd = DUETOS_PIPE_RD;
-    *wr = DUETOS_PIPE_WR;
-    return 1;
+    SetLastError(1450 /* ERROR_NO_SYSTEM_RESOURCES */);
+    return 0;
 }
 
 /* Win32 named-pipe surface — CreateNamedPipeA/W + helpers.
@@ -2451,8 +2756,9 @@ __declspec(dllexport) BOOL CreatePipe(HANDLE* rd, HANDLE* wr, void* sa, DWORD sz
  * rejected at the syscall layer; callers see INVALID_HANDLE_VALUE.
  * ConnectNamedPipe is a no-op that returns TRUE (clients may
  * already have connected by the time the server calls it; v0 has
- * no overlapped-wait surface). WaitNamedPipe is a one-shot
- * "is the name registered?" probe. */
+ * no overlapped-wait surface). A pipe has one client at a time:
+ * until the server disconnects it, others get ERROR_PIPE_BUSY and
+ * can wait with WaitNamedPipe. */
 
 #define DUETOS_PIPE_ACCESS_INBOUND 0x00000001UL
 #define DUETOS_PIPE_ACCESS_OUTBOUND 0x00000002UL
@@ -2528,11 +2834,10 @@ __declspec(dllexport) HANDLE CreateNamedPipeW(const wchar_t16* lpName, DWORD dwO
 
 /* ConnectNamedPipe — Win32 contract: block until a client connects
  * (or return immediately with ERROR_PIPE_CONNECTED if one already
- * has). v0's kernel registry doesn't expose an "is connected?"
- * probe, and clients can connect at any time after CreateNamedPipe
- * returns, so we treat ConnectNamedPipe as a non-blocking always-
- * succeed. Server code that relies on the synchronisation gets a
- * GAP — documented in ipc/named_pipes.h. */
+ * has). Here it succeeds at once: clients can connect at any time
+ * after CreateNamedPipe or DisconnectNamedPipe, and a read by the
+ * server waits for the first one. */
+// GAP: does not wait for a client; an outbound server that loops connect, write, disconnect without a flush spins and drops each message - revisit with a kernel wait on the pipe's session (kWin32ExtNamedPipeListed can only be polled)
 __declspec(dllexport) BOOL ConnectNamedPipe(HANDLE h, void* lpOverlapped)
 {
     (void)h;
@@ -2540,45 +2845,44 @@ __declspec(dllexport) BOOL ConnectNamedPipe(HANDLE h, void* lpOverlapped)
     return 1;
 }
 
-/* DisconnectNamedPipe — server-side disconnect. The Win32 contract
- * lets the server keep the handle and re-issue ConnectNamedPipe;
- * v0 just no-ops and returns TRUE. The caller's eventual CloseHandle
- * tears down the pipe pool slot and registry entry. */
+/* DisconnectNamedPipe — the server is done with this client: unread data goes
+ * (FlushFileBuffers waits for the client to read it), a client that is still
+ * there gets an error, and the server's end waits for the next client. */
 __declspec(dllexport) BOOL DisconnectNamedPipe(HANDLE h)
 {
-    (void)h;
-    return 1;
+    if (kernel32_pipe_ext_op(16 /* kWin32ExtNamedPipeDisconnect */, (unsigned long long)(UINT_PTR)h, 0) == 0)
+        return 1;
+    SetLastError(ERROR_INVALID_HANDLE);
+    return 0;
 }
 
-/* WaitNamedPipe — caller wants to know if a server is listening on
- * NAME before calling CreateFile. v0 tries an OPEN, and if it
- * succeeds, immediately closes the new handle and returns TRUE.
- * Caller should still CreateFile to obtain the real client handle.
- * dwTimeout is ignored — the registry is non-blocking. */
+/* WaitNamedPipe — wait until the server of NAME can take a client. This must not
+ * open the pipe: the server would take the open and close for a client that came
+ * and went. dwTimeout 0 is the server's default, 50 ms, and 0xFFFFFFFF is for
+ * ever. The kernel has no wait for this, so it looks every 10 ms. */
 __declspec(dllexport) BOOL WaitNamedPipeA(const char* lpName, DWORD dwTimeout)
 {
-    (void)dwTimeout;
     char bare[96];
     const int name_len = duetos_named_pipe_strip_prefix_a(lpName, bare, sizeof(bare));
-    if (name_len <= 0)
-        return 0;
-    long long rv;
-    __asm__ volatile("int $0x80"
-                     : "=a"(rv)
-                     : "a"((long long)203), /* SYS_NAMED_PIPE_OPEN */
-                       "D"((long long)bare), "S"((long long)name_len)
-                     : "memory");
-    if (!kernel32_is_file_handle((unsigned long long)rv))
-        return 0;
-    /* Close the test-open handle so the caller's real CreateFileW
-     * can take its place — single-instance pipes have only one
-     * client slot. */
-    __asm__ volatile("int $0x80"
-                     :
-                     : "a"((long long)22), /* SYS_FILE_CLOSE */
-                       "D"(rv)
-                     : "memory");
-    return 1;
+    const ULONGLONG limit = dwTimeout == 0u ? 50u : dwTimeout;
+    const ULONGLONG start = GetTickCount64();
+    while (name_len > 0)
+    {
+        const long long state = kernel32_pipe_ext_op(17 /* kWin32ExtNamedPipeListed */,
+                                                     (unsigned long long)(UINT_PTR)bare, (unsigned long long)name_len);
+        if (state == 0)
+            return 1;
+        if (state != 1)
+            break;
+        if (dwTimeout != 0xFFFFFFFFu && GetTickCount64() - start >= limit)
+        {
+            SetLastError(121 /* ERROR_SEM_TIMEOUT */);
+            return 0;
+        }
+        Sleep(10);
+    }
+    SetLastError(ERROR_FILE_NOT_FOUND);
+    return 0;
 }
 
 __declspec(dllexport) BOOL WaitNamedPipeW(const wchar_t16* lpName, DWORD dwTimeout)
@@ -3291,8 +3595,6 @@ __declspec(dllexport) wchar_t16* lstrcatW(wchar_t16* dst, const wchar_t16* src)
  * shuffle the calling convention.
  *
  * WriteFile dispatches by handle range:
- *   - Pipe sentinel handles (DUETOS_PIPE_WR/_RD) → in-process
- *     anonymous-pipe ring.
  *   - Generation-bearing kernel file handles (low 12-bit tag
  *     0x100..0x10F, planted by CreateFileW via SYS_FILE_OPEN /
  *     SYS_FILE_CREATE) → SYS_FILE_WRITE
@@ -3313,26 +3615,6 @@ typedef void* LPDWORD_t; /* DWORD* via opaque pointer to avoid C-warning chains 
 
 __declspec(dllexport) BOOL WriteFile(HANDLE hFile, const void* buf, DWORD n, DWORD* lpWritten, void* lpOverlapped)
 {
-    /* Anonymous pipe: push bytes into the in-process ring instead
-     * of routing to stdout. Drop oldest on overflow to keep the
-     * producer non-blocking; matches the v0 stdin-ring policy on
-     * the kernel side. */
-    if (hFile == DUETOS_PIPE_WR && g_pipe.in_use)
-    {
-        const unsigned char* src = (const unsigned char*)buf;
-        DWORD wrote = 0;
-        while (wrote < n)
-        {
-            if (g_pipe.head - g_pipe.tail >= sizeof(g_pipe.buf))
-                ++g_pipe.tail;
-            g_pipe.buf[g_pipe.head & 0xFFF] = src[wrote++];
-            ++g_pipe.head;
-        }
-        if (lpWritten != (DWORD*)0)
-            *lpWritten = wrote;
-        return 1;
-    }
-
     const unsigned long long h_raw = (unsigned long long)(UINT_PTR)hFile;
 
     /* Kernel file handle (opaque generation plus low 0x100..0x10F tag).
@@ -3363,13 +3645,7 @@ __declspec(dllexport) BOOL WriteFile(HANDLE hFile, const void* buf, DWORD n, DWO
         if (lpOverlapped != (void*)0 && !positional)
         {
             long long eof_size = -1;
-            long long fstat_rv;
-            __asm__ volatile("int $0x80"
-                             : "=a"(fstat_rv)
-                             : "a"((long long)24), /* SYS_FILE_FSTAT */
-                               "D"((long long)h_raw), "S"((long long)&eof_size)
-                             : "memory");
-            if (fstat_rv == 0 && eof_size >= 0)
+            if (kernel32_raw_sys_file_fstat(h_raw, &eof_size) == 0 && eof_size >= 0)
             {
                 ov_off = (unsigned long long)eof_size;
                 positional = 1;
@@ -3377,6 +3653,8 @@ __declspec(dllexport) BOOL WriteFile(HANDLE hFile, const void* buf, DWORD n, DWO
         }
         const unsigned char* src_bytes = (const unsigned char*)buf;
         DWORD total_written = 0;
+        unsigned int state[4]; /* {type, flags, ..}, asked for only when a transfer fails */
+        unsigned long ov_error = 0xC0000001UL;
         int ok = 1;
         while (total_written < n)
         {
@@ -3389,17 +3667,26 @@ __declspec(dllexport) BOOL WriteFile(HANDLE hFile, const void* buf, DWORD n, DWO
             }
             else
             {
-                __asm__ volatile("int $0x80"
-                                 : "=a"(rv)
-                                 : "a"((long long)43), /* SYS_FILE_WRITE */
-                                   "D"((long long)h_raw), "S"((long long)(src_bytes + total_written)),
-                                   "d"((long long)chunk)
-                                 : "memory");
+                rv = k32_io_sys_file_write(h_raw, src_bytes + total_written, chunk);
             }
             if (rv < 0 || (unsigned long long)rv == ~0ULL)
             {
+                const int stream = kernel32_pipe_state(hFile, (void*)0, 0u, state) == 0 && state[0] != 1u;
+                if (stream && positional)
+                {
+                    positional = 0; /* a pipe or terminal ignores the offset */
+                    continue;
+                }
                 if (total_written == 0)
+                {
                     ok = 0;
+                    if (stream && state[0] == 3u)
+                    {
+                        const int reader_gone = (state[1] & 3u) == 3u;
+                        ov_error = reader_gone ? DUET_STATUS_PIPE_BROKEN : 0xC0000022UL /* STATUS_ACCESS_DENIED */;
+                        SetLastError(reader_gone ? ERROR_BROKEN_PIPE : ERROR_ACCESS_DENIED);
+                    }
+                }
                 break;
             }
             if (rv == 0)
@@ -3411,7 +3698,7 @@ __declspec(dllexport) BOOL WriteFile(HANDLE hFile, const void* buf, DWORD n, DWO
             *lpWritten = bytes;
         if (lpOverlapped != (void*)0)
         {
-            const unsigned long ov_status = ok ? 0UL : 0xC0000001UL;
+            const unsigned long ov_status = ok ? 0UL : ov_error;
             win32_overlapped_complete(lpOverlapped, (unsigned long long)ov_status, (unsigned long long)bytes);
             const int bidx = win32_iocp_lookup_binding(hFile);
             win32_iocp_deliver_file_completion(bidx >= 0 ? g_iocp_bindings[bidx].iocp_handle : (HANDLE)0, bytes,
@@ -3563,6 +3850,11 @@ static int kernel32_try_close_local(HANDLE h, BOOL* out_ok)
         *out_ok = 1;
         return 1;
     }
+    if (duet_is_process_handle(handle_v) && process_alias_drop(handle_v))
+    {
+        *out_ok = 1;
+        return 1;
+    }
     if (kernel32_is_file_handle(handle_v))
     {
         int midx = file_meta_find(h);
@@ -3621,17 +3913,6 @@ static long long k32_io_sys_file_open(const char* path, unsigned long long flags
                        "d"((long long)(unsigned long long)desired_access), "r"(open_share)
                      : "memory");
     return opened;
-}
-
-static long long k32_io_sys_file_truncate(long long h, long long sz)
-{
-    long long trunc_rv;
-    __asm__ volatile("int $0x80"
-                     : "=a"(trunc_rv)
-                     : "a"((long long)232), /* SYS_FILE_TRUNCATE */
-                       "D"(h), "S"(sz)
-                     : "memory");
-    return trunc_rv;
 }
 
 static long long k32_io_sys_file_create(const char* path, int path_len)
@@ -3709,13 +3990,11 @@ static HANDLE win32_create_file_normalized(const char* path, int path_len, DWORD
     {
         const char* name = path + 9;
         const int name_len = path_len - 9;
-        long long rv_pipe;
-        __asm__ volatile("int $0x80"
-                         : "=a"(rv_pipe)
-                         : "a"((long long)203), /* SYS_NAMED_PIPE_OPEN */
-                           "D"((long long)name), "S"((long long)name_len)
-                         : "memory");
-        return (HANDLE)rv_pipe;
+        const long long rv_pipe = k32_io_sys_named_pipe_open(name, name_len);
+        if (rv_pipe > 0)
+            return (HANDLE)rv_pipe;
+        SetLastError(rv_pipe == -2 ? 231 /* ERROR_PIPE_BUSY */ : ERROR_FILE_NOT_FOUND);
+        return (HANDLE)(long long)-1;
     }
 
     char disk_path[300];
@@ -4033,26 +4312,6 @@ __declspec(dllexport) HANDLE CreateFile2(const wchar_t16* lpFileName, DWORD dwDe
 
 __declspec(dllexport) BOOL ReadFile(HANDLE h, void* buf, DWORD count, DWORD* lpRead, void* lpOverlapped)
 {
-    /* Anonymous pipe: drain bytes from the in-process ring set up
-     * by CreatePipe rather than dispatching SYS_FILE_READ (which
-     * doesn't know the pipe sentinel handle and would return -1).
-     * Single-process / single-reader / single-writer model is
-     * fine for v0 — pipe_smoke and the typical "captured stdout"
-     * use-case both fit. */
-    if (h == DUETOS_PIPE_RD && g_pipe.in_use)
-    {
-        unsigned char* dst = (unsigned char*)buf;
-        DWORD got = 0;
-        while (got < count && g_pipe.head != g_pipe.tail)
-        {
-            dst[got++] = g_pipe.buf[g_pipe.tail & 0xFFF];
-            ++g_pipe.tail;
-        }
-        if (lpRead != (DWORD*)0)
-            *lpRead = got;
-        return 1;
-    }
-
     const unsigned long long h_raw = (unsigned long long)(UINT_PTR)h;
 
     /* Std handles: STDIN reports immediate EOF (no kbd-read syscall
@@ -4078,13 +4337,17 @@ __declspec(dllexport) BOOL ReadFile(HANDLE h, void* buf, DWORD count, DWORD* lpR
     const unsigned long long ov_off = (kernel32_is_file_handle(h_raw) && lpOverlapped != (void*)0)
                                           ? win32_overlapped_offset(lpOverlapped)
                                           : 0xFFFFFFFFFFFFFFFFULL;
-    const int positional = ov_off != 0xFFFFFFFFFFFFFFFFULL;
+    int positional = ov_off != 0xFFFFFFFFFFFFFFFFULL;
+    unsigned long ov_error = 0xC0000011UL; /* STATUS_END_OF_FILE */
     int ok = 1;
     DWORD bytes = 0;
     if (kernel32_is_file_handle(h_raw))
     {
         unsigned char* dst_bytes = (unsigned char*)buf;
         DWORD total_read = 0;
+        unsigned int state[4] = {0u, 0u, 0u, 0u};
+        int known = 0;
+        int stream = 0;
         while (total_read < count)
         {
             DWORD chunk = count - total_read;
@@ -4096,33 +4359,51 @@ __declspec(dllexport) BOOL ReadFile(HANDLE h, void* buf, DWORD count, DWORD* lpR
             }
             else
             {
-                __asm__ volatile("int $0x80"
-                                 : "=a"(rv)
-                                 : "a"((long long)21), /* SYS_FILE_READ */
-                                   "D"((long long)h_raw), "S"((long long)(dst_bytes + total_read)),
-                                   "d"((long long)chunk)
-                                 : "memory");
+                rv = k32_io_sys_file_read(h_raw, dst_bytes + total_read, chunk);
             }
-            if (rv < 0)
+            if (rv > 0)
             {
-                if (total_read == 0)
-                    ok = 0;
-                break;
+                total_read += (DWORD)rv;
+                if (total_read == count)
+                    break;
             }
-            if (rv == 0)
+            /* A read that got all it asked for never comes here. Otherwise it
+             * matters what the handle is: a file goes on to its end, but a
+             * stream returns what is there, because the next read could wait
+             * for data that never comes. */
+            if (!known)
+            {
+                known = 1;
+                stream = kernel32_pipe_state(h, (void*)0, 0u, state) == 0 && state[0] != 1u;
+            }
+            if (rv < 0 && stream && positional)
+            {
+                positional = 0; /* a pipe or terminal ignores the offset */
+                continue;
+            }
+            if (rv < 0 && total_read == 0)
+            {
+                ok = 0;
+                if (stream && (state[1] & 1u) != 0u) /* the write end of a pipe */
+                {
+                    ov_error = 0xC0000022UL; /* STATUS_ACCESS_DENIED */
+                    SetLastError(ERROR_ACCESS_DENIED);
+                }
+            }
+            if (rv == 0 && stream && state[0] == 3u)
+            {
+                ok = 0;
+                ov_error = DUET_STATUS_PIPE_BROKEN;
+                SetLastError(ERROR_BROKEN_PIPE);
+            }
+            if (rv <= 0 || stream)
                 break;
-            total_read += (DWORD)rv;
         }
         bytes = ok ? total_read : 0;
     }
     else
     {
-        long long rv;
-        __asm__ volatile("int $0x80"
-                         : "=a"(rv)
-                         : "a"((long long)21), /* SYS_FILE_READ */
-                           "D"((long long)h_raw), "S"((long long)buf), "d"((long long)count)
-                         : "memory");
+        const long long rv = k32_io_sys_file_read(h_raw, buf, count);
         ok = (rv >= 0);
         bytes = ok ? (DWORD)rv : 0;
     }
@@ -4130,7 +4411,7 @@ __declspec(dllexport) BOOL ReadFile(HANDLE h, void* buf, DWORD count, DWORD* lpR
         *lpRead = bytes;
     if (lpOverlapped != (void*)0)
     {
-        const unsigned long ov_status = ok ? 0UL : 0xC0000011UL /* STATUS_END_OF_FILE */;
+        const unsigned long ov_status = ok ? 0UL : ov_error;
         win32_overlapped_complete(lpOverlapped, (unsigned long long)ov_status, (unsigned long long)bytes);
         const int bidx = win32_iocp_lookup_binding(h);
         win32_iocp_deliver_file_completion(bidx >= 0 ? g_iocp_bindings[bidx].iocp_handle : (HANDLE)0, bytes,
@@ -4236,15 +4517,10 @@ __declspec(dllexport) DWORD GetFileType(HANDLE h)
     const unsigned long long h_raw = (unsigned long long)(UINT_PTR)h;
     if (kernel32_is_std_handle_raw(h_raw))
         return 2; /* FILE_TYPE_CHAR */
-    if (h == DUETOS_PIPE_RD || h == DUETOS_PIPE_WR)
-        return 3; /* FILE_TYPE_PIPE */
-    if (kernel32_is_file_handle(h_raw))
-    {
-        /* Query inherited/pipe/file handle via SYS_FILE_FSTAT (24): files succeed, pipes fail -> check tag/type */
-        if (kernel32_is_live_file_handle(h))
-            return 1; /* FILE_TYPE_DISK */
-        return 3;
-    }
+    unsigned int state[4];
+    if (kernel32_is_file_handle(h_raw) && kernel32_pipe_state(h, (void*)0, 0u, state) == 0)
+        return state[0];
+    SetLastError(ERROR_INVALID_HANDLE);
     return 0; /* FILE_TYPE_UNKNOWN */
 }
 

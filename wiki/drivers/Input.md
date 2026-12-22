@@ -247,9 +247,12 @@ and legacy-UART H:4 controllers attach to `bt_host`, which does LE scan,
 connect, SMP pairing and HID-over-GATT for keyboard, mouse and gamepad. The HID layer drops input
 from any link `bt_host` has not authorised.
 
-Limits: a UART controller is attached only by `bt uart`, bonds are lost
-at reboot, there is no H:5 or high-speed-UART / ACPI serdev support, and
-none of it has been verified with a real radio.
+`bt scan` and `bt connect` find and pair a BLE keyboard, mouse or gamepad;
+`bt_host` then discovers its HID reports and registers the connection. When a
+link drops, every key and button still held is released. A UART controller is
+attached only by `bt uart`, bonds are lost at reboot, and none of it has been
+verified with a real radio. Limits and the pairing commands:
+[Bluetooth](Bluetooth.md).
 
 ## Mouse
 
@@ -329,7 +332,8 @@ Chrome Interactions" for the full chrome-press dispatch.
   currently reports success anyway, so a program that relies on raw input
   gets no input from it.
 - **Bluetooth**: bonds are lost at reboot, UART controllers do not bind
-  automatically, and nothing has been verified with a real radio. See
+  automatically, classic (BR/EDR) devices cannot be searched for, and
+  nothing has been verified with a real radio. See
   [Bluetooth](Bluetooth.md#known-limits--gaps).
 - **Non-Latin input**: every keyboard layout types ASCII only
   ([Layouts](#layouts-altgr-and-the-iso-key)). An IME exists; CJK

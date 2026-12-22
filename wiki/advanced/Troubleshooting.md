@@ -122,7 +122,8 @@ implement the read-only fallback (for sandboxed binaries).
 
 - Check the netif came up: `ifconfig` in the kernel shell.
 - Check the DHCP client started: log line `[dhcp] DISCOVER sent`
-  should appear within 1s of net stack init.
+  should appear within 1s of net stack init. It comes again after about 4, 12,
+  28 and 60 seconds as long as nobody answers.
 - For QEMU, ensure `-netdev user,id=net0 -device e1000e,netdev=net0` is in the
   command line (`tools/qemu/run.sh` sets this).
 

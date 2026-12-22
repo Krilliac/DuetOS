@@ -76,7 +76,7 @@ column):
 | `pe-winkill` | `smoke=pe-winkill` | `windows_kill.exe` |
 | `linux` | `smoke=linux` | the Linux smoke |
 | `browser` | `smoke=browser` | `browser_pe.exe` + `mini_browser.exe` |
-| `cancellation-smp` | `smoke=cancellation-smp` | the four SMP cancellation races |
+| `cancellation-smp` | `smoke=cancellation-smp` | the five SMP cancellation cases |
 | `bringup` | `smoke=bringup` | nothing (boots to desktop) |
 | `ring3` | `smoke=ring3` | `ring3-smoke-A/B/sandbox` and the ring-3 fixtures the script names |
 | `pe-threads` | `smoke=pe-threads` | the thread, wait and syscall-stress PEs |
@@ -174,7 +174,7 @@ the closest existing smoke before adding a new one.
 
 | Smoke | What it checks |
 |-------|----------------|
-| `process_smoke`, `proc2_smoke`, `proc3_smoke` | `CreateProcess`, `OpenProcess`, `GetExitCodeProcess` |
+| `process_smoke`, `proc2_smoke`, `proc3_smoke` | `CreateProcess`, `OpenProcess`, `GetExitCodeProcess`; `proc3_smoke` also runs in the `pe-hello` profile: wait, exit code, resume and terminate through the handles of `CreateProcess` |
 | `debug_smoke`, `debug2_smoke` | `DebugActiveProcess`, `WaitForDebugEvent`, debug event loop |
 | `psapi_smoke` | `EnumProcessModules`, `GetModuleFileNameEx` (GAP: built by `build-smokes.sh` but never spawned from `kernel/`, so no gate runs it; its exit code is unchecked) |
 | `dbghelp_smoke` | `MiniDumpWriteDump`, `SymGetLineFromAddr` |
@@ -375,7 +375,7 @@ catalogue:
   syscall-stress rows
 - `Linux` — Linux ABI verification harness
 - `Browser` — `browser_pe` + `mini_browser` (`PASS outcome=` gate)
-- `CancellationSmp` — the four SMP cancellation races
+- `CancellationSmp` — the five SMP cancellation cases
 
 See [QEMU Smoke](../tooling/QEMU-Smoke.md) for the profile contract
 and what each profile asserts at boot exit.

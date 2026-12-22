@@ -459,8 +459,8 @@ int TestH5NamedPipeIsolationAndQuotas()
 
     // Domain A registers "app_ipc": Domain B cannot open it, and Domain B can register
     // its own independent "app_ipc" without name-squatting collisions.
-    const i32 pool_a = PipeAllocForOwner(10);
-    const i32 pool_b = PipeAllocForOwner(20);
+    const i32 pool_a = PipeAllocForOwner({10});
+    const i32 pool_b = PipeAllocForOwner({20});
     ASSERT_TRUE(pool_a >= 0 && pool_b >= 0);
 
     u32 gen_a = 0;
@@ -478,12 +478,12 @@ int TestH5NamedPipeIsolationAndQuotas()
     ASSERT_TRUE(slot_b >= 0);
 
     EXPECT_TRUE(NamedPipeConnectClientScoped(dom_a, "app_ipc", &out_pool, &out_writer));
-    EXPECT_EQ(out_pool, static_cast<u32>(pool_a));
+    EXPECT_EQ(PipeSlotOf(out_pool), static_cast<u32>(pool_a));
     EXPECT_TRUE(out_writer);
     PipeReleaseRead(out_pool);
 
     EXPECT_TRUE(NamedPipeConnectClientScoped(dom_b, "app_ipc", &out_pool, &out_writer));
-    EXPECT_EQ(out_pool, static_cast<u32>(pool_b));
+    EXPECT_EQ(PipeSlotOf(out_pool), static_cast<u32>(pool_b));
     EXPECT_FALSE(out_writer);
     PipeReleaseWrite(out_pool);
 
@@ -494,7 +494,7 @@ int TestH5NamedPipeIsolationAndQuotas()
     u32 extra_gens[kNamedPipePerScopeCap] = {};
     for (u32 i = 0; i < kNamedPipePerScopeCap - 1; ++i)
     {
-        extra_pools[i] = PipeAllocForOwner(10);
+        extra_pools[i] = PipeAllocForOwner({10});
         ASSERT_TRUE(extra_pools[i] >= 0);
         char nm[16] = "pipe_a_0";
         nm[7] = static_cast<char>('0' + i);
@@ -502,7 +502,7 @@ int TestH5NamedPipeIsolationAndQuotas()
             NamedPipeRegisterServerScoped(dom_a, nm, static_cast<u32>(extra_pools[i]), false, &extra_gens[i]);
         ASSERT_TRUE(extra_slots[i] >= 0);
     }
-    const i32 over_pool = PipeAllocForOwner(10);
+    const i32 over_pool = PipeAllocForOwner({10});
     ASSERT_TRUE(over_pool >= 0);
     u32 over_gen = 0;
     EXPECT_EQ(NamedPipeRegisterServerScoped(dom_a, "pipe_a_over", static_cast<u32>(over_pool), false, &over_gen), -1);
@@ -510,7 +510,7 @@ int TestH5NamedPipeIsolationAndQuotas()
     PipeReleaseWrite(static_cast<u32>(over_pool));
 
     // Domain B still has quota headroom.
-    const i32 b2_pool = PipeAllocForOwner(20);
+    const i32 b2_pool = PipeAllocForOwner({20});
     ASSERT_TRUE(b2_pool >= 0);
     u32 b2_gen = 0;
     const i32 b2_slot = NamedPipeRegisterServerScoped(dom_b, "pipe_b_2", static_cast<u32>(b2_pool), false, &b2_gen);
@@ -536,46 +536,38 @@ int TestH5PipePoolPerOwnerQuotaAndKernelReserve()
 {
     PipePoolHostReset();
 
-    // Owner 100 is capped at kPipePoolPerOwnerCap (8).
-    std::vector<u32> owner1;
+    // One process stops at kPipePoolPerOwnerCap.
+    std::vector<u32> user;
     for (u32 i = 0; i < kPipePoolPerOwnerCap; ++i)
     {
-        const i32 idx = PipeAllocForOwner(100);
+        const i32 idx = PipeAllocForOwner({100});
         ASSERT_TRUE(idx >= 0);
-        owner1.push_back(static_cast<u32>(idx));
+        user.push_back(static_cast<u32>(idx));
     }
-    EXPECT_EQ(PipeAllocForOwner(100), -1);
+    EXPECT_EQ(PipeAllocForOwner({100}), -1);
 
-    // Owner 200 can allocate up to the global user ceiling (kPipePoolCap - kPipePoolKernelReserve = 14 total).
-    const u32 remaining_user = (kPipePoolCap - kPipePoolKernelReserve) - kPipePoolPerOwnerCap;
-    std::vector<u32> owner2;
-    for (u32 i = 0; i < remaining_user; ++i)
+    // More processes fill the user share.
+    for (u64 process = 200; user.size() < kPipePoolCap - kPipePoolKernelReserve; process += user.size() % 8 == 0)
     {
-        const i32 idx = PipeAllocForOwner(200);
+        const i32 idx = PipeAllocForOwner({process});
         ASSERT_TRUE(idx >= 0);
-        owner2.push_back(static_cast<u32>(idx));
+        user.push_back(static_cast<u32>(idx));
     }
     // User owners are blocked from consuming the kernel reserve.
-    EXPECT_EQ(PipeAllocForOwner(200), -1);
-    EXPECT_EQ(PipeAllocForOwner(300), -1);
+    EXPECT_EQ(PipeAllocForOwner({300}), -1);
 
-    // Kernel (owner_id == 0) can still claim the reserved slots.
+    // The kernel (process 0) can still claim the reserved slots.
     std::vector<u32> kernel_slots;
     for (u32 i = 0; i < kPipePoolKernelReserve; ++i)
     {
-        const i32 idx = PipeAllocForOwner(0);
+        const i32 idx = PipeAllocForOwner({0});
         ASSERT_TRUE(idx >= 0);
         kernel_slots.push_back(static_cast<u32>(idx));
     }
     EXPECT_EQ(PipePoolHostLiveCount(), kPipePoolCap);
-    EXPECT_EQ(PipeAllocForOwner(0), -1);
+    EXPECT_EQ(PipeAllocForOwner({0}), -1);
 
-    for (u32 s : owner1)
-    {
-        PipeReleaseRead(s);
-        PipeReleaseWrite(s);
-    }
-    for (u32 s : owner2)
+    for (u32 s : user)
     {
         PipeReleaseRead(s);
         PipeReleaseWrite(s);
@@ -585,6 +577,171 @@ int TestH5PipePoolPerOwnerQuotaAndKernelReserve()
         PipeReleaseRead(s);
         PipeReleaseWrite(s);
     }
+    EXPECT_EQ(PipePoolHostLiveCount(), 0u);
+    return 0;
+}
+
+// One program with a child (one spawn tree) must not be able to use up the
+// places of every other program, and one process may hold more than eight.
+int TestH5PipePoolQuotaPerSpawnTree()
+{
+    PipePoolHostReset();
+    std::vector<u32> held;
+    const auto alloc = [&held](u64 process, u32 domain_slot)
+    {
+        const i32 idx = PipeAllocForOwner(PipeOwner{process, domain_slot, 1u});
+        if (idx >= 0)
+            held.push_back(static_cast<u32>(idx));
+        return idx >= 0;
+    };
+    const auto release_all = [&held]()
+    {
+        for (u32 s : held)
+        {
+            PipeReleaseRead(s);
+            PipeReleaseWrite(s);
+        }
+        held.clear();
+    };
+
+    // Five loopback connections of one process take ten pipes.
+    u32 got = 0;
+    for (u32 i = 0; i < 10u; ++i)
+        got += alloc(10u, 1u) ? 1u : 0u;
+    EXPECT_EQ(got, 10u);
+    release_all();
+
+    // Every process of tree 1 allocates until it is refused.
+    for (u64 process = 10u; process < 30u; ++process)
+    {
+        while (alloc(process, 1u))
+        {
+        }
+    }
+    EXPECT_TRUE(alloc(40u, 2u)); // another tree still gets one
+    release_all();
+    EXPECT_EQ(PipePoolHostLiveCount(), 0u);
+    return 0;
+}
+
+// A named-pipe server must learn that its last client has gone: end of file
+// for a reader, broken pipe for a writer. Before the first client it waits.
+int TestNamedPipePeerClose()
+{
+    NamedPipeHostReset();
+    PipePoolHostReset();
+    const NamedKObjectScope scope = MakeDomainNamedScope(3u, 1u);
+    u8 buf[8] = {};
+    u32 pool = 0;
+    bool server_is_writer = false;
+
+    const i32 inbound = PipeAllocForOwner(PipeOwner{10u});
+    ASSERT_TRUE(inbound >= 0);
+    const u32 in = static_cast<u32>(inbound);
+    u32 in_gen = 0;
+    const i32 in_slot = NamedPipeRegisterServerScoped(scope, "in", in, /*server_is_writer=*/false, &in_gen);
+    ASSERT_TRUE(in_slot >= 0);
+    EXPECT_EQ(PipeTryReadKernel(in, buf, sizeof(buf)), kPipeErrWouldBlock);
+    ASSERT_TRUE(NamedPipeConnectClientScoped(scope, "in", &pool, &server_is_writer));
+    EXPECT_EQ(PipeTryReadKernel(in, buf, sizeof(buf)), kPipeErrWouldBlock);
+    EXPECT_EQ(PipeTryWriteKernel(pool, reinterpret_cast<const u8*>("abc"), 3), 3);
+    PipeReleaseWrite(pool);
+    EXPECT_EQ(PipeTryReadKernel(in, buf, sizeof(buf)), 3);
+    EXPECT_EQ(PipeTryReadKernel(in, buf, sizeof(buf)), 0);
+    PipeReleaseRead(in);
+    NamedPipeOnServerClose(in_slot, in_gen);
+
+    const i32 outbound = PipeAllocForOwner(PipeOwner{10u});
+    ASSERT_TRUE(outbound >= 0);
+    const u32 out = static_cast<u32>(outbound);
+    u32 out_gen = 0;
+    const i32 out_slot = NamedPipeRegisterServerScoped(scope, "out", out, /*server_is_writer=*/true, &out_gen);
+    ASSERT_TRUE(out_slot >= 0);
+    EXPECT_EQ(PipeTryWriteKernel(out, reinterpret_cast<const u8*>("abc"), 3), 3);
+    ASSERT_TRUE(NamedPipeConnectClientScoped(scope, "out", &pool, &server_is_writer));
+    PipeReleaseRead(pool);
+    EXPECT_EQ(PipeTryWriteKernel(out, reinterpret_cast<const u8*>("abc"), 3), kPipeErrBrokenPipe);
+    PipeReleaseWrite(out);
+    NamedPipeOnServerClose(out_slot, out_gen);
+    EXPECT_EQ(PipePoolHostLiveCount(), 0u);
+    return 0;
+}
+
+// A disconnect ends the session of a client that is still open, and touches
+// neither the server's end nor the next client.
+int TestNamedPipeDisconnectEndsTheSession()
+{
+    NamedPipeHostReset();
+    PipePoolHostReset();
+    const NamedKObjectScope scope = MakeDomainNamedScope(4u, 1u);
+    u8 buf[8] = {};
+    u32 client = 0;
+    u32 next = 0;
+    bool server_is_writer = false;
+
+    const i32 idx = PipeAllocForOwner(PipeOwner{10u});
+    ASSERT_TRUE(idx >= 0);
+    const u32 server = static_cast<u32>(idx);
+    u32 gen = 0;
+    const i32 slot = NamedPipeRegisterServerScoped(scope, "s", server, /*server_is_writer=*/true, &gen);
+    ASSERT_TRUE(slot >= 0);
+    ASSERT_TRUE(NamedPipeConnectClientScoped(scope, "s", &client, &server_is_writer));
+    EXPECT_EQ(PipeTryReadKernel(client, buf, sizeof(buf)), kPipeErrWouldBlock);
+    EXPECT_TRUE(NamedPipeDisconnect(slot, gen));
+    EXPECT_EQ(PipeTryReadKernel(client, buf, sizeof(buf)), 0); // end of file, not a wait for ever
+
+    // The next session: the old client neither sees nor takes its data.
+    ASSERT_TRUE(NamedPipeConnectClientScoped(scope, "s", &next, &server_is_writer));
+    EXPECT_EQ(PipeTryWriteKernel(server, reinterpret_cast<const u8*>("new"), 3), 3);
+    EXPECT_EQ(PipeTryReadKernel(client, buf, sizeof(buf)), 0);
+    EXPECT_TRUE(PipeRetainRead(client)); // a duplicate of the old handle
+    PipeReleaseRead(client);
+    PipeReleaseRead(client);
+    EXPECT_EQ(PipeTryReadKernel(next, buf, sizeof(buf)), 3);
+    PipeReleaseRead(next);
+    EXPECT_EQ(PipeTryWriteKernel(server, reinterpret_cast<const u8*>("abc"), 3), kPipeErrBrokenPipe);
+    PipeReleaseWrite(server);
+    NamedPipeOnServerClose(slot, gen);
+    EXPECT_EQ(PipePoolHostLiveCount(), 0u);
+    return 0;
+}
+
+// One client at a time. A client that came between the end of the last one and
+// the server's disconnect would lose what it wrote with success.
+int TestNamedPipeBusyUntilDisconnect()
+{
+    NamedPipeHostReset();
+    PipePoolHostReset();
+    const NamedKObjectScope scope = MakeDomainNamedScope(5u, 1u);
+    u8 buf[8] = {};
+    u32 client = 0;
+    bool server_is_writer = true;
+
+    const i32 idx = PipeAllocForOwner(PipeOwner{10u});
+    ASSERT_TRUE(idx >= 0);
+    const u32 server = static_cast<u32>(idx);
+    u32 gen = 0;
+    const i32 slot = NamedPipeRegisterServerScoped(scope, "q", server, /*server_is_writer=*/false, &gen);
+    ASSERT_TRUE(slot >= 0);
+    ASSERT_TRUE(NamedPipeConnectClientScoped(scope, "q", &client, &server_is_writer));
+    EXPECT_EQ(PipeTryWriteKernel(client, reinterpret_cast<const u8*>("A"), 1), 1);
+    PipeReleaseWrite(client);
+    EXPECT_EQ(PipeTryReadKernel(server, buf, sizeof(buf)), 1);
+    EXPECT_EQ(PipeTryReadKernel(server, buf, sizeof(buf)), 0);
+
+    u32 early = 0;
+    const bool early_in = NamedPipeConnectClientScoped(scope, "q", &early, &server_is_writer);
+    EXPECT_FALSE(early_in);
+    if (early_in)
+        PipeReleaseWrite(early);
+
+    EXPECT_TRUE(NamedPipeDisconnect(slot, gen));
+    ASSERT_TRUE(NamedPipeConnectClientScoped(scope, "q", &client, &server_is_writer));
+    EXPECT_EQ(PipeTryWriteKernel(client, reinterpret_cast<const u8*>("BBB"), 3), 3);
+    EXPECT_EQ(PipeTryReadKernel(server, buf, sizeof(buf)), 3);
+    PipeReleaseWrite(client);
+    PipeReleaseRead(server);
+    NamedPipeOnServerClose(slot, gen);
     EXPECT_EQ(PipePoolHostLiveCount(), 0u);
     return 0;
 }
@@ -606,7 +763,7 @@ void TestH5NamedPipeConcurrentStress()
                 const u64 owner_id = 1000u + t;
                 for (u32 iter = 0; iter < 50; ++iter)
                 {
-                    const i32 pool = PipeAllocForOwner(owner_id);
+                    const i32 pool = PipeAllocForOwner({owner_id});
                     if (pool < 0)
                         continue;
                     u32 gen = 0;
@@ -620,7 +777,8 @@ void TestH5NamedPipeConcurrentStress()
                     }
                     u32 cp = 0;
                     bool cw = false;
-                    if (!NamedPipeConnectClientScoped(scope, "stress", &cp, &cw) || cp != static_cast<u32>(pool) || !cw)
+                    if (!NamedPipeConnectClientScoped(scope, "stress", &cp, &cw) ||
+                        PipeSlotOf(cp) != static_cast<u32>(pool) || !cw)
                     {
                         failures.fetch_add(1);
                     }
@@ -828,6 +986,14 @@ int main()
     if (int rc = TestH5NamedPipeIsolationAndQuotas(); rc != 0)
         return rc;
     if (int rc = TestH5PipePoolPerOwnerQuotaAndKernelReserve(); rc != 0)
+        return rc;
+    if (int rc = TestH5PipePoolQuotaPerSpawnTree(); rc != 0)
+        return rc;
+    if (int rc = TestNamedPipePeerClose(); rc != 0)
+        return rc;
+    if (int rc = TestNamedPipeDisconnectEndsTheSession(); rc != 0)
+        return rc;
+    if (int rc = TestNamedPipeBusyUntilDisconnect(); rc != 0)
         return rc;
     TestH5NamedPipeConcurrentStress();
     TestCursorHotspotClamp();

@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <cstdio>
 
+using duetos::core::AuthorityWithin;
 using duetos::core::DebugAccessAllowed;
 
 namespace
@@ -48,6 +49,11 @@ int main()
     CHECK(!DebugAccessAllowed(dev, dev, kFsRead, kFsRead, 0));
     static_assert(!DebugAccessAllowed(kFsRead | kSpawn | kDebug, kFsRead | kSpawn | kDebug, kAll, kAll, kDebug));
     static_assert(DebugAccessAllowed(kAll, kAll, kFsRead, kFsRead, kDebug));
+    // A creator controls its own child on the subset rule alone, without the
+    // debug bit; a child that outgrew its creator is out of reach.
+    CHECK(AuthorityWithin(kFsRead | kSpawn, kFsRead | kSpawn, kFsRead, kFsRead));
+    CHECK(!AuthorityWithin(kFsRead, kFsRead, kFsRead | kDiag, kFsRead | kDiag));
+    CHECK(!AuthorityWithin(kFsRead, kFsRead, kFsRead, kFsRead | kDiag));
     if (g_failures == 0)
         std::puts("test_debug_access_policy: PASS");
     return g_failures == 0 ? 0 : 1;

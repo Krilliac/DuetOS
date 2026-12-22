@@ -19,6 +19,7 @@
 typedef unsigned long long size_t;
 typedef unsigned short wchar_t16; /* Win32 wchar_t is UTF-16, 16 bits */
 
+#include "../kernel32/kernel32_wpath.h"
 #include "msvcrt_exc.h"
 
 /* Clang recognises a subset of the str* builtins but not every
@@ -655,6 +656,8 @@ __declspec(dllexport) int _kbhit(void)
     return 0;
 }
 
+static long long msvcrt_sys_write(int fd, const char* p, long long n);
+
 __declspec(dllexport) int _cputs(const char* s)
 {
     if (s == 0)
@@ -662,12 +665,7 @@ __declspec(dllexport) int _cputs(const char* s)
     int n = 0;
     while (s[n] != 0)
         ++n;
-    long long rv;
-    __asm__ volatile("int $0x80"
-                     : "=a"(rv)
-                     : "a"((long long)2) /* SYS_WRITE */, "D"((long long)1), "S"((long long)s), "d"((long long)n)
-                     : "memory");
-    return rv == n ? 0 : -1;
+    return msvcrt_sys_write(1, s, n) == n ? 0 : -1;
 }
 
 /* signal — store handler in a static slot. Table is sized so the
@@ -840,7 +838,12 @@ static void msvcrt_sys_heap_free_raw(void* p)
 }
 #endif /* !DUETOS_MSVCRT_HOST_TEST */
 
-static long long msvcrt_open_or_create_path(const char* path, int want_create, int want_trunc, int want_append)
+#define MSVCRT_OPEN_EXISTS (-2LL)
+
+/* want_excl (_O_CREAT | _O_EXCL) refuses a name that exists already with
+ * MSVCRT_OPEN_EXISTS; any other failure is -1. */
+static long long msvcrt_open_or_create_path(const char* path, int want_create, int want_trunc, int want_append,
+                                            int want_excl)
 {
     char norm[256];
     int rel = 0;
@@ -862,10 +865,13 @@ static long long msvcrt_open_or_create_path(const char* path, int want_create, i
     long long h = msvcrt_sys_open_raw(norm, n);
     if (h < 0 && has_disk_path)
         h = msvcrt_sys_open_raw(disk_path, n + 8);
-    if (!want_create)
-        return h;
     if (h >= 0)
     {
+        if (want_excl)
+        {
+            (void)msvcrt_sys_close_raw(h);
+            return MSVCRT_OPEN_EXISTS;
+        }
         if (want_trunc)
         {
             /* Truncate in place on the resolved open handle — never unlink+recreate
@@ -883,6 +889,8 @@ static long long msvcrt_open_or_create_path(const char* path, int want_create, i
             (void)msvcrt_sys_seek_raw(h, 0, 2);
         return h;
     }
+    if (!want_create)
+        return -1;
     long long created = msvcrt_sys_create_raw(norm, n);
     if (!msvcrt_is_file_handle(created) && has_disk_path)
         created = msvcrt_sys_create_raw(disk_path, n + 8);
@@ -928,7 +936,7 @@ __declspec(dllexport) DUETOS_FILE* fopen(const char* path, const char* mode)
             }
         }
     }
-    long long h = msvcrt_open_or_create_path(path, want_create, want_trunc, want_append);
+    long long h = msvcrt_open_or_create_path(path, want_create, want_trunc, want_append, 0);
     if (!msvcrt_is_file_handle(h))
         return 0;
     return msvcrt_alloc_file(h);
@@ -1157,14 +1165,24 @@ static int iob_is_std(const void* f)
     return p >= base && p < base + sizeof(_iob);
 }
 
-/* Low-level: write n bytes to fd via SYS_WRITE (syscall 2). */
-static void msvcrt_sys_write(int fd, const char* p, long long n)
+/* Low-level: write n bytes to fd via SYS_WRITE (syscall 2), which takes at
+ * most 4096 bytes a call. Returns the bytes taken. */
+static long long msvcrt_sys_write(int fd, const char* p, long long n)
 {
-    long long discard;
-    __asm__ volatile("int $0x80"
-                     : "=a"(discard)
-                     : "a"((long long)2) /* SYS_WRITE */, "D"((long long)fd), "S"((long long)p), "d"(n)
-                     : "memory");
+    long long done = 0;
+    while (done < n)
+    {
+        long long rv;
+        __asm__ volatile("int $0x80"
+                         : "=a"(rv)
+                         : "a"((long long)2) /* SYS_WRITE */, "D"((long long)fd), "S"((long long)(p + done)),
+                           "d"(n - done)
+                         : "memory");
+        if (rv <= 0)
+            break;
+        done += rv;
+    }
+    return done;
 }
 
 /* fwrite: std streams (1/2) route to SYS_WRITE(fd=1); a heap
@@ -1741,14 +1759,12 @@ static int msvcrt_vfmt(char* buf, size_t cap, const char* fmt, va_list ap)
  * The formatter counts the full length even when it truncates, so a
  * call formats into the caller's stack scratch first; output that does
  * not fit is formatted again, from a va_copy, into an exact-size
- * SYS_HEAP_ALLOC block. Console output then goes out in
- * MSVCRT_WRITE_CHUNK pieces. Nothing is truncated; only a failed
+ * SYS_HEAP_ALLOC block, and msvcrt_sys_write repeats until the console
+ * has all of it. Nothing is truncated; only a failed
  * allocation (reported as -1, with the stack prefix still written)
  * limits a call. Ownership: the heap block belongs to the MsvcrtText
  * and is freed by msvcrt_text_release.
  * ------------------------------------------------------------------ */
-
-#define MSVCRT_WRITE_CHUNK 4096u
 
 typedef struct
 {
@@ -1857,18 +1873,6 @@ static MsvcrtText msvcrt_wfmt_full(const wchar_t16* wfmt, char* stack, size_t ca
     return t;
 }
 
-/* Console write in bounded pieces. */
-static void msvcrt_write_chunked(const char* p, size_t n)
-{
-    while (n > 0)
-    {
-        const size_t k = n < MSVCRT_WRITE_CHUNK ? n : MSVCRT_WRITE_CHUNK;
-        msvcrt_sys_write(1, p, (long long)k);
-        p += k;
-        n -= k;
-    }
-}
-
 /* Emit formatted text to a stream (fwrite) or the console (f == 0);
  * returns the printf result. */
 static int msvcrt_emit_text(void* f, MsvcrtText* t, size_t stack_cap)
@@ -1878,7 +1882,7 @@ static int msvcrt_emit_text(void* f, MsvcrtText* t, size_t stack_cap)
     if (f)
         fwrite(t->p, 1, len, f);
     else
-        msvcrt_write_chunked(t->p, len);
+        msvcrt_sys_write(1, t->p, (long long)len);
     msvcrt_text_release(t);
     return full;
 }
@@ -2282,29 +2286,38 @@ __declspec(dllexport) long long _open_osfhandle(long long osfhandle, int flags)
     return msvcrt_is_file_handle(osfhandle) ? (long long)(unsigned int)osfhandle : -1LL;
 }
 
+__declspec(dllexport) int* _errno(void);
+
 __declspec(dllexport) int _open(const char* path, int oflag, ...)
 {
     if (!path)
         return -1;
     int want_create = (oflag & 0x0100) != 0;
-    int want_trunc = (oflag & 0x0200) != 0;
+    /* _O_TRUNC, only with write access. */
+    int want_trunc = (oflag & 0x0200) != 0 && (oflag & 0x0003) != 0;
     int want_append = (oflag & 0x0008) != 0;
-    long long h = msvcrt_open_or_create_path(path, want_create, want_trunc, want_append);
-    return msvcrt_is_file_handle(h) ? (int)h : -1;
+    int want_excl = want_create && (oflag & 0x0400) != 0;
+    long long h = msvcrt_open_or_create_path(path, want_create, want_trunc, want_append, want_excl);
+    if (!msvcrt_is_file_handle(h))
+    {
+        *_errno() = h == MSVCRT_OPEN_EXISTS ? 17 /* EEXIST */ : 2 /* ENOENT */;
+        return -1;
+    }
+    return (int)h;
 }
 
 __declspec(dllexport) int _wopen(const wchar_t16* path, int oflag, ...)
 {
     if (!path)
         return -1;
+    /* A name with no byte form, or too long, names no file: a masked or cut
+     * one would open another. */
     char ascii[256];
-    int i = 0;
-    while (i < 255 && path[i])
+    if (Win32WidePathToNarrow(path, ascii, (int)sizeof(ascii)) < 0)
     {
-        ascii[i] = (char)(path[i] & 0xFF);
-        ++i;
+        *_errno() = 2; /* ENOENT */
+        return -1;
     }
-    ascii[i] = 0;
     return _open(ascii, oflag);
 }
 
@@ -3310,9 +3323,14 @@ __declspec(dllexport) DUETOS_FILE* _wfopen(const wchar_t16* wpath, const wchar_t
 {
     if (!wpath)
         return (DUETOS_FILE*)0;
-    char apath[512];
+    /* The name _wopen would open: one byte per unit, never masked or cut. */
+    char apath[256];
     char amode[32];
-    msvcrt_w_to_utf8(wpath, apath, sizeof(apath));
+    if (Win32WidePathToNarrow(wpath, apath, (int)sizeof(apath)) < 0)
+    {
+        *_errno() = 2; /* ENOENT */
+        return (DUETOS_FILE*)0;
+    }
     msvcrt_w_to_utf8(wmode, amode, sizeof(amode));
     return fopen(apath, amode);
 }
@@ -3460,10 +3478,12 @@ __declspec(dllexport) int _getpid(void)
 
 __declspec(dllexport) void _amsg_exit(int rterrnum)
 {
+    /* SYS_PROCESS_TERMINATE on the current process: a runtime error ends
+     * every thread, not only this one. */
     long long discard;
     __asm__ volatile("int $0x80"
                      : "=a"(discard)
-                     : "a"((long long)0) /* SYS_EXIT */, "D"((long long)rterrnum)
+                     : "a"((long long)145), "D"((long long)-1), "S"((long long)rterrnum)
                      : "memory");
     for (;;)
     {

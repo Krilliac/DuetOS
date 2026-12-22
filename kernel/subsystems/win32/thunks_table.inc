@@ -725,7 +725,7 @@
     {"kernel32.dll", "CreateFileMappingW", kOffPinReturn0}, {"kernel32.dll", "CreateFileMappingA", kOffPinReturn0},
     {"kernel32.dll", "OpenFileMappingW", kOffPinReturn0}, {"kernel32.dll", "MapViewOfFile", kOffPinReturn0},
     {"kernel32.dll", "MapViewOfFileEx", kOffPinReturn0}, {"kernel32.dll", "UnmapViewOfFile", kOffPinReturn1},
-    {"kernel32.dll", "FlushViewOfFile", kOffPinReturn1}, {"kernel32.dll", "ExpandEnvironmentStringsW", kOffPinReturn0},
+    {"kernel32.dll", "ExpandEnvironmentStringsW", kOffPinReturn0},
     {"kernel32.dll", "ExpandEnvironmentStringsA", kOffPinReturn0},
     {"kernel32.dll", "GetEnvironmentStringsA", kOffPinReturn0},
     // FreeEnvironmentStringsA lives with its W sibling below, on

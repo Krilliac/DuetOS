@@ -53,6 +53,7 @@
 #include "sync/lockdep.h"
 #include "sync/spinlock.h"
 #include "time/realtime_floor.h"
+#include "time/timekeeper.h"
 #include "util/string.h"
 #include "util/compiler.h"
 #include "util/random.h"
@@ -246,6 +247,7 @@ struct Interface
     MacAddress mac;
     Ipv4Address ip;
     Ipv4ConfigSource ipv4_source;
+    u64 dhcp_transaction; // of the lease `ip` came with, while ipv4_source is Dhcp
     u8 prefix_length;
     Ipv4Address gateway;
     Ipv4Address dns;
@@ -687,6 +689,8 @@ struct DhcpState
         Requesting,
         CommittingAck,
         Acked,
+        Renewing,  // past T1: asking the leasing server
+        Rebinding, // past T2: asking any server
     };
     Stage stage;
     u32 iface_index;
@@ -698,7 +702,17 @@ struct DhcpState
     MacAddress server_mac;
     u32 acked_xid;
     bool arp_seed_pending;
-    DhcpLease lease;
+    DhcpLease lease; // valid while the address may be used, renewal included
+    // DhcpNowTicks(). DhcpTick acts on them.
+    u32 sends; // of the current message
+    u64 started_tick;
+    u64 last_tx_tick;
+    u64 next_action_tick;
+    u64 rebind_tick;
+    // End of the address on the interface; 0 = none or endless. Outlives the
+    // transaction: asking for a new lease must not make the old one eternal.
+    u64 expiry_tick;
+    u64 lease_transaction; // that brought the address on the interface
 };
 // Per-interface DHCP state. A single global slot used to be shared
 // by every NIC, so the wired NIC (iface 0) and the wireless mock-ISP
@@ -2048,7 +2062,7 @@ static bool Ipv4HandleIncomingImpl(u32 iface_index, const void* frame, u64 len, 
         // (TOS bits 0..1: 00=Not-ECT, 01=ECT(1), 10=ECT(0), 11=CE) through
         // to TCP so AccECN and classic ECN fallback can track marks accurately.
         const u8 ip_ecn = ip[1] & 0x03u;
-        tcp::OnSegment(iface_index, peer_mac, src_ip_hdr, tcp, tcp_len, ip_ecn);
+        tcp::OnSegment(iface_index, peer_mac, src_ip_hdr, dst_ip_hdr, tcp, tcp_len, ip_ecn);
         break;
     }
     case kIpProtoIcmp:
@@ -2523,7 +2537,7 @@ UdpStats UdpStatsRead()
 }
 
 // ---------------------------------------------------------------
-// DHCP client (RFC 2131 subset — enough for one lease acquisition)
+// DHCP client (RFC 2131 subset: get a lease, keep it, give it up)
 // ---------------------------------------------------------------
 
 namespace
@@ -2536,6 +2550,7 @@ constexpr u8 kDhcpMsgDiscover = 1;
 constexpr u8 kDhcpMsgOffer = 2;
 constexpr u8 kDhcpMsgRequest = 3;
 constexpr u8 kDhcpMsgAck = 5;
+constexpr u8 kDhcpMsgNak = 6;
 constexpr u8 kDhcpOptSubnetMask = 1;
 constexpr u8 kDhcpOptRouter = 3;
 constexpr u8 kDhcpOptDns = 6;
@@ -2544,6 +2559,8 @@ constexpr u8 kDhcpOptLeaseTime = 51;
 constexpr u8 kDhcpOptMsgType = 53;
 constexpr u8 kDhcpOptServerId = 54;
 constexpr u8 kDhcpOptParamList = 55;
+constexpr u8 kDhcpOptRenewalTime = 58;
+constexpr u8 kDhcpOptRebindingTime = 59;
 constexpr u8 kDhcpOptEnd = 255;
 
 // Fixed-layout BOOTP header (§2 of RFC 951). DHCP adds the magic
@@ -2584,8 +2601,10 @@ bool DhcpFindOption(const u8* opts, u64 opts_len, u8 opt_code, const u8** out_da
     return duetos_parsers_dhcp_find_option(opts, static_cast<usize>(opts_len), opt_code, out_data, out_len);
 }
 
+// `ciaddr` is our own address, only for a renewal: we can then receive unicast,
+// so the broadcast flag stays off.
 void DhcpBuildPayload(u8* buf, u64 cap, u8 msg_type, u32 xid, const MacAddress& mac, bool include_requested_ip,
-                      Ipv4Address requested_ip, Ipv4Address server_id)
+                      Ipv4Address requested_ip, Ipv4Address server_id, Ipv4Address ciaddr)
 {
     KASSERT(cap >= kDhcpFrameBytes, "net/dhcp", "DhcpBuildPayload buffer too small");
     for (u64 i = 0; i < kDhcpFrameBytes; ++i)
@@ -2604,8 +2623,10 @@ void DhcpBuildPayload(u8* buf, u64 cap, u8 msg_type, u32 xid, const MacAddress& 
     p[3] = u8(xid);
     // flags = 0x8000 (broadcast) — tells the server to reply via
     // broadcast, which SLIRP honours and hardware normally does.
-    buf[10] = 0x80;
+    buf[10] = IsZeroIp(ciaddr) ? 0x80 : 0x00;
     buf[11] = 0x00;
+    for (u64 i = 0; i < 4; ++i)
+        buf[12 + i] = ciaddr.octets[i];
     for (u64 i = 0; i < 6; ++i)
         buf[28 + i] = mac.octets[i];
     // Magic cookie.
@@ -2635,6 +2656,24 @@ void DhcpBuildPayload(u8* buf, u64 cap, u8 msg_type, u32 xid, const MacAddress& 
     buf[o++] = kDhcpOptEnd;
 }
 
+constexpr u64 kDhcpHz = ::duetos::arch::kTickFrequencyHz;
+constexpr u64 kDhcpNever = ~u64(0);
+
+// The clock of every DHCP deadline. TickCount() stands still in S3; the server
+// goes on counting, so the time asleep belongs to the lease.
+u64 DhcpNowTicks()
+{
+    return NowTicks() + ::duetos::time::BoottimeOffsetNs() / (1000000000ull / kDhcpHz);
+}
+
+constexpr u32 kDhcpEndlessLease = 0xFFFFFFFFu;
+// A REQUEST nobody answers this often (28 s): the server that made the offer is
+// gone or never was one. Start over, so that another server gets a chance.
+constexpr u32 kDhcpRequestSends = 3;
+// A user who asks again gets a new transaction once the old one is this old.
+constexpr u64 kDhcpRestartAfter = 2 * kDhcpHz;
+constexpr u64 kDhcpRenewMinWait = 60 * kDhcpHz; // RFC 2131 4.4.5
+
 struct DhcpTxSnapshot
 {
     NetInterfaceBinding binding;
@@ -2642,7 +2681,117 @@ struct DhcpTxSnapshot
     u32 xid;
     Ipv4Address offered_ip;
     Ipv4Address server_ip;
+    MacAddress server_mac;
+    DhcpState::Stage stage;
+    u32 sends;
 };
+
+DhcpTxSnapshot DhcpSnapshotLocked(const DhcpState& state)
+{
+    return DhcpTxSnapshot{.binding = NetInterfaceBinding{state.iface_index, state.binding_generation},
+                          .transaction = state.transaction,
+                          .xid = state.xid,
+                          .offered_ip = state.offered_ip,
+                          .server_ip = state.server_ip,
+                          .server_mac = state.server_mac,
+                          .stage = state.stage,
+                          .sends = state.sends};
+}
+
+// RFC 2131 4.1: wait 4, 8, 16, 32, then 64 seconds, each moved by a random
+// amount of up to one second either way. `sends` counts from 1.
+u64 DhcpResendDelay(u32 sends, u64 random)
+{
+    const u32 step = sends < 5 ? sends : 5;
+    return ((u64{2} << step) - 1) * kDhcpHz + random % (2 * kDhcpHz + 1);
+}
+
+// RFC 2131 4.4.5: half of the time that is left, but not less than a minute.
+u64 DhcpRenewWait(u64 now, u64 deadline)
+{
+    const u64 left = deadline > now ? deadline - now : 0;
+    const u64 wait = left / 2 > kDhcpRenewMinWait ? left / 2 : kDhcpRenewMinWait;
+    return wait < left ? now + wait : deadline;
+}
+
+// Forget the exchange, but not when the address on the interface runs out.
+void DhcpClearLocked(DhcpState& state, u32 iface_index, u64 generation)
+{
+    const bool same_binding = state.binding_generation == generation;
+    const u64 expiry_tick = same_binding ? state.expiry_tick : 0;
+    const u64 lease_transaction = same_binding ? state.lease_transaction : 0;
+    state = {};
+    state.iface_index = iface_index;
+    state.binding_generation = generation;
+    state.expiry_tick = expiry_tick;
+    state.lease_transaction = lease_transaction;
+}
+
+// Give the state a new transaction number and xid, so that answers to older
+// messages no longer fit.
+void DhcpNewTransactionLocked(DhcpState& state, u64 random)
+{
+    u32 xid = static_cast<u32>(random);
+    if (xid == 0)
+        xid = 1;
+    u32& next_xid = g_dhcp_next_xid[state.iface_index];
+    if (xid == next_xid)
+        xid = (xid == 0xFFFFFFFFu) ? 1u : (xid + 1u);
+    next_xid = xid;
+    u64& next_transaction = g_dhcp_next_transaction[state.iface_index];
+    ++next_transaction;
+    if (next_transaction == 0)
+        ++next_transaction;
+    state.transaction = next_transaction;
+    state.xid = next_xid;
+    state.sends = 0;
+}
+
+// Look for a server from scratch. The DISCOVER is due at once.
+void DhcpDiscoverLocked(DhcpState& state, u32 iface_index, u64 generation, u64 now, u64 random)
+{
+    DhcpClearLocked(state, iface_index, generation);
+    DhcpNewTransactionLocked(state, random);
+    state.stage = DhcpState::Stage::Discovering;
+    state.started_tick = now;
+    state.next_action_tick = now;
+}
+
+// Record that the message for the current stage goes out now.
+void DhcpNoteSendLocked(DhcpState& state, u64 now, u64 random)
+{
+    ++state.sends;
+    state.last_tx_tick = now;
+    if (state.stage == DhcpState::Stage::Renewing)
+        state.next_action_tick = DhcpRenewWait(now, state.rebind_tick);
+    else if (state.stage == DhcpState::Stage::Rebinding)
+        state.next_action_tick = DhcpRenewWait(now, state.expiry_tick);
+    else
+        state.next_action_tick = now + DhcpResendDelay(state.sends, random);
+}
+
+// Take a leased address off the interface. Not when something else configured
+// it in the meantime: a newer lease counts as that, even with the same address.
+void DhcpDropAddress(u32 iface_index, u64 generation, u64 lease_transaction, const char* why)
+{
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_interface_lock);
+    Interface& ifc = g_interfaces[iface_index];
+    const bool ours = ifc.bound && InterfaceGenerationRead(iface_index) == generation &&
+                      ifc.ipv4_source == Ipv4ConfigSource::Dhcp && ifc.dhcp_transaction == lease_transaction;
+    if (ours)
+    {
+        ifc.ip = {};
+        ifc.ipv4_source = Ipv4ConfigSource::None;
+        ifc.prefix_length = 0;
+        ifc.gateway = {};
+        ifc.dns = {};
+    }
+    sync::SpinLockRelease(g_interface_lock, flags);
+    if (!ours)
+        return;
+    NetDnsCacheFlush(); // the next address can come from another network
+    core::LogWithValue(core::LogLevel::Warn, "net/dhcp", why, iface_index);
+}
 
 bool DhcpSendDiscover(const DhcpTxSnapshot& state)
 {
@@ -2651,13 +2800,15 @@ bool DhcpSendDiscover(const DhcpTxSnapshot& state)
         return false;
     const InterfaceOperation& operation = interface_guard.operation();
     u8 payload[kDhcpFrameBytes];
-    DhcpBuildPayload(payload, sizeof(payload), kDhcpMsgDiscover, state.xid, operation.mac, false, {}, {});
+    DhcpBuildPayload(payload, sizeof(payload), kDhcpMsgDiscover, state.xid, operation.mac, false, {}, {}, {});
     const MacAddress bcast_mac{{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}};
     const Ipv4Address bcast_ip{{0xFF, 0xFF, 0xFF, 0xFF}};
     const Ipv4Address any_ip{{0, 0, 0, 0}};
-    const bool sent = NetUdpSend(state.binding.iface_index, bcast_mac, bcast_ip, /*dst_port=*/67, any_ip,
-                                 /*src_port=*/68, payload, sizeof(payload));
-    arch::SerialWrite("[dhcp] DISCOVER sent\n");
+    const bool sent = NetUdpSendOuter(state.binding.iface_index, bcast_mac, bcast_ip, /*dst_port=*/67, any_ip,
+                                      /*src_port=*/68, payload, sizeof(payload));
+    // A port without a cable asks once a minute for as long as the system runs.
+    if (sent && state.sends <= 5)
+        arch::SerialWrite("[dhcp] DISCOVER sent\n");
     return sent;
 }
 
@@ -2668,13 +2819,20 @@ bool DhcpSendRequest(const DhcpTxSnapshot& state)
         return false;
     const InterfaceOperation& operation = interface_guard.operation();
     u8 payload[kDhcpFrameBytes];
-    DhcpBuildPayload(payload, sizeof(payload), kDhcpMsgRequest, state.xid, operation.mac, true, state.offered_ip,
-                     state.server_ip);
+    // RFC 2131 4.3.2: a renewal carries our address in ciaddr and must not
+    // carry options 50 and 54.
+    const bool to_server = state.stage == DhcpState::Stage::Renewing;
+    const bool extends = to_server || state.stage == DhcpState::Stage::Rebinding;
+    const Ipv4Address our_ip = extends ? state.offered_ip : Ipv4Address{};
+    DhcpBuildPayload(payload, sizeof(payload), kDhcpMsgRequest, state.xid, operation.mac, !extends, state.offered_ip,
+                     state.server_ip, our_ip);
     const MacAddress bcast_mac{{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}};
     const Ipv4Address bcast_ip{{0xFF, 0xFF, 0xFF, 0xFF}};
-    const Ipv4Address any_ip{{0, 0, 0, 0}};
-    const bool sent = NetUdpSend(state.binding.iface_index, bcast_mac, bcast_ip, /*dst_port=*/67, any_ip,
-                                 /*src_port=*/68, payload, sizeof(payload));
+    const bool mac_known = IsValidArpMac(state.server_mac);
+    const bool sent = NetUdpSendOuter(state.binding.iface_index, to_server && mac_known ? state.server_mac : bcast_mac,
+                                      to_server ? state.server_ip : bcast_ip, /*dst_port=*/67, our_ip,
+                                      /*src_port=*/68, payload, sizeof(payload));
+    if (sent)
     {
         arch::SerialLineGuard line;
         arch::SerialWrite("[dhcp] REQUEST sent for ");
@@ -2710,7 +2868,8 @@ void DhcpOnUdp(u32 iface_index, Ipv4Address src_ip, u16 src_port, u16 dst_port, 
     sync::IrqFlags state_flags = sync::SpinLockAcquire(g_dhcp_lock);
     snapshot = g_dhcp[iface_index];
     sync::SpinLockRelease(g_dhcp_lock, state_flags);
-    if (snapshot.stage != DhcpState::Stage::Discovering && snapshot.stage != DhcpState::Stage::Requesting)
+    const bool extends = snapshot.stage == DhcpState::Stage::Renewing || snapshot.stage == DhcpState::Stage::Rebinding;
+    if (snapshot.stage != DhcpState::Stage::Discovering && snapshot.stage != DhcpState::Stage::Requesting && !extends)
         return;
     const InterfaceOperationGuard interface_guard(iface_index, snapshot.binding_generation);
     if (!interface_guard)
@@ -2738,12 +2897,6 @@ void DhcpOnUdp(u32 iface_index, Ipv4Address src_ip, u16 src_port, u16 dst_port, 
         return;
     const u8 msg = v[0];
 
-    // yiaddr = your (client) IP, bytes 16..19 of BOOTP header.
-    Ipv4Address yiaddr = {};
-    for (u64 i = 0; i < 4; ++i)
-        yiaddr.octets[i] = buf[16 + i];
-    if (!IsValidArpIp(yiaddr))
-        return;
     if (!DhcpFindOption(opts, opts_len, kDhcpOptServerId, &v, &vl) || vl != 4)
         return;
     Ipv4Address server_id = {};
@@ -2752,9 +2905,44 @@ void DhcpOnUdp(u32 iface_index, Ipv4Address src_ip, u16 src_port, u16 dst_port, 
     if (!IsValidArpIp(server_id))
         return;
 
+    // A refusal has no yiaddr. It counts from the server we asked, and while
+    // rebinding, which asks everybody, from any.
+    if (msg == kDhcpMsgNak)
+    {
+        if (snapshot.stage == DhcpState::Stage::Discovering ||
+            (snapshot.stage != DhcpState::Stage::Rebinding && !IpEq(server_id, snapshot.server_ip)))
+            return;
+        const u64 random = ::duetos::core::RandomU64();
+        state_flags = sync::SpinLockAcquire(g_dhcp_lock);
+        DhcpState& refused = g_dhcp[iface_index];
+        const bool current_exchange = refused.transaction == snapshot.transaction &&
+                                      refused.binding_generation == snapshot.binding_generation &&
+                                      refused.stage == snapshot.stage;
+        if (current_exchange)
+        {
+            // DhcpTick sends the DISCOVER: a server that refuses everything
+            // must not get us to answer at wire speed.
+            if (extends)
+                refused.expiry_tick = 0;
+            DhcpDiscoverLocked(refused, iface_index, snapshot.binding_generation, DhcpNowTicks(), random);
+        }
+        sync::SpinLockRelease(g_dhcp_lock, state_flags);
+        if (current_exchange && extends)
+            DhcpDropAddress(iface_index, snapshot.binding_generation, snapshot.lease_transaction,
+                            "server took the lease back; address dropped, iface");
+        return;
+    }
+
+    // yiaddr = your (client) IP, bytes 16..19 of BOOTP header.
+    Ipv4Address yiaddr = {};
+    for (u64 i = 0; i < 4; ++i)
+        yiaddr.octets[i] = buf[16 + i];
+    if (!IsValidArpIp(yiaddr))
+        return;
+
     if (msg == kDhcpMsgOffer && snapshot.stage == DhcpState::Stage::Discovering)
     {
-        DhcpTxSnapshot request{};
+        const u64 random = ::duetos::core::RandomU64();
         state_flags = sync::SpinLockAcquire(g_dhcp_lock);
         DhcpState& current = g_dhcp[iface_index];
         if (current.transaction != snapshot.transaction || current.binding_generation != snapshot.binding_generation ||
@@ -2766,32 +2954,21 @@ void DhcpOnUdp(u32 iface_index, Ipv4Address src_ip, u16 src_port, u16 dst_port, 
         current.offered_ip = yiaddr;
         current.server_ip = server_id;
         current.stage = DhcpState::Stage::Requesting;
-        request = DhcpTxSnapshot{.binding = NetInterfaceBinding{iface_index, current.binding_generation},
-                                 .transaction = current.transaction,
-                                 .xid = current.xid,
-                                 .offered_ip = current.offered_ip,
-                                 .server_ip = current.server_ip};
+        current.sends = 0;
+        DhcpNoteSendLocked(current, DhcpNowTicks(), random);
+        const DhcpTxSnapshot request = DhcpSnapshotLocked(current);
         sync::SpinLockRelease(g_dhcp_lock, state_flags);
 
-        if (!DhcpSendRequest(request))
-        {
-            state_flags = sync::SpinLockAcquire(g_dhcp_lock);
-            DhcpState& failed = g_dhcp[iface_index];
-            if (failed.transaction == request.transaction && failed.binding_generation == request.binding.generation &&
-                failed.stage == DhcpState::Stage::Requesting)
-            {
-                failed = {};
-                failed.iface_index = iface_index;
-            }
-            sync::SpinLockRelease(g_dhcp_lock, state_flags);
-        }
+        (void)DhcpSendRequest(request); // DhcpTick repeats it
         return;
     }
-    if (msg == kDhcpMsgAck && snapshot.stage == DhcpState::Stage::Requesting)
+    if (msg == kDhcpMsgAck && (snapshot.stage == DhcpState::Stage::Requesting || extends))
     {
-        // This client implements SELECTING only: an ACK is valid solely for
-        // the exact server and address chosen from the preceding OFFER.
-        if (!IpEq(server_id, snapshot.server_ip) || !IpEq(yiaddr, snapshot.offered_ip))
+        // The ACK must name the address we asked for and come from the server
+        // we asked: the one of the OFFER, or the one that gave us the lease.
+        // Rebinding asks every server.
+        if ((snapshot.stage != DhcpState::Stage::Rebinding && !IpEq(server_id, snapshot.server_ip)) ||
+            !IpEq(yiaddr, snapshot.offered_ip))
             return;
         DhcpLease lease{};
         lease.valid = true;
@@ -2832,18 +3009,37 @@ void DhcpOnUdp(u32 iface_index, Ipv4Address src_ip, u16 src_port, u16 dst_port, 
             if (lease.lease_secs == 0)
                 return;
         }
+        const bool endless = lease.lease_secs == 0 || lease.lease_secs == kDhcpEndlessLease;
+        // RFC 2131 4.4.5 defaults, unless the server sent sensible times. They
+        // count from the REQUEST, so ours never end after the server's.
+        u64 renew_ticks = u64{lease.lease_secs} * kDhcpHz / 2;
+        u64 rebind_ticks = u64{lease.lease_secs} * kDhcpHz * 7 / 8;
+        const auto time_option = [&](u8 code, u64 otherwise)
+        {
+            const u8* o = nullptr;
+            u8 o_len = 0;
+            if (!DhcpFindOption(opts, opts_len, code, &o, &o_len) || o_len != 4)
+                return otherwise;
+            return u64{(u32(o[0]) << 24) | (u32(o[1]) << 16) | (u32(o[2]) << 8) | u32(o[3])} * kDhcpHz;
+        };
+        const u64 t1 = time_option(kDhcpOptRenewalTime, renew_ticks);
+        const u64 t2 = time_option(kDhcpOptRebindingTime, rebind_ticks);
+        if (t1 != 0 && t1 < t2 && t2 < u64{lease.lease_secs} * kDhcpHz)
+        {
+            renew_ticks = t1;
+            rebind_ticks = t2;
+        }
 
         state_flags = sync::SpinLockAcquire(g_dhcp_lock);
         DhcpState& current = g_dhcp[iface_index];
         if (current.transaction != snapshot.transaction || current.binding_generation != snapshot.binding_generation ||
-            current.xid != snapshot.xid || current.stage != DhcpState::Stage::Requesting ||
+            current.xid != snapshot.xid || current.stage != snapshot.stage ||
             !IpEq(current.server_ip, snapshot.server_ip) || !IpEq(current.offered_ip, snapshot.offered_ip))
         {
             sync::SpinLockRelease(g_dhcp_lock, state_flags);
             return;
         }
         current.stage = DhcpState::Stage::CommittingAck;
-        current.lease = lease;
         sync::SpinLockRelease(g_dhcp_lock, state_flags);
 
         // Rebind the interface's IP so subsequent outbound traffic
@@ -2852,10 +3048,14 @@ void DhcpOnUdp(u32 iface_index, Ipv4Address src_ip, u16 src_port, u16 dst_port, 
         Interface& ifc = g_interfaces[iface_index];
         const bool rebound = ifc.bound && InterfaceGenerationRead(iface_index) == snapshot.binding_generation &&
                              interface_lifetime::IsOpen(ifc.operations) && ifc.ipv4_source != Ipv4ConfigSource::Static;
+        // The lease in use goes on, with nothing about it changed.
+        const bool same_network = extends && ifc.ipv4_source == Ipv4ConfigSource::Dhcp && IpEq(ifc.ip, yiaddr) &&
+                                  IpEq(ifc.gateway, lease.router) && IpEq(ifc.dns, lease.dns);
         if (rebound)
         {
             ifc.ip = yiaddr;
             ifc.ipv4_source = Ipv4ConfigSource::Dhcp;
+            ifc.dhcp_transaction = snapshot.transaction;
             ifc.prefix_length = lease.prefix_length;
             ifc.gateway = lease.router;
             ifc.dns = lease.dns;
@@ -2870,9 +3070,16 @@ void DhcpOnUdp(u32 iface_index, Ipv4Address src_ip, u16 src_port, u16 dst_port, 
         {
             if (rebound)
             {
+                const u64 start = committed.last_tx_tick;
                 committed.stage = DhcpState::Stage::Acked;
+                committed.lease = lease;
+                committed.server_ip = server_id;
                 committed.acked_xid = snapshot.xid;
                 committed.arp_seed_pending = true;
+                committed.next_action_tick = endless ? kDhcpNever : start + renew_ticks;
+                committed.rebind_tick = endless ? kDhcpNever : start + rebind_ticks;
+                committed.expiry_tick = endless ? 0 : start + u64{lease.lease_secs} * kDhcpHz;
+                committed.lease_transaction = snapshot.transaction;
             }
             else
             {
@@ -2883,8 +3090,10 @@ void DhcpOnUdp(u32 iface_index, Ipv4Address src_ip, u16 src_port, u16 dst_port, 
         sync::SpinLockRelease(g_dhcp_lock, state_flags);
         if (!rebound)
             return;
-        // A lease can mean another network behind the same addresses.
-        NetDnsCacheFlush();
+        // A new lease can mean another network behind the same addresses. A
+        // renewed one does not, and comes at every half of the lease time.
+        if (!same_network)
+            NetDnsCacheFlush();
 
         {
             arch::SerialLineGuard line;
@@ -2918,53 +3127,97 @@ bool DhcpStart(u32 iface_index)
     if (operation.ipv4_source == Ipv4ConfigSource::Static)
         return true;
 
-    u32 xid = static_cast<u32>(::duetos::core::RandomU64() & 0xFFFFFFFFu);
-    if (xid == 0)
-        xid = 1;
+    const u64 random = ::duetos::core::RandomU64();
+    const u64 jitter = ::duetos::core::RandomU64();
+    const u64 now = DhcpNowTicks();
     const sync::IrqFlags flags = sync::SpinLockAcquire(g_dhcp_lock);
     DhcpState& state = g_dhcp[iface_index];
-    if (state.stage == DhcpState::Stage::Discovering || state.stage == DhcpState::Stage::Requesting ||
-        state.stage == DhcpState::Stage::CommittingAck)
+    const bool asking = state.stage == DhcpState::Stage::Discovering || state.stage == DhcpState::Stage::Requesting;
+    if (state.stage == DhcpState::Stage::CommittingAck || (asking && now - state.started_tick < kDhcpRestartAfter))
     {
         sync::SpinLockRelease(g_dhcp_lock, flags);
         return false;
     }
-
-    u32& next_xid = g_dhcp_next_xid[iface_index];
-    if (xid == next_xid)
-        xid = (xid == 0xFFFFFFFFu) ? 1u : (xid + 1u);
-    next_xid = xid;
-    u64& next_transaction = g_dhcp_next_transaction[iface_index];
-    ++next_transaction;
-    if (next_transaction == 0)
-        ++next_transaction;
-
-    state = {};
-    state.stage = DhcpState::Stage::Discovering;
-    state.iface_index = iface_index;
-    state.binding_generation = operation.generation;
-    state.transaction = next_transaction;
-    state.xid = next_xid;
-    const DhcpTxSnapshot snapshot{.binding = NetInterfaceBinding{iface_index, operation.generation},
-                                  .transaction = state.transaction,
-                                  .xid = state.xid,
-                                  .offered_ip = {},
-                                  .server_ip = {}};
+    DhcpDiscoverLocked(state, iface_index, operation.generation, now, random);
+    DhcpNoteSendLocked(state, now, jitter);
+    const DhcpTxSnapshot snapshot = DhcpSnapshotLocked(state);
     sync::SpinLockRelease(g_dhcp_lock, flags);
 
-    if (!NetUdpBindRx(/*local_port=*/68, DhcpOnUdp) || !DhcpSendDiscover(snapshot))
+    if (!NetUdpBindRx(/*local_port=*/68, DhcpOnUdp))
     {
         const sync::IrqFlags rollback_flags = sync::SpinLockAcquire(g_dhcp_lock);
         DhcpState& failed = g_dhcp[iface_index];
         if (failed.transaction == snapshot.transaction && failed.binding_generation == snapshot.binding.generation)
-        {
-            failed = {};
-            failed.iface_index = iface_index;
-        }
+            DhcpClearLocked(failed, iface_index, snapshot.binding.generation);
         sync::SpinLockRelease(g_dhcp_lock, rollback_flags);
         return false;
     }
+    (void)DhcpSendDiscover(snapshot); // DhcpTick repeats it
     return true;
+}
+
+namespace
+{
+
+void DhcpTickInterface(u32 iface_index, u64 now)
+{
+    using Stage = DhcpState::Stage;
+    const auto expired = [now](const DhcpState& state) { return state.expiry_tick != 0 && now >= state.expiry_tick; };
+    const auto due = [now](const DhcpState& state)
+    { return state.stage != Stage::Idle && now >= state.next_action_tick; };
+
+    sync::IrqFlags flags = sync::SpinLockAcquire(g_dhcp_lock);
+    const DhcpState seen = g_dhcp[iface_index];
+    sync::SpinLockRelease(g_dhcp_lock, flags);
+    if (!expired(seen) && !due(seen))
+        return;
+    const u64 random = ::duetos::core::RandomU64();
+    const u64 jitter = ::duetos::core::RandomU64();
+
+    flags = sync::SpinLockAcquire(g_dhcp_lock);
+    DhcpState& state = g_dhcp[iface_index];
+    if (state.stage == Stage::CommittingAck || state.binding_generation != seen.binding_generation)
+    {
+        sync::SpinLockRelease(g_dhcp_lock, flags);
+        return;
+    }
+    const bool drop = expired(state);
+    const u64 expired_lease = state.lease_transaction;
+    if (drop)
+        state.expiry_tick = 0;
+    const bool asking = state.stage == Stage::Discovering || state.stage == Stage::Requesting;
+    if ((drop && !asking) || (state.stage == Stage::Requesting && due(state) && state.sends >= kDhcpRequestSends))
+        DhcpDiscoverLocked(state, iface_index, seen.binding_generation, now, random);
+
+    const bool send = due(state);
+    if (send)
+    {
+        if (state.stage == Stage::Acked)
+        {
+            state.stage = Stage::Renewing;
+            state.offered_ip = state.lease.ip;
+            DhcpNewTransactionLocked(state, random);
+        }
+        if (state.stage == Stage::Renewing && now >= state.rebind_tick)
+            state.stage = Stage::Rebinding;
+        DhcpNoteSendLocked(state, now, jitter);
+    }
+    const DhcpTxSnapshot snapshot = DhcpSnapshotLocked(state);
+    sync::SpinLockRelease(g_dhcp_lock, flags);
+
+    if (drop)
+        DhcpDropAddress(iface_index, seen.binding_generation, expired_lease, "lease ran out; address dropped, iface");
+    if (send)
+        (void)(snapshot.stage == Stage::Discovering ? DhcpSendDiscover(snapshot) : DhcpSendRequest(snapshot));
+}
+
+} // namespace
+
+void DhcpTick()
+{
+    const u64 now = DhcpNowTicks();
+    for (u32 i = 0; i < kMaxInterfaces; ++i)
+        DhcpTickInterface(i, now);
 }
 
 DhcpLease DhcpLeaseRead(u32 iface_index)
@@ -2975,7 +3228,7 @@ DhcpLease DhcpLeaseRead(u32 iface_index)
     sync::IrqFlags flags = sync::SpinLockAcquire(g_dhcp_lock);
     const DhcpState snapshot = g_dhcp[iface_index];
     sync::SpinLockRelease(g_dhcp_lock, flags);
-    if (snapshot.stage != DhcpState::Stage::Acked || !snapshot.lease.valid)
+    if (!snapshot.lease.valid)
         return DhcpLease{};
     const InterfaceOperationGuard interface_guard(iface_index, snapshot.binding_generation);
     if (!interface_guard)
@@ -2983,9 +3236,8 @@ DhcpLease DhcpLeaseRead(u32 iface_index)
 
     flags = sync::SpinLockAcquire(g_dhcp_lock);
     const DhcpState& current = g_dhcp[iface_index];
-    const bool unchanged = current.transaction == snapshot.transaction &&
-                           current.binding_generation == snapshot.binding_generation &&
-                           current.stage == DhcpState::Stage::Acked && current.lease.valid;
+    // A renewal may have started meanwhile; the lease is still the same.
+    const bool unchanged = current.binding_generation == snapshot.binding_generation && current.lease.valid;
     const DhcpLease lease = unchanged ? current.lease : DhcpLease{};
     sync::SpinLockRelease(g_dhcp_lock, flags);
     return lease;

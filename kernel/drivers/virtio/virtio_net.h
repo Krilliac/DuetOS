@@ -11,6 +11,10 @@ namespace virtio_net_contract
 
 inline constexpr u32 kRxSlots = 32;
 inline constexpr u32 kRxBufferBytes = 2048;
+// One descriptor and one buffer per sent frame, the header in front of it. The
+// device may offer a shorter ring; only its first entries are used then.
+inline constexpr u32 kTxSlots = kVirtqDefaultSize;
+inline constexpr u32 kTxBufferBytes = 2048;
 inline constexpr u32 kMinimumFrameBytes = 14;
 // Preserve the existing public virtio-net 1518-byte upper bound. The shared
 // stack independently applies its standard non-FCS Ethernet RX clamp.
@@ -25,11 +29,14 @@ struct NetHeader
     u16 gso_size;
     u16 checksum_start;
     u16 checksum_offset;
+    u16 num_buffers;
 };
-// VIRTIO_NET_F_MRG_RXBUF is deliberately not negotiated. Its num_buffers
-// field would extend this otherwise ten-byte header to twelve bytes and would
-// require a multi-descriptor reassembly path.
-static_assert(sizeof(NetHeader) == 10, "virtio-net header must match the non-MRG_RXBUF wire layout");
+// The driver always negotiates VIRTIO_F_VERSION_1, and with it num_buffers is
+// part of every header, sent or received, whether or not MRG_RXBUF was
+// negotiated (it is not). Only the legacy interface has the ten-byte form.
+static_assert(sizeof(NetHeader) == 12, "virtio-net header must match the VERSION_1 wire layout");
+
+static_assert(sizeof(NetHeader) + kMaximumFrameBytes <= kTxBufferBytes);
 
 enum class RxDisposition : u8
 {
@@ -105,6 +112,15 @@ constexpr bool HeaderIsSupported(const NetHeader& header)
            header.checksum_start == 0 && header.checksum_offset == 0;
 }
 
+// Without MRG_RXBUF a frame always fits one buffer. The specification has the
+// device store 1 in num_buffers; QEMU before 10.0 does not write the field and
+// leaves the zero the buffer was allocated with. Anything else claims a frame
+// this driver could only deliver in part.
+constexpr bool ReceivedHeaderIsSupported(const NetHeader& header)
+{
+    return HeaderIsSupported(header) && header.num_buffers <= 1;
+}
+
 constexpr bool SameTransport(const TransportFingerprint& lhs, const TransportFingerprint& rhs)
 {
     return SameDeviceAddress(lhs.address, rhs.address) && lhs.vendor_device == rhs.vendor_device &&
@@ -151,6 +167,10 @@ bool VirtioNetProbe(const VirtioPciLayout& layout);
 /// gate, and worker are all live. Repeating the exact live BDF/interface is
 /// idempotent; every other concurrent/live request fails.
 bool VirtioNetRestart(pci::DeviceAddress expected_address, u32 iface_index, VirtioNetActivation* out_activation);
+
+/// Report the device's current link bit to the NIC registry. Does nothing when
+/// the device has no such bit, is gone, or is not running. Task context.
+void VirtioNetHealthPoll();
 
 /// Send one standard Ethernet frame through the current exact publication.
 bool VirtioNetTransmit(const void* frame, u32 len);

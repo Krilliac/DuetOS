@@ -48,9 +48,34 @@ static long long ucrt_sys_query_attrs_raw(const char* p, long long len, void* in
     return dp_ucrt_mock_query_attrs(p, len, info, cap);
 }
 
+void dp_ucrt_mock_process_exit(unsigned int code) __attribute__((noreturn));
+__attribute__((unused, noreturn)) static void ucrt_sys_process_exit(unsigned int code)
+{
+    dp_ucrt_mock_process_exit(code);
+}
+
 #define __declspec(x) static
 #include "../../userland/libs/ucrtbase/ucrtbase.c"
 #undef __declspec
+
+/* which: 0 exit, 1 _exit, 2 abort, 3 terminate, 4 _invalid_parameter_noinfo_noreturn */
+void dp_ucrt_call_exit(int which, int code)
+{
+    if (which == 0)
+        exit(code);
+    if (which == 1)
+        _exit(code);
+    if (which == 2)
+        abort();
+    if (which == 3)
+        terminate();
+    _invalid_parameter_noinfo_noreturn();
+}
+
+int dp_ucrt_write(int fd, const void* buf, unsigned cnt)
+{
+    return _write(fd, buf, cnt);
+}
 
 void* dp_ucrt_fopen(const char* path, const char* mode)
 {
@@ -65,4 +90,44 @@ int dp_ucrt_fclose(void* f)
 int dp_ucrt_remove(const char* path)
 {
     return remove(path);
+}
+
+int dp_ucrt_open(const char* path, int oflag)
+{
+    return _open(path, oflag);
+}
+
+int dp_ucrt_errno(void)
+{
+    return g_errno;
+}
+
+void* dp_ucrt_wfopen(const unsigned short* path, const unsigned short* mode)
+{
+    return (void*)_wfopen(path, mode);
+}
+
+int dp_ucrt_wopen(const unsigned short* path, int oflag)
+{
+    return _wopen(path, oflag);
+}
+
+int dp_ucrt_wstat64(const unsigned short* path, void* st)
+{
+    return _wstat64(path, (struct ucrt_stat64*)st);
+}
+
+int dp_ucrt_wstat64i32(const unsigned short* path, void* st)
+{
+    return _wstat64i32(path, (struct ucrt_stat64i32*)st);
+}
+
+int dp_ucrt_puts(const char* s)
+{
+    return puts(s);
+}
+
+unsigned long long dp_ucrt_fwrite_stdout(const void* p, unsigned long long n)
+{
+    return fwrite(p, 1, n, (FILE*)__acrt_iob_func(1));
 }

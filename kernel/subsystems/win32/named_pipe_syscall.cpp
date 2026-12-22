@@ -21,6 +21,7 @@ namespace
 {
 
 constexpr u64 kBadResult = static_cast<u64>(-1);
+constexpr u64 kPipeBusyResult = static_cast<u64>(-2); // the server has a client
 
 // Win32 PIPE_ACCESS_* constants. We only honour INBOUND/OUTBOUND;
 // DUPLEX requires two pool slots and a wider Win32FileHandle.
@@ -46,12 +47,12 @@ void StampPipeHandle(::duetos::core::Process::Win32FileHandle& h, u32 pool_idx, 
     h.named_pipe_registry_gen = registry_gen;
 }
 
-bool CopyUserName(::duetos::core::Process* proc, const void* user_src, u64 cap_in, char* dst, u64 dst_cap)
+bool CopyUserName(::duetos::core::Process* proc, const void* user_src, u64 name_len, char* dst, u64 dst_cap)
 {
     (void)proc;
-    const u64 cap = (cap_in == 0 || cap_in > dst_cap) ? dst_cap : cap_in;
-    if (cap < 2)
-        return false;
+    // The caller passes the length without the terminator, and the copy needs
+    // room for both.
+    const u64 cap = (name_len == 0 || name_len >= dst_cap) ? dst_cap : name_len + 1;
     const auto r = ::duetos::mm::CopyUserCString(dst, cap, user_src);
     if (!r.ok() || dst[0] == '\0')
         return false;
@@ -130,9 +131,8 @@ void DoNamedPipeCreate(arch::TrapFrame* frame)
         return;
     }
 
-    // Allocate the pipe pool slot attributed to this process (enforcing
-    // per-owner quota and kernel reserve). read_refs = write_refs = 1.
-    const i32 pool_idx = ::duetos::ipc::PipeAllocForOwner(proc->pid);
+    // Charged to this process and its spawn tree. read_refs = write_refs = 1.
+    const i32 pool_idx = ::duetos::ipc::PipeAlloc();
     if (pool_idx < 0)
     {
         ::duetos::core::ProcessAbortWin32FileHandle(proc, reservation);
@@ -154,11 +154,10 @@ void DoNamedPipeCreate(arch::TrapFrame* frame)
         return;
     }
 
-    // Plant the server-end handle. The server keeps ONE end's ref
-    // (the matching one from PipeAlloc). The opposite end's ref
-    // stays at 1 as the "registry reservation." Every client acquires
-    // a fresh ref on top; NamedPipeOnServerClose always drops the
-    // registry-owned ref after removing this exact registration.
+    // Plant the server-end handle. The server keeps ONE end's ref (the
+    // matching one from PipeAlloc); the registration turned the other one
+    // into the listener hold, which NamedPipeOnServerClose gives back. Every
+    // client acquires its own ref.
     Process::Win32FileHandle candidate{};
     StampPipeHandle(candidate, static_cast<u32>(pool_idx), /*is_write_end=*/server_is_writer,
                     static_cast<i8>(registry_slot), registry_gen);
@@ -216,10 +215,11 @@ void DoNamedPipeOpen(arch::TrapFrame* frame)
     // server close cannot recycle the pool slot between those steps.
     u32 pool_idx = 0;
     bool server_is_writer = false;
-    if (!NamedPipeConnectClientScoped(auth.effective_scope, auth.canonical_name, &pool_idx, &server_is_writer))
+    bool busy = false;
+    if (!NamedPipeConnectClientScoped(auth.effective_scope, auth.canonical_name, &pool_idx, &server_is_writer, &busy))
     {
         ::duetos::core::ProcessAbortWin32FileHandle(proc, reservation);
-        frame->rax = kBadResult;
+        frame->rax = busy ? kPipeBusyResult : kBadResult;
         return;
     }
 
@@ -243,6 +243,19 @@ void DoNamedPipeOpen(arch::TrapFrame* frame)
     }
 
     frame->rax = handle;
+}
+
+::duetos::ipc::NamedPipeAvailability NamedPipeQueryForProcess(::duetos::core::Process* proc, u64 user_name,
+                                                              u64 name_len)
+{
+    using namespace ::duetos::ipc;
+    char name[kNamedPipeMaxNameLen] = {};
+    NamedKObjectAuthDecision auth{};
+    if (proc == nullptr ||
+        !CopyUserName(proc, reinterpret_cast<const void*>(user_name), name_len, name, sizeof(name)) ||
+        !AuthorizeNamedPipeName(proc, name, /*open_only=*/true, &auth))
+        return NamedPipeAvailability::Missing;
+    return NamedPipeQueryScoped(auth.effective_scope, auth.canonical_name);
 }
 
 } // namespace duetos::subsystems::win32

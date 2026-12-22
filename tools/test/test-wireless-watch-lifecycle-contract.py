@@ -103,8 +103,10 @@ class DriverWorkerLifecycleContractTests(unittest.TestCase):
             "DriverWorkerLeaseActiveGeneration",
             "DriverWorkerLeaseShouldRun",
             "E1000DrainRx",
-            "DriverWorkerLeaseAcknowledge",
+            "DriverWorkerLeaseFinish",
         )
+        finish = function_body(self.lease, "DriverWorkerLeaseFinish")
+        ordered(finish, "DriverWorkerLeaseShouldRun", "sleep()", "DriverWorkerLeaseAcknowledge")
         self.assertNotIn("while (true)", worker)
         self.assertNotIn("NicInfo", worker)
 

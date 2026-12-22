@@ -2,6 +2,7 @@
 
 #include "debug/probes.h"
 #include "diag/fma/ereport.h"
+#include "drivers/net/nic_absent.h"
 #include "drivers/net/rtl8125_contract.h"
 #include "drivers/net/wireless_watch.h"
 #include "drivers/pci/pci.h"
@@ -22,9 +23,6 @@ using namespace rtl8125::contract;
 constexpr u8 kCmdReset = 0x10;
 constexpr u8 kCmdRxEnable = 0x08;
 constexpr u8 kCmdTxEnable = 0x04;
-constexpr u32 kRxAcceptBroadcast = 1u << 3;
-constexpr u32 kRxAcceptMulticast = 1u << 2;
-constexpr u32 kRxAcceptPhysical = 1u << 1;
 
 bool SameAddress(const pci::DeviceAddress& left, const pci::DeviceAddress& right)
 {
@@ -328,9 +326,11 @@ void Rtl8125MarkGone(Context& c, u32 reg_word, const char* where)
 
 bool RestorePciCommandSafe(const pci::DeviceAddress& address, u16 original)
 {
+    // An empty slot reads as ones, bus-master bit included.
     return RunPciSafeRestore(
-        original, [&](u16 command) { pci::PciConfigWrite32(address, 0x04, command); },
-        [&]() { return pci::PciConfigRead16(address, 0x04); });
+               original, [&](u16 command) { pci::PciConfigWrite32(address, 0x04, command); },
+               [&]() { return pci::PciConfigRead16(address, 0x04); }) ||
+           PciFunctionAbsent(address);
 }
 
 bool AbortPreactivation(Context& c)
@@ -391,7 +391,7 @@ bool StackTx(void* opaque, u32 iface, const void* frame, u64 len)
                 mm::DmaSyncForDevice(c->tx_ring_dma, desc_offset, sizeof(d.options1));
                 c->tx_cursor = (slot + 1) % kRingSlots;
                 ++c->tx_in_flight;
-                Write8(*c, kRegTxPoll8125, 0x40);
+                Write16(*c, kRegTxPoll8125, kTxDoorbellQueue0);
                 sent = true;
             }
         }
@@ -417,9 +417,10 @@ void Poll(void* opaque)
         }
         if (Rtl8125IsGone(*c))
             break;
+        u32 processed = 0; // damaged frames included
         if (DriverOperationGateTryAcquire(&c->operations))
         {
-            for (u32 count = 0; count < 32; ++count)
+            while (processed < kPollBudget)
             {
                 const u32 slot = c->rx_cursor;
                 const u64 desc_offset = u64(slot) * sizeof(Descriptor);
@@ -430,6 +431,7 @@ void Poll(void* opaque)
                 const RxDisposition disposition = ValidateRx(options, length, kBufferBytes);
                 if (disposition == RxDisposition::NotReady)
                     break;
+                ++processed;
                 const u64 offset = u64(slot) * kBufferStrideBytes;
                 if (disposition == RxDisposition::Deliver)
                 {
@@ -455,9 +457,14 @@ void Poll(void* opaque)
             }
             (void)DriverOperationGateRelease(&c->operations);
         }
-        sched::SchedSleepTicks(1);
+        // A full budget means more frames may be waiting: go on at once, but
+        // let others run first so that a flood cannot hold this CPU.
+        if (processed == kPollBudget)
+            sched::SchedYield();
+        else
+            sched::SchedSleepTicks(1);
     }
-    (void)DriverWorkerLeaseAcknowledge(&c->worker, generation);
+    (void)DriverWorkerLeaseFinish(&c->worker, generation, [] { sched::SchedSleepTicks(kNicGoneSleepTicks); });
 }
 
 } // namespace
@@ -563,7 +570,6 @@ bool Rtl8125BringUp(NicInfo& nic, u32 iface_index)
     Write32(g_context, kRegRxDescLow, static_cast<u32>(g_context.rx_ring_dma.phys));
     Write32(g_context, kRegRxDescHigh, static_cast<u32>(g_context.rx_ring_dma.phys >> 32));
     Write16(g_context, kRegRxMaxSize, static_cast<u16>(kBufferBytes));
-    Write32(g_context, kRegRxConfig, kRxAcceptBroadcast | kRxAcceptMulticast | kRxAcceptPhysical);
 
     ConfigureInterrupts(g_context);
 
@@ -576,8 +582,12 @@ bool Rtl8125BringUp(NicInfo& nic, u32 iface_index)
                                                    &g_context, &g_context.binding))
     {
         DisableInterruptsLockedOrIdle(g_context);
-        if (generation != 0)
-            (void)DriverWorkerLeaseRelease(&g_context.worker, generation);
+        // No thread runs for this lease yet, so both sides of the handshake
+        // are ours. A release alone is refused and would block every retry.
+        if (generation != 0 && !(DriverWorkerLeaseRequestRetire(&g_context.worker, generation) &&
+                                 DriverWorkerLeaseAcknowledge(&g_context.worker, generation) &&
+                                 DriverWorkerLeaseRelease(&g_context.worker, generation)))
+            KLOG_ERROR("drivers/net/rtl8125", "worker lease not released after a failed bind");
         (void)AbortPreactivation(g_context);
         return false;
     }
@@ -600,13 +610,19 @@ bool Rtl8125BringUp(NicInfo& nic, u32 iface_index)
         return false;
     }
     g_context.dma_armed = true;
+    // Linux programs these after it enables both directions (rtl_hw_start).
+    // The multicast hash goes in before RxConfig starts to accept frames.
+    Write8(g_context, kRegChipCmd, kCmdRxEnable | kCmdTxEnable);
+    Write32(g_context, kRegTxConfig, kTxConfigValue);
+    Write32(g_context, kRegMar4, kMulticastHashAcceptAll);
+    Write32(g_context, kRegMar0, kMulticastHashAcceptAll);
+    Write32(g_context, kRegRxConfig, RxConfigFor(g_context.chip_rev));
     if (!DriverOperationGateOpen(&g_context.operations))
     {
         g_context.quarantined = true;
         (void)Rtl8125QuiesceAll();
         return false;
     }
-    Write8(g_context, kRegChipCmd, kCmdRxEnable | kCmdTxEnable);
     __atomic_store_n(&g_context.online, true, __ATOMIC_RELEASE);
     if (g_context.irq_mode == InterruptMode::Msix)
         Write32(g_context, kRegImr0_8125, kIntrMaskDefault);
@@ -620,8 +636,7 @@ bool Rtl8125BringUp(NicInfo& nic, u32 iface_index)
                  g_context.link_state.speed_mbps);
     KLOG_INFO_2V("drivers/net/rtl8125", "aperture and interrupt mode", "bar", g_context.mmio_bar, "msix",
                  g_context.irq_mode == InterruptMode::Msix ? 1u : 0u);
-    if (nic.link_up)
-        ::duetos::net::DhcpStart(iface_index);
+    ::duetos::net::DhcpStart(iface_index); // without a cable too: it keeps asking
     return true;
 }
 
@@ -634,11 +649,6 @@ bool Rtl8125QuiesceAll()
     __atomic_store_n(&g_context.online, false, __ATOMIC_RELEASE);
     (void)DriverOperationGateClose(&g_context.operations);
     if (DriverOperationGateIsOpen(&g_context.operations))
-    {
-        g_context.quarantined = true;
-        return false;
-    }
-    if (DriverOperationGatePinCount(&g_context.operations) != 0)
     {
         g_context.quarantined = true;
         return false;
@@ -657,15 +667,23 @@ bool Rtl8125QuiesceAll()
             return false;
         }
     }
-    bool worker_joined = generation == 0;
-    for (u32 waited = 0; !worker_joined && waited < 1000; ++waited)
+    // The gate is closed: a send or health poll that is still inside holds its
+    // pin for microseconds. Wait for it and for the worker together.
+    bool worker_joined = false;
+    bool operations_drained = false;
+    for (u32 waited = 0; waited <= 1000; ++waited)
     {
-        worker_joined = DriverWorkerLeaseIsAcknowledged(&g_context.worker, generation);
-        if (!worker_joined)
+        worker_joined = generation == 0 || DriverWorkerLeaseIsAcknowledged(&g_context.worker, generation);
+        operations_drained = DriverOperationGatePinCount(&g_context.operations) == 0;
+        if (worker_joined && operations_drained)
+            break;
+        if (waited != 1000)
             sched::SchedSleepTicks(1);
     }
-    if (!worker_joined || DriverOperationGatePinCount(&g_context.operations) != 0)
+    if (!worker_joined || !operations_drained)
     {
+        KLOG_ERROR_2V("drivers/net/rtl8125", "join timed out; context and DMA retained", "worker-joined",
+                      worker_joined ? 1 : 0, "operation-pins", DriverOperationGatePinCount(&g_context.operations));
         g_context.quarantined = true;
         return false;
     }
@@ -698,15 +716,19 @@ bool Rtl8125QuiesceAll()
             }
             sched::SchedSleepTicks(1);
         }
-        if (!stopped)
-        {
-            g_context.quarantined = true;
-            return false;
-        }
     }
     else
     {
         DisableInterruptsLockedOrIdle(g_context);
+    }
+    // Registers that read as ones prove nothing by themselves; an empty slot
+    // proves both that the card stopped and that it cannot do DMA.
+    const bool absent = !stopped && PciFunctionAbsent(g_context.address);
+    stopped = stopped || absent;
+    if (!stopped)
+    {
+        g_context.quarantined = true;
+        return false;
     }
     bool bus_master_off = true;
     if (g_context.pci_command_saved && !RestorePciCommandSafe(g_context.address, g_context.pci_command_original))
@@ -715,7 +737,7 @@ bool Rtl8125QuiesceAll()
         return false;
     }
     if (g_context.pci_command_saved)
-        bus_master_off = (pci::PciConfigRead16(g_context.address, 0x04) & kPciCommandBusMaster) == 0;
+        bus_master_off = absent || (pci::PciConfigRead16(g_context.address, 0x04) & kPciCommandBusMaster) == 0;
     if (!TeardownProof(!DriverOperationGateIsOpen(&g_context.operations), worker_joined, !g_context.bound, stopped,
                        bus_master_off))
     {

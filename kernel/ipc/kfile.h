@@ -101,11 +101,11 @@ using KFilePoolRelease = void (*)(u32 pool_index);
 /// but receives the owning `Process*` alongside the pool index, so
 /// kinds whose backing storage lives on a per-process table
 /// (currently: dirfd's `Process::win32_dirs[]` snapshot) can free
-/// the right slot. The owner pointer is captured at attach time
-/// and pinned for the lifetime of the KFile via the documented
-/// no-cross-process rule (see `pidfd_splice.cpp` — state 11 is
-/// refused; `syscall_clone.cpp` — child closes its dirfds at
-/// fork). nullptr when no per-process release is needed.
+/// the right slot. The KFile holds a strong reference on the owner,
+/// so the callback never sees a freed Process, but the owner may
+/// have exited: its tables are then already swept, and the callback
+/// must cope with an empty slot. nullptr when no per-process release
+/// is needed.
 using KFileProcessRelease = void (*)(::duetos::core::Process* owner, u32 pool_index);
 
 struct KFile
@@ -143,18 +143,23 @@ struct KFile
     KFileProcessRelease release_pool_with_owner;
 
     /// Owning process for `release_pool_with_owner`. nullptr when
-    /// the kind has no per-process storage. Not refcounted —
-    /// dirfd is the only consumer today and dirfd never crosses
-    /// processes (pidfd_splice refuses state 11; fork drops the
-    /// child's dirfd slots), so the owner outlives every KFile
-    /// reference.
+    /// the kind has no per-process storage. One strong reference,
+    /// taken by `KFileCreateWithOwner` and dropped by the destroy
+    /// callback. No cycle for a published process: its fd table is
+    /// drained when its last task exits, not when its last reference
+    /// goes. A process that never got published drains its table only
+    /// at the last reference, so an owner-bound file must not be put
+    /// into the table of one: `owner` is a running process. Paths that
+    /// share or store descriptors still refuse an owner-bound file
+    /// (`KFileIsOwnerBound`); this reference covers the short holds
+    /// they need to look at it.
     ::duetos::core::Process* owner;
 
     /// Strong immutable identity target for `KFileKind::Pidfd`.
     /// Exactly one reference is owned by the shared KFile object,
     /// regardless of how many fd-table handles duplicate that KFile.
     /// nullptr for every other kind. This is deliberately separate
-    /// from `owner`, which is a borrowed dirfd callback context.
+    /// from `owner`, which is the context of a release callback.
     ::duetos::core::Process* retained_process_target;
 
     /// Opaque vnode handle — backend-specific (ramfs / fat32 /
@@ -196,8 +201,8 @@ struct KFile
 /// Same as `KFileCreate` but registers the owner-aware release
 /// callback variant — used by `kFileKindDirSnapshot`, whose
 /// backing storage (a `Process::win32_dirs[]` slot) needs the
-/// owning process to free. `owner` MUST outlive every reference
-/// to the returned KFile (see `KFile::owner` notes).
+/// owning process to free. `owner` is borrowed by the call and
+/// retained once on success; failure takes no reference.
 ::duetos::core::Result<KFile*> KFileCreateWithOwner(KFileKind kind, u32 pool_index, KFileProcessRelease release,
                                                     ::duetos::core::Process* owner, void* vnode, u32 flags);
 
@@ -214,6 +219,18 @@ struct KFile
 /// `ProcessRelease` (prefer `ScopedProcessRef`). Returns nullptr for a null,
 /// non-pidfd, or structurally invalid KFile.
 ::duetos::core::Process* KFileAcquirePidfdTarget(const KFile* f);
+
+/// True for a file whose backing storage belongs to one Process (a directory
+/// snapshot, or any KFile with an owner). Another process cannot use such a
+/// file, so no path may hand it over or store it beyond its owner's own table.
+/// The caller holds a reference on `obj`.
+inline bool KFileIsOwnerBound(const KObject* obj)
+{
+    if (obj == nullptr || obj->type != KObjectType::File)
+        return false;
+    const auto* f = reinterpret_cast<const KFile*>(obj);
+    return f->owner != nullptr || f->kind == KFileKind::DirSnapshot;
+}
 
 /// Read accessors — diagnostic only.
 u64 KFilePosition(const KFile* f);

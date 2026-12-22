@@ -33,17 +33,17 @@ Only that profile may emit `[jobobj-runtime-profile] PASS`, and only after every
 case above has completed. Missing helper images must be a SKIP/no-verdict, never
 a PASS.
 
-## Current harness blockers (2026-08-01)
+## Current harness blockers (2026-12-21)
 
-- `CreateProcessA/W` stores the spawn syscall's PID in `PROCESS_INFORMATION.hProcess`
-  rather than returning a generation-valid Process handle.
-- `kernel32!OpenProcess` currently returns the current-process pseudo-handle for
-  every PID, so it cannot repair the child handle in user mode.
-- `WaitForSingleObject` does not dispatch Process handles and would report an
-  unknown handle as pseudo-signaled. The profile needs a real Process wait or a
-  bounded `GetExitCodeProcess` poll over a retained handle.
 - The built-in smoke battery executes an embedded image that has no filesystem
   path from which it can create a second copy or a separately named worker.
+- `AssignProcessToJobObject` on the controller's own child needs `kCapDebug`
+  (unlike waiting on or terminating it), so the controller must hold it.
+
+Resolved 2026-12-21: `CreateProcessA/W` returns a real Process handle and
+`WaitForSingleObject` waits on it. `OpenProcess` of another PID still needs
+`kCapDebug` and fails without it; the profile should use the handles that
+`CreateProcess` returns.
 
 The kernel/QEMU profile therefore needs its own staging and verdict integration
 claim. Adding dormant child code or a source-shape assertion to the embedded

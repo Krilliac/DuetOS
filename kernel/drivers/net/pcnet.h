@@ -10,8 +10,14 @@ struct NicInfo;
 namespace pcnet_contract
 {
 
-inline constexpr u32 kRxRingSlots = 8;
-inline constexpr u32 kTxRingSlots = 8;
+// The init block stores each ring length as a power of two, 512 at most. 256
+// entries fill one page of descriptors and hold about 30 ms of 100 Mbit/s; the
+// worker looks at the ring once per 10 ms tick.
+inline constexpr u32 kRingLog2 = 8;
+inline constexpr u32 kRxRingSlots = 1u << kRingLog2;
+inline constexpr u32 kTxRingSlots = 1u << kRingLog2;
+// Descriptors one worker pass may take before it lets go of the operation gate.
+inline constexpr u32 kPollBudget = 64;
 inline constexpr u32 kBufferBytes = 2048;
 inline constexpr u32 kEthernetHeaderBytes = 14;
 inline constexpr u32 kEthernetFcsBytes = 4;
@@ -65,6 +71,12 @@ struct alignas(16) PcnetInitBlock
     u32 padding;
 };
 static_assert(sizeof(PcnetInitBlock) == 32);
+
+// Logical address filter (CSR8-11): one bit per multicast hash bucket. All
+// zero would drop Router Advertisements, Neighbor Solicitations and mDNS.
+// GAP: every group is accepted, because the stack has no group membership
+// filter to program the buckets from -- revisit with e1000's MPE.
+inline constexpr u32 kLogicalFilterAcceptAll = 0xFFFFFFFFu;
 
 constexpr u16 EncodeBufferCount(u32 bytes)
 {

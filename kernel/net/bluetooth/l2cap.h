@@ -95,9 +95,15 @@ inline constexpr u8 kL2capSigEchoReq = 0x08u;
 inline constexpr u8 kL2capSigEchoRsp = 0x09u;
 inline constexpr u8 kL2capSigInformationReq = 0x0Au;
 inline constexpr u8 kL2capSigInformationRsp = 0x0Bu;
+inline constexpr u8 kL2capSigConnParamUpdateReq = 0x12u;
+inline constexpr u8 kL2capSigConnParamUpdateRsp = 0x13u;
 inline constexpr u8 kL2capSigLeCreditBasedConnReq = 0x14u;
 inline constexpr u8 kL2capSigLeCreditBasedConnRsp = 0x15u;
 inline constexpr u8 kL2capSigFlowControlCreditInd = 0x16u;
+
+/// Largest signalling packet accepted on CID 0x0001 (MTUsig, §4). 48 octets
+/// is the minimum every BR/EDR device must support, and all we need.
+inline constexpr u16 kL2capSignalingMtu = 48u;
 
 // Command Reject Reasons (§4.1)
 inline constexpr u16 kL2capRejectNotUnderstood = 0x0000u;
@@ -406,6 +412,15 @@ struct L2capSigHeader
     const u8* data;
 };
 
+/// LE Connection Parameter Update Request (§4.20), values as sent.
+struct L2capConnParamUpdateReq
+{
+    u16 interval_min; // 1.25 ms units
+    u16 interval_max;
+    u16 latency;
+    u16 timeout; // 10 ms units
+};
+
 struct L2capCommandRejectRsp
 {
     u16 reason;
@@ -577,6 +592,10 @@ struct L2capChannel
 using L2capSduCallback = void (*)(void* ctx, u16 acl_handle, u16 local_cid, u16 psm, const u8* sdu, u32 sdu_len);
 using L2capTxCallback = bool (*)(void* ctx, u16 acl_handle, const u8* l2cap_pdu, u32 pdu_len);
 
+/// The peripheral on `acl_handle` asks for new link settings. True: they are
+/// valid and are being applied. The peer gets the answer either way.
+using L2capConnParamCallback = bool (*)(void* ctx, u16 acl_handle, const L2capConnParamUpdateReq& req);
+
 class L2capMux
 {
   public:
@@ -590,6 +609,9 @@ class L2capMux
     /// Defaults to false on Reset() to preserve single-PDU strict rejection behavior.
     void SetLeCreditSegmentationEnabled(bool enabled) { le_credit_seg_enabled_ = enabled; }
     bool LeCreditSegmentationEnabled() const { return le_credit_seg_enabled_; }
+
+    /// Without a callback the request is rejected as not understood.
+    void SetConnParamCallback(L2capConnParamCallback cb, void* ctx);
 
     /// Register a handler for a fixed CID (< 0x0040, excluding 0x0001/0x0005 signaling).
     bool RegisterFixedHandler(u16 cid, L2capSduCallback cb, void* ctx);
@@ -674,6 +696,8 @@ class L2capMux
 
     L2capTxCallback tx_cb_ = nullptr;
     void* tx_ctx_ = nullptr;
+    L2capConnParamCallback param_cb_ = nullptr;
+    void* param_ctx_ = nullptr;
     u16 max_mtu_ = kL2capMaxMtu;
     u8 next_sig_id_ = 1u;
     bool le_credit_seg_enabled_ = false;

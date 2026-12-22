@@ -28,12 +28,20 @@ inline constexpr bool CapBitsSubset(u64 inner, u64 outer)
     return (inner & ~outer) == 0;
 }
 
+// The subset rule on its own: the target holds no authority the caller lacks.
+// A creator needs exactly this (no debug capability) to control its own child.
+inline constexpr bool AuthorityWithin(u64 caller_effective, u64 caller_ceiling, u64 target_effective,
+                                      u64 target_ceiling)
+{
+    return CapBitsSubset(target_effective, caller_effective) && CapBitsSubset(target_ceiling, caller_ceiling);
+}
+
 inline constexpr bool DebugAccessAllowed(u64 caller_effective, u64 caller_ceiling, u64 target_effective,
                                          u64 target_ceiling, u64 debug_bit)
 {
     if (debug_bit == 0 || (caller_effective & debug_bit) == 0)
         return false;
-    return CapBitsSubset(target_effective, caller_effective) && CapBitsSubset(target_ceiling, caller_ceiling);
+    return AuthorityWithin(caller_effective, caller_ceiling, target_effective, target_ceiling);
 }
 
 } // namespace duetos::core

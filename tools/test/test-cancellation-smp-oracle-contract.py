@@ -52,6 +52,7 @@ class CancellationSmpOracleContract(unittest.TestCase):
             "KMessagePortWaitReadableHandle",
             "KMessagePortCloseHandle",
             "KObjectRefcount",
+            "ProcessReadStdinBlocking",
         ):
             self.assertIn(token, self.oracle)
 
@@ -69,14 +70,15 @@ class CancellationSmpOracleContract(unittest.TestCase):
             "[cancel-smp] case=kmutex-wake PASS",
             "[cancel-smp] case=iocp-timeout PASS",
             "[cancel-smp] case=message-port-close PASS",
-            "[cancel-smp] PASS cpus=${EXPECTED_CPUS} cases=4",
+            "[cancel-smp] case=stdin-kill PASS",
+            "[cancel-smp] PASS cpus=${EXPECTED_CPUS} cases=5",
         ):
             self.assertIn(marker, self.runner)
 
     def test_docs_pin_both_supported_qemu_topologies(self) -> None:
         self.assertIn("DUETOS_EXPECTED_CPUS=2", self.docs)
         self.assertIn("DUETOS_EXPECTED_CPUS=4", self.docs)
-        self.assertIn("[cancel-smp] PASS cpus=N cases=4", self.docs)
+        self.assertIn("[cancel-smp] PASS cpus=N cases=5", self.docs)
 
     def test_ci_runs_both_supported_qemu_topologies(self) -> None:
         self.assertIn("- cancellation-smp", self.workflow)

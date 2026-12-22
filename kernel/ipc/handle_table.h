@@ -192,6 +192,12 @@ struct HandleTable
 /// rightsless or silently-masked production handle.
 ::duetos::core::Result<Handle> HandleTableInsert(HandleTable& table, KObject* obj, u64 requested_rights);
 
+/// As HandleTableInsert, for a caller that already holds a handle count
+/// (KObjectAcquireHandle, or the named-object registry): success adopts the
+/// reference and the count, failure leaves both with the caller. The object is
+/// never without a counted handle in between.
+::duetos::core::Result<Handle> HandleTableInsertHeld(HandleTable& table, KObject* obj, u64 requested_rights);
+
 /// Exact unpublished slot reservation for a multi-object transaction.
 /// The returned handle is not visible to lookup, rights, live-count, or
 /// snapshot APIs until Publish succeeds. A reservation owns no KObject

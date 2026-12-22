@@ -316,9 +316,18 @@ class NetProtocolStateSyncContractTests(unittest.TestCase):
         self.assertIn("DhcpState::Stage::CommittingAck", incoming)
 
         start = function_body(self.stack, "DhcpStart")
-        ordered(start, "g_dhcp_next_transaction", "state.transaction", "SpinLockRelease(g_dhcp_lock", "DhcpSendDiscover")
+        ordered(start, "DhcpDiscoverLocked(", "SpinLockRelease(g_dhcp_lock", "DhcpSendDiscover")
+        discover = function_body(self.stack, "DhcpDiscoverLocked")
+        ordered(discover, "DhcpClearLocked(", "DhcpNewTransactionLocked(")
+        renumber = function_body(self.stack, "DhcpNewTransactionLocked")
+        ordered(renumber, "g_dhcp_next_transaction", "state.transaction = next_transaction")
         read_lease = function_bodies(self.stack, "DhcpLeaseRead")[0]
-        ordered(read_lease, "snapshot = g_dhcp", "InterfaceOperationGuard", "current.transaction == snapshot.transaction")
+        ordered(
+            read_lease,
+            "snapshot = g_dhcp",
+            "InterfaceOperationGuard",
+            "current.binding_generation == snapshot.binding_generation",
+        )
 
     def test_dns_and_ntp_revalidate_exact_transactions(self) -> None:
         dns_rx = function_body(self.stack, "DnsOnUdp")
@@ -408,7 +417,7 @@ class NetProtocolStateSyncContractTests(unittest.TestCase):
             "snapshot.stage == DhcpState::Stage::Requesting",
             "!IpEq(server_id, snapshot.server_ip)",
             "!IpEq(yiaddr, snapshot.offered_ip)",
-            "current.stage != DhcpState::Stage::Requesting",
+            "current.stage != snapshot.stage",
             "!IpEq(current.server_ip, snapshot.server_ip)",
             "!IpEq(current.offered_ip, snapshot.offered_ip)",
         ):

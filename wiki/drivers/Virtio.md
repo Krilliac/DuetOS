@@ -240,11 +240,22 @@ still miss a runtime resize — revisit if a hot-resize workload appears.
 - **Queues**: `receiveq` + `transmitq`, one RX/TX queue pair; MQ is not
   negotiated.
 - **Descriptor chains**:
-  - TX: 2 descriptors per packet — 12-byte virtio-net header + frame body.
+  - TX: 1 descriptor per frame, in a 2 KiB slot that holds the 12-byte
+    virtio-net header and the frame. 32 slots. `SendFrame` takes finished
+    slots back, queues the frame and returns; it never waits for the host. A
+    host that is slow to finish only fills the ring: then the frame is refused
+    and the link stays up. A completion for a slot that is not in flight
+    faults the device; a vanished device is marked offline.
   - RX: 1 descriptor per slot, 2 KiB buffer (12-byte virtio-net header +
     up to 2036 bytes of Ethernet frame). 32 slots pre-posted at probe.
+  - After a forged completion on either ring the device is faulted and marked
+    offline: nothing is sent or received until the driver is restarted.
+  - The header is 12 bytes because `VIRTIO_F_VERSION_1` is always
+    negotiated: `num_buffers` is then present even without `MRG_RXBUF`.
+    Sent frames carry 0. Received frames must carry 0 or 1: the
+    specification asks for 1, QEMU before 10.0 does not write the field.
 - **Features negotiated**: `VERSION_1`, `MAC` (use device-cfg MAC) and
-  `STATUS` (read link state).
+  `STATUS` (read link state, once a second).
 - **TX**: live via `VirtioNetTransmit` + the kernel net stack's owned
   interface binding (`NetStackBindInterfaceOwned`). **RX**: live —
   `VirtioNetRestart` binds MSI-X entry 0 for `receiveq` when available

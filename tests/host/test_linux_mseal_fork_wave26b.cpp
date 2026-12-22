@@ -249,6 +249,7 @@ void LeakDetectorReportProcessExit(const ::duetos::core::Process&) {}
 namespace duetos::fs
 {
 void IoUringDetachProcess(u64) {}
+void DirSnapshotCloseAll(::duetos::core::Process*) {}
 namespace routing
 {
 u64 CloseForProcess(::duetos::core::Process*, u64)
