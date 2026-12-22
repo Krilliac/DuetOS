@@ -151,6 +151,63 @@ void TestFarIndexIsCharged()
                 ErrorCode::Timeout);
 }
 
+// t equals s; d has the same length and differs in the first character.
+void TestComparingIsChargedByLength()
+{
+    for (const char* ch : {"x", "\xC3\xA9"})
+    {
+        const std::string body = std::string("'") + ch + "'.repeat(30000)";
+        const std::string head = "var s=" + body + "+'yy',t=" + body + "+'yy',d='zz'+" + body + "; ";
+        const char* const exprs[] = {
+            "s===@;",
+            "s!==@;",
+            "s==@;",
+            "s!=@;",
+            "s<@;",
+            "s>=@;",
+            "switch(s){case @: 1;}",
+            "Object.is(s,@);",
+            "[s].indexOf(@);",
+            "[s].includes(@);",
+            "[s,@].sort();",
+            "s.startsWith(@);",
+            "s.endsWith(@);",
+            "s.includes(@);",
+        };
+        for (const char* expr : exprs)
+        {
+            std::string equal = head + expr;
+            std::string different = equal;
+            equal[equal.find('@')] = 't';
+            different[different.find('@')] = 'd';
+            const i64 extra = Cost(equal) - Cost(different);
+            if (extra < 300 || extra > 2000)
+                std::fprintf(stderr, "  %s on 30,000 equal \"%s\" costs %lld steps more than on different ones\n", expr,
+                             ch, static_cast<long long>(extra));
+            EXPECT_TRUE(extra >= 300);
+            EXPECT_TRUE(extra <= 2000);
+        }
+        // A difference at the start costs what a short string costs.
+        EXPECT_TRUE(Cost(head + "s===d;") <= Cost(head + "s==='q';") + 2);
+    }
+}
+
+void TestArraySearchIsChargedByLength()
+{
+    for (const char* call : {"a.indexOf(-1);", "a.includes(-1);"})
+    {
+        const std::string head = "var a=[]; for(var i=0;i<6400;i++) a.push(i); ";
+        const i64 extra = Cost(head + call) - Cost(head + "a.indexOf(0);");
+        if (extra < 90)
+            std::fprintf(stderr, "  %s over 6,400 elements costs %lld steps\n", call, static_cast<long long>(extra));
+        EXPECT_TRUE(extra >= 90);
+    }
+    // One call that compares many long strings ends when the steps do.
+    const std::string many = "var s='x'.repeat(30000)+'y',t='x'.repeat(30000)+'z',a=[]; "
+                             "for(var i=0;i<200;i++) a.push(s); a.indexOf(t);";
+    EXPECT_TRUE(Run(many, 50'000).err == ErrorCode::Timeout);
+}
+
 void TestSplitIsChargedByLength()
 {
     for (const char* ch : {"\xC3\xA9", "x"})
@@ -302,6 +359,8 @@ void TestResultsFromScripts()
 int main()
 {
     TestFarIndexIsCharged();
+    TestComparingIsChargedByLength();
+    TestArraySearchIsChargedByLength();
     TestSplitIsChargedByLength();
     TestLoopsStayAsCheapAsAscii();
     TestAnyOrderGivesTheSameAnswer();
