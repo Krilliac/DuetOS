@@ -187,11 +187,12 @@ implicit conversions: a byte counter that wraps is written with an explicit cast
 `tests/host/test_ubsan_integer_kat.cpp` builds the same way (clang) and fails on
 any report. It runs the self-tests of `kernel/crypto`, of the KDF, hash and AEAD
 files in `kernel/security`, of `net/ec`, `net/x509_verify`, TLS 1.2 and 1.3,
-CCMP, GCMP, DRSH SPAKE2+ and the TPM disk unlock, then long messages and the
-Bluetooth P-256 code. It does not run the self-tests of `net/tls_socket`,
-`net/wireless/{eapol,fourway,wnetif}` or `security/auth`, so a missing mark in
-those shows only in the sanitizer boot. A report also needs an input that reaches
-the line. A new crypto file goes into the test's source list.
+CCMP, GCMP, DRSH SPAKE2+ and the TPM disk unlock, then long messages, the
+Bluetooth P-256 code and OCSP. It does not run every self-test of the protocol
+code around these primitives (for example `net/tls_socket`, `net/wireguard`,
+`net/smb2`, `net/wireless/{eapol,fourway,wnetif}` and `security/auth`), so a
+missing mark in those shows only in the sanitizer boot. A report also needs an
+input that reaches the line. A new crypto file goes into the test's source list.
 
 ## Capability Gates
 

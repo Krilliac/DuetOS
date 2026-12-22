@@ -1,8 +1,9 @@
 // Covers: kernel/crypto/ghash.h. The intermediates of a block multiplication are functions of the subkey H, so none
 // of them may still be readable once the Ghash object is gone. GHASH runs here over two blocks on a stack of its own,
-// which is an ordinary array afterwards and is searched for all fourteen named words of the last block. Built without optimisation, so that every named local
-// has a stack slot, and without sanitizers, whose checks make the compiler park temporaries on the stack. So this
-// shows that no named storage keeps a value, not that the compiler never made a copy.
+// which is an ordinary array afterwards and is searched for all fourteen named words of the
+// last block. Built without optimisation, so that every named local has a stack slot, and without sanitizers, whose
+// checks make the compiler park temporaries on the stack. So this shows that no named storage keeps a value, not that
+// the compiler never made a copy.
 
 #include <cstdio>
 
