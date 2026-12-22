@@ -77,10 +77,10 @@ bool GuardPromptOwnsScreen();
 /// otherwise the next task that composes does.
 void GuardPromptScreenClose();
 
-/// The first question of DesktopCompose and of the login gate's repaint,
-/// compositor lock held: true while the
-/// prompt owns the screen (it has been painted, compose nothing else). Also
-/// ends the hold of a prompt that is gone.
+/// The first question of DesktopCompose, of the login gate's repaint and of
+/// SecureScreenPaintComposed, compositor lock held: true while the prompt owns
+/// the screen (it has been painted, compose nothing else). Also ends the hold
+/// of a prompt that is gone.
 bool GuardPromptComposeGate();
 
 } // namespace duetos::security

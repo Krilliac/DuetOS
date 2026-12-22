@@ -107,7 +107,7 @@ userland. See [Subsystem Isolation](../kernel/Subsystem-Isolation.md).
 |-------|--------------|------|
 | `audio` | 7 | `kernel/drivers/audio/` |
 | `gpu` | 34 | `kernel/drivers/gpu/` |
-| `input` | 12 | `kernel/drivers/input/` |
+| `input` | 16 | `kernel/drivers/input/` |
 | `iommu` | 6 | `kernel/drivers/iommu/` |
 | `mei` | 1 | `kernel/drivers/mei/` |
 | `net` | 26 | `kernel/drivers/net/` |
@@ -120,7 +120,7 @@ userland. See [Subsystem Isolation](../kernel/Subsystem-Isolation.md).
 | `tpm` | 9 | `kernel/drivers/tpm/` |
 | `tty` | 4 | `kernel/drivers/tty/` |
 | `usb` | 33 | `kernel/drivers/usb/` |
-| `video` | 68 | `kernel/drivers/video/` |
+| `video` | 69 | `kernel/drivers/video/` |
 | `virtio` | 11 | `kernel/drivers/virtio/` |
 <!-- /AUTO:driver_list -->
 

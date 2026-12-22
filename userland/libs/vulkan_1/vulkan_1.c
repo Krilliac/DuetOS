@@ -517,7 +517,9 @@ UINT64 DuetOS_Vk_GetStatsCounter(UINT32 counter_id)
  * vkCmdClearColorImage takes for scanout-backed images. Lets
  * d3d11's ClearRenderTargetView route through Vulkan without
  * building the full Instance->Device->CmdBuf->Submit ladder.
- * Returns 1 on success, 0 if the framebuffer is unavailable. */
+ * Returns 1 on success, 0 if the caller lacks the scanout privilege,
+ * the framebuffer is unavailable, or the desktop does not own the
+ * screen (login gate, security prompt, secure screen, text console). */
 INT DuetOS_Vk_ClearFramebufferRgba(DWORD argb)
 {
     return (INT)vk_syscall2(VkOp_ClearFramebufferRgba, 0, (long long)argb);

@@ -1121,7 +1121,7 @@ KSemaphore runs under host threads in `test_kwait_multi`, whose scheduler shim
 (cancellable waits, kill flag) can be reused. Remaining: `KSemaphoreAcquire`
 cancel-vs-release and timeout-vs-release races, and any host coverage of
 `kernel/ipc/kmailbox.cpp`.
-**Acceptance:** `tests/host/test_ksemaphore_threads.cpp` runs N waiters
+**Acceptance:** a new host test, `test_ksemaphore_threads`, runs N waiters
 against Release/TryRelease, cancel-vs-release and timeout-vs-release races,
 under TSan.
 

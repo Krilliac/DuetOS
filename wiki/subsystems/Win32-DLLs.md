@@ -221,7 +221,7 @@ it before assuming a named export is real. Page-level limits:
 | `imm32_32` | 20 | `userland/libs/imm32_32/` |
 | `iphlpapi` | 57 | `userland/libs/iphlpapi/` |
 | `iphlpapi_32` | 4 | `userland/libs/iphlpapi_32/` |
-| `kernel32` | 629 | `userland/libs/kernel32/` |
+| `kernel32` | 628 | `userland/libs/kernel32/` |
 | `kernel32_32` | 255 | `userland/libs/kernel32_32/` |
 | `kernelbase` | 0 | `userland/libs/kernelbase/` |
 | `mmdevapi` | 3 | `userland/libs/mmdevapi/` |
@@ -232,7 +232,7 @@ it before assuming a named export is real. Page-level limits:
 | `msvcrt_32` | 152 | `userland/libs/msvcrt_32/` |
 | `ntdll` | 621 | `userland/libs/ntdll/` |
 | `ntdll_32` | 83 | `userland/libs/ntdll_32/` |
-| `ole32` | 52 | `userland/libs/ole32/` |
+| `ole32` | 53 | `userland/libs/ole32/` |
 | `ole32_32` | 28 | `userland/libs/ole32_32/` |
 | `oleaut32` | 14 | `userland/libs/oleaut32/` |
 | `opengl32` | 111 | `userland/libs/opengl32/` |
@@ -253,10 +253,10 @@ it before assuming a named export is real. Page-level limits:
 | `steam_api_32` | 135 | `userland/libs/steam_api_32/` |
 | `sxslib` | 2 | `userland/libs/sxslib/` |
 | `ucrtbase` | 390 | `userland/libs/ucrtbase/` |
-| `ucrtbase_32` | 239 | `userland/libs/ucrtbase_32/` |
+| `ucrtbase_32` | 240 | `userland/libs/ucrtbase_32/` |
 | `uiautomationcore` | 12 | `userland/libs/uiautomationcore/` |
 | `user32` | 385 | `userland/libs/user32/` |
-| `user32_32` | 177 | `userland/libs/user32_32/` |
+| `user32_32` | 179 | `userland/libs/user32_32/` |
 | `userenv` | 27 | `userland/libs/userenv/` |
 | `uxtheme` | 41 | `userland/libs/uxtheme/` |
 | `vcruntime140` | 44 | `userland/libs/vcruntime140/` |
