@@ -46,6 +46,8 @@ shell can adjust at runtime (`klog scope mm trace`, etc.).
   could not be routed. Without a UART the task is not started. `SerialInit`
   re-arms the interrupt after S3. `tools/test/serial-paste-smoke.py` pastes 200
   characters and measures the echo (`SERIAL_AFTER_S3=1`: after a resume).
+  A kernel prompt takes COM1 over with `arch::SerialRxCaptureBegin` / `End`;
+  until it gives it back the task gets no bytes.
 - **Ring buffer sink** — fixed-size lock-free in-RAM ring. Crash dump
   prints the last N entries inline. The cleanroom-trace surface reads
   the ring without bumping reader cursors so the boot survey is

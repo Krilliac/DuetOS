@@ -3,10 +3,10 @@
 #include "util/types.h"
 
 /*
- * DuetOS - COM1 receive ring: UART interrupt handler to serial-input task.
+ * DuetOS - COM1 receive ring: UART to whoever reads COM1.
  *
- * One producer at a time (the caller serialises pushes, see serial.cpp) and
- * one consumer. A full ring drops the NEWEST byte and counts it: the producer
+ * One producer and one consumer at a time; serial.cpp serialises both sides
+ * under one lock. A full ring drops the NEWEST byte and counts it: the producer
  * never moves the consumer's cursor. Pure and host-tested
  * (tests/host/test_serial_rx_ring.cpp). Zero-initialisation is complete.
  */
@@ -37,15 +37,27 @@ inline void SerialRxRingPush(SerialRxRing& r, u8 byte)
     __atomic_store_n(&r.head, head + 1u, __ATOMIC_RELEASE);
 }
 
-/// The oldest byte, or -1 when the ring is empty.
+/// The oldest byte, or -1 when the ring is empty. The slot is wiped: login
+/// passwords and the boot passphrase pass through here.
 inline i32 SerialRxRingPop(SerialRxRing& r)
 {
     const u32 tail = __atomic_load_n(&r.tail, __ATOMIC_RELAXED);
     if (tail == __atomic_load_n(&r.head, __ATOMIC_ACQUIRE))
         return -1;
-    const u8 byte = r.bytes[tail & (kSerialRxRingBytes - 1u)];
+    u8& slot = r.bytes[tail & (kSerialRxRingBytes - 1u)];
+    const u8 byte = slot;
+    slot = 0;
     __atomic_store_n(&r.tail, tail + 1u, __ATOMIC_RELEASE);
     return static_cast<i32>(byte);
+}
+
+/// Forget (and wipe) everything received so far. Ends because the caller keeps
+/// the producer out.
+inline void SerialRxRingClear(SerialRxRing& r)
+{
+    while (SerialRxRingPop(r) >= 0)
+    {
+    }
 }
 
 } // namespace duetos::arch

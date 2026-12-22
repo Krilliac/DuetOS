@@ -334,9 +334,11 @@ inline void LeaveSerialCritical(const SerialLockScope& s)
 
 // --- COM1 receive -------------------------------------------------
 //
-// The interrupt handler and the pump task's safety pass both move bytes from
-// the UART FIFO into g_rx_ring under g_rx_lock, which also makes the LSR + RBR
-// pair atomic. The pump task is the ring's only reader.
+// One path from boot on: UART FIFO -> g_rx_ring -> one reader, all under
+// g_rx_lock, which also makes the LSR + RBR pair atomic. The interrupt handler
+// fills the ring, and so does a reader that finds it empty (no interrupt yet,
+// or a lost one). The reader is the serial-input pump, except while a kernel
+// prompt has captured COM1; then only the prompt gets bytes.
 constexpr u8 kSerialIsaIrq = 4;
 constexpr u8 kSerialVector = 0x24;
 constexpr u8 kIerRxAvailable = 1u << 0;
@@ -348,12 +350,30 @@ duetos::sync::SpinLock g_rx_lock{};
 constinit SerialRxRing g_rx_ring{};
 void (*g_rx_notify)() = nullptr;
 bool g_rx_irq_wanted = false; // atomic; set once, re-armed by SerialInit after S3
+bool g_rx_captured = false;   // under g_rx_lock
+
+// Caller holds g_rx_lock. With no UART the LSR reads 0xFF and nothing is taken,
+// so no reader ever sees phantom 0xFF bytes.
+void RxFill()
+{
+    for (u32 i = 0; i < kRxPumpBudget && SerialLsrRxReady(Inb(kCom1Port + kRegLineStatus)); ++i)
+        SerialRxRingPush(g_rx_ring, Inb(kCom1Port + kRegData));
+}
+
+// Caller holds g_rx_lock. The oldest byte, or -1.
+i32 RxNext()
+{
+    const i32 byte = SerialRxRingPop(g_rx_ring);
+    if (byte >= 0)
+        return byte;
+    RxFill();
+    return SerialRxRingPop(g_rx_ring);
+}
 
 void RxPump()
 {
     const duetos::sync::IrqFlags flags = duetos::sync::SpinLockAcquire(g_rx_lock);
-    for (u32 i = 0; i < kRxPumpBudget && SerialLsrRxReady(Inb(kCom1Port + kRegLineStatus)); ++i)
-        SerialRxRingPush(g_rx_ring, Inb(kCom1Port + kRegData));
+    RxFill();
     duetos::sync::SpinLockRelease(g_rx_lock, flags);
 }
 
@@ -432,15 +452,30 @@ bool SerialRxStart(void (*notify)())
 
 i32 SerialRxTake()
 {
-    // Pump first: this is the safety path when an interrupt was lost, and the
-    // only path when none was routed.
-    i32 byte = SerialRxRingPop(g_rx_ring);
-    if (byte < 0)
-    {
-        RxPump();
-        byte = SerialRxRingPop(g_rx_ring);
-    }
+    const duetos::sync::IrqFlags flags = duetos::sync::SpinLockAcquire(g_rx_lock);
+    const i32 byte = g_rx_captured ? -1 : RxNext();
+    duetos::sync::SpinLockRelease(g_rx_lock, flags);
     return byte;
+}
+
+void SerialRxCaptureBegin()
+{
+    const duetos::sync::IrqFlags flags = duetos::sync::SpinLockAcquire(g_rx_lock);
+    RxFill();
+    SerialRxRingClear(g_rx_ring);
+    g_rx_captured = true;
+    duetos::sync::SpinLockRelease(g_rx_lock, flags);
+}
+
+void SerialRxCaptureEnd()
+{
+    // Discard and hand back in one lock hold: the pump never sees a byte that
+    // was typed at the prompt.
+    const duetos::sync::IrqFlags flags = duetos::sync::SpinLockAcquire(g_rx_lock);
+    RxFill();
+    SerialRxRingClear(g_rx_ring);
+    g_rx_captured = false;
+    duetos::sync::SpinLockRelease(g_rx_lock, flags);
 }
 
 u64 SerialRxDropped()
@@ -450,16 +485,10 @@ u64 SerialRxDropped()
 
 i32 SerialReadByteNonblocking()
 {
-    // Read-side path — no spinlock. Only for the boot security prompts
-    // that poll in kboot before the serial-input pump starts (it reads
-    // through SerialRxTake), so nothing races the LSR + RBR sequence. Two INBs total per
-    // byte; one INB per empty poll. With no UART the LSR reads 0xFF
-    // and this returns -1, so a prompt never sees phantom 0xFF bytes.
-    if (!SerialLsrRxReady(Inb(kCom1Port + kRegLineStatus)))
-    {
-        return -1;
-    }
-    return static_cast<i32>(Inb(kCom1Port + kRegData));
+    const duetos::sync::IrqFlags flags = duetos::sync::SpinLockAcquire(g_rx_lock);
+    const i32 byte = RxNext();
+    duetos::sync::SpinLockRelease(g_rx_lock, flags);
+    return byte;
 }
 
 void SerialEnterPanicMode()

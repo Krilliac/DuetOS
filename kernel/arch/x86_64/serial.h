@@ -130,12 +130,20 @@ u64 SerialBytesDropped();
 
 /// Non-blocking read of one byte from COM1. Returns the received byte
 /// in the low 8 bits, or -1 if the receive buffer is empty or no UART
-/// answers (see SerialLsrRxReady). Lock-free, and the LSR + RBR pair is
-/// not atomic, so it is only for the boot security prompts (image guard,
-/// sealing console) polling in kboot before the serial-input pump exists.
-/// The pump reads through SerialRxTake. Costs one INB on the LSR +
-/// (when ready) one INB on the RBR.
+/// answers (see SerialLsrRxReady). For the kernel's own prompts (image guard,
+/// sealing console), before and after SerialRxStart. Once the serial-input
+/// pump may run, hold a capture around the prompt, or the two share the bytes.
+/// Takes the receive lock with interrupts off; an empty poll costs one INB.
 duetos::i32 SerialReadByteNonblocking();
+
+/// Take COM1 away from the shell for a kernel prompt: from here until
+/// SerialRxCaptureEnd, SerialRxTake returns -1 and only
+/// SerialReadByteNonblocking gets bytes. Both calls discard what was received
+/// and not read, so nothing typed before the prompt answers it and nothing
+/// typed at it reaches the shell. One capture at a time (the guard prompt's
+/// exclusive flag); any task, whichever one the pump is.
+void SerialRxCaptureBegin();
+void SerialRxCaptureEnd();
 
 /// False when nothing decodes COM1 (the line status floats to 0xFF and the
 /// scratch byte does not hold a value). Call before SerialRxStart.
@@ -147,8 +155,8 @@ bool SerialUartPresent();
 /// could not be routed: the reader must then poll. Survives an S3 resume.
 bool SerialRxStart(void (*notify)());
 
-/// Next received byte, or -1 when there is none. One reader task only, after
-/// SerialRxStart. Also collects bytes whose interrupt was lost.
+/// The shell pump's read: next received byte, or -1 when there is none or a
+/// prompt has captured COM1. Also collects bytes whose interrupt was lost.
 duetos::i32 SerialRxTake();
 
 /// Bytes lost because the reader fell a full buffer behind.

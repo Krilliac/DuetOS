@@ -1054,6 +1054,13 @@ PromptChoice PromptUser(const ImageDescriptor& desc, const Report& r, u64 timeou
         HidCaptureGuard() { duetos::drivers::input::HidConsoleCaptureBegin(); }
         ~HidCaptureGuard() { duetos::drivers::input::HidConsoleCaptureEnd(); }
     } hid_capture_guard;
+    // Same for COM1. The shell pump may be this very task (a line typed on COM1
+    // runs on it) or run beside it; either way it gets no byte until the end.
+    struct SerialCaptureGuard
+    {
+        SerialCaptureGuard() { arch::SerialRxCaptureBegin(); }
+        ~SerialCaptureGuard() { arch::SerialRxCaptureEnd(); }
+    } serial_capture_guard;
     SerialWrite("\n[guard] ========================================\n");
     SerialWrite("[guard]  SECURITY GUARD PROMPT\n");
     SerialWrite("[guard]    image  : ");

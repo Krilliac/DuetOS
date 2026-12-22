@@ -47,6 +47,20 @@ int main()
     CHECK(SerialRxRingPop(w) == -1);
     CHECK(w.dropped == 0);
 
+    // What was read or thrown away is gone from memory: it can be a password.
+    static SerialRxRing p{};
+    for (const char* c = "secret"; *c != '\0'; ++c)
+        SerialRxRingPush(p, static_cast<u8>(*c));
+    CHECK(SerialRxRingPop(p) == 's');
+    SerialRxRingClear(p);
+    CHECK(SerialRxRingPop(p) == -1);
+    u32 left = 0;
+    for (const u8 b : p.bytes)
+        left += b != 0;
+    CHECK(left == 0);
+    SerialRxRingPush(p, 'x');
+    CHECK(SerialRxRingPop(p) == 'x');
+
     if (g_fail == 0)
         std::printf("test_serial_rx_ring: PASS\n");
     return g_fail == 0 ? 0 : 1;
