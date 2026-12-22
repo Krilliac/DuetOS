@@ -12061,3 +12061,8 @@ target_compile_definitions(test_pe32_cxx_frame PRIVATE DUETOS_HOST_TEST=1)
 
 # fx-dll-base: the shared DLL base picker (kernel/loader/dll_base_picker.h).
 add_host_test(dll_base_picker)
+
+# s-disk-safety: which disks the virtio-blk boot self-test may write to.
+add_host_test(virtio_blk_selftest_scratch)
+target_compile_definitions(test_virtio_blk_selftest_scratch PRIVATE DUETOS_HOST_TEST=1)
+add_test(NAME vblk_scratch_marker COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-vblk-scratch-marker.py")
