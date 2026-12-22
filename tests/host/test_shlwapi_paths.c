@@ -309,6 +309,68 @@ static void test_split_answers(void)
     W2A_EXPECT((size_t)PathAddBackslashW(b.dst) == (size_t)b.dst && b.dst[0] == 0);
 }
 
+/* The buffer is MAX_PATH: a path the two quotes do not fit stays as it was. */
+static void test_quote_stays_inside_max_path(void)
+{
+    char path[260];
+    memset(path, 'n', sizeof(path));
+    path[1] = ' ';
+    WideBuf b;
+
+    /* 257 characters, two quotes and the terminator fill the buffer exactly. */
+    path[257] = 0;
+    arm(&b, path);
+    PathQuoteSpacesW(b.dst);
+    W2A_EXPECT(canary_ok(&b));
+    W2A_EXPECT(b.dst[0] == '"' && b.dst[258] == '"' && b.dst[259] == 0);
+
+    for (int len = 258; len <= 259; ++len)
+    {
+        memset(path, 'n', sizeof(path));
+        path[1] = ' ';
+        path[len] = 0;
+        arm(&b, path);
+        PathQuoteSpacesW(b.dst);
+        W2A_EXPECT(canary_ok(&b));
+        W2A_EXPECT(same(b.dst, path));
+    }
+}
+
+/* Rename and remove act on the extension PathFindExtension reports. */
+static void test_extension_is_one_answer(void)
+{
+    static const char* const kRows[][3] = {
+        /* in, renamed to ".x", extension removed */
+        {"C:\\a.b c", "C:\\a.b c.x", "C:\\a.b c"},
+        {"a. b", "a. b.x", "a. b"},
+        {"C:\\dir.v1\\file", "C:\\dir.v1\\file.x", "C:\\dir.v1\\file"},
+        {"C:/x.y/z", "C:/x.y/z.x", "C:/x.y/z"},
+        {"f.tar.gz", "f.tar.x", "f.tar"},
+    };
+    WideBuf b;
+    for (unsigned i = 0; i < sizeof(kRows) / sizeof(kRows[0]); ++i)
+    {
+        arm(&b, kRows[i][0]);
+        const int renamed = PathRenameExtensionW(b.dst, wide(".x"));
+        if (!renamed || !same(b.dst, kRows[i][1]))
+            fprintf(stderr, "rename row %u\n", i);
+        W2A_EXPECT(renamed && same(b.dst, kRows[i][1]));
+
+        arm(&b, kRows[i][0]);
+        PathRemoveExtensionW(b.dst);
+        if (!same(b.dst, kRows[i][2]))
+            fprintf(stderr, "removeW row %u\n", i);
+        W2A_EXPECT(same(b.dst, kRows[i][2]));
+
+        char narrow[64];
+        strcpy(narrow, kRows[i][0]);
+        PathRemoveExtensionA(narrow);
+        if (strcmp(narrow, kRows[i][2]) != 0)
+            fprintf(stderr, "removeA row %u\n", i);
+        W2A_EXPECT(strcmp(narrow, kRows[i][2]) == 0);
+    }
+}
+
 static void test_directory_and_registry(void)
 {
     W2A_EXPECT(PathIsDirectoryW(wide("C:\\dir")) != 0);
@@ -336,6 +398,8 @@ int main(void)
     test_joins_stay_inside_max_path();
     test_join_answers();
     test_split_answers();
+    test_quote_stays_inside_max_path();
+    test_extension_is_one_answer();
     test_directory_and_registry();
     return w2a_finish("shlwapi_paths");
 }
