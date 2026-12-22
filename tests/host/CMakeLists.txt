@@ -11594,3 +11594,17 @@ if(NOT MSVC)
             -Wno-conversion -Wno-sign-conversion -Wno-shadow -Wno-unused-function)
     endforeach()
 endif()
+
+# fx-solid-body (UX-1): the surface colour an app computes for itself
+# (ResolveAppThemeSurface, the real AppPaletteFor) is the solid body colour
+# WindowDrawInternal paints, for every theme and window role. Same fixture
+# and fragments as window_solid_body.
+add_host_test(app_surface_solid_body)
+target_sources(test_app_surface_solid_body PRIVATE
+    "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/app_widgets/app_palette.cpp"
+)
+target_include_directories(test_app_surface_solid_body PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+if(NOT MSVC)
+    target_compile_options(test_app_surface_solid_body PRIVATE
+        -Wno-conversion -Wno-sign-conversion -Wno-shadow -Wno-unused-function)
+endif()
