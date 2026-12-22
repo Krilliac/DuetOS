@@ -3038,10 +3038,12 @@ void TestKeysOfOneSurface(const Row& row)
     KeyEdge('x', kPlain, false);
     SetOpen(row, true);
     Tap('s');
+    SetOpen(row, true); // (the switcher commits when a key comes up without Alt)
     Tap('x');
     KeyEdge('x', kPlain, true);
-    EXPECT_ROW(KeyMsgs(kDown) == (taken ? 1u : 3u) && KeyMsgs(kUp) == KeyMsgs(kDown), row,
-               "a key held when it comes up, and typing: one release per press");
+    // (Beside a surface without keys the second 'x' is the held key repeating.)
+    EXPECT_ROW(KeyMsgs(kDown) == (taken ? 1u : 3u) && KeyMsgs(kUp) == (taken ? 1u : 2u), row,
+               "a key held when it comes up, and typing: one release per key");
     for (const auto& m : g.key_msgs)
     {
         EXPECT_ROW(!taken || m.code != 'S', row, "the program is not told what was typed into it");

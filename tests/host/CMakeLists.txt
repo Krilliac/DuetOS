@@ -9672,6 +9672,7 @@ lg_shell_kernel_line(lg_broker_sak_prompt security/broker.cpp kPwBufSize lg_bsp_
 fuvm_extract_span(lg_broker_sak_prompt security/broker.cpp "struct GuiPromptView" "bool secure = false;\n};" lg_bsp_gui_prompt_view)
 host_kernel_function(lg_broker_sak_prompt security/broker.cpp "void PaintGuiPrompt" lg_bsp_paint_gui_prompt)
 host_kernel_function(lg_broker_sak_prompt security/broker.cpp "void PaintGuiPromptThunk" lg_bsp_paint_gui_prompt_thunk)
+host_kernel_function_optional(lg_broker_sak_prompt security/broker.cpp "bool PromptYieldsToGate" lg_bsp_yields_to_gate)
 host_kernel_function(lg_broker_sak_prompt security/broker.cpp "bool DefaultPromptGui" lg_bsp_default_prompt_gui)
 host_kernel_function(lg_broker_sak_prompt security/broker.cpp "bool DefaultPromptCli" lg_bsp_default_prompt_cli)
 # sv4-2: no prompt under the sign-in gate, and a gate that comes up ends one.
@@ -11431,9 +11432,11 @@ fuvm_extract_span(
     dp_sec_win32_cfg_input
     core/boot_tasks.cpp
     "        // Track async keyboard state BEFORE the early"
-    "                    duetos::drivers::video::CompositorUnlock();\n                }\n            }\n            continue;\n        }"
+    "        // Software auto-repeat suppression"
     dp_sec_boot_kbd_span
 )
+host_kernel_function(dp_sec_win32_cfg_input core/boot_tasks.cpp "void PostKeyUpLocked" dp_sec_boot_key_up)
+host_kernel_function(dp_sec_win32_cfg_input core/boot_tasks.cpp "void LetGoWindowKeysLocked" dp_sec_boot_keys_let_go)
 
 add_test(
     NAME dp_sec_core_diag_contract

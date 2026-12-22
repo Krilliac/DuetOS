@@ -99,7 +99,7 @@ def main() -> int:
     if "ForegroundGrantFresh" not in pc or "foreground_grant_epoch" not in pc:
         errors.append("process.cpp: the foreground grant must expire on user input (ForegroundGrantFresh / epoch)")
     bt = read("kernel/core/boot_tasks.cpp")
-    if not re.search(r"BrokerKbdReaderPumpDeferred\(\)\)\s*continue;.{0,600}?KeyEventVoidsForegroundGrant\(ev\.is_release, ev\.code != kKeyNone\)\)\s*duetos::core::ProcessNoteUserInput\(", bt, re.S):
+    if not re.search(r"BrokerKbdReaderPumpDeferred\(\)\)\s*(?:\{[^{}]*)?\bcontinue;.{0,600}?KeyEventVoidsForegroundGrant\(ev\.is_release, ev\.code != kKeyNone\)\)\s*duetos::core::ProcessNoteUserInput\(", bt, re.S):
         errors.append("boot_tasks.cpp: the keyboard router must bump the input epoch on real presses only, after the broker pump check")
     if bt.count("ProcessNoteUserInput(") < 2:
         errors.append("boot_tasks.cpp: keyboard and mouse-press routers must call ProcessNoteUserInput")

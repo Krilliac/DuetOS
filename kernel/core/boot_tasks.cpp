@@ -79,6 +79,7 @@
 #include "drivers/video/wallpaper.h"
 #include "drivers/gpu/virtio_gpu_heads.h"
 #include "drivers/video/widget.h"
+#include "drivers/video/window_held_keys.h"
 #include "log/klog.h"
 #include "log/klog_persist.h"
 #include "mm/frame_allocator.h"
@@ -1747,6 +1748,45 @@ void LockScreenFromKeyboard()
     duetos::arch::SerialWrite("[ui] screen locked\n");
 }
 
+// WM_KEYUP for a key whose WM_KEYDOWN `key.window` got; with Alt held it is
+// WM_SYSKEYUP. Nothing when there is no such key or the window has closed.
+// Compositor lock held.
+void PostKeyUpLocked(const duetos::drivers::video::WindowHeldKeys::Key& key, bool alt_held)
+{
+    const auto window = duetos::drivers::video::WindowResolvePublicHandle(key.window);
+    if (window == duetos::drivers::video::kWindowInvalid)
+    {
+        return;
+    }
+    // lParam: repeat count 1, bit 29 = Alt context, bit 30 (previous state)
+    // and bit 31 (transition state) = 1.
+    constexpr duetos::u32 kWmKeyUp = 0x0101;
+    constexpr duetos::u32 kWmSysKeyUp = 0x0105;
+    const duetos::u64 lp = 1ull | (alt_held ? (1ull << 29) : 0ull) | (1ull << 30) | (1ull << 31);
+    duetos::drivers::video::WindowPostMessage(window, alt_held ? kWmSysKeyUp : kWmKeyUp, key.vk, lp);
+}
+
+// Something else has the keyboard now: every key a window still holds is up
+// as far as that window is concerned. Compositor lock held.
+void LetGoWindowKeysLocked(duetos::drivers::video::WindowHeldKeys& keys, bool alt_held)
+{
+    while (keys.Any())
+    {
+        PostKeyUpLocked(keys.TakeFirst(), alt_held);
+    }
+}
+
+// The same for a caller that does not hold the compositor lock.
+void LetGoWindowKeys(duetos::drivers::video::WindowHeldKeys& keys)
+{
+    if (keys.Any())
+    {
+        duetos::drivers::video::CompositorLock();
+        LetGoWindowKeysLocked(keys, false);
+        duetos::drivers::video::CompositorUnlock();
+    }
+}
+
 } // namespace
 
 // Keyboard reader task: consumes Ps2 KeyEvents, runs the
@@ -1810,6 +1850,8 @@ void KbdReaderTask(void*)
     duetos::u64 last_release_ns = 0;                     // MonotonicNs of that release
     duetos::u16 repeat_run_code = kKeyNone;              // key whose auto-repeat run we're eating
     duetos::u64 repeat_run_ns = 0;                       // MonotonicNs of the last suppressed repeat
+    // Keys the programs' windows were told are down, and which window.
+    duetos::drivers::video::WindowHeldKeys window_keys{};
     for (;;)
     {
         const KeyEvent ev = Ps2KeyboardReadEvent();
@@ -1827,6 +1869,8 @@ void KbdReaderTask(void*)
         // is the same lock as Ctrl+Alt+K.
         if (ev.code == kKeySecureAttention)
         {
+            // It reads the keyboard itself: a held key comes up in there.
+            LetGoWindowKeys(window_keys);
             if (duetos::security::SecureAttentionRun() == duetos::security::SakResult::LockRequested)
                 LockScreenFromKeyboard();
             continue;
@@ -1845,7 +1889,11 @@ void KbdReaderTask(void*)
         // prompt, skip the normal routing for the synthetic
         // kKeyNone wake event that brought us here.
         if (duetos::security::BrokerKbdReaderPumpDeferred())
+        {
+            // The prompt read the keyboard itself, held keys' releases too.
+            LetGoWindowKeys(window_keys);
             continue;
+        }
         // A real key PRESS voids every banked one-shot foreground grant.
         // Releases, modifier-only kKeyNone transitions and the broker's
         // synthetic wake must not: a launcher mints its grant on the press,
@@ -1888,6 +1936,29 @@ void KbdReaderTask(void*)
             last_release_code = ev.code;
             last_release_ns = duetos::time::MonotonicNs();
         }
+        // Key releases for programs. The press / char part below is skipped
+        // for releases (the legacy reader contract is "press only"), but a
+        // program that tracks WM_KEYUP / WM_SYSKEYUP - game input, shortcut
+        // handlers, anything that distinguishes hold from tap - needs that
+        // edge too. A release goes to the window that got the press and to no
+        // other (window_held_keys.h): with an overlay up the active window is
+        // still the program's, and its user is typing into the overlay. A
+        // window that loses the keyboard is told at once that its keys are up.
+        if (ev.is_release || window_keys.Any())
+        {
+            using namespace duetos::drivers::video;
+            const bool alt_held = (ev.modifiers & kKeyModAlt) != 0;
+            CompositorLock();
+            if (auth_screen_active || OverlayKeyboardOwner() != OverlaySurface::Desktop)
+            {
+                LetGoWindowKeysLocked(window_keys, alt_held);
+            }
+            else if (ev.is_release && ev.code != kKeyNone)
+            {
+                PostKeyUpLocked(window_keys.Release(vk ? vk : static_cast<duetos::u16>(ev.code)), alt_held);
+            }
+            CompositorUnlock();
+        }
         if (ev.is_release || ev.code == kKeyNone)
         {
             if (!auth_screen_active && (ev.modifiers & kKeyModAlt) == 0 && duetos::drivers::video::AltTabHudIsOpen())
@@ -1905,44 +1976,6 @@ void KbdReaderTask(void*)
                 }
                 duetos::drivers::video::CompositorUnlock();
                 continue;
-            }
-            // PE-routed key release. The press / char branch
-            // below is skipped for releases (the legacy reader
-            // contract is "press only"), but a focused PE that
-            // tracks WM_KEYUP / WM_SYSKEYUP -- game input,
-            // shortcut handlers, anything that distinguishes
-            // hold-vs-tap -- needs the release edge too. Modifier-
-            // only transitions (kKeyNone) carry no VK so they
-            // skip; modifier state itself is already tracked via
-            // WindowInputTrackKey above. Never route key releases
-            // to a ring-3 PE while an auth screen (login / SAK) is active.
-            if (!auth_screen_active && ev.is_release && ev.code != kKeyNone)
-            {
-                duetos::drivers::video::CompositorLock();
-                const auto active_pe = duetos::drivers::video::WindowActive();
-                const duetos::u64 pe_pid = (active_pe != duetos::drivers::video::kWindowInvalid)
-                                               ? duetos::drivers::video::WindowOwnerPid(active_pe)
-                                               : 0;
-                if (pe_pid > 0)
-                {
-                    // lParam layout for KEYUP: bit 30 (previous
-                    // state) = 1, bit 31 (transition state) = 1,
-                    // bit 29 = Alt context (mirrors WM_KEYDOWN).
-                    // Repeat count (bits 0..15) is always 1 for
-                    // releases -- auto-repeat collapses on press.
-                    constexpr duetos::u32 kWmKeyUp = 0x0101;
-                    constexpr duetos::u32 kWmSysKeyUp = 0x0105;
-                    const bool alt_held = (ev.modifiers & kKeyModAlt) != 0;
-                    const duetos::u64 lp_base = 1ull | (1ull << 30) | (1ull << 31);
-                    const duetos::u64 lp = alt_held ? (lp_base | (1ull << 29)) : lp_base;
-                    const duetos::u32 keyup_msg = alt_held ? kWmSysKeyUp : kWmKeyUp;
-                    duetos::drivers::video::WindowPostMessage(active_pe, keyup_msg, vk ? vk : ev.code, lp);
-                    duetos::drivers::video::CompositorUnlock();
-                }
-                else
-                {
-                    duetos::drivers::video::CompositorUnlock();
-                }
             }
             continue;
         }
@@ -2508,14 +2541,32 @@ void KbdReaderTask(void*)
 
         // Chord gate. While an overlay has the keyboard, only the shell's own
         // chords go on (anything with Win or Ctrl+Alt, Ctrl+Esc, Ctrl+Space,
-        // Alt+Space, Alt+Tab): each of them closes or replaces the overlay.
-        // The rest act on the active window (Ctrl+X, Ctrl+S, Alt+F4, F1, plain
-        // typing), which is not what the user is looking at.
+        // Alt+Space, Alt+Tab). Most close or replace the overlay.
+        // Some change what is under it (the theme, the taskbar, the workspace)
+        // and leave it open. The rest act on the active window (Ctrl+X, Ctrl+S,
+        // Alt+F4, F1, plain typing), which is not what the user is looking at.
         if (keys != OverlaySurface::Desktop && keys != OverlaySurface::Tty)
         {
             const bool shell_chord = meta || (ctrl && alt) || (ctrl && (ev.code == kKeyEsc || ev.code == ' ')) ||
                                      (alt && (ev.code == ' ' || ev.code == kKeyTab));
             if (!shell_chord)
+            {
+                continue;
+            }
+        }
+        // Text mode shows the console alone. Plain keys are its own and so is
+        // Ctrl+C; the chords of apps and windows would act where nobody can
+        // see it, and the launchers are not painted.
+        if (keys == OverlaySurface::Tty && !(ctrl && alt) && !meta)
+        {
+            if (ctrl && !shift && (ev.code == 'c' || ev.code == 'C'))
+            {
+                duetos::core::ShellInterruptLine();
+                SerialWrite("[ui] ^C console\n");
+                continue;
+            }
+            const bool notice_history = ctrl && shift && (ev.code == 'n' || ev.code == 'N'); // printed there
+            if ((ctrl || alt || ev.code == kKeyF3) && !notice_history)
             {
                 continue;
             }
@@ -3819,7 +3870,17 @@ void KbdReaderTask(void*)
         // never reach this block because they `continue` out.
         {
             duetos::drivers::video::CompositorLock();
-            const auto active_pe = duetos::drivers::video::WindowActive();
+            // Asked again under the lock: a chord that was let through the
+            // gate above and that nobody had is not typing for the window
+            // under the overlay, nor is a key once an overlay has opened.
+            const OverlaySurface keys_now = duetos::drivers::video::OverlayKeyboardOwner();
+            if (keys_now != OverlaySurface::Desktop && keys_now != OverlaySurface::Tty)
+            {
+                duetos::drivers::video::CompositorUnlock();
+                continue;
+            }
+            const auto active_pe = (keys_now == OverlaySurface::Desktop) ? duetos::drivers::video::WindowActive()
+                                                                         : duetos::drivers::video::kWindowInvalid;
             const duetos::u64 pe_pid = (active_pe != duetos::drivers::video::kWindowInvalid)
                                            ? duetos::drivers::video::WindowOwnerPid(active_pe)
                                            : 0;
@@ -3839,7 +3900,12 @@ void KbdReaderTask(void*)
                 const duetos::u64 lp = alt_held ? (lp_base | (1ull << 29)) : lp_base;
                 const duetos::u32 keydown_msg = alt_held ? kWmSysKeyDown : kWmKeyDown;
                 const duetos::u32 char_msg = alt_held ? kWmSysChar : kWmChar;
-                duetos::drivers::video::WindowPostMessage(active_pe, keydown_msg, vk ? vk : ev.code, lp);
+                const duetos::u16 posted_vk = vk ? vk : static_cast<duetos::u16>(ev.code);
+                if (duetos::drivers::video::WindowPostMessage(active_pe, keydown_msg, posted_vk, lp))
+                {
+                    PostKeyUpLocked(window_keys.Press(posted_vk, duetos::drivers::video::WindowPublicHandle(active_pe)),
+                                    alt_held);
+                }
                 // WM_CHAR carries the CHARACTER code, not the VK.
                 // Use the original ev.code for printable ASCII.
                 if (ev.code >= 0x20 && ev.code <= 0x7E)
@@ -3876,7 +3942,9 @@ void KbdReaderTask(void*)
             bool app_consumed = false;
             bool defer_terminal_submit = false;
             duetos::drivers::video::CompositorLock();
-            const auto active = duetos::drivers::video::WindowActive();
+            // In text mode the shell gets it, below.
+            const auto active = (keys == OverlaySurface::Tty) ? duetos::drivers::video::kWindowInvalid
+                                                              : duetos::drivers::video::WindowActive();
             auto feed_char_to_active = [&](char ch) -> bool
             {
                 if (active == duetos::apps::notes::NotesWindow())
@@ -5518,12 +5586,14 @@ void MouseReaderTask(void*)
             }
         }
 
-        // Legacy taskbar tray popups (NetPanel, VolumeFlyout, TrayFlyout) for themes 0..9.
-        if (!duetos::drivers::video::IsDuetAeroTheme(duetos::drivers::video::ThemeCurrentId()))
+        // Legacy taskbar tray cells (network, volume, chevron) for themes 0..9.
+        // The panels they open answer on every theme: on Aero the Quick
+        // Launcher opens them.
+        const bool tray_cells = !duetos::drivers::video::IsDuetAeroTheme(duetos::drivers::video::ThemeCurrentId());
         {
             duetos::u32 nx = 0, ny = 0, nw = 0, nh = 0;
             duetos::drivers::video::TaskbarNetCellBounds(&nx, &ny, &nw, &nh);
-            const bool over_cell = (nw > 0) && cx >= nx && cx < nx + nw && cy >= ny && cy < ny + nh;
+            const bool over_cell = tray_cells && (nw > 0) && cx >= nx && cx < nx + nw && cy >= ny && cy < ny + nh;
             const auto net_mode = duetos::drivers::video::NetPanelCurrentMode();
 
             if (pressed_on(OverlaySurface::NetPanel))
@@ -5578,12 +5648,11 @@ void MouseReaderTask(void*)
             }
         }
 
-        if (!duetos::drivers::video::IsDuetAeroTheme(duetos::drivers::video::ThemeCurrentId()))
         {
             namespace audio = duetos::subsystems::audio;
             duetos::u32 vx = 0, vy = 0, vw = 0, vh = 0;
             duetos::drivers::video::TaskbarVolumeBounds(&vx, &vy, &vw, &vh);
-            const bool over_vol = (vw > 0) && cx >= vx && cx < vx + vw && cy >= vy && cy < vy + vh;
+            const bool over_vol = tray_cells && (vw > 0) && cx >= vx && cx < vx + vw && cy >= vy && cy < vy + vh;
 
             if (duetos::drivers::video::VolumeFlyoutIsDragging())
             {
@@ -5641,7 +5710,7 @@ void MouseReaderTask(void*)
             }
         }
 
-        if (!duetos::drivers::video::IsDuetAeroTheme(duetos::drivers::video::ThemeCurrentId()))
+        if (tray_cells)
         {
             duetos::u32 chx = 0, chy = 0, chw = 0, chh = 0;
             duetos::drivers::video::TaskbarChevronBounds(&chx, &chy, &chw, &chh);
