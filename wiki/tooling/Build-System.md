@@ -209,10 +209,11 @@ the table read from stage 1. Both links take the same objects.
 
 Each Win32 smoke program is a step of its own (`cmake/DuetOSSmokePes.cmake`).
 CMake reads the `APPS` table with `build-smokes.sh --list` when it configures
-and runs `build-smokes.sh --out-dir DIR --app NAME` for a program whose source,
-headers (from the compiler's depfile) or row changed. The programs are linked
-with a time stamp of zero and written only if they differ, so an edit without
-effect does not reach the kernel. A row without a source, or an embedded
+and runs `build-smokes.sh --out-dir DIR --app NAME` for a program whose source
+or included headers (from the compiler's depfile) changed. Any edit of
+`build-smokes.sh`, one row included, configures again and compiles every
+program again. The programs are linked with a time stamp of zero and written
+only if they differ, so an edit without effect does not reach the kernel. A row without a source, or an embedded
 program without a row, stops the configure step with its name. A step that a
 program needs before it compiles belongs in `build_app` in the script, for that
 program only: the steps run side by side.
@@ -358,8 +359,9 @@ python tools/test/run-contract-tests.py --jobs 1       # one after another
 
 The tests run side by side, one per processor and at most 8. A test that does
 not pass next to others runs again alone, and that verdict counts; a `NOTE`
-line names it, because a test that needs to be alone should be fixed. In the
-summary `WALL` is the time of the run and `SUM` the time of all tests.
+line names it, because a test that needs to be alone should be fixed. A test
+selected on its own, or run with `--jobs 1`, gets no second run. In the summary
+`WALL` is the time of the run and `SUM` the time of all tests.
 
 The runner defaults to a 420s per-test timeout on purpose:
 `test-parallel-claim-safety.py` drives real git repositories through
