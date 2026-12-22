@@ -41,9 +41,7 @@ struct HostLink
     u16 handle;
     LeAddress peer;
     bool gatt_started;
-    bool closing;      // DropLink: never trusted again, only waits for its end
-    bool close_unsent; // the disconnect did not fit into the command queue
-    u8 close_reason;
+    bool closing; // DropLink: never trusted again, only waits for its end
     u32 gamepad_slot;
     u32 code;         // pairing code last shown to the user
     u8 mouse_buttons; // last injected mask, released when the link drops
@@ -70,7 +68,7 @@ struct HostState
     BtAutoConnectPolicy autoconnect; // bonded-HID reconnect only, never unknown advertisers
     bool have_local_addr;
     u8 local_addr[6];
-    char passkey_msg[64];
+    char passkey_msg[96]; // LogDecimal6 checks that every prompt fits
 };
 
 constinit sync::AdaptiveMutex g_mu{};
@@ -181,16 +179,28 @@ HostLink* LinkForBond(const SmpBond* bond)
     return nullptr;
 }
 
-// End a link and stop trusting it now. The disconnect may find the command
-// queue full, and events already under way (encryption, pairing) must not make
-// the link trusted meanwhile.
+// Let go of the buttons this link still holds. The device's own release does
+// not arrive any more, or is not taken.
+void ReleasePointers(HostLink* l)
+{
+    if (l->gamepad_slot != kNoGamepadSlot)
+        drivers::input::GamepadDisconnect(l->gamepad_slot);
+    l->gamepad_slot = kNoGamepadSlot;
+    if (l->mouse_buttons != 0u)
+        drivers::input::MouseInjectPacket(drivers::input::MousePacket{}); // no motion, no buttons
+    l->mouse_buttons = 0u;
+}
+
+// End a link and stop trusting it now. The disconnect can take a while (g_le
+// repeats one that fails), and events already under way (encryption, pairing)
+// must not make the link trusted meanwhile.
 void DropLink(HostLink* l, u8 reason)
 {
     l->gatt_started = false;
     l->closing = true;
-    l->close_reason = reason;
-    (void)BtHidSetLinkAuthorized(l->handle, false);
-    l->close_unsent = !g_le.Disconnect(l->handle, reason);
+    (void)BtHidSetLinkAuthorized(l->handle, false); // releases held keys
+    ReleasePointers(l);
+    (void)g_le.Disconnect(l->handle, reason);
 }
 
 void DescribeLink(const HostLink* l, BtHostKnownDevice* d)
@@ -270,7 +280,7 @@ void UpdateScan(u64 now)
         want = ScanMode::Discovery;
     else if (ReconnectWanted())
         want = ScanMode::Background;
-    if (want == have && (want != ScanMode::Off || !g_le.ScanMayRun()))
+    if (want == have && (want != ScanMode::Off || !g_le.ScanStopDue()))
         return;
     bool started = false;
     if (want == ScanMode::Off)
@@ -286,12 +296,13 @@ void UpdateScan(u64 now)
 
 // ---- Logging helpers ---------------------------------------------------------
 
-void LogDecimal6(const char* prefix, u32 value)
+template <u32 N> void LogDecimal6(const char (&prefix)[N], u32 value)
 {
     // "<prefix>NNNNNN": the user has to read / type it, so decimal.
-    u32 n = 0u;
-    for (; prefix[n] != '\0' && n < sizeof(g_host.passkey_msg) - 8u; ++n)
-        g_host.passkey_msg[n] = prefix[n];
+    static_assert(N + 6u <= sizeof(g_host.passkey_msg), "the code would overwrite the end of the prompt");
+    constexpr u32 n = N - 1u;
+    for (u32 i = 0u; i < n; ++i)
+        g_host.passkey_msg[i] = prefix[i];
     u32 v = value % 1000000u;
     for (int d = 5; d >= 0; --d)
     {
@@ -570,7 +581,6 @@ void OnConnected(void*, const LeConnection& c)
     l->peer = c.peer;
     l->gatt_started = false;
     l->closing = false;
-    l->close_unsent = false;
     l->gamepad_slot = kNoGamepadSlot;
     l->mouse_buttons = 0u;
     l->code = 0u;
@@ -606,11 +616,7 @@ void OnDisconnected(void*, u16 handle, u8 reason)
     HostLink* l = LinkFor(handle);
     if (l != nullptr)
     {
-        if (l->gamepad_slot != kNoGamepadSlot)
-            drivers::input::GamepadDisconnect(l->gamepad_slot);
-        if (l->mouse_buttons != 0u)
-            drivers::input::MouseInjectPacket(drivers::input::MousePacket{}); // no motion, no buttons
-        l->mouse_buttons = 0u;
+        ReleasePointers(l);
         // gatt_started: the link got as far as trusted and stayed so. If not,
         // this may be someone else using a bonded address.
         const SmpBond* bond = l->gatt_started ? nullptr : BondFor(l->peer);
@@ -618,7 +624,6 @@ void OnDisconnected(void*, u16 handle, u8 reason)
             g_backoff.Failed(bond->peer, NowMs());
         l->live = false;
         l->gatt_started = false;
-        l->gamepad_slot = kNoGamepadSlot;
     }
     BtHidUnregister(handle);
     g_mux.DropAclConnection(handle);
@@ -749,8 +754,6 @@ void TickSessions()
         HostLink& l = g_links[i];
         if (l.live && !l.closing)
             l.smp.Tick(now);
-        else if (l.live && l.close_unsent)
-            l.close_unsent = !g_le.Disconnect(l.handle, l.close_reason);
     }
     g_le.Tick(now);
 }

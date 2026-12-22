@@ -209,7 +209,8 @@ void BtHidUnregister(u16 acl_handle);
 /// authorizes a link only when its bond is MITM-authenticated or the
 /// user approved the pairing. Off by default for the protocol self-tests.
 void BtHidSetRequireAuthorizedInput(bool require);
-/// Authorize / revoke one ACL handle. Independent of registration (the
+/// Authorize / revoke one ACL handle; revoking releases the keys it holds.
+/// Independent of registration (the
 /// host decides trust at pairing time, GATT registers the report later).
 /// Returns false only if the authorization table is full.
 bool BtHidSetLinkAuthorized(u16 acl_handle, bool authorized);

@@ -308,14 +308,20 @@ void EmitReportLocked(BtHidConnection& c, const u8 report[8])
     ++c.reports_seen;
 }
 
-// Forget a connection. Whatever it still held is released first: the previous
-// report is the only record of held keys, and no later report can correct it.
-// Caller holds g_hid_lock.
-void DropConnectionLocked(BtHidConnection& c)
+// Release whatever a connection still holds: its previous report is the only
+// record of held keys, and no later report can correct it. Caller holds
+// g_hid_lock.
+void ReleaseHeldKeysLocked(BtHidConnection& c)
 {
     const u8 none_held[8] = {};
     if (c.live)
         EmitReportLocked(c, none_held); // no events when nothing was held
+}
+
+// Forget a connection. Caller holds g_hid_lock.
+void DropConnectionLocked(BtHidConnection& c)
+{
+    ReleaseHeldKeysLocked(c);
     c = {};
 }
 
@@ -569,6 +575,9 @@ bool BtHidSetLinkAuthorized(u16 acl_handle, bool authorized)
     {
         if (a != nullptr)
             *a = {};
+        // The key-up report of this link is not taken any more.
+        if (BtHidConnection* c = FindByHandleLocked(acl_handle); c != nullptr)
+            ReleaseHeldKeysLocked(*c);
     }
     else if (a == nullptr)
     {

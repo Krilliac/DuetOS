@@ -71,11 +71,13 @@ reconnects wait 2 s, doubling up to 60 s (`BtReconnectBackoff`). A user's
 under way and starts when the controller has ended it, 2 s later at most.
 
 A scan the controller refuses, or does not answer, is started again every 2 s
-while it is needed (`LeConnManager::ScanCommandDone`).
+while it is needed (`LeConnManager::ScanCommandDone`). A stop that fails is
+repeated the same way, or the controller would go on scanning.
 
 **A link that is being ended is never trusted again** (`DropLink`). Its input is
-revoked at once, later pairing and encryption events are ignored, and the
-disconnect is repeated until the command queue takes it. A link that forms after
+revoked at once, and later pairing and encryption events are ignored. A
+disconnect that finds the command queue full, is refused or gets no answer is
+sent again until the link is gone (`LeConnManager::Disconnect`). A link that forms after
 `bt forget` withdrew the automatic attempt is ended without pairing.
 
 **A lost bond is never replaced silently.** A device that was reset refuses the
@@ -83,9 +85,10 @@ stored key, and so does a stranger using its address. The host drops the link,
 logs a warning that names `bt forget`, and keeps the bond until the user removes
 it.
 
-**Held input is released.** `BtHidUnregister` and `BtHidResetAll` emit the
-releases for every key still down, and `bt_host` sends a mouse packet without
-buttons when a mouse drops with one pressed.
+**Held input is released** when a link loses its trust, not only when it is
+gone. `BtHidSetLinkAuthorized(handle, false)`, `BtHidUnregister` and
+`BtHidResetAll` emit the releases for every key still down, and `bt_host` sends
+a mouse packet without buttons when a mouse drops with one pressed.
 
 ## What a peer can ask of us
 
@@ -95,7 +98,8 @@ buttons when a mouse drops with one pressed.
   30 s stops sending, key reports included.
 - **Connection parameter updates** (L2CAP code 0x12 on CID 0x0005) are checked
   against the HCI ranges, answered with 0x13 and applied with LE Connection
-  Update, one at a time per link. Mice and keyboards use this to save power.
+  Update, one at a time per link. A request of the wrong length gets a Command
+  Reject. Mice and keyboards use this to save power.
 - **CID 0x0001** is the BR/EDR signalling channel. LE links get no answer on it;
   on classic links a packet above the 48-octet signalling MTU gets one Command
   Reject.

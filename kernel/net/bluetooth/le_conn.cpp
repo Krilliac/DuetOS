@@ -334,6 +334,7 @@ void LeConnManager::Reset()
         results_[i] = {};
     for (u32 i = 0u; i < kLeMaxConnections; ++i)
         conns_[i] = {};
+    refused_ = {};
 }
 
 void LeConnManager::SetCommandSink(LeCommandSink sink, void* ctx)
@@ -382,7 +383,19 @@ void LeConnManager::ScanCommandDone(u16 opcode, u8 status)
         scan_params_ok_ = (status == 0u);
         return;
     }
-    if (scan_cmds_pending_ != 0u || state_ != LeManagerState::Scanning || (status == 0u && scan_params_ok_))
+    if (scan_cmds_pending_ != 0u)
+        return;
+    if (state_ != LeManagerState::Scanning)
+    {
+        // The last enable was a stop. "Disallowed" can mean that no scan runs.
+        if (status != 0u && status != kHciStatusCommandDisallowed)
+        {
+            scan_enabled_ = true;
+            scan_retry_at_ms_ = now_ms_ + kLeScanRetryDelayMs;
+        }
+        return;
+    }
+    if (status == 0u && scan_params_ok_)
         return;
     // scan_enabled_ stays set: if only the answer was lost, the scan runs, and
     // the next start or connect has to stop it first.
@@ -435,12 +448,16 @@ bool LeConnManager::StopScan()
     const u8 en[2] = {0u, 0u};
     u8 cmd[8];
     const u32 n = BuildCmd(cmd, sizeof(cmd), kOgfLeController, kOcfLeSetScanEnable, en, 2u);
-    if (!SendScanCommand(cmd, n))
-        return false;
+    // State first: the command may fail inside Send.
+    const LeManagerState before = state_;
     scan_enabled_ = false;
     if (state_ == LeManagerState::Scanning)
         state_ = LeManagerState::Idle;
-    return true;
+    if (SendScanCommand(cmd, n))
+        return true;
+    scan_enabled_ = true;
+    state_ = before;
+    return false;
 }
 
 void LeConnManager::ClearScanResults()
@@ -499,6 +516,13 @@ void LeConnManager::AttemptFailed(u8 status)
 void LeConnManager::Tick(u64 now_ms)
 {
     now_ms_ = now_ms;
+    for (LeConnection& c : conns_)
+    {
+        if (c.live && c.close_due && now_ms >= c.close_at_ms)
+            SendDisconnect(c);
+    }
+    if (refused_.live && refused_.close_due && now_ms >= refused_.close_at_ms)
+        SendDisconnect(refused_);
     if (now_ms < attempt_since_ms_)
         return;
     const u64 elapsed = now_ms - attempt_since_ms_;
@@ -517,11 +541,39 @@ void LeConnManager::Tick(u64 now_ms)
 
 bool LeConnManager::Disconnect(u16 handle, u8 reason)
 {
-    if (Find(handle) == nullptr)
+    LeConnection* c = FindMut(handle);
+    if (c == nullptr)
         return false;
+    c->closing = true;
+    c->close_reason = reason;
+    SendDisconnect(*c);
+    return true;
+}
+
+void LeConnManager::SendDisconnect(LeConnection& c)
+{
     u8 cmd[8];
-    const u32 n = HciBuildDisconnect(cmd, sizeof(cmd), handle, reason);
-    return Send(cmd, n);
+    c.close_due = false; // before Send: the command may fail inside it
+    if (Send(cmd, HciBuildDisconnect(cmd, sizeof(cmd), c.handle, c.close_reason)))
+        return;
+    c.close_due = true; // the command queue is full: on the next Tick
+    c.close_at_ms = now_ms_;
+}
+
+// The event names no handle. A link that is ending already gets one more
+// disconnect at worst, which the controller refuses.
+void LeConnManager::DisconnectFailed()
+{
+    const auto again = [this](LeConnection& c)
+    {
+        if (!c.live || !c.closing || c.close_due)
+            return;
+        c.close_due = true;
+        c.close_at_ms = now_ms_ + kLeDisconnectRetryDelayMs;
+    };
+    for (LeConnection& c : conns_)
+        again(c);
+    again(refused_);
 }
 
 bool LeConnManager::UpdateConnection(u16 handle, u16 interval_min, u16 interval_max, u16 latency, u16 timeout)
@@ -692,6 +744,8 @@ void LeConnManager::ConnectionComplete(const LeConnectionCompleteEvt& e)
             listener_.on_connect_failed(listener_.ctx, e.status);
         return;
     }
+    if (refused_.handle == e.handle)
+        refused_ = {}; // the controller uses the number again, so that link is gone
     if (FindMut(e.handle) != nullptr)
     {
         ++malformed_; // duplicate handle: ignore the second report
@@ -709,9 +763,12 @@ void LeConnManager::ConnectionComplete(const LeConnectionCompleteEvt& e)
     if (c == nullptr)
     {
         // No room to track it: refuse the link rather than run it blind.
-        u8 cmd[8];
-        const u32 n = HciBuildDisconnect(cmd, sizeof(cmd), e.handle, kHciReasonRemoteUserTerminated);
-        (void)Send(cmd, n);
+        refused_ = {};
+        refused_.live = true;
+        refused_.handle = e.handle;
+        refused_.closing = true;
+        refused_.close_reason = kHciReasonRemoteUserTerminated;
+        SendDisconnect(refused_);
         return;
     }
     *c = {};
@@ -812,6 +869,11 @@ bool LeConnManager::HandleEvent(const u8* evt, u32 len)
         if (p[0] != 0u)
             return true;
         const u16 h = static_cast<u16>(Get16(p + 1) & 0x0FFFu);
+        if (refused_.live && refused_.handle == h)
+        {
+            refused_ = {};
+            return true;
+        }
         LeConnection* c = FindMut(h);
         if (c == nullptr)
             return false; // not an LE link we track (classic / SCO)
@@ -863,6 +925,13 @@ bool LeConnManager::HandleEvent(const u8* evt, u32 len)
         {
             ScanCommandDone(Get16(p + 2), p[0]);
             return true;
+        }
+        if (Get16(p + 2) == HciOpcode(kOgfLinkControl, kOcfDisconnect) && p[0] != 0u)
+        {
+            if (p[0] == kHciStatusUnknownConnectionId)
+                return false; // nothing left to end
+            DisconnectFailed();
+            return false; // the classic manager sends disconnects too
         }
         if (Get16(p + 2) == HciOpcode(kOgfLeController, kOcfLeConnectionUpdate) && p[0] != 0u)
         {

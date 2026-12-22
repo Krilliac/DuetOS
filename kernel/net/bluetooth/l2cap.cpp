@@ -2236,10 +2236,8 @@ bool L2capMux::HandleLeSignaling(u16 acl_handle, const u8* payload, u16 len)
     case kL2capSigCommandRejectRsp:
         return true;
     case kL2capSigConnParamUpdateReq:
-        if (param_cb_ != nullptr)
+        if (param_cb_ != nullptr && sh.length == 8u)
         {
-            if (sh.length != 8u)
-                return false;
             const L2capConnParamUpdateReq req{ReadLe16(sh.data), ReadLe16(sh.data + 2), ReadLe16(sh.data + 4),
                                               ReadLe16(sh.data + 6)};
             u8 result[2];

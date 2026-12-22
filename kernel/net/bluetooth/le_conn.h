@@ -195,6 +195,11 @@ struct LeConnection
     u16 supervision_timeout;
     bool encrypted;
     bool update_pending; // LE Connection Update sent, not completed
+    // Disconnect was called. It stays true until the link is gone.
+    bool closing;
+    bool close_due; // the command did not go out or failed: again at close_at_ms
+    u8 close_reason;
+    u64 close_at_ms;
 };
 
 struct LeConnParams
@@ -230,6 +235,8 @@ inline constexpr u64 kLeAutoConnectTimeoutMs = 5000u;
 inline constexpr u64 kLeCancelTimeoutMs = 2000u;
 /// How long StartScan refuses after the controller refused to scan.
 inline constexpr u64 kLeScanRetryDelayMs = 2000u;
+/// How long to wait before a disconnect that failed is sent again.
+inline constexpr u64 kLeDisconnectRetryDelayMs = 2000u;
 
 using LeCommandSink = bool (*)(void* ctx, const u8* cmd, u32 len);
 
@@ -248,8 +255,9 @@ class LeConnManager
     /// never answers, returns the state from Scanning to Idle: call again.
     bool StartScan(bool active, u16 interval, u16 window, bool filter_duplicates);
     bool StopScan();
-    /// Idle after a failed start, but only its answer may have been lost.
-    bool ScanMayRun() const { return scan_enabled_; }
+    /// Not Scanning, but the controller may be: a start whose answer was lost,
+    /// or a stop that failed. False for kLeScanRetryDelayMs after the failure.
+    bool ScanStopDue() const { return scan_enabled_ && now_ms_ >= scan_retry_at_ms_; }
     void ClearScanResults();
 
     /// Stops an active scan first (controllers may reject initiating
@@ -260,6 +268,8 @@ class LeConnManager
     /// Enforce the connection-attempt deadline. `now_ms` is a monotonic
     /// clock. Call it periodically and before Connect.
     void Tick(u64 now_ms);
+    /// End a link. False only if there is no such link: a command that finds
+    /// the queue full, is refused or gets no answer is sent again by Tick.
     bool Disconnect(u16 handle, u8 reason);
     /// Change a link's settings. False if they are invalid, or while an
     /// earlier update of this link is unfinished: the peer triggers these,
@@ -290,6 +300,8 @@ class LeConnManager
     void AttemptFailed(u8 status);
     bool SendScanCommand(const u8* cmd, u32 len);
     void ScanCommandDone(u16 opcode, u8 status);
+    void SendDisconnect(LeConnection& c);
+    void DisconnectFailed();
     LeConnection* FindMut(u16 handle);
 
     LeCommandSink sink_ = nullptr;
@@ -308,6 +320,7 @@ class LeConnManager
     u32 scan_seq_ = 0u;
     LeScanResult results_[kLeMaxScanResults] = {};
     LeConnection conns_[kLeMaxConnections] = {};
+    LeConnection refused_{}; // a link that found conns_ full; only ever closing
 };
 
 } // namespace duetos::net::bluetooth
