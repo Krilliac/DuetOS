@@ -372,6 +372,31 @@ static void check_no_device(void)
         W2A_EXPECT(waveOutClose(h) == 0);
         fad_advance(100);
     }
+    /* An output that is there but takes nothing (HDMI without an open stream):
+     * the sound is dropped at the speed of the clock, and real again as soon as
+     * the output takes it. */
+    Hdr hdr;
+    make_hdr(&hdr, g_pcm, sizeof(g_pcm));
+    W2A_EXPECT(waveOutOpen(&h, 0, fmt, NULL, 0, 0) == 0);
+    (void)waveOutPrepareHeader(h, &hdr, sizeof(hdr));
+    g_fad.refuse_writes = 1;
+    (void)waveOutWrite(h, &hdr, sizeof(hdr));
+    fad_advance(900);
+    W2A_EXPECT((hdr.flags & 1u) == 0u);
+    fad_advance(600);
+    printf("an output that takes nothing: done after 1.5 s = %u\n", hdr.flags & 1u);
+    W2A_EXPECT((hdr.flags & 1u) != 0u);
+    (void)waveOutReset(h);
+    (void)waveOutWrite(h, &hdr, sizeof(hdr));
+    fad_advance(300);
+    fad_forget();
+    g_fad.refuse_writes = 0;
+    fad_advance(1300);
+    W2A_EXPECT((hdr.flags & 1u) != 0u);
+    printf("... and %u frames once it takes them again\n", g_fad.rec_frames);
+    W2A_EXPECT(g_fad.rec_frames >= 30000u && g_fad.rec_frames <= 48000u);
+    W2A_EXPECT(waveOutClose(h) == 0);
+    fad_advance(100);
     g_fad.refuse_threads = 1;
     W2A_EXPECT(waveOutOpen(&h, 0, fmt, NULL, 0, 0) != 0 && h == NULL);
     g_fad.refuse_threads = 0;

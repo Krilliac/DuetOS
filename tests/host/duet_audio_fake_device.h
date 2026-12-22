@@ -44,6 +44,7 @@ static struct
     unsigned dma_bytes;  /* position in the ring, wraps */
     int no_device;       /* no playback backend */
     int stuck;           /* the DMA position stands still */
+    int refuse_writes;   /* an output that takes nothing: HDMI without an open stream */
     int refuse_threads;  /* SYS_THREAD_CREATE fails */
     short* rec;          /* every accepted frame, in order */
     unsigned rec_frames; /* accepted since the last fad_forget */
@@ -60,7 +61,7 @@ static _Thread_local int g_fad_self = -1; /* index of a DLL thread, -1 = test th
 
 static long long fad_write(const void* pcm, unsigned bytes)
 {
-    if (g_fad.no_device || !pcm || bytes < 4u)
+    if (g_fad.no_device || g_fad.refuse_writes || !pcm || bytes < 4u)
         return 0;
     ++g_fad.writes;
     if (g_fad.level < FAD_LEAD)

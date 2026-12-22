@@ -213,6 +213,19 @@ int main(void)
     fad_advance(50);
     W2A_EXPECT(g_fad.rec_frames == 480u && g_fad.rec[0] == 1000);
 
+    /* The same for a mastering voice that a submix voice names as its target. */
+    VoiceImpl *sub2 = NULL, *master2 = NULL;
+    W2A_EXPECT(x2_CreateMasteringVoice(x2, (void**)&master2, 2, 48000, 0, NULL, NULL, 0) == DX_S_OK);
+    send.voice = master2;
+    W2A_EXPECT(x2_CreateSubmixVoice(x2, (void**)&sub2, 2, 48000, 0, 0, &sends, NULL) == DX_S_OK);
+    send.voice = sub2;
+    (void)voice_SetOutputVoices(a, &sends);
+    voice_DestroyVoice(master2);
+    fad_forget();
+    (void)source_SubmitSourceBuffer(a, ba, NULL);
+    fad_advance(50);
+    W2A_EXPECT(g_fad.rec_frames == 480u && g_fad.rec[0] == 1000);
+
     /* 44.1 kHz in 10 ms buffers: continuous, no extra frames. */
     static const unsigned char fmt441[18] = {1, 0, 2, 0, 0x44, 0xAC, 0, 0, 0x10, 0xB1, 2, 0, 4, 0, 16, 0, 0, 0};
     VoiceImpl* c = NULL;
@@ -241,6 +254,7 @@ int main(void)
     voice_DestroyVoice(b);
     voice_DestroyVoice(master);
     W2A_EXPECT(x2_Release(x2) == 0u);
+    voice_DestroyVoice(sub2); /* after the engine it belonged to */
     W2A_EXPECT(fad_threads_alive() == 0);
     return w2a_finish("gwa_xaudio2");
 }
