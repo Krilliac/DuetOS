@@ -178,7 +178,7 @@ static void check_states(MMDeviceImpl* dev)
     const unsigned t0 = g_fad.now_ms;
     W2A_EXPECT(ac_GetCurrentPadding(ac, &pad) == DX_S_OK && pad == 4800u);
     W2A_EXPECT(arc_GetBuffer(rc, 1, &data) == (HRESULT)0x88890006UL); /* AUDCLNT_E_BUFFER_TOO_LARGE */
-    W2A_EXPECT(g_fad.now_ms == t0); /* none of these calls sleeps */
+    W2A_EXPECT(g_fad.now_ms == t0);                                   /* none of these calls sleeps */
     fad_forget();
     W2A_EXPECT(ac_Start(ac) == DX_S_OK);
     W2A_EXPECT(ac_Start(ac) == (HRESULT)0x88890005UL); /* AUDCLNT_E_NOT_STOPPED */
@@ -234,14 +234,19 @@ static void check_names(MMDeviceImpl* dev)
     if (!store)
         return;
     unsigned long long var[3] = {~0ull, ~0ull, ~0ull};
-    void** vt = *(void***)store;
-    W2A_EXPECT(((HRESULT(*)(void*, const void*, void*))vt[5])(store, kFriendlyName, var) == DX_S_OK);
+    PropertyStoreImpl* ps = (PropertyStoreImpl*)store;
+    MmPropertyKey key;
+    memcpy(&key, kFriendlyName, sizeof(key));
+    W2A_EXPECT(ps->lpVtbl[2] == (void*)ps_Release && ps->lpVtbl[5] == (void*)ps_GetValue);
+    W2A_EXPECT(ps_GetValue(ps, &key, var) == DX_S_OK);
     W2A_EXPECT((var[0] & 0xFFFFu) == 31u); /* VT_LPWSTR */
     const wchar_t16* name = (const wchar_t16*)(size_t)var[1];
     W2A_EXPECT((var[0] & 0xFFFFu) == 31u && name[0] == 'D' && name[6] == ' ');
     if ((var[0] & 0xFFFFu) == 31u)
         free((void*)name);
-    ((ULONG(*)(void*))vt[2])(store);
+    key.pid = 99u; /* a property it does not have: VT_EMPTY */
+    W2A_EXPECT(ps_GetValue(ps, &key, var) == DX_S_OK && (var[0] & 0xFFFFu) == 0u);
+    W2A_EXPECT(ps_Release(ps) == 0u);
 }
 
 int main(void)

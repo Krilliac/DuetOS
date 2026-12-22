@@ -1187,7 +1187,7 @@ static HRESULT dev_OpenPropertyStore(MMDeviceImpl* self, DWORD access, void** pp
     if (!ppProps)
         return DX_E_POINTER;
     *ppProps = NULL;
-    if (access != 0u) /* STGM_READ */
+    if (access != 0u)                 /* STGM_READ */
         return (HRESULT)0x80070005UL; /* E_ACCESSDENIED */
     PropertyStoreImpl* ps = (PropertyStoreImpl*)dx_heap_alloc(sizeof(*ps));
     if (!ps)
