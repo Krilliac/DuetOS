@@ -1,6 +1,7 @@
 /* shlwapi path helpers, compiled from the shipping shlwapi.c and shlwapi_32.c:
  * joins never write past MAX_PATH, and the answers match what Windows 11's
- * shlwapi returns for the same inputs. */
+ * shlwapi returns for the same inputs, except for the differences listed at the
+ * top of duet_path.h (here: the "C:/x.y/z" rows). */
 #include "w2a_c_check.h"
 
 #include <string.h>

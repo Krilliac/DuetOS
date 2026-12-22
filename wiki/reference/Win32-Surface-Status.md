@@ -2593,7 +2593,9 @@ inventory above. The joins (`PathCombineW`, `PathAppendW`,
 `PathQuoteSpacesW`, i386 `PathAppendA`; shared `common/duet_path.h`) never
 write past `MAX_PATH` and fail instead, as do kernel32's duplicate `PathCanonicalizeW` /
 `PathRenameExtensionW` exports. Find, rename and remove agree on what an
-extension is: it holds no space and no separator. `PathIsDirectoryW` asks the kernel. `SHDeleteKeyW`
+extension is: it holds no space and no separator. The few answers that differ
+from Windows 11 on purpose (`a\..\x` stays relative, `/` ends an extension, ...) are
+listed at the top of `duet_path.h`. `PathIsDirectoryW` asks the kernel. `SHDeleteKeyW`
 deletes recursively; GAP: a NULL or empty subkey is refused.
 
 `wnsprintfA/W` — REAL bounded printf; shares the user32

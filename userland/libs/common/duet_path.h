@@ -5,7 +5,14 @@
  * duplicate exports. The PathCombine / PathAppend / PathCanonicalize contract takes a MAX_PATH buffer and no size, so
  * the DLL is the only place the limit can be enforced. Freestanding, no state.
  * Every output buffer here holds DUET_MAX_PATH units and is never written past.
- * Answers follow Windows 11's shlwapi; only '\' separates segments.
+ * Answers follow Windows 11's shlwapi, where only '\' separates segments, except:
+ *  - ".." never changes what a path is relative to: "a\..\x" is "x" (Windows
+ *    "\x"), "C:..\x" is "C:x" (Windows keeps the ".."), and a UNC path keeps
+ *    its server name;
+ *  - a rooted tail on a base without a root is the tail (Windows fails);
+ *  - a bare "C:" stays as it is (Windows "C:\");
+ *  - a trailing '.' in a name stays (Windows drops it);
+ *  - '/' ends an extension, so "C:/x.y/z" has none (Windows says ".y/z").
  */
 #pragma once
 
