@@ -1,0 +1,161 @@
+// Hosted test for the file cache of the side-by-side DLL loader
+// (kernel/loader/sxs_dll.cpp ReadCached) when the kernel heap has no run left
+// for the next file. Files no program uses any more stay cached as a warm hit;
+// they must go before a DLL is refused. The extracted functions run against a
+// heap of a fixed size and a volume of files named by their size in KiB.
+#include "fs/fat32.h"
+#include "host_test_helper.h"
+#include "loader/sxs_dll.h"
+#include "log/klog.h"
+#include "mm/kheap.h"
+#include "sync/spinlock.h"
+
+#include <cstdlib>
+#include <cstring>
+#include <map>
+
+namespace
+{
+using namespace duetos;
+
+u64 g_heap_limit = 0;
+u64 g_heap_used = 0;
+std::map<void*, u64> g_blocks;
+u32 g_file_reads = 0;
+alignas(fs::fat32::Volume) unsigned char g_volume[sizeof(fs::fat32::Volume)] = {};
+} // namespace
+
+namespace duetos::mm
+{
+void* KMalloc(u64 bytes)
+{
+    if (bytes > g_heap_limit - g_heap_used)
+        return nullptr;
+    void* p = std::malloc(bytes);
+    g_blocks[p] = bytes;
+    g_heap_used += bytes;
+    return p;
+}
+void KFree(void* p)
+{
+    g_heap_used -= g_blocks.at(p);
+    g_blocks.erase(p);
+    std::free(p);
+}
+} // namespace duetos::mm
+
+namespace duetos::sync
+{
+IrqFlags SpinLockAcquire(SpinLock&)
+{
+    return IrqFlags{0};
+}
+void SpinLockRelease(SpinLock&, IrqFlags) {}
+} // namespace duetos::sync
+
+namespace duetos::core
+{
+void Log(LogLevel, const char*, const char*, const char*, u32) {}
+void LogWithString(LogLevel, const char*, const char*, const char*, const char*, const char*, u32) {}
+} // namespace duetos::core
+
+namespace duetos::fs::fat32
+{
+const Volume* Fat32Volume(u32 index)
+{
+    return index == 0 ? reinterpret_cast<const Volume*>(g_volume) : nullptr;
+}
+bool Fat32LookupPath(const Volume*, const char* path, DirEntry* out)
+{
+    *out = DirEntry{};
+    out->attributes = 0x20;
+    out->size_bytes = static_cast<u32>(std::strtoul(path + 1, nullptr, 10)) * 1024u;
+    return out->size_bytes != 0;
+}
+i64 Fat32ReadFile(const Volume*, const DirEntry* e, void* out, u64 max)
+{
+    ++g_file_reads;
+    std::memset(out, 'D', max);
+    return static_cast<i64>(e->size_bytes);
+}
+} // namespace duetos::fs::fat32
+
+namespace duetos::loader
+{
+namespace
+{
+namespace fat = duetos::fs::fat32;
+
+bool NameCiEqual(const char* a, const char* b)
+{
+    return std::strcmp(a, b) == 0;
+}
+constexpr u32 kCacheSlots = 48;
+struct CacheEntry
+{
+    u32 volume;
+    char path[128];
+    u8* bytes;
+    u64 len;
+    u32 ref_count;
+    u64 last_used_seq;
+};
+constinit sync::SpinLock g_sxs_cache_lock = {};
+CacheEntry g_cache[kCacheSlots];
+u64 g_cache_bytes = 0;
+u64 g_cache_seq = 0;
+
+#include "sxs_cache_detach_one.inc"
+#include "sxs_cache_detach_room.inc"
+#include "sxs_cache_find.inc"
+#include "sxs_cache_free_detached.inc"
+#include "sxs_cache_place.inc"
+#include "sxs_cache_read_cached.inc"
+} // namespace
+
+#include "sxs_cache_evict_unused.inc"
+#include "sxs_cache_release.inc"
+} // namespace duetos::loader
+
+namespace
+{
+
+const u8* Load(const char* path)
+{
+    const u8* bytes = nullptr;
+    u64 len = 0;
+    return loader::ReadCached(0, path, &bytes, &len) ? bytes : nullptr;
+}
+
+} // namespace
+
+int main()
+{
+    using loader::SxsCacheEvictUnused;
+    using loader::SxsCacheRelease;
+
+    // 40 KiB of heap, 30 KiB of it files no program uses any more.
+    g_heap_limit = 40u * 1024u;
+    const u8* a = Load("/10A.DLL");
+    const u8* b = Load("/20B.DLL");
+    EXPECT_TRUE(a != nullptr && b != nullptr);
+    SxsCacheRelease(a);
+    SxsCacheRelease(b);
+    EXPECT_TRUE(Load("/20B.DLL") == b); // still a warm hit
+    EXPECT_EQ(g_file_reads, 2u);
+    SxsCacheRelease(b);
+    const u8* c = Load("/28C.DLL");
+    EXPECT_TRUE(c != nullptr);
+    EXPECT_EQ(g_heap_used, 28u * 1024u);
+
+    // A file that is in use stays, and then there is no room to make.
+    EXPECT_TRUE(Load("/13D.DLL") == nullptr);
+    EXPECT_EQ(g_heap_used, 28u * 1024u);
+    EXPECT_TRUE(Load("/28C.DLL") == c);
+
+    SxsCacheRelease(c);
+    SxsCacheRelease(c);
+    (void)SxsCacheEvictUnused();
+    EXPECT_EQ(g_heap_used, 0u);
+    return ::duetos_host_test::finish_main("sxs_cache_memory");
+}

@@ -7080,10 +7080,11 @@ __declspec(dllexport) BOOL DrawMenuBar(HANDLE hwnd)
  * 8 (KbdLayout) and resolves letters, top-row digits and OEM
  * punctuation through them (user32_kbd_layout.h); MapVirtualKeyEx does
  * the same for the layout an explicit HKL names (US, UK, US-Dvorak,
- * German, French, Colemak). Position-only keys keep the fixed tables
- * below, as on every Windows layout. Dead keys and AltGr characters
- * are outside what the kernel translators produce (their tables are
- * the ASCII subset), so MapVirtualKey reports the base character. */
+ * German, French, Spanish, Colemak). Position-only keys keep the fixed
+ * tables below, as on every Windows layout. The kernel's layouts have
+ * ASCII characters only and no dead keys, and op 8 returns their plain
+ * and Shift tables, so MapVirtualKey reports the base character of a key
+ * and knows nothing of its AltGr character. */
 
 #ifndef MAPVK_VK_TO_VSC
 #define MAPVK_VK_TO_VSC 0u

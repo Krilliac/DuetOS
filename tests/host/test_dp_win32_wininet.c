@@ -129,6 +129,28 @@ static void test_truncated_bodies(void)
     expect_body("hello");
 }
 
+#include "w2a_chunk_limits.h"
+
+static void query_until_error(void)
+{
+    Chain c = open_get();
+    W2A_EXPECT(HttpSendRequestA(c.request, (const char*)0, 0, (void*)0, 0) == 1);
+    int failed = 0;
+    for (int i = 0; i < 8 && !failed; ++i)
+    {
+        char body[64];
+        DWORD avail = 0;
+        DWORD got = 0;
+        g_w2a_last_error = 0;
+        failed = !InternetQueryDataAvailable(c.request, &avail, 0, 0);
+        if (!failed &&
+            (avail == 0 || !InternetReadFile(c.request, body, avail < sizeof(body) ? avail : sizeof(body), &got)))
+            break;
+    }
+    W2A_EXPECT(failed && g_w2a_last_error == 12152u);
+    close_chain(&c);
+}
+
 static void test_data_available_after_buffer_drains(void)
 {
     w2a_sock_reset();
@@ -376,6 +398,7 @@ int main(void)
 {
     test_headers_in_many_pieces();
     test_truncated_bodies();
+    test_chunk_framing_limits(query_until_error);
     test_data_available_after_buffer_drains();
     test_timeouts();
     test_control_characters_refused();

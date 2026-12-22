@@ -188,6 +188,13 @@ add_test(
             --self-test
 )
 
+# The default time limit of tools/qemu/run-stress.sh must fit every mode.
+add_test(
+    NAME run_stress_timeout
+    COMMAND Python3::Interpreter -B
+            "${CMAKE_SOURCE_DIR}/../../tools/test/test-run-stress-timeout.py"
+)
+
 add_test(
     NAME capability_access_static
     COMMAND Python3::Interpreter
@@ -2209,6 +2216,16 @@ host_kernel_function(fpu_task_area sched/sched.cpp "bool AllocFpuState" alloc_fp
 add_host_test(sxs_reloc)
 host_kernel_function(sxs_reloc loader/sxs_dll.cpp "u64 MapAndAppend" sxs_map_and_append)
 target_sources(test_sxs_reloc PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/loader/dll_place.cpp")
+# The side-by-side DLL cache gives up unused files before it refuses a DLL for want of memory.
+add_host_test(sxs_cache_memory)
+host_kernel_function(sxs_cache_memory loader/sxs_dll.cpp "bool CacheDetachOneLruUnusedLocked" sxs_cache_detach_one)
+host_kernel_function(sxs_cache_memory loader/sxs_dll.cpp "bool CacheDetachRoomLocked" sxs_cache_detach_room)
+host_kernel_function(sxs_cache_memory loader/sxs_dll.cpp "CacheEntry* CacheFindLocked" sxs_cache_find)
+host_kernel_function(sxs_cache_memory loader/sxs_dll.cpp "bool CachePlaceLocked" sxs_cache_place)
+host_kernel_function(sxs_cache_memory loader/sxs_dll.cpp "void FreeDetachedBuffers" sxs_cache_free_detached)
+host_kernel_function(sxs_cache_memory loader/sxs_dll.cpp "bool ReadCached" sxs_cache_read_cached)
+host_kernel_function(sxs_cache_memory loader/sxs_dll.cpp "u32 SxsCacheEvictUnused" sxs_cache_evict_unused)
+host_kernel_function(sxs_cache_memory loader/sxs_dll.cpp "void SxsCacheRelease" sxs_cache_release)
 add_host_test(fat32_write_bounds)
 add_host_test(fat32_geometry)
 add_host_test(owned_write_registry)
@@ -11070,8 +11087,9 @@ if(NOT MSVC)
     add_test(NAME dp_win32_ucrtbase_32 COMMAND test_dp_win32_ucrtbase_32)
 
     # DP-02: network byte order, localhost matching and the PE32 Winsock /
-    # IP Helper layouts, on both ws2_32 sources.
-    foreach(_dpn ws2_32_addr ws2_32_32_layout)
+    # IP Helper layouts, on both ws2_32 sources. The third runs the overlapped
+    # calls and their worker against a socket with SO_RCVTIMEO / SO_SNDTIMEO.
+    foreach(_dpn ws2_32_addr ws2_32_32_layout ws2_32_overlapped_timeout)
         add_executable(test_dp_${_dpn} test_dp_${_dpn}.c)
         target_compile_options(test_dp_${_dpn} PRIVATE ${_dp_win32_c_flags})
         add_test(NAME dp_${_dpn} COMMAND test_dp_${_dpn})
@@ -12060,6 +12078,10 @@ host_kernel_function(shell_overlay_handover security/login.cpp "void ScrubDeskto
 # fx-shell review 2: the main-drive name index behind the start menu / Quick Launcher file search (bounded breadth-first
 # walk, never a cut path, nothing deeper than Files walks), its catalog rows, and which hidden windows a catalog lists.
 add_host_test(drive_index)
+# The kernel half: the UI ticker walks the drive only after something was written to it.
+add_host_test(drive_index_refresh)
+target_compile_definitions(test_drive_index_refresh PRIVATE DUETOS_HOST_TEST=1)
+target_sources(test_drive_index_refresh PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/drive_index.cpp")
 
 # fx-shell: static guard that the kernel still calls the pieces above (start routing and its input line, popup, dock,
 # stats, wallpaper, the shared overlay predicate, FilesOpenPath). Runs without a build.
@@ -12098,6 +12120,34 @@ target_link_libraries(
 set_property(
     TARGET test_exfat_allocator
     APPEND PROPERTY LINK_DEPENDS "${DUETOS_EXFAT_HOST_STATICLIB}"
+)
+
+# What the exFAT driver remembers of the FAT ends with the block generation.
+add_host_test(exfat_device_change)
+target_compile_definitions(test_exfat_device_change PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_exfat_device_change
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/exfat.cpp"
+)
+add_dependencies(test_exfat_device_change duetos_exfat_host_rust)
+target_link_libraries(
+    test_exfat_device_change
+    PRIVATE
+        "${DUETOS_EXFAT_HOST_STATICLIB}"
+)
+set_property(
+    TARGET test_exfat_device_change
+    APPEND PROPERTY LINK_DEPENDS "${DUETOS_EXFAT_HOST_STATICLIB}"
+)
+
+# The DuetFS block-handle backend: runs of blocks, their bounds and cache_id.
+add_host_test(duetfs_block_runs)
+target_compile_definitions(test_duetfs_block_runs PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_duetfs_block_runs
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/duetfs_block_dev.cpp"
 )
 
 # b1-exfat-duetfs: laying another filesystem over a block device makes DuetFS

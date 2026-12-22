@@ -19208,6 +19208,8 @@ Rejected:
 - `winhttp.dll` and `wininet.dll` share one response-head parser and body decoder
   (`userland/libs/common/duet_http_framing.h`). A connection that ends before the declared
   `Content-Length` or the last chunk is an error, never a short success.
+  Chunk framing has a limit too (4 KiB between two chunks, 64 KiB of trailer): it yields no body bytes and every
+  packet restarts the receive timeout, so without one a server could keep a single read from ever returning.
 - `SO_RCVTIMEO` / `SO_SNDTIMEO` are socket-layer state (`SocketSetRecvTimeout` / `SocketSetSendTimeout`),
   set through `kSockOpSetOpt` in milliseconds; an expired wait returns `-ETIMEDOUT`. Connect and resolve
   keep their fixed kernel limits.
@@ -19433,3 +19435,13 @@ Rejected:
 - Floating-point WCAG math in the painter: a 256-entry sRGB table gives the same ratios to within 0.01.
 - The on-accent ink by Rec. 601 luma above 140 (the first version here): with tactility off it wrote white on Duet Light's teal at 4.13:1 and on Duet Violet at 4.23:1, where near-black has 4.68 and 4.56.
 - Choosing an 8x8 icon name's ink by its ratio against `desktop_bg`: the wallpaper paints its own colours over that value (Duet Classic shows #118E8E where the table says #008080), so the name carries its own outline instead.
+
+### Overlapped socket calls ignore the socket timeouts (2026-12-22, m-storage-net)
+
+`SO_RCVTIMEO` and `SO_SNDTIMEO` bound blocking calls only. When the kernel reports a timeout to an overlapped
+`WSARecv` / `WSARecvFrom` / `WSASend`, `ws2_32.dll` asks again in place, and stops when `closesocket` ran for the
+handle since the operation was posted.
+
+Rejected:
+- Putting the operation back into its slot and going on with the next one: a second receive on the same socket would then get the data of the first.
+- Clearing the kernel timeout for the length of the call: a blocking `recv` on another thread would lose its limit.

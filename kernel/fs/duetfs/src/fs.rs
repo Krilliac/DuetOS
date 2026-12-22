@@ -545,6 +545,7 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
 
     pub(crate) fn verify_node_block_crc(&self, lba: u32, block: &[u8; BLOCK_SIZE]) -> FsResult<()> {
         if self.crc_table.get(lba) != Some(crc32(block)) {
+            self.dev.check_failed();
             return Err(FsError::Corrupt);
         }
         Ok(())
@@ -1296,6 +1297,7 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
         let want_crc = self.crc_table.get(lba).ok_or(FsError::Corrupt)?;
         let got_crc = crc32(dst);
         if want_crc != got_crc {
+            self.dev.check_failed();
             return Err(FsError::Corrupt);
         }
         Ok(())
@@ -1315,6 +1317,7 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
                 .zip(dst.chunks_exact(BLOCK_SIZE))
                 .all(|(i, block)| self.crc_table.get(i) == Some(crc32(block)))
         {
+            self.dev.check_failed();
             r = Err(FsError::Corrupt);
         }
         if r.is_err() {

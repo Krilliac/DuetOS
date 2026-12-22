@@ -314,7 +314,8 @@ boundary stays safe:
   transaction's CRCs or frees, so `Fs::meta_stale` is set and every later
   metadata write (node writes, commits, block allocation and frees, data
   block writes, `sync`) refuses with `kStatusIo` until the next mount.
-  Each FFI call opens a fresh `Fs`, so this lasts one call.
+  A state with `meta_stale` set is never kept between calls, so this lasts
+  one call: the next one mounts from the device.
 - **A pending committed transaction blocks new ones.** `journal::apply`
   reads the descriptor first and refuses (`kStatusIo`) while a COMMITTED
   transaction is still pending (an earlier apply failed after its commit
@@ -444,7 +445,8 @@ and verifies everything.
   data blocks (directories, mostly), written through. Every use of a block
   still checks its CRC. At most about 200 KiB of kernel heap.
 - A call takes the state out of the slot and returns it only after a clean
-  finish. A device error, a failed transaction, a read-only mount that
+  finish. A device error, a block that fails its CRC (it may have been
+  damaged on the way in only), a failed transaction, a read-only mount that
   needed the journal overlay, or an early return loses it, and the next
   call mounts normally.
 - Format, fsck, the snapshot calls and the raw journal and block calls

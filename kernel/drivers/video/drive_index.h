@@ -182,7 +182,8 @@ constexpr void BuildDriveIndex(const char* mount, u32 root_node, ReadDir&& read_
 // Kernel side (drive_index.cpp).
 // ---------------------------------------------------------------------------
 
-/// Walk the boot DuetFS volume and publish the result. Takes the compositor
+/// Walk the boot DuetFS volume and publish the result, or return at once when
+/// nothing was written since the last walk. Takes the compositor
 /// lock itself for the publish (a short copy), so the caller must not hold
 /// it. UI-ticker task only: the scratch table it builds into has one writer.
 void DriveIndexRefresh();

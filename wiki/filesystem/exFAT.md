@@ -116,8 +116,11 @@ from concurrent VFS callers.
   memory (write-through), and the driver remembers where the last transfer
   stopped in its chain, so a sequential reader does not re-walk it. Both are
   dropped on mount, forget and `ExfatRefreshVolume`; the position also on
-  every FAT write. Code that changes the media of a mounted volume behind the
-  driver must call `ExfatRefreshVolume`.
+  every FAT write. Both also end with the block device's generation: a disk
+  pulled and put back on the same port keeps its handle, and may have been
+  written elsewhere (`test_exfat_device_change`). Code that changes the media
+  of a mounted volume behind the driver without a new generation must call
+  `ExfatRefreshVolume`.
 - **Allocator.** `AllocateRun` reads the bitmap up to 4 KiB at a time, scans it
   by word from a per-device hint (first cluster that may be free; lowered on
   every free, cleared on mount) and wraps once, over every cluster the bitmap
