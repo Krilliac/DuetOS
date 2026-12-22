@@ -941,7 +941,7 @@ directly to keep cell width predictable.
 | Role | TTF px | Bitmap scale | Surfaces |
 |---|---|---|---|
 | Display | 72 | 8 (64 px) | Login clock, hero numerals |
-| Title | 16 | 2 (16 px) | Window titlebars, dialog titles, login card name, taskbar clock |
+| Title | 13 | 2 (16 px) | Window titlebars, dialog titles, login card name, taskbar clock |
 | Body | 13 | 1 (8 px) | Menu rows, button labels, dialog body, tile labels, password echo |
 | Caption | 11 | 1 (8 px) | Hints, status, date, splash phase ticker, settings hints, taskbar date |
 
@@ -954,8 +954,8 @@ the bold font failed to load).
 
 `Theme::font_kind` determines path:
 
-- **TTF themes** (`Duet`, `DuetLight`, `DuetSoft`, `DuetDeep`,
-  `DuetMono`): all roles use Liberation Sans Regular + Bold companion.
+- **TTF themes** (`Duet`, `DuetLight`, `DuetBlue`, `DuetViolet`,
+  `DuetGreen`, `DuetAero`, `DuetAeroLight`): all roles use Liberation Sans Regular + Bold companion.
 - **Bitmap themes** (`Classic`, `Slate10`, `Amber`, `HighContrast`,
   `DuetClassic`): roles map to integer-scaled 8×8.
 
@@ -975,8 +975,10 @@ Verify via:
 
 - `tools/test/boot-log-analyze.sh <log>` — Pass C section reports
   `chrome-text=N umbrella=N` + bold-font status.
-- `tools/test/tactility-screenshot-matrix.sh --typography` — 10 themes
-  × 3 surfaces reference set.
+- `tools/test/tactility-screenshot-matrix.sh --typography --all` — 3
+  surfaces × 10 themes = 30 PPMs. Without `--all` it captures only the
+  default theme (3 PPMs). `duetaero` and `duetaerolight` are not in the
+  script's `ALL_THEMES`; pass them with `--theme`.
 - `tools/test/pass-c-soak.sh` — 30 s sustained-load regression guard.
 
 ### API Summary

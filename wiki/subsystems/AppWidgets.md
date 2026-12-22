@@ -77,26 +77,28 @@ inherited from the base. State is a bitfield over
 
 **Storage:** every widget is a plain value struct. No heap. No
 shared pointer. No vtable. A widget weighs sizeof(its plain
-members) + the inherited base; the smallest (AppDivider) is 32 B.
+members) + the inherited base.
 
 ## WidgetGroup — Compile-Time Composition
 
 `WidgetGroup<W1, W2, ...>` (in `widget_group.h`) is a compile-
 time-known tuple substitute built from recursive inheritance
 (`std::tuple` is unavailable in freestanding kernel TUs). Apps
-declare the group as a `constinit static` initialised with every
-widget by value:
+build the group with `MakeWidgetGroup` from default-constructed
+widgets and assign each widget's `bounds` in the layout function.
+(`bounds` and `state` live in the `Widget<Self>` base class, so a
+designated initializer such as `AppPanel{ .bounds = ... }` does not
+compile.)
 
 ```cpp
 namespace {
-constinit static auto g_calc = WidgetGroup<
-    AppPanel, AppLabel, AppButton, AppButton, AppButton /* … */>{
-        AppPanel{ .bounds = {0, 0, 240, 320} },
-        AppLabel{ .bounds = {8, 8, 224, 16}, .text = "0.00" },
-        AppButton{ .bounds = {8, 40, 56, 40}, .label = "1",
-                   .on_click = +[]{ KeyDigit(1); } },
-        // ...
-    };
+constinit auto g_calc = MakeWidgetGroup(AppPanel{}, AppLabel{}, AppButton{} /* ... */);
+
+void Layout(u32 x, u32 y, u32 w, u32 h)
+{
+    g_calc.chain.head.bounds = Rect{x, y, w, h};                       // AppPanel
+    g_calc.chain.tail.head.bounds = Rect{x + 8, y + 8, w - 16, 16};    // AppLabel
+}
 } // anon
 
 void CalculatorPaint(Compose& c)    { g_calc.PaintAll(c); }
@@ -113,8 +115,8 @@ back through the chain. This matches Z-order intuition — a
 button declared on top of a panel claims clicks even though the
 panel is at the same x/y.
 
-A `MakeWidgetGroup(w1, w2, w3)` deduction helper exists for
-callers that don't want to spell out the template parameter pack.
+`MakeWidgetGroup(w1, w2, w3)` is a deduction helper, so callers do
+not spell out the template parameter pack.
 
 ## The Widget Set
 
@@ -130,10 +132,15 @@ alongside them — `app_palette` (Aurora interior tokens) and `app_text`
 | **AppLabel** | none (paint-only) | Any chrome text. Routes through `ChromeTextDraw` (Pass C) so role + weight + theme dispatch are correct on every theme. `align_left = true` for left-aligned body text; default is centred for titles. |
 | **AppDivider** | none (paint-only) | 1-px horizontal/vertical rule between groups. `rgb = 0` picks the theme border colour. |
 | **AppButton** | MouseMove/Down/Up | Clickable rectangle with hover + pressed visuals + `on_click` callback. Free-function pointer (no captures — C-style callback semantics). Fires on MouseUp inside bounds, matching desktop UX. |
-| **AppListRow** | MouseDown | Selectable row in a list (Files, Notes, Browser bookmarks, Help index). Fires `on_click` on press (rows are select-on-press by design), `selected = true` paints the accent stripe. |
+| **AppListRow** | MouseDown | Selectable row in a list. Fires `on_click` on press (rows are select-on-press by design), `selected = true` paints the accent stripe. |
 | **AppToolbar** | none (paint-only) | Solid tinted strip used as a parent to position buttons + labels inside. Just a background fill — buttons declared after it in the group paint on top. |
-| **AppInput** | KeyDown, MouseDown (focus) | Text-input box bound to a caller-owned `char[]` buffer + length. Caret + on_change callback. Single-line; multi-line editors (Notes body, Browser address bar) use raw paint per carve-out. |
-| **AppScrollbar** | MouseDown (track + thumb) | Vertical or horizontal scrollbar with content / viewport size and a scroll offset. Calls `on_scroll(new_offset)` when the thumb is dragged. Used by Notes, Files, Browser, Help, Charmap. |
+| **AppInput** | KeyDown, MouseDown (focus) | Text-input box bound to a caller-owned `char[]` buffer + length. Caret + on_change callback. Single-line. The Notes body and the Browser address bar use raw paint. |
+| **AppScrollbar** | MouseDown (track + thumb) | Vertical or horizontal scrollbar with content / viewport size and a scroll offset. MouseDown on the track jumps to that position and calls `on_scroll(new_offset)`; thumb dragging is not implemented. |
+
+AppDivider, AppListRow, AppInput and AppScrollbar have no in-tree app
+consumer. Only the boot self-test uses them (plus host tests for
+AppInput and the scrollbar math). App scrollbars use
+`kernel/drivers/video/scrollbar.h`.
 
 Every widget's `PaintSelf` reads theme colours through
 `ThemeCurrent()` rather than baked constants, so all themes
@@ -228,7 +235,7 @@ Under Aurora only, and only when the client is wide enough:
 ## Event Model
 
 Events are plain values (`struct Event { kind, x, y, keycode, mods }`)
-with a six-element `EventKind` enum (`MouseDown / MouseUp /
+with a seven-element `EventKind` enum (`MouseDown / MouseUp /
 MouseMove / KeyDown / KeyUp / FocusIn / FocusOut`). The host
 (typically the kernel's mouse + keyboard reader, the dialog box
 event hook, or the per-app message pump) constructs one `Event`
@@ -261,18 +268,21 @@ edge) firing `on_click`.
 
 Two layers:
 
-- **Hosted unit tests** (`tests/host/test_app_widgets_*`): pure-C++
-  Paint mocks, Rect arithmetic, WidgetGroup fold order,
-  first-Consumed-wins, every widget's state machine. Run under
-  CTest; no kernel context needed.
+- **Hosted unit tests**: `tests/host/test_app_widgets_{events,bounds,paint}.cpp`
+  and `test_widget_group.cpp` check mirrored copies of the state flags,
+  Rect predicates and fold order, not the kernel headers. Kernel code is
+  compiled on the host only by `test_app_widget_math` (scrollbar and
+  input math), `test_app_label_alignment` (`app_label.cpp`) and
+  `test_field_frame_corners` (`app_input.cpp`). WidgetGroup dispatch and
+  the button and list-row state machines run only in the boot self-test.
 - **Boot self-test** (`AppWidgetsSelfTest()` in
   `kernel/drivers/video/app_widgets/self_test.cpp`): constructs
   each widget on the kernel stack, drives synthetic
   `Event{MouseMove/MouseDown/MouseUp}` through `OnEvent`, asserts
   the expected state-flag transitions + on_click fires. Emits
   `[app-widgets-selftest] PASS` on success;
-  `[app-widgets-selftest] FAIL <reason>` + `KBP_PROBE_V(0xD0–0xD3)`
-  on any failure.
+  `[app-widgets-selftest] FAIL <reason>` + `KBP_PROBE_V(0xD0–0xD7)`
+  on any failure (the `app_text` self-test uses `0xD8–0xE1`).
 
 **Umbrella:** `boot_bringup.cpp` reads
 `AppWidgetsSelfTestPassed()` after every per-app self-test has
@@ -292,7 +302,7 @@ Pass D intentionally does **not** migrate:
 
 - **Files' folder/list grid** — multi-mode raw paint with backend-
   specific rendering (FAT32 / DuetFS / Trash / ramfs each draw
-  rows differently). Chrome toolbar + filter input are widgets;
+  rows differently). The chrome toolbar is widgets;
   the grid stays raw.
 - **Calendar's month/week/day cells** — calendar cell layout is
   expressed natively as a 2-D grid with custom hit-test for
@@ -336,9 +346,11 @@ overlay, leave it raw; if it's chrome, migrate it.**
   guard. Asserts every per-app sentinel + both umbrella sentinels
   + Pass A/B/C umbrellas + no PANIC / TRIPLE / oom-slab-fault /
   non-deliberate soft-lockup.
-- `tools/test/tactility-screenshot-matrix.sh --apps` — three
+- `tools/test/tactility-screenshot-matrix.sh --apps --all` — three
   chrome surfaces × 10 themes = 30 PPMs (login card, taskbar /
-  desktop, lock card). Per-app window shots are deferred to
+  desktop, lock card). Without `--all` it captures only the default
+  theme (3 PPMs). `duetaero` and `duetaerolight` are not in the
+  script's `ALL_THEMES`; pass them with `--theme`. Per-app window shots are deferred to
   VBox visual verification — qmp.sh can't open Calculator /
   Notes headlessly. See
   [`Roadmap`](../reference/Roadmap.md) "App widgets (Pass D) —
