@@ -244,7 +244,9 @@ constexpr u8 kKbdResend = 0xFE;
 // acknowledgement where the mouse's answer is expected. Held by whoever talks
 // to the controller while the system runs: a restart, shutdown or sleep of the
 // two drivers, and the "kbd-cmd" task for one whole command, so that none is
-// cut off between its two bytes. No other sleeping lock is taken under it.
+// cut off between its two bytes. A sleep holds it from the prepare step to the
+// resume, while later participants (disks, network) take their own lifecycle
+// locks: nobody may ask for this one while holding one of those.
 constinit sched::Mutex g_controller_mutex{
     .owner = nullptr, .waiters = {}, .class_id = ::duetos::sync::kLockClassUnclassified};
 

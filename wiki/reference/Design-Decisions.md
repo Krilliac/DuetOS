@@ -20520,9 +20520,10 @@ Rejected:
 - Creating the entry on `close` or `fstat` of a descriptor nobody wrote to: two
   `O_EXCL` openers would still both succeed, and a missing parent or a full
   volume would still be reported by a later call.
-- Charging a quota inode at this create only: `unlink` releases none on any
-  backend, so a user at the limit could never create a file again. It goes with
-  the unwired `QuotaPreCreate` / `QuotaOnUnlink` hooks (VFS page).
+- Charging a quota inode at this create only: at the time `unlink` released none
+  on any backend, so a user at the limit could never create a file again.
+  Overtaken since: every create charges and every delete refunds one through
+  `fs/quota_hooks.h` (VFS page, "Disk quotas").
 
 ## 2026-12-22 - open(2) reserves its descriptor before it creates or truncates
 

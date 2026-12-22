@@ -374,9 +374,9 @@ via `NotifyHistoryCount()` + `NotifyHistoryGet(idx, out, cap)`
 the dialog drain mutes itself around the callback of a dialog that a session
 change ended, so the opener's own "cancelled" toast is neither shown to nor
 listed for the next account. A press on a toast takes it down. On the themes
-without the frosted card the toast's text ink is picked against the
-toast's own fill (`OverlayContrastInk`), not taken from the theme, so a
-plain notice reads on High Contrast's yellow accent.
+without the frosted card the toast keeps the theme's banner ink where that
+reaches 4.5:1 on the toast's own fill and takes black or white otherwise
+(`PickReadableInk`), so a plain notice reads on High Contrast's yellow accent.
 Consumers:
 
 - `Ctrl+Shift+N` in `kernel/core/boot_tasks.cpp` — dumps the ring to

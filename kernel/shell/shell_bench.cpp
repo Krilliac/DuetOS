@@ -107,7 +107,7 @@ constexpr u64 kDefaultSyscallIters = 100'000;
 constexpr u64 kDefaultWakeupIters = 10'000;
 constexpr u64 kDefaultBlendIters = 1'000;
 constexpr u64 kDefaultRandIters = 2'000;
-// Nothing can stop these loops, and one typed at the desktop holds the keyboard reader until it ends.
+// One typed at the desktop holds the keyboard reader until it ends or Ctrl+C stops it.
 constexpr u64 kMaxItersFactor = 20; // times the default
 constexpr u64 kMaxBlendIters = kMaxItersFactor * kDefaultBlendIters;
 constexpr u64 kKmallocSize = 64;

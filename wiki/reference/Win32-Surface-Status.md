@@ -2263,9 +2263,10 @@ on both.
   `TPMPARAMS` exclude-rect ignored; concurrent TrackPopupMenu
   from two PE processes serialise on the single-instance kernel
   menu (second caller cancels).
-  While the drop-down kernel console (Win+\`) is open the call is
-  refused and returns 0: a program may not take the console down
-  or collect the keys typed into it.
+  While the user has anything of the shell's open (drop-down
+  console, start menu, launcher, flyout, dialog) the call is
+  refused and returns 0: a program may not take it down or
+  collect the keys typed into it.
 - Menus: `GetMenu`/`SetMenu` (per-HWND HMENU store, round-trips),
   `GetSystemMenu` (synthesizes + caches a standard system menu;
   `bRevert` destroys it) — REAL. `DrawMenuBar` triggers a real
@@ -3438,7 +3439,7 @@ STUB / GAP:
 ### d3d11.dll — `D3D11CreateDevice`, `D3D11CreateDeviceAndSwapChain`
 
 **ID3D11Device** vtable slots — REAL: 0..2 IUnknown, 3
-CreateBuffer, 5 CreateTexture2D, 7 CreateShaderResourceView
+CreateBuffer, 7 CreateShaderResourceView
 (textures), 9 CreateRenderTargetView, 10 CreateDepthStencilView (textures), 11
 CreateInputLayout, 12 CreateVertexShader, 15 CreatePixelShader, 20
 CreateBlendState, 21 CreateDepthStencilState, 22

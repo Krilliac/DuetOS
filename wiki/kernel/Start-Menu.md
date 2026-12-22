@@ -109,8 +109,7 @@ on-accent ink reaches 4.5:1, and white stands at 4.4996.
   accent (`QuickInkOnAccent`). Never a fixed white, and not a luma
   threshold: that picked white at 4.13:1 on Duet Light's teal.
 - **Hovered row.** A glass row under the pointer that is not the selected
-  one (hover, then Home or End; the USB keyboard driver does not map
-  these two keys yet) gets an ink wash; its right-hand text
+  one (hover, then Home or End) gets an ink wash; its right-hand text
   steps from muted toward the ink where muted misses 4.5:1 on the wash
   (Aero Light). The wash alphas are constants of the header
   (`kQuickSelWashAlpha`, `kQuickHoverWashAlpha`), used by the painter and

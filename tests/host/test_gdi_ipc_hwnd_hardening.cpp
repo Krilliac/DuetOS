@@ -706,8 +706,6 @@ int TestNamedPipeDisconnectEndsTheSession()
     return 0;
 }
 
-// One client at a time. A client that came between the end of the last one and
-// the server's disconnect would lose what it wrote with success.
 // What an epoll watch asks (PipePollTokens, PipeWritersGone), through the index
 // a client holds: a token of its session, not a slot number.
 int TestNamedPipePollThroughAClientToken()
@@ -747,6 +745,8 @@ int TestNamedPipePollThroughAClientToken()
     return 0;
 }
 
+// One client at a time. A client that came between the end of the last one and
+// the server's disconnect would lose what it wrote with success.
 int TestNamedPipeBusyUntilDisconnect()
 {
     NamedPipeHostReset();

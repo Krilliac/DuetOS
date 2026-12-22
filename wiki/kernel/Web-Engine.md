@@ -87,7 +87,8 @@ and the measured frame sizes of a build.
 
 The step budget also pays for work on text whose size the script chose, one
 step per 64 characters (`Interp::ChargeBulk`; what is left over counts towards
-the next call): searches, comparisons (the bytes compared), the walk to a
+the next call; the search loops of `indexOf`, `includes`, `split` and `replace`
+count per call instead): searches, comparisons (the bytes compared), the walk to a
 UTF-16 index in non-ASCII text, and parsing (text to number in operators and
 `parseInt`/`parseFloat`, `JSON.parse`, `Date.parse`, `RegExp` patterns,
 `encodeURI`/`decodeURI`), `trim`, `console.log`, `split`, and
