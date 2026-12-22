@@ -308,6 +308,23 @@ void EmitReportLocked(BtHidConnection& c, const u8 report[8])
     ++c.reports_seen;
 }
 
+// Release whatever a connection still holds: its previous report is the only
+// record of held keys, and no later report can correct it. Caller holds
+// g_hid_lock.
+void ReleaseHeldKeysLocked(BtHidConnection& c)
+{
+    const u8 none_held[8] = {};
+    if (c.live)
+        EmitReportLocked(c, none_held); // no events when nothing was held
+}
+
+// Forget a connection. Caller holds g_hid_lock.
+void DropConnectionLocked(BtHidConnection& c)
+{
+    ReleaseHeldKeysLocked(c);
+    c = {};
+}
+
 // Decode one Input report through the attached map. Returns true if the
 // map declares this Input report (it is then consumed here, decoded or
 // deliberately dropped), false if the caller may fall back to the boot
@@ -467,7 +484,7 @@ void BtHidResetAll(bool clear_acl_sink)
     auto flags = duetos::sync::SpinLockAcquire(g_hid_lock);
     for (u32 i = 0; i < kBtHidMaxConnections; ++i)
     {
-        g_state.conns[i] = {};
+        DropConnectionLocked(g_state.conns[i]);
         g_auth[i] = {};
     }
     if (clear_acl_sink)
@@ -535,7 +552,7 @@ void BtHidUnregister(u16 acl_handle)
     auto flags = duetos::sync::SpinLockAcquire(g_hid_lock);
     BtHidConnection* c = FindByHandleLocked(acl_handle);
     if (c != nullptr)
-        *c = {};
+        DropConnectionLocked(*c);
     BtHidAuthEntry* a = FindAuthLocked(acl_handle);
     if (a != nullptr)
         *a = {}; // a reused handle starts untrusted
@@ -558,6 +575,9 @@ bool BtHidSetLinkAuthorized(u16 acl_handle, bool authorized)
     {
         if (a != nullptr)
             *a = {};
+        // The key-up report of this link is not taken any more.
+        if (BtHidConnection* c = FindByHandleLocked(acl_handle); c != nullptr)
+            ReleaseHeldKeysLocked(*c);
     }
     else if (a == nullptr)
     {

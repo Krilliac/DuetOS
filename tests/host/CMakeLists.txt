@@ -11670,6 +11670,18 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/net/bluetooth/btuart_link.cpp"
 )
 
+# `bt` shell command: which subcommands need admin.
+add_host_test(shell_bt_admin)
+target_compile_definitions(test_shell_bt_admin PRIVATE DUETOS_HOST_TEST=1)
+if(NOT MSVC)
+    target_compile_options(test_shell_bt_admin PRIVATE -Wno-conversion -Wno-sign-conversion)
+endif()
+target_sources(
+    test_shell_bt_admin
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/shell/shell_bluetooth.cpp"
+)
+
 # L13b (btuart-unwired + db:s17:00 + gm:s28:00): real bt_host transport seam,
 # single-controller policy, BtHostDetach HID authorization teardown + generation
 # bump, and fail-closed LE encryption drop / failed key refresh.
@@ -12732,3 +12744,12 @@ if(NOT MSVC)
     host_kernel_function(dir_snapshot_exit_sweep fs/dir_snapshot.cpp "void DirSnapshotClose" des_close)
     host_kernel_function(dir_snapshot_exit_sweep fs/dir_snapshot.cpp "void DirSnapshotCloseAll" des_close_all)
 endif()
+
+# s-tcp-peer: what a remote peer can do to a connection it does not own (ids, hash chains, destination address, ACK
+# acceptability), over the wire harness. add_tcp_wire_test exists only off MSVC.
+if(NOT MSVC)
+    add_tcp_wire_test(tcp_peer_state)
+endif()
+
+# Lane d-nic: the wired NIC drivers' send and receive paths over fake rings.
+include("${CMAKE_CURRENT_SOURCE_DIR}/nic_driver_paths.cmake")

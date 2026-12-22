@@ -129,6 +129,11 @@ inline constexpr u32 kLeAclMaxFragment = 251u; // LE Data Length Extension maxim
 inline constexpr u32 kLeAclTxQueueDepth = 32u;
 inline constexpr u32 kLeAclMaxLinks = 8u;
 inline constexpr u32 kAclHeaderBytes = 4u;
+/// Queue slots kept free for each other handle, connected or not. Three
+/// 27-byte fragments carry the longest PDU pairing needs (SMP public key,
+/// 69 bytes), so a link that never drains cannot stop another from pairing.
+inline constexpr u32 kLeAclReservedPerLink = 3u;
+static_assert(kLeAclReservedPerLink * kLeAclMaxLinks < kLeAclTxQueueDepth);
 
 using AclSendFn = bool (*)(void* ctx, const u8* pkt, u32 len);
 
@@ -156,7 +161,8 @@ class LeAclFlow
 
     /// Fragment one L2CAP PDU for `handle` and send what the credits
     /// allow, queueing the rest. All-or-nothing: false (nothing queued)
-    /// if the queue cannot hold every fragment.
+    /// if the queue cannot hold every fragment beside the slots reserved
+    /// for the other links (kLeAclReservedPerLink).
     bool Send(u16 handle, const u8* pdu, u32 len);
 
     /// Disconnection Complete for `handle`: return its credits, drop its
@@ -189,6 +195,7 @@ class LeAclFlow
     void TryConfigure();
     void Pump();
     Link* FindLink(u16 handle, bool create);
+    bool QueueHasRoom(u16 handle, u32 nfrag) const;
 
     AclSendFn send_ = nullptr;
     void* ctx_ = nullptr;

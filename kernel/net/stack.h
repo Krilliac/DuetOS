@@ -869,7 +869,8 @@ bool NetUdpSend(u32 iface_index, const MacAddress& dst_mac, Ipv4Address dst_ip, 
                 u16 src_port, const void* payload, u64 payload_len);
 
 /// Same as NetUdpSend but never offered to the tunnel egress hook. For the tunnel's own outer
-/// datagrams only: the carrier-bound packet must not be re-claimed by the tunnel it belongs to.
+/// datagrams (the carrier-bound packet must not be re-claimed by the tunnel it belongs to) and for
+/// DHCP, which talks about the carrier's own address.
 /// The interface firewall gate still applies.
 bool NetUdpSendOuter(u32 iface_index, const MacAddress& dst_mac, Ipv4Address dst_ip, u16 dst_port, Ipv4Address src_ip,
                      u16 src_port, const void* payload, u64 payload_len);
@@ -919,8 +920,8 @@ UdpStats UdpStatsRead();
 // Runs one DHCP transaction per interface on request:
 //   DISCOVER → (wait for OFFER) → REQUEST → (wait for ACK) → bind
 // On ACK, the interface's IP is rebound to the offered yiaddr and
-// the ARP cache is seeded with the server's MAC. No lease
-// renewal in v0 — the lease timer is recorded but not acted on.
+// the ARP cache is seeded with the server's MAC. DhcpTick repeats lost
+// messages, renews the lease and drops the address when it runs out.
 // -------------------------------------------------------------------
 
 struct DhcpLease
@@ -938,9 +939,17 @@ struct DhcpLease
 /// state advances inside the stack's UDP receive callbacks as
 /// OFFER / ACK arrive. Safe to call after `NetStackBindInterface`
 /// has run with a placeholder IP (typically 0.0.0.0). Returns
-/// false on already-in-progress or missing binding. Returns true without
+/// false when a transaction younger than 2 s is in progress (an older one is
+/// replaced) or on a missing binding. A driver that refuses the first frame is
+/// not a failure: DhcpTick sends it again. Returns true without
 /// creating DHCP state when the interface is statically configured.
 bool DhcpStart(u32 iface_index);
+
+/// Do what is due now on every interface: resend
+/// after 4, 8, 16, 32, 64 s; start over when a REQUEST got no answer three
+/// times; renew at T1, rebind at T2, drop the address at expiry. Time asleep in
+/// S3 counts. Task context, one caller, about once a second (NetHealthPoll).
+void DhcpTick();
 
 /// Active lease across all interfaces: the first valid lease scanning
 /// from iface 0 upward (so the wired NIC wins when it has one). For

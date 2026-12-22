@@ -7,7 +7,7 @@
  *   shell-facing inventory behind `ifconfig` / `netscan`.
  *
  * HOW
- *   The enabled 8086:100E and 8086:10D3 e1000 profiles, AMD 1022:2000
+ *   The enabled 8086:100E, 100F and 10D3 e1000 profiles, AMD 1022:2000
  *   PCnet profile, and modern 1AF4:1041 virtio-net profile publish an
  *   exact-generation `NetInterfaceBinding`. Their polling workers inject RX
  *   through that receipt, while stack TX enters through a closable
@@ -35,6 +35,7 @@
 #include "drivers/net/intel_wired.h"
 #include "drivers/net/iwlwifi.h"
 #include "drivers/net/mt76.h"
+#include "drivers/net/nic_absent.h"
 #include "drivers/net/pcnet.h"
 #include "drivers/net/rtl8125.h"
 #include "drivers/net/rtl8125_contract.h"
@@ -240,8 +241,8 @@ void ProbeE1000State(NicInfo& n)
 // ---------------------------------------------------------------
 // Intel e1000 driver — reset, link, legacy RX/TX rings, packet send, and
 // bounded polling worker. Functional admission is intentionally restricted
-// to the two emulator-backed profiles in nic_ids.h: 82540EM (100E) and
-// 82574L/e1000e (10D3). Other exact Intel IDs remain inventory-only until
+// to the emulator-backed profiles in nic_ids.h: 82540EM (100E), 82545EM
+// (100F) and 82574L/e1000e (10D3). Other exact Intel IDs remain inventory-only until
 // their generation-specific PHY, reset, and queue contracts are implemented.
 // ---------------------------------------------------------------
 
@@ -832,7 +833,8 @@ void E1000RxPollEntry(void* arg)
         // reusable MSI-X route and exact 82574 IVAR contract exist.
         duetos::sched::SchedSleepTicks(1);
     }
-    (void)DriverWorkerLeaseAcknowledge(&ctx->rx_worker, generation);
+    (void)DriverWorkerLeaseFinish(&ctx->rx_worker, generation,
+                                  [] { duetos::sched::SchedSleepTicks(kNicGoneSleepTicks); });
 }
 
 // Spec-defined broadcast address for the self-test ARP-like blast.
@@ -910,18 +912,30 @@ void E1000FreeDmaStorage(E1000Ctx& ctx)
     ctx.tx_buf_base_virt = nullptr;
 }
 
+// For a card whose registers no longer answer. An empty slot cannot do DMA;
+// a function that still answers in config space has to show bus mastering off.
+bool E1000DisarmGone(E1000Ctx& ctx)
+{
+    if (PciFunctionAbsent(ctx.pci_address))
+    {
+        ctx.dma_armed = false;
+        return true;
+    }
+    return E1000DisableBusMaster(ctx) && E1000RestorePciCommand(ctx);
+}
+
 bool E1000DisableHardware(E1000Ctx& ctx)
 {
     if (!ctx.pci_command_saved)
         return true;
     if (ctx.mmio == nullptr || E1000IsGone(ctx))
-        return E1000DisableBusMaster(ctx) && E1000RestorePciCommand(ctx);
+        return E1000DisarmGone(ctx);
     if (!ctx.dma_armed && !E1000UpdatePciCommand(ctx, kPciCommandMemorySpace, kPciCommandBusMaster))
-        return false;
+        return PciFunctionAbsent(ctx.pci_address);
     if (E1000StatusGone(E1000Read(ctx, kE1000RegStatus)))
     {
         E1000MarkGone(ctx, kNicMmioGone, "quiesce");
-        return E1000DisableBusMaster(ctx) && E1000RestorePciCommand(ctx);
+        return E1000DisarmGone(ctx);
     }
     E1000Write(ctx, kE1000RegImc, 0xFFFFFFFFu);
     (void)E1000Read(ctx, kE1000RegIcr);
@@ -1194,7 +1208,7 @@ bool RunVendorProbe(NicInfo& n, u32 iface_index)
     bool wireless_shell = false;
     if (n.vendor_id == kVendorIntel && nic_ids::IntelE1000BringUpEligible(n.device_id))
     {
-        // Only the explicit 100E and 10D3 emulator-backed profiles reach
+        // Only the explicit emulator-backed profiles (100E, 100F, 10D3) reach
         // MMIO. E1000BringUp enables PCI memory decode before its sole
         // post-reset MAC/status read; every other Intel family is inventory.
         brought_up = E1000BringUp(n, iface_index);
@@ -1886,11 +1900,16 @@ void NetRegistrySetLinkState(u32 iface_index, bool link_up)
     {
         KLOG_INFO_2V("drivers/net", link_up ? "NIC link up" : "NIC link down", "iface", iface_index, "link_up",
                      link_up ? 1 : 0);
+        // The cable may lead to another network than before.
+        if (link_up)
+            (void)::duetos::net::DhcpStart(iface_index);
     }
 }
 
 void NetHealthPoll()
 {
+    // First: USB adapters use DHCP too and are not in this registry.
+    ::duetos::net::DhcpTick();
     {
         sync::SpinLockGuard guard(g_nic_registry_lock);
         if (g_nic_registry_state != NicRegistryState::Running)
@@ -1900,6 +1919,7 @@ void NetHealthPoll()
     PcnetHealthPoll();
     Rtl8125HealthPoll();
     IntelWiredHealthPoll();
+    ::duetos::drivers::virtio::VirtioNetHealthPoll();
 }
 
 void NetSurpriseRemovalSelfTest()
@@ -1995,6 +2015,8 @@ const char* IntelNicTag(u16 device_id)
         return wifi;
     if (device_id == 0x100E)
         return "e1000-82540em";
+    if (device_id == 0x100F)
+        return "e1000-82545em";
     if (device_id == 0x10D3)
         return "e1000e-82574";
     switch (nic_ids::IntelWiredFamilyFromDeviceId(device_id))

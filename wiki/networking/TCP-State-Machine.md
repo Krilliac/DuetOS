@@ -59,9 +59,11 @@ The table holds `kTcbCap = 256` slots, indexed via a 64-bucket hash
 on `(iface, local_ip, local_port, peer_ip, peer_port)`. Listeners
 are excluded from the hash and live in a separate linear scan.
 
-`TcbId` is a 32-bit handle that packs `(generation << 24) | (idx + 1)`.
+`TcbId` is a 64-bit handle that packs `(generation << 16) | (idx + 1)`.
 The generation bumps on every allocation/free, so stale handles can't
-resurrect a freed slot.
+resurrect a freed slot. A socket may keep the id of a connection that ended
+long ago, and remote peers decide how often a slot is reused, so the
+generation is wide enough (48 bits) not to come round.
 
 ## State table
 
@@ -90,6 +92,15 @@ SYN_SENT ─SYN+ACK──> ESTABLISHED  <──ACK── ┘
 Simultaneous close: `FIN_WAIT_1` + peer FIN → `CLOSING` → `TIME_WAIT`.
 Simultaneous open: `SYN_SENT` + peer SYN → `SYN_RCVD` → `ESTABLISHED`.
 
+### Destination address
+
+TCP answers only for the interface's own address. `OnSegment` gets the
+destination from the IPv4 header and drops a segment for any other address
+(another host, broadcast, multicast, or an interface that has no address yet)
+without a reply. The ingress firewall judges a packet by that same address, so
+a rule for our address covers everything TCP accepts. IPv6 makes the same check
+in `Ipv6WireDstAllowedOnInterface`.
+
 ### Handshake acknowledgements
 
 Our SYN is the only thing in flight in `SYN_SENT` and `SYN_RCVD`, so the
@@ -97,6 +108,19 @@ only acceptable acknowledgement is `ack == snd_nxt` (`iss + 1`). Any other
 ACK is answered with `<SEQ=SEG.ACK><CTL=RST>` and the half-open TCB is left
 as it was (RFC 9293 3.10.7.3 and 3.10.7.4). An old duplicate or a blind
 SYN+ACK therefore cannot open the connection.
+
+### Which segments may change a connection
+
+`DeliverSegment` checks the sequence number first (`SegmentSeqAcceptable`),
+then the ACK (`SegmentAckAcceptable`). In a synchronized state the ACK must lie
+in `[snd_una - max window, snd_nxt]` (RFC 5961 section 5): an older ACK in that
+range is normal for reordered data. Only a segment that passes both moves the
+peer MAC, `ts_recent` or the keep-alive state, or delivers data or a FIN. One
+without an ACK flag is dropped in silence. One with an unacceptable ACK is
+answered with our current state, at most ten times in five seconds per
+connection, so two ends that disagree cannot answer each other for ever.
+`tcp::Stats` counts these drops: `dst_not_ours`, `ack_missing`,
+`ack_unacceptable` and `ack_replies_suppressed`.
 
 ### Close, the deferred FIN, and leaving the FIN states
 
@@ -171,8 +195,10 @@ networking, release-lab build): 1.7 MiB/s with one-tick sleeps, about
 NIC RX ──> NetStackInjectRx ──> Ipv4HandleIncoming
                                        │
                                        ▼
-                              tcp::OnSegment(iface, mac, ip, hdr, len, ce)
+                         tcp::OnSegment(iface, mac, src, dst, hdr, len, ecn)
                                        │
+                                       ▼  dst is our address?  ── no ──> drop, no reply
+                                       │ yes
                                        ▼  exact 5-tuple match?
                             ┌──────────┴──────────┐
                           yes                    no

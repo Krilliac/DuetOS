@@ -99,6 +99,7 @@ inline constexpr u16 kGattUuidBatteryService = 0x180Fu;
 inline constexpr u16 kGattUuidHidService = 0x1812u;
 
 inline constexpr u16 kGattUuidDeviceName = 0x2A00u;
+inline constexpr u16 kGattUuidAppearance = 0x2A01u;
 inline constexpr u16 kGattUuidBatteryLevel = 0x2A19u;
 inline constexpr u16 kGattUuidBootKeyboardInput = 0x2A22u;
 inline constexpr u16 kGattUuidHidInfo = 0x2A4Au;

@@ -14374,8 +14374,10 @@ _2026-07-30_
   3. an explicit DuetOS safe-probe profile backed by verified register,
      reset, firmware, DMA, interrupt, and shutdown contracts.
 - **Concrete enabled profiles:** Intel wired inventory covers exact upstream
-  e1000/e1000e/igb/igc/ixgbe/i40e sets, but only QEMU-backed `8086:100E` and
-  `8086:10D3` may enter the e1000 register path. Modern virtio-net
+  e1000/e1000e/igb/igc/ixgbe/i40e sets, but only QEMU-backed `8086:100E`,
+  `8086:100F` (added 2026-12-21: QEMU's `e1000-82545em` runs the same device
+  model as `100E`, with the same PHY id) and `8086:10D3` may enter the e1000
+  register path. Modern virtio-net
   `1AF4:1041` may enter the virtio 1.x capability transport; transitional
   `1AF4:1000` remains inventory-only. All PCI wireless safe-probe sets are
   empty.
@@ -19704,3 +19706,69 @@ Rejected:
 - `FlushFileBuffers` that returns at once, with a disconnect that lets the client
   drain the ring first: Windows drops unread data there, and the next client could
   not connect until the old one had read everything.
+
+### TCP: 64-bit connection ids, own destination only, ACK checked before any state (2026-12-21, s-tcp-peer)
+
+- **`TcbId` is 64 bits, 48 of them generation.** The remote side decides how often a slot is reused, so the id must not come round while the machine runs.
+- **The destination address is checked in `tcp::OnSegment`**, against the interface snapshot that is also used for the lookup.
+- **An unacceptable ACK (RFC 5961 5) ends processing** before the peer MAC, `ts_recent`, keep-alive state, data or FIN. Replies are limited per connection. This extends entry 069, which gated on the sequence number only.
+
+Rejected:
+- Using the 23 spare bits of a 32-bit id: about four million short connections wrap it, which a fast link reaches in seconds to minutes.
+- Holding a slot until its last reference is gone: a program that ignores a dead socket would then keep a slot of the shared table.
+- One reply limit for the whole machine: its use can be measured from outside and reveals other connections.
+- Checking the destination before the firewall: the verdict would not change, and the check would be away from the address the lookup uses.
+
+## 2026-12-21 - An empty PCI slot proves that a NIC stopped, dead registers do not (d-nic)
+
+The wired NIC drivers free DMA memory only after a proof that the card cannot
+write to it: bus mastering read back as off. A pulled card can never give that
+proof, so its rings stayed quarantined and `drivers/net` could not restart.
+`PciFunctionAbsent` (vendor/device id reads as ones, four times) now counts as
+the proof. No function claims the address, and one that comes back was reset,
+which clears its bus-master enable bit.
+
+Rejected:
+- All ones from the card's registers as proof: MMIO decode can be off, or the
+  link can be down for a moment, while the function still masters the bus.
+- The same rule for virtio-net: its `0xFF` status path keeps DMA on purpose, and
+  the host behind it is not a card in a slot.
+- Letting the worker acknowledge a lease that was not retired: the acknowledge
+  would then no longer mean that the owner asked for the stop.
+
+## 2026-12-21 - DHCP timers run from the 1 Hz health poll (d-nic)
+
+`DhcpTick` is called from `NetHealthPoll`, before that function looks at the NIC
+registry, so USB adapters are served too. A NAK does not send the next DISCOVER
+itself; the next tick does.
+
+Rejected:
+- A task or timer of its own: one second is fine enough for waits of 4 seconds
+  and more.
+- Answering a NAK at once: a host that refuses everything could then make us
+  send at wire speed from the receive path.
+- Remembering a server that offered and stayed silent, to ignore it: its
+  identifier is whatever it writes into option 54.
+- Keeping an address after its lease ran out until a new one arrives: the server
+  may have given it to somebody else (RFC 2131 4.4.5).
+- `TickCount()` as the clock of the deadlines: it stands still in S3, so an
+  address that ran out overnight stayed in use. Moving the deadlines in
+  `NetSuspendResume` instead would need a second place that knows them all.
+
+## 2026-12-21 - The Bluetooth host scans only for a reason and never re-pairs by itself
+
+Without a trusted bond that waits for its device the radio does not scan. An
+automatic reconnect that fails backs off per bond (2 s to 60 s). A bond whose
+key the device refuses stays until an admin runs `bt forget`.
+
+Rejected:
+- Scanning from attach on: the controller works, and every stranger's advert is
+  parsed, for a machine that has no Bluetooth device.
+- One global back-off: a stranger copying one bonded address could then delay
+  the reconnect of every other device.
+- Pairing again when the stored key is refused: a device with a copied address
+  refuses it just the same, and would take over the bond of a trusted keyboard.
+- Announcing a signalling MTU above 48 octets on classic links: one packet of
+  two-octet commands would earn a reply each and fill the shared send queue.
+- A writable or per-link GATT server: nothing needs it, and a shared read-only
+  table leaves a peer nothing to change.

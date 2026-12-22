@@ -394,6 +394,15 @@ void SspManager::RemoveBond(const u8 addr[6])
     }
 }
 
+bool SspManager::Forget(const u8 addr[6])
+{
+    if (FindBond(addr) == nullptr)
+        return false;
+    RemoveBond(addr);
+    DisconnectAddr(addr);
+    return true;
+}
+
 u32 SspManager::BondCount() const
 {
     u32 n = 0u;

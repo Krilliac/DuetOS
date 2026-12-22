@@ -64,7 +64,7 @@ bool TestIdEncodeDecode()
     if (slot == kTcbCap)
         return false;
     Tcb& t = g_tcbs[slot];
-    const u8 saved_gen = t.generation;
+    const u64 saved_gen = t.generation;
     const TcbId id = MakeId(slot, 42);
     u32 idx = 0;
     t.in_use = true;

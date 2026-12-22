@@ -12,8 +12,8 @@
  * evidence-backed family candidates, and runs only a backend whose
  * register contract is explicitly enabled. Classification never authorizes
  * MMIO: unsupported wired families and all current PCI Wi-Fi candidates are
- * inventory-only. Packet I/O is enabled only for the 8086:100E and 8086:10D3
- * emulated Intel profiles, exact AMD PCnet 1022:2000, and modern virtio-net
+ * inventory-only. Packet I/O is enabled only for the 8086:100E, 8086:100F and
+ * 8086:10D3 emulated Intel profiles, exact AMD PCnet 1022:2000, and modern virtio-net
  * 1AF4:1041. The transitional virtio identity 1AF4:1000 remains inventory-only.
  * Functional backends must own callback admission, worker join, and
  * bus-master-off teardown; focused QEMU restart proof remains a separate
@@ -26,7 +26,7 @@
  *
  * The device tier maps to wiki/drivers/Driver-Overview.md (Hardware
  * Target Matrix):
- *   Tier 1: Intel e1000 / e1000e (100E/10D3 functional profiles today)
+ *   Tier 1: Intel e1000 / e1000e (100E/100F/10D3 functional profiles today)
  *   Tier 2: Realtek rtl8169, Broadcom bcm57xx
  *   Tier 3: modern virtio-net 1041 (dev-only functional profile)
  *   Tier 4: Intel/Realtek/Broadcom/MediaTek PCI Wi-Fi (inventory only)
