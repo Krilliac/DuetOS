@@ -37,6 +37,7 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 using namespace duetos_host_test;
@@ -73,6 +74,16 @@ u64 g_next_contig_phys = 0x20000000ULL;
 u64 g_next_user_va = 0x10000000ULL;
 
 std::atomic<u32> g_unmap_calls{0u};
+// While set, every borrowed-range unmap is refused, as the kernel does while a
+// write lease (a GUI send packet) covers the range.
+std::atomic<bool> g_refuse_unmap{false};
+// SchedCurrentTaskKillPending reports a pending kill from this call on (0 = never).
+std::atomic<u32> g_kill_from_call{0u};
+std::atomic<u32> g_kill_polls{0u};
+// Live kernel-heap bytes, so a test can bound what one process pins.
+std::mutex g_kmalloc_size_mutex;
+std::unordered_map<void*, std::size_t> g_kmalloc_sizes;
+u64 g_live_kmalloc_bytes = 0u;
 std::atomic<u32> g_unmap_without_owner_tx{0u};
 duetos::mm::AddressSpace* g_last_unmap_as = nullptr;
 
@@ -86,7 +97,12 @@ void* KMalloc(u64 size)
     const std::size_t n = (size == 0u) ? 1u : static_cast<std::size_t>(size);
     void* p = std::malloc(n);
     if (p != nullptr)
+    {
         g_live_kmallocs.fetch_add(1, std::memory_order_relaxed);
+        std::lock_guard<std::mutex> lk(g_kmalloc_size_mutex);
+        g_kmalloc_sizes[p] = n;
+        g_live_kmalloc_bytes += n;
+    }
     return p;
 }
 
@@ -95,6 +111,15 @@ void KFree(void* ptr)
     if (ptr != nullptr)
     {
         g_live_kmallocs.fetch_sub(1, std::memory_order_relaxed);
+        {
+            std::lock_guard<std::mutex> lk(g_kmalloc_size_mutex);
+            const auto it = g_kmalloc_sizes.find(ptr);
+            if (it != g_kmalloc_sizes.end())
+            {
+                g_live_kmalloc_bytes -= it->second;
+                g_kmalloc_sizes.erase(it);
+            }
+        }
         std::free(ptr);
     }
 }
@@ -155,6 +180,8 @@ bool AddressSpaceUnmapBorrowedRangeExpected(AddressSpace* as, u64 va, const Phys
     g_last_unmap_as = as;
     if (g_host_vm_tx_process == nullptr || g_host_vm_tx_process->as != as)
         g_unmap_without_owner_tx.fetch_add(1u, std::memory_order_relaxed);
+    if (g_refuse_unmap.load(std::memory_order_relaxed))
+        return false;
     return as != nullptr && va != 0u && frames != nullptr && page_count > 0u;
 }
 
@@ -230,6 +257,13 @@ namespace duetos::sched
 void SchedYield()
 {
     std::this_thread::yield();
+}
+
+bool SchedCurrentTaskKillPending()
+{
+    const u32 from = g_kill_from_call.load(std::memory_order_relaxed);
+    const u32 call = g_kill_polls.fetch_add(1u, std::memory_order_relaxed) + 1u;
+    return from != 0u && call >= from;
 }
 
 } // namespace duetos::sched
@@ -776,6 +810,96 @@ void TestVkCrossProcessRetiringMemoryIsolation()
     EXPECT_TRUE(gfx::internal::LeakCheckHandlePools());
 }
 
+struct HostProcess
+{
+    std::unique_ptr<duetos::mm::AddressSpace> as = std::make_unique<duetos::mm::AddressSpace>();
+    std::unique_ptr<duetos::core::Process> proc = std::make_unique<duetos::core::Process>();
+
+    explicit HostProcess(u64 pid)
+    {
+        proc->pid = pid;
+        proc->as = as.get();
+        g_host_current_process = proc.get();
+    }
+    ~HostProcess()
+    {
+        g_host_current_process = nullptr;
+    }
+    HostProcess(const HostProcess&) = delete;
+    HostProcess& operator=(const HostProcess&) = delete;
+};
+
+u64 LiveContigPages()
+{
+    std::lock_guard<std::mutex> lk(g_contig_mutex);
+    u64 pages = 0u;
+    for (const ContigAlloc& a : g_contig_allocs)
+        pages += a.freed ? 0u : a.pages;
+    return pages;
+}
+
+// vk-free-lease-race-leaks-frames: a write lease over the mapping makes the
+// kernel refuse the unmap. The record, its charge and its frames must survive
+// the refusal and be released by the owner's next allocation or by the reap.
+void TestVkFreeWithRefusedUnmapIsRetried()
+{
+    constexpr u64 kMem = 16ull * 1024 * 1024; // largest user allocation; four fill the process quota
+    const u64 pages_before = LiveContigPages();
+
+    // 1. Reap retries what the free could not unmap.
+    {
+        HostProcess p(303u);
+        VkFixture fx{};
+        fx.Init();
+        gfx::VkDeviceMemory leased = 0;
+        u64 va = 0u;
+        EXPECT_EQ(gfx::VkAllocateMemory(fx.dev, kMem, 1u, &leased), gfx::VkResult::Success);
+        EXPECT_EQ(gfx::VkMapMemoryUser(fx.dev, leased, &va), gfx::VkResult::Success);
+
+        g_refuse_unmap.store(true, std::memory_order_relaxed);
+        gfx::VkFreeMemory(fx.dev, leased);
+        EXPECT_EQ(LiveContigPages() - pages_before, kMem / duetos::mm::kPageSize);
+        EXPECT_TRUE(gfx::VkHasBorrowedUserMappings(p.proc.get()));
+
+        // Still charged: three more fit into the 64 MiB, the fourth does not.
+        gfx::VkDeviceMemory more[4]{};
+        for (u32 i = 0u; i < 3u; ++i)
+            EXPECT_EQ(gfx::VkAllocateMemory(fx.dev, kMem, 1u, &more[i]), gfx::VkResult::Success);
+        EXPECT_NE(gfx::VkAllocateMemory(fx.dev, kMem, 1u, &more[3]), gfx::VkResult::Success);
+
+        g_refuse_unmap.store(false, std::memory_order_relaxed);
+        (void)gfx::VkReapByOwner(p.proc->pid);
+        EXPECT_EQ(LiveContigPages(), pages_before);
+        EXPECT_FALSE(gfx::VkHasBorrowedUserMappings(p.proc.get()));
+        EXPECT_TRUE(gfx::internal::LeakCheckHandlePools());
+    }
+
+    // 2. The owner's next allocation retries, so a running program gets its quota back.
+    {
+        HostProcess p(304u);
+        VkFixture fx{};
+        fx.Init();
+        gfx::VkDeviceMemory mem[4]{};
+        u64 va = 0u;
+        for (gfx::VkDeviceMemory& m : mem)
+        {
+            EXPECT_EQ(gfx::VkAllocateMemory(fx.dev, kMem, 1u, &m), gfx::VkResult::Success);
+            EXPECT_EQ(gfx::VkMapMemoryUser(fx.dev, m, &va), gfx::VkResult::Success);
+        }
+        g_refuse_unmap.store(true, std::memory_order_relaxed);
+        for (const gfx::VkDeviceMemory m : mem)
+            gfx::VkFreeMemory(fx.dev, m);
+        g_refuse_unmap.store(false, std::memory_order_relaxed);
+
+        gfx::VkDeviceMemory next = 0;
+        EXPECT_EQ(gfx::VkAllocateMemory(fx.dev, kMem, 1u, &next), gfx::VkResult::Success);
+        EXPECT_EQ(LiveContigPages() - pages_before, kMem / duetos::mm::kPageSize);
+        gfx::VkFreeMemory(fx.dev, next);
+        EXPECT_EQ(LiveContigPages(), pages_before);
+        fx.Teardown();
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -791,6 +915,8 @@ int main(int argc, char** argv)
         TestVkConcurrentShaderDescriptorSerialization();
     if (want("cross_proc_retire"))
         TestVkCrossProcessRetiringMemoryIsolation();
+    if (want("free_refused_unmap"))
+        TestVkFreeWithRefusedUnmapIsRetried();
 
     return duetos_host_test::finish_main("dp_vk_concurrency_uaf");
 }
