@@ -235,7 +235,8 @@ static int wininet_decode_handle(HANDLE h, int expected_kind)
     int slot = (int)(v & 0xFFu);
     if (slot < 0 || slot >= WININET_POOL_SIZE)
         return -1;
-    if (g_pool[slot].kind != kind)
+    /* Acquire: pairs with wininet_slot_publish, so the fields it set are visible. */
+    if (__atomic_load_n(&g_pool[slot].kind, __ATOMIC_ACQUIRE) != kind)
         return -1;
     if (expected_kind != 0 && kind != expected_kind)
         return -1;
@@ -254,8 +255,8 @@ static unsigned int wininet_generation(const WininetSlot* s)
 }
 
 /* Claim a free slot with a compare-exchange so two threads cannot take the
- * same one; the kind is published once the fields are set. */
-static int wininet_slot_alloc(int kind)
+ * same one. No handle names it until wininet_slot_publish. */
+static int wininet_slot_alloc(void)
 {
     for (int i = 0; i < WININET_POOL_SIZE; ++i)
     {
@@ -267,12 +268,18 @@ static int wininet_slot_alloc(int kind)
         wininet_memzero((unsigned char*)s + sizeof(s->kind), sizeof(*s) - sizeof(s->kind));
         s->parent_slot = -1;
         s->sock = INVALID_SOCKET;
-        s->send_ms = g_default_send_ms;
-        s->receive_ms = g_default_receive_ms;
-        __atomic_store_n(&s->kind, kind, __ATOMIC_RELEASE);
+        s->send_ms = __atomic_load_n(&g_default_send_ms, __ATOMIC_RELAXED);
+        s->receive_ms = __atomic_load_n(&g_default_receive_ms, __ATOMIC_RELAXED);
         return i;
     }
     return -1;
+}
+
+/* All fields are set: make the claimed slot a live handle. */
+static HANDLE wininet_slot_publish(int kind, int slot)
+{
+    __atomic_store_n(&g_pool[slot].kind, kind, __ATOMIC_RELEASE);
+    return (HANDLE)wininet_make_handle(kind, slot);
 }
 
 static void wininet_close_socket(WininetSlot* s)
@@ -284,10 +291,9 @@ static void wininet_close_socket(WininetSlot* s)
     }
 }
 
+/* Free a slot this thread has claimed. */
 static void wininet_slot_free(int slot)
 {
-    if (slot < 0 || slot >= WININET_POOL_SIZE)
-        return;
     WininetSlot* s = &g_pool[slot];
     /* Before the close: that is what wakes a thread blocked in recv. */
     __atomic_add_fetch(&g_generation[slot], 1, __ATOMIC_RELEASE);
@@ -755,10 +761,10 @@ __declspec(dllexport) HANDLE InternetOpenA(const char* agent, DWORD type, const 
     (void)proxy;
     (void)proxyBypass;
     (void)flags;
-    int slot = wininet_slot_alloc(WININET_KIND_SESSION);
+    int slot = wininet_slot_alloc();
     if (slot < 0)
         return (HANDLE)0;
-    return (HANDLE)wininet_make_handle(WININET_KIND_SESSION, slot);
+    return wininet_slot_publish(WININET_KIND_SESSION, slot);
 }
 __declspec(dllexport) HANDLE InternetOpenW(const wchar_t16* agent, DWORD type, const wchar_t16* proxy,
                                            const wchar_t16* proxyBypass, DWORD flags)
@@ -784,7 +790,7 @@ __declspec(dllexport) HANDLE InternetConnectA(HANDLE h, const char* server, unsi
         wininet_set_last_error(WININET_ERROR_INVALID_PARAMETER);
         return (HANDLE)0;
     }
-    int slot = wininet_slot_alloc(WININET_KIND_CONNECT);
+    int slot = wininet_slot_alloc();
     if (slot < 0)
         return (HANDLE)0;
     g_pool[slot].parent_slot = sess;
@@ -795,7 +801,7 @@ __declspec(dllexport) HANDLE InternetConnectA(HANDLE h, const char* server, unsi
     for (; i + 1 < sizeof(g_pool[slot].host) && server[i] != 0; ++i)
         g_pool[slot].host[i] = server[i];
     g_pool[slot].host[i] = 0;
-    return (HANDLE)wininet_make_handle(WININET_KIND_CONNECT, slot);
+    return wininet_slot_publish(WININET_KIND_CONNECT, slot);
 }
 __declspec(dllexport) HANDLE HttpOpenRequestA(HANDLE h, const char* verb, const char* obj, const char* ver,
                                               const char* ref, const char** types, DWORD flags, unsigned long long ctx)
@@ -812,7 +818,7 @@ __declspec(dllexport) HANDLE HttpOpenRequestA(HANDLE h, const char* verb, const 
         wininet_set_last_error(WININET_ERROR_INVALID_PARAMETER);
         return (HANDLE)0;
     }
-    int slot = wininet_slot_alloc(WININET_KIND_REQUEST);
+    int slot = wininet_slot_alloc();
     if (slot < 0)
         return (HANDLE)0;
     g_pool[slot].parent_slot = conn;
@@ -850,7 +856,7 @@ __declspec(dllexport) HANDLE HttpOpenRequestA(HANDLE h, const char* verb, const 
         g_pool[slot].path[0] = '/';
         g_pool[slot].path[1] = 0;
     }
-    return (HANDLE)wininet_make_handle(WININET_KIND_REQUEST, slot);
+    return wininet_slot_publish(WININET_KIND_REQUEST, slot);
 }
 __declspec(dllexport) BOOL HttpSendRequestA(HANDLE h, const char* hdrs, DWORD hlen, void* opt, DWORD ol)
 {
@@ -944,6 +950,13 @@ __declspec(dllexport) BOOL InternetCloseHandle(HANDLE h)
     int slot = wininet_decode_handle(h, 0);
     if (slot < 0)
         return 0;
+    /* Of two threads that close one handle, one gets the slot. The other must
+     * not close the socket again, nor free the slot once it is someone
+     * else's. */
+    int kind = (int)(((unsigned long long)h >> 8) & 0xFu);
+    if (!__atomic_compare_exchange_n(&g_pool[slot].kind, &kind, WININET_KIND_CLAIMED, 0, __ATOMIC_ACQUIRE,
+                                     __ATOMIC_RELAXED))
+        return 0;
     wininet_slot_free(slot);
     return 1;
 }
@@ -960,7 +973,7 @@ static HANDLE wininet_open_url_common(HANDLE session, const char* url, const cha
         wininet_set_last_error(WININET_ERROR_INVALID_PARAMETER);
         return (HANDLE)0;
     }
-    int slot = wininet_slot_alloc(WININET_KIND_REQUEST);
+    int slot = wininet_slot_alloc();
     if (slot < 0)
         return (HANDLE)0;
     g_pool[slot].parent_slot = sess;
@@ -1010,7 +1023,7 @@ static HANDLE wininet_open_url_common(HANDLE session, const char* url, const cha
             wininet_set_last_error(err);
         return (HANDLE)0;
     }
-    return (HANDLE)wininet_make_handle(WININET_KIND_REQUEST, slot);
+    return wininet_slot_publish(WININET_KIND_REQUEST, slot);
 }
 
 __declspec(dllexport) HANDLE InternetOpenUrlA(HANDLE h, const char* url, const char* hdrs, DWORD hlen, DWORD flags,
@@ -1150,9 +1163,9 @@ static BOOL wininet_set_option(HANDLE h, DWORD opt, const void* val, DWORD len)
     if (slot < 0)
     {
         if (opt == INTERNET_OPTION_SEND_TIMEOUT)
-            g_default_send_ms = clamped;
+            __atomic_store_n(&g_default_send_ms, clamped, __ATOMIC_RELAXED);
         else
-            g_default_receive_ms = clamped;
+            __atomic_store_n(&g_default_receive_ms, clamped, __ATOMIC_RELAXED);
         return 1;
     }
     if (opt == INTERNET_OPTION_SEND_TIMEOUT)

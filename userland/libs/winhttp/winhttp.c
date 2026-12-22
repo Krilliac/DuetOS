@@ -199,7 +199,8 @@ static int whttp_decode_handle(HANDLE h, int want_kind)
         return -1;
     int kind = (int)((v >> 8) & 0xFu);
     int slot = (int)(v & 0xFFu);
-    if (slot < 0 || slot >= WHTTP_POOL_SIZE || g_whttp_pool[slot].kind != kind)
+    /* Acquire: pairs with whttp_publish_slot, so the fields it set are visible. */
+    if (slot < 0 || slot >= WHTTP_POOL_SIZE || __atomic_load_n(&g_whttp_pool[slot].kind, __ATOMIC_ACQUIRE) != kind)
         return -1;
     if (want_kind != 0 && kind != want_kind)
         return -1;
@@ -207,8 +208,8 @@ static int whttp_decode_handle(HANDLE h, int want_kind)
 }
 
 /* Claim a free slot with a compare-exchange so two threads cannot take the
- * same one; the kind is published once the fields are set. */
-static int whttp_alloc_slot(int kind)
+ * same one. No handle names it until whttp_publish_slot. */
+static int whttp_alloc_slot(void)
 {
     for (int i = 0; i < WHTTP_POOL_SIZE; ++i)
     {
@@ -222,10 +223,16 @@ static int whttp_alloc_slot(int kind)
         slot->sock = WHTTP_INVALID_SOCK;
         slot->send_ms = WHTTP_DEFAULT_SEND_MS;
         slot->receive_ms = WHTTP_DEFAULT_RECEIVE_MS;
-        __atomic_store_n(&slot->kind, kind, __ATOMIC_RELEASE);
         return i;
     }
     return -1;
+}
+
+/* All fields are set: make the claimed slot a live handle. */
+static HANDLE whttp_publish_slot(int kind, int slot)
+{
+    __atomic_store_n(&g_whttp_pool[slot].kind, kind, __ATOMIC_RELEASE);
+    return whttp_make_handle(kind, slot);
 }
 
 /* A CR or LF in a request-line or Host component would let the caller's
@@ -334,8 +341,8 @@ __declspec(dllexport) HANDLE WinHttpOpen(const wchar_t16* agent, DWORD accessTyp
     (void)proxy;
     (void)bypass;
     (void)flags;
-    int s = whttp_alloc_slot(WHTTP_KIND_SESSION);
-    return s >= 0 ? whttp_make_handle(WHTTP_KIND_SESSION, s) : (HANDLE)0;
+    int s = whttp_alloc_slot();
+    return s >= 0 ? whttp_publish_slot(WHTTP_KIND_SESSION, s) : (HANDLE)0;
 }
 
 __declspec(dllexport) HANDLE WinHttpConnect(HANDLE h, const wchar_t16* server, unsigned short port, DWORD rsv)
@@ -347,7 +354,7 @@ __declspec(dllexport) HANDLE WinHttpConnect(HANDLE h, const wchar_t16* server, u
         return (HANDLE)0;
     }
     int ps = whttp_decode_handle(h, WHTTP_KIND_SESSION);
-    int s = whttp_alloc_slot(WHTTP_KIND_CONNECT);
+    int s = whttp_alloc_slot();
     if (s < 0)
         return (HANDLE)0;
     g_whttp_pool[s].parent_slot = ps;
@@ -358,7 +365,7 @@ __declspec(dllexport) HANDLE WinHttpConnect(HANDLE h, const wchar_t16* server, u
     }
     whttp_w2a(g_whttp_pool[s].host, sizeof(g_whttp_pool[s].host), server);
     g_whttp_pool[s].port = port ? port : 80u;
-    return whttp_make_handle(WHTTP_KIND_CONNECT, s);
+    return whttp_publish_slot(WHTTP_KIND_CONNECT, s);
 }
 
 __declspec(dllexport) HANDLE WinHttpOpenRequest(HANDLE h, const wchar_t16* verb, const wchar_t16* obj,
@@ -374,7 +381,7 @@ __declspec(dllexport) HANDLE WinHttpOpenRequest(HANDLE h, const wchar_t16* verb,
         return (HANDLE)0;
     }
     int cs = whttp_decode_handle(h, WHTTP_KIND_CONNECT);
-    int s = whttp_alloc_slot(WHTTP_KIND_REQUEST);
+    int s = whttp_alloc_slot();
     if (s < 0)
         return (HANDLE)0;
     WinHttpSlot* req = &g_whttp_pool[s];
@@ -404,7 +411,7 @@ __declspec(dllexport) HANDLE WinHttpOpenRequest(HANDLE h, const wchar_t16* verb,
         req->path[0] = '/';
         req->path[1] = '\0';
     }
-    return whttp_make_handle(WHTTP_KIND_REQUEST, s);
+    return whttp_publish_slot(WHTTP_KIND_REQUEST, s);
 }
 
 /* The kernel clamps each stream send (1500 bytes) and returns the count sent:
@@ -740,6 +747,12 @@ __declspec(dllexport) BOOL WinHttpCloseHandle(HANDLE h)
     if (s >= 0)
     {
         WinHttpSlot* slot = &g_whttp_pool[s];
+        /* Of two threads that close one handle, one gets the slot. The other
+         * must not close the socket again, nor free the slot once it is
+         * someone else's. */
+        int kind = (int)(((unsigned long long)h >> 8) & 0xFu);
+        if (!__atomic_compare_exchange_n(&slot->kind, &kind, WHTTP_KIND_CLAIMED, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+            return 1;
         /* Before the close: that is what wakes a thread blocked in recv. */
         __atomic_add_fetch(&g_whttp_generation[s], 1, __ATOMIC_RELEASE);
         whttp_close_socket(slot);
