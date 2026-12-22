@@ -1470,8 +1470,10 @@ gpu::DisplaySetModeResult DesktopSetResolution(u32 width, u32 height, bool* out_
 ///     (`ComputeWindowRefit`, window_refit.h);
 ///   - the taskbar is re-anchored now; gadgets and desktop icons place
 ///     themselves from the framebuffer on every paint;
-///   - an open menu, the snap popover and the tooltip are dismissed, and
-///     the pointer is pulled back on screen.
+///   - an open menu (a waiting TrackPopupMenu is answered with "cancel",
+///     menu.h), the snap popover, both tooltips, the calendar, the network
+///     panel and the volume flyout are dismissed, and the pointer is pulled
+///     back on screen.
 /// Running tweens are landed first. Caller holds CompositorLock and is
 /// outside a compose pass. No allocation.
 void DesktopRelayoutAfterModeChange(u32 old_fb_w, u32 old_fb_h);

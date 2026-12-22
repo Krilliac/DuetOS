@@ -6420,9 +6420,24 @@ void RelayoutDesktopForGeometry(u32 fb_w, u32 fb_h, u32 old_fb_w, u32 old_fb_h)
     // Transient surfaces anchored at coordinates of the old screen.
     g_snap_popover = {};
     g_tooltip_widget = kWidgetInvalid;
+    g_tooltip_is_taskbar = false; // the taskbar tooltip has its own state
+    g_tooltip_text[0] = '\0';
     if (MenuIsOpen())
     {
         MenuClose();
+    }
+    // These three keep the anchor they were opened at.
+    if (CalendarIsOpen())
+    {
+        CalendarClose();
+    }
+    if (NetPanelCurrentMode() != NetPanelMode::Closed)
+    {
+        NetPanelClose();
+    }
+    if (VolumeFlyoutIsOpen())
+    {
+        VolumeFlyoutClose();
     }
     // A screen that shrank can leave the pointer outside it.
     CursorMove(0, 0);
