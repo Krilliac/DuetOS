@@ -71,7 +71,7 @@ static inline int duet_path_canon(duet_wc* out, const duet_wc* src)
         const int has_sep = src[j] == '\\';
         const int one_dot = seg == 1u && src[i] == '.';
         const int two_dots = seg == 2u && src[i] == '.' && src[i + 1u] == '.';
-        dotted = one_dot || two_dots;
+        dotted = (one_dot || two_dots) && !has_sep;
         if (two_dots)
         {
             if (o > root && out[o - 1u] == '\\')
@@ -93,7 +93,8 @@ static inline int duet_path_canon(duet_wc* out, const duet_wc* src)
         }
         i = has_sep ? j + 1u : j;
     }
-    /* A trailing "." or ".." takes its separator with it. */
+    /* A final "." or ".." takes the separator before it along; in "..\" the
+     * separator after it belongs to the answer and stays. */
     if (dotted && o > root && out[o - 1u] == '\\')
         --o;
     if (o == 0u)
