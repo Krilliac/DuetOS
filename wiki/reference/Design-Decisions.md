@@ -19168,3 +19168,14 @@ Rejected:
   keys come from a clock reading.
 - Make `RandomFillBytes` itself fail: its other callers (ASLR, port choice,
   hash secrets) want the best value available and have no error path.
+
+## 2026-12-21 - getrandom(2) follows Linux, except that it never waits
+
+Unknown flags and `GRND_RANDOM | GRND_INSECURE` are EINVAL, `GRND_NONBLOCK` on
+an unseeded pool is EAGAIN, `GRND_INSECURE` always answers, and one call fills
+up to 32 MiB - 1. With flags 0 on an unseeded pool Linux waits; DuetOS answers
+and logs one warning, because a machine with no entropy source would wait for
+ever.
+
+Rejected: EAGAIN for flags 0. getrandom(2) does not allow it there, and
+programs abort on it.

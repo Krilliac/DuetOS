@@ -49,6 +49,7 @@
 #include "syscall/service_control_ingress.h"
 #include "syscall/service_endpoint_ingress.h"
 #include "syscall/syscall.h"
+#include "crypto/wipe.h"
 #include "drivers/tty/pty_syscall.h"
 #include "drivers/video/cursor.h"
 #include "drivers/input/hid_gamepad.h"
@@ -5430,6 +5431,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
             return;
         }
         u8 bounce[256];
+        ::duetos::crypto::ScopeWipe wipe_bounce{bounce, sizeof(bounce)};
         u64 done = 0;
         while (done < len)
         {
