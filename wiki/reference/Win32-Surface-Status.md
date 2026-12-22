@@ -61,8 +61,6 @@ When a slice ADDS a new DLL or new method:
   3 test fixtures (`comtest`, `customdll`, `customdll2`), and 67 PE64
   production DLLs (`ws2_32` is one of them: its name only happens to
   end `_32`).
-- **Approximate exports:** ~1100 across all shipping DLLs (as of 2026-05-26)
-- **Source LOC across `userland/libs/`:** ~40 000 (as of 2026-05-26)
 - **Live STUB / GAP markers** in user-mode + win32 subsystem: generated
   below from `git grep -nE "// (STUB|GAP):" -- userland/libs/ kernel/subsystems/win32/`
   by `tools/build/gen-wiki-auto.py`. Never hand-edit the number;

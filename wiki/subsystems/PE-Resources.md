@@ -4,8 +4,8 @@
 > bitmaps, accelerators, menus (PE64) and dialog templates.
 
 The `.rsrc` walker is how a guest PE reaches its own embedded resources:
-string tables, manifests, version blocks, `RCDATA` payloads, and
-eventually dialog templates. It backs `kernel32!FindResource*` /
+string tables, manifests, version blocks, `RCDATA` payloads and
+dialog templates. It backs `kernel32!FindResource*` /
 `LoadResource` / `LockResource` / `SizeofResource` / `FreeResource` /
 `EnumResourceTypesW` / `EnumResourceNamesW` and `user32!LoadStringW` / `LoadStringA`.
 

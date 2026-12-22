@@ -25,7 +25,7 @@ userland/
   shell/              command shell — planned
   tools/              native userland utilities — planned
   apps/               sample/test apps (native + PE)
-  libs/               44 production userland Win32 DLLs (38 preloaded into every Win32-imports PE; remainder load on demand)
+  libs/               userland Win32 DLLs (preload set: kPreloadTable in kernel/proc/spawn.cpp)
 third_party/          vendored dependencies (compiler-rt fragments, zlib, etc.)
 tools/
   build/              build helpers, image builders, initrd packer
@@ -100,7 +100,7 @@ win32/                flat-stubs page (legacy fallback), Win32 syscall handlers
 
 ## Userland DLLs (`userland/libs/`)
 
-44 production DLLs (and 2 dev test fixtures) as of writing — see
+The preload set is `kPreloadTable` in `kernel/proc/spawn.cpp` — see
 [Win32 DLLs](../subsystems/Win32-DLLs.md) for the per-DLL list and
 [Win32-Surface-Status](Win32-Surface-Status.md) for the live
 implementation-status drilldown.
