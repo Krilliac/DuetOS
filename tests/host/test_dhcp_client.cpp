@@ -89,9 +89,10 @@ void PutSeconds(u8* out, u32 seconds)
         out[i] = static_cast<u8>(seconds >> (24 - 8 * i));
 }
 
-// Options 58 and 59 of the next replies; both are left out while both are 0.
-u32 g_renewal_seconds = 0;
-u32 g_rebinding_seconds = 0;
+// Options 58 and 59 of the next replies.
+constexpr u32 kLeftOut = 0xFFFFFFFFu;
+u32 g_renewal_seconds = kLeftOut;
+u32 g_rebinding_seconds = kLeftOut;
 
 // One reply on the wire. lease_seconds 0 leaves option 51 out.
 void Reply(u8 type, u32 xid, Ipv4Address server, Ipv4Address yiaddr, u32 lease_seconds)
@@ -153,14 +154,16 @@ void Reply(u8 type, u32 xid, Ipv4Address server, Ipv4Address yiaddr, u32 lease_s
         PutSeconds(lease, lease_seconds);
         put(51, 4, lease);
     }
-    if (g_renewal_seconds != 0 || g_rebinding_seconds != 0)
+    const auto put_time = [&](u8 code, u32 value)
     {
+        if (value == kLeftOut)
+            return;
         u8 seconds[4];
-        PutSeconds(seconds, g_renewal_seconds);
-        put(58, 4, seconds);
-        PutSeconds(seconds, g_rebinding_seconds);
-        put(59, 4, seconds);
-    }
+        PutSeconds(seconds, value);
+        put(code, 4, seconds);
+    };
+    put_time(58, g_renewal_seconds);
+    put_time(59, g_rebinding_seconds);
     d[o] = 255;
     NetStackInjectRx(0, f, sizeof(f));
 }
@@ -340,8 +343,8 @@ void LeaseWithTimes(u32 seconds, u32 renewal, u32 rebinding)
     g_renewal_seconds = renewal;
     g_rebinding_seconds = rebinding;
     Lease(seconds);
-    g_renewal_seconds = 0;
-    g_rebinding_seconds = 0;
+    g_renewal_seconds = kLeftOut;
+    g_rebinding_seconds = kLeftOut;
 }
 
 u32 CountToAll()
@@ -364,6 +367,71 @@ void TestServerChoosesRenewalAndRebindingTimes()
     Wait(15);
     EXPECT_EQ(CountToAll(), 1u);
     EXPECT_TRUE(DhcpLeaseRead(0).valid);
+}
+
+// A server may send one of the two; the other one keeps its default.
+void TestEachTimeCountsByItself()
+{
+    LeaseWithTimes(3600, 600, kLeftOut);
+    Wait(590);
+    EXPECT_TRUE(g_sent.empty());
+    Wait(15);
+    EXPECT_EQ(g_sent.size(), 1u);
+    Wait(2535); // 3140 s; T2 is 3150 s
+    EXPECT_EQ(CountToAll(), 0u);
+    Wait(20);
+    EXPECT_EQ(CountToAll(), 1u);
+
+    LeaseWithTimes(3600, kLeftOut, 2400);
+    Wait(1790);
+    EXPECT_TRUE(g_sent.empty());
+    Wait(15);
+    EXPECT_EQ(g_sent.size(), 1u);
+    Wait(585); // 2390 s
+    EXPECT_EQ(CountToAll(), 0u);
+    Wait(20);
+    EXPECT_EQ(CountToAll(), 1u);
+}
+
+// The old lease runs out while a new exchange waits for its ACK, and the ACK
+// comes in while the client gives the old address up. Whatever the order, a
+// valid lease has its address on the interface.
+u32 g_releases_until_ack = 0;
+u32 g_ack_xid = 0;
+void AckAfterRelease()
+{
+    if (g_releases_until_ack == 0 || --g_releases_until_ack != 0)
+        return;
+    sync::g_host_after_release = nullptr;
+    Reply(kAck, g_ack_xid, kServerB, kLeased, 3600);
+}
+
+void TestAckDuringExpiryKeepsTheAddress()
+{
+    u32 arrived_inside = 0;
+    for (u32 release = 1; release <= 6; ++release)
+    {
+        Lease(3600);
+        Wait(3590);
+        EXPECT_TRUE(DhcpStart(0));
+        const u32 xid = g_sent.back().xid;
+        Reply(kOffer, xid, kServerB, kLeased, 3600);
+        Wait(9);
+        EXPECT_TRUE(Same(InterfaceIp(0), kLeased));
+        g_ack_xid = xid;
+        g_releases_until_ack = release;
+        sync::g_host_after_release = AckAfterRelease;
+        Wait(1); // the old lease ends here
+        sync::g_host_after_release = nullptr;
+        if (g_releases_until_ack == 0)
+            ++arrived_inside;
+        else
+            Reply(kAck, xid, kServerB, kLeased, 3600);
+        EXPECT_TRUE(DhcpLeaseRead(0).valid);
+        EXPECT_TRUE(Same(InterfaceIp(0), kLeased));
+        EXPECT_TRUE(InterfaceIpv4ConfigRead(0).source == Ipv4ConfigSource::Dhcp);
+    }
+    EXPECT_TRUE(arrived_inside >= 3u);
 }
 
 // T1 < T2 < lease, or neither counts: 1/2 and 7/8 of the lease then.
@@ -531,6 +599,8 @@ int main()
     TestRefusedRenewalDropsTheAddress();
     TestAskingAgainDoesNotMakeALeaseEternal();
     TestServerChoosesRenewalAndRebindingTimes();
+    TestEachTimeCountsByItself();
+    TestAckDuringExpiryKeepsTheAddress();
     TestSenselessTimesAreIgnored();
     TestLeaseRunsOutDuringSleep();
     TestSleepCountsTowardsRenewal();
