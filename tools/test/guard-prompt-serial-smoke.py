@@ -91,9 +91,10 @@ class Console:
         text = re.sub(rb"\[t=[0-9.]+ms\][^\n]*\n", b"", self.text[start:])
         return re.sub(rb"\[(?!guard\])[a-z0-9-]{2,}\] [^\n]*\n", b"", text)
 
-    def wait(self, pattern: bytes, seconds: float, start: int = 0) -> bool:
+    def wait(self, pattern: bytes, seconds: float, start: int | None = None) -> bool:
+        """Wait for `pattern` in the shell's output since `start`, or without `start` anywhere in the raw log."""
         end = time.monotonic() + seconds
-        while not re.search(pattern, self.since(start)):
+        while not re.search(pattern, self.text if start is None else self.since(start)):
             if time.monotonic() > end:
                 return False
             self.pump(0.2)
