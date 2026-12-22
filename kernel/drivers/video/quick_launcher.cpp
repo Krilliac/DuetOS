@@ -7,6 +7,7 @@
 #include "drivers/video/chrome_text.h"
 #include "drivers/video/drive_index.h"
 #include "drivers/video/framebuffer.h"
+#include "drivers/video/notify.h"
 #include "drivers/video/shadow.h"
 #include "drivers/video/start_menu_apps.h"
 #include "drivers/video/theme.h"
@@ -514,11 +515,11 @@ void QuickLauncherRender()
                 {
                     FramebufferFillRect(layout.list_x, ry + 1U, layout.list_w, layout.row_h - 2U, accent);
                     row_bg = accent;
-                    row_ink = 0x00FFFFFFU;
-                    row_sub_ink = 0x00E6EEF5U;
+                    row_ink = OverlayContrastInk(accent);
+                    row_sub_ink = row_ink;
                 }
                 // Left focus bar.
-                FramebufferFillRect(layout.list_x + 2U, ry + 6U, 3U, layout.row_h - 12U, aurora ? accent : 0x00FFFFFFU);
+                FramebufferFillRect(layout.list_x + 2U, ry + 6U, 3U, layout.row_h - 12U, aurora ? accent : row_ink);
             }
             else if (hovered && aurora)
             {
@@ -554,9 +555,9 @@ void QuickLauncherRender()
             {
                 pill_tint = BlendOver(accent, peer, 128U);
             }
-            const u32 pill_bg =
-                aurora ? BlendOver(row_bg, pill_tint, 56U) : BlendOver(row_bg, pill_tint, selected ? 180U : 110U);
-            const u32 pill_fg = (selected && !aurora) ? 0x00FFFFFFU : (light_mode ? pill_tint : 0x00FFFFFFU);
+            const u32 pill_bg = BlendOver(row_bg, pill_tint, aurora ? 56U : 110U);
+            const u32 pill_fg =
+                (selected && !aurora) ? OverlayContrastInk(pill_bg) : (light_mode ? pill_tint : 0x00FFFFFFU);
             if (row_radius > 0U)
             {
                 FramebufferFillRoundRect(pill_x, pill_y, pill_w, pill_h, 4U, pill_bg);
