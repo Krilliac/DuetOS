@@ -624,6 +624,49 @@ int TestH5PipePoolQuotaPerSpawnTree()
     return 0;
 }
 
+// A named-pipe server must learn that its last client has gone: end of file
+// for a reader, broken pipe for a writer. Before the first client it waits.
+int TestNamedPipePeerClose()
+{
+    NamedPipeHostReset();
+    PipePoolHostReset();
+    const NamedKObjectScope scope = MakeDomainNamedScope(3u, 1u);
+    u8 buf[8] = {};
+    u32 pool = 0;
+    bool server_is_writer = false;
+
+    const i32 inbound = PipeAllocForOwner(PipeOwner{10u});
+    ASSERT_TRUE(inbound >= 0);
+    const u32 in = static_cast<u32>(inbound);
+    u32 in_gen = 0;
+    const i32 in_slot = NamedPipeRegisterServerScoped(scope, "in", in, /*server_is_writer=*/false, &in_gen);
+    ASSERT_TRUE(in_slot >= 0);
+    EXPECT_EQ(PipeTryReadKernel(in, buf, sizeof(buf)), kPipeErrWouldBlock);
+    ASSERT_TRUE(NamedPipeConnectClientScoped(scope, "in", &pool, &server_is_writer));
+    EXPECT_EQ(PipeTryReadKernel(in, buf, sizeof(buf)), kPipeErrWouldBlock);
+    EXPECT_EQ(PipeTryWriteKernel(pool, reinterpret_cast<const u8*>("abc"), 3), 3);
+    PipeReleaseWrite(pool);
+    EXPECT_EQ(PipeTryReadKernel(in, buf, sizeof(buf)), 3);
+    EXPECT_EQ(PipeTryReadKernel(in, buf, sizeof(buf)), 0);
+    PipeReleaseRead(in);
+    NamedPipeOnServerClose(in_slot, in_gen);
+
+    const i32 outbound = PipeAllocForOwner(PipeOwner{10u});
+    ASSERT_TRUE(outbound >= 0);
+    const u32 out = static_cast<u32>(outbound);
+    u32 out_gen = 0;
+    const i32 out_slot = NamedPipeRegisterServerScoped(scope, "out", out, /*server_is_writer=*/true, &out_gen);
+    ASSERT_TRUE(out_slot >= 0);
+    EXPECT_EQ(PipeTryWriteKernel(out, reinterpret_cast<const u8*>("abc"), 3), 3);
+    ASSERT_TRUE(NamedPipeConnectClientScoped(scope, "out", &pool, &server_is_writer));
+    PipeReleaseRead(pool);
+    EXPECT_EQ(PipeTryWriteKernel(out, reinterpret_cast<const u8*>("abc"), 3), kPipeErrBrokenPipe);
+    PipeReleaseWrite(out);
+    NamedPipeOnServerClose(out_slot, out_gen);
+    EXPECT_EQ(PipePoolHostLiveCount(), 0u);
+    return 0;
+}
+
 void TestH5NamedPipeConcurrentStress()
 {
     NamedPipeHostReset();
@@ -865,6 +908,8 @@ int main()
     if (int rc = TestH5PipePoolPerOwnerQuotaAndKernelReserve(); rc != 0)
         return rc;
     if (int rc = TestH5PipePoolQuotaPerSpawnTree(); rc != 0)
+        return rc;
+    if (int rc = TestNamedPipePeerClose(); rc != 0)
         return rc;
     TestH5NamedPipeConcurrentStress();
     TestCursorHotspotClamp();
