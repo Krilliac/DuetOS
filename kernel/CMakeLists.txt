@@ -1621,7 +1621,8 @@ macro(duetos_embed_32bit_stub_dll name base_va symbol)
     elseif("${name}" STREQUAL "vcruntime140")
         list(APPEND _extra_32_deps
             "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_seh32.h"
-            "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_cxx_throw32.h")
+            "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_cxx_throw32.h"
+            "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_cxx_frame32.h")
     elseif("${name}" STREQUAL "advapi32")
         list(APPEND _extra_32_deps
             "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_security_acl.h"
@@ -1750,6 +1751,17 @@ duetos_embed_blob(generated_cxxeh_pe.h
         "${CMAKE_CURRENT_BINARY_DIR}/generated_ntdll_dll.h"
         "${CMAKE_CURRENT_BINARY_DIR}/generated_vcruntime140_dll.h"
     COMMENT "Compiling + embedding cxxeh_pe.exe (clang-windows C++ throw/catch)")
+
+# pe32_cxxeh.exe - the same for 32-bit programs: i386 __CxxFrameHandler3 over
+# the fs:[0] chain. Built with clang + lld against the import libraries of
+# our own i386 DLLs, so it needs no i686 mingw.
+duetos_embed_blob(generated_pe32_cxxeh_pe.h
+    SCRIPT  "${CMAKE_SOURCE_DIR}/tools/build/build-pe32-cxxeh.sh"
+    SRC     "${CMAKE_SOURCE_DIR}/userland/apps/pe32_cxxeh/pe32_cxxeh.cpp"
+    EXTRA_DEPS
+        "${CMAKE_CURRENT_BINARY_DIR}/generated_kernel32_32_dll.h"
+        "${CMAKE_CURRENT_BINARY_DIR}/generated_vcruntime140_32_dll.h"
+    COMMENT "Compiling + embedding pe32_cxxeh.exe (i386 C++ throw/catch)")
 
 duetos_embed_blob(generated_dbghelp_dll.h
     SCRIPT  "${CMAKE_SOURCE_DIR}/tools/build/build-dbghelp-dll.sh"

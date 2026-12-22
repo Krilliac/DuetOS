@@ -11561,3 +11561,8 @@ if(NOT MSVC)
             -Wno-conversion -Wno-sign-conversion -Wno-shadow -Wno-unused-function)
     endforeach()
 endif()
+
+# c-pe32-cxx: the PE32 (i386) C++ exception personality (duet_cxx_frame32.h)
+# on hand-built FuncInfo / ThrowInfo tables.
+add_host_test(pe32_cxx_frame)
+target_compile_definitions(test_pe32_cxx_frame PRIVATE DUETOS_HOST_TEST=1)
