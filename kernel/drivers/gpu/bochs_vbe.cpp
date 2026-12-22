@@ -118,7 +118,7 @@ VbeCaps VbeQuery()
 #ifndef DUETOS_HOST_TEST
     if ((saved_enable & kVbeEnEnabled) != 0)
     {
-        duetos::drivers::video::FramebufferDropSnapshot();
+        duetos::drivers::video::FramebufferPixelsLost();
     }
 #endif
 
@@ -202,7 +202,7 @@ bool VbeSetEnabled(bool enable)
 
     Write(kVbeIdxEnable, next);
 #ifndef DUETOS_HOST_TEST
-    duetos::drivers::video::FramebufferDropSnapshot();
+    duetos::drivers::video::FramebufferPixelsLost();
 #endif
     const u16 got = Read(kVbeIdxEnable);
 

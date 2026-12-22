@@ -14,6 +14,7 @@
 #include "drivers/input/ps2_modifiers.h"
 #include "drivers/input/ps2kbd.h"
 #include "drivers/input/secure_attention_key.h"
+#include "sync/spinlock.h"
 
 #include <deque>
 #include <initializer_list>
@@ -36,6 +37,15 @@ namespace duetos::core
 }
 } // namespace duetos::core
 
+namespace duetos::sync
+{
+IrqFlags SpinLockAcquire(SpinLock&)
+{
+    return IrqFlags{0};
+}
+void SpinLockRelease(SpinLock&, IrqFlags) {}
+} // namespace duetos::sync
+
 namespace duetos::drivers::input
 {
 
@@ -49,7 +59,6 @@ const Keymap* g_keymap = &kKeymapDefault;
 bool g_extended_pending = false;
 Ps2ModifierState g_mods{};
 HeldKeys g_held_keys{};
-u64 g_reset_at = 0;
 u64 g_reset_done = 0;
 u8 g_scan_again = 0;
 SakFilter g_sak{};
@@ -57,8 +66,9 @@ bool g_inject_served_last = false;
 KeyEvent g_unread_event{};
 bool g_unread_pending = false;
 #include "altgr_ahead.inc"
-u64 g_ring_head = 0;
-u64 g_ring_tail = 0;
+#include "altgr_ring.inc"
+#include "altgr_ring_pop.inc"
+#include "altgr_held.inc"
 
 bool InjectRingPop(KeyEvent*)
 {

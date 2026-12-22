@@ -27,6 +27,7 @@
 #include "security/broker.h"
 #include "security/broker_cooldown.h"
 #include "security/grace.h"
+#include "security/guard.h"
 #include "security/login.h"
 #include "security/rbac.h"
 #include "security/secure_attention.h"
@@ -83,6 +84,9 @@ thread_local u64 g_tid = kGuestTid;
 duetos::core::Process g_proc{};
 u64 g_wake_at_tick = 0;            // KeyboardWakeReaderAfter; 0 = none asked for
 std::function<void()> g_on_verify; // a password is being checked
+int g_guard_prompt_sleeps = 0;     // the image guard's prompt is up for this many more waits
+int g_guard_hold_offs = 0;
+std::function<void()> g_on_guard_wait; // the broker's prompt waits for the guard's
 
 std::size_t LocalKeysLeft()
 {
@@ -143,6 +147,12 @@ u64 CurrentTaskId()
 u64 SchedNowTicks()
 {
     return g_now_ns.load() / 10'000'000u;
+}
+void SchedSleepTicks(u64)
+{
+    --g_guard_prompt_sleeps;
+    if (g_on_guard_wait)
+        g_on_guard_wait();
 }
 Task* WaitQueueWakeOne(WaitQueue*)
 {
@@ -309,6 +319,19 @@ bool AuthVerify(const char*, const char* password)
 
 namespace duetos::security
 {
+bool GuardPromptActive()
+{
+    EXPECT_EQ(g_guard_hold_offs, 1); // the guard opens no other prompt from here on
+    return g_guard_prompt_sleeps > 0;
+}
+void GuardPromptHoldOffRaise()
+{
+    ++g_guard_hold_offs;
+}
+void GuardPromptHoldOffEnd()
+{
+    --g_guard_hold_offs;
+}
 SecureScreenPainter SecureScreenSwapPainter(SecureScreenPainter)
 {
     return SecureScreenPainter{};
@@ -384,6 +407,9 @@ void Reset()
     g_tid = kGuestTid;
     g_wake_at_tick = 0;
     g_on_verify = nullptr;
+    g_guard_prompt_sleeps = 0;
+    g_on_guard_wait = nullptr;
+    EXPECT_EQ(g_guard_hold_offs, 0);    // every way out of a prompt ends its hold-off
     g_now_ns.fetch_add(60'000'000'000); // past any cooldown the last case armed
     duetos::security::g_deferred = {};
     duetos::security::BrokerSetKbdReaderTid(kReaderTid);
@@ -537,6 +563,37 @@ void TestGateRaisedInsideThePump()
         EXPECT_EQ(g_verify_calls, 0);
         EXPECT_EQ(g_wakes, 1);
         EXPECT_TRUE(!duetos::security::g_deferred.busy);
+    }
+}
+
+// The image guard's prompt is up when the pump starts this one, which waits for
+// it. Then it opens; but when the gate came up during that wait it must not.
+void TestGateRaisedWhileTheGuardPromptIsUp()
+{
+    for (const bool gate : {false, true})
+    {
+        Reset();
+        bool taken = false;
+        g_on_wait = [&taken]
+        {
+            Type("secret\n");
+            taken = ReaderTurn();
+            return WaitQueueBlockResult::Woken;
+        };
+        g_guard_prompt_sleeps = 3;
+        g_on_guard_wait = [gate]
+        {
+            EXPECT_EQ(g_paints, 0);
+            if (gate && g_guard_prompt_sleeps == 1)
+                g_gate_up.store(true);
+        };
+        EXPECT_TRUE(RequestAsGuest() == (gate ? BrokerOutcome::Cancelled : BrokerOutcome::Granted));
+        EXPECT_EQ(g_guard_prompt_sleeps, 0);
+        EXPECT_EQ(taken, !gate);
+        EXPECT_EQ(LocalKeys(), std::string(gate ? "secret\n" : ""));
+        EXPECT_EQ(g_paints != 0, !gate);
+        EXPECT_EQ(g_verify_calls, gate ? 0 : 1);
+        EXPECT_EQ(g_guard_hold_offs, 0);
     }
 }
 
@@ -987,6 +1044,7 @@ int main()
     TestHookAnswersBehindTheGate();
     TestPumpLeavesKeysToTheGate();
     TestGateRaisedInsideThePump();
+    TestGateRaisedWhileTheGuardPromptIsUp();
     TestGateRaisedDuringThePrompt();
     TestGateRaisedBeforeVerify();
     TestKilledRequesterFreesTheSlot();

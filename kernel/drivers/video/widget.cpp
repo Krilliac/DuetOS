@@ -86,7 +86,7 @@
 #include "drivers/video/window_refit.h"
 #include "drivers/video/window_tabs.h"
 #include "mm/kheap.h"
-#include "security/guard.h"
+#include "security/guard_prompt_screen.h"
 #include "security/login.h"
 #include "security/secure_attention.h"
 
@@ -2033,7 +2033,7 @@ void WindowRaise(WindowHandle h)
     //   2. the snapshot accurately mirrors the LIVE framebuffer
     //   3. no concurrent direct-FB writer raced the compose pass
     //
-    // Direct-FB writers (cursor restore/draw, guard prompt, login
+    // Direct-FB writers (cursor restore/draw, login
     // repaint, any non-compose paint path) routinely break (2)+(3). When
     // a z-order change lands a window's chrome in a region that the
     // snapshot still believes matches LIVE (because the snapshot was
@@ -3688,6 +3688,22 @@ void CompositorLock()
     duetos::i18n::UiEnterAudioCueDefer();
 }
 
+bool CompositorTryLock()
+{
+    if (!duetos::sched::MutexTryLock(&g_compositor_mutex))
+    {
+        return false;
+    }
+    duetos::i18n::UiEnterAudioCueDefer();
+    return true;
+}
+
+bool CompositorHeldByCurrentTask()
+{
+    const duetos::sched::Task* current = duetos::sched::CurrentTask();
+    return current != nullptr && __atomic_load_n(&g_compositor_mutex.owner, __ATOMIC_RELAXED) == current;
+}
+
 void CompositorUnlock()
 {
     const bool wake_messages = g_msg_wake_pending;
@@ -3752,7 +3768,7 @@ bool DesktopOwnsScreen()
     {
         return false;
     }
-    return !duetos::security::GuardPromptActive() && !duetos::security::SecureAttentionScreenActive() &&
+    return !duetos::security::GuardPromptOwnsScreen() && !duetos::security::SecureAttentionScreenActive() &&
            g_display_mode != DisplayMode::Tty;
 }
 
@@ -3872,6 +3888,13 @@ void QuakeShellAdvance(u64 now_ticks)
 
 void DesktopCompose(u32 desktop_rgb, const char* banner)
 {
+    // The image guard's prompt owns the screen while it is up, and paints
+    // itself here (security/guard_prompt_screen.h).
+    if (duetos::security::GuardPromptComposeGate())
+    {
+        return;
+    }
+
     // Pass B fix — login gate owns the framebuffer in Gui mode.
     // Compose-paths reaching here while the gate is up would paint
     // the desktop chrome (taskbar, windows, banner) over the login
@@ -3883,25 +3906,6 @@ void DesktopCompose(u32 desktop_rgb, const char* banner)
     if (duetos::core::LoginIsActive() && duetos::core::LoginCurrentMode() == duetos::core::LoginMode::Gui)
     {
         duetos::core::LoginRepaint();
-        return;
-    }
-
-    // Security-guard modal owns the framebuffer while up. The
-    // prompt (kernel/security/guard.cpp::PromptUser) paints its
-    // panel directly to the live FB and busy-waits on user input
-    // — it does NOT participate in the shadow / EndCompose diff
-    // pipeline because it runs synchronously on the kboot/loader
-    // thread, not on the ui-ticker thread that owns BeginCompose.
-    // Without this short-circuit, an in-flight ui-ticker compose
-    // races the prompt's paint and the EndCompose shadow->live
-    // diff blits whatever the desktop drew over the prompt's
-    // pixels — observable as terminal / desktop content bleeding
-    // through the guard modal (reported 2026-05-25, amber theme,
-    // ring3-hello-pe PE_NO_IMPORTS prompt). Same pattern as the
-    // LoginIsActive short-circuit above. The cursor and animation
-    // paths drive themselves and survive this no-op.
-    if (duetos::security::GuardPromptActive())
-    {
         return;
     }
 
@@ -3923,6 +3927,9 @@ void DesktopCompose(u32 desktop_rgb, const char* banner)
         // or similar) before switching modes.
         FramebufferClear(0x00000000);
         ConsoleRedraw();
+        // Both went straight to the live surface: the first desktop frame
+        // after text mode has to repaint every pixel.
+        FramebufferDropSnapshot();
         // Push the freshly-painted console to the active backend
         // (virtio-gpu flush). Without this the host display stays
         // at whatever the GPU init painted and the user never

@@ -95,8 +95,10 @@ namespace
 #include "lg_fair_scan_consts_a.inc"
 #include "lg_fair_scan_consts_b.inc"
 #include "lg_fair_scan_ring.inc"
+#include "lg_fair_ring_pop.inc"
 
 constinit duetos::sched::WaitQueue g_readers{};
+#include "lg_fair_wake_reader.inc"
 
 #include "lg_fair_inject_ring.inc"
 
@@ -108,11 +110,11 @@ const Keymap* g_keymap = &g_test_keymap;
 bool g_extended_pending = false;
 Ps2ModifierState g_mods{};
 HeldKeys g_held_keys{};
-u64 g_reset_at = 0;
 u64 g_reset_done = 0;
 u8 g_scan_again = 0;
 SakFilter g_sak{};
 bool g_inject_served_last = false;
+#include "lg_fair_held.inc"
 
 void ResetAll()
 {

@@ -2,7 +2,7 @@
 // against producers on other CPUs: IrqHandler and KeyboardInjectEvent run
 // while Ps2KeyboardRead looks at the rings or goes to sleep.
 //
-// Real code under test, compiled verbatim: both rings, IrqHandler,
+// Real code under test, compiled verbatim: both rings, RingPop, WakeReader, IrqHandler,
 // KeyboardInjectEvent, Ps2KeyboardRead and Ps2KeyboardShutdown. The wait queue
 // is a model of sched.cpp: a wake with nobody queued is not remembered, and
 // the sequence form compares under the scheduler lock before it sleeps.
@@ -170,9 +170,12 @@ bool s_kbd_initialised = true;
 #include "ps2_wake_inject.inc"
 #include "ps2_wake_ports.inc"
 #include "ps2_wake_ring.inc"
+#include "ps2_wake_scan_consts.inc"
+#include "ps2_wake_ring_pop.inc"
 #include "ps2_wake_stats.inc"
 #include "ps2_wake_status.inc"
 constinit duetos::sched::WaitQueue g_readers{};
+#include "ps2_wake_wake_reader.inc"
 #include "ps2_wake_irq_handler.inc"
 } // namespace
 #include "ps2_wake_inject_event.inc"

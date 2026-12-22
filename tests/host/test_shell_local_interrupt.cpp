@@ -93,8 +93,10 @@ namespace
 #include "sli_scan_consts_a.inc"
 #include "sli_scan_consts_b.inc"
 #include "sli_scan_ring.inc"
+#include "sli_ring_pop.inc"
 
 constinit duetos::sched::WaitQueue g_readers{};
+#include "sli_wake_reader.inc"
 
 #include "sli_inject_ring.inc"
 
@@ -106,11 +108,11 @@ const Keymap* g_keymap = &g_test_keymap;
 bool g_extended_pending = false;
 Ps2ModifierState g_mods{};
 HeldKeys g_held_keys{};
-u64 g_reset_at = 0;
 u64 g_reset_done = 0;
 u8 g_scan_again = 0;
 SakFilter g_sak{};
 bool g_inject_served_last = false;
+#include "sli_held.inc"
 
 // What IrqHandler does with a byte it read from the 8042.
 void Ps2Irq(std::initializer_list<u8> bytes)

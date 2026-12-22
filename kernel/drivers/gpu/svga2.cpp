@@ -736,6 +736,9 @@ bool Svga2SetEnabled(bool enable)
         return false;
     }
     g_svga.repaint = true;
+    // A guard prompt that holds the screen must not count as shown from the
+    // moment DPMS says On until the next poll.
+    ::duetos::drivers::video::FramebufferPixelsLost();
     (void)QueueUpdate(0, 0, g_svga.width, g_svga.height);
     return true;
 }
@@ -762,6 +765,7 @@ bool Svga2Poll()
     // copies only what changed since the last one, so an idle desktop would
     // never be put back.
     g_svga.repaint = false;
+    ::duetos::drivers::video::FramebufferPixelsLost();
     ::duetos::drivers::video::FramebufferInvalidateSnapshot(0, 0, g_svga.width, g_svga.height);
     return true;
 }

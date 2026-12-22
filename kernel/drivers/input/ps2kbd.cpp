@@ -106,24 +106,104 @@ constexpr u64 kPollSpinLimit = 1'000'000;
 constexpr u8 kKbdIsaIrq = 1;
 constexpr u8 kKbdVector = 0x21; // LAPIC vector we route IRQ 1 to
 
+// Scan code set 1. The rest is further down, with the decoder.
+constexpr u8 kScanExtendedPrefix = 0xE0;
+constexpr u8 kScanBreakBit = 0x80;
+constexpr u8 kScanLShift = 0x2A;
+constexpr u8 kScanRShift = 0x36;
+constexpr u8 kScanCapsLock = 0x3A;
+
 // Power-of-two ring buffer; head moves on push (IRQ context), tail on
-// pop (task context). Single producer, single reader, usually on two CPUs:
-// each side alone writes its own cursor, stores it with release after the
-// slot, and loads the other one with acquire. No lock is needed.
+// pop (task context, RingPop). The handler and the consumers usually run on
+// two CPUs: each side alone writes its own cursor, stores it with release
+// after the slot, and loads the other one with acquire. The handler takes no
+// lock; the consumers take g_ring_pop_lock among themselves.
 constexpr u64 kRingSize = 64;
 constexpr u64 kRingMask = kRingSize - 1;
 static_assert((kRingSize & kRingMask) == 0, "ring size must be power of two");
 
 constinit u8 g_ring[kRingSize] = {};
-// Raised by every producer (IrqHandler, KeyboardInjectEvent) after its event
-// is in a ring and before it wakes g_readers. The reader notes it before it
-// looks at the rings, so an event that comes while it goes to sleep is seen
-// (WaitQueueBlockIfSequenceUnchanged) instead of waiting for the next key.
+// Raised by WakeReader: by every producer (IrqHandler, KeyboardInjectEvent)
+// after its event is in a ring, and at the end of a prompt's capture. The
+// reader notes it before it looks at the rings, so an event that comes while
+// it goes to sleep is seen (WaitQueueBlockIfSequenceUnchanged) instead of
+// waiting for the next key.
 constinit u64 g_event_seq = 0;
 constinit u64 g_ring_head = 0; // write cursor (IRQ)
 constinit u64 g_ring_tail = 0; // read cursor (task)
 
+// Two tasks may pop: the keyboard reader, and the image guard's prompt on
+// whatever task loads the image. If both took the last byte, the tail would
+// pass the head and the ring would count as full for good. Leaf lock.
+constinit sync::SpinLock g_ring_pop_lock{};
+constinit bool g_ring_captured = false; // the reader gets nothing (Ps2KeyboardCaptureBegin)
+
+// The keys that are down as far as the reader knows, one bit per scan code
+// (from 0x80 on: after the 0xE0 prefix). Guarded by g_ring_pop_lock.
+constinit u64 g_reader_keys[4] = {};
+constinit bool g_popped_prefix = false;
+
+// A reset keyboard never sends the releases of the keys that were down. Every
+// bring-up records in g_reset_at where its bytes start in the scan-code ring.
+// g_keys_reset is RingPop's: the position up to which it has dealt with that
+// in g_reader_keys (the reader's own part is g_reset_done).
+constinit u64 g_reset_at = 0;
+constinit u64 g_keys_reset = 0;
+// One past the scan code that the reader took last. Reader task only:
+// g_ring_tail may be past the prompt's bytes too.
+constinit u64 g_read_end = 0;
+
+// `let_go` tells the prompt that this byte releases such a key.
+bool RingPop(u8* out, bool reader, bool* let_go = nullptr)
+{
+    sync::SpinLockGuard guard{g_ring_pop_lock};
+    if (__atomic_load_n(&g_ring_head, __ATOMIC_ACQUIRE) == g_ring_tail || (reader && g_ring_captured))
+        return false;
+    const u8 byte = g_ring[g_ring_tail & kRingMask];
+    const u64 reset_at = __atomic_load_n(&g_reset_at, __ATOMIC_ACQUIRE);
+    if (reset_at != g_keys_reset && g_ring_tail >= reset_at)
+    {
+        for (u64& keys : g_reader_keys)
+            keys = 0;
+        g_popped_prefix = false;
+        g_keys_reset = reset_at;
+    }
+    const u8 key = static_cast<u8>((byte & ~kScanBreakBit) | (g_popped_prefix ? 0x80 : 0));
+    g_popped_prefix = byte == kScanExtendedPrefix;
+    if (!g_popped_prefix)
+    {
+        u64& keys = g_reader_keys[key >> 6];
+        const u64 bit = 1ULL << (key & 63);
+        const bool up = (byte & kScanBreakBit) != 0;
+        if (let_go != nullptr)
+            *let_go = up && (keys & bit) != 0;
+        if (up)
+            keys &= ~bit;
+        else if (reader)
+            keys |= bit;
+    }
+    *out = byte;
+    __atomic_store_n(&g_ring_tail, g_ring_tail + 1, __ATOMIC_RELEASE);
+    if (reader)
+        g_read_end = g_ring_tail;
+    return true;
+}
+
+// Whether a scan code waits for the reader; none does while a prompt has the
+// keys.
+bool ReaderHasScanCode()
+{
+    sync::SpinLockGuard guard{g_ring_pop_lock};
+    return !g_ring_captured && __atomic_load_n(&g_ring_head, __ATOMIC_ACQUIRE) != g_ring_tail;
+}
+
 constinit duetos::sched::WaitQueue g_readers{};
+
+void WakeReader()
+{
+    __atomic_fetch_add(&g_event_seq, 1, __ATOMIC_RELEASE);
+    duetos::sched::WaitQueueWakeOne(&g_readers);
+}
 
 // Lifetime stats — saturating per class BB. Note g_ring_head and
 // g_ring_tail above STAY plain u64: they're indexed with
@@ -221,12 +301,6 @@ bool InjectRingPop(KeyEvent* out)
 //     nothing (blocks) on pure modifier transitions or releases.
 // ---------------------------------------------------------------------------
 
-constexpr u8 kScanExtendedPrefix = 0xE0;
-constexpr u8 kScanBreakBit = 0x80;
-constexpr u8 kScanLShift = 0x2A;
-constexpr u8 kScanRShift = 0x36;
-constexpr u8 kScanCapsLock = 0x3A;
-
 // Active layout (keymaps.h): one pointer, so a layout switch on another CPU
 // is seen whole. Swappable at runtime via Ps2KeyboardSetLayout.
 constinit const Keymap* g_keymap = &kKeymapDefault;
@@ -245,18 +319,17 @@ constinit const Keymap* g_keymap = &kKeymapDefault;
 // decoders below, which run on the single keyboard-reader task.
 constinit Ps2ModifierState g_mods{};
 constinit bool g_extended_pending = false;
-constinit HeldKeys g_held_keys{}; // reader task only, by scan code
+// By scan code, with bit 7 for the keys after the 0xE0 prefix. Guarded by
+// g_ring_pop_lock: a prompt forgets the keys that go up there (LetGoForReader).
+constinit HeldKeys g_held_keys{};
 
-// A reset keyboard never sends the releases of the keys that were down. Every
-// bring-up records in g_reset_at where its bytes start in the scan-code ring.
-// The reader task still decodes the bytes before that position, typed before
-// the reset, and releases what is held before the first byte after them.
+// The reader task still decodes the bytes before g_reset_at, typed before the
+// reset, and releases what is held before the first byte after them.
 // g_reset_done is the reader's: the position it has dealt with. g_scan_again
 // too: the scan code (0 = none) that waits for those releases.
 // GAP: a second bring-up before the reader is past the first one's position
 // replaces it, so keys typed between the two are decoded with the older state
 // - revisit if resets can follow each other that closely.
-constinit u64 g_reset_at = 0;
 constinit u64 g_reset_done = 0;
 constinit u8 g_scan_again = 0;
 
@@ -610,10 +683,10 @@ void IrqHandler()
 
         // Ring is full iff (head - tail) == size. In that case the
         // Drop the incoming byte rather than advancing tail: the IRQ is
-        // the sole producer and the reader is the sole consumer, so
-        // neither side writes the other's cursor. Advancing tail here
-        // would race a reader on a different CPU even with local IRQs
-        // masked.
+        // the sole producer and writes only the head. The tail belongs to
+        // the consumers (the reader task and the image guard's prompt),
+        // which g_ring_pop_lock serialises; this handler does not take
+        // that lock, so advancing the tail here would race them.
         if (g_ring_head - __atomic_load_n(&g_ring_tail, __ATOMIC_ACQUIRE) >= kRingSize)
         {
             // Once-warn: dropping scan codes is a real bug (consumer
@@ -631,8 +704,7 @@ void IrqHandler()
 
     // Wake any reader parked on the queue. WaitQueueWakeOne sets
     // need_resched, so the IRQ dispatcher will Schedule() after EOI.
-    __atomic_fetch_add(&g_event_seq, 1, __ATOMIC_RELEASE);
-    duetos::sched::WaitQueueWakeOne(&g_readers);
+    WakeReader();
 }
 
 } // namespace
@@ -766,12 +838,9 @@ u8 Ps2KeyboardRead()
         // Before the look at the rings. Masking interrupts here would only
         // hold off a producer on this CPU, and most of them run on others.
         const u64 observed_seq = __atomic_load_n(&g_event_seq, __ATOMIC_ACQUIRE);
-        if (__atomic_load_n(&g_ring_head, __ATOMIC_ACQUIRE) != g_ring_tail)
-        {
-            const u8 byte = g_ring[g_ring_tail & kRingMask];
-            __atomic_store_n(&g_ring_tail, g_ring_tail + 1, __ATOMIC_RELEASE);
+        u8 byte = 0;
+        if (RingPop(&byte, true))
             return byte;
-        }
         {
             sync::SpinLockGuard guard{g_inject_lock};
             if (!InjectRingEmpty())
@@ -859,21 +928,11 @@ char Ps2KeyboardReadChar()
     }
 }
 
-char Ps2KeyboardTryReadChar()
+namespace
 {
-    // Non-blocking single-step of the scan-code decoder. If the
-    // ring is empty, return 0 without touching state. If a byte
-    // is pending but it's a modifier / release / unmapped key,
-    // consume it and still return 0 — the caller's next poll will
-    // try the following byte. Only a genuine printable keypress
-    // returns a non-zero char.
-    if (__atomic_load_n(&g_ring_head, __ATOMIC_ACQUIRE) == g_ring_tail)
-    {
-        return 0;
-    }
-    const u8 sc = g_ring[g_ring_tail & kRingMask];
-    __atomic_store_n(&g_ring_tail, g_ring_tail + 1, __ATOMIC_RELEASE);
 
+char DecodeAtPrompt(u8 sc)
+{
     if (sc == kScanExtendedPrefix)
     {
         g_extended_pending = true;
@@ -884,6 +943,19 @@ char Ps2KeyboardTryReadChar()
     if (g_extended_pending)
     {
         g_extended_pending = false;
+        // A modifier that goes up at the prompt must not stay down for the
+        // reader task afterwards.
+        if (code == kScanExtRCtrl)
+            g_mods.Set(kPs2ModRCtrl, !released);
+        else if (code == kScanExtRAlt)
+            g_mods.Set(kPs2ModRAlt, !released);
+        else if (code == kScanExtMetaLeft || code == kScanExtMetaRight)
+            g_mods.Set(code == kScanExtMetaLeft ? kPs2ModLMeta : kPs2ModRMeta, !released);
+        return 0;
+    }
+    if (code == kScanLCtrl || code == kScanLAlt)
+    {
+        g_mods.Set(code == kScanLCtrl ? kPs2ModLCtrl : kPs2ModLAlt, !released);
         return 0;
     }
     if (code == kScanLShift || code == kScanRShift)
@@ -904,9 +976,53 @@ char Ps2KeyboardTryReadChar()
     return KeymapGlyph(*g_keymap, code, g_mods.Shift(), g_mods.RightAlt(), CapsLockOn());
 }
 
+void LetGoForReader(u8 code, bool extended);
+
+} // namespace
+
+char Ps2KeyboardTryReadChar()
+{
+    // Non-blocking single-step of the scan-code decoder. If the
+    // ring is empty, return 0 without touching state. If a byte
+    // is pending but it's a modifier / release / unmapped key,
+    // consume it and still return 0 — the caller's next poll will
+    // try the following byte. Only a genuine printable keypress
+    // returns a non-zero char.
+    u8 sc = 0;
+    bool let_go = false;
+    if (!RingPop(&sc, false, &let_go))
+    {
+        return 0;
+    }
+    const bool extended = g_extended_pending;
+    const char c = DecodeAtPrompt(sc);
+    if (let_go)
+        LetGoForReader(static_cast<u8>(sc & ~kScanBreakBit), extended);
+    return c;
+}
+
 bool Ps2KeyboardRawPending()
 {
     return __atomic_load_n(&g_ring_head, __ATOMIC_ACQUIRE) != __atomic_load_n(&g_ring_tail, __ATOMIC_ACQUIRE);
+}
+
+void Ps2KeyboardCaptureBegin()
+{
+    sync::SpinLockGuard guard{g_ring_pop_lock};
+    g_ring_captured = true;
+}
+
+void Ps2KeyboardCaptureEnd()
+{
+    // What is left was typed at the prompt; decode it so that no modifier
+    // stays down, and drop it.
+    while (Ps2KeyboardRawPending())
+        (void)Ps2KeyboardTryReadChar();
+    {
+        sync::SpinLockGuard guard{g_ring_pop_lock};
+        g_ring_captured = false;
+    }
+    WakeReader(); // a byte may have come in since
 }
 
 namespace
@@ -982,11 +1098,63 @@ u16 TranslateFKey(u8 code)
 // The next scan code, or 0 when none waits.
 u8 TryReadScanCode()
 {
-    if (__atomic_load_n(&g_ring_head, __ATOMIC_ACQUIRE) == g_ring_tail)
-        return 0;
-    const u8 byte = g_ring[g_ring_tail & kRingMask];
-    __atomic_store_n(&g_ring_tail, g_ring_tail + 1, __ATOMIC_RELEASE);
-    return byte;
+    u8 byte = 0;
+    return RingPop(&byte, true) ? byte : u8(0);
+}
+
+// g_held_keys under its lock.
+u16 HeldPress(u8 key, u16 code)
+{
+    sync::SpinLockGuard guard{g_ring_pop_lock};
+    return g_held_keys.Press(key, code);
+}
+
+u16 HeldRelease(u8 key)
+{
+    sync::SpinLockGuard guard{g_ring_pop_lock};
+    return g_held_keys.Release(key);
+}
+
+void HeldTrack(u8 key, u16 code, bool released)
+{
+    sync::SpinLockGuard guard{g_ring_pop_lock};
+    g_held_keys.Track(key, code, released);
+}
+
+u16 HeldReleaseAny()
+{
+    sync::SpinLockGuard guard{g_ring_pop_lock};
+    return g_held_keys.ReleaseAny();
+}
+
+// A key that was down when the prompt took the keyboard went up. The programs
+// saw it go down, so they get the release, as they do from a USB keyboard
+// (HidKeyboardDiffAndInject). What was pressed at the prompt stays there. The
+// code is the one its press sent; a modifier has none, the event then carries
+// the modifiers that are left.
+void LetGoForReader(u8 code, bool extended)
+{
+    KeyEvent ev{};
+    ev.is_release = true;
+    ev.modifiers = CurrentModifiers();
+    const u16 pressed = HeldRelease(static_cast<u8>(extended ? code | kScanBreakBit : code));
+    if (pressed != kKeyNone)
+        ev.code = pressed;
+    else if (extended)
+        ev.code = TranslateExtendedScan(code);
+    else if (code == kScanEscape)
+        ev.code = kKeyEsc;
+    else if (code == kScanBackspace)
+        ev.code = kKeyBackspace;
+    else if (code == kScanTab)
+        ev.code = kKeyTab;
+    else if (code == kScanEnter)
+        ev.code = kKeyEnter;
+    else if (const u16 fkey = TranslateFKey(code); fkey != kKeyNone)
+        ev.code = fkey;
+    else
+        ev.code = static_cast<u8>(KeymapGlyph(*g_keymap, code, g_mods.Shift(), g_mods.RightAlt(), CapsLockOn()));
+    KeyboardInjectEvent(ev);
 }
 
 // The next event of the two rings. Waits for one, unless `empty` is given:
@@ -1001,8 +1169,7 @@ KeyEvent ReadKeyRings(bool* empty)
         // byte therefore waits for at most one injected event, however
         // fast an injector refills its ring.
         {
-            const bool ps2_turn =
-                g_inject_served_last && __atomic_load_n(&g_ring_head, __ATOMIC_ACQUIRE) != g_ring_tail;
+            const bool ps2_turn = g_inject_served_last && ReaderHasScanCode();
             KeyEvent injected{};
             if (g_scan_again == 0 && !ps2_turn && InjectRingPop(&injected))
             {
@@ -1032,11 +1199,11 @@ KeyEvent ReadKeyRings(bool* empty)
         // every held key is released, one per call. Looked at after the read,
         // because the reset can come while the reader sleeps.
         const u64 reset_at = __atomic_load_n(&g_reset_at, __ATOMIC_ACQUIRE);
-        if (reset_at != g_reset_done && g_ring_tail > reset_at)
+        if (reset_at != g_reset_done && g_read_end > reset_at)
         {
             g_mods = {};
             g_extended_pending = false;
-            const u16 held = g_held_keys.ReleaseAny();
+            const u16 held = HeldReleaseAny();
             if (held != kKeyNone)
             {
                 g_scan_again = sc;
@@ -1096,7 +1263,7 @@ KeyEvent ReadKeyRings(bool* empty)
                 continue; // unmapped extended key — drop
             }
             // Bit 7, which a key's own code never has, tells it from the keypad key with the same code.
-            g_held_keys.Track(static_cast<u8>(code | kScanBreakBit), extended, released);
+            HeldTrack(static_cast<u8>(code | kScanBreakBit), extended, released);
             ev.code = extended;
             ev.modifiers = (extended == kKeyDelete) ? DeleteModifiers() : CurrentModifiers();
             // Ctrl+Alt+Del is the Secure Attention Key, never a Delete key.
@@ -1149,7 +1316,7 @@ KeyEvent ReadKeyRings(bool* empty)
             named = kKeyEnter;
         if (named != kKeyNone)
         {
-            g_held_keys.Track(code, named, released);
+            HeldTrack(code, named, released);
             ev.code = named;
             ev.modifiers = CurrentModifiers();
             return ev;
@@ -1172,12 +1339,12 @@ KeyEvent ReadKeyRings(bool* empty)
         u16 key = static_cast<u8>(glyph);
         if (released)
         {
-            const u16 pressed = g_held_keys.Release(code);
+            const u16 pressed = HeldRelease(code);
             key = pressed != kKeyNone ? pressed : key;
         }
         else if (key != kKeyNone)
         {
-            const u16 other = g_held_keys.Press(code, key);
+            const u16 other = HeldPress(code, key);
             if (other != kKeyNone)
             {
                 key = other;
@@ -1279,8 +1446,7 @@ void KeyboardInjectEvent(const KeyEvent& ev)
     {
         duetos::core::InputActivityStamp();
     }
-    __atomic_fetch_add(&g_event_seq, 1, __ATOMIC_RELEASE);
-    duetos::sched::WaitQueueWakeOne(&g_readers);
+    WakeReader();
 }
 
 void KeyboardUnreadEvent(const KeyEvent& ev)

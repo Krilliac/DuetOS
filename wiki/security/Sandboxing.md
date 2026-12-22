@@ -118,7 +118,9 @@ the budget.
 `Process::tick_budget` caps how many 100 Hz timer ticks a process's
 tasks can be Running. The timer IRQ bumps `ticks_used` for the
 currently-running task's process; when it exhausts the budget, the
-process is marked dead.
+process is marked dead. Ticks that a task spends waiting in the image
+guard's prompt are not counted: that time is the user's. See
+[Security Exceptions](Security-Exceptions.md).
 
 ## What This Composes Against
 

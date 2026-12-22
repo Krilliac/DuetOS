@@ -20,6 +20,7 @@
 #include "drivers/input/held_keys.h"
 #include "drivers/input/ps2kbd.h"
 #include "drivers/input/secure_attention_key.h"
+#include "sync/spinlock.h"
 
 #include <deque>
 #include <initializer_list>
@@ -38,6 +39,15 @@ namespace duetos::arch
 void Cli() {}
 void Sti() {}
 } // namespace duetos::arch
+
+namespace duetos::sync
+{
+IrqFlags SpinLockAcquire(SpinLock&)
+{
+    return IrqFlags{0};
+}
+void SpinLockRelease(SpinLock&, IrqFlags) {}
+} // namespace duetos::sync
 
 namespace duetos::drivers::input
 {
@@ -58,7 +68,6 @@ const Keymap* g_keymap = &g_test_keymap;
 bool g_extended_pending = false;
 Ps2ModifierState g_mods{};
 HeldKeys g_held_keys{};
-u64 g_reset_at = 0;
 u64 g_reset_done = 0;
 u8 g_scan_again = 0;
 SakFilter g_sak{};
@@ -67,10 +76,9 @@ KeyEvent g_unread_event{};
 bool g_unread_pending = false;
 #include "lg_ps2_ahead.inc"
 
-constexpr u64 kRingMask = 63;
-u8 g_ring[64] = {};
-u64 g_ring_head = 0;
-u64 g_ring_tail = 0;
+#include "lg_ps2_ring.inc"
+#include "lg_ps2_ring_pop.inc"
+#include "lg_ps2_held.inc"
 
 std::deque<KeyEvent> g_inject;
 
@@ -131,6 +139,11 @@ namespace
 } // namespace
 
 #include "lg_ps2_read_char.inc"
+namespace
+{
+#include "lg_ps2_decode_at_prompt.inc"
+void LetGoForReader(u8, bool) {} // test_ps2_prompt_capture.cpp
+} // namespace
 #include "lg_ps2_try_read_char.inc"
 namespace
 {

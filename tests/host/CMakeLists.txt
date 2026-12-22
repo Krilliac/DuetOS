@@ -7091,7 +7091,7 @@ if(NOT MSVC)
     file(
         CONFIGURE
         OUTPUT "${_gp_shim}/arch/x86_64/cpu.h"
-        CONTENT "#pragma once\n#include \"util/types.h\"\nnamespace duetos::arch\n{\nu8 Inb(u16 port);\n}\n"
+        CONTENT "#pragma once\n#include \"util/types.h\"\nnamespace duetos::arch\n{\nu8 Inb(u16 port);\nu64 ReadRflags();\nvoid Cli();\nvoid Sti();\n}\n"
         @ONLY
     )
     add_host_test(guard_prompt_gp)
@@ -7099,11 +7099,17 @@ if(NOT MSVC)
     target_include_directories(test_guard_prompt_gp BEFORE PRIVATE "${_gp_shim}")
     host_kernel_function(guard_prompt_gp security/guard.cpp "void WriteImageName" gp_write_image_name)
     host_kernel_function(guard_prompt_gp security/guard.cpp "void FlushPromptInput" gp_flush_prompt_input)
+    host_kernel_function(guard_prompt_gp security/guard.cpp "void ShowPromptDecision" gp_show_prompt_decision)
     host_kernel_function(guard_prompt_gp security/guard.cpp "PromptChoice PromptUser" gp_prompt_user)
     host_kernel_function(guard_prompt_gp arch/x86_64/serial.cpp "void RxFill" gp_rx_fill)
     host_kernel_function(guard_prompt_gp arch/x86_64/serial.cpp "i32 RxNext" gp_rx_next)
     host_kernel_function(guard_prompt_gp arch/x86_64/serial.cpp "void RxPump" gp_rx_pump)
     host_kernel_function(guard_prompt_gp arch/x86_64/serial.cpp "i32 SerialRxTake" gp_serial_rx_take)
+    host_kernel_function(guard_prompt_gp security/guard.cpp "bool GuardPromptActive" gp_prompt_active)
+    host_kernel_function(guard_prompt_gp security/guard.cpp "void GuardPromptHoldOffRaise" gp_hold_off_raise)
+    host_kernel_function(guard_prompt_gp security/guard.cpp "bool GuardPromptHoldOffBegin" gp_hold_off_begin)
+    host_kernel_function(guard_prompt_gp security/guard.cpp "void GuardPromptHoldOffEnd" gp_hold_off_end)
+    host_kernel_function(guard_prompt_gp security/broker.cpp "PromptResult RunPrompt" gp_broker_run_prompt)
     host_kernel_function(guard_prompt_gp arch/x86_64/serial.cpp "i32 SerialReadByteNonblocking" gp_serial_read_byte)
     host_kernel_function(guard_prompt_gp arch/x86_64/serial.cpp "void SerialRxCaptureBegin" gp_serial_capture_begin)
     host_kernel_function(guard_prompt_gp arch/x86_64/serial.cpp "void SerialRxCaptureEnd" gp_serial_capture_end)
@@ -7114,6 +7120,8 @@ if(NOT MSVC)
     foreach(_gp_mirror
             "constexpr u64 kPromptTimeoutSecs = 10;"
             "constexpr u64 kPromptIdleTicks = 100;"
+            "constexpr u64 kPromptDecisionTicks = 40;"
+            "constexpr u64 kProgramPromptQuietTicks = 30 * ::duetos::time::kTickHz;"
             "enum class PromptChoice : u8\n{\n    Deny,\n    AllowOnce,\n    AllowAlways,\n};")
         string(FIND "${_gp_guard_src}" "${_gp_mirror}" _gp_at)
         if(_gp_at LESS 0)
@@ -9854,11 +9862,15 @@ if(NOT MSVC)
 endif()
 fuvm_extract_span(lg_ps2_modifiers drivers/input/ps2kbd.cpp "constexpr u8 kScanExtendedPrefix = 0xE0;" "constexpr u8 kScanCapsLock = 0x3A;" lg_ps2_scan_consts_a)
 fuvm_extract_span(lg_ps2_modifiers drivers/input/ps2kbd.cpp "constexpr u8 kScanLCtrl = 0x1D;" "constexpr u8 kScanExtMetaRight = 0x5C;" lg_ps2_scan_consts_b)
+fuvm_extract_span(lg_ps2_modifiers drivers/input/ps2kbd.cpp "constexpr u64 kRingSize = 64;" "constinit u64 g_ring_tail = 0; // read cursor (task)" lg_ps2_ring)
+fuvm_extract_span(lg_ps2_modifiers drivers/input/ps2kbd.cpp "constinit sync::SpinLock g_ring_pop_lock{};" "    return !g_ring_captured && __atomic_load_n(&g_ring_head, __ATOMIC_ACQUIRE) != g_ring_tail;\n}" lg_ps2_ring_pop)
+fuvm_extract_span(lg_ps2_modifiers drivers/input/ps2kbd.cpp "// g_held_keys under its lock." "    return g_held_keys.ReleaseAny();\n}" lg_ps2_held)
 host_kernel_function(lg_ps2_modifiers drivers/input/ps2kbd.cpp "u8 CurrentModifiers" lg_ps2_current_modifiers)
 host_kernel_function(lg_ps2_modifiers drivers/input/ps2kbd.cpp "u8 DeleteModifiers" lg_ps2_delete_modifiers)
 host_kernel_function(lg_ps2_modifiers drivers/input/ps2kbd.cpp "u16 TranslateExtendedScan" lg_ps2_translate_ext)
 host_kernel_function(lg_ps2_modifiers drivers/input/ps2kbd.cpp "u16 TranslateFKey" lg_ps2_translate_fkey)
 host_kernel_function(lg_ps2_modifiers drivers/input/ps2kbd.cpp "char Ps2KeyboardReadChar" lg_ps2_read_char)
+host_kernel_function(lg_ps2_modifiers drivers/input/ps2kbd.cpp "char DecodeAtPrompt" lg_ps2_decode_at_prompt)
 host_kernel_function(lg_ps2_modifiers drivers/input/ps2kbd.cpp "char Ps2KeyboardTryReadChar" lg_ps2_try_read_char)
 fuvm_extract_span(lg_ps2_modifiers drivers/input/ps2kbd.cpp "constexpr u32 kAheadSize = 128;" "constinit u32 g_ahead_count = 0;" lg_ps2_ahead)
 host_kernel_function(lg_ps2_modifiers drivers/input/ps2kbd.cpp "KeyEvent ReadKeyRings" lg_ps2_read_key_rings)
@@ -9930,8 +9942,11 @@ endif()
 fuvm_extract_span(lg_ps2_inject_fairness drivers/input/ps2kbd.cpp "constexpr u8 kScanExtendedPrefix = 0xE0;" "constexpr u8 kScanCapsLock = 0x3A;" lg_fair_scan_consts_a)
 fuvm_extract_span(lg_ps2_inject_fairness drivers/input/ps2kbd.cpp "constexpr u8 kScanLCtrl = 0x1D;" "constexpr u8 kScanExtMetaRight = 0x5C;" lg_fair_scan_consts_b)
 fuvm_extract_span(lg_ps2_inject_fairness drivers/input/ps2kbd.cpp "constexpr u64 kRingSize = 64;" "constinit u64 g_ring_tail = 0; // read cursor (task)" lg_fair_scan_ring)
+fuvm_extract_span(lg_ps2_inject_fairness drivers/input/ps2kbd.cpp "constinit sync::SpinLock g_ring_pop_lock{};" "    return !g_ring_captured && __atomic_load_n(&g_ring_head, __ATOMIC_ACQUIRE) != g_ring_tail;\n}" lg_fair_ring_pop)
+fuvm_extract_span(lg_ps2_inject_fairness drivers/input/ps2kbd.cpp "// g_held_keys under its lock." "    return g_held_keys.ReleaseAny();\n}" lg_fair_held)
 fuvm_extract_span(lg_ps2_inject_fairness drivers/input/ps2kbd.cpp "constexpr u64 kInjectRingSize = 32;" "    ++g_inject_tail;\n    return true;\n}" lg_fair_inject_ring)
 host_kernel_function(lg_ps2_inject_fairness drivers/input/ps2kbd.cpp "u8 Ps2KeyboardRead" lg_fair_ps2_read)
+host_kernel_function(lg_ps2_inject_fairness drivers/input/ps2kbd.cpp "void WakeReader" lg_fair_wake_reader)
 host_kernel_function(lg_ps2_inject_fairness drivers/input/ps2kbd.cpp "u8 CurrentModifiers" lg_fair_current_modifiers)
 host_kernel_function(lg_ps2_inject_fairness drivers/input/ps2kbd.cpp "u8 DeleteModifiers" lg_fair_delete_modifiers)
 host_kernel_function(lg_ps2_inject_fairness drivers/input/ps2kbd.cpp "u16 TranslateExtendedScan" lg_fair_translate_ext)
@@ -9952,9 +9967,12 @@ target_link_libraries(test_ps2_reader_wakeup PRIVATE Threads::Threads)
 if(NOT MSVC)
     target_compile_options(test_ps2_reader_wakeup PRIVATE -Wno-unused-const-variable -Wno-unused-variable -Wno-unused-function)
 endif()
+fuvm_extract_span(ps2_reader_wakeup drivers/input/ps2kbd.cpp "constexpr u8 kScanExtendedPrefix = 0xE0;" "constexpr u8 kScanCapsLock = 0x3A;" ps2_wake_scan_consts)
 fuvm_extract_span(ps2_reader_wakeup drivers/input/ps2kbd.cpp "constexpr u16 kDataPort = 0x60;" "constexpr u16 kStatusPort = 0x64;" ps2_wake_ports)
 fuvm_extract_span(ps2_reader_wakeup drivers/input/ps2kbd.cpp "constexpr u8 kStatusOutputFull = 1U << 0;" "constexpr u8 kStatusMouseData = 1U << 5;" ps2_wake_status)
 fuvm_extract_span(ps2_reader_wakeup drivers/input/ps2kbd.cpp "constexpr u64 kRingSize = 64;" "constinit u64 g_ring_tail = 0; // read cursor (task)" ps2_wake_ring)
+fuvm_extract_span(ps2_reader_wakeup drivers/input/ps2kbd.cpp "constinit sync::SpinLock g_ring_pop_lock{};" "    return !g_ring_captured && __atomic_load_n(&g_ring_head, __ATOMIC_ACQUIRE) != g_ring_tail;\n}" ps2_wake_ring_pop)
+host_kernel_function(ps2_reader_wakeup drivers/input/ps2kbd.cpp "void WakeReader" ps2_wake_wake_reader)
 fuvm_extract_span(ps2_reader_wakeup drivers/input/ps2kbd.cpp "constinit util::SatU64 g_irqs_seen = 0;" "constinit util::SatU64 g_bytes_dropped = 0;" ps2_wake_stats)
 fuvm_extract_span(ps2_reader_wakeup drivers/input/ps2kbd.cpp "constinit bool g_command_waiting = false;" "constexpr u8 kKbdResend = 0xFE;" ps2_wake_command_state)
 fuvm_extract_span(ps2_reader_wakeup drivers/input/ps2kbd.cpp "constexpr u64 kInjectRingSize = 32;" "    ++g_inject_tail;\n    return true;\n}" ps2_wake_inject)
@@ -12800,6 +12818,9 @@ target_sources(
 )
 fuvm_extract_span(keyboard_altgr_layouts drivers/input/ps2kbd.cpp "constexpr u8 kScanExtendedPrefix = 0xE0;" "constexpr u8 kScanCapsLock = 0x3A;" altgr_scan_consts_a)
 fuvm_extract_span(keyboard_altgr_layouts drivers/input/ps2kbd.cpp "constexpr u8 kScanLCtrl = 0x1D;" "constexpr u8 kScanExtMetaRight = 0x5C;" altgr_scan_consts_b)
+fuvm_extract_span(keyboard_altgr_layouts drivers/input/ps2kbd.cpp "constexpr u64 kRingSize = 64;" "constinit u64 g_ring_tail = 0; // read cursor (task)" altgr_ring)
+fuvm_extract_span(keyboard_altgr_layouts drivers/input/ps2kbd.cpp "constinit sync::SpinLock g_ring_pop_lock{};" "    return !g_ring_captured && __atomic_load_n(&g_ring_head, __ATOMIC_ACQUIRE) != g_ring_tail;\n}" altgr_ring_pop)
+fuvm_extract_span(keyboard_altgr_layouts drivers/input/ps2kbd.cpp "// g_held_keys under its lock." "    return g_held_keys.ReleaseAny();\n}" altgr_held)
 host_kernel_function(keyboard_altgr_layouts drivers/input/ps2kbd.cpp "u8 CurrentModifiers" altgr_current_modifiers)
 host_kernel_function(keyboard_altgr_layouts drivers/input/ps2kbd.cpp "u8 DeleteModifiers" altgr_delete_modifiers)
 host_kernel_function(keyboard_altgr_layouts drivers/input/ps2kbd.cpp "u16 TranslateExtendedScan" altgr_translate_ext)
@@ -12845,9 +12866,12 @@ target_sources(
 fuvm_extract_span(keyboard_leds drivers/input/ps2kbd.cpp "constexpr u16 kDataPort = 0x60;" "constexpr u16 kStatusPort = 0x64;" leds_ports)
 fuvm_extract_span(keyboard_leds drivers/input/ps2kbd.cpp "constexpr u8 kStatusOutputFull = 1U << 0;" "constexpr u8 kStatusMouseData = 1U << 5;" leds_status)
 fuvm_extract_span(keyboard_leds drivers/input/ps2kbd.cpp "constexpr u64 kRingSize = 64;" "constinit u64 g_ring_tail = 0; // read cursor (task)" leds_ring)
+fuvm_extract_span(keyboard_leds drivers/input/ps2kbd.cpp "constinit sync::SpinLock g_ring_pop_lock{};" "    return !g_ring_captured && __atomic_load_n(&g_ring_head, __ATOMIC_ACQUIRE) != g_ring_tail;\n}" leds_ring_pop)
+fuvm_extract_span(keyboard_leds drivers/input/ps2kbd.cpp "// g_held_keys under its lock." "    return g_held_keys.ReleaseAny();\n}" leds_held)
 fuvm_extract_span(keyboard_leds drivers/input/ps2kbd.cpp "constexpr u8 kScanExtendedPrefix = 0xE0;" "constexpr u8 kScanCapsLock = 0x3A;" leds_scan_consts_a)
 fuvm_extract_span(keyboard_leds drivers/input/ps2kbd.cpp "constexpr u8 kScanLCtrl = 0x1D;" "constexpr u8 kScanExtMetaRight = 0x5C;" leds_scan_consts_b)
 fuvm_extract_span(keyboard_leds drivers/input/ps2kbd.cpp "constinit bool g_command_waiting = false;" "constexpr u8 kKbdResend = 0xFE;" leds_command_state)
+host_kernel_function(keyboard_leds drivers/input/ps2kbd.cpp "void WakeReader" leds_wake_reader)
 host_kernel_function(keyboard_leds drivers/input/ps2kbd.cpp "void IrqHandler" leds_irq_handler)
 host_kernel_function(keyboard_leds drivers/input/ps2kbd.cpp "u8 CurrentModifiers" leds_current_modifiers)
 host_kernel_function(keyboard_leds drivers/input/ps2kbd.cpp "u8 DeleteModifiers" leds_delete_modifiers)
@@ -13130,13 +13154,11 @@ endif()
 add_host_test(cursor_present)
 target_sources(test_cursor_present PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/cursor.cpp")
 
-# g-svga2: the guard prompt and the boot splash draw outside the compositor
-# and must tell a present-hook adapter themselves.
+# g-svga2: the boot splash draws outside the compositor and must tell a
+# present-hook adapter itself. (The guard prompt: desktop_compose_screen.)
 add_host_test(direct_draw_present)
 target_compile_definitions(test_direct_draw_present PRIVATE DUETOS_HOST_TEST=1)
 target_sources(test_direct_draw_present PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/splash.cpp")
-host_kernel_function(direct_draw_present security/guard.cpp "void DrawModal" ddp_draw_modal)
-host_kernel_function(direct_draw_present security/guard.cpp "void DrawModalDecision" ddp_draw_modal_decision)
 
 # s-lease-unmap: a refused unmap never frees memory.
 # The production io_uring.cpp over a page-table model that refuses leased pages, and the part of execve that drops the
@@ -14610,6 +14632,9 @@ endif()
 fuvm_extract_span(shell_local_interrupt drivers/input/ps2kbd.cpp "constexpr u8 kScanExtendedPrefix = 0xE0;" "constexpr u8 kScanCapsLock = 0x3A;" sli_scan_consts_a)
 fuvm_extract_span(shell_local_interrupt drivers/input/ps2kbd.cpp "constexpr u8 kScanLCtrl = 0x1D;" "constexpr u8 kScanExtMetaRight = 0x5C;" sli_scan_consts_b)
 fuvm_extract_span(shell_local_interrupt drivers/input/ps2kbd.cpp "constexpr u64 kRingSize = 64;" "constinit u64 g_ring_tail = 0; // read cursor (task)" sli_scan_ring)
+fuvm_extract_span(shell_local_interrupt drivers/input/ps2kbd.cpp "constinit sync::SpinLock g_ring_pop_lock{};" "    return !g_ring_captured && __atomic_load_n(&g_ring_head, __ATOMIC_ACQUIRE) != g_ring_tail;\n}" sli_ring_pop)
+fuvm_extract_span(shell_local_interrupt drivers/input/ps2kbd.cpp "// g_held_keys under its lock." "    return g_held_keys.ReleaseAny();\n}" sli_held)
+host_kernel_function(shell_local_interrupt drivers/input/ps2kbd.cpp "void WakeReader" sli_wake_reader)
 fuvm_extract_span(shell_local_interrupt drivers/input/ps2kbd.cpp "constexpr u64 kInjectRingSize = 32;" "    ++g_inject_tail;\n    return true;\n}" sli_inject_ring)
 host_kernel_function(shell_local_interrupt drivers/input/ps2kbd.cpp "u8 Ps2KeyboardRead" sli_ps2_read)
 host_kernel_function(shell_local_interrupt drivers/input/ps2kbd.cpp "u8 CurrentModifiers" sli_current_modifiers)
@@ -14654,3 +14679,95 @@ host_kernel_function(shell_pipeline_interrupt shell/shell_dispatch.cpp "void Kil
 host_kernel_function(shell_pipeline_interrupt shell/shell_dispatch.cpp "bool DrainPipeToBufferOrConsole" spi_drain)
 host_kernel_function(shell_pipeline_interrupt shell/shell_dispatch.cpp "void WaitForPipelineChildren" spi_wait)
 host_kernel_function(shell_pipeline_interrupt shell/shell_dispatch.cpp "void ExecuteMultiAbiPipeline" spi_execute)
+
+# n-audit-screen: the whole shipped framebuffer.cpp over exact-size surfaces
+# (framebuffer_surface_fixture.h), with the shipped DesktopCompose and image
+# guard prompt on top (desktop_compose_fixture.h).
+if(NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+    foreach(_nas framebuffer_damage_bounds desktop_compose_screen guard_prompt_race)
+        add_host_test(${_nas})
+        target_include_directories(test_${_nas} BEFORE PRIVATE "${CMAKE_SOURCE_DIR}/../fuzz/host_shim")
+        target_compile_definitions(test_${_nas} PRIVATE DUETOS_HOST_TEST=1 DUETOS_HOST_SIMD_ROWS=1)
+        target_link_libraries(test_${_nas} PRIVATE Threads::Threads)
+        target_sources(test_${_nas} PRIVATE
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/blend_rows.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/render_stats.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/font8x8.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/ttf.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/ttf_raster.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/glyph_cache.cpp"
+            "${CMAKE_CURRENT_SOURCE_DIR}/probe_fire_stub_lg.cpp"
+            "${CMAKE_CURRENT_SOURCE_DIR}/kernel_simd_host.cpp"
+            "${_c_simd_obj}")
+    endforeach()
+    foreach(_nas desktop_compose_screen guard_prompt_race)
+        target_sources(test_${_nas} PRIVATE
+            "${CMAKE_SOURCE_DIR}/../../kernel/security/guard_prompt_screen.cpp"
+            "${CMAKE_CURRENT_SOURCE_DIR}/desktop_compose_theme.cpp")
+    endforeach()
+    target_sources(test_guard_prompt_race PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/cursor.cpp")
+    target_include_directories(test_guard_prompt_race PRIVATE "${CMAKE_CURRENT_BINARY_DIR}") # the .inc files below
+    host_kernel_function(desktop_compose_screen drivers/video/widget.cpp "void DesktopCompose" dcf_desktop_compose)
+    host_kernel_function(desktop_compose_screen drivers/video/widget.cpp "void SetDisplayMode" dcf_set_display_mode)
+    host_kernel_function(desktop_compose_screen drivers/video/widget.cpp "bool DesktopOwnsScreen" dcf_desktop_owns_screen)
+    host_kernel_function(desktop_compose_screen security/login.cpp "void GuiRepaint" dcf_gui_repaint)
+    fuvm_extract_span(desktop_compose_screen drivers/input/ps2mouse.cpp "constexpr u64 kRingSize = 32;" "constinit CaptureButtons g_capture_buttons[2] = {};" dcf_mouse_ring)
+    host_kernel_function(desktop_compose_screen drivers/input/ps2mouse.cpp "bool CaptureLetsThroughLocked" dcf_mouse_capture)
+    host_kernel_function(desktop_compose_screen drivers/input/ps2mouse.cpp "bool PushPacketLocked" dcf_mouse_push)
+    host_kernel_function(desktop_compose_screen drivers/input/ps2mouse.cpp "void PointerCaptureBegin" dcf_mouse_capture_begin)
+    host_kernel_function(desktop_compose_screen drivers/input/ps2mouse.cpp "void PointerCaptureEnd" dcf_mouse_capture_end)
+    host_kernel_function(desktop_compose_screen drivers/input/ps2mouse.cpp "void MouseInjectPacket" dcf_mouse_inject)
+    host_kernel_function(desktop_compose_screen drivers/input/ps2mouse.cpp "bool Ps2MouseTryReadPacket" dcf_mouse_try_read)
+    host_kernel_function(desktop_compose_screen drivers/gpu/svga2.cpp "bool Svga2Poll" dcf_svga2_poll)
+    host_kernel_function(desktop_compose_screen drivers/gpu/svga2.cpp "bool Svga2SetEnabled" dcf_svga2_set_enabled)
+    host_kernel_function(desktop_compose_screen security/guard.cpp "const char* KindName" dcf_kind_name)
+    host_kernel_function(desktop_compose_screen security/guard.cpp "const char* VerdictName" dcf_verdict_name)
+    host_kernel_function(desktop_compose_screen security/guard.cpp "const char* FindingName" dcf_finding_name)
+    host_kernel_function(desktop_compose_screen security/guard.cpp "void ShowPromptDecision" dcf_show_prompt_decision)
+    host_kernel_function(desktop_compose_screen security/guard.cpp "void FlushPromptInput" dcf_flush_prompt_input)
+    host_kernel_function(desktop_compose_screen security/guard.cpp "PromptChoice PromptUser" dcf_prompt_user)
+    host_kernel_function(desktop_compose_screen security/guard.cpp "bool GuardPromptActive" dcf_prompt_active)
+    host_kernel_function(desktop_compose_screen security/guard.cpp "void GuardPromptHoldOffRaise" dcf_hold_off_raise)
+    host_kernel_function(desktop_compose_screen security/guard.cpp "bool GuardPromptHoldOffBegin" dcf_hold_off_begin)
+    host_kernel_function(desktop_compose_screen security/guard.cpp "void GuardPromptHoldOffEnd" dcf_hold_off_end)
+endif()
+
+# n-audit-screen: test_guard_prompt_gp, continued (fuvm_extract_span is defined
+# after its own block).
+if(NOT MSVC)
+    # What a timer tick charges to the program: OnApTimerTick and OnTimerTick.
+    fuvm_extract_span(guard_prompt_gp sched/sched.cpp "// IRQ context. The interrupted task consumes it only after its" "                SetNeedResched();\n            }\n        }" gp_ap_tick_charge)
+    fuvm_extract_span(guard_prompt_gp sched/sched.cpp "::duetos::diag::EventTrace(::duetos::diag::kEventIrq, 32," "            SetNeedResched();\n        }\n    }" gp_bsp_tick_charge)
+    host_kernel_function(guard_prompt_gp sched/sched.cpp "static inline bool TaskWaitsForUser" gp_task_waits)
+    fuvm_extract_span(guard_prompt_gp sched/sched.cpp "ScopedPromptWait::ScopedPromptWait()" "depth - 1, __ATOMIC_RELAXED);\n}" gp_prompt_wait)
+endif()
+
+# n-audit-screen: the image guard's prompt takes the PS/2 keys from the keyboard
+# reader. The shipped ring with both consumers, also on two threads.
+add_host_test(ps2_prompt_capture)
+target_link_libraries(test_ps2_prompt_capture PRIVATE Threads::Threads)
+if(NOT MSVC)
+    target_compile_options(test_ps2_prompt_capture PRIVATE -Wno-unused-const-variable -Wno-unused-variable -Wno-unused-function)
+endif()
+fuvm_extract_span(ps2_prompt_capture drivers/input/ps2kbd.cpp "constexpr u8 kScanExtendedPrefix = 0xE0;" "constexpr u8 kScanCapsLock = 0x3A;" ppc_scan_consts_a)
+fuvm_extract_span(ps2_prompt_capture drivers/input/ps2kbd.cpp "constexpr u8 kScanLCtrl = 0x1D;" "constexpr u8 kScanExtMetaRight = 0x5C;" ppc_scan_consts_b)
+fuvm_extract_span(ps2_prompt_capture drivers/input/ps2kbd.cpp "constexpr u64 kRingSize = 64;" "constinit u64 g_ring_tail = 0; // read cursor (task)" ppc_scan_ring)
+fuvm_extract_span(ps2_prompt_capture drivers/input/ps2kbd.cpp "constinit sync::SpinLock g_ring_pop_lock{};" "    return !g_ring_captured && __atomic_load_n(&g_ring_head, __ATOMIC_ACQUIRE) != g_ring_tail;\n}" ppc_ring_pop)
+fuvm_extract_span(ps2_prompt_capture drivers/input/ps2kbd.cpp "// g_held_keys under its lock." "    return g_held_keys.ReleaseAny();\n}" ppc_held)
+host_kernel_function(ps2_prompt_capture drivers/input/ps2kbd.cpp "void WakeReader" ppc_wake_reader)
+fuvm_extract_span(ps2_prompt_capture drivers/input/ps2kbd.cpp "constexpr u64 kInjectRingSize = 32;" "    ++g_inject_tail;\n    return true;\n}" ppc_inject_ring)
+host_kernel_function(ps2_prompt_capture drivers/input/ps2kbd.cpp "u8 Ps2KeyboardRead" ppc_ps2_read)
+host_kernel_function(ps2_prompt_capture drivers/input/ps2kbd.cpp "char DecodeAtPrompt" ppc_decode_at_prompt)
+fuvm_extract_span(ps2_prompt_capture drivers/input/ps2kbd.cpp "void LetGoForReader(u8 code, bool extended)\n{" "    KeyboardInjectEvent(ev);\n}" ppc_let_go)
+host_kernel_function(ps2_prompt_capture drivers/input/ps2kbd.cpp "char Ps2KeyboardTryReadChar" ppc_try_read_char)
+host_kernel_function(ps2_prompt_capture drivers/input/ps2kbd.cpp "bool Ps2KeyboardRawPending" ppc_raw_pending)
+host_kernel_function(ps2_prompt_capture drivers/input/ps2kbd.cpp "void Ps2KeyboardCaptureBegin" ppc_capture_begin)
+host_kernel_function(ps2_prompt_capture drivers/input/ps2kbd.cpp "void Ps2KeyboardCaptureEnd" ppc_capture_end)
+host_kernel_function(ps2_prompt_capture drivers/input/ps2kbd.cpp "u8 CurrentModifiers" ppc_current_modifiers)
+host_kernel_function(ps2_prompt_capture drivers/input/ps2kbd.cpp "u8 DeleteModifiers" ppc_delete_modifiers)
+host_kernel_function(ps2_prompt_capture drivers/input/ps2kbd.cpp "u16 TranslateExtendedScan" ppc_translate_ext)
+host_kernel_function(ps2_prompt_capture drivers/input/ps2kbd.cpp "u16 TranslateFKey" ppc_translate_fkey)
+host_kernel_function(ps2_prompt_capture drivers/input/ps2kbd.cpp "u8 TryReadScanCode" ppc_try_read_scan)
+host_kernel_function(ps2_prompt_capture drivers/input/ps2kbd.cpp "KeyEvent ReadKeyRings" ppc_read_key_rings)
+host_kernel_function(ps2_prompt_capture drivers/input/ps2kbd.cpp "KeyEvent Ps2KeyboardReadEvent" ppc_read_event)
+host_kernel_function(ps2_prompt_capture drivers/input/ps2kbd.cpp "void KeyboardInjectEvent" ppc_inject_event)

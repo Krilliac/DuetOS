@@ -219,10 +219,71 @@ input is a local session. The owning console is checked again at the
 moment of decision. A USB (boot report or NKRO), Bluetooth or virtio keyboard
 answers like the PS/2 one: while the prompt is up the shared delivery step
 (`HidKeyboardDeliverEvent`) offers each newly pressed ASCII key to `HidConsoleOfferChar` first, and a captured key never reaches the
-shell (`kernel/drivers/input/hid_console.h`). Only one prompt runs at a time; a
+shell (`kernel/drivers/input/hid_console.h`).
+PS/2 scan codes are captured the
+same way (`Ps2KeyboardCaptureBegin`): the keyboard reader task sees none until
+the prompt ends, and what is still queued then is dropped. A key that was down before and goes up at
+the prompt is released for the programs too; nothing else of what is typed there
+reaches them from a PS/2 keyboard. The pointer does not
+answer the prompt and does not work the desktop behind it either: from the
+prompt's start until the desktop is painted again, the queue that all pointer
+devices share (PS/2, USB, touch, tablet, virtio, Bluetooth, remote desktop)
+takes no packet (`PointerCaptureBegin` in `kernel/drivers/input/ps2mouse.h`).
+No click, drag or wheel turn is lost to the wrong window later: a button let go
+meanwhile is reported when the prompt ends, one pressed meanwhile counts only
+when it is pressed again. Only one prompt runs at a time; a
 second concurrent gate default-denies, so a key typed for the modal on screen
 cannot answer another image. Input buffered before the prompt (PS/2, COM1 and
 HID) is flushed.
+
+An answer counts only while the prompt can be read. The modal is a composed
+frame, painted under the compositor lock by the prompt's task or by whoever
+composes next, and from then on it holds the screen: no window, direct
+framebuffer write, scanout present or pointer move reaches the display until
+it closes (`kernel/security/guard_prompt_screen.h`). A panic screen and the
+login gate outrank it; the gate ends the prompt with a deny. When the display
+changes its mode or the adapter lost the pixels (SVGA II after DPMS), the modal
+is painted again, and keys typed in between do not count. Neither do keys typed
+while DPMS keeps the display dark or in the second after it wakes up: an answer
+belongs to one uninterrupted showing (`GuardPromptScreenEpoch` counts the DPMS
+changes, the lost pixels, the mode changes and the times the prompt lost the
+screen), and each new one starts the quiet second over, also when the prompt
+was painted again before its task looked. If the modal cannot be painted within the 10 s, or a local session has
+no framebuffer, the image is refused. The task only tries for the compositor
+lock and never blocks on it, because a gate can run on the boot task.
+
+A program's spawn or DLL load reaches the gate from a system call, which runs
+with interrupts off. The prompt turns them on for its wait: on the CPU that
+counts the ticks its 10 s would otherwise never pass. Where it must not (a
+spinlock is held, an interrupt frame) the image is refused at once with a log
+line. The broker's password prompt and the Ctrl+Alt+Del screen read the same
+keyboard, so while either is up an image that would need a prompt is refused
+(`GuardPromptHoldOffBegin`), and neither opens while the modal is up. A
+password prompt that falls due then is next: it waits for the one modal that is
+up, and no other opens before it (`GuardPromptHoldOffRaise`). A
+password prompt left open therefore refuses every image that is not clean.
+
+The time a program spends in the prompt is the user's, not the program's.
+Programs from Files, the browser and `peexec` have 10 s of CPU time in all
+(`kTickBudgetSandbox`), as long as the prompt's window, so the wait is charged
+neither to the budget nor to the CPU time that the process reads
+(`sched::ScopedPromptWait`).
+
+A program cannot keep the console with prompt after prompt. When one that a
+program raised ends without an allow (`n`, the timeout, a locked session), no
+program gets another for 30 s (`kProgramPromptQuietTicks`): its images are
+refused unseen, with a line in the serial log. That holds for all programs
+together, because a new process or a changed file would get around a limit per
+process or per digest. Images that the user starts from Files, the Start menu or
+the kernel shell are gated on a kernel task and always get their prompt. An
+allow starts no such period. Limits: a refused program also holds off the
+prompt of another program for those 30 s, and while a modal is up Ctrl+Alt+Del
+is still ignored; it works again when the modal ends, after 10 s at most.
+Pinned by
+`tests/host/test_desktop_compose_screen.cpp`,
+`tests/host/test_guard_prompt_gp.cpp` and, under ThreadSanitizer,
+`tests/host/test_guard_prompt_race.cpp`.
+
 Allow needs a sequence ordinary typing cannot produce: at least 1 s with
 no key at all (from the prompt appearing, and from every key since),
 then a lone `y` or `a`, then Enter with no key in between. Any other key

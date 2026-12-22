@@ -20,6 +20,7 @@
 #include "drivers/usb/xhci_internal.h"
 #include "log/klog.h"
 #include "sched/sched.h"
+#include "sync/spinlock.h"
 
 #include <deque>
 #include <functional>
@@ -91,6 +92,15 @@ namespace duetos::core
 void Log(LogLevel, const char*, const char*, const char*, u32) {}
 } // namespace duetos::core
 
+namespace duetos::sync
+{
+IrqFlags SpinLockAcquire(SpinLock&)
+{
+    return IrqFlags{0};
+}
+void SpinLockRelease(SpinLock&, IrqFlags) {}
+} // namespace duetos::sync
+
 namespace duetos::drivers::input
 {
 namespace
@@ -103,6 +113,7 @@ using arch::Outb;
 #include "leds_command_state.inc"
 #include "leds_scan_consts_a.inc"
 #include "leds_scan_consts_b.inc"
+#include "leds_ring_pop.inc"
 
 u64 g_irqs_seen = 0;
 u64 g_bytes_buffered = 0;
@@ -114,11 +125,11 @@ bool s_kbd_initialised = true;
 sched::Mutex g_controller_mutex{};
 Ps2ModifierState g_mods{};
 HeldKeys g_held_keys{};
-u64 g_reset_at = 0;
 u64 g_reset_done = 0;
 u8 g_scan_again = 0;
 SakFilter g_sak{};
 bool g_inject_served_last = false;
+#include "leds_held.inc"
 KeyEvent g_unread_event{};
 bool g_unread_pending = false;
 #include "leds_ahead.inc"
@@ -147,14 +158,14 @@ namespace duetos::drivers::input
 {
 namespace
 {
+#include "leds_wake_reader.inc"
 #include "leds_irq_handler.inc"
-}
+} // namespace
 
 u8 Ps2KeyboardRead()
 {
-    if (g_ring_head == g_ring_tail)
-        return 0; // the kernel blocks here
-    return g_ring[g_ring_tail++ & kRingMask];
+    u8 byte = 0;
+    return RingPop(&byte, true) ? byte : u8(0); // the kernel blocks here
 }
 const Keymap& Ps2KeyboardActiveKeymap()
 {
@@ -289,6 +300,18 @@ void PressPs2(u8 scan)
     g_output.push_back(scan);
     g_output.push_back(static_cast<u8>(scan | 0x80));
     IrqHandler();
+}
+
+// The reader compares this count before it sleeps: without it, a key that
+// arrives between its look at the ring and its sleep waits for the next one.
+void TheInterruptCountsAsAnEvent()
+{
+    Reset();
+    const u64 before = g_event_seq;
+    g_output.push_back(kScanA);
+    IrqHandler();
+    EXPECT_EQ(g_ring_head - g_ring_tail, u64(1));
+    EXPECT_EQ(g_event_seq, before + 1);
 }
 
 std::string ReadAll()
@@ -505,6 +528,7 @@ int main()
     Ps2LightFollowsCapsLock();
     KeysAroundTheAcknowledgementSurvive();
     ResendAndSilence();
+    TheInterruptCountsAsAnEvent();
     UsbLightsFollowCapsLock();
     OneTaskAndNoNeedlessTraffic();
     return duetos_host_test::finish_main("keyboard_leds");

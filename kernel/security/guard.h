@@ -350,15 +350,23 @@ bool GuardAdmitDllImage(const ExploitGuardHostId& host, const char* dll_name, co
 /// Prints PASS/FAIL to COM1.
 void GuardSelfTest();
 
-/// True iff a `PromptUser` modal is currently up. The desktop
-/// compositor (`drivers::video::DesktopCompose`) short-circuits
-/// when this returns true so the prompt's directly-painted pixels
-/// (the guard modal bypasses BeginCompose / EndCompose because it
-/// runs synchronously on the kboot/loader thread, not on the ui-
-/// ticker) are not overwritten by an in-flight desktop redraw.
-/// Mirrors the `LoginIsActive()` short-circuit pattern.
+/// True iff a `PromptUser` modal is currently up. The screen side of the
+/// prompt, which DesktopCompose asks first, is guard_prompt_screen.h.
 ///
-/// Safe to call from any context — single-byte read, no locks.
+/// Safe to call from any context - single-byte read, no locks.
 bool GuardPromptActive();
+
+/// One kernel prompt at a time. The broker's password prompt and the
+/// Ctrl+Alt+Del screen read the same keyboard as the guard's prompt, so while
+/// either has it no guard prompt opens: an image that would need one is
+/// refused. Begin returns false, and holds nothing off, while a guard prompt
+/// is up; each Begin that returned true needs one End. Counts, so the two may
+/// nest. Any task, no locks.
+bool GuardPromptHoldOffBegin();
+/// The same for a caller that waits: from here to End no guard prompt opens,
+/// and the one that may be up now is the last (GuardPromptActive turns false
+/// when it ends).
+void GuardPromptHoldOffRaise();
+void GuardPromptHoldOffEnd();
 
 } // namespace duetos::security

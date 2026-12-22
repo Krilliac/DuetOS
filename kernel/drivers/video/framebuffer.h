@@ -1275,6 +1275,33 @@ void FramebufferInvalidateSnapshot(u32 x, u32 y, u32 w, u32 h);
 /// the per-frame damage rect).
 void FramebufferDropSnapshot();
 
+/// Give the screen to one painter (the image guard's prompt,
+/// security/guard_prompt_screen.h). While it is held, every primitive in
+/// this header and every compose pass writes nothing, except between
+/// FramebufferHoldPaintBegin and FramebufferHoldPaintEnd. Everything a
+/// program can reach the screen with goes through these primitives, so
+/// nothing can cover the holder. Caller holds CompositorLock; the panic
+/// screen alone releases the hold without it.
+void FramebufferHoldScreen(bool held);
+bool FramebufferScreenHeld();
+void FramebufferHoldPaintBegin();
+void FramebufferHoldPaintEnd();
+/// True from FramebufferHoldPaintEnd until the hold ends, the framebuffer
+/// moves to another surface or its pixels are lost: what the holder painted is on the screen.
+/// Lock-free.
+bool FramebufferHoldPainted();
+/// The live surface no longer shows what was painted (the adapter was off, or
+/// something else owned its memory): the next frame, or the holder of the
+/// screen, paints every pixel again. FramebufferInvalidateSnapshot does
+/// nothing while the screen is held. A driver that wakes its adapter calls this
+/// before DPMS reports On. Without the compositor lock it reaches the holder
+/// for sure, but a compose that is running may still finish its snapshot.
+void FramebufferPixelsLost();
+/// How often that happened, a new or removed surface and a released hold
+/// included: whatever makes FramebufferHoldPainted false counts, so that a
+/// holder which was painted again in the meantime can tell. Lock-free.
+u64 FramebufferPixelsLostCount();
+
 /// Begin an offscreen compose pass. While compose is active every
 /// pixel-write primitive in this header (`FramebufferPutPixel`,
 /// `FillRect`, `Blit`, `FramebufferBlendFill`, `FillRectGradient`

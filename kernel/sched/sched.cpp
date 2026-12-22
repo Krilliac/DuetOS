@@ -380,6 +380,10 @@ struct Task
     // accesses on Task::state.
     u8 cpu_clock_exited;
     u32 syscall_service_depth;
+    // > 0 while the task waits for the user in a kernel prompt
+    // (ScopedPromptWait): its ticks are not the process's CPU time. Written by
+    // the owning task only; the tick handler on its CPU reads it.
+    u32 prompt_wait_depth;
     // Exit-to-user work bits (kTaskUserWork*): set by this CPU's timer tick
     // for the task it interrupted, consumed (atomic exchange) by the task's
     // own next return to ring 3. Atomic access only.
@@ -4194,6 +4198,7 @@ TaskCreateResult SchedCreateInternal(TaskEntry entry, void* arg, const char* nam
     t->utime_ticks = 0;
     t->stime_ticks = 0;
     t->syscall_service_depth = 0;
+    t->prompt_wait_depth = 0;
     t->user_work_pending = 0;
     t->linux_sig_blocked = 0;
     t->linux_sig_saved_blocked = 0;
@@ -6214,9 +6219,14 @@ static inline void ChargeCgroupCpuTick(core::Process* owner)
     }
 }
 
+static inline bool TaskWaitsForUser(const Task* cur)
+{
+    return __atomic_load_n(&cur->prompt_wait_depth, __ATOMIC_RELAXED) != 0;
+}
+
 static inline void ChargeTaskCpuTick(Task* cur)
 {
-    if (cur->process == nullptr)
+    if (cur->process == nullptr || TaskWaitsForUser(cur))
         return;
     const bool system = __atomic_load_n(&cur->syscall_service_depth, __ATOMIC_RELAXED) != 0;
     if (system)
@@ -6331,7 +6341,7 @@ void OnApTimerTick()
         // Per-process CPU-time budget — publish cancellation intent from
         // IRQ context. The interrupted task consumes it only after its
         // outermost user-origin trap/syscall boundary unwinds.
-        if (cur->process != nullptr)
+        if (cur->process != nullptr && !TaskWaitsForUser(cur))
         {
             core::Process* proc = cur->process;
             const core::AuthorizationActionResult charge = core::ProcessChargeExecutionTicks(proc, 1);
@@ -6499,7 +6509,7 @@ void OnTimerTick(u64 now_ticks)
     // correlate "which task got preempted" with the syscall +
     // mutex events around it.
     ::duetos::diag::EventTrace(::duetos::diag::kEventIrq, 32, (cur != nullptr) ? TaskId(cur) : 0);
-    if (cur != nullptr && cur->process != nullptr)
+    if (cur != nullptr && cur->process != nullptr && !TaskWaitsForUser(cur))
     {
         core::Process* proc = cur->process;
         const core::AuthorizationActionResult charge = core::ProcessChargeExecutionTicks(proc, 1);
@@ -10445,6 +10455,22 @@ ScopedSyscallServiceAccounting::~ScopedSyscallServiceAccounting()
     {
         __atomic_store_n(&task_->syscall_service_depth, task_->syscall_service_depth - 1, __ATOMIC_RELAXED);
     }
+}
+
+ScopedPromptWait::ScopedPromptWait() : task_(cpu::BspInstalled() ? Current() : nullptr)
+{
+    if (task_ == nullptr || task_->process == nullptr)
+    {
+        task_ = nullptr;
+        return;
+    }
+    __atomic_store_n(&task_->prompt_wait_depth, task_->prompt_wait_depth + 1, __ATOMIC_RELAXED);
+}
+
+ScopedPromptWait::~ScopedPromptWait()
+{
+    if (task_ != nullptr)
+        __atomic_store_n(&task_->prompt_wait_depth, task_->prompt_wait_depth - 1, __ATOMIC_RELAXED);
 }
 
 u32 SchedCurrentTaskTakeUserWork()

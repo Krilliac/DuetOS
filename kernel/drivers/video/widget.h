@@ -1442,6 +1442,10 @@ void DesktopCompose(u32 desktop_rgb, const char* banner);
 /// to block in task context, NEVER call from IRQ.
 void CompositorLock();
 void CompositorUnlock();
+/// Take the lock only if it is free, for a caller that must not block.
+/// Release it with CompositorUnlock.
+bool CompositorTryLock();
+bool CompositorHeldByCurrentTask();
 
 // ---------------------------------------------------------------
 // Display mode — desktop (windows + taskbar + cursor) vs TTY

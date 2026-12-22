@@ -85,7 +85,9 @@ char Ps2KeyboardReadChar();
 /// is empty. Used by the security guard prompt to poll both COM1
 /// and the keyboard in one loop without taking the lock away from
 /// the shell reader task. Releases / modifier scancodes consume a
-/// byte and return 0 (the release is still swallowed).
+/// byte and return 0. The release of a key that the reader task saw
+/// go down is passed on to it as an injected event, so that the key
+/// does not stay down for the programs.
 char Ps2KeyboardTryReadChar();
 
 /// Non-destructive: true when the raw scan-code ring holds at least one
@@ -95,6 +97,14 @@ char Ps2KeyboardTryReadChar();
 /// leave later keys queued. Same unsynchronised head/tail read as
 /// Ps2KeyboardTryReadChar; the IRQ only ever adds bytes.
 bool Ps2KeyboardRawPending();
+
+/// While captured the scan codes belong to a prompt that polls
+/// Ps2KeyboardTryReadChar: the blocking readers (Ps2KeyboardRead and what is
+/// built on it) see an empty ring and serve injected events only. End drops
+/// what is still queued. One capture at a time (guard.cpp's g_prompt_active);
+/// USB and Bluetooth keyboards: drivers/input/hid_console.h.
+void Ps2KeyboardCaptureBegin();
+void Ps2KeyboardCaptureEnd();
 
 // ---------------------------------------------------------------
 // Higher-level KeyEvent API.

@@ -20792,3 +20792,27 @@ Rejected:
 - Finding Ctrl+C in the interrupt handler: USB and Bluetooth keys do not pass it, and it knows neither the focus nor the secure key filter.
 - Showing the secure screen from the check: a command can ask while it holds a volume lock.
 - A size limit for `cat`: every limit cuts real files, and one that does not is still minutes of output.
+
+
+### The image guard's prompt is a composed frame that holds the screen (2026-12-22, n-audit-screen)
+
+- **Decision:** the prompt's state is painted by whoever has the compositor lock (`GuardPromptComposeGate`, the first question in `DesktopCompose`). While it is open `FramebufferHoldScreen` makes every framebuffer primitive a no-op for everyone else. `PromptUser` accepts an answer only while `GuardPromptScreenShown()` is true and denies if the prompt never got on the screen.
+- **Why:** the prompt painted without the lock, so a compose that was already running covered it, two CPUs tore the damage rectangle (an out-of-bounds write in `FramebufferEndCompose`), and nothing repainted the desktop afterwards.
+
+Rejected:
+- `CompositorLock` in `PromptUser`: a gate can run on the boot task, which must not block on a scheduler mutex, and on a task that already holds the lock (a Start menu launch).
+- Holding the compositor lock for the whole prompt: every task that touches a window would stop for up to 10 s.
+- Only skipping `DesktopCompose` while the prompt is up (the old flag): it does not stop a running compose or a direct painter such as the pointer, the caret or a scanout present.
+- Refusing every gate that is entered with interrupts off: each spawn or DLL load from a program is one (system calls enter that way), so no such image could be allowed any more. The prompt turns interrupts on for its wait where that is legal and refuses only where it is not.
+- Swallowing the pointer in the mouse reader, as for the Ctrl+Alt+Del screen: a double click in Files gates the image on the mouse reader's own task, so clicks made at the prompt would wait in the queue and act when it closes. They are dropped where the devices queue them (`PointerCaptureBegin`).
+- Letting the guard's prompt open over the broker's password prompt and restart the password entry afterwards: a program chooses when an image is gated, so it could take the keyboard at any moment. The image is refused instead.
+
+### A guard prompt costs the program nothing, and a refused program does not get the next one (2026-12-22, n-audit-screen)
+
+- **Decision:** ticks that a task spends in the guard's prompt are not charged to its process (`sched::ScopedPromptWait`). After a prompt that a program raised ends without an allow, no program gets another for 30 s; images started by the user on a kernel task are exempt.
+- **Why:** the prompt polls, and its 10 s window is the whole CPU budget of a sandboxed program, so a timeout or a late allow killed it. A program that gates images in a loop kept the screen, the keys and Ctrl+Alt+Del from the user without end.
+
+Rejected:
+- Sleeping in the prompt instead of polling: a gate can run on the boot task, which must not leave its CPU.
+- A limit per process or per digest (the broker's `PromptCooldownTable`): a child process with a changed file is new to both.
+- Ctrl+Alt+Del ending the prompt with a deny: the keys belong to the prompt's task, which cannot raise the secure screen, and the limit already gives the user the console back.

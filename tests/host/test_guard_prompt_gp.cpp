@@ -36,6 +36,16 @@
 //      session still answers, whichever task prompts, and no byte typed at
 //      the prompt reaches the shell. RED while the prompt read the UART
 //      directly: the interrupt had already moved the answer into the ring.
+//   8. System calls run with interrupts off, and the CPU that counts the ticks
+//      then counts none: the prompt turns them on for its wait, and refuses at
+//      once where it must not.
+//   9. One kernel prompt at a time (broker.cpp RunPrompt): while an elevation
+//      password is typed no image prompt opens, and the other way round. A
+//      waiting password prompt is next, whoever gates another image meanwhile.
+//  10. The wait for the user is not the program's CPU time: both timer ticks
+//      of sched.cpp, lifted, charge a 1000-tick budget (kTickBudgetSandbox).
+//  11. A program that is refused at the prompt cannot raise the next one at
+//      once. What the user starts (a kernel task) always gets its prompt.
 
 #include "host_test_helper.h"
 
@@ -45,9 +55,14 @@
 #include "arch/x86_64/timer.h"
 #include "drivers/input/hid_console.h"
 #include "drivers/input/ps2kbd.h"
+#include "drivers/video/framebuffer.h"
+#include "log/klog.h"
+#include "proc/authorization_context.h"
+#include "sched/sched.h"
 #include "security/auth.h"
 #include "security/guard.h"
 #include "security/guard_boot_policy.h"
+#include "security/guard_prompt_screen.h"
 #include "security/login.h"
 #include "sync/spinlock.h"
 #include "time/tick.h"
@@ -84,6 +99,8 @@ std::deque<u8> g_com1;
 std::deque<char> g_ps2;
 duetos::drivers::input::HidCaptureState g_hid{};
 bool g_com1_present = true;
+bool g_ps2_captured = false;
+bool g_pointer_captured = false;
 u64 g_now = 0;
 u32 g_data_reads = 0;         // reads of the COM1 receive register (0x3F8)
 u32 g_foreign_port_reads = 0; // a read outside COM1's eight ports
@@ -91,7 +108,13 @@ std::string g_serial_out;
 AuthSessionSnapshot g_session{};
 bool g_login_active = false;
 u64 g_bump_generation_at = 0; // 0 = never; else the session changes at this tick
-u32 g_modal_draws = 0;
+u32 g_modal_draws = 0;        // prompts that got on the screen
+bool g_interrupts = true;     // IF of the CPU that runs the prompt and counts the ticks
+bool g_may_enable = true;     // no spinlock, no interrupt frame below the gate
+u32 g_frozen_reads = 0;
+bool g_have_screen = true;
+bool g_screen_open = false;
+bool g_screen_shown = false;
 bool g_active_during_modal = false;
 std::string g_decision;
 const char* g_image_name = "evil.exe"; // the image RunPrompt asks about
@@ -145,6 +168,12 @@ void Reset(AuthChannel channel)
     g_login_active = false;
     g_bump_generation_at = 0;
     g_modal_draws = 0;
+    g_interrupts = true;
+    g_may_enable = true;
+    g_frozen_reads = 0;
+    g_have_screen = true;
+    g_screen_open = false;
+    g_screen_shown = false;
     g_active_during_modal = false;
     g_decision.clear();
     g_image_name = "evil.exe";
@@ -255,9 +284,120 @@ void RunShellPump()
         g_shell += static_cast<char>(b);
 }
 
+u64 ReadRflags()
+{
+    return g_interrupts ? 0x202 : 0x002;
+}
+void Cli()
+{
+    g_interrupts = false;
+}
+void Sti()
+{
+    g_interrupts = true;
+}
+void SerialWriteHex(u64) {}
+} // namespace duetos::arch
+
+// The program that gates the image, and what a timer tick does to it.
+namespace duetos::core
+{
+void Log(LogLevel, const char*, const char*, const char*, u32) {}
+struct Process
+{
+    u64 pid;
+    u64 ticks_used;
+    u64 tick_budget;
+};
+AuthorizationActionResult ProcessChargeExecutionTicks(Process* process, u64 ticks)
+{
+    process->ticks_used += ticks;
+    const bool over = process->ticks_used >= process->tick_budget;
+    return AuthorizationActionResult{true,  false,
+                                     false, over ? AuthorizationAction::TickBudgetExceeded : AuthorizationAction::None,
+                                     0,     process->ticks_used};
+}
+} // namespace duetos::core
+namespace duetos::cpu
+{
+bool BspInstalled()
+{
+    return true;
+}
+} // namespace duetos::cpu
+namespace duetos::diag
+{
+constexpr u32 kEventIrq = 1;
+void EventTrace(u32, u64, u64) {}
+} // namespace duetos::diag
+namespace duetos::sched
+{
+struct Task
+{
+    core::Process* process;
+    u32 prompt_wait_depth;
+};
+u64 TaskId(const Task*)
+{
+    return 9;
+}
+namespace
+{
+core::Process g_program{};
+Task g_task{}; // no process: a kernel task gates the image
+bool g_ap_tick = false;
+u32 g_budget_kills = 0;
+bool PublishKillIntent(Task*, KillReason reason, u32)
+{
+    g_budget_kills += reason == KillReason::TickBudget;
+    return true;
+}
+void SetNeedResched() {}
+Task* Current()
+{
+    return &g_task;
+}
+#include "gp_task_waits.inc"
+void ChargeTick()
+{
+    Task* cur = &g_task;
+    if (cur->process == nullptr)
+        return;
+    if (g_ap_tick)
+    {
+#include "gp_ap_tick_charge.inc"
+    }
+    else
+    {
+#include "gp_bsp_tick_charge.inc"
+    }
+}
+} // namespace
+#include "gp_prompt_wait.inc"
+} // namespace duetos::sched
+namespace duetos::core
+{
+Process* CurrentProcess()
+{
+    return sched::g_task.process;
+}
+} // namespace duetos::core
+
+namespace duetos::arch
+{
 u64 TimerTicks()
 {
+    if (!g_interrupts)
+    {
+        if (++g_frozen_reads > 100000)
+        {
+            std::fprintf(stderr, "FAIL: the prompt waits with interrupts off; its clock stands still\n");
+            std::exit(1);
+        }
+        return g_now;
+    }
     const u64 now = g_now++;
+    duetos::sched::ChargeTick();
     Release();
     if (g_rx_irq_armed)
         RxPump();
@@ -280,6 +420,24 @@ char Ps2KeyboardTryReadChar()
 bool Ps2KeyboardRawPending()
 {
     return !g_ps2.empty();
+}
+void Ps2KeyboardCaptureBegin()
+{
+    g_ps2_captured = true;
+}
+void Ps2KeyboardCaptureEnd()
+{
+    g_ps2_captured = false;
+}
+void PointerCaptureBegin()
+{
+    EXPECT_FALSE(g_pointer_captured); // one prompt at a time
+    g_pointer_captured = true;
+}
+void PointerCaptureEnd()
+{
+    EXPECT_TRUE(g_pointer_captured);
+    g_pointer_captured = false;
 }
 void HidConsoleCaptureBegin()
 {
@@ -315,6 +473,14 @@ bool LoginIsActive()
 }
 } // namespace duetos::core
 
+namespace duetos::drivers::video
+{
+bool FramebufferAvailable()
+{
+    return g_have_screen;
+}
+} // namespace duetos::drivers::video
+
 // The guard.cpp context PromptUser compiles against: the anonymous-namespace
 // names it uses, mirrored here (PromptChoice and kPromptIdleTicks verbatim).
 namespace duetos::security
@@ -323,6 +489,7 @@ namespace
 {
 
 constinit bool g_prompt_active = false;
+constinit u32 g_prompt_hold_offs = 0;
 constexpr u64 kPromptTimeoutSecs = 10;
 
 enum class PromptChoice : u8
@@ -333,6 +500,9 @@ enum class PromptChoice : u8
 };
 
 constexpr u64 kPromptIdleTicks = 100;
+constexpr u64 kPromptDecisionTicks = 40;
+constexpr u64 kProgramPromptQuietTicks = 30 * ::duetos::time::kTickHz;
+constinit u64 g_program_prompts_quiet_until = 0;
 
 const char* KindName(ImageKind)
 {
@@ -346,21 +516,121 @@ const char* FindingName(u32)
 {
     return "pe-suspicious";
 }
-void DrawModal(const ImageDescriptor&, const Report&)
+bool PromptMayEnableInterrupts()
 {
-    ++g_modal_draws;
-    g_active_during_modal = g_prompt_active;
+    return g_may_enable;
 }
-void DrawModalDecision(const char* what, u32)
-{
-    g_decision = what;
-}
-
 #include "gp_write_image_name.inc"
 #include "gp_flush_prompt_input.inc"
+#include "gp_show_prompt_decision.inc"
 #include "gp_prompt_user.inc"
 
 } // namespace
+
+// The prompt's screen (guard_prompt_screen.cpp) with a compositor that is
+// always free. The real one runs in test_desktop_compose_screen.cpp.
+void GuardPromptSetImage(GuardPromptView&, const char*) {}
+void GuardPromptScreenOpen(const GuardPromptView&)
+{
+    g_screen_open = true;
+}
+void GuardPromptScreenDecide(const char* what, u32)
+{
+    g_decision = what;
+}
+bool GuardPromptScreenPump()
+{
+    if (g_screen_open && !g_screen_shown)
+    {
+        ++g_modal_draws;
+        g_active_during_modal = g_prompt_active && g_ps2_captured && g_pointer_captured;
+        g_screen_shown = true;
+    }
+    return g_screen_shown;
+}
+bool GuardPromptScreenShown()
+{
+    return g_screen_shown;
+}
+u64 GuardPromptScreenEpoch()
+{
+    return 0; // this display never sleeps
+}
+void GuardPromptScreenClose()
+{
+    EXPECT_TRUE(g_pointer_captured); // the pointer works again only when the desktop is back
+    g_screen_open = false;
+    g_screen_shown = false;
+}
+
+// The other kernel prompt: broker.cpp's RunPrompt, on the keyboard reader.
+} // namespace duetos::security
+namespace duetos::drivers::video
+{
+enum class DisplayMode : u8
+{
+    Desktop,
+    Tty
+};
+DisplayMode g_display_mode = DisplayMode::Desktop;
+DisplayMode GetDisplayMode()
+{
+    return g_display_mode;
+}
+} // namespace duetos::drivers::video
+namespace duetos::sched
+{
+void (*g_on_sleep)() = nullptr;
+u64 CurrentTaskId()
+{
+    return 5;
+}
+void SchedSleepTicks(u64)
+{
+    if (g_on_sleep != nullptr)
+        g_on_sleep();
+}
+} // namespace duetos::sched
+namespace duetos::security
+{
+#include "gp_prompt_active.inc"
+#include "gp_hold_off_end.inc"
+#include "gp_hold_off_raise.inc"
+#include "gp_hold_off_begin.inc"
+namespace
+{
+using BrokerPromptHook = bool (*)(const char*, char*, u32);
+constinit BrokerPromptHook g_prompt_hook = nullptr;
+u64 g_kbd_reader_tid = 5;
+void (*g_password_typed)() = nullptr; // what happens while the password is typed
+enum class PromptResult : u8
+{
+    Answered,
+    Cancelled,
+    Busy,
+    GateUp,
+};
+PromptResult RunPromptDeferred(const char*, const char*, char*, u32)
+{
+    return PromptResult::Cancelled;
+}
+bool DefaultPromptGui(const char*, const char*, char*, u32, u64)
+{
+    g_password_typed();
+    return true;
+}
+bool DefaultPromptCli(const char* reason, const char* origin, char* pw, u32 cap, u64 request_id)
+{
+    return DefaultPromptGui(reason, origin, pw, cap, request_id);
+}
+#include "gp_broker_run_prompt.inc"
+} // namespace
+bool AskPassword(void (*typed)())
+{
+    g_password_typed = typed;
+    char pw[8] = {};
+    return RunPrompt("FILE WRITE", "LOCAL CONSOLE", pw, sizeof(pw)) == PromptResult::Answered;
+}
 
 void ResetRx()
 {
@@ -382,6 +652,9 @@ PromptChoice RunPrompt(const PeImportSummary* pe_imports = nullptr)
     const PromptChoice choice = PromptUser(desc, report, 0);
     EXPECT_FALSE(g_prompt_active);       // RAII guard cleared on every exit
     EXPECT_FALSE(arch::g_rx_captured);   // COM1 belongs to the shell again
+    EXPECT_FALSE(g_screen_open);         // and the screen given back
+    EXPECT_FALSE(g_ps2_captured);        // and the keyboard
+    EXPECT_FALSE(g_pointer_captured);    // and the pointer
     EXPECT_EQ(g_foreign_port_reads, 0u); // only COM1's ports are ever read
     return choice;
 }
@@ -404,6 +677,50 @@ PromptChoice RunPromptWhileAnotherIsUp()
     return choice;
 }
 
+// A broker prompt falls due while the guard's prompt is up.
+void ForgetRefusals()
+{
+    g_program_prompts_quiet_until = 0;
+}
+
+// The prompt that is up ends while the broker sleeps, and before it looks
+// again another thread of the program gates the next image.
+PromptChoice GateWhileThePasswordWaits()
+{
+    static PromptChoice choice;
+    static bool overlapped;
+    choice = PromptChoice::AllowOnce;
+    overlapped = false;
+    g_prompt_active = true;
+    duetos::sched::g_on_sleep = []
+    {
+        duetos::sched::g_on_sleep = nullptr;
+        g_prompt_active = false;
+        choice = RunPrompt();
+    };
+    EXPECT_TRUE(AskPassword([] { overlapped = g_prompt_active; }));
+    EXPECT_FALSE(overlapped);
+    return choice;
+}
+
+u32 PasswordWaitsForTheGuard()
+{
+    static u32 sleeps;
+    static bool overlapped;
+    sleeps = 0;
+    overlapped = false;
+    g_prompt_active = true;
+    duetos::sched::g_on_sleep = []
+    {
+        if (++sleeps == 3)
+            g_prompt_active = false;
+    };
+    EXPECT_TRUE(AskPassword([] { overlapped = g_prompt_active; }));
+    duetos::sched::g_on_sleep = nullptr;
+    EXPECT_FALSE(overlapped);
+    return sleeps;
+}
+
 } // namespace duetos::security
 
 namespace
@@ -412,6 +729,15 @@ namespace
 using duetos::security::PromptChoice;
 using duetos::security::RunPrompt;
 using duetos::security::RunPromptWhileAnotherIsUp;
+
+// The next prompts are raised by a program with this budget; 0 = a kernel task.
+void AsProgram(u64 tick_budget)
+{
+    duetos::sched::g_program = duetos::core::Process{5, 0, tick_budget};
+    duetos::sched::g_task = duetos::sched::Task{tick_budget != 0 ? &duetos::sched::g_program : nullptr, 0};
+    duetos::sched::g_budget_kills = 0;
+    duetos::security::ForgetRefusals();
+}
 
 void TestNoUartKeyboardAnswers()
 {
@@ -624,6 +950,20 @@ void TestAuthority()
     EXPECT_TRUE(RunPrompt() == PromptChoice::Deny);
     EXPECT_TRUE(OutHas("prompt suppressed"));
 
+    // No display: a local session has nothing to read, so it gets no prompt.
+    Reset(AuthChannel::Local);
+    g_have_screen = false;
+    Type(kPs2, "y\r", 300);
+    EXPECT_TRUE(RunPrompt() == PromptChoice::Deny);
+    EXPECT_TRUE(OutHas("no display to show it on"));
+
+    // A COM1 session reads the prompt on COM1 and answers there.
+    Reset(AuthChannel::Serial);
+    g_have_screen = false;
+    Type(kCom1, "y\r", 300);
+    EXPECT_TRUE(RunPrompt() == PromptChoice::AllowOnce);
+    EXPECT_EQ(g_modal_draws, 0u);
+
     // The session changed while the prompt was up: the allow is refused.
     Reset(AuthChannel::Local);
     g_bump_generation_at = 200;
@@ -721,10 +1061,163 @@ void TestComPromptWithReceiveInterrupt()
     }
 }
 
+// SYS_PROCESS_SPAWN and the DLL loads reach the gate from a system call, which
+// enters with interrupts off. On the CPU that counts the ticks the prompt then
+// waited for a clock that stood still, and nothing could end it.
+void TestInterruptsOff()
+{
+    Reset(AuthChannel::Local);
+    g_interrupts = false;
+    EXPECT_TRUE(RunPrompt() == PromptChoice::Deny);
+    EXPECT_TRUE(OutHas("[guard] prompt timeout: default-deny"));
+    EXPECT_TRUE(g_now >= kTimeoutTicks);
+    EXPECT_FALSE(g_interrupts); // the caller's state is back
+
+    Reset(AuthChannel::Local);
+    g_interrupts = false;
+    Type(kPs2, "y\r", 300);
+    EXPECT_TRUE(RunPrompt() == PromptChoice::AllowOnce);
+    EXPECT_FALSE(g_interrupts);
+
+    // A spinlock or an interrupt frame below the gate: refused without a wait.
+    Reset(AuthChannel::Local);
+    g_interrupts = false;
+    g_may_enable = false;
+    EXPECT_TRUE(RunPrompt() == PromptChoice::Deny);
+    EXPECT_TRUE(OutHas("interrupts are off"));
+    EXPECT_EQ(g_modal_draws, 0u);
+    EXPECT_EQ(g_now, 0u);
+    EXPECT_FALSE(g_interrupts);
+
+    // On already: they stay on, whatever the caller holds (a Start menu launch).
+    Reset(AuthChannel::Local);
+    g_may_enable = false;
+    Type(kPs2, "y\r", 300);
+    EXPECT_TRUE(RunPrompt() == PromptChoice::AllowOnce);
+    EXPECT_TRUE(g_interrupts);
+}
+
+// A program starts a suspicious image while the user types an elevation
+// password. Both prompts read the same keyboard.
+void TestOneKernelPromptAtATime()
+{
+    using duetos::drivers::video::DisplayMode;
+    for (const DisplayMode mode : {DisplayMode::Desktop, DisplayMode::Tty})
+    {
+        duetos::drivers::video::g_display_mode = mode;
+        Reset(AuthChannel::Local);
+        Type(kPs2, "y\r", 300);
+        static PromptChoice choice;
+        choice = PromptChoice::AllowOnce;
+        EXPECT_TRUE(duetos::security::AskPassword([] { choice = RunPrompt(); }));
+        EXPECT_TRUE(choice == PromptChoice::Deny);
+        EXPECT_EQ(g_modal_draws, 0u); // nothing hid the password panel
+        EXPECT_TRUE(OutHas("another kernel prompt"));
+        EXPECT_EQ(g_next, 0u); // and it did not wait there
+
+        // The password prompt is gone: the next image gets its prompt.
+        Reset(AuthChannel::Local);
+        Type(kPs2, "y\r", 300);
+        EXPECT_TRUE(RunPrompt() == PromptChoice::AllowOnce);
+    }
+    duetos::drivers::video::g_display_mode = DisplayMode::Desktop;
+    Reset(AuthChannel::Local);
+    EXPECT_EQ(duetos::security::PasswordWaitsForTheGuard(), 3u);
+
+    // One prompt ended: the password is next, not the program's next image.
+    Reset(AuthChannel::Local);
+    EXPECT_TRUE(duetos::security::GateWhileThePasswordWaits() == PromptChoice::Deny);
+    EXPECT_EQ(g_modal_draws, 0u);
+    EXPECT_TRUE(OutHas("another kernel prompt"));
+}
+
+// A program from Files, the browser or peexec has 10 s of CPU time in all,
+// which is exactly the prompt's window.
+void TestTheWaitIsNotTheProgramsTime()
+{
+    constexpr u64 kTickBudgetSandbox = 1000;
+    for (const bool ap : {false, true})
+    {
+        duetos::sched::g_ap_tick = ap;
+        Reset(AuthChannel::Local);
+        AsProgram(kTickBudgetSandbox);
+        g_interrupts = false; // a system call
+        EXPECT_TRUE(RunPrompt() == PromptChoice::Deny);
+        EXPECT_TRUE(OutHas("[guard] prompt timeout: default-deny"));
+        EXPECT_EQ(duetos::sched::g_program.ticks_used, 0u);
+        EXPECT_EQ(duetos::sched::g_budget_kills, 0u);
+
+        // A late 'allow' does not kill the program that the user allowed.
+        Reset(AuthChannel::Local);
+        AsProgram(kTickBudgetSandbox);
+        Type(kPs2, "y\r", 990);
+        EXPECT_TRUE(RunPrompt() == PromptChoice::AllowOnce);
+        EXPECT_EQ(duetos::sched::g_program.ticks_used, 0u);
+        EXPECT_EQ(duetos::sched::g_budget_kills, 0u);
+
+        // Afterwards its time counts again.
+        const u64 before = duetos::sched::g_program.ticks_used;
+        for (int i = 0; i < 1000; ++i)
+            (void)duetos::arch::TimerTicks();
+        EXPECT_EQ(duetos::sched::g_program.ticks_used, before + 1000);
+        EXPECT_EQ(duetos::sched::g_budget_kills, 1u);
+    }
+    AsProgram(0);
+}
+
+// A program that starts flagged images in a loop: the console is the user's
+// again for a while after each refusal, for the desktop and Ctrl+Alt+Del.
+void TestRefusedProgramDoesNotPromptAgainAtOnce()
+{
+    constexpr u64 kQuietTicks = 3000; // 30 s
+    for (const bool timeout : {false, true})
+    {
+        Reset(AuthChannel::Local);
+        AsProgram(~0ULL);
+        if (!timeout)
+            Type(kPs2, "n", 50);
+        EXPECT_TRUE(RunPrompt() == PromptChoice::Deny);
+        EXPECT_EQ(g_modal_draws, 1u);
+        const u64 refused_at = g_now;
+
+        // Again at once, and as another process: refused unseen.
+        for (int i = 0; i < 3; ++i)
+        {
+            duetos::sched::g_program.pid += 1;
+            EXPECT_TRUE(RunPrompt() == PromptChoice::Deny);
+        }
+        EXPECT_EQ(g_modal_draws, 1u);
+        EXPECT_TRUE(g_now < refused_at + 100);
+        EXPECT_TRUE(OutHas("refused a moment ago"));
+
+        // The user starts an image from the desktop or the kernel shell.
+        duetos::sched::g_task.process = nullptr;
+        Type(kPs2, "n", g_now + 50);
+        EXPECT_TRUE(RunPrompt() == PromptChoice::Deny);
+        EXPECT_EQ(g_modal_draws, 2u);
+        duetos::sched::g_task.process = &duetos::sched::g_program;
+
+        g_now = refused_at + kQuietTicks - 10;
+        EXPECT_TRUE(RunPrompt() == PromptChoice::Deny);
+        EXPECT_EQ(g_modal_draws, 2u);
+        g_now = refused_at + kQuietTicks + 10;
+        Type(kPs2, "y\r", g_now + 200);
+        EXPECT_TRUE(RunPrompt() == PromptChoice::AllowOnce);
+        EXPECT_EQ(g_modal_draws, 3u);
+
+        // Allowed: its next image is asked about at once.
+        Type(kPs2, "y\r", g_now + 200);
+        EXPECT_TRUE(RunPrompt() == PromptChoice::AllowOnce);
+        EXPECT_EQ(g_modal_draws, 4u);
+    }
+    AsProgram(0);
+}
+
 } // namespace
 
 int main()
 {
+    TestOneKernelPromptAtATime();
     TestNoUartKeyboardAnswers();
     TestHidKeyboardAnswers();
     TestPromptExclusive();
@@ -734,5 +1227,8 @@ int main()
     TestAuthority();
     TestHostileImageName();
     TestComPromptWithReceiveInterrupt();
+    TestInterruptsOff();
+    TestTheWaitIsNotTheProgramsTime();
+    TestRefusedProgramDoesNotPromptAgainAtOnce();
     return duetos_host_test::finish_main("guard_prompt_gp");
 }

@@ -452,6 +452,25 @@ class ScopedSyscallServiceAccounting
     Task* task_;
 };
 
+/// RAII scope around a kernel prompt that a task shows for the user and waits
+/// on without blocking (security/guard.cpp, PromptUser): the time is the
+/// user's, so timer ticks are charged neither to the process's CPU budget nor
+/// to its utime / stime or cgroup. The task's own `ticks_run` and time slice go
+/// on. Owning task only; nests; inert for kernel-only tasks. Nothing the
+/// program chose may run inside it.
+class ScopedPromptWait
+{
+  public:
+    ScopedPromptWait();
+    ~ScopedPromptWait();
+
+    ScopedPromptWait(const ScopedPromptWait&) = delete;
+    ScopedPromptWait& operator=(const ScopedPromptWait&) = delete;
+
+  private:
+    Task* task_;
+};
+
 /// User / system CPU ticks of the current task (0 for kernel-only tasks).
 void SchedCurrentTaskCpuTicks(u64* utime_out, u64* stime_out);
 

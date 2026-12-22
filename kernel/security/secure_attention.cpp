@@ -220,12 +220,17 @@ SakResult SecureAttentionRun()
     using namespace duetos::drivers::video;
 
     // The security-guard modal busy-waits on its own thread and owns the
-    // framebuffer; it is kernel-drawn already.
-    if (GuardPromptActive())
+    // framebuffer; it is kernel-drawn already. While this screen reads the
+    // keyboard the guard in turn opens no prompt over it.
+    if (!GuardPromptHoldOffBegin())
     {
         arch::SerialWrite("[sak] ignored: security guard prompt owns the screen\n");
         return SakResult::Ignored;
     }
+    struct HoldOffGuard
+    {
+        ~HoldOffGuard() { GuardPromptHoldOffEnd(); }
+    } hold_off_guard;
 
     // Login gate up: it is the kernel's own screen. Draw it again from kernel
     // state, over anything that got painted on top of it.
