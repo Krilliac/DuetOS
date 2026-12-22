@@ -19003,7 +19003,7 @@ Rejected:
 
 Rejected:
 - Porting an existing engine: the established small ones are GPL or of unclear licence, which the Roadmap ruled out, and the others need floating point and a C library.
-- Opening an HD Audio stream for speech (`HdaPcmSinkOpen`): the audio backend owns the only playback stream, so speech would have silenced applications or failed. A producer slot mixes with them and also reaches USB and HDMI outputs.
+- Opening an HD Audio stream for speech (`HdaPcmSinkOpen`): the audio backend owns the only playback stream, so speech would have silenced applications or failed. A producer slot mixes with them, and the backend also takes it to a USB device (recorded in QEMU; there programs take turns instead of being mixed). HDMI goes the same way as analog HD Audio but has not been tried.
 - Recorded words: larger than the kernel for a useful vocabulary, and useless for file names.
 - Queuing every line: with fast keyboard movement the voice would lag further and further behind what is on the screen.
 - Filling the whole audio ring (85 ms) ahead: each millisecond ahead is a millisecond the old line is heard after a cut.

@@ -35,7 +35,8 @@ volume mixer while it is speaking.
   bookkeeping, self-tests) is not.
 - A new line cuts off the current one with a 5 ms fade. Speech is mixed at
   most 60 ms ahead of the hardware on HD Audio, so that is how long the old
-  line is still heard.
+  line is still heard. On a USB device it is about 50 ms: a ring of 21 ms and
+  the 20 to 30 ms that are already queued on the bus.
 - An ordinary line does not cut off an alert (assertive): it waits, and only
   the newest one is kept. An alert cuts off everything, another alert too.
 - `UiClearNarrationCaption` (lock, logout) and turning the narrator off stop
@@ -55,10 +56,16 @@ returns, so it is safe under `CompositorLock()`. The first line creates the
 48 kHz stereo and mixes through its own producer slot
 (`WritePcmProducer`, see [Audio](../drivers/Audio.md)).
 
-The hardware loops over the audio ring for ever, so each line is followed by
-one ring of silence. Two seconds later the task releases its slot, stops the
-stream if no other producer is left, and sleeps on its wait queue. With the
-narrator off there is no task, no DMA and no interrupt.
+HD Audio loops over its ring for ever, so each line is followed by one ring of
+silence. A USB device needs none: it plays silence when its ring is empty. The
+backend takes only what fits into the USB ring, and the task sleeps until there
+is room for the rest.
+
+Two seconds after the last line the task releases its slot, stops the HD Audio
+stream if no other producer is left, and sleeps on its wait queue. Until the
+first spoken line there is no task at all. After that a narrator that is off
+leaves the parked task and its kernel stack behind, but no DMA and no interrupt
+of its own.
 
 Without an audio device, or when the device takes nothing for half a second,
 the line is dropped and the captions go on.
@@ -70,6 +77,11 @@ the line is dropped and the captions go on.
 - The voice is plainly synthetic. As a yardstick, the speech recogniser built
   into Windows picks the right one of 60 interface phrases every time, and
   transcribes 23 of the 60 word for word without being given the list.
+- On a USB device the sound of several programs is not mixed but played in
+  turns, so speech breaks up while another program plays.
+- A USB device that does not run at 48 kHz plays speech at the wrong pitch and
+  speed: the backend does not convert what programs mix.
+- Not tried on an HDMI output, nor on real USB or HD Audio hardware.
 - Silent at the login screen, which is not in the accessibility tree.
 - No braille and no serial output.
 - Rate and volume have no control in Settings yet.
@@ -79,6 +91,9 @@ the line is dropped and the captions go on.
 - `tests/host/test_speech_synth.cpp`: pronunciation, length, no clipping, the
   spectrum of each class of sound, cut-offs, which line is spoken, and the
   connection to the live hooks.
+- `tests/host/test_speech_usb_output.cpp`: the worker task itself on the real
+  USB ring with a simulated device: the whole line is heard once and in order, a
+  new line cuts in, a stuck device is given up.
 - `[ime-a11y-hooks-selftest]` renders one phrase in the kernel and compares it
   with the hash the host test pins (`kSpeechSelfTestHash`). A deliberate change
   to the rules or the engine changes the hash; the host test prints the new one.
@@ -87,3 +102,6 @@ the line is dropped and the captions go on.
   busy host QEMU's codec now and then drops its whole 8192-byte buffer, and a
   piece of 42.7 ms is missing from the recording. That is not the narrator: when
   the worker itself is late, it logs "speech fell behind the hardware" (Debug).
+  For a USB device use `-device usb-audio,audiodev=snd,bus=<xhci>` instead of the
+  HD Audio pair. On a busy host its driver may take it offline ("isoch playback
+  batch overdue"), and the narrator then has captions only.
