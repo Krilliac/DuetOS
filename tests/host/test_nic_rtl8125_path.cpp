@@ -395,6 +395,15 @@ void TestShutdownWaitsForASendInProgress()
     EXPECT_TRUE(Rtl8125QuiesceAll());
 }
 
+// The cable can come later; the client repeats its request until then.
+void TestDhcpStartsWithoutACable()
+{
+    NicInfo nic{};
+    EXPECT_TRUE(BringUp(0x641, false, nic));
+    EXPECT_FALSE(nic.link_up);
+    EXPECT_EQ(g_dhcp_starts, 1u);
+}
+
 void TestFailedStackBindCanBeRetried()
 {
     NicInfo nic{};
@@ -422,6 +431,7 @@ int main()
     TestVanishedCardIsTornDownAndCanComeBack();
     TestSilentRegistersAloneProveNothing();
     TestShutdownWaitsForASendInProgress();
+    TestDhcpStartsWithoutACable();
     TestFailedStackBindCanBeRetried();
     return ::duetos_host_test::finish_main("nic_rtl8125_path");
 }

@@ -16,6 +16,7 @@ if(NOT MSVC)
     host_kernel_function(nic_virtio_net_path drivers/virtio/virtio_net.cpp "bool DeviceFaulted" nvp_device_faulted)
     host_kernel_function(nic_virtio_net_path drivers/virtio/virtio_net.cpp "bool ReclaimTxLocked" nvp_reclaim_tx)
     host_kernel_function(nic_virtio_net_path drivers/virtio/virtio_net.cpp "bool SendFrame" nvp_send_frame)
+    host_kernel_function_optional(nic_virtio_net_path drivers/virtio/virtio_net.cpp "void VirtioNetHealthPoll" nvp_health_poll)
     fuvm_extract_span(nic_virtio_net_path drivers/virtio/virtio_net.cpp "enum class LifecyclePhase" "\n};" nvp_lifecycle_phase)
     fuvm_extract_span(nic_virtio_net_path drivers/virtio/virtio_net.cpp "constexpr u32 kRxBuffersPerFrame" ";" nvp_rx_buffers_per_frame)
     fuvm_extract_span(nic_virtio_net_path drivers/virtio/virtio_net.cpp "constexpr u32 kRxFrames" ";" nvp_rx_frames)
@@ -62,4 +63,29 @@ if(NOT MSVC)
     host_kernel_function(nic_gone_teardown drivers/net/pcnet.cpp "bool RestoreSafePciCommand" ngt_pcnet_restore_command)
     host_kernel_function(nic_gone_teardown drivers/net/pcnet.cpp "bool StopHardwareAndDisarm" ngt_pcnet_stop)
     host_kernel_function(nic_gone_teardown drivers/net/intel_wired.cpp "bool RestorePciCommandSafe" ngt_intel_restore_command)
+
+    # The clock is tests/fuzz/host_shim/time/tick.h.
+    add_host_test(dhcp_client)
+    target_compile_definitions(test_dhcp_client PRIVATE DUETOS_HOST_TEST=1)
+    target_compile_options(
+        test_dhcp_client
+        PRIVATE -Wno-conversion -Wno-sign-conversion -Wno-unused-variable -Wno-unused-parameter
+    )
+    target_include_directories(test_dhcp_client BEFORE PRIVATE "${CMAKE_SOURCE_DIR}/../fuzz/host_shim")
+    target_include_directories(test_dhcp_client PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/net/parsers_rust/include")
+    foreach(source stack firewall socket tcp tcp_segment tcp_timer tcp_cubic tcp_bbr tcp_sack ipv6)
+        target_sources(test_dhcp_client PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/net/${source}.cpp")
+    endforeach()
+    target_sources(
+        test_dhcp_client
+        PRIVATE
+            "${CMAKE_SOURCE_DIR}/../fuzz/host_shim/net_stubs.cpp"
+            "${CMAKE_SOURCE_DIR}/../fuzz/host_shim/fs_stubs.cpp"
+    )
+    add_dependencies(test_dhcp_client duetos_net_parsers_host_rust)
+    target_link_libraries(test_dhcp_client PRIVATE Threads::Threads "${DUETOS_NET_PARSERS_HOST_STATICLIB}")
+    set_property(TARGET test_dhcp_client APPEND PROPERTY LINK_DEPENDS "${DUETOS_NET_PARSERS_HOST_STATICLIB}")
+    fuvm_extract_span(dhcp_client drivers/net/net.cpp "enum class NicRegistryState : u8\n{" "\n};" dhc_registry_state)
+    host_kernel_function(dhcp_client drivers/net/net.cpp "void NetHealthPoll" dhc_health_poll)
+    host_kernel_function(dhcp_client drivers/net/net.cpp "void NetRegistrySetLinkState" dhc_set_link)
 endif()

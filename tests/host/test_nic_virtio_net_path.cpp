@@ -20,6 +20,7 @@
 namespace
 {
 duetos::u32 g_marked_offline = 0;
+std::vector<bool> g_link_reports;
 
 // Guest memory. The bus address of a page is its hosted address.
 std::vector<void*> g_dma_pages;
@@ -45,6 +46,10 @@ namespace duetos::drivers::net
 void NetRegistryMarkOffline(u32)
 {
     ++g_marked_offline;
+}
+void NetRegistrySetLinkState(u32, bool link_up)
+{
+    g_link_reports.push_back(link_up);
 }
 } // namespace duetos::drivers::net
 
@@ -75,6 +80,9 @@ bool VirtioPciDeviceGone(const VirtioPciLayout* layout)
 inline constexpr u64 kCcDeviceStatus = 0x14;
 #include "nvp_queue_publish.inc"
 #include "nvp_queue_try_pop.inc"
+
+// Loses against the real function once virtio_net.cpp has one.
+template <int = 0> void VirtioNetHealthPoll() {}
 
 namespace
 {
@@ -141,7 +149,17 @@ FakeRing g_rx_ring;
 FakeRing g_tx_ring;
 alignas(64) u8 g_common_cfg[0x40];
 alignas(64) u8 g_notify[0x40];
-NetState g_state;
+NetState g_net;
+NetState& g_state = g_net;
+[[maybe_unused]] constexpr u64 kNetFeatureStatus = 1ULL << 16;
+[[maybe_unused]] constexpr u64 kNetStatusOffset = 6;
+[[maybe_unused]] constexpr u16 kNetStatusLinkUp = 1;
+} // namespace
+
+#include "nvp_health_poll.inc"
+
+namespace
+{
 
 void ResetState(NetState& state)
 {
@@ -341,6 +359,33 @@ void TestVanishedDeviceIsReportedOffline()
     EXPECT_EQ(g_marked_offline, 1u);
 }
 
+// The host can plug the cable in after bring-up (QEMU: set_link).
+void TestLinkBitIsReadAgain()
+{
+    ResetState(g_state);
+    alignas(8) u8 config[8] = {};
+    g_state.layout.device_cfg = config;
+    g_state.layout.device_cfg_length = sizeof(config);
+    g_state.negotiated_features = kNetFeatureStatus;
+    g_link_reports.clear();
+    VirtioNetHealthPoll();
+    config[6] = 1;
+    VirtioNetHealthPoll();
+    EXPECT_EQ(g_link_reports.size(), 2u);
+    EXPECT_TRUE(g_link_reports.size() == 2 && !g_link_reports[0] && g_link_reports[1]);
+    // Without the feature there is no link bit to believe.
+    g_state.negotiated_features = 0;
+    VirtioNetHealthPoll();
+    EXPECT_EQ(g_link_reports.size(), 2u);
+    // A device that is gone reads as ones; that is not "link up".
+    g_state.negotiated_features = kNetFeatureStatus;
+    std::memset(g_common_cfg, 0xFF, sizeof(g_common_cfg));
+    std::memset(config, 0xFF, sizeof(config));
+    VirtioNetHealthPoll();
+    EXPECT_EQ(g_link_reports.size(), 2u);
+    g_state.layout.device_cfg = nullptr;
+}
+
 } // namespace
 } // namespace duetos::drivers::virtio
 
@@ -354,6 +399,7 @@ int main()
     TestFullRingRefusesUntilOneSendCompletes();
     TestForgedCompletionFaultsTheDevice();
     TestVanishedDeviceIsReportedOffline();
+    TestLinkBitIsReadAgain();
     FreeDmaPages();
     return ::duetos_host_test::finish_main("nic_virtio_net_path");
 }
