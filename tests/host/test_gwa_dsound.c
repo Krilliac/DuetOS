@@ -25,16 +25,6 @@ static void dx_gfx_trace(int kind)
 {
     (void)kind;
 }
-static long long ds_audio_info(unsigned long long op)
-{
-    return fad_info(op);
-}
-static long long ds_audio_write(const void* pcm, DWORD byte_len)
-{
-    return fad_write(pcm, byte_len);
-}
-
-#define DUETOS_DSOUND_HOST_TEST 1
 #pragma push_macro("__declspec")
 #undef __declspec
 #define __declspec(x)

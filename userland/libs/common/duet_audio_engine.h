@@ -120,11 +120,12 @@ static void duet_ae_sys_thread_join(long long handle)
     while (duet_ae_syscall(55 /* SYS_THREAD_EXIT_CODE */, (DuetAePtr)handle, 0, 0, 0) == 0x103 /* STILL_ACTIVE */)
         duet_ae_sys_sleep_ms(1u);
 }
-static void duet_ae_sys_event_set(DuetAePtr event)
+/* `static inline` marks what not every DLL uses. */
+static inline void duet_ae_sys_event_set(DuetAePtr event)
 {
     (void)duet_ae_syscall(31 /* SYS_EVENT_SET */, event, 0, 0, 0);
 }
-static void duet_ae_sys_post(DuetAePtr target, DuetAeU32 msg, DuetAePtr wparam, DuetAePtr lparam)
+static inline void duet_ae_sys_post(DuetAePtr target, DuetAeU32 msg, DuetAePtr wparam, DuetAePtr lparam)
 {
     (void)duet_ae_syscall(64 /* SYS_WIN_POST_MSG */, target, msg, wparam, lparam);
 }
@@ -327,7 +328,7 @@ static int duet_ae_on_engine_thread(void)
 
 /* Wait until the engine no longer uses what the caller has just taken off its
  * lists: the turn that may still have seen it is over. */
-static void duet_ae_quiesce(void)
+static inline void duet_ae_quiesce(void)
 {
     if (duet_ae_on_engine_thread())
         return;

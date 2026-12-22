@@ -359,7 +359,7 @@ extern "C"
         const unsigned int rate =
             (unsigned int)w[4] | ((unsigned int)w[5] << 8) | ((unsigned int)w[6] << 16) | ((unsigned int)w[7] << 24);
         const unsigned int bits = (unsigned int)w[14] | ((unsigned int)w[15] << 8);
-        if (tag == 0xFFFEu)
+        if (tag == 0xFFFEu && ((unsigned int)w[16] | ((unsigned int)w[17] << 8)) >= 22u) /* cbSize */
             tag = (unsigned int)w[24] | ((unsigned int)w[25] << 8);
         if (ch < 1u || ch > DUET_AUDIO_MAX_CHANNELS || rate < 4000u || rate > 192000u)
             return 0;
