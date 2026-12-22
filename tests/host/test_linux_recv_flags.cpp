@@ -247,6 +247,25 @@ void TestSignalEndsASleepingReceive()
     EXPECT_EQ(ReadUntilSignal(kDgram, 0, read), kIntr);
 }
 
+// SO_RCVTIMEO ends the wait with -EAGAIN, on an AF_UNIX socket too.
+void TestReceiveTimeout()
+{
+    for (u16 type : {kDgram, kStream})
+    {
+        i32 sv[2];
+        EXPECT_TRUE(Pair(type, sv));
+        EXPECT_FALSE(li::SocketFdHasReceiveTimeout(&g_proc, static_cast<u64>(sv[1])));
+        net::SocketSetRecvTimeout(g_fds[sv[1]].sock, 5);
+        EXPECT_TRUE(li::SocketFdHasReceiveTimeout(&g_proc, static_cast<u64>(sv[1])));
+        char buf[8];
+        EXPECT_EQ(Recv(sv[1], buf, sizeof(buf), 0), kAgain);
+        EXPECT_EQ(Send(sv[0], "abc", 3), i64{3});
+        EXPECT_EQ(Recv(sv[1], buf, sizeof(buf), 0), i64{3});
+        Close(sv[0]);
+        Close(sv[1]);
+    }
+}
+
 void TestTruncReturnsTheRealLength()
 {
     i32 sv[2];
@@ -554,6 +573,7 @@ int main()
     TestWaitallEndsAtEof();
     TestSignalEndsWaitall();
     TestSignalEndsASleepingReceive();
+    TestReceiveTimeout();
     TestTruncReturnsTheRealLength();
     TestRecvmsgReportsTruncation();
     TestRecvmsgDescriptors();

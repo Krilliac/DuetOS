@@ -41,6 +41,10 @@ i64 DoSocketpair(u64 domain, u64 type, u64 protocol, u64 user_sv);
 i64 SocketFdRead(u32 idx, u64 user_dst, u64 len, bool nonblocking = false);
 i64 SocketFdWrite(u32 idx, u64 user_src, u64 len, bool nonblocking = false);
 
+// True when `fd` is a socket with SO_RCVTIMEO set. A receive on such a socket
+// is never restarted after a signal (signal(7)).
+bool SocketFdHasReceiveTimeout(::duetos::core::Process* p, u64 fd);
+
 // Destroy callback of a socket's KFile: drops what is queued for the socket
 // (SCM_RIGHTS) and its pool reference. May run nested inside itself, when a
 // queued descriptor was the last one of another socket; the nested call only

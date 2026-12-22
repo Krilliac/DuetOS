@@ -35,6 +35,11 @@
 namespace duetos::subsystems::linux::internal
 {
 
+// Defined in pidfd_splice.cpp.
+u64 LinuxPollEventSequenceSnapshot();
+const u64* LinuxPollEventSequenceAddress();
+sched::WaitQueue* LinuxPollEventWq();
+
 namespace
 {
 
@@ -791,18 +796,63 @@ static bool ScatterToUser(const LinuxIovec* iovs, u64 iov_count, u64 offset, con
     return true;
 }
 
-static i64 RecvDgramToUser(u32 idx, u16 family, const LinuxIovec* iovs, u64 iov_count, u64 len, u64 flags,
-                           bool nonblocking, RecvSource* src, u64* msg_flags)
+// Run `try_receive` (a non-blocking receive on socket `idx`) until it gives
+// something other than -EAGAIN. A caught signal or a kill ends the wait with
+// -EINTR, SO_RCVTIMEO with -EAGAIN. Sleeps on the poll queue, which socket
+// activity and sent signals both wake; no lock or socket pin is held meanwhile,
+// and the caller's descriptor reference keeps the socket.
+template <typename TryReceive> static i64 ReceiveOrSleep(core::Process* p, u32 idx, TryReceive try_receive)
+{
+    constexpr u64 kFallbackTicks = 10; // as poll() does
+    const u64 timeout = ::duetos::net::SocketRecvTimeout(idx);
+    const u64 now = sched::SchedNowTicks();
+    const u64 deadline = (timeout == 0 || timeout > ~u64{0} - now) ? ~u64{0} : now + timeout;
+    while (true)
+    {
+        const u64 observed = LinuxPollEventSequenceSnapshot();
+        const i64 got = try_receive();
+        if (got != kEAGAIN)
+            return got;
+        if (LinuxWaitInterrupted(p))
+            return kEINTR;
+        // An arriving TCP segment does not wake the poll queue: look every tick.
+        const bool on_wire = ::duetos::net::SocketTcbOf(idx) != ::duetos::net::tcp::kInvalidTcbId;
+        const u64 step = LinuxWaitClampTicks(p, deadline, on_wire ? 1 : kFallbackTicks);
+        if (step == 0)
+            return kEAGAIN;
+        if (sched::WaitQueueBlockIfSequenceUnchangedTimeoutCancellable(LinuxPollEventWq(),
+                                                                       LinuxPollEventSequenceAddress(), observed,
+                                                                       step) == sched::WaitQueueBlockResult::Cancelled)
+            return kEINTR;
+    }
+}
+
+static i64 ReceiveDgram(core::Process* p, u32 idx, u16 family, u8* out, u32 cap, u32* truth, RecvSource* src,
+                        bool nonblocking, bool peek)
+{
+    const auto try_receive = [&]
+    {
+        return (family == kAfInet6)
+                   ? ::duetos::net::SocketRecvDgramExV6(idx, out, cap, truth, &src->ip6, &src->port, true, peek)
+                   : ::duetos::net::SocketRecvDgramEx(idx, out, cap, truth, &src->ip, &src->port, src->unix_path,
+                                                      &src->unix_path_len, true, peek);
+    };
+    return nonblocking ? try_receive() : ReceiveOrSleep(p, idx, try_receive);
+}
+
+static i64 ReceiveStream(core::Process* p, u32 idx, u8* out, u32 cap, i32 peek_at, bool nonblocking)
+{
+    const auto try_receive = [&] { return ::duetos::net::SocketRecvStreamNonblocking(idx, out, cap, peek_at); };
+    return nonblocking ? try_receive() : ReceiveOrSleep(p, idx, try_receive);
+}
+
+static i64 RecvDgramToUser(core::Process* p, u32 idx, u16 family, const LinuxIovec* iovs, u64 iov_count, u64 len,
+                           u64 flags, bool nonblocking, RecvSource* src, u64* msg_flags)
 {
     u8 stage[::duetos::net::kSocketDgramPayloadCap];
     const u32 cap = static_cast<u32>((len < sizeof(stage)) ? len : sizeof(stage));
-    const bool peek = (flags & kMsgPeek) != 0;
     u32 truth = 0;
-    const i64 got =
-        (family == kAfInet6)
-            ? ::duetos::net::SocketRecvDgramExV6(idx, stage, cap, &truth, &src->ip6, &src->port, nonblocking, peek)
-            : ::duetos::net::SocketRecvDgramEx(idx, stage, cap, &truth, &src->ip, &src->port, src->unix_path,
-                                               &src->unix_path_len, nonblocking, peek);
+    const i64 got = ReceiveDgram(p, idx, family, stage, cap, &truth, src, nonblocking, (flags & kMsgPeek) != 0);
     if (got < 0)
         return got;
     if (!ScatterToUser(iovs, iov_count, 0, stage, static_cast<u64>(got)))
@@ -835,8 +885,7 @@ static i64 RecvStreamToUser(core::Process* p, u32 idx, u16 family, const LinuxIo
         const u32 cap = static_cast<u32>((left < sizeof(stage)) ? left : sizeof(stage));
         const i32 peek_at = peek ? static_cast<i32>(done) : ::duetos::net::tcp::kRecvTake;
         const bool try_only = nonblocking || (peek && done != 0);
-        const i64 got = try_only ? ::duetos::net::SocketRecvStreamNonblocking(idx, stage, cap, peek_at)
-                                 : ::duetos::net::SocketRecvStream(idx, stage, cap, peek_at);
+        const i64 got = ReceiveStream(p, idx, stage, cap, peek_at, try_only);
         if (got <= 0)
             return (done != 0) ? static_cast<i64>(done) : got;
         if (!discard && !ScatterToUser(iovs, iov_count, done, stage, static_cast<u64>(got)))
@@ -866,7 +915,7 @@ static i64 RecvToUser(core::Process* p, u32 idx, const LinuxIovec* iovs, u64 iov
     if (len > kRecvMaxBytes)
         len = kRecvMaxBytes;
     if (socket_type == ::duetos::net::kSocketTypeDgram)
-        return RecvDgramToUser(idx, family, iovs, iov_count, len, flags, nonblocking, src, msg_flags);
+        return RecvDgramToUser(p, idx, family, iovs, iov_count, len, flags, nonblocking, src, msg_flags);
     return RecvStreamToUser(p, idx, family, iovs, iov_count, len, flags, nonblocking);
 }
 
@@ -1492,22 +1541,34 @@ i64 SocketFdRead(u32 idx, u64 user_dst, u64 len, bool nonblocking)
     if (len > kStageCap)
         len = kStageCap;
     u8 stage[kStageCap];
+    core::Process* p = core::CurrentProcess();
     if (socket_type == ::duetos::net::kSocketTypeDgram)
     {
         u32 truth = 0;
-        const i64 got = ::duetos::net::SocketRecvDgramEx(idx, stage, static_cast<u32>(len), &truth, nullptr, nullptr,
-                                                         nullptr, nullptr, nonblocking);
+        RecvSource src{};
+        const i64 got = ReceiveDgram(p, idx, ::duetos::net::SocketFamilyOf(idx), stage, static_cast<u32>(len), &truth,
+                                     &src, nonblocking, /*peek=*/false);
         if (got < 0)
             return got;
         if (got > 0 && !mm::CopyToUser(reinterpret_cast<void*>(user_dst), stage, static_cast<u64>(got)))
             return kEFAULT;
         return got;
     }
-    const i64 got = nonblocking ? ::duetos::net::SocketRecvStreamNonblocking(idx, stage, static_cast<u32>(len))
-                                : ::duetos::net::SocketRecvStream(idx, stage, static_cast<u32>(len));
+    const i64 got = ReceiveStream(p, idx, stage, static_cast<u32>(len), ::duetos::net::tcp::kRecvTake, nonblocking);
     if (got > 0 && !mm::CopyToUser(reinterpret_cast<void*>(user_dst), stage, static_cast<u64>(got)))
         return kEFAULT;
     return got;
+}
+
+bool SocketFdHasReceiveTimeout(core::Process* p, u64 fd)
+{
+    core::LinuxFdAcquired acquired{};
+    u32 idx;
+    if (!FdAcquireSocket(p, fd, &acquired, idx))
+        return false;
+    const bool has_timeout = ::duetos::net::SocketRecvTimeout(idx) != 0;
+    core::LinuxFdAcquiredRelease(&acquired);
+    return has_timeout;
 }
 
 i64 SocketFdWrite(u32 idx, u64 user_src, u64 len, bool nonblocking)

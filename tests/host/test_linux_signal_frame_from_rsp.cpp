@@ -329,6 +329,37 @@ void NestedHandlersReturnInOrder()
     EXPECT_EQ(f.rip, u64{0x400700});
 }
 
+// Whether an interrupted receive runs again is up to the handler that is due.
+void RestartFollowsTheHandler()
+{
+    constexpr u64 kSaRestartFlag = 0x10000000;
+    auto p = NewProcess(6);
+    p->linux_sigactions[12] = p->linux_sigactions[kUsr1];
+    p->linux_sigactions[12].flags |= kSaRestartFlag;
+    p->linux_sigactions[1].handler_va = 1; // SIG_IGN
+    p->linux_sigactions[1].flags = kSaRestartFlag;
+    g_proc = p.get();
+    g_blocked = 0;
+    const auto with = [&](u64 pending, u64 blocked)
+    {
+        g_pending = pending;
+        g_blocked = blocked;
+        return li::LinuxPendingSignalRestarts(p.get());
+    };
+    const u64 usr1 = core::ProcessLinuxSignalBit(kUsr1);
+    const u64 usr2 = core::ProcessLinuxSignalBit(12);
+    EXPECT_FALSE(with(0, 0));
+    EXPECT_FALSE(with(usr1, 0));
+    EXPECT_TRUE(with(usr2, 0));
+    EXPECT_FALSE(with(usr1 | usr2, 0)); // SIGUSR1 is delivered first
+    EXPECT_TRUE(with(usr1 | usr2, usr1));
+    EXPECT_FALSE(with(usr2, usr2));
+    EXPECT_FALSE(with(core::ProcessLinuxSignalBit(1), 0));
+    EXPECT_FALSE(with(core::ProcessLinuxSignalBit(15), 0)); // SIGTERM, default action
+    g_pending = 0;
+    g_blocked = 0;
+}
+
 // rt_sigreturn without a frame under rsp restores nothing.
 void ForgedReturns()
 {
@@ -377,6 +408,7 @@ int main()
     HandlersLeftByLongjmp();
     ForkInsideAHandler();
     NestedHandlersReturnInOrder();
+    RestartFollowsTheHandler();
     ForgedReturns();
     return ::duetos_host_test::finish_main("linux_signal_frame_from_rsp");
 }

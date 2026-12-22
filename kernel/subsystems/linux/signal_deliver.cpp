@@ -53,6 +53,7 @@ constexpr u64 kSignalFrameMagic = 0x4653534F54455544ULL;
 // rt_sigreturn. Without it, v0 has no user-mode pad we can route
 // the handler return through.
 constexpr u64 kSaRestorer = 0x04000000;
+constexpr u64 kSaRestart = 0x10000000;
 
 // SIG_DFL / SIG_IGN sentinels (Linux). Handler VAs equal to one
 // of these are NOT user-installed handlers.
@@ -1076,6 +1077,31 @@ bool LinuxWaitInterrupted(::duetos::core::Process* p)
     }
     ::duetos::sync::SpinLockRelease(g_signal_deliver_lock, flags);
     return interrupt;
+}
+
+bool LinuxPendingSignalRestarts(::duetos::core::Process* p)
+{
+    if (p == nullptr)
+        return false;
+    const u64 pending = PendingForThread(p, ::duetos::sched::CurrentTaskId());
+    bool restarts = false;
+    const ::duetos::sync::IrqFlags flags = ::duetos::sync::SpinLockAcquire(g_signal_deliver_lock);
+    const u64 live = pending & ~::duetos::sched::SchedLinuxSigBlocked(::duetos::sched::CurrentTask());
+    for (u32 sig = 1; sig < ::duetos::core::Process::kLinuxSignalCount && live != 0; ++sig)
+    {
+        if ((live & ::duetos::core::ProcessLinuxSignalBit(sig)) == 0)
+            continue;
+        const auto& slot = p->linux_sigactions[sig];
+        const LinuxUnblockedSignalAction action =
+            LinuxClassifyUnblockedSignal(sig, slot.handler_va, LinuxSignalIsFatalDefault(sig));
+        if (action == LinuxUnblockedSignalAction::Keep)
+            continue;
+        // PickEligible takes the lowest one that has an action.
+        restarts = action == LinuxUnblockedSignalAction::RunHandler && (slot.flags & kSaRestart) != 0;
+        break;
+    }
+    ::duetos::sync::SpinLockRelease(g_signal_deliver_lock, flags);
+    return restarts;
 }
 
 LinuxWaitResult LinuxInterruptibleWait(::duetos::core::Process* p, u64 deadline_tick)

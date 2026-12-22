@@ -518,6 +518,9 @@ i64 SocketRecvStream(u32 idx, u8* out, u32 cap, i32 peek_at);
 /// indefinitely on a stalled connection. No-op on an invalid index.
 void SocketSetRecvTimeout(u32 idx, u64 ticks);
 
+/// The value SocketSetRecvTimeout stored; 0 = block forever, or no such socket.
+u64 SocketRecvTimeout(u32 idx);
+
 /// shutdown(2) half-close. how: 0 = SHUT_RD, 1 = SHUT_WR, 2 = SHUT_RDWR.
 bool SocketShutdown(u32 idx, u32 how);
 

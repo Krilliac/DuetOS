@@ -2377,6 +2377,17 @@ void SocketSetRecvTimeout(u32 idx, u64 ticks)
     pin.mutable_socket().recv_timeout_ticks = ticks;
 }
 
+u64 SocketRecvTimeout(u32 idx)
+{
+    if (idx >= kSocketPoolCap)
+        return 0;
+    SocketOperationPin pin(idx);
+    if (!pin)
+        return 0;
+    sync::SpinLockGuard guard(g_sock_lock);
+    return pin.mutable_socket().recv_timeout_ticks;
+}
+
 bool SocketShutdown(u32 idx, u32 how)
 {
     if (idx >= kSocketPoolCap)
