@@ -213,8 +213,8 @@ u32 FalloffOnePixelOut(u32 bloom, u8 opacity)
 }
 
 // The no-gap property for the shadow now on the screen. `inner` is the
-// alpha of the ring next to the object, `near` the alpha one pixel out.
-void ExpectNoGap(const Object& o, u32 inner, u32 near, const char* what)
+// alpha of the ring next to the object, `one_out` the alpha one pixel out.
+void ExpectNoGap(const Object& o, u32 inner, u32 one_out, const char* what)
 {
     u32 twice = 0;
     u32 inside = 0;
@@ -235,7 +235,7 @@ void ExpectNoGap(const Object& o, u32 inner, u32 near, const char* what)
     {
         const i32 inset = static_cast<i32>(RowInset(o, py));
         const bool corner_row = (py - o.y < cr) || (o.y + o.h - 1 - py < cr);
-        const u32 first_min = corner_row ? near : inner;
+        const u32 first_min = corner_row ? one_out : inner;
         Walk(o.x + inset - 1, py, -1, 0, inner, first_min, tally);
         Walk(o.x + o.w - inset, py, +1, 0, inner, first_min, tally);
     }
@@ -245,7 +245,7 @@ void ExpectNoGap(const Object& o, u32 inner, u32 near, const char* what)
     {
         const i32 inset = static_cast<i32>(RowInset(turned, px));
         const bool corner_col = (px - o.x < cr) || (o.x + o.w - 1 - px < cr);
-        const u32 first_min = corner_col ? near : inner;
+        const u32 first_min = corner_col ? one_out : inner;
         Walk(px, o.y + inset - 1, 0, -1, inner, first_min, tally);
         Walk(px, o.y + o.h - inset, 0, +1, inner, first_min, tally);
     }
@@ -266,7 +266,7 @@ void ExpectNoGap(const Object& o, u32 inner, u32 near, const char* what)
             px += c[2];
             py += c[3];
         }
-        Walk(px, py, c[2], c[3], inner, near, tally);
+        Walk(px, py, c[2], c[3], inner, one_out, tally);
     }
 
     if (twice != 0u || inside != 0u || tally.weak_starts != 0u || tally.rises != 0u || g_out_of_bounds != 0u)
@@ -288,11 +288,11 @@ void ExpectNoGap(const Object& o, u32 inner, u32 near, const char* what)
 // `bloom` is how far its shadow reaches.
 void ExpectTaskbarShadow(const Object& bar, u8 opacity, u32 bloom, const char* what)
 {
-    const u32 near = FalloffOnePixelOut(bloom, opacity);
+    const u32 one_out = FalloffOnePixelOut(bloom, opacity);
     Screen(1024, 768);
     DrawTaskbarShadow(static_cast<u32>(bar.x), static_cast<u32>(bar.y), static_cast<u32>(bar.w),
                       static_cast<u32>(bar.h), bar.cr, opacity);
-    ExpectNoGap(bar, opacity, near, what);
+    ExpectNoGap(bar, opacity, one_out, what);
     const i32 mid = bar.x + bar.w / 2;
     EXPECT_EQ(A(mid, bar.y - 1), static_cast<u32>(opacity));
     EXPECT_TRUE(A(mid, bar.y - static_cast<i32>(bloom) / 2) > 0u);
@@ -313,10 +313,10 @@ int main()
         for (const u32 cr : corner_radii)
         {
             profile.corner_radius = cr;
-            const u32 near = FalloffOnePixelOut(profile.radius, profile.opacity);
+            const u32 one_out = FalloffOnePixelOut(profile.radius, profile.opacity);
             Screen(400, 300);
             RenderShadowProfile(window.x, window.y, static_cast<u32>(window.w), static_cast<u32>(window.h), profile);
-            ExpectNoGap(Object{window.x, window.y, window.w, window.h, cr}, profile.opacity, near, "window");
+            ExpectNoGap(Object{window.x, window.y, window.w, window.h, cr}, profile.opacity, one_out, "window");
 
             // The rows the offset uncovers carry the inner strength, the ring
             // goes on from there, and above the window it starts at the edge.
@@ -338,10 +338,10 @@ int main()
     {
         ShadowProfile lifted = kAeroActiveShadowProfile;
         lifted.offset_y = -4;
-        const u32 near = FalloffOnePixelOut(lifted.radius, lifted.opacity);
+        const u32 one_out = FalloffOnePixelOut(lifted.radius, lifted.opacity);
         Screen(400, 300);
         RenderShadowProfile(window.x, window.y, static_cast<u32>(window.w), static_cast<u32>(window.h), lifted);
-        ExpectNoGap(Object{window.x, window.y, window.w, window.h, lifted.corner_radius}, lifted.opacity, near,
+        ExpectNoGap(Object{window.x, window.y, window.w, window.h, lifted.corner_radius}, lifted.opacity, one_out,
                     "window, offset upwards");
         EXPECT_EQ(A(window.x + window.w / 2, window.y - 4), static_cast<u32>(lifted.opacity));
     }
