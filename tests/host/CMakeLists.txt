@@ -2162,6 +2162,9 @@ target_sources(test_createprocess_cmdline PRIVATE "../../kernel/subsystems/win32
 add_host_test(crt_strftime)
 target_include_directories(test_crt_strftime PRIVATE "../..")
 
+add_host_test(crt_strtod)
+target_include_directories(test_crt_strtod PRIVATE "../..")
+
 # These kernel TUs mix pure decisions with hardware, the scheduler, and VM.
 # Compile the named production functions in hosted fixtures with controlled
 # dependencies. A top-level closing brace is flush left in the kernel style.
