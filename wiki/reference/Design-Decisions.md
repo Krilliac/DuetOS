@@ -20966,3 +20966,17 @@ Ruled out:
   path looks installed, and it would replace a good older copy.
 - Failing every close that lacks TLS `close_notify`: responses framed only by
   the close download today from servers that never send it.
+
+## 2026-12-22: a truncate refunds at most what the uid has charged
+
+A file older than the quota was never charged, and `QuotaRelease` refuses a
+refund larger than the charge, so emptying such a file refunded nothing and
+left the user at the hard limit. `QuotaReleaseCapped` releases a write's
+reservation exactly and caps the rest, under one lock hold; the truncate and
+delete routes both use it.
+
+Ruled out:
+
+- Making `QuotaRelease` cap: its `UnderflowBlocked` finds accounting bugs.
+- Reading the usage and then releasing: two shrinks between the two steps ask
+  for the same blocks and one refund is lost.

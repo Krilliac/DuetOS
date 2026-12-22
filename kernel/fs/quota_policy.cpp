@@ -434,19 +434,11 @@ void HookRelease(const QuotaHookTarget& target, u32 uid, u32 inodes, u64 old_byt
     {
         return;
     }
-    QuotaEntry entry{};
-    if (QuotaQuery(vid, uid, &entry) != QuotaStatus::Ok)
-    {
-        return;
-    }
     const u64 before = QuotaBytesToBlocks(old_bytes, bs);
     const u64 after = QuotaBytesToBlocks(new_bytes, bs);
-    u64 blocks = (before > after) ? before - after : 0ull;
-    // Capped: a file that predates the quota was never charged, and the engine
-    // refuses the whole refund on underflow.
-    blocks = (blocks < entry.blocks_used) ? blocks : entry.blocks_used;
-    const u64 files = (inodes < entry.inodes_used) ? inodes : entry.inodes_used;
-    (void)QuotaRelease(vid, uid, blocks, files);
+    const u64 blocks = (before > after) ? before - after : 0ull;
+    // Capped: a file that predates the quota was never charged.
+    (void)QuotaReleaseCapped(vid, uid, 0ull, blocks, inodes);
 }
 
 constexpr QuotaHookTable kHookTable = {&HookActive, &HookCharge, &HookRelease};

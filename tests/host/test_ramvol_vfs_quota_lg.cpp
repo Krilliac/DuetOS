@@ -1749,6 +1749,149 @@ void TestFc1ConcurrentAppendVsPwriteQuotaExact()
     ResetQuotaWorld();
 }
 
+u64 ChargedBlocks(u32 uid)
+{
+    fs::quota::QuotaEntry e{};
+    (void)fs::quota::QuotaQuery(101u, uid, &e);
+    return e.blocks_used;
+}
+
+u64 VolumeBlocks()
+{
+    fs::quota::QuotaVolume v{};
+    EXPECT_EQ(fs::quota::QuotaQueryVolume(101u, &v), fs::quota::QuotaStatus::Ok);
+    return v.used_blocks;
+}
+
+void BindRamVolQuota(u64 hard_blocks)
+{
+    EXPECT_EQ(fs::quota::QuotaInitVolume(101u, 100u, 100u, 60u, 60u), fs::quota::QuotaStatus::Ok);
+    EXPECT_EQ(fs::quota::QuotaSetLimit(101u, 1000u, 0u, hard_blocks, 0u, 0u), fs::quota::QuotaStatus::Ok);
+    EXPECT_EQ(fs::quota::QuotaBridgeRegisterMount(fs::VfsBackend::RamVol, 0u, 101u, 4096u, true, "/tmp"),
+              fs::quota::QuotaStatus::Ok);
+}
+
+u32 OpenWithBlocks(const char* path, u32 blocks)
+{
+    const i64 fd = OpenCanonicalPath(&g_proc, path, 0x40u | 0x2u, true, 0644);
+    EXPECT_TRUE(fd >= 3);
+    std::vector<u8> page(4096u, 0x44u);
+    for (u32 i = 0; i < blocks; ++i)
+        EXPECT_EQ(PwriteFd(static_cast<u32>(fd), page.data(), 4096u, i * 4096ull), 4096);
+    return static_cast<u32>(fd);
+}
+
+// A file older than the quota was never charged. Shrinking it refunds what the
+// uid has charged, no more: it must not stay stuck at the hard limit.
+void TestShrinkFileOlderThanQuota()
+{
+    std::vector<u8> page(4096u, 0x66u);
+    for (int mode = 0; mode < 3; ++mode) // ftruncate, truncate(path), O_TRUNC
+    {
+        ResetFds();
+        ResetQuotaWorld();
+        g_test_uid = 1000u;
+        const u32 fd = OpenWithBlocks("/tmp/q_old", 12u);
+        BindRamVolQuota(10u);
+        for (u32 i = 12u; i < 22u; ++i)
+            EXPECT_EQ(PwriteFd(fd, page.data(), 4096u, i * 4096ull), 4096);
+        EXPECT_EQ(ChargedBlocks(1000u), 10ull);
+        EXPECT_EQ(PwriteFd(fd, page.data(), 4096u, 22u * 4096ull), -122);
+
+        if (mode == 0)
+            EXPECT_EQ(DoFtruncate(fd, 0u), 0);
+        else if (mode == 1)
+            EXPECT_EQ(DoTruncate(reinterpret_cast<u64>("/tmp/q_old"), 0u), 0);
+        else
+            EXPECT_TRUE(OpenCanonicalPath(&g_proc, "/tmp/q_old", 0x200u | 0x1u, true, 0) >= 3);
+
+        EXPECT_EQ(ChargedBlocks(1000u), 0ull);
+        EXPECT_EQ(VolumeBlocks(), 0ull);
+        EXPECT_EQ(PwriteFd(fd, page.data(), 4096u, 0u), 4096);
+        EXPECT_EQ(ChargedBlocks(1000u), 1ull);
+        EXPECT_TRUE(fs::RamVolUnlink("/tmp/q_old"));
+    }
+
+    // Partial shrinks: 3 old + 2 charged blocks, down to 4, then down to 1.
+    ResetFds();
+    ResetQuotaWorld();
+    const u32 part = OpenWithBlocks("/tmp/q_part", 3u);
+    BindRamVolQuota(10u);
+    for (u32 i = 3u; i < 5u; ++i)
+        EXPECT_EQ(PwriteFd(part, page.data(), 4096u, i * 4096ull), 4096);
+    EXPECT_EQ(DoFtruncate(part, 4u * 4096u), 0);
+    EXPECT_EQ(ChargedBlocks(1000u), 1ull);
+    EXPECT_EQ(DoFtruncate(part, 4096u), 0);
+    EXPECT_EQ(ChargedBlocks(1000u), 0ull);
+    EXPECT_EQ(VolumeBlocks(), 0ull);
+    EXPECT_TRUE(fs::RamVolUnlink("/tmp/q_part"));
+
+    // Everything charged: exactly the shrunk blocks come back.
+    const u32 plain = OpenWithBlocks("/tmp/q_plain", 4u);
+    EXPECT_EQ(DoFtruncate(plain, 4096u), 0);
+    EXPECT_EQ(ChargedBlocks(1000u), 1ull);
+    EXPECT_EQ(VolumeBlocks(), 1ull);
+    EXPECT_TRUE(fs::RamVolUnlink("/tmp/q_plain"));
+
+    // Two uids on one file: the one who truncates gets back only its own charge.
+    ResetFds();
+    ResetQuotaWorld();
+    BindRamVolQuota(10u);
+    const u32 both = OpenWithBlocks("/tmp/q_both", 3u);
+    g_test_uid = 1001u;
+    EXPECT_EQ(PwriteFd(both, page.data(), 4096u, 3u * 4096ull), 4096);
+    EXPECT_EQ(DoFtruncate(both, 0u), 0);
+    EXPECT_EQ(ChargedBlocks(1001u), 0ull);
+    EXPECT_EQ(ChargedBlocks(1000u), 3ull);
+    EXPECT_EQ(VolumeBlocks(), 3ull);
+    EXPECT_TRUE(fs::RamVolUnlink("/tmp/q_both"));
+
+    // A uid with no entry has nothing to get back, and that is not an error.
+    const u32 none = OpenWithBlocks("/tmp/q_none", 0u);
+    g_test_uid = 1000u;
+    EXPECT_EQ(PwriteFd(none, page.data(), 4096u, 0u), 4096);
+    g_test_uid = 1002u;
+    g_quota_warn_logs.store(0u);
+    EXPECT_EQ(DoFtruncate(none, 0u), 0);
+    EXPECT_EQ(g_quota_warn_logs.load(), 0u);
+    EXPECT_EQ(ChargedBlocks(1000u), 4ull);
+    EXPECT_EQ(VolumeBlocks(), 4ull);
+    EXPECT_TRUE(fs::RamVolUnlink("/tmp/q_none"));
+    g_test_uid = 1000u;
+    ResetQuotaWorld();
+}
+
+// Two shrinks of uncharged data at once, without the VFS write lock around the
+// commit: together they may refund no more than the uid has charged.
+void TestParallelShrinksStopAtZero()
+{
+    ResetQuotaWorld();
+    for (int iter = 0; iter < 200; ++iter)
+    {
+        ResetQuotaWorld();
+        BindRamVolQuota(10u);
+        EXPECT_EQ(fs::quota::QuotaCharge(101u, 1000u, 3u, 0u, 1u), fs::quota::QuotaStatus::Ok);
+        EXPECT_EQ(fs::quota::QuotaCharge(101u, 1001u, 5u, 0u, 1u), fs::quota::QuotaStatus::Ok);
+        fs::quota::QuotaStatus st[2] = {};
+        auto shrink = [&st](int k)
+        {
+            fs::quota::QuotaReservation res{};
+            st[k] = fs::quota::QuotaPreWrite(101u, 1000u, 8192u, 0u, 4096u, 1u, &res);
+            if (st[k] == fs::quota::QuotaStatus::Ok)
+                st[k] = fs::quota::QuotaCommitWrite(&res, 0u, 8192u, 4096u, 1u);
+        };
+        std::thread ta(shrink, 0);
+        std::thread tb(shrink, 1);
+        ta.join();
+        tb.join();
+        EXPECT_EQ(st[0], fs::quota::QuotaStatus::Ok);
+        EXPECT_EQ(st[1], fs::quota::QuotaStatus::Ok);
+        EXPECT_EQ(ChargedBlocks(1000u), 0ull);
+        EXPECT_EQ(VolumeBlocks(), 5ull);
+    }
+    ResetQuotaWorld();
+}
+
 void TestFc1CommitErrorLoggedAndReturned()
 {
     ResetFds();
@@ -1766,7 +1909,8 @@ void TestFc1CommitErrorLoggedAndReturned()
     EXPECT_EQ(fs::VfsQuotaReserveLocked(&g_proc, 0u, 4096u, &st), 0);
     EXPECT_TRUE(st.active);
     g_quota_warn_logs.store(0u);
-    const i64 rc = fs::VfsQuotaFinishWrite(&st, true, 0u, 4096ull * 100ull);
+    // 100 blocks written against a reservation of one: the late charge passes the limit.
+    const i64 rc = fs::VfsQuotaFinishWrite(&st, true, 4096ull * 100ull, 0u);
     EXPECT_TRUE(rc < 0);
     EXPECT_FALSE(st.lock_held);
     EXPECT_FALSE(st.active);
@@ -2175,6 +2319,8 @@ int main()
     TestFc1ConcurrentDualFdFtruncateNoDoubleRefund();
     TestFc1ConcurrentAppendVsPwriteQuotaExact();
     TestFc1CommitErrorLoggedAndReturned();
+    TestShrinkFileOlderThanQuota();
+    TestParallelShrinksStopAtZero();
     TestFc1Fat32RetiredPinnedSlotFailsClosed();
     TestFc1SingleLockStatCreateAndDuetNodeSizeFailClosed();
     TestFc2Fat32EmptyFileQuota();

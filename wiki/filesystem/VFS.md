@@ -371,7 +371,8 @@ the log and settings writers) are never charged or refused.
 - Who gets a refund: RamVol records the creator, so the refund goes there
   whoever deletes (a file the kernel created has no creator to refund). FAT32
   records nobody, so the refund goes to the deleting process, and a kernel
-  task's delete refunds nobody.
+  task's delete refunds nobody. A Linux truncate (RamVol and FAT32) refunds
+  the truncating process, never more than it has charged itself.
 - A soft limit's 7-day grace is saved as a wall-clock end time, so it runs
   across reboots.
 - Limits and usage persist in `/QUOTA.DAT` on the system volume, a
@@ -391,8 +392,8 @@ Known limits (`GAP:` in `fs/quota_policy.h`, `quota_hooks.h`,
 - FAT32 stores no owner. A file a program wrote and Files or Trash deletes
   stays counted: the admin clears the count with `quota off MOUNT`, `quota on
   MOUNT` and the limits again. A file the kernel wrote, or one older than the
-  quota, and a program deletes is refunded although it was never charged
-  (capped at what that uid has charged).
+  quota, and a program deletes or truncates is refunded although it was never
+  charged (capped at what that uid has charged, `QuotaReleaseCapped`).
 - RamVol: blocks a program writes into another creator's file are refunded to
   the creator, or to nobody when the kernel created it.
 - A crash or power cut loses the last few seconds of charges. After a streak of

@@ -154,6 +154,14 @@ u32 QuotaEntryCount();
 /// below the configured soft limit.
 [[nodiscard]] QuotaStatus QuotaRelease(u32 volume_id, u32 uid, u64 sub_blocks, u64 sub_inodes);
 
+/// `QuotaRelease` for a caller that cannot know how much of its refund was ever
+/// charged (a file older than the quota), under one lock hold: `exact_blocks` is
+/// released in full or nothing is (`UnderflowBlocked`), then up to
+/// `capped_blocks` / `capped_inodes` of what the uid is still charged. A uid
+/// without an entry has nothing capped to get back and returns `Ok`.
+[[nodiscard]] QuotaStatus QuotaReleaseCapped(u32 volume_id, u32 uid, u64 exact_blocks, u64 capped_blocks,
+                                             u64 capped_inodes);
+
 /// Atomic UID ownership transfer (for `chown`). Volume totals are unchanged.
 /// Validates source balance (`UnderflowBlocked`), destination entry slot
 /// (`TableFull`), and destination hard/soft-grace quotas (`EdquotHard`,
