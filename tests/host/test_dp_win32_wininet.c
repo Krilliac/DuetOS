@@ -1,11 +1,13 @@
 /* DP-03 (WinINet): split headers in many pieces, cut-off downloads reported
  * as errors, socket timeouts from InternetSetOption, CR/LF refused in the
- * request line, and atomic handle allocation. Includes the shipping
+ * request line, atomic handle allocation, and the INTERNET_BUFFERS members
+ * InternetReadFileEx uses. Includes the shipping
  * wininet.c with SYS_SOCKET_OP and SYS_SETLASTERROR replaced by mocks. */
 #include "w2a_c_check.h"
 #include "w2a_sock_mock.h"
 
 #include <pthread.h>
+#include <stdint.h>
 
 #define DUETOS_WININET_HOST_TEST 1
 static void wininet_set_last_error(unsigned int err)
@@ -272,6 +274,74 @@ static void test_close_while_blocked(void)
     cancel_in_body(-9);
 }
 
+/* INTERNET_BUFFERS as documented, x64: the DLL has to fill the caller's
+ * buffer and dwBufferLength and leave every other member alone. */
+typedef struct TestBuffers
+{
+    DWORD dwStructSize;
+    struct TestBuffers* Next;
+    const char* lpcszHeader;
+    DWORD dwHeadersLength;
+    DWORD dwHeadersTotal;
+    void* lpvBuffer;
+    DWORD dwBufferLength;
+    DWORD dwBufferTotal;
+    DWORD dwOffsetLow;
+    DWORD dwOffsetHigh;
+} TestBuffers;
+_Static_assert(__builtin_offsetof(TestBuffers, lpvBuffer) == 32, "x64 lpvBuffer");
+_Static_assert(__builtin_offsetof(TestBuffers, dwBufferLength) == 40, "x64 dwBufferLength");
+_Static_assert(sizeof(TestBuffers) == 56, "x64 INTERNET_BUFFERS");
+
+typedef BOOL (*ReadFileExFn)(HANDLE, void*, DWORD, unsigned long long);
+
+/* headers[] is what the two header-length DWORDs hold; none of it may be used
+ * as an address or a size. */
+static void read_body_ex(ReadFileExFn read_ex, DWORD headers_length, DWORD headers_total)
+{
+    w2a_sock_reset();
+    w2a_sock_add_segment("HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\nhello world");
+    Chain c = open_get();
+    W2A_EXPECT(HttpSendRequestA(c.request, (const char*)0, 0, (void*)0, 0) == 1);
+
+    char chunk[8];
+    char body[32] = {0};
+    DWORD total = 0;
+    for (int i = 0; i < 8; ++i)
+    {
+        TestBuffers b;
+        memset(&b, 0, sizeof(b));
+        b.dwStructSize = sizeof(b);
+        b.dwHeadersLength = headers_length;
+        b.dwHeadersTotal = headers_total;
+        b.lpvBuffer = chunk;
+        b.dwBufferLength = sizeof(chunk);
+        W2A_EXPECT(read_ex(c.request, &b, 0, 0) == 1);
+        W2A_EXPECT(b.lpvBuffer == (void*)chunk);
+        W2A_EXPECT(b.dwHeadersLength == headers_length && b.dwHeadersTotal == headers_total);
+        W2A_EXPECT(b.dwBufferLength <= sizeof(chunk));
+        if (b.dwBufferLength == 0 || b.dwBufferLength > sizeof(chunk) || total + b.dwBufferLength >= sizeof(body))
+            break;
+        memcpy(body + total, chunk, b.dwBufferLength);
+        total += b.dwBufferLength;
+    }
+    W2A_EXPECT(total == 11 && memcmp(body, "hello world", 11) == 0);
+    close_chain(&c);
+}
+
+static void test_read_file_ex_buffers(void)
+{
+    read_body_ex(InternetReadFileExA, 0, 0);
+    read_body_ex(InternetReadFileExW, 0, 0);
+
+    /* Header lengths that spell the address of a canary. */
+    static char canary[64];
+    const unsigned long long at = (unsigned long long)(uintptr_t)canary;
+    read_body_ex(InternetReadFileExA, (DWORD)at, (DWORD)(at >> 32));
+    for (unsigned i = 0; i < sizeof(canary); ++i)
+        W2A_EXPECT(canary[i] == 0);
+}
+
 static int g_slot_owner[256];
 static int g_slot_shared;
 
@@ -310,6 +380,7 @@ int main(void)
     test_timeouts();
     test_control_characters_refused();
     test_close_while_blocked();
+    test_read_file_ex_buffers();
     test_concurrent_handle_allocation();
     return w2a_finish("dp_win32_wininet");
 }
