@@ -9781,6 +9781,26 @@ host_kernel_function(lg_ps2_inject_fairness drivers/input/ps2kbd.cpp "u16 Transl
 host_kernel_function(lg_ps2_inject_fairness drivers/input/ps2kbd.cpp "KeyEvent Ps2KeyboardReadEvent" lg_fair_read_event)
 host_kernel_function(lg_ps2_inject_fairness drivers/input/ps2kbd.cpp "void KeyboardInjectEvent" lg_fair_inject_event)
 
+# The keyboard reader against producers on other CPUs: an event that comes
+# between its look at the rings and its sleep, and the rings' cursors.
+add_host_test(ps2_reader_wakeup)
+add_test(NAME ps2_reader_wakeup_threads COMMAND test_ps2_reader_wakeup threads)
+set_tests_properties(ps2_reader_wakeup_threads PROPERTIES TIMEOUT 120)
+target_link_libraries(test_ps2_reader_wakeup PRIVATE Threads::Threads)
+if(NOT MSVC)
+    target_compile_options(test_ps2_reader_wakeup PRIVATE -Wno-unused-const-variable -Wno-unused-variable -Wno-unused-function)
+endif()
+fuvm_extract_span(ps2_reader_wakeup drivers/input/ps2kbd.cpp "constexpr u16 kDataPort = 0x60;" "constexpr u16 kStatusPort = 0x64;" ps2_wake_ports)
+fuvm_extract_span(ps2_reader_wakeup drivers/input/ps2kbd.cpp "constexpr u8 kStatusOutputFull = 1U << 0;" "constexpr u8 kStatusMouseData = 1U << 5;" ps2_wake_status)
+fuvm_extract_span(ps2_reader_wakeup drivers/input/ps2kbd.cpp "constexpr u64 kRingSize = 64;" "constinit u64 g_ring_tail = 0; // read cursor (task)" ps2_wake_ring)
+fuvm_extract_span(ps2_reader_wakeup drivers/input/ps2kbd.cpp "constinit util::SatU64 g_irqs_seen = 0;" "constinit util::SatU64 g_bytes_dropped = 0;" ps2_wake_stats)
+fuvm_extract_span(ps2_reader_wakeup drivers/input/ps2kbd.cpp "constinit bool g_command_waiting = false;" "constexpr u8 kKbdResend = 0xFE;" ps2_wake_command_state)
+fuvm_extract_span(ps2_reader_wakeup drivers/input/ps2kbd.cpp "constexpr u64 kInjectRingSize = 32;" "    ++g_inject_tail;\n    return true;\n}" ps2_wake_inject)
+host_kernel_function(ps2_reader_wakeup drivers/input/ps2kbd.cpp "void IrqHandler" ps2_wake_irq_handler)
+host_kernel_function(ps2_reader_wakeup drivers/input/ps2kbd.cpp "void KeyboardInjectEvent" ps2_wake_inject_event)
+host_kernel_function(ps2_reader_wakeup drivers/input/ps2kbd.cpp "u8 Ps2KeyboardRead" ps2_wake_read)
+host_kernel_function(ps2_reader_wakeup drivers/input/ps2kbd.cpp "::duetos::core::Result<void> Ps2KeyboardShutdown" ps2_wake_shutdown)
+
 # rdbs: the runtime checker's boot-sector baseline/scan skip RAM-backed block
 # devices (the exFAT self-test disk "ramexfat" keeps its FAT at LBA 1); a real
 # whole disk is still baselined, guarded and reported. CaptureMissingDiskBaselines
