@@ -306,6 +306,10 @@ def main() -> int:
     # "07%"; the hand-rolled two digits also broke at 100).
     need("FormatPercent(cpu_txt" in taskbar, "taskbar.cpp: the CPU figure is not formatted with FormatPercent")
     need("cpu_pct / 10" not in taskbar, "taskbar.cpp: the CPU figure is built digit by digit again")
+    # The Duet Aero top strip shows the same figure ("CPU 00%" at idle).
+    top_strip = code("kernel/drivers/video/top_strip.cpp")
+    need("FormatPercent(" in top_strip, "top_strip.cpp: the CPU chip is not formatted with FormatPercent")
+    need("cpu_pct / 10" not in top_strip, "top_strip.cpp: the CPU chip is built digit by digit (leading zero)")
 
     # A menu row shows a chord only when the chord does what the row does:
     # action 2 cycles the active window, Alt+Tab opens the HUD.
