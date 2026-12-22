@@ -4,7 +4,7 @@
 >
 > **Execution context:** Kernel — single CPU at boot, SMP-aware once spinlocks land
 >
-> **Maturity:** v0 stable; allocators SMP-safe (frame/kheap reentrant spinlock, slab per-cache mutex). Per-CPU lock-free fast-path scaling deferred (B2-followup).
+> **Maturity:** v0 stable; allocators SMP-safe (frame/kheap reentrant spinlock, slab per-cache mutex). Per-CPU slab magazines and a per-CPU frame pool are live; buddy coalescing and scaling above 512 B are open.
 
 ## Overview
 
@@ -231,11 +231,11 @@ the freelist. The guard is irqsave (subsumes the old
 entries legitimately call one another, e.g.
 `AllocateContiguousFrames`→`AllocateFrame`, without splitting
 each into a `*Locked` worker). Slab was already SMP-safe via its
-per-cache `sched::Mutex`. **Deferred (B2-followup):** restoring
-the per-CPU lock-free fast paths (frame warm-pool / slab
-magazine) for *scalability* — correctness is now in place; the
-single global lock per allocator is the contention trade until a
-profile demands the per-CPU split.
+per-cache `sched::Mutex`. Per-CPU slab magazines (`KMalloc` up to
+512 B) and a per-CPU frame pool are live. Still open: take the frame
+pool path out from under `g_frame_lock`, buddy coalescing in the
+frame allocator, and per-CPU scaling for `KMalloc` above 512 B (still
+`g_kheap_lock`).
 
 ### Allocator family — context contract
 

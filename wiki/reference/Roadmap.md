@@ -18,10 +18,11 @@ cleanup debt: move the residual up and delete the rest.
 
 ## Verified backlog (2026-12-19)
 
-The item-level list of open work is
 [`docs/handoff/backlog-2026-12-19.md`](../../docs/handoff/backlog-2026-12-19.md)
-(added in the same PR). It was made by a 63-agent sweep of the tree plus an
-adversarial verification pass of every item against `main` at `f2cd14315`;
+is a dated snapshot of `main` at `f2cd14315`, not the current open list. Its
+Status fields are not updated: check each id against the tree and the deep-pass
+ledger before picking it up. It was made by a 63-agent sweep of the tree plus an
+adversarial verification pass of every item;
 entries below carry `(backlog: <id>)` pointers where one maps, and
 `(unverified 2026-12-19: needs a run/hardware)` where only a run or hardware can
 decide the state, and `(not decidable from the repo, 2026-12-19)` for counts,
@@ -38,9 +39,11 @@ per-CPU lockdep/event-trace/soft-lockup arrays, and MLFQ aging have landed (see
 [Scheduler](../kernel/Scheduler.md) and [Synchronization](../kernel/Synchronization.md)).
 Remaining scalability/portability follow-ons:
 
-- **Allocator fast paths:** buddy coalescing + per-CPU lock-free allocator fast
-  paths (frame warm-pool / slab magazine) — correctness is already in place under
-  one global allocator lock (see [Memory Management](../kernel/Memory-Management.md)).
+- **Allocator fast paths:** per-CPU slab magazines (`KMalloc` up to 512 B) and a
+  per-CPU frame pool are live (see [Memory Management](../kernel/Memory-Management.md)).
+  Remaining: take the frame pool path out from under `g_frame_lock`, buddy
+  coalescing in the frame allocator, and per-CPU scaling for `KMalloc` above
+  512 B (still `g_kheap_lock`).
 - **Timer frequency abstraction:** move LAPIC-divider + tick-frequency programming
   out of `arch::TimerInit` into `time::TimerConfigure(hz)` once an ARM64 /
   generic-timer backend justifies the abstraction.
@@ -122,9 +125,10 @@ retrofitted after. See
 verdict matrix. (Classes E, M, N, O, CC, FF, GG, II-scaffolding
 landed.)
 
-- **Class D — COW / `fork()`.** Dirty-bit clear-and-fault must be
-  atomic w.r.t. any region-shrink primitive (`madvise(DONTNEED)`).
-  Mirror Linux's `FOLL_WRITE` gate in the v0 design.
+- **Class D — COW / `fork()`.** `fork`/COW and `MADV_DONTNEED` have landed, so
+  the Class D re-audit is due now. The invariant: dirty-bit clear-and-fault must
+  be atomic w.r.t. any region-shrink primitive (`madvise(DONTNEED)`), mirroring
+  Linux's `FOLL_WRITE` gate.
 - **Class C — zero-copy sendmsg / IPsec.** Every externally-backed
   skb fragment carries an ownership marker; every in-place
   transform refuses to operate on a marked fragment. Bake into
