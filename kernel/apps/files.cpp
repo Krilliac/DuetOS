@@ -4704,7 +4704,8 @@ void OnFat32RenameDialogResult(duetos::drivers::video::DialogResult r, const cha
         if (is_dir)
         {
             // The worker screens the whole tree and renames the folder in
-            // place (trash::DirMove), off this lock. KickTrashJob repeats the admin check, refuses when busy and toasts.
+            // place (trash::DirMove), off this lock. KickTrashJob repeats the
+            // admin check, refuses when busy and toasts.
             KickTrashJob(TrashJobKind::MoveTo, src, &cur, dst);
             duetos::drivers::video::CompositorUnlock();
             return;

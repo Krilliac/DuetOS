@@ -18984,6 +18984,8 @@ Rejected:
 
 Reads used one disk command per 4 KiB. Clusters that are adjacent on disk are now read with one command of up to 64 KiB, through a heap block that lives as long as the call (`StagingBuffer`), with the 4 KiB volume scratch as the fallback when the heap is full. The FAT cache holds a 4 KiB window instead of one sector.
 
+FAT32 does not know the disk's own command limit: each block driver splits a request that is too long for one command. NVMe drives may allow less than 64 KiB (MDTS), so `NvmeDoIo` must split there instead of refusing.
+
 Rejected:
 - Reading straight into the caller's buffer: saves one memory copy, but a stack or vmap buffer is bounced by the block layer anyway, and an odd address would go to AHCI, whose data address must be even.
 - A permanent 64 KiB buffer per volume: 1 MiB of static memory for 16 slots, almost always idle.

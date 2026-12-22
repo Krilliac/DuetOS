@@ -1252,9 +1252,9 @@ void TestFilesRenameNeedsAdmin()
     EXPECT_EQ(duetos::drivers::video::g_lock_depth, 0);
 }
 
-// L05: FAT32 has no in-place folder rename, so RENAME on a folder row is
-// handed to the Files worker as a tree move of the listed folder. It never
-// takes the regular-file rename path, and it needs the same admin rule.
+// L05: RENAME on a folder row is handed to the Files worker, which screens the
+// whole tree and then renames the folder in place. It never takes the
+// regular-file rename path, and it needs the same admin rule.
 void TestFilesFolderRenameGoesToWorker()
 {
     namespace fat = duetos::fs::fat32;
