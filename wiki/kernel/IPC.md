@@ -181,6 +181,13 @@ same kernel object.
   `test_named_kobj_lifetime` joins the real registry and the real handle table;
   `test_kernel32_32_named_sync` covers the PE32 DLL.
 
+- **"Was it there already?"** A create that passes type flag `0x100` gets bit 31
+  of the handle set when the name existed; the DLLs turn that into
+  `ERROR_ALREADY_EXISTS` / `STATUS_OBJECT_NAME_EXISTS`. Every successful Win32
+  create sets the last error (0 for a new object), because programs use it to
+  find out whether they are the first instance. Unprefixed names belong to one
+  spawn tree, so two programs started separately do not see each other.
+
 ### Kernel Pipe Pool ([`pipe_pool.h`](../../kernel/ipc/pipe_pool.h))
 
 - Kernel-owned 256-slot pool of 4 KiB byte-stream ring buffers under

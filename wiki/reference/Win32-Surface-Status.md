@@ -174,7 +174,12 @@ calls have backing.
   reserved-only pages and succeeds, where Windows fails the call.
 - `NtCreateEvent` / `NtOpenEvent` / `NtSetEvent` /
   `NtResetEvent` / `NtWaitForSingleObject`
-- `NtCreateMutant` / `NtOpenMutant` / `NtReleaseMutant`
+- `NtCreateMutant` / `NtOpenMutant` / `NtReleaseMutant`. The named
+  `NtCreateMutant` / `NtCreateEvent` / `NtCreateSemaphore` use the kernel's name
+  table (both ntdll DLLs) and report an object that was already there:
+  `STATUS_OBJECT_NAME_EXISTS` with `OBJ_OPENIF`, else
+  `STATUS_OBJECT_NAME_COLLISION`. An NT path such as `\BaseNamedObjects\X` is
+  taken as it is and does not meet the Win32 name `X`.
 - `NtOpenKey` / `NtOpenKeyEx` / `NtQueryValueKey` /
   `NtEnumerateKey` / `NtEnumerateValueKey`
 - `NtOpenProcess`, `NtOpenThread`

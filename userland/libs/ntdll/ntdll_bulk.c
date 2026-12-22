@@ -349,9 +349,13 @@ __declspec(dllexport) NTSTATUS NtCreateSemaphore(HANDLE* SemaphoreHandle, ULONG 
                                                  long InitialCount, long MaximumCount)
 {
     (void)DesiredAccess;
-    (void)ObjectAttributes;
     if (SemaphoreHandle == (HANDLE*)0 || MaximumCount <= 0 || InitialCount < 0 || InitialCount > MaximumCount)
         return NTSTATUS_INVALID_PARAMETER;
+    NTSTATUS status;
+    if (ntdll_create_named(2, ObjectAttributes,
+                           (unsigned long long)InitialCount | ((unsigned long long)MaximumCount << 32), SemaphoreHandle,
+                           &status))
+        return status;
     long long h = -1;
     __asm__ volatile("int $0x80"
                      : "=a"(h)

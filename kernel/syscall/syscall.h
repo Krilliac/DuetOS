@@ -1851,6 +1851,8 @@ enum SyscallNumber : u64
     //         (whose r10 high half is always zero): r10 = initial
     //         count, r9 = maximum count (non-zero, >= initial). It
     //         names the same object kind as type 2.
+    //   rdi | 0x100 asks whether the object was already there: then
+    //         bit 31 of the returned handle is set. Strip it.
     // Returns: handle (with kWin32{Mutex,Event,Semaphore}Base
     // bias added) on success, (u64)-1 on bad params / OOM /
     // open-only-miss.

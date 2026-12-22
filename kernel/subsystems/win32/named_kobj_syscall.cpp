@@ -27,6 +27,8 @@ namespace
 {
 
 constexpr u64 kBadHandle = static_cast<u64>(-1);
+constexpr u64 kNamedKObjReportExisting = 0x100; // flag in rdi
+constexpr u64 kNamedKObjExisted = 0x80000000;   // flag in the returned handle
 
 u64 HandleBaseFor(::duetos::ipc::KObjectType type)
 {
@@ -123,9 +125,13 @@ void DoNamedKObjOpenOrCreate(arch::TrapFrame* frame)
     // zero-extends every argument register): r10 = initial count, r9 =
     // maximum count. It normalises to type 2's packed init word below.
     KObjectType type;
+    // Callers that ask with this flag learn from bit 31 of the handle that the
+    // object was already there; public handles never use that bit.
+    const bool report_existing = (frame->rdi & kNamedKObjReportExisting) != 0;
+    const u64 kind = frame->rdi & ~kNamedKObjReportExisting;
     u64 split_sem_init = 0;
     bool split_sem = false;
-    if (frame->rdi == 3)
+    if (kind == 3)
     {
         const u64 initial = frame->r10;
         const u64 maximum = frame->r9;
@@ -137,7 +143,7 @@ void DoNamedKObjOpenOrCreate(arch::TrapFrame* frame)
         split_sem_init = initial | (maximum << 32);
         split_sem = true;
     }
-    switch (split_sem ? 2 : frame->rdi)
+    switch (split_sem ? 2 : kind)
     {
     case 0:
         type = KObjectType::Mutex;
@@ -262,7 +268,7 @@ void DoNamedKObjOpenOrCreate(arch::TrapFrame* frame)
         frame->rax = kBadHandle;
         return;
     }
-    frame->rax = public_handle;
+    frame->rax = public_handle | (report_existing && !created ? kNamedKObjExisted : 0);
 }
 
 } // namespace duetos::subsystems::win32
