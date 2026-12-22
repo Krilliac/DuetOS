@@ -19128,6 +19128,13 @@ Rejected:
 - Geometric growth of an HGLOBAL: `GetHGlobalFrom*` + `GlobalSize` is how a
   program learns the length.
 
+Accepted cost: each write past the block's end is one `SYS_HEAP_REALLOC` and one
+`SYS_HEAP_SIZE`. Only the kernel's block rounding gives slack, and realloc
+extends in place only when the next block is free, so many small writes mixed
+with other allocations copy the payload again and again (quadratic at worst).
+Over-allocating and trimming at `GetHGlobalFrom*` is not enough on its own: the
+program may keep that handle across later writes. Revisit with movable handles.
+
 ## 2026-12-21 - Win32 names that cannot be carried are refused, not mapped
 
 Registry names (advapi32, advapi32_32), compound-file paths, shlwapi file

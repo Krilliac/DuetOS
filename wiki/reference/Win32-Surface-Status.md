@@ -2591,7 +2591,8 @@ every other call accepts. `IsThemeActive` returns TRUE.
 inventory above. The joins (`PathCombineW`, `PathAppendW`,
 `PathCanonicalizeW`, `PathAddBackslash*`, `PathRenameExtensionW`, i386
 `PathAppendA`; shared `common/duet_path.h`) never write past `MAX_PATH`
-and fail instead. `PathIsDirectoryW` asks the kernel. `SHDeleteKeyW`
+and fail instead, as do kernel32's duplicate `PathCanonicalizeW` /
+`PathRenameExtensionW` exports. `PathIsDirectoryW` asks the kernel. `SHDeleteKeyW`
 deletes recursively; GAP: a NULL or empty subkey is refused.
 
 `wnsprintfA/W` — REAL bounded printf; shares the user32
@@ -3616,7 +3617,9 @@ Compound files (`StgCreateDocfile`, `StgOpenStorage`, `IStorage`) and
 file / item / composite monikers — implemented in-process. The open mode
 is honoured: without `STGM_CREATE` an existing file gives
 `STG_E_FILEALREADYEXISTS`, `STGM_READ` refuses every change, and
-`STGM_TRANSACTED` writes on root `Commit` only. Names must be 7-bit and
+`STGM_TRANSACTED` writes on root `Commit` only, so a transacted create over
+an existing document replaces it there (a name with no file yet is created at
+once). `CopyTo` returns the destination's first failure. Names must be 7-bit and
 fit 255 characters (`STG_E_INVALIDNAME`). Gaps: `STGM_CONVERT` is
 refused; `Revert` works on a transacted root only;
 `MoveElementTo` is `E_NOTIMPL`.
