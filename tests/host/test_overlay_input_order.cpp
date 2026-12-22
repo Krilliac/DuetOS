@@ -10,8 +10,10 @@
 // over the start menu the typed command went into the menu's search field.
 //
 // Compiled verbatim from kernel/core/boot_tasks.cpp:
-//   the mouse reader's press blocks from the Aero start menu to the
-//   on-screen keyboard, its "shell took the press" line, its native-app gate,
+//   the mouse reader's press blocks from the modal dialog to the on-screen
+//   keyboard, the gate for a press on a flyout, the Quick Launcher, popup
+//   menu and calendar blocks, the right button's chain, both buttons'
+//   "who took the press" lines, the PE and native-app gates,
 //   the keyboard reader's start-menu and console blocks, the Win+` hotkey,
 //   CloseOverlaysForQuickLauncher, StartMenuToggleLocked and
 //   QuakeShellToggleExclusive
@@ -101,6 +103,11 @@ constexpr Rect kCcSlider{720, 420, 200, 14};
 constexpr Rect kHudPanel{200, 300, 600, 240};
 constexpr Rect kHudCard{220, 480, 100, 50};
 constexpr Rect kTaskbar{0, 724, 1024, 44};
+// A context menu opened beside the calendar flyout, which is drawn over its
+// upper rows; and the network panel, over a window's title bar and close box.
+constexpr Rect kPopupPanel{780, 500, 240, 200};
+constexpr Rect kCalPanel{760, 300, 260, 260};
+constexpr Rect kNetPanel{700, 100, 320, 300};
 
 struct Fake
 {
@@ -141,6 +148,14 @@ struct Fake
     bool snap_open = false;
     u32 snap_clicks = 0;
     u32 context_menus = 0;
+    bool cal_open = false;
+    u32 cal_presses = 0;
+    bool net_open = false;
+    u32 menu_actions = 0;
+    u32 launcher_presses = 0;
+    // A press that reached what lies under every overlay: window chrome,
+    // the taskbar, the desktop.
+    u32 chrome_presses = 0;
 
     // One PE window under the whole desktop, and the messages it was posted.
     bool pe_window = false;
@@ -148,8 +163,12 @@ struct Fake
     u32 pe_moves = 0;
     u32 pe_ups = 0;
     u32 pe_right_downs = 0;
+    u32 pe_right_ups = 0; // WM_RBUTTONUP, and with it WM_CONTEXTMENU
+    u32 pe_wheels = 0;
 
     std::string toast;
+    u32 toast_ttl = 0;
+    std::vector<std::string> paint; // the tail of DesktopCompose, in order
     u32 error_cues = 0;
 
     // What the windows and widgets below were given, and what an app that
@@ -493,6 +512,41 @@ u32 MenuContext()
 {
     return 0;
 }
+u32 MenuWindowIdentity()
+{
+    return 0;
+}
+u32 MenuStackDepth()
+{
+    return g.popup_open ? 1u : 0u;
+}
+// menu.cpp: the action of the row under the point, 0 beside the panel.
+u32 MenuItemAt(u32 x, u32 y)
+{
+    return (g.popup_open && kPopupPanel.Contains(x, y)) ? 3u : 0u;
+}
+bool MenuNeedsRemoteLine()
+{
+    return false;
+}
+// A press on the Quick Launcher activates a row or dismisses it.
+bool QuickLauncherFeedMouse(u32, u32, bool press)
+{
+    if (press)
+    {
+        ++g.launcher_presses;
+        g.launcher_open = false;
+    }
+    return true;
+}
+QuickLaunchAction QuickLauncherTakePendingAction()
+{
+    return {};
+}
+bool QuickLauncherNeedsRemoteLine()
+{
+    return false;
+}
 bool QuickLauncherIsOpen()
 {
     return g.launcher_open;
@@ -538,13 +592,18 @@ bool TaskbarContains(u32 x, u32 y)
 {
     return kTaskbar.Contains(x, y);
 }
-bool CalendarContains(u32, u32)
+bool CalendarContains(u32 x, u32 y)
 {
-    return false;
+    return g.cal_open && kCalPanel.Contains(x, y);
 }
-bool NetPanelContains(u32, u32)
+bool CalendarOnPress(u32, u32)
 {
-    return false;
+    ++g.cal_presses;
+    return true;
+}
+bool NetPanelContains(u32 x, u32 y)
+{
+    return g.net_open && kNetPanel.Contains(x, y);
 }
 bool VolumeFlyoutContains(u32, u32)
 {
@@ -558,9 +617,14 @@ bool TrayFlyoutContains(u32 x, u32 y)
 {
     return g.cc_open && kCcPanel.Contains(x, y);
 }
-void NotifyShow(const char* text)
+void NotifyShowFor(const char* text, u32 ttl_ticks)
 {
     g.toast = (text != nullptr) ? text : "";
+    g.toast_ttl = g.toast.empty() ? 0u : ttl_ticks;
+}
+void NotifyShow(const char* text)
+{
+    NotifyShowFor(text, 3u); // notify.h kNotifyDefaultTtlTicks
 }
 bool ShellOverlayIsOpen()
 {
@@ -568,11 +632,12 @@ bool ShellOverlayIsOpen()
 }
 bool CalendarIsOpen()
 {
-    return g.flyouts_open != 0;
+    return g.flyouts_open != 0 || g.cal_open;
 }
 void CalendarClose()
 {
     g.flyouts_open = 0;
+    g.cal_open = false;
 }
 NetPanelMode NetPanelCurrentMode()
 {
@@ -715,6 +780,35 @@ DialogLayout CurrentLayout()
 #include "oio_dialog_feed_char.inc"
 #include "oio_dialog_cancel_for_session_change.inc"
 #include "oio_dialog_opener_came_back.inc"
+
+// ---- the tail of DesktopCompose (widget.cpp) --------------------------------
+void OskPaint()
+{
+    if (g.osk_visible)
+    {
+        g.paint.push_back("keyboard");
+    }
+}
+void DndCompose() {}
+void WidgetTooltipRender() {}
+void DialogComposeScrim()
+{
+    if (DialogIsActive())
+    {
+        g.paint.push_back("scrim");
+    }
+}
+void DialogComposeBox()
+{
+    if (DialogIsActive())
+    {
+        g.paint.push_back("box");
+    }
+}
+void ComposeTail()
+{
+#include "oio_compose_tail.inc"
+}
 } // namespace duetos::drivers::video
 
 namespace duetos::core
@@ -787,6 +881,10 @@ bool DrainResolvedDialogOnItsLine()
 }
 void ExecuteAeroStartActionOnItsLine(const video::AeroStartAction&, bool) {}
 void ExecuteQuickLaunchActionOnItsLine(const video::QuickLaunchAction&, bool) {}
+void DispatchBootMenuActionOnItsLine(u32, u32, u32, bool)
+{
+    ++g.menu_actions;
+}
 
 // ---- the kernel's code ----------------------------------------------------
 #include "oio_close_overlays.inc"
@@ -821,11 +919,14 @@ namespace
 #ifdef OIO_HAS_OVERLAY_ORDER
 video::ShellPressLatch shell_press;
 video::ShellPressLatch below_press;
+video::ShellPressLatch shell_right_press;
+video::ShellPressLatch below_right_press;
 #endif
 
 // One pointer packet through the mouse reader's right-button chain, its
-// overlay blocks, its PE gate and its native-app gate. Bit 0 of `buttons` is
-// the left button, bit 1 the right one.
+// overlay blocks (to the calendar flyout's), the gate of the window chrome,
+// its PE gate and its native-app gate. Bit 0 of `buttons` is the left
+// button, bit 1 the right one.
 void Packet(u32 cx, u32 cy, u8 buttons, int wheel = 0)
 {
     struct
@@ -861,6 +962,7 @@ void Packet(u32 cx, u32 cy, u8 buttons, int wheel = 0)
     g_prev_left = left_down;
     const bool right_down = (buttons & 2u) != 0;
     const bool right_press = right_down && !g_prev_right;
+    const bool right_release = !right_down && g_prev_right;
     g_prev_right = right_down;
     bool menu_handled = false;
     bool need_compose = false;
@@ -871,6 +973,9 @@ void Packet(u32 cx, u32 cy, u8 buttons, int wheel = 0)
     video::QuickLaunchAction duet_start_mouse_action{};
     bool duet_start_mouse_remote = false;
     bool aero_start_mouse_remote = false;
+    video::QuickLaunchAction quick_mouse_action{};
+    bool quick_mouse_remote = false;
+    bool pe_right_skip = false;
     auto route_to_apps = [&](u8 raw_mask, u8)
     {
         g.app_masks.push_back(raw_mask);
@@ -882,6 +987,12 @@ void Packet(u32 cx, u32 cy, u8 buttons, int wheel = 0)
     // The spans below open and close braces of their own.
     // clang-format off
 #include "oio_right_chain.inc"
+        else if (g.pe_window)
+        {
+            // A PE window's body: no kernel menu, the window gets the
+            // press itself and the packet goes on to its gate.
+            pe_right_skip = true;
+        }
         else
         {
             // The rest of the chain: a context menu for the window, the
@@ -890,19 +1001,51 @@ void Packet(u32 cx, u32 cy, u8 buttons, int wheel = 0)
             g.popup_open = true;
         }
 #include "oio_right_console.inc"
-        return; // the reader composes and drops the packet
+#include "oio_right_latch_set.inc"
+        if (!pe_right_skip)
+        {
+            return; // the reader composes and drops the packet
+        }
     }
+#include "oio_right_latch.inc"
 #include "oio_press_chain.inc"
+#include "oio_overlay_gate.inc"
+#include "oio_popup_blocks.inc"
+#include "oio_calendar_block.inc"
+    if (false)
+    {
+    }
+#include "oio_chrome_gate.inc"
+    {
+        ++g.chrome_presses;
+    }
 #include "oio_press_latch.inc"
 #include "oio_below_latch.inc"
+#include "oio_below_hidden.inc"
+#include "oio_left_reaches.inc"
+#include "oio_right_reaches.inc"
+    // The reader's PE block posts each button's messages only when that
+    // button's edges are the window's, and the wheel only at a point the
+    // window shows. A tree without that rule posts whatever enters the gate.
+#ifdef OIO_HAS_PER_BUTTON
+    const bool left_ok = left_reaches_below;
+    const bool right_ok = right_reaches_below;
+    const bool wheel_ok = !below_hidden;
+#else
+    const bool left_ok = true;
+    const bool right_ok = true;
+    const bool wheel_ok = true;
+#endif
 #include "oio_pe_gate.inc"
     {
         if (g.pe_window)
         {
             g.pe_moves += (p.dx != 0 || p.dy != 0) ? 1u : 0u;
-            g.pe_downs += press_edge ? 1u : 0u;
-            g.pe_ups += release_edge ? 1u : 0u;
-            g.pe_right_downs += right_press ? 1u : 0u;
+            g.pe_downs += (press_edge && left_ok) ? 1u : 0u;
+            g.pe_ups += (release_edge && left_ok) ? 1u : 0u;
+            g.pe_right_downs += (right_press && right_ok) ? 1u : 0u;
+            g.pe_right_ups += (right_release && right_ok) ? 1u : 0u;
+            g.pe_wheels += (p.dz != 0 && wheel_ok) ? 1u : 0u;
         }
     }
     if (false)
@@ -911,6 +1054,12 @@ void Packet(u32 cx, u32 cy, u8 buttons, int wheel = 0)
 #include "oio_native_gate.inc"
     (void)need_compose;
     (void)composed_this_iter;
+    (void)quick_mouse_action;
+    (void)quick_mouse_remote;
+    (void)left_ok;
+    (void)right_ok;
+    (void)wheel_ok;
+    (void)right_release;
     (void)cc_mouse_action;
     (void)left_down;
     (void)buttons_eff;
@@ -963,6 +1112,8 @@ void Reset()
 #ifdef OIO_HAS_OVERLAY_ORDER
     shell_press = {};
     below_press = {};
+    shell_right_press = {};
+    below_right_press = {};
 #endif
 }
 
@@ -1295,6 +1446,177 @@ void TestAWindowKeepsItsPressOverAnOverlay()
     EXPECT_EQ(g.pe_right_downs, 0u);
 }
 
+// rv2-1, sv2-1: the flyouts are drawn over the popup layer. With the calendar
+// open over a context menu, a press on a calendar day fired the menu row
+// hidden under it ("List windows", "Cycle theme"; "Close" for a window menu).
+void TestAPressOnAFlyoutIsNotForThePopupUnderIt()
+{
+    Reset();
+    g.cal_open = true;
+    g.popup_open = true;
+    Packet(800, 520, 0);
+    Packet(800, 520, 1); // inside the calendar, over a row of the menu
+    Packet(800, 520, 0);
+    EXPECT_EQ(g.menu_actions, 0u);
+    EXPECT_TRUE(g.popup_open);
+    EXPECT_EQ(g.cal_presses, 1u);
+    EXPECT_TRUE(g.cal_open);
+    EXPECT_EQ(g.chrome_presses, 0u);
+    EXPECT_EQ(g.app_presses, 0u);
+    // Control: a row the calendar does not cover fires.
+    Packet(800, 600, 1);
+    Packet(800, 600, 0);
+    EXPECT_EQ(g.menu_actions, 1u);
+    EXPECT_FALSE(g.popup_open);
+    EXPECT_EQ(g.cal_presses, 1u);
+
+    // The Quick Launcher is on the popup layer as well.
+    Reset();
+    g.cal_open = true;
+    g.launcher_open = true;
+    Packet(800, 520, 1);
+    Packet(800, 520, 0);
+    EXPECT_EQ(g.launcher_presses, 0u);
+    EXPECT_TRUE(g.launcher_open);
+    EXPECT_EQ(g.cal_presses, 1u);
+    Packet(300, 300, 1); // beside the calendar: the launcher's press
+    Packet(300, 300, 0);
+    EXPECT_EQ(g.launcher_presses, 1u);
+
+    // The keyboard is over both: its key gets the press, the calendar and
+    // the menu get nothing and stay.
+    Reset();
+    g.cal_open = true;
+    g.popup_open = true;
+    g.osk_visible = true;
+    Packet(800, 520, 1);
+    Packet(800, 520, 0);
+    EXPECT_EQ(g.osk_presses, 1u);
+    EXPECT_EQ(g.cal_presses, 0u);
+    EXPECT_EQ(g.menu_actions, 0u);
+    EXPECT_TRUE(g.popup_open);
+    EXPECT_TRUE(g.cal_open);
+}
+
+// sv2-2: a press on a flyout where the flyout has no control of its own (the
+// body of the network panel) went on to the window under it: a title bar
+// began a drag, a close box closed the window.
+void TestAPressOnAFlyoutBodyStaysWithTheFlyout()
+{
+    Reset();
+    g.net_open = true;
+    Packet(800, 200, 0);
+    Packet(800, 200, 1);
+    EXPECT_EQ(g.chrome_presses, 0u);
+    EXPECT_EQ(g.app_presses, 0u);
+    // The button is still down when the pointer leaves the panel: that is
+    // not a fresh press in the app beside it.
+    Packet(600, 200, 1);
+    EXPECT_EQ(g.app_presses, 0u);
+    EXPECT_EQ(g.chrome_presses, 0u);
+    Packet(600, 200, 0);
+    EXPECT_EQ(g.app_releases, 0u);
+    // The same body with a PE window under it: no WM_LBUTTONDOWN either.
+    g.pe_window = true;
+    Packet(800, 200, 1);
+    Packet(800, 200, 0);
+    EXPECT_EQ(g.pe_downs, 0u);
+    EXPECT_EQ(g.pe_ups, 0u);
+    // Control: beside the panel the press is the window's.
+    Packet(600, 200, 1);
+    Packet(600, 200, 0);
+    EXPECT_EQ(g.chrome_presses, 1u);
+    EXPECT_EQ(g.pe_downs, 1u);
+    EXPECT_EQ(g.pe_ups, 1u);
+}
+
+// rv2-3, sv2-6: the right button's press has an owner until it comes up, as
+// the left one's has.
+void TestTheRightButtonKeepsItsOwnerToo()
+{
+    // A window that got WM_RBUTTONDOWN gets WM_RBUTTONUP (and with it
+    // WM_CONTEXTMENU) when the button comes up over the keyboard.
+    Reset();
+    g.pe_window = true;
+    g.osk_visible = true;
+    Packet(100, 300, 0);
+    Packet(100, 300, 2);
+    Packet(400, 600, 2);
+    Packet(400, 600, 0);
+    EXPECT_EQ(g.pe_right_downs, 1u);
+    EXPECT_EQ(g.pe_right_ups, 1u);
+    EXPECT_EQ(g.osk_presses, 0u);
+    EXPECT_EQ(g.context_menus, 0u);
+
+    // A right press on the keyboard was never the window's: no release for
+    // it when the button comes up over the window.
+    Reset();
+    g.pe_window = true;
+    g.osk_visible = true;
+    Packet(400, 600, 2);
+    Packet(100, 300, 2);
+    Packet(100, 300, 0);
+    EXPECT_EQ(g.pe_right_downs, 0u);
+    EXPECT_EQ(g.pe_right_ups, 0u);
+
+    // A right click that only dismissed the start menu is not a context
+    // menu request to the program behind it.
+    Reset();
+    g.pe_window = true;
+    g.duet_open = true;
+    Packet(900, 100, 2);
+    EXPECT_FALSE(g.duet_open);
+    Packet(900, 100, 0);
+    EXPECT_EQ(g.pe_right_downs, 0u);
+    EXPECT_EQ(g.pe_right_ups, 0u);
+
+    // Each button on its own: the left button is down on the window, the
+    // right one clicks a key. The window keeps its left release and gets
+    // nothing of the right button.
+    Reset();
+    g.pe_window = true;
+    g.osk_visible = true;
+    Packet(100, 300, 1);
+    Packet(400, 600, 1);
+    Packet(400, 600, 3);
+    Packet(400, 600, 1);
+    Packet(400, 600, 0);
+    EXPECT_EQ(g.pe_downs, 1u);
+    EXPECT_EQ(g.pe_ups, 1u);
+    EXPECT_EQ(g.pe_right_downs, 0u);
+    EXPECT_EQ(g.pe_right_ups, 0u);
+    // And the other way round: right held by the window, left taps a key.
+    Reset();
+    g.pe_window = true;
+    g.osk_visible = true;
+    Packet(100, 300, 2);
+    Packet(400, 600, 2);
+    Packet(400, 600, 3);
+    Packet(400, 600, 2);
+    Packet(400, 600, 0);
+    EXPECT_EQ(g.osk_presses, 1u);
+    EXPECT_EQ(g.pe_downs, 0u);
+    EXPECT_EQ(g.pe_ups, 0u);
+    EXPECT_EQ(g.pe_right_downs, 1u);
+    EXPECT_EQ(g.pe_right_ups, 1u);
+
+    // Control: a plain right click on the window.
+    Reset();
+    g.pe_window = true;
+    Packet(100, 300, 2);
+    Packet(100, 300, 0);
+    EXPECT_EQ(g.pe_right_downs, 1u);
+    EXPECT_EQ(g.pe_right_ups, 1u);
+    // A second click decides afresh after one the shell took.
+    g.duet_open = true;
+    Packet(100, 300, 2);
+    Packet(100, 300, 0);
+    Packet(100, 300, 2);
+    Packet(100, 300, 0);
+    EXPECT_EQ(g.pe_right_downs, 2u);
+    EXPECT_EQ(g.pe_right_ups, 2u);
+}
+
 // ---- the modal dialog across a change of user ------------------------------
 struct DialogLog
 {
@@ -1502,7 +1824,8 @@ void TestTheSameUserIsToldTheirBoxWasClosed()
     EXPECT_EQ(g_dialog_log.ok, 0u);
     EXPECT_EQ(g_dialog_log.cancel, 1u);
     EXPECT_FALSE(g_dialog_log.owner_busy);
-    EXPECT_TRUE(g.toast == "RENAME: closed when the screen locked");
+    EXPECT_TRUE(g.toast == "Rename was closed when the screen locked");
+    EXPECT_TRUE(g.toast_ttl > 3u); // longer than a default toast: it appears right after the sign-in screen
 
     // An OK that was pressed but had not run when the lock came.
     DialogReset();
@@ -1523,7 +1846,7 @@ void TestTheSameUserIsToldTheirBoxWasClosed()
     (void)video::DialogDrainResolved();
     EXPECT_EQ(g_dialog_log.cancel, 1u);
     EXPECT_EQ(g.error_cues, 0u);
-    EXPECT_TRUE(g.toast == "DELETE: closed when the screen locked");
+    EXPECT_TRUE(g.toast == "Delete was closed when the screen locked");
 
     // The same person after a keyboard lock (Ctrl+Alt+Del, L): that lock
     // logs the session out, so they come back in a new session, to their
@@ -1538,7 +1861,7 @@ void TestTheSameUserIsToldTheirBoxWasClosed()
     (void)video::DialogDrainResolved();
     EXPECT_EQ(g_dialog_log.ok, 0u);
     EXPECT_EQ(g_dialog_log.cancel, 1u);
-    EXPECT_TRUE(g.toast == "RENAME: closed when the screen locked");
+    EXPECT_TRUE(g.toast == "Rename was closed when the screen locked");
     // Another account at the same gate is not.
     DialogReset();
     BindDesktopToSession(g_generation, "alice");
@@ -1569,6 +1892,98 @@ void TestTheSameUserIsToldTheirBoxWasClosed()
     EXPECT_TRUE(g.toast == "rename cancelled");
 }
 
+// rv2-2, sv2-4, UX2-1: the modal dialog is asked first for every button and
+// for the wheel. A right press beside a RENAME box opened the Files row menu
+// under it, and the wheel scrolled Files behind the box.
+void TestAModalDialogTakesEveryButtonAndTheWheel()
+{
+    DialogReset();
+    g.pe_window = true;
+    EXPECT_TRUE(video::InputBoxOpen("RENAME", "Enter new name:", "A", &OnRenameResult, nullptr));
+    const video::DialogLayout lay = video::DialogComputeLayout(1024u, 768u);
+    // Beside the box: a move reaches no window and no app.
+    Packet(40, 40, 0);
+    Packet(41, 40, 0);
+    EXPECT_EQ(g.pe_moves, 0u);
+    EXPECT_EQ(g.app_masks.size(), static_cast<size_t>(0));
+    // A right click beside the box, and one on its title bar.
+    Packet(41, 40, 2);
+    Packet(41, 40, 0);
+    Packet(lay.title_bar.x + 8, lay.title_bar.y + 4, 2);
+    Packet(lay.title_bar.x + 8, lay.title_bar.y + 4, 0);
+    EXPECT_EQ(g.context_menus, 0u);
+    EXPECT_FALSE(g.popup_open);
+    EXPECT_EQ(g.pe_right_downs, 0u);
+    EXPECT_EQ(g.pe_right_ups, 0u);
+    // The wheel beside the box.
+    Packet(41, 40, 0, -1);
+    EXPECT_EQ(g.pe_wheels, 0u);
+    EXPECT_EQ(g.duet_wheels, 0u);
+    // A right press does not dismiss what is open under the box either.
+    g.duet_open = true;
+    Packet(41, 40, 2);
+    Packet(41, 40, 0);
+    EXPECT_TRUE(g.duet_open);
+    g.duet_open = false;
+    // With the on-screen keyboard up, a right press on a key is nobody's.
+    g.osk_visible = true;
+    Packet(400, 600, 2);
+    Packet(400, 600, 0);
+    EXPECT_EQ(g.context_menus, 0u);
+    EXPECT_EQ(g.pe_right_downs, 0u);
+    EXPECT_EQ(g.osk_presses, 0u);
+    EXPECT_TRUE(video::DialogIsActive());
+    EXPECT_EQ(g.chrome_presses, 0u);
+
+    // A window that held the button when the box came up (F2 during a drag)
+    // is not left holding it: it still gets its release, and nothing after.
+    DialogReset();
+    g.pe_window = true;
+    Packet(100, 300, 1);
+    EXPECT_TRUE(video::InputBoxOpen("RENAME", "Enter new name:", "A", &OnRenameResult, nullptr));
+    Packet(101, 300, 1, -1); // the wheel is not part of that gesture
+    Packet(101, 300, 0);
+    EXPECT_EQ(g.pe_downs, 1u);
+    EXPECT_EQ(g.pe_ups, 1u);
+    EXPECT_EQ(g.pe_wheels, 0u);
+    const u32 moves_seen = g.pe_moves;
+    Packet(102, 300, 0);
+    EXPECT_EQ(g.pe_moves, moves_seen);
+
+    // Control: no dialog. The wheel and the right click are the window's.
+    DialogReset();
+    g.pe_window = true;
+    Packet(41, 40, 0, -1);
+    EXPECT_EQ(g.pe_wheels, 1u);
+    Packet(41, 40, 2);
+    Packet(41, 40, 0);
+    EXPECT_EQ(g.pe_right_downs, 1u);
+    EXPECT_EQ(g.pe_right_ups, 1u);
+}
+
+// UX2-2: the keyboard answers the dialog, so it is painted over the dialog's
+// dim layer and under the box. It was painted under the dim layer and looked
+// disabled (key labels 13:1 -> 5.7:1).
+void TestTheKeyboardIsPaintedOverTheDialogsDimLayer()
+{
+    using Order = std::vector<std::string>;
+    DialogReset();
+    g.osk_visible = true;
+    EXPECT_TRUE(video::InputBoxOpen("RENAME", "Enter new name:", "A", &OnRenameResult, nullptr));
+    video::ComposeTail();
+    EXPECT_TRUE(g.paint == (Order{"scrim", "keyboard", "box"}));
+    // No keyboard: the dim layer and the box.
+    g.osk_visible = false;
+    g.paint.clear();
+    video::ComposeTail();
+    EXPECT_TRUE(g.paint == (Order{"scrim", "box"}));
+    // No dialog: the keyboard alone, once.
+    DialogReset();
+    g.osk_visible = true;
+    video::ComposeTail();
+    EXPECT_TRUE(g.paint == (Order{"keyboard"}));
+}
+
 } // namespace
 } // namespace duetos::core
 
@@ -1583,11 +1998,16 @@ int main()
     TestAKeyOverTheSwitcherOrTheSnapGridIsTheKeyboards();
     TestARightPressOnAnOverlayIsNotForWhatLiesUnderIt();
     TestAWindowKeepsItsPressOverAnOverlay();
+    TestAPressOnAFlyoutIsNotForThePopupUnderIt();
+    TestAPressOnAFlyoutBodyStaysWithTheFlyout();
+    TestTheRightButtonKeepsItsOwnerToo();
     TestTheGateEndsAnOpenDialog();
     TestTheGateCancelsAnAnswerThatHasNotRunYet();
     TestTheHandoverEndsAnOpenDialog();
     TestAnAnswerRunsOnlyInTheSessionThatOpenedTheDialog();
     TestTheOnScreenKeyboardTypesIntoAnInputBox();
     TestTheSameUserIsToldTheirBoxWasClosed();
+    TestAModalDialogTakesEveryButtonAndTheWheel();
+    TestTheKeyboardIsPaintedOverTheDialogsDimLayer();
     return ::duetos_host_test::finish_main("overlay_input_order");
 }

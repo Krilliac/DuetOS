@@ -14,6 +14,11 @@
 // Also the syscall's label sanitiser: a label may carry its shortcut after a
 // TAB ("Copy\tCtrl+C", menu_layout.h draws it right-aligned), but every byte
 // below 0x20 became '?', so a PE menu showed "Copy?Ctrl+C".
+//
+// And the lines that open the popup: while the drop-down console is open the
+// popup is refused. Closing the console for it let any program whose window
+// is active take the kernel shell's surface down and collect the keys the
+// user was typing there.
 #include "host_test_helper.h"
 
 #include "drivers/video/menu_layout.h"
@@ -94,6 +99,106 @@ std::string StoredLabel(const char* wire_label)
     return g_tp_labels[0];
 }
 
+// ---- the lines that open the popup ----------------------------------------
+struct Shell
+{
+    bool console_open = false;
+    bool duet_open = false;
+    bool aero_open = false;
+    u32 menus_opened = 0;
+    u32 composes = 0;
+    u32 completions = 0;
+    u32 completed_with = 99;
+};
+Shell g_shell;
+
+// A tree without the refusal never completes the call from here.
+[[maybe_unused]] constexpr u32 kTrackPopupSentinelCtx = 0xFFFF0001u;
+[[maybe_unused]] bool QuakeShellIsOpen()
+{
+    return g_shell.console_open;
+}
+[[maybe_unused]] void QuakeShellClose()
+{
+    g_shell.console_open = false;
+}
+[[maybe_unused]] bool DuetStartMenuIsOpen()
+{
+    return g_shell.duet_open;
+}
+[[maybe_unused]] void DuetStartMenuClose()
+{
+    g_shell.duet_open = false;
+}
+[[maybe_unused]] bool AeroStartMenuIsOpen()
+{
+    return g_shell.aero_open;
+}
+[[maybe_unused]] void AeroStartMenuClose()
+{
+    g_shell.aero_open = false;
+}
+// A function object: a call that finds one does not go on to look in the
+// namespace of its arguments, where menu.h declares the real MenuOpen.
+const auto MenuOpen = [](const MenuItem*, u32, u32, u32, u32) { ++g_shell.menus_opened; };
+struct FakeTheme
+{
+    u32 desktop_bg;
+};
+[[maybe_unused]] FakeTheme ThemeCurrent()
+{
+    return {0u};
+}
+[[maybe_unused]] void DesktopCompose(u32, const char*)
+{
+    ++g_shell.composes;
+}
+[[maybe_unused]] void CompositorUnlock() {}
+[[maybe_unused]] void TrackPopupCompleteFromKernel(u32 action)
+{
+    ++g_shell.completions;
+    g_shell.completed_with = action;
+}
+
+// DoWinTrackPopup from the last line of its anchor clamp to the end of its
+// "open the menu" step, under the compositor lock.
+void OpenPopup()
+{
+    const Request req{4, 0, 0, 0};
+    const i64 ax = 100;
+    i64 ay = 100;
+    const i64 max_ay = 767;
+    if (ay < 0)
+        ay = 0;
+#include "tpa_open.inc"
+}
+
+// sv2-3
+void TestAPopupIsRefusedWhileTheConsoleIsOpen()
+{
+    g_shell = {};
+    g_shell.console_open = true;
+    g_shell.duet_open = true;
+    OpenPopup();
+    EXPECT_TRUE(g_shell.console_open);
+    EXPECT_EQ(g_shell.menus_opened, 0u);
+    // The caller is answered at once with 0, as for an owner that is not
+    // eligible, and nothing else on screen changed for it.
+    EXPECT_EQ(g_shell.completions, 1u);
+    EXPECT_EQ(g_shell.completed_with, 0u);
+    EXPECT_TRUE(g_shell.duet_open);
+
+    // Control: no console. The popup opens and an open start menu goes.
+    g_shell = {};
+    g_shell.duet_open = true;
+    g_shell.aero_open = true;
+    OpenPopup();
+    EXPECT_EQ(g_shell.menus_opened, 1u);
+    EXPECT_EQ(g_shell.completions, 0u);
+    EXPECT_FALSE(g_shell.duet_open);
+    EXPECT_FALSE(g_shell.aero_open);
+}
+
 void TestOneTabReachesTheShortcutColumn()
 {
     EXPECT_TRUE(StoredLabel("Copy\tCtrl+C") == "Copy\tCtrl+C");
@@ -147,5 +252,6 @@ int main()
     duetos::subsystems::win32::TestABottomAlignedPopupEndsAtItsAnchor();
     duetos::subsystems::win32::TestTheOtherAlignments();
     duetos::subsystems::win32::TestOneTabReachesTheShortcutColumn();
+    duetos::subsystems::win32::TestAPopupIsRefusedWhileTheConsoleIsOpen();
     return ::duetos_host_test::finish_main("track_popup_align");
 }
