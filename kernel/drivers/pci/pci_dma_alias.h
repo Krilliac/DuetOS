@@ -16,8 +16,8 @@
  * pci_for_each_dma_alias). The function's own RID stays valid too (PCI-X
  * secondaries keep it), so the IOMMU layer translates both.
  *
- * Used by pci.cpp (over the cached device table), the IOMMU legacy-identity
- * walk (over a direct config scan) and tests/host.
+ * Used by pci.cpp (PciDmaAlias, over the cached device table), by the
+ * DUETOS_HOST_TEST branch of iommu.cpp and by tests/host.
  *
  * GAP: no quirk table -- bridges that hide their PCIe capability (Linux
  * PCI_DEV_FLAG_PCIE_BRIDGE_ALIAS) and functions that DMA with a sibling

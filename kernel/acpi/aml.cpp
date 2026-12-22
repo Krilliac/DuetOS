@@ -60,6 +60,10 @@ constinit u32 g_field_count = 0;
 // function-local `static constinit` while this subsystem was
 // init-once; lifted out for the fault-domain restart path.
 constinit bool g_built = false;
+// Set when the walk is over, so that a reader on another CPU never takes a
+// half-filled table for the whole one. g_built, set first, only keeps
+// AmlNamespaceBuild from running twice.
+constinit bool g_ready = false;
 
 
 inline bool IsLeadNameChar(u8 c)
@@ -330,11 +334,13 @@ void AmlNamespaceBuild()
     arch::SerialWrite(" cpus=");
     arch::SerialWriteHex(AmlNamespaceCountByKind(AmlObjectKind::Processor));
     arch::SerialWrite("\n");
+    __atomic_store_n(&g_ready, true, __ATOMIC_RELEASE);
 }
 
 ::duetos::core::Result<void> AmlNamespaceShutdown()
 {
     KLOG_TRACE_SCOPE("acpi/aml", "AmlNamespaceShutdown");
+    __atomic_store_n(&g_ready, false, __ATOMIC_RELEASE);
     const u32 dropped = g_entry_count;
     g_entry_count = 0;
     g_region_count = 0;
@@ -349,7 +355,7 @@ void AmlNamespaceBuild()
 
 bool AmlNamespaceReady()
 {
-    return g_built;
+    return __atomic_load_n(&g_ready, __ATOMIC_ACQUIRE);
 }
 
 u32 AmlNamespaceCount()

@@ -81,7 +81,7 @@ u32 g_entry_count = 0;
 u32 g_region_count = 0;
 u32 g_field_count = 0;
 bool g_built = false;
-[[maybe_unused]] bool g_ready = false;
+bool g_ready = false;
 
 void WalkTable(const u8*, u32, u8)
 {

@@ -133,8 +133,9 @@ void AmlNamespaceBuild();
 /// subsystem has no external resources to surrender.
 ::duetos::core::Result<void> AmlNamespaceShutdown();
 
-/// True between `AmlNamespaceBuild` and `AmlNamespaceShutdown`, also when the
-/// firmware has no DSDT and the table is empty.
+/// True from the end of `AmlNamespaceBuild` to `AmlNamespaceShutdown`, also
+/// when the firmware has no DSDT and the table is empty. False while a build is
+/// still walking the tables. Lock-free, any context.
 bool AmlNamespaceReady();
 
 /// Number of named objects discovered. 0 until AmlNamespaceBuild()
