@@ -166,6 +166,8 @@ void DpmsRegisterBackendHook()
     arch::SerialWrite("[gpu/display-power] DPMS backend hook registered (Bochs VBE + virtio-gpu + SVGA II)\n");
 }
 
+void DisplayLightForPanic() {}
+
 void DisplayPowerSelfTest()
 {
     // Snapshot pre-test state so we can restore the bookkeeper to
