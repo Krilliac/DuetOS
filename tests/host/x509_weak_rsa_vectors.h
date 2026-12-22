@@ -16,6 +16,7 @@
 // inter512 is signed by the root; leaf512 and leaf2048_via512 by inter512; the
 // other leaves by the root. `openssl verify -auth_level 0` accepts them all.
 
+// clang-format off
 namespace weak_rsa
 {
 inline constexpr unsigned char kRootDer[] = {

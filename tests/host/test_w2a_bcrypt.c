@@ -359,8 +359,7 @@ static void test_pseudo_handles(void)
     /* FIPS 180-4 / RFC 1321 "abc". */
     W2A_EXPECT(pseudo_digest_is(0x21, 0, 0, "abc", "900150983cd24fb0d6963f7d28e17f72"));
     W2A_EXPECT(pseudo_digest_is(0x31, 0, 0, "abc", "a9993e364706816aba3e25717850c26c9cd0d89d"));
-    W2A_EXPECT(
-        pseudo_digest_is(0x41, 0, 0, "abc", "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
+    W2A_EXPECT(pseudo_digest_is(0x41, 0, 0, "abc", "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
     W2A_EXPECT(pseudo_digest_is(0x51, 0, 0, "abc",
                                 "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed"
                                 "8086072ba1e7cc2358baeca134c825a7"));

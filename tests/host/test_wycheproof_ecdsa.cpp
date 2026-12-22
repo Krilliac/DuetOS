@@ -36,8 +36,7 @@ bool Verify(const std::vector<u8>& pub, const std::vector<u8>& msg, const std::v
                                                            static_cast<u32>(sig.size()));
 }
 
-template <size_t N>
-void RunTable(const char* name, const wycheproof::Ecdsa (&table)[N])
+template <size_t N> void RunTable(const char* name, const wycheproof::Ecdsa (&table)[N])
 {
     for (const auto& v : table)
     {
@@ -72,8 +71,7 @@ void TestTrailingAndPadding()
     const std::vector<u8> pub = Hex(good->pub);
     const std::vector<u8> msg = Hex(good->msg);
     const std::vector<u8> sig = Hex(good->sig);
-    const auto run = [&](const std::vector<u8>& s)
-    { return Verify(pub, msg, s); };
+    const auto run = [&](const std::vector<u8>& s) { return Verify(pub, msg, s); };
     EXPECT_TRUE(run(sig));
 
     std::vector<u8> s = sig; // a byte after the SEQUENCE

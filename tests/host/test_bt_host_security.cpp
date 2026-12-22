@@ -750,9 +750,27 @@ void TestUnseededPoolRefusesPairing()
     }
     duetos::core::g_pool_seeded = false;
     // LE Connection Complete: central, public peer address.
-    std::vector<u8> conn = {kEvtLeMetaEvent, 19u, kLeSubEvtConnectionComplete, 0x00u,
-                            static_cast<u8>(handle & 0xFFu), static_cast<u8>(handle >> 8u), 0x00u, 0x00u,
-                            0xAAu, 0xBBu, 0xCCu, 0xDDu, 0xEEu, 0x46u, 0x18u, 0x00u, 0x00u, 0x00u, 0x64u, 0x00u, 0x00u};
+    std::vector<u8> conn = {kEvtLeMetaEvent,
+                            19u,
+                            kLeSubEvtConnectionComplete,
+                            0x00u,
+                            static_cast<u8>(handle & 0xFFu),
+                            static_cast<u8>(handle >> 8u),
+                            0x00u,
+                            0x00u,
+                            0xAAu,
+                            0xBBu,
+                            0xCCu,
+                            0xDDu,
+                            0xEEu,
+                            0x46u,
+                            0x18u,
+                            0x00u,
+                            0x00u,
+                            0x00u,
+                            0x64u,
+                            0x00u,
+                            0x00u};
     t.EmitEvent(conn);
     EXPECT_TRUE(ExtractSmpPdus(t, &cursor).empty());
     EXPECT_TRUE(t.SawDisconnect(handle, kHciReasonAuthFailure));

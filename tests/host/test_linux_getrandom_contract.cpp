@@ -31,7 +31,7 @@ bool g_seeded = true;
 u32 g_warns = 0;
 u64 g_copied = 0;
 u64 g_copies = 0;
-u64 g_fail_copy = 0;      // 1-based CopyToUser call that faults; 0 = none
+u64 g_fail_copy = 0;       // 1-based CopyToUser call that faults; 0 = none
 u64 g_interrupt_after = 0; // a signal is pending once this many bytes were copied; 0 = never
 bool g_kill = false;
 std::vector<u8> g_out;

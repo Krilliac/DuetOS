@@ -64,8 +64,8 @@ void TestX25519Iterated()
         std::memcpy(u, k, 32);
         std::memcpy(k, next, 32);
         if (round == 1)
-            EXPECT_TRUE(std::memcmp(
-                            k, Hex("422c8e7a6227d7bca1350b3e2bb7279f7897b87bb6854b783c60e80311ae3079").data(), 32) == 0);
+            EXPECT_TRUE(std::memcmp(k, Hex("422c8e7a6227d7bca1350b3e2bb7279f7897b87bb6854b783c60e80311ae3079").data(),
+                                    32) == 0);
     }
     EXPECT_TRUE(std::memcmp(k, Hex("684cf59ba83309552800ef566f2f4d3c1c3887c49360e3875f2eb94d99532c51").data(), 32) ==
                 0);
@@ -101,13 +101,13 @@ void TestGcm()
     for (const auto& v : wycheproof::kAesGcm128)
         CheckGcm("AES-GCM", v);
     // McGrew and Viega, "The Galois/Counter Mode of Operation (GCM)", appendix B, test cases 3 and 4.
-    CheckGcm("GCM spec", {3, true, "no AAD, four blocks", "feffe9928665731c6d6a8f9467308308", "cafebabefacedbaddecaf888",
-                          "",
-                          "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a72"
-                          "1c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b391aafd255",
-                          "42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e"
-                          "21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e091473f5985",
-                          "4d5c2af327cd64a62cf35abd2ba6fab4"});
+    CheckGcm("GCM spec",
+             {3, true, "no AAD, four blocks", "feffe9928665731c6d6a8f9467308308", "cafebabefacedbaddecaf888", "",
+              "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a72"
+              "1c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b391aafd255",
+              "42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e"
+              "21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e091473f5985",
+              "4d5c2af327cd64a62cf35abd2ba6fab4"});
     CheckGcm("GCM spec", {4, true, "20 bytes of AAD, short last block", "feffe9928665731c6d6a8f9467308308",
                           "cafebabefacedbaddecaf888", "feedfacedeadbeeffeedfacedeadbeefabaddad2",
                           "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a72"

@@ -614,8 +614,8 @@ bool TlsSocketHandshake(TlsSocketState* s, const TlsTransport& transport, const 
     bool have_p256 = false;
     for (u32 attempt = 0; attempt < 8 && !have_p256; ++attempt)
     {
-        have_p256 = core::RandomFillKeyBytes(p256_private, sizeof(p256_private)) &&
-                    crypto::P256PrivateIsValid(p256_private);
+        have_p256 =
+            core::RandomFillKeyBytes(p256_private, sizeof(p256_private)) && crypto::P256PrivateIsValid(p256_private);
     }
     const bool ok = have_p256 && TlsSocketHandshakeWithKeysP256(s, transport, hostname, client_random, pms,
                                                                 x25519_private, session_id, p256_private);

@@ -2565,8 +2565,8 @@ FetchStatus OpenTransport(bool scheme_https, const char* host, u16 port, net::ht
         ReportTlsRevocation(host, st->tls.revocation);
         if (sock < 0)
         {
-            const char* tls_err = TakeShortKeyRefusal() ? "the certificate's RSA key is shorter than 2048 bits"
-                                                        : st->tls.conn.err;
+            const char* tls_err =
+                TakeShortKeyRefusal() ? "the certificate's RSA key is shorter than 2048 bits" : st->tls.conn.err;
             const auto rev_state = st->tls.revocation.state;
             if (err_detail != nullptr)
             {
