@@ -136,6 +136,8 @@ constexpr u32 kModeListVirtualY = kBrightnessVirtualY + kBrightnessSectionH + 8U
 // Twice a row's 12 px: it is the one control of the list, and for ten seconds
 // the one that keeps the screen the user sees.
 constexpr u32 kModeActionH = 24U;
+// Clear of the last row, whose 13 px text reaches below its 12 px.
+constexpr u32 kModeActionGap = 4U;
 // The line of a trial has a bar in the warning colour on its leading edge.
 // Both lines start their text here, clear of it, so that the text does not
 // jump when a trial begins or ends.
@@ -227,7 +229,8 @@ u32 AeroStudioVirtualY()
     using duetos::drivers::gpu::DisplayModesetAvailable;
     // The list, or the one line that says there is none; then the DPMS line
     // and a gap.
-    const u32 list_h = DisplayModesetAvailable() ? (1U + DisplayModeCount()) * 12U + kModeActionH : 14U;
+    const u32 list_h =
+        DisplayModesetAvailable() ? (1U + DisplayModeCount()) * 12U + kModeActionGap + kModeActionH : 14U;
     return kModeListVirtualY + list_h + 14U + 12U + DisplayHeadListHeight();
 }
 
@@ -1022,13 +1025,15 @@ void DrawBrightnessSection(u32 x, u32 w, u32 body_y0, u32 body_y1, u32 scroll_y,
 }
 
 constexpr const char* kModeApplyLabel = "Apply selected";
+constexpr const char* kModeApplyKey = "M";
 
 // Width of the action line's shape and hit rectangle: a button as wide as its
-// label, or the whole row for the line of a trial.
+// label and its key, or the whole row for the line of a trial.
 u32 ModeActionWidth(u32 row_w)
 {
-    const u32 button_w =
-        duetos::drivers::video::ChromeTextMeasure(ChromeTextRole::Body, kModeApplyLabel) + 2U * kTrialTextInset;
+    using duetos::drivers::video::ChromeTextMeasure;
+    const u32 button_w = ChromeTextMeasure(ChromeTextRole::Body, kModeApplyLabel) +
+                         ChromeTextMeasure(ChromeTextRole::Caption, kModeApplyKey) + 3U * kTrialTextInset;
     return (g_pending || button_w > row_w) ? row_w : button_w;
 }
 
@@ -1048,8 +1053,11 @@ void HitModeList(u32 x, u32 row_w, u32 body_y0, u32 body_y1, u32 scroll_y, u32 c
         return;
     if (vy < static_cast<i64>(mode_cnt) * 12)
         *mode_out = static_cast<u32>(vy / 12);
-    else if (vy < static_cast<i64>(mode_cnt) * 12 + static_cast<i64>(kModeActionH))
-        *action_out = cx - x < ModeActionWidth(row_w);
+    else
+    {
+        const i64 action_vy = vy - static_cast<i64>(mode_cnt) * 12 - static_cast<i64>(kModeActionGap);
+        *action_out = action_vy >= 0 && action_vy < static_cast<i64>(kModeActionH) && cx - x < ModeActionWidth(row_w);
+    }
 }
 
 // The hover of a list that changed under a resting pointer, from where the
@@ -1223,6 +1231,7 @@ void Draw(u32 x, u32 y, u32 w, u32 h)
             cur_vy += 12U;
         }
 
+        cur_vy += kModeActionGap;
         const i64 act_sy_i = static_cast<i64>(body_y0) + static_cast<i64>(cur_vy) - static_cast<i64>(scroll_y);
         const bool act_vis = (act_sy_i >= static_cast<i64>(body_y0) &&
                               act_sy_i + static_cast<i64>(kModeActionH) <= static_cast<i64>(body_y1));
@@ -1299,13 +1308,13 @@ void Draw(u32 x, u32 y, u32 w, u32 h)
             ChromeTextDraw(ChromeTextRole::Body, x + kTrialTextInset,
                            ChromeTextCenterY(ChromeTextRole::Body, act_sy, kModeActionH), kModeApplyLabel,
                            PickReadableInk(fg, rest, lit), act_bg);
-            // Its key. K is offered by the line of a trial, where there is
-            // something to keep.
-            const u32 key_w = duetos::drivers::video::ChromeTextMeasure(ChromeTextRole::Caption, "M");
-            if (act_w + key_w < mode_row_w)
-                ChromeTextDraw(ChromeTextRole::Caption, x + mode_row_w - key_w,
-                               ChromeTextCenterY(ChromeTextRole::Caption, act_sy, kModeActionH), "M",
-                               PickReadableInk(dim, bg, bg), bg);
+            // Its key, as a menu shows one: muted, at the right edge. K is
+            // offered by the line of a trial, where there is something to keep.
+            const u32 key_w = duetos::drivers::video::ChromeTextMeasure(ChromeTextRole::Caption, kModeApplyKey);
+            if (act_w > key_w + kTrialTextInset)
+                ChromeTextDraw(ChromeTextRole::Caption, x + act_w - kTrialTextInset - key_w,
+                               ChromeTextCenterY(ChromeTextRole::Caption, act_sy, kModeActionH), kModeApplyKey,
+                               PickReadableInk(dim, rest, lit), act_bg);
         }
         cur_vy += kModeActionH;
     }
@@ -2298,7 +2307,7 @@ void SettingsDisplaySelfTest()
             const auto live = duetos::drivers::video::FramebufferGet();
             const bool live_is_800 = (live.width == 800U && live.height == 600U);
             SavedModeKeep(g_saved, live_is_800 ? 1024U : 800U, live_is_800 ? 768U : 600U); // an older choice
-            const u32 action_y = body_y0 + (1U + mode_cnt) * 12U + kModeActionH / 2U;
+            const u32 action_y = body_y0 + (1U + mode_cnt) * 12U + kModeActionGap + kModeActionH / 2U;
             // First as the second half of a double click on Apply: the line
             // already reads "Keep it?", and the click must not keep.
             const u64 saved_keep_from = g_keep_click_from_ticks;

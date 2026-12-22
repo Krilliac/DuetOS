@@ -764,8 +764,9 @@ SavedDisplayMode g_saved{};
 [[maybe_unused]] bool g_hovered_mode_action = false;
 bool g_mode_hover_stale = false;
 constexpr u32 kNoModeRow = 0xFFFFFFFFu;
-constexpr u32 kModeListVirtualY = 12; // four lines above the action line at 60
+constexpr u32 kModeListVirtualY = 8; // four lines and the gap above the action line at 60
 constexpr const char* kModeApplyLabel = "Apply selected";
+constexpr const char* kModeApplyKey = "M";
 #include "dtr_keep_click_guard_ticks.inc"
 #include "dtr_revert_seconds_left.inc"
 void AppendStr(char* out, u32 cap, u32* o, const char* s)
@@ -2067,15 +2068,15 @@ void TestTheKeepLineCanBeRead()
     EXPECT_STREQ(p.text.c_str(), "Apply selected");
     EXPECT_FALSE(p.bar);
     // The text of the line does not jump when a trial begins or ends (r3-7),
-    // the action has the shape of a button as wide as its label plus 2 x 12,
-    // and its key stands alone at the right edge of the column.
+    // the action has the shape of a button as wide as its label and key with
+    // 12 px around them, and the key is a caption at its right edge.
     EXPECT_EQ(p.text_x, text_x);
     EXPECT_TRUE(p.body_role);
     EXPECT_TRUE(p.band);
-    EXPECT_EQ(p.band_w, 14u * 8u + 24u);
+    EXPECT_EQ(p.band_w, 12u + 14u * 8u + 12u + 8u + 12u);
     EXPECT_EQ(p.band_h, 24u);
     EXPECT_STREQ(p.key.c_str(), "M");
-    EXPECT_EQ(p.key_right, st::kActionLineX + st::kModeRowW);
+    EXPECT_EQ(p.key_right, st::kActionLineX + p.band_w - 12u);
     EXPECT_TRUE(readable(p));
     const ActionLinePaint lit = st::PaintActionLine(0x00C0C0C0u, 0x00202830u, 0x00485058u, kWarnOnLight, true);
     EXPECT_TRUE(lit.band_rgb != p.band_rgb);
@@ -2165,7 +2166,7 @@ void TestTheKeepLineSeesARestingPointer()
         return action ? 100u : row;
     };
     const u32 left = st::kActionLineX;
-    const u32 rows_top = 100u + 12u + 12u;
+    const u32 rows_top = 100u + 8u + 12u;
     EXPECT_EQ(hit(left, rows_top - 1u, 0), st::kNoModeRow);
     EXPECT_EQ(hit(left, rows_top, 0), 0u);
     EXPECT_EQ(hit(left, rows_top + 11u, 0), 0u);
@@ -2173,11 +2174,13 @@ void TestTheKeepLineSeesARestingPointer()
     EXPECT_EQ(hit(left + 319u, rows_top, 0), 0u);
     EXPECT_EQ(hit(left + 320u, rows_top, 0), st::kNoModeRow);
     EXPECT_EQ(hit(left - 1u, rows_top, 0), st::kNoModeRow);
-    EXPECT_EQ(hit(left + 135u, rows_top + 36u, 0), 100u);
-    EXPECT_EQ(hit(left + 136u, rows_top + 36u, 0), st::kNoModeRow);
-    EXPECT_EQ(hit(left, rows_top + 60u, 0), st::kNoModeRow);
-    EXPECT_EQ(hit(left, 100u, 24u), 0u);                         // scrolled
-    EXPECT_EQ(hit(left, 99u, 24u), st::kNoModeRow);              // under the header
+    EXPECT_EQ(hit(left, rows_top + 39u, 0), st::kNoModeRow); // the gap
+    EXPECT_EQ(hit(left + 155u, rows_top + 40u, 0), 100u);
+    EXPECT_EQ(hit(left + 156u, rows_top + 40u, 0), st::kNoModeRow);
+    EXPECT_EQ(hit(left, rows_top + 63u, 0), 100u);
+    EXPECT_EQ(hit(left, rows_top + 64u, 0), st::kNoModeRow);
+    EXPECT_EQ(hit(left, 100u, 20u), 0u);                         // scrolled
+    EXPECT_EQ(hit(left, 99u, 20u), st::kNoModeRow);              // under the header
     EXPECT_EQ(hit(0xFFFFFFFFu, 0xFFFFFFFFu, 0), st::kNoModeRow); // "nowhere"
     EXPECT_EQ(hit(left, 499u, 0xFFFFFFFFu), st::kNoModeRow);
 }
