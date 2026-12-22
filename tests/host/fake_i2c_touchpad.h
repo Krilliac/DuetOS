@@ -10,6 +10,7 @@
 #include "util/types.h"
 
 #include <deque>
+#include <functional>
 #include <vector>
 
 namespace duetos::i2c_test
@@ -224,6 +225,8 @@ class FakeController
     std::vector<u16> addressed;
     std::vector<const char*> faults;
     u64 clock_us = 0;
+    u64 spin_us = 0;                  // waited with the CPU held
+    std::function<void()> on_advance; // time went on: a test may feed the device
     u32 long_sleeps = 0;
     u32 aborts = 0;
     bool enabled = false;
@@ -240,9 +243,27 @@ class FakeController
         return o;
     }
 
+    // The CPU is free until the scheduler's tick `tick`.
+    static constexpr u64 kTickUs = 10'000u;
+    void SleepUntilTick(u64 tick)
+    {
+        if (tick * kTickUs > clock_us)
+            clock_us = tick * kTickUs;
+        if (on_advance)
+            on_advance();
+    }
+
     void Advance(bool may_sleep)
     {
-        clock_us += may_sleep ? 10'000u : 5u;
+        if (may_sleep)
+            SleepUntilTick(clock_us / kTickUs + 1u);
+        else
+        {
+            clock_us += 5u;
+            spin_us += 5u;
+            if (on_advance)
+                on_advance();
+        }
         long_sleeps += may_sleep ? 1u : 0u;
         // 5 us is not a byte time at 400 kHz; four waits move one byte.
         budget += may_sleep ? 4096u : 1u;

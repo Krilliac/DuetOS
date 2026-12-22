@@ -554,6 +554,144 @@ void TestHybridThreeFingersOnTwoSlots()
     EXPECT_EQ(rig->clicks, 1u);
 }
 
+void TestHybridLostHeadIsNotALift()
+{
+    // Two fingers rest on the pad and the first report of a frame is lost. The
+    // second one alone (count 0, a finger down) must not end the touch: that
+    // would be a two-finger tap nobody made.
+    auto rig = std::make_unique<HybridRig>(1u);
+    rig->Frame(TwoAt(1200));
+    rig->Frame(TwoAt(1200), false, 0);
+    EXPECT_EQ(rig->clicks, 0u);
+    rig->Frame(TwoAt(1200));
+    EXPECT_EQ(rig->clicks, 0u);
+    rig->Frame({{false, 1, 1500, 1200}, {false, 2, 2300, 1200}});
+    EXPECT_EQ(rig->clicks, 1u); // the real one
+    EXPECT_EQ(rig->pressed, drivers::input::kMouseButtonRight);
+}
+
+// -- the polling loop against a pad with a clock of its own ----------------------
+
+// A pad that sends a frame every 8 ms while touched (125 Hz, what a precision
+// touchpad has to deliver for one finger), and I2cHidTouchpad::Run reading it.
+struct LoopRig : HybridRig
+{
+    static constexpr u64 kFrameUs = 8'000u;
+    u32 fingers;
+    u64 touch_until = 0;
+    u64 end = 0;
+    u64 next_frame = 0;
+    u32 frames = 0;
+    bool lifted = false;
+    usize max_backlog = 0; // reports waiting whenever the loop goes to sleep
+
+    LoopRig(u32 slot_count, u32 finger_count) : HybridRig(slot_count), fingers(finger_count) {}
+
+    std::vector<Finger> At(u32 step, bool down) const
+    {
+        std::vector<Finger> f;
+        for (u32 i = 0; i < fingers; ++i)
+            f.push_back({down, i + 1u, 1000u + i * 600u, 600u + step * 4u});
+        return f;
+    }
+    void Feed()
+    {
+        while (!lifted && ctl.clock_us >= next_frame)
+        {
+            lifted = next_frame >= touch_until;
+            const u32 at = lifted ? frames - 1u : frames; // up where it was last seen
+            for (const Bytes& r : HybridFrame(At(at, !lifted), static_cast<u32>(next_frame / 100u), false, slots))
+                dev.input.push_back(r);
+            ++frames;
+            next_frame += kFrameUs;
+        }
+    }
+    // Touch from `from_ms` for `touch_ms`, then `after_ms` of nothing.
+    void RunFor(u32 from_ms, u32 touch_ms, u32 after_ms)
+    {
+        const u64 start = ctl.clock_us;
+        next_frame = start + from_ms * 1000ull;
+        touch_until = next_frame + touch_ms * 1000ull;
+        end = touch_until + after_ms * 1000ull;
+        lifted = touch_ms == 0u;
+        ctl.spin_us = 0;
+        ctl.on_advance = [this] { Feed(); };
+        drivers::input::I2cHidLoopOps ops{};
+        ops.ctx = this;
+        ops.stop_wanted = [](void* c)
+        {
+            auto* r = static_cast<LoopRig*>(c);
+            return r->ctl.clock_us >= r->end;
+        };
+        ops.now_ticks = [](void* c) { return static_cast<LoopRig*>(c)->ctl.clock_us / FakeController::kTickUs; };
+        ops.sleep_until = [](void* c, u64 tick)
+        {
+            auto* r = static_cast<LoopRig*>(c);
+            r->max_backlog = r->dev.input.size() > r->max_backlog ? r->dev.input.size() : r->max_backlog;
+            r->ctl.SleepUntilTick(tick);
+        };
+        ops.emit = [](void* c, const MousePacket& p)
+        {
+            auto* r = static_cast<LoopRig*>(c);
+            r->clicks += (p.buttons & ~r->buttons) != 0 ? 1u : 0u;
+            r->buttons = p.buttons;
+            r->dz += p.dz;
+        };
+        EXPECT_FALSE(pad.Run(ops));
+        ctl.on_advance = nullptr;
+    }
+};
+
+void TestLoopKeepsUpWithThePad()
+{
+    struct Case
+    {
+        u32 slots;
+        u32 fingers;
+    };
+    for (const Case c : {Case{5u, 1u}, Case{5u, 5u}, Case{1u, 1u}, Case{1u, 2u}, Case{1u, 3u}, Case{1u, 5u}})
+    {
+        auto rig = std::make_unique<LoopRig>(c.slots, c.fingers);
+        rig->RunFor(0, 2000, 0);
+        const usize per_frame = (c.fingers + c.slots - 1u) / c.slots;
+        std::fprintf(stderr, "slots=%u fingers=%u: at most %llu waiting, %llu left, cpu %llu us of %llu\n", c.slots,
+                     c.fingers, static_cast<unsigned long long>(rig->max_backlog),
+                     static_cast<unsigned long long>(rig->dev.input.size()),
+                     static_cast<unsigned long long>(rig->ctl.spin_us), static_cast<unsigned long long>(rig->end));
+        // Only what came in since the pass began may wait for the next one.
+        EXPECT_TRUE(rig->max_backlog <= 2u * per_frame);
+        EXPECT_TRUE(rig->dev.input.size() <= 2u * per_frame);
+        EXPECT_EQ(rig->pad.Stats().decode_failures, 0u);
+        rig->ExpectNoFaults();
+    }
+}
+
+void TestLoopScrollsWithoutLag()
+{
+    auto rig = std::make_unique<LoopRig>(1u, 2u);
+    rig->RunFor(0, 2000, 40);
+    EXPECT_TRUE(rig->dev.input.empty());
+    EXPECT_TRUE(rig->dz >= 6 && rig->dz <= 8); // 250 frames of 4 units at 120 per tick
+    EXPECT_EQ(rig->clicks, 0u);
+}
+
+void TestLoopWakesFromIdle()
+{
+    // Nobody touches the pad for twenty seconds: hardly any CPU time.
+    auto rig = std::make_unique<LoopRig>(5u, 1u);
+    rig->RunFor(20'000, 0, 0);
+    EXPECT_TRUE(rig->ctl.long_sleeps > 0u);
+    std::fprintf(stderr, "idle: cpu %llu us of %llu\n", static_cast<unsigned long long>(rig->ctl.spin_us),
+                 static_cast<unsigned long long>(rig->end));
+
+    // Then the first touch shows up within the idle interval, and the reports
+    // that queued up meanwhile are caught up with.
+    rig = std::make_unique<LoopRig>(1u, 2u);
+    rig->RunFor(3000, 500, 0);
+    EXPECT_TRUE(rig->max_backlog <= 14u); // 50 ms of frames, two reports each
+    EXPECT_TRUE(rig->dev.input.size() <= 4u);
+}
+
 // The registry other buses use takes the same reports.
 void TestHybridThroughTheManager()
 {
@@ -659,6 +797,10 @@ int main()
     TestHybridOneFingerLiftsFirst();
     TestHybridLostReports();
     TestHybridThreeFingersOnTwoSlots();
+    TestHybridLostHeadIsNotALift();
+    TestLoopKeepsUpWithThePad();
+    TestLoopScrollsWithoutLag();
+    TestLoopWakesFromIdle();
     TestHybridThroughTheManager();
     TestDamagedReportsAndLoss();
     TestInputModeFeature();
