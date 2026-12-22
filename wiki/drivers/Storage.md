@@ -171,14 +171,25 @@ needed for "files survive a power cut" — that bar is cleared.
   may have written its earlier chunks. A buffer the block layer has to
   bounce still arrives in 64 KiB pieces. Host test:
   `tests/host/test_storage_ahci_chunked_xfer_w3u_c1.cpp`.
-- **Stuck engine.** The PRDT points at the caller's memory, so a command
-  whose engine will not halt (PxCMD.CR stays set after a COMRESET) must
-  not outlive the request. `StopStuckHbaDma` clears PCI bus mastering
-  before `IssueSlot0` returns and takes the HBA's other ports offline;
-  the hotplug poll and resume turn bus mastering back on only once no
-  engine on that HBA is stuck (`EnableBusMasterUnlessStuck`). Proven on a
-  model only: QEMU has no way to wedge the engine. Host test:
-  `tests/host/test_storage_ahci_slot0_recovery_deep.cpp`.
+- **Stuck engine.** The PRDT of a read or write points at the caller's
+  memory, so a command whose engine will not halt (PxCMD.CR stays set
+  after a COMRESET) must not outlive the request. `StopStuckHbaDma`
+  clears PCI bus mastering before `IssueSlot0` returns and takes the
+  HBA's other ports offline. The next hotplug poll (heartbeat) resets the
+  HBA (GHC.HR, `RecoverCutHba`), turns bus mastering back on and
+  reattaches every drive. Requests to all drives of that HBA fail in
+  between. If a sibling's command is still running, the reset waits for it
+  (30 s at most); if the HBA does not finish the reset, DMA stays off and
+  its drives stay offline.
+- **Stuck on driver memory.** IDENTIFY, flush, standby and TRIM name only
+  the port's scratch page, which is kept while the engine is stuck. They
+  cost that one drive, never its siblings, at boot or later. No HBA reset
+  is tried then, so the drive stays offline until a restart.
+- **Known limit.** A drive that wedges its engine on every read costs its
+  HBA a reset each time; nothing locks it out.
+- Proven on a model only: QEMU has no way to wedge the engine. Host tests:
+  `tests/host/test_storage_ahci_stuck_engine.cpp` (the whole driver, three
+  drives) and `tests/host/test_storage_ahci_slot0_recovery_deep.cpp`.
 
 **Shutdown and suspend (L03).** `AhciShutdownPrepare` (a `ControllerOff`
 shutdown hook) takes each online port offline under its port lock (a 2 s

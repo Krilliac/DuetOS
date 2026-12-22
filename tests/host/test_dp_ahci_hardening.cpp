@@ -333,6 +333,7 @@ struct CachedCtrl
     bool active;
     mm::DmaDevice* dma;
     bool panic_bounce_mapped;
+    bool dma_cut;
 };
 
 Port g_ports[kMaxPorts];
@@ -465,6 +466,16 @@ void NamePort(Port& p, u32 idx)
     p.name[2] = '\0';
 }
 void EnableMmioAndBusMaster(pci::DeviceAddress) {}
+// No engine is stuck here: test_storage_ahci_stuck_engine covers the reset.
+bool HbaDmaCut(u32 ctrl_idx)
+{
+    return g_ctrls[ctrl_idx].dma_cut;
+}
+bool ResetHba(CachedCtrl&)
+{
+    return false;
+}
+void RecoverCutHba(u32) {}
 bool AhciDmaAttach(CachedCtrl& cc, pci::DeviceAddress)
 {
     cc.dma = g_fake_dma_dev;

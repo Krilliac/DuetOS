@@ -407,8 +407,12 @@ bool DetachPortLocked(Port& p, const char*)
 struct CachedCtrl
 {
     pci::DeviceAddress addr;
+    volatile u8* mmio;
+    bool dma_cut;
 };
 CachedCtrl g_ctrls[4] = {};
+constexpr u64 kHbaRegGhc = 0x04;
+constexpr u32 kGhcHr = 1u << 0;
 Port g_ports[3] = {};
 u32 g_port_count = 0;
 sync::SpinLock g_ahci_bme_lock = {};
@@ -436,7 +440,9 @@ void EnableMmioAndBusMaster(pci::DeviceAddress)
 {
     ++g_bus_master_ons;
 }
+#include "storage_io_slot0_names_caller.inc"
 #include "storage_io_stop_stuck_hba.inc"
+#include "storage_io_hba_dma_cut.inc"
 #include "storage_io_enable_bme.inc"
 #include "asr_slot0_failed.inc"
 #include "asr_issue_slot0.inc"
@@ -739,6 +745,9 @@ void TestBusMasterStaysOffWhileStuck()
     g_ports[0].regs = g_regs;
     g_ports[0].hba_owns_slot0 = true;
     g_port_count = 1u;
+    alignas(4) static u8 hba[0x40] = {};
+    g_ctrls[0].mmio = hba;
+    g_ctrls[0].dma_cut = true;
     g_bus_master_ons = 0;
     Raw(g_regs, kPortRegCmd) = Raw(g_regs, kPortRegCmd) | kCmdCr;
     g_hba.cr_stops = false;

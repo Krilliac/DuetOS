@@ -18965,11 +18965,12 @@ Rejected:
 
 - **Completion waits:** NVMe, AHCI and virtio-blk block with `sched::WaitQueueBlockIfSequenceUnchangedTimeout`. The interrupt handler bumps a sequence before it wakes, and the enqueue re-checks it under `g_sched_lock`. The 1-tick (virtio-blk: 2-tick) timeout stays as a counted backstop.
 - **NVMe direct DMA:** the PRPs name caller pages only for dword-aligned direct-map memory inside the controller's IOMMU domain, on a function whose bus mastering can be cut. A failed transfer returns once the command was aborted and its CQE consumed, the reset was confirmed, or bus mastering reads back 0. If the hardware refuses all three, the request never returns: one hung I/O on an offline controller instead of a device writing into memory that has a new owner.
-- **AHCI:** a port whose engine will not halt costs the whole HBA its bus mastering until the engine is seen stopped. Its other ports go offline meanwhile.
+- **AHCI:** a port whose engine will not halt while its command names a caller's memory costs the whole HBA its bus mastering. Its other ports go offline until the next hotplug poll has reset the HBA. If the command names only driver memory (IDENTIFY, flush, TRIM), that page is kept and the other ports are left alone.
 
 Rejected:
 - Polling before the sleep: the wait no longer loses wake-ups, and no measurement showed a gain that would pay for the CPU time.
 - Trusting `ctrl.faulted` after a failed direct transfer: another thread's `QuiesceController` sets it before the reset has taken effect.
+- Resetting the AHCI HBA from the failing request itself: that needs every port's lock, and a sibling may hold its own for 30 s. The poll only try-locks and comes back.
 - Quarantining the caller's pages when DMA cannot be stopped: the driver does not own them, and the block layer has no way to take them away from the caller.
 
 ### xHCI bulk chains end at the Link TRB (2026-12-21, a-disk-dma)

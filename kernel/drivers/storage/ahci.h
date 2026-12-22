@@ -7,40 +7,22 @@
 /*
  * DuetOS AHCI storage driver.
  *
- * v0: discovery-only (landed earlier).
- * v1 (this commit): single-port READ DMA EXT + BlockDevice wrapper.
+ *   - Walks every AHCI controller on the PCI bus and every SATA-signatured
+ *     port of each, spins the drive up if needed, reads its geometry with
+ *     IDENTIFY DEVICE and registers it as a block device.
+ *   - READ / WRITE DMA EXT, FLUSH CACHE EXT and TRIM, one command at a time
+ *     per port, on slot 0 with a single PRD. A read or write command carries at
+ *     most 1 MiB (kAhciMaxXferBytes); the driver splits longer requests.
+ *   - DMA goes straight to and from the caller's buffer, which must be direct
+ *     map memory the HBA may reach. The block layer bounces the rest.
+ *   - Completion by single-message MSI when the HBA has it, else by polling
+ *     PxCI. Bring-up commands and the panic writer always poll.
+ *   - Surprise removal and re-attach through AhciHealthPoll and
+ *     AhciHotplugPoll (kernel heartbeat).
+ *   - An engine that will not stop while it holds a caller's address costs the
+ *     HBA its bus mastering until the hotplug poll has reset the HBA.
  *
- * Scope of v1:
- *   - Walks every AHCI controller found on the PCI bus (not just
- *     the first) and every SATA-signatured port within each.
- *   - Brings each ready SATA port online: stops the command
- *     engine, allocates per-port command list (1 KiB, 4 KiB
- *     aligned) + FIS receive area (256 B, 256 B aligned) + a
- *     single command table (256 B — CFIS + PRDT[0]), programs
- *     PxCLB / PxFB, re-enables FRE + ST, waits for the engine
- *     to report running.
- *   - Issues ATA IDENTIFY DEVICE (0xEC) to learn the drive's
- *     LBA count + sector size. Reports via the block layer.
- *   - Implements BlockDeviceRead via READ DMA EXT (ATA 0x25)
- *     on command slot 0 with a single PRD. Caps at 8 sectors
- *     per call (4 KiB at 512 B, 32 KiB at 4 KiB — well under
- *     the AHCI PRD limit, and enough for any current caller;
- *     larger transfers split in the block layer).
- *   - Polling-mode completion. Each I/O spins on PxCI until the
- *     slot's bit clears, or PxIS.TFES indicates a task-file
- *     error. No MSI, no IRQ, no NCQ.
- *
- * Not in scope for v1:
- *   - Write path. ATAPI (CD-ROM). Port multipliers. Multiple
- *     simultaneous in-flight commands. Power management.
- *   - Hotplug *re-attach* (re-enumerating a drive plugged back in).
- *     Surprise-removal *detection* IS handled: a port whose MMIO
- *     decode reads all-ones or whose SATA link drops is latched
- *     offline (fail-fast) by the I/O path + AhciHealthPoll; bringing
- *     a re-plugged drive back online is a future slice.
- *   - Sleeping-controller wake-up sequences.
- *   - MBR fallback — callers reach us through the block layer,
- *     which the GPT parser already consumes.
+ * Not supported: NCQ, ATAPI (CD-ROM), port multipliers.
  *
  * Context: kernel. AhciInit runs once at boot, after
  * PciEnumerate + BlockLayerInit.

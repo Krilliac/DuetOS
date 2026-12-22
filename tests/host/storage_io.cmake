@@ -23,6 +23,8 @@ if(NOT MSVC)
     host_kernel_function(virtio_w3u_c2 drivers/virtio/virtio_blk.cpp "void WakeSlotOwners" w3uc2_wake_slot_owners)
     # An HBA whose engine will not halt loses bus mastering until it does.
     host_kernel_function(storage_ahci_slot0_recovery_deep drivers/storage/ahci.cpp "void StopStuckHbaDma" storage_io_stop_stuck_hba)
+    host_kernel_function(storage_ahci_slot0_recovery_deep drivers/storage/ahci.cpp "bool Slot0NamesCallerMemory" storage_io_slot0_names_caller)
+    host_kernel_function(storage_ahci_slot0_recovery_deep drivers/storage/ahci.cpp "bool HbaDmaCut" storage_io_hba_dma_cut)
     host_kernel_function(storage_ahci_slot0_recovery_deep drivers/storage/ahci.cpp "bool EnableBusMasterUnlessStuck" storage_io_enable_bme)
     # NVMe DMA straight from caller pages, and proof that it ended.
     host_kernel_function(storage_nvme_cid_timeout_deep drivers/storage/nvme.cpp "SqEntry MakeRwEntry" storage_io_nvme_rw_entry)

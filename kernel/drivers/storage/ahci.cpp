@@ -57,6 +57,7 @@ constexpr u64 kHbaRegVs = 0x10;
 constexpr u64 kHbaPortsBase = 0x100;
 constexpr u64 kHbaPortStride = 0x80;
 
+constexpr u32 kGhcHr = 1u << 0;  // HBA Reset (reads 1 until the reset is done)
 constexpr u32 kGhcIe = 1u << 1;  // Global Interrupt Enable
 constexpr u32 kGhcAe = 1u << 31; // AHCI Enable
 
@@ -254,6 +255,10 @@ struct CachedCtrl
     mm::DmaDevice* dma;
     // g_panic_bounce is registered (read-only) in `dma`.
     bool panic_bounce_mapped;
+    // StopStuckHbaDma cleared bus mastering: a stuck engine may still hold the
+    // address of memory that went back to its caller. Set under
+    // g_ahci_bme_lock, atomic access; outlives AhciTeardown.
+    bool dma_cut;
 };
 
 Port g_ports[kMaxPorts];
@@ -1099,20 +1104,36 @@ Slot0Recovery Slot0RecoverLocked(Port& p)
     return Slot0Recovery::Restarted;
 }
 
+// Does slot 0's command describe memory that goes back to a caller? IDENTIFY
+// and TRIM use the scratch page, which is kept while the engine is stuck, flush
+// and standby have no data, and the panic writer's page is static.
+bool Slot0NamesCallerMemory(const Port& p)
+{
+    const auto* hdr = reinterpret_cast<const CmdHeader*>(p.scratch_virt + kCmdListOffset);
+    const auto* tbl = reinterpret_cast<const CmdTable*>(p.scratch_virt + kCmdTableOffset);
+    if (hdr[0].prdtl == 0u)
+    {
+        return false;
+    }
+    const mm::PhysAddr page =
+        ((static_cast<u64>(tbl->prdt[0].dbau) << 32u) | tbl->prdt[0].dba) & ~static_cast<u64>(mm::kPageSize - 1u);
+    return page != p.scratch_phys && page != mm::VirtToPhys(g_panic_bounce);
+}
+
 // Slot 0's command engine will not halt, so the HBA may still write into the
 // caller's buffer after IssueSlot0 returns. Clear PCI bus mastering, which
 // stops all DMA of the HBA, before the caller gets that buffer back. The HBA's
 // other ports cannot transfer either: they go offline so new requests fail at
-// once instead of after the 30 s command budget. ReattachPortLocked brings
-// them back once no engine is stuck (EnableBusMasterUnlessStuck). Caller holds
-// p.lock; takes the leaf g_ahci_bme_lock. Not for the panic writer, whose only
-// buffer is static.
+// once instead of after the 30 s command budget. The next hotplug poll resets
+// the HBA and brings them back (RecoverCutHba). Caller holds p.lock; takes the
+// leaf g_ahci_bme_lock. Not for the panic writer, whose only buffer is static.
 void StopStuckHbaDma(Port& p)
 {
     bool stopped = false;
     {
         sync::SpinLockGuard bme_guard(g_ahci_bme_lock);
         p.hba_owns_slot0 = true;
+        __atomic_store_n(&g_ctrls[p.ctrl_idx].dma_cut, true, __ATOMIC_SEQ_CST);
         stopped = DisableControllerBusMasterVerified(g_ctrls[p.ctrl_idx].addr);
     }
     for (u32 i = 0u; i < g_port_count; ++i)
@@ -1152,7 +1173,7 @@ void Slot0FailedLocked(Port& p)
         __atomic_store_n(&p.online, false, __ATOMIC_SEQ_CST);
         return;
     }
-    if (r == Slot0Recovery::Stuck)
+    if (r == Slot0Recovery::Stuck && Slot0NamesCallerMemory(p))
     {
         StopStuckHbaDma(p);
     }
@@ -1169,8 +1190,8 @@ void Slot0FailedLocked(Port& p)
 // fallback. Clears PxSERR RW1C before issue. On TFES or timeout the port is
 // recovered (Slot0FailedLocked) before returning false, so a false return
 // means the HBA no longer owns slot 0 or the PRDT buffer -- or, when
-// p.hba_owns_slot0 is set, that its bus mastering was cleared and the port is
-// offline until its engine is seen stopped.
+// p.hba_owns_slot0 is set, that the port is offline until its engine is seen
+// stopped and, if the buffer was a caller's, that bus mastering was cleared.
 bool IssueSlot0(Port& p, bool allow_irq)
 {
     volatile u8* port = p.regs;
@@ -1377,6 +1398,11 @@ bool IdentifyDevice(Port& p)
                              p.sector_size, "physical_B", p.physical_sector_size);
     }
     return true;
+}
+
+bool HbaDmaCut(u32 ctrl_idx)
+{
+    return __atomic_load_n(&g_ctrls[ctrl_idx].dma_cut, __ATOMIC_SEQ_CST);
 }
 
 const char* SignatureName(u32 sig)
@@ -1705,9 +1731,9 @@ void NamePort(Port& p, u32 idx)
 
 bool BringUpPort(volatile u8* hba_base, u32 port_idx, u32 ctrl_idx)
 {
-    if (g_port_count >= kMaxPorts || ctrl_idx >= kMaxControllers)
+    if (g_port_count >= kMaxPorts || ctrl_idx >= kMaxControllers || HbaDmaCut(ctrl_idx))
     {
-        return false;
+        return false; // without DMA an IDENTIFY only runs out its 30 s budget
     }
     if (!AhciBar5PortInRange(g_ctrls[ctrl_idx].bar5_size, port_idx))
     {
@@ -1893,13 +1919,20 @@ void EnableMmioAndBusMaster(pci::DeviceAddress addr)
     }
 }
 
-// EnableMmioAndBusMaster for an HBA that was already in use: refused while a
-// port's engine that would not stop is still running, because its last command
-// may still point at memory that was handed back (StopStuckHbaDma).
+// EnableMmioAndBusMaster for an HBA that was already in use. After
+// StopStuckHbaDma it is refused while an engine that would not stop is still
+// running, because its last command may still point at memory that was handed
+// back, and while a reset is unfinished (GHC.HR), when no register tells.
 bool EnableBusMasterUnlessStuck(u32 ctrl_idx)
 {
     sync::SpinLockGuard bme_guard(g_ahci_bme_lock);
-    for (u32 i = 0u; i < g_port_count; ++i)
+    CachedCtrl& cc = g_ctrls[ctrl_idx];
+    const bool cut = HbaDmaCut(ctrl_idx);
+    if (cut && (Reg(cc.mmio, kHbaRegGhc) & kGhcHr) != 0u)
+    {
+        return false;
+    }
+    for (u32 i = 0u; cut && i < g_port_count; ++i)
     {
         const Port& p = g_ports[i];
         if (p.ctrl_idx == ctrl_idx && p.hba_owns_slot0 && p.regs != nullptr &&
@@ -1908,7 +1941,40 @@ bool EnableBusMasterUnlessStuck(u32 ctrl_idx)
             return false;
         }
     }
-    EnableMmioAndBusMaster(g_ctrls[ctrl_idx].addr);
+    __atomic_store_n(&cc.dma_cut, false, __ATOMIC_SEQ_CST);
+    EnableMmioAndBusMaster(cc.addr);
+    return true;
+}
+
+// HBA reset (AHCI 1.3.1 sec 10.4.3), the step left when a port reset does not
+// stop an engine. It drops every port's outstanding command and leaves all
+// engines stopped with interrupts off, so every port of the HBA must be
+// offline and idle. False if GHC.HR does not clear within the 1 s the spec
+// allows: then nothing is known about the engines. Polls MMIO for up to 1 s.
+bool ResetHba(CachedCtrl& cc)
+{
+    volatile u8* hba = cc.mmio;
+    if (hba == nullptr || Reg(hba, kHbaRegGhc) == kMmioGone)
+    {
+        return false;
+    }
+    Reg(hba, kHbaRegGhc) |= kGhcAe; // GHC.HR is only defined with GHC.AE set
+    Reg(hba, kHbaRegGhc) |= kGhcHr;
+    if (!AhciPollMmio(hba, kHbaRegGhc, kGhcHr, 0u, /*budget_ms=*/1000, /*max_pause_iters=*/200000))
+    {
+        return false;
+    }
+    Reg(hba, kHbaRegGhc) = (Reg(hba, kHbaRegGhc) | kGhcAe) & ~kGhcIe;
+    // Some HBAs lose the firmware's write-once capability bits in a reset.
+    if (Reg(hba, kHbaRegCap) != cc.cap)
+    {
+        Reg(hba, kHbaRegCap) = cc.cap;
+    }
+    if (Reg(hba, kHbaRegPi) != cc.pi)
+    {
+        Reg(hba, kHbaRegPi) = cc.pi;
+    }
+    Reg(hba, kHbaRegIs) = 0xFFFFFFFFu;
     return true;
 }
 
@@ -1965,6 +2031,17 @@ void BringUpController(const pci::Device& dev, u32 ctrl_idx)
         return;
     }
     CachedCtrl& cc = g_ctrls[ctrl_idx];
+    if (HbaDmaCut(ctrl_idx))
+    {
+        // A driver restart: the engine that cost this slot's HBA its bus
+        // mastering may still be running.
+        if (!ResetHba(cc))
+        {
+            KLOG_ERROR_V("drivers/ahci", "stuck HBA does not reset; not bound, ctrl", ctrl_idx);
+            return;
+        }
+        __atomic_store_n(&cc.dma_cut, false, __ATOMIC_SEQ_CST);
+    }
     if (!AhciDmaAttach(cc, dev.addr))
     {
         return;
@@ -2605,7 +2682,7 @@ void AhciSuspendResume()
         }
         if (!EnableBusMasterUnlessStuck(c))
         {
-            // Its ports stay offline; the hotplug poll retries them.
+            // Its ports stay offline; the hotplug poll resets the HBA.
             KLOG_WARN_V("drivers/ahci", "resume: port engine still stuck, HBA stays without bus mastering; ctrl", c);
             for (u32 i = 0u; i < g_port_count; ++i)
             {
@@ -2979,6 +3056,47 @@ bool ReattachPortLocked(Port& p)
     return true;
 }
 
+// Hotplug-poll half of StopStuckHbaDma: the HBA lost its bus mastering to an
+// engine that no port reset stops, so reset the HBA. The poll then reattaches
+// the ports as it does any offline port with a link. Every port is detached
+// first; a busy port lock means a command is still running out its budget, and
+// the next poll tries again. The caller holds the lifecycle lock, so no port can
+// come online in between. An HBA that does not finish the reset costs the 1 s
+// wait once: later polls only look whether GHC.HR has cleared.
+// GAP: a drive that wedges its engine again on every read costs its HBA a reset
+// each time; nothing locks it out -- revisit with a per-port strike count.
+void RecoverCutHba(u32 ctrl_idx)
+{
+    CachedCtrl& cc = g_ctrls[ctrl_idx];
+    if (!cc.active || !HbaDmaCut(ctrl_idx) || (Reg(cc.mmio, kHbaRegGhc) & kGhcHr) != 0u)
+    {
+        return;
+    }
+    for (u32 i = 0u; i < g_port_count; ++i)
+    {
+        if (g_ports[i].ctrl_idx != ctrl_idx)
+        {
+            continue;
+        }
+        PortTryLockScope port_guard(g_ports[i].lock);
+        if (!port_guard.Acquired())
+        {
+            return;
+        }
+        (void)DetachPortLocked(g_ports[i], "hba-reset");
+    }
+    if (!ResetHba(cc) || !EnableBusMasterUnlessStuck(ctrl_idx))
+    {
+        KLOG_ONCE_WARN("drivers/ahci", "HBA with a stuck engine does not reset; its drives stay offline");
+        return;
+    }
+    if (cc.msi_vector != 0u)
+    {
+        Reg(cc.mmio, kHbaRegGhc) |= kGhcIe;
+    }
+    KLOG_WARN_V("drivers/ahci", "HBA reset after a stuck engine; reattaching its drives, ctrl", ctrl_idx);
+}
+
 bool ReattachPortSlot(u32 slot_idx)
 {
     if (g_ahci_suspended || !g_init_done || slot_idx >= g_port_count)
@@ -3085,9 +3203,14 @@ void AhciHotplugPoll()
     if (!life_guard.Acquired() || g_ahci_suspended || !g_init_done)
         return;
 
+    for (u32 c = 0; c < kMaxControllers; ++c)
+        RecoverCutHba(c);
+
     for (u32 i = 0; i < g_port_count; ++i)
     {
         Port& p = g_ports[i];
+        if (HbaDmaCut(p.ctrl_idx))
+            continue; // offline until the HBA has been reset
         bool need_recover = false;
         AhciHotplugAction action = AhciHotplugAction::None;
         {
@@ -3126,7 +3249,7 @@ void AhciHotplugPoll()
 
     for (u32 c = 0; c < kMaxControllers; ++c)
     {
-        if (!g_ctrls[c].active || g_ctrls[c].mmio == nullptr)
+        if (!g_ctrls[c].active || g_ctrls[c].mmio == nullptr || HbaDmaCut(c))
             continue;
         if (Reg(g_ctrls[c].mmio, kHbaRegCap) == kMmioGone)
             continue;

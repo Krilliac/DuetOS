@@ -565,6 +565,15 @@ bool WrittenAfterReturn()
     return g_caller[0] != before;
 }
 
+// The engine stops by itself and the drive is ready again.
+void Unwedge(u32 port)
+{
+    g_hba.ports[port].wedged = false;
+    g_hba.ports[port].wedge_on = kNoCommand;
+    LinkUp(port);
+    HbaTick();
+}
+
 // All three drives up, then the drive on port 0 wedges in a read.
 void WedgeInARead()
 {
@@ -672,22 +681,28 @@ void TestResetWaitsForABusyPort()
     EXPECT_TRUE(Works(1));
 }
 
-// The HBA ignores the reset: DMA stays off, the poll does not retry forever,
-// and the drives return if the engine stops by itself later.
+// The HBA does not finish the reset: DMA stays off, whatever PxCMD reads
+// meanwhile, and later polls do not wait for it again. It finishes late, and
+// the drives return.
 void TestResetThatFails()
 {
     WedgeInARead();
     g_hba.hr_works = false;
+    AhciHotplugPoll();
+    EXPECT_EQ(g_hba.hr_writes, 1);
+    const u64 t0 = g_now;
     for (int i = 0; i < 10; ++i)
         AhciHotplugPoll();
-    EXPECT_TRUE(g_hba.hr_writes >= 1 && g_hba.hr_writes <= 3);
+    EXPECT_EQ(g_hba.hr_writes, 1);
+    EXPECT_EQ(g_now, t0);
     EXPECT_FALSE(BusMaster());
     EXPECT_FALSE(WrittenAfterReturn());
     EXPECT_FALSE(Tracked(1)->online);
-    g_hba.ports[0].wedged = false;
-    g_hba.ports[0].wedge_on = kNoCommand;
-    HbaTick();
-    AhciHotplugPoll();
+    Unwedge(0);
+    EXPECT_FALSE(ReattachPortLocked(*Tracked(0)));
+    EXPECT_FALSE(BusMaster());
+    g_hba.hr_works = true;
+    Raw(kHbaRegGhc) = 0u;
     AhciHotplugPoll();
     EXPECT_TRUE(BusMaster());
     EXPECT_TRUE(Works(0));
@@ -728,9 +743,7 @@ void TestReattachGate()
     EXPECT_FALSE(ReattachPortLocked(*Tracked(0)));
     EXPECT_FALSE(BusMaster());
     // (b) its engine stops: the healthy drive comes back
-    g_hba.ports[0].wedged = false;
-    g_hba.ports[0].wedge_on = kNoCommand;
-    HbaTick();
+    Unwedge(0);
     EXPECT_TRUE(ReattachPortLocked(*Tracked(1)));
     EXPECT_TRUE(BusMaster());
     EXPECT_TRUE(Works(1));
@@ -747,8 +760,7 @@ void TestReattachRetiresTheOldHandle()
     EXPECT_FALSE(p->online);
     EXPECT_EQ(LiveHandles(2), 1u);
     const u32 gen = p->cookie_gen;
-    g_hba.ports[0].wedged = false;
-    HbaTick();
+    Unwedge(0);
     EXPECT_TRUE(ReattachPortLocked(*p));
     EXPECT_EQ(LiveHandles(2), 1u);
     EXPECT_NE(p->cookie_gen, gen);
