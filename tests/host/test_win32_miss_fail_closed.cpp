@@ -73,6 +73,9 @@ int main()
     ExpectFails("NCrypt.dll", "NCryptOpenStorageProvider");
     ExpectFails("wintrust.dll", "WinVerifyTrust");
     ExpectFails("WINTRUST.dll", "WinVerifyTrustEx");
+    // LONG, 0 = "within its validity period".
+    ExpectFails("crypt32.dll", "CertVerifyTimeValidity");
+    ExpectFails("CRYPT32.dll", "CertVerifyCRLTimeValidity");
     // The loader keeps the name as the file spells it, and ".dll" is optional there.
     ExpectFails("bcrypt", "BCryptVerifySignature");
 
@@ -80,6 +83,7 @@ int main()
     // would be used as a pointer.
     ExpectReturnsZero("wintrust.dll", "WTHelperProvDataFromStateData");
     ExpectReturnsZero("wintrust.dll", "CryptCATAdminAcquireContext");
+    ExpectReturnsZero("crypt32.dll", "CertOpenSystemStoreW");
     ExpectReturnsZero("user32.dll", "Foo");
     ExpectReturnsZero("bcryptprimitives.dll", "Foo");
     ExpectReturnsZero("mybcrypt.dll", "BCryptHash");
