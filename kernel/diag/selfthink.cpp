@@ -30,11 +30,11 @@ namespace
 // slice exposes this via env if a per-flavour cadence is wanted.
 constexpr u64 kSelfthinkTicks = 100;
 
-// FAT32 flush cadence in kselfthink wakes. 6 wakes ≈ 6 s of recent
-// causal-chain activity; matches the introspect persist's rough
-// ratio of "log every event, persist on a low-rate timer". Avoids
-// thrashing the FAT32 layer at the kthread's 1 s pulse.
-constexpr u64 kPersistFlushEveryWakes = 6;
+// FAT32 flush cadence in kselfthink wakes: at most one write per 30 s,
+// and none while the causal ring is unchanged. A replace holds the
+// volume's mutex while it writes and reads back, and other file I/O
+// waits behind it.
+constexpr u64 kPersistFlushEveryWakes = 30;
 
 // Causal ring storage. Head is a single u64 we bump on every
 // append; index by `head % kCausalRingCap`. Total fires is a

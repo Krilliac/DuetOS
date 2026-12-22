@@ -149,7 +149,7 @@ power section here. The dispatch handler is `DispatchMenuAction` in
 | `1..39`   | Misc commands (1=ABOUT, 2=CYCLE, 5=TTY, 6=HELP, 10/11=RAISE/CLOSE, 20-25=system menu, 30-33=Files context). |
 | `40..49`  | Power / session: 40=REBOOT (local admin), 41=SHUT DOWN (local admin), 42=LOCK, 43=LOG OUT. |
 | `50..59`  | System shortcuts: 50=SCREENSHOT, 51=ON-SCREEN KEYBOARD (`kMenuActionToggleOsk`). |
-| `60..69`  | Bespoke viewer windows (no ThemeRole today): 60=NETWORK STATUS, 61=DEVICE MANAGER, 62=FIREWALL. |
+| `60..69`  | Bespoke viewer windows (no ThemeRole today): 60=NETWORK STATUS, 61=DEVICE MANAGER, 62=FIREWALL, 63=DEBUGGER (admin only). |
 | `100..199`| Open app by ThemeRole (id = 100 + role index).   |
 | `200..255`| `/APPS` shortcut slots resolved through `StartMenuAppsResolveLaunch`. |
 
@@ -202,3 +202,12 @@ power section here. The dispatch handler is `DispatchMenuAction` in
 - `kernel/power/reboot.{h,cpp}` — `KernelReboot` (action 40)
   and `KernelHalt` (action 41), gated by `AuthLocalConsoleIsAdmin`
   in `kernel/core/menu_dispatch.cpp` (`MenuReboot` / `MenuShutdown`).
+
+## The Aero menu's `Lock` button
+
+In the Duet Aero and Duet Aero Light themes START opens
+[`aero_start_menu.cpp`](../../kernel/drivers/video/aero_start_menu.cpp).
+Its `Lock` button does not lock: it calls `LoginDesktopLogout`, so the
+session **ends** and unsaved desktop state is lost. A session that was
+not opened at the local console (COM1, drsh) is not ended: the call is
+refused and the screen stays unlocked.

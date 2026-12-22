@@ -2,15 +2,15 @@
 
 > **Audience:** Kernel hackers, driver authors, debuggers
 >
-> **Execution context:** Kernel — `klog` is async-safe (lock-free ring + sink dispatch)
+> **Execution context:** Kernel — `klog` takes no lock (IRQ-safe to call; concurrent lines may interleave)
 >
 > **Maturity:** v0 stable
 
 ## Overview
 
 `klog` is the kernel-wide logging facility. It is intentionally
-**not** `printf` — log lines are tagged with severity, scope, and
-metric metadata; sinks fan out to the serial console, an in-RAM ring
+**not** `printf` — log lines are tagged with severity, subsystem, and
+an optional value; sinks fan out to the serial console, an in-RAM ring
 buffer, and (when graphics are up) the kernel-log window.
 
 `SerialWrite` is the early-bringup primitive used before `klog` is
@@ -21,25 +21,29 @@ panic handlers.
 
 ```cpp
 // kernel/log/klog.h
-KLOG_INFO("subsys", "value=%u", value);
-KLOG_WARN("subsys", "..."); 
-KLOG_ERR ("subsys", "...");
-KLOG_TRACE("subsys", scope_id, "...");
+KLOG_INFO("subsys", "message");
+KLOG_INFO_V("mm", "value", value);
+KLOG_WARN("subsys", "message");
+KLOG_ERROR("subsys", "message");
+KLOG_TRACE("subsys", "message");
 
-// kernel/util/serial.h (raw bringup)
-SerialWrite("[boot] ...");
+// kernel/arch/x86_64/serial.h (raw bringup)
+duetos::arch::SerialWrite("[boot] ...");
 ```
 
-Each line is timestamped with the current LAPIC tick. The `subsys`
-string (a 3-8 char tag) routes through scope filters that the kernel
-shell can adjust at runtime (`klog scope mm trace`, etc.).
+There is no `printf`-style formatting. Each line carries the monotonic
+timestamp. The kernel shell changes the runtime filter with `loglevel`
+(severity threshold) and `logarea` (per-area on / off).
+
+The ring takes no lock. Concurrent writers on several CPUs can interleave
+or overwrite a line; an SMP-safe ring is future work (`klog.h`).
 
 ## Sinks
 
 - **Serial sink (COM1)** — primary output during QEMU smoke and
   bringup. Color codes are emitted as ANSI when the host terminal
   supports them.
-- **Ring buffer sink** — fixed-size lock-free in-RAM ring. Crash dump
+- **Ring buffer sink** — fixed-size in-RAM ring with no lock. Crash dump
   prints the last N entries inline. The cleanroom-trace surface reads
   the ring without bumping reader cursors so the boot survey is
   non-destructive.
@@ -83,10 +87,11 @@ SKIP to COM1 (SKIP when FAT32 isn't mounted).
 
 ## Trace Scopes
 
-Trace scopes carry a 32-bit scope_id. Filtering is by `subsys` plus
-`scope_id`, so a single subsystem can keep multiple low-volume trace
-streams (e.g. `mm` `frame_alloc` vs `mm` `unmap`) and the operator can
-enable one without drowning the log in the other.
+`KLOG_TRACE_SCOPE(subsys, name)` declares a scope object that logs
+function entry and exit with timing at Trace level. `subsys` and `name`
+must be static strings. It compiles to nothing when trace logging is
+compiled out. Use `loglevel` to turn trace output on and `logarea` to
+narrow it.
 
 ## STUB / GAP Markers
 

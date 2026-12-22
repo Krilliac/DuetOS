@@ -9,7 +9,7 @@
 ## Purpose
 
 The boot service package is the trust seam between build-owned service
-artifacts and future user-mode service activation. It does not reopen paths from
+artifacts and user-mode service activation. It does not reopen paths from
 the manifest and it does not treat a manifest hash, transfer reference, or
 `LoadPlan` handle as authority.
 
@@ -21,8 +21,10 @@ general `ServiceBootstrapStageInitializeV1` entry point used by hosted tests.
 `BootBringupDevices` invokes it once after the frame allocator, C++ initializers,
 and managed paging are online. A fixed boot-global owner retains the sealed
 stage and opens `ServiceRuntimeV1` before the compatibility service manager is
-initialized. This is a real live boot anchor, but it deliberately stops before
-process creation, endpoint publication, or readiness.
+initialized. `boot_bringup.cpp` stages the services, and `main.cpp` then
+activates them (`ServiceBootstrapLiveActivateAllV1`): processes are created,
+services are registered in the service
+directory and readiness is reported.
 
 ```text
 authenticated kernel-image policy
@@ -60,19 +62,19 @@ LoadImageMapInto + private Process/Task construction
 lifecycle commit inside scheduler publication lock
               |
               v
-COMPILED/DORMANT, PUBLICATION-ONLY ACTIVATION SEAM
+LIVE BOOT: ACTIVATION, PROCESS PUBLICATION
               |
               v
 fixed-storage ServiceEndpoint pair + invisible handle reservations
               |
               v
-COMPILED/DORMANT, AUTHENTICATED DIRECTORY-PUBLICATION SEAM
+LIVE BOOT: AUTHENTICATED DIRECTORY PUBLICATION
 ```
 
 ## Ownership and identity
 
-The staging runtime owns no dynamic allocation. A future boot owner must supply
-one manifest-row-indexed slot per service containing a zeroed `LoadImage`,
+The staging runtime owns no dynamic allocation. The boot owner
+(`kernel/core/service_bootstrap_live.cpp`) supplies one manifest-row-indexed slot per service containing a zeroed `LoadImage`,
 page/region/plan storage, a zeroed `ExecAdmission`, and admission storage. Frame
 hooks transfer each authorized frame into the `LoadImage`; no frame reaches an
 address space during staging.
@@ -192,11 +194,12 @@ re-entry-safe. Unregister and owner crash detach both queued and accepted
 ownership under the directory lock, then revoke/drain all channels outside it.
 
 This substrate is deliberately not a send/receive/wait syscall implementation.
-The future ingress adapter must resolve a retained `ServiceEndpoint` handle,
-acquire an endpoint operation, borrow only the role-correct direction for the
-duration of the `KMessagePort` call, and release the operation afterward. No
-live boot path publishes an endpoint today; the live anchor stops after package
-staging and static runtime initialization.
+The ingress adapter (`kernel/syscall/service_endpoint_ingress.cpp`) resolves a
+retained `ServiceEndpoint` handle, acquires an endpoint operation, borrows only
+the role-correct direction for the duration of the `KMessagePort` call, and
+releases the operation afterward.
+The boot activation pass registers each service in the directory;
+an endpoint pair is built when a client connects.
 
 `ServiceRuntimeV1` now provides the one fixed-lifetime owner that composes the
 borrowed staged package with an embedded lifecycle broker, exit observer,
@@ -279,7 +282,7 @@ DORMANT reason change are allowed; READY to DORMANT is refused
 already been granted and the directory has no un-ready edge.
 
 `serviced`, `execd`, and `displayd` initialize their engines and then declare
-DORMANT (`ingress-unavailable`): `SYS_SERVICE_ENDPOINT_OP` (243) exists, but
+DORMANT (`ingress-unavailable`): `SYS_SERVICE_ENDPOINT_OP` (227) exists, but
 the domain-specific kernel surfaces they require to serve real requests
 (authenticated `LifecycleBroker` snapshot/event ingress for `serviced`,
 sealed `SourceImage`/`LoadPlan` KObject kinds in `duet_kobject_type` for
@@ -377,7 +380,7 @@ frame hooks. It covers typed distinct identities, exact backing queries,
 cross-slot alias rejection, unsupported kinds, later-service unwind, manifest
 frame-budget enforcement, artifact mutation, corruption detection, and safe
 discard. `test-service-bootstrap-stage-contract.py` keeps the generated wrapper,
-false readiness markers, build dependencies, and no-publication boundary from
+true readiness markers, build dependencies, and publication boundary from
 silently drifting.
 
 `test_service_bootstrap_activation` runs the production stage, manifest,

@@ -7541,6 +7541,30 @@ add_test(NAME gen_release_keys_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE
 add_test(NAME update_apply_wiring_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-update-apply-wiring-contract.py")
 add_test(NAME pkg_release_no_demo_key_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-pkg-release-no-demo-key.py")
 add_test(NAME grub_heap_headroom_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-grub-heap-headroom-contract.py")
+# boot-05: the release boot serial byte budget checker. CI runs it on the gate boot's log in the build.yml
+# step "Release boot serial byte budget"; the gate script itself only saves the log.
+add_test(NAME boot_serial_budget_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-boot-serial-budget.py")
+# boot-07: a boot with no smoke profile still emits one [boot-report].
+add_test(NAME boot_report_normal_boot_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-boot-report-normal-boot-contract.py")
+# boot-07: TSC-based totals and the slowest bring-up steps (real init.cpp + boot_observe.cpp).
+if(NOT MSVC)
+    add_host_test(boot_report_timing)
+endif()
+# boot-13: jitter entropy is collected before AuthInit draws the first-boot password.
+add_test(NAME boot_entropy_before_auth_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-boot-entropy-before-auth-contract.py")
+# boot-02/boot-12: the release-boot gates in TUs no hosted test compiles.
+add_test(NAME boot_release_gating_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-boot-release-gating-contract.py")
+# boot-12: states a VM makes expected log at Info; on real hardware they stay warnings.
+if(NOT MSVC)
+    add_host_test(boot_expected_state_levels)
+    host_kernel_function(boot_expected_state_levels arch/x86_64/thermal.cpp "void ThermalProbe" boot_levels_thermal_probe)
+    host_kernel_function(boot_expected_state_levels arch/x86_64/cpufreq.cpp "void CpuFreqProbe" boot_levels_cpufreq_probe)
+    host_kernel_function(boot_expected_state_levels fs/gpt.cpp "bool ValidateProtectiveMbr" boot_levels_protective_mbr)
+endif()
+# boot-12: boot-log-analyze.sh --strict-warnings ([W]/[E]/[C] allow list).
+if(NOT WIN32)
+    add_test(NAME boot_log_warn_allowlist_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-boot-log-warn-allowlist.py")
+endif()
 # L11 C3 (Owner #9): cgroup memory.max/memory.high + io.max wiring and observed-page reconciliation.
 add_test(NAME cgroup_mem_io_wiring_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-cgroup-mem-io-wiring-contract.py")
 # L11 C4 (U10): cgroup cpu.max tick charge + return-to-ring-3 checkpoint wiring.
@@ -8588,7 +8612,7 @@ add_test(
 )
 
 # L20: SP 800-90B TSC-jitter entropy collector (4 modes + wiring contract).
-foreach(_jmode 1 2 3 4)
+foreach(_jmode 1 2 3 4 6)
     set(_jtgt "entropy_jitter_l20_m${_jmode}")
     add_executable("test_${_jtgt}"
         test_entropy_jitter_l20.cpp
@@ -11619,6 +11643,7 @@ if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
     fuvm_extract_span(acpi_hostile_tables acpi/acpi.cpp "struct [[gnu::packed]] HpetTable\n" "\n};" aht_struct_hpet)
     fuvm_extract_span(acpi_hostile_tables acpi/acpi.cpp "struct [[gnu::packed]] McfgTable\n" "\n};" aht_struct_mcfg)
     fuvm_extract_span(acpi_hostile_tables acpi/acpi.cpp "constinit u16 g_sci_vector" "constinit bool g_pm_tmr_32bit = false;" aht_fadt_cache)
+    host_kernel_function(acpi_hostile_tables acpi/acpi.cpp "void TraceStep" aht_trace_step)
     host_kernel_function(acpi_hostile_tables acpi/acpi.cpp "bool BytesEqual" aht_bytes_equal)
     host_kernel_function(acpi_hostile_tables acpi/acpi.cpp "bool ChecksumOk" aht_checksum_ok)
     host_kernel_function(acpi_hostile_tables acpi/acpi.cpp "bool DsdtTableValid" aht_dsdt_valid)
@@ -11649,9 +11674,9 @@ if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
     host_kernel_function_optional(acpi_hostile_tables acpi/acpi.cpp "u32 FadtPortBlock" aht_fadt_port_block)
     host_kernel_function(acpi_hostile_tables acpi/acpi.cpp "void ParseFadt" aht_parse_fadt)
     host_kernel_function(acpi_hostile_tables acpi/acpi.cpp "bool AcpiFindTablePhys" aht_find_phys)
-    fuvm_extract_span(acpi_hostile_tables acpi/acpi.cpp "    arch::SerialWrite(\"[acpi] step=find-fadt" "    arch::SerialWrite(\"[acpi] step=fadt-done\\n\");" aht_init_fadt)
-    fuvm_extract_span(acpi_hostile_tables acpi/acpi.cpp "    arch::SerialWrite(\"[acpi] step=find-hpet" "    arch::SerialWrite(\"[acpi] step=hpet-done\\n\");" aht_init_hpet)
-    fuvm_extract_span(acpi_hostile_tables acpi/acpi.cpp "    arch::SerialWrite(\"[acpi] step=find-mcfg" "    arch::SerialWrite(\"[acpi] step=mcfg-done\\n\");" aht_init_mcfg)
+    fuvm_extract_span(acpi_hostile_tables acpi/acpi.cpp "    TraceStep(\"[acpi] step=find-fadt" "    TraceStep(\"[acpi] step=fadt-done\\n\");" aht_init_fadt)
+    fuvm_extract_span(acpi_hostile_tables acpi/acpi.cpp "    TraceStep(\"[acpi] step=find-hpet" "    TraceStep(\"[acpi] step=hpet-done\\n\");" aht_init_hpet)
+    fuvm_extract_span(acpi_hostile_tables acpi/acpi.cpp "    TraceStep(\"[acpi] step=find-mcfg" "    TraceStep(\"[acpi] step=mcfg-done\\n\");" aht_init_mcfg)
     host_kernel_function(acpi_hostile_tables acpi/aml_eval.cpp "bool DirectRegionAccess" aht_direct_region)
     host_kernel_function(acpi_hostile_tables acpi/aml_eval.cpp "bool RegionAccess" aht_region_access)
     host_kernel_function(acpi_hostile_tables acpi/aml_eval.cpp "u32 StrLen" aht_str_len)
@@ -12156,3 +12181,45 @@ target_compile_definitions(test_pe32_cxx_frame PRIVATE DUETOS_HOST_TEST=1)
 
 # fx-dll-base: the shared DLL base picker (kernel/loader/dll_base_picker.h).
 add_host_test(dll_base_picker)
+
+# boot-02: a release boot starts no probe program or demo listener (core/boot_optins.h).
+add_host_test(boot_optins)
+
+# boot-10: seeding the disabled guest account runs no password derivation and it still refuses every password at the
+# cost of any refusal. Argon2idDerive is a counting stand-in inside the test.
+add_host_test(auth_guest_record)
+target_compile_definitions(
+    test_auth_guest_record
+    PRIVATE
+        DUETOS_HOST_TEST=1
+        DUETOS_FIX_JOURNAL_OFF=1
+        DUETOS_W2G_AUTH_WINDOW_TEST=1
+)
+target_sources(
+    test_auth_guest_record
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/auth.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/password_hash.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/chacha20_poly1305.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/chacha20_poly1305.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/persistence.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/rbac.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/rbac_persist.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hmac.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/pbkdf2.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha1.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+)
+if(NOT MSVC)
+    target_compile_options(test_auth_guest_record PRIVATE -Wno-conversion -Wno-sign-conversion)
+endif()
+target_link_libraries(test_auth_guest_record PRIVATE Threads::Threads)
+
+# boot-08: the boot cyclic self-test stops waiting once every test cyclic has fired (time/cyclic.h).
+add_host_test(cyclic_selftest_wait)
+
+# boot-06: the periodic KERNEL.THK flush writes only new causal records and never deletes the file first.
+add_host_test(selfthink_persist_flush)
+target_compile_definitions(test_selfthink_persist_flush PRIVATE DUETOS_HOST_TEST=1)
+target_sources(test_selfthink_persist_flush PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/diag/selfthink_persist.cpp")

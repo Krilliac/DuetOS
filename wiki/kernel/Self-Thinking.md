@@ -2,8 +2,8 @@
 
 > **Audience:** Kernel hackers, SREs, anyone correlating live kernel state
 >
-> **Execution context:** Kernel — snapshot + ring reads are safe from any
-> context; the `kselfthink` thread runs in task context only
+> **Execution context:** Kernel — ring reads are safe from any context;
+> `SelfPortraitSnapshot()` and the `kselfthink` thread are task context only
 >
 > **Maturity:** v0 (Slices A + B + C landed) — snapshot, causal-chain
 > ring, closed-loop autonomic feedback, rolling baselines, operator
@@ -26,7 +26,7 @@ doing right now, and what recent events led to that state"** in one place.
 1. A **`SelfPortrait`** value-type snapshot of every subsystem surface
    the kernel can read cheaply.
 2. A **`CausalChain`** lock-free ring of recent kernel events
-   (probe fires, autonomic actions, anomalies, fault reactions, heals).
+   (autonomic actions, anomalies, fault reactions, heals).
 
 A `kselfthink` kernel thread wakes once per second to keep the snapshot
 fresh; shell queries read it without paying the assembly cost.
@@ -64,8 +64,9 @@ kernel-internal state** owned by `selfthink`.
 | Autonomic | `auto_ticks`, `auto_actions_fired`, `auto_last_action`, `auto_last_rule` | [`AutonomicStatus()`](../../kernel/env/autonomic.h) |
 | Fault domains | `fault_domains_count` | [fault_domain.h](../../kernel/security/fault_domain.h) |
 
-`SelfPortraitSnapshot()` returns the struct by value, lock-free, in
-microseconds. Safe from any context.
+`SelfPortraitSnapshot()` returns the struct by value. It is for task
+context only: the stat readers it calls take locks. Do not call it from
+IRQ, NMI or panic paths.
 
 ## CausalChain
 
@@ -96,9 +97,11 @@ struct CausalEntry
 | `Heal` | `runtime_checker` Heal-class issue resolved |
 | `Annotation` | Operator-injected note from the shell |
 
-Append is single-CPU-race-tolerant (the worst case under SMP contention
-is one row overwritten by another — identical contract to the
-[probe ring](../../kernel/debug/probes.h)). The `total` counter is the
+`ProbeFire` and `Annotation` are reserved kinds; nothing records them
+today (the self-test writes `Annotation` rows to exercise the ring).
+
+Each append claims its own slot with an atomic `fetch_add`. A concurrent
+reader may see a partly written newest row. The `total` counter is the
 source of truth for "how many events"; the ring is a best-effort tail.
 
 `CausalRingWalk` walks newest-to-oldest, invoking a callback per row.
@@ -162,7 +165,7 @@ For each tracked metric:
   samples are populated (insufficient history to call anomaly).
 - Anomalies append `CausalKind::Anomaly` entries to the causal chain
   with the metric id and offending value, so the same chain dump
-  shows them alongside probe fires and autonomic actions.
+  shows them alongside autonomic actions.
 
 The v0 metric set is intentionally small:
 
@@ -219,10 +222,15 @@ to `/KERNEL.THK` on the FAT32 root volume:
 
 - **On install** (called from boot_bringup after FAT32 mount): read
   existing `KERNEL.THK` into the in-RAM "prior boot" buffer, then
-  delete + recreate with an empty header so the periodic flush
-  starts fresh.
-- **On every 6th kselfthink wake** (~6 s): rewrite `KERNEL.THK`
-  from the current causal ring.
+  replace it with an empty header so the periodic flush starts fresh.
+- **On every 30th kselfthink wake** (~30 s): replace `KERNEL.THK`
+  from the current causal ring, only if a record was added since the
+  last write. The new bytes are written and read back at
+  `KERNEL.THN` before the old file is touched
+  (`Fat32ReplaceAtPathPreservingOld`), and install reads `KERNEL.THN`
+  when a cut-off replace left no `KERNEL.THK`. The next write then
+  renames that copy to `KERNEL.THK` first; `KERNEL.THN` is deleted
+  only while `KERNEL.THK` exists.
 - **`selfthink prev`** displays the prior-boot ring restored at
   install time.
 
@@ -285,9 +293,8 @@ so an attached GDB can break at the exact frame.
   "introspection" questions but along orthogonal axes (spatial vs
   temporal); the wiki names reflect that distinction.
 - [Environment / Autonomic](Environment.md) — `selfthink` reads the
-  autonomic report. A future slice closes the loop: `AutonomicApply`
-  will append `CausalKind::AutoAction` entries with pre/post telemetry
-  so the engine can re-evaluate whether each action achieved its goal.
+  autonomic report, and the autonomic engine appends
+  `CausalKind::AutoAction` entries with before and after values.
 
 ## Roadmap
 

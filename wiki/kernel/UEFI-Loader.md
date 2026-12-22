@@ -13,10 +13,11 @@
 
 The UEFI loader lives in `boot/uefi/` and produces `BOOTX64.EFI`,
 the PE32+ image a UEFI firmware loads from `EFI/BOOT/BOOTX64.EFI`
-on a FAT32 ESP. Today both boot paths are live: BIOS/UEFI ISO boots
-via GRUB + Multiboot2, and direct UEFI firmware boots via `BOOTX64.EFI`
-with a random 2 MiB-aligned KASLR slide into `entry_uefi` in
-`kernel/arch/x86_64/boot.S`, verified by `tools/test/uefi-smoke.sh`.
+on a FAT32 ESP. **The direct loader is experimental.** The supported path
+is firmware -> GRUB -> Multiboot2. The direct loader boots the kernel in
+`tools/test/uefi-smoke.sh`, with a random 2 MiB-aligned KASLR slide into
+`entry_uefi` in `kernel/arch/x86_64/boot.S`; that smoke is not a required
+CI gate.
 
 The loader phases:
 
@@ -72,6 +73,8 @@ sudo apt-get install -y qemu-system-x86 ovmf
 # Stage the EFI binary on a virtual FAT32 ESP and boot it
 mkdir -p /tmp/duetos-esp/EFI/BOOT
 cp build/x86_64-release/boot/uefi/BOOTX64.EFI /tmp/duetos-esp/EFI/BOOT/
+# the loader reads the kernel from the ESP root (build the kernel first)
+cp build/x86_64-release/kernel/duetos-kernel.elf /tmp/duetos-esp/
 qemu-system-x86_64 \
   -bios /usr/share/OVMF/OVMF_CODE.fd \
   -drive format=raw,file=fat:rw:/tmp/duetos-esp \
@@ -80,13 +83,10 @@ qemu-system-x86_64 \
 
 OVMF prints firmware banners, picks `EFI/BOOT/BOOTX64.EFI`
 from the ESP, hands control to `efi_main`, and the loader's
-banner ("`DuetOS UEFI loader v0 (Phase A: toolchain proof)`")
-should appear on the OVMF console. After 2 s of `Stall` the
-loader hits its `cli; hlt` loop — the firmware sees a hung
-guest and the QEMU window stays at the banner. This deliberately retained
-smoke must not be interpreted as a kernel-boot test; the required release
-gate is `tools/test/ctest-boot-smoke.sh`, which boots through GRUB +
-Multiboot2.
+banner ("`DuetOS UEFI loader v0 (Phase B: ELF + KASLR + direct handoff)`")
+should appear on the OVMF console, followed by the kernel booting. This
+manual run is not the release gate: that is
+`tools/test/ctest-boot-smoke.sh`, which boots through GRUB + Multiboot2.
 
 ## Anatomy
 
@@ -140,7 +140,7 @@ Multiboot2 consumers keep working unchanged.
 - [`boot/grub/grub.cfg`](../../boot/grub/grub.cfg) — the GRUB
   configuration today's bootable ISO ships with.
 - `wiki/reference/Design-Decisions.md` — entry covering the
-  Phase A / Phase B split (when Phase B lands).
+  Phase A / Phase B split.
 
 ## Multiboot memory map truncation
 

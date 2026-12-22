@@ -44,6 +44,10 @@ namespace duetos::core
 {
 int g_warnings = 0;
 std::string g_warned_text; // every string a WARN carried
+LogLevel GetLogThreshold()
+{
+    return LogLevel::Debug;
+}
 void Note(LogLevel level, const char* text)
 {
     if (level == LogLevel::Warn)
@@ -190,6 +194,8 @@ void ParseMcfg(const McfgTable&)
     ++g_mcfg_parsed;
 }
 
+#include "aht_trace_step.inc"
+
 #include "aht_bytes_equal.inc"
 
 #include "aht_checksum_ok.inc"
@@ -301,12 +307,13 @@ struct SerialLineGuard
 
 namespace duetos::drivers::iommu
 {
+bool g_parser_accepts = true; // the Rust parsers' answer
 namespace dmar
 {
 bool duetos_dmar_parse(const u8*, usize, DuetosDmar* out)
 {
-    out->ok = 1;
-    return true;
+    out->ok = g_parser_accepts ? 1 : 0;
+    return g_parser_accepts;
 }
 void duetos_dmar_zero(DuetosDmar* out)
 {
@@ -317,8 +324,8 @@ namespace ivrs
 {
 bool duetos_ivrs_parse(const u8*, usize, DuetosIvrs* out)
 {
-    out->ok = 1;
-    return true;
+    out->ok = g_parser_accepts ? 1 : 0;
+    return g_parser_accepts;
 }
 void duetos_ivrs_zero(DuetosIvrs* out)
 {
@@ -562,6 +569,13 @@ void TestUnusableIommuTableFailsClosed()
             EXPECT_FALSE(lax.refused);
             EXPECT_TRUE(lax.warnings > 0);
         }
+
+        // A readable table whose body the parser refuses.
+        g_phys[0x8000] = MakeTable(sig, {4});
+        duetos::drivers::iommu::g_parser_accepts = false;
+        EXPECT_TRUE(BootIommu({0x3000, 0x8000}, true).refused);
+        EXPECT_FALSE(BootIommu({0x3000, 0x8000}, false).refused);
+        duetos::drivers::iommu::g_parser_accepts = true;
 
         // An entry whose header cannot be read may be the table we look for.
         g_phys[0x8000] = MakeTable(sig, {4});

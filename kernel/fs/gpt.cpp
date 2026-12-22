@@ -171,7 +171,13 @@ bool ValidateProtectiveMbr(const u8* sector, u32 sector_size)
     // 0xAA55 signature at 510..511.
     if (sector[510] != 0x55 || sector[511] != 0xAA)
     {
-        core::Log(core::LogLevel::Warn, "fs/gpt", "LBA 0: missing 0x55AA boot signature");
+        // An all-zero sector is a blank disk; anything else without the
+        // signature is worth a warning.
+        bool blank = true;
+        for (u32 i = 0; i < 512 && blank; ++i)
+            blank = sector[i] == 0;
+        core::Log(blank ? core::LogLevel::Info : core::LogLevel::Warn, "fs/gpt",
+                  "LBA 0: missing 0x55AA boot signature");
         return false;
     }
     // At least one partition entry with type 0xEE (protective GPT).

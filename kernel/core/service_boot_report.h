@@ -49,6 +49,7 @@ enum class ServiceBootBlockReason : u8
     DependencyTimeout = 3,
     ActivationFailed = 4,
     PassAborted = 5,
+    TestOnly = 6, // a test service a release boot does not autostart (core/boot_optins.h)
 };
 
 struct ServiceBootReportRow
@@ -98,6 +99,8 @@ constexpr const char* ServiceBootBlockReasonName(ServiceBootBlockReason reason)
         return "activation-failed";
     case ServiceBootBlockReason::PassAborted:
         return "pass-aborted";
+    case ServiceBootBlockReason::TestOnly:
+        return "test-build-only";
     }
     return "corrupt";
 }
@@ -125,6 +128,7 @@ constexpr ServiceBootOutcome ServiceBootOutcomeForStopped(ServiceBootBlockReason
     {
     case ServiceBootBlockReason::None:
     case ServiceBootBlockReason::PassAborted:
+    case ServiceBootBlockReason::TestOnly:
         return ServiceBootOutcome::Stopped;
     case ServiceBootBlockReason::DependencyFailed:
     case ServiceBootBlockReason::DependencyBlocked:

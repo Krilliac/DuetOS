@@ -53,6 +53,15 @@ namespace duetos::mm
 namespace
 {
 
+// Teardown breadcrumbs, printed only with the serial trace on.
+void TraceAs(const char* line)
+{
+    if (core::SerialTraceEnabled())
+    {
+        arch::SerialWrite(line);
+    }
+}
+
 // Same magic numbers paging.cpp uses; duplicated rather than exported
 // so paging.cpp's internal constants stay internal. If they ever
 // drift, the static_asserts below catch it.
@@ -1144,11 +1153,15 @@ core::Result<AddressSpace*> AddressSpaceCreate(u64 frame_budget)
 
     ++g_created;
 
-    arch::SerialWrite("[as] created pml4_phys=");
-    arch::SerialWriteHex(pml4_frame);
-    arch::SerialWrite(" as=");
-    arch::SerialWriteHex(reinterpret_cast<u64>(as));
-    arch::SerialWrite("\n");
+    if (core::SerialTraceEnabled())
+    {
+        arch::SerialLineGuard line;
+        arch::SerialWrite("[as] created pml4_phys=");
+        arch::SerialWriteHex(pml4_frame);
+        arch::SerialWrite(" as=");
+        arch::SerialWriteHex(reinterpret_cast<u64>(as));
+        arch::SerialWrite("\n");
+    }
 
     return as;
 }
@@ -4661,11 +4674,15 @@ void AddressSpaceRelease(AddressSpace* as)
             regions_at_destroy = as->region_count;
         }
 
-        arch::SerialWrite("[as] destroying pml4_phys=");
-        arch::SerialWriteHex(as->pml4_phys);
-        arch::SerialWrite(" regions=");
-        arch::SerialWriteHex(regions_at_destroy);
-        arch::SerialWrite("\n");
+        if (core::SerialTraceEnabled())
+        {
+            arch::SerialLineGuard line;
+            arch::SerialWrite("[as] destroying pml4_phys=");
+            arch::SerialWriteHex(as->pml4_phys);
+            arch::SerialWrite(" regions=");
+            arch::SerialWriteHex(regions_at_destroy);
+            arch::SerialWrite("\n");
+        }
 
         // Detach one owned frame at a time under the structural lock,
         // then return it after interrupts are restored. The whole drain
@@ -4692,7 +4709,7 @@ void AddressSpaceRelease(AddressSpace* as)
             // AS's reference instead of freeing outright.
             RetireOwnedFrame(frame, old_pte);
         }
-        arch::SerialWrite("[as] regions freed\n");
+        TraceAs("[as] regions freed\n");
         detached_vmas = as->file_vmas;
         detached_vma_count = as->file_vma_count;
         as->file_vmas = nullptr;
@@ -4705,13 +4722,13 @@ void AddressSpaceRelease(AddressSpace* as)
 
         // Free intermediate user-half tables, then the PML4 itself.
         FreeUserHalfTables(as->pml4_virt);
-        arch::SerialWrite("[as] tables freed\n");
+        TraceAs("[as] tables freed\n");
         FreeFrame(as->pml4_phys);
         if (arch::KptiActive())
         {
             FreeFrame(as->pml4_phys + kPageSize); // the paired KPTI user root
         }
-        arch::SerialWrite("[as] pml4 frame freed\n");
+        TraceAs("[as] pml4 frame freed\n");
 
         // Free the heap-allocated ledgers before the struct itself. Live
         // reservation rows are legal here (e.g. a PE load/spawn failure):
@@ -4730,9 +4747,9 @@ void AddressSpaceRelease(AddressSpace* as)
     // mutation's destructor must release the embedded lock before the
     // AddressSpace allocation itself becomes invalid.
     KFree(as);
-    arch::SerialWrite("[as] AddressSpace struct freed\n");
+    TraceAs("[as] AddressSpace struct freed\n");
     ++g_destroyed;
-    arch::SerialWrite("[as] release done\n");
+    TraceAs("[as] release done\n");
 }
 
 AddressSpaceStats AddressSpaceStatsRead()

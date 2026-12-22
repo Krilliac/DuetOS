@@ -5,7 +5,7 @@
 > **Execution context:** Kernel — most APIs are IRQ-safe; a few self-tests
 > run from process context during boot
 >
-> **Maturity:** v0 stable — 33 passive + 12 active modules; UBSAN off by default
+> **Maturity:** v0 stable — 33 passive + 12 active modules; UBSAN is a build option
 
 ## Overview
 
@@ -52,7 +52,7 @@ The contract every module follows:
 | `kpath_persist` | [`kpath_persist.h`](../../kernel/diag/kpath_persist.h) | Tier-2 persistence to FAT32 `KERNEL.KPATH.TSV`. Consumed by `tools/test/kpath-coverage.sh` for cross-boot coverage diff. | none (verified via `KPathSelfTest`) |
 | `perf_profile` | [`perf_profile.h`](../../kernel/diag/perf_profile.h) | PMU sample ring (1024 × 80 B, per-slot ticket sequence lock), fed by the NMI watchdog's counter-0 overflow (`PerfRecord`): each sample holds the interrupted RIP, the CPU, the owning pid (0 for kernel threads) and up to 6 frame-pointer return addresses walked in the NMI, bounded to the interrupted task's kernel stack and kernel `.text` so the walk cannot fault (ring-3 samples and samples on IST / IRQ stacks carry only the RIP). Each heartbeat forwards the samples taken since the last beat (`PerfSnapshotSince` + `profiler::ProfilerIngestPerfSamples`, frames = [rip, callers...]) into the callstack profiler's default session, which drives the per-beat `[kheartbeat] perf` line (silent without perfmon, e.g. QEMU TCG). | `PerfProfileSelfTest()` |
 | `event_trace` | [`event_trace.h`](../../kernel/diag/event_trace.h) | Lock-free per-CPU event ring (4096 × 32 B, per-slot ticket sequence lock: a snapshot never returns a stale-lap or torn record). 8 canonical event kinds. | `EventTraceSelfTest()` |
-| `heartbeat` | [`heartbeat.h`](../../kernel/diag/heartbeat.h) | Stats thread (`kheartbeat`). Calls `RcuTick`, `RuntimeCheckerTick`, fix-journal flush. | none |
+| `heartbeat` | [`heartbeat.h`](../../kernel/diag/heartbeat.h) | Stats thread (`kheartbeat`). Calls `RuntimeCheckerTick`. (RCU ticks come from the scheduler; the periodic fix-journal flush from the `boot_tasks.cpp` ticker.) | none |
 | `hexdump` | [`hexdump.h`](../../kernel/diag/hexdump.h) | Memory/instruction dump helpers; `DumpHexRegionSafe` survives page-faults via extable. `DumpUserInstructionBytes` is the ring-3 form: it reads through `CopyFromUser`, so a RIP aimed at kernel memory prints `<unreadable: not user memory>`. | `HexdumpSelfTest()` |
 | `log_names` | [`log_names.h`](../../kernel/diag/log_names.h) | Symbolic resolvers (`SyscallName`, `PciVendorName`, `IdtVectorName`, `LinuxSignalName`, `NtStatusName`, …). | none (pure tables) |
 | `cleanroom_trace` | [`cleanroom_trace.h`](../../kernel/diag/cleanroom_trace.h) | Dual-region trace: sticky 256-entry boot + rolling 4096-entry tail. | none |
@@ -67,7 +67,7 @@ The contract every module follows:
 | `fma/diagnose` | [`fma/diagnose.h`](../../kernel/diag/fma/diagnose.h) | FMA diagnosis engine — reads the ereport ring, applies correlation rules (ECC, …), appends `Suspect` records. Builds an audit trail; does not itself remediate. | `FmaSelfTest()` |
 | `diag_decode` | [`diag_decode.h`](../../kernel/diag/diag_decode.h) | CR/RFLAGS/page-walk decoders + `ClassifyVa()` region tagger. | `VaRegionSelfTest()` |
 | `debugcon` | [`debugcon.h`](../../kernel/diag/debugcon.h) | Binary writer to port 0xE9 (QEMU debugcon). | none |
-| `runtime_checker` | [`runtime_checker.h`](../../kernel/diag/runtime_checker.h) | Invariant scanner (31 issue types). Periodic from heartbeat; whole scans are serialised by `g_scan_lock` (the heartbeat try-locks and skips a beat while a forced scan from `health` / attack-sim / autonomic runs). Fires probes on heap corruption, CR drift, stack overflow, fs-write storm, IRQ-nesting runaway (`IrqNestMax()` vs `kIrqNestingCeiling`). The boot-sector check (LBA 0/1 hash baseline plus blockguard rules, `BootSectorModified`) covers whole-disk persistent handles only: partition views and RAM-backed disks (`BlockDeviceIsRamBacked`, e.g. the exFAT self-test disk "ramexfat" whose FAT sits at LBA 1) are skipped, because a volatile disk has nothing for a bootkit to persist into and a scan landing between a self-test disk's creation and its first write would report a phantom bootkit. The attack-sim "Bootkit LBA 0 write" scenario targets the first non-partition, non-RAM disk and is reported skipped when there is none. | `RuntimeCheckerInit()` captures baseline |
+| `runtime_checker` | [`runtime_checker.h`](../../kernel/diag/runtime_checker.h) | Invariant scanner (issue types: `enum HealthIssue`). Periodic from heartbeat; whole scans are serialised by `g_scan_lock` (the heartbeat try-locks and skips a beat while a forced scan from `health` / attack-sim / autonomic runs). Fires probes on heap corruption, CR drift, stack overflow, fs-write storm, IRQ-nesting runaway (`IrqNestMax()` vs `kIrqNestingCeiling`). The boot-sector check (LBA 0/1 hash baseline plus blockguard rules, `BootSectorModified`) covers whole-disk persistent handles only: partition views and RAM-backed disks (`BlockDeviceIsRamBacked`, e.g. the exFAT self-test disk "ramexfat" whose FAT sits at LBA 1) are skipped, because a volatile disk has nothing for a bootkit to persist into and a scan landing between a self-test disk's creation and its first write would report a phantom bootkit. The attack-sim "Bootkit LBA 0 write" scenario targets the first non-partition, non-RAM disk and is reported skipped when there is none. | `RuntimeCheckerInit()` captures baseline |
 | `resmon` | [`resmon.h`](../../kernel/diag/resmon.h) | One-call CPU + memory + box utilisation roll-up (`ResmonSample()`). Single source of truth for the derived percentages (`cpu_busy_pct`, `phys_used_pct`, `heap_used_pct`) so `top` / `free` / `loadavg` and any future telemetry sink agree on the arithmetic. Lock-free, any context. Surfaced by the `resmon` shell command. | none (read-only of existing counters) |
 
 ## Diagnostic Modules — Active
@@ -81,7 +81,7 @@ The contract every module follows:
 | `extable_bind` | [`extable_bind.h`](../../kernel/debug/extable_bind.h) | Macros wrapping extable registration with a name + domain. | none |
 | `hot_patch` | [`hot_patch.h`](../../kernel/debug/hot_patch.h) | Live function patching — 5-byte `JMP rel32` overlay on a `patchable_function_entry` NOP. | `HotPatchSelfTest()` |
 | `inspect` | [`inspect.h`](../../kernel/debug/inspect.h) | Reverse-engineering helpers — `inspect syscalls`, `inspect opcodes`, `inspect arm on|off` from the shell. | none |
-| `probes` | [`probes.h`](../../kernel/debug/probes.h) | Static probe table (31 IDs). `KBP_PROBE(id, ...)` fires named breakpoint targets. | `ProbeInit()` resets counters |
+| `probes` | [`probes.h`](../../kernel/debug/probes.h) | Static probe table (`kProbeTable`). `KBP_PROBE(id, ...)` fires named breakpoint targets. | `ProbeInit()` resets counters |
 | `syscall_scan` | [`syscall_scan.h`](../../kernel/debug/syscall_scan.h) | Idiom scanner for `syscall`/`int 0x80`/`int 0x2E`/`sysenter` byte sequences. Recovers preceding `mov eax, imm32`. | none |
 | `tripwire` | [`tripwire.h`](../../kernel/debug/tripwire.h) | Named software watchpoints — CRC-32 snapshot + on-demand verify. 16 regions, actions Log / LogEach / Panic. | `TripwireSelfTest()` |
 | `watch` | [`watch.h`](../../kernel/debug/watch.h) | Named hardware watchpoints — DR0–DR3 write guards. 4 concurrent, actions LogOnce / LogEachHit / Panic. | `WatchSelfTest()` |
@@ -103,25 +103,10 @@ moment of interest. Defined in [`probes.h`](../../kernel/debug/probes.h) +
   `static_assert` keeps it out of the default table. To stop on a probe
   hit, arm it and set `b duetos::debug::ProbeFire` in GDB.
 
-**ArmedLog by default** (high-signal, low-rate):
-
-```
-kPanicEnter            kSandboxDenialCap     kWin32StubMiss
-kKernelPageFault       kKernelGpf            kKernelUd
-kHeapAllocFail         kPhysAllocFail        kSmpApOnline
-kBootSelftestFail      kAcpiMcfgTruncated    kPeLoaderOom
-kElfLoaderOom          kProbeFail            kTopologyParseFailed
-kBootInitWedge         kModuleStateChange    kLeakAttributable
-kFixJournaled
-```
-
-**Disarmed by default** (medium / high frequency — turn on for a session):
-
-```
-kRing3Spawn            kProcessCreate        kProcessDestroy
-kPeLoadOk              kElfLoadOk            kThreadExit
-kSchedContextSwitch
-```
+Each probe's default arm is its row in `kProbeTable`
+([`probes.cpp`](../../kernel/debug/probes.cpp)): high-signal, low-rate
+probes are `ArmedLog`; medium / high frequency ones are `Disarmed` (turn
+them on for a session).
 
 Macro shorthand at firing sites:
 
@@ -148,7 +133,7 @@ The persistence layer
 ([`fix_journal_persist.h`](../../kernel/diag/fix_journal_persist.h)) drains
 the in-memory ring to disk via two tiers:
 
-- **Tier 2 — FAT32**: `/KERNEL.FIX` rotated every N records. Operators
+- **Tier 2 — FAT32**: `/KERNEL.FIX` rotates once per boot, keeping 4 older files. Operators
   read this from another OS to see what the previous boot stubbed out.
 - **Tier 3 — NVMe reserved LBAs**: a fixed range outside any filesystem,
   for the panic-write path when FAT32 isn't safe.
@@ -162,37 +147,31 @@ workflow.
 
 | Class | Severity | Action |
 |-------|----------|--------|
-| A | catastrophic | halt — `arch::Hlt()` after writing a stamp |
+| A | catastrophic | halt — `core::Panic` |
 | B | driver fault | restart the driver via its `FaultDomain` (see [Driver Domains](../security/Driver-Domains.md)) |
 | C | process fault | kill the process, log a structured event |
 | D | retry | use `RetryWithBackoff<Fn>` — bounded number of attempts |
 | E | reject | refuse the operation, log + return error |
-| F | reset | force a chipset reset (used only by the watchdog) |
+| F | object reset | the owning subsystem resets the bad object; there is no shared API |
 
 Subsystems pick their class at the call-site that raises the fault.
-`FaultReactDispatch()` consults policy (
-[`FaultReactSetPolicy()`](../../kernel/diag/fault_react.h)) to allow
-operators to floor reactions globally (e.g. "no Class A in this build").
+[`FaultReactSetPolicy()`](../../kernel/diag/fault_react.h) overrides the
+reaction of one fault domain. `FaultReactDispatch()` then applies a
+kernel-owned floor that may only make the result stronger. Operators
+cannot set that floor.
 
 ## Boot Self-Test Orchestration
 
-There is **no** unified `BOOT_SELFTEST` hook. The boot path
-([`kernel/core/main.cpp`](../../kernel/core/main.cpp)) calls each
-`*SelfTest()` explicitly. A self-test that passes is silent by default;
+Self-tests are called through `DUETOS_BOOT_SELFTEST(...)` in
+[`kernel/core/boot_bringup.cpp`](../../kernel/core/boot_bringup.cpp).
+`DUETOS_BOOT_SELFTEST_CI(...)` tests run only with `selftests=full` on
+the kernel command line. A self-test that passes is silent by default;
 emit a one-liner explicitly via `arch::SerialWrite` if you want CI to
 grep for proof of pass. A self-test that fails fires
 `kBootSelftestFail` with an integer encoding the sub-check that tripped.
 
-The full list (~26 self-tests) lives in `main.cpp`; the in-line
-sequence is:
-
-```
-mm → sync → time → acpi → arch self-tests → diag self-tests → 
-debug self-tests → fs → drivers → subsystems → security
-```
-
-If you add a new module under `kernel/diag/` or `kernel/debug/`,
-its self-test belongs in the appropriate block.
+If you add a new module under `kernel/diag/` or `kernel/debug/`, add its
+self-test call there, next to its neighbours.
 
 ## Threading and Locking
 
@@ -242,8 +221,9 @@ its self-test belongs in the appropriate block.
   resumes its trap frame untouched. `monitor duet reg` is refused inside
   the stop loop (the registry lookup takes a spinlock a frozen peer may
   hold).
-- **Hot-patch** modifies executable text. It quiesces with stop-the-world
-  before applying the JMP overlay.
+- **Hot-patch** modifies executable text. There is no stop-the-world
+  step: install and revert return `SmpUnsupported` once more than one CPU
+  is online (GAP: IPI rendezvous).
 
 ## Machine Check (#MC) Decode
 
@@ -310,8 +290,8 @@ real idle reading, so callers must render the unavailable state:
   carries **no** counters — "present but not carrying traffic" is not
   the same fact as "zero bytes", and `count == 0` (no adapter at all) is
   a third distinct state.
-- `freq_valid == false` under a hypervisor, rather than passing the
-  host's MSR ratios off as the guest's.
+- `freq_valid == false` when the frequency MSRs do not answer (common
+  under hypervisors).
 - `TelemetryCpuUsage::valid == false` on the first sample against a
   fresh window — one reading of a monotonic counter carries no rate.
   It stays false for the first ~250 ms of that window's life, until a
@@ -381,21 +361,20 @@ rather than one shared slot.
   recovery (no per-frame poison list, no kill-just-the-poisoned-page
   handler). Conservative contract — data integrity over liveness.
   Revisit when `mm` grows a poison list.
-- **UBSAN off by default.** Enable with `ubsan=on` cmdline; rate-limited
-  reports otherwise drown the log.
+- **UBSAN is chosen at build time** with `DUETOS_ENABLE_UBSAN`: on in
+  `x86_64-debug`, off in `x86_64-release`. There is no command-line
+  switch.
 - **No GPU engine-busy source.** `TelemetryGraphics` carries no
   utilisation percentage — see the section above. Closing this needs a
   periodic sampler over AMD `mmGRBM_STATUS` bit 31 (the only busy
   register already mapped), plus new register work for Intel
   (RC6 residency) and NVIDIA (`NV_PGRAPH_STATUS`). None of it is
   verifiable under QEMU, which models no GPU.
-- **CPU frequency and temperature are hypervisor-suppressed.**
-  `TelemetryCpuInfo::freq_valid` is false under QEMU by design.
-  Separately, `arch::ThermalRead` is **Intel-only** — there is no AMD
-  SMN / `THM_TCON_CUR_TMP` path, so CPU temperature is unavailable on
-  AMD hardware. Both are gated statically because there is no
-  `ReadMsrSafe` (only `WriteMsrSafe` exists); an exception-tolerant
-  `rdmsr` would let these probe speculatively instead of bailing out.
+- **CPU frequency and temperature depend on the hardware answering.**
+  `arch::ThermalRead` tries the Intel MSRs, then AMD SMN, then ACPI
+  thermal zones. MSRs are read with `ReadMsrSafe`.
+  `TelemetryCpuInfo::freq_valid` is true only when the frequency MSRs
+  answer, so many hypervisors report false.
 - **Telemetry NIC↔interface correlation is positional.** The driver
   `NicInfo[i]` registry and the stack's `Interface[i]` table are matched
   by index, which holds today because both cap at 4 slots. A future
@@ -453,8 +432,6 @@ rather than one shared slot.
   `O`-packet streaming is deferred.
 - **Hot-patch single-target.** No staged rollouts; an apply patches every
   matching `patchable_function_entry` at once.
-- **Soft-lockup is single-CPU**; no per-CPU watchdog yet. Adequate while
-  SMP AP bring-up is still pending.
 - **Init-wedge detector arms once the timer IRQ is firing**
   ([`boot_observe.cpp:271`](../../kernel/diag/boot_observe.cpp)). A wedge
   strictly *before* the timer is up (≈`Phase::Apic`) stays owned by the

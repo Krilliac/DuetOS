@@ -144,8 +144,10 @@ and the teardown hook prints `[kpti-selftest] bad-iret probe PASS
 conversions=1`, or `[kpti-selftest] FAIL bad-iret-probe code=...` (a re-delivery
 loop would never reach teardown). It is opt-in because the deliberate kill
 line is a failure under the default boot verdicts.
-`tools/test/profile-boot-smoke.sh` requires both lines on a
-`DUETOS_EXTRA_CMDLINE=kpti=on` row and forbids the FAIL line everywhere.
+On a `DUETOS_EXTRA_CMDLINE=kpti=on` row, `tools/test/profile-boot-smoke.sh`
+requires `[kpti] active:` and, except in the bringup profile,
+`[kpti-selftest] PASS`. It forbids `[kpti-selftest] FAIL` everywhere. It
+does not check the bad-iret line: that probe is manual.
 
 ## Non-canonical user RSP
 

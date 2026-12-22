@@ -9,9 +9,9 @@
 ## Overview
 
 DuetOS enforces **W^X (write XOR execute)** at the page-map choke
-points. No mapping can be created with both `kPageWritable` and
-without `kPageNoExecute`. This eliminates the canonical
-shellcode-injection substrate by construction.
+points. `mm::MapPage` and the user mapping APIs never create a mapping
+with `kPageWritable` and without `kPageNoExecute`. This eliminates the
+canonical shellcode-injection substrate.
 
 ## Files
 
@@ -24,8 +24,17 @@ shellcode-injection substrate by construction.
 ## Map-time Gate
 
 Both `mm::MapPage` and `AddressSpaceMapUserPage` panic on
-write+execute combinations. There is no flag that lets a caller
-opt out — it is a structural rule, not a hint.
+write+execute combinations. No flag lets a caller of these two functions
+opt out.
+
+Exception: software breakpoints and boot-time hot patches briefly make one
+`.text` page writable through `SetPteFlags4K`, which has no W^X check.
+Both do so only while a single CPU is online.
+
+During boot, `ProtectKernelImage` splits the kernel image to 4 KiB pages:
+`.text` becomes R+X, `.rodata` R+NX, `.data` and `.bss` RW+NX. It also sets
+NX on the rest of the kernel page directory (heap, frame aliases, DMA
+buffers).
 
 ```cpp
 if (Writable(flags) && !NoExecute(flags)) {
@@ -110,16 +119,16 @@ it. `AddressSpaceMapUserPage` refuses `kPageGlobal` outright.
 
 ## Live Probes
 
-`kernel/security/` runs adversarial probes during boot to verify W^X
-holds:
+On bare metal every boot spawns two ring-3 probes from
+[`ring3_smoke.cpp`](../../kernel/proc/ring3_smoke.cpp): one writes to its
+own R-X code page, the other jumps into its NX stack page. Each must end
+in a task kill, not a kernel panic. A boot under a hypervisor (QEMU, CI)
+skips both.
 
-- Allocate a frame.
-- Try to map it `kPageWritable | kPageExecute` -- expect panic /
-  refusal.
-- Try a kernel-shellcode write into a `.text` page -- expect SMEP/SMAP
-  trap.
-
-See [Attack Simulation](Attack-Simulation.md).
+The kernel-side attacks are opt-in. The attack simulation clears CR0.WP,
+hands the NXE detector a value with EFER.NXE clear, patches `.text` and
+flips a `.rodata` PTE to W+X, and checks that the runtime checker
+notices. See [Attack Simulation](Attack-Simulation.md).
 
 ## Related Defences
 
@@ -138,14 +147,9 @@ See [Attack Simulation](Attack-Simulation.md).
 
 ## Known Limits / GAPs
 
-- **Kernel `.text` is mapped by boot 2 MiB PS pages with `P | RW`**
-  today. That's a documented W^X gap on the kernel image itself,
-  scheduled to fix when kernel `.text` moves to managed 4 KiB
-  mappings (the gate that enables splitting PS pages without
-  hurting boot direct-map performance).
 - **KPTI** maps `.entry.text` RO+X and `.kpti_entry_data` RW+NX into
-  every user root with 4 KiB PTEs, independent of the kernel image's
-  2 MiB RW+X boot pages above. See [KPTI](KPTI.md).
+  every user root with 4 KiB PTEs, independent of the kernel image's own
+  mappings. See [KPTI](KPTI.md).
 - **CFI is off.** The kernel compiles with `-fcf-protection=none`: no
   `endbr64` landing pads, no shadow stack, no compiler KCFI. `CetProbe` /
   `CetEnable` and `#CP` decoding in `arch/x86_64/cet.{h,cpp}` are

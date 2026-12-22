@@ -235,10 +235,10 @@ class ServiceEndpointContract(unittest.TestCase):
             "owner-crash-vs-accept",
         ):
             self.assertIn(token, ENDPOINT_TEST + DIRECTORY_TEST)
-        self.assertIn("COMPILED/DORMANT, AUTHENTICATED DIRECTORY-PUBLICATION SEAM", WIKI)
+        self.assertIn("LIVE BOOT: AUTHENTICATED DIRECTORY PUBLICATION", WIKI)
         self.assertIn("not a send/receive/wait syscall implementation", WIKI)
         self.assertIn(
-            "No live boot path publishes an endpoint today",
+            "The boot activation pass registers each service in the directory",
             " ".join(WIKI.split()),
         )
 

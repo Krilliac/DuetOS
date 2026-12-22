@@ -117,10 +117,23 @@ void TestAcceptPolicy()
     EXPECT_EQ(NetdClassifyAccept(-1L, 0), NETD_ACCEPT_FATAL);
 }
 
+// netd is an unauthenticated echo server used by the boot probes over
+// loopback: it must not be reachable from the network.
+void TestListensOnLoopbackOnly()
+{
+    unsigned char addr[4] = {0xFF, 0xFF, 0xFF, 0xFF};
+    NetdListenAddr(addr);
+    EXPECT_EQ(addr[0], 127);
+    EXPECT_EQ(addr[1], 0);
+    EXPECT_EQ(addr[2], 0);
+    EXPECT_EQ(addr[3], 1);
+}
+
 } // namespace
 
 int main()
 {
+    TestListensOnLoopbackOnly();
     TestHalfClosedPeerStillGetsItsEcho();
     TestHalfClosedPeerPastBudgetIsClosed();
     TestPendingDataWaitsForWriteReadiness();

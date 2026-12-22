@@ -69,8 +69,8 @@ report **no** IOMMU — add `-device intel-iommu` to exercise the VT-d path.
 
 ## Build Flags
 
-The enable path is **OFF by default** — a regression in it would brick all
-device DMA at boot. Operators opt in per build:
+The enable path is **ON by default**. `iommu=off` on the kernel command line
+skips it for one boot; `-DDUETOS_IOMMU_ENABLE=OFF` builds without it:
 
 | Flag | Effect | Accessor |
 |------|--------|----------|
@@ -570,7 +570,7 @@ resolved over the device table by `pci::PciDmaAlias`).
 |---------|--------------------|
 | `[dmar] present=0` / `[ivrs] present=0` under QEMU | No IOMMU emulated. Launch with `-device intel-iommu` (Intel) to exercise the VT-d path. |
 | Device DMA breaks after enabling `DUETOS_IOMMU_ENABLE` | An RMRR/IVMD region the firmware requires wasn't identity-mapped, or the device needs a region outside the 0..512 GiB identity window. Check the `[vtd]`/`[dmar]` boot lines for the RMRR list. |
-| Boot panics in `boot/iommu` with "DMAR/IVRS table was rejected" | `DUETOS_IOMMU_REQUIRE` is set and firmware handed over a malformed or truncated DMAR/IVRS; the `[dmar] present=no (parse rejected the table)` line precedes it. Fix the firmware table (BIOS update) or boot a non-REQUIRE kernel. |
+| Boot panics in `boot/iommu` with "DMAR/IVRS table is unusable or unreadable" | `DUETOS_IOMMU_REQUIRE` is set and firmware handed over a malformed or truncated DMAR/IVRS, or an ACPI root entry that cannot be read; a `[dmar]` / `[ivrs] present=no (...)` line with the reason precedes it. Fix the firmware table (BIOS update) or boot a non-REQUIRE kernel. |
 | Boot panics in `boot/iommu` | `DUETOS_IOMMU_REQUIRE` is set but `IommuEnableAtBoot` failed — read the preceding `[iommu]`/`[vtd]` lines for the failing step (map failed, `RTPS`/`TES` timeout, paging not built). |
 | `VtdProgramAndEnable` returns `Timeout` | `GSTS.RTPS` or `GSTS.TES` didn't flip within the hardware bound — usually a wrong RTADDR or a register window mapped at the wrong offset. |
 

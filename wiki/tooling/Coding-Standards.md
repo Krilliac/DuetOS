@@ -24,8 +24,9 @@ contributors can find them without reading the agent context file.
   C++ lifetime invariants matter (filesystem drivers, USB stack,
   network stack). Subsystems must stand alone — **no Rust-in-the-
   middle of a C++ call chain**.
-- **ASM**: NASM (Intel syntax) for x86_64 boot, trap frames, context
-  switch. Hand-written assembly stays at the smallest possible
+- **ASM**: `.S` files assembled by clang (GNU as, Intel syntax) for
+  x86_64 boot, trap frames, context switch; NASM is reserved and not
+  required. Hand-written assembly stays at the smallest possible
   surface.
 
 ## Ownership and Memory

@@ -15,9 +15,11 @@ The wiki holds two kinds of content:
 The **AUTO-section** convention solves the second class. Each
 auto-generated block is bracketed by a pair of HTML comment
 markers; a generator regenerates the content between them on
-demand and a CI check fails the PR if the wiki on disk doesn't
-match what the generator would produce against the current source
-tree.
+demand. CI checks only the blocks in `Win32-Surface-Status.md`
+(`tools/test/test-win32-surface-status-drift.py`) and fails the PR if
+they don't match the current source tree. For the other pages, such as
+`Shell-Commands.md` and `Fix-Journal.md`, run
+`python3 tools/build/gen-wiki-auto.py --check` yourself.
 
 ## The marker format
 
@@ -73,13 +75,13 @@ result.
 ```bash
 # Regenerate every AUTO block in the wiki/ tree:
 python3 tools/build/gen-wiki-auto.py
-# Check-only mode (CI):
+# Check-only mode:
 python3 tools/build/gen-wiki-auto.py --check
 ```
 
 `--check` exits non-zero if any AUTO block on disk differs from
-what the generator would produce. CI uses this to fail PRs that
-land code without re-running the generator.
+what the generator would produce. CI applies it only to
+`Win32-Surface-Status.md`.
 
 ### Adding a new generator
 

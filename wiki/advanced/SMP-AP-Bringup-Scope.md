@@ -130,9 +130,9 @@ Replace the v0 log-only `SmpStartAps` with the actual copy-trampoline
 1. BSP allocates AP's stack (16 KiB) + PerCpu (heap).
 2. BSP writes trampoline parameter block.
 3. BSP sends INIT + waits + SIPI + waits + SIPI again.
-4. BSP polls `online_flag` with ~200 ms timeout.
+4. BSP waits for the AP's per-attempt ready token (`WaitForApReady`).
 5. AP enters `ApEntryFromTrampoline`, writes GSBASE, enables LAPIC,
-   sets `online_flag = 1`, halts.
+   publishes the ready token, halts.
 
 **Commit C — scheduler spinlock**
 
