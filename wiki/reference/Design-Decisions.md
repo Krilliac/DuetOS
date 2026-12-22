@@ -18989,6 +18989,7 @@ Rejected:
 - What takes the keys is what is painted: the History / Bookmarks list stays on screen while a page loads under it, with the load's status in its footer, and the double-click uses the painter's row geometry (fourth review, 2026-12-22).
 - The outcome of a user action has its own line (`NoticeSet`), apart from the load's status line, which is on screen only during a load. The band at the bottom of the pane was already reserved, so nothing moves when a notice comes or goes (fifth review, 2026-12-22).
 - A quick series of presses belongs to what its first press hit (`PressGuard`). A page, a slow load or a panel that closes can change what is under the pointer between two presses; the second one is then dropped, not re-aimed.
+- The same rule for the whole desktop sits in the mouse reader (`PressSeries`, `drivers/input/press_series.h`): a quick second press reaches a window only when the first one went to that window. A press counts as taken in front (dialog, menu, flyout, taskbar, sign-in) unless the reader hands it on, so a new overlay needs no code for it. A press on a title bar ends there. Exception, on purpose: title-bar buttons and browser tabs close in a row at one place, as elsewhere (sixth review, 2026-12-22).
 - A dialog that opens at a moment the user did not choose asks for a pause first (`DialogRequirePause`: the double-click time, at least half a second, restarted by every early press or key). Dialogs the user opened answer at once.
 - The mouse reader hands the apps a button only when it went down with that very packet or they already hold it (`PointerLineArbiter::AppsButtons`). A press that a dialog, a menu or a drag took is no press for the app behind it.
 - The lock beside the address stands for a landed HTTPS page whose address the bar shows, not for the scheme of the bar's text.
@@ -18996,6 +18997,7 @@ Rejected:
 - A page is painted on its own canvas: white, or the `<html>` / `<body>` background. `light-dark(a, b)` resolves to `a`; the browser renders the light scheme only.
 
 Rejected:
+- Telling only the browser about presses it did not get: Files, Settings and every Windows program behind a menu or a dialog had the same fault.
 - Wiring the orphaned text model in `Omnibox` (`text` / `caret` / `InsertChar`): it had no selection and would have been a second buffer beside `g_state.url`, which the fetch, tab and logout code all write. It is deleted; `Omnibox` is geometry only.
 - Removing the one-letter page shortcuts altogether: they are the documented keyboard navigation on a loaded page. They are off wherever typing is expected instead.
 - Painting pages on the window colour and lightening the default text: a page that sets only a text colour, or only a background, would still be unreadable. Pages are authored against a white canvas.

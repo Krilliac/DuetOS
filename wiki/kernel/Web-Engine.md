@@ -295,11 +295,17 @@ failed, and beside typed or waiting text the bar shows the globe.
   alike. It goes when the tab goes elsewhere. The status line is only for what a
   load is doing. Mark says "bookmarked" only when the list is on disk;
   otherwise the notice keeps the reason `SaveBookmarks` gave.
-- A press that follows another one within the double-click time and a few pixels
-  counts only for the thing the series started on (`PressGuard`,
-  `apps/browser/press_guard.h`): the second press on a panel's X or a dialog's
-  button does not open the row, link or dialog that is there now, and does not
-  click a page that landed in between. A double-click opens a list row only when
+- A press that follows another one within the double-click time and 8 pixels
+  counts only for the thing the series started on. For what is in front of the
+  browser (the "Save download" dialog, a menu, another window) the mouse reader
+  sees to that ([Compositor](../subsystems/Compositor.md), Double-Click); for
+  what the browser shows in its own window `PressGuard` does
+  (`apps/browser/press_guard.h`): the second press on a panel's X or on the "Arm
+  access" dialog does not open the row, link or dialog that is there now, and
+  does not click a page that landed in between. The tab strip and the toolbar
+  are one thing here and act on what is there: a double-click on a tab's X
+  closes two tabs, because the next one slides under the pointer, as in other
+  browsers. A double-click opens a list row only when
   both presses were on that row. A Library history row does not open while a
   landing has just moved the rows.
 - The "Save download" dialog opens when the server answers, so it takes an
