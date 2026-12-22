@@ -303,6 +303,33 @@ void TestNativeReentryStaysOnTheStack()
     EXPECT_EQ(ok.number, 8);
 }
 
+// ---- bound functions ----
+
+std::string BindChain(u32 levels, const char* expr)
+{
+    return "var f=function abc(a,b){}; for(var i=0;i<" + std::to_string(levels) + ";i++) f=f.bind(); " + expr;
+}
+
+void TestBoundChainLengthAndName()
+{
+    constexpr u32 kLevels = 1500;
+    const EvalOutcome len = EvalAt(24u << 10, BindChain(kLevels, "f.length;"));
+    EXPECT_TRUE(len.spare >= 0);
+    EXPECT_TRUE(len.ok);
+    EXPECT_EQ(len.number, 2);
+    const EvalOutcome name = EvalAt(24u << 10, BindChain(kLevels, "f.name.length;"));
+    EXPECT_TRUE(name.spare >= 0);
+    EXPECT_TRUE(name.ok);
+    EXPECT_EQ(name.number, static_cast<i64>(kLevels) * 6 + 3);
+    // A property on every level must not bring the nesting back.
+    const EvalOutcome props =
+        EvalAt(24u << 10, "var f=function abc(a,b){}; for(var i=0;i<600;i++){ f=f.bind(); f.p=1; }"
+                          " f.length * 10000 + f.name.length;");
+    EXPECT_TRUE(props.spare >= 0);
+    EXPECT_TRUE(props.ok);
+    EXPECT_EQ(props.number, 20000 + 600 * 6 + 3);
+}
+
 } // namespace
 
 int main()
@@ -312,5 +339,6 @@ int main()
     TestRegExpInsideCallbacksStaysOnTheStack();
     TestRegExpRefusesOnlyWhenLow();
     TestNativeReentryStaysOnTheStack();
+    TestBoundChainLengthAndName();
     return duetos_host_test::finish_main("test_web_js_native_stack");
 }
