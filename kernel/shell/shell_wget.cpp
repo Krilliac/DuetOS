@@ -16,7 +16,8 @@
  *
  * Limits:
  *   - A response of at most 256 KiB, headers included, to keep the heap
- *     allocation bounded. A larger one is shown up to there, never saved.
+ *     allocation bounded. A larger one is never saved; without a
+ *     destination its start is shown, unless it is chunked.
  *   - No redirects (3xx). Reports the Location header and
  *     exits 1 so the user can re-run with the new URL.
  *   - No conditional requests (If-Modified-Since etc.).
@@ -290,6 +291,23 @@ u32 FindHeader(const u8* buf, u32 header_len, const char* name, char* out, u32 o
     return 0;
 }
 
+// How many header lines have this name.
+u32 CountHeader(const u8* buf, u32 header_len, const char* name)
+{
+    u32 name_len = 0;
+    while (name[name_len] != '\0')
+        ++name_len;
+    u32 count = 0;
+    for (u32 i = 0; i + name_len + 1 < header_len; ++i)
+    {
+        const bool line_start = (i == 0) || (buf[i - 1] == '\n');
+        if (line_start && buf[i + name_len] == ':' &&
+            StrCaseEqN(reinterpret_cast<const char*>(buf + i), name, name_len))
+            ++count;
+    }
+    return count;
+}
+
 // Decode an HTTP chunked-transfer-encoding stream IN-PLACE.
 // `src` points at the body bytes, `src_len` is the chunked-encoded
 // length, and `dst` can alias `src`. False on malformed input; true with
@@ -375,14 +393,18 @@ WgetFraming ParseFraming(const u8* buf, u32 len)
             ++at;
         return value[at] == '\0';
     };
-    if (FindHeader(buf, f.body_off, "Transfer-Encoding", value, sizeof(value)) > 0)
+    // One line only: of two, a proxy on the way may have read the other.
+    if (const u32 lines = CountHeader(buf, f.body_off, "Transfer-Encoding"); lines != 0)
     {
-        f.chunked = StrCaseEqN(value, "chunked", 7) && ends(7);
+        (void)FindHeader(buf, f.body_off, "Transfer-Encoding", value, sizeof(value));
+        f.chunked = lines == 1 && StrCaseEqN(value, "chunked", 7) && ends(7);
         f.unreadable = !f.chunked;
         return f;
     }
-    if (FindHeader(buf, f.body_off, "Content-Length", value, sizeof(value)) == 0)
+    const u32 lines = CountHeader(buf, f.body_off, "Content-Length");
+    if (lines == 0)
         return f;
+    const u32 value_len = FindHeader(buf, f.body_off, "Content-Length", value, sizeof(value));
     u32 i = 0;
     for (; value[i] >= '0' && value[i] <= '9'; ++i)
     {
@@ -390,7 +412,8 @@ WgetFraming ParseFraming(const u8* buf, u32 len)
         if (f.length < (u64{1} << 40))
             f.length = f.length * 10 + u64(value[i] - '0');
     }
-    f.has_length = i > 0 && ends(i);
+    // A value that fills the buffer may have been cut.
+    f.has_length = lines == 1 && i > 0 && ends(i) && value_len + 1 < sizeof(value);
     f.unreadable = !f.has_length;
     return f;
 }
@@ -560,7 +583,7 @@ void WriteLocation(const u8* buf, u32 header_len)
     }
 }
 
-void WgetPrintBody(const u8* body, u32 body_len)
+void WgetPrintBody(const u8* body, u32 body_len, bool only_start)
 {
     // Capped to avoid blowing out the framebuffer console buffer.
     constexpr u32 kPrintCap = 4096;
@@ -571,7 +594,7 @@ void WgetPrintBody(const u8* body, u32 body_len)
     {
         ConsoleWrite("\n[... ");
         WriteU64Dec(body_len - kPrintCap);
-        ConsoleWriteln(" more bytes elided; pass a dest path to save full body]");
+        ConsoleWriteln(only_start ? " more bytes elided]" : " more bytes elided; pass a dest path to save full body]");
     }
     else
     {
@@ -658,8 +681,10 @@ void WgetFinishResponse(const char* label, u8* buf, u32 got, WgetRecvEnd end, co
 
     if (dest == nullptr)
     {
-        WgetPrintBody(buf + body_off, body_len);
-        if (success)
+        WgetPrintBody(buf + body_off, body_len, only_start);
+        if (only_start)
+            ConsoleWriteln("WGET: LARGER THAN 256 KIB, ONLY THE START IS SHOWN");
+        else if (success)
             ShellSetExit(0);
         return;
     }
