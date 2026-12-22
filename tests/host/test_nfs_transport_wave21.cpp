@@ -119,6 +119,7 @@ struct ScriptedNetBackend
     u64 refuse_until = 0u;    // refuse every connect before this tick
     u64 silent_until = 0u;    // no answer to a connect before this tick: it waits, then fails
     std::function<void()> on_refused; // runs inside a refused connect
+    bool killed = false;              // the calling task has a pending kill
     u32 eof_recvs = 0u;       // answer this many TCP receives with EOF
     u32 drop_first_n_sends = 0u;
     bool silent_mode = false;
@@ -152,7 +153,7 @@ struct ScriptedNetBackend
         return static_cast<i32>(self->socks.size() - 1u);
     }
 
-    static bool ConnectFn(void* ctx, i32 handle, Ipv4Address, u16 peer_port)
+    static bool ConnectFn(void* ctx, i32 handle, Ipv4Address, u16 peer_port, u64 timeout_ticks)
     {
         auto* self = static_cast<ScriptedNetBackend*>(ctx);
         if (handle < 0 || static_cast<usize>(handle) >= self->socks.size())
@@ -166,10 +167,9 @@ struct ScriptedNetBackend
         }
         if (self->ticks < self->silent_until)
         {
-            // Powered off or unreachable: the connect waits for its whole timeout
-            // (10 s for a plain SocketConnect).
+            // Powered off or unreachable: the connect waits for its whole timeout.
             ++self->refused_counter;
-            self->ticks += 1000u;
+            self->ticks += timeout_ticks;
             return false;
         }
         if (self->ticks < self->refuse_until)
@@ -437,6 +437,8 @@ struct ScriptedNetBackend
         }
     }
 
+    static bool KillPendingFn(void* ctx) { return static_cast<const ScriptedNetBackend*>(ctx)->killed; }
+
     static u64 TicksFn(void* ctx) { return static_cast<const ScriptedNetBackend*>(ctx)->ticks; }
 
     NfsNetOps MakeOps()
@@ -449,6 +451,7 @@ struct ScriptedNetBackend
         ops.poll_readable = &PollFn;
         ops.close = &CloseFn;
         ops.monotonic_ticks = &TicksFn;
+        ops.kill_pending = &KillPendingFn;
         ops.ctx = this;
         return ops;
     }
@@ -1219,7 +1222,10 @@ void TestUnregisterEndsTheReconnects()
         if (!detacher.joinable())
         {
             detacher = std::thread([&] { unregistered = NfsUnregisterMount(mh); });
-            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            for (u32 i = 0u; i < 5000u && !NetfsFlagGet(sess.retries_stopped); ++i)
+            {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
         }
     };
     EXPECT_FALSE(NfsStatPath(mh, "/", &st));
@@ -1230,6 +1236,32 @@ void TestUnregisterEndsTheReconnects()
     }
     EXPECT_TRUE(unregistered);
     EXPECT_EQ(net.refused_counter, 1u);
+    NfsSocketSessionClose(&sess);
+}
+
+// 6f. The same for a caller that is being killed: no further connect, and no
+// new one for its later calls. Other callers still recover the mount.
+void TestPendingKillEndsTheReconnects()
+{
+    u8 req[64] = {};
+    usize req_len = 0u;
+    EXPECT_TRUE(
+        NfsPortmapEncodeGetPort(0x16180339u, kNfsProgram, kNfsVersion3, kPortmapProtoTcp, req, sizeof(req), &req_len));
+    ScriptedNetBackend net{};
+    NfsSocketSession sess{};
+    NfsSocketSessionInit(&sess, net.MakeOps(), NfsTransportConfig{});
+    EXPECT_TRUE(NfsSocketSessionOpen(&sess, Ipv4Address{{127u, 0u, 0u, 1u}}, kPortmapDefaultPort));
+    net.eof_recvs = 1u;
+    net.refuse_until = net.ticks + 100000u;
+    net.on_refused = [&net] { net.killed = true; };
+    EXPECT_FALSE(AdapterCall(&sess, req, req_len));
+    EXPECT_EQ(net.refused_counter, 1u);
+    net.ticks = net.refuse_until + 1u;
+    EXPECT_FALSE(AdapterCall(&sess, req, req_len));
+    EXPECT_EQ(net.connect_counter, 1u);
+    net.killed = false;
+    EXPECT_TRUE(AdapterCall(&sess, req, req_len));
+    EXPECT_EQ(net.connect_counter, 2u);
     NfsSocketSessionClose(&sess);
 }
 
@@ -1255,6 +1287,7 @@ int main()
     TestTcpSessionSurvivesServerRestart();
     TestTcpSessionWithASilentServer();
     TestUnregisterEndsTheReconnects();
+    TestPendingKillEndsTheReconnects();
     TestNfsTransportSelfTest();
     return duetos_host_test::finish_main("nfs_transport_wave21");
 }

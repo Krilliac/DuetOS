@@ -179,7 +179,7 @@ bool Smb2TcpConnect(Smb2TcpSession* session, const Smb2NetOps& ops, Ipv4Address 
     {
         return false;
     }
-    if (!ops.connect(ops.ctx, h, server, port))
+    if (!ops.connect(ops.ctx, h, server, port, nfs::kNfsConnectTimeoutTicks))
     {
         ops.close(ops.ctx, h);
         return false;

@@ -1537,7 +1537,7 @@ bool SocketListen(u32 idx, u32 backlog)
     return true;
 }
 
-bool SocketConnect(u32 idx, Ipv4Address peer_ip, u16 peer_port)
+bool SocketConnect(u32 idx, Ipv4Address peer_ip, u16 peer_port, u64 timeout_ticks)
 {
     if (idx >= kSocketPoolCap)
         return false;
@@ -1702,8 +1702,7 @@ bool SocketConnect(u32 idx, Ipv4Address peer_ip, u16 peer_port)
     const tcp::TcbId tcb = tcp::Connect(iface_index, peer_ip, peer_port, bound_port);
     if (tcb == tcp::kInvalidTcbId)
         return false;
-    // Wait up to 10 s for the handshake to complete.
-    const bool ok = tcp::WaitConnected(tcb, /*timeout_ticks=*/1000);
+    const bool ok = tcp::WaitConnected(tcb, timeout_ticks);
     Ipv4Address le_ip{};
     u16 le_port = 0;
     const bool have_local_endpoint = ok && tcp::GetLocalEndpoint(tcb, &le_ip, &le_port);
@@ -1734,6 +1733,11 @@ bool SocketConnect(u32 idx, Ipv4Address peer_ip, u16 peer_port)
     SyncStreamOptions(pin);
     NotifySocketPollWake();
     return true;
+}
+
+bool SocketConnect(u32 idx, Ipv4Address peer_ip, u16 peer_port)
+{
+    return SocketConnect(idx, peer_ip, peer_port, kSocketConnectTimeoutTicks);
 }
 
 i32 SocketAcceptLoopback(u32 listener_idx, Ipv4Address* out_peer_ip, u16* out_peer_port)

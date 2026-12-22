@@ -167,10 +167,16 @@ and `kernel/net/nfs.cpp`. Both follow the same rules:
   `committed` is `FILE_SYNC` (RFC 1813 3.3.7 requires it); an `UNSTABLE` or
   `DATA_SYNC` reply ends the write there.
 - A TCP NFS mount recovers by itself (`nfs_transport.cpp`). A call that loses
-  its connection connects again, spreading its retries over one timeout window
-  (2 s). If the server is still away the call fails, and a later call connects
-  again; for 1 s after a refused connect, calls fail at once. A session its
-  owner closed (`mount -u`) is never opened again.
+  its connection connects again; all its connects and the waits between them
+  share one timeout window (2 s), also when the server does not answer at all
+  (powered off, unreachable). Address resolution of a host that left the local
+  network can add up to 0.6 s. If the server is still away the call fails and a
+  later call connects again. After a failed connect, calls fail at once for 1 s
+  or four times as long as that connect took, whichever is longer, so callers
+  that keep using a dead mount spend at most a fifth of the time blocked and the
+  mount is back within about 10 s of the server. A `mount -u` or a pending kill
+  of the caller ends the retries at the next attempt. A session its owner closed
+  (`mount -u`) is never opened again. Opening a session still waits up to 10 s.
 - Directory streams page until the server's end marker (`STATUS_NO_MORE_FILES`,
   READDIRPLUS `eof`). A listing the server does not end returns -1 instead
   of a truncated listing (`kernel/net/netfs_list_guard.h`): a third reply that

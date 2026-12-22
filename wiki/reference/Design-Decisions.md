@@ -19168,8 +19168,9 @@ Rejected:
 
 ### An NFS TCP session reopens only while its owner keeps it (2026-12-21, d-rofs)
 
-A later call restores a lost connection, with a 1 s hold-off after a refused one.
+A later call restores a lost connection. All reconnects of one call share one timeout window; after a failed one, calls fail at once for 1 s or four times as long as it took. An unregister or a pending kill ends the retries.
 
 Rejected:
 - A background reconnect task: it would need its own lifetime and lock against unmount, for a mount nobody may be using.
 - Hard-mount behaviour (retry until the server is back): a process would hang in a read with no way out while the shell waits for it.
+- A fixed hold-off only: a server that is powered off answers no connect, so each attempt waits for its timeout and callers would spend most of their time in connects.

@@ -182,6 +182,9 @@ struct NfsTransport
     /// Clock behind the listing time limit (100 Hz ticks). Optional: without it
     /// a listing has no time limit (loopback and test transports).
     u64 (*monotonic_ticks)(void* ctx) = nullptr;
+    /// NfsUnregisterMount asks a call in flight not to retry any more. Optional.
+    /// Called from another task than the call's, under a spinlock: only set a flag.
+    void (*stop_retries)(void* ctx) = nullptr;
 };
 
 // ---------------------------------------------------------------------------

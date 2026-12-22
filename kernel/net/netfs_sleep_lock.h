@@ -65,6 +65,15 @@ struct NetfsFlag
 {
 #if defined(DUETOS_HOST_TEST) || defined(DUETOS_HOSTED_TEST)
     std::atomic<bool> value{false};
+    // Copyable like the kernel's plain bool, so a struct that holds one can be
+    // reset by assignment.
+    NetfsFlag() = default;
+    NetfsFlag(const NetfsFlag& other) : value(other.value.load()) {}
+    NetfsFlag& operator=(const NetfsFlag& other)
+    {
+        value.store(other.value.load());
+        return *this;
+    }
 #else
     bool value = false;
 #endif

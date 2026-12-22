@@ -3720,6 +3720,12 @@ bool NfsUnregisterMount(u32 handle)
             return false;
         }
         g_nfs_mount_going_away[idx] = true;
+        // Under the lock the mount is registered, so its transport is alive.
+        const NfsTransport& tr = g_nfs_mounts[idx].client.transport;
+        if (tr.stop_retries != nullptr)
+        {
+            tr.stop_retries(tr.ctx);
+        }
     }
     // The call in flight still uses the slot's wire buffer and the caller's
     // socket session, which the caller closes after this returns.
