@@ -407,6 +407,15 @@ void DrawAt(u32 x, u32 y)
     InvalidateIfDirectWrite(x, y);
 }
 
+// An adapter with a present hook (virtio-gpu, SVGA II) shows only what it
+// was told about, and a sprite drawn between composes is in no frame's
+// damage. Tell it once the sprite is complete, so the host never shows a
+// restored background with the pointer missing.
+void PresentSpriteAt(u32 x, u32 y)
+{
+    FramebufferPresentRect(x, y, kCursorWidth, kCursorHeight);
+}
+
 } // namespace
 
 void CursorInit(u32 desktop_rgb)
@@ -453,11 +462,26 @@ void CursorMove(i32 dx, i32 dy)
     {
         return;
     }
+    const u32 old_x = g_x;
+    const u32 old_y = g_y;
     RestoreAt(g_x, g_y);
     g_x = new_x;
     g_y = new_y;
     SaveAt(g_x, g_y);
     DrawAt(g_x, g_y);
+
+    // Usually the two sprite areas overlap: one rectangle is one command.
+    // After a jump, the area between them has not changed.
+    const u32 dist_x = (new_x > old_x) ? new_x - old_x : old_x - new_x;
+    const u32 dist_y = (new_y > old_y) ? new_y - old_y : old_y - new_y;
+    if (dist_x < kCursorWidth && dist_y < kCursorHeight)
+    {
+        FramebufferPresentRect((new_x < old_x) ? new_x : old_x, (new_y < old_y) ? new_y : old_y, kCursorWidth + dist_x,
+                               kCursorHeight + dist_y);
+        return;
+    }
+    PresentSpriteAt(new_x, new_y);
+    PresentSpriteAt(old_x, old_y);
 }
 
 void CursorPosition(u32* x_out, u32* y_out)
@@ -500,6 +524,7 @@ void CursorShow()
     }
     SaveAt(g_x, g_y);
     DrawAt(g_x, g_y);
+    PresentSpriteAt(g_x, g_y);
     g_ready = true;
 }
 
@@ -555,6 +580,7 @@ void CursorSetColours(u32 outline_rgb, u32 fill_rgb)
     if (g_ready)
     {
         DrawAt(g_x, g_y);
+        PresentSpriteAt(g_x, g_y);
     }
 }
 
@@ -616,6 +642,7 @@ void CursorSetShape(CursorShape s)
     {
         SaveAt(g_x, g_y);
         DrawAt(g_x, g_y);
+        PresentSpriteAt(g_x, g_y);
     }
 }
 
@@ -783,6 +810,7 @@ void CursorSetShapeCustom(u32 custom_id)
     {
         SaveAt(g_x, g_y);
         DrawAt(g_x, g_y);
+        PresentSpriteAt(g_x, g_y);
     }
 }
 
