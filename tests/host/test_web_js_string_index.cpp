@@ -3,9 +3,10 @@
  *
  * Strings are stored as WTF-8, so finding UTF-16 unit N of a non-ASCII string
  * means walking the text. That walk must count against the step budget: a page
- * timer runs with the compositor waiting for it. A loop over the text in order
- * must stay as cheap as over ASCII text, or ordinary pages in other scripts
- * than Latin run out of budget.
+ * timer runs with the compositor waiting for it. A loop over the text must stay
+ * as cheap as over ASCII text, also when it looks at the neighbours of a
+ * character or runs backwards, or ordinary pages in other scripts than Latin
+ * run out of budget. Comparing two long strings counts by the length compared.
  *
  * Cost(src) is the smallest step budget under which `src` finishes.
  */
@@ -62,6 +63,7 @@ using duetos::core::Result;
 using namespace duetos::web::js;
 
 constexpr u64 kMaxBudget = 4'000'000;
+constexpr u64 kTabArena = 256u << 10; // what a browser tab gives its scripts
 
 struct Eval
 {
@@ -70,7 +72,7 @@ struct Eval
     std::string text;
 };
 
-Eval Run(const std::string& src, u64 budget)
+Eval Run(const std::string& src, u64 budget, u64 arenaBytes = 8u << 20)
 {
     static std::vector<u8> arena(8u << 20);
     EvalConfig cfg;
@@ -78,7 +80,7 @@ Eval Run(const std::string& src, u64 budget)
     JsValue v = JsValue::Undefined();
     char console[64] = {};
     Result<void> r = JsEval(src.c_str(), static_cast<u32>(src.size()), &v, console, sizeof(console), cfg, arena.data(),
-                            arena.size());
+                            arenaBytes);
     Eval out;
     out.ok = r.has_value();
     if (!r)
@@ -163,27 +165,61 @@ void TestSplitIsChargedByLength()
     }
 }
 
-void TestWalkInOrderStaysCheap()
+void TestLoopsStayAsCheapAsAscii()
 {
-    const std::string loop = "'.repeat(4000); var n=0; for(var i=0;i<s.length;i++) n+=s.charCodeAt(i); n;";
-    const i64 ascii = Cost("var s='x" + loop);
-    const i64 other = Cost("var s='\xC3\xA9" + loop);
-    if (other > ascii + ascii / 10)
-        std::fprintf(stderr, "  in-order loop: %lld steps, ASCII %lld\n", static_cast<long long>(other),
-                     static_cast<long long>(ascii));
-    EXPECT_TRUE(other <= ascii + ascii / 10);
+    const char* const loops[] = {
+        "for(var i=0;i<s.length;i++) n+=s.charCodeAt(i);",
+        "for(var i=s.length-1;i>=0;i--) n+=s.charCodeAt(i);",
+        "for(var i=0;i<s.length;i++) if(s[i]===' ' || s[i]==='z') n++;",
+        "for(var i=0;i<s.length-1;i++) if(s[i]!==s[i+1]) n++;",
+        "for(var i=1;i<s.length;i++) n+=s.charCodeAt(i)-s.charCodeAt(i-1);",
+        "for(var i=s.length-1;i>0;i--) if(s.charAt(i)!==s.charAt(i-1)) n++;",
+        "for(var i=0;i<s.length;i++) if(s.slice(i,i+3)==='z') n++;",
+        "for(var i=0;i<s.length;i++) if(s[i]!==s[0]) n++;",
+    };
+    for (const char* loop : loops)
+    {
+        const std::string rest = std::string("'.repeat(4000); var n=0; ") + loop;
+        const i64 ascii = Cost("var s='x" + rest);
+        for (const char* ch : {"\xC3\xA9", "\xE4\xB8\xAD"})
+        {
+            const i64 other = Cost(std::string("var s='") + ch + rest);
+            if (other > ascii + ascii / 10)
+                std::fprintf(stderr, "  %lld steps, ASCII %lld: %s\n", static_cast<long long>(other),
+                             static_cast<long long>(ascii), loop);
+            EXPECT_TRUE(other <= ascii + ascii / 10);
+        }
+        // What a page has: the default budget and a tab's memory.
+        const Eval page = Run(std::string("var s='\xD0\xB6'.repeat(30000); var n=0; function f(){ ") + loop +
+                                  " } f(); 'done';",
+                              EvalConfig{}.stepBudget, kTabArena);
+        if (page.text != "done")
+            std::fprintf(stderr, "  30,000 letters do not finish (error %u): %s\n", static_cast<unsigned>(page.err),
+                         loop);
+        EXPECT_TRUE(page.text == "done");
+    }
 }
 
 // The remembered position must never change an answer: compare with a plain
 // walk for every index, whatever was looked up before.
 void TestAnyOrderGivesTheSameAnswer()
 {
-    const std::string texts[] = {
+    std::vector<std::string> texts = {
         "a\xC3\xA9\xE4\xB8\xAD\xF0\x9F\x98\x80z\xF0\x9F\x98\x80\xF0\x9F\x98\x80q\xC3\xA9",
         "\xF0\x9F\x98\x80",
         // Broken bytes, a lone surrogate and a cut-off sequence at the end.
         "\x80\xBFx\xED\xA0\x80\xC3\xE4\xB8y\xF0\x9F\x98",
+        // Stray bytes after sequences that are already complete.
+        "\xF0\x9F\x98\x80\x80\x80\xC3\xA9\xA9\xE4\xB8\xAD\x80\x80\x80\x80\x80q\xF4\x90\x80\x80",
     };
+    // Again far from the start, where a string remembers its position.
+    for (size_t i = 0, n = texts.size(); i < n; ++i)
+    {
+        std::string head;
+        for (int k = 0; k < 70; ++k)
+            head += "\xC3\xA9";
+        texts.push_back(head + texts[i]);
+    }
     for (const std::string& t : texts)
     {
         std::vector<u32> units;     // by walking
@@ -267,7 +303,7 @@ int main()
 {
     TestFarIndexIsCharged();
     TestSplitIsChargedByLength();
-    TestWalkInOrderStaysCheap();
+    TestLoopsStayAsCheapAsAscii();
     TestAnyOrderGivesTheSameAnswer();
     TestResultsFromScripts();
     return duetos_host_test::finish_main("test_web_js_string_index");
