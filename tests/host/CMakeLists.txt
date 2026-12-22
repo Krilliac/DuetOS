@@ -7445,7 +7445,8 @@ add_test(NAME gen_release_keys_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE
 add_test(NAME update_apply_wiring_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-update-apply-wiring-contract.py")
 add_test(NAME pkg_release_no_demo_key_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-pkg-release-no-demo-key.py")
 add_test(NAME grub_heap_headroom_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-grub-heap-headroom-contract.py")
-# boot-05: the release boot serial byte budget checker (run by autologin-release-gate-smoke.sh).
+# boot-05: the release boot serial byte budget checker. CI runs it on the gate boot's log in the build.yml
+# step "Release boot serial byte budget"; the gate script itself only saves the log.
 add_test(NAME boot_serial_budget_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-boot-serial-budget.py")
 # boot-07: a boot with no smoke profile still emits one [boot-report].
 add_test(NAME boot_report_normal_boot_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-boot-report-normal-boot-contract.py")
@@ -7464,7 +7465,7 @@ if(NOT MSVC)
     host_kernel_function(boot_expected_state_levels arch/x86_64/cpufreq.cpp "void CpuFreqProbe" boot_levels_cpufreq_probe)
     host_kernel_function(boot_expected_state_levels fs/gpt.cpp "bool ValidateProtectiveMbr" boot_levels_protective_mbr)
 endif()
-# boot-12: boot-log-analyze.sh --strict-warnings (warning allow list).
+# boot-12: boot-log-analyze.sh --strict-warnings ([W]/[E]/[C] allow list).
 if(NOT WIN32)
     add_test(NAME boot_log_warn_allowlist_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-boot-log-warn-allowlist.py")
 endif()

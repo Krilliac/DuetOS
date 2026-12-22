@@ -482,7 +482,7 @@ jobs:
         run: DUETOS_GATE_LOG=build/x86_64-release/autologin-gate.log DUETOS_TIMEOUT=120 bash tools/test/autologin-release-gate-smoke.sh build/x86_64-release
       - name: Release boot serial byte budget
         run: python3 tools/test/boot-serial-budget.py build/x86_64-release/autologin-gate.log
-      - name: Release boot has no unexplained warning
+      - name: Release boot has no unexplained warning or error
         run: bash tools/test/boot-log-analyze.sh --strict-warnings build/x86_64-release/autologin-gate.log
 
   # Idle-desktop frame-elision smoke: boots the DEBUG kernel under TCG (it

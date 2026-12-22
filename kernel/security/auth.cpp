@@ -408,11 +408,11 @@ u64 NowNs()
 
 // Set the (possibly empty) password on an account slot. Empty
 // password => has_password = false and the record is zeroed; the
-// account can be logged into by supplying an empty password (the
-// guest seed relies on this). Non-empty password => a fresh
-// Argon2id record is derived (V2 default; see password_hash.cpp's
-// PasswordHashCreateV2). PBKDF2 fallback fires only when Argon2id
-// can't run (KMalloc exhaustion under heavy heap pressure).
+// account can be logged into by supplying an empty password.
+// Non-empty password => a fresh Argon2id record is derived (V2
+// default; see password_hash.cpp's PasswordHashCreateV2). PBKDF2
+// fallback fires only when Argon2id can't run (KMalloc exhaustion
+// under heavy heap pressure).
 //
 // Must be called OUTSIDE g_auth_lock (PasswordHashCreateV2 allocates
 // Argon2id scratch via KMalloc).

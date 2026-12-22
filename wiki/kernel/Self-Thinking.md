@@ -225,7 +225,9 @@ to `/KERNEL.THK` on the FAT32 root volume:
   last write. The new bytes are written and read back at
   `KERNEL.THN` before the old file is touched
   (`Fat32ReplaceAtPathPreservingOld`), and install reads `KERNEL.THN`
-  when a cut-off replace left no `KERNEL.THK`.
+  when a cut-off replace left no `KERNEL.THK`. The next write then
+  renames that copy to `KERNEL.THK` first; `KERNEL.THN` is deleted
+  only while `KERNEL.THK` exists.
 - **`selfthink prev`** displays the prior-boot ring restored at
   install time.
 

@@ -49,9 +49,17 @@ const ::duetos::fs::fat32::Volume* RootVolume()
 bool ReplaceOnDisk(const ::duetos::fs::fat32::Volume* vol, const void* buf, u64 len)
 {
     using ::duetos::fs::fat32::Fat32ReplaceStatus;
-    // A staging copy left by an interrupted replace blocks the next one, and
-    // its bytes are older than the ones in hand.
-    (void)::duetos::fs::fat32::Fat32DeleteAtPath(vol, kStagingPath);
+    // A staging copy left by an interrupted replace blocks the next one. With
+    // KERNEL.THK present it is stale; without it, it is the only verified copy,
+    // so it takes the name instead of being deleted.
+    ::duetos::fs::fat32::DirEntry probe = {};
+    if (::duetos::fs::fat32::Fat32LookupPath(vol, kStagingPath, &probe))
+    {
+        if (::duetos::fs::fat32::Fat32LookupPath(vol, kPersistPath, &probe))
+            (void)::duetos::fs::fat32::Fat32DeleteAtPath(vol, kStagingPath);
+        else if (!::duetos::fs::fat32::Fat32RenameAtPath(vol, kStagingPath, kPersistPath))
+            return false;
+    }
     const Fat32ReplaceStatus status =
         ::duetos::fs::fat32::Fat32ReplaceAtPathPreservingOld(vol, kPersistPath, kStagingPath, buf, len);
     return status == Fat32ReplaceStatus::Committed || status == Fat32ReplaceStatus::CommittedStagingRetained;

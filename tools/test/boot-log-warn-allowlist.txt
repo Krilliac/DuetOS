@@ -1,4 +1,4 @@
-# Warnings a healthy QEMU boot of a fresh disk may print, one extended regex
+# [W], [E] and [C] lines a healthy QEMU boot of a fresh disk may print, one extended regex
 # per line, matched against the line with colour codes removed. Used by
 # `boot-log-analyze.sh --strict-warnings`. An entry needs a reason: anything
 # that is only an expected state belongs at Info in the kernel instead.
@@ -9,6 +9,9 @@
 \[W\] arch/timer : AP LAPIC re-measurement failed or noisy
 # The CI release gate passes autologin=1 on purpose, to prove the refusal.
 \[W\] core/boot : autologin=1 refused: kernel built without DUETOS_LAB_BUILD
+# Graceful fallback: under TCG on a loaded host an AP can miss its online
+# window, and the boot goes on with the CPUs that did come up.
+\[E\] arch/smp : AP never signalled online, giving up
 # The harness boots scratch disks that no installer ever wrote. On a user's
 # machine this line matters, so it stays a warning in the kernel.
 \[W\] fs/sysvol : no install record on any DuetOS volume

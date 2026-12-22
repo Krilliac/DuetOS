@@ -13,7 +13,7 @@
 #
 # Usage:
 #   tools/test/boot-log-analyze.sh [--strict-warnings] [logfile]
-# --strict-warnings also fails on any [W] line that no regex in
+# --strict-warnings also fails on any [W], [E] or [C] line that no regex in
 # boot-log-warn-allowlist.txt (next to this script) explains; use it on a
 # boot that should be healthy, not on a fault-injection run.
 # With no arg it picks the newest of:
@@ -425,17 +425,18 @@ fi
 
 if [ "$strict_warnings" -eq 1 ]; then
     hr
-    echo "WARNINGS (strict)"
+    echo "WARNINGS, ERRORS, CRITICAL (strict)"
     if [ ! -r "$WARN_ALLOWLIST" ]; then
         echo "  !! allow list unreadable: $WARN_ALLOWLIST"
         rc=1
     else
         # Comment and blank lines of the list are not patterns: an empty
-        # pattern would match, and so excuse, every warning.
-        unexplained=$(sed 's/\x1b\[[0-9;]*m//g' "$LOG" | grep -a '\[W\] ' \
+        # pattern would match, and so excuse, every line. The [E] filter above
+        # (errn_skip) covers self-test scaffolding and is not applied here.
+        unexplained=$(sed 's/\x1b\[[0-9;]*m//g' "$LOG" | grep -a '\[[WEC]\] ' \
                       | grep -avE -f <(grep -vE '^[[:space:]]*(#|$)' "$WARN_ALLOWLIST"))
         if [ -n "$unexplained" ]; then
-            echo "  !! unexplained warning line(s):"
+            echo "  !! unexplained [W]/[E]/[C] line(s):"
             printf '%s\n' "$unexplained" | head -20 | sed 's/^/     /'
             rc=1
         else

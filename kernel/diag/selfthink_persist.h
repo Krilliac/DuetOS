@@ -25,7 +25,7 @@
  *     1. Read existing KERNEL.THK into the in-RAM "prior boot"
  *        buffer. If the file is absent / invalid / for an
  *        incompatible version, the buffer stays empty.
- *     2. Delete + recreate an empty KERNEL.THK so the periodic
+ *     2. Replace it with an empty KERNEL.THK so the periodic
  *        flush has a fresh canvas.
  *   * Periodic flush (kselfthink wake, post-bringup): rewrite
  *     KERNEL.THK from the live causal ring + a header. Bounded:

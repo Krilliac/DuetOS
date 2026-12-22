@@ -121,16 +121,16 @@ the kernel's first line to "All subsystems online" exceed the budget
 (40 KB); the `autologin refused on release kernel` CI job runs it on the
 shipped kernel's boot log.
 
-### Unexplained warnings
+### Unexplained warnings and errors
 
 The same job then runs
 `tools/test/boot-log-analyze.sh --strict-warnings <serial.log>`, which also
-fails on any `[W]` line that no regex in
-`tools/test/boot-log-warn-allowlist.txt` explains. Each entry there states
+fails on any `[W]`, `[E]` or `[C]` line that no
+regex in `tools/test/boot-log-warn-allowlist.txt` explains. Each entry there states
 why a healthy boot of the harness may print it. A state that is merely
 expected (a sensor a VM does not model, a blank disk) is not listed: the
 kernel logs it at Info, and keeps the warning for real hardware. A new
-warning therefore needs a fix, a lower level, or an entry with its reason.
+such line therefore needs a fix, a lower level, or an entry with its reason.
 Use the flag on healthy boots only, not on fault-injection runs.
 
 ## Boot stack high-VMA alias
