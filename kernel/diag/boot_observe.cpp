@@ -43,14 +43,14 @@ struct StepCost
 };
 
 constinit PhaseSlot g_slots[kPhaseCount] = {};
-constinit i32 g_active = -1;               ///< Ordinal of the active phase, -1 == none.
-constinit i32 g_last_entered = -1;         ///< For panic attribution.
+constinit i32 g_active = -1;                      ///< Ordinal of the active phase, -1 == none.
+constinit i32 g_last_entered = -1;                ///< For panic attribution.
 constinit StepCost g_slowest[kSlowestSteps] = {}; ///< Longest first.
 constinit const char* g_step_name = nullptr;      ///< Open step, nullptr == none.
 constinit u64 g_step_tsc = 0;                     ///< TscRead() when it was opened.
-constinit bool g_suppressed = false;       ///< InitSelfTest plumbing window.
-constinit u32 g_stall_phase = kPhaseCount; ///< == kPhaseCount means disarmed.
-constinit u64 g_first_compose_tsc = 0;     ///< 0 == nothing composed yet.
+constinit bool g_suppressed = false;              ///< InitSelfTest plumbing window.
+constinit u32 g_stall_phase = kPhaseCount;        ///< == kPhaseCount means disarmed.
+constinit u64 g_first_compose_tsc = 0;            ///< 0 == nothing composed yet.
 
 u64 NowMs()
 {
