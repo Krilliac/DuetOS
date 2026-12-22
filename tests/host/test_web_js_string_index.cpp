@@ -14,6 +14,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <ctime>
 #include <string>
 #include <vector>
 
@@ -292,6 +293,26 @@ void TestSplitIsChargedByLength()
         EXPECT_TRUE(large - small >= 4000);
         EXPECT_TRUE(large - small < 4 * 4000);
     }
+    // The text is copied also when nothing is searched for or found.
+    for (const char* ch : {"x", "\xC3\xA9"})
+    {
+        const std::string head = std::string("var s='") + ch + "'.repeat(30000),q='" + ch + "',u=s+'y',v='y'+s; ";
+        for (const char* use :
+             {".split();", ".split(5);", ".split(u);", ".split(v);", ".split('y');", ".split(/^/);", ".split(/^y/);"})
+        {
+            const i64 extra = Cost(head + "s" + use) - Cost(head + "q" + use);
+            if (extra < 300)
+                std::fprintf(stderr, "  %s of 30,000 characters costs %lld steps more than of one\n", use,
+                             static_cast<long long>(extra));
+            EXPECT_TRUE(extra >= 300);
+        }
+        // A separator that is nearly as long as the text ends the search early.
+        const i64 nearly = Cost(head + "s.split('y'+s.slice(2));") - Cost(head + "q.split('y'+s.slice(2));");
+        if (nearly < 300)
+            std::fprintf(stderr, "  a separator one shorter than the text: %lld steps\n",
+                         static_cast<long long>(nearly));
+        EXPECT_TRUE(nearly >= 300);
+    }
 }
 
 // Every way a script turns text into a number; '@' stands for the text.
@@ -424,15 +445,28 @@ void TestReplacingIsChargedByLength()
         {"'x'.replace(/x/g,s);", "'xxxxxxxx'.replace(/x/g,s);"},
         {"'x'.replace(/x()/g,e);", "'xxxxxxxx'.replace(/x()/g,e);"},
         {"'x'.replace(/(?<n>)x/g,m);", "'xxxxxxxx'.replace(/(?<n>)x/g,m);"},
+        {"''.replaceAll('',p);", "'xxxxxxx'.replaceAll('',p);"},
+        {"''.replaceAll(/(?:)/g,p);", "'xxxxxxx'.replaceAll(/(?:)/g,p);"},
     };
     for (const auto& m : matches)
     {
-        const std::string texts = head + "var e='$1'.repeat(15000),m='$<n>'.repeat(7500); ";
+        const std::string texts = head + "var e='$1'.repeat(15000),m='$<n>'.repeat(7500),p='$&'.repeat(15000); ";
         const i64 extra = Cost(texts + m.eight) - Cost(texts + m.one);
         if (extra < 7 * 400)
             std::fprintf(stderr, "  %s: seven more matches cost %lld steps\n", m.eight, static_cast<long long>(extra));
         EXPECT_TRUE(extra >= 7 * 400);
     }
+    // A `$<` that is never closed looks for its `>` once per match, not once
+    // per `$<`. No step shows that, so this measures processor time: 40 matches
+    // read 1.2 million characters instead of 9 billion.
+    const std::clock_t begin = std::clock();
+    const Eval open = Run("var m='$<'.repeat(15000); 'x'.repeat(40).replace(/(?<n>x)/g,m).length;", kMaxBudget);
+    const double seconds = static_cast<double>(std::clock() - begin) / CLOCKS_PER_SEC;
+    if (open.text != "1200000" || seconds >= 2.0)
+        std::fprintf(stderr, "  unclosed $<: \"%s\", error %u, %.2f s\n", open.text.c_str(),
+                     static_cast<unsigned>(open.err), seconds);
+    EXPECT_TRUE(open.text == "1200000");
+    EXPECT_TRUE(seconds < 2.0);
 }
 
 // A text without a match is returned as it is and a replacer gets the text
@@ -444,6 +478,7 @@ void TestReplacingKeepsNoSpareCopies()
     for (const char* use : {
              "for(var i=0;i<100;i++) a.push(s.replace('q','')); a[99]===s;",
              "for(var i=0;i<100;i++) a.push(s.replace('\xC3\xA9','')); a[99]===s;",
+             "for(var i=0;i<100;i++) a.push(s.replace(5,'')); a[99]===s;",
              "for(var i=0;i<100;i++) a.push(s.replace(r,'')); a[99]===s;",
              "r=/ /y; for(var i=0;i<100;i++){ r.lastIndex=99999; a.push(s.replace(r,'')); } a[99]===s;",
              "s.replace(/ /g,function(m,i,t){ if(t===s) n++; return m; })===s && n===100;",
