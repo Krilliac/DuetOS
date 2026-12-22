@@ -69,6 +69,13 @@ using namespace internal;
 namespace
 {
 
+// Every transfer of a volume names the device generation it was probed on: a
+// block handle is a slot number, and after a hot swap it names another disk.
+i32 VolRead(const Volume& v, u64 lba, u32 count, void* buf)
+{
+    return drivers::storage::BlockDeviceReadForGeneration(v.block_handle, v.block_generation, lba, count, buf);
+}
+
 constinit Volume g_volumes[kMaxVolumes] = {};
 u32 g_volume_count = 0;
 
@@ -129,7 +136,7 @@ void WalkSystemRecords(Volume& v)
         if (MulOverflowU64(u64(i), sectors_per_record, &rec_off_sectors) ||
             AddOverflowU64(mft_start_lba, rec_off_sectors, &rec_lba))
             break;
-        const i32 rc = drivers::storage::BlockDeviceRead(v.block_handle, rec_lba, sectors_per_record, g_mft_scratch);
+        const i32 rc = VolRead(v, rec_lba, sectors_per_record, g_mft_scratch);
         if (rc < 0)
             break;
 
@@ -200,10 +207,15 @@ bool NtfsVolumeIsWritable(const Volume* v)
     using ::duetos::core::ErrorCode;
     if (block_handle >= drivers::storage::BlockDeviceCount())
         return Err{ErrorCode::InvalidArgument};
+    // Sampled first: if the device is swapped before a read below, it fails.
+    const u32 generation = drivers::storage::BlockDeviceGeneration(block_handle);
+    if (generation == 0u)
+        return Err{ErrorCode::NotFound};
     const u32 sector_size = drivers::storage::BlockDeviceSectorSize(block_handle);
     if (!IsPowerOfTwoU32(sector_size) || sector_size < 512 || sector_size > sizeof(g_scratch))
         return Err{ErrorCode::NotFound};
-    const i32 rc = drivers::storage::BlockDeviceRead(block_handle, kBootSectorLba, 1, g_scratch);
+    const i32 rc =
+        drivers::storage::BlockDeviceReadForGeneration(block_handle, generation, kBootSectorLba, 1, g_scratch);
     if (rc < 0)
         return Err{ErrorCode::IoError};
 
@@ -245,6 +257,7 @@ bool NtfsVolumeIsWritable(const Volume* v)
     Volume& v = g_volumes[slot_idx];
     ByteZero(&v, sizeof(v));
     v.block_handle = block_handle;
+    v.block_generation = generation;
     // Field-by-field copy between the Rust struct and the C++
     // Volume so layout drift can't silently break callers.
     v.bytes_per_sector = bs.bytes_per_sector;
@@ -281,8 +294,8 @@ bool NtfsVolumeIsWritable(const Volume* v)
     // NTFS volumes. Foreign NTFS volumes remain strictly read-only.
     if (!v.read_only)
     {
-        drivers::storage::BlockOwnedRegionAdd(block_handle, 0, drivers::storage::BlockDeviceSectorCount(block_handle),
-                                              "ntfs-owned");
+        (void)drivers::storage::BlockOwnedRegionAddForGeneration(
+            block_handle, generation, 0, drivers::storage::BlockDeviceSectorCount(block_handle), "ntfs-owned");
     }
 
     if (!reusing_slot)
@@ -729,7 +742,7 @@ namespace internal
             if (v.total_sectors != 0 && lba_end > v.total_sectors)
                 return Err{ErrorCode::IoError};
 
-            if (drivers::storage::BlockDeviceRead(v.block_handle, lba, u32(need_sectors), g_data_scratch) < 0)
+            if (VolRead(v, lba, u32(need_sectors), g_data_scratch) < 0)
                 return Err{ErrorCode::IoError};
 
             u64 avail = need_sectors * bps - in_sector;
@@ -1167,7 +1180,7 @@ bool FindVisitor(void* p, const DirEntry& e)
             return Err{ErrorCode::InvalidArgument};
         if (v.total_sectors != 0 && rec_end_lba > v.total_sectors)
             return Err{ErrorCode::IoError};
-        if (drivers::storage::BlockDeviceRead(v.block_handle, rec_lba, sectors_per_record, g_mft_scratch) < 0)
+        if (VolRead(v, rec_lba, sectors_per_record, g_mft_scratch) < 0)
             return Err{ErrorCode::IoError};
     }
 

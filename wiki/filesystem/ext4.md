@@ -100,6 +100,10 @@ roll back, instead of being zero-filled as if it were a hole.
 
 ## Capability / Privilege Surface
 
+A volume keeps the block generation it was probed on and every transfer names
+it, so after the disk behind the handle was replaced it only returns I/O
+errors (see [exFAT](exFAT.md#threading--locking-model)).
+
 Write functions are driver-level and used only by self-tests and host
 tests; every ABI sees these volumes read-only, and nothing outside the
 boot self-tests mounts one.

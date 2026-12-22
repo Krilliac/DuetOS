@@ -44,7 +44,7 @@ struct HostDisk
     u32 write_calls = 0u;
     u32 fail_write_at_call = 0xFFFFFFFFu;
     u32 fail_write_at_call_2 = 0xFFFFFFFFu;
-    u32 generation = 1u; // goes up when the disk is replaced
+    u32 generation = 1u;         // goes up when the disk is replaced
     u64 fail_read_lba = ~u64{0}; // a read covering this sector fails (device error)
     const char* name = "ram0";
 };
