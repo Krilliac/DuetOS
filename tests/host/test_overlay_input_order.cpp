@@ -3536,6 +3536,9 @@ void TestTextModePaintsTheConsole()
         video::SetDisplayMode(video::DisplayMode::Desktop);
         EXPECT_EQ(g.console_paints, on_desktop);
     }
+    // On black: dark ink of a light theme becomes light, any other stays.
+    EXPECT_TRUE(video::TextModeInk(0x000F172Au) == 0x00E8EDF2u && video::TextModeInk(0u) == 0x00E8EDF2u);
+    EXPECT_TRUE(video::TextModeInk(0x00FFA830u) == 0x00FFA830u && video::TextModeInk(0x0080F088u) == 0x0080F088u);
 }
 
 // The theme changes to one without a top strip while its drop-down is open:

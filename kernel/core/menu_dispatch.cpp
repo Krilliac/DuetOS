@@ -242,7 +242,8 @@ void DispatchMenuAction(duetos::u32 action, duetos::u32 ctx, duetos::u32 window_
     case 5: // SWITCH TO TTY
         duetos::drivers::video::SetDisplayMode(duetos::drivers::video::DisplayMode::Tty);
         duetos::drivers::video::ConsoleSetOrigin(16, 16);
-        duetos::drivers::video::ConsoleSetColours(duetos::drivers::video::ThemeCurrent().console_fg, 0x00000000);
+        duetos::drivers::video::ConsoleSetColours(
+            duetos::drivers::video::TextModeInk(duetos::drivers::video::ThemeCurrent().console_fg), 0x00000000);
         break;
     case 7: // NEW TEXT FILE — prompt, then create an empty file on
             // the FAT32 disk root (the user-visible writable volume

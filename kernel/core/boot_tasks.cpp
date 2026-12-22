@@ -3332,8 +3332,8 @@ void KbdReaderTask(void*)
                 duetos::drivers::video::CursorHide();
                 duetos::drivers::video::SetDisplayMode(duetos::drivers::video::DisplayMode::Tty);
                 duetos::drivers::video::ConsoleSetOrigin(16, 16);
-                duetos::drivers::video::ConsoleSetColours(duetos::drivers::video::ThemeCurrent().console_fg,
-                                                          0x00000000);
+                duetos::drivers::video::ConsoleSetColours(
+                    duetos::drivers::video::TextModeInk(duetos::drivers::video::ThemeCurrent().console_fg), 0x00000000);
                 duetos::drivers::video::DesktopCompose(0x00000000, nullptr);
             }
             else

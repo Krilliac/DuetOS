@@ -3668,8 +3668,12 @@ void DesktopCompose(u32 desktop_rgb, const char* banner)
         // reads like a Linux VT. The caller is responsible for
         // re-anchoring the console (ConsoleSetOrigin to (0, 0)
         // or similar) before switching modes.
+        // A composed frame, so the next desktop frame knows which
+        // pixels are the console's and paints all of them over.
+        FramebufferBeginCompose();
         FramebufferClear(0x00000000);
         ConsoleRedraw();
+        FramebufferEndCompose();
         // Push the freshly-painted console to the active backend
         // (virtio-gpu flush). Without this the host display stays
         // at whatever the GPU init painted and the user never

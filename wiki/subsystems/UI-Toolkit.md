@@ -210,7 +210,7 @@ Every place that takes input asks that list:
 | Press beside a flyout | `CloseFlyoutsExceptLocked(on)` | Either button closes it, and still does what it does where it landed |
 | Keys | `KbdReaderTask`: `OverlayKeyboardOwner()` after the sign-in gate | The owner's block; what it does not use is dropped, except the shell's own chords. A Win or Ctrl+Alt chord nobody has is dropped too while an overlay has the keys. Esc closes a flyout. A dialog lets only Ctrl+Alt+O (on-screen keyboard) and Ctrl+Alt+K (lock) through |
 | Key releases | `WindowHeldKeys` (`window_held_keys.h`) | `WM_KEYUP` / `WM_SYSKEYUP` go to the window that got that key's press, once: when the key comes up, or as soon as anything else takes the keyboard. A program hears nothing of a key it did not get |
-| Text mode | `KbdReaderTask`, same owner | Keys go to the console, never to the hidden active window; Ctrl+C interrupts the line there. Text mode shows the console also when the desktop hides it |
+| Text mode | `KbdReaderTask`, same owner | Keys go to the shell that has the console (the user's, else the kernel's), Ctrl+C included, never to the hidden active window. Text mode shows the console also when the desktop hides it |
 | Ctrl+Alt+Del, Ctrl+Shift+Esc | keyboard reader, before all of it | Never blocked by an overlay |
 | `TrackPopupMenu` | `OverlayAllowsProgramPopup` | Refused (returns 0) while the user has anything of the shell's open |
 
@@ -231,6 +231,8 @@ Known limits:
   What opens under it cannot be pressed until it is hidden (Ctrl+Alt+O).
 - A Win32 window that holds the button when a whole-screen surface comes up
   gets no `WM_LBUTTONUP`.
+- Text mode shows the kernel's console. While the user's shell has the keys,
+  its echo and output are on the serial line only.
 - On a layout where Shift changes a key's virtual-key code, letting go of
   Shift before that key delays the key's `WM_KEYUP` until something else
   takes the keyboard.

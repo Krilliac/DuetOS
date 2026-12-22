@@ -560,6 +560,15 @@ struct Theme
 /// theme-switch hotkey is armed).
 const Theme& ThemeCurrent();
 
+/// The console's ink on the black of text mode: the theme's own, unless that
+/// was chosen for a light panel and could not be read here.
+constexpr u32 TextModeInk(u32 console_fg)
+{
+    const u32 luma =
+        (((console_fg >> 16) & 0xFFu) * 77u + ((console_fg >> 8) & 0xFFu) * 150u + (console_fg & 0xFFu) * 29u) >> 8;
+    return luma < 96u ? 0x00E8EDF2u : console_fg;
+}
+
 /// Id of the active theme.
 ThemeId ThemeCurrentId();
 
