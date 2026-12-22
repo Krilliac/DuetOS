@@ -460,8 +460,8 @@ namespace
 {
 
 
-// Remove an attribute by name. No-op if absent.
-void RemoveAttribute(Node* el, const char* name)
+// Remove an attribute by name. Returns whether there was one.
+bool RemoveAttribute(Node* el, const char* name)
 {
     Attr* prev = nullptr;
     for (Attr* a = el->attrs; a; prev = a, a = a->next)
@@ -474,9 +474,10 @@ void RemoveAttribute(Node* el, const char* name)
                 el->attrs = a->next;
             if (el->attrsTail == a)
                 el->attrsTail = prev;
-            return;
+            return true;
         }
     }
+    return false;
 }
 
 // Step up to the parent, or (at a <template>'s inert content fragment root)
@@ -1185,7 +1186,8 @@ Result<JsValue> MRemoveAttribute(Interp& I, const JsValue& recv, const JsValue* 
     if (!nb)
         return IllegalInvocation(I);
     JS_TRY_ASSIGN(js::JsString * name, ArgStr(I, args, argc, 0));
-    RemoveAttribute(nb->node, name->data);
+    if (RemoveAttribute(nb->node, name->data))
+        nb->ctx->domMutated = true; // style, class, hidden ... can all change the picture
     return JsValue::Undefined();
 }
 
