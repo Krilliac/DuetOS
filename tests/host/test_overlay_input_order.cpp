@@ -584,7 +584,7 @@ bool OskHandleMouse(u32 x, u32 y, bool press_edge, bool release_edge)
     }
     return true;
 }
-bool OskToggleWithNotice(bool = true)
+bool OskToggleWithNotice(bool)
 {
     g.osk_visible = !g.osk_visible;
     return g.osk_visible;
@@ -1610,6 +1610,16 @@ bool DrainResolvedDropOnItsLine()
 duetos::drivers::input::PointerLineArbiter line_arbiter{};
 duetos::drivers::input::DeferredPointerPacket<duetos::drivers::input::MousePacket> line_deferred{};
 
+// The span with the packet's buttons starts at the end of the block before it
+// (a tree without the list has them inside the body).
+#ifdef OIO_HAS_SURFACE_LIST
+#define OIO_SPAN_START                                                                                                 \
+    if (false)                                                                                                         \
+    {
+#else
+#define OIO_SPAN_START
+#endif
+
 // One pointer packet through the mouse reader's loop body. Bit 0 of
 // `buttons` is the left button, bit 1 the right one.
 void Packet(u32 cx_in, u32 cy_in, u8 buttons, int wheel = 0)
@@ -1627,42 +1637,39 @@ void Packet(u32 cx_in, u32 cy_in, u8 buttons, int wheel = 0)
     // clang-format off
     for (int once = 0; once < 1; ++once)
     {
-#ifdef OIO_HAS_SURFACE_LIST
-        if (false)
-        {
-#endif
+        OIO_SPAN_START
 #include "oio_reader_buttons.inc"
 #include "oio_reader_body.inc"
     }
-        // clang-format on
-    }
+    // clang-format on
+}
 
-    enum : u8
-    {
-        kPlain = 0,
-        kMeta = 1,
-        kCtrl = 2,
-        kAlt = 4,
-    };
+enum : u8
+{
+    kPlain = 0,
+    kMeta = 1,
+    kCtrl = 2,
+    kAlt = 4,
+};
 
-    // One key through the keyboard reader, from the drag-and-drop branch to the
-    // app chords, and the two hotkeys. True when it got no further: false is a
-    // key for the active window.
-    bool KeyWith(u16 code, u8 mods)
+// One key through the keyboard reader, from the drag-and-drop branch to the
+// app chords, and the two hotkeys. True when it got no further: false is a
+// key for the active window.
+bool KeyWith(u16 code, u8 mods)
+{
+    const struct
     {
-        const struct
-        {
-            u16 code;
-            u8 modifiers;
-            bool is_release;
-        } ev{code, 0, false};
-        const bool meta = (mods & kMeta) != 0;
-        const bool ctrl = (mods & kCtrl) != 0;
-        const bool alt = (mods & kAlt) != 0;
-        const bool shift = false;
-        bool taken = true;
-        (void)DrainResolvedDialogOnItsLine();
-        // clang-format off
+        u16 code;
+        u8 modifiers;
+        bool is_release;
+    } ev{code, 0, false};
+    const bool meta = (mods & kMeta) != 0;
+    const bool ctrl = (mods & kCtrl) != 0;
+    const bool alt = (mods & kAlt) != 0;
+    const bool shift = false;
+    bool taken = true;
+    (void)DrainResolvedDialogOnItsLine();
+    // clang-format off
     for (int once = 0; once < 1; ++once)
     {
 #include "oio_key_owner.inc"
@@ -1671,31 +1678,31 @@ void Packet(u32 cx_in, u32 cy_in, u8 buttons, int wheel = 0)
 #include "oio_osk_chord.inc"
         taken = false;
     }
-        // clang-format on
-        return taken;
-    }
-    bool Key(u16 code, bool meta = false, bool ctrl_alt = false)
-    {
-        return KeyWith(code, static_cast<u8>((meta ? kMeta : 0) | (ctrl_alt ? (kCtrl | kAlt) : 0)));
-    }
-    void OskTypes(u16 code)
-    {
-        (void)Key(code);
-    }
+    // clang-format on
+    return taken;
+}
+bool Key(u16 code, bool meta = false, bool ctrl_alt = false)
+{
+    return KeyWith(code, static_cast<u8>((meta ? kMeta : 0) | (ctrl_alt ? (kCtrl | kAlt) : 0)));
+}
+void OskTypes(u16 code)
+{
+    (void)Key(code);
+}
 
-    void Reset()
-    {
-        g = {};
-        g_login.active = false;
-        g_last_x = 0;
-        g_last_y = 0;
-        g_osk_sink = &OskTypes;
-        line_arbiter = {};
-        drag.active = false;
-        resize.active = false;
-        sb_drag.active = false;
+void Reset()
+{
+    g = {};
+    g_login.active = false;
+    g_last_x = 0;
+    g_last_y = 0;
+    g_osk_sink = &OskTypes;
+    line_arbiter = {};
+    drag.active = false;
+    resize.active = false;
+    sb_drag.active = false;
 #ifdef OIO_HAS_SURFACE_LIST
-        pointer = {};
+    pointer = {};
 #else
     prev_left = false;
     prev_right = false;
@@ -1704,1007 +1711,1007 @@ void Packet(u32 cx_in, u32 cy_in, u8 buttons, int wheel = 0)
     shell_right_press = {};
     below_right_press = {};
 #endif
+}
+
+// video-ui-2: a tap on an on-screen key that lies over the start menu.
+void TestTheOnScreenKeyboardIsAskedBeforeWhatLiesUnderIt()
+{
+    // Over "Shut down" in the Duet start menu.
+    Reset();
+    g.duet_open = true;
+    g.osk_visible = true;
+    Packet(553, 669, 1);
+    EXPECT_EQ(g.osk_presses, 1u);
+    EXPECT_EQ(g.duet_presses, 0u);
+    EXPECT_EQ(g.duet_actions, 0u);
+    EXPECT_TRUE(g.duet_open);
+    Packet(553, 669, 0);
+    EXPECT_EQ(g.osk_releases, 1u);
+    EXPECT_TRUE(g.duet_open);
+    // The wheel over the keyboard does not scroll the list under it.
+    Packet(553, 669, 0, 1);
+    EXPECT_EQ(g.duet_wheels, 0u);
+    // Control: the same button, not covered, is the menu's.
+    g.osk_visible = false;
+    Packet(553, 669, 1);
+    EXPECT_EQ(g.duet_presses, 1u);
+    EXPECT_EQ(g.duet_actions, 1u);
+
+    // Over a row of the Aero start menu.
+    Reset();
+    g.aero_open = true;
+    g.osk_visible = true;
+    Packet(200, 610, 1);
+    EXPECT_EQ(g.osk_presses, 1u);
+    EXPECT_EQ(g.aero_presses, 0u);
+    EXPECT_EQ(g.aero_actions, 0u);
+    EXPECT_TRUE(g.aero_open);
+
+    // With the console down: the key is typed, the console stays.
+    Reset();
+    g.quake_open = true;
+    g.osk_visible = true;
+    Packet(400, 600, 1);
+    EXPECT_EQ(g.osk_presses, 1u);
+    EXPECT_EQ(g.quake_presses, 0u);
+    EXPECT_TRUE(g.quake_open);
+}
+
+// video-ui-3: the console drawn over the start menu owns keys and clicks.
+void TestTheConsoleIsAskedBeforeTheStartMenuUnderIt()
+{
+    Reset();
+    g.duet_open = true;
+    g.quake_open = true;
+    EXPECT_TRUE(Key('h'));
+    EXPECT_TRUE(Key('i'));
+    EXPECT_TRUE(g.quake_line == "hi");
+    EXPECT_TRUE(g.duet_query.empty());
+    EXPECT_TRUE(Key(kKeyEnter));
+    EXPECT_EQ(g.quake_submits, 1u);
+    EXPECT_EQ(g.duet_actions, 0u);
+    // A click on the console, over the menu's search field.
+    Packet(300, 270, 1);
+    EXPECT_EQ(g.quake_presses, 1u);
+    EXPECT_EQ(g.duet_presses, 0u);
+    EXPECT_TRUE(g.duet_open);
+}
+
+// video-ui-3: the two are not left open together in the first place.
+void TestTheConsoleAndTheLaunchersCloseEachOther()
+{
+    // Win+` with the start menu open.
+    Reset();
+    g.duet_open = true;
+    EXPECT_TRUE(Key('`', true));
+    EXPECT_TRUE(g.quake_open);
+    EXPECT_FALSE(g.duet_open);
+    // Win+` again closes the console and opens nothing.
+    EXPECT_TRUE(Key('`', true));
+    EXPECT_FALSE(g.quake_open);
+    EXPECT_FALSE(g.duet_open);
+
+    Reset();
+    g.aero_open = true;
+    g.launcher_open = true;
+    g.popup_open = true;
+    EXPECT_TRUE(Key('`', true));
+    EXPECT_TRUE(g.quake_open);
+    EXPECT_FALSE(g.aero_open);
+    EXPECT_FALSE(g.launcher_open);
+    EXPECT_FALSE(g.popup_open);
+
+    // Ctrl+Esc with the console down.
+    Reset();
+    g.quake_open = true;
+    StartMenuToggleLocked();
+    EXPECT_TRUE(g.duet_open);
+    EXPECT_FALSE(g.quake_open);
+
+    Reset();
+    g.aero_theme = true;
+    g.quake_open = true;
+    StartMenuToggleLocked();
+    EXPECT_TRUE(g.aero_open);
+    EXPECT_FALSE(g.quake_open);
+
+    // Anything that opens through the closer (Quick Launcher, palette).
+    Reset();
+    g.quake_open = true;
+    CloseOverlaysForQuickLauncher();
+    EXPECT_FALSE(g.quake_open);
+}
+
+// video-ui-5: a native app under an open start menu.
+void TestNothingBelowAnOverlaySeesThePointer()
+{
+    // A press on the search field keeps the menu open; the pointer then
+    // moves a pixel with the button held, and comes up.
+    Reset();
+    g.duet_open = true;
+    Packet(300, 270, 0);
+    Packet(300, 270, 1);
+    Packet(301, 270, 1);
+    Packet(301, 270, 0);
+    EXPECT_TRUE(g.duet_open);
+    EXPECT_EQ(g.app_presses, 0u);
+    EXPECT_EQ(g.app_releases, 0u);
+    EXPECT_EQ(g.app_masks.size(), static_cast<size_t>(0));
+
+    // A press that closes the menu (a tile) is still the menu's until the
+    // button comes up; after that the app has the pointer again.
+    Reset();
+    g.duet_open = true;
+    Packet(540, 660, 1);
+    EXPECT_FALSE(g.duet_open);
+    Packet(541, 660, 1);
+    Packet(542, 660, 1);
+    EXPECT_EQ(g.app_presses, 0u);
+    Packet(542, 660, 0);
+    EXPECT_EQ(g.app_presses, 0u);
+    EXPECT_EQ(g.app_releases, 0u);
+    Packet(543, 660, 0);
+    EXPECT_EQ(g.app_masks.size(), static_cast<size_t>(1));
+    Packet(543, 660, 1);
+    EXPECT_EQ(g.app_presses, 1u);
+    Packet(543, 660, 0);
+    EXPECT_EQ(g.app_releases, 1u);
+
+    // Control: no overlay, the app gets its click on the first packet.
+    Reset();
+    Packet(700, 100, 1);
+    Packet(700, 100, 0);
+    EXPECT_EQ(g.app_presses, 1u);
+    EXPECT_EQ(g.app_releases, 1u);
+
+    // An app that got its press before the menu opened (Ctrl+Esc with the
+    // button held) is not left holding it: the release still arrives, and
+    // nothing after it.
+    Reset();
+    Packet(700, 100, 1);
+    g.duet_open = true;
+    Packet(701, 100, 1);
+    Packet(701, 100, 0);
+    EXPECT_EQ(g.app_presses, 1u);
+    EXPECT_EQ(g.app_releases, 1u);
+    const size_t packets_seen = g.app_masks.size();
+    Packet(702, 100, 0);
+    EXPECT_EQ(g.app_masks.size(), packets_seen);
+
+    // The console and the on-screen keyboard hide what they cover, and
+    // only that.
+    Reset();
+    g.quake_open = true;
+    g.osk_visible = true;
+    Packet(300, 100, 0); // over the console
+    Packet(400, 600, 0); // over the keyboard
+    EXPECT_EQ(g.app_masks.size(), static_cast<size_t>(0));
+    Packet(950, 400, 0); // beside both
+    EXPECT_EQ(g.app_masks.size(), static_cast<size_t>(1));
+}
+
+// UX-1: the Control Center is drawn under the on-screen keyboard too. A tap
+// on a visible key fired the toggle hidden under it ("Guard": enforce ->
+// advisory under Bksp at 1280x800), and a tap on any other key closed it.
+void TestAKeyOverTheControlCenterIsTheKeyboards()
+{
+    Reset();
+    g.cc_open = true;
+    g.osk_visible = true;
+    Packet(740, 580, 1); // inside the Guard toggle and inside the keyboard
+    EXPECT_EQ(g.osk_presses, 1u);
+    EXPECT_EQ(g.cc_presses, 0u);
+    EXPECT_EQ(g.cc_actions, 0u);
+    EXPECT_FALSE(g.cc_pending);
+    EXPECT_TRUE(g.cc_open);
+    Packet(740, 580, 0);
+    EXPECT_EQ(g.osk_releases, 1u);
+    EXPECT_TRUE(g.cc_open);
+    // A key away from the panel does not close it either.
+    Packet(400, 600, 1);
+    Packet(400, 600, 0);
+    EXPECT_EQ(g.osk_presses, 2u);
+    EXPECT_TRUE(g.cc_open);
+
+    // A slider drag that began on the panel is the panel's until the button
+    // comes up, over the keyboard as well.
+    Packet(730, 426, 1);
+    EXPECT_TRUE(g.cc_dragging);
+    Packet(730, 500, 1);
+    EXPECT_EQ(g.cc_drag_moves, 1u);
+    Packet(730, 500, 0);
+    EXPECT_EQ(g.cc_drag_releases, 1u);
+    EXPECT_FALSE(g.cc_dragging);
+    EXPECT_EQ(g.osk_presses, 2u);
+
+    // Control: the same toggle, not covered.
+    g.osk_visible = false;
+    Packet(740, 580, 1);
+    EXPECT_EQ(g.cc_actions, 1u);
+    Packet(740, 580, 0);
+    // And a press beside the panel closes it.
+    Packet(100, 100, 1);
+    EXPECT_FALSE(g.cc_open);
+}
+
+// rv-1: the other two blocks the reader asks before the keyboard.
+void TestAKeyOverTheSwitcherOrTheSnapGridIsTheKeyboards()
+{
+    Reset();
+    g.alttab_open = true;
+    g.osk_visible = true;
+    Packet(250, 500, 1); // a card of the Alt+Tab HUD, under a key
+    EXPECT_EQ(g.osk_presses, 1u);
+    EXPECT_EQ(g.hud_switches, 0u);
+    EXPECT_TRUE(g.alttab_open);
+    Packet(250, 500, 0);
+    Packet(850, 600, 1); // a key beside the HUD: it is not dismissed
+    EXPECT_TRUE(g.alttab_open);
+    Packet(850, 600, 0);
+    g.osk_visible = false;
+    Packet(250, 500, 1);
+    EXPECT_EQ(g.hud_switches, 1u);
+    Packet(250, 500, 0);
+
+    Reset();
+    g.snap_open = true;
+    g.osk_visible = true;
+    Packet(400, 600, 1);
+    EXPECT_EQ(g.osk_presses, 1u);
+    EXPECT_EQ(g.snap_clicks, 0u);
+    // It is a hover popover, and the pointer left it.
+    EXPECT_FALSE(g.snap_open);
+}
+
+// rv-3, sv-2: the right button follows the paint order as well.
+void TestARightPressOnAnOverlayIsNotForWhatLiesUnderIt()
+{
+    // On the keyboard: no context menu for the desktop behind it, and an
+    // open start menu is not dismissed.
+    Reset();
+    g.osk_visible = true;
+    g.duet_open = true;
+    Packet(400, 600, 2);
+    Packet(400, 600, 0);
+    EXPECT_EQ(g.context_menus, 0u);
+    EXPECT_FALSE(g.popup_open);
+    EXPECT_TRUE(g.duet_open);
+
+    // On the console.
+    Reset();
+    g.quake_open = true;
+    Packet(300, 100, 2);
+    Packet(300, 100, 0);
+    EXPECT_EQ(g.context_menus, 0u);
+    EXPECT_TRUE(g.quake_open);
+
+    // On the Control Center.
+    Reset();
+    g.cc_open = true;
+    Packet(900, 600, 2);
+    Packet(900, 600, 0);
+    EXPECT_EQ(g.context_menus, 0u);
+
+    // The Aero start menu is dismissed like the Duet one.
+    Reset();
+    g.aero_open = true;
+    Packet(900, 100, 2);
+    Packet(900, 100, 0);
+    EXPECT_FALSE(g.aero_open);
+    EXPECT_EQ(g.context_menus, 0u);
+
+    // Control: on the bare desktop the menu opens; and the console, which
+    // is never left up with another overlay, closes for it.
+    Reset();
+    g.quake_open = true;
+    Packet(950, 400, 2);
+    Packet(950, 400, 0);
+    EXPECT_EQ(g.context_menus, 1u);
+    EXPECT_FALSE(g.quake_open);
+}
+
+// rv-2: a PE window that got the press keeps the gesture over the keyboard
+// and the console, and above all gets its WM_LBUTTONUP.
+void TestAWindowKeepsItsPressOverAnOverlay()
+{
+    Reset();
+    g.pe_window = true;
+    g.osk_visible = true;
+    Packet(100, 300, 0);
+    Packet(100, 300, 1);
+    Packet(200, 400, 1);
+    Packet(300, 500, 1); // over the keyboard from here on
+    Packet(400, 600, 1);
+    Packet(400, 600, 0);
+    EXPECT_EQ(g.pe_downs, 1u);
+    EXPECT_EQ(g.pe_ups, 1u);
+    EXPECT_EQ(g.pe_moves, 4u); // the approach and the three held moves
+    EXPECT_EQ(g.osk_presses, 0u);
+    // The gesture is over: the window is hidden there again.
+    const u32 moves_seen = g.pe_moves;
+    Packet(410, 600, 0);
+    EXPECT_EQ(g.pe_moves, moves_seen);
+    // A press that starts on the keyboard was never the window's.
+    Packet(410, 600, 1);
+    Packet(100, 300, 1);
+    Packet(100, 300, 0);
+    EXPECT_EQ(g.pe_downs, 1u);
+    EXPECT_EQ(g.pe_ups, 1u);
+    // A right press on the keyboard is not posted to the window under it.
+    Packet(400, 600, 2);
+    Packet(400, 600, 0);
+    EXPECT_EQ(g.pe_right_downs, 0u);
+}
+
+// rv2-1, sv2-1: the flyouts are drawn over the popup layer. With the calendar
+// open over a context menu, a press on a calendar day fired the menu row
+// hidden under it ("List windows", "Cycle theme"; "Close" for a window menu).
+void TestAPressOnAFlyoutIsNotForThePopupUnderIt()
+{
+    Reset();
+    g.cal_open = true;
+    g.popup_open = true;
+    Packet(800, 520, 0);
+    Packet(800, 520, 1); // inside the calendar, over a row of the menu
+    Packet(800, 520, 0);
+    EXPECT_EQ(g.menu_actions, 0u);
+    EXPECT_TRUE(g.popup_open);
+    EXPECT_EQ(g.cal_presses, 1u);
+    EXPECT_TRUE(g.cal_open);
+    EXPECT_EQ(g.chrome_presses, 0u);
+    EXPECT_EQ(g.app_presses, 0u);
+    // Control: a row the calendar does not cover fires.
+    Packet(800, 600, 1);
+    Packet(800, 600, 0);
+    EXPECT_EQ(g.menu_actions, 1u);
+    EXPECT_FALSE(g.popup_open);
+    EXPECT_EQ(g.cal_presses, 1u);
+
+    // The Quick Launcher is on the popup layer as well.
+    Reset();
+    g.cal_open = true;
+    g.launcher_open = true;
+    Packet(800, 520, 1);
+    Packet(800, 520, 0);
+    EXPECT_EQ(g.launcher_presses, 0u);
+    EXPECT_TRUE(g.launcher_open);
+    EXPECT_EQ(g.cal_presses, 1u);
+    Packet(300, 300, 1); // beside the calendar: the launcher's press
+    Packet(300, 300, 0);
+    EXPECT_EQ(g.launcher_presses, 1u);
+
+    // The keyboard is over both: its key gets the press, the calendar and
+    // the menu get nothing and stay.
+    Reset();
+    g.cal_open = true;
+    g.popup_open = true;
+    g.osk_visible = true;
+    Packet(800, 520, 1);
+    Packet(800, 520, 0);
+    EXPECT_EQ(g.osk_presses, 1u);
+    EXPECT_EQ(g.cal_presses, 0u);
+    EXPECT_EQ(g.menu_actions, 0u);
+    EXPECT_TRUE(g.popup_open);
+    EXPECT_TRUE(g.cal_open);
+}
+
+// sv2-2: a press on a flyout where the flyout has no control of its own (the
+// body of the network panel) went on to the window under it: a title bar
+// began a drag, a close box closed the window.
+void TestAPressOnAFlyoutBodyStaysWithTheFlyout()
+{
+    Reset();
+    g.net_open = true;
+    Packet(800, 200, 0);
+    Packet(800, 200, 1);
+    EXPECT_EQ(g.chrome_presses, 0u);
+    EXPECT_EQ(g.app_presses, 0u);
+    // The button is still down when the pointer leaves the panel: that is
+    // not a fresh press in the app beside it.
+    Packet(600, 200, 1);
+    EXPECT_EQ(g.app_presses, 0u);
+    EXPECT_EQ(g.chrome_presses, 0u);
+    Packet(600, 200, 0);
+    EXPECT_EQ(g.app_releases, 0u);
+    // The same body with a PE window under it: no WM_LBUTTONDOWN either.
+    g.pe_window = true;
+    Packet(800, 200, 1);
+    Packet(800, 200, 0);
+    EXPECT_EQ(g.pe_downs, 0u);
+    EXPECT_EQ(g.pe_ups, 0u);
+    // Control: beside the panel the press is the window's.
+    Packet(600, 200, 1);
+    Packet(600, 200, 0);
+    EXPECT_EQ(g.chrome_presses, 1u);
+    EXPECT_EQ(g.pe_downs, 1u);
+    EXPECT_EQ(g.pe_ups, 1u);
+}
+
+// rv2-3, sv2-6: the right button's press has an owner until it comes up, as
+// the left one's has.
+void TestTheRightButtonKeepsItsOwnerToo()
+{
+    // A window that got WM_RBUTTONDOWN gets WM_RBUTTONUP (and with it
+    // WM_CONTEXTMENU) when the button comes up over the keyboard.
+    Reset();
+    g.pe_window = true;
+    g.osk_visible = true;
+    Packet(100, 300, 0);
+    Packet(100, 300, 2);
+    Packet(400, 600, 2);
+    Packet(400, 600, 0);
+    EXPECT_EQ(g.pe_right_downs, 1u);
+    EXPECT_EQ(g.pe_right_ups, 1u);
+    EXPECT_EQ(g.osk_presses, 0u);
+    EXPECT_EQ(g.context_menus, 0u);
+
+    // A right press on the keyboard was never the window's: no release for
+    // it when the button comes up over the window.
+    Reset();
+    g.pe_window = true;
+    g.osk_visible = true;
+    Packet(400, 600, 2);
+    Packet(100, 300, 2);
+    Packet(100, 300, 0);
+    EXPECT_EQ(g.pe_right_downs, 0u);
+    EXPECT_EQ(g.pe_right_ups, 0u);
+
+    // A right click that only dismissed the start menu is not a context
+    // menu request to the program behind it.
+    Reset();
+    g.pe_window = true;
+    g.duet_open = true;
+    Packet(900, 100, 2);
+    EXPECT_FALSE(g.duet_open);
+    Packet(900, 100, 0);
+    EXPECT_EQ(g.pe_right_downs, 0u);
+    EXPECT_EQ(g.pe_right_ups, 0u);
+
+    // Each button on its own: the left button is down on the window, the
+    // right one clicks a key. The window keeps its left release and gets
+    // nothing of the right button.
+    Reset();
+    g.pe_window = true;
+    g.osk_visible = true;
+    Packet(100, 300, 1);
+    Packet(400, 600, 1);
+    Packet(400, 600, 3);
+    Packet(400, 600, 1);
+    Packet(400, 600, 0);
+    EXPECT_EQ(g.pe_downs, 1u);
+    EXPECT_EQ(g.pe_ups, 1u);
+    EXPECT_EQ(g.pe_right_downs, 0u);
+    EXPECT_EQ(g.pe_right_ups, 0u);
+    // And the other way round: right held by the window, left taps a key.
+    Reset();
+    g.pe_window = true;
+    g.osk_visible = true;
+    Packet(100, 300, 2);
+    Packet(400, 600, 2);
+    Packet(400, 600, 3);
+    Packet(400, 600, 2);
+    Packet(400, 600, 0);
+    EXPECT_EQ(g.osk_presses, 1u);
+    EXPECT_EQ(g.pe_downs, 0u);
+    EXPECT_EQ(g.pe_ups, 0u);
+    EXPECT_EQ(g.pe_right_downs, 1u);
+    EXPECT_EQ(g.pe_right_ups, 1u);
+
+    // Control: a plain right click on the window.
+    Reset();
+    g.pe_window = true;
+    Packet(100, 300, 2);
+    Packet(100, 300, 0);
+    EXPECT_EQ(g.pe_right_downs, 1u);
+    EXPECT_EQ(g.pe_right_ups, 1u);
+    // A second click decides afresh after one the shell took.
+    g.duet_open = true;
+    Packet(100, 300, 2);
+    Packet(100, 300, 0);
+    Packet(100, 300, 2);
+    Packet(100, 300, 0);
+    EXPECT_EQ(g.pe_right_downs, 2u);
+    EXPECT_EQ(g.pe_right_ups, 2u);
+}
+
+// ---- the modal dialog across a change of user ------------------------------
+struct DialogLog
+{
+    u32 ok = 0;
+    u32 cancel = 0;
+    std::string text;
+    bool owner_busy = false; // the opener's own "a dialog of mine is up" flag (Files: g_rename_active)
+};
+DialogLog g_dialog_log;
+
+void OnRenameResult(video::DialogResult r, const char* text, void*)
+{
+    g_dialog_log.owner_busy = false;
+    if (r == video::DialogResult::Ok)
+    {
+        ++g_dialog_log.ok;
+        g_dialog_log.text = (text != nullptr) ? text : "";
     }
-
-    // video-ui-2: a tap on an on-screen key that lies over the start menu.
-    void TestTheOnScreenKeyboardIsAskedBeforeWhatLiesUnderIt()
+    else
     {
-        // Over "Shut down" in the Duet start menu.
-        Reset();
-        g.duet_open = true;
-        g.osk_visible = true;
-        Packet(553, 669, 1);
-        EXPECT_EQ(g.osk_presses, 1u);
-        EXPECT_EQ(g.duet_presses, 0u);
-        EXPECT_EQ(g.duet_actions, 0u);
-        EXPECT_TRUE(g.duet_open);
-        Packet(553, 669, 0);
-        EXPECT_EQ(g.osk_releases, 1u);
-        EXPECT_TRUE(g.duet_open);
-        // The wheel over the keyboard does not scroll the list under it.
-        Packet(553, 669, 0, 1);
-        EXPECT_EQ(g.duet_wheels, 0u);
-        // Control: the same button, not covered, is the menu's.
-        g.osk_visible = false;
-        Packet(553, 669, 1);
-        EXPECT_EQ(g.duet_presses, 1u);
-        EXPECT_EQ(g.duet_actions, 1u);
-
-        // Over a row of the Aero start menu.
-        Reset();
-        g.aero_open = true;
-        g.osk_visible = true;
-        Packet(200, 610, 1);
-        EXPECT_EQ(g.osk_presses, 1u);
-        EXPECT_EQ(g.aero_presses, 0u);
-        EXPECT_EQ(g.aero_actions, 0u);
-        EXPECT_TRUE(g.aero_open);
-
-        // With the console down: the key is typed, the console stays.
-        Reset();
-        g.quake_open = true;
-        g.osk_visible = true;
-        Packet(400, 600, 1);
-        EXPECT_EQ(g.osk_presses, 1u);
-        EXPECT_EQ(g.quake_presses, 0u);
-        EXPECT_TRUE(g.quake_open);
+        ++g_dialog_log.cancel;
+        video::NotifyShow("rename cancelled"); // files.cpp OnFat32RenameDialogResult
     }
+}
 
-    // video-ui-3: the console drawn over the start menu owns keys and clicks.
-    void TestTheConsoleIsAskedBeforeTheStartMenuUnderIt()
+void DialogReset()
+{
+    Reset();
+    video::g_state = {};
+    video::g_pending = {};
+    g_login = {};
+    g_generation = 1;
+    g_other_hooks_run = 0;
+    g_dialog_log = {};
+}
+
+// The kbd reader's dialog branch: the key, then (outside the compositor
+// lock, and never while the gate is up) the drain.
+void DialogKey(u16 code)
+{
+    (void)video::DialogFeedKey(code, false, 0);
+    if (code >= 0x20 && code <= 0x7E)
     {
-        Reset();
-        g.duet_open = true;
-        g.quake_open = true;
-        EXPECT_TRUE(Key('h'));
-        EXPECT_TRUE(Key('i'));
-        EXPECT_TRUE(g.quake_line == "hi");
-        EXPECT_TRUE(g.duet_query.empty());
-        EXPECT_TRUE(Key(kKeyEnter));
-        EXPECT_EQ(g.quake_submits, 1u);
-        EXPECT_EQ(g.duet_actions, 0u);
-        // A click on the console, over the menu's search field.
-        Packet(300, 270, 1);
-        EXPECT_EQ(g.quake_presses, 1u);
-        EXPECT_EQ(g.duet_presses, 0u);
-        EXPECT_TRUE(g.duet_open);
+        (void)video::DialogFeedChar(static_cast<char>(code));
     }
+}
 
-    // video-ui-3: the two are not left open together in the first place.
-    void TestTheConsoleAndTheLaunchersCloseEachOther()
+void AliceFillsInARenameBox()
+{
+    EXPECT_TRUE(video::InputBoxOpen("RENAME", "Enter new name:", "REPORT.TXT", &OnRenameResult, nullptr));
+    g_dialog_log.owner_busy = true;
+    for (const char* c = ".HACKED"; *c != '\0'; ++c)
     {
-        // Win+` with the start menu open.
-        Reset();
-        g.duet_open = true;
-        EXPECT_TRUE(Key('`', true));
-        EXPECT_TRUE(g.quake_open);
-        EXPECT_FALSE(g.duet_open);
-        // Win+` again closes the console and opens nothing.
-        EXPECT_TRUE(Key('`', true));
-        EXPECT_FALSE(g.quake_open);
-        EXPECT_FALSE(g.duet_open);
-
-        Reset();
-        g.aero_open = true;
-        g.launcher_open = true;
-        g.popup_open = true;
-        EXPECT_TRUE(Key('`', true));
-        EXPECT_TRUE(g.quake_open);
-        EXPECT_FALSE(g.aero_open);
-        EXPECT_FALSE(g.launcher_open);
-        EXPECT_FALSE(g.popup_open);
-
-        // Ctrl+Esc with the console down.
-        Reset();
-        g.quake_open = true;
-        StartMenuToggleLocked();
-        EXPECT_TRUE(g.duet_open);
-        EXPECT_FALSE(g.quake_open);
-
-        Reset();
-        g.aero_theme = true;
-        g.quake_open = true;
-        StartMenuToggleLocked();
-        EXPECT_TRUE(g.aero_open);
-        EXPECT_FALSE(g.quake_open);
-
-        // Anything that opens through the closer (Quick Launcher, palette).
-        Reset();
-        g.quake_open = true;
-        CloseOverlaysForQuickLauncher();
-        EXPECT_FALSE(g.quake_open);
+        DialogKey(static_cast<u16>(*c));
     }
+}
 
-    // video-ui-5: a native app under an open start menu.
-    void TestNothingBelowAnOverlaySeesThePointer()
-    {
-        // A press on the search field keeps the menu open; the pointer then
-        // moves a pixel with the button held, and comes up.
-        Reset();
-        g.duet_open = true;
-        Packet(300, 270, 0);
-        Packet(300, 270, 1);
-        Packet(301, 270, 1);
-        Packet(301, 270, 0);
-        EXPECT_TRUE(g.duet_open);
-        EXPECT_EQ(g.app_presses, 0u);
-        EXPECT_EQ(g.app_releases, 0u);
-        EXPECT_EQ(g.app_masks.size(), static_cast<size_t>(0));
+bool DialogMemoryHolds(const char* needle)
+{
+    const std::string live(video::g_state.input_buf, sizeof(video::g_state.input_buf));
+    const std::string queued(video::g_pending.input_buf, sizeof(video::g_pending.input_buf));
+    return live.find(needle) != std::string::npos || queued.find(needle) != std::string::npos;
+}
 
-        // A press that closes the menu (a tile) is still the menu's until the
-        // button comes up; after that the app has the pointer again.
-        Reset();
-        g.duet_open = true;
-        Packet(540, 660, 1);
-        EXPECT_FALSE(g.duet_open);
-        Packet(541, 660, 1);
-        Packet(542, 660, 1);
-        EXPECT_EQ(g.app_presses, 0u);
-        Packet(542, 660, 0);
-        EXPECT_EQ(g.app_presses, 0u);
-        EXPECT_EQ(g.app_releases, 0u);
-        Packet(543, 660, 0);
-        EXPECT_EQ(g.app_masks.size(), static_cast<size_t>(1));
-        Packet(543, 660, 1);
-        EXPECT_EQ(g.app_presses, 1u);
-        Packet(543, 660, 0);
-        EXPECT_EQ(g.app_releases, 1u);
+// The next account signs in: the session changes and the desktop is handed over.
+void BobSignsIn()
+{
+    ++g_generation;
+    ScrubDesktopAppState();
+    LoginActiveStore(false);
+}
 
-        // Control: no overlay, the app gets its click on the first packet.
-        Reset();
-        Packet(700, 100, 1);
-        Packet(700, 100, 0);
-        EXPECT_EQ(g.app_presses, 1u);
-        EXPECT_EQ(g.app_releases, 1u);
+// rest-1, kernel-core-1: nothing a user typed waits behind the gate.
+void TestTheGateEndsAnOpenDialog()
+{
+    DialogReset();
+    AliceFillsInARenameBox();
+    g.quake_open = true; // rest-5: the console is an overlay too
+    LoginStart(LoginMode::Gui);
+    EXPECT_FALSE(video::DialogIsActive());
+    EXPECT_FALSE(g.quake_open);
+    EXPECT_FALSE(DialogMemoryHolds("HACKED"));
+    BobSignsIn();
+    DialogKey(kKeyEnter);
+    (void)video::DialogDrainResolved();
+    EXPECT_EQ(g_dialog_log.ok, 0u);
+    EXPECT_TRUE(g_dialog_log.text.empty());
+    // The opener heard "cancel", so its own state is not stuck ...
+    EXPECT_EQ(g_dialog_log.cancel, 1u);
+    EXPECT_FALSE(g_dialog_log.owner_busy);
+    // ... and the next dialog opens.
+    EXPECT_TRUE(video::InputBoxOpen("RENAME", "Enter new name:", "A.TXT", &OnRenameResult, nullptr));
 
-        // An app that got its press before the menu opened (Ctrl+Esc with the
-        // button held) is not left holding it: the release still arrives, and
-        // nothing after it.
-        Reset();
-        Packet(700, 100, 1);
-        g.duet_open = true;
-        Packet(701, 100, 1);
-        Packet(701, 100, 0);
-        EXPECT_EQ(g.app_presses, 1u);
-        EXPECT_EQ(g.app_releases, 1u);
-        const size_t packets_seen = g.app_masks.size();
-        Packet(702, 100, 0);
-        EXPECT_EQ(g.app_masks.size(), packets_seen);
+    // A confirm box with OK focused is cancelled as well, never confirmed.
+    DialogReset();
+    EXPECT_TRUE(video::MessageBoxOpen("DELETE", "Delete REPORT.TXT?", &OnRenameResult, nullptr, nullptr, nullptr));
+    LoginStart(LoginMode::Tty);
+    EXPECT_FALSE(video::DialogIsActive());
+    BobSignsIn();
+    DialogKey(kKeyEnter);
+    (void)video::DialogDrainResolved();
+    EXPECT_EQ(g_dialog_log.ok, 0u);
+    EXPECT_EQ(g_dialog_log.cancel, 1u);
+}
 
-        // The console and the on-screen keyboard hide what they cover, and
-        // only that.
-        Reset();
-        g.quake_open = true;
-        g.osk_visible = true;
-        Packet(300, 100, 0); // over the console
-        Packet(400, 600, 0); // over the keyboard
-        EXPECT_EQ(g.app_masks.size(), static_cast<size_t>(0));
-        Packet(950, 400, 0); // beside both
-        EXPECT_EQ(g.app_masks.size(), static_cast<size_t>(1));
-    }
+// Enter was pressed, but the lock came before the reader ran the callback:
+// the answer must not run in the next session either.
+void TestTheGateCancelsAnAnswerThatHasNotRunYet()
+{
+    DialogReset();
+    AliceFillsInARenameBox();
+    DialogKey(kKeyEnter);
+    LoginStart(LoginMode::Gui);
+    EXPECT_FALSE(DialogMemoryHolds("HACKED"));
+    BobSignsIn();
+    (void)video::DialogDrainResolved();
+    EXPECT_EQ(g_dialog_log.ok, 0u);
+    EXPECT_EQ(g_dialog_log.cancel, 1u);
+    EXPECT_TRUE(g_dialog_log.text.empty());
+}
 
-    // UX-1: the Control Center is drawn under the on-screen keyboard too. A tap
-    // on a visible key fired the toggle hidden under it ("Guard": enforce ->
-    // advisory under Bksp at 1280x800), and a tap on any other key closed it.
-    void TestAKeyOverTheControlCenterIsTheKeyboards()
-    {
-        Reset();
-        g.cc_open = true;
-        g.osk_visible = true;
-        Packet(740, 580, 1); // inside the Guard toggle and inside the keyboard
-        EXPECT_EQ(g.osk_presses, 1u);
-        EXPECT_EQ(g.cc_presses, 0u);
-        EXPECT_EQ(g.cc_actions, 0u);
-        EXPECT_FALSE(g.cc_pending);
-        EXPECT_TRUE(g.cc_open);
-        Packet(740, 580, 0);
-        EXPECT_EQ(g.osk_releases, 1u);
-        EXPECT_TRUE(g.cc_open);
-        // A key away from the panel does not close it either.
-        Packet(400, 600, 1);
-        Packet(400, 600, 0);
-        EXPECT_EQ(g.osk_presses, 2u);
-        EXPECT_TRUE(g.cc_open);
+// A session change that raises no gate (`su` in the Terminal) hands the
+// desktop over through the scrub hooks alone.
+void TestTheHandoverEndsAnOpenDialog()
+{
+    DialogReset();
+    AliceFillsInARenameBox();
+    BobSignsIn();
+    EXPECT_FALSE(video::DialogIsActive());
+    EXPECT_FALSE(DialogMemoryHolds("HACKED"));
+    EXPECT_TRUE(g_other_hooks_run >= 10u);
+    DialogKey(kKeyEnter);
+    (void)video::DialogDrainResolved();
+    EXPECT_EQ(g_dialog_log.ok, 0u);
+    EXPECT_EQ(g_dialog_log.cancel, 1u);
 
-        // A slider drag that began on the panel is the panel's until the button
-        // comes up, over the keyboard as well.
-        Packet(730, 426, 1);
-        EXPECT_TRUE(g.cc_dragging);
-        Packet(730, 500, 1);
-        EXPECT_EQ(g.cc_drag_moves, 1u);
-        Packet(730, 500, 0);
-        EXPECT_EQ(g.cc_drag_releases, 1u);
-        EXPECT_FALSE(g.cc_dragging);
-        EXPECT_EQ(g.osk_presses, 2u);
+    // Control: the same user answers their own dialog.
+    DialogReset();
+    AliceFillsInARenameBox();
+    DialogKey(kKeyEnter);
+    (void)video::DialogDrainResolved();
+    EXPECT_EQ(g_dialog_log.ok, 1u);
+    EXPECT_TRUE(g_dialog_log.text == "REPORT.TXT.HACKED");
+}
 
-        // Control: the same toggle, not covered.
-        g.osk_visible = false;
-        Packet(740, 580, 1);
-        EXPECT_EQ(g.cc_actions, 1u);
-        Packet(740, 580, 0);
-        // And a press beside the panel closes it.
-        Packet(100, 100, 1);
-        EXPECT_FALSE(g.cc_open);
-    }
+// A session change that neither raised the gate nor handed the desktop over
+// yet (a sign-in on the serial console while the box is up): the dialog
+// itself knows which session opened it.
+void TestAnAnswerRunsOnlyInTheSessionThatOpenedTheDialog()
+{
+    DialogReset();
+    AliceFillsInARenameBox();
+    ++g_generation;
+    DialogKey(kKeyEnter);
+    (void)video::DialogDrainResolved();
+    EXPECT_EQ(g_dialog_log.ok, 0u);
+    EXPECT_EQ(g_dialog_log.cancel, 1u);
+    EXPECT_TRUE(g_dialog_log.text.empty());
+    EXPECT_FALSE(g_dialog_log.owner_busy);
+}
 
-    // rv-1: the other two blocks the reader asks before the keyboard.
-    void TestAKeyOverTheSwitcherOrTheSnapGridIsTheKeyboards()
-    {
-        Reset();
-        g.alttab_open = true;
-        g.osk_visible = true;
-        Packet(250, 500, 1); // a card of the Alt+Tab HUD, under a key
-        EXPECT_EQ(g.osk_presses, 1u);
-        EXPECT_EQ(g.hud_switches, 0u);
-        EXPECT_TRUE(g.alttab_open);
-        Packet(250, 500, 0);
-        Packet(850, 600, 1); // a key beside the HUD: it is not dismissed
-        EXPECT_TRUE(g.alttab_open);
-        Packet(850, 600, 0);
-        g.osk_visible = false;
-        Packet(250, 500, 1);
-        EXPECT_EQ(g.hud_switches, 1u);
-        Packet(250, 500, 0);
+// UX-2: a desk without a hardware keyboard answers an input box with the
+// on-screen keyboard. The box is drawn over everything, the keyboard next:
+// where the box does not cover it, a tap is the keyboard's.
+void TestTheOnScreenKeyboardTypesIntoAnInputBox()
+{
+    DialogReset();
+    EXPECT_TRUE(video::InputBoxOpen("RENAME", "Enter new name:", "A", &OnRenameResult, nullptr));
+    // Ctrl+Alt+O brings the keyboard up while the box is open ...
+    EXPECT_TRUE(Key('o', false, true));
+    EXPECT_TRUE(g.osk_visible);
+    EXPECT_TRUE(std::string(video::g_state.input_buf) == "A");
+    // ... and a tap on a key types into the box.
+    g.osk_types = true;
+    Packet(400, 600, 1);
+    Packet(400, 600, 0);
+    EXPECT_EQ(g.osk_presses, 1u);
+    EXPECT_EQ(g.osk_releases, 1u);
+    EXPECT_TRUE(std::string(video::g_state.input_buf) == "Ax");
+    EXPECT_TRUE(video::DialogIsActive());
+    // The box is still modal for everything else: a press beside both
+    // reaches nothing, and one on its Cancel button is the box's.
+    g.duet_open = true;
+    Packet(900, 100, 1);
+    Packet(900, 100, 0);
+    EXPECT_TRUE(g.duet_open);
+    EXPECT_EQ(g.app_masks.size(), static_cast<size_t>(0));
+    const video::DialogLayout lay = video::DialogComputeLayout(1024u, 768u);
+    Packet(lay.cancel_btn.x + 4, lay.cancel_btn.y + 4, 1);
+    Packet(lay.cancel_btn.x + 4, lay.cancel_btn.y + 4, 0);
+    EXPECT_FALSE(video::DialogIsActive());
+    EXPECT_EQ(g.osk_presses, 1u);
+}
 
-        Reset();
-        g.snap_open = true;
-        g.osk_visible = true;
-        Packet(400, 600, 1);
-        EXPECT_EQ(g.osk_presses, 1u);
-        EXPECT_EQ(g.snap_clicks, 0u);
-        // It is a hover popover, and the pointer left it.
-        EXPECT_FALSE(g.snap_open);
-    }
+// UX-3: the user who locked the screen and comes back is told that the box
+// was closed, once; the opener's own "cancelled" toast would read as if they
+// had cancelled it themselves. sv-4: no generation change on this path.
+void TestTheSameUserIsToldTheirBoxWasClosed()
+{
+    DialogReset();
+    AliceFillsInARenameBox();
+    LoginStart(LoginMode::Gui);
+    LoginActiveStore(false); // the same user unlocks: no handover, same session
+    (void)video::DialogDrainResolved();
+    EXPECT_EQ(g_dialog_log.ok, 0u);
+    EXPECT_EQ(g_dialog_log.cancel, 1u);
+    EXPECT_FALSE(g_dialog_log.owner_busy);
+    EXPECT_TRUE(g.toast == "Rename was closed when the screen locked");
+    EXPECT_TRUE(g.toast_ttl > 3u); // longer than a default toast: it appears right after the sign-in screen
+    // sv2-5: the history has the notice, not the opener's "rename cancelled".
+    EXPECT_TRUE(g.history == (std::vector<std::string>{"Rename was closed when the screen locked"}));
 
-    // rv-3, sv-2: the right button follows the paint order as well.
-    void TestARightPressOnAnOverlayIsNotForWhatLiesUnderIt()
-    {
-        // On the keyboard: no context menu for the desktop behind it, and an
-        // open start menu is not dismissed.
-        Reset();
-        g.osk_visible = true;
-        g.duet_open = true;
-        Packet(400, 600, 2);
-        Packet(400, 600, 0);
-        EXPECT_EQ(g.context_menus, 0u);
-        EXPECT_FALSE(g.popup_open);
-        EXPECT_TRUE(g.duet_open);
+    // An OK that was pressed but had not run when the lock came.
+    DialogReset();
+    AliceFillsInARenameBox();
+    DialogKey(kKeyEnter);
+    LoginStart(LoginMode::Gui);
+    LoginActiveStore(false);
+    (void)video::DialogDrainResolved();
+    EXPECT_EQ(g_dialog_log.ok, 0u);
+    EXPECT_EQ(g_dialog_log.cancel, 1u);
+    EXPECT_TRUE(g_dialog_log.text.empty());
 
-        // On the console.
-        Reset();
-        g.quake_open = true;
-        Packet(300, 100, 2);
-        Packet(300, 100, 0);
-        EXPECT_EQ(g.context_menus, 0u);
-        EXPECT_TRUE(g.quake_open);
+    // A confirm box: no error cue for a "Cancel" nobody pressed.
+    DialogReset();
+    EXPECT_TRUE(video::MessageBoxOpen("DELETE", "Delete REPORT.TXT?", &OnRenameResult, nullptr, nullptr, nullptr));
+    LoginStart(LoginMode::Gui);
+    LoginActiveStore(false);
+    (void)video::DialogDrainResolved();
+    EXPECT_EQ(g_dialog_log.cancel, 1u);
+    EXPECT_EQ(g.error_cues, 0u);
+    EXPECT_TRUE(g.toast == "Delete was closed when the screen locked");
 
-        // On the Control Center.
-        Reset();
-        g.cc_open = true;
-        Packet(900, 600, 2);
-        Packet(900, 600, 0);
-        EXPECT_EQ(g.context_menus, 0u);
+    // The same person after a keyboard lock (Ctrl+Alt+Del, L): that lock
+    // logs the session out, so they come back in a new session, to their
+    // own desktop, scrubbed. They are told as well.
+    DialogReset();
+    BindDesktopToSession(g_generation, "alice");
+    AliceFillsInARenameBox();
+    LoginStart(LoginMode::Gui);
+    ++g_generation;
+    HandDesktopTo("alice");
+    LoginActiveStore(false);
+    (void)video::DialogDrainResolved();
+    EXPECT_EQ(g_dialog_log.ok, 0u);
+    EXPECT_EQ(g_dialog_log.cancel, 1u);
+    EXPECT_TRUE(g.toast == "Rename was closed when the screen locked");
+    // Another account at the same gate is not.
+    DialogReset();
+    BindDesktopToSession(g_generation, "alice");
+    AliceFillsInARenameBox();
+    LoginStart(LoginMode::Gui);
+    ++g_generation;
+    HandDesktopTo("bob");
+    LoginActiveStore(false);
+    (void)video::DialogDrainResolved();
+    EXPECT_EQ(g_dialog_log.cancel, 1u);
+    EXPECT_TRUE(g.toast.empty());
 
-        // The Aero start menu is dismissed like the Duet one.
-        Reset();
-        g.aero_open = true;
-        Packet(900, 100, 2);
-        Packet(900, 100, 0);
-        EXPECT_FALSE(g.aero_open);
-        EXPECT_EQ(g.context_menus, 0u);
+    // The next user is told nothing about the previous user's box.
+    DialogReset();
+    AliceFillsInARenameBox();
+    LoginStart(LoginMode::Gui);
+    BobSignsIn();
+    (void)video::DialogDrainResolved();
+    EXPECT_EQ(g_dialog_log.cancel, 1u);
+    EXPECT_TRUE(g.toast.empty());
+    // sv2-5: nor does the next user's notification history list a line about it.
+    EXPECT_TRUE(g.history.empty());
 
-        // Control: on the bare desktop the menu opens; and the console, which
-        // is never left up with another overlay, closes for it.
-        Reset();
-        g.quake_open = true;
-        Packet(950, 400, 2);
-        Packet(950, 400, 0);
-        EXPECT_EQ(g.context_menus, 1u);
-        EXPECT_FALSE(g.quake_open);
-    }
+    // Control: a Cancel the user pressed keeps the opener's own toast.
+    DialogReset();
+    AliceFillsInARenameBox();
+    DialogKey(0x1B);
+    (void)video::DialogDrainResolved();
+    EXPECT_EQ(g_dialog_log.cancel, 1u);
+    EXPECT_TRUE(g.toast == "rename cancelled");
+    EXPECT_TRUE(g.history == (std::vector<std::string>{"rename cancelled"}));
+}
 
-    // rv-2: a PE window that got the press keeps the gesture over the keyboard
-    // and the console, and above all gets its WM_LBUTTONUP.
-    void TestAWindowKeepsItsPressOverAnOverlay()
-    {
-        Reset();
-        g.pe_window = true;
-        g.osk_visible = true;
-        Packet(100, 300, 0);
-        Packet(100, 300, 1);
-        Packet(200, 400, 1);
-        Packet(300, 500, 1); // over the keyboard from here on
-        Packet(400, 600, 1);
-        Packet(400, 600, 0);
-        EXPECT_EQ(g.pe_downs, 1u);
-        EXPECT_EQ(g.pe_ups, 1u);
-        EXPECT_EQ(g.pe_moves, 4u); // the approach and the three held moves
-        EXPECT_EQ(g.osk_presses, 0u);
-        // The gesture is over: the window is hidden there again.
-        const u32 moves_seen = g.pe_moves;
-        Packet(410, 600, 0);
-        EXPECT_EQ(g.pe_moves, moves_seen);
-        // A press that starts on the keyboard was never the window's.
-        Packet(410, 600, 1);
-        Packet(100, 300, 1);
-        Packet(100, 300, 0);
-        EXPECT_EQ(g.pe_downs, 1u);
-        EXPECT_EQ(g.pe_ups, 1u);
-        // A right press on the keyboard is not posted to the window under it.
-        Packet(400, 600, 2);
-        Packet(400, 600, 0);
-        EXPECT_EQ(g.pe_right_downs, 0u);
-    }
+// rv2-2, sv2-4, UX2-1: the modal dialog is asked first for every button and
+// for the wheel. A right press beside a RENAME box opened the Files row menu
+// under it, and the wheel scrolled Files behind the box.
+void TestAModalDialogTakesEveryButtonAndTheWheel()
+{
+    DialogReset();
+    g.pe_window = true;
+    EXPECT_TRUE(video::InputBoxOpen("RENAME", "Enter new name:", "A", &OnRenameResult, nullptr));
+    const video::DialogLayout lay = video::DialogComputeLayout(1024u, 768u);
+    // Beside the box: a move reaches no window and no app.
+    Packet(40, 40, 0);
+    Packet(41, 40, 0);
+    EXPECT_EQ(g.pe_moves, 0u);
+    EXPECT_EQ(g.app_masks.size(), static_cast<size_t>(0));
+    // A right click beside the box, and one on its title bar.
+    Packet(41, 40, 2);
+    Packet(41, 40, 0);
+    Packet(lay.title_bar.x + 8, lay.title_bar.y + 4, 2);
+    Packet(lay.title_bar.x + 8, lay.title_bar.y + 4, 0);
+    EXPECT_EQ(g.context_menus, 0u);
+    EXPECT_FALSE(g.popup_open);
+    EXPECT_EQ(g.pe_right_downs, 0u);
+    EXPECT_EQ(g.pe_right_ups, 0u);
+    // The wheel beside the box.
+    Packet(41, 40, 0, -1);
+    EXPECT_EQ(g.pe_wheels, 0u);
+    EXPECT_EQ(g.duet_wheels, 0u);
+    // A right press does not dismiss what is open under the box either.
+    g.duet_open = true;
+    Packet(41, 40, 2);
+    Packet(41, 40, 0);
+    EXPECT_TRUE(g.duet_open);
+    g.duet_open = false;
+    // With the on-screen keyboard up, a right press on a key is nobody's.
+    g.osk_visible = true;
+    Packet(400, 600, 2);
+    Packet(400, 600, 0);
+    EXPECT_EQ(g.context_menus, 0u);
+    EXPECT_EQ(g.pe_right_downs, 0u);
+    EXPECT_EQ(g.osk_presses, 0u);
+    EXPECT_TRUE(video::DialogIsActive());
+    EXPECT_EQ(g.chrome_presses, 0u);
 
-    // rv2-1, sv2-1: the flyouts are drawn over the popup layer. With the calendar
-    // open over a context menu, a press on a calendar day fired the menu row
-    // hidden under it ("List windows", "Cycle theme"; "Close" for a window menu).
-    void TestAPressOnAFlyoutIsNotForThePopupUnderIt()
-    {
-        Reset();
-        g.cal_open = true;
-        g.popup_open = true;
-        Packet(800, 520, 0);
-        Packet(800, 520, 1); // inside the calendar, over a row of the menu
-        Packet(800, 520, 0);
-        EXPECT_EQ(g.menu_actions, 0u);
-        EXPECT_TRUE(g.popup_open);
-        EXPECT_EQ(g.cal_presses, 1u);
-        EXPECT_TRUE(g.cal_open);
-        EXPECT_EQ(g.chrome_presses, 0u);
-        EXPECT_EQ(g.app_presses, 0u);
-        // Control: a row the calendar does not cover fires.
-        Packet(800, 600, 1);
-        Packet(800, 600, 0);
-        EXPECT_EQ(g.menu_actions, 1u);
-        EXPECT_FALSE(g.popup_open);
-        EXPECT_EQ(g.cal_presses, 1u);
+    // A window that held the button when the box came up (F2 during a drag)
+    // is not left holding it: it still gets its release, and nothing after.
+    DialogReset();
+    g.pe_window = true;
+    Packet(100, 300, 1);
+    EXPECT_TRUE(video::InputBoxOpen("RENAME", "Enter new name:", "A", &OnRenameResult, nullptr));
+    Packet(101, 300, 1, -1); // the wheel is not part of that gesture
+    Packet(101, 300, 0);
+    EXPECT_EQ(g.pe_downs, 1u);
+    EXPECT_EQ(g.pe_ups, 1u);
+    EXPECT_EQ(g.pe_wheels, 0u);
+    const u32 moves_seen = g.pe_moves;
+    Packet(102, 300, 0);
+    EXPECT_EQ(g.pe_moves, moves_seen);
 
-        // The Quick Launcher is on the popup layer as well.
-        Reset();
-        g.cal_open = true;
-        g.launcher_open = true;
-        Packet(800, 520, 1);
-        Packet(800, 520, 0);
-        EXPECT_EQ(g.launcher_presses, 0u);
-        EXPECT_TRUE(g.launcher_open);
-        EXPECT_EQ(g.cal_presses, 1u);
-        Packet(300, 300, 1); // beside the calendar: the launcher's press
-        Packet(300, 300, 0);
-        EXPECT_EQ(g.launcher_presses, 1u);
+    // Control: no dialog. The wheel and the right click are the window's.
+    DialogReset();
+    g.pe_window = true;
+    Packet(41, 40, 0, -1);
+    EXPECT_EQ(g.pe_wheels, 1u);
+    Packet(41, 40, 2);
+    Packet(41, 40, 0);
+    EXPECT_EQ(g.pe_right_downs, 1u);
+    EXPECT_EQ(g.pe_right_ups, 1u);
+}
 
-        // The keyboard is over both: its key gets the press, the calendar and
-        // the menu get nothing and stay.
-        Reset();
-        g.cal_open = true;
-        g.popup_open = true;
-        g.osk_visible = true;
-        Packet(800, 520, 1);
-        Packet(800, 520, 0);
-        EXPECT_EQ(g.osk_presses, 1u);
-        EXPECT_EQ(g.cal_presses, 0u);
-        EXPECT_EQ(g.menu_actions, 0u);
-        EXPECT_TRUE(g.popup_open);
-        EXPECT_TRUE(g.cal_open);
-    }
+// UX2-2: the keyboard answers the dialog, so it is painted over the dialog's
+// dim layer and under the box. It was painted under the dim layer and looked
+// disabled (key labels 13:1 -> 5.7:1).
+void TestTheKeyboardIsPaintedOverTheDialogsDimLayer()
+{
+    using Order = std::vector<std::string>;
+    DialogReset();
+    g.osk_visible = true;
+    EXPECT_TRUE(video::InputBoxOpen("RENAME", "Enter new name:", "A", &OnRenameResult, nullptr));
+    video::ComposeTail();
+    EXPECT_TRUE(g.paint == (Order{"scrim", "keyboard", "box"}));
+    // No keyboard: the dim layer and the box.
+    g.osk_visible = false;
+    g.paint.clear();
+    video::ComposeTail();
+    EXPECT_TRUE(g.paint == (Order{"scrim", "box"}));
+    // No dialog: the keyboard alone, once.
+    DialogReset();
+    g.osk_visible = true;
+    video::ComposeTail();
+    EXPECT_TRUE(g.paint == (Order{"keyboard"}));
+}
 
-    // sv2-2: a press on a flyout where the flyout has no control of its own (the
-    // body of the network panel) went on to the window under it: a title bar
-    // began a drag, a close box closed the window.
-    void TestAPressOnAFlyoutBodyStaysWithTheFlyout()
-    {
-        Reset();
-        g.net_open = true;
-        Packet(800, 200, 0);
-        Packet(800, 200, 1);
-        EXPECT_EQ(g.chrome_presses, 0u);
-        EXPECT_EQ(g.app_presses, 0u);
-        // The button is still down when the pointer leaves the panel: that is
-        // not a fresh press in the app beside it.
-        Packet(600, 200, 1);
-        EXPECT_EQ(g.app_presses, 0u);
-        EXPECT_EQ(g.chrome_presses, 0u);
-        Packet(600, 200, 0);
-        EXPECT_EQ(g.app_releases, 0u);
-        // The same body with a PE window under it: no WM_LBUTTONDOWN either.
-        g.pe_window = true;
-        Packet(800, 200, 1);
-        Packet(800, 200, 0);
-        EXPECT_EQ(g.pe_downs, 0u);
-        EXPECT_EQ(g.pe_ups, 0u);
-        // Control: beside the panel the press is the window's.
-        Packet(600, 200, 1);
-        Packet(600, 200, 0);
-        EXPECT_EQ(g.chrome_presses, 1u);
-        EXPECT_EQ(g.pe_downs, 1u);
-        EXPECT_EQ(g.pe_ups, 1u);
-    }
+// ---- every surface, every input ---------------------------------------------
+enum class Kind : u8
+{
+    Panel,  // covers its rectangle
+    Flyout, // the same, and a press beside it closes it
+    Menu,   // covers the screen while it is open; a press beside it closes it
+    Modal,  // covers the screen; a press does not close it, or ends it
+    Screen, // painted instead of the desktop
+};
+struct Row
+{
+    const char* name;
+    Kind kind;
+    bool* open;      // null: the modal dialog and the sign-in gate, see SetOpen
+    const u32* took; // presses it was given; null: it has nothing to press
+    bool keys;       // the window below gets no key while it is up
+};
 
-    // rv2-3, sv2-6: the right button's press has an owner until it comes up, as
-    // the left one's has.
-    void TestTheRightButtonKeepsItsOwnerToo()
-    {
-        // A window that got WM_RBUTTONDOWN gets WM_RBUTTONUP (and with it
-        // WM_CONTEXTMENU) when the button comes up over the keyboard.
-        Reset();
-        g.pe_window = true;
-        g.osk_visible = true;
-        Packet(100, 300, 0);
-        Packet(100, 300, 2);
-        Packet(400, 600, 2);
-        Packet(400, 600, 0);
-        EXPECT_EQ(g.pe_right_downs, 1u);
-        EXPECT_EQ(g.pe_right_ups, 1u);
-        EXPECT_EQ(g.osk_presses, 0u);
-        EXPECT_EQ(g.context_menus, 0u);
-
-        // A right press on the keyboard was never the window's: no release for
-        // it when the button comes up over the window.
-        Reset();
-        g.pe_window = true;
-        g.osk_visible = true;
-        Packet(400, 600, 2);
-        Packet(100, 300, 2);
-        Packet(100, 300, 0);
-        EXPECT_EQ(g.pe_right_downs, 0u);
-        EXPECT_EQ(g.pe_right_ups, 0u);
-
-        // A right click that only dismissed the start menu is not a context
-        // menu request to the program behind it.
-        Reset();
-        g.pe_window = true;
-        g.duet_open = true;
-        Packet(900, 100, 2);
-        EXPECT_FALSE(g.duet_open);
-        Packet(900, 100, 0);
-        EXPECT_EQ(g.pe_right_downs, 0u);
-        EXPECT_EQ(g.pe_right_ups, 0u);
-
-        // Each button on its own: the left button is down on the window, the
-        // right one clicks a key. The window keeps its left release and gets
-        // nothing of the right button.
-        Reset();
-        g.pe_window = true;
-        g.osk_visible = true;
-        Packet(100, 300, 1);
-        Packet(400, 600, 1);
-        Packet(400, 600, 3);
-        Packet(400, 600, 1);
-        Packet(400, 600, 0);
-        EXPECT_EQ(g.pe_downs, 1u);
-        EXPECT_EQ(g.pe_ups, 1u);
-        EXPECT_EQ(g.pe_right_downs, 0u);
-        EXPECT_EQ(g.pe_right_ups, 0u);
-        // And the other way round: right held by the window, left taps a key.
-        Reset();
-        g.pe_window = true;
-        g.osk_visible = true;
-        Packet(100, 300, 2);
-        Packet(400, 600, 2);
-        Packet(400, 600, 3);
-        Packet(400, 600, 2);
-        Packet(400, 600, 0);
-        EXPECT_EQ(g.osk_presses, 1u);
-        EXPECT_EQ(g.pe_downs, 0u);
-        EXPECT_EQ(g.pe_ups, 0u);
-        EXPECT_EQ(g.pe_right_downs, 1u);
-        EXPECT_EQ(g.pe_right_ups, 1u);
-
-        // Control: a plain right click on the window.
-        Reset();
-        g.pe_window = true;
-        Packet(100, 300, 2);
-        Packet(100, 300, 0);
-        EXPECT_EQ(g.pe_right_downs, 1u);
-        EXPECT_EQ(g.pe_right_ups, 1u);
-        // A second click decides afresh after one the shell took.
-        g.duet_open = true;
-        Packet(100, 300, 2);
-        Packet(100, 300, 0);
-        Packet(100, 300, 2);
-        Packet(100, 300, 0);
-        EXPECT_EQ(g.pe_right_downs, 2u);
-        EXPECT_EQ(g.pe_right_ups, 2u);
-    }
-
-    // ---- the modal dialog across a change of user ------------------------------
-    struct DialogLog
-    {
-        u32 ok = 0;
-        u32 cancel = 0;
-        std::string text;
-        bool owner_busy = false; // the opener's own "a dialog of mine is up" flag (Files: g_rename_active)
-    };
-    DialogLog g_dialog_log;
-
-    void OnRenameResult(video::DialogResult r, const char* text, void*)
-    {
-        g_dialog_log.owner_busy = false;
-        if (r == video::DialogResult::Ok)
-        {
-            ++g_dialog_log.ok;
-            g_dialog_log.text = (text != nullptr) ? text : "";
-        }
-        else
-        {
-            ++g_dialog_log.cancel;
-            video::NotifyShow("rename cancelled"); // files.cpp OnFat32RenameDialogResult
-        }
-    }
-
-    void DialogReset()
-    {
-        Reset();
-        video::g_state = {};
-        video::g_pending = {};
-        g_login = {};
-        g_generation = 1;
-        g_other_hooks_run = 0;
-        g_dialog_log = {};
-    }
-
-    // The kbd reader's dialog branch: the key, then (outside the compositor
-    // lock, and never while the gate is up) the drain.
-    void DialogKey(u16 code)
-    {
-        (void)video::DialogFeedKey(code, false, 0);
-        if (code >= 0x20 && code <= 0x7E)
-        {
-            (void)video::DialogFeedChar(static_cast<char>(code));
-        }
-    }
-
-    void AliceFillsInARenameBox()
-    {
-        EXPECT_TRUE(video::InputBoxOpen("RENAME", "Enter new name:", "REPORT.TXT", &OnRenameResult, nullptr));
-        g_dialog_log.owner_busy = true;
-        for (const char* c = ".HACKED"; *c != '\0'; ++c)
-        {
-            DialogKey(static_cast<u16>(*c));
-        }
-    }
-
-    bool DialogMemoryHolds(const char* needle)
-    {
-        const std::string live(video::g_state.input_buf, sizeof(video::g_state.input_buf));
-        const std::string queued(video::g_pending.input_buf, sizeof(video::g_pending.input_buf));
-        return live.find(needle) != std::string::npos || queued.find(needle) != std::string::npos;
-    }
-
-    // The next account signs in: the session changes and the desktop is handed over.
-    void BobSignsIn()
-    {
-        ++g_generation;
-        ScrubDesktopAppState();
-        LoginActiveStore(false);
-    }
-
-    // rest-1, kernel-core-1: nothing a user typed waits behind the gate.
-    void TestTheGateEndsAnOpenDialog()
-    {
-        DialogReset();
-        AliceFillsInARenameBox();
-        g.quake_open = true; // rest-5: the console is an overlay too
-        LoginStart(LoginMode::Gui);
-        EXPECT_FALSE(video::DialogIsActive());
-        EXPECT_FALSE(g.quake_open);
-        EXPECT_FALSE(DialogMemoryHolds("HACKED"));
-        BobSignsIn();
-        DialogKey(kKeyEnter);
-        (void)video::DialogDrainResolved();
-        EXPECT_EQ(g_dialog_log.ok, 0u);
-        EXPECT_TRUE(g_dialog_log.text.empty());
-        // The opener heard "cancel", so its own state is not stuck ...
-        EXPECT_EQ(g_dialog_log.cancel, 1u);
-        EXPECT_FALSE(g_dialog_log.owner_busy);
-        // ... and the next dialog opens.
-        EXPECT_TRUE(video::InputBoxOpen("RENAME", "Enter new name:", "A.TXT", &OnRenameResult, nullptr));
-
-        // A confirm box with OK focused is cancelled as well, never confirmed.
-        DialogReset();
-        EXPECT_TRUE(video::MessageBoxOpen("DELETE", "Delete REPORT.TXT?", &OnRenameResult, nullptr, nullptr, nullptr));
-        LoginStart(LoginMode::Tty);
-        EXPECT_FALSE(video::DialogIsActive());
-        BobSignsIn();
-        DialogKey(kKeyEnter);
-        (void)video::DialogDrainResolved();
-        EXPECT_EQ(g_dialog_log.ok, 0u);
-        EXPECT_EQ(g_dialog_log.cancel, 1u);
-    }
-
-    // Enter was pressed, but the lock came before the reader ran the callback:
-    // the answer must not run in the next session either.
-    void TestTheGateCancelsAnAnswerThatHasNotRunYet()
-    {
-        DialogReset();
-        AliceFillsInARenameBox();
-        DialogKey(kKeyEnter);
-        LoginStart(LoginMode::Gui);
-        EXPECT_FALSE(DialogMemoryHolds("HACKED"));
-        BobSignsIn();
-        (void)video::DialogDrainResolved();
-        EXPECT_EQ(g_dialog_log.ok, 0u);
-        EXPECT_EQ(g_dialog_log.cancel, 1u);
-        EXPECT_TRUE(g_dialog_log.text.empty());
-    }
-
-    // A session change that raises no gate (`su` in the Terminal) hands the
-    // desktop over through the scrub hooks alone.
-    void TestTheHandoverEndsAnOpenDialog()
-    {
-        DialogReset();
-        AliceFillsInARenameBox();
-        BobSignsIn();
-        EXPECT_FALSE(video::DialogIsActive());
-        EXPECT_FALSE(DialogMemoryHolds("HACKED"));
-        EXPECT_TRUE(g_other_hooks_run >= 10u);
-        DialogKey(kKeyEnter);
-        (void)video::DialogDrainResolved();
-        EXPECT_EQ(g_dialog_log.ok, 0u);
-        EXPECT_EQ(g_dialog_log.cancel, 1u);
-
-        // Control: the same user answers their own dialog.
-        DialogReset();
-        AliceFillsInARenameBox();
-        DialogKey(kKeyEnter);
-        (void)video::DialogDrainResolved();
-        EXPECT_EQ(g_dialog_log.ok, 1u);
-        EXPECT_TRUE(g_dialog_log.text == "REPORT.TXT.HACKED");
-    }
-
-    // A session change that neither raised the gate nor handed the desktop over
-    // yet (a sign-in on the serial console while the box is up): the dialog
-    // itself knows which session opened it.
-    void TestAnAnswerRunsOnlyInTheSessionThatOpenedTheDialog()
-    {
-        DialogReset();
-        AliceFillsInARenameBox();
-        ++g_generation;
-        DialogKey(kKeyEnter);
-        (void)video::DialogDrainResolved();
-        EXPECT_EQ(g_dialog_log.ok, 0u);
-        EXPECT_EQ(g_dialog_log.cancel, 1u);
-        EXPECT_TRUE(g_dialog_log.text.empty());
-        EXPECT_FALSE(g_dialog_log.owner_busy);
-    }
-
-    // UX-2: a desk without a hardware keyboard answers an input box with the
-    // on-screen keyboard. The box is drawn over everything, the keyboard next:
-    // where the box does not cover it, a tap is the keyboard's.
-    void TestTheOnScreenKeyboardTypesIntoAnInputBox()
-    {
-        DialogReset();
-        EXPECT_TRUE(video::InputBoxOpen("RENAME", "Enter new name:", "A", &OnRenameResult, nullptr));
-        // Ctrl+Alt+O brings the keyboard up while the box is open ...
-        EXPECT_TRUE(Key('o', false, true));
-        EXPECT_TRUE(g.osk_visible);
-        EXPECT_TRUE(std::string(video::g_state.input_buf) == "A");
-        // ... and a tap on a key types into the box.
-        g.osk_types = true;
-        Packet(400, 600, 1);
-        Packet(400, 600, 0);
-        EXPECT_EQ(g.osk_presses, 1u);
-        EXPECT_EQ(g.osk_releases, 1u);
-        EXPECT_TRUE(std::string(video::g_state.input_buf) == "Ax");
-        EXPECT_TRUE(video::DialogIsActive());
-        // The box is still modal for everything else: a press beside both
-        // reaches nothing, and one on its Cancel button is the box's.
-        g.duet_open = true;
-        Packet(900, 100, 1);
-        Packet(900, 100, 0);
-        EXPECT_TRUE(g.duet_open);
-        EXPECT_EQ(g.app_masks.size(), static_cast<size_t>(0));
-        const video::DialogLayout lay = video::DialogComputeLayout(1024u, 768u);
-        Packet(lay.cancel_btn.x + 4, lay.cancel_btn.y + 4, 1);
-        Packet(lay.cancel_btn.x + 4, lay.cancel_btn.y + 4, 0);
-        EXPECT_FALSE(video::DialogIsActive());
-        EXPECT_EQ(g.osk_presses, 1u);
-    }
-
-    // UX-3: the user who locked the screen and comes back is told that the box
-    // was closed, once; the opener's own "cancelled" toast would read as if they
-    // had cancelled it themselves. sv-4: no generation change on this path.
-    void TestTheSameUserIsToldTheirBoxWasClosed()
-    {
-        DialogReset();
-        AliceFillsInARenameBox();
-        LoginStart(LoginMode::Gui);
-        LoginActiveStore(false); // the same user unlocks: no handover, same session
-        (void)video::DialogDrainResolved();
-        EXPECT_EQ(g_dialog_log.ok, 0u);
-        EXPECT_EQ(g_dialog_log.cancel, 1u);
-        EXPECT_FALSE(g_dialog_log.owner_busy);
-        EXPECT_TRUE(g.toast == "Rename was closed when the screen locked");
-        EXPECT_TRUE(g.toast_ttl > 3u); // longer than a default toast: it appears right after the sign-in screen
-        // sv2-5: the history has the notice, not the opener's "rename cancelled".
-        EXPECT_TRUE(g.history == (std::vector<std::string>{"Rename was closed when the screen locked"}));
-
-        // An OK that was pressed but had not run when the lock came.
-        DialogReset();
-        AliceFillsInARenameBox();
-        DialogKey(kKeyEnter);
-        LoginStart(LoginMode::Gui);
-        LoginActiveStore(false);
-        (void)video::DialogDrainResolved();
-        EXPECT_EQ(g_dialog_log.ok, 0u);
-        EXPECT_EQ(g_dialog_log.cancel, 1u);
-        EXPECT_TRUE(g_dialog_log.text.empty());
-
-        // A confirm box: no error cue for a "Cancel" nobody pressed.
-        DialogReset();
-        EXPECT_TRUE(video::MessageBoxOpen("DELETE", "Delete REPORT.TXT?", &OnRenameResult, nullptr, nullptr, nullptr));
-        LoginStart(LoginMode::Gui);
-        LoginActiveStore(false);
-        (void)video::DialogDrainResolved();
-        EXPECT_EQ(g_dialog_log.cancel, 1u);
-        EXPECT_EQ(g.error_cues, 0u);
-        EXPECT_TRUE(g.toast == "Delete was closed when the screen locked");
-
-        // The same person after a keyboard lock (Ctrl+Alt+Del, L): that lock
-        // logs the session out, so they come back in a new session, to their
-        // own desktop, scrubbed. They are told as well.
-        DialogReset();
-        BindDesktopToSession(g_generation, "alice");
-        AliceFillsInARenameBox();
-        LoginStart(LoginMode::Gui);
-        ++g_generation;
-        HandDesktopTo("alice");
-        LoginActiveStore(false);
-        (void)video::DialogDrainResolved();
-        EXPECT_EQ(g_dialog_log.ok, 0u);
-        EXPECT_EQ(g_dialog_log.cancel, 1u);
-        EXPECT_TRUE(g.toast == "Rename was closed when the screen locked");
-        // Another account at the same gate is not.
-        DialogReset();
-        BindDesktopToSession(g_generation, "alice");
-        AliceFillsInARenameBox();
-        LoginStart(LoginMode::Gui);
-        ++g_generation;
-        HandDesktopTo("bob");
-        LoginActiveStore(false);
-        (void)video::DialogDrainResolved();
-        EXPECT_EQ(g_dialog_log.cancel, 1u);
-        EXPECT_TRUE(g.toast.empty());
-
-        // The next user is told nothing about the previous user's box.
-        DialogReset();
-        AliceFillsInARenameBox();
-        LoginStart(LoginMode::Gui);
-        BobSignsIn();
-        (void)video::DialogDrainResolved();
-        EXPECT_EQ(g_dialog_log.cancel, 1u);
-        EXPECT_TRUE(g.toast.empty());
-        // sv2-5: nor does the next user's notification history list a line about it.
-        EXPECT_TRUE(g.history.empty());
-
-        // Control: a Cancel the user pressed keeps the opener's own toast.
-        DialogReset();
-        AliceFillsInARenameBox();
-        DialogKey(0x1B);
-        (void)video::DialogDrainResolved();
-        EXPECT_EQ(g_dialog_log.cancel, 1u);
-        EXPECT_TRUE(g.toast == "rename cancelled");
-        EXPECT_TRUE(g.history == (std::vector<std::string>{"rename cancelled"}));
-    }
-
-    // rv2-2, sv2-4, UX2-1: the modal dialog is asked first for every button and
-    // for the wheel. A right press beside a RENAME box opened the Files row menu
-    // under it, and the wheel scrolled Files behind the box.
-    void TestAModalDialogTakesEveryButtonAndTheWheel()
-    {
-        DialogReset();
-        g.pe_window = true;
-        EXPECT_TRUE(video::InputBoxOpen("RENAME", "Enter new name:", "A", &OnRenameResult, nullptr));
-        const video::DialogLayout lay = video::DialogComputeLayout(1024u, 768u);
-        // Beside the box: a move reaches no window and no app.
-        Packet(40, 40, 0);
-        Packet(41, 40, 0);
-        EXPECT_EQ(g.pe_moves, 0u);
-        EXPECT_EQ(g.app_masks.size(), static_cast<size_t>(0));
-        // A right click beside the box, and one on its title bar.
-        Packet(41, 40, 2);
-        Packet(41, 40, 0);
-        Packet(lay.title_bar.x + 8, lay.title_bar.y + 4, 2);
-        Packet(lay.title_bar.x + 8, lay.title_bar.y + 4, 0);
-        EXPECT_EQ(g.context_menus, 0u);
-        EXPECT_FALSE(g.popup_open);
-        EXPECT_EQ(g.pe_right_downs, 0u);
-        EXPECT_EQ(g.pe_right_ups, 0u);
-        // The wheel beside the box.
-        Packet(41, 40, 0, -1);
-        EXPECT_EQ(g.pe_wheels, 0u);
-        EXPECT_EQ(g.duet_wheels, 0u);
-        // A right press does not dismiss what is open under the box either.
-        g.duet_open = true;
-        Packet(41, 40, 2);
-        Packet(41, 40, 0);
-        EXPECT_TRUE(g.duet_open);
-        g.duet_open = false;
-        // With the on-screen keyboard up, a right press on a key is nobody's.
-        g.osk_visible = true;
-        Packet(400, 600, 2);
-        Packet(400, 600, 0);
-        EXPECT_EQ(g.context_menus, 0u);
-        EXPECT_EQ(g.pe_right_downs, 0u);
-        EXPECT_EQ(g.osk_presses, 0u);
-        EXPECT_TRUE(video::DialogIsActive());
-        EXPECT_EQ(g.chrome_presses, 0u);
-
-        // A window that held the button when the box came up (F2 during a drag)
-        // is not left holding it: it still gets its release, and nothing after.
-        DialogReset();
-        g.pe_window = true;
-        Packet(100, 300, 1);
-        EXPECT_TRUE(video::InputBoxOpen("RENAME", "Enter new name:", "A", &OnRenameResult, nullptr));
-        Packet(101, 300, 1, -1); // the wheel is not part of that gesture
-        Packet(101, 300, 0);
-        EXPECT_EQ(g.pe_downs, 1u);
-        EXPECT_EQ(g.pe_ups, 1u);
-        EXPECT_EQ(g.pe_wheels, 0u);
-        const u32 moves_seen = g.pe_moves;
-        Packet(102, 300, 0);
-        EXPECT_EQ(g.pe_moves, moves_seen);
-
-        // Control: no dialog. The wheel and the right click are the window's.
-        DialogReset();
-        g.pe_window = true;
-        Packet(41, 40, 0, -1);
-        EXPECT_EQ(g.pe_wheels, 1u);
-        Packet(41, 40, 2);
-        Packet(41, 40, 0);
-        EXPECT_EQ(g.pe_right_downs, 1u);
-        EXPECT_EQ(g.pe_right_ups, 1u);
-    }
-
-    // UX2-2: the keyboard answers the dialog, so it is painted over the dialog's
-    // dim layer and under the box. It was painted under the dim layer and looked
-    // disabled (key labels 13:1 -> 5.7:1).
-    void TestTheKeyboardIsPaintedOverTheDialogsDimLayer()
-    {
-        using Order = std::vector<std::string>;
-        DialogReset();
-        g.osk_visible = true;
-        EXPECT_TRUE(video::InputBoxOpen("RENAME", "Enter new name:", "A", &OnRenameResult, nullptr));
-        video::ComposeTail();
-        EXPECT_TRUE(g.paint == (Order{"scrim", "keyboard", "box"}));
-        // No keyboard: the dim layer and the box.
-        g.osk_visible = false;
-        g.paint.clear();
-        video::ComposeTail();
-        EXPECT_TRUE(g.paint == (Order{"scrim", "box"}));
-        // No dialog: the keyboard alone, once.
-        DialogReset();
-        g.osk_visible = true;
-        video::ComposeTail();
-        EXPECT_TRUE(g.paint == (Order{"keyboard"}));
-    }
-
-    // ---- every surface, every input ---------------------------------------------
-    enum class Kind : u8
-    {
-        Panel,  // covers its rectangle
-        Flyout, // the same, and a press beside it closes it
-        Menu,   // covers the screen while it is open; a press beside it closes it
-        Modal,  // covers the screen; a press does not close it, or ends it
-        Screen, // painted instead of the desktop
-    };
-    struct Row
-    {
-        const char* name;
-        Kind kind;
-        bool* open;      // null: the modal dialog and the sign-in gate, see SetOpen
-        const u32* took; // presses it was given; null: it has nothing to press
-        bool keys;       // the window below gets no key while it is up
-    };
-
-    Row Row_Desktop()
-    {
-        return {"Desktop", Kind::Panel, nullptr, nullptr, false};
-    }
-    Row Row_SnapGrid()
-    {
-        return {"SnapGrid", Kind::Flyout, &g.snap_open, &g.snap_clicks, false};
-    }
-    Row Row_TopStrip()
-    {
-        return {"TopStrip", Kind::Panel, &g.strip_here, &g.strip_presses, false};
-    }
-    Row Row_Taskbar()
-    {
-        return {"Taskbar", Kind::Panel, &g.dock_here, &g.dock_presses, false};
-    }
-    Row Row_TaskbarPreview()
-    {
-        return {"TaskbarPreview", Kind::Panel, &g.preview_card, &g.card_presses, false};
-    }
-    Row Row_TopStripMenu()
-    {
-        return {"TopStripMenu", Kind::Menu, &g.strip_menu_open, &g.strip_presses, true};
-    }
-    Row Row_AeroStart()
-    {
-        return {"AeroStart", Kind::Menu, &g.aero_open, &g.aero_presses, true};
-    }
-    Row Row_DuetStart()
-    {
-        return {"DuetStart", Kind::Menu, &g.duet_open, &g.duet_presses, true};
-    }
-    Row Row_PopupMenu()
-    {
-        return {"PopupMenu", Kind::Menu, &g.popup_open, &g.menu_presses, true};
-    }
-    Row Row_AltTabHud()
-    {
-        return {"AltTabHud", Kind::Menu, &g.alttab_open, &g.hud_presses, true};
-    }
-    Row Row_QuickLauncher()
-    {
-        return {"QuickLauncher", Kind::Menu, &g.launcher_open, &g.launcher_presses, true};
-    }
-    Row Row_Calendar()
-    {
-        return {"Calendar", Kind::Flyout, &g.cal_open, &g.cal_presses, true};
-    }
-    Row Row_NetPanel()
-    {
-        return {"NetPanel", Kind::Flyout, &g.net_open, &g.net_presses, true};
-    }
-    Row Row_VolumeFlyout()
-    {
-        return {"VolumeFlyout", Kind::Flyout, &g.vol_open, &g.vol_presses, true};
-    }
-    Row Row_TrayFlyout()
-    {
-        return {"TrayFlyout", Kind::Flyout, &g.cc_open, &g.cc_presses, true};
-    }
-    Row Row_QuakeShell()
-    {
-        return {"QuakeShell", Kind::Flyout, &g.quake_open, &g.quake_presses, true};
-    }
-    Row Row_Toast()
-    {
-        return {"Toast", Kind::Panel, &g.toast_up, &g.toast_presses, false};
-    }
-    Row Row_Osk()
-    {
-        return {"Osk", Kind::Panel, &g.osk_visible, &g.osk_presses, false};
-    }
-    Row Row_DragSession()
-    {
-        return {"DragSession", Kind::Modal, &g.dnd, &g.drops, true};
-    }
-    Row Row_Dialog()
-    {
-        return {"Dialog", Kind::Modal, nullptr, nullptr, true};
-    }
-    Row Row_ImeOverlay()
-    {
-        return {"ImeOverlay", Kind::Panel, &g.ime, nullptr, false};
-    }
-    Row Row_Caption()
-    {
-        return {"Caption", Kind::Panel, &g.caption, nullptr, false};
-    }
-    Row Row_Tty()
-    {
-        return {"Tty", Kind::Screen, &g.tty, nullptr, false};
-    }
-    Row Row_ElevationPrompt()
-    {
-        return {"ElevationPrompt", Kind::Screen, &g.elevation, nullptr, true};
-    }
-    Row Row_SecureAttention()
-    {
-        return {"SecureAttention", Kind::Screen, &g.secure_attention, nullptr, true};
-    }
-    Row Row_GuardPrompt()
-    {
-        return {"GuardPrompt", Kind::Screen, &g.guard, nullptr, true};
-    }
-    Row Row_SignInGate()
-    {
-        return {"SignInGate", Kind::Screen, &g_login.active, &g.gate_presses, true};
-    }
+Row Row_Desktop()
+{
+    return {"Desktop", Kind::Panel, nullptr, nullptr, false};
+}
+Row Row_SnapGrid()
+{
+    return {"SnapGrid", Kind::Flyout, &g.snap_open, &g.snap_clicks, false};
+}
+Row Row_TopStrip()
+{
+    return {"TopStrip", Kind::Panel, &g.strip_here, &g.strip_presses, false};
+}
+Row Row_Taskbar()
+{
+    return {"Taskbar", Kind::Panel, &g.dock_here, &g.dock_presses, false};
+}
+Row Row_TaskbarPreview()
+{
+    return {"TaskbarPreview", Kind::Panel, &g.preview_card, &g.card_presses, false};
+}
+Row Row_TopStripMenu()
+{
+    return {"TopStripMenu", Kind::Menu, &g.strip_menu_open, &g.strip_presses, true};
+}
+Row Row_AeroStart()
+{
+    return {"AeroStart", Kind::Menu, &g.aero_open, &g.aero_presses, true};
+}
+Row Row_DuetStart()
+{
+    return {"DuetStart", Kind::Menu, &g.duet_open, &g.duet_presses, true};
+}
+Row Row_PopupMenu()
+{
+    return {"PopupMenu", Kind::Menu, &g.popup_open, &g.menu_presses, true};
+}
+Row Row_AltTabHud()
+{
+    return {"AltTabHud", Kind::Menu, &g.alttab_open, &g.hud_presses, true};
+}
+Row Row_QuickLauncher()
+{
+    return {"QuickLauncher", Kind::Menu, &g.launcher_open, &g.launcher_presses, true};
+}
+Row Row_Calendar()
+{
+    return {"Calendar", Kind::Flyout, &g.cal_open, &g.cal_presses, true};
+}
+Row Row_NetPanel()
+{
+    return {"NetPanel", Kind::Flyout, &g.net_open, &g.net_presses, true};
+}
+Row Row_VolumeFlyout()
+{
+    return {"VolumeFlyout", Kind::Flyout, &g.vol_open, &g.vol_presses, true};
+}
+Row Row_TrayFlyout()
+{
+    return {"TrayFlyout", Kind::Flyout, &g.cc_open, &g.cc_presses, true};
+}
+Row Row_QuakeShell()
+{
+    return {"QuakeShell", Kind::Flyout, &g.quake_open, &g.quake_presses, true};
+}
+Row Row_Toast()
+{
+    return {"Toast", Kind::Panel, &g.toast_up, &g.toast_presses, false};
+}
+Row Row_Osk()
+{
+    return {"Osk", Kind::Panel, &g.osk_visible, &g.osk_presses, false};
+}
+Row Row_DragSession()
+{
+    return {"DragSession", Kind::Modal, &g.dnd, &g.drops, true};
+}
+Row Row_Dialog()
+{
+    return {"Dialog", Kind::Modal, nullptr, nullptr, true};
+}
+Row Row_ImeOverlay()
+{
+    return {"ImeOverlay", Kind::Panel, &g.ime, nullptr, false};
+}
+Row Row_Caption()
+{
+    return {"Caption", Kind::Panel, &g.caption, nullptr, false};
+}
+Row Row_Tty()
+{
+    return {"Tty", Kind::Screen, &g.tty, nullptr, false};
+}
+Row Row_ElevationPrompt()
+{
+    return {"ElevationPrompt", Kind::Screen, &g.elevation, nullptr, true};
+}
+Row Row_SecureAttention()
+{
+    return {"SecureAttention", Kind::Screen, &g.secure_attention, nullptr, true};
+}
+Row Row_GuardPrompt()
+{
+    return {"GuardPrompt", Kind::Screen, &g.guard, nullptr, true};
+}
+Row Row_SignInGate()
+{
+    return {"SignInGate", Kind::Screen, &g_login.active, &g.gate_presses, true};
+}
 
 #ifndef OIO_HAS_SURFACE_LIST
 // A tree without the list: the surfaces DesktopCompose paints there.
@@ -2738,65 +2745,65 @@ void Packet(u32 cx_in, u32 cy_in, u8 buttons, int wheel = 0)
     X(SignInGate, , , )
 #endif
 #define OIO_ROW(name, painter, covers, has_keys) Row_##name(),
-    const Row kRows[] = {DUETOS_OVERLAY_SURFACES(OIO_ROW)};
+const Row kRows[] = {DUETOS_OVERLAY_SURFACES(OIO_ROW)};
 #undef OIO_ROW
-    constexpr u32 kRowCount = sizeof(kRows) / sizeof(kRows[0]);
+constexpr u32 kRowCount = sizeof(kRows) / sizeof(kRows[0]);
 
-    bool Is(const Row& row, const char* name)
+bool Is(const Row& row, const char* name)
+{
+    return std::strcmp(row.name, name) == 0;
+}
+void TableReset()
+{
+    video::DialogCancelForSessionChange();
+    (void)video::DialogDrainResolved();
+    Reset();
+    g_login.mode = LoginMode::Gui;
+    g.table = true;
+    g.pe_window = true;
+    Packet(kBesideX, kBesideY, 0);
+    g.pe_moves = 0;
+}
+void SetOpen(const Row& row, bool open)
+{
+    if (Is(row, "Dialog"))
     {
-        return std::strcmp(row.name, name) == 0;
-    }
-    void TableReset()
-    {
-        video::DialogCancelForSessionChange();
-        (void)video::DialogDrainResolved();
-        Reset();
-        g_login.mode = LoginMode::Gui;
-        g.table = true;
-        g.pe_window = true;
-        Packet(kBesideX, kBesideY, 0);
-        g.pe_moves = 0;
-    }
-    void SetOpen(const Row& row, bool open)
-    {
-        if (Is(row, "Dialog"))
+        if (open)
         {
-            if (open)
-            {
-                (void)video::MessageBoxOpen("T", "B", nullptr, nullptr);
-            }
-            else
-            {
-                video::DialogCancelForSessionChange();
-                (void)video::DialogDrainResolved();
-            }
-            return;
+            (void)video::MessageBoxOpen("T", "B", nullptr, nullptr);
         }
-        if (row.open != nullptr)
+        else
         {
-            *row.open = open;
+            video::DialogCancelForSessionChange();
+            (void)video::DialogDrainResolved();
         }
+        return;
     }
-    bool IsOpen(const Row& row)
+    if (row.open != nullptr)
     {
-        return Is(row, "Dialog") ? video::DialogIsActive() : (row.open != nullptr && *row.open);
+        *row.open = open;
     }
-    // Everything the windows, apps and the desktop were given, and what the
-    // surfaces other than `owner` were.
-    u32 Below()
+}
+bool IsOpen(const Row& row)
+{
+    return Is(row, "Dialog") ? video::DialogIsActive() : (row.open != nullptr && *row.open);
+}
+// Everything the windows, apps and the desktop were given, and what the
+// surfaces other than `owner` were.
+u32 Below()
+{
+    return g.pe_downs + g.pe_ups + g.pe_moves + g.pe_right_downs + g.pe_right_ups + g.pe_wheels + g.app_presses +
+           g.app_releases + g.chrome_presses + g.context_menus;
+}
+u32 OthersTook(const Row& owner)
+{
+    u32 sum = 0;
+    for (const Row& row : kRows)
     {
-        return g.pe_downs + g.pe_ups + g.pe_moves + g.pe_right_downs + g.pe_right_ups + g.pe_wheels + g.app_presses +
-               g.app_releases + g.chrome_presses + g.context_menus;
+        sum += (row.took != nullptr && row.took != owner.took) ? *row.took : 0u;
     }
-    u32 OthersTook(const Row& owner)
-    {
-        u32 sum = 0;
-        for (const Row& row : kRows)
-        {
-            sum += (row.took != nullptr && row.took != owner.took) ? *row.took : 0u;
-        }
-        return sum;
-    }
+    return sum;
+}
 #define EXPECT_ROW(cond, row, what)                                                                                    \
     do                                                                                                                 \
     {                                                                                                                  \
@@ -2808,286 +2815,284 @@ void Packet(u32 cx_in, u32 cy_in, u8 buttons, int wheel = 0)
         EXPECT_TRUE(row_ok);                                                                                           \
     } while (false)
 
-    void TestOneSurface(const Row& row)
+void TestOneSurface(const Row& row)
+{
+    // Left press and release on it.
+    TableReset();
+    SetOpen(row, true);
+    Packet(kAllX, kAllY, 0);
+    Packet(kAllX, kAllY, 1);
+    EXPECT_ROW(row.took == nullptr || *row.took == 1, row, "gets the left press");
+    EXPECT_ROW(OthersTook(row) == 0, row, "no other surface gets the left press");
+    SetOpen(row, false); // a press can close it: what is held afterwards is still its own
+    Packet(kBesideX, kBesideY, 1);
+    Packet(kBesideX, kBesideY, 0);
+    EXPECT_ROW(Below() == 0, row, "nothing of its left press reaches what is below, after it closed either");
+
+    // Right press and release.
+    TableReset();
+    SetOpen(row, true);
+    Packet(kAllX, kAllY, 2);
+    EXPECT_ROW(row.kind != Kind::Menu || !IsOpen(row), row, "a right press closes a menu");
+    SetOpen(row, false);
+    Packet(kBesideX, kBesideY, 2);
+    Packet(kBesideX, kBesideY, 0);
+    if (Is(row, "Taskbar"))
     {
-        // Left press and release on it.
+        g.context_menus = 0; // its own menu
+        g.popup_open = false;
+    }
+    EXPECT_ROW(Below() == 0, row, "nothing of its right press reaches what is below");
+
+    // Both buttons in one packet.
+    TableReset();
+    SetOpen(row, true);
+    Packet(kAllX, kAllY, 3);
+    SetOpen(row, false);
+    Packet(kBesideX, kBesideY, 3);
+    Packet(kBesideX, kBesideY, 0);
+    g.context_menus = Is(row, "Taskbar") ? 0u : g.context_menus;
+    EXPECT_ROW(Below() == 0, row, "nothing of both buttons pressed at once reaches what is below");
+
+    // Wheel, moves, the shape of the pointer.
+    TableReset();
+    SetOpen(row, true);
+    Packet(kAllX, kAllY, 0, 1);
+    EXPECT_ROW(Below() == 0, row, "the wheel and the pointer's moves stop at it");
+    EXPECT_ROW(Is(row, "Tty") || g.shape == video::CursorShape::Arrow, row,
+               "the pointer has no shape of a window under it");
+
+    // A window that holds a button gets the release over it.
+    TableReset();
+    Packet(kBesideX, kBesideY, 1);
+    EXPECT_ROW(g.pe_downs == 1 && g.app_presses == 1, row, "(the window below got the press)");
+    SetOpen(row, true);
+    Packet(kAllX, kAllY, 1);
+    Packet(kAllX, kAllY, 0);
+    EXPECT_ROW(row.took == nullptr || *row.took == 0, row, "gets nothing of a gesture that began below");
+    if (row.kind == Kind::Screen)
+    {
+        // Nothing on the desktop hears anything while it is up. Afterwards no
+        // app is left holding the button.
+        EXPECT_ROW(g.pe_ups == 0 && g.app_releases == 0, row, "keeps the release, too");
+        SetOpen(row, false);
+        Packet(kBesideX, kBesideY, 0);
+    }
+    else
+    {
+        EXPECT_ROW(g.pe_ups == 1, row, "the window that got the press gets the release over it");
+    }
+    EXPECT_ROW(g.app_releases == 1 && g.pe_downs == 1 && g.app_presses == 1, row, "no app is left holding the button");
+
+    // A press beside it. A menu or a modal box takes that one as well.
+    if (row.kind == Kind::Panel || row.kind == Kind::Flyout)
+    {
+        for (const u8 button : {u8{1}, u8{2}})
+        {
+            TableReset();
+            SetOpen(row, true);
+            Packet(kBesideX, kBesideY, button);
+            EXPECT_ROW((button == 1 ? g.pe_downs : g.pe_right_downs) == 1, row, "a press beside it is the window's");
+            EXPECT_ROW(IsOpen(row) == (row.kind == Kind::Panel), row,
+                       "a press beside a flyout closes it, no other panel");
+        }
+    }
+    else
+    {
         TableReset();
         SetOpen(row, true);
-        Packet(kAllX, kAllY, 0);
-        Packet(kAllX, kAllY, 1);
-        EXPECT_ROW(row.took == nullptr || *row.took == 1, row, "gets the left press");
-        EXPECT_ROW(OthersTook(row) == 0, row, "no other surface gets the left press");
-        SetOpen(row, false); // a press can close it: what is held afterwards is still its own
         Packet(kBesideX, kBesideY, 1);
         Packet(kBesideX, kBesideY, 0);
-        EXPECT_ROW(Below() == 0, row, "nothing of its left press reaches what is below, after it closed either");
+        EXPECT_ROW(Below() == 0, row, "takes the press beside it");
+    }
 
-        // Right press and release.
+    // Keys: a letter, a chord of the apps, Alt+F4, and Esc.
+    // (The gate and the secure screen read theirs before this part.)
+    if (Is(row, "SignInGate") || Is(row, "SecureAttention"))
+    {
+        return;
+    }
+    TableReset();
+    SetOpen(row, true);
+    EXPECT_ROW(KeyWith('x', kPlain) == row.keys, row, "a typed letter");
+    TableReset();
+    SetOpen(row, true);
+    EXPECT_ROW(KeyWith('x', kCtrl) == row.keys, row, "Ctrl+X");
+    TableReset();
+    SetOpen(row, true);
+    EXPECT_ROW(KeyWith(duetos::drivers::input::kKeyF4, kAlt) == row.keys, row, "Alt+F4");
+    if (row.kind == Kind::Flyout && row.keys && !Is(row, "QuakeShell")) // the console's own FeedKey has Esc
+    {
         TableReset();
         SetOpen(row, true);
-        Packet(kAllX, kAllY, 2);
-        EXPECT_ROW(row.kind != Kind::Menu || !IsOpen(row), row, "a right press closes a menu");
-        SetOpen(row, false);
-        Packet(kBesideX, kBesideY, 2);
-        Packet(kBesideX, kBesideY, 0);
-        if (Is(row, "Taskbar"))
-        {
-            g.context_menus = 0; // its own menu
-            g.popup_open = false;
-        }
-        EXPECT_ROW(Below() == 0, row, "nothing of its right press reaches what is below");
+        EXPECT_ROW(KeyWith(duetos::drivers::input::kKeyEsc, kPlain) && !IsOpen(row), row, "Esc closes it");
+    }
+}
 
-        // Both buttons in one packet.
-        TableReset();
-        SetOpen(row, true);
-        Packet(kAllX, kAllY, 3);
-        SetOpen(row, false);
-        Packet(kBesideX, kBesideY, 3);
-        Packet(kBesideX, kBesideY, 0);
-        g.context_menus = Is(row, "Taskbar") ? 0u : g.context_menus;
-        EXPECT_ROW(Below() == 0, row, "nothing of both buttons pressed at once reaches what is below");
+void TestEverySurfaceTimesEveryInput()
+{
+#ifdef OIO_HAS_SURFACE_LIST
+    static_assert(kRowCount == video::kOverlaySurfaceCount);
+#endif
+    // The control: with nothing open, all of it reaches the window.
+    TableReset();
+    Packet(kAllX, kAllY, 0, 1);
+    EXPECT_EQ(g.pe_moves, 1u);
+    EXPECT_EQ(g.pe_wheels, 1u);
+    EXPECT_TRUE(g.shape == video::CursorShape::IBeam);
+    Packet(kAllX, kAllY, 1);
+    Packet(kAllX, kAllY, 3);
+    Packet(kAllX, kAllY, 0);
+    EXPECT_TRUE(g.pe_downs == 1 && g.pe_ups == 1 && g.pe_right_downs == 1 && g.pe_right_ups == 1);
+    EXPECT_TRUE(g.app_presses == 1 && g.app_releases == 1);
+    EXPECT_FALSE(KeyWith('x', kPlain));
+    EXPECT_FALSE(KeyWith('x', kCtrl));
+    for (u32 i = 1; i < kRowCount; ++i)
+    {
+        TestOneSurface(kRows[i]);
+    }
+}
 
-        // Wheel, moves, the shape of the pointer.
-        TableReset();
-        SetOpen(row, true);
-        Packet(kAllX, kAllY, 0, 1);
-        EXPECT_ROW(Below() == 0, row, "the wheel and the pointer's moves stop at it");
-        EXPECT_ROW(Is(row, "Tty") || g.shape == video::CursorShape::Arrow, row,
-                   "the pointer has no shape of a window under it");
-
-        // A window that holds a button gets the release over it.
-        TableReset();
-        Packet(kBesideX, kBesideY, 1);
-        EXPECT_ROW(g.pe_downs == 1 && g.app_presses == 1, row, "(the window below got the press)");
-        SetOpen(row, true);
-        Packet(kAllX, kAllY, 1);
-        Packet(kAllX, kAllY, 0);
-        EXPECT_ROW(row.took == nullptr || *row.took == 0, row, "gets nothing of a gesture that began below");
-        if (row.kind == Kind::Screen)
+// Two surfaces over each other: the upper one gets the press, the lower one
+// nothing. The list's order is the paint order.
+void TestEverySurfaceOverEveryOther()
+{
+    for (u32 upper = 1; upper < kRowCount; ++upper)
+    {
+        for (u32 lower = 1; lower < upper; ++lower)
         {
-            // Nothing on the desktop hears anything while it is up. Afterwards no
-            // app is left holding the button.
-            EXPECT_ROW(g.pe_ups == 0 && g.app_releases == 0, row, "keeps the release, too");
-            SetOpen(row, false);
-            Packet(kBesideX, kBesideY, 0);
-        }
-        else
-        {
-            EXPECT_ROW(g.pe_ups == 1, row, "the window that got the press gets the release over it");
-        }
-        EXPECT_ROW(g.app_releases == 1 && g.pe_downs == 1 && g.app_presses == 1, row,
-                   "no app is left holding the button");
-
-        // A press beside it. A menu or a modal box takes that one as well.
-        if (row.kind == Kind::Panel || row.kind == Kind::Flyout)
-        {
+            // The one exception: a key of the on-screen keyboard beside the
+            // dialog's box.
+            const bool osk_key = Is(kRows[upper], "Dialog") && Is(kRows[lower], "Osk");
+            const Row& owner = osk_key ? kRows[lower] : kRows[upper];
+            if (Is(kRows[upper], "SignInGate") && Is(kRows[lower], "Tty"))
+            {
+                continue; // the graphical gate is never up in text mode
+            }
             for (const u8 button : {u8{1}, u8{2}})
             {
                 TableReset();
-                SetOpen(row, true);
-                Packet(kBesideX, kBesideY, button);
-                EXPECT_ROW((button == 1 ? g.pe_downs : g.pe_right_downs) == 1, row,
-                           "a press beside it is the window's");
-                EXPECT_ROW(IsOpen(row) == (row.kind == Kind::Panel), row,
-                           "a press beside a flyout closes it, no other panel");
-            }
-        }
-        else
-        {
-            TableReset();
-            SetOpen(row, true);
-            Packet(kBesideX, kBesideY, 1);
-            Packet(kBesideX, kBesideY, 0);
-            EXPECT_ROW(Below() == 0, row, "takes the press beside it");
-        }
-
-        // Keys: a letter, a chord of the apps, Alt+F4, and Esc.
-        // (The gate and the secure screen read theirs before this part.)
-        if (Is(row, "SignInGate") || Is(row, "SecureAttention"))
-        {
-            return;
-        }
-        TableReset();
-        SetOpen(row, true);
-        EXPECT_ROW(KeyWith('x', kPlain) == row.keys, row, "a typed letter");
-        TableReset();
-        SetOpen(row, true);
-        EXPECT_ROW(KeyWith('x', kCtrl) == row.keys, row, "Ctrl+X");
-        TableReset();
-        SetOpen(row, true);
-        EXPECT_ROW(KeyWith(duetos::drivers::input::kKeyF4, kAlt) == row.keys, row, "Alt+F4");
-        if (row.kind == Kind::Flyout && row.keys && !Is(row, "QuakeShell")) // the console's own FeedKey has Esc
-        {
-            TableReset();
-            SetOpen(row, true);
-            EXPECT_ROW(KeyWith(duetos::drivers::input::kKeyEsc, kPlain) && !IsOpen(row), row, "Esc closes it");
-        }
-    }
-
-    void TestEverySurfaceTimesEveryInput()
-    {
+                SetOpen(kRows[lower], true);
+                SetOpen(kRows[upper], true);
 #ifdef OIO_HAS_SURFACE_LIST
-        static_assert(kRowCount == video::kOverlaySurfaceCount);
+                EXPECT_TRUE(video::OverlaySurfaceAt(kAllX, kAllY) ==
+                            static_cast<video::OverlaySurface>(osk_key ? lower : upper));
 #endif
-        // The control: with nothing open, all of it reaches the window.
-        TableReset();
-        Packet(kAllX, kAllY, 0, 1);
-        EXPECT_EQ(g.pe_moves, 1u);
-        EXPECT_EQ(g.pe_wheels, 1u);
-        EXPECT_TRUE(g.shape == video::CursorShape::IBeam);
-        Packet(kAllX, kAllY, 1);
-        Packet(kAllX, kAllY, 3);
-        Packet(kAllX, kAllY, 0);
-        EXPECT_TRUE(g.pe_downs == 1 && g.pe_ups == 1 && g.pe_right_downs == 1 && g.pe_right_ups == 1);
-        EXPECT_TRUE(g.app_presses == 1 && g.app_releases == 1);
-        EXPECT_FALSE(KeyWith('x', kPlain));
-        EXPECT_FALSE(KeyWith('x', kCtrl));
-        for (u32 i = 1; i < kRowCount; ++i)
-        {
-            TestOneSurface(kRows[i]);
-        }
-    }
-
-    // Two surfaces over each other: the upper one gets the press, the lower one
-    // nothing. The list's order is the paint order.
-    void TestEverySurfaceOverEveryOther()
-    {
-        for (u32 upper = 1; upper < kRowCount; ++upper)
-        {
-            for (u32 lower = 1; lower < upper; ++lower)
-            {
-                // The one exception: a key of the on-screen keyboard beside the
-                // dialog's box.
-                const bool osk_key = Is(kRows[upper], "Dialog") && Is(kRows[lower], "Osk");
-                const Row& owner = osk_key ? kRows[lower] : kRows[upper];
-                if (Is(kRows[upper], "SignInGate") && Is(kRows[lower], "Tty"))
+                Packet(kAllX, kAllY, button);
+                Packet(kAllX, kAllY, 0, 1);
+                if (button == 1 && owner.took != nullptr && *owner.took != 1)
                 {
-                    continue; // the graphical gate is never up in text mode
+                    std::printf("%s over %s: ", kRows[upper].name, kRows[lower].name);
+                    EXPECT_ROW(false, owner, "gets the press");
                 }
-                for (const u8 button : {u8{1}, u8{2}})
+                if (OthersTook(owner) != 0)
                 {
-                    TableReset();
-                    SetOpen(kRows[lower], true);
-                    SetOpen(kRows[upper], true);
-#ifdef OIO_HAS_SURFACE_LIST
-                    EXPECT_TRUE(video::OverlaySurfaceAt(kAllX, kAllY) ==
-                                static_cast<video::OverlaySurface>(osk_key ? lower : upper));
-#endif
-                    Packet(kAllX, kAllY, button);
-                    Packet(kAllX, kAllY, 0, 1);
-                    if (button == 1 && owner.took != nullptr && *owner.took != 1)
-                    {
-                        std::printf("%s over %s: ", kRows[upper].name, kRows[lower].name);
-                        EXPECT_ROW(false, owner, "gets the press");
-                    }
-                    if (OthersTook(owner) != 0)
-                    {
-                        std::printf("%s over %s: ", kRows[upper].name, kRows[lower].name);
-                        EXPECT_ROW(false, owner, "nothing under it gets the press");
-                    }
-                    g.context_menus = Is(owner, "Taskbar") ? 0u : g.context_menus;
-                    const u32 moved = g.pe_moves; // the upper one closed: the second packet is the window's
-                    EXPECT_ROW(Below() == moved + g.pe_wheels, owner, "no window gets the press");
+                    std::printf("%s over %s: ", kRows[upper].name, kRows[lower].name);
+                    EXPECT_ROW(false, owner, "nothing under it gets the press");
                 }
+                g.context_menus = Is(owner, "Taskbar") ? 0u : g.context_menus;
+                const u32 moved = g.pe_moves; // the upper one closed: the second packet is the window's
+                EXPECT_ROW(Below() == moved + g.pe_wheels, owner, "no window gets the press");
             }
         }
     }
+}
 
-    // Opening one flyout from the dock closes the one that is open; a press on
-    // the control of the open one closes it and does not open it again.
-    void TestOneFlyoutAtATime()
+// Opening one flyout from the dock closes the one that is open; a press on
+// the control of the open one closes it and does not open it again.
+void TestOneFlyoutAtATime()
+{
+    struct Cell
     {
-        struct Cell
+        const char* name;
+        Rect at;
+        bool* open;
+    };
+    const Cell cells[] = {{"clock", kClockCell, &g.cal_open},
+                          {"network", kNetCell, &g.net_open},
+                          {"volume", kVolumeCell, &g.vol_open},
+                          {"chevron", kChevronCell, &g.tray_open}};
+    for (const Cell& first : cells)
+    {
+        for (const Cell& second : cells)
         {
-            const char* name;
-            Rect at;
-            bool* open;
-        };
-        const Cell cells[] = {{"clock", kClockCell, &g.cal_open},
-                              {"network", kNetCell, &g.net_open},
-                              {"volume", kVolumeCell, &g.vol_open},
-                              {"chevron", kChevronCell, &g.tray_open}};
-        for (const Cell& first : cells)
-        {
-            for (const Cell& second : cells)
-            {
-                TableReset();
-                g.table = false;
-                Packet(first.at.x + 4, first.at.y + 4, 1);
-                Packet(first.at.x + 4, first.at.y + 4, 0);
-                EXPECT_TRUE(*first.open);
-                Packet(second.at.x + 4, second.at.y + 4, 1);
-                Packet(second.at.x + 4, second.at.y + 4, 0);
-                if (*second.open != (&first != &second) || (&first != &second && *first.open))
-                {
-                    std::printf("%s, then %s\n", first.name, second.name);
-                }
-                EXPECT_EQ(*second.open, &first != &second);
-                EXPECT_TRUE(&first == &second || !*first.open);
-            }
-            // The pointer resting on the network cell opens no preview beside it.
             TableReset();
             g.table = false;
             Packet(first.at.x + 4, first.at.y + 4, 1);
-            Packet(kNetCell.x + 4, kNetCell.y + 4, 0);
-            EXPECT_FALSE(g.net_preview);
+            Packet(first.at.x + 4, first.at.y + 4, 0);
+            EXPECT_TRUE(*first.open);
+            Packet(second.at.x + 4, second.at.y + 4, 1);
+            Packet(second.at.x + 4, second.at.y + 4, 0);
+            if (*second.open != (&first != &second) || (&first != &second && *first.open))
+            {
+                std::printf("%s, then %s\n", first.name, second.name);
+            }
+            EXPECT_EQ(*second.open, &first != &second);
+            EXPECT_TRUE(&first == &second || !*first.open);
         }
-        // With nothing open it does, and it goes when the pointer leaves.
+        // The pointer resting on the network cell opens no preview beside it.
         TableReset();
         g.table = false;
+        Packet(first.at.x + 4, first.at.y + 4, 1);
         Packet(kNetCell.x + 4, kNetCell.y + 4, 0);
-        EXPECT_TRUE(g.net_preview);
-        Packet(kBesideX, kBesideY, 0);
         EXPECT_FALSE(g.net_preview);
     }
+    // With nothing open it does, and it goes when the pointer leaves.
+    TableReset();
+    g.table = false;
+    Packet(kNetCell.x + 4, kNetCell.y + 4, 0);
+    EXPECT_TRUE(g.net_preview);
+    Packet(kBesideX, kBesideY, 0);
+    EXPECT_FALSE(g.net_preview);
+}
 
-    // rv3-4: the button that signs in is still down when the desktop is back.
-    void TestAPressOnTheGateIsNotOneOnTheDesktop()
-    {
-        TableReset();
-        g_login.active = true;
-        Packet(kBesideX, kBesideY, 1);
-        EXPECT_EQ(g.gate_presses, 1u);
-        g_login.active = false;
-        Packet(kBesideX, kBesideY, 1);
-        Packet(kBesideX + 1, kBesideY, 1);
-        Packet(kBesideX + 1, kBesideY, 0);
-        EXPECT_EQ(Below(), 0u);
-        // The next press is the desktop's again.
-        Packet(kBesideX + 1, kBesideY, 1);
-        EXPECT_EQ(g.pe_downs, 1u);
-    }
+// rv3-4: the button that signs in is still down when the desktop is back.
+void TestAPressOnTheGateIsNotOneOnTheDesktop()
+{
+    TableReset();
+    g_login.active = true;
+    Packet(kBesideX, kBesideY, 1);
+    EXPECT_EQ(g.gate_presses, 1u);
+    g_login.active = false;
+    Packet(kBesideX, kBesideY, 1);
+    Packet(kBesideX + 1, kBesideY, 1);
+    Packet(kBesideX + 1, kBesideY, 0);
+    EXPECT_EQ(Below(), 0u);
+    // The next press is the desktop's again.
+    Packet(kBesideX + 1, kBesideY, 1);
+    EXPECT_EQ(g.pe_downs, 1u);
+}
 
-    // The window closes under the pointer: the rest of the press is not one on
-    // the window behind it.
-    void TestTheCloseBoxPressEndsAtTheCloseBox()
-    {
-        TableReset();
-        Packet(kCloseBox.x + 2, kCloseBox.y + 2, 1);
-        EXPECT_EQ(g.pe_closes, 1u);
-        Packet(kCloseBox.x + 3, kCloseBox.y + 2, 1);
-        Packet(kCloseBox.x + 3, kCloseBox.y + 2, 0);
-        EXPECT_EQ(g.pe_downs + g.pe_ups + g.app_presses + g.pe_moves, 0u);
-    }
+// The window closes under the pointer: the rest of the press is not one on
+// the window behind it.
+void TestTheCloseBoxPressEndsAtTheCloseBox()
+{
+    TableReset();
+    Packet(kCloseBox.x + 2, kCloseBox.y + 2, 1);
+    EXPECT_EQ(g.pe_closes, 1u);
+    Packet(kCloseBox.x + 3, kCloseBox.y + 2, 1);
+    Packet(kCloseBox.x + 3, kCloseBox.y + 2, 0);
+    EXPECT_EQ(g.pe_downs + g.pe_ups + g.app_presses + g.pe_moves, 0u);
+}
 
-    // TrackPopupMenu: a program's popup never takes down, or lies under, what the
-    // user has open.
-    void TestAProgramPopupNeedsAFreeDesktop()
-    {
+// TrackPopupMenu: a program's popup never takes down, or lies under, what the
+// user has open.
+void TestAProgramPopupNeedsAFreeDesktop()
+{
 #ifdef OIO_HAS_SURFACE_LIST
-        for (u32 i = 0; i < kRowCount; ++i)
-        {
-            TableReset();
-            SetOpen(kRows[i], true);
-            EXPECT_ROW(video::OverlayAllowsProgramPopup(video::OverlayKeyboardOwner()) ==
-                               (!kRows[i].keys && !Is(kRows[i], "Tty")) ||
-                           Is(kRows[i], "PopupMenu"),
-                       kRows[i], "a program's popup menu");
-        }
+    for (u32 i = 0; i < kRowCount; ++i)
+    {
+        TableReset();
+        SetOpen(kRows[i], true);
+        EXPECT_ROW(video::OverlayAllowsProgramPopup(video::OverlayKeyboardOwner()) ==
+                           (!kRows[i].keys && !Is(kRows[i], "Tty")) ||
+                       Is(kRows[i], "PopupMenu"),
+                   kRows[i], "a program's popup menu");
+    }
 #else
     EXPECT_TRUE(false); // no rule to ask
 #endif
-    }
+}
 
 } // namespace
 } // namespace duetos::core
