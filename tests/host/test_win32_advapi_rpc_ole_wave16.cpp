@@ -1399,6 +1399,145 @@ void TestOle32DocfileModes()
     EXPECT_EQ(g_mock_vfs.size(), files_before);
 }
 
+// Compound-file helpers for the tests below (all calls stay in the mock VFS).
+namespace docfile
+{
+using namespace host_ole32;
+
+// Create an empty stream called `name` under stg.
+void AddStream(OleStorageObj* stg, const char* name)
+{
+    auto wname = ToUtf16(name);
+    void* raw = nullptr;
+    EXPECT_EQ(stg->lpVtbl->CreateStream(stg, wname.data(), 0x12u, 0, 0, &raw), S_OK);
+    if (raw)
+        static_cast<OleStreamObj*>(raw)->lpVtbl->Release(static_cast<OleStreamObj*>(raw));
+}
+
+bool HasStream(OleStorageObj* stg, const char* name)
+{
+    auto wname = ToUtf16(name);
+    void* raw = nullptr;
+    const bool ok = stg->lpVtbl->OpenStream(stg, wname.data(), nullptr, 0x10u, 0, &raw) == S_OK;
+    if (raw)
+        static_cast<OleStreamObj*>(raw)->lpVtbl->Release(static_cast<OleStreamObj*>(raw));
+    return ok;
+}
+
+void Close(OleStorageObj* stg)
+{
+    if (stg)
+        stg->lpVtbl->Release(stg);
+}
+
+OleStorageObj* Create(const char* path, DWORD mode)
+{
+    auto wpath = ToUtf16(path);
+    void* raw = nullptr;
+    EXPECT_EQ(StgCreateDocfile(wpath.data(), mode, 0, &raw), S_OK);
+    return static_cast<OleStorageObj*>(raw);
+}
+
+OleStorageObj* Open(const char* path, DWORD mode)
+{
+    auto wpath = ToUtf16(path);
+    void* raw = nullptr;
+    EXPECT_EQ(StgOpenStorage(wpath.data(), nullptr, mode, nullptr, 0, &raw), S_OK);
+    return static_cast<OleStorageObj*>(raw);
+}
+} // namespace docfile
+
+// A transacted overwrite happens at root Commit; without one the old contents stay.
+void TestOle32TransactedCreateDefersTheOverwrite()
+{
+    using namespace host_ole32;
+    const DWORD kTransactedCreate = 0x11012u;
+    const char* path = "/tmp/report.ole";
+
+    auto* stg = docfile::Create(path, 0x1012u);
+    docfile::AddStream(stg, "Old");
+    docfile::Close(stg);
+    const std::vector<uint8_t> original = g_mock_vfs[path];
+
+    // Released without Commit.
+    stg = docfile::Create(path, kTransactedCreate);
+    EXPECT_TRUE(g_mock_vfs[path] == original);
+    EXPECT_TRUE(!docfile::HasStream(stg, "Old"));
+    docfile::AddStream(stg, "New");
+    docfile::Close(stg);
+    EXPECT_TRUE(g_mock_vfs[path] == original);
+    g_mock_vfs[path] = original;
+
+    // StgCreateStorageEx follows the same rule.
+    auto wpath = ToUtf16(path);
+    void* raw = nullptr;
+    EXPECT_EQ(StgCreateStorageEx(wpath.data(), kTransactedCreate, 0, 0, nullptr, nullptr, nullptr, &raw), S_OK);
+    docfile::Close(static_cast<OleStorageObj*>(raw));
+    EXPECT_TRUE(g_mock_vfs[path] == original);
+    g_mock_vfs[path] = original;
+
+    // Revert before the first Commit leaves the new, empty storage and the old file.
+    stg = docfile::Create(path, kTransactedCreate);
+    docfile::AddStream(stg, "New");
+    EXPECT_EQ(stg->lpVtbl->Revert(stg), S_OK);
+    EXPECT_TRUE(!docfile::HasStream(stg, "New"));
+    EXPECT_TRUE(!docfile::HasStream(stg, "Old"));
+    EXPECT_TRUE(g_mock_vfs[path] == original);
+    g_mock_vfs[path] = original;
+
+    // Commit replaces the file.
+    docfile::AddStream(stg, "New");
+    EXPECT_EQ(stg->lpVtbl->Commit(stg, 0u), S_OK);
+    docfile::Close(stg);
+    stg = docfile::Open(path, 0x10u);
+    EXPECT_TRUE(docfile::HasStream(stg, "New"));
+    EXPECT_TRUE(!docfile::HasStream(stg, "Old"));
+    docfile::Close(stg);
+
+    // A name with no file yet is created at once, transacted or not.
+    stg = docfile::Create("/tmp/fresh.ole", kTransactedCreate);
+    EXPECT_TRUE(!g_mock_vfs["/tmp/fresh.ole"].empty());
+    docfile::Close(stg);
+
+    // The same over a byte array that already holds a document.
+    void* lkb_raw = nullptr;
+    EXPECT_EQ(CreateILockBytesOnHGlobal(nullptr, 1, &lkb_raw), S_OK);
+    raw = nullptr;
+    EXPECT_EQ(StgCreateDocfileOnILockBytes(lkb_raw, 0x1012u, 0u, &raw), S_OK);
+    stg = static_cast<OleStorageObj*>(raw);
+    docfile::AddStream(stg, "Old");
+    docfile::Close(stg);
+    auto reopen = [lkb_raw]()
+    {
+        void* out = nullptr;
+        EXPECT_EQ(StgOpenStorageOnILockBytes(lkb_raw, nullptr, 0x10u, nullptr, 0, &out), S_OK);
+        return static_cast<OleStorageObj*>(out);
+    };
+
+    raw = nullptr;
+    EXPECT_EQ(StgCreateDocfileOnILockBytes(lkb_raw, kTransactedCreate, 0u, &raw), S_OK);
+    stg = static_cast<OleStorageObj*>(raw);
+    docfile::AddStream(stg, "New");
+    docfile::Close(stg);
+    auto* seen = reopen();
+    EXPECT_TRUE(docfile::HasStream(seen, "Old"));
+    docfile::Close(seen);
+
+    raw = nullptr;
+    EXPECT_EQ(StgCreateDocfileOnILockBytes(lkb_raw, kTransactedCreate, 0u, &raw), S_OK);
+    stg = static_cast<OleStorageObj*>(raw);
+    EXPECT_EQ(stg->lpVtbl->Revert(stg), S_OK);
+    EXPECT_TRUE(!docfile::HasStream(stg, "Old"));
+    docfile::AddStream(stg, "New");
+    EXPECT_EQ(stg->lpVtbl->Commit(stg, 0u), S_OK);
+    seen = reopen();
+    EXPECT_TRUE(docfile::HasStream(seen, "New"));
+    EXPECT_TRUE(!docfile::HasStream(seen, "Old"));
+    docfile::Close(seen);
+    docfile::Close(stg);
+    static_cast<OleLockBytesObj*>(lkb_raw)->lpVtbl->Release(static_cast<OleLockBytesObj*>(lkb_raw));
+}
+
 // Objects opened on an element stay callable after it is destroyed, and fail.
 void TestOle32DestroyedElementsAreReverted()
 {
@@ -1630,6 +1769,7 @@ int main()
     TestOle32MallocCfbAndMonikers();
     TestOle32HGlobalContentIsNotAHeader();
     TestOle32DocfileModes();
+    TestOle32TransactedCreateDefersTheOverwrite();
     TestOle32DestroyedElementsAreReverted();
     TestIphlpapiMibAndRoutes();
     return finish_main("test_win32_advapi_rpc_ole_wave16");
