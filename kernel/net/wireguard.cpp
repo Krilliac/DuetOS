@@ -238,6 +238,7 @@ struct Interface
     u8 public_key[kWgKeyBytes];
     u8 cookie_secret[kWgKeyBytes];
     u64 cookie_secret_ticks;
+    bool cookie_secret_valid; ///< false until a secret was drawn from a seeded pool: no cookie is made or accepted
     Peer peers[kWgMaxPeersPerInterface];
 };
 
@@ -595,7 +596,8 @@ i32 CreateInterface(const u8 private_key[kWgKeyBytes], u16 listen_port)
     u8 cookie_sec[kWgKeyBytes];
     crypto::ScopeWipe wipe_sec{cookie_sec, sizeof(cookie_sec)};
     crypto::X25519Base(pub, private_key);
-    core::RandomFillBytes(cookie_sec, sizeof(cookie_sec));
+    // Without a seeded pool the interface starts with no cookie secret; TimerTick draws it later.
+    const bool have_cookie_sec = core::RandomFillKeyBytes(cookie_sec, sizeof(cookie_sec));
 
     const sync::IrqFlags flags = sync::SpinLockAcquire(g_wg_lock);
     i32 slot = -1;
@@ -613,7 +615,9 @@ i32 CreateInterface(const u8 private_key[kWgKeyBytes], u16 listen_port)
             g_ifaces[i].next_sender_index = 1u + (i << 24);
             CopyBytes(g_ifaces[i].private_key, private_key, kWgKeyBytes);
             CopyBytes(g_ifaces[i].public_key, pub, kWgKeyBytes);
-            CopyBytes(g_ifaces[i].cookie_secret, cookie_sec, kWgKeyBytes);
+            if (have_cookie_sec)
+                CopyBytes(g_ifaces[i].cookie_secret, cookie_sec, kWgKeyBytes);
+            g_ifaces[i].cookie_secret_valid = have_cookie_sec;
             g_ifaces[i].cookie_secret_ticks = 0;
             slot = static_cast<i32>(i);
             break;
@@ -668,7 +672,8 @@ bool RotateCookieSecret(u32 iface_id, u64 now_ticks)
         return false;
     u8 fresh[kWgKeyBytes];
     crypto::ScopeWipe wipe_fresh{fresh, sizeof(fresh)};
-    core::RandomFillBytes(fresh, sizeof(fresh));
+    if (!core::RandomFillKeyBytes(fresh, sizeof(fresh)))
+        return false;
 
     const sync::IrqFlags flags = sync::SpinLockAcquire(g_wg_lock);
     const bool ok = g_ifaces[iface_id].active;
@@ -676,6 +681,7 @@ bool RotateCookieSecret(u32 iface_id, u64 now_ticks)
     {
         CopyBytes(g_ifaces[iface_id].cookie_secret, fresh, kWgKeyBytes);
         g_ifaces[iface_id].cookie_secret_ticks = now_ticks;
+        g_ifaces[iface_id].cookie_secret_valid = true;
     }
     sync::SpinLockRelease(g_wg_lock, flags);
     return ok;
@@ -996,7 +1002,7 @@ WgStatus ConsumeInitiation(u32 iface_id, const u8* pkt, u64 pkt_len, Ipv4Address
     // 2. If under load, verify MAC2 against per-endpoint cookie.
     if (iface.under_load)
     {
-        if (crypto::ConstTimeIsZero(pkt + 132, kWgMacBytes))
+        if (!iface.cookie_secret_valid || crypto::ConstTimeIsZero(pkt + 132, kWgMacBytes))
         {
             sync::SpinLockRelease(g_wg_lock, flags);
             return WgStatus::CookieRequired;
@@ -1272,7 +1278,7 @@ WgStatus ConsumeResponse(u32 iface_id, const u8* pkt, u64 pkt_len, Ipv4Address s
     // 2. If under load, verify MAC2.
     if (iface.under_load)
     {
-        if (crypto::ConstTimeIsZero(pkt + 76, kWgMacBytes))
+        if (!iface.cookie_secret_valid || crypto::ConstTimeIsZero(pkt + 76, kWgMacBytes))
         {
             sync::SpinLockRelease(g_wg_lock, flags);
             return WgStatus::CookieRequired;
@@ -1412,8 +1418,8 @@ WgStatus CreateCookieReply(u32 iface_id, const u8* trigger_pkt, u64 trigger_len,
     u8 nonce[kWgCookieNonceBytes];
     if (opt_nonce24 != nullptr)
         CopyBytes(nonce, opt_nonce24, kWgCookieNonceBytes);
-    else
-        core::RandomFillBytes(nonce, kWgCookieNonceBytes);
+    else if (!core::RandomFillKeyBytes(nonce, kWgCookieNonceBytes))
+        return WgStatus::NoEntropy;
 
     const sync::IrqFlags flags = sync::SpinLockAcquire(g_wg_lock);
     if (!g_ifaces[iface_id].active)
@@ -1423,6 +1429,11 @@ WgStatus CreateCookieReply(u32 iface_id, const u8* trigger_pkt, u64 trigger_len,
     }
 
     const Interface& iface = g_ifaces[iface_id];
+    if (!iface.cookie_secret_valid)
+    {
+        sync::SpinLockRelease(g_wg_lock, flags);
+        return WgStatus::NoEntropy;
+    }
     u8 cookie[kWgCookieBytes];
     u8 cookie_key[kWgKeyBytes];
     crypto::ScopeWipe wipe_cookie{cookie, sizeof(cookie)};
@@ -1588,8 +1599,9 @@ void TimerTick(u64 now_ticks)
         const sync::IrqFlags flags = sync::SpinLockAcquire(g_wg_lock);
         for (u32 i = 0; i < kWgMaxInterfaces; ++i)
         {
-            if (g_ifaces[i].active && now_ticks >= g_ifaces[i].cookie_secret_ticks &&
-                (now_ticks - g_ifaces[i].cookie_secret_ticks) >= kCookieLifetimeTicks)
+            if (g_ifaces[i].active && (!g_ifaces[i].cookie_secret_valid ||
+                                       (now_ticks >= g_ifaces[i].cookie_secret_ticks &&
+                                        (now_ticks - g_ifaces[i].cookie_secret_ticks) >= kCookieLifetimeTicks)))
             {
                 need_secret[i] = true;
             }
@@ -1600,7 +1612,7 @@ void TimerTick(u64 now_ticks)
     for (u32 i = 0; i < kWgMaxInterfaces; ++i)
     {
         if (need_secret[i])
-            core::RandomFillBytes(fresh_secrets[i], kWgKeyBytes);
+            need_secret[i] = core::RandomFillKeyBytes(fresh_secrets[i], kWgKeyBytes);
     }
 
     const sync::IrqFlags flags = sync::SpinLockAcquire(g_wg_lock);
@@ -1613,6 +1625,7 @@ void TimerTick(u64 now_ticks)
         {
             CopyBytes(iface.cookie_secret, fresh_secrets[i], kWgKeyBytes);
             iface.cookie_secret_ticks = now_ticks;
+            iface.cookie_secret_valid = true;
         }
         for (u32 p = 0; p < kWgMaxPeersPerInterface; ++p)
         {

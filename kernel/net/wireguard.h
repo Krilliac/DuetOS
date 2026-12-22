@@ -72,7 +72,7 @@ enum class WgStatus : u8
     ZeroSharedSecret,
     TransportFailed, // sink.send_udp refused the datagram
     NoSession,       // no live session; a rate-limited initiation was sent, packet dropped
-    NoEntropy,       // the random pool is unseeded: no ephemeral key can be made
+    NoEntropy,       // the random pool is unseeded: no ephemeral key or cookie can be made
 };
 
 /// 64-bit sliding anti-replay window for 64-bit transport packet counters.
@@ -127,7 +127,8 @@ bool GetInterfacePublicKey(u32 iface_id, u8 out_pub[kWgKeyBytes]);
 /// Toggle under-load DoS mitigation (requires valid MAC2 cookie on handshakes).
 bool SetUnderLoad(u32 iface_id, bool under_load);
 
-/// Force rotation of the interface's 32-byte cookie secret.
+/// Force rotation of the interface's 32-byte cookie secret. False for an
+/// inactive interface and while the random pool is unseeded.
 bool RotateCookieSecret(u32 iface_id, u64 now_ticks);
 
 /// Add a peer to `iface_id`. `preshared_key` may be nullptr (uses all-zero PSK).
