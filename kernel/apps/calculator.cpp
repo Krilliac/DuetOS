@@ -351,11 +351,15 @@ i64 ReadDisplayAsFixed(bool* overflow)
 
 // Integer (truncated) read of the display — used by bitwise / shift /
 // factorial ops that are only meaningful on whole numbers, and by the
-// multi-radix preview band. Truncates toward zero.
-i64 ReadDisplayAsI64()
+// multi-radix preview band. Truncates toward zero. An entry the calculator
+// cannot hold reads as 0 and sets `*overflow`: a caller that shows or computes
+// with the value must pass it.
+i64 ReadDisplayAsI64(bool* overflow = nullptr)
 {
     bool ovf = false;
     const i64 f = ReadDisplayAsFixed(&ovf);
+    if (overflow != nullptr)
+        *overflow = ovf;
     if (ovf)
         return 0;
     return f / kScale;
@@ -915,8 +919,9 @@ void HandleFactorial()
 {
     if (g_state.error)
         return;
-    const i64 cur = ReadDisplayAsI64(); // integer-only operation
-    if (cur < 0 || cur > 20)
+    bool ovf = false;
+    const i64 cur = ReadDisplayAsI64(&ovf); // integer-only operation
+    if (ovf || cur < 0 || cur > 20)
     {
         TripErr();
         return;
@@ -940,7 +945,13 @@ void HandleBitwiseNot()
 {
     if (g_state.error)
         return;
-    const i64 cur = ReadDisplayAsI64(); // integer-only operation
+    bool ovf = false;
+    const i64 cur = ReadDisplayAsI64(&ovf); // integer-only operation
+    if (ovf)
+    {
+        TripErr();
+        return;
+    }
     SetDisplayFixed((~cur) * kScale);
     g_state.fresh_entry = true;
     if (!g_state.error)
@@ -1653,7 +1664,10 @@ void DrawFn(u32 cx, u32 cy, u32 cw, u32 ch, void* /*cookie*/)
     //    integer part (radix views are integer-only).
     if (g_state.error)
         return;
-    const i64 v = ReadDisplayAsI64();
+    bool ovf = false;
+    const i64 v = ReadDisplayAsI64(&ovf);
+    if (ovf)
+        return; // no radix view of a number the calculator cannot hold
     char hex_buf[24];
     char bin_buf[28];
     char oct_buf[28];
