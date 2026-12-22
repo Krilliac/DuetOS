@@ -320,9 +320,16 @@ void TestBoundNameAndLength()
     CHECK_JS("function f() {} let g = f.bind(); Object.defineProperty(g, 'name', { value: 'own' }); "
              "g.bind().bind().name;",
              "bound bound own");
-    CHECK_JS("function f() {} let g = f.bind(); Object.defineProperty(g, 'name', { get() { return this === g; } }); "
-             "g.bind().name;",
-             "bound true");
+    CHECK_JS("function f() {} let g = f.bind(); "
+             "Object.defineProperty(g, 'name', { get() { return this === g ? 'g' : 'other'; } }); g.bind().name;",
+             "bound g");
+    // A name that is not a String counts as the empty one, and no toString
+    // of the page runs for it (ECMA-262 20.2.3.2, step 9).
+    CHECK_JS("function f() {} Object.defineProperty(f, 'name', { value: true }); '[' + f.bind().name + ']';",
+             "[bound ]");
+    CHECK_JS("let ran = 0; function f() {} Object.defineProperty(f, 'name', { value: { toString() { ran = 1; return 'x'; } } }); "
+             "'[' + f.bind().bind().name + ']' + ran;",
+             "[bound bound ]0");
     CHECK_JS("function f(a, b) {} let g = f.bind(); g.other = 1; g.bind().length;", "2");
 }
 
