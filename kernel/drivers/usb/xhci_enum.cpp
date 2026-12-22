@@ -990,7 +990,8 @@ void ApplyHidKeyboardLayout(HidEndpoint* ep, const hid::HidKeyboardLayout& layou
     }
     ep->kbd_has_report_id = layout.has_report_ids;
     ep->kbd_report_id = layout.key_report_id;
-    if (!layout.led_present || layout.led_report_bytes >= kXhciMaxHidOutputReportBytes)
+    if (!layout.led_present || layout.led_report_bytes >= kXhciMaxHidOutputReportBytes ||
+        layout.caps_lock_bit / 8u >= layout.led_report_bytes) // XhciKeyboardsSetLeds sets that bit in its buffer
         return;
     light.present = true;
     light.report_id = layout.led_report_id;
@@ -1226,7 +1227,7 @@ bool FetchHidReportDescriptorRaw(Runtime& rt, DeviceState* dev, const HidInterfa
         dev->scratch_virt[i] = 0u;
 
     if (!DoControlIn(rt, dev, /*bmRequestType=*/0x81u, kUsbReqGetDescriptor, u16(u16(kDescTypeReport) << 8),
-                     u16(iface.interface_num), reportLen, "GET_DESCRIPTOR(HID Report, non-boot)"))
+                     u16(iface.interface_num), reportLen, "GET_DESCRIPTOR(HID Report)"))
         return false;
 
     *out_len = reportLen;
