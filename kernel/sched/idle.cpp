@@ -32,6 +32,7 @@ struct alignas(kIdleWakeLineBytes) IdleCpu
     u32 tsc_per_us;
     u64 entries[kIdleStateCount];
     u64 store_wakes; // consumed here
+    u64 late_wakes;  // of those, the ones whose store did not end the MWAIT
     u64 stores_sent; // sent from here, to any CPU
     u64 stranded;    // waits skipped because a task was queued here
     bool asked_for_pass;
@@ -204,9 +205,12 @@ void IdleEnter()
         else
             WaitOnLine(me, self);
     }
-    if (IdleLineWoken(IdleLineRetire(&me.line)))
+    const u32 retired = IdleLineRetire(&me.line);
+    if (IdleLineWoken(retired))
     {
         __atomic_fetch_add(&me.store_wakes, 1, __ATOMIC_RELAXED);
+        if (!poll && IdleWakeWasLate(retired, time::ReadTsc(), me.tsc_per_us))
+            __atomic_fetch_add(&me.late_wakes, 1, __ATOMIC_RELAXED);
         self->need_resched = true; // what the reschedule interrupt would have set
     }
     if (TakeNeedResched() && !cpu::DeferPreemptIfCritical())
@@ -314,8 +318,10 @@ u64 SumOverCpus(u64 IdleCpu::*counter)
     return sum;
 }
 
-// Every store sent so far must be consumed, soon. Wakes go on meanwhile on
-// bare metal, so compare against a snapshot instead of asking for equality.
+// Every store sent so far must be consumed, soon: no wake may stay on a line
+// its CPU never looks at again. It does not say what ended the wait; a store
+// the MWAIT missed is consumed after the next tick (see late_wakes). Wakes go
+// on meanwhile on bare metal, so compare against a snapshot.
 bool AllStoresConsumed()
 {
     const u64 sent = SumOverCpus(&IdleCpu::stores_sent);
@@ -354,6 +360,7 @@ void IdleWakeSelfTest()
     const bool pinned = a.created && b.created && SchedSetAffinityByTid(a.tid, 0) == AffinityResult::Success &&
                         SchedSetAffinityByTid(b.tid, peer) == AffinityResult::Success;
     const u64 wakes_before = SumOverCpus(&IdleCpu::store_wakes);
+    const u64 late_before = SumOverCpus(&IdleCpu::late_wakes);
     const u64 stranded_before = SumOverCpus(&IdleCpu::stranded);
     const u64 begin = arch::TimerTicks();
     if (pinned)
@@ -367,20 +374,29 @@ void IdleWakeSelfTest()
     }
     __atomic_store_n(&pp.stop, true, __ATOMIC_RELEASE);
 
-    const u64 rounds = __atomic_load_n(&pp.rounds_done, __ATOMIC_ACQUIRE);
-    const u64 wakes = SumOverCpus(&IdleCpu::store_wakes) - wakes_before;
-    const bool consumed = AllStoresConsumed();
-    // Boot work shares both CPUs, so some hand-offs meet a busy CPU and use the
-    // interrupt. A tenth by store proves the path carried real wakes. `slow`
-    // (rounds over half a tick) is printed, not judged: a busy host causes them.
-    const bool ok = pinned && rounds == kPingPongRounds && wakes >= kPingPongRounds / 10 && consumed;
+    IdleWakeTestResult r{};
+    r.rounds = __atomic_load_n(&pp.rounds_done, __ATOMIC_ACQUIRE);
+    r.rounds_wanted = kPingPongRounds;
+    r.store_wakes = SumOverCpus(&IdleCpu::store_wakes) - wakes_before;
+    r.consumed = AllStoresConsumed();
+    r.mwait = g_idle_cpus[0].policy.store_wake || g_idle_cpus[peer].policy.store_wake;
+    r.timed = g_idle_cpus[0].tsc_per_us != 0u && g_idle_cpus[peer].tsc_per_us != 0u;
+    r.late_wakes = SumOverCpus(&IdleCpu::late_wakes) - late_before;
+    // `slow` (rounds over half a tick) is printed, not judged: boot work on
+    // the same CPUs causes them too.
+    const bool ok = pinned && IdleWakeTestPassed(r);
     {
         arch::SerialLineGuard guard;
         arch::SerialWrite(ok ? "[idle-wake-selftest] PASS rounds=" : "[idle-wake-selftest] FAIL rounds=");
-        arch::SerialWriteHex(rounds);
+        arch::SerialWriteHex(r.rounds);
         arch::SerialWrite(" store_wakes=");
-        arch::SerialWriteHex(wakes);
-        arch::SerialWrite(consumed ? " lost=no" : " lost=YES");
+        arch::SerialWriteHex(r.store_wakes);
+        arch::SerialWrite(r.consumed ? " unconsumed=no" : " unconsumed=YES");
+        arch::SerialWrite(r.mwait ? " wait=mwait late=" : " wait=poll late=");
+        if (r.mwait && r.timed)
+            arch::SerialWriteHex(r.late_wakes);
+        else
+            arch::SerialWrite("unmeasured");
         arch::SerialWrite(" stranded=");
         arch::SerialWriteHex(SumOverCpus(&IdleCpu::stranded) - stranded_before);
         arch::SerialWrite(" slow=");
@@ -390,7 +406,7 @@ void IdleWakeSelfTest()
         arch::SerialWrite("\n");
     }
     if (!ok)
-        KBP_PROBE_V(::duetos::debug::ProbeId::kBootSelftestFail, rounds);
+        KBP_PROBE_V(::duetos::debug::ProbeId::kBootSelftestFail, r.rounds);
 }
 
 } // namespace duetos::sched

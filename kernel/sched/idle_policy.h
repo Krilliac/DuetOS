@@ -165,6 +165,22 @@ inline constexpr u32 kIdleLineAwake = 0;
 inline constexpr u32 kIdleLineWaiting = 1;
 inline constexpr u32 kIdleLineWakeRequested = 2;
 
+/// The word holds the state in bits 1:0. A waker adds the time of its store in
+/// bits 31:2, in units of 64 TSC cycles: that wraps after more than ten
+/// seconds, and the tick ends every wait within 10 ms.
+inline constexpr u32 kIdleLineStateMask = 0x3;
+inline constexpr u32 kIdleStampUnitShift = 6;
+inline constexpr u32 kIdleStampMask = 0x3FFFFFFF;
+
+/// A stored wake older than this did not end the MWAIT; the next interrupt
+/// did. The slowest state asked for wakes in under 0.3 ms, package C8 in 0.9 ms.
+inline constexpr u32 kIdleLateWakeUs = 1000;
+
+constexpr u32 IdleStamp(u64 tsc)
+{
+    return static_cast<u32>(tsc >> kIdleStampUnitShift) & kIdleStampMask;
+}
+
 /// Owner, IF=0, before MONITOR: from here a waker may store instead of
 /// sending an interrupt.
 inline void IdleLinePublish(u32* line)
@@ -189,30 +205,34 @@ inline u32 IdleLineRetire(u32* line)
 /// interrupt had arrived.
 constexpr bool IdleLineWoken(u32 retired)
 {
-    return retired == kIdleLineWakeRequested;
+    return (retired & kIdleLineStateMask) == kIdleLineWakeRequested;
 }
 
-/// Whether the store that woke this wait came long before the wait ended.
+/// Whether the store that woke this wait came more than kIdleLateWakeUs before
+/// the wait ended. A clock that differs by that much between the two CPUs, in
+/// either direction, reads as late too: such a wake cannot be vouched for.
+/// Always false while the TSC rate is unknown (`tsc_per_us` 0).
 constexpr bool IdleWakeWasLate(u32 retired, u64 now_tsc, u32 tsc_per_us)
 {
-    (void)retired;
-    (void)now_tsc;
-    (void)tsc_per_us;
-    return false;
+    if (!IdleLineWoken(retired) || tsc_per_us == 0u)
+        return false;
+    u32 age = (IdleStamp(now_tsc) - (retired >> 2)) & kIdleStampMask;
+    if (age > kIdleStampMask / 2u) // the waker's clock is ahead of ours
+        age = kIdleStampMask + 1u - age;
+    return (static_cast<u64>(age) << kIdleStampUnitShift) > static_cast<u64>(tsc_per_us) * kIdleLateWakeUs;
 }
 
-/// Waker, any CPU, after its work is visible under the scheduler lock. Returns
-/// what the line said before; anything but kIdleLineAwake (0) means the target
+/// Waker, any CPU, after its work is visible under the scheduler lock. `now_tsc`
+/// is the caller's TSC, for IdleWakeWasLate. Returns the state the line had; anything but kIdleLineAwake (0) means the target
 /// will notice without an interrupt. kIdleLineWaiting: this store ends its
 /// MWAIT. kIdleLineWakeRequested: an earlier store has not been consumed yet,
 /// and the scheduler pass that follows it takes the lock and sees this work too.
 inline u32 IdleLineRequestWake(u32* line, u64 now_tsc)
 {
-    (void)now_tsc;
     u32 expected = kIdleLineWaiting;
-    (void)__atomic_compare_exchange_n(line, &expected, kIdleLineWakeRequested, false, __ATOMIC_SEQ_CST,
-                                      __ATOMIC_SEQ_CST);
-    return expected;
+    const u32 wake = (IdleStamp(now_tsc) << 2) | kIdleLineWakeRequested;
+    (void)__atomic_compare_exchange_n(line, &expected, wake, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    return expected & kIdleLineStateMask;
 }
 
 /// What idle-wake-selftest saw.
@@ -227,8 +247,16 @@ struct IdleWakeTestResult
     u64 late_wakes;  // see IdleWakeWasLate
 };
 
+/// Late wakes a good run may show: a long SMI, or a guest CPU that was not
+/// running, looks the same. A MONITOR that misses stores shows many more.
+inline constexpr u64 kIdleLateWakesAllowed = 2;
+
+/// Boot work shares both CPUs, so some hand-offs meet a busy CPU and use the
+/// interrupt. A tenth by store proves the path carried real wakes.
 constexpr bool IdleWakeTestPassed(const IdleWakeTestResult& r)
 {
+    if (r.mwait && (!r.timed || r.late_wakes > kIdleLateWakesAllowed))
+        return false;
     return r.rounds == r.rounds_wanted && r.store_wakes >= r.rounds_wanted / 10u && r.consumed;
 }
 

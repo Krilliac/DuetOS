@@ -54,8 +54,8 @@ bool IdleC1Forced();
 /// 10,000 wake-ups back and forth between two pinned tasks on two CPUs, with
 /// the wake line in use (polled under a hypervisor, MWAIT otherwise). Checks
 /// that every round finished, that stores really replaced interrupts, and
-/// that every stored wake was consumed by its CPU. One `[idle-wake-selftest]` line. SKIPs
-/// with one CPU.
+/// that every stored wake was consumed by its CPU and, with MWAIT, ended the
+/// wait at once (`late`). One `[idle-wake-selftest]` line. SKIPs with one CPU.
 void IdleWakeSelfTest();
 
 } // namespace duetos::sched
