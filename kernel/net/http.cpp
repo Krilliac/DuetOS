@@ -918,6 +918,33 @@ bool ParseStatusLine(const char* line, u32* code, char* reason, u32 reason_cap)
 
 bool IsTokenChar(u8 c); // defined below (RFC 9110 5.6.2 tchar)
 
+// Framing headers: losing one changes where the body ends.
+bool IsFramingHeader(const char* name)
+{
+    return StrEqualCaseInsensitive(name, "Content-Length") || StrEqualCaseInsensitive(name, "Transfer-Encoding");
+}
+
+// Headers a caller acts on: framing, redirect target, connection reuse, and
+// whether the body is shown, decoded or saved. One must never go missing
+// without the response failing.
+bool IsCriticalHeader(const char* name)
+{
+    return IsFramingHeader(name) || StrEqualCaseInsensitive(name, "Location") ||
+           StrEqualCaseInsensitive(name, "Connection") || StrEqualCaseInsensitive(name, "Content-Type") ||
+           StrEqualCaseInsensitive(name, "Content-Encoding") || StrEqualCaseInsensitive(name, "Content-Disposition");
+}
+
+void StoreHeader(HttpHeader* h, const char* name, const char* value, u32 val_len)
+{
+    CopyStr(h->name, sizeof(h->name), name);
+    const u32 take = (val_len < sizeof(h->value) - 1u) ? val_len : static_cast<u32>(sizeof(h->value) - 1u);
+    if (take > 0u)
+    {
+        CopyMem(h->value, value, take);
+    }
+    h->value[take] = '\0';
+}
+
 // Split "Name: value" into out. Fires the Set-Cookie hook here so we
 // don't have to retain duplicate headers; `final_response` is false for
 // an interim 1xx block, whose Set-Cookie is not honoured (only the final
@@ -990,13 +1017,11 @@ bool ParseHeaderLine(const char* line, u32 line_len, const HttpRequestSpec& spec
 
     if (truncated)
     {
-        // Never act on a truncated framing, redirect, connection, or content
-        // representation header — fail closed on those, and drop oversized
-        // informational headers (e.g. multi-KiB Content-Security-Policy,
-        // Report-To, Link) while marking the response non-cacheable.
-        if (StrEqualCaseInsensitive(name, "Content-Length") || StrEqualCaseInsensitive(name, "Transfer-Encoding") ||
-            StrEqualCaseInsensitive(name, "Location") || StrEqualCaseInsensitive(name, "Connection") ||
-            StrEqualCaseInsensitive(name, "Content-Encoding") || StrEqualCaseInsensitive(name, "Content-Disposition"))
+        // Never act on a truncated critical header — fail closed on those,
+        // and drop oversized informational headers (e.g. multi-KiB
+        // Content-Security-Policy, Report-To, Link) while marking the
+        // response non-cacheable.
+        if (IsCriticalHeader(name))
         {
             return false;
         }
@@ -1006,22 +1031,27 @@ bool ParseHeaderLine(const char* line, u32 line_len, const HttpRequestSpec& spec
 
     if (out->header_count < kMaxHeaders)
     {
-        HttpHeader& h = out->headers[out->header_count++];
-        CopyStr(h.name, sizeof(h.name), name);
-        const u32 take = (val_len < sizeof(h.value) - 1u) ? val_len : static_cast<u32>(sizeof(h.value) - 1u);
-        if (take > 0u)
-        {
-            CopyMem(h.value, value, take);
-        }
-        h.value[take] = '\0';
+        StoreHeader(&out->headers[out->header_count++], name, value, val_len);
+        return true;
     }
-    else if (StrEqualCaseInsensitive(name, "Content-Length") || StrEqualCaseInsensitive(name, "Transfer-Encoding"))
+    if (IsFramingHeader(name))
     {
         return false; // Never silently drop framing headers past the cap.
     }
-    else
+    out->had_truncated_header = true;
+    if (IsCriticalHeader(name) && out->FindHeader(name) == nullptr)
     {
-        out->had_truncated_header = true;
+        // The table is full: this header takes the slot of the last one no
+        // caller acts on. (A repeat is dropped: FindHeader returns the first.)
+        for (u32 i = out->header_count; i > 0u; --i)
+        {
+            if (!IsCriticalHeader(out->headers[i - 1u].name))
+            {
+                StoreHeader(&out->headers[i - 1u], name, value, val_len);
+                return true;
+            }
+        }
+        return false;
     }
     // Over the cap we silently drop extra headers — bounded, not an
     // error (a hostile server can't force unbounded storage).
@@ -1053,11 +1083,24 @@ bool SinkBody(const HttpRequestSpec& spec, HttpResult* out, const u8* data, u32 
     }
     // Overflow.
     out->body_truncated = true;
-    if (spec.body_sink != nullptr)
+    if (spec.body_sink != nullptr && !spec.stop_at_cap)
     {
         return spec.body_sink(data, len, spec.sink_ctx);
     }
-    return false; // BodyOverflow
+    return false; // see BodyStop
+}
+
+// Outcome of a body that SinkBody refused to take more of.
+HttpError BodyStop(const HttpRequestSpec& spec)
+{
+    return spec.stop_at_cap ? HttpError::None : HttpError::BodyOverflow;
+}
+
+// True when BodyStop ended the read early: bytes of this response are still on
+// the wire, so the connection must not be reused.
+bool StoppedAtCap(const HttpRequestSpec& spec, const HttpResult* out)
+{
+    return spec.stop_at_cap && out->body_truncated;
 }
 
 // Read a Content-Length (or unknown-length, read-to-EOF) body.
@@ -1087,7 +1130,7 @@ HttpError ReadFixedBody(Reader& r, const HttpRequestSpec& spec, HttpResult* out,
         }
         if (!SinkBody(spec, out, chunk, got))
         {
-            return HttpError::BodyOverflow;
+            return BodyStop(spec);
         }
         if (have_len)
         {
@@ -1290,7 +1333,7 @@ HttpError ReadChunkedBody(Reader& r, const HttpRequestSpec& spec, HttpResult* ou
             }
             if (!SinkBody(spec, out, buf, got))
             {
-                return HttpError::BodyOverflow;
+                return BodyStop(spec);
             }
             remaining -= got;
         }
@@ -1306,9 +1349,10 @@ HttpError ReadChunkedBody(Reader& r, const HttpRequestSpec& spec, HttpResult* ou
 
 // Drive ONE request/response over `transport`. Fills *out. Returns
 // the parsed error (None on success). Redirect handling lives in the
-// caller (HttpRequest).
-HttpError DoOne(const HttpRequestSpec& spec, bool https, const char* host, u16 port, const char* path,
-                HttpTransport* transport, HttpResult* out)
+// caller (HttpRequest). Not inlined: its 13 KiB of buffers must be off the
+// stack again while HttpRequest connects (TLS, X.509, OCSP) to a redirect.
+[[gnu::noinline]] HttpError DoOne(const HttpRequestSpec& spec, bool https, const char* host, u16 port, const char* path,
+                                  HttpTransport* transport, HttpResult* out)
 {
     out->body_framing_complete = false;
     out->stale_eof_before_status = false;
@@ -1451,7 +1495,7 @@ HttpError DoOne(const HttpRequestSpec& spec, bool https, const char* host, u16 p
         const HttpError ce = ReadChunkedBody(r, spec, out);
         if (ce == HttpError::None)
         {
-            out->body_framing_complete = (r.head == r.tail && !r.eof && !r.err);
+            out->body_framing_complete = (r.head == r.tail && !r.eof && !r.err) && !StoppedAtCap(spec, out);
         }
         return ce;
     }
@@ -1460,7 +1504,7 @@ HttpError DoOne(const HttpRequestSpec& spec, bool https, const char* host, u16 p
         const HttpError fe = ReadFixedBody(r, spec, out, /*have_len=*/true, parsed_cl);
         if (fe == HttpError::None)
         {
-            out->body_framing_complete = (r.head == r.tail && !r.eof && !r.err);
+            out->body_framing_complete = (r.head == r.tail && !r.eof && !r.err) && !StoppedAtCap(spec, out);
         }
         return fe;
     }
@@ -1478,6 +1522,14 @@ bool IsRedirect(u32 code)
 
 } // namespace
 
+void HttpResultReset(HttpResult* out)
+{
+    // Every default member value of HttpResult is all-zero bytes
+    // (test_http_fetch_hardening compares the two).
+    static_assert(__is_trivially_copyable(HttpResult));
+    __builtin_memset(static_cast<void*>(out), 0, sizeof(*out));
+}
+
 // -----------------------------------------------------------------
 // HttpRequest — drive the first request on `transport`, then follow
 // 3xx redirects (up to spec.max_redirects) on transports obtained
@@ -1494,7 +1546,7 @@ bool HttpRequest(const HttpRequestSpec& spec, HttpTransport* transport, HttpResu
         return false;
     }
 
-    *out = HttpResult{};
+    HttpResultReset(out);
 
     // Resolve the initial target. url[] (if set) overrides the split
     // fields.
@@ -1785,6 +1837,12 @@ void CookieHook(const char* value, void* ctx)
 
 } // namespace
 
+// Boot self-test only: it runs on the 1 MiB boot stack, never on a worker, so
+// it is exempt from the 16 KiB frame limit (kernel/CMakeLists.txt).
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wframe-larger-than"
+#endif
 void HttpSelfTest()
 {
     u8 body_buf[512];
@@ -2068,5 +2126,8 @@ void HttpSelfTest()
 
     EmitPass("all");
 }
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#endif
 
 } // namespace duetos::net::http

@@ -16,6 +16,8 @@
 
 #include "../../kernel/apps/browser/omnibox_classify.h"
 
+#include <string>
+
 using namespace duetos_host_test;
 using duetos::apps::browser::OmniboxBuildSearchUrl;
 using duetos::apps::browser::OmniboxLooksLikeUrl;
@@ -60,6 +62,17 @@ int main()
     // Leading spaces in the query are trimmed before encoding.
     OmniboxBuildSearchUrl("  spaced", out, sizeof(out));
     EXPECT_STREQ(out, "https://duckduckgo.com/html/?q=spaced");
+
+    // A search that does not fit is refused whole, never cut (31 characters go
+    // to the engine's address).
+    const std::string fits(255 - 31, 'q');
+    EXPECT_TRUE(OmniboxBuildSearchUrl(fits.c_str(), out, sizeof(out)));
+    const std::string whole = "https://duckduckgo.com/html/?q=" + fits;
+    EXPECT_STREQ(out, whole.c_str());
+    EXPECT_FALSE(OmniboxBuildSearchUrl((fits + "q").c_str(), out, sizeof(out)));
+    EXPECT_STREQ(out, "");
+    OmniboxBuildSearchUrl((fits.substr(2) + "&").c_str(), out, sizeof(out)); // "%26" is one too many
+    EXPECT_STREQ(out, "");
 
     // ---- Scheme canonicalisation: bare hosts default to HTTPS ----
     char nu[256];

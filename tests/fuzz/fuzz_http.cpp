@@ -7,7 +7,8 @@
 //
 // Input layout: byte0 = flags (bit0 POST, bit1 body sink instead of
 // body_buf, bit2 inject a transport error, bit3 install a cookie
-// provider + Set-Cookie hook so the per-hop Cookie path runs), bytes1-4 = read-slice
+// provider + Set-Cookie hook so the per-hop Cookie path runs, bit4 stop at
+// the body cap instead of failing), bytes1-4 = read-slice
 // schedule, byte5 = split point in percent of the rest. The first
 // response is rest[0..split); the remainder feeds a second stream
 // returned by the on_connect hook for redirect hops.
@@ -19,12 +20,15 @@
 // Transfer-Encoding (request smuggling, RFC 9112 6.3) and no stored
 // trailer is a forbidden one (RFC 9110 6.5.1). The stored header values
 // and a NUL-terminated copy of the raw input also feed the pool's
-// untrusted-value parsers ParseKeepAliveHeader and ParseCacheControl.
+// untrusted-value parsers ParseKeepAliveHeader and ParseCacheControl. A
+// buffered body goes through DecompressHttpBody under its own Content-Encoding,
+// into a buffer sized by the input so output-cap handling runs too.
 
 #include "fuzz_input.h"
 
 #include "debug/probes.h"
 #include "net/http.h"
+#include "net/http_content.h"
 #include "net/http_pool.h"
 
 #include <cstddef>
@@ -142,6 +146,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
         spec.body_buf = body_buf;
         spec.body_cap = sizeof body_buf;
     }
+    spec.stop_at_cap = (flags & 16) != 0;
     spec.on_connect = OnConnect;
     duetos::u32 cookie_calls = 0;
     if (flags & 8)
@@ -162,6 +167,25 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
     // Body accounting: the sink can never receive more bytes than the peer served.
     FUZZ_ASSERT(sink_total <= rest_n);
     FUZZ_ASSERT(res.body_len <= rest_n);
+    // A body cut at the cap leaves bytes on the wire: never reusable.
+    if (spec.stop_at_cap && res.body_truncated)
+        FUZZ_ASSERT(!res.body_framing_complete && sink_total == 0);
+    if (!(flags & 2) && res.error == HttpError::None)
+    {
+        static duetos::u8 plain[8192];
+        const duetos::u32 cap = 1u + (data[1] * 32u);
+        const char* ce = res.FindHeader("Content-Encoding");
+        const char* const encodings[] = {ce, "gzip", "deflate"};
+        for (const char* enc : encodings)
+        {
+            duetos::u32 n = 0;
+            if (DecompressHttpBody(enc, body_buf, res.body_len, plain, cap, &n))
+            {
+                FUZZ_ASSERT(n <= cap);
+                fuzzin::Touch(plain, n);
+            }
+        }
+    }
     FUZZ_ASSERT(std::memchr(res.reason, '\0', sizeof res.reason) != nullptr);
     FUZZ_ASSERT(std::memchr(res.final_url, '\0', sizeof res.final_url) != nullptr);
     // Framing smuggling guard: a response that completed with a body

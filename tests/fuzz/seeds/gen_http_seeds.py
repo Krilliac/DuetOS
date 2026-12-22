@@ -3,8 +3,10 @@
 # split byte) followed by the response stream(s).
 # USAGE  python3 gen_http_seeds.py <out_dir>
 
+import gzip
 import os
 import sys
+import zlib
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _seeds as S
@@ -36,6 +38,19 @@ def main():
     S.write(d, "fail_midbody", mk(4, cl))
     S.write(d, "redir_abs", mk(0, redir_abs + second, split=len(redir_abs) * 255 // (len(redir_abs) + len(second)) + 1))
     S.write(d, "redir_rel", mk(0, redir_rel + second, split=len(redir_rel) * 255 // (len(redir_rel) + len(second)) + 1))
+    # Critical header after a full table, oversized header lines, compressed
+    # bodies, and a body cut at the cap (flag 16).
+    pads = b"".join(b"X-%d: 1\r\n" % i for i in range(32))
+    late = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n" + pads + b"Content-Type: application/zip\r\n\r\nhi"
+    long_cc = b"HTTP/1.1 304 Not Modified\r\nCache-Control: no-store, x=" + b"a" * 1100 + b"\r\n\r\n"
+    long_ct = b"HTTP/1.1 200 OK\r\nContent-Type: text/html; x=" + b"a" * 1100 + b"\r\nContent-Length: 0\r\n\r\n"
+    S.write(d, "late_content_type", mk(0, late))
+    S.write(d, "oversized_cache_control", mk(0, long_cc))
+    S.write(d, "oversized_content_type", mk(0, long_ct))
+    for name, body in (("gzip", gzip.compress(b"hello gzip " * 40, mtime=0)), ("deflate", zlib.compress(b"hello zlib " * 40))):
+        head = b"HTTP/1.1 200 OK\r\nContent-Encoding: %s\r\nContent-Length: %d\r\n\r\n" % (name.encode(), len(body))
+        S.write(d, "body_" + name, mk(0, head + body))
+    S.write(d, "stop_at_cap", mk(16, b"HTTP/1.1 200 OK\r\nContent-Length: 5000\r\n\r\n" + b"q" * 5000))
     for suffix, m in S.mutants(mk(0, cl), [6, 14, 20, 40, 70]):
         S.write(d, "cl_" + suffix, m)
 

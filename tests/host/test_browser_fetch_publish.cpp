@@ -4,7 +4,8 @@
 //
 // Compiled verbatim from kernel/apps/browser.cpp:
 //   the publish block of DoFetch (from the post-network CompositorLock() to
-//   the favicon kick) and FetchWorker, which releases the token.
+//   the favicon kick) with ParseUrl and the page cap it uses, and FetchWorker,
+//   which releases the token.
 // The renderer, the shell chrome and the filesystem are stand-ins that record
 // what they were handed. The last case links the real HTML parser: the worker
 // frees the response buffer right after RenderPage, so the DOM must own every
@@ -12,6 +13,7 @@
 
 #include "host_test_helper.h"
 
+#include "apps/browser/fetch_policy.h"
 #include "util/string.h"
 #include "util/types.h"
 #include "web/dom.h"
@@ -42,6 +44,12 @@ std::string g_status;
 int g_tab_saves = 0;
 int g_favicon_calls = 0;
 bool g_favicon_locked = false;
+bool g_should_download = false; // what the response headers ask for
+bool g_queue_accepts = false;   // the confirm prompt opened and owns the buffer
+int g_queue_calls = 0;
+const duetos::u8* g_queue_ptr = nullptr;
+duetos::u32 g_queue_len = 0;
+std::vector<std::string> g_warnings;
 duetos::u32 g_session_epoch = 0;
 std::vector<std::string> g_worker_events;
 bool g_worker_token = false;
@@ -106,7 +114,7 @@ void SchedExit()
 }
 } // namespace duetos::sched
 
-#define KLOG_WARN_S(subsystem, message, key, value) ((void)0)
+#define KLOG_WARN_S(subsystem, message, key, value) g_warnings.push_back(std::string(key) + "=" + (value))
 
 namespace duetos::apps::browser
 {
@@ -114,6 +122,7 @@ namespace
 {
 constexpr u32 kUrlCap = 256;
 constexpr u32 kBodyCap = 64; // small, so the g_state.body copy truncates
+#include "browser_fetch_publish_cap.inc"
 
 struct SpkiPin
 {
@@ -183,18 +192,25 @@ void StrCopyCap(char* dst, u32 cap, const char* src)
         dst[i] = src[i];
     dst[i] = '\0';
 }
+#include "browser_fetch_publish_parsed_url.inc"
+#include "browser_fetch_publish_parse_url.inc"
 bool ShouldDownload(const char*, const char*)
 {
-    return false;
+    return g_should_download;
 }
 u32 NextDownloadIndex(const fs::fat32::Volume*)
 {
     return 0u;
 }
 void DeriveDownloadFilename(const char*, const char*, const char*, u32, char*, u32) {}
-bool QueueDownloadConfirm(u8*, u32, const char*, u32, const char*)
+bool QueueDownloadConfirm(u8* raw, u32 got, const char*, u32, const char*)
 {
-    return false;
+    if (g_lock_depth != 1)
+        ++g_lock_errors;
+    ++g_queue_calls;
+    g_queue_ptr = raw;
+    g_queue_len = got;
+    return g_queue_accepts;
 }
 void HistoryPush(const char*) {}
 
@@ -220,15 +236,28 @@ void FetchAndStoreActiveTabFavicon(u32, const char*)
     g_favicon_locked = (g_lock_depth != 0);
 }
 
-// DoFetch's locals at the publish point.
-void PublishFetched(u32 epoch, u8* raw, u32 got)
+// What the network half of DoFetch found out about the response.
+struct Fetched
 {
-    char url[kUrlCap] = "http://example.test/";
+    const char* url = "http://example.test/";
+    u16 code = 200;
+    bool truncated = false;
+    bool decoded = true;
+    u32 fetch_cap = kHtmlFetchCap;
+};
+
+// DoFetch's locals at the publish point.
+void PublishFetched(u32 epoch, u8* raw, u32 got, const Fetched& in = Fetched{})
+{
+    char url[kUrlCap];
+    StrCopyCap(url, kUrlCap, in.url);
     char final_url[kUrlCap] = "";
     char content_type[8] = "";
     char content_disp[8] = "";
-    const u16 code = 200;
-    const bool truncated = false;
+    const u16 code = in.code;
+    const bool truncated = in.truncated;
+    const bool decoded = in.decoded;
+    const u32 fetch_cap = in.fetch_cap;
     const bool redirected = false;
     const bool has_spki = false;
     const SpkiPin leaf_spki{};
@@ -270,6 +299,12 @@ u8* ResetWorld()
     g_status.clear();
     g_tab_saves = 0;
     g_favicon_calls = 0;
+    g_should_download = false;
+    g_queue_accepts = false;
+    g_queue_calls = 0;
+    g_queue_ptr = nullptr;
+    g_queue_len = 0;
+    g_warnings.clear();
     g_session_epoch = 5;
     g_raw = static_cast<u8*>(std::malloc(kPageLen)); // exact size, no NUL
     std::memcpy(g_raw, kPage, kPageLen);
@@ -347,11 +382,69 @@ void TestRenderFailureReportsAndFrees()
 {
     u8* raw = ResetWorld();
     g_render_fails = true;
-    PublishFetched(5u, raw, kPageLen);
+    PublishFetched(5u, raw, kPageLen, Fetched{.url = "http://example.test:8080/cb?token=secret"});
     EXPECT_TRUE(g_state.last_fetch_failed);
     EXPECT_TRUE(g_status == "Page too complex or large to render");
     EXPECT_EQ(g_favicon_calls, 0);
+    // The log names the host only: a query string can carry a token.
+    EXPECT_TRUE(g_warnings == std::vector<std::string>{"host=example.test"});
     ExpectBalancedAndFreedOnce();
+}
+
+// A body that is neither the page nor the file asked for is refused in words,
+// on the failure page (the only place the status text is drawn), and nothing
+// is rendered, saved or kept from it.
+void TestRefusedBodySaysWhy()
+{
+    struct Case
+    {
+        bool download;
+        Fetched in;
+        const char* status;
+    };
+    const Case cases[] = {
+        {true, Fetched{.code = 404}, "download skipped (non-2xx response)"},
+        {false, Fetched{.decoded = false}, "Unsupported or damaged compressed page"},
+        {true, Fetched{.decoded = false}, "Unsupported or damaged compressed page"},
+        {true, Fetched{.truncated = true}, "Download too large (limit 384 KiB)"},
+        {true, Fetched{.truncated = true, .fetch_cap = 64u * 1024u}, "Download too large (limit 64 KiB)"},
+    };
+    for (const Case& c : cases)
+    {
+        u8* raw = ResetWorld();
+        g_should_download = c.download;
+        PublishFetched(5u, raw, kPageLen, c.in);
+        EXPECT_STREQ(g_status.c_str(), c.status);
+        EXPECT_TRUE(g_state.last_fetch_failed);
+        EXPECT_EQ(g_render_calls, 0);
+        EXPECT_EQ(g_state.body_len, 0u);
+        EXPECT_EQ(g_queue_calls, 0);
+        EXPECT_EQ(g_favicon_calls, 0);
+        ExpectBalancedAndFreedOnce();
+    }
+}
+
+// The confirm prompt owns the buffer once it is open; if it did not open, the
+// worker still has to free it.
+void TestDownloadBufferHasOneOwner()
+{
+    for (const bool accepted : {true, false})
+    {
+        u8* raw = ResetWorld();
+        g_should_download = true;
+        g_queue_accepts = accepted;
+        PublishFetched(5u, raw, kPageLen);
+        EXPECT_EQ(g_queue_calls, 1);
+        EXPECT_TRUE(g_queue_ptr == raw);
+        EXPECT_EQ(g_queue_len, kPageLen);
+        EXPECT_EQ(g_state.last_fetch_failed, !accepted);
+        EXPECT_EQ(g_render_calls, 0);
+        EXPECT_EQ(g_lock_errors, 0);
+        EXPECT_EQ(g_lock_depth, 0);
+        EXPECT_EQ(g_raw_frees, accepted ? 0 : 1);
+        if (accepted)
+            std::free(raw);
+    }
 }
 
 void TestWorkerReleasesTokenAfterFetch()
@@ -415,6 +508,8 @@ int main()
     TestStopClickRendersNothing();
     TestLogoutDuringRenderPublishesNothingMore();
     TestRenderFailureReportsAndFrees();
+    TestRefusedBodySaysWhy();
+    TestDownloadBufferHasOneOwner();
     TestWorkerReleasesTokenAfterFetch();
     TestDomOutlivesResponseBuffer();
     return duetos_host_test::finish_main("browser_fetch_publish");

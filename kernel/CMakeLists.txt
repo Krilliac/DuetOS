@@ -146,6 +146,18 @@ if(CMAKE_BUILD_TYPE STREQUAL "Debug")
     )
 endif()
 
+# The browser fetch call chain (DoFetch -> FetchUrl -> HttpCachedPooledRequest ->
+# HttpPooledRequest -> HttpRequest -> DoOne) runs on a 128 KiB worker stack
+# (mm/kstack.h) and HttpResult is 37 KiB, so one by-value temporary per level
+# overflows it in Debug. Refuse any frame over 16 KiB in these files.
+set_property(SOURCE
+    apps/browser.cpp
+    net/http.cpp
+    net/http_pool.cpp
+    net/tls_revocation_net.cpp
+    APPEND PROPERTY COMPILE_OPTIONS -Wframe-larger-than=16384
+)
+
 # ----------------------------------------------------------------------------
 # Embedded-blob plumbing.
 #

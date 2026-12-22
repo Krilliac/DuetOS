@@ -847,7 +847,7 @@ struct ParsedUrl
     bool scheme_https;
     char host[128];
     u16 port;
-    char path[160];
+    char path[256];
 };
 #include "w3u_d5_browser_parse_url.inc"
 

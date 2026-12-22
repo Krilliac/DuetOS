@@ -19,10 +19,10 @@
  *          caller-supplied Cookie header or a per-hop Cookie
  *          provider, `Host:` with the non-default port, interim 1xx
  *          responses (other than 101) skipped, URL query/fragment
- *          split, optional body sink for over-cap streaming.
- *   GAP  — gzip/deflate content-encoding, HTTP/2, 100-continue,
- *          multipart bodies, connection pooling / reuse across
- *          hosts.
+ *          split, optional body sink for over-cap streaming or a
+ *          clean stop at the cap. Content-Encoding is undone by the
+ *          caller (http_content.h); reuse lives in http_pool.h.
+ *   GAP  — HTTP/2, 100-continue, multipart bodies.
  *
  * Threading: all state is on the caller-owned spec/result structs
  * or the stack. No global mutable state.
@@ -184,6 +184,10 @@ struct HttpRequestSpec
     u32 body_cap = 0;       // capacity of body_buf
     HttpBodySink body_sink = nullptr;
     void* sink_ctx = nullptr;
+    // Stop reading once body_buf is full and return the prefix as a success
+    // with body_truncated set. The rest stays unread, so the connection is not
+    // reusable (body_framing_complete stays false). Ignores body_sink.
+    bool stop_at_cap = false;
 
     // Cookie hooks (all receive cookie_ctx).
     HttpSetCookie on_set_cookie = nullptr;
@@ -238,6 +242,10 @@ struct HttpResult
     // Case-insensitive chunked trailer lookup. Returns nullptr if absent.
     const char* FindTrailer(const char* name) const;
 };
+
+// Reset *out to its default state in place. Never write `*out = HttpResult{}`:
+// that builds a 37 KiB temporary on the (128 KiB) kernel stack.
+void HttpResultReset(HttpResult* out);
 
 // Free-function alias for case-insensitive chunked trailer lookup.
 inline const char* HttpResultFindTrailer(const HttpResult& resp, const char* name)

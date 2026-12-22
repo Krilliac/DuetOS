@@ -19333,3 +19333,22 @@ state. Ruled out: claiming only on success (an unbounded number of attempts
 against a source that keeps failing) and dropping the later call (a machine the
 old, later attempt would have seeded would lose its sealed stores for the whole
 boot). The first-boot password drawn after a refused run stays flagged weak.
+
+### Browser fetches: bounded in time, size and stack; nothing cut silently (2026-12-21, fx-net)
+
+- **One deadline per fetch, keyed by task.** `FetchGuardTable` (`apps/browser/fetch_guard.h`) holds the deadline and the cancel counter of the fetch each task runs. DNS polling, the plain and TLS socket reads and the revocation fetch ask it every 250 ms, so a server that trickles bytes, the Stop button and a logout all end the fetch. Before, the 30 s receive timeout restarted on every byte and `stop_requested` was read only after the fetch.
+- **Critical headers fail closed or displace.** `Content-Type`, `Content-Disposition` and `Content-Encoding` join `Location` and `Connection`: oversized ones fail the response, late ones take a non-critical slot. A response with any dropped header evicts the cached entry for its URL.
+- **A prefix is a page, never a file.** Over 384 KiB the browser stops reading and renders the prefix; a download is refused. A body whose `Content-Encoding` could not be undone, checksum included, is refused.
+- **`HttpResultReset`, plus `-Wframe-larger-than=16384` on the call chain.** The debug chain `DoFetch` to `HttpPooledRequest` measured 132,272 bytes against a 131,072-byte stack, because four `HttpResult{}` temporaries were built in frames; it is 42,688 bytes down to `DoOne` now.
+- **DNS pollers share `net/dns_retry.h`.** A caller whose lookup was pushed out waits 150 ms before it asks again, so the lookup that displaced it can finish. The revocation fetcher reads the network configuration again for every attempt.
+- **A URL is refused where it would be cut.** `ResolveUrl` returns `UrlRefStatus` and an empty string when the result is over 255 characters; `StartFetch`, `OmniboxBuildSearchUrl` and `FaviconExtractLinkHref` refuse too. Checking only in `ParseUrl` was not enough, because every caller had already cut the URL to the buffer. A redirect whose host `ParseUrl` cannot hold is refused as well, and a relative reference to a base that does not parse gives no URL: returned as it was, `img/a.png` named the host `img`.
+- **The silence limit belongs to the fetch, not to the connection.** Only an assistant request sets one (`FetchGuardTable::AllowSilence`, its whole 180 s, and only after the request was sent), and the TLS layer asks for it per read; everything else keeps 30 s, handshakes included. A longer wait makes "is the reply whole?" matter, so `AssistantHttpReplyEnd` decides it from the framing: a cut one is dropped, a whole one is taken without waiting for a close, which many servers send late or never.
+- **The receive timeout also holds on a loopback pair.** `SocketRecvStream` polls the pipe once per tick when a timeout is set (a TCB parks until data or the deadline), so the fetch guard is asked. Without a timeout it parks as before.
+
+Rejected:
+- A guard pointer in the transport or `TlsSocketState`: pooled connections outlive the fetch that opened them, so the pointer would dangle or have to be re-pointed on every reuse.
+- Draining the rest of an over-cap page (the previous 2 MiB discard sink): it downloads data nobody reads, and pages over the drain limit failed after all of it.
+- Raising `kMaxHeaders`: it moves the limit an attacker has to pad past.
+- Cutting a long host, path or landed URL to the buffer: `http.cpp` connects to the full name, so the page was compared as another site for `SameSite`.
+- Raising the browser's 256-byte URL buffers: history, tabs, bookmarks and link rectangles all carry one, and a limit remains either way.
+- Blocking public pages that redirect to loopback or private addresses is not decided here; mainstream browsers allow the navigation, and local pages need it.

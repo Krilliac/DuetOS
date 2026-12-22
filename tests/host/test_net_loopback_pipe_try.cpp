@@ -13,10 +13,16 @@
 // would park is counted in `g_blocking_parks`; a PipeTry* transfer returns
 // kPipeErrWouldBlock there. The pool's own lock-held decision is covered by
 // tests/host/test_pipe_wake_nonblock.cpp.
+//
+// fx-net: a blocking SocketRecvStream on a loopback pair honours the receive
+// timeout. It used to park in PipeReadKernel until data or EOF, so a silent
+// local listener held a browser fetch past its deadline, Stop and logout.
 
 #include "ipc/pipe_pool.h"
 #include "net/socket.h"
 #include "net/stack.h"
+#include "net/stream_poll.h"
+#include "sched/sched.h"
 #include "time/tick.h"
 
 #include <cstdio>
@@ -50,6 +56,37 @@ FakePipe* PipeAt(u32 idx)
     return (idx < kFakePipes && g_pipes[idx].live) ? &g_pipes[idx] : nullptr;
 }
 } // namespace
+
+// One task on a virtual clock: a sleep or a timed wait (net_stubs.cpp) passes
+// its time, then runs `g_on_sleep`, which stands for what other tasks do
+// meanwhile.
+namespace
+{
+u64 g_now = 0;
+void (*g_on_sleep)() = nullptr;
+} // namespace
+
+namespace duetos::time
+{
+u64 TickCount()
+{
+    return g_now;
+}
+} // namespace duetos::time
+
+namespace duetos::sched
+{
+TaskCreateResult SchedCreate(TaskEntry, void*, const char*, TaskPriority)
+{
+    return TaskCreateResult{false, 0};
+}
+void SchedSleepTicks(u64 ticks)
+{
+    g_now += (ticks != 0) ? ticks : 1;
+    if (g_on_sleep != nullptr)
+        g_on_sleep();
+}
+} // namespace duetos::sched
 
 namespace duetos::ipc
 {
@@ -225,6 +262,8 @@ void Reset()
     g_competitor = false;
     g_blocking_parks = 0;
     g_try_calls = 0;
+    g_now = 0;
+    g_on_sleep = nullptr;
 }
 
 void TestSendNeverParks()
@@ -299,10 +338,8 @@ void TestRecvTimeoutBoundsLoopback()
     u8 buf[16] = {};
     Reset();
     SocketSetRecvTimeout(static_cast<u32>(pr.server), 20);
-    duetos::time::g_host_tick_step = 1;
     CHECK(SocketRecvStream(static_cast<u32>(pr.server), buf, sizeof(buf)) == -110);
     CHECK(g_blocking_parks == 0u);
-    duetos::time::g_host_tick_step = 0;
     ClosePair(pr);
 }
 
@@ -317,15 +354,13 @@ void TestSendTimeoutBoundsLoopback()
           static_cast<i64>(kFakeRingCap));
     Reset();
     CHECK(SocketTimeoutOption(static_cast<u32>(pr.client), true, kSocketOptSndTimeo, 200) == 0);
-    duetos::time::g_host_tick_step = 1;
     CHECK(SocketSendStream(static_cast<u32>(pr.client), fill, sizeof(fill)) == -110);
     CHECK(g_blocking_parks == 0u);
-    duetos::time::g_host_tick_step = 0;
     ClosePair(pr);
 }
 
-// SO_RCVTIMEO bounds a datagram recv on an empty queue, IPv4 and IPv6. A
-// missing deadline check spins here until the ctest timeout.
+// SO_RCVTIMEO bounds a datagram recv on an empty queue, IPv4 and IPv6, and ends
+// it on time. A missing deadline check spins here until the ctest timeout.
 void TestRecvTimeoutBoundsDatagram()
 {
     const i32 v4 = SocketAlloc(kSocketDomainInet, kSocketTypeDgram);
@@ -336,11 +371,13 @@ void TestRecvTimeoutBoundsDatagram()
     u8 buf[16] = {};
     CHECK(SocketTimeoutOption(static_cast<u32>(v4), true, kSocketOptRcvTimeo, 200) == 0);
     CHECK(SocketTimeoutOption(static_cast<u32>(v6), true, kSocketOptRcvTimeo, 200) == 0);
-    duetos::time::g_host_tick_step = 1;
+    Reset();
     CHECK(SocketRecvDgramEx(static_cast<u32>(v4), buf, sizeof(buf), nullptr, nullptr, nullptr, nullptr, nullptr,
                             false) == -110);
+    CHECK(g_now == 20);
+    Reset();
     CHECK(SocketRecvDgramExV6(static_cast<u32>(v6), buf, sizeof(buf), nullptr, nullptr, nullptr, false) == -110);
-    duetos::time::g_host_tick_step = 0;
+    CHECK(g_now == 20);
     SocketRelease(static_cast<u32>(v4));
     SocketRelease(static_cast<u32>(v6));
 }
@@ -382,11 +419,77 @@ void TestTimeoutOptionMapping()
     SocketRelease(idx);
 }
 
+Pair g_pair;
+
+void TestRecvTimeoutIsHonoured()
+{
+    const Pair pr = MakePair(40603);
+    if (pr.server < 0)
+        return;
+    g_pair = pr;
+    const u32 client = static_cast<u32>(pr.client);
+    u8 buf[16] = {};
+    const auto recv = [&] { return SocketRecvStream(client, buf, sizeof(buf)); };
+    SocketSetRecvTimeout(client, kStreamRecvPollTicks);
+
+    // The peer accepted (or never will) and says nothing.
+    Reset();
+    CHECK(recv() == kStreamRecvTimedOut);
+    CHECK(g_blocking_parks == 0u);
+    CHECK(g_now >= kStreamRecvPollTicks && g_now <= kStreamRecvPollTicks + 1);
+
+    // What a fetch does with it: Stop is noticed within one poll, and silence
+    // ends the read even when nobody stops it.
+    Reset();
+    CHECK(StreamRecvPolled(recv, [] { return g_now >= 500; }) == kStreamRecvInterrupted);
+    CHECK(g_blocking_parks == 0u);
+    CHECK(g_now >= 500 && g_now <= 500 + kStreamRecvPollTicks + 1);
+    Reset();
+    CHECK(StreamRecvPolled(recv, [] { return false; }) == kStreamRecvTimedOut);
+    CHECK(g_now >= kStreamRecvIdleTicks);
+
+    // Data that arrives during the wait is delivered.
+    Reset();
+    g_on_sleep = []
+    {
+        const u8 late[2] = {'h', 'i'};
+        if (g_now == 7)
+            (void)SocketSendStreamNonblocking(static_cast<u32>(g_pair.server), late, sizeof(late));
+    };
+    CHECK(recv() == 2);
+    CHECK(std::memcmp(buf, "hi", 2) == 0);
+    CHECK(g_now == 7);
+
+    // A local shutdown during the wait ends it as EOF.
+    Reset();
+    g_on_sleep = []
+    {
+        if (g_now == 3)
+            (void)SocketShutdown(static_cast<u32>(g_pair.client), 0);
+    };
+    CHECK(recv() == 0);
+    CHECK(g_now == 3);
+    CHECK(g_blocking_parks == 0u);
+    Reset();
+    ClosePair(pr);
+
+    // Without a timeout the reader still parks: no polling.
+    const Pair forever = MakePair(40604);
+    if (forever.server < 0)
+        return;
+    Reset();
+    CHECK(SocketRecvStream(static_cast<u32>(forever.client), buf, sizeof(buf)) == duetos::ipc::kPipeErrInterrupted);
+    CHECK(g_blocking_parks == 1u);
+    CHECK(g_now == 0);
+    ClosePair(forever);
+}
+
 } // namespace
 
 int main()
 {
     NetStackInit();
+    TestRecvTimeoutIsHonoured();
     TestSendNeverParks();
     TestRecvNeverParks();
     TestRecvTimeoutBoundsLoopback();
