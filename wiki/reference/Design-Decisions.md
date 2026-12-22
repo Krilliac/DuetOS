@@ -18994,3 +18994,16 @@ Rejected:
 - **Why:** Win32 defines bit 0 of `OVERLAPPED.hEvent` as "do not post a completion packet". With one value per slot, every event in an odd slot looked tagged: its I/O never reached the completion port, and clearing the tag of an even one hit the wrong event.
 - **Rules out:** guessing in user mode whether bit 0 is a tag or part of the handle, and more than 127 event slots in this band (the thread band starts at 0x400).
 - **Revisit when:** `kHandleTableCapacity` grows past 127.
+
+### App windows have a solid body; label ink is chosen by contrast ratio (2026-12-21, fx-solid-body)
+
+- **Decision:** on glass themes `WindowDrawInternal` frosts the body only of a window without a content painter. A window with one (`content_fn`, every kernel app) gets solid `colour_client`, as on the flat themes. `PaintButton` keeps the theme's label colour when it reads at 4.5:1 on both ends of the face as painted, and otherwise takes the ink `PickReadableInk` returns (`kernel/drivers/video/contrast.h`: the WCAG contrast ratio in integer maths).
+- **Why:** the body of a painter window was blended with `glass_alpha` and not blurred, on the assumption that the painter covers the client area. Settings paints its right half only, so the sharp text of the window behind stood between its buttons. The label rule compared luma: white on Duet Classic's light grey is 85 luma apart and reads at 1.86:1, and the accent fill of a pressed button failed on eight themes.
+- **Rules out:** a translucent body under app content, with or without blur, and luma-distance thresholds for new ink choices: use `contrast.h`.
+- **Revisit when:** `AppPaletteFor` and `ResolveAppThemeSurface` stop flattening the client colour over `desktop_bg` (see the Roadmap entry); `PickContrastingInk` (`apps/settings.h`) and `ContrastInk` (`alt_tab_hud.cpp`) move to the ratio.
+
+Rejected:
+- Blurring the body of painter windows as well: one more blur per app window per compose, and widgets and text would still stand on a ground that changes with whatever lies behind.
+- Raising the luma threshold from 64 to about 100: luma distance does not track the ratio. White on 0x999999 is 102 luma apart and reads at 2.85:1, so the next theme would fail the same way.
+- Only dark slate and white as fallback inks: neither reaches 4.5:1 on 0x0078D7, 0x8B5CF6, 0x0F8C80 or 0x0284C7 (white stops at 4.49:1 on the first). Black does, so it is the last resort.
+- Floating point for the ratio: not available in kernel paint paths. A 256-entry linearisation table (512 bytes) and one 64-bit divide per ratio stay within 0.008 of the floating-point value (host test `button_ink_contrast`).
