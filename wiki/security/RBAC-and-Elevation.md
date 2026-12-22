@@ -332,10 +332,10 @@ Ctrl+Alt+Del (see *Secure Attention Key* below).
 The GUI elevation modal is drawn by the broker under the compositor
 lock, same discipline as the boot login screen, and the keyboard reader
 task reads its keys straight from `Ps2KeyboardReadEvent`, so no window
-receives them. The modal is a panel painted once per keypress over the
-desktop. There is no overlay z-layer: a later compose can paint over it,
-and a full-screen surface can cover or imitate it. Its last line says
-`CTRL+ALT+DEL: VERIFY THIS PROMPT`.
+receives them. The modal is a panel over the desktop. While it is up
+`DesktopCompose` paints it again instead of the desktop, so no window or
+full-screen surface covers it, but a window can imitate it. Its last line
+says `CTRL+ALT+DEL: VERIFY THIS PROMPT`.
 
 ## Secure Attention Key (Ctrl+Alt+Del)
 

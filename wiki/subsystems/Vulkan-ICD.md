@@ -431,7 +431,8 @@ units; one unit is about a pixel, a copied word or a shader step).
 the process holds `kCapSerialConsole` or `kCapDebug`.
 `DuetOS_Vk_Present` and `ClearFramebufferRgba`, which touch the
 scanout, also need `kCapDebug` or `kCapServiceControl` and return 0
-otherwise. Clears, copies, blits and draws reach the scanout only when the
+otherwise. `ClearFramebufferRgba` also returns 0 while the desktop does not own
+the screen (login gate, security prompt, secure screen, text console). Clears, copies, blits and draws reach the scanout only when the
 kernel itself owns the command buffer (pid 0); a program's draw needs an
 image of its own as target. See [Capabilities](../security/Capabilities.md).
 

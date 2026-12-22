@@ -6,6 +6,7 @@
 //   massive OOB heap reads in FramebufferBlit), plus defensive dimension/pitch
 //   validation in WindowSwapPresentBuffer, WindowClientBitBlt,
 //   WindowClientBitBltRop, and FramebufferBlit.
+// OpClearFramebufferRgba: fills the live screen only while the desktop owns it.
 //
 // Compiles the VERBATIM kernel function bodies extracted via host_kernel_function.
 
@@ -53,6 +54,8 @@ static Process* CurrentProcess()
 {
     return &g_fake_proc;
 }
+constexpr u32 kCapDebug = 3u;
+static void RecordSandboxDenial(u32) {}
 } // namespace duetos::core
 
 namespace duetos::mm
@@ -95,8 +98,38 @@ const Theme& ThemeCurrent()
     return g_theme;
 }
 
-void CompositorLock() {}
-void CompositorUnlock() {}
+static bool g_locked = false;
+void CompositorLock()
+{
+    g_locked = true;
+}
+void CompositorUnlock()
+{
+    g_locked = false;
+}
+static bool g_desktop_owns_screen = true;
+bool DesktopOwnsScreen()
+{
+    EXPECT_TRUE(g_locked);
+    return g_desktop_owns_screen;
+}
+struct DisplayInfo
+{
+    bool available;
+    u32 width;
+    u32 height;
+};
+static DisplayInfo Query()
+{
+    return DisplayInfo{true, 64u, 64u};
+}
+static u32 g_screen_fills = 0u;
+void FramebufferFillRect(u32, u32, u32, u32, u32)
+{
+    ++g_screen_fills;
+}
+void FramebufferAddDamage(u32, u32, u32, u32) {}
+void FramebufferDropSnapshot() {}
 static u32 g_compose_calls = 0u;
 void DesktopCompose(u32, const char*)
 {
@@ -248,6 +281,12 @@ static void RecycleOrFreePresentBuffer(u32* ptr, u64)
     std::free(ptr);
 }
 
+static bool HasScanoutPrivilege(core::Process*)
+{
+    return true;
+}
+
+#include "dp_op_clear_framebuffer.inc"
 #include "dp_op_present_client.inc"
 
 } // namespace duetos::syscall
@@ -336,10 +375,28 @@ void TestOpPresentClientOverflowRejected()
     g_windows[0].present_pixels = nullptr;
 }
 
+// The login gate, a security prompt, the secure screen or the text console has
+// the screen: a privileged program must not paint over it either.
+void TestClearOnlyWhileTheDesktopOwnsTheScreen()
+{
+    using namespace duetos::drivers::video;
+    duetos::arch::TrapFrame tf{};
+    tf.rdx = 0xFF102030u;
+    for (const bool desktop : {false, true})
+    {
+        g_desktop_owns_screen = desktop;
+        g_screen_fills = 0u;
+        EXPECT_EQ(duetos::syscall::OpClearFramebufferRgba(&tf), desktop ? 1ULL : 0ULL);
+        EXPECT_EQ(g_screen_fills, desktop ? 1u : 0u);
+        EXPECT_FALSE(g_locked);
+    }
+}
+
 } // namespace
 
 int main()
 {
+    TestClearOnlyWhileTheDesktopOwnsTheScreen();
     TestOpPresentClientOverflowRejected();
     return duetos_host_test::finish_main("dp_present_overflow");
 }

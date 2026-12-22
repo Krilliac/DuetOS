@@ -369,7 +369,6 @@ constinit GuiPromptView* g_gui_prompt_view = nullptr;
 #include "lg_bsp_default_prompt_gui.inc"
 #include "lg_bsp_default_prompt_cli.inc"
 #include "lg_bsp_deferred.inc"
-#include "lg_bsp_zero_buf.inc"
 #include "lg_bsp_str_copy.inc"
 duetos::sched::PromptWaiters g_deferred_waiters{};
 PromptResult RunPromptDeferred(const char*, const char*, char*, u32)

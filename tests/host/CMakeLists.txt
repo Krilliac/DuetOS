@@ -9944,7 +9944,6 @@ host_kernel_function(lg_broker_sak_prompt security/broker.cpp "PromptResult RunP
 host_kernel_function_optional(lg_broker_sak_prompt security/secure_attention.cpp "void TextConsolePaint" lg_bsp_text_paint)
 # sv4-2: no prompt under the sign-in gate, and a gate that comes up ends one.
 fuvm_extract_span(lg_broker_sak_prompt security/broker.cpp "constexpr u32 kDeferredReasonMax" "DeferredSlot g_deferred{};" lg_bsp_deferred)
-host_kernel_function(lg_broker_sak_prompt security/broker.cpp "void ZeroBuf" lg_bsp_zero_buf)
 host_kernel_function(lg_broker_sak_prompt security/broker.cpp "void StrCopyBounded" lg_bsp_str_copy)
 host_kernel_function(lg_broker_sak_prompt security/broker.cpp "bool BrokerKbdReaderPumpDeferred" lg_bsp_pump)
 fuvm_extract_span(lg_broker_sak_prompt core/boot_tasks.cpp
@@ -11181,6 +11180,7 @@ endif()
 add_host_test(dp_present_overflow)
 target_compile_definitions(test_dp_present_overflow PRIVATE DUETOS_HOST_TEST=1)
 host_kernel_function(dp_present_overflow syscall/syscall_vk.cpp "u64 OpPresentClient" dp_op_present_client)
+host_kernel_function(dp_present_overflow syscall/syscall_vk.cpp "u64 OpClearFramebufferRgba" dp_op_clear_framebuffer)
 host_kernel_function(dp_present_overflow drivers/video/widget.cpp "u32* WindowSwapPresentBuffer" dp_window_swap_present)
 host_kernel_function(dp_present_overflow drivers/video/widget.cpp "void WindowClientBitBlt" dp_window_client_bitblt)
 host_kernel_function(dp_present_overflow drivers/video/widget.cpp "bool WindowClientBitBltRop" dp_window_client_bitblt_rop)
