@@ -130,6 +130,12 @@ void FramebufferDropSnapshot()
 {
     ++g_snapshot_drops;
 }
+// Tells the holder of the screen that its picture is gone.
+u32 g_pixels_lost = 0;
+void FramebufferPixelsLost()
+{
+    ++g_pixels_lost;
+}
 } // namespace duetos::drivers::video
 
 namespace duetos::drivers::gpu
@@ -233,7 +239,9 @@ void TestADisplayThatIsOffIsBlack()
     // Off already: a query neither wakes it nor claims it is on.
     EXPECT_FALSE(VbeQuery().enabled);
     EXPECT_EQ(g_dev.regs[4] & 0x01, 0);
+    const u32 lost_before = duetos::drivers::video::g_pixels_lost;
     EXPECT_TRUE(VbeSetEnabled(true));
+    EXPECT_TRUE(duetos::drivers::video::g_pixels_lost > lost_before); // whoever holds the screen paints again
     EXPECT_TRUE(PictureIsIntact());
 
     // A driver-domain restart or another owner of the DAC loads the palette

@@ -101,6 +101,12 @@ u32 g_placeholder_pixels[4] = {};
 
 void CompositorLock() {}
 void CompositorUnlock() {}
+// Tells the holder of the screen that its picture is gone.
+u32 g_pixels_lost = 0;
+void FramebufferPixelsLost()
+{
+    ++g_pixels_lost;
+}
 
 // The firmware surface comes back at its boot geometry.
 void FramebufferReinit()
@@ -155,8 +161,10 @@ void TestRestartKeepsTheFrameCount()
 
     for (u32 i = 0; i < 3u; ++i)
     {
+        const u32 lost_before = video::g_pixels_lost;
         RestartFramebufferDomain();
-        video::ComposeOnce(); // the next frame allocates again
+        EXPECT_TRUE(video::g_pixels_lost > lost_before); // whoever holds the screen paints again
+        video::ComposeOnce();                            // the next frame allocates again
         EXPECT_EQ(g_frames_out, two_buffers);
     }
     EXPECT_EQ(g_bad_frees, 0u);
