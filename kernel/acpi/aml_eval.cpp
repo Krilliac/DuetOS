@@ -769,8 +769,7 @@ bool Arena::Within(u32 level, u32 limit)
 class LiveName
 {
   public:
-    LiveName(Arena& arena, const AmlNamespaceEntry* name)
-        : m_arena(arena), m_name(name), m_outer(arena.live_names)
+    LiveName(Arena& arena, const AmlNamespaceEntry* name) : m_arena(arena), m_name(name), m_outer(arena.live_names)
     {
         for (const LiveName* n = m_outer; n != nullptr; n = n->m_outer)
         {

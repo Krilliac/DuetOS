@@ -1636,7 +1636,7 @@ void TestEnterInAListDuringALoadGoesThereNext()
     EXPECT_TRUE(g_state.mode == Mode::View);
     EXPECT_TRUE(g_state.stop_requested);
     EXPECT_NE(g_fetchCancels, 0u); // the network wait ends too
-    EXPECT_EQ(g_fetchStarts, 3u); // one navigation at a time
+    EXPECT_EQ(g_fetchStarts, 3u);  // one navigation at a time
     WorkerFailsOrStops();
     EXPECT_TRUE(Tick());
     EXPECT_EQ(g_fetchStarts, 4u);
