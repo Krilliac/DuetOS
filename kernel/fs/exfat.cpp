@@ -129,16 +129,20 @@ alignas(16) constinit u8 g_write_scratch[4096] = {};
 // the chain from the start on every call. Both under g_exfat_mutex; both
 // dropped whenever a volume is parsed or forgotten. The position is also
 // dropped by every FAT write on its device, because the chain may have changed.
+// Both name the block generation they were read under: a disk pulled and put
+// back keeps its handle, and may have been written elsewhere in between.
 struct FatSectorCache
 {
     u8 data[4096];
     u64 lba;
     u32 block_handle;
+    u32 generation;
     bool valid;
 };
 struct ChainPosition
 {
     u32 block_handle;
+    u32 generation;
     u32 first_cluster;
     u32 index; // ordinal of `cluster` in the chain
     u32 cluster;
@@ -287,12 +291,17 @@ bool LoadFatSector(const Volume& v, u32 cluster, u32* in_sec)
     if (lba >= v.cluster_heap_offset_sectors || lba >= v.volume_length_sectors)
         return false;
     *in_sec = static_cast<u32>(byte_off % bps);
-    if (g_fat_cache.valid && g_fat_cache.block_handle == v.block_handle && g_fat_cache.lba == lba)
+    // Sampled before the read: a disk that changes during it leaves a sector
+    // the next call does not accept.
+    const u32 generation = drivers::storage::BlockDeviceGeneration(v.block_handle);
+    if (g_fat_cache.valid && g_fat_cache.block_handle == v.block_handle && g_fat_cache.generation == generation &&
+        g_fat_cache.lba == lba)
         return true;
     g_fat_cache.valid = false;
     if (drivers::storage::BlockDeviceRead(v.block_handle, lba, 1, g_fat_cache.data) != 0)
         return false;
     g_fat_cache.block_handle = v.block_handle;
+    g_fat_cache.generation = generation;
     g_fat_cache.lba = lba;
     g_fat_cache.valid = true;
     return true;
@@ -2870,8 +2879,8 @@ bool NextDataCluster(const Volume& v, const DirEntry& e, u32 cluster, u32* out)
 // The cluster `skip` links into the stream of `e` (bounded by
 // kMaxChainClusters so a self-looping chain cannot hold g_exfat_mutex
 // indefinitely). A chained stream starts from g_chain_pos when that is at or
-// before the target.
-bool SeekDataCluster(const Volume& v, const DirEntry& e, u64 skip, u32* out)
+// before the target and was stored under block generation `generation`.
+bool SeekDataCluster(const Volume& v, const DirEntry& e, u64 skip, u32 generation, u32* out)
 {
     if (skip >= kMaxChainClusters)
         return false;
@@ -2884,7 +2893,7 @@ bool SeekDataCluster(const Volume& v, const DirEntry& e, u64 skip, u32* out)
         return true;
     }
     u64 at = 0;
-    if (g_chain_pos.valid && g_chain_pos.block_handle == v.block_handle &&
+    if (g_chain_pos.valid && g_chain_pos.block_handle == v.block_handle && g_chain_pos.generation == generation &&
         g_chain_pos.first_cluster == e.first_cluster && g_chain_pos.index <= skip)
     {
         at = g_chain_pos.index;
@@ -2979,8 +2988,9 @@ bool TransferSpan(const Volume& v, const DirEntry& e, u64 offset, u8* rd, const 
 {
     const u32 bps = BytesPerSector(v);
     const u64 cb = ClusterBytes(v);
+    const u32 generation = drivers::storage::BlockDeviceGeneration(v.block_handle);
     u32 cluster = 0;
-    if (!SeekDataCluster(v, e, offset / cb, &cluster))
+    if (!SeekDataCluster(v, e, offset / cb, generation, &cluster))
         return false;
     u64 index = offset / cb;
     u64 done = 0;
@@ -3018,7 +3028,8 @@ bool TransferSpan(const Volume& v, const DirEntry& e, u64 offset, u8* rd, const 
         cluster = last;
     }
     if (!e.no_fat_chain && index < kMaxChainClusters)
-        g_chain_pos = ChainPosition{v.block_handle, e.first_cluster, static_cast<u32>(index), cluster, true};
+        g_chain_pos = ChainPosition{
+            v.block_handle, generation, e.first_cluster, static_cast<u32>(index), cluster, true};
     return true;
 }
 
