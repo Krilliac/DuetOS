@@ -266,6 +266,42 @@ void TestScriptSize()
         JsDomContextDestroy(ctx);
     }
 }
+
+const Node* FindById(const Node* n, const char* id)
+{
+    for (const Node* c = n->firstChild; c != nullptr; c = c->nextSibling)
+    {
+        const char* v = c->kind == NodeKind::Element ? c->GetAttr("id") : nullptr;
+        if (v != nullptr && duetos::core::StrEqual(v, id))
+            return c;
+        if (const Node* hit = FindById(c, id))
+            return hit;
+    }
+    return nullptr;
+}
+
+void TestRemoveAttributeIsDrawn()
+{
+    Arena dom(g_dom, sizeof(g_dom));
+    Node* doc = nullptr;
+    JsDomContext* ctx = OpenPage(dom, "<div id='box' style='display:none'>Menu</div><p id='btn'>x</p>", doc);
+    Expect(static_cast<bool>(RunText(ctx, "var m=document.getElementById('box');"
+                                          "document.getElementById('btn').addEventListener('click',"
+                                          "function(){ m.removeAttribute('style'); console.log('ran'); });")),
+           "listener registered");
+    Node* btn = const_cast<Node*>(FindById(doc, "btn"));
+    if (btn == nullptr)
+        std::abort();
+    (void)JsDomContextConsumeDirty(ctx);
+    (void)JsDomContextDispatchClick(ctx, btn);
+    Expect(JsDomContextConsumeDirty(ctx), "removing an attribute asks for a layout");
+    Expect(FindById(doc, "box")->GetAttr("style") == nullptr, "the attribute is gone");
+    (void)JsDomContextDispatchClick(ctx, btn);
+    Expect(!JsDomContextConsumeDirty(ctx), "removing an absent attribute does not");
+    Expect(static_cast<bool>(RunText(ctx, "console.log('end');")), "script after the clicks");
+    Expect(duetos::core::StrEqual(g_console, "ran\nran\nend\n"), "listener ran twice", g_console);
+    JsDomContextDestroy(ctx);
+}
 } // namespace
 
 int main()
@@ -287,6 +323,7 @@ int main()
     }
     TestStringOutOfMemory();
     TestScriptSize();
+    TestRemoveAttributeIsDrawn();
     if (g_failures != 0)
     {
         std::fprintf(stderr, "[test_web_js_dom_caps] FAILED (%d)\n", g_failures);
