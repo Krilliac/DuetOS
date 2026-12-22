@@ -188,6 +188,13 @@ add_test(
             --self-test
 )
 
+# The default time limit of tools/qemu/run-stress.sh must fit every mode.
+add_test(
+    NAME run_stress_timeout
+    COMMAND Python3::Interpreter -B
+            "${CMAKE_SOURCE_DIR}/../../tools/test/test-run-stress-timeout.py"
+)
+
 add_test(
     NAME capability_access_static
     COMMAND Python3::Interpreter
