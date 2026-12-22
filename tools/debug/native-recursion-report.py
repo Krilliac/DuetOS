@@ -21,6 +21,9 @@ ParseStackExhausted). --frames prints the frame size of matching functions.
 
 Limits: calls through a pointer are not followed, and a cycle that is bounded
 by a depth counter or by its data is listed too; read it before changing it.
+"Most stack" adds up every function of an unchecked cycle, so it is an upper
+bound. In a whole kernel ELF one cycle of hundreds of functions (scheduler and
+logging) dominates it: pass the objects of one subsystem for a useful number.
 """
 
 import argparse
@@ -78,7 +81,7 @@ def parse(path, frames, calls):
 
 
 def components(calls):
-    """Strongly connected components (Tarjan, iterative)."""
+    """Strongly connected components, callees first (Tarjan, iterative)."""
     index, low, on, stack, out = {}, {}, set(), [], []
     for root in calls:
         if root in index:
@@ -112,46 +115,25 @@ def components(calls):
                         comp.append(top)
                         if top == node:
                             break
-                    if len(comp) > 1 or node in calls[node]:
-                        out.append(comp)
+                    out.append(comp)
     return out
 
 
 def reach(frames, calls, checked):
     """For each checked function: the most stack its callees take before the
     next check runs, and the path. A checked callee counts its own frame (the
-    check runs after the frame is set up); a cycle counts once."""
-    best = {}
+    check runs after the frame is set up); a cycle counts each of its functions
+    once, wherever it is entered."""
+    best = {fn: (frames[fn], (fn,)) for fn in checked}
 
-    def cost(fn, active):
-        if fn in best:
-            return best[fn]
-        if fn in active:
-            return 0, ()
-        own = frames.get(fn, 0)
-        if fn in checked:
-            best[fn] = (own, (fn,))
-            return best[fn]
-        top, path = 0, ()
-        for nxt in calls.get(fn, ()):
-            got, sub = cost(nxt, active | {fn})
-            if got > top:
-                top, path = got, sub
-        if not active:
-            best[fn] = (own + top, (fn,) + path)
-            return best[fn]
-        return own + top, (fn,) + path
+    def worst(callees):
+        return max((best[fn] for fn in callees if fn in best), default=(0, ()))
 
-    sys.setrecursionlimit(100000)
-    out = []
-    for fn in checked:
-        top, path = 0, ()
-        for nxt in calls[fn]:
-            got, sub = cost(nxt, frozenset())
-            if got > top:
-                top, path = got, sub
-        out.append((top, fn, path))
-    return sorted(out, reverse=True)
+    for comp in components({fn: outs for fn, outs in calls.items() if fn not in checked}):
+        top, path = worst({nxt for fn in comp for nxt in calls[fn]})
+        total = top + sum(frames[fn] for fn in comp)
+        best.update((fn, (total, tuple(comp) + path)) for fn in comp)
+    return sorted(((*worst(calls[fn]), fn) for fn in checked), reverse=True)
 
 
 def demangle(names):
@@ -177,14 +159,14 @@ def main():
 
     checked = {fn for fn, outs in calls.items() if any(g in out for out in outs for g in guards)}
     open_calls = {fn: {o for o in outs if o not in checked} for fn, outs in calls.items() if fn not in checked}
-    cycles = components(open_calls)
+    cycles = [comp for comp in components(open_calls) if len(comp) > 1 or comp[0] in open_calls[comp[0]]]
     print(f"functions={len(calls)} with-stack-check={len(checked)} cycles-without-check={len(cycles)}")
     for comp in sorted(cycles, key=lambda c: -sum(frames[f] for f in c)):
         print(f"cycle: {len(comp)} function(s), {sum(frames[f] for f in comp)} bytes if each runs once")
         for fn in sorted(comp, key=lambda f: -frames[f]):
             print(f"  {frames[fn]:6d}  {pretty.get(fn, fn)}")
     print("most stack used between one check and the next (compare with the guard margin):")
-    for top, fn, path in reach(frames, calls, checked)[: args.paths]:
+    for top, path, fn in reach(frames, calls, checked)[: args.paths]:
         print(f"  {top:6d}  after the check in {pretty.get(fn, fn)}")
         for step in path:
             print(f"          {frames.get(step, 0):6d}  {pretty.get(step, step)}")
