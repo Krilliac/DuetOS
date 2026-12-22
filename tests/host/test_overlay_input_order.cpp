@@ -253,6 +253,11 @@ struct Fake
     u32 app_presses = 0;
     u32 app_releases = 0;
 
+    // Where the tooltip believes the pointer is, and the icon that is lit.
+    u32 tooltip_x = 0;
+    u32 tooltip_y = 0;
+    int icon_hover = -1;
+
     // The window on top at every point: 1 is the PE one.
     u32 topmost = 1;
     // The native apps, each with a window that fills the screen.
@@ -1141,7 +1146,7 @@ u32 CalendarPanelHeight() { return {}; }
 u32 CalendarPanelWidth() { return {}; }
 void CursorMove(i32, i32) {}
 void DesktopIconActivate(int) {}
-bool DesktopIconSetHover(int) { return {}; }
+bool DesktopIconSetHover(int icon) { g.icon_hover = icon; return {}; }
 void DndUpdateCursor(u32, u32) {}
 bool MenuTrackHoverAt(u32, u32) { return {}; }
 bool ModalInputIsActive() { return {}; }
@@ -1418,8 +1423,10 @@ u32 WidgetRouteMouse(u32, u32, u8 mask)
     return kWidgetInvalid;
 }
 #ifdef OIO_HAS_SURFACE_LIST
-bool WidgetTooltipTrack(u32, u32, u64)
+bool WidgetTooltipTrack(u32 x, u32 y, u64)
 {
+    g.tooltip_x = x;
+    g.tooltip_y = y;
     return false;
 }
 #else
@@ -3134,6 +3141,28 @@ void TestAKeyHeldWhenAGateComesUpIsLetGo()
     }
 }
 
+// The pointer moves while a gate or prompt is up: what it hovered before is
+// not lit, or labelled, when the desktop comes back.
+void TestAHoverEndsAtTheGate()
+{
+    for (const char* name : {"SignInGate", "SecureAttention", "GuardPrompt", "ElevationPrompt"})
+    {
+        for (const Row& row : kRows)
+        {
+            if (!Is(row, name))
+            {
+                continue;
+            }
+            TableReset();
+            g.icon_hover = 3;
+            SetOpen(row, true);
+            Packet(kAllX, kAllY, 0);
+            EXPECT_ROW(g.icon_hover == -1, row, "the desktop icon is not lit any more");
+            EXPECT_ROW(g.tooltip_x == kAllX && g.tooltip_y == kAllY, row, "the tooltip learns that the pointer left");
+        }
+    }
+}
+
 // The window closes under the pointer: the rest of the press is not one on
 // the window behind it.
 void TestTheCloseBoxPressEndsAtTheCloseBox()
@@ -3235,6 +3264,7 @@ int main()
     TestOneFlyoutAtATime();
     TestAPressOnTheGateIsNotOneOnTheDesktop();
     TestAKeyHeldWhenAGateComesUpIsLetGo();
+    TestAHoverEndsAtTheGate();
     TestTheCloseBoxPressEndsAtTheCloseBox();
     TestAPressIsForTheWindowOnTop();
     TestAProgramPopupNeedsAFreeDesktop();
