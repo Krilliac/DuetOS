@@ -8324,6 +8324,15 @@ add_host_test(named_kobjects_threads)
 target_compile_definitions(test_named_kobjects_threads PRIVATE DUETOS_HOST_TEST=1)
 target_sources(test_named_kobjects_threads PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/ipc/named_kobjects.cpp")
 target_link_libraries(test_named_kobjects_threads PRIVATE Threads::Threads)
+
+# A named object lives as long as its open handles: the real registry and the
+# real handle table together.
+add_host_test(named_kobj_lifetime)
+target_compile_definitions(test_named_kobj_lifetime PRIVATE DUETOS_HOST_TEST=1)
+target_sources(test_named_kobj_lifetime PRIVATE
+    "${CMAKE_SOURCE_DIR}/../../kernel/ipc/named_kobjects.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/ipc/handle_table.cpp")
+target_link_libraries(test_named_kobj_lifetime PRIVATE Threads::Threads)
 # Allocation-failure sweep over the virtio probe unwind ladders: the real
 # driver TUs over a ledger-fake transport (each queue setup / DMA page is a
 # numbered allocation, every position is failed in turn, nothing may stay
