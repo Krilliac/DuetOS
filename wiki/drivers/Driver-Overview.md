@@ -107,20 +107,20 @@ userland. See [Subsystem Isolation](../kernel/Subsystem-Isolation.md).
 |-------|--------------|------|
 | `audio` | 7 | `kernel/drivers/audio/` |
 | `gpu` | 33 | `kernel/drivers/gpu/` |
-| `input` | 9 | `kernel/drivers/input/` |
+| `input` | 12 | `kernel/drivers/input/` |
 | `iommu` | 6 | `kernel/drivers/iommu/` |
 | `mei` | 1 | `kernel/drivers/mei/` |
 | `net` | 26 | `kernel/drivers/net/` |
 | `npu` | 1 | `kernel/drivers/npu/` |
-| `pci` | 2 | `kernel/drivers/pci/` |
+| `pci` | 3 | `kernel/drivers/pci/` |
 | `power` | 2 | `kernel/drivers/power/` |
 | `psp` | 1 | `kernel/drivers/psp/` |
 | `serial` | 1 | `kernel/drivers/serial/` |
 | `storage` | 7 | `kernel/drivers/storage/` |
 | `tpm` | 9 | `kernel/drivers/tpm/` |
 | `tty` | 4 | `kernel/drivers/tty/` |
-| `usb` | 32 | `kernel/drivers/usb/` |
-| `video` | 66 | `kernel/drivers/video/` |
+| `usb` | 33 | `kernel/drivers/usb/` |
+| `video` | 68 | `kernel/drivers/video/` |
 | `virtio` | 11 | `kernel/drivers/virtio/` |
 <!-- /AUTO:driver_list -->
 
