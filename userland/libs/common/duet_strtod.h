@@ -4,103 +4,386 @@
  * userland/libs/common/duet_strtod.h
  *
  * Decimal text to floating point, shared by ucrtbase (64 and 32 bit) and
- * msvcrt_32. Freestanding: no libc, no allocation. `range_error` may be NULL.
+ * msvcrt_32. Freestanding: no libc, no allocation, no 64-bit division (the
+ * i386 DLLs have no compiler runtime). Results are correctly rounded, ties to
+ * even. `range_error` (may be NULL) is set to 1 when a finite input overflows
+ * to infinity or a non-zero one underflows to zero.
+ *
+ * The exact path holds the digits as a big integer and long-divides it by the
+ * power of ten, so there is one algorithm for every magnitude, denormals
+ * included. It uses about 1.1 KiB of stack.
+ *
+ * GAP: hexadecimal floating text ("0x1p4") reads as 0 - add when a program
+ * needs it.
  */
 
-static inline double duet_strtod(const char* s, char** endptr, int* range_error)
+/* 10^801 * 10^325 plus the 55 quotient bits fits in 130 32-bit limbs. More
+ * digits than this cannot change a double, only its tie, so the rest is
+ * folded into one trailing non-zero digit. */
+#define DUET_STRTOD_LIMBS 130
+#define DUET_STRTOD_DIGITS 800
+
+typedef struct
 {
-    const char* p = s;
+    int n; /* limbs in use; 0 is the value zero */
+    unsigned limb[DUET_STRTOD_LIMBS];
+} duet_bignum;
+
+static inline void duet_big_muladd(duet_bignum* a, unsigned mul, unsigned add)
+{
+    unsigned long long carry = add;
+    for (int i = 0; i < a->n; ++i)
+    {
+        carry += (unsigned long long)a->limb[i] * mul;
+        a->limb[i] = (unsigned)carry;
+        carry >>= 32;
+    }
+    if (carry != 0 && a->n < DUET_STRTOD_LIMBS)
+        a->limb[a->n++] = (unsigned)carry;
+}
+
+static inline int duet_big_bits(const duet_bignum* a)
+{
+    if (a->n == 0)
+        return 0;
+    int bits = 0;
+    for (unsigned top = a->limb[a->n - 1]; top != 0; top >>= 1)
+        ++bits;
+    return (a->n - 1) * 32 + bits;
+}
+
+static inline void duet_big_shl(duet_bignum* a, int shift)
+{
+    if (a->n == 0 || shift <= 0)
+        return;
+    const int words = shift / 32;
+    const int bits = shift % 32;
+    int n = a->n + words + 1;
+    if (n > DUET_STRTOD_LIMBS)
+        n = DUET_STRTOD_LIMBS;
+    for (int i = n - 1; i >= 0; --i)
+    {
+        const int src = i - words;
+        unsigned v = 0;
+        if (src >= 0 && src < a->n)
+            v = a->limb[src] << bits;
+        if (bits != 0 && src - 1 >= 0 && src - 1 < a->n)
+            v |= a->limb[src - 1] >> (32 - bits);
+        a->limb[i] = v;
+    }
+    while (n > 0 && a->limb[n - 1] == 0)
+        --n;
+    a->n = n;
+}
+
+static inline void duet_big_shr1(duet_bignum* a)
+{
+    for (int i = 0; i < a->n; ++i)
+    {
+        a->limb[i] >>= 1;
+        if (i + 1 < a->n)
+            a->limb[i] |= a->limb[i + 1] << 31;
+    }
+    if (a->n > 0 && a->limb[a->n - 1] == 0)
+        --a->n;
+}
+
+static inline int duet_big_less(const duet_bignum* a, const duet_bignum* b)
+{
+    if (a->n != b->n)
+        return a->n < b->n;
+    for (int i = a->n - 1; i >= 0; --i)
+    {
+        if (a->limb[i] != b->limb[i])
+            return a->limb[i] < b->limb[i];
+    }
+    return 0;
+}
+
+/* a -= b, with a >= b. */
+static inline void duet_big_sub(duet_bignum* a, const duet_bignum* b)
+{
+    unsigned borrow = 0;
+    for (int i = 0; i < a->n; ++i)
+    {
+        const unsigned long long take = (unsigned long long)(i < b->n ? b->limb[i] : 0u) + borrow;
+        borrow = (unsigned long long)a->limb[i] < take ? 1u : 0u;
+        a->limb[i] = (unsigned)((unsigned long long)a->limb[i] - take);
+    }
+    while (a->n > 0 && a->limb[a->n - 1] == 0)
+        --a->n;
+}
+
+/* The IEEE bit pattern (sign clear) nearest to num * 10^exp10, for a format
+ * with `precision` significand bits and largest exponent `max_exp`. `num` is
+ * non-zero, at most DUET_STRTOD_DIGITS + 1 digits, and |num * 10^exp10| is
+ * already known to lie near the format's range. */
+static inline unsigned long long duet_big_round(duet_bignum* num, int exp10, int precision, int max_exp, int* range)
+{
+    duet_bignum den;
+    den.n = 1;
+    den.limb[0] = 1;
+    for (int i = 0; i < exp10; ++i)
+        duet_big_muladd(num, 10, 0);
+    for (int i = 0; i < -exp10; ++i)
+        duet_big_muladd(&den, 10, 0);
+
+    /* Scale so the quotient num/den has 54 or 55 bits. */
+    const int shift = 54 - (duet_big_bits(num) - duet_big_bits(&den));
+    if (shift >= 0)
+        duet_big_shl(num, shift);
+    else
+        duet_big_shl(&den, -shift);
+
+    unsigned long long q = 0;
+    duet_big_shl(&den, 54);
+    for (int i = 54; i >= 0; --i)
+    {
+        if (!duet_big_less(num, &den))
+        {
+            duet_big_sub(num, &den);
+            q |= 1ULL << i;
+        }
+        duet_big_shr1(&den);
+    }
+    const int sticky = num->n != 0;
+
+    int msb = 63;
+    while (((q >> msb) & 1ULL) == 0)
+        --msb;
+    int exp2 = msb - shift; /* exponent of the value's leading bit */
+    const int min_exp = 1 - max_exp;
+    const unsigned long long inf = (unsigned long long)(2 * max_exp + 1) << (precision - 1);
+    if (exp2 > max_exp)
+    {
+        *range = 1;
+        return inf;
+    }
+    /* Denormals have fewer significand bits. */
+    const int keep = exp2 >= min_exp ? precision : precision - (min_exp - exp2);
+    if (keep < 0)
+    {
+        *range = 1;
+        return 0;
+    }
+    const int drop = msb + 1 - keep; /* 1 .. 55 */
+    unsigned long long m = q >> drop;
+    const int half = (int)((q >> (drop - 1)) & 1ULL);
+    const int rest = sticky || (q & ((1ULL << (drop - 1)) - 1ULL)) != 0;
+    if (half && (rest || (m & 1ULL)))
+        ++m;
+    if (exp2 < min_exp)
+    {
+        /* A denormal's bits are its significand; rounding up into the
+         * smallest normal gives the right pattern too. */
+        if (m == 0)
+            *range = 1;
+        return m;
+    }
+    if (m >> precision)
+    {
+        m >>= 1;
+        ++exp2;
+        if (exp2 > max_exp)
+        {
+            *range = 1;
+            return inf;
+        }
+    }
+    return ((unsigned long long)(exp2 + max_exp) << (precision - 1)) | (m & ((1ULL << (precision - 1)) - 1ULL));
+}
+
+/* Character `i` of a narrow or UTF-16 string; anything outside ASCII ends
+ * the subject sequence. */
+static inline char duet_strtod_at(const void* s, int wide, int i)
+{
+    if (!wide)
+        return ((const char*)s)[i];
+    const unsigned short c = ((const unsigned short*)s)[i];
+    return c < 0x80u ? (char)c : (char)1;
+}
+
+/* 1 when `word` (lower case) starts at s[i], ignoring ASCII case. */
+static inline int duet_strtod_word(const void* s, int wide, int i, const char* word)
+{
+    for (; *word; ++word, ++i)
+    {
+        if ((duet_strtod_at(s, wide, i) | 0x20) != *word)
+            return 0;
+    }
+    return 1;
+}
+
+/* Parse the subject sequence of C17 7.22.1.3 and return the IEEE bit pattern.
+ * `*consumed` is the number of characters used, 0 when nothing converts. */
+static inline unsigned long long duet_strtod_bits(const void* s, int wide, int precision, int max_exp,
+                                                  int* consumed, int* range_error)
+{
+    const unsigned long long sign_bit = precision == 53 ? 1ULL << 63 : 1ULL << 31;
+    const unsigned long long inf = (unsigned long long)(2 * max_exp + 1) << (precision - 1);
+    int range = 0;
+    int i = 0;
+    *consumed = 0;
     if (range_error)
         *range_error = 0;
-    while (*p == ' ' || (*p >= '\t' && *p <= '\r'))
-        ++p;
-    int neg = 0;
-    if (*p == '-')
+
+    while (duet_strtod_at(s, wide, i) == ' ' ||
+           (duet_strtod_at(s, wide, i) >= '\t' && duet_strtod_at(s, wide, i) <= '\r'))
+        ++i;
+    unsigned long long sign = 0;
+    if (duet_strtod_at(s, wide, i) == '-' || duet_strtod_at(s, wide, i) == '+')
     {
-        neg = 1;
-        ++p;
+        sign = duet_strtod_at(s, wide, i) == '-' ? sign_bit : 0;
+        ++i;
     }
-    else if (*p == '+')
-        ++p;
-    double val = 0.0;
-    int any = 0;
-    while (*p >= '0' && *p <= '9')
+
+    if (duet_strtod_word(s, wide, i, "inf"))
     {
-        val = val * 10.0 + (double)(*p - '0');
-        ++p;
-        any = 1;
+        *consumed = i + (duet_strtod_word(s, wide, i, "infinity") ? 8 : 3);
+        return sign | inf;
     }
-    if (*p == '.')
+    if (duet_strtod_word(s, wide, i, "nan"))
     {
-        ++p;
-        double frac = 0.1;
-        while (*p >= '0' && *p <= '9')
+        i += 3;
+        if (duet_strtod_at(s, wide, i) == '(')
         {
-            val += (double)(*p - '0') * frac;
-            frac *= 0.1;
-            ++p;
-            any = 1;
+            int j = i + 1;
+            for (;;)
+            {
+                const char c = duet_strtod_at(s, wide, j);
+                if (!((c >= '0' && c <= '9') || ((c | 0x20) >= 'a' && (c | 0x20) <= 'z') || c == '_'))
+                    break;
+                ++j;
+            }
+            if (duet_strtod_at(s, wide, j) == ')')
+                i = j + 1;
+        }
+        *consumed = i;
+        return sign | inf | (1ULL << (precision - 2)); /* quiet NaN */
+    }
+
+    duet_bignum num;
+    num.n = 0;
+    int any = 0;
+    int point = 0;
+    int digits = 0;    /* significant digits held in num */
+    int tail = 0;      /* a dropped digit was non-zero */
+    long long exp10 = 0; /* value = num * 10^exp10 */
+    for (;; ++i)
+    {
+        const char c = duet_strtod_at(s, wide, i);
+        if (c == '.' && !point)
+        {
+            point = 1;
+            continue;
+        }
+        if (c < '0' || c > '9')
+            break;
+        any = 1;
+        if (point)
+            --exp10;
+        if (digits == 0 && c == '0')
+            continue;
+        if (digits < DUET_STRTOD_DIGITS)
+        {
+            duet_big_muladd(&num, 10, (unsigned)(c - '0'));
+            ++digits;
+        }
+        else
+        {
+            tail |= c != '0';
+            ++exp10;
         }
     }
     if (!any)
+        return 0;
+
+    /* The exponent belongs to the sequence only when a digit follows. */
+    if ((duet_strtod_at(s, wide, i) | 0x20) == 'e')
     {
-        if (endptr)
-            *endptr = (char*)s;
-        return 0.0;
-    }
-    if (*p == 'e' || *p == 'E')
-    {
-        const char* ep = p + 1;
+        int j = i + 1;
         int eneg = 0;
-        if (*ep == '-')
+        if (duet_strtod_at(s, wide, j) == '-' || duet_strtod_at(s, wide, j) == '+')
         {
-            eneg = 1;
-            ++ep;
+            eneg = duet_strtod_at(s, wide, j) == '-';
+            ++j;
         }
-        else if (*ep == '+')
-            ++ep;
-        int eval = 0;
-        int eany = 0;
-        while (*ep >= '0' && *ep <= '9')
+        long long e = 0;
+        int edigits = 0;
+        for (;; ++j)
         {
-            if (eval < 400)
-                eval = eval * 10 + (*ep - '0');
-            ++ep;
-            eany = 1;
+            const char c = duet_strtod_at(s, wide, j);
+            if (c < '0' || c > '9')
+                break;
+            if (e < 1000000000LL) /* far past any finite result */
+                e = e * 10 + (c - '0');
+            edigits = 1;
         }
-        if (eany)
+        if (edigits)
         {
-            p = ep;
-            double acc = 1.0;
-            for (int i = 0; i < eval; ++i)
-                acc *= 10.0;
-            if (eval > 0)
-                val *= eneg ? 1.0 / acc : acc;
+            exp10 += eneg ? -e : e;
+            i = j;
         }
     }
-    if (endptr)
-        *endptr = (char*)p;
-    return neg ? -val : val;
+    *consumed = i;
+    if (digits == 0)
+        return sign;
+    if (tail)
+    {
+        duet_big_muladd(&num, 10, 1);
+        ++digits;
+        --exp10;
+    }
+
+    unsigned long long bits = 0;
+    if (digits + exp10 > 310)
+    {
+        bits = inf;
+        range = 1;
+    }
+    else if (digits + exp10 < -325)
+        range = 1;
+    else
+        bits = duet_big_round(&num, (int)exp10, precision, max_exp, &range);
+    if (range_error)
+        *range_error = range;
+    return sign | bits;
 }
 
-static inline float duet_strtof(const char* s, char** endptr, int* range_error)
+static inline double duet_strtod_value(const void* s, int wide, int* consumed, int* range_error)
 {
-    return (float)duet_strtod(s, endptr, range_error);
+    const unsigned long long bits = duet_strtod_bits(s, wide, 53, 1023, consumed, range_error);
+    double value;
+    __builtin_memcpy(&value, &bits, sizeof(value));
+    return value;
+}
+
+static inline double duet_strtod(const char* s, char** endptr, int* range_error)
+{
+    int consumed = 0;
+    const double value = duet_strtod_value(s, 0, &consumed, range_error);
+    if (endptr)
+        *endptr = (char*)s + consumed;
+    return value;
 }
 
 static inline double duet_wcstod(const unsigned short* s, unsigned short** endptr, int* range_error)
 {
-    char narrow[128];
-    int i = 0;
-    while (s[i] && i + 1 < (int)sizeof(narrow))
-    {
-        narrow[i] = (s[i] < 0x80u) ? (char)s[i] : ' ';
-        ++i;
-    }
-    narrow[i] = 0;
-    char* nend = 0;
-    const double r = duet_strtod(narrow, &nend, range_error);
+    int consumed = 0;
+    const double value = duet_strtod_value(s, 1, &consumed, range_error);
     if (endptr)
-        *endptr = (unsigned short*)(s + (nend ? nend - narrow : 0));
-    return r;
+        *endptr = (unsigned short*)s + consumed;
+    return value;
+}
+
+/* Rounded once, straight to float: going through double rounds twice. */
+static inline float duet_strtof(const char* s, char** endptr, int* range_error)
+{
+    int consumed = 0;
+    const unsigned bits = (unsigned)duet_strtod_bits(s, 0, 24, 127, &consumed, range_error);
+    float value;
+    __builtin_memcpy(&value, &bits, sizeof(value));
+    if (endptr)
+        *endptr = (char*)s + consumed;
+    return value;
 }

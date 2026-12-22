@@ -11,6 +11,7 @@
 #include <stdarg.h>
 
 #include "../common/duet32_syscall.h"
+#include "../common/duet_strtod.h"
 #include "msvcrt_32_float_fmt.h"
 #include "msvcrt_32_stdio.h"
 
@@ -539,35 +540,16 @@ __declspec(dllexport) long strtol(const char* s, char** endp, int base)
     return (long)strtoul(s, endp, base);
 }
 
+/* Correctly rounded conversion lives in common/duet_strtod.h. */
+__declspec(dllexport) int* _errno(void);
+
 __declspec(dllexport) double strtod(const char* s, char** endp)
 {
-    const char* p = s;
-    while (isspace((unsigned char)*p))
-        ++p;
-    int neg = 0;
-    if (*p == '-')
-    {
-        neg = 1;
-        ++p;
-    }
-    else if (*p == '+')
-        ++p;
-    double v = 0.0;
-    while (*p >= '0' && *p <= '9')
-        v = v * 10.0 + (double)(*p++ - '0');
-    if (*p == '.')
-    {
-        ++p;
-        double sc = 0.1;
-        while (*p >= '0' && *p <= '9')
-        {
-            v += (double)(*p++ - '0') * sc;
-            sc *= 0.1;
-        }
-    }
-    if (endp)
-        *endp = (char*)p;
-    return neg ? -v : v;
+    int range = 0;
+    const double r = duet_strtod(s, endp, &range);
+    if (range)
+        *_errno() = 34; /* ERANGE */
+    return r;
 }
 
 /* ------------------------------------------------------------------

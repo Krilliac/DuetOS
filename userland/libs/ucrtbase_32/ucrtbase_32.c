@@ -17,6 +17,7 @@
 #endif
 #include "../common/duet_checked_mul.h"
 #include "../common/duet_math_ieee754.h"
+#include "../common/duet_strtod.h"
 
 #ifdef DUETOS_UCRTBASE32_HOST_TEST
 typedef unsigned long long ucrt32_uarg_t;
@@ -676,66 +677,25 @@ __declspec(dllexport) long strtol(const char* s, char** endp, int base)
     return (long)strtoull(s, endp, base);
 }
 
+/* Correctly rounded conversion lives in common/duet_strtod.h. */
+__declspec(dllexport) int* _errno(void);
+
 __declspec(dllexport) double strtod(const char* s, char** endp)
 {
-    const char* p = s;
-    while (isspace((unsigned char)*p))
-        ++p;
-    int neg = 0;
-    if (*p == '-')
-    {
-        neg = 1;
-        ++p;
-    }
-    else if (*p == '+')
-        ++p;
-    double val = 0.0;
-    while (*p >= '0' && *p <= '9')
-    {
-        val = val * 10.0 + (double)(*p - '0');
-        ++p;
-    }
-    if (*p == '.')
-    {
-        ++p;
-        double scale = 0.1;
-        while (*p >= '0' && *p <= '9')
-        {
-            val += (double)(*p - '0') * scale;
-            scale *= 0.1;
-            ++p;
-        }
-    }
-    if (*p == 'e' || *p == 'E')
-    {
-        ++p;
-        int eneg = 0;
-        if (*p == '-')
-        {
-            eneg = 1;
-            ++p;
-        }
-        else if (*p == '+')
-            ++p;
-        int exp = 0;
-        while (*p >= '0' && *p <= '9')
-        {
-            exp = exp * 10 + (*p - '0');
-            ++p;
-        }
-        double mul = 1.0;
-        for (int i = 0; i < exp && i < 308; ++i)
-            mul *= 10.0;
-        val = eneg ? (val / mul) : (val * mul);
-    }
-    if (endp)
-        *endp = (char*)p;
-    return neg ? -val : val;
+    int range = 0;
+    const double r = duet_strtod(s, endp, &range);
+    if (range)
+        *_errno() = 34; /* ERANGE */
+    return r;
 }
 
 __declspec(dllexport) float strtof(const char* s, char** endp)
 {
-    return (float)strtod(s, endp);
+    int range = 0;
+    const float r = duet_strtof(s, endp, &range);
+    if (range)
+        *_errno() = 34; /* ERANGE */
+    return r;
 }
 
 __declspec(dllexport) int atoi(const char* s)
@@ -789,18 +749,10 @@ __declspec(dllexport) long wcstol(const wchar_t16* s, wchar_t16** endp, int base
 
 __declspec(dllexport) double wcstod(const wchar_t16* s, wchar_t16** endp)
 {
-    char buf[128];
-    size_t i = 0;
-    while (i < 127 && s[i] != 0)
-    {
-        buf[i] = (char)(s[i] <= 0x7Fu ? s[i] : '?');
-        ++i;
-    }
-    buf[i] = '\0';
-    char* ep = (char*)0;
-    double v = strtod(buf, &ep);
-    if (endp)
-        *endp = (wchar_t16*)(s + (size_t)(ep - buf));
+    int range = 0;
+    const double v = duet_wcstod((const unsigned short*)s, (unsigned short**)endp, &range);
+    if (range)
+        *_errno() = 34; /* ERANGE */
     return v;
 }
 

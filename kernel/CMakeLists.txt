@@ -1565,6 +1565,7 @@ duetos_embed_blob(generated_msvcrt_32_dll.h
     EXTRA_DEPS
         ${_msvcrt_32_srcs}
         "${CMAKE_SOURCE_DIR}/userland/libs/msvcrt_32/msvcrt_32.def"
+        "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_strtod.h"
         "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_seh32.h"
         "${CMAKE_SOURCE_DIR}/userland/libs/msvcrt_32/chkstk.S"
     COMMENT "Compiling + embedding msvcrt_32.dll (i386 PE32 companion)")
@@ -1615,6 +1616,7 @@ macro(duetos_embed_32bit_stub_dll name base_va symbol)
     elseif("${name}" STREQUAL "ucrtbase")
         list(APPEND _extra_32_deps
             "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_math_ieee754.h"
+            "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_strtod.h"
             "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_checked_mul.h")
     elseif("${name}" STREQUAL "steam_api")
         list(APPEND _extra_32_deps "${CMAKE_SOURCE_DIR}/userland/libs/steam_api/steam_appid_parse.h")
@@ -1808,6 +1810,7 @@ duetos_embed_blob(generated_ucrtbase_dll.h
     SRC     "${CMAKE_SOURCE_DIR}/userland/libs/ucrtbase/ucrtbase.c"
     EXTRA_DEPS
         "${CMAKE_SOURCE_DIR}/userland/libs/common/crt_strftime.h"
+        "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_strtod.h"
         "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_math_ieee754.h"
     COMMENT "Compiling + embedding ucrtbase.dll (heap + exit + CRT startup + IEEE-754 math)")
 

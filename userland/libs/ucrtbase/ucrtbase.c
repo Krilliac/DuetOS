@@ -4256,6 +4256,7 @@ __declspec(dllexport) char* _ctime64(const long long* timer)
 }
 
 #include "../common/crt_strftime.h"
+#include "../common/duet_strtod.h"
 
 __declspec(dllexport) size_t strftime(char* str, size_t maxsize, const char* fmt, const struct ucrt_tm* tm)
 {
@@ -5478,6 +5479,7 @@ __declspec(dllexport) unsigned long long _strtoui64(const char* s, char** endptr
     return strtoull(s, endptr, base);
 }
 
+/* Correctly rounded conversion lives in common/duet_strtod.h. */
 __declspec(dllexport) double strtod(const char* s, char** endptr)
 {
     if (!s)
@@ -5486,78 +5488,26 @@ __declspec(dllexport) double strtod(const char* s, char** endptr)
             *endptr = (char*)0;
         return 0.0;
     }
-    const char* p = s;
-    while (is_space((unsigned char)*p))
-        ++p;
-    int neg = 0;
-    if (*p == '-')
-    {
-        neg = 1;
-        ++p;
-    }
-    else if (*p == '+')
-        ++p;
-    double val = 0.0;
-    int any = 0;
-    while (*p >= '0' && *p <= '9')
-    {
-        val = val * 10.0 + (double)(*p - '0');
-        ++p;
-        any = 1;
-    }
-    if (*p == '.')
-    {
-        ++p;
-        double frac = 0.1;
-        while (*p >= '0' && *p <= '9')
-        {
-            val += (double)(*p - '0') * frac;
-            frac *= 0.1;
-            ++p;
-            any = 1;
-        }
-    }
-    if (!any)
-    {
-        if (endptr)
-            *endptr = (char*)s;
-        return 0.0;
-    }
-    if (*p == 'e' || *p == 'E')
-    {
-        const char* ep = p + 1;
-        int eneg = 0;
-        if (*ep == '-')
-        {
-            eneg = 1;
-            ++ep;
-        }
-        else if (*ep == '+')
-            ++ep;
-        int eval = 0;
-        int eany = 0;
-        while (*ep >= '0' && *ep <= '9')
-        {
-            if (eval < 400)
-                eval = eval * 10 + (*ep - '0');
-            ++ep;
-            eany = 1;
-        }
-        if (eany)
-        {
-            p = ep;
-            if (eval > 0)
-                val *= duet_m_pow(10.0, eneg ? -(double)eval : (double)eval);
-        }
-    }
-    if (endptr)
-        *endptr = (char*)p;
-    return neg ? -val : val;
+    int range = 0;
+    const double r = duet_strtod(s, endptr, &range);
+    if (range)
+        ucrt_set_errno(34 /* ERANGE */, 0u);
+    return r;
 }
 
 __declspec(dllexport) float strtof(const char* s, char** endptr)
 {
-    return (float)strtod(s, endptr);
+    if (!s)
+    {
+        if (endptr)
+            *endptr = (char*)0;
+        return 0.0f;
+    }
+    int range = 0;
+    const float r = duet_strtof(s, endptr, &range);
+    if (range)
+        ucrt_set_errno(34 /* ERANGE */, 0u);
+    return r;
 }
 
 __declspec(dllexport) double wcstod(const _ucrt_wchar_t* s, _ucrt_wchar_t** endptr)
@@ -5568,18 +5518,10 @@ __declspec(dllexport) double wcstod(const _ucrt_wchar_t* s, _ucrt_wchar_t** endp
             *endptr = (_ucrt_wchar_t*)0;
         return 0.0;
     }
-    char narrow[128];
-    int i = 0;
-    while (s[i] && i + 1 < (int)sizeof(narrow))
-    {
-        narrow[i] = (s[i] < 0x80u) ? (char)s[i] : ' ';
-        ++i;
-    }
-    narrow[i] = 0;
-    char* nend = (char*)0;
-    double r = strtod(narrow, &nend);
-    if (endptr)
-        *endptr = (_ucrt_wchar_t*)(s + (nend ? (size_t)(nend - narrow) : 0));
+    int range = 0;
+    const double r = duet_wcstod((const unsigned short*)s, (unsigned short**)endptr, &range);
+    if (range)
+        ucrt_set_errno(34 /* ERANGE */, 0u);
     return r;
 }
 

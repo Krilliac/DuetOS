@@ -1449,6 +1449,9 @@ stderr. `__iob_func` returns the first entry. The DLL implements `__getmainargs`
 and `__wgetmainargs` using the narrow and wide proc-env pointer chains.
 Both CRTs implement `strftime` through the freestanding `duet_strftime_format`
 in `userland/libs/common/crt_strftime.h`.
+The `strtod` family of `ucrtbase` (64 and 32 bit) and `msvcrt_32` is the
+correctly rounding parser in `userland/libs/common/duet_strtod.h` (ERANGE on
+overflow and on underflow to zero); hexadecimal floating text is not parsed.
 
 Additional names in the msvcrt export script (including compatibility entry points) include
 `__p___argc`, `__p___argv`, `__p___wargv`, `__p__commode`, `__p__fmode`, `atexit`,
