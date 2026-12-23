@@ -21005,3 +21005,22 @@ Ruled out:
   pass while the login gate is up.
 - Letting the GUI fuzzer keep the new right: `gui-fuzz=` boots call
   `AuthRestrictPowerToAdmin`, so a random click cannot end the run.
+
+## 2026-12-23: shell commands read whole files through one streaming reader or refuse
+
+`sha256sum /disk/0/BIG.TXT` printed the digest of the first 512 bytes and
+exited 0: every path FAT32 volume 0 did not know went into a 512-byte stack
+buffer. `VfsStreamNode` / `ShellStreamFile` now stream any mount to a sink;
+a command that needs the body in one piece loads it onto the heap
+(`ShellFileBody`, 256 KiB; `cmp` 4 MiB), one that keeps a line table takes
+4096 lines. Past a limit, or on a failed read, the command says so and sets
+`$?`. A builtin pipe whose output does not fit its 512-byte file is refused.
+
+Ruled out:
+
+- Clamped reads. Only `motd`, `truncate` (tmpfs) and `cp` (asks for one byte
+  more than it takes) may still use `ReadFileToBuf`.
+- Sizing a buffer from the size a file system claims: a three-byte file can
+  claim 2^50.
+- Trying FAT32 volume 0 first for every command: `source` runs
+  `/etc/profile` at boot, and a disk must not be able to supply it.

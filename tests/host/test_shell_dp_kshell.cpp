@@ -620,6 +620,32 @@ u32 ReadFileToBuf(const char* path, char* buf, u32 cap)
     return n;
 }
 
+// shell_fsio.cpp's loader, over the same fake files (test_shell_whole_file
+// runs the real one).
+std::map<const ShellFileBody*, std::string> g_bodies;
+
+bool ShellFileBody::Load(const char* cmd, const char* path, u32, ShellLookup)
+{
+    const auto it = g_readfile_map.find(path);
+    if (it == g_readfile_map.end())
+    {
+        ConsoleWrite(cmd);
+        ConsoleWrite(": NO SUCH FILE: ");
+        ConsoleWriteln(path);
+        return false;
+    }
+    // Exactly the file's bytes, so ASan sees a read past them.
+    std::string& body = g_bodies[this];
+    body = it->second;
+    m_data = reinterpret_cast<u8*>(body.data());
+    m_size = static_cast<u32>(body.size());
+    return true;
+}
+ShellFileBody::~ShellFileBody()
+{
+    g_bodies.erase(this);
+}
+
 bool VfsCatNode(const duetos::fs::VfsNode&)
 {
     ++g_vfs_cat_calls;

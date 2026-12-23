@@ -328,7 +328,11 @@ static_assert(std::is_trivially_destructible_v<decltype(t_key)> &&
 void Record(char* line)
 {
     if (std::strncmp(line, "emit ", 5) == 0)
+    {
         ++t_left_runs;
+        for (const char* p = line + 5; *p != '\0'; ++p)
+            (void)cap::CaptureChar(*p);
+    }
     else
         std::snprintf(t_last_line, sizeof(t_last_line), "%s", line);
 }
@@ -432,6 +436,33 @@ void TestThreadChurnReleasesSlots()
     Check(g_fs.empty(), "churn-pipe-files-unlinked");
 }
 
+// A pipe file holds kTmpFsContentMax bytes. Output of exactly that much
+// arrives whole; one byte more and the right half must not run on a part of it.
+void TestOutputOverPipeFileRefused()
+{
+    std::thread th(
+        []
+        {
+            DispatchChain chain;
+            Check(chain.Ok(), "big-chain-ok");
+            const std::string fits(duetos::fs::kTmpFsContentMax, 'f');
+            std::string left = "emit " + fits;
+            std::snprintf(t_expected, sizeof(t_expected), "%s", "unused");
+            t_right_runs = 0;
+            t_last_line[0] = '\0';
+            Check(RunBuiltinPipeStage(left.data(), "cat", chain.Index(), &Record) == PipeStageResult::Ran,
+                  "full-pipe-file-runs");
+            std::string over = "emit " + fits + "g";
+            t_last_line[0] = '\0';
+            const PipeStageResult r = RunBuiltinPipeStage(over.data(), "cat", chain.Index(), &Record);
+            Check(r != PipeStageResult::Ran, "cut-output-reported");
+            Check(t_last_line[0] == '\0', "cut-output-not-handed-on");
+            std::lock_guard<std::mutex> g(g_fs_lock);
+            Check(g_fs.empty(), "big-no-file-left");
+        });
+    th.join();
+}
+
 // A '|' or blank inside quotes is part of its argument (shell_tokenize.h):
 // the pipe path goes after the whole first command, and a quoted multi-word
 // argument counts as one token toward kMaxArgs (L04).
@@ -479,6 +510,7 @@ int main()
     TestStageWithMaxArgsRefused();
     TestThreadChurnReleasesSlots();
     TestQuotedPipeAndBlanksStayInTheirArgument();
+    TestOutputOverPipeFileRefused();
     if (g_failures.load() != 0)
     {
         std::fprintf(stderr, "shell_pipe_w2s: %d of %d checks failed\n", g_failures.load(), g_checks.load());

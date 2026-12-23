@@ -43,7 +43,9 @@ PipeStageResult RunBuiltinPipeStage(char* left, const char* right, u32 chain_ind
 {
     // Captured output may hold anything a command prints (keys included):
     // wipe this frame's copies on every exit.
-    char captured_buf[duetos::fs::kTmpFsContentMax];
+    // A capture keeps one byte free, so this takes one byte more than a pipe
+    // file holds: that byte says the output does not fit.
+    char captured_buf[duetos::fs::kTmpFsContentMax + 2];
     char combined[kInputMax];
     duetos::crypto::ScopeWipe wipe_captured{captured_buf, sizeof(captured_buf)};
     duetos::crypto::ScopeWipe wipe_combined{combined, sizeof(combined)};
@@ -123,6 +125,12 @@ PipeStageResult RunBuiltinPipeStage(char* left, const char* right, u32 chain_ind
     if (ShellStopRequested())
     {
         return PipeStageResult::Stopped;
+    }
+
+    // The right half must not run on a part of the output.
+    if (captured > duetos::fs::kTmpFsContentMax)
+    {
+        return PipeStageResult::OutputTooLarge;
     }
 
     if (!duetos::fs::TmpFsWritePrivate(name, captured_buf, captured))

@@ -544,24 +544,8 @@ void CmdSource(u32 argc, char** argv)
         ConsoleWriteln("SOURCE: MISSING PATH");
         return;
     }
-    char scratch[duetos::fs::kTmpFsContentMax];
-    const u32 n = ReadFileToBuf(argv[1], scratch, sizeof(scratch));
-    if (n == static_cast<u32>(-1))
-    {
-        ShellSetExit(1);
-        ConsoleWrite("SOURCE: NO SUCH FILE: ");
-        ConsoleWriteln(argv[1]);
-        return;
-    }
-    // Hand the body to the script interpreter. ScriptSplitLines
-    // breaks `scratch` into a fixed-size array of trimmed lines;
-    // ScriptExecute walks that array honouring control-flow blocks
-    // (if/elif/else/fi, while/do/done, for VAR in ... do/done).
-    // Comments + blank lines are skipped inside the executor.
-    //
-    // Stack-allocated (~4 KiB) so nested `source` invocations get
-    // their own buffer — bounded at kMaxSourceDepth so self-sourcing
-    // scripts cannot overflow the kernel stack.
+    // Stack of nested `source` invocations is bounded by kMaxSourceDepth; the
+    // script itself lives on the heap.
     struct SourceDepthGuard
     {
         u32& depth;
@@ -569,17 +553,70 @@ void CmdSource(u32 argc, char** argv)
         ~SourceDepthGuard() { --depth; }
     } depth_guard(source_depth);
 
-    char script_lines[kScriptMaxLines][kScriptLineMax];
-    const u32 lc = ScriptSplitLines(scratch, n, script_lines, kScriptMaxLines);
-    if (lc == kScriptMaxLines)
+    // Owns the split script for the run below.
+    struct ScriptLines
     {
-        // We may have truncated the file at the line cap. Warn but
-        // still execute what we have — refusing to run a partial
-        // script is more annoying than the truncation itself, and
-        // the warning surfaces through the klog as well.
-        ConsoleWriteln("SOURCE: WARNING — script exceeded line cap; trailing lines ignored");
+        char (*lines)[kScriptLineMax] = nullptr;
+        ~ScriptLines()
+        {
+            if (lines != nullptr)
+            {
+                duetos::mm::KFree(lines);
+            }
+        }
+    } script;
+    u32 lc = 0;
+    {
+        // Nothing of a script runs unless all of it can: the body and the
+        // line table go away again before it does.
+        ShellFileBody body;
+        ShellLineTable table;
+        if (!body.Load("SOURCE", argv[1], kShellFileMax, ShellLookup::MountTable) ||
+            !table.Build("SOURCE", argv[1], body.Text(), body.Size()))
+        {
+            return;
+        }
+        for (u32 i = 0; i < table.Count(); ++i)
+        {
+            const char* line = body.Text() + table.Offset(i);
+            u32 len = table.Length(i);
+            while (len > 0 && (line[len - 1] == ' ' || line[len - 1] == '\t' || line[len - 1] == '\r'))
+            {
+                --len;
+            }
+            u32 lead = 0;
+            while (lead < len && (line[lead] == ' ' || line[lead] == '\t'))
+            {
+                ++lead;
+            }
+            // A cut comment is still a comment; a cut command is another one.
+            if (len >= kScriptLineMax && line[lead] != '#')
+            {
+                ShellSetExit(1);
+                ConsoleWrite("SOURCE: LINE ");
+                WriteU64Dec(i + 1);
+                ConsoleWrite(" TOO LONG (MAX ");
+                WriteU64Dec(kScriptLineMax - 1);
+                ConsoleWrite(" CHARS): ");
+                ConsoleWriteln(argv[1]);
+                return;
+            }
+        }
+        script.lines = static_cast<char(*)[kScriptLineMax]>(duetos::mm::KMalloc(u64{table.Count()} * kScriptLineMax));
+        if (script.lines == nullptr)
+        {
+            ShellSetExit(1);
+            ConsoleWrite("SOURCE: OUT OF MEMORY: ");
+            ConsoleWriteln(argv[1]);
+            return;
+        }
+        // ScriptSplitLines breaks the body into trimmed lines;
+        // ScriptExecute walks them honouring control-flow blocks
+        // (if/elif/else/fi, while/do/done, for VAR in ... do/done).
+        // Comments + blank lines are skipped inside the executor.
+        lc = ScriptSplitLines(body.Text(), body.Size(), script.lines, table.Count());
     }
-    ScriptExecute(script_lines, lc);
+    ScriptExecute(script.lines, lc);
 }
 
 void CmdSysinfo()
@@ -1798,6 +1835,11 @@ void Dispatch(char* line)
             {
                 ShellSetExit(1);
                 ConsoleWriteln("SHELL: PIPE CAPTURE BUSY, COMMAND NOT RUN");
+            }
+            else if (pr == PipeStageResult::OutputTooLarge)
+            {
+                ShellSetExit(1);
+                ConsoleWriteln("SHELL: PIPE OUTPUT TOO LARGE (MAX 512 BYTES), RIGHT SIDE NOT RUN");
             }
             else if (pr == PipeStageResult::PublishFailed)
             {
@@ -3207,10 +3249,7 @@ void Dispatch(char* line)
     }
     if (StrEq(cmd, "sha256sum") || StrEq(cmd, "shasum"))
     {
-        // Read-only. Streams via Fat32ReadFileStream so
-        // multi-MiB files don't allocate; ramfs paths fall
-        // back to the 512-byte scratch with a `(ramfs; cap=...)`
-        // annotation so truncation is visible to the user.
+        // Read-only; streams a file of any size from any mount.
         if (!ShellRequireFsReadForSinglePath("SHA256SUM", argc, argv, 1u))
             return;
         CmdSha256Sum(argc, argv);

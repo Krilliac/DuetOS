@@ -21,10 +21,7 @@
  *   - Future: PNG chunk CRCs, ZIP local-file headers, gzip footer,
  *     ext4 metadata checksums (with seed = ~0).
  *
- * If a future caller wants seedable CRC (for streaming chunks
- * without re-running over already-consumed data), add an
- * `_Update` overload that takes a running CRC; v0 callers all
- * have the full buffer in memory.
+ * A caller that has the data in pieces feeds them to Crc32Update.
  */
 
 namespace duetos::util
@@ -34,6 +31,10 @@ namespace duetos::util
 /// zero-length input (matches the reflected-CRC convention used
 /// by zlib + GPT).
 u32 Crc32(const u8* data, u64 len);
+
+/// The CRC-32 of everything fed so far followed by `data`. Start with 0; each
+/// result is the finished CRC of all bytes up to then (as zlib's crc32()).
+u32 Crc32Update(u32 crc, const u8* data, u64 len);
 
 void Crc32SelfTest();
 

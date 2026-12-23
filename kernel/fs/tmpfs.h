@@ -129,7 +129,7 @@ void TmpFsSelfTest();
 // apps that benefit from direct-RAM I/O. It is ADDITIVE to (and
 // lives in the same module as) the legacy flat tmpfs above, whose
 // API + constants + behaviour are intentionally frozen byte-for-
-// byte: ~15 shell call sites do `char buf[kTmpFsContentMax]` on
+// byte: shell call sites do `char buf[kTmpFsContentMax]` on
 // the stack, so the legacy cap can never grow without overflowing
 // the kernel stack. RamVol is the un-capped path instead.
 //

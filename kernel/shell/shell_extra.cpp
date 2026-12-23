@@ -425,16 +425,21 @@ void CmdDu(u32 argc, char** argv)
         ConsoleWriteln("DU: USAGE: DU PATH");
         return;
     }
-    char scratch[duetos::fs::kTmpFsContentMax];
-    const u32 n = ReadFileToBuf(argv[1], scratch, sizeof(scratch));
-    if (n == static_cast<u32>(-1))
+    u64 bytes = 0;
+    const ShellReadStatus status = ShellStreamFile(
+        argv[1],
+        [](const u8*, u64 len, void* cx) -> bool
+        {
+            *static_cast<u64*>(cx) += len;
+            return true;
+        },
+        &bytes, ShellLookup::MountTable);
+    if (status != ShellReadStatus::Ok)
     {
-        ShellSetExit(1);
-        ConsoleWrite("DU: NO SUCH FILE: ");
-        ConsoleWriteln(argv[1]);
+        ShellReportRead("DU", argv[1], status);
         return;
     }
-    WriteU64Dec(n);
+    WriteU64Dec(bytes);
     ConsoleWriteChar('\t');
     ConsoleWriteln(argv[1]);
 }

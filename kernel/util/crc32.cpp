@@ -29,8 +29,13 @@ void Crc32TableInit()
 
 u32 Crc32(const u8* data, u64 len)
 {
+    return Crc32Update(0, data, len);
+}
+
+u32 Crc32Update(u32 crc, const u8* data, u64 len)
+{
     Crc32TableInit();
-    u32 c = 0xFFFFFFFFu;
+    u32 c = crc ^ 0xFFFFFFFFu;
     for (u64 i = 0; i < len; ++i)
         c = g_crc_table[(c ^ data[i]) & 0xFFu] ^ (c >> 8);
     return c ^ 0xFFFFFFFFu;

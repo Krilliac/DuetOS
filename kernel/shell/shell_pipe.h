@@ -25,8 +25,9 @@
  *
  * Context: task context only (never IRQ), on the task that owns the
  * DispatchChain slot `chain_index`. Stack: kTmpFsContentMax (512) +
- * kInputMax (256) bytes per stage, both wiped before return. The captured
- * output is truncated at kTmpFsContentMax, as tmpfs files are.
+ * kInputMax (256) bytes per stage, both wiped before return. A pipe file
+ * holds kTmpFsContentMax bytes, as tmpfs files do; a left half that prints
+ * more is refused (OutputTooLarge), never cut.
  */
 
 namespace duetos::core::shell::internal
@@ -39,12 +40,13 @@ void PipeFileName(u32 chain_index, char (&out)[kPipeFileNameMax]);
 
 enum class PipeStageResult : u8
 {
-    Ran,           // both halves ran
-    LineTooLong,   // right half + pipe path exceed kInputMax: nothing ran
-    CaptureBusy,   // no console capture level free: nothing ran
-    PublishFailed, // left half ran, its output could not be stored: right half not run
-    TooManyArgs,   // right half's first command already has kMaxArgs tokens: nothing ran
-    Stopped,       // Ctrl+C in the left half: right half not run, "^C" printed, `$?` is 130
+    Ran,            // both halves ran
+    LineTooLong,    // right half + pipe path exceed kInputMax: nothing ran
+    CaptureBusy,    // no console capture level free: nothing ran
+    PublishFailed,  // left half ran, its output could not be stored: right half not run
+    OutputTooLarge, // left half printed more than a pipe file holds: right half not run
+    TooManyArgs,    // right half's first command already has kMaxArgs tokens: nothing ran
+    Stopped,        // Ctrl+C in the left half: right half not run, "^C" printed, `$?` is 130
 };
 
 /// Tokens in text[0..len) (stops early at a NUL), counted the way the shell

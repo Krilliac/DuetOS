@@ -20,6 +20,7 @@
 #include "fs/ramfs.h"
 #include "fs/tmpfs.h"
 #include "fs/vfs.h"
+#include "shell/shell_internal.h"
 
 #include <cstring>
 #include <string>
@@ -90,7 +91,7 @@ void ConsoleWriteln(const char* line)
 } // namespace
 
 // shell_interrupt.cpp (test_shell_local_interrupt runs the real one).
-bool ShellStopRequested()
+bool duetos::core::shell::internal::ShellStopRequested()
 {
     if (g_interrupt_at == 0 || ++g_polls < g_interrupt_at)
         return false;
@@ -213,10 +214,19 @@ extern "C" u32 duetfs_read_file(const fs::duetfs::Device*, u32, u32 offset, void
     return fs::duetfs::kStatusOk;
 }
 
-namespace
+// The readers under cat: shared by the shell's translation units.
+namespace duetos::core::shell::internal
 {
 #include "scf_stream_fat32.inc"
-#include "scf_cat_must_end.inc"
+#include "scf_stream_fat32_file.inc"
+#include "scf_stream_node.inc"
+} // namespace duetos::core::shell::internal
+
+namespace
+{
+using duetos::core::shell::internal::ShellReadStatus;
+using duetos::core::shell::internal::ShellStreamFat32;
+using duetos::core::shell::internal::VfsStreamNode;
 #include "scf_vfs_cat_node.inc"
 
 bool ShellRequireFsRead(const char*)
