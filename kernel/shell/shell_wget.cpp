@@ -1421,8 +1421,12 @@ u32 Base64Decode(const u8* src, u32 src_len, u8* dst, u32 dst_cap)
         const u8 c = src[i];
         if (c == ' ' || c == '\t' || c == '\r' || c == '\n')
             continue;
+        if (pad > 0 && qi == 0)
+            return 0; // input after the padded group
         if (c == '=')
         {
+            if (qi < 2)
+                return 0; // '=' only fills the last two places of a group
             quad[qi++] = 0;
             ++pad;
         }
@@ -1446,12 +1450,10 @@ u32 Base64Decode(const u8* src, u32 src_len, u8* dst, u32 dst_cap)
             if (pad < 1)
                 dst[di++] = static_cast<u8>(v & 0xFF);
             qi = 0;
-            if (pad > 0)
-                break;
         }
     }
-    if (qi != 0 && pad == 0)
-        return 0; // truncated input (not byte-aligned)
+    if (qi != 0)
+        return 0; // a partial last group, padded or not
     return di;
 }
 
@@ -1498,14 +1500,26 @@ void CmdBase64(u32 argc, char** argv)
         return;
     }
 
+    // The stage holds file contents (keys included): wiped and freed on every exit.
+    struct Stage
+    {
+        u8* data;
+        u32 size;
+        ~Stage()
+        {
+            duetos::crypto::VolatileZero(data, size);
+            duetos::mm::KFree(data);
+        }
+    } const stage_owner{stage, stage_cap};
+
     u32 out_len = 0;
     if (decode)
     {
         out_len = Base64Decode(src, src_len, stage, stage_cap);
         if (out_len == 0 && src_len > 0)
         {
+            ShellSetExit(1);
             ConsoleWriteln("BASE64: malformed input (bad char / truncated)");
-            duetos::mm::KFree(stage);
             return;
         }
     }
@@ -1514,8 +1528,8 @@ void CmdBase64(u32 argc, char** argv)
         out_len = Base64Encode(src, src_len, stage, stage_cap);
         if (out_len == 0 && src_len > 0)
         {
+            ShellSetExit(1);
             ConsoleWriteln("BASE64: encode buffer overflow");
-            duetos::mm::KFree(stage);
             return;
         }
     }
@@ -1526,24 +1540,23 @@ void CmdBase64(u32 argc, char** argv)
         if (ShellPrintBytes(reinterpret_cast<const char*>(stage), out_len) &&
             (out_len == 0 || stage[out_len - 1] != '\n'))
             ConsoleWriteChar('\n');
-        duetos::mm::KFree(stage);
         return;
     }
 
     const auto* vol = duetos::fs::fat32::Fat32Volume(0);
     if (vol == nullptr)
     {
+        ShellSetExit(1);
         ConsoleWriteln("BASE64: NO FAT32 VOLUME MOUNTED for dst");
-        duetos::mm::KFree(stage);
         return;
     }
     MkdirParents(vol, dst_path);
     const auto wrote = duetos::fs::fat32::Fat32CreateAtPath(vol, dst_path, stage, out_len);
     if (wrote != static_cast<duetos::i64>(out_len))
     {
+        ShellSetExit(1);
         ConsoleWrite("BASE64: CREATE FAIL ");
         ConsoleWriteln(dst_path);
-        duetos::mm::KFree(stage);
         return;
     }
     ConsoleWrite("BASE64: ");
@@ -1551,7 +1564,6 @@ void CmdBase64(u32 argc, char** argv)
     WriteU64Dec(out_len);
     ConsoleWrite(" bytes to ");
     ConsoleWriteln(dst_path);
-    duetos::mm::KFree(stage);
 }
 
 // ---------------------------------------------------------------------------
@@ -1573,16 +1585,20 @@ void WriteHex2Lower(u8 b)
     ConsoleWriteChar(kHex[b & 0xF]);
 }
 
-void WriteHex8Lower(u32 v)
+// At least 8 hex digits; more only when the value needs them.
+void WriteHex8Lower(u64 v)
 {
-    for (int s = 28; s >= 0; s -= 4)
+    int s = 28;
+    while (s < 60 && (v >> (s + 4)) != 0)
+        s += 4;
+    for (; s >= 0; s -= 4)
     {
         static constexpr char kHex[] = "0123456789abcdef";
         ConsoleWriteChar(kHex[(v >> s) & 0xF]);
     }
 }
 
-void DumpXxdRow(u32 offset, const u8* row, u32 row_len)
+void DumpXxdRow(u64 offset, const u8* row, u32 row_len)
 {
     WriteHex8Lower(offset);
     ConsoleWriteChar(':');
@@ -1607,7 +1623,7 @@ void DumpXxdRow(u32 offset, const u8* row, u32 row_len)
 
 struct XxdStreamCtx
 {
-    u32 offset;
+    u64 offset;
     u8 carry[16];
     u32 carry_len;
 };
@@ -2032,6 +2048,7 @@ void CmdDd(u32 argc, char** argv)
         const auto* vol = duetos::fs::fat32::Fat32Volume(0);
         if (vol == nullptr)
         {
+            ShellSetExit(1);
             ConsoleWriteln("DD: NO FAT32 VOLUME for of=");
             return;
         }
@@ -2039,6 +2056,7 @@ void CmdDd(u32 argc, char** argv)
         const auto wrote = duetos::fs::fat32::Fat32CreateAtPath(vol, out_path, payload, want_bytes);
         if (wrote != static_cast<duetos::i64>(want_bytes))
         {
+            ShellSetExit(1);
             ConsoleWrite("DD: CREATE FAIL ");
             ConsoleWriteln(out_path);
             return;
@@ -2247,6 +2265,7 @@ void CmdTee(u32 argc, char** argv)
     const auto* vol = duetos::fs::fat32::Fat32Volume(0);
     if (vol == nullptr)
     {
+        ShellSetExit(1);
         ConsoleWriteln("TEE: NO FAT32 VOLUME for dst");
         return;
     }
@@ -2259,6 +2278,7 @@ void CmdTee(u32 argc, char** argv)
     const auto wrote = duetos::fs::fat32::Fat32CreateAtPath(vol, argv[first + 1], src, src_len);
     if (wrote != static_cast<duetos::i64>(src_len))
     {
+        ShellSetExit(1);
         ConsoleWrite("TEE: CREATE FAIL ");
         ConsoleWriteln(argv[first + 1]);
     }

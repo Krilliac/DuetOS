@@ -169,6 +169,10 @@ denial, parse error, file not found, no-match) are wired today —
 
 - **256 KiB and 4096 lines per script file**, **63 bytes per command
   line**. `source` runs nothing of a script over a limit.
+- **16 open `if` / `while` / `for` blocks**, all kinds together, counting the
+  blocks open around a `source` against the script it runs. A script that
+  would need more runs none of its lines (`SCRIPT: BLOCKS NEST DEEPER THAN
+  16, NOTHING RUN`, `$?` = 2).
 - **No functions.** Aliases (`alias name cmd`) cover the common
   one-line cases; functions land when scripts genuinely need them.
 - **Quoting without escapes.** `"..."` and `'...'` keep blanks, `|`

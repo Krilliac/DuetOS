@@ -24,10 +24,12 @@
  * of ONE chain reuse the file; they run one after another on one task.
  *
  * Context: task context only (never IRQ), on the task that owns the
- * DispatchChain slot `chain_index`. Stack: kTmpFsContentMax (512) +
- * kInputMax (256) bytes per stage, both wiped before return. A pipe file
- * holds kTmpFsContentMax bytes, as tmpfs files do; a left half that prints
- * more is refused (OutputTooLarge), never cut.
+ * DispatchChain slot `chain_index`. A stage captures into a heap buffer
+ * that is wiped and freed before the right half runs; the stack holds
+ * kInputMax (256) bytes per stage. A pipe carries up to
+ * kTmpFsPrivateContentMax (256 KiB); a left half that prints more is
+ * refused (OutputTooLarge), never cut. A task killed inside a pipe leaves
+ * its buffer and pipe file allocated (nothing reclaims them).
  */
 
 namespace duetos::core::shell::internal
@@ -44,9 +46,10 @@ enum class PipeStageResult : u8
     LineTooLong,    // right half + pipe path exceed kInputMax: nothing ran
     CaptureBusy,    // no console capture level free: nothing ran
     PublishFailed,  // left half ran, its output could not be stored: right half not run
-    OutputTooLarge, // left half printed more than a pipe file holds: right half not run
+    OutputTooLarge, // left half printed more than a pipe carries: right half not run
     TooManyArgs,    // right half's first command already has kMaxArgs tokens: nothing ran
     Stopped,        // Ctrl+C in the left half: right half not run, "^C" printed, `$?` is 130
+    OutOfMemory,    // no heap for the capture buffer: nothing ran
 };
 
 /// Tokens in text[0..len) (stops early at a NUL), counted the way the shell

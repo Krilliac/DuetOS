@@ -262,22 +262,29 @@ ShellReadStatus ShellStreamFile(const char* path, ShellSinkFn sink, void* ctx, S
     }
     if (const char* tmp_leaf = TmpLeaf(path); tmp_leaf != nullptr && *tmp_leaf != '\0')
     {
-        // Locked snapshot; a tmpfs file never holds more than this.
-        char bytes[duetos::fs::kTmpFsContentMax];
-        u32 len = 0;
-        if (!duetos::fs::TmpFsReadCopy(tmp_leaf, bytes, sizeof(bytes), &len))
+        // In pieces: a pipe file can be large. A public file fits one piece.
+        // One replaced or removed between two pieces is an error, never a
+        // mix of two bodies.
+        char piece[duetos::fs::kTmpFsContentMax];
+        const duetos::crypto::ScopeWipe wipe_piece{piece, sizeof(piece)};
+        u64 generation = 0;
+        for (u32 offset = 0;;)
         {
-            return ShellReadStatus::NotFound;
+            u32 len = 0;
+            if (!duetos::fs::TmpFsReadAt(tmp_leaf, offset, piece, sizeof(piece), &len, &generation))
+            {
+                return generation == 0 ? ShellReadStatus::NotFound : ShellReadStatus::IoError;
+            }
+            if (ShellStopRequested())
+            {
+                return ShellReadStatus::Stopped;
+            }
+            if (len == 0 || !sink(reinterpret_cast<const u8*>(piece), len, ctx))
+            {
+                return ShellReadStatus::Ok;
+            }
+            offset += len;
         }
-        if (ShellStopRequested())
-        {
-            return ShellReadStatus::Stopped;
-        }
-        if (len > 0)
-        {
-            (void)sink(reinterpret_cast<const u8*>(bytes), len, ctx);
-        }
-        return ShellReadStatus::Ok;
     }
     bool root_directory = false;
     if (lookup == ShellLookup::Fat32RootDir)
@@ -323,6 +330,9 @@ void ShellReportRead(const char* cmd, const char* path, ShellReadStatus status)
         break;
     case ShellReadStatus::IoError:
         why = ": I/O ERROR: ";
+        break;
+    case ShellReadStatus::TooBigForDevice:
+        why = ": FILE CLAIMS MORE THAN ITS DEVICE HOLDS: ";
         break;
     }
     ShellSetExit(1);

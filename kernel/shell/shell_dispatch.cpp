@@ -557,10 +557,12 @@ void CmdSource(u32 argc, char** argv)
     struct ScriptLines
     {
         char (*lines)[kScriptLineMax] = nullptr;
+        u32 bytes = 0;
         ~ScriptLines()
         {
             if (lines != nullptr)
             {
+                duetos::crypto::VolatileZero(lines, bytes); // a script may hold secrets
                 duetos::mm::KFree(lines);
             }
         }
@@ -602,7 +604,8 @@ void CmdSource(u32 argc, char** argv)
                 return;
             }
         }
-        script.lines = static_cast<char(*)[kScriptLineMax]>(duetos::mm::KMalloc(u64{table.Count()} * kScriptLineMax));
+        script.bytes = table.Count() * kScriptLineMax; // at most 4096 lines
+        script.lines = static_cast<char(*)[kScriptLineMax]>(duetos::mm::KMalloc(script.bytes));
         if (script.lines == nullptr)
         {
             ShellSetExit(1);
@@ -616,7 +619,7 @@ void CmdSource(u32 argc, char** argv)
         // Comments + blank lines are skipped inside the executor.
         lc = ScriptSplitLines(body.Text(), body.Size(), script.lines, table.Count());
     }
-    ScriptExecute(script.lines, lc);
+    ScriptExecute(script.lines, lc, chain.Depths().blocks);
 }
 
 void CmdSysinfo()
@@ -835,7 +838,9 @@ struct PipelineScratch
     char* argv[kMaxPipelineStages][kMaxArgs];
     u32 argc[kMaxPipelineStages];
     ShellExternalKind kind[kMaxPipelineStages];
-    char capture_buf[duetos::fs::kTmpFsContentMax];
+    // A program's output for a builtin stage, or a builtin's for a program.
+    // One byte past the limit shows overflow; a capture keeps one byte free.
+    char capture_buf[duetos::fs::kTmpFsPrivateContentMax + 2];
 };
 
 void ExpandStageAlias(char (&stage)[kInputMax])
@@ -1108,7 +1113,11 @@ void ExecuteMultiAbiPipeline(const char* line, u32 chain_index)
     struct ScratchGuard
     {
         PipelineScratch* p;
-        ~ScratchGuard() { duetos::mm::KFree(p); }
+        ~ScratchGuard()
+        {
+            duetos::crypto::VolatileZero(p->capture_buf, sizeof(p->capture_buf));
+            duetos::mm::KFree(p);
+        }
     } ws_guard{ws};
 
     bool has_pipe = false;
@@ -1312,6 +1321,11 @@ void ExecuteMultiAbiPipeline(const char* line, u32 chain_index)
                     }
                     break;
                 }
+                if (drained > duetos::fs::kTmpFsPrivateContentMax)
+                {
+                    refuse("SHELL: PIPE OUTPUT TOO LARGE (MAX 262144 BYTES), RIGHT SIDE NOT RUN");
+                    break;
+                }
                 // Private to this chain (shell_pipe.h), like the builtin pipe.
                 if (!duetos::fs::TmpFsWritePrivate(pipe_name, ws->capture_buf, drained))
                 {
@@ -1357,11 +1371,18 @@ void ExecuteMultiAbiPipeline(const char* line, u32 chain_index)
                 break;
             }
 
-            const u32 to_push = (captured < ::duetos::ipc::kPipeBufBytes) ? captured : ::duetos::ipc::kPipeBufBytes;
-            if (to_push > 0)
+            // The next program has not started, so the kernel pipe takes only
+            // what its ring holds: more is refused, never cut.
+            static_assert(::duetos::ipc::kPipeBufBytes == 4096, "the message below names the size");
+            if (captured > ::duetos::ipc::kPipeBufBytes)
+            {
+                refuse("SHELL: PIPE OUTPUT TOO LARGE (MAX 4096 BYTES), RIGHT SIDE NOT RUN");
+                break;
+            }
+            if (captured > 0)
             {
                 (void)::duetos::ipc::PipeWriteKernel(static_cast<u32>(next_pipe),
-                                                     reinterpret_cast<const u8*>(ws->capture_buf), to_push);
+                                                     reinterpret_cast<const u8*>(ws->capture_buf), captured);
             }
             ::duetos::ipc::PipeReleaseWrite(static_cast<u32>(next_pipe));
             prev_read_pipe = next_pipe;
@@ -1839,7 +1860,13 @@ void Dispatch(char* line)
             else if (pr == PipeStageResult::OutputTooLarge)
             {
                 ShellSetExit(1);
-                ConsoleWriteln("SHELL: PIPE OUTPUT TOO LARGE (MAX 512 BYTES), RIGHT SIDE NOT RUN");
+                static_assert(duetos::fs::kTmpFsPrivateContentMax == 262144u, "the message names the size");
+                ConsoleWriteln("SHELL: PIPE OUTPUT TOO LARGE (MAX 262144 BYTES), RIGHT SIDE NOT RUN");
+            }
+            else if (pr == PipeStageResult::OutOfMemory)
+            {
+                ShellSetExit(1);
+                ConsoleWriteln("SHELL: OUT OF MEMORY FOR PIPE, NOT RUN");
             }
             else if (pr == PipeStageResult::PublishFailed)
             {

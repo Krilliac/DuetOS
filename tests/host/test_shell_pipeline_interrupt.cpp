@@ -41,6 +41,7 @@ std::string g_screen;                     // what reached the console uncaptured
 std::vector<std::string> g_ran;           // the lines the command runner got
 std::map<std::string, std::string> g_tmp; // private tmpfs files
 int g_published = 0;
+std::size_t g_last_published = 0;
 bool g_key = false; // a Ctrl+C waits at the keyboard
 
 struct Pipe
@@ -118,6 +119,7 @@ namespace duetos::fs
 bool TmpFsWritePrivate(const char* name, const char* bytes, u32 len)
 {
     ++g_published;
+    g_last_published = len;
     g_tmp[name] = std::string(bytes, len);
     return true;
 }
@@ -238,7 +240,7 @@ bool ShellSpawnExternalStage(ShellExternalKind, u32 argc, char** argv, const Spa
     EXPECT_TRUE(argc >= 2u);
     const std::string name = argv[1];
     if (stdio.streams[1].end == StdioPipeEnd::Write)
-        g_pipes.at(stdio.streams[1].pipe_idx).data += name + " output\n";
+        g_pipes.at(stdio.streams[1].pipe_idx).data += name == "flood" ? std::string(3000, 'z') : name + " output\n";
     g_children.push_back(Child{name, name == "stays", 0});
     *out_pid = 100 + g_children.size() - 1;
     *out_retained_proc = ProcessOf(g_children.size() - 1);
@@ -278,6 +280,12 @@ void Dispatch(char* line)
     }
     ShellSetExit(0);
     g_ran.emplace_back(line);
+    if (ShellFirstWordIs(line, "big")) // "big N": prints N bytes
+    {
+        for (int n = std::atoi(line + 4); n > 0; --n)
+            ConsoleWriteChar('b');
+        return;
+    }
     if (ShellFirstWordIs(line, "loop") || ShellFirstWordIs(line, "cat"))
     {
         g_key = true;
@@ -406,12 +414,39 @@ void TestExternalPipe()
     EXPECT_TRUE(g_screen == "quick output\n");
     EXPECT_EQ(g_exit, 0);
 }
+// A builtin after a program gets all of its output (not the first 512 bytes);
+// output that the 4096-byte kernel pipe to a program cannot carry is refused.
+void TestProgramPipeNeverCuts()
+{
+    Submit("linuxexec flood | sink", true);
+    EXPECT_EQ(g_published, 1);
+    EXPECT_EQ(g_last_published, std::size_t{3000});
+
+    Submit("big 4096 | linuxexec quick", true);
+    EXPECT_EQ(g_children.size(), std::size_t{1});
+    EXPECT_EQ(g_pipes.at(0).data.size(), std::size_t{4096});
+
+    Submit("big 4097 | linuxexec quick", true);
+    EXPECT_EQ(g_children.size(), std::size_t{0});
+    EXPECT_TRUE(g_screen.find("SHELL: PIPE OUTPUT TOO LARGE (MAX 4096 BYTES)") != std::string::npos);
+    EXPECT_EQ(g_exit, 1);
+}
 } // namespace
+
+// Ctrl+C asks the chain's stop hook first (shell_depth.cpp): one task here.
+namespace duetos::core::shell::internal
+{
+duetos::u64 ShellChainKey()
+{
+    return 1;
+}
+} // namespace duetos::core::shell::internal
 
 int main()
 {
     EXPECT_TRUE(core::ShellInterruptRegisterReader(&TakeKey));
     TestBuiltinPipe();
     TestExternalPipe();
+    TestProgramPipeNeverCuts();
     return ::duetos_host_test::finish_main("shell_pipeline_interrupt");
 }

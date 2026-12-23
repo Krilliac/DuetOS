@@ -11642,6 +11642,49 @@ swf_span(shell/shell_wget.cpp "struct CrcStreamCtx" "\n};" swf_crc_ctx)
 host_kernel_function(shell_whole_file shell/shell_wget.cpp "bool CrcChunkCb" swf_crc_cb)
 host_kernel_function(shell_whole_file shell/shell_wget.cpp "void CmdCrc32" swf_cmd_crc)
 host_kernel_function(shell_whole_file shell/shell_wget.cpp "void CmdCmp" swf_cmd_cmp)
+host_kernel_function(shell_whole_file shell/shell_filesystem.cpp "void CmdTail" swf_cmd_tail)
+swf_span(shell/shell_utilities.cpp "struct NlCtx" "\n};" swf_nl_ctx)
+host_kernel_function(shell_whole_file shell/shell_utilities.cpp "void NlNumber" swf_nl_number)
+host_kernel_function(shell_whole_file shell/shell_utilities.cpp "bool NlChunkCb" swf_nl_cb)
+host_kernel_function(shell_whole_file shell/shell_utilities.cpp "void CmdNl" swf_cmd_nl)
+host_kernel_function(shell_whole_file shell/shell_utilities.cpp "void CmdRev" swf_cmd_rev)
+host_kernel_function(shell_whole_file shell/shell_utilities.cpp "void CmdHexdump" swf_cmd_hexdump)
+host_kernel_function(shell_whole_file shell/shell_utilities.cpp "void CmdMan" swf_cmd_man)
+host_kernel_function(shell_whole_file shell/shell_extra.cpp "void CmdDu" swf_cmd_du)
+swf_span(shell/shell_wget.cpp "constexpr char kB64Alphabet" "\";" swf_b64_alphabet)
+host_kernel_function(shell_whole_file shell/shell_wget.cpp "i32 B64DecodeChar" swf_b64_char)
+host_kernel_function(shell_whole_file shell/shell_wget.cpp "u32 Base64Encode" swf_b64_encode)
+host_kernel_function(shell_whole_file shell/shell_wget.cpp "u32 Base64Decode" swf_b64_decode)
+host_kernel_function(shell_whole_file shell/shell_wget.cpp "void CmdBase64" swf_cmd_base64)
+host_kernel_function(shell_whole_file shell/shell_wget.cpp "void WriteHex2Lower" swf_hex2)
+host_kernel_function(shell_whole_file shell/shell_wget.cpp "void WriteHex8Lower" swf_hex8)
+host_kernel_function(shell_whole_file shell/shell_wget.cpp "void DumpXxdRow" swf_xxd_row)
+swf_span(shell/shell_wget.cpp "struct XxdStreamCtx" "\n};" swf_xxd_ctx)
+host_kernel_function(shell_whole_file shell/shell_wget.cpp "bool XxdChunkCb" swf_xxd_cb)
+host_kernel_function(shell_whole_file shell/shell_wget.cpp "void CmdXxd" swf_cmd_xxd)
+host_kernel_function(shell_whole_file shell/shell_wget.cpp "bool ContainsByte" swf_contains_byte)
+host_kernel_function(shell_whole_file shell/shell_wget.cpp "i32 IndexOfByte" swf_index_of_byte)
+host_kernel_function(shell_whole_file shell/shell_wget.cpp "void CmdTr" swf_cmd_tr)
+host_kernel_function(shell_whole_file shell/shell_wget.cpp "void CmdDd" swf_cmd_dd)
+host_kernel_function(shell_whole_file shell/shell_wget.cpp "void CmdTee" swf_cmd_tee)
+# Script block nesting is capped per chain (real shell_script.cpp).
+add_host_test(shell_script_depth)
+target_compile_definitions(test_shell_script_depth PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_shell_script_depth
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/shell/shell_script.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/shell/shell_depth.cpp"
+)
+# drsh ends a running command when its session stops or the peer closes.
+add_host_test(shell_drsh_stop)
+target_compile_definitions(test_shell_drsh_stop PRIVATE DUETOS_HOST_TEST=1)
+target_sources(test_shell_drsh_stop PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/shell/shell_depth.cpp")
+target_link_libraries(test_shell_drsh_stop PRIVATE Threads::Threads)
+host_kernel_function(shell_drsh_stop shell/shell_interrupt.cpp "bool ShellStopRequested" sds_stop_requested)
+fuvm_extract_span(shell_drsh_stop net/drsh/drsh_internal.h "struct DrshTransport" "\n};" sds_transport)
+fuvm_extract_span(shell_drsh_stop net/drsh/drsh_shell.cpp "struct RemoteStop" "\n};" sds_remote_stop)
+host_kernel_function(shell_drsh_stop net/drsh/drsh_shell.cpp "bool RemoteStopRequested" sds_remote_stop_fn)
 
 # FIX-dp-fat32-ntfs-route: file_route read-only mount enforcement (gm:s23:00),
 # canary/persistence + DuetFS inode canary tracking (gm:s23:01), and RamVol
@@ -14798,7 +14841,7 @@ target_sources(test_shell_pipeline_interrupt PRIVATE
     "${CMAKE_SOURCE_DIR}/../../kernel/shell/shell_interrupt.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/console_capture.cpp"
 )
-fuvm_extract_span(shell_pipeline_interrupt shell/shell_dispatch.cpp "constexpr u32 kMaxPipelineStages = 8;" "char capture_buf[duetos::fs::kTmpFsContentMax];\n};" spi_scratch)
+fuvm_extract_span(shell_pipeline_interrupt shell/shell_dispatch.cpp "constexpr u32 kMaxPipelineStages = 8;" "char capture_buf[duetos::fs::kTmpFsPrivateContentMax + 2];\n};" spi_scratch)
 host_kernel_function(shell_pipeline_interrupt shell/shell_dispatch.cpp "u32 Tokenize" spi_tokenize)
 host_kernel_function(shell_pipeline_interrupt shell/shell_dispatch.cpp "void ExpandStageAlias" spi_expand_alias)
 host_kernel_function(shell_pipeline_interrupt shell/shell_dispatch.cpp "void FormatShellLastExit" spi_format_exit)
@@ -15101,3 +15144,9 @@ host_kernel_function(shell_wget_transfer shell/shell_wget.cpp "void MkdirParents
 fuvm_extract_span(shell_wget_transfer shell/shell_wget.cpp "void WriteLocation(" "    ShellSetExit(0);\n}" wget_xfer_finish)
 host_kernel_function(shell_wget_transfer shell/shell_wget.cpp "void DoHttpsFetch" wget_xfer_https)
 host_kernel_function(shell_wget_transfer shell/shell_wget.cpp "void CmdWget" wget_xfer_cmd)
+
+# ShellStopRequested asks the chain's stop hook, so every test linking
+# shell_interrupt.cpp links the chain table too.
+foreach(interrupt_test shell_local_interrupt serial_input_interrupt shell_pipeline_interrupt w3s_e2_shell)
+    target_sources(test_${interrupt_test} PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/shell/shell_depth.cpp")
+endforeach()

@@ -7,6 +7,7 @@
 #include "drivers/video/console.h"
 #include "sched/sched.h"
 #include "shell/shell.h"
+#include "shell/shell_depth.h"
 #include "shell/shell_internal.h"
 
 namespace duetos::core
@@ -105,6 +106,12 @@ namespace shell::internal
 
 bool ShellStopRequested()
 {
+    // A remote session that stopped or closed: nothing to print "^C" to.
+    if (ShellChainStopRequested())
+    {
+        ShellSetExit(130);
+        return true;
+    }
     if (!ShellInterruptRequested())
         return false;
     drivers::video::ConsoleWriteln("^C");

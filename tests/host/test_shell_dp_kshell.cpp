@@ -380,6 +380,20 @@ bool ResolveAddress(u64, SymbolResolution*)
 
 namespace duetos::fs
 {
+bool TmpFsReadAt(const char* name, u32 offset, char* out, u32 out_cap, u32* len_out, u64* generation)
+{
+    auto it = g_tmpfs_map.find(name);
+    if (it == g_tmpfs_map.end())
+        return false;
+    *generation = 1;
+    const u32 size = static_cast<u32>(it->second.size());
+    const u32 left = offset < size ? size - offset : 0;
+    const u32 n = left < out_cap ? left : out_cap;
+    if (n != 0)
+        std::memcpy(out, it->second.data() + offset, n);
+    *len_out = n;
+    return true;
+}
 bool TmpFsReadCopy(const char* name, char* out, u32 out_cap, u32* len_out)
 {
     auto it = g_tmpfs_map.find(name);

@@ -7,6 +7,7 @@
 #include "crypto/wipe.h"
 #include "drivers/video/console.h"
 #include "fs/tmpfs.h"
+#include "mm/kheap.h"
 #include "shell/shell_depth.h"
 #include "shell/shell_internal.h"
 #include "shell/shell_tokenize.h"
@@ -34,6 +35,70 @@ void PipeFileName(u32 chain_index, char (&out)[kPipeFileNameMax])
     out[n] = '\0';
 }
 
+namespace
+{
+
+// The heap buffer one stage captures into: wiped (it may hold anything a
+// command prints, keys included) and freed when the stage is published. One
+// byte past the pipe limit says the output does not fit, and a capture keeps
+// one byte free.
+struct StageCapture
+{
+    static constexpr u32 kBytes = duetos::fs::kTmpFsPrivateContentMax + 2;
+
+    char* data = static_cast<char*>(duetos::mm::KMalloc(kBytes));
+    u32 length = 0;
+
+    StageCapture() = default;
+    StageCapture(const StageCapture&) = delete;
+    StageCapture& operator=(const StageCapture&) = delete;
+    ~StageCapture()
+    {
+        duetos::crypto::VolatileZero(data, length);
+        duetos::mm::KFree(data);
+    }
+};
+
+// Run `left` under capture and publish its output as the pipe file `name`.
+// Ran means the file is there for the right half.
+PipeStageResult CaptureAndPublish(char* left, const char* name, ShellRunFn run)
+{
+    StageCapture out;
+    if (out.data == nullptr)
+    {
+        return PipeStageResult::OutOfMemory;
+    }
+    const bool capturing = duetos::drivers::video::ConsoleBeginCapture(out.data, out.kBytes, &out.length);
+    if (capturing)
+    {
+        run(left);
+    }
+    duetos::drivers::video::ConsoleEndCapture();
+    if (!capturing)
+    {
+        // Running the left half uncaptured would print its output to the
+        // console (or another capture) and feed the right half nothing.
+        return PipeStageResult::CaptureBusy;
+    }
+    // After the capture: the "^C" the left half printed went into it.
+    if (ShellStopRequested())
+    {
+        return PipeStageResult::Stopped;
+    }
+    // The right half must not run on a part of the output.
+    if (out.length > duetos::fs::kTmpFsPrivateContentMax)
+    {
+        return PipeStageResult::OutputTooLarge;
+    }
+    if (!duetos::fs::TmpFsWritePrivate(name, out.data, out.length))
+    {
+        return PipeStageResult::PublishFailed;
+    }
+    return PipeStageResult::Ran;
+}
+
+} // namespace
+
 u32 CountShellTokens(const char* text, u32 len)
 {
     return ShellCountTokens(text, len);
@@ -41,13 +106,8 @@ u32 CountShellTokens(const char* text, u32 len)
 
 PipeStageResult RunBuiltinPipeStage(char* left, const char* right, u32 chain_index, ShellRunFn run)
 {
-    // Captured output may hold anything a command prints (keys included):
-    // wipe this frame's copies on every exit.
-    // A capture keeps one byte free, so this takes one byte more than a pipe
-    // file holds: that byte says the output does not fit.
-    char captured_buf[duetos::fs::kTmpFsContentMax + 2];
+    // The line may hold secrets: wipe this frame's copy on every exit.
     char combined[kInputMax];
-    duetos::crypto::ScopeWipe wipe_captured{captured_buf, sizeof(captured_buf)};
     duetos::crypto::ScopeWipe wipe_combined{combined, sizeof(combined)};
 
     // Build the right half with the path as the last arg of its FIRST
@@ -108,34 +168,11 @@ PipeStageResult RunBuiltinPipeStage(char* left, const char* right, u32 chain_ind
     }
     combined[ci] = '\0';
 
-    u32 captured = 0;
-    const bool capturing = duetos::drivers::video::ConsoleBeginCapture(captured_buf, sizeof(captured_buf), &captured);
-    if (capturing)
+    // The capture buffer is freed before the right half runs, so a chain
+    // does not hold one per stage.
+    if (const PipeStageResult r = CaptureAndPublish(left, name, run); r != PipeStageResult::Ran)
     {
-        run(left);
-    }
-    duetos::drivers::video::ConsoleEndCapture();
-    if (!capturing)
-    {
-        // Running the left half uncaptured would print its output to the
-        // console (or another capture) and feed the right half nothing.
-        return PipeStageResult::CaptureBusy;
-    }
-    // After the capture: the "^C" the left half printed went into it.
-    if (ShellStopRequested())
-    {
-        return PipeStageResult::Stopped;
-    }
-
-    // The right half must not run on a part of the output.
-    if (captured > duetos::fs::kTmpFsContentMax)
-    {
-        return PipeStageResult::OutputTooLarge;
-    }
-
-    if (!duetos::fs::TmpFsWritePrivate(name, captured_buf, captured))
-    {
-        return PipeStageResult::PublishFailed;
+        return r;
     }
 
     // The right half may itself be a pipe: its own stage runs b (which

@@ -21014,7 +21014,11 @@ buffer. `VfsStreamNode` / `ShellStreamFile` now stream any mount to a sink;
 a command that needs the body in one piece loads it onto the heap
 (`ShellFileBody`, 256 KiB; `cmp` 4 MiB), one that keeps a line table takes
 4096 lines. Past a limit, or on a failed read, the command says so and sets
-`$?`. A builtin pipe whose output does not fit its 512-byte file is refused.
+`$?`. A builtin pipe carries 256 KiB: the capture buffer and the private
+tmpfs file are heap blocks (public `/tmp` files keep their 512-byte static
+slots), and more output is refused. A script may hold 16 control blocks open
+per invocation chain, `source`d scripts included, checked before its first
+line: each block recurses the interpreter on a 128 KiB stack.
 
 Ruled out:
 
@@ -21022,5 +21026,8 @@ Ruled out:
   more than it takes) may still use `ReadFileToBuf`.
 - Sizing a buffer from the size a file system claims: a three-byte file can
   claim 2^50.
+- A per-script block limit: eight nested `source` levels would multiply it.
+- Judging a claimed file size by the superblock: it comes from the same
+  untrusted volume. The device's sector count is the limit.
 - Trying FAT32 volume 0 first for every command: `source` runs
   `/etc/profile` at boot, and a disk must not be able to supply it.

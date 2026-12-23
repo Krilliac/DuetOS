@@ -254,6 +254,12 @@ DRSH does **not** provide:
   The password verifier cannot rotate while the
   listener or any session worker is active.
 
+While a line runs, the channel installs a stop hook on its Dispatch chain
+(`DispatchStopHook`). `ShellStopRequested` asks it, so a command that streams a
+file (`cat`, `sha256sum`, `wc`, ...) ends once `drshd stop` flags the session
+or the client closes the connection. Loops that poll only for Ctrl+C
+(`sleep`, script `while`) do not ask it.
+
 ## Wire protocol
 
 ### Frame format

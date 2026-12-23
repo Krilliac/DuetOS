@@ -12,6 +12,7 @@
 // so the existing if/else dispatch chain keeps reading like the
 // in-TU layout the file used to have.
 
+#include "fs/tmpfs.h"
 #include "security/auth.h"
 #include "shell/shell_command_table.h"
 #include "shell/shell_config_table.h"
@@ -570,7 +571,8 @@ enum class ShellReadStatus : u8
     Stopped, // Ctrl+C: "^C" is printed and `$?` is 130
     NotFound,
     IsDirectory,
-    IoError, // the volume failed or the file ends before its size; what the sink got is not the file
+    IoError,         // the volume failed or the file ends before its size; what the sink got is not the file
+    TooBigForDevice, // exFAT / ext4 / NTFS metadata claims more than the device holds; nothing was read
 };
 
 // Where a bare path (no mount prefix) is looked up first.
@@ -581,8 +583,10 @@ enum class ShellLookup : u8
 };
 
 // Stream a resolved file to `sink` (shell_filesystem.cpp). Checks Ctrl+C before
-// every piece; the claimed size is not a limit, so a sink that collects must
-// bound itself. Task context; takes no lock across the sink.
+// every piece; the size is not a limit, so a sink that collects must bound
+// itself. Task context. FAT32 calls the sink while holding that volume's
+// Fat32VolumeGuard (a sleeping mutex): a sink (and ShellStopRequested's hook)
+// may take only leaf spinlocks, never a sleeping lock.
 ShellReadStatus VfsStreamNode(const duetos::fs::VfsNode& n, ShellSinkFn sink, void* ctx);
 // One FAT32 file to `sink`. A chain that ends before the size is IoError.
 ShellReadStatus ShellStreamFat32File(const duetos::fs::fat32::Volume* v, const duetos::fs::fat32::DirEntry* e,
@@ -595,7 +599,7 @@ ShellReadStatus ShellStreamFile(const char* path, ShellSinkFn sink, void* ctx, S
 void ShellReportRead(const char* cmd, const char* path, ShellReadStatus status);
 
 // Largest file a command that needs the whole body takes.
-inline constexpr u32 kShellFileMax = 256u * 1024u;
+inline constexpr u32 kShellFileMax = duetos::fs::kTmpFsPrivateContentMax;
 
 enum class ShellAppend : u8
 {
@@ -1170,6 +1174,7 @@ void BenchDisk(u32 argc, char** argv);
 //   - 4096 lines per script (kScriptMaxLines), 63 characters per line
 //     (kScriptLineMax). `source` runs nothing of a script with more lines
 //     or with a longer line that is not a comment.
+//   - At most kMaxScriptBlockDepth (16, shell_depth.h) open blocks per chain.
 //   - No functions; aliases cover the common cases.
 //   - Quoting follows Dispatch (shell_tokenize.h): '...' / "..." in plain
 //     lines, in for-word lists and around a ';' in if/while/for headers.
@@ -1186,7 +1191,9 @@ inline constexpr u32 kScriptLineMax = 64;
 // a parallel array of nul-terminated string pointers, length
 // `body_n`. Returns nothing — control flow is observable through
 // $? on exit and through the side effects of each Dispatch() call.
-void ScriptExecute(char (*body_lines)[kScriptLineMax], u32 body_n);
+// `open_blocks` is the calling chain's open control blocks (DispatchDepths);
+// a script that would take it past kMaxScriptBlockDepth runs nothing.
+void ScriptExecute(char (*body_lines)[kScriptLineMax], u32 body_n, u32& open_blocks);
 
 // Read `n` bytes from `scratch` and split into lines, copying each
 // into `out_lines`. Drops trailing whitespace per line. Returns the

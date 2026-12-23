@@ -169,6 +169,12 @@ bool SocketWriteAll(void* opaque, const u8* buf, u32 len)
     return true;
 }
 
+bool SocketPeerGone(void* opaque)
+{
+    const auto* ctx = reinterpret_cast<const SocketCtx*>(opaque);
+    return ctx == nullptr || ctx->closed || duetos::net::SocketPeerClosed(ctx->socket_idx);
+}
+
 void SocketCloseTransport(void* opaque)
 {
     auto* ctx = reinterpret_cast<SocketCtx*>(opaque);
@@ -201,6 +207,7 @@ bool MakeSocketTransport(u32 socket_idx, volatile bool* stop_requested, DrshTran
     out.ReadExact = &SocketReadExact;
     out.WriteAll = &SocketWriteAll;
     out.Close = &SocketCloseTransport;
+    out.PeerClosed = &SocketPeerGone;
     return true;
 }
 

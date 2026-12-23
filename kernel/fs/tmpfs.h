@@ -12,8 +12,10 @@
  *
  * Shape:
  *   - 16 named slots, each with a 32-byte name and a 512-byte
- *     content buffer. All storage is .bss (no heap yet) so
- *     boot-time layout is fully static.
+ *     content buffer in .bss. A private (pipe) file instead owns a
+ *     KMalloc'd body of its exact length, up to
+ *     kTmpFsPrivateContentMax, wiped and freed when it is
+ *     overwritten or unlinked.
  *   - No nested directories. /tmp is one flat namespace.
  *   - No reference counts, no mtime / ctime, no permissions.
  *
@@ -38,6 +40,9 @@ namespace duetos::fs
 
 constexpr u32 kTmpFsNameMax = 32;
 constexpr u32 kTmpFsContentMax = 512;
+/// Body limit of a private file (TmpFsWritePrivate); also the shell's default
+/// file maximum (kShellFileMax).
+constexpr u32 kTmpFsPrivateContentMax = 256u * 1024u;
 constexpr u32 kTmpFsSlotCount = 16;
 
 /// Private files: names starting with kTmpFsPrivatePrefix exist only as
@@ -56,8 +61,12 @@ using TmpFsCallerKeyFn = u64 (*)();
 void TmpFsSetCallerKeyFn(TmpFsCallerKeyFn fn);
 
 /// Create or overwrite the private file `name` (must start with
-/// kTmpFsPrivatePrefix) of the calling key. Fails when there is no caller
-/// key, the name is another key's private file, or the table is full.
+/// kTmpFsPrivatePrefix) of the calling key. The body is copied into a heap
+/// block the file owns; the block it replaces is wiped and freed. Fails,
+/// leaving any existing file as it was, when `len` exceeds
+/// kTmpFsPrivateContentMax (never cut), there is no caller key or no memory,
+/// the name is another key's private file, or the table is full. Task
+/// context (allocates).
 bool TmpFsWritePrivate(const char* name, const char* bytes, u32 len);
 
 /// Create an empty file with `name` if no file of that name
@@ -89,12 +98,22 @@ bool TmpFsRead(const char* name, const char** bytes_out, u32* len_out);
 
 /// Copy up to `out_cap` bytes of the named file into `out` under the
 /// lock (a consistent snapshot) and store the count copied in
-/// `*len_out`. kTmpFsContentMax bytes always suffice. Returns false if
-/// the file doesn't exist.
+/// `*len_out`. kTmpFsContentMax bytes always suffice for a public file;
+/// a private one can be longer (pass a cap one above what you accept to
+/// tell, or read it with TmpFsReadAt). `out_cap` bounds the lock hold, so
+/// keep it small. Returns false if the file doesn't exist.
 bool TmpFsReadCopy(const char* name, char* out, u32 out_cap, u32* len_out);
 
-/// Remove a file by name (zeroing its slot). Returns true if it was
-/// present.
+/// Piecewise read: copy up to min(out_cap, kTmpFsContentMax) bytes from
+/// `offset` into `out` under the lock; `*len_out` 0 means end of file.
+/// Set `*generation` to 0 before the first piece and pass it back
+/// unchanged: it pins the body being read. Returns false if the file
+/// doesn't exist (first piece) or was rewritten, appended to or removed
+/// since (later pieces), so two bodies are never mixed silently.
+bool TmpFsReadAt(const char* name, u32 offset, char* out, u32 out_cap, u32* len_out, u64* generation);
+
+/// Remove a file by name (zeroing its slot; a private body is wiped and
+/// freed). Returns true if it was present.
 bool TmpFsUnlink(const char* name);
 
 /// Rename a file from `src` to `dst`. v0 semantics:

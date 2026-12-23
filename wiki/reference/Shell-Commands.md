@@ -82,7 +82,8 @@ the dispatcher (`RequireAdmin`).
   - GAP: `mkfs`, `install`, `fstrim`, `bench sched` (three windows of at most
     60 s), a TCP connect (10 s), a name lookup (3 s) and the bounded waits of
     `ping`, `ntp`, `dhcp`, `wifi`, `net up` and `net test` do not check. A
-    client of drsh cannot send a Ctrl+C.
+    client of drsh cannot send a Ctrl+C; a command that streams a file ends
+    when the server stops the session or the client closes the connection.
 - `echo TEXT > /tmp/out` and `echo TEXT >> /tmp/out` write to a tmpfs file.
   Only `echo` supports redirection; use `script` to capture another command's
   output.
@@ -97,9 +98,11 @@ the dispatcher (`RequireAdmin`).
   the appended path is refused (`$?` = 1), in the external-process
   pipeline (`linuxexec` / `peexec` stages) as well. So is a stage whose
   first command already has 8 arguments (the path would be the 9th;
-  `$?` = 2). A pipe file holds 512 bytes: a left side that prints more is
-  refused with `SHELL: PIPE OUTPUT TOO LARGE` (`$?` = 1) and the right side
-  does not run.
+  `$?` = 2). A pipe carries 256 KiB (a heap-backed private file): a left
+  side that prints more is refused with `SHELL: PIPE OUTPUT TOO LARGE`
+  (`$?` = 1) and the right side does not run. Towards a `linuxexec` /
+  `peexec` stage a builtin's output goes through the 4096-byte kernel pipe,
+  and more than that is refused the same way.
 - A command takes at most 8 tokens (`kMaxArgs`, command word included).
   A longer line is refused with `SHELL: TOO MANY ARGUMENTS (MAX 8)` and
   `$?` = 2, never run with the extra tokens dropped. `echo`, `set` and
@@ -312,11 +315,16 @@ below) and sets `$?` = 1.
 | `tail`, `uniq`, `rev`, `hexdump`, `readelf`, `exec`, `unzip`, `base64`, `tr`, `dd`, `tee` | 256 KiB per file (`FILE TOO LARGE`) |
 | `sort`, `tac`, `source` | 256 KiB and 4096 lines (`TOO MANY LINES`) |
 | `cmp` | 4 MiB per file; `$?` is 0 same, 1 different, 2 error |
-| `cp` | 512 bytes (the `/tmp` file size) |
+| `cp`, `mv` | 512 bytes (the public `/tmp` file size) |
 
 `sha256sum`, `crc32`, `xxd`, `wc`, `cmp`, `base64`, `tr`, `dd` and `tee`
 look a bare path (`/BIG.TXT`) up on FAT32 volume 0 first. The others, and
 `cat`, resolve it through the mount table only.
+
+A file on an exFAT, ext4 or NTFS volume whose metadata claims more bytes than
+the whole device holds is refused unread (`FILE CLAIMS MORE THAN ITS DEVICE
+HOLDS`, `$?` = 1). `base64 -d` refuses an incomplete group and anything after
+the padded one.
 
 ## Filesystem (write)
 

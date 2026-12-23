@@ -1,5 +1,7 @@
 #include "fs/ramfs.h"
 
+#include "fs/tmpfs.h"
+
 #include "arch/x86_64/serial.h"
 #include "core/init.h"
 #include "diag/fix_journal.h"
@@ -244,6 +246,9 @@ constexpr u8 kEtcMotdBytes[] = "------------------------------------------------
                                " Tab          complete          Up/Down      history\n"
                                " help [TOPIC] grouped help      sysinfo      system status\n"
                                "------------------------------------------------------------\n";
+// The shell reads it through a kTmpFsContentMax buffer (ShellInit, `reset`):
+// a longer banner would be cut without a word.
+static_assert(sizeof(kEtcMotdBytes) - 1 <= kTmpFsContentMax);
 
 // Default shell profile — auto-sourced by the shell on init.
 // Each line dispatches as if typed at the prompt. Lines starting

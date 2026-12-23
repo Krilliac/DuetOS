@@ -11,6 +11,7 @@
 
 #include "host_test_helper.h"
 
+#include "drivers/storage/block.h"
 #include "fs/duetfs.h"
 #include "fs/duetfs/include/duetfs.h"
 #include "fs/exfat.h"
@@ -107,6 +108,28 @@ bool ConsoleCaptureFull()
     return g_console.size() >= g_capture_size;
 }
 } // namespace duetos::drivers::video
+
+namespace duetos::drivers::storage
+{
+// A device large enough for every claimed size here.
+u32 BlockDeviceSectorSize(u32)
+{
+    return 512;
+}
+u64 BlockDeviceSectorCount(u32)
+{
+    return 1u << 20;
+}
+} // namespace duetos::drivers::storage
+
+namespace duetos::fs::exfat
+{
+bool ExfatVolumeInfo(u32, u64, VolumeInfo* out)
+{
+    *out = {};
+    return true;
+}
+} // namespace duetos::fs::exfat
 
 namespace duetos::fs
 {

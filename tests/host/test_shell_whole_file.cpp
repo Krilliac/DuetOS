@@ -53,6 +53,7 @@ struct File
     std::string body;
     Where where;
     u64 fail_at = ~u64{0}; // reads at or past this offset fail
+    u64 claim = 0;         // size the metadata claims (0: the body's)
     fs::RamfsNode ramfs{};
 };
 
@@ -64,6 +65,11 @@ u32 g_polls = 0;        // Ctrl+C checks made
 u32 g_interrupt_at = 0; // the check that finds Ctrl+C (0 = never pressed)
 i32 g_exit = 0;
 u32 g_script_lines = 0; // lines `source` handed to the interpreter
+bool g_capture_full = false;
+int g_alloc_fail_after = -1; // KMalloc calls that still succeed (-1: all)
+bool g_no_fat = false;
+bool g_create_fails = false;
+std::string g_created; // what the last Fat32CreateAtPath wrote
 fs::ext4::Volume g_ext4{};
 fs::fat32::Volume g_fat{};
 
@@ -79,6 +85,11 @@ void Reset()
     g_interrupt_at = 0;
     g_exit = 0;
     g_script_lines = 0;
+    g_capture_full = false;
+    g_alloc_fail_after = -1;
+    g_no_fat = false;
+    g_create_fails = false;
+    g_created.clear();
 }
 
 File& Add(const char* path, const std::string& body, Where where)
@@ -149,7 +160,7 @@ void ConsoleWriteln(const char* text)
 }
 bool ConsoleCaptureFull()
 {
-    return false;
+    return g_capture_full;
 }
 } // namespace duetos::drivers::video
 
@@ -157,6 +168,10 @@ namespace duetos::mm
 {
 void* KMalloc(u64 bytes)
 {
+    if (g_alloc_fail_after == 0)
+        return nullptr;
+    if (g_alloc_fail_after > 0)
+        --g_alloc_fail_after;
     return std::malloc(static_cast<std::size_t>(bytes));
 }
 void KFree(void* ptr)
@@ -164,6 +179,27 @@ void KFree(void* ptr)
     std::free(ptr);
 }
 } // namespace duetos::mm
+
+namespace duetos::drivers::storage
+{
+// Every device here holds 1 MiB.
+u32 BlockDeviceSectorSize(u32)
+{
+    return 512;
+}
+u64 BlockDeviceSectorCount(u32)
+{
+    return 2048;
+}
+} // namespace duetos::drivers::storage
+
+namespace duetos::fs::exfat
+{
+bool ExfatVolumeInfo(u32, u64, VolumeInfo*)
+{
+    return false;
+}
+} // namespace duetos::fs::exfat
 
 namespace duetos::core
 {
@@ -196,7 +232,7 @@ VfsNode VfsResolve(const RamfsNode*, const char* path, u64)
     case Where::Bare:
         n.backend = VfsBackend::Fat32;
         n.fat32_entry.first_cluster = it->second + 2u;
-        n.fat32_entry.size_bytes = static_cast<u32>(f.body.size());
+        n.fat32_entry.size_bytes = static_cast<u32>(f.claim != 0 ? f.claim : f.body.size());
         break;
     case Where::Ext4:
         n.backend = VfsBackend::Ext4;
@@ -227,6 +263,30 @@ i64 RamVolRead(const char* path, u64 offset, void* out, u64 len)
     const File* f = Find(path);
     return f == nullptr ? -1 : Serve(*f, offset, out, len);
 }
+// The piecewise reader. g_swf_replace_after makes the file "replaced" (a new
+// generation) after that many pieces.
+int g_swf_replace_after = -1;
+bool TmpFsReadAt(const char* name, u32 offset, char* out, u32 out_cap, u32* len_out, u64* generation)
+{
+    const File* f = Find((std::string("/tmp/") + name).c_str());
+    if (f == nullptr)
+        return false;
+    u64 now = 1;
+    if (g_swf_replace_after == 0)
+        now = 2;
+    else if (g_swf_replace_after > 0)
+        --g_swf_replace_after;
+    if (*generation != 0 && *generation != now)
+        return false;
+    *generation = now;
+    const u32 size = static_cast<u32>(f->body.size());
+    const u32 left = offset < size ? size - offset : 0;
+    const u32 n = left < out_cap ? left : out_cap;
+    if (n != 0)
+        std::memcpy(out, f->body.data() + offset, n);
+    *len_out = n;
+    return true;
+}
 bool TmpFsReadCopy(const char* name, char* out, u32 out_cap, u32* len_out)
 {
     const File* f = Find((std::string("/tmp/") + name).c_str());
@@ -242,7 +302,14 @@ namespace fat32
 {
 const Volume* Fat32Volume(u32 index)
 {
-    return index == 0u ? &g_fat : nullptr;
+    return index == 0u && !g_no_fat ? &g_fat : nullptr;
+}
+i64 Fat32CreateAtPath(const Volume*, const char*, const void* buf, u64 len)
+{
+    if (g_create_fails)
+        return -1;
+    g_created.assign(static_cast<const char*>(buf), static_cast<size_t>(len));
+    return static_cast<i64>(len);
 }
 bool Fat32LookupPath(const Volume*, const char* path, DirEntry* out)
 {
@@ -294,9 +361,10 @@ const Volume* Ext4VolumeByHandle(u32 handle)
 {
     return handle == 1u ? &g_ext4 : nullptr;
 }
-core::Result<void> Ext4ReadInode(const Volume&, u32 inode, InodeInfo*)
+core::Result<void> Ext4ReadInode(const Volume&, u32 inode, InodeInfo* out)
 {
     g_inode = inode;
+    out->size_bytes = g_files[inode]->claim != 0 ? g_files[inode]->claim : g_files[inode]->body.size();
     return {};
 }
 core::Result<void> Ext4ReadFile(const Volume&, const InodeInfo&, u64 offset, void* out, u64 len, u64* out_read)
@@ -378,9 +446,29 @@ bool ShellRequireFsReadForHeadTail(const char*, u32, char**)
 {
     return true;
 }
-void ScriptExecute(char (*)[kScriptLineMax], u32 body_n)
+void ScriptExecute(char (*)[kScriptLineMax], u32 body_n, u32&)
 {
     g_script_lines = body_n;
+}
+bool RequireAdmin(const char*)
+{
+    return true;
+}
+void MkdirParents(const duetos::fs::fat32::Volume*, const char*) {}
+void ShellWriteCommandUsage(const ShellCommandInfo&) {}
+bool ParseKeyEq(const char* arg, const char* key, const char** v)
+{
+    const size_t n = std::strlen(key);
+    if (std::strncmp(arg, key, n) != 0 || arg[n] != '=')
+        return false;
+    *v = arg + n + 1;
+    return true;
+}
+bool ParseU64Dec(const char* s, u64* out)
+{
+    char* end = nullptr;
+    *out = std::strtoull(s, &end, 10);
+    return end != s && *end == '\0';
 }
 
 #include "swf_script_split.inc"
@@ -435,6 +523,31 @@ void ScriptExecute(char (*)[kScriptLineMax], u32 body_n)
 #include "swf_crc_cb.inc"
 #include "swf_cmd_crc.inc"
 #include "swf_cmd_cmp.inc"
+#include "swf_cmd_tail.inc"
+#include "swf_nl_ctx.inc"
+#include "swf_nl_number.inc"
+#include "swf_nl_cb.inc"
+#include "swf_cmd_nl.inc"
+#include "swf_cmd_rev.inc"
+#include "swf_cmd_hexdump.inc"
+#include "swf_cmd_man.inc"
+#include "swf_cmd_du.inc"
+#include "swf_b64_alphabet.inc"
+#include "swf_b64_char.inc"
+#include "swf_b64_encode.inc"
+#include "swf_b64_decode.inc"
+#include "swf_cmd_base64.inc"
+#include "swf_hex2.inc"
+#include "swf_hex8.inc"
+#include "swf_xxd_row.inc"
+#include "swf_xxd_ctx.inc"
+#include "swf_xxd_cb.inc"
+#include "swf_cmd_xxd.inc"
+#include "swf_contains_byte.inc"
+#include "swf_index_of_byte.inc"
+#include "swf_cmd_tr.inc"
+#include "swf_cmd_dd.inc"
+#include "swf_cmd_tee.inc"
 } // namespace duetos::core::shell::internal
 
 namespace
@@ -639,6 +752,186 @@ void CheckLineLimit()
 }
 } // namespace
 
+// A pipe file is larger than 512 bytes: it is read in pieces, whole, and a file
+// replaced between two pieces is an error, never a mix of two bodies.
+void CheckPipeFilePieces()
+{
+    std::printf("  large pipe file, replaced mid-read\n");
+    const std::string path = "/tmp/__pipe00__";
+    Reset();
+    Add(path.c_str(), Big(), Where::RamVol);
+    Run(sh::CmdSha256Sum, {"sha256sum", path});
+    EXPECT_TRUE(g_console == std::string(kBigSha256) + "  " + path + "\n");
+    Run(sh::CmdWc, {"wc", path});
+    EXPECT_TRUE(g_console == "5000 5000 250000 " + path + "\n");
+
+    Reset();
+    Add(path.c_str(), Big(), Where::RamVol);
+    duetos::fs::g_swf_replace_after = 1;
+    Run(sh::CmdSha256Sum, {"sha256sum", path});
+    duetos::fs::g_swf_replace_after = -1;
+    EXPECT_TRUE(!Has(kBigSha256));
+    EXPECT_TRUE(g_exit != 0);
+}
+
+bool EndsWith(const std::string& tail)
+{
+    return g_console.size() >= tail.size() && g_console.compare(g_console.size() - tail.size(), tail.size(), tail) == 0;
+}
+
+// Every command that takes the whole file or streams it, on 30000 bytes.
+void CheckEveryReaderPast512()
+{
+    std::printf("  nl tail rev hexdump tr dd tee base64 xxd man du past 512 bytes\n");
+    Reset();
+    std::string body;
+    for (u32 i = 0; i < 3000; ++i)
+        body += "abcdefgh" + std::string(1, static_cast<char>('0' + i % 10)) + "\n";
+    Add("/etc/r", body, Where::Ramfs);
+    Add("/etc/man/long", body, Where::Ramfs);
+    Run(sh::CmdNl, {"nl", "/etc/r"});
+    EXPECT_TRUE(Has(" 3000  abcdefgh9"));
+    Run(sh::CmdTail, {"tail", "-2", "/etc/r"});
+    EXPECT_TRUE(g_console == "abcdefgh8\nabcdefgh9\n");
+    Run(sh::CmdRev, {"rev", "/etc/r"});
+    EXPECT_TRUE(Has("9hgfedcba\n"));
+    Run(sh::CmdHexdump, {"hexdump", "/etc/r"});
+    EXPECT_TRUE(Has("\n00007520  "));
+    Run(sh::CmdXxd, {"xxd", "/etc/r"});
+    EXPECT_TRUE(Has("\n00007520: "));
+    Run(sh::CmdTr, {"tr", "a", "A", "/etc/r"});
+    EXPECT_TRUE(g_console.size() >= body.size() && EndsWith("Abcdefgh9\n"));
+    Run(sh::CmdDd, {"dd", "if=/etc/r", "of=OUT"});
+    EXPECT_TRUE(g_created == body);
+    Run(sh::CmdTee, {"tee", "/etc/r", "OUT2"});
+    EXPECT_TRUE(g_created == body);
+    Run(sh::CmdBase64, {"base64", "/etc/r", "B64"});
+    EXPECT_EQ(g_created.size(), static_cast<size_t>((body.size() + 2) / 3 * 4));
+    Add("/etc/b64", g_created, Where::Ramfs);
+    Run(sh::CmdBase64, {"base64", "-d", "/etc/b64", "BACK"});
+    EXPECT_TRUE(g_created == body);
+    Run(sh::CmdMan, {"man", "long"});
+    EXPECT_TRUE(g_console == body);
+    Run(sh::CmdDu, {"du", "/etc/r"});
+    EXPECT_TRUE(g_console == "30000\t/etc/r\n");
+    EXPECT_EQ(g_exit, 0);
+    // xxd offsets past 4 GiB: more digits, never a wrap to 0.
+    g_console.clear();
+    const u8 row[1] = {0};
+    sh::DumpXxdRow(0x100000010ull, row, 1);
+    EXPECT_TRUE(g_console.rfind("100000010: ", 0) == 0);
+}
+
+void CheckWriteErrors()
+{
+    std::printf("  base64 / dd / tee errors set the status\n");
+    for (const char* bad : {"QUJDQQ=", "QQ==QUJD", "QQ= =QUJD", "QQ===", "Q", "QU=D", "!!!!"})
+    {
+        std::printf("    base64 -d %s\n", bad);
+        Reset();
+        Add("/etc/in", bad, Where::Ramfs);
+        Run(sh::CmdBase64, {"base64", "-d", "/etc/in"});
+        EXPECT_TRUE(Has("BASE64: malformed input"));
+        EXPECT_EQ(g_exit, 1);
+    }
+    Reset();
+    Add("/etc/in", "QUJD\nQQ== \r\n", Where::Ramfs);
+    Run(sh::CmdBase64, {"base64", "-d", "/etc/in"});
+    EXPECT_TRUE(g_console == "ABCA\n");
+    EXPECT_EQ(g_exit, 0);
+    const std::vector<std::pair<void (*)(u32, char**), std::vector<std::string>>> writers = {
+        {sh::CmdBase64, {"base64", "/etc/in", "OUT"}},
+        {sh::CmdDd, {"dd", "if=/etc/in", "of=OUT"}},
+        {sh::CmdTee, {"tee", "/etc/in", "OUT"}}};
+    for (const auto& [cmd, args] : writers)
+    {
+        Reset();
+        Add("/etc/in", "data\n", Where::Ramfs);
+        g_create_fails = true;
+        Run(cmd, args);
+        EXPECT_TRUE(Has("CREATE FAIL"));
+        EXPECT_EQ(g_exit, 1);
+        g_create_fails = false;
+        g_no_fat = true;
+        Run(cmd, args);
+        EXPECT_TRUE(Has("NO FAT32 VOLUME"));
+        EXPECT_EQ(g_exit, 1);
+    }
+}
+
+void CheckAllocFailures()
+{
+    std::printf("  no memory: body, line table, script\n");
+    Reset();
+    Add("/etc/s", "b\na\n", Where::Ramfs);
+    g_alloc_fail_after = 0;
+    Run(sh::CmdSort, {"sort", "/etc/s"});
+    EXPECT_TRUE(g_console == "SORT: OUT OF MEMORY: /etc/s\n");
+    EXPECT_EQ(g_exit, 1);
+    g_alloc_fail_after = 1;
+    Run(sh::CmdSort, {"sort", "/etc/s"});
+    EXPECT_TRUE(g_console == "SORT: OUT OF MEMORY: /etc/s\n");
+    EXPECT_EQ(g_exit, 1);
+    g_alloc_fail_after = 2;
+    Run(sh::CmdSource, {"source", "/etc/s"});
+    EXPECT_TRUE(g_console == "SOURCE: OUT OF MEMORY: /etc/s\n");
+    EXPECT_EQ(g_script_lines, 0u);
+    EXPECT_EQ(g_exit, 1);
+}
+
+void CheckShortChain()
+{
+    std::printf("  FAT32 entry larger than its chain\n");
+    Reset();
+    Add("/disk/0/SHORT", "only this much\n", Where::Disk0).claim = 90000;
+    for (auto cmd : {sh::CmdSha256Sum, sh::CmdWc, sh::CmdTail})
+    {
+        Run(cmd, {"x", "/disk/0/SHORT"});
+        EXPECT_TRUE(Has("I/O ERROR: /disk/0/SHORT"));
+        EXPECT_EQ(g_exit, 1);
+    }
+}
+
+// A full capture ends grep only once a line has matched: `$?` still says
+// whether the rest of the file holds one.
+void CheckGrepFullCapture()
+{
+    std::printf("  grep into a full capture\n");
+    Reset();
+    Add("/disk/0/G", Big() + "needle at the end\n", Where::Disk0);
+    g_capture_full = true;
+    Run(sh::CmdGrep, {"grep", "needle", "/disk/0/G"});
+    EXPECT_EQ(g_exit, 0);
+    Run(sh::CmdGrep, {"grep", "absent", "/disk/0/G"});
+    EXPECT_EQ(g_exit, 1);
+}
+
+// A foreign volume's metadata can claim any size; more than the device holds
+// is refused before a byte is read.
+void CheckClaimedSize()
+{
+    std::printf("  claimed size above the device\n");
+    Reset();
+    Add("/mnt/e/FITS", "abc", Where::Ext4).claim = 2048 * 512;
+    Add("/mnt/e/HUGE", "abc", Where::Ext4).claim = 2048 * 512 + 1;
+    Add("/mnt/e/WILD", "abc", Where::Ext4).claim = 1ull << 62;
+    for (auto cmd : {sh::CmdSha256Sum, sh::CmdCrc32, sh::CmdWc, sh::CmdChecksum})
+    {
+        for (const char* path : {"/mnt/e/HUGE", "/mnt/e/WILD"})
+        {
+            g_served = 0;
+            Run(cmd, {"x", path});
+            EXPECT_TRUE(Has(std::string("FILE CLAIMS MORE THAN ITS DEVICE HOLDS: ") + path));
+            EXPECT_EQ(g_exit, 1);
+            EXPECT_EQ(g_served, 0u);
+        }
+    }
+    Run(sh::CmdDu, {"du", "/mnt/e/WILD"});
+    EXPECT_TRUE(Has("FILE CLAIMS MORE THAN ITS DEVICE HOLDS"));
+    Run(sh::CmdWc, {"wc", "/mnt/e/FITS"});
+    EXPECT_EQ(g_exit, 0);
+}
+
 int main()
 {
     g_ext4.block_handle = 1u;
@@ -649,6 +942,13 @@ int main()
     CheckLoader();
     CheckStreamingLines();
     CheckLineLimit();
+    CheckPipeFilePieces();
+    CheckEveryReaderPast512();
+    CheckWriteErrors();
+    CheckAllocFailures();
+    CheckShortChain();
+    CheckGrepFullCapture();
+    CheckClaimedSize();
     Reset();
     return ::duetos_host_test::finish_main("shell_whole_file");
 }

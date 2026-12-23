@@ -128,9 +128,7 @@ ShellReadStatus VfsStreamNode(const duetos::fs::VfsNode& n, ShellSinkFn sink, vo
     }
 
     // Foreign volumes: find the file once, then read it in small pieces. The
-    // size is the one the metadata claims: a small file can claim any size, and
-    // the driver serves the part that was never written as zeros without a
-    // device access, so only the reader's Ctrl+C ends such a file.
+    // size is the one the metadata claims, checked against the device below.
     namespace exf = duetos::fs::exfat;
     namespace ext4 = duetos::fs::ext4;
     namespace ntfs = duetos::fs::ntfs;
@@ -156,6 +154,42 @@ ShellReadStatus VfsStreamNode(const duetos::fs::VfsNode& n, ShellSinkFn sink, vo
         {
             return ShellReadStatus::IoError;
         }
+    }
+    // Refuse a claim the device cannot hold: the part never written is served
+    // without a device access, so such a file has no practical end. The limit
+    // is the device's own size, never a figure from its superblock.
+    u32 device = 0;
+    u64 claimed = 0;
+    if (ext4_vol != nullptr)
+    {
+        device = n.ext4_block_handle;
+        claimed = inode.size_bytes;
+    }
+    else if (ntfs_vol != nullptr)
+    {
+        device = n.ntfs_block_handle;
+        claimed = data.size_bytes;
+    }
+    else
+    {
+        exf::VolumeInfo info{};
+        if (!exf::ExfatVolumeInfo(n.exfat_volume_idx, n.expected_mount_incarnation, &info))
+        {
+            return ShellReadStatus::IoError;
+        }
+        device = info.block_handle;
+        claimed = n.exfat_entry.size_bytes;
+    }
+    const u32 sector = duetos::drivers::storage::BlockDeviceSectorSize(device);
+    const u64 sectors = duetos::drivers::storage::BlockDeviceSectorCount(device);
+    if (sector == 0)
+    {
+        return ShellReadStatus::IoError;
+    }
+    // Rounded up by division, so no product can overflow.
+    if (claimed / sector + (claimed % sector != 0 ? 1u : 0u) > sectors)
+    {
+        return ShellReadStatus::TooBigForDevice;
     }
     u8 chunk[512];
     for (u64 off = 0;;)
@@ -781,7 +815,8 @@ void CmdMv(u32 argc, char** argv)
     }
     // Copy through a scratch buffer (a locked snapshot) so we don't
     // alias the tmpfs slot's own storage during write.
-    char scratch[duetos::fs::kTmpFsContentMax];
+    // One byte past a public file's limit: a longer (pipe) source is refused.
+    char scratch[duetos::fs::kTmpFsContentMax + 1];
     u32 n = 0;
     if (!duetos::fs::TmpFsReadCopy(src_leaf, scratch, sizeof(scratch), &n))
     {
@@ -797,6 +832,15 @@ void CmdMv(u32 argc, char** argv)
     {
         ShellSetExit(1);
         ConsoleWrite("MV: SRC AND DST ARE THE SAME FILE: ");
+        ConsoleWriteln(argv[1]);
+        return;
+    }
+    if (n > duetos::fs::kTmpFsContentMax)
+    {
+        ShellSetExit(1);
+        ConsoleWrite("MV: SOURCE TOO LARGE FOR /tmp (MAX ");
+        WriteU64Dec(duetos::fs::kTmpFsContentMax);
+        ConsoleWrite(" BYTES): ");
         ConsoleWriteln(argv[1]);
         return;
     }
@@ -889,7 +933,9 @@ bool GrepChunkCb(const u8* data, u64 len, void* ctx)
         }
         start = end + 1;
     }
-    return !duetos::drivers::video::ConsoleCaptureFull();
+    // `$?` says whether ANY line matches, so a full capture ends the read only
+    // once one has.
+    return !(g->any && duetos::drivers::video::ConsoleCaptureFull());
 }
 
 } // namespace
@@ -1280,21 +1326,37 @@ void CmdCat(u32 argc, char** argv)
     // everything else from the read-only ramfs.
     if (const char* tmp_leaf = TmpLeaf(path); tmp_leaf != nullptr && *tmp_leaf != '\0')
     {
-        // Locked snapshot: another task may rewrite the file meanwhile.
-        char bytes[duetos::fs::kTmpFsContentMax];
-        u32 len = 0;
-        if (!duetos::fs::TmpFsReadCopy(tmp_leaf, bytes, sizeof(bytes), &len))
+        // In pieces (a pipe file can be large); each is a locked copy, and a
+        // file rewritten between two ends in an error.
+        char piece[duetos::fs::kTmpFsContentMax];
+        u64 generation = 0;
+        char last = '\0';
+        for (u32 offset = 0;;)
         {
-            ShellSetExit(1);
-            ConsoleWrite("CAT: NO SUCH FILE: ");
-            ConsoleWriteln(path);
-            return;
+            u32 len = 0;
+            if (!duetos::fs::TmpFsReadAt(tmp_leaf, offset, piece, sizeof(piece), &len, &generation))
+            {
+                ShellSetExit(1);
+                ConsoleWrite(generation == 0 ? "CAT: NO SUCH FILE: " : "CAT: FILE CHANGED WHILE READING: ");
+                ConsoleWriteln(path);
+                return;
+            }
+            if (len == 0)
+            {
+                break;
+            }
+            if (ShellStopRequested())
+            {
+                return;
+            }
+            for (u32 i = 0; i < len; ++i)
+            {
+                ConsoleWriteChar(piece[i]);
+            }
+            last = piece[len - 1];
+            offset += len;
         }
-        for (u32 i = 0; i < len; ++i)
-        {
-            ConsoleWriteChar(bytes[i]);
-        }
-        if (len == 0 || bytes[len - 1] != '\n')
+        if (last != '\n')
         {
             ConsoleWriteChar('\n');
         }
