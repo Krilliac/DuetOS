@@ -8,6 +8,11 @@ to transmit, without the shell or the 10 ms scheduler clock in between. A task
 that polls every 10 ms answers after about 5 ms; an interrupt-driven one well
 under 1 ms.
 
+The guest runs without debug log lines. Each one holds a CPU with interrupts
+off until the serial port took it (3 ms on a CI runner), and netd writes them
+all the time: a boot that put netd on the interrupt's CPU measured the log
+(median 7.5 ms, against 0.2 ms on any other CPU).
+
 Fails unless the driver came up in the expected mode, the replies arrive, the
 median is low enough and no interrupt was lost. With NIC_RESTART=1 the network
 domain is first stopped and started twice (`nic-restart-selftest`), which must
@@ -54,7 +59,7 @@ set gfxpayload=keep
 set timeout=0
 set default=0
 menuentry "DuetOS -- e1000e smoke" {
-    multiboot2 /boot/duetos-kernel.elf boot=desktop autologin=1 @EXTRA@
+    multiboot2 /boot/duetos-kernel.elf boot=desktop autologin=1 loglevel=i @EXTRA@
     # GRUB 2.12 EFI heap headroom before boot; see boot/grub/grub.cfg.
     set duetos_heap_pad="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"; for duetos_heap_i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14; do set duetos_heap_pad="${duetos_heap_pad}${duetos_heap_pad}"; done; unset duetos_heap_pad; unset duetos_heap_i
     boot
