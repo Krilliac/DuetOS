@@ -7023,10 +7023,11 @@ endif()
 # Also the shell elevation lease owner stamp: a lease counts only on the line and session generation that took it,
 # and `elevate` itself serves only the line that owns the session.
 add_host_test(auth_snapshot_as)
-target_compile_definitions(test_auth_snapshot_as PRIVATE DUETOS_HOST_TEST=1 DUETOS_FIX_JOURNAL_OFF=1 DUETOS_W2G_AUTH_WINDOW_TEST=1)
+target_compile_definitions(test_auth_snapshot_as PRIVATE DUETOS_HOST_TEST=1 DUETOS_FIX_JOURNAL_OFF=1 DUETOS_W2G_AUTH_WINDOW_TEST=1 DUETOS_LAB_BUILD=1)
 host_kernel_function(auth_snapshot_as shell/shell_security.cpp "duetos::core::AuthChannel ShellLineChannel" as_shell_line_channel)
 host_kernel_function(auth_snapshot_as shell/shell_security.cpp "bool ShellLineIsAdmin" as_shell_line_is_admin)
 host_kernel_function(auth_snapshot_as shell/shell_security.cpp "bool RequireAdmin" as_require_admin)
+host_kernel_function(auth_snapshot_as shell/shell_security.cpp "bool RequirePowerRight" as_require_power_right)
 host_kernel_function(auth_snapshot_as shell/shell_security.cpp "constexpr u64 PackShellElevationOwner" as_pack_elevation_owner)
 host_kernel_function(auth_snapshot_as shell/shell_security.cpp "bool ShellElevationOwnedByLine" as_elevation_owned_by_line)
 host_kernel_function(auth_snapshot_as shell/shell_security.cpp "void ClaimShellElevationForLine" as_claim_elevation)

@@ -308,6 +308,28 @@ void AppendUsesClustersBehindTheEnd()
     }
 }
 
+// A tail that leads back into the kept part must not be freed: the file would
+// go on using free clusters.
+void ShrinkRefusesALoop()
+{
+    for (u64 keep : {u64{1000}, u64{1200}})
+    {
+        const Volume* v = FreshVolume(48u * 2048u, 1);
+        REQUIRE(v != nullptr);
+        REQUIRE(Create(v, "F.BIN", Pattern(1536, 31)) == 1536);
+        DirEntry e{};
+        REQUIRE(Fat32LookupPath(v, "F.BIN", &e));
+        const std::vector<u32> chain = RawVolume(g_disk.media).Chain(e.first_cluster);
+        REQUIRE(chain.size() == 3u);
+        PokeFat(chain[1], chain[0]);
+        v = Mount();
+        REQUIRE(v != nullptr);
+        const Media before = g_disk.media;
+        EXPECT_EQ(Fat32TruncateAtPath(v, "F.BIN", keep), -1);
+        EXPECT_TRUE(g_disk.media == before);
+    }
+}
+
 // ---- 4. full volume, full heap, many sizes --------------------------------
 
 void FullVolumeChangesNothing()
@@ -513,6 +535,7 @@ int main()
     MebibyteTakesFewCommands(32);
     MebibyteTakesFewCommands(128);
     AppendUsesClustersBehindTheEnd();
+    ShrinkRefusesALoop();
     FullVolumeChangesNothing();
     LongRollbackLosesNothing();
     BrokenRollbackIsNotMarkedClean(false);

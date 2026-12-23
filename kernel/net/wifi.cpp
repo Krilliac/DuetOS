@@ -135,7 +135,9 @@ bool WifiScan(u32 iface_index, WifiScanResult* out, u32 max_results, u32* out_co
     }
     if (!registered)
     {
-        KLOG_WARN_V("net/wifi", "WifiScan: no backend registered for iface", iface_index);
+        // A machine without a Wi-Fi card: normal, and the Network window asks
+        // on every paint. The caller shows it.
+        KLOG_DEBUG_V("net/wifi", "WifiScan: no backend registered for iface", iface_index);
         core::CleanroomTraceRecord("wifi", "scan-no-backend", iface_index, 0, 0);
         return false;
     }

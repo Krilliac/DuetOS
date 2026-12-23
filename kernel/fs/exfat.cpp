@@ -1043,10 +1043,9 @@ bool FindAllocationBitmap(const Volume& v, BitmapInfo* out)
     return false;
 }
 
-// Set or clear the bitmap bit for `cluster`. Reads the covering
-// bitmap sector, flips the bit, writes it back. Returns false on
-// I/O error or an out-of-range cluster.
-bool SetBitmapBit(const Volume& v, const BitmapInfo& bm, u32 cluster, bool used)
+// Read the bitmap sector that covers `cluster` into g_write_scratch. Returns
+// false on I/O error or a cluster the bitmap does not describe.
+bool ReadBitmapSector(const Volume& v, const BitmapInfo& bm, u32 cluster, u64* out_lba)
 {
     if (!IsValidCluster(v, cluster) || !IsValidCluster(v, bm.first_cluster))
         return false;
@@ -1073,11 +1072,38 @@ bool SetBitmapBit(const Volume& v, const BitmapInfo& bm, u32 cluster, bool used)
         cur = next;
         remaining -= cluster_bytes;
     }
-    const u32 sec_in_cluster = static_cast<u32>(remaining / bps);
-    const u32 in_sec = static_cast<u32>(remaining % bps);
-    const u64 lba = ClusterToLba(v, cur) + sec_in_cluster;
-    if (VolRead(v, lba, 1, g_write_scratch) != 0)
+    *out_lba = ClusterToLba(v, cur) + remaining / bps;
+    return VolRead(v, *out_lba, 1, g_write_scratch) == 0;
+}
+
+// True when the bitmap has `cluster` in use. `*sector` is the bitmap sector
+// g_write_scratch holds (start with ~0): neighbours cost no read. Nothing else
+// may use g_write_scratch between the calls of one walk.
+bool IsClusterInUse(const Volume& v, const BitmapInfo& bm, u32 cluster, u64* sector)
+{
+    if (!IsValidCluster(v, cluster))
         return false;
+    const u32 bps = BytesPerSector(v);
+    const u32 bit = cluster - 2u;
+    if (bps == 0 || bit / 8u / bps != *sector)
+    {
+        u64 lba = 0;
+        if (!ReadBitmapSector(v, bm, cluster, &lba))
+            return false;
+        *sector = bit / 8u / bps;
+    }
+    return bit / 8u < bm.length_bytes && (g_write_scratch[(bit / 8u) % bps] & (1u << (bit % 8u))) != 0;
+}
+
+// Set or clear the bitmap bit for `cluster`. Returns false on I/O error or an
+// out-of-range cluster.
+bool SetBitmapBit(const Volume& v, const BitmapInfo& bm, u32 cluster, bool used)
+{
+    u64 lba = 0;
+    if (!ReadBitmapSector(v, bm, cluster, &lba))
+        return false;
+    const u32 bit_index = cluster - 2u;
+    const u32 in_sec = (bit_index / 8u) % BytesPerSector(v);
     const u8 mask = static_cast<u8>(1u << (bit_index % 8u));
     if (used)
         g_write_scratch[in_sec] |= mask;
@@ -1222,26 +1248,36 @@ bool ZeroClusters(const Volume& v, u32 first, u32 count)
     return true;
 }
 
-// Walk the FAT chain from `first` to its last cluster. Returns false if
-// `first` is not a valid data cluster or the chain is corrupt/too long;
-// otherwise writes the last cluster (whose FAT entry is EOC) to *out_last.
-bool ChainLast(const Volume& v, u32 first, u32* out_last)
+struct ChainEnd
+{
+    u32 last;     // the cluster whose FAT entry is EOC
+    u32 clusters; // length of the chain
+};
+
+// Walk the FAT chain from `first` to its end. Returns false if it is corrupt,
+// longer than `max_clusters`, shorter than `size` bytes, or has a cluster the
+// bitmap calls free.
+// Whoever resizes a file relies on the last two: a size read from disk may
+// claim anything, and the allocator would hand a free cluster of this chain
+// back to it, which makes the chain a loop.
+bool FindChainEnd(const Volume& v, const BitmapInfo& bm, u32 first, u64 size, u32 max_clusters, ChainEnd* out)
 {
     if (!IsValidCluster(v, first))
         return false;
+    u64 bitmap_sector = ~u64(0);
     u32 cur = first;
     u32 mark = first;
     u32 lap = 1;
     u32 since_mark = 0;
-    for (u32 step = 0; step < kMaxChainClusters; ++step)
+    for (u32 step = 0; step < max_clusters; ++step)
     {
         u32 next = 0;
-        if (!ReadFatEntry(v, cur, &next))
+        if (!IsClusterInUse(v, bm, cur, &bitmap_sector) || !ReadFatEntry(v, cur, &next))
             return false;
         if (next >= kExfatEocMin)
         {
-            *out_last = cur;
-            return true;
+            *out = {cur, step + 1u};
+            return size <= static_cast<u64>(out->clusters) * ClusterBytes(v);
         }
         if (next == kExfatBadCluster || !IsValidCluster(v, next))
             return false; // corrupt chain
@@ -1297,7 +1333,8 @@ bool FreeChain(const Volume& v, const BitmapInfo& bm, u32 first)
     if (first < 2u)
         return true;
     u32 cur = first;
-    for (u32 step = 0; step < kMaxChainClusters; ++step)
+    // A loop ends at its first cluster, whose entry is 0 by then.
+    for (u32 step = 0; step < v.cluster_count; ++step)
     {
         if (!IsValidCluster(v, cur))
             return false;
@@ -1409,12 +1446,20 @@ bool GrowChain(const Volume& v, const BitmapInfo& bm, u32 first, u32 last, u32 a
 
 // Materialize a contiguous NoFatChain=1 cluster run [first, first+num_clusters)
 // into the FAT chain (with EOC on the final cluster). Rolls back on I/O error.
-bool MaterializeContiguousChain(const Volume& v, u32 first, u32 num_clusters)
+// Refuses a run with a cluster the bitmap calls free, as FindChainEnd does: the
+// size it was computed from is wrong, and the run may cover other files' links.
+bool MaterializeContiguousChain(const Volume& v, const BitmapInfo& bm, u32 first, u32 num_clusters)
 {
     if (num_clusters == 0 || num_clusters > kMaxChainClusters || !IsValidCluster(v, first))
         return false;
     if (static_cast<u64>(first) + num_clusters > static_cast<u64>(v.cluster_count) + 2u)
         return false;
+    u64 bitmap_sector = ~u64(0);
+    for (u32 i = 0; i < num_clusters; ++i)
+    {
+        if (!IsClusterInUse(v, bm, first + i, &bitmap_sector))
+            return false;
+    }
     if (WriteFatRange(v, first, num_clusters, /*link=*/true, kExfatEoc))
         return true;
     // Nothing reads these entries while the stream says NoFatChain.
@@ -1907,7 +1952,7 @@ bool FindFreeSlotsInDir(const Volume& v, const BitmapInfo& bm, DirTarget* dir, u
         const u32 old_clusters = static_cast<u32>(old_clusters64);
         link_tail = dir->spec.first_cluster + old_clusters - 1u;
 
-        if (!MaterializeContiguousChain(v, dir->spec.first_cluster, old_clusters))
+        if (!MaterializeContiguousChain(v, bm, dir->spec.first_cluster, old_clusters))
             return false;
 
         u32 new_first = dir->spec.first_cluster;
@@ -1947,9 +1992,9 @@ bool FindFreeSlotsInDir(const Volume& v, const BitmapInfo& bm, DirTarget* dir, u
     }
     else
     {
-        // Verify the directory FAT chain ended cleanly at EOC before extending.
-        u32 tail_fat = 0;
-        if (!ReadFatEntry(v, link_tail, &tail_fat) || tail_fat < kExfatEocMin)
+        // The chain must end cleanly where the walk above did, and own its clusters.
+        ChainEnd end{};
+        if (!FindChainEnd(v, bm, dir->spec.first_cluster, 0, kMaxChainClusters, &end) || end.last != link_tail)
             return false;
 
         u32 new_first = dir->spec.first_cluster;
@@ -2232,6 +2277,15 @@ bool PublishGrowth(Volume* v, const BitmapInfo& bm, const SlotLoc& loc, bool par
     return false;
 }
 
+// Clusters of the chain that lie behind `size` (a power cut in the middle of a
+// shrink leaves them), at most `wanted`: growth takes them before new ones.
+u32 SpareClusters(const ChainEnd& end, u64 size, u64 cb, u32 wanted)
+{
+    const u64 used = size == 0 ? 0u : (size - 1u) / cb + 1u;
+    const u64 spare = end.clusters > used ? end.clusters - used : 0u;
+    return spare < wanted ? static_cast<u32>(spare) : wanted;
+}
+
 i64 AppendToLoc(Volume* v, const SlotLoc& loc, bool parent_is_root, const void* buf, u64 len)
 {
     if ((loc.attributes & kAttrDirectory) != 0)
@@ -2251,7 +2305,7 @@ i64 AppendToLoc(Volume* v, const SlotLoc& loc, bool parent_is_root, const void* 
         return -1;
 
     u32 first = loc.first_cluster;
-    u32 last = 0;
+    ChainEnd end{};
     bool materialized = false;
     u32 materialized_clusters = 0;
 
@@ -2265,23 +2319,28 @@ i64 AppendToLoc(Volume* v, const SlotLoc& loc, bool parent_is_root, const void* 
             if (old_clusters64 == 0 || old_clusters64 > kMaxChainClusters)
                 return -1;
             materialized_clusters = static_cast<u32>(old_clusters64);
-            if (!MaterializeContiguousChain(*v, first, materialized_clusters))
+            if (!MaterializeContiguousChain(*v, bm, first, materialized_clusters))
                 return -1;
             materialized = true;
-            last = first + materialized_clusters - 1u;
+            end = {first + materialized_clusters - 1u, materialized_clusters};
         }
-        else if (!ChainLast(*v, first, &last))
+        else if (!FindChainEnd(*v, bm, first, old_size, kMaxChainClusters, &end))
         {
             return -1;
         }
     }
+    else if (old_size != 0)
+    {
+        return -1; // a size without any cluster
+    }
+    add -= SpareClusters(end, old_size, cb, add);
 
     u32 first_added = 0;
     if (add > 0)
     {
         u32 new_first = first;
-        u32 new_last = last;
-        if (!GrowChain(*v, bm, first, last, add, &new_first, &new_last, &first_added))
+        u32 new_last = end.last;
+        if (!GrowChain(*v, bm, first, end.last, add, &new_first, &new_last, &first_added))
         {
             if (materialized)
                 ClearFatRange(*v, first, materialized_clusters);
@@ -2303,7 +2362,7 @@ i64 AppendToLoc(Volume* v, const SlotLoc& loc, bool parent_is_root, const void* 
     const u64 gap = old_size - ValidLength(loc);
     const bool data_ok = WriteSpanLocked(v, &tmp, old_size - gap, nullptr, gap) == static_cast<i64>(gap) &&
                          WriteSpanLocked(v, &tmp, old_size, buf, len) == static_cast<i64>(len);
-    if (!PublishGrowth(v, bm, loc, parent_is_root, data_ok, first, new_size, new_size, last, first_added,
+    if (!PublishGrowth(v, bm, loc, parent_is_root, data_ok, first, new_size, new_size, end.last, first_added,
                        materialized ? materialized_clusters : 0u))
         return -1;
     TrailingFlush(*v);
@@ -2335,7 +2394,7 @@ i64 TruncateLoc(Volume* v, const SlotLoc& loc, bool parent_is_root, u64 new_size
         if (old_clusters64 == 0 || old_clusters64 > kMaxChainClusters)
             return -1;
         materialized_clusters = static_cast<u32>(old_clusters64);
-        if (!MaterializeContiguousChain(*v, loc.first_cluster, materialized_clusters))
+        if (!MaterializeContiguousChain(*v, bm, loc.first_cluster, materialized_clusters))
             return -1;
         materialized = true;
     }
@@ -2351,19 +2410,20 @@ i64 TruncateLoc(Volume* v, const SlotLoc& loc, bool parent_is_root, u64 new_size
             return -1;
         }
         u32 first = loc.first_cluster;
-        u32 last = 0;
-        if (first >= 2u && !ChainLast(*v, first, &last))
+        ChainEnd end{};
+        if (first >= 2u ? !FindChainEnd(*v, bm, first, cur, kMaxChainClusters, &end) : cur != 0)
         {
             if (materialized)
                 ClearFatRange(*v, loc.first_cluster, materialized_clusters);
             return -1;
         }
+        add -= SpareClusters(end, cur, cb, add);
         u32 first_added = 0;
         if (add > 0)
         {
             u32 nf = first;
-            u32 nl = last;
-            if (!GrowChain(*v, bm, first, last, add, &nf, &nl, &first_added))
+            u32 nl = end.last;
+            if (!GrowChain(*v, bm, first, end.last, add, &nf, &nl, &first_added))
             {
                 if (materialized)
                     ClearFatRange(*v, loc.first_cluster, materialized_clusters);
@@ -2371,25 +2431,26 @@ i64 TruncateLoc(Volume* v, const SlotLoc& loc, bool parent_is_root, u64 new_size
             }
             first = nf;
         }
-        // Zero the old last cluster's slack that the new size exposes
-        // (added clusters were zeroed by GrowChain) BEFORE publishing the
+        // Zero what the new size exposes of the old chain: the slack of the
+        // last cluster and any clusters behind the size (GrowChain zeroed the
+        // added ones), BEFORE publishing the
         // size, so a crash never shows stale bytes past the old end. A file
         // with an unwritten tail keeps its valid length instead: everything
         // past it already reads as zeros.
         const bool fully_written = ValidLength(loc) == cur;
         bool zero_ok = true;
-        if (fully_written && cur > 0 && first >= 2u)
+        if (fully_written && end.clusters != 0)
         {
             DirEntry tmp{};
             tmp.first_cluster = first;
             tmp.size_bytes = new_size;
-            const u64 tail_slack = (cb - (cur % cb)) % cb;
+            const u64 tail_slack = static_cast<u64>(end.clusters) * cb - cur;
             const u64 growth = new_size - cur;
             const u64 gap = tail_slack < growth ? tail_slack : growth;
             zero_ok = WriteSpanLocked(v, &tmp, cur, nullptr, gap) == static_cast<i64>(gap);
         }
         if (!PublishGrowth(v, bm, loc, parent_is_root, zero_ok, first, new_size,
-                           fully_written ? new_size : ValidLength(loc), last, first_added,
+                           fully_written ? new_size : ValidLength(loc), end.last, first_added,
                            materialized ? materialized_clusters : 0u))
             return -1;
         TrailingFlush(*v);
@@ -2422,9 +2483,16 @@ i64 TruncateLoc(Volume* v, const SlotLoc& loc, bool parent_is_root, u64 new_size
     }
     else
     {
-        u32 cluster = loc.first_cluster;
-        if (!IsValidCluster(*v, cluster))
+        // Also the part to be cut off: a tail that leads back into the kept
+        // part would free clusters the file still has.
+        ChainEnd end{};
+        if (!FindChainEnd(*v, bm, loc.first_cluster, new_size, v->cluster_count, &end))
+        {
+            if (materialized)
+                ClearFatRange(*v, loc.first_cluster, materialized_clusters);
             return -1;
+        }
+        u32 cluster = loc.first_cluster;
         for (u64 i = 1u; i < keep_clusters; ++i)
         {
             u32 next = 0;

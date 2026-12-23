@@ -455,9 +455,6 @@ void Lba0Sentinel(const Slot& s)
         g_lba0[i] = 0xA5u;
     }
     const bool ok = BlockDeviceRead(s.dev.block_handle, 0, 1u, g_lba0) == 0;
-    arch::SerialWrite(ok ? "[sdhci-pci] PASS name=" : "[sdhci-pci] FAIL name=");
-    arch::SerialWrite(s.name);
-    arch::SerialWrite(" lba0-read head=");
     constexpr char kHex[] = "0123456789abcdef";
     char head[17];
     for (u32 i = 0; i < 8u; ++i)
@@ -466,8 +463,15 @@ void Lba0Sentinel(const Slot& s)
         head[i * 2u + 1u] = kHex[g_lba0[i] & 0xFu];
     }
     head[16] = '\0';
-    arch::SerialWrite(head);
-    arch::SerialWrite("\n");
+    {
+        // One line: a log line of another CPU must not land in the middle.
+        arch::SerialLineGuard line;
+        arch::SerialWrite(ok ? "[sdhci-pci] PASS name=" : "[sdhci-pci] FAIL name=");
+        arch::SerialWrite(s.name);
+        arch::SerialWrite(" lba0-read head=");
+        arch::SerialWrite(head);
+        arch::SerialWrite("\n");
+    }
     if (!ok)
     {
         KBP_PROBE_V(::duetos::debug::ProbeId::kBootSelftestFail, 0x53440000u /* 'SD' */);

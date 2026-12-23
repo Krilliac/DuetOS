@@ -160,6 +160,9 @@ BOCHSRC="${BUILD_DIR}/bochs-${SMOKE_PROFILE}.bxrc"
 #                               Ubuntu's bochs package doesn't ship
 #                               a `nogui` mode; `term` is the closest
 #                               equivalent (no X11 / SDL dependency).
+#   * sound: dummy drivers    : the PC speaker opens the host's sound device by
+#                               default; on a host without one Bochs 2.8 aborts
+#                               there, before the guest runs (2.7 only complains).
 #   * com1 mode=file          : serial COM1 → SERIAL_LOG, mirroring
 #                               QEMU's -serial stdio capture.
 #   * boot: cdrom             : auto-boot the smoke ISO via GRUB's
@@ -185,6 +188,7 @@ ata0-master: type=cdrom, path=${SMOKE_ISO}, status=inserted
 com1: enabled=1, mode=file, dev=${SERIAL_LOG}
 port_e9_hack: enabled=1
 display_library: term
+sound: waveoutdrv=dummy, waveindrv=dummy, midioutdrv=dummy
 log: ${BOCHS_LOG}
 panic: action=fatal
 error: action=report
@@ -216,30 +220,27 @@ echo "[bochs-run] serial=${SERIAL_LOG}" >&2
 # default on first run for "press enter to start"). `-f` selects
 # the rc we just wrote. `-rc` feeds the debugger `c` to continue
 # past its t=0 prompt. External `timeout` cuts the run if the
-# kernel never reaches its sentinel. The sentinel-watcher (below)
-# kills Bochs early once `[smoke] profile=<X> complete` lands —
-# Bochs doesn't honour QEMU's isa-debug-exit on port 0xf4, so a
-# kernel that reaches its sentinel + HLTs would otherwise pin the
-# host CPU at 100% until the timeout fires, adding ~5 minutes per
-# Bochs row to a passing matrix run.
-timeout --foreground --preserve-status --signal=TERM "${TIMEOUT_SECS}" \
-    bochs -q -f "${BOCHSRC}" -rc "${DEBUGGER_RC}" </dev/null >>"${BOCHS_LOG}" 2>&1 &
+# kernel never reaches its sentinel. The loop below stops Bochs
+# early once `[smoke] profile=<X> complete` or a panic lands — Bochs doesn't
+# honour QEMU's isa-debug-exit on port 0xf4, so a kernel that
+# reaches its sentinel + HLTs would otherwise pin the host CPU at
+# 100% until the timeout fires, adding ~5 minutes per Bochs row to
+# a passing matrix run. Bochs may ignore SIGTERM, hence --kill-after.
+# The `term` display exits when ncurses does not know $TERM, which
+# is "unknown" or unset in a CI job or over ssh: name one it knows.
+timeout --foreground --preserve-status --signal=TERM --kill-after=5 "${TIMEOUT_SECS}" \
+    env TERM=xterm bochs -q -f "${BOCHSRC}" -rc "${DEBUGGER_RC}" </dev/null >>"${BOCHS_LOG}" 2>&1 &
 BOCHS_PID=$!
 
-(
-    SENTINEL="[smoke] profile=${SMOKE_PROFILE} complete"
-    # `tail -F` survives the file appearing slightly after this
-    # subshell starts. `--max-count=1` exits after the first
-    # sentinel hit. We then SIGTERM Bochs; the parent's `wait`
-    # drains the exit status.
-    if tail -F "${SERIAL_LOG}" 2>/dev/null | grep --line-buffered -F --max-count=1 "${SENTINEL}" >/dev/null; then
+SENTINEL="[smoke] profile=${SMOKE_PROFILE} complete"
+while kill -0 "${BOCHS_PID}" 2>/dev/null; do
+    if grep -qF -e "${SENTINEL}" -e "[panic] CPU halted" "${SERIAL_LOG}"; then
         kill -TERM "${BOCHS_PID}" 2>/dev/null || true
+        break
     fi
-) &
-WATCHER_PID=$!
+    sleep 1
+done
 
-wait "${BOCHS_PID}"
-BOCHS_RC=$?
-kill -KILL "${WATCHER_PID}" 2>/dev/null || true
-wait "${WATCHER_PID}" 2>/dev/null || true
+BOCHS_RC=0
+wait "${BOCHS_PID}" || BOCHS_RC=$?
 exit "${BOCHS_RC}"

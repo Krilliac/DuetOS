@@ -21,8 +21,11 @@
 #           — stricter x86 semantics (segment limits, undefined-flag
 #             propagation, IF/RF/NT, TLB shootdown ordering). The
 #             Bochs default ROM (BIOS-bochs-latest) triple-faults
-#             during the legacy-BIOS power-on sequence on Bochs 2.7;
-#             bochs-run.sh defaults the ROM to SeaBIOS instead.
+#             during the legacy-BIOS power-on sequence on Bochs 2.7
+#             and 2.8; bochs-run.sh defaults the ROM to SeaBIOS
+#             instead. SeaBIOS gives Bochs no ACPI tables, so the
+#             kernel panics there ("no ACPI RSDP tag"): the row is
+#             advisory and runs for DUETOS_BOCHS_TIMEOUT (90 s).
 #
 # Accelerator is pinned to `tcg` on every QEMU row: KVM hands the
 # guest host silicon and would erase the cross-config signal we're
@@ -85,10 +88,8 @@ fi
 #              UEFI default in place. QEMU-only.
 #   advisory = 1 means a failure on this row logs but doesn't fail
 #              the overall matrix — used for rows that are still
-#              shaking down (Bochs is currently slow enough at the
-#              50M-IPS pacing that bringup doesn't finish under the
-#              default per-row timeout — useful signal but not a
-#              gate). Default 0 = treated as a hard requirement.
+#              shaking down (the Bochs row; see row D above).
+#              Default 0 = treated as a hard requirement.
 # Adding a row is one line — keep this list tight; every QEMU row
 # adds ~one TCG boot's worth of wall-clock, every Bochs row adds
 # significantly more.
@@ -149,6 +150,9 @@ CANON_TAGS='smoke|boot|panic|panic-summary|health|bringup-tail|string-selftest|h
 #      and gets the same treatment whatever stands in front of it:
 #        [guard] [boot] >>> SmokeProfileSleepAndExit
 #        ALLOW kind=pe ...
+#      So does a spawn line, which is one guarded write:
+#        [duet-pkg] writing [ring3] elf spawn name="/bin/netd_probe" ...
+#        /tmp/duet-pkg-selftest.toml.132.part
 #   2. A guarded sentinel can start while an unguarded writer is mid-line,
 #      gluing that writer's fragment in front of it:
 #        0xffffffff8954c810[smoke] sleeping ticks=0x64
@@ -163,7 +167,7 @@ untangle_serial() {
         BEGIN {
             tag = "\\[(" ENVIRON["CANON_TAGS"] ")\\]"
             stamp = "\\[t[=~][0-9]+(\\.[0-9]+)?ms\\]"
-            whole = stamp "|\\[boot\\] (>>>|<<<) "
+            whole = stamp "|\\[boot\\] (>>>|<<<) |\\[ring3\\] (linux )?elf spawn name="
             carry = ""
         }
         function emit(s) {
@@ -257,6 +261,10 @@ run_row() {
             rc=$?
             ;;
         bochs)
+            # Its own limit: the row cannot finish yet (see row D at the
+            # top; the time is up before that panic), so it must
+            # not spend the matrix's DUETOS_TIMEOUT.
+            DUETOS_TIMEOUT="${DUETOS_BOCHS_TIMEOUT:-90}" \
             DUETOS_BOCHS_CPU="${cpu}" \
                 "${BOCHS_SCRIPT}" "${PROFILE}" "${row_dir}" \
                 > "${row_dir}/runner.log" 2>&1

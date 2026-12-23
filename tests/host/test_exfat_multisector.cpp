@@ -1696,9 +1696,9 @@ void TestNoFlushDeviceProceeds()
     EXPECT_TRUE(ExfatFsck(lay, &why));
 }
 
-// Rewrite ValidDataLength of the first file set in the root cluster, as a
-// writer that preallocates would leave it, and refresh the set checksum.
-bool RawSetValidDataLength(const ExfatLayout& lay, u64 valid)
+// Let `patch` rewrite the stream extension of the first file set in the root
+// cluster, then refresh the set checksum.
+template <typename Patch> bool RawPatchStream(const ExfatLayout& lay, Patch patch)
 {
     u8* const root = g_disks[lay.handle].bytes.data() +
                      static_cast<std::size_t>(lay.heap_lba + (lay.root_cluster - 2u) * lay.spc) * lay.bps;
@@ -1707,13 +1707,219 @@ bool RawSetValidDataLength(const ExfatLayout& lay, u64 valid)
         u8* const set = root + slot * 32u;
         if (set[0] != kDirEntryFile || set[32] != kDirEntryStreamExt)
             continue;
-        StoreLe64(set + 32u + 0x08u, valid);
+        patch(set + 32u);
         const u16 sum = ExfatComputeSetChecksum(set, static_cast<u32>(set[1]) + 1u);
         set[2] = static_cast<u8>(sum & 0xFFu);
         set[3] = static_cast<u8>(sum >> 8);
         return true;
     }
     return false;
+}
+
+// ValidDataLength, as a writer that preallocates would leave it.
+bool RawSetValidDataLength(const ExfatLayout& lay, u64 valid)
+{
+    return RawPatchStream(lay, [&](u8* stream) { StoreLe64(stream + 0x08u, valid); });
+}
+
+void RawClearBitmap(const ExfatLayout& lay, u32 cluster)
+{
+    const std::size_t bitmap = static_cast<std::size_t>(lay.heap_lba + (lay.bitmap_cluster - 2u) * lay.spc) * lay.bps;
+    const u32 bit = cluster - 2u;
+    g_disks[lay.handle].bytes[bitmap + bit / 8u] &= static_cast<u8>(~(1u << (bit % 8u)));
+}
+
+// Changing the size of a file whose clusters do not add up is refused before
+// anything is written. The directory entry used to be believed: with a size of
+// 256 TiB over three clusters, one of them free in the bitmap, an append linked
+// that cluster behind its own chain and zeroed the "unwritten tail" round the
+// loop, under the volume lock (a fuzz input).
+void TestResizeRefusesDamagedFile()
+{
+    struct Damage
+    {
+        const char* what;
+        u64 shrink_to; // 0 = shrinking repairs it, not tried
+        void (*apply)(const ExfatLayout& lay, u32 first);
+    };
+    const Damage kinds[] = {
+        {"size one cluster past the chain", 0,
+         [](const ExfatLayout& lay, u32) { RawPatchStream(lay, [](u8* s) { StoreLe64(s + 0x18u, 1537); }); }},
+        {"huge size over a cluster the bitmap calls free", 0,
+         [](const ExfatLayout& lay, u32 first)
+         {
+             RawClearBitmap(lay, first);
+             RawPatchStream(lay, [](u8* s) { StoreLe64(s + 0x18u, u64(1) << 26); });
+         }},
+        {"right size, last cluster free in the bitmap", 1100,
+         [](const ExfatLayout& lay, u32 first) { RawClearBitmap(lay, first + 2u); }},
+        {"contiguous run into free clusters", 3000,
+         [](const ExfatLayout& lay, u32)
+         {
+             RawPatchStream(lay,
+                            [](u8* s)
+                            {
+                                s[1] |= 0x02; // NoFatChain
+                                StoreLe64(s + 0x18u, 10 * 512);
+                            });
+         }},
+        {"size without a cluster", 1100,
+         [](const ExfatLayout& lay, u32) { RawPatchStream(lay, [](u8* s) { StoreLe32(s + 0x14u, 0); }); }},
+        {"chain that loops", 1100, [](const ExfatLayout& lay, u32 first) { RawWriteFat(lay, first + 1u, first); }},
+    };
+    for (const Damage& kind : kinds)
+    {
+        ResetDisks();
+        const ExfatLayout lay = BuildExfatDisk(9, 0, 64);
+        Volume vol{};
+        REQUIRE(ExfatRemount(lay, &vol));
+        const std::string data(1536, 'D');
+        REQUIRE(ExfatCreateInRoot(&vol, "BAD.BIN", data.data(), data.size()) == 1536);
+        const DirEntry* e = ExfatFindInRoot(&vol, "BAD.BIN");
+        REQUIRE(e != nullptr);
+        const u32 first = e->first_cluster;
+        REQUIRE(RawReadFat(lay, first) == first + 1u && RawReadFat(lay, first + 1u) == first + 2u);
+        REQUIRE(RawSetValidDataLength(lay, 700));
+        kind.apply(lay, first);
+        const std::vector<u8> before = g_disks[lay.handle].bytes;
+
+        const auto refused = [&](const char* op, i64 rc)
+        {
+            if (rc != -1 || g_disks[lay.handle].bytes != before)
+                std::fprintf(stderr, "exfat damaged file (%s): %s returned %lld%s\n", kind.what, op,
+                             static_cast<long long>(rc), g_disks[lay.handle].bytes != before ? ", disk changed" : "");
+            EXPECT_EQ(rc, -1);
+            EXPECT_TRUE(g_disks[lay.handle].bytes == before);
+            g_disks[lay.handle].bytes = before;
+            return ExfatRemount(lay, &vol);
+        };
+        REQUIRE(ExfatRemount(lay, &vol));
+        const u64 size = ExfatFindInRoot(&vol, "BAD.BIN")->size_bytes;
+        REQUIRE(refused("append", ExfatAppendInRoot(&vol, "BAD.BIN", "tail", 4)));
+        REQUIRE(refused("grow", ExfatTruncateInRoot(&vol, "BAD.BIN", size + 600)));
+        if (kind.shrink_to != 0)
+            REQUIRE(refused("shrink", ExfatTruncateInRoot(&vol, "BAD.BIN", kind.shrink_to)));
+    }
+}
+
+// A power cut between the two halves of a shrink leaves clusters behind the
+// size. Growing takes them before new ones, and never shows their old bytes.
+void TestGrowUsesClustersBehindTheSize()
+{
+    for (const u32 left : {300u, 512u, 0u})
+    {
+        for (const bool append : {false, true})
+        {
+            ResetDisks();
+            const ExfatLayout lay = BuildExfatDisk(9, 0, 64);
+            Volume vol{};
+            REQUIRE(ExfatRemount(lay, &vol));
+            const std::string stale(1536, 'S');
+            REQUIRE(ExfatCreateInRoot(&vol, "CUT.BIN", stale.data(), stale.size()) == 1536);
+            REQUIRE(RawPatchStream(lay,
+                                   [&](u8* s)
+                                   {
+                                       StoreLe64(s + 0x08u, left);
+                                       StoreLe64(s + 0x18u, left);
+                                   }));
+            REQUIRE(ExfatRemount(lay, &vol));
+            const std::string more(1400 - left, 'N');
+            if (append)
+                EXPECT_EQ(ExfatAppendInRoot(&vol, "CUT.BIN", more.data(), more.size()), static_cast<i64>(more.size()));
+            else
+                EXPECT_EQ(ExfatTruncateInRoot(&vol, "CUT.BIN", 1400), 1400);
+            REQUIRE(ExfatRemount(lay, &vol));
+            EXPECT_TRUE(ExfatReadAll(&vol, "CUT.BIN") ==
+                        std::string(left, 'S') + (append ? more : std::string(1400 - left, '\0')));
+            std::string why;
+            EXPECT_TRUE(ExfatFsck(lay, &why));
+            EXPECT_EQ(why, std::string());
+        }
+    }
+}
+
+// The same growth with every write from the nth on failing: the old file or the
+// whole new one, never old disk contents.
+void TestFailedGrowIntoSpareClusters()
+{
+    ResetDisks();
+    const ExfatLayout lay = BuildExfatDisk(9, 0, 64);
+    Volume vol{};
+    REQUIRE(ExfatRemount(lay, &vol));
+    REQUIRE(ExfatCreateInRoot(&vol, "CUT.BIN", std::string(1536, 'S').data(), 1536) == 1536);
+    REQUIRE(RawPatchStream(lay,
+                           [](u8* s)
+                           {
+                               StoreLe64(s + 0x08u, 300);
+                               StoreLe64(s + 0x18u, 300);
+                           }));
+    const std::vector<u8> base = g_disks[lay.handle].bytes;
+    const std::string old_file(300, 'S');
+    const std::string new_file = old_file + std::string(1100, '\0');
+    g_vcache_handle = lay.handle;
+    bool done = false;
+    for (long budget = 0; !done && budget < 50; ++budget)
+    {
+        g_disks[lay.handle].bytes = base;
+        REQUIRE(ExfatRemount(lay, &vol));
+        g_write_budget = budget;
+        done = ExfatTruncateInRoot(&vol, "CUT.BIN", 1400) == 1400;
+        g_write_budget = -1;
+        REQUIRE(ExfatRemount(lay, &vol));
+        const std::string got = ExfatReadAll(&vol, "CUT.BIN");
+        EXPECT_TRUE(got == new_file || (!done && got == old_file));
+        // The three clusters are still one chain that the file owns.
+        EXPECT_EQ(ExfatTruncateInRoot(&vol, "CUT.BIN", 1500), 1500);
+    }
+    EXPECT_TRUE(done);
+}
+
+// The limit for growing (65536 clusters) must not keep a longer file from
+// shrinking, and the shrink gives every cluster back. The bitmap has 17
+// clusters here.
+void TestShrinkOfAVeryLongFile()
+{
+    constexpr u32 kClusters = 66000;
+    constexpr u64 kLong = u64(65800) * 512u;
+    ResetDisks();
+    const ExfatLayout lay = BuildExfatDisk(9, 0, kClusters);
+    u8* const bitmap = g_disks[lay.handle].bytes.data() + static_cast<std::size_t>(lay.heap_lba) * lay.bps;
+    for (u32 cluster = 4; cluster < 20; ++cluster)
+    {
+        RawWriteFat(lay, cluster == 4 ? lay.bitmap_cluster : cluster - 1u, cluster);
+        RawWriteFat(lay, cluster, 0xFFFFFFFFu);
+        bitmap[(cluster - 2u) / 8u] |= static_cast<u8>(1u << ((cluster - 2u) % 8u));
+    }
+    Volume vol{};
+    REQUIRE(ExfatRemount(lay, &vol));
+    REQUIRE(ExfatCreateInRoot(&vol, "LONG.BIN", nullptr, 0) == 0);
+    REQUIRE(ExfatTruncateInRoot(&vol, "LONG.BIN", kLong) == static_cast<i64>(kLong));
+    EXPECT_EQ(ExfatTruncateInRoot(&vol, "LONG.BIN", 512), 512);
+    // Only fits if nothing leaked.
+    EXPECT_EQ(ExfatTruncateInRoot(&vol, "LONG.BIN", kLong), static_cast<i64>(kLong));
+    EXPECT_EQ(ExfatTruncateInRoot(&vol, "LONG.BIN", 0), 0);
+    EXPECT_EQ(ExfatTruncateInRoot(&vol, "LONG.BIN", kLong), static_cast<i64>(kLong));
+}
+
+// A full directory with a cluster the bitmap calls free does not grow: that
+// cluster would be linked behind itself, and its entries wiped.
+void TestDirectoryGrowthRefusesFreeCluster()
+{
+    ResetDisks();
+    const ExfatLayout lay = BuildExfatDisk(9, 0, 32);
+    RawWriteFat(lay, 3, 4);
+    RawWriteFat(lay, 4, 0xFFFFFFFFu); // in the chain, not in the bitmap
+    for (u32 c : {3u, 4u})
+    {
+        const std::size_t off = static_cast<std::size_t>(lay.heap_lba + (c - 2u) * lay.spc) * lay.bps;
+        for (u32 slot = (c == 3u ? 1u : 0u); slot < 16u; ++slot)
+            g_disks[lay.handle].bytes[off + slot * 32u] = 0x83;
+    }
+    Volume vol{};
+    REQUIRE(ExfatRemount(lay, &vol));
+    const std::vector<u8> before = g_disks[lay.handle].bytes;
+    EXPECT_EQ(ExfatCreateInRoot(&vol, "EMPTY.TXT", nullptr, 0), -1);
+    EXPECT_TRUE(g_disks[lay.handle].bytes == before);
 }
 
 // DP-17: bytes past ValidDataLength were never written. They read as zeros
@@ -2103,6 +2309,11 @@ int main()
     TestLandedFailedPublishLeaks(/*mkdir=*/true);
     TestNoFlushDeviceProceeds();
     TestUnwrittenTailReadsAsZeros();
+    TestResizeRefusesDamagedFile();
+    TestGrowUsesClustersBehindTheSize();
+    TestFailedGrowIntoSpareClusters();
+    TestShrinkOfAVeryLongFile();
+    TestDirectoryGrowthRefusesFreeCluster();
     TestContiguousTransfersUseRuns();
     TestRunTransfersAreByteExact();
     TestRunTransferErrors();

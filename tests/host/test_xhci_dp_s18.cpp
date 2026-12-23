@@ -38,6 +38,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <string_view>
@@ -764,6 +765,9 @@ void TestPollConcurrentRingLockTsan()
     constexpr u32 kIters = 4000;
     std::atomic<u32> ready{0};
     std::atomic<bool> stop{false};
+    // Relaxed on purpose: no ordering here that could hide a race from TSan.
+    std::atomic<u32> bulk_hits{0};
+    std::atomic<u32> evt_hits{0};
 
     // Writer thread updates ring TRB status and ready flags strictly under the
     // matching endpoint spinlocks (mirroring Submit / Configure / Reset).
@@ -774,7 +778,12 @@ void TestPollConcurrentRingLockTsan()
             while (ready.load(std::memory_order_acquire) < 2u)
                 std::this_thread::yield();
 
-            for (u32 i = 0; i < kIters; ++i)
+            // On a busy host all rounds can pass before the poller first runs,
+            // so go on until it has polled both rings, for 20 s at most.
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+            const auto overlapped = [&]()
+            { return bulk_hits.load(std::memory_order_relaxed) > 0u && evt_hits.load(std::memory_order_relaxed) > 0u; };
+            for (u32 i = 0; i < kIters || (!overlapped() && std::chrono::steady_clock::now() < deadline); ++i)
             {
                 {
                     XhciSpinLockGuard g(dev.bulk_in_lock);
@@ -791,8 +800,6 @@ void TestPollConcurrentRingLockTsan()
             stop.store(true, std::memory_order_release);
         });
 
-    u32 bulk_hits = 0;
-    u32 evt_hits = 0;
     std::thread poller(
         [&]()
         {
@@ -806,20 +813,20 @@ void TestPollConcurrentRingLockTsan()
                 if (XhciBulkPollByToken(tok, 0x81, bi_trb, &bytes, 0))
                 {
                     EXPECT_TRUE(bytes == 128u || bytes == 256u || bytes == 512u);
-                    ++bulk_hits;
+                    bulk_hits.fetch_add(1u, std::memory_order_relaxed);
                 }
                 if (XhciInterruptInPollByToken(tok, 0x83, ei_trb, &bytes, 0))
                 {
                     EXPECT_TRUE(bytes == 64u || bytes == 96u || bytes == 512u);
-                    ++evt_hits;
+                    evt_hits.fetch_add(1u, std::memory_order_relaxed);
                 }
             }
         });
 
     writer.join();
     poller.join();
-    EXPECT_TRUE(bulk_hits > 0u);
-    EXPECT_TRUE(evt_hits > 0u);
+    EXPECT_TRUE(bulk_hits.load() > 0u);
+    EXPECT_TRUE(evt_hits.load() > 0u);
     (void)TrbEventCacheTake(bi_trb, nullptr, nullptr, nullptr);
     (void)TrbEventCacheTake(ei_trb, nullptr, nullptr, nullptr);
 }

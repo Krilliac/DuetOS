@@ -1311,6 +1311,7 @@ void LoginStart(LoginMode mode)
     // The login gate is the first point where a person can type a
     // credential: the boot self-test credential must be gone by now.
     AuthEndBootSelfTestWindow();
+    AuthEndAutologinDesktop();
     ShellConfigSealBootSeeds(); // no-op after boot; backstop if boot order changes (opus-sec-authz:1)
     EndChangeStage();
     // Nothing typed or highlighted on the desktop waits behind the gate for

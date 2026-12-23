@@ -32,6 +32,7 @@ add_dependencies(everything duetos-kernel-rust-rust)
 '''
 FAKE_CARGO = '''#!/bin/sh
 echo run >> "$CARGO_LOG"
+echo "$CARGO_NET_RETRY" > "$CARGO_LOG.retry"
 mkdir -p "$CARGO_TARGET_DIR/x86_64-unknown-none/release"
 echo lib > "$CARGO_TARGET_DIR/x86_64-unknown-none/release/libduetos_kernel_rust.a"
 '''
@@ -77,6 +78,8 @@ class RustCheckStep(unittest.TestCase):
         code, out, _, cargo = self.build()
         self.assertEqual((code, cargo), (0, 1), out)
         self.assertIn("check-rust-ffi: PASS", out)
+        # Every build downloads the crates anew; cargo's default is 3 retries.
+        self.assertEqual((self.tmp / "cargo.log.retry").read_text().strip(), "10")
 
         code, out, steps, cargo = self.build()
         self.assertEqual((code, cargo, steps), (0, 0, []), "a build without a change runs steps")

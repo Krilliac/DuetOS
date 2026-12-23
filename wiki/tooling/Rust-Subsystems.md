@@ -67,9 +67,10 @@ The repository now has one shared Rust foundation **and actual Rust subsystem co
 - `/Cargo.lock` is tracked so dependency resolution is reproducible; CMake
   invokes cargo with `--locked`. This freezes package selection but is **not**
   an offline or hermetic dependency source: a clean Cargo home may still fetch
-  the registry index and crates. Use a previously populated cache for offline
-  builds; a separately reviewed vendored-source policy is still required before
-  the Rust build can be called network-independent.
+  the registry index and crates. The kernel's Cargo step starts with an empty
+  home every time, so it always downloads them (with 10 retries). A separately
+  reviewed vendored-source policy is still required before the Rust build can be
+  called network-independent.
 - `/.cargo/config.toml` selects `x86_64-unknown-none` and the `build-std`
   knobs needed by freestanding crates.
 - `/kernel/rust/` is the single Rust staticlib link unit. Subsystem crates are

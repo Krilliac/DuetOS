@@ -1104,6 +1104,7 @@ State g_login = {};
 
 void EndChangeStage() {}
 void AuthEndBootSelfTestWindow() {}
+void AuthEndAutologinDesktop() {}
 void ShellConfigSealBootSeeds() {}
 AuthSessionSnapshot AuthCurrentSession()
 {

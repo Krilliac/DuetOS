@@ -70,6 +70,7 @@ profile="$1"; dir="$2"
   echo "[smoke] bringup-complete"
   [[ -n "${STUB_EXTRA_D:-}" ]] && echo "${STUB_EXTRA_D}"
 } > "${dir}/bochs-${profile}.log"
+echo "limit=${DUETOS_TIMEOUT:-none}" > "${STUB_LIMIT_FILE:-/dev/null}"
 exit "${STUB_RC_D:-0}"
 """
 
@@ -94,6 +95,7 @@ def run(case_env: dict[str, str]) -> tuple[int, str]:
         env["PATH"] = str(stubs) + os.pathsep + env.get("PATH", "")
         env["DUETOS_DIFF_PROFILE_SCRIPT"] = str(stubs / "profile.sh")
         env["DUETOS_DIFF_BOCHS_SCRIPT"] = str(stubs / "bochs.sh")
+        env.pop("DUETOS_BOCHS_TIMEOUT", None)
         env.update(case_env)
         p = subprocess.run(
             ["bash", str(SCRIPT), "bringup", str(bindir)],
@@ -108,6 +110,7 @@ SLEEP = "[smoke] sleeping ticks=0x0000000000000064"
 BLOCK_WHOLE = "[block] registered name=raid_st0 handle=0x4 gen=0x1 writable=yes"
 KLOG = "[t=76281.421ms] [D] arch/timer : tick   val=0x1ce8 (7400)"
 MARKER = "[boot] >>> SmokeProfileSleepAndExit"
+SPAWN = '[ring3] elf spawn name="/bin/netd_probe" pid=0xb entry=0x400080 stack_top=0x7ffff000'
 
 CASES = [
     ("all rows agree", {}, 0),
@@ -138,6 +141,12 @@ CASES = [
      {"STUB_EXTRA_A": MARKER + "\\n" + BLOCK_WHOLE,
       "STUB_EXTRA_B": "[block] registered name=" + MARKER + "\\nraid_st0 handle=0x4 gen=0x1 writable=yes",
       "STUB_EXTRA_C": "[block] registered " + MARKER + "\\nname=raid_st0 handle=0x4 gen=0x1 writable=yes"}, 0),
+    # The same for the spawn line, which lands behind the blank of a user program's unfinished line (2026-12-22, row C).
+    ("spawn line behind a fragment that ends in a blank -> 0",
+     {"STUB_EXTRA_A": SPAWN, "STUB_EXTRA_B": SPAWN,
+      "STUB_EXTRA_C": "[duet-pkg] writing " + SPAWN + "\\n/tmp/selftest.toml.part" + KLOG + "\\n"}, 0),
+    ("spawn line really missing on C -> 2",
+     {"STUB_EXTRA_A": SPAWN, "STUB_EXTRA_B": SPAWN, "STUB_EXTRA_C": "[duet-pkg] writing /tmp/selftest.toml.part"}, 2),
     ("boot marker really missing on A -> 2",
      {"STUB_EXTRA_A": "[guard] ALLOW kind=pe",
       "STUB_EXTRA_B": MARKER, "STUB_EXTRA_C": MARKER}, 2),
@@ -166,6 +175,13 @@ def main() -> int:
         if rc != want:
             bad += 1
             print(out[-1500:])
+    # The advisory row cannot pass yet, so it must not use up the job's time: its limit is its own, not the matrix's.
+    with tempfile.TemporaryDirectory() as tmp:
+        limit = Path(tmp) / "limit"
+        run({"STUB_LIMIT_FILE": str(limit), "DUETOS_TIMEOUT": "480"})
+        got = limit.read_text(encoding="utf-8").strip()
+    print(f"{'ok' if got == 'limit=90' else 'FAIL'}: bochs row has its own time limit: {got}")
+    bad += got != "limit=90"
     if bad:
         return 1
     print(f"diff-boot rc contract: {len(CASES)} cases ok")

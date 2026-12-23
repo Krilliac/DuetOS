@@ -563,9 +563,9 @@ All write-side FAT operations are admin-gated.
 
 | Command | Synopsis | Notes |
 |---|---|---|
-| `reboot` | Reset the machine (admin, no confirm) | |
+| `reboot` | Reset the machine (signed in at the machine, or admin; no confirm) | |
 | `halt` | Stop the CPU (admin, no confirm) | |
-| `shutdown`, `poweroff` | ACPI soft-off via `_S5` (admin) | Halts on fallback |
+| `shutdown`, `poweroff` | ACPI soft-off via `_S5` (signed in at the machine, or admin) | Halts on fallback |
 | `slotinfo` | Print A/B boot-slot state (active, pending, tries) | Read-only, no gate |
 | `bootslot <sub>` | Administer the A/B kernel layout | `install <a\|b> <kernel-path>` stages a kernel into a slot and sets it pending; `rollback` restores the previous active slot; `force-fail` (test-only) zeroes the pending slot's tries and reboots to exercise rollback. State persists to `/boot/duetos-slot.cfg` (FAT32). State-changing subcommands gate on admin; bare `bootslot` prints usage |
 | `pkg <sub>` | Installed packages, and single files checked against a SHA-256 | `list`, `info`, `verify`, `pin`, `unpin`, `remove`, `demo-seed`, `install <src> <sha256> <dest>`, `verify-file <path> <sha256>`. All but `list`, `info` and `verify` need an admin line and `kCapPkgInstall`. See [Duet-Pkg](../tooling/Duet-Pkg.md) |

@@ -16748,7 +16748,7 @@ Both the modulus and the exponent must be non-negative, minimally encoded, and n
 An unattended boot of any staged ISO, release media included, must land on the login gate. `boot/grub/grub.cfg` defaults to entry 9 (the Duet desktop, login-gated) instead of entry 11 (the Duet autologin desktop). Harnesses that need a composed desktop select an autologin boot explicitly: run.sh sidecars (`DUETOS_SMOKE_PROFILE`, `DUETOS_EXTRA_CMDLINE`, `DUETOS_AUTOLOGIN=1`), screenshot-theme.sh's own `set default=`, and screenshot.sh's `DUETOS_GRUB_ENTRY` (Home, then N down-arrows). Rules out making an autologin entry the default for screenshot convenience. Enforced by `tools/test/test-grub-default-entry-contract.py` (ctest `grub_default_entry_contract`, CI host structural contracts). Still open: the kernel honours `autologin=1` in every build flavour.
 
 ### Desktop authority follows the shell; per-user desktop state is bound to an auth session, not an account name (2026-12-13, lane w3s-e3)
-Settings REBOOT/SHUTDOWN, the RTC and NTP controls, and every Files FAT32 mutation require `AuthLocalConsoleIsAdmin`, the same rule as the shell's reboot/shutdown and FAT mutators. A COM1 or drsh admin session grants the desktop nothing. The timezone stays open to every user, because it is a display offset (as in Windows). Rejected alternative: a power right for any local user. The per-user desktop state belongs to the session-slot generation it was bound to. It is cleared at gate admission (except a same-session unlock) and by `LoginDesktopFollowSession` on desktop use when a shell `su` / `login` replaced the session. Rejected alternatives: comparing the admitted account name with the last owner, which lets an `su` in between leak both ways; and hooks inside AuthLoginOn / AuthLogout, which run with and without the compositor lock. Notes documents are per user, named by FNV-1a 32 of the account name, because a name may contain '/', '\\' or ':'.
+(Superseded for REBOOT/SHUTDOWN on 2026-12-22, see the entry at the end.) Settings REBOOT/SHUTDOWN, the RTC and NTP controls, and every Files FAT32 mutation require `AuthLocalConsoleIsAdmin`, the same rule as the shell's reboot/shutdown and FAT mutators. A COM1 or drsh admin session grants the desktop nothing. The timezone stays open to every user, because it is a display offset (as in Windows). Rejected alternative: a power right for any local user. The per-user desktop state belongs to the session-slot generation it was bound to. It is cleared at gate admission (except a same-session unlock) and by `LoginDesktopFollowSession` on desktop use when a shell `su` / `login` replaced the session. Rejected alternatives: comparing the admitted account name with the last owner, which lets an `su` in between leak both ways; and hooks inside AuthLoginOn / AuthLogout, which run with and without the compositor lock. Notes documents are per user, named by FNV-1a 32 of the account name, because a name may contain '/', '\\' or ':'.
 
 ### netd multiplexes clients by polling, with an idle timeout and a half-close send budget (2026-12-13, lane w3s-e6)
 netd multiplexes clients by polling SYS_SOCKET_OP POLL_EVENTS (14, `DUET_SOCKOP_POLL_EVENTS` in `duet/syscall.h`). It parks in a blocking accept when it has no client, polls every 10 ms otherwise, closes a client after 30 s idle and caps clients at 4. It does not add a native per-socket recv-timeout op, because native socket op numbers are permanent ABI; a real blocking multi-socket wait should replace the poll instead (GAP in netd.c). `SocketPollEvents` (`kernel/net/socket.cpp`) reports `FD_WRITE` independently of `FD_CLOSE` on wire-TCP `CloseWait` (where `SendFreeBytes` stays positive until local `SHUT_WR` or `Closed`), so half-closed peers with send-buffer room get their echo regardless of bytes previously pushed; netd retains the 8192-byte fallback budget (well below the 32768-byte TCB send buffer) if `FD_CLOSE` ever arrives without `FD_WRITE`.
@@ -20985,3 +20985,23 @@ Ruled out:
 - Making `QuotaRelease` cap: its `UnderflowBlocked` finds accounting bugs.
 - Reading the usage and then releasing: two shrinks between the two steps ask
   for the same blocks and one refund is lost.
+
+## 2026-12-22: whoever is signed in at the machine may restart it and shut it down
+
+Owner decision. Restart and Shut down in the menus and in Settings, and the
+shell's `reboot` / `shutdown` / `poweroff`, ask `AuthLineMayPower`: a session
+opened at the machine, used from its own keyboard or mouse, is enough,
+whatever its role. That person can already reach the power button, which has
+never asked. A COM1 or drsh line needs an Admin session of its own, and a
+desktop event that came over drsh counts as that line. `halt` stays
+admin-only. This replaces the 2026-12-13 rule (admin only).
+
+An `autologin=1` desktop has no session. On lab kernels, the only ones that
+honour it, it counts as signed in until the first session change or login gate.
+
+Ruled out:
+
+- Treating "no session" as allowed in general: a task on the Local line would
+  pass while the login gate is up.
+- Letting the GUI fuzzer keep the new right: `gui-fuzz=` boots call
+  `AuthRestrictPowerToAdmin`, so a random click cannot end the run.

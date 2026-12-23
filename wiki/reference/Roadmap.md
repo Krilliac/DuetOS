@@ -1400,6 +1400,15 @@ profiler have landed — see [Live Updates](../tooling/Live-Updates.md) and
   trailing `Fat32EntryAtSlot` for the caller's entry. One resolved
   `RecordLoc` passed down the nested calls would remove the repeats.
 
+### exFAT - files above 65536 clusters cannot always be resized (open)
+
+`kMaxChainClusters` limits growing, a shrink whose result is still longer,
+and every resize of a contiguous file (it is converted to a chain first).
+All of them refuse without writing. Loops are found by the cycle check in
+`FindChainEnd`, so the limit could become the volume's cluster count.
+Freeing a very long chain also writes cluster by cluster under the volume
+lock; batch those writes first.
+
 ### FAT32 - an append costs more the longer the file is (open)
 
 - `AppendAtLoc` (`fat32_write.cpp`) finds the tail by walking the chain from the
@@ -1438,7 +1447,7 @@ profiler have landed — see [Live Updates](../tooling/Live-Updates.md) and
 
 ### diff-boot-smoke: Bochs row D (added 2026-12-19)
 
-- The QEMU rows A-C of `tools/test/diff-boot-smoke.sh` gate the job. The Bochs row D (`bochs-smoke.sh`) is advisory because on main it logs no `[smoke]` sentinels, so its canonical set is empty. Fix the Bochs serial capture (or the profile's Bochs path), then flip row D to `advisory=0` in the `ROWS` table and in `tools/test/test-diff-boot-gate-contract.py`. Exit: row D rc=0 with a canonical set equal to rows A-C on 10 consecutive main runs. Delete this item.
+- The QEMU rows A-C of `tools/test/diff-boot-smoke.sh` gate the job. The Bochs row D (`bochs-smoke.sh`) is advisory because the kernel cannot finish a boot there. The start-up faults are fixed (2026-12-22: Bochs 2.7 in CI exited on an unknown `$TERM`; 2.8 also aborted without a sound card), and the kernel now runs until `AcpiInit`, which panics with "no ACPI RSDP tag": SeaBIOS as packaged by Ubuntu provides no ACPI tables under Bochs. Of the ROMs in Ubuntu's `bochsbios` 2.8, `BIOS-bochs-latest` triple-faults before GRUB and `BIOS-bochs-legacy` stops at GRUB's graphics mode. Find a ROM that boots and provides ACPI, and shorten the run (the debug kernel needs about 6 minutes to reach `AcpiInit`; the row is cut after `DUETOS_BOCHS_TIMEOUT`, 90 s), then flip row D to `advisory=0` in the `ROWS` table and in `tools/test/test-diff-boot-gate-contract.py`. Exit: row D rc=0 with a canonical set equal to rows A-C on 10 consecutive main runs. Delete this item.
 
 ### CI: gate publish-rolling on gfx-clean-smoke (added 2026-12-19)
 

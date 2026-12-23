@@ -417,8 +417,9 @@ on two APs: every CPU must run a periodic pass and consume a forced one,
 and a busy AP must pull a task from a busier peer.
 `sched-wakeidle-selftest` wakes a task from a busy CPU up to 60 times; of the
 wakes that had an idle CPU to go to, all but one in ten (at least one)
-must take it. It SKIPs below 3 CPUs, or when fewer than 5 wakes had an
-idle CPU.
+must take it. A wake that misses the idle CPU is not judged when that CPU
+got other work in the meantime (`raced=`). It SKIPs below 3 CPUs, or when
+fewer than 5 wakes had an idle CPU.
 `sched-tickpass-selftest` pins one hog to a CPU and expects almost no
 tick passes, then adds a second and expects an even split.
 `sched-yieldrest-selftest` lets one unpinned task poll with `SchedYield`

@@ -227,6 +227,8 @@ function(duetos_add_rust_staticlib)
                 --unset=CARGO_TARGET_X86_64_UNKNOWN_NONE_LINKER
                 --unset=CARGO_TARGET_X86_64_UNKNOWN_NONE_RUSTFLAGS
                 "CARGO_HOME=${cargo_home}"
+                # The new home has no crates: ride out a short network failure.
+                "CARGO_NET_RETRY=10"
                 "CARGO_TARGET_DIR=${target_dir}"
                 "RUSTUP_TOOLCHAIN=${DUETOS_RUST_TOOLCHAIN}"
                 "${DUETOS_CARGO_EXE}" build

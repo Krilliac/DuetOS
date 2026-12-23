@@ -777,13 +777,40 @@ class AuthChannelBindingContract(unittest.TestCase):
             # Rescan outcome (granted / refused) to expect.
             "apps/devicemgr.cpp": 3,
             "core/boot_tasks.cpp": 1,
-            # MenuReboot, MenuShutdown (w3s-e3 E-S6), and case 63 DEBUGGER.
-            "core/menu_dispatch.cpp": 3,
+            # Case 63 DEBUGGER. MenuReboot / MenuShutdown use
+            # AuthLocalConsoleMayPower (test_power_gates below).
+            "core/menu_dispatch.cpp": 1,
             "drivers/video/desktop_icons.cpp": 1,
         }
         for rel, count in sites.items():
             src = (KERNEL_DIR / rel).read_text(encoding="utf-8")
             self.assertEqual(src.count("duetos::core::AuthLocalConsoleIsAdmin()"), count, rel)
+
+    def test_power_gates(self) -> None:
+        # Reboot / shut down: whoever is signed in at the machine, or an admin
+        # on the line that owns the session. Every UI and shell path asks it.
+        for rel, fns in {
+            "core/menu_dispatch.cpp": ("void MenuReboot()", "void MenuShutdown()"),
+            "apps/settings.cpp": ("bool PowerActionAllowed()",),
+        }.items():
+            src = (KERNEL_DIR / rel).read_text(encoding="utf-8")
+            for fn in fns:
+                self.assertEqual(body(src, fn).count("duetos::core::AuthLocalConsoleMayPower()"), 1, fn)
+        dispatch = (KERNEL_DIR / "shell/shell_dispatch.cpp").read_text(encoding="utf-8")
+        for name in ("REBOOT", "SHUTDOWN"):
+            self.assertEqual(dispatch.count(f'if (!RequirePowerRight("{name}"))'), 1, name)
+        # `halt` only parks a CPU: no user action, still admin.
+        self.assertEqual(dispatch.count('if (!RequireAdmin("HALT"))'), 1)
+        # The random-click fuzzer must not switch the machine off.
+        fuzz = (KERNEL_DIR / "security/gui_fuzz.cpp").read_text(encoding="utf-8")
+        self.assertIn("AuthRestrictPowerToAdmin();", fuzz)
+        # An autologin desktop counts as signed in on lab kernels only.
+        mark = body(AUTH, "void AuthMarkAutologinDesktop()")
+        self.assertIn("if constexpr (kLabBuild)", mark)
+        self.assertIn("g_autologin_desktop = false;", body(AUTH, "void SessionChangedLocked()"))
+        login = (KERNEL_DIR / "security/login.cpp").read_text(encoding="utf-8")
+        start = body(login, "void LoginStart(LoginMode mode)")
+        self.assertLess(start.index("AuthEndAutologinDesktop();"), start.index("LoginActiveStore(true);"))
 
     def test_devicemgr_eject_and_rescan_are_local_admin_gated(self) -> None:
         # Device Manager has two privileged entry points, the RSCN and EJECT

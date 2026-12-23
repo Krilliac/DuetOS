@@ -142,6 +142,7 @@ inline bool StrEq(const char* a, const char* b)
 #include "as_shell_line_channel.inc"
 #include "as_shell_line_is_admin.inc"
 #include "as_require_admin.inc"
+#include "as_require_power_right.inc"
 
 // Lease owner state (shell_security.cpp) and a stand-in for the kernel's
 // ClearShellElevation, whose lease-dropping half needs the process authority
@@ -493,6 +494,69 @@ void TestLineBoundAdminGates()
         EXPECT_EQ(sh::g_as_console.find("DENIED: AS-PROBE REQUIRES ADMIN") != std::string::npos, !c.shell_admin);
     }
     SetLine(AuthChannel::Local);
+}
+
+// Restart / shut down (AuthLineMayPower, RequirePowerRight): any session opened
+// at the machine on its own line, or an admin on the line that owns the
+// session. An autologin desktop has no session and counts until the first
+// session change or login gate; the restriction switch puts admin back.
+void TestPowerRights()
+{
+    using namespace duetos::core;
+    namespace shp = duetos::core::shell::internal;
+    constexpr AuthChannel kLines[] = {AuthChannel::Local, AuthChannel::Serial, AuthChannel::Remote};
+    for (const char* user : {"as_admin", "as_user"})
+    {
+        const bool admin = std::strcmp(user, "as_admin") == 0;
+        for (AuthChannel session : kLines)
+        {
+            ResetWithAccounts();
+            EXPECT_TRUE(LoginAs(user, admin ? kAdminPw : kUserPw, session));
+            for (AuthChannel line : kLines)
+            {
+                const bool want = line == session && (admin || line == AuthChannel::Local);
+                SetLine(line);
+                EXPECT_EQ(AuthLineMayPower(line), want);
+                shp::g_as_console.clear();
+                shp::g_as_last_exit = 0;
+                EXPECT_EQ(shp::RequirePowerRight("AS-POWER"), want);
+                EXPECT_EQ(shp::g_as_last_exit, want ? 0 : 1);
+                // The refusal names what is missing on this line.
+                const char* why = line == AuthChannel::Local ? "DENIED: AS-POWER IS FOR SOMEONE SIGNED IN"
+                                                             : "DENIED: AS-POWER REQUIRES ADMIN";
+                EXPECT_EQ(shp::g_as_console.find(why) != std::string::npos, !want);
+            }
+            EXPECT_EQ(AuthLocalConsoleMayPower(), session == AuthChannel::Local);
+        }
+    }
+    SetLine(AuthChannel::Local);
+
+    ResetWithAccounts();
+    AuthLogout();
+    AuthEndAutologinDesktop();
+    EXPECT_FALSE(AuthLocalConsoleMayPower());
+    AuthMarkAutologinDesktop();
+    EXPECT_TRUE(AuthLocalConsoleMayPower());
+    EXPECT_FALSE(AuthLineMayPower(AuthChannel::Serial));
+    EXPECT_FALSE(AuthLineMayPower(AuthChannel::Remote));
+    AuthEndAutologinDesktop(); // the login gate went up
+    EXPECT_FALSE(AuthLocalConsoleMayPower());
+
+    AuthMarkAutologinDesktop();
+    EXPECT_TRUE(LoginAs("as_user", kUserPw, AuthChannel::Serial));
+    EXPECT_FALSE(AuthLocalConsoleMayPower());
+    AuthLogout();
+    EXPECT_FALSE(AuthLocalConsoleMayPower());
+
+    // Last: the restriction lasts until reboot.
+    AuthMarkAutologinDesktop();
+    AuthRestrictPowerToAdmin();
+    EXPECT_FALSE(AuthLocalConsoleMayPower());
+    EXPECT_TRUE(LoginAs("as_user", kUserPw, AuthChannel::Local));
+    EXPECT_FALSE(AuthLocalConsoleMayPower());
+    AuthLogout();
+    EXPECT_TRUE(LoginAs("as_admin", kAdminPw, AuthChannel::Local));
+    EXPECT_TRUE(AuthLocalConsoleMayPower());
 }
 
 // The installer gate reads the session once: a logout + login of a COM1
@@ -974,6 +1038,7 @@ int main()
     TestLogoutRequiresSessionOwner();
     TestLogoutIfGenerationEndsOnlyTheCheckedSession();
     TestLogoutSparesASessionOpenedAfterTheCheck();
+    TestPowerRights();
     EXPECT_EQ(g_lock_contract_violations.load(), u64{0});
     return ::duetos_host_test::finish_main("tests/host/test_auth_snapshot_as.cpp");
 }

@@ -5780,6 +5780,9 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
     else
     {
         SerialWrite("[boot] autologin=1 — skipping login gate\n");
+        // No session opens here, but the person at the desktop may still
+        // restart and shut down.
+        duetos::core::AuthMarkAutologinDesktop();
     }
 }
 

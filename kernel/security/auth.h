@@ -247,6 +247,41 @@ constexpr bool AuthSnapshotAdminOnLine(const AuthSessionSnapshot& snapshot, Auth
 /// AuthCurrentSession.
 bool AuthLocalConsoleIsAdmin();
 
+/// The rule for restarting and shutting down: whoever is signed in at the
+/// machine may, admin or not (they can reach its power button). A session
+/// opened over COM1 or drsh gives the Local line nothing, and a COM1 or drsh
+/// line still needs an Admin session of its own. `autologin_desktop`: the
+/// desktop was opened by `autologin=1` with no session at all. `admin_only`:
+/// AuthRestrictPowerToAdmin ran.
+constexpr bool AuthSnapshotMayPowerOnLine(const AuthSessionSnapshot& snapshot, AuthChannel line, bool autologin_desktop,
+                                          bool admin_only)
+{
+    if (AuthSnapshotAdminOnLine(snapshot, line))
+        return true;
+    if (admin_only || line != AuthChannel::Local)
+        return false;
+    return snapshot.active ? AuthSnapshotOwnedByLine(snapshot, line) : autologin_desktop;
+}
+
+/// AuthSnapshotMayPowerOnLine for the current session. Task context; takes the
+/// auth lock once.
+bool AuthLineMayPower(AuthChannel line);
+
+/// AuthLineMayPower for desktop actions, on the line AuthLocalConsoleIsAdmin
+/// uses (Remote while a drsh desktop event is dispatched). A locked session is
+/// still active: call it only from input that the login gate holds back.
+bool AuthLocalConsoleMayPower();
+
+/// Boot: `autologin=1` opened the desktop without a session. No-op unless this
+/// is a lab kernel (kLabBuild). Ends for good at the first session change or
+/// login gate.
+void AuthMarkAutologinDesktop();
+void AuthEndAutologinDesktop();
+
+/// One-way until reboot: restarting and shutting down need an admin again. For
+/// the GUI fuzzer, whose random clicks must not switch the machine off.
+void AuthRestrictPowerToAdmin();
+
 /// Per-task input channel. A kernel task that runs shell lines for a
 /// non-local input (a drsh session task: Remote, the serial pump or a line
 /// COM1 edited: Serial) binds its task id for the duration of the line, so a
