@@ -2456,8 +2456,18 @@ i64 TruncateAtLoc(const Volume* v, const RecordLoc& loc, u64 new_size)
     // written: on a read error nothing changes (cutting the chain would leak
     // the tail without the release ever knowing where it starts).
     u32 first_to_free = 0x0FFFFFFFu;
-    if (ReadFatLink(*v, cluster, &first_to_free) == FatLink::Error)
+    const FatLink cut = ReadFatLink(*v, cluster, &first_to_free);
+    if (cut == FatLink::Error)
         return -1;
+    // A tail that leads back into the kept part would free clusters the file
+    // still has. Only a loop makes a chain longer than the volume.
+    u32 behind = first_to_free;
+    u64 length = keep_clusters;
+    for (FatLink link = cut; link == FatLink::Next; link = ReadFatLink(*v, behind, &behind))
+    {
+        if (++length > data_clusters)
+            return -1;
+    }
     // W size -> F -> W FAT[last kept] = EOC -> [Fat32ReleaseChain: F -> zero
     // the tail -> F -> discard]. The middle flush keeps a durable cut from
     // landing without the durable size (a size past the end of the chain).
