@@ -816,7 +816,7 @@ void CmdScript(u32 argc, char** argv)
     {
         static_assert(duetos::fs::kTmpFsContentMax == 512, "the message names the limit");
         ShellSetExit(1);
-        ConsoleWriteln("SCRIPT: OUTPUT TOO LARGE (MAX 512 BYTES), LOG NOT WRITTEN");
+        ConsoleWriteln("SCRIPT: COMMAND RAN, OUTPUT TOO LARGE (MAX 512 BYTES), LOG NOT WRITTEN");
         return;
     }
     if (!duetos::fs::TmpFsWrite(leaf, capbuf, cap_used))

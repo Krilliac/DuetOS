@@ -513,7 +513,7 @@ void TestScriptLogNeverCuts()
         else
         {
             EXPECT_TRUE(g_logs.empty());
-            EXPECT_TRUE(g_screen == "SCRIPT: OUTPUT TOO LARGE (MAX 512 BYTES), LOG NOT WRITTEN\n");
+            EXPECT_TRUE(g_screen == "SCRIPT: COMMAND RAN, OUTPUT TOO LARGE (MAX 512 BYTES), LOG NOT WRITTEN\n");
             EXPECT_EQ(g_exit, 1);
         }
     }
