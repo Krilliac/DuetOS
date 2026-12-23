@@ -11676,6 +11676,8 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/shell/shell_script.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/shell/shell_depth.cpp"
 )
+host_kernel_function(shell_script_depth shell/shell_interrupt.cpp "bool ShellInterruptRequested" ssd_interrupt_requested)
+host_kernel_function(shell_script_depth shell/shell_extra.cpp "void CmdPause" ssd_cmd_pause)
 # drsh ends a running command when its session stops or the peer closes.
 add_host_test(shell_drsh_stop)
 target_compile_definitions(test_shell_drsh_stop PRIVATE DUETOS_HOST_TEST=1)
@@ -14850,6 +14852,7 @@ host_kernel_function(shell_pipeline_interrupt shell/shell_dispatch.cpp "void Kil
 host_kernel_function(shell_pipeline_interrupt shell/shell_dispatch.cpp "bool DrainPipeToBufferOrConsole" spi_drain)
 host_kernel_function(shell_pipeline_interrupt shell/shell_dispatch.cpp "void WaitForPipelineChildren" spi_wait)
 host_kernel_function(shell_pipeline_interrupt shell/shell_dispatch.cpp "void ExecuteMultiAbiPipeline" spi_execute)
+host_kernel_function(shell_pipeline_interrupt shell/shell_extra.cpp "void CmdScript" spi_cmd_script)
 
 # n-audit-screen: the whole shipped framebuffer.cpp over exact-size surfaces
 # (framebuffer_surface_fixture.h), with the shipped DesktopCompose and image

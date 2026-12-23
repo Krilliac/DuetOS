@@ -82,8 +82,9 @@ the dispatcher (`RequireAdmin`).
   - GAP: `mkfs`, `install`, `fstrim`, `bench sched` (three windows of at most
     60 s), a TCP connect (10 s), a name lookup (3 s) and the bounded waits of
     `ping`, `ntp`, `dhcp`, `wifi`, `net up` and `net test` do not check. A
-    client of drsh cannot send a Ctrl+C; a command that streams a file ends
-    when the server stops the session or the client closes the connection.
+    client of drsh cannot send a Ctrl+C; what polls for it (`pause`, `sleep`,
+    `watch`, `repeat`, script loops, streaming commands) ends when the server
+    stops the session or the connection is reset.
 - `echo TEXT > /tmp/out` and `echo TEXT >> /tmp/out` write to a tmpfs file.
   Only `echo` supports redirection; use `script` to capture another command's
   output.
@@ -324,7 +325,10 @@ look a bare path (`/BIG.TXT`) up on FAT32 volume 0 first. The others, and
 A file on an exFAT, ext4 or NTFS volume whose metadata claims more bytes than
 the whole device holds is refused unread (`FILE CLAIMS MORE THAN ITS DEVICE
 HOLDS`, `$?` = 1). `base64 -d` refuses an incomplete group and anything after
-the padded one.
+the padded one; empty or blank-only input decodes to nothing (`$?` = 0).
+
+`script` stores what the command printed only if all of it fits the 512-byte
+`/tmp` file; otherwise it writes no log and sets `$?` to 1.
 
 ## Filesystem (write)
 

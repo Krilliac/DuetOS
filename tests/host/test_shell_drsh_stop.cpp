@@ -11,7 +11,9 @@
 #include "shell/shell_depth.h"
 
 #include <atomic>
+#include <memory>
 #include <thread>
+#include <vector>
 
 using namespace duetos;
 
@@ -102,6 +104,32 @@ void TestStopAndClose()
     EXPECT_EQ(sh::DispatchChainSlotsInUse(), 0u);
 }
 
+// With every chain slot taken nothing is installed, and the hook says so.
+void TestNoFreeSlot()
+{
+    {
+        const sh::DispatchStopHook hook(&RemoteStopRequested, nullptr);
+        EXPECT_TRUE(hook.Installed());
+    }
+    std::vector<std::unique_ptr<sh::DispatchChain>> others;
+    for (u64 key = 100; key < 100 + sh::kDispatchChainSlots; ++key)
+    {
+        t_key = key;
+        others.push_back(std::make_unique<sh::DispatchChain>());
+    }
+    t_key = 99;
+    {
+        const sh::DispatchStopHook hook(&RemoteStopRequested, nullptr);
+        EXPECT_FALSE(hook.Installed());
+    }
+    while (!others.empty())
+    {
+        t_key = 100 + others.size() - 1;
+        others.pop_back();
+    }
+    EXPECT_EQ(sh::DispatchChainSlotsInUse(), 0u);
+}
+
 // A task with no hook (the local console) only sees Ctrl+C.
 void TestLocalUnaffected()
 {
@@ -118,5 +146,6 @@ int main()
 {
     TestStopAndClose();
     TestLocalUnaffected();
+    TestNoFreeSlot();
     return ::duetos_host_test::finish_main("shell_drsh_stop");
 }

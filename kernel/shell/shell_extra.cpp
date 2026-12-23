@@ -795,17 +795,30 @@ void CmdScript(u32 argc, char** argv)
     {
         return;
     }
-    // Capture into a stack buffer sized to the tmpfs slot cap, then
-    // commit in one TmpFsWrite. ConsoleBeginCapture mirrors writes
-    // into our buffer while still emitting them to the live console
-    // — same pattern the pipe operator uses.
-    char capbuf[duetos::fs::kTmpFsContentMax];
+    // Capture into a stack buffer, then commit in one TmpFsWrite. A /tmp
+    // file holds kTmpFsContentMax bytes; the two spare bytes are the capture's
+    // terminator and one byte past the limit, which tells "too large" from
+    // "exactly full". A log is stored in full or not at all.
+    char capbuf[duetos::fs::kTmpFsContentMax + 2];
     duetos::crypto::ScopeWipe wipe_capbuf{capbuf, sizeof(capbuf)};
     u32 cap_used = 0;
-    duetos::drivers::video::ConsoleBeginCapture(capbuf, sizeof(capbuf), &cap_used);
+    if (!duetos::drivers::video::ConsoleBeginCapture(capbuf, sizeof(capbuf), &cap_used))
+    {
+        duetos::drivers::video::ConsoleEndCapture();
+        ShellSetExit(1);
+        ConsoleWriteln("SCRIPT: CONSOLE CAPTURE BUSY, COMMAND NOT RUN");
+        return;
+    }
     Dispatch(cmd);
     const i32 inner = ShellLastExit();
     duetos::drivers::video::ConsoleEndCapture();
+    if (cap_used > duetos::fs::kTmpFsContentMax)
+    {
+        static_assert(duetos::fs::kTmpFsContentMax == 512, "the message names the limit");
+        ShellSetExit(1);
+        ConsoleWriteln("SCRIPT: OUTPUT TOO LARGE (MAX 512 BYTES), LOG NOT WRITTEN");
+        return;
+    }
     if (!duetos::fs::TmpFsWrite(leaf, capbuf, cap_used))
     {
         ShellSetExit(1);

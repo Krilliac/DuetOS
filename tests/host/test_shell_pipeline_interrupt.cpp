@@ -42,13 +42,17 @@ std::vector<std::string> g_ran;           // the lines the command runner got
 std::map<std::string, std::string> g_tmp; // private tmpfs files
 int g_published = 0;
 std::size_t g_last_published = 0;
-bool g_key = false; // a Ctrl+C waits at the keyboard
+bool g_key = false;                        // a Ctrl+C waits at the keyboard
+std::map<std::string, std::string> g_logs; // public tmpfs files (`script`)
+int g_endless_reads = 0;                   // reads of the `endless` program's pipe
+bool g_overran = false;                    // the reader never stopped by itself
 
 struct Pipe
 {
     int read_refs = 1;
     int write_refs = 1;
     std::string data;
+    bool endless = false; // `linuxexec endless` refills it for ever
 };
 std::vector<Pipe> g_pipes;
 
@@ -123,6 +127,11 @@ bool TmpFsWritePrivate(const char* name, const char* bytes, u32 len)
     g_tmp[name] = std::string(bytes, len);
     return true;
 }
+bool TmpFsWrite(const char* name, const char* bytes, u32 len)
+{
+    g_logs[name] = std::string(bytes, len < kTmpFsContentMax ? len : kTmpFsContentMax);
+    return true;
+}
 bool TmpFsUnlink(const char* name)
 {
     return g_tmp.erase(name) != 0;
@@ -151,6 +160,19 @@ i32 PipeAlloc()
 i64 PipeReadKernelTimeout(u32 idx, u8* dst, u64 len, u64)
 {
     Pipe& p = g_pipes.at(idx);
+    if (p.endless)
+    {
+        // Far past any limit: the reader is not going to stop by itself.
+        if (++g_endless_reads > 5000)
+        {
+            g_overran = true;
+            for (Child& c : g_children)
+                c.alive = false;
+            return 0;
+        }
+        std::memset(dst, 'y', static_cast<std::size_t>(len));
+        return static_cast<i64>(len);
+    }
     if (p.data.empty())
         return p.write_refs == 0 ? 0 : kPipeErrWouldBlock;
     const u64 n = len < p.data.size() ? len : p.data.size();
@@ -240,13 +262,34 @@ bool ShellSpawnExternalStage(ShellExternalKind, u32 argc, char** argv, const Spa
     EXPECT_TRUE(argc >= 2u);
     const std::string name = argv[1];
     if (stdio.streams[1].end == StdioPipeEnd::Write)
+    {
         g_pipes.at(stdio.streams[1].pipe_idx).data += name == "flood" ? std::string(3000, 'z') : name + " output\n";
-    g_children.push_back(Child{name, name == "stays", 0});
+        g_pipes.at(stdio.streams[1].pipe_idx).endless = name == "endless";
+    }
+    g_children.push_back(Child{name, name == "stays" || name == "endless", 0});
     *out_pid = 100 + g_children.size() - 1;
     *out_retained_proc = ProcessOf(g_children.size() - 1);
     return true;
 }
 void Dispatch(char* line);
+const char* TmpLeaf(const char* path)
+{
+    return std::strncmp(path, "/tmp/", 5) == 0 ? path + 5 : nullptr;
+}
+bool JoinArgsOrRefuse(const char*, u32 argc, char** argv, u32 first, char* out, u32 cap)
+{
+    std::string joined;
+    for (u32 a = first; a < argc; ++a)
+        joined += (a > first ? std::string(" ") : std::string()) + argv[a];
+    if (joined.size() + 1 > cap)
+        return false;
+    std::memcpy(out, joined.c_str(), joined.size() + 1);
+    return true;
+}
+void WriteU64Dec(u64 v)
+{
+    drivers::video::ConsoleWrite(std::to_string(v).c_str());
+}
 
 namespace
 {
@@ -263,6 +306,8 @@ using drivers::video::ConsoleWriteln;
 #include "spi_wait.inc"
 #include "spi_execute.inc"
 } // namespace
+
+#include "spi_cmd_script.inc"
 
 // The command runner: splits at the first bar like the real Dispatch.
 // `loop` prints until Ctrl+C the way `seq` does, `cat` the way of the commands
@@ -431,6 +476,48 @@ void TestProgramPipeNeverCuts()
     EXPECT_TRUE(g_screen.find("SHELL: PIPE OUTPUT TOO LARGE (MAX 4096 BYTES)") != std::string::npos);
     EXPECT_EQ(g_exit, 1);
 }
+
+// A program that never ends on the left of a builtin: the builtin's buffer
+// fills, the program is ended and the right side does not run.
+void TestEndlessProgramIsEnded()
+{
+    g_endless_reads = 0;
+    g_overran = false;
+    Submit("linuxexec endless | sink", true);
+    EXPECT_FALSE(g_overran);
+    EXPECT_EQ(g_published, 0);
+    EXPECT_EQ(g_exit, 1);
+    EXPECT_TRUE(g_screen == "SHELL: PIPE OUTPUT TOO LARGE (MAX 262144 BYTES), RIGHT SIDE NOT RUN\n");
+}
+
+// `script` stores what a command printed in full, or nothing.
+void TestScriptLogNeverCuts()
+{
+    char cmd[] = "script";
+    char log[] = "/tmp/log";
+    char big[] = "big";
+    for (const int n : {512, 513, 4000})
+    {
+        std::printf("  script /tmp/log big %d\n", n);
+        Reset();
+        g_logs.clear();
+        std::string count = std::to_string(n);
+        char* argv[] = {cmd, log, big, count.data()};
+        CmdScript(4, argv);
+        EXPECT_EQ(drivers::video::capture::ActiveCaptures(), 0u);
+        if (n <= 512)
+        {
+            EXPECT_EQ(g_logs["log"].size(), std::size_t{512});
+            EXPECT_EQ(g_exit, 0);
+        }
+        else
+        {
+            EXPECT_TRUE(g_logs.empty());
+            EXPECT_TRUE(g_screen == "SCRIPT: OUTPUT TOO LARGE (MAX 512 BYTES), LOG NOT WRITTEN\n");
+            EXPECT_EQ(g_exit, 1);
+        }
+    }
+}
 } // namespace
 
 // Ctrl+C asks the chain's stop hook first (shell_depth.cpp): one task here.
@@ -448,5 +535,7 @@ int main()
     TestBuiltinPipe();
     TestExternalPipe();
     TestProgramPipeNeverCuts();
+    TestEndlessProgramIsEnded();
+    TestScriptLogNeverCuts();
     return ::duetos_host_test::finish_main("shell_pipeline_interrupt");
 }

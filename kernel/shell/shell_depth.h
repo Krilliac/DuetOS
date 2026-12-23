@@ -48,8 +48,10 @@ inline constexpr u32 kDispatchChainSlots = 16;
 // kMaxScriptBlockDepth x (ExecuteForBlock 984 + ExecuteRange 184) = 18,688 B
 // (ExecuteIfBlock 280 and ExecuteWhileBlock 232 are smaller).
 // Worst mix at 16: 8 x (2040 + 1056) + 8 x (2040 + 3880) + 18,688 = 90,816 B
-// of the 131,072 B task stack (kKernelStackPages = 32), leaving ~39 KiB for
-// the frames below the shell, the innermost command and interrupts. 16 holds
+// of the 131,072 B task stack (kKernelStackPages = 32), leaving ~39 KiB. On a
+// drsh task ShellChannelService's frame and line / output buffers take about
+// 16.4 KiB of that, so about 23 KiB is left for the other frames below the
+// shell, the innermost command and interrupts. 16 holds
 // the largest legitimate chain: a full pipe (9 frames) under `source` and a
 // wrapper (11).
 inline constexpr u32 kMaxDispatchNesting = 16;
@@ -99,7 +101,8 @@ class DispatchChain
 
 /// Installs a stop hook on the calling task's chain for the object's lifetime
 /// (drsh, around Dispatch). The chain it holds is not a nesting level. When no
-/// chain slot is free nothing is installed; Dispatch then refuses the command.
+/// chain slot is free nothing is installed and Installed() is false: the
+/// caller must not run the command, which nothing could stop.
 /// Task context; used only by the constructing task; `ctx` is borrowed.
 class DispatchStopHook
 {
@@ -108,6 +111,8 @@ class DispatchStopHook
     ~DispatchStopHook();
     DispatchStopHook(const DispatchStopHook&) = delete;
     DispatchStopHook& operator=(const DispatchStopHook&) = delete;
+
+    bool Installed() const { return m_chain.Ok(); }
 
   private:
     DispatchChain m_chain;

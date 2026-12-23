@@ -89,6 +89,9 @@ void ShellInterrupt()
 
 bool ShellInterruptRequested()
 {
+    // A remote session that stopped or lost its peer ends every polling loop.
+    if (shell::internal::ShellChainStopRequested())
+        return true;
     Reader* const r = ReaderOfThisTask();
     if (r != nullptr && r->stopped)
         return true;

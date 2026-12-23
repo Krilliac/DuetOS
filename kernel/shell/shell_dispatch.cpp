@@ -1033,6 +1033,13 @@ bool DrainPipeToBufferOrConsole(u32 pipe_idx, char* dst_buf, u32 dst_cap, u32* o
         {
             for (u32 i = 0; i < got && *out_len < dst_cap; ++i)
                 dst_buf[(*out_len)++] = static_cast<char>(chunk[i]);
+            // Full: the caller refuses this output, and a producer that never
+            // ends would be read for ever. End the children and stop.
+            if (*out_len == dst_cap)
+            {
+                KillPipelineChildren(procs, pids, proc_count, 1);
+                return false;
+            }
         }
         if (echo_console)
         {

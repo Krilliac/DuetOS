@@ -28,8 +28,7 @@
  * that is wiped and freed before the right half runs; the stack holds
  * kInputMax (256) bytes per stage. A pipe carries up to
  * kTmpFsPrivateContentMax (256 KiB); a left half that prints more is
- * refused (OutputTooLarge), never cut. A task killed inside a pipe leaves
- * its buffer and pipe file allocated (nothing reclaims them).
+ * refused (OutputTooLarge), never cut.
  */
 
 namespace duetos::core::shell::internal

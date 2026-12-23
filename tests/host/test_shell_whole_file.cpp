@@ -834,6 +834,14 @@ void CheckWriteErrors()
         EXPECT_TRUE(Has("BASE64: malformed input"));
         EXPECT_EQ(g_exit, 1);
     }
+    for (const char* blank : {"", " \r\n\t\n"})
+    {
+        Reset();
+        Add("/etc/in", blank, Where::Ramfs);
+        Run(sh::CmdBase64, {"base64", "-d", "/etc/in"});
+        EXPECT_TRUE(g_console.empty());
+        EXPECT_EQ(g_exit, 0);
+    }
     Reset();
     Add("/etc/in", "QUJD\nQQ== \r\n", Where::Ramfs);
     Run(sh::CmdBase64, {"base64", "-d", "/etc/in"});

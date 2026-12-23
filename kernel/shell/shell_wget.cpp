@@ -1516,7 +1516,11 @@ void CmdBase64(u32 argc, char** argv)
     if (decode)
     {
         out_len = Base64Decode(src, src_len, stage, stage_cap);
-        if (out_len == 0 && src_len > 0)
+        // Empty or blank-only text decodes to nothing and is not an error.
+        bool blank = true;
+        for (u32 i = 0; blank && i < src_len; ++i)
+            blank = src[i] == ' ' || src[i] == '\t' || src[i] == '\r' || src[i] == '\n';
+        if (out_len == 0 && !blank)
         {
             ShellSetExit(1);
             ConsoleWriteln("BASE64: malformed input (bad char / truncated)");
@@ -1537,8 +1541,8 @@ void CmdBase64(u32 argc, char** argv)
     if (dst_path == nullptr)
     {
         // Print to console.
-        if (ShellPrintBytes(reinterpret_cast<const char*>(stage), out_len) &&
-            (out_len == 0 || stage[out_len - 1] != '\n'))
+        if (ShellPrintBytes(reinterpret_cast<const char*>(stage), out_len) && out_len != 0 &&
+            stage[out_len - 1] != '\n')
             ConsoleWriteChar('\n');
         return;
     }

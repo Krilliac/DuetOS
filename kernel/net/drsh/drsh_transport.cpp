@@ -172,7 +172,7 @@ bool SocketWriteAll(void* opaque, const u8* buf, u32 len)
 bool SocketPeerGone(void* opaque)
 {
     const auto* ctx = reinterpret_cast<const SocketCtx*>(opaque);
-    return ctx == nullptr || ctx->closed || duetos::net::SocketPeerClosed(ctx->socket_idx);
+    return ctx == nullptr || ctx->closed || duetos::net::SocketConnectionGone(ctx->socket_idx);
 }
 
 void SocketCloseTransport(void* opaque)

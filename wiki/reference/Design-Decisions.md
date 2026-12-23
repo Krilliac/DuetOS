@@ -21031,3 +21031,6 @@ Ruled out:
   untrusted volume. The device's sector count is the limit.
 - Trying FAT32 volume 0 first for every command: `source` runs
   `/etc/profile` at boot, and a disk must not be able to supply it.
+- Ending a drsh command on the client's FIN: a half-closed client still reads,
+  so the command's result would be lost. Only a reset or a connection closed in
+  both directions stops it (`SocketConnectionGone`).

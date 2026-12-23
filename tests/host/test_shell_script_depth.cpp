@@ -12,6 +12,7 @@
 #include "log/klog.h"
 #include "shell/shell.h"
 #include "shell/shell_depth.h"
+#include "sched/sched.h"
 #include "shell/shell_internal.h"
 
 #include <cstdio>
@@ -28,6 +29,13 @@ std::vector<std::string> g_ran;
 i32 g_exit = 0;
 std::vector<std::string> g_inner; // what `source inner` runs
 u32 g_blocks = 0;                 // the chain's open script blocks
+bool g_session_gone = false;      // what the drsh stop hook answers
+u32 g_sleeps = 0;
+
+bool SessionGone(void*)
+{
+    return g_session_gone;
+}
 
 void Execute(const std::vector<std::string>& script)
 {
@@ -46,6 +54,21 @@ void Execute(const std::vector<std::string>& script)
     --level;
 }
 } // namespace
+
+namespace duetos::core
+{
+extern bool g_interrupt; // defined below with the Ctrl+C fakes
+}
+
+namespace duetos::sched
+{
+void SchedSleepTicks(u64)
+{
+    // A wait that does not end is broken off so the test can report it.
+    if (++g_sleeps >= 1000u)
+        duetos::core::g_interrupt = true;
+}
+} // namespace duetos::sched
 
 namespace duetos::drivers::video
 {
@@ -67,12 +90,24 @@ void ConsoleWriteln(const char* text)
 namespace duetos::core
 {
 void Log(LogLevel, const char*, const char*, const char*, u32) {}
-bool ShellInterruptRequested()
+// The local console's Ctrl+C state shell_interrupt.cpp reads: no reader task.
+struct Reader
 {
-    return false;
+    bool stopped;
+    bool in_line;
+    bool (*poll)();
+};
+Reader* ReaderOfThisTask()
+{
+    return nullptr;
 }
+bool g_interrupt = false;
+void ShellInterruptTaken() {}
+#include "ssd_interrupt_requested.inc"
 namespace shell::internal
 {
+using drivers::video::ConsoleWriteln;
+#include "ssd_cmd_pause.inc"
 void ShellSetExit(i32 code)
 {
     g_exit = code;
@@ -90,6 +125,10 @@ void Dispatch(char* line)
 {
     g_ran.emplace_back(line);
     g_exit = std::strcmp(line, "false") == 0 ? 1 : 0;
+    if (std::strcmp(line, "drop-session") == 0)
+        g_session_gone = true;
+    if (std::strcmp(line, "pause") == 0)
+        CmdPause();
     if (std::strcmp(line, "source inner") == 0)
         Execute(g_inner);
 }
@@ -174,10 +213,28 @@ void TestDepthCountsAcrossSource()
     EXPECT_EQ(Count("echo first"), 1u); // the outer script's only
     EXPECT_TRUE(g_console == "SCRIPT: BLOCKS NEST DEEPER THAN 16, NOTHING RUN\n");
 }
+// A drsh session that stops ends a `while true` script as a whole, and `pause`.
+void TestStopHook()
+{
+    const sh::DispatchStopHook hook(&SessionGone, nullptr);
+    g_session_gone = false;
+    Run({"while true ; do", "echo body", "drop-session", "echo not-this", "done", "echo after"});
+    EXPECT_EQ(Count("echo body"), 1u);
+    EXPECT_EQ(Count("echo not-this"), 0u);
+    EXPECT_EQ(Count("echo after"), 0u);
+    EXPECT_EQ(Count("true"), 1u);
+
+    g_sleeps = 0;
+    g_session_gone = true;
+    core::shell::internal::CmdPause();
+    EXPECT_EQ(g_sleeps, 0u);
+    g_session_gone = false;
+}
 } // namespace
 
 int main()
 {
+    TestStopHook();
     TestDepthLimit();
     TestDepthCountsAcrossSource();
     return ::duetos_host_test::finish_main("shell_script_depth");

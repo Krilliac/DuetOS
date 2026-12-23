@@ -163,8 +163,7 @@ A private file's body is a heap block of its exact length, up to 256 KiB
 the lock is taken, and wiped and freed after it when the file is overwritten
 or unlinked. A longer body or a failed allocation returns false and nothing
 is cut. Readers take it in pieces with `TmpFsReadAt`, which fails if the file
-changes between two pieces. A task killed between writing and unlinking
-leaves the file and its block allocated.
+changes between two pieces.
 
 ### Why kept separate from ramfs
 
