@@ -1223,9 +1223,11 @@ bool ZeroClusters(const Volume& v, u32 first, u32 count)
 }
 
 // Walk the FAT chain from `first` to its last cluster. Returns false if
-// `first` is not a valid data cluster or the chain is corrupt/too long;
-// otherwise writes the last cluster (whose FAT entry is EOC) to *out_last.
-bool ChainLast(const Volume& v, u32 first, u32* out_last)
+// `first` is not a valid data cluster or the chain is corrupt, too long or
+// too short for `size` bytes; otherwise writes the last cluster (whose FAT
+// entry is EOC) to *out_last. A caller about to write up to `size` relies on
+// the length check: a size read from disk may claim anything.
+bool ChainLast(const Volume& v, u32 first, u64 size, u32* out_last)
 {
     if (!IsValidCluster(v, first))
         return false;
@@ -1240,6 +1242,8 @@ bool ChainLast(const Volume& v, u32 first, u32* out_last)
             return false;
         if (next >= kExfatEocMin)
         {
+            if (size > (static_cast<u64>(step) + 1u) * ClusterBytes(v))
+                return false;
             *out_last = cur;
             return true;
         }
@@ -2270,10 +2274,14 @@ i64 AppendToLoc(Volume* v, const SlotLoc& loc, bool parent_is_root, const void* 
             materialized = true;
             last = first + materialized_clusters - 1u;
         }
-        else if (!ChainLast(*v, first, &last))
+        else if (!ChainLast(*v, first, old_size, &last))
         {
             return -1;
         }
+    }
+    else if (old_size != 0)
+    {
+        return -1; // a size without any cluster
     }
 
     u32 first_added = 0;
@@ -2352,7 +2360,7 @@ i64 TruncateLoc(Volume* v, const SlotLoc& loc, bool parent_is_root, u64 new_size
         }
         u32 first = loc.first_cluster;
         u32 last = 0;
-        if (first >= 2u && !ChainLast(*v, first, &last))
+        if (first >= 2u ? !ChainLast(*v, first, cur, &last) : cur != 0)
         {
             if (materialized)
                 ClearFatRange(*v, loc.first_cluster, materialized_clusters);
