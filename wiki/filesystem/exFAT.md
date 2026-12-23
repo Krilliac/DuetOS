@@ -89,7 +89,7 @@ boot sector first and dispatch by signature.
 | `ExfatFindInRoot(v, name)`  | Look up a root entry by name; returns the cached `DirEntry` or nullptr.     |
 | `ExfatReadAt(v, e, off, out, len)` | Offset-aware read-only access (mirrors `fat32::Fat32ReadAt`); for a volume the caller keeps mounted. Fails closed (-1) on corrupt metadata — nonzero size with no valid first cluster, or a FAT chain that ends before the written part of the file is satisfied — rather than returning something that looks like EOF or a short read. Disk is read only up to ValidDataLength; the rest of the file reads as zeros. |
 | `ExfatWriteInPlace(...)`    | Write `len` bytes at `offset` within an existing root file (FAT chain walk + flush). |
-| `ExfatAppendInRoot(...)`    | Append to a root file, extending the FAT chain, then flush. Append and grow refuse (-1, nothing written) a file whose recorded size its cluster chain does not cover. |
+| `ExfatAppendInRoot(...)`    | Append to a root file, extending the FAT chain, then flush. Resizing refuses (-1, nothing written) a file whose chain loops, is shorter than its recorded size, or has a cluster the bitmap calls free; clusters shared with another file are left to fsck. Clusters behind the size (a power cut during a shrink) are used before new ones. |
 | `ExfatCreateInRoot(...)`    | Create a new root file from a byte buffer, then flush.                      |
 | `ExfatTruncateInRoot(...)`  | Grow / shrink a root file's logical size (zero-fill on grow), then flush.   |
 | `ExfatFindByPath(v, path, out)` | Recursive case-insensitive path lookup across nested subdirectories (depth ≤ 32, cycle-checked, supports both FAT-chained and contiguous `NoFatChain=1` dirs). |
