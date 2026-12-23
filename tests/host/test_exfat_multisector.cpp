@@ -1696,9 +1696,9 @@ void TestNoFlushDeviceProceeds()
     EXPECT_TRUE(ExfatFsck(lay, &why));
 }
 
-// Rewrite ValidDataLength of the first file set in the root cluster, as a
-// writer that preallocates would leave it, and refresh the set checksum.
-bool RawSetValidDataLength(const ExfatLayout& lay, u64 valid)
+// Rewrite an 8-byte stream-extension field of the first file set in the root
+// cluster and refresh the set checksum.
+bool RawSetStreamField(const ExfatLayout& lay, u32 at, u64 value)
 {
     u8* const root = g_disks[lay.handle].bytes.data() +
                      static_cast<std::size_t>(lay.heap_lba + (lay.root_cluster - 2u) * lay.spc) * lay.bps;
@@ -1707,13 +1707,61 @@ bool RawSetValidDataLength(const ExfatLayout& lay, u64 valid)
         u8* const set = root + slot * 32u;
         if (set[0] != kDirEntryFile || set[32] != kDirEntryStreamExt)
             continue;
-        StoreLe64(set + 32u + 0x08u, valid);
+        StoreLe64(set + 32u + at, value);
         const u16 sum = ExfatComputeSetChecksum(set, static_cast<u32>(set[1]) + 1u);
         set[2] = static_cast<u8>(sum & 0xFFu);
         set[3] = static_cast<u8>(sum >> 8);
         return true;
     }
     return false;
+}
+
+// ValidDataLength, as a writer that preallocates would leave it.
+bool RawSetValidDataLength(const ExfatLayout& lay, u64 valid)
+{
+    return RawSetStreamField(lay, 0x08u, valid);
+}
+
+// A size the cluster chain does not cover is damage: growing the file refuses
+// before it writes anything. The size used to be believed. With the bitmap
+// calling a cluster of the file free, the append linked that cluster behind the
+// chain it is part of, and the zeroing of the "unwritten tail" went round the
+// loop for as long as the size said (a fuzz input: 256 TiB, under the lock).
+void TestGrowthRefusesSizeBeyondChain()
+{
+    for (const u64 size : {u64(1025), u64(1) << 26})
+    {
+        for (const bool reuse : {false, true})
+        {
+            ResetDisks();
+            const ExfatLayout lay = BuildExfatDisk(9, 0, 64);
+            Volume vol{};
+            REQUIRE(ExfatRemount(lay, &vol));
+            const std::string data(1024, 'D');
+            REQUIRE(ExfatCreateInRoot(&vol, "SHORT.BIN", data.data(), data.size()) == 1024);
+            const DirEntry* e = ExfatFindInRoot(&vol, "SHORT.BIN");
+            REQUIRE(e != nullptr);
+            if (reuse)
+            {
+                const u32 bit = e->first_cluster - 2u;
+                const std::size_t bitmap =
+                    static_cast<std::size_t>(lay.heap_lba + (lay.bitmap_cluster - 2u) * lay.spc) * lay.bps;
+                g_disks[lay.handle].bytes[bitmap + bit / 8u] &= static_cast<u8>(~(1u << (bit % 8u)));
+            }
+            REQUIRE(RawSetValidDataLength(lay, 700));
+            REQUIRE(RawSetStreamField(lay, 0x18u, size));
+            const std::vector<u8> before = g_disks[lay.handle].bytes;
+
+            REQUIRE(ExfatRemount(lay, &vol));
+            EXPECT_EQ(ExfatAppendInRoot(&vol, "SHORT.BIN", "tail", 4), -1);
+            EXPECT_TRUE(g_disks[lay.handle].bytes == before);
+
+            g_disks[lay.handle].bytes = before;
+            REQUIRE(ExfatRemount(lay, &vol));
+            EXPECT_EQ(ExfatTruncateInRoot(&vol, "SHORT.BIN", size + 600), -1);
+            EXPECT_TRUE(g_disks[lay.handle].bytes == before);
+        }
+    }
 }
 
 // DP-17: bytes past ValidDataLength were never written. They read as zeros
@@ -2103,6 +2151,7 @@ int main()
     TestLandedFailedPublishLeaks(/*mkdir=*/true);
     TestNoFlushDeviceProceeds();
     TestUnwrittenTailReadsAsZeros();
+    TestGrowthRefusesSizeBeyondChain();
     TestContiguousTransfersUseRuns();
     TestRunTransfersAreByteExact();
     TestRunTransferErrors();
