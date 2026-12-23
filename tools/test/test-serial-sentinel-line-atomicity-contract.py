@@ -1518,6 +1518,7 @@ MULTI_WRITE_SENTINELS = (
     ("kernel/drivers/iommu/iommu.cpp", 'arch::SerialWrite(r.has_value() ? "[iommu] legacy-identity bdf="', 1),
     ("kernel/drivers/iommu/iommu.cpp", 'arch::SerialWrite("[iommu] DMA fault vendor=");', 1),
     ("kernel/drivers/storage/ahci.cpp", "arch::SerialWrite(verdict);", 1),
+    ("kernel/drivers/storage/sdhci_pci.cpp", 'arch::SerialWrite(ok ? "[sdhci-pci] PASS name="', 1),
     ("kernel/drivers/iommu/vtd.cpp", 'arch::SerialWrite("[vtd] iommu["); SerialWriteDec(idx);', 1),
     ("kernel/drivers/iommu/vtd.cpp", 'arch::SerialWrite("[vtd] intremap ioapic id=");', 2),
     (
