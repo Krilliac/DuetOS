@@ -31,6 +31,7 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
@@ -63,7 +64,47 @@ std::atomic<u32> g_worker_condvar_waiters{0};
 thread_local bool t_is_worker = false;
 thread_local bool t_woke_from_condvar = false;
 thread_local bool t_locked_inner_under_lane = false;
-thread_local std::vector<const void*> t_held_locks;
+
+// Locks this thread holds, oldest first. A fixed array on purpose: with
+// mingw-w64 (emutls + winpthreads) a thread_local destructor can run after the
+// thread's TLS block is gone. The std::vector that used to live here made this
+// test abort with STATUS_HEAP_CORRUPTION (0xc0000374) in 40 of 40 runs.
+struct HeldLocks
+{
+    static constexpr std::size_t kCap = 16;
+    const void* items[kCap];
+    std::size_t count;
+
+    void Clear() { count = 0; }
+    bool Empty() const { return count == 0; }
+    bool Contains(const void* lock) const { return std::find(items, items + count, lock) != items + count; }
+    bool HoldsOnly(const void* lock) const { return count == 1 && items[0] == lock; }
+    void Push(const void* lock)
+    {
+        if (count == kCap)
+        {
+            std::fprintf(stderr, "FAIL: a thread holds more than %zu locks\n", kCap);
+            std::abort();
+        }
+        items[count++] = lock;
+    }
+    // Drops the newest entry for `lock`; does nothing when it is not held.
+    void Remove(const void* lock)
+    {
+        for (std::size_t i = count; i > 0; --i)
+        {
+            if (items[i - 1] == lock)
+            {
+                std::copy(items + i, items + count, items + i - 1);
+                --count;
+                return;
+            }
+        }
+    }
+};
+static_assert(std::is_trivially_destructible_v<HeldLocks>,
+              "host-test thread_local must be trivially destructible (mingw emutls heap corruption)");
+thread_local HeldLocks t_held_locks = {};
 
 // Deterministic race-test choreography state (Test 1).
 std::mutex g_choreo_lock;
@@ -216,7 +257,7 @@ TaskCreateResult SchedCreatePrepared(TaskEntry entry, void* arg, const char*, Ta
             t_worker_tag = tid;
             t_woke_from_condvar = false;
             t_locked_inner_under_lane = false;
-            t_held_locks.clear();
+            t_held_locks.Clear();
             try
             {
                 entry(arg);
@@ -249,14 +290,14 @@ void MutexLock(Mutex* m)
     {
         if (m != inner)
         {
-            if (std::find(t_held_locks.begin(), t_held_locks.end(), inner) != t_held_locks.end())
+            if (t_held_locks.Contains(inner))
             {
                 g_lock_order_violations.fetch_add(1, std::memory_order_relaxed);
             }
         }
         else
         {
-            if (!t_held_locks.empty())
+            if (!t_held_locks.Empty())
             {
                 t_locked_inner_under_lane = true;
                 if (g_arm_item3_race.load(std::memory_order_acquire) && !t_is_worker)
@@ -273,7 +314,7 @@ void MutexLock(Mutex* m)
     }
 
     HostMutexFor(m).lock();
-    t_held_locks.push_back(m);
+    t_held_locks.Push(m);
     if (inner != nullptr && m != inner)
     {
         t_locked_inner_under_lane = false;
@@ -283,12 +324,8 @@ void MutexLock(Mutex* m)
 void MutexUnlock(Mutex* m)
 {
     const void* inner = g_inner_mutex.load(std::memory_order_acquire);
-    auto it = std::find(t_held_locks.rbegin(), t_held_locks.rend(), m);
-    if (it != t_held_locks.rend())
-    {
-        t_held_locks.erase(std::next(it).base());
-    }
-    const bool held_empty_after = t_held_locks.empty();
+    t_held_locks.Remove(m);
+    const bool held_empty_after = t_held_locks.Empty();
     const bool locked_inner_during_hold = t_locked_inner_under_lane;
 
     HostMutexFor(m).unlock();
@@ -328,7 +365,7 @@ void MutexUnlock(Mutex* m)
 
 void CondvarWait(Condvar* cv, Mutex* m)
 {
-    if (t_held_locks.size() != 1u || t_held_locks.back() != m)
+    if (!t_held_locks.HoldsOnly(m))
     {
         g_condvar_wait_with_lane_lock.fetch_add(1, std::memory_order_relaxed);
     }
