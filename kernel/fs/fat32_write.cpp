@@ -2460,13 +2460,22 @@ i64 TruncateAtLoc(const Volume* v, const RecordLoc& loc, u64 new_size)
     if (cut == FatLink::Error)
         return -1;
     // A tail that leads back into the kept part would free clusters the file
-    // still has. Only a loop makes a chain longer than the volume.
+    // still has. Brent's check finds the loop within a small multiple of its
+    // length: `mark` jumps to the current cluster after 1, 2, 4, ... steps.
     u32 behind = first_to_free;
-    u64 length = keep_clusters;
+    u32 mark = cluster;
+    u32 lap = 1;
+    u32 since_mark = 0;
     for (FatLink link = cut; link == FatLink::Next; link = ReadFatLink(*v, behind, &behind))
     {
-        if (++length > data_clusters)
+        if (behind == mark)
             return -1;
+        if (++since_mark == lap)
+        {
+            mark = behind;
+            lap *= 2u;
+            since_mark = 0;
+        }
     }
     // W size -> F -> W FAT[last kept] = EOC -> [Fat32ReleaseChain: F -> zero
     // the tail -> F -> discard]. The middle flush keeps a durable cut from

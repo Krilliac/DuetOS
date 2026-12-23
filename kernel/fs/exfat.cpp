@@ -1255,11 +1255,12 @@ struct ChainEnd
 };
 
 // Walk the FAT chain from `first` to its end. Returns false if it is corrupt,
-// too long, shorter than `size` bytes, or has a cluster the bitmap calls free.
+// longer than `max_clusters`, shorter than `size` bytes, or has a cluster the
+// bitmap calls free.
 // Whoever resizes a file relies on the last two: a size read from disk may
 // claim anything, and the allocator would hand a free cluster of this chain
 // back to it, which makes the chain a loop.
-bool FindChainEnd(const Volume& v, const BitmapInfo& bm, u32 first, u64 size, ChainEnd* out)
+bool FindChainEnd(const Volume& v, const BitmapInfo& bm, u32 first, u64 size, u32 max_clusters, ChainEnd* out)
 {
     if (!IsValidCluster(v, first))
         return false;
@@ -1268,7 +1269,7 @@ bool FindChainEnd(const Volume& v, const BitmapInfo& bm, u32 first, u64 size, Ch
     u32 mark = first;
     u32 lap = 1;
     u32 since_mark = 0;
-    for (u32 step = 0; step < kMaxChainClusters; ++step)
+    for (u32 step = 0; step < max_clusters; ++step)
     {
         u32 next = 0;
         if (!IsClusterInUse(v, bm, cur, &bitmap_sector) || !ReadFatEntry(v, cur, &next))
@@ -1332,7 +1333,8 @@ bool FreeChain(const Volume& v, const BitmapInfo& bm, u32 first)
     if (first < 2u)
         return true;
     u32 cur = first;
-    for (u32 step = 0; step < kMaxChainClusters; ++step)
+    // A loop ends at its first cluster, whose entry is 0 by then.
+    for (u32 step = 0; step < v.cluster_count; ++step)
     {
         if (!IsValidCluster(v, cur))
             return false;
@@ -1992,7 +1994,7 @@ bool FindFreeSlotsInDir(const Volume& v, const BitmapInfo& bm, DirTarget* dir, u
     {
         // The chain must end cleanly where the walk above did, and own its clusters.
         ChainEnd end{};
-        if (!FindChainEnd(v, bm, dir->spec.first_cluster, 0, &end) || end.last != link_tail)
+        if (!FindChainEnd(v, bm, dir->spec.first_cluster, 0, kMaxChainClusters, &end) || end.last != link_tail)
             return false;
 
         u32 new_first = dir->spec.first_cluster;
@@ -2322,7 +2324,7 @@ i64 AppendToLoc(Volume* v, const SlotLoc& loc, bool parent_is_root, const void* 
             materialized = true;
             end = {first + materialized_clusters - 1u, materialized_clusters};
         }
-        else if (!FindChainEnd(*v, bm, first, old_size, &end))
+        else if (!FindChainEnd(*v, bm, first, old_size, kMaxChainClusters, &end))
         {
             return -1;
         }
@@ -2409,7 +2411,7 @@ i64 TruncateLoc(Volume* v, const SlotLoc& loc, bool parent_is_root, u64 new_size
         }
         u32 first = loc.first_cluster;
         ChainEnd end{};
-        if (first >= 2u ? !FindChainEnd(*v, bm, first, cur, &end) : cur != 0)
+        if (first >= 2u ? !FindChainEnd(*v, bm, first, cur, kMaxChainClusters, &end) : cur != 0)
         {
             if (materialized)
                 ClearFatRange(*v, loc.first_cluster, materialized_clusters);
@@ -2484,7 +2486,7 @@ i64 TruncateLoc(Volume* v, const SlotLoc& loc, bool parent_is_root, u64 new_size
         // Also the part to be cut off: a tail that leads back into the kept
         // part would free clusters the file still has.
         ChainEnd end{};
-        if (!FindChainEnd(*v, bm, loc.first_cluster, new_size, &end))
+        if (!FindChainEnd(*v, bm, loc.first_cluster, new_size, v->cluster_count, &end))
         {
             if (materialized)
                 ClearFatRange(*v, loc.first_cluster, materialized_clusters);
