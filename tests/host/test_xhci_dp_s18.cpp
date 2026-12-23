@@ -783,8 +783,7 @@ void TestPollConcurrentRingLockTsan()
             const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
             const auto overlapped = [&]()
             {
-                return bulk_hits.load(std::memory_order_relaxed) > 0u &&
-                       evt_hits.load(std::memory_order_relaxed) > 0u;
+                return bulk_hits.load(std::memory_order_relaxed) > 0u && evt_hits.load(std::memory_order_relaxed) > 0u;
             };
             for (u32 i = 0; i < kIters || (!overlapped() && std::chrono::steady_clock::now() < deadline); ++i)
             {
