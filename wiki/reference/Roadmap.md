@@ -1400,6 +1400,15 @@ profiler have landed — see [Live Updates](../tooling/Live-Updates.md) and
   trailing `Fat32EntryAtSlot` for the caller's entry. One resolved
   `RecordLoc` passed down the nested calls would remove the repeats.
 
+### exFAT - files above 65536 clusters cannot always be resized (open)
+
+`kMaxChainClusters` limits growing, a shrink whose result is still longer,
+and every resize of a contiguous file (it is converted to a chain first).
+All of them refuse without writing. Loops are found by the cycle check in
+`FindChainEnd`, so the limit could become the volume's cluster count.
+Freeing a very long chain also writes cluster by cluster under the volume
+lock; batch those writes first.
+
 ### FAT32 - an append costs more the longer the file is (open)
 
 - `AppendAtLoc` (`fat32_write.cpp`) finds the tail by walking the chain from the
