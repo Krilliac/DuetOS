@@ -397,7 +397,7 @@ CI is wired in `.github/workflows/`:
   `publish-rolling` job is the **sole automatic publisher entered by a
   qualifying push to `main`** (documentation-only pushes are path-ignored).
   Publication waits for format, Rust, debug, release, aarch64, the build-flavor
-  matrix, fuzz, QEMU smoke, hosted tests,
+  matrix, fuzz, QEMU smoke, the gfx clean-frame smoke, hosted tests,
   the CI guard jobs (`ci-guards`, `rust-host-tests`, `msvc-configure`,
   `pkg-host-tests`),
   and the pre-publish lifetime-download snapshot before replacing

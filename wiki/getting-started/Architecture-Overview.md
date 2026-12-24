@@ -358,7 +358,7 @@ The repository keeps CI/release automation in-tree as the source of truth:
   - Boot smoke (`tools/test/ctest-boot-smoke.sh`) in CI
   - On a qualifying push to `main`, its fully gated `publish-rolling` job is
     the sole automatic writer of `latest-debug` and `latest-release`; the gate
-    includes `build-aarch64`, `fuzz` and `build-flavor-matrix`
+    includes `build-aarch64`, `fuzz`, `build-flavor-matrix` and `gfx-clean-smoke`
     (`tools/test/test-publish-rolling-gate-contract.py`)
   - `diff-boot-smoke` is a blocking gate on QEMU rows A-C (Bochs row D advisory) with a per-row rc summary
   - Build-flavor matrix: every CMake preset flag is compiled in CI (asserts /
