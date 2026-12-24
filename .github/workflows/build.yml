@@ -1573,7 +1573,8 @@ jobs:
           key: host-tests-${{ matrix.sanitizer }}
       - name: Install host toolchain
         run: |
-          tools/build/ci-apt-install.sh clang-18 lld-18 libclang-rt-18-dev cmake ccache ninja-build
+          # llvm-18: fuzz_campaign_contract runs llvm-cov and llvm-profdata.
+          tools/build/ci-apt-install.sh clang-18 lld-18 llvm-18 libclang-rt-18-dev cmake ccache ninja-build
           sudo ln -sf /usr/bin/clang-18 /usr/local/bin/clang
           sudo ln -sf /usr/bin/clang++-18 /usr/local/bin/clang++
           # tests/host generates the real linux-vdso.so.1 image

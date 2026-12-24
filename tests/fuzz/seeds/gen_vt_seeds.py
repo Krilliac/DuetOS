@@ -34,6 +34,8 @@ def main():
         # Kept under fuzz_vt's 4096-byte max_len (fuzz-all.sh maxlen_for
         # default) so libFuzzer does not truncate the BEL terminator.
         "osc_overlong": OSC + b"0;" + b"A" * 4000 + BEL,
+        # Command number past u32: halted the kernel (overflow check).
+        "osc_huge_command": OSC + b"9999999999;x" + BEL,
         "osc_unterminated": OSC + b"52;c;" + b"QUJD" * 64,
         "csi_overlong_params": CSI + b";".join(b"%d" % i for i in range(200)) + b"m",
         "csi_huge_param": CSI + b"99999999999999999999;4294967296H",

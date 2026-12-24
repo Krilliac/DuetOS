@@ -111,6 +111,8 @@ HARNESSES := $(BIN)/fuzz_iwl_fw $(BIN)/fuzz_rtl_fw $(BIN)/fuzz_bcm_fw $(BIN)/fuz
              $(BIN)/fuzz_uefi_elf $(BIN)/fuzz_mdns \
              $(BIN)/fuzz_http $(BIN)/fuzz_quic $(BIN)/fuzz_smb2 \
              $(BIN)/fuzz_drsh_wire \
+             $(BIN)/fuzz_wlan $(BIN)/fuzz_bt_host $(BIN)/fuzz_net_flow \
+             $(BIN)/fuzz_x509_verify $(BIN)/fuzz_tls_client \
              $(BIN)/fuzz_win_image $(BIN)/fuzz_win_version
 
 .PHONY: all clean
@@ -287,6 +289,21 @@ $(BIN)/fuzz_net: fuzz_net.cpp $(NET)/stack.cpp $(NET)/dns_cache.cpp $(NET)/firew
 		$(BIN)/libduetos_net_parsers_fuzz.a | $(BIN)
 	$(CXX) $(CXXFLAGS) -I $(NET_PARSERS_RUST)/include $^ -o $@
 
+# Conversations with the same stack: clients waiting for an answer, TCP past
+# the SYN, timers. host_shim/netflow has a clock the harness can move, and
+# stack.cpp with a way to forget the inputs before (it includes the shipped
+# file, which is therefore a dependency but not compiled again). Host
+# builds leave the neighbour cache and SLAAC out unless the hook asks for them.
+$(BIN)/fuzz_net_flow: fuzz_net_flow.cpp host_shim/netflow/stack_forget.cpp $(NET)/stack.cpp \
+		$(NET)/dns_cache.cpp $(NET)/firewall.cpp \
+		$(NET)/socket.cpp $(NET)/tcp.cpp $(NET)/tcp_segment.cpp $(NET)/tcp_timer.cpp \
+		$(NET)/tcp_cubic.cpp $(NET)/tcp_bbr.cpp $(NET)/tcp_sack.cpp $(NET)/ipv6.cpp \
+		$(NET)/ipv6_wire.cpp host_shim/net_stubs.cpp host_shim/fs_stubs.cpp \
+		$(BIN)/libduetos_net_parsers_fuzz.a | $(BIN)
+	$(CXX) -I host_shim/netflow $(CXXFLAGS) -DDUETOS_NET_STUBS_EXTERNAL_SCHED \
+		-DDUETOS_ENABLE_IPV6_WIRE_HOOK \
+		-I $(NET_PARSERS_RUST)/include $(filter-out $(NET)/stack.cpp,$^) -o $@
+
 # --- util decompression / container parsers ----------------------
 #
 # Pure functions over a (ptr,len) buffer that consume bytes from
@@ -368,6 +385,24 @@ $(BIN)/fuzz_x509: fuzz_x509.cpp $(CRYPTO)/x509.cpp $(CRYPTO)/asn1.cpp \
 		$(CRYPTO)/sha384.cpp $(CRYPTO)/sha512.cpp host_shim/probe_fire_stub.cpp | $(BIN)
 	$(CXX) $(CXXFLAGS) $^ -o $@
 
+# Certificate extensions, chains, OCSP and CRLs. x509_verify.cpp is compiled
+# on its own so that only its calls to the signature primitives are replaced.
+$(BIN)/x509_verify_fuzz.o: $(NET)/x509_verify.cpp host_shim/x509_sig_verdict.h | $(BIN)
+	$(CXX) $(CXXFLAGS) -include host_shim/x509_sig_verdict.h -c $< -o $@
+
+# datetime.cpp needs the real util/result.h (the shim's has no location()).
+$(BIN)/datetime_fuzz.o: $(UTIL)/datetime.cpp | $(BIN)
+	$(CXX) $(CXXFLAGS_NO_SHIM) -c $< -o $@
+$(BIN)/panic_stub.o: ../host/tls_revocation_kernel_stubs.cpp | $(BIN)
+	$(CXX) $(CXXFLAGS_NO_SHIM) -c $< -o $@
+
+$(BIN)/fuzz_x509_verify: fuzz_x509_verify.cpp $(BIN)/x509_verify_fuzz.o \
+		$(BIN)/datetime_fuzz.o $(BIN)/panic_stub.o $(NET)/ec.cpp \
+		$(addprefix $(CRYPTO)/,x509.cpp asn1.cpp bigint.cpp rsa.cpp sha1.cpp \
+			sha256.cpp sha384.cpp sha512.cpp ed25519.cpp) \
+		host_shim/probe_fire_stub.cpp | $(BIN)
+	$(CXX) $(CXXFLAGS) $^ -o $@
+
 # --- firmware-package envelope -----------------------------------
 #
 # FwPackageParse validates a 160-byte header + SHA-256 payload
@@ -441,6 +476,19 @@ $(BIN)/fuzz_tls: fuzz_tls.cpp $(NET)/tls.cpp $(NET)/ec.cpp $(CRYPTO_SRCS) \
 		$(CRYPTO)/sha1.cpp $(CRYPTO)/bigint.cpp $(CRYPTO)/rsa.cpp \
 		$(CRYPTO)/x509.cpp $(CRYPTO)/asn1.cpp \
 		$(CRYPTO)/x25519.cpp $(CRYPTO)/p256.cpp host_shim/rust_eh_stub.cpp $(BIN)/libduetos_tls_fuzz.a | $(BIN)
+	$(CXX) $(CXXFLAGS) -I $(TLS_RUST)/include $^ -o $@
+
+# Whole client connections, 1.2 and 1.3, against a server that has the keys.
+# As in fuzz_x509_verify, only the signature checks are replaced; the curve
+# math is built without instrumentation (fuzz_tls runs it with).
+$(BIN)/tls_%_verdict.o: $(NET)/%.cpp host_shim/x509_sig_verdict.h | $(BIN)
+	$(CXX) $(CXXFLAGS) -I $(TLS_RUST)/include -include host_shim/x509_sig_verdict.h -c $< -o $@
+
+$(BIN)/fuzz_tls_client: fuzz_tls_client.cpp $(BIN)/tls_tls_verdict.o $(BIN)/tls_tls13_verdict.o \
+		$(NET)/tls_socket.cpp $(CRYPTO_SRCS) $(CRYPTO)/sha384.cpp \
+		$(CRYPTO)/sha1.cpp $(CRYPTO)/rsa.cpp $(CRYPTO)/x509.cpp $(CRYPTO)/asn1.cpp \
+		$(BIN)/ec_fast.o $(BIN)/bigint_fast.o $(BIN)/x25519_fast.o $(BIN)/p256_fast.o \
+		host_shim/probe_fire_stub.cpp host_shim/rust_eh_stub.cpp $(BIN)/libduetos_tls_fuzz.a | $(BIN)
 	$(CXX) $(CXXFLAGS) -I $(TLS_RUST)/include $^ -o $@
 
 # --- USB descriptors (Rust-backed) -------------------------------
@@ -677,6 +725,58 @@ $(BIN)/fuzz_bt_hci: fuzz_bt_hci.cpp \
 		host_shim/bt_hci_stubs.cpp \
 		$(BIN)/libduetos_hci_fuzz.a | $(BIN)
 	$(CXX) $(CXXFLAGS) -I $(HCI_RUST)/include $^ -o $@
+
+# The curve and bigint math for harnesses that run a key exchange per input:
+# instrumented it is 99 % of the time (one SAE commit took 0.4 s). fuzz_ec and
+# fuzz_x509 cover these two files with every sanitizer.
+EC_FAST := $(BIN)/ec_fast.o $(BIN)/bigint_fast.o
+$(BIN)/ec_fast.o: $(NET)/ec.cpp | $(BIN)
+$(BIN)/bigint_fast.o: $(CRYPTO)/bigint.cpp | $(BIN)
+$(BIN)/x25519_fast.o: $(CRYPTO)/x25519.cpp | $(BIN)
+$(BIN)/p256_fast.o: $(CRYPTO)/p256.cpp | $(BIN)
+$(EC_FAST) $(BIN)/x25519_fast.o $(BIN)/p256_fast.o:
+	$(CXX) -std=c++23 -g -O2 -DDUETOS_HOST_TEST -I host_shim -I $(KERNEL) -c $< -o $@
+
+# --- Bluetooth host protocols above HCI --------------------------
+#
+# L2CAP (basic, LE credit, ERTM), SDP, RFCOMM, GATT, SMP, A2DP, the LE
+# manager, SSP and the HID report descriptor: every one parses radio
+# bytes, most of them before the peer is authenticated.
+$(BIN)/fuzz_bt_host: fuzz_bt_host.cpp \
+		$(addprefix $(NET)/bluetooth/,l2cap.cpp sdp.cpp rfcomm.cpp gatt.cpp \
+			smp.cpp smp_crypto.cpp a2dp.cpp ssp.cpp le_conn.cpp hid.cpp \
+			hid_report_desc.cpp) \
+		$(KERNEL)/drivers/input/hid_keyboard.cpp \
+		$(EC_FAST) $(CRYPTO)/aes.cpp \
+		host_shim/bt_hci_stubs.cpp host_shim/probe_fire_stub.cpp | $(BIN)
+	$(CXX) $(CXXFLAGS) $^ -o $@
+
+# --- 802.11 station: management frames, EAPOL, protected data -----
+#
+# Drives the shipped wdev/MLME/4-way/SAE state machines, so a frame is
+# parsed in the state in which the kernel would receive it. The element
+# walk itself is the duetos_wifi80211 Rust crate; cargo-fuzz covers it on
+# its own (fuzz-rust-wifi80211.sh), here it runs behind its C++ callers.
+WIFI80211_RUST := $(NET)/wifi80211_rust
+
+$(BIN)/libduetos_wifi80211.rlib: $(WIFI80211_RUST)/src/lib.rs | $(BIN)
+	$(RUSTC) --edition $(RUST_EDITION) -C panic=abort --crate-type rlib \
+		--crate-name duetos_wifi80211 -O $< -o $@
+
+$(BIN)/libduetos_wifi80211_fuzz.a: host_shim/wifi80211_fuzz_shim.rs \
+		$(BIN)/libduetos_wifi80211.rlib | $(BIN)
+	$(RUSTC) --edition $(RUST_EDITION) -C panic=abort --crate-type staticlib \
+		--extern duetos_wifi80211=$(BIN)/libduetos_wifi80211.rlib $< -o $@
+
+$(BIN)/fuzz_wlan: fuzz_wlan.cpp \
+		$(addprefix $(WIRELESS)/,beacon.cpp wdev.cpp mlme.cpp eapol.cpp \
+			fourway.cpp wpa3_sae.cpp ccmp.cpp gcmp.cpp wnetif.cpp) \
+		$(EC_FAST) \
+		$(addprefix $(CRYPTO)/,aes.cpp aes_ccm.cpp aes_cmac.cpp aes_gcm.cpp \
+			aes_keywrap.cpp hkdf.cpp hmac.cpp prf.cpp sha1.cpp \
+			sha256.cpp sha512.cpp) \
+		host_shim/rust_eh_stub.cpp $(BIN)/libduetos_wifi80211_fuzz.a | $(BIN)
+	$(CXX) $(CXXFLAGS) -DDUETOS_FIX_JOURNAL_OFF=1 $^ -o $@
 
 # --- ONC-RPC v2 / XDR + NFSv3 + MOUNT v3 + Portmapper v2 + TCP RM ---
 $(BIN)/fuzz_nfs: fuzz_nfs.cpp $(NET)/nfs.cpp $(NET)/nfs_transport.cpp | $(BIN)

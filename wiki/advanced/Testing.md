@@ -104,10 +104,11 @@ CI do not exercise them. See [Attack Simulation](../security/Attack-Simulation.m
   re-decodes; the UEFI loader accepts only PT_LOAD sets whose segment placement
   `p_paddr - min_paddr` stays inside the span. Shared helpers: `host_shim/fuzz_input.h`
   (`FUZZ_ASSERT`, `Cursor`, `SliceStream`) and `seeds/_seeds.py`; the crypto TU list
-  for harnesses is `CRYPTO_SRCS` in `tests/fuzz/Makefile`. SMB2, QUIC and mDNS have no
-  production caller yet, so fuzzing them is not evidence the future socket glue is safe.
-  `fuzz_quic` (long/short headers, frames, transport params, H3/QPACK, Initial
-  unprotect), `fuzz_smb2` (response decoders, dir-entry walker, NTLM/SPNEGO, and a
+  for harnesses is `CRYPTO_SRCS` in `tests/fuzz/Makefile`. These harnesses drive
+  the SMB2, QUIC and mDNS codecs, not the socket glue on top of them (`smb2_tcp.cpp`,
+  `doq.cpp`, `mdns_service.cpp`), so they are no evidence that the glue is safe.
+  `fuzz_quic` (long/short headers, frames, transport params, H3/QPACK, and packet
+  protection of Initial, Handshake and 1-RTT packets on raw and on correctly sealed input), `fuzz_smb2` (response decoders, dir-entry walker, NTLM/SPNEGO, and a
   transport drive through `RecvSmb2Packet`) and `fuzz_drsh_wire` (desktop-channel
   key/open/resize decoders; the ResizeAck negotiator is `desktop_wire::NegotiateResizeAck`)
   follow the same pattern. `fuzz_pe` also walks import/delay-import tables and, on a
@@ -135,6 +136,20 @@ CI do not exercise them. See [Attack Simulation](../security/Attack-Simulation.m
   framed as a small chunk (the mutant accepts that response).
   The Rust crates are built with libFuzzer's coverage instrumentation, so seeds for a
   Rust-backed harness show up in the edge count like any other.
+  Before that they mutated blind (`fuzz_usbhid`: 9 edges after 92 million runs).
+  `fuzz_net_flow`, `fuzz_wlan`, `fuzz_bt_host` and `fuzz_tls_client` hold whole conversations: they fill in
+  the checksum, transaction id or key a real peer would have, on request of the input, so
+  the parsers behind that gate are reached. `tools/test/fuzz-campaign.sh` runs targets for
+  longer on a kept corpus, and its `cov` mode names the kernel functions they never enter.
+  Each of these harnesses, and `fuzz_x509_verify`, first runs an exchange that has to succeed
+  (a handshake, a pairing, a signed OCSP response, a SACK recovery) and stops when it does not: seeds that
+  no longer get through would otherwise pass without testing anything. Where the kernel
+  checks several signatures in a row the harness decides about each one apart: with one
+  verdict for all, nothing behind the first check ever meets a wrong one.
+  A harness that keeps the stack between inputs has to put it back: a crash that needs what
+  earlier inputs left does not reproduce from its artifact. `fuzz_net_flow` does (`ForgetInput`),
+  and the host test `fuzz_net_flow_order` proves it on the seeds: every seed after every other
+  one must send the same bytes and take the same edges as in a process of its own.
   `tools/test/test-fuzz-seed-generators-contract.py` fails when a `HARNESSES` entry has
   no `gen_<name>_seeds.py` or a generator writes nothing, and `fuzz-all.sh` fails a
   harness whose generator exits non-zero or leaves an empty corpus. The same contract

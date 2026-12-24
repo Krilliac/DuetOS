@@ -224,6 +224,12 @@ add_test(
 )
 
 add_test(
+    NAME fuzz_campaign_contract
+    COMMAND Python3::Interpreter -B
+            "${CMAKE_SOURCE_DIR}/../../tools/test/test-fuzz-campaign-contract.py"
+)
+
+add_test(
     NAME serial_sentinel_line_atomicity_contract
     COMMAND Python3::Interpreter -B
             "${CMAKE_SOURCE_DIR}/../../tools/test/test-serial-sentinel-line-atomicity-contract.py"
@@ -1026,6 +1032,59 @@ set_property(
     TARGET test_net_protocol_state_smp
     APPEND PROPERTY LINK_DEPENDS "${DUETOS_NET_PARSERS_HOST_STATICLIB}"
 )
+
+# fuzz_net_flow has to start every input from the same state (see the test).
+# The harness and the stack are built as tests/fuzz/Makefile builds them, with edge
+# counters where the compiler has them; the driver itself is not counted.
+set(_net_flow_fuzz_dir "${CMAKE_SOURCE_DIR}/../fuzz")
+add_library(fuzz_net_flow_objects OBJECT
+    "${_net_flow_fuzz_dir}/fuzz_net_flow.cpp"
+    "${_net_flow_fuzz_dir}/host_shim/netflow/stack_forget.cpp" # includes kernel/net/stack.cpp
+    "${CMAKE_SOURCE_DIR}/../../kernel/net/dns_cache.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/net/firewall.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/net/socket.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_segment.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_timer.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_cubic.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_bbr.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_sack.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/net/ipv6.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/net/ipv6_wire.cpp"
+    "${_net_flow_fuzz_dir}/host_shim/net_stubs.cpp"
+    "${_net_flow_fuzz_dir}/host_shim/fs_stubs.cpp"
+)
+target_include_directories(fuzz_net_flow_objects BEFORE PRIVATE
+    "${_net_flow_fuzz_dir}/host_shim/netflow" "${_net_flow_fuzz_dir}/host_shim")
+target_include_directories(fuzz_net_flow_objects PRIVATE
+    "${CMAKE_SOURCE_DIR}/../../kernel/net/parsers_rust/include")
+target_compile_definitions(fuzz_net_flow_objects PRIVATE
+    DUETOS_HOST_TEST=1 DUETOS_NET_STUBS_EXTERNAL_SCHED DUETOS_ENABLE_IPV6_WIRE_HOOK)
+target_compile_options(fuzz_net_flow_objects PRIVATE
+    -Wno-conversion -Wno-sign-conversion -Wno-shadow -Wno-unused-variable -Wno-unused-parameter
+    -Wno-unused-but-set-variable)
+add_executable(test_fuzz_net_flow_order test_fuzz_net_flow_order.cpp)
+target_link_libraries(test_fuzz_net_flow_order PRIVATE host_test_helper)
+target_include_directories(test_fuzz_net_flow_order BEFORE PRIVATE "${_net_flow_fuzz_dir}/host_shim")
+set(_net_flow_seed_dir "${CMAKE_CURRENT_BINARY_DIR}/net_flow_seeds")
+add_test(NAME fuzz_net_flow_order COMMAND test_fuzz_net_flow_order "${_net_flow_seed_dir}")
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    target_compile_options(fuzz_net_flow_objects PRIVATE -fsanitize-coverage=inline-8bit-counters,pc-table)
+    target_compile_definitions(test_fuzz_net_flow_order PRIVATE DUETOS_ORDER_COUNTS_EDGES)
+endif()
+add_dependencies(test_fuzz_net_flow_order duetos_net_parsers_host_rust)
+target_link_libraries(test_fuzz_net_flow_order PRIVATE
+    fuzz_net_flow_objects "${DUETOS_NET_PARSERS_HOST_STATICLIB}")
+add_custom_command(
+    TARGET test_fuzz_net_flow_order POST_BUILD
+    COMMAND "${CMAKE_COMMAND}" -E rm -rf "${_net_flow_seed_dir}"
+    COMMAND Python3::Interpreter -B "${_net_flow_fuzz_dir}/seeds/gen_net_flow_seeds.py" "${_net_flow_seed_dir}"
+    VERBATIM
+)
+set_property(TARGET test_fuzz_net_flow_order APPEND PROPERTY LINK_DEPENDS
+    "${DUETOS_NET_PARSERS_HOST_STATICLIB}" "${_net_flow_fuzz_dir}/seeds/gen_net_flow_seeds.py"
+    "${_net_flow_fuzz_dir}/seeds/_seeds.py")
+set_property(TEST fuzz_net_flow_order PROPERTY TIMEOUT 300)
 
 # Hosted NTFS + ext4 read-path hardening test: builds the real no_std
 # duetos_ntfs and duetos_ext4 Rust crates into a combined panic=abort

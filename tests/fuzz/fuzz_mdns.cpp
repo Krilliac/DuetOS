@@ -7,7 +7,8 @@
 // bounds, NUL-terminated names, re-decodability of our own encoding and
 // that every reply the responder produces parses.
 //
-// No socket API is used: the codec is fuzzed ahead of any UDP wiring.
+// No socket API is used: mdns_service.cpp, which feeds the responder from
+// UDP port 5353, is not part of this harness.
 
 #include "fuzz_input.h"
 

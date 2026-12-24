@@ -52,13 +52,20 @@ silently drop a parser from coverage.
 | `fuzz_ec` | `ParsePublicKey` (`net/ec.cpp` + `crypto/bigint`) — decodes an uncompressed SEC1 EC point (`0x04 \|\| X \|\| Y`) into two field-width big-integers, range-checks each against the field prime, and runs the on-curve test. Reached from `x509_verify.cpp` when a TLS peer presents an ECDSA/ECDH certificate, so the point bytes are attacker-chosen. Drives both P-256 and P-384 on every input; seeded with the on-curve NIST generator points so the fuzzer reaches the heavy on-curve bigint arithmetic past the prefix/length/range gates. |
 | `fuzz_aml` | `AmlNamespaceBuild` + the post-walk byte consumers `AmlMethodBody` / `AmlNameValue` / `AmlReadS5` (`acpi/aml.cpp` + the no_std `duetos_aml` Rust crate) — the recursive AML bytecode walker over the DSDT/SSDT (PkgLength, NameString, Scope/Device/Method push, Buffer/Package, OperationRegion + Field lists) now lives in the memory-safe Rust crate; `aml.cpp` is a thin FFI caller. The harness serves the fuzz input as the DSDT by defining the `AcpiMapTable`/`DsdtAddress` accessors itself and drives the real public API, resetting global namespace state with `AmlNamespaceShutdown` between iterations — so it fuzzes the real integrated C++ orchestration + Rust walker path. **The original C++ walker had a 1-byte heap-OOB read in `ReadNameString` (a malformed `PkgLength` shorter than its own encoding underflowed `pkg_end - name_off`), found by this harness; the Rust port carries the same fix at all four package-length sites, and the namespace it builds from QEMU's DSDT is byte-for-byte identical to the C++ walker's (275 entries / 81 methods / 42 devices).** |
 | `fuzz_cdcecm` | `CdcEcmProbe` → `ParseConfigDescriptor` + `ReadMacFromString` (`drivers/usb/cdc_ecm.cpp`) — the USB CDC-ECM config / interface / endpoint + CDC Ethernet Functional Descriptor walker and the 12-char ASCII-hex `iMACAddress` string-descriptor parser. The harness drives the real public `CdcEcmProbe()`; `host_shim/usbnet_stubs.cpp` serves the fuzz input as the stream of device control-IN replies the bring-up consumes (the `fuzz_aml` model) and resolves the mm/net/sched symbols the TU drags in. A deliberately one-frame DMA pool fails the rx/tx allocation pair just after the parsers run, so `BringUp` returns before it latches the file-local `online` flag — every input re-exercises the parsers. The rx bulk-poll loop (a `for(;;)` task) is not reached; CDC-ECM injects the RX transfer verbatim with no per-frame length arithmetic. |
-| `fuzz_rndis` | `RndisProbe` → `RndisParseConfig` + `RndisInitialize` / `RndisSetU32Oid` / `RndisQueryMac` (`drivers/usb/rndis.cpp`) — the RNDIS config-descriptor walker plus the control-channel reply parsers (INITIALIZE_CMPLT / SET_CMPLT / QUERY_CMPLT). `RndisQueryMac` is the classic length/offset spot: it reads the MAC at `8 + InformationBufferOffset` behind an InfoBufferLength / Offset containment check. Same `usbnet_stubs.cpp` stream-fed control surface + one-frame pool as `fuzz_cdcecm`. The rndis-rx bulk deframer (the OTHER length/offset site — `MessageLength` vs `DataOffset + DataLength`) is a `for(;;)` task not reachable from the public probe; **a u32-wrap heap-OOB read found there while writing this harness was fixed in `rndis.cpp` `RxPollEntry` (a device could wrap `8 + DataOffset` / `abs + DataLength` past the containment check and steer a multi-gigabyte `NetStackInjectRx` read off `rx_buf`).** |
+| `fuzz_rndis` | `RndisProbe` → `RndisParseConfig` + `RndisInitialize` / `RndisSetU32Oid` / `RndisQueryMac` (`drivers/usb/rndis.cpp`) — the RNDIS config-descriptor walker plus the control-channel reply parsers (INITIALIZE_CMPLT / SET_CMPLT / QUERY_CMPLT). `RndisQueryMac` is the classic length/offset spot: it reads the MAC at `8 + InformationBufferOffset` behind an InfoBufferLength / Offset containment check. Same `usbnet_stubs.cpp` stream-fed control surface + one-frame pool as `fuzz_cdcecm`. The rndis-rx bulk deframer (the OTHER length/offset site — `MessageLength` vs `DataOffset + DataLength`) runs in a `for(;;)` task the probe only starts, so the harness calls the record walker that task uses, `RndisWalkRxRecords` (`drivers/usb/rndis_rx.h`), itself on an exact-size copy of every input; **a u32-wrap heap-OOB read found there while writing this harness was fixed in `rndis.cpp` `RxPollEntry` (a device could wrap `8 + DataOffset` / `abs + DataLength` past the containment check and steer a multi-gigabyte `NetStackInjectRx` read off `rx_buf`).** |
 | `fuzz_bt_hci` | Bluetooth HCI + HID parsers (`net/bluetooth/hci.cpp` + `kernel/net/hci_rust` + `net/bluetooth/hid.cpp` + `drivers/input/hid_keyboard.cpp`) — 1-byte selector dispatches across C++ HCI event/command parsing & builders, all seven `duetos_hci` Rust H4 event FFI entry points (`-C panic=abort` shim `hci_rust_fuzz_shim.rs`), `BtHidParseAclHeader` / `BtHidParseL2cap` / `BtHidExtractBootReport` (`LeHogp` and `Classic`), single/fragmented L2CAP START+CONT `BtHidDeliverAcl`, and register/unregister churn (`bt_hci_stubs.cpp` provides `rust_eh_personality` and PS/2 keymap/inject stubs). |
 | `fuzz_spirv` | `spirv::Parse` + `ExecuteEntryPointReportKill` / `ExecuteComputeWorkgroup` / `ExecuteFragmentQuad` (`subsystems/graphics/graphics_vk_spirv_parse.cpp` + `graphics_vk_spirv_exec.cpp` + `util/soft_float.cpp`) — the kernel SPIR-V module parser (id table, type graph, constants, variables, decorations, basic blocks) and interpreter, fed the word stream `VkCreateShaderModule` receives from ring 3. The magic word is forced so every input reaches the passes; seeded with valid fragment / vertex / compute modules (`seeds/gen_spirv_seeds.py`). Real kernel headers (no `host_shim/`); the harness defines the KMalloc/texel/counter symbols the two TUs reach. **On the pre-fix code a 60 s run hits a stack overflow: a self-referential type sent `ComputeByteSize` into unbounded recursion. That and the u32 `n * 4u` composite-size wrap (vector/array counts) that overran the SSA heap are fixed in the parser/interpreter; `tests/host/test_spirv_type_bounds.cpp` pins both.** |
 | `fuzz_aml_eval` | The AML interpreter (`acpi/aml_eval.cpp`): `fuzz_aml.cpp` built with `DUETOS_FUZZ_AML_EVAL` builds the namespace from a DSDT (+ SSDT) and then runs 16 of its objects (byte 9 of the input says which) with `AmlEvaluate` / `AmlEvaluatePackageInts`, and asks the first eight Devices for their `_HID`, `_CID` and `_CRS` (the seeds hold names, packages, methods and a computed region that need themselves); region handlers and an MMIO page answer the field accesses. |
 | `fuzz_webimg` | The browser's own image decoders: `web::PngDecode` and APNG frames (`web/png.cpp`), `web::JpegDecode` baseline and progressive (`web/jpeg.cpp`), and the ICO / BMP / PNG favicon decoder (`apps/browser/favicon.cpp`). Separate code from `util/png` and `util/jpeg`, and the bytes come from any page. The mutator repairs chunk CRCs and the Adler-32 of stored-block streams. |
 | `fuzz_duetfs` | DuetFS, the native filesystem, through the C ABI the kernel uses (`fs/duetfs/include/duetfs.h`). Every block carries a CRC, so an input is a script on a volume the crate formatted itself: damage a field and repair the checksums, call the read / write / name / xattr / snapshot / fsck functions, cut the power after N writes, or run the heap dry. On volumes the script never damaged it also checks that fsck stays clean, files read back what was written, and an interrupted call leaves no shared block and no block in use marked free. Built by cargo (`Cargo.lock` versions), so the first build needs the crates.io packages. |
 | `fuzz_fwtables` | Boot-time firmware tables: ACPI DMAR (`duetos_dmar`) and IVRS (`duetos_ivrs`), SMBIOS entry points and table walk (`duetos_smbios`), Multiboot2 boot information (`duetos_multiboot2`). Byte 0 selects the parser; the mutator repairs lengths and checksums. |
+| `fuzz_net_flow` | The same stack as `fuzz_net`, as a conversation: the harness reads what the stack transmits and a record can ask for the transaction id, sequence number or checksum a real peer would send. Reaches the DHCP / DNS / NTP / ping reply parsers, TCP past the SYN on IPv4 and IPv6 (options, SACK, reassembly, close, timers), ND and router advertisements. A record can acknowledge the last acknowledged byte again, so fast recovery runs, with a SACK scoreboard and without; the harness stops at startup when a hole reported three times is not sent again. Every input starts from the state after `NetStackInit`: `ForgetInput` puts back what unbinding the interface leaves (firewall tables, TCP port cursor, the counters and caches of `stack.cpp` through `host_shim/netflow/stack_forget.cpp`, random numbers, clock), and the host test `fuzz_net_flow_order` runs every seed after every other one and fails when one sends other bytes or takes other edges than alone. |
+| `fuzz_wlan` | The 802.11 station: `net/wireless/{beacon,wdev,mlme,eapol,fourway,wpa3_sae,ccmp,gcmp,wnetif}.cpp` + the `duetos_wifi80211` Rust crate. Beacons, management frames, SAE, the 4-way handshake and encrypted data against eight start states built by a real exchange. For every data frame it sealed itself (pairwise or group key, next, repeated or highest packet number, or the last frame again) the harness knows whether it has to arrive, count as a replay or fail, and compares the counters and the delivered bytes. |
+| `fuzz_bt_host` | The Bluetooth protocols above HCI: L2CAP (basic, LE credit, ERTM), SDP, RFCOMM, GATT client and server, SMP, AVDTP / RTP / SBC, the LE and SSP managers, HID report descriptors (`net/bluetooth/*.cpp`). A Secure Connections and a legacy pairing have to complete at startup, or the harness stops. |
+| `fuzz_x509_verify` | `net/x509_verify.cpp` — certificate extensions, chain building, OCSP responses (fetched and stapled) and CRLs, fed by any TLS server. The signature primitives return a verdict taken from the input, one for each place a signature can stand (the response itself, a certificate inside it, the other certificates), and write down what was checked. An answer other than "invalid" needs a right signature at every step from the anchor's key to the input. A real response and a real CRL have to pass at startup, or the harness stops. |
+| `fuzz_tls_client` | A whole TLS client connection (`net/tls_socket.cpp`, `net/tls13.cpp`, `net/tls.cpp`): TLS 1.3 with retry, resumption, tickets and key updates, TLS 1.2 with every key exchange, and the QUIC CRYPTO form. The harness is the server and holds the right keys, so the code behind the record encryption and the Finished check runs. A connection whose chain or signature was refused must never come up. A good TLS 1.3, TLS 1.2 and QUIC handshake has to succeed at startup, and the same with a wrong signature to fail, or the harness stops. |
+| `fuzz_http`, `fuzz_tls`, `fuzz_quic`, `fuzz_mdns`, `fuzz_smb2`, `fuzz_nfs`, `fuzz_ipp`, `fuzz_rdp`, `fuzz_drsh_wire` | Network services and clients; each harness header lists its entry points. |
+| `fuzz_usbclass`, `fuzz_usbhid`, `fuzz_usb4`, `fuzz_touchpad`, `fuzz_sdhci`, `fuzz_edid`, `fuzz_cea861` | Descriptors and reports from attached devices and displays. |
 
 `fuzz_pe` links the real no_std `duetos_exec_meta` Rust crate (built as
 an rlib + a panic=abort staticlib wrapper, so a Rust-side overflow/index
@@ -76,15 +83,11 @@ libFuzzer's coverage instrumentation and with AddressSanitizer
 panics the kernel passes silently here, and libFuzzer sees no new coverage
 inside a Rust parser, so it stops growing the corpus after the seeds.
 
-The IEEE 802.11 management-frame walker (`BeaconParse`) is **not** a
-C++ harness here: its byte-level parsing now lives in the memory-safe
-`duetos_wifi80211` Rust crate (`kernel/net/wifi80211_rust/`). The C++
-`beacon.cpp` is a thin FFI caller with no raw-byte parsing left to
-fuzz at this layer; the Rust walker is fuzzed via cargo-fuzz at
+The 802.11 element walk is the `duetos_wifi80211` Rust crate
+(`kernel/net/wifi80211_rust/`). It has four cargo-fuzz targets of its own at
 [`kernel/net/wifi80211_rust/fuzz/`](../../kernel/net/wifi80211_rust/fuzz/)
-(4 targets, one per FFI entry point — frame header, beacon body, IE
-walker, Country IE; EAPOL-Key is C++ and fuzzed by `fuzz_eapol.cpp`) — see that directory's `README.md` for
-build/run instructions.
+(frame header, beacon body, IE walker, Country IE); `fuzz_wlan` runs the same
+crate behind the C++ state machines that use its results.
 
 ## Why these parsers
 
@@ -159,6 +162,24 @@ crash/timeout/oom/leak input; CI uploads `build/art/**` as the
 harness's seed generator as a regression seed (e.g.
 `shuffle_oob_frag` in `gen_spirv_seeds.py`) so every run replays it.
 
+For longer runs against a corpus you keep, `tools/test/fuzz-campaign.sh`:
+
+```bash
+export FUZZ_CORPUS_DIR=~/fuzz-corpus
+tools/test/fuzz-campaign.sh run 1200 net_flow wlan   # 20 min each, a table at the end
+tools/test/fuzz-campaign.sh cov net_flow             # kernel functions never entered
+tools/test/fuzz-campaign.sh min net_flow             # merge the corpus
+```
+
+`min` keeps the corpus as it is and exits 1 when an input crashes the harness:
+libFuzzer's merge would drop that input and report success. The crash file is in
+`.campaign/art/<name>/`, as it is for `run` and `cov`.
+
+A target whose coverage stands still from the first second is not testing its
+parser. `cov` names what it misses; usually a checksum or an echoed value is in
+the way, and the harness has to fill it in (see `fuzz_net_flow.cpp`,
+`fuzz_tls_client.cpp`).
+
 When running a harness binary directly (not through `make` or
 `fuzz-all.sh`, which both drop it), unset `DEBUGINFOD_URLS` first:
 
@@ -183,9 +204,8 @@ right after a `NEW_FUNC[...]` line.
 - AddressSanitizer / UBSAN findings.
 
 **Won't catch:**
-- State-machine bugs in MLME or 4-way handshake (those are
-  exercised by the in-kernel loopback test
-  `kernel/net/wireless/test/wireless_e2e_test.cpp`).
+- Wrong but memory-safe protocol decisions (the host tests and the in-kernel
+  loopback test `kernel/net/wireless/test/wireless_e2e_test.cpp` check those).
 - DMA-path bugs (no real DMA in fuzz harness).
 - Per-vendor microcode upload errors (those need real silicon).
 - Crypto correctness (covered by the in-kernel KAT self-tests).
