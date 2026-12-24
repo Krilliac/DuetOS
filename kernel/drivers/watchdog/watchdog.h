@@ -61,10 +61,17 @@ void WatchdogDisarm();
 /// held for 34 minutes per call, so a debugger calls it again while it waits.
 void WatchdogPause();
 
-/// The panic path is done (dump written, screen drawn) and is about to halt:
-/// start one full countdown, so the machine is reset 64 s from now. Does
-/// nothing with `panic_wait=gdb`, and nothing when the timer was not held.
+/// This CPU is about to halt for good on the panic path: its dump is written
+/// and the screen drawn, or a fault cut the dump short. Starts one full
+/// countdown, so the machine is reset 64 s from now. Every such ending calls
+/// it. Does nothing on a CPU that does not own the panic (the owner may still
+/// be writing), with `panic_wait=gdb`, or when the timer was not held. Any
+/// context, no lock.
 void WatchdogPanicDone();
+
+/// While a panic holds the timer: will the machine be reset 64 s after
+/// WatchdogPanicDone? For the panic screen.
+bool WatchdogResetsAfterPanic();
 
 /// For tools/test/watchdog-smoke.sh; no-op without the option.
 /// `watchdog_test=hang`: every CPU stops with interrupts off and the lockup

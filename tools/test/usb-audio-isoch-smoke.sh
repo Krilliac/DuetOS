@@ -31,7 +31,7 @@ set -e
 fail=0
 online_line=$(grep -m1 '\[usb-audio-isoch\] drain online ' "${LOG}" || true)
 progress_line=$(grep -m1 '\[usb-audio-isoch\] drain progress ' "${LOG}" || true)
-panic_lines=$(grep -cE 'PANIC|TRIPLE|kernel oops|KASSERT' "${LOG}" || true)
+panic_lines=$(grep -cE '\[panic-precis|CPU EXCEPTION|DOUBLE FAULT|wild-kernel-rip|PANIC|TRIPLE|kernel oops|KASSERT' "${LOG}" || true)
 any_fail_lines=$(grep -cE '\] FAIL($|[^A-Za-z0-9_])' "${LOG}" || true)
 
 if [[ "${qemu_rc}" != "33" ]]; then
@@ -60,7 +60,7 @@ if [[ -n "${online_line}" && -n "${progress_line}" ]]; then
 fi
 if [[ "${panic_lines}" != "0" ]]; then
     echo "usb-audio-isoch-smoke: saw ${panic_lines} panic/fault line(s)" >&2
-    grep -E 'PANIC|TRIPLE|kernel oops|KASSERT' "${LOG}" >&2 | head -n 10 || true
+    grep -E '\[panic-precis|CPU EXCEPTION|DOUBLE FAULT|wild-kernel-rip|PANIC|TRIPLE|kernel oops|KASSERT' "${LOG}" >&2 | head -n 10 || true
     fail=1
 fi
 if [[ "${any_fail_lines}" != "0" ]]; then

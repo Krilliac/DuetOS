@@ -15,6 +15,7 @@ interval, and the shared reader is fed a line cut at every byte.
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -239,6 +240,33 @@ class IdleWakesJudgesWholeLines(unittest.TestCase):
                 self.assertIn(text, output)
                 self.assertEqual(code, status, output)
                 self.assertNotIn("Traceback", output)
+
+
+class SmokesSeeAPanic(unittest.TestCase):
+    """A dozen smokes looked for "PANIC|TRIPLE", which the kernel prints for
+    almost no panic: they passed, or blamed something else, after one."""
+
+    FIRST_LINES = (
+        "[panic-precis] mm/kheap: double free caller=0x1 cpu=0x0 hv=QEMU",
+        "[panic-precis] vec=0x000000000000000e rip=0xffffffff80100000",
+    )
+
+    def test_every_panic_search_matches_what_a_panic_prints(self) -> None:
+        searches = 0
+        for path in sorted((ROOT / "tools").rglob("*")):
+            if path.suffix not in (".sh", ".py") or path == Path(__file__).resolve():
+                continue
+            for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+                # The search as the script has it: the quoted text around it.
+                for pattern in re.findall(r"""['"]([^'"]*PANIC\|TRIPLE[^'"]*)['"]""", line):
+                    searches += 1
+                    with self.subTest(script=path.name, line=number):
+                        wanted = re.compile(pattern)
+                        # A dump always follows; its summary is as good a sign.
+                        dump = ("=== DUETOS CRASH DUMP BEGIN ===", "[panic-summary] subsystem=mm/kheap")
+                        found = all(map(wanted.search, self.FIRST_LINES)) or any(map(wanted.search, dump))
+                        self.assertTrue(found, pattern)
+        self.assertGreaterEqual(searches, 15)
 
 
 if __name__ == "__main__":

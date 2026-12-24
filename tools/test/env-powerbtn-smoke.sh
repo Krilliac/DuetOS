@@ -115,7 +115,7 @@ shutdown_now() { qmp status 2>/dev/null | grep -q '"status": *"shutdown"'; }
 # the bracketed tag cannot come from the script itself.
 armed()        { grep -aq '\[acpi/sci\] armed' "${LOG}" 2>/dev/null; }
 latched()      { grep -aq '\[env/sci\] PWRBTN_STS latched' "${LOG}" 2>/dev/null; }
-paniced()      { grep -qE 'PANIC|TRIPLE|kernel oops' "${LOG}" 2>/dev/null; }
+paniced()      { grep -qE '\[panic-precis|CPU EXCEPTION|DOUBLE FAULT|wild-kernel-rip|PANIC|TRIPLE|kernel oops' "${LOG}" 2>/dev/null; }
 
 # Wait for the SCI to be live. The pre-existing CI auto-poweroff
 # may beat it — that is the documented SKIP, not a failure.

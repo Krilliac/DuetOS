@@ -121,7 +121,7 @@ done
 
 has() { grep -qF -- "$1" "${LOG}" 2>/dev/null; }
 alive() { kill -0 "${GUEST_PID}" 2>/dev/null; }
-paniced() { grep -qE 'PANIC|TRIPLE|kernel oops|KASSERT' "${LOG}" 2>/dev/null; }
+paniced() { grep -qE '\[panic-precis|CPU EXCEPTION|DOUBLE FAULT|wild-kernel-rip|PANIC|TRIPLE|kernel oops|KASSERT' "${LOG}" 2>/dev/null; }
 
 # 1. Boot until the stick is online. In early-unplug mode, poll tightly (200 ms)
 #    so QMP device_del lands during early boot (before ui-ticker spawns) while

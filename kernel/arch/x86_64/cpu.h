@@ -86,12 +86,20 @@ inline void Sti()
 /// (yielding QEMU exit 0x21).
 ///
 /// Real hardware has nothing on port 0xf4, so the OUT is a silent
-/// no-op there. We Halt afterwards so the kernel doesn't keep
+/// no-op there, and the caller goes on. QEMU may let the guest run
+/// for a moment longer, too. For the panic path, which has an
+/// ending of its own for a machine that is still there.
+inline void TestExitSignal(u8 status_byte)
+{
+    asm volatile("outb %0, $0xf4" : : "a"(status_byte));
+}
+
+/// TestExitSignal, then Halt, so the kernel doesn't keep
 /// running once the test sentinel has been emitted — every code
 /// path that calls TestExit has already done its job.
 [[noreturn]] inline void TestExit(u8 status_byte)
 {
-    asm volatile("outb %0, $0xf4" : : "a"(status_byte));
+    TestExitSignal(status_byte);
     Halt();
 }
 

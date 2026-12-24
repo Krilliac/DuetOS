@@ -249,7 +249,7 @@ assert_one() {
     # boot silently. This check is the load-bearing guard against
     # that class — pair it with THEMES=duet to cover the TTF path.
     check_present "boot reached steady state"   '(Entering idle loop|login: gate up)'
-    check_absent  "PANIC / TRIPLE"              'PANIC|TRIPLE'
+    check_absent  "PANIC / TRIPLE"              '\[panic-precis|CPU EXCEPTION|DOUBLE FAULT|wild-kernel-rip|PANIC|TRIPLE'
     check_absent  "oom-slab-fault"              'oom-slab-fault'
 
     # soft-lockup: same calculation as pass-b / pass-c soak — anchor

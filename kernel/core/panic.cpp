@@ -1134,7 +1134,7 @@ void Panic(const char* subsystem, const char* message)
     // recursion in the first place. Engage panic-mode serial (so
     // the line below bypasses the spinlock the first dump may have
     // grabbed), emit a one-line marker, halt.
-    if (arch::PanicInProgress())
+    if (!arch::PanicInProgressMark())
     {
         arch::SerialEnterPanicMode();
         arch::SerialWrite("\n[recursive-panic] ");
@@ -1147,7 +1147,6 @@ void Panic(const char* subsystem, const char* message)
         duetos::drivers::watchdog::WatchdogPanicDone();
         arch::Halt();
     }
-    arch::PanicInProgressMark();
     // Front-load the cause before any device-heavy / cross-CPU step
     // below can truncate the dump (see EmitPanicPrecis).
     EmitPanicPrecis(subsystem, message, /*has_value=*/false, 0, reinterpret_cast<u64>(__builtin_return_address(0)));
@@ -1243,15 +1242,17 @@ void Panic(const char* subsystem, const char* message)
     // "panic in phase=<name>" instead of waiting out the full wall
     // timeout. Bare-metal / interactive keeps BSoD-and-halt (the
     // minidump + serial dump above are the real-HW forensic record).
-    if (duetos::test::SmokeProfileGet() != duetos::test::SmokeProfile::None)
+    const bool smoke_run = duetos::test::SmokeProfileGet() != duetos::test::SmokeProfile::None;
+    if (smoke_run)
     {
-        arch::TestExit(duetos::diag::EncodeExit(duetos::diag::BootExitCode::Panic, duetos::diag::BootPhaseCurrent()));
+        arch::TestExitSignal(
+            duetos::diag::EncodeExit(duetos::diag::BootExitCode::Panic, duetos::diag::BootPhaseCurrent()));
     }
     // panic_wait=gdb cmdline: stop for GDB attach instead of
     // halting silently. Smoke profiles skip this gate (they
-    // need the TestExit-driven CI fast-fail above) — the wait
+    // need the exit-code-driven CI fast-fail above) — the wait
     // is for interactive / real-HW investigation only.
-    if (duetos::diag::PanicWaitArmed())
+    if (!smoke_run && duetos::diag::PanicWaitArmed())
         duetos::diag::PanicWaitForDebugger();
     // The dump is out: let the chipset watchdog, if it is on, reset the
     // machine instead of leaving it halted for good.
@@ -1269,7 +1270,7 @@ void PanicWithValue(const char* subsystem, const char* message, u64 value)
     arch::Cli();
 
     // Recursive-panic short-circuit — see Panic() for rationale.
-    if (arch::PanicInProgress())
+    if (!arch::PanicInProgressMark())
     {
         arch::SerialEnterPanicMode();
         arch::SerialWrite("\n[recursive-panic] ");
@@ -1282,7 +1283,6 @@ void PanicWithValue(const char* subsystem, const char* message, u64 value)
         duetos::drivers::watchdog::WatchdogPanicDone();
         arch::Halt();
     }
-    arch::PanicInProgressMark();
     // Front-load the cause (incl. the value) before any device-heavy
     // / cross-CPU step below can truncate the dump (see EmitPanicPrecis).
     EmitPanicPrecis(subsystem, message, /*has_value=*/true, value, reinterpret_cast<u64>(__builtin_return_address(0)));
@@ -1351,15 +1351,17 @@ void PanicWithValue(const char* subsystem, const char* message, u64 value)
                              arch::ReadRbp(), value, /*has_value=*/true);
 
     arch::SerialWrite("[panic] CPU halted — no recovery.\n");
-    if (duetos::test::SmokeProfileGet() != duetos::test::SmokeProfile::None)
+    const bool smoke_run = duetos::test::SmokeProfileGet() != duetos::test::SmokeProfile::None;
+    if (smoke_run)
     {
-        arch::TestExit(duetos::diag::EncodeExit(duetos::diag::BootExitCode::Panic, duetos::diag::BootPhaseCurrent()));
+        arch::TestExitSignal(
+            duetos::diag::EncodeExit(duetos::diag::BootExitCode::Panic, duetos::diag::BootPhaseCurrent()));
     }
     // panic_wait=gdb cmdline: stop for GDB attach instead of
     // halting silently. Smoke profiles skip this gate (they
-    // need the TestExit-driven CI fast-fail above) — the wait
+    // need the exit-code-driven CI fast-fail above) — the wait
     // is for interactive / real-HW investigation only.
-    if (duetos::diag::PanicWaitArmed())
+    if (!smoke_run && duetos::diag::PanicWaitArmed())
         duetos::diag::PanicWaitForDebugger();
     // The dump is out: let the chipset watchdog, if it is on, reset the
     // machine instead of leaving it halted for good.

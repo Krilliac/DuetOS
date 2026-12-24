@@ -209,11 +209,15 @@ FaultCounts FaultCountsSnapshot();
 /// "fault while we were trying to dump the first fault".
 bool PanicInProgress();
 
-/// Mark the panic-in-progress flag set. Idempotent. Visible to all
-/// CPUs once set (volatile store; no atomic needed because the
-/// only race is "two CPUs panic simultaneously" and any ordering
-/// is acceptable — both will short-circuit each other).
-void PanicInProgressMark();
+/// Claim the panic for this CPU and set the flag, in one atomic step.
+/// True for the one call that started the panic: its CPU owns the dump.
+/// False when a panic was already in progress, on any CPU, this one too.
+bool PanicInProgressMark();
+
+/// Is this the CPU whose panic is in progress? False without a panic.
+/// The endings of the panic path use it: only the owner may say that the
+/// dump is finished (drivers::watchdog::WatchdogPanicDone).
+bool PanicOwnedByThisCpu();
 
 /// Recursive-fault halt path. Emits one raw-serial line naming the
 /// offending vector + RIP and halts. Used by the trap dispatcher's

@@ -35,7 +35,7 @@ ticks, so it holds on a machine whose ticks come late.
 |---|---|
 | No CPU takes interrupts any more | 64 s |
 | Interrupts go on, no task runs | `khungtask`'s report becomes 1500 ticks old (15 s at the nominal rate), then 64 s |
-| The kernel panicked, also because it noticed a hang itself (NMI watchdog, soft lockup) | 64 s after the dump is written and the panic screen is drawn |
+| The kernel panicked, also because it noticed a hang itself (NMI watchdog, soft lockup) | 64 s after the dump is written and the panic screen is drawn (its last line says so) |
 | The kernel panicked and `panic_wait=gdb` is set | never on the TCO; an i6300ESB after 34 minutes |
 | The heartbeat thread is stuck in a block read | not at all: the machine works, the hung-task detector reports it |
 
@@ -44,7 +44,12 @@ ticks, so it holds on a machine whose ticks come late.
   works.
 - A panic holds the timer from its first step (`PanicWaitPeersHalt`) so the
   dump is not cut short, and every ending of the panic path calls
-  `WatchdogPanicDone`, which starts one full countdown.
+  `WatchdogPanicDone`, which starts one full countdown. That includes the
+  endings that cut the dump short: a CPU fault inside it, a double fault, a
+  wild RIP, a hardware NMI (`test_panic_endings`).
+- Only the CPU that owns the panic (`PanicOwnedByThisCpu`) can end the hold. A
+  second CPU that panics or faults meanwhile halts without starting the
+  countdown under the first one's dump.
 - `watchdog:max_reload_gap_ms` (kstat, `/proc/kstat`) is the longest time
   between two reloads since boot. A hold by a debugger is not a gap. A soak
   reads it to see how close a working machine came to the 64 s.
@@ -78,7 +83,9 @@ ticks, so it holds on a machine whose ticks come late.
   `hang` stops every CPU with the lockup detectors switched off, `panic`
   panics, `spin` stops one CPU's interrupts with the detectors left on (one
   CPU; with a PMU the NMI watchdog panics first). Each must end in a reset.
-  `control` and `load` must not.
+  `control` and `load` must not. `panic` boots a disk with a crash-dump
+  partition (`DUETOS_NVME_CRASHDUMP=1`) and wants the dump on it before the
+  countdown starts; everywhere else but in `spin` a panic is a FAIL.
 - `DUETOS_BOOTSLOT_HANG=1 tools/test/bootslot-grubenv-smoke.sh` proves the
   fallback to the old slot.
 - Host: `test_chipset_watchdog`, `test_watchdog_map_tco`, `test_hung_task_watch`.

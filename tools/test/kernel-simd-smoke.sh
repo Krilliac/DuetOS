@@ -56,7 +56,7 @@ fi
 expect 1 "\\[simd-probe\\] PASS cpus=0x0*$(printf '%x' "${CPUS}") " "stress PASS (cpus=${CPUS})"
 expect 1 "\\[kernel-simd-selftest\\] PASS \\(level=${DUETOS_SIMD_LEVEL:-(avx2|sse2)}," "self-test PASS"
 expect 0 '\] FAIL($|[^A-Za-z0-9_])' "FAIL"
-expect 0 'PANIC|TRIPLE|kernel oops|KASSERT' "panic / fault"
+expect 0 '\[panic-precis|CPU EXCEPTION|DOUBLE FAULT|wild-kernel-rip|PANIC|TRIPLE|kernel oops|KASSERT' "panic / fault"
 
 if [[ "${fail}" != "0" ]]; then
     echo "kernel-simd-smoke: FAIL (log: ${LOG})" >&2

@@ -430,12 +430,12 @@ constinit util::SatAtomicU64 g_fault_ud = 0;               // #UD
 // happy path and into HaltOnRecursiveFault, which emits one raw-
 // serial line and halts — no DumpDiagnostics, no symbol resolve,
 // no stack walk. The dump-during-dump recursion is the single
-// failure mode this guards against. Volatile because the read on
-// the second CPU's recursive entry must not be hoisted, and a
-// plain atomic isn't worth the overhead — once set, the value
-// never goes back, and any ordering between two simultaneous
-// panickers is acceptable.
-volatile u32 g_panic_in_progress = 0;
+// failure mode this guards against. Holds the id of the CPU that
+// owns the panic, plus one; claimed with one compare-exchange, so
+// of two CPUs that panic at once exactly one dumps. Were both to
+// go on, each would stop the other with its broadcast NMI and no
+// dump would come out. Once set, the value never changes.
+constinit u32 g_panic_in_progress = 0;
 
 // Classify a page fault into a short mnemonic the dump header
 // can show prominently. `err` is the hardware-pushed error code
@@ -993,12 +993,19 @@ u32 LastKernelIrqCallers(u32 cpu, u64* out, u32 out_len)
 
 bool PanicInProgress()
 {
-    return g_panic_in_progress != 0;
+    return __atomic_load_n(&g_panic_in_progress, __ATOMIC_ACQUIRE) != 0;
 }
 
-void PanicInProgressMark()
+bool PanicInProgressMark()
 {
-    g_panic_in_progress = 1;
+    u32 nobody = 0;
+    return __atomic_compare_exchange_n(&g_panic_in_progress, &nobody, cpu::CurrentCpuIdOrBsp() + 1u, false,
+                                       __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
+
+bool PanicOwnedByThisCpu()
+{
+    return __atomic_load_n(&g_panic_in_progress, __ATOMIC_ACQUIRE) == cpu::CurrentCpuIdOrBsp() + 1u;
 }
 
 void HaltOnRecursiveFault(u64 vector, u64 rip)
@@ -1074,6 +1081,9 @@ void HaltOnRecursiveFault(u64 vector, u64 rip)
         // contiguous burst on the UART under either path.
         SerialWriteNRecursiveFault(buf, p);
     }
+    // The dump ends here if it was this CPU's own. Last, because it could
+    // fault as well; the second time round it does nothing.
+    drivers::watchdog::WatchdogPanicDone();
     Halt();
 }
 
@@ -1391,8 +1401,9 @@ extern "C" void TrapDispatch(TrapFrame* frame)
             if (!__atomic_compare_exchange_n(&s_wild_rip_forensic_done, &wr_expected, 1u, false, __ATOMIC_ACQ_REL,
                                              __ATOMIC_ACQUIRE))
             {
-                for (;;)
-                    asm volatile("cli; hlt");
+                // Also the winner itself, when its record faulted.
+                drivers::watchdog::WatchdogPanicDone();
+                Halt();
             }
         }
         if (kmode && wr_wild)
@@ -1492,8 +1503,8 @@ extern "C" void TrapDispatch(TrapFrame* frame)
                 SerialWrite("\n");
             }
             SerialWrite("=== [wild-kernel-rip] end — halting (no cascade, no broadcast) ===\n");
-            for (;;)
-                asm volatile("cli; hlt");
+            drivers::watchdog::WatchdogPanicDone(); // when it cut this CPU's own dump short
+            Halt();
         }
     }
 
@@ -1984,10 +1995,9 @@ extern "C" void TrapDispatch(TrapFrame* frame)
                 p->panic_snapshot_valid = 1;
             }
         }
-        for (;;)
-        {
-            asm volatile("cli; hlt");
-        }
+        // A hardware NMI can stop the very CPU that writes the dump.
+        drivers::watchdog::WatchdogPanicDone();
+        Halt();
     }
 
     // #DF (Double Fault, vector 8). Runs on the dedicated IST1
@@ -2042,8 +2052,8 @@ extern "C" void TrapDispatch(TrapFrame* frame)
         // Mark panic-in-progress so any recursive halt path
         // short-circuits cleanly instead of trying to dump.
         PanicInProgressMark();
-        for (;;)
-            asm volatile("cli; hlt");
+        drivers::watchdog::WatchdogPanicDone(); // when it cut this CPU's own dump short
+        Halt();
     }
 
     // Kernel-stack guard-page hit. Runs BEFORE the extable lookup so
@@ -2594,11 +2604,10 @@ extern "C" void TrapDispatch(TrapFrame* frame)
     // corrupt frame and risks re-faulting. Emit one raw-serial
     // marker so the operator sees the recursion and halt — losing
     // the second dump beats triple-faulting.
-    if (PanicInProgress())
+    if (!PanicInProgressMark())
     {
         HaltOnRecursiveFault(frame->vector, frame->rip);
     }
-    PanicInProgressMark();
 
     // Panic-precis — the single most important line of the dump,
     // emitted FIRST, before any of the device-heavy steps that

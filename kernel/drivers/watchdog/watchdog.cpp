@@ -15,6 +15,7 @@
 #include "arch/x86_64/serial.h"
 #include "arch/x86_64/smp.h"
 #include "arch/x86_64/timer.h"
+#include "arch/x86_64/traps.h"
 #include "core/boot_cmdline.h"
 #include "core/panic.h"
 #include "diag/kstat.h"
@@ -330,13 +331,19 @@ void WatchdogPause()
 
 void WatchdogPanicDone()
 {
-    // The operator asked to wait for a debugger: the timer stays held.
-    if (diag::PanicWaitArmed())
+    // Another CPU still writes its dump: this one panicked, or faulted, on the
+    // side. Or the operator asked to wait for a debugger. The timer stays held.
+    if (!arch::PanicOwnedByThisCpu() || diag::PanicWaitArmed())
         return;
     u32 state = kPaused;
     if (__atomic_compare_exchange_n(&g_state, &state, static_cast<u32>(kArmed), false, __ATOMIC_ACQ_REL,
                                     __ATOMIC_ACQUIRE))
         WatchdogRelease(g_hw.kind, kIo);
+}
+
+bool WatchdogResetsAfterPanic()
+{
+    return __atomic_load_n(&g_state, __ATOMIC_ACQUIRE) == kPaused && !diag::PanicWaitArmed();
 }
 
 void WatchdogTestHang()

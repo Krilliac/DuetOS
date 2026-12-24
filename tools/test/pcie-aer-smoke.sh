@@ -84,7 +84,7 @@ setsid env DUETOS_PRESET="${PRESET}" DUETOS_QMP=1 \
 GUEST_PID=$!
 
 alive() { kill -0 "${GUEST_PID}" 2>/dev/null; }
-paniced() { grep -qE 'PANIC|TRIPLE|kernel oops|KASSERT' "${LOG}" 2>/dev/null; }
+paniced() { grep -qE '\[panic-precis|CPU EXCEPTION|DOUBLE FAULT|wild-kernel-rip|PANIC|TRIPLE|kernel oops|KASSERT' "${LOG}" 2>/dev/null; }
 # Lines of the guest log that match extended regex $1.
 count() { grep -cE -- "$1" "${LOG}" 2>/dev/null || true; }
 

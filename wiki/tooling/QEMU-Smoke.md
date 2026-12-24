@@ -286,7 +286,9 @@ phase-named message instead of timing out the full wall budget.
 | Fail  | `0x40\|ord`| `0x81`..`0x99`| a `RunPhase` callback returned Err |
 | Panic | `0x70\|ord`| `0xE1`..`0xF9`| kernel panic (incl. boot selftest) |
 
-Hung / Fail / Panic only `TestExit` under a smoke profile; bare-metal
+Hung / Fail / Panic only `TestExit` under a smoke profile (a panic on a
+machine without `isa-debug-exit` then ends as any other: watchdog
+countdown, key wait); bare-metal
 / interactive boots keep BSoD-and-halt and the existing init-wedge
 escalation.
 

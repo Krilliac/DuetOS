@@ -291,7 +291,7 @@ echo
 
 # --- Faults ---------------------------------------------------------------
 echo "--- faults (PANIC / TRIPLE / #GP / #PF / task-kill) ---"
-grep -nE 'PANIC|TRIPLE|#GP|#PF|task-kill|kernel oops' "${LOG}" || echo "  (none)"
+grep -nE '\[panic-precis|CPU EXCEPTION|DOUBLE FAULT|wild-kernel-rip|PANIC|TRIPLE|#GP|#PF|task-kill|kernel oops' "${LOG}" || echo "  (none)"
 echo
 
 # --- Verdict --------------------------------------------------------------

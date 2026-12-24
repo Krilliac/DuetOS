@@ -16,10 +16,13 @@
  *   - Selected register snapshot (RSP, RBP)
  *   - Tail of the kernel log ring (last ~20 entries) via
  *     `klog::DumpLogRingTo` with a buffered sink
- *   - Footer "PRESS ANY KEY TO REBOOT"
+ *   - Footer "PRESS ANY KEY TO REBOOT", and whether the chipset
+ *     watchdog reboots the machine by itself or panic_wait=gdb
+ *     stops for a debugger first
  *
- * On any key from the PS/2 controller, issues an 8042 reset
- * (write 0xFE to port 0x64). The classic x86 reset trick — works
+ * On any key from the PS/2 controller that is pressed once the
+ * screen has been up for two seconds (panic_key.h), issues an
+ * 8042 reset (write 0xFE to port 0x64). The classic x86 reset trick — works
  * on every host platform the framebuffer console works on,
  * needs no ACPI dependency.
  *

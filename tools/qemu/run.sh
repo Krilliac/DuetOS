@@ -388,7 +388,9 @@ if [[ -z "${DUETOS_NO_SXS_FIXTURE:-}" \
     echo "[run.sh] staging side-by-side DLL fixtures (SXSTEST.EXE + SXSLIB.DLL, SXSHOST.EXE + SXSPLUG.DLL)" >&2
 fi
 
-python3 "${SCRIPT_DIR}/make-gpt-image.py" "${NVME_IMAGE}"
+# DUETOS_NVME_CRASHDUMP=1 gives the NVMe image the 4 MiB crash-dump partition
+# of an installed disk. Without it a panic writes no dump to any disk.
+DUETOS_IMAGE_CRASHDUMP="${DUETOS_NVME_CRASHDUMP:-}" python3 "${SCRIPT_DIR}/make-gpt-image.py" "${NVME_IMAGE}"
 # DUETOS_STAGE_SATA=0 keeps the caller's staged files off the SATA image, for
 # a fixture that must sit on exactly one disk (a boot-slot record on two
 # disks is ambiguous to the system-volume selection, fs/system_volume.cpp).

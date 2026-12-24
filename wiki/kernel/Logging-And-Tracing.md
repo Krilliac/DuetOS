@@ -189,7 +189,10 @@ the buffer. Every build, the boot self-tests included, clears the
 synthetic bytes as a crash. A ring-3 dump only try-locks the disk
 (trap context, IRQs off): when the device is busy the persist line
 reads `[minidump] disk persist SKIPPED (NVMe busy)` (or AHCI), and the
-boot `disk-persist self-test` prints `SKIP (... busy)`, not FAIL.
+boot `disk-persist self-test` prints `SKIP (... busy)`, not FAIL. The dump
+goes to the disk that has the DuetOS crash-dump partition, NVMe before AHCI;
+where no disk has one the line reads `SKIPPED (no DuetOS crash-dump
+partition)`, as in every QEMU run without `DUETOS_NVME_CRASHDUMP=1`.
 
 The event-trace (`tracer dump`) and PMU sample (`perf dump`) rings
 read every slot under a per-slot ticket sequence lock (odd while a

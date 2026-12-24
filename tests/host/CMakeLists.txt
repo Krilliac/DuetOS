@@ -15467,6 +15467,7 @@ fuvm_extract_span(chipset_watchdog drivers/watchdog/watchdog.cpp "enum State : u
 host_kernel_function(chipset_watchdog drivers/watchdog/watchdog.cpp "void ReloadNote" cw_reload_note)
 host_kernel_function(chipset_watchdog drivers/watchdog/watchdog.cpp "u64 ReadMaxReloadGapMs" cw_read_gap)
 host_kernel_function(chipset_watchdog drivers/watchdog/watchdog.cpp "void WatchdogPanicDone" cw_panic_done)
+host_kernel_function(chipset_watchdog drivers/watchdog/watchdog.cpp "bool WatchdogResetsAfterPanic" cw_resets_after)
 host_kernel_function(chipset_watchdog drivers/watchdog/watchdog.cpp "void WatchdogTick" cw_tick)
 host_kernel_function(chipset_watchdog drivers/watchdog/watchdog.cpp "bool Arm" cw_arm)
 host_kernel_function(chipset_watchdog drivers/watchdog/watchdog.cpp "power::SuspendVerdict SuspendPrepare" cw_suspend_prepare)
@@ -15475,6 +15476,29 @@ host_kernel_function(chipset_watchdog drivers/watchdog/watchdog.cpp "void Watchd
 host_kernel_function(chipset_watchdog drivers/watchdog/watchdog.cpp "void WatchdogPet" cw_pet)
 host_kernel_function(chipset_watchdog drivers/watchdog/watchdog.cpp "void WatchdogDisarm" cw_disarm)
 host_kernel_function(chipset_watchdog drivers/watchdog/watchdog.cpp "void WatchdogPause" cw_pause)
+# The endings of a panic outside core::Panic, and the key that its screen asks for.
+if(NOT MSVC) # privileged instructions are caught with POSIX signals
+    add_host_test(panic_endings)
+    target_link_libraries(test_panic_endings PRIVATE Threads::Threads)
+    host_kernel_function(panic_endings arch/x86_64/traps.cpp "bool PanicInProgress" pe_in_progress)
+    host_kernel_function(panic_endings arch/x86_64/traps.cpp "bool PanicInProgressMark" pe_mark)
+    host_kernel_function(panic_endings arch/x86_64/traps.cpp "bool PanicOwnedByThisCpu" pe_owned)
+    host_kernel_function(panic_endings arch/x86_64/traps.cpp "void HaltOnRecursiveFault" pe_recursive_fault)
+    fuvm_extract_span(panic_endings arch/x86_64/traps.cpp
+        "if (frame->vector == 8)" "// Kernel-stack guard-page hit." pe_double_fault)
+    fuvm_extract_span(panic_endings arch/x86_64/traps.cpp
+        "const bool kmode = (frame->cs & 3) == 0;" "// DIAG: capture the interrupted kernel-mode RIP" pe_wild_rip)
+    fuvm_extract_span(panic_endings arch/x86_64/traps.cpp
+        "// Cross-CPU panic broadcast (or any unclaimed NMI)." "// #DF (Double Fault, vector 8)." pe_nmi_halt)
+    fuvm_extract_span(panic_endings drivers/watchdog/watchdog.cpp "enum State : u32" "};" pe_state_enum)
+    host_kernel_function(panic_endings drivers/watchdog/watchdog.cpp "void WatchdogPanicDone" pe_panic_done)
+    host_kernel_function(panic_endings diag/panic_wait.cpp "void PanicWaitForDebugger" pe_wait)
+endif()
+add_host_test(panic_screen_key)
+host_kernel_function(panic_screen_key diag/bsod.cpp "bool Read8042Byte" psk_read_byte)
+host_kernel_function(panic_screen_key diag/bsod.cpp "[[noreturn]] void WaitForKeyAndReset" psk_wait)
+host_kernel_function(panic_screen_key diag/bsod.cpp "void BsodWaitForKey" psk_wait_for_key)
+host_kernel_function(panic_screen_key diag/bsod.cpp "const char* FooterText" psk_footer)
 add_host_test(lid_lock)
 host_kernel_function(lid_lock env/power_actions.cpp "bool LockForLid" ll_lock_for_lid)
 add_host_test(tpm_after_shutdown)
@@ -15498,6 +15522,7 @@ fuvm_extract_span(suspend_register_race power/suspend.cpp "constexpr u32 kMaxPar
 host_kernel_function(suspend_register_race power/suspend.cpp "bool PowerSuspendRegister" srr_register)
 if(NOT MSVC)
     add_test(NAME watchdog_smoke_time_limit COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/../../tools/test/test-watchdog-smoke-time-limit.py")
+    add_test(NAME acpi_battery_smoke_sampling COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/../../tools/test/test-acpi-battery-smoke-sampling.py")
 endif()
 
 # b1-install: the real installer.cpp + boot_slot.cpp over an in-memory disk

@@ -14,6 +14,11 @@ stub tools/qemu/run.sh (no emulator needed), and checks:
     never ends a run the script would still have judged;
   - the VM is gone when the script ends: after a PASS, after a FAIL, and
     after SIGTERM, SIGHUP or SIGINT in the middle of a run;
+  - a panic is a FAIL wherever none was asked for, in every form the kernel
+    prints it (only one of them says "PANIC"), and also when the reset would come
+    only after the watched time;
+  - `panic` boots a disk with a crash-dump partition and wants the dump on it
+    before the countdown starts;
   - `panic` and `spin` (a kernel that notices its own hang) want the reset
     inside a window that starts when the dump is out, and `spin` boots one
     CPU, because other CPUs would keep the machine alive.
@@ -44,6 +49,7 @@ RUN_STUB = r"""#!/usr/bin/env bash
 printf '%s' "${DUETOS_TIMEOUT-unset}" > "${STUB_OUT}/timeout"
 printf '%s' "${DUETOS_SMP-unset}" > "${STUB_OUT}/smp"
 printf '%s' "${DUETOS_EXTRA_CMDLINE-}" > "${STUB_OUT}/cmdline"
+printf '%s' "${DUETOS_NVME_CRASHDUMP-unset}" > "${STUB_OUT}/crashdump"
 echo $$ > "${STUB_OUT}/pid"
 printf '%b\n' "${STUB_LOG:-}"
 exec sleep "${STUB_LIFE:-300}"
@@ -164,7 +170,64 @@ class WatchdogSmokeTimeLimit(unittest.TestCase):
         self.assertGreater(self.limit(), 2 * BOOT + 80)
         self.assert_stub_gone()
 
-    PANIC_LOG = ARMED + "\n[watchdog] test panic: the kernel panics now\n[panic] CPU halted"
+    PANIC_START = ARMED + "\n[watchdog] test panic: the kernel panics now\n"
+    ON_DISK = "[minidump] disk persist OK (NVMe)\n"
+    PANIC_LOG = PANIC_START + ON_DISK + "[panic] CPU halted"
+
+    # First lines of the ways a kernel goes down.
+    CRASHES = (
+        "[panic-precis] mm/kheap: double free caller=0x1 cpu=0x0 hv=QEMU",
+        "[panic] mm/kheap: double free",
+        "** CPU EXCEPTION **",
+        "[!!! DOUBLE FAULT (vec 8) - ist1 stack ]",
+        "=== [wild-kernel-rip] first wild kernel saved-RIP",
+        "[init-wedge] PANIC: silent_heartbeats=0x3",
+    )
+
+    def test_a_panic_fails_a_run_that_wants_a_working_machine(self) -> None:
+        # The VM is still there at the end: 64 s pass before the reset.
+        for mode, start in (("control", ARMED), ("load", ARMED + "\n[stress] start"), ("off", self.HANG_LOG)):
+            for crash in self.CRASHES:
+                with self.subTest(mode=mode, crash=crash):
+                    res = self.run_mode(mode, start + "\n" + crash)
+                    self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+                    self.assertIn("panicked", res.stderr)
+                    self.assert_stub_gone()
+
+    HANG_LOG = ARMED + "\n[watchdog] test hang: every CPU stops now"
+
+    def test_hang_that_is_reset_passes(self) -> None:
+        res = self.run_mode("hang", self.HANG_LOG, life=4, extra={"WD_RESET_MIN_SECS": "2", "WD_RESET_MAX_SECS": "12"})
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+    def test_hang_that_panics_fails(self) -> None:
+        # The reset came, but after a panic: the hang was not what was tested.
+        for crash in self.CRASHES:
+            with self.subTest(crash=crash):
+                res = self.run_mode(
+                    "hang",
+                    self.HANG_LOG + "\n" + crash + "\n[panic] CPU halted",
+                    life=4,
+                    extra={"WD_RESET_MIN_SECS": "2", "WD_RESET_MAX_SECS": "12"},
+                )
+                self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+                self.assertIn("panicked", res.stderr)
+
+    def test_panic_wants_the_dump_on_disk_first(self) -> None:
+        window = {"WD_RESET_MIN_SECS": "2", "WD_RESET_MAX_SECS": "12"}
+        end = "[panic] CPU halted"
+        for log in (
+            self.PANIC_START + end,
+            self.PANIC_START + "[minidump] disk persist PARTIAL/FAILED bytes_written=0\n" + end,
+            self.PANIC_START + end + "\n" + self.ON_DISK,
+            # The line of an earlier dump (a program that crashed) is not enough.
+            ARMED + "\n" + self.ON_DISK + "[watchdog] test panic: the kernel panics now\n" + end,
+        ):
+            with self.subTest(log=log):
+                res = self.run_mode("panic", log, life=4, extra=window)
+                self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+                self.assertIn("dump", res.stderr)
+        self.assertEqual((self.out / "crashdump").read_text(), "1")
 
     def test_panic_reset_inside_the_window_passes(self) -> None:
         # The stub "resets" 4 s after it printed that the dump is out.

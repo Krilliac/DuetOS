@@ -106,7 +106,7 @@ qmp() { DUETOS_PRESET="${PRESET}" "${REPO_ROOT}/tools/qemu/qmp.sh" "$@" 2>/dev/n
 has() { grep -qF -- "$1" "${LOG}" 2>/dev/null; }
 alive() { kill -0 "${GUEST_PID}" 2>/dev/null; }
 powered_off() { qmp status | grep -q '"status": *"shutdown"'; }
-paniced() { grep -qE 'PANIC|TRIPLE|kernel oops' "${LOG}" 2>/dev/null; }
+paniced() { grep -qE '\[panic-precis|CPU EXCEPTION|DOUBLE FAULT|wild-kernel-rip|PANIC|TRIPLE|kernel oops' "${LOG}" 2>/dev/null; }
 
 # 1. Boot until the SCI is armed AND bring-up finished (storage attached).
 waited=0

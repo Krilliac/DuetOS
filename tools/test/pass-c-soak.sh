@@ -148,7 +148,7 @@ check_present "chrome-text-selftest PASS"   '\[chrome-text-selftest\] PASS'
 check_present "pass-c-selftest PASS"        '\[pass-c-selftest\] PASS'
 check_present "pass-b-selftest PASS"        '\[pass-b-selftest\] PASS'
 check_present "boot reached steady state"   '(Entering idle loop|login: gate up)'
-check_absent  "PANIC / TRIPLE"              'PANIC|TRIPLE'
+check_absent  "PANIC / TRIPLE"              '\[panic-precis|CPU EXCEPTION|DOUBLE FAULT|wild-kernel-rip|PANIC|TRIPLE'
 check_absent  "oom-slab-fault"              'oom-slab-fault'
 
 # soft-lockup: only the diag/soft-lockup WARN line is the canonical

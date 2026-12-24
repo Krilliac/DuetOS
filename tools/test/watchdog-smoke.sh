@@ -8,9 +8,10 @@
 #            and the kernel's own lockup detectors are switched off first.
 #            With watchdog=1 the chipset must reset the VM 60 to 80 s later.
 #   panic    watchdog_test=panic: the kernel panics. The timer is held while
-#            the dump is written and must reset the VM 60 to 80 s after the
-#            panic's last line. Without this a kernel that notices its own
-#            hang would stay halted for good, and an A/B slot never fall back.
+#            the dump is written to the crash-dump partition of the NVMe disk,
+#            and must reset the VM 60 to 80 s after the panic's last line.
+#            Without this a kernel that notices its own hang would stay halted
+#            for good, and an A/B slot never fall back.
 #   spin     watchdog_test=spin on one CPU: it stops taking interrupts and the
 #            lockup detectors stay on. With a PMU the NMI watchdog panics
 #            first (then as `panic`); without one, as in QEMU without KVM,
@@ -20,6 +21,10 @@
 #   control  watchdog=1 and no hang: no reset during WD_CONTROL_SECS.
 #   load     like control, with `stress=mix` keeping the CPUs and memory busy
 #            for the whole time.
+#
+# A panic nobody asked for is a FAIL in `hang`, `off`, `control` and `load`,
+# also when the VM is still there at the end: its reset would come 64 s after
+# the dump.
 #
 # A guest reset ends QEMU here: run.sh passes -no-reboot, and this script undoes
 # its -no-shutdown, which would leave a reset VM paused and looking hung.
@@ -64,7 +69,7 @@ esac
 qemu_args+=(-action shutdown=poweroff)
 case "${MODE}" in
     hang) cmdline="watchdog=1 watchdog_test=hang" ;;
-    panic) cmdline="watchdog=1 watchdog_test=panic" ;;
+    panic) cmdline="watchdog=1 watchdog_test=panic"; export DUETOS_NVME_CRASHDUMP=1 ;;
     # One CPU: any other one would go on running tasks and reloading the timer.
     spin) cmdline="watchdog=1 watchdog_test=spin"; export DUETOS_SMP=1 ;;
     off) cmdline="watchdog_test=hang" ;;
@@ -107,6 +112,8 @@ VM=$!
 # run.sh execs `timeout`, which runs QEMU and passes a signal on to it, so
 # this pid lives exactly as long as the VM.
 alive() { kill -0 "${VM}" 2>/dev/null; }
+# The first lines of a kernel that goes down. Only one of them says "PANIC".
+panicked() { grep -qaE '\[panic(-precis)?\]|CPU EXCEPTION|DOUBLE FAULT|\[wild-kernel-rip\]|PANIC' "${LOG}"; }
 wait_for()
 {
     local waited=0
@@ -123,11 +130,12 @@ wait_for()
 if [[ "${MODE}" == "control" || "${MODE}" == "load" ]]; then
     start=${SECONDS}
     while ((SECONDS - start < CONTROL_SECS)); do
+        panicked && fail "the guest panicked"
         alive || fail "reset after $((SECONDS - start))s of running"
         sleep 2
     done
+    panicked && fail "the guest panicked"
     alive || fail "reset after $((SECONDS - start))s of running"
-    grep -qaE "PANIC|TRIPLE" "${LOG}" && fail "the guest panicked"
     grep -qaF "[stress] done" "${LOG}" && fail "the load ended before the watched time did"
     say "PASS: ${TIMER} armed, no reset in ${CONTROL_SECS}s (${MODE})"
     exit 0
@@ -135,7 +143,12 @@ fi
 
 case "${MODE}" in
     # The countdown starts when the dump is out and the screen is drawn.
-    panic) wait_for "[watchdog] test panic"; wait_for "[panic] CPU halted" ;;
+    panic)
+        wait_for "[watchdog] test panic"
+        wait_for "[panic] CPU halted"
+        sed -n '/\[watchdog\] test panic/,/\[panic\] CPU halted/p' "${LOG}" | grep -qaF "[minidump] disk persist OK" ||
+            fail "the countdown starts without a dump on disk"
+        ;;
     spin) wait_for "[watchdog] test spin" ;;
     *) wait_for "[watchdog] test hang" ;;
 esac
@@ -145,10 +158,15 @@ while alive && ((SECONDS - start < limit)); do sleep 1; done
 took=$((SECONDS - start))
 if [[ "${MODE}" == "off" ]]; then
     alive || fail "something ended the VM after ${took}s without the watchdog"
+    panicked && fail "the guest panicked: the hang was not what was tested"
     say "PASS: without watchdog=1 the VM is still hung after ${took}s"
     exit 0
 fi
 alive && fail "still hung after ${took}s"
 ((took >= RESET_MIN)) || fail "reset after only ${took}s"
-grep -qaF "[panic] CPU halted" "${LOG}" && panicked=" (after a panic)"
-say "PASS (${MODE}): ${TIMER} reset the VM after ${took}s${panicked:-}"
+note=""
+if panicked; then
+    [[ "${MODE}" != "hang" ]] || fail "reset after ${took}s, but the guest panicked: the hang was not what was tested"
+    note=" (after a panic)"
+fi
+say "PASS (${MODE}): ${TIMER} reset the VM after ${took}s${note}"

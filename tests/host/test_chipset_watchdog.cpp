@@ -12,7 +12,8 @@
 //     sleeping, waking and switching off never ends in a reset (the state
 //     functions of watchdog.cpp, compiled from there)
 //   - a panic that finished its dump lets the timer run once, so the machine
-//     is reset, unless a debugger was asked for
+//     is reset, unless a debugger was asked for; only the CPU that owns the
+//     panic says that it is finished
 //   - reloads do not depend on how fast scheduler ticks come, and stop when
 //     khungtask stops reporting
 
@@ -32,6 +33,11 @@
 namespace duetos::arch
 {
 void SerialWrite(const char*) {}
+bool g_owns_panic = true;
+bool PanicOwnedByThisCpu()
+{
+    return g_owns_panic;
+}
 } // namespace duetos::arch
 
 namespace duetos::power
@@ -174,6 +180,7 @@ namespace
 #include "cw_pause.inc"
 #include "cw_pet.inc"
 #include "cw_panic_done.inc"
+#include "cw_resets_after.inc"
 #include "cw_tick.inc"
 } // namespace duetos::drivers::watchdog
 
@@ -759,6 +766,20 @@ void TestPanicLetsItRun(WatchdogKind kind)
     WatchdogPanicDone();
     g_chip.Advance(30'000u);
     EXPECT_EQ(g_chip.resets, 1u);
+    // Another CPU panics in its NMI handler and is done at once, while the
+    // first one writes for five more minutes.
+    NewMachine(kind);
+    WatchdogInit();
+    Beats(3);
+    WatchdogPause();
+    duetos::arch::g_owns_panic = false;
+    WatchdogPanicDone();
+    duetos::arch::g_owns_panic = true;
+    g_chip.Advance(300'000u);
+    EXPECT_EQ(g_chip.resets, 0u);
+    WatchdogPanicDone();
+    g_chip.Advance(70'000u);
+    EXPECT_EQ(g_chip.resets, 1u);
     // panic_wait=gdb: the operator wants the machine as it is.
     NewMachine(kind);
     duetos::diag::g_panic_wait = true;
@@ -783,6 +804,37 @@ void TestPanicLetsItRun(WatchdogKind kind)
     EXPECT_EQ(g_accesses, 0u);
     g_chip.Advance(3'600'000u);
     EXPECT_EQ(g_chip.resets, 0u);
+    g_pci_count = 0;
+}
+
+// The panic screen, drawn while the timer is held, announces the reset exactly
+// when it comes.
+void TestScreenAnnouncesTheReset(WatchdogKind kind)
+{
+    enum
+    {
+        NoTimer,
+        SwitchedOff,
+        Debugger,
+        Running,
+    };
+    for (const int state : {NoTimer, SwitchedOff, Debugger, Running})
+    {
+        UsePci(kind);
+        NewMachine(kind);
+        if (state != NoTimer)
+            WatchdogInit();
+        if (state == SwitchedOff)
+            WatchdogDisarm();
+        duetos::diag::g_panic_wait = state == Debugger;
+        WatchdogPause();
+        const bool announced = WatchdogResetsAfterPanic();
+        WatchdogPanicDone();
+        g_chip.Advance(70'000u);
+        EXPECT_EQ(announced, g_chip.resets == 1u);
+        EXPECT_EQ(announced, state == Running);
+        duetos::diag::g_panic_wait = false;
+    }
     g_pci_count = 0;
 }
 
@@ -884,6 +936,7 @@ int main()
     {
         TestHooksBeforeStart(kind);
         TestPanicLetsItRun(kind);
+        TestScreenAnnouncesTheReset(kind);
         TestWhoReloads(kind);
     }
     return finish_main("chipset_watchdog");
