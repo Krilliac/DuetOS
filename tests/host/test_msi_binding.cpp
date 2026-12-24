@@ -48,8 +48,9 @@ std::string g_late_file;   // another program creates it right before our CREATE
 std::string g_write_limit; // writes to this file fail after the first byte
 std::string g_console;
 bool g_profile_known = true;
-std::string g_locked;   // DeleteFileA answers "sharing violation" for this file
-DWORD g_attr_error = 0; // GetFileAttributesA fails with it although the file is there
+std::string g_locked;      // DeleteFileA refuses this file,
+DWORD g_locked_error = 32; // with "sharing violation" or 5, "access denied"
+DWORD g_attr_error = 0;    // GetFileAttributesA fails with it although the file is there
 
 // Lookups fail while the file or key may well be there: the kernel's table of 8
 // registry handles per process is full, the right to read is gone. Lookup number
@@ -97,6 +98,7 @@ void Reset()
     FailLookups(-1, false);
     g_profile_known = true;
     g_locked.clear();
+    g_locked_error = 32;
     g_attr_error = 0;
     g_error = 0;
     g_may_write = true;
@@ -145,7 +147,7 @@ DWORD GetFileAttributesA(const char* path)
     if (g_attr_error != 0 || LookupFails())
         g_error = g_attr_error != 0 ? g_attr_error : 5;
     else if (g_files.count(path) == 0 && g_dirs.count(path) == 0)
-        g_error = 2;
+        g_error = g_dirs.count(Parent(path)) == 0 ? 3 : 2; // as Windows: "path not found" without the folder
     else
         return 0x80u;
     return 0xFFFFFFFFu;
@@ -205,7 +207,7 @@ BOOL DeleteFileA(const char* path)
     if (!g_may_write)
         g_error = 5;
     else if (g_locked == path)
-        g_error = 32;
+        g_error = g_locked_error;
     else if (g_files.erase(path) == 0)
         g_error = 2;
     else
@@ -453,10 +455,11 @@ void AnyLookupMayFail()
 void ACacheWithoutItsMarkNeedsAnAnswerToo()
 {
     Reset();
+    const Snapshot absent = Now();
     EXPECT_EQ(Install(), 0u);
-    Snapshot empty = Now();
-    empty.files.erase(kHello);
-    empty.values.clear();
+    Snapshot empty = absent; // none of the product's files and values, only its keys
+    empty.files[kCache] = g_files.at(kCache);
+    empty.keys = g_keys;
     Snapshot foreign = empty;
     foreign.values[kEntry + "|DisplayName"] = "Other App";
 
@@ -478,8 +481,29 @@ void ACacheWithoutItsMarkNeedsAnAnswerToo()
                 EXPECT_TRUE(g_keys.count(kEntry) == 0 || g_files.count(kCache) != 0);
                 EXPECT_TRUE(rc != 0);
                 if (rc == MSI_ERR_UNKNOWN_PRODUCT)
+                {
                     EXPECT_EQ(g_keys.count(kEntry), state == &foreign ? size_t{1} : size_t{0});
+                    // "Not installed" is the answer once nothing of the run is left.
+                    EXPECT_EQ(g_files.count(kCache), state == &foreign ? size_t{1} : size_t{0});
+                }
             }
+        }
+    }
+
+    // Somebody else's entry is never written into, also when the look at it fails.
+    for (const bool all : {true, false})
+    {
+        for (int at = 0;; ++at)
+        {
+            Restore(foreign);
+            FailLookups(at, all);
+            const UINT rc = Install();
+            const bool reached = g_lookups > at;
+            FailLookups(-1, false);
+            if (!reached)
+                break;
+            EXPECT_TRUE(rc != 0);
+            EXPECT_TRUE(Now() == foreign);
         }
     }
 }
@@ -521,20 +545,24 @@ void ListingReportsWhatItCouldNotRead()
 // A file that could be neither deleted nor looked at is still there.
 void ARefusedDeleteIsNotAMissingFile()
 {
-    for (const DWORD query : {5u, 2u}) // 2: a lower layer may call any failure that
+    for (const DWORD refusal : {32u, 5u}) // sharing violation, access denied
     {
-        Reset();
-        EXPECT_EQ(Install(), 0u);
-        g_locked = kHello;
-        g_attr_error = query;
-        EXPECT_TRUE(Remove() != 0);
-        g_attr_error = 0;
-        EXPECT_EQ(g_files.count(kHello), 1u);
-        EXPECT_EQ(g_files.count(kCache), 1u);
-        EXPECT_EQ(g_keys.count(kEntry), 1u);
-        g_locked.clear();
-        EXPECT_EQ(Remove(), 0u);
-        EXPECT_EQ(g_files.size(), 1u);
+        for (const DWORD query : {5u, 2u}) // 2: a lower layer may call any failure that
+        {
+            Reset();
+            EXPECT_EQ(Install(), 0u);
+            g_locked = kHello;
+            g_locked_error = refusal;
+            g_attr_error = query;
+            EXPECT_TRUE(Remove() != 0);
+            g_attr_error = 0;
+            EXPECT_EQ(g_files.count(kHello), 1u);
+            EXPECT_EQ(g_files.count(kCache), 1u);
+            EXPECT_EQ(g_keys.count(kEntry), 1u);
+            g_locked.clear();
+            EXPECT_EQ(Remove(), 0u);
+            EXPECT_EQ(g_files.size(), 1u);
+        }
     }
 }
 

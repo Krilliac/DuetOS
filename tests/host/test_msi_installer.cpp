@@ -809,19 +809,40 @@ void UnknownAnswersStopTheRun()
     EXPECT_EQ(entry.files.count(kCache), 1u);
 
     // A permanent component keeps what is there; for that it has to be there.
+    // Refused before anything changes: the one step is the look at an empty entry.
     FakeSystem file;
+    file.fuel = 1;
     h = MakeHost(file);
     h.file_exists = [](void*, const char* p) -> int { return p == std::string(kBig) ? MSI_UNKNOWN : MSI_ABSENT; };
     EXPECT_TRUE(MsiInstallPackage(kMsiFixture_permanent, sizeof(kMsiFixture_permanent), &h) != 0);
+    EXPECT_FALSE(file.Dead());
     EXPECT_TRUE(file.files.empty());
     EXPECT_TRUE(file.keys == FakeSystem{}.keys);
     FakeSystem setting;
+    setting.fuel = 1;
     h = MakeHost(setting);
     h.reg_value_exists = [](void*, const char* k, const char*) -> int
     { return k == std::string("Software\\DuetOSMsiSmoke\\Kept") ? MSI_UNKNOWN : MSI_ABSENT; };
     EXPECT_TRUE(MsiInstallPackage(kMsiFixture_permanent, sizeof(kMsiFixture_permanent), &h) != 0);
+    EXPECT_FALSE(setting.Dead());
     EXPECT_TRUE(setting.files.empty());
     EXPECT_TRUE(setting.keys == FakeSystem{}.keys);
+
+    // Which parents of the Uninstall entry were there: a rollback prunes the
+    // others, so without that answer nothing may start.
+    FakeSystem parent;
+    parent.fuel = 1;
+    h = MakeHost(parent);
+    h.reg_key_exists = [](void* c, const char* k) -> int
+    {
+        if (k == std::string("Software\\Microsoft"))
+            return MSI_UNKNOWN;
+        return Sys(c).keys.count(k) != 0;
+    };
+    EXPECT_TRUE(MsiInstallPackage(kMsiFixture_good, sizeof(kMsiFixture_good), &h) != 0);
+    EXPECT_FALSE(parent.Dead());
+    EXPECT_TRUE(parent.files.empty());
+    EXPECT_TRUE(parent.keys == FakeSystem{}.keys);
 
     // Another program's value appears while the files are written, and the second
     // look at it fails.
