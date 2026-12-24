@@ -13911,6 +13911,9 @@ host_kernel_function(sched_enumerate sched/sched.cpp "void SchedEnumerate" sched
 # A JS String value never wraps a failed allocation (kernel/web).
 add_test(NAME js_string_producer_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-js-string-producer-contract.py")
 
+# CI installs packages through one script, without the recommendations that a slow mirror turned into killed jobs.
+add_test(NAME ci_apt_install_contract COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/../../tools/test/test-ci-apt-install-contract.py")
+
 # n-usb-smokes: the QEMU smokes take values only out of finished log lines.
 add_test(NAME guest_log_reading_contract COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/../../tools/test/test-guest-log-reading-contract.py")
 

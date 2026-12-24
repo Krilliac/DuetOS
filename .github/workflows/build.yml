@@ -360,6 +360,7 @@ jobs:
           python3 tools/test/test-smoke-repro-loop-contract.py
           python3 tools/test/test-check-local-ctest-contract.py
           python3 tools/test/test-gfx-clean-smoke-contract.py
+          python3 tools/test/test-ci-apt-install-contract.py
           python3 tools/test/test-ci-build-cache-contract.py
           python3 tools/test/test-ci-preset-coverage-contract.py
           python3 tools/test/test-publish-rolling-gate-contract.py
