@@ -57,6 +57,7 @@ struct SlotGenTable
 };
 
 constinit SlotGenTable g_slot_gens[kMaxVolumes] = {};
+constinit Fat32FileChangedFn g_file_changed_hook = nullptr;
 
 SlotGenTable& SlotTableFor(const Volume& v)
 {
@@ -80,10 +81,18 @@ u64 Fat32SlotGeneration(const Volume& v, u64 slot_pos)
     return t.map.Get(slot_pos, t.base);
 }
 
+void Fat32NotifyFileChanged(const Volume& v, u64 slot_pos)
+{
+    const Fat32FileChangedFn fn = __atomic_load_n(&g_file_changed_hook, __ATOMIC_ACQUIRE);
+    if (fn != nullptr)
+        fn(v.mount_incarnation, slot_pos);
+}
+
 u64 Fat32SlotGenerationBump(const Volume& v, u64 slot_pos)
 {
     if (slot_pos == 0)
         return 0;
+    Fat32NotifyFileChanged(v, slot_pos);
     SlotGenTable& t = SlotTableFor(v);
     SeedSlotTable(t);
     const u64 gen = NextObjectGeneration();
@@ -495,6 +504,16 @@ bool WalkRootIntoSnapshot(Volume& v, u32 first_cluster)
 }
 
 } // namespace internal
+
+bool Fat32RegisterFileChangedHook(Fat32FileChangedFn fn)
+{
+    Fat32FileChangedFn expected = nullptr;
+    if (fn == nullptr)
+        return false;
+    return __atomic_compare_exchange_n(&internal::g_file_changed_hook, &expected, fn, false, __ATOMIC_ACQ_REL,
+                                       __ATOMIC_ACQUIRE) ||
+           expected == fn;
+}
 
 bool Fat32ListDirByClusterChecked(const Volume* v, u32 first_cluster, DirEntry* out, u32 cap, u32* out_count)
 {

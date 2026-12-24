@@ -67,27 +67,44 @@ u64 FindInSet(const DllSet& set, const char* dll_name)
 // `SxsCacheRelease` by a failed load, `DllUnload`, a failed spawn or
 // process teardown (`ProcessReleaseDllImages`); once an entry's
 // `ref_count` reaches 0 it stays cached as a warm hit until slot
-// pressure, budget pressure (`kSxsCacheBudgetBytes`) or memory reclaim
+// pressure, budget pressure (`SxsCacheBudgetBytes`) or memory reclaim
 // (`SxsCacheEvictUnused`, mm/reclaim) drops the least-recently-used
 // unused entries.
+//
+// An entry is a copy of one file, named as fat32::DirEntry names it: the
+// mount, the position of its directory record and that slot's generation.
+// Every lookup asks the directory first. A create, delete or rename moves the
+// generation; a write or truncate does not (nor does it touch the write time),
+// so the FAT32 driver reports every change (CacheFileChanged) and the copy is
+// retired before the writer returns. A place is taken before the file is read,
+// so a change during the read is reported to it as well. For a change between
+// the lookup and the taking of the place there is nobody to tell: the size is
+// asked for again after the read, or the first part of a longer file would pass
+// for the whole.
 //
 // SMP locking: `g_sxs_cache_lock` serializes all `g_cache[]`,
 // `g_cache_bytes`, and `g_cache_seq` mutations. Lock-order rule:
 // NEVER call `KMalloc`, `KFree`, `Fat32*`, `KLOG_*`, or `SerialWrite`
-// while holding `g_sxs_cache_lock` — evicted buffers are detached
-// into a caller-local array under the lock and freed after unlock.
+// while holding `g_sxs_cache_lock` — an evicted buffer is detached under the
+// lock and freed after unlock. CacheFileChanged runs under a FAT32 volume's
+// lock, so that lock comes before this one.
 // ---------------------------------------------------------------
-constexpr u32 kCacheSlots = 48;
+constexpr u32 kCacheSlots = 128;
+static_assert(kCacheSlots >= 2 * kSxsProcessFiles, "one process must not be able to fill the cache");
+static_assert(SxsProcessBytes(0) >= kSxsMaxDllBytes && SxsProcessBytes(0) < SxsCacheBudgetBytes(0),
+              "a process may load the largest DLL, and never use up the budget");
 
 struct CacheEntry
 {
-    u32 volume;
-    u64 mount_incarnation; // slots are reused: the mount the bytes came from
-    char path[128];
-    u8* bytes;
+    u64 mount_incarnation; // never reused, on any volume
+    u64 slot_pos;
+    u64 slot_gen;
+    u8* bytes; // nullptr = free place
     u64 len;
-    u32 ref_count;
     u64 last_used_seq;
+    u32 ref_count;
+    bool loading; // the file is still being read into `bytes`
+    bool retired; // no longer the file's content: found by nobody, freed by the last user
 };
 
 constinit sync::SpinLock g_sxs_cache_lock = {};
@@ -95,207 +112,261 @@ CacheEntry g_cache[kCacheSlots];
 u64 g_cache_bytes = 0;
 u64 g_cache_seq = 0;
 
-CacheEntry* CacheFindLocked(u32 volume, u64 incarnation, const char* path)
+CacheEntry* CacheFindLocked(const fat::DirEntry& file)
 {
     for (auto& e : g_cache)
     {
-        if (e.bytes == nullptr || e.volume != volume || e.mount_incarnation != incarnation)
-            continue;
-        if (NameCiEqual(e.path, path))
+        if (e.bytes != nullptr && !e.loading && !e.retired && e.mount_incarnation == file.mount_incarnation &&
+            e.slot_pos == file.slot_pos && e.slot_gen == file.slot_gen && e.len == file.size_bytes)
             return &e;
     }
     return nullptr;
 }
 
-bool CacheDetachOneLruUnusedLocked(u8** out_freed)
+// Empty the place of `e`; the caller frees the returned bytes after unlock.
+u8* CacheDetachLocked(CacheEntry& e)
 {
-    u32 victim = kCacheSlots;
-    u64 oldest = ~u64(0);
-    for (u32 i = 0; i < kCacheSlots; ++i)
-    {
-        if (g_cache[i].bytes == nullptr || g_cache[i].ref_count != 0)
-            continue;
-        if (g_cache[i].last_used_seq < oldest)
-        {
-            oldest = g_cache[i].last_used_seq;
-            victim = i;
-        }
-    }
-    if (victim >= kCacheSlots)
-        return false;
-    *out_freed = g_cache[victim].bytes;
-    if (g_cache_bytes >= g_cache[victim].len)
-        g_cache_bytes -= g_cache[victim].len;
-    else
-        g_cache_bytes = 0;
-    g_cache[victim] = {};
-    return true;
+    u8* const bytes = e.bytes;
+    g_cache_bytes = g_cache_bytes >= e.len ? g_cache_bytes - e.len : 0;
+    e = {};
+    return bytes;
 }
 
-bool CacheDetachRoomLocked(u64 need_bytes, u8* (&to_free)[kCacheSlots], u32& free_count)
+// Drop one reference. Returns bytes to free after unlock, or nullptr.
+u8* CacheDropRefLocked(CacheEntry& e)
 {
-    if (need_bytes > kSxsCacheBudgetBytes)
-        return false;
-    while (g_cache_bytes > kSxsCacheBudgetBytes - need_bytes)
-    {
-        u8* detached = nullptr;
-        if (!CacheDetachOneLruUnusedLocked(&detached))
-            return false;
-        if (detached != nullptr && free_count < kCacheSlots)
-            to_free[free_count++] = detached;
-    }
-    for (const auto& e : g_cache)
-    {
-        if (e.bytes == nullptr)
-            return true;
-    }
-    u8* detached = nullptr;
-    if (!CacheDetachOneLruUnusedLocked(&detached))
-        return false;
-    if (detached != nullptr && free_count < kCacheSlots)
-        to_free[free_count++] = detached;
-    return true;
+    if (e.ref_count > 0)
+        --e.ref_count;
+    return e.ref_count == 0 && e.retired ? CacheDetachLocked(e) : nullptr;
 }
 
-bool CachePlaceLocked(u32 volume, u64 incarnation, const char* path, u8* bytes, u64 len)
+// The least recently used entry that no process has mapped, or nullptr.
+u8* CacheDetachOneLruUnusedLocked()
 {
+    CacheEntry* victim = nullptr;
     for (auto& e : g_cache)
     {
-        if (e.bytes != nullptr)
-            continue;
-        u32 i = 0;
-        while (path[i] != '\0' && i + 1 < sizeof(e.path))
-        {
-            e.path[i] = path[i];
-            ++i;
-        }
-        e.path[i] = '\0';
-        e.volume = volume;
-        e.mount_incarnation = incarnation;
-        e.bytes = bytes;
-        e.len = len;
-        e.ref_count = 1;
-        e.last_used_seq = ++g_cache_seq;
-        g_cache_bytes += len;
-        return true;
+        if (e.bytes != nullptr && e.ref_count == 0 && (victim == nullptr || e.last_used_seq < victim->last_used_seq))
+            victim = &e;
     }
-    return false;
+    return victim != nullptr ? CacheDetachLocked(*victim) : nullptr;
 }
 
-void FreeDetachedBuffers(u8* const* ptrs, u32 count)
+// A free place, if `need_bytes` more also fit the budget.
+CacheEntry* CacheFreePlaceLocked(u64 need_bytes)
 {
-    for (u32 i = 0; i < count; ++i)
+    const u64 budget = SxsCacheBudgetBytes(mm::KernelHeapLimitBytes());
+    if (need_bytes > budget || g_cache_bytes > budget - need_bytes)
+        return nullptr;
+    for (auto& e : g_cache)
     {
-        if (ptrs[i] != nullptr)
-            mm::KFree(ptrs[i]);
+        if (e.bytes == nullptr)
+            return &e;
     }
+    return nullptr;
 }
 
-// Read `path` off mount `incarnation` of `volume` into the refcounted LRU
-// file cache.
-// On success returns true and holds +1 refcount on the cached entry.
-// Returns false on any of: no such mount, no such file, empty /
-// oversize file, cache full, budget exhausted, short read. Every one
-// of those is a fail-closed outcome — the caller drops the DLL.
-bool ReadCached(u32 volume, u64 incarnation, const char* path, const u8** out_bytes, u64* out_len)
+// Evict unused files until one of `need_bytes` fits. False when files in use
+// leave no room for it.
+bool CacheMakeRoom(u64 need_bytes)
 {
-    if (incarnation == 0u)
-        return false;
+    for (;;)
     {
-        sync::SpinLockGuard guard(g_sxs_cache_lock);
-        if (auto* hit = CacheFindLocked(volume, incarnation, path); hit != nullptr)
-        {
-            ++hit->ref_count;
-            hit->last_used_seq = ++g_cache_seq;
-            *out_bytes = hit->bytes;
-            *out_len = hit->len;
-            return true;
-        }
-    }
-
-    const fat::Volume* v = fat::Fat32Volume(volume);
-    if (v == nullptr)
-        return false;
-    fat::DirEntry entry{};
-    if (!fat::Fat32LookupPath(v, path, &entry))
-        return false;
-    if (entry.mount_incarnation != incarnation)
-        return false; // another volume took the slot
-    if ((entry.attributes & 0x10) != 0)
-        return false; // directory
-    // Bound the advertised size BEFORE allocating: a corrupt or
-    // hostile directory entry must not be able to request the heap.
-    if (entry.size_bytes == 0 || entry.size_bytes > kSxsMaxDllBytes)
-        return false;
-
-    {
-        u8* pre_free[kCacheSlots] = {};
-        u32 pre_free_count = 0;
-        bool has_room = false;
+        u8* evicted = nullptr;
         {
             sync::SpinLockGuard guard(g_sxs_cache_lock);
-            has_room = CacheDetachRoomLocked(entry.size_bytes, pre_free, pre_free_count);
+            if (CacheFreePlaceLocked(need_bytes) != nullptr)
+                return true;
+            evicted = CacheDetachOneLruUnusedLocked();
         }
-        FreeDetachedBuffers(pre_free, pre_free_count);
-        if (!has_room)
-        {
-            KLOG_WARN("sxs", "side-by-side DLL cache budget exhausted; refusing load");
-            KLOG_DEBUG_S("sxs", "  refused", "path", path);
+        if (evicted == nullptr)
             return false;
+        mm::KFree(evicted);
+    }
+}
+
+// May the process whose images are `set` use one more file of `len` bytes?
+// Without a share of its own, one program that loads many or huge DLLs and
+// keeps them would refuse every other program its side-by-side DLLs.
+// GAP: the share is per process, several processes together can still fill the
+// cache -- charge the user's resource domain when that holds kernel memory.
+bool CacheShareAllowsLocked(const DllSet& set, u64 len)
+{
+    u32 files = 0;
+    u64 bytes = 0;
+    for (const auto& e : g_cache)
+    {
+        if (e.bytes == nullptr || e.ref_count == 0)
+            continue;
+        for (u64 i = 0; i < *set.count; ++i)
+        {
+            if (set.images[i].file != e.bytes)
+                continue;
+            ++files;
+            bytes += e.len;
+            break;
         }
     }
+    const u64 share = SxsProcessBytes(mm::KernelHeapLimitBytes());
+    return files < kSxsProcessFiles && len <= share && bytes <= share - len;
+}
 
-    auto* buf = static_cast<u8*>(mm::KMallocReclaim(entry.size_bytes));
+// fat32::Fat32FileChangedFn. Copies nobody uses go now; the users of the others
+// keep their bytes, and no later load finds them.
+void CacheFileChanged(u64 mount_incarnation, u64 slot_pos)
+{
+    for (;;)
+    {
+        u8* dead = nullptr;
+        {
+            sync::SpinLockGuard guard(g_sxs_cache_lock);
+            for (auto& e : g_cache)
+            {
+                if (e.bytes == nullptr || e.mount_incarnation != mount_incarnation ||
+                    (slot_pos != 0 && e.slot_pos != slot_pos))
+                    continue;
+                e.retired = true;
+                if (e.ref_count != 0)
+                    continue;
+                dead = CacheDetachLocked(e);
+                break;
+            }
+        }
+        if (dead == nullptr)
+            return;
+        mm::KFree(dead);
+    }
+}
+
+enum class CacheRead : u8
+{
+    Ok,
+    Refused,
+    Changed, // the file changed while it was read: nothing is held
+};
+
+// Read `path` off the mount `src` names into the cache, or find it there. On Ok
+// one reference on the cached entry is held. Refused covers: no such mount, no
+// such file, empty / oversize file, share or budget used up, short read. Every
+// one of those is a fail-closed outcome — the caller drops the DLL.
+CacheRead ReadCachedOnce(const SxsSource& src, const char* path, const DllSet& set, const u8** out_bytes, u64* out_len)
+{
+    const fat::Volume* v = fat::Fat32Volume(src.volume);
+    fat::DirEntry file{};
+    if (v == nullptr || !fat::Fat32LookupPath(v, path, &file) || file.mount_incarnation != src.mount_incarnation)
+        return CacheRead::Refused; // also when another volume took the slot
+    // Bound the advertised size BEFORE allocating: a corrupt or
+    // hostile directory entry must not be able to request the heap.
+    const u64 len = file.size_bytes;
+    if ((file.attributes & 0x10) != 0 || len == 0 || len > kSxsMaxDllBytes)
+        return CacheRead::Refused;
+
+    const auto take_hit_locked = [&]() -> bool
+    {
+        CacheEntry* const hit = CacheFindLocked(file);
+        if (hit == nullptr)
+            return false;
+        ++hit->ref_count;
+        hit->last_used_seq = ++g_cache_seq;
+        *out_bytes = hit->bytes;
+        *out_len = hit->len;
+        return true;
+    };
+    bool share_left = false;
+    {
+        sync::SpinLockGuard guard(g_sxs_cache_lock);
+        share_left = CacheShareAllowsLocked(set, len);
+        if (share_left && take_hit_locked())
+            return CacheRead::Ok;
+    }
+    if (!share_left || !CacheMakeRoom(len))
+    {
+        KLOG_WARN("sxs", share_left ? "side-by-side DLL cache budget exhausted; refusing load"
+                                    : "process has used up its share of the side-by-side DLL cache; refusing load");
+        KLOG_DEBUG_S("sxs", "  refused", "path", path);
+        return CacheRead::Refused;
+    }
+    auto* buf = static_cast<u8*>(mm::KMallocReclaim(len));
     if (buf == nullptr)
     {
         KLOG_WARN("sxs", "KMalloc for side-by-side DLL failed (OOM)");
         KLOG_DEBUG_S("sxs", "  refused", "path", path);
-        return false;
-    }
-    const i64 got = fat::Fat32ReadFile(v, &entry, buf, entry.size_bytes);
-    if (got != static_cast<i64>(entry.size_bytes))
-    {
-        // Short read == a torn FAT chain walk. Never hand a partial
-        // image to the PE parser.
-        mm::KFree(buf);
-        return false;
+        return CacheRead::Refused;
     }
 
-    u8* post_free[kCacheSlots] = {};
-    u32 post_free_count = 0;
-    u8* discard_buf = nullptr;
-    bool inserted_or_hit = false;
+    // Take the place first and read into it, so that CacheFileChanged reaches a
+    // copy that is still being made. The allocation may have let others in.
+    CacheEntry* mine = nullptr;
+    while (mine == nullptr && CacheMakeRoom(len))
     {
         sync::SpinLockGuard guard(g_sxs_cache_lock);
-        // Re-check after unlocked FAT32 I/O: if a concurrent loader already
-        // populated (volume, path), reuse its entry and free our duplicate
-        // buffer after releasing the lock.
-        if (auto* hit = CacheFindLocked(volume, incarnation, path); hit != nullptr)
+        mine = CacheFreePlaceLocked(len);
+        if (mine == nullptr)
+            continue;
+        *mine = CacheEntry{.mount_incarnation = file.mount_incarnation,
+                           .slot_pos = file.slot_pos,
+                           .slot_gen = file.slot_gen,
+                           .bytes = buf,
+                           .len = len,
+                           .last_used_seq = ++g_cache_seq,
+                           .ref_count = 1,
+                           .loading = true,
+                           .retired = false};
+        g_cache_bytes += len;
+    }
+    if (mine == nullptr)
+    {
+        mm::KFree(buf);
+        return CacheRead::Refused;
+    }
+    // A short read == a torn FAT chain walk. Never hand a partial
+    // image to the PE parser.
+    const bool whole = fat::Fat32ReadFile(v, &file, buf, len) == static_cast<i64>(len);
+    fat::DirEntry live{};
+    const bool same_file = fat::Fat32EntryAtSlot(v, file.slot_pos, file.slot_gen, &live) &&
+                           live.mount_incarnation == file.mount_incarnation && live.size_bytes == len;
+
+    auto result = CacheRead::Ok;
+    u8* unwanted = nullptr;
+    {
+        sync::SpinLockGuard guard(g_sxs_cache_lock);
+        if (mine->retired || !same_file)
+            result = CacheRead::Changed;
+        else if (!whole)
+            result = CacheRead::Refused;
+        if (result != CacheRead::Ok || take_hit_locked()) // another CPU read the same file meanwhile
         {
-            ++hit->ref_count;
-            hit->last_used_seq = ++g_cache_seq;
-            *out_bytes = hit->bytes;
-            *out_len = hit->len;
-            discard_buf = buf;
-            inserted_or_hit = true;
-        }
-        else if (CacheDetachRoomLocked(entry.size_bytes, post_free, post_free_count) &&
-                 CachePlaceLocked(volume, incarnation, path, buf, entry.size_bytes))
-        {
-            *out_bytes = buf;
-            *out_len = entry.size_bytes;
-            inserted_or_hit = true;
+            unwanted = CacheDetachLocked(*mine);
         }
         else
         {
-            discard_buf = buf;
+            mine->loading = false;
+            *out_bytes = mine->bytes;
+            *out_len = mine->len;
         }
     }
-    FreeDetachedBuffers(post_free, post_free_count);
-    if (discard_buf != nullptr)
-        mm::KFree(discard_buf);
-    return inserted_or_hit;
+    if (unwanted != nullptr)
+        mm::KFree(unwanted);
+    return result;
 }
+
+bool ReadCached(const SxsSource& src, const char* path, const DllSet& set, const u8** out_bytes, u64* out_len)
+{
+    // Without the driver's reports a copy could outlive the file: no cache then.
+    if (src.mount_incarnation == 0u || !fat::Fat32RegisterFileChangedHook(&CacheFileChanged))
+        return false;
+    constexpr u32 kTries = 4;
+    for (u32 i = 0; i < kTries; ++i)
+    {
+        const CacheRead read = ReadCachedOnce(src, path, set, out_bytes, out_len);
+        if (read != CacheRead::Changed)
+            return read == CacheRead::Ok;
+    }
+    KLOG_WARN("sxs", "side-by-side DLL is being written; refusing load");
+    KLOG_DEBUG_S("sxs", "  refused", "path", path);
+    return false;
+}
+// ---- end of the file cache ----
 
 // Map `bytes` into `as` at a free base and append it to `set`.
 u64 MapAndAppend(const char* label, const u8* bytes, u64 len, duetos::mm::AddressSpace* as, const DllSet& set)
@@ -612,7 +683,7 @@ u64 SxsLoadNamed(const SxsSource& src, const char* dll_name, duetos::mm::Address
 
     const u8* bytes = nullptr;
     u64 len = 0;
-    if (!ReadCached(src.volume, src.mount_incarnation, path, &bytes, &len))
+    if (!ReadCached(src, path, set, &bytes, &len))
     {
         // FAT32 volumes may store either plain 8.3 truncation ("UNITYPLA.DLL")
         // or VFAT tilde-disambiguated short names ("UNITYP~1.DLL", "UNITYP~2.DLL",
@@ -623,7 +694,7 @@ u64 SxsLoadNamed(const SxsSource& src, const char* dll_name, duetos::mm::Address
         char sfn[16];
         SxsShortName83(dll_name, sfn, sizeof(sfn));
         if (sfn[0] != '\0' && !NameCiEqual(sfn, dll_name) && JoinPath(src.dir, sfn, path, sizeof(path)) &&
-            ReadCached(src.volume, src.mount_incarnation, path, &bytes, &len))
+            ReadCached(src, path, set, &bytes, &len))
         {
             if (CandidateEatMatchesName(bytes, len, dll_name))
                 found_short = true;
@@ -641,7 +712,7 @@ u64 SxsLoadNamed(const SxsSource& src, const char* dll_name, duetos::mm::Address
                     continue;
                 const u8* cand_bytes = nullptr;
                 u64 cand_len = 0;
-                if (!ReadCached(src.volume, src.mount_incarnation, path, &cand_bytes, &cand_len))
+                if (!ReadCached(src, path, set, &cand_bytes, &cand_len))
                     continue;
                 if (CandidateEatMatchesName(cand_bytes, cand_len, dll_name))
                 {
@@ -837,16 +908,19 @@ void SxsCacheRelease(const u8* bytes)
 {
     if (bytes == nullptr)
         return;
-    sync::SpinLockGuard guard(g_sxs_cache_lock);
-    for (auto& e : g_cache)
+    u8* dead = nullptr;
     {
-        if (e.bytes == bytes)
+        sync::SpinLockGuard guard(g_sxs_cache_lock);
+        for (auto& e : g_cache)
         {
-            if (e.ref_count > 0)
-                --e.ref_count;
-            return;
+            if (e.bytes != bytes)
+                continue;
+            dead = CacheDropRefLocked(e);
+            break;
         }
     }
+    if (dead != nullptr)
+        mm::KFree(dead);
 }
 
 u64 SxsCacheUnusedBytes()
@@ -863,19 +937,20 @@ u64 SxsCacheUnusedBytes()
 
 u64 SxsCacheEvictUnused(const mm::ReclaimRequest& request)
 {
-    u8* to_free[kCacheSlots] = {};
-    u32 evicted = 0;
     u64 freed = 0;
+    for (u32 i = 0; i < kCacheSlots && freed < request.bytes; ++i)
     {
-        sync::SpinLockGuard guard(g_sxs_cache_lock);
-        const u64 before = g_cache_bytes;
-        while (evicted < kCacheSlots && freed < request.bytes && CacheDetachOneLruUnusedLocked(&to_free[evicted]))
+        u8* evicted = nullptr;
         {
-            ++evicted;
-            freed = before - g_cache_bytes;
+            sync::SpinLockGuard guard(g_sxs_cache_lock);
+            const u64 before = g_cache_bytes;
+            evicted = CacheDetachOneLruUnusedLocked();
+            freed += before - g_cache_bytes;
         }
+        if (evicted == nullptr)
+            break;
+        mm::KFree(evicted);
     }
-    FreeDetachedBuffers(to_free, evicted);
     return freed;
 }
 
@@ -921,7 +996,7 @@ void SxsSelfTest()
     if (fail == nullptr && JoinPath("/GAMES/", "a.dll", tiny, sizeof(tiny)))
         fail = "join-overflow-accepted";
 
-    if (fail == nullptr && SxsCacheBytes() > kSxsCacheBudgetBytes)
+    if (fail == nullptr && SxsCacheBytes() > SxsCacheBudgetBytes(mm::KernelHeapLimitBytes()))
         fail = "budget-exceeded";
 
     SerialLineGuard guard;

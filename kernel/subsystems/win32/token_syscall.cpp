@@ -102,7 +102,9 @@ duetos::security::BrokerRequest BuildElevationRequest(core::Process* caller, cor
     return req;
 }
 
-bool LoadBlob(u64 user_blob, u32 byte_len, u8* dst, u32& out_count)
+// `byte_len` is the caller's full 64-bit register: compared before it is
+// narrowed, so 0x1'0000'0010 is too long and not 16.
+bool LoadBlob(u64 user_blob, u64 byte_len, u8* dst, u32& out_count)
 {
     if (byte_len < 4 || byte_len > kMaxBlobBytes)
         return false;
@@ -161,11 +163,13 @@ i64 SysTokenAdjust(u64 disable_all, u64 user_new, u64 user_new_len, u64 user_pre
         constexpr u32 kMappedCount = 4;
         constexpr u32 kPreviousBytes = 4u + kMappedCount * kLuidAndAttrBytes;
         if (user_prev != 0 && user_prev_cap < kPreviousBytes)
-            return -1;
+            return kTokenAdjustPrevTooSmall;
 
-        const core::CapSet before = core::ProcessCapsDisableMask(caller, kMappedCaps);
+        // PreviousState is written before anything is disabled, so that a
+        // buffer that cannot be written fails the call with nothing changed.
         if (user_prev != 0)
         {
+            const core::CapSet before = core::ProcessCapsSnapshot(caller);
             *reinterpret_cast<u32*>(prev_blob) = kMappedCount;
             for (u32 i = 0; i < kMappedCount; ++i)
             {
@@ -177,6 +181,7 @@ i64 SysTokenAdjust(u64 disable_all, u64 user_new, u64 user_new_len, u64 user_pre
             if (!mm::CopyToUser(reinterpret_cast<void*>(user_prev), prev_blob, kPreviousBytes))
                 return -1;
         }
+        (void)core::ProcessCapsDisableMask(caller, kMappedCaps);
         arch::SerialWrite("[win32/token] disable-all cleared Debug+FsRead+FsWrite+SchedPriority\n");
         return 0;
     }
@@ -186,32 +191,52 @@ i64 SysTokenAdjust(u64 disable_all, u64 user_new, u64 user_new_len, u64 user_pre
 
     u8 new_blob[kMaxBlobBytes];
     u32 count = 0;
-    if (!LoadBlob(user_new, static_cast<u32>(user_new_len), new_blob, count))
+    if (!LoadBlob(user_new, user_new_len, new_blob, count))
         return -1;
 
-    // PreviousState header mirrors the input shape.
-    *reinterpret_cast<u32*>(prev_blob) = count;
+    // PreviousState mirrors the input shape and reports every privilege as
+    // it was before this call. It is sized and written BEFORE the first
+    // change: a buffer that is too small or cannot be written fails the call
+    // with no privilege changed and no elevation prompt raised. (Checked only
+    // after the walk, the call changed everything and then reported success
+    // without the state, or failure with the changes made.)
+    const u32 previous_bytes = 4u + count * kLuidAndAttrBytes;
+    if (user_prev != 0)
+    {
+        if (user_prev_cap < previous_bytes)
+            return kTokenAdjustPrevTooSmall;
+        const core::CapSet before = core::ProcessCapsSnapshot(caller);
+        *reinterpret_cast<u32*>(prev_blob) = count;
+        for (u32 i = 0; i < count; ++i)
+        {
+            const u8* in_la = new_blob + 4 + i * kLuidAndAttrBytes;
+            u8* prev_la = prev_blob + 4 + i * kLuidAndAttrBytes;
+            const u32 luid_low = *reinterpret_cast<const u32*>(in_la);
+            const u32 luid_high = *reinterpret_cast<const u32*>(in_la + 4);
+            // Mirror the LUID (Windows reports the privilege you asked about
+            // even on a miss); a forged LUID (HighPart != 0) was never held.
+            *reinterpret_cast<u32*>(prev_la) = luid_low;
+            *reinterpret_cast<u32*>(prev_la + 4) = luid_high;
+            *reinterpret_cast<u32*>(prev_la + 8) =
+                luid_high != 0 ? 0u : PreviousAttributes(before, LuidLowToCap(luid_low));
+        }
+        if (!mm::CopyToUser(reinterpret_cast<void*>(user_prev), prev_blob, previous_bytes))
+            return -1;
+    }
 
     bool not_all_assigned = false;
     for (u32 i = 0; i < count; ++i)
     {
-        u8* in_la = new_blob + 4 + i * kLuidAndAttrBytes;
-        u8* prev_la = prev_blob + 4 + i * kLuidAndAttrBytes;
+        const u8* in_la = new_blob + 4 + i * kLuidAndAttrBytes;
         const u32 luid_low = *reinterpret_cast<const u32*>(in_la);
         const u32 luid_high = *reinterpret_cast<const u32*>(in_la + 4);
         const u32 attrs = *reinterpret_cast<const u32*>(in_la + 8);
-
-        // Mirror LUID into prev (Windows reports the privilege you
-        // asked about in the writeback even on miss).
-        *reinterpret_cast<u32*>(prev_la) = luid_low;
-        *reinterpret_cast<u32*>(prev_la + 4) = luid_high;
 
         if (luid_high != 0)
         {
             // Real Win32 LUIDs all have HighPart = 0; non-zero
             // means the caller forged a LUID. Refuse with a
             // "not assigned" record but keep walking.
-            *reinterpret_cast<u32*>(prev_la + 8) = 0;
             not_all_assigned = true;
             continue;
         }
@@ -222,15 +247,13 @@ i64 SysTokenAdjust(u64 disable_all, u64 user_new, u64 user_new_len, u64 user_pre
         {
             // SE_PRIVILEGE_REMOVED permanently lowers the mapped
             // ceiling and removes live authority idempotently.
-            const core::CapSet before = ChangeMappedPrivilege(caller, mapped, true);
-            *reinterpret_cast<u32*>(prev_la + 8) = PreviousAttributes(before, mapped);
+            (void)ChangeMappedPrivilege(caller, mapped, true);
             continue;
         }
 
         if ((attrs & (kSePrivEnabled | kSePrivEnabledByDefault)) != 0)
         {
             const core::CapSet before = core::ProcessCapsSnapshot(caller);
-            *reinterpret_cast<u32*>(prev_la + 8) = PreviousAttributes(before, mapped);
             if (mapped == core::kCapNone)
             {
                 // Privilege we don't model — accept silently.
@@ -274,15 +297,7 @@ i64 SysTokenAdjust(u64 disable_all, u64 user_new, u64 user_new_len, u64 user_pre
 
         // Attrs == 0 means "disable" in the AdjustTokenPrivileges
         // contract. Drop the cap.
-        const core::CapSet before = ChangeMappedPrivilege(caller, mapped, false);
-        *reinterpret_cast<u32*>(prev_la + 8) = PreviousAttributes(before, mapped);
-    }
-
-    if (user_prev != 0 && user_prev_cap >= 4u + count * kLuidAndAttrBytes)
-    {
-        const u32 want = 4u + count * kLuidAndAttrBytes;
-        if (!mm::CopyToUser(reinterpret_cast<void*>(user_prev), prev_blob, want))
-            return -1;
+        (void)ChangeMappedPrivilege(caller, mapped, false);
     }
 
     return not_all_assigned ? 1 : 0;

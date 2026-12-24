@@ -3549,9 +3549,26 @@ void DoWinTrackPopup(arch::TrapFrame* frame)
     // the defensive MenuClose below so no second caller can overwrite static
     // g_tp_items[] / g_tp_labels[] while g_panels[0] still references them
     // (closes the cancel-before-MenuOpen SMP race).
+    //
+    // The wait can be cancelled: a kill does not wake a plain CondvarWait, and
+    // the cancel at owner exit (TrackPopupCancelByOwner) only runs after the
+    // last thread has gone, which would be this one. So a killed thread leaves
+    // here itself, as if nothing was picked, and the code below closes the
+    // menu and frees the slot. A pick that got in first stands.
     duetos::sched::MutexLock(&g_tp_lock);
     while (!g_tp_completed)
-        duetos::sched::CondvarWait(&g_tp_done, &g_tp_lock);
+    {
+        if (duetos::sched::CondvarWaitCancellable(&g_tp_done, &g_tp_lock) ==
+            duetos::sched::WaitQueueBlockResult::Cancelled)
+        {
+            break;
+        }
+    }
+    if (!g_tp_completed)
+    {
+        g_tp_result = 0;
+        g_tp_completed = true;
+    }
     const u32 action = g_tp_result;
     const u32 caller_flags = g_tp_caller_flags;
     const u64 hwnd_biased = g_tp_hwnd_biased;

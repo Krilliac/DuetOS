@@ -21327,6 +21327,65 @@ Rejected:
 - **Decision:** `FormatUptime` spells its units ("3 h 12 min").
 - **Rules out:** a card with a fixed height; it follows its rows.
 
+### Loader and Win32 security fixes from the re-audit (2026-12-23, v-cve-win32)
+
+Nine findings of the security re-audit in the PE loader and the Win32
+subsystem, each with a host test that failed first. The owning pages have
+the detail (PE-Loader, Capabilities, RBAC-and-Elevation,
+Win32-Surface-Status); this entry records what the fixes rule out.
+
+- **Forwarder lookups have a budget** (`4 * images + 64` export lookups for
+  one import, all levels together). Ruled out: stopping at the first image
+  of a module name below the top level (a dead forwarder in a side-by-side
+  DLL would hide a good export behind it, which resolves today), and raising
+  or lowering the depth limit, which bounds the length of a chain and not
+  the number of chains.
+- **The list of unresolved imports belongs to one `PeLoad`**, allocated by
+  the spawner. Ruled out: a lock from reset to drain (it would serialise
+  every spawn, and a spawn that fails between the two would have to know
+  that it holds it).
+- **`DllUnload` gives the image's file back to the side-by-side cache**, on
+  every way out, and teardown and the spawner cover the images that never
+  pass through it. Ruled out: a "cache-backed" flag on `DllImage` (the cache
+  already answers by pointer, and a flag is one more thing to copy wrong).
+  One reference per image, released exactly once: a second release would
+  take another process's reference, since entries are shared.
+- **A cached DLL file is served only while it still is the file on the
+  volume**: named by mount, directory slot and slot generation, and retired by
+  a report from the FAT32 driver when the bytes change. Ruled out: trusting a
+  warm copy until eviction; comparing write times (the driver never updates
+  them, so a rewrite of equal size was served from the old copy without
+  limit); a content counter per file in the driver's slot table (it would grow
+  with every file ever written). The price is one directory lookup per load
+  and one short lock per file change.
+- **One process may use 48 files and four fifths of the bytes of that cache**
+  (128 files in all; five eighths of the kernel heap's limit, 80 to 320 MiB),
+  counted from the images it has loaded. The share is 64 MiB on a machine with
+  up to 512 MiB of memory and 80 MiB or more from 640 MiB on, so only on a
+  smaller machine is a program with 64 to 80 MiB of side-by-side DLLs refused
+  some that used to load. Ruled out: an owner per entry (entries are shared, so
+  there is none), a larger table alone (one process may map 96 images), and
+  lending the whole cache to the only user (a file in use cannot be taken back,
+  so the next program would be refused everything until the first one ends).
+- **An export lookup skips at most 64 unreadable names.** Ruled out: the full
+  scan of the table that one bad name used to cause.
+- **Setting the system locale needs `kCapFsWrite`; the Win32 diagnostic
+  dumps need `kCapSerialConsole`.** Ruled out: a rate limit instead of the
+  capability (the console is not the program's to write to at any rate).
+- **`TrackPopupMenu` waits cancellably.** Ruled out: cancelling from the
+  process-exit path, which runs only after the waiting thread is gone.
+- **`SYS_TOKEN_ADJUST` validates and writes PreviousState before the first
+  change**, from one snapshot, and has a distinct "too small" code (-2).
+  Ruled out: undoing the changes after a failed copy (an elevation prompt
+  cannot be undone). PreviousState therefore reports every listed privilege
+  as it was before the call, also when a LUID is listed twice.
+
+Not changed, and needing an owner decision: SeBackupPrivilege and
+SeRestorePrivilege stay mapped to `kCapFsRead` / `kCapFsWrite`, so a program
+that disables them loses ordinary file access (backlog item
+disable-backup-privilege-removes-file-access). The mapping is written down
+on purpose in `token_syscall.h` and in the subsystem-isolation rules.
+
 ## 2026-12-23: network re-audit: one copy at ingress, mapped addresses stay inside the host, tracking only where it decides
 
 Ten findings of the security re-audit in `kernel/net` (lane v-cve-net). The

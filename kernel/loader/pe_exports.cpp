@@ -481,9 +481,13 @@ bool PeExportLookupName(const PeExports& exp, const char* name, PeExport& out)
         return false;
     // Binary search. The PE spec requires the Export Name Table
     // (ENT) to be name-sorted in ASCII order, paired index-for-
-    // index with the Export Ordinal Table (EOT). On a malformed
-    // image with a bad name RVA at the midpoint, fall back to a
-    // linear scan rather than mis-discarding half the table.
+    // index with the Export Ordinal Table (EOT). An entry whose RVA
+    // points nowhere is skipped: the next readable name stands in for
+    // it. The skips of one lookup are bounded, because the file may be
+    // hostile and GetProcAddress runs hundreds of lookups under a
+    // spinlock (kernel/proc/process.cpp).
+    constexpr u32 kMaxUnreadableNames = 64;
+    u32 skips_left = kMaxUnreadableNames;
     auto load_name = [&](u32 idx) -> const char*
     {
         const u32 name_rva = LeU32(exp.file + exp.names_file_off + u64(idx) * 4);
@@ -498,36 +502,29 @@ bool PeExportLookupName(const PeExports& exp, const char* name, PeExport& out)
     while (lo < hi)
     {
         const u32 mid = lo + (hi - lo) / 2;
-        const char* cand = load_name(mid);
+        u32 at = mid;
+        const char* cand = load_name(at);
+        while (cand == nullptr && at + 1 < hi)
+        {
+            if (skips_left-- == 0)
+                return false;
+            cand = load_name(++at);
+        }
         if (cand == nullptr)
         {
-            // Bad name RVA at mid — bail to linear scan to keep
-            // the lookup correct on a malformed-but-otherwise-
-            // valid image.
-            for (u32 n = 0; n < exp.num_names; ++n)
-            {
-                const char* c = load_name(n);
-                if (c == nullptr)
-                    continue;
-                if (!StrEqual(c, name))
-                    continue;
-                u32 eat_idx = 0;
-                if (!NameIdxToOrdinalIndex(exp, n, eat_idx))
-                    return false;
-                return PopulateFromIndex(exp, eat_idx, c, out);
-            }
-            return false;
+            hi = mid; // no readable name from here on
+            continue;
         }
         const int cmp = StrCmp3(cand, name);
         if (cmp == 0)
         {
             u32 eat_idx = 0;
-            if (!NameIdxToOrdinalIndex(exp, mid, eat_idx))
+            if (!NameIdxToOrdinalIndex(exp, at, eat_idx))
                 return false;
             return PopulateFromIndex(exp, eat_idx, cand, out);
         }
         if (cmp < 0)
-            lo = mid + 1;
+            lo = at + 1;
         else
             hi = mid;
     }

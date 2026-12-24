@@ -2222,18 +2222,6 @@ target_sources(test_sxs_reloc PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/loader/d
 # Side-by-side DLLs whose names differ only after the 63rd character are two DLLs.
 add_host_test(sxs_long_names)
 # The side-by-side DLL cache gives up unused files before it refuses a DLL for want of memory.
-add_host_test(sxs_cache_memory)
-host_kernel_function(sxs_cache_memory loader/sxs_dll.cpp "bool CacheDetachOneLruUnusedLocked" sxs_cache_detach_one)
-host_kernel_function(sxs_cache_memory loader/sxs_dll.cpp "bool CacheDetachRoomLocked" sxs_cache_detach_room)
-host_kernel_function(sxs_cache_memory loader/sxs_dll.cpp "CacheEntry* CacheFindLocked" sxs_cache_find)
-host_kernel_function(sxs_cache_memory loader/sxs_dll.cpp "bool CachePlaceLocked" sxs_cache_place)
-host_kernel_function(sxs_cache_memory loader/sxs_dll.cpp "void FreeDetachedBuffers" sxs_cache_free_detached)
-host_kernel_function(sxs_cache_memory loader/sxs_dll.cpp "bool ReadCached" sxs_cache_read_cached)
-host_kernel_function(sxs_cache_memory loader/sxs_dll.cpp "u64 SxsCacheEvictUnused" sxs_cache_evict_unused)
-host_kernel_function(sxs_cache_memory loader/sxs_dll.cpp "u64 SxsCacheUnusedBytes" sxs_cache_unused_bytes)
-target_sources(test_sxs_cache_memory PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../../kernel/mm/reclaim.cpp")
-target_compile_definitions(test_sxs_cache_memory PRIVATE DUETOS_HOST_TEST=1)
-host_kernel_function(sxs_cache_memory loader/sxs_dll.cpp "void SxsCacheRelease" sxs_cache_release)
 add_host_test(fat32_write_bounds)
 add_host_test(fat32_geometry)
 add_host_test(owned_write_registry)
@@ -7490,6 +7478,88 @@ function(fuvm_extract_span target source begin_marker end_marker output)
     file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/${output}.inc" CONTENT "${body}\n")
     target_include_directories(test_${target} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 endfunction()
+# v-cve-win32: one import lookup has a bound of its own, however many loaded images share a module name
+# (the forwarder resolver of pe_loader.cpp, whole, over counted export tables).
+add_host_test(pe_forwarder_budget)
+host_kernel_function(pe_forwarder_budget loader/pe_loader.cpp "inline char AsciiToLower" pfb_ascii_to_lower)
+host_kernel_function(pe_forwarder_budget loader/pe_loader.cpp "inline u64 DllNameBaseLen" pfb_name_base_len)
+host_kernel_function(pe_forwarder_budget loader/pe_loader.cpp "bool DllNameEqCI" pfb_name_eq)
+fuvm_extract_span(pe_forwarder_budget loader/pe_loader.cpp "constexpr u64 kMaxForwarderDllLen" "\n};" pfb_forwarder_types)
+host_kernel_function(pe_forwarder_budget loader/pe_loader.cpp "bool ParseForwarder" pfb_parse_forwarder)
+fuvm_extract_span(pe_forwarder_budget loader/pe_loader.cpp "constexpr u32 kMaxForwarderDepth"
+    "// Resolve ONE import symbol to the VA" pfb_resolver)
+# v-cve-win32: two programs loading at once each get the list of their own unresolved imports. The loader's list
+# code is lifted; DUETOS_IAT_MISS_PER_LOAD says that the list belongs to one load (pe_loader.h has the type).
+add_host_test(pe_iat_miss_owner)
+target_link_libraries(test_pe_iat_miss_owner PRIVATE Threads::Threads)
+file(READ "${CMAKE_CURRENT_SOURCE_DIR}/../../kernel/loader/pe_loader.h" _pim_header)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/../../kernel/loader/pe_loader.h")
+if(_pim_header MATCHES "struct PeIatMissTable")
+    target_compile_definitions(test_pe_iat_miss_owner PRIVATE DUETOS_IAT_MISS_PER_LOAD=1)
+else()
+    fuvm_extract_span(pe_iat_miss_owner loader/pe_loader.cpp "struct StagedMiss\n{" "    g_staged_miss_dropped = 0;\n}" pim_shared_list)
+endif()
+host_kernel_function(pe_iat_miss_owner loader/pe_loader.cpp "void StagedMissAppend" pim_append)
+host_kernel_function(pe_iat_miss_owner loader/pe_loader.cpp "void PeLoadDrainIatMisses" pim_drain)
+# v-cve-win32: a cached side-by-side DLL file is held only while a program has it loaded, and a file that changed
+# on the disk is read again (kernel/loader/sxs_dll.cpp, whole).
+add_host_test(sxs_cache_refs)
+target_link_libraries(test_sxs_cache_refs PRIVATE Threads::Threads)
+# v-cve-win32: the DLL file cache (sxs_dll.cpp, from its table to its reader) against a heap that runs out.
+add_host_test(sxs_cache_memory)
+fuvm_extract_span(sxs_cache_memory loader/sxs_dll.cpp "constexpr u32 kCacheSlots" "// ---- end of the file cache ----" sxs_cache_span)
+host_kernel_function(sxs_cache_memory loader/sxs_dll.cpp "void SxsCacheRelease" sxs_cache_release)
+host_kernel_function(sxs_cache_memory loader/sxs_dll.cpp "u64 SxsCacheUnusedBytes" sxs_cache_unused_bytes)
+host_kernel_function(sxs_cache_memory loader/sxs_dll.cpp "u64 SxsCacheEvictUnused" sxs_cache_evict_unused)
+target_sources(test_sxs_cache_memory PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../../kernel/mm/reclaim.cpp")
+target_compile_definitions(test_sxs_cache_memory PRIVATE DUETOS_HOST_TEST=1)
+# v-cve-win32: the same cache over the real FAT32 driver: every way to change a file is seen by the next load.
+add_host_test(sxs_cache_fat32)
+target_compile_definitions(test_sxs_cache_fat32 PRIVATE DUETOS_HOST_TEST=1 DUETOS_KDBG_OFF=1)
+target_sources(
+    test_sxs_cache_fat32
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_dir.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_lookup.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_read.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_write.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_create.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_format.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/system_reserved.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/system_volume.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/util/crc32.cpp"
+)
+target_link_libraries(test_sxs_cache_fat32 PRIVATE Threads::Threads)
+# v-cve-win32: unreadable entries in an export name table neither hide the others nor make a lookup slow.
+add_host_test(pe_export_damaged_names)
+target_sources(test_pe_export_damaged_names PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/loader/pe_exports.cpp")
+# v-cve-win32: the system-wide locale needs the registry's capability, the serial dumps of SYS_WIN32_CUSTOM the
+# console's (translate.cpp setters and the DoCustom branches, lifted).
+add_host_test(win32_cap_gates)
+host_kernel_function_optional(win32_cap_gates subsystems/translation/translate.cpp "bool CallerMaySetSystemLocale" wcg_may_set_locale)
+host_kernel_function(win32_cap_gates subsystems/translation/translate.cpp "i64 NtDoQueryDefaultLocale" wcg_query_locale)
+host_kernel_function(win32_cap_gates subsystems/translation/translate.cpp "i64 NtDoSetDefaultLocale" wcg_set_locale)
+host_kernel_function(win32_cap_gates subsystems/translation/translate.cpp "i64 NtDoQueryDefaultUILanguage" wcg_query_lang)
+host_kernel_function(win32_cap_gates subsystems/translation/translate.cpp "i64 NtDoSetDefaultUILanguage" wcg_set_lang)
+host_kernel_function(win32_cap_gates subsystems/win32/custom.cpp "const char* PolicyName" wcg_policy_name)
+host_kernel_function(win32_cap_gates subsystems/win32/custom.cpp "void DumpExitDiagnostics" wcg_exit_dump)
+fuvm_extract_span(win32_cap_gates subsystems/win32/custom.cpp "u32 FindWaitEdge(u64 waiter_tid)"
+    "SerialWrite(\"    ... (truncated)\\n\");\n}" wcg_wait_graph)
+host_kernel_function(win32_cap_gates subsystems/win32/custom.cpp "bool OnMutexWaitStart" wcg_wait_start)
+host_kernel_function(win32_cap_gates subsystems/win32/custom.cpp "void OnMutexWaitEnd" wcg_wait_end)
+fuvm_extract_span(win32_cap_gates subsystems/win32/custom.cpp "    case kOpSetPolicy:" "        frame->rax = 0;\n        return;\n    }" wcg_custom_ops)
+# v-cve-win32: a thread that is killed while it waits for its popup menu leaves the wait, and the one popup
+# slot of the system is free again (the tail of DoWinTrackPopup, lifted).
+add_host_test(track_popup_cancel)
+host_kernel_function(track_popup_cancel subsystems/win32/window_syscall.cpp "void TrackPopupMenuCancelled" tpc_menu_cancelled)
+host_kernel_function(track_popup_cancel subsystems/win32/window_syscall.cpp "void TrackPopupCompleteFromKernel" tpc_complete)
+fuvm_extract_span(track_popup_cancel subsystems/win32/window_syscall.cpp
+    "    // Wait for the dispatcher (mouse-reader / kbd-reader) or owner-exit" "    frame->rax = action;\n" tpc_wait)
+# v-cve-win32: SYS_TOKEN_ADJUST changes nothing when it fails (SysTokenAdjust and its helpers, lifted).
+add_host_test(token_adjust)
+fuvm_extract_span(token_adjust subsystems/win32/token_syscall.cpp "// LUID_AND_ATTRIBUTES is a 12-byte struct" "\n} // namespace" tka_helpers)
+host_kernel_function(token_adjust subsystems/win32/token_syscall.cpp "i64 SysTokenAdjust" tka_adjust)
 # A Win32 call on a pipe handle belongs to the session in which it was made, also while it waits for the handle's lock, and nothing that a DLL asks before the transfer waits for that lock.
 add_host_test(win32_pipe_sessions)
 target_compile_definitions(test_win32_pipe_sessions PRIVATE DUETOS_HOST_TEST=1)
@@ -11447,6 +11517,15 @@ if(NOT MSVC)
     target_compile_options(test_dp_win32_ntdll PRIVATE ${_dp_win32_c_flags})
     add_test(NAME dp_win32_ntdll COMMAND test_dp_win32_ntdll)
 
+    # v-cve-win32: a PreviousState that is too small is reported as such by both advapi32 DLLs.
+    add_executable(test_win32_token_prev_small test_win32_token_prev_small.c)
+    target_compile_options(test_win32_token_prev_small PRIVATE ${_dp_win32_c_flags})
+    add_test(NAME win32_token_prev_small COMMAND test_win32_token_prev_small)
+    add_executable(test_win32_token_prev_small_32 test_win32_token_prev_small.c)
+    target_compile_definitions(test_win32_token_prev_small_32 PRIVATE TOKEN_TEST_32=1)
+    target_compile_options(test_win32_token_prev_small_32 PRIVATE ${_dp_win32_c_flags})
+    add_test(NAME win32_token_prev_small_32 COMMAND test_win32_token_prev_small_32)
+
     add_executable(test_ntdll_object_names test_ntdll_object_names.c)
     target_compile_options(test_ntdll_object_names PRIVATE ${_dp_win32_c_flags})
     add_test(NAME ntdll_object_names COMMAND test_ntdll_object_names)
@@ -11926,11 +12005,12 @@ if(NOT MSVC)
     )
     target_compile_options(test_dp_sec_pe_sched_bp PRIVATE -Wno-conversion -Wno-sign-conversion -Wno-shadow -Wno-unused-function -Wno-unused-variable)
 endif()
+fuvm_extract_span(dp_sec_pe_sched_bp loader/pe_loader.cpp "struct ForwarderBudget\n{" "    --budget.left;\n    return true;\n}" dp_sec_pe_resolve_budget)
 host_kernel_function(dp_sec_pe_sched_bp loader/pe_loader.cpp "bool TryResolveViaPreloadedDllsImpl" dp_sec_pe_resolve_name)
 fuvm_extract_span(
     dp_sec_pe_sched_bp
     loader/pe_loader.cpp
-    "bool TryResolveViaPreloadedDllsByOrdinalImpl(const char* dll_name, u32 ordinal, const DllImage* dlls, u64 count,\n                                             u32 depth, u64* out_va)\n{"
+    "bool TryResolveViaPreloadedDllsByOrdinalImpl(const char* dll_name, u32 ordinal, const DllImage* dlls, u64 count,\n                                             u32 depth, ForwarderBudget& budget, u64* out_va)\n{"
     "    const char* canon = CanonicalizeDllAlias(dll_name);\n    if (canon != nullptr && canon != dll_name)\n        return try_target(canon);\n    return false;\n}"
     dp_sec_pe_resolve_ord
 )
@@ -15474,12 +15554,8 @@ if(UNIX AND NOT MSVC)
     host_mm_world(mm_high_frames frame_allocator.cpp kheap.cpp slab.cpp page_ref.cpp)
     # MEM-07: caches give memory back when frames or the heap run out.
     host_mm_world(mm_reclaim frame_allocator.cpp kheap.cpp slab.cpp page_ref.cpp page_cache.cpp reclaim.cpp)
-    host_kernel_function(mm_reclaim loader/sxs_dll.cpp "CacheEntry* CacheFindLocked" mm_reclaim_find)
-    host_kernel_function(mm_reclaim loader/sxs_dll.cpp "bool CacheDetachOneLruUnusedLocked" mm_reclaim_detach_one)
-    host_kernel_function(mm_reclaim loader/sxs_dll.cpp "bool CacheDetachRoomLocked" mm_reclaim_detach_room)
-    host_kernel_function(mm_reclaim loader/sxs_dll.cpp "bool CachePlaceLocked" mm_reclaim_place)
-    host_kernel_function(mm_reclaim loader/sxs_dll.cpp "void FreeDetachedBuffers" mm_reclaim_free_detached)
-    host_kernel_function(mm_reclaim loader/sxs_dll.cpp "bool ReadCached" mm_reclaim_read_cached)
+    fuvm_extract_span(mm_reclaim loader/sxs_dll.cpp "constexpr u32 kCacheSlots" "// ---- end of the file cache ----"
+        mm_reclaim_cache)
     host_kernel_function(mm_reclaim loader/sxs_dll.cpp "void SxsCacheRelease" mm_reclaim_release)
     host_kernel_function(mm_reclaim loader/sxs_dll.cpp "u64 SxsCacheUnusedBytes" mm_reclaim_unused_bytes)
     host_kernel_function(mm_reclaim loader/sxs_dll.cpp "u64 SxsCacheEvictUnused" mm_reclaim_evict_unused)
@@ -15490,6 +15566,13 @@ target_sources(test_runtime_dll_lifecycle PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/../../kernel/loader/sxs_dll.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/../../kernel/loader/dll_place.cpp")
 host_kernel_function(runtime_dll_lifecycle proc/process.cpp "void ProcessReleaseDllImages" dlc_release_images)
+# v-cve-win32: a spawn gives back the files of the images it did not register; crash dumps copy the names.
+fuvm_extract_span(runtime_dll_lifecycle proc/spawn.cpp "    struct ScopedPreloadArray" "\n    };" dlc_spawn_guard)
+fuvm_extract_span(runtime_dll_lifecycle proc/spawn.cpp
+    "        for (u64 i = 0; i < preloaded_count; ++i)\n        {\n            if (!ProcessRegisterDllImage"
+    "preloaded_guard.handed_over = i + 1;\n        }" dlc_spawn_register)
+host_kernel_function(runtime_dll_lifecycle proc/process.cpp "DllImageName DllImageNameCopy" dlc_image_name_copy)
+host_kernel_function(runtime_dll_lifecycle proc/process.cpp "bool ProcessTrySnapshotDllImagesForPanic" dlc_snapshot_for_panic)
 
 # MEM-07: the wallpaper shrinker leaves other people's deferred work alone.
 add_host_test(wallpaper_shrink_unlock)

@@ -39,6 +39,7 @@ typedef unsigned short wchar_t16;
 #define ERROR_NOT_SUPPORTED 50UL
 #define ERROR_INVALID_PARAMETER 87UL
 #define ERROR_INSUFFICIENT_BUFFER 122UL
+#define ERROR_NOT_ALL_ASSIGNED 1300UL
 
 static void* sec32_alloc(size_t bytes)
 {
@@ -203,16 +204,25 @@ __declspec(dllexport) BOOL __stdcall AdjustTokenPrivileges(HANDLE token, BOOL di
     {
         const uint32_t cnt = duet_sec_rd32((const uint8_t*)new_state);
         if (cnt > 64u)
+        {
+            (void)duet_syscall1(SYS_SETLASTERROR, ERROR_INVALID_PARAMETER);
             return 0;
+        }
         new_len = 4u + cnt * 12u;
     }
     const int rv =
         duet_syscall5(SYS_TOKEN_ADJUST, disable_all ? 1u : 0u, disable_all ? 0u : (unsigned)(uintptr_t)new_state,
                       new_len, (unsigned)(uintptr_t)prev_state, prev_cap);
+    /* What PreviousState holds or would need: its header and one entry per
+     * privilege (the kernel reports its four mapped ones for disable-all).
+     * -2 is "PreviousState too small": the kernel changed nothing. */
     if (ret_len)
-        *ret_len = (rv == 0 || rv == 1) ? prev_cap : 0u;
+        *ret_len = (prev_state && (rv == 0 || rv == 1 || rv == -2)) ? (disable_all ? 52u : new_len) : 0u;
     if (rv < 0)
+    {
+        (void)duet_syscall1(SYS_SETLASTERROR, rv == -2 ? ERROR_INSUFFICIENT_BUFFER : ERROR_NOT_SUPPORTED);
         return 0;
+    }
     DuetTokenState* tok = sec32_get_token();
     if (disable_all)
     {
@@ -241,6 +251,8 @@ __declspec(dllexport) BOOL __stdcall AdjustTokenPrivileges(HANDLE token, BOOL di
             }
         }
     }
+    if (rv == 1)
+        (void)duet_syscall1(SYS_SETLASTERROR, ERROR_NOT_ALL_ASSIGNED);
     return 1;
 }
 

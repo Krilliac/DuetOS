@@ -326,12 +326,11 @@ void SpinLockRelease(SpinLock& lock, IrqFlags)
 {
     MutexForSpinLock(&lock).unlock();
 }
-bool SpinLockTryAcquire(SpinLock& lock, IrqFlags& out)
+core::Result<IrqFlags> SpinLockTryAcquire(SpinLock& lock)
 {
     if (!MutexForSpinLock(&lock).try_lock())
-        return false;
-    out = IrqFlags{0};
-    return true;
+        return core::Err{core::ErrorCode::Busy};
+    return IrqFlags{0};
 }
 } // namespace duetos::sync
 
@@ -348,6 +347,7 @@ const Volume* Fat32Volume(u32)
     static int volume = 0;
     return reinterpret_cast<const Volume*>(&volume); // only its address is used
 }
+DirEntry g_looked_up;
 bool Fat32LookupPath(const Volume*, const char* path, DirEntry* out)
 {
     const auto it = g_files.find(path);
@@ -357,7 +357,14 @@ bool Fat32LookupPath(const Volume*, const char* path, DirEntry* out)
     out->attributes = 0x20;
     out->mount_incarnation = 1;
     out->first_cluster = static_cast<u32>(std::distance(g_files.begin(), it));
+    out->slot_pos = out->first_cluster + 1;
     out->size_bytes = static_cast<u32>(it->second.size());
+    g_looked_up = *out;
+    return true;
+}
+bool Fat32EntryAtSlot(const Volume*, u64, u64, DirEntry* out)
+{
+    *out = g_looked_up; // the files here do not change
     return true;
 }
 i64 Fat32ReadFile(const Volume*, const DirEntry* e, void* out, u64 max)
@@ -373,6 +380,10 @@ bool Fat32ListDirByClusterChecked(const Volume*, u32, DirEntry*, u32, u32*)
 {
     return false;
 }
+bool Fat32RegisterFileChangedHook(Fat32FileChangedFn)
+{
+    return true; // the files here do not change
+}
 } // namespace duetos::fs::fat32
 
 namespace duetos::mm
@@ -381,6 +392,10 @@ namespace duetos::mm
 void* KMalloc(u64 bytes)
 {
     return std::malloc(bytes);
+}
+u64 KernelHeapLimitBytes()
+{
+    return kKernelHeapMinLimitBytes;
 }
 void* KMallocReclaim(u64 bytes)
 {
@@ -793,7 +808,9 @@ void PatchModuleTlsIndex(duetos::mm::AddressSpace*, u64, u64, u64, u32) {}
 #include "dlc_disable_thread_calls.inc"
 #include "dlc_begin_unload.inc"
 #include "dlc_complete_unload.inc"
+#include "dlc_image_name_copy.inc"
 #include "dlc_release_images.inc"
+#include "dlc_snapshot_for_panic.inc"
 
 } // namespace duetos::core
 
@@ -1426,6 +1443,77 @@ void TestSideBySideFileBytesAreGivenBack()
     EXPECT_EQ(loader::SxsCacheBytes(), 0u);
 }
 
+// The end of SpawnPeCommon (guard and registration loop lifted): two side-by-side
+// DLLs preloaded, then the spawn fails, or it registers them in `proc`.
+void SpawnWithTwoDlls(Process* proc, mm::AddressSpace* as, bool gets_to_registration)
+{
+    constexpr u64 kPreloadSlotCap = 4;
+#include "dlc_spawn_guard.inc"
+    ScopedPreloadArray preloaded_guard{static_cast<DllImage*>(mm::KMalloc(sizeof(DllImage) * kPreloadSlotCap))};
+    DllImage* preloaded_dlls = preloaded_guard.ptr;
+    u64& preloaded_count = preloaded_guard.count;
+    loader::SxsSource src{};
+    src.valid = true;
+    src.mount_incarnation = 1;
+    src.dir[0] = '/';
+    for (const char* dll : {"one.dll", "two.dll"})
+        EXPECT_TRUE(
+            loader::SxsLoadNamed(src, dll, as, loader::DllSet{preloaded_dlls, &preloaded_count, kPreloadSlotCap}) != 0);
+    if (!gets_to_registration)
+        return;
+    using arch::SerialWrite;
+    [[maybe_unused]] const char* name = "test";
+#include "dlc_spawn_register.inc"
+}
+
+// Every file a spawn preloaded is given back once: by the spawn if it fails or
+// the process has no row for it, else by the process when it ends.
+void TestASpawnGivesBackWhatItDidNotRegister()
+{
+    constexpr mm::ReclaimRequest kAll{~0ULL, false};
+    g_files["/one.dll"] = BuildSyntheticDll("one.dll", 0x30000000ULL, 0x1010u, {});
+    g_files["/two.dll"] = BuildSyntheticDll("two.dll", 0x30100000ULL, 0x1010u, {});
+    const u64 one = g_files["/one.dll"].size();
+    const u64 two = g_files["/two.dll"].size();
+    struct Case
+    {
+        bool gets_to_registration;
+        u64 rows_free;
+        u64 unused_after_spawn;
+    };
+    for (const Case& c : {Case{false, 2, one + two}, Case{true, 0, one + two}, Case{true, 1, two}, Case{true, 2, 0}})
+    {
+        g_vm.Reset();
+        mm::AddressSpace as{};
+        auto proc = MakeTestProcess(&as);
+        proc->dll_image_count = Process::kDllImageCap - c.rows_free;
+        SpawnWithTwoDlls(proc.get(), &as, c.gets_to_registration);
+        EXPECT_EQ(loader::SxsCacheUnusedBytes(), c.unused_after_spawn);
+        ProcessReleaseDllImages(proc.get());
+        EXPECT_EQ(loader::SxsCacheUnusedBytes(), one + two);
+        EXPECT_EQ(loader::SxsCacheEvictUnused(kAll), one + two);
+    }
+}
+
+// Crash dumps print module names after the table's lock is gone, when another
+// thread may have unloaded the DLL and its file bytes are freed.
+void TestCrashDumpNamesOutliveTheFile()
+{
+    g_vm.Reset();
+    g_files["/one.dll"] = BuildSyntheticDll("one.dll", 0x30000000ULL, 0x1010u, {});
+    mm::AddressSpace as{};
+    auto proc = MakeTestProcess(&as);
+    (void)LoadSideBySide(*proc, "one.dll", 0);
+    std::vector<DllImage> rows(Process::kDllImageCap);
+    std::vector<DllImageName> names(Process::kDllImageCap);
+    u64 count = 0;
+    EXPECT_TRUE(ProcessTrySnapshotDllImagesForPanic(proc.get(), rows.data(), names.data(), rows.size(), &count));
+    ProcessReleaseDllImages(proc.get());
+    (void)loader::SxsCacheEvictUnused({~0ULL, false});
+    EXPECT_EQ(count, 1u);
+    EXPECT_STREQ(names[0].text, "one.dll");
+}
+
 bool BytesContainLeU64(const u8* buf, std::size_t len, u64 needle)
 {
     if (len < 8u)
@@ -1754,9 +1842,41 @@ void TestDllLoadRefusesBaseZero()
 
 } // namespace
 
+// A DLL whose COFF header is the last thing in the file. SizeOfOptionalHeader
+// says how much follows; the loader may read the optional header's magic only
+// if both its bytes are there. Each file is its own heap block of exact size.
+void TestHeadersThatEndTheFile()
+{
+    g_vm.Reset();
+    mm::AddressSpace as{};
+    for (u16 opt_size = 0; opt_size < 4u; ++opt_size)
+    {
+        for (u32 present = 0; present <= opt_size; ++present)
+        {
+            const std::size_t len = 64u + 24u + present;
+            std::vector<u8> built(len + 8u, 0u);
+            built[0] = 'M';
+            built[1] = 'Z';
+            PutU32(built, 0x3Cu, 64u);
+            built[64] = 'P';
+            built[65] = 'E';
+            PutU16(built, 68u, 0x8664u);
+            PutU16(built, 68u + 16u, opt_size);
+            PutU16(built, 68u + 18u, 0x2022u);
+            PutU16(built, 88u, 0x020Bu);
+            const std::unique_ptr<u8[]> file(new u8[len]);
+            std::memcpy(file.get(), built.data(), len);
+            const DllLoadResult r = DllLoad(file.get(), len, &as, 0);
+            EXPECT_EQ(r.status, DllLoadStatus::HeaderParseFailed);
+        }
+    }
+    EXPECT_EQ(g_vm.MappedPageCount(&as), 0u);
+}
+
 int main()
 {
     TestDllLoadRefusesBaseZero();
+    TestHeadersThatEndTheFile();
     TestPendingIsolationAndCommit();
     TestFalseRollbackUnmapsAndRevertsPriorDepRef();
     TestCascadeUnloadAndKeepaliveOrder();
@@ -1770,5 +1890,7 @@ int main()
     TestSlot0RollbackPreservesSlot1AndSkipsHole();
     TestConcurrentTlsSetupVsRuntimeInstallRollback();
     TestSideBySideFileBytesAreGivenBack();
+    TestASpawnGivesBackWhatItDidNotRegister();
+    TestCrashDumpNamesOutliveTheFile();
     return ::duetos_host_test::finish_main("runtime_dll_lifecycle");
 }

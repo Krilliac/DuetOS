@@ -207,6 +207,10 @@ struct PeHeaders
     bool is_pe32;
     u32 data_dir_offset;
     u32 number_of_rva_and_sizes;
+    // Where the import binder records this load's unresolved function
+    // imports; null when nobody keeps them (DLL binding, a load without a
+    // list). Set by PeLoad, which is the one caller with a list to fill.
+    PeIatMissTable* iat_misses;
 };
 
 // Allocation-ladder unwind for PeLoad. PE startup maps headers,
@@ -870,36 +874,14 @@ u64 PeImageSizeOf(const u8* file, u64 file_len)
 namespace
 {
 
-// Staging buffer for Win32 catch-all misses recorded during the
-// current PeLoad. Drained by PeLoadDrainIatMisses() after the
-// Process is created — Process doesn't exist while PeLoad runs,
-// so the catch-all path queues entries here and SpawnPeFile
-// transfers them once it has a proc to attach them to. Single
-// PE load at a time (kernel has one boot-time loader worker),
-// so no concurrency guard needed.
-struct StagedMiss
-{
-    u64 slot_va;
-    // OWNED copy, taken at stage time. Must NOT be a borrowed pointer:
-    // an import by ordinal has no name in the file, so the caller
-    // synthesises "#123" into a function-local buffer and that buffer
-    // is gone long before PeLoadDrainIatMisses runs.
-    char name[Process::kWin32IatMissNameMax];
-};
-constexpr u64 kStagedMissCap = 128;
-StagedMiss g_staged_misses[kStagedMissCap];
-u64 g_staged_miss_count = 0;
-// Dropped imports past the cap. Surfaced as one WARN per
-// PeLoad in PeLoadDrainIatMisses so an operator can see the
-// PE legitimately exceeded the staging buffer rather than
-// just guess from the IAT-miss count being suspiciously round.
-u64 g_staged_miss_dropped = 0;
-
-void StagedMissReset()
-{
-    g_staged_miss_count = 0;
-    g_staged_miss_dropped = 0;
-}
+// Win32 catch-all misses are recorded while PeLoad walks the imports, when
+// the Process does not exist yet: the binder queues them in the load's own
+// PeIatMissTable (pe_loader.h) and SpawnPeFile hands them to the process with
+// PeLoadDrainIatMisses. The list belongs to ONE load. It used to be a global,
+// and two CPUs spawning at once mixed their entries and could write one entry
+// past it.
+static_assert(PeIatMissTable::kCap == Process::kWin32IatMissCap);
+static_assert(PeIatMissTable::kNameMax == Process::kWin32IatMissNameMax);
 
 // Build a fix-journal source-pin into pin_out. Format: "<dll>!<fn>\0".
 // Total pin buffer is 40 bytes (one record-field width). Drops the
@@ -949,26 +931,30 @@ void BuildFixJournalPin(const char* dll_name, const char* fn_name, char (&pin_ou
     pin_out[p] = '\0';
 }
 
-void StagedMissAppend(u64 slot_va, const char* name)
+void StagedMissAppend(PeIatMissTable* table, u64 slot_va, const char* name)
 {
-    if (g_staged_miss_count >= kStagedMissCap)
+    if (table == nullptr)
+        return;
+    if (table->count >= PeIatMissTable::kCap)
     {
-        ++g_staged_miss_dropped;
+        // Counted, and reported as one WARN by PeLoadDrainIatMisses, so an
+        // operator sees that the image had more misses than the list holds.
+        ++table->dropped;
         return;
     }
-    g_staged_misses[g_staged_miss_count].slot_va = slot_va;
-    // COPY the name now — `name` may point at the caller's stack (the
+    PeIatMissTable::Entry& entry = table->entries[table->count];
+    entry.slot_va = slot_va;
+    // COPY the name now: `name` may point at the caller's stack (the
     // synthesised "#<ordinal>" buffer), which is invalid by the time
     // PeLoadDrainIatMisses publishes these into the Process.
-    char* dst = g_staged_misses[g_staged_miss_count].name;
     u64 i = 0;
     if (name != nullptr)
     {
-        for (; i + 1 < Process::kWin32IatMissNameMax && name[i] != '\0'; ++i)
-            dst[i] = name[i];
+        for (; i + 1 < PeIatMissTable::kNameMax && name[i] != '\0'; ++i)
+            entry.name[i] = name[i];
     }
-    dst[i] = '\0';
-    ++g_staged_miss_count;
+    entry.name[i] = '\0';
+    ++table->count;
 }
 
 // Page-chunked user-memory read/write using AddressSpace mutation-locked
@@ -2201,11 +2187,49 @@ bool ParseForwarder(const char* fwd, char* out_dll, ParsedForwarder& out)
 // ordinal-form ("Dll.#N") forwarders are handled.
 constexpr u32 kMaxForwarderDepth = 4;
 
+// The depth limit bounds how long a chain is, not how many chains are tried:
+// several loaded images may carry one module name (the name is in the file,
+// not taken from the file name), and a forwarder that fails moves on to the
+// next of them at every level. One top-level lookup therefore also has a
+// budget of export-table lookups, linear in the number of images (and one
+// lookup looks at some 80 names at most, see PeExportLookupName). An honest
+// search needs at most two per image (the `_o_` retry) plus a few per hop.
+struct ForwarderBudget
+{
+    u64 left;
+    bool spent; // a lookup was refused: the search was cut off
+};
+
+constexpr u64 ForwarderLookupBudget(u64 image_count)
+{
+    return image_count * 4 + 64;
+}
+
+bool ForwarderBudgetTake(ForwarderBudget& budget)
+{
+    if (budget.left == 0)
+    {
+        budget.spent = true;
+        return false;
+    }
+    --budget.left;
+    return true;
+}
+
+// One warning per boot: a program can cause any number of these, from
+// GetProcAddress with its image table locked. The names are at debug level.
+void WarnForwarderSearchCutOff(const char* what)
+{
+    KLOG_ONCE_WARN("pe-resolve", "export search cut off: too many loaded images share a module name");
+    KLOG_DEBUG_AS(::duetos::core::LogArea::Loader, "pe-resolve", "export search cut off", "import",
+                  what != nullptr ? what : "<ordinal>");
+}
+
 bool TryResolveViaPreloadedDllsByOrdinalImpl(const char* dll_name, u32 ordinal, const DllImage* dlls, u64 count,
-                                             u32 depth, u64* out_va);
+                                             u32 depth, ForwarderBudget& budget, u64* out_va);
 
 bool TryResolveViaPreloadedDllsImpl(const char* dll_name, const char* fn_name, const DllImage* dlls, u64 count,
-                                    u32 depth, u64* out_va)
+                                    u32 depth, ForwarderBudget& budget, u64* out_va)
 {
     if (depth > kMaxForwarderDepth)
         return false;
@@ -2222,6 +2246,8 @@ bool TryResolveViaPreloadedDllsImpl(const char* dll_name, const char* fn_name, c
             if (!DllNameEqCI(img_dll_name, target_dll))
                 continue;
             PeExport e{};
+            if (!ForwarderBudgetTake(budget))
+                return false;
             if (!PeExportLookupName(img.exports, fn_name, e))
             {
                 // `_o_`-prefix downlevel-forwarder alias. Modern
@@ -2237,7 +2263,11 @@ bool TryResolveViaPreloadedDllsImpl(const char* dll_name, const char* fn_name, c
                 // forwarder alias would have reached anyway.
                 const bool has_o_prefix =
                     fn_name[0] == '_' && fn_name[1] == 'o' && fn_name[2] == '_' && fn_name[3] != '\0';
-                if (!has_o_prefix || !PeExportLookupName(img.exports, fn_name + 3, e))
+                if (!has_o_prefix)
+                    continue;
+                if (!ForwarderBudgetTake(budget))
+                    return false;
+                if (!PeExportLookupName(img.exports, fn_name + 3, e))
                     continue;
             }
             if (e.is_forwarder)
@@ -2252,11 +2282,11 @@ bool TryResolveViaPreloadedDllsImpl(const char* dll_name, const char* fn_name, c
                     continue; // fall through to next DLL match / flat stubs
                 }
                 u64 target_va = 0;
-                const bool ok =
-                    parsed.is_ordinal
-                        ? TryResolveViaPreloadedDllsByOrdinalImpl(fwd_dll, parsed.ordinal, dlls, count, depth + 1,
-                                                                  &target_va)
-                        : TryResolveViaPreloadedDllsImpl(fwd_dll, parsed.func, dlls, count, depth + 1, &target_va);
+                const bool ok = parsed.is_ordinal
+                                    ? TryResolveViaPreloadedDllsByOrdinalImpl(fwd_dll, parsed.ordinal, dlls, count,
+                                                                              depth + 1, budget, &target_va)
+                                    : TryResolveViaPreloadedDllsImpl(fwd_dll, parsed.func, dlls, count, depth + 1,
+                                                                     budget, &target_va);
                 if (!ok)
                     continue; // target unknown; fall through
                 arch::SerialWrite("[pe-resolve] via-dll-fwd ");
@@ -2295,7 +2325,7 @@ bool TryResolveViaPreloadedDllsImpl(const char* dll_name, const char* fn_name, c
 // (with depth incremented), so a "kernel32.#100 -> ntdll.RtlFoo"
 // chain resolves cleanly.
 bool TryResolveViaPreloadedDllsByOrdinalImpl(const char* dll_name, u32 ordinal, const DllImage* dlls, u64 count,
-                                             u32 depth, u64* out_va)
+                                             u32 depth, ForwarderBudget& budget, u64* out_va)
 {
     if (depth > kMaxForwarderDepth)
         return false;
@@ -2312,6 +2342,8 @@ bool TryResolveViaPreloadedDllsByOrdinalImpl(const char* dll_name, u32 ordinal, 
             if (!DllNameEqCI(img_dll_name, target_dll))
                 continue;
             PeExport e{};
+            if (!ForwarderBudgetTake(budget))
+                return false;
             if (!PeExportLookupOrdinal(img.exports, ordinal, e))
                 continue;
             if (e.is_forwarder)
@@ -2326,11 +2358,11 @@ bool TryResolveViaPreloadedDllsByOrdinalImpl(const char* dll_name, u32 ordinal, 
                     continue;
                 }
                 u64 target_va = 0;
-                const bool ok =
-                    parsed.is_ordinal
-                        ? TryResolveViaPreloadedDllsByOrdinalImpl(fwd_dll, parsed.ordinal, dlls, count, depth + 1,
-                                                                  &target_va)
-                        : TryResolveViaPreloadedDllsImpl(fwd_dll, parsed.func, dlls, count, depth + 1, &target_va);
+                const bool ok = parsed.is_ordinal
+                                    ? TryResolveViaPreloadedDllsByOrdinalImpl(fwd_dll, parsed.ordinal, dlls, count,
+                                                                              depth + 1, budget, &target_va)
+                                    : TryResolveViaPreloadedDllsImpl(fwd_dll, parsed.func, dlls, count, depth + 1,
+                                                                     budget, &target_va);
                 if (!ok)
                     continue;
                 arch::SerialWrite("[pe-resolve] via-dll-fwd ");
@@ -2362,13 +2394,22 @@ bool TryResolveViaPreloadedDllsByOrdinalImpl(const char* dll_name, u32 ordinal, 
 
 bool TryResolveViaPreloadedDlls(const char* dll_name, const char* fn_name, const DllImage* dlls, u64 count, u64* out_va)
 {
-    return TryResolveViaPreloadedDllsImpl(dll_name, fn_name, dlls, count, /*depth=*/0, out_va);
+    ForwarderBudget budget{ForwarderLookupBudget(count), false};
+    const bool found = TryResolveViaPreloadedDllsImpl(dll_name, fn_name, dlls, count, /*depth=*/0, budget, out_va);
+    if (budget.spent)
+        WarnForwarderSearchCutOff(fn_name);
+    return found;
 }
 
 bool TryResolveViaPreloadedDllsByOrdinal(const char* dll_name, u32 ordinal, const DllImage* dlls, u64 count,
                                          u64* out_va)
 {
-    return TryResolveViaPreloadedDllsByOrdinalImpl(dll_name, ordinal, dlls, count, /*depth=*/0, out_va);
+    ForwarderBudget budget{ForwarderLookupBudget(count), false};
+    const bool found =
+        TryResolveViaPreloadedDllsByOrdinalImpl(dll_name, ordinal, dlls, count, /*depth=*/0, budget, out_va);
+    if (budget.spent)
+        WarnForwarderSearchCutOff(dll_name);
+    return found;
 }
 
 // Resolve `fn_name` by NAME across every preloaded DLL, ignoring
@@ -2390,7 +2431,11 @@ bool TryResolveViaPreloadedDllsAnyName(const char* fn_name, const DllImage* dlls
 {
     if (fn_name == nullptr || dlls == nullptr || count == 0 || out_va == nullptr)
         return false;
-    for (u64 i = 0; i < count; ++i)
+    // One budget for the whole walk, and each module name is asked once: the
+    // pass for the first image of a name already asked every image of it.
+    ForwarderBudget budget{ForwarderLookupBudget(count), false};
+    bool found = false;
+    for (u64 i = 0; i < count && !found && !budget.spent; ++i)
     {
         const DllImage& img = dlls[i];
         if (!img.has_exports)
@@ -2398,10 +2443,16 @@ bool TryResolveViaPreloadedDllsAnyName(const char* fn_name, const DllImage* dlls
         const char* host = PeExportsDllName(img.exports);
         if (host == nullptr)
             continue;
-        if (TryResolveViaPreloadedDllsImpl(host, fn_name, dlls, count, /*depth=*/0, out_va))
-            return true;
+        bool asked = false;
+        for (u64 j = 0; j < i && !asked; ++j)
+            asked = dlls[j].has_exports && DllNameEqCI(PeExportsDllName(dlls[j].exports), host);
+        if (asked)
+            continue;
+        found = TryResolveViaPreloadedDllsImpl(host, fn_name, dlls, count, /*depth=*/0, budget, out_va);
     }
-    return false;
+    if (budget.spent)
+        WarnForwarderSearchCutOff(fn_name);
+    return found;
 }
 
 // Resolve ONE import symbol to the VA its IAT slot should hold.
@@ -2761,7 +2812,7 @@ bool BindImportSymbol(const PeHeaders& h, const char* dll_name, const char* fn_n
         // hit SYS_WIN32_MISS_LOG.
         if (!is_data)
         {
-            StagedMissAppend(iat_slot_va, fn_name);
+            StagedMissAppend(h.iat_misses, iat_slot_va, fn_name);
         }
         core::CleanroomTraceRecord("pe-loader", is_data ? "import-data-catchall" : "import-fn-catchall", h.image_base,
                                    diag_table_rva, diag_slot_index);
@@ -4627,7 +4678,8 @@ bool ExploitGuardAdmitsLoadSet(const duetos::security::ExploitGuardHostId& host,
 
 PeLoadResult PeLoadInternal(const u8* file, u64 file_len, const PeByteSource* stream_src, duetos::mm::AddressSpace* as,
                             const char* program_name, u64 aslr_delta, const DllImage* preloaded_dlls,
-                            u64 preloaded_dll_count, const char* cmdline, const char* guard_host_name)
+                            u64 preloaded_dll_count, const char* cmdline, const char* guard_host_name,
+                            PeIatMissTable* iat_misses)
 {
     KLOG_TRACE_SCOPE("pe-loader", "PeLoad");
     const bool streaming = (stream_src != nullptr);
@@ -4725,14 +4777,17 @@ PeLoadResult PeLoadInternal(const u8* file, u64 file_len, const PeByteSource* st
         return r;
     }
 
-    // Clear staged miss buffer before walking imports — previous
-    // PeLoad's drain may have left it populated if a caller
-    // skipped PeLoadDrainIatMisses (e.g. PeLoad failed mid-way).
-    StagedMissReset();
+    // The caller's list starts empty: it describes this load and no other.
+    if (iat_misses != nullptr)
+    {
+        iat_misses->count = 0;
+        iat_misses->dropped = 0;
+    }
 
     PeHeaders h{};
     const PeStatus ps =
         streaming ? ParseHeadersWithLen(file, file_len, total_file_len, h) : ParseHeaders(file, file_len, h);
+    h.iat_misses = iat_misses;
     // Two parse outcomes are tractable for v0:
     //   Ok             — freestanding PE, no imports, load
     //                    directly (hello_pe path).
@@ -5617,38 +5672,43 @@ PeLoadResult PeLoadInternal(const u8* file, u64 file_len, const PeByteSource* st
 
 PeLoadResult PeLoad(const u8* file, u64 file_len, duetos::mm::AddressSpace* as, const char* program_name,
                     u64 aslr_delta, const DllImage* preloaded_dlls, u64 preloaded_dll_count, const char* cmdline,
-                    const char* guard_host_name)
+                    const char* guard_host_name, PeIatMissTable* iat_misses)
 {
     return PeLoadInternal(file, file_len, nullptr, as, program_name, aslr_delta, preloaded_dlls, preloaded_dll_count,
-                          cmdline, guard_host_name);
+                          cmdline, guard_host_name, iat_misses);
 }
 
 PeLoadResult PeLoadStream(const PeByteSource& src, const u8* hdr, u64 hdr_len, duetos::mm::AddressSpace* as,
                           const char* program_name, u64 aslr_delta, const DllImage* preloaded_dlls,
-                          u64 preloaded_dll_count, const char* cmdline, const char* guard_host_name)
+                          u64 preloaded_dll_count, const char* cmdline, const char* guard_host_name,
+                          PeIatMissTable* iat_misses)
 {
     return PeLoadInternal(hdr, hdr_len, &src, as, program_name, aslr_delta, preloaded_dlls, preloaded_dll_count,
-                          cmdline, guard_host_name);
+                          cmdline, guard_host_name, iat_misses);
 }
 
-void PeLoadDrainIatMisses(Process* proc)
+void PeLoadDrainIatMisses(Process* proc, PeIatMissTable* table)
 {
     if (proc == nullptr)
         return;
-    const u64 n = g_staged_miss_count < Process::kWin32IatMissCap ? g_staged_miss_count : Process::kWin32IatMissCap;
+    if (table == nullptr)
+    {
+        proc->win32_iat_miss_count = 0;
+        return;
+    }
+    const u64 n = table->count < Process::kWin32IatMissCap ? table->count : Process::kWin32IatMissCap;
     for (u64 i = 0; i < n; ++i)
     {
-        proc->win32_iat_misses[i].slot_va = g_staged_misses[i].slot_va;
+        proc->win32_iat_misses[i].slot_va = table->entries[i].slot_va;
         // Array-to-array copy; both sides own their storage.
         for (u64 c = 0; c < Process::kWin32IatMissNameMax; ++c)
-            proc->win32_iat_misses[i].name[c] = g_staged_misses[i].name[c];
+            proc->win32_iat_misses[i].name[c] = table->entries[i].name[c];
     }
     proc->win32_iat_miss_count = n;
-    if (g_staged_miss_dropped != 0)
-        KLOG_WARN_V("loader/pe", "IAT miss staging buffer overflowed; entries dropped",
-                    static_cast<u64>(g_staged_miss_dropped));
-    g_staged_miss_count = 0;
-    g_staged_miss_dropped = 0;
+    if (table->dropped != 0)
+        KLOG_WARN_V("loader/pe", "IAT miss list overflowed; entries dropped", static_cast<u64>(table->dropped));
+    table->count = 0;
+    table->dropped = 0;
 }
 
 namespace

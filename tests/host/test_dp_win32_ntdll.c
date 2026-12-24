@@ -37,6 +37,8 @@ extern unsigned int dp_ntdll_impersonate_thread(void* server, void* client, void
 extern unsigned int dp_ntdll_impersonate_anon(void* thread);
 extern unsigned int dp_ntdll_path_call(int which, void* object_attributes);
 extern unsigned int dp_ntdll_create_user_process(void* process_parameters);
+extern unsigned int dp_ntdll_adjust_privileges(int disable_all, void* new_state, unsigned long buffer_length,
+                                               void* previous_state, unsigned long* return_length);
 
 static void reset_unlink(void)
 {
@@ -211,6 +213,67 @@ static void test_wide_names_are_not_substituted(void)
     }
 }
 
+/* NtAdjustPrivilegesToken: BufferLength is the size of PreviousState. The
+ * length of NewState follows from its own PrivilegeCount. SYS_TOKEN_ADJUST
+ * takes rdx = NewState bytes, r10 = PreviousState, r8 = its capacity. */
+static void test_adjust_privileges_lengths(void)
+{
+    enum
+    {
+        kSysTokenAdjust = 169
+    };
+    _Alignas(4) unsigned int state[1 + 3 * 64];
+    unsigned int prev[1 + 3 * 64];
+    unsigned long ret = 0;
+    memset(state, 0, sizeof(state));
+    W2A_EXPECT(dp_int80_trap_install() == 0);
+
+    /* The normal call when the old state is not wanted: no buffer at all. */
+    for (unsigned count = 0; count <= 32u; count += (count < 2u ? 1u : 15u))
+    {
+        state[0] = count;
+        g_int80_reply = 0;
+        g_int80_returned = 0;
+        W2A_EXPECT(dp_ntdll_adjust_privileges(0, state, 0, (void*)0, (unsigned long*)0) == 0u);
+        W2A_EXPECT(g_int80_returned == 1);
+        W2A_EXPECT(g_int80_returned_nr == kSysTokenAdjust);
+        W2A_EXPECT(g_int80_last_rdx == 4 + 12 * (long long)count);
+        W2A_EXPECT(g_int80_last_r10 == 0 && g_int80_last_r8 == 0);
+    }
+    /* A PreviousState buffer larger than the kernel's largest blob is fine. */
+    state[0] = 1;
+    ret = 0;
+    W2A_EXPECT(dp_ntdll_adjust_privileges(0, state, sizeof(prev), prev, &ret) == 0u);
+    W2A_EXPECT(g_int80_last_rdx == 16 && g_int80_last_r8 == (long long)sizeof(prev));
+    W2A_EXPECT(ret == 16ul);
+    /* A buffer without a pointer is not a capacity. */
+    W2A_EXPECT(dp_ntdll_adjust_privileges(0, state, 64, (void*)0, (unsigned long*)0) == 0u);
+    W2A_EXPECT(g_int80_last_r8 == 0);
+    /* Too small: STATUS_BUFFER_TOO_SMALL and the size that is needed. */
+    g_int80_reply = -2;
+    ret = 0;
+    W2A_EXPECT(dp_ntdll_adjust_privileges(0, state, 4, prev, &ret) == 0xC0000023u);
+    W2A_EXPECT(ret == 16ul);
+    ret = 0;
+    W2A_EXPECT(dp_ntdll_adjust_privileges(1, (void*)0, 4, prev, &ret) == 0xC0000023u);
+    W2A_EXPECT(ret == 52ul);
+    /* Disable-all sends no NewState; a count no token has is refused here. */
+    g_int80_reply = 0;
+    W2A_EXPECT(dp_ntdll_adjust_privileges(1, state, 0, (void*)0, (unsigned long*)0) == 0u);
+    W2A_EXPECT(g_int80_last_rsi == 0 && g_int80_last_rdx == 0);
+    state[0] = 65;
+    g_int80_returned = 0;
+    W2A_EXPECT(dp_ntdll_adjust_privileges(0, state, 0, (void*)0, (unsigned long*)0) == 0xC000000Du);
+    W2A_EXPECT(g_int80_returned == 0);
+    W2A_EXPECT(dp_ntdll_adjust_privileges(0, (void*)0, 0, (void*)0, (unsigned long*)0) == 0xC000000Du);
+    g_int80_reply = -1;
+    state[0] = 1;
+    W2A_EXPECT(dp_ntdll_adjust_privileges(0, state, 0, (void*)0, (unsigned long*)0) == 0xC000000Du);
+    g_int80_reply = 1;
+    W2A_EXPECT(dp_ntdll_adjust_privileges(0, state, 0, (void*)0, (unsigned long*)0) == 0x00000106u);
+    g_int80_reply = 0;
+}
+
 int main(void)
 {
     setvbuf(stdout, (char*)0, _IONBF, 0);
@@ -218,5 +281,6 @@ int main(void)
     test_nt_delete_file_validation();
     test_token_facades_fail_closed();
     test_wide_names_are_not_substituted();
+    test_adjust_privileges_lengths();
     return w2a_finish("dp_win32_ntdll");
 }

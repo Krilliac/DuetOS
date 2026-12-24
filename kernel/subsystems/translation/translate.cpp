@@ -1025,6 +1025,19 @@ i64 NtDoSetInformationThread(arch::TrapFrame* f)
     }
 }
 
+// The default locale and the default UI language are one value each for the
+// whole system, and every process reads them back until reboot. Setting them
+// is a system setting like a registry write and needs the same capability;
+// SYS_NT_INVOKE itself has no cap row, so the gate is here.
+bool CallerMaySetSystemLocale()
+{
+    const core::Process* caller = core::CurrentProcess();
+    if (caller != nullptr && core::ProcessHasCap(caller, core::kCapFsWrite))
+        return true;
+    (void)core::RecordSandboxDenial(core::kCapFsWrite);
+    return false;
+}
+
 // NtQueryDefaultLocale(BOOLEAN UserProfile, PLCID DefaultLocaleId).
 // Reads the system-default LCID from `g_default_lcid`, seeded to
 // en-US (0x0409) and writable via `NtSetDefaultLocale`. The ntdll
@@ -1060,6 +1073,8 @@ i64 NtDoSetDefaultLocale(arch::TrapFrame* f)
     const u64 user_profile = f->rsi;
     const u64 new_lcid = f->rdx;
     (void)user_profile;
+    if (!CallerMaySetSystemLocale())
+        return kStatusAccessDenied;
     if (new_lcid == 0)
         return kStatusInvalidParam;
     __atomic_store_n(&g_default_lcid, static_cast<u32>(new_lcid & 0xFFFFFFFFu), __ATOMIC_RELEASE);
@@ -1087,6 +1102,8 @@ i64 NtDoQueryDefaultUILanguage(arch::TrapFrame* f)
 i64 NtDoSetDefaultUILanguage(arch::TrapFrame* f)
 {
     const u64 new_langid = f->rsi;
+    if (!CallerMaySetSystemLocale())
+        return kStatusAccessDenied;
     if (new_langid == 0)
         return kStatusInvalidParam;
     __atomic_store_n(&g_default_langid, static_cast<u16>(new_langid & 0xFFFFu), __ATOMIC_RELEASE);

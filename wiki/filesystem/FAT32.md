@@ -442,6 +442,14 @@ read/write loop rejects clusters outside `[2, data_clusters + 2)`.
 size, so a snapshot whose file was deleted and whose clusters were reused fails
 with -1 instead of returning another file's bytes.
 
+A cache of file bytes outside the driver registers
+`Fat32RegisterFileChangedHook`. The hook runs under the volume's lock, in the
+hold that does the change, with the mount incarnation and the slot position (0
+= any file of the mount) for every write, append, truncate, create, delete and
+rename. Slot and generation alone do not show a write in place or a truncate,
+and the driver does not update write times. The one user is the side-by-side
+DLL cache; a write that bypasses the driver (raw block access) is not reported.
+
 For deliberate interop reads of foreign media (Windows ESP, Linux FAT, USB
 sticks), use the explicit opt-in read-only helpers:
 `Fat32MountForeignReadOnly(block_handle, &idx)` or

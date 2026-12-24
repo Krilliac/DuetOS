@@ -150,10 +150,29 @@ inline constexpr u64 kSxsMaxDllBytes = 64ull * 1024 * 1024;
 /// Total bytes this module will hold in its refcounted LRU file cache.
 /// When a new load would exceed the budget (or all cache slots are
 /// full), unreferenced (`ref_count == 0`) entries are evicted in LRU
-/// order before refusing the load. Bounded to 80 MiB inside the 128 MiB
-/// (`kKernelHeapMinLimitBytes`) every machine's heap may reach, so boot
-/// state plus a concurrent ~24 MiB `peexec_buf` read stay under the limit.
-inline constexpr u64 kSxsCacheBudgetBytes = 80ull * 1024 * 1024;
+/// order before refusing the load. Five eighths of what the kernel heap may
+/// reach (`mm::KernelHeapLimitBytes`): 80 MiB inside the 128 MiB of the
+/// smallest machine, so boot state plus a concurrent ~24 MiB `peexec_buf` read
+/// stay under the limit, up to 320 MiB from 2 GiB of memory on.
+inline constexpr u64 kSxsCacheMinBudgetBytes = 80ull * 1024 * 1024;
+inline constexpr u64 kSxsCacheMaxBudgetBytes = 320ull * 1024 * 1024;
+constexpr u64 SxsCacheBudgetBytes(u64 heap_limit)
+{
+    const u64 budget = heap_limit / 8 * 5;
+    if (budget < kSxsCacheMinBudgetBytes)
+        return kSxsCacheMinBudgetBytes;
+    return budget < kSxsCacheMaxBudgetBytes ? budget : kSxsCacheMaxBudgetBytes;
+}
+
+/// What one process may hold of that cache, in files and in bytes. A file in use
+/// cannot be taken back, so a fifth of the bytes always stays for the others.
+/// 64 MiB (the largest single DLL) on the smallest machine, 80 MiB from 640 MiB
+/// of memory on, at most 256 MiB.
+inline constexpr u32 kSxsProcessFiles = 48;
+constexpr u64 SxsProcessBytes(u64 heap_limit)
+{
+    return SxsCacheBudgetBytes(heap_limit) / 5 * 4;
+}
 
 /// Derive the search directory from the path an image was read
 /// from. `image_path` is a FAT32 path with either shape the

@@ -40,6 +40,13 @@ static volatile long long g_int80_returned = 0;
 static volatile long long g_int80_returned_nr = -1;
 /* Bytes SYS_WRITE took. */
 static volatile long long g_int80_write_bytes = 0;
+/* Arguments of the last call that returned g_int80_reply. */
+static volatile long long g_int80_last_rdi = 0;
+static volatile unsigned int g_int80_last_rbx = 0; /* the first i386 argument */
+static volatile long long g_int80_last_rsi = 0;
+static volatile long long g_int80_last_rdx = 0;
+static volatile long long g_int80_last_r10 = 0;
+static volatile long long g_int80_last_r8 = 0;
 
 static void dp_int80_handler(int sig, siginfo_t* info, void* raw)
 {
@@ -58,6 +65,12 @@ static void dp_int80_handler(int sig, siginfo_t* info, void* raw)
     }
     if (info->si_syscall != DP_SYS_EXIT && info->si_syscall != DP_SYS_PROCESS_TERMINATE)
     {
+        g_int80_last_rdi = uc->uc_mcontext.gregs[REG_RDI];
+        g_int80_last_rbx = (unsigned int)uc->uc_mcontext.gregs[REG_RBX];
+        g_int80_last_rsi = uc->uc_mcontext.gregs[REG_RSI];
+        g_int80_last_rdx = uc->uc_mcontext.gregs[REG_RDX];
+        g_int80_last_r10 = uc->uc_mcontext.gregs[REG_R10];
+        g_int80_last_r8 = uc->uc_mcontext.gregs[REG_R8];
         uc->uc_mcontext.gregs[REG_RAX] = g_int80_reply;
         ++g_int80_returned;
         return;

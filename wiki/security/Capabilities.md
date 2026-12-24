@@ -165,6 +165,18 @@ syscalls stay **dynamic** rows in `abi/native_syscalls.json` (no
   `[msgbox]` console line only for a holder. Without the cap the call still
   returns IDOK and counts no denial, because the box itself is drawn by
   `user32`.
+- **Win32 diagnostic dumps -> `kCapSerialConsole`.** The five dump
+  operations of `SYS_WIN32_CUSTOM` (flight, handles, quarantine,
+  contention, input replay) write many raw serial lines at the program's
+  request; without the cap they return -1, write nothing and count a
+  denial. `SetPolicy` logs at debug level instead of raw serial. The graph
+  that the deadlock detector prints needs the cap as well; without it the
+  program still learns of the deadlock and one debug line is logged. The dump
+  at process exit is the kernel's own and is not gated.
+- **System locale -> `kCapFsWrite`.** `NtSetDefaultLocale` and
+  `NtSetDefaultUILanguage` change one value for every process, so they
+  need what a registry write needs; a denial is
+  `STATUS_ACCESS_DENIED` and is counted.
 - **Linux socket fd data -> `kCapNet`.** The dispatcher gates every
   socket-family syscall number on `kCapNet`; `read` / `write` on a socket
   fd (and `readv` / `writev` / io_uring `READ` / `WRITE`, which run

@@ -635,6 +635,18 @@ Fat32CheckedStatus Fat32TruncateChecked(const Volume* v, const char* path, u64 s
 /// (a short spinlock-protected scan is fine).
 using Fat32IdentityInUseFn = bool (*)(u64 slot_pos, u64 slot_gen);
 
+/// Told about every file whose content or directory slot is changing, for a
+/// cache of file bytes: a write in place or a truncate leaves slot, generation
+/// and write time as they were. `mount_incarnation` names the mount (never
+/// reused); `slot_pos` the record, 0 = any file of that mount. Runs under the
+/// volume's lock, inside the hold that does the change and before it returns,
+/// also for a change that then fails. It must not sleep or call FAT32.
+using Fat32FileChangedFn = void (*)(u64 mount_incarnation, u64 slot_pos);
+
+/// Install the one hook. Idempotent; false (nothing installed) when another
+/// function is already there.
+bool Fat32RegisterFileChangedHook(Fat32FileChangedFn fn);
+
 /// Register an identity probe (at most 4; idempotent per function). Returns
 /// false when the registry is full. Registration is boot-time; lookups are
 /// lock-free.

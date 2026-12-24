@@ -2290,7 +2290,10 @@ on both.
 - Menus — GAPs: `TPM_RIGHTBUTTON` / `TPM_HORIZONTAL` /
   `TPMPARAMS` exclude-rect ignored; concurrent TrackPopupMenu
   from two PE processes serialise on the single-instance kernel
-  menu (second caller cancels).
+  menu (second caller cancels). A thread that is killed while its
+  popup is open leaves the wait itself (cancellable wait), the menu
+  closes and the slot is free; before, the process could not finish
+  exiting until the user dismissed the popup.
   While the user has anything of the shell's open (drop-down
   console, start menu, launcher, flyout, dialog) the call is
   refused and returns 0: a program may not take it down or

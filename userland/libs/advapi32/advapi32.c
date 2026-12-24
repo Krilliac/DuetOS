@@ -1316,8 +1316,17 @@ __declspec(dllexport) BOOL AdjustTokenPrivileges(HANDLE token, BOOL disable_all,
                        "D"((long long)(disable_all ? 1 : 0)), "S"((long long)new_ptr), "d"((long long)new_len),
                        "r"(r10_prev_state), "r"(r8_prev_cap)
                      : "memory");
+    /* What PreviousState holds or would need: its header and one entry per
+     * privilege (the kernel reports its four mapped ones for disable-all). */
+    const DWORD prev_need = disable_all ? 52u : (DWORD)new_len;
     if (ret_len != (DWORD*)0)
-        *ret_len = (rv == 0 || rv == 1) ? (DWORD)prev_cap : 0u;
+        *ret_len = (prev_state && (rv == 0 || rv == 1 || rv == -2)) ? prev_need : 0u;
+    if (rv == -2)
+    {
+        /* PreviousState too small: the kernel changed nothing. */
+        adv_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return 0;
+    }
     if (rv < 0)
     {
         adv_set_last_error(ERROR_NOT_SUPPORTED);

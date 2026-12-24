@@ -48,6 +48,10 @@ void* KMalloc(u64 bytes)
 {
     return std::malloc(bytes);
 }
+u64 KernelHeapLimitBytes()
+{
+    return kKernelHeapMinLimitBytes;
+}
 void* KMallocReclaim(u64 bytes)
 {
     return std::malloc(bytes);
@@ -85,6 +89,7 @@ const Volume* Fat32Volume(u32)
 {
     return reinterpret_cast<const Volume*>(g_volume);
 }
+DirEntry g_looked_up;
 bool Fat32LookupPath(const Volume*, const char* path, DirEntry* out)
 {
     for (u32 i = 0; i < g_files.size(); ++i)
@@ -95,10 +100,17 @@ bool Fat32LookupPath(const Volume*, const char* path, DirEntry* out)
         out->attributes = 0x20;
         out->mount_incarnation = 1;
         out->first_cluster = i;
+        out->slot_pos = i + 1;
         out->size_bytes = static_cast<u32>(g_files[i].export_name.size()) + 1;
+        g_looked_up = *out;
         return true;
     }
     return false;
+}
+bool Fat32EntryAtSlot(const Volume*, u64, u64, DirEntry* out)
+{
+    *out = g_looked_up; // the files here do not change
+    return true;
 }
 i64 Fat32ReadFile(const Volume*, const DirEntry* e, void* out, u64 max)
 {
@@ -112,6 +124,10 @@ Fat32PinnedVolumeGuard::~Fat32PinnedVolumeGuard() {}
 bool Fat32ListDirByClusterChecked(const Volume*, u32, DirEntry*, u32, u32*)
 {
     return false;
+}
+bool Fat32RegisterFileChangedHook(Fat32FileChangedFn)
+{
+    return true; // the files here do not change
 }
 } // namespace duetos::fs::fat32
 

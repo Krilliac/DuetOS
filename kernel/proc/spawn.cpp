@@ -1948,10 +1948,21 @@ u64 SpawnPeCommon(const char* name, const u8* pe_bytes, u64 pe_len, const PeByte
     // launcher's display label. PeLoad checks the image set against it and
     // the Process records its identity below for runtime LoadLibrary.
     const char* const eg_host = ::duetos::security::ExploitGuardHostName(origin_path, name);
-    const PeLoadResult r =
-        streaming ? PeLoadStream(*stream_src, pe_bytes, pe_len, as, name, aslr_delta, dll_array, preloaded_count,
-                                 cmdline, eg_host)
-                  : PeLoad(pe_bytes, pe_len, as, name, aslr_delta, dll_array, preloaded_count, cmdline, eg_host);
+    // This load's own list of unresolved imports (two spawns may run at once).
+    // Without memory for it the program runs, and its misses have no names.
+    struct IatMissList
+    {
+        PeIatMissTable* table;
+        ~IatMissList()
+        {
+            if (table != nullptr)
+                mm::KFree(table);
+        }
+    } iat_misses{static_cast<PeIatMissTable*>(mm::KMalloc(sizeof(PeIatMissTable)))};
+    const PeLoadResult r = streaming ? PeLoadStream(*stream_src, pe_bytes, pe_len, as, name, aslr_delta, dll_array,
+                                                    preloaded_count, cmdline, eg_host, iat_misses.table)
+                                     : PeLoad(pe_bytes, pe_len, as, name, aslr_delta, dll_array, preloaded_count,
+                                              cmdline, eg_host, iat_misses.table);
     spawn_trace("pe-loaded");
     if (!r.ok)
     {
@@ -2071,7 +2082,7 @@ u64 SpawnPeCommon(const char* name, const u8* pe_bytes, u64 pe_len, const PeByte
     // runtime miss-logger: on the first call to an unstubbed
     // import, SYS_WIN32_MISS_LOG can decode the IAT slot VA back
     // to the function name via this table.
-    PeLoadDrainIatMisses(proc);
+    PeLoadDrainIatMisses(proc, iat_misses.table);
     // Apply the per-PE app-compat sidecar, if any. Looks for
     // `<name>.duetcompat` next to the PE under the process's
     // ramfs root. No-op when the file is absent — the default

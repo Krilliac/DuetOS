@@ -4,6 +4,7 @@
 #include "arch/x86_64/serial.h"
 #include "arch/x86_64/timer.h"
 #include "arch/x86_64/traps.h"
+#include "log/klog.h"
 #include "mm/kheap.h"
 #include "mm/paging.h"
 #include "proc/process.h"
@@ -539,8 +540,13 @@ bool OnMutexWaitStart(core::Process* proc, u32 mutex_slot, u64 handle, u64 holde
     }
     sync::SpinLockRelease(g_custom_lock, flags);
 
-    if (should_log)
+    // Many raw lines on the kernel's console, which the program can cause as
+    // often as it likes: they need what its other dumps need. It is told about
+    // the deadlock either way, by the return value.
+    if (should_log && core::ProcessHasCap(proc, core::kCapSerialConsole))
         LogCycleSnapshot(me_tid, hops, hop_count, truncated);
+    else if (should_log)
+        KLOG_DEBUG_V("w32-custom", "deadlock detected (no kCapSerialConsole for the graph), waiter tid", me_tid);
     return cycle;
 }
 
@@ -720,23 +726,17 @@ void DoCustom(arch::TrapFrame* frame)
         const u64 old = s->policy;
         __atomic_store_n(&s->policy, new_policy, __ATOMIC_RELEASE);
         sync::SpinLockRelease(g_custom_lock, policy_flags);
-        arch::SerialWrite("[w32-custom] policy pid=");
-        arch::SerialWriteHex(proc->pid);
-        arch::SerialWrite(" 0x");
-        arch::SerialWriteHex(old);
-        arch::SerialWrite(" -> 0x");
-        arch::SerialWriteHex(new_policy);
-        arch::SerialWrite("\n");
+        // Debug level, not raw serial: any program may call this in a loop,
+        // and raw lines ignore the log level and need no kCapSerialConsole.
+        KLOG_DEBUG_V("w32-custom", "policy set by pid", proc->pid);
+        KLOG_DEBUG_V("w32-custom", "  policy was", old);
+        KLOG_DEBUG_V("w32-custom", "  policy now", new_policy);
         // Log the named bits that flipped on.
         const u64 turned_on = new_policy & ~old;
         for (u64 bit = 1ULL; bit != 0 && bit <= kPolicyAllMask; bit <<= 1)
         {
             if ((turned_on & bit) != 0)
-            {
-                arch::SerialWrite("    +");
-                arch::SerialWrite(PolicyName(bit));
-                arch::SerialWrite("\n");
-            }
+                KLOG_DEBUG_S("w32-custom", "  turned on", "bit", PolicyName(bit));
         }
         frame->rax = old;
         return;
@@ -753,6 +753,17 @@ void DoCustom(arch::TrapFrame* frame)
         // section only"; reusing DumpExitDiagnostics for the
         // simplicity of one code path is fine because every
         // section's gate is its own policy bit.
+        //
+        // A dump is many raw lines on the kernel's serial console at the
+        // program's request, so it needs what every other program-driven
+        // console write needs. (The dump at process exit is the kernel's own
+        // and is not gated.)
+        if (!core::ProcessHasCap(proc, core::kCapSerialConsole))
+        {
+            (void)core::RecordSandboxDenial(core::kCapSerialConsole);
+            frame->rax = static_cast<u64>(-1);
+            return;
+        }
         DumpExitDiagnostics(proc);
         if (op == kOpDumpQuarantine)
         {

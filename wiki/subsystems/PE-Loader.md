@@ -125,9 +125,35 @@ escalated the guard to Enforce, produces:
 Everything else fails closed too: the advertised file size is bounded
 before any allocation, a short read is refused rather than handed to the
 PE parser, the reference-counted byte cache (LRU eviction of unreferenced
-entries) has both a slot count (`kCacheSlots = 48`) and a total budget
-(`kSxsCacheBudgetBytes = 80 MiB`),
+entries) has both a slot count (`kCacheSlots = 128`) and a total budget
+(`SxsCacheBudgetBytes`: five eighths of what the kernel heap may reach, 80 to
+320 MiB), of which one process may use 48 files and four fifths of the bytes
+(`kSxsProcessFiles`, `SxsProcessBytes`: 64 MiB on a machine with up to 512 MiB
+of memory, 80 MiB from 640 MiB on, 256 MiB from 2 GiB on), so that a program
+that loads all it can leaves room for the others,
 and a path join that would truncate declines the load instead.
+
+Who holds a cached file (v-cve-win32): each loaded image holds one
+reference, and whoever retires the image gives it back, exactly once:
+`DllUnload` on every way out (FreeLibrary, a DllMain that refuses, a
+failed runtime load), process teardown for the images still registered
+(`ProcessReleaseDllImages`), and the spawner for images it mapped but
+never registered. Before this nothing gave a reference back, so after 48
+different DLL paths every further side-by-side load failed until reboot.
+A cached copy is served only while it still is the file on the volume.
+It is named by mount, directory slot and slot generation, never by path or
+write time (the FAT32 driver does not update write times). Each lookup asks
+the directory first: a create, delete or rename gives a new generation. A
+write in place or a truncate does not, so the driver reports every change of
+a file under the volume's lock (`Fat32RegisterFileChangedHook`, see
+[FAT32](../filesystem/FAT32.md)) and the copy is retired before the writer
+returns: freed when unused, otherwise found by nobody and freed by its last
+holder, whose program goes on with the bytes it has mapped. A change while a
+DLL is being read makes the load read it again (four times, then it is
+refused); a change of size between the lookup and the read counts as one, so
+the first part of a longer file never passes for the whole. GAP: several processes together can still fill the cache. Host
+tests: `sxs_cache_fat32` (real FAT32 driver), `sxs_cache_refs`,
+`runtime_dll_lifecycle`.
 
 API-set contract names (`api-ms-win-*` / `ext-ms-win-*`) are never taken
 to disk. No filesystem, here or on Windows, has a file by those names.
@@ -210,6 +236,25 @@ Bounded depth prevents pathological loops.
 This was a stage-2 closer — without it, `kernelbase` (44 forwarders to
 `kernel32`) couldn't be mapped.
 
+### Lookup budget (v-cve-win32)
+
+The depth limit (4) bounds how long one chain is, not how many chains are
+tried: several loaded images may carry one export module name (the name
+is in the file, not taken from the file name), and a forwarder that fails
+moves on to the next of them at every level. With N such images one
+import cost about N^5 export lookups. One top-level lookup now also has
+a budget of `4 * images + 64` export-table lookups (`ForwarderBudget` in
+`pe_loader.cpp`), shared by all levels, and the any-name fallback asks
+each module name once and shares one budget for its whole walk. A search
+that runs out resolves nothing and logs `[pe-resolve] export search cut off`:
+one WARN per boot, the import names at debug level.
+
+One lookup is bounded too. It is a binary search of the name table; an entry
+whose RVA points nowhere is skipped, 64 per lookup at most, and then the name
+counts as not found (`PeExportLookupName`). Before, one bad entry made every
+lookup read the whole table, up to 65536 names, under `dll_image_lock`. Host
+tests: `pe_forwarder_budget`, `pe_export_damaged_names`.
+
 ## By-ordinal IAT Resolution
 
 PE imports can reference an export by ordinal rather than name:
@@ -273,9 +318,15 @@ and never guessed".
 
 A decoded slot that is absent from the process's staged-miss table is
 also called out explicitly rather than collapsing into `<unmapped>`;
-the usual cause is a slot belonging to a DLL whose imports were staged
-under a different `PeLoad`, or a staging buffer that overflowed
-(`Process::kWin32IatMissCap`, 128).
+the usual cause is a slot belonging to a DLL (only the EXE's own imports
+are kept), or a list that overflowed (`Process::kWin32IatMissCap`, 128).
+
+The list belongs to one load: `SpawnPeCommon` allocates a
+`PeIatMissTable`, passes it to `PeLoad` / `PeLoadStream` and hands it to
+the new process with `PeLoadDrainIatMisses(proc, table)`. It used to be a
+global that two spawns running at once shared without a lock (mixed
+entries, and a possible write one entry past it). DLL binding passes no
+list. Host test: `pe_iat_miss_owner`.
 
 ## API-Set Contracts
 

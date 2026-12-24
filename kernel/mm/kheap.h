@@ -51,7 +51,7 @@ inline constexpr u64 kKernelHeapStepBytes = 8ULL * 1024 * 1024;
 
 /// The heap may grow at least this far on every machine. Leaves room for large
 /// Win32 PE read buffers (~24 MiB) next to the side-by-side DLL file cache
-/// (`kSxsCacheBudgetBytes` = 80 MiB).
+/// (`loader::SxsCacheBudgetBytes`, 80 MiB at this limit).
 inline constexpr u64 kKernelHeapMinLimitBytes = 128ULL * 1024 * 1024;
 
 struct KernelHeapStats

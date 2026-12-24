@@ -33,19 +33,31 @@ const Volume* Fat32Volume(u32)
     static int volume = 0;
     return reinterpret_cast<const Volume*>(&volume); // only its address is used
 }
+DirEntry g_looked_up;
 bool Fat32LookupPath(const Volume*, const char* path, DirEntry* out)
 {
     *out = DirEntry{};
     out->attributes = 0x20;
     out->mount_incarnation = 1;
     out->first_cluster = static_cast<u32>(path[1]);
+    out->slot_pos = out->first_cluster;
     out->size_bytes = static_cast<u32>(path[2] - '0') * static_cast<u32>(kMiB);
+    g_looked_up = *out;
+    return true;
+}
+bool Fat32EntryAtSlot(const Volume*, u64, u64, DirEntry* out)
+{
+    *out = g_looked_up; // the files here do not change
     return true;
 }
 i64 Fat32ReadFile(const Volume*, const DirEntry* e, void* out, u64 max)
 {
     std::memset(out, static_cast<int>(e->first_cluster), max);
     return static_cast<i64>(max);
+}
+bool Fat32RegisterFileChangedHook(Fat32FileChangedFn)
+{
+    return true; // the files here do not change
 }
 } // namespace duetos::fs::fat32
 
@@ -55,34 +67,7 @@ namespace
 {
 namespace fat = duetos::fs::fat32;
 
-bool NameCiEqual(const char* a, const char* b)
-{
-    return std::strcmp(a, b) == 0;
-}
-
-// Same shape as in sxs_dll.cpp.
-constexpr u32 kCacheSlots = 48;
-struct CacheEntry
-{
-    u32 volume;
-    u64 mount_incarnation;
-    char path[128];
-    u8* bytes;
-    u64 len;
-    u32 ref_count;
-    u64 last_used_seq;
-};
-constinit sync::SpinLock g_sxs_cache_lock = {};
-CacheEntry g_cache[kCacheSlots];
-u64 g_cache_bytes = 0;
-u64 g_cache_seq = 0;
-
-#include "mm_reclaim_find.inc"
-#include "mm_reclaim_detach_one.inc"
-#include "mm_reclaim_detach_room.inc"
-#include "mm_reclaim_place.inc"
-#include "mm_reclaim_free_detached.inc"
-#include "mm_reclaim_read_cached.inc"
+#include "mm_reclaim_cache.inc"
 } // namespace
 #include "mm_reclaim_release.inc"
 #ifdef HAVE_RECLAIM
@@ -111,7 +96,10 @@ const u8* Load(const char* path)
 {
     const u8* bytes = nullptr;
     u64 len = 0;
-    return loader::ReadCached(0, 1, path, &bytes, &len) ? bytes : nullptr;
+    loader::SxsSource src{};
+    src.mount_incarnation = 1;
+    u64 count = 0;
+    return loader::ReadCached(src, path, {nullptr, &count, 0}, &bytes, &len) ? bytes : nullptr;
 }
 
 void ExhaustHeap()

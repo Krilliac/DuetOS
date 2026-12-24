@@ -69,9 +69,9 @@ loader sees it everywhere.
   directory, with their own imports, up to 6 levels deep.
 - **FAT32 `/lib/` is volume 0** — the first mounted FAT32
   volume. Adding multi-volume support is a follow-on.
-- **DLL cache** — disk DLLs are cached in 48 refcounted slots, 80 MiB
-  in total, 64 MiB per DLL; unused entries are evicted
-  least-recently-used.
+- **DLL cache** — disk DLLs are cached in 128 refcounted slots, 80 to
+  320 MiB in total depending on the machine's memory, 64 MiB per DLL;
+  unused entries are evicted least-recently-used.
 
 ## Worked example
 

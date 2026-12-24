@@ -148,7 +148,10 @@ def main() -> int:
         "SpawnPeCommon must derive one Exploit Guard host name from origin_path / label",
     )
     pe_calls = re.findall(r"\b(PeLoad(?:Stream)?)\((?:[^()]|\([^()]*\))*\)", spawn)
-    eg_calls = re.findall(r"\bPeLoad(?:Stream)?\((?:[^()]|\([^()]*\))*\beg_host\)", spawn)
+    # eg_host, then at most the load's own list of unresolved imports.
+    eg_calls = re.findall(
+        r"\bPeLoad(?:Stream)?\((?:[^()]|\([^()]*\))*\beg_host(?:,\s*iat_misses\.table)?\)", spawn
+    )
     require(
         sorted(pe_calls) == ["PeLoad", "PeLoadStream"] and len(eg_calls) == 2,
         "PeLoad and PeLoadStream must both receive the spawn's Exploit Guard host name",

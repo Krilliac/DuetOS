@@ -77,19 +77,30 @@ const Volume* Fat32Volume(u32 index)
 {
     return index == 0 ? reinterpret_cast<const Volume*>(g_volume) : nullptr;
 }
+DirEntry g_looked_up;
 bool Fat32LookupPath(const Volume*, const char* path, DirEntry* out)
 {
     *out = DirEntry{};
     out->attributes = 0x20;
     out->mount_incarnation = g_incarnation;
     out->size_bytes = static_cast<u32>(std::strtoul(path + 1, nullptr, 10)) * 1024u;
+    g_looked_up = *out;
     return out->size_bytes != 0;
+}
+bool Fat32EntryAtSlot(const Volume*, u64, u64, DirEntry* out)
+{
+    *out = g_looked_up; // the files here do not change
+    return true;
 }
 i64 Fat32ReadFile(const Volume*, const DirEntry* e, void* out, u64 max)
 {
     ++g_file_reads;
     std::memset(out, g_fill, max);
     return static_cast<i64>(e->size_bytes);
+}
+bool Fat32RegisterFileChangedHook(Fat32FileChangedFn)
+{
+    return true; // the files here do not change
 }
 } // namespace duetos::fs::fat32
 
@@ -99,32 +110,7 @@ namespace
 {
 namespace fat = duetos::fs::fat32;
 
-bool NameCiEqual(const char* a, const char* b)
-{
-    return std::strcmp(a, b) == 0;
-}
-constexpr u32 kCacheSlots = 48;
-struct CacheEntry
-{
-    u32 volume;
-    u64 mount_incarnation;
-    char path[128];
-    u8* bytes;
-    u64 len;
-    u32 ref_count;
-    u64 last_used_seq;
-};
-constinit sync::SpinLock g_sxs_cache_lock = {};
-CacheEntry g_cache[kCacheSlots];
-u64 g_cache_bytes = 0;
-u64 g_cache_seq = 0;
-
-#include "sxs_cache_detach_one.inc"
-#include "sxs_cache_detach_room.inc"
-#include "sxs_cache_find.inc"
-#include "sxs_cache_free_detached.inc"
-#include "sxs_cache_place.inc"
-#include "sxs_cache_read_cached.inc"
+#include "sxs_cache_span.inc"
 } // namespace
 
 #include "sxs_cache_evict_unused.inc"
@@ -174,7 +160,10 @@ const u8* Load(const char* path, u64 incarnation = g_incarnation)
 {
     const u8* bytes = nullptr;
     u64 len = 0;
-    return loader::ReadCached(0, incarnation, path, &bytes, &len) ? bytes : nullptr;
+    loader::SxsSource src{};
+    src.mount_incarnation = incarnation;
+    u64 count = 0;
+    return loader::ReadCached(src, path, {nullptr, &count, 0}, &bytes, &len) ? bytes : nullptr;
 }
 
 } // namespace

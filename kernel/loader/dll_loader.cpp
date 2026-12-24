@@ -261,7 +261,9 @@ bool ParseHeaders(const u8* file, u64 file_len, DllHeaders& out)
     out.opt_header_size = LeU16(fh + 16);
     out.characteristics = LeU16(fh + kFileHeaderCharacteristics);
     out.opt_base = u64(e_lfanew) + 4 + kFileHeaderSize;
-    if (out.opt_base > file_len || out.opt_header_size > file_len - out.opt_base)
+    // "< 2": with the optional header at the very end of the file and a
+    // declared size of 0 or 1 the magic below would be read past the buffer.
+    if (out.opt_base > file_len || out.opt_header_size > file_len - out.opt_base || out.opt_header_size < 2)
         return false;
     const u8* opt = file + out.opt_base;
     const u16 opt_magic = LeU16(opt);
