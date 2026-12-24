@@ -21034,3 +21034,12 @@ Ruled out:
 - Ending a drsh command on the client's FIN: a half-closed client still reads,
   so the command's result would be lost. Only a reset or a connection closed in
   both directions stops it (`SocketConnectionGone`).
+
+### msi.dll installs per user, with the caller's rights, or not at all (2026-12-21, c-msi)
+
+- **Decision:** `msi.dll` is ordinary user-mode code over `kernel32` / `advapi32`. It plans the whole package first and refuses it if any part is machine-wide, has a side effect it does not implement, or leaves the user's profile. `ProgramFilesFolder` maps to `AppData\Local\Programs`. It never overwrites an existing file, registry value or `Uninstall` entry; the product code is the package's own claim, so only an entry carrying msi.dll's `LocalPackage` mark counts as its own. That holds because no package may write below the `Uninstall` key, not even into its own entry; an uninstall removes the entry whole, with what the program added to it. Tables are checked against an allow-list, and a formatted text may only use properties the package defines. The cached package and `Uninstall` entry are written first and committed last.
+- **Why:** the database and cabinet are hostile input, and a half-applied package is worse than a refused one. Never overwriting means rollback and uninstall can only delete the product's own files and values, with nothing to save and restore across a crash. A deny-list of tables, or of the properties Windows sets at run time, misses the ones nobody thought of.
+- **Rules out:** an installer syscall or a wider launch profile for `msiexec`; running custom actions; `HKLM` or `Program Files` installs without an elevation path; skipping unsupported tables and reporting success.
+- **Revisit when:** the elevation broker can grant a launched installer write access, or a wanted package needs one of the refused tables.
+- **Addendum (2026-12-23, c-msi):** every "does it exist" callback of `MsiHost` answers there / not there / could not look, and only "file not found" is "not there". The installer deletes and writes nothing on "could not look". This rules out a lookup that returns a truth value: a full handle table read as "not installed" and the cached package of an installed product was deleted.
+

@@ -4107,6 +4107,11 @@ static HANDLE win32_create_file_normalized(const char* path, int path_len, DWORD
         active_len = disk_len;
         created = k32_io_sys_file_create(active_path, active_len);
     }
+    if (created == -13) /* -EACCES from the syscall gate: no right to write files */
+    {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return (HANDLE)(long long)-1;
+    }
     if (created == -1)
     {
         SetLastError(ERROR_GEN_FAILURE);

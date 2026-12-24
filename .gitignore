@@ -56,6 +56,7 @@ Makefile
 userland/apps/**/*.exe
 !userland/apps/windows_kill/windows-kill.exe
 !userland/apps/unity_engine/unity_engine.exe
+userland/apps/msi_smoke/msi_fixture.h
 *.pdb
 *.gch
 *.pch

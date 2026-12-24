@@ -259,6 +259,7 @@
 #include "generated_fs3_smoke_pe.h"
 #include "generated_proc3_smoke_pe.h"
 #include "generated_reg3_smoke_pe.h"
+#include "generated_msi_smoke_pe.h"
 #include "generated_wstr2_smoke_pe.h"
 #include "generated_xml_smoke_pe.h"
 #include "generated_cap_smoke_pe.h"
@@ -2348,6 +2349,9 @@ constexpr PeCompatEntry kPeCompatBattery[] = {
     // image gets the user-launch cap set and sandbox root, never trusted
     // authority. Skipped (not failed) when the fixture is not on the volume.
     PE_COMPAT_DISK("ring3-sxs", "SXSTEST.EXE", Always, true),
+    //   msi_smoke - msi.dll install + uninstall of a generated package: files,
+    //                registry value and Uninstall key appear, then go.
+    PE_COMPAT("ring3-msi-smoke", kBinMsiSmokeBytes, Always, true),
     // Surface-coverage zoo — bare metal only. Each Win32-imports PE
     // pays a ~38-DLL preload + entry-point run; 130+ of them under
     // TCG would overflow any sane CI wall budget. Each prints its

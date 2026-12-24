@@ -69,6 +69,7 @@
 - [PE Resources (.rsrc)](subsystems/PE-Resources.md)
 - [Win32 DLLs](subsystems/Win32-DLLs.md)
 - [Win32 Registry](subsystems/Win32-Registry.md)
+- [Windows Installer](subsystems/Windows-Installer.md)
 - [Linux ABI](subsystems/Linux-ABI.md)
 - [ABI Translation Layer](subsystems/Translation-Layer.md)
 - [Compositor and Window Manager](subsystems/Compositor.md)

@@ -106,6 +106,7 @@ MANUAL: dict[str, str] = {
     "stdin-focus-once.py": "manual QEMU keyboard-focus proof",
     "top-page-verdict.py": "called by tools/test/top-page-syscall-smoke.sh (build.yml tool-smokes); pinned by test-top-page-verdict-contract.py (build.yml)",
     "vmm-live-breakpoints.py": "needs Windows (WHP), gdb and a kernel image; the decisions are proved by tests/host/test_vmm_breakpoints.cpp",
+    "msi-lookup-mutants.py": "manual mutation check of msi.dll's lookups (about 50 compiles); run after changing them or their tests",
 }
 
 # Jobs that must gate both rolling publication jobs.

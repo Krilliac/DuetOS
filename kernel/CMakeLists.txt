@@ -1408,6 +1408,7 @@ duetos_embed_smoke_pe(console3_smoke kBinConsole3SmokeBytes)
 duetos_embed_smoke_pe(console4_smoke kBinConsole4SmokeBytes)
 duetos_embed_smoke_pe(xml_smoke      kBinXmlSmokeBytes)
 duetos_embed_smoke_pe(reg3_smoke     kBinReg3SmokeBytes)
+duetos_embed_smoke_pe(msi_smoke      kBinMsiSmokeBytes)
 duetos_embed_smoke_pe(proc3_smoke    kBinProc3SmokeBytes)
 duetos_embed_smoke_pe(com2_smoke     kBinCom2SmokeBytes)
 duetos_embed_smoke_pe(com3_smoke     kBinCom3SmokeBytes)
@@ -2091,6 +2092,29 @@ list(APPEND DUETOS_KERNEL_SHARED_SOURCES "${CMAKE_CURRENT_BINARY_DIR}/generated_
 duetos_stub_dll(shcore 0x10530000 "GetDpiForMonitor,SetProcessDpiAwareness,GetProcessDpiAwareness,GetScaleFactorForMonitor,RegisterScaleChangeEvent,UnregisterScaleChangeEvent")
 duetos_stub_dll(avrt 0x10540000 "AvSetMmThreadCharacteristicsW,AvSetMmThreadCharacteristicsA,AvSetMmThreadPriority,AvRevertMmThreadCharacteristics,AvSetMmMaxThreadCharacteristicsW")
 duetos_stub_dll(uiautomationcore 0x10550000 "UiaClientsAreListening,UiaDisconnectAllProviders,UiaDisconnectProvider,UiaHostProviderFromHwnd,UiaReturnRawElementProvider,UiaRaiseAutomationEvent,UiaRaiseAutomationPropertyChangedEvent,UiaRaiseStructureChangedEvent,UiaRaiseNotificationEvent,UiaGetReservedNotSupportedValue,UiaGetReservedMixedAttributeValue,UiaLookupId")
+
+# msi.dll + msiexec.exe (Windows Installer subset). Both link against import
+# libraries this build leaves behind, so they depend on those DLL headers.
+duetos_embed_blob(generated_msi_dll.h
+    SCRIPT  "${CMAKE_SOURCE_DIR}/tools/build/build-msi-dll.sh"
+    SRC     "${CMAKE_SOURCE_DIR}/userland/libs/msi/msi.c"
+    EXTRA_DEPS
+        "${CMAKE_SOURCE_DIR}/userland/libs/msi/msi_util.h"
+        "${CMAKE_SOURCE_DIR}/userland/libs/msi/msi_cfb.h"
+        "${CMAKE_SOURCE_DIR}/userland/libs/msi/msi_db.h"
+        "${CMAKE_SOURCE_DIR}/userland/libs/msi/msi_cab.h"
+        "${CMAKE_SOURCE_DIR}/userland/libs/msi/msi_plan.h"
+        "${CMAKE_SOURCE_DIR}/userland/libs/msi/msi_install.h"
+        "${CMAKE_CURRENT_BINARY_DIR}/generated_kernel32_dll.h"
+        "${CMAKE_CURRENT_BINARY_DIR}/generated_advapi32_dll.h"
+        "${CMAKE_CURRENT_BINARY_DIR}/generated_shell32_dll.h"
+        "${CMAKE_CURRENT_BINARY_DIR}/generated_ntdll_dll.h"
+    COMMENT "Compiling + embedding msi.dll (per-user Windows Installer subset)")
+duetos_embed_blob(generated_msiexec_pe.h
+    SCRIPT  "${CMAKE_SOURCE_DIR}/tools/build/build-msiexec.sh"
+    SRC     "${CMAKE_SOURCE_DIR}/userland/apps/msiexec/msiexec.c"
+    EXTRA_DEPS "${CMAKE_CURRENT_BINARY_DIR}/generated_msi_dll.h"
+    COMMENT "Compiling + embedding msiexec.exe")
 
 # DirectX peripheral DLLs v0 — input/audio/2D-blit/Direct2D/DirectWrite.
 # Each is a real COM-vtable implementation that satisfies game/runtime

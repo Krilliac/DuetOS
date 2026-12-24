@@ -22,6 +22,7 @@
 // duetos::fs::generated namespace. The build rule lives in
 // kernel/CMakeLists.txt.
 #include "generated_hello_pe.h"
+#include "generated_msiexec_pe.h"
 #include "generated_usershell_elf.h"
 #include "generated_firmware_ramfs.h"
 
@@ -562,6 +563,16 @@ constinit RamfsNode k_trusted_bin_hello_pe = {
     .file_size = generated::kBinHelloPeBytes_len,
 };
 
+// /bin/msiexec.exe - installs .msi packages through msi.dll
+// (`peexec /bin/msiexec.exe /i X:\pkg.msi`).
+constinit RamfsNode k_trusted_bin_msiexec = {
+    .name = "msiexec.exe",
+    .type = RamfsNodeType::kFile,
+    .children = nullptr,
+    .file_bytes = generated::kBinMsiexecBytes,
+    .file_size = generated::kBinMsiexecBytes_len,
+};
+
 // /bin/windows-kill.exe — a real Windows executable copied from
 // the host as-is. v0 cannot run it (no kernel32, no ntdll).
 // Exists so the diagnostic PE path has a real-world image to
@@ -730,6 +741,7 @@ constinit const RamfsNode* const k_trusted_bin_children[] = {
     &k_trusted_bin_hello,
     &k_trusted_bin_exit_elf,
     &k_trusted_bin_hello_pe,
+    &k_trusted_bin_msiexec,
     &k_trusted_bin_winkill,
     &k_trusted_bin_hello_winapi,
     &k_trusted_bin_thread_stress,
