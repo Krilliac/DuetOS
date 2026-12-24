@@ -17,6 +17,9 @@ DnsResolveStatus NetDnsResolveA(u32 iface_index, Ipv4Address resolver_ip, const 
     // Waiting for a free place is not an attempt: that may take the whole budget.
     constexpr u32 kMaxAttempts = 4;
     constexpr u64 kFirstPauseTicks = 10;
+    // While every place is taken: sleep until a lookup ends, and look again this often for a place that freed without
+    // an event. Waking every tick cost each waiting thread a cache scan and an ARP lookup 100 times a second.
+    constexpr u64 kBusyLookTicks = 10;
     // Every way out, a kill included, gives the place back.
     DnsQueryReceipt receipt = kInvalidDnsQueryReceipt;
     const DnsQueryHold hold(receipt);
@@ -40,7 +43,11 @@ DnsResolveStatus NetDnsResolveA(u32 iface_index, Ipv4Address resolver_ip, const 
             const bool busy = receipt.kind == DnsReceiptKind::Busy;
             status = busy ? DnsResolveStatus::TryAgain : DnsResolveStatus::NotSent;
             attempt += busy ? 0 : 1;
-            sched::SchedSleepTicks(1);
+            const u64 room = left();
+            if (!busy)
+                sched::SchedSleepTicks(1);
+            else if (room != 0)
+                NetDnsPlaceWait(room < kBusyLookTicks ? room : kBusyLookTicks);
             continue;
         }
         ++attempt;

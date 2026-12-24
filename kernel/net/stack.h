@@ -778,6 +778,11 @@ DnsResult NetDnsResultWait(DnsQueryReceipt receipt, u64 max_ticks);
 /// an answer that is already in. Task context, no locks held; may sleep.
 void NetDnsQueryCancel(DnsQueryReceipt* receipt);
 
+/// For a caller whose lookup was refused as Busy: sleep until some lookup is decided or given up (a place may be free
+/// then), or `max_ticks` have passed, or the task is killed. A place can also free without an event (a lookup over its
+/// time, a UDP port), so keep `max_ticks` short and try again. Task context, no locks held.
+void NetDnsPlaceWait(u64 max_ticks);
+
 /// Gives up whatever receipt the variable holds when the scope ends, so that no way out of a wait loop leaves a lookup
 /// behind. A killed task in a system call unwinds through it too.
 class DnsQueryHold

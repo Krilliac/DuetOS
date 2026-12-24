@@ -1240,6 +1240,39 @@ void TestWireTcpHalfCloseReportsFdWriteAndFdClose()
         SocketRelease(static_cast<u32>(c2));
     }
 
+    // (c) FL-1223-drsh-fin: data sent after the peer's FIN tells a half-close
+    //     from a close. A reader acknowledges it; a closed peer resets.
+    const size_t before3 = FrameCount();
+    InjectTcp4(kPeerIp, 51022, 46010, 0x9200, 0, kSyn);
+    std::vector<u8> synack3_frame;
+    EXPECT_TRUE(WaitForFrame(before3, [](const std::vector<u8>& f) { return IsSynAckTo(f, 51022); }, &synack3_frame));
+    const Tcp4Seg synack3 = ParseTcp4(synack3_frame);
+    EXPECT_TRUE(synack3.ok);
+    InjectTcp4(kPeerIp, 51022, 46010, 0x9201, synack3.seq + 1, kAck);
+
+    const i32 c3 = SocketAcceptNonblocking(static_cast<u32>(srv), &peer, &peer_port);
+    EXPECT_TRUE(c3 >= 0);
+    if (c3 >= 0)
+    {
+        SocketPollState poll{};
+        EXPECT_TRUE(SocketPollStateRead(static_cast<u32>(c3), &poll));
+        EXPECT_FALSE(poll.peer_finished);
+        InjectTcp4(kPeerIp, 51022, 46010, 0x9201, synack3.seq + 1, kFin | kAck);
+        EXPECT_TRUE(SocketPollStateRead(static_cast<u32>(c3), &poll));
+        EXPECT_TRUE(poll.peer_finished);
+
+        const u8 probe[20] = {};
+        EXPECT_EQ(SocketSendStreamNonblocking(static_cast<u32>(c3), probe, sizeof(probe)), 20);
+        InjectTcp4(kPeerIp, 51022, 46010, 0x9202, synack3.seq + 21, kAck);
+        EXPECT_FALSE(SocketConnectionGone(static_cast<u32>(c3)));
+
+        EXPECT_EQ(SocketSendStreamNonblocking(static_cast<u32>(c3), probe, sizeof(probe)), 20);
+        InjectTcp4(kPeerIp, 51022, 46010, 0x9202, synack3.seq + 21, kRst | kAck);
+        EXPECT_TRUE(SocketConnectionGone(static_cast<u32>(c3)));
+        EXPECT_TRUE(SocketSendStreamNonblocking(static_cast<u32>(c3), probe, sizeof(probe)) < 0);
+        SocketRelease(static_cast<u32>(c3));
+    }
+
     SocketRelease(static_cast<u32>(srv));
 }
 

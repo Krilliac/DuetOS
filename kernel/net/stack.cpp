@@ -3545,9 +3545,11 @@ void DnsLeaveLocked(DnsSlot& slot, u64 owner)
 }
 
 // Pick the slot for a new query of `owner`, or nullptr to refuse it. An undecided query is given up only when `owner`
-// alone waits for it: whatever one principal asks, the lookups of the others stay.
-DnsSlot* DnsPickSlotLocked(u64 owner)
+// alone waits for it: whatever one principal asks, the lookups of the others stay. `*out_ended`: an older lookup of
+// `owner` ends, so whoever waits for it needs a DnsSignal.
+DnsSlot* DnsPickSlotLocked(u64 owner, bool* out_ended)
 {
+    *out_ended = false;
     DnsSlot* reusable = nullptr; // free, else decided longest ago: its callers had the most time to read it
     DnsSlot* alone = nullptr;    // oldest query on the wire that only `owner` waits for
     DnsSlot* shared = nullptr;   // the same, with others
@@ -3571,17 +3573,24 @@ DnsSlot* DnsPickSlotLocked(u64 owner)
             oldest = &slot;
     }
     if (owner == kDnsOwnerKernel)
+    {
+        *out_ended = reusable == nullptr && alone != nullptr;
         return reusable != nullptr ? reusable : alone;
+    }
 
     const bool room = DnsProcessSlotsLocked() < kDnsSlotsForProcesses;
     if (own_active < kDnsSlotsPerOwner)
         return room ? reusable : nullptr;
     if (alone != nullptr)
+    {
+        *out_ended = true;
         return alone;
+    }
     // Leaving a query makes room only if no other process waits for it.
     if (shared == nullptr || reusable == nullptr || (!room && DnsOtherProcessesLocked(*shared, owner) != 0))
         return nullptr;
     DnsLeaveLocked(*shared, owner);
+    *out_ended = true;
     return reusable;
 }
 
@@ -4079,7 +4088,8 @@ bool NetDnsQueryRouted(u32 iface_index, Ipv4Address resolver_ip, const char* nam
     }
     const u64 now = NowTicks();
     u32 old_count = DnsCollectPortsLocked(old_ports);
-    DnsSlot* const picked = DnsPickSlotLocked(owner);
+    bool ended = false;
+    DnsSlot* const picked = DnsPickSlotLocked(owner, &ended);
     if (picked == nullptr)
     {
         sync::SpinLockRelease(g_dns_lock, state_flags);
@@ -4113,7 +4123,10 @@ bool NetDnsQueryRouted(u32 iface_index, Ipv4Address resolver_ip, const char* nam
     slot.query_name_len = name_len;
     memcpy(slot.query_name, wire_name, name_len);
     sync::SpinLockRelease(g_dns_lock, state_flags);
-    DnsSignal(); // an older lookup of this owner may have ended
+    // Only for a lookup that ended: this one may still be refused below, and a signal for nothing would wake every
+    // caller in NetDnsPlaceWait, each to be refused and to wake the others in turn.
+    if (ended)
+        DnsSignal();
 
     // The UDP demux table is small: give back the ports of finished queries before taking a new one.
     for (u32 i = 0; i < old_count; ++i)
@@ -4123,6 +4136,7 @@ bool NetDnsQueryRouted(u32 iface_index, Ipv4Address resolver_ip, const char* nam
     const bool bound = UdpBindingBind(sport, DnsOnUdp, &udp_binding);
     state_flags = sync::SpinLockAcquire(g_dns_lock);
     const bool published = slot.query == transaction && slot.phase == DnsPhase::Starting;
+    bool joined = false; // others wait for this lookup by now
     if (published && bound)
     {
         slot.udp_binding = udp_binding;
@@ -4130,13 +4144,15 @@ bool NetDnsQueryRouted(u32 iface_index, Ipv4Address resolver_ip, const char* nam
     }
     else if (published)
     {
+        joined = slot.waiter_count > 1 || slot.waiters[0].receipts > 1;
         slot = {};
     }
     sync::SpinLockRelease(g_dns_lock, state_flags);
     if (!published || !bound)
     {
         UdpBindingUnbindExact(udp_binding);
-        DnsSignal();                              // others may have joined
+        if (joined)
+            DnsSignal();
         out_receipt->kind = DnsReceiptKind::Busy; // no free port binding
         return false;
     }
@@ -4228,6 +4244,7 @@ void NetDnsQueryCancel(DnsQueryReceipt* receipt)
     if (!DnsQueryReceiptIsValid(given) || given.kind != DnsReceiptKind::Query)
         return;
     UdpBindingReceipt port = kInvalidUdpBindingReceipt;
+    bool freed = false;
     DnsWaiter waiter{};
     const sync::IrqFlags flags = sync::SpinLockAcquire(g_dns_lock);
     DnsSlot* const slot = DnsFindTransactionLocked(given.transaction, &waiter);
@@ -4243,10 +4260,23 @@ void NetDnsQueryCancel(DnsQueryReceipt* receipt)
         {
             port = slot->udp_binding;
             *slot = {};
+            freed = true;
         }
     }
     sync::SpinLockRelease(g_dns_lock, flags);
     UdpBindingUnbindExact(port);
+    if (freed)
+        DnsSignal(); // for NetDnsPlaceWait: a place and a port are free
+}
+
+void NetDnsPlaceWait(u64 max_ticks)
+{
+    // Read after the refusal, not before it: a refused query may signal on its own (it pushed out an older lookup, or
+    // others had joined it), and a sequence from before would then end the sleep at once. An event between the refusal
+    // and here costs `max_ticks`.
+    const u64 observed = __atomic_load_n(&g_dns_event_seq, __ATOMIC_ACQUIRE);
+    (void)sched::WaitQueueBlockIfSequenceUnchangedTimeoutCancellable(&g_dns_wait, &g_dns_event_seq, observed,
+                                                                     max_ticks);
 }
 
 DnsResult NetDnsResultWait(DnsQueryReceipt receipt, u64 max_ticks)

@@ -554,23 +554,28 @@ void TestForeignForgetLeavesSystemSlot()
     EXPECT_TRUE(Fat32Probe(0u, &i0));
     EXPECT_EQ(i0, 0u);
     u32 k = 99u;
-    EXPECT_TRUE(Fat32MountForeignReadOnly(0u, &k));
+    u64 inc = 0;
+    EXPECT_TRUE(Fat32MountForeignReadOnly(0u, &k, &inc));
     EXPECT_TRUE(k >= 1u);
     const Volume* sys = Fat32Volume(0u);
     EXPECT_TRUE(sys != nullptr && !sys->read_only);
     EXPECT_TRUE(Fat32Volume(k) != nullptr && Fat32Volume(k)->read_only);
 
-    // The At-variant refuses slot 0 (RW), a free slot and an out-of-range index.
-    EXPECT_FALSE(Fat32ForgetVolumeAt(0u));
-    EXPECT_FALSE(Fat32ForgetVolumeAt(k + 1u));
-    EXPECT_FALSE(Fat32ForgetVolumeAt(1000u));
+    // The release refuses slot 0 (RW), a free slot, an out-of-range index and
+    // another mount's incarnation.
+    EXPECT_FALSE(Fat32ReleaseForeignVolume(0u, sys->mount_incarnation));
+    EXPECT_FALSE(Fat32ReleaseForeignVolume(k + 1u, inc));
+    EXPECT_FALSE(Fat32ReleaseForeignVolume(1000u, inc));
+    EXPECT_FALSE(Fat32ReleaseForeignVolume(k, inc + 1u));
+    EXPECT_FALSE(Fat32ReleaseForeignVolume(k, 0u));
+    EXPECT_TRUE(Fat32Volume(k) != nullptr);
     EXPECT_TRUE(Fat32Volume(0u) == sys);
 
-    EXPECT_TRUE(Fat32ForgetVolumeAt(k));
+    EXPECT_TRUE(Fat32ReleaseForeignVolume(k, inc));
     EXPECT_TRUE(Fat32Volume(k) == nullptr);
     EXPECT_TRUE(Fat32Volume(0u) == sys); // slot 0 intact
     EXPECT_TRUE(!sys->read_only && HandleOf(sys) == 0u);
-    EXPECT_FALSE(Fat32ForgetVolumeAt(k)); // already gone
+    EXPECT_FALSE(Fat32ReleaseForeignVolume(k, inc)); // already gone
     (void)Fat32Shutdown();
 }
 
@@ -590,12 +595,13 @@ void TestFrozenVolumeIsNotAForeignMount()
     (void)Fat32FreezeForShutdown();
     const Volume* own = Fat32Volume(i1);
     EXPECT_TRUE(own != nullptr && own->read_only);
-    EXPECT_FALSE(Fat32ForgetVolumeAt(i1));
+    EXPECT_FALSE(Fat32ReleaseForeignVolume(i1, own->mount_incarnation));
     EXPECT_TRUE(Fat32Volume(i1) == own);
     u32 k = 99u;
-    EXPECT_TRUE(Fat32MountForeignReadOnly(1u, &k));
+    u64 inc = 0;
+    EXPECT_TRUE(Fat32MountForeignReadOnly(1u, &k, &inc));
     EXPECT_TRUE(k != i1);
-    EXPECT_TRUE(Fat32ForgetVolumeAt(k));
+    EXPECT_TRUE(Fat32ReleaseForeignVolume(k, inc));
     u32 again = 99u;
     EXPECT_TRUE(Fat32Probe(1u, &again));
     EXPECT_EQ(again, i1);

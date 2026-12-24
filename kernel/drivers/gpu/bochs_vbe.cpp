@@ -2,6 +2,7 @@
 
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/serial.h"
+#include "drivers/gpu/vga_palette.h"
 #ifndef DUETOS_HOST_TEST
 #include "drivers/video/framebuffer.h"
 #endif
@@ -57,19 +58,12 @@ void Write(u16 index, u16 value)
 }
 
 // While the controller is off the adapter shows the same memory through its
-// legacy VGA decode, one byte a pixel: the desktop as a screen of coloured
-// stripes, for the moment of a mode switch and for as long as DPMS keeps the
-// display off. That decode goes through the 256-entry palette, which a 32-bpp
-// mode never reads, so all entries at 0 make it black whatever the memory
-// holds. svga2.cpp does the same for its VGA half. Every caller that is about
-// to switch the controller off runs it again: a restart may have reloaded it.
+// legacy VGA decode (vga_palette.h), for the moment of a mode switch and for
+// as long as DPMS keeps the display off. Every caller that is about to switch
+// the controller off runs this again: a restart may have reloaded the palette.
 void BlackenVgaPalette()
 {
-    constexpr u16 kVgaDacWriteIndex = 0x3C8;
-    constexpr u16 kVgaDacData = 0x3C9;
-    ::duetos::arch::Outb(kVgaDacWriteIndex, 0);
-    for (u32 i = 0; i < 256u * 3u; ++i)
-        ::duetos::arch::Outb(kVgaDacData, 0);
+    VgaPaletteAllBlack(::duetos::arch::Outb);
 }
 
 bool IdIsBochs(u16 id)

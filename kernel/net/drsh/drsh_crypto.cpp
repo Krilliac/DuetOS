@@ -206,6 +206,22 @@ bool SendFrame(DrshTransport& t, DrshSession& s, u8 type, u8 channel, const u8* 
     return true;
 }
 
+bool SendEmptyDataSoon(DrshTransport& t, DrshSession& s, u8 channel)
+{
+    if (t.WriteSoon == nullptr || !s.authenticated || s.tx_seq == kSeqExhausted)
+        return false;
+    u8 frame[kDrshSoonBytes];
+    BuildFrameHeader(kDrshFrameChannelData, channel, 0, frame);
+    ComputeFrameMac(s.tx_mac_key, TxDirection(s), s.tx_seq, frame, nullptr, 0, frame + kDrshFrameHdrBytes,
+                    kDrshHmacTagBytes);
+    if (!t.WriteSoon(t.ctx, frame, sizeof(frame)))
+        return false; // not taken: the sequence number is still unused
+    ++s.tx_seq;
+    s.frames_tx += 1;
+    s.bytes_tx += sizeof(frame);
+    return true;
+}
+
 bool RecvFrame(DrshTransport& t, DrshSession& s, u8* out_type, u8* out_channel, u8* out_payload, u32* out_payload_len)
 {
     u8 hdr[kDrshFrameHdrBytes];

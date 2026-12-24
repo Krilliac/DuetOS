@@ -569,7 +569,7 @@ void Mount(u32 handle)
 void Unmount()
 {
     EXPECT_TRUE(VfsUmount(g_mounted));
-    EXPECT_TRUE(exfat::ExfatForgetVolumeAt(g_slot));
+    EXPECT_TRUE(exfat::ExfatReleaseForeignVolume(g_slot, exfat::ExfatVolumeEpoch(g_slot)));
 }
 void Remount(u32 handle)
 {

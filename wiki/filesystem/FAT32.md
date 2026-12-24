@@ -448,13 +448,15 @@ sticks), use the explicit opt-in read-only helpers:
 `VfsMountForeignFat32ReadOnly(mount_point, block_handle, &idx)`. The shell
 reaches the latter (and the exFAT twin) through the admin-only
 `mount -t fat32|exfat <block-handle> <mount-point>`, which has no read-write
-option; `mount -u <mount-point>` detaches it and forgets the volume once no
-other mount point uses it (`kernel/shell/shell_netfs_mount.cpp`). Both helpers:
+option; `mount -u <mount-point>` detaches it and gives back its claim on the
+volume (`kernel/shell/shell_netfs_mount.cpp`). Both helpers:
 
 1. Run full `ValidateGeometry` before touching the FAT or directory chains.
 2. Always register at a volume slot `>= 1` (**never slot 0**, even when no DuetOS-owned volume is present), so `Fat32Volume(0)` and boot persistence sinks can never target a foreign partition.
 3. Mark `Volume::read_only = true` (and `MountEntry::read_only = true`), causing every FAT32 write, create, delete, truncate, mkdir, rmdir, rename, replace, and TRIM entry point to refuse immediately.
 4. Never call `BlockOwnedRegionAdd`, keeping the block-layer owned-write chokepoint closed on the foreign partition.
+
+A device that is already mounted read-only is adopted, not mounted twice. Each successful `Fat32MountForeignReadOnly` takes one claim on the volume, counted under the mount guard; `Fat32ReleaseForeignVolume(index, incarnation)` gives one back and the last one forgets the volume. A `VfsMountForeign*ReadOnly` whose mount-table step fails and `mount -u` both release exactly their own claim, so neither can take the volume from another mount of the same handle. A volume that `Fat32Probe` handed out too (a write-protected DuetOS disk) stays. The exFAT twin is `ExfatReleaseForeignVolume(index, epoch)`.
 
 ## Known Limits / GAPs
 

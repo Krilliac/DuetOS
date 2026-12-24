@@ -458,7 +458,7 @@ All write-side FAT operations are admin-gated.
 | `paging` | Page-table + mapping stats (admin) |
 | `vtop <vaddr>` | Walk active CR3: VA → PA + PTE flag decode (admin) |
 | `fb` | Framebuffer geometry (admin) |
-| `kbdstats` | PS/2 keyboard IRQ counters |
+| `kbdstats` | PS/2 keyboard IRQ counters; `KBD DROPPED` counts scan codes lost to a full ring and keys typed during a long command that the look-ahead had no room for |
 | `mousestats` | PS/2 mouse IRQ counters |
 | `smbios` | BIOS / system / chassis info |
 | `power`, `battery` | AC / battery / thermal snapshot |

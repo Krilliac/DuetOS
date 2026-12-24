@@ -42,6 +42,14 @@ namespace duetos::drivers::video
 void ConsoleWriteln(const char*) {}
 } // namespace duetos::drivers::video
 
+namespace duetos::time
+{
+u64 MonotonicNs()
+{
+    return 0;
+}
+} // namespace duetos::time
+
 namespace duetos::core
 {
 bool ShellInterruptRequested()
@@ -57,6 +65,14 @@ namespace shell::internal
 namespace
 {
 namespace sh = core::shell::internal;
+
+// The hook probes a peer that has sent its FIN (test_drsh_fin_probe.cpp);
+// these transports have no PeerFinished, so it never gets that far.
+struct DrshSession;
+bool SendEmptyDataSoon(struct DrshTransport&, DrshSession&, u8)
+{
+    return false;
+}
 
 #include "sds_transport.inc"
 #include "sds_remote_stop.inc"
@@ -76,7 +92,7 @@ void TestStopAndClose()
         volatile bool stop = false;
         DrshTransport transport{};
         transport.PeerClosed = &PeerClosed;
-        RemoteStop remote{&stop, &transport};
+        RemoteStop remote{&stop, &transport, nullptr, 0, 0};
         for (int i = 0; i < 200; ++i)
         {
             sh::DispatchChain command;

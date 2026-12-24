@@ -98,6 +98,9 @@ bool VfsMountLookupEntry(const MountEntry& me, const char* subpath, void* out_no
 /// then binds it into the VFS mount registry at `mount_point` with
 /// `MountEntry::read_only = true`. Returns `kInvalidMountId` on any
 /// validation, BPB, or registry failure without leaking a volume slot.
+/// A successful mount holds a claim on the volume; after `VfsUmount` give it
+/// back with `fat32::Fat32ReleaseForeignVolume` and the entry's
+/// `expected_mount_incarnation`.
 MountId VfsMountForeignFat32ReadOnly(const char* mount_point, u32 block_handle, u32* out_volume_idx = nullptr);
 
 /// Explicit, opt-in, strictly READ-ONLY mount for a foreign exFAT
@@ -108,6 +111,7 @@ MountId VfsMountForeignFat32ReadOnly(const char* mount_point, u32 block_handle, 
 /// `BlockOwnedRegionAdd`), then binds it into the VFS mount registry
 /// at `mount_point` with `MountEntry::read_only = true`. Returns
 /// `kInvalidMountId` on any failure without leaking a volume slot.
+/// `exfat::ExfatReleaseForeignVolume` gives the claim back after `VfsUmount`.
 MountId VfsMountForeignExfatReadOnly(const char* mount_point, u32 block_handle, u32* out_volume_idx = nullptr);
 
 /// Mount a registered SMB2/SMB3 share handle (opaque, from `Smb2RegisterMount`)

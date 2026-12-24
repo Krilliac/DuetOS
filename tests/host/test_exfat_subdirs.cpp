@@ -1376,7 +1376,8 @@ void TestForeignForgetLeavesSystemSlot()
     EXPECT_FALSE(ExfatVolumeIsReadOnly(sys));
 
     u32 k = 99u;
-    REQUIRE(ExfatMountForeignReadOnly(lay.handle, &k));
+    u64 epoch = 0;
+    REQUIRE(ExfatMountForeignReadOnly(lay.handle, &k, &epoch));
     EXPECT_TRUE(k >= 1u);
     const Volume* ro = ExfatVolumeByIndex(k);
     REQUIRE(ro != nullptr);
@@ -1392,21 +1393,24 @@ void TestForeignForgetLeavesSystemSlot()
     REQUIRE(rwv != nullptr);
     EXPECT_FALSE(ExfatVolumeIsReadOnly(rwv));
 
-    // The At-variant refuses slot 0 (RW), a non-read_only slot, a free slot and
-    // an out-of-range index.
-    EXPECT_FALSE(ExfatForgetVolumeAt(0u));
-    EXPECT_FALSE(ExfatForgetVolumeAt(rw));
-    EXPECT_FALSE(ExfatForgetVolumeAt(rw + 1u));
-    EXPECT_FALSE(ExfatForgetVolumeAt(1000u));
+    // The release refuses slot 0 (RW), a non-read_only slot, a free slot, an
+    // out-of-range index and another mount's epoch.
+    EXPECT_FALSE(ExfatReleaseForeignVolume(0u, ExfatVolumeEpoch(0u)));
+    EXPECT_FALSE(ExfatReleaseForeignVolume(rw, ExfatVolumeEpoch(rw)));
+    EXPECT_FALSE(ExfatReleaseForeignVolume(rw + 1u, epoch));
+    EXPECT_FALSE(ExfatReleaseForeignVolume(1000u, epoch));
+    EXPECT_FALSE(ExfatReleaseForeignVolume(k, epoch + 1u));
+    EXPECT_FALSE(ExfatReleaseForeignVolume(k, 0u));
+    EXPECT_TRUE(ExfatVolumeByIndex(k) == ro);
     EXPECT_TRUE(ExfatVolumeByIndex(0u) == sys);
     EXPECT_TRUE(ExfatVolumeByIndex(rw) == rwv);
 
-    EXPECT_TRUE(ExfatForgetVolumeAt(k));
+    EXPECT_TRUE(ExfatReleaseForeignVolume(k, epoch));
     EXPECT_TRUE(ExfatVolumeByIndex(k) == nullptr);
     EXPECT_TRUE(ExfatVolumeByIndex(0u) == sys); // slot 0 intact
     EXPECT_FALSE(ExfatVolumeIsReadOnly(sys));
-    EXPECT_TRUE(ExfatVolumeByIndex(rw) == rwv); // other slot intact
-    EXPECT_FALSE(ExfatForgetVolumeAt(k));       // already gone
+    EXPECT_TRUE(ExfatVolumeByIndex(rw) == rwv);        // other slot intact
+    EXPECT_FALSE(ExfatReleaseForeignVolume(k, epoch)); // already gone
 }
 
 // A FAT chain that runs into itself (a damaged or hostile card; found by

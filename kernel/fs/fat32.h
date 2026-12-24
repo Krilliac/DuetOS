@@ -248,8 +248,11 @@ void Fat32ProbeNewBlockDevices();
 ///     delete/truncate/mkdir/rmdir/rename/trim entry point refuses it.
 ///   - Never calls `BlockOwnedRegionAdd`, keeping the block-layer
 ///     owned-write chokepoint closed on the foreign partition.
-/// Returns true and writes `*out_index` (>= 1) on success.
-bool Fat32MountForeignReadOnly(u32 block_handle, u32* out_index);
+/// A volume that is already mounted read-only is adopted, not mounted twice.
+/// Returns true and writes `*out_index` (>= 1) and, if given, the volume's
+/// `mount_incarnation` to `*out_incarnation` on success. Every success is one
+/// claim on the volume: undo it with `Fat32ReleaseForeignVolume`.
+bool Fat32MountForeignReadOnly(u32 block_handle, u32* out_index, u64* out_incarnation = nullptr);
 
 u32 Fat32VolumeCount();
 const Volume* Fat32Volume(u32 index);
@@ -894,11 +897,15 @@ bool Fat32ForgetVolume(u32 block_handle);
 /// forgets a replacement disk that recycled `block_handle`.
 bool Fat32ForgetVolumeForGeneration(u32 block_handle, u32 expected_generation);
 
-/// Drop the foreign read-only volume at registry slot `index`. Refuses slot 0
-/// and any slot that was mounted writable, returning false, so a foreign-mount
-/// teardown can never retract the RW system volume that shares its block
-/// handle (Fat32ForgetVolume matches the first slot with that handle).
-bool Fat32ForgetVolumeAt(u32 index);
+/// Give back one claim that `Fat32MountForeignReadOnly` took on the volume at
+/// registry slot `index`; the last one forgets the volume, unless Fat32Probe
+/// handed it out too. `incarnation` is the one the mount reported: a slot that
+/// holds another volume by now is left alone. Returns false, changing nothing,
+/// for that, for slot 0, for a volume that was mounted writable and when there
+/// is no claim, so a foreign-mount teardown can never retract the RW system
+/// volume that shares its block handle (Fat32ForgetVolume matches the first
+/// slot with that handle).
+bool Fat32ReleaseForeignVolume(u32 index, u64 incarnation);
 
 /// Lay down a fresh FAT32 file system on `block_handle` starting
 /// at the partition's LBA 0. Pre-conditions:

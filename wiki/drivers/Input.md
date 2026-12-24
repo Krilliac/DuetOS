@@ -53,7 +53,7 @@ Unverified on silicon: no emulator models such a device. Host tests
 | File (`kernel/drivers/`) | Job |
 |---|---|
 | `input/i2c_hid_acpi.cpp` | Finds `PNP0C50` / `ACPI0C50` devices: `_STA`, address and controller from `_CRS`, descriptor register from `_DSM` |
-| `pci/smbus_i2c.cpp` (`DwI2cMaster`) | Polled DesignWare I2C master with an address allow-list ([Hardware Safety](../security/Hardware-Safety.md)) |
+| `pci/smbus_i2c.cpp` (`DwI2cMaster`) | Polled DesignWare I2C master with an address allow-list ([Hardware Safety](../security/Hardware-Safety.md)). Each polling pass tells the caller how long the bus needs alone; while a device holds the clock that is as long again as the bus has stood still, whether or not the whole transfer fits the FIFO, so the task sleeps instead of spinning |
 | `input/i2c_hid.cpp` | Descriptor, power on, reset, report descriptor, finger-report mode, input reports |
 | `input/touchpad_pointer.cpp` | Gesture actions and the pad's button to mouse packets; not tied to a bus |
 | `input/i2c_hid_task.cpp` | The `i2c-touchpad` task: opens the controller, polls every 10 ms in use and every 40 ms when idle, parks for suspend. The loop itself is `I2cHidTouchpad::Run` |

@@ -291,7 +291,10 @@ entry sweep).
   ledger (`AddressSpaceUnmapOwnedRange`). `mprotect` takes up to 65534 pages
   per call and does the same work for each, however large the address space is.
   An anonymous `mmap` or a growing `mremap` larger than the free part of the
-  frame budget is `-ENOMEM` before a page is allocated.
+  frame budget is `-ENOMEM` before a page is allocated. A `MAP_FIXED` mapping
+  counts as free what clearing its target gives back: the anonymous pages
+  there and the resident pages of file mappings (a loader maps `.bss` over
+  one).
 - *Shared pages belong to every mapping.* Anonymous `MAP_SHARED` pages carry
   `kPageUserShared`, so `fork` shares them instead of copying them.
   Pages of a memfd, a System V segment or an io_uring ring carry

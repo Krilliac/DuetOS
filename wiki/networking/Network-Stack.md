@@ -786,8 +786,9 @@ and transaction id.
   slots busy together and hold 7 of the 8 places on one query, so the kernel's own lookups
   (certificate revocation among them) always get in. When that share is used up, a further process
   lookup gets `Busy` instead of pushing one out. `NetDnsResolveA` (`net/dns_resolve.h`, behind
-  `kSockOpResolveA`) then tries again every tick for the rest of its 3 s and returns -EAGAIN after
-  that. The 3 s start once the policy has decided: with DoH or DoQ on, up to 5 s for a turn and then
+  `kSockOpResolveA`) then sleeps until some lookup is decided or given up (`NetDnsPlaceWait`; a
+  cancel signals too), looks again every 100 ms for a place that freed without an event, and
+  returns -EAGAIN when its 3 s are over. The 3 s start once the policy has decided: with DoH or DoQ on, up to 5 s for a turn and then
   the exchange itself come first (DoQ gives up on a silent server after 3 s, DoH on a connected one
   after 30 s), so a dead encrypted server with `fallback` still leaves the plain query its full
   wait, and an address found late is still returned. What is left: two processes that keep six

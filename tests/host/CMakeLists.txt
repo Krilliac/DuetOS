@@ -7471,6 +7471,13 @@ target_link_libraries(test_win32_pipe_sessions PRIVATE Threads::Threads)
 set_tests_properties(win32_pipe_sessions PROPERTIES TIMEOUT 120)
 host_kernel_function(win32_pipe_sessions proc/process.cpp "u64 EncodeWin32FileHandle" wps_encode_handle)
 host_kernel_function(win32_pipe_sessions proc/process.cpp "bool DecodeWin32FileHandle" wps_decode_handle)
+# subsystems-2: a handle duplicated into its own process (kWin32ExtFileDuplicate), on the real handle table.
+host_kernel_function(win32_pipe_sessions proc/process.cpp "bool ProcessReserveWin32FileHandle" wps_reserve_handle)
+host_kernel_function(win32_pipe_sessions proc/process.cpp "bool ProcessPublishWin32FileHandle" wps_publish_handle)
+host_kernel_function(win32_pipe_sessions proc/process.cpp "void ProcessAbortWin32FileHandle" wps_abort_handle)
+host_kernel_function(win32_pipe_sessions proc/process.cpp "bool ProcessDetachWin32FileHandle" wps_detach_handle)
+host_kernel_function(win32_pipe_sessions fs/file_route.cpp "::duetos::drivers::tty::DevPtsHandle DevPtsHandleOf" wps_devpts_handle_of)
+host_kernel_function(win32_pipe_sessions fs/file_route.cpp "u64 DuplicateForChild" wps_duplicate)
 host_kernel_function(win32_pipe_sessions fs/file_route.cpp "bool IsLiveFileKind" wps_is_live_file_kind)
 fuvm_extract_span(win32_pipe_sessions fs/file_route.cpp "class HandleSlotGuard final" "\n};" wps_slot_guard)
 fuvm_extract_span(win32_pipe_sessions fs/file_route.cpp "class HandleOperation final" "\n};" wps_operation)
@@ -11704,6 +11711,25 @@ fuvm_extract_span(shell_drsh_stop net/drsh/drsh_internal.h "struct DrshTransport
 fuvm_extract_span(shell_drsh_stop net/drsh/drsh_shell.cpp "struct RemoteStop" "\n};" sds_remote_stop)
 host_kernel_function(shell_drsh_stop net/drsh/drsh_shell.cpp "bool RemoteStopRequested" sds_remote_stop_fn)
 
+# FL-1223-drsh-fin: a closed client ends a running command, a half-closed one gets its result.
+add_host_test(drsh_fin_probe)
+target_compile_definitions(test_drsh_fin_probe PRIVATE DUETOS_HOST_TEST=1)
+target_sources(test_drsh_fin_probe PRIVATE
+    "${CMAKE_SOURCE_DIR}/../../kernel/net/drsh/drsh_auth.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/net/drsh/drsh_crypto.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/net/drsh/drsh_shell.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/net/drsh/drsh_transport.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/shell/shell_depth.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/p256.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/spake2plus.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hkdf.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hmac.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/pbkdf2.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha1.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+)
+
 # FIX-dp-fat32-ntfs-route: file_route read-only mount enforcement (gm:s23:00),
 # canary/persistence + DuetFS inode canary tracking (gm:s23:01), and RamVol
 # handle is_canary stamping (gm:s23:02), extracted verbatim from kernel/fs/file_route.cpp.
@@ -14855,6 +14881,7 @@ host_kernel_function(shell_local_interrupt drivers/input/ps2kbd.cpp "KeyEvent Re
 host_kernel_function(shell_local_interrupt drivers/input/ps2kbd.cpp "KeyEvent Ps2KeyboardReadEvent" sli_read_event)
 host_kernel_function(shell_local_interrupt drivers/input/ps2kbd.cpp "void KeyboardInjectEvent" sli_inject_event)
 host_kernel_function(shell_local_interrupt drivers/input/ps2kbd.cpp "bool KeyboardLookAhead" sli_look_ahead)
+host_kernel_function(shell_local_interrupt drivers/input/ps2kbd.cpp "Ps2Stats Ps2KeyboardStats" sli_stats)
 host_kernel_function(shell_local_interrupt drivers/input/ps2kbd.cpp "void KeyboardUnreadEvent" sli_unread_event)
 target_compile_definitions(test_shell_local_interrupt PRIVATE DUETOS_HOST_TEST=1)
 target_sources(test_shell_local_interrupt PRIVATE

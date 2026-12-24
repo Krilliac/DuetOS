@@ -71,7 +71,8 @@ struct DispatchDepths
 
 /// Answers whether the command running on the installing task's chain must end
 /// (ShellStopRequested). Called on that task, possibly while it holds a
-/// filesystem guard: it may take leaf spinlocks only, never block or print.
+/// filesystem guard: it may take spinlocks only (drsh asks the socket layer
+/// and hands it a probe frame without waiting), never block or print.
 using ShellStopHookFn = bool (*)(void* ctx);
 
 class DispatchChain

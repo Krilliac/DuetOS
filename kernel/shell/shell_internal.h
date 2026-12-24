@@ -585,8 +585,9 @@ enum class ShellLookup : u8
 // Stream a resolved file to `sink` (shell_filesystem.cpp). Checks Ctrl+C before
 // every piece; the size is not a limit, so a sink that collects must bound
 // itself. Task context. FAT32 calls the sink while holding that volume's
-// Fat32VolumeGuard (a sleeping mutex): a sink (and ShellStopRequested's hook)
-// may take only leaf spinlocks, never a sleeping lock.
+// Fat32VolumeGuard (a sleeping mutex): a sink may take only leaf spinlocks,
+// never a sleeping lock. ShellStopRequested's hook may take spinlocks only (the
+// drsh hook goes through the socket and TCP locks), never block or print.
 ShellReadStatus VfsStreamNode(const duetos::fs::VfsNode& n, ShellSinkFn sink, void* ctx);
 // One FAT32 file to `sink`. A chain that ends before the size is IoError.
 ShellReadStatus ShellStreamFat32File(const duetos::fs::fat32::Volume* v, const duetos::fs::fat32::DirEntry* e,

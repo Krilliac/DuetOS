@@ -393,6 +393,10 @@ the log and settings writers) are never charged or refused.
   5 minutes, with one warning per failure streak; any save that works (an
   admin's `quota set`, say) ends the slow-down. With no quota configured the
   `quota-flush` task blocks. Without a system volume the settings last one boot.
+  A read error while the file is looked up or read at boot is not "no quota
+  set": it is logged, no limits apply for that boot, and the file is not
+  written over (`quota set` answers that it was not saved) until a lookup
+  shows that there is none. Restart to load it.
 - Mount and unmount reports carry `MountEntry::mount_seq`, so a remount that
   overtakes the unmount before it keeps its quota, also when it arrives in the
   middle of an older mount's report.

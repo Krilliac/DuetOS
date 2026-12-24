@@ -305,51 +305,27 @@ MountId VfsMountForeignFat32ReadOnly(const char* mount_point, u32 block_handle, 
     {
         return kInvalidMountId;
     }
-    // A volume of the disk that was on this handle before does not count: the
-    // mount below takes a new slot then, which a failure has to give back.
-    const u32 live_generation = drivers::storage::BlockDeviceGeneration(block_handle);
-    bool already_mounted_ro = false;
-    for (u32 i = 1; i < fat32::kMaxVolumes; ++i)
-    {
-        const fat32::Volume* existing = fat32::Fat32Volume(i);
-        if (existing != nullptr &&
-            fat32::Fat32VolumeMatchesIdentity(existing, block_handle, live_generation,
-                                              fat32::Fat32VolumeMountIncarnation(existing)) &&
-            fat32::Fat32VolumeMountedReadOnly(existing)) // the slot the backend adopts
-        {
-            already_mounted_ro = true;
-            break;
-        }
-    }
+    // The backend counts who uses the volume, under its guard. This mount's
+    // claim goes back when it fails here; the volume stays while another mount
+    // of the same handle, made before or meanwhile, still has one.
     u32 vol_idx = 0;
-    if (!fat32::Fat32MountForeignReadOnly(block_handle, &vol_idx))
+    u64 incarnation = 0;
+    if (!fat32::Fat32MountForeignReadOnly(block_handle, &vol_idx, &incarnation))
     {
         return kInvalidMountId;
     }
     // Invariant: foreign FAT mounts must NEVER occupy slot 0.
     if (vol_idx == 0)
     {
-        if (!already_mounted_ro)
-        {
-            (void)fat32::Fat32ForgetVolumeAt(vol_idx);
-        }
         return kInvalidMountId;
     }
-    // A probe on another CPU may already have given the slot to another disk.
-    const fat32::Volume* const mounted = fat32::Fat32Volume(vol_idx);
-    const u64 incarnation = fat32::Fat32VolumeMountIncarnation(mounted);
-    if (!fat32::Fat32VolumeMatchesIdentity(mounted, block_handle, /*expected_block_gen=*/0u, incarnation))
-    {
-        return kInvalidMountId;
-    }
+    // Tied to the incarnation: refused if a probe on another CPU has given the
+    // slot to another disk since.
     const MountId id = MountPinnedImpl(mount_point, FsType::Fat32, vol_idx, /*expected_block_gen=*/0u, incarnation,
                                        /*force_read_only=*/true);
     if (id == kInvalidMountId)
     {
-        if (!already_mounted_ro)
-        {
-            (void)fat32::Fat32ForgetVolumeAt(vol_idx);
-        }
+        (void)fat32::Fat32ReleaseForeignVolume(vol_idx, incarnation);
         return kInvalidMountId;
     }
     if (out_volume_idx != nullptr)
@@ -369,48 +345,23 @@ MountId VfsMountForeignExfatReadOnly(const char* mount_point, u32 block_handle, 
     {
         return kInvalidMountId;
     }
-    // A volume of the disk that was on this handle before does not count: the
-    // mount below takes a new slot then, which a failure has to give back.
-    const u32 live_generation = drivers::storage::BlockDeviceGeneration(block_handle);
-    bool already_mounted_ro = false;
-    for (u32 i = 1u; i < exfat::kMaxVolumes; ++i)
-    {
-        exfat::VolumeInfo existing{};
-        if (exfat::ExfatVolumeInfo(i, 0u, &existing) && existing.block_handle == block_handle &&
-            existing.block_generation == live_generation && existing.read_only)
-        {
-            already_mounted_ro = true;
-            break;
-        }
-    }
+    // As for FAT32: a claim on the volume, given back when the mount fails.
     u32 vol_idx = 0;
-    if (!exfat::ExfatMountForeignReadOnly(block_handle, &vol_idx))
+    u64 epoch = 0;
+    if (!exfat::ExfatMountForeignReadOnly(block_handle, &vol_idx, &epoch))
     {
         return kInvalidMountId;
     }
     // Invariant: foreign exFAT mounts must NEVER occupy slot 0.
     if (vol_idx == 0)
     {
-        if (!already_mounted_ro)
-        {
-            (void)exfat::ExfatForgetVolumeAt(vol_idx);
-        }
         return kInvalidMountId;
     }
-    // An unmount on another CPU may already have given the slot away again.
-    exfat::VolumeInfo mounted{};
-    if (!exfat::ExfatVolumeInfo(vol_idx, 0u, &mounted) || mounted.block_handle != block_handle)
-    {
-        return kInvalidMountId;
-    }
-    const MountId id = MountPinnedImpl(mount_point, FsType::Exfat, vol_idx + 1u, /*expected_block_gen=*/0u,
-                                       mounted.epoch, /*force_read_only=*/true);
+    const MountId id = MountPinnedImpl(mount_point, FsType::Exfat, vol_idx + 1u, /*expected_block_gen=*/0u, epoch,
+                                       /*force_read_only=*/true);
     if (id == kInvalidMountId)
     {
-        if (!already_mounted_ro)
-        {
-            (void)exfat::ExfatForgetVolumeAt(vol_idx);
-        }
+        (void)exfat::ExfatReleaseForeignVolume(vol_idx, epoch);
         return kInvalidMountId;
     }
     if (out_volume_idx != nullptr)

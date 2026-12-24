@@ -1085,6 +1085,18 @@ u64 AddressSpaceUnmapOwnedRange(AddressSpace* as, u64 lo, u64 hi, u64* jit_pages
 /// before clearing the destination range.
 u64 AddressSpaceCountOwnedNonFilePages(const AddressSpace* as, u64 lo, u64 hi);
 
+/// The same count beside its counterpart: owned, unreserved pages in
+/// `[lo, hi)` outside any file VMA (`non_file`, what cgroup memory was charged
+/// for) and inside one (`file`, resident pages of file mappings). Both kinds
+/// sit in the region ledger and so in the frame budget; a `MAP_FIXED`
+/// replacement unmaps both, which frees `non_file + file` of the budget.
+struct OwnedPageCounts
+{
+    u64 non_file = 0;
+    u64 file = 0;
+};
+OwnedPageCounts AddressSpaceCountOwnedPages(const AddressSpace* as, u64 lo, u64 hi);
+
 /// Revoke every present user PTE in `as` belonging to file VMAs backed by
 /// `file` whose file page index is `>= first_past_eof_page` (called by
 /// PageCacheNoteFileTruncate outside the page-cache lock). Preserves

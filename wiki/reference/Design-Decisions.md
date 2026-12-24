@@ -21035,6 +21035,59 @@ Ruled out:
   so the command's result would be lost. Only a reset or a connection closed in
   both directions stops it (`SocketConnectionGone`).
 
+## 2026-12-23: a drsh client that left is found by sending it data (v-small-kernel)
+
+A client's FIN is the same for a close and a half-close, so a command from a
+client that closed used to hold the shell channel until `drshd stop`
+(FL-1223-drsh-fin). Once the FIN is in and a command is still running, the
+stop hook hands the transport one empty `CHANNEL_DATA` frame about once a
+second; the peer's reset (or a loopback pair's broken pipe) ends the command.
+
+Ruled out:
+
+- TCP keep-alive probes after the FIN: a system whose program closed the
+  socket still acknowledges a keep-alive for as long as it keeps the orphaned
+  connection (60 s by default on Linux) and resets only real data.
+- A new frame type or a server Ping: existing clients treat anything but
+  `CHANNEL_DATA` on the shell channel as a protocol error while they wait for
+  a result, and a half-closed client could not answer a Ping.
+- Sending the frame with the blocking `WriteAll`: the hook runs inside the
+  command, possibly under a file system guard, and may not wait. `WriteSoon`
+  takes spinlocks only and keeps at most one frame the socket had no room for.
+- Probing a client that sent no FIN: an interactive client would see frames it
+  never saw before; a vanished one is the business of SO_KEEPALIVE.
+
+## 2026-12-24: small kernel repairs from review part 2 (v-small-kernel)
+
+- **QUOTA.DAT that could not be read is not written over.** A failed directory
+  read (or content read) at boot is logged and remembered; saves are refused
+  until one walk of the directory, read to its end, shows no such file. Ruled
+  out: a lookup next to a walk (with intermittent errors the lookup fails, the
+  walk works, and a file that is there counts as absent); treating a failed lookup as "no quota set" (the next `quota set` then
+  replaced the other mounts' limits), and loading the file later into a
+  running policy (it would overwrite what an administrator set meanwhile).
+- **The backend counts who uses a foreign volume.** Every successful
+  `Fat32MountForeignReadOnly` / `ExfatMountForeignReadOnly` is one claim,
+  counted under the backend's own guard; a mount that fails later and
+  `mount -u` give one back (`Fat32ReleaseForeignVolume` /
+  `ExfatReleaseForeignVolume`, tied to the volume's incarnation), and the last
+  one forgets the volume. They replace `Fat32ForgetVolumeAt` /
+  `ExfatForgetVolumeAt`. Ruled out: a scan in `fs/mount.cpp` before the call,
+  which a disk swap or a second mount of the handle overtakes; an "adopted or
+  new" answer from the backend, because a second mount can adopt the slot
+  after that answer and lost its volume when the first one failed; counting
+  mount-table entries at unmount, which misses a mount that has its volume but
+  no entry yet.
+- **MAP_FIXED credits everything its clear frees.** The frame-budget check of
+  an anonymous mmap counts the anonymous pages and the resident file-mapping
+  pages of the target (`AddressSpaceCountOwnedPages`); cgroup memory is still
+  credited for the anonymous ones only, since file pages were never charged.
+- **A DNS lookup without a place sleeps on the DNS event.** A query signals
+  only when it ended somebody's lookup (it pushed one out, or others had
+  joined it). Ruled out: a signal with every refusal; two waiters then wake
+  each other without a pause. Also ruled out: reading the event sequence
+  before the refused query, whose own signal would then end the sleep at once.
+
 ### msi.dll installs per user, with the caller's rights, or not at all (2026-12-21, c-msi)
 
 - **Decision:** `msi.dll` is ordinary user-mode code over `kernel32` / `advapi32`. It plans the whole package first and refuses it if any part is machine-wide, has a side effect it does not implement, or leaves the user's profile. `ProgramFilesFolder` maps to `AppData\Local\Programs`. It never overwrites an existing file, registry value or `Uninstall` entry; the product code is the package's own claim, so only an entry carrying msi.dll's `LocalPackage` mark counts as its own. That holds because no package may write below the `Uninstall` key, not even into its own entry; an uninstall removes the entry whole, with what the program added to it. Tables are checked against an allow-list, and a formatted text may only use properties the package defines. The cached package and `Uninstall` entry are written first and committed last.

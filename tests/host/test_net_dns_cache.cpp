@@ -46,6 +46,15 @@ const Ipv4Address kOtherResolver{{10, 0, 0, 21}};
 
 // Runs once per tick that a blocking call sleeps: the resolver, or another thread.
 std::function<void()> g_each_tick;
+// Times a sleeping call returned to the code under test: one per SchedSleepTicks and one per park, however many
+// ticks either took.
+u64 g_wakeups = 0;
+bool g_parked = false;
+struct Parked
+{
+    Parked() { g_parked = true; }
+    ~Parked() { g_parked = false; }
+};
 bool g_killed = false;
 
 struct Query
@@ -1056,6 +1065,129 @@ void TestFullTableMeansTryAgain()
     EXPECT_TRUE(bad.ticks < 5);
 }
 
+// While the table is full the caller sleeps until a lookup ends, and looks again a few times a second for the places
+// that free without an event. It does not wake every tick (core-2-2).
+void TestFullTableWaitsWithoutPolling()
+{
+    Prepare();
+    DnsQueryReceipt mine[4];
+    for (u32 i = 0; i < 4; ++i)
+        mine[i] = Ask(("a" + std::to_string(i) + ".example").c_str(), kPidA);
+    (void)Ask("b0.example", kPidB);
+    (void)Ask("b1.example", kPidB);
+    REQUIRE(TakeQueries().size() == 6u);
+    g_wakeups = 0;
+    const Lookup full = Resolved("c.example", kPidC);
+    EXPECT_TRUE(full.status == DnsResolveStatus::TryAgain);
+    EXPECT_TRUE(full.ticks >= 3 * kSecond && full.ticks <= 3 * kSecond + 1);
+    EXPECT_TRUE(g_wakeups <= 3 * kSecond / 10 + 2);
+
+    // A place given back with NetDnsQueryCancel is an event: the waiter takes it at once, not at its next look.
+    const u64 release = duetos::time::g_w2i_test_ticks + 5;
+    g_each_tick = [&]
+    {
+        if (duetos::time::g_w2i_test_ticks == release)
+            NetDnsQueryCancel(&mine[0]);
+        for (const Query& q : TakeQueries())
+            Deliver(q, Reply(q, {{{}, 60, {198, 51, 100, 44}}}));
+    };
+    const Lookup late = Resolved("c.example", kPidC);
+    EXPECT_TRUE(late.status == DnsResolveStatus::Ok);
+    EXPECT_EQ(late.last, 44u);
+    EXPECT_TRUE(late.ticks >= 5 && late.ticks <= 8);
+
+    // Killed while it waits for a place: it leaves at once.
+    Prepare();
+    for (u32 i = 0; i < 4; ++i)
+        (void)Ask(("a" + std::to_string(i) + ".example").c_str(), kPidA);
+    (void)Ask("b0.example", kPidB);
+    (void)Ask("b1.example", kPidB);
+    g_each_tick = [] { g_killed = true; };
+    const Lookup killed = Resolved("c.example", kPidC);
+    g_killed = false;
+    EXPECT_TRUE(killed.status != DnsResolveStatus::Ok);
+    EXPECT_TRUE(killed.ticks <= 2);
+}
+
+// With no free UDP binding a refused lookup ends nobody's wait: a waiter that it woke would be refused in turn and
+// wake the next one, without a pause, until the budget of both is over.
+void TestRefusalsDoNotWakeOneAnother()
+{
+    Prepare();
+    const auto drop = [](u32, Ipv4Address, u16, u16, const void*, u64) {};
+    u16 taken = 0;
+    while (taken < kUdpBindingsMax && NetUdpBindRx(u16(20000 + taken), drop))
+        ++taken;
+    EXPECT_TRUE(taken > 0u);
+    u32 refusals = 0;
+    g_each_tick = [&] { refusals += Refused("other.example", kPidB) ? 1u : 0u; };
+    g_wakeups = 0;
+    const Lookup full = Resolved("c.example", kPidC);
+    g_each_tick = nullptr;
+    EXPECT_TRUE(full.status == DnsResolveStatus::TryAgain);
+    EXPECT_TRUE(refusals >= 2 * kSecond);
+    EXPECT_TRUE(g_wakeups <= 3 * kSecond / 10 + 2);
+
+    // Somebody who joined a lookup that then finds no binding is told at once.
+    u32 told = 0;
+    for (u32 at = 1; at <= 12; ++at)
+    {
+        DnsQueryReceipt joined = kInvalidDnsQueryReceipt;
+        bool did_join = false;
+        bool asked = false;
+        g_each_tick = [&]
+        {
+            if (std::exchange(asked, true))
+                return;
+            g_action = [&] { did_join = NetDnsQueryA(0, kResolver, "c.example", kPidB, &joined); };
+            g_act_at = g_releases + at;
+            EXPECT_TRUE(Refused("c.example", kPidC));
+            g_action = nullptr;
+        };
+        const u64 start = duetos::time::g_w2i_test_ticks;
+        NetDnsPlaceWait(10);
+        g_each_tick = nullptr;
+        if (!did_join)
+            continue;
+        ++told;
+        EXPECT_TRUE(NetDnsResultRead(joined).superseded);
+        EXPECT_EQ(duetos::time::g_w2i_test_ticks - start, 1u);
+    }
+    EXPECT_TRUE(told >= 1u);
+
+    for (u16 i = 0; i < taken; ++i)
+        EXPECT_TRUE(NetUdpBindRx(u16(20000 + i), nullptr));
+    EXPECT_TRUE(Waiting(Ask("c.example", kPidC)));
+}
+
+// A process at its limit gives up its oldest lookup for a new one. The thread that waits for the old one is told at
+// once, also when the lookup itself goes on for another process.
+void TestAWaiterPushedOutIsToldAtOnce()
+{
+    for (const bool with_others : {false, true})
+    {
+        Prepare();
+        DnsQueryReceipt mine[4];
+        for (u32 i = 0; i < 4; ++i)
+        {
+            const std::string name = "a" + std::to_string(i) + ".example";
+            mine[i] = Ask(name.c_str(), kPidA);
+            if (with_others)
+                (void)Ask(name.c_str(), kPidB);
+        }
+        bool asked = false;
+        g_each_tick = [&]
+        {
+            if (!std::exchange(asked, true))
+                (void)Ask("new.example", kPidA);
+        };
+        const u64 start = duetos::time::g_w2i_test_ticks;
+        EXPECT_TRUE(NetDnsResultWait(mine[0], 50).superseded);
+        g_each_tick = nullptr;
+        EXPECT_EQ(duetos::time::g_w2i_test_ticks - start, 1u);
+    }
+}
+
 // Lookups that are over their time do not count against the processes' share when a process joins a kernel lookup.
 void TestExpiredLookupsDoNotCount()
 {
@@ -1102,6 +1234,7 @@ bool SchedCurrentTaskKillPending()
 // Like the kernel's: a killed task does not sleep any more.
 void SchedSleepTicks(u64 ticks)
 {
+    g_wakeups += g_parked ? 0u : 1u;
     for (u64 i = 0; i < ticks && !g_killed; ++i)
     {
         Advance(1);
@@ -1112,6 +1245,8 @@ void SchedSleepTicks(u64 ticks)
 WaitQueueBlockResult WaitQueueBlockIfSequenceUnchangedTimeoutCancellable(WaitQueue*, const u64* sequence, u64 observed,
                                                                          u64 ticks)
 {
+    ++g_wakeups;
+    const Parked parked;
     for (u64 i = 0;; ++i)
     {
         if (g_killed)
@@ -1159,6 +1294,9 @@ int main()
     TestLimits();
     TestNoSuchNameIsNotATimeout();
     TestFullTableMeansTryAgain();
+    TestFullTableWaitsWithoutPolling();
+    TestRefusalsDoNotWakeOneAnother();
+    TestAWaiterPushedOutIsToldAtOnce();
     TestExpiredLookupsDoNotCount();
     return ::duetos_host_test::finish_main("net_dns_cache");
 }

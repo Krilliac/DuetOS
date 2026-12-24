@@ -261,10 +261,22 @@ loops end once `drshd stop` flags the session or the connection is reset or
 closed in both directions. If no chain slot is free the line is refused.
 
 A client's FIN alone does not stop a command: it may have half-closed and
-still read the result, and a full `close()` sends the same FIN. Nothing is
-sent while a command runs, so a client that closed this way is noticed only
-when the output is sent. A command that never ends on its own (`pause`,
-`while true`) then holds the shell channel until `drshd stop`.
+still read the result, and a full `close()` sends the same FIN. Data tells
+the two apart: a system whose program closed the socket answers it with a
+reset, a loopback pair fails the write with a broken pipe, and a half-closed
+client just reads it. So once the FIN is in and a command is still running,
+the hook hands the transport an **empty `CHANNEL_DATA` frame** on the shell
+channel about once a second (`SendEmptyDataSoon` through the transport's
+non-blocking `WriteSoon`; the hook may not wait). The reset makes
+`SocketConnectionGone` true and the command ends on the next poll, so
+`pause` or `while true` from a client that left no longer holds the shell
+channel until `drshd stop`. A client that sent no FIN gets no such frame.
+Clients must accept empty `CHANNEL_DATA` frames between a command and its
+output (they add nothing to it). A frame the socket has no room for is kept
+(at most one) and goes out before the next write; its sequence number is
+spent only when the transport took it. Not covered: a peer that vanishes
+after its FIN without a reset is noticed when the retransmissions of the
+frame give up, and one that vanishes without a FIN only when output is sent.
 
 ## Wire protocol
 

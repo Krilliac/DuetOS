@@ -180,6 +180,36 @@ void NoOldTextAfterResize(SessionState& s)
     EXPECT_EQ(CountA(s, 0, 24), 24u * 79u);
 }
 
+// CLEAR in the context menu and logout reset the parser while the serial shell
+// and the keyboard's fallback line write to the same session. Meant for the
+// thread sanitizer: feed and reset share the parser only under the grid lock.
+void ResetsDuringFeeds()
+{
+    std::atomic<bool> stop{false};
+    const auto feed = [&stop]
+    {
+        const char text[] = "\xE2\x82\xAC \xF0\x9F\x98\x80\x1b[1;2;3m\x1b]0;title\x07x";
+        while (!stop.load())
+            for (u32 at = 0; at + 1 < sizeof(text); ++at) // the reset may land inside any sequence
+                TerminalFeedBytes(reinterpret_cast<const u8*>(text) + at, 1);
+    };
+    std::thread serial(feed);
+    std::thread keyboard(feed);
+    for (u32 i = 0; i < 600; ++i)
+    {
+        if (i % 8 == 0)
+            TerminalResetForLogout();
+        else
+            TerminalReset();
+    }
+    stop.store(true);
+    serial.join();
+    keyboard.join();
+    TerminalReset();
+    const util::vt::Parser& p = Active().parser;
+    EXPECT_TRUE(p.state == util::vt::State::Ground && p.utf8_bytes_remaining == 0 && p.osc_len == 0 && p.nparams == 0);
+}
+
 } // namespace
 
 int main()
@@ -277,6 +307,7 @@ int main()
     EXPECT_TRUE(s.cur_x < s.cols && s.cur_y < s.rows);
 
     NoOldTextAfterResize(s);
+    ResetsDuringFeeds();
 
     return duetos_host_test::finish_main("test_terminal_grid_race");
 }

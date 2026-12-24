@@ -13,6 +13,7 @@
 #include "sched/sched.h"
 
 #include <cstring>
+#include <utility>
 #include <vector>
 
 extern "C" void rust_eh_personality() {}
@@ -67,9 +68,16 @@ bool BlockDeviceIsAlive(u32 handle)
 {
     return handle == 0 && g_disk.alive;
 }
+// Runs once, right after this many answers from now (0: never): the disk on
+// the handle is replaced.
+u32 g_swap_at_generation_read = 0;
+void (*g_swap)() = nullptr;
 u32 BlockDeviceGeneration(u32 handle)
 {
-    return handle == 0 ? g_disk.generation : 0u;
+    const u32 now = handle == 0 ? g_disk.generation : 0u;
+    if (g_swap_at_generation_read != 0 && --g_swap_at_generation_read == 0)
+        g_swap();
+    return now;
 }
 bool BlockDeviceIsWritable(u32 handle)
 {
@@ -171,9 +179,15 @@ bool ValidMountPoint(const char* p)
 {
     return p != nullptr && p[0] == '/';
 }
+// What another CPU does while the mount table is asked, once.
+void (*g_meanwhile)() = nullptr;
+MountId g_mount_answer = kInvalidMountId;
 MountId MountPinnedImpl(const char*, FsType, u32, u32, u64, bool)
 {
-    return kInvalidMountId;
+    const MountId answer = g_mount_answer;
+    if (void (*other)() = std::exchange(g_meanwhile, nullptr); other != nullptr)
+        other();
+    return answer;
 }
 } // namespace
 const MountEntry* VfsMountFind(const char*)
@@ -429,6 +443,69 @@ void FailedMountFreesItsSlot()
     EXPECT_TRUE(ExfatVolumeByIndex(old_idx) != nullptr);
 }
 
+// storage-3: whether the volume was there before is the backend's answer,
+// given under its own guard. The disk is swapped at every point where the
+// mount looks at the handle: the mount that then fails leaves no second
+// volume behind, and the one that was there stays.
+void FailedMountAfterASwapFreesItsSlot()
+{
+    namespace storage = duetos::drivers::storage;
+    storage::g_swap = [] { SwapDisk(512); };
+    u32 swaps = 0;
+    for (u32 at = 1; at <= 32; ++at)
+    {
+        MakeDiskWithFile(1); // starts with an empty registry
+        u32 old_idx = 0;
+        EXPECT_TRUE(ExfatMountForeignReadOnly(0, &old_idx));
+        EXPECT_EQ(UsedSlots(), 1u);
+        storage::g_swap_at_generation_read = at;
+        EXPECT_EQ(fs::VfsMountForeignExfatReadOnly("/mnt/x", 0), fs::kInvalidMountId);
+        const bool swapped = storage::g_swap_at_generation_read == 0;
+        storage::g_swap_at_generation_read = 0;
+        if (!swapped)
+            break; // the mount looks at the handle fewer times than that
+        ++swaps;
+        EXPECT_EQ(UsedSlots(), 1u);
+        EXPECT_TRUE(ExfatVolumeByIndex(old_idx) != nullptr);
+    }
+    EXPECT_TRUE(swaps >= 1u);
+}
+
+// A second mount of the handle, on another CPU, adopts the volume while the
+// first one is still at the mount table. The first then fails: the volume is
+// the second one's now and stays.
+u32 g_second_slot = 0;
+fs::MountId g_second_mount = fs::kInvalidMountId;
+void MountTheSameDiskAgain()
+{
+    fs::g_mount_answer = 5u;
+    g_second_mount = fs::VfsMountForeignExfatReadOnly("/mnt/y", 0, &g_second_slot);
+    fs::g_mount_answer = fs::kInvalidMountId;
+}
+void FailedMountKeepsAnAdoptedVolume()
+{
+    MakeDiskWithFile(1);
+    fs::g_meanwhile = &MountTheSameDiskAgain;
+    EXPECT_EQ(fs::VfsMountForeignExfatReadOnly("/mnt/x", 0), fs::kInvalidMountId);
+    EXPECT_EQ(g_second_mount, 5u);
+    EXPECT_TRUE(g_second_slot >= 1u);
+    EXPECT_TRUE(ExfatVolumeByIndex(g_second_slot) != nullptr);
+
+    // A third mount and its unmount change nothing; the second one's unmount
+    // is the last claim. Another epoch has none.
+    const u64 epoch = ExfatVolumeEpoch(g_second_slot);
+    u32 third = 0;
+    u64 third_epoch = 0;
+    EXPECT_TRUE(ExfatMountForeignReadOnly(0, &third, &third_epoch));
+    EXPECT_TRUE(third == g_second_slot && third_epoch == epoch);
+    EXPECT_FALSE(ExfatReleaseForeignVolume(third, epoch + 1u));
+    EXPECT_TRUE(ExfatReleaseForeignVolume(third, epoch));
+    EXPECT_TRUE(ExfatVolumeByIndex(g_second_slot) != nullptr);
+    EXPECT_TRUE(ExfatReleaseForeignVolume(g_second_slot, epoch));
+    EXPECT_TRUE(ExfatVolumeByIndex(g_second_slot) == nullptr);
+    EXPECT_FALSE(ExfatReleaseForeignVolume(g_second_slot, epoch));
+}
+
 } // namespace
 
 int main()
@@ -440,5 +517,7 @@ int main()
     RemountAfterSwap();
     WriteAfterSwap();
     FailedMountFreesItsSlot();
+    FailedMountAfterASwapFreesItsSlot();
+    FailedMountKeepsAnAdoptedVolume();
     return ::duetos_host_test::finish_main("exfat_stale_device");
 }

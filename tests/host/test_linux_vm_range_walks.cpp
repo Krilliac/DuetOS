@@ -62,6 +62,29 @@ void TestHugeMmapFailsAtOnce()
     EXPECT_EQ(li::DoMmap(static_cast<u64>(first), 4 * 4096, kProtRw, kPrivateAnon | 0x10, ~u64{0}, 0), first);
     EXPECT_EQ(OwnedPages(), u64{4});
     EXPECT_EQ(g_charged_bytes, i64{4 * 4096});
+
+    // The same for the resident pages of a file mapping it replaces, as a
+    // dynamic loader does for .bss: clearing the target frees their share
+    // (subsystems-1). Eight resident pages, two pages of budget left.
+    Reset();
+    constexpr u64 kFile = 0x50000000;
+    constexpr u64 kElsewhere = 0x60000000;
+    g_file_vmas.push_back({kFile, kFile + 8 * 4096});
+    for (u64 i = 0; i < 8; ++i)
+        AddPage(kFile + i * 4096, nullptr, false);
+    for (u64 i = 0; i < kFrameBudget - 8 - 2; ++i)
+        AddPage(kElsewhere + i * 4096, nullptr, false);
+    // Eleven pages are one more than clearing can make room for: refused, and
+    // the file mapping keeps its pages.
+    EXPECT_EQ(li::DoMmap(kFile, 11 * 4096, kProtRw, kPrivateAnon | 0x10, ~u64{0}, 0), i64{-12});
+    EXPECT_EQ(OwnedPages(), kFrameBudget - 2);
+    EXPECT_TRUE(g_pages.count(kFile) == 1 && InFileVma(kFile));
+    // Ten fit exactly: the eight freed and the two that were left.
+    EXPECT_EQ(li::DoMmap(kFile, 10 * 4096, kProtRw, kPrivateAnon | 0x10, ~u64{0}, 0), static_cast<i64>(kFile));
+    EXPECT_EQ(OwnedPages(), kFrameBudget);
+    EXPECT_FALSE(InFileVma(kFile));
+    // File pages were never charged to the cgroup: all ten new pages are.
+    EXPECT_EQ(g_charged_bytes, i64{10 * 4096});
 }
 
 void TestCursorSkipsWhatIsMapped()

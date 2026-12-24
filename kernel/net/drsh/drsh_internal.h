@@ -94,6 +94,9 @@ struct DrshClientSession
 // loopback tomorrow. Both calls block until len bytes have been
 // read/written or the link drops; partial reads/writes are converted
 // to a single failure return.
+// What WriteSoon holds at most: a frame without payload.
+inline constexpr u32 kDrshSoonBytes = kDrshFrameHdrBytes + kDrshHmacTagBytes;
+
 struct DrshTransport
 {
     // ReadExact reads exactly `len` bytes into `buf`. Returns true on
@@ -106,6 +109,14 @@ struct DrshTransport
     void (*Close)(void* ctx);
     // Non-blocking: has the peer gone? May be null (never).
     bool (*PeerClosed)(void* ctx);
+    // Non-blocking: has the peer stopped sending (its FIN arrived) on a link
+    // that is still up? It may have closed or only half-closed. May be null.
+    bool (*PeerFinished)(void* ctx);
+    // Non-blocking: take `len` bytes (at most kDrshSoonBytes) to go out behind
+    // everything written so far; a later WriteAll sends what is left of them
+    // first. False, with nothing taken, while an earlier call's bytes have
+    // not left or when the link is gone. Spinlocks only. May be null.
+    bool (*WriteSoon)(void* ctx, const u8* buf, u32 len);
     void* ctx;
 };
 
@@ -140,6 +151,10 @@ bool ConstantTimeEquals(const u8* a, const u8* b, u32 len);
 // happen before MAC verification" trap doesn't apply — we encrypt-
 // then-MAC and verify the MAC before touching the ciphertext.
 bool SendFrame(DrshTransport& t, DrshSession& s, u8 type, u8 channel, const u8* payload, u32 payload_len);
+// One empty ChannelData frame through WriteSoon: never waits. The sequence
+// number is spent only when the transport took the frame, so the stream stays
+// whole when it did not. For the shell channel's stop hook (drsh_shell.cpp).
+bool SendEmptyDataSoon(DrshTransport& t, DrshSession& s, u8 channel);
 bool RecvFrame(DrshTransport& t, DrshSession& s, u8* out_type, u8* out_channel, u8* out_payload, u32* out_payload_len);
 
 // Outcome of a server-side handshake. The caller (drsh_server.cpp)

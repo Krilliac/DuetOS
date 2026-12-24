@@ -942,11 +942,14 @@ i64 DoMmap(u64 addr, u64 len, u64 prot, u64 flags, u64 fd, u64 off)
         // Obtain cgroup memory.max net admission BEFORE destructive MAP_FIXED
         // target clear so a cgroup refusal leaves the existing mapping intact.
         const bool fixed_replace = is_fixed && !is_fixed_noreplace;
-        const u64 dest_owned_pages =
-            fixed_replace ? mm::AddressSpaceCountOwnedNonFilePages(p->as, base, base + aligned) : 0u;
+        const mm::OwnedPageCounts dest =
+            fixed_replace ? mm::AddressSpaceCountOwnedPages(p->as, base, base + aligned) : mm::OwnedPageCounts{};
+        const u64 dest_owned_pages = dest.non_file; // what the cgroup was charged for
         // Anonymous memory is committed at once: a mapping that cannot fit
         // fails here, before anything is charged, unmapped or allocated.
-        if (aligned / mm::kPageSize > mm::AddressSpaceFrameBudgetFree(p->as) + dest_owned_pages)
+        // Clearing the target gives back its share of the budget, resident
+        // pages of file mappings included (a loader maps .bss over one).
+        if (aligned / mm::kPageSize > mm::AddressSpaceFrameBudgetFree(p->as) + dest.non_file + dest.file)
         {
             KLOG_WARN_AV(::duetos::core::LogArea::Linux, "linux/mm", "mmap anon: over the frame budget -> ENOMEM",
                          aligned);

@@ -319,7 +319,7 @@ void TestVbrAndSetChecksumValidation()
     const u32 good = BuildForeignVolumeWithFile(0x11223344u, "GOOD-DATA-123456");
     u32 idx = 0;
     EXPECT_TRUE(ExfatMountForeignReadOnly(good, &idx));
-    EXPECT_TRUE(ExfatForgetVolumeAt(idx));
+    EXPECT_TRUE(ExfatReleaseForeignVolume(idx, ExfatVolumeEpoch(idx)));
 
     // 2. Corrupt boot checksum sector 11 must be rejected.
     const u32 bad_csum = BuildForeignVolumeWithFile(0x22334455u, "BAD-BOOT-CSUM-00", 24u, 1u, false, true);
@@ -336,7 +336,7 @@ void TestVbrAndSetChecksumValidation()
     EXPECT_TRUE(ep != 0u);
     DirEntry ent{};
     EXPECT_FALSE(ExfatFindByPathPinned(idx, ep, "/SECRET.TXT", &ent));
-    EXPECT_TRUE(ExfatForgetVolumeAt(idx));
+    EXPECT_TRUE(ExfatReleaseForeignVolume(idx, ExfatVolumeEpoch(idx)));
 }
 
 void TestPinnedReadAndSlotReuseUnderTsan()
@@ -359,12 +359,12 @@ void TestPinnedReadAndSlotReuseUnderTsan()
     EXPECT_TRUE(std::memcmp(buf, tag_a, 18u) == 0);
 
     // Forget A and mount B into the same slot: stale epoch_a must fail closed.
-    EXPECT_TRUE(ExfatForgetVolumeAt(idx_a));
+    EXPECT_TRUE(ExfatReleaseForeignVolume(idx_a, ExfatVolumeEpoch(idx_a)));
     u32 idx_b = 0;
     EXPECT_TRUE(ExfatMountForeignReadOnly(disk_b, &idx_b));
     EXPECT_EQ(idx_b, idx_a);
     EXPECT_EQ(ExfatReadPathPinned(idx_a, epoch_a, "/SECRET.TXT", 0u, buf, 18u), -1);
-    EXPECT_TRUE(ExfatForgetVolumeAt(idx_b));
+    EXPECT_TRUE(ExfatReleaseForeignVolume(idx_b, ExfatVolumeEpoch(idx_b)));
 
     // Concurrent mount/forget churn on slot 1 alongside pinned readers +
     // ExfatVolumeByIndex / ExfatVolumeCount probes under TSan.
@@ -388,12 +388,12 @@ void TestPinnedReadAndSlotReuseUnderTsan()
                         std::this_thread::sleep_for(std::chrono::milliseconds(1));
                     else
                         std::this_thread::yield();
-                    (void)ExfatForgetVolumeAt(slot);
+                    (void)ExfatReleaseForeignVolume(slot, ExfatVolumeEpoch(slot));
                 }
                 if (ExfatMountForeignReadOnly(disk_b, &slot))
                 {
                     std::this_thread::yield();
-                    (void)ExfatForgetVolumeAt(slot);
+                    (void)ExfatReleaseForeignVolume(slot, ExfatVolumeEpoch(slot));
                 }
             }
             stop.store(true, std::memory_order_release);

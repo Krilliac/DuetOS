@@ -2938,15 +2938,15 @@ u64 AddressSpaceUnmapOwnedRange(AddressSpace* as, u64 lo, u64 hi, u64* jit_pages
     return UnmapOwnedPagesInRangeMutationLocked(as, lo, hi, /*keep_leased=*/true, jit_pages);
 }
 
-u64 AddressSpaceCountOwnedNonFilePages(const AddressSpace* as, u64 lo, u64 hi)
+OwnedPageCounts AddressSpaceCountOwnedPages(const AddressSpace* as, u64 lo, u64 hi)
 {
+    OwnedPageCounts counts{};
     if (as == nullptr || !UserPageRangeValid(lo, hi))
     {
-        return 0;
+        return counts;
     }
     AddressSpaceMutationGuard mutation(*as);
     sync::SpinLockGuard guard(as->regions_lock);
-    u64 count = 0;
     for (u16 i = 0; i < as->region_count; ++i)
     {
         const u64 va = as->regions[i].vaddr;
@@ -2956,11 +2956,19 @@ u64 AddressSpaceCountOwnedNonFilePages(const AddressSpace* as, u64 lo, u64 hi)
         }
         if (FindFileVmaMutationLocked(as, va) != kNoFileVma)
         {
-            continue;
+            ++counts.file;
         }
-        ++count;
+        else
+        {
+            ++counts.non_file;
+        }
     }
-    return count;
+    return counts;
+}
+
+u64 AddressSpaceCountOwnedNonFilePages(const AddressSpace* as, u64 lo, u64 hi)
+{
+    return AddressSpaceCountOwnedPages(as, lo, hi).non_file;
 }
 
 void AddressSpaceRevokeTruncatedFilePages(AddressSpace* as, PageCacheFile* file, u64 first_past_eof_page)

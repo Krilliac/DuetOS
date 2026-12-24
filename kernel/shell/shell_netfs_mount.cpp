@@ -65,6 +65,7 @@ struct AttachedMount
     char mount_point[64] = {};
     u32 device_handle = 0u; // fat32 / exfat: block-layer handle
     u32 entry_handle = 0u;  // MountEntry::block_handle (volume index; exFAT index + 1)
+    u64 incarnation = 0u;   // fat32 / exfat: the volume mount this one holds a claim on
     u32 nfs_handle = 0u;    // nfs: NFS registry handle
     u32 session_idx = 0u;   // nfs: index into g_nfs_sessions; smb2: into g_smb2_sessions
     u32 smb2_handle = 0u;   // smb2: SMB2 registry handle
@@ -126,15 +127,12 @@ struct FindMountCtx
 {
     const char* mount_point;
     MountId id;
-    u32 same_volume_refs;
-    FsType type;
-    u32 entry_handle;
 };
 
 /// MountId of `mount_point` in the VFS registry, or kInvalidMountId.
 MountId MountIdOf(const char* mount_point)
 {
-    FindMountCtx ctx{mount_point, duetos::fs::kInvalidMountId, 0u, FsType::Ramfs, 0u};
+    FindMountCtx ctx{mount_point, duetos::fs::kInvalidMountId};
     duetos::fs::VfsMountEnumerate(
         [](const MountEntry& e, MountId id, void* cookie) -> bool
         {
@@ -148,24 +146,6 @@ MountId MountIdOf(const char* mount_point)
         },
         &ctx);
     return ctx.id;
-}
-
-/// Number of VFS mounts still bound to the same backend volume.
-u32 VolumeRefs(FsType type, u32 entry_handle)
-{
-    FindMountCtx ctx{nullptr, duetos::fs::kInvalidMountId, 0u, type, entry_handle};
-    duetos::fs::VfsMountEnumerate(
-        [](const MountEntry& e, MountId, void* cookie) -> bool
-        {
-            auto* c = static_cast<FindMountCtx*>(cookie);
-            if (e.fs_type == c->type && e.block_handle == c->entry_handle)
-            {
-                ++c->same_volume_refs;
-            }
-            return true;
-        },
-        &ctx);
-    return ctx.same_volume_refs;
 }
 
 /// "a.b.c.d" into `label` (at least 16 bytes).
@@ -218,6 +198,7 @@ void AttachForeign(const MountRequest& req)
     CopyPath(a.mount_point, sizeof(a.mount_point), req.mount_point);
     a.device_handle = req.block_handle;
     a.entry_handle = (e != nullptr) ? e->block_handle : 0u;
+    a.incarnation = (e != nullptr) ? e->expected_mount_incarnation : 0u;
     ConsoleWrite("MOUNT: ");
     ConsoleWrite(req.mount_point);
     ConsoleWriteln(req.type == FsType::Fat32 ? " type=fat32 (ro)" : " type=exfat (ro)");
@@ -455,19 +436,16 @@ void Detach(const MountRequest& req)
         {
             (void)duetos::fs::VfsUmount(id);
         }
-        // Forget the foreign volume only when no other mount point still
-        // uses it (VfsMountForeign* lets a second mount share the volume).
-        if (VolumeRefs(a.type, a.entry_handle) == 0u)
+        // The backend forgets the volume with the last claim: another mount
+        // point may share it.
+        if (a.type == FsType::Fat32)
         {
-            if (a.type == FsType::Fat32)
-            {
-                (void)duetos::fs::fat32::Fat32ForgetVolumeAt(a.entry_handle);
-            }
-            else if (a.entry_handle != 0u)
-            {
-                // exFAT entry handles are volume index + 1.
-                (void)duetos::fs::exfat::ExfatForgetVolumeAt(a.entry_handle - 1u);
-            }
+            (void)duetos::fs::fat32::Fat32ReleaseForeignVolume(a.entry_handle, a.incarnation);
+        }
+        else if (a.entry_handle != 0u)
+        {
+            // exFAT entry handles are volume index + 1.
+            (void)duetos::fs::exfat::ExfatReleaseForeignVolume(a.entry_handle - 1u, a.incarnation);
         }
     }
     ConsoleWrite("MOUNT: detached ");
