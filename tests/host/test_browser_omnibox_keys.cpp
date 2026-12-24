@@ -3,6 +3,7 @@
 // on the live desktop; see item appux-01-browser-omnibox-editing.
 
 #include "apps/browser/key_route.h"
+#include "apps/browser/page_key.h"
 #include "apps/browser/text_fit.h"
 #include "host_test_helper.h"
 
@@ -124,6 +125,93 @@ void TestStartPageHasNoOneLetterShortcuts()
     EXPECT_TRUE(R(ask, 'a', kCtrl) == BrowserKeyRoute::Swallow);
 }
 
+// A page with a keydown listener hears keys, except what belongs to the browser.
+void TestPageHearsOnlyItsOwnKeys()
+{
+    BrowserKeyState page;
+    page.pageListens = true;
+    const u16 kNamed[] = {kKeyEsc,       kKeyEnter,      kKeyTab,    kKeyBackspace, kKeyArrowUp, kKeyArrowDown,
+                          kKeyArrowLeft, kKeyArrowRight, kKeyPageUp, kKeyPageDown,  kKeyHome,    kKeyEnd,
+                          kKeyDelete,    kKeyInsert,     kKeyF1,     kKeyF12};
+    for (u16 key : kNamed)
+        EXPECT_TRUE(R(page, key) == BrowserKeyRoute::Page);
+    for (u16 key = 0x20; key <= 0x7E; ++key)
+        EXPECT_TRUE(R(page, key) == BrowserKeyRoute::Page);
+    EXPECT_TRUE(R(page, 'k', kCtrl) == BrowserKeyRoute::Page);
+    EXPECT_TRUE(R(page, kKeyEnter, kCtrl) == BrowserKeyRoute::Page);
+
+    // Reserved: a page cannot take these.
+    EXPECT_TRUE(R(page, kKeyF5) == BrowserKeyRoute::Legacy);
+    for (const char* chord = "twlrbhj"; *chord != '\0'; ++chord)
+        EXPECT_TRUE(R(page, static_cast<u16>(*chord), kCtrl) == BrowserKeyRoute::Legacy);
+    EXPECT_TRUE(R(page, kKeyTab, kCtrl) == BrowserKeyRoute::Legacy);
+    EXPECT_TRUE(R(page, 'c', kCtrl) == BrowserKeyRoute::CopyPageUrl);
+    EXPECT_TRUE(R(page, 'v', kCtrl) == BrowserKeyRoute::Swallow);
+    EXPECT_TRUE(R(page, kKeyArrowLeft, kAlt) == BrowserKeyRoute::Legacy);
+
+    // Whatever else has the keyboard, with every key and modifier.
+    for (u32 focus = 0; focus < 5; ++focus)
+    {
+        BrowserKeyState s = page;
+        s.barFocused = focus == 0;
+        s.assistantFocused = focus == 1;
+        s.listMode = focus == 2;
+        s.startPage = focus == 3;
+        s.loading = focus == 4;
+        for (u32 key = 0; key <= 0x1FF; ++key)
+            for (u8 mods : {u8{0}, kShift, kCtrl, static_cast<u8>(kCtrl | kShift), kAlt})
+                EXPECT_TRUE(R(s, static_cast<u16>(key), mods) != BrowserKeyRoute::Page);
+    }
+}
+
+// KeyboardEvent key / code / keyCode, as other browsers report them.
+void TestPageKeyNames()
+{
+    using duetos::apps::browser::PageKey;
+    using duetos::apps::browser::PageKeyOf;
+    const struct
+    {
+        u16 key;
+        const char* name;
+        const char* code;
+        u32 keyCode;
+        bool shifted;
+    } kRows[] = {
+        {'a', "a", "KeyA", 65, false},
+        {'Z', "Z", "KeyZ", 90, true},
+        {' ', " ", "Space", 32, false},
+        {'0', "0", "Digit0", 48, false},
+        {'!', "!", "Digit1", 49, true},
+        {'/', "/", "Slash", 191, false},
+        {'?', "?", "Slash", 191, true},
+        {'~', "~", "Backquote", 192, true},
+        {kKeyEsc, "Escape", "Escape", 27, false},
+        {kKeyEnter, "Enter", "Enter", 13, false},
+        {kKeyArrowRight, "ArrowRight", "ArrowRight", 39, false},
+        {kKeyF1, "F1", "F1", 112, false},
+        {kKeyF9, "F9", "F9", 120, false},
+        {kKeyF10, "F10", "F10", 121, false},
+        {kKeyF12, "F12", "F12", 123, false},
+    };
+    for (const auto& row : kRows)
+    {
+        const PageKey k = PageKeyOf(row.key);
+        EXPECT_STREQ(k.key, row.name);
+        EXPECT_STREQ(k.code, row.code);
+        EXPECT_EQ(k.keyCode, row.keyCode);
+        EXPECT_EQ(k.shifted, row.shifted);
+    }
+    // Every printable character has a name; nothing else of the range has.
+    for (u32 key = 0; key <= 0xFFFF; ++key)
+    {
+        const PageKey k = PageKeyOf(static_cast<u16>(key));
+        const bool named = key == 8 || key == 9 || key == 10 || key == 27 || (key >= 0x20 && key <= 0x7E) ||
+                           (key >= kKeyArrowUp && key <= kKeyF12);
+        EXPECT_EQ(k.key[0] != '\0', named);
+        EXPECT_EQ(k.keyCode != 0, named);
+    }
+}
+
 // "While a page loads every key is swallowed, so Esc cannot stop it."
 void TestEscStopsALoad()
 {
@@ -214,6 +302,8 @@ int main()
     TestAddressBarGetsTheEditingKeys();
     TestStartPageHasNoOneLetterShortcuts();
     TestEscStopsALoad();
+    TestPageHearsOnlyItsOwnKeys();
+    TestPageKeyNames();
     TestFitTextNeverExceedsItsCells();
     TestWrapKeepsEveryLineInsideAndLosesNothing();
     return ::duetos_host_test::finish_main("browser_omnibox_keys");

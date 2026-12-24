@@ -102,7 +102,29 @@ enum class JsHostKind : u8
     DomDataset = 6,       // web/js_dom.cpp NodeBind of the owning element: element.dataset facade
     DomComputedStyle = 7, // web/js_dom.cpp NodeBind of the element: read-only getComputedStyle result
     Promise = 8,          // web/js/promise.cpp PromiseData: Promise instance
+    Collection = 9,       // web/js/collections.cpp CollData: Map / Set / WeakMap / WeakSet instance
+    Generator = 10,       // web/js/coroutine.cpp Coroutine: generator object
 };
+
+// True when the hooks of this kind tell the arena themselves when they keep a
+// JsValue in C++ state (see JsFunction::hostNotes). A new kind starts as
+// "keeps something": add it here only after reading each of its hooks.
+constexpr bool HostKindNotes(JsHostKind kind)
+{
+    switch (kind)
+    {
+    case JsHostKind::DomNode:
+    case JsHostKind::DomClassList:
+    case JsHostKind::DomEvent:
+    case JsHostKind::PrivBinding:
+    case JsHostKind::DomStyle:
+    case JsHostKind::DomDataset:
+    case JsHostKind::DomComputedStyle:
+        return true;
+    default:
+        return false;
+    }
+}
 
 // SEC-002: dense-array index upper bound. ECMAScript indices run 0..2^32-2,
 // but DuetOS bounds the dense fast path far lower so `idx + 1` and the
@@ -242,6 +264,46 @@ bool ArrResize(JsObject* arr, Arena& a, u32 newLen);
 // ---- environment ----
 Env* EnvNew(Arena& a, Env* parent);
 bool EnvGet(const Env* e, const char* key, u32 keyLen, JsValue& out, PropWork* work = nullptr);
+
+// `s += x` as a statement, repeated (a page building its markup row by row).
+// Copying the whole text for every row costs quadratic time and, in an arena
+// without a collector, quadratic memory. The string such a statement stores is
+// referenced by the variable's slot and by nothing else until something reads
+// the variable, so the next append can write behind it.
+//
+// INVARIANT: a JsString with `owned` set is the `s` of a JsOwnedStr, and the
+// only reference to it is `owner->value`. EnvAppendString sets the flag; every
+// way of copying a value out of an Env slot clears it (EnvGet, EnvCloneOwn,
+// EnvCopyValues), and so does the caller that hands the statement's value on
+// (EvalStmt). The text of an owned string may change and move; once the flag is
+// clear it is an ordinary immutable string.
+struct JsOwnedStr
+{
+    JsString s;        // first member: a JsString* with `owned` set points here
+    u32 cap;           // bytes at s.data, terminator included
+    const Prop* owner; // the slot that holds the only reference
+};
+
+// EnvGet that leaves ownership alone: for the `s += x` statement itself, which
+// reads `s` only to append to it.
+bool EnvPeek(const Env* e, const char* key, u32 keyLen, JsValue& out, PropWork* work = nullptr);
+
+enum class EnvAppend : u8
+{
+    Done,          // the variable now holds cur + add; `out` is that value
+    NotApplicable, // nothing changed: do the general `+` and assignment
+    OutOfMemory,
+};
+// Append `add` to the string variable `key`, in place when the variable owns
+// its string. `cur` is the value the statement read before it evaluated its
+// right-hand side: if the variable holds something else by now, or the join
+// would fuse a surrogate pair, or the binding is read-only or missing, nothing
+// happens. `copied` receives the bytes moved, for the caller to charge.
+// A buffer that is too small is replaced by one of twice the new length, so n
+// appends copy O(final length) bytes in all; the first one is exact, so a
+// single `s += x` costs what it did before.
+EnvAppend EnvAppendString(Env* e, Arena& a, const char* key, u32 keyLen, const JsString* cur, const JsString* add,
+                          JsValue& out, u64& copied, PropWork* work = nullptr);
 // True iff `key` is bound directly on `e` (does not walk parent scopes).
 bool EnvHasOwn(const Env* e, const char* key, u32 keyLen, PropWork* work = nullptr);
 // Define a NEW binding in this exact scope (var/let/const/param).

@@ -1,33 +1,23 @@
 #pragma once
 
 #include "util/result.h"
-#include "util/soft_float.h"
+#include "util/soft_double.h"
 #include "util/types.h"
 
 /*
  * DuetOS — kernel/web/js: the JS value model.
  *
- * NUMBER REPRESENTATION (important):
- *   The kernel is built -mno-sse -mno-80387 -mgeneral-regs-only, so
- *   hardware `double`/`float` are unavailable. JS specifies all
- *   numbers as IEEE-754 binary64. We do NOT have a soft-f64 library
- *   (only `Sf32` in util/soft_float.h), so JsNumber is a TAGGED
- *   number: an exact i64 when the value is integral and fits in
- *   53 bits, otherwise a 32-bit soft-float (`Sf32`).
- *
- *   This keeps every integer-valued program exact (loop sums,
- *   factorial, array indices, comparisons, bitwise-free arithmetic)
- *   and degrades gracefully to ~7 significant digits for fractional
- *   results (Math.sqrt, division with a remainder, etc.).
- *
- *   GAP: full IEEE-754 binary64 precision. Fractional values carry
- *   binary32 precision, not binary64. -0, subnormal edge cases, and
- *   the exact ToString of irrational results differ from V8. The
- *   kernel is built with -mgeneral-regs-only / -mno-sse (no FP in
- *   kernel context) and util/soft_float only provides binary32
- *   (Sf32), so binary64 needs a soft-f64 library first (add/sub/
- *   mul/div/sqrt, correctly-rounded parse + shortest round-trip
- *   ToString). Not attempted here.
+ * NUMBER REPRESENTATION:
+ *   A JS Number is an IEEE-754 binary64. The kernel is built without
+ *   floating point registers, so the arithmetic is integer code
+ *   (`Sf64`, util/soft_double.h). To keep loop counters and indices
+ *   fast, JsValue stores a number in one of two forms, and every number
+ *   has exactly ONE of them:
+ *     isInt   an integer with magnitude <= 2^53, except -0
+ *     !isInt  everything else: fractions, larger values, -0, the
+ *             infinities, NaN
+ *   JsValue::Float picks the form, so a caller may pass it any result.
+ *   Code that asks "is this an integer index?" need only look at isInt.
  *
  * Strings, objects, arrays, and functions are arena-allocated and
  * referred to by pointer. JsValue is a small trivially-copyable tag +
@@ -37,7 +27,7 @@
 namespace duetos::web::js
 {
 
-using duetos::core::Sf32;
+using duetos::core::Sf64;
 
 class Arena;
 struct JsObject;
@@ -45,6 +35,9 @@ struct AstNode;
 struct Env;
 struct Interp;
 struct JsValue;
+
+// The number `f` in its one stored form (see the top of this file).
+JsValue NumberFromF64(Sf64 f);
 
 // ---- host embedding (DOM bindings etc.) ----
 //
@@ -110,9 +103,14 @@ struct JsString
     u32 len;          // BYTES (not code units)
     mutable u32 unitLen = 0;
     mutable u8 unitState = 0;
+    // 1 = this header is the `s` of a JsOwnedStr (object.h): one variable slot
+    // references it and nothing else does. Cleared when the variable is read.
+    mutable u8 owned = 0;
     mutable u32 seekUnit = 0;
     mutable u32 seekByte = 0;
 };
+
+static_assert(sizeof(JsString) == 32, "JsString::owned fits in the padding");
 
 // A closure: an AST function/arrow node + the lexical environment it
 // captured at definition time.
@@ -143,6 +141,11 @@ struct JsFunction
     const AstNode* cls = nullptr;
     // kFnKind* (see below).
     u8 fnKind = 0;
+    // nativeCall tells the arena itself (Poison / RetainOutside /
+    // NoteMutation) when it keeps a JsValue in C++ state. Left false, the
+    // interpreter assumes that every call keeps something, and the memory of
+    // the calling scope stays allocated.
+    bool hostNotes = false;
 };
 
 // JsFunction::fnKind values.
@@ -161,9 +164,9 @@ struct JsValue
         bool boolean;
         struct
         {
-            bool isInt; // true: use ival; false: use fval (Sf32)
-            i64 ival;   // exact integer payload
-            Sf32 fval;  // soft-float payload for fractional values
+            bool isInt; // true: use ival; false: use fval
+            i64 ival;
+            Sf64 fval;
         } num;
         JsString* str;
         JsObject* obj; // Object or Array
@@ -199,14 +202,7 @@ struct JsValue
         v.as.num.ival = n;
         return v;
     }
-    static JsValue Float(Sf32 f)
-    {
-        JsValue v{};
-        v.type = JsType::Number;
-        v.as.num.isInt = false;
-        v.as.num.fval = f;
-        return v;
-    }
+    static JsValue Float(Sf64 f) { return NumberFromF64(f); }
     static JsValue Str(JsString* s)
     {
         JsValue v{};
@@ -242,25 +238,18 @@ struct JsValue
 
 // -------- number helpers (the tagged-number arithmetic core) --------
 
-// Promote a tagged number to Sf32 (lossy for large integers, fine for
-// the fractional fallback path).
-Sf32 NumberToSf32(const JsValue& v);
+// The binary64 value of a number; NaN for any other type.
+Sf64 NumberToF64(const JsValue& v);
 
-// Pull a number out as f64-ish double via i64 when integral. Used by
-// comparison / ToInteger paths that want a single ordering.
-// Returns true if both operands compared as integers (exact path).
-bool NumberAsI64(const JsValue& v, i64& out);
-
-// Arithmetic on two JS numbers, honoring the int-fast-path: if both
-// are integers and the op stays integral & in range, result is Int;
-// otherwise falls back to Sf32.
+// Arithmetic on two JS numbers (both operands must be numbers). Integer
+// operands with an integer result stay integers throughout.
 JsValue NumAdd(const JsValue& a, const JsValue& b);
 JsValue NumSub(const JsValue& a, const JsValue& b);
 JsValue NumMul(const JsValue& a, const JsValue& b);
 JsValue NumDiv(const JsValue& a, const JsValue& b);
 JsValue NumMod(const JsValue& a, const JsValue& b);
 JsValue NumNeg(const JsValue& a);
-// `**` / Math.pow: exact while the result stays a safe integer.
+// `**` / Math.pow.
 JsValue NumPow(const JsValue& base, const JsValue& exp);
 // ECMA-262 7.1.7 ToUint32 of a number (ToInt32 is the same bits as an i32).
 u32 NumToU32(const JsValue& v);

@@ -27,6 +27,7 @@
 
 #include "arch/x86_64/serial.h"
 #include "debug/probes.h"
+#include "util/soft_float.h"
 #include "util/string.h"
 #include "web/js/ast.h"
 #include "web/js/builtins.h"
@@ -619,8 +620,7 @@ void TestDecimals()
 {
     CHECK_JS(".5+','+0.5+','+0.1+','+0.25+','+(1/10)+','+(5/8)+','+1.5e-1;", "0.5,0.5,0.1,0.25,0.1,0.625,0.15");
     CHECK_JS("(.5===1/2)+','+(0.1===1/10)+','+(2.7===27/10)+','+(0.3===3/10);", "true,true,true,true");
-    // Up to nine fraction digits, also where the digits together need more than
-    // the 24 bits binary32 holds. strtof rounds correctly.
+    // Up to nine fraction digits against strtod, which rounds correctly.
     u32 literalsWrong = 0;
     u32 seed = 12345;
     for (u32 n = 0; n < 20000; ++n)
@@ -634,19 +634,17 @@ void TestDecimals()
             den *= 10u;
         char text[24];
         const int len = std::snprintf(text, sizeof(text), "%u.%0*u", whole, digits, seed % den);
-        bool isInt = false;
-        i64 iv = 0;
-        core::Sf32 fv{};
-        const bool ok = ParseNumberText(text, static_cast<u32>(len), isInt, iv, fv);
-        const float want = std::strtof(text, nullptr);
-        u32 wantBits = 0;
+        JsValue v;
+        const bool ok = ParseNumberText(text, static_cast<u32>(len), v);
+        const double want = std::strtod(text, nullptr);
+        u64 wantBits = 0;
         std::memcpy(&wantBits, &want, sizeof(wantBits));
-        if (!ok || (isInt ? static_cast<float>(iv) != want : fv.bits != wantBits))
+        if (!ok || !v.IsNumber() || NumberToF64(v).bits != wantBits)
             ++literalsWrong;
     }
     if (literalsWrong != 0)
     {
-        std::fprintf(stderr, "FAIL: %u of 20000 decimal literals differ from strtof\n", literalsWrong);
+        std::fprintf(stderr, "FAIL: %u of 20000 decimal literals differ from strtod\n", literalsWrong);
         ++g_failures;
     }
     u32 wrong = 0;
@@ -882,6 +880,244 @@ void TestArgumentsAndSelfName()
 
 } // namespace
 
+// Map / Set / WeakMap / WeakSet (kernel/web/js/collections.cpp).
+void TestCollections()
+{
+    CHECK_JS("[...new Set([3,1,3,2])].join()", "3,1,2");
+    CHECK_JS("var k={}; var m=new Map([[k,1],['1',2],[1,3]]); m.get(k)+','+m.get('1')+','+m.get(1)+','+m.size",
+             "1,2,3,3");
+    CHECK_JS("new Map([[NaN,'n']]).get(NaN)", "n");
+    CHECK_JS(THROWS("Map.prototype.get.call({}, 1);"), "TypeError");
+    // Keys: SameValueZero.
+    CHECK_JS("var m=new Map(); m.set(-0,'z'); m.get(0)+','+Object.is([...m.keys()][0], 0)", "z,true");
+    CHECK_JS("var m=new Map(); m.set(1,'a'); m.set(1.0,'b'); m.set(0.5,'h'); m.size+','+m.get(1)+','+m.get(0.5)",
+             "2,b,h");
+    CHECK_JS("var m=new Map(); m.set('ab',1); m.set('a'+'b',2); m.size+','+m.get('ab')", "1,2");
+    CHECK_JS("var a={}, b={}; var m=new Map([[a,1],[b,2]]); ''+m.get(a)+m.get(b)+(m.get({})===undefined)", "12true");
+    CHECK_JS("var f=function(){}, y=Symbol('y'); var m=new Map([[f,'f'],[y,'s']]); m.get(f)+m.get(y)", "fs");
+    CHECK_JS("var m=new Map([[undefined,'u'],[null,'n'],[true,'t'],[false,'f']]);"
+             "m.get()+m.get(null)+m.get(true)+m.get(false)+m.size",
+             "untf4");
+    // Results and order.
+    CHECK_JS("new Map().set('a',1).set('b',2).size", "2");
+    CHECK_JS("new Set().add(1).add(1).add('1').size", "2");
+    CHECK_JS("var s=new Set([1,2,3]); s.delete(2)+','+s.delete(2)+','+s.has(2)+','+s.has(3)+','+s.size",
+             "true,false,false,true,2");
+    CHECK_JS("var s=new Set([1,2,3]); s.delete(1); s.add(1); [...s].join()", "2,3,1");
+    CHECK_JS("var m=new Map([['a',1],['b',2]]); m.set('a',9); [...m].join('|')", "a,9|b,2");
+    CHECK_JS("var m=new Map([[1,'a']]); m.clear(); m.size+','+m.has(1)+','+m.set(2,'b').get(2)", "0,false,b");
+    // Entries move when a full collection drops its deleted ones; iterators go on.
+    CHECK_JS("var m=new Map(); for (var i=0;i<8;i++) m.set(i,i); var it=m.keys(); it.next(); it.next(); it.next();"
+             "for (i=0;i<6;i++) m.delete(i); for (i=10;i<40;i++) m.set(i,i); m.delete(6); var r=[]; for (var k of it) "
+             "{ r.push(k); if (k===12) { for (i=13;i<38;i++) m.delete(i); m.set(7,0); m.set(6,0) } } r.join()",
+             "7,10,11,12,38,39,6");
+    CHECK_JS("var s=new Set([1,2,3]), n=0, r=[]; s.forEach(function(v){ r.push(v); if (n++<30) { s.delete(v); "
+             "s.add(v+3) } }); r.length+','+[...s].join()",
+             "33,31,32,33");
+    CHECK_JS(
+        "var s=new Set([1,2]), it=s.values(); it.next(); s.clear(); s.add(5).add(6); [...it].join()+','+[...s].join()",
+        "5,6,5,6");
+    CHECK_JS(
+        "class M extends Map { constructor(a){ super(a); this.tag='t' } twice(k){ return this.get(k)*2 } }"
+        "var m=new M([['a',4]]); m.set('b',5); [m.twice('a'),m.twice('b'),m.size,m.tag,m instanceof M,m instanceof Map,"
+        "[...m].join('/')].join()",
+        "8,10,2,t,true,true,a,4/b,5");
+    CHECK_JS("class S extends Set {} class P extends Promise {} var s=new S('aab'); s.has('b')+','+s.size+','+"
+             "(typeof new P(r=>r(1)).then)",
+             "true,2,function");
+    CHECK_JS(
+        "[()=>Map(),()=>Set([1]),()=>Promise(()=>1),()=>WeakMap.call({})].map(f=>{ try { f(); return 'made' } catch "
+        "(e) { return e.name } }).join()",
+        "TypeError,TypeError,TypeError,TypeError");
+    CHECK_JS("new Map(null).size + new Set(undefined).size + new Map().size", "0");
+    CHECK_JS("new Map(new Map([[1,'a']])).get(1)", "a");
+    CHECK_JS("new Set('aab').size", "2");
+    // Growth, and add/delete cycles.
+    CHECK_JS("var m=new Map(); for (var i=0;i<1000;i++) m.set('k'+i, i); var s=0;"
+             "for (var i=0;i<1000;i++) s+=m.get('k'+i); m.size+','+s+','+m.has('k1000')",
+             "1000,499500,false");
+    CHECK_JS("var s=new Set(); for (var i=0;i<2000;i++){ s.add(i); s.delete(i); } s.size+','+s.has(1999)", "0,false");
+    CHECK_JS("var s=new Set(); for (var i=0;i<500;i++) s.add(i); for (var i=0;i<500;i+=2) s.delete(i);"
+             "for (var i=500;i<600;i++) s.add(i); var t=0; for (var v of s) t+=v; s.size+','+t",
+             "350,117450");
+    // Iterators, and changes while one runs.
+    CHECK_JS("var m=new Map([['a',1]]); var it=m.entries(); var r=it.next();"
+             "r.value.join()+','+r.done+','+it.next().done+','+it.next().done+','+(it[Symbol.iterator]()===it)",
+             "a,1,false,true,true,true");
+    CHECK_JS("[...new Map([[1,2]]).keys()].join()+[...new Map([[1,2]]).values()].join()", "12");
+    CHECK_JS("[...new Set(['x']).entries()][0].join()+[...new Set(['y']).keys()].join()", "x,xy");
+    CHECK_JS(
+        "var s=new Set([1,2,3]); var out=[]; for (var v of s) { out.push(v); if (v===1) { s.delete(2); s.add(4); } }"
+        "out.join()",
+        "1,3,4");
+    CHECK_JS("var s=new Set([0]); var n=0; for (var v of s) { n++; if (v<50) s.add(v+1); } n+','+s.size", "51,51");
+    CHECK_JS("var s=new Set([1,2]); var out=[]; for (var v of s) { out.push(v); if (v===1) { s.clear(); s.add(9); } }"
+             "out.join()",
+             "1,9");
+    CHECK_JS("var s=new Set([1,2,3,4,5,6,7,8]); var it=s.values(); it.next(); it.next();"
+             "for (var i=10;i<40;i++) s.add(i); s.delete(3); var r=it.next().value;"
+             "for (var i=40;i<200;i++) { s.add(i); s.delete(i-1); } r+','+it.next().value+','+s.size",
+             "4,5,37");
+    CHECK_JS("var m=new Map([['a',1],['b',2]]); var o={t:''};"
+             "m.forEach(function(v,k,mm){ this.t += k+v+(mm===m) }, o); o.t",
+             "a1trueb2true");
+    CHECK_JS("var m=new Map([[1,1],[2,2],[3,3]]); var out=[]; m.forEach(function(v,k){ out.push(k); m.delete(k+1) });"
+             "out.join()",
+             "1,3");
+    CHECK_JS("var s=new Set([1]); var n=0; s.forEach(function(v){ if (n++<5) s.add(v+1) }); n+','+s.size", "6,6");
+    // Kinds and receivers.
+    CHECK_JS("(new Map() instanceof Map)+','+(new Set() instanceof Map)+','+"
+             "(Object.getPrototypeOf(new Set())===Set.prototype)+','+typeof Map+','+(Map.prototype.constructor===Map)",
+             "true,false,true,function,true");
+    CHECK_JS(THROWS("Set.prototype.add.call(new Map(), 1);"), "TypeError");
+    CHECK_JS(THROWS("Map.prototype.set.call(new Set(), 1, 2);"), "TypeError");
+    CHECK_JS(THROWS("Map.prototype.get.call(null, 1);"), "TypeError");
+    CHECK_JS(THROWS("Map.prototype.has.call(new Promise(function(){}), 1);"), "TypeError");
+    CHECK_JS(THROWS("Map.prototype.size;"), "TypeError");
+    CHECK_JS(THROWS("Map.prototype.forEach.call(new WeakMap(), function(){});"), "TypeError");
+    CHECK_JS(THROWS("new Map([1,2]);"), "TypeError");
+    CHECK_JS(THROWS("new Set(5);"), "TypeError");
+    CHECK_JS(THROWS("new Map().forEach(1);"), "TypeError");
+    // The weak kinds: object keys only, nothing to enumerate.
+    CHECK_JS("var k={}; var w=new WeakMap([[k,1]]); w.set(k,2);"
+             "w.get(k)+','+w.has(k)+','+w.has({})+','+w.delete(k)+','+w.has(k)+','+typeof w.size+','+typeof w.forEach",
+             "2,true,false,true,false,undefined,undefined");
+    CHECK_JS("var k=function(){}; var w=new WeakSet(); w.add(k).add(k); w.has(k)+','+w.delete(k)+','+w.has(k)",
+             "true,true,false");
+    CHECK_JS(THROWS("new WeakMap().set(1,2);"), "TypeError");
+    CHECK_JS(THROWS("new WeakSet().add('x');"), "TypeError");
+    CHECK_JS(THROWS("new WeakSet([1]);"), "TypeError");
+    // A page cannot buy unbounded work or memory with them.
+    CHECK_JS_ERR("var m=new Map(); for(;;) m.set({}, 1);", ErrorCode::Timeout);
+    CHECK_JS_ERR("var s=new Set(); for (var i=0;i<100;i++) s.add('k'+i); for(;;) s.has('zz');", ErrorCode::Timeout);
+}
+
+// Array.prototype as an object, generic read-only methods, thisArg, and the
+// methods that were missing (js-array-prototype-thisarg).
+void TestArrayPrototype()
+{
+    CHECK_JS("Array.prototype.slice.call({0:'a',1:'b',length:2}).join()", "a,b");
+    CHECK_JS("var o={n:0}; [1,2].forEach(function(x){this.n+=x},o); o.n", "3");
+    CHECK_JS("var a=[1,2]; a.forEach(x=>a.push(x)); a.length", "4");
+    CHECK_JS("[1,2,1].lastIndexOf(1)", "2");
+    // thisArg reaches every callback method; an arrow keeps its own `this`.
+    CHECK_JS("var o={k:10}; [1,2].map(function(x){return x+this.k},o).join()", "11,12");
+    CHECK_JS("var o={k:1}; [1,2,3].filter(function(x){return x>this.k},o).join()", "2,3");
+    CHECK_JS("var o={k:2}; [[1,2].some(function(x){return x===this.k},o),"
+             "[1,2].every(function(x){return x<=this.k},o),"
+             "[1,2].find(function(x){return x===this.k},o),"
+             "[1,2].findIndex(function(x){return x===this.k},o)].join()",
+             "true,true,2,1");
+    CHECK_JS("var o={k:2}; [[1,2,3].findLast(function(x){return x<this.k},o),"
+             "[1,2,3].findLastIndex(function(x){return x===this.k},o),"
+             "[1,2].flatMap(function(x){return [x,this.k]},o).join()].join('|')",
+             "1|1|1,2,2,2");
+    CHECK_JS("var seen; [1].forEach(function(){ seen = this; }); seen === undefined", "true");
+    // The length is read once; what a callback removes is not visited.
+    CHECK_JS("var a=[1,2,3]; var r=a.map(function(x){ a.push(0); return x*2 }); r.join()+'|'+a.length", "2,4,6|6");
+    CHECK_JS("var a=[1,2,3,4], seen=[]; a.forEach(function(x){ seen.push(x); a.pop(); }); seen.join()", "1,2");
+    CHECK_JS("var a=[1,2,3]; a.reduce(function(s,x){ a.push(9); return s+x }, 0)+'|'+a.length", "6|6");
+    // find and findIndex do visit it, as undefined.
+    CHECK_JS("var n=0; var a=[1,2,3]; a.find(function(x){ n++; a.length=1; return false }); n", "3");
+    CHECK_JS("var a=[1,2,3]; a.findIndex(function(x){ a.length=1; return x===undefined })", "1");
+    // lastIndexOf, fill, reduceRight, copyWithin.
+    CHECK_JS("[[1,2,1].lastIndexOf(1,1), [1,2,1].lastIndexOf(1,-2), [1,2,1].lastIndexOf(3), [].lastIndexOf(1),"
+             "[1,2,1].lastIndexOf(1,9), [1,2,1].lastIndexOf(1,-9), [NaN].lastIndexOf(NaN)].join()",
+             "0,0,-1,-1,2,-1,-1");
+    CHECK_JS("var a=[1,2,3,4]; var r=a.fill(0,1,3); (r===a)+'|'+a.join()", "true|1,0,0,4");
+    CHECK_JS("[[1,2,3].fill(7).join(), [1,2,3].fill(7,-1).join(), [1,2,3].fill(7,1,-1).join(),"
+             "[1,2,3].fill(7,5).join(), [1,2,3].fill(7,2,1).join(), [].fill(7).length].join('|')",
+             "7,7,7|1,2,7|1,7,3|1,2,3|1,2,3|0");
+    CHECK_JS("var o={}; var a=[0,0].fill(o); (a[0]===o)+','+(a[1]===o)", "true,true");
+    CHECK_JS(THROWS("Object.freeze([1,2]).fill(0);"), "TypeError");
+    CHECK_JS("['a','b','c'].reduceRight(function(s,x){return s+x})+'|'+"
+             "['a','b'].reduceRight(function(s,x,i){return s+x+i},'>')+'|'+[].reduceRight(function(){},'e')",
+             "cba|>b1a0|e");
+    CHECK_JS(THROWS("[].reduceRight(function(){});"), "TypeError");
+    CHECK_JS(THROWS("[1].reduceRight(5);"), "TypeError");
+    CHECK_JS("[[1,2,3,4,5].copyWithin(0,3).join(), [1,2,3,4,5].copyWithin(1,0,3).join(),"
+             "[1,2,3,4,5].copyWithin(-2,0).join(), [1,2,3,4,5].copyWithin(0,1,-1).join(),"
+             "[1,2,3].copyWithin(9,0).join(), [1,2,3].copyWithin(0,0).join()].join('|')",
+             "4,5,3,4,5|1,1,2,3,5|1,2,3,1,2|2,3,4,4,5|1,2,3|1,2,3");
+    CHECK_JS(THROWS("Object.freeze([1,2]).copyWithin(0,1);"), "TypeError");
+    // Array.prototype is an object; its read-only methods take array-likes.
+    CHECK_JS("(typeof Array.prototype)+','+(typeof Array.prototype.map)+','+(Array.prototype===Array.prototype)+','+"
+             "(Array.prototype.constructor===Array)+','+([] instanceof Array)",
+             "object,function,true,true,true");
+    CHECK_JS("Array.prototype.map.call({length:2,0:1,1:2}, function(x){return x*2}).join()", "2,4");
+    CHECK_JS("Array.prototype.indexOf.call({length:3,0:'x',2:'y'}, 'y')+','+"
+             "Array.prototype.join.call({length:2,0:'p',1:'q'}, '-')+','+"
+             "Array.prototype.slice.call({length:0}).length+','+Array.prototype.slice.call({}).length",
+             "2,p-q,0,0");
+    CHECK_JS("function f(){ return Array.prototype.slice.call(arguments, 1).join() } f(1,2,3)", "2,3");
+    CHECK_JS("var n=0; Array.prototype.forEach.call({length:3,0:'a',1:'b',2:'c'}, function(){ n++ }); n", "3");
+    CHECK_JS("[].slice.call({0:'a',length:1})[0]", "a");
+    // concat takes its receiver as one element unless it is an array.
+    CHECK_JS("var o={length:2,0:'a',1:'b'}; var r=Array.prototype.concat.call(o,[1],2); r.length+','+(r[0]===o)",
+             "3,true");
+    // The length converts like a number; a getter that throws ends the call.
+    CHECK_JS("[{length:'2'},{length:1.9},{length:NaN},{length:null},{length:'x'}]"
+             ".map(function(o){return Array.prototype.slice.call(o).length}).join()",
+             "2,1,0,0,0");
+    CHECK_JS(THROWS("Array.prototype.slice.call({length: Infinity});"), "RangeError");
+    CHECK_JS(THROWS("Array.prototype.slice.call({get length(){ throw new TypeError('x') }});"), "TypeError");
+    // The methods that change their receiver still want a real array.
+    CHECK_JS(THROWS("Array.prototype.push.call({length:0}, 1);"), "TypeError");
+    CHECK_JS(THROWS("Array.prototype.fill.call({length:2}, 1);"), "TypeError");
+    CHECK_JS(THROWS("Array.prototype.sort.call({length:2,0:2,1:1});"), "TypeError");
+    CHECK_JS(THROWS("Array.prototype.slice.call(null);"), "TypeError");
+    CHECK_JS(THROWS("Array.prototype.slice.call(5);"), "TypeError");
+    // A length a page made up is refused before anything is copied.
+    CHECK_JS(THROWS("Array.prototype.slice.call({length: 1e9});"), "RangeError");
+    CHECK_JS(THROWS("Array.prototype.slice.call({length: 16777216});"), "RangeError");
+    CHECK_JS_ERR("Array.prototype.slice.call({length: 16777215});", ErrorCode::Timeout);
+    CHECK_JS("var n=0; Array.prototype.forEach.call({length:-1,0:'a'}, function(){ n++ }); n", "0");
+    CHECK_JS_ERR("var big={length:100000}; for(;;) Array.prototype.indexOf.call(big, 1);", ErrorCode::Timeout);
+    // A page's own additions to Array.prototype are found on arrays.
+    CHECK_JS("Array.prototype.last = function(){ return this[this.length-1] }; [1,2,3].last()+','+typeof [].last",
+             "3,function");
+    CHECK_JS("Array.prototype.zz = 7; var a=[1]; a.zz+','+a.hasOwnProperty('zz')+','+Object.keys(a).join()",
+             "7,false,0");
+}
+
+// The RegExp matcher needs about 80 KB of script memory once per page. When
+// they are not there the result is unknown: an error, never "no match". The
+// text fills the 1 MiB arena a little further on each round.
+void TestRegExpWithoutMemory()
+{
+    u32 found = 0;
+    u32 outOfMemory = 0;
+    for (u32 fill = 8000; fill <= 256000; fill += 8000)
+    {
+        char src[256];
+        std::snprintf(src, sizeof(src), "var p='x'.repeat(8), a=[p.repeat(32000), p.repeat(%u)]; /z/.test('xz')",
+                      fill / 8u);
+        char resBuf[64] = {};
+        char conBuf[64] = {};
+        Result<void> r =
+            JsEvalToString(src, static_cast<u32>(core::StrLen(src)), resBuf, sizeof(resBuf), conBuf, sizeof(conBuf));
+        if (r.has_value() && core::StrEqual(resBuf, "true"))
+        {
+            ++found;
+        }
+        else if (!r.has_value() && r.error() == ErrorCode::OutOfMemory)
+        {
+            ++outOfMemory;
+        }
+        else
+        {
+            std::fprintf(stderr, "FAIL: RegExp with %u bytes filled: \"%s\" err=%u\n", fill, resBuf,
+                         r.has_value() ? 0u : static_cast<unsigned>(r.error()));
+            ++g_failures;
+        }
+    }
+    if (found == 0 || outOfMemory == 0)
+    {
+        std::fprintf(stderr, "FAIL: RegExp memory rounds found=%u oom=%u\n", found, outOfMemory);
+        ++g_failures;
+    }
+}
+
 int main()
 {
     TestJson();
@@ -909,6 +1145,9 @@ int main()
     TestDecimals();
     TestCoreGlobals();
     TestArgumentsAndSelfName();
+    TestCollections();
+    TestArrayPrototype();
+    TestRegExpWithoutMemory();
 
     if (g_failures != 0)
     {

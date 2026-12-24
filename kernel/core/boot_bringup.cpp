@@ -7,6 +7,7 @@
 #include "util/crc32.h"
 #include "util/bmp.h"
 #include "util/saturating.h"
+#include "util/soft_double.h"
 #include "util/soft_float.h"
 #include "util/datetime.h"
 #include "util/deflate.h"
@@ -969,6 +970,7 @@ __attribute__((no_stack_protector, noinline)) void BootBringupEarly(duetos::u32 
     DUETOS_BOOT_SELFTEST(duetos::util::SaturatingSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::util::vt::VtParserSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::core::Sf32SelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::core::Sf64SelfTest());
     DUETOS_BOOT_SELFTEST(duetos::arch::RaplSelfTest());
     // CpuFreqSelfTest deliberately runs later, with the sensor probes,
     // because it now asserts an invariant on a LIVE reading and the

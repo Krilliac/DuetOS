@@ -144,6 +144,8 @@ if(CMAKE_BUILD_TYPE STREQUAL "Debug")
         crypto/pbkdf2.cpp
         crypto/hmac.cpp
         crypto/sha256.cpp
+        util/soft_double.cpp
+        util/soft_double_text.cpp
         acpi/aml_eval.cpp
         APPEND PROPERTY COMPILE_OPTIONS -O2
     )
@@ -159,10 +161,14 @@ if(CMAKE_BUILD_TYPE STREQUAL "Debug")
         web/css_ua.cpp
         web/css_values.cpp
         web/js/builtins.cpp
+        web/js/collections.cpp
         web/js/convert.cpp
+        web/js/coroutine.cpp
+        web/js/date_text.cpp
         web/js/engine.cpp
         web/js/interp.cpp
         web/js/lexer.cpp
+        web/js/number.cpp
         web/js/object.cpp
         web/js/parser.cpp
         web/js/promise.cpp

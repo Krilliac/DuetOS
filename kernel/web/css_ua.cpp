@@ -31,6 +31,9 @@ constexpr const char* kUserAgentCss =
     "section, article, header, footer, nav, main, aside, figure, hr,"
     "form, pre { display: block; }"
     "head, title, script, style, meta, link, template { display: none; }"
+    // GAP: beats an author rule that names only the element (`div { display:
+    // flex }`), because specificity counts before origin -- revisit with origins.
+    "[hidden] { display: none; }"
     "table { display: table; }"
     "thead { display: table-header-group; }"
     "tbody { display: table-row-group; }"

@@ -361,7 +361,8 @@ void TestSymbolToPrimitiveAndCoercion()
              "TypeError");
 
     // Date.prototype[@@toPrimitive]: default hint -> string, number hint -> epoch ms.
-    CHECK_JS("let d = new Date(0); (d + '') + '|' + (+d) + '|' + (d - 0);", "1970-01-01T00:00:00.000Z|0|0");
+    CHECK_JS("let d = new Date(0); (d + '') + '|' + (+d) + '|' + (d - 0);",
+             "Thu Jan 01 1970 00:00:00 GMT+0000 (Coordinated Universal Time)|0|0");
 
     // Single ToPropertyKey coercion in obj[key]++, obj[key] += v, and { [key]: val } order.
     CHECK_JS("let calls = 0; "

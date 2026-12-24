@@ -729,8 +729,114 @@ void TestJsRegExpLookaroundBackrefAndReDoS()
         }
     }
 
-    // 4e. Catastrophic `(a+)+b` inside JsEval terminates cleanly (returns false via per-call cap).
-    CHECK_JS("/(a+)+b/.test('aaaaaaaaaaaaaaaaaaaaaaaaaaaa!');", "false");
+    // 4e. Catastrophic `(a+)+b` inside JsEval ends at the per-call cap, with an error that can be caught.
+    CHECK_JS("try { /(a+)+b/.test('aaaaaaaaaaaaaaaaaaaaaaaaaaaa!') } catch (e) { e.name }", "RangeError");
+}
+
+// 4f. A repeated single character is matched however often it repeats, and a
+//     search that runs out of room says so (js-regexp-512-repeat).
+void TestJsRegExpLongRepeat()
+{
+    CHECK_JS("/^\\w+$/.test('a'.repeat(600))", "true");
+    CHECK_JS("var m=/a+/.exec('a'.repeat(600)); m[0].length+','+m.index", "600,0");
+    CHECK_JS("('<b '+'x'.repeat(600)+'>hi').replace(/<[^>]*>/g,'')", "hi");
+    CHECK_JS("[511,512,513,20000].map(function(n){ var s='a'.repeat(n);"
+             "return [/^a*$/.test(s), /^.+$/.test(s), /^[a-c]+$/.test(s), /^a*?$/.test(s), /a+b/.test(s)].join() "
+             "}).join('|')",
+             "true,true,true,true,false|true,true,true,true,false|true,true,true,true,false|true,true,true,true,false");
+    // Characters are given back one at a time, and only down to the minimum.
+    CHECK_JS("/^(a+)(a{3})$/.exec('a'.repeat(700)).slice(1).map(function(t){return t.length}).join()", "697,3");
+    CHECK_JS("/^(a{2,})(a+)$/.exec('a'.repeat(700)).slice(1).map(function(t){return t.length}).join()", "699,1");
+    CHECK_JS("/^a+a{3}$/.test('aaa')+','+/^a+a{3}$/.test('aaaa')+','+/^a{2,}a$/.test('aa')", "false,true,false");
+    CHECK_JS("('k: '+'v'.repeat(900)+';').replace(/^(\\w+): (.*);$/, '$2').length", "900");
+    CHECK_JS(
+        "'x'.repeat(300).split(/x{100}/).length+','+(' '.repeat(800)+'t'+' '.repeat(800)).replace(/^\\s+|\\s+$/g,'')",
+        "4,t");
+    // Lazy forms take the minimum first and grow up to the maximum.
+    CHECK_JS(
+        "var s='a'.repeat(600)+'b'; [/a+?/.exec(s)[0].length, /a*?/.exec(s)[0].length, /^a+?b/.exec(s)[0].length,"
+        "/^a*?b/.exec(s)[0].length, /a{2,4}?/.exec(s)[0].length, /^a{2,4}?b/.test(s), /a{2,4}?b/.exec(s).index].join()",
+        "1,0,601,601,2,false,596");
+    // Counted forms.
+    CHECK_JS(
+        "var s='a'.repeat(600); [/^a{600}$/.test(s), /^a{601}/.test(s), /^a{0,599}$/.test(s), /^a{0,600}$/.test(s),"
+        "/^a{600,}$/.test(s), /^a{601,}$/.test(s), /a{0}/.exec(s)[0].length, /a{0,0}/.exec(s)[0].length,"
+        "/^a?$/.test(''), /^a?a$/.test('a'), /^a??a/.exec('aa')[0], /^a{1}$/.test('a')].join()",
+        "true,false,false,true,true,false,0,0,true,true,a,true");
+    // With `u`, whole characters are taken and given back.
+    CHECK_JS("var s='\\u{1F600}'.repeat(600); [/^\\u{1F600}+$/u.test(s), /^.+$/u.test(s), /^[^x]+$/u.test(s),"
+             "/^\\p{L}+$/u.test('\\u00e9'.repeat(600)), /^(.+)(..)$/u.exec(s)[2].length].join()",
+             "true,true,true,true,4");
+    CHECK_JS("var m=/^(.+)(..)$/u.exec('a\\u00e9\\u4e2d\\u{1F600}z\\u00fc'); m[1]+'|'+m[2]",
+             "a\xC3\xA9\xE4\xB8\xAD\xF0\x9F\x98\x80|z\xC3\xBC");
+    CHECK_JS("var m=/^(\\xe9+)(\\xe9)/.exec('\\xe9'.repeat(600)); m[1].length+','+m[2].length", "599,1");
+    // Inside a lookbehind the repeat runs towards the start.
+    CHECK_JS("var s='a'.repeat(600)+'b'; [/(?<=^a+)b/.test(s), /(?<=^a+?)b/.test(s), /(?<=(a{1,3}))b/.exec(s)[1],"
+             "/(?<=(a{1,3}?))b/.exec(s)[1], /(?<=^a{601,})b/.test(s), /(?<!^a+)b/.test(s)].join()",
+             "true,true,aaa,a,false,false");
+    CHECK_JS("var m=/(?<=^(..)(.+))b/u.exec('a\\u00e9\\u4e2d\\u{1F600}b'); m[1]+'|'+m[2]",
+             "a\xC3\xA9|\xE4\xB8\xAD\xF0\x9F\x98\x80");
+    // A repeat of a longer group still needs one saved position per round. When
+    // they run out the answer is unknown, and that is an error, not a miss.
+    CHECK_JS("/^(?:ab)+$/.test('ab'.repeat(200))", "true");
+    CHECK_JS("var r=[]; ["
+             "function(s){ return /^(?:ab)+a/.test(s) }, function(s){ return /(?:ab)+ab/.exec(s).index },"
+             "function(s){ return s.replace(/(?:ab)*a/g,'') }, function(s){ return s.match(/(?:ab)+a/) },"
+             "function(s){ return s.split(/(?:ab)+a/) }, function(s){ return s.search(/(?:ab)+a/) }"
+             "].forEach(function(f){ try { r.push(f('ab'.repeat(6000))) } catch (e) { r.push(e.name) } }); r.join()",
+             "RangeError,RangeError,RangeError,RangeError,RangeError,RangeError");
+    // An optional round that matches nothing does not count (ECMA-262
+    // RepeatMatcher step 2.b), and every round starts with fresh captures.
+    CHECK_JS(
+        "function j(m){ return m.map(function(x){ return x===undefined ? '~' : x }).join() }"
+        "[j(/([ab]*)?c/.exec('c')), j(/(a?\?){0,2}/.exec('aa')), j(/(?:.*?)?/.exec('ab')), j(/(a?){0,2}b/.exec('ab')),"
+        "j(/(?:(a)|b){2}/.exec('ab')), j(/(?:(a)|b){1,2}/.exec('ab')), j(/(?:(a)|b){2,}/.exec('aab')),"
+        "j(/(?:(a)|(b)){3}/.exec('aba')), j(/(?:ab){0,2}?c/.exec('ababc')), j(/(?<=(a?){0,2})c/.exec('c')),"
+        "j(/((a)|b)?/.exec('b'))].join('|')",
+        "c,~|aa,a|a|ab,a|ab,~|ab,~|aab,~|aba,a,~|ababc|c,~|b,b,~");
+    // Ending a {n,m} repeat early ends it: a later optional round never runs
+    // without the ones before it. A lazy repeat then tries its answers in order,
+    // and a greedy one does not try the same split again and again.
+    CHECK_JS(
+        "[/^(a|a*.{2,}?){1,3}?c/.exec('a aaaaca')[1], /^(?:(a|ab)(c|bcd)?){0,2}?$/.exec('abcd').join(),"
+        "/^(?:(?:ab){0,30}c|ab)/.exec('ab'.repeat(15)+'!')[0], /^(?:(a)|b){1,30}!/.exec('ab'.repeat(12)+'!').join(),"
+        "/(?<=^(?:ab|a|b){0,20}?)!/.test('ab'.repeat(8)+'!')].join('|')",
+        "aaa|abcd,a,bcd|ab|abababababababababababab!,|true");
+    // Ordinary patterns with a repeated group, on texts that used to need more
+    // saved positions than there were.
+    CHECK_JS("var s='\"'+'x'.repeat(20000)+'\\\\\"y\"'; [/\"(?:[^\"\\\\]|\\\\.)*\"/.exec(s)[0].length, "
+             "/^(?:\\w+\\s*)+$/.test('word '.repeat(1500)), /^(?:[^,]*,)*[^,]*$/.test('abc,'.repeat(1500)), "
+             "/(?:ab)+/.exec('ab'.repeat(20000))[0].length, /^(?:ab)+$/.test('ab'.repeat(20000)), "
+             "/(\\w+\\s*)*/.exec('ab '.repeat(5000))[1]].join()",
+             "20005,true,true,40000,true,ab ");
+    CHECK_JS(
+        "var s='ab'.repeat(1000)+'c'; [/(?:ab)+?c/.exec(s).index, /^(?:a|b)*c/.test(s), /^(?:(a)|(b))*c/.exec(s)[2],"
+        "/(?=(?:ab)+c)a/.exec(s).index, /(?<=^(?:ab)+)c/.exec(s.slice(-201)).index].join()",
+        "0,true,b,0,200");
+    // A run that led nowhere is not tried again from each of its characters.
+    CHECK_JS(
+        "var b=' '.repeat(20000); [/\\s+$/.test(b+'x '), /\\s+$/.exec(b+'x  ').index, /\\s*x/.exec('y'+b+'x').index,"
+        "/a+b/.test('a'.repeat(20000)), / {2,3}x/.exec('     x').index, /a{2,}b/.exec('ab aab').index,"
+        "/(a+)\\1b/.exec('aaab')[0], /(a+)b/.exec('aaacaab')[1], /a*/.exec('baa')[0].length,"
+        "/^a+b/m.exec('aa\\naab').index, /\\u00e9+x/u.exec('\\u00e9\\u00e9y\\u00e9x').index].join()",
+        "true,20001,1,false,2,3,aab,aa,0,3,3");
+    // More than four levels of optional groups clear their captures too.
+    CHECK_JS("/((((((a)?)?)?)?)?)?b/.exec('b').map(t=>t===undefined?'~':t).join()+'|'+"
+             "/((((((a)*)*)*)*)*)*b/.exec('aab').map(t=>t===undefined?'~':t).join()",
+             "b,~,~,~,~,~,~|aab,aa,aa,aa,aa,aa,a");
+    // Large counts: of one character without a limit; a pattern over the size
+    // limit is an error that can be caught.
+    CHECK_JS("var s='a'.repeat(5000); [/^.{1,5000}$/.test(s), /^.{1,4999}$/.test(s), /^a{5000}$/.test(s), "
+             "/a{5001}/.test(s), new RegExp('^(?:ab){300}$').test('ab'.repeat(300)), "
+             "new RegExp('^(?:(a)|b){250}$').exec('ab'.repeat(125))[1]].join()",
+             "true,false,true,false,true,");
+    CHECK_JS("try { new RegExp('(?:abc){3000}') } catch (e) { e.name }", "RangeError");
+    // Backtracking without end has no answer either: an error, not a miss.
+    CHECK_JS(
+        "[()=>/(a+)+b/.test('a'.repeat(3000)), ()=>/^(a+)+$/.test('a'.repeat(600)+'!'),"
+        "()=>/a*b|<script>/.test('a'.repeat(3000)+'<script>'), ()=>/a*b|<script>/.test('a'.repeat(500)+'<script>')]"
+        ".map(f=>{ try { return f() } catch (e) { return e.name } }).join()",
+        "RangeError,RangeError,RangeError,true");
 }
 
 // =========================================================================
@@ -784,6 +890,7 @@ int main()
     TestFlexOrderAndAlignContentDepth();
     TestInlineImageReplacedElements();
     TestJsRegExpLookaroundBackrefAndReDoS();
+    TestJsRegExpLongRepeat();
     TestJsSymbolToPrimitiveDepth();
 
     // Preserve 100% of existing boot selftest batteries.

@@ -529,7 +529,9 @@ void TestNumbersFromLongText()
         {"+('0.'+'0'.repeat(400)+'5') === 0;", "true"},
         {"[+('1'.repeat(30)) > 1e29, +('1'.repeat(30)) < 1.2e29, +('1'.repeat(39)) < Infinity].join();",
          "true,true,true"},
-        {"parseInt('1'.repeat(400)) === 9007199254740992;", "true"},
+        {"[parseInt('1'.repeat(400)), parseInt('1'.repeat(300)), parseInt('1'.repeat(400), 2) === 2 ** 400 - "
+         "1].join();",
+         "Infinity,1.1111111111111112e+299,true"},
         {"[parseInt('  -42px'), parseInt('0x1F'), parseInt('z',36), parseInt('') === parseInt('')].join();",
          "-42,31,35,false"},
         {"[parseFloat('  3e2abc'), parseFloat('.') === parseFloat('.')].join();", "300,false"},

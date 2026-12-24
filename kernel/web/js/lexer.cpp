@@ -661,7 +661,8 @@ bool ScanNumber(Scanner& sc, Token& t, const char*& err)
     {
         if (!ScanDigits(sc, 10, separated, err))
             return false;
-        if (sc.Peek() == '.' && (IsDigit(sc.Peek(1)) || sc.pos == start))
+        // `1.` is a whole number, so `1..toFixed()` and `[1.,2]` read as such.
+        if (sc.Peek() == '.')
         {
             isFloat = true;
             sc.Adv();

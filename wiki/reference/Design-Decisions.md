@@ -16402,7 +16402,7 @@ A slot owned when the reprogram runs aborts the re-init; its ownership is never 
 
 The JS engine allocates from one bump arena with no garbage collector, so before DP-13 every closure call's Env, arguments and temporaries stayed allocated until the eval ended. About 3,000 calls exhausted a 256 KiB tab arena. Each closure call on the iterative `Call` frame path now runs in an arena scope (`kernel/web/js/arena.h`). The scope is rewound on return only when the arena can show that no pointer into it survives:
 - **Write barrier:** `Arena::NoteMutation` in the `object.cpp` container primitives and the few direct writers. A store into a container older than the scope keeps the scope.
-- **Host code:** `Arena::Poison` at host callbacks and host property hooks keeps this scope and every enclosing one.
+- **Host code:** `Arena::Poison` at host callbacks and host property hooks keeps this scope and every enclosing one. Since 2026-12-23 a callback or host kind can opt out (`JsFunction::hostNotes`, `HostKindNotes`) and note what it keeps itself; the DOM binding does, and one timer callback or event dispatch is a turn (`Arena::TurnBegin`) that is released when nothing was kept. Poisoning at every DOM call had made each tick and click permanent, which ended page scripting after some hundreds of them. See [Web Engine](../kernel/Web-Engine.md#js-arena-call-scopes-dp-13).
 - **Pinned allocations:** `Arena::Pin` on the frame stack, the argument stack and the RegExp scratch. A release never rewinds below the pin watermark.
 - **Results:** a returned object, function or symbol anywhere in the scope's range `[mark, Used())` keeps the scope, even below the pin watermark. A pin taken partway through a call can leave a result below the pin while the property tables and strings written into it afterwards sit above it. A first review cycle caught exactly that use-after-free in a check that only looked at the releasable range. A returned string is moved down to the new top. An abrupt exit keeps the scope.
 
@@ -18189,7 +18189,7 @@ Rejected:
 
 ### Web engine: native Promise and a microtask queue, drained by the embedder (2026-12-20, L22-web-engine)
 
-`Promise` is a native object (`JsHostKind::Promise`, `kernel/web/js/promise.cpp`), not a JS prelude: an AST node costs about 170 bytes against a 256 KiB tab arena, so a prelude would not fit. Settling a promise turns its reactions into `Microtask` nodes on a FIFO owned by `Interp` (at most 4096 queued, drained nodes go to a free list). The embedder drains the queue at a checkpoint: the end of `JsEval`, the end of `JsDomContextRunScript` (so also `JsRunOnDocument`), after EVERY timer callback in `JsDomContextRunTimers` (the HTML microtask checkpoint) and after each host event dispatch. Each drained job costs one step from `Interp::stepBudget`, so a self-requeueing chain ends with Timeout and keeps its remaining jobs for the next checkpoint. Enqueue calls `Arena::Poison()` and reaction or value writes call `NoteMutation`, so DP-13 call scopes never rewind live promise state.
+`Promise` is a native object (`JsHostKind::Promise`, `kernel/web/js/promise.cpp`), not a JS prelude: an AST node costs about 170 bytes against a 256 KiB tab arena, so a prelude would not fit. Settling a promise turns its reactions into `Microtask` nodes on a FIFO owned by `Interp` (at most 4096 queued, drained nodes go to a free list). The embedder drains the queue at a checkpoint: the end of `JsEval`, the end of `JsDomContextRunScript` (so also `JsRunOnDocument`), after EVERY timer callback in `JsDomContextRunTimers` (the HTML microtask checkpoint) and after each host event dispatch. Each drained job costs one step from `Interp::stepBudget`, so a self-requeueing chain ends with Timeout and keeps its remaining jobs for the next checkpoint. Enqueue calls `Arena::RetainForTurn()` (`Poison()` outside a host turn) and reaction or value writes call `NoteMutation`, so DP-13 call scopes never rewind live promise state.
 
 Rejected:
 - A JS prelude implementing Promise: too large for the tab arena.
@@ -21679,6 +21679,181 @@ Rejected:
 - Caching digests of files by path or modification time: a later write could reuse an old verdict.
 - Demoting the lines to debug level only: debug kernels print that level, so the cost stays.
 - Skipping crash lines in log tools by a word such as "expected": it hides real panics. Only complete known lines are skipped.
+
+## 2026-12-23: page scripts compute binary64 in integer code (w-js-lang)
+
+- **Decision:** a JavaScript Number is an IEEE-754 binary64 computed by
+  `kernel/util/soft_double.{h,cpp}` (`Sf64`), which uses general registers
+  only. `JsValue` keeps integers up to 2^53 as `i64` (a fast path, one stored
+  form per number) and everything else as `Sf64`.
+- **Why:** numbers were a 32-bit soft float: `'' + 0.05` printed `0.049999`,
+  `1e10` printed `2147483647` and `Math.floor(Date.now() / 1000)` was off by
+  about two minutes. ECMA-262 defines every Number as a binary64.
+- **Cost:** an add or multiply is some tens of integer instructions; decimal
+  text of a fraction and the elementary functions are charged to the step
+  budget as 4 steps (`kNumberTextItems`, `kElementaryFnItems`). The slowest
+  call (text that needs exact big-number work) uses about 2 KiB of stack.
+- **Proof:** `tests/host/test_soft_double.cpp` compares every operation bit for
+  bit with the host's `double` over random and edge operands,
+  `tests/host/test_web_js_numbers.cpp` holds the ECMAScript vectors, and
+  `Sf64SelfTest` runs one vector per operation at boot with the kernel's flags.
+
+Ruled out:
+
+- Hardware `double` between `KernelSimdBegin` and `KernelSimdEnd`: a section
+  turns preemption off and may only call the routines of `kernel_simd.S`, while
+  a script runs for up to its whole step budget and calls into the DOM, the
+  arena and the network. Number code would have to enter a section per
+  operation (about 0.6 us each, more than the integer code costs).
+- Dropping `-mgeneral-regs-only` for `kernel/web/js`: already ruled out for
+  the kernel (2026-12-21, c-simd); the compiler could then use vector registers
+  in any inlined code.
+- Keeping binary32 with better printing (the first half of the backlog item):
+  it cannot fix a quotient or `toFixed` of a large price, because the bits are
+  already lost in the value.
+- An 80-bit or 128-bit intermediate type: results must be those of binary64,
+  and double rounding would change the last bit.
+- Revisit when: a profile shows number code as the cost of a real page, or the
+  scheduler saves vector state for kernel threads.
+
+## 2026-12-24: Date text is ECMA-262's, in UTC and en-US; Date.parse reads what the engine prints (w-js-lang)
+
+- **Decision:** `String(date)` is `Fri Mar 07 2025 15:04:05 GMT+0000
+  (Coordinated Universal Time)` and `toUTCString()` is `Fri, 07 Mar 2025
+  15:04:05 GMT`; before, both were the ISO form. `Date.parse` reads ISO 8601,
+  both forms above, month-name dates in any order and `m/d/yyyy`
+  (`kernel/web/js/date_text.h`). Text it does not know gives an invalid Date,
+  never 1 January 1970.
+- **Why:** `new Date(other)` and `new Date('March 7, 2025')` gave the epoch, so
+  `isNaN(d)` checks passed on garbage, and a cookie's
+  `expires=` + `d.toUTCString()` was not an HTTP date.
+
+Ruled out:
+
+- Imitating the legacy guesses of one browser (`'March 7'` is the year 2001
+  in V8, `'1:60'` is two o'clock): ECMA-262 leaves them open and pages do not
+  rely on them. Such text is an invalid Date.
+- Keeping the ISO form for `toString`: `Date.parse(d.toString())` worked, but
+  pages show that text to people and cut it by position.
+- A time-zone table and locales: one zone and one locale until something needs
+  more (GAP in `date_text.h`).
+
+## 2026-12-24: generators and async functions move their frames off the shared stack (w-js-lang)
+
+- **Decision:** a `function*` or `async` body is a coroutine
+  (`kernel/web/js/coroutine.h`). While it runs it uses the interpreter's one
+  frame stack and one argument stack like any call. At `yield` / `await` its
+  frames and half-collected call arguments are copied into a block the
+  coroutine owns, and copied back by `next()` or by the promise reaction.
+  `await v` is `PromiseSubscribe(v)`; `generator.return()` unwinds the body
+  with a private value that runs `finally` blocks and that no `catch` sees.
+- **Why:** a script that contained `async`, `await` or `function*` anywhere
+  was refused as a whole, so the unrelated menu code in the same file did not
+  run either. Most current sites ship such code.
+- **Memory rule (DP-13):** a suspended body holds pointers that no open call
+  scope recorded. A suspend therefore counts as a mutation of the coroutine
+  (`Arena::NoteMutation(co)`), after the loop scopes of the copied frames were
+  closed with `ScopeAbandon`. A caller scope that began after the generator was
+  made is kept; a function that makes, drains and drops a generator is released
+  as before. The cost: a loop in the body that suspends keeps each pass; the
+  page arena is the bound, and `OutOfMemory` ends the script.
+- **Iteration:** `for-of`, spread and destructuring resume a generator directly
+  when its `next` is the built-in one, without a `{ value, done }` object.
+- **Proof:** `tests/host/test_web_js_coroutines.cpp` (built with
+  `DUETOS_JS_ARENA_POISON_RELEASE`, so released memory is overwritten), with
+  V8's results as the expected text.
+
+Ruled out:
+
+- A native stack per coroutine: kernel stacks are a scarce fixed pool, and a
+  hostile page could hold thousands of suspended bodies.
+- Rewriting each body into a state machine in the parser: every statement
+  kind (try/finally, labelled loops, destructuring) would need a second
+  lowering; the interpreter already keeps all state in explicit frames.
+- A cap on what may be pending at a `yield`: `f(...list, yield)` is legal at any
+  length. The move is charged to the step budget by the byte instead; free, one
+  script could hold the desktop for a minute.
+- A count limit on live coroutines: without a collector a generator that is
+  dropped half way would count for ever, and pages drop them routinely.
+- Deferring the first run of an async body to a microtask to avoid native
+  re-entry: ECMA-262 runs it up to the first `await` synchronously and pages
+  depend on that order. Nesting is bounded by `kMaxNativeReentry` instead.
+- Revisit when: a page needs async generators or `for await`, or arena
+  growth around long generator loops shows up on a real page.
+
+## 2026-12-24: an event handler is a listener slot, compiled on the first event (w-js-lang)
+
+- **Decision:** `el.onclick = f` and `onclick="..."` share the listener table:
+  one `Listener` marked `handler` per node and type, whose function is replaced
+  in place. `DispatchEvent` compiles the attributes on the event's path before
+  it walks (`CompileHandlersOnPath`). Code that wants to skip an event nobody
+  listens for must call that first, or it skips the attributes.
+- **Why:** order among listeners, `stopPropagation` and the table's cap then
+  need no second path. Most pages carry handlers that never run; compiling at
+  parse time would spend the 256 KiB script arena on them.
+
+Ruled out:
+
+- A second table for handlers: dispatch would have to merge two orders.
+- Compiling when the page is parsed (see above).
+
+## 2026-12-24: `s += x` appends in place only while the variable is the string's sole reference
+
+Lane w-js-core, backlog item js-string-append-quadratic. Building markup with
+`html += row` cost quadratic memory in the collector-less JS arena. A
+`name += expr` statement now appends behind the variable's text while
+`JsString::owned` says that the variable's slot is the only reference
+(`EnvAppendString`, `kernel/web/js/object.cpp`); reading the variable ends
+that. See "Building a string with `+=`" in [Web Engine](../kernel/Web-Engine.md).
+
+Ruled out:
+
+- Letting two string headers share one buffer (append behind the left operand
+  whenever it ends at the buffer's used end). The shorter header loses its NUL
+  terminator, and `JsString::data` is read as a C string in many places: DOM
+  attribute names, error messages, and the privileged binding's path
+  arguments, which would then see a longer path than the script holds.
+- A rope or a lazily flattened string: every reader of `data` would have to
+  flatten first, in files of several lanes.
+- Reference counts on strings: `JsValue` is copied bitwise everywhere.
+
+## 2026-12-24: Map and Set are native, with prototypes built on first use
+
+Lane w-js-core, backlog item js-map-set-missing. `Map`, `Set`, `WeakMap` and
+`WeakSet` are one native hash table (`kernel/web/js/collections.cpp`), not a
+script prelude. See "Map and Set" in [Web Engine](../kernel/Web-Engine.md).
+
+Ruled out:
+
+- Installing the four prototypes with the other builtins: about 8 KiB of every
+  tab's 256 KiB script memory for methods most pages never call. Only the four
+  constructors are installed; `CollectionPrototype` builds the rest on demand.
+  A further builtin with many methods should do the same.
+- Replacing the table on `clear()` and when it fills, with forwarding numbers
+  for the iterators under way (the first version): a page that empties a map on
+  every timer tick was out of script memory after 400 ticks. Entries carry an
+  insertion number instead, so they can move in place.
+- Hashing strings by their bytes: two encodings of one UTF-16 text compare
+  equal (`EqualWtf8Bytes`), so the hash walks UTF-16 units.
+
+## 2026-12-24: a RegExp search without an answer is an error, not a miss (w-js-core)
+
+A pattern that ran out of saved positions or of steps, or a matcher that got no
+memory, used to report "no match". A page's own filter then lets through what
+it did not find. The first two are a catchable `RangeError` now, the third
+`OutOfMemory`. A repeated single character needs one saved position in all, and
+a repeated group none where its other branch fails at once, so ordinary
+patterns do not get there.
+
+Ruled out:
+
+- Dropping the start position and trying the next one: an earlier start could
+  still match, so the result can be a later and shorter match.
+- A larger saved-position stack: it already takes 78 KB of a tab's 256 KB
+  script memory. A position stores only the capture slots its pattern has.
+- Leaving the per-call step cap a miss, so that `(a+)+b` on a long text does not
+  end scripts (the first version): `/a*b|<script>/` reaches the cap at 1,000
+  characters, and a page's filter passed what stood behind them.
 
 ## 2026-12-24: a user's programs end with the user's turn at the desktop (OD-30, owner-choices)
 

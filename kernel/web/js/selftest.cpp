@@ -258,7 +258,7 @@ void JsSelfTest()
     // true for a fractional finite result.
     run(CheckCase("isFinite(42) + ',' + isFinite('x') + ',' + isFinite(3.5);", "true,false,true", nullptr));
     // 54. isFinite of an overflow-to-Infinity product is false.
-    run(CheckCase("isFinite(Math.pow(10, 40) * Math.pow(10, 40));", "false", nullptr));
+    run(CheckCase("isFinite(Math.pow(10, 200) * Math.pow(10, 200));", "false", nullptr));
     // 55. parseInt with an explicit radix argument.
     run(CheckCase("parseInt('ff', 16) + ',' + parseInt('1010', 2) + ',' + parseInt('777', 8);", "255,10,511", nullptr));
     // 56. parseInt auto-detects a 0x prefix when radix is omitted/0.
@@ -408,17 +408,16 @@ void JsSelfTest()
     }
 
     // ---- CRITICAL: a catastrophic-backtracking pattern must TERMINATE
-    // (degrade to no-match / a bounded answer), NOT hang the boot. The
+    // (with an error the page can catch), NOT hang the boot. The
     // explicit-stack VM + step budget guarantee this. The classic
     // exponential case `(a+)+$` on a long non-matching string would, with a
     // naive recursive matcher, both blow the kernel stack and run for an
-    // astronomical number of steps. Here it must return a concrete boolean
-    // within the budget. We don't assert WHICH boolean (a budget-exhausted
-    // search returns false by design); we assert it RETURNS at all and the
-    // eval does not error out / hang. ----
-    run(CheckCase("/(a+)+$/.test('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa!');", "false", nullptr));
+    // astronomical number of steps. A search that runs out of steps has no
+    // answer: "no match" would let a page's own filter pass what it missed. ----
+    run(CheckCase("try { /(a+)+$/.test('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa!') } catch (e) { e.name }", "RangeError",
+                  nullptr));
     // 72. a second pathological shape: nested optional star on a long run.
-    run(CheckCase("/(a*)*b/.test('aaaaaaaaaaaaaaaaaaaaaaaaaaaa');", "false", nullptr));
+    run(CheckCase("try { /(a*)*b/.test('aaaaaaaaaaaaaaaaaaaaaaaaaaaa') } catch (e) { e.name }", "RangeError", nullptr));
 
     // ---- CRITICAL: runaway loop must be killed by the step budget,
     // not hang the boot. Use a tiny budget so it returns fast. ----

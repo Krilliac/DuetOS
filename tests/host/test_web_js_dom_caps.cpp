@@ -173,6 +173,54 @@ const Case kChargedJs[] = {
      "var o={}; for(var i=0;i<2000;i++) o['k'+i]=1; function f(){ for(var k in o) return 1; }"
      "for(var i=0;i<10;i++) f(); console.log('ran');",
      ""},
+    // Work of a call that no step of the page's own code pays for.
+    {"yield with 2,496 arguments pending",
+     "for(var i=0;i<96;i++) a.push(i); var n=0; var one={value:1,done:false}; var end={done:true};"
+     "var many={[Symbol.iterator](){ return this; }, next(){ return n++<1500 ? one : end; }};"
+     "function* g(){ "
+     "Math.max(...a,...a,...a,...a,...a,...a,...a,...a,...a,...a,...a,...a,...a,...a,...a,...a,...a,...a,"
+     "...a,...a,...a,...a,...a,...a,...a,...a,yield* many); } for(const v of g()){} console.log('ran');",
+     ""},
+    {"apply with 4,000 items",
+     "a.length=4000; function f(){} for(var i=0;i<3000;i++) f.apply(null,a); console.log('ran');", ""},
+    {"4,000 bound arguments",
+     "a.length=4000; function f(){} var h=f.bind(null,...a); for(var i=0;i<3000;i++) h(); console.log('ran');", ""},
+    {"rest parameter of 4,000 items",
+     "a.length=4000; function f(...r){ return 1; } for(var i=0;i<1000;i++) f.apply(null,a); console.log('ran');", ""},
+    {"spread of a long string into a call",
+     "var s='x'.repeat(4000); for(var i=0;i<60;i++) isNaN(...s); console.log('ran');", ""},
+    {"string returned through 60 calls",
+     "var s='x'.repeat(8000); function r(n){ return n ? r(n-1) : s+s; } for(var i=0;i<100;i++) r(60);"
+     "console.log('ran');",
+     ""},
+};
+
+// Source text whose cost lies in what stands beside the code that runs.
+// `many` is repeated `count` times between `head` and `tail`; its `@` becomes a
+// name of its own each time.
+struct RepeatCase
+{
+    const char* label;
+    const char* head;
+    const char* many;
+    u32 count;
+    const char* tail;
+};
+const RepeatCase kChargedSource[] = {
+    {"await with 4,000 arguments pending",
+     "var a=[]; a.length=2000; async function f(){ for(var i=0;i<20;i++) Math.max(...a,...a", ",await 1", 40,
+     "); } f();"},
+    {"statements behind a return", "function f(){ return 1;", "q;", 2000, "} for(var i=0;i<5000;i++) f();"},
+    {"nested statements behind a return", "function f(){ return 1;", "if(q){}", 1000, "} for(var i=0;i<5000;i++) f();"},
+    {"statements behind a break", "for(var i=0;i<5000;i++){ l:{ break l;", "q;", 2000, "} }"},
+    {"string literal", "for(var i=0;i<8000;i++) '", "x", 20000, "';"},
+    {"template text", "for(var i=0;i<4000;i++) `${1}", "x", 20000, "`;"},
+    {"tagged template text", "function t(){ return 1; } for(var i=0;i<4000;i++) t`${1}", "x", 20000, "`;"},
+    {"class with many methods", "for(var i=0;i<300;i++){ class A{", "m(){}", 1000, "} }"},
+    {"new of a class with many methods", "class A{", "m(){}", 2000, "} for(var i=0;i<4000;i++) new A();"},
+    {"let bindings copied for each pass", "for(let i=0", ",@", 1000, ";i<4000;i++){}"},
+    {"lookup among many names", "var z0", ",@", 2000, "; function f(){ for(var i=0;i<6000;i++) zz; } var zz; f();"},
+    {"call with many parameters", "function f(p", ",@", 500, "){} for(var i=0;i<400;i++) f();"},
 };
 
 // Property lookups with page-made cost: long keys, long prototype chains and
@@ -239,9 +287,11 @@ struct ScanCase
 const ScanCase kDomScans[] = {
     {"contains up the parent chain", "var f=t.contains; for(var i=0;i<1000;i++) f.call(t,d);"},
     {"appendChild below the parent chain", "var f=d.appendChild; for(var i=0;i<1000;i++) f.call(d,x);"},
+    // The type has a listener (on another node): a dispatch of a type that
+    // nobody listens for no longer walks the chain at all.
     {"event through the parent chain",
      "function h(){} var a=w.addEventListener; for(var i=0;i<200;i++) a.call(w,'e'+i,h);"
-     "var m=document.getElementById('mid'); var f=m.dispatchEvent; for(var i=0;i<30;i++) f.call(m,'zz');"},
+     "var m=document.getElementById('mid'); var f=m.dispatchEvent; for(var i=0;i<30;i++) f.call(m,'e7');"},
     {"hasAttribute", "var f=w.hasAttribute; for(var i=0;i<1000;i++) f.call(w,'zz');"},
     {"getAttribute", "var f=w.getAttribute; for(var i=0;i<1000;i++) f.call(w,'zz');"},
     {"removeAttribute", "var f=w.removeAttribute; for(var i=0;i<1000;i++) f.call(w,'zz');"},
@@ -435,6 +485,20 @@ void RunChargedCases()
                            "a; }); return 1; } for(var i=0;i<5000;i++) f();",
                        kSmallBudget));
 
+    for (const RepeatCase& c : kChargedSource)
+    {
+        const auto source = [&c](u32 count)
+        {
+            std::string src = c.head;
+            for (u32 i = 0; i < count; ++i)
+                for (const char* p = c.many; *p != '\0'; ++p)
+                    src += *p == '@' ? "n" + std::to_string(i) : std::string(1, *p);
+            return src + c.tail;
+        };
+        ExpectOk(c.label, eval(source(1), kSmallBudget)); // the loop itself fits
+        ExpectCharged(c.label, eval(source(c.count), kSmallBudget));
+    }
+
     std::string html = "<html><body>";
     for (int i = 0; i < 3999; ++i)
         html += "<i></i>";
@@ -531,6 +595,103 @@ void TestStringOutOfMemory()
         Expect(duetos::core::StrEqual(g_console, "60000\n"), "attribute length", g_console);
         const Result<void> r = RunText(ctx, script);
         Expect(!r && r.error() == duetos::core::ErrorCode::OutOfMemory, "full script memory is reported", script);
+        JsDomContextDestroy(ctx);
+    }
+}
+
+// `s += x` as a statement appends in place when its variable holds the only
+// reference to the string (JsOwnedStr in object.h). Every case that makes a
+// second reference first must still see an immutable string.
+void TestStringAppend()
+{
+    const char* html = "<html><body><div id='box'></div></body></html>";
+    struct AppendCase
+    {
+        const char* label;
+        std::string script;
+        const char* want;
+    };
+    const std::string row(100, 'r');
+    const AppendCase cases[] = {
+        {"200 rows of 100 bytes fit in a tab's script memory",
+         "var s=''; for (var i=0;i<200;i++) s += '" + row +
+             "'; console.log(s.length, s.charAt(19999), s.charAt(20000)==='')",
+         "20000 r true\n"},
+        {"two strings made from one keep their own text", "var a='x'; var b=a+'y'; var c=a+'z'; console.log(b+c)",
+         "xyxz\n"},
+        {"a copy taken before an append keeps the old text",
+         "var s='a'; s+='b'; var t=s; s+='c'; s+='d'; console.log(t, s)", "ab abcd\n"},
+        {"an array element taken before an append keeps the old text",
+         "var s='a'; s+='b'; s+='c'; var arr=[s]; s+='d'; s+='e'; console.log(arr[0], s)", "abc abcde\n"},
+        {"a closure that read the variable keeps what it read",
+         "var s=''; function get(){ return s } s+='a'; s+='b'; var g=get(); s+='c'; console.log(g, s, get())",
+         "ab abc abc\n"},
+        {"an argument keeps its text while the callee's variable grows",
+         "function f(p){ p+='1'; p+='2'; return p } var s='a'; s+='b'; var r=f(s); s+='c'; console.log(r, s)",
+         "ab12 abc\n"},
+        {"a per-iteration binding keeps each iteration's text",
+         "var fs=[]; for (let s='a', i=0; i<3; i++) { s += i; s += '.'; fs.push(function(){ return s }) }"
+         "console.log(fs[0](), fs[1](), fs[2]())",
+         "a0. a0.1. a0.1.2.\n"},
+        {"the right-hand side may read the variable", "var s='a'; s+='b'; s += s; s += s; console.log(s)",
+         "abababab\n"},
+        {"the right-hand side may assign the variable", "var s='a'; s+='b'; s += (s='q', 'z'); s+='!'; console.log(s)",
+         "abz!\n"},
+        {"a call on the right may append to the variable: the text read first counts",
+         "var s='a'; s+='b'; function f(){ s+='z'; return 'y' } s += f(); s+='!'; console.log(s)", "aby!\n"},
+        {"the same when that append moves the text to a larger buffer",
+         "var s='a'; s+='b'; function f(){ for (var i=0;i<50;i++) s+='zz'; return 'y' } s += f(); console.log(s)",
+         "aby\n"},
+        {"an object on the right may append to the variable while it converts",
+         "var s='a'; s+='b'; s += { toString: function(){ s+='z'; return 'c' } }; s+='d'; console.log(s)", "abcd\n"},
+        {"an empty result on the right after such an append",
+         "var s='a'; s+='b'; var t; function f(){ s+='z'; t=s; s+='y'; return '' } s += f(); s+='c'; console.log(s, t)",
+         "abc abz\n"},
+        {"an object on the right may read the variable while it converts",
+         "var s='a'; s+='b'; var k; s += { toString: function(){ k = s; return 'c' } }; s+='d'; console.log(k, s)",
+         "ab abcd\n"},
+        {"numbers, booleans, null and undefined convert as with +",
+         "var s='n'; s+=1; s+=true; s+=null; s+=undefined; s+=1.5; s+=-0; console.log(s)", "n1truenullundefined1.50\n"},
+        {"a surrogate pair split over two appends is one code point",
+         "var s='x'; s+='\\uD83D'; s+='\\uDE00'; s+='y';"
+         "console.log(s.length, s.codePointAt(1), s === 'x\\uD83D\\uDE00y')",
+         "4 128512 true\n"},
+        {"length and indexing follow an append behind non-ASCII text",
+         "var s='\\u00E9'; s+='a'; s+='\\u00FC'; s+='b'; console.log(s.length, s.charAt(3), s.charCodeAt(2))",
+         "4 b 252\n"},
+        {"a function returns what it built",
+         "function build(n){ var s=''; for (var i=0;i<n;i++) s += 'ab'; return s }"
+         "var r=build(50), r2=build(3); console.log(r.length, r2, build(0) === '')",
+         "100 ababab true\n"},
+        {"empty pieces", "var s=''; s+=''; s+=''; var t='a'; t+=''; t+='b'; t+=''; console.log('['+s+']', t, t.length)",
+         "[] ab 2\n"},
+        {"a variable that was a number first", "var v=1; v+=1; v+='x'; v+='y'; v+=2; console.log(v)", "2xy2\n"},
+        {"an undeclared variable", "g1='a'; g1+='b'; g1+='c'; console.log(g1)", "abc\n"},
+        {"a property is appended to as before",
+         "var o={h:''}; for (var i=0;i<20;i++) o.h += 'ab'; var p=o.h; o.h+='!'; console.log(o.h.length, p.length)",
+         "41 40\n"},
+        {"text handed to the page is the text at that moment",
+         "var s='a'; s+='b'; var el=document.getElementById('box'); el.setAttribute('title', s); s+='c';"
+         "el.id=s; s+='d'; console.log(el.getAttribute('title'), el.id, s)",
+         "ab abc abcd\n"},
+    };
+    for (const AppendCase& c : cases)
+    {
+        Arena dom(g_dom, sizeof(g_dom));
+        Node* doc = nullptr;
+        JsDomContext* ctx = OpenPage(dom, html, doc);
+        const Result<void> r = RunText(ctx, c.script.c_str());
+        Expect(static_cast<bool>(r) && duetos::core::StrEqual(g_console, c.want), c.label, g_console);
+        JsDomContextDestroy(ctx);
+    }
+    // The buffer doubles until the script memory is full; then the fault is
+    // OutOfMemory, and the text built so far was never cut short or overrun.
+    {
+        Arena dom(g_dom, sizeof(g_dom));
+        Node* doc = nullptr;
+        JsDomContext* ctx = OpenPage(dom, html, doc);
+        const Result<void> r = RunText(ctx, "var s=''; for (;;) s += '0123456789abcdef';");
+        Expect(!r && r.error() == duetos::core::ErrorCode::OutOfMemory, "an endless append ends with OutOfMemory");
         JsDomContextDestroy(ctx);
     }
 }
@@ -720,6 +881,7 @@ int main()
     RunChargedCases();
     TestKeyEquality();
     TestStringOutOfMemory();
+    TestStringAppend();
     TestScriptSize();
     TestRemoveAttributeIsDrawn();
     if (g_failures != 0)

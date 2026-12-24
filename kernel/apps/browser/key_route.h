@@ -11,7 +11,9 @@
  *   - a focused text field gets the text keys; page shortcuts never fire there;
  *   - the start page has no one-letter shortcuts: typing starts an address;
  *   - a Ctrl chord never types its letter;
- *   - Esc stops a page load.
+ *   - Esc stops a page load;
+ *   - a page that listens for keys hears one before the browser acts on it,
+ *     but never a reserved chord and never what is typed into the browser.
  * browser.cpp carries the routes out (BrowserFeedKey / BrowserFeedChar). No
  * state, no allocation; callers hold CompositorLock like every key handler.
  */
@@ -26,6 +28,7 @@ struct BrowserKeyState
     bool listMode = false;         // the full-pane History / Bookmarks list
     bool startPage = false;        // a blank tab's start page is showing
     bool loading = false;          // a navigation is in flight
+    bool pageListens = false;      // the page has the keyboard and a keydown listener
 };
 
 enum class BrowserKeyRoute : duetos::u8
@@ -42,6 +45,7 @@ enum class BrowserKeyRoute : duetos::u8
     CopyPageUrl,    // Ctrl+C with no text field focused
     AssistantPaste, // Ctrl+V in the Assistant's question line
     StopLoad,       // Esc while a page loads
+    Page,           // offer it to the page's keydown listeners, then as Legacy
     Swallow,        // means nothing here; must not fall through and type a letter
 };
 
@@ -83,6 +87,9 @@ constexpr BrowserKeyRoute RouteBrowserKey(const BrowserKeyState& s, duetos::u16 
             return BrowserKeyRoute::Legacy;
         if (s.barFocused && caretKey)
             return BrowserKeyRoute::BarEdit; // Ctrl+Home / Ctrl+End act as Home / End
+        const bool browserFocus = s.barFocused || s.assistantFocused || s.listMode || s.startPage || s.loading;
+        if (s.pageListens && !browserFocus)
+            return BrowserKeyRoute::Page;
         return printable ? BrowserKeyRoute::Swallow : BrowserKeyRoute::Legacy;
     }
 
@@ -108,6 +115,10 @@ constexpr BrowserKeyRoute RouteBrowserKey(const BrowserKeyState& s, duetos::u16 
 
     if (s.startPage && printable)
         return BrowserKeyRoute::BarFocusType;
+
+    // F5 always reloads: a page cannot take the way out of itself.
+    if (s.pageListens && !s.startPage && key != kKeyF5)
+        return BrowserKeyRoute::Page;
 
     return BrowserKeyRoute::Legacy;
 }

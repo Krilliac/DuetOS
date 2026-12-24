@@ -13,14 +13,17 @@
  *   1. NON-RECURSIVE. Both backtracking forks (Split) AND lookaround
  *      assertions ((?=...), (?!...), (?<=...), (?<!...)) execute in a
  *      single flat VM loop using explicit arena-allocated stacks
- *      (kReMaxBacktrack + kReMaxAssertDepth) — never C++ recursion.
+ *      (kReStackWords + kReMaxAssertDepth) — never C++ recursion.
  *      Stack overflow is impossible by construction.
  *   2. STEP-BOUNDED. Every VM step (and every fast-skip / backreference
  *      chunk) decrements `steps`. Catastrophic backtracking exhausts it
- *      and the match degrades to no-match — never a hang.
+ *      and the search ends without an answer (ReMatch::budgetExhausted)
+ *      — never a hang.
  *   3. SPACE-BOUNDED. Input is scanned in place with O(1) arena memory
- *      (~70 KiB fixed regardless of input length), so >1 MiB inputs up
+ *      (~80 KiB fixed regardless of input length), so >1 MiB inputs up
  *      to kReMaxInput (16 MiB) scan safely without truncation or OOM.
+ *      A search that needs more frames than there are ends without an
+ *      answer (ReMatch::stackFull), never as a miss or a later match.
  */
 
 namespace duetos::web::js
@@ -350,11 +353,66 @@ bool WordCharAt(const char* in, u32 len, u32 pos)
     return VmWordChar(in[pos]);
 }
 
-// A saved backtrack frame: where to resume (pc/sp) plus the capture state
-// at the fork. Captures are copied by value so a failed branch can't leak
-// its partial captures into the alternative.
-} // namespace
+// Match the single-character instruction `in` (Char, CodePoint, Any, Class) at
+// `sp`: the bytes it takes, 0 when it does not match. Backward (lookbehind) it
+// looks at the character that ends at `sp`.
+u32 MatchOne(const ReProgram* prog, const ReInst& in, const char* input, u32 len, u32 sp, bool backward)
+{
+    if (backward ? sp == 0 : sp >= len)
+        return 0;
+    const u32 at = backward ? sp - 1u : sp; // the byte next to the cursor
+    if (in.op == ReOp::Char)
+        return input[at] == in.ch ? 1u : 0u;
+    if (!prog->unicode && in.op == ReOp::Class)
+        return ClassMatch(&prog->classes[in.n], static_cast<u8>(input[at])) ? 1u : 0u;
+    if (!prog->unicode && in.op == ReOp::Any)
+        return (prog->dotAll || input[at] != '\n') ? 1u : 0u;
 
+    u32 cp = 0;
+    u32 step = 0;
+    const bool valid =
+        backward ? DecodeUtf8Before(input, sp, cp, step) : DecodeUtf8At(input, len, sp, cp, step); // step >= 1
+    bool ok = false;
+    if (in.op == ReOp::CodePoint)
+        ok = IsCodePoint(prog, in.n, valid ? cp : kNoCp, input, len, at);
+    else if (in.op == ReOp::Any)
+        ok = prog->dotAll || !valid || !IsLineTerminatorCp(cp);
+    else if (in.op == ReOp::Class)
+        ok = ClassMatchUnicode(prog, &prog->classes[in.n], cp);
+    return ok ? step : 0u;
+}
+
+// Can one instruction take a different number of bytes from one character to
+// the next?
+bool IsVariableWidth(const ReProgram* prog, const ReInst& in)
+{
+    return in.op == ReOp::CodePoint || (prog->unicode && in.op != ReOp::Char);
+}
+
+// The cursor after a greedy repeat gives back its last character. `limit` is
+// where the minimum was reached, a character boundary on the way to `sp`
+// (sp != limit). Nothing before it is looked at, so this undoes MatchOne
+// exactly, on ill-formed text too: a valid sequence starts with a lead byte,
+// and those occur nowhere inside another one.
+u32 GiveBackOne(const ReProgram* prog, const ReInst& in, const char* input, u32 sp, u32 limit, bool backward)
+{
+    u32 cp = 0;
+    u32 step = 1;
+    if (IsVariableWidth(prog, in))
+    {
+        if (backward)
+            DecodeUtf8At(input, limit, sp, cp, step);
+        else
+            DecodeUtf8Before(input + limit, sp - limit, cp, step);
+    }
+    return backward ? sp + step : sp - step;
+}
+
+// kFramePc of the frame of a Repeat instruction: its index with this bit
+// set. (A program has at most kReMaxProgram instructions.)
+constexpr u32 kRepeatFrame = 0x80000000u;
+
+// The state of the running attempt.
 struct ReThread
 {
     u32 pc;
@@ -362,6 +420,68 @@ struct ReThread
     u32 caps[2 * kReMaxGroups];
     u32 loopSp[kReMaxLoopSlots];
 };
+
+// A saved backtrack frame is a run of words: where to resume, then the capture
+// slots and loop positions that the program uses, so a pattern without groups
+// gets several times the frames of one with fifteen. They are copied by value
+// so a failed branch can't leak its partial captures into the alternative. The
+// frame of a Repeat stays on the stack while it has another count to offer.
+constexpr u32 kFramePc = 0;
+constexpr u32 kFrameSp = 1;
+constexpr u32 kFrameRep = 2; // Repeat: greedy = position of the minimum, lazy = rounds left (kReNoCap = no maximum)
+constexpr u32 kFrameState = 3;
+static_assert(kReStackWords / (kFrameState + 2u * kReMaxGroups + kReMaxLoopSlots) >= 256u);
+
+// What a branch does if it were taken at `sp`, as far as its first instructions
+// that take no character tell.
+enum class ReBranch : u8
+{
+    Dead,    // it fails at once
+    Unknown, // it has to be tried
+    Matches, // it ends the match
+};
+
+ReBranch LookAhead(const ReProgram* prog, u32 pc, const char* input, u32 len, u32 sp, bool backward)
+{
+    for (u32 hops = 0; hops < 8; ++hops)
+    {
+        const ReInst& in = prog->code[pc];
+        switch (in.op)
+        {
+        case ReOp::Char:
+        case ReOp::CodePoint:
+        case ReOp::Any:
+        case ReOp::Class:
+            return MatchOne(prog, in, input, len, sp, backward) == 0 ? ReBranch::Dead : ReBranch::Unknown;
+        case ReOp::Repeat:
+            return in.x > 0 && MatchOne(prog, prog->code[pc + 1u], input, len, sp, backward) == 0 ? ReBranch::Dead
+                                                                                                  : ReBranch::Unknown;
+        case ReOp::AssertEol:
+            if (prog->multiline)
+                return ReBranch::Unknown;
+            if (sp != len)
+                return ReBranch::Dead;
+            ++pc;
+            break;
+        case ReOp::Save:
+        case ReOp::LoopMark:
+        case ReOp::LoopClear:
+        case ReOp::ClearCaps:
+            ++pc;
+            break;
+        case ReOp::Jmp:
+            pc = in.x;
+            break;
+        case ReOp::Match:
+            return ReBranch::Matches;
+        default:
+            return ReBranch::Unknown;
+        }
+    }
+    return ReBranch::Unknown;
+}
+
+} // namespace
 
 // An active lookaround assertion frame on the VM's explicit assertion stack.
 struct ReAssertFrame
@@ -392,6 +512,9 @@ ReMatch ReExecBudgeted(Arena& arena, ReScratch* scratch, const ReProgram* prog, 
         return result;
 
     const u32 ncap = 2 * (prog->groupCount ? prog->groupCount : 1);
+    const u32 nloop = prog->loopSlots;
+    const u32 frameWords = kFrameState + ncap + nloop;
+    const u32 maxFrames = kReStackWords / frameWords;
 
     // Non-multiline leading `^` can only match at offset 0.
     const bool onlyAtZero = (!prog->multiline && prog->code[0].op == ReOp::AssertBol);
@@ -400,34 +523,40 @@ ReMatch ReExecBudgeted(Arena& arena, ReScratch* scratch, const ReProgram* prog, 
 
     // Explicit backtracking + assertion stacks: reuse cached scratch when provided,
     // invalidating automatically if the arena was rewound or switched.
-    ReThread* stack = nullptr;
+    u32* stack = nullptr;
     ReAssertFrame* assertStack = nullptr;
     if (scratch)
     {
         if (scratch->arenaBase != arena.Base() || arena.Used() < scratch->arenaStamp)
         {
-            scratch->threads = nullptr;
+            scratch->frames = nullptr;
             scratch->asserts = nullptr;
             scratch->arenaBase = arena.Base();
             scratch->arenaStamp = 0;
         }
-        if (!scratch->threads)
+        if (!scratch->frames)
         {
-            scratch->threads = arena.NewArray<ReThread>(kReMaxBacktrack);
-            if (!scratch->threads)
+            scratch->frames = arena.NewArray<u32>(kReStackWords);
+            if (!scratch->frames)
+            {
+                result.noMemory = true;
                 return result;
+            }
             scratch->arenaBase = arena.Base();
             scratch->arenaStamp = arena.Used();
             arena.Pin(); // DP-13: cached scratch outlives every call scope
         }
-        stack = scratch->threads;
+        stack = scratch->frames;
         if (prog->hasAssertions)
         {
             if (!scratch->asserts)
             {
                 scratch->asserts = arena.NewArray<ReAssertFrame>(kReMaxAssertDepth);
                 if (!scratch->asserts)
+                {
+                    result.noMemory = true;
                     return result;
+                }
                 scratch->arenaBase = arena.Base();
                 scratch->arenaStamp = arena.Used();
                 arena.Pin(); // DP-13: cached scratch outlives every call scope
@@ -437,20 +566,62 @@ ReMatch ReExecBudgeted(Arena& arena, ReScratch* scratch, const ReProgram* prog, 
     }
     else
     {
-        stack = arena.NewArray<ReThread>(kReMaxBacktrack);
-        if (!stack)
-            return result; // OOM -> no match (safe degrade)
+        stack = arena.NewArray<u32>(kReStackWords);
         if (prog->hasAssertions)
-        {
             assertStack = arena.NewArray<ReAssertFrame>(kReMaxAssertDepth);
-            if (!assertStack)
-                return result;
+        if (!stack || (prog->hasAssertions && !assertStack))
+        {
+            result.noMemory = true;
+            return result;
         }
     }
 
     u64 steps = stepBudget;
-    const bool fastFirstChar = (!prog->sticky && !prog->unicode && prog->code[0].op == ReOp::Char);
-    const char firstCh = fastFirstChar ? prog->code[0].ch : '\0';
+    // The character every match starts with, if the program begins with one.
+    const ReInst& firstInst = prog->code[0].op == ReOp::Repeat && prog->code[0].x > 0 ? prog->code[1] : prog->code[0];
+    const bool fastFirstChar = (!prog->sticky && !prog->unicode && firstInst.op == ReOp::Char);
+    const char firstCh = fastFirstChar ? firstInst.ch : '\0';
+
+    // A pattern that begins with a greedy run of one character and failed at the
+    // run's first character fails at the rest of the run too: from there the
+    // same ends are left or fewer. (Not so if a backreference reads the run.)
+    // Without this `/\\s+$/` takes time quadratic in the longest run.
+    u32 lead = 0;
+    while (prog->code[lead].op == ReOp::Save)
+        ++lead;
+    const bool leadsWithRun = !prog->hasBackrefs && prog->code[lead].op == ReOp::Repeat && prog->code[lead].n == 0;
+
+    // Save the state of `cur` in a new frame. False: the stack is full.
+    u32 stackTop = 0;
+    const auto pushFrame = [&](const ReThread& from, u32 pc, u32 rep) -> bool
+    {
+        if (stackTop >= maxFrames)
+            return false;
+        u32* t = stack + static_cast<u64>(stackTop++) * frameWords;
+        t[kFramePc] = pc;
+        t[kFrameSp] = from.sp;
+        t[kFrameRep] = rep;
+        for (u32 i = 0; i < ncap; ++i)
+            t[kFrameState + i] = from.caps[i];
+        for (u32 i = 0; i < nloop; ++i)
+            t[kFrameState + ncap + i] = from.loopSp[i];
+        return true;
+    };
+    // No answer: an earlier start could still match, so a later one is not it.
+    const auto stackIsFull = [&]() -> ReMatch
+    {
+        stepBudget = steps;
+        result.budgetExhausted = true;
+        result.stackFull = true;
+        return result;
+    };
+    const auto outOfSteps = [&]() -> ReMatch
+    {
+        stepBudget = 0;
+        timedOut = true;
+        result.budgetExhausted = true;
+        return result;
+    };
 
     // Try each start position startAt..len (leftmost match). When
     // `prog->sticky` is true, ONLY `anchor == startAt` is attempted —
@@ -467,12 +638,7 @@ ReMatch ReExecBudgeted(Arena& arena, ReScratch* scratch, const ReProgram* prog, 
                 if ((++skipped & 15u) == 0u)
                 {
                     if (steps == 0)
-                    {
-                        stepBudget = 0;
-                        timedOut = true;
-                        result.budgetExhausted = true;
-                        return result;
-                    }
+                        return outOfSteps();
                     --steps;
                 }
             }
@@ -480,31 +646,24 @@ ReMatch ReExecBudgeted(Arena& arena, ReScratch* scratch, const ReProgram* prog, 
                 break;
         }
 
-        u32 stackTop = 0;
+        stackTop = 0;
         u32 assertTop = 0;
         bool backward = false;
+        u32 runEnd = kReNoCap;
 
         ReThread cur{};
         cur.pc = 0;
         cur.sp = anchor;
         for (u32 i = 0; i < ncap; ++i)
             cur.caps[i] = kReNoCap;
-        for (u32 i = 0; i < kReMaxLoopSlots; ++i)
+        for (u32 i = 0; i < nloop; ++i)
             cur.loopSp[i] = kReNoCap;
         cur.caps[0] = anchor; // group-0 start
 
-        bool advanceAnchor = false;
         for (;;)
         {
             if (steps == 0)
-            {
-                // Budget exhausted: give up entirely (no-match). This is the
-                // catastrophic-backtracking safety valve.
-                stepBudget = 0;
-                timedOut = true;
-                result.budgetExhausted = true;
-                return result;
-            }
+                return outOfSteps();
             --steps;
 
             const ReInst& in = prog->code[cur.pc];
@@ -513,190 +672,20 @@ ReMatch ReExecBudgeted(Arena& arena, ReScratch* scratch, const ReProgram* prog, 
             switch (in.op)
             {
             case ReOp::Char:
-                if (!backward)
-                {
-                    if (cur.sp < len && input[cur.sp] == in.ch)
-                    {
-                        cur.sp++;
-                        cur.pc++;
-                    }
-                    else
-                        fail = true;
-                }
-                else
-                {
-                    if (cur.sp > 0 && input[cur.sp - 1] == in.ch)
-                    {
-                        cur.sp--;
-                        cur.pc++;
-                    }
-                    else
-                        fail = true;
-                }
-                break;
-
             case ReOp::CodePoint:
-                if (!backward)
-                {
-                    if (cur.sp < len)
-                    {
-                        u32 cp = 0;
-                        u32 step = 0;
-                        const bool valid = DecodeUtf8At(input, len, cur.sp, cp, step);
-                        if (IsCodePoint(prog, in.n, valid ? cp : kNoCp, input, len, cur.sp))
-                        {
-                            cur.sp += step;
-                            cur.pc++;
-                        }
-                        else
-                            fail = true;
-                    }
-                    else
-                        fail = true;
-                }
-                else
-                {
-                    if (cur.sp > 0)
-                    {
-                        u32 cp = 0;
-                        u32 step = 0;
-                        const bool valid = DecodeUtf8Before(input, cur.sp, cp, step);
-                        if (IsCodePoint(prog, in.n, valid ? cp : kNoCp, input, len, cur.sp - 1))
-                        {
-                            cur.sp -= step;
-                            cur.pc++;
-                        }
-                        else
-                            fail = true;
-                    }
-                    else
-                        fail = true;
-                }
-                break;
-
             case ReOp::Any:
-                if (prog->unicode)
-                {
-                    if (!backward)
-                    {
-                        if (cur.sp < len)
-                        {
-                            u32 cp = 0;
-                            u32 step = 0;
-                            const bool valid = DecodeUtf8At(input, len, cur.sp, cp, step);
-                            if (prog->dotAll || !valid || !IsLineTerminatorCp(cp))
-                            {
-                                cur.sp += step;
-                                cur.pc++;
-                            }
-                            else
-                                fail = true;
-                        }
-                        else
-                            fail = true;
-                    }
-                    else
-                    {
-                        if (cur.sp > 0)
-                        {
-                            u32 cp = 0;
-                            u32 step = 0;
-                            const bool valid = DecodeUtf8Before(input, cur.sp, cp, step);
-                            if (prog->dotAll || !valid || !IsLineTerminatorCp(cp))
-                            {
-                                cur.sp -= step;
-                                cur.pc++;
-                            }
-                            else
-                                fail = true;
-                        }
-                        else
-                            fail = true;
-                    }
-                }
-                else
-                {
-                    if (!backward)
-                    {
-                        if (cur.sp < len && (prog->dotAll || input[cur.sp] != '\n'))
-                        {
-                            cur.sp++;
-                            cur.pc++;
-                        }
-                        else
-                            fail = true;
-                    }
-                    else
-                    {
-                        if (cur.sp > 0 && (prog->dotAll || input[cur.sp - 1] != '\n'))
-                        {
-                            cur.sp--;
-                            cur.pc++;
-                        }
-                        else
-                            fail = true;
-                    }
-                }
-                break;
-
             case ReOp::Class:
-                if (!backward)
+            {
+                const u32 step = MatchOne(prog, in, input, len, cur.sp, backward);
+                if (step == 0)
                 {
-                    if (cur.sp < len)
-                    {
-                        if (prog->unicode)
-                        {
-                            u32 cp = 0;
-                            u32 step = 0;
-                            DecodeUtf8At(input, len, cur.sp, cp, step);
-                            if (ClassMatchUnicode(prog, &prog->classes[in.n], cp))
-                            {
-                                cur.sp += step;
-                                cur.pc++;
-                            }
-                            else
-                                fail = true;
-                        }
-                        else if (ClassMatch(&prog->classes[in.n], static_cast<u8>(input[cur.sp])))
-                        {
-                            cur.sp++;
-                            cur.pc++;
-                        }
-                        else
-                            fail = true;
-                    }
-                    else
-                        fail = true;
+                    fail = true;
+                    break;
                 }
-                else
-                {
-                    if (cur.sp > 0)
-                    {
-                        if (prog->unicode)
-                        {
-                            u32 cp = 0;
-                            u32 step = 0;
-                            DecodeUtf8Before(input, cur.sp, cp, step);
-                            if (ClassMatchUnicode(prog, &prog->classes[in.n], cp))
-                            {
-                                cur.sp -= step;
-                                cur.pc++;
-                            }
-                            else
-                                fail = true;
-                        }
-                        else if (ClassMatch(&prog->classes[in.n], static_cast<u8>(input[cur.sp - 1])))
-                        {
-                            cur.sp--;
-                            cur.pc++;
-                        }
-                        else
-                            fail = true;
-                    }
-                    else
-                        fail = true;
-                }
+                cur.sp = backward ? cur.sp - step : cur.sp + step;
+                cur.pc++;
                 break;
+            }
 
             case ReOp::Backref:
             {
@@ -717,12 +706,7 @@ ReMatch ReExecBudgeted(Arena& arena, ReScratch* scratch, const ReProgram* prog, 
                 const u32 capLen = ce - cs;
                 const u64 cost = static_cast<u64>(capLen >> 4);
                 if (cost >= steps)
-                {
-                    stepBudget = 0;
-                    timedOut = true;
-                    result.budgetExhausted = true;
-                    return result;
-                }
+                    return outOfSteps();
                 steps -= cost;
 
                 if (!backward)
@@ -802,28 +786,60 @@ ReMatch ReExecBudgeted(Arena& arena, ReScratch* scratch, const ReProgram* prog, 
                 break;
 
             case ReOp::Split:
-                // Follow x; push y to try on backtrack. The pushed thread
-                // copies the current caps and loop positions so the alternative
-                // is isolated.
-                if (stackTop >= kReMaxBacktrack)
-                {
-                    // Backtrack stack full: bail this anchor safely.
-                    fail = true;
-                    advanceAnchor = true;
-                    result.budgetExhausted = true;
-                    break;
-                }
-                {
-                    ReThread& t = stack[stackTop++];
-                    t.pc = in.y;
-                    t.sp = cur.sp;
-                    for (u32 i = 0; i < ncap; ++i)
-                        t.caps[i] = cur.caps[i];
-                    for (u32 i = 0; i < kReMaxLoopSlots; ++i)
-                        t.loopSp[i] = cur.loopSp[i];
-                }
+            {
+                // Follow x; push y to try on backtrack, with a copy of the
+                // captures and loop positions so the alternative is isolated.
+                // A branch that would fail on its first character needs no
+                // frame, and below one that would end the match no other frame
+                // is ever reached: most loops over a group then keep none.
+                const ReBranch other = LookAhead(prog, in.y, input, len, cur.sp, backward);
+                if (other == ReBranch::Matches && assertTop == 0)
+                    stackTop = 0;
+                if (other != ReBranch::Dead && !pushFrame(cur, in.y, 0))
+                    return stackIsFull();
                 cur.pc = in.x;
                 break;
+            }
+
+            case ReOp::Repeat:
+            {
+                const ReInst& atom = prog->code[cur.pc + 1u];
+                const bool lazy = in.n != 0;
+                const u32 want = lazy ? in.x : in.y; // lazy takes the minimum first
+                // Characters scanned per step: the narrow forms are one compare.
+                const u32 perStep = IsVariableWidth(prog, atom) ? 1u : 16u;
+                u32 count = 0;
+                u32 minSp = cur.sp;
+                while (count < want)
+                {
+                    const u32 step = MatchOne(prog, atom, input, len, cur.sp, backward);
+                    if (step == 0)
+                        break;
+                    cur.sp = backward ? cur.sp - step : cur.sp + step;
+                    ++count;
+                    if (count == in.x)
+                        minSp = cur.sp;
+                    if (count % perStep == 0)
+                    {
+                        if (steps == 0)
+                            return outOfSteps();
+                        --steps;
+                    }
+                }
+                if (leadsWithRun && cur.pc == lead && runEnd == kReNoCap && count < want)
+                    runEnd = cur.sp; // ended by the text, not by the maximum
+                if (count < in.x)
+                {
+                    fail = true;
+                    break;
+                }
+                const bool more = lazy ? in.y > in.x : cur.sp != minSp;
+                const u32 rep = !lazy ? minSp : (in.y == kReNoCap ? kReNoCap : in.y - in.x);
+                if (more && !pushFrame(cur, cur.pc | kRepeatFrame, rep))
+                    return stackIsFull();
+                cur.pc += 2u;
+                break;
+            }
 
             case ReOp::AssertBol:
                 if (cur.sp == 0 || (prog->multiline && IsPrevLineTerminator(input, cur.sp, prog->unicode)))
@@ -863,10 +879,7 @@ ReMatch ReExecBudgeted(Arena& arena, ReScratch* scratch, const ReProgram* prog, 
 
             case ReOp::AssertStart:
                 if (!assertStack || assertTop >= kReMaxAssertDepth)
-                {
-                    fail = true;
-                    break;
-                }
+                    return stackIsFull();
                 {
                     ReAssertFrame& af = assertStack[assertTop++];
                     af.resumePc = in.x;
@@ -876,7 +889,7 @@ ReMatch ReExecBudgeted(Arena& arena, ReScratch* scratch, const ReProgram* prog, 
                     af.prevBackward = backward;
                     for (u32 i = 0; i < ncap; ++i)
                         af.savedCaps[i] = cur.caps[i];
-                    for (u32 i = 0; i < kReMaxLoopSlots; ++i)
+                    for (u32 i = 0; i < nloop; ++i)
                         af.savedLoopSp[i] = cur.loopSp[i];
                 }
                 backward = (in.y & kReAssertBackward) != 0;
@@ -895,7 +908,7 @@ ReMatch ReExecBudgeted(Arena& arena, ReScratch* scratch, const ReProgram* prog, 
                     stackTop = af.savedStackTop;
                     backward = af.prevBackward;
                     cur.sp = af.savedSp;
-                    for (u32 i = 0; i < kReMaxLoopSlots; ++i)
+                    for (u32 i = 0; i < nloop; ++i)
                         cur.loopSp[i] = af.savedLoopSp[i];
                     if (af.positive)
                     {
@@ -975,11 +988,6 @@ ReMatch ReExecBudgeted(Arena& arena, ReScratch* scratch, const ReProgram* prog, 
                 bool breakAnchor = false;
                 while (fail)
                 {
-                    if (advanceAnchor)
-                    {
-                        breakAnchor = true;
-                        break;
-                    }
                     if (assertTop > 0 && stackTop == assertStack[assertTop - 1].savedStackTop)
                     {
                         // Active lookaround exhausted all inner branches -> inner FAILED.
@@ -988,7 +996,7 @@ ReMatch ReExecBudgeted(Arena& arena, ReScratch* scratch, const ReProgram* prog, 
                         cur.sp = af.savedSp;
                         for (u32 i = 0; i < ncap; ++i)
                             cur.caps[i] = af.savedCaps[i];
-                        for (u32 i = 0; i < kReMaxLoopSlots; ++i)
+                        for (u32 i = 0; i < nloop; ++i)
                             cur.loopSp[i] = af.savedLoopSp[i];
                         if (!af.positive)
                         {
@@ -1000,13 +1008,44 @@ ReMatch ReExecBudgeted(Arena& arena, ReScratch* scratch, const ReProgram* prog, 
                     }
                     else if (stackTop > 0)
                     {
-                        ReThread& t = stack[--stackTop];
-                        cur.pc = t.pc;
-                        cur.sp = t.sp;
+                        u32* t = stack + static_cast<u64>(stackTop - 1u) * frameWords;
+                        if ((t[kFramePc] & kRepeatFrame) != 0)
+                        {
+                            // The next count: one character less, or one more if lazy.
+                            const u32 at = t[kFramePc] & ~kRepeatFrame;
+                            const ReInst& atom = prog->code[at + 1u];
+                            bool last = false;
+                            if (prog->code[at].n == 0)
+                            {
+                                t[kFrameSp] = GiveBackOne(prog, atom, input, t[kFrameSp], t[kFrameRep], backward);
+                                last = t[kFrameSp] == t[kFrameRep];
+                            }
+                            else
+                            {
+                                const u32 step = MatchOne(prog, atom, input, len, t[kFrameSp], backward);
+                                if (step == 0)
+                                {
+                                    --stackTop;
+                                    continue;
+                                }
+                                t[kFrameSp] = backward ? t[kFrameSp] - step : t[kFrameSp] + step;
+                                if (t[kFrameRep] != kReNoCap)
+                                    last = --t[kFrameRep] == 0;
+                            }
+                            if (last)
+                                --stackTop; // `t` stays readable until the next push
+                            cur.pc = at + 2u;
+                        }
+                        else
+                        {
+                            --stackTop;
+                            cur.pc = t[kFramePc];
+                        }
+                        cur.sp = t[kFrameSp];
                         for (u32 i = 0; i < ncap; ++i)
-                            cur.caps[i] = t.caps[i];
-                        for (u32 i = 0; i < kReMaxLoopSlots; ++i)
-                            cur.loopSp[i] = t.loopSp[i];
+                            cur.caps[i] = t[kFrameState + i];
+                        for (u32 i = 0; i < nloop; ++i)
+                            cur.loopSp[i] = t[kFrameState + ncap + i];
                         fail = false;
                     }
                     else
@@ -1022,6 +1061,8 @@ ReMatch ReExecBudgeted(Arena& arena, ReScratch* scratch, const ReProgram* prog, 
 
         if (prog->sticky || onlyAtZero)
             break;
+        if (runEnd != kReNoCap)
+            anchor = runEnd; // it fails there as well, see `leadsWithRun`
         if (anchor == len)
             break;
         if (prog->unicode)

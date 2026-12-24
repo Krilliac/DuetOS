@@ -2535,9 +2535,15 @@ target_sources(test_web_engine PRIVATE
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/parser.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/value.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/convert.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/coroutine.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/date_text.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/number.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/object.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/util/soft_double.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/util/soft_double_text.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/builtins.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/promise.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/collections.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/regexp.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/regexp_exec.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/interp.cpp"
@@ -2546,6 +2552,7 @@ target_sources(test_web_engine PRIVATE
     "${CMAKE_SOURCE_DIR}/../../kernel/web/css_selftest.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js_dom.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js_dom_cssom.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js_dom_props.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js_dom_selftest.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/util/soft_float.cpp"
 )
@@ -2560,9 +2567,15 @@ target_sources(test_js_regexp_uy PRIVATE
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/parser.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/value.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/convert.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/coroutine.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/date_text.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/number.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/object.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/util/soft_double.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/util/soft_double_text.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/builtins.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/promise.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/collections.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/regexp.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/regexp_exec.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/interp.cpp"
@@ -2583,9 +2596,15 @@ target_sources(test_web_js_wave12 PRIVATE
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/parser.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/value.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/convert.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/coroutine.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/date_text.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/number.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/object.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/util/soft_double.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/util/soft_double_text.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/builtins.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/promise.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/collections.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/regexp.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/regexp_exec.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/interp.cpp"
@@ -4121,9 +4140,15 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/parser.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/value.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/convert.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/js/coroutine.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/js/date_text.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/js/number.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/object.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/util/soft_double.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/util/soft_double_text.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/builtins.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/promise.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/js/collections.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/regexp.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/regexp_exec.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/interp.cpp"
@@ -4479,9 +4504,15 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/parser.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/value.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/convert.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/js/coroutine.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/js/date_text.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/js/number.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/object.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/util/soft_double.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/util/soft_double_text.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/builtins.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/promise.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/js/collections.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/regexp.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/regexp_exec.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/interp.cpp"
@@ -4871,9 +4902,15 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/parser.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/value.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/convert.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/js/coroutine.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/js/date_text.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/js/number.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/object.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/util/soft_double.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/util/soft_double_text.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/builtins.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/promise.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/js/collections.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/regexp.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/regexp_exec.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/interp.cpp"
@@ -4987,9 +5024,15 @@ set(DUETOS_HOST_WEB_JS_SOURCES
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/parser.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/value.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/convert.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/js/coroutine.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/js/date_text.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/js/number.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/object.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/util/soft_double.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/util/soft_double_text.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/builtins.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/promise.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/js/collections.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/regexp.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/regexp_exec.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/interp.cpp"
@@ -5010,9 +5053,15 @@ set(DUETOS_HOST_WEB_ENGINE_NOSELFTEST_SOURCES
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/parser.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/value.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/convert.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/js/coroutine.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/js/date_text.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/js/number.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/object.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/util/soft_double.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/util/soft_double_text.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/builtins.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/promise.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/js/collections.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/regexp.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/regexp_exec.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/interp.cpp"
@@ -5020,6 +5069,7 @@ set(DUETOS_HOST_WEB_ENGINE_NOSELFTEST_SOURCES
         "${CMAKE_SOURCE_DIR}/../../kernel/util/soft_float.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js_dom.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js_dom_cssom.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/js_dom_props.cpp"
 )
 # Per-CPU LAPIC timer calibration/arming math (kernel/arch/x86_64/timer.h).
 add_host_test(timer_percpu_lapic)
@@ -5176,6 +5226,42 @@ if(NOT MSVC)
     target_compile_options(test_web_js_es6 PRIVATE -Wno-conversion -Wno-sign-conversion)
 endif()
 
+# Integer-only binary64 (util/soft_double.h) against the host's double.
+add_host_test(soft_double)
+target_sources(
+    test_soft_double
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/util/soft_double.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/util/soft_double_selftest.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/util/soft_double_text.cpp"
+)
+if(NOT MSVC)
+    target_compile_options(test_soft_double PRIVATE -Wno-conversion -Wno-sign-conversion)
+endif()
+
+# JS numbers: binary64 arithmetic, shortest round-trip text, toFixed, Math, Date sums.
+add_host_test(web_js_numbers)
+target_sources(test_web_js_numbers PRIVATE ${DUETOS_HOST_WEB_JS_SOURCES})
+if(NOT MSVC)
+    target_compile_options(test_web_js_numbers PRIVATE -Wno-conversion -Wno-sign-conversion)
+endif()
+
+# JS Date: copy and invalid dates, the text forms, Date.parse of those forms.
+add_host_test(web_js_date)
+target_sources(test_web_js_date PRIVATE ${DUETOS_HOST_WEB_JS_SOURCES})
+if(NOT MSVC)
+    target_compile_options(test_web_js_date PRIVATE -Wno-conversion -Wno-sign-conversion)
+endif()
+
+# JS generators and async functions (web/js/coroutine.h). Released arena memory
+# is overwritten, so a suspended body that kept a pointer into it is seen.
+add_host_test(web_js_coroutines)
+target_sources(test_web_js_coroutines PRIVATE ${DUETOS_HOST_WEB_JS_SOURCES})
+target_compile_definitions(test_web_js_coroutines PRIVATE DUETOS_JS_ARENA_POISON_RELEASE=1)
+if(NOT MSVC)
+    target_compile_options(test_web_js_coroutines PRIVATE -Wno-conversion -Wno-sign-conversion)
+endif()
+
 # WHATWG named character references + html/js_dom entity handling.
 add_host_test(web_dom_entities)
 target_sources(
@@ -5309,6 +5395,8 @@ target_sources(
     PRIVATE
         ${DUETOS_HOST_WEB_ENGINE_NOSELFTEST_SOURCES}
 )
+# Released script memory is overwritten, so a value kept without a barrier is loud.
+target_compile_definitions(test_web_js_timers PRIVATE DUETOS_JS_ARENA_POISON_RELEASE=1)
 if(NOT MSVC)
     target_compile_options(test_web_js_timers PRIVATE -Wno-conversion -Wno-sign-conversion)
 endif()
@@ -5361,6 +5449,23 @@ target_sources(
 )
 if(NOT MSVC)
     target_compile_options(test_web_js_promise PRIVATE -Wno-conversion -Wno-sign-conversion)
+endif()
+
+# What the browser delivers to a page's listeners (kernel/web/js_dom.cpp): key events.
+add_host_test(web_js_page_events)
+target_sources(test_web_js_page_events PRIVATE ${DUETOS_HOST_WEB_ENGINE_NOSELFTEST_SOURCES})
+# Released script memory is overwritten, so a value kept without a barrier is loud.
+target_compile_definitions(test_web_js_page_events PRIVATE DUETOS_JS_ARENA_POISON_RELEASE=1)
+if(NOT MSVC)
+    target_compile_options(test_web_js_page_events PRIVATE -Wno-conversion -Wno-sign-conversion)
+endif()
+
+# Mirrored properties, event handlers, node facts and insertion methods of page elements.
+add_host_test(web_js_dom_props)
+target_sources(test_web_js_dom_props PRIVATE ${DUETOS_HOST_WEB_ENGINE_NOSELFTEST_SOURCES})
+target_compile_definitions(test_web_js_dom_props PRIVATE DUETOS_JS_ARENA_POISON_RELEASE=1)
+if(NOT MSVC)
+    target_compile_options(test_web_js_dom_props PRIVATE -Wno-conversion -Wno-sign-conversion)
 endif()
 
 # js_dom.cpp host-object kind tags (D-S1: cross-kind `this` / arguments via
@@ -7022,9 +7127,15 @@ target_sources(test_web_js_scoped_arena PRIVATE
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/parser.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/value.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/convert.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/coroutine.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/date_text.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/number.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/object.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/util/soft_double.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/util/soft_double_text.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/builtins.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/promise.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/collections.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/regexp.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/regexp_exec.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/interp.cpp"
@@ -7045,9 +7156,15 @@ target_sources(test_web_js_arena_loop_scope PRIVATE
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/parser.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/value.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/convert.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/coroutine.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/date_text.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/number.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/object.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/util/soft_double.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/util/soft_double_text.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/builtins.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/promise.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/collections.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/regexp.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/regexp_exec.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/interp.cpp"
@@ -9809,9 +9926,15 @@ target_sources(test_lg_priv_fs_limits PRIVATE
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/parser.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/value.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/convert.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/coroutine.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/date_text.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/number.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/object.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/util/soft_double.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/util/soft_double_text.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/builtins.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/promise.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/collections.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/regexp.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/regexp_exec.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/interp.cpp"
@@ -14798,6 +14921,7 @@ host_kernel_function_optional(browser_address_bar apps/browser.cpp "bool BarName
 host_kernel_function(browser_address_bar apps/browser.cpp "ParsedUrl ParseUrl" ab_parse_url)
 host_kernel_function(browser_address_bar apps/browser.cpp "bool BookmarkContains" ab_bookmark_contains)
 host_kernel_function(browser_address_bar apps/browser.cpp "void BookmarkCurrent" ab_bookmark_current)
+host_kernel_function_optional(browser_address_bar apps/browser.cpp "bool PageHearsKeys" ab_page_hears_keys)
 host_kernel_function(browser_address_bar apps/browser.cpp "BrowserKeyState CurrentKeyState" ab_current_key_state)
 host_kernel_function(browser_address_bar apps/browser.cpp "bool ShowStartPage" ab_show_start_page)
 host_kernel_function(browser_address_bar apps/browser.cpp "bool BrowserFeedChar" ab_feed_char)

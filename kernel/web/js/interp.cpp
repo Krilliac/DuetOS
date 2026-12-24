@@ -1,10 +1,13 @@
 #include "web/js/interp.h"
+#include "web/js/coroutine.h"
 
 #include "mm/frame_allocator.h"
 #include "mm/kstack.h"
 #include "util/string.h"
 #include "web/js/builtins.h"
+#include "web/js/collections.h"
 #include "web/js/engine.h"
+#include "web/js/promise.h"
 #include "web/js/utf16.h"
 #include "web/stack_guard.h"
 
@@ -78,6 +81,7 @@ enum class FrameKind : u8
     FieldInit,
     Delete,
     OptChain,
+    Yield, // `yield` and `await`: the point where a coroutine suspends
 };
 
 } // namespace
@@ -280,6 +284,11 @@ Result<void> SpreadIntoArgs(Interp& I, const JsValue& v)
     JS_TRY(IterOpen(I, v, c));
     for (;;)
     {
+        if (!I.Tick()) // a step for each value, as in IterToArray
+        {
+            I.hasPendingThrow = false;
+            return Err{ErrorCode::Timeout};
+        }
         JsValue x{};
         JS_TRY_ASSIGN(bool more, IterStep(I, c, x));
         if (!more)
@@ -326,9 +335,11 @@ JsValue EndCallScope(Interp& I, u64 mark, u64 saved, JsValue ret)
             a.ScopeAbandon(saved);
             return ret;
         }
+        I.ChargeBulk(2 * static_cast<u64>(s->len) / kBulkBytesPerItem); // copied out, then moved down
         u8* blob = static_cast<u8*>(a.Alloc(need, 16));
         JsString* copy = reinterpret_cast<JsString*>(blob);
         *copy = *s;
+        copy->owned = 0; // a plain copy, whatever `s` was
         char* data = reinterpret_cast<char*>(blob + sizeof(JsString));
         for (u32 i = 0; i < s->len; ++i)
             data[i] = s->data[i];
@@ -410,6 +421,7 @@ Result<Env*> BindCallEnv(Interp& I, JsFunction* fn, u32 argc, GetArg getArg, con
         if (!EnvDefine(callEnv, I.arena, "arguments", 9, JsValue::Obj(list)))
             return Err{ErrorCode::OutOfMemory};
     }
+    ScopeMeter meter(I); // one for all: each parameter is looked up among those before it
     for (u32 i = 0; i < fnode->kidCount; ++i)
     {
         const AstNode* p = fnode->kids[i];
@@ -418,15 +430,16 @@ Result<Env*> BindCallEnv(Interp& I, JsFunction* fn, u32 argc, GetArg getArg, con
             JsObject* rest = ObjNew(I.arena, true);
             if (!rest)
                 return Err{ErrorCode::OutOfMemory};
+            I.ChargeBulk(argc);
             for (u32 k = i; k < argc; ++k)
                 if (!ArrPush(rest, I.arena, getArg(k)))
                     return Err{ErrorCode::OutOfMemory};
-            if (!EnvDefine(callEnv, I.arena, p->a->str, p->a->strLen, JsValue::Obj(rest), ScopeMeter(I)))
+            if (!EnvDefine(callEnv, I.arena, p->a->str, p->a->strLen, JsValue::Obj(rest), meter))
                 return Err{ErrorCode::OutOfMemory};
             break;
         }
         const JsValue v = (i < argc) ? getArg(i) : JsValue::Undefined();
-        if (!EnvDefine(callEnv, I.arena, p->str, p->strLen, v, ScopeMeter(I)))
+        if (!EnvDefine(callEnv, I.arena, p->str, p->strLen, v, meter))
             return Err{ErrorCode::OutOfMemory};
     }
     // Bind `this` on method / constructor calls (regular functions only; an
@@ -439,14 +452,26 @@ Result<Env*> BindCallEnv(Interp& I, JsFunction* fn, u32 argc, GetArg getArg, con
     return callEnv;
 }
 
-bool ClassHasInstanceFields(const AstNode* cls)
+bool ClassHasInstanceFields(Interp& I, const AstNode* cls)
 {
     if (!cls)
         return false;
+    I.ChargeBulk(cls->kidCount);
     for (u32 i = 0; i < cls->kidCount; ++i)
         if (cls->kids[i]->declKind == 3 && !cls->kids[i]->boolVal)
             return true;
     return false;
+}
+
+// ECMA-262 7.2.4: arrows, methods, generators and async functions cannot be
+// built with `new`, so no class can extend one either. A generator's body run by
+// super() would suspend the coroutine around the `new`.
+bool IsConstructor(Interp& I, const JsFunction* fn)
+{
+    for (; fn && fn->fnKind == kFnBound && fn->nativeCtx; fn = static_cast<const JsBoundFn*>(fn->nativeCtx)->target)
+        I.ChargeBulk(1);
+    return fn && fn->fnKind != kFnMethod &&
+           !(fn->node && (fn->node->kind == Ast::Arrow || (fn->node->fnUses & (kFnIsGenerator | kFnIsAsync)) != 0));
 }
 
 // Define `key` (a normalized property key: string, int index or symbol)
@@ -493,14 +518,15 @@ Result<void> DefineAccessorByKey(Interp& I, JsObject* o, const JsValue& key, JsF
     return {};
 }
 
-bool TemplateAppend(Arena& a, char*& buf, u32& len, u32& cap, const char* src, u32 n)
+bool TemplateAppend(Interp& I, char*& buf, u32& len, u32& cap, const char* src, u32 n)
 {
+    I.ChargeBulk(n / kBulkBytesPerItem); // the literal parts are not worth a step each
     if (len + n + 1 > cap)
     {
         u32 newCap = cap ? cap * 2 : 64;
         while (newCap < len + n + 1)
             newCap *= 2;
-        char* nb = static_cast<char*>(a.Alloc(newCap, 1));
+        char* nb = static_cast<char*>(I.arena.Alloc(newCap, 1));
         if (!nb)
             return false;
         for (u32 i = 0; i < len; ++i)
@@ -544,8 +570,9 @@ Env* VarScopeOf(Env* e)
     return e;
 }
 
-bool BlockNeedsScope(const AstNode* n)
+bool BlockNeedsScope(Interp& I, const AstNode* n)
 {
+    I.ChargeBulk(n->kidCount);
     for (u32 i = 0; i < n->kidCount; ++i)
     {
         const AstNode* s = n->kids[i];
@@ -555,7 +582,7 @@ bool BlockNeedsScope(const AstNode* n)
             return true;
         if ((s->kind == Ast::Function && s->str) || (s->kind == Ast::Class && s->boolVal))
             return true;
-        if (s->kind == Ast::Block && s->boolVal && BlockNeedsScope(s))
+        if (s->kind == Ast::Block && s->boolVal && BlockNeedsScope(I, s))
             return true;
     }
     return false;
@@ -594,10 +621,13 @@ bool ForInitNeedsPerIterEnv(const AstNode* n)
     return false;
 }
 
-Result<void> HoistVars(Interp& I, const AstNode* n, Env* varEnv, u32 depth = 0)
+// Runs over the whole body at every call, also over what the call never reaches,
+// so each statement is charged as a few items. `meter` spans the whole walk.
+Result<void> HoistVars(Interp& I, const AstNode* n, Env* varEnv, ScopeMeter& meter, u32 depth = 0)
 {
     if (!n)
         return {};
+    I.ChargeBulk(4);
     if (NativeStackLow() || depth > 512u)
     {
         I.hasPendingThrow = false;
@@ -611,41 +641,41 @@ Result<void> HoistVars(Interp& I, const AstNode* n, Env* varEnv, u32 depth = 0)
         // Do not cross function / arrow / class scope boundaries.
         return {};
     case Ast::VarDecl:
-        if (n->declKind == 0 && n->str && !EnvHasOwn(varEnv, n->str, n->strLen, ScopeMeter(I)))
+        if (n->declKind == 0 && n->str && !EnvHasOwn(varEnv, n->str, n->strLen, meter))
         {
-            if (!EnvDefine(varEnv, I.arena, n->str, n->strLen, JsValue::Undefined(), ScopeMeter(I)))
+            if (!EnvDefine(varEnv, I.arena, n->str, n->strLen, JsValue::Undefined(), meter))
                 return Err{ErrorCode::OutOfMemory};
         }
         return {};
     case Ast::Program:
     case Ast::Block:
         for (u32 i = 0; i < n->kidCount; ++i)
-            JS_TRY(HoistVars(I, n->kids[i], varEnv, depth + 1));
+            JS_TRY(HoistVars(I, n->kids[i], varEnv, meter, depth + 1));
         return {};
     case Ast::If:
-        JS_TRY(HoistVars(I, n->b, varEnv, depth + 1));
-        JS_TRY(HoistVars(I, n->c, varEnv, depth + 1));
+        JS_TRY(HoistVars(I, n->b, varEnv, meter, depth + 1));
+        JS_TRY(HoistVars(I, n->c, varEnv, meter, depth + 1));
         return {};
     case Ast::While:
-        return HoistVars(I, n->b, varEnv, depth + 1);
+        return HoistVars(I, n->b, varEnv, meter, depth + 1);
     case Ast::For:
         if (n->a && (n->a->kind == Ast::VarDecl || n->a->kind == Ast::Block))
-            JS_TRY(HoistVars(I, n->a, varEnv, depth + 1));
-        return HoistVars(I, n->d, varEnv, depth + 1);
+            JS_TRY(HoistVars(I, n->a, varEnv, meter, depth + 1));
+        return HoistVars(I, n->d, varEnv, meter, depth + 1);
     case Ast::ForIn:
     case Ast::ForOf:
-        if (n->declKind == 0 && n->str && !EnvHasOwn(varEnv, n->str, n->strLen, ScopeMeter(I)))
+        if (n->declKind == 0 && n->str && !EnvHasOwn(varEnv, n->str, n->strLen, meter))
         {
-            if (!EnvDefine(varEnv, I.arena, n->str, n->strLen, JsValue::Undefined(), ScopeMeter(I)))
+            if (!EnvDefine(varEnv, I.arena, n->str, n->strLen, JsValue::Undefined(), meter))
                 return Err{ErrorCode::OutOfMemory};
         }
-        return HoistVars(I, n->d, varEnv, depth + 1);
+        return HoistVars(I, n->d, varEnv, meter, depth + 1);
     case Ast::Labeled:
-        return HoistVars(I, n->a, varEnv, depth + 1);
+        return HoistVars(I, n->a, varEnv, meter, depth + 1);
     case Ast::Try:
-        JS_TRY(HoistVars(I, n->a, varEnv, depth + 1));
-        JS_TRY(HoistVars(I, n->b, varEnv, depth + 1));
-        return HoistVars(I, n->c, varEnv, depth + 1);
+        JS_TRY(HoistVars(I, n->a, varEnv, meter, depth + 1));
+        JS_TRY(HoistVars(I, n->b, varEnv, meter, depth + 1));
+        return HoistVars(I, n->c, varEnv, meter, depth + 1);
     default:
         return {};
     }
@@ -655,6 +685,7 @@ Result<void> HoistVars(Interp& I, const AstNode* n, Env* varEnv, u32 depth = 0)
 // non-enumerable `raw` array of the raw chunks.
 Result<JsValue> MakeTemplateObject(Interp& I, const AstNode* n)
 {
+    const ArenaWorkGuard work(I);
     JsObject* cooked = ObjNew(I.arena, true);
     JsObject* raw = ObjNew(I.arena, true);
     if (!cooked || !raw)
@@ -1089,7 +1120,7 @@ Result<JsValue> WriteMember(Interp& I, const JsValue& obj, const char* key, u32 
         return val;
     if (o->hostSet)
     {
-        I.arena.Poison(); // DP-13: host hook may retain JsValues in C++ state
+        NoteHostHook(I, o);
         const ArenaWorkGuard work(I);
         if (val.type == JsType::String && val.as.str) // innerHTML / textContent / attributes read it all
             I.ChargeBulk(val.as.str->len / kBulkBytesPerItem);
@@ -1100,21 +1131,8 @@ Result<JsValue> WriteMember(Interp& I, const JsValue& obj, const char* key, u32 
     if (o->isArray && IsNameEq(key, keyLen, "length"))
     {
         JS_TRY_ASSIGN(JsValue num, ToNumber(I, val));
-        i64 newLen = -1;
-        if (num.as.num.isInt)
-        {
-            newLen = num.as.num.ival;
-        }
-        else
-        {
-            const Sf32 f = num.as.num.fval;
-            if (Sf32IsNaN(f) || Sf32IsInf(f) || (Sf32IsNegative(f) && !Sf32IsZero(f)))
-                return ThrowRangeError(I, "Invalid array length", ErrorCode::InvalidArgument);
-            const Sf32 fl = Sf32Floor(f);
-            if (!Sf32Equal(f, fl) || !Sf32LessThan(fl, Sf32FromU32(kMaxArrayIndex)))
-                return ThrowRangeError(I, "Invalid array length", ErrorCode::InvalidArgument);
-            newLen = static_cast<i64>(Sf32ToU32(fl));
-        }
+        // -0 is the only number not stored as an integer that is a length.
+        const i64 newLen = num.as.num.isInt ? num.as.num.ival : (Sf64IsZero(num.as.num.fval) ? 0 : -1);
         if (newLen < 0 || newLen >= static_cast<i64>(kMaxArrayIndex))
             return ThrowRangeError(I, "Invalid array length", ErrorCode::InvalidArgument);
         if (newLen > static_cast<i64>(o->length))
@@ -1211,7 +1229,7 @@ Result<JsValue> InvokeNativeFromArgStack(Interp& I, JsFunction* fn, const JsValu
     I.argTop = argBase;
     if (fn->nativeId == kNativeCallback && fn->nativeCall)
     {
-        I.arena.Poison(); // DP-13: host callback may retain JsValues in C++ state
+        NoteHostCall(I, fn);
         return fn->nativeCall(I, recv, args, argc, fn->nativeCtx);
     }
     return CallNative(I, fn->nativeId, recv, args, argc);
@@ -1222,12 +1240,14 @@ Result<JsValue> InvokeNativeFromArgStack(Interp& I, JsFunction* fn, const JsValu
 Result<Env*> SetupBlockEnv(Interp& I, const AstNode* n, Env* parent, bool newScope)
 {
     Env* env = parent;
-    if (newScope && BlockNeedsScope(n))
+    if (newScope && BlockNeedsScope(I, n))
     {
         env = EnvNew(I.arena, parent);
         if (!env)
             return Err{ErrorCode::OutOfMemory};
     }
+    I.ChargeBulk(n->kidCount);
+    ScopeMeter meter(I);
     for (u32 i = 0; i < n->kidCount; ++i)
     {
         const AstNode* s = n->kids[i];
@@ -1239,12 +1259,12 @@ Result<Env*> SetupBlockEnv(Interp& I, const AstNode* n, Env* parent, bool newSco
             fn->node = s;
             fn->closure = env;
             fn->name = s->str;
-            if (!EnvDefine(env, I.arena, s->str, s->strLen, JsValue::Fn(fn), ScopeMeter(I)))
+            if (!EnvDefine(env, I.arena, s->str, s->strLen, JsValue::Fn(fn), meter))
                 return Err{ErrorCode::OutOfMemory};
         }
     }
     if (!newScope && env && env->isVarScope)
-        JS_TRY(HoistVars(I, n, env));
+        JS_TRY(HoistVars(I, n, env, meter));
     return env;
 }
 
@@ -1273,6 +1293,7 @@ Result<void> PushExpr(Interp& I, const AstNode* n, Env* env, bool& immediate, Js
         return {};
     case Ast::StringLit:
     {
+        I.ChargeBulk(n->strLen / kBulkBytesPerItem);
         JsString* s = MakeString(I.arena, n->str, n->strLen);
         if (!s)
             return Err{ErrorCode::OutOfMemory};
@@ -1367,7 +1388,7 @@ Result<void> PushExpr(Interp& I, const AstNode* n, Env* env, bool& immediate, Js
         char* buf = nullptr;
         u32 len = 0;
         u32 cap = 0;
-        if (!TemplateAppend(I.arena, buf, len, cap, n->keys[0], n->keyLens[0]))
+        if (!TemplateAppend(I, buf, len, cap, n->keys[0], n->keyLens[0]))
             return Err{ErrorCode::OutOfMemory};
         if (n->kidCount == 0)
         {
@@ -1540,6 +1561,17 @@ Result<void> PushExpr(Interp& I, const AstNode* n, Env* env, bool& immediate, Js
         f->argBase = I.argTop;
         return {};
     }
+    case Ast::Yield:
+    case Ast::Await:
+    {
+        JS_TRY_ASSIGN(EvalFrame * f, AllocFrame(I));
+        f->kind = FrameKind::Yield;
+        f->node = n;
+        f->env = env;
+        f->phase = 0;
+        f->argBase = I.argTop;
+        return {};
+    }
     case Ast::Spread:
     {
         Result<JsValue> se = ThrowError(I, "SyntaxError", "Unexpected spread element");
@@ -1613,7 +1645,15 @@ Result<void> PushStmt(Interp& I, const AstNode* n, Env* env, bool& immediate, Js
         return {};
     }
     case Ast::ExprStmt:
-        return PushExpr(I, n->a, env, immediate, immVal);
+    {
+        JS_TRY(PushExpr(I, n->a, env, immediate, immVal));
+        // `s += x` whose value no expression takes: it may append in place
+        // (EnvAppendString in object.h). PushExpr left the Assign frame on top.
+        const AstNode* e = n->a;
+        if (!immediate && e->kind == Ast::Assign && e->op == Op::AssignAdd && e->a && e->a->kind == Ast::Ident)
+            TopFrame(I).flag = true;
+        return {};
+    }
     case Ast::Block:
         return PushBlock(I, n, env, !n->boolVal, immediate, immVal);
     case Ast::ForOf:
@@ -1741,7 +1781,7 @@ Result<void> PushStmt(Interp& I, const AstNode* n, Env* env, bool& immediate, Js
 // scope). No-op when the class declares no instance fields.
 Result<void> PushFieldInit(Interp& I, JsFunction* ctor, JsObject* inst)
 {
-    if (!ctor || !inst || !ClassHasInstanceFields(ctor->cls))
+    if (!ctor || !inst || !ClassHasInstanceFields(I, ctor->cls))
         return {};
     Env* fe = EnvNew(I.arena, ctor->closure);
     if (!fe)
@@ -1759,7 +1799,141 @@ Result<void> PushFieldInit(Interp& I, JsFunction* ctor, JsObject* inst)
     return {};
 }
 
-// Run the iterative VM loop until I.frameTop unwinds back to `entryBase`.
+EvalFrame& FrameAt(Interp& I, u32 idx)
+{
+    return I.frameChunks[idx >> kFrameChunkShift][idx & (kFrameChunkSize - 1u)];
+}
+
+// The value that generator.return() throws through the body: it runs the
+// `finally` blocks on its way and no `catch` block ever sees it.
+Result<JsValue> CoReturnMarker(Interp& I)
+{
+    if (!I.coReturnMarker)
+    {
+        I.coReturnMarker = NewPlainObject(I);
+        if (!I.coReturnMarker)
+            return Err{ErrorCode::OutOfMemory};
+        I.arena.Pin(); // held by the Interp, not by a script value
+    }
+    return JsValue::Obj(I.coReturnMarker);
+}
+
+bool IsCoReturn(const Interp& I)
+{
+    return I.hasPendingThrow && I.coReturnMarker != nullptr && I.pendingThrow.type == JsType::Object &&
+           I.pendingThrow.as.obj == I.coReturnMarker;
+}
+
+// The inner iterator of a `yield*` frame.
+void LoadInner(const EvalFrame& f, IterCursor& inner)
+{
+    inner.kind = static_cast<u8>(f.extra);
+    inner.src = f.valB;
+    inner.iter = f.valB;
+    inner.next = f.valC;
+    inner.idx = f.idx;
+}
+
+// ECMA-262 15.5.5, `yield*` resumed by throw(f.valA) or return(f.valA): call
+// the inner iterator's method of that name. True: it ran, `out` is its value
+// and `finished` its `done`. False: it has no return(), so the outer body
+// returns at once. One without throw() is closed and a TypeError thrown.
+Result<bool> YieldStarForward(Interp& I, const EvalFrame& f, bool isReturn, JsValue& out, bool& finished)
+{
+    IterCursor inner{};
+    LoadInner(f, inner);
+    JsValue method = JsValue::Undefined();
+    if (inner.kind == kIterGeneric)
+    {
+        JS_TRY_ASSIGN(method, GetMember(I, inner.iter, isReturn ? "return" : "throw", isReturn ? 6 : 5));
+    }
+    if (!method.IsCallable())
+    {
+        if (isReturn)
+            return false;
+        JS_TRY(IterClose(I, inner));
+        Result<JsValue> te = ThrowTypeError(I, "The iterator does not provide a 'throw' method");
+        return Err{te.error()};
+    }
+    JS_TRY_ASSIGN(const JsValue res, CallFunction(I, method.as.fn, &f.valA, 1, inner.iter));
+    if (res.type != JsType::Object)
+    {
+        Result<JsValue> te = ThrowTypeError(I, "Iterator result is not an object");
+        return Err{te.error()};
+    }
+    JS_TRY_ASSIGN(const JsValue done, GetMember(I, res, "done", 4));
+    finished = ToBoolean(done);
+    JS_TRY_ASSIGN(out, GetMember(I, res, "value", 5));
+    return true;
+}
+
+// Move the frames and pending call arguments of the running coroutine, which
+// RunVm entered at `entryBase`, into its own block and leave both stacks as
+// they were before it was resumed.
+Result<void> CoSuspend(Interp& I, u32 entryBase)
+{
+    Coroutine* co = I.curCo;
+    // `yield` and `await` are only parsed directly in a coroutine's own body,
+    // which always runs in the RunVm that CoResume started.
+    if (!co || co->entryBase != entryBase || I.argTop < co->argEntry)
+    {
+        Result<JsValue> te = ThrowTypeError(I, "yield or await outside of its function");
+        return Err{te.error()};
+    }
+    const u32 frameCount = I.frameTop - entryBase;
+    const u32 argCount = I.argTop - co->argEntry;
+    if (frameCount > co->frameCap)
+    {
+        const u32 cap = frameCount > 2u * co->frameCap ? frameCount : 2u * co->frameCap;
+        EvalFrame* block = I.arena.NewArray<EvalFrame>(cap);
+        if (!block)
+            return Err{ErrorCode::OutOfMemory};
+        co->frames = block;
+        co->frameCap = cap;
+    }
+    if (argCount > co->argCap)
+    {
+        const u32 cap = argCount > 2u * co->argCap ? argCount : 2u * co->argCap;
+        JsValue* block = I.arena.NewArray<JsValue>(cap);
+        if (!block)
+            return Err{ErrorCode::OutOfMemory};
+        co->args = block;
+        co->argCap = cap;
+    }
+    EvalFrame* frames = static_cast<EvalFrame*>(co->frames);
+    for (u32 i = I.frameTop; i-- > entryBase;)
+    {
+        EvalFrame& f = FrameAt(I, i);
+        if (f.scoped)
+        {
+            // DP-13: an open loop scope is kept for good; the body goes on
+            // using what it allocated after any number of other calls.
+            I.arena.ScopeAbandon(f.scopeSaved);
+            f.scoped = false;
+        }
+        frames[i - entryBase] = f;
+    }
+    for (u32 i = 0; i < argCount; ++i)
+        co->args[i] = ArgAt(I, co->argEntry + i);
+    // For this copy and the one back in CoResume: a body that yields in the
+    // middle of a long argument list moves all of it for a handful of steps.
+    I.ChargeBulk(2 * (static_cast<u64>(frameCount) * sizeof(EvalFrame) + static_cast<u64>(argCount) * sizeof(JsValue)) /
+                 kBulkBytesPerItem);
+    co->frameCount = frameCount;
+    co->argCount = argCount;
+    I.flow = frames[0].savedFlow; // the JsCall frame at the bottom
+    I.frameTop = entryBase;
+    I.argTop = co->argEntry;
+    I.depth--;
+    // DP-13: `co` now holds pointers to values of any age. Every open scope is
+    // the caller's; one that began after `co` was made is kept.
+    I.arena.NoteMutation(co);
+    I.coSuspended = true;
+    return {};
+}
+
+// Run the iterative VM loop until I.frameTop unwinds back to `entryBase`, or
+// until the coroutine body that starts there suspends (I.coSuspended).
 Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
 {
     ErrorCode pendingErr = ErrorCode::Ok;
@@ -1844,7 +2018,7 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
                         f.savedErr = pendingErr;
                         f.pendingFlow = I.flow;
                         f.savedTarget = I.flowTarget;
-                        if (f.node->b)
+                        if (f.node->b && !IsCoReturn(I))
                         {
                             const JsValue thrown = I.pendingThrow;
                             I.hasPendingThrow = false;
@@ -2202,9 +2376,8 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
                     failWith(s.error());
                     break;
                 }
-                if (!TemplateAppend(I.arena, f.tmplBuf, f.tmplLen, f.tmplCap, s.value()->data, s.value()->len) ||
-                    !TemplateAppend(I.arena, f.tmplBuf, f.tmplLen, f.tmplCap, n->keys[f.idx + 1],
-                                    n->keyLens[f.idx + 1]))
+                if (!TemplateAppend(I, f.tmplBuf, f.tmplLen, f.tmplCap, s.value()->data, s.value()->len) ||
+                    !TemplateAppend(I, f.tmplBuf, f.tmplLen, f.tmplCap, n->keys[f.idx + 1], n->keyLens[f.idx + 1]))
                 {
                     failWith(ErrorCode::OutOfMemory);
                     break;
@@ -2214,6 +2387,7 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
                     pushChildExpr(n->kids[f.idx], env);
                 else
                 {
+                    I.ChargeBulk(f.tmplLen / kBulkBytesPerItem);
                     JsString* out = MakeString(I.arena, f.tmplBuf ? f.tmplBuf : "", f.tmplLen);
                     if (!out)
                         failWith(ErrorCode::OutOfMemory);
@@ -2406,7 +2580,14 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
                     if (n->op != Op::AssignPlain)
                     {
                         f.valB = JsValue::Undefined();
-                        EnvGet(env, target->str, target->strLen, f.valB, ScopeMeter(I));
+                        if (f.flag) // a `s += x` statement: read without ending the slot's ownership
+                        {
+                            EnvPeek(env, target->str, target->strLen, f.valB, ScopeMeter(I));
+                            if (f.valB.type == JsType::String && f.valB.as.str)
+                                f.extra = f.valB.as.str->len; // the text as read, see phase 10
+                        }
+                        else
+                            EnvGet(env, target->str, target->strLen, f.valB, ScopeMeter(I));
                         if (LogicalStops(n->op, f.valB))
                         {
                             completeWith(f.valB);
@@ -2513,8 +2694,54 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
             else if (f.phase == 10) // Ident: got rhs
             {
                 JsValue res = result;
+                if (f.flag && f.valB.type == JsType::String && f.valB.as.str && f.valB.as.str->len != f.extra)
+                {
+                    // The right-hand side ran a `s += y` of its own, which wrote
+                    // behind the text read before it. That text counts here, and
+                    // it is still the front part: appends never change it.
+                    I.ChargeBulk(f.extra / kBulkBytesPerItem);
+                    JsString* asRead = MakeString(I.arena, f.valB.as.str->data, f.extra);
+                    if (!asRead)
+                    {
+                        failWith(ErrorCode::OutOfMemory);
+                        break;
+                    }
+                    f.valB = JsValue::Str(asRead);
+                }
+                // A `s += x` statement on a string, with a right-hand side whose
+                // conversion runs no script: append behind the variable's text.
+                if (f.flag && f.valB.type == JsType::String && f.valB.as.str &&
+                    (result.type == JsType::String || result.type == JsType::Number || result.type == JsType::Boolean ||
+                     result.type == JsType::Null || result.type == JsType::Undefined))
+                {
+                    Result<JsString*> add = ToJsStringResult(I, result);
+                    if (!add)
+                    {
+                        failWith(add.error());
+                        break;
+                    }
+                    u64 copied = 0;
+                    const EnvAppend ap = EnvAppendString(env, I.arena, target->str, target->strLen, f.valB.as.str,
+                                                         add.value(), res, copied, ScopeMeter(I));
+                    if (ap == EnvAppend::OutOfMemory)
+                    {
+                        failWith(ErrorCode::OutOfMemory);
+                        break;
+                    }
+                    if (ap == EnvAppend::Done)
+                    {
+                        I.ChargeBulk(copied / kBulkBytesPerItem);
+                        completeWith(res);
+                        break;
+                    }
+                    res = result;
+                }
                 if (n->op != Op::AssignPlain)
                 {
+                    // valB is a second reference from here on: converting an object
+                    // on the right can run script that appends to the variable.
+                    if (f.valB.type == JsType::String && f.valB.as.str)
+                        f.valB.as.str->owned = 0;
                     Result<JsValue> cr = EvalCompoundOp(I, n->op, f.valB, result);
                     if (!cr)
                     {
@@ -2787,6 +3014,7 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
                     if (fn->fnKind == kFnBound && fn->nativeCtx)
                     {
                         const JsBoundFn* bd = static_cast<const JsBoundFn*>(fn->nativeCtx);
+                        I.ChargeBulk(4u * (static_cast<u64>(bd->argc) + argc));
                         // Insert the bound arguments in front of the actuals.
                         for (u32 k = 0; k < bd->argc; ++k)
                         {
@@ -2812,6 +3040,7 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
                     if (!isConstruct && fn->nativeId == kFnCall && recv.type == JsType::Function && recv.as.fn)
                     {
                         JsFunction* target = recv.as.fn;
+                        I.ChargeBulk(argc);
                         recv = argc > 0 ? ArgAt(I, f.argBase) : JsValue::Undefined();
                         for (u32 k = 1; k < argc; ++k)
                             SetArgAt(I, f.argBase + k - 1, ArgAt(I, f.argBase + k));
@@ -2840,6 +3069,7 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
                                 unwrapErr = true;
                                 break;
                             }
+                            I.ChargeBulk(arr.value()->length);
                             for (u32 k = 0; k < arr.value()->length; ++k)
                             {
                                 Result<void> pa = PushArg(I, arr.value()->elems[k]);
@@ -2881,7 +3111,17 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
                         failWith(te.error());
                         break;
                     }
-                    Result<JsValue> nr = InvokeNativeFromArgStack(I, fn, recv, f.argBase, argc);
+                    if (!isConstruct && (IsCollectionCtor(fn->nativeId) || fn->nativeId == kExtPromiseCtor))
+                    {
+                        I.argTop = f.argBase;
+                        Result<JsValue> te = ThrowTypeError(I, "Class constructor cannot be invoked without 'new'");
+                        failWith(te.error());
+                        break;
+                    }
+                    const bool dateText = fn->nativeId == kDateCtor && !isConstruct;
+                    Result<JsValue> nr = InvokeNativeFromArgStack(I, fn, recv, f.argBase, dateText ? 0 : argc);
+                    if (nr && dateText) // Date() without `new`: the current time as text
+                        nr = CallNative(I, kExtDateTextFirst, nr.value(), nullptr, 0);
                     if (!nr)
                         failWith(nr.error());
                     else
@@ -2890,7 +3130,7 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
                 }
                 // JS closure call: execute iteratively on the arena frame stack.
                 const AstNode* fnode = fn->node;
-                if (isConstruct && (fnode->kind == Ast::Arrow || fn->fnKind == kFnMethod))
+                if (isConstruct && !IsConstructor(I, fn))
                 {
                     I.argTop = f.argBase;
                     Result<JsValue> te = ThrowTypeError(I, "Value is not a constructor");
@@ -2937,6 +3177,16 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
                     break;
                 }
                 Env* callEnv = ce2.value();
+                if ((fnode->fnUses & (kFnIsGenerator | kFnIsAsync)) != 0)
+                {
+                    // The body runs as a coroutine, on frames of its own.
+                    Result<JsValue> cr = CoStart(I, fn, callEnv);
+                    if (!cr)
+                        failWith(cr.error());
+                    else
+                        completeWith(cr.value());
+                    break;
+                }
                 I.depth++;
 
                 // Replace Call frame in-place with JsCall boundary frame.
@@ -2971,7 +3221,7 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
                 }
                 // A base class runs its instance field initializers before the
                 // constructor body (pushed on top so they execute first).
-                if (!hasErr && isConstruct && fn->fnKind == kFnClassBase && ClassHasInstanceFields(fn->cls))
+                if (!hasErr && isConstruct && fn->fnKind == kFnClassBase && ClassHasInstanceFields(I, fn->cls))
                 {
                     Result<void> fi = PushFieldInit(I, fn, recv.as.obj);
                     if (!fi)
@@ -3212,6 +3462,7 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
                     // iteration's fresh lexical Env so iterations that do not
                     // escape a closure or pointer binding rewind cleanly.
                     BeginIterScope(I, f);
+                    I.ChargeBulk(4u * static_cast<u64>(f.env3->count)); // copied here, and back after the body
                     iterEnv = EnvCloneOwn(I.arena, f.env3, env);
                     if (!iterEnv)
                     {
@@ -3326,6 +3577,115 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
                 }
             }
             break;
+
+        case FrameKind::Yield:
+        {
+            // phase 0: evaluate the operand; 1: operand ready; 2: resumed by
+            // next(v); 3: by throw(v); 4: by return(v); 5: `yield*`, resumed by next(v).
+            if (f.phase == 0 && n->a)
+            {
+                f.phase = 1;
+                pushChildExpr(n->a, env);
+                break;
+            }
+            if (f.phase == 2)
+            {
+                completeWith(hasResult ? result : JsValue::Undefined());
+                break;
+            }
+            const bool delegate = n->kind == Ast::Yield && n->boolVal;
+            JsValue out = (f.phase == 0 || !hasResult) ? JsValue::Undefined() : result;
+            if (f.phase == 3 || f.phase == 4)
+            {
+                const bool isReturn = f.phase == 4;
+                JsValue raised = f.valA;
+                bool yields = false;
+                if (delegate)
+                {
+                    // throw() and return() go to the inner iterator first.
+                    bool finished = false;
+                    Result<bool> asked = YieldStarForward(I, f, isReturn, out, finished);
+                    if (!asked)
+                    {
+                        failWith(asked.error());
+                        break;
+                    }
+                    yields = asked.value() && !finished;
+                    if (finished && !isReturn)
+                    {
+                        completeWith(out); // the inner iterator caught it and ended
+                        break;
+                    }
+                    if (finished)
+                        I.curCo->returnValue = out;
+                }
+                if (!yields)
+                {
+                    if (isReturn)
+                    {
+                        Result<JsValue> marker = CoReturnMarker(I);
+                        if (!marker)
+                        {
+                            failWith(marker.error());
+                            break;
+                        }
+                        raised = marker.value();
+                    }
+                    I.pendingThrow = raised;
+                    I.hasPendingThrow = true;
+                    failWith(ErrorCode::BadState);
+                    break;
+                }
+                f.phase = 5;
+            }
+            else if (delegate)
+            {
+                IterCursor inner{};
+                if (f.phase == 1)
+                {
+                    Result<void> opened = IterOpen(I, out, inner);
+                    if (!opened)
+                    {
+                        failWith(opened.error());
+                        break;
+                    }
+                    out = JsValue::Undefined();
+                }
+                else
+                {
+                    LoadInner(f, inner);
+                }
+                const JsValue sent = out;
+                out = JsValue::Undefined();
+                Result<bool> more = IterStep(I, inner, out, &sent);
+                if (!more)
+                {
+                    failWith(more.error());
+                    break;
+                }
+                if (!more.value())
+                {
+                    completeWith(out);
+                    break;
+                }
+                f.extra = inner.kind;
+                f.valB = inner.kind == kIterGeneric ? inner.iter : inner.src;
+                f.valC = inner.next;
+                f.idx = inner.idx;
+                f.phase = 5;
+            }
+            else
+            {
+                f.phase = 2;
+            }
+            Result<void> saved = CoSuspend(I, entryBase);
+            if (!saved)
+            {
+                failWith(saved.error());
+                break;
+            }
+            return out;
+        }
 
         case FrameKind::Return:
             if (f.phase == 0)
@@ -3743,8 +4103,7 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
                 f.valB = result;
                 if (result.type == JsType::Null)
                     f.valC = JsValue::Null();
-                else if (result.type == JsType::Function && result.as.fn && result.as.fn->fnKind != kFnMethod &&
-                         !(result.as.fn->node && result.as.fn->node->kind == Ast::Arrow))
+                else if (result.type == JsType::Function && IsConstructor(I, result.as.fn))
                 {
                     Result<JsValue> pp = GetMember(I, result, "prototype", 9);
                     if (!pp)
@@ -3903,6 +4262,11 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
                 completeWith(f.valA);
                 break;
             }
+            if (!I.Tick()) // a method makes a function, like a function expression
+            {
+                failWith(ErrorCode::Timeout);
+                break;
+            }
             const AstNode* m = n->kids[f.idx];
             if (m->a)
             {
@@ -4045,7 +4409,7 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
                 }
                 else
                 {
-                    if (pfn->fnKind == kFnMethod || (pfn->node && pfn->node->kind == Ast::Arrow))
+                    if (!IsConstructor(I, pfn))
                     {
                         I.argTop = f.argBase;
                         Result<JsValue> te = ThrowTypeError(I, "Super constructor is not a constructor");
@@ -4104,7 +4468,7 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
                             hasResult = false;
                         }
                     }
-                    if (!hasErr && pfn->fnKind == kFnClassBase && ClassHasInstanceFields(pfn->cls) &&
+                    if (!hasErr && pfn->fnKind == kFnClassBase && ClassHasInstanceFields(I, pfn->cls) &&
                         inst.type == JsType::Object)
                     {
                         Result<void> fi = PushFieldInit(I, pfn, inst.as.obj);
@@ -4126,6 +4490,13 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
                     JsObject* src = result.as.obj;
                     JsObject* dst = f.valA.as.obj;
                     bool oom = false;
+                    if (src->hostKind == JsHostKind::Collection || src->hostKind == JsHostKind::Promise)
+                    {
+                        // `class X extends Map`: the instance gets the entries
+                        // (or the promise's state) that the parent just made.
+                        I.arena.NoteMutation(dst); // DP-13: they are younger
+                        ObjSetHost(dst, src->hostKind, src->hostData, src->hostGet, src->hostSet);
+                    }
                     ChargeOwnSlots(I, src);
                     for (PropChunk* c = src->head; c && !oom; c = c->next)
                         for (u32 i = 0; i < PropChunk::kSlots && !oom; ++i)
@@ -4231,7 +4602,12 @@ Result<JsValue> EvalStmt(Interp& I, const AstNode* n, Env* env)
     JS_TRY(PushStmt(I, n, env, imm, iv));
     if (imm)
         return iv;
-    return RunVm(I, entryBase, false, JsValue::Undefined());
+    Result<JsValue> r = RunVm(I, entryBase, false, JsValue::Undefined());
+    // The value of a `s += x` statement can be the string that `s` owns alone
+    // (JsOwnedStr in object.h); the caller is a second reference to it.
+    if (r && r.value().type == JsType::String && r.value().as.str)
+        r.value().as.str->owned = 0;
+    return r;
 }
 
 // ----------------------- function call (re-entrant from C++ builtins) -----------------------
@@ -4254,7 +4630,7 @@ Result<JsValue> CallFunction(Interp& I, JsFunction* fn, const JsValue* args, u32
 
     if (fn->nativeId == kNativeCallback && fn->nativeCall)
     {
-        I.arena.Poison(); // DP-13: host callback may retain JsValues in C++ state
+        NoteHostCall(I, fn);
         return fn->nativeCall(I, thisVal, args, argc, fn->nativeCtx);
     }
     if (fn->nativeId != 0)
@@ -4272,6 +4648,8 @@ Result<JsValue> CallFunction(Interp& I, JsFunction* fn, const JsValue* args, u32
     // the scope opens before BindCallEnv and the shared JsCall completion closes it.
     const u64 scopeMark = I.arena.Mark();
     JS_TRY_ASSIGN(Env * callEnv, BindCallEnv(I, fn, argc, [&](u32 k) { return args[k]; }, thisVal));
+    if ((node->fnUses & (kFnIsGenerator | kFnIsAsync)) != 0)
+        return CoStart(I, fn, callEnv);
 
     const u32 entryBase = I.frameTop;
     JS_TRY_ASSIGN(EvalFrame * cf, AllocFrame(I));
@@ -4299,6 +4677,129 @@ Result<JsValue> CallFunction(Interp& I, JsFunction* fn, const JsValue* args, u32
         return Err{pr.error()};
     }
     return RunVm(I, entryBase, imm, iv);
+}
+
+Result<JsValue> CoResume(Interp& I, Coroutine* co, CoResumeMode mode, const JsValue& v, bool& suspended)
+{
+    suspended = false;
+    if (co->state == kCoRunning)
+        return ThrowTypeError(I, "Generator is already running");
+    if (co->state == kCoDone || (co->state == kCoStart && mode != CoResumeMode::Next))
+    {
+        co->state = kCoDone;
+        if (mode == CoResumeMode::Throw)
+        {
+            I.pendingThrow = v;
+            I.hasPendingThrow = true;
+            return Err{ErrorCode::BadState};
+        }
+        return mode == CoResumeMode::Return ? v : JsValue::Undefined();
+    }
+    // Each body that is running adds a RunVm to the native stack, like a
+    // native function that calls back into script (see CallFunction).
+    if (NativeStackLow())
+    {
+        I.hasPendingThrow = false;
+        return Err{ErrorCode::Overflow};
+    }
+    if (I.nativeDepth >= kMaxNativeReentry || I.depth >= I.maxDepth)
+        return ThrowRangeError(I, "Maximum call stack size exceeded", ErrorCode::Overflow);
+    NativeDepthGuard nativeGuard(I);
+
+    const u32 entryBase = I.frameTop;
+    const u32 argEntry = I.argTop;
+    const Flow outerFlow = I.flow;
+    bool hasResult = false;
+    JsValue result = JsValue::Undefined();
+    Result<void> pushed{};
+    if (co->state == kCoStart)
+    {
+        Result<EvalFrame*> base = AllocFrame(I);
+        if (base)
+        {
+            EvalFrame* cf = base.value();
+            cf->kind = FrameKind::JsCall;
+            cf->node = co->fn->node;
+            cf->env = co->env;
+            cf->savedFlow = outerFlow;
+            cf->phase = 1;
+            I.flow = Flow::Normal;
+            pushed = PushFunctionBody(I, co->fn->node->a, co->env, hasResult, result);
+        }
+        else
+        {
+            pushed = Err{base.error()};
+        }
+    }
+    else
+    {
+        const EvalFrame* frames = static_cast<const EvalFrame*>(co->frames);
+        for (u32 i = 0; i < co->frameCount && pushed; ++i)
+        {
+            Result<EvalFrame*> slot = AllocFrame(I);
+            if (!slot)
+            {
+                pushed = Err{slot.error()};
+                break;
+            }
+            *slot.value() = frames[i];
+            // Positions on the argument stack, which starts elsewhere now.
+            slot.value()->argBase = frames[i].argBase - co->argEntry + argEntry;
+        }
+        for (u32 i = 0; i < co->argCount && pushed; ++i)
+            pushed = PushArg(I, co->args[i]);
+        if (pushed)
+        {
+            FrameAt(I, entryBase).savedFlow = outerFlow;
+            I.flow = Flow::Normal;
+            EvalFrame& top = TopFrame(I); // the `yield` / `await` that suspended it
+            if (mode == CoResumeMode::Next)
+            {
+                hasResult = true;
+                result = v;
+            }
+            else
+            {
+                top.phase = mode == CoResumeMode::Throw ? 3 : 4;
+                top.valA = v;
+                if (mode == CoResumeMode::Return)
+                    co->returnValue = v;
+            }
+        }
+    }
+    if (!pushed)
+    {
+        I.frameTop = entryBase;
+        I.argTop = argEntry;
+        I.flow = outerFlow;
+        co->state = kCoDone;
+        return Err{pushed.error()};
+    }
+    co->state = kCoRunning;
+    co->entryBase = entryBase;
+    co->argEntry = argEntry;
+    Coroutine* const outer = I.curCo;
+    I.curCo = co;
+    I.depth++;
+    I.coSuspended = false;
+    Result<JsValue> r = RunVm(I, entryBase, hasResult, result);
+    I.curCo = outer;
+    if (I.coSuspended)
+    {
+        I.coSuspended = false;
+        suspended = true;
+        co->state = kCoSuspended;
+        return r;
+    }
+    co->state = kCoDone;
+    if (!r && IsCoReturn(I))
+    {
+        // return(v) went through every `finally` and none replaced it.
+        I.hasPendingThrow = false;
+        I.pendingThrow = JsValue::Undefined();
+        return co->returnValue;
+    }
+    return r;
 }
 
 } // namespace duetos::web::js

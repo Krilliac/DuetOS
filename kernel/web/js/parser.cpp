@@ -47,7 +47,12 @@
  * the lexer never produces in an identifier, so scripts cannot reach
  * them.
  *
- * GAP: generators / async functions, private `#names`, static blocks,
+ * `async`, `await` and `yield` are ordinary identifiers except where the
+ * grammar makes them keywords: `async` before `function`, an arrow or a
+ * method name, `await` inside an async function, `yield` inside a generator.
+ *
+ * GAP: async generators (`async function*`), `for await`, top-level `await`,
+ * private `#names`, static blocks,
  * `new.target`, `super` in OBJECT-literal methods (`super` works in
  * class bodies only), and multiple labels on one loop (`a: b: for`
  * -- only the innermost label binds to the loop). A derived-class
@@ -104,6 +109,11 @@ struct Parser
     // reference counts (`{arguments}`, a default value, a pattern).
     bool argumentsUsed = false;
     SelfName* selfNames = nullptr;
+
+    // The function being parsed is a generator / is async: `yield` / `await`
+    // are operators in its body (not in functions nested in it).
+    bool inGenerator = false;
+    bool inAsync = false;
 
     u32 tmpCounter = 0; // uniquifies hidden %t<N> temporaries
     bool noIn = false;  // for-statement init: `in` is not a binary operator
@@ -295,6 +305,27 @@ struct NoInScope
     ~NoInScope() { p.noIn = saved; }
     NoInScope(const NoInScope&) = delete;
     NoInScope& operator=(const NoInScope&) = delete;
+};
+
+// RAII: whether `yield` / `await` are operators, for one function's parameters
+// and body (kFnIs* bits).
+struct FnKindScope
+{
+    Parser& p;
+    bool savedGenerator;
+    bool savedAsync;
+    FnKindScope(Parser& pp, u8 fnBits) : p(pp), savedGenerator(pp.inGenerator), savedAsync(pp.inAsync)
+    {
+        p.inGenerator = (fnBits & kFnIsGenerator) != 0;
+        p.inAsync = (fnBits & kFnIsAsync) != 0;
+    }
+    ~FnKindScope()
+    {
+        p.inGenerator = savedGenerator;
+        p.inAsync = savedAsync;
+    }
+    FnKindScope(const FnKindScope&) = delete;
+    FnKindScope& operator=(const FnKindScope&) = delete;
 };
 
 // RAII: a function body starts a fresh label frame.
@@ -1220,6 +1251,7 @@ void ParseFunctionTail(Parser& p, AstNode* fn)
         return;
     NodeVec prologue;
     LabelFrame labels(p);
+    FnKindScope fnKind(p, fn->fnUses);
     const bool outerArguments = p.argumentsUsed; // an arrow shares its parent's, this does not
     p.argumentsUsed = false;
     ParseParams(p, fn, prologue);
@@ -1264,6 +1296,24 @@ bool IsKeyStart(Tok k)
     return IsIdentName(k) || k == Tok::String || k == Tok::Number || k == Tok::LBracket;
 }
 
+// `async` and `*` before a method name, as kFnIs* bits. `async` alone can
+// also be a key or a method name: it is a prefix only when a key follows.
+u8 ParseMethodPrefix(Parser& p)
+{
+    u8 bits = 0;
+    if (IsWord(p.Cur(), "async") && !p.Peek(1).newlineBefore &&
+        (IsKeyStart(p.Peek(1).kind) || p.Peek(1).kind == Tok::Star))
+    {
+        bits |= kFnIsAsync;
+        p.Adv();
+    }
+    if (p.Accept(Tok::Star))
+        bits |= kFnIsGenerator;
+    if (bits == (kFnIsAsync | kFnIsGenerator))
+        p.Fail("async generators are not supported");
+    return bits;
+}
+
 // Object literal: { key: value, [expr]: value, method(params) { ... },
 // get k() {}, set k(v) {}, ...spread, shorthand, __proto__: v }
 AstNode* ParseObjectLit(Parser& p)
@@ -1297,8 +1347,9 @@ AstNode* ParseObjectLit(Parser& p)
         }
         else
         {
+            const u8 fnBits = ParseMethodPrefix(p);
             // `get` / `set` accessor prefix (only when a key follows).
-            if ((IsWord(p.Cur(), "get") || IsWord(p.Cur(), "set")) && IsKeyStart(p.Peek(1).kind))
+            if (fnBits == 0 && (IsWord(p.Cur(), "get") || IsWord(p.Cur(), "set")) && IsKeyStart(p.Peek(1).kind))
             {
                 kind = (p.Cur().start[0] == 'g') ? kObjEntryGetter : kObjEntrySetter;
                 p.Adv();
@@ -1342,12 +1393,13 @@ AstNode* ParseObjectLit(Parser& p)
                 fn->str = key;
                 fn->strLen = keyLen;
                 fn->declKind = 3; // method: not constructible
+                fn->fnUses |= fnBits;
                 ParseFunctionTail(p, fn);
                 if (!p.ok)
                     return nullptr;
                 val = fn;
             }
-            else if (kind != kObjEntryValue)
+            else if (kind != kObjEntryValue || fnBits != 0)
             {
                 p.Fail("expected '(' after accessor name");
                 return nullptr;
@@ -1428,13 +1480,16 @@ bool LooksLikeArrow(Parser& p)
     return false;
 }
 
-AstNode* ParseArrow(Parser& p)
+AstNode* ParseArrow(Parser& p, bool isAsync = false)
 {
     AstNode* fn = p.Node(Ast::Arrow);
     if (!fn)
         return nullptr;
+    if (isAsync)
+        fn->fnUses |= kFnIsAsync;
     NodeVec prologue;
     LabelFrame labels(p);
+    FnKindScope fnKind(p, fn->fnUses);
     if (IsBindingName(p.Kind()))
     {
         // single param without parens
@@ -1479,12 +1534,23 @@ AstNode* ParseArrow(Parser& p)
     return p.ok ? fn : nullptr;
 }
 
-AstNode* ParseFunctionExpr(Parser& p)
+AstNode* ParseFunctionExpr(Parser& p, bool isAsync = false)
 {
     AstNode* fn = p.Node(Ast::Function);
     if (!fn)
         return nullptr;
     p.Adv(); // 'function'
+    if (isAsync)
+        fn->fnUses |= kFnIsAsync;
+    if (p.Accept(Tok::Star))
+    {
+        if (isAsync)
+        {
+            p.Fail("async generators are not supported");
+            return nullptr;
+        }
+        fn->fnUses |= kFnIsGenerator;
+    }
     if (p.Is(Tok::Ident))
     {
         fn->str = p.Cur().start;
@@ -1552,7 +1618,8 @@ AstNode* ParseClass(Parser& p, bool isDecl)
             m->boolVal = true;
             p.Adv();
         }
-        if ((IsWord(p.Cur(), "get") || IsWord(p.Cur(), "set")) && IsKeyStart(p.Peek(1).kind))
+        const u8 fnBits = ParseMethodPrefix(p);
+        if (fnBits == 0 && (IsWord(p.Cur(), "get") || IsWord(p.Cur(), "set")) && IsKeyStart(p.Peek(1).kind))
         {
             m->declKind = (p.Cur().start[0] == 'g') ? 1 : 2;
             p.Adv();
@@ -1591,11 +1658,17 @@ AstNode* ParseClass(Parser& p, bool isDecl)
             fn->str = m->str;
             fn->strLen = m->strLen;
             fn->declKind = 3;
+            fn->fnUses |= fnBits;
             ParseFunctionTail(p, fn);
             if (!p.ok)
                 return nullptr;
             if (!m->boolVal && m->declKind == 0 && !m->a && SliceEq(m->str, m->strLen, "constructor"))
             {
+                if (fnBits != 0)
+                {
+                    p.Fail("a class constructor cannot be async or a generator");
+                    return nullptr;
+                }
                 if (ctor)
                 {
                     p.Fail("a class may only have one constructor");
@@ -1611,7 +1684,7 @@ AstNode* ParseClass(Parser& p, bool isDecl)
         }
         else
         {
-            if (m->declKind != 0)
+            if (m->declKind != 0 || fnBits != 0)
             {
                 p.Fail("expected '(' after accessor name");
                 return nullptr;
@@ -1621,6 +1694,7 @@ AstNode* ParseClass(Parser& p, bool isDecl)
             {
                 NoInScope noIn(p, false);
                 LabelFrame labels(p);
+                FnKindScope fnKind(p, 0); // runs in the constructor, not in the function around the class
                 m->b = ParseAssign(p);
             }
             ExpectSemi(p);
@@ -1828,6 +1902,19 @@ AstNode* ParsePrimary(Parser& p)
 
     if (LooksLikeArrow(p))
         return ParseArrow(p);
+    if (IsWord(p.Cur(), "async") && !p.Peek(1).newlineBefore)
+    {
+        if (p.Peek(1).kind == Tok::KwFunction)
+        {
+            p.Adv();
+            return ParseFunctionExpr(p, true);
+        }
+        // `async x => ...` / `async (a, b) => ...`; `async(a, b)` is a call.
+        ++p.pos;
+        if (LooksLikeArrow(p))
+            return ParseArrow(p, true);
+        --p.pos;
+    }
 
     const Token& tk = p.Cur();
     switch (tk.kind)
@@ -1844,17 +1931,15 @@ AstNode* ParsePrimary(Parser& p)
         }
         else
         {
-            bool isInt = false;
-            i64 iv = 0;
-            Sf32 fv = duetos::core::Sf32Zero();
-            if (!ParseNumberText(tk.start, tk.len, isInt, iv, fv))
+            JsValue v;
+            if (!ParseNumberText(tk.start, tk.len, v))
             {
                 p.Fail("invalid numeric literal");
                 return nullptr;
             }
-            n->numIsInt = isInt;
-            n->numI = iv;
-            n->numF = fv;
+            n->numIsInt = v.as.num.isInt;
+            n->numI = v.as.num.ival;
+            n->numF = v.as.num.fval;
         }
         p.Adv();
         return n;
@@ -2158,6 +2243,18 @@ AstNode* ParsePostfix(Parser& p)
 
 AstNode* ParseUnary(Parser& p)
 {
+    if (p.inAsync && IsWord(p.Cur(), "await"))
+    {
+        ParseRecurseGuard recurseGuard(p);
+        if (ParseStackExhausted(p))
+            return nullptr;
+        AstNode* n = p.Node(Ast::Await);
+        if (!n)
+            return nullptr;
+        p.Adv();
+        n->a = ParseUnary(p);
+        return p.ok ? n : nullptr;
+    }
     // Prefix increment/decrement: ++x / --x — yields the NEW value.
     if (p.Is(Tok::PlusPlus) || p.Is(Tok::MinusMinus))
     {
@@ -2373,8 +2470,44 @@ Op AssignOpOf(Tok k)
     }
 }
 
+// `yield`, `yield a`, `yield* a`. The operand must start on the same line.
+AstNode* ParseYield(Parser& p)
+{
+    ParseRecurseGuard recurseGuard(p);
+    if (ParseStackExhausted(p))
+        return nullptr;
+    AstNode* n = p.Node(Ast::Yield);
+    if (!n)
+        return nullptr;
+    p.Adv();
+    if (p.Cur().newlineBefore)
+        return n;
+    n->boolVal = p.Accept(Tok::Star);
+    switch (p.Kind())
+    {
+    case Tok::RParen:
+    case Tok::RBracket:
+    case Tok::RBrace:
+    case Tok::Comma:
+    case Tok::Semicolon:
+    case Tok::Colon:
+    case Tok::TemplateExprEnd:
+    case Tok::KwIn:
+    case Tok::Eof:
+        if (n->boolVal)
+            p.Fail("expected expression after 'yield*'");
+        break;
+    default:
+        n->a = ParseAssign(p);
+        break;
+    }
+    return p.ok ? n : nullptr;
+}
+
 AstNode* ParseAssign(Parser& p)
 {
+    if (p.inGenerator && IsWord(p.Cur(), "yield"))
+        return ParseYield(p);
     AstNode* lhs = ParseTernary(p);
     if (!p.ok)
         return nullptr;
@@ -2993,9 +3126,9 @@ AstNode* ParseTry(Parser& p)
     return n;
 }
 
-AstNode* ParseFunctionDecl(Parser& p)
+AstNode* ParseFunctionDecl(Parser& p, bool isAsync = false)
 {
-    AstNode* fn = ParseFunctionExpr(p);
+    AstNode* fn = ParseFunctionExpr(p, isAsync);
     if (!p.ok || !fn)
         return fn;
     if (!fn->str)
@@ -3015,6 +3148,11 @@ AstNode* ParseStatement(Parser& p)
     if (ParseStackExhausted(p))
         return nullptr;
 
+    if (IsWord(p.Cur(), "async") && p.Peek(1).kind == Tok::KwFunction && !p.Peek(1).newlineBefore)
+    {
+        p.Adv();
+        return ParseFunctionDecl(p, true);
+    }
     switch (p.Kind())
     {
     case Tok::KwVar:

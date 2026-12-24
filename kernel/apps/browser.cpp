@@ -41,6 +41,7 @@
 #include "apps/browser/fetch_guard.h"
 #include "apps/browser/fetch_policy.h"
 #include "apps/browser/key_route.h"
+#include "apps/browser/page_key.h"
 #include "apps/browser/omnibox.h"
 #include "apps/browser/omnibox_classify.h"
 #include "apps/browser/page_canvas.h"
@@ -4491,6 +4492,21 @@ void ExtractHtmlTitle(const duetos::web::Node* doc, char* out, u32 cap)
     }
 }
 
+// What a script reads from `a.href` or `img.src` (JsDomUrlResolver): the address
+// that FollowHref would go to, with its "#fragment".
+bool ResolveForScript(const char* ref, char* out, u32 cap)
+{
+    const char* fragment = ref;
+    while (*fragment != '\0' && *fragment != '#')
+        ++fragment;
+    if (fragment == ref) // "" or "#place": this page
+    {
+        StrCopyCap(out, cap, g_images.page_url);
+        return StrLen(g_images.page_url) < cap && StrAppend(out, cap, fragment);
+    }
+    return ResolveUrl(g_images.page_url, ref, out, cap) == UrlRefStatus::Ok && StrAppend(out, cap, fragment);
+}
+
 // RenderPage — UI-decoupled: parse, script, lay out one page and stash
 // the display list + height for DrawBody. The DOM goes in the persistent
 // render arena (so click-time handler mutations persist); styles + layout
@@ -4577,6 +4593,7 @@ void RenderPage(const char* html, u32 len, const char* page_url, u32 viewport_w,
         // Timers set by page scripts are measured from "now" on the same
         // millisecond clock BrowserTick is later fed with.
         duetos::web::JsDomContextSetClock(ctx, duetos::time::MonotonicNs() / 1000000ull);
+        duetos::web::JsDomContextSetUrlResolver(ctx, ResolveForScript);
         RunScripts(ctx, doc);
         if (g_logout_teardown_pending)
             return;
@@ -5575,6 +5592,7 @@ void PrivArm()
         {
             g_state.page_ctx = duetos::web::JsDomContextCreateForTab(tab_id, g_state.page_doc, tr->dom_arena,
                                                                      s_lazy_console, sizeof(s_lazy_console));
+            duetos::web::JsDomContextSetUrlResolver(g_state.page_ctx, ResolveForScript);
         }
     }
     if (g_state.page_ctx != nullptr && duetos::web::JsDomContextInstallPrivBinding(g_state.page_ctx, &g_priv_bind))
@@ -8017,6 +8035,56 @@ void HandleAssistantEditChar(char c)
     (void)g_assist_session.FeedChar(c);
 }
 
+// Set while BrowserFeedKey hands a key on that the page has been offered:
+// Esc, Enter and characters go through BrowserFeedChar, which routes again.
+constinit bool g_page_had_key = false;
+
+// Whether the active page has the keyboard and a listener for it. Not while a
+// worker replaces the page, a logout waits to drop it, or the privileged-page
+// dialog asks about it.
+bool PageHearsKeys()
+{
+    return !g_page_had_key && g_state.mode == Mode::View && !g_state.fetch_in_flight && !g_logout_teardown_pending &&
+           !g_priv_confirm && g_state.page_ctx != nullptr && g_state.page_doc != nullptr &&
+           duetos::web::JsDomContextHasListener(g_state.page_ctx, "keydown");
+}
+
+// Run the page's keydown listeners for one key press. True when nothing else
+// may act on the key: a listener called preventDefault(), or the page went
+// away. Same rules as the click path in BrowserMouseInput: CompositorLock is
+// held and no fetch worker runs (PageHearsKeys).
+// GAP: keydown only (no keyup or keypress: applications are handed presses),
+// and always at <body>, not at a focused link -- revisit with page focus.
+bool DispatchKeyToPage(u16 keycode, u8 modifiers)
+{
+    using namespace duetos::drivers::input;
+    const PageKey key = PageKeyOf(keycode);
+    if (key.key[0] == '\0')
+        return false;
+    duetos::web::JsDomKeyInfo info;
+    info.code = key.code;
+    info.ctrl = (modifiers & kKeyModCtrl) != 0;
+    // A character arrives without modifiers (BrowserFeedChar).
+    info.shift = (modifiers & kKeyModShift) != 0 || key.shifted;
+    info.alt = (modifiers & kKeyModAlt) != 0;
+    info.meta = (modifiers & kKeyModMeta) != 0;
+    const bool prevented =
+        duetos::web::JsDomContextDispatchKey(g_state.page_ctx, nullptr, "keydown", key.key, key.keyCode, info);
+    if (g_logout_teardown_pending)
+    {
+        CompleteDeferredLogoutTeardownLocked();
+        return true;
+    }
+    if (g_state.page_ctx == nullptr)
+        return true;
+    if (duetos::web::JsDomContextConsumeDirty(g_state.page_ctx))
+    {
+        (void)RelayoutFromDoc(g_state.page_doc, g_state.render_viewport_w);
+        SaveActiveTabRuntime(ActiveTabHandleId());
+    }
+    return prevented;
+}
+
 // What the key router (apps/browser/key_route.h) needs to know about the
 // browser right now.
 BrowserKeyState CurrentKeyState()
@@ -8027,11 +8095,12 @@ BrowserKeyState CurrentKeyState()
     s.listMode = g_state.mode == Mode::History || g_state.mode == Mode::Bookmarks;
     s.startPage = g_state.mode == Mode::View && ShowStartPage();
     s.loading = g_state.fetch_in_flight;
+    s.pageListens = PageHearsKeys();
     return s;
 }
 
-// Carry out a routed key. False only for BrowserKeyRoute::Legacy: the caller's
-// older per-mode code handles the key.
+// Carry out a routed key. False for BrowserKeyRoute::Legacy, and for a key the
+// page heard and left alone: the caller's older per-mode code handles it.
 bool RunKeyRoute(BrowserKeyRoute route, u16 keycode, u8 modifiers)
 {
     using namespace duetos::drivers::input;
@@ -8105,6 +8174,8 @@ bool RunKeyRoute(BrowserKeyRoute route, u16 keycode, u8 modifiers)
         RequestStopLocked();
         ForgetQueuedNavigation();
         return true;
+    case BrowserKeyRoute::Page:
+        return DispatchKeyToPage(keycode, modifiers);
     case BrowserKeyRoute::Swallow:
         return true;
     }
@@ -8844,6 +8915,11 @@ bool BrowserFeedKey(duetos::u16 keycode, duetos::u8 modifiers)
     // Text fields, the start page and Esc-while-loading are decided first.
     if (RunKeyRoute(RouteBrowserKey(CurrentKeyState(), keycode, modifiers), keycode, modifiers))
         return true;
+    struct PageHadKey
+    {
+        PageHadKey() { g_page_had_key = true; }
+        ~PageHadKey() { g_page_had_key = false; }
+    } pageHadKey;
 
     if (ctrl && !alt)
     {
@@ -10214,6 +10290,9 @@ void BrowserClickSelfTest()
                        "<script>"
                        "document.getElementById('b').addEventListener('click',"
                        "function(){ document.getElementById('out').textContent='hit'; });"
+                       "document.body.addEventListener('keydown', function(e){"
+                       "document.getElementById('out').textContent+=e.key+e.code+(e.ctrlKey?'^':'');"
+                       "if (e.key==='h') e.preventDefault(); });"
                        "</script>"
                        "</body></html>";
     const char* page_url = "http://example.com/dir/page";
@@ -10368,8 +10447,32 @@ void BrowserClickSelfTest()
         }
     }
 
+    // --- Check 7: keys. A key press runs the page's keydown listener once, by
+    // either way in, and preventDefault() keeps 'h' from opening History. What
+    // is typed in the address bar stays there. ---
+    {
+        g_state.mode = Mode::View;
+        (void)BrowserFeedChar('h');
+        const bool stayed = g_state.mode == Mode::View;
+        (void)BrowserFeedKey('k', duetos::drivers::input::kKeyModCtrl);
+        (void)BrowserFeedKey(duetos::drivers::input::kKeyArrowDown, 0);
+        g_state.mode = Mode::UrlEdit;
+        (void)BrowserFeedKey(duetos::drivers::input::kKeyArrowLeft, 0);
+        g_state.mode = Mode::View;
+        const duetos::web::Node* outEl = FindById(g_state.page_doc, "out");
+        const char* got = outEl != nullptr && outEl->firstChild != nullptr ? outEl->firstChild->text : nullptr;
+        if (!stayed || got == nullptr || !StrEqI(got, "hithKeyHkKeyK^ArrowDownArrowDown"))
+        {
+            SerialWrite("[browser-click-selftest] DIAG keys='");
+            SerialWrite(got != nullptr ? got : "");
+            SerialWrite("'\n");
+            fail(13);
+            goto restore;
+        }
+    }
+
     SerialWrite("[browser-click-selftest] PASS (retained ctx, addEventListener persists, dispatch fires handler "
-                "via textContent readback, live re-render surfaces mutated text, hit-test node + href)\n");
+                "via textContent readback, live re-render surfaces mutated text, hit-test node + href, keydown)\n");
 
 restore:
     DestroyTabRuntime(duetos::web::kJsDomDefaultTabId);
