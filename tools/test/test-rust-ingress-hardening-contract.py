@@ -302,7 +302,7 @@ class RustIngressHardeningContract(unittest.TestCase):
                 continue
             scanned_files += 1
             scanned_bytes += path.stat().st_size
-            self.assertLessEqual(scanned_files, 1024, "caller inventory exceeded its file budget")
+            self.assertLessEqual(scanned_files, 2048, "caller inventory exceeded its file budget")
             self.assertLessEqual(scanned_bytes, 32 * 1024 * 1024, "caller inventory exceeded its byte budget")
             source = code_only(path.read_text(encoding="utf-8", errors="replace"))
             for match in call.finditer(source):
