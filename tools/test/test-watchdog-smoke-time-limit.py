@@ -68,6 +68,13 @@ def alive(pid: int) -> bool:
     return True
 
 
+def default_signals() -> None:
+    """Run in the child: bash cannot trap a signal that was ignored when it
+    started, and `nohup` or a background job hands that state down."""
+    for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        signal.signal(sig, signal.SIG_DFL)
+
+
 class WatchdogSmokeTimeLimit(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = Path(tempfile.mkdtemp(prefix="wd-smoke-"))
@@ -286,6 +293,7 @@ class WatchdogSmokeTimeLimit(unittest.TestCase):
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                     start_new_session=True,
+                    preexec_fn=default_signals,
                 )
                 try:
                     self.assertIsNotNone(self.stub_pid(), "the stub VM never started")
