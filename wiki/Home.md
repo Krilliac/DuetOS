@@ -88,18 +88,18 @@ DuetOS is licensed under the terms in [`LICENSE`](../LICENSE).
 <!-- AUTO:stats -->
 | Metric | Count |
 |--------|-------|
-| Header files | 1311 |
-| Source files | 1492 |
+| Header files | 1317 |
+| Source files | 1494 |
 | Syscalls (numbered) | 244 |
 | Capability bits | 14 |
 | Kernel drivers | 18 |
 | Userland DLLs | 96 |
-| DLL exports (approx) | 5669 |
-| Test files | 1366 |
-| STUB markers | 39 |
-| GAP markers | 443 |
+| DLL exports (approx) | 6173 |
+| Test files | 1376 |
+| STUB markers | 150 |
+| GAP markers | 445 |
 | Wiki pages | 147 |
-| *Last synced* | *2026-12-24 11:51* |
+| *Last synced* | *2026-12-24 12:02* |
 <!-- /AUTO:stats -->
 
 _Run `docs/sync-wiki.sh sync` to refresh this block from the live tree._
