@@ -810,6 +810,12 @@ static inline void MsiPlanClose(MsiPlan* p)
     MsiDbClose(&p->db);
 }
 
+/* "X:\..." or nothing: a relative destination would follow the caller's drive. */
+static inline int MsiProfileKnown(const char* profile)
+{
+    return MsiLen(profile) >= 4 && profile[1] == ':' && profile[2] == '\\';
+}
+
 /* Build the plan. `extract` also decompresses the file contents (install).
  * Returns 0 and sets status (never 0 then) / error on refusal. Always
  * MsiPlanClose. */
@@ -817,8 +823,7 @@ static inline int MsiPlanBuild(MsiPlan* p, const u8* pkg, u32 len, const char* p
 {
     MsiZero(p, sizeof(*p));
     p->profile = profile;
-    /* "X:\..." or nothing: a relative destination would follow the caller's drive. */
-    if (MsiLen(profile) < 4 || profile[1] != ':' || profile[2] != '\\')
+    if (!MsiProfileKnown(profile))
         return MsiFail(p, MSI_ERR_INSTALL_FAILURE, "the user's profile folder is not known");
     if (!MsiDbOpen(&p->db, pkg, len))
         return MsiFail(p, MSI_ERR_PACKAGE_INVALID, "not a Windows Installer package");

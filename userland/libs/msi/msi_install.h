@@ -16,6 +16,9 @@
  * install or uninstall that stopped part way; the next run removes it from the
  * cache first. Removal reports success only when everything went.
  *
+ * A lookup has three answers. One that failed (MSI_UNKNOWN) never counts as "not
+ * there": the run stops with a failure instead of deleting or writing on a guess.
+ *
  * Caller serialises installs and uninstalls of one product: they race.
  */
 #ifndef DUETOS_MSI_INSTALL_H
@@ -28,6 +31,12 @@
 /* What write_file returns when it did not create the file, for example because
  * another program just did (ERROR_FILE_EXISTS). */
 #define MSI_NOT_CREATED 80u
+
+/* What file_exists, reg_key_exists and reg_value_exists return. Compare with one
+ * of these, never as a truth value. */
+#define MSI_UNKNOWN (-1) /* could not look: no handle left, no right to read, an I/O error */
+#define MSI_ABSENT 0     /* looked, and it is not there */
+#define MSI_PRESENT 1
 
 typedef struct MsiHost
 {
@@ -96,22 +105,24 @@ static inline u32 MsiParentKey(const char* key, u32 n)
     return n > 0 ? n - 1 : 0;
 }
 
-/* How much of `key` exists already, as a length. */
-static inline u32 MsiKeyHad(const MsiHost* h, const char* key)
+/* How much of `key` exists already, as a length in `*had`. Returns 0 when a
+ * lookup failed: then nobody knows. */
+static inline int MsiKeyHad(const MsiHost* h, const char* key, u32* had)
 {
     char walk[128];
-    u32 had = 0;
+    *had = 0;
     for (u32 i = 0;; ++i)
     {
         walk[i] = key[i];
         if (key[i] && key[i] != '\\')
             continue;
         walk[i] = 0;
-        if (!h->reg_key_exists(h->ctx, walk))
-            return had;
-        had = i;
+        const int there = h->reg_key_exists(h->ctx, walk);
+        if (there != MSI_PRESENT)
+            return there == MSI_ABSENT;
+        *had = i;
         if (!key[i])
-            return had;
+            return 1;
         walk[i] = '\\';
     }
 }
@@ -179,11 +190,24 @@ static inline u32 MsiRemove(const MsiPlan* p, const MsiHost* h, u32 nfiles, u32 
     return failed;
 }
 
-/* Whether the Uninstall entry `key` is one this file wrote. Its name alone says
- * nothing: a package chooses its own product code. */
+/* Whether the Uninstall entry `key` is one this file wrote (MSI_PRESENT etc.).
+ * Its name alone says nothing: a package chooses its own product code. */
 static inline int MsiOwnEntry(const MsiHost* h, const char* key, const char* cache)
 {
-    return h->reg_value_exists(h->ctx, key, "LocalPackage") && h->file_exists(h->ctx, cache);
+    const int marked = h->reg_value_exists(h->ctx, key, "LocalPackage");
+    return marked == MSI_PRESENT ? h->file_exists(h->ctx, cache) : marked;
+}
+
+static inline u32 MsiCannotLook(const MsiHost* h)
+{
+    return MsiReport(h, MSI_ERR_INSTALL_FAILURE, "could not find out what is installed; try again");
+}
+
+/* Remove an entry that holds nothing. One that is not empty stays: no failure. */
+static inline u32 MsiDropEmptyEntry(const MsiHost* h, const char* key)
+{
+    const u32 rc = h->reg_delete_key_if_empty(h->ctx, key);
+    return rc ? MsiReport(h, rc, "an empty Uninstall entry could not be checked or removed") : 0;
 }
 
 /* Uninstall: drop the entry and then the cache, once everything else is gone.
@@ -195,7 +219,7 @@ static inline u32 MsiDropEntry(const MsiHost* h, const char* key, const char* ca
     u32 failed = h->reg_delete_value(h->ctx, key, "WindowsInstaller");
     if (!failed)
         failed = h->reg_delete_tree(h->ctx, key);
-    if (!failed && h->reg_key_exists(h->ctx, key))
+    if (!failed && h->reg_key_exists(h->ctx, key) != MSI_ABSENT)
         failed = MSI_ERR_INSTALL_FAILURE;
     if (!failed) /* a cache left over is replaced by the next install */
         (void)h->delete_file(h->ctx, cache);
@@ -292,8 +316,11 @@ static inline u32 MsiPreflight(MsiPlan* p, const MsiHost* h)
     {
         MsiFileItem* f = &p->file_items[i];
         f->kept = 0;
-        if (!h->file_exists(h->ctx, f->path))
+        const int there = h->file_exists(h->ctx, f->path);
+        if (there == MSI_ABSENT)
             continue;
+        if (there != MSI_PRESENT)
+            return MsiCannotLook(h);
         if (!f->permanent)
             return MsiReport(h, MSI_ERR_INSTALL_FAILURE, "a file the package installs already exists");
         f->kept = 1;
@@ -302,8 +329,11 @@ static inline u32 MsiPreflight(MsiPlan* p, const MsiHost* h)
     {
         MsiRegItem* r = &p->reg_items[i];
         r->kept = 0;
-        if (!r->data || !h->reg_value_exists(h->ctx, r->key, r->name))
+        const int there = r->data ? h->reg_value_exists(h->ctx, r->key, r->name) : MSI_ABSENT;
+        if (there == MSI_ABSENT)
             continue;
+        if (there != MSI_PRESENT)
+            return MsiCannotLook(h);
         if (!r->permanent)
             return MsiReport(h, MSI_ERR_INSTALL_FAILURE, "a registry value the package writes already exists");
         r->kept = 1;
@@ -319,27 +349,36 @@ static inline u32 MsiApply(MsiPlan* p, const MsiHost* h, const u8* pkg, u32 len)
     (void)MsiAppend(key, sizeof(key), p->product);
     if (!MsiCachePath(h, p->product, cache))
         return MsiReport(h, MSI_ERR_INSTALL_FAILURE, "the profile path is too long");
-    if (h->reg_value_exists(h->ctx, key, "WindowsInstaller"))
+    const int installed = h->reg_value_exists(h->ctx, key, "WindowsInstaller");
+    if (installed == MSI_PRESENT)
         return MsiReport(h, MSI_ERR_PRODUCT_VERSION, "this product is already installed");
+    const int own = MsiOwnEntry(h, key, cache);
+    if (installed != MSI_ABSENT || own == MSI_UNKNOWN)
+        return MsiCannotLook(h);
     u32 rc = 0;
-    if (MsiOwnEntry(h, key, cache))
+    if (own == MSI_PRESENT)
         rc = MsiRemoveCached(p->product, h, key, cache); /* an earlier run stopped part way */
     else /* nobody's: a run that stopped between creating the key and its first or last value */
-        (void)h->reg_delete_key_if_empty(h->ctx, key);
-    if (!rc && h->reg_key_exists(h->ctx, key))
+        rc = MsiDropEmptyEntry(h, key);
+    const int left_over = rc ? MSI_ABSENT : h->reg_key_exists(h->ctx, key);
+    if (left_over == MSI_PRESENT)
         rc = MsiReport(h, MSI_ERR_INSTALL_FAILURE, "an Uninstall entry for this product code already exists");
+    else if (left_over != MSI_ABSENT)
+        rc = MsiCannotLook(h);
     if (!rc)
         rc = MsiPreflight(p, h);
+    u32 entry_had = 0;
+    if (!rc && !MsiKeyHad(h, key, &entry_had))
+        rc = MsiCannotLook(h);
     if (rc)
         return rc;
 
     u32 files = 0, regs = 0;
     int cached = 0, entry = 0;
-    const u32 entry_had = MsiKeyHad(h, key);
     rc = MsiMakeParents(h, cache);
     if (!rc)
     {
-        /* Ours by name, and the product is not installed: a leftover. */
+        /* Ours by name, and the product was looked up and is not installed: a leftover. */
         (void)h->delete_file(h->ctx, cache);
         rc = h->write_file(h->ctx, cache, pkg, len);
         cached = rc != MSI_NOT_CREATED;
@@ -374,13 +413,14 @@ static inline u32 MsiApply(MsiPlan* p, const MsiHost* h, const u8* pkg, u32 len)
         if (r->kept)
             continue;
         /* The files took a while: look again before writing over something. */
-        if (r->data && h->reg_value_exists(h->ctx, r->key, r->name))
+        u32 had = 0;
+        if ((r->data && h->reg_value_exists(h->ctx, r->key, r->name) != MSI_ABSENT) || !MsiKeyHad(h, r->key, &had))
         {
-            r->kept = 1;
+            r->kept = 1; /* somebody else's, or it may be */
             rc = MSI_ERR_INSTALL_FAILURE;
             break;
         }
-        r->had = (u8)MsiKeyHad(h, r->key);
+        r->had = (u8)had;
         rc = h->reg_create_key(h->ctx, r->key);
         if (!rc && r->data)
             rc = h->reg_set(h->ctx, r->key, r->name, r->type, r->data, r->len);
@@ -423,17 +463,29 @@ static inline u32 MsiUninstallProduct(const char* product, const MsiHost* h)
     (void)MsiAppend(key, sizeof(key), product);
     if (!MsiCachePath(h, product, cache))
         return MsiReport(h, MSI_ERR_INSTALL_FAILURE, "the profile path is too long");
+    if (!MsiProfileKnown(h->profile)) /* and with it where the cached package is */
+        return MsiReport(h, MSI_ERR_INSTALL_FAILURE, "the user's profile folder is not known");
     /* Ours, and installed or stopped part way. */
-    if (!h->reg_value_exists(h->ctx, key, "LocalPackage") ||
-        (!h->reg_value_exists(h->ctx, key, "WindowsInstaller") && !h->file_exists(h->ctx, cache)))
-    {
-        /* A run that stopped right before or after the entry left an empty key or the cache. */
-        (void)h->reg_delete_key_if_empty(h->ctx, key);
-        if (!h->reg_key_exists(h->ctx, key))
-            (void)h->delete_file(h->ctx, cache);
-        return MsiReport(h, MSI_ERR_UNKNOWN_PRODUCT, "that product is not installed");
-    }
-    return MsiRemoveCached(product, h, key, cache);
+    int ours = h->reg_value_exists(h->ctx, key, "LocalPackage");
+    if (ours == MSI_PRESENT)
+        ours = h->reg_value_exists(h->ctx, key, "WindowsInstaller");
+    if (ours == MSI_ABSENT)
+        ours = MsiOwnEntry(h, key, cache);
+    if (ours == MSI_PRESENT)
+        return MsiRemoveCached(product, h, key, cache);
+    if (ours != MSI_ABSENT)
+        return MsiCannotLook(h);
+    /* A run that stopped right before or after the entry left an empty key or the
+     * cache. The cache goes only when there is positively no entry it belongs to. */
+    const u32 rc = MsiDropEmptyEntry(h, key);
+    if (rc)
+        return rc;
+    const int left_over = h->reg_key_exists(h->ctx, key);
+    if (left_over == MSI_UNKNOWN)
+        return MsiCannotLook(h);
+    if (left_over == MSI_ABSENT)
+        (void)h->delete_file(h->ctx, cache);
+    return MsiReport(h, MSI_ERR_UNKNOWN_PRODUCT, "that product is not installed");
 }
 
 #endif /* DUETOS_MSI_INSTALL_H */

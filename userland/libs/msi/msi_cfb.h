@@ -70,6 +70,28 @@ static inline void MsiCfbClose(MsiCfb* c)
     MsiZero(c, sizeof(*c));
 }
 
+/* Whether a walk of the root's whole tree ends within the dir_count visits that
+ * MsiCfbFind allows itself. With a loop, or branches shared often enough,
+ * MsiCfbFind would give up before it reaches a stream and call it absent. */
+static inline int MsiCfbTreeIsSound(const MsiCfb* c)
+{
+    u32* stack = c->walk; /* at most 1 + 2 * dir_count entries */
+    u32 depth = 0, visited = 0;
+    stack[depth++] = MsiLe32(c->dir + 0x4C); /* root's child */
+    while (depth > 0)
+    {
+        const u32 id = stack[--depth];
+        if (id >= c->dir_count)
+            continue;
+        if (++visited > c->dir_count)
+            return 0;
+        const u8* e = c->dir + (size_t)id * 128;
+        stack[depth++] = MsiLe32(e + 0x44);
+        stack[depth++] = MsiLe32(e + 0x48);
+    }
+    return 1;
+}
+
 static inline int MsiCfbLoad(MsiCfb* c)
 {
     const u8* h = c->data;
@@ -125,7 +147,7 @@ static inline int MsiCfbLoad(MsiCfb* c)
         return 0;
     c->dir_count = bytes / 128;
     c->walk = (u32*)MSI_ALLOC((size_t)c->dir_count * 3 * sizeof(u32));
-    if (!c->walk)
+    if (!c->walk || !MsiCfbTreeIsSound(c))
         return 0;
     if (MsiLe32(h + 0x3C) != MSI_CFB_END)
     {

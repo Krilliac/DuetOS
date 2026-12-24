@@ -87,13 +87,18 @@ void* memcpy(void* dst, const void* src, size_t n)
 #define KEY_ALL 0xF003Fu
 #define ERROR_SUCCESS 0u
 #define ERROR_FILE_NOT_FOUND 2u
+#define ERROR_PATH_NOT_FOUND 3u
+#define ERROR_ACCESS_DENIED 5u
+#define ERROR_SHARING_VIOLATION 32u
 #define ERROR_CALL_NOT_IMPLEMENTED 120u
 #define ERROR_MORE_DATA 234u
 #define ERROR_NO_MORE_ITEMS 259u
 #define ERROR_UNKNOWN_PROPERTY 1608u
+#define ERROR_BAD_CONFIGURATION 1610u
 #define ERROR_INVALID_COMMAND_LINE 1639u
 #define INVALID_FILE ((HANDLE)(size_t) - 1)
 #define PROFILE_CAP 260u /* SHGetFolderPath may write MAX_PATH characters */
+#define INSTALLSTATE_BADCONFIG (-6)
 #define INSTALLSTATE_UNKNOWN (-1)
 #define INSTALLSTATE_ABSENT 2
 #define INSTALLSTATE_DEFAULT 5
@@ -118,10 +123,14 @@ static void HostRemoveDir(void* ctx, const char* path)
     (void)RemoveDirectoryA(path);
 }
 
+/* Only "file not found" and "path not found" say that something is not there. */
 static int HostFileExists(void* ctx, const char* path)
 {
     (void)ctx;
-    return GetFileAttributesA(path) != 0xFFFFFFFFu;
+    if (GetFileAttributesA(path) != 0xFFFFFFFFu)
+        return MSI_PRESENT;
+    const DWORD error = GetLastError();
+    return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND ? MSI_ABSENT : MSI_UNKNOWN;
 }
 
 static u32 HostWriteFile(void* ctx, const char* path, const u8* data, u32 len)
@@ -186,10 +195,11 @@ static u32 HostDeleteFile(void* ctx, const char* path)
     if (DeleteFileA(path))
         return 0;
     const DWORD error = GetLastError();
-    /* kernel32 calls most unlink failures "not found": ask the file. */
-    if (GetFileAttributesA(path) == 0xFFFFFFFFu)
+    /* kernel32 calls most unlink failures "not found": ask the file. A refusal is
+     * one whatever the query says. */
+    if (error != ERROR_ACCESS_DENIED && error != ERROR_SHARING_VIOLATION && HostFileExists(ctx, path) == MSI_ABSENT)
         return 0;
-    return error == 5 ? MSI_ERR_ACCESS_DENIED : MSI_ERR_INSTALL_FAILURE;
+    return error == ERROR_ACCESS_DENIED ? MSI_ERR_ACCESS_DENIED : MSI_ERR_INSTALL_FAILURE;
 }
 
 static u32 RegStatus(LSTATUS rc)
@@ -197,14 +207,21 @@ static u32 RegStatus(LSTATUS rc)
     return rc == 0 ? 0u : rc == 5 ? MSI_ERR_ACCESS_DENIED : MSI_ERR_INSTALL_FAILURE;
 }
 
+/* advapi32 answers "file not found" for a key or value that is not there, and
+ * another error when it could not look (87: the process has no handle left). */
+static int RegLookup(LSTATUS rc)
+{
+    return rc == 0 ? MSI_PRESENT : rc == (LSTATUS)ERROR_FILE_NOT_FOUND ? MSI_ABSENT : MSI_UNKNOWN;
+}
+
 static int HostKeyExists(void* ctx, const char* key)
 {
     (void)ctx;
     HANDLE h = 0;
-    if (RegOpenKeyExA(HKCU, key, 0, 0x20019u /* KEY_READ */, &h) != 0)
-        return 0;
-    RegCloseKey(h);
-    return 1;
+    const LSTATUS rc = RegOpenKeyExA(HKCU, key, 0, 0x20019u /* KEY_READ */, &h);
+    if (rc == 0)
+        RegCloseKey(h);
+    return RegLookup(rc);
 }
 
 static int HostValueExists(void* ctx, const char* key, const char* name)
@@ -212,11 +229,12 @@ static int HostValueExists(void* ctx, const char* key, const char* name)
     (void)ctx;
     HANDLE h = 0;
     DWORD len = 0;
-    if (RegOpenKeyExA(HKCU, key, 0, 0x20019u, &h) != 0)
-        return 0;
-    const LSTATUS rc = RegQueryValueExA(h, name, 0, 0, 0, &len);
+    LSTATUS rc = RegOpenKeyExA(HKCU, key, 0, 0x20019u, &h);
+    if (rc != 0)
+        return RegLookup(rc);
+    rc = RegQueryValueExA(h, name, 0, 0, 0, &len);
     RegCloseKey(h);
-    return rc == 0 || rc == (LSTATUS)ERROR_MORE_DATA;
+    return rc == (LSTATUS)ERROR_MORE_DATA ? MSI_PRESENT : RegLookup(rc);
 }
 
 static u32 HostCreateKey(void* ctx, const char* key)
@@ -446,7 +464,8 @@ EXPORT UINT MsiConfigureProductW(const WCHAR* product, int level, int state)
     return MsiConfigureProductA(code, level, state);
 }
 
-/* Value `name` of an msi-installed product's Uninstall entry. */
+/* Value `name` of an msi-installed product's Uninstall entry.
+ * ERROR_BAD_CONFIGURATION when it could not be looked up. */
 static u32 ProductValue(const char* product, const char* name, char* out, u32 cap)
 {
     char key[128] = MSI_UNINSTALL_KEY;
@@ -455,20 +474,24 @@ static u32 ProductValue(const char* product, const char* name, char* out, u32 ca
     if (!product || !MsiIsGuid(product))
         return MSI_ERR_INVALID_PARAMETER;
     (void)MsiAppend(key, sizeof(key), product);
-    if (RegOpenKeyExA(HKCU, key, 0, 0x20019u, &h) != 0)
-        return MSI_ERR_UNKNOWN_PRODUCT;
+    LSTATUS st = RegOpenKeyExA(HKCU, key, 0, 0x20019u, &h);
+    if (st != 0)
+        return RegLookup(st) == MSI_ABSENT ? MSI_ERR_UNKNOWN_PRODUCT : ERROR_BAD_CONFIGURATION;
     u32 rc = MSI_ERR_UNKNOWN_PRODUCT;
-    if (RegQueryValueExA(h, "WindowsInstaller", 0, 0, (unsigned char*)&mark, &mark_len) == 0 && mark == 1)
+    st = RegQueryValueExA(h, "WindowsInstaller", 0, 0, (unsigned char*)&mark, &mark_len);
+    if (st == 0 && mark == 1)
     {
         rc = ERROR_UNKNOWN_PROPERTY;
-        if (RegQueryValueExA(h, name, 0, &type, (unsigned char*)out, &len) == 0 && type == MSI_REG_SZ && len < cap)
+        st = RegQueryValueExA(h, name, 0, &type, (unsigned char*)out, &len);
+        if (st == 0 && type == MSI_REG_SZ && len < cap)
         {
             out[len] = 0;
             rc = ERROR_SUCCESS;
         }
     }
     RegCloseKey(h);
-    return rc;
+    /* A value too big for its buffer was read all the same: not one of ours. */
+    return st != (LSTATUS)ERROR_MORE_DATA && RegLookup(st) == MSI_UNKNOWN ? ERROR_BAD_CONFIGURATION : rc;
 }
 
 EXPORT UINT MsiEnumProductsA(DWORD index, char* product)
@@ -478,17 +501,22 @@ EXPORT UINT MsiEnumProductsA(DWORD index, char* product)
     if (!product)
         return MSI_ERR_INVALID_PARAMETER;
     key[MsiLen(key) - 1] = 0;
-    if (RegOpenKeyExA(HKCU, key, 0, 0x20019u, &h) != 0)
-        return ERROR_NO_MORE_ITEMS;
+    LSTATUS st = RegOpenKeyExA(HKCU, key, 0, 0x20019u, &h);
+    if (st != 0)
+        return RegLookup(st) == MSI_ABSENT ? ERROR_NO_MORE_ITEMS : ERROR_BAD_CONFIGURATION;
     DWORD seen = 0;
     u32 rc = ERROR_NO_MORE_ITEMS;
-    for (DWORD i = 0; rc != ERROR_SUCCESS; ++i)
+    for (DWORD i = 0; rc == ERROR_NO_MORE_ITEMS; ++i)
     {
         char name[128], version[64];
         DWORD len = sizeof(name);
-        if (RegEnumKeyExA(h, i, name, &len, 0, 0, 0, 0) != 0)
+        st = RegEnumKeyExA(h, i, name, &len, 0, 0, 0, 0);
+        if (st == (LSTATUS)ERROR_NO_MORE_ITEMS)
             break;
-        const u32 found = ProductValue(name, "DisplayVersion", version, sizeof(version));
+        const u32 found =
+            st == 0 ? ProductValue(name, "DisplayVersion", version, sizeof(version)) : ERROR_BAD_CONFIGURATION;
+        if (found == ERROR_BAD_CONFIGURATION) /* a product would be missing from the list */
+            rc = found;
         if (found != ERROR_SUCCESS && found != ERROR_UNKNOWN_PROPERTY)
             continue;
         if (seen++ == index)
@@ -553,6 +581,8 @@ EXPORT int MsiQueryProductStateA(const char* product)
 {
     char version[64];
     const u32 rc = ProductValue(product, "DisplayVersion", version, sizeof(version));
+    if (rc == ERROR_BAD_CONFIGURATION)
+        return INSTALLSTATE_BADCONFIG;
     return (rc == ERROR_SUCCESS || rc == ERROR_UNKNOWN_PROPERTY) ? INSTALLSTATE_DEFAULT : INSTALLSTATE_UNKNOWN;
 }
 

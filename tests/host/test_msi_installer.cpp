@@ -796,6 +796,59 @@ void LateFilesAndValuesSurvive()
     EXPECT_TRUE(value.keys == expected.keys);
 }
 
+// "Could not look" is neither "there" nor "not there": nothing is overwritten,
+// skipped or forgotten on a guess.
+void UnknownAnswersStopTheRun()
+{
+    // The entry may still be there after its removal, so the cache stays.
+    FakeSystem entry;
+    EXPECT_EQ(Install(entry, kMsiFixture_good), 0u);
+    MsiHost h = MakeHost(entry);
+    h.reg_key_exists = [](void*, const char*) -> int { return MSI_UNKNOWN; };
+    EXPECT_EQ(MsiUninstallProduct(MSI_FIXTURE_PRODUCT, &h), static_cast<u32>(MSI_ERR_INSTALL_FAILURE));
+    EXPECT_EQ(entry.files.count(kCache), 1u);
+
+    // A permanent component keeps what is there; for that it has to be there.
+    FakeSystem file;
+    h = MakeHost(file);
+    h.file_exists = [](void*, const char* p) -> int { return p == std::string(kBig) ? MSI_UNKNOWN : MSI_ABSENT; };
+    EXPECT_TRUE(MsiInstallPackage(kMsiFixture_permanent, sizeof(kMsiFixture_permanent), &h) != 0);
+    EXPECT_TRUE(file.files.empty());
+    EXPECT_TRUE(file.keys == FakeSystem{}.keys);
+    FakeSystem setting;
+    h = MakeHost(setting);
+    h.reg_value_exists = [](void*, const char* k, const char*) -> int
+    { return k == std::string("Software\\DuetOSMsiSmoke\\Kept") ? MSI_UNKNOWN : MSI_ABSENT; };
+    EXPECT_TRUE(MsiInstallPackage(kMsiFixture_permanent, sizeof(kMsiFixture_permanent), &h) != 0);
+    EXPECT_TRUE(setting.files.empty());
+    EXPECT_TRUE(setting.keys == FakeSystem{}.keys);
+
+    // Another program's value appears while the files are written, and the second
+    // look at it fails.
+    FakeSystem value;
+    value.late_keys["Software\\DuetOSMsiSmoke"]["Answer"] = "theirs";
+    h = MakeHost(value);
+    h.reg_value_exists = [](void* c, const char* k, const char* n) -> int
+    { return Sys(c).keys.count(k) != 0 && Sys(c).keys[k].count(n) != 0 ? MSI_UNKNOWN : MSI_ABSENT; };
+    EXPECT_TRUE(MsiInstallPackage(kMsiFixture_good, sizeof(kMsiFixture_good), &h) != 0);
+    EXPECT_EQ(value.keys["Software\\DuetOSMsiSmoke"]["Answer"], std::string("theirs"));
+
+    // An empty key that was there: a rollback must know that before it can fail.
+    FakeSystem key;
+    key.AddKey("Software\\DuetOSMsiSmoke");
+    const auto before = key.keys;
+    h = MakeHost(key);
+    h.reg_key_exists = [](void* c, const char* k) -> int
+    {
+        if (k == std::string("Software\\DuetOSMsiSmoke"))
+            return MSI_UNKNOWN;
+        return Sys(c).keys.count(k) != 0;
+    };
+    EXPECT_TRUE(MsiInstallPackage(kMsiFixture_good, sizeof(kMsiFixture_good), &h) != 0);
+    EXPECT_TRUE(key.files.empty());
+    EXPECT_TRUE(key.keys == before);
+}
+
 // Rollback removes exactly the keys the install created, whatever their depth.
 // Uninstall removes the package's own keys once they are empty.
 void KeysAreRemovedAtAnyDepth()
@@ -1078,6 +1131,7 @@ int main()
     AdditionsToTheEntryGoWithTheProduct();
     AStopInsideTheEntryUnlistsTheProduct();
     LateFilesAndValuesSurvive();
+    UnknownAnswersStopTheRun();
     KeysAreRemovedAtAnyDepth();
     PropertiesThatMoveDirectoriesAreRefused();
     DamagedCabinetIsRefused();

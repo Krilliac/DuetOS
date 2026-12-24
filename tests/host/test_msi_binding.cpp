@@ -448,6 +448,42 @@ void AnyLookupMayFail()
     EXPECT_TRUE(failed > 100);
 }
 
+// No LocalPackage value, but a cached package: the cache goes, and "not
+// installed" is the answer, only once the entry was seen to be gone or not ours.
+void ACacheWithoutItsMarkNeedsAnAnswerToo()
+{
+    Reset();
+    EXPECT_EQ(Install(), 0u);
+    Snapshot empty = Now();
+    empty.files.erase(kHello);
+    empty.values.clear();
+    Snapshot foreign = empty;
+    foreign.values[kEntry + "|DisplayName"] = "Other App";
+
+    for (const Snapshot* state : std::initializer_list<const Snapshot*>{&empty, &foreign})
+    {
+        for (const bool all : {true, false})
+        {
+            for (int at = 0;; ++at)
+            {
+                Restore(*state);
+                FailLookups(at, all);
+                const UINT rc = Remove();
+                const bool reached = g_lookups > at;
+                FailLookups(-1, false);
+                if (!reached)
+                    break;
+                if (state == &foreign)
+                    EXPECT_TRUE(Now() == foreign);
+                EXPECT_TRUE(g_keys.count(kEntry) == 0 || g_files.count(kCache) != 0);
+                EXPECT_TRUE(rc != 0);
+                if (rc == MSI_ERR_UNKNOWN_PRODUCT)
+                    EXPECT_EQ(g_keys.count(kEntry), state == &foreign ? size_t{1} : size_t{0});
+            }
+        }
+    }
+}
+
 // Listing: a product that could not be looked up is not "unknown", and a list
 // that broke off is not at its end.
 void ListingReportsWhatItCouldNotRead()
@@ -573,6 +609,7 @@ int main()
 
     AFailedLookupIsNotAnAbsentProduct();
     AnyLookupMayFail();
+    ACacheWithoutItsMarkNeedsAnAnswerToo();
     ListingReportsWhatItCouldNotRead();
     ARefusedDeleteIsNotAMissingFile();
     AnUnknownProfileIsNotAnAbsentProduct();
