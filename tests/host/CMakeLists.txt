@@ -14697,6 +14697,8 @@ if(UNIX)
     target_link_libraries(test_web_js_native_stack PRIVATE Threads::Threads)
 endif()
 add_test(NAME js_engine_stack_contract COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/../../tools/test/test-js-engine-stack-contract.py")
+# v-ci: the report that those margins cite keeps two functions of one name apart.
+add_test(NAME native_recursion_report_contract COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/../../tools/test/test-native-recursion-report-contract.py")
 # What indexing a non-ASCII string costs a page script.
 add_host_test(web_js_string_index)
 target_sources(test_web_js_string_index PRIVATE ${DUETOS_HOST_WEB_JS_SOURCES})
