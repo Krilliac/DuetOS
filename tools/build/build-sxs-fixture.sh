@@ -1,11 +1,15 @@
 #!/usr/bin/env bash
 #
-# build-sxs-fixture.sh — build the side-by-side DLL fixture pair.
+# build-sxs-fixture.sh — build the side-by-side DLL fixture pairs.
 #
 # WHAT:
 #   Compiles userland/libs/sxslib/sxslib.c into sxslib.dll and
 #   userland/apps/sxs_test/sxs_test.c into sxstest.exe, with the .exe
-#   statically importing two functions from the .dll.
+#   statically importing two functions from the .dll. A second pair,
+#   sxsplug.dll + sxshost.exe, is linked separately: the .exe loads the
+#   .dll with LoadLibrary, and the .dll imports a built-in DLL
+#   (oleaut32) that the .exe never names. SXSLIB.DLL imports it as well,
+#   and a decoy file of that name lies in the same folder.
 #
 # WHY:
 #   Unlike every other PE fixture in this tree, this pair is NOT embedded
@@ -18,7 +22,8 @@
 # USAGE:
 #   tools/build/build-sxs-fixture.sh --out-dir <dir>
 #
-#   Produces <dir>/SXSLIB.DLL and <dir>/SXSTEST.EXE. The names are the
+#   Produces <dir>/SXSLIB.DLL, <dir>/SXSTEST.EXE, <dir>/SXSPLUG.DLL,
+#   <dir>/SXSHOST.EXE and <dir>/oleaut32.dll. The names are the
 #   DOS 8.3 short names the FAT32 image builder writes, so the import
 #   name recorded in the .exe ("sxslib.dll") matches the on-disk entry
 #   case-insensitively with no short-name mangling involved.
@@ -76,7 +81,7 @@ COMMON=(-nostdlib -ffreestanding -fno-stack-protector -mno-stack-arg-probe)
     -Wl,--entry,DllMainCRTStartup \
     -Wl,--out-implib,"${IMPLIB}" \
     -Wl,--image-base,0x10400000 \
-    -o "${OUT_DIR}/sxslib.dll" "${DLL_SRC}"
+    -o "${OUT_DIR}/sxslib.dll" "${DLL_SRC}" -loleaut32
 # Two-step rename for case-insensitive filesystems (NTFS via WSL).
 mv -f "${OUT_DIR}/sxslib.dll" "${OUT_DIR}/sxslib.dll.tmp"
 mv -f "${OUT_DIR}/sxslib.dll.tmp" "${DLL_OUT}"
@@ -89,4 +94,22 @@ mv -f "${OUT_DIR}/sxslib.dll.tmp" "${DLL_OUT}"
     -Wl,--entry,mainCRTStartup \
     -o "${EXE_OUT}" "${EXE_SRC}" "${IMPLIB}" -lkernel32
 
-echo "[sxs-fixture] built $(basename "${DLL_OUT}") + $(basename "${EXE_OUT}") in ${OUT_DIR}"
+# The run-time pair. No import library: SXSHOST.EXE must not name the plugin or
+# anything the plugin needs, or the launch would map it.
+"${CC}" "${COMMON[@]}" -shared \
+    -Wl,--entry,DllMainCRTStartup \
+    -Wl,--image-base,0x10440000 \
+    -o "${OUT_DIR}/SXSPLUG.DLL" "${REPO_ROOT}/userland/libs/sxsplug/sxsplug.c" -loleaut32 -lkernel32
+"${CC}" "${COMMON[@]}" \
+    -e mainCRTStartup \
+    -Wl,--subsystem,console \
+    -Wl,--entry,mainCRTStartup \
+    -o "${OUT_DIR}/SXSHOST.EXE" "${REPO_ROOT}/userland/apps/sxs_plugin/sxs_plugin.c" -lkernel32
+
+# The decoy. The output name is the DLL name in its export table.
+"${CC}" "${COMMON[@]}" -shared \
+    -Wl,--entry,DllMainCRTStartup \
+    -Wl,--image-base,0x10480000 \
+    -o "${OUT_DIR}/oleaut32.dll" "${REPO_ROOT}/userland/libs/sxsplug/oleaut32_decoy.c"
+
+echo "[sxs-fixture] built SXSLIB.DLL + SXSTEST.EXE, SXSPLUG.DLL + SXSHOST.EXE and oleaut32.dll in ${OUT_DIR}"

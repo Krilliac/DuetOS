@@ -37,6 +37,26 @@ that links against the units under test as object libraries.
 The QEMU smoke gate is the canonical "did it run?" test. See
 [QEMU Smoke Tests](../tooling/QEMU-Smoke.md).
 
+### What counts as a crash in a log
+
+`tools/test/lib-fault-lines.sh` holds the one crash pattern the shell tools use
+(`boot-log-analyze.sh`, `duetos-baremetal-recon.sh`, `uefi-smoke.sh`,
+`guard-exploit-selftest-smoke.sh`). A matching line is let through only when the
+complete line is in `tools/test/known-selftest-lines.txt`, which
+`live-os-ux-and-security-suite.py` reads too. Do not skip by a word: "expected"
+also matches "unexpectedly". `test-boot-log-crash-filter-contract.py` runs all of
+them on a real clean boot log with and without a crash.
+
+### Launch time and ring-3 latency
+
+- `tools/qemu/lat-bench.sh` boots with `lat-bench=1` and prints JSON: syscall,
+  copy, pipe, futex and map costs for the native and Linux ABIs, and the phases
+  of a GUI program launch. It fails on a missing metric, on a launch that writes
+  1 KiB or more to the serial port, and with `--runs 2` when two boots disagree by
+  more than 40%. `--delay <phase>` adds 1 ms to one phase to prove the split.
+- `tools/test/streamed-exe-hash-check.sh` starts a 50 MiB EXE from disk and checks
+  that exactly that many bytes were hashed and that a hash rule still blocks it.
+
 ## On-Target Self-Tests
 
 Each subsystem owns its own self-test. The pattern is:

@@ -198,6 +198,38 @@ known export by name and by ordinal, assert the addresses match. A
 failure here is a clear "imports are broken" signal long before any PE
 binary is in flight.
 
+## What One Launch Costs
+
+`SpawnPeFile` does each step once per launch:
+
+- **Map only what is needed.** `proc/dll_preload_policy.h` splits the built-in
+  DLLs into an essential set, always mapped, and the rest, mapped when the EXE or
+  a DLL it pulls in imports or forwards to them. This applies on every machine.
+  A program can still `LoadLibrary` a DLL that was left out, and the run-time
+  path follows the imports of what it loads with the same code
+  (`MapNeededBuiltinDlls`). `dll-preload=full` on the kernel command line maps
+  everything, for comparison.
+- **Bind once.** Every import slot is resolved in one pass, after the whole DLL
+  set is mapped. `PeParseExports` keeps the header shape and a name hash, so a
+  lookup does not parse the DLL again.
+- **Hash once.** A streamed EXE is hashed while its sections are mapped
+  (`MapStreamThenAdmit`). The Guard, the deny rules and the Exploit Guard rules
+  judge that digest before the process is published, and a refusal drops the
+  mapping. The digest of an image inside the kernel's own read-only data is
+  kept; nothing that comes from a volume is.
+- **Stay quiet.** A normal launch writes under 1 KiB to the serial port. The
+  per-DLL and per-import lines (`loader/loader_trace.h`) print under a smoke
+  profile, which matches them, or with `launch-trace=1`. Failures always print.
+
+Each launch ends with one `[launch]` line: total and per-phase microseconds,
+DLLs, bound slots, missed and total lookups, bytes read and hashed, and serial
+bytes. Slots, misses, lookups and serial bytes are kernel-wide counters, so work
+on another CPU in the same window is included.
+`tools/qemu/lat-bench.sh` measures and checks it (see
+[Testing](../advanced/Testing.md)). Lab kernels accept `launch-delay=<phase>`,
+which adds 1 ms to one phase, and `launch-slots=1|2` prints a digest or a dump of
+every bound slot.
+
 ## Firmware Loader
 
 Firmware is a different beast: opaque blobs from a vendor that drivers
@@ -302,9 +334,10 @@ alone for `SYS_DLL_LOAD_FROM_PATH`) and concerns itself only with the
 bytes.
 
 Two loader-facing syscalls reach this surface from user mode:
-`SYS_DLL_LOAD_FROM_PATH` (205) loads a DLL by path through the DLL
-loader, and `SYS_COMPAT_QUERY` (206) exposes the per-image compat /
-API-set policy state to a caller. See [Syscalls](Syscalls.md).
+`SYS_DLL_LOAD_FROM_PATH` (205) loads a built-in DLL by name, or a DLL
+beside the program by relative path, together with the DLLs it needs, and
+`SYS_COMPAT_QUERY` (206) exposes the per-image compat / API-set policy state
+to a caller. See [Syscalls](Syscalls.md).
 
 ## How a DLL gets its address
 

@@ -12,6 +12,7 @@
 
 #include "arch/x86_64/serial.h"
 #include "core/panic.h"
+#include "loader/apiset_static.h"
 #include "fs/fat32.h"
 #include "loader/dll_loader.h"
 #include "loader/pe_loader.h"
@@ -1042,6 +1043,42 @@ void TestLongNamesAreCompared()
     EXPECT_EQ(proc->dll_images[1].ref_count, 2u);
 }
 
+// The binder follows an API-set import to its host DLL, so the reference that
+// keeps the host mapped has to do the same: a plugin imports shcore under its
+// contract name, and the program that loaded shcore first frees it.
+void TestApiSetImportKeepsItsHostMapped()
+{
+    g_vm.Reset();
+    mm::AddressSpace as{};
+    auto proc = MakeTestProcess(&as);
+
+    const auto host_pe = BuildSyntheticDll("shcore.dll", 0x10060000ULL, 0x1010u, {});
+    const auto plugin_pe =
+        BuildSyntheticDll("plugin.dll", 0x10070000ULL, 0x1020u, {"api-ms-win-shcore-scaling-l1-1-1.dll"});
+
+    const u64 b_host = ProcessBeginDllLoadBatch(proc.get(), 101);
+    const DllImage host = LoadPendingIntoProc(*proc, host_pe, 0, b_host, 101, 1u);
+    EXPECT_TRUE(ProcessCommitDllBatch(proc.get(), b_host, 101));
+
+    const u64 b_plugin = ProcessBeginDllLoadBatch(proc.get(), 101);
+    const DllImage plugin = LoadPendingIntoProc(*proc, plugin_pe, 0, b_plugin, 101, 0u);
+    EXPECT_TRUE(ProcessRecordDllDependencies(proc.get(), plugin.base_va));
+    ProcessFinalizeBatchDependencyRefcounts(proc.get(), b_plugin, plugin.base_va);
+    EXPECT_TRUE(ProcessCommitDllBatch(proc.get(), b_plugin, 101));
+
+    DllLifecycleEntry entries[8]{};
+    u64 count = 0;
+    EXPECT_TRUE(ProcessBeginDllUnload(proc.get(), host.base_va, 101, entries, 8, &count));
+    EXPECT_EQ(count, 0u); // the plugin still calls into it
+
+    // With the plugin gone nothing needs it any more.
+    EXPECT_TRUE(ProcessBeginDllUnload(proc.get(), plugin.base_va, 101, entries, 8, &count));
+    EXPECT_EQ(count, 2u);
+    EXPECT_TRUE(ProcessCompleteDllUnload(proc.get(), plugin.base_va, 101));
+    EXPECT_EQ(proc->dll_image_count, 0u);
+    EXPECT_EQ(g_vm.LiveFrameCount(), 0u);
+}
+
 void TestNestedBatchesAndNestedUnload()
 {
     g_vm.Reset();
@@ -1881,6 +1918,7 @@ int main()
     TestFalseRollbackUnmapsAndRevertsPriorDepRef();
     TestCascadeUnloadAndKeepaliveOrder();
     TestLongNamesAreCompared();
+    TestApiSetImportKeepsItsHostMapped();
     TestNestedBatchesAndNestedUnload();
     TestStaticTlsRollbackAndPinning();
     TestRuntimeTlsLiveThreadBackfillFailureRollsBack();

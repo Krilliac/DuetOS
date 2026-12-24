@@ -6,6 +6,7 @@
 #include "host_test_helper.h"
 
 #include "loader/dll_loader.h"
+#include "loader/loader_trace.h"
 #include "loader/pe_exports.h"
 #include "log/klog.h"
 
@@ -115,6 +116,7 @@ std::vector<core::DllImage> Images()
     {
         out[i].has_exports = true;
         out[i].exports.base_ordinal = static_cast<u32>(i); // which FakeImage
+        out[i].exports.name_hash = core::PeDllNameHash(g_images[i].module.c_str());
         out[i].base_va = 0x10000000ull + i * 0x100000ull;
         out[i].size = 0x10000;
     }

@@ -21470,3 +21470,23 @@ Ruled out:
   purpose (they release kernel objects).
 - Promoting an `any` denial to an `any` rule: it would open TCP and UDP from
   that host on the strength of one unrelated packet.
+
+### One pass per program launch (2026-12-21, b1-launch-time)
+
+- **DLL set:** the import-driven DLL set is used on every machine, not only under a hypervisor. The essential rows are always mapped. `dll-preload=full` restores the old behaviour for comparison.
+- **Run-time loads:** `LoadLibrary` follows imports and forwarders with the same function as the launch (`MapNeededBuiltinDlls`) and maps the missing built-in DLLs before it binds. All images of one call are staged, bound and then published together. A needed built-in DLL that cannot be mapped fails the call. A DLL that is being unloaded counts as absent everywhere (lookup, dependency closure, binder), so a load from a `DLL_PROCESS_DETACH` handler maps a fresh copy. Host tests: `dll_preload_policy`, `sxs_dll`; boot test: `ring3-sxs-plugin`.
+- **Built-in DLLs at run time come from the kernel's table, not from `/lib` in the caller's namespace.** A program started by the user has the sandbox root, which has no `/lib`, so it could not reach a DLL its own launch had left out. The launch maps the same bytes into the same process when something imports them, so this grants nothing new. The table follows the process's bitness; `/lib` holds 64-bit images only. `kCapFsRead` and the Exploit Guard rule still apply.
+- **A built-in DLL comes before a file of its name** in the program's folder and in `/LIB`, for every importer. The trim had made this depend on who imports: the EXE got the built-in DLL, a DLL beside it got the file. It was the rule on real hardware while every launch mapped the whole table. Ruled out: the folder first, as on Windows. The essential DLLs are mapped before the folder is searched, so that order would hold for some DLLs only. Exceptions (Steamworks, aliases, paths): [PE Loader](../subsystems/PE-Loader.md#where-a-dll-can-come-from). Host tests: `sxs_dll`, `dll_preload_policy`; boot tests: `ring3-sxs`, `ring3-sxs-plugin`.
+- **32-bit rows are all essential** except the opt-in Steamworks one, because the 32-bit `LoadLibrary` only finds mapped DLLs.
+- **Binding:** import slots are bound once, after the complete DLL set is mapped, so a slot never holds an interim target.
+- **Admission of a streamed EXE:** policy judges the digest of the bytes that were mapped, after the last byte and before the process is published. A refusal drops the address space.
+- **Digest cache:** only images inside the kernel's own `.rodata` are cached, keyed by address and size.
+- **Serial output:** success lines per DLL and per import are off by default, on under smoke profiles and with `launch-trace=1`.
+
+Rejected:
+- Requiring that no built-in DLL imports a non-essential one, with a check over the built DLLs: side-by-side plugins import them anyway, so the run-time path has to follow imports in any case.
+- Adding `/lib` to the sandbox root: it would widen the file namespace of every sandboxed process to solve a loader question.
+- Hashing the file first and mapping it in a second read: twice the I/O, and the file can change in between.
+- Caching digests of files by path or modification time: a later write could reuse an old verdict.
+- Demoting the lines to debug level only: debug kernels print that level, so the cost stays.
+- Skipping crash lines in log tools by a word such as "expected": it hides real panics. Only complete known lines are skipped.

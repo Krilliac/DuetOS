@@ -2160,24 +2160,23 @@ enum SyscallNumber : u64
     SYS_DIAG_FAULT_INJECT = 204,
 
     // SYS_DLL_LOAD_FROM_PATH — first half of a real LoadLibraryExW:
-    // look up <name> in the trusted ramfs `/lib/` directory, map
-    // the PE via `DllLoad`, register the resulting `DllImage` in
-    // the calling process's image table, and return the base VA.
+    // find <name> among the built-in DLLs of the process's bitness
+    // (by name, alias or API-set name) or beside the program, map it
+    // and every DLL it needs, bind them, register them in the calling
+    // process's image table, and return the base VA.
     // Idempotent: if a DLL with this name (or an exports-table DLL
     // name matching the same basename) is already registered in
     // the process, the existing base VA is returned without
     // re-mapping.
     //
-    //   rdi = user pointer to NUL-terminated ASCII basename
-    //         (e.g. "customdll.dll"). The handler prepends
-    //         "/lib/" and walks the ramfs.
-    //   rsi = name length in bytes (excluding NUL), capped at 63.
+    //   rdi = user pointer to a NUL-terminated ASCII basename
+    //         (e.g. "customdll.dll") or a relative subpath, which is
+    //         looked up beside the program only.
+    //   rsi = name length in bytes (excluding NUL), capped at 127.
     //   rax = base VA on success, 0 on miss / bad pointer /
-    //         file-not-found / DllLoad failure / image-table full.
+    //         a DLL it needs that cannot be mapped / image-table full.
     //
-    // Cap: kCapFsRead (the syscall reads a file out of the
-    // kernel-owned ramfs; same gate as SYS_FILE_READ on the
-    // trusted root).
+    // Cap: kCapFsRead (same gate as SYS_FILE_READ).
     //
     // This is the kernel half of `LoadLibraryW`/`LoadLibraryExW`
     // in `userland/libs/kernel32/`. The userland thunk first calls

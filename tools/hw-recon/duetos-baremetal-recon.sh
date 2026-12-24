@@ -479,8 +479,10 @@ hr()
     printf '%s\n' "------------------------------------------------------------------------"
 }
 
-readonly HARD_PAT='KERNEL PANIC|\[PANIC\]|\[panic\]|PANIC:|PANIC!|DOUBLE FAULT|TRIPLE FAULT|triple fault|KASSERT failed|kernel oops|task-kill|#GP at|#PF at|#UD at|unhandled exception|recursive-panic|\[recursive-fault\]|canary corrupted|\[panic-precis\]|\[panic-summary\]|\*\* CPU EXCEPTION \*\*|#UD Invalid opcode|#GP General protection|#PF Page fault'
-readonly HARD_SKIP='selftest|self-test|deliberately|injected|expected|sanity line|LOCK-ORDER VALIDATOR|LOCKDEP: USAGE|LOCKDEP PANIC: ARG|FAULT-INJECT PANIC'
+# shellcheck source=tools/test/lib-fault-lines.sh
+. "$(dirname "${BASH_SOURCE[0]}")/../test/lib-fault-lines.sh"
+# For the advisory counts only (warnings, gates, missing drivers), never for crashes.
+readonly SELFTEST_SKIP='selftest|self-test|deliberately|injected|sanity line'
 readonly ERR_SKIP='selftest\.fault-react|error-level sanity line|net/wireless/(fourway|wdev|eapol)|security/module : start: init failed.*selftest|init : callback failed.*init\.cpp:163|elf-loader : PT_LOAD segment mapping failed mid-load|arch/smp : AP never signalled online, giving up|deliberately|injected'
 readonly WARN_PAT='\[W\]|WARN:|WARNING:|KLOG_WARN|timed out|map failed|program FAILED|BringUp failed|HdaBringUp failed|exhausted'
 readonly SAFETY_GATE_PAT='safety-gated|read-only GOP fallback|no legacy CP_RB0 MMIO|hw-safe=1|nomodeset|CP stays inert|safe-mode|SafeMode|direct microcode upload gated|GSP boot needs real hardware \+ signed firmware|GSP RPC gated|skipping (Intel|AMD|NVIDIA) bringup'
@@ -488,15 +490,15 @@ readonly MISSING_DRV_PAT='no PCI audio controllers|no USB host controllers|no NV
 readonly ZERO_WRITE_PAT='no-disk-write=1|no_disk_write=1'
 readonly ZERO_WRITE_SKIP_PAT='no-disk-write=1 active|no_disk_write=1|skipping .*write|skipping CRUD phases|skipping minidump::DiskPersistSelfTest'
 
-FATAL_COUNT="$(g "${HARD_PAT}" | grep -acvE "${HARD_SKIP}" 2>/dev/null | tr -d '[:space:]' || true)"
-FATAL_COUNT="${FATAL_COUNT:-0}"
+FATAL_LINES="$(hard_fault_lines "${CLEAN_LOG}")"
+FATAL_COUNT="$(printf '%s' "${FATAL_LINES}" | grep -c '' || true)"
 ERR_COUNT="$(g '\[E\] ' | grep -acvE "${ERR_SKIP}" 2>/dev/null | tr -d '[:space:]' || true)"
 ERR_COUNT="${ERR_COUNT:-0}"
-WARN_COUNT="$(g "${WARN_PAT}" | grep -acvE "${HARD_SKIP}|${ERR_SKIP}" 2>/dev/null | tr -d '[:space:]' || true)"
+WARN_COUNT="$(g "${WARN_PAT}" | grep -acvE "${SELFTEST_SKIP}|${ERR_SKIP}" 2>/dev/null | tr -d '[:space:]' || true)"
 WARN_COUNT="${WARN_COUNT:-0}"
-SAFETY_GATE_COUNT="$(g "${SAFETY_GATE_PAT}" | grep -acvE "${HARD_SKIP}" 2>/dev/null | tr -d '[:space:]' || true)"
+SAFETY_GATE_COUNT="$(g "${SAFETY_GATE_PAT}" | grep -acvE "${SELFTEST_SKIP}" 2>/dev/null | tr -d '[:space:]' || true)"
 SAFETY_GATE_COUNT="${SAFETY_GATE_COUNT:-0}"
-MISSING_DRV_COUNT="$(g "${MISSING_DRV_PAT}" | grep -acvE "${HARD_SKIP}" 2>/dev/null | tr -d '[:space:]' || true)"
+MISSING_DRV_COUNT="$(g "${MISSING_DRV_PAT}" | grep -acvE "${SELFTEST_SKIP}" 2>/dev/null | tr -d '[:space:]' || true)"
 MISSING_DRV_COUNT="${MISSING_DRV_COUNT:-0}"
 ZERO_WRITE_COUNT="$(gc "${ZERO_WRITE_PAT}")"
 ZERO_WRITE_CONFIRM_COUNT="$(gc "${ZERO_WRITE_SKIP_PAT}")"
@@ -679,7 +681,7 @@ fi
     echo "11. FLAGS & FINDINGS"
     echo "  FATAL / PANIC (${FATAL_COUNT}):"
     if (( FATAL_COUNT > 0 )); then
-        { g "${HARD_PAT}" | grep -avE "${HARD_SKIP}" || true; } | awk 'NR <= 8 { print "    !! " $0 }'
+        printf '%s\n' "${FATAL_LINES}" | awk 'NR <= 8 { print "    !! " $0 }'
     else
         echo "    (none)"
     fi
@@ -693,21 +695,21 @@ fi
 
     echo "  WARNINGS (${WARN_COUNT}):"
     if (( WARN_COUNT > 0 )); then
-        { g "${WARN_PAT}" | grep -avE "${HARD_SKIP}|${ERR_SKIP}" || true; } | awk 'NR <= 8 { print "    !  " $0 }'
+        { g "${WARN_PAT}" | grep -avE "${SELFTEST_SKIP}|${ERR_SKIP}" || true; } | awk 'NR <= 8 { print "    !  " $0 }'
     else
         echo "    (none)"
     fi
 
     echo "  SAFETY-GATED (${SAFETY_GATE_COUNT}):"
     if (( SAFETY_GATE_COUNT > 0 )); then
-        { g "${SAFETY_GATE_PAT}" | grep -avE "${HARD_SKIP}" || true; } | awk 'NR <= 8 { print "    *  " $0 }'
+        { g "${SAFETY_GATE_PAT}" | grep -avE "${SELFTEST_SKIP}" || true; } | awk 'NR <= 8 { print "    *  " $0 }'
     else
         echo "    (none)"
     fi
 
     echo "  MISSING / UNBOUND DRIVERS (${MISSING_DRV_COUNT}):"
     if (( MISSING_DRV_COUNT > 0 )); then
-        { g "${MISSING_DRV_PAT}" | grep -avE "${HARD_SKIP}" || true; } | awk 'NR <= 8 { print "    ?  " $0 }'
+        { g "${MISSING_DRV_PAT}" | grep -avE "${SELFTEST_SKIP}" || true; } | awk 'NR <= 8 { print "    ?  " $0 }'
     else
         echo "    (none)"
     fi

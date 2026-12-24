@@ -23,6 +23,7 @@
 #include "loader/pe_loader.h"
 #include "log/klog.h"
 #include "mm/kheap.h"
+#include "proc/launch_timing.h"
 #include "proc/process.h"
 #include "proc/spawn.h"
 #include "proc/user_launch.h"
@@ -195,8 +196,17 @@ bool UserLaunchPrepareChild(Process*, void*)
 }
 namespace
 {
+u64 TestClockNs()
+{
+    return 0;
+}
+LaunchTiming StartLaunchTiming()
+{
+    return LaunchTiming(&TestClockNs);
+}
 u64 SpawnPeCommon(const char*, const u8* pe_bytes, u64, const PeByteSource*, CapSet, const fs::RamfsNode*, u64, u64,
-                  CapSet, u32, const char*, u64 origin_incarnation, SpawnPrepareCallback, void*, const char*, u64*)
+                  CapSet, u32, const char*, u64 origin_incarnation, SpawnPrepareCallback, void*, const char*, u64*,
+                  LaunchTiming&)
 {
     g_started = static_cast<char>(pe_bytes[0]);
     g_started_mount = origin_incarnation;

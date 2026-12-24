@@ -2351,6 +2351,12 @@ constexpr PeCompatEntry kPeCompatBattery[] = {
     // image gets the user-launch cap set and sandbox root, never trusted
     // authority. Skipped (not failed) when the fixture is not on the volume.
     PE_COMPAT_DISK("ring3-sxs", "SXSTEST.EXE", Always, true),
+    // The same at run time: SXSHOST.EXE imports kernel32 alone and loads
+    // SXSPLUG.DLL, which imports oleaut32.dll, a DLL the launch left out. It
+    // also loads built-in DLLs by name and by API-set name from the sandbox
+    // root. Without the import closure in SYS_DLL_LOAD_FROM_PATH the plugin
+    // loads but its oleaut32 calls return 0.
+    PE_COMPAT_DISK("ring3-sxs-plugin", "SXSHOST.EXE", Always, true),
     //   msi_smoke - msi.dll install + uninstall of a generated package: files,
     //                registry value and Uninstall key appear, then go.
     PE_COMPAT("ring3-msi-smoke", kBinMsiSmokeBytes, Always, true),
@@ -3526,10 +3532,9 @@ void StartRing3SmokeTask()
         // module_smoke exercises LoadLibraryW for both the
         // already-preloaded fast path (kernel32.dll) and the
         // disk-load slow path (customdll2.dll via
-        // SYS_DLL_LOAD_FROM_PATH + /lib/customdll2.dll). Under
-        // emulator customdll2 is NOT in the preload set
-        // (essential=false) so the second LoadLibraryW call
-        // genuinely triggers the new syscall.
+        // SYS_DLL_LOAD_FROM_PATH). Nothing imports customdll2, so the
+        // launch leaves it out and the second LoadLibraryW call
+        // genuinely triggers the syscall.
         SpawnPeFile("ring3-module-smoke", fs::generated::kBinModuleSmokeBytes, fs::generated::kBinModuleSmokeBytes_len,
                     CapSetTrusted(), fs::RamfsTrustedRoot(), mm::kFrameBudgetTrusted, kTickBudgetTrusted);
     }

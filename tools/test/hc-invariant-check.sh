@@ -67,11 +67,13 @@ capture() {
         "${REPO_ROOT}/tools/qemu/run.sh" > "${log}" 2>&1 &
     local run_pid=$!
 
+    local desktop=0
     local deadline=$((SECONDS + TIMEOUT))
     while [[ ${SECONDS} -lt ${deadline} ]]
     do
         if grep -q '\[tactility-selftest\] PASS' "${log}" 2>/dev/null
         then
+            desktop=1
             break
         fi
         sleep 1
@@ -88,6 +90,11 @@ capture() {
     # socket out from under a still-exiting QEMU instance).
     sleep 2
 
+    if [[ ${desktop} -eq 0 ]]
+    then
+        echo "[hc-invariant] FAIL: ${label} never reached the desktop ('[tactility-selftest] PASS' not in ${log})" >&2
+        exit 1
+    fi
     if [[ ! -s "${ppm}" ]]
     then
         echo "[hc-invariant] FAIL: ${label} produced no PPM" >&2
@@ -99,17 +106,20 @@ capture noise_a "theme=highcontrast"
 capture noise_b "theme=highcontrast"
 capture override "theme=highcontrast tactility=off"
 
-# compare's exit code is non-zero whenever the images differ
-# (it returns the diff count, capped at 1). Wrap in a function +
-# `|| true` so pipefail doesn't trip the script, and parse the
-# stderr (where compare prints the AE count) for the leading
-# integer.
+# compare exits with 0 (same), 1 (different) or 2 (it failed) and prints the
+# number of differing pixels on stderr. Print that number, or nothing when compare
+# failed or gave none: the callers refuse anything that is not an integer.
 diff_px() {
-    local raw
-    raw="$( { compare -metric AE "$1" "$2" /dev/null 2>&1 || true; } | head -1)"
+    local raw status=0
+    raw="$(compare -metric AE "$1" "$2" /dev/null 2>&1)" || status=$?
+    if [[ ${status} -gt 1 ]]
+    then
+        echo "[hc-invariant] compare failed (${status}): ${raw}" >&2
+        return 0
+    fi
+    raw="${raw%%$'\n'*}"
     # Strip everything after the first integer.
-    raw="${raw%% *}"
-    printf '%s' "${raw:-0}"
+    printf '%s' "${raw%% *}"
 }
 
 NOISE="$(diff_px "${OUT_DIR}/noise_a.ppm" "${OUT_DIR}/noise_b.ppm")"

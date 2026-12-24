@@ -32,6 +32,8 @@ EXEMPT = {
 # These are spawned outside kPeCompatBattery and report through their exit code
 # (SmokeExit) plus a "[tag] RESULT PASS|FAIL" line pinned by profile gates.
 NON_BATTERY = {
+    "dll_trim_smoke": "spawned with arguments by kernel/proc/lat_bench.cpp (lat-bench=1), not by the "
+    "battery; tools/qemu/lat-bench.sh fails unless every one of its programs prints PASS",
     "tls_pe": "spawned in the PeHello block of ring3_smoke.cpp (no PE_COMPAT row, no pe-tls profile); "
               "graded by the pe-hello scenario requiring '[tls_pe] RESULT PASS' (checked below)",
     "seh_pe": "spawned in the PeHello block of ring3_smoke.cpp (no PE_COMPAT row, no pe-seh profile); "

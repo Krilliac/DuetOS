@@ -246,8 +246,10 @@ void TestSteamShimLoadPolicy()
     EXPECT_TRUE(ShouldPreloadCuratedEntryBeforeSxs("opengl32.dll", false, false, false, false));
     EXPECT_FALSE(ShouldPreloadCuratedEntryBeforeSxs("opengl32.dll", false, true, false, false));
     EXPECT_TRUE(ShouldPreloadCuratedEntryBeforeSxs("opengl32.dll", false, true, false, true));
-    EXPECT_FALSE(ShouldPreloadCuratedEntryBeforeSxs("customdll.dll", false, true, false, true));
-    EXPECT_FALSE(ShouldPreloadCuratedEntryBeforeSxs("customdll2.dll", false, true, false, true));
+    // The customdll fixtures are ordinary rows: the trim applies on every
+    // machine, and ring3-customdll-test imports them on bare metal.
+    EXPECT_TRUE(ShouldPreloadCuratedEntryBeforeSxs("customdll.dll", false, true, false, true));
+    EXPECT_FALSE(ShouldPreloadCuratedEntryBeforeSxs("customdll2.dll", false, true, false, false));
     EXPECT_FALSE(ShouldPreloadCuratedEntryBeforeSxs(nullptr, true, false, true, true));
 
     // Post-SxS fallback policy for Steamworks DLLs:
@@ -276,7 +278,7 @@ void TestSteamShimLoadPolicy()
     EXPECT_FALSE(ShouldDemandLoadCuratedEntryPostSxs("opengl32.dll", false, true, false, true, false, true));
     EXPECT_FALSE(ShouldDemandLoadCuratedEntryPostSxs("opengl32.dll", false, false, false, false, false, true));
     EXPECT_FALSE(ShouldDemandLoadCuratedEntryPostSxs("kernel32.dll", true, true, false, false, false, true));
-    EXPECT_FALSE(ShouldDemandLoadCuratedEntryPostSxs("customdll.dll", false, true, false, false, true, true));
+    EXPECT_TRUE(ShouldDemandLoadCuratedEntryPostSxs("customdll.dll", false, true, false, false, true, true));
 }
 
 void TestPe32MuiCandidatePaths()

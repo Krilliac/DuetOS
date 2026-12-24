@@ -25,7 +25,7 @@ userland/
   shell/              command shell — planned
   tools/              native userland utilities — planned
   apps/               sample/test apps (native + PE)
-  libs/               userland Win32 DLLs (counts: Project Statistics in wiki/Home.md; preload set: kPreloadTable in kernel/proc/spawn.cpp)
+  libs/               userland Win32 DLLs (counts: Project Statistics in wiki/Home.md; a launch maps the essential ones of kPreloadTable in kernel/proc/spawn.cpp and those its images import; LoadLibrary maps the others)
 third_party/          vendored dependencies (compiler-rt fragments, zlib, etc.)
 tools/
   build/              build helpers, image builders, initrd packer

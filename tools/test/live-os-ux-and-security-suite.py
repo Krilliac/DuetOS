@@ -414,15 +414,17 @@ PURPLE_COVERAGE_RE = re.compile(r"\[purple\]\s+coverage:\s+(0x[0-9a-fA-F]+|\d+)%
 HARD_FAULT_RE = re.compile(
     r"KERNEL PANIC|\[PANIC\]|PANIC:|PANIC!|DOUBLE FAULT|TRIPLE|kernel oops|task-kill|"
     r"#GP at|#PF at|#UD at|unhandled exception|triple fault|recursive-panic|"
-    r"\[recursive-fault\]|canary corrupted|\[panic-precis\]|\[panic-summary\]|\[panic\] |"
+    r"\[recursive-fault\]|canary corrupted|\[panic-precis\]|\[panic-summary\]|\[panic\]|"
     r"\*\* CPU EXCEPTION \*\*|#UD Invalid opcode|#GP General protection|#PF Page fault|"
-    r"UBSAN|KASAN"
+    r"DUETOS CRASH|KASSERT failed|UBSAN|KASAN"
 )
-DELIBERATE_SELFTEST_RE = re.compile(
-    r"selftest|self-test|deliberately|injected|expected|sanity line|unwind-guard|"
-    r"kasan-test|ubsan-test|LOCK-ORDER VALIDATOR STATUS / PANIC MODE|"
-    r"LOCKDEP(?::| PANIC:) (?:USAGE:|ARG MUST BE)|FAULT-INJECT PANIC\s+DELIBERATE",
-    re.IGNORECASE,
+TIME_STAMP_RE = re.compile(r"^\s*(?:\[t=[0-9.]+ms\])?\s*")
+# The complete lines a healthy kernel prints that look like a crash; the shell
+# scanners read the same file. Skipping by a word hid real panics.
+KNOWN_SELFTEST_LINES = frozenset(
+    line.strip()
+    for line in (Path(__file__).resolve().parent / "known-selftest-lines.txt").read_text(encoding="utf-8").splitlines()
+    if line.strip() and not line.startswith("#")
 )
 
 
@@ -512,7 +514,7 @@ def analyze_serial_health(serial_text: str) -> dict[str, Any]:
         smp_match = re.search(r"\[smp\] online=\d+/\d+", ln)
         if smp_match:
             smp_online = smp_match.group(0)
-        if HARD_FAULT_RE.search(ln) and not DELIBERATE_SELFTEST_RE.search(ln):
+        if HARD_FAULT_RE.search(ln) and TIME_STAMP_RE.sub("", ln).strip() not in KNOWN_SELFTEST_LINES:
             hard_faults.append(ln.strip()[:220])
 
     return {

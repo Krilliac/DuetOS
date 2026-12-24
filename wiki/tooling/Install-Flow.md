@@ -31,22 +31,26 @@ vendored binary blob.
 | Fetch | `wget http://host/myapp.exe /apps/myapp.exe` <br> `wget http://host/some.dll /lib/some.dll` (or put the DLL beside the .exe) | HTTP works. HTTPS works over TLS 1.2 (ECDHE/RSA) only; a TLS 1.3-only server fails. `wget` takes at most 256 KiB of response, headers included. A larger file, a transfer that goes silent for about 33 s, breaks, or closes before `Content-Length` (or the last chunk), and any answer other than 2xx save nothing and set `$?` to 1; an existing destination file is left as it was. Decodes `Transfer-Encoding: chunked`, shows `Location:` on 3xx without following it. |
 | Verify | `sha256sum /apps/myapp.exe` <br> `crc32 /apps/myapp.exe` | SHA-256 is the canonical published hash; CRC-32 is fast sanity. |
 | Extract | `unzip /fat/downloads/foo.zip` | Entries land at `/unzip/<entry-path>` on FAT32 vol 0; intermediate directories are created. Archive max 256 KiB (a larger one is refused as `FILE TOO LARGE`), entry max 1 MiB. |
-| Install | (no copy step) | `cp` writes only to `/tmp/<name>`, so fetch DLLs straight into `/lib/`. Any `.dll` under FAT32 `/lib/` is auto-preloaded into every PE process. |
+| Install | (no copy step) | `cp` writes only to `/tmp/<name>`, so fetch DLLs straight into `/lib/`. Any `.dll` under FAT32 `/lib/` is auto-preloaded into every PE process, unless a built-in DLL has its name. |
 | Launch | `peexec /apps/myapp.exe` <br> or Files-app double-click | `peexec` is the PE command; `exec` is the ELF loader. The Files app picks up `.exe` / `.elf` extensions on Enter and routes to `SpawnPeFile` / `SpawnElfFile`. |
 
 ## How the DLL pickup works
 
-When `SpawnPeFile` runs, the kernel walks **two** `/lib/`
-directories looking for `*.dll` files:
+When `SpawnPeFile` runs, the kernel takes DLLs from **two**
+places:
 
-1. **Ramfs `/lib/`** — DLLs baked into the kernel image (the
-   curated preload set: `customdll.dll`, `customdll2.dll`,
-   plus whatever else ships in the boot ISO). Loaded
-   into every PE process by default.
+1. **The built-in table** — DLLs baked into the kernel image. A
+   process gets the essential ones (`kernel32.dll`, `ntdll.dll`,
+   ...) and those that something it maps imports; `LoadLibrary`
+   maps the others on request. `customdll.dll` and
+   `customdll2.dll`, for example, are mapped only for a program
+   that uses them. See
+   [Load Time](../subsystems/Win32-DLLs.md#load-time).
 2. **FAT32 vol 0 `/lib/`** — DLLs the user installed at
-   runtime. Same auto-preload treatment, but the bytes are
-   read off disk into a kernel-side cache so subsequent
-   spawns reuse the same buffer.
+   runtime. All of them are preloaded into every PE process with
+   imports, except a file with the name of a built-in DLL, which
+   is ignored; the bytes are read off disk into a kernel-side cache
+   so subsequent spawns reuse the same buffer.
 
 Both passes run BEFORE `PeLoad` resolves imports, so even
 *statically*-imported DLLs in the user-installed .exe pick
@@ -70,6 +74,9 @@ loader sees it everywhere.
   headers included, and refuses to save a larger one.
 - **Side-by-side DLLs** — DLLs are also loaded from the .exe's own
   directory, with their own imports, up to 6 levels deep.
+- **DLL chains** — the imports of a DLL in `/lib/` are bound
+  against the built-in DLLs and the other DLLs in `/lib/`. Put a DLL
+  that it needs into `/lib/` as well.
 - **FAT32 `/lib/` is volume 0** — the first mounted FAT32
   volume. Adding multi-volume support is a follow-on.
 - **DLL cache** — disk DLLs are cached in 128 refcounted slots, 80 to

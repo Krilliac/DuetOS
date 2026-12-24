@@ -1,0 +1,548 @@
+[boot] safety-policy safe=0 nomodeset=0 no_disk_write=0 hw_probe=0 iommu=default
+[t~0ms] [D] core/klog : debug-level sanity line
+[t~0ms] [I] core/klog : info-level sanity line
+[t~0ms] [W] core/klog : warn-level sanity line   at kernel/log/klog.cpp:1453
+[t~0ms] [E] core/klog : error-level sanity line   at kernel/log/klog.cpp:1454
+[t~0ms] [C] core/klog : critical-level sanity line   at kernel/log/klog.cpp:1455
+[t~0ms] [I] core/klog : value-form sanity line   val=0xcafebabe (3405691582)
+[t~0ms] [I] core/klog : string-form sanity line   who="DuetOS"
+[t~0ms] [I] core/klog : two-value sanity line   a=0x8000 (32768)   b=0x200 (512)
+[t~0ms] [I] core/klog : area-tagged sanity line (Diag)
+[t~0ms] [I] core/klog : once-info sanity (fires once even in a loop)
+[boot] DuetOS build flavor: debug +asserts +selftests +lockaudit +capaudit=full +ubsan +kasan +kaslr +trace
+[cet-selftest] PASS
+[aarch64-core-selftest] PASS (gicv3 + mmu_arm64 + timer_arm64)
+[aarch64-platform-selftest] PASS (pl011_uart + psci_virt + exc_dispatch)
+[hypervisor-selftest] PASS (vmx-controls-vmcs)
+[hypervisor-selftest] PASS (vmx-svm-exit-decode)
+[hypervisor-selftest] PASS (svm-vmcb-contract)
+[hypervisor-selftest] PASS (ept-npt-4level)
+[hypervisor-selftest] PASS (all)
+[vmm-device-selftest] PASS (vmx+svm lifecycle+aba+wx+guest-boot+ept-fault)
+[result-selftest] PASS (Result<T> + Result<void> + TRY + ErrorCodeName + SourceLocation)
+[idiom-audit-selftest] PASS (wave-1)
+[string-selftest] PASS (memset / memcpy / memmove + overlap directions)
+[hexdump-selftest] PASS (PlausibleKernelAddress + dump formatters)
+[boot] Exercising VA-region classifier (panic / trap dump annotation).
+[va-region-selftest] PASS (text=0xffffffff80208000..0xffffffff82331000 bss=0xffffffff84185000..0xffffffff87779000)
+[process-selftest] PASS (CapSet + CapName + ShouldLogDenial)
+[authorization-selftest] PASS
+[credentials-selftest] PASS
+[rt-cgroup-selftest] PASS (rt-bitmap+fifo/rr+bw-throttle+cgroup-pids/threads/mem/cpu)
+[cgroup-fs-selftest] PASS (cgroup-fs+control-files+linux-rt-sched)
+[cgroup-linux-selftest] PASS (path-bridge+stat+dirent64+rt-sched)
+[apiset-selftest] PASS
+[sxs-selftest] PASS (path derivation, 8.3 + ~N fallback, join bounds, refcount cache)
+[t~0ms] [I] fs/boot_slot : self-test PASS
+[registry-selftest] PASS (4 terminal + 8 prefix + 8 HKCR keys, ci-lookup, concat-path, child walker, max-lens)
+[vt-selftest] PASS (rust-backed)
+[util/soft_float] self-test PASS (63 vectors)
+[rapl-selftest] PASS (energy+power unit decode, uj/ms->mw)
+[spi-flash-selftest] PASS (HSFSTS + legacy ICH9 RCBA SPIBAR decode)
+[gpu-telemetry-selftest] PASS (Gen9/Gen12/Xe2 CAGF->MHz + NV_THERM_TEMP)
+[nic-telemetry-selftest] PASS (RAL/RAH MAC decode + masking)
+[reg-telemetry-selftest] PASS (domain lookup + channel freq + EIRP caps)
+[uefi-nvram-selftest] PASS (tag-12 walker + signature + GUID constant)
+[boot] phase=earlycon complete t=0 dur=502535180cyc(pre-clock)
+[extable-selftest] PASS (register + hit + miss + domain-id; 0x0000000000000003 entries live)
+[msr-safe-selftest] PASS (extable rows + APIC_BASE=0x00000000fee00900 + bogus MSR #GP recovered)
+[thermal-selftest] PASS (Zen4/5 + ACPI decode + unsupported-vs-zero; source=none)
+[cpufreq-selftest] PASS (ratio->MHz + Zen P-state + APERF/MPERF effective freq)
+[cpufreq-ctl-selftest] PASS (ratio admission + MSR splices + caps honesty + default-locked)
+[fault-domain] register id=0x0000000000000000 name=selftest.synth
+[fault-domain] restart begin name=selftest.synth prev_count=0x0000000000000000
+[fault-domain] restart ok name=selftest.synth count=0x0000000000000001
+[fault-domain] restart begin name=selftest.synth prev_count=0x0000000000000001
+[fault-domain] restart ok name=selftest.synth count=0x0000000000000002
+[fault-domain-tick] draining pending restart name=selftest.synth
+[fault-domain] restart begin name=selftest.synth prev_count=0x0000000000000002
+[fault-domain] restart ok name=selftest.synth count=0x0000000000000003
+[fault-domain] register id=0x0000000000000001 name=selftest.cascade.A
+[fault-domain] register id=0x0000000000000002 name=selftest.cascade.B
+[fault-domain] dep parent=selftest.cascade.A -> dependent=selftest.cascade.B
+[t~0ms] [W] security/fault-domain : AddDependency: self-dependency rejected   val=0x1 (1)   at kernel/security/fault_domain.cpp:409
+[fault-domain] restart begin name=selftest.cascade.A prev_count=0x0000000000000000
+[fault-domain] restart ok name=selftest.cascade.A count=0x0000000000000001
+[fault-domain-tick] draining pending restart name=selftest.cascade.B
+[fault-domain] restart begin name=selftest.cascade.B prev_count=0x0000000000000000
+[fault-domain] restart ok name=selftest.cascade.B count=0x0000000000000001
+[fault-domain] register id=0x0000000000000003 name=selftest.throttle
+[fault-domain] restart begin name=selftest.throttle prev_count=0x0000000000000000
+[fault-domain] restart ok name=selftest.throttle count=0x0000000000000001
+[fault-domain] restart begin name=selftest.throttle prev_count=0x0000000000000001
+[fault-domain] restart ok name=selftest.throttle count=0x0000000000000002
+[fault-domain] restart begin name=selftest.throttle prev_count=0x0000000000000002
+[fault-domain] restart ok name=selftest.throttle count=0x0000000000000003
+[fault-domain] restart begin name=selftest.throttle prev_count=0x0000000000000003
+[fault-domain] restart ok name=selftest.throttle count=0x0000000000000004
+[fault-domain] restart begin name=selftest.throttle prev_count=0x0000000000000004
+[fault-domain] restart ok name=selftest.throttle count=0x0000000000000005
+[fault-domain-tick] THROTTLED name=selftest.throttle — too many restarts; parked in Stopped
+[fault-domain-selftest] PASS (0x0000000000000004 domains; restart + tick + cascade + throttle verified)
+[fault-domain] register id=0x0000000000000004 name=selftest.fault-react
+[t~0ms] [E] selftest.fault-react : device-timeout   val=0x4 (4)
+[fault-domain-tick] draining pending restart name=selftest.fault-react
+[fault-domain] restart begin name=selftest.fault-react prev_count=0x0000000000000000
+[fault-domain] restart ok name=selftest.fault-react count=0x0000000000000001
+[t~0ms] [W] selftest.fault-react : device-timeout   val=0x4 (4)
+[t~0ms] [E] selftest.fault-react : device-timeout   val=0x4 (4)
+[fault-domain-tick] draining pending restart name=selftest.fault-react
+[fault-domain] restart begin name=selftest.fault-react prev_count=0x0000000000000001
+[fault-domain] restart ok name=selftest.fault-react count=0x0000000000000002
+[t~0ms] [W] selftest.fault-react : device-timeout   val=0xffffffff (4294967295)
+  domain        : selftest.fault-react
+  fault_kind    : device-timeout
+  faulting_rip  : 0x000000000000cafe
+[E] selftest.fault-react : device-timeout
+[W] selftest.fault-react : device-timeout
+[E] selftest.fault-react : device-timeout
+[W] selftest.fault-react : device-timeout
+[t~0ms] [W] selftest.fault-react : device-timeout   val=0x4 (4)
+  domain        : selftest.fault-react
+  fault_kind    : dma-error
+  faulting_rip  : 0x0000000000002222
+[E] selftest.fault-react : device-timeout
+[W] selftest.fault-react : device-timeout
+[E] selftest.fault-react : device-timeout
+[W] selftest.fault-react : device-timeout
+[W] selftest.fault-react : device-timeout
+[t~0ms] [W] selftest.fault-react : dma-error   val=0x4 (4)
+[fault-domain-tick] draining pending restart name=selftest.fault-react
+[fault-domain] restart begin name=selftest.fault-react prev_count=0x0000000000000002
+[fault-domain] restart ok name=selftest.fault-react count=0x0000000000000003
+[t~0ms] [I] diag/fault-react : self-test PASS (dispatch + floor + decay + trap-defer + overwrite + kill verified)
+[fault-domain] register id=0x0000000000000005 name=dd-test
+[fault-domain] restart begin name=dd-test prev_count=0x0000000000000000
+[fault-domain] restart ok name=dd-test count=0x0000000000000001
+[fault-domain] restart begin name=dd-test prev_count=0x0000000000000001
+[fault-domain] restart ok name=dd-test count=0x0000000000000002
+[fault-domain] register id=0x0000000000000006 name=selftest.module
+[fault-domain] restart begin name=selftest.module prev_count=0x0000000000000000
+[fault-domain] restart ok name=selftest.module count=0x0000000000000001
+[t~0ms] [E] security/module : start: init failed   name="selftest.module"   at kernel/security/module.cpp:87
+[t~0ms] [I] security/module : self-test PASS (start/stop/restart/dump + refusals + invalid-id verified)
+[fault-domain] register id=0x0000000000000007 name=selftest.domain-dump
+  fault_kind    : internal-invariant
+  faulting_rip  : 0x00000000cafebabe
+[E] selftest.fault-react : device-timeout
+[W] selftest.fault-react : device-timeout
+[E] selftest.fault-react : device-timeout
+[W] selftest.fault-react : device-timeout
+[W] selftest.fault-react : device-timeout
+[W] selftest.fault-react : dma-error
+  fault_kind    : internal-invariant
+  faulting_rip  : 0x00000000cafebabe
+[E] selftest.fault-react : device-timeout
+[W] selftest.fault-react : device-timeout
+[E] selftest.fault-react : device-timeout
+[W] selftest.fault-react : device-timeout
+[W] selftest.fault-react : device-timeout
+[W] selftest.fault-react : dma-error
+  fault_kind    : unknown
+[E] selftest.fault-react : device-timeout
+[W] selftest.fault-react : device-timeout
+[E] selftest.fault-react : device-timeout
+[W] selftest.fault-react : device-timeout
+[W] selftest.fault-react : device-timeout
+[W] selftest.fault-react : dma-error
+[t~0ms] [I] security/domain-dump : self-test PASS (begin/end/ring/replay verified)
+[fault-domain] register id=0x0000000000000008 name=soft-lockup
+[fault-domain] register id=0x0000000000000009 name=lockdep
+[t~0ms] [I] driver-domain : registered   name="lockdep"
+[fault-domain] register id=0x000000000000000a name=event-trace
+[fault-domain] register id=0x000000000000000b name=perf
+[fault-domain] register id=0x000000000000000c name=nmi-watchdog
+[fault-domain] register id=0x000000000000000d name=cleanroom-trace
+[fault-domain] register id=0x000000000000000e name=runtime-checker
+[fault-domain] register id=0x000000000000000f name=breakpoints
+[fault-domain] register id=0x0000000000000010 name=framebuffer
+[fault-domain] register id=0x0000000000000011 name=pci
+[fault-domain] register id=0x0000000000000012 name=ahci
+[result-selftest] PASS (Result<T> + Result<void> + TRY + ErrorCodeName + SourceLocation)
+[idiom-audit-selftest] PASS (wave-1)
+[string-selftest] PASS (memset / memcpy / memmove + overlap directions)
+[hexdump-selftest] PASS (PlausibleKernelAddress + dump formatters)
+[boot] Exercising VA-region classifier (panic / trap dump annotation).
+[va-region-selftest] PASS (text=0xffffffff80208000..0xffffffff82331000 bss=0xffffffff84185000..0xffffffff87779000)
+[t~0ms] [I] init : callback failed (deliberate, self-test)   val=0x12 (18)
+[ubsan] self-test: synthesising one report via the runtime path
+[ubsan] selftest-synthetic at ubsan-selftest:0x000000000000cafe:0x0000000000000001
+[t~0ms] [W] diag/ubsan : selftest-synthetic   at="ubsan-selftest"   at kernel/diag/ubsan.cpp:242
+[ubsan] self-test OK (runtime linked + counter advanced).
+[ubsan] preset smoke: triggering signed-integer overflow on purpose
+[ubsan] add-overflow at ../../kernel/diag/ubsan.cpp:0x000000000000018a:0x0000000000000029
+[t~0ms] [W] diag/ubsan : add-overflow   at="../../kernel/diag/ubsan.cpp"   at kernel/diag/ubsan.cpp:242
+[ubsan] preset smoke OK (compiler-emitted handler reached runtime).
+[boot] phase=idt complete t=0 dur=1390287684cyc(pre-clock)
+[t~0ms] [I] init : invoke   name="frame-oom-injection-selftest"
+[frame-test] OOM injection PASS
+[boot] phase=physmem complete t=0 dur=178106342cyc(pre-clock)
+[process-handle-selftest] PASS (process + opaque file + Section lifetime)
+[win32/job] handle-lifetime self-test PASS
+[win32/job] owner-exit self-test PASS
+[boot] phase=heap complete t=0 dur=106454302cyc(pre-clock)
+[mm/poison-selftest] PASS
+[mm/paging] boot-stack guard page armed @ 0xffffffff80102000 (overflow below stack_bottom now faults here)
+[tripwire] HIT name="tripwire-selftest" va=0xffffffff80202b40 len=0x0000000000000020 expected_crc=0x00000000ff7304a2 actual_crc=0x00000000e316a845 hits=0x0000000000000001
+[kcfi-livepatch-selftest] PASS (kcfi+kasan+livepatch)
+[livepatch-elf-selftest] PASS (ed25519+sha256+elf64+reloc+kcfi+trampoline+wx+revert)
+[chkpt-livepatch-sys-selftest] PASS (checkpoint-op+livepatch-op+caps+quiesce+revert)
+[video/fb] no framebuffer tag from loader — staying on serial
+[boot] phase=paging complete t=0 dur=3827188050cyc(pre-clock)
+[fault-domain] register id=0x0000000000000013 name=drivers/audio
+[fault-domain] register id=0x0000000000000014 name=drivers/gpu
+[fault-domain] register id=0x0000000000000015 name=drivers/input
+[fault-domain] register id=0x0000000000000016 name=drivers/net
+[fault-domain] register id=0x0000000000000017 name=drivers/power.backlight
+[fault-domain] register id=0x0000000000000018 name=drivers/power
+[fault-domain] register id=0x0000000000000019 name=nvme
+[fault-domain] register id=0x000000000000001a name=drivers/virtio
+[fault-domain] register id=0x000000000000001b name=fs/fat32
+[fault-domain] register id=0x000000000000001c name=ramfs
+[video/fb] self-test skipped (no framebuffer)
+[chrome-fallback-selftest] PASS (latin+cjk fallback fonts registered)
+[shadow-selftest] PASS (atlas=32x32, corners=4, edges=4, opacity-linear=ok)
+[splash-selftest] PASS
+[wallpaper-motion-selftest] PASS (pulse/wrap)
+[login-gui-selftest] PASS
+[pass-b-selftest] PASS (splash=ok, wallpaper-motion=ok, login-gui=ok)
+[chrome-text-selftest] PASS
+[pass-c-selftest] PASS (chrome-text=ok)
+[displaylist-selftest] PASS
+[gui-queue-selftest] PASS
+[hwnd-selftest] PASS
+[fg-selftest] PASS
+[desktop-relayout-selftest] PASS (synthetic 1024x768)
+[app-text-selftest] PASS
+[app-widgets-selftest] PASS
+[settings-datetime-selftest] PASS
+[settings-display-selftest] PASS
+[settings-keyboard-selftest] PASS
+[settings-mouse-selftest] PASS
+[settings-sound-selftest] PASS
+[notify-selftest] PASS
+[i18n-ime-a11y-selftest] PASS (i18n-locale-catalog)
+[i18n-ime-a11y-selftest] PASS (ime-deadkey-romaji)
+[i18n-ime-a11y-selftest] PASS (a11y-screen-reader)
+[i18n-ime-a11y-selftest] PASS (all)
+[i18n-a11y-bridge-selftest] PASS (compositor+l10n+ime-overlay+locale-switch)
+[ime-a11y-hooks-selftest] PASS (ime-key-hook+window-a11y+overlay-rect+narration-cue)
+[calculator-selftest] PASS
+[notes-selftest] PASS
+[taskman-selftest] PASS
+[files-selftest] PASS
+[clock-selftest] PASS
+[dbg-render-selftest] PASS
+[settings-selftest] PASS
+[imageview-selftest] PASS
+[about-selftest] PASS
+[help-selftest] PASS
+[browser-selftest] PASS (https-route + cookies + redirect + downloads)
+[browser-logout-selftest] PASS (fetch epoch fence + image cache scrub)
+[dock-selftest] PASS (gutter hit x4+miss, dock split L/R/B, float overlay, drag-snap+preview+hysteresis, resize+reflow, assistant layout)
+[tabstrip-selftest] PASS (add/active, shrink-fit, rects, hit-test tab/new/close, clamp, store, close+rehome, min-one)
+[omnibox-selftest] PASS (edit insert/backspace, nav tile, pill no-overlap, ask/menu/nav hit-test)
+[startpage-selftest] PASS (5 tiles, centred row, tile+prompt+quickask hit-test, prompt width)
+[priv-origin-selftest] PASS (per-rule exact host/port/prefix, https-only, no-redirect, rotation SPKI pins, placeholder/empty-pin fail-closed, dot/encoded escapes)
+[priv-path-selftest] PASS (24 checks: 5 allowed incl. no-decode literal; 19 refused — escapes, sibling-prefix, audit.log fold/dot/ADS, dev/proc/sys/boot, backslash, control, non-ASCII, trailing-space, non-absolute, out-of-roots)
+[priv-arm-selftest] PASS (fresh=disarmed, arm binds 5-cap scope, nav-stay/nav-auto-disarm, explicit disarm clears)
+[priv-audit-selftest] PASS (client-tagged JSON line, allow/deny ok field, quote+backslash escaping)
+[priv-broker-selftest] PASS (armed+in-scope+contained ok; not-armed / cap-not-granted / escape / oversize / null-path refused; non-fs cap ok)
+[priv-config-selftest] PASS (absent / bare-default / one-root / two-roots / lookalike-rejected)
+[priv-policy-selftest] PASS (dev-signed policy verified via firmware trust root, per-origin bindings+pins, tamper/sig-flip/truncate/unsigned/rollback/wrong-type/overlap rejected)
+[priv-binding-selftest] PASS (armed/disarmed gate, origin, scope caps, fs/kernel subs, kernel.read present, installHandler absent, brokered fs.writeFile invoke+audit, disarmed fs.write fail-closed, ISO-8601 shape, AuditAppend volume-absent no-op, proc.spawn exec+deny+disarm-gate, net.fetch exec+malformed-deny)
+[priv-chrome-selftest] PASS (arm-state machine, OnNavigation auto-disarm, live armed-chrome predicate, Ctrl+Shift+Esc kill switch, affordance truth table incl. available=false=>off, privileged-origin lexical accept/reject vs signed policy, no compiled-in origin)
+[assistant-heuristic-selftest] PASS (help/empty/null summary, open->navigate intent, status/arm?->status:requested, page-summary+links, hex/KiB/math, shortcuts, session)
+[png-selftest] PASS (rgba,rgb-paeth,pal-trns,gray-a,gray,gray4,gray16,adam7; corrupt+truncated rejected)
+[jpeg-selftest] PASS (4:2:0,gray,4:2:2,progressive; truncated+garbage rejected)
+[html-dom-selftest] PASS (8 checks: nesting, void, entities, p/li recovery, comments, doc-text, template-inert, foster-parenting)
+[js-selftest] PASS (126/126 snippets)
+[css-selftest] PASS (cascade specificity inline inherit UA display-none color first-child last-child nth-child attr-selectors child-combinator sibling-combinators not nth-formula of-type nth-of-type first/last-of-type only-child only-of-type nth-last-child nth-last-of-type combinator-backtracking deep-not-bound flexbox wave12-layout-props)
+[js-dom-selftest] PASS (61/61)
+[layout-selftest] PASS (block+inline+flexbox+grid+table display list: bg-rect, bold heading, wrap, stacked-y, display:none, center-align, anon-block-wrap, block-in-inline, margin-collapse, parent-child-collapse, node-ref, flexbox, wave12)
+[paint-selftest] PASS (fill exact, glyph pixels, border edges, image blit, clip, scroll-offset)
+[browser-render-selftest] PASS (parse->style->script->layout->paint: box bg pixels, red heading glyphs, script mutation 'Changed')
+[browser-links-selftest] PASS (anchor->link rect, root-relative + absolute href resolution, doc hit-test, FollowLink pending-nav target, focus-cycle)
+[browser-click-selftest] PASS (retained ctx, addEventListener persists, dispatch fires handler via textContent readback, live re-render surfaces mutated text, hit-test node + href)
+[calendar-selftest] PASS
+[login-scrub-selftest] PASS (handover scrub table complete)
+[notify_center-selftest] PASS
+[sysmon-selftest] PASS
+[hexview-selftest] PASS
+[charmap-selftest] PASS
+[terminal-selftest] PASS
+[netstatus-selftest] PASS
+[devicemgr-selftest] PASS
+[firewall-selftest] PASS
+[auth-persist-selftest] next 'auth store unreadable' WARN is the deliberate tamper
+[auth-persist-selftest] PASS (seal-reload-tamper-failclosed)
+[broker-ratelimit-selftest] PASS (cancel arms cooldown; shell requests exempt)
+[proc-maydebug-selftest] PASS (subset+ceiling+self+no-debug+stale+exited+exited-no-debug)
+[multiuser-pkg-rdp-selftest] PASS (session-switch)
+[multiuser-pkg-rdp-selftest] PASS (pkg-index-semver)
+[multiuser-pkg-rdp-selftest] PASS (rdp-proto)
+[multiuser-pkg-rdp-selftest] PASS (all)
+[multiuser-pkg-rdp-srv-selftest] PASS (rdp-srv,lock-gate,tile-diff,input-replay,duet-pkg-tx)
+[console-selftest] PASS (capture,klog-toggle,mux-sessions)
+[pty-selftest] PASS (pool+ptsname+termios+canon/raw+isig+onlcr+winch+console_mux)
+[devpts-selftest] PASS (ptmx+lock+parse+dir+io+ioctl+dup+aba+mux)
+[devpts-linux-selftest] PASS (path+open+lock+io+termios36+winsz+stat+dents+dup)
+[shell-selftest] PASS (session-mux-isolation, bang-recall, alias-bound, builtin-pipe, dispatch-nesting, max-args, quoting, variadic-echo, free-text-fold, help-table, script-quoting, name-chars, secret-verbs)
+[osk-selftest] PASS (layers,sticky-mods,hit-test,emit-sink,hidden)
+[a11y-coverage-selftest] PASS (windows=22)
+[boot] expensive self-tests skipped (default; pass selftests=full to run heavy crypto/TLS)
+[boot] phase=drivers complete t=0 dur=32820775408cyc(pre-clock)
+[fault-domain] register id=0x000000000000001d name=acpi/aml
+[acpi-wake-selftest] PASS (blob one page, real-mode vector, GDT ptr, context layout)
+[acpi/madt-x2apic-selftest] PASS (x2apic, short-entry skip)
+[acpi/slit-selftest] PASS
+[acpi/sci-selftest] PASS (pm1 decode, latch, gpe parse, gpe re-arm, wake routing)
+[dmar-selftest] PASS
+[vtd-selftest] PASS
+[ivrs-selftest] PASS
+[amdvi-selftest] PASS
+[tpm-tis-selftest] PASS
+[tpm-selftest] PASS (wire only, no TPM present)
+[tpm-crb-selftest] PASS (acpi+crb+pcr-quote+seal)
+[tpm-crb-fde-selftest] PASS (acpi-probe+fde-seal-unseal+policy+anti-rollback)
+[tpm-measure-selftest] PASS
+[vtd-paging-selftest] PASS root=0x000000000F7CA000 pdpt=0x000000000F7C7000
+[vtd-fault-selftest] PASS (FRCD reason/SID/addr decode)
+[vtd] DMA FAULT reason=0x0000000000000009 sid=0x0000000000000030 addr=0x00000000CAFE5000
+[vtd-fault-irq-selftest] PASS (FEADDR/FEDATA/FECTL unmask + IRQ drain)
+[boot] phase=vfs complete t=0 dur=897619318cyc(pre-clock)
+[boot] phase=apic complete t=63 dur=218981498cyc(pre-clock)
+[boot] phase=time complete t=177 dur=114ms
+[sync] lockdep self-test: register / acquire / inversion detection
+[W] lockdep : inversion detected newly-acquired=selftest-A vs already-held=selftest-B
+[lockdep] inversion backtrace (held=selftest-B id=selftest-A):
+  0xffffffff81f35b27  [duetos::sync::LockdepBeforeAcquire(unsigned short)+0x607 (build/x86_64-debug/../../kernel/sync/lockdep.cpp:380)]
+  0xffffffff81f390fd  [duetos::sync::LockdepSelfTest()+0x22d (build/x86_64-debug/../../kernel/sync/lockdep.cpp:860)]
+[W] lockdep : held-stack overflow; dropping deepest lock
+[sync] lockdep self-test OK (inversion detected, overflow safe, per-CPU isolated).
+[sync] lockdep kind-class self-test: cross-kind + assert-held
+[W] lockdep : kind-cross violation acquiring sleep-class=selftest-sleep-D while holding spin-class=selftest-spin-C
+[W] lockdep : LOCKDEP_ASSERT_HELD failed class=selftest-assert-E at ../../kernel/sync/lockdep.cpp:0x0000000000000424
+[t=564.653ms] [I] debug/probes : sync.lockdep_assert_held_failed   rip=0xffffffff81f39b7d   val=0xf4 (244)
+[lockdep] kind-class self-test OK
+[mlfq-preempt-selftest] PASS (band-order high->low + escape valve every 0x0000000000000008)
+[mlfq-aging-selftest] PASS (decay + interactive-boost + starvation-aging)
+[sched-rt-order-selftest] PASS (90>50>10 + pi + kernel100 + budget)
+[sched-pi-selftest] PASS (boost + runq-promote + chain + release-restore)
+[sched-b2-steps3b4-selftest] PASS (policy + 2deep-ctxsw + try-steal + fastpath)
+[broker-bind-selftest] PASS
+[login-channel-selftest] PASS (remote desktop input is a Remote line)
+[boot] phase=percpubsp complete t=5080 dur=4903ms
+[section-lifetime-selftest] PASS
+[workpool-selftest] PASS
+[t=5807.580ms] [I] ipc/iocp : self-test PASS
+[t=5818.651ms] [I] init : invoke   name="fault-inject-selftest"
+[t=5819.835ms] [I] debug/probes : diag.fault_inject_fired   rip=0xffffffff8074acd1   val=0x3 (3)
+[t=5821.667ms] [W] diag/fault_inject : entering fault class   val=0x3 (3)   at kernel/diag/fault_inject.cpp:232
+[t=5824.025ms] [I] slab : cache created   name="fault-inject-oom"
+[t=5825.418ms] [D] diag/fault_inject : OomSlab drain cap   val=0x400000 (4194304)
+[t=9564.433ms] [D] diag/fault_inject : OomSlab drained objects before failure   val=0x1f845c (2065500)
+[fault-inject-selftest] PASS (oom-slab drained)
+[checkpoint-profiler-selftest] PASS (checkpoint-codec)
+[checkpoint-profiler-selftest] PASS (sampling-profiler)
+[checkpoint-profiler-selftest] PASS (all)
+[checkpoint-perf-selftest] PASS (perf-report+checkpoint-io)
+[gdb-monitor-selftest] PASS
+[kmalloc-route-selftest] PASS (8 classes, route+fallback)
+[adaptive-mutex] self-test: scheduler delegation + trylock + lockdep + contention
+[named-pipe-selftest] PASS (register + connected-ref balance + slot reuse + orphan cleanup + aba-replay)
+[fma] suspect class=0x0000000000000014 target=0x000000000000d042 n=0x0000000000000003 desc="driver repeatedly faulting"
+[suspend-selftest] PASS (outcome names distinct, veto binding)
+[s0ix-selftest] PASS (lps0-dsm, mwait-pc10, state-machine, veto-rollback, wake-attribution)
+[pci-rescan-selftest] PASS (cycles=0x0000000000000003 ecam_windows=0x0000000000000001 devices=0x000000000000000d)
+[smbus-i2c-selftest] PASS (i801+piix4+dw-i2c+safety)
+[t=14991.192ms] [I] net/firewall : rule-table reset; defaults=allow/allow
+[virtio-scsi-selftest] PASS (contract; no live device attached)
+[virtio-vsock-selftest] PASS (contract; no live device attached)
+[virtio-selftest] PASS (multiport-console, scsi, vsock, surprise-removal)
+[gpu-domain-selftest] PASS (snapshot fails closed under a foreign owner; no virtio scanout)
+[nvidia-gsp-selftest] PASS (rpc encode/decode, bounded ring, ring wrap, wpr layout, blackwell)
+[nvidia-gsp-rpc-selftest] PASS (msgq wrap, wpr2, radix3, libos args, rpc codecs)
+[bt-upper-selftest] PASS (l2cap-mux-signaling)
+[bt-upper-selftest] PASS (rfcomm-ts0710-fcs)
+[bt-upper-selftest] PASS (gatt-hogp-discovery)
+[bt-upper-selftest] PASS (a2dp-avdtp-sbc)
+[bt-upper-selftest] PASS (all)
+[jpeg-selftest] PASS
+[sha512-selftest] PASS (fips180-4 kats + streaming)
+[ed25519-selftest] PASS (rfc8032 kats + malleability-reject)
+[chacha20-poly1305-selftest] PASS (RFC 8439 + HChaCha20 + XChaCha20-Poly1305)
+[blake2s-selftest] PASS (RFC 7693 empty + abc + KDF1/2/3)
+[wireguard-selftest] PASS (Noise_IKpsk2 + cookie + transport + replay + tamper + AllowedIPs)
+[regdb-selftest] PASS (domains=0x00000003 us_rules=0x00000005 eu_rules=0x00000004 jp_rules=0x00000005)
+[net/drsh-selftest] PASS (frame round-trip + integrity + lockout + spake2p)
+[svc-selftest] PASS (rate limit + transactional lifecycle)
+[net-selftest] PASS (surprise-removal predicate)
+[xhci-desc-selftest] PASS (composite HID interfaces + endpoints + report descriptor lengths parsed)
+[xhci-selftest] PASS (surprise-removal predicate)
+[xhci-eprecover-selftest] PASS (running + halted + stopped + wedged)
+[fault-domain] register id=0x000000000000001e name=drivers/usb/xhci
+[hid-selftest] PASS (boot-keyboard + boot-mouse + highdpi-mouse layout extracted)
+[gamepad-selftest] PASS
+[touchpad-selftest] PASS (ptp-decode, palm-reject, pointer-tap, scroll-pinch, swipe-3f-4f)
+[touchpad-hid-selftest] PASS (ptp-desc, bit-decode, gesture-xlat, multi-dev)
+[touchpad-ptp-selftest] PASS (i2c-hid-v1.0+ptp-bridge)
+[usb-class-desc-selftest] PASS (MSC + hub + UVC + Bluetooth + UAC1 descriptors parsed)
+[usb-audio-selftest] PASS (UAC1/UAC2 parser + Feature Unit + bounded S16 ring)
+[uvc-printer-ipp-selftest] PASS (UVC 1.1/1.5 VC+VS+probe/commit+hdr + USB Printer 1284/status/queue + IPP v1.1/2.0)
+[print-spooler-selftest] PASS (16-job IPP v1.1/2.0 spooler + USB printer pause/reset + 4-slot UVC frame ring)
+[hotplug-recovery-selftest] PASS (block + AHCI + NVMe + xHCI detach/re-attach)
+[sdhci-usb4-selftest] PASS (sdhci-absent-probe)
+[sdhci-usb4-selftest] PASS (sdhci-init-csd-adma2)
+[sdhci-usb4-selftest] PASS (usb4-route-drom)
+[sdhci-usb4-selftest] PASS (usb4-tunnels-hotunplug)
+[sdhci-usb4-selftest] PASS (all)
+[sdhci-usb4-bus-selftest] PASS (sdhci-blk+usb4-pci-nhi+telemetry)
+[msc-selftest] PASS (CBW build + CSW parse + INQUIRY + RC10/16 + R/W16 + W10 + SENSE + MMC)
+[audio-selftest] PASS
+[env-selftest] PASS
+[t=19921.441ms] [I] net/firewall : rule-table reset; defaults=allow/allow
+[t=19923.196ms] [I] net/firewall : rule-table reset; defaults=allow/allow
+[t=19924.927ms] [I] net/firewall : rule-table reset; defaults=allow/allow
+[t=19946.953ms] [I] net/firewall : rule-table reset; defaults=allow/allow
+[net/nat-selftest] PASS (SNAT + reverse + RFC 1624 csum + loopback guard + GC)
+[me-psp-selftest] PASS (fenced=0x0000000000000000 refused=0x0000000000000000)
+[net/tcp-selftest] PASS (rfc6675 sack scoreboard)
+[net/tcp-selftest] PASS (rfc3168 ecn data plane)
+[net/tcp-selftest] PASS (rfc9768 accecn)
+[net/tcp-selftest] PASS (frame round-trip + reassembly + window wrap)
+[net/ipv6-selftest] PASS (parse/build + pseudo-csum + icmpv6 echo + hostile-len + ext-headers)
+[net/ipv6-tcp-selftest] PASS (syn-synack-ack+data-rx-tx+fin-close+rfc8200-csum)
+[net/tcp-selftest] PASS (ipv6 dual-stack udp loopback)
+[tcp-bbr-selftest] PASS (Startup->Drain->ProbeBw->ProbeRtt + fixed-point Q8)
+[io-uring-selftest] PASS (setup, sqe/cqe, io_link cancel, io_drain, fixed buf/file, poll/timeout, probe, deferred io_link, getevents timeout/eintr/wait, teardown)
+[vk-selftest] PASS (image-backed clear+draw)
+[t=21144.196ms] [I] subsystems/graphics : Vulkan ICD self-test passed; ops replayed   val=0x3a (58)
+[subsys/graphics/spirv] self-test PASS (7 modules executed)
+[d2d-dwrite-selftest] PASS (fx-math-and-blend)
+[d2d-dwrite-selftest] PASS (bezier-flatten-and-clip)
+[d2d-dwrite-selftest] PASS (rounded-rect-and-stroke)
+[d2d-dwrite-selftest] PASS (dwrite-wrap-align-hittest)
+[d2d-dwrite-selftest] PASS (all)
+[d2d-vk-depth-selftest] PASS (vk-depth-pool, format-convert, d2d-cmdlist, blit)
+[d2d-syscall-selftest] PASS (target-pool, batch-exec, readback-blit, pid-reap, dwrite)
+[win32-controls-selftest] PASS (menubar-accel)
+[win32-controls-selftest] PASS (modal-dialog)
+[win32-controls-selftest] PASS (scrollbar-math)
+[win32-controls-selftest] PASS (thread-queue-router)
+[win32-controls-selftest] PASS (all)
+[controls-dispatch-selftest] PASS (menu+dialog+scroll+thread+isolation+cleanup)
+[controls-syscall-selftest] PASS (abi+tpm-button+cap-gate+menu+dialog+scroll)
+[block-owned-selftest] PASS (containment + straddle + wildcard + Deny refusal)
+[t=21250.564ms] [I] drivers/nvme : init summary   discovered=0x1 (1)   online=0x1 (1)
+[nvme-selftest] PASS (surprise-removal predicate)
+[raid-selftest] PASS (RAID-0 cross-stripe + RAID-1 failover + online rebuild + superblock CRC + RAID-5 degraded read/write + XOR rebuild + parity scrub)
+[t=21347.232ms] [I] drivers/ahci : summary   controllers=0x2 (2)   sata_ports_online=0x1 (1)
+[ahci-selftest] PASS (surprise-removal predicate)
+[fault-domain] register id=0x000000000000001f name=sdhci
+[secevents] self-test PASS (events walked=0x0000000000000003)
+[ir] self-test PASS (entries=0x0000000000000016)
+[guard] init (mode=enforce, source=default)
+[guard] self-test OK (clean-elf allowed; injection-pe denied)
+[guard]   - PE_INJECTION: CreateRemoteThread + WriteProcessMemory
+[guard] prompt suppressed for test-control-pe: no admin session at the console - default-deny
+[guard-exception-selftest] PASS (excepted image allowed; non-excepted image still default-denied)
+[guard-mitigation-selftest] PASS (PE32+ hardened compliant; weak PE caught 8/8 violations; cert table without verified signature is unsigned; ExploitGuard CFG/stack-pivot/DLL verified; load-time unsigned-DLL block enforced; hash-keyed rule survives rename)
+[guard] DENY kind=pe name="test-default-mode-deny-pe" findings=0x0000000000000001
+[guard]   - PE_INJECTION: CreateRemoteThread + WriteProcessMemory
+[guard] prompt suppressed for test-default-mode-deny-pe: no admin session at the console - default-deny
+[guard] DENY enforced (boot default mode=enforce)
+[guard-default-mode-selftest] PASS (Deny fixture refused under the boot default mode)
+[policy] init profile=Default guard=enforce
+[policy] set Default (snapshot of current subsystems)
+[policy] self-test PASS
+[purple] self-test PASS (phase1=5 phase2_persistence=1+ phase2_runbook=1+)
+[quota-selftest] PASS (vol+soft/grace+hard+enospc+atomic+overflow+underflow+transfer)
+[quota-bridge-selftest] PASS (bind+write/abort/shrink+create/unlink+chown+report)
+[pkg-rdp-ops-selftest] PASS (vfs-store,db-crc32,rollback,rdp-bridge)
+[virtio-blk-selftest] PASS (irq-completion, 48 requests)
+[pci-msix-map-selftest] PASS (tables=0x0000000000000005)
+[exfat-selftest] PASS (synthetic volume: foreign-reject+create+find+write+append+truncate+vfs+fail-closed+multisector+longname+multicluster+subdirs verified)
+[ext4-selftest] PASS (synthetic volume: probe+gdt+inode+root-dir+extent file read (depth-0 + depth-1 index node) + VFS resolve (linear + HTree DX_ROOT/dx_node) + foreign RO refusal + DuetOS-owned create/write/append/mkdir/truncate verified)
+[ntfs-selftest] PASS (foreign RO + non-resident +/- delta multi-run & sparse $DATA + multi-component INDX B-tree descent + refusal; DuetOS-owned RW: probe+create+write+promote+gap-zero+truncate/demote+rename+delete+$I30-INDX-spill+$LogFile+VFS verified)
+[net/http-selftest] PASS (content-length)
+[net/http-selftest] PASS (chunked)
+[net/http-selftest] PASS (redirect)
+[net/http-selftest] PASS (set-cookie)
+[net/http-selftest] PASS (malformed-status)
+[net/http-selftest] PASS (oversize-chunk)
+[net/http-selftest] PASS (body-overflow)
+[net/http-selftest] PASS (chunked-trailers)
+[net/http-selftest] PASS (chunked-trailer-eof)
+[net/http-selftest] PASS (all)
+[net/http-pool-selftest] PASS (keepalive-reuse+stale-eof-retry+rfc7234-hit-304-nostore)
+[net-ipv6-wire-selftest] PASS (ndp-ns-na+slaac-rs-ra-pio-rdnss+solicited-mac+cache-16+wire-tcp-udp-demux+rh0-frag-guard)
+[net-adv-selftest] PASS (quic-rfc9001-initial)
+[net-adv-selftest] PASS (quic-h3-frames)
+[net-adv-selftest] PASS (mdns-local-responder)
+[net-adv-selftest] PASS (doh-get-post-loopback)
+[net-adv-selftest] PASS (all)
+[smb2-selftest] PASS (md4+hmac-md5+aes-cmac+ntlmv2+smb311-preauth+signing+tamper-reject+io+dir)
+[nfs-selftest] PASS (xdr+onc-rpc-v2+mount-v3+nfsv3-crud+readdirplus+registry)
+[nfs-transport-selftest] PASS (portmap-v2+tcp-framer+xid-retransmit+loopback-mount)
+[cookie-selftest] PASS (set+match, secure-gate, expiry, overwrite, domain-suffix, ordering, host-only, psl+ip, prefixes, samesite, same-site classify+set-gate all verified; disk round-trip GAP'd)
+[updater-selftest] PASS
+[duetfs/selftest] PASS
+[fs/route-duetfs-selftest] PASS (SetEndOfFile shrink to cursor + zero-filled grow)
+[fs/route-setmode-selftest] PASS (DuetFS READONLY set + readback + clear, read-only mapping Denied)
+[fs/route-ramvol-selftest] PASS (incl. create-new, live size, seek past EOF, SetEndOfFile, inherited position)
+[fs/route-ntfs-selftest] PASS
+[screenshot-selftest] PASS
+[registry-watch-selftest] PASS (exact + subtree + close-cancel + process-exit + per-pid-quota)
+[t=24144.255ms] [I] boot : metrics bringup-complete   heap_used=38216976   heap_free=96000752   frames_free=65562   ctx_switches=17432   tasks_live=14   serial_dropped=0
+[pass-d-selftest] PASS (widgets=ok, apps=28/28)
+[pe-compat-smoke] battery complete
+[smp] online=4/4
+[boot] phase=sched complete t=24318 dur=19238ms
+[telemetry] cores=0x0000000000000004 online=0x0000000000000004 physical=0x0000000000000002 mem_total_mib=0x00000000000001fe mem_used_pct=0x0000000000000032 dimms=0x0000000000000001 nics=0x0000000000000001 gpus=0x0000000000000001
+[telemetry-selftest] PASS
+[sched-reaper-race-selftest] PASS (policy + 32-task-churn + atomic-dying-slot + reaper-drain + tlb-migrate)
+[boot] phase=smp complete t=25328 dur=1010ms
+[proc-maydebug-selftest] PASS (lease)
+[t=25395.312ms] [E] elf-loader : PT_LOAD segment mapping failed mid-load   at kernel/loader/elf_loader.cpp:714
+[t=25555.757ms] [E] elf-loader : PT_LOAD segment mapping failed mid-load   at kernel/loader/elf_loader.cpp:714
+Default system policy mask = 0x0x0000000000000137
+  IsActive(0x101) = false  <-- closed; expected false
+  quarantined(0x50003000) = false  <-- not freed; expected false
+  reject(R+W+X) = true  <-- expected true
+[sched-loadbalance-selftest] PASS
+[sched-activebalance-selftest] PASS
+[smt-placement-selftest] PASS
+[affinity-mask-selftest] PASS
+[sched-aptick-selftest] PASS (per-CPU tick accounting + resched)
+[idle-power-selftest] PASS (hlt-fallback)
+[apic-mode-selftest] PASS (x2apic)
+0[proc] create pid=0x000000000000000a name="/bin/duet-pkg" caps=0x0000000000007ffe(SerialConsole|FsRead|Debug|FsWrite|SpawnThread|Net|Input|NetAdmin|Diag|SchedPriority|PowerTune|ServiceControl|JitCode|AudioCapture) code_va=0x0000000000400080 stack_va=0x000000007fffb000
+ mask=0x[ring3] elf spawn name="/bin/duet-pkg" pid=0x000000000000000a entry=0x0000000000400080 stack_top=0x000000007ffff000
+[nat-sysinfo] mem    load=50% phys_total=[t=26365.381ms] [I] sched : SchedCreateUser: ring-3 task   name="/bin/duet-pkg"
+uthread[nat-sysinfo] mem    virt_total= name="140737488355328/bin/duet-pkg virt_avail=" findings=1407374883266560x0000000000000000
+[sched] created task id=0x0000000000000073 name="/bin/duet-pkg" rsp=0xffffffffe039bfc8 as=0xffffffff89cc1120
+[svc] [nat-sysinfo] time   duet-pkg2026 pid=-0x000000000000000a12
+[duet-pkg] no subcommand — running selftest[t=26382.938ms] [I] sched : SchedExitTerminal: task entering termination path
+[duet-pkg-selftest] starting
+ path="[as] destroying pml4_phys=/bin/duet-pkg-fixture.toml0x000000000fdcd000" backing=ramfs handle= regions=0x00000000000011000x0000000000000007 size=
+[fs/route] open ok pid=0x000000000000000a path="/bin/duet-pkg-fixture.toml" backing=ramfs handle=[ring3] elf spawn name="/bin/netd_probe" pid=0x000000000000000b entry=0x0000000000400080 stack_top=0x000000007ffff000
+ path="[svc] /bin/duet-pkg-fixture.toml[ring3] task pid=0x0000000000000074 entering ring 3 rip=0x0000000000400080 rsp=0x000000007fffefd0
+[duet-pkg] installed dest="[t=26505.464ms] [I] cap-audit : syscall allow   nr=0x99 (153)   pid=0xb (11)
+/tmp/duet-pkg-selftest.toml[t=26511.544ms] [D] net/socket : sockop op   val=0x1 (1)
+/tmp/duet-pkg-selftest.toml[t=26540.571ms] [D] net/socket :   arg2   val=0x7fffef90 (2147479440)
+[duet-pkg] verify OK path="[t=26549.388ms] [I] cap-audit : syscall allow   nr=0x99 (153)   pid=0xb (11)
+/tmp/duet-pkg-selftest.toml[t=26553.853ms] [D] net/socket : sockop op   val=0xe (14)
+/bin/duet-pkg-fixture.toml[t=26613.136ms] [I] cap-audit : syscall allow   nr=0x99 (153)   pid=0x5 (5)
+[duet-pkg] install MISMATCH src="[guard] [t=26632.295ms] [I] cap-audit : syscall allow   nr=0x99 (153)   pid=0x5 (5)
+/bin/duet-pkg-fixture.tomlALLOW[t=26634.510ms] [D] net/socket : sockop op   val=0xe (14)
+/bin/pty_probe/tmp/duet-pkg-tamper.toml[t=26653.884ms] [D] net/socket :   arg1   val=0x4 (4)
+[duet-pkg-selftest] PASS (sha256 vectors + streaming parity + pin verify + tamper reject + file verify + local install)" findings=[t=26664.636ms] [D] net/socket : sockop op   val=0x6 (6)
+[sched] finalizing task cancellation id=0x0000000000000073 name="/bin/duet-pkg" reason=ExplicitExit
+[proc] destroy pid=0x000000000000000a name="/bin/duet-pkg"
+ regions=[netd-probe] PASS (banner + echo round-trip)
+[netd-probe] PASS (nonblocking-accept)
+[t=27825.475ms] [I] smoke : soft_fault_recov   val=0x3 (3)
+[t=27850.993ms] [I] smoke : user_fault   val=0x1 (1)
+[boot] phase=userland complete t=27979 dur=2651ms
+[smoke] profile=bringup complete

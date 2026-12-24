@@ -68,6 +68,7 @@ declare -A APPS=(
     [handle_smoke]="-lkernel32"
     [process_smoke]="-lkernel32"
     [module_smoke]="-lkernel32"
+    [dll_trim_smoke]="-lkernel32"
     [env_smoke]="-lkernel32"
     [debug_smoke]="-lkernel32"
     [codepage_smoke]="-lkernel32"

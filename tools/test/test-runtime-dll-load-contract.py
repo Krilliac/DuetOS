@@ -24,28 +24,34 @@ def main() -> int:
 
     runtime_pos = body.index("ScopedProcessRuntimeAccess runtime_access(proc)")
     lookup_pos = body.index("ProcessFindDllBaseByName(proc, kname)")
-    load_pos = body.index("DllLoadAtFreeBase(bytes, len, proc->as")
-    bind_pos = body.index("PeResolveImportsForLoadedImage(dl.image.file")
-    publish_pos = body.index("ProcessRegisterDllImage(proc, dl.image)")
+    # A built-in root, a side-by-side root and every built-in DLL either needs
+    # go through one staged set: map all, bind all, publish all.
+    load_pos = body.index("StageBuiltinDll(proc, *builtin, set)")
+    sxs_load_pos = body.index("SxsLoadNamed(src, kname")
+    sxs_recurse_pos = body.index("SxsResolveImports(src, root_image->file")
+    closure_pos = body.index("MapNeededBuiltinDlls(")
+    bind_pos = body.index("PeResolveImportsForLoadedImage(image.file")
+    publish_pos = body.index("proc->dll_images[i] = staged[i]")
     require(runtime_pos < lookup_pos, "runtime admission must precede DLL-table lookup")
-    require(lookup_pos < load_pos < bind_pos < publish_pos, "runtime DLL must map, bind, then publish")
-    bitness_pos = body.find("PeIsPe32(bytes, len) != proc->user_is_pe32")
+    require(lookup_pos < load_pos < closure_pos < bind_pos < publish_pos, "runtime DLL must map, bind, then publish")
+    require(sxs_load_pos < sxs_recurse_pos < closure_pos, "side-by-side dependencies must load before the built-in ones")
+    require("ProcessRegisterDllImage(" not in body, "a runtime DLL must not be published outside the bound set")
+    table_pos = body.find("proc->user_is_pe32 ? kPreloadTablePe32 : kPreloadTable")
     require(
-        lookup_pos < bitness_pos < load_pos,
-        "a /lib DLL of the wrong bitness must be refused before it is mapped",
+        0 <= table_pos < load_pos,
+        "a built-in DLL must come from the table of the process's own bitness",
     )
     require("if (!runtime_access)" in body, "runtime admission failure must return cleanly")
     require("[dll-load] import bind FAIL" in body, "runtime import-bind failure must be observable")
     require("[dll-load] runtime-map PASS" in body, "runtime map/publish path lost its VM oracle")
     require(
-        "proc->as, dl.image.base_va" in body[bind_pos : bind_pos + 240],
+        "proc->as, image.base_va" in body[bind_pos : bind_pos + 240],
         "runtime bind must receive the actual mapped base before publication",
     )
-    sxs_load_pos = body.index("SxsLoadNamed(src, kname")
-    sxs_recurse_pos = body.index("SxsResolveImports(src, root_image->file")
-    sxs_rebind_pos = body.index("PeResolveImportsForLoadedImage(image.file", sxs_recurse_pos)
-    require(sxs_load_pos < sxs_recurse_pos < sxs_rebind_pos, "side-by-side dependencies must load then cross-bind")
-    require("proc->dll_image_count = first_new_image" in body, "failed side-by-side bind must hide tentative rows")
+    # The table for the process's bitness, never /lib in the process's own
+    # namespace: a user-launched program's sandbox root has no /lib.
+    require("proc->user_is_pe32 ? kPreloadTablePe32 : kPreloadTable" in body, "built-in lookup must follow the bitness")
+    require("VfsLookup(" not in body, "built-in lookup must not depend on the process's root")
 
     require(
         re.search(r"staged == nullptr\)\s*\{[^}]*SetCurrentTaskWin32LastError", body) is not None,
@@ -102,8 +108,27 @@ def main() -> int:
     require("[dll-load] runtime-map PASS" in profile, "strict VM profile no longer proves the runtime map path")
 
     # Runtime DLL lifecycle contract checks (SYS_DLL_LIFECYCLE = 233).
-    require("DllUnload(proc->as, dl.image)" in body, "ramfs load failure path must unmap via DllUnload")
-    require("DllUnload(proc->as, bad)" in body, "SxS load failure path must unmap via DllUnload")
+    # What gives a file back is tested in test_runtime_dll_lifecycle.cpp (unload,
+    # rollback, process end, failed launch) and test_sxs_dll.cpp (discarded load).
+    # Here: that the callers use it.
+    spawn_src = (ROOT / "kernel/proc/spawn.cpp").read_text(encoding="utf-8")
+    for name, source in (("launch", spawn_src), ("LoadLibrary", body)):
+        require(
+            re.search(r"DllSet \w+\{[^;]*BuiltinDllComesFirst,\s*&builtin_names\};", source) is not None,
+            f"{name}: a file in the program's folder must not replace a built-in DLL",
+        )
+    process_src = (ROOT / "kernel/proc/process.cpp").read_text(encoding="utf-8")
+    teardown = process_src.index("void TeardownProcessRuntimeResources(")
+    require(
+        "ProcessReleaseDllImages(p);" in process_src[teardown : process_src.index("\n}\n", teardown)],
+        "a process that ends must give the files of its DLLs back",
+    )
+    # The export-table name lives in those bytes: no pointer to it may outlive the lock.
+    require("const char* module_name" not in syscall, "GetProcAddress must copy the module name under the lock")
+    require(
+        body.count("DiscardStagedDlls(proc, staged, first_new_image, staged_count);") == 2,
+        "bind and publish failures must both discard the staged images",
+    )
     lifecycle_start = syscall.index("case SYS_DLL_LIFECYCLE:")
     lifecycle_end = syscall.index("default:", lifecycle_start)
     lifecycle = syscall[lifecycle_start:lifecycle_end]
@@ -132,25 +157,36 @@ def main() -> int:
         "exe_src.host_image = proc->exploit_guard_host;" in body,
         "side-by-side runtime load must carry the spawn-recorded Exploit Guard identity",
     )
-    lib_guard = re.search(
-        r"GuardAdmitDllImage\(\s*\{proc->exploit_guard_host,[^}]*\},\s*kpath,\s*bytes,\s*len\)", body
+    stage_start = syscall.index("u64 StageBuiltinDll(")
+    stage = syscall[stage_start : syscall.index("void SyscallDispatch(", stage_start)]
+    built_in_guard = re.search(
+        r"GuardAdmitDllImage\(\s*\{proc->exploit_guard_host,[^}]*\},\s*path,\s*entry\.data,\s*entry\.size\)", stage
     )
-    require(lib_guard is not None, "/lib runtime load must ask the host's Exploit Guard rule")
+    require(built_in_guard is not None, "built-in runtime load must ask the host's Exploit Guard rule")
     require(
-        lib_guard is not None and lib_guard.start() < load_pos,
-        "/lib Exploit Guard check must precede the map",
+        built_in_guard is not None and built_in_guard.start() < stage.index("DllLoadAtFreeBase(entry.data"),
+        "built-in Exploit Guard check must precede the map",
     )
     for label_keyed in ("host_image = proc->name", "GuardAdmitDllImage(proc->name"):
-        require(label_keyed not in body, f"runtime Exploit Guard check keyed on the display label: {label_keyed}")
+        require(label_keyed not in body + stage, f"runtime Exploit Guard check keyed on the display label: {label_keyed}")
     spawn = (ROOT / "kernel/proc/spawn.cpp").read_text(encoding="utf-8")
     require(
         "const char* const eg_host = ::duetos::security::ExploitGuardHostName(origin_path, name);" in spawn,
         "SpawnPeCommon must derive one Exploit Guard host name from origin_path / label",
     )
+    # The 32-bit LoadLibrary only finds mapped DLLs, so a trimmed PE32 row could
+    # never be loaded. Steamworks keeps its own opt-in policy.
+    k32_32 = (ROOT / "userland/libs/kernel32_32/kernel32_32.c").read_text(encoding="utf-8")
+    if "return GetModuleHandleA(lpLibFileName);" in k32_32:
+        table_start = spawn.index("const PreloadEntry kPreloadTablePe32[] = {")
+        table = spawn[table_start : spawn.index("kPreloadTablePe32Count = ", table_start)]
+        rows = re.findall(r'\{"([^"]+)",.*?/\*essential=\*/(\w+)\}', table, re.S)
+        trimmed = [name for name, essential in rows if essential != "true" and name != "steam_api.dll"]
+        require(len(rows) > 20 and not trimmed, f"PE32 rows no 32-bit program can load at run time: {trimmed}")
     pe_calls = re.findall(r"\b(PeLoad(?:Stream)?)\((?:[^()]|\([^()]*\))*\)", spawn)
-    # eg_host, then at most the load's own list of unresolved imports.
+    # eg_host, then the load's own list of unresolved imports and the launch clock.
     eg_calls = re.findall(
-        r"\bPeLoad(?:Stream)?\((?:[^()]|\([^()]*\))*\beg_host(?:,\s*iat_misses\.table)?\)", spawn
+        r"\bPeLoad(?:Stream)?\((?:[^()]|\([^()]*\))*\beg_host,\s*iat_misses\.table,\s*&timing\)", spawn
     )
     require(
         sorted(pe_calls) == ["PeLoad", "PeLoadStream"] and len(eg_calls) == 2,

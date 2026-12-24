@@ -32,8 +32,8 @@ array, so the import binder has one code path regardless of origin.
 
 | Source | Trust | Gated? | Selection |
 |---|---|---|---|
-| Preload table (`spawn.cpp`) | kernel image | no — part of the TCB | `kPreloadTable` (32-bit: `kPreloadTablePe32`) |
-| ramfs `/lib/*.dll` | kernel image | no — part of the TCB | every `*.dll` in the directory |
+| Preload table (`spawn.cpp`) | kernel image | no — part of the TCB | `kPreloadTable` (32-bit: `kPreloadTablePe32`): essential rows, plus those an import or forwarder needs ([Load Time](Win32-DLLs.md#load-time)) |
+| ramfs `/lib/*.dll` | kernel image | no — part of the TCB | every `*.dll` in the directory that is not a row of the table |
 | FAT32 `/LIB/*.dll` on volume 0 | operator-curated disk | **yes** | every `*.dll` in the directory |
 | The image's OWN directory | guest-writable disk | **yes** | driven by the import table |
 
@@ -99,6 +99,19 @@ recursive — a side-by-side DLL's own side-by-side dependencies resolve
 
 Cycles terminate for free: a name already present in the resolution set
 is never read again, and the set is checked before every disk access.
+
+**A built-in DLL comes before a file of its name.** An import of a name in the
+preload table is not looked for in the program's folder, whether the EXE or a
+DLL beside it imports it, and `/LIB` cannot replace a built-in DLL either; the
+built-in one is mapped once the folder was searched
+(`BuiltinDllComesFirst` in `dll_preload_policy.h`). `LoadLibrary` of a bare
+name follows the same rule. The exceptions:
+
+- `steam_api64.dll` / `steam_api.dll`: the file wins unless `steam_shim=1`;
+- an import by alias (`xaudio2_9redist.dll`, `d3dcompiler_43.dll`): a file of
+  that name wins, and the DLL that stands in for it is the fallback.
+  `LoadLibrary` of an alias returns the stand-in;
+- `LoadLibrary` of a path with a folder in it: the file is meant.
 
 ### Security contract
 
@@ -186,12 +199,13 @@ directory matches (a file without an export directory is accepted).
    .NET image ... no CLR is hosted" line, and the shell `PEEXEC` paths print
    `PEEXEC: NOT A VALID PE: ManagedClrImage`.
 3. **Address space**: allocate `mm::AddressSpace`, mirror kernel half.
-4. **Preload set**: register every userland DLL into the per-process
-   DLL table (`Process::dll_images[]`). `kPreloadTable` lists them, for
-   32-bit programs `kPreloadTablePe32`. Under `arch::IsEmulator()` a
-   non-essential entry loads only when the .exe or a DLL beside it imports
-   it. DLL and export counts are in Project Statistics in
-   [Home](../Home.md).
+4. **Preload set**: map the built-in DLLs marked essential and those the
+   program needs, and register them in the per-process DLL table
+   (`Process::dll_images[]`). `kPreloadTable` lists them, for 32-bit
+   programs `kPreloadTablePe32`. The same on every machine;
+   `dll-preload=full` maps the whole table. See
+   [Load Time](Win32-DLLs.md#load-time). DLL and export counts are in
+   Project Statistics in [Home](../Home.md).
    Per-DLL status lives in
    [`Win32-Surface-Status`](../reference/Win32-Surface-Status.md).
 5. **Map sections**: each PE section mapped at `ImageBase + VA` with
@@ -449,6 +463,11 @@ false` because it dies by design).
   with guard pages and an unmapped gap between slots.
 - **Exceptions.** A fault is delivered to `ntdll`; the process is killed
   only when no handler takes it or `ntdll` is not mapped.
+- **A 32-bit `LoadLibrary` only finds DLLs that are already mapped.**
+  `kernel32_32` answers it with `GetModuleHandle`, so it neither loads a file
+  nor runs `DllMain`. `CoCreateInstance` in `ole32_32` does reach
+  `SYS_DLL_LOAD_FROM_PATH`, which maps and binds the DLL and does not call its
+  `DllMain`: the caller has to, and `ole32_32` does not.
 - **Side-by-side DLL bytes stay while an image uses them.** `DllImage`
   borrows its `file` pointer and the parsed export table points into that
   buffer, so each image holds one reference on the cached copy. `DllUnload`,

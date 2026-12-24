@@ -379,7 +379,7 @@ sync_win32_dlls_page() {
     fi
 
     local body
-    body=$(printf '*%s DLLs preloaded into every Win32 PE process.*\n\n' "$DLL_COUNT"
+    body=$(printf '*%s built-in DLLs.*\n\n' "$DLL_COUNT"
         printf '| DLL | Exports (approx) | Path |\n|-----|------------------|------|\n'
         echo -e "$DLL_LIST" | grep -v '^$' | LC_ALL=C sort | while IFS='|' read -r dll exports; do
             printf '| `%s` | %s | `userland/libs/%s/` |\n' "$dll" "$exports" "$dll"

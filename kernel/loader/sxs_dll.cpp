@@ -44,6 +44,8 @@ bool NameCiEqual(const char* a, const char* b)
 // name matches, with or without the ".dll" suffix on either side.
 // This is what makes the recursive walk cycle-proof: a dependency
 // graph with a loop revisits a name that is already present and stops.
+// An image that is being unloaded does not count: the import binder skips
+// it and its pages are about to go, so the caller maps a fresh copy.
 u64 FindInSet(const DllSet& set, const char* dll_name)
 {
     if (set.images == nullptr || set.count == nullptr || dll_name == nullptr)
@@ -51,13 +53,18 @@ u64 FindInSet(const DllSet& set, const char* dll_name)
     for (u64 i = 0; i < *set.count; ++i)
     {
         const core::DllImage& img = set.images[i];
-        if (!img.has_exports)
+        if (!img.has_exports || img.state == core::DllLifecycleState::Unloading)
             continue;
         // Compared in place: an import may be 255 characters long.
         if (core::detail::PeDllStemEqCi(core::PeExportsDllName(img.exports), dll_name))
             return img.base_va;
     }
     return 0;
+}
+
+bool IsBuiltIn(const DllSet& set, const char* dll_name)
+{
+    return set.built_in != nullptr && set.built_in(dll_name, set.built_in_ctx);
 }
 
 // ---------------------------------------------------------------
@@ -409,11 +416,8 @@ u64 MapAndAppend(const char* label, const u8* bytes, u64 len, duetos::mm::Addres
 
     set.images[*set.count] = loaded.image;
     ++(*set.count);
-    // Bind the new DLL's own IAT against everything loaded so far.
-    // Without this its exports call through unpatched slots and the
-    // first indirect call from inside it faults.
-    (void)core::PeResolveImportsForLoadedImage(loaded.image.file, loaded.image.file_len, as, loaded.image.base_va,
-                                               set.images, *set.count - 1);
+    // The caller binds the new DLL's imports once its whole set is mapped, and
+    // before any of it is published: SpawnPeCommon and SYS_DLL_LOAD_FROM_PATH.
     {
         SerialLineGuard guard;
         SerialWrite("[sxs] loaded name=\"");
@@ -803,6 +807,9 @@ bool WalkImport(const char* dll_name, void* ctx)
     // cyclic dependency graph terminate.
     if (FindInSet(*c->set, dll_name) != 0)
         return true;
+    // The caller maps the built-in DLL after this walk.
+    if (IsBuiltIn(*c->set, dll_name))
+        return true;
 
     const u64 base = SxsLoadNamed(*c->src, dll_name, c->as, *c->set);
     if (base == 0)
@@ -880,7 +887,7 @@ u32 SxsLoadDirectory(u32 volume, const char* dir_path, duetos::mm::AddressSpace*
         {
             continue;
         }
-        if (SxsLoadNamed(src, n, as, set) != 0)
+        if (!IsBuiltIn(set, n) && SxsLoadNamed(src, n, as, set) != 0)
             ++loaded;
     }
     return loaded;

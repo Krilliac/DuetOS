@@ -149,8 +149,9 @@ The current phase rebuilt the Win32 subsystem around real DLLs:
    [`Win32-Surface-Status`](../reference/Win32-Surface-Status.md) for
    the live inventory.
 
-Every Win32-imports process preloads the full set. Per-process cost:
-~96 frames.
+At that time every Win32-imports process preloaded the full set, at ~96
+frames per process. Since 2026-12 a launch maps only what it needs
+([Load Time](../subsystems/Win32-DLLs.md#load-time)).
 
 ---
 

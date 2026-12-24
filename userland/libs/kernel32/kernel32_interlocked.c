@@ -335,8 +335,8 @@ __declspec(dllexport) void* GetModuleHandleW(const WCHAR_t* name)
 
 /* SYS_DLL_LOAD_FROM_PATH wrapper: ask the kernel to load `<name>` from
  * the process's SxS origin volume (flat leaf or safe normalized relative
- * subpath, <= 127 bytes) or `/lib/<leaf>` in ramfs, map + bind imports,
- * register under the leaf filename, and return the base VA. */
+ * subpath, <= 127 bytes) or the built-in DLLs (leaf only), map it and what
+ * it needs, bind imports, register, and return the base VA. */
 #ifndef DUETOS_K32_MOD_HOST_TEST
 static unsigned long long sys_dll_load_from_path(const char* name)
 {
@@ -364,9 +364,10 @@ static unsigned long long sys_dll_load_from_path(const char* name)
  *      (covers every preloaded DLL: kernel32, user32, ntdll,
  *      ucrtbase, vcruntime140, msvcp140, advapi32, ...). Fast
  *      path; no syscall round-trip beyond SYS_DLL_BASE_BY_NAME.
- *   2. Filesystem `/lib/<name>` via SYS_DLL_LOAD_FROM_PATH. The
- *      kernel maps the DLL into this process's AS, parses the
- *      EAT, and adds it to the image table — so a follow-up
+ *   2. A built-in DLL, else one beside the program, via
+ *      SYS_DLL_LOAD_FROM_PATH. The
+ *      kernel maps the DLL and what it needs into this process's AS,
+ *      binds them, and adds them to the image table — so a follow-up
  *      GetModuleHandleW returns the same base.
  *
  * Returns NULL only if both lookups miss. `LoadLibraryExW`'s

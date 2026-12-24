@@ -15,6 +15,7 @@
 
 __declspec(dllimport) unsigned int SxsAnswer(void);
 __declspec(dllimport) unsigned int SxsDouble(unsigned int v);
+__declspec(dllimport) unsigned int SxsBstrLength(void);
 
 static void Out(const char* s)
 {
@@ -60,6 +61,14 @@ void __cdecl mainCRTStartup(void)
         Out("[ring3-sxs] FAIL wrong-double got=");
         OutDec(doubled);
         Out("\r\n");
+        ExitProcess(1);
+    }
+
+    /* SXSLIB.DLL's own import of a built-in DLL, with a file of the same name
+     * in the folder. */
+    if (SxsBstrLength() != 5u)
+    {
+        Out("[ring3-sxs] FAIL built-in oleaut32 not bound\r\n");
         ExitProcess(1);
     }
 

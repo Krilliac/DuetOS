@@ -45,8 +45,9 @@ Not enough argument. Use -h for help.
 
 That is `windows-kill.exe` — a real third-party 80 KB MSVC PE with 100
 imports across 12 DLLs (SEH + TLS + resources) — printing through our
-PE loader, our preloaded userland DLLs, our scheduler, and our
-syscalls.
+PE loader, our userland DLLs (the launch maps the ones the program needs, see
+[What One Launch Costs](../kernel/Loader.md#what-one-launch-costs)), our
+scheduler, and our syscalls.
 
 ## End-to-end Call Flow Example: `ws2_32!send`
 
@@ -248,10 +249,12 @@ When a PE spawns:
 
 1. PE bytes validated; `PeReport` summarises every directory.
 2. New `mm::AddressSpace` allocated.
-3. **Preload set:** `kPreloadTable` (32-bit: `kPreloadTablePe32`) is
-   mapped into the new AS. Under `arch::IsEmulator()` a non-essential
-   entry loads only when the .exe or a DLL beside it imports it. On-demand
-   `LoadLibraryA/W/Ex` and `FreeLibrary` run via
+3. **Preload set:** the built-in DLLs of `kPreloadTable` (32-bit:
+   `kPreloadTablePe32`) marked essential, plus those the EXE and the DLLs
+   mapped so far import or forward to, on every machine
+   (`dll-preload=full` maps all of them). See
+   [Load Time](Win32-DLLs.md#load-time).
+   On-demand `LoadLibraryA/W/Ex` and `FreeLibrary` run via
    `SYS_DLL_LIFECYCLE` (`233`) + `SYS_DLL_LOAD_FROM_PATH` (`205`) with
    ring-3 `DllMain` (`DLL_PROCESS_ATTACH`/`DETACH`), refcounting,
    `FALSE` rollback + `DllUnload` unmapping, and static-TLS pinning

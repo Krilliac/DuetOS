@@ -57,6 +57,7 @@
 #include "syscall/service_endpoint_ingress.h"
 #include "log/klog.h"
 #include "core/panic.h"
+#include "loader/apiset_static.h"
 #include "loader/pe_loader.h"
 #include "loader/sxs_dll.h"
 #include "security/event_ring.h"
@@ -4744,8 +4745,13 @@ bool ProcessRecordDllDependencies(Process* proc, u64 parent_base_va)
         [](const char* dep_name, void* raw_ctx) -> bool
         {
             auto* c = static_cast<DepWalkCtx*>(raw_ctx);
+            // An API-set name binds to its host DLL, so that is the one to keep.
+            const char* host = nullptr;
+            (void)::duetos::loader::ApiSetResolveStatic(dep_name, &host);
             sync::SpinLockGuard guard(c->proc->dll_image_lock);
-            const u64 child_idx = FindMatchingDllIndexByNameLocked(c->proc, dep_name, c->owner_tid);
+            u64 child_idx = FindMatchingDllIndexByNameLocked(c->proc, dep_name, c->owner_tid);
+            if (child_idx >= c->proc->dll_image_count && host != nullptr)
+                child_idx = FindMatchingDllIndexByNameLocked(c->proc, host, c->owner_tid);
             if (child_idx < c->proc->dll_image_count)
             {
                 DllImage& child = c->proc->dll_images[child_idx];

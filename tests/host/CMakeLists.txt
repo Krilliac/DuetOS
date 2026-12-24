@@ -15341,6 +15341,40 @@ host_kernel_function(shell_wget_transfer shell/shell_wget.cpp "void CmdWget" wge
 foreach(interrupt_test shell_local_interrupt serial_input_interrupt shell_pipeline_interrupt w3s_e2_shell)
     target_sources(test_${interrupt_test} PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/shell/shell_depth.cpp")
 endforeach()
+# b1-launch-time: launch phase clock (proc/launch_timing.h).
+add_host_test(launch_timing)
+# b1-launch-time: which built-in DLLs a launch maps (proc/dll_preload_policy.h).
+add_host_test(dll_preload_policy)
+target_sources(test_dll_preload_policy PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/loader/apiset_static.cpp")
+host_kernel_function(dll_preload_policy loader/pe_loader.cpp "u64 FindPreloadedDllBaseForDelayHmod" dll_preload_policy_delay_hmod)
+# b1-launch-time: a dependency named by its API set, against the real contract table.
+target_sources(test_runtime_dll_lifecycle PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/loader/apiset_static.cpp")
+# b1-launch-time: export lookups use the header shape kept by PeParseExports.
+add_host_test(pe_exports_shape)
+target_sources(test_pe_exports_shape PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/loader/pe_exports.cpp")
+# b1-launch-time: a launched image is hashed once. Uses GNU assembler syntax to
+# stand in for the linker script's .rodata bounds.
+if(NOT MSVC)
+    add_host_test(loader_single_hash)
+    target_sources(
+        test_loader_single_hash
+        PRIVATE
+            "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/loader/builtin_image.cpp"
+    )
+    target_compile_options(test_loader_single_hash PRIVATE -Wno-conversion -Wno-sign-conversion -Wno-shadow)
+    host_kernel_function(loader_single_hash loader/pe_loader.cpp "bool MapSectionsStream" loader_single_hash_map)
+    host_kernel_function(loader_single_hash loader/pe_loader.cpp "bool MapStreamThenAdmit" loader_single_hash_admit)
+endif()
+# b1-launch-time: a crash in a boot log fails every tool that reads boot logs.
+find_package(Python3 COMPONENTS Interpreter REQUIRED)
+add_test(NAME boot_log_crash_filter_contract
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-boot-log-crash-filter-contract.py")
+# b1-launch-time: side-by-side DLL lookup and file cache, the real loader/sxs_dll.cpp.
+add_host_test(sxs_dll)
+target_sources(test_sxs_dll PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/loader/sxs_dll.cpp")
+host_kernel_function(sxs_dll syscall/syscall.cpp "void DiscardStagedDlls" sxs_dll_discard_staged)
+host_kernel_function(sxs_dll syscall/syscall.cpp "u64 StageBuiltinDll" sxs_dll_stage_builtin)
 
 # Lane b1-power-audio: power snapshot cache, power events, chipset watchdog.
 add_host_test(power_snapshot_cache)

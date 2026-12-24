@@ -437,6 +437,7 @@
 #include "util/result_check.h"
 #include "util/string.h"
 #include "proc/ring3_smoke.h"
+#include "proc/lat_bench.h"
 #include "proc/spawn.h"
 #include "diag/runtime_checker.h"
 #include "diag/ubsan.h"
@@ -5418,6 +5419,7 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
     // SpawnPeFile preloads the built-in shim ahead of SxS.
     g_steam_shim_enabled = CmdlineMatches(cmdline, "steam_shim", "1");
     duetos::core::SetSteamShimPreferred(g_steam_shim_enabled);
+    duetos::core::ConfigureLaunchFromCmdline(cmdline);
     if (g_steam_shim_enabled)
     {
         SerialWrite("[boot] steam_shim=1 enabled (built-in steam_api64/steam_api preferred over SxS)\n");
@@ -5567,6 +5569,8 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
             .profile_none = duetos::test::SmokeProfileGet() == duetos::test::SmokeProfile::None,
         };
         const bool boot_exec_allowed = duetos::core::BootExecRunnerEnabled(boot_exec_ctx);
+        if (boot_exec_allowed)
+            duetos::core::LatBenchStartIfRequested(cmdline);
         const char* hit = find_param("peexec=");
         if (hit != nullptr && !boot_exec_allowed)
         {

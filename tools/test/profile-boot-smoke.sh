@@ -418,6 +418,16 @@ case "${PROFILE}" in
             "[dpi_smoke] set-shared-across-dlls: PASS"
             "[dpi_smoke] set-once: PASS"
             "[ring3-dpi-smoke] PASS"
+            # A DLL beside the program, whose own import of a built-in DLL is
+            # not answered by a file of that name in the folder.
+            "[ring3-sxs] PASS"
+            # Run-time loading of DLLs a launch leaves out, from user-launch
+            # caps: a plugin's own import, a built-in by name and by API set.
+            "[sxs_plugin] plugin reaches oleaut32: PASS"
+            "[sxs_plugin] no handle to an unloading DLL: PASS"
+            "[sxs_plugin] reloaded plugin reaches oleaut32: PASS"
+            "[sxs_plugin] 49 DLL files in turn: PASS"
+            "[ring3-sxs-plugin] PASS"
         )
         ;;
     pe-hello)

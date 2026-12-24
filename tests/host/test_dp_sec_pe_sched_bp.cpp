@@ -24,6 +24,7 @@
 #include "loader/pe_exports.h"
 #include "loader/pe_loader.h"
 #include "loader/image_patch.h"
+#include "loader/loader_trace.h"
 #include "log/klog.h"
 #include "mm/address_space.h"
 #include "mm/frame_allocator.h"

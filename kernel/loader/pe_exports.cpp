@@ -214,6 +214,16 @@ u64 RvaToFile(const u8* file, const PeHeaderShape& h, u32 rva)
     return ~u64(0);
 }
 
+// The part of the header shape RvaToFile needs, as PeParseExports validated it.
+PeHeaderShape ParsedShape(const PeExports& exp)
+{
+    PeHeaderShape h{};
+    h.section_base = exp.section_base;
+    h.section_count = exp.section_count;
+    h.file_len = exp.file_len;
+    return h;
+}
+
 // Return a validated borrowed C string at `file[off..]`, or
 // nullptr if no NUL appears within kMaxExportStringLen bytes.
 const char* CStringAt(const u8* file, u64 file_len, u64 off)
@@ -343,6 +353,9 @@ PeExportStatus PeParseExports(const u8* file, u64 file_len, PeExports& out)
     out.export_dir_lo = dir_rva;
     out.export_dir_hi = dir_rva + dir_size;
     out.size_of_image = h.size_of_image;
+    out.section_base = h.section_base;
+    out.section_count = h.section_count;
+    out.name_hash = PeDllNameHash(PeExportsDllName(out));
     return PeExportStatus::Ok;
 }
 
@@ -390,10 +403,7 @@ static bool PopulateFromIndex(const PeExports& exp, u32 idx, const char* name, P
         // which is how real DLLs encode "this export is an alias
         // for AnotherDll.ActualName". Reject malformed in-directory
         // RVAs instead of letting them fall through as code RVAs.
-        PeHeaderShape h{};
-        if (!ParsePeShape(exp.file, exp.file_len, h))
-            return false;
-        const u64 off = RvaToFile(exp.file, h, rva);
+        const u64 off = RvaToFile(exp.file, ParsedShape(exp), rva);
         if (off == ~u64(0))
             return false;
         const char* fwd = CStringAt(exp.file, exp.file_len, off);
@@ -426,13 +436,9 @@ bool PeExportAt(const PeExports& exp, u32 idx, PeExport& out)
         if (eat_idx == idx)
         {
             const u32 name_rva = LeU32(exp.file + exp.names_file_off + u64(n) * 4);
-            PeHeaderShape h{};
-            if (ParsePeShape(exp.file, exp.file_len, h))
-            {
-                const u64 off = RvaToFile(exp.file, h, name_rva);
-                if (off != ~u64(0))
-                    name = CStringAt(exp.file, exp.file_len, off);
-            }
+            const u64 off = RvaToFile(exp.file, ParsedShape(exp), name_rva);
+            if (off != ~u64(0))
+                name = CStringAt(exp.file, exp.file_len, off);
             break;
         }
     }
@@ -472,13 +478,19 @@ int StrCmp3(const char* a, const char* b)
     return static_cast<unsigned char>(*a) - static_cast<unsigned char>(*b);
 }
 
+static constinit u64 g_name_lookups = 0;
+
+u64 PeExportLookupNameCount()
+{
+    return __atomic_load_n(&g_name_lookups, __ATOMIC_RELAXED);
+}
+
 bool PeExportLookupName(const PeExports& exp, const char* name, PeExport& out)
 {
+    (void)__atomic_fetch_add(&g_name_lookups, 1, __ATOMIC_RELAXED);
     if (name == nullptr || exp.num_names == 0)
         return false;
-    PeHeaderShape h{};
-    if (!ParsePeShape(exp.file, exp.file_len, h))
-        return false;
+    const PeHeaderShape h = ParsedShape(exp);
     // Binary search. The PE spec requires the Export Name Table
     // (ENT) to be name-sorted in ASCII order, paired index-for-
     // index with the Export Ordinal Table (EOT). An entry whose RVA

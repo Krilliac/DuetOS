@@ -1052,10 +1052,10 @@ constinit RamfsNode k_proc_dir = {
 
 
 // /lib/ DLL nodes — populated at RamfsInit() from the kernel's
-// embedded DLL preload table (proc/spawn.h). Every DLL that the
-// spawn preload path knows about becomes findable by name at
-// runtime through SYS_DLL_LOAD_FROM_PATH / LoadLibraryW. The
-// firmware subdirectory entry is always slot 0.
+// embedded DLL preload table (proc/spawn.h), so trusted programs
+// can read the built-in DLLs as files. LoadLibrary takes them from
+// the table itself (SYS_DLL_LOAD_FROM_PATH). The firmware
+// subdirectory entry is always slot 0.
 constexpr u32 kLibDllNodeCap = 128;
 RamfsNode g_lib_dll_nodes[kLibDllNodeCap] = {};
 // +2: firmware node + nullptr terminator.
@@ -1148,9 +1148,7 @@ void RamfsInit()
     KLOG_TRACE_SCOPE("fs/ramfs", "RamfsInit");
 
     // Populate /lib/ from the kernel's embedded DLL preload table.
-    // This ensures every DLL that the spawn preload path knows about
-    // is also findable by name at runtime (SYS_DLL_LOAD_FROM_PATH /
-    // LoadLibraryW).  Firmware stays in slot 0.
+    // Firmware stays in slot 0.
     g_lib_children[0] = &generated::kFirmwareRamfsNode;
     u32 n = 1;
     for (u64 i = 0; i < core::kPreloadTableCount && n < kLibDllNodeCap; ++i)

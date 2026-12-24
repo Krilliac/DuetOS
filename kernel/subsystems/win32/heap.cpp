@@ -1,6 +1,7 @@
 #include "subsystems/win32/heap.h"
 
 #include "arch/x86_64/serial.h"
+#include "loader/loader_trace.h"
 #include "log/klog.h"
 #include "mm/address_space.h"
 #include "mm/frame_allocator.h"
@@ -829,6 +830,7 @@ bool Win32HeapInit(duetos::core::Process* proc)
         proc->heap_free_head = kWin32HeapVa;
     }
 
+    if (core::g_loader_trace)
     {
         arch::SerialLineGuard line;
         arch::SerialWrite("[w32-heap] init pid=");

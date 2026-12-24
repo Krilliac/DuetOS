@@ -125,20 +125,17 @@ void __cdecl mainCRTStartup(void)
     FreeLibrary(system32);
 
     /* LoadLibraryW("customdll2.dll") — exercises the
-     * disk-load path via SYS_DLL_LOAD_FROM_PATH. Under emulator,
-     * customdll2.dll is deliberately skipped by both the curated
-     * preload and the generic /lib fallback (essential=false), so
-     * GetModuleHandleW misses and the kernel reaches the
-     * /lib/customdll2.dll ramfs lookup + DllLoad. Under bare
-     * metal, it is preloaded and the fast path returns the
-     * existing base. Either way the call returns a valid handle
+     * run-time load path via SYS_DLL_LOAD_FROM_PATH. Nothing imports
+     * customdll2.dll, so the launch leaves it out (unless the kernel was
+     * booted with dll-preload=full, where the fast path returns the existing
+     * base). Either way the call returns a valid handle
      * and GetProcAddress(CustomDouble) yields a function that
      * doubles its argument. CustomImportedTick calls an imported
      * kernel32!GetTickCount from INSIDE customdll2, proving the runtime
      * loader patched the DLL's own IAT before publishing it. */
     {
-        /* Detect whether customdll2.dll is preloaded (bare metal) or lazily
-         * loaded at runtime (emulator / strict VM contract). Runtime mode
+        /* Detect whether customdll2.dll is preloaded (dll-preload=full) or
+         * loaded at runtime (every other boot). Runtime mode
          * exercises the full attach/detach/rollback/reload/pin lifecycle. */
         BOOL was_runtime = (GetModuleHandleW(L"customdll2.dll") == NULL);
         (void)SetEnvironmentVariableA("DUETOS_CDLL2_FAIL", "");

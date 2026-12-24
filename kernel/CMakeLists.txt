@@ -398,6 +398,12 @@ duetos_native_app(netd)
 duetos_native_app(netd_probe)
 duetos_native_app(pty_probe)
 duetos_native_app(duet-term)
+duetos_native_app(lat_bench)
+duetos_embed_blob(generated_lat_bench_linux_elf.h
+    SCRIPT  "${CMAKE_SOURCE_DIR}/userland/apps/lat_bench_linux/build.sh"
+    SRC     "${CMAKE_SOURCE_DIR}/userland/apps/lat_bench_linux/lat_bench_linux.c"
+    EXTRA_DEPS "${CMAKE_SOURCE_DIR}/userland/native-apps/lat_bench/lat_bench.h"
+    COMMENT "Compiling + embedding lat_bench_linux (ring-3 latency benchmark, Linux ABI)")
 
 # Build-tree-only service package artifacts.  These binaries are not added to
 # ramfs and this target does not publish or activate a service.  It gives the
@@ -855,8 +861,11 @@ add_custom_command(
     DEPENDS "${DUETOS_SXS_FIXTURE_SCRIPT}"
             "${CMAKE_SOURCE_DIR}/userland/libs/sxslib/sxslib.c"
             "${CMAKE_SOURCE_DIR}/userland/apps/sxs_test/sxs_test.c"
+            "${CMAKE_SOURCE_DIR}/userland/libs/sxsplug/sxsplug.c"
+            "${CMAKE_SOURCE_DIR}/userland/libs/sxsplug/oleaut32_decoy.c"
+            "${CMAKE_SOURCE_DIR}/userland/apps/sxs_plugin/sxs_plugin.c"
             ${DUETOS_DLL_HEADERS}
-    COMMENT "Compiling side-by-side DLL fixture (SXSTEST.EXE + SXSLIB.DLL)"
+    COMMENT "Compiling side-by-side DLL fixtures (SXSTEST.EXE + SXSLIB.DLL, SXSHOST.EXE + SXSPLUG.DLL)"
     VERBATIM)
 add_custom_target(duetos-sxs-fixture ALL DEPENDS "${DUETOS_SXS_FIXTURE_STAMP}")
 
@@ -1306,6 +1315,7 @@ duetos_embed_smoke_pe(registry_smoke kBinRegistrySmokeBytes)
 duetos_embed_smoke_pe(handle_smoke   kBinHandleSmokeBytes)
 duetos_embed_smoke_pe(process_smoke  kBinProcessSmokeBytes)
 duetos_embed_smoke_pe(module_smoke   kBinModuleSmokeBytes)
+duetos_embed_smoke_pe(dll_trim_smoke kBinDllTrimSmokeBytes)
 duetos_embed_smoke_pe(env_smoke      kBinEnvSmokeBytes)
 duetos_embed_smoke_pe(debug_smoke    kBinDebugSmokeBytes)
 duetos_embed_smoke_pe(codepage_smoke kBinCodepageSmokeBytes)

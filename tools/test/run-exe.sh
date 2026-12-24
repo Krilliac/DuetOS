@@ -226,6 +226,9 @@ if [[ -n "${DUETOS_GUARD_ALLOW:-}" ]]; then
         fi
     done
 fi
+# The report below lists the per-DLL and per-import lines, which a normal boot
+# leaves out.
+CMDLINE_TOKENS+=("launch-trace=1")
 if [[ -n "${CALLER_EXTRA_CMDLINE}" ]]; then
     CMDLINE_TOKENS+=("${CALLER_EXTRA_CMDLINE}")
 fi

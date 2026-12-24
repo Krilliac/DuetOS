@@ -126,6 +126,11 @@ struct DllSet
     u64 cap;
     DllBaseRange exe{};                // the EXE image, which no DLL may overlap; empty if unknown
     SxsLoadFailure* failure = nullptr; // written when a DLL was read but not loaded; valid after a 0 return
+    /// True for a DLL the caller maps itself after the folder was searched: a
+    /// built-in one. An import of such a name is never read from the folder,
+    /// and `/LIB` cannot replace it. Null when no name is taken.
+    bool (*built_in)(const char* dll_name, const void* ctx) = nullptr;
+    const void* built_in_ctx = nullptr;
 };
 
 /// How deep a side-by-side dependency chain may go: the .exe is
@@ -186,11 +191,12 @@ bool SxsSourceFromPath(u32 volume, const char* image_path, SxsSource* out);
 /// append it to `set`. Returns the DLL's base VA, or 0 on any miss
 /// or refusal (not found, too large, guard denied, malformed,
 /// set full). Idempotent: a DLL already present in `set` under
-/// that name returns its existing base without re-reading it.
+/// that name returns its existing base without re-reading it. A DLL
+/// that is being unloaded does not count as present.
 u64 SxsLoadNamed(const SxsSource& src, const char* dll_name, duetos::mm::AddressSpace* as, const DllSet& set);
 
 /// Satisfy `image`'s imports from the source directory, recursively.
-/// For each imported DLL name not already in `set`, tries
+/// For each imported DLL name neither in `set` nor built in, tries
 /// `SxsLoadNamed`; on success, recurses into the newly loaded DLL's
 /// own imports. Returns the number of DLLs loaded.
 ///

@@ -7657,12 +7657,12 @@
     {
       "arguments": [
         {
-          "description": "user pointer to NUL-terminated ASCII basename (e",
+          "description": "user pointer to NUL-terminated ASCII basename or relative subpath",
           "kind": "user_pointer",
           "register": "rdi"
         },
         {
-          "description": "name length in bytes (excluding NUL), capped at 63",
+          "description": "name length in bytes (excluding NUL), capped at 127",
           "kind": "size",
           "register": "rsi"
         }
@@ -7689,7 +7689,7 @@
       },
       "returns": "the base VA",
       "status": "implemented",
-      "summary": "SYS_DLL_LOAD_FROM_PATH — first half of a real LoadLibraryExW: look up <name> in the trusted ramfs `/lib/` directory, map the PE via `DllLoad`, register the resulting `DllImage` in the calling process's image table, and return the base VA. Idempotent: if a DLL with this name (or an exports-table DLL name matching the same basename) is already registered in the process, the existing base VA is retur",
+      "summary": "SYS_DLL_LOAD_FROM_PATH — first half of a real LoadLibraryExW: find <name> among the built-in DLLs of the process's bitness or beside the program, map it and every DLL it needs, bind them, register them in the calling process's image table, and return the base VA. Idempotent: if a DLL with this name is already registered in the process, the existing base VA is returned without re-mapping.",
       "trace": {
         "category": "system",
         "sensitive": false

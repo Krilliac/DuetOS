@@ -129,22 +129,25 @@ struct SpawnStdioPipeConfig
 bool SpawnAttachPipeStdio(Process* child, const SpawnStdioPipeConfig& config);
 
 /// A single entry in the kernel's embedded DLL preload table.
-/// Each Win32-imports PE gets these DLLs pre-loaded into its
-/// address space before PeLoad runs so ResolveImports can walk
-/// their EATs. The same table drives ramfs `/lib/` population
-/// so runtime LoadLibrary can find every shipped DLL by name.
+/// The launch of a PE with imports maps the essential rows and every
+/// row that something it maps needs, before PeLoad runs, so
+/// ResolveImports can walk their EATs. SYS_DLL_LOAD_FROM_PATH maps
+/// the other rows on request, straight from this table
+/// (`FindBuiltinDll`).
 struct PreloadEntry
 {
     const char* name; // DLL filename (e.g. "kernel32.dll")
     const u8* data;   // kernel direct-map pointer to the blob
     u64 size;         // blob size in bytes
-    bool essential;   // false = skip under IsEmulator() to trim
-                      //         the per-PE preload chain on CI
+    bool essential;   // false = map at launch only when something the
+                      //         launch maps needs it; LoadLibrary takes it
+                      //         from this table (dll_preload_policy.h)
 };
 
 /// PE64 preload table -- the authoritative list of DLLs the
 /// kernel embeds for 64-bit Win32 PEs. Also iterated by ramfs
-/// to populate `/lib/` at boot so runtime LoadLibrary finds them.
+/// to populate `/lib/` at boot, for programs that read the files;
+/// LoadLibrary does not look there.
 extern const PreloadEntry kPreloadTable[];
 extern const u64 kPreloadTableCount;
 
@@ -217,17 +220,15 @@ inline constexpr bool IsSteamShimDllName(const char* name)
 ///   - `steam_shim_preferred == false` (default): NEVER preload before SxS so
 ///     the default SxS search order is unchanged (on-disk DLL loads first,
 ///     built-in is fallback only).
-inline constexpr bool ShouldPreloadCuratedEntryBeforeSxs(const char* entry_name, bool essential, bool emulator_trim,
+inline constexpr bool ShouldPreloadCuratedEntryBeforeSxs(const char* entry_name, bool essential, bool trim,
                                                          bool steam_shim_preferred, bool directly_imported_by_exe)
 {
     if (entry_name == nullptr)
         return false;
     if (IsSteamShimDllName(entry_name))
         return steam_shim_preferred;
-    if (!emulator_trim || essential)
+    if (!trim || essential)
         return true;
-    if (detail::DllNameStemEqCi(entry_name, "customdll") || detail::DllNameStemEqCi(entry_name, "customdll2"))
-        return false;
     return directly_imported_by_exe;
 }
 
@@ -238,7 +239,10 @@ inline constexpr bool ShouldPreloadCuratedEntryBeforeSxs(const char* entry_name,
 /// (default): if SxS did not already load an on-disk copy and either the main
 /// EXE or any SxS DLL imports it, demand-load DuetOS's built-in shim as a
 /// fallback.
-inline constexpr bool ShouldDemandLoadCuratedEntryPostSxs(const char* entry_name, bool essential, bool emulator_trim,
+///
+/// `imported_by_sxs` is true when any image the launch has mapped so far
+/// imports the entry, not only a side-by-side one.
+inline constexpr bool ShouldDemandLoadCuratedEntryPostSxs(const char* entry_name, bool essential, bool trim,
                                                           bool steam_shim_preferred, bool already_loaded,
                                                           bool imported_by_exe, bool imported_by_sxs)
 {
@@ -250,12 +254,17 @@ inline constexpr bool ShouldDemandLoadCuratedEntryPostSxs(const char* entry_name
             return false;
         return imported_by_exe || imported_by_sxs;
     }
-    if (!emulator_trim || essential)
-        return false;
-    if (detail::DllNameStemEqCi(entry_name, "customdll") || detail::DllNameStemEqCi(entry_name, "customdll2"))
+    if (!trim || essential)
         return false;
     return imported_by_sxs;
 }
+
+/// Read the launch boot options once, before the first spawn:
+///   launch-trace=1       print a line per DLL and import (on in smoke profiles)
+///   dll-preload=full     map every built-in DLL into every imported PE
+///   launch-slots=1|2     print a digest of every bound import slot (2: each slot)
+///   launch-delay=<phase> lab builds: waste 1 ms in that phase of each launch
+void ConfigureLaunchFromCmdline(const char* cmdline);
 
 /// Kernel-side entry trampoline for every ring-3 task created
 /// via `sched::SchedCreateUser`. Runs in ring 0 on a fresh

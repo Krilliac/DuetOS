@@ -372,12 +372,20 @@ SXS_FIXTURE_DIR="${BUILD_DIR}/sxs-fixture"
 if [[ -z "${DUETOS_NO_SXS_FIXTURE:-}" \
       && -f "${SXS_FIXTURE_DIR}/SXSTEST.EXE" && -f "${SXS_FIXTURE_DIR}/SXSLIB.DLL" ]]; then
     SXS_SPEC="SXSTEST.EXE=${SXS_FIXTURE_DIR}/SXSTEST.EXE;SXSLIB.DLL=${SXS_FIXTURE_DIR}/SXSLIB.DLL"
+    # SXSHOST.EXE loads SXSPLUG.DLL at run time, which imports a built-in DLL.
+    SXS_SPEC+=";SXSHOST.EXE=${SXS_FIXTURE_DIR}/SXSHOST.EXE;SXSPLUG.DLL=${SXS_FIXTURE_DIR}/SXSPLUG.DLL"
+    # A file with a built-in DLL's name in the same folder: never to be bound.
+    SXS_SPEC+=";OLEAUT32.DLL=${SXS_FIXTURE_DIR}/oleaut32.dll"
+    # Copies under 49 names, one more than the kernel's DLL file cache has slots.
+    for i in $(seq -w 0 48); do
+        SXS_SPEC+=";SXSMANY/D${i}.DLL=${SXS_FIXTURE_DIR}/SXSPLUG.DLL"
+    done
     if [[ -n "${DUETOS_STAGE_FILES:-}" ]]; then
         export DUETOS_STAGE_FILES="${DUETOS_STAGE_FILES};${SXS_SPEC}"
     else
         export DUETOS_STAGE_FILES="${SXS_SPEC}"
     fi
-    echo "[run.sh] staging side-by-side DLL fixture (SXSTEST.EXE + SXSLIB.DLL)" >&2
+    echo "[run.sh] staging side-by-side DLL fixtures (SXSTEST.EXE + SXSLIB.DLL, SXSHOST.EXE + SXSPLUG.DLL)" >&2
 fi
 
 python3 "${SCRIPT_DIR}/make-gpt-image.py" "${NVME_IMAGE}"

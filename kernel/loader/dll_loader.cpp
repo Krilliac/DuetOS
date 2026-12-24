@@ -2,6 +2,7 @@
 
 #include "arch/x86_64/serial.h"
 #include "core/panic.h"
+#include "loader/loader_trace.h"
 #include "log/klog.h"
 #include "loader/image_patch.h"
 #include "loader/pe_reloc_block.h"
@@ -572,7 +573,8 @@ bool ApplyRelocations(const u8* file, u64 file_len, const DllHeaders& h, duetos:
     }
     if (walk.status != PeRelocWalkStatus::Ok)
         return false; // entry rejected; the lambda logged why
-    KLOG_DEBUG_V("loader/dll", "relocs applied", applied);
+    if (g_loader_trace)
+        KLOG_DEBUG_V("loader/dll", "relocs applied", applied);
     return true;
 }
 
@@ -700,8 +702,11 @@ DllLoadResult DllLoad(const u8* file, u64 file_len, duetos::mm::AddressSpace* as
     // console (thousands of lines per boot). The wedge investigator
     // turns on debug-level logging to see these; a clean boot stays
     // quiet. Failure legs below stay loud (WARN/ERROR).
-    KLOG_DEBUG_V("loader/dll", "DLL load BEGIN base_va", base_va);
-    KLOG_DEBUG_V("loader/dll", "DLL sections+chars; sections", static_cast<u64>(h.section_count));
+    if (g_loader_trace)
+    {
+        KLOG_DEBUG_V("loader/dll", "DLL load BEGIN base_va", base_va);
+        KLOG_DEBUG_V("loader/dll", "DLL sections+chars; sections", static_cast<u64>(h.section_count));
+    }
 
     if (!MapHeadersPage(file, h.sizeof_headers, base_va, mapping))
     {
@@ -756,7 +761,8 @@ DllLoadResult DllLoad(const u8* file, u64 file_len, duetos::mm::AddressSpace* as
         r.image.exports = exp;
     r.status = DllLoadStatus::Ok;
 
-    KLOG_DEBUG_V("loader/dll", "DLL load OK entry_rva", static_cast<u64>(h.entry_rva));
+    if (g_loader_trace)
+        KLOG_DEBUG_V("loader/dll", "DLL load OK entry_rva", static_cast<u64>(h.entry_rva));
     return r;
 }
 

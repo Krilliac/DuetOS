@@ -173,7 +173,6 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
     FUZZ_ASSERT(visited == ictx.seen);
     (void)PeImportsDll(file, len, "kernel32.dll");
     (void)PeImportsDll(file, len, "api-ms-win-core-synch-l1-2-0.dll");
-    (void)PeImportsDllOrAlias(file, len, "kernel32.dll");
 
     // Phase B: mapped-image relocation and TLS walkers.
     if (len != 0)

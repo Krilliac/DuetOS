@@ -408,7 +408,8 @@ __declspec(noinline) static unsigned ole32_reg_string_value(const char* subpath,
  *
  * The InprocServer32 default value names the DLL, which the loader
  * finds by BASE NAME: SYS_DLL_BASE_BY_NAME for an image the process
- * already has, else SYS_DLL_LOAD_FROM_PATH (runtime load from /lib).
+ * already has, else SYS_DLL_LOAD_FROM_PATH, which maps a built-in
+ * 32-bit DLL or a file in the program's own folder.
  * Each resolved CLSID is cached with its module's DllGetClassObject /
  * DllCanUnloadNow (ole32_32_clsreg.h), so only the first activation
  * touches the registry and the loader; CoFreeUnusedLibraries drops
@@ -427,7 +428,7 @@ __declspec(noinline) static unsigned ole32_reg_string_value(const char* subpath,
  *
  * GAP (DEFERRED): there is no PE32 in-proc server fixture in the image
  * yet, so the SYS_DLL_LOAD_FROM_PATH half is exercised only by DLLs a
- * test places in /lib by hand. */
+ * test places beside its program by hand. */
 typedef HRESULT(__stdcall* DllCanUnloadNowFn)(void);
 
 static Ole32InprocCache g_inproc;
