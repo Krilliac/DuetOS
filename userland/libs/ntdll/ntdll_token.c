@@ -372,13 +372,14 @@ __declspec(dllexport) NTSTATUS ZwQueryInformationToken(HANDLE TokenHandle, ULONG
  * Translates the requested privilege adjustments into kernel
  * CapSet operations. Mappings (kernel/subsystems/win32/token_syscall.h):
  *   SeIncreaseBasePriorityPrivilege (LUID 14) → kCapSchedPriority
- *   SeBackupPrivilege               (LUID 17) → kCapFsRead
- *   SeRestorePrivilege              (LUID 18) → kCapFsWrite
+ *   SeBackupPrivilege               (LUID 17) → a flag of its own
+ *   SeRestorePrivilege              (LUID 18) → a flag of its own
  *   SeDebugPrivilege                (LUID 20) → kCapDebug
  *
  * Enabling a privilege whose mapped cap isn't held requests a bounded
  * kernel broker lease. A refused/cancelled request returns
  * STATUS_NOT_ALL_ASSIGNED (0x00000106), an informational status.
+ * SeBackup / SeRestore switch without touching kCapFsRead / kCapFsWrite.
  * Disable clears live authority reversibly; SE_PRIVILEGE_REMOVED also
  * lowers the Process ceiling permanently. Privileges with no mapping
  * (SeShutdown, etc.) are silently accepted.

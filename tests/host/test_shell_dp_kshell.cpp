@@ -370,11 +370,22 @@ u64 SpawnPeFromFat32(const char*, u32, const char*, u64 origin_incarnation, CapS
         return 0;
     return 202;
 }
+u32 g_turn_prepares = 0;
+u64 g_launch_prepare_turn = 0;
+bool DesktopTurnPrepareChild(Process* child, void* turn)
+{
+    if (child == &g_fake_child && turn != nullptr && *static_cast<u64*>(turn) == 77)
+        ++g_turn_prepares;
+    return true;
+}
 bool UserLaunchPrepareChild(Process* child, void* context)
 {
     ++g_launch_prepare_calls;
     if (child == &g_fake_child && context != nullptr)
+    {
         g_launch_prepare_grants = static_cast<UserLaunchContext*>(context)->grants.count;
+        g_launch_prepare_turn = static_cast<UserLaunchContext*>(context)->desktop_turn;
+    }
     return true;
 }
 u64 SpawnPeFile(const char*, const u8*, u64, CapSet caps, const fs::RamfsNode*, u64, u64, CapSet cap_ceiling, u32,
@@ -697,6 +708,10 @@ static constexpr char kB64Table[65] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmno
 #include "dp_ks_elf_ptype_name.inc"
 #include "dp_ks_cmd_readelf.inc"
 #include "dp_ks_peer_launch_caps.inc"
+u64 ShellDesktopTurn()
+{
+    return 77;
+}
 // What the grants hold is test_app_path_grants.cpp's subject. Here: one grant
 // for every FAT32 program, so that a site which drops them shows.
 void ShellUserLaunchInit(duetos::core::UserLaunchContext* launch, const char* fat_path, u64 mount_incarnation)
@@ -720,7 +735,7 @@ bool ShellPreparePipeChild(duetos::core::Process* child, void* raw_context)
         return false;
     if (!duetos::core::SpawnAttachPipeStdio(child, *ctx->stdio))
         return false;
-    if (ctx->launch.grants.count != 0 && !duetos::core::UserLaunchPrepareChild(child, &ctx->launch))
+    if (!duetos::core::UserLaunchPrepareChild(child, &ctx->launch))
         return false;
     duetos::core::ProcessRetain(child);
     ctx->retained_proc.Reset(child);
@@ -946,9 +961,15 @@ void TestPipedPeexecCaps()
         EXPECT_EQ(g_spawns[1].caps.bits, duetos::core::CapSetUserLaunch().bits);
         EXPECT_EQ(g_spawns[1].ceiling.bits, duetos::core::CapSetUserLaunch().bits);
     }
-    // A program in the RAM filesystem has no folder on disk: no grants.
+    // A program in the RAM filesystem has no folder on disk: no grants. It does
+    // belong to the desktop's turn, also when PEEXEC starts it on its own.
     EXPECT_EQ(g_launch_init_paths.size(), 2u);
-    EXPECT_EQ(g_launch_prepare_calls, 2u);
+    EXPECT_EQ(g_launch_prepare_calls, 3u);
+    EXPECT_EQ(g_launch_prepare_grants, 0u);
+    EXPECT_EQ(duetos::core::g_launch_prepare_turn, 77u);
+    duetos::core::g_turn_prepares = 0;
+    sh::CmdPeexec(2, argv_ram);
+    EXPECT_EQ(duetos::core::g_turn_prepares, 1u);
 }
 
 // db:s37:02: cat and fatcat must enforce kCapFsRead for non-admin users without FsRead.

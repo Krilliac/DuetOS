@@ -25,9 +25,10 @@
  *   - A write grant covers what lies below the folder, not the folder itself.
  *   - A write grant ends with its account's turn at the desktop: when another
  *     account signs in at the local console, every write grant given before
- *     that matches nothing, for good (PathGrantsCurrent). Programs outlive a
- *     logout, and the next user has their windows. The same account coming back
- *     keeps them, and so does a login on COM1 or drsh.
+ *     that matches nothing, for good (PathGrantsCurrent). The programs of the
+ *     account before are ended then, but have a few seconds to close
+ *     (proc/desktop_turn.h); this holds until the last one is gone. The same
+ *     account coming back keeps the grants, and so does a login on COM1 or drsh.
  *   - A table is written once, while the process is still private, and only
  *     read afterwards, so readers take no lock. Children copy the parent's
  *     table and can never add to it.

@@ -667,15 +667,33 @@ class AuthChannelBindingContract(unittest.TestCase):
         self.assertEqual(fn.count("KLOG_DEBUG_V("), 2)
 
         # Every desktop logout goes through it and nothing else ends the session.
+        # LOG OUT in Settings and in the menus is one function: it asks when
+        # programs are open, then logs out and ends the desktop's turn.
         settings = (KERNEL_DIR / "apps/settings.cpp").read_text(encoding="utf-8")
         menu = (KERNEL_DIR / "core/menu_dispatch.cpp").read_text(encoding="utf-8")
+        logout = (KERNEL_DIR / "core/desktop_logout.cpp").read_text(encoding="utf-8")
         start = menu.index("case 43: // LOG OUT")
         menu_43 = menu[start : menu.index("case 50:", start)]
+        for name, src in {"settings": body(settings, "void DoLogOut()"), "menu 43": menu_43}.items():
+            self.assertEqual(src.count("duetos::core::DesktopLogoutRequest();"), 1, name)
+            for banned in ("AuthLogout", "LoginDesktopLogout(", "LoginReopen", "LoginStart("):
+                self.assertNotIn(banned, src, name)
+        log_out_now = body(logout, "void LogOutNow()")
+        order = [
+            log_out_now.index(step)
+            for step in (
+                "const u64 turn = DesktopTurnNow();",
+                "LoginDesktopLogout(",
+                "if (refusal != nullptr)",
+                "return;",
+                "AuthEndDesktopTurn(turn);",
+            )
+        ]
+        self.assertEqual(order, sorted(order))
         start = BOOT_TASKS.index("case AeroStartActionKind::LockScreen:")
         aero_lock = BOOT_TASKS[start : BOOT_TASKS.index("break;", start)]
         callers = {
-            "settings DoLogOut": body(settings, "void DoLogOut()"),
-            "menu 43": menu_43,
+            "desktop log out": log_out_now.replace("LoginMode::Gui", "duetos::core::LoginMode::Gui"),
             "aero-start lock": aero_lock,
             "LoginSwitchUser": body(LOGIN, "void LoginSwitchUser()"),
         }
@@ -683,7 +701,7 @@ class AuthChannelBindingContract(unittest.TestCase):
             self.assertEqual(src.count("LoginDesktopLogout("), 1, name)
             for banned in ("AuthLogout(", "LoginReopen(", "LoginStart("):
                 self.assertNotIn(banned, src, name)
-        for name in ("settings DoLogOut", "menu 43", "aero-start lock"):
+        for name in ("desktop log out", "aero-start lock"):
             # Desktop logouts raise the GUI gate: the stored mode is Tty
             # after an autologin boot and a TTY gate lets the mouse through.
             self.assertIn("LoginDesktopLogout(duetos::core::LoginMode::Gui)", callers[name], name)

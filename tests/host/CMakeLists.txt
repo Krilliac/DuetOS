@@ -7134,6 +7134,7 @@ host_kernel_function(auth_snapshot_as shell/shell_security.cpp "bool RequireCap"
 host_kernel_function(auth_snapshot_as shell/shell_security.cpp "void CmdElevate" as_cmd_elevate)
 # `logout` follows `elevate`'s owner rule: the real CmdLogout, a non-owning line must not end the session.
 host_kernel_function(auth_snapshot_as shell/shell_security.cpp "void CmdLogout" as_cmd_logout)
+host_kernel_function(auth_snapshot_as shell/shell_security.cpp "u64 ShellDesktopTurn" as_shell_desktop_turn)
 # CmdElevate's helpers are optional so a RED build against the pre-fix TU (which has none) still configures; the
 # fixed CmdElevate does not compile without them, so a missing helper still fails the build.
 host_kernel_function_optional(auth_snapshot_as shell/shell_security.cpp "bool ParseElevateTarget" as_parse_elevate_target)
@@ -7409,6 +7410,7 @@ host_kernel_function(auth_gui_logout_gl security/login.cpp "bool LoginDesktopFol
 host_kernel_function(auth_gui_logout_gl apps/user_scope.cpp "bool DesktopSessionUser" gl_desktop_session_user)
 host_kernel_function(auth_gui_logout_gl shell/shell_security.cpp "void CmdSu" gl_shell_cmd_su)
 host_kernel_function(auth_gui_logout_gl shell/shell_exec.cpp "void ShellUserLaunchInit" gl_shell_launch_init)
+host_kernel_function_optional(auth_gui_logout_gl shell/shell_security.cpp "u64 ShellDesktopTurn" gl_shell_desktop_turn)
 target_sources(
     test_auth_gui_logout_gl
     PRIVATE
@@ -7431,6 +7433,21 @@ if(NOT MSVC)
     target_compile_options(test_auth_gui_logout_gl PRIVATE -Wno-conversion -Wno-sign-conversion)
 endif()
 target_link_libraries(test_auth_gui_logout_gl PRIVATE Threads::Threads)
+# owner-choices, OD-30: which session changes end the desktop's programs (auth_desktop_turn_cases.h).
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../../kernel/core/desktop_logout.cpp")
+    target_sources(test_auth_gui_logout_gl PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/core/desktop_logout.cpp")
+endif()
+# owner-choices, OD-30: how those programs are ended, and one that starts during the switch.
+add_host_test(desktop_turn)
+target_compile_definitions(test_desktop_turn PRIVATE DUETOS_HOST_TEST=1)
+target_link_libraries(test_desktop_turn PRIVATE Threads::Threads)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../../kernel/proc/desktop_turn.cpp")
+    target_compile_definitions(test_desktop_turn PRIVATE DESKTOP_TURN_BUILT=1)
+    target_sources(test_desktop_turn PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/proc/desktop_turn.cpp")
+    host_kernel_function(desktop_turn proc/process.cpp "bool ProcessRunPublicationGateAtSchedulerPublication" dtn_publication_gate)
+    host_kernel_function(desktop_turn drivers/video/widget.cpp "u32 WindowPostCloseByOwner" dtn_post_close)
+endif()
+add_test(NAME desktop_turn_launch_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-desktop-turn-launch-contract.py")
 
 # dp20-core: DP-20 per-device IOMMU DMA domains. kernel/mm/dma.cpp per-device
 # registry (attach/map/unmap/detach, unmap-before-free, quarantine, fault
@@ -15897,6 +15914,7 @@ host_kernel_function(app_path_grants fs/file_route.cpp "u64 DuplicateForChild" a
 host_kernel_function(app_path_grants subsystems/win32/file_syscall.cpp "void DoFileUnlink" apg_do_file_unlink)
 host_kernel_function(app_path_grants security/auth.cpp "void LocalAccountOpenedLocked" apg_local_account_opened)
 host_kernel_function(app_path_grants shell/shell_exec.cpp "void ShellUserLaunchInit" apg_shell_launch_init)
+host_kernel_function(app_path_grants proc/desktop_turn.cpp "bool DesktopTurnPrepareChild" apg_turn_prepare_child)
 target_sources(test_app_path_grants PRIVATE
     "${CMAKE_SOURCE_DIR}/../../kernel/proc/user_launch.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp")

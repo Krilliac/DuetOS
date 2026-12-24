@@ -20,6 +20,19 @@
 #endif
 #undef __declspec
 
+/* Attributes of one privilege in TokenPrivileges, -1 when it is not listed. */
+static int listed_attributes(unsigned int luid)
+{
+    static unsigned int info[1 + 3 * 8];
+    DWORD used = 0;
+    if (!GetTokenInformation((HANDLE)0x1000, 3 /* TokenPrivileges */, info, sizeof(info), &used))
+        return -2;
+    for (unsigned int i = 0; i < info[0]; ++i)
+        if (info[1 + 3 * i] == luid)
+            return (int)info[3 + 3 * i];
+    return -1;
+}
+
 int main(void)
 {
     /* TOKEN_PRIVILEGES with one entry: disable SeBackupPrivilege (17). */
@@ -77,7 +90,27 @@ int main(void)
     g_int80_returned = 0;
     W2A_EXPECT(AdjustTokenPrivileges((HANDLE)0x1000, 0, one, 52, prev, &need) == 1);
     W2A_EXPECT(need == 16u);
+    /* SeBackup off is a state of the privilege: the file capability stays, and
+     * TokenPrivileges goes on listing it, without SE_PRIVILEGE_ENABLED. */
+    W2A_EXPECT(TOKEN_STATE()->cap_mask == caps);
+    W2A_EXPECT(listed_attributes(17u) == 0);
+    W2A_EXPECT(listed_attributes(18u) == 2);
+    static unsigned int backup_on[4] = {1u, 17u, 0u, 2u};
+    W2A_EXPECT(AdjustTokenPrivileges((HANDLE)0x1000, 0, backup_on, 0, (void*)0, (DWORD*)0) == 1);
+    W2A_EXPECT(listed_attributes(17u) == 2);
+
+    W2A_EXPECT(AdjustTokenPrivileges((HANDLE)0x1000, 1, (void*)0, 0, (void*)0, (DWORD*)0) == 1);
+    W2A_EXPECT(TOKEN_STATE()->cap_mask == caps);
+    W2A_EXPECT(listed_attributes(17u) == 0);
+    W2A_EXPECT(listed_attributes(18u) == 0);
+
+    /* SE_PRIVILEGE_REMOVED takes it off the token for good. */
+    static unsigned int removed[4] = {1u, 17u, 0u, 4u};
+    W2A_EXPECT(AdjustTokenPrivileges((HANDLE)0x1000, 0, removed, 0, (void*)0, (DWORD*)0) == 1);
     W2A_EXPECT(TOKEN_STATE()->cap_mask == (caps & ~(unsigned long long)DUET_CAP_BIT_FS_READ));
+    W2A_EXPECT(listed_attributes(17u) == -1);
+    W2A_EXPECT(AdjustTokenPrivileges((HANDLE)0x1000, 0, backup_on, 0, (void*)0, (DWORD*)0) == 1);
+    W2A_EXPECT(listed_attributes(17u) == -1);
 #ifdef TOKEN_TEST_32
     return w2a_finish("win32_token_prev_small_32");
 #else

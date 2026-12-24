@@ -234,7 +234,11 @@ Win32 has its own privilege model — `NtAdjustPrivilegesToken`,
 [Subsystem Isolation rule 2](../kernel/Subsystem-Isolation.md), token
 adjustment is a real translation into the kernel capability model:
 
-- disable clears durable and leased live bits but preserves the ceiling;
+- disable of SeDebug / SeIncreaseBasePriority clears durable and leased
+  live bits but preserves the ceiling;
+- SeBackup and SeRestore are flags of their own (`Process::win32_privileges_off`):
+  off and on again leave `kCapFsRead` / `kCapFsWrite` alone and never prompt.
+  "On" succeeds only while the process holds the file capability;
 - `SE_PRIVILEGE_REMOVED` clears the bit and permanently lowers the
   process ceiling;
 - enable of a missing mapped privilege routes through the broker and

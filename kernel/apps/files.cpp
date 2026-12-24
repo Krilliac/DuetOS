@@ -41,6 +41,7 @@
 #include "i18n/live_ui_hooks.h"
 #include "mm/address_space.h"
 #include "mm/kheap.h"
+#include "proc/desktop_turn.h"
 #include "proc/process.h"
 #include "proc/spawn.h"
 #include "proc/user_launch.h"
@@ -3198,12 +3199,16 @@ bool MaybeLaunchRamfsBytes(const char* name, const duetos::u8* file_bytes, dueto
         tag[ti++] = name[ni++];
     }
     tag[ti] = '\0';
+    duetos::u64 turn = duetos::core::DesktopTurnNow();
     const duetos::u64 pid =
         is_exe
             ? duetos::core::SpawnPeFile(tag, file_bytes, file_size, UserLaunchCaps(), duetos::fs::RamfsSandboxRoot(),
-                                        kUserLaunchFrames, duetos::core::kTickBudgetSandbox)
+                                        kUserLaunchFrames, duetos::core::kTickBudgetSandbox, UserLaunchCaps(),
+                                        /*origin_volume=*/0, /*origin_path=*/nullptr, /*origin_incarnation=*/0,
+                                        &duetos::core::DesktopTurnPrepareChild, &turn)
             : duetos::core::SpawnElfFile(tag, file_bytes, file_size, UserLaunchCaps(), duetos::fs::RamfsSandboxRoot(),
-                                         kUserLaunchFrames, duetos::core::kTickBudgetSandbox);
+                                         kUserLaunchFrames, duetos::core::kTickBudgetSandbox, UserLaunchCaps(),
+                                         &duetos::core::DesktopTurnPrepareChild, &turn);
     duetos::arch::SerialWrite("[files] launch ");
     duetos::arch::SerialWrite(is_exe ? "PE" : "ELF");
     duetos::arch::SerialWrite(" name=");

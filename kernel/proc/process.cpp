@@ -1,5 +1,6 @@
 #include "proc/process.h"
 #include "proc/debug_access_policy.h"
+#include "proc/desktop_turn.h"
 #include "proc/linux_ofd_pool.h"
 #include "proc/spawn_budget.h"
 #include "subsystems/win32/foreground_policy.h"
@@ -725,6 +726,9 @@ Process* ProcessCreate(const char* name, mm::AddressSpace* as, CapSet caps, cons
     // and no others (p was zeroed above, so everyone else has none).
     if (spawn_parent != nullptr && root == spawn_parent->root)
         p->path_grants = spawn_parent->path_grants;
+    // Whatever root it gets: it ends with the program that started it.
+    if (spawn_parent != nullptr)
+        p->desktop_turn = spawn_parent->desktop_turn;
     p->user_code_va = user_code_va;
     p->user_stack_va = user_stack_va;
     p->user_rsp_init = 0; // loader overrides if it wants a custom rsp
@@ -1383,6 +1387,11 @@ bool ProcessRunPublicationGateAtSchedulerPublication(Process* process)
     void* context = process->publication_gate_context;
     process->publication_gate = nullptr;
     process->publication_gate_context = nullptr;
+    // Its user left while it was being loaded: it does not start. Under
+    // g_sched_lock, so the user-switch worker, which reads the scheduler's list
+    // after the turn moved, misses none that got through.
+    if (DesktopTurnStale(process->desktop_turn))
+        return false;
     if (gate == nullptr)
     {
         KASSERT(context == nullptr, "core/process", "Process publication gate has orphan context");

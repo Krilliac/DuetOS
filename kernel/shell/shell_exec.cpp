@@ -29,6 +29,7 @@
 #include "subsystems/translation/translate.h"
 #include "loader/elf_loader.h"
 #include "loader/pe_loader.h"
+#include "proc/desktop_turn.h"
 #include "proc/process.h"
 #include "proc/spawn.h"
 #include "proc/user_launch.h"
@@ -158,12 +159,14 @@ void ShellUserLaunchInit(duetos::core::UserLaunchContext* launch, const char* fa
     char user[duetos::core::kAuthNameMax] = {};
     // Read before the name: this line does not hold the desktop still, and a
     // grant for an account that left in between must not count as current.
+    const u64 turn = ShellDesktopTurn();
     const u64 epoch = duetos::core::PathGrantEpochNow();
     const duetos::core::AuthSessionSnapshot session = duetos::core::AuthCurrentSessionUser(user, sizeof(user));
     const bool own = duetos::core::AuthSnapshotOwnedByLine(session, ShellLineChannel());
     duetos::core::UserLaunchContextInit(launch, duetos::core::UserLaunchImage::Pe, own ? user : nullptr, 0, fat_path,
                                         mount_incarnation);
     launch->grants.epoch = epoch;
+    launch->desktop_turn = turn;
 }
 
 bool ShellPreparePipeChild(duetos::core::Process* child, void* raw_context)
@@ -173,7 +176,7 @@ bool ShellPreparePipeChild(duetos::core::Process* child, void* raw_context)
         return false;
     if (!duetos::core::SpawnAttachPipeStdio(child, *ctx->stdio))
         return false;
-    if (ctx->launch.grants.count != 0 && !duetos::core::UserLaunchPrepareChild(child, &ctx->launch))
+    if (!duetos::core::UserLaunchPrepareChild(child, &ctx->launch))
         return false;
     duetos::core::ProcessRetain(child);
     ctx->retained_proc.Reset(child);
@@ -328,6 +331,7 @@ bool ShellSpawnExternalStage(ShellExternalKind kind, u32 argc, char** argv,
         (kind == ShellExternalKind::PeExec) ? duetos::core::CapSetUserLaunch() : ShellPeerLaunchCaps();
     ShellPipePrepareContext prep_ctx;
     prep_ctx.stdio = &stdio;
+    prep_ctx.launch.desktop_turn = ShellDesktopTurn();
 
     if (kind == ShellExternalKind::LinuxExec)
     {
@@ -497,6 +501,7 @@ void CmdLinuxexec(u32 argc, char** argv)
         return;
     }
     const char* raw_path = argv[1];
+    u64 turn = ShellDesktopTurn();
     u8* elf_buf = nullptr;
     u64 elf_len = 0;
     if (!LoadShellElfBytes(raw_path, &elf_buf, &elf_len))
@@ -522,9 +527,10 @@ void CmdLinuxexec(u32 argc, char** argv)
 
     // GAP: no path grants, because `caps` holds kCapFsWrite, so the program reads none of the files beside it -
     // revisit when grants can stand beside that cap (ProcessSetPathGrantsBeforePublish).
-    const u64 pid = duetos::core::SpawnElfLinux(exec_path, elf_buf, elf_len, caps, duetos::fs::RamfsSandboxRoot(),
-                                                duetos::mm::kFrameBudgetTrusted, duetos::core::kTickBudgetSandbox, caps,
-                                                exec_path, child_argv, child_argc, nullptr, 0);
+    const u64 pid =
+        duetos::core::SpawnElfLinux(exec_path, elf_buf, elf_len, caps, duetos::fs::RamfsSandboxRoot(),
+                                    duetos::mm::kFrameBudgetTrusted, duetos::core::kTickBudgetSandbox, caps, exec_path,
+                                    child_argv, child_argc, nullptr, 0, &duetos::core::DesktopTurnPrepareChild, &turn);
     duetos::mm::KFree(elf_buf);
     if (pid == 0)
     {
@@ -591,10 +597,11 @@ void CmdPeexec(u32 argc, char** argv)
             const duetos::core::CapSet caps = duetos::core::CapSetUserLaunch();
             char ram_cmdline[384] = {0};
             FormatShellPeCmdline(argc, argv, raw_path, ram_cmdline);
-            const u64 pid = duetos::core::SpawnPeFile(raw_path, pe_buf, copied, caps, duetos::fs::RamfsSandboxRoot(),
-                                                      duetos::mm::kFrameBudgetTrusted, duetos::core::kTickBudgetSandbox,
-                                                      caps, /*origin_volume=*/0, /*origin_path=*/nullptr,
-                                                      /*origin_incarnation=*/0, nullptr, nullptr, ram_cmdline, nullptr);
+            u64 turn = ShellDesktopTurn();
+            const u64 pid = duetos::core::SpawnPeFile(
+                raw_path, pe_buf, copied, caps, duetos::fs::RamfsSandboxRoot(), duetos::mm::kFrameBudgetTrusted,
+                duetos::core::kTickBudgetSandbox, caps, /*origin_volume=*/0, /*origin_path=*/nullptr,
+                /*origin_incarnation=*/0, &duetos::core::DesktopTurnPrepareChild, &turn, ram_cmdline, nullptr);
             duetos::mm::KFree(pe_buf);
             if (pid == 0)
             {
@@ -874,8 +881,10 @@ void CmdExec(u32 argc, char** argv)
     duetos::core::CapSetAdd(caps, duetos::core::kCapSerialConsole);
     duetos::core::CapSetAdd(caps, duetos::core::kCapFsRead);
     duetos::core::CapSetAdd(caps, duetos::core::kCapSpawnThread);
+    u64 turn = ShellDesktopTurn();
     const u64 new_pid = duetos::core::SpawnElfFile(argv[1], file, n, caps, duetos::fs::RamfsSandboxRoot(),
-                                                   /*frame_budget=*/512, duetos::core::kTickBudgetSandbox);
+                                                   /*frame_budget=*/512, duetos::core::kTickBudgetSandbox, caps,
+                                                   &duetos::core::DesktopTurnPrepareChild, &turn);
     if (new_pid == 0)
     {
         ConsoleWriteln("EXEC: SPAWN FAILED (OOM or bad ELF layout).");

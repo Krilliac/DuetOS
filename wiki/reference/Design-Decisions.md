@@ -21522,11 +21522,8 @@ Win32-Surface-Status); this entry records what the fixes rule out.
   cannot be undone). PreviousState therefore reports every listed privilege
   as it was before the call, also when a LUID is listed twice.
 
-Not changed, and needing an owner decision: SeBackupPrivilege and
-SeRestorePrivilege stay mapped to `kCapFsRead` / `kCapFsWrite`, so a program
-that disables them loses ordinary file access (backlog item
-disable-backup-privilege-removes-file-access). The mapping is written down
-on purpose in `token_syscall.h` and in the subsystem-isolation rules.
+SeBackupPrivilege and SeRestorePrivilege were left mapped to `kCapFsRead` /
+`kCapFsWrite` here; the owner decided on 2026-12-24 (OD-31, below).
 
 ## 2026-12-23: network re-audit: one copy at ingress, mapped addresses stay inside the host, tracking only where it decides
 
@@ -21682,3 +21679,62 @@ Rejected:
 - Caching digests of files by path or modification time: a later write could reuse an old verdict.
 - Demoting the lines to debug level only: debug kernels print that level, so the cost stays.
 - Skipping crash lines in log tools by a word such as "expected": it hides real panics. Only complete known lines are skipped.
+
+## 2026-12-24: a user's programs end with the user's turn at the desktop (OD-30, owner-choices)
+
+- **Programs are ended when the desktop goes to nobody or to another account**:
+  LOG OUT, shell `logout` on the console's own line, another account at the
+  local console, deletion of the account. First WM_CLOSE to their windows, after
+  5 seconds the normal process kill. Children too. How it works:
+  [Auth and Login](../security/Auth-and-Login.md#programs-at-a-user-switch).
+- **A lock keeps them**, also the locks that end the session behind the screen
+  (Ctrl+Alt+K, the Aero menu's Lock), and so does the switch-user chord on a
+  locked screen: anybody can press that one, and it must not cost the absent
+  user's work. They end when another account does sign in.
+- **COM1 and drsh logins do not count**, and programs started on those lines
+  are not the desktop's. A sign-in at the desktop's own gate counts, whichever
+  line typed it, because the gate hands the desktop over.
+- **LOG OUT asks when programs are open.** There was no such box before.
+- **The turn is a number of its own**, not the write grants' epoch: the epoch
+  must not move at a LOG OUT, or a program could not save while it closes. The
+  epoch stays the barrier when another account comes in.
+- **A program carries the number, the scheduler checks it once**, when its
+  first task is published. One pass over the process list after the switch then
+  finds every program there is to end.
+
+Ruled out:
+
+- Asking the next user, or keeping the programs hidden until their user
+  returns: both keep one account's programs running under another's session.
+- Ending them inside `AuthLoginOn` or the gate: a program that ignores the
+  close request would hold up the sign-in, and auth holds a spinlock there.
+- Ending everything that is not a service by a list of names: a list goes
+  stale, and a missing entry ends a system program.
+- Tagging by session generation: a role change or a COM1 login moves it.
+- Ending the turn inside `AuthLogout`: the keyboard's lock uses it.
+
+## 2026-12-24: backup and restore privileges beside the file capabilities (OD-31, owner-choices)
+
+- **SeBackupPrivilege and SeRestorePrivilege are flags of their own on the
+  token** (`Process::win32_privileges_off`). On Windows they let a backup
+  program past a file's access check; ordinary file access goes on without
+  them. The documented enable, work, disable pattern and
+  `DisableAllPrivileges` therefore leave `kCapFsRead` / `kCapFsWrite` alone.
+- **Switching on never adds authority.** It succeeds only while the process
+  holds the file capability; otherwise the call reports "not all assigned" and
+  raises no prompt. A capability that the process never had, dropped, or lost
+  with a lease does not come back.
+- **`SE_PRIVILEGE_REMOVED` still drops the file capability for good**, as it
+  does for the other mapped privileges.
+- **No access check reads the flags.** They are what PreviousState and
+  `GetTokenInformation` report. A child process starts with both on.
+
+Ruled out:
+
+- Keeping the mapping to the file capabilities: a program that followed the
+  Windows documentation could open no file afterwards.
+- An elevation prompt when a program without `kCapFsWrite` enables SeRestore:
+  any program could raise a password prompt that way, and it asked for more
+  than the privilege means.
+- Letting the flags bypass access checks as on Windows: nothing here checks
+  files by ACL, so there is nothing to bypass.

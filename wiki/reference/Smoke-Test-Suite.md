@@ -249,7 +249,7 @@ the closest existing smoke before adding a new one.
 | Smoke | What it checks |
 |-------|----------------|
 | `registry_smoke`, `reg2_smoke`, `reg3_smoke`, `reg_fopen_test` | `RegOpenKeyEx`, `RegQueryValueEx`, `RegSetValueEx` |
-| `token_smoke` | `OpenProcessToken`, `GetTokenInformation` |
+| `token_smoke` | `OpenProcessToken`, `GetTokenInformation`; file access stays with SeBackup / SeRestore off, on again, and after disable-all |
 | `security_smoke` | SID / ACL surface |
 | `crypto_smoke` | `CryptAcquireContext`, `CryptGenRandom` |
 | `rng_smoke` | `BCryptGenRandom` |

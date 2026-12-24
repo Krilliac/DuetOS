@@ -9457,6 +9457,7 @@ void EmitTask(const Task* t, SchedEnumCb cb, void* cookie, bool is_running)
     info.priority = static_cast<u8>(t->priority);
     info.is_running = is_running;
     info.has_process = (t->process != nullptr);
+    info.desktop_turn = (t->process != nullptr) ? t->process->desktop_turn : 0;
     // ABI flavour of the owning image, read off the Process rather
     // than guessed from the name. `pe_image_base` is recorded by
     // SpawnPeFile after PeLoad and is zero for every non-PE process,
@@ -10092,6 +10093,7 @@ core::ErrorCode SchedSnapshotTasksStopped(SchedTaskInfo* out, u32 capacity, u32*
             info.ticks_run = t->ticks_run;
             info.wakeups = t->wakeups;
             info.owner_pid = t->process != nullptr ? t->process->pid : 0;
+            info.desktop_turn = t->process != nullptr ? t->process->desktop_turn : 0;
             info.state = static_cast<u8>(t->state);
             info.priority = static_cast<u8>(t->priority);
             info.is_running = __atomic_load_n(&t->on_cpu, __ATOMIC_ACQUIRE) != 0;

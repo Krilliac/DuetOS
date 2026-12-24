@@ -728,6 +728,11 @@ u32 WindowReapByTask(u64 pid, u64 tid);
 /// pid == 0 (would close every kernel-owned boot window).
 u32 WindowReapByOwner(u64 pid);
 
+/// Ask the program `pid` to close: WM_CLOSE to each of its top-level windows,
+/// hidden ones too (a minimised window is one), as the title bar's button does.
+/// Returns how many took it; 0 for pid 0. Takes the compositor lock.
+u32 WindowPostCloseByOwner(u64 pid);
+
 void WindowMessageIdentitySelfTest();
 bool WindowMessageIdentitySelfTestPassed();
 

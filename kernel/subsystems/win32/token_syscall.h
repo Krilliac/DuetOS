@@ -11,17 +11,25 @@
  *
  * v0 mappings:
  *   - SeDebugPrivilege       (LUID 20) → kCapDebug
- *   - SeBackupPrivilege      (LUID 17) → kCapFsRead
- *   - SeRestorePrivilege     (LUID 18) → kCapFsWrite
  *   - SeIncBasePriorityPriv. (LUID 14) → kCapSchedPriority
+ *   - SeBackupPrivilege      (LUID 17) → a flag, on the token with kCapFsRead
+ *   - SeRestorePrivilege     (LUID 18) → a flag, on the token with kCapFsWrite
+ *
+ * On Windows the last two only let a program past a file's access check for
+ * backup and restore; opening files goes on without them. So switching them
+ * off or on changes Process::win32_privileges_off and nothing else: ordinary
+ * file access stays, nobody is asked for a password, and "on" never gives a
+ * file capability that the process does not hold (it reports "not all
+ * assigned"). No access check reads the flags. SE_PRIVILEGE_REMOVED is the
+ * exception for both: it drops the file capability for good.
  *
  * Privileges with no DuetOS mapping (SeShutdownPrivilege,
  * SeSecurityPrivilege, SeTcbPrivilege, ...) are accepted as a
  * silent no-op — Windows lets a process "enable" a privilege that
  * isn't gated on anything DuetOS observes, so we match that shape.
  *
- * Enabling a privilege whose cap isn't already on the token routes
- * through the elevation broker (kernel/security/broker.h) — the
+ * Enabling SeDebug or SeIncreaseBasePriority when the cap isn't already
+ * on the token routes through the elevation broker (kernel/security/broker.h) — the
  * UAC-equivalent. The broker prompts for the logged-in user's
  * password (via the deferred-prompt mechanism, since the syscall
  * runs in the PE's task rather than the kbd-reader's), checks the

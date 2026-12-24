@@ -189,11 +189,10 @@ guard's prompt are not counted: that time is the user's. See
 
 ## What's Missing
 
-- **Programs outlive their user**: nothing ends a launched program at logout or
-  user switch. It loses the data folder (above) but keeps running, keeps its
-  window on the next user's desktop, can still read its own folder, and can
-  read on through a data file that it had open. See the Roadmap, "Programs of
-  the user before".
+- **Programs outlive their user by up to 5 seconds**: that is their time to
+  close at a [user switch](Auth-and-Login.md#programs-at-a-user-switch). In it a
+  program has lost the data folder (above) but its window is still on the next
+  user's desktop, and it can read its own folder and a data file it had open.
 - **App data is private from other apps, not from users**: FAT32 has no
   owners, so anyone at the desktop can open `/APPDATA` in Files. A program
   replaced at the same path inherits the data folder of the old one.

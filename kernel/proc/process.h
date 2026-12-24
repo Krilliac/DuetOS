@@ -440,6 +440,13 @@ struct Process
     // Value of the global user-input epoch when the grant was minted
     // (ProcessUserInputEpoch). The grant is void once the epoch moves.
     u64 foreground_grant_epoch;
+    // The turn at the desktop that launched this program or an ancestor of it
+    // (proc/desktop_turn.h); 0 = a system program, never ended at a user
+    // switch. Set while Private, constant afterwards: read without a lock.
+    u64 desktop_turn;
+    // When the user-switch worker may kill it (MonotonicNs); 0 = not asked to
+    // close yet. Only that worker touches it.
+    u64 desktop_close_by_ns;
     // Exact, independently synchronized security owners. Credentials are ABI
     // identity metadata; authorization is DuetOS kernel policy. They are
     // intentionally separate and remain valid through terminal runtime drain.
@@ -2221,6 +2228,12 @@ struct Process
     // (dpi_syscall.cpp), with __atomic builtins.
     u8 win32_dpi_state = 0;
 
+    // SeBackupPrivilege / SeRestorePrivilege switched off by the program
+    // (kTokenBackupOff / kTokenRestoreOff, subsystems/win32/token_syscall.cpp).
+    // Reported state only: no access check reads it, and the file capabilities
+    // do not follow it. __atomic; a child process starts with both on.
+    u8 win32_privileges_off = 0;
+
     u64 refcount;
 };
 
@@ -2436,7 +2449,9 @@ inline bool ProcessWritesLimitedToGrants(const Process* process)
 }
 
 /// True for an open file row (`Win32FileHandle::granted_access`) of a write
-/// grant that is no longer current: nothing may be written through it.
+/// grant that is no longer current: nothing may be written through it. That is
+/// a program of the account before, in the seconds it has to close
+/// (proc/desktop_turn.h) or while its kill waits for a call in the kernel.
 inline bool ProcessWriteRowLapsed(const Process* process, u32 granted_access)
 {
     return (granted_access & kPathGrantWriteRow) != 0 && process != nullptr && !PathGrantsCurrent(process->path_grants);

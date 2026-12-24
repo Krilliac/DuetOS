@@ -74,6 +74,7 @@
 #include "log/klog.h"
 #include "mm/address_space.h"
 #include "proc/checkpoint_io.h"
+#include "proc/desktop_turn.h"
 #include "proc/process.h"
 #include "proc/spawn.h"
 #include "sched/sched.h"
@@ -429,9 +430,13 @@ void SubcmdReload(u32 argc, char** argv)
     if (slot != nullptr)
         RetirePriorPid(slot);
 
+    u64 turn = ShellDesktopTurn();
     const u64 new_pid =
-        is_elf ? duetos::core::SpawnElfFile(leaf, bytes, len, caps, root, frames, duetos::core::kTickBudgetTrusted)
-               : duetos::core::SpawnPeFile(leaf, bytes, len, caps, root, frames, duetos::core::kTickBudgetTrusted);
+        is_elf ? duetos::core::SpawnElfFile(leaf, bytes, len, caps, root, frames, duetos::core::kTickBudgetTrusted,
+                                            caps, &duetos::core::DesktopTurnPrepareChild, &turn)
+               : duetos::core::SpawnPeFile(leaf, bytes, len, caps, root, frames, duetos::core::kTickBudgetTrusted, caps,
+                                           /*origin_volume=*/0, /*origin_path=*/nullptr, /*origin_incarnation=*/0,
+                                           &duetos::core::DesktopTurnPrepareChild, &turn);
     if (new_pid == 0)
     {
         // An existing slot stays bound to its name with last_pid 0 (its

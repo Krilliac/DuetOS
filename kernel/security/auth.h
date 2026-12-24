@@ -386,6 +386,21 @@ bool AuthLogoutIfGeneration(u64 generation, char* ended_user, u32 ended_user_cap
 using AuthSessionChangeHook = void (*)(u64 session_generation);
 void AuthSetSessionChangeHook(AuthSessionChangeHook hook);
 
+/// Desktop-end notification. `hook` runs in task context with no auth lock held
+/// after a turn at the desktop ended (proc/desktop_turn.h): another account
+/// signed in at the local console, the account was deleted, the account store
+/// was replaced, or AuthEndDesktopTurn. It wakes the worker that ends the
+/// programs of that turn; it must not wait for them. Last writer wins.
+using AuthDesktopEndHook = void (*)();
+void AuthSetDesktopEndHook(AuthDesktopEndHook hook);
+
+/// The desktop goes to nobody: end `turn` (the DesktopTurnNow() that the caller
+/// read before it ended the session). For LOG OUT and shell `logout` only.
+/// AuthLogout and AuthLogoutIfGeneration alone keep the programs, because the
+/// locks that end a session use them too. No-op when `turn` is over already, so
+/// a late call never reaches the next user's programs. Task context.
+void AuthEndDesktopTurn(u64 turn);
+
 /// Session-wipe notification. `hook` runs in task context with no auth lock
 /// held, after AuthDeleteUser ended the session of the account it deleted (a
 /// deletion ends the session without a logout, so no logout path wipes the

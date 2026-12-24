@@ -47,6 +47,8 @@
 #include "test_auth_persist_wave22.cpp"
 #pragma GCC diagnostic pop
 
+#include "proc/desktop_turn.h"
+
 #include "security/broker.h"
 #include "security/rbac.h"
 
@@ -210,6 +212,7 @@ void LoginReopen()
     duetos::core::AuthLogout();
     LoginReopenGate();
 }
+#include "as_shell_desktop_turn.inc"
 #include "as_cmd_logout.inc"
 } // namespace duetos::core::shell::internal
 
@@ -494,6 +497,29 @@ void TestLineBoundAdminGates()
         EXPECT_EQ(sh::g_as_console.find("DENIED: AS-PROBE REQUIRES ADMIN") != std::string::npos, !c.shell_admin);
     }
     SetLine(AuthChannel::Local);
+}
+
+// `logout` closes the desktop's programs (proc/desktop_turn.h) when the line and
+// the session are the local console's, and only when it ended the session.
+void TestShellLogoutAndTheDesktopsPrograms()
+{
+    using namespace duetos::core;
+    for (AuthChannel session : {AuthChannel::Local, AuthChannel::Serial, AuthChannel::Remote})
+    {
+        for (AuthChannel line : {AuthChannel::Local, AuthChannel::Serial, AuthChannel::Remote})
+        {
+            ResetWithAccounts();
+            DesktopTurnOpen();
+            EXPECT_TRUE(LoginAs("as_user", kUserPw, session));
+            const u64 turn = DesktopTurnNow();
+            EXPECT_TRUE(turn != 0u);
+            SetLine(line);
+            duetos::core::shell::internal::CmdLogout();
+            EXPECT_EQ(AuthCurrentSession().active, session != line);
+            EXPECT_EQ(DesktopTurnStale(turn), session == AuthChannel::Local && line == session);
+            SetLine(AuthChannel::Local);
+        }
+    }
 }
 
 // Restart / shut down (AuthLineMayPower, RequirePowerRight): any session opened
@@ -1038,6 +1064,7 @@ int main()
     TestLogoutRequiresSessionOwner();
     TestLogoutIfGenerationEndsOnlyTheCheckedSession();
     TestLogoutSparesASessionOpenedAfterTheCheck();
+    TestShellLogoutAndTheDesktopsPrograms();
     TestPowerRights();
     EXPECT_EQ(g_lock_contract_violations.load(), u64{0});
     return ::duetos_host_test::finish_main("tests/host/test_auth_snapshot_as.cpp");

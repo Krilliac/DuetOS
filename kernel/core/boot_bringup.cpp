@@ -426,6 +426,7 @@
 #include "syscall/cap_gate.h"
 #include "proc/cgroup.h"
 #include "proc/cgroup_fs.h"
+#include "proc/desktop_turn.h"
 #include "proc/process.h"
 #include "util/random.h"
 #include "security/domain_dump.h"
@@ -5762,6 +5763,8 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
     // the gate up: picking an "(autologin)" GRUB entry or editing the boot
     // line must never yield an unauthenticated desktop.
     duetos::diag::BootStepMark("login-gate");
+    // Programs started before this line are the system's: no user switch ends them.
+    duetos::core::DesktopTurnOpen();
     const bool autologin_requested = CmdlineMatches(cmdline, "autologin", "1");
     const bool autologin = autologin_requested && ::duetos::core::kLabBuild;
     if (autologin_requested && !autologin)

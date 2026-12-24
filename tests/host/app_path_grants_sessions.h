@@ -6,6 +6,7 @@
 // kernel's own; the session they ask about is g_session below. Real sign-ins
 // are test_auth_gui_logout_gl.cpp's subject.
 
+#include "proc/desktop_turn.h"
 #include "security/auth.h"
 
 namespace duetos::core
@@ -33,9 +34,12 @@ struct
     AuthChannel line;
 } g_session;
 
+void DesktopTurnOverLocked(u64) {}
 #include "apg_local_account_opened.inc"
 
 } // namespace
+
+#include "apg_turn_prepare_child.inc"
 
 AuthSessionSnapshot AuthCurrentSessionUser(char* out_user, u32 out_cap)
 {
@@ -53,6 +57,10 @@ core::AuthChannel ShellLineChannel()
     return core::g_session.line;
 }
 
+u64 ShellDesktopTurn()
+{
+    return 5;
+}
 #include "apg_shell_launch_init.inc"
 
 // A program outlives the session that started it. The next account at the
@@ -65,6 +73,7 @@ void TestDataFolderEndsWithItsAccount()
     app.proc.resource_domain = core::ResourceDomainKey{0, 1};
     app.proc.credentials = core::CredentialKey{0, 1};
     app.proc.authorization = core::AuthorizationContextKey{0, 1};
+    app.proc.desktop_turn = 3;
     const u64 h = app.Create(app.data + "/save.dat", "one");
     EXPECT_TRUE(h != kBad);
     const std::string save = app.data.substr(7) + "/save.dat";
@@ -98,6 +107,9 @@ void TestDataFolderEndsWithItsAccount()
     EXPECT_TRUE(app.Reads("/disk/0/GAMES/Quake/data.bin"));
     core::Process* child = Spawn(&app.proc, RamfsSandboxRoot());
     EXPECT_EQ(CreateForProcess(child, (app.data + "/c.dat").c_str(), "c", 1), kBad);
+    // It belongs to the same turn at the desktop, whatever root it runs in.
+    EXPECT_EQ(child->desktop_turn, app.proc.desktop_turn);
+    EXPECT_TRUE(child->desktop_turn != 0u);
     mm::KFree(child);
 
     // Bob's own program is not touched by that, and has another folder.
@@ -174,7 +186,10 @@ void TestLaunchWithForeignGrantsIsRefused()
     core::Process fresh{};
     fresh.root = RamfsSandboxRoot();
     fresh.refcount = 1;
+    EXPECT_EQ(ctx.desktop_turn, 0u);
+    ctx.desktop_turn = 9;
     EXPECT_TRUE(core::UserLaunchPrepareChild(&fresh, &ctx));
+    EXPECT_EQ(fresh.desktop_turn, 9u);
 }
 
 // The volume cannot be swapped between the check of its incarnation and the

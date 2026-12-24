@@ -298,6 +298,7 @@
 #include "core/service_bootstrap_live.h"
 #include "core/session_restore.h"
 #include "syscall/cap_gate.h"
+#include "proc/desktop_turn.h"
 #include "proc/process.h"
 #include "util/random.h"
 #include "security/domain_dump.h"
@@ -537,6 +538,7 @@ extern "C" void kernel_main(duetos::u32 multiboot_magic, duetos::uptr multiboot_
         }
     }
     duetos::core::IdleLockTaskStart();
+    duetos::core::DesktopTurnWorkerStart();
 
     // Serial-input pump: lets a host terminal connected via
     // QEMU's `-serial stdio` drive the shell — typed bytes

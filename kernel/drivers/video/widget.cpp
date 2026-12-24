@@ -4414,6 +4414,27 @@ u32 WindowReapByOwner(u64 pid)
     return reaped;
 }
 
+u32 WindowPostCloseByOwner(u64 pid)
+{
+    if (pid == 0)
+    {
+        return 0; // the kernel's own windows
+    }
+    constexpr u32 kWmClose = 0x0010;
+    u32 asked = 0;
+    CompositorLock();
+    for (WindowHandle h = 0; h < WindowRegistryCount(); ++h)
+    {
+        if (WindowIsAlive(h) && WindowOwnerPid(h) == pid && WindowGetParent(h) == kWindowInvalid &&
+            WindowPostMessage(h, kWmClose, 0, 0))
+        {
+            ++asked;
+        }
+    }
+    CompositorUnlock();
+    return asked;
+}
+
 u64 WindowMsgSequenceSnapshot()
 {
     return __atomic_load_n(&g_msg_event_sequence, __ATOMIC_ACQUIRE);

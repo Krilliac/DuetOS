@@ -38,6 +38,8 @@
 
 #include "core/menu_dispatch.h"
 
+#include "core/desktop_logout.h"
+
 #include "apps/browser.h"
 #include "apps/dbg.h"
 #include "apps/desktop_launch.h"
@@ -502,20 +504,9 @@ void DispatchMenuAction(duetos::u32 action, duetos::u32 ctx, duetos::u32 window_
         duetos::core::LoginLock();
         break;
     case 43: // LOG OUT
-    {
         SerialWrite("[ui] menu fire logout\n");
-        duetos::core::SessionRestoreSave();
-        // Desktop logout rule (LoginDesktopLogout): only a local-console
-        // session, only the one checked; a refusal is shown, nothing ends.
-        // GUI gate, never the stored (possibly stale Tty) mode.
-        const char* refusal =
-            duetos::core::DesktopLogoutRefusalText(duetos::core::LoginDesktopLogout(duetos::core::LoginMode::Gui));
-        if (refusal != nullptr)
-            duetos::drivers::video::NotifyShowKind(refusal, duetos::drivers::video::NotifyKind::Warning);
-        else
-            duetos::i18n::UiClearNarrationCaption();
+        duetos::core::DesktopLogoutRequest();
         break;
-    }
     // System shortcuts (50..59).
     case 50: // SCREENSHOT
         SerialWrite("[ui] menu fire screenshot\n");

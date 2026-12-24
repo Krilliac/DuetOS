@@ -158,14 +158,29 @@ const char* PeStatusName(PeStatus)
 u64 g_next_pid = 100;
 bool g_spawn_fails = false;
 u32 g_spawns = 0;
-u64 SpawnElfFile(const char*, const u8*, u64, CapSet, const duetos::fs::RamfsNode*, u64, u64)
+struct Process;
+using SpawnPrepareCallback = bool (*)(Process*, void*);
+bool DesktopTurnPrepareChild(Process*, void*)
 {
+    return true;
+}
+// The new program belongs to the turn at the desktop of the line that asked.
+void ExpectTurn(SpawnPrepareCallback prepare, void* context)
+{
+    EXPECT_TRUE(prepare == &DesktopTurnPrepareChild);
+    EXPECT_TRUE(context != nullptr && *static_cast<u64*>(context) == 77);
+}
+u64 SpawnElfFile(const char*, const u8*, u64, CapSet, const duetos::fs::RamfsNode*, u64, u64, CapSet,
+                 SpawnPrepareCallback prepare, void* context)
+{
+    ExpectTurn(prepare, context);
     if (g_spawn_fails)
         return 0;
     ++g_spawns;
     return g_next_pid++;
 }
-u64 SpawnPeFile(const char*, const u8*, u64, CapSet, const duetos::fs::RamfsNode*, u64, u64)
+u64 SpawnPeFile(const char*, const u8*, u64, CapSet, const duetos::fs::RamfsNode*, u64, u64, CapSet, u32, const char*,
+                u64, SpawnPrepareCallback, void*, const char* = nullptr, u64* = nullptr)
 {
     return 0;
 }
@@ -176,6 +191,10 @@ namespace duetos::core::shell::internal
 using duetos::drivers::video::ConsoleWrite;
 using duetos::drivers::video::ConsoleWriteChar;
 using duetos::drivers::video::ConsoleWriteln;
+u64 ShellDesktopTurn()
+{
+    return 77;
+}
 
 const char* TmpLeaf(const char* path)
 {

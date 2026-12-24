@@ -16,6 +16,7 @@
 #include "drivers/video/notify.h"
 #include "drivers/video/theme.h"
 #include "drivers/video/widget.h"
+#include "core/desktop_logout.h"
 #include "core/session_restore.h"
 #include "power/reboot.h"
 #include "security/auth.h"
@@ -137,18 +138,7 @@ void DoDefault()
 
 void DoLogOut()
 {
-    // Persist theme + window positions before the gate goes up
-    // so the next login lands in the same layout the user left.
-    duetos::core::SessionRestoreSave();
-    // A desktop logout ends only a session opened at the local console, and
-    // only the one it checked (LoginDesktopLogout); a COM1 / drsh session
-    // stays and the refusal is shown. The gate goes up in GUI mode: the
-    // stored mode can be a stale Tty, and only the GUI gate holds back
-    // desktop mouse input.
-    const char* refusal =
-        duetos::core::DesktopLogoutRefusalText(duetos::core::LoginDesktopLogout(duetos::core::LoginMode::Gui));
-    if (refusal != nullptr)
-        duetos::drivers::video::NotifyShowKind(refusal, duetos::drivers::video::NotifyKind::Warning);
+    duetos::core::DesktopLogoutRequest();
 }
 
 void DoTzDown()

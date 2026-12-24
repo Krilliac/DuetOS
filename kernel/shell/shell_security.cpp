@@ -32,6 +32,7 @@
 #include "security/purple_team.h"
 #include "security/rbac.h"
 #include "log/klog.h"
+#include "proc/desktop_turn.h"
 #include "proc/process.h"
 #include "sched/sched.h"
 
@@ -48,6 +49,11 @@ namespace duetos::core::shell::internal
 duetos::core::AuthChannel ShellLineChannel()
 {
     return duetos::core::AuthTaskChannelOr(sched::CurrentTaskId(), duetos::core::AuthChannel::Local);
+}
+
+u64 ShellDesktopTurn()
+{
+    return ShellLineChannel() == duetos::core::AuthChannel::Local ? duetos::core::DesktopTurnNow() : 0;
 }
 
 bool ShellLineOwnsSession(duetos::core::AuthSessionSnapshot* out)
@@ -643,12 +649,14 @@ void CmdLogout()
     // another console since the snapshot opened a new session (new
     // generation) that this line does not own: it survives, nothing ends.
     char user[duetos::core::kAuthNameMax] = {};
+    const u64 turn = ShellDesktopTurn(); // 0 on a COM1 or drsh line: not the desktop's logout
     if (!duetos::core::AuthLogoutIfGeneration(session.generation, user, sizeof(user)))
     {
         ShellSetExit(1);
         ConsoleWriteln("LOGOUT: SESSION CHANGED SINCE THE CHECK; NOTHING ENDED");
         return;
     }
+    duetos::core::AuthEndDesktopTurn(turn); // the programs started here are closed
     // The ended session's command lines must not reach the next user
     // through `history`, `!N` or arrow-up recall (any console, any session).
     duetos::core::ShellHistorySecureWipe();

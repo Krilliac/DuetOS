@@ -345,7 +345,8 @@ implies grants authority. Every effect crosses a cap-gated syscall: a write need
 (`NtAdjustPrivilegesToken`, `SeDebugPrivilege`, integrity levels,
 ACLs) remain cosmetic except for the mapped
 `NtAdjustPrivilegesToken` path: mapped privilege enablement may request
-a bounded broker lease, disablement clears live authority, and
+a bounded broker lease, disablement clears live authority (not for
+SeBackup / SeRestore, which are flags beside the file capabilities), and
 `SE_PRIVILEGE_REMOVED` permanently lowers the Process ceiling. Kernel
 capability helpers and syscall gates remain the only authority. See
 [`security/Capabilities.md`](../security/Capabilities.md) and

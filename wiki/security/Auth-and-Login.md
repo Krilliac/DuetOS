@@ -110,8 +110,8 @@ and binds it to the new session. `kDesktopScrubHooks` (`login.cpp`) lists the
 hooks: Notes, Files with Quick Look, HexView, ImageView, Calendar, the browser
 with its tabs and history, Terminal, Calculator, the notification centre, the
 clipboard, the start menus, the Quick Launcher, an open dialog and the text
-console. Programs that the account before started lose their data folder
-already when the new account's Local session opens ([Sandboxing](Sandboxing.md)). The one
+console. Programs that the account before started, while they still have time
+to close, lose their data folder already when the new account's Local session opens ([Sandboxing](Sandboxing.md)). The one
 exception is the screen lock: when the gate was raised by `LoginLock` on
 the very session that owns the state and the same account unlocks, the
 state is kept. A logout followed by a login, even by the same account,
@@ -122,8 +122,8 @@ clears and rebinds when the slot was written since binding. A Notes save
 after such a change is refused. A Set-Cookie from a fetch that started
 under the previous session is dropped (`OnSetCookie` compares the
 session generation). The first use after an autologin=1 boot binds
-without clearing. GAP: programs are not ended at a user switch, so their
-windows pass to the next session. The one shared cookie file
+without clearing. The programs of the account before are ended (see
+[Programs at a user switch](#programs-at-a-user-switch)). The one shared cookie file
 means cookies last one session (they do not survive reboot or logout),
 and existing legacy `NOTES.TXT` files are orphaned without automatic
 migration (per-user Notes documents live under `NOTES/<fnv32>.TXT`). A
@@ -937,6 +937,53 @@ handover (`ShellHistorySecureWipe`). GAP (`terminal.cpp`): the desktop
 Terminal's shell task keeps its cwd across a user switch, and a Terminal tab
 bound to a PTY or a usershell keeps that program attached, so its later output
 is drawn for the next user.
+
+## Programs at a user switch
+
+A program belongs to the *turn at the desktop* that started it
+(`kernel/proc/desktop_turn.h`, `Process::desktop_turn`), and so do its
+children. When the turn is over, the `desktop-turn` worker posts WM_CLOSE to
+the program's top-level windows, as the close button does, and kills it when it
+is still there 5 seconds later (`kDesktopCloseGraceNs`). Nobody waits for that:
+the gate comes up and the next user signs in meanwhile.
+
+| Event | Programs |
+|-------|----------|
+| LOG OUT (menus, Settings), shell `logout` on the console's own line | ended |
+| Another account signs in at the local console: gate, `su`, `login` | ended |
+| The account is deleted, or the account store is replaced | ended |
+| Screen lock, idle lock, Ctrl+Alt+K, "lock" on the secure screen, the Aero menu's Lock, Ctrl+Alt+S (switch user) on the locked gate | kept until another account signs in |
+| The same account signs in again without a logout in between | kept |
+| Login or logout by a command on COM1 or drsh | kept |
+
+- **What counts.** Programs started from Files, the start menus, the browser's
+  package launch and shell lines on the console itself (`peexec`, `linuxexec`,
+  `exec`, pipelines, `live-update`). Turn 0 is nobody's and is never ended:
+  everything started before the boot reached the login step, services, and
+  programs started on a COM1 or drsh line.
+- **Unsaved work.** LOG OUT asks first when programs are open
+  (`kernel/core/desktop_logout.cpp`). The switch-user chord works for anybody
+  in front of a locked screen, so it ends nothing by itself.
+- **A program that starts during the switch.** A launcher reads the turn before
+  the account's name and before it loads the file. The scheduler refuses the
+  first task of a program whose turn is over
+  (`ProcessRunPublicationGateAtSchedulerPublication`), under the lock with which
+  the worker reads the process list. So the worker misses none.
+- **A program stuck in the kernel.** The kill stays pending and takes effect
+  when the call returns; the program can start no further thread.
+- **Until the last one is gone** the write grants' epoch keeps the old programs
+  out of their account's data folder when another account signed in
+  ([Sandboxing](Sandboxing.md)). After a LOG OUT they can still save there.
+- `auth.cpp` moves the turn under its lock and calls the worker's hook
+  (`AuthSetDesktopEndHook`) after dropping it.
+
+GAP: the shell's `spawn` command (built-in test programs, trusted) carries no
+turn, so what it starts runs on.
+
+Tests: `tests/host/test_desktop_turn.cpp` (the worker),
+`tests/host/auth_desktop_turn_cases.h` (which events count),
+`tools/test/test-desktop-turn-launch-contract.py` (every launcher),
+`tools/test/user-switch-live-smoke.sh` (a booted kernel).
 
 ## Known Limits / GAPs
 

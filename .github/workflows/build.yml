@@ -1259,6 +1259,8 @@ jobs:
     #   mmio-restart-smoke.sh: every BAR-owning driver domain restarted with
     #     mmio-restart-probe=1; the MMIO arena cursor must not move.
     #   duet-term-live-smoke.sh: ring-3 terminal window, keyboard -> PTY -> shell, Ctrl+C.
+    #   user-switch-live-smoke.sh: a lock keeps the user's program, another
+    #     account's sign-in at the gate ends it.
     #   s3-cycle-smoke.sh: one ACPI S3 suspend, QMP system_wakeup, resume, and
     #     post-resume liveness (SeaBIOS, s3test=smp).
     #   shutdown-flush-smoke.sh: QMP power button -> KernelHalt flushes the block
@@ -1336,6 +1338,7 @@ jobs:
           - mmio-restart-smoke.sh
           - s3-cycle-smoke.sh
           - duet-term-live-smoke.sh
+          - user-switch-live-smoke.sh
           - shutdown-flush-smoke.sh
           - tpm-shutdown-smoke.sh
           - acpi-battery-smoke.sh

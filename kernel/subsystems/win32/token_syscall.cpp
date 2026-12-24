@@ -4,8 +4,9 @@
  * See token_syscall.h for the full design rationale and LUID→cap
  * mapping table. This TU is the kernel-side handler: it copies the
  * TOKEN_PRIVILEGES blob in, walks the LUID_AND_ATTRIBUTES array,
- * and either drops a mapped cap (disable / remove paths) or
- * refuses an enable that asks for a cap the caller doesn't hold.
+ * and switches SeBackup / SeRestore as flags, drops a mapped cap
+ * (disable / remove paths) or asks the broker for a cap the caller
+ * doesn't hold.
  */
 
 #include "subsystems/win32/token_syscall.h"
@@ -40,8 +41,14 @@ constexpr u32 kSePrivRemoved = 0x4;
 constexpr u32 kMaxPrivilegeCount = 32;
 constexpr u32 kMaxBlobBytes = 4 + kMaxPrivilegeCount * kLuidAndAttrBytes;
 
+// Bits of Process::win32_privileges_off.
+constexpr u8 kTokenBackupOff = 0x1;
+constexpr u8 kTokenRestoreOff = 0x2;
+
 // Translate a Win32 privilege LUID-low to a DuetOS cap, or kCapNone
-// if the privilege has no observable mapping.
+// if the privilege has no observable mapping. For SeBackup / SeRestore this is
+// the cap that puts the privilege on the token and that SE_PRIVILEGE_REMOVED
+// drops; switching them off or on goes to OwnFlagBit.
 core::Cap LuidLowToCap(u32 luid_low)
 {
     using core::kCapDebug;
@@ -61,6 +68,22 @@ core::Cap LuidLowToCap(u32 luid_low)
         return kCapDebug;
     default:
         return kCapNone;
+    }
+}
+
+// SeBackup and SeRestore only let a backup program past a file's access check;
+// ordinary file access does not depend on them. So their on/off state is a flag
+// of its own and never touches kCapFsRead / kCapFsWrite. 0 for every other LUID.
+u8 OwnFlagBit(u32 luid_low)
+{
+    switch (luid_low)
+    {
+    case 17:
+        return kTokenBackupOff;
+    case 18:
+        return kTokenRestoreOff;
+    default:
+        return 0;
     }
 }
 
@@ -124,12 +147,43 @@ u32 PreviousAttributes(core::CapSet before, core::Cap cap)
     return core::CapSetHas(before, cap) ? kSePrivEnabled : 0u;
 }
 
+u8 PrivilegesOff(const core::Process* process)
+{
+    return __atomic_load_n(&process->win32_privileges_off, __ATOMIC_ACQUIRE);
+}
+
+// Enabled = the cap behind it is live and, for SeBackup / SeRestore, the
+// privilege is not switched off.
+u32 PreviousPrivilegeAttributes(core::CapSet before, u8 off, u32 luid_low)
+{
+    return (off & OwnFlagBit(luid_low)) != 0 ? 0u : PreviousAttributes(before, LuidLowToCap(luid_low));
+}
+
 core::CapSet ChangeMappedPrivilege(core::Process* process, core::Cap cap, bool permanent_remove)
 {
     if (cap == core::kCapNone)
         return core::CapSetEmpty();
     const u64 bit = 1ULL << static_cast<u32>(cap);
     return permanent_remove ? core::ProcessCapsDropMask(process, bit) : core::ProcessCapsDisableMask(process, bit);
+}
+
+void DisablePrivilege(core::Process* process, u32 luid_low)
+{
+    if (const u8 flag = OwnFlagBit(luid_low); flag != 0)
+        (void)__atomic_fetch_or(&process->win32_privileges_off, flag, __ATOMIC_ACQ_REL);
+    else
+        (void)ChangeMappedPrivilege(process, LuidLowToCap(luid_low), false);
+}
+
+// Switch a flag privilege on again. False when the file capability behind it is
+// not live (never granted, dropped, or removed): the privilege is not on the
+// token then, and nothing here brings the capability back or asks for it.
+bool EnableOwnFlag(core::Process* process, u32 luid_low, core::CapSet caps)
+{
+    if (!core::CapSetHas(caps, LuidLowToCap(luid_low)))
+        return false;
+    (void)__atomic_fetch_and(&process->win32_privileges_off, static_cast<u8>(~OwnFlagBit(luid_low)), __ATOMIC_ACQ_REL);
+    return true;
 }
 
 } // namespace
@@ -146,19 +200,9 @@ i64 SysTokenAdjust(u64 disable_all, u64 user_new, u64 user_new_len, u64 user_pre
 
     if (disable_all != 0)
     {
-        // Drop every cap that has a Win32-privilege mapping — the
-        // canonical AdjustTokenPrivileges(disable_all=TRUE) path
-        // a sandbox shim emits before launching untrusted code.
-        // PreviousState reports the effective pre-disable snapshot.
-        constexpr u64 kMappedCaps =
-            (1ULL << static_cast<u32>(core::kCapDebug)) | (1ULL << static_cast<u32>(core::kCapFsRead)) |
-            (1ULL << static_cast<u32>(core::kCapFsWrite)) | (1ULL << static_cast<u32>(core::kCapSchedPriority));
-        constexpr core::Cap kCaps[] = {
-            core::kCapDebug,
-            core::kCapFsRead,
-            core::kCapFsWrite,
-            core::kCapSchedPriority,
-        };
+        // Switch off every privilege the kernel models: the canonical
+        // AdjustTokenPrivileges(disable_all=TRUE) path. PreviousState
+        // reports the effective pre-disable snapshot.
         constexpr u32 kLuids[] = {20, 17, 18, 14};
         constexpr u32 kMappedCount = 4;
         constexpr u32 kPreviousBytes = 4u + kMappedCount * kLuidAndAttrBytes;
@@ -170,19 +214,21 @@ i64 SysTokenAdjust(u64 disable_all, u64 user_new, u64 user_new_len, u64 user_pre
         if (user_prev != 0)
         {
             const core::CapSet before = core::ProcessCapsSnapshot(caller);
+            const u8 off = PrivilegesOff(caller);
             *reinterpret_cast<u32*>(prev_blob) = kMappedCount;
             for (u32 i = 0; i < kMappedCount; ++i)
             {
                 u8* prev_la = prev_blob + 4 + i * kLuidAndAttrBytes;
                 *reinterpret_cast<u32*>(prev_la) = kLuids[i];
                 *reinterpret_cast<u32*>(prev_la + 4) = 0;
-                *reinterpret_cast<u32*>(prev_la + 8) = PreviousAttributes(before, kCaps[i]);
+                *reinterpret_cast<u32*>(prev_la + 8) = PreviousPrivilegeAttributes(before, off, kLuids[i]);
             }
             if (!mm::CopyToUser(reinterpret_cast<void*>(user_prev), prev_blob, kPreviousBytes))
                 return -1;
         }
-        (void)core::ProcessCapsDisableMask(caller, kMappedCaps);
-        arch::SerialWrite("[win32/token] disable-all cleared Debug+FsRead+FsWrite+SchedPriority\n");
+        for (const u32 luid : kLuids)
+            DisablePrivilege(caller, luid);
+        arch::SerialWrite("[win32/token] disable-all: Debug+Backup+Restore+IncreaseBasePriority off\n");
         return 0;
     }
 
@@ -206,6 +252,7 @@ i64 SysTokenAdjust(u64 disable_all, u64 user_new, u64 user_new_len, u64 user_pre
         if (user_prev_cap < previous_bytes)
             return kTokenAdjustPrevTooSmall;
         const core::CapSet before = core::ProcessCapsSnapshot(caller);
+        const u8 off = PrivilegesOff(caller);
         *reinterpret_cast<u32*>(prev_blob) = count;
         for (u32 i = 0; i < count; ++i)
         {
@@ -218,7 +265,7 @@ i64 SysTokenAdjust(u64 disable_all, u64 user_new, u64 user_new_len, u64 user_pre
             *reinterpret_cast<u32*>(prev_la) = luid_low;
             *reinterpret_cast<u32*>(prev_la + 4) = luid_high;
             *reinterpret_cast<u32*>(prev_la + 8) =
-                luid_high != 0 ? 0u : PreviousAttributes(before, LuidLowToCap(luid_low));
+                luid_high != 0 ? 0u : PreviousPrivilegeAttributes(before, off, luid_low);
         }
         if (!mm::CopyToUser(reinterpret_cast<void*>(user_prev), prev_blob, previous_bytes))
             return -1;
@@ -259,6 +306,11 @@ i64 SysTokenAdjust(u64 disable_all, u64 user_new, u64 user_new_len, u64 user_pre
                 // Privilege we don't model — accept silently.
                 continue;
             }
+            if (OwnFlagBit(luid_low) != 0)
+            {
+                not_all_assigned = !EnableOwnFlag(caller, luid_low, before) || not_all_assigned;
+                continue;
+            }
             if (!core::CapSetHas(before, mapped))
             {
                 // Caller asked to enable a privilege whose cap
@@ -296,8 +348,8 @@ i64 SysTokenAdjust(u64 disable_all, u64 user_new, u64 user_new_len, u64 user_pre
         }
 
         // Attrs == 0 means "disable" in the AdjustTokenPrivileges
-        // contract. Drop the cap.
-        (void)ChangeMappedPrivilege(caller, mapped, false);
+        // contract.
+        DisablePrivilege(caller, luid_low);
     }
 
     return not_all_assigned ? 1 : 0;
@@ -324,28 +376,31 @@ void TokenAdjustSelfTest()
 
     static core::Process disable_all{};
     reset_authorization(disable_all);
-    constexpr core::Cap kMapped[] = {
-        core::kCapDebug,
-        core::kCapFsRead,
-        core::kCapFsWrite,
-        core::kCapSchedPriority,
-    };
-    u64 mapped_mask = 0;
-    for (const core::Cap cap : kMapped)
+    constexpr u32 kMapped[] = {20, 17, 18, 14};
+    for (const u32 luid : kMapped)
     {
-        mapped_mask |= 1ULL << static_cast<u32>(cap);
-        if (!core::ProcessCapsGrant(&disable_all, cap))
+        if (!core::ProcessCapsGrant(&disable_all, LuidLowToCap(luid)))
             core::Panic("win32/token", "self-test: mapped durable grant failed");
     }
-    const core::CapSet disable_all_before = core::ProcessCapsDisableMask(&disable_all, mapped_mask);
-    for (const core::Cap cap : kMapped)
+    const core::CapSet disable_all_before = core::ProcessCapsSnapshot(&disable_all);
+    for (const u32 luid : kMapped)
     {
-        if (PreviousAttributes(disable_all_before, cap) != kSePrivEnabled)
+        if (PreviousPrivilegeAttributes(disable_all_before, PrivilegesOff(&disable_all), luid) != kSePrivEnabled)
             core::Panic("win32/token", "self-test: disable-all PreviousState lost enabled bit");
+        DisablePrivilege(&disable_all, luid);
+        if (PreviousPrivilegeAttributes(core::ProcessCapsSnapshot(&disable_all), PrivilegesOff(&disable_all), luid) !=
+            0)
+            core::Panic("win32/token", "self-test: a disabled privilege still reads as enabled");
     }
-    if (core::ProcessCapsSnapshot(&disable_all).bits != 0 ||
+    // Backup and Restore are off, the file capabilities behind them are not.
+    constexpr u64 kFileCaps =
+        (1ULL << static_cast<u32>(core::kCapFsRead)) | (1ULL << static_cast<u32>(core::kCapFsWrite));
+    if (core::ProcessCapsSnapshot(&disable_all).bits != kFileCaps ||
         core::ProcessCapCeilingSnapshot(&disable_all).bits != core::CapSetTrusted().bits)
-        core::Panic("win32/token", "self-test: disable-all lowered the grant ceiling");
+        core::Panic("win32/token", "self-test: disable-all changed file access or the grant ceiling");
+    if (!EnableOwnFlag(&disable_all, 17, core::ProcessCapsSnapshot(&disable_all)) ||
+        PrivilegesOff(&disable_all) != kTokenRestoreOff)
+        core::Panic("win32/token", "self-test: SeBackup did not switch on again");
 
     static core::Process remove{};
     reset_authorization(remove);
@@ -355,27 +410,29 @@ void TokenAdjustSelfTest()
     if (PreviousAttributes(remove_before, core::kCapFsWrite) != kSePrivEnabled ||
         core::ProcessCapsGrant(&remove, core::kCapFsWrite))
         core::Panic("win32/token", "self-test: remove PreviousState/ceiling mismatch");
+    if (EnableOwnFlag(&remove, 18, core::ProcessCapsSnapshot(&remove)))
+        core::Panic("win32/token", "self-test: a removed SeRestore switched on again");
 
     static core::Process disable{};
     reset_authorization(disable);
-    if (!core::ProcessCapsGrant(&disable, core::kCapFsRead))
+    if (!core::ProcessCapsGrant(&disable, core::kCapDebug))
         core::Panic("win32/token", "self-test: disable setup grant failed");
-    const core::CapSet disable_before = ChangeMappedPrivilege(&disable, core::kCapFsRead, false);
-    if (PreviousAttributes(disable_before, core::kCapFsRead) != kSePrivEnabled ||
-        !core::ProcessCapsGrant(&disable, core::kCapFsRead))
+    const core::CapSet disable_before = ChangeMappedPrivilege(&disable, core::kCapDebug, false);
+    if (PreviousAttributes(disable_before, core::kCapDebug) != kSePrivEnabled ||
+        !core::ProcessCapsGrant(&disable, core::kCapDebug))
         core::Panic("win32/token", "self-test: reversible disable failed");
 
     if (duetos::time::MonotonicNs() != 0)
     {
-        ChangeMappedPrivilege(&disable, core::kCapFsRead, false);
+        ChangeMappedPrivilege(&disable, core::kCapDebug, false);
         const core::CapSet broker_before = core::ProcessCapsSnapshot(&disable);
         constexpr u64 kBrokerGeneration = 0xB10CE2u;
         const u64 broker_deadline = duetos::time::MonotonicNs() + 1000000000ull;
-        if (!core::ProcessCapsGrantLease(&disable, core::kCapFsRead, broker_deadline, kBrokerGeneration) ||
-            PreviousAttributes(broker_before, core::kCapFsRead) != 0)
+        if (!core::ProcessCapsGrantLease(&disable, core::kCapDebug, broker_deadline, kBrokerGeneration) ||
+            PreviousAttributes(broker_before, core::kCapDebug) != 0)
             core::Panic("win32/token", "self-test: broker-enable PreviousState was not pre-request state");
-        if (!core::ProcessCapsRevokeLease(&disable, core::kCapFsRead, kBrokerGeneration) ||
-            core::ProcessHasCap(&disable, core::kCapFsRead))
+        if (!core::ProcessCapsRevokeLease(&disable, core::kCapDebug, kBrokerGeneration) ||
+            core::ProcessHasCap(&disable, core::kCapDebug))
             core::Panic("win32/token", "self-test: broker lease cleanup failed");
 
         static core::Process shell_off{};

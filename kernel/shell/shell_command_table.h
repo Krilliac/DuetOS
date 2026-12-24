@@ -303,7 +303,7 @@ inline constexpr ShellCommandInfo kCommandSet[] = {
      "bp ALONE LISTS EVERY FORM"},
     {"breakpoint", ShellHelpGroup::KDebug, "breakpoint LIST | SET|HW [--SUSPEND] HEX-ADDR ..", "ALIAS OF BP", nullptr},
     {"login", ShellHelpGroup::Accounts, "login USER PASSWORD", "LOG IN NON-INTERACTIVELY", nullptr},
-    {"logout", ShellHelpGroup::Accounts, "logout", "END SESSION + REOPEN LOGIN GATE", nullptr},
+    {"logout", ShellHelpGroup::Accounts, "logout", "CLOSE YOUR PROGRAMS, END SESSION", nullptr},
     {"passwd", ShellHelpGroup::Accounts, "passwd OLD_PW NEW_PW", "CHANGE OWN PASSWORD",
      "passwd USER NEW_PW --force   ADMIN FORCE-RESET"},
     {"useradd", ShellHelpGroup::Accounts, "useradd NAME PASSWORD [ROLE]", "CREATE ACCOUNT (ADMIN ONLY)", nullptr},

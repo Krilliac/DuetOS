@@ -1701,7 +1701,9 @@ enum SyscallNumber : u64
     //     attribute in the optional PreviousState writeback.
     //   - SE_PRIVILEGE_REMOVED on a privilege with a mapped cap
     //     drops the cap (CapSetRemove).
-    //   - DisableAllPrivileges drops every mapped cap.
+    //   - SeBackup / SeRestore off or on: a flag, the file caps stay;
+    //     "on" without the file cap → not all assigned, never a prompt.
+    //   - DisableAllPrivileges switches all four modelled privileges off.
     //
     //   rdi = u32 disable_all       (0 / 1)
     //   rsi = const u8* user_new    (TOKEN_PRIVILEGES*; ignored if disable_all)

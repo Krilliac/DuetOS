@@ -74,7 +74,8 @@ This slice adds:
    prompt onto the kernel's full-screen secure screen (see
    *Secure Attention Key* below).
 5. **Win32 UAC mapping:** `NtAdjustPrivilegesToken` translates mapped
-   privileges into kernel operations. Disable clears live authority,
+   privileges into kernel operations. Disable clears live authority
+   (SeBackup / SeRestore: only a flag, file access stays),
    `SE_PRIVILEGE_REMOVED` permanently lowers the Process ceiling, and
    enable-on-miss requests a positive-duration broker lease. ACL and
    integrity-level probes remain cosmetic facades.
@@ -522,7 +523,10 @@ and none of either may remain after each dismissal or on the login gate.
 
 - `NtAdjustPrivilegesToken` — maps supported LUIDs to `kCap*`. Disable
   clears live durable/leased bits, `SE_PRIVILEGE_REMOVED` lowers the
-  monotonic ceiling, and enable-on-miss calls the broker. PreviousState
+  monotonic ceiling, and enable-on-miss calls the broker. SeBackup and
+  SeRestore are different: disable and enable switch a flag, never a file
+  capability, and an enable without the capability is "not all assigned"
+  without a prompt; only `SE_PRIVILEGE_REMOVED` drops the capability. PreviousState
   reports the pre-request effective snapshot.
   The length of NewState is taken from its own `PrivilegeCount`;
   `BufferLength` only sizes PreviousState and is ignored without that

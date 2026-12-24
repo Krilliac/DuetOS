@@ -93,6 +93,7 @@ core::AuthChannel ShellLineChannel()
 }
 void ClearShellElevation() {}
 #include "gl_shell_cmd_su.inc"
+#include "gl_shell_desktop_turn.inc"
 #include "gl_shell_launch_init.inc"
 } // namespace gl_shell
 

@@ -6,6 +6,7 @@
 #include "fs/vfs.h"
 #include "log/klog.h"
 #include "mm/address_space.h"
+#include "proc/desktop_turn.h"
 #include "proc/process.h"
 #include "subsystems/win32/proc_env.h"
 
@@ -169,6 +170,8 @@ bool UserLaunchPrepareChild(Process* child, void* raw_context)
     const auto* context = static_cast<const UserLaunchContext*>(raw_context);
     if (child == nullptr || context == nullptr)
         return false;
+    u64 turn = context->desktop_turn;
+    (void)DesktopTurnPrepareChild(child, &turn);
     if (context->grants.count != 0 && !ProcessSetPathGrantsBeforePublish(child, context->grants))
     {
         // It holds others already (inherited from a granted launcher), or is no

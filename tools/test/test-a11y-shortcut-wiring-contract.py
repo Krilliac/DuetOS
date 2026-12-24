@@ -271,7 +271,9 @@ def main() -> int:
     need("UiNarratorOutputEnabled()" in settings, "settings_display.cpp: the toggle does not drive narrator output")
     need("UiNarratorOutputEnabled()" in session, "session_restore.cpp: narrator output is not persisted")
     need(
-        boot.count("UiClearNarrationCaption()") >= 2 and "UiClearNarrationCaption()" in dispatch,
+        boot.count("UiClearNarrationCaption()") >= 2
+        and "DesktopLogoutRequest()" in dispatch
+        and "UiClearNarrationCaption()" in code("kernel/core/desktop_logout.cpp"),
         "the narrator caption is not cleared on lock / logout",
     )
 

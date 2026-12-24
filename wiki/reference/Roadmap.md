@@ -765,19 +765,6 @@ and [RBAC and Elevation](../security/RBAC-and-Elevation.md).)
   the local login screen until it is changed; never written to klog) with a
   userland install wizard launched by init when the system volume has no sealed store yet (no `AUTH.DUE`).
 
-### Programs of the user before — end them at a user switch (owner decision)
-
-Nothing ends a program that a user started when that user logs out or another
-one signs in. Since 2026-12-24 it loses the user's data folder at that moment
-(`PathGrantsCurrent`, [Sandboxing](../security/Sandboxing.md#path-grants-what-a-launched-app-sees-of-the-disk)),
-but it runs on: its window is on the next user's desktop, and it can read on
-through a data file that it had open. Ending it costs unsaved work when the same
-person comes back a minute later, so the choice is the owner's: end all of a
-user's programs when another account signs in, ask first, or keep them hidden
-until that user returns. `LocalAccountOpenedLocked` (`security/auth.cpp`) sees
-the change of account, but under a spinlock: the ending itself belongs behind
-the session-change hook. `ProcessWriteRowLapsed` can then go.
-
 ### Network Status — real RF scan
 
 - **Residual:** a real wireless backend (per the Wireless row)

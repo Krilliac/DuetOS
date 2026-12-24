@@ -17,7 +17,11 @@
  *     SHA-256 over the account and the program's path, so another program or
  *     another account gets another folder, and neither name can steer it. No
  *     account, no folder. The grant ends when another account signs in at the
- *     desktop (PathGrantsCurrent); the program goes on without the folder.
+ *     desktop (PathGrantsCurrent), a few seconds before the program does.
+ *
+ * The child also gets the number of the desktop's turn, so that it is ended
+ * when its user leaves (proc/desktop_turn.h). The launcher fills it in
+ * (DesktopUserLaunchInit, ShellUserLaunchInit), not UserLaunchContextInit.
  *
  * For a PE it also sets the current directory to the program's folder and the
  * module path to the program's real X:\ path, so relative names and
@@ -44,6 +48,7 @@ struct UserLaunchContext
 {
     PathGrantTable grants;
     UserLaunchImage image;
+    u64 desktop_turn;      ///< DesktopTurnNow() read before the account's name (proc/desktop_turn.h); 0 = nobody's
     char cwd[128];         ///< "X:\DIR", empty = leave the default
     char module_path[256]; ///< "X:\DIR\APP.EXE", empty = leave the default
 };

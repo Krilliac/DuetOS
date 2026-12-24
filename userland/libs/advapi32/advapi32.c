@@ -1334,35 +1334,7 @@ __declspec(dllexport) BOOL AdjustTokenPrivileges(HANDLE token, BOOL disable_all,
         adv_set_last_error(ERROR_NOT_SUPPORTED);
         return 0;
     }
-    /* Mirror privilege disable/removal into the process token snapshot. */
-    DuetTokenState* tok = adv_get_token_state();
-    if (disable_all)
-    {
-        tok->cap_mask &=
-            ~(DUET_CAP_BIT_DEBUG | DUET_CAP_BIT_FS_READ | DUET_CAP_BIT_FS_WRITE | DUET_CAP_BIT_SCHED_PRIORITY);
-        tok->integrity_rid = 0x1000u;
-    }
-    else if (new_state && new_len >= 4ULL)
-    {
-        const uint32_t cnt = duet_sec_rd32((const uint8_t*)new_state);
-        const uint8_t* p = (const uint8_t*)new_state + 4u;
-        for (uint32_t i = 0; i < cnt && 4ULL + (unsigned long long)(i + 1u) * 12ULL <= new_len; ++i)
-        {
-            const uint32_t luid_low = duet_sec_rd32(p + i * 12u);
-            const uint32_t attrs = duet_sec_rd32(p + i * 12u + 8u);
-            if (attrs == 0u || (attrs & DUET_SE_PRIVILEGE_REMOVED) != 0u)
-            {
-                if (luid_low == 14u)
-                    tok->cap_mask &= ~DUET_CAP_BIT_SCHED_PRIORITY;
-                else if (luid_low == 17u)
-                    tok->cap_mask &= ~DUET_CAP_BIT_FS_READ;
-                else if (luid_low == 18u)
-                    tok->cap_mask &= ~DUET_CAP_BIT_FS_WRITE;
-                else if (luid_low == 20u)
-                    tok->cap_mask &= ~DUET_CAP_BIT_DEBUG;
-            }
-        }
-    }
+    duet_sec_token_mirror_adjust(adv_get_token_state(), disable_all, new_state, (uint32_t)new_len);
     if (rv == 1)
         adv_set_last_error(1300UL /* ERROR_NOT_ALL_ASSIGNED */);
     return 1;

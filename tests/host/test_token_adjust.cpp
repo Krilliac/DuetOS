@@ -1,6 +1,7 @@
 // SysTokenAdjust (kernel/subsystems/win32/token_syscall.cpp) over a fake
 // capability set. A call that fails has changed nothing: not the privileges,
 // not the caller's buffer, and it has not asked the user for a password.
+// SeBackup and SeRestore are flags of their own beside the file capabilities.
 #include "host_test_helper.h"
 
 #include "mm/paging.h"
@@ -200,6 +201,95 @@ void TestAPreviousStateThatCannotBeWrittenChangesNothing()
     EXPECT_EQ(g_prompts, 0u);
 }
 
+// OD-31: SeBackup (17) and SeRestore (18) are flags of their own. Off and on
+// again leave the file capabilities as they are and never ask for a password.
+void TestBackupAndRestoreDoNotTouchFileAccess()
+{
+    u32 prev[1 + 4 * 3];
+    for (const u32 luid : {17u, 18u})
+    {
+        const std::vector<Priv> on{{luid, kEnabled}};
+        const std::vector<Priv> off{{luid, 0}};
+        const u64 own = Bit(luid == 17 ? core::kCapFsRead : core::kCapFsWrite);
+        Reset(kMapped);
+        EXPECT_EQ(Adjust(off, prev, 16), 0);
+        EXPECT_EQ(prev[3], kEnabled); // on until it is switched off
+        EXPECT_EQ(g_caps, kMapped);
+        EXPECT_EQ(Adjust(off, prev, 16), 0);
+        EXPECT_EQ(prev[3], 0u);
+        // The other one is a flag of its own.
+        EXPECT_EQ(Adjust({{35 - luid, 0}}, prev, 16), 0);
+        EXPECT_EQ(prev[3], kEnabled);
+        EXPECT_EQ(Adjust(on, prev, 16), 0);
+        EXPECT_EQ(prev[3], 0u);
+        EXPECT_EQ(Adjust({{luid, 1}}, prev, 16), 0); // ENABLED_BY_DEFAULT asks for the same
+        EXPECT_EQ(prev[3], kEnabled);
+        EXPECT_EQ(g_caps, kMapped);
+        EXPECT_EQ(g_prompts, 0u);
+
+        // Without the file capability the privilege is not on the token: on again
+        // neither gives it nor asks for it, whether it never was there or was
+        // dropped while the privilege was off. (An open door would be g_grant.)
+        for (const bool dropped_later : {false, true})
+        {
+            Reset(dropped_later ? kMapped : kMapped & ~own);
+            g_grant = true;
+            EXPECT_EQ(Adjust(off), 0);
+            if (dropped_later)
+                g_caps &= ~own;
+            EXPECT_EQ(Adjust(on, prev, 16), 1);
+            EXPECT_EQ(prev[3], 0u);
+            EXPECT_EQ(g_caps, kMapped & ~own);
+            EXPECT_EQ(g_prompts, 0u);
+        }
+
+        // SE_PRIVILEGE_REMOVED stays the real, permanent drop, also from "off".
+        for (const bool off_first : {false, true})
+        {
+            Reset(kMapped);
+            g_grant = true;
+            if (off_first)
+                EXPECT_EQ(Adjust(off), 0);
+            EXPECT_EQ(Adjust({{luid, kRemoved | kEnabled}}), 0);
+            EXPECT_EQ(g_caps, kMapped & ~own);
+            EXPECT_EQ(g_ceiling, ~own);
+            EXPECT_EQ(Adjust(on), 1);
+            EXPECT_EQ(g_caps, kMapped & ~own);
+            EXPECT_EQ(g_prompts, 0u);
+        }
+
+        // A forged LUID (HighPart != 0) changes nothing.
+        Reset(kMapped);
+        const u32 forged[4] = {1, luid, 1, 0};
+        EXPECT_EQ(SysTokenAdjust(0, reinterpret_cast<u64>(forged), 16, 0, 0), 1);
+        EXPECT_EQ(Adjust(off, prev, 16), 0);
+        EXPECT_EQ(prev[3], kEnabled);
+    }
+}
+
+// Disable-all switches the two off with the others, and PreviousState puts them back.
+void TestDisableAllKeepsFileAccess()
+{
+    u32 before[13];
+    u32 after[13];
+    Reset(kMapped);
+    EXPECT_EQ(DisableAll(before, sizeof(before)), 0);
+    EXPECT_EQ(g_caps, kFiles);
+    EXPECT_EQ(DisableAll(after, sizeof(after)), 0);
+    for (u32 i = 0; i < 4; ++i)
+    {
+        EXPECT_EQ(before[3 + 3 * i], kEnabled);
+        EXPECT_EQ(after[3 + 3 * i], 0u);
+    }
+    g_grant = true;
+    EXPECT_EQ(SysTokenAdjust(0, reinterpret_cast<u64>(before), sizeof(before), 0, 0), 0);
+    EXPECT_EQ(g_caps, kMapped);
+    EXPECT_EQ(g_prompts, 2u); // Debug and IncreaseBasePriority, as before
+    EXPECT_EQ(DisableAll(after, sizeof(after)), 0);
+    for (u32 i = 0; i < 4; ++i)
+        EXPECT_EQ(after[3 + 3 * i], kEnabled);
+}
+
 void TestBadRequests()
 {
     Reset(kMapped);
@@ -221,6 +311,8 @@ int main()
     g_proc = reinterpret_cast<core::Process*>(raw.get());
     TestAPreviousStateThatDoesNotFitChangesNothing();
     TestAPreviousStateThatCannotBeWrittenChangesNothing();
+    TestBackupAndRestoreDoNotTouchFileAccess();
+    TestDisableAllKeepsFileAccess();
     TestBadRequests();
     return duetos_host_test::finish_main("token_adjust");
 }

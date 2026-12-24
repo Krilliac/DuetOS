@@ -140,6 +140,11 @@ inline bool ShellAliasNameValid(const char* name)
 /// Which console the running line came from (Serial for the COM1 pump,
 /// Remote for drsh, Local otherwise). Defined in shell_security.cpp.
 duetos::core::AuthChannel ShellLineChannel();
+
+/// The desktop turn that a program started by this line belongs to; 0 on a
+/// serial or remote line: those are not the desktop's (proc/desktop_turn.h).
+/// Read it before the program is loaded.
+u64 ShellDesktopTurn();
 /// The running line owns the open session (one is open AND it was opened on
 /// this line's console). `out` (optional) receives the same snapshot.
 bool ShellLineOwnsSession(duetos::core::AuthSessionSnapshot* out);
