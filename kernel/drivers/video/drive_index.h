@@ -86,9 +86,11 @@ namespace drive_index_detail
 } // namespace drive_index_detail
 
 /// Fill `out` with the folders and files under `root_node`, breadth-first.
-/// `read_dir(dir_node, start, children, max, &got)` pages one directory:
-/// it returns false on an error and sets `got` to 0 at the end. `mount` is
-/// the path prefix of the root ("/duetfs"). No allocation; a few hundred
+/// `read_dir(dir_node, max, visit)` hands the first `max` children of one
+/// directory to `visit(const DriveDirChild&)`, which returns false when it wants
+/// no more, and returns false on an error. It is called once per directory: one
+/// DuetFS call reads the whole directory, however few entries it returns. `mount`
+/// is the path prefix of the root ("/duetfs"). No allocation; a few hundred
 /// bytes of stack. Context: any that may read the volume; never under the
 /// compositor lock.
 template <typename ReadDir>
@@ -125,55 +127,47 @@ constexpr void BuildDriveIndex(const char* mount, u32 root_node, ReadDir&& read_
             ++prefix_len;
         }
 
-        u32 start = 0u;
-        while (start < kDriveIndexMaxChildrenPerDir)
+        u32 visited = 0u;
+        bool table_full = false;
+        const auto add_child = [&](const DriveDirChild& c) -> bool
         {
-            DriveDirChild batch[4] = {};
-            u32 got = 0u;
-            if (!read_dir(dir_node, start, batch, 4u, &got))
+            ++visited;
+            if (!drive_index_detail::NameIsListable(c) || prefix_len + 1u + c.name_len >= kDriveIndexPathCap)
             {
-                out->complete = false;
-                break;
+                out->complete = false; // never a cut path: it would name another file
+                return true;
             }
-            if (got == 0u)
+            if (out->count >= kDriveIndexMaxEntries)
             {
-                break;
+                table_full = true;
+                return false;
             }
-            for (u32 i = 0u; i < got && i < 4u; ++i)
+            DriveIndexEntry& e = out->entries[out->count++];
+            e = {};
+            u32 at = 0u;
+            for (; at < prefix_len; ++at)
             {
-                const DriveDirChild& c = batch[i];
-                if (!drive_index_detail::NameIsListable(c) || prefix_len + 1u + c.name_len >= kDriveIndexPathCap)
-                {
-                    out->complete = false; // never a cut path: it would name another file
-                    continue;
-                }
-                if (out->count >= kDriveIndexMaxEntries)
-                {
-                    out->complete = false;
-                    return;
-                }
-                DriveIndexEntry& e = out->entries[out->count++];
-                e = {};
-                u32 at = 0u;
-                for (; at < prefix_len; ++at)
-                {
-                    e.path[at] = prefix[at];
-                }
-                e.path[at++] = '/';
-                for (u32 k = 0u; k < c.name_len; ++k)
-                {
-                    e.path[at++] = c.name[k];
-                }
-                e.path[at] = '\0';
-                e.node = c.node;
-                e.depth = child_depth;
-                e.is_dir = c.is_dir;
+                e.path[at] = prefix[at];
             }
-            start += got;
-        }
-        if (start >= kDriveIndexMaxChildrenPerDir)
+            e.path[at++] = '/';
+            for (u32 k = 0u; k < c.name_len; ++k)
+            {
+                e.path[at++] = c.name[k];
+            }
+            e.path[at] = '\0';
+            e.node = c.node;
+            e.depth = child_depth;
+            e.is_dir = c.is_dir;
+            return true;
+        };
+        const bool read = read_dir(dir_node, kDriveIndexMaxChildrenPerDir, add_child);
+        if (!read || table_full || visited >= kDriveIndexMaxChildrenPerDir)
         {
             out->complete = false;
+        }
+        if (table_full)
+        {
+            return;
         }
     }
 }

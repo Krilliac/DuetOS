@@ -70,6 +70,9 @@ struct MockState
     u64 next_handle = 1u;
     u64 file_size = 64u;   // what every fake size lookup reports
     i64 write_result = -2; // -2: all of it, -1: failure, else a short count
+    // The one NTFS record: the sequence it has at the moment the driver runs,
+    // which may differ from the one it had when the route looked.
+    u16 ntfs_live_sequence = 1u;
 };
 
 MockState g_mock{};
@@ -556,9 +559,22 @@ i64 fat32::Fat32ReadAt(const Volume*, const DirEntry*, u64, void*, u64)
 
 namespace ntfs
 {
-core::Result<void> NtfsReadFile(const Volume&, const u8*, const DataLocation&, u64, void*, u64, u64*)
+// The driver's own check, made under its lock.
+bool NamesLiveRecord(u32 expected)
 {
-    return core::Err{core::ErrorCode::IoError};
+    return expected == g_mock.ntfs_live_sequence;
+}
+core::Result<void> NtfsReadByReference(const Volume&, u64, u32 expected, u64 offset, void*, u64 len, u64* got,
+                                       u64* size)
+{
+    if (!NamesLiveRecord(expected))
+        return core::Err{core::ErrorCode::NotFound};
+    constexpr u64 kSize = 64u;
+    if (got != nullptr)
+        *got = (offset >= kSize) ? 0u : ((len < kSize - offset) ? len : kSize - offset);
+    if (size != nullptr)
+        *size = kSize;
+    return {};
 }
 const Volume* NtfsVolumeByHandle(u32)
 {
@@ -583,15 +599,19 @@ core::Result<void> NtfsLookupPath(const Volume&, const char*, DirEntry* out)
     }
     return {};
 }
-core::Result<void> NtfsCreateFile(Volume&, const char*, bool, u64* out_ref)
+core::Result<void> NtfsCreateFile(Volume&, const char*, bool, u64* out_ref, u16* out_sequence)
 {
     ++g_mock.backend_mutations;
     if (out_ref != nullptr)
         *out_ref = 25u;
+    if (out_sequence != nullptr)
+        *out_sequence = 1u;
     return {};
 }
-core::Result<void> NtfsWriteFile(Volume&, u64, u64, const void*, u64 len, u64* out_w, u64* out_sb)
+core::Result<void> NtfsWriteFile(Volume&, u64, u64, const void*, u64 len, u64* out_w, u64* out_sb, u32 expected)
 {
+    if (!NamesLiveRecord(expected))
+        return core::Err{core::ErrorCode::NotFound};
     ++g_mock.backend_mutations;
     if (out_w != nullptr)
         *out_w = len;
@@ -599,45 +619,32 @@ core::Result<void> NtfsWriteFile(Volume&, u64, u64, const void*, u64 len, u64* o
         *out_sb = 64u;
     return {};
 }
-core::Result<void> NtfsWriteFileNoHole(Volume&, u64, u64, const void*, u64 len, u64* out_w)
+core::Result<void> NtfsWriteFileNoHole(Volume&, u64, u64, const void*, u64 len, u64* out_w, u32 expected)
 {
+    if (!NamesLiveRecord(expected))
+        return core::Err{core::ErrorCode::NotFound};
     ++g_mock.backend_mutations;
     if (out_w != nullptr)
         *out_w = len;
     return {};
 }
-core::Result<void> NtfsTruncateFile(Volume&, u64, u64)
+core::Result<void> NtfsTruncateFile(Volume&, u64, u64, u32 expected)
 {
+    if (!NamesLiveRecord(expected))
+        return core::Err{core::ErrorCode::NotFound};
     ++g_mock.backend_mutations;
     return {};
 }
-core::Result<void> NtfsDeleteFile(Volume&, const char*)
+core::Result<void> NtfsDeleteFile(Volume&, const char*, u64 only_record, u16 only_sequence)
 {
+    if (only_record != 0 && !NamesLiveRecord(only_sequence))
+        return core::Err{core::ErrorCode::NotFound};
     ++g_mock.backend_mutations;
     return {};
 }
 core::Result<void> NtfsRename(Volume&, const char*, const char*)
 {
     ++g_mock.backend_mutations;
-    return {};
-}
-core::Result<void> NtfsReadMftRecord(const Volume&, u64, u8* out)
-{
-    if (out != nullptr)
-    {
-        std::memset(out, 0, 1024);
-        out[0x10] = 1;
-    }
-    return {};
-}
-core::Result<void> NtfsResolveData(const Volume&, const u8*, DataLocation* out)
-{
-    if (out != nullptr)
-    {
-        std::memset(out, 0, sizeof(*out));
-        out->valid = true;
-        out->size_bytes = 64u;
-    }
     return {};
 }
 } // namespace ntfs
@@ -902,14 +909,6 @@ u64 PathLen(const char* p)
     return p != nullptr ? std::strlen(p) : 0;
 }
 
-u16 NtfsRecordSequence(const ntfs::Volume&, u64)
-{
-    return 1u;
-}
-bool NtfsHandleRecordIsLive(const ntfs::Volume&, const core::Process::Win32FileHandle&)
-{
-    return true;
-}
 bool DuetFsHandleNodeIsLive(const core::Process::Win32FileHandle&)
 {
     return true;
@@ -927,7 +926,7 @@ bool RefreshFat32HandleEntry(const fat32::Volume*, core::Process::Win32FileHandl
 {
     return true;
 }
-bool ResolveNtfsFileSize(const ntfs::Volume&, u64, u64* out, u16 = 0)
+bool ResolveNtfsFileSize(const ntfs::Volume&, u64, u16, u64* out)
 {
     if (out != nullptr)
         *out = 64u;
@@ -946,16 +945,6 @@ u64 OpenDevPtsForProcess(core::Process*, const char*, u32, u32)
 {
     return u64(-1);
 }
-
-class NtfsRecordBuffer final
-{
-  public:
-    explicit NtfsRecordBuffer(u32) {}
-    u8* data() { return m_buf; }
-
-  private:
-    u8 m_buf[ntfs::kMaxMftRecordSize] = {};
-};
 
 class HandleReservation final
 {
@@ -1362,6 +1351,48 @@ void TestRoutesApplyQuota()
     q::g_quota_hooks = nullptr;
 }
 
+// ---------------------------------------------------------------------------
+// 6. The NTFS record behind a handle is given to another file after the route
+//    looked at it and before the driver runs. The route names the incarnation
+//    in the driver call, so nothing reaches the other file.
+// ---------------------------------------------------------------------------
+void TestNtfsRouteNamesTheIncarnation()
+{
+    ResetMock();
+    core::Process proc{};
+    u8 data[4] = {'T', 'E', 'S', 'T'};
+    const u64 h = OpenForProcess(&proc, "/rw-ntfs/f.txt", Win32FileAccessLegacy(), 0);
+    EXPECT_TRUE(h != u64(-1));
+    if (h == u64(-1))
+        return;
+    EXPECT_EQ(ReadForProcess(&proc, h, data, sizeof(data)), sizeof(data));
+    EXPECT_EQ(WriteForProcess(&proc, h, data, sizeof(data)), sizeof(data));
+    EXPECT_EQ(WriteAtForProcess(&proc, h, data, sizeof(data), 0u), sizeof(data));
+    EXPECT_EQ(TruncateForProcess(&proc, h, 8), 0u);
+    EXPECT_TRUE(TruncateForProcess(&proc, "/rw-ntfs/f.txt", 8u));
+
+    g_mock.ntfs_live_sequence = 2u;
+    g_mock.backend_mutations = 0;
+    g_mock.table[h].cursor = 0;
+    EXPECT_EQ(ReadForProcess(&proc, h, data, sizeof(data)), u64(-1));
+    EXPECT_EQ(WriteForProcess(&proc, h, data, sizeof(data)), u64(-1));
+    EXPECT_EQ(WriteAtForProcess(&proc, h, data, sizeof(data), 0u), u64(-1));
+    EXPECT_EQ(TruncateForProcess(&proc, h, 8), u64(-1));
+    EXPECT_FALSE(TruncateForProcess(&proc, "/rw-ntfs/f.txt", 8u));
+    EXPECT_EQ(g_mock.backend_mutations, 0);
+
+    // Create with contents: the new file is gone before its bytes are written.
+    // Only the create itself reached the volume, neither the write nor the
+    // clean-up touched the file that has the record now.
+    EXPECT_EQ(CreateForProcess(&proc, "/rw-ntfs/g.txt", data, sizeof(data)), u64(-1));
+    EXPECT_EQ(g_mock.backend_mutations, 1);
+    g_mock.ntfs_live_sequence = 1u;
+    const u64 made = CreateForProcess(&proc, "/rw-ntfs/g.txt", data, sizeof(data));
+    EXPECT_TRUE(made != u64(-1));
+    if (made != u64(-1))
+        EXPECT_EQ(g_mock.table[made].ntfs_sequence, 1u);
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -1379,6 +1410,8 @@ int main(int argc, char** argv)
         TestExfatOpenAndRead();
     if (want("routes_apply_quota"))
         TestRoutesApplyQuota();
+    if (want("ntfs_route_names_incarnation"))
+        TestNtfsRouteNamesTheIncarnation();
 
     return duetos_host_test::finish_main("dp_file_route_security");
 }

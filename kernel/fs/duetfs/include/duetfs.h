@@ -199,6 +199,8 @@ inline constexpr u32 kKindMiss = 0xFFFFFFFFu;
 // `name` is NUL-padded to kNameMax; `name_len` is the valid count.
 // ----------------------------------------------------------------
 inline constexpr u32 kNameMax = 64;
+/// Most entries one duetfs_readdir call returns, whatever `out_max` says.
+inline constexpr u32 kReaddirMaxEntries = kBlockSize / 4u;
 struct DirEntry
 {
     u32 node_id;
@@ -279,7 +281,10 @@ extern "C"
     /// child slot `start_index`, filling up to `out_max` `DirEntry`
     /// records. Writes the produced count to `*out_count` (0 once
     /// `start_index` >= the directory's child_count). Page by
-    /// advancing `start_index` by the returned count until it is 0.
+    /// advancing `start_index` by the returned count until it is 0, or
+    /// until a page is shorter than asked for (up to kReaddirMaxEntries).
+    /// Every call reads and checks the whole directory: ask for large
+    /// pages (DirPage in fs/duetfs_dir_page.h).
     /// Returns kStatusNotADir if the node is not a directory.
     u32 duetfs_readdir(const Device* dev, u32 dir_node_id, u32 start_index, DirEntry* out, usize out_max,
                        usize* out_count);

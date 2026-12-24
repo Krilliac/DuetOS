@@ -174,17 +174,25 @@ i64 SnapshotDuetFs(u32 block_handle, u32 expected_block_generation, u32 dir_node
     if (buf == nullptr)
         return -1;
 
-    constexpr usize kPageCap = 16;
-    duetfs::DirEntry page[kPageCap] = {};
+    // Every duetfs_readdir call reads and checks the whole directory before it
+    // returns a page, so the pages are as large as the call allows.
+    const usize page_cap = (cap < duetfs::kReaddirMaxEntries) ? cap : duetfs::kReaddirMaxEntries;
+    auto* page = static_cast<duetfs::DirEntry*>(mm::KMalloc(sizeof(duetfs::DirEntry) * page_cap));
+    if (page == nullptr)
+    {
+        mm::KFree(buf);
+        return -1;
+    }
     u32 cursor = 0;
     u32 total = 0;
     while (total < cap)
     {
         usize got = 0;
-        const usize want = (cap - total < kPageCap) ? static_cast<usize>(cap - total) : kPageCap;
+        const usize want = (cap - total < page_cap) ? static_cast<usize>(cap - total) : page_cap;
         const u32 st = duetfs::duetfs_readdir(&dev, dir_node_id, cursor, page, want, &got);
         if (st != duetfs::kStatusOk)
         {
+            mm::KFree(page);
             mm::KFree(buf);
             return -1;
         }
@@ -209,6 +217,7 @@ i64 SnapshotDuetFs(u32 block_handle, u32 expected_block_generation, u32 dir_node
         }
         cursor += static_cast<u32>(got);
     }
+    mm::KFree(page);
 
     out_entries = buf;
     out_count = total;
@@ -236,7 +245,8 @@ i64 SnapshotFat32ByCluster(const fat32::Volume* v, u32 start_cluster, u32 cap, f
     return 0;
 }
 
-i64 SnapshotNtfsByRef(const ntfs::Volume* v, u64 mft_ref, u32 cap, fat32::DirEntry*& out_entries, u32& out_count)
+i64 SnapshotNtfsByRef(const ntfs::Volume* v, u64 mft_ref, u16 sequence, u32 cap, fat32::DirEntry*& out_entries,
+                      u32& out_count)
 {
     using fat32::DirEntry;
     if (v == nullptr)
@@ -245,7 +255,7 @@ i64 SnapshotNtfsByRef(const ntfs::Volume* v, u64 mft_ref, u32 cap, fat32::DirEnt
     if (raw == nullptr)
         return -1;
     u32 raw_count = 0;
-    if (!ntfs::NtfsEnumerateDir(*v, mft_ref, raw, cap, &raw_count))
+    if (!ntfs::NtfsEnumerateDir(*v, mft_ref, raw, cap, &raw_count, sequence))
     {
         mm::KFree(raw);
         return -1;
@@ -256,9 +266,6 @@ i64 SnapshotNtfsByRef(const ntfs::Volume* v, u64 mft_ref, u32 cap, fat32::DirEnt
         mm::KFree(raw);
         return -1;
     }
-    u8* rec_scratch = (v->mft_record_size > 0 && v->mft_record_size <= ntfs::kMaxMftRecordSize)
-                          ? static_cast<u8*>(mm::KMalloc(v->mft_record_size))
-                          : nullptr;
     for (u32 i = 0; i < raw_count; ++i)
     {
         DirEntry& dst = buf[i];
@@ -269,19 +276,13 @@ i64 SnapshotNtfsByRef(const ntfs::Volume* v, u64 mft_ref, u32 cap, fat32::DirEnt
         dst.attributes = raw[i].is_directory ? 0x10u : 0x00u;
         dst.first_cluster = i + 1;
         u64 child_size = 0;
-        if (!raw[i].is_directory && rec_scratch != nullptr &&
-            static_cast<bool>(ntfs::NtfsReadMftRecord(*v, raw[i].mft_reference, rec_scratch)))
-        {
-            ntfs::DataLocation dloc{};
-            if (static_cast<bool>(ntfs::NtfsResolveData(*v, rec_scratch, &dloc)) && dloc.valid)
-                child_size = dloc.size_bytes;
-        }
+        if (!raw[i].is_directory &&
+            !ntfs::NtfsReadByReference(*v, raw[i].mft_reference, raw[i].sequence, 0, nullptr, 0, nullptr, &child_size))
+            child_size = 0;
         dst.size_bytes = (child_size > 0xFFFFFFFFull) ? 0xFFFFFFFFu : static_cast<u32>(child_size);
         dst.mtime_time = 0;
         dst.mtime_date = 0;
     }
-    if (rec_scratch != nullptr)
-        mm::KFree(rec_scratch);
     mm::KFree(raw);
     out_entries = buf;
     out_count = raw_count;
@@ -471,7 +472,7 @@ i64 FillNode(const VfsNode& dir, u32 cap, fat32::DirEntry*& out_entries, u32& ou
         const ntfs::Volume* nv = ntfs::NtfsVolumeByHandle(dir.ntfs_block_handle);
         if (nv == nullptr)
             return -1;
-        return SnapshotNtfsByRef(nv, dir.ntfs_mft_reference, cap, out_entries, out_count);
+        return SnapshotNtfsByRef(nv, dir.ntfs_mft_reference, dir.ntfs_sequence, cap, out_entries, out_count);
     }
     case VfsBackend::DuetFs:
         return SnapshotDuetFs(dir.duetfs_block_handle, dir.expected_block_generation, dir.duetfs_node_id, cap,

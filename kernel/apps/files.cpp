@@ -1392,19 +1392,12 @@ void RescanDuetFs()
     }
     const df::Device dev = df::DeviceForMountHandle(df::BootHandle());
     const u32 node = g_state.duet_stack[g_state.duet_depth - 1];
-    u32 start = 0;
-    for (;;)
-    {
-        df::DirEntry batch[16];
-        duetos::usize got = 0;
-        if (df::duetfs_readdir(&dev, node, start, batch, sizeof(batch) / sizeof(batch[0]), &got) != df::kStatusOk)
-            break;
-        if (got == 0)
-            break;
-        for (duetos::usize i = 0; i < got && g_state.duet_count < kFatMax; ++i)
-            g_state.duet_entries[g_state.duet_count++] = batch[i];
-        start += static_cast<u32>(got);
-    }
+    // One call: each one checks the whole directory, and the view keeps the
+    // first kFatMax entries only.
+    static_assert(kFatMax <= df::kReaddirMaxEntries);
+    duetos::usize got = 0;
+    if (df::duetfs_readdir(&dev, node, 0, g_state.duet_entries, kFatMax, &got) == df::kStatusOk)
+        g_state.duet_count = static_cast<u32>(got);
 }
 
 // ---- Mode-switch helpers (shared by toolbar trampolines + self-test)

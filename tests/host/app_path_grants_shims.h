@@ -502,6 +502,15 @@ bool ExfatFindByPathPinned(u32, u64, const char*, DirEntry* out)
 
 namespace ntfs
 {
+// Every record here has sequence 1; the driver refuses a call that names
+// another one.
+constexpr u16 kLiveSequence = 1u;
+core::Result<void> CheckSequence(u32 expected)
+{
+    if (expected != kLiveSequence)
+        return core::Err{core::ErrorCode::NotFound};
+    return {};
+}
 const Volume* NtfsVolumeByHandle(u32)
 {
     return nullptr;
@@ -520,60 +529,47 @@ core::Result<void> NtfsLookupPath(const Volume&, const char*, DirEntry* out)
     {
         std::memset(out, 0, sizeof(*out));
         out->mft_reference = 24u;
-        out->sequence = 1u;
+        out->sequence = kLiveSequence;
         out->is_directory = false;
     }
     return {};
 }
-core::Result<void> NtfsCreateFile(Volume&, const char*, bool, u64* out_ref)
+core::Result<void> NtfsCreateFile(Volume&, const char*, bool, u64* out_ref, u16* out_sequence)
 {
     if (out_ref != nullptr)
         *out_ref = 25u;
+    if (out_sequence != nullptr)
+        *out_sequence = kLiveSequence;
     return {};
 }
-core::Result<void> NtfsWriteFile(Volume&, u64, u64, const void*, u64 len, u64* out_w, u64* out_sb)
+core::Result<void> NtfsWriteFile(Volume&, u64, u64, const void*, u64 len, u64* out_w, u64* out_sb, u32 expected)
 {
+    RESULT_TRY(CheckSequence(expected));
     if (out_w != nullptr)
         *out_w = len;
     if (out_sb != nullptr)
         *out_sb = 64u;
     return {};
 }
-core::Result<void> NtfsWriteFileNoHole(Volume&, u64, u64, const void*, u64 len, u64* out_w)
+core::Result<void> NtfsWriteFileNoHole(Volume&, u64, u64, const void*, u64 len, u64* out_w, u32 expected)
 {
+    RESULT_TRY(CheckSequence(expected));
     if (out_w != nullptr)
         *out_w = len;
     return {};
 }
-core::Result<void> NtfsTruncateFile(Volume&, u64, u64)
+core::Result<void> NtfsTruncateFile(Volume&, u64, u64, u32 expected)
 {
-    return {};
+    return CheckSequence(expected);
 }
-core::Result<void> NtfsDeleteFile(Volume&, const char*)
+core::Result<void> NtfsDeleteFile(Volume&, const char*, u64 only_record, u16 only_sequence)
 {
+    if (only_record != 0)
+        return CheckSequence(only_sequence);
     return {};
 }
 core::Result<void> NtfsRename(Volume&, const char*, const char*)
 {
-    return {};
-}
-core::Result<void> NtfsReadMftRecord(const Volume&, u64, u8* out)
-{
-    if (out != nullptr)
-    {
-        std::memset(out, 0, 1024);
-        out[0x10] = 1;
-    }
-    return {};
-}
-core::Result<void> NtfsResolveData(const Volume&, const u8*, DataLocation* out)
-{
-    if (out != nullptr)
-    {
-        std::memset(out, 0, sizeof(*out));
-        out->valid = true;
-        out->size_bytes = 64u;
-    }
     return {};
 }
 } // namespace ntfs
@@ -780,14 +776,6 @@ u64 PathLen(const char* p)
     return p != nullptr ? std::strlen(p) : 0;
 }
 
-u16 NtfsRecordSequence(const ntfs::Volume&, u64)
-{
-    return 1u;
-}
-bool NtfsHandleRecordIsLive(const ntfs::Volume&, const core::Process::Win32FileHandle&)
-{
-    return true;
-}
 bool DuetFsHandleNodeIsLive(const core::Process::Win32FileHandle&)
 {
     return true;
@@ -805,7 +793,7 @@ bool RefreshFat32HandleEntry(const fat32::Volume*, core::Process::Win32FileHandl
 {
     return true;
 }
-bool ResolveNtfsFileSize(const ntfs::Volume&, u64, u64* out, u16 = 0)
+bool ResolveNtfsFileSize(const ntfs::Volume&, u64, u16, u64* out)
 {
     if (out != nullptr)
         *out = 64u;

@@ -7,8 +7,11 @@
 #include "fs/duetfs.h"
 #include "host_test_helper.h"
 #include "log/klog.h"
+#include "mm/kheap.h"
 
+#include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 
 namespace
 {
@@ -22,6 +25,9 @@ u32 g_reads = 0;
 u32 g_names = 1; // files in the root directory
 bool g_fail = false;
 bool g_add_during_walk = false;
+bool g_long_names = false; // names too long for a row: the walk lists none of them
+
+u32 g_blocks = 0; // heap blocks in use
 
 void AddName()
 {
@@ -36,6 +42,20 @@ namespace duetos::drivers::video
 void CompositorLock() {}
 void CompositorUnlock() {}
 } // namespace duetos::drivers::video
+
+namespace duetos::mm
+{
+void* KMalloc(u64 bytes)
+{
+    ++g_blocks;
+    return std::malloc(static_cast<std::size_t>(bytes));
+}
+void KFree(void* p)
+{
+    --g_blocks;
+    std::free(p);
+}
+} // namespace duetos::mm
 
 namespace duetos::core
 {
@@ -78,8 +98,13 @@ extern "C" u32 duetfs_readdir(const Device*, u32, u32 start, DirEntry* out, usiz
         e.name_len = 2;
         e.name[0] = 'f';
         e.name[1] = static_cast<u8>('a' + i);
+        if (g_long_names)
+        {
+            e.name_len = kNameMax;
+            std::memset(e.name, 'x', kNameMax);
+        }
     }
-    if (g_add_during_walk && *produced == 0)
+    if (g_add_during_walk && start + *produced >= g_names)
     {
         // Another task creates a file once this directory was read to its end.
         g_add_during_walk = false;
@@ -102,6 +127,7 @@ void Expect(bool walks, u32 names)
     DriveIndexRefresh();
     EXPECT_EQ(g_reads != 0, walks);
     EXPECT_EQ(DriveIndexPublished().count, names);
+    EXPECT_EQ(g_blocks, 0u);
 }
 
 } // namespace
@@ -139,5 +165,18 @@ int main()
     g_mounted = true;
     Expect(true, 3);
     Expect(false, 3);
+
+    // Every call reads the whole directory, so a folder costs one, however
+    // much it holds and even when no row fills the table. 29,008 is the most
+    // entries a DuetFS directory holds.
+    g_long_names = true;
+    for (const u32 names : {0u, 1u, 255u, 256u, 257u, 29008u})
+    {
+        g_names = names;
+        ++g_writes;
+        Expect(true, 0);
+        EXPECT_EQ(g_reads, 1u);
+        EXPECT_EQ(DriveIndexPublished().complete, names == 0u);
+    }
     return ::duetos_host_test::finish_main("drive_index_refresh");
 }

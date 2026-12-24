@@ -780,15 +780,7 @@ const Volume* NtfsVolumeByHandle(u32)
 {
     return nullptr;
 }
-core::Result<void> NtfsReadMftRecord(const Volume&, u64, u8*)
-{
-    return core::Err{core::ErrorCode::IoError};
-}
-core::Result<void> NtfsResolveData(const Volume&, const u8*, DataLocation*)
-{
-    return core::Err{core::ErrorCode::NotFound};
-}
-core::Result<void> NtfsReadFile(const Volume&, const u8*, const DataLocation&, u64, void*, u64, u64*)
+core::Result<void> NtfsReadByReference(const Volume&, u64, u32, u64, void*, u64, u64*, u64*)
 {
     return core::Err{core::ErrorCode::IoError};
 }

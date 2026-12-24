@@ -315,30 +315,24 @@ const Volume* NtfsVolumeByHandle(u32)
 {
     return g_resolve_rofs == VfsBackend::Ntfs ? &g_ntfs : nullptr;
 }
-core::Result<void> NtfsReadMftRecord(const Volume&, u64, u8*)
-{
-    return {};
-}
-core::Result<void> NtfsResolveData(const Volume&, const u8*, DataLocation* out)
-{
-    out->valid = true;
-    out->size_bytes = 4;
-    return {};
-}
 core::Result<void> NtfsLookupPath(const Volume&, const char* path, DirEntry* out)
 {
     out->mft_reference = path[1] == '\0' ? kMftRecordRoot : 40u;
     out->is_directory = path[1] == '\0';
     return {};
 }
-core::Result<void> NtfsFindInDir(const Volume&, u64, const char*, DirEntry* out)
+core::Result<void> NtfsFindInDir(const Volume&, u64, const char*, DirEntry* out, u32)
 {
     out->mft_reference = 40;
     out->is_directory = false;
     return {};
 }
-core::Result<void> NtfsReadFile(const Volume&, const u8*, const DataLocation&, u64, void* out, u64 len, u64* got)
+core::Result<void> NtfsReadByReference(const Volume&, u64, u32, u64, void* out, u64 len, u64* got, u64* size)
 {
+    if (size != nullptr)
+        *size = 4;
+    if (len == 0)
+        return {};
     return RofsRead(out, len, got);
 }
 } // namespace ntfs

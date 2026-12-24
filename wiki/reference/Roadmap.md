@@ -132,9 +132,10 @@ landed.)
   enforcing on any extension).
 - **Class L — IPv6 reassembly.** Every fragment length/offset
   comparison uses `len > end - off` form (never `end - len`).
-- **Class K — FS write paths.** Re-audit when ext4 write / NTFS
-  directory parsing / any write-remount path lands. (Ownership-gated ext4/NTFS
-  write paths are now live, so this re-audit is due.)
+- **Class K — FS write paths.** NTFS and ext4 were re-audited on
+  2026-12-23 ([Linux CVE Audit](../security/Linux-CVE-Audit.md), class K).
+  Still due: exFAT writes, and NTFS link counting before a volume written
+  by another system may be mounted writable.
 - **Class V — programmable kernel filters.** Do **not** adopt an
   unprivileged-JIT BPF-equivalent; gate any programmable filter
   behind a capability or a formally-verified interpreter.

@@ -14,6 +14,7 @@
 #include "drivers/video/console.h"
 #include "drivers/video/notify.h"
 #include "fs/duetfs.h"
+#include "fs/duetfs_dir_page.h"
 #include "fs/fat32.h"
 #include "fs/ramfs.h"
 #include "fs/tmpfs.h"

@@ -236,6 +236,29 @@ impl DirBlockSet {
     }
 }
 
+/// Nodes read so far by one directory walk. Thousands of entries can name the
+/// same few nodes; each node is read and checked once.
+struct NodeMemo {
+    nodes: Vec<Option<Node>>,
+}
+
+impl NodeMemo {
+    fn new(node_count: u32) -> FsResult<Self> {
+        // `open` accepts only volumes with NODE_COUNT nodes, so this is small.
+        let mut nodes = try_vec_with_capacity(node_count as usize)?;
+        nodes.resize(node_count as usize, None);
+        Ok(Self { nodes })
+    }
+
+    fn get<D: BlockDevice + ?Sized>(&mut self, fs: &Fs<'_, D>, id: u32) -> FsResult<Node> {
+        let slot = self.nodes.get_mut(id as usize).ok_or(FsError::NotFound)?;
+        match slot {
+            Some(node) => Ok(*node),
+            None => Ok(*slot.insert(fs.read_node(id)?)),
+        }
+    }
+}
+
 struct DirentLocation {
     blk_idx: u32,
     slot_idx: usize,
@@ -388,6 +411,7 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
             ((dir.child_count - start_index) as usize).min(max_entries)
         };
         let mut page: Vec<DirEntryInfo> = try_vec_with_capacity(want)?;
+        let mut nodes = NodeMemo::new(self.sb.node_count)?;
 
         match self.detect_dir_format(&dir, &exts, &block)? {
             DirFormat::Legacy => {
@@ -397,7 +421,7 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
                     if id >= self.sb.node_count {
                         return Err(FsError::Corrupt);
                     }
-                    let child = self.read_node(id)?;
+                    let child = nodes.get(self, id)?;
                     if child.kind == NODE_KIND_UNUSED {
                         return Err(FsError::Corrupt);
                     }
@@ -431,7 +455,7 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
                         if !slot.is_valid(self.sb.node_count) {
                             return Err(FsError::Corrupt);
                         }
-                        let child = self.read_node(slot.node_id)?;
+                        let child = nodes.get(self, slot.node_id)?;
                         if child.kind == NODE_KIND_UNUSED {
                             return Err(FsError::Corrupt);
                         }

@@ -70,6 +70,25 @@ inline constexpr u8 kDuetosExt4UuidPrefix[8] = {0x44u, 0x55u, 0x45u, 0x54u, 0x4F
     return true;
 }
 
+// Fewest blocks a group may have (as mke2fs). One block of bitmap covers
+// 8 * block_size blocks or inodes, which is the most.
+inline constexpr u32 kMinBlocksPerGroup = 256u;
+
+/// True when the superblock's group layout is one a writer may walk: an
+/// allocation visits every group with the volume locked, so the number of
+/// groups has to be bounded by what the device holds (`device_blocks`, in
+/// filesystem blocks), never by the superblock alone.
+[[nodiscard]] constexpr bool ValidateExt4GroupGeometry(u32 block_size, u32 blocks_per_group, u32 inodes_per_group,
+                                                       u64 first_data_block, u64 block_count, u64 device_blocks)
+{
+    const u64 bitmap_bits = static_cast<u64>(block_size) * 8u;
+    if (blocks_per_group < kMinBlocksPerGroup || blocks_per_group > bitmap_bits)
+        return false;
+    if (inodes_per_group == 0u || inodes_per_group > bitmap_bits)
+        return false;
+    return block_count > first_data_block + 1u && block_count <= device_blocks;
+}
+
 /// True when an on-disk ext4 directory entry name can be matched without
 /// truncation or embedded NUL / slash smuggling.
 [[nodiscard]] constexpr bool Ext4DirentNameMatchable(const u8* name_bytes, u8 name_len, u32 max_name_cap)

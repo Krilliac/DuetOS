@@ -35,10 +35,9 @@ std::vector<FakeNode> g_volume;
 u32 g_reads = 0;
 u32 g_fail_dir = 0xFFFFFFFFu; // reading this directory fails
 
-bool ReadDir(u32 dir_node, u32 start, DriveDirChild* out, u32 max, u32* got)
+template <typename Visit> bool ReadDir(u32 dir_node, u32 max, const Visit& visit)
 {
     ++g_reads;
-    *got = 0u;
     if (dir_node == g_fail_dir)
     {
         return false;
@@ -50,26 +49,31 @@ bool ReadDir(u32 dir_node, u32 start, DriveDirChild* out, u32 max, u32* got)
         {
             continue;
         }
-        if (slot++ < start || *got >= max)
+        if (slot++ >= max)
         {
-            continue;
+            break;
         }
-        DriveDirChild& c = out[(*got)++];
-        c = {};
+        DriveDirChild c{};
         c.node = n.id;
         c.is_dir = n.is_dir;
         c.name_len = static_cast<u32>(n.name.size());
         std::memcpy(c.name, n.name.data(),
                     n.name.size() < kDriveIndexNameCap ? n.name.size() : kDriveIndexNameCap - 1u);
+        if (!visit(c))
+        {
+            break;
+        }
     }
     return true;
 }
+
+constexpr auto kReadDir = [](u32 dir_node, u32 max, const auto& visit) { return ReadDir(dir_node, max, visit); };
 
 DriveIndex Walk()
 {
     g_reads = 0;
     DriveIndex index{};
-    BuildDriveIndex("/duetfs", kRoot, ReadDir, &index);
+    BuildDriveIndex("/duetfs", kRoot, kReadDir, &index);
     return index;
 }
 
@@ -108,7 +112,7 @@ void TestTheBootVolume()
     // An empty volume, and no table to fill.
     g_volume.clear();
     EXPECT_EQ(Walk().count, 0u);
-    BuildDriveIndex("/duetfs", kRoot, ReadDir, nullptr);
+    BuildDriveIndex("/duetfs", kRoot, kReadDir, nullptr);
 }
 
 // A volume larger than the table: the walk stops at the cap, says so, and
@@ -133,8 +137,8 @@ void TestBoundedAndShallowFirst()
     EXPECT_TRUE(Find(index, "/duetfs/readme") != nullptr);
     EXPECT_TRUE(Find(index, "/duetfs/deep/f000") != nullptr);
     EXPECT_TRUE(Find(index, "/duetfs/deep/f199") == nullptr);
-    // It did not page through the whole folder after the table filled.
-    EXPECT_TRUE(g_reads < 20u);
+    // The root and "deep", each read once; "late" is not read any more.
+    EXPECT_EQ(g_reads, 2u);
 
     // One huge folder with nothing listable after it still ends.
     g_volume.clear();
@@ -145,7 +149,7 @@ void TestBoundedAndShallowFirst()
     const DriveIndex odd = Walk();
     EXPECT_EQ(odd.count, 0u);
     EXPECT_FALSE(odd.complete);
-    EXPECT_TRUE(g_reads <= kDriveIndexMaxChildrenPerDir / 4u + 1u);
+    EXPECT_EQ(g_reads, 1u);
 }
 
 // A path is listed whole or not at all.

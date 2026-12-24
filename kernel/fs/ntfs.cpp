@@ -232,6 +232,11 @@ bool NtfsVolumeIsWritable(const Volume* v)
                                     static_cast<u32>(sizeof(g_scratch))))
         return Err{ErrorCode::Corrupt};
 
+    // The volume cannot be larger than the device. Every later cluster bound
+    // (and so the length of a bitmap walk) comes from this number.
+    if (bs.total_sectors == 0 || bs.total_sectors > drivers::storage::BlockDeviceSectorCount(block_handle))
+        return Err{ErrorCode::Corrupt};
+
     u64 mft_start_lba = 0;
     if (MulOverflowU64(bs.mft_lcn, bs.sectors_per_cluster, &mft_start_lba))
         return Err{ErrorCode::Corrupt};
@@ -448,7 +453,7 @@ u32 FindAttributeImpl(const u8* rec, u32 rec_size, u32 want_type, bool match_i30
         if (ty == kAttrTypeEnd)
             return 0;
         const u32 len = LoadLe32(rec + off + 4);
-        if (len < 0x10 || u64(off) + len > rec_size)
+        if (len < kMinAttributeBytes || u64(off) + len > rec_size)
             return 0;
         // name_length @ +9 (u8); 0 ⇒ unnamed. name_offset @ +0x0A
         // (u16) locates the UTF-16 name within the attribute.
@@ -879,12 +884,15 @@ struct DirIndexContext
     u32 bitmap_len;
 };
 
-::duetos::core::Result<void> OpenDirIndex(const Volume& v, u64 dir_record_num, DirIndexContext* out)
+::duetos::core::Result<void> OpenDirIndex(const Volume& v, u64 dir_record_num, u32 expected_sequence,
+                                          DirIndexContext* out)
 {
     using ::duetos::core::Err;
     using ::duetos::core::ErrorCode;
     ByteZero(out, sizeof(*out));
     RESULT_TRY(NtfsReadMftRecord(v, dir_record_num, g_rec_scratch));
+    if (!RecordIsLive(v, g_rec_scratch, dir_record_num, expected_sequence))
+        return Err{ErrorCode::NotFound};
     const u32 rec_size = v.mft_record_size;
     const u32 ir_off = FindIndexAttribute(g_rec_scratch, rec_size, kAttrTypeIndexRoot);
     if (ir_off == 0)
@@ -1058,12 +1066,13 @@ void SearchIndexNodeForName(const u8* buf, u32 buf_size, u32 entry, u32 list_end
 // Stops early when the visitor returns true.
 //   NOTE: non-reentrant (g_rec_scratch / g_indx_scratch / g_index_stream);
 //   the visitor must not call back into the NTFS driver.
-::duetos::core::Result<void> WalkDirIndex(const Volume& v, u64 dir_record_num, IndexEntryVisitor visit, void* ctx)
+::duetos::core::Result<void> WalkDirIndex(const Volume& v, u64 dir_record_num, u32 expected_sequence,
+                                          IndexEntryVisitor visit, void* ctx)
 {
     using ::duetos::core::Err;
     using ::duetos::core::ErrorCode;
     DirIndexContext dctx{};
-    RESULT_TRY(OpenDirIndex(v, dir_record_num, &dctx));
+    RESULT_TRY(OpenDirIndex(v, dir_record_num, expected_sequence, &dctx));
 
     if (WalkEntryList(g_rec_scratch, dctx.rec_size, dctx.root_entry, dctx.root_list_end, visit, ctx))
         return {};
@@ -1260,7 +1269,7 @@ bool FindVisitor(void* p, const DirEntry& e)
 }
 
 ::duetos::core::Result<void> NtfsEnumerateDir(const Volume& v, u64 dir_record_num, DirEntry* out_entries, u32 cap,
-                                              u32* out_count)
+                                              u32* out_count, u32 expected_sequence)
 {
     NtfsGuard guard;
     using ::duetos::core::Err;
@@ -1273,7 +1282,7 @@ bool FindVisitor(void* p, const DirEntry& e)
     // level's DirEntry results (value copies) before the next
     // NtfsEnumerateDir / NtfsFindInDir call clobbers the scratch.
     EnumerateCtx ctx{out_entries, cap, 0};
-    RESULT_TRY(WalkDirIndex(v, dir_record_num, &EnumerateVisitor, &ctx));
+    RESULT_TRY(WalkDirIndex(v, dir_record_num, expected_sequence, &EnumerateVisitor, &ctx));
     *out_count = ctx.count;
     return {};
 }
@@ -1283,7 +1292,8 @@ bool FindVisitor(void* p, const DirEntry& e)
     return NtfsEnumerateDir(v, kRootDirRecordNum, out_entries, cap, out_count);
 }
 
-::duetos::core::Result<void> NtfsFindInDir(const Volume& v, u64 dir_record_num, const char* name, DirEntry* out)
+::duetos::core::Result<void> NtfsFindInDir(const Volume& v, u64 dir_record_num, const char* name, DirEntry* out,
+                                           u32 expected_sequence)
 {
     NtfsGuard guard;
     using ::duetos::core::Err;
@@ -1292,7 +1302,7 @@ bool FindVisitor(void* p, const DirEntry& e)
         return Err{ErrorCode::InvalidArgument};
 
     DirIndexContext dctx{};
-    RESULT_TRY(OpenDirIndex(v, dir_record_num, &dctx));
+    RESULT_TRY(OpenDirIndex(v, dir_record_num, expected_sequence, &dctx));
 
     // Phase 1: check $INDEX_ROOT in collation order and capture any
     // B-tree sub-node VCN for descent into $INDEX_ALLOCATION.
@@ -1465,6 +1475,30 @@ bool FindVisitor(void* p, const DirEntry& e)
     return {};
 }
 
+::duetos::core::Result<void> NtfsReadByReference(const Volume& v, u64 record_num, u32 expected_sequence, u64 offset,
+                                                 void* buf, u64 len, u64* out_read, u64* out_size)
+{
+    NtfsGuard guard;
+    using ::duetos::core::Err;
+    using ::duetos::core::ErrorCode;
+    if (len != 0 && (buf == nullptr || out_read == nullptr))
+        return Err{ErrorCode::InvalidArgument};
+    if (out_read != nullptr)
+        *out_read = 0;
+    // NtfsReadMftRecord fills g_mft_scratch; nothing below reads another
+    // record, so the attributes stay valid until the return.
+    RESULT_TRY(NtfsReadMftRecord(v, record_num, g_mft_scratch));
+    if (!RecordIsLive(v, g_mft_scratch, record_num, expected_sequence))
+        return Err{ErrorCode::NotFound};
+    DataLocation data{};
+    RESULT_TRY(NtfsResolveData(v, g_mft_scratch, &data));
+    if (out_size != nullptr)
+        *out_size = data.size_bytes;
+    if (len == 0)
+        return {};
+    return NtfsReadFile(v, g_mft_scratch, data, offset, buf, len, out_read);
+}
+
 ::duetos::core::Result<void> NtfsLookupPath(const Volume& v, const char* path, DirEntry* out)
 {
     NtfsGuard guard;
@@ -1485,6 +1519,7 @@ bool FindVisitor(void* p, const DirEntry& e)
     }
 
     u64 dir_record = kMftRecordRoot;
+    u32 dir_sequence = kAnySequence;
     DirEntry entry{};
     while (*p != '\0')
     {
@@ -1502,12 +1537,13 @@ bool FindVisitor(void* p, const DirEntry& e)
         if (comp[0] == '.' && (comp[1] == '\0' || (comp[1] == '.' && comp[2] == '\0')))
             return Err{ErrorCode::InvalidArgument};
 
-        RESULT_TRY(NtfsFindInDir(v, dir_record, comp, &entry));
+        RESULT_TRY(NtfsFindInDir(v, dir_record, comp, &entry, dir_sequence));
         if (*p != '\0')
         {
             if (!entry.is_directory)
                 return Err{ErrorCode::NotFound};
             dir_record = entry.mft_reference;
+            dir_sequence = entry.sequence;
         }
     }
 

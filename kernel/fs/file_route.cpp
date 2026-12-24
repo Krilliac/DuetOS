@@ -466,45 +466,6 @@ bool ParseExfatPath(const ::duetos::core::Process* proc, const char* path, u32* 
     return CopyCStringCap(out_subpath, sizeof(out_subpath), target.backend_path);
 }
 
-class NtfsRecordBuffer final
-{
-  public:
-    explicit NtfsRecordBuffer(u32 bytes)
-        : m_buf((bytes > 0 && bytes <= duetos::fs::ntfs::kMaxMftRecordSize)
-                    ? static_cast<u8*>(::duetos::mm::KMalloc(bytes))
-                    : nullptr)
-    {
-    }
-    ~NtfsRecordBuffer()
-    {
-        if (m_buf != nullptr)
-            ::duetos::mm::KFree(m_buf);
-    }
-    NtfsRecordBuffer(const NtfsRecordBuffer&) = delete;
-    NtfsRecordBuffer& operator=(const NtfsRecordBuffer&) = delete;
-    [[nodiscard]] u8* data() const { return m_buf; }
-
-  private:
-    u8* m_buf;
-};
-
-// Sequence number (incarnation) currently stamped in MFT record `record`,
-// or 0 if it cannot be read.
-u16 NtfsRecordSequence(const ntfs::Volume& vol, u64 record)
-{
-    NtfsRecordBuffer rec(vol.mft_record_size);
-    if (rec.data() == nullptr || !ntfs::NtfsReadMftRecord(vol, record, rec.data()))
-        return 0;
-    return static_cast<u16>(rec.data()[0x10] | (static_cast<u16>(rec.data()[0x11]) << 8));
-}
-
-// A handle's NTFS record still holds the file it opened (a deleted record
-// reused by another file carries a different sequence number).
-bool NtfsHandleRecordIsLive(const ntfs::Volume& vol, const ::duetos::core::Process::Win32FileHandle& h)
-{
-    return h.ntfs_sequence == 0 || NtfsRecordSequence(vol, h.ntfs_mft_ref) == h.ntfs_sequence;
-}
-
 // A handle's DuetFS node id still names the file it opened (ids are reused).
 bool DuetFsHandleNodeIsLive(const ::duetos::core::Process::Win32FileHandle& h)
 {
@@ -551,26 +512,12 @@ bool RefreshFat32HandleEntry(const fat32::Volume* vol, ::duetos::core::Process::
     return true;
 }
 
-// Live $DATA length of MFT record `mft_ref`, read from the record itself
-// (one MFT read). `expect_sequence` != 0: fail if the record now holds
-// another file (a different incarnation), like NtfsHandleRecordIsLive.
-bool ResolveNtfsFileSize(const duetos::fs::ntfs::Volume& vol, u64 mft_ref, u64* out_size, u16 expect_sequence = 0)
+// Live $DATA length of the file that record `mft_ref` with `sequence` holds;
+// false when the record holds another file by now.
+bool ResolveNtfsFileSize(const duetos::fs::ntfs::Volume& vol, u64 mft_ref, u16 sequence, u64* out_size)
 {
-    if (out_size == nullptr || vol.mft_record_size == 0 || vol.mft_record_size > duetos::fs::ntfs::kMaxMftRecordSize)
-        return false;
-    NtfsRecordBuffer rec(vol.mft_record_size);
-    if (rec.data() == nullptr)
-        return false;
-    if (!duetos::fs::ntfs::NtfsReadMftRecord(vol, mft_ref, rec.data()))
-        return false;
-    if (expect_sequence != 0 &&
-        static_cast<u16>(rec.data()[0x10] | (static_cast<u16>(rec.data()[0x11]) << 8)) != expect_sequence)
-        return false;
-    duetos::fs::ntfs::DataLocation data{};
-    if (!duetos::fs::ntfs::NtfsResolveData(vol, rec.data(), &data) || !data.valid)
-        return false;
-    *out_size = data.size_bytes;
-    return true;
+    return static_cast<bool>(
+        duetos::fs::ntfs::NtfsReadByReference(vol, mft_ref, sequence, 0, nullptr, 0, nullptr, out_size));
 }
 
 // Path length (NUL-terminated) bounded at kPathMax — used to size
@@ -848,7 +795,7 @@ u64 HandleSize(::duetos::core::Process::Win32FileHandle& h)
     {
         const ntfs::Volume* vol = ntfs::NtfsVolumeByHandle(h.ntfs_block_handle);
         u64 live = 0;
-        if (vol != nullptr && ResolveNtfsFileSize(*vol, h.ntfs_mft_ref, &live, h.ntfs_sequence))
+        if (vol != nullptr && ResolveNtfsFileSize(*vol, h.ntfs_mft_ref, h.ntfs_sequence, &live))
             h.ntfs_size_bytes = live;
         return h.ntfs_size_bytes;
     }
@@ -1069,7 +1016,7 @@ u64 OpenForProcess(::duetos::core::Process* proc, const char* path, u32 granted_
             return u64(-1);
         }
         u64 file_size = 0;
-        if (!ResolveNtfsFileSize(*vol, entry.mft_reference, &file_size))
+        if (!ResolveNtfsFileSize(*vol, entry.mft_reference, entry.sequence, &file_size))
         {
             SerialWrite("[fs/route] open: ntfs $DATA resolve failed\n");
             return u64(-1);
@@ -1430,27 +1377,14 @@ static u64 ReadForProcessImpl(::duetos::core::Process* proc, u64 handle, void* d
     if (h.kind == Process::FsBackingKind::Ntfs)
     {
         const ntfs::Volume* vol = ntfs::NtfsVolumeByHandle(h.ntfs_block_handle);
-        if (vol == nullptr || vol->mft_record_size > ntfs::kMaxMftRecordSize)
+        if (vol == nullptr)
             return u64(-1);
-        NtfsRecordBuffer rec(vol->mft_record_size);
-        if (rec.data() == nullptr)
-            return u64(-1);
-        if (!ntfs::NtfsReadMftRecord(*vol, h.ntfs_mft_ref, rec.data()))
-            return u64(-1);
-        if (h.ntfs_sequence != 0 &&
-            static_cast<u16>(rec.data()[0x10] | (static_cast<u16>(rec.data()[0x11]) << 8)) != h.ntfs_sequence)
-            return u64(-1); // record reused by another file
-        ntfs::DataLocation data{};
-        if (!ntfs::NtfsResolveData(*vol, rec.data(), &data) || !data.valid)
-            return u64(-1);
-        h.ntfs_size_bytes = data.size_bytes; // live size from the record just read
-        if (h.cursor >= data.size_bytes)
-            return DeliverRegularRead(operation, h, dst, user_dst, 0);
-        const u64 remaining = data.size_bytes - h.cursor;
-        const u64 take = (len < remaining) ? len : remaining;
         u64 got = 0;
-        if (!ntfs::NtfsReadFile(*vol, rec.data(), data, h.cursor, dst, take, &got))
+        u64 live_size = 0;
+        // Fails when the file was deleted, or its record reused, since the open.
+        if (!ntfs::NtfsReadByReference(*vol, h.ntfs_mft_ref, h.ntfs_sequence, h.cursor, dst, len, &got, &live_size))
             return u64(-1);
+        h.ntfs_size_bytes = live_size;
         return DeliverRegularRead(operation, h, dst, user_dst, got);
     }
 
@@ -1680,10 +1614,11 @@ static u64 WriteForProcessImpl(::duetos::core::Process* proc, u64 handle, const 
     if (h.kind == Process::FsBackingKind::Ntfs)
     {
         ntfs::Volume* vol = ntfs::NtfsVolumeByHandleMutable(h.ntfs_block_handle);
-        // Live size + incarnation check from one MFT read.
+        // The size feeds the positional write below. Which file the record
+        // holds is checked again by the driver, under the lock of the write.
         u64 live_size = 0;
         if (vol == nullptr || !ntfs::NtfsVolumeIsWritable(vol) ||
-            !ResolveNtfsFileSize(*vol, h.ntfs_mft_ref, &live_size, h.ntfs_sequence))
+            !ResolveNtfsFileSize(*vol, h.ntfs_mft_ref, h.ntfs_sequence, &live_size))
             return u64(-1);
         // Never pre-extend with NtfsTruncateFile(cursor): that sets the size
         // from a value read before the call, so a grow through another handle
@@ -1698,9 +1633,10 @@ static u64 WriteForProcessImpl(::duetos::core::Process* proc, u64 handle, const 
         // a grow through another handle in between would make it claim this
         // write extends the file when it only overwrites.
         u64 size_before = live_size;
-        const auto wr = (position != nullptr)
-                            ? ntfs::NtfsWriteFileNoHole(*vol, h.ntfs_mft_ref, h.cursor, src, len, &wrote)
-                            : ntfs::NtfsWriteFile(*vol, h.ntfs_mft_ref, h.cursor, src, len, &wrote, &size_before);
+        const auto wr =
+            (position != nullptr)
+                ? ntfs::NtfsWriteFileNoHole(*vol, h.ntfs_mft_ref, h.cursor, src, len, &wrote, h.ntfs_sequence)
+                : ntfs::NtfsWriteFile(*vol, h.ntfs_mft_ref, h.cursor, src, len, &wrote, &size_before, h.ntfs_sequence);
         if (!wr)
             return u64(-1);
         // Cached pages past the old end must read as zeros (bytes a mapping
@@ -1917,10 +1853,10 @@ u64 TruncateForProcess(::duetos::core::Process* proc, u64 handle, i64 new_size)
     if (h.kind == Process::FsBackingKind::Ntfs)
     {
         ntfs::Volume* vol = ntfs::NtfsVolumeByHandleMutable(h.ntfs_block_handle);
-        if (vol == nullptr || !ntfs::NtfsVolumeIsWritable(vol) || !NtfsHandleRecordIsLive(*vol, h))
+        if (vol == nullptr || !ntfs::NtfsVolumeIsWritable(vol))
             return u64(-1);
         const u64 target_size = (new_size < 0) ? h.cursor : static_cast<u64>(new_size);
-        if (!ntfs::NtfsTruncateFile(*vol, h.ntfs_mft_ref, target_size))
+        if (!ntfs::NtfsTruncateFile(*vol, h.ntfs_mft_ref, target_size, h.ntfs_sequence))
             return u64(-1);
         PageCacheNoteBackingTruncate(HandleNtfsIdentity(h), nullptr, target_size);
         h.ntfs_size_bytes = target_size;
@@ -2135,16 +2071,21 @@ u64 CreateForProcess(::duetos::core::Process* proc, const char* path, const void
         if (!reservation.IsValid())
             return u64(-1);
 
+        // The sequence goes with the record into every later call: another
+        // process can delete the new file, and the record can be reused, at
+        // any point before the handle is published.
         u64 child_ref = 0;
-        if (!ntfs::NtfsCreateFile(*vol, ntfs_sub, false, &child_ref))
+        u16 child_sequence = 0;
+        if (!ntfs::NtfsCreateFile(*vol, ntfs_sub, false, &child_ref, &child_sequence))
             return u64(-1);
 
         if (init_len > 0 && init_bytes != nullptr)
         {
             u64 wrote = 0;
-            if (!ntfs::NtfsWriteFile(*vol, child_ref, 0, init_bytes, init_len, &wrote) || wrote != init_len)
+            if (!ntfs::NtfsWriteFile(*vol, child_ref, 0, init_bytes, init_len, &wrote, nullptr, child_sequence) ||
+                wrote != init_len)
             {
-                (void)ntfs::NtfsDeleteFile(*vol, ntfs_sub);
+                (void)ntfs::NtfsDeleteFile(*vol, ntfs_sub, child_ref, child_sequence);
                 return u64(-1);
             }
         }
@@ -2156,7 +2097,7 @@ u64 CreateForProcess(::duetos::core::Process* proc, const char* path, const void
         nh.fat32_volume_idx = 0;
         nh.ntfs_block_handle = ntfs_handle;
         nh.ntfs_mft_ref = child_ref;
-        nh.ntfs_sequence = NtfsRecordSequence(*vol, child_ref);
+        nh.ntfs_sequence = child_sequence;
         nh.ntfs_size_bytes = init_len;
         nh.cursor = 0;
         nh.is_canary = ::duetos::security::CanaryMatchesPath(ntfs_sub);
@@ -2164,7 +2105,7 @@ u64 CreateForProcess(::duetos::core::Process* proc, const char* path, const void
         const u64 handle = reservation.Publish(nh);
         if (handle == u64(-1))
         {
-            (void)ntfs::NtfsDeleteFile(*vol, ntfs_sub);
+            (void)ntfs::NtfsDeleteFile(*vol, ntfs_sub, child_ref, child_sequence);
             return u64(-1);
         }
         if (init_len > 0)
@@ -3352,7 +3293,7 @@ bool TruncateForProcess(::duetos::core::Process* proc, const char* path, u64 new
         ntfs::DirEntry entry{};
         if (!ntfs::NtfsLookupPath(*vol, ntfs_sub, &entry) || entry.is_directory)
             return false;
-        if (!static_cast<bool>(ntfs::NtfsTruncateFile(*vol, entry.mft_reference, new_size)))
+        if (!static_cast<bool>(ntfs::NtfsTruncateFile(*vol, entry.mft_reference, new_size, entry.sequence)))
             return false;
         PageCacheNoteBackingTruncate(
             BackingIdentityNtfs(ntfs_handle, NtfsFullMftReference(entry.mft_reference, entry.sequence)), nullptr,

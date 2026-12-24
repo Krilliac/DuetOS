@@ -1177,29 +1177,16 @@ i64 LinuxReadRegularVfsBytes(core::Process* p, const core::Process::LinuxFd& sna
     case core::Process::kLinuxFdBackingNtfs:
     {
         const fs::ntfs::Volume* vol = fs::ntfs::NtfsVolumeByHandle(snap.vfs_volume);
-        if (vol == nullptr || vol->mft_record_size == 0 || vol->mft_record_size > fs::ntfs::kMaxMftRecordSize)
+        if (vol == nullptr)
             return kEIO;
-        auto* rec = static_cast<u8*>(mm::KMalloc(vol->mft_record_size));
-        if (rec == nullptr)
-            return kENOMEM;
-        i64 rv = kEIO;
-        // Read the record named by the full reference and require its
-        // sequence number to match: a reused record is another file.
+        // The full reference names one file; a record without a sequence is
+        // accepted by the driver only where records are never reused.
         const u64 record = (snap.vfs_object != 0) ? (snap.vfs_object & 0x0000FFFFFFFFFFFFull) : snap.first_cluster;
-        if (fs::ntfs::NtfsReadMftRecord(*vol, record, rec) &&
-            (snap.vfs_object == 0 ||
-             (static_cast<u64>(rec[0x10]) | (static_cast<u64>(rec[0x11]) << 8)) == (snap.vfs_object >> 48)))
-        {
-            fs::ntfs::DataLocation data{};
-            u64 got = 0;
-            if (fs::ntfs::NtfsResolveData(*vol, rec, &data) && data.valid &&
-                fs::ntfs::NtfsReadFile(*vol, rec, data, offset, kernel_dst, len, &got))
-            {
-                rv = static_cast<i64>(got);
-            }
-        }
-        mm::KFree(rec);
-        return rv;
+        u64 got = 0;
+        if (!fs::ntfs::NtfsReadByReference(*vol, record, static_cast<u16>(snap.vfs_object >> 48), offset, kernel_dst,
+                                           len, &got))
+            return kEIO;
+        return static_cast<i64>(got);
     }
 
     case core::Process::kLinuxFdBackingExfat:

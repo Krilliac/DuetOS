@@ -883,7 +883,7 @@ void LogEntry(const DirEntry& e)
     using arch::SerialWrite;
     using arch::SerialWriteHex;
     SerialWrite("[fs/fat32]   - ");
-    SerialWrite(e.name);
+    arch::SerialWriteUntrusted(e.name);
     SerialWrite("  attr=");
     SerialWriteHex(static_cast<u64>(e.attributes));
     ::duetos::core::SerialWriteFatAttr(static_cast<u64>(e.attributes));

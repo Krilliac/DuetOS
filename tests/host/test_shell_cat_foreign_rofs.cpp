@@ -207,18 +207,13 @@ const Volume* NtfsVolumeByHandle(u32 handle)
 {
     return handle == 1u ? &g_ntfs : nullptr;
 }
-core::Result<void> NtfsReadMftRecord(const Volume&, u64, u8*)
+core::Result<void> NtfsReadByReference(const Volume&, u64, u32, u64 offset, void* out, u64 len, u64* out_read,
+                                       u64* size)
 {
-    return {};
-}
-core::Result<void> NtfsResolveData(const Volume&, const u8*, DataLocation* out)
-{
-    out->valid = true;
-    return {};
-}
-core::Result<void> NtfsReadFile(const Volume&, const u8*, const DataLocation&, u64 offset, void* out, u64 len,
-                                u64* out_read)
-{
+    if (size != nullptr)
+        *size = 0;
+    if (len == 0)
+        return {};
     const i64 got = Serve(offset, out, len);
     if (got < 0)
         return core::Err{core::ErrorCode::IoError};

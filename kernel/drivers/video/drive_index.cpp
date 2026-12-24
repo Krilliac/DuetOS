@@ -3,6 +3,7 @@
 #include "apps/files_path.h"
 #include "drivers/video/widget.h"
 #include "fs/duetfs.h"
+#include "fs/duetfs_dir_page.h"
 #include "log/klog.h"
 
 /*
@@ -10,7 +11,8 @@
  *
  * Ownership: g_scratch and g_walked belong to the UI-ticker task (the only
  * caller of DriveIndexRefresh); g_published is compositor-lock state. Neither is
- * allocated: two fixed tables of about 1.8 KiB each.
+ * allocated: two fixed tables of about 1.8 KiB each. A walk takes one heap block
+ * for a page of names (20 KiB) and gives it back.
  * Lock order: DuetFS takes its own metadata lock inside duetfs_readdir; the
  * walk holds no other lock, and the compositor lock is taken only after it,
  * for the copy.
@@ -62,36 +64,49 @@ void DriveIndexRefresh()
     g_scratch.complete = true;
     if (now.mounted)
     {
-        const auto read_dir = [&dev, &now](u32 dir_node, u32 start, DriveDirChild* out, u32 max, u32* got) -> bool
+        const df::DirPage page(kDriveIndexMaxChildrenPerDir);
+        const auto read_dir = [&dev, &now, &page](u32 dir_node, u32 max, const auto& visit) -> bool
         {
-            df::DirEntry batch[4];
-            const usize want = (max < 4u) ? max : 4u;
-            usize produced = 0;
-            *got = 0u;
-            if (df::duetfs_readdir(&dev, dir_node, start, batch, want, &produced) != df::kStatusOk)
+            // One call, unless memory was too short for a page of `max`.
+            u32 start = 0u;
+            while (start < max)
             {
-                now.valid = false;
-                return false;
-            }
-            for (usize i = 0; i < produced && i < want; ++i)
-            {
-                DriveDirChild& c = out[i];
-                c = {};
-                c.node = batch[i].node_id;
-                c.is_dir = batch[i].kind == df::kKindDir;
-                // A symlink (or any other kind) keeps its slot, so the
-                // paging stays in step, but has no name the walk lists.
-                const bool listed = batch[i].kind == df::kKindDir || batch[i].kind == df::kKindFile;
-                if (listed && batch[i].name_len < kDriveIndexNameCap)
+                const u32 want = (page.Capacity() < max - start) ? page.Capacity() : max - start;
+                usize produced = 0;
+                if (want == 0u ||
+                    df::duetfs_readdir(&dev, dir_node, start, page.Entries(), want, &produced) != df::kStatusOk)
                 {
-                    c.name_len = batch[i].name_len;
-                    for (u32 k = 0; k < c.name_len; ++k)
+                    now.valid = false;
+                    return false;
+                }
+                for (usize i = 0; i < produced && i < want; ++i)
+                {
+                    const df::DirEntry& entry = page.Entries()[i];
+                    DriveDirChild c{};
+                    c.node = entry.node_id;
+                    c.is_dir = entry.kind == df::kKindDir;
+                    // A symlink (or any other kind) has no name the walk lists,
+                    // which marks the index as incomplete.
+                    const bool listed = entry.kind == df::kKindDir || entry.kind == df::kKindFile;
+                    if (listed && entry.name_len < kDriveIndexNameCap)
                     {
-                        c.name[k] = static_cast<char>(batch[i].name[k]);
+                        c.name_len = entry.name_len;
+                        for (u32 k = 0; k < c.name_len; ++k)
+                        {
+                            c.name[k] = static_cast<char>(entry.name[k]);
+                        }
+                    }
+                    if (!visit(c))
+                    {
+                        return true;
                     }
                 }
+                if (produced < want)
+                {
+                    break; // the end of the directory
+                }
+                start += want;
             }
-            *got = static_cast<u32>((produced < want) ? produced : want);
             return true;
         };
         BuildDriveIndex("/duetfs", df::kRootNodeId, read_dir, &g_scratch);

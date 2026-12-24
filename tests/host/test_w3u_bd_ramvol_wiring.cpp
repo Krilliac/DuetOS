@@ -790,19 +790,19 @@ bool NtfsVolumeIsWritable(const Volume*)
 {
     return false;
 }
-::duetos::core::Result<void> NtfsCreateFile(Volume&, const char*, bool, u64*)
+::duetos::core::Result<void> NtfsCreateFile(Volume&, const char*, bool, u64*, u16*)
 {
     return ::duetos::core::Err{::duetos::core::ErrorCode::IoError};
 }
-::duetos::core::Result<void> NtfsWriteFile(Volume&, u64, u64, const void*, u64, u64*, u64*)
+::duetos::core::Result<void> NtfsWriteFile(Volume&, u64, u64, const void*, u64, u64*, u64*, u32)
 {
     return ::duetos::core::Err{::duetos::core::ErrorCode::IoError};
 }
-::duetos::core::Result<void> NtfsWriteFileNoHole(Volume&, u64, u64, const void*, u64, u64*)
+::duetos::core::Result<void> NtfsWriteFileNoHole(Volume&, u64, u64, const void*, u64, u64*, u32)
 {
     return ::duetos::core::Err{::duetos::core::ErrorCode::IoError};
 }
-::duetos::core::Result<void> NtfsDeleteFile(Volume&, const char*)
+::duetos::core::Result<void> NtfsDeleteFile(Volume&, const char*, u64, u16)
 {
     return ::duetos::core::Err{::duetos::core::ErrorCode::IoError};
 }
@@ -828,15 +828,11 @@ const Volume* NtfsVolumeByHandle(u32)
 {
     return nullptr;
 }
-core::Result<void> NtfsReadMftRecord(const Volume&, u64, u8*)
+core::Result<void> NtfsReadByReference(const Volume&, u64, u32, u64, void*, u64, u64*, u64*)
 {
     return core::Err{core::ErrorCode::IoError};
 }
-core::Result<void> NtfsResolveData(const Volume&, const u8*, DataLocation*)
-{
-    return core::Err{core::ErrorCode::IoError};
-}
-core::Result<void> NtfsEnumerateDir(const Volume&, u64, DirEntry*, u32, u32*)
+core::Result<void> NtfsEnumerateDir(const Volume&, u64, DirEntry*, u32, u32*, u32)
 {
     return core::Err{core::ErrorCode::IoError};
 }
@@ -1181,10 +1177,6 @@ duetfs::Device DuetFsDeviceFor(u32, u32 = 0u)
 u64 PathLen(const char* s)
 {
     return s != nullptr ? std::strlen(s) : 0;
-}
-u16 NtfsRecordSequence(const ntfs::Volume&, u64)
-{
-    return 0;
 }
 bool CopyPathInto(char (&dst)[core::Process::Win32FileHandle::kFat32PathCap], const char* src)
 {

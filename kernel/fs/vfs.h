@@ -179,8 +179,8 @@ struct VfsNode
     bool ext4_is_dir;
     /// NTFS-backed nodes — mount block_handle + MFT record reference
     /// (a stable handle), plus a size / is-dir snapshot. Reads
-    /// re-read the record via `ntfs::NtfsReadMftRecord`, resolve $DATA
-    /// via `ntfs::NtfsResolveData`, then stream `ntfs::NtfsReadFile`.
+    /// read through `ntfs::NtfsReadByReference` with `ntfs_sequence`, which
+    /// checks that the record still holds this file.
     u32 ntfs_block_handle;
     u64 ntfs_mft_reference;
     u16 ntfs_sequence; // MFT sequence number (incarnation) of ntfs_mft_reference

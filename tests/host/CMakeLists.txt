@@ -3217,6 +3217,33 @@ if(NOT MSVC)
         APPEND PROPERTY LINK_DEPENDS "${DUETOS_FS_NTFS_EXT4_HOST_STATICLIB}"
     )
 
+    # What the NTFS driver accepts as "this file": sequence, in-use bit, link count and
+    # directory entry are checked in the lock hold that uses them; damaged volumes are
+    # refused before anything is written.
+    add_host_test(ntfs_reference_checks)
+    target_compile_definitions(test_ntfs_reference_checks PRIVATE DUETOS_HOST_TEST=1 DUETOS_KDBG_OFF=1)
+    target_include_directories(
+        test_ntfs_reference_checks
+        PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/fs/ntfs_rust/include"
+    )
+    target_sources(
+        test_ntfs_reference_checks
+        PRIVATE
+            "${CMAKE_SOURCE_DIR}/../../kernel/fs/ntfs.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/fs/ntfs_write.cpp"
+    )
+    add_dependencies(test_ntfs_reference_checks duetos_fs_ntfs_ext4_host_rust)
+    target_link_libraries(
+        test_ntfs_reference_checks
+        PRIVATE
+            "${DUETOS_FS_NTFS_EXT4_HOST_STATICLIB}"
+            Threads::Threads
+    )
+    set_property(
+        TARGET test_ntfs_reference_checks
+        APPEND PROPERTY LINK_DEPENDS "${DUETOS_FS_NTFS_EXT4_HOST_STATICLIB}"
+    )
+
     # Wave 10: ext4 HTree (DX_ROOT/dx_node) completion + ownership-gated scoped ext4 write
     # (`kernel/fs/ext4.{h,cpp}`, `kernel/fs/ext4_bounds.h`, `kernel/fs/ext4_rust`).
     add_host_test(ext4_write_htree)
@@ -9649,6 +9676,12 @@ add_test(
     COMMAND Python3::Interpreter -B
             "${CMAKE_SOURCE_DIR}/../../tools/test/test-ntfs-write-size-before-contract.py"
 )
+# v-cve-fs: the FAT32 mount trace prints names from the disk as untrusted text.
+add_test(
+    NAME fat32_mount_log_untrusted_contract
+    COMMAND Python3::Interpreter -B
+            "${CMAKE_SOURCE_DIR}/../../tools/test/test-fat32-mount-log-untrusted-contract.py"
+)
 
 # mDNS legacy-unicast replies (RFC 6762 6.7): echo ID + question, cap TTL at 10 s (lane L13a).
 add_host_test(net_mdns_legacy)
@@ -12825,6 +12858,17 @@ host_kernel_function(shell_overlay_guard drivers/video/widget.cpp "void WidgetTo
 # fx-shell review: a path chosen in the start menu or the Quick Launcher is split into the folder names Files walks
 # (kernel/apps/files_path.h); anything the breadcrumb cannot hold exactly is refused. The walk is the kernel's own
 # FilesOpenPath and its helpers, run over a fake volume served through duetfs_readdir.
+# Listing a DuetFS directory: few large pages, because every page checks the whole directory.
+add_host_test(duetfs_listing_calls)
+target_compile_definitions(test_duetfs_listing_calls PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(duetfs_listing_calls fs/dir_snapshot.cpp "i64 SnapshotDuetFs" dlc_snapshot_duetfs)
+host_kernel_function(duetfs_listing_calls fs/mount.cpp "void StrCopyCapped" dlc_str_copy)
+host_kernel_function(duetfs_listing_calls fs/mount.cpp "bool CopyBoundedSubpath" dlc_copy_bounded)
+host_kernel_function(duetfs_listing_calls fs/mount.cpp "bool DuetFsLookupFromNode" dlc_duetfs_lookup_from_node)
+host_kernel_function(duetfs_listing_calls shell/shell_filesystem.cpp "bool SubstringPresent" dlc_substring_present)
+host_kernel_function(duetfs_listing_calls shell/shell_filesystem.cpp "void VfsLsDir" dlc_vfs_ls_dir)
+host_kernel_function(duetfs_listing_calls shell/shell_filesystem.cpp "bool FindDuetFs" dlc_find_duetfs)
+
 add_host_test(files_open_path)
 host_kernel_function(files_open_path apps/files.cpp "void RescanDuetFs" fop_rescan_duetfs)
 host_kernel_function(files_open_path apps/files.cpp "void EnterDriveRoot" fop_enter_drive_root)

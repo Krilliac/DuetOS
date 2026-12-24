@@ -23,6 +23,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <string>
 #include <vector>
 
 extern "C" void rust_eh_personality() {}
@@ -63,6 +64,8 @@ u32 g_disk_count = 0u;
 std::vector<OwnedRegionRecord> g_owned_regions;
 std::uintptr_t g_main_stack_top = 0u;
 bool g_dma_on_stack_detected = false;
+bool g_collect_serial = false;
+std::string g_serial_log;
 
 void ResetHostEnv()
 {
@@ -1226,7 +1229,11 @@ void TestIoErrorRollbackZeroLeak()
 
 namespace duetos::arch
 {
-void SerialWrite(const char*) {}
+void SerialWrite(const char* text)
+{
+    if (g_collect_serial)
+        g_serial_log += text;
+}
 void SerialWriteHex(u64) {}
 } // namespace duetos::arch
 
@@ -1706,6 +1713,109 @@ void TestOversizedDirectoryRefusesInsert()
     EXPECT_TRUE(d.bytes == damaged);
 }
 
+// The superblock says how many block groups there are, and an allocation walks
+// all of them with the volume lock held. A volume is writable only when its
+// group layout is one the format allows and its blocks exist on the device.
+void TestWritableNeedsRealGroupGeometry()
+{
+    struct Case
+    {
+        u32 blocks_per_group;
+        u32 inodes_per_group;
+        u32 block_count; // 0 = what the device holds
+        bool writable;
+    };
+    for (const u32 bs : {1024u, 4096u})
+    {
+        const Case cases[] = {
+            {256u, 32u, 0u, true},
+            {bs * 8u, 32u, 0u, true},
+            {1u, 32u, 0u, false},
+            {255u, 32u, 0u, false},
+            {bs * 8u + 1u, 32u, 0u, false},
+            {0xFFFFFFFFu, 32u, 0u, false},
+            {8192u, bs * 8u + 1u, 0u, false},
+            {8192u, 0xFFFFFFFFu, 0u, false},
+            {8192u, 32u, 65u, false},
+            {8192u, 32u, 0xFFFFFFFFu, false},
+            {1u, 32u, 0xFFFFFFFFu, false},
+        };
+        for (const Case& c : cases)
+        {
+            ResetHostEnv();
+            Ext4ImageSpec spec{};
+            spec.block_size = bs;
+            const u32 h = CreateExt4Disk(spec);
+            HostDisk& d = g_disks[h];
+            u8* const sb = &d.bytes[1024u];
+            StoreLe32(sb + 0x20u, c.blocks_per_group);
+            StoreLe32(sb + 0x28u, c.inodes_per_group);
+            if (c.block_count != 0u)
+                StoreLe32(sb + 0x04u, c.block_count);
+            const std::vector<u8> before = d.bytes;
+            auto probed = Ext4Probe(h);
+            EXPECT_TRUE(probed.has_value()); // still readable
+            Volume* v = probed.has_value() ? Ext4VolumeByIndexMutable(probed.value()) : nullptr;
+            EXPECT_TRUE(v != nullptr);
+            if (v == nullptr)
+                return;
+            EXPECT_EQ(Ext4IsWritable(*v), c.writable);
+            EXPECT_EQ(HasOwnedRegionFor(h), c.writable);
+            u32 ino = 0u;
+            const auto made = Ext4CreateFile(*v, 2u, "x", 0x01A4u, &ino);
+            EXPECT_EQ(made.has_value(), c.writable);
+            if (!c.writable)
+            {
+                EXPECT_TRUE(!made.has_value() && made.error() == core::ErrorCode::PermissionDenied);
+                EXPECT_TRUE(d.bytes == before);
+            }
+        }
+    }
+}
+
+// Names and the label come from any disk that is plugged in. In the boot log
+// they must not be able to start a line of their own or carry an escape.
+void TestProbeLogHasNoRawDiskText()
+{
+    ResetHostEnv();
+    Ext4ImageSpec spec{};
+    spec.label = "DUET\x1B[2J\nroot";
+    u32 root_blk = 0u;
+    const u32 h = CreateExt4Disk(spec, &root_blk);
+    HostDisk& d = g_disks[h];
+    u8* const dir = &d.bytes[static_cast<std::size_t>(root_blk) * spec.block_size];
+    u32 off = 24u; // after "." and ".."
+    static constexpr char kName[] = "x\n[boot-report] result=pass\r\x1B\x7F\xC3";
+    PutDirentAt(dir, off, 3u, kName, kFileTypeReg, static_cast<u16>(spec.block_size - 24u));
+
+    g_serial_log.clear();
+    g_collect_serial = true;
+    auto probed = Ext4Probe(h);
+    g_collect_serial = false;
+    EXPECT_TRUE(probed.has_value());
+    EXPECT_TRUE(g_serial_log.find("result=pass") != std::string::npos); // the name was printed
+    bool at_line_start = true;
+    std::size_t pos = 0u;
+    for (const char c : g_serial_log)
+    {
+        const u8 b = static_cast<u8>(c);
+        EXPECT_TRUE(b == '\n' || (b >= 0x20u && b <= 0x7Eu));
+        if (at_line_start)
+            EXPECT_TRUE(g_serial_log.compare(pos, 6u, "[ext4]") == 0);
+        at_line_start = c == '\n';
+        ++pos;
+    }
+    // The stored name keeps its bytes: only the log is filtered.
+    Ext4DirEntry e{};
+    InodeInfo root{};
+    const Volume* v = Ext4VolumeByIndex(probed.has_value() ? probed.value() : 0u);
+    EXPECT_TRUE(v != nullptr);
+    if (v == nullptr)
+        return;
+    EXPECT_TRUE(Ext4ReadInode(*v, 2u, &root).has_value());
+    EXPECT_TRUE(Ext4FindInDir(*v, root, kName, &e).has_value());
+}
+
 int main()
 {
     const u8 stack_top_anchor = 0u;
@@ -1722,6 +1832,8 @@ int main()
     TestExt4ListDir();
     TestVolumeStopsAfterDeviceSwap();
     TestOversizedDirectoryRefusesInsert();
+    TestWritableNeedsRealGroupGeometry();
+    TestProbeLogHasNoRawDiskText();
 
     EXPECT_FALSE(g_dma_on_stack_detected);
     return duetos_host_test::finish_main("ext4_write_htree");

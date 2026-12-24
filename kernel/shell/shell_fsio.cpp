@@ -131,27 +131,13 @@ u32 ReadFileToBuf(const char* path, char* buf, u32 cap)
     }
     if (v.backend == VfsBackend::Ntfs)
     {
-        // NTFS read-only: re-read the MFT record for the snapshotted
-        // reference, apply the USA fixup, resolve $DATA, then stream the
-        // body into `buf` clamped to `cap`.
+        // NTFS: read the file the snapshotted reference names into `buf`,
+        // clamped to `cap`.
         namespace ntfs = duetos::fs::ntfs;
         const ntfs::Volume* vol = ntfs::NtfsVolumeByHandle(v.ntfs_block_handle);
-        if (vol == nullptr || vol->mft_record_size > ntfs::kMaxMftRecordSize)
-        {
-            return static_cast<u32>(-1);
-        }
-        duetos::u8 rec[ntfs::kMaxMftRecordSize];
-        if (!ntfs::NtfsReadMftRecord(*vol, v.ntfs_mft_reference, rec))
-        {
-            return static_cast<u32>(-1);
-        }
-        ntfs::DataLocation data{};
-        if (!ntfs::NtfsResolveData(*vol, rec, &data) || !data.valid)
-        {
-            return static_cast<u32>(-1);
-        }
         duetos::u64 got = 0;
-        if (!ntfs::NtfsReadFile(*vol, rec, data, 0, buf, cap, &got) ||
+        if (vol == nullptr ||
+            !ntfs::NtfsReadByReference(*vol, v.ntfs_mft_reference, v.ntfs_sequence, 0, buf, cap, &got) ||
             vol->block_generation != v.expected_block_generation)
         {
             return static_cast<u32>(-1);

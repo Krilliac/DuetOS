@@ -128,6 +128,12 @@ inline constexpr u32 kMaxDataRuns = 32;
 // Sentinel LCN value representing a sparse (zero-filled) data run.
 inline constexpr u64 kSparseLcn = ~0ull;
 
+// `expected_sequence` of a call that names a record by number only. Outside
+// every u16, so a sequence of 0 read from a volume is never taken for it.
+// Record numbers are reused: only the driver itself, a formatter or a test may
+// use this. A handle or a directory entry passes the sequence it holds.
+inline constexpr u32 kAnySequence = 0x10000u;
+
 struct DataRun
 {
     u64 lcn; // physical LCN, or kSparseLcn for a sparse run
@@ -226,7 +232,9 @@ void NtfsResetRegistry();
 /// (which must hold at least `v.mft_record_size` bytes) and apply the
 /// update-sequence-array (USA) fixup. Returns InvalidArgument on bad
 /// geometry, IoError on a block read failure, Corrupt on a bad "FILE"
-/// signature or an inconsistent fixup.
+/// signature or an inconsistent fixup. Raw access: it neither checks that the
+/// record is in use nor which file it holds; to read a file use
+/// NtfsReadByReference.
 ::duetos::core::Result<void> NtfsReadMftRecord(const Volume& v, u64 record_num, u8* out);
 
 /// Resolve the unnamed $DATA attribute of a (already fixed-up) MFT
@@ -246,8 +254,10 @@ void NtfsResetRegistry();
 ///   NOTE: non-reentrant — decodes through module-static scratch
 ///   buffers, so each level's DirEntry results (value copies) must be
 ///   consumed before the next NtfsEnumerateDir / NtfsFindInDir call.
+///   `expected_sequence` as for NtfsReadByReference: NotFound when the record
+///   is no longer the directory the caller looked up.
 ::duetos::core::Result<void> NtfsEnumerateDir(const Volume& v, u64 dir_record_num, DirEntry* out_entries, u32 cap,
-                                              u32* out_count);
+                                              u32* out_count, u32 expected_sequence = kAnySequence);
 
 /// Enumerate the root directory ($Root, MFT record 5) of volume `v`.
 /// Thin wrapper over NtfsEnumerateDir(v, 5, ...).
@@ -259,7 +269,9 @@ void NtfsResetRegistry();
 /// $INDEX_ALLOCATION INDX blocks via B-tree VCN sub-node pointers
 /// (capped at `kMaxIndexBTreeDepth`, `$BITMAP`-gated, self-VCN checked),
 /// with bounded fallback for flat synthetic directories without root keys.
-::duetos::core::Result<void> NtfsFindInDir(const Volume& v, u64 dir_record_num, const char* name, DirEntry* out);
+/// `expected_sequence` as for NtfsEnumerateDir.
+::duetos::core::Result<void> NtfsFindInDir(const Volume& v, u64 dir_record_num, const char* name, DirEntry* out,
+                                           u32 expected_sequence = kAnySequence);
 
 /// Find a child named `name` directly under the root directory of
 /// `v`, filling `*out` with its directory entry. Returns NotFound if
@@ -274,6 +286,19 @@ void NtfsResetRegistry();
 /// via `*out_read` (clamped to `data.size_bytes`).
 ::duetos::core::Result<void> NtfsReadFile(const Volume& v, const u8* rec, const DataLocation& data, u64 offset,
                                           void* buf, u64 len, u64* out_read);
+
+/// Read up to `len` bytes at `offset` of the file that record `record_num`
+/// with sequence `expected_sequence` holds. The record read, the check that it
+/// is in use and still that file, the $DATA resolve and the data read are one
+/// hold of the driver lock, so a concurrent truncate, delete or create can
+/// never make this return another file's clusters. NotFound when the file is
+/// gone. `*out_read` is 0 at or past the end; `*out_size`, if wanted, receives
+/// the live size. With `len` 0 it only checks the reference and reports the
+/// size; `buf` and `out_read` may then be null.
+/// A sequence of 0 ("not set" in NTFS) is accepted only on a read-only volume,
+/// where no record is ever reused.
+::duetos::core::Result<void> NtfsReadByReference(const Volume& v, u64 record_num, u32 expected_sequence, u64 offset,
+                                                 void* buf, u64 len, u64* out_read, u64* out_size = nullptr);
 
 /// Resolve a slash-delimited absolute or root-relative path ("/" or
 /// "/dir/file.txt" or "dir/file.txt") starting at root directory
@@ -295,8 +320,11 @@ void NtfsResetRegistry();
 /// allocated child MFT record number to `out_mft_ref` if non-null.
 /// Fails with AlreadyExists if an entry with that name already exists,
 /// NotFound if an intermediate parent is missing or not a directory, or
-/// PermissionDenied if the volume is foreign / read-only.
-::duetos::core::Result<void> NtfsCreateFile(Volume& v, const char* path, bool is_dir, u64* out_mft_ref);
+/// PermissionDenied if the volume is foreign / read-only. `out_sequence`, if
+/// non-null, receives the new record's sequence number: with it the caller can
+/// name this file, and not a later one in the same record, in its next call.
+::duetos::core::Result<void> NtfsCreateFile(Volume& v, const char* path, bool is_dir, u64* out_mft_ref,
+                                            u16* out_sequence = nullptr);
 
 /// Write `len` bytes from `buf` into file `mft_ref` at `offset`,
 /// extending EOF and zero-filling any gap past the prior initialized size.
@@ -306,32 +334,49 @@ void NtfsResetRegistry();
 /// the driver lock before the write changed anything (left untouched when the
 /// call fails before that read), so a caller can tell whether this write
 /// extended the file without trusting a size it read before the call.
+/// `expected_sequence` is compared with the record under the same lock hold;
+/// NotFound, with nothing written, when the record holds another file by now.
 ::duetos::core::Result<void> NtfsWriteFile(Volume& v, u64 mft_ref, u64 offset, const void* buf, u64 len,
-                                           u64* out_written, u64* out_size_before = nullptr);
+                                           u64* out_written, u64* out_size_before = nullptr,
+                                           u32 expected_sequence = kAnySequence);
 
 /// Like `NtfsWriteFile`, but enforces `offset <= old_data.size_bytes` under
 /// the NTFS driver lock (`NtfsGuard`) and returns `ErrorCode::InvalidArgument`
 /// without modifying the file if `offset` lies past live EOF (no zero-filled
 /// hole and no check-then-write race against a concurrent `NtfsTruncateFile`).
 ::duetos::core::Result<void> NtfsWriteFileNoHole(Volume& v, u64 mft_ref, u64 offset, const void* buf, u64 len,
-                                                 u64* out_written);
+                                                 u64* out_written, u32 expected_sequence = kAnySequence);
 
 /// Resize regular file `mft_ref` to `new_size` bytes. Shrinking frees tail
 /// clusters back to `$Bitmap` (and demotes back to resident `$DATA` when
 /// `new_size` fits cleanly inside the MFT record); growing zero-fills
 /// newly exposed bytes (promoting to non-resident when needed).
-::duetos::core::Result<void> NtfsTruncateFile(Volume& v, u64 mft_ref, u64 new_size);
+/// `expected_sequence` as for NtfsWriteFile.
+::duetos::core::Result<void> NtfsTruncateFile(Volume& v, u64 mft_ref, u64 new_size,
+                                              u32 expected_sequence = kAnySequence);
 
 /// Delete an empty regular file or empty directory at `path`. Refuses to
 /// delete `/`, system records `< 24`, or non-empty directories. Frees all
-/// allocated data/index clusters and MFT bitmap slot cleanly.
-::duetos::core::Result<void> NtfsDeleteFile(Volume& v, const char* path);
+/// allocated data/index clusters and MFT bitmap slot cleanly. The record gets
+/// a new sequence number, so every open handle to the file stops working.
+/// Everything that can be refused is refused before the first write: Corrupt
+/// when the directory entry names an older file of the record or the volume's
+/// bitmaps are damaged.
+/// `only_record` != 0: delete only if `path` still names that record with
+/// `only_sequence` (NotFound otherwise), for undoing the caller's own create.
+// GAP: no link counting. A file with more than one name (hard link, or the
+// extra 8.3 name Windows writes) is refused with Unsupported by delete, by
+// rename and as the target of a rename - revisit when foreign-written volumes
+// can be mounted writable.
+::duetos::core::Result<void> NtfsDeleteFile(Volume& v, const char* path, u64 only_record = 0, u16 only_sequence = 0);
 
 /// Rename or move `old_path` to `new_path` within `v`. Updates child
 /// `$FILE_NAME` and parent `$I30` index entries atomically with rollback.
 /// Rejects moving a directory into itself or any descendant. If both
 /// paths resolve to regular files and `new_path` already exists, `new_path`
-/// is replaced cleanly; cross-kind collisions fail with AlreadyExists.
+/// is replaced cleanly; cross-kind collisions fail with AlreadyExists. Two
+/// names of one file: nothing changes. Stale entries and files with more than
+/// one name are refused as by NtfsDeleteFile.
 ::duetos::core::Result<void> NtfsRename(Volume& v, const char* old_path, const char* new_path);
 
 /// Format block device `block_handle` as a minimal valid DuetOS-owned

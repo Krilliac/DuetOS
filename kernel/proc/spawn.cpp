@@ -365,24 +365,13 @@ bool ReadResolvedVfsFile(const fs::VfsNode& v, u8** out_buf, u64* out_len, u64 m
     else if (v.backend == VfsBackend::Ntfs)
     {
         const fs::ntfs::Volume* vol = fs::ntfs::NtfsVolumeByHandle(v.ntfs_block_handle);
-        if (vol != nullptr && vol->mft_record_size > 0 && vol->mft_record_size <= fs::ntfs::kMaxMftRecordSize)
+        u64 got = 0;
+        // The record must still hold the file that was looked up.
+        if (vol != nullptr &&
+            fs::ntfs::NtfsReadByReference(*vol, v.ntfs_mft_reference, v.ntfs_sequence, 0, buf, sz, &got) && got == sz &&
+            vol->block_generation == v.expected_block_generation)
         {
-            auto* rec = static_cast<u8*>(mm::KMalloc(vol->mft_record_size));
-            if (rec != nullptr)
-            {
-                if (fs::ntfs::NtfsReadMftRecord(*vol, v.ntfs_mft_reference, rec))
-                {
-                    fs::ntfs::DataLocation data{};
-                    u64 got = 0;
-                    if (fs::ntfs::NtfsResolveData(*vol, rec, &data) && data.valid &&
-                        fs::ntfs::NtfsReadFile(*vol, rec, data, 0, buf, sz, &got) && got == sz &&
-                        vol->block_generation == v.expected_block_generation)
-                    {
-                        ok = true;
-                    }
-                }
-                mm::KFree(rec);
-            }
+            ok = true;
         }
     }
     else if (v.backend == VfsBackend::Exfat)

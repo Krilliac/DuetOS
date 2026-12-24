@@ -21035,6 +21035,37 @@ Ruled out:
   so the command's result would be lost. Only a reset or a connection closed in
   both directions stops it (`SocketConnectionGone`).
 
+## 2026-12-23: an NTFS file is a record plus its sequence, checked where it is used (v-cve-fs)
+
+Record numbers and clusters are reused first-fit. A handle to a deleted file
+read the next file's clusters, a write could land in the file that took the
+record, and a stale directory entry made a delete free another file. Every
+access from outside the driver now names record and sequence, and the driver
+compares them under the lock of that access: `NtfsReadByReference` for reads,
+`expected_sequence` on write and truncate, the entry's sequence in delete,
+rename and directory lookups. A delete gives the record its next sequence.
+See [NTFS](../filesystem/NTFS.md#references-and-reuse).
+
+Ruled out:
+
+- Checking the sequence in the caller and then calling the driver with the
+  record number: the check and the access are two lock holds.
+- `NtfsReadMftRecord` + `NtfsResolveData` + `NtfsReadFile` outside the driver,
+  for the same reason. They stay for the driver, the fuzzer and tests.
+- Treating sequence 0 as "do not check" on a writable volume. Only
+  `kAnySequence` (not a u16) skips the check, and only driver-internal
+  callers pass it.
+- Deferring the delete until the last handle closes: no route keeps a count
+  of open NTFS handles, and the new sequence makes the handle fail instead.
+- Counting links in this change. A file with more than one name is refused
+  by delete and rename until link counting exists.
+- Taking a bound for a walk under a driver lock from the image alone (NTFS
+  total sectors, ext4 group count): the device's size is the limit.
+- Small `duetfs_readdir` pages as the normal case. Each call validates the
+  whole directory, so walkers ask for `kReaddirMaxEntries`, or make one call
+  when they keep only the first entries. `DirPage` goes smaller only when the
+  heap has no block of that size.
+
 ## 2026-12-23: a drsh client that left is found by sending it data (v-small-kernel)
 
 A client's FIN is the same for a close and a half-close, so a command from a

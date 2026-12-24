@@ -28,6 +28,7 @@
 #include "drivers/storage/block.h"
 #include "drivers/video/console.h"
 #include "fs/duetfs.h"
+#include "fs/duetfs_dir_page.h"
 #include "fs/exfat.h"
 #include "fs/ext4.h"
 #include "fs/fat32.h"
@@ -135,8 +136,7 @@ ShellReadStatus VfsStreamNode(const duetos::fs::VfsNode& n, ShellSinkFn sink, vo
     const ext4::Volume* ext4_vol = nullptr;
     const ntfs::Volume* ntfs_vol = nullptr;
     ext4::InodeInfo inode{};
-    ntfs::DataLocation data{};
-    u8 rec[ntfs::kMaxMftRecordSize];
+    u64 ntfs_size = 0;
     if (n.backend == VfsBackend::Ext4)
     {
         ext4_vol = ext4::Ext4VolumeByHandle(n.ext4_block_handle);
@@ -148,9 +148,8 @@ ShellReadStatus VfsStreamNode(const duetos::fs::VfsNode& n, ShellSinkFn sink, vo
     else if (n.backend == VfsBackend::Ntfs)
     {
         ntfs_vol = ntfs::NtfsVolumeByHandle(n.ntfs_block_handle);
-        if (ntfs_vol == nullptr || ntfs_vol->mft_record_size > ntfs::kMaxMftRecordSize ||
-            !ntfs::NtfsReadMftRecord(*ntfs_vol, n.ntfs_mft_reference, rec) ||
-            !ntfs::NtfsResolveData(*ntfs_vol, rec, &data) || !data.valid)
+        if (ntfs_vol == nullptr || !ntfs::NtfsReadByReference(*ntfs_vol, n.ntfs_mft_reference, n.ntfs_sequence, 0,
+                                                              nullptr, 0, nullptr, &ntfs_size))
         {
             return ShellReadStatus::IoError;
         }
@@ -168,7 +167,7 @@ ShellReadStatus VfsStreamNode(const duetos::fs::VfsNode& n, ShellSinkFn sink, vo
     else if (ntfs_vol != nullptr)
     {
         device = n.ntfs_block_handle;
-        claimed = data.size_bytes;
+        claimed = ntfs_size;
     }
     else
     {
@@ -213,7 +212,10 @@ ShellReadStatus VfsStreamNode(const duetos::fs::VfsNode& n, ShellSinkFn sink, vo
         }
         else if (ntfs_vol != nullptr)
         {
-            ok = static_cast<bool>(ntfs::NtfsReadFile(*ntfs_vol, rec, data, off, chunk, sizeof(chunk), &got)) &&
+            // By reference every time: the file can be truncated or deleted,
+            // and its clusters given to another one, between two pieces.
+            ok = static_cast<bool>(ntfs::NtfsReadByReference(*ntfs_vol, n.ntfs_mft_reference, n.ntfs_sequence, off,
+                                                             chunk, sizeof(chunk), &got)) &&
                  ntfs_vol->block_handle == n.ntfs_block_handle &&
                  ntfs_vol->block_generation == n.expected_block_generation;
         }
@@ -547,18 +549,26 @@ void VfsLsDir(const duetos::fs::VfsNode& n)
         return;
     }
     // DuetFS — page through the directory via the crate's
-    // duetfs_readdir FFI, 16 entries at a time.
+    // duetfs_readdir FFI.
     namespace df = duetos::fs::duetfs;
     const df::Device dev = df::DeviceForMountHandleForGeneration(n.duetfs_block_handle, n.expected_block_generation);
-    df::DirEntry batch[16];
+    const df::DirPage page;
+    const df::DirEntry* const batch = page.Entries();
+    if (batch == nullptr)
+    {
+        ShellSetExit(1);
+        ConsoleWriteln("LS: OUT OF MEMORY");
+        return;
+    }
     u32 start = 0;
     bool any = false;
     for (;;)
     {
         duetos::usize got = 0;
-        const u32 st = df::duetfs_readdir(&dev, n.duetfs_node_id, start, batch, sizeof(batch) / sizeof(batch[0]), &got);
+        const u32 st = df::duetfs_readdir(&dev, n.duetfs_node_id, start, page.Entries(), page.Capacity(), &got);
         if (st != df::kStatusOk)
         {
+            ShellSetExit(1);
             ConsoleWriteln("LS: DUETFS READDIR ERROR");
             return;
         }
@@ -594,6 +604,10 @@ void VfsLsDir(const duetos::fs::VfsNode& n)
                 ConsoleWriteln(" BYTES");
             }
         }
+        if (got < page.Capacity())
+        {
+            break; // the end: the next call would read the whole directory again
+        }
         start += static_cast<u32>(got);
     }
     if (!any)
@@ -610,7 +624,9 @@ constexpr u32 kFindMaxDepth = 8;
 // Recursive DuetFS name search for `find`. `path_buf[0..path_len)`
 // holds the absolute path of the directory `node_id` (mount point
 // included). Prints every descendant whose leaf contains `needle`.
-// False when Ctrl+C ended it.
+// False when Ctrl+C ended it. A directory that cannot be read is
+// reported and skipped. Each level holds its own page (80 KiB of heap,
+// less when memory is short).
 bool FindDuetFs(const duetos::fs::duetfs::Device& dev, u32 node_id, const char* needle, char* path_buf, u32 path_len,
                 u32 path_cap, u32 depth)
 {
@@ -619,13 +635,18 @@ bool FindDuetFs(const duetos::fs::duetfs::Device& dev, u32 node_id, const char* 
         return true;
     }
     namespace df = duetos::fs::duetfs;
-    df::DirEntry batch[8];
+    const df::DirPage page;
+    const df::DirEntry* const batch = page.Entries();
     u32 start = 0;
     for (;;)
     {
         duetos::usize got = 0;
-        if (df::duetfs_readdir(&dev, node_id, start, batch, sizeof(batch) / sizeof(batch[0]), &got) != df::kStatusOk)
+        if (batch == nullptr ||
+            df::duetfs_readdir(&dev, node_id, start, page.Entries(), page.Capacity(), &got) != df::kStatusOk)
         {
+            ShellSetExit(1);
+            ConsoleWrite(batch == nullptr ? "FIND: OUT OF MEMORY: " : "FIND: DUETFS READDIR ERROR: ");
+            ConsoleWriteln(path_buf);
             return true;
         }
         if (got == 0)
@@ -664,6 +685,10 @@ bool FindDuetFs(const duetos::fs::duetfs::Device& dev, u32 node_id, const char* 
             }
             path_len = saved;
             path_buf[path_len] = '\0';
+        }
+        if (got < page.Capacity())
+        {
+            return true;
         }
         start += static_cast<u32>(got);
     }

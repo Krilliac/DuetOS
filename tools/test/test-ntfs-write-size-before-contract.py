@@ -70,7 +70,8 @@ class NtfsWriteSizeBeforeContract(unittest.TestCase):
         self.assertRegex(
             NTFS_H,
             r"NtfsWriteFile\(Volume& v, u64 mft_ref, u64 offset, const void\* buf, u64 len,\s*"
-            r"u64\* out_written, u64\* out_size_before = nullptr\);",
+            r"u64\* out_written, u64\* out_size_before = nullptr,\s*"
+            r"u32 expected_sequence = kAnySequence\);",
         )
         impl = strip_comments(function_body(NTFS_WRITE, "Result<void> NtfsWriteFileImpl("))
         resolve = impl.find("NtfsResolveData(v, g_w_child_rec, &old_data)")
@@ -86,7 +87,8 @@ class NtfsWriteSizeBeforeContract(unittest.TestCase):
         branch = ntfs_branch()
         self.assertRegex(
             branch,
-            r"ntfs::NtfsWriteFile\(\*vol, h\.ntfs_mft_ref, h\.cursor, src, len, &wrote, &size_before\)",
+            r"ntfs::NtfsWriteFile\(\*vol, h\.ntfs_mft_ref, h\.cursor, src, len, &wrote, &size_before,\s*"
+            r"h\.ntfs_sequence\)",
         )
         note = re.search(
             r"if \(position == nullptr && h\.cursor > (\w+)\)\s*PageCacheNoteBackingTruncate\(HandleNtfsIdentity\(h\)",
@@ -98,7 +100,7 @@ class NtfsWriteSizeBeforeContract(unittest.TestCase):
             branch, r"h\.ntfs_size_bytes = \(h\.cursor > size_before\) \? h\.cursor : size_before;"
         )
         # The pre-lock size feeds only the positional (NoHole) fallback.
-        after_write = branch[branch.find("&wrote, &size_before)") :]
+        after_write = branch[branch.find("&wrote, &size_before,") :]
         self.assertNotIn("live_size", after_write)
 
 
