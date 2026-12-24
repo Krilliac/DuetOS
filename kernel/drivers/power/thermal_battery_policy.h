@@ -158,10 +158,13 @@ constexpr BatteryBand EvaluateBatteryBand(BatteryBand prev, bool ac_known, bool 
     if ((ac_known && ac_online) || state == BatterySampleState::Charging || state == BatterySampleState::Full)
         return BatteryBand::Healthy;
 
-    if (state == BatterySampleState::Unknown || !ac_known || percent > 100)
+    // Without a readable charger state (no _PSR) a discharging battery still
+    // says that the machine runs on it.
+    if (state == BatterySampleState::Unknown || (!ac_known && state != BatterySampleState::Discharging) ||
+        percent > 100)
         return BatteryBand::Unknown;
 
-    // AC known offline with valid percentage (0..100).
+    // On battery with a valid percentage (0..100).
     if (percent <= t.battery_critical_enter_pct)
         return BatteryBand::Critical;
 

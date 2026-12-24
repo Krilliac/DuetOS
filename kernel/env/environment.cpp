@@ -18,9 +18,9 @@
 #include "debug/probes.h"
 #include "drivers/power/power.h"
 #include "env/autonomic.h"
+#include "env/power_actions.h"
 #include "log/klog.h"
 #include "mm/frame_allocator.h"
-#include "power/reboot.h"
 #include "sched/sched.h"
 #include "sync/spinlock.h"
 
@@ -115,8 +115,8 @@ bool AnyHybridCore()
 
 // Read every source into `e`. No lock — the underlying accessors
 // are either boot-stable (hypervisor / CPU census / RAM / NUMA) or
-// process-context-safe re-reads (PowerSnapshotRead re-samples the
-// thermal MSRs and re-polls ACPI). Pure w.r.t. env's own state.
+// copies of published state (PowerSnapshotRead; the monitor loop
+// refreshes it first). Pure w.r.t. env's own state.
 void Compose(SystemEnvironment& e)
 {
     const arch::HypervisorInfo& hv = arch::HypervisorInfoGet();
@@ -241,19 +241,9 @@ void EmitBanner(const SystemEnvironment& e)
     // g_env_wq on a power-management interrupt.
     acpi::AcpiSciInit(&g_env_wq);
 
-    // Subscribe the ACPI power policy to EC `_Qxx` events before the
-    // first drain below, so lid / AC / battery / thermal / brightness
-    // queries reach their actions (with the default kernel callbacks)
-    // instead of only being classified and counted. Task context, as the
-    // router's handler table requires.
-    if (acpi::AcpiPowerInstallEcRouting(nullptr))
-    {
-        arch::SerialWrite("[acpi/power] EC _Qxx power routing installed\n");
-    }
-    else
-    {
-        KLOG_WARN("acpi/power", "EC _Qxx power routing install failed (router handler table full)");
-    }
+    // Subscribe to EC `_Qxx` and device Notify() power events before the
+    // first drain below (battery, charger, lid, control-method button).
+    PowerActionsInstall();
 
     for (;;)
     {
@@ -261,24 +251,14 @@ void EmitBanner(const SystemEnvironment& e)
         // elapses. Same interrupt contract as the reaper: hold
         // interrupts off across the block call, restore after.
         arch::Cli();
-        (void)sched::WaitQueueBlockTimeout(&g_env_wq, kEnvMonitorIntervalTicks);
+        const bool woken = sched::WaitQueueBlockTimeout(&g_env_wq, kEnvMonitorIntervalTicks);
         arch::Sti();
 
         const acpi::SciPending sp = acpi::AcpiSciTakePending();
+        // The power/sleep button is a request to shut down, unless the
+        // press woke the machine.
         if (sp.power_button)
-        {
-            // The power/sleep button is a request to shut down.
-            // KernelHalt flushes storage (power/shutdown.h) and
-            // then evaluates `\_S5` AML -- legal here (task/process
-            // context, interrupts on). On QEMU this exits the guest;
-            // without a usable S5 it parks the CPU, because storage
-            // is already offline by then.
-            // Raw structural sentinel (terminal, rare): the
-            // boot-log analyzer + the power-button smoke gate on
-            // this; a redundant KLOG line would just double it.
-            arch::SerialWrite("[env/sci] power button -> ACPI shutdown\n");
-            core::KernelHalt();
-        }
+            PowerButtonPressed(/*control_method=*/false);
 
         // Any GPE that fired could be the EC's GPE (the firmware
         // maps it; the bit position varies per board). Drain the
@@ -371,6 +351,10 @@ void EmitBanner(const SystemEnvironment& e)
         // methods) queued. Process context, no locks held: consumers may
         // take mutexes and evaluate AML. Bounded per pass.
         (void)acpi::AcpiNotifyDrain();
+
+        // The one place that samples ACPI power state on a schedule (UI code
+        // only copies the result), and the one that acts on a change.
+        PowerActionsRun(!woken);
 
         // AC / lid / thermal may have moved (the SCI woke us, or
         // the poll period elapsed). Recompose picks it up and

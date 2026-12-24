@@ -1263,6 +1263,13 @@ jobs:
     #     post-resume liveness (SeaBIOS, s3test=smp).
     #   shutdown-flush-smoke.sh: QMP power button -> KernelHalt flushes the block
     #     devices, NVMe CC.SHN and AHCI standby before the S5 write.
+    #   tpm-shutdown-smoke.sh: with swtpm, the boot after a power-off reads an
+    #     orderly TPM shutdown, the boot after a power cut does not.
+    #   acpi-battery-smoke.sh: an SSDT with a 5% battery, a lid and a power
+    #     button; each one's user-visible action.
+    #   watchdog-smoke.sh: watchdog=1 with every CPU hung; the q35 TCO timer
+    #     resets the VM within 80 s. Its leg also runs `panic`: the same reset
+    #     after a panic has written its dump.
     #   s3-veto-smoke.sh: s3test=veto; with xHCI + display present S3 refuses,
     #     names the vetoing controller and never writes SLP_TYP.
     #   top-page-syscall-smoke.sh: va_probe=top-page; ring-3 user VA ceiling
@@ -1330,6 +1337,9 @@ jobs:
           - s3-cycle-smoke.sh
           - duet-term-live-smoke.sh
           - shutdown-flush-smoke.sh
+          - tpm-shutdown-smoke.sh
+          - acpi-battery-smoke.sh
+          - watchdog-smoke.sh
           - s3-veto-smoke.sh
           - top-page-syscall-smoke.sh
           - sak-smoke.sh
@@ -1363,7 +1373,7 @@ jobs:
       - name: Install runtime tooling
         run: |
           tools/build/ci-apt-install.sh qemu-system-x86 ovmf grub-common grub-pc-bin grub-efi-amd64-bin xorriso mtools \
-            dosfstools parted gdisk musl musl-tools musl-dev
+            dosfstools parted gdisk musl musl-tools musl-dev swtpm
       - name: Enable KVM access
         run: |
           if [[ -e /dev/kvm ]]; then
@@ -1421,6 +1431,12 @@ jobs:
             echo "::error::${{ matrix.smoke }} exited $rc (2 = environment skip; this job provisions everything, so a skip is a failure)"
           fi
           exit "$rc"
+      - name: Watchdog reset after a panic
+        if: matrix.smoke == 'watchdog-smoke.sh'
+        env:
+          DUETOS_PRESET: x86_64-debug
+          TMPDIR: ${{ runner.temp }}/smoke-work
+        run: bash tools/test/watchdog-smoke.sh panic tco
       - name: Serial and NIC receive paths
         if: matrix.smoke == 'idle-wakes-smoke.sh'
         env:

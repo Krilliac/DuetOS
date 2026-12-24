@@ -27,7 +27,22 @@ struct PanicHaltReached
 {
 };
 
+// How a panic can end; what a test sees in place of a machine that stopped.
+enum class PanicEnd : u8
+{
+    None,
+    Halt,
+    TestExit, // smoke profile: exit code for the harness
+    Debugger, // panic_wait=gdb
+    KeyWait,  // panic screen: polls the keyboard for ever
+};
+PanicEnd g_panic_end = PanicEnd::None;
+bool g_screen = false;         // is there a framebuffer?
+bool g_panic_wait_gdb = false; // panic_wait=gdb
+bool g_smoke_profile = false;  // smoke=<profile>
+
 std::atomic<bool> g_panic_in_progress{false};
+std::atomic<u32> g_watchdog_panic_done_calls{0};
 std::atomic<u32> g_blocking_fix_record_calls{0};
 std::atomic<u32> g_trap_fix_record_calls{0};
 diag::FixDetector g_last_trap_detector = diag::FixDetector::None;
@@ -103,10 +118,12 @@ u64 ReadRbp()
 }
 [[noreturn]] void TestExit(u32)
 {
+    g_panic_end = PanicEnd::TestExit;
     throw PanicHaltReached{};
 }
 [[noreturn]] void Halt()
 {
+    g_panic_end = PanicEnd::Halt;
     throw PanicHaltReached{};
 }
 } // namespace duetos::arch
@@ -121,10 +138,11 @@ namespace duetos::test
 enum class SmokeProfile : u8
 {
     None = 0,
+    Bringup = 1,
 };
 SmokeProfile SmokeProfileGet()
 {
-    return SmokeProfile::None;
+    return g_smoke_profile ? SmokeProfile::Bringup : SmokeProfile::None;
 }
 } // namespace duetos::test
 
@@ -144,12 +162,26 @@ u32 EncodeExit(BootExitCode, u8)
 }
 bool PanicWaitArmed()
 {
-    return false;
+    return g_panic_wait_gdb;
 }
-void PanicWaitForDebugger() {}
+[[noreturn]] void PanicWaitForDebugger()
+{
+    g_panic_end = PanicEnd::Debugger;
+    throw PanicHaltReached{};
+}
 void SoftLockupDisable() {}
 void TlbHistoryDump() {}
+// Paints and returns: test-watchdog-nonblocking-contract.py holds the real one
+// to that.
 void BsodRender(const char*, const char*, u64, u64, u64, u64, bool) {}
+// Without a screen there is nobody to press a key; with one it never returns.
+void BsodWaitForKey()
+{
+    if (!g_screen)
+        return;
+    g_panic_end = PanicEnd::KeyWait;
+    throw PanicHaltReached{};
+}
 
 namespace minidump
 {
@@ -174,6 +206,15 @@ void FixJournalRecordFromTrap2(FixDetector detector, u64, u64 ctx_b, u64)
     g_last_trap_ctx_b = ctx_b;
 }
 } // namespace duetos::diag
+
+namespace duetos::drivers::watchdog
+{
+// The real one starts the chipset watchdog's countdown (test_chipset_watchdog).
+void WatchdogPanicDone()
+{
+    g_watchdog_panic_done_calls.fetch_add(1);
+}
+} // namespace duetos::drivers::watchdog
 
 extern "C" void duetos_arch_PanicCaptureShim() {}
 
@@ -431,6 +472,69 @@ void TestGmS0702PanicUsesLockFreeFixJournalRecorder()
     EXPECT_EQ(g_last_trap_ctx_b, 0xCAFEBABEULL);
 }
 
+PanicEnd RunPanic(bool with_value)
+{
+    g_watchdog_panic_done_calls.store(0);
+    g_panic_end = PanicEnd::None;
+    try
+    {
+        if (with_value)
+            core::PanicWithValue("test/subsys", "how a panic ends", 1);
+        else
+            core::Panic("test/subsys", "how a panic ends");
+    }
+    catch (const PanicHaltReached&)
+    {
+    }
+    return g_panic_end;
+}
+
+// Every way a panic ends hands the machine to the chipset watchdog first: a
+// panicked machine that stays halted for good never falls back to its old
+// boot slot. Also a panic inside a panic, which ends without a dump, and also
+// on a machine with a screen, where the panic ends in the wait for a key.
+void TestEveryPanicEndingLetsTheWatchdogRun()
+{
+    for (const bool screen : {false, true})
+    {
+        for (const bool recursive : {false, true})
+        {
+            for (const bool with_value : {false, true})
+            {
+                g_screen = screen;
+                g_panic_in_progress.store(recursive);
+                const PanicEnd end = RunPanic(with_value);
+                EXPECT_TRUE(end == (screen && !recursive ? PanicEnd::KeyWait : PanicEnd::Halt));
+                EXPECT_EQ(g_watchdog_panic_done_calls.load(), 1u);
+            }
+        }
+    }
+    g_screen = false;
+    g_panic_in_progress.store(false);
+}
+
+// The wait for a key comes last. In front of the other endings it would leave
+// a smoke run without its exit code and panic_wait=gdb without its debugger on
+// every machine with a screen.
+void TestPanicScreenDoesNotHideTheOtherEndings()
+{
+    for (const bool with_value : {false, true})
+    {
+        g_screen = true;
+        g_smoke_profile = true;
+        g_panic_in_progress.store(false);
+        EXPECT_TRUE(RunPanic(with_value) == PanicEnd::TestExit);
+        g_smoke_profile = false;
+
+        g_panic_wait_gdb = true;
+        g_panic_in_progress.store(false);
+        EXPECT_TRUE(RunPanic(with_value) == PanicEnd::Debugger);
+        g_panic_wait_gdb = false;
+    }
+    g_screen = false;
+    g_panic_in_progress.store(false);
+}
+
 // gm:s10:00 -- HungTaskSelfTest must survive a delayed victim thread without stack UAF or TSan race.
 void TestGmS1000HungTaskSelfTestNoStackUaf()
 {
@@ -507,6 +611,8 @@ void TestHungTaskSelfTestWaitsForASlowVictim()
 int main()
 {
     TestGmS0702PanicUsesLockFreeFixJournalRecorder();
+    TestEveryPanicEndingLetsTheWatchdogRun();
+    TestPanicScreenDoesNotHideTheOtherEndings();
     TestGmS1000HungTaskSelfTestNoStackUaf();
     if (TestHungTaskSelfTestIgnoresOtherBlockedTasks())
         TestHungTaskSelfTestWaitsForASlowVictim();

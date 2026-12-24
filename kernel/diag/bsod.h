@@ -43,21 +43,26 @@
  * direct equivalent there; the panel layout below is original
  * DuetOS work.
  *
- * Context: kernel. Called only from the panic path. The
- * function does not return on success (it issues the reset); it
- * returns to the caller only if the framebuffer is unavailable
- * or polling for the reset key was aborted by a recursive fault.
+ * Context: kernel. Called only from the panic path. Painting
+ * returns, so that the panic path can still end a smoke run, hand
+ * over to a debugger or start the chipset watchdog's countdown.
+ * The wait for the key is a call of its own, made last: it never
+ * returns when there is a screen.
  */
 
 namespace duetos::diag
 {
 
-/// Render the BSOD and poll for keypress. `subsystem` and
+/// Render the BSOD, with interrupts off, and return. `subsystem` and
 /// `message` are the same strings passed to `Panic()`; `rip` is
 /// the address the diagnostic dump used (typically the panic
 /// site's return address). If `has_value` is true, `value` is
 /// shown alongside the message (matching `PanicWithValue`).
 void BsodRender(const char* subsystem, const char* message, duetos::u64 rip, duetos::u64 rsp, duetos::u64 rbp,
                 duetos::u64 value, bool has_value);
+
+/// Poll the 8042 until a key is pressed, then reset the machine. The last
+/// step of a panic. Returns only when there is no framebuffer.
+void BsodWaitForKey();
 
 } // namespace duetos::diag

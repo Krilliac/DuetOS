@@ -760,7 +760,13 @@ void BsodRender(const char* subsystem, const char* message, duetos::u64 rip, due
                kAccentBlue);
 
     drivers::video::FramebufferPresent();
+}
 
+void BsodWaitForKey()
+{
+    // No screen, so nobody was asked to press a key.
+    if (!drivers::video::FramebufferAvailable())
+        return;
     arch::SerialWrite("[bsod] rendered — waiting for keypress to reboot\n");
     WaitForKeyAndReset();
 }

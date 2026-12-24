@@ -142,6 +142,12 @@ u16 PciConfigRead16(DeviceAddress addr, u8 offset);
 u8 PciConfigRead8(DeviceAddress addr, u8 offset);
 void PciConfigWrite32(DeviceAddress addr, u8 offset, u32 value);
 
+/// Config access of exactly `width` (1, 2 or 4) bytes on the bus; `offset` must
+/// be aligned to it. For devices that decode sub-dword registers only at their
+/// own width (i6300ESB). Same lock and ME/PSP write fence as the 32-bit pair.
+u32 PciConfigReadSized(DeviceAddress addr, u8 offset, u8 width);
+void PciConfigWriteSized(DeviceAddress addr, u8 offset, u8 width, u32 value);
+
 /// Extended 12-bit PCIe ECAM configuration reads (`offset` in `0x000..0xFFC`).
 /// Offsets `< 0x100` work over both ECAM and legacy 0xCF8/0xCFC; offsets
 /// `>= 0x100` require an active ECAM mapping and return all-ones otherwise.

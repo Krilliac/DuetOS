@@ -22,6 +22,11 @@
 #      folds GRUB's 0 in and rolls the install back: the record loses
 #      `pending` and grubenv loses the counter.
 #
+# With DUETOS_BOOTSLOT_HANG=1 slot B hangs with interrupts off instead
+# (`watchdog=1 watchdog_test=hang`), and each boot must end by itself: only the
+# chipset watchdog can reset it. The kernel rewrites grub.cfg when it charges a
+# try, so the hang is put back into slot B between boots. Takes about 6 minutes.
+#
 # Usage:   tools/test/bootslot-grubenv-smoke.sh [BUILD_DIR]
 # Env:     DUETOS_BOOTSLOT_HOST_TEST  path to the test_w2k_boot_slot_accounting
 #                                     binary (required; generates the files)
@@ -68,8 +73,11 @@ if ! W2K_GRUB_DUMP_DIR="${WORK}" "${HOST_TEST}"; then
     echo "${TAG} FAIL: generator dump failed"
     exit 1
 fi
-sed -i 's|^\(    multiboot2 /boot/duetos-kernel-b.elf slot=b\)$|\1 bootslot_crash=before_storage|' "${WORK}/grub.cfg"
-grep -q "slot=b bootslot_crash=before_storage" "${WORK}/grub.cfg" || { echo "${TAG} FAIL: hook not applied"; exit 1; }
+HOOK="bootslot_crash=before_storage"
+[[ "${DUETOS_BOOTSLOT_HANG:-0}" == "1" ]] && HOOK="watchdog=1 watchdog_test=hang"
+hook_slot_b() { sed -i "s|^\\(    multiboot2 /boot/duetos-kernel-b.elf slot=b\\)\$|\\1 ${HOOK}|" "${WORK}/grub.cfg"; }
+hook_slot_b
+grep -q "slot=b ${HOOK}" "${WORK}/grub.cfg" || { echo "${TAG} FAIL: hook not applied"; exit 1; }
 grep -q "^duetos_tries=3$" "${WORK}/grubenv" || { echo "${TAG} FAIL: grubenv not at the budget"; exit 1; }
 
 # ---- 2. GRUB EFI image + GPT/FAT32 ESP -----------------------------------------
@@ -132,6 +140,50 @@ boot_once()
 
 env_tries() { mtype -i "${ESP}" ::/boot/grub/grubenv 2>/dev/null | sed -n 's/^duetos_tries=//p'; }
 env_size() { mdir -i "${ESP}" -b ::/boot/grub/grubenv >/dev/null 2>&1 && mtype -i "${ESP}" ::/boot/grub/grubenv | wc -c; }
+
+# ---- 3a. watchdog mode: hangs of slot B, each ended by the chipset ----------
+if [[ "${DUETOS_BOOTSLOT_HANG:-0}" == "1" ]]; then
+    slots=""
+    hangs=0
+    for n in 1 2 3 4 5; do
+        serial="${WORK}/hang${n}.serial.log"
+        cp "${OVMF_VARS}" "${WORK}/vars.fd"
+        qemu-system-x86_64 -machine "q35,accel=${ACCEL}" -cpu max -m 1G -smp 2 \
+            -drive "if=pflash,format=raw,readonly=on,file=${OVMF_CODE}" \
+            -drive "if=pflash,format=raw,file=${WORK}/vars.fd" \
+            -drive "if=none,id=esp,format=raw,file=${IMG}" -device "nvme,drive=esp,serial=w2kesp" \
+            -global ICH9-LPC.noreboot=false -no-reboot \
+            -serial "file:${serial}" -display none -monitor none > "${WORK}/hang${n}.qemu.log" 2>&1 &
+        QEMU_PID=$!
+        waited=0
+        while (( waited < BOOT_TIMEOUT )) && kill -0 "${QEMU_PID}" 2>/dev/null; do
+            grep -q "boot-slot healthy" "${serial}" 2>/dev/null && break
+            sleep 2
+            waited=$(( waited + 2 ))
+        done
+        ended=reset
+        kill "${QEMU_PID}" 2>/dev/null && ended=stopped
+        wait "${QEMU_PID}" 2>/dev/null
+        QEMU_PID=""
+        slot="$(tr -d '\r' < "${serial}" | sed -n 's/^.*\[boot\] cmdline: ".*slot=\([ab]\).*"$/\1/p' | head -1)"
+        slots="${slots}${slot}"
+        echo "${TAG} hang boot ${n}: slot ${slot:-?}, ${ended} after ${waited}s, grubenv duetos_tries=$(mtype -i "${ESP}" ::/boot/grub/grubenv 2>/dev/null | sed -n 's/^duetos_tries=//p')"
+        [[ "${ended}" == "reset" ]] && grep -q "\[watchdog\] test hang" "${serial}" || break
+        hangs=$(( hangs + 1 ))
+        mcopy -o -i "${ESP}" ::/boot/grub/grub.cfg "${WORK}/grub.cfg"
+        hook_slot_b
+        mcopy -o -i "${ESP}" "${WORK}/grub.cfg" ::/boot/grub/grub.cfg
+    done
+    active="$(mtype -i "${ESP}" ::/boot/duetos-slot.cfg 2>/dev/null | tr -d '\r' | sed -n 's/^active=//p')"
+    if [[ "${slots}" == "bbba" && "${hangs}" == "3" && "${active}" == "a" ]] \
+        && grep -q "boot-slot healthy" "${serial}"; then
+        echo "${TAG} PASS: ${hangs} hangs of slot B, each reset by the watchdog, then slot A healthy"
+        exit 0
+    fi
+    DUETOS_KEEP_WORK=1
+    echo "${TAG} FAIL: slots booted='${slots}' hangs=${hangs} active='${active}'"
+    exit 1
+fi
 
 # ---- 3. three pre-storage deaths of slot B, then the fallback to A --------------
 fail=0

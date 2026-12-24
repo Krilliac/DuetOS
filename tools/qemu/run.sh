@@ -634,10 +634,18 @@ if [[ "${DUETOS_TPM:-0}" != "0" ]]; then
     fi
     TPM_STATE_DIR="${DUETOS_TPM_STATE_DIR:-$(mktemp -d -t duetos-swtpm-XXXXXX)}"
     mkdir -p "${TPM_STATE_DIR}"
+    # From 0.8 swtpm sends TPM2_Shutdown itself when it stops, which would hide
+    # a kernel that never does. Older versions have neither that nor the flag.
+    TPM_FLAGS=()
+    if swtpm socket --print-capabilities 2>/dev/null | grep -q flags-opt-disable-auto-shutdown; then
+        TPM_FLAGS=(--flags disable-auto-shutdown)
+    fi
+    # A socket left by an earlier run with this state dir would look bound.
+    rm -f "${TPM_STATE_DIR}/swtpm-sock"
     swtpm socket \
         --tpmstate "dir=${TPM_STATE_DIR}" \
         --ctrl "type=unixio,path=${TPM_STATE_DIR}/swtpm-sock" \
-        --tpm2 --daemon \
+        --tpm2 --daemon --terminate ${TPM_FLAGS[@]+"${TPM_FLAGS[@]}"} \
         --log "file=${TPM_STATE_DIR}/swtpm.log,level=1"
     # swtpm --daemon returns before the socket is necessarily bound.
     for _ in $(seq 1 50); do

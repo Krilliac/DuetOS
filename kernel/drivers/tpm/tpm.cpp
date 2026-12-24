@@ -9,9 +9,11 @@
 #include "acpi/acpi.h"
 #include "core/boot_cmdline.h"
 #include "debug/probes.h"
+#include "drivers/tpm/tpm_shutdown.h"
 #include "drivers/tpm/tpm_tis.h"
 #include "log/klog.h"
 #include "mm/paging.h"
+#include "sched/sched.h"
 #include "sync/adaptive_mutex.h"
 #include "util/random.h"
 #endif
@@ -95,6 +97,9 @@ u32 SimGetCapHandler(void* /*user_ctx*/, const u8* cmd, u32 cmd_len, u8* rsp, u3
 
 constinit sync::AdaptiveMutex g_tpm_lock{};
 constinit TpmTransport g_transport = TpmTransport::None;
+
+// Set under g_tpm_lock once the chip accepted TPM2_Shutdown.
+constinit bool g_shut_down = false;
 
 /// Largest single GetRandom request. The TPM is free to return less;
 /// 32 bytes is one SHA-256 digest's worth and is what every chip
@@ -341,6 +346,9 @@ bool TransportReady()
 /// Caller holds `g_tpm_lock`.
 Result<u32> Transact(const u8* command, u32 command_length, u8* response, u32 response_capacity, u32* out_response_code)
 {
+    if (g_shut_down)
+        return Err{ErrorCode::BadState};
+
     Result<u32> read = Err{ErrorCode::NoDevice};
     if (g_transport == TpmTransport::FifoTis)
     {
@@ -452,6 +460,24 @@ void QueryCapabilitiesBoot()
     }
 }
 
+/// Did the last power-off end with TPM2_Shutdown? Logged once per boot.
+void ReportLastShutdown()
+{
+    u8 command[64];
+    u8 response[256];
+    const u32 length =
+        TpmBuildGetCapability(command, static_cast<u32>(sizeof(command)), kTpmCapTpmProperties, kTpmPtStartupClear, 1u);
+    if (length == 0u)
+        return;
+    const Result<u32> rsp = Transact(command, length, response, static_cast<u32>(sizeof(response)), nullptr);
+    TpmCapabilityProperties props{};
+    if (!rsp.has_value() || !TpmParseGetCapabilityProperties(response, rsp.value(), &props, nullptr) ||
+        !props.has_startup_clear)
+        return;
+    arch::SerialWrite((props.startup_clear & kTpmaStartupClearOrderly) != 0u ? "[tpm] last shutdown orderly=yes\n"
+                                                                             : "[tpm] last shutdown orderly=no\n");
+}
+
 /// Volatile byte-zero so compiler dead-store elimination cannot elide
 /// clearing transient secret or wire buffers off the stack.
 void ScrubBytes(void* ptr, u32 len)
@@ -502,6 +528,38 @@ bool NvTransactLocked(void* /*ctx*/, const u8* command, u32 command_length, u8* 
         return true;
     }
     return false;
+}
+
+// TpmShutdownOutcome, written by the command thread, read by the hook.
+constinit u8 g_shutdown_outcome = static_cast<u8>(TpmShutdownOutcome::Pending);
+
+void TpmShutdownThread(void*)
+{
+    u8 command[wire::kMaxCommandBytes];
+    u8 response[wire::kMaxResponseBytes];
+    const u32 length = wire::BuildShutdownClear(command, sizeof(command));
+    sync::AdaptiveMutexLock(g_tpm_lock);
+    const Result<u32> result = Transact(command, length, response, sizeof(response), nullptr);
+    g_shut_down = result.has_value();
+    sync::AdaptiveMutexUnlock(g_tpm_lock);
+    const TpmShutdownOutcome outcome =
+        result.has_value() ? TpmShutdownOutcome::Acknowledged : TpmShutdownOutcome::Failed;
+    __atomic_store_n(&g_shutdown_outcome, static_cast<u8>(outcome), __ATOMIC_RELEASE);
+}
+
+bool StartShutdownThread(void*)
+{
+    return sched::SchedCreate(&TpmShutdownThread, nullptr, "tpm-shutdown") != nullptr;
+}
+
+TpmShutdownOutcome PollShutdownThread(void*)
+{
+    return static_cast<TpmShutdownOutcome>(__atomic_load_n(&g_shutdown_outcome, __ATOMIC_ACQUIRE));
+}
+
+void SleepShutdownMs(void*, u32 ms)
+{
+    sched::SchedSleepTicks((ms + 9u) / 10u); // 100 Hz tick
 }
 
 /// `op` is any callable `Result<u64, TpmNvError>(const nv::NvTransport&, u32)`
@@ -1207,6 +1265,11 @@ bool TpmParseGetCapabilityProperties(const u8* data, u32 length, TpmCapabilityPr
         {
             parsed.firmware_version_2 = val;
         }
+        else if (prop == kTpmPtStartupClear)
+        {
+            parsed.startup_clear = val;
+            parsed.has_startup_clear = true;
+        }
     }
 
     if (r.Overflowed() || r.Remaining() != 0u)
@@ -1319,6 +1382,26 @@ bool TpmPresent()
 {
     return g_present;
 }
+
+#if !defined(DUETOS_HOST_TEST)
+void TpmShutdownPrepare(::duetos::power::ShutdownKind /*kind*/)
+{
+    if (!g_present || !TransportReady())
+        return;
+    switch (TpmShutdownRun({nullptr, &StartShutdownThread, &PollShutdownThread, &SleepShutdownMs}))
+    {
+    case TpmShutdownOutcome::Acknowledged:
+        arch::SerialWrite("[tpm] shutdown clear rc=0\n");
+        break;
+    case TpmShutdownOutcome::TimedOut:
+        arch::SerialWrite("[tpm] shutdown clear timed out; powering off anyway\n");
+        break;
+    default:
+        arch::SerialWrite("[tpm] shutdown clear failed; powering off anyway\n");
+        break;
+    }
+}
+#endif
 
 TpmIdentity TpmGetIdentity()
 {
@@ -1600,6 +1683,7 @@ void TpmInit()
     }
 
     QueryCapabilitiesBoot();
+    ReportLastShutdown();
 
     g_identity.started = true;
     g_present = true;

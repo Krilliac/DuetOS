@@ -98,6 +98,7 @@ PowerSnapshot g_snapshot = {};
 PolicyState g_policy_state = {};
 u64 g_last_acpi_reprobe_ns = 0ULL;
 u32 g_stub_polls_since_reprobe = 0u;
+u64 g_refresh_count = 0ULL; // full samples taken (g_power_lock)
 
 BatterySampleState ToPolicyBatteryState(BatteryState s)
 {
@@ -388,6 +389,7 @@ void SampleAndEvaluate(PowerSnapshot* out_snapshot, PolicyEvaluation* out_eval)
         sample.thermal_band = ev.thermal_band;
         sample.battery_band = ev.battery_band;
         g_snapshot = sample;
+        ++g_refresh_count;
     }
     if (promoted_to_live)
         KLOG_INFO("drivers/power", "ACPI power backend became live on periodic re-probe");
@@ -402,9 +404,21 @@ void SampleAndEvaluate(PowerSnapshot* out_snapshot, PolicyEvaluation* out_eval)
 
 PowerSnapshot PowerSnapshotRead()
 {
+    sync::SpinLockGuard guard(g_power_lock);
+    return g_snapshot;
+}
+
+PowerSnapshot PowerSnapshotRefresh()
+{
     PowerSnapshot sample{};
     SampleAndEvaluate(&sample, nullptr);
     return sample;
+}
+
+u64 PowerRefreshCount()
+{
+    sync::SpinLockGuard guard(g_power_lock);
+    return g_refresh_count;
 }
 
 PolicyEvaluation PowerPolicyEvaluate()

@@ -17,6 +17,9 @@
 #include <thread>
 #else
 #include "arch/x86_64/serial.h"
+#include "drivers/audio/hda_jack_inventory.h"
+#include "drivers/video/notify.h"
+#include "drivers/video/widget.h"
 #include "log/klog.h"
 #include "sched/sched.h"
 #include "sync/spinlock.h"
@@ -383,6 +386,67 @@ void LogPhase(const char* msg)
     arch::SerialWrite("\n");
 }
 
+#if !defined(DUETOS_HOST_TEST)
+constinit bool g_jack_task_started = false; // AudioLifecycleLock
+
+const char* OutputPinText(duetos::u8 codec, duetos::u8 pin)
+{
+    using drivers::audio::hda::HdaDefaultDevice;
+    drivers::audio::hda::HdaJackRecord rec{};
+    if (!drivers::audio::hda::HdaJackInventoryFindByCodecPin(codec, pin, &rec))
+        return "Sound output changed";
+    switch (rec.config.default_device)
+    {
+    case HdaDefaultDevice::HpOut:
+        return "Sound now plays through the headphones";
+    case HdaDefaultDevice::LineOut:
+        return "Sound now plays through the line output";
+    default:
+        return "Sound now plays through the speakers";
+    }
+}
+
+// Follows the headphone jack for the analog output. Started only when the
+// codec has jacks that report their state, so a machine without any (QEMU)
+// pays nothing. Task context; HdaPcmJackService takes the PCM lifecycle mutex.
+void JackFollowTask(void*)
+{
+    duetos::u32 wait_ms = drivers::audio::hda::kHdaJackIdlePollMs;
+    for (;;)
+    {
+        sched::SchedSleepTicks(wait_ms / 10u); // 100 Hz tick
+        wait_ms = drivers::audio::hda::kHdaJackIdlePollMs;
+        drivers::audio::hda::HdaPcmHandle h = drivers::audio::hda::kHdaPcmInvalidHandle;
+        if (AtomicLoadU8(&g_preferred_backend) != static_cast<duetos::u8>(AudioOutputBackend::Hda) ||
+            !PlaybackActiveSnapshot(nullptr, nullptr, &h))
+            continue;
+        const bool moved = drivers::audio::hda::HdaPcmJackService(h, time::MonotonicNs());
+        wait_ms = drivers::audio::hda::HdaPcmJackPollMs(h);
+        if (!moved)
+            continue;
+        const auto stats = drivers::audio::hda::HdaPcmGetStats(h);
+        if (!stats.has_value())
+            continue;
+        const drivers::audio::hda::HdaPcmStats& st = stats.value();
+        {
+            const auto flags = sync::SpinLockAcquire(g_mixer_lock);
+            if (g.active && g.pcm_handle == h)
+            {
+                g.codec = st.codec;
+                g.dac_node = st.converter_nid;
+                g.pin_node = st.pin_nid;
+                g.codec_routed = st.routed;
+            }
+            sync::SpinLockRelease(g_mixer_lock, flags);
+        }
+        const char* text = OutputPinText(st.codec, st.pin_nid);
+        drivers::video::CompositorLock();
+        drivers::video::NotifyShow(text);
+        drivers::video::CompositorUnlock();
+    }
+}
+#endif
+
 } // namespace
 
 ::duetos::core::Result<void> Init()
@@ -453,6 +517,11 @@ void LogPhase(const char* msg)
 
         LogPhase(st.routed ? "init complete — HdaPcm stream armed, codec routed, RUN=0"
                            : "init complete — HdaPcm stream armed, codec NOT routed, RUN=0");
+
+#if !defined(DUETOS_HOST_TEST)
+        if (st.watched_jacks != 0u && !g_jack_task_started)
+            g_jack_task_started = sched::SchedCreate(&JackFollowTask, nullptr, "audio-jack") != nullptr;
+#endif
 
         // Best-effort bring-up of the HDA capture/input stream alongside playback.
         // Controllers without input stream descriptors (ISS == 0) leave capture

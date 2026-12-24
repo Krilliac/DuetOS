@@ -61,6 +61,35 @@ int main()
     EXPECT_FALSE(wire::CommandAllowed(wire::kCcGetTime));
     EXPECT_FALSE(wire::CommandAllowed(wire::kCcGetSessionAuditDigest));
 
+    // TPM2_Shutdown (0x145) reaches the chip in exactly one form: 12 bytes,
+    // no sessions, TPM_SU_CLEAR. STATE belongs to a suspend path that does
+    // not exist, and everything else has no caller.
+    {
+        const u8 clear[12] = {0x80, 0x01, 0, 0, 0, 12, 0, 0, 0x01, 0x45, 0x00, 0x00};
+        EXPECT_TRUE(wire::CommandBytesAllowed(clear, sizeof(clear)));
+        u8 built[wire::kMaxCommandBytes] = {};
+        EXPECT_EQ(wire::BuildShutdownClear(built, sizeof(built)), 12u);
+        for (u32 i = 0; i < sizeof(clear); ++i)
+            EXPECT_EQ(built[i], clear[i]);
+        u32 other_accepted = 0;
+        for (u32 arg = 1; arg <= 0xFFFFu; ++arg)
+        {
+            u8 cmd[12] = {0x80, 0x01, 0, 0, 0, 12, 0, 0, 0x01, 0x45, 0, 0};
+            cmd[10] = static_cast<u8>(arg >> 8);
+            cmd[11] = static_cast<u8>(arg);
+            other_accepted += wire::CommandBytesAllowed(cmd, sizeof(cmd)) ? 1u : 0u;
+        }
+        EXPECT_EQ(other_accepted, 0u);
+        EXPECT_FALSE(wire::CommandBytesAllowed(clear, 11u)); // truncated argument
+        EXPECT_FALSE(wire::CommandBytesAllowed(clear, 10u)); // no argument
+        const u8 trailing[13] = {0x80, 0x01, 0, 0, 0, 13, 0, 0, 0x01, 0x45, 0x00, 0x00, 0x01};
+        EXPECT_FALSE(wire::CommandBytesAllowed(trailing, sizeof(trailing)));
+        u8 bad_size[12] = {0x80, 0x01, 0, 0, 0, 11, 0, 0, 0x01, 0x45, 0x00, 0x00};
+        EXPECT_FALSE(wire::CommandBytesAllowed(bad_size, sizeof(bad_size)));
+        u8 sessions[12] = {0x80, 0x02, 0, 0, 0, 12, 0, 0, 0x01, 0x45, 0x00, 0x00};
+        EXPECT_FALSE(wire::CommandBytesAllowed(sessions, sizeof(sessions)));
+    }
+
     // An unknown opcode is refused too — the list is an allow-list, not
     // a deny-list, so a command code nobody has thought about yet is
     // rejected by default rather than passed through.

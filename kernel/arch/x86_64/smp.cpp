@@ -19,6 +19,7 @@
 #include "cpu/percpu.h"
 #include "debug/probes.h"
 #include "diag/tlb_history.h"
+#include "drivers/watchdog/watchdog.h"
 #include "log/klog.h"
 #include "core/panic.h"
 #include "cpu/percpu.h"
@@ -385,7 +386,7 @@ void PanicBroadcastNmi()
 // in pause iterations; ~10k = a few ms of wall time on TCG, plenty
 // for LAPIC NMI delivery + handler entry but bounded enough that a
 // non-LAPIC / dropped-IPI case still completes the dump.
-u32 PanicWaitPeersHalt(u64 spin_budget)
+static u32 WaitPeersHalt(u64 spin_budget)
 {
     if (!LapicIsReady() || g_cpus_online <= 1)
     {
@@ -418,6 +419,15 @@ u32 PanicWaitPeersHalt(u64 spin_budget)
             asm volatile("pause" ::: "memory");
         }
     }
+    return acked;
+}
+
+u32 PanicWaitPeersHalt(u64 spin_budget)
+{
+    const u32 acked = WaitPeersHalt(spin_budget);
+    // Every panic path comes through here. Nobody pets the chipset watchdog
+    // from now on, and it must not reset the machine during the dump.
+    drivers::watchdog::WatchdogPause();
     return acked;
 }
 

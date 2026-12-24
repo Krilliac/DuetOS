@@ -93,7 +93,7 @@ its own status line), the refusal logs at DEBUG and nothing changes. A
 login landing after the snapshot survives the same way (`log out refused:
 session changed; nothing ended`). With no session open the gate goes up
 (GUI) and nothing is ended. `LoginLock` (quick-launch lock, menu LOCK,
-idle auto-lock) and shell `logout` (`LoginReopenGate`) raise the GUI gate
+idle auto-lock, [lid close](../drivers/Power-Management.md#laptop-power-events)) and shell `logout` (`LoginReopenGate`) raise the GUI gate
 too, on the desktop for the same reason and in text mode because the
 console there holds what the session typed and read: the TTY form is only
 appended to that console, so the locked session stayed readable

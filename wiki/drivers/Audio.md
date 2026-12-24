@@ -249,6 +249,25 @@ the clock, so a program that waits for "buffer done" goes on.
 - `kernel/drivers/audio/hda_hdmi.{h,cpp}` & `hda.{h,cpp}` add fail-closed ELD v2 parsing (CEA-861 SADs, speaker allocation, monitor name, HDMI/DP port ID), Digital Converter (`DIG1/2/3`) & CEA-861 Audio InfoFrame (`0x84`) checksummed packet builders, 2.0/5.1/7.1 channel slot mapping, unsolicited `PD`/`ELDV` pin-sense handling, and a fixed-point PCM format converter (`S16`/`S24_3LE`/`S32`), ITU-R BS.775 5.1/7.1-to-stereo downmixer, and Linear/Cubic-Hermite resampler (`44.1kHz <-> 48kHz/96kHz`).
 - `kernel/drivers/usb/usb_audio.{h,cpp}` adds UAC 2.0 `CS_SAM_FREQ_CONTROL` (`CUR`/`RANGE`), `CS_CLOCK_VALID_CONTROL`, Feature Unit Q8.8 volume/mute codecs, and `UsbAudioIsochPacer` (`10.14` FS / `16.16` HS feedback drift tracking) (`test_hda_hdmi_uac2_wave24`).
 
+## Headphone Jack Switching
+
+- Opening the analog playback stream turns on unsolicited events for every
+  headphone, line-out and speaker pin that reports presence detect
+  (`HdaEnableJackEvents`, tag = pin node id). The controller forwards them
+  only with `GCTL.UNSOL` set: `BringUp` sets it once CORB/RIRB run, and it is
+  cleared again when verbs fall back to the immediate command registers.
+- `HdaPcmJackService` drains the events, re-reads the jacks on an event and
+  every 2 s (for codecs that send none), waits 200 ms for the contact to
+  settle, programs the route to the better pin and then mutes and switches
+  off the old one. If a verb times out the old route is put back and the
+  switch is tried again after 10 s.
+- The `audio-jack` task in `audio_backend.cpp` calls it every 250 ms while
+  sound plays or a switch waits to settle, otherwise once a second
+  (`HdaPcmJackPollMs`), and shows a notification. It starts only when the codec has such jacks, and it leaves
+  HDMI and USB output alone.
+- Proven with a scripted ALC887 in `tests/host/test_hda_audible_path.cpp`.
+  QEMU's codec has no presence detect, so the switch is unproven on a PC.
+
 ## USB Audio Isochronous Playback (`usb_audio_isoch.{h,cpp}`)
 
 - `kernel/drivers/usb/usb_audio_isoch.{h,cpp}` drives the primary USB Audio device's isochronous OUT endpoint over xHCI (`xhci_isoch.cpp`) using three 10 ms batches filled from `UsbAudioIsochFillPacket` (backed by `UsbAudioIsochPacer` for 44.1 / 48 / 96 kHz cadence, emitting zero-padded silence on PCM ring underrun).

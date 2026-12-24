@@ -396,6 +396,53 @@ void PciConfigWrite32(DeviceAddress addr, u8 offset, u32 value)
     PciConfigWrite32LockHeld(addr, offset, value);
 }
 
+u32 PciConfigReadSized(DeviceAddress addr, u8 offset, u8 width)
+{
+    sync::SpinLockGuard guard(g_pci_config_lock);
+    const EcamWindow* win = FindEcamWindow(0u, addr.bus);
+    if (win != nullptr)
+    {
+        const auto at = win->virt + detail::EcamByteOffset(win->start_bus, addr, offset);
+        if (width == 1u)
+            return *reinterpret_cast<const volatile u8*>(at);
+        if (width == 2u)
+            return *reinterpret_cast<const volatile u16*>(at);
+        return *reinterpret_cast<const volatile u32*>(at);
+    }
+    arch::Outl(kConfigAddressPort, MakeAddress(addr, offset));
+    const u16 port = static_cast<u16>(kConfigDataPort + (offset & 3u));
+    if (width == 1u)
+        return arch::Inb(port);
+    return width == 2u ? arch::Inw(port) : arch::Inl(port);
+}
+
+void PciConfigWriteSized(DeviceAddress addr, u8 offset, u8 width, u32 value)
+{
+    if (RefuseForbiddenConfigWrite(addr, offset))
+        return;
+    sync::SpinLockGuard guard(g_pci_config_lock);
+    const EcamWindow* win = FindEcamWindow(0u, addr.bus);
+    if (win != nullptr)
+    {
+        const auto at = win->virt + detail::EcamByteOffset(win->start_bus, addr, offset);
+        if (width == 1u)
+            *reinterpret_cast<volatile u8*>(at) = static_cast<u8>(value);
+        else if (width == 2u)
+            *reinterpret_cast<volatile u16*>(at) = static_cast<u16>(value);
+        else
+            *reinterpret_cast<volatile u32*>(at) = value;
+        return;
+    }
+    arch::Outl(kConfigAddressPort, MakeAddress(addr, offset));
+    const u16 port = static_cast<u16>(kConfigDataPort + (offset & 3u));
+    if (width == 1u)
+        arch::Outb(port, static_cast<u8>(value));
+    else if (width == 2u)
+        arch::Outw(port, static_cast<u16>(value));
+    else
+        arch::Outl(port, value);
+}
+
 u32 PciConfigReadExt32(DeviceAddress addr, u16 offset)
 {
     sync::SpinLockGuard guard(g_pci_config_lock);

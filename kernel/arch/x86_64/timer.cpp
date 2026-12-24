@@ -16,6 +16,7 @@
 #include "debug/probes.h"
 #include "diag/boot_observe.h"
 #include "diag/fix_journal.h"
+#include "drivers/watchdog/watchdog.h"
 #include "core/boot_optins.h"
 #include "log/klog.h"
 #include "sched/sched.h"
@@ -116,6 +117,9 @@ void TimerHandler()
     // itself internally when the PMU is unavailable. Done on EVERY
     // CPU (the pet counter is global, so any live CPU keeps it fed).
     NmiWatchdogPet();
+    // The chipset watchdog (watchdog=1) is reloaded from here while khungtask
+    // still reports; one load when it is off.
+    drivers::watchdog::WatchdogTick();
 
     // THIS HANDLER RUNS ON EVERY CPU, not just the BSP.
     // `LapicTimerStartOnCurrent` arms each AP's LAPIC timer LVT with

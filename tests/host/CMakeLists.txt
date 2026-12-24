@@ -15261,6 +15261,60 @@ foreach(interrupt_test shell_local_interrupt serial_input_interrupt shell_pipeli
     target_sources(test_${interrupt_test} PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/shell/shell_depth.cpp")
 endforeach()
 
+# Lane b1-power-audio: power snapshot cache, power events, chipset watchdog.
+add_host_test(power_snapshot_cache)
+target_compile_definitions(test_power_snapshot_cache PRIVATE DUETOS_HOST_TEST=1)
+target_sources(test_power_snapshot_cache PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/power/power.cpp")
+target_link_libraries(test_power_snapshot_cache PRIVATE Threads::Threads)
+add_host_test(power_event_actions)
+target_compile_definitions(test_power_event_actions PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_hda_audible_path
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/audio/hda.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/audio/hda_hdmi.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/audio/hda_pcm.cpp"
+)
+target_link_libraries(test_hda_audible_path PRIVATE Threads::Threads)
+add_host_test(chipset_watchdog)
+target_compile_definitions(test_chipset_watchdog PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(chipset_watchdog drivers/watchdog/watchdog.cpp "bool FindHardware" cw_find_hardware)
+fuvm_extract_span(chipset_watchdog drivers/watchdog/watchdog.cpp "enum State : u32" "};" cw_state_enum)
+host_kernel_function(chipset_watchdog drivers/watchdog/watchdog.cpp "void ReloadNote" cw_reload_note)
+host_kernel_function(chipset_watchdog drivers/watchdog/watchdog.cpp "u64 ReadMaxReloadGapMs" cw_read_gap)
+host_kernel_function(chipset_watchdog drivers/watchdog/watchdog.cpp "void WatchdogPanicDone" cw_panic_done)
+host_kernel_function(chipset_watchdog drivers/watchdog/watchdog.cpp "void WatchdogTick" cw_tick)
+host_kernel_function(chipset_watchdog drivers/watchdog/watchdog.cpp "bool Arm" cw_arm)
+host_kernel_function(chipset_watchdog drivers/watchdog/watchdog.cpp "power::SuspendVerdict SuspendPrepare" cw_suspend_prepare)
+host_kernel_function(chipset_watchdog drivers/watchdog/watchdog.cpp "void SuspendResume" cw_suspend_resume)
+host_kernel_function(chipset_watchdog drivers/watchdog/watchdog.cpp "void WatchdogInit" cw_init)
+host_kernel_function(chipset_watchdog drivers/watchdog/watchdog.cpp "void WatchdogPet" cw_pet)
+host_kernel_function(chipset_watchdog drivers/watchdog/watchdog.cpp "void WatchdogDisarm" cw_disarm)
+host_kernel_function(chipset_watchdog drivers/watchdog/watchdog.cpp "void WatchdogPause" cw_pause)
+add_host_test(lid_lock)
+host_kernel_function(lid_lock env/power_actions.cpp "bool LockForLid" ll_lock_for_lid)
+add_host_test(tpm_after_shutdown)
+target_compile_definitions(test_tpm_after_shutdown PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(tpm_after_shutdown drivers/tpm/tpm.cpp "Result<u32> Transact" tas_transact)
+host_kernel_function(tpm_after_shutdown drivers/tpm/tpm.cpp "void TpmShutdownThread" tas_shutdown_thread)
+# The TCO's bases from the LPC bridge are believed only when they fit the machine.
+add_host_test(watchdog_map_tco)
+fuvm_extract_span(watchdog_map_tco drivers/watchdog/watchdog.cpp "constexpr u8 kPciCommand" "// from PMBASE\n" wmt_constants)
+host_kernel_function(watchdog_map_tco drivers/watchdog/watchdog.cpp "bool MapTco" wmt_map_tco)
+# A power button press is judged by when it happened, not by when it is drained.
+add_host_test(power_button_wake)
+host_kernel_function(power_button_wake env/power_actions.cpp "void NoteWakePass" pbw_note_wake)
+host_kernel_function(power_button_wake env/power_actions.cpp "power::SuspendVerdict SleepBegins" pbw_sleep_begins)
+host_kernel_function(power_button_wake env/power_actions.cpp "void SleepEnded" pbw_sleep_ended)
+host_kernel_function(power_button_wake env/power_actions.cpp "void PowerButtonPressed" pbw_pressed)
+# Sleep hooks registered from several tasks at once all land in the table.
+add_host_test(suspend_register_race)
+target_link_libraries(test_suspend_register_race PRIVATE Threads::Threads)
+fuvm_extract_span(suspend_register_race power/suspend.cpp "constexpr u32 kMaxParticipants" "constinit u32 g_veto_count = 0;\n" srr_tables)
+host_kernel_function(suspend_register_race power/suspend.cpp "bool PowerSuspendRegister" srr_register)
+if(NOT MSVC)
+    add_test(NAME watchdog_smoke_time_limit COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/../../tools/test/test-watchdog-smoke-time-limit.py")
+endif()
 # c-msi: msi.dll's portable core against packages generated at build time.
 set(_msi_fixture_dir "${CMAKE_CURRENT_BINARY_DIR}/msi_fixture")
 add_custom_command(

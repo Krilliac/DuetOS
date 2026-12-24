@@ -3,6 +3,7 @@
 #include "drivers/tpm/tpm_crb.h"
 #include "drivers/tpm/tpm_nv.h"
 #include "drivers/tpm/tpm_seal.h"
+#include "power/shutdown.h"
 #include "util/result.h"
 #include "util/types.h"
 
@@ -88,6 +89,8 @@ inline constexpr u32 kTpmPtManufacturer = 0x00000105u;
 inline constexpr u32 kTpmPtVendorString1 = 0x00000106u;
 inline constexpr u32 kTpmPtFirmwareVersion1 = 0x0000010Bu;
 inline constexpr u32 kTpmPtFirmwareVersion2 = 0x0000010Cu;
+inline constexpr u32 kTpmPtStartupClear = 0x00000201u;    // TPMA_STARTUP_CLEAR
+inline constexpr u32 kTpmaStartupClearOrderly = 1u << 31; // a TPM2_Shutdown preceded this TPM2_Startup
 
 // Hash algorithm IDs for TPM_CAP_PCRS bank decoding.
 inline constexpr u16 kTpmAlgSha1 = 0x0004u;
@@ -154,6 +157,8 @@ struct TpmCapabilityProperties
     u32 firmware_version_2 = 0u;
     bool has_manufacturer = false;
     bool has_firmware_version = false;
+    bool has_startup_clear = false;
+    u32 startup_clear = 0u; // TPMA_STARTUP_CLEAR bits
     u32 property_count = 0u;
 };
 
@@ -241,6 +246,12 @@ void TpmInit();
 /// A chip that answered the bus but failed startup is NOT present for
 /// the purposes of sealing, and reports so rather than half-working.
 bool TpmPresent();
+
+/// Shutdown hook (power/shutdown.h, ControllerOff phase, after the disks): send
+/// TPM2_Shutdown(CLEAR) and wait at most kTpmShutdownLimitMs for the answer.
+/// Afterwards every other command is refused, because one more command would
+/// undo the clean state. Registered only when a TPM is present.
+void TpmShutdownPrepare(::duetos::power::ShutdownKind kind);
 
 /// Identity as read at probe. Zeroed when `TpmPresent()` is false.
 TpmIdentity TpmGetIdentity();

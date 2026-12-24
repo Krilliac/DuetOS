@@ -21119,6 +21119,26 @@ Ruled out:
   each other without a pause. Also ruled out: reading the event sequence
   before the refused query, whose own signal would then end the sleep at once.
 
+### Laptop power, headphone jack, TPM shutdown and chipset watchdog (2026-12-21, b1-power-audio)
+
+- **UI reads never run ACPI methods:** `PowerSnapshotRead` copies the last sample; env-monitor is the only periodic sampler, and shell commands ask for a fresh one with `PowerSnapshotRefresh`.
+- **Headphone switch programs the new pin first:** the old pin is muted only after every required verb on the new route was answered, so a codec that stops answering leaves the sound where it was. A 2 s re-sense covers codecs without unsolicited events.
+- **TPM allow-list gained `TPM2_Shutdown`, CLEAR only:** `CommandBytesAllowed` checks the whole 12-byte command. `TPM_SU_STATE` stays refused because no resume path restores the PCRs. The command runs on its own thread and the power-off waits at most 1 s for it.
+- **Watchdog is opt-in; a panic holds it for the dump and then lets it run (2026-12-24):** every ending of the panic path calls `WatchdogPanicDone`, which starts one full countdown, so a kernel that panics, or notices its own hang and panics, is reset 64 s after its dump and an A/B slot falls back. `panic_wait=gdb` keeps the hold. This replaces "a panic is not reset" of 2026-12-21. The panic screen's endless wait for a key is therefore a step of its own (`BsodWaitForKey`) after all of these; inside `BsodRender` it hid them on every machine with a screen.
+- **`khungtask` says the machine is alive, the tick interrupt reloads (2026-12-24):** the report must come from a task that cannot block, so not from the heartbeat. While that report is at most 1500 ticks old the timer interrupt reloads the timer every 16 ticks. Counting both in ticks takes the tick rate out of the margin: a starved VM whose ticks come 20 times late is not reset. `watchdog:max_reload_gap_ms` shows the longest gap.
+- **The watchdog's state says "off" only while the timer is certainly stopped (2026-12-23):** a panic or a debugger stop in the middle of a start or a stop still holds it.
+- **One way from a power button to a power-off (2026-12-23):** `PowerButtonPressed` serves the fixed and the `PNP0C0C` button, asks for no session and ends in `KernelHalt`. A press during a sleep transition belongs to the wake, and so does one within 3 s of env-monitor's first pass after it; a press that was waiting when the sleep ended is dropped (2026-12-24: the press is judged by when it happened, not by when it is drained).
+
+Rejected:
+- Sampling the battery from the taskbar with a time limit: the first compose after the limit would still run AML under the compositor lock.
+- Polling the TPM with a shorter transport timeout instead of a thread: another task may hold the TPM lock, and the TIS waits are shared with commands that need seconds.
+- Petting the watchdog from the timer interrupt without a condition: a machine whose threads are all stuck would still look alive. Hence the limit on the age of `khungtask`'s report.
+- A longer countdown instead (the TCO allows 613 s a stage): every real hang would wait as long, and the margin would still depend on the tick rate.
+- Leaving a panicked machine halted because "the dump matters more than the restart": the dump is out when the panic ends, and the NMI watchdog turns most hangs into a panic well before 64 s, so the chipset timer would hardly ever fire.
+- A hook table so that `arch/` and `diag/` need not include the driver's header for the hold, the tick and the panic ending: it puts writable function pointers on the panic and tick paths, and `traps.cpp` already includes `drivers/iommu/vtd.h`.
+- Petting it at the end of each heartbeat, "after its checks ran": the heartbeat reads block devices without a time limit, so one wedged USB stick would reset a working machine, and a slow first beat could do the same during a long boot.
+- Telling a wake press from a shutdown press by the Notify value alone (`0x02` against `0x80`): firmware does not keep to it.
+
 ### msi.dll installs per user, with the caller's rights, or not at all (2026-12-21, c-msi)
 
 - **Decision:** `msi.dll` is ordinary user-mode code over `kernel32` / `advapi32`. It plans the whole package first and refuses it if any part is machine-wide, has a side effect it does not implement, or leaves the user's profile. `ProgramFilesFolder` maps to `AppData\Local\Programs`. It never overwrites an existing file, registry value or `Uninstall` entry; the product code is the package's own claim, so only an entry carrying msi.dll's `LocalPackage` mark counts as its own. That holds because no package may write below the `Uninstall` key, not even into its own entry; an uninstall removes the entry whole, with what the program added to it. Tables are checked against an allow-list, and a formatted text may only use properties the package defines. The cached package and `Uninstall` entry are written first and committed last.

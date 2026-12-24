@@ -128,6 +128,24 @@ void NvmeShutdownPrepare(power::ShutdownKind)
 void AhciShutdownPrepare(power::ShutdownKind) {}
 } // namespace duetos::drivers::storage
 
+namespace duetos::drivers::tpm
+{
+bool TpmPresent()
+{
+    return false;
+}
+void TpmShutdownPrepare(power::ShutdownKind) {}
+} // namespace duetos::drivers::tpm
+
+namespace duetos::drivers::watchdog
+{
+bool WatchdogRequested()
+{
+    return false;
+}
+void WatchdogDisarm() {}
+} // namespace duetos::drivers::watchdog
+
 // The registry itself has its own test (test_power_shutdown.cpp): record the
 // platform's table and run it by phase, once per case.
 namespace duetos::power

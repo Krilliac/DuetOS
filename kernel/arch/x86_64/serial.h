@@ -73,8 +73,9 @@ void SerialCom2WriteByte(u8 byte);
 /// Used by the GDB stub's stop loop to pump bytes from the
 /// remote debugger. Readiness is SerialLsrRxReady, so with no
 /// COM2 (LSR reads 0xFF) this keeps waiting instead of
-/// returning 0xFF junk.
-u8 SerialCom2ReadByteBlocking();
+/// returning 0xFF junk. `on_wait`, if given, runs once per 2^20 empty
+/// polls (about once a second or slower) while the wait lasts.
+u8 SerialCom2ReadByteBlocking(void (*on_wait)() = nullptr);
 
 /// Non-blocking COM2 read. Returns the byte in the low 8 bits,
 /// or -1 if the RBR is empty or no UART answers (see

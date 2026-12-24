@@ -26,6 +26,9 @@
 #          SF_BOOT_TIMEOUT         secs to reach "[acpi/sci] armed" (default 180)
 #          SF_PRESS_SECS           secs to keep pressing the button (default 30)
 #          SF_SHUTDOWN_TIMEOUT     secs from the press to QEMU shutdown (default 90)
+#          DUETOS_TPM=1            boot with swtpm (tools/qemu/run.sh) and also
+#                                  require the TPM to accept TPM2_Shutdown(CLEAR)
+#          SF_TPM_LINE             the TPM line to require instead of that one
 #          SF_LOG                  guest log path (default: mktemp)
 # Exit:    0 PASS, 1 FAIL, 2 setup problem.
 # Quick analysis:
@@ -37,8 +40,10 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 PRESET="${DUETOS_PRESET:-x86_64-debug}"
 BUILD_DIR="${REPO_ROOT}/build/${PRESET}"
 ISO="${BUILD_DIR}/duetos.iso"
-# Every hook that the kernel registers must have run.
-HOOK_COUNT="$(grep -cE '^ *PowerShutdownRegister\("' "${REPO_ROOT}/kernel/power/shutdown_hooks.cpp")" || {
+# Every hook that the kernel registers must have run. The ones behind an `if`
+# (indented further: a TPM, watchdog=1) are not registered on this machine;
+# DUETOS_TPM=1 adds the TPM's.
+HOOK_COUNT="$(grep -cE '^    PowerShutdownRegister\("' "${REPO_ROOT}/kernel/power/shutdown_hooks.cpp")" || {
     echo "[shutdown-smoke] SETUP: no shutdown hooks found in kernel/power/shutdown_hooks.cpp" >&2
     exit 2
 }
@@ -138,6 +143,11 @@ say "guest powered off ~${waited}s after the button"
 
 # 4. Every step present, once, in order, before the S5 attempt.
 line_of() { grep -nF -- "$1" "${LOG}" | head -n 1 | cut -d: -f1; }
+tpm_steps=()
+if [[ "${DUETOS_TPM:-0}" != "0" ]]; then
+    tpm_steps=("${SF_TPM_LINE:-[tpm] shutdown clear rc=0}")
+    HOOK_COUNT=$((HOOK_COUNT + 1))
+fi
 prev=0
 for step in \
     "[env/sci] power button -> ACPI shutdown" \
@@ -146,6 +156,7 @@ for step in \
     "[shutdown] fat32-clean clean=" \
     "[nvme] shutdown-notify ctrl=0 shst=2" \
     "[ahci] shutdown quiesce ports=" \
+    ${tpm_steps[@]+"${tpm_steps[@]}"} \
     "[shutdown] prepare done hooks=${HOOK_COUNT}" \
     "shutdown requested"; do
     n="$(line_of "${step}")"

@@ -1217,13 +1217,12 @@ and fibers have all landed — see [PE Loader](../subsystems/PE-Loader.md),
   default-deny (veto any PCI function no participant claims). PROOF:
   `s3-cycle-smoke.sh` with the veto removed still resumes, and the device
   works after wake.
-- **TPM2_Shutdown(CLEAR) on reboot / power-off:** no shutdown hook sends
-  it, so every reboot and halt counts as a disorderly shutdown for the
-  TPM's dictionary-attack accounting. Needs `kCcShutdown` on the
-  `tpm_wire.h` allow-list and a `ControllerOff` hook in
-  `power/shutdown_hooks.cpp`. PROOF: a swtpm QEMU boot whose
-  `[shutdown] prepare done` is preceded by a successful TPM2_Shutdown
-  response.
+- **Chipset watchdog, default and coverage:** `watchdog=1` works on QEMU's
+  i6300ESB and q35 TCO. Remaining: a soak that reads `watchdog:max_reload_gap_ms`,
+  then on by default for A/B update boots; arming before the heartbeat
+  starts; a bounded hold for the TCO while a panic writes its dump; the SMI
+  handlers of real firmware; the TCO of Intel chipsets after ICH9 and AMD's
+  SP5100 TCO. See [Hardware Watchdog](../drivers/Watchdog.md).
 - **CPU power management — silicon proof and defaults:** P-state selection
   (`cpufreq=tune`), HWP / CPPC with an energy preference (`cpufreq=auto`) and
   C1 / C1E / C6 idle selection with wake by store are in tree. Remaining: a
@@ -1234,9 +1233,10 @@ and fibers have all landed — see [PE Loader](../subsystems/PE-Loader.md),
   longer than 10 ms.
 - **Full-disk encryption (residual):** block-layer FDE volume integration
   (kernel CRB/AES-256-GCM policy tier landed in `tpm_crb_fde.{h,cpp}`).
-- **Measured boot (residual):** nothing has run against a physical TPM/swtpm,
-  and the TPM owner auth is empty, so another OS can undefine NV `0x018D0E02`
-  (the baseline epoch counter). The cmdline `tpm.baseline=seal` no longer
+- **Measured boot (residual):** the sealed baseline has not run against swtpm,
+  and nothing has run against a physical TPM, `TPM2_Shutdown(CLEAR)` at
+  power-off included (that one passes on swtpm). The TPM owner auth is empty,
+  so another OS can undefine NV `0x018D0E02` (the baseline epoch counter). The cmdline `tpm.baseline=seal` no longer
   re-provisions over an existing counter; the re-seal is `tpm baseline reseal
   confirm` (admin, local console, password retyped on the hardware keyboard).
 - **Secure Boot chain verification.**

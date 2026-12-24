@@ -65,7 +65,10 @@ namespace
 // Participant tables. Small fixed arrays rather than a linked list:
 // registration happens once at boot from a handful of call sites, and
 // a kernel allocation in this path would be one more thing that can
-// fail at the worst moment.
+// fail at the worst moment. Those call sites are on several tasks (boot,
+// i2c-hid, heartbeat, env-monitor), so PowerSuspendRegister is lock-free:
+// `name` claims a slot, `resume` marks it filled, and g_participant_count
+// covers only filled slots. The suspend path reads [0, count).
 constexpr u32 kMaxParticipants = 16;
 constexpr u32 kMaxVetoes = 16;
 
@@ -378,13 +381,40 @@ bool PowerSuspendRegister(const char* name, SuspendVerdict (*prepare)(), void (*
 {
     if (name == nullptr || resume == nullptr)
         return false;
-    if (g_participant_count >= kMaxParticipants)
+    u32 slot = 0;
+    for (; slot < kMaxParticipants; ++slot)
+    {
+        const char* unclaimed = nullptr;
+        if (__atomic_compare_exchange_n(&g_participants[slot].name, &unclaimed, name, false, __ATOMIC_SEQ_CST,
+                                        __ATOMIC_SEQ_CST))
+            break;
+    }
+    if (slot == kMaxParticipants)
     {
         KLOG_WARN_S("power/suspend", "participant table full — driver not registered", "name", name);
         return false;
     }
-    g_participants[g_participant_count++] = Participant{name, prepare, resume};
-    return true;
+    g_participants[slot].prepare = prepare;
+    __atomic_store_n(&g_participants[slot].resume, resume, __ATOMIC_SEQ_CST);
+    // Publish filled slots in order, and return only when this one is
+    // published: the caller relies on its hooks from here on (the watchdog
+    // starts its timer next). A lower slot that another task is still filling
+    // holds this up for the few instructions that task needs.
+    for (;;)
+    {
+        u32 count = __atomic_load_n(&g_participant_count, __ATOMIC_SEQ_CST);
+        if (count > slot)
+            return true;
+        if (__atomic_load_n(&g_participants[count].resume, __ATOMIC_SEQ_CST) == nullptr)
+        {
+#if defined(__x86_64__) || defined(__i386__)
+            __builtin_ia32_pause();
+#endif
+            continue;
+        }
+        (void)__atomic_compare_exchange_n(&g_participant_count, &count, count + 1u, false, __ATOMIC_SEQ_CST,
+                                          __ATOMIC_SEQ_CST);
+    }
 }
 
 bool PowerSuspendVeto(const char* name, const char* reason, VetoScope scope)

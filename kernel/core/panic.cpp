@@ -23,6 +23,7 @@
 #include "mm/paging.h"
 #include "diag/minidump.h"
 #include "diag/panic_wait.h"
+#include "drivers/watchdog/watchdog.h"
 #include "diag/tlb_history.h"
 #include "arch/x86_64/panic_capture.h"
 
@@ -1143,6 +1144,7 @@ void Panic(const char* subsystem, const char* message)
         arch::SerialWrite(" — short-circuiting\n");
         if (duetos::diag::PanicWaitArmed())
             duetos::diag::PanicWaitForDebugger();
+        duetos::drivers::watchdog::WatchdogPanicDone();
         arch::Halt();
     }
     arch::PanicInProgressMark();
@@ -1231,8 +1233,7 @@ void Panic(const char* subsystem, const char* message)
     // that PersistToDisk call site, so panicking here AND faulting
     // through a trap both land the journal on disk.
 
-    // BSOD: fullscreen panel + 8042 reset on keypress. See
-    // PanicWithValue for the rationale.
+    // BSOD: fullscreen panel. See PanicWithValue for the rationale.
     duetos::diag::BsodRender(subsystem, message, reinterpret_cast<u64>(__builtin_return_address(0)), arch::ReadRsp(),
                              arch::ReadRbp(), 0, /*has_value=*/false);
 
@@ -1252,6 +1253,11 @@ void Panic(const char* subsystem, const char* message)
     // is for interactive / real-HW investigation only.
     if (duetos::diag::PanicWaitArmed())
         duetos::diag::PanicWaitForDebugger();
+    // The dump is out: let the chipset watchdog, if it is on, reset the
+    // machine instead of leaving it halted for good.
+    duetos::drivers::watchdog::WatchdogPanicDone();
+    // Last, because it does not return on a machine with a screen.
+    duetos::diag::BsodWaitForKey();
     arch::Halt();
 }
 
@@ -1273,6 +1279,7 @@ void PanicWithValue(const char* subsystem, const char* message, u64 value)
         arch::SerialWrite("\n  value    : ");
         arch::SerialWriteHex(value);
         arch::SerialWrite("\n  — short-circuiting\n");
+        duetos::drivers::watchdog::WatchdogPanicDone();
         arch::Halt();
     }
     arch::PanicInProgressMark();
@@ -1335,11 +1342,11 @@ void PanicWithValue(const char* subsystem, const char* message, u64 value)
     // that PersistToDisk call site, so panicking here AND faulting
     // through a trap both land the journal on disk.
 
-    // BSOD: fullscreen panel + 8042 reset on keypress. If the
-    // framebuffer is unavailable (very early boot, headless
-    // hand-off), this returns and we fall through to Halt() as
-    // before. The serial dump above is the authoritative
-    // record either way.
+    // BSOD: fullscreen panel. The wait for the key that resets the
+    // machine is BsodWaitForKey, at the very end. Neither does
+    // anything without a framebuffer (very early boot, headless
+    // hand-off). The serial dump above is the authoritative record
+    // either way.
     duetos::diag::BsodRender(subsystem, message, reinterpret_cast<u64>(__builtin_return_address(0)), arch::ReadRsp(),
                              arch::ReadRbp(), value, /*has_value=*/true);
 
@@ -1354,6 +1361,11 @@ void PanicWithValue(const char* subsystem, const char* message, u64 value)
     // is for interactive / real-HW investigation only.
     if (duetos::diag::PanicWaitArmed())
         duetos::diag::PanicWaitForDebugger();
+    // The dump is out: let the chipset watchdog, if it is on, reset the
+    // machine instead of leaving it halted for good.
+    duetos::drivers::watchdog::WatchdogPanicDone();
+    // Last, because it does not return on a machine with a screen.
+    duetos::diag::BsodWaitForKey();
     arch::Halt();
 }
 

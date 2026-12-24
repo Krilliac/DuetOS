@@ -107,45 +107,9 @@ constinit AcpiPowerEventRoutingStats g_power_routing_stats{};
 constinit AcpiPowerRouteCallbacks g_power_route_callbacks{};
 constinit bool g_power_has_custom_callbacks = false;
 
-void DefaultKernelOnBattery(u8 /*query_code*/, void*)
-{
-    AcpiBatteryReading reading{};
-    (void)AcpiReadBattery(&reading);
-}
-
-void DefaultKernelOnAc(u8 /*query_code*/, void*)
-{
-    bool online = false;
-    (void)AcpiReadAcOnline(&online);
-}
-
-void DefaultKernelOnLid(u8 /*query_code*/, void*)
-{
-    bool open = false;
-    (void)AcpiReadLid(&open);
-}
-
-void DefaultKernelOnThermal(u8 /*query_code*/, void*)
-{
-    u32 deci_k = 0u;
-    (void)AcpiReadThermalZoneDeciK(&deci_k);
-}
-
-const AcpiPowerRouteCallbacks g_default_kernel_power_callbacks{
-    &DefaultKernelOnBattery,
-    &DefaultKernelOnAc,
-    &DefaultKernelOnLid,
-    &DefaultKernelOnThermal,
-    nullptr,
-    nullptr,
-    nullptr,
-    nullptr,
-};
-
 void AcpiPowerEcEventTrampoline(const EcQueryEvent& ev, void*)
 {
-    const AcpiPowerRouteCallbacks* cbs =
-        g_power_has_custom_callbacks ? &g_power_route_callbacks : &g_default_kernel_power_callbacks;
+    const AcpiPowerRouteCallbacks* cbs = g_power_has_custom_callbacks ? &g_power_route_callbacks : nullptr;
     (void)AcpiPowerRouteEcEvent(ev, &g_power_routing_stats, cbs);
 }
 
@@ -255,6 +219,36 @@ bool AcpiReadLid(bool* open)
         return false;
     *open = (v != 0);
     return true;
+}
+
+drivers::power::PowerEventKind AcpiPowerClassifyDevice(const char* dev_path)
+{
+    using drivers::power::PowerEventKind;
+    if (dev_path == nullptr)
+        return PowerEventKind::None;
+    static const char* const kIdNames[] = {"_HID", "_CID"};
+    for (const char* leaf : kIdNames)
+    {
+        char path[80];
+        if (!MakePath(dev_path, leaf, path, sizeof(path)) || AmlNamespaceFind(path) == nullptr)
+            continue;
+        AmlValue id{};
+        if (!AmlEvaluate(path, nullptr, 0, &id).has_value())
+            continue;
+        PowerEventKind kind = PowerEventKind::None;
+        if (id.type == AmlType::Integer)
+        {
+            kind = drivers::power::PowerEventKindFromEisaId(id.integer);
+        }
+        else if (id.type == AmlType::String && id.len < sizeof(id.bytes))
+        {
+            id.bytes[id.len] = 0; // the longest id compared is 8 characters
+            kind = drivers::power::PowerEventKindFromHid(reinterpret_cast<const char*>(id.bytes));
+        }
+        if (kind != PowerEventKind::None)
+            return kind;
+    }
+    return PowerEventKind::None;
 }
 
 bool AcpiQueryPowerCapabilities(AcpiPowerCapabilities* out)

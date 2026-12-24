@@ -19,6 +19,7 @@
 #include "host_test_helper.h"
 
 #include "drivers/storage/nvme_shutdown.h"
+#include "drivers/tpm/tpm_shutdown.h"
 #include "log/klog.h"
 #include "power/shutdown.h"
 
@@ -230,6 +231,68 @@ void TestNvmeShutdownBits()
     EXPECT_EQ(NvmeShutdownBudgetMs(0xFFFFFFFFu), kNvmeShutdownCapMs);
 }
 
+// The TPM hook gives up on a chip that never answers, and the rest of the
+// shutdown still runs.
+struct FakeTpm
+{
+    u32 answer_after_polls; // 0 = never
+    duetos::drivers::tpm::TpmShutdownOutcome answer;
+    bool can_start;
+    u32 polls;
+    u64 slept_ms;
+};
+FakeTpm g_tpm{};
+duetos::drivers::tpm::TpmShutdownOutcome g_tpm_outcome{};
+
+bool FakeTpmStart(void*)
+{
+    return g_tpm.can_start;
+}
+
+duetos::drivers::tpm::TpmShutdownOutcome FakeTpmPoll(void*)
+{
+    ++g_tpm.polls;
+    if (g_tpm.answer_after_polls == 0u || g_tpm.polls < g_tpm.answer_after_polls)
+        return duetos::drivers::tpm::TpmShutdownOutcome::Pending;
+    return g_tpm.answer;
+}
+
+void FakeTpmSleep(void*, u32 ms)
+{
+    g_tpm.slept_ms += ms;
+}
+
+void TpmHook(ShutdownKind)
+{
+    g_tpm_outcome = duetos::drivers::tpm::TpmShutdownRun({nullptr, &FakeTpmStart, &FakeTpmPoll, &FakeTpmSleep});
+}
+
+duetos::drivers::tpm::TpmShutdownOutcome RunTpmHook(u32 after, duetos::drivers::tpm::TpmShutdownOutcome answer,
+                                                    bool can_start)
+{
+    PowerShutdownResetForHostTest();
+    g_trace.clear();
+    g_tpm = {after, answer, can_start, 0u, 0u};
+    PowerShutdownRegister("tpm", ShutdownPhase::ControllerOff, &TpmHook);
+    PowerShutdownRegister("ctl", ShutdownPhase::ControllerOff, &Ctl);
+    EXPECT_EQ(PowerShutdownPrepare(ShutdownKind::PowerOff), 2u);
+    EXPECT_TRUE(g_trace == "C"); // the hook after the TPM ran
+    return g_tpm_outcome;
+}
+
+void TestTpmShutdownIsBounded()
+{
+    using Outcome = duetos::drivers::tpm::TpmShutdownOutcome;
+    EXPECT_TRUE(RunTpmHook(0u, Outcome::Pending, true) == Outcome::TimedOut);
+    EXPECT_EQ(g_tpm.slept_ms, duetos::drivers::tpm::kTpmShutdownLimitMs);
+    EXPECT_TRUE(RunTpmHook(3u, Outcome::Acknowledged, true) == Outcome::Acknowledged);
+    EXPECT_EQ(g_tpm.slept_ms, 20u);
+    EXPECT_TRUE(RunTpmHook(1u, Outcome::Failed, true) == Outcome::Failed);
+    EXPECT_TRUE(RunTpmHook(0u, Outcome::Pending, false) == Outcome::NotStarted);
+    EXPECT_EQ(g_tpm.polls, 0u);
+    PowerShutdownResetForHostTest();
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -259,5 +322,6 @@ int main()
     TestConcurrentCallerWaitsForFlush();
     TestRegistrationLimits();
     TestNvmeShutdownBits();
+    TestTpmShutdownIsBounded();
     return finish_main("power_shutdown");
 }

@@ -56,6 +56,7 @@
 #include "core/boot_cmdline.h"
 #include "core/panic.h"
 #include "drivers/iommu/vtd.h"
+#include "drivers/watchdog/watchdog.h"
 #include "log/klog.h"
 #include "util/saturating.h"
 #include "util/symbols.h"
@@ -2894,6 +2895,9 @@ extern "C" void TrapDispatch(TrapFrame* frame)
     duetos::diag::minidump::EmitMinidumpFromTrapFrame(frame, ntstatus);
 
     SerialWrite("[panic] Halting CPU.\n");
+    // As at the end of core::Panic: the dump is out, a chipset watchdog that
+    // is on may reset the machine now.
+    drivers::watchdog::WatchdogPanicDone();
     Halt();
 }
 

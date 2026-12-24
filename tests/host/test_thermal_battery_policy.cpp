@@ -138,5 +138,37 @@ int main()
         EXPECT_EQ(static_cast<int>(ev.battery_band), static_cast<int>(BatteryBand::Critical));
     }
 
+    // 4. The firmware has a battery but no readable charger state (_PSR).
+    // Discharging means "on battery" by itself; anything else stays Unknown.
+    {
+        PolicyState st{};
+        PolicyInput in{};
+        in.ac_known = false;
+        in.battery_state = BatterySampleState::Discharging;
+        const struct
+        {
+            u8 percent;
+            BatteryBand want;
+        } rows[] = {
+            {100, BatteryBand::Healthy}, {21, BatteryBand::Healthy},  {20, BatteryBand::Low},
+            {24, BatteryBand::Low},      {7, BatteryBand::Critical},  {0, BatteryBand::Critical},
+            {11, BatteryBand::Critical}, {25, BatteryBand::Healthy},  {101, BatteryBand::Unknown},
+            {5, BatteryBand::Critical},  {255, BatteryBand::Unknown},
+        };
+        for (const auto& row : rows)
+        {
+            in.battery_percent = row.percent;
+            const PolicyEvaluation ev = EvaluateThermalBatteryPolicy(&st, in);
+            EXPECT_EQ(static_cast<int>(ev.battery_band), static_cast<int>(row.want));
+        }
+        in.battery_percent = 5;
+        in.battery_state = BatterySampleState::Unknown;
+        EXPECT_EQ(static_cast<int>(EvaluateThermalBatteryPolicy(&st, in).battery_band),
+                  static_cast<int>(BatteryBand::Unknown));
+        in.battery_state = BatterySampleState::Charging;
+        EXPECT_EQ(static_cast<int>(EvaluateThermalBatteryPolicy(&st, in).battery_band),
+                  static_cast<int>(BatteryBand::Healthy));
+    }
+
     return finish_main("thermal_battery_policy");
 }
