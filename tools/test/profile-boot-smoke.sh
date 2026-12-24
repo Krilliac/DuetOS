@@ -407,6 +407,12 @@ case "${PROFILE}" in
             "[dpi_smoke] set-shared-across-dlls: PASS"
             "[dpi_smoke] set-once: PASS"
             "[ring3-dpi-smoke] PASS"
+            # A thread ends with an OpenGL context current and another takes it,
+            # in the 64-bit and the 32-bit opengl32.dll.
+            "[gl_thread_smoke] ended-thread-loses-it = PASS"
+            "[ring3-gl-thread-smoke] PASS"
+            "[pe32_gl_thread] ended-thread-loses-it = PASS"
+            "[ring3-pe32-gl-thread] PASS"
             # A DLL beside the program, whose own import of a built-in DLL is
             # not answered by a file of that name in the folder.
             "[ring3-sxs] PASS"

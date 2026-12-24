@@ -13531,6 +13531,49 @@ target_sources(
 )
 target_link_libraries(test_vk_draw_scope PRIVATE Threads::Threads)
 
+# w-gl-vk: small golden pictures. The shipping vulkan-1.dll source calls
+# DoVkCall, which drives the in-kernel ICD. Off MSVC because the DLL source uses
+# GNU attributes.
+set(VK_ICD_SOURCES
+    "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/graphics_vk.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/graphics_vk_commands.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/graphics_vk_depth.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/graphics_vk_descriptors.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/graphics_vk_misc.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/graphics_vk_raster.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/graphics_vk_shaderraster.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/graphics_vk_spirv_parse.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/graphics_vk_spirv_exec.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/graphics_vk_wsi.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/vk_depth_rt.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/util/soft_float.cpp"
+)
+if(NOT MSVC)
+    add_host_test(vulkan_program_pixels)
+    target_compile_definitions(
+        test_vulkan_program_pixels PRIVATE DUETOS_HOST_TEST=1 DUETOS_VK_REPLAY_WORK_PER_SUBMIT=0x400000
+    )
+    target_sources(
+        test_vulkan_program_pixels
+        PRIVATE ${VK_ICD_SOURCES} "${CMAKE_SOURCE_DIR}/../../kernel/syscall/syscall_vk.cpp" vulkan_1_host.c
+    )
+    set_source_files_properties(vulkan_1_host.c PROPERTIES COMPILE_OPTIONS "-w")
+    target_link_libraries(test_vulkan_program_pixels PRIVATE Threads::Threads)
+endif()
+
+# w-gl-vk: the scratch memory and the image lookups of a shaded draw are per
+# draw, not per pixel.
+add_host_test(vk_draw_arena)
+target_compile_definitions(test_vk_draw_arena PRIVATE DUETOS_HOST_TEST=1)
+target_sources(test_vk_draw_arena PRIVATE ${VK_ICD_SOURCES})
+target_link_libraries(test_vk_draw_arena PRIVATE Threads::Threads)
+
+# w-gl-vk: a command pool owns its command buffers.
+add_host_test(vk_command_pools)
+target_compile_definitions(test_vk_command_pools PRIVATE DUETOS_HOST_TEST=1)
+target_sources(test_vk_command_pools PRIVATE ${VK_ICD_SOURCES})
+target_link_libraries(test_vk_command_pools PRIVATE Threads::Threads)
+
 # s-draw-scope: the console line of a message box.
 add_host_test(win_msgbox_console)
 target_compile_definitions(test_win_msgbox_console PRIVATE DUETOS_HOST_TEST=1)
@@ -14591,9 +14634,13 @@ host_kernel_function(shell_child_wait shell/shell_dispatch.cpp "void KillPipelin
 host_kernel_function(shell_child_wait shell/shell_dispatch.cpp "bool DrainPipeToBufferOrConsole" shell_drain_pipe)
 host_kernel_function(shell_child_wait shell/shell_dispatch.cpp "void WaitForPipelineChildren" shell_wait_children)
 host_kernel_function(shell_child_wait shell/shell_dispatch.cpp "i32 ShellDrainAndWaitChild" shell_drain_and_wait)
+# w-gl-vk: both opengl32.dll builds export the OpenGL 1.1 API.
+add_test(NAME gl11_exports_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-gl11-exports-contract.py")
+
 # d-d3d: the shipping DirectX / OpenGL DLL sources compiled as C against dx_host_env.h, which replaces only their int-0x80 wrappers. Off MSVC because the sources use GNU attributes.
 if(NOT MSVC)
-    foreach(_dd3d d3d11_vk_tape gl_pixel_formats32 gl_pixel_formats64 d3d11_texture_storage d3d11_rendered_copy dx_present_crop d3d11_hidden_depth dxbc_opcodes
+    foreach(_dd3d d3d11_vk_tape gl_pixel_formats32 gl_pixel_formats64 gl_long_primitives32 gl_long_primitives64 gl_current_thread32 gl_current_thread64 gl_display_lists32 gl_display_lists64
+                   d3d11_texture_storage d3d11_rendered_copy dx_present_crop d3d11_hidden_depth dxbc_opcodes
                    dxbc_signature_link d3d11_vertex_input dxbc_predecode d3d9_depth_texture vk_clear_colour
                    d3d_odd_colours dxbc_random_programs)
         add_executable(test_${_dd3d} test_${_dd3d}.c)
@@ -14609,6 +14656,9 @@ if(NOT MSVC)
             target_link_options(test_${_dd3d} PRIVATE -fsanitize=float-cast-overflow)
         endif()
         add_test(NAME ${_dd3d} COMMAND test_${_dd3d})
+    endforeach()
+    foreach(_glt gl_current_thread32 gl_current_thread64 gl_display_lists32 gl_display_lists64)
+        target_link_libraries(test_${_glt} PRIVATE Threads::Threads)
     endforeach()
 endif()
 

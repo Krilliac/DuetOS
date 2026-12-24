@@ -162,6 +162,7 @@ the closest existing smoke before adding a new one.
 |-------|----------------|
 | `thread2_smoke`, `thread3_smoke`, `thread_stress` | `CreateThread`, `WaitForSingleObject`, thread-exit, stress |
 | `wait_smoke` (PE64), `pe32_wait` (PE32) | `WaitForMultipleObjects(Ex)`: wait-any / wait-all, consumption, abandoned mutex, close during the wait, APC alert, and that an INFINITE wait uses no CPU. Shared checks in `wait_smoke/wait_tests.h` |
+| `gl_thread_smoke` (PE64), `pe32_gl_thread` (PE32) | OpenGL contexts and threads, in the `ring3` profile: a thread ends with a context current and others take it in turn, a context in use elsewhere is refused, and a thread that draws and one that makes display lists wait for each other. Shared checks in `gl_thread_smoke/gl_thread_tests.h` |
 | `tls_smoke` | TLS slot allocation + thread-local fetch |
 | `fiber_smoke` | `CreateFiber`, `SwitchToFiber` |
 | `critsec_smoke` | `EnterCriticalSection`, `LeaveCriticalSection` |

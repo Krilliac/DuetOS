@@ -162,6 +162,7 @@
 #include "generated_stackgrow_smoke_pe.h"
 #include "generated_stackguard_smoke_pe.h"
 #include "generated_guard_smoke_pe.h"
+#include "generated_gl_thread_smoke_pe.h"
 #include "generated_dpi_smoke_pe.h"
 #include "generated_console_smoke_pe.h"
 #include "generated_critsec_smoke_pe.h"
@@ -244,6 +245,7 @@
 #include "generated_thread3_smoke_pe.h"
 #include "generated_wait_smoke_pe.h"
 #include "generated_pe32_wait_pe.h"
+#include "generated_pe32_gl_thread_pe.h"
 #include "generated_console3_smoke_pe.h"
 #include "generated_console4_smoke_pe.h"
 #include "generated_disp_smoke_pe.h"
@@ -2409,6 +2411,11 @@ constexpr PeCompatEntry kPeCompatBattery[] = {
     // (0x80000001), verifies the exception record, and confirms the
     // guard is one-shot.
     PE_COMPAT("ring3-guard-smoke", kBinGuardSmokeBytes, Always, true),
+    // OpenGL contexts and threads, 64-bit and 32-bit: a thread ends with a
+    // context current and another one takes it. Always: nothing else runs the
+    // thread-block slot, the kernel mutex and the waits of duet_gl_thread.h.
+    PE_COMPAT("ring3-gl-thread-smoke", kBinGlThreadSmokeBytes, Always, true),
+    PE_COMPAT("ring3-pe32-gl-thread", kBinPe32GlThreadBytes, Always, true),
     // Win32 DPI awareness (L09 C6): one kernel-held per-process value that
     // user32 and shcore share; a manifest-less PE starts unaware, the first
     // Set* wins, and every later Set* is refused.

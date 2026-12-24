@@ -2,6 +2,8 @@
  * on rows padded to the pixel store alignment. Same checks as the 64-bit test. */
 #include "w2a_c_check.h"
 
+#include "gl_host_threads.h"
+
 #include <stdlib.h>
 
 static void* gl32_heap_alloc(unsigned bytes)
@@ -29,5 +31,5 @@ static int gl32_bitblt(void* dc, int w, int h, const void* px)
 #undef __stdcall
 
 #define GL_TEST_NAME "gl_pixel_formats32"
-#define GL_TEST_TEXELS() (gl32_find_tex(g_cur_ctx, 1u, 0)->bgra)
+#define GL_TEST_TEXELS() (gl32_find_tex(gl32_current(), 1u, 0)->bgra)
 #include "gl_pixel_formats_checks.h"

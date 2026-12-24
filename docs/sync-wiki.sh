@@ -153,6 +153,19 @@ collect_inventory() {
                 # 2026-07-26 — macros that appear nowhere in the tree, so
                 # the published total was a permanent 0 for 60 DLLs.
                 exports=$(grep -rhoE '__declspec[[:space:]]*\([[:space:]]*dllexport[[:space:]]*\)' "$dlldir" 2>/dev/null | wc -l)
+                # The OpenGL pair keeps the exports both have in headers of
+                # userland/libs/common: follow the includes there.
+                local common="$PROJECT_ROOT/userland/libs/common" shared="" header more
+                more=$(grep -rhoE '#include "\.\./common/[^"]+"' "$dlldir" 2>/dev/null | sed 's|.*/||; s|"||' | sort -u)
+                while [ -n "$more" ]; do
+                    header=$(echo "$more" | head -1)
+                    more=$(echo "$more" | tail -n +2)
+                    case " $shared " in *" $header "*) continue ;; esac
+                    [ -f "$common/$header" ] || continue
+                    shared="$shared $header"
+                    exports=$((exports + $(grep -cE '^__declspec[[:space:]]*\([[:space:]]*dllexport' "$common/$header" || true)))
+                    more=$(printf '%s\n%s' "$more" "$(grep -oE '#include "[^"/]+"' "$common/$header" | sed 's|.*"\(.*\)"|\1|')" | sed '/^$/d')
+                done
             fi
             DLL_LIST="${DLL_LIST}${dll}|${exports}\n"
             DLL_EXPORT_TOTAL=$((DLL_EXPORT_TOTAL + exports))

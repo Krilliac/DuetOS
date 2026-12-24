@@ -206,6 +206,7 @@ declare -A APPS=(
     [stackguard_smoke]="-lkernel32 -Xlinker --stack -Xlinker 131072,4096"
     [console4_smoke]="-lkernel32"
     [guard_smoke]="-lkernel32 -lntdll"
+    [gl_thread_smoke]="-lkernel32 -lopengl32"
     [dpi_smoke]="-lkernel32"
     [msi_smoke]="-lkernel32 -ladvapi32 -lmsi"
 )

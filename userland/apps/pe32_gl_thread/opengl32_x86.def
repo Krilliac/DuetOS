@@ -1,0 +1,20 @@
+; Import names for pe32_gl_thread.exe, see pe32_wait/kernel32_x86.def.
+LIBRARY OPENGL32.dll
+EXPORTS
+    glClear@4
+    glClearColor@16
+    glColor3f@12
+    glDeleteLists@8
+    glDrawArrays@12
+    glEnableClientState@4
+    glGenLists@4
+    glGetError@0
+    glIsList@4
+    glReadPixels@28
+    glVertexPointer@16
+    glViewport@16
+    wglCreateContext@4
+    wglDeleteContext@4
+    wglGetCurrentContext@0
+    wglMakeCurrent@8
+    wglShareLists@8

@@ -319,4 +319,16 @@ static void DuetGlStoreTexel(unsigned char* p, const DuetGlLayout* l, unsigned i
         DuetGlStore(p, l->texel_size, word);
 }
 
+/* A texture as the OpenGL 1.1 queries see it. */
+typedef struct
+{
+    int width;
+    int height;
+    const unsigned int* texels; /* 0xAARRGGBB, bottom row first; null: none */
+    unsigned int min_filter;
+    unsigned int mag_filter;
+    unsigned int wrap_s;
+    unsigned int wrap_t;
+} DuetGlTextureView;
+
 #endif /* DUETOS_COMMON_DUET_GL_PIXELS_H */

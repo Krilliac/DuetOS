@@ -124,8 +124,10 @@ lifetime lock is held.
 [`KMutex`](../../kernel/ipc/kmutex.h) embeds `sched::Mutex` with the explicit
 `AbandonableUserWaitable` class and adds the handle-visible recursive contract.
 Only that class may use the result-bearing cancellable acquire APIs and
-`MutexAbandon`; its task ownership ledger lets the reaper publish an abandoned
-result and transfer the FIFO hand-off safely. These are not generic escape
+`MutexAbandon`; from its task ownership ledger an exiting thread publishes the
+abandoned result and transfers the FIFO hand-off before its thread handle is
+signalled, so that who joined the thread gets `WAIT_ABANDONED` at once (the
+reaper asks again as a safety net and finds nothing). These are not generic escape
 hatches for kernel-internal locks. See [IPC](IPC.md) for the kernel-object
 reference contract. Register a lockdep class on first use for either primitive.
 The boot self-test holds a real KMutex in a process-null worker, proves public

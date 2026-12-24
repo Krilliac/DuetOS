@@ -47,7 +47,7 @@ u32 g_spirv_step_budget_exhausted = 0;
 
 // No descriptors are bound, so every image handle the interpreter sees is
 // 0; mirror the real helpers' "no live image" results.
-bool QueryImageSize(u64, u32* out_w, u32* out_h, u32* out_d)
+bool QueryImageSize(u64, u32* out_w, u32* out_h, u32* out_d, DrawLookups*)
 {
     if (out_w != nullptr)
         *out_w = 0;
@@ -58,7 +58,7 @@ bool QueryImageSize(u64, u32* out_w, u32* out_h, u32* out_d)
     return false;
 }
 
-bool SampleImageSf32(u64, u32, u32, u32 out_rgba_sf32[4], SamplerAddressMode, SamplerAddressMode, u8)
+bool SampleImageSf32(u64, u32, u32, u32 out_rgba_sf32[4], SamplerAddressMode, SamplerAddressMode, u8, DrawLookups*)
 {
     out_rgba_sf32[0] = 0u;
     out_rgba_sf32[1] = 0u;
@@ -67,13 +67,13 @@ bool SampleImageSf32(u64, u32, u32, u32 out_rgba_sf32[4], SamplerAddressMode, Sa
     return false;
 }
 
-void FetchTexel(u64, u32, u32, u32 out_components[4])
+void FetchTexel(u64, u32, u32, u32 out_components[4], DrawLookups*)
 {
     for (u32 i = 0; i < 4u; ++i)
         out_components[i] = 0u;
 }
 
-void WriteTexel(u64, u32, u32, const u32*) {}
+void WriteTexel(u64, u32, u32, const u32*, DrawLookups*) {}
 
 SamplerAddressMode SamplerAddressModeFor(u64)
 {

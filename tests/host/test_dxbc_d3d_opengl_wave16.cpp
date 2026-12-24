@@ -12,6 +12,8 @@
 
 #include "host_test_helper.h"
 
+#include "gl_host_threads.h"
+
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>

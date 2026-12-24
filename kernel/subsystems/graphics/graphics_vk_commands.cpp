@@ -148,11 +148,45 @@ void VkDestroyCommandPool(VkDevice dev, VkCommandPool pool)
     if (pool == 0 || !HandleInRange(pool, kCmdPoolBase))
         return;
     const u64 caller = CurrentOwnerPid();
-    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
-    const u32 slot = SlotOf(pool, kCmdPoolBase);
-    if (PoolIsLiveForCaller(g_cmdpool_pool, slot, caller))
-        (void)PoolFree(g_cmdpool_pool, slot);
-    sync::SpinLockRelease(g_vk_lock, flags);
+    const u32 pool_slot = SlotOf(pool, kCmdPoolBase);
+    // The pool's command buffers go with it. Their tapes are freed outside the
+    // lock, a few at a time; the pool stays live until a whole pass finds no
+    // buffer left, so its slot cannot be handed to a new pool in between.
+    constexpr u32 kTapesPerPass = 16;
+    for (;;)
+    {
+        CmdRecord* tapes[kTapesPerPass];
+        u32 tape_count = 0;
+        bool pool_freed = false;
+        {
+            const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+            if (!PoolIsLiveForCaller(g_cmdpool_pool, pool_slot, caller))
+            {
+                sync::SpinLockRelease(g_vk_lock, flags);
+                return;
+            }
+            u32 i = 0;
+            for (; i < kPoolCapacity && tape_count < kTapesPerPass; ++i)
+            {
+                if (!PoolIsLiveForCaller(g_cmdbuf_pool, i, caller) || g_cmdbuf_data[i].pool_slot != pool_slot)
+                    continue;
+                CmdRecord* const ops = DetachCmdBufferLocked(i);
+                (void)PoolFree(g_cmdbuf_pool, i);
+                if (ops != nullptr)
+                    tapes[tape_count++] = ops;
+            }
+            if (i == kPoolCapacity)
+            {
+                (void)PoolFree(g_cmdpool_pool, pool_slot);
+                pool_freed = true;
+            }
+            sync::SpinLockRelease(g_vk_lock, flags);
+        }
+        for (u32 t = 0; t < tape_count; ++t)
+            mm::KFree(tapes[t]);
+        if (pool_freed)
+            return;
+    }
 }
 
 VkResult VkAllocateCommandBuffers(VkDevice dev, VkCommandPool pool, u32 count, VkCommandBuffer* out)
@@ -188,6 +222,7 @@ VkResult VkAllocateCommandBuffers(VkDevice dev, VkCommandPool pool, u32 count, V
         rec.op_count = 0;
         rec.op_capacity = 0;
         rec.ops = nullptr;
+        rec.pool_slot = SlotOf(pool, kCmdPoolBase);
         ++rec.generation;
         out[i] = HandleFor(kCmdBufBase, slot);
     }
@@ -299,15 +334,18 @@ VkResult VkResetCommandPool(VkDevice dev, VkCommandPool pool, u32 flags)
     if (!HandleInRange(pool, kCmdPoolBase))
         return VkResult::ErrorInitializationFailed;
     const u64 caller = CurrentOwnerPid();
+    const u32 pool_slot = SlotOf(pool, kCmdPoolBase);
     const sync::IrqFlags lflags = sync::SpinLockAcquire(g_vk_lock);
-    if (!PoolIsLiveForCaller(g_cmdpool_pool, SlotOf(pool, kCmdPoolBase), caller))
+    if (!PoolIsLiveForCaller(g_cmdpool_pool, pool_slot, caller))
     {
         sync::SpinLockRelease(g_vk_lock, lflags);
         return VkResult::ErrorInitializationFailed;
     }
     for (u32 i = 0; i < kPoolCapacity; ++i)
     {
-        if (!PoolIsLiveForCaller(g_cmdbuf_pool, i, caller))
+        // Only this pool's buffers: a program keeps buffers it recorded once in
+        // another pool than the one it resets every frame.
+        if (!PoolIsLiveForCaller(g_cmdbuf_pool, i, caller) || g_cmdbuf_data[i].pool_slot != pool_slot)
             continue;
         g_cmdbuf_data[i].state = CbState::Initial;
         g_cmdbuf_data[i].record_error = VkResult::Success;
@@ -529,18 +567,26 @@ VkResult VkCmdDrawIndexed(VkCommandBuffer cb, u32 index_count, u32 instance_coun
 
 VkResult VkCmdSetViewport(VkCommandBuffer cb, u32 first_viewport, u32 count, const VkViewport* viewports)
 {
-    (void)first_viewport;
-    (void)count;
-    (void)viewports;
-    // Recorded as state-only; the rasterizer doesn't read it yet.
+    if (count == 0 || viewports == nullptr)
+        return VkResult::ErrorInitializationFailed;
+    if (first_viewport != 0)
+        return VkResult::Success; // draws use viewport 0
+    static_assert(sizeof(VkViewportBitsDuet) == sizeof(VkViewport));
+    return VkCmdSetViewportBits(cb, __builtin_bit_cast(VkViewportBitsDuet, viewports[0]));
+}
+
+VkResult VkCmdSetViewportBits(VkCommandBuffer cb, const VkViewportBitsDuet& viewport)
+{
     CmdRecord op{};
     op.op = CmdOp::SetViewport;
+    op.viewport = viewport;
     return AppendOp(cb, op);
 }
 
 VkResult VkCmdSetScissor(VkCommandBuffer cb, u32 first_scissor, u32 count, const VkRect2D* scissors)
 {
-    (void)first_scissor;
+    if (first_scissor != 0)
+        return VkResult::Success; // draws use scissor 0
     if (count == 0 || scissors == nullptr)
     {
         CmdRecord op{};
@@ -550,6 +596,7 @@ VkResult VkCmdSetScissor(VkCommandBuffer cb, u32 first_scissor, u32 count, const
     CmdRecord op{};
     op.op = CmdOp::SetScissor;
     op.area = scissors[0]; // first scissor only — multi-scissor isn't wired
+    op.rect_count = 1;
     return AppendOp(cb, op);
 }
 
@@ -582,7 +629,7 @@ VkResult VkCmdBindVertexBuffers(VkCommandBuffer cb, u32 first_binding, u32 count
 
 VkResult VkCmdBindIndexBuffer(VkCommandBuffer cb, VkBuffer buffer, u64 offset, VkIndexType type)
 {
-    if (!HandleInRange(buffer, kBufferBase))
+    if (!HandleInRange(buffer, kBufferBase) || (type != VkIndexType::Uint16 && type != VkIndexType::Uint32))
         return VkResult::ErrorInitializationFailed;
     const u64 caller = CurrentOwnerPid();
     const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
@@ -685,8 +732,8 @@ VkResult VkCmdDispatch(VkCommandBuffer cb, u32 group_count_x, u32 group_count_y,
     return AppendOp(cb, op);
 }
 
-VkResult VkCmdCopyBufferToImage(VkCommandBuffer cb, VkBuffer src_buffer, VkImage dst_image, u64 src_offset, u32 width,
-                                u32 height)
+VkResult VkCmdCopyBufferToImageRegion(VkCommandBuffer cb, VkBuffer src_buffer, VkImage dst_image,
+                                      const VkBufferImageRegionDuet& region)
 {
     if (!HandleInRange(src_buffer, kBufferBase) || !HandleInRange(dst_image, kImageBase))
         return VkResult::ErrorInitializationFailed;
@@ -701,9 +748,12 @@ VkResult VkCmdCopyBufferToImage(VkCommandBuffer cb, VkBuffer src_buffer, VkImage
     op.op = CmdOp::CopyBufferToImage;
     op.src_buffer = src_buffer;
     op.image = dst_image;
-    op.src_offset = src_offset;
-    op.region_width = width;
-    op.region_height = height;
+    op.src_offset = region.buffer_offset;
+    op.buffer_row_length = region.buffer_row_length;
+    op.area.offset.x = region.x;
+    op.area.offset.y = region.y;
+    op.region_width = region.width;
+    op.region_height = region.height;
     return AppendOp(cb, op);
 }
 

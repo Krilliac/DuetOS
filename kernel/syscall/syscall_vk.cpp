@@ -472,6 +472,18 @@ u64 OpCmdDraw(arch::TrapFrame* frame)
     return (vk::VkCmdDraw(frame->rdx, vertex_count, 1, first_vertex, 0) == vk::VkResult::Success) ? 1 : 0;
 }
 
+u64 OpCmdDrawInstanced(arch::TrapFrame* frame)
+{
+    const u32 vertex_count = static_cast<u32>(frame->r10 >> 32);
+    const u32 first_vertex = static_cast<u32>(frame->r10 & 0xFFFFFFFFull);
+    const u32 instance_count = static_cast<u32>(frame->r8 >> 32);
+    const u32 first_instance = static_cast<u32>(frame->r8 & 0xFFFFFFFFull);
+    return (vk::VkCmdDraw(frame->rdx, vertex_count, instance_count, first_vertex, first_instance) ==
+            vk::VkResult::Success)
+               ? 1
+               : 0;
+}
+
 u64 OpCmdDispatch(arch::TrapFrame* frame)
 {
     return (vk::VkCmdDispatch(frame->rdx, static_cast<u32>(frame->r10), static_cast<u32>(frame->r8),
@@ -597,6 +609,8 @@ struct CopyBufferArgsDuet
     u64 size;
 };
 
+// One VkBufferImageCopy, reduced to what an image with one level and one layer
+// has. Every member is the program's number; the replay checks them.
 struct CopyBufferToImageArgsDuet
 {
     u64 src_buffer;
@@ -604,16 +618,12 @@ struct CopyBufferToImageArgsDuet
     u64 src_offset;
     u32 width;
     u32 height;
-};
-
-struct SetVertexInputArgsDuet
-{
-    u32 binding;
-    u32 stride_bytes;
-    u32 attribute_count;
+    u32 buffer_row_length; // texels per row in the buffer; 0 = width
+    i32 x;
+    i32 y;
     u32 pad;
-    vk::VkVertexAttributeDuet attrs[vk::kMaxVertexAttributes];
 };
+static_assert(sizeof(CopyBufferToImageArgsDuet) == 48, "argument block of kVkOpCmdCopyBufferToImage");
 
 vk::VkClearColorValue UnpackArgbClear(u32 argb)
 {
@@ -801,8 +811,8 @@ u64 OpCmdDrawIndexed(arch::TrapFrame* frame)
     const i32 vertex_offset = static_cast<i32>(static_cast<u32>(frame->r8 >> 32));
     const u32 instance_count = static_cast<u32>(frame->r8 & 0xFFFFFFFFull);
     const u32 first_instance = static_cast<u32>(frame->r9 & 0xFFFFFFFFull);
-    return (vk::VkCmdDrawIndexed(frame->rdx, index_count, instance_count ? instance_count : 1u, first_index,
-                                 vertex_offset, first_instance) == vk::VkResult::Success)
+    return (vk::VkCmdDrawIndexed(frame->rdx, index_count, instance_count, first_index, vertex_offset, first_instance) ==
+            vk::VkResult::Success)
                ? 1
                : 0;
 }
@@ -823,8 +833,10 @@ u64 OpCmdCopyBufferToImage(arch::TrapFrame* frame)
     CopyBufferToImageArgsDuet args{};
     if (frame->r10 == 0 || !mm::CopyFromUser(&args, reinterpret_cast<const void*>(frame->r10), sizeof(args)))
         return 0;
-    return (vk::VkCmdCopyBufferToImage(frame->rdx, args.src_buffer, args.dst_image, args.src_offset, args.width,
-                                       args.height) == vk::VkResult::Success)
+    const vk::VkBufferImageRegionDuet region{args.src_offset, args.buffer_row_length, args.x, args.y, args.width,
+                                             args.height};
+    return (vk::VkCmdCopyBufferToImageRegion(frame->rdx, args.src_buffer, args.dst_image, region) ==
+            vk::VkResult::Success)
                ? 1
                : 0;
 }
@@ -839,20 +851,21 @@ u64 OpCmdPipelineBarrier(arch::TrapFrame* frame)
 
 u64 OpCmdSetViewportScissor(arch::TrapFrame* frame)
 {
-    const bool is_scissor = (frame->r10 != 0);
-    const i32 x = static_cast<i32>(static_cast<u32>(frame->r8 >> 32));
-    const i32 y = static_cast<i32>(static_cast<u32>(frame->r8 & 0xFFFFFFFFull));
-    const u32 w = static_cast<u32>(frame->r9 >> 32);
-    const u32 h = static_cast<u32>(frame->r9 & 0xFFFFFFFFull);
-    if (is_scissor)
+    if (frame->r10 != 0)
     {
+        const i32 x = static_cast<i32>(static_cast<u32>(frame->r8 >> 32));
+        const i32 y = static_cast<i32>(static_cast<u32>(frame->r8 & 0xFFFFFFFFull));
+        const u32 w = static_cast<u32>(frame->r9 >> 32);
+        const u32 h = static_cast<u32>(frame->r9 & 0xFFFFFFFFull);
         const vk::VkRect2D sc{{x, y}, {w, h}};
         return (vk::VkCmdSetScissor(frame->rdx, 0, 1, &sc) == vk::VkResult::Success) ? 1 : 0;
     }
-    const vk::VkViewport vp{
-        static_cast<float>(x), static_cast<float>(y), static_cast<float>(w), static_cast<float>(h), 0.0f, 1.0f,
-    };
-    return (vk::VkCmdSetViewport(frame->rdx, 0, 1, &vp) == vk::VkResult::Success) ? 1 : 0;
+    // Six floats as their bits: any pattern is legal here, and the replay decides
+    // whether the viewport can be drawn into.
+    vk::VkViewportBitsDuet viewport{};
+    if (frame->r8 == 0 || !mm::CopyFromUser(&viewport, reinterpret_cast<const void*>(frame->r8), sizeof(viewport)))
+        return 0;
+    return (vk::VkCmdSetViewportBits(frame->rdx, viewport) == vk::VkResult::Success) ? 1 : 0;
 }
 
 u64 OpResetCommandBuffer(arch::TrapFrame* frame)
@@ -875,8 +888,10 @@ u64 OpQueueSubmitWithFence(arch::TrapFrame* frame)
     if (cb_count > 0 &&
         !mm::CopyFromUser(cbs, reinterpret_cast<const void*>(frame->r8), cb_count * sizeof(vk::VkCommandBuffer)))
         return 0;
-    return (vk::VkQueueSubmit(frame->rdx, cb_count, cb_count ? cbs : nullptr, frame->r9) == vk::VkResult::Success) ? 1
-                                                                                                                   : 0;
+    const vk::VkResult r = vk::VkQueueSubmit(frame->rdx, cb_count, cb_count ? cbs : nullptr, frame->r9);
+    // 2: the commands were cut short (work budget of the submit, or the task is
+    // being killed). The fence is signalled all the same.
+    return (r == vk::VkResult::Success) ? 1 : (r == vk::VkResult::ErrorDeviceLost) ? 2 : 0;
 }
 
 u64 OpCmdPushConstants(arch::TrapFrame* frame)
@@ -894,17 +909,21 @@ u64 OpCmdPushConstants(arch::TrapFrame* frame)
                : 0;
 }
 
-u64 OpSetVertexInputDuet(arch::TrapFrame* frame)
+u64 OpSetPipelineState(arch::TrapFrame* frame)
 {
-    SetVertexInputArgsDuet args{};
-    if (frame->r10 == 0 || !mm::CopyFromUser(&args, reinterpret_cast<const void*>(frame->r10), sizeof(args)))
+    // Fixed state of a graphics pipeline: topology, culling, depth, stencil,
+    // blending, viewport, scissor and vertex input. The block names its own size
+    // first and only grows at the end; only the current size exists. (Until
+    // 2026-12 this op took one vertex binding: that block fails the size check.)
+    const u32 size = UserLoad<u32>(frame->r10, 0u);
+    if (size != sizeof(vk::VkPipelineStateDuet))
         return 0;
-    if (args.attribute_count > vk::kMaxVertexAttributes)
-        args.attribute_count = vk::kMaxVertexAttributes;
-    const vk::VkVertexBindingDuet b{args.binding, args.stride_bytes};
-    return (vk::VkSetVertexInputDuet(frame->rdx, &b, 1u, args.attrs, args.attribute_count) == vk::VkResult::Success)
-               ? 1
-               : 0;
+    vk::VkPipelineStateDuet state{};
+    if (!mm::CopyFromUser(&state, reinterpret_cast<const void*>(frame->r10), sizeof(state)))
+        return 0;
+    // The program may have changed the block between the two reads:
+    // VkSetPipelineStateDuet checks the size member of this copy again.
+    return (vk::VkSetPipelineStateDuet(frame->rdx, state) == vk::VkResult::Success) ? 1 : 0;
 }
 
 struct PresentRecycleSlot
@@ -1144,6 +1163,7 @@ void DoVkCall(arch::TrapFrame* frame)
     using ::duetos::core::kVkOpCmdDispatch;
     using ::duetos::core::kVkOpCmdDraw;
     using ::duetos::core::kVkOpCmdDrawIndexed;
+    using ::duetos::core::kVkOpCmdDrawInstanced;
     using ::duetos::core::kVkOpCmdEndRenderPass;
     using ::duetos::core::kVkOpCmdNextSubpass;
     using ::duetos::core::kVkOpCmdPipelineBarrier;
@@ -1205,7 +1225,7 @@ void DoVkCall(arch::TrapFrame* frame)
     using ::duetos::core::kVkOpResetCommandBuffer;
     using ::duetos::core::kVkOpResetCommandPool;
     using ::duetos::core::kVkOpResetFences;
-    using ::duetos::core::kVkOpSetVertexInputDuet;
+    using ::duetos::core::kVkOpSetPipelineState;
     using ::duetos::core::kVkOpUnmapMemory;
     using ::duetos::core::kVkOpUpdateDescriptorSet;
     using ::duetos::core::kVkOpUpdateDescriptorSetSampled;
@@ -1465,14 +1485,17 @@ void DoVkCall(arch::TrapFrame* frame)
     case kVkOpCmdPushConstants:
         frame->rax = OpCmdPushConstants(frame);
         return;
-    case kVkOpSetVertexInputDuet:
-        frame->rax = OpSetVertexInputDuet(frame);
+    case kVkOpSetPipelineState:
+        frame->rax = OpSetPipelineState(frame);
         return;
     case kVkOpPresentClient:
         frame->rax = OpPresentClient(frame);
         return;
     case kVkOpUpdateDescriptorSetSampled:
         frame->rax = OpUpdateDescriptorSetSampled(frame);
+        return;
+    case kVkOpCmdDrawInstanced:
+        frame->rax = OpCmdDrawInstanced(frame);
         return;
     }
     frame->rax = kVkBadOp;

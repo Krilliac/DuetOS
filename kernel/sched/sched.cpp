@@ -6002,6 +6002,12 @@ void RecordExitedTaskCpuTicksLocked(const Task* task)
     // Leaving critnest > 0 across the post-switch onto a different
     // task would silently disable preemption forever on this CPU.
     KASSERT_WITH_VALUE(cpu::CriticalNesting() == 0, "sched", "SchedExit with critnest != 0", cpu::CriticalNesting());
+    // Give up the user mutexes this thread still holds before its handle is
+    // signalled below: who waited for the thread may ask for one of them next,
+    // and must not have to wait for the reaper. Interrupts are still on, because
+    // the callbacks wake waiters and can free the last reference to a mutex. The
+    // reaper detaches the ledger again and finds it empty.
+    (void)SchedAbandonOwnedByTask(Current());
     arch::Cli();
     Task* self = Current();
     // Precondition: SchedExit runs in a dispatched task's context, so

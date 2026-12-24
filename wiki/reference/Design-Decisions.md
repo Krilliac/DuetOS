@@ -21582,6 +21582,82 @@ Ruled out:
 - Promoting an `any` denial to an `any` rule: it would open TCP and UDP from
   that host on the strength of one unrelated packet.
 
+## 2026-12-24: a Vulkan pipeline hands its fixed state to the kernel in one block (w-gl-vk)
+
+`vkCreateGraphicsPipelines` read four fields of its create info, so depth
+test, culling, blending, topology, viewport and vertex formats of a Vulkan
+program were lost with `VK_SUCCESS`. `vulkan-1.dll` now translates the create
+info into `VkPipelineStateDuet` and sends it with `kVkOpSetPipelineState`;
+binding the pipeline applies it, and its draws follow the Vulkan rules
+(viewport transform, pixel centres with the top-left rule, depth range). The
+block starts with its own size and only grows at the end. Details:
+[Vulkan ICD](../subsystems/Vulkan-ICD.md), "Pipeline fixed state".
+
+Ruled out:
+
+- One op per state (topology, cull mode, ...) recorded into the command tape
+  by the DLL at bind time: the pipeline bound last must decide, a secondary
+  buffer would need the same expansion, and each op is one more number.
+- Accepting state the rasterizer cannot draw. Wire frame, depth bias, several
+  samples, logic ops and the like fail the creation: a program can react to
+  an error, not to a wrong picture.
+- Float arithmetic on the viewport in the kernel: the six floats travel as
+  their bits and go through the soft-float helpers of the rasterizer.
+- New op numbers for what replaces an op that only `vulkan-1.dll` called. The
+  kernel and the two callers of `SYS_VK_CALL` ship in one image, and
+  `tools/test/vulkan-vk-abi.py` wants every op called: op 81 was reused for
+  the state block (the old block fails the size check), the block of op 74
+  grew at its end, the viewport half of op 76 takes a pointer. Numbers never
+  move. `kVkOpCmdDrawInstanced` (84) is new because `dx_vk.h` still sends
+  `kVkOpCmdDraw` with three arguments.
+- Falling back to the fixed-function rasterizer for such a pipeline: it reads
+  vertices as 8-byte pixel records, which a Vulkan program's are not.
+
+## 2026-12-24: who has an OpenGL context (w-gl-vk)
+
+The current context was one variable per process, so a loader thread
+redirected the drawing of the main thread. Now the handle of a thread's
+current context is in its TEB, and the context names the TEB that has it: only
+both together count, because the kernel copies the main thread's TEB for every
+new thread and uses the page of an ended thread again. While a context is
+current, its thread holds a kernel mutex of it. The code is
+`userland/libs/common/duet_gl_thread.h`, for both DLLs.
+
+Ruled out:
+
+- `TlsAlloc`: `TlsGetValue` is a system call, and `glVertex3f` asks for the
+  current context every time.
+- The owner's thread id alone, checked when another thread wants the context: a
+  thread that ends without `wglMakeCurrent(NULL, NULL)` would keep it for ever.
+  Nothing tells the DLL (stub DLLs have no `DllMain`, and a thread procedure
+  that returns sends no detach call), and asking the kernel whether a thread
+  lives needs `kCapDebug`. The kernel gives up a mutex when its owner ends.
+- The TEB field Windows uses on x64 (`glContext`, 0x1248): the kernel maps one
+  page of the TEB. The slot is the first entry of `glDispatchTable` (0x9F0),
+  which Windows also leaves to OpenGL. On i386 it is `glContext` (0xBF0).
+- One lock per object: a draw reads a program, buffers and textures. One
+  reader-writer lock per DLL, shared for draws, is never nested.
+
+## 2026-12-24: OpenGL 1.1 calls that both DLLs share are one source (w-gl-vk)
+
+`opengl32` and `opengl32_32` each lacked about 250 of the 336 functions of
+OpenGL 1.1, and not the same ones. What is the same code in both is now in
+`userland/libs/common/duet_gl11*.h`, included at the end of each DLL: it calls
+the DLL's own exported functions, so a type variant or a display list behaves
+like the plain call. A contract test holds the API list and compares both DLLs
+with it.
+
+Ruled out:
+
+- Generating the exports from a table at build time: the functions would not be
+  found by a text search, and `check-dll-def-exports.py` could not check them.
+- One OpenGL DLL source for both ABIs: the two rasterizers and object models
+  differ, and merging them is a change of its own.
+- Recording a display list as a copy of the call's arguments only: a program may
+  free its arrays and texels as soon as the call returns.
+- Playing a list with the object lock held: the commands of a list take that
+  lock themselves. A list being played is kept by a reference count.
+
 ### One pass per program launch (2026-12-21, b1-launch-time)
 
 - **DLL set:** the import-driven DLL set is used on every machine, not only under a hypervisor. The essential rows are always mapped. `dll-preload=full` restores the old behaviour for comparison.

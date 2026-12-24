@@ -267,8 +267,8 @@ it before assuming a named export is real. Page-level limits:
 | `ole32_32` | 28 | `userland/libs/ole32_32/` |
 | `ole32` | 53 | `userland/libs/ole32/` |
 | `oleaut32` | 14 | `userland/libs/oleaut32/` |
-| `opengl32_32` | 88 | `userland/libs/opengl32_32/` |
-| `opengl32` | 111 | `userland/libs/opengl32/` |
+| `opengl32_32` | 349 | `userland/libs/opengl32_32/` |
+| `opengl32` | 354 | `userland/libs/opengl32/` |
 | `powrprof` | 13 | `userland/libs/powrprof/` |
 | `psapi` | 45 | `userland/libs/psapi/` |
 | `riched32` | 2 | `userland/libs/riched32/` |

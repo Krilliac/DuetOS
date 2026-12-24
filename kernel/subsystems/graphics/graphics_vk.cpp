@@ -2579,6 +2579,169 @@ VkResult VkSetVertexInputDuet(VkPipeline pipe, const VkVertexBindingDuet* bindin
     return VkResult::Success;
 }
 
+namespace
+{
+
+bool StencilFaceSupported(const VkPipelineStencilFaceDuet& f)
+{
+    return vk_depth::IsValidStencilOp(f.fail_op) && vk_depth::IsValidStencilOp(f.pass_op) &&
+           vk_depth::IsValidStencilOp(f.depth_fail_op) && f.compare_op <= 7u;
+}
+
+// Every number that the replay later uses without looking again.
+bool PipelineStateSupported(const VkPipelineStateDuet& s)
+{
+    if (s.size != sizeof(VkPipelineStateDuet) || (s.flags & ~kPipelineKnownFlags) != 0u)
+        return false;
+    // Triangle list, strip, fan. Points and lines have no shader rasterizer yet.
+    if (s.topology < 3u || s.topology > 5u)
+        return false;
+    if ((s.flags & kPipelinePrimitiveRestart) != 0u && s.topology == 3u)
+        return false;
+    if (s.cull_mode > 3u || s.front_face > 1u)
+        return false;
+    if ((s.flags & kPipelineDepthTest) != 0u && s.depth_compare > 7u)
+        return false;
+    if ((s.flags & kPipelineStencilTest) != 0u &&
+        (!StencilFaceSupported(s.stencil_front) || !StencilFaceSupported(s.stencil_back)))
+        return false;
+    if ((s.flags & kPipelineBlend) != 0u &&
+        (!vk_depth::IsValidBlendFactor(s.src_color_factor) || !vk_depth::IsValidBlendFactor(s.dst_color_factor) ||
+         !vk_depth::IsValidBlendFactor(s.src_alpha_factor) || !vk_depth::IsValidBlendFactor(s.dst_alpha_factor) ||
+         !vk_depth::IsValidBlendOp(s.color_blend_op) || !vk_depth::IsValidBlendOp(s.alpha_blend_op)))
+        return false;
+    if (s.color_write_mask > 0xFu)
+        return false;
+    if ((s.flags & (kPipelineDynamicViewport | kPipelineRasterDiscard)) == 0u && !ViewportDrawable(s.viewport))
+        return false;
+    if (s.binding_count > kMaxVertexBindings || s.attribute_count > kMaxVertexAttributes)
+        return false;
+    for (u32 i = 0; i < s.binding_count; ++i)
+    {
+        if (s.bindings[i].binding >= RasterState::kMaxVbBindings || s.bindings[i].input_rate > 1u)
+            return false;
+    }
+    for (u32 i = 0; i < s.attribute_count; ++i)
+    {
+        VkVertexAttributeDuet unused{};
+        if (s.attributes[i].binding >= RasterState::kMaxVbBindings ||
+            !VertexFormatFromVulkan(s.attributes[i].format, &unused))
+            return false;
+    }
+    return true;
+}
+
+vk_depth::StencilOpState StencilStateFrom(const VkPipelineStencilFaceDuet& f)
+{
+    vk_depth::StencilOpState out{};
+    out.fail_op = static_cast<vk_depth::VkStencilOp>(f.fail_op);
+    out.pass_op = static_cast<vk_depth::VkStencilOp>(f.pass_op);
+    out.depth_fail_op = static_cast<vk_depth::VkStencilOp>(f.depth_fail_op);
+    out.compare_op = static_cast<vk_depth::VkCompareOp>(f.compare_op);
+    out.compare_mask = f.compare_mask;
+    out.write_mask = f.write_mask;
+    out.reference = f.reference;
+    return out;
+}
+
+void ApplyScissor(RasterState& st, const VkRect2D& rect)
+{
+    st.scissor = rect;
+    st.scissor_is_empty = (rect.extent.width == 0u || rect.extent.height == 0u);
+    st.has_scissor = !st.scissor_is_empty;
+}
+
+// Binding a pipeline with fixed state replaces all of it. `s` passed
+// PipelineStateSupported.
+void ApplyPipelineState(RasterState& st, const VkPipelineStateDuet& s)
+{
+    st.vulkan_rules = true;
+    st.raster_discard = (s.flags & kPipelineRasterDiscard) != 0u;
+    st.primitive_restart = (s.flags & kPipelinePrimitiveRestart) != 0u;
+    st.topology = s.topology;
+    st.cull_mode = s.cull_mode;
+    st.front_face = FrontFaceFromVulkan(s.front_face);
+    st.depth_test = (s.flags & kPipelineDepthTest) != 0u;
+    // As in Vulkan, nothing is written while the test is off.
+    st.depth_write = st.depth_test && (s.flags & kPipelineDepthWrite) != 0u;
+    st.depth_compare = s.depth_compare;
+    st.stencil_test = (s.flags & kPipelineStencilTest) != 0u;
+    st.stencil_front = StencilStateFrom(s.stencil_front);
+    st.stencil_back = StencilStateFrom(s.stencil_back);
+    st.blend_enable = false;
+    st.color_blend.enable = (s.flags & kPipelineBlend) != 0u;
+    st.color_blend.src_color_factor = static_cast<vk_depth::VkBlendFactor>(s.src_color_factor);
+    st.color_blend.dst_color_factor = static_cast<vk_depth::VkBlendFactor>(s.dst_color_factor);
+    st.color_blend.color_blend_op = static_cast<vk_depth::VkBlendOp>(s.color_blend_op);
+    st.color_blend.src_alpha_factor = static_cast<vk_depth::VkBlendFactor>(s.src_alpha_factor);
+    st.color_blend.dst_alpha_factor = static_cast<vk_depth::VkBlendFactor>(s.dst_alpha_factor);
+    st.color_blend.alpha_blend_op = static_cast<vk_depth::VkBlendOp>(s.alpha_blend_op);
+    st.color_blend.color_write_mask = static_cast<u8>(s.color_write_mask);
+    if ((s.flags & kPipelineDynamicViewport) == 0u)
+    {
+        st.viewport = s.viewport;
+        st.has_viewport = true;
+    }
+    if ((s.flags & kPipelineDynamicScissor) == 0u)
+        ApplyScissor(st, VkRect2D{{s.scissor_x, s.scissor_y}, {s.scissor_width, s.scissor_height}});
+}
+
+void ReplayBindPipeline(RasterState& st, VkPipeline pipe, u64 owner_pid)
+{
+    st.bound_pipeline = pipe;
+    st.vulkan_rules = false;
+    st.raster_discard = false;
+    st.primitive_restart = false;
+    VkPipelineStateDuet state{};
+    bool fixed = false;
+    {
+        const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+        u32 slot = 0;
+        if (PipelineSlotLiveForCallerLocked(pipe, owner_pid, &slot) && g_pipeline_data[slot].has_fixed_state)
+        {
+            state = g_pipeline_data[slot].fixed_state;
+            fixed = true;
+        }
+        sync::SpinLockRelease(g_vk_lock, flags);
+    }
+    if (fixed)
+        ApplyPipelineState(st, state);
+}
+
+} // namespace
+
+VkResult VkSetPipelineStateDuet(VkPipeline pipe, const VkPipelineStateDuet& state)
+{
+    if (!PipelineStateSupported(state))
+        return VkResult::ErrorFeatureNotPresent;
+    const u64 caller = CurrentOwnerPid();
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    u32 slot = 0;
+    if (!PipelineSlotLiveForCallerLocked(pipe, caller, &slot) || g_pipeline_data[slot].compute_shader != 0)
+    {
+        sync::SpinLockRelease(g_vk_lock, flags);
+        return VkResult::ErrorInitializationFailed;
+    }
+    PipelineRecord& rec = g_pipeline_data[slot];
+    rec.vertex_binding_count = state.binding_count;
+    for (u32 i = 0; i < state.binding_count; ++i)
+        rec.vertex_bindings[i] =
+            VkVertexBindingDuet{state.bindings[i].binding, state.bindings[i].stride, state.bindings[i].input_rate};
+    rec.vertex_attribute_count = state.attribute_count;
+    for (u32 i = 0; i < state.attribute_count; ++i)
+    {
+        VkVertexAttributeDuet& a = rec.vertex_attributes[i];
+        (void)VertexFormatFromVulkan(state.attributes[i].format, &a);
+        a.location = state.attributes[i].location;
+        a.binding = state.attributes[i].binding;
+        a.offset_bytes = state.attributes[i].offset;
+    }
+    rec.fixed_state = state;
+    rec.has_fixed_state = true;
+    sync::SpinLockRelease(g_vk_lock, flags);
+    return VkResult::Success;
+}
+
 void VkDestroyPipeline(VkDevice dev, VkPipeline pipe)
 {
     (void)dev;
@@ -3624,43 +3787,46 @@ void ReplayCopyBufferToImage(const CmdRecord& op, u64 owner_pid)
     ImageRecord img{};
     if (!SnapshotBufferRecord(op.src_buffer, owner_pid, &src) || !SnapshotImageRecord(op.image, owner_pid, &img))
         return;
-    if (src.backing == nullptr)
+    const u32 w = op.region_width;
+    const u32 h = op.region_height;
+    if (src.backing == nullptr || w == 0 || h == 0 || op.area.offset.x < 0 || op.area.offset.y < 0)
         return;
-    const u32 region_w = op.region_width;
-    const u32 region_h = op.region_height;
-    if (region_w == 0 || region_h == 0)
+    const u32 x = static_cast<u32>(op.area.offset.x);
+    const u32 y = static_cast<u32>(op.area.offset.y);
+    if (x > img.extent.width || w > img.extent.width - x || y > img.extent.height || h > img.extent.height - y)
+        return;
+    const u32 row_length = (op.buffer_row_length != 0u) ? op.buffer_row_length : w;
+    if (row_length < w || op.src_offset > src.size)
         return;
     const u64 bpt = BytesPerTexelForFormat(img.format);
-    const u64 byte_count = static_cast<u64>(region_w) * region_h * bpt;
-    if (op.src_offset > src.size || byte_count > src.size - op.src_offset)
+    // An image side is at most 16384 and a texel at most 16 bytes, so this stays
+    // far below 2^64 for any 32-bit row length.
+    const u64 last_byte = (static_cast<u64>(h - 1u) * row_length + w) * bpt;
+    if (last_byte > src.size - op.src_offset)
         return;
     const u8* base = static_cast<const u8*>(src.backing) + op.src_offset;
     if ((img.flags & kImageScanoutBacked) == 0)
     {
-        if (img.backing == nullptr || img.extent.width == 0 || img.extent.height == 0)
+        if (img.backing == nullptr)
             return;
-        const u64 img_cap = static_cast<u64>(img.extent.width) * img.extent.height * bpt;
-        const u64 copy_bytes = (byte_count <= img_cap) ? byte_count : img_cap;
         auto* dst = static_cast<u8*>(img.backing);
-        for (u64 i = 0; i < copy_bytes; ++i)
-            dst[i] = base[i];
-        const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
-        g_image_upload_pixels += region_w * region_h;
-        sync::SpinLockRelease(g_vk_lock, flags);
-        return;
+        for (u32 row = 0; row < h; ++row)
+        {
+            const u8* from = base + static_cast<u64>(row) * row_length * bpt;
+            u8* to = dst + (static_cast<u64>(y + row) * img.extent.width + x) * bpt;
+            for (u64 i = 0; i < w * bpt; ++i)
+                to[i] = from[i];
+        }
     }
-    if (owner_pid != 0)
-        return;
-    const auto di = drivers::video::Query();
-    if (!di.available)
-        return;
-    if ((reinterpret_cast<uptr>(base) & 3u) != 0)
-        return;
-    const u32* pixels = reinterpret_cast<const u32*>(base);
-    drivers::video::FramebufferBlit(0, 0, pixels, region_w, region_h, region_w);
-    drivers::video::FramebufferAddDamage(0, 0, region_w, region_h);
+    else
+    {
+        if (owner_pid != 0 || !drivers::video::Query().available || (reinterpret_cast<uptr>(base) & 3u) != 0)
+            return;
+        drivers::video::FramebufferBlit(x, y, reinterpret_cast<const u32*>(base), w, h, row_length);
+        drivers::video::FramebufferAddDamage(x, y, w, h);
+    }
     const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
-    g_image_upload_pixels += region_w * region_h;
+    g_image_upload_pixels += w * h;
     sync::SpinLockRelease(g_vk_lock, flags);
 }
 
@@ -3984,15 +4150,14 @@ void ReplayCommandBufferWithOwner(VkCommandBuffer cb, u64 expected_owner_pid, Re
             st.has_index_buffer = true;
             break;
         case CmdOp::SetScissor:
-            if (op.area.extent.width != 0 && op.area.extent.height != 0)
-            {
-                st.scissor = op.area;
-                st.has_scissor = true;
-            }
-            else
-            {
-                st.has_scissor = false;
-            }
+            ApplyScissor(st, op.area);
+            // Without a rectangle the call turns the scissor off.
+            if (op.rect_count == 0u)
+                st.scissor_is_empty = false;
+            break;
+        case CmdOp::SetViewport:
+            st.viewport = op.viewport;
+            st.has_viewport = true;
             break;
         case CmdOp::SetPrimitiveTopology:
             st.topology = op.vertex_count;
@@ -4013,7 +4178,7 @@ void ReplayCommandBufferWithOwner(VkCommandBuffer cb, u64 expected_owner_pid, Re
             st.cull_mode = op.vertex_count;
             break;
         case CmdOp::SetFrontFace:
-            st.front_face = op.vertex_count;
+            st.front_face = FrontFaceFromVulkan(op.vertex_count);
             break;
         case CmdOp::ClearDepthStencilImage:
         {
@@ -4035,15 +4200,22 @@ void ReplayCommandBufferWithOwner(VkCommandBuffer cb, u64 expected_owner_pid, Re
             break;
         }
         case CmdOp::Draw:
-            if (!ShaderRasterizeDraw(st, op.first_vertex, op.vertex_count))
+            if (op.instance_count == 0u)
+                break;
+            if (!ShaderRasterizeDraw(st, op.first_vertex, op.vertex_count, op.instance_count, op.first_instance) &&
+                !st.vulkan_rules)
                 RasterizeDuetDraw(st, op.first_vertex, op.vertex_count);
             break;
         case CmdOp::DrawIndexed:
-            if (!ShaderRasterizeDrawIndexed(st, op.first_index, op.index_count, op.vertex_offset))
+            if (op.instance_count == 0u)
+                break;
+            if (!ShaderRasterizeDrawIndexed(st, op.first_index, op.index_count, op.vertex_offset, op.instance_count,
+                                            op.first_instance) &&
+                !st.vulkan_rules)
                 RasterizeDuetDrawIndexed(st, op.first_index, op.index_count, op.vertex_offset);
             break;
         case CmdOp::BindPipeline:
-            st.bound_pipeline = op.pipeline;
+            ReplayBindPipeline(st, op.pipeline, owner_pid);
             break;
         case CmdOp::BindDescriptorSets:
             if (op.descriptor_set_index < spirv::Program::kMaxDescriptorSets)
@@ -4054,7 +4226,6 @@ void ReplayCommandBufferWithOwner(VkCommandBuffer cb, u64 expected_owner_pid, Re
         case CmdOp::WaitEvents:
         case CmdOp::BeginQuery:
         case CmdOp::EndRenderPass:
-        case CmdOp::SetViewport:
         case CmdOp::DrawIndirect:
         case CmdOp::DrawIndexedIndirect:
         case CmdOp::DispatchIndirect:
@@ -4116,8 +4287,12 @@ VkResult VkQueueSubmit(VkQueue q, u32 cb_count, const VkCommandBuffer* cbs, VkFe
         }
         for (u32 i = 0; i < cb_count; ++i)
         {
+            // A buffer that was never ended, or was reset since, has nothing to
+            // run: the program hears that here instead of getting an empty frame
+            // and a signalled fence.
             if (!HandleInRange(cbs[i], kCmdBufBase) ||
-                !PoolIsLiveForCaller(g_cmdbuf_pool, SlotOf(cbs[i], kCmdBufBase), caller))
+                !PoolIsLiveForCaller(g_cmdbuf_pool, SlotOf(cbs[i], kCmdBufBase), caller) ||
+                g_cmdbuf_data[SlotOf(cbs[i], kCmdBufBase)].state != CbState::Executable)
             {
                 sync::SpinLockRelease(g_vk_lock, flags);
                 return VkResult::ErrorInitializationFailed;

@@ -686,9 +686,11 @@ fault→fix→re-run loop, `tools/test/run-exe.sh` + `peexec=`, using the
    presenting with `SYS_GDI_BITBLT` (the target game's path). 64-bit
    `OPENGL32` (`opengl32.c`) exposes GL 1.1-3.3 state on a software
    rasterizer presenting with `VkOp_PresentClient`; `glCompileShader` reports
-   success but GLSL is neither compiled nor run. Remaining: GL > 1.1 for
-   32-bit, GLSL execution, the in-kernel Vulkan ICD path, and verification
-   that the target game actually renders.
+   success but GLSL is neither compiled nor run. Both export all of GL 1.1.
+   Remaining: GL > 1.1 for 32-bit, the GL 1.1 calls marked STUB in
+   `userland/libs/common/duet_gl11_stubs.h` (lighting, attribute stacks and
+   bitmaps first), GLSL execution, the in-kernel Vulkan ICD path, and
+   verification that the target game actually renders.
 4. **WSOCK32 / WININET** (realm/login networking) and **FMOD** audio —
    later rungs once it renders. (`ws2_32` — `wsock32` is aliased to it —
    `wininet` and `winmm` 32-bit DLLs landed; `wsock32`-only exports such as

@@ -2764,11 +2764,9 @@ enum VkOp : u64
     kVkOpAllocateDescriptorSet = 50,      // rdx=device, r10=pool, r8=layout; rax = VkDescriptorSet
     kVkOpCmdBindDescriptorSet = 51,       // rdx=cb, r10=layout, r8=first_set, r9=set
     // Release the command-buffer slot a kVkOpAllocateCommandBuffer
-    // call took. Without this op a userland ladder that tears down
-    // (e.g. the D3D11 Vulkan backend on swap-chain destroy) leaks
-    // one of the kernel's command-buffer slots per create/destroy
-    // cycle — kVkOpDestroyCommandPool frees only the pool record,
-    // not the buffers allocated from it.
+    // call took, for a caller that keeps its pool (e.g. the D3D11
+    // Vulkan backend between frames). kVkOpDestroyCommandPool frees
+    // the buffers that are left in the pool.
     kVkOpFreeCommandBuffer = 52, // rdx=device, r10=pool, r8=cb; rax = 1 on success
     // Physical-device property queries, sync primitives, views/framebuffers,
     // render-pass/draw/copy recording, and multi-cb fence submit.
@@ -2795,16 +2793,17 @@ enum VkOp : u64
     kVkOpCmdNextSubpass = 71,             // rdx=cb, r10=contents; rax=1/0
     kVkOpCmdDrawIndexed = 72,             // rdx=cb, r10=(cnt<<32)|first, r8=(u32(voff)<<32)|inst, r9=first_inst
     kVkOpCmdCopyBuffer = 73,              // rdx=cb, r10=user VkCopyBufferArgsDuet*; rax=1/0
-    kVkOpCmdCopyBufferToImage = 74,       // rdx=cb, r10=user VkCopyBufferToImageArgsDuet*; rax=1/0
+    kVkOpCmdCopyBufferToImage = 74,       // rdx=cb, r10=user VkCopyBufferToImageArgsDuet* (48 bytes); rax=1/0
     kVkOpCmdPipelineBarrier = 75,         // rdx=cb, r10=src, r8=dst, r9=flags; rax=1/0
-    kVkOpCmdSetViewportScissor = 76,      // rdx=cb, r10=is_scissor, r8=(u32(x)<<32)|u32(y), r9=(w<<32)|h; rax=1/0
+    kVkOpCmdSetViewportScissor = 76,      // rdx=cb, r10=1: scissor r8=(x<<32)|y, r9=(w<<32)|h; r10=0: r8=VkViewport*
     kVkOpResetCommandBuffer = 77,         // rdx=cb; rax=1/0
     kVkOpResetCommandPool = 78,           // rdx=dev, r10=pool, r8=flags; rax=1/0
-    kVkOpQueueSubmitWithFence = 79,       // rdx=queue, r10=cb_count, r8=cbs*, r9=fence; rax=1/0
+    kVkOpQueueSubmitWithFence = 79,       // rdx=queue, r10=cb_count, r8=cbs*, r9=fence; rax=1/0, 2=device lost
     kVkOpCmdPushConstants = 80,           // rdx=cb, r10=layout, r8=(off<<32)|size, r9=values*; rax=1/0
-    kVkOpSetVertexInputDuet = 81,         // rdx=pipeline, r10=user VkSetVertexInputArgsDuet*; rax=1/0
+    kVkOpSetPipelineState = 81,           // rdx=pipeline, r10=user VkPipelineStateDuet* (size first); rax=1/0
     kVkOpPresentClient = 82,              // rdx=HWND, r10=w, r8=h, r9=u32* pixels; rax=1/0
     kVkOpUpdateDescriptorSetSampled = 83, // rdx=set, r10=(type<<32)|binding, r8=handle, r9=sampler; rax=1/0
+    kVkOpCmdDrawInstanced = 84,           // rdx=cb, r10=(vertex_count<<32)|first_vertex, r8=(instances<<32)|first
 };
 
 // Diagnostic counter IDs for kVkOpGetStatsCounter. Exposes the

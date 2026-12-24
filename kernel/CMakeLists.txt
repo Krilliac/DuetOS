@@ -827,8 +827,19 @@ if(MINGW_W64_GCC)
         DEFS_DIR   "${CMAKE_SOURCE_DIR}/userland/apps/pe32_exit"
         EXTRA_DEPS "${CMAKE_SOURCE_DIR}/tools/build/build-pe32-wait.sh"
         COMMENT    "Compiling + embedding /bin/pe32_exit.exe (i386 exit with sound playing)")
+    # pe32_gl_thread.exe - the checks of gl_thread_smoke as an i386 program.
+    duetos_embed_blob(generated_pe32_gl_thread_pe.h
+        SCRIPT     "${CMAKE_SOURCE_DIR}/tools/build/build-pe32-gl-thread.sh"
+        SRC        "${CMAKE_SOURCE_DIR}/userland/apps/pe32_gl_thread/pe32_gl_thread.c"
+        DEFS_DIR   "${CMAKE_SOURCE_DIR}/userland/apps/pe32_gl_thread"
+        EXTRA_DEPS
+            "${CMAKE_SOURCE_DIR}/tools/build/build-pe32-wait.sh"
+            "${CMAKE_SOURCE_DIR}/userland/apps/smoke_common.h"
+            "${CMAKE_SOURCE_DIR}/userland/apps/gl_thread_smoke/gl_thread_tests.h"
+        COMMENT    "Compiling + embedding pe32_gl_thread.exe (i386 OpenGL contexts and threads)")
 else()
-    foreach(_pe32_stub "pe32_wait;kBinPe32WaitBytes" "pe32_exit;kBinPe32ExitBytes")
+    foreach(_pe32_stub "pe32_wait;kBinPe32WaitBytes" "pe32_exit;kBinPe32ExitBytes"
+                       "pe32_gl_thread;kBinPe32GlThreadBytes")
         list(GET _pe32_stub 0 _pe32_app)
         list(GET _pe32_stub 1 _pe32_symbol)
         set(_pe32_header "${CMAKE_CURRENT_BINARY_DIR}/generated_${_pe32_app}_pe.h")
@@ -1433,6 +1444,7 @@ duetos_embed_smoke_pe(sock_opt_smoke kBinSockOptSmokeBytes)
 duetos_embed_smoke_pe(prio_smoke     kBinPrioSmokeBytes)
 duetos_embed_smoke_pe(debug2_smoke   kBinDebug2SmokeBytes)
 duetos_embed_smoke_pe(guard_smoke    kBinGuardSmokeBytes)
+duetos_embed_smoke_pe(gl_thread_smoke kBinGlThreadSmokeBytes)
 duetos_embed_smoke_pe(dpi_smoke      kBinDpiSmokeBytes)
 # DirectX v0 smoke suite — covers d3d{9,11,12} Clear+Present pipelines
 # plus the new dinput8/xinput/xaudio2/dsound/ddraw/d2d1/dwrite peripheral
