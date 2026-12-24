@@ -86,7 +86,25 @@ install or uninstall of that product code clears both (uninstall still answers
 1605).
 
 An uninstall (or rollback) that cannot delete a file or value returns error 5
-or 1603, keeps the entry and the cache, and finishes when it is run again.
+or 1603, keeps the entry and the cache, and finishes when it is run again. A
+delete that was refused (access denied, sharing violation) counts as a failure
+even when the file cannot be seen afterwards.
+
+### A lookup that fails is not an answer
+
+Whether a file, a registry key or a value exists has three answers: there, not
+there, could not look. Only `ERROR_FILE_NOT_FOUND` (for a file also
+`ERROR_PATH_NOT_FOUND`) means "not there". Anything else - the process already
+holds its 8 registry handles ([Win32 Registry](Win32-Registry.md)), it may not
+read files, a key was deleted under the handle - is "could not look": the
+install or uninstall returns 1603 ("could not find out what is installed; try
+again") and deletes and writes nothing on a guess. In particular an uninstall
+answers 1605 and clears a left-over cache only after it has seen that the
+product's entry is not there or not msi.dll's own. `MsiGetProductInfo` and
+`MsiEnumProducts` return `ERROR_BAD_CONFIGURATION` (1610) and
+`MsiQueryProductState` returns `INSTALLSTATE_BADCONFIG` in that case, never
+"unknown product" or a list that ends early. An uninstall whose profile folder
+is unknown stops as well: it could not find the cached package.
 
 ## Refused
 
@@ -137,11 +155,22 @@ before anything changes and prints the reason.
 - ASCII names only; a registry value is at most 256 bytes
   ([Win32 Registry](Win32-Registry.md)).
 - Concurrent installs and uninstalls of the same product are not serialised.
-- Without its cached package (deleted or damaged) an installed product can be
-  neither uninstalled (1603, "the cached package cannot be read") nor installed
-  again (1638). `msiexec /x` with the original package does not help: it uses the
-  cache too. The way out is to delete the product's `Uninstall` entry, files
-  and registry values by hand.
+- Removing an empty registry key is two calls, "is it empty" and "delete", and
+  the kernel's delete drops a key's values with it. A value another program
+  writes into such a key between the two is lost. This needs a second program
+  writing at that moment during an uninstall or rollback; a "delete only if
+  empty" registry operation would close it.
+- Without its cached package an installed product can be neither uninstalled
+  nor installed again (1638). A deleted cache gives 1603, "the cached package
+  cannot be read". A damaged one is read and then refused like any package:
+  the uninstall returns that refusal's code (1620 for a file that is not a
+  package, or one for another product) with "the cached package is not usable".
+  `msiexec /x` with the original package does not help: it uses the cache too.
+  The way out is to delete the product's `Uninstall` entry, files and registry
+  values by hand.
+- For files, "could not look" is today only "this process may not read files":
+  the kernel's path lookup answers yes or no, so a disk read error during it
+  still reads as "not found" (`StatPathForProcess`).
 - A hostile package may take long to read: sizes and counts are bounded, but
   tables are searched row by row. `msiexec` is then busy, nothing else is.
 - `NeverOverwrite` components are not skipped: an existing destination refuses

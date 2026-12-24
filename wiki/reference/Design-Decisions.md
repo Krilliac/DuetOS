@@ -21041,4 +21041,5 @@ Ruled out:
 - **Why:** the database and cabinet are hostile input, and a half-applied package is worse than a refused one. Never overwriting means rollback and uninstall can only delete the product's own files and values, with nothing to save and restore across a crash. A deny-list of tables, or of the properties Windows sets at run time, misses the ones nobody thought of.
 - **Rules out:** an installer syscall or a wider launch profile for `msiexec`; running custom actions; `HKLM` or `Program Files` installs without an elevation path; skipping unsupported tables and reporting success.
 - **Revisit when:** the elevation broker can grant a launched installer write access, or a wanted package needs one of the refused tables.
+- **Addendum (2026-12-23, c-msi):** every "does it exist" callback of `MsiHost` answers there / not there / could not look, and only "file not found" is "not there". The installer deletes and writes nothing on "could not look". This rules out a lookup that returns a truth value: a full handle table read as "not installed" and the cached package of an installed product was deleted.
 

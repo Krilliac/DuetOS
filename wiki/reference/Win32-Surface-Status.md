@@ -682,6 +682,8 @@ syscall routing shows up immediately.
   flip, so `FILE_ATTRIBUTE_NORMAL` on a non-read-only file is TRUE on every
   filesystem. A READONLY flip on a filesystem that stores no mode (FAT32, ramfs)
   fails with `ERROR_NOT_SUPPORTED`; a missing path is `ERROR_FILE_NOT_FOUND`.
+  A caller without the right to read files gets `ERROR_ACCESS_DENIED` from
+  `GetFileAttributes{,Ex}A/W` and `SetFileAttributesA/W`, not "not found".
   A read-only DuetFS mapping or volume is `ERROR_ACCESS_DENIED`. The kernel
   expands symlinks inside the caller's root and DuetFS then follows none, so a
   name swapped for a symlink in between is refused (`ERROR_ACCESS_DENIED`).
@@ -2140,7 +2142,7 @@ nothing). `SymLoadModuleEx` and the WinDbg client API are MISSING.
 |--------|--------|
 | `MsiInstallProductA/W` | GAP - per-user; no custom actions; only `REMOVE=ALL` as a property |
 | `MsiConfigureProductA/W` | GAP - uninstall (`INSTALLSTATE_ABSENT`) only |
-| `MsiEnumProductsA/W`, `MsiGetProductInfoA/W`, `MsiQueryProductStateA/W` | REAL for products msi.dll installed |
+| `MsiEnumProductsA/W`, `MsiGetProductInfoA/W`, `MsiQueryProductStateA/W` | REAL for products msi.dll installed; a registry lookup that fails is `ERROR_BAD_CONFIGURATION` / `INSTALLSTATE_BADCONFIG` |
 | `MsiOpenDatabaseA/W`, `MsiCloseHandle` | GAP - read-only, no views |
 | `MsiSetInternalUI` | STUB - there is no installer UI |
 | `MsiDatabaseOpenView`, record, transform and patch APIs | MISSING |
