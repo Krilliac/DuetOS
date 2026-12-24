@@ -253,12 +253,13 @@ struct IdleWakeTestResult
 {
     u64 rounds;
     u64 rounds_wanted;
-    u64 store_wakes; // wakes by store that ended the wait under test
-    bool consumed;   // no stored wake is left on a line
-    bool mwait;      // MWAIT was under test: every other block of rounds
-    bool timed;      // the TSC rate is known, so late wakes were looked for
-    u64 late_wakes;  // see IdleWakeWasLate, in MWAIT blocks
-    u64 late_polls;  // the same in the blocks between, which poll the line
+    u64 store_wakes;  // wakes by store that ended the wait under test
+    bool consumed;    // no stored wake is left on a line
+    bool mwait;       // MWAIT was under test: every other block of rounds
+    bool timed;       // the TSC rate is known, so late wakes were looked for
+    u64 late_wakes;   // see IdleWakeWasLate, in MWAIT blocks
+    u64 late_polls;   // the same in the blocks between, which poll the line
+    bool out_of_time; // the deadline ended the run, not the last round
 };
 
 /// Late wakes a good run may show. A long SMI looks like a missed store, and
@@ -281,6 +282,10 @@ constexpr bool IdleWakeTestHolds(bool mwait, u64 round)
 {
     return mwait || (round / kIdleWakeTestBlockRounds) % 5u == 0u;
 }
+
+/// The fewest rounds that a guest out of time is judged on: two blocks that hold
+/// the ball (see IdleWakeTestHolds).
+constexpr u64 kIdleWakeTestLeastRounds = 6u * kIdleWakeTestBlockRounds;
 
 /// Boot work shares both CPUs, so some hand-offs meet a busy CPU and use the
 /// interrupt. A tenth by store proves the path carried real wakes.

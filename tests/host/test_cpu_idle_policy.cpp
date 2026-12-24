@@ -370,7 +370,8 @@ void TestSelfTestVerdict()
                             .mwait = true,
                             .timed = true,
                             .late_wakes = 0,
-                            .late_polls = 0};
+                            .late_polls = 0,
+                            .out_of_time = false};
     EXPECT_TRUE(IdleWakeTestPassed(r));
     r.late_wakes = 1; // one long SMI is not a missed store
     EXPECT_TRUE(IdleWakeTestPassed(r));
@@ -413,6 +414,49 @@ void TestSelfTestVerdict()
     EXPECT_FALSE(IdleWakeTestPassed(r));
 }
 
+// A guest on a busy host runs out of time before it runs out of rounds: its CPUs
+// wait for a host CPU at every hand-off. Seen with two emulated CPUs on two
+// cores, alone (4,418 rounds) and beside other builds (310). The numbers of
+// those boots are good; a guest that stopped early for another reason is not.
+void TestSelfTestVerdictOutOfTime()
+{
+    IdleWakeTestResult r{};
+    r.rounds_wanted = 10000;
+    r.consumed = true;
+    r.out_of_time = true;
+    r.rounds = 4418;
+    r.store_wakes = 3695;
+    EXPECT_TRUE(IdleWakeTestPassed(r));
+    r.rounds = 310;
+    r.store_wakes = 143;
+    EXPECT_TRUE(IdleWakeTestPassed(r));
+
+    r.store_wakes = 30; // under a tenth of the rounds that ran
+    EXPECT_FALSE(IdleWakeTestPassed(r));
+    r.store_wakes = 143;
+    r.consumed = false; // a stored wake is stuck
+    EXPECT_FALSE(IdleWakeTestPassed(r));
+    r.consumed = true;
+    r.out_of_time = false; // the sides stopped by themselves
+    EXPECT_FALSE(IdleWakeTestPassed(r));
+    r.out_of_time = true;
+
+    // Too few rounds prove nothing, whatever they show.
+    r.rounds = r.store_wakes = kIdleWakeTestLeastRounds;
+    EXPECT_TRUE(IdleWakeTestPassed(r));
+    r.rounds = r.store_wakes = kIdleWakeTestLeastRounds - 1u;
+    EXPECT_FALSE(IdleWakeTestPassed(r));
+    r.rounds = r.store_wakes = 0;
+    EXPECT_FALSE(IdleWakeTestPassed(r));
+
+    // With MWAIT a missed store costs a tick, so running out of time may be the
+    // fault under test: every round is asked for.
+    r.rounds = 9999;
+    r.store_wakes = 5000;
+    r.mwait = r.timed = true;
+    EXPECT_FALSE(IdleWakeTestPassed(r));
+}
+
 } // namespace
 
 int main()
@@ -427,5 +471,6 @@ int main()
     TestLateWake();
     TestSelfTestHolds();
     TestSelfTestVerdict();
+    TestSelfTestVerdictOutOfTime();
     return finish_main("cpu_idle_policy");
 }
