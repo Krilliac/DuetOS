@@ -785,10 +785,15 @@ void TestPollConcurrentRingLockTsan(bool late_poller)
                 std::this_thread::yield();
 
             // On a busy host all rounds can pass before the poller first runs,
-            // so go on until it has polled both rings, for 20 s at most.
+            // so go on until it has polled both rings kMinHits times, for 20 s
+            // at most. Each hit takes a round of its own: a poll consumes the
+            // completion that one round stashed.
             const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
             const auto overlapped = [&]()
-            { return bulk_hits.load(std::memory_order_relaxed) > 0u && evt_hits.load(std::memory_order_relaxed) > 0u; };
+            {
+                return bulk_hits.load(std::memory_order_relaxed) >= kMinHits &&
+                       evt_hits.load(std::memory_order_relaxed) >= kMinHits;
+            };
             for (u32 i = 0; i < kIters || (!overlapped() && std::chrono::steady_clock::now() < deadline); ++i)
             {
                 if (i == kIters)
