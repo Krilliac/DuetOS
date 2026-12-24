@@ -272,8 +272,27 @@ printf '%s\n' "${EXIT_RECORD}"
 # +selftests and reached bringup-complete, the deliberate self-test pair
 # must also be present: proof the detector ran.
 LOCKDEP_GATE_ARGS=()
-LOCKDEP_BANNER="$(grep -aF '[boot] DuetOS build flavor:' "${SERIAL_LOG}" | head -1 || true)"
-if [[ "${LOCKDEP_BANNER}" == *"+selftests"* ]] && grep -aqF 'boot : metrics bringup-complete' "${SERIAL_LOG}"; then
+# Only the flavor banner says whether the boot self-tests were built in, and
+# that decides what the log must hold. SELFTESTS is on or off when one whole
+# banner line is there (name, then +knob words, to the end of the line) and
+# unknown otherwise. A banner that lost its end can still look whole, so one
+# without +selftests is believed only if the klog self-test, which such a
+# kernel runs right before the banner, left no line either. Unknown is never
+# read as off: the run fails below, and until then every requirement that
+# self-tests bring stays on.
+# [[:cntrl:]] is the carriage return that the serial line ends with.
+FLAVOR_BANNER="$(grep -aoE -m1 '\[boot\] DuetOS build flavor: [A-Za-z0-9._-]+( \+[A-Za-z0-9=._-]+)*[[:cntrl:]]?$' "${SERIAL_LOG}" || true)"
+FLAVOR_BANNER="${FLAVOR_BANNER%[[:cntrl:]]}"
+if [[ -z "${FLAVOR_BANNER}" ]]; then
+    SELFTESTS=unknown
+elif [[ " ${FLAVOR_BANNER#*flavor: } " == *" +selftests "* ]]; then
+    SELFTESTS=on
+elif grep -aqF 'core/klog : critical-level sanity line' "${SERIAL_LOG}"; then
+    SELFTESTS=unknown
+else
+    SELFTESTS=off
+fi
+if [[ "${SELFTESTS}" == on ]] && grep -aqF 'boot : metrics bringup-complete' "${SERIAL_LOG}"; then
     LOCKDEP_GATE_ARGS=(--require "selftest-A selftest-B")
 fi
 if ! bash "${REPO_ROOT}/tools/test/lockdep-pairs.sh" --check "${SERIAL_LOG}" ${LOCKDEP_GATE_ARGS[@]+"${LOCKDEP_GATE_ARGS[@]}"}; then
@@ -742,7 +761,7 @@ forbidden+=("[kpti-selftest] FAIL")
 # reads and still says PASS. The end of its PASS line is one serial write, so
 # this part cannot be torn. If it is missing, look at the
 # [virtio-blk-selftest] line and at sector 0 of <build>/vblk-scratch.img.
-if [[ "${KERNEL_PROFILE}" == "bringup" && "${LOCKDEP_BANNER}" == *"+selftests"* ]]; then
+if [[ "${KERNEL_PROFILE}" == "bringup" && "${SELFTESTS}" != off ]]; then
     scenario+=(" requests, read-write)")
 fi
 
@@ -773,13 +792,13 @@ expected=("${common_expected[@]}" "${scenario[@]}")
 # with DUETOS_BOOT_SELFTESTS=ON. Auto-skip them when the banner
 # doesn't show `+selftests` so this driver runs uniformly across
 # debug, release, and every flavor preset.
-banner=$(grep -aF '[boot] DuetOS build flavor:' "${SERIAL_LOG}" | head -1 || true)
-selftests_on=0
-if [[ "${banner}" == *"+selftests"* ]]; then
-    selftests_on=1
+banner="${FLAVOR_BANNER}"
+selftests_on=1
+if [[ "${SELFTESTS}" == off ]]; then
+    selftests_on=0
 fi
-echo "smoke: profile=${PROFILE} banner=${banner:-<missing>}"
-echo "smoke: selftests_on=${selftests_on}"
+echo "smoke: profile=${PROFILE} banner=${banner:-<missing or torn>}"
+echo "smoke: selftests=${SELFTESTS}"
 
 selftest_sigs=(
     "[string-selftest] PASS"
@@ -804,6 +823,11 @@ selftest_sigs=(
 # ----------------------------------------------------------------------
 fail=0
 missing=()
+if [[ "${SELFTESTS}" == unknown ]]; then
+    missing+=("a whole '[boot] DuetOS build flavor:' line (without it nothing says whether the self-tests were built in)")
+    grep -aF '[boot] DuetOS build flavor:' "${SERIAL_LOG}" | head -3 || true
+    fail=1
+fi
 
 VERDICT_OUTPUT=""
 if ! VERDICT_OUTPUT=$("${PYTHON_BIN}" "${VERDICT_SCRIPT}" "${SERIAL_LOG}" \

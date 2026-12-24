@@ -200,32 +200,38 @@ class ProfileBootVerdictIntegrationTests(unittest.TestCase):
         # write-lane requirement was dropped, and a self-test that only read passed.
         read_only = self.SCRATCH_DISK_WRITTEN.replace("read-write", "read-only")
         banner = "[boot] DuetOS build flavor: debug +asserts +selftests +lockaudit +kaslr"
+        # What a kernel with self-tests writes right before its banner.
+        klog = "[t~0ms] [C] core/klog : critical-level sanity line   at kernel/log/klog.cpp:1459"
         unreadable = {
             "missing": "",
             "cut before +selftests": banner[:43],
             "cut inside +selftests": banner[:51],
             "another line inside it": banner[:43] + "[I] sched : created task id=3" + banner[43:],
             "only the name is left": "[boot] DuetOS build flavor: ",
+            # These look like the whole banner of a build without self-tests.
+            "cut after a word, line ended": banner[:42],
+            "cut after the name, line ended": banner[:33],
         }
         for what, line in unreadable.items():
             for lanes in (read_only, self.SCRATCH_DISK_WRITTEN):
                 with self.subTest(what=what, lanes=lanes[-11:]):
-                    completed = self.run_selftest_build(lanes, FAKE_BANNER=line)
+                    completed = self.run_selftest_build(klog, lanes, FAKE_BANNER=line)
                     self.assertEqual(1, completed.returncode, completed.stdout + completed.stderr)
                     self.assertIn("MISSING: a whole '[boot] DuetOS build flavor:' line", completed.stdout)
         # A whole banner still decides: with the self-tests the write lanes are required, without them not.
         # What stands in front of it on the line does not matter: the end is what is read.
         for line, lanes, status in (
-            (banner, self.SCRATCH_DISK_WRITTEN, 0),
-            (banner + "\r", self.SCRATCH_DISK_WRITTEN, 0),
-            ("\x1b[0m" + banner, self.SCRATCH_DISK_WRITTEN, 0),
-            (banner, read_only, 1),
-            ("\x1b[0m" + banner, read_only, 1),
-            (banner[:28] + "release +kaslr", read_only, 0),
-            (banner[:28] + "release", "", 0),
+            (banner, (klog, self.SCRATCH_DISK_WRITTEN), 0),
+            (banner + "\r", (klog, self.SCRATCH_DISK_WRITTEN), 0),
+            ("\x1b[0m" + banner, (klog, self.SCRATCH_DISK_WRITTEN), 0),
+            (banner, (self.SCRATCH_DISK_WRITTEN,), 0),
+            (banner, (klog, read_only), 1),
+            ("\x1b[0m" + banner, (klog, read_only), 1),
+            (banner[:28] + "release +kaslr", (read_only,), 0),
+            (banner[:28] + "release", (), 0),
         ):
-            with self.subTest(line=line, lanes=lanes[-11:]):
-                completed = self.run_selftest_build(lanes, FAKE_BANNER=line)
+            with self.subTest(line=line, lanes=lanes[-1:]):
+                completed = self.run_selftest_build(*lanes, FAKE_BANNER=line)
                 self.assertEqual(status, completed.returncode, completed.stdout + completed.stderr)
                 self.assertNotIn("DuetOS build flavor:' line", completed.stdout)
 
