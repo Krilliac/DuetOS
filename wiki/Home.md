@@ -95,11 +95,11 @@ DuetOS is licensed under the terms in [`LICENSE`](../LICENSE).
 | Kernel drivers | 18 |
 | Userland DLLs | 96 |
 | DLL exports (approx) | 5669 |
-| Test files | 1345 |
+| Test files | 1352 |
 | STUB markers | 39 |
 | GAP markers | 426 |
 | Wiki pages | 147 |
-| *Last synced* | *2026-12-24 08:34* |
+| *Last synced* | *2026-12-24 08:42* |
 <!-- /AUTO:stats -->
 
 _Run `docs/sync-wiki.sh sync` to refresh this block from the live tree._
