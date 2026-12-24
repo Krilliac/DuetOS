@@ -11,8 +11,8 @@
  * dispatcher runs it only after RequireAdmin("MOUNT"). Foreign block volumes
  * are read-only with no read-write option; NFS and SMB2 are read-only unless
  * `-o rw` is given and are outbound clients (nothing listens). `mount -u`
- * detaches only mounts this command made, so it can never drop the system
- * volume or a boot mount.
+ * detaches only mounts this command made (known by mount_seq, not by path), so
+ * it can never drop the system volume, a boot mount or an install's mounts.
  *
  * SMB2: direct TCP to port 445 (net/smb2_tcp.h), NTLMv2 with signing required
  * (the client refuses guest sessions and unsigned replies). The password word
@@ -63,6 +63,7 @@ struct AttachedMount
     bool in_use = false;
     FsType type = FsType::Ramfs;
     char mount_point[64] = {};
+    u32 mount_seq = 0u;     // MountEntry::mount_seq of the mount this row made
     u32 device_handle = 0u; // fat32 / exfat: block-layer handle
     u32 entry_handle = 0u;  // MountEntry::block_handle (volume index; exFAT index + 1)
     u64 incarnation = 0u;   // fat32 / exfat: the volume mount this one holds a claim on
@@ -125,24 +126,48 @@ i32 FreeAttachedSlot()
 
 struct FindMountCtx
 {
-    const char* mount_point;
     MountId id;
+    u32 mount_seq;
 };
 
-/// MountId of `mount_point` in the VFS registry, or kInvalidMountId.
-MountId MountIdOf(const char* mount_point)
+/// mount_seq of the live mount `id`, or 0.
+u32 MountSeqOf(MountId id)
 {
-    FindMountCtx ctx{mount_point, duetos::fs::kInvalidMountId};
+    FindMountCtx ctx{id, 0u};
+    duetos::fs::VfsMountEnumerate(
+        [](const MountEntry& e, MountId entry_id, void* cookie) -> bool
+        {
+            auto* c = static_cast<FindMountCtx*>(cookie);
+            if (entry_id != c->id)
+            {
+                return true;
+            }
+            c->mount_seq = e.mount_seq;
+            return false;
+        },
+        &ctx);
+    return ctx.mount_seq;
+}
+
+/// MountId of the mount `a` made, or kInvalidMountId when it is gone. Goes by
+/// mount_seq: another mount may have taken the path since.
+MountId LiveMountOf(const AttachedMount& a)
+{
+    FindMountCtx ctx{duetos::fs::kInvalidMountId, a.mount_seq};
+    if (a.mount_seq == 0u)
+    {
+        return ctx.id;
+    }
     duetos::fs::VfsMountEnumerate(
         [](const MountEntry& e, MountId id, void* cookie) -> bool
         {
             auto* c = static_cast<FindMountCtx*>(cookie);
-            if (PathEq(e.mount_point, c->mount_point))
+            if (e.mount_seq != c->mount_seq)
             {
-                c->id = id;
-                return false;
+                return true;
             }
-            return true;
+            c->id = id;
+            return false;
         },
         &ctx);
     return ctx.id;
@@ -196,6 +221,7 @@ void AttachForeign(const MountRequest& req)
     a.in_use = true;
     a.type = req.type;
     CopyPath(a.mount_point, sizeof(a.mount_point), req.mount_point);
+    a.mount_seq = MountSeqOf(id);
     a.device_handle = req.block_handle;
     a.entry_handle = (e != nullptr) ? e->block_handle : 0u;
     a.incarnation = (e != nullptr) ? e->expected_mount_incarnation : 0u;
@@ -262,6 +288,7 @@ void AttachNfs(const MountRequest& req)
     a.in_use = true;
     a.type = FsType::Nfs3;
     CopyPath(a.mount_point, sizeof(a.mount_point), req.mount_point);
+    a.mount_seq = MountSeqOf(id);
     a.nfs_handle = h;
     a.session_idx = sidx;
     ConsoleWrite("MOUNT: ");
@@ -375,6 +402,7 @@ void AttachSmb2(const MountRequest& req)
     a.in_use = true;
     a.type = FsType::Smb2;
     CopyPath(a.mount_point, sizeof(a.mount_point), req.mount_point);
+    a.mount_seq = MountSeqOf(id);
     a.smb2_handle = h;
     a.session_idx = sidx;
     ConsoleWrite("MOUNT: ");
@@ -387,21 +415,15 @@ void AttachSmb2(const MountRequest& req)
 #endif
 }
 
-void Detach(const MountRequest& req)
+/// Drops the mount if it is still there, then closes what it stood on.
+void Release(AttachedMount& a)
 {
-    const i32 slot = FindAttached(req.mount_point);
-    if (slot < 0)
-    {
-        ConsoleWriteln("MOUNT: not attached by `mount -t` (system and boot mounts are not detachable here)");
-        return;
-    }
-    AttachedMount& a = g_attached[static_cast<u32>(slot)];
+    const MountId id = LiveMountOf(a);
     if (a.type == FsType::Smb2)
     {
         // Drop the VFS entry first so no new lookup reaches the share, then
         // unregister (it waits for an in-flight call and wipes the session
         // keys), and only then close the socket the client was using.
-        const MountId id = MountIdOf(a.mount_point);
         if (id != duetos::fs::kInvalidMountId)
         {
             (void)duetos::fs::VfsUmount(id);
@@ -417,7 +439,6 @@ void Detach(const MountRequest& req)
     {
         // Same order as SMB2: no new lookup, then unregister (waits for the RPC
         // in flight), then close the socket it was using.
-        const MountId id = MountIdOf(a.mount_point);
         if (id != duetos::fs::kInvalidMountId)
         {
             (void)duetos::fs::VfsUmount(id);
@@ -431,7 +452,6 @@ void Detach(const MountRequest& req)
     }
     else
     {
-        const MountId id = MountIdOf(a.mount_point);
         if (id != duetos::fs::kInvalidMountId)
         {
             (void)duetos::fs::VfsUmount(id);
@@ -448,9 +468,34 @@ void Detach(const MountRequest& req)
             (void)duetos::fs::exfat::ExfatReleaseForeignVolume(a.entry_handle - 1u, a.incarnation);
         }
     }
-    ConsoleWrite("MOUNT: detached ");
-    ConsoleWriteln(a.mount_point);
     a = AttachedMount{};
+}
+
+/// Clears the rows whose mount somebody else removed: `install --replace`
+/// unmounts whatever is on the disk it erases. Such a row would block its path
+/// for good.
+void DropVanished()
+{
+    for (AttachedMount& a : g_attached)
+    {
+        if (a.in_use && LiveMountOf(a) == duetos::fs::kInvalidMountId)
+        {
+            Release(a);
+        }
+    }
+}
+
+void Detach(const MountRequest& req)
+{
+    const i32 slot = FindAttached(req.mount_point);
+    if (slot < 0)
+    {
+        ConsoleWriteln("MOUNT: not attached by `mount -t` (system and boot mounts are not detachable here)");
+        return;
+    }
+    Release(g_attached[static_cast<u32>(slot)]);
+    ConsoleWrite("MOUNT: detached ");
+    ConsoleWriteln(req.mount_point);
 }
 
 } // namespace
@@ -468,6 +513,7 @@ void CmdMountAttach(u32 argc, char** argv)
         return;
     }
     duetos::net::NetfsSleepLockAcquire(g_attach_lock);
+    DropVanished();
     if (req.kind == MountRequestKind::Detach)
     {
         Detach(req);

@@ -825,6 +825,32 @@ void TestRecordedStickBesideLegacyInstall()
     Reboot({2, 0});
     EXPECT_TRUE(duetos::fs::SystemVolumeSelect() == SystemVolumeSelectResult::Ambiguous);
     EXPECT_TRUE(Fat32SystemVolume() == nullptr);
+    // What an install that failed on a second disk may leave there: the kernels
+    // and directories, but neither the note, a slot record nor its own install
+    // record. Each of the three takes the system volume away from the healthy
+    // install; test_installer_target_refused checks that the installer leaves none.
+    for (const char* left : {"/boot/duetos-kernel.elf", "/boot/.duetos-installed", "/boot/duetos-slot.cfg", "record"})
+    {
+        Reset();
+        Format(0);
+        Format(2);
+        const Volume* half = Probe(0);
+        if (std::strcmp(left, "record") == 0)
+            ForgeOwnRecord(half);
+        else
+        {
+            SystemFileWriteScope scope(half);
+            EXPECT_TRUE(Fat32MkdirAtPath(half, "/boot"));
+            EXPECT_EQ(Fat32CreateAtPath(half, left, kPayload, 3), 3);
+        }
+        ForgeOwnRecord(Probe(2)); // the healthy, recorded install
+        Reboot({2, 0});
+        const bool harmless = std::strcmp(left, "/boot/duetos-kernel.elf") == 0;
+        EXPECT_TRUE(duetos::fs::SystemVolumeSelect() ==
+                    (harmless ? SystemVolumeSelectResult::Selected : SystemVolumeSelectResult::Ambiguous));
+        EXPECT_TRUE((Fat32SystemVolume() != nullptr) == harmless);
+        EXPECT_TRUE((Fat32EspVolume() != nullptr) == harmless);
+    }
     // Legacy evidence on two disks and no record anywhere: none adopted.
     Reset();
     Format(0);

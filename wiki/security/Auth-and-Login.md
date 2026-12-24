@@ -631,7 +631,11 @@ admin-only shell gate (`RequireAdmin`, the admin bypass of `RequireCap`,
   line admin.
 - The disk installer's grant check (`CallerMaySpendInstallGrant`) uses the
   same snapshot and also refuses every Remote session, as does destroying
-  the kept auth store.
+  the kept auth store. The install runs on its own task: that task binds its
+  input channel to the channel of the line that confirmed the erase (an
+  unbound task would count as the keyboard), and passes that line's session
+  generation, so a logout or a new login before the write grant is taken
+  ends the install with `NotAuthorized`.
 
 The same rule covers the other places that act on admin authority:
 

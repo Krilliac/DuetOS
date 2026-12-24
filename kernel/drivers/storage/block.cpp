@@ -1197,15 +1197,6 @@ bool ResolveToParentLocked(u32& handle, u64& first_lba)
     return false;
 }
 
-// Drop owned regions [to, count) — append-only truncation. Lets the
-// self-test append + roll back its own test regions without clobbering
-// production registrations that came before it.
-void TruncateOwnedRegions(u64 to)
-{
-    sync::SpinLockGuard guard(g_slots_lock);
-    g_owned_registry.Truncate(to);
-}
-
 void InvalidateGuardsForHandleLocked(u32 handle)
 {
     if (handle == kBlockHandleInvalid)
@@ -1265,12 +1256,13 @@ bool BlockOwnedRegionAddForGeneration(u32 handle, u32 expected_generation, u64 f
 u64 BlockOwnedRegionSnapshot()
 {
     sync::SpinLockGuard guard(g_slots_lock);
-    return g_owned_registry.region_count;
+    return g_owned_registry.next_serial;
 }
 
-void BlockOwnedRegionRollback(u64 snapshot)
+void BlockOwnedRegionRollback(u64 snapshot, u32 handle)
 {
-    TruncateOwnedRegions(snapshot);
+    sync::SpinLockGuard guard(g_slots_lock);
+    g_owned_registry.Rollback(snapshot, handle);
 }
 
 bool DiskRegionIsOwned(u32 handle, u64 lba, u32 count)
@@ -1308,7 +1300,7 @@ void BlockOwnedRegionSelfTest()
     using ::duetos::core::PanicWithValue;
     // Preserve production owned regions registered before this test (RAM
     // auto-owns, the FAT32 system volume): we only append + roll back.
-    const u64 snap = g_owned_registry.region_count;
+    const u64 snap = BlockOwnedRegionSnapshot();
 
     // --- Predicate logic on a fake handle no real device uses.
     const u32 H = 0xFFFF0001u;
@@ -1330,13 +1322,13 @@ void BlockOwnedRegionSelfTest()
     BlockOwnedRegionAdd(kBlockHandleInvalid, 0, 1000000, "any"); // wildcard
     if (!DiskRegionIsOwned(H + 1, 500, 1))
         PanicWithValue("blockguard", "wildcard region miss", 7);
-    TruncateOwnedRegions(snap); // drop the test + wildcard regions
+    BlockOwnedRegionRollback(snap, kBlockHandleInvalid); // drop the test + wildcard regions
 
     // --- Deny-mode write refusal on a fresh RAM disk owning only [0, 4).
     const u32 ram = RamBlockDeviceCreate("ramowntest", 512, 8); // auto-owns [0, 8)
     if (ram == kBlockHandleInvalid)
         PanicWithValue("blockguard", "ram create failed", 8);
-    TruncateOwnedRegions(snap); // drop the auto-own so sector 5 is unowned
+    BlockOwnedRegionRollback(snap, kBlockHandleInvalid); // drop the auto-own so sector 5 is unowned
     BlockOwnedRegionAdd(ram, 0, 4, "owned-half");
     const WriteGuardMode saved_mode = BlockOwnedWriteMode();
     BlockOwnedWriteSetMode(WriteGuardMode::Deny);
@@ -1350,7 +1342,7 @@ void BlockOwnedRegionSelfTest()
     // Restore the operator's mode (may be advisory/deny via cmdline) and
     // roll back to exactly the production regions we started with.
     BlockOwnedWriteSetMode(saved_mode);
-    TruncateOwnedRegions(snap);
+    BlockOwnedRegionRollback(snap, kBlockHandleInvalid);
 
     arch::SerialWrite("[block-owned-selftest] PASS (containment + straddle + wildcard + Deny refusal)\n");
 }
@@ -1969,7 +1961,7 @@ void BlockLayerSelfTest()
         const bool wrote_ok = BlockDeviceWrite(ph, 0, 1, write_b) == 0;
         const bool read_ok = BlockDeviceRead(h, 8, 1, read_buf) == 0;
         const bool oob_refused = BlockDeviceWrite(ph, 8, 1, write_a) == -1;
-        BlockOwnedRegionRollback(owned_snap);
+        BlockOwnedRegionRollback(owned_snap, kBlockHandleInvalid);
         (void)BlockDeviceUnregister(ph);
         if (!wrote_ok || !read_ok || !oob_refused)
         {

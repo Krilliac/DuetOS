@@ -948,6 +948,12 @@ bool Fat32Format(u32 block_handle, u64 partition_sector_count);
 /// Generation-checked sibling of `Fat32Format`: routes every format write
 /// through `BlockDeviceWriteForGeneration(..., expected_generation, ...)` and
 /// refuses if `expected_generation == 0` or the handle changed.
-bool Fat32FormatForGeneration(u32 block_handle, u32 expected_generation, u64 partition_sector_count);
+/// `progress` (nullptr = none) is called after every write of the FATs and the
+/// root cluster, at most 64 KiB each, with the bytes written so far and in all.
+/// It may sleep; the mount-table lock is held meanwhile, so it must not probe,
+/// mount or format a FAT32 volume.
+using Fat32FormatProgressFn = void (*)(void* ctx, u64 done, u64 total);
+bool Fat32FormatForGeneration(u32 block_handle, u32 expected_generation, u64 partition_sector_count,
+                              Fat32FormatProgressFn progress = nullptr, void* progress_ctx = nullptr);
 
 } // namespace duetos::fs::fat32

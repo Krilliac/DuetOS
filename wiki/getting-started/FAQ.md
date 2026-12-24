@@ -63,6 +63,14 @@ introspection, and record/replay. See
 Clang 18+, used as both the freestanding kernel compiler and the
 host cross-compiler for the userland Windows PE toolchain.
 
+### Why is the screen black after GRUB?
+
+Almost always too little memory. QEMU gives a guest 128 MiB unless told
+otherwise, and the kernel halts before it can draw anything. Add `-m 2G`
+(512 MiB is the minimum) and, for a second CPU, `-smp 2`. In VirtualBox or
+VMware set the machine's memory to 2 GB. If it stays black, start QEMU with
+`-serial stdio`: the kernel says there why it stopped.
+
 ### Why isn't the build system building?
 
 If you see "command not found" for `qemu-system-x86_64`, `grub-mkrescue`,

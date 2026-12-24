@@ -230,7 +230,8 @@ holds the volume lock and marks the volume for its lifetime. The volume lock
 is exclusive, so only FAT32 calls made by the scope's own task see the mark.
 The kernel's system-file writers take it: `SaveDiskExceptions`,
 tpm-baseline `SaveStore`, and the installer / updater ESP writers
-(`WriteSystemSentinel`, `StageFileVerified`, `StageBootArtifacts`,
+(`StageFallbackKernel`, `WriteSystemSentinel`, `InstallEvidenceRollback`,
+`StageFileVerified`, `StageBootArtifacts`,
 `PersistSlotStateWithRoot` (which the heartbeat, updater and shell
 `bootslot` reach through `PersistSlotState`), and the updater's
 `EnsureEspDirectory`). `Fat32Format` stamps every volume it formats as
@@ -327,6 +328,10 @@ formatter already chose larger ones, so an install to a disk over about
 `Fat32Format` now applies the mount path's own geometry check before its first
 write and refuses a device whose sector size is not 512 bytes (GAP: 4Kn
 disks), so it never destroys a disk it cannot use.
+It zeroes the root cluster before the FATs, so a format that dies half way over an
+older volume leaves an empty root instead of names whose clusters are gone. A
+device flush between the two keeps that order through a power cut on a disk with a
+volatile write cache; a device without a flush command gives no such promise.
 
 A directory holds at most 65536 records (2 MiB): 512 clusters of 4 KiB, but
 only 64 of 32 KiB or 32 of 64 KiB. `ReserveRunInDir` reports a directory of
@@ -457,7 +462,10 @@ sticks), use the explicit opt-in read-only helpers:
 reaches the latter (and the exFAT twin) through the admin-only
 `mount -t fat32|exfat <block-handle> <mount-point>`, which has no read-write
 option; `mount -u <mount-point>` detaches it and gives back its claim on the
-volume (`kernel/shell/shell_netfs_mount.cpp`). Both helpers:
+volume (`kernel/shell/shell_netfs_mount.cpp`). The shell knows its mounts by
+`mount_seq`: when `install --replace` took one away, the next `mount -t` or
+`mount -u` drops the row, and the path belongs to whoever mounted there since.
+Both helpers:
 
 1. Run full `ValidateGeometry` before touching the FAT or directory chains.
 2. Always register at a volume slot `>= 1` (**never slot 0**, even when no DuetOS-owned volume is present), so `Fat32Volume(0)` and boot persistence sinks can never target a foreign partition.

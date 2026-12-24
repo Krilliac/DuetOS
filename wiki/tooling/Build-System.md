@@ -495,7 +495,7 @@ CI is wired in `.github/workflows/`:
   binary first) against the debug artifact, with QEMU, OVMF, GRUB-EFI, parted, mtools and
   musl installed. Each leg runs with `TMPDIR` under the runner temp dir and
   `DUETOS_KEEP_WORK=1` and uploads its serial logs and the pictures of a failure as `tool-smoke-logs-<n>`. The `installer-uefi-smoke` job
-  builds its own `DUETOS_INSTALLER_KERNEL_EMBED=ON` kernel and runs
+  builds the published `x86_64-release` kernel (it embeds the kernel to install) and runs
   `installer-uefi-boot-smoke.sh`. A skip (exit 2) fails either job; the tool-smokes run step sets `DUETOS_SMOKE_STRICT=1` so `env-powerbtn-smoke.sh` exits 2 on SKIP. Neither
   gates `publish-rolling`.
 - `release.yml` is the intentional promotion path. It runs only for `v*` tag
@@ -531,7 +531,7 @@ See [Architecture Overview > CI topology](../getting-started/Architecture-Overvi
 
 | CMake option | Default | What it does |
 |--------------|---------|--------------|
-| `DUETOS_INSTALLER_KERNEL_EMBED` | `OFF` | Embed the stage-1 `duetos-kernel.elf` bytes into stage 2 via `.incbin` so the disk-installer's `install <handle> INSTALL` writes a real `/system/boot/duetos-kernel.elf` onto the freshly-formatted system partition. **Cost**: roughly doubles the kernel binary size and grows the ISO by the embedded stage-1 ELF payload. **Placement**: `kernel/arch/x86_64/linker.ld` floats `.kernel_elf_blob` at `max(32 MiB, post-.bss)` inside `boot.S`'s 1 GiB higher-half direct map and reserves `[_kernel_blob_start_phys, _kernel_blob_end_phys)` separately from `_kernel_start_phys.._kernel_end_phys` (see [Memory Management](../kernel/Memory-Management.md#memory-zones-and-zonedma-on-x86_64) for measured kernel sizes). CI job `installer-uefi-smoke` boots this configuration, installs from it and boots the installed disk under OVMF.<br>Build with: `cmake -DDUETOS_INSTALLER_KERNEL_EMBED=ON --preset x86_64-debug`. |
+| `DUETOS_INSTALLER_KERNEL_EMBED` | `OFF`; `ON` in every `x86_64-release*` preset | Embed the stage-1 `duetos-kernel.elf` bytes into stage 2 via `.incbin` so the disk-installer's `install` writes a real `/system/boot/duetos-kernel.elf` onto the freshly-formatted system partition. **Cost**: roughly doubles the kernel binary size and grows the ISO by the embedded stage-1 ELF payload. **Placement**: `kernel/arch/x86_64/linker.ld` floats `.kernel_elf_blob` at `max(32 MiB, post-.bss)` inside `boot.S`'s 1 GiB higher-half direct map and reserves `[_kernel_blob_start_phys, _kernel_blob_end_phys)` separately from `_kernel_start_phys.._kernel_end_phys` (see [Memory Management](../kernel/Memory-Management.md#memory-zones-and-zonedma-on-x86_64) for measured kernel sizes). **Measured** (x86_64-release-lab, 2026-12-21): the ISO grows from 36.4 MB to 60.9 MB. CI job `installer-uefi-smoke` boots this configuration, installs from it and boots the installed disk under OVMF.<br>Build with: `cmake -DDUETOS_INSTALLER_KERNEL_EMBED=ON --preset x86_64-debug`. |
 
 ## Build Optimisations
 

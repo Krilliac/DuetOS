@@ -10880,7 +10880,8 @@ writes. The installer/DuetFS registration + a runtime soak gate the default
 flip (Roadmap).
 
 **Detail.** The self-test snapshots the registry count and rolls back only its
-own appended test regions (`TruncateOwnedRegions(snap)`), so it no longer
+own appended test regions (since 2026-12-21 by serial, `BlockOwnedRegionRollback`;
+see the b1-install disk installer entry), so it no longer
 clobbers the production registrations that now precede it. Region table bumped
 16 → 32 (two entries per partition volume + RAM devices + headroom).
 
@@ -21065,6 +21066,31 @@ Ruled out:
   whole directory, so walkers ask for `kReaddirMaxEntries`, or make one call
   when they keep only the first entries. `DirPage` goes smaller only when the
   heap has no block of that size.
+
+### Disk installer: embedded kernel in release images, typed confirmation, own task (2026-12-21, b1-install)
+
+- Every `x86_64-release*` preset embeds the stage-1 kernel (`DUETOS_INSTALLER_KERNEL_EMBED=ON`). The ISO grows by about 24 MB; without it the published image could only produce a disk that does not start.
+- `Install()` refuses before the first write: no kernel or loader, unsuitable disk, disk in use, disk or session changed since the confirmation. The rules live in the pure header `fs/installer_plan.h`, so the list a person sees and the check that guards the write are the same function.
+- "Started from install media" is stated by the ISO's menu (`install-media=1`), never inferred. Any other boot counts as one from an installed disk, and every disk that could hold the running system is refused with no override. From the ISO an old install on a disk is only `Mounted`, and `--replace` is the opt-in.
+- The ISO's own disk is recognised by its volume id `DUETOS_INSTALL` and needs `--replace-media`. A disk where that check, or the read of its first sectors, fails is refused with no override: a read error must not turn the install stick into an ordinary target.
+- Progress and rest come from the lowest loop that does the work: `Fat32FormatForGeneration` calls back after every write, a copy after every chunk. Reporting between the steps left the formats of a 500 GB disk silent for a minute.
+- The erase is confirmed by typing `ERASE <disk name>`, checked against the input channel, console session and auth generation that asked.
+- The install runs on its own task, which binds itself to the asking line's input channel. The write grant and `CallerMaySpendInstallGrant` are unchanged.
+- An install takes `/esp` and `/system` over only from an earlier install of the same session, known by its `mount_seq`; any other mount there refuses the install before the first write. An open FAT32 volume makes its disk "in use" without a mount point.
+- Owned-write regions carry a registration serial, and `BlockOwnedRegionRollback(mark, handle)` removes by serial and device. The table reuses freed slots, so cutting it back to an earlier length left the disk of a failed install on the allow-list. The mark is taken, and rolled back, inside the storage-pass hold: a row that another pass added for the same disk while the install waited is not the install's.
+- Every copy an install promises must arrive, or the install fails and the slot record is not written. The disk of an unfinished install stays installable for the session by its block generation, not by what is on it.
+- Slot record, install note and install records are written last, in this order, and a failed install deletes them. The selection rule stays strict instead: an unrecorded volume with install files beside a recorded one still selects nothing, because a real install that predates records looks the same as a failed one.
+- The shell's `mount -t` table knows a mount by its `mount_seq` and drops rows whose mount is gone. The installer does not call into the shell for this: a hook would tie the file system layer to one front end.
+
+Rejected:
+- Taking a missing `slot=` as "started from install media": the installed menu's legacy entry has none, and GRUB falls back to that entry by itself.
+- Trusting the selected system volume alone: with two installs attached nothing is selected.
+- Reading the kernel back from the boot ISO instead of embedding it: needs an ISO9660 reader and a trusted way to tell which medium was booted.
+- A y/N prompt: one stray key would erase a disk.
+- "Installed" with a line for each missing copy: the missing one may be the fallback that the next failed boot needs, and a disk that drops a file after three retries will drop more.
+- Closing the first disk's volumes when a second install moves the mount points: one of them may be the selected system volume, which holds the session's settings.
+- A blocking prompt that reads keys inside the command: the shell line is shared by the keyboard, COM1 and drsh, and the desktop would stop.
+- Letting the worker inherit authority without a channel binding: an unbound task counts as local keyboard input, so a COM1 line would gain the keyboard's rights.
 
 ## 2026-12-23: a drsh client that left is found by sending it data (v-small-kernel)
 

@@ -1713,6 +1713,11 @@ void Dispatch(char* line)
         return;
     }
 
+    // An open question of `install` takes the next line typed where it was
+    // asked, before history, pipes or aliases can touch it.
+    if (chain.Nesting() == 1u && ShellInstallTakeLine(line))
+        return;
+
     // Dispatch never writes past the caller's NUL: callers hand in
     // buffers of every size (a script line is kScriptLineMax = 64
     // bytes, g_input is kInputMax). History recall and alias

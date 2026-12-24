@@ -671,7 +671,7 @@ constexpr bool PartitionCookieGenMatches(const PartitionCookieFields& f, u32 par
 
 /// Register an LBA region [first_lba, first_lba+count) on `handle`
 /// (or kBlockHandleInvalid for "every device") as DuetOS-owned and thus
-/// writable. Up to 16 regions cached.
+/// writable. At most kMaxOwnedRegions at a time.
 void BlockOwnedRegionAdd(u32 handle, u64 first_lba, u64 count, const char* tag);
 
 /// Generation-checked sibling of `BlockOwnedRegionAdd`: atomically verifies
@@ -679,15 +679,16 @@ void BlockOwnedRegionAdd(u32 handle, u64 first_lba, u64 count, const char* tag);
 /// any partition parent under the slot lock before adding owned regions.
 bool BlockOwnedRegionAddForGeneration(u32 handle, u32 expected_generation, u64 first_lba, u64 count, const char* tag);
 
-/// Snapshot the current owned-region count so a multi-step writer
-/// (e.g. the disk installer) can roll back speculative registrations
-/// via `BlockOwnedRegionRollback` if the operation fails before commit.
+/// Mark the current point in the order of registrations, so a multi-step
+/// writer (e.g. the disk installer) can roll back speculative ones via
+/// `BlockOwnedRegionRollback` if the operation fails before commit.
 u64 BlockOwnedRegionSnapshot();
 
-/// Roll back owned-region registrations appended after `snapshot`
-/// (strictly monotonically non-increasing: values >= current count are
-/// a no-op).
-void BlockOwnedRegionRollback(u64 snapshot);
+/// Take back what was registered for `handle` since `snapshot`
+/// (kBlockHandleInvalid: for every device). A region that an older one
+/// already covered was never added, so it stays. Regions of partition views
+/// go with the view when it is unregistered.
+void BlockOwnedRegionRollback(u64 snapshot, u32 handle);
 
 
 /// True iff [lba, lba+count) is FULLY contained in some registered

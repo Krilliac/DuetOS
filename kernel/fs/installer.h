@@ -1,5 +1,6 @@
 #pragma once
 
+#include "fs/installer_plan.h"
 #include "util/result.h"
 #include "util/types.h"
 
@@ -16,30 +17,29 @@
  *      path can find it via `GptFindCrashDumpRegion` instead of
  *      trusting the last 4 MiB of the namespace to be unused
  *   4. Stage BOOTX64.EFI (an embedded GRUB x86_64-efi image) at the
- *      UEFI removable-media path, stage the embedded kernel ELF (when
- *      DUETOS_INSTALLER_KERNEL_EMBED is ON) into the inactive A/B
- *      slot on the ESP with read-back validation, and persist the
+ *      UEFI removable-media path, stage the embedded kernel ELF into both
+ *      A/B slots on the ESP with read-back validation, and persist the
  *      boot-slot state + generated grub.cfg (`PersistSlotState`)
- *   5. Mount ESP at /esp, system at /system
+ *   5. Mount ESP at /esp, system at /system (taking both points over from an
+ *      earlier install of the same session)
  *
  * The staged BOOTX64.EFI is GRUB, built to read the generated
- * /boot/grub/grub.cfg (+ grubenv) and load the kernel via Multiboot2, so a
- * completed install is meant to boot under UEFI. That is not proven yet:
- * tools/test/installer-uefi-boot-smoke.sh does not complete an install
- * (wiki/filesystem/Boot-Slots.md, Known Limits). The BIOS path is not
- * installed: no i386-pc core image is written to the disk. A build without
- * GRUB x86_64-efi tooling stages no boot loader (WARN).
+ * /boot/grub/grub.cfg (+ grubenv) and load the kernel via Multiboot2;
+ * tools/test/installer-uefi-boot-smoke.sh installs and then boots the disk
+ * alone. The BIOS path is not installed: no i386-pc core image is written to
+ * the disk.
  *
- * When the kernel-ELF embed is OFF, the slot staging is skipped
- * and the operator stages kernel bytes out-of-band (USB /
- * network); the generated grub.cfg's legacy menuentry still
- * points at /system/boot/duetos-kernel.elf.
- *
- * Pre-conditions enforced by `Install`:
- *   - block handle is registered + writable
- *   - disk_sector_count >= kMinInstallSectors (~550 MiB at 512B —
- *     ESP + min-system + crash-dump + GPT overhead)
- *   - caller already passed the user-typed "INSTALL" confirmation
+ * Pre-conditions enforced by `Install`, all before the first write:
+ *   - the target passes CheckTarget (fs/installer_plan.h): a whole, writable,
+ *     non-RAM disk with 512-byte sectors, at least kMinInstallSectors, that
+ *     holds no mounted volume, is not the DuetOS ISO, and cannot be the disk
+ *     this system was started from (DescribeTarget)
+ *   - there is a kernel and a boot loader to install (embedded in the build,
+ *     DUETOS_INSTALLER_KERNEL_EMBED + GRUB x86_64-efi tooling, or passed as
+ *     BootArtifacts). A build without them used to erase the disk and leave
+ *     it unbootable; InstallOptions::layout_only opts in to that layout
+ *   - the calling line is an admin session on its own console
+ * The user-typed confirmation is the caller's job.
  *
  * Side effects:
  *   - DESTRUCTIVE write to LBAs 0..33 + N-33..N-1 (GPT)
@@ -51,8 +51,9 @@
  *   - Two new entries materialise in the block layer + the VFS
  *     mount registry: /esp and /system
  *
- * Context: kernel. Synchronous (polling block I/O); blocking is
- * acceptable in a shell-driven flow but not from an IRQ handler.
+ * Context: kernel, task context. Synchronous: minutes on a slow disk. The
+ * shell runs it on a task of its own (shell/shell_install.cpp); pass an
+ * InstallProgressFn that sleeps now and then so the watchdogs stay quiet.
  */
 
 namespace duetos::fs::fat32
@@ -92,9 +93,7 @@ inline constexpr u64 kMinInstallSectors = kEspSectors + kMinSystemSectors + kCra
 /// Result of an install attempt. `disk_handle` is the parent block
 /// handle the install ran against; `esp_handle` and `system_handle`
 /// are the freshly-created partition block handles, both mounted at
-/// `/esp` and `/system` respectively. On failure all three handles
-/// remain at the boot state and no destructive writes are committed
-/// — `Install` validates pre-conditions before touching the disk.
+/// `/esp` and `/system` respectively. Filled only on success.
 struct Report
 {
     u32 disk_handle;
@@ -108,12 +107,11 @@ struct Report
     u64 system_last_lba;
     u64 crashdump_first_lba;
     u64 crashdump_last_lba;
-    u32 staged_slot;              // boot_slot::Slot (as u32) the embedded kernel ELF was staged into on the
-                                  // ESP; 0 (kInvalid) when no kernel was embedded or staging failed.
-    bool efi_staged;              // true if /EFI/BOOT/BOOTX64.EFI was staged & verified on the ESP.
-    bool slot_a_staged;           // true if /boot/duetos-kernel-a.elf was staged & verified on the ESP.
-    bool slot_b_staged;           // true if /boot/duetos-kernel-b.elf was staged & verified on the ESP.
-    bool duetfs_sentinel_written; // true if /etc/installed was written on a DuetFS system partition.
+    u32 staged_slot;    // boot_slot::Slot (as u32) the embedded kernel ELF was staged into on the
+                        // ESP; 0 (kInvalid) only after a layout_only install.
+    bool efi_staged;    // true if /EFI/BOOT/BOOTX64.EFI was staged & verified on the ESP.
+    bool slot_a_staged; // true if /boot/duetos-kernel-a.elf was staged & verified on the ESP.
+    bool slot_b_staged; // true if /boot/duetos-kernel-b.elf was staged & verified on the ESP.
 };
 
 enum class Status : u32
@@ -130,6 +128,70 @@ enum class Status : u32
     SystemMountFailed = 9,
     EspGrubCfgWriteFailed = 10,
     SystemVolumeRecordFailed = 11, // SYSVOL.DAT install record write (fs/system_volume.h)
+    // Refusals before the first write:
+    NoKernelImage = 12,         // no kernel embedded in this build and none passed in
+    NoBootLoader = 13,          // no GRUB x86_64-efi image embedded and none passed in
+    DiskInUse = 14,             // holds a mounted or open volume, or this system may have been started from it
+    NotWholeDisk = 15,          // a partition view or a RAM disk
+    UnsupportedSectorSize = 16, // not 512 bytes per sector
+    DiskChanged = 17,           // not the device the caller looked at (InstallOptions::expected_generation)
+    NotAuthorized = 18,         // the calling line is not an admin session, or the session changed
+    InstallMedia = 19,          // carries the DuetOS ISO (InstallOptions::replace_media)
+    DiskTooLarge = 20,          // past the partition-cookie ceiling (1 PiB)
+    DiskUnreadable = 21,        // a read of what is on it failed, so nobody knows what would be erased
+    MountPointInUse = 22,       // /esp or /system is taken by a mount that no install made
+    // After the erase: a file of the system partition (fallback kernel, install note) was not written.
+    SystemFilesFailed = 23,
+    // Before the first write: --replace could not close a volume on the disk; others may be closed already.
+    DetachFailed = 24,
+};
+
+/// What an install is doing. The order is the order of work.
+enum class InstallStep : u8
+{
+    PartitionTable = 1,
+    FormatEsp,
+    FormatSystem,
+    SystemFiles, // on FAT32, the fallback kernel
+    BootLoader,
+    KernelA,
+    KernelB,
+    BootMenu, // slot state, grub.cfg, install note, install records, mounts
+};
+inline constexpr u32 kInstallStepCount = 8;
+
+/// Called on the installing task: once when a step starts (`done` and `total`
+/// 0), and within a FAT32 format or a file copy after every write and every
+/// 4 KiB read back. There `done` / `total` are bytes written plus bytes read
+/// back. May sleep, but runs with the storage-pass mutex held, and with the
+/// FAT32 mount-table lock during a format or the lock of the volume being
+/// written during a copy: it must not start a storage pass or touch a FAT32
+/// volume, and other tasks that need one of these wait until the step ends.
+using InstallProgressFn = void (*)(void* ctx, InstallStep step, u64 done, u64 total);
+
+struct InstallOptions
+{
+    /// Lay out the partitions although there is no kernel or boot loader to
+    /// put on them (`install H INSTALL --layout-only`, for a developer who
+    /// stages the files by hand). The disk will not start. What the build does
+    /// carry is copied, and must arrive. Without a kernel the slot record still
+    /// says `active=a`: /boot/duetos-kernel-a.elf on the ESP is where to put one.
+    bool layout_only = false;
+    /// Detach the volumes mounted from the disk instead of refusing it
+    /// (`install NAME --replace`): an earlier install on the disk is mounted at
+    /// every boot. A disk this system may have been started from is refused
+    /// regardless (DescribeTarget).
+    bool replace_mounted = false;
+    /// Erase a disk that carries the DuetOS ISO (`--replace-media`): most likely
+    /// the stick this system was started from. It runs from memory by then.
+    bool replace_media = false;
+    /// BlockDeviceGeneration of the disk the person confirmed; 0 = not pinned.
+    u32 expected_generation = 0;
+    /// AuthSessionSnapshot::generation of the session that confirmed; 0 = not
+    /// pinned. Checked with the admin rule right before the install grant.
+    u64 expected_session = 0;
+    InstallProgressFn progress = nullptr;
+    void* progress_ctx = nullptr;
 };
 
 const char* StatusName(Status s);
@@ -164,7 +226,14 @@ struct BootStageReport
 /// Run the install pipeline against `block_handle`. Returns
 /// `Status::Ok` and fills `*out_report` on success. On any failure
 /// returns the matching status, leaves `*out_report` untouched, and
-/// logs a one-line `core::Log` reason. Caller is responsible for
+/// logs a one-line `core::Log` reason. A copy that fails, whichever file it is,
+/// fails the install, and no slot record is written before every slot's
+/// kernel is on the disk (one exception: InstallOptions::layout_only in a build
+/// without a kernel). The install note and the install records come last. A
+/// failure after the slot record deletes all of these again, best effort, because
+/// on a second disk they would take the system volume away from the computer's
+/// own install. The disk of an install that failed after the erase
+/// stays a legal target for the rest of the session. Caller is responsible for
 /// having already verified the user-typed "INSTALL" confirmation
 /// token before reaching here.
 ///
@@ -179,8 +248,35 @@ Status Install(u32 block_handle, bool use_duetfs_system, Report* out_report);
 /// configuration to be staged onto the ESP instead of relying solely
 /// on `.incbin`-embedded RAMFS blobs. Passing `artifacts == nullptr`
 /// behaves identically to `Install`.
+/// `options == nullptr` means the defaults.
 Status InstallWithArtifacts(u32 block_handle, bool use_duetfs_system, const BootArtifacts* artifacts,
-                            Report* out_report);
+                            Report* out_report, const InstallOptions* options = nullptr);
+
+/// Ok, or NoKernelImage / NoBootLoader: whether `artifacts` (nullptr = what
+/// this build embeds) hold what a disk needs to start. Pure memory reads.
+Status CheckPayload(const BootArtifacts* artifacts);
+
+/// Fill `*out` with what the block, GPT and mount registries say about
+/// `block_handle`, for CheckTarget and the disk list. Reads up to 260 KiB of the
+/// device (only a blank one that far) and looks for DuetOS boot files on its FAT32 volumes. Task context;
+/// the GPT registry has no lock of its own, so hold the storage-pass mutex
+/// (fs/system_volume.h) across a list.
+///
+/// `runs_system` fails closed. The kernel cannot tell which disk GRUB loaded it
+/// from, so only the ISO's menu (boot/grub/grub.cfg, `install-media=1`) says
+/// that no disk is in use. Without that word, `slot=` or not, it is set for
+/// every disk that could hold the running system: the selected system volume or
+/// ESP, DuetOS boot files, or a DuetOS partition type; and while no system
+/// volume is selected, any FAT32 or EFI system partition and any content no
+/// partition table describes. A disk that an install of this session erased and
+/// did not finish is excepted, unless the selected system volume or ESP is on it.
+void DescribeTarget(u32 block_handle, TargetDisk* out);
+
+/// Ok, or MountPointInUse: whether /esp and /system are free for an install on
+/// `disk`, free meaning empty, left by an earlier install of this session, or
+/// (with `replace_mounted`) on `disk` itself. Task context, storage-pass mutex
+/// held.
+Status CheckMountPoints(u32 disk, bool replace_mounted);
 
 /// Stage-first atomic replacement + byte-for-byte read-back check on a
 /// writable FAT32 volume. Used by both `installer` and `updater` to
@@ -188,11 +284,30 @@ Status InstallWithArtifacts(u32 block_handle, bool use_duetfs_system, const Boot
 /// metadata, and `grub.cfg`.
 bool StageFileVerified(const fat32::Volume* vol, const char* path, const u8* bytes, u64 len);
 
+/// Where a staged file reports to; a null `fn` reports nothing.
+struct StageProgress
+{
+    InstallProgressFn fn = nullptr;
+    void* ctx = nullptr;
+};
+
+/// StageFileVerified for a file that does not exist yet, in chunks of 16 to
+/// 256 KiB (by how long the last one took) with a progress call after each; the
+/// caller reports the start of `step`. Up to three failed transfers are tried
+/// again where the failure left the file as it was. The file is written once instead of staged and
+/// swapped. The volume lock is held for the whole copy, sleeps in the progress
+/// call included, so nobody sees the partial file. A power cut half way leaves
+/// one, which is why an existing target (an update) takes the StageFileVerified
+/// path instead.
+bool StageFileWithProgress(const fat32::Volume* vol, const char* path, const u8* bytes, u64 len, InstallStep step,
+                           const StageProgress& progress);
+
 /// Stage the ESP directory skeleton (`/EFI`, `/EFI/BOOT`, `/boot`,
 /// `/boot/grub`), optional `/EFI/BOOT/BOOTX64.EFI`, A/B kernel slot
 /// images (`/boot/duetos-kernel-{a,b}.elf`), `/boot/duetos-slot.cfg`,
 /// and `/boot/grub/grub.cfg`. Idempotent on already-initialised ESPs.
-bool StageBootArtifacts(const fat32::Volume* esp_vol, const BootArtifacts* artifacts, BootStageReport* out_report);
+bool StageBootArtifacts(const fat32::Volume* esp_vol, const BootArtifacts* artifacts, BootStageReport* out_report,
+                        const StageProgress& progress = {});
 
 /// Pure-math layout planner — given `disk_sectors`, fills in the
 /// inclusive LBA ranges Install would assign for ESP / system /

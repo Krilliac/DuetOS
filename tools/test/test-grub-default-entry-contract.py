@@ -100,6 +100,19 @@ class GrubDefaultEntryContract(unittest.TestCase):
             self.assertIn("autologin=1", entry["cmdline"].split(), f"entry {index} {entry['title']!r}")
             self.assertIn("(autologin)", entry["title"], f"entry {index} title")
 
+    def test_every_entry_says_it_is_install_media(self) -> None:
+        # `install` treats a boot without this word as one from an installed
+        # disk and then refuses to replace any DuetOS (kernel/fs/installer.cpp).
+        for index, entry in enumerate(self.entries):
+            self.assertIn("install-media=1", entry["cmdline"].split(), f"entry {index} {entry['title']!r}")
+
+    def test_iso_volume_id_is_the_one_install_refuses(self) -> None:
+        plan = (ROOT / "kernel" / "fs" / "installer_plan.h").read_text(encoding="utf-8")
+        build = (ROOT / "kernel" / "CMakeLists.txt").read_text(encoding="utf-8")
+        wanted = re.findall(r'kInstallMediaVolumeId\[\]\s*=\s*"([^"]+)"', plan)
+        self.assertEqual(len(wanted), 1, "installer_plan.h must define kInstallMediaVolumeId once")
+        self.assertEqual(re.findall(r"-volid\s+(\S+)", build), wanted, "duetos.iso volume id")
+
     def test_parser_rejects_the_old_autologin_default(self) -> None:
         # Guard against the check going vacuous: the pre-2026-12 menu
         # (default=11) must fail the same predicate the live menu passes.

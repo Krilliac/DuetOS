@@ -72,6 +72,17 @@ the installer ships it.
 DUETOS_TIMEOUT=30 tools/qemu/run.sh build/x86_64-debug/duetos.iso
 ```
 
+`run.sh` sets the guest's RAM. If you start QEMU yourself, pass `-m 2G -smp 2`:
+
+```bash
+qemu-system-x86_64 -m 2G -smp 2 -bios /usr/share/ovmf/OVMF.fd \
+    -cdrom build/x86_64-release/duetos.iso -serial stdio
+```
+
+The minimum is 512 MiB. Measured on the release-lab ISO (UEFI, 2 CPUs,
+2026-12-21): 256 MiB reaches the login screen, 224 MiB halts before the first
+frame.
+
 The default boot ends at the login screen of the Duet desktop. The
 serial log reaches the `bringup-complete` metrics line and the login gate
 message. A host without KVM can need much more than 30 s.

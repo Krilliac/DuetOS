@@ -400,7 +400,9 @@ void TestInstallReusesGptViewsUnderOneStoragePass()
     const std::size_t guard = Find(fn, "InstallPartitionRollback part_guard(");
     const std::size_t record = Find(fn, "SystemVolumeRecordInstallPinned(");
     EXPECT_TRUE(scope != std::string::npos);
-    EXPECT_TRUE(owned != std::string::npos && owned < scope); // released before the owned-region rollback
+    // Marked and rolled back inside the hold, so the row of a pass that ran
+    // before this one is never taken for the install's own.
+    EXPECT_TRUE(owned != std::string::npos && scope < owned && owned < gpt_init);
     EXPECT_TRUE(gpt_init != std::string::npos && scope < gpt_init);
     EXPECT_TRUE(gpt_probe != std::string::npos && gpt_init < gpt_probe);
     EXPECT_TRUE(views != std::string::npos && gpt_probe < views);

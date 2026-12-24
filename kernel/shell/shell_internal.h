@@ -1084,7 +1084,11 @@ void CmdLsmod();
 void CmdMkfs(u32 argc, char** argv);
 void CmdMkfsDuetfs(u32 argc, char** argv);
 void CmdFstrim(u32 argc, char** argv);
+// shell_install.cpp. ShellInstallTakeLine: true when `line` answered an open
+// question of `install` (which disk, `ERASE <name>`) and must not run as a
+// command. Dispatch asks it about every top-level line.
 void CmdInstall(u32 argc, char** argv);
+bool ShellInstallTakeLine(const char* line);
 void CmdLastdump();
 
 // ---------------------------------------------------------------

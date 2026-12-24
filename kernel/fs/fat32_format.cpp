@@ -149,21 +149,78 @@ void BuildFsInfo(u8 sec[kSectorSize], u32 free_count)
     sec[511] = 0xAA;
 }
 
-i32 FormatWriteSector(u32 block_handle, bool check_gen, u32 expected_generation, u64 lba, const void* buf)
+i32 FormatWrite(u32 block_handle, bool check_gen, u32 expected_generation, u64 lba, u32 count, const void* buf)
 {
 #ifdef DUETOS_HOST_TEST
     if (check_gen && (!drivers::storage::BlockDeviceIsAlive(block_handle) ||
                       drivers::storage::BlockDeviceGeneration(block_handle) != expected_generation))
         return -1;
-    return drivers::storage::BlockDeviceWrite(block_handle, lba, 1, buf);
+    return drivers::storage::BlockDeviceWrite(block_handle, lba, count, buf);
 #else
     if (check_gen)
-        return drivers::storage::BlockDeviceWriteForGeneration(block_handle, expected_generation, lba, 1, buf);
-    return drivers::storage::BlockDeviceWrite(block_handle, lba, 1, buf);
+        return drivers::storage::BlockDeviceWriteForGeneration(block_handle, expected_generation, lba, count, buf);
+    return drivers::storage::BlockDeviceWrite(block_handle, lba, count, buf);
 #endif
 }
 
-bool Fat32FormatImpl(u32 block_handle, bool check_gen, u32 expected_generation, u64 partition_sector_count)
+// False on an I/O error. A device without a flush command offers no barrier, and
+// the format goes on without one.
+bool FormatFlush(u32 block_handle, bool check_gen, u32 expected_generation)
+{
+#ifdef DUETOS_HOST_TEST
+    if (check_gen && (!drivers::storage::BlockDeviceIsAlive(block_handle) ||
+                      drivers::storage::BlockDeviceGeneration(block_handle) != expected_generation))
+        return false;
+    return drivers::storage::BlockDeviceFlush(block_handle) >= 0;
+#else
+    return (check_gen ? drivers::storage::BlockDeviceFlushForGeneration(block_handle, expected_generation)
+                      : drivers::storage::BlockDeviceFlush(block_handle)) >= 0;
+#endif
+}
+
+i32 FormatWriteSector(u32 block_handle, bool check_gen, u32 expected_generation, u64 lba, const void* buf)
+{
+    return FormatWrite(block_handle, check_gen, expected_generation, lba, 1, buf);
+}
+
+// Zero `count` sectors from `lba` on, in writes of up to 64 KiB: the FATs of a
+// 500 GB volume are 238,000 sectors. Reports after every write.
+// Caller holds Fat32MountGuard; `scratch` (kScratchBytes) stands in when the
+// heap has no 64 KiB block. Contents of `scratch` are lost.
+bool FormatZeroSectors(u32 block_handle, bool check_gen, u32 expected_generation, u64 lba, u64 count, u8* scratch,
+                       Fat32FormatProgressFn progress, void* progress_ctx)
+{
+    constexpr u32 kBatchBytes = 64 * 1024;
+    u8* const heap = static_cast<u8*>(mm::KMalloc(kBatchBytes));
+    u8* const zeros = (heap != nullptr) ? heap : scratch;
+    const u32 bytes = (heap != nullptr) ? kBatchBytes : internal::kScratchBytes;
+    internal::VZero(zeros, bytes);
+    u32 batch = bytes / kSectorSize;
+    bool ok = true;
+    for (u64 done = 0; ok && done < count;)
+    {
+        const u32 n = (count - done < batch) ? static_cast<u32>(count - done) : batch;
+        if (FormatWrite(block_handle, check_gen, expected_generation, lba + done, n, zeros) >= 0)
+        {
+            done += n;
+            if (progress != nullptr)
+                progress(progress_ctx, done * kSectorSize, count * kSectorSize);
+        }
+        else
+        {
+            // The device may take less per command (an NVMe MDTS below 64 KiB
+            // is refused, not split). A bad sector still fails at one.
+            ok = n > 1;
+            batch = n / 2;
+        }
+    }
+    if (heap != nullptr)
+        mm::KFree(heap);
+    return ok;
+}
+
+bool Fat32FormatImpl(u32 block_handle, bool check_gen, u32 expected_generation, u64 partition_sector_count,
+                     Fat32FormatProgressFn progress, void* progress_ctx)
 {
     if (check_gen && (expected_generation == 0u || !drivers::storage::BlockDeviceIsAlive(block_handle) ||
                       drivers::storage::BlockDeviceGeneration(block_handle) != expected_generation))
@@ -260,27 +317,22 @@ bool Fat32FormatImpl(u32 block_handle, bool check_gen, u32 expected_generation, 
                 err_msg = "Fat32Format: FSInfo write failed";
         }
 
-        // ---- Both FATs: zero all sectors first, then patch the leading
-        // three entries on both FAT copies' first sector.
+        // ---- The root cluster (cluster 2) before the FATs: a format that dies
+        // half way over an older volume then leaves an empty root, not names whose
+        // clusters are gone. The flush keeps that order through a power cut on a disk
+        // with a volatile write cache. Next both FATs, zeroed, and last the leading
+        // three entries in the first sector of each copy.
+        if (err_msg == nullptr &&
+            (!FormatZeroSectors(block_handle, check_gen, expected_generation,
+                                kReservedSectors + u64(fats_total_sectors), spc, sec, nullptr, nullptr) ||
+             !FormatFlush(block_handle, check_gen, expected_generation) ||
+             !FormatZeroSectors(block_handle, check_gen, expected_generation, kReservedSectors, fats_total_sectors, sec,
+                                progress, progress_ctx)))
+            err_msg = "Fat32Format: zeroing the root cluster or the FATs failed";
         if (err_msg == nullptr)
         {
             for (u32 i = 0; i < kSectorSize; ++i)
                 sec[i] = 0;
-            for (u32 fat_idx = 0; fat_idx < kNumFats && err_msg == nullptr; ++fat_idx)
-            {
-                const u32 fat_start = kReservedSectors + fat_idx * fat_size;
-                for (u32 s = 0; s < fat_size; ++s)
-                {
-                    if (FormatWriteSector(block_handle, check_gen, expected_generation, fat_start + s, sec) < 0)
-                    {
-                        err_msg = "Fat32Format: FAT zero-fill failed";
-                        break;
-                    }
-                }
-            }
-        }
-        if (err_msg == nullptr)
-        {
             StoreU32(sec + 0, 0x0FFFFFF8u);
             StoreU32(sec + 4, 0x0FFFFFFFu);
             StoreU32(sec + 8, 0x0FFFFFFFu);
@@ -290,22 +342,6 @@ bool Fat32FormatImpl(u32 block_handle, bool check_gen, u32 expected_generation, 
                 if (FormatWriteSector(block_handle, check_gen, expected_generation, fat_start, sec) < 0)
                 {
                     err_msg = "Fat32Format: FAT entry write failed";
-                    break;
-                }
-            }
-        }
-
-        // ---- Root cluster: zero `spc` sectors at cluster 2.
-        if (err_msg == nullptr)
-        {
-            for (u32 i = 0; i < kSectorSize; ++i)
-                sec[i] = 0;
-            const u32 data_start_lba = kReservedSectors + fats_total_sectors;
-            for (u32 s = 0; s < spc; ++s)
-            {
-                if (FormatWriteSector(block_handle, check_gen, expected_generation, data_start_lba + s, sec) < 0)
-                {
-                    err_msg = "Fat32Format: root-cluster zero failed";
                     break;
                 }
             }
@@ -331,12 +367,14 @@ bool Fat32FormatImpl(u32 block_handle, bool check_gen, u32 expected_generation, 
 
 bool Fat32Format(u32 block_handle, u64 partition_sector_count)
 {
-    return Fat32FormatImpl(block_handle, /*check_gen=*/false, 0u, partition_sector_count);
+    return Fat32FormatImpl(block_handle, /*check_gen=*/false, 0u, partition_sector_count, nullptr, nullptr);
 }
 
-bool Fat32FormatForGeneration(u32 block_handle, u32 expected_generation, u64 partition_sector_count)
+bool Fat32FormatForGeneration(u32 block_handle, u32 expected_generation, u64 partition_sector_count,
+                              Fat32FormatProgressFn progress, void* progress_ctx)
 {
-    return Fat32FormatImpl(block_handle, /*check_gen=*/true, expected_generation, partition_sector_count);
+    return Fat32FormatImpl(block_handle, /*check_gen=*/true, expected_generation, partition_sector_count, progress,
+                           progress_ctx);
 }
 
 } // namespace duetos::fs::fat32

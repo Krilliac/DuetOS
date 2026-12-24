@@ -13,6 +13,7 @@
 
 #include "host_test_helper.h"
 
+#include "fs/installer_plan.h" // ParseHandleHex, which CmdMkfs reads its handle with
 #include "util/types.h"
 
 #include <fstream>
@@ -82,11 +83,6 @@ bool RequireAdmin(const char*)
 void ConsoleWrite(const char*) {}
 void ConsoleWriteln(const char*) {}
 void WriteHexCol(u64, u32) {}
-bool ParseU64Str(const char* s, u64* out)
-{
-    *out = static_cast<u64>(s[0] - '0');
-    return true;
-}
 #include "b1_cmd_mkfs.inc"
 } // namespace duetos::core::shell::internal
 

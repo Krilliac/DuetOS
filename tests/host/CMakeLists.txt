@@ -6631,6 +6631,7 @@ host_kernel_function(system_reserved_w2r fs/installer.cpp "bool WriteFileReplaci
 host_kernel_function(system_reserved_w2r fs/installer.cpp "bool EnsureEspDir" w2r_inst_ensure_esp_dir)
 host_kernel_function(system_reserved_w2r fs/installer.cpp "bool WriteEspBootSkeleton" w2r_inst_write_esp_boot_skeleton)
 host_kernel_function(system_reserved_w2r fs/installer.cpp "bool StageFileVerified" w2r_inst_stage_file_verified)
+host_kernel_function(system_reserved_w2r fs/installer.cpp "bool StageFileWithProgress" w2r_inst_stage_file_with_progress)
 host_kernel_function(system_reserved_w2r fs/installer.cpp "bool HasBootLayout" w2r_inst_has_boot_layout)
 host_kernel_function(system_reserved_w2r fs/installer.cpp "u64 GenerateGrubCfg" w2r_inst_generate_grub_cfg)
 host_kernel_function(system_reserved_w2r fs/installer.cpp "bool PersistSlotStateWithRoot" w2r_inst_persist_slot_state_with_root)
@@ -15395,6 +15396,51 @@ host_kernel_function(suspend_register_race power/suspend.cpp "bool PowerSuspendR
 if(NOT MSVC)
     add_test(NAME watchdog_smoke_time_limit COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/../../tools/test/test-watchdog-smoke-time-limit.py")
 endif()
+
+# b1-install: the real installer.cpp + boot_slot.cpp over an in-memory disk
+# (installer_host_world.h): what is refused before the first write.
+foreach(_b1_installer_test installer_no_kernel_refused installer_target_refused)
+    add_host_test(${_b1_installer_test})
+    target_compile_definitions(test_${_b1_installer_test} PRIVATE DUETOS_HOST_TEST=1)
+    target_sources(
+        test_${_b1_installer_test}
+        PRIVATE
+            "${CMAKE_SOURCE_DIR}/../../kernel/fs/installer.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/fs/boot_slot.cpp"
+    )
+endforeach()
+# b1-install: disk list / confirmation rules and progress / result text (pure headers).
+add_host_test(installer_plan)
+add_host_test(installer_report_text)
+# b1-install: the real formatter on a sparse 500 GB disk (batched FAT writes).
+add_host_test(fat32_format_large)
+target_compile_definitions(test_fat32_format_large PRIVATE DUETOS_HOST_TEST=1 DUETOS_KDBG_OFF=1)
+target_sources(
+    test_fat32_format_large
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_dir.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_lookup.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_read.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_write.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_create.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_format.cpp"
+)
+target_link_libraries(test_fat32_format_large PRIVATE Threads::Threads)
+add_test(
+    NAME doc_qemu_command_contract
+    COMMAND Python3::Interpreter -B
+            "${CMAKE_SOURCE_DIR}/../../tools/test/test-doc-qemu-command-contract.py"
+)
+# b1-install: `mount -t` rows whose mount an install took away.
+add_host_test(mount_attach_stale)
+target_compile_definitions(test_mount_attach_stale PRIVATE DUETOS_HOST_TEST=1)
+# The network attach paths, the only users of two helpers, are compiled out here.
+if(NOT MSVC)
+    target_compile_options(test_mount_attach_stale PRIVATE -Wno-unused-function)
+endif()
+target_sources(test_mount_attach_stale PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/shell/shell_netfs_mount.cpp")
+
 # c-msi: msi.dll's portable core against packages generated at build time.
 set(_msi_fixture_dir "${CMAKE_CURRENT_BINARY_DIR}/msi_fixture")
 add_custom_command(

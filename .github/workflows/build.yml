@@ -1309,7 +1309,7 @@ jobs:
     #     admin answers the image guard) and e1000e-msix-smoke.py (ARP latency,
     #     two NIC restarts, the polling switch).
     # installer-uefi-boot-smoke.sh needs a kernel built with
-    # DUETOS_INSTALLER_KERNEL_EMBED=ON, so it has its own job below.
+    # DUETOS_INSTALLER_KERNEL_EMBED=ON (x86_64-release), so it has its own job below.
     # Every smoke exits 2 when a prerequisite is missing. This job installs
     # all of them, so 2 is a failure here like any other non-zero exit.
     name: tool smoke (${{ matrix.smoke }})
@@ -1473,8 +1473,8 @@ jobs:
           retention-days: 7
 
   installer-uefi-smoke:
-    # installer-uefi-boot-smoke.sh refuses a kernel that does not embed its own
-    # image (DUETOS_INSTALLER_KERNEL_EMBED=ON), which the shared debug artifact
+    # Installs from, then boots, the kernel people download: x86_64-release embeds
+    # its own image (DUETOS_INSTALLER_KERNEL_EMBED=ON), the shared debug artifact
     # does not, so this job builds that kernel itself. Exit 2 (missing tool or
     # non-embed build) is a failure here like any other non-zero exit.
     name: installer UEFI boot smoke
@@ -1517,10 +1517,10 @@ jobs:
           else
             echo "kvm_present=no - /dev/kvm not on this runner; TCG fallback"
           fi
-      - name: Configure and build the installer-embed kernel
+      - name: Configure and build the published kernel shape
         run: |
-          cmake --preset x86_64-debug -DDUETOS_INSTALLER_KERNEL_EMBED=ON
-          cmake --build build/x86_64-debug --target duetos-kernel --parallel $(nproc)
+          cmake --preset x86_64-release
+          cmake --build build/x86_64-release --target duetos-kernel --parallel $(nproc)
       - name: Prepare smoke work dir
         run: mkdir -p "${{ runner.temp }}/installer-uefi-work"
       - name: Run installer-uefi-boot-smoke.sh

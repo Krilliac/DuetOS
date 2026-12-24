@@ -781,16 +781,12 @@ and [RBAC and Elevation](../security/RBAC-and-Elevation.md).)
 
 ### Disk installer — real-hardware boot verification
 
-- **Residual:** boot an installed disk on real UEFI hardware.
-  The orchestration layer (`install <handle> INSTALL [--duetfs]`
-  → GPT with ESP / system / crash-dump partitions, FAT32 or
-  DuetFS system partition, GRUB stub, real `BOOTX64.EFI` stamped
-  to the spec-mandated removable path, opt-in kernel-ELF embed
-  via `DUETOS_INSTALLER_KERNEL_EMBED`) is all in tree and the
-  layout math runs a boot self-test every boot. The installed `grub.cfg`
-  carries the GRUB 2.12 EFI heap-headroom line and the video setup, and a
-  failed partition step rolls its partitions back
-  ([Boot Slots](../filesystem/Boot-Slots.md)).
+- **Residual:** boot an installed disk on real UEFI hardware. In QEMU + OVMF
+  `tools/test/installer-uefi-boot-smoke.sh` installs from the published
+  `x86_64-release` kernel and boots the disk alone to its login gate.
+- **Residual:** `Fat32AppendAtPath` walks the whole cluster chain on every
+  call and writes one cluster per command, so the three kernel copies take over
+  a minute in a VM. An append cursor would cut most of it.
 
 ### System updater — production signing ops & bare-metal A/B soak (residual)
 

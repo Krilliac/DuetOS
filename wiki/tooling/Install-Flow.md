@@ -10,6 +10,9 @@
 > TLS 1.3-only server is refused. See
 > [TLS Roadmap](../networking/TLS-Roadmap.md).
 
+To install DuetOS itself on a disk, type `install` in the Terminal: see
+[Boot Slots](../filesystem/Boot-Slots.md#installer-integration).
+
 ## The shape of the flow
 
 ```

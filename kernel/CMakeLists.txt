@@ -2920,6 +2920,9 @@ if(GRUB_MKRESCUE AND XORRISO)
         # and — when GRUB's EFI modules are present on the host — UEFI.
         COMMAND ${GRUB_MKRESCUE} --compress=xz -o "${DUETOS_ISO_OUTPUT}"
                                  "${DUETOS_ISO_STAGE}"
+                                 # How `install` recognises its own media
+                                 # (kInstallMediaVolumeId, fs/installer_plan.h).
+                                 -- -volid DUETOS_INSTALL
 
         DEPENDS duetos-kernel "${DUETOS_GRUB_CFG}"
         COMMENT "Building bootable duetos.iso"
